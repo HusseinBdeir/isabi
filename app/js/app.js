@@ -719,6 +719,8 @@
     rawSupFilter: 'all',
     rawOwnerFilter: 'all',
     rawTransFilter: 'all',
+    trdOemChipFilter: 'all',
+    trdFrtChipFilter: 'all',
     salesHaulFilter: 'all',
     salesPadFilter: 'all',
     vatInvFilter: 'billed',
@@ -7307,6 +7309,332 @@
   }
   window.__mfgNormalizeWhatsappPhoneDigits = normalizeWhatsappPhoneDigits;
 
+  function normalizeMobileWhatsappPhoneDigits(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    const hasIntlPrefix = /^(\+|00)/.test(trimmed);
+    let digits = trimmed.replace(/^00/, '').replace(/\D+/g, '');
+    if (!digits) return '';
+    if (/^9610(3\d{6}|(70|71|76|78|79|81)\d{6})$/.test(digits)) {
+      digits = '961' + digits.slice(4);
+    } else if (/^9610[1456789]\d{5,6}$/.test(digits)) {
+      return '';
+    } else if (/^0(3\d{6}|(70|71|76|78|79|81)\d{6})$/.test(digits)) {
+      digits = '961' + digits.slice(1);
+    } else if (!hasIntlPrefix && /^(3\d{6}|(70|71|76|78|79|81)\d{6})$/.test(digits)) {
+      digits = '961' + digits;
+    } else if (/^0[1456789]\d{5,6}$/.test(digits)) {
+      return '';
+    }
+    if (digits.startsWith('961')) {
+      return /^961(3\d{6}|(70|71|76|78|79|81)\d{6})$/.test(digits) ? digits : '';
+    }
+    if (!/^[1-9]\d{7,14}$/.test(digits)) return '';
+    if (!hasIntlPrefix && digits.length < 10) return '';
+    return digits;
+  }
+  window.__mfgNormalizeMobileWhatsappDigits = normalizeMobileWhatsappPhoneDigits;
+
+  const _regWaDrafts = new Map();
+  const _regWaErrors = new Map();
+  function _regWaDraftKey(partyKind, ind, partyName) {
+    return `${partyKind === 'supplier' ? 'supplier' : 'customer'}::${normGeoIndustryName(ind || 'Manufacturing')}::${norm(partyName)}`;
+  }
+
+  function _stripLegalSuffixKey(raw) {
+    const cleaned = String(raw || '').trim()
+      .replace(/\s*\([^)]*\)\s*$/g, '')
+      .replace(/\b(s\.?a\.?l\.?|s\.?a\.?r\.?l\.?|l\.?l\.?c\.?|ltd\.?|inc\.?|company|co\.?|group)\b/gi, ' ')
+      .trim();
+    const k = _partyNameKey(cleaned);
+    return k.length >= 3 ? k : '';
+  }
+
+  function buildInternalOrPartnerCounterpartyChecker(ctxOpt) {
+    const seedObj = (ctxOpt && ctxOpt.seed) || (typeof SEED !== 'undefined' ? SEED : {});
+    const stObj = (ctxOpt && ctxOpt.state) || (typeof STATE !== 'undefined' ? STATE : {});
+    const demoActive = (ctxOpt && typeof ctxOpt.isDemo === 'boolean') ? ctxOpt.isDemo : isDemoScopeActive();
+    const internalKeys = new Set();
+    const internalNbKeys = new Set();
+    const addKey = raw => {
+      const s = String(raw || '').trim();
+      if (!s) return;
+      const pk = _partyNameKey(s);
+      if (pk) internalKeys.add(pk);
+      const nk = _nbNorm(s);
+      if (nk) internalNbKeys.add(nk);
+    };
+
+    const dirList = [];
+    if (typeof BASE_COMPANY_DIRECTORY !== 'undefined' && Array.isArray(BASE_COMPANY_DIRECTORY)) {
+      dirList.push(...BASE_COMPANY_DIRECTORY);
+    }
+    if (typeof getCompanyCatalog === 'function') {
+      try {
+        const cat = getCompanyCatalog();
+        if (Array.isArray(cat)) dirList.push(...cat);
+      } catch (_) {}
+    }
+    dirList.forEach(c => {
+      if (!c) return;
+      [c.name, c.label, String(c.label || '').replace(/\s*\(.*\)\s*$/, '')].forEach(n => {
+        if (!n) return;
+        addKey(n);
+        const sk = _stripLegalSuffixKey(n);
+        if (sk) internalKeys.add(sk);
+      });
+    });
+
+    const nb = typeof getNameBook === 'function' ? getNameBook() : null;
+    if (nb) {
+      if (nb.ownerFamilySet) nb.ownerFamilySet.forEach(k => internalNbKeys.add(k));
+      if (nb.seniorSet) nb.seniorSet.forEach(k => internalNbKeys.add(k));
+      if (nb.raw) {
+        (Array.isArray(nb.raw.owner_family) ? nb.raw.owner_family : []).forEach(addKey);
+        (Array.isArray(nb.raw.senior_people) ? nb.raw.senior_people : []).forEach(addKey);
+        if (nb.raw.jv_partner) addKey(nb.raw.jv_partner);
+      }
+    }
+
+    const addPartnersFromRows = (arr, fields) => {
+      if (!Array.isArray(arr)) return;
+      for (let i = 0; i < arr.length; i++) {
+        const r = arr[i];
+        if (!r || r.voided) continue;
+        if (!demoActive && r._demoSpineRow) continue;
+        for (let j = 0; j < fields.length; j++) {
+          const val = r[fields[j]];
+          if (val) addKey(val);
+        }
+      }
+    };
+    const seedRecs = (seedObj && seedObj.records) || {};
+    const customRecs = (stObj && stObj.customRecords) || {};
+    const domSeed = (seedObj && seedObj.industryDomain) || {};
+    const domCustom = (stObj && stObj.industryCustomRows) || {};
+    const indLive = (seedObj && seedObj.industryLive) || {};
+    addPartnersFromRows(seedRecs.jv_partnerships, ['partner']);
+    addPartnersFromRows(customRecs.jv_partnerships, ['partner']);
+    addPartnersFromRows(domSeed.hld_partners, ['partner', 'name']);
+    addPartnersFromRows(domCustom.hld_partners, ['partner', 'name']);
+    addPartnersFromRows(indLive.holding && indLive.holding.partnerAgreements, ['partner', 'name']);
+    addPartnersFromRows(domSeed.hsp_partners, ['partner', 'operator']);
+    addPartnersFromRows(domCustom.hsp_partners, ['partner', 'operator']);
+    addPartnersFromRows(indLive.hospitality && indLive.hospitality.partnerSplitRows, ['partner', 'operator']);
+    addPartnersFromRows(domSeed.re_ownership, ['partner', 'owner', 'shareholder']);
+    addPartnersFromRows(domCustom.re_ownership, ['partner', 'owner', 'shareholder']);
+    addPartnersFromRows(indLive.realestate && indLive.realestate.ownership, ['partner', 'owner', 'shareholder']);
+
+    return (partyName, rowMeta) => {
+      const clean = String(partyName || '').trim();
+      if (!clean || clean === 'ALL' || clean.startsWith('(')) return true;
+      if (/^(unknown|unassigned|cash|cash\s*customer|walk[\s-]*in|contra|configuration|interest|petty\s*cash|opening\s*balance)$/i.test(clean)) return true;
+      if (rowMeta && (rowMeta.is_internal === true || rowMeta.is_partner === true)) return true;
+      if (rowMeta && /\b(intercompany|sister\s*company|internal|partner\s*(draw|capital|split))\b/i.test(String(rowMeta.role || rowMeta.category1 || ''))) {
+        return true;
+      }
+      if (typeof groupCompanyByPartyName === 'function' && groupCompanyByPartyName(clean)) return true;
+      const pk = _partyNameKey(clean);
+      const nk = _nbNorm(clean);
+      if ((pk && internalKeys.has(pk)) || (nk && internalNbKeys.has(nk))) return true;
+      const sk = _stripLegalSuffixKey(clean);
+      if (sk && internalKeys.has(sk)) return true;
+      return false;
+    };
+  }
+
+  function isInternalOrPartnerCounterparty(partyName, rowMeta, ctxOpt) {
+    return buildInternalOrPartnerCounterpartyChecker(ctxOpt)(partyName, rowMeta);
+  }
+  window.__mfgIsInternalOrPartnerCounterparty = isInternalOrPartnerCounterparty;
+
+  function buildScopedMobileWhatsappDir(partyKind, ctxOpt) {
+    const isSup = partyKind === 'supplier';
+    const crKey = isSup ? 'suppliers' : 'customers';
+    const indCtx = normGeoIndustryName((ctxOpt && ctxOpt.ind) || (typeof getActiveIndustry === 'function' ? getActiveIndustry() : 'Manufacturing'));
+    const demoActive = (ctxOpt && typeof ctxOpt.isDemo === 'boolean') ? ctxOpt.isDemo : isDemoScopeActive();
+    const seedObj = (ctxOpt && ctxOpt.seed) || (typeof SEED !== 'undefined' ? SEED : {});
+    const stObj = (ctxOpt && ctxOpt.state) || (typeof STATE !== 'undefined' ? STATE : {});
+    const customList = _sortCustomRowsNewestFirst((stObj && stObj.customRecords && stObj.customRecords[crKey]) || []);
+    const seedList = (seedObj && seedObj.records && Array.isArray(seedObj.records[crKey])) ? seedObj.records[crKey] : [];
+
+    const byExact = new Map();
+    const byPayable = isSup && indCtx === 'Manufacturing' ? new Map() : null;
+    const ensureBucket = (map, key) => {
+      if (!key) return null;
+      let b = map.get(key);
+      if (!b) {
+        b = { hasMobile: false, mobileDigits: '', landlineRaw: '', customLockedPhone: false };
+        map.set(key, b);
+      }
+      return b;
+    };
+    const isPhoneLike = raw => {
+      const s = String(raw || '').trim();
+      if (!s) return false;
+      const d = s.replace(/\D+/g, '');
+      return d.length >= 6 && !/[a-z]{3,}/i.test(s);
+    };
+    const recordRowPhones = (row, isCustom) => {
+      const nmRaw = isSup
+        ? (row.name || row.supplier || row.vendor || row.carrier || '')
+        : (row.name || row.customer || row.tenant || row.buyer || row.member_name || row.client_name || row.client || '');
+      const exKey = norm(nmRaw);
+      const payKey = byPayable ? normSupPayable(nmRaw) : '';
+      if (!exKey && !payKey) return;
+      const targets = [];
+      if (exKey) targets.push(ensureBucket(byExact, exKey));
+      if (payKey && payKey !== exKey) targets.push(ensureBucket(byPayable, payKey));
+
+      const explicitPhone = String(row.phone || '').trim();
+      const candFields = isSup
+        ? [row.phone, row.mobile, row.whatsapp, row.contact_phone, row.contact]
+        : [row.phone, row.mobile, row.whatsapp, row.contact_phone, row.tenant_phone, row.client_phone];
+
+      targets.forEach(b => {
+        if (!b || b.hasMobile || b.customLockedPhone) return;
+        if (isCustom && explicitPhone) {
+          b.customLockedPhone = true;
+          const mDigits = normalizeMobileWhatsappPhoneDigits(explicitPhone);
+          if (mDigits) {
+            b.hasMobile = true;
+            b.mobileDigits = mDigits;
+            b.landlineRaw = '';
+            return;
+          }
+          if (isPhoneLike(explicitPhone) && !b.landlineRaw) {
+            b.landlineRaw = explicitPhone;
+          }
+        }
+        for (let i = 0; i < candFields.length; i++) {
+          const val = candFields[i];
+          if (!val) continue;
+          const mDigits = normalizeMobileWhatsappPhoneDigits(val);
+          if (mDigits) {
+            b.hasMobile = true;
+            b.mobileDigits = mDigits;
+            b.landlineRaw = '';
+            return;
+          }
+          if (!b.landlineRaw && isPhoneLike(val)) {
+            b.landlineRaw = String(val).trim();
+          }
+        }
+      });
+    };
+
+    const seenIds = new Set();
+    customList.forEach(r => {
+      if (!r) return;
+      if (!demoActive && r._demoSpineRow) return;
+      const rid = r.id != null ? String(r.id) : '';
+      if (rid && seenIds.has(rid)) return;
+      if (rid) seenIds.add(rid);
+      if (r.voided) return;
+      if (_counterpartyRowMatchesIndustry(r, indCtx, demoActive)) recordRowPhones(r, true);
+    });
+    seedList.forEach(r => {
+      if (!r) return;
+      const rid = r.id != null ? String(r.id) : '';
+      if (rid && seenIds.has(rid)) return;
+      if (_counterpartyRowMatchesIndustry(r, indCtx, demoActive)) recordRowPhones(r, false);
+    });
+
+    if (indCtx !== 'Manufacturing') {
+      const domCustom = (stObj && stObj.industryCustomRows) || {};
+      const domSeed = (seedObj && seedObj.industryDomain) || {};
+      const indLive = (seedObj && seedObj.industryLive) || {};
+      const rowEdits = (stObj && stObj.industryRowEdits) || {};
+      const domPools = isSup
+        ? (indCtx === 'Automotive & Heavy Trading'
+            ? [domCustom.trd_suppliers, domCustom.trd_purchases, domSeed.trd_suppliers, domSeed.trd_purchases, indLive.trading && indLive.trading.suppliers, indLive.trading && indLive.trading.purchases]
+            : (indCtx === 'Insurance & Brokerage'
+                ? [domCustom.ins_agreements, domCustom.ins_catalogue, domSeed.ins_agreements, domSeed.ins_catalogue, indLive.insurance && indLive.insurance.agreements, indLive.insurance && indLive.insurance.catalogue]
+                : []))
+        : [
+            ...(indCtx === 'Real Estate & Property' ? [domCustom.re_leases, domCustom.re_tenants, domCustom.re_buyers, domSeed.re_leases, domSeed.re_tenants, domSeed.re_buyers, indLive.realestate && indLive.realestate.leases, indLive.realestate && indLive.realestate.tenants, indLive.realestate && indLive.realestate.buyers] : []),
+            ...(indCtx === 'Automotive & Heavy Trading' ? [domCustom.trd_sales, domCustom.trd_customers, domSeed.trd_sales, domSeed.trd_customers, indLive.trading && indLive.trading.sales, indLive.trading && indLive.trading.customers] : []),
+            ...(indCtx === 'Hospitality & Resorts' ? [domCustom.hsp_memberships, domSeed.hsp_memberships, indLive.hospitality && indLive.hospitality.memberships] : []),
+            ...(indCtx === 'Insurance & Brokerage' ? [domCustom.ins_policies, domSeed.ins_policies, indLive.insurance && indLive.insurance.policies] : [])
+          ];
+      domPools.forEach(arr => {
+        if (!Array.isArray(arr)) return;
+        for (let i = 0; i < arr.length; i++) {
+          let r = arr[i];
+          if (!r || r.voided) continue;
+          if (!demoActive && r._demoSpineRow) continue;
+          const ed = r.id && rowEdits[String(r.id)];
+          if (ed && typeof ed === 'object') {
+            if (ed.voided) continue;
+            r = Object.assign({}, r, ed);
+          }
+          recordRowPhones(r, false);
+        }
+      });
+    }
+
+    const inspectCache = new Map();
+    const lockObj = (typeof window !== 'undefined' && window.MFG_STMT_LOCK) ? window.MFG_STMT_LOCK : null;
+    const inspect = partyName => {
+      const k = norm(partyName);
+      if (!k) return { hasMobile: false, mobileDigits: '', landlineRaw: '' };
+      if (inspectCache.has(k)) return inspectCache.get(k);
+      let hit = byExact.get(k) || (byPayable ? byPayable.get(normSupPayable(partyName)) : null) || null;
+      if ((!hit || !hit.hasMobile) && lockObj && typeof lockObj.getRollupMeta === 'function') {
+        try {
+          const metaR = lockObj.getRollupMeta({
+            industry: indCtx,
+            company: (ctxOpt && ctxOpt.co) || 'ALL',
+            partyType: isSup ? 'supplier' : 'customer',
+            partyName
+          });
+          if (metaR && Array.isArray(metaR.mergedAliases)) {
+            for (let i = 0; i < metaR.mergedAliases.length; i++) {
+              const ak = norm(metaR.mergedAliases[i]);
+              const alt = (ak && byExact.get(ak)) || (byPayable ? byPayable.get(normSupPayable(metaR.mergedAliases[i])) : null);
+              if (alt && alt.hasMobile) { hit = alt; break; }
+              if (!hit && alt) hit = alt;
+            }
+          }
+        } catch (_) {}
+      }
+      const res = hit
+        ? { hasMobile: Boolean(hit.hasMobile), mobileDigits: hit.mobileDigits || '', landlineRaw: hit.landlineRaw || '' }
+        : { hasMobile: false, mobileDigits: '', landlineRaw: '' };
+      inspectCache.set(k, res);
+      return res;
+    };
+    return {
+      inspect,
+      hasMobile: partyName => Boolean(inspect(partyName).hasMobile),
+      landline: partyName => inspect(partyName).landlineRaw || ''
+    };
+  }
+  window.__mfgResolveCounterpartyMobileWhatsapp = (partyKind, partyName, ctxOpt) => (
+    buildScopedMobileWhatsappDir(partyKind, ctxOpt).inspect(partyName)
+  );
+
+  function renderInlineRegWhatsappSaveHtml(opts = {}) {
+    if (!opts || !opts.partyName) return '';
+    const partyKind = opts.partyKind === 'supplier' ? 'supplier' : 'customer';
+    const partyName = String(opts.partyName || '').trim();
+    if (!partyName || partyName === 'ALL' || partyName.startsWith('(')) return '';
+    if (opts.duplicateInPanel) {
+      return '<div class="reg-wa-inline-box is-dup no-print" data-reg-wa-box="1"><span>Same account above</span></div>';
+    }
+    const ind = normGeoIndustryName(opts.ind || (typeof getActiveIndustry === 'function' ? getActiveIndustry() : 'Manufacturing'));
+    const rowCo = String(opts.rowCo || '').trim();
+    const landlineRaw = String(opts.landlineRaw || '').trim();
+    const canSave = canSaveCounterpartyWhatsappPhone(partyKind, partyName, { ind, co: rowCo || STATE.company });
+    if (!canSave) {
+      return `<div class="reg-wa-inline-box is-readonly no-print" data-reg-wa-box="1">${landlineRaw ? `<span class="reg-wa-landline-pill"><span>Landline only</span>: <b data-no-i18n="1">${esc(landlineRaw)}</b></span>` : '<span class="reg-wa-missing-pill"><span>No mobile WhatsApp</span></span>'}</div>`;
+    }
+    const dk = _regWaDraftKey(partyKind, ind, partyName);
+    const draftVal = _regWaDrafts.get(dk) || '';
+    const errText = _regWaErrors.get(dk) || '';
+    return `<div class="reg-wa-inline-box no-print" data-reg-wa-box="1" data-wa-kind="${esc(partyKind)}" data-wa-party="${esc(partyName)}" data-wa-co="${esc(rowCo)}" data-wa-ind="${esc(ind)}" data-wa-panel="${esc(opts.panelId || '')}">${landlineRaw ? `<span class="reg-wa-landline-pill"><span>Landline only</span>: <b data-no-i18n="1">${esc(landlineRaw)}</b></span>` : ''}<div class="reg-wa-input-row"><input type="tel" inputmode="tel" autocomplete="tel" dir="ltr" class="reg-wa-phone-input${errText ? ' is-invalid' : ''}" value="${esc(draftVal)}" placeholder="+961 70 123 456" aria-label="WhatsApp mobile number"><button type="button" class="btn btn-ghost-bar reg-wa-save-btn" data-reg-wa-save="1"><span>Save</span></button></div><span class="reg-wa-err"${errText ? '' : ' hidden'}>${errText ? esc(errText) : ''}</span></div>`;
+  }
+
   function inferUnivRowIndustry(r) {
     if (!r || typeof r !== 'object') return 'Manufacturing';
     const rawInd = String(r._industry || r.industry || r.ind || '').trim();
@@ -7496,6 +7824,9 @@
   }
   window.__mfgCanSaveCounterpartyPhone = canSaveCounterpartyWhatsappPhone;
 
+  let _inFlightWaPostCount = 0;
+  let _waSyncDeferred = false;
+
   async function saveCounterpartyWhatsappPhone(opts = {}) {
     const partyKind = opts.partyKind === 'supplier' ? 'supplier' : 'customer';
     const partyName = String(opts.partyName || '').trim();
@@ -7503,51 +7834,47 @@
     if (!target.canSave) {
       return { ok: false, code: 'forbidden', error: 'Restricted by seat permissions' };
     }
-    const digits = normalizeWhatsappPhoneDigits(opts.rawPhone);
+    const digits = opts.requireMobilePrefix
+      ? normalizeMobileWhatsappPhoneDigits(opts.rawPhone)
+      : normalizeWhatsappPhoneDigits(opts.rawPhone);
     if (!digits) {
-      return { ok: false, code: 'invalid_phone', error: 'Enter a valid WhatsApp number (8 to 15 digits)' };
+      const errMsg = opts.requireMobilePrefix
+        ? 'Enter a mobile WhatsApp number (03 / 70 / 71 / 76 / 78 / 79 / 81 or +country)'
+        : 'Enter a valid WhatsApp number (8 to 15 digits)';
+      return { ok: false, code: 'invalid_phone', error: errMsg };
     }
     const formattedPhone = '+' + digits;
     const { crKey, existingRow, indCtx } = target;
     if (!Array.isArray(STATE.customRecords[crKey])) STATE.customRecords[crKey] = [];
-    const customSnap = STATE.customRecords[crKey].map(r => (r ? JSON.parse(JSON.stringify(r)) : r));
-    const seedArr = (SEED && SEED.records && Array.isArray(SEED.records[crKey])) ? SEED.records[crKey] : null;
     const existingId = existingRow && existingRow.id != null ? String(existingRow.id) : '';
-    const seedIdx = (seedArr && existingId) ? seedArr.findIndex(r => r && String(r.id) === existingId) : -1;
-    const seedRowSnap = seedIdx >= 0 ? JSON.parse(JSON.stringify(seedArr[seedIdx])) : null;
-    const hadOrigMap = Boolean(SEED_ORIG_ARCHIVE[crKey]);
-    const hadOrigEntry = Boolean(existingId && hadOrigMap && SEED_ORIG_ARCHIVE[crKey].has(existingId));
-    const prevOrigEntry = hadOrigEntry ? JSON.parse(JSON.stringify(SEED_ORIG_ARCHIVE[crKey].get(existingId))) : null;
-
+    const seedArr = (SEED && SEED.records && Array.isArray(SEED.records[crKey])) ? SEED.records[crKey] : null;
     const u = activeUser();
     const stampIso = nextMonotonicIso();
     const actorEmail = String((u && u.email) || '').trim();
     const actorName = String((u && (u.full_name || u.name || actorEmail)) || '').trim();
+    const okMsg = (window.MFG_I18N && typeof window.MFG_I18N.t === 'function' && window.MFG_I18N.getLang && window.MFG_I18N.getLang() !== 'en')
+      ? window.MFG_I18N.t('WhatsApp number saved', window.MFG_I18N.getLang())
+      : 'WhatsApp number saved';
 
-    let record;
-    if (existingRow) {
-      let origSeed = null;
-      if (!isAppRecord(existingRow)) {
-        origSeed = captureSeedOrigSnapshot(crKey, existingRow);
+    const buildCandidateRecord = cloneExisting => {
+      if (existingRow) {
+        const base = cloneExisting ? JSON.parse(JSON.stringify(existingRow)) : existingRow;
+        const origSnap = (!isAppRecord(existingRow) && !existingRow._seed_orig)
+          ? buildSeedOrigMeta(JSON.parse(JSON.stringify(existingRow)))
+          : existingRow._seed_orig;
+        const rec = Object.assign({}, base, {
+          phone: formattedPhone,
+          source: 'app',
+          modified_by: actorEmail || existingRow.modified_by || '',
+          modified_at: stampIso,
+          rev: (Number(existingRow.rev) || 1) + 1
+        });
+        if (origSnap && !rec._seed_orig) {
+          rec._seed_orig = origSnap;
+        }
+        capturePreVoidEditTrail(existingRow, rec, { at: stampIso });
+        return rec;
       }
-      record = Object.assign({}, existingRow, {
-        phone: formattedPhone,
-        source: 'app',
-        modified_by: actorEmail || existingRow.modified_by || '',
-        modified_at: stampIso,
-        rev: (Number(existingRow.rev) || 1) + 1
-      });
-      if (origSeed && !record._seed_orig) {
-        record._seed_orig = buildSeedOrigMeta(origSeed);
-      }
-      capturePreVoidEditTrail(existingRow, record, { at: stampIso });
-      if (seedIdx >= 0 && seedArr) {
-        Object.assign(seedArr[seedIdx], record);
-      }
-      const cIdx = existingId ? STATE.customRecords[crKey].findIndex(r => r && String(r.id) === existingId) : -1;
-      if (cIdx >= 0) Object.assign(STATE.customRecords[crKey][cIdx], record);
-      else STATE.customRecords[crKey].unshift(Object.assign({}, record));
-    } else {
       const ctxCo = String((opts.ctx && opts.ctx.co) || '').trim();
       const useCo = (
         indCtx !== 'Manufacturing'
@@ -7557,7 +7884,7 @@
         && !ctxCo.startsWith('industry:')
         && canAccessGeoCompany(ctxCo, u)
       ) ? ctxCo : '';
-      record = {
+      const rec = {
         id: uid(crKey === 'suppliers' ? 'su' : 'cu'),
         name: partyName,
         official_name: '',
@@ -7573,49 +7900,153 @@
         rev: 1
       };
       if (indCtx !== 'Manufacturing') {
-        record._industry = indCtx;
-        record.industry = indCtx;
+        rec._industry = indCtx;
+        rec.industry = indCtx;
       }
+      return rec;
+    };
+
+    const waPostEpoch = _authSessionEpoch;
+    if (opts.awaitServerBeforeCommit && hasServerApi() && !isDemoScopeActive()) {
+      const record = buildCandidateRecord(true);
+      const opKey = `wa_save:${crKey}:${record.id}`;
+      _inFlightWaPostCount += 1;
+      const postPromise = postRecordToLocalApi(crKey, record, { deferRender: true });
+      if (typeof _voidRestoreInflight !== 'undefined' && _voidRestoreInflight) {
+        _voidRestoreInflight.set(opKey, postPromise);
+      }
+      try {
+        const postRes = await postPromise;
+        if (isServerRejectRes(postRes)) {
+          const rejectMsg = await extractServerRejectMsg(postRes, 'Save was rejected by the server.');
+          toast(rejectMsg, 'err');
+          if (typeof opts.onRollback === 'function') {
+            try { opts.onRollback(rejectMsg); } catch (_) {}
+          }
+          return { ok: false, code: 'server_rejected', error: rejectMsg };
+        }
+        if (waPostEpoch !== _authSessionEpoch || (!isDemoSandboxSession() && !STATE.authed)) {
+          return { ok: false, code: 'aborted', error: 'Session changed' };
+        }
+        if (existingRow) {
+          if (!isAppRecord(existingRow)) captureSeedOrigSnapshot(crKey, existingRow);
+          const seedIdxNow = (seedArr && existingId) ? seedArr.findIndex(r => r && String(r.id) === existingId) : -1;
+          if (seedIdxNow >= 0 && seedArr) Object.assign(seedArr[seedIdxNow], record);
+          const cIdxNow = existingId ? STATE.customRecords[crKey].findIndex(r => r && String(r.id) === existingId) : -1;
+          if (cIdxNow >= 0) Object.assign(STATE.customRecords[crKey][cIdxNow], record);
+          else STATE.customRecords[crKey].unshift(Object.assign({}, record));
+        } else {
+          STATE.customRecords[crKey].unshift(Object.assign({}, record));
+        }
+        applyCustomRecordsToSeed();
+        saveLocalAuthAndRecords();
+        toast(okMsg, 'ok');
+        if (postRes && postRes.shellOutdated) {
+          setPendingCloudPush(true);
+        } else {
+          _waSyncDeferred = true;
+        }
+        return { ok: true, digits, formattedPhone, recordId: record.id };
+      } finally {
+        if (typeof _voidRestoreInflight !== 'undefined' && _voidRestoreInflight && _voidRestoreInflight.get(opKey) === postPromise) {
+          _voidRestoreInflight.delete(opKey);
+        }
+        _inFlightWaPostCount = Math.max(0, _inFlightWaPostCount - 1);
+        if (_inFlightWaPostCount === 0 && _waSyncDeferred) {
+          _waSyncDeferred = false;
+          if (waPostEpoch === _authSessionEpoch && STATE.authed) {
+            syncWithCloud(true);
+          }
+        }
+      }
+    }
+
+    const prevCustomIdx = existingId ? STATE.customRecords[crKey].findIndex(r => r && String(r.id) === existingId) : -1;
+    const prevCustomSnap = prevCustomIdx >= 0 ? JSON.parse(JSON.stringify(STATE.customRecords[crKey][prevCustomIdx])) : null;
+    const seedIdx = (seedArr && existingId) ? seedArr.findIndex(r => r && String(r.id) === existingId) : -1;
+    const seedRowSnap = seedIdx >= 0 ? JSON.parse(JSON.stringify(seedArr[seedIdx])) : null;
+    const hadOrigMap = Boolean(SEED_ORIG_ARCHIVE[crKey]);
+    const hadOrigEntry = Boolean(existingId && hadOrigMap && SEED_ORIG_ARCHIVE[crKey].has(existingId));
+    const prevOrigEntry = hadOrigEntry ? JSON.parse(JSON.stringify(SEED_ORIG_ARCHIVE[crKey].get(existingId))) : null;
+
+    if (existingRow && !isAppRecord(existingRow)) {
+      captureSeedOrigSnapshot(crKey, existingRow);
+    }
+    const record = buildCandidateRecord(false);
+    if (existingRow) {
+      if (seedIdx >= 0 && seedArr) {
+        Object.assign(seedArr[seedIdx], record);
+      }
+      const cIdx = existingId ? STATE.customRecords[crKey].findIndex(r => r && String(r.id) === existingId) : -1;
+      if (cIdx >= 0) Object.assign(STATE.customRecords[crKey][cIdx], record);
+      else STATE.customRecords[crKey].unshift(Object.assign({}, record));
+    } else {
       STATE.customRecords[crKey].unshift(record);
     }
 
     applyCustomRecordsToSeed();
     saveLocalAuthAndRecords();
-    const okMsg = (window.MFG_I18N && typeof window.MFG_I18N.t === 'function' && window.MFG_I18N.getLang && window.MFG_I18N.getLang() !== 'en')
-      ? window.MFG_I18N.t('WhatsApp number saved', window.MFG_I18N.getLang())
-      : 'WhatsApp number saved';
     toast(okMsg, 'ok');
 
-    const postRes = await postRecordToLocalApi(crKey, record, { deferRender: true });
-    if (isServerRejectRes(postRes)) {
-      STATE.customRecords[crKey] = customSnap;
-      if (seedArr) {
-        if (seedIdx >= 0 && seedRowSnap) {
-          seedArr[seedIdx] = seedRowSnap;
-        } else if (!existingRow) {
-          const addedIdx = seedArr.findIndex(r => r && String(r.id) === String(record.id));
-          if (addedIdx >= 0) seedArr.splice(addedIdx, 1);
+    const opKey = `wa_save:${crKey}:${record.id}`;
+    _inFlightWaPostCount += 1;
+    const postPromise = postRecordToLocalApi(crKey, record, { deferRender: true });
+    if (typeof _voidRestoreInflight !== 'undefined' && _voidRestoreInflight) {
+      _voidRestoreInflight.set(opKey, postPromise);
+    }
+    let postRes = null;
+    try {
+      postRes = await postPromise;
+      if (isServerRejectRes(postRes)) {
+        const curCustomList = Array.isArray(STATE.customRecords[crKey]) ? STATE.customRecords[crKey] : (STATE.customRecords[crKey] = []);
+        const liveCustIdx = curCustomList.findIndex(r => r && String(r.id) === String(record.id));
+        if (prevCustomSnap) {
+          if (liveCustIdx >= 0) curCustomList[liveCustIdx] = prevCustomSnap;
+          else curCustomList.unshift(prevCustomSnap);
+        } else if (liveCustIdx >= 0) {
+          curCustomList.splice(liveCustIdx, 1);
+        }
+        if (seedArr) {
+          const liveSeedIdx = seedArr.findIndex(r => r && String(r.id) === String(record.id));
+          if (seedRowSnap) {
+            if (liveSeedIdx >= 0) seedArr[liveSeedIdx] = seedRowSnap;
+            else seedArr.push(seedRowSnap);
+          } else if (liveSeedIdx >= 0) {
+            seedArr.splice(liveSeedIdx, 1);
+          }
+        }
+        if (existingId && SEED_ORIG_ARCHIVE[crKey]) {
+          if (hadOrigEntry && prevOrigEntry) SEED_ORIG_ARCHIVE[crKey].set(existingId, prevOrigEntry);
+          else if (!hadOrigEntry) SEED_ORIG_ARCHIVE[crKey].delete(existingId);
+        }
+        if (SEED) SEED._customRev = (SEED._customRev || 0) + 1;
+        applyCustomRecordsToSeed();
+        saveLocalAuthAndRecords();
+        const rejectMsg = await extractServerRejectMsg(postRes, 'Save was rejected by the server.');
+        toast(rejectMsg, 'err');
+        if (typeof opts.onRollback === 'function') {
+          try { opts.onRollback(rejectMsg); } catch (_) {}
+        }
+        return { ok: false, code: 'server_rejected', error: rejectMsg };
+      }
+      if (postRes && postRes.shellOutdated) {
+        setPendingCloudPush(true);
+      } else {
+        _waSyncDeferred = true;
+      }
+      return { ok: true, digits, formattedPhone, recordId: record.id };
+    } finally {
+      if (typeof _voidRestoreInflight !== 'undefined' && _voidRestoreInflight && _voidRestoreInflight.get(opKey) === postPromise) {
+        _voidRestoreInflight.delete(opKey);
+      }
+      _inFlightWaPostCount = Math.max(0, _inFlightWaPostCount - 1);
+      if (_inFlightWaPostCount === 0 && _waSyncDeferred) {
+        _waSyncDeferred = false;
+        if (waPostEpoch === _authSessionEpoch && STATE.authed) {
+          syncWithCloud(true);
         }
       }
-      if (existingId && SEED_ORIG_ARCHIVE[crKey]) {
-        if (hadOrigEntry && prevOrigEntry) SEED_ORIG_ARCHIVE[crKey].set(existingId, prevOrigEntry);
-        else if (!hadOrigEntry) SEED_ORIG_ARCHIVE[crKey].delete(existingId);
-      }
-      applyCustomRecordsToSeed();
-      saveLocalAuthAndRecords();
-      const rejectMsg = await extractServerRejectMsg(postRes, 'Save was rejected by the server.');
-      toast(rejectMsg, 'err');
-      if (typeof opts.onRollback === 'function') {
-        try { opts.onRollback(rejectMsg); } catch (_) {}
-      }
-      return { ok: false, code: 'server_rejected', error: rejectMsg };
     }
-    if (postRes && postRes.shellOutdated) {
-      setPendingCloudPush(true);
-    } else {
-      syncWithCloud(true);
-    }
-    return { ok: true, digits, formattedPhone, recordId: record.id };
   }
   window.__mfgSaveCounterpartyPhone = saveCounterpartyWhatsappPhone;
 
@@ -9499,14 +9930,14 @@
       <div class="df-head">
         <div class="df-head-left">
           <div class="df-active-summary">
-            <button type="button" class="df-step-period-btn" data-df-till-step="-1" title="Previous day" aria-label="Previous day"${curIso <= minIso ? ' disabled' : ''}>&#x2039;</button>
+            <button type="button" class="df-step-period-btn" data-df-till-step="-1" data-ui-tip="Previous day" aria-label="Previous day"${curIso <= minIso ? ' disabled' : ''}>&#x2039;</button>
             <strong class="df-range-readout" data-no-i18n="1">${esc(cp.dd)} ${esc(cfTrText(cp.mmm))} ${esc(cp.yyyy)}</strong>
-            <button type="button" class="df-step-period-btn" data-df-till-step="1" title="Next day" aria-label="Next day"${curIso >= maxIso ? ' disabled' : ''}>&#x203A;</button>
+            <button type="button" class="df-step-period-btn" data-df-till-step="1" data-ui-tip="Next day" aria-label="Next day"${curIso >= maxIso ? ' disabled' : ''}>&#x203A;</button>
           </div>
         </div>
         <div class="df-head-right">
-          <button type="button" class="df-reset-btn" data-df-till-pick="${esc(maxIso)}" title="Jump to latest date">Latest</button>
-          <button type="button" class="df-close-btn" data-df-action="close" aria-label="Close Period Selector" title="Close (Esc)">&#x2715;</button>
+          <button type="button" class="df-reset-btn" data-df-till-pick="${esc(maxIso)}" data-ui-tip="Jump to latest date">Latest</button>
+          <button type="button" class="df-close-btn" data-df-action="close" aria-label="Close Period Selector" data-ui-tip="Close (Esc)">&#x2715;</button>
         </div>
       </div>
 
@@ -9748,14 +10179,14 @@
       <div class="df-head">
         <div class="df-head-left">
           <div class="df-active-summary">
-            <button type="button" class="df-step-period-btn" data-df-step-period="-1" title="Previous Period" aria-label="Previous Period">‹</button>
+            <button type="button" class="df-step-period-btn" data-df-step-period="-1" data-ui-tip="Previous Period" aria-label="Previous Period">‹</button>
             <strong class="df-range-readout">${esc(fp.dd)} ${esc(fp.mmm)} ${esc(fp.yyyy)} <span class="df-range-to">to</span> ${esc(tp.dd)} ${esc(tp.mmm)} ${esc(tp.yyyy)}</strong>
-            <button type="button" class="df-step-period-btn" data-df-step-period="1" title="Next Period" aria-label="Next Period">›</button>
+            <button type="button" class="df-step-period-btn" data-df-step-period="1" data-ui-tip="Next Period" aria-label="Next Period">›</button>
           </div>
         </div>
         <div class="df-head-right">
-          <button type="button" class="df-reset-btn" data-df-action="reset" title="Reset to All-Time (2024 to 2030)">All-Time</button>
-          <button type="button" class="df-close-btn" data-df-action="close" aria-label="Close Period Selector" title="Close (Esc)">✕</button>
+          <button type="button" class="df-reset-btn" data-df-action="reset" data-ui-tip="Reset to All-Time (2024 to 2030)">All-Time</button>
+          <button type="button" class="df-close-btn" data-df-action="close" aria-label="Close Period Selector" data-ui-tip="Close (Esc)">✕</button>
         </div>
       </div>
 
@@ -9767,9 +10198,9 @@
           <button type="button" role="tab" aria-selected="${tab === 'week'}" class="df-tab ${tab === 'week' ? 'active' : ''}" data-df-switch-tab="week">Week</button>
         </div>
         <div class="df-target-group" role="group" aria-label="Selection Target">
-          <button type="button" class="df-target-btn ${tm === 'grain' ? 'active' : ''}" data-df-target="grain" title="1-click selects entire Single Day, Week, Month, or Year">Whole Period</button>
-          <button type="button" class="df-target-btn ${tm === 'from' ? 'active' : ''}" data-df-target="from" title="Click picks From Date (Start)">From · <b>${esc(fp.dd)} ${esc(fp.mmm)} ${esc(String(fp.yyyy).slice(-2))}</b></button>
-          <button type="button" class="df-target-btn ${tm === 'to' ? 'active' : ''}" data-df-target="to" title="Click picks To Date (End)">To · <b>${esc(tp.dd)} ${esc(tp.mmm)} ${esc(String(tp.yyyy).slice(-2))}</b></button>
+          <button type="button" class="df-target-btn ${tm === 'grain' ? 'active' : ''}" data-df-target="grain" data-ui-tip="1-click selects entire Single Day, Week, Month, or Year">Whole Period</button>
+          <button type="button" class="df-target-btn ${tm === 'from' ? 'active' : ''}" data-df-target="from" data-ui-tip="Click picks From Date (Start)">From · <b>${esc(fp.dd)} ${esc(fp.mmm)} ${esc(String(fp.yyyy).slice(-2))}</b></button>
+          <button type="button" class="df-target-btn ${tm === 'to' ? 'active' : ''}" data-df-target="to" data-ui-tip="Click picks To Date (End)">To · <b>${esc(tp.dd)} ${esc(tp.mmm)} ${esc(String(tp.yyyy).slice(-2))}</b></button>
         </div>
       </div>
 
@@ -12311,12 +12742,12 @@
           <div class="cf-active-strip">
             <span class="cf-active-lbl">${TH_FUNNEL_SVG}<span>Active Column Filters:</span></span>
             ${activeEntries.map(([ck, spec]) => `
-              <button type="button" class="cf-active-pill" data-cf-clear-view="${esc(view)}" data-cf-clear-key="${esc(ck)}" title="Remove ${esc(getColLabel(ck))} filter">
+              <button type="button" class="cf-active-pill" data-cf-clear-view="${esc(view)}" data-cf-clear-key="${esc(ck)}" data-ui-tip="Remove ${esc(getColLabel(ck))} filter">
                 <span>${esc(getColLabel(ck))}: <b>${esc(formatFilterSpecHuman(spec))}</b></span>
                 <span class="cf-pill-x">✕</span>
               </button>
             `).join('')}
-            <button type="button" class="cf-clear-all-btn" data-cf-clear-all="${esc(view)}" title="Clear all column filters">✕ Reset (${fmtNum(filteredCount)}/${fmtNum(pool.length)})</button>
+            <button type="button" class="cf-clear-all-btn" data-cf-clear-all="${esc(view)}" data-ui-tip="Clear all column filters">✕ Reset (${fmtNum(filteredCount)}/${fmtNum(pool.length)})</button>
           </div>
         ` : ''}
       </div>
@@ -12456,9 +12887,9 @@
         <div class="cf-pop-coltools">
           <span class="cf-pop-coltools-lbl">Column Width</span>
           <div class="cf-pop-coltools-btns">
-            <button type="button" class="cf-pop-coltool-btn" id="cfPopNarrowBtn" title="Narrow column width">− Narrow</button>
-            <button type="button" class="cf-pop-coltool-btn" id="cfPopWidenBtn" title="Widen column width">+ Widen</button>
-            <button type="button" class="cf-pop-coltool-btn cf-pop-coltool-hide" id="cfPopHideColBtn" title="Hide this column (restore anytime via Columns menu)">Hide</button>
+            <button type="button" class="cf-pop-coltool-btn" id="cfPopNarrowBtn" data-ui-tip="Narrow column width">− Narrow</button>
+            <button type="button" class="cf-pop-coltool-btn" id="cfPopWidenBtn" data-ui-tip="Widen column width">+ Widen</button>
+            <button type="button" class="cf-pop-coltool-btn cf-pop-coltool-hide" id="cfPopHideColBtn" data-ui-tip="Hide this column (restore anytime via Columns menu)">Hide</button>
           </div>
         </div>
       ` : ''}
@@ -14602,7 +15033,7 @@
       const tag = cur.tagName;
       if (tag === 'STYLE' || tag === 'SCRIPT' || cur.hidden) return;
       if (cur.style && cur.style.display === 'none') return;
-      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id'))) return;
+      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id'))) return;
       if (tag === 'BR') { out += ' '; return; }
       const isBlock = tag === 'DIV' || tag === 'P' || tag === 'LI' || tag === 'SMALL' || tag === 'TR' || tag === 'SECTION' || tag === 'BLOCKQUOTE' || /^H[1-6]$/.test(tag);
       if (isBlock) out += ' ';
@@ -14683,7 +15114,7 @@
   }
 
   function exportBtn(panelId, name) {
-    return `<button type="button" class="btn" data-export-csv="${esc(panelId)}" data-export-name="${esc(name)}" title="Download the rows shown as CSV (Excel, UTF-8)">${ic('download')} CSV</button>`;
+    return `<button type="button" class="btn" data-export-csv="${esc(panelId)}" data-export-name="${esc(name)}" data-ui-tip="Download the rows shown as CSV (Excel, UTF-8)">${ic('download')} CSV</button>`;
   }
 
   function regNameMonogram(rawName) {
@@ -14706,7 +15137,7 @@
       .replace(/\s*\(All BUs\s*·\s*or type col:value\)/i, '')
       .replace(/\s*\(or type col:value\)/i, '')
       .replace(/\s*—\s*or type\s+[^.]+/i, '');
-    return `<input type="search" id="tableSearchInput" class="search-input" value="${esc(STATE.search)}" placeholder="${esc(cleanPh)}" title="Search any text or type column:value (e.g. type:Truck, method:Cash, cap:>=25)" autocomplete="off">`;
+    return `<input type="search" id="tableSearchInput" class="search-input" value="${esc(STATE.search)}" placeholder="${esc(cleanPh)}" data-ui-tip="Search any text or type column:value (e.g. type:Truck, method:Cash, cap:>=25)" autocomplete="off">`;
   }
 
   // ---- seats, roles & row-level security -------------------------------------
@@ -38376,8 +38807,10 @@
     const rows = warmOnly ? filteredRaw : sortRows(filteredRaw, 'raw', 'date', 'desc');
     const shown = warmOnly ? [] : rows.slice(0, shownCount('raw'));
     const canRawExp = Boolean(seatLens().expenses);
-    const activeOwnerChip = (!canRawExp && (STATE.rawOwnerFilter === 'owed' || STATE.rawOwnerFilter === 'advance')) ? 'all' : (STATE.rawOwnerFilter || 'all');
-    const activeTransChip = (!canRawExp && (STATE.rawTransFilter === 'owed' || STATE.rawTransFilter === 'advance')) ? 'all' : (STATE.rawTransFilter || 'all');
+    const activeOwnerChip = (!canRawExp && (STATE.rawOwnerFilter === 'owed' || STATE.rawOwnerFilter === 'advance' || STATE.rawOwnerFilter === 'no_whatsapp')) ? 'all' : (STATE.rawOwnerFilter || 'all');
+    const activeTransChip = (!canRawExp && (STATE.rawTransFilter === 'owed' || STATE.rawTransFilter === 'advance' || STATE.rawTransFilter === 'no_whatsapp')) ? 'all' : (STATE.rawTransFilter || 'all');
+    if (STATE.rawOwnerFilter !== activeOwnerChip && activeOwnerChip === 'all') STATE.rawOwnerFilter = 'all';
+    if (STATE.rawTransFilter !== activeTransChip && activeTransChip === 'all') STATE.rawTransFilter = 'all';
     const chip = (key, label) => `<button type="button" class="filter-chip ${STATE.chipFilter === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
     const ownerChip = (key, label) => `<button type="button" class="filter-chip ${activeOwnerChip === key ? 'active' : ''}" data-rawowner-chip="${esc(key)}">${label}</button>`;
     const transChip = (key, label) => `<button type="button" class="filter-chip ${activeTransChip === key ? 'active' : ''}" data-rawtrans-chip="${esc(key)}">${label}</button>`;
@@ -38738,15 +39171,23 @@
         });
       }
     }
+    const rawSupWaDir = canRawExp ? buildScopedMobileWhatsappDir('supplier', { ind: 'Manufacturing' }) : null;
+    const rawIsInternalSup = canRawExp ? buildInternalOrPartnerCounterpartyChecker() : null;
+    const isRawOwnerNoWa = r => Boolean(canRawExp && r && Number(r.quarry_rem || 0) > 0.005 && !rawIsInternalSup(r.supplier, r) && !rawSupWaDir.hasMobile(r.supplier));
+    const isRawTransNoWa = r => Boolean(canRawExp && r && Number(r.trans_rem || 0) > 0.005 && !rawIsInternalSup(r.supplier, r) && !rawSupWaDir.hasMobile(r.supplier));
     let soOwedCnt = 0, soAdvCnt = 0, soBundledCnt = 0;
+    const soNoWaKeys = new Set();
     for (let i = 0; i < siteOwnerAll.length; i++) {
       const r = siteOwnerAll[i];
       if (r.quarry_rem > 0.005) soOwedCnt += 1;
       else if (r.quarry_rem < -0.005) soAdvCnt += 1;
       if (r.quarry_bundled_loads > 0) soBundledCnt += 1;
+      if (isRawOwnerNoWa(r)) { const k = norm(r.supplier); if (k) soNoWaKeys.add(k); }
     }
+    const soNoWaCnt = soNoWaKeys.size;
     const rawOwnerPred = r => {
       if (activeOwnerChip === 'owed') return r.quarry_rem > 0.005;
+      if (activeOwnerChip === 'no_whatsapp') return isRawOwnerNoWa(r);
       if (activeOwnerChip === 'advance') return r.quarry_rem < -0.005;
       if (activeOwnerChip === 'bundled') return r.quarry_bundled_loads > 0;
       return true;
@@ -38773,6 +39214,7 @@
     const sumSoRem = isSoUnfiltered ? round2(legBrk.totals.quarry_rem) : round2(_sumSoRem);
 
     let trOwedCnt = 0, trAdvCnt = 0, trSupCnt = 0, trCustCnt = 0, trBothCnt = 0;
+    const trNoWaKeys = new Set();
     for (let i = 0; i < transPayAll.length; i++) {
       const r = transPayAll[i];
       if (r.trans_rem > 0.005) trOwedCnt += 1;
@@ -38780,9 +39222,12 @@
       if (Math.abs(r.trans_sup_cr) > 0.005 || r.trans_sup_loads > 0) trSupCnt += 1;
       if (Math.abs(r.trans_cust_cr) > 0.005 || r.trans_cust_loads > 0) trCustCnt += 1;
       if (r.trans_scope === 'Supplier + Customer') trBothCnt += 1;
+      if (isRawTransNoWa(r)) { const k = norm(r.supplier); if (k) trNoWaKeys.add(k); }
     }
+    const trNoWaCnt = trNoWaKeys.size;
     const rawTransPred = r => {
       if (activeTransChip === 'owed') return r.trans_rem > 0.005;
+      if (activeTransChip === 'no_whatsapp') return isRawTransNoWa(r);
       if (activeTransChip === 'advance') return r.trans_rem < -0.005;
       if (activeTransChip === 'sup_trans') return Math.abs(r.trans_sup_cr) > 0.005 || r.trans_sup_loads > 0;
       if (activeTransChip === 'cust_trans') return Math.abs(r.trans_cust_cr) > 0.005 || r.trans_cust_loads > 0;
@@ -39156,7 +39601,7 @@
             <span class="ph-sub">Source-site material credit accrued vs. supplier settlements allocated to the material leg</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <div class="chip-bar">${ownerChip('all', `All Site Owners (${siteOwnerAll.length})`)}${canRawExp ? `${ownerChip('owed', `Owed by Us (${soOwedCnt})`)}${ownerChip('advance', `Advance / Credit (${soAdvCnt})`)}` : ''}${soBundledCnt > 0 || activeOwnerChip === 'bundled' ? ownerChip('bundled', `Delivery Included (${soBundledCnt})`) : ''}</div>
+            <div class="chip-bar">${ownerChip('all', `All Site Owners (${siteOwnerAll.length})`)}${canRawExp ? `${ownerChip('owed', `Owed by Us (${soOwedCnt})`)}${ownerChip('no_whatsapp', `No WhatsApp # (${soNoWaCnt})`)}${ownerChip('advance', `Advance / Credit (${soAdvCnt})`)}` : ''}${soBundledCnt > 0 || activeOwnerChip === 'bundled' ? ownerChip('bundled', `Delivery Included (${soBundledCnt})`) : ''}</div>
             <span class="panel-meta" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               ${(canRawExp && canViewView('suppliers')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="suppliers">Suppliers &amp; Payables</button>' : ''}
               ${(canRawExp && canEnterForm('settlement')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-open-modal="settlement" data-prefill-leg="quarry">+ Supplier Settlement</button>' : ''}
@@ -39200,7 +39645,7 @@
                   </span>` : '';
                 return `
                 <tr class="rrow" data-rkey="suppliers" data-rid="${esc(r._rid)}">
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('suppliers', r.supplier, r.supplier, true), r.supplier)}${stmtActsHtml}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('suppliers', r.supplier, r.supplier, true), r.supplier)}${stmtActsHtml}${activeOwnerChip === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'supplier', partyName: r.supplier, ind: 'Manufacturing', panelId: 'rawSiteOwnersPanel', landlineRaw: rawSupWaDir ? rawSupWaDir.landline(r.supplier) : '' }) : ''}</td>
                   <td>${sitesCellHtml}</td>
                   <td><span class="badge ${basisCls}">${esc(r.supply_basis)}</span>${unpMatSupHtml}</td>
                   <td class="r">${fmtNum(r.quarry_loads)}</td>
@@ -39233,7 +39678,7 @@
             <span class="ph-sub">Combined inbound supplier-site transport and outbound 3rd-party customer delivery transport vs. transportation settlements</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <div class="chip-bar">${transChip('all', `All Transporters (${transPayAll.length})`)}${canRawExp ? `${transChip('owed', `Owed by Us (${trOwedCnt})`)}${transChip('advance', `Advance / Credit (${trAdvCnt})`)}` : ''}${transChip('sup_trans', `Supplier Trans (${trSupCnt})`)}${transChip('cust_trans', `Customer Trans (${trCustCnt})`)}${trBothCnt > 0 || activeTransChip === 'both_legs' ? transChip('both_legs', `Both Legs (${trBothCnt})`) : ''}</div>
+            <div class="chip-bar">${transChip('all', `All Transporters (${transPayAll.length})`)}${canRawExp ? `${transChip('owed', `Owed by Us (${trOwedCnt})`)}${transChip('no_whatsapp', `No WhatsApp # (${trNoWaCnt})`)}${transChip('advance', `Advance / Credit (${trAdvCnt})`)}` : ''}${transChip('sup_trans', `Supplier Trans (${trSupCnt})`)}${transChip('cust_trans', `Customer Trans (${trCustCnt})`)}${trBothCnt > 0 || activeTransChip === 'both_legs' ? transChip('both_legs', `Both Legs (${trBothCnt})`) : ''}</div>
             <span class="panel-meta" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               <button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-scroll-panel="rawSalesHaulPanel">3P Customer Tickets</button>
               ${(canRawExp && canViewView('suppliers')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="suppliers">Suppliers &amp; Payables</button>' : ''}
@@ -39279,7 +39724,7 @@
                   : '';
                 return `
                 <tr class="rrow" data-rkey="suppliers" data-rid="${esc(r._rid)}">
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('suppliers', r.supplier, r.supplier, true), r.supplier)}${stmtTrActsHtml}${fleetDedHtml}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('suppliers', r.supplier, r.supplier, true), r.supplier)}${stmtTrActsHtml}${fleetDedHtml}${activeTransChip === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'supplier', partyName: r.supplier, ind: 'Manufacturing', panelId: 'rawTransPayPanel', landlineRaw: rawSupWaDir ? rawSupWaDir.landline(r.supplier) : '' }) : ''}</td>
                   <td><span class="badge ${scopeCls}">${esc(r.trans_scope)}</span>${unpHaulSupHtml}</td>
                   <td class="r">${r.trans_sup_loads ? fmtNum(r.trans_sup_loads) : '—'}</td>
                   <td class="r">${r.trans_cust_loads ? fmtNum(r.trans_cust_loads) : '—'}</td>
@@ -49093,7 +49538,7 @@
     const canArBooks = Boolean(seatLens().books);
     const canTax = canSeeTaxBreakdown();
     const showTaxCols = canTax && Boolean(STATE.showSalesTaxBreakdown);
-    if (!canArBooks && (STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60')) {
+    if (!canArBooks && (STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'no_whatsapp')) {
       STATE.chipFilter = 'all';
     }
     if (!canTax && (STATE.chipFilter === 'vat_rec' || STATE.chipFilter === 'vat_reg' || /^vat/i.test(String(STATE.chipFilter || '')))) {
@@ -49124,18 +49569,28 @@
         vat_receivable: round2(Number(c.vat_receivable || 0))
       };
     });
+    const custWaDir = canArBooks ? buildScopedMobileWhatsappDir('customer', { ind: 'Manufacturing' }) : null;
+    const custIsInternal = canArBooks ? buildInternalOrPartnerCounterpartyChecker() : null;
+    const isNoWaCust = c => Boolean(canArBooks && c && Number(c.ar_balance || 0) > 0.005 && !custIsInternal(c.Customer, c) && !custWaDir.hasMobile(c.Customer));
+    const noWaCustSet = new Set();
+    if (canArBooks) {
+      custAll.forEach(c => { if (isNoWaCust(c)) { const k = norm(c.Customer); if (k) noWaCustSet.add(k); } });
+    }
+    const noWaCustCount = noWaCustSet.size;
     const custOverdueAmt = c => c.ar_overdue != null ? Number(c.ar_overdue || 0) : ((c.ar_31_60 != null || c.ar_60_plus != null) ? (Number(c.ar_31_60 || 0) + Number(c.ar_60_plus || 0)) : Math.max(0, Number(c.ar_balance || 0) - Number(c.ar_current || 0)));
     const isOverdueArCust = c => Number(c.ar_balance || 0) > 0 && custOverdueAmt(c) > 0.005;
     const isCurrentArCust = c => Number(c.ar_balance || 0) > 0 && custOverdueAmt(c) <= 0.005;
-    const custs = sortRows(custAll.filter(c => {
+    const custFiltered = custAll.filter(c => {
       if (q && !String(c.Customer || '').toLowerCase().includes(q)) return false;
       if (STATE.chipFilter === 'open_ar') return Number(c.ar_balance || 0) > 0;
+      if (STATE.chipFilter === 'no_whatsapp') return isNoWaCust(c);
       if (STATE.chipFilter === 'current_ar') return isCurrentArCust(c);
       if (STATE.chipFilter === 'overdue_ar') return isOverdueArCust(c);
       if (STATE.chipFilter === 'overdue60') return Number(c.ar_60_plus || 0) > 0;
       if (STATE.chipFilter === 'vat_reg') return c['VAT Registered'] === 'Yes' || Number(c.sales_vat || 0) > 0;
       return true;
-    }), 'custs', 'ar_balance', 'desc');
+    });
+    const custs = sortRows(custFiltered, 'custs', 'ar_balance', 'desc');
     const shownCusts = custs.slice(0, shownCount('custs'));
     const openArCustSet = new Set(custAll.filter(c => Number(c.ar_balance || 0) > 0).map(c => norm(c.Customer)));
     const currentArCustSet = new Set(custAll.filter(isCurrentArCust).map(c => norm(c.Customer)));
@@ -49151,6 +49606,7 @@
       if (STATE.chipFilter === 'settlement_only') return receiptKind(r) === 'Settlement';
       if (STATE.chipFilter === 'vat_rec') return receiptKind(r) === 'VAT received';
       if (STATE.chipFilter === 'open_ar') return openArCustSet.has(norm(r.customer));
+      if (STATE.chipFilter === 'no_whatsapp') return noWaCustSet.has(norm(r.customer));
       if (STATE.chipFilter === 'current_ar') return currentArCustSet.has(norm(r.customer));
       if (STATE.chipFilter === 'overdue_ar') return overdueArCustSet.has(norm(r.customer));
       if (STATE.chipFilter === 'overdue60') return over60CustSet.has(norm(r.customer));
@@ -49227,7 +49683,7 @@
     const over60Pct = Math.max(0, Math.min(100, (ar60 / arBucketTot) * 100));
     const openCustCount = custAll.filter(c => Number(c.ar_balance || 0) > 0).length;
     const over60CustCount = custAll.filter(c => Number(c.ar_60_plus || 0) > 0).length;
-    const isCustFiltered = Boolean(q || STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'vat_reg');
+    const isCustFiltered = Boolean(q || STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'no_whatsapp' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'vat_reg');
     const bucketSrc = isCustFiltered ? custs : custAll;
     const sumCustField = fld => round2(bucketSrc.reduce((s, r) => s + Number(r[fld] || 0), 0));
     const useCustSums = isCustFiltered || (k.ar_current == null && k.ar_balance == null);
@@ -49480,7 +49936,7 @@
         </div>
         ${canArBooks ? `
         <div class="table-toolbar" style="padding-top:6px;padding-bottom:6px">
-          <div class="chip-bar">${chip('all', 'All')}${chip('open_ar', 'Open AR')}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}</div>
+          <div class="chip-bar">${chip('all', 'All')}${chip('open_ar', 'Open AR')}${chip('no_whatsapp', `No WhatsApp # (${noWaCustCount})`)}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}</div>
         </div>` : ''}
         ${renderColFilterBar('custs')}
         <div class="table-wrap">
@@ -49494,7 +49950,7 @@
             <tbody>
               ${shownCusts.map(c => `
                 <tr class="rrow" data-rkey="customers" data-rid="${esc((customerInfo(c.Customer) || {}).id || c.Customer)}">
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('customers', c.Customer, c.Customer, true), c.Customer)}${appCell(customerInfo(c.Customer) || { id: c.Customer, name: c.Customer }, 'customers')}${renderCustStmtActionsHtml(c.Customer, 'custPanel', canArBooks)}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('customers', c.Customer, c.Customer, true), c.Customer)}${appCell(customerInfo(c.Customer) || { id: c.Customer, name: c.Customer }, 'customers')}${renderCustStmtActionsHtml(c.Customer, 'custPanel', canArBooks)}${STATE.chipFilter === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: c.Customer, ind: 'Manufacturing', panelId: 'custPanel', landlineRaw: custWaDir ? custWaDir.landline(c.Customer) : '' }) : ''}</td>
                   ${showTaxCols
                     ? `<td>${c['VAT Registered'] === 'Yes' ? '<span class="badge badge-info">11% VAT</span>' : '<span class="mu">No</span>'} <span class="mono mu" style="font-size:10px">· ${fmtNum(c.credit_days || 30)}d${canArBooks && c.credit_limit > 0 ? ' / ' + fmtUSDk(c.credit_limit) : ''}</span></td>`
                     : `<td><span class="mono">${fmtNum(c.credit_days || 30)}d${canArBooks && c.credit_limit > 0 ? ' · ' + fmtUSDk(c.credit_limit) : ''}</span></td>`}
@@ -49603,6 +50059,12 @@
     const m = getModel();
     const q = STATE.search.trim().toLowerCase();
     const hasApRange = Boolean(periodRange(STATE.period));
+    const supInd = typeof getActiveIndustry === 'function' ? getActiveIndustry() : 'Manufacturing';
+    const supLens = seatLens();
+    const canSupApWa = Boolean(supLens && (supLens.expenses || supLens.books));
+    if (!canSupApWa && STATE.chipFilter === 'no_whatsapp') STATE.chipFilter = 'all';
+    const supWaDir = canSupApWa ? buildScopedMobileWhatsappDir('supplier', { ind: supInd }) : null;
+    const supIsInternal = canSupApWa ? buildInternalOrPartnerCounterpartyChecker() : null;
 
     const scopeExpForAp = filterRecords(SEED.records.expenses || [], { ignoreSearch: true });
     const cashExpBySup = new Map();
@@ -49691,9 +50153,16 @@
       return Boolean(opApData && opApData.bySupNorm && opApData.bySupNorm.has(normSupPayable(s.Supplier)));
     }).map(s => normSupPayable(s.Supplier)).filter(Boolean));
     const overpaidSupCnt = overpaidSupSet.size;
-    const sups = sortRows(supAll.filter(s => {
+    const isNoWaSup = s => Boolean(canSupApWa && s && Number(s.ap_balance || 0) > 0.005 && !supIsInternal(s.Supplier, s) && !supWaDir.hasMobile(s.Supplier));
+    const noWaSupSet = new Set();
+    if (canSupApWa) {
+      supAll.forEach(s => { if (isNoWaSup(s)) { const k = norm(s.Supplier); if (k) noWaSupSet.add(k); } });
+    }
+    const noWaSupCount = noWaSupSet.size;
+    const supsFiltered = supAll.filter(s => {
       if (q && !String(s.Supplier || '').toLowerCase().includes(q) && !String(s.role || '').toLowerCase().includes(q)) return false;
       if (STATE.chipFilter === 'open_ap') return Number(s.ap_balance || 0) > 0;
+      if (STATE.chipFilter === 'no_whatsapp') return isNoWaSup(s);
       if (STATE.chipFilter === 'overpaid_ap') return overpaidSupSet.has(normSupPayable(s.Supplier));
       if (STATE.chipFilter === 'mat_leg') return Number(s.ap_material || 0) > 0;
       if (STATE.chipFilter === 'haul_leg') return Number(s.ap_haulage || 0) > 0;
@@ -49701,7 +50170,8 @@
       if (STATE.chipFilter === 'cash_vendor') return Math.abs(Number(s.cash_expense || 0)) > 0.005;
       if (STATE.chipFilter === 'iva_sup') return s.IVA === 'Yes';
       return true;
-    }), 'sups', 'ap_balance', 'desc');
+    });
+    const sups = sortRows(supsFiltered, 'sups', 'ap_balance', 'desc');
     const shownSups = sups.slice(0, shownCount('sups'));
     const openApSupSet = new Set(supAll.filter(s => Number(s.ap_balance || 0) > 0).map(s => norm(s.Supplier)));
     const matLegSupSet = new Set(supAll.filter(s => Number(s.ap_material || 0) > 0).map(s => norm(s.Supplier)));
@@ -49718,6 +50188,7 @@
       if (STATE.chipFilter === 'payments_only') return settlementKind(r) === 'Payment';
       if (STATE.chipFilter === 'vat_paid') return settlementKind(r) === 'VAT paid';
       if (STATE.chipFilter === 'open_ap') return openApSupSet.has(norm(r.supplier));
+      if (STATE.chipFilter === 'no_whatsapp') return noWaSupSet.has(norm(r.supplier));
       if (STATE.chipFilter === 'overpaid_ap') return overpaidSupSet.has(normSupPayable(r.supplier));
       if (STATE.chipFilter === 'mat_leg') return matLegSupSet.has(norm(r.supplier));
       if (STATE.chipFilter === 'haul_leg') return haulLegSupSet.has(norm(r.supplier));
@@ -49955,7 +50426,7 @@
           <div class="panel-head" style="flex-wrap:wrap;gap:8px">
             <div class="panel-title"><span>UNIFIED SUPPLIER, HAULER &amp; VENDOR 3-LEG AP + CASH SPEND SUB-LEDGER (${fmtNum(sups.length)} COUNTERPARTIES)</span></div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <div class="chip-bar">${chip('all', `All (${supAll.length})`)}${chip('open_ap', `Open AP (${openSupCount})`)}${overpaidSupCnt > 0 ? chip('overpaid_ap', `Overpaid (${overpaidSupCnt})`) : ''}${chip('mat_leg', `Leg 1 Material (${matLegSupSet.size})`)}${chip('haul_leg', `Leg 2 Transport (${haulLegSupSet.size})`)}${chip('exp_leg', `Leg 3 Credit Exp. (${expLegSupSet.size})`)}${chip('cash_vendor', `Cash Vendors (${cashSupSet.size})`)}${chip('iva_sup', `IVA (${ivaSupCount})`)}</div>
+              <div class="chip-bar">${chip('all', `All (${supAll.length})`)}${chip('open_ap', `Open AP (${openSupCount})`)}${canSupApWa ? chip('no_whatsapp', `No WhatsApp # (${noWaSupCount})`) : ''}${overpaidSupCnt > 0 ? chip('overpaid_ap', `Overpaid (${overpaidSupCnt})`) : ''}${chip('mat_leg', `Leg 1 Material (${matLegSupSet.size})`)}${chip('haul_leg', `Leg 2 Transport (${haulLegSupSet.size})`)}${chip('exp_leg', `Leg 3 Credit Exp. (${expLegSupSet.size})`)}${chip('cash_vendor', `Cash Vendors (${cashSupSet.size})`)}${chip('iva_sup', `IVA (${ivaSupCount})`)}</div>
               <span class="panel-meta" style="display:flex;gap:6px;align-items:center">${exportBtn('supPanel', 'Unified_Supplier_3Leg_AP_And_Cash')}</span>
             </div>
           </div>
@@ -49988,7 +50459,7 @@
                     </span>` : '';
                   return `
                   <tr class="${isUnassigned ? '' : 'rrow'}" ${isUnassigned ? '' : `data-rkey="suppliers" data-rid="${esc((supObj || {}).id || s.Supplier)}"`}>
-                    <td${isUnassigned ? '' : ' class="td-raw-leg-party"'}>${isUnassigned ? `<span class="mu">${esc(s.Supplier)}</span>` : `${wrapMonogramNameHtml(relLink('suppliers', s.Supplier, s.Supplier, true), s.Supplier)}${appCell(supObj || { id: s.Supplier, name: s.Supplier }, 'suppliers')}${supStmtActsHtml}`}</td>
+                    <td${isUnassigned ? '' : ' class="td-raw-leg-party"'}>${isUnassigned ? `<span class="mu">${esc(s.Supplier)}</span>` : `${wrapMonogramNameHtml(relLink('suppliers', s.Supplier, s.Supplier, true), s.Supplier)}${appCell(supObj || { id: s.Supplier, name: s.Supplier }, 'suppliers')}${supStmtActsHtml}${STATE.chipFilter === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'supplier', partyName: s.Supplier, ind: supInd, panelId: 'supPanel', landlineRaw: supWaDir ? supWaDir.landline(s.Supplier) : '' }) : ''}`}</td>
                     <td><span class="badge ${roleCls}">${esc(s.role || 'Supplier')}</span></td>
                     <td>${s.IVA === 'Yes' ? '<span class="badge badge-info">IVA</span>' : '—'}</td>
                     <td class="r">${fmtNum(s.raw_loads)}</td>
@@ -52684,7 +53155,7 @@
     return out.replace(/\s+/g, ' ').trim();
   }
 
-  const CLEAN_DOMAIN_CELL_REJECT_SELECTOR = '.att-inline-badge, .sr-only, .ind-agr-pill, .raw-leg-stmt-actions, .rep-shift-ico, .re-area-missing-badge, .re-mof-missing-pill, button, .void-btn, .tkt-print-mini, .btn-ind-wf, input, select, .row-sel-dot, [data-row-sel]';
+  const CLEAN_DOMAIN_CELL_REJECT_SELECTOR = '.att-inline-badge, .sr-only, .ind-agr-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .rep-shift-ico, .re-area-missing-badge, .re-mof-missing-pill, button, .void-btn, .tkt-print-mini, .btn-ind-wf, input, select, .row-sel-dot, [data-row-sel]';
 
   function cleanDomainCellText(tdEl) {
     return walkBlockSeparatedCellText(tdEl, CLEAN_DOMAIN_CELL_REJECT_SELECTOR, false);
@@ -57591,7 +58062,7 @@
                   <td>${esc(formatPayrollMonthLabel(e._backpay_to))}</td>
                   <td class="r"><b>${fmtSignedUSD(Number(e._backpay_usd || 0), 2)}</b></td>
                   ${anyLbp ? `<td class="r">${Number(e._backpay_lbp || 0) ? fmtNum(Number(e._backpay_lbp), 0) : ''}</td>` : ''}
-                  <td class="mono">${esc(String(e._backpay_on).slice(0, 10))}</td>
+                  <td class="mono">${esc(fmtDateDMY(String(e._backpay_on).slice(0, 10)))}</td>
                   <td class="r" data-bp-owed>${owedCell(st, e)}</td>
                   <td class="r">${!isNegNotice(e) && canPay && st && st.open ? `<button type="button" class="btn btn-sm" data-pay-backpay-staff="${esc(e.staff || '')}" data-pay-backpay-company="${esc(e.company || 'WTC')}">Pay Back Pay</button>` : ''}</td>
                 </tr>`;
@@ -58590,10 +59061,10 @@
               </thead>
               <tbody>
                 ${shownAttStaff.map(r => `
-                  <tr class="rrow" data-rkey="employments" data-rid="${esc(r.staff)}">
+                  <tr class="rrow${r.is_active ? '' : ' is-ended-row'}" data-rkey="employments" data-rid="${esc(r.staff)}">
                     <td>${wrapMonogramNameHtml(relLink('employments', r.staff, r.staff, true), r.staff)}</td>
                     <td>${coBadge(r.company)}</td>
-                    <td><span class="badge ${r.is_active ? 'badge-ok' : 'badge-warn'}">${esc(r.contract_status)}</span></td>
+                    <td><span class="badge ${r.is_active ? 'badge-ok' : 'badge-muted'}">${esc(r.contract_status)}</span></td>
                     <td class="r">${fmtNum(r.logs_cnt, 0)}</td>
                     <td class="r">${r.ot_hrs ? `<strong>${fmtAttHrsCell(r.ot_hrs)}</strong>` : '<span class="mu">—</span>'}</td>
                     ${canShowAttDollars ? `<td class="r">${r.att_ot_pay ? `<strong>${fmtUSD(r.att_ot_pay, 2)}</strong>` : '<span class="mu">—</span>'}</td>` : ''}
@@ -58613,11 +59084,11 @@
                 <tr>
                   <td colspan="3"><b>TOTAL (${fmtNum(filteredAttStaff.length)} STAFF)</b></td>
                   <td class="r"><b>${fmtNum(filteredAttStaff.reduce((a, r) => a + r.logs_cnt, 0), 0)}</b></td>
-                  <td class="r"><b>${fmtAttHrs(filteredAttStaff.reduce((a, r) => a + r.ot_hrs, 0))}</b></td>
+                  <td class="r"><b>${fmtAttHrsCell(filteredAttStaff.reduce((a, r) => a + r.ot_hrs, 0))}</b></td>
                   ${canShowAttDollars ? `<td class="r"><b>${fmtUSD(filteredAttStaff.reduce((a, r) => a + r.att_ot_pay, 0), 2)}</b></td>` : ''}
                   <td class="r"><b>${fmtNum(filteredAttStaff.reduce((a, r) => a + (r.trip_ot_cnt || 0), 0), 0)}</b></td>
                   ${canShowAttDollars ? `<td class="r"><b>${fmtUSD(filteredAttStaff.reduce((a, r) => a + r.trip_ot_pay, 0), 2)}</b></td>` : ''}
-                  <td class="r"><b>${fmtAttHrs(filteredAttStaff.reduce((a, r) => a + r.late_hrs, 0))}</b></td>
+                  <td class="r"><b>${fmtAttHrsCell(filteredAttStaff.reduce((a, r) => a + r.late_hrs, 0))}</b></td>
                   ${canShowAttDollars ? `<td class="r"><b>${fmtUSD(filteredAttStaff.reduce((a, r) => a + r.late_ded, 0), 2)}</b></td>` : ''}
                   <td class="r"><b>${fmtNum(filteredAttStaff.reduce((a, r) => a + r.rec_absent_days, 0), 1)}</b></td>
                   <td class="r"><b>${fmtNum(filteredAttStaff.reduce((a, r) => a + r.vac_days + r.sick_days, 0), 1)}</b></td>
@@ -58703,7 +59174,7 @@
                 ${wsCanAssign && wrongAssignable > 1 ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"><button type="button" class="btn btn-primary ws-assign-all-btn" data-ws-assign-all="1">Assign All</button></div>` : ''}
               </div>
               <div class="table-wrap">
-                <table class="ledger-table" id="wrongShiftTable">
+                <table class="ledger-table" id="wrongShiftTable" data-no-col-mgr="1">
                   <thead>
                     <tr>
                       <th>Staff Member</th>
@@ -58718,12 +59189,12 @@
                   <tbody>
                     ${wrongShiftRows.map(r => `
                       <tr data-ws-wrong-staff="${esc(r.staff)}" data-ws-wrong-co="${esc(r.company)}" data-ws-wrong-shift="${esc(r.targetId)}">
-                        <td><strong>${esc(r.staff)}</strong></td>
+                        <td>${wrapMonogramNameHtml(esc(r.staff), r.staff)}</td>
                         ${wrongShowCo ? `<td>${coBadge(r.company)}</td>` : ''}
-                        <td>${esc(r.onName || '-')}<div class="drv-sub">${r.onHow === 'default' ? '<span>Company Default</span>' : '<span>Assigned</span>'}</div></td>
+                        <td>${r.onName ? esc(r.onName) : '<span class="mu">—</span>'}<div class="drv-sub">${r.onHow === 'default' ? '<span>Company Default</span>' : '<span>Assigned</span>'}</div></td>
                         <td><strong>${esc(r.targetName)}</strong> <span class="mono">${esc(r.targetWin)}</span></td>
                         <td class="r mono">${fmtNum(r.days, 0)} / ${fmtNum(r.clocked, 0)} <small>(${fmtNum(r.share, 0)}%)</small></td>
-                        <td class="mono">${r.typIn != null && r.typOut != null ? `${wsHm(r.typIn)} / ${wsHm(r.typOut)}` : '-'}</td>
+                        <td class="mono">${r.typIn != null && r.typOut != null ? `${wsHm(r.typIn)} / ${wsHm(r.typOut)}` : '<span class="mu">—</span>'}</td>
                         ${wsCanAssign ? `<td class="r"><button type="button" class="btn kiosk-mini-btn ws-assign-btn" data-ws-assign="1">Assign</button></td>` : ''}
                       </tr>
                     `).join('')}
@@ -59063,7 +59534,7 @@
                   const ended = l.end_date && String(l.end_date) < today;
                   const effDaily = l.daily_rate_eff != null ? l.daily_rate_eff : siteAllowanceDailyUsd(l, fxRate);
                   return `
-                  <tr class="rrow ${ended ? 'pbi-row-amber' : ''}" data-rkey="logistics_allowances" data-rid="${esc(l.id)}">
+                  <tr class="rrow ${ended ? 'is-ended-row' : ''}" data-rkey="logistics_allowances" data-rid="${esc(l.id)}">
                     <td><strong>${relLink('employments', l.staff, l.staff, true)}</strong>${appCell(l, 'logistics_allowances')}</td>
                     <td>${coBadge(l.company || 'WTC')}</td>
                     <td>${l.site ? relLink('sites', l.site) : '—'}</td>
@@ -59122,6 +59593,33 @@
       const saShown = saSorted.slice(0, shownCount('pay_sa'));
       const saActiveCount = saColFiltered.filter(sa => sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today)).length;
       const saWithEquipCount = saColFiltered.filter(sa => Boolean(sa.equipment)).length;
+      const empRoleByKey = new Map();
+      const _pickEmpRole = (stName, coName, roleVal, isAct) => {
+        const rClean = String(roleVal || '').trim();
+        if (!rClean || /^General Labour$/i.test(rClean)) return;
+        const sk = norm(stName || '');
+        if (!sk) return;
+        const ck = norm(coName || 'WTC');
+        const key = `${ck}|${sk}`;
+        const prev = empRoleByKey.get(key);
+        if (!prev || (isAct && !prev.isAct)) empRoleByKey.set(key, { role: rClean, isAct: Boolean(isAct) });
+        const barePrev = empRoleByKey.get(sk);
+        if (!barePrev || (isAct && !barePrev.isAct)) empRoleByKey.set(sk, { role: rClean, isAct: Boolean(isAct) });
+      };
+      saBase.forEach(sa => {
+        const isAct = sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today);
+        _pickEmpRole(sa.staff, sa.company || 'WTC', sa.role, isAct);
+      });
+      ((SEED.records && SEED.records.company_drivers) || []).forEach(cd => {
+        if (!cd || cd.voided) return;
+        if (cd.company && !saAllowedCos.includes(cd.company)) return;
+        if (STATE.company !== 'manufacturing-group' && !String(STATE.company || '').startsWith('industry:')) {
+          const wantCo = COMPANY_BU_MATCH[STATE.company] || STATE.company;
+          if (cd.company && norm(cd.company) !== norm(wantCo)) return;
+        }
+        const isAct = cd.status !== 'Ended' && (!cd.end_date || String(cd.end_date).slice(0, 10) >= today);
+        _pickEmpRole(cd.staff || cd.driver, cd.company || 'WTC', 'Driver', isAct);
+      });
       const contractsVisualsHtml = (window.MFG_PBI && typeof window.MFG_PBI.renderContractsVisualsSection === 'function')
         ? window.MFG_PBI.renderContractsVisualsSection({
             empAll: filteredEmp,
@@ -59150,7 +59648,7 @@
                 ${chip('app', 'App-entered')}
               </div>
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
               <button type="button" class="btn btn-ghost-bar" data-nav-jump="reg_staff">${ic('reg_staff')} Staff Registry (All BUs)</button>
               <button type="button" class="btn btn-ghost-bar" data-nav-jump="reg_roles">${ic('reg_roles')} Staff Roles</button>
               ${canViewView('payroll_allowances') ? `<button type="button" class="btn btn-ghost-bar" data-nav-jump="payroll_allowances">${ic('payroll_allowances')} Site Transport (${fmtNum(logAll.length)})</button>` : ''}
@@ -59187,15 +59685,18 @@
                     const stActive = empCf.status === stQfVal;
                     const pmQfVal = '=' + lbl;
                     const pmActive = empCf.permit_status === pmQfVal;
+                    const smRole = (smRec && smRec.role && !/^General Labour$/i.test(smRec.role)) ? smRec.role : '';
+                    const empRoleHit = empRoleByKey.get(`${norm(e.company || 'WTC')}|${norm(e.staff || '')}`) || empRoleByKey.get(norm(e.staff || ''));
+                    const empRole = e.role || smRole || (empRoleHit && empRoleHit.role) || '';
                     return `
-                  <tr class="rrow ${ended ? 'pbi-row-amber' : ''}" data-rkey="employments" data-rid="${esc(e.id)}">
+                  <tr class="rrow ${ended ? 'is-ended-row' : (isPend ? 'pbi-row-amber' : '')}" data-rkey="employments" data-rid="${esc(e.id)}">
                     <td>${wrapMonogramNameHtml(esc(e.staff), e.staff)}${appCell(e, 'employments')}${packBtn}</td>
                     <td>${coBadge(e.company)}</td>
-                    <td>${e.role ? relLink('staff_roles', e.role) : '-'}</td>
+                    <td>${empRole ? relLink('staff_roles', empRole) : '<span class="mu">—</span>'}</td>
                     <td>${esc(e.type || 'Staff')}</td>
                     <td class="mono">${esc(fmtDateDMY(e.start_date))}</td>
                     <td class="mono">${esc(e.end_date ? fmtDateDMY(e.end_date) : 'Open')}</td>
-                    <td><span class="badge ${ended ? 'badge-warn' : 'badge-ok'} is-quick-filterable${stActive ? ' is-qf-active' : ''}" data-quick-col-filter="pay_emp" data-qcf-col="status" data-qcf-val="${esc(stQfVal)}" data-ui-tip="Click to filter column (click again to clear)">${esc(stLbl)}</span></td>
+                    <td><span class="badge ${ended ? 'badge-muted' : 'badge-ok'} is-quick-filterable${stActive ? ' is-qf-active' : ''}" data-quick-col-filter="pay_emp" data-qcf-col="status" data-qcf-val="${esc(stQfVal)}" data-ui-tip="Click to filter column (click again to clear)">${esc(stLbl)}</span></td>
                     <td><div class="emp-compliance-cell"><span class="badge permit-status-badge permit-tier-${esc((ev && ev.tier) || 'none')} ${cls} is-quick-filterable${pmActive ? ' is-qf-active' : ''}" data-quick-col-filter="pay_emp" data-qcf-col="permit_status" data-qcf-val="${esc(pmQfVal)}" data-ui-tip="Click to filter column (click again to clear)">${esc(lbl)}</span></div></td>`;
                   })()}
                     <td class="r">${fmtNum(e.working_days || 26, 0)}d</td>
@@ -59203,9 +59704,9 @@
                     <td class="r">${fmtNum(vacVal, vacVal % 1 ? 1 : 0)}d</td>
                     <td class="r">${fmtNum(e.overtime_multiplier || 1.5, 1)}×</td>
                     ${canShowAttDollars ? `<td class="r">${isPend ? `<span class="badge badge-warn">Pending ($0.00)</span>${canSetPendingSal ? ` <button type="button" class="btn btn-primary" style="padding:2px 8px;font-size:10.5px;margin-left:4px" data-set-pending-salary-id="${esc(e.id)}">$ Enter Salary</button>` : ''}` : fmtUSD(baseVal, 2)}</td>
-                    <td class="r">${reimbVal ? fmtUSD(reimbVal, 2) : '-'}</td>
+                    <td class="r">${reimbVal ? fmtUSD(reimbVal, 2) : '<span class="mu">—</span>'}</td>
                     <td class="r">${isPend ? '<span class="mu">$0.00</span>' : `<strong>${fmtUSD(pkgVal, 2)}</strong>`}</td>
-                    <td class="r">${dedVal ? `${fmtUSD(dedVal, 2)}/d` : '-'}</td>` : ''}
+                    <td class="r">${dedVal ? `${fmtUSD(dedVal, 2)}/d` : '<span class="mu">—</span>'}</td>` : ''}
                   </tr>`;
                 }).join('') || emptyRow(canShowAttDollars ? 16 : 12, 'No contracts match filter')}
                 ${showMoreRow('pay_emp', filteredEmp.length, canShowAttDollars ? 16 : 12)}
@@ -59216,7 +59717,7 @@
                   ${canShowAttDollars ? `<td class="r"><b>${fmtUSD(filteredEmp.reduce((a, e) => a + empContractMonthlyUsd(e, fxRate), 0), 2)}</b></td>
                   <td class="r"><b>${fmtUSD(filteredEmp.reduce((a, e) => a + empContractReimbUsd(e, fxRate), 0), 2)}</b></td>
                   <td class="r"><b>${fmtUSD(filteredEmp.reduce((a, e) => a + empContractPackageUsd(e, fxRate), 0), 2)}</b></td>
-                  <td class="r"><b>${(() => { const dRows = filteredEmp.filter(e => empContractDedUsd(e, fxRate) > 0); return dRows.length ? ('Avg ' + fmtUSD(dRows.reduce((a, e) => a + empContractDedUsd(e, fxRate), 0) / dRows.length, 2) + '/d') : '-'; })()}</b></td>` : ''}
+                  <td class="r"><b>${(() => { const dRows = filteredEmp.filter(e => empContractDedUsd(e, fxRate) > 0); return dRows.length ? ('Avg ' + fmtUSD(dRows.reduce((a, e) => a + empContractDedUsd(e, fxRate), 0) / dRows.length, 2) + '/d') : '—'; })()}</b></td>` : ''}
                 </tr>
               </tfoot>
             </table>
@@ -59248,16 +59749,16 @@
                   const ended = sa.status === 'Ended' || Boolean(sa.end_date && String(sa.end_date).slice(0, 10) < today);
                   const rCat = sa.role_category || resolveRoleCategory(sa.role, '');
                   return `
-                  <tr class="rrow ${ended ? 'pbi-row-amber' : ''}" data-rkey="staff_assignments" data-rid="${esc(sa.id)}">
-                    <td><strong>${relLink('staff_members', sa.staff, sa.staff, true)}</strong>${appCell(sa, 'staff_assignments')}</td>
+                  <tr class="rrow ${ended ? 'is-ended-row' : ''}" data-rkey="staff_assignments" data-rid="${esc(sa.id)}">
+                    <td>${wrapMonogramNameHtml(relLink('staff_members', sa.staff, sa.staff, true), sa.staff)}${appCell(sa, 'staff_assignments')}</td>
                     <td>${coBadge(sa.company || 'WTC')}</td>
-                    <td>${sa.role ? relLink('staff_roles', sa.role) : '-'}</td>
-                    <td>${rCat ? `<span class="badge badge-neutral">${esc(rCat)}</span>` : '-'}</td>
-                    <td class="mono">${sa.equipment ? relLink('equipment', sa.equipment) : '-'}</td>
+                    <td>${sa.role ? relLink('staff_roles', sa.role) : '<span class="mu">—</span>'}</td>
+                    <td>${rCat ? `<span class="badge badge-neutral">${esc(rCat)}</span>` : '<span class="mu">—</span>'}</td>
+                    <td class="mono">${sa.equipment ? relLink('equipment', sa.equipment) : '<span class="mu">—</span>'}</td>
                     <td class="mono">${esc(fmtDateDMY(sa.start_date))}</td>
                     <td class="mono">${esc(sa.end_date ? fmtDateDMY(sa.end_date) : 'Open')}</td>
-                    <td><span class="badge ${ended ? 'badge-warn' : 'badge-ok'}">${ended ? 'Ended' : 'Active'}</span></td>
-                    <td>${esc(sa.notes || '-')}</td>
+                    <td><span class="badge ${ended ? 'badge-muted' : 'badge-ok'}">${ended ? 'Ended' : 'Active'}</span></td>
+                    <td>${sa.notes ? esc(sa.notes) : '<span class="mu">—</span>'}</td>
                   </tr>`;
                 }).join('') || emptyRow(9, 'No staff role & equipment assignments match filter')}
                 ${showMoreRow('pay_sa', saColFiltered.length, 9)}
@@ -59323,10 +59824,10 @@
                     <td>${coBadge(f.company || 'WTC')}</td>
                     <td>${wrapMonogramNameHtml(relLink('employments', f.staff, f.staff, true), f.staff)}</td>
                     <td>${f.site ? relLink('sites', f.site) : '—'}</td>
-                    <td class="r">${fmtNum(f.hours || 0, 1).replace(/\.0$/, '')}</td>
-                    <td class="r">${Number(f.extra_hours || 0) > 0 ? fmtNum(f.extra_hours, 1).replace(/\.0$/, '') : '—'}</td>
+                    <td class="r">${fmtNum(f.hours || 0, 1)}</td>
+                    <td class="r">${Number(f.extra_hours || 0) > 0 ? fmtNum(f.extra_hours, 1) : '<span class="mu">—</span>'}</td>
                     ${canShowAttDollars ? `<td class="r">${fmtUSD(f.rate_usd || 0, 2)}</td><td class="r"><strong>${fmtUSD(rowTot, 2)}</strong></td>` : ''}
-                    <td class="mu">${esc(f.notes || '—')}</td>
+                    <td class="mu">${f.notes ? esc(f.notes) : '<span class="mu">—</span>'}</td>
                   </tr>`;
                 }).join('') || emptyRow(canShowAttDollars ? 10 : 8, 'No freelance or daily work entries in selected scope — click "+ Freelance / Daily" to log casual or contractor work')}
                 ${showMoreRow('pay_fl', flRowsAll.length, canShowAttDollars ? 10 : 8)}
@@ -59334,8 +59835,8 @@
               <tfoot>
                 <tr>
                   <td colspan="5"><b>TOTAL (${fmtNum(flRowsAll.length)} FREELANCE ENTRIES)</b></td>
-                  <td class="r"><b>${fmtNum(totFlHrs, 1).replace(/\.0$/, '')}</b></td>
-                  <td class="r"><b>${fmtNum(totFlOt, 1).replace(/\.0$/, '')}</b></td>
+                  <td class="r"><b>${fmtNum(totFlHrs, 1)}</b></td>
+                  <td class="r"><b>${fmtNum(totFlOt, 1)}</b></td>
                   ${canShowAttDollars ? `<td></td><td class="r"><b>${fmtUSD(totFlUsd, 2)}</b></td>` : ''}
                   <td></td>
                 </tr>
@@ -59479,19 +59980,19 @@
                 const lbpNote = (canShowAttDollars && (r.earnings_lbp || r.paid_lbp)) ? `USD Rem: ${fmtUSD(r.rem_usd, 2)} · LBP Earn: ${fmtNum(r.earnings_lbp, 0)} LL · LBP Paid: ${fmtNum(r.paid_lbp, 0)} LL · LBP Rem: ${fmtNum(r.rem_lbp, 0)} LL ÷ ${fmtNum(fxRate, 0)} = ${fmtSignedUSD(round2(r.rem_lbp / fxRate), 2)}` : '';
                 const canSetRegPend = canShowAttDollars && (canModifyData() || canEnterForm('employment') || canEnterForm('freelance')) && Boolean(r.pending_emp_id);
                 return `
-                <tr class="rrow ${!r.is_active ? 'pbi-row-amber' : ''}" data-rkey="employments" data-rid="${esc(r.salary_pending && r.pending_emp_id ? r.pending_emp_id : r.staff)}">
-                  <td>${wrapMonogramNameHtml(relLink('employments', r.staff, r.staff, true), r.staff)} <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10px;margin-inline-start:4px" data-open-prepayday-card="${esc(r.staff)}" data-open-prepayday-co="${esc(r.company || '')}" title="Open Pre-Payday Attendance Card">Card</button>${!r.hasContract ? ' <span class="badge badge-warn" data-ui-tip="Salary payment without an employment contract">No contract</span>' : (r.salary_pending ? ` <span class="badge badge-warn" data-ui-tip="${canShowAttDollars ? 'Active contract awaiting final salary assignment ($0.00)' : 'Active contract awaiting final salary assignment'}">Pending Salary</span>${canSetRegPend ? ` <button type="button" class="btn btn-primary" style="padding:1px 7px;font-size:10.5px;margin-inline-start:4px" data-set-pending-salary-id="${esc(r.pending_emp_id)}">$ Enter Salary</button>` : ''}` : '')}</td>
+                <tr class="rrow ${!r.is_active ? 'is-ended-row' : ((r.salary_pending || !r.hasContract) ? 'pbi-row-amber' : '')}" data-rkey="employments" data-rid="${esc(r.salary_pending && r.pending_emp_id ? r.pending_emp_id : r.staff)}">
+                  <td>${wrapMonogramNameHtml(relLink('employments', r.staff, r.staff, true), r.staff)} <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10px;margin-inline-start:4px" data-open-prepayday-card="${esc(r.staff)}" data-open-prepayday-co="${esc(r.company || '')}" data-ui-tip="Open Pre-Payday Attendance Card">Card</button>${!r.hasContract ? ' <span class="badge badge-warn" data-ui-tip="Salary payment without an employment contract">No contract</span>' : (r.salary_pending ? ` <span class="badge badge-warn" data-ui-tip="${canShowAttDollars ? 'Active contract awaiting final salary assignment ($0.00)' : 'Active contract awaiting final salary assignment'}">Pending Salary</span>${canSetRegPend ? ` <button type="button" class="btn btn-primary" style="padding:1px 7px;font-size:10.5px;margin-inline-start:4px" data-set-pending-salary-id="${esc(r.pending_emp_id)}">$ Enter Salary</button>` : ''}` : '')}</td>
                   <td>${coBadge(r.company)}</td>
-                  <td><span class="badge ${r.is_active ? 'badge-ok' : 'badge-warn'}">${esc(r.status)}</span></td>
+                  <td><span class="badge ${r.is_active ? 'badge-ok' : 'badge-muted'}">${esc(r.status)}</span></td>
                   ${canShowAttDollars ? `<td class="r"${r.active_months ? ` data-ui-tip="${esc(`${r.active_months} active contract months${r.reimb ? ` · Package Base + Reimb: ${fmtUSD(round2(r.base + r.reimb), 2)}` : ''}${r.vac_rem ? ` · Rem Vacation: ${fmtNum(r.vac_rem, 1)}d` : ''}${r.cap_days > 0 ? (r.cap_days_ahead
                     ? ` · Month in progress: ${fmtNum(r.cap_days, 0)} of ${fmtNum(r.cap_month_days, 0)} days still ahead, full month base ${fmtUSD(r.cap_full_base, 2)}`
-                    : ` · Period ends mid-month: ${fmtNum(r.cap_days, 0)} of ${fmtNum(r.cap_month_days, 0)} days after the period end, full month base ${fmtUSD(r.cap_full_base, 2)}`) : ''}`)}"` : ''}>${r.salary_pending && r.base === 0 ? '<span class="badge badge-warn">Pending ($0.00)</span>' : fmtUSD(r.base, 2)}</td><td class="r">${r.reimb ? fmtUSD(r.reimb, 2) : '-'}</td>` : ''}
-                  <td class="r">${r.ot_hrs ? fmtNum(r.ot_hrs, 1) : '-'}</td>
-                  ${canShowAttDollars ? `<td class="r">${r.att_ot_pay ? fmtUSD(r.att_ot_pay, 2) : '-'}</td><td class="r"${r.trip_ot_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.trip_ot_cnt, 0)} night OT trips (${fmtNum(r.sales_ot_trips || 0, 0)} Sales · ${fmtNum(r.raw_ot_trips || 0, 0)} Material)`)}"` : ''}>${r.trip_ot_pay ? fmtUSD(r.trip_ot_pay, 2) : '-'}</td><td class="r">${r.site_allow ? fmtUSD(r.site_allow, 2) : '-'}</td>` : ''}
-                  <td class="r">${r.late_hrs ? fmtNum(r.late_hrs, 1) : '-'}</td>
-                  ${canShowAttDollars ? `<td class="r">${r.late_ded ? fmtUSD(r.late_ded, 2) : '-'}</td>` : ''}
-                  <td class="r"${(r.gap_days > 0 || r.unacc_vac_days > 0) ? ` data-ui-tip="${esc(canShowAttDollars ? `${fmtNum(r.rec_absent_days, 1)}d recorded absence${r.gap_days > 0 ? ` (${fmtNum(r.gap_days, 0)}d contract start/end gap deducted in Absence $)` : ''}${r.unacc_vac_days > 0 ? ` (${fmtNum(r.unacc_vac_days, 1)}d vacation over the yearly allowance deducted in Absence $)` : ''}` : `${fmtNum(r.rec_absent_days, 1)}d recorded absence`)}"` : ''}>${r.absent_days ? fmtNum(r.absent_days, 1).replace(/\.0$/, '') : '-'}</td>
-                  ${canShowAttDollars ? `<td class="r">${r.abs_ded ? fmtUSD(r.abs_ded, 2) : '-'}</td><td class="r">${r.ded ? fmtUSD(r.ded, 2) : '-'}</td><td class="r"${(r.reimb || r.extras || r.ded) ? ` data-ui-tip="${esc(`Base: ${fmtUSD(r.base, 2)} · Reimb: +${fmtUSD(r.reimb, 2)} · Extras: ${fmtSignedUSD(r.extras, 2)} · Reimb Ded: -${fmtUSD(r.ded, 2)}`)}"` : ''}><strong>${fmtUSD(r.earnings, 2)}</strong></td><td class="r"${r.config_paid ? ` data-ui-tip="${esc(`Vouchers: ${fmtUSD(r.vouchers_paid, 2)} · Opening Config: ${fmtUSD(r.config_paid, 2)}`)}"` : ''}><strong>${fmtUSD(r.paid, 2)}</strong></td><td class="r ${r.balance < 0 ? 'pbi-neg' : ''}"${lbpNote ? ` data-ui-tip="${esc(lbpNote)}"` : ''}><strong>${fmtUSD(r.balance, 2)}</strong></td><td class="r"${r.advance_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.advance_cnt, 0)} post-cutoff advance voucher(s)`)}"` : ''}>${r.advances ? `<span class="badge badge-brass">${fmtUSD(r.advances, 2)}</span>` : '-'}</td>` : ''}
+                    : ` · Period ends mid-month: ${fmtNum(r.cap_days, 0)} of ${fmtNum(r.cap_month_days, 0)} days after the period end, full month base ${fmtUSD(r.cap_full_base, 2)}`) : ''}`)}"` : ''}>${r.salary_pending && r.base === 0 ? '<span class="badge badge-warn">Pending ($0.00)</span>' : fmtUSD(r.base, 2)}</td><td class="r">${r.reimb ? fmtUSD(r.reimb, 2) : '<span class="mu">—</span>'}</td>` : ''}
+                  <td class="r">${r.ot_hrs ? fmtNum(r.ot_hrs, 1) : '<span class="mu">—</span>'}</td>
+                  ${canShowAttDollars ? `<td class="r">${r.att_ot_pay ? fmtUSD(r.att_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r"${r.trip_ot_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.trip_ot_cnt, 0)} night OT trips (${fmtNum(r.sales_ot_trips || 0, 0)} Sales · ${fmtNum(r.raw_ot_trips || 0, 0)} Material)`)}"` : ''}>${r.trip_ot_pay ? fmtUSD(r.trip_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.site_allow ? fmtUSD(r.site_allow, 2) : '<span class="mu">—</span>'}</td>` : ''}
+                  <td class="r">${r.late_hrs ? fmtNum(r.late_hrs, 1) : '<span class="mu">—</span>'}</td>
+                  ${canShowAttDollars ? `<td class="r">${r.late_ded ? fmtUSD(r.late_ded, 2) : '<span class="mu">—</span>'}</td>` : ''}
+                  <td class="r"${(r.gap_days > 0 || r.unacc_vac_days > 0) ? ` data-ui-tip="${esc(canShowAttDollars ? `${fmtNum(r.rec_absent_days, 1)}d recorded absence${r.gap_days > 0 ? ` (${fmtNum(r.gap_days, 0)}d contract start/end gap deducted in Absence $)` : ''}${r.unacc_vac_days > 0 ? ` (${fmtNum(r.unacc_vac_days, 1)}d vacation over the yearly allowance deducted in Absence $)` : ''}` : `${fmtNum(r.rec_absent_days, 1)}d recorded absence`)}"` : ''}>${r.absent_days ? fmtNum(r.absent_days, 1) : '<span class="mu">—</span>'}</td>
+                  ${canShowAttDollars ? `<td class="r">${r.abs_ded ? fmtUSD(r.abs_ded, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.ded ? fmtUSD(r.ded, 2) : '<span class="mu">—</span>'}</td><td class="r"${(r.reimb || r.extras || r.ded) ? ` data-ui-tip="${esc(`Base: ${fmtUSD(r.base, 2)} · Reimb: +${fmtUSD(r.reimb, 2)} · Extras: ${fmtSignedUSD(r.extras, 2)} · Reimb Ded: -${fmtUSD(r.ded, 2)}`)}"` : ''}><strong>${fmtUSD(r.earnings, 2)}</strong></td><td class="r"${r.config_paid ? ` data-ui-tip="${esc(`Vouchers: ${fmtUSD(r.vouchers_paid, 2)} · Opening Config: ${fmtUSD(r.config_paid, 2)}`)}"` : ''}><strong>${fmtUSD(r.paid, 2)}</strong></td><td class="r ${r.balance < 0 ? 'pbi-neg' : ''}"${lbpNote ? ` data-ui-tip="${esc(lbpNote)}"` : ''}><strong>${fmtUSD(r.balance, 2)}</strong></td><td class="r"${r.advance_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.advance_cnt, 0)} post-cutoff advance voucher(s)`)}"` : ''}>${r.advances ? `<span class="badge badge-brass">${fmtUSD(r.advances, 2)}</span>` : '<span class="mu">—</span>'}</td>` : ''}
                 </tr>`;
               }).join('') || emptyRow(canShowAttDollars ? 18 : 6, 'No staff records match filter')}
               ${showMoreRow('pay_staff', filteredStaff.length, canShowAttDollars ? 18 : 6)}
@@ -59504,7 +60005,7 @@
                 ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.att_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.trip_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(totalSiteAllow, 2)}</td>` : ''}
                 <td class="r">${fmtNum(filteredStaff.reduce((a, r) => a + r.late_hrs, 0), 1)}</td>
                 ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.late_ded, 0), 2)}</td>` : ''}
-                <td class="r">${fmtNum(filteredStaff.reduce((a, r) => a + r.absent_days, 0), 1).replace(/\.0$/, '')}</td>
+                <td class="r">${fmtNum(filteredStaff.reduce((a, r) => a + r.absent_days, 0), 1)}</td>
                 ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.abs_ded, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + (r.ded || 0), 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.earnings, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.paid, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.balance, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + (r.advances || 0), 0), 2)}</td>` : ''}
               </tr>
             </tfoot>
@@ -67377,7 +67878,7 @@
                   <td class="mono"><strong>${esc(p.id)}</strong>${renderDomainRowAttBadgeHtml('hld_partners', p.id)}</td>
                   <td>${esc(p.entity)}</td>
                   <td><strong>${esc(p.partner)}</strong></td>
-                  <td class="mono">${esc(p.start_date)} to ${esc(p.end_date || 'Open')}</td>
+                  <td class="mono">${esc(fmtDateDMY(p.start_date))} to ${p.end_date ? esc(fmtDateDMY(p.end_date)) : 'Open'}</td>
                   <td class="r mono">${canHldPrt ? `<strong>${Number(p.pct || 0).toFixed(1)}%</strong>` : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono">${canHldPrt ? fmtUSD(p.entitled_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono ${canHldPrt ? 'good' : ''}">${canHldPrt ? fmtUSD(p.drawn_usd, 2) : '<span class="muted">Restricted</span>'}</td>
@@ -71294,7 +71795,7 @@
                   <td${facCoStyle}>${coBadge(f.company)}</td>
                   <td><strong>${esc(f.lender)}</strong></td>
                   <td>${esc(f.type)}</td>
-                  <td class="mono">${esc(f.start_date)} to ${esc(f.end_date || 'Open')}</td>
+                  <td class="mono">${esc(fmtDateDMY(f.start_date))} to ${f.end_date ? esc(fmtDateDMY(f.end_date)) : 'Open'}</td>
                   <td class="r mono">${canHldLoanBooks ? `<strong>${Number(f.interest_rate_pct || 0).toFixed(2)}%</strong>` : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono">${canHldLoanBooks ? fmtUSD(f.principal_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono">${canHldLoanBooks ? fmtUSD(f.balance_usd, 2) : '<span class="muted">Restricted</span>'}</td>
@@ -72157,16 +72658,37 @@
       `;
     }
 
-    const memF = (!canHspMemBooks && ['overdue', 'partial', 'collected', 'paid'].includes(STATE.chipFilter)) ? 'all' : (STATE.chipFilter || 'all');
+    const memF = (!canHspMemBooks && ['overdue', 'partial', 'collected', 'paid', 'no_whatsapp'].includes(STATE.chipFilter)) ? 'all' : (STATE.chipFilter || 'all');
     if (STATE.chipFilter !== memF && memF === 'all') STATE.chipFilter = 'all';
     const memChip = (key, label) => `<button type="button" class="filter-chip ${memF === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
+    const hspWaDir = canHspMemBooks ? buildScopedMobileWhatsappDir('customer', { ind: 'Hospitality & Resorts' }) : null;
+    const hspIsInternal = canHspMemBooks ? buildInternalOrPartnerCounterpartyChecker() : null;
+    const hspOpenSumByParty = new Map();
+    const hspNoWaSet = new Set();
+    if (canHspMemBooks) {
+      hsp.membershipRows.forEach(r => {
+        if (!r || Number(r.balance_usd || 0) <= 0.005 || hspIsInternal(r.member, r)) return;
+        const pk = norm(r.member);
+        if (!pk) return;
+        hspOpenSumByParty.set(pk, (hspOpenSumByParty.get(pk) || 0) + Number(r.balance_usd || 0));
+        if (!hspWaDir.hasMobile(r.member)) hspNoWaSet.add(pk);
+      });
+    }
+    const noWaMemCnt = hspNoWaSet.size;
     let filteredMem = hsp.membershipRows.filter(r => {
       if (memF === 'overdue') return r.status === 'Overdue Arrears';
       if (memF === 'partial') return r.balance_usd > 0;
+      if (memF === 'no_whatsapp') return Number(r.balance_usd || 0) > 0.005 && !hspIsInternal(r.member, r) && !hspWaDir.hasMobile(r.member);
       if (memF === 'collected') return r.paid_usd > 0;
       if (memF === 'paid') return r.balance_usd <= 0;
       return true;
     });
+    if (memF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.hsp_memberships)) {
+      filteredMem = filteredMem.slice().sort((a, b) => (
+        ((hspOpenSumByParty.get(norm(b.member)) || 0) - (hspOpenSumByParty.get(norm(a.member)) || 0))
+        || (Number(b.balance_usd || 0) - Number(a.balance_usd || 0))
+      ));
+    }
     filteredMem = regPanelRows('hspMembershipsPanel', filteredMem, 'hsp_memberships');
     const tariffList = regPanelRows('hspTariffsPanel', hsp.tariffRows || []);
     const shownMem = filteredMem.slice(0, shownCount('hsp_memberships'));
@@ -72184,6 +72706,7 @@
               ${memChip('all', `All Contracts (${fmtNum(hsp.membershipRows.length)})`)}
               ${canHspMemBooks ? memChip('collected', 'Collected') : ''}
               ${canHspMemBooks ? memChip('partial', 'Open Balance') : ''}
+              ${canHspMemBooks ? memChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaMemCnt)})`) : ''}
               ${canHspMemBooks ? memChip('overdue', `Overdue Arrears (${fmtNum(s.overdueMemCount)})`) : ''}
               ${canHspMemBooks ? memChip('paid', 'Paid in Full') : ''}
             </div>
@@ -72214,11 +72737,15 @@
               </tr>
             </thead>
             <tbody>
-              ${shownMem.length ? shownMem.map(r => `
+              ${(() => { const _seenMemWa = new Set(); return shownMem.length ? shownMem.map(r => {
+                const _mk = norm(r.member);
+                const _dupMem = _seenMemWa.has(_mk);
+                if (_mk) _seenMemWa.add(_mk);
+                return `
                 <tr class="rrow" data-ind-row-tbl="hsp_memberships" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                   <td class="mono"><strong>${esc(r.id)}</strong>${renderDomainRowAttBadgeHtml('hsp_memberships', r.id)}</td>
                   <td${coStyle}>${coBadge(r.company)}</td>
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.member), r.member)}${renderCustStmtActionsHtml(r.member, 'hspMembershipsPanel', canHspMemBooks)}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.member), r.member)}${renderCustStmtActionsHtml(r.member, 'hspMembershipsPanel', canHspMemBooks)}${memF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.member, rowCo: r.company, ind: 'Hospitality & Resorts', panelId: 'hspMembershipsPanel', landlineRaw: hspWaDir ? hspWaDir.landline(r.member) : '', duplicateInPanel: _dupMem }) : ''}</td>
                   <td>${esc(r.unit)}</td>
                   <td class="mono">${esc(r.season)}</td>
                   <td class="r mono"><strong>${fmtUSD(r.contract_usd, 2)}</strong></td>
@@ -72227,8 +72754,8 @@
                   <td class="mono">${esc(fmtDateDMY(r.due_date))}</td>
                   <td><span class="badge ${r.status === 'Overdue Arrears' ? 'badge-crit' : (r.balance_usd > 0 ? 'badge-warn' : 'badge-good')}">${esc(r.status)}</span>${(canHspMemBooks && r.balance_usd > 0) ? ` <button type="button" class="btn-ind-wf" data-ind-workflow="hsp_mem_collect" data-wf-id="${esc(r.id)}" data-wf-co="${esc(r.company)}" data-wf-member="${esc(r.member)}" data-wf-unit="${esc(r.unit)}" data-wf-season="${esc(r.season)}" data-wf-contract="${r.contract_usd}">Collect</button>` : ''}</td>
                   <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis">${esc(r.notes)}</td>
-                </tr>
-              `).join('') : emptyRow(11, 'No seasonal memberships match current filter')}
+                </tr>`;
+              }).join('') : emptyRow(11, 'No seasonal memberships match current filter'); })()}
               ${showMoreRow('hsp_memberships', filteredMem.length, 11)}
             </tbody>
             <tfoot>
@@ -72273,7 +72800,7 @@
                   <td${coStyle}>${coBadge(t.company)}</td>
                   <td><strong>${esc(t.tier)}</strong></td>
                   <td>${esc(t.season)}</td>
-                  <td class="mono">${esc(t.start_date)} to ${esc(t.end_date || 'Open')}</td>
+                  <td class="mono">${esc(fmtDateDMY(t.start_date))} to ${t.end_date ? esc(fmtDateDMY(t.end_date)) : 'Open'}</td>
                   <td class="r mono"><strong>${fmtUSD(t.season_contract_usd, 2)}</strong></td>
                   <td class="r mono">${fmtUSD(t.daily_chalet_ttc_usd, 2)}</td>
                   <td style="font-size:11.5px;color:var(--muted)">${esc(t.backfill_status || 'Chrono Active')}</td>
@@ -73814,11 +74341,26 @@
     `;
 
     if (submode === 'receivables') {
-      const arF = (!canTrdSalBooks && ['gross_ar', 'advances', 'promises', 'unscheduled_ar'].includes(f)) ? 'all' : f;
+      const arF = (!canTrdSalBooks && ['gross_ar', 'advances', 'promises', 'unscheduled_ar', 'no_whatsapp'].includes(f)) ? 'all' : f;
       if (STATE.chipFilter !== arF && arF === 'all') STATE.chipFilter = 'all';
       const arChip = (key, label) => `<button type="button" class="filter-chip ${arF === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
+      const trdCustWaDir = canTrdSalBooks ? buildScopedMobileWhatsappDir('customer', { ind: 'Automotive & Heavy Trading' }) : null;
+      const trdIsInternalCust = canTrdSalBooks ? buildInternalOrPartnerCounterpartyChecker() : null;
+      const trdArOpenSumByParty = new Map();
+      const trdArNoWaSet = new Set();
+      if (canTrdSalBooks) {
+        trd.receivableRows.forEach(r => {
+          if (!r || Number(r.gross_ar_usd || 0) <= 0.005 || trdIsInternalCust(r.customer, r)) return;
+          const pk = norm(r.customer);
+          if (!pk) return;
+          trdArOpenSumByParty.set(pk, (trdArOpenSumByParty.get(pk) || 0) + Number(r.gross_ar_usd || 0));
+          if (!trdCustWaDir.hasMobile(r.customer)) trdArNoWaSet.add(pk);
+        });
+      }
+      const noWaTrdArCnt = trdArNoWaSet.size;
       let filteredAr = trd.receivableRows.filter(r => {
         if (arF === 'gross_ar') return r.gross_ar_usd > 0;
+        if (arF === 'no_whatsapp') return Number(r.gross_ar_usd || 0) > 0.005 && !trdIsInternalCust(r.customer, r) && !trdCustWaDir.hasMobile(r.customer);
         if (arF === 'advances') return r.advance_usd > 0;
         if (arF === 'promises') return r.promise_usd > 0;
         if (arF === 'unscheduled_ar') return Number(r.gross_ar_usd || 0) > Number(r.promise_usd || 0) + 0.005;
@@ -73826,6 +74368,12 @@
         if (arF === 'korri') return r.company === 'Korri Auto';
         return true;
       });
+      if (arF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.trd_receivables)) {
+        filteredAr = filteredAr.slice().sort((a, b) => (
+          ((trdArOpenSumByParty.get(norm(b.customer)) || 0) - (trdArOpenSumByParty.get(norm(a.customer)) || 0))
+          || (Number(b.gross_ar_usd || 0) - Number(a.gross_ar_usd || 0))
+        ));
+      }
       filteredAr = regPanelRows('trdReceivablesPanel', filteredAr, 'trd_receivables');
       const shownAr = filteredAr.slice(0, shownCount('trd_receivables'));
       const sumInv = round2(filteredAr.reduce((a, r) => a + r.invoiced_ttc, 0));
@@ -73843,6 +74391,7 @@
               <div class="chip-bar">
                 ${arChip('all', `All Accounts (${fmtNum(trd.receivableRows.length)})`)}
                 ${canTrdSalBooks ? arChip('gross_ar', 'Gross Receivables') : ''}
+                ${canTrdSalBooks ? arChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaTrdArCnt)})`) : ''}
                 ${canTrdSalBooks ? arChip('advances', 'Customer Advances') : ''}
                 ${canTrdSalBooks ? arChip('promises', 'Collection Promises') : ''}
                 ${canTrdSalBooks ? arChip('unscheduled_ar', 'Unscheduled AR') : ''}
@@ -73875,21 +74424,25 @@
                 </tr>
               </thead>
               <tbody>
-                ${shownAr.length ? shownAr.map(r => `
+                ${(() => { const _seenTrdArWa = new Set(); return shownAr.length ? shownAr.map(r => {
+                  const _tk = norm(r.customer);
+                  const _dupTrdAr = _seenTrdArWa.has(_tk);
+                  if (_tk) _seenTrdArWa.add(_tk);
+                  return `
                   <tr class="rrow" data-ind-row-tbl="trd_receivables" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company || '')}">
                     <td class="mono"><strong>${esc(r.id)}</strong></td>
                     <td${coStyle}>${coBadge(r.company)}</td>
-                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.customer), r.customer)}${renderCustStmtActionsHtml(r.customer, 'trdReceivablesPanel', canTrdSalBooks)}</td>
+                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.customer), r.customer)}${renderCustStmtActionsHtml(r.customer, 'trdReceivablesPanel', canTrdSalBooks)}${arF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.customer, rowCo: r.company, ind: 'Automotive & Heavy Trading', panelId: 'trdReceivablesPanel', landlineRaw: trdCustWaDir ? trdCustWaDir.landline(r.customer) : '', duplicateInPanel: _dupTrdAr }) : ''}</td>
                     <td class="r mono">${fmtUSD(r.invoiced_ttc, 2)}</td>
                     <td class="r mono">${canTrdSalBooks ? fmtUSD(r.settled_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono ${canTrdSalBooks && r.gross_ar_usd > 0 ? 'warn' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.gross_ar_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono ${canTrdSalBooks && r.advance_usd > 0 ? 'good' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.advance_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canTrdSalBooks ? (r.dso_days > 0 ? `${r.dso_days.toFixed(1)}d` : '—') : '<span class="muted">Restricted</span>'}</td>
-                    <td class="mono">${canTrdSalBooks ? esc(r.promise_date) : '<span class="muted">Restricted</span>'}</td>
+                    <td class="mono">${canTrdSalBooks ? (r.promise_date && r.promise_date !== '—' ? esc(fmtDateDMY(r.promise_date)) : '<span class="mu">—</span>') : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canTrdSalBooks ? (r.promise_usd > 0 ? fmtUSD(r.promise_usd, 2) : '—') : '<span class="muted">Restricted</span>'}</td>
                     <td><span class="badge ${r.advance_usd > 0 ? 'badge-good' : (r.status.includes('Overdue') ? 'badge-crit' : 'badge-warn')}">${esc(r.status)}</span></td>
-                  </tr>
-                `).join('') : emptyRow(hideCo ? 10 : 11, 'No receivable or advance accounts match current filter')}
+                  </tr>`;
+                }).join('') : emptyRow(hideCo ? 10 : 11, 'No receivable or advance accounts match current filter'); })()}
                 ${showMoreRow('trd_receivables', filteredAr.length, hideCo ? 10 : 11)}
               </tbody>
               <tfoot>
@@ -74460,13 +75013,46 @@
       ${(() => {
         const qTrd = norm(STATE.search);
         const matchPayQ = (...vals) => !qTrd || vals.some(v => norm(v).includes(qTrd));
-        let oemList = (trd.oemPayableRows || []).filter(r => {
+        const trdSupWaDir = canTrdPurBooks ? buildScopedMobileWhatsappDir('supplier', { ind: 'Automotive & Heavy Trading' }) : null;
+        const trdIsInternalSup = canTrdPurBooks ? buildInternalOrPartnerCounterpartyChecker() : null;
+        const oemChipF = (!canTrdPurBooks && ['open_payable', 'no_whatsapp'].includes(STATE.trdOemChipFilter)) ? 'all' : (STATE.trdOemChipFilter || 'all');
+        const frtChipF = (!canTrdPurBooks && ['open_payable', 'no_whatsapp'].includes(STATE.trdFrtChipFilter)) ? 'all' : (STATE.trdFrtChipFilter || 'all');
+        if (STATE.trdOemChipFilter !== oemChipF && oemChipF === 'all') STATE.trdOemChipFilter = 'all';
+        if (STATE.trdFrtChipFilter !== frtChipF && frtChipF === 'all') STATE.trdFrtChipFilter = 'all';
+        const oemChip = (key, label) => `<button type="button" class="filter-chip ${oemChipF === key ? 'active' : ''}" data-trd-oem-chip="${esc(key)}">${label}</button>`;
+        const frtChip = (key, label) => `<button type="button" class="filter-chip ${frtChipF === key ? 'active' : ''}" data-trd-frt-chip="${esc(key)}">${label}</button>`;
+        const oemBaseRows = (trd.oemPayableRows || []).filter(r => {
           if (f === 'shacman' && r.company !== 'Shacman') return false;
           if (f === 'korri' && r.company !== 'Korri Auto') return false;
           return matchPayQ(r.supplier, r.company, r.incoterm_summary);
         });
+        const oemNoWaSet = new Set();
+        const oemOpenSumByParty = new Map();
+        if (canTrdPurBooks) {
+          oemBaseRows.forEach(r => {
+            if (!r || Number(r.remaining_usd || 0) <= 0.005 || trdIsInternalSup(r.supplier, r)) return;
+            const pk = norm(r.supplier);
+            if (!pk) return;
+            oemOpenSumByParty.set(pk, (oemOpenSumByParty.get(pk) || 0) + Number(r.remaining_usd || 0));
+            if (!trdSupWaDir.hasMobile(r.supplier)) oemNoWaSet.add(pk);
+          });
+        }
+        const noWaOemCnt = oemNoWaSet.size;
+        let oemList = oemBaseRows.filter(r => {
+          if (oemChipF === 'open_payable') return Number(r.remaining_usd || 0) > 0.005;
+          if (oemChipF === 'no_whatsapp') return Number(r.remaining_usd || 0) > 0.005 && !trdIsInternalSup(r.supplier, r) && !trdSupWaDir.hasMobile(r.supplier);
+          return true;
+        });
         oemList = regPanelRows('trdOemPayablesPanel', oemList, 'trd_oem_payables');
-        oemList = sortRows(oemList, 'trd_oem_payables', 'files_cnt', 'desc');
+        oemList = sortRows(oemList, 'trd_oem_payables', oemChipF === 'no_whatsapp' ? 'remaining_usd' : 'files_cnt', 'desc');
+        if (oemChipF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.trd_oem_payables)) {
+          oemList = oemList.slice().sort((a, b) => (
+            ((oemOpenSumByParty.get(norm(b.supplier)) || 0) - (oemOpenSumByParty.get(norm(a.supplier)) || 0))
+            || (Number(b.remaining_usd || 0) - Number(a.remaining_usd || 0))
+          ));
+          _tableShownRows.trd_oem_payables = oemList;
+          if (_regPanelRows.trdOemPayablesPanel) _regPanelRows.trdOemPayablesPanel.rows = oemList;
+        }
         const shownOem = oemList.slice(0, shownCount('trd_oem_payables'));
         const sumOemFiles = oemList.reduce((a, r) => a + r.files_cnt, 0);
         const sumOemFob = round2(oemList.reduce((a, r) => a + r.billed_fob_usd, 0));
@@ -74474,13 +75060,38 @@
         const sumOemSet = round2(oemList.reduce((a, r) => a + r.settled_usd, 0));
         const sumOemRem = round2(oemList.reduce((a, r) => a + r.remaining_usd, 0));
 
-        let frtList = (trd.freightPayableRows || []).filter(r => {
+        const frtBaseRows = (trd.freightPayableRows || []).filter(r => {
           if (f === 'shacman' && r.company !== 'Shacman') return false;
           if (f === 'korri' && r.company !== 'Korri Auto') return false;
           return matchPayQ(r.payee, r.company);
         });
+        const frtNoWaSet = new Set();
+        const frtOpenSumByParty = new Map();
+        if (canTrdPurBooks) {
+          frtBaseRows.forEach(r => {
+            if (!r || Number(r.remaining_usd || 0) <= 0.005 || trdIsInternalSup(r.payee, r)) return;
+            const pk = norm(r.payee);
+            if (!pk) return;
+            frtOpenSumByParty.set(pk, (frtOpenSumByParty.get(pk) || 0) + Number(r.remaining_usd || 0));
+            if (!trdSupWaDir.hasMobile(r.payee)) frtNoWaSet.add(pk);
+          });
+        }
+        const noWaFrtCnt = frtNoWaSet.size;
+        let frtList = frtBaseRows.filter(r => {
+          if (frtChipF === 'open_payable') return Number(r.remaining_usd || 0) > 0.005;
+          if (frtChipF === 'no_whatsapp') return Number(r.remaining_usd || 0) > 0.005 && !trdIsInternalSup(r.payee, r) && !trdSupWaDir.hasMobile(r.payee);
+          return true;
+        });
         frtList = regPanelRows('trdFreightPayablesPanel', frtList, 'trd_freight_payables');
-        frtList = sortRows(frtList, 'trd_freight_payables', 'files_cnt', 'desc');
+        frtList = sortRows(frtList, 'trd_freight_payables', frtChipF === 'no_whatsapp' ? 'remaining_usd' : 'files_cnt', 'desc');
+        if (frtChipF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.trd_freight_payables)) {
+          frtList = frtList.slice().sort((a, b) => (
+            ((frtOpenSumByParty.get(norm(b.payee)) || 0) - (frtOpenSumByParty.get(norm(a.payee)) || 0))
+            || (Number(b.remaining_usd || 0) - Number(a.remaining_usd || 0))
+          ));
+          _tableShownRows.trd_freight_payables = frtList;
+          if (_regPanelRows.trdFreightPayablesPanel) _regPanelRows.trdFreightPayablesPanel.rows = frtList;
+        }
         const shownFrt = frtList.slice(0, shownCount('trd_freight_payables'));
         const sumFrtFiles = frtList.reduce((a, r) => a + r.files_cnt, 0);
         const sumFrtSea = round2(frtList.reduce((a, r) => a + r.freight_usd, 0));
@@ -74509,6 +75120,7 @@
                 ${exportBtn('trdOemPayablesPanel', 'Trading_OEM_Supplier_Payables')}
               </div>
             </div>
+            ${canTrdPurBooks ? `<div class="table-toolbar" style="padding-top:6px;padding-bottom:6px"><div class="chip-bar">${oemChip('all', `All (${fmtNum(oemBaseRows.length)})`)}${oemChip('open_payable', 'Open Payable')}${oemChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaOemCnt)})`)}</div></div>` : ''}
             ${renderColFilterBar('trd_oem_payables')}
             <div class="table-wrap">
               <table class="ledger-table">
@@ -74521,9 +75133,13 @@
                   </tr>
                 </thead>
                 <tbody>
-                  ${shownOem.length ? shownOem.map(r => `
+                  ${(() => { const _seenOemWa = new Set(); return shownOem.length ? shownOem.map(r => {
+                    const _ok = norm(r.supplier);
+                    const _dupOem = _seenOemWa.has(_ok);
+                    if (_ok) _seenOemWa.add(_ok);
+                    return `
                     <tr class="rrow">
-                      <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.supplier), r.supplier)}${trdActionBtns(r.supplier, 'material', 'trdOemPayablesPanel')}</td>
+                      <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.supplier), r.supplier)}${trdActionBtns(r.supplier, 'material', 'trdOemPayablesPanel')}${oemChipF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'supplier', partyName: r.supplier, rowCo: r.company, ind: 'Automotive & Heavy Trading', panelId: 'trdOemPayablesPanel', landlineRaw: trdSupWaDir ? trdSupWaDir.landline(r.supplier) : '', duplicateInPanel: _dupOem }) : ''}</td>
                       ${hideCo ? '' : `<td>${coBadge(r.company)}</td>`}
                       <td><span class="badge badge-neutral">${esc(r.incoterm_summary)}</span></td>
                       <td class="r mono">${fmtNum(r.files_cnt)}</td>
@@ -74531,8 +75147,8 @@
                       <td class="r mono">${canTrdPurExp ? (Math.abs(r.backorder_fob_usd) >= 0.005 ? fmtUSD(r.backorder_fob_usd, 2) : '-') : '<span class="muted">Restricted</span>'}</td>
                       <td class="r mono">${canTrdPurBooks ? (Math.abs(r.settled_usd) >= 0.005 ? fmtUSD(r.settled_usd, 2) : '-') : '<span class="muted">Restricted</span>'}</td>
                       <td class="r mono ${canTrdPurBooks ? (r.remaining_usd > 0.005 ? 'warn' : 'good') : ''}">${canTrdPurBooks ? `<strong>${fmtUSD(r.remaining_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
-                    </tr>
-                  `).join('') : emptyRow(hideCo ? 7 : 8, 'No OEM supplier payables match current filter')}
+                    </tr>`;
+                  }).join('') : emptyRow(hideCo ? 7 : 8, 'No OEM supplier payables match current filter'); })()}
                   ${showMoreRow('trd_oem_payables', oemList.length, hideCo ? 7 : 8)}
                 </tbody>
                 <tfoot>
@@ -74560,6 +75176,7 @@
                 ${exportBtn('trdFreightPayablesPanel', 'Trading_Freight_Customs_Payables')}
               </div>
             </div>
+            ${canTrdPurBooks ? `<div class="table-toolbar" style="padding-top:6px;padding-bottom:6px"><div class="chip-bar">${frtChip('all', `All (${fmtNum(frtBaseRows.length)})`)}${frtChip('open_payable', 'Open Payable')}${frtChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaFrtCnt)})`)}</div></div>` : ''}
             ${renderColFilterBar('trd_freight_payables')}
             <div class="table-wrap">
               <table class="ledger-table">
@@ -74573,9 +75190,13 @@
                   </tr>
                 </thead>
                 <tbody>
-                  ${shownFrt.length ? shownFrt.map(r => `
+                  ${(() => { const _seenFrtWa = new Set(); return shownFrt.length ? shownFrt.map(r => {
+                    const _fk = norm(r.payee);
+                    const _dupFrt = _seenFrtWa.has(_fk);
+                    if (_fk) _seenFrtWa.add(_fk);
+                    return `
                     <tr class="rrow">
-                      <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.payee), r.payee)}${trdActionBtns(r.payee, 'transport', 'trdFreightPayablesPanel')}</td>
+                      <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.payee), r.payee)}${trdActionBtns(r.payee, 'transport', 'trdFreightPayablesPanel')}${frtChipF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'supplier', partyName: r.payee, rowCo: r.company, ind: 'Automotive & Heavy Trading', panelId: 'trdFreightPayablesPanel', landlineRaw: trdSupWaDir ? trdSupWaDir.landline(r.payee) : '', duplicateInPanel: _dupFrt }) : ''}</td>
                       ${hideCo ? '' : `<td>${coBadge(r.company)}</td>`}
                       <td class="r mono">${fmtNum(r.files_cnt)}</td>
                       <td class="r mono">${canTrdPurExp ? (Math.abs(r.freight_usd) >= 0.005 ? fmtUSD(r.freight_usd, 2) : '-') : '<span class="muted">Restricted</span>'}</td>
@@ -74585,8 +75206,8 @@
                       <td class="r mono">${canTrdPurExp ? `<strong>${fmtUSD(r.total_uplift_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                       <td class="r mono">${canTrdPurBooks ? (Math.abs(r.settled_usd) >= 0.005 ? fmtUSD(r.settled_usd, 2) : '-') : '<span class="muted">Restricted</span>'}</td>
                       <td class="r mono ${canTrdPurBooks ? (r.remaining_usd > 0.005 ? 'warn' : 'good') : ''}">${canTrdPurBooks ? `<strong>${fmtUSD(r.remaining_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
-                    </tr>
-                  `).join('') : emptyRow(hideCo ? 9 : 10, 'No third-party freight or customs payables match current filter')}
+                    </tr>`;
+                  }).join('') : emptyRow(hideCo ? 9 : 10, 'No third-party freight or customs payables match current filter'); })()}
                   ${showMoreRow('trd_freight_payables', frtList.length, hideCo ? 9 : 10)}
                 </tbody>
                 <tfoot>
@@ -75807,17 +76428,39 @@
     const missingMofInvCount = (!isDemoReInv && canReLTax)
       ? data.invoices.filter(r => { const st = mofStatusForInv(r); return Boolean(st && (st.missingMof || st.dupHolder)); }).length
       : 0;
-    const reInvF = (!canReLBooks && ['open_ar', 'collected'].includes(STATE.chipFilter)) || (!canReLTax && STATE.chipFilter === 'missing_mof')
+    const reInvF = (!canReLBooks && ['open_ar', 'collected', 'no_whatsapp'].includes(STATE.chipFilter)) || (!canReLTax && STATE.chipFilter === 'missing_mof')
       ? 'all'
       : (STATE.chipFilter || 'all');
     if (STATE.chipFilter !== reInvF && reInvF === 'all') STATE.chipFilter = 'all';
     const reInvChip = (key, label) => `<button type="button" class="filter-chip ${reInvF === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
-    const filteredInv = sortRows(data.invoices.filter(matchQ).filter(r => {
+    const reCustWaDir = (canReLBooks && submode === 'invoicing') ? buildScopedMobileWhatsappDir('customer', { ind: 'Real Estate & Property' }) : null;
+    const reIsInternalCust = (canReLBooks && submode === 'invoicing') ? buildInternalOrPartnerCounterpartyChecker() : null;
+    const reInvOpenSumByParty = new Map();
+    const reInvNoWaSet = new Set();
+    if (canReLBooks && submode === 'invoicing') {
+      data.invoices.forEach(r => {
+        if (!r || Number(r.open_ar_usd || 0) <= 0.005 || reIsInternalCust(r.tenant, r)) return;
+        const pk = norm(r.tenant);
+        if (!pk) return;
+        reInvOpenSumByParty.set(pk, (reInvOpenSumByParty.get(pk) || 0) + Number(r.open_ar_usd || 0));
+        if (!reCustWaDir.hasMobile(r.tenant)) reInvNoWaSet.add(pk);
+      });
+    }
+    const noWaReInvCnt = reInvNoWaSet.size;
+    let filteredInv = sortRows(data.invoices.filter(matchQ).filter(r => {
       if (reInvF === 'open_ar') return Number(r.open_ar_usd || 0) > 0.005;
+      if (reInvF === 'no_whatsapp') return Boolean(reCustWaDir) && Number(r.open_ar_usd || 0) > 0.005 && !reIsInternalCust(r.tenant, r) && !reCustWaDir.hasMobile(r.tenant);
       if (reInvF === 'collected') return Number(r.collected_usd || 0) > 0.005;
       if (reInvF === 'missing_mof') { const st = mofStatusForInv(r); return Boolean(st && (st.missingMof || st.dupHolder)); }
       return true;
     }), 're_invoicing');
+    if (reInvF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.re_invoicing)) {
+      filteredInv = filteredInv.slice().sort((a, b) => (
+        ((reInvOpenSumByParty.get(norm(b.tenant)) || 0) - (reInvOpenSumByParty.get(norm(a.tenant)) || 0))
+        || (Number(b.open_ar_usd || 0) - Number(a.open_ar_usd || 0))
+      ));
+      _tableShownRows.re_invoicing = filteredInv;
+    }
     const filteredRct = sortRows(data.receipts.filter(matchQ), 're_receipts');
     const rePrimaryPodsHtml = buildFreqFilterPodHtml({ scope: 're_leases', key: 'status', title: 'Status', rows: baseLeases, getVal: reExtractors.status, noI18nValues: true });
     const reDrawerPodsHtml = `
@@ -75937,6 +76580,7 @@
             <div class="chip-bar">
               ${reInvChip('all', `All (${fmtNum(data.invoices.length)})`)}
               ${canReLBooks ? reInvChip('open_ar', 'Open Rent AR') : ''}
+              ${canReLBooks ? reInvChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaReInvCnt)})`) : ''}
               ${canReLBooks ? reInvChip('collected', 'Collected') : ''}
               ${missingMofInvCount > 0 ? reInvChip('missing_mof', `Missing Tenant VAT # (${fmtNum(missingMofInvCount)})`) : ''}
             </div>
@@ -75960,7 +76604,10 @@
                 </tr>
               </thead>
               <tbody>
-                ${filteredInv.length ? sliceRows('re_invoicing', filteredInv).map(r => {
+                ${(() => { const _seenReInvWa = new Set(); const _shownReInv = sliceRows('re_invoicing', filteredInv); return _shownReInv.length ? _shownReInv.map(r => {
+                  const _rk = norm(r.tenant);
+                  const _dupReInv = _seenReInvWa.has(_rk);
+                  if (_rk) _seenReInvWa.add(_rk);
                   const canPrint20 = canAccessRdlReport('20');
                   const mofSt = mofStatusForInv(r);
                   const invPrintBtn = canPrint20
@@ -75972,10 +76619,10 @@
                   return `
                   <tr class="rrow" data-ind-row-tbl="re_invoicing" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                     <td class="mono"><strong>${esc(r.id)}</strong>${invPrintBtn}${renderDomainRowAttBadgeHtml('re_invoicing', r.id)}</td>
-                    <td class="mono">${esc(r.date)}</td>
+                    <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
                     <td class="mono">${esc(r.tax_seq)}</td>
-                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.tenant), r.tenant)}${renderCustStmtActionsHtml(r.tenant, 'reInvoicingPanel', canReLBooks)}${mofPillHtml}<div class="muted" style="font-size:11px">${esc(r.audit_note)}</div></td>
+                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.tenant), r.tenant)}${renderCustStmtActionsHtml(r.tenant, 'reInvoicingPanel', canReLBooks)}${mofPillHtml}<div class="muted" style="font-size:11px">${esc(r.audit_note)}</div>${reInvF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.tenant, rowCo: r.company, ind: 'Real Estate & Property', panelId: 'reInvoicingPanel', landlineRaw: reCustWaDir ? reCustWaDir.landline(r.tenant) : '', duplicateInPanel: _dupReInv }) : ''}</td>
                     <td>${esc(r.period)}</td>
                     <td class="r mono">${canReLTax ? fmtUSD(r.net_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canReLTax ? fmtUSD(r.vat_usd, 2) : '<span class="muted">Restricted</span>'}</td>
@@ -75984,7 +76631,7 @@
                     <td class="r mono ${canReLBooks && r.open_ar_usd > 0 ? 'crit' : ''}">${canReLBooks ? `<strong>${fmtUSD(r.open_ar_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                     <td><span class="badge ${r.status === 'Paid' ? 'badge-good' : ((r.status === 'Partial' || r.status === 'Open') ? 'badge-warn' : 'badge-crit')}">${esc(r.status)}</span></td>
                   </tr>`;
-                }).join('') : emptyRow(hideCo ? 11 : 12, 'No period rent invoices match current filter')}
+                }).join('') : emptyRow(hideCo ? 11 : 12, 'No period rent invoices match current filter'); })()}
                 ${showMoreRow('re_invoicing', filteredInv.length, hideCo ? 11 : 12)}
               </tbody>
               <tfoot>
@@ -76046,7 +76693,7 @@
                 ${filteredRct.length ? sliceRows('re_receipts', filteredRct).map(r => `
                   <tr class="rrow" data-ind-row-tbl="re_receipts" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                     <td class="mono"><strong>${esc(r.id)}</strong>${renderDomainRowAttBadgeHtml('re_receipts', r.id)}</td>
-                    <td class="mono">${esc(r.date)}</td>
+                    <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
                     <td>${wrapMonogramNameHtml(esc(r.tenant), r.tenant)}<div class="muted" style="font-size:11px">${esc(r.audit_flag)}</div></td>
                     <td>${esc(r.property)}</td>
@@ -76190,7 +76837,7 @@
                   <td>${esc(r.property)}</td>
                   <td>${esc(r.unit)}</td>
                   <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.tenant), r.tenant)}${renderCustStmtActionsHtml(r.tenant, 'reLeasesPanel', canReLBooks)}<div class="muted" style="font-size:11px">${esc(r.escalation)}</div></td>
-                  <td>${esc(r.frequency)}${r.start_date ? `<div class="muted mono" style="font-size:11px">${esc(r.start_date)} .. ${esc(r.end_date || 'Open')}</div>` : ''}${r.next_payment_date ? `<div class="muted mono" style="font-size:11px">Next Due: ${esc(r.next_payment_date)}</div>` : ''}</td>
+                  <td>${esc(r.frequency)}${r.start_date ? `<div class="muted mono" style="font-size:11px">${esc(fmtDateDMY(r.start_date))} .. ${r.end_date ? esc(fmtDateDMY(r.end_date)) : 'Open'}</div>` : ''}${r.next_payment_date ? `<div class="muted mono" style="font-size:11px">Next Due: ${esc(fmtDateDMY(r.next_payment_date))}</div>` : ''}</td>
                   <td class="r mono">${canReLTax ? fmtUSD(r.net_period_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono"><strong>${fmtUSD(r.ttc_period_usd, 2)}</strong></td>
                   <td class="r mono"><strong>${fmtUSD(r.annual_ttc_usd, 2)}</strong></td>
@@ -76233,15 +76880,37 @@
     const coStyle = hideCo ? ' style="display:none"' : '';
     const q = String(STATE.search || '').trim().toLowerCase();
     const matchQ = r => !q || JSON.stringify(r).toLowerCase().includes(q);
-    const reSalF = (!canReSBooks && ['paid_tranches', 'open_balance', 'settled_deed'].includes(STATE.chipFilter)) ? 'all' : (STATE.chipFilter || 'all');
+    const reSalF = (!canReSBooks && ['paid_tranches', 'open_balance', 'settled_deed', 'no_whatsapp'].includes(STATE.chipFilter)) ? 'all' : (STATE.chipFilter || 'all');
     if (STATE.chipFilter !== reSalF && reSalF === 'all') STATE.chipFilter = 'all';
     const reSalChip = (key, label) => `<button type="button" class="filter-chip ${reSalF === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
-    const filteredSales = sortRows(data.sales.filter(matchQ).filter(r => {
+    const reSalWaDir = canReSBooks ? buildScopedMobileWhatsappDir('customer', { ind: 'Real Estate & Property' }) : null;
+    const reSalIsInternal = canReSBooks ? buildInternalOrPartnerCounterpartyChecker() : null;
+    const reSalOpenSumByParty = new Map();
+    const reSalNoWaSet = new Set();
+    if (canReSBooks) {
+      data.sales.forEach(r => {
+        if (!r || Number(r.balance_usd || 0) <= 0.005 || reSalIsInternal(r.buyer, r)) return;
+        const pk = norm(r.buyer);
+        if (!pk) return;
+        reSalOpenSumByParty.set(pk, (reSalOpenSumByParty.get(pk) || 0) + Number(r.balance_usd || 0));
+        if (!reSalWaDir.hasMobile(r.buyer)) reSalNoWaSet.add(pk);
+      });
+    }
+    const noWaReSalCnt = reSalNoWaSet.size;
+    let filteredSales = sortRows(data.sales.filter(matchQ).filter(r => {
       if (reSalF === 'paid_tranches') return Number(r.paid_usd || 0) > 0.005;
       if (reSalF === 'open_balance') return Number(r.balance_usd || 0) > 0.005;
+      if (reSalF === 'no_whatsapp') return Number(r.balance_usd || 0) > 0.005 && !reSalIsInternal(r.buyer, r) && !reSalWaDir.hasMobile(r.buyer);
       if (reSalF === 'settled_deed') return Number(r.balance_usd || 0) <= 0.005;
       return true;
     }), 're_sales');
+    if (reSalF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.re_sales)) {
+      filteredSales = filteredSales.slice().sort((a, b) => (
+        ((reSalOpenSumByParty.get(norm(b.buyer)) || 0) - (reSalOpenSumByParty.get(norm(a.buyer)) || 0))
+        || (Number(b.balance_usd || 0) - Number(a.balance_usd || 0))
+      ));
+      _tableShownRows.re_sales = filteredSales;
+    }
     const filteredInst = sortRows(data.instalments.filter(matchQ), 're_instalments');
 
     const bannerHtml = `
@@ -76317,7 +76986,7 @@
                 ${filteredInst.length ? sliceRows('re_instalments', filteredInst).map(r => `
                   <tr class="rrow">
                     <td class="mono"><strong>${esc(r.id)}</strong></td>
-                    <td class="mono">${esc(r.due_date)}</td>
+                    <td class="mono">${esc(fmtDateDMY(r.due_date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
                     <td class="mono">${esc(r.sale_ref)}</td>
                     <td>${wrapMonogramNameHtml(esc(r.buyer), r.buyer)}</td>
@@ -76372,6 +77041,7 @@
             ${reSalChip('all', `All (${fmtNum(data.sales.length)})`)}
             ${canReSBooks ? reSalChip('paid_tranches', 'Paid Tranches') : ''}
             ${canReSBooks ? reSalChip('open_balance', 'Open Balance') : ''}
+            ${canReSBooks ? reSalChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaReSalCnt)})`) : ''}
             ${canReSBooks ? reSalChip('settled_deed', 'Settled') : ''}
           </div>
         </div>
@@ -76393,21 +77063,25 @@
               </tr>
             </thead>
             <tbody>
-              ${filteredSales.length ? sliceRows('re_sales', filteredSales).map(r => `
+              ${(() => { const _seenReSalWa = new Set(); const _shownReSal = sliceRows('re_sales', filteredSales); return _shownReSal.length ? _shownReSal.map(r => {
+                const _sk = norm(r.buyer);
+                const _dupReSal = _seenReSalWa.has(_sk);
+                if (_sk) _seenReSalWa.add(_sk);
+                return `
                 <tr class="rrow">
                   <td class="mono"><strong>${esc(r.id)}</strong></td>
-                  <td class="mono">${esc(r.date)}</td>
+                  <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                   <td${coStyle}>${coBadge(r.company)}</td>
                   <td>${esc(r.property)}</td>
                   <td>${esc(r.unit)}</td>
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.buyer), r.buyer)}${renderCustStmtActionsHtml(r.buyer, 'reSalesPanel', canReSBooks)}<div class="muted" style="font-size:11px">${esc(r.gl_stage)}</div></td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.buyer), r.buyer)}${renderCustStmtActionsHtml(r.buyer, 'reSalesPanel', canReSBooks)}<div class="muted" style="font-size:11px">${esc(r.gl_stage)}</div>${reSalF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.buyer, rowCo: r.company, ind: 'Real Estate & Property', panelId: 'reSalesPanel', landlineRaw: reSalWaDir ? reSalWaDir.landline(r.buyer) : '', duplicateInPanel: _dupReSal }) : ''}</td>
                   <td class="r mono"><strong>${fmtUSD(r.contract_usd, 2)}</strong></td>
                   <td class="r mono">${canReSBooks ? fmtUSD(r.paid_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono ${canReSBooks && r.balance_usd > 0 ? 'crit' : ''}">${canReSBooks ? `<strong>${fmtUSD(r.balance_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono">${canReSProfit ? fmtUSD(r.broker_comm_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                   <td><span class="badge ${r.balance_usd === 0 ? 'badge-good' : 'badge-warn'}">${esc(r.deed_status)}</span></td>
-                </tr>
-              `).join('') : emptyRow(hideCo ? 10 : 11, 'No property sales contracts match current filter')}
+                </tr>`;
+              }).join('') : emptyRow(hideCo ? 10 : 11, 'No property sales contracts match current filter'); })()}
               ${showMoreRow('re_sales', filteredSales.length, hideCo ? 10 : 11)}
             </tbody>
             <tfoot>
@@ -76979,7 +77653,7 @@
                 ${filteredVals.length ? sliceRows('re_valuations', filteredVals).map(r => `
                   <tr class="rrow">
                     <td class="mono"><strong>${esc(r.id)}</strong></td>
-                    <td class="mono">${esc(r.val_date)}</td>
+                    <td class="mono">${esc(fmtDateDMY(r.val_date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
                     <td><strong>${esc(r.property)}</strong></td>
                     <td>${esc(r.appraiser)}</td>
@@ -77265,7 +77939,7 @@
                 ${filteredRch.length ? sliceRows('re_recharges', filteredRch).map(r => `
                   <tr class="rrow">
                     <td class="mono"><strong>${esc(r.id)}</strong></td>
-                    <td class="mono">${esc(r.date)}</td>
+                    <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
                     <td>${esc(r.property)}</td>
                     <td><strong>${esc(r.tenant)}</strong><div class="muted" style="font-size:11px">Ref: ${esc(r.expense_ref)}</div></td>
@@ -77340,7 +78014,7 @@
               ${filteredWo.length ? sliceRows('re_workorders', filteredWo).map(r => `
                 <tr class="rrow" data-ind-row-tbl="re_workorders" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                   <td class="mono"><strong>${esc(r.id)}</strong>${renderJobOtSnapRowPillHtml(allocRe.byJobMap.get('re_workorders:' + r.id), allocRe)}</td>
-                  <td class="mono">${esc(r.date)}</td>
+                  <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                   <td${coStyle}>${coBadge(r.company)}</td>
                   <td>${esc(r.property)}</td>
                   <td><strong>${esc(r.unit)}</strong><div class="muted" style="font-size:11px">${esc(r.category)}</div></td>
@@ -78000,7 +78674,7 @@
                     <td>${wrapMonogramNameHtml(esc(r.client), r.client)}<div class="muted" style="font-size:11px">Producer: ${esc(r.producer)}</div></td>
                     <td>${esc(r.carrier)}</td>
                     <td>${esc(r.line)}</td>
-                    <td class="mono">${esc(r.expiry_date)}</td>
+                    <td class="mono">${esc(fmtDateDMY(r.expiry_date))}</td>
                     <td class="r mono ${r.days_left < 0 ? 'crit' : (r.days_left <= 30 ? 'warn' : '')}"><strong>${r.days_left}d</strong></td>
                     <td><span class="badge ${r.days_left < 0 ? 'badge-crit' : (r.days_left <= 30 ? 'badge-warn' : 'badge-good')}">${esc(r.bucket)}</span></td>
                     <td class="r mono">${fmtUSD(r.expiring_prem_usd, 0)}</td>
@@ -78150,7 +78824,7 @@
                   <td>${wrapMonogramNameHtml(esc(r.client), r.client)}<div class="muted" style="font-size:11px">${esc(r.product)} · ${esc(r.producer)}</div></td>
                   <td>${esc(r.carrier)}</td>
                   <td>${esc(r.line)}</td>
-                  <td class="mono">${esc(r.expiry)}</td>
+                  <td class="mono">${esc(fmtDateDMY(r.expiry))}</td>
                   <td class="r mono">${fmtUSD(r.gross_prem_usd, 0)}</td>
                   <td class="r mono">${canInsPProfit ? `${fmtUSD(r.gross_comm_usd, 0)} <span class="muted">(${fmtPct(r.comm_rate_pct, 1)})</span>` : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono ${canInsPProfit && r.discount_usd > 0 ? 'warn' : ''}">${canInsPProfit ? (r.discount_usd > 0 ? '-' + fmtUSD(r.discount_usd, 0) : '$0') : '<span class="muted">Restricted</span>'}</td>
@@ -78195,23 +78869,67 @@
     const s = data.summary;
     const q = String(STATE.search || '').trim().toLowerCase();
     const matchQ = r => !q || JSON.stringify(r).toLowerCase().includes(q);
-    const insBilF = (!canInsBBooks && ['open_ar', 'collected'].includes(STATE.chipFilter)) ? 'all' : (STATE.chipFilter || 'all');
+    const insBilF = (!canInsBBooks && ['open_ar', 'collected', 'no_whatsapp'].includes(STATE.chipFilter)) ? 'all' : (STATE.chipFilter || 'all');
     if (STATE.chipFilter !== insBilF && insBilF === 'all') STATE.chipFilter = 'all';
     const insBilChip = (key, label) => `<button type="button" class="filter-chip ${insBilF === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
-    const filteredBil = sortRows(data.billing.filter(matchQ).filter(r => {
+    const insCustWaDir = (canInsBBooks && submode === 'main') ? buildScopedMobileWhatsappDir('customer', { ind: 'Insurance & Brokerage' }) : null;
+    const insIsInternalCust = (canInsBBooks && submode === 'main') ? buildInternalOrPartnerCounterpartyChecker() : null;
+    const insBilOpenSumByParty = new Map();
+    const insBilNoWaSet = new Set();
+    if (canInsBBooks && submode === 'main') {
+      data.billing.forEach(r => {
+        if (!r || Number(r.open_ar_4112_usd || 0) <= 0.005 || insIsInternalCust(r.client, r)) return;
+        const pk = norm(r.client);
+        if (!pk) return;
+        insBilOpenSumByParty.set(pk, (insBilOpenSumByParty.get(pk) || 0) + Number(r.open_ar_4112_usd || 0));
+        if (!insCustWaDir.hasMobile(r.client)) insBilNoWaSet.add(pk);
+      });
+    }
+    const noWaInsBilCnt = insBilNoWaSet.size;
+    let filteredBil = sortRows(data.billing.filter(matchQ).filter(r => {
       if (insBilF === 'open_ar') return Number(r.open_ar_4112_usd || 0) > 0.005;
+      if (insBilF === 'no_whatsapp') return Boolean(insCustWaDir) && Number(r.open_ar_4112_usd || 0) > 0.005 && !insIsInternalCust(r.client, r) && !insCustWaDir.hasMobile(r.client);
       if (insBilF === 'collected') return Number(r.collected_usd || 0) > 0.005;
       return true;
     }), 'ins_billing');
+    if (insBilF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.ins_billing)) {
+      filteredBil = filteredBil.slice().sort((a, b) => (
+        ((insBilOpenSumByParty.get(norm(b.client)) || 0) - (insBilOpenSumByParty.get(norm(a.client)) || 0))
+        || (Number(b.open_ar_4112_usd || 0) - Number(a.open_ar_4112_usd || 0))
+      ));
+      _tableShownRows.ins_billing = filteredBil;
+    }
     const canRemPay = Boolean(canInsBBooks && canInsBProfit);
-    const insRemF = ((!canRemPay && STATE.chipFilter === 'open_payable') || (!canInsBBooks && STATE.chipFilter === 'cash_held')) ? 'all' : (STATE.chipFilter || 'all');
+    const insRemF = ((!canRemPay && (STATE.chipFilter === 'open_payable' || STATE.chipFilter === 'no_whatsapp')) || (!canInsBBooks && STATE.chipFilter === 'cash_held')) ? 'all' : (STATE.chipFilter || 'all');
     if (STATE.chipFilter !== insRemF && insRemF === 'all') STATE.chipFilter = 'all';
     const insRemChip = (key, label) => `<button type="button" class="filter-chip ${insRemF === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
-    const filteredRem = sortRows(data.remittances.filter(matchQ).filter(r => {
+    const insSupWaDir = (canRemPay && submode === 'remittances') ? buildScopedMobileWhatsappDir('supplier', { ind: 'Insurance & Brokerage' }) : null;
+    const insIsInternalSup = (canRemPay && submode === 'remittances') ? buildInternalOrPartnerCounterpartyChecker() : null;
+    const insRemOpenSumByParty = new Map();
+    const insRemNoWaSet = new Set();
+    if (canRemPay && submode === 'remittances') {
+      data.remittances.forEach(r => {
+        if (!r || Number(r.net_payable_4017_usd || 0) <= 0.005 || insIsInternalSup(r.carrier, r)) return;
+        const pk = norm(r.carrier);
+        if (!pk) return;
+        insRemOpenSumByParty.set(pk, (insRemOpenSumByParty.get(pk) || 0) + Number(r.net_payable_4017_usd || 0));
+        if (!insSupWaDir.hasMobile(r.carrier)) insRemNoWaSet.add(pk);
+      });
+    }
+    const noWaInsRemCnt = insRemNoWaSet.size;
+    let filteredRem = sortRows(data.remittances.filter(matchQ).filter(r => {
       if (insRemF === 'open_payable') return Number(r.net_payable_4017_usd || 0) > 0.005;
+      if (insRemF === 'no_whatsapp') return Boolean(insSupWaDir) && Number(r.net_payable_4017_usd || 0) > 0.005 && !insIsInternalSup(r.carrier, r) && !insSupWaDir.hasMobile(r.carrier);
       if (insRemF === 'cash_held') return Number(r.client_cash_held_usd || 0) > 0.005;
       return true;
     }), 'ins_remittances');
+    if (insRemF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.ins_remittances)) {
+      filteredRem = filteredRem.slice().sort((a, b) => (
+        ((insRemOpenSumByParty.get(norm(b.carrier)) || 0) - (insRemOpenSumByParty.get(norm(a.carrier)) || 0))
+        || (Number(b.net_payable_4017_usd || 0) - Number(a.net_payable_4017_usd || 0))
+      ));
+      _tableShownRows.ins_remittances = filteredRem;
+    }
     const insStmF = (!(canInsBBooks && canInsBProfit) && ['discrepancy', 'reconciled'].includes(STATE.chipFilter)) ? 'all' : (STATE.chipFilter || 'all');
     if (STATE.chipFilter !== insStmF && insStmF === 'all') STATE.chipFilter = 'all';
     const insStmChip = (key, label) => `<button type="button" class="filter-chip ${insStmF === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
@@ -78282,6 +79000,7 @@
             <div class="chip-bar">
               ${insRemChip('all', `All (${fmtNum(data.remittances.length)})`)}
               ${canRemPay ? insRemChip('open_payable', 'Carrier Payable') : ''}
+              ${canRemPay ? insRemChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaInsRemCnt)})`) : ''}
               ${canInsBBooks ? insRemChip('cash_held', 'Cash Held') : ''}
             </div>
           </div>
@@ -78302,21 +79021,26 @@
                 </tr>
               </thead>
               <tbody>
-                ${filteredRem.length ? sliceRows('ins_remittances', filteredRem).map(r => `
+                ${(() => { const _seenInsRemWa = new Set(); const _shownInsRem = sliceRows('ins_remittances', filteredRem); const allowCarrierStmt16 = !STATE.kioskLocked && canRemPay && canAccessRdlReport('16'); return _shownInsRem.length ? _shownInsRem.map(r => {
+                  const _crk = norm(r.carrier);
+                  const _dupInsRem = _seenInsRemWa.has(_crk);
+                  if (_crk) _seenInsRemWa.add(_crk);
+                  const _carrierStmtHtml = allowCarrierStmt16 ? `<span class="raw-leg-stmt-actions no-print"><button type="button" class="raw-leg-act-btn" data-open-sup-stmt="${esc(r.carrier)}" data-stmt-leg="ALL" data-stmt-panel="insRemittancesPanel" data-ui-tip="Open Statement 16 (Supplier SOA)" aria-label="Open Statement 16 (Supplier SOA)">${ic('statements')}</button><button type="button" class="raw-leg-act-btn raw-leg-act-wa" data-open-sup-stmt="${esc(r.carrier)}" data-stmt-leg="ALL" data-stmt-share="1" data-stmt-panel="insRemittancesPanel" data-ui-tip="Share Statement (WhatsApp / PDF)" aria-label="Share Statement (WhatsApp / PDF)">${ic('send_msg')}</button></span>` : '';
+                  return `
                   <tr class="rrow" data-ind-row-tbl="ins_remittances" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                     <td class="mono"><strong>${esc(r.id)}</strong>${renderDomainRowAttBadgeHtml('ins_remittances', r.id)}</td>
                     <td style="display:none">${coBadge(r.company)}</td>
-                    <td><strong>${esc(r.carrier)}</strong><div class="muted" style="font-size:11px">${esc(r.settlement_mode)}</div></td>
+                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.carrier), r.carrier)}${_carrierStmtHtml}<div class="muted" style="font-size:11px">${esc(r.settlement_mode)}</div>${insRemF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'supplier', partyName: r.carrier, rowCo: r.company, ind: 'Insurance & Brokerage', panelId: 'insRemittancesPanel', landlineRaw: insSupWaDir ? insSupWaDir.landline(r.carrier) : '', duplicateInPanel: _dupInsRem }) : ''}</td>
                     <td class="mono">${esc(r.gl_payable)}</td>
                     <td class="r mono">${fmtUSD(r.gross_prem_usd, 0)}</td>
                     <td class="r mono">${canInsBProfit ? fmtUSD(r.broker_comm_7063_usd, 0) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canInsBBooks ? fmtUSD(r.settled_to_carrier_usd, 0) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${(canInsBBooks && canInsBProfit) ? `<strong>${fmtUSD(r.net_payable_4017_usd, 0)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canInsBBooks ? fmtUSD(r.client_cash_held_usd, 0) : '<span class="muted">Restricted</span>'}</td>
-                    <td class="mono">${esc(r.next_due)}</td>
+                    <td class="mono">${esc(fmtDateDMY(r.next_due))}</td>
                     <td><span class="badge ${r.status === 'Covered by Cash' ? 'badge-good' : 'badge-warn'}">${esc(r.status)}</span></td>
-                  </tr>
-                `).join('') : emptyRow(10, 'No insurer remittances match current filter')}
+                  </tr>`;
+                }).join('') : emptyRow(10, 'No insurer remittances match current filter'); })()}
                 ${showMoreRow('ins_remittances', filteredRem.length, 10)}
               </tbody>
               <tfoot>
@@ -78442,6 +79166,7 @@
           <div class="chip-bar">
             ${insBilChip('all', `All (${fmtNum(data.billing.length)})`)}
             ${canInsBBooks ? insBilChip('open_ar', 'Open Client AR') : ''}
+            ${canInsBBooks ? insBilChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaInsBilCnt)})`) : ''}
             ${canInsBBooks ? insBilChip('collected', 'Collected') : ''}
           </div>
         </div>
@@ -78462,21 +79187,25 @@
               </tr>
             </thead>
             <tbody>
-              ${filteredBil.length ? sliceRows('ins_billing', filteredBil).map(r => `
+              ${(() => { const _seenInsBilWa = new Set(); const _shownInsBil = sliceRows('ins_billing', filteredBil); return _shownInsBil.length ? _shownInsBil.map(r => {
+                const _ik = norm(r.client);
+                const _dupInsBil = _seenInsBilWa.has(_ik);
+                if (_ik) _seenInsBilWa.add(_ik);
+                return `
                 <tr class="rrow" data-ind-row-tbl="ins_billing" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company || 'Insurance Company')}">
                   <td class="mono"><strong>${esc(r.id)}</strong>${renderDomainRowAttBadgeHtml('ins_billing', r.id)}</td>
-                  <td class="mono">${esc(r.due_date)}</td>
+                  <td class="mono">${esc(fmtDateDMY(r.due_date))}</td>
                   <td style="display:none">${coBadge(r.company)}</td>
                   <td class="mono">${esc(r.policy_no)}</td>
-                  <td class="td-raw-leg-party"><strong>${esc(r.client)}</strong>${renderCustStmtActionsHtml(r.client, 'insBillingPanel', canInsBBooks)}<div class="muted" style="font-size:11px">${esc(r.instalment)}</div></td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.client), r.client)}${renderCustStmtActionsHtml(r.client, 'insBillingPanel', canInsBBooks)}<div class="muted" style="font-size:11px">${esc(r.instalment)}</div>${insBilF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.client, rowCo: r.company, ind: 'Insurance & Brokerage', panelId: 'insBillingPanel', landlineRaw: insCustWaDir ? insCustWaDir.landline(r.client) : '', duplicateInPanel: _dupInsBil }) : ''}</td>
                   <td>${esc(r.carrier)}</td>
                   <td class="r mono">${fmtUSD(r.client_billed_4112_usd, 0)}</td>
                   <td class="r mono">${canInsBBooks ? fmtUSD(r.collected_usd, 0) : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono ${canInsBBooks && r.open_ar_4112_usd > 0 ? 'warn' : ''}">${canInsBBooks ? `<strong>${fmtUSD(r.open_ar_4112_usd, 0)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                   <td class="mono">${esc(r.receipt_ref)}</td>
                   <td><span class="badge ${(r.status === 'Paid' || r.status === 'Receipt Applied') ? 'badge-good' : (String(r.status || '').includes('Overdue') ? 'badge-crit' : 'badge-warn')}">${esc(r.status || 'Open')}</span></td>
-                </tr>
-              `).join('') : emptyRow(10, 'No premium billing records match current filter')}
+                </tr>`;
+              }).join('') : emptyRow(10, 'No premium billing records match current filter'); })()}
               ${showMoreRow('ins_billing', filteredBil.length, 10)}
             </tbody>
             <tfoot>
@@ -78598,7 +79327,7 @@
               ${filteredClm.length ? sliceRows('ins_claims', filteredClm).map(r => `
                 <tr class="rrow" data-ind-row-tbl="ins_claims" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                   <td class="mono"><strong>${esc(r.id)}</strong>${renderDomainRowAttBadgeHtml('ins_claims', r.id)}${renderJobOtSnapRowPillHtml(allocIns.byJobMap.get('ins_claims:' + r.id))}</td>
-                  <td class="mono">${esc(r.loss_date)}</td>
+                  <td class="mono">${esc(fmtDateDMY(r.loss_date))}</td>
                   <td style="display:none">${coBadge(r.company)}</td>
                   <td class="mono">${esc(r.policy_no)}</td>
                   <td>${wrapMonogramNameHtml(esc(r.client), r.client)}<div class="muted" style="font-size:11px">${esc(r.line)}</div></td>
@@ -78727,8 +79456,8 @@
                     <td class="mono"><strong>${esc(r.id)}</strong></td>
                     <td><strong>${esc(r.carrier)}</strong></td>
                     <td>${esc(r.line)}</td>
-                    <td class="mono">${esc(r.start_date)}</td>
-                    <td class="mono">${esc(r.end_date)}</td>
+                    <td class="mono">${esc(fmtDateDMY(r.start_date))}</td>
+                    <td class="mono">${r.end_date ? esc(fmtDateDMY(r.end_date)) : 'Open'}</td>
                     <td class="r mono">${canInsCatProf ? `<strong>${fmtPct(r.new_bus_pct, 1)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canInsCatProf ? fmtPct(r.renewal_pct, 1) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canInsCatProf ? fmtPct(r.override_bonus_pct, 1) : '<span class="muted">Restricted</span>'}</td>
@@ -86665,7 +87394,7 @@
     if (!tdEl) return;
     const v = String(newVal ?? '');
     const trailingNodes = tdEl.querySelectorAll
-      ? Array.from(tdEl.querySelectorAll('.att-inline-badge, .ind-agr-pill, .raw-leg-stmt-actions, button.void-btn, u.row-sel-dot'))
+      ? Array.from(tdEl.querySelectorAll('.att-inline-badge, .ind-agr-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, button.void-btn, u.row-sel-dot'))
       : [];
     const strong = tdEl.querySelector ? tdEl.querySelector('strong, b, .badge:not(.att-inline-badge)') : null;
     const mutedEl = tdEl.querySelector ? tdEl.querySelector('.muted') : null;
@@ -86684,6 +87413,7 @@
       if (!cleanParty || cleanParty.startsWith('(')) return;
       tdEl.querySelectorAll('[data-open-cust-stmt]').forEach(b => b.setAttribute('data-open-cust-stmt', cleanParty));
       tdEl.querySelectorAll('[data-open-sup-stmt]').forEach(b => b.setAttribute('data-open-sup-stmt', cleanParty));
+      tdEl.querySelectorAll('[data-wa-party]').forEach(b => b.setAttribute('data-wa-party', cleanParty));
     };
     if (mutedEl && strong) {
       const sepIdx = v.indexOf(' · ');
@@ -148520,7 +149250,7 @@
   }
 
   function extractTdCellCleanText(td) {
-    return walkBlockSeparatedCellText(td, 'button, .void-btn, .tkt-print-mini, .btn-ind-wf, .sr-only, input, select, .att-inline-badge, .ind-agr-pill, .raw-leg-stmt-actions, .rep-shift-ico');
+    return walkBlockSeparatedCellText(td, 'button, .void-btn, .tkt-print-mini, .btn-ind-wf, .sr-only, input, select, .att-inline-badge, .ind-agr-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .rep-shift-ico');
   }
 
   function canMobPeekEditRrow(checkKey, row) {
@@ -172874,6 +173604,8 @@
 
   function syncDemoScopeDataState() {
     if (!SEED) return;
+    _regWaDrafts.clear();
+    _regWaErrors.clear();
     if (isDemoSandboxSession()) {
       if (SEED._rawIndustryPayload) unpackIndustrySeedPayload(SEED._rawIndustryPayload);
       SEED._liveIndustrySpineOnlyReady = false;
@@ -174848,6 +175580,8 @@
     STATE.devicesMinSyncShellVer = '';
     _cloudStoreHealthSnap = null;
     if (_sentinelRawItemsCache instanceof Map) _sentinelRawItemsCache.clear();
+    _regWaDrafts.clear();
+    _regWaErrors.clear();
     STATE.shareOutwardLang = '';
     STATE.lastPostedBatchPaydayId = '';
     try { localStorage.removeItem(BP_SIGNOFF_LANG_KEY); } catch (_) {}
@@ -175102,6 +175836,7 @@
     STATE.devicesMinSyncShellVer = '';
     _cloudStoreHealthSnap = null;
     if (_sentinelRawItemsCache instanceof Map) _sentinelRawItemsCache.clear();
+    if (!isIdleLock) { _regWaDrafts.clear(); _regWaErrors.clear(); }
     STATE.shareOutwardLang = '';
     STATE.lastPostedBatchPaydayId = '';
     try { localStorage.removeItem(BP_SIGNOFF_LANG_KEY); } catch (_) {}
@@ -214582,7 +215317,7 @@
     return true;
   }
 
-  const _LSB_STRIP_SEL = '.ind-agr-pill, .cf-cand-pill, .void-btn, .row-sel-dot, [data-row-sel], .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .staff-hr-pack-inline-btn, .emp-hr-pack-btn, .tkt-print-mini, .tbl-th-tools, .th-filter-btn, .tbl-col-resizer, .btn-ind-wf, [data-open-prepayday-card], [data-set-pending-salary-id], [data-open-hr-pack]';
+  const _LSB_STRIP_SEL = '.ind-agr-pill, .cf-cand-pill, .void-btn, .row-sel-dot, [data-row-sel], .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .staff-hr-pack-inline-btn, .emp-hr-pack-btn, .tkt-print-mini, .tbl-th-tools, .th-filter-btn, .tbl-col-resizer, .btn-ind-wf, [data-open-prepayday-card], [data-set-pending-salary-id], [data-open-hr-pack]';
 
   function _filterLiveSelectedRows(selRows) {
     return (Array.isArray(selRows) ? selRows : []).filter(tr =>
@@ -215333,7 +216068,7 @@
             firstTd.classList.add('td-has-sel-dot');
             firstTd.classList.toggle('td-has-void-hover', Boolean(firstTd.querySelector('.void-btn.row-void-hover')));
             firstTd.classList.toggle('td-has-rep-shift', Boolean(firstTd.querySelector('.rep-shift-ico')));
-            if (firstTd.querySelector('.badge-app, .att-inline-badge, .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .void-btn:not(.row-void-hover)')) {
+            if (firstTd.querySelector('.badge-app, .att-inline-badge, .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .void-btn:not(.row-void-hover)')) {
               firstTd.classList.add('td-has-inline-act');
             }
             const dotClone = protoDot.cloneNode(true);
@@ -215344,7 +216079,7 @@
       }
     }
     // 3. Universal .cell-empty / .cell-zero muting + verified 1-click [data-quick-col-filter] status badges
-    const uxTables = container.querySelectorAll('table:is(.ledger-table, .data-table)');
+    const uxTables = container.querySelectorAll('table:is(.ledger-table, .data-table, .rdl-table)');
     if (uxTables.length) {
       const qfVerifyCache = new Map();
       const verifyQuickVal = (sortView, sortKey, valTxt) => {
@@ -215431,6 +216166,7 @@
               if (!td.classList.contains('is-editable-cell') && !td.querySelector('input, select, textarea, button, u, .badge, .rel-link, [data-masked-payroll], .cell-empty, .cell-zero')) {
                 const txt = (td.textContent || '').trim();
                 if (txt === '-' || txt === '—') {
+                  if (txt === '-' && td.childElementCount === 0) td.textContent = '—';
                   td.classList.add('cell-empty');
                 } else if ((td.classList.contains('r') || td.classList.contains('num')) && /^[+-]?(?:\$0(?:\.00)?|0(?:\.00)?\s*(?:LL|LBP|USD)?)$/i.test(txt)) {
                   td.classList.add('cell-zero');
@@ -215479,6 +216215,12 @@
     if (window.MFG_SAVED_VIEWS && typeof window.MFG_SAVED_VIEWS.refreshPinned === 'function') {
       window.MFG_SAVED_VIEWS.refreshPinned();
     }
+    container.querySelectorAll('[title]').forEach(el => {
+      if (el.tagName === 'IFRAME' || (el.closest && el.closest('svg'))) return;
+      const tVal = el.getAttribute('title');
+      if (tVal && !el.hasAttribute('data-ui-tip')) el.setAttribute('data-ui-tip', tVal);
+      el.removeAttribute('title');
+    });
     updateLiveSelectionBar(container);
   }
 
@@ -215744,7 +216486,148 @@
       }
     };
 
+    const _trErr = msg => {
+      if (window.MFG_I18N && typeof window.MFG_I18N.t === 'function' && window.MFG_I18N.getLang && window.MFG_I18N.getLang() !== 'en') {
+        return window.MFG_I18N.t(msg, window.MFG_I18N.getLang());
+      }
+      return msg;
+    };
+    const _runRegWaSave = async saveBtn => {
+      const box = saveBtn && saveBtn.closest ? saveBtn.closest('[data-reg-wa-box]') : null;
+      if (!box || !container.contains(box)) return;
+      const inp = box.querySelector('.reg-wa-phone-input');
+      const errEl = box.querySelector('.reg-wa-err');
+      const partyKind = box.getAttribute('data-wa-kind') || 'customer';
+      const partyName = box.getAttribute('data-wa-party') || '';
+      const rowCo = box.getAttribute('data-wa-co') || '';
+      const boxInd = box.getAttribute('data-wa-ind') || getActiveIndustry();
+      const panelId = box.getAttribute('data-wa-panel') || '';
+      const draftKey = _regWaDraftKey(partyKind, boxInd, partyName);
+      const rawPhone = inp ? inp.value : '';
+      const digits = normalizeMobileWhatsappPhoneDigits(rawPhone);
+      if (!digits) {
+        const msg = _trErr('Enter a mobile WhatsApp number (03 / 70 / 71 / 76 / 78 / 79 / 81 or +country)');
+        _regWaErrors.set(draftKey, msg);
+        if (inp) {
+          inp.classList.add('is-invalid');
+          try { inp.focus({ preventScroll: true }); } catch (_) {}
+        }
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.hidden = false;
+        }
+        return;
+      }
+      _regWaErrors.delete(draftKey);
+      if (saveBtn.disabled) return;
+      saveBtn.disabled = true;
+      if (inp) inp.disabled = true;
+      if (errEl) errEl.hidden = true;
+      const startEpoch = _authSessionEpoch;
+      const startView = STATE.view;
+      const startCo = STATE.company;
+      const res = await saveCounterpartyWhatsappPhone({
+        partyKind,
+        partyName,
+        rawPhone,
+        ctx: { ind: boxInd, co: rowCo || STATE.company },
+        requireMobilePrefix: true,
+        awaitServerBeforeCommit: true
+      });
+      if (!STATE.authed || STATE.kioskLocked || startEpoch !== _authSessionEpoch) return;
+      if (!res || !res.ok) {
+        const msg = _trErr((res && res.error) || 'Save was rejected by the server.');
+        _regWaErrors.set(draftKey, msg);
+        let liveBox = box && document.body.contains(box) ? box : null;
+        if (!liveBox && panelId) {
+          const livePanel = document.getElementById(panelId);
+          if (livePanel) {
+            liveBox = Array.from(livePanel.querySelectorAll('[data-reg-wa-box]')).find(
+              b => b.getAttribute('data-wa-party') === partyName && b.getAttribute('data-wa-kind') === partyKind
+            ) || null;
+          }
+        }
+        const liveSaveBtn = liveBox ? liveBox.querySelector('[data-reg-wa-save]') : saveBtn;
+        const liveInp = liveBox ? liveBox.querySelector('.reg-wa-phone-input') : inp;
+        const liveErrEl = liveBox ? liveBox.querySelector('.reg-wa-err') : errEl;
+        if (liveSaveBtn) liveSaveBtn.disabled = false;
+        if (liveInp) {
+          liveInp.disabled = false;
+          liveInp.classList.add('is-invalid');
+          try { if (STATE.view === startView && STATE.company === startCo && document.body.contains(liveInp)) liveInp.focus({ preventScroll: true }); } catch (_) {}
+        }
+        if (liveErrEl) {
+          liveErrEl.textContent = msg;
+          liveErrEl.hidden = false;
+        }
+        return;
+      }
+      _regWaDrafts.delete(draftKey);
+      _regWaErrors.delete(draftKey);
+      if (STATE.view !== startView || STATE.company !== startCo) return;
+      const wsEl = $('workspace');
+      const keepY = wsEl ? wsEl.scrollTop : 0;
+      renderApp();
+      if (wsEl) wsEl.scrollTop = keepY;
+      const isCoarse = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+      if (!isCoarse && panelId) {
+        const panelNow = document.getElementById(panelId);
+        const nextInp = panelNow ? panelNow.querySelector('.reg-wa-phone-input') : null;
+        if (nextInp) {
+          try { nextInp.focus({ preventScroll: true }); } catch (_) {}
+        }
+      }
+    };
+
+    container.addEventListener('input', e => {
+      const inp = e.target && e.target.closest ? e.target.closest('.reg-wa-phone-input') : null;
+      if (!inp || !container.contains(inp)) return;
+      const box = inp.closest('[data-reg-wa-box]');
+      if (!box) return;
+      const partyKind = box.getAttribute('data-wa-kind') || 'customer';
+      const partyName = box.getAttribute('data-wa-party') || '';
+      const boxInd = box.getAttribute('data-wa-ind') || getActiveIndustry();
+      const dk = _regWaDraftKey(partyKind, boxInd, partyName);
+      _regWaDrafts.set(dk, inp.value);
+      _regWaErrors.delete(dk);
+      inp.classList.remove('is-invalid');
+      const errEl = box.querySelector('.reg-wa-err');
+      if (errEl) errEl.hidden = true;
+    });
+
     container.addEventListener('keydown', e => {
+      const regInp = e.target && e.target.closest ? e.target.closest('.reg-wa-phone-input') : null;
+      if (regInp && container.contains(regInp)) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          const box = regInp.closest('[data-reg-wa-box]');
+          const saveBtn = box ? box.querySelector('[data-reg-wa-save]') : null;
+          if (saveBtn) _runRegWaSave(saveBtn);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          const box = regInp.closest('[data-reg-wa-box]');
+          if (box) {
+            const dk = _regWaDraftKey(box.getAttribute('data-wa-kind') || 'customer', box.getAttribute('data-wa-ind') || getActiveIndustry(), box.getAttribute('data-wa-party') || '');
+            _regWaDrafts.delete(dk);
+            _regWaErrors.delete(dk);
+            const errEl = box.querySelector('.reg-wa-err');
+            if (errEl) errEl.hidden = true;
+          }
+          regInp.value = '';
+          regInp.classList.remove('is-invalid');
+          try { regInp.blur(); } catch (_) {}
+          return;
+        }
+        return;
+      }
+      if (e.target && e.target.closest && e.target.closest('[data-reg-wa-box]')) {
+        if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();
+        return;
+      }
       if (e.repeat || (e.key !== 'Enter' && e.key !== ' ')) return;
       const t = e.target;
       if (!t || typeof t.closest !== 'function') return;
@@ -215788,6 +216671,43 @@
     container.addEventListener('click', e => {
       const t = e.target;
       if (!t || typeof t.closest !== 'function') return;
+
+      const regWaBox = t.closest('[data-reg-wa-box]');
+      if (regWaBox && container.contains(regWaBox)) {
+        const regSaveBtn = t.closest('[data-reg-wa-save]');
+        if (regSaveBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          _runRegWaSave(regSaveBtn);
+        } else {
+          e.stopPropagation();
+        }
+        return;
+      }
+
+      const trdOemChipBtn = t.closest('[data-trd-oem-chip]');
+      if (trdOemChipBtn && container.contains(trdOemChipBtn)) {
+        e.stopPropagation();
+        STATE.trdOemChipFilter = trdOemChipBtn.getAttribute('data-trd-oem-chip') || 'all';
+        STATE.shown = {};
+        const ws = $('workspace');
+        const y = ws ? ws.scrollTop : 0;
+        renderApp();
+        if (ws) ws.scrollTop = y;
+        return;
+      }
+
+      const trdFrtChipBtn = t.closest('[data-trd-frt-chip]');
+      if (trdFrtChipBtn && container.contains(trdFrtChipBtn)) {
+        e.stopPropagation();
+        STATE.trdFrtChipFilter = trdFrtChipBtn.getAttribute('data-trd-frt-chip') || 'all';
+        STATE.shown = {};
+        const ws = $('workspace');
+        const y = ws ? ws.scrollTop : 0;
+        renderApp();
+        if (ws) ws.scrollTop = y;
+        return;
+      }
 
       // 1-click "Request Missing Rates (K)" WhatsApp/CSV card (#rawSiteOwnersPanel, #rawTransPayPanel)
       const reqMissingRatesBtn = t.closest('[data-req-missing-rates]');
@@ -216846,7 +217766,7 @@
               ? 'OEM Suppliers AP'
               : (panelId === 'trdFreightPayablesPanel'
                 ? 'Freight & Customs AP'
-                : (panelId === 'supPanel' ? 'Suppliers AP' : ''))));
+                : (panelId === 'insRemittancesPanel' ? 'Insurer Remittances' : (panelId === 'supPanel' ? 'Suppliers AP' : '')))));
         openSupplierStatementLeg({
           supplier: supName,
           leg: legKey,
@@ -220342,6 +221262,8 @@
       STATE.salesPadFilter = opts.salesPadFilter || 'all';
       STATE.vatInvFilter = 'all';
       STATE.siteAllowStaffFilter = '';
+      STATE.trdOemChipFilter = 'all';
+      STATE.trdFrtChipFilter = 'all';
       STATE.shown = {};
       if (opts.salesPadFilter) STATE.shown.spad = PAGE;
       STATE.cfEntryMode = 'entries';

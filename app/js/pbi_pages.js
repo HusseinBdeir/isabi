@@ -2052,7 +2052,7 @@
     if (c === 'overtime') {
       return (v && v !== 0 && v !== 'No')
         ? `<span class="badge badge-warn tkt-ot-badge has-ico" data-ui-tip="Overtime shift load">${pbiIcon('overtime')}<span>OT</span></span>`
-        : '<span class="cell-empty">-</span>';
+        : '<span class="cell-empty">—</span>';
     }
     if (c === 'iva' || c === 'vat_registered') {
       return (v && v !== 0 && v !== 'No')
@@ -4496,13 +4496,13 @@
       <div class="pbi-pager">
         <span class="pbi-pager-info">Showing <b>${totalRows ? fmtNum(startIdx + 1) : 0}–${fmtNum(startIdx + shown.length)}</b> of <b>${fmtNum(totalRows)}</b> ${esc(opts.unitLabel || 'rows')} · Page <b>${fmtNum(curPage + 1)}</b> of <b>${fmtNum(totalPages)}</b></span>
         <div class="pbi-pager-controls">
-          <select class="pbi-page-size-sel" data-pbi-page-size="${esc(tableKey)}" aria-label="Rows per page" title="Rows per page">
+          <select class="pbi-page-size-sel" data-pbi-page-size="${esc(tableKey)}" aria-label="Rows per page" data-ui-tip="Rows per page">
             ${[15, 25, 50, 100].map(sz => `<option value="${sz}" ${pageSize === sz ? 'selected' : ''}>${sz} / page</option>`).join('')}
           </select>
-          <button type="button" class="pbi-page-btn" data-pbi-page-btn="${esc(tableKey)}" data-pbi-page-target="0" ${curPage <= 0 ? 'disabled' : ''} title="First Page">⟪</button>
-          <button type="button" class="pbi-page-btn" data-pbi-page-btn="${esc(tableKey)}" data-pbi-page-target="${curPage - 1}" ${curPage <= 0 ? 'disabled' : ''} title="Previous Page">◀ Prev</button>
-          <button type="button" class="pbi-page-btn" data-pbi-page-btn="${esc(tableKey)}" data-pbi-page-target="${curPage + 1}" ${curPage >= totalPages - 1 ? 'disabled' : ''} title="Next Page">Next ▶</button>
-          <button type="button" class="pbi-page-btn" data-pbi-page-btn="${esc(tableKey)}" data-pbi-page-target="${totalPages - 1}" ${curPage >= totalPages - 1 ? 'disabled' : ''} title="Last Page">⟫</button>
+          <button type="button" class="pbi-page-btn" data-pbi-page-btn="${esc(tableKey)}" data-pbi-page-target="0" ${curPage <= 0 ? 'disabled' : ''} data-ui-tip="First Page">⟪</button>
+          <button type="button" class="pbi-page-btn" data-pbi-page-btn="${esc(tableKey)}" data-pbi-page-target="${curPage - 1}" ${curPage <= 0 ? 'disabled' : ''} data-ui-tip="Previous Page">◀ Prev</button>
+          <button type="button" class="pbi-page-btn" data-pbi-page-btn="${esc(tableKey)}" data-pbi-page-target="${curPage + 1}" ${curPage >= totalPages - 1 ? 'disabled' : ''} data-ui-tip="Next Page">Next ▶</button>
+          <button type="button" class="pbi-page-btn" data-pbi-page-btn="${esc(tableKey)}" data-pbi-page-target="${totalPages - 1}" ${curPage >= totalPages - 1 ? 'disabled' : ''} data-ui-tip="Last Page">⟫</button>
         </div>
       </div>
     ` : '';
@@ -4543,7 +4543,7 @@
                 const isCoCol = !c.fmt && (c.key === 'company' || c.key === 'bu');
                 let formatted = c.fmt ? c.fmt(rawVal, r, absIdx) : (isCoCol ? shortCoHtml(rawVal) : (c.bold ? `<b>${esc(rawVal == null || rawVal === '' ? '—' : rawVal)}</b>` : esc(rawVal == null || rawVal === '' ? '—' : rawVal)));
                 if (/date|last_sale|last_purchase/i.test(String(c.key || '')) || /^(Date|Start|End|Start Date|End Date|Last Sale|Last Purchase|Tx Date|Rpt Date|Last Paid)$/i.test(String(c.label || ''))) {
-                  formatted = String(formatted).replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g, '$3-$2-$1');
+                  formatted = String(formatted).replace(/(<[^>]*>)|(\b(\d{4})-(\d{2})-(\d{2})\b)/g, (m, tag, _iso, y, mo, d) => tag || `${d}-${mo}-${y}`);
                 }
                 return `<td class="${cls}">${formatted}</td>`;
               }).join('')}</tr>`;
@@ -9312,7 +9312,7 @@
 
         <div class="pbi-grid-1">
           ${pbiTable('Monthly Cash Flow & Till Progression', [
-            { label: 'Month', key: 'Year Month', fmt: (v, r) => r._ymIso ? `<button type="button" class="cf-month-drill-btn${focusYm === r._ymIso ? ' active' : ''}" data-cf-focus-ym="${esc(r._ymIso)}" title="Inspect all cash till entries in ${esc(v)}"><strong>${esc(v)}</strong></button>` : `<b>${esc(v)}</b>` },
+            { label: 'Month', key: 'Year Month', fmt: (v, r) => r._ymIso ? `<button type="button" class="cf-month-drill-btn${focusYm === r._ymIso ? ' active' : ''}" data-cf-focus-ym="${esc(r._ymIso)}" data-ui-tip="Inspect all cash till entries in ${esc(v)}"><strong>${esc(v)}</strong></button>` : `<b>${esc(v)}</b>` },
             ...(pbiCanSalesOnly ? [{ label: 'Cash Sales ($)', key: 'cash_sales', r: true, fmt: v => fmtUSD(v, 0) }] : []),
             ...(pbiCanReceiptsOnly ? [{ label: 'AR Receipts ($)', key: 'receipts', r: true, fmt: v => fmtUSD(v, 0) }] : []),
             { label: 'Treasury & FX In ($)', key: 'treasury_in', r: true, fmt: v => fmtUSD(v, 0) },
@@ -9418,21 +9418,21 @@
                     const flowSym = r.dir === 'IN' ? '▲' : (r.dir === 'FX' ? '⇄' : '▼');
                     const partyHtml = (r.partyRel && ctx.relLink)
                       ? ctx.relLink(r.partyRel, r.party, r.party, true)
-                      : `<button type="button" class="cf-party-btn" data-cf-focus-party="${esc(r.party)}" title="Filter all cash entries for ${esc(r.party)}">${esc(r.party)}</button>`;
+                      : `<button type="button" class="cf-party-btn" data-cf-focus-party="${esc(r.party)}" data-ui-tip="Filter all cash entries for ${esc(r.party)}">${esc(r.party)}</button>`;
                     const refHtml = (r.ticketId && ctx.ic)
                       ? `<span class="tkt-cell-inline"><strong class="tkt-no-num">${esc(r.ref)}</strong><button type="button" class="tkt-print-mini" data-print-ticket="sales" data-print-id="${esc(r.ticketId)}" data-ui-tip="Preview / Print Ticket #${esc(r.ref || '-')}" aria-label="Print Ticket">${ctx.ic('printer')}</button></span> <span class="mu">· ${esc(r.method)}</span>`
                       : `${esc(r.ref)} <span class="mu">· ${esc(r.method)}</span>`;
                     return `
                     <tr${r.rkey ? ` class="rrow" data-rkey="${esc(r.rkey)}" data-rid="${esc(r.id)}"` : ''}>
-                      <td class="mono"><button type="button" class="cf-date-jump" data-cf-focus-date="${esc(r.date)}" title="Filter entries to ${esc(fmtDateDMY(r.date))}">${esc(fmtDateDMY(r.date))}</button>${(ctx.appCell && r.rkey) ? ctx.appCell(r.raw, r.rkey) : ''}</td>
+                      <td class="mono"><button type="button" class="cf-date-jump" data-cf-focus-date="${esc(r.date)}" data-ui-tip="Filter entries to ${esc(fmtDateDMY(r.date))}">${esc(fmtDateDMY(r.date))}</button>${(ctx.appCell && r.rkey) ? ctx.appCell(r.raw, r.rkey) : ''}</td>
                       <td>${ctx.coBadge ? ctx.coBadge(r.company) : shortCoHtml(r.company)}</td>
                       <td class="cf-cat-cell"><span class="cf-flow-badge ${flowCls}">${flowSym}</span><span class="cf-cat-txt">${esc(r.cat)}</span></td>
-                      <td class="cf-party-cell" title="${esc(r.party)}">${partyHtml}</td>
-                      <td class="cf-detail-cell" title="${esc(r.detail)}">${esc(r.detail)}</td>
-                      <td class="mono cf-ref-cell" title="${esc(r.ref + ' · ' + r.method)}">${refHtml}</td>
-                      <td class="r">${r.in_usd >= 0.005 ? `<strong style="color:var(--good)">+${fmtUSD(r.in_usd, 2)}</strong>` : '-'}</td>
-                      <td class="r">${r.out_usd >= 0.005 ? `<strong style="color:var(--crit)">-${fmtUSD(r.out_usd, 2)}</strong>` : '-'}</td>
-                      <td class="r">${Math.abs(r.lbp) > 1 ? `<strong style="color:${r.lbp < 0 ? 'var(--crit)' : 'var(--good)'}">${fmtSignedLBP(r.lbp)}</strong>` : (r.stream === 'fx' ? '0 LL' : '-')}</td>
+                      <td class="cf-party-cell" data-ui-tip="${esc(r.party)}">${partyHtml}</td>
+                      <td class="cf-detail-cell" data-ui-tip="${esc(r.detail)}">${esc(r.detail)}</td>
+                      <td class="mono cf-ref-cell" data-ui-tip="${esc(r.ref + ' · ' + r.method)}">${refHtml}</td>
+                      <td class="r">${r.in_usd >= 0.005 ? `<strong style="color:var(--good)">+${fmtUSD(r.in_usd, 2)}</strong>` : '<span class="mu">—</span>'}</td>
+                      <td class="r">${r.out_usd >= 0.005 ? `<strong style="color:var(--crit)">-${fmtUSD(r.out_usd, 2)}</strong>` : '<span class="mu">—</span>'}</td>
+                      <td class="r">${Math.abs(r.lbp) > 1 ? `<strong style="color:${r.lbp < 0 ? 'var(--crit)' : 'var(--good)'}">${fmtSignedLBP(r.lbp)}</strong>` : (r.stream === 'fx' ? '0 LL' : '<span class="mu">—</span>')}</td>
                     </tr>`;
                   }).join('') || (ctx.emptyRow ? ctx.emptyRow(9, 'No cash till entries match the active filter') : '')}
                   ${ctx.showMoreRow ? ctx.showMoreRow('cf_moves', sortedMoves.length, 9) : ''}
@@ -9472,12 +9472,12 @@
                         ? '<span class="badge badge-ok" style="margin-left:5px">Balanced $0</span>'
                         : (d.close_combined < 0 ? '<span class="badge badge-warn" style="margin-left:5px">Timing Deficit</span>' : ''));
                     return `
-                    <tr class="cf-day-row" data-cf-focus-date="${esc(d.date)}" title="Click to inspect ${fmtNum(d.entries_cnt)} cash entries on ${esc(fmtDateDMY(d.date))}">
+                    <tr class="cf-day-row" data-cf-focus-date="${esc(d.date)}" data-ui-tip="Click to inspect ${fmtNum(d.entries_cnt)} cash entries on ${esc(fmtDateDMY(d.date))}">
                       <td class="mono"><strong>${esc(fmtDateDMY(d.date))}</strong> <span class="mu">${esc(d.dow)}</span></td>
                       <td class="r"><span class="badge badge-info">${fmtNum(d.entries_cnt)}</span></td>
                       <td class="r">${Math.abs(d.open_usd) >= 0.005 ? fmtUSD(d.open_usd, 2) : '$0.00'}</td>
-                      <td class="r">${d.in_usd >= 0.005 ? `<strong style="color:var(--good)">+${fmtUSD(d.in_usd, 2)}</strong>` : '-'}</td>
-                      <td class="r">${d.out_usd >= 0.005 ? `<strong style="color:var(--crit)">-${fmtUSD(d.out_usd, 2)}</strong>` : '-'}</td>
+                      <td class="r">${d.in_usd >= 0.005 ? `<strong style="color:var(--good)">+${fmtUSD(d.in_usd, 2)}</strong>` : '<span class="mu">—</span>'}</td>
+                      <td class="r">${d.out_usd >= 0.005 ? `<strong style="color:var(--crit)">-${fmtUSD(d.out_usd, 2)}</strong>` : '<span class="mu">—</span>'}</td>
                       <td class="r"><strong style="color:${d.net_usd < -0.005 ? 'var(--crit)' : (d.net_usd > 0.005 ? 'var(--good)' : 'var(--muted)')}">${fmtSignedUSD(d.net_usd, 2)}</strong></td>
                       <td class="r"><strong style="color:${d.close_usd < -0.05 ? 'var(--crit)' : 'inherit'}">${fmtUSD(d.close_usd, 2)}</strong></td>
                       <td class="r">${Math.abs(d.close_lbp) > 5 ? `<strong>${fmtLL(d.close_lbp)}</strong>` : '0 LL'}</td>
