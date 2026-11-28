@@ -93,7 +93,9 @@ const RETIRED_RELEASE_ANCHORS = new Set([
   'cfTillScrubRange', 'cfTillScrubSegPill', 'cfTillScrubUsd', 'cfTillScrubZoom',
   'cfTillScrubDate', 'cfTillScrubIn', 'cfTillScrubOut', 'cfTillScrubLbp', 'cfTillScrubReset',
   // Entry modal Module switcher: retired v19.6.435 #modalIndustryQuickBar and replaced #ideUnsavedPrompt with #indUnsavedPrompt
-  'modalIndustryQuickBar', 'ideUnsavedPrompt'
+  'modalIndustryQuickBar', 'ideUnsavedPrompt',
+  // v19.6.485 Attendance & OT Policy streamline: retired policy-level & legacy Tab 3 grace inputs (Work Shifts own baseline grace)
+  'ssmEarlyGraceInput', 'pgmGrace', 'pgmEarlyGrace'
 ]);
 
 const NON_VISUAL_DOM_IDS = new Set([
