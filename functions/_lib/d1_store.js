@@ -44,6 +44,7 @@ import { DEPLOYED_SHELL_VER } from './deployed_shell.js';
 import { isWebPushConfigured, sendOverrideRequestPush } from './approval_push.js';
 import { attachUserPasskeysMeta, clearStepUpReceipt, verifyPasskeyOverrideAssertion, writeStepUpReceipt } from './webauthn.js';
 import { validateBase64MediaDataUrl } from './gemini.js';
+import { recordStoreSave } from './save_log.js';
 import { invalidateMapsUsageMemCache, MAPS_QUOTA_RULE_IDS } from './google_maps.js';
 import {
   ROW_SYNC_AUDIT_AFTER,
@@ -3719,6 +3720,22 @@ function sanitizeIncomingTwinKeys(targetObj, baseObj, session, perms) {
   return targetObj;
 }
 
+// The marks of a kept pair (kept_over_workbook on the entry, kept_for on the Excel copy) are written by the top-up
+// only (a build ticket); the app never writes them (owner 2026-11-28). A save from any seat,
+// the Owner's included, gets the stored value back: a seat cannot make a pair the void rule would then trust
+// (keptCopyEntryForEdge), and a device holding an entry from before the top-up no longer takes its mark off (57
+// entries lost theirs that way on 2026-11-28). `baseObj` = the stored document's row, else the server's D1 row.
+const KEPT_PAIR_KEYS_EDGE = ['kept_over_workbook', 'kept_for'];
+export function sanitizeIncomingKeptKeys(targetObj, baseObj, session) {
+  if (!targetObj || typeof targetObj !== 'object' || (session && session.build_ticket)) return targetObj;
+  const base = (baseObj && typeof baseObj === 'object') ? baseObj : null;
+  for (const k of KEPT_PAIR_KEYS_EDGE) {
+    if (base && k in base && base[k] !== undefined && base[k] !== null && base[k] !== '') targetObj[k] = base[k];
+    else delete targetObj[k];
+  }
+  return targetObj;
+}
+
 const PRE_VOID_NON_BUSINESS_KEYS = new Set([
   ...VOID_META_AND_GPS_SKIP_KEYS,
   'id', 'entered_by', 'enteredBy', 'entered_by_email', 'enteredByEmail', 'entered_at', 'enteredAt',
@@ -4527,6 +4544,7 @@ export async function handleRecordsPost(request, env, session, body) {
       recordToWrite.entered_at = new Date().toISOString();
     }
     sanitizeIncomingTwinKeys(recordToWrite, null, session, perms);
+    sanitizeIncomingKeptKeys(recordToWrite, null, session);
     if (Boolean(recordToWrite.voided) && !deferred400) {
       const vrCfg = await loadVoidReasonRuleCfgEdge(env.DB);
       const vrErr = checkMandatoryVoidReasonEdge(canonTable, recordToWrite, session, vrCfg, null);
@@ -4647,6 +4665,7 @@ export async function handleRecordsPost(request, env, session, body) {
       }
     }
     sanitizeIncomingTwinKeys(recordToWrite, exHydrated, session, perms);
+    sanitizeIncomingKeptKeys(recordToWrite, exHydrated, session);
     if (!wasVoid && nowVoid && !deferred400) {
       const vrCfg = await loadVoidReasonRuleCfgEdge(env.DB);
       const vrErr = checkMandatoryVoidReasonEdge(canonTable, recordToWrite, session, vrCfg, exHydrated);
@@ -7177,6 +7196,27 @@ export function cleanDeviceUnsentRefusal(raw) {
     error: cleanDeviceUnsentRefusalText(raw.error)
   };
 }
+// Which rows a `set_aside` report holds (owner 2026-11-28: a tablet held 30 voids and only the device itself could say
+// which): `held` = up to DEVICE_UNSENT_HELD_MAX { t: table, id } as the device set them aside, cleaned like the
+// other report text. Anything else in the list is dropped; a bad list never refuses the report.
+export const DEVICE_UNSENT_HELD_MAX = 40;
+export function cleanDeviceUnsentHeld(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const x of raw.slice(0, DEVICE_UNSENT_HELD_MAX * 2)) {
+    if (!x || typeof x !== 'object' || Array.isArray(x)) continue;
+    const t = cleanDeviceUnsentText(x.t, 60);
+    const id = cleanDeviceUnsentText(x.id, 80);
+    if (!id) continue;
+    const k = `${t}\u0001${id}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push({ t, id });
+    if (out.length >= DEVICE_UNSENT_HELD_MAX) break;
+  }
+  return out;
+}
 export const DEVICE_UNSENT_HOLD_DAYS = 7;
 export const DEVICE_UNSENT_LATE_HOURS = 48;
 export const DEVICE_UNSENT_LATE_MIN_MS = 3600000;
@@ -7245,6 +7285,7 @@ export function validateDeviceUnsentReport(body, nowMs) {
   val.sent_late = sentLate;
   val.since = new Date(Math.min(sinceMs, nowMs)).toISOString();
   val.refusal = (!sentLate && DEVICE_UNSENT_REFUSAL_REASONS.includes(reason)) ? cleanDeviceUnsentRefusal(body.refusal) : null;
+  val.held = (!sentLate && reason === 'set_aside') ? cleanDeviceUnsentHeld(body.held) : [];
   return { ok: true, val };
 }
 
@@ -7277,6 +7318,7 @@ export function listDeviceUnsentRows(rows, nowMs) {
       refusal_status: state === 'sent_late' ? 0 : (Number.isInteger(p.refusal_status) ? p.refusal_status : 0),
       refusal_code: state === 'sent_late' ? '' : String(p.refusal_code || ''),
       refusal_text: state === 'sent_late' ? '' : String(p.refusal_text || ''),
+      held: state === 'sent_late' ? [] : cleanDeviceUnsentHeld(p.held),
       shell: String(p.shell || ''),
       reported_at: String(p.reported_at || ''),
       sent_at: state === 'sent_late' ? String(p.sent_at || '') : ''
@@ -7454,6 +7496,7 @@ export async function handleDeviceUnsent(request, env, session, body, bodyMeta =
     stored.refusal_code = val.refusal.code;
     stored.refusal_text = val.refusal.error;
   }
+  if (val.held && val.held.length) stored.held = val.held;
   if (
     prevHolding &&
     String(prev.dismissed_at || '').trim() &&
@@ -11367,7 +11410,9 @@ async function enforceSyncVoidActors(db, incomingDoc, prevDoc, session, syncOpts
 
   if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
-    for (const [k, list] of Object.entries(incomingDoc.customRecords)) {
+    const sameSaveParents = new Map();   // as in enforceSyncVoidReasonAndTwinGuards
+    const guardParents = _guardKeptParents.get(incomingDoc) || null;
+    for (const [k, list] of keptOrderedEntries(incomingDoc.customRecords)) {
       if (!Array.isArray(list) || !list.length) continue;
       const canonTable = CR_KEY_TO_TABLE[k] || k;
       const patchedSet = patchedCrIds ? (patchedCrIds.get(canonTable) || null) : null;
@@ -11425,11 +11470,35 @@ async function enforceSyncVoidActors(db, incomingDoc, prevDoc, session, syncOpts
           }
           continue;
         }
+        // The pair marks stay as the void-reason pass left them (the stored document's): a row copied over the incoming
+        // one below may come from D1, which other routes write.
+        const keptMarks = {};
+        for (const mk of KEPT_PAIR_KEYS_EDGE) if (mk in ir) keptMarks[mk] = ir[mk];
         const preserved = preserveNewerDbRowOverStaleSync(ir, d1r, pr);
         if (!preserved) {
           const base = pickSyncBase(d1r, pr);
           if (!preserveNewerSyncBaseOverStaleNonVoid(ir, base, canonTable)) {
+            const newVoid = Boolean(ir.voided) && !(base && base.voided);
             enforceServerVoidActorFields(ir, base, session, nowIso, { allowDoorTablet: canonTable === 'attendance' });
+            const keptEntry = newVoid ? keptCopyEntryForEdge(k, rid, d1r, pr, prevCr, sameSaveParents) : '';
+            if (keptEntry) {
+              applyKeptCopyVoidStamp(ir, keptEntry, nowIso, k, d1r);
+              if (k === 'expenses') sameSaveParents.set(rid, keptEntry);
+              keptMarks.kept_for = keptEntry;
+            } else if (newVoid && k === 'expense_items' && d1r && !d1r.voided && guardParents
+              && keptCopyEntryForEdge(k, rid, d1r, pr, prevCr, guardParents)) {
+              // let through for a parent copy that did not land after all: the line stays as the server holds it
+              const keepBucket = ir._customBucket;
+              for (const key of Object.keys(ir)) delete ir[key];
+              Object.assign(ir, d1r);
+              if (keepBucket) ir._customBucket = keepBucket;
+            }
+          }
+        }
+        if (!session.build_ticket) {
+          for (const mk of KEPT_PAIR_KEYS_EDGE) {
+            if (mk in keptMarks) ir[mk] = keptMarks[mk];
+            else delete ir[mk];
           }
         }
         if (canonTable === 'attendance') {
@@ -11532,6 +11601,129 @@ async function enforceSyncVoidActors(db, incomingDoc, prevDoc, session, syncOpts
   }
 }
 
+// ---- A kept pair's Excel copy sent back by a device (owner 2026-11-28) -------------------------------------------
+// A top-up keeps an ISABI entry whose facts agree with its Excel row and voids the Excel row in its place: the voided
+// copy carries voided_by KEPT_APP_VOID_BY_EDGE and kept_for <entry id>, the entry kept_over_workbook <Excel id>
+// (build/reconcile_cloud_store.py kept_workbook_copy). On 2026-11-28 one save dropped 66 such copies from the stored
+// document while their entries kept the mark. Every device that still held a copy then sent it as a new void with no
+// reason; the rule refused it ($700 receipt: "Void reason required") and the device held it as a set-aside void.
+// Such a void is taken without a reason only when the cloud's own data says it is that copy (the device's row decides
+// nothing): the stored document no longer holds the row, the server's D1 row of it exists and is live, exactly one live
+// stored entry of the same table names it in kept_over_workbook (for an Excel expense line: names the line's parent
+// expense, and the stored document already holds that parent's copy voided for the same entry), and that entry agrees
+// with the D1 row on company, date and every amount the top-up compares (within its tolerances). The mark itself is
+// trusted because only a build ticket can write it (sanitizeIncomingKeptKeys). The row is then stored as the top-up
+// writes it, from the D1 row: voided_by KEPT_APP_VOID_BY_EDGE and kept_for = that entry, with no seat stamped as the one
+// who voided it (applyKeptCopyVoidStamp, in enforceSyncVoidActors, which asks keptCopyEntryForEdge again with the same
+// stored document and D1 row). Mirrored in server.py.
+export const KEPT_APP_VOID_BY_EDGE = 'Workbook reconciliation (ISABI entry kept)';
+const KEPT_PAIR_NUM_EDGE = Object.freeze({
+  sales_tickets: [['qty', 0.05], ['total', 0.5], ['vat', 0.5], ['unit_price', 0.01], ['trans_price', 0.01], ['tip', 0.01]],
+  raw_purchases: [['qty', 0.05], ['total', 0.5], ['cost', 0.5], ['trans_cost', 0.5]],
+  fuel_intakes: [['litres', 0.1]],
+  expenses: [['amount', 0.5], ['lbp_amount', 1000]],
+  receipts: [['amount', 0.5], ['lbp_amount', 1000], ['discount', 0.5]],
+  settlements: [['amount', 0.5], ['lbp_amount', 1000], ['discount', 0.5]],
+  salaries: [['amount', 0.5], ['lbp_amount', 1000]],
+  attendance: [['tally', 0.01], ['regular_hours', 0.01], ['overtime_hours', 0.01], ['extra_usd', 0.5]],
+  external_movements: [['amount', 0.5], ['lbp_amount', 1000]]
+});
+
+function keptPairBlank(v) {
+  return v === undefined || v === null || (typeof v === 'string' && !v.trim());
+}
+function keptPairNum(row, f) {
+  let v = row ? row[f] : undefined;
+  if (keptPairBlank(v) && f === 'amount') v = keptPairBlank(row.usd_amount) ? row.principal : row.usd_amount;
+  if (keptPairBlank(v)) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function keptPairCompany(row) {
+  return String((row && row.company) || 'WTC').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+function keptPairDate(row) {
+  return String((row && (row.date || row.start_date)) || '').trim().slice(0, 10);
+}
+// '' when the stored entry agrees with the server's row of its Excel copy (as kept_twin_difference reads them: a figure
+// the Excel row leaves blank is not compared), else the first field that differs. A row with no date never agrees.
+export function keptPairFactsDiffer(crKey, entry, serverRow) {
+  if (!entry || !serverRow) return 'row';
+  if (keptPairCompany(entry) !== keptPairCompany(serverRow)) return 'company';
+  const d = keptPairDate(serverRow);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || keptPairDate(entry) !== d) return 'date';
+  if (crKey === 'expense_items') return '';
+  for (const [f, tol] of (KEPT_PAIR_NUM_EDGE[crKey] || [])) {
+    const w = keptPairNum(serverRow, f);
+    if (w === null) continue;
+    if (Math.abs((keptPairNum(entry, f) || 0) - w) >= tol) return f;
+  }
+  return '';
+}
+// The id of the stored entry whose kept Excel copy `rid` is, or '' (see above). `serverRow` = the server's D1 row of
+// `rid`; `storedRow` = the stored document's row of `rid` (null when the document no longer holds it).
+// The parent copies the void-reason pass let through for a save (keyed by the incoming document): a line it let through
+// on that account whose parent the stamping pass then does not take is not stored voided (enforceSyncVoidActors).
+const _guardKeptParents = new WeakMap();
+// customRecords in save order, with expense_items last: an Excel line's parent copy can be put back in the same save.
+function keptOrderedEntries(cr) {
+  const all = Object.entries(cr || {});
+  return all.filter(([k]) => k !== 'expense_items').concat(all.filter(([k]) => k === 'expense_items'));
+}
+export function keptCopyEntryForEdge(crKey, rid, serverRow, storedRow, prevCr, sameSaveParents = null) {
+  const k = String(crKey || '');
+  const id = String(rid || '').trim();
+  if (!id || storedRow || !serverRow || typeof serverRow !== 'object' || serverRow.voided) return '';
+  if (!(k === 'expense_items' || Object.prototype.hasOwnProperty.call(KEPT_PAIR_NUM_EDGE, k))) return '';
+  const entryTable = k === 'expense_items' ? 'expenses' : k;
+  const markId = k === 'expense_items' ? String(serverRow.expense_id || '').trim() : id;
+  if (!markId) return '';
+  const list = (prevCr && Array.isArray(prevCr[entryTable])) ? prevCr[entryTable] : [];
+  let hit = null;
+  for (const r of list) {
+    // only an entry with a real id (a string of 3 or more characters) can be a kept entry
+    if (!r || typeof r !== 'object' || r.voided || typeof r.id !== 'string' || r.id.trim().length < 3) continue;
+    if (String(r.kept_over_workbook || '').trim() !== markId) continue;
+    if (String(r.id).trim() === id || String(r.id).trim() === markId) return '';
+    if (hit) return '';   // two entries name the same copy: no pair the cloud can vouch for
+    hit = r;
+  }
+  if (!hit || keptPairFactsDiffer(k, hit, serverRow)) return '';
+  if (k === 'expense_items') {
+    // A line pairs only through its parent's copy as the cloud already holds it: the Excel expense voided for this
+    // very entry (the parent copy is itself either the top-up's or one this rule took, both checked on amounts).
+    const exp = Array.isArray(prevCr && prevCr.expenses) ? prevCr.expenses : [];
+    const parentCopy = exp.find(r => r && typeof r === 'object' && String(r.id || '').trim() === markId);
+    const heldParent = Boolean(parentCopy && parentCopy.voided && parentCopy.voided_by === KEPT_APP_VOID_BY_EDGE
+      && String(parentCopy.kept_for || '').trim() === String(hit.id).trim());
+    const parentThisSave = Boolean(sameSaveParents instanceof Map && sameSaveParents.get(markId) === String(hit.id).trim());
+    if (!heldParent && !parentThisSave) return '';
+  }
+  return String(hit.id).trim();
+}
+// After the void actor stamp: a copy taken by keptCopyEntryForEdge is stored as the top-up writes it
+// (reconcile_cloud_store.py kept_workbook_copy): the server's own row of it, never the device's figures, voided for the
+// entry; an Excel line also names its parent (voided_with_parent). Only a void reason the device typed is kept.
+function applyKeptCopyVoidStamp(ir, entryId, nowIso, crKey, serverRow) {
+  if (!entryId || !ir || typeof ir !== 'object' || !ir.voided || !serverRow || typeof serverRow !== 'object') return;
+  const reason = String(ir.void_reason || '').trim();
+  const keepBucket = ir._customBucket;
+  for (const key of Object.keys(ir)) delete ir[key];
+  for (const [key, v] of Object.entries(serverRow)) {
+    if (key.startsWith('_') || key === 'payload_json' || key === 'voided' || key === 'restored_at' || key === 'restored_by') continue;
+    if (VOID_META_KEYS.includes(key)) continue;
+    ir[key] = v;
+  }
+  if (String(ir.source || '').trim().toLowerCase() === 'app') delete ir.source;
+  if (keepBucket) ir._customBucket = keepBucket;
+  ir.voided = true;
+  ir.voided_by = KEPT_APP_VOID_BY_EDGE;
+  ir.voided_at = nowIso;
+  ir.kept_for = entryId;
+  if (crKey === 'expense_items' && String(serverRow.expense_id || '').trim()) ir.voided_with_parent = String(serverRow.expense_id).trim();
+  if (reason.length >= 3) ir.void_reason = reason.slice(0, 500);
+}
+
 // Every void the rule refuses is named (owner 2026-11-25, after a seat's device held a day of entries behind one void
 // with no reason): the answer lists each refused row (`refused`: kind, table, id, error; at most
 // SYNC_VOID_REFUSED_MAX), so a device sets those voids aside and sends everything else. `table` / `id` / `error` stay
@@ -11568,7 +11760,9 @@ async function enforceSyncVoidReasonAndTwinGuards(db, incomingDoc, prevDoc, sess
 
   if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
-    for (const [k, list] of Object.entries(incomingDoc.customRecords)) {
+    const sameSaveParents = new Map();   // Excel expense copies this save puts back -> their entry (for their lines)
+    _guardKeptParents.set(incomingDoc, sameSaveParents);   // enforceSyncVoidActors checks its lines against this
+    for (const [k, list] of keptOrderedEntries(incomingDoc.customRecords)) {
       if (!Array.isArray(list) || !list.length) continue;
       const canonTable = CR_KEY_TO_TABLE[k] || k;
       const pList = Array.isArray(prevCr[k]) ? prevCr[k] : [];
@@ -11596,13 +11790,21 @@ async function enforceSyncVoidReasonAndTwinGuards(db, incomingDoc, prevDoc, sess
         }
       }
       for (const ir of list) {
-        if (!ir || typeof ir !== 'object' || !ir.id) continue;
+        if (!ir || typeof ir !== 'object') continue;
+        if (!ir.id || !String(ir.id).trim()) { sanitizeIncomingKeptKeys(ir, null, session); continue; }   // no usable id: no marks
         const rid = String(ir.id).trim();
         const pr = pMap.get(rid) || null;
         const d1r = d1Map.get(rid) || null;
         const existing = (d1r && (d1r.voided || !pr)) ? d1r : (pr || d1r || null);
         if (!trustedTwin) sanitizeIncomingTwinKeys(ir, existing, session, perms);
+        // the stored document only (D1 rows are written by other routes too), and only for the very same id
+        sanitizeIncomingKeptKeys(ir, (pr && String(pr.id) === String(ir.id)) ? pr : null, session);
         if (Boolean(ir.voided) && !(existing && existing.voided)) {
+          const keptEntry = keptCopyEntryForEdge(k, rid, d1r, pr, prevCr, sameSaveParents);
+          if (keptEntry) {
+            if (k === 'expenses') sameSaveParents.set(rid, keptEntry);
+            continue;
+          }
           const cfg = await getRuleCfg();
           const checkObj = existing ? Object.assign({}, existing, ir) : ir;
           const vrErr = checkMandatoryVoidReasonEdge(k, checkObj, session, cfg, existing);
@@ -12275,6 +12477,31 @@ export async function handleSync(request, env, session, body, _ctx) {
       try {
         await auditSyncGeoMutations(env.DB, request, session, prevDoc, incomingDoc);
       } catch (_) {}
+      // Who saved, from which device, and which entries the save took out (save_log.js). Never fails the save. The row
+      // index revision is logged only when the index now describes exactly the text this save stored.
+      try {
+        let rowRevWritten = null;
+        if (rowIdxBegun) {
+          try {
+            const m = await readRowMeta(env.DB);
+            if (m && String(m.doc_ts || '').startsWith(`${newTs}|`)) rowRevWritten = m.rev;
+          } catch (_) {}
+        }
+        await recordStoreSave(env.DB, {
+          docKey: pKey,
+          session,
+          deviceId: body && body.device,
+          shell: request.headers.get('X-ISABI-Shell') || '',
+          prevTs: currentTs,
+          docTs: newTs,
+          rowRev: rowRevWritten,
+          delta: isDeltaPatch,
+          prevDoc,
+          nextDoc: kvPayloadDoc
+        });
+      } catch (err) {
+        console.error(`[save-log] ${String((err && err.message) || err).slice(0, 200)}`);
+      }
     }
     if (pKey === 'mfg_web_store' && isOwnerOrFullGroupSession(session) && incomingDoc.faceSettings && typeof incomingDoc.faceSettings === 'object') {
       const pubFs = sanitizePublicFaceSettings(incomingDoc.faceSettings);

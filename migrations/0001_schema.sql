@@ -644,3 +644,25 @@ CREATE TABLE IF NOT EXISTS passkey_challenges (
   created_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_passkey_challenges_exp ON passkey_challenges (expires_at_ms);
+
+-- Who saved the Manufacturing store, and when (owner 2026-11-28; functions/_lib/save_log.js): one line per save
+-- through /api/sync with the seat, device, shell, the stamp written and replaced, the row index revision and the
+-- entries the save took out. A stamp no line wrote is a write made outside /api/sync. Pruned after 30 days.
+CREATE TABLE IF NOT EXISTS store_save_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_key TEXT NOT NULL,
+  saved_at TEXT NOT NULL,
+  doc_ts TEXT NOT NULL DEFAULT '',
+  prev_ts TEXT NOT NULL DEFAULT '',
+  row_rev INTEGER,
+  seat_id TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL DEFAULT '',
+  shell TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT '',
+  removed INTEGER NOT NULL DEFAULT 0,
+  removed_ids TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_store_save_log_saved ON store_save_log (doc_key, saved_at);
+CREATE INDEX IF NOT EXISTS idx_store_save_log_rev ON store_save_log (doc_key, row_rev);
