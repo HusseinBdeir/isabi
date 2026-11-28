@@ -1,0 +1,266 @@
+// Offline check (owner 2026-11-28) of three changes made after one save dropped 66 voided Excel copies of kept pairs
+// from the stored document, and devices that still held them had them refused for having no void reason:
+//   [kept copy]  a void with no reason of a kept pair's Excel copy is taken only when the cloud's own data shows the
+//                pair (functions/_lib/d1_store.js keptCopyEntryForEdge): the stored document no longer holds the row,
+//                its D1 row is live, exactly one live stored entry names it in kept_over_workbook (an Excel expense
+//                line: names its parent) and agrees on company, date and amounts. It is stored as the top-up writes it
+//                (voided_by "Workbook reconciliation (ISABI entry kept)", kept_for = that entry, no seat stamp). Every
+//                other reason-less void the rule covers is still refused.
+//   [held rows]  a set_aside device report carries which rows it holds (cleanDeviceUnsentHeld), the Owner list shows
+//                them.
+//   [save log]   every save through /api/sync leaves one line in store_save_log (functions/_lib/save_log.js): seat,
+//                device, shell, stamps, and the entries the save took out.
+// Driven through the real router (functions/app/api/[[route]].js) against an in-memory SQLite database built from
+// migrations/0001_schema.sql. Nothing live is touched.   Run: node build/verify_kept_copy_void.mjs   (Node 22.5+)
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { onRequest } from '../functions/app/api/[[route]].js';
+import { signEdgeSession } from '../functions/_lib/security.js';
+import {
+  DEVICE_UNSENT_HELD_MAX,
+  KEPT_APP_VOID_BY_EDGE,
+  cleanDeviceUnsentHeld,
+  effectiveMinSyncShellVer,
+  keptCopyEntryForEdge,
+  keptPairFactsDiffer
+} from '../functions/_lib/d1_store.js';
+import { removedRowIds, SAVE_LOG_REMOVED_IDS_MAX } from '../functions/_lib/save_log.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// ---- minimal D1 stand-in (same binding rules as build/verify_device_unsent.mjs) ----
+class Stmt {
+  constructor(db, sql, params = []) { this.db = db; this.sql = sql; this.params = params; }
+  bind(...p) { return new Stmt(this.db, this.sql, p); }
+  args() {
+    const used = new Set((this.sql.match(/\?\d+/g) || []));
+    if (!used.size) return this.params.map(v => (v === undefined ? null : (typeof v === 'boolean' ? (v ? 1 : 0) : v)));
+    const o = {};
+    for (const k of used) {
+      const v = this.params[Number(k.slice(1)) - 1];
+      o[k] = v === undefined ? null : (typeof v === 'boolean' ? (v ? 1 : 0) : v);
+    }
+    return [o];
+  }
+  async first() { return this.db.prepare(this.sql).get(...this.args()) || null; }
+  async all() { return { results: this.db.prepare(this.sql).all(...this.args()) }; }
+  async run() { const r = this.db.prepare(this.sql).run(...this.args()); return { success: true, meta: { changes: r.changes } }; }
+  runSync() {
+    if (/^\s*(SELECT|WITH)\b/i.test(this.sql)) return { results: this.db.prepare(this.sql).all(...this.args()) };
+    const r = this.db.prepare(this.sql).run(...this.args()); return { success: true, results: [], meta: { changes: r.changes } };
+  }
+}
+class D1 {
+  constructor() { this.db = new DatabaseSync(':memory:'); }
+  prepare(sql) { return new Stmt(this.db, sql); }
+  async batch(stmts) {
+    this.db.exec('BEGIN');
+    try { const out = stmts.map(s => s.runSync()); this.db.exec('COMMIT'); return out; }
+    catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  async exec(sql) { this.db.exec(sql); return { count: 0 }; }
+  one(sql, ...p) { return this.db.prepare(sql).get(...p); }
+  rows(sql, ...p) { return this.db.prepare(sql).all(...p); }
+}
+
+const d1 = new D1();
+d1.db.exec(fs.readFileSync(path.join(ROOT, 'migrations', '0001_schema.sql'), 'utf8'));
+const env = { DB: d1, ISABI_JWT_SECRET: 'kept-copy-offline-test-secret-' + Math.random().toString(36).slice(2) };
+const seat = (id, name, email, role, cos) => {
+  d1.db.prepare('INSERT OR REPLACE INTO users (id, full_name, email, role, companies) VALUES (?,?,?,?,?)').run(id, name, email, role, cos);
+  d1.db.prepare('INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies) VALUES (?,?,?,?,?,?)').run('sess-' + id, id, email, name, role, cos);
+  return signEdgeSession({ sid: 'sess-' + id, sub: id, email, name, role, companies: cos }, env);
+};
+const OWNER = await seat('u1', 'Owner Seat', 'owner.seat@example.test', 'Full Access (Owner)', 'All');
+const SUP = await seat('u3', 'Supervisor Seat', 'sup.seat@example.test', 'Supervisor + Entry', 'WTC');
+
+async function api(p, { method = 'GET', body, headers = {} } = {}) {
+  const h = Object.assign({ 'Content-Type': 'application/json', 'CF-Connecting-IP': '10.9.0.3', 'X-ISABI-Shell': effectiveMinSyncShellVer() }, headers);
+  const req = new Request(`https://example.test/app/api/${p}`, { method, headers: h, body: method === 'GET' ? undefined : JSON.stringify(body || {}) });
+  const res = await onRequest({ request: req, env, params: { route: p.split('?')[0].split('/') } });
+  const txt = await res.text();
+  let json = null; try { json = JSON.parse(txt); } catch (_) {}
+  return { status: res.status, json, txt };
+}
+const as = tok => ({ 'X-ISABI-Session': tok });
+
+let pass = 0, fail = 0;
+function ok(name, cond, detail) {
+  if (cond) { pass++; console.log('  ok   ' + name); }
+  else { fail++; console.log('  FAIL ' + name + (detail !== undefined ? '  -> ' + JSON.stringify(detail).slice(0, 700) : '')); }
+}
+
+const DAY = '2026-11-24';
+async function getDoc(tok = OWNER) {
+  const r = await api('sync', { method: 'POST', headers: as(tok), body: { op: 'get_mfg', doc: 'mfg_web_store' } });
+  const doc = r.json && r.json.docs && r.json.docs.mfg_web_store;
+  return { doc: doc ? JSON.parse(JSON.stringify(doc)) : null, ts: String((r.json && r.json.updatedAt) || (doc && doc.updatedAt) || '') };
+}
+async function save(tok, mutate, extra = {}) {
+  const { doc, ts } = await getDoc(tok);
+  const next = doc || {};
+  next.customRecords = next.customRecords || {};
+  if (!next.minShellVer) next.minShellVer = effectiveMinSyncShellVer();
+  mutate(next.customRecords, next);
+  delete next.updatedAt;
+  const body = Object.assign({ op: 'patch', doc: 'mfg_web_store', patch: { mfg_web_store: next } }, ts ? { ifMatchUpdatedAt: ts } : {}, extra);
+  return api('sync', { method: 'POST', headers: as(tok), body });
+}
+const storedRow = async (tbl, id) => {
+  const { doc } = await getDoc();
+  return ((doc && doc.customRecords && doc.customRecords[tbl]) || []).find(r => r && r.id === id) || null;
+};
+const refusedIds = r => ((r.json && r.json.refused) || []).map(x => `${x.table}:${x.id}`);
+// A workbook row as the seed export leaves it in its D1 table (live, no edit history).
+const d1Row = (table, cols) => {
+  const keys = Object.keys(cols);
+  d1.db.prepare(`INSERT OR REPLACE INTO ${table} (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`).run(...keys.map(k => cols[k]));
+};
+const copyOf = (row, entryId) => Object.assign({}, row, { voided: true, voided_by: KEPT_APP_VOID_BY_EDGE, voided_at: '2026-11-28T15:20:00.000Z', kept_for: entryId });
+
+// ---- the store and the D1 rows of the Excel copies ----
+const ENTRY = { id: 're-zzkeep01-aaaaaa', date: DAY, rep_date: DAY, company: 'WTC', customer: 'Zz Customer One', method: 'Payment', amount: 700, source: 'app', entered_by: 'Zz Entry', kept_over_workbook: 'rc_zzwb000001' };
+const WB = { id: 'rc_zzwb000001', name: 'RCPT 2026-11-24 zz customer one #1', date: DAY, company: 'WTC', customer: 'Zz Customer One', method: 'Payment', amount: 700 };
+const ENTRY_DIFF = { id: 're-zzkeep02-bbbbbb', date: DAY, rep_date: DAY, company: 'WTC', customer: 'Zz Customer Two', method: 'Payment', amount: 650, source: 'app', kept_over_workbook: 'rc_zzwb000002' };
+const WB_DIFF = { id: 'rc_zzwb000002', name: 'RCPT zz two', date: DAY, company: 'WTC', customer: 'Zz Customer Two', method: 'Payment', amount: 700 };
+const ENTRY_DATE = { id: 're-zzkeep03-cccccc', date: '2026-11-23', company: 'WTC', customer: 'Zz Three', method: 'Payment', amount: 900, source: 'app', kept_over_workbook: 'rc_zzwb000003' };
+const WB_DATE = { id: 'rc_zzwb000003', name: 'RCPT zz three', date: DAY, company: 'WTC', customer: 'Zz Three', method: 'Payment', amount: 900 };
+const TWIN_A = { id: 're-zzkeep04-dddddd', date: DAY, company: 'WTC', customer: 'Zz Four', method: 'Payment', amount: 800, source: 'app', kept_over_workbook: 'rc_zzwb000004' };
+const TWIN_B = Object.assign({}, TWIN_A, { id: 're-zzkeep05-eeeeee' });
+const WB_TWIN = { id: 'rc_zzwb000004', name: 'RCPT zz four', date: DAY, company: 'WTC', customer: 'Zz Four', method: 'Payment', amount: 800 };
+const ENTRY_NO_D1 = { id: 're-zzkeep06-ffffff', date: DAY, company: 'WTC', customer: 'Zz Six', method: 'Payment', amount: 750, source: 'app', kept_over_workbook: 'rc_zzwb000006' };
+const WB_NO_D1 = { id: 'rc_zzwb000006', name: 'RCPT zz six', date: DAY, company: 'WTC', customer: 'Zz Six', method: 'Payment', amount: 750 };
+const ENTRY_HELD = { id: 're-zzkeep07-gggggg', date: DAY, company: 'WTC', customer: 'Zz Seven', method: 'Payment', amount: 600, source: 'app', kept_over_workbook: 'rc_zzwb000007' };
+const WB_HELD = { id: 'rc_zzwb000007', name: 'RCPT zz seven', date: DAY, company: 'WTC', customer: 'Zz Seven', method: 'Payment', amount: 600 };
+const EXP = { id: 'ex-zzkeep08-hhhhhh', date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz Supplier', category: 'Repairs and Maintenance', method: 'Cash', amount: 700, source: 'app', kept_over_workbook: 'ex_zzwb000008' };
+const WB_EXP_LINE = { id: 'ex_zzwb000008-i1', name: 'zz line', expense_id: 'ex_zzwb000008', date: DAY, company: 'WTC', supplier: 'Zz Supplier', item_name: 'Zz Part', qty: 1, unit_cost: 700, line_total: 700 };
+const PLAIN = { id: 're-zzplain09-iiiiii', date: DAY, company: 'WTC', customer: 'Zz Nine', method: 'Payment', amount: 900, source: 'app' };
+
+for (const [t, r] of [['customer_receipts', WB], ['customer_receipts', WB_DIFF], ['customer_receipts', WB_DATE], ['customer_receipts', WB_TWIN], ['customer_receipts', WB_HELD]]) {
+  d1Row(t, { id: r.id, name: r.name, date: r.date, rep_date: r.date, company: r.company, customer: r.customer, method: r.method, amount: r.amount, voided: 0 });
+}
+d1Row('expense_items', { id: WB_EXP_LINE.id, name: WB_EXP_LINE.name, expense_id: WB_EXP_LINE.expense_id, date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz Supplier', item_name: 'Zz Part', qty: 1, unit_cost: 700, line_total: 700, voided: 0 });
+
+console.log('\n[the stored entries]');
+{
+  const r = await save(OWNER, cr => {
+    cr.receipts = [ENTRY, ENTRY_DIFF, ENTRY_DATE, TWIN_A, TWIN_B, ENTRY_NO_D1, ENTRY_HELD, PLAIN];
+    cr.expenses = [EXP];
+  }, { device: 'zzownerdevice01' });
+  ok('the Owner stores the kept entries (whole save) -> 200', r.status === 200 && r.json && r.json.ok === true, r);
+  const back = await storedRow('receipts', ENTRY.id);
+  ok('an entry keeps its kept_over_workbook mark as stored', back && back.kept_over_workbook === WB.id, back);
+}
+
+console.log('\n[pure rules]');
+{
+  ok('the facts agree for the $700 pair', keptPairFactsDiffer('receipts', ENTRY, WB) === '');
+  ok('an amount off by $50 differs on amount', keptPairFactsDiffer('receipts', ENTRY_DIFF, WB_DIFF) === 'amount');
+  ok('another date differs on date', keptPairFactsDiffer('receipts', ENTRY_DATE, WB_DATE) === 'date');
+  ok('a D1 row with no date never agrees', keptPairFactsDiffer('receipts', ENTRY, Object.assign({}, WB, { date: '' })) === 'date');
+  ok('another company differs on company', keptPairFactsDiffer('receipts', ENTRY, Object.assign({}, WB, { company: 'BBConstruction' })) === 'company');
+  const prevCr = { receipts: [ENTRY, TWIN_A, TWIN_B], expenses: [EXP] };
+  ok('pair found from the stored entry', keptCopyEntryForEdge('receipts', WB.id, WB, null, prevCr) === ENTRY.id);
+  ok('no pair while the stored document still holds the row', keptCopyEntryForEdge('receipts', WB.id, WB, WB, prevCr) === '');
+  ok('no pair without a D1 row', keptCopyEntryForEdge('receipts', WB.id, null, null, prevCr) === '');
+  ok('no pair when the D1 row is already voided', keptCopyEntryForEdge('receipts', WB.id, Object.assign({}, WB, { voided: true }), null, prevCr) === '');
+  ok('no pair when two entries name the copy', keptCopyEntryForEdge('receipts', WB_TWIN.id, WB_TWIN, null, prevCr) === '');
+  ok('no pair for a table that is never kept (loans)', keptCopyEntryForEdge('loans', 'ln_zz', { id: 'ln_zz', date: DAY }, null, { loans: [{ id: 'x', kept_over_workbook: 'ln_zz', date: DAY }] }) === '');
+  ok('an entry that names itself is no pair', keptCopyEntryForEdge('receipts', 're-self', { id: 're-self', date: DAY, company: 'WTC' }, null, { receipts: [{ id: 're-self', date: DAY, company: 'WTC', kept_over_workbook: 're-self' }] }) === '');
+  ok('an Excel expense line pairs through its parent', keptCopyEntryForEdge('expense_items', WB_EXP_LINE.id, WB_EXP_LINE, null, prevCr) === EXP.id);
+  ok('a voided entry is no pair', keptCopyEntryForEdge('receipts', WB.id, WB, null, { receipts: [Object.assign({}, ENTRY, { voided: true })] }) === '');
+}
+
+console.log('\n[kept copy sent back by a Supervisor device]');
+{
+  const r = await save(SUP, cr => { cr.receipts.push(copyOf(WB, 'zz-forged-entry')); }, { device: 'zzsupdevice0001' });
+  ok('a reason-less void of the $700 kept copy is taken -> 200', r.status === 200 && r.json && r.json.ok === true, r);
+  const c = await storedRow('receipts', WB.id);
+  ok('stored as the top-up writes it: voided, voided_by Workbook reconciliation (ISABI entry kept)', c && c.voided === true && c.voided_by === KEPT_APP_VOID_BY_EDGE, c);
+  ok('kept_for names the stored entry (the device sent another id)', c && c.kept_for === ENTRY.id, c);
+  ok('no seat e-mail is stamped on it', c && !c.voided_by_email, c);
+  const m = d1.one('SELECT voided, voided_by FROM customer_receipts WHERE id = ?', WB.id);
+  ok('the D1 row is voided too', m && Number(m.voided) === 1 && m.voided_by === KEPT_APP_VOID_BY_EDGE, m);
+  const e = await storedRow('receipts', ENTRY.id);
+  ok('the entry is left as it was (live, mark kept)', e && !e.voided && e.kept_over_workbook === WB.id, e);
+}
+
+console.log('\n[every other reason-less void is still refused]');
+{
+  let r = await save(SUP, cr => { cr.receipts.push(copyOf(WB_DIFF, ENTRY_DIFF.id)); });
+  ok('a copy whose entry no longer agrees ($650 vs $700) -> 400 naming it', r.status === 400 && refusedIds(r).includes(`receipts:${WB_DIFF.id}`), r);
+  r = await save(SUP, cr => { cr.receipts.push(copyOf(WB_DATE, ENTRY_DATE.id)); });
+  ok('a copy whose entry has another date -> 400', r.status === 400 && refusedIds(r).includes(`receipts:${WB_DATE.id}`), r);
+  r = await save(SUP, cr => { cr.receipts.push(copyOf(WB_TWIN, TWIN_A.id)); });
+  ok('a copy two entries name -> 400', r.status === 400 && refusedIds(r).includes(`receipts:${WB_TWIN.id}`), r);
+  r = await save(SUP, cr => { cr.receipts.push(copyOf(WB_NO_D1, ENTRY_NO_D1.id)); });
+  ok('a copy with no D1 row -> 400', r.status === 400 && refusedIds(r).includes(`receipts:${WB_NO_D1.id}`), r);
+  r = await save(SUP, cr => { const p = cr.receipts.find(x => x.id === PLAIN.id); Object.assign(p, { voided: true, voided_by: KEPT_APP_VOID_BY_EDGE, kept_for: 're-zz-any' }); });
+  ok('a plain $900 entry voided with no reason (dressed as a kept copy) -> 400', r.status === 400 && refusedIds(r).includes(`receipts:${PLAIN.id}`), r);
+
+  // the stored document holds the Excel row live (someone restored the copy): voiding it needs a reason again
+  r = await save(OWNER, cr => { cr.receipts.push(Object.assign({}, WB_HELD, { source: 'workbook' })); });
+  ok('(the Owner stores the Excel row live)', r.status === 200, r);
+  r = await save(SUP, cr => { const x = cr.receipts.find(y => y.id === WB_HELD.id); Object.assign(x, { voided: true, voided_by: KEPT_APP_VOID_BY_EDGE, kept_for: ENTRY_HELD.id }); });
+  ok('a restored Excel row the stored document holds live -> 400', r.status === 400 && refusedIds(r).includes(`receipts:${WB_HELD.id}`), r);
+}
+
+console.log('\n[an Excel expense line of a kept expense]');
+{
+  const r = await save(SUP, cr => { cr.expense_items = (cr.expense_items || []).concat([copyOf(WB_EXP_LINE, 'zz-other')]); });
+  ok('a reason-less void of the line copy is taken -> 200', r.status === 200, r);
+  const ln = await storedRow('expense_items', WB_EXP_LINE.id);
+  ok('stored with kept_for = the app expense', ln && ln.voided === true && ln.voided_by === KEPT_APP_VOID_BY_EDGE && ln.kept_for === EXP.id, ln);
+}
+
+console.log('\n[held rows on a set_aside report]');
+{
+  const junk = [{ t: 'receipts', id: 'rc_zzheld0001' }, { t: 'receipts', id: 'rc_zzheld0001' }, { t: '<b>x</b>', id: 'rc_zz"quote' }, 'str', null, { t: 'salaries' }];
+  const many = Array.from({ length: 60 }, (_, i) => ({ t: 'fuel_intakes', id: `fi_zz${String(i).padStart(4, '0')}` }));
+  const cleaned = cleanDeviceUnsentHeld(junk.concat(many));
+  ok('cleaned: duplicates, rows without an id and non-objects dropped, markup characters removed',
+    cleaned[0].id === 'rc_zzheld0001' && cleaned[1].t === 'b x /b' && cleaned[1].id === 'rc_zz quote' && cleaned.length === DEVICE_UNSENT_HELD_MAX, cleaned.slice(0, 3));
+  ok('not a list -> none', cleanDeviceUnsentHeld({ t: 'x', id: 'y' }).length === 0);
+  const now = Date.now();
+  const base = { device_id: 'zztabletdev0001', label: 'Android Tablet', since: new Date(now - 7200000).toISOString(), shell: '19.6.480', refusal: { status: 400, code: 'void_reason_required', error: 'Void reason required (min 3 chars): amount $700 >= $500.' } };
+  // (the report stays under the 2 KB report limit: the app adds held rows only while it fits)
+  const short = Array.from({ length: 50 }, (_, i) => ({ t: 'fi', id: `f${i}` }));
+  let r = await api('device_unsent', { method: 'POST', headers: as(SUP), body: Object.assign({}, base, { count: 30, reason: 'set_aside', held: [{ t: 'receipts', id: 'rc_zzheld0001' }].concat(short) }) });
+  const row = JSON.parse((d1.one("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'device_unsent:u3:zztabletdev0001'") || {}).payload_json || '{}');
+  ok('a set_aside report stores at most 40 held rows', r.status === 200 && Array.isArray(row.held) && row.held.length === DEVICE_UNSENT_HELD_MAX && row.held[0].t === 'receipts', row.held && row.held.slice(0, 2));
+  r = await api('device_unsent', { headers: as(OWNER) });
+  const dev = (r.json.devices || []).find(x => x.device_id === 'zztabletdev0001');
+  ok('the Owner list carries them', dev && Array.isArray(dev.held) && dev.held.length === DEVICE_UNSENT_HELD_MAX && dev.held[0].id === 'rc_zzheld0001', dev);
+  r = await api('device_unsent', { method: 'POST', headers: as(SUP), body: Object.assign({}, base, { device_id: 'zztabletdev0002', count: 3, reason: 'blocked', held: short }) });
+  const row2 = JSON.parse((d1.one("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'device_unsent:u3:zztabletdev0002'") || {}).payload_json || '{}');
+  ok('another reason keeps no held rows', r.status === 200 && !('held' in row2), row2);
+  r = await api('device_unsent', { method: 'POST', headers: as(SUP), body: Object.assign({}, base, { device_id: 'zztabletdev0003', count: 2, reason: 'set_aside', held: 'not a list' }) });
+  ok('a bad held list never refuses the report', r.status === 200, r);
+}
+
+console.log('\n[save log]');
+{
+  const lines = d1.rows("SELECT * FROM store_save_log WHERE doc_key = 'mfg_web_store' ORDER BY id");
+  ok('one line per save the store took (refused saves leave none)', lines.length === 4, lines.map(l => [l.seat_id, l.kind]));
+  const sup = lines.find(l => l.seat_id === 'u3');
+  ok('a line names the seat, e-mail, role, device and shell', sup && sup.email === 'sup.seat@example.test' && /Supervisor/.test(sup.role) && sup.device_id === 'zzsupdevice0001' && sup.shell === effectiveMinSyncShellVer(), sup);
+  ok('stamps chain: each line\'s prev_ts is the stamp the line before wrote', lines.slice(1).every((l, i) => l.prev_ts === lines[i].doc_ts), lines.map(l => [l.prev_ts, l.doc_ts]));
+  const ownerFirst = lines[0];
+  ok('a whole save is "whole"; the first save replaced nothing', ownerFirst.kind === 'whole' && ownerFirst.prev_ts === '' && ownerFirst.removed === 0, ownerFirst);
+  // a save that takes entries out
+  const r = await save(OWNER, cr => { cr.receipts = cr.receipts.filter(x => x.id !== PLAIN.id && x.id !== TWIN_B.id); }, { device: 'NOT-A-DEVICE' });
+  const last = d1.rows("SELECT * FROM store_save_log ORDER BY id DESC LIMIT 1")[0];
+  const ids = JSON.parse(last.removed_ids || '[]');
+  ok('a save that drops two entries logs removed 2 with their ids', r.status === 200 && last.removed === 2 && ids.includes(`receipts:${PLAIN.id}`) && ids.includes(`receipts:${TWIN_B.id}`), last);
+  ok('an invalid device id is stored blank', last.device_id === '', last);
+  const big = { customRecords: { fuel_intakes: Array.from({ length: 70 }, (_, i) => ({ id: 'fi_' + i })) } };
+  const rem = removedRowIds(big, { customRecords: { fuel_intakes: [] } });
+  ok('removedRowIds lists every removed id (the log keeps the first 40)', rem.length === 70 && SAVE_LOG_REMOVED_IDS_MAX === 40);
+  ok('a table missing from the next document counts all its entries as removed', removedRowIds({ customRecords: { a: [{ id: 'x' }] } }, { customRecords: {} }).join() === 'a:x');
+}
+
+console.log(`\n${pass}/${pass + fail} passed`);
+process.exit(fail ? 1 : 0);
