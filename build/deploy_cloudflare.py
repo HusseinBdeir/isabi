@@ -47,6 +47,7 @@ BUILD_DIR = pathlib.Path(__file__).resolve().parent
 if str(BUILD_DIR) not in sys.path:
     sys.path.insert(0, str(BUILD_DIR))
 
+import row_store_read as RSR  # noqa: E402
 from export_d1_seed import (  # noqa: E402
     COMMITTED_MANIFEST_JSON, DB_PATH, build_store_kv_stage_clear, build_store_kv_stage_stmts,
     build_store_kv_stale_stage_clear, build_store_kv_swap, file_sha256, new_store_run_id, promote_pending_manifest, sql_lit,
@@ -539,14 +540,39 @@ def read_live_store_rows(env: dict) -> list[dict] | None:
         return None
 
 
+def read_rows_master_store(env: dict) -> tuple[dict, str]:
+    """(document, head stamp) of a live store whose rows are the master, read as any build script reads it
+    (row_store_read.read_doc: head, rows, head again; the rows must be the ones the commit record names and must
+    assemble to a document). Raises ValueError when they do not."""
+    def query(sql: str) -> list[dict]:
+        res = run_wrangler(["d1", "execute", "isabi-ledger", "--remote", "--json", f"--command={sql}"], env, check=False)
+        if res.returncode != 0:
+            raise ValueError("wrangler could not read the store")
+        try:
+            return json.loads(res.stdout)[0].get("results") or []
+        except Exception as exc:
+            raise ValueError(f"wrangler answered without rows ({exc})") from exc
+    return RSR.read_doc(query)
+
+
 def assert_live_store_parses(env: dict, after: str, expected_head_ts: str = "") -> str:
     """Stop the deploy when the live store's chunks no longer join into valid JSON (incident 2026-11-13).
     Reads twice before failing: a browser write is two steps (head, then parts) and a read can fall between them.
-    Returns the joined live text."""
+    Returns the joined live text. A store whose rows are the master (head row = commit record, row_store_read.py) is
+    in order when its rows are the ones the record names and assemble to a document; the text returned is then empty."""
     last_err = ""
     for attempt in range(3):
         rows = read_live_store_rows(env)
-        if rows is None:
+        head_now = RSR.head_row_of(rows) if rows else None
+        if head_now is not None and RSR.is_rows_head(str(head_now.get("payload_json") or "")):
+            try:
+                rows_doc, _rows_ts = read_rows_master_store(env)
+                n_entries = sum(len(v) for v in (rows_doc.get("customRecords") or {}).values() if isinstance(v, list))
+                print(f"Live store is kept as rows ({n_entries} entries read back as a document): left as it is.")
+                return ""
+            except ValueError as exc:
+                last_err = f"the store is kept as rows and did not read ({exc})"
+        elif rows is None:
             last_err = "wrangler could not read the store"
         else:
             try:
@@ -1669,6 +1695,13 @@ def migrate_remote_d1_pins_to_pbkdf2(env: dict):
     except Exception:
         kv_rows = []
     if not kv_rows:
+        return
+    kv_head = RSR.head_row_of(kv_rows)
+    if kv_head is not None and RSR.is_rows_head(str(kv_head.get("payload_json") or "")):
+        # The rows are the master: the Edge strips PINs and face samples from the seats on every save it writes
+        # (redactFaceSamplesFromUserObj; face thumbnails it leaves), and a document swapped in here would make the
+        # document the master again. Nothing is scrubbed here while the store is kept as rows.
+        print("Remote D1 store PIN scrub: the store is kept as rows (the Edge strips PINs and face samples on every save); nothing scrubbed here.")
         return
     raw_kv = "".join(str(x.get("payload_json") or "") for x in kv_rows)
     try:
