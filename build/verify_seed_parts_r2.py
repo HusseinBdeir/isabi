@@ -208,6 +208,30 @@ def main() -> int:
         except BaseException as exc:  # noqa: BLE001
             check(False, "7c. a records file that cannot be cut: a warning, nothing written, nothing raised", repr(exc))
 
+        # 7d. in a git checkout the packer is the committed one
+        repo = tmp / "app-repo"
+        (repo / "build").mkdir(parents=True)
+        (repo / "build" / "pack_seed_parts.py").write_text(FAKE_PACKER + "\nMARK = 'committed'\n", encoding="utf-8")
+        git_env = ["-c", "user.name=gate", "-c", "user.email=gate@example.test", "-c", "commit.gpgsign=false", "-c", "core.hooksPath="]
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(repo), *git_env, *args], capture_output=True, check=True)
+
+        try:
+            git("init", "-q")
+            git("add", "-A")
+            git("commit", "-q", "-m", "packer")
+            (repo / "build" / "pack_seed_parts.py").write_text(FAKE_PACKER + "\nMARK = 'edited, not committed'\n", encoding="utf-8")
+            got = Y.load_packer(repo)
+            check(got is not None and got.MARK == "committed", "7d. in a git checkout the packer is the committed one, not an uncommitted edit", getattr(got, "MARK", None))
+            fresh = tmp / "app-repo-2"
+            (fresh / "build").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(fresh), "init", "-q"], capture_output=True, check=True)
+            (fresh / "build" / "pack_seed_parts.py").write_text(FAKE_PACKER, encoding="utf-8")
+            check(Y.load_packer(fresh) is None, "7e. a packer that is on disk but not committed is not used")
+        except (OSError, subprocess.CalledProcessError) as exc:
+            check(False, "7d. in a git checkout the packer is the committed one, not an uncommitted edit", repr(exc))
+
         # 8. wrong size, removed
         D = FakeD()
         Y.ensure_year_files(D, {}, rec, app_dir=app, acct="acct")

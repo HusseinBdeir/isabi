@@ -26,13 +26,14 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import importlib.util
 import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
+import types
 
 BUILD_DIR = pathlib.Path(__file__).resolve().parent
 ISABI_ROOT = BUILD_DIR.parent
@@ -58,15 +59,25 @@ def part_key(d: str) -> str:
 
 
 def load_packer(app_dir: pathlib.Path):
-    """isabi-app build/pack_seed_parts.py, or None when that checkout is from before year files."""
-    src = pathlib.Path(app_dir) / "build" / "pack_seed_parts.py"
-    if not src.is_file():
+    """isabi-app build/pack_seed_parts.py, or None when that checkout is from before year files.
+
+    In a git checkout the packer is the one committed at HEAD (an uncommitted edit in a shared working tree never
+    cuts a release's files); a folder that is not a checkout (a staged copy, a gate's sandbox) gives its file."""
+    app_dir = pathlib.Path(app_dir)
+    src = app_dir / "build" / "pack_seed_parts.py"
+    code = None
+    if (app_dir / ".git").exists():
+        r = subprocess.run(["git", "-C", str(app_dir), "cat-file", "blob", "HEAD:build/pack_seed_parts.py"], capture_output=True, check=False)
+        if r.returncode != 0:
+            return None
+        code = r.stdout.decode("utf-8")
+    elif src.is_file():
+        code = src.read_text(encoding="utf-8")
+    if code is None:
         return None
-    spec = importlib.util.spec_from_file_location("isabi_app_pack_seed_parts", str(src))
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = types.ModuleType("isabi_app_pack_seed_parts")
+    mod.__file__ = str(src)
+    exec(compile(code, str(src), "exec"), mod.__dict__)
     return mod
 
 
