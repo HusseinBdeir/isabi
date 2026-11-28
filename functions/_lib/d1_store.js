@@ -11797,7 +11797,8 @@ async function enforceSyncVoidReasonAndTwinGuards(db, incomingDoc, prevDoc, sess
         const d1r = d1Map.get(rid) || null;
         const existing = (d1r && (d1r.voided || !pr)) ? d1r : (pr || d1r || null);
         if (!trustedTwin) sanitizeIncomingTwinKeys(ir, existing, session, perms);
-        sanitizeIncomingKeptKeys(ir, pr, session);   // the stored document only: D1 rows are written by other routes too
+        // the stored document only (D1 rows are written by other routes too), and only for the very same id
+        sanitizeIncomingKeptKeys(ir, (pr && String(pr.id) === String(ir.id)) ? pr : null, session);
         if (Boolean(ir.voided) && !(existing && existing.voided)) {
           const keptEntry = keptCopyEntryForEdge(k, rid, d1r, pr, prevCr, sameSaveParents);
           if (keptEntry) {
