@@ -279,6 +279,16 @@ def main() -> int:
         check("seeds/seed_records.json" in D.vault and "seeds/seed_core.0123456789.json" in D.vault and "seeds/parts/notes.txt" in D.vault,
               "9d. the whole seeds and anything that is not a year file or head are left alone")
 
+        # 9e. a head too young to delete keeps its years, however many newer heads there are
+        D = FakeD()
+        for i in range(7):
+            whole = hashlib.sha256(f"young{i}".encode()).hexdigest()[:10]
+            name = hashlib.sha256(f"pyoung{i}".encode()).hexdigest()[:10]
+            D.vault[Y.head_key(whole)] = {"data": json.dumps({"v": 1, "whole": whole, "parts": [{"k": "y", "d": name}]}).encode(), "ts": iso(NOW - dt.timedelta(hours=2 + i))}
+            D.vault[Y.part_key(name)] = {"data": b'{"v":1}', "ts": old}
+        res = Y.ensure_year_files(D, {}, rec, app_dir=app, acct="acct")
+        check(res["status"] == "ok" and D.deletes == [], "9e. a head too young to delete keeps its year files, even when more than five heads are newer", D.deletes)
+
         # 10. clean-up that is not sure deletes nothing
         for label, setup in (
             ("a kept head cannot be read", lambda d, hs: d.unreadable.add(Y.head_key(hs[7]))),

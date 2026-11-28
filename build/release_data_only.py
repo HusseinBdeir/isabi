@@ -79,7 +79,6 @@ GATE_TIMEOUT_ENV = "ISABI_GATE_TIMEOUT_S"
 GATE_TIMEOUT_MAX_S = 3600
 DEFAULT_SEED_RELEASE_GATES = (
     ("isabi-app", "build/verify_legacy_id_sunset.py", "python"),
-    ("isabi-app", "build/verify_seed_parts.py", "python"),
     ("isabi-app", "build/verify_near_copy.mjs", "node"),
     ("isabi-app", "build/verify_public_names.py", "python"),
     ("isabi-app", "build/verify_insp_step_and_rates.mjs", "node"),

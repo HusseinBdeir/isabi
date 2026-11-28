@@ -16,8 +16,9 @@ ran for exactly that seed, and then reads the years; otherwise it reads the whol
   - the whole file (seeds/seed_records.<sha10>.json and seeds/seed_records.json) is not touched by this script.
 
 Old files: a head is kept while a manifest that may still be served names its seed (the same list the whole-file
-retention protects: this checkout, origin/main, live, waiting branches), and the five newest heads are kept
-besides. A year file is kept while a kept head names it. Anything else goes once it is older than two days. If
+retention protects: this checkout, origin/main, live, waiting branches), the five newest heads are kept besides,
+and so is any head younger than two days. A year file is kept while a head that stays names it. Anything else
+goes once it is older than two days. If
 the listing is incomplete or a kept head cannot be read, nothing is deleted.
 
 Usage:  python build/seed_parts_r2.py [status | upload] [--records PATH] [--no-prune] [--dry]
@@ -198,7 +199,9 @@ def prune_year_files(D, env: dict, acct: str, *, current: dict, manifest: dict |
         protected = set(D.collect_protected_r2_seed_hashes(manifest, repo_dir=repo_dir, env=env, include_live=True).get("records") or ())
         protected.add(current["whole"])
         heads.sort(reverse=True)
-        keep_heads = {h for _ts, _k, h in heads[:KEEP_HEADS]} | {h for _ts, _k, h in heads if h in protected}
+        cutoff = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(hours=PRUNE_GRACE_HOURS)
+        # Every head that stays keeps its years: the newest, the protected, and any head still too young to delete.
+        keep_heads = {h for _ts, _k, h in heads[:KEEP_HEADS]} | {h for _ts, _k, h in heads if h in protected} | {h for ts, _k, h in heads if ts >= cutoff}
         keep_parts = {p["d"] for p in current["parts"]}
         for _ts, key, whole in heads:
             if whole not in keep_heads or whole == current["whole"]:
@@ -217,7 +220,6 @@ def prune_year_files(D, env: dict, acct: str, *, current: dict, manifest: dict |
                 print(f"WARN: Skipping year-file clean-up (kept head `{key}` does not look like a head).")
                 return deleted
             keep_parts.update(names)
-        cutoff = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(hours=PRUNE_GRACE_HOURS)
         doomed = [key for ts, key, whole in heads if whole not in keep_heads and ts < cutoff]
         doomed += [key for ts, key, d in parts if d not in keep_parts and ts < cutoff]
         for key in doomed:

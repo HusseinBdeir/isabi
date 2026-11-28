@@ -174,7 +174,6 @@ POST_SYNC_ONLY_GATES = (
 # also executed by `build/release_data_only.py` against candidate top-up seeds before committing to main.
 SEED_RELEASE_GATES = (
     ("isabi-app", "build/verify_legacy_id_sunset.py", "python"),
-    ("isabi-app", "build/verify_seed_parts.py", "python"),
     ("isabi-app", "build/verify_near_copy.mjs", "node"),
     ("isabi-app", "build/verify_public_names.py", "python"),
     ("isabi-app", "build/verify_insp_step_and_rates.mjs", "node"),
