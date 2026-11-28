@@ -76,6 +76,7 @@ const seat = (id, name, email, role, cos) => {
 };
 const OWNER = await seat('u1', 'Owner Seat', 'owner.seat@example.test', 'Full Access (Owner)', 'All');
 const SUP = await seat('u3', 'Supervisor Seat', 'sup.seat@example.test', 'Supervisor + Entry', 'WTC');
+const GROUP = await seat('u5', 'Group Seat', 'group.seat@example.test', 'Supervisor + Entry', 'All');
 
 async function api(p, { method = 'GET', body, headers = {} } = {}) {
   const h = Object.assign({ 'Content-Type': 'application/json', 'CF-Connecting-IP': '10.9.0.3', 'X-ISABI-Shell': effectiveMinSyncShellVer() }, headers);
@@ -203,6 +204,17 @@ console.log('\n[only a top-up writes the pair marks]');
   ok('a newer D1 row copied over the incoming entry does not carry the mark into the store', r.status === 200 && fb && !fb.kept_over_workbook, fb);
   r = await save(SUP, cr => { cr.receipts.push(Object.assign({}, VICTIM, { voided: true })); });
   ok('... and the reason-less void of the $9,000 row -> 400', r.status === 400 && refusedIds(r).includes(`receipts:${VICTIM.id}`), r);
+
+  // Round 3: an entry with id 0 (no usable id) skipped the clean-up; a full-group seat could plant the mark that way.
+  for (const badId of [0, '', false, '  ']) {
+    r = await save(GROUP, cr => { cr.receipts.push({ id: badId, date: DAY, company: 'WTC', customer: 'Zz Zero', method: 'Payment', amount: 9000, kept_over_workbook: VICTIM.id }); });
+    const { doc } = await getDoc();
+    const zero = (doc.customRecords.receipts || []).find(x => x && x.customer === 'Zz Zero');
+    ok(`an entry with id ${JSON.stringify(badId)} keeps no mark (full-group seat)`, !zero || !zero.kept_over_workbook, zero);
+  }
+  r = await save(GROUP, cr => { cr.receipts.push(Object.assign({}, VICTIM, { voided: true })); });
+  ok('... and the reason-less void of the $9,000 row -> 400', r.status === 400 && refusedIds(r).includes(`receipts:${VICTIM.id}`), r);
+  ok('a stored entry with id 0 never counts as a kept entry', keptCopyEntryForEdge('receipts', VICTIM.id, VICTIM, null, { receipts: [{ id: 0, date: DAY, company: 'WTC', amount: 9000, kept_over_workbook: VICTIM.id }] }) === '');
 }
 
 console.log('\n[an expense copy and its Excel line in the same save]');

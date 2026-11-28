@@ -11411,6 +11411,7 @@ async function enforceSyncVoidActors(db, incomingDoc, prevDoc, session, syncOpts
   if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
     const sameSaveParents = new Map();   // as in enforceSyncVoidReasonAndTwinGuards
+    const guardParents = _guardKeptParents.get(incomingDoc) || null;
     for (const [k, list] of keptOrderedEntries(incomingDoc.customRecords)) {
       if (!Array.isArray(list) || !list.length) continue;
       const canonTable = CR_KEY_TO_TABLE[k] || k;
@@ -11484,6 +11485,13 @@ async function enforceSyncVoidActors(db, incomingDoc, prevDoc, session, syncOpts
               applyKeptCopyVoidStamp(ir, keptEntry, nowIso, k, d1r);
               if (k === 'expenses') sameSaveParents.set(rid, keptEntry);
               keptMarks.kept_for = keptEntry;
+            } else if (newVoid && k === 'expense_items' && d1r && !d1r.voided && guardParents
+              && keptCopyEntryForEdge(k, rid, d1r, pr, prevCr, guardParents)) {
+              // let through for a parent copy that did not land after all: the line stays as the server holds it
+              const keepBucket = ir._customBucket;
+              for (const key of Object.keys(ir)) delete ir[key];
+              Object.assign(ir, d1r);
+              if (keepBucket) ir._customBucket = keepBucket;
             }
           }
         }
@@ -11654,6 +11662,9 @@ export function keptPairFactsDiffer(crKey, entry, serverRow) {
 }
 // The id of the stored entry whose kept Excel copy `rid` is, or '' (see above). `serverRow` = the server's D1 row of
 // `rid`; `storedRow` = the stored document's row of `rid` (null when the document no longer holds it).
+// The parent copies the void-reason pass let through for a save (keyed by the incoming document): a line it let through
+// on that account whose parent the stamping pass then does not take is not stored voided (enforceSyncVoidActors).
+const _guardKeptParents = new WeakMap();
 // customRecords in save order, with expense_items last: an Excel line's parent copy can be put back in the same save.
 function keptOrderedEntries(cr) {
   const all = Object.entries(cr || {});
@@ -11670,7 +11681,8 @@ export function keptCopyEntryForEdge(crKey, rid, serverRow, storedRow, prevCr, s
   const list = (prevCr && Array.isArray(prevCr[entryTable])) ? prevCr[entryTable] : [];
   let hit = null;
   for (const r of list) {
-    if (!r || typeof r !== 'object' || r.voided || r.id == null) continue;
+    // only an entry with a real id (a string of 3 or more characters) can be a kept entry
+    if (!r || typeof r !== 'object' || r.voided || typeof r.id !== 'string' || r.id.trim().length < 3) continue;
     if (String(r.kept_over_workbook || '').trim() !== markId) continue;
     if (String(r.id).trim() === id || String(r.id).trim() === markId) return '';
     if (hit) return '';   // two entries name the same copy: no pair the cloud can vouch for
@@ -11749,6 +11761,7 @@ async function enforceSyncVoidReasonAndTwinGuards(db, incomingDoc, prevDoc, sess
   if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
     const sameSaveParents = new Map();   // Excel expense copies this save puts back -> their entry (for their lines)
+    _guardKeptParents.set(incomingDoc, sameSaveParents);   // enforceSyncVoidActors checks its lines against this
     for (const [k, list] of keptOrderedEntries(incomingDoc.customRecords)) {
       if (!Array.isArray(list) || !list.length) continue;
       const canonTable = CR_KEY_TO_TABLE[k] || k;
@@ -11777,7 +11790,8 @@ async function enforceSyncVoidReasonAndTwinGuards(db, incomingDoc, prevDoc, sess
         }
       }
       for (const ir of list) {
-        if (!ir || typeof ir !== 'object' || !ir.id) continue;
+        if (!ir || typeof ir !== 'object') continue;
+        if (!ir.id || !String(ir.id).trim()) { sanitizeIncomingKeptKeys(ir, null, session); continue; }   // no usable id: no marks
         const rid = String(ir.id).trim();
         const pr = pMap.get(rid) || null;
         const d1r = d1Map.get(rid) || null;
