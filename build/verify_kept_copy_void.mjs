@@ -107,8 +107,11 @@ async function save(tok, mutate, extra = {}) {
   mutate(next.customRecords, next);
   delete next.updatedAt;
   const body = Object.assign({ op: 'patch', doc: 'mfg_web_store', patch: { mfg_web_store: next } }, ts ? { ifMatchUpdatedAt: ts } : {}, extra);
-  return api('sync', { method: 'POST', headers: as(tok), body });
+  const res = await api('sync', { method: 'POST', headers: as(tok), body });
+  if (res.status === 200 && res.json && res.json.ok === true && !res.json.conflict) savesTaken++;
+  return res;
 }
+let savesTaken = 0;
 const storedRow = async (tbl, id) => {
   const { doc } = await getDoc();
   return ((doc && doc.customRecords && doc.customRecords[tbl]) || []).find(r => r && r.id === id) || null;
@@ -144,15 +147,40 @@ for (const [t, r] of [['customer_receipts', WB], ['customer_receipts', WB_DIFF],
 }
 d1Row('expense_items', { id: WB_EXP_LINE.id, name: WB_EXP_LINE.name, expense_id: WB_EXP_LINE.expense_id, date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz Supplier', item_name: 'Zz Part', qty: 1, unit_cost: 700, line_total: 700, voided: 0 });
 
-console.log('\n[the stored entries]');
+d1Row('expenses', { id: 'ex_zzwb000008', name: 'zz wb expense', date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz Supplier', category: 'Repairs and Maintenance', method: 'Cash', amount: 700, voided: 0 });
+const VICTIM = { id: 'rc_victim0001', name: 'RCPT zz victim', date: DAY, company: 'WTC', customer: 'Zz Victim', method: 'Payment', amount: 9000 };
+d1Row('customer_receipts', { id: VICTIM.id, name: VICTIM.name, date: DAY, rep_date: DAY, company: 'WTC', customer: VICTIM.customer, method: 'Payment', amount: 9000, voided: 0 });
+d1Row('expense_items', { id: 'ex_victim0002-i1', name: 'zz victim line', expense_id: 'ex_victim0002', date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz S', item_name: 'Zz', qty: 1, unit_cost: 5000, line_total: 5000, voided: 0 });
+
+console.log('\n[the stored entries, as a top-up writes them]');
 {
-  const r = await save(OWNER, cr => {
-    cr.receipts = [ENTRY, ENTRY_DIFF, ENTRY_DATE, TWIN_A, TWIN_B, ENTRY_NO_D1, ENTRY_HELD, PLAIN];
-    cr.expenses = [EXP];
-  }, { device: 'zzownerdevice01' });
-  ok('the Owner stores the kept entries (whole save) -> 200', r.status === 200 && r.json && r.json.ok === true, r);
+  // A top-up writes the store directly (build ticket or Wrangler): the marks come from there only.
+  const seedDoc = { minShellVer: effectiveMinSyncShellVer(), updatedAt: '2026-11-28T15:00:00.000Z',
+    customRecords: { receipts: [ENTRY, ENTRY_DIFF, ENTRY_DATE, TWIN_A, TWIN_B, ENTRY_NO_D1, ENTRY_HELD, PLAIN], expenses: [EXP] } };
+  d1.db.prepare("INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) VALUES ('mfg_web_store', ?, ?, 'system-reconcile', 1)")
+    .run(JSON.stringify(seedDoc), seedDoc.updatedAt);
   const back = await storedRow('receipts', ENTRY.id);
-  ok('an entry keeps its kept_over_workbook mark as stored', back && back.kept_over_workbook === WB.id, back);
+  ok('an entry carries its kept_over_workbook mark as the top-up stored it', back && back.kept_over_workbook === WB.id, back);
+}
+
+console.log('\n[only a top-up writes the pair marks]');
+{
+  let r = await save(SUP, cr => { cr.receipts.push({ id: 're-forge-0001', date: DAY, company: 'WTC', customer: 'Zz Forger', method: 'Payment', amount: 9000, source: 'app', kept_over_workbook: VICTIM.id, kept_for: 'x' }); });
+  const f = await storedRow('receipts', 're-forge-0001');
+  ok('a Supervisor + Entry save of a new entry with kept_over_workbook -> stored without the mark', r.status === 200 && f && !('kept_over_workbook' in f) && !('kept_for' in f), { r: r.status, f });
+  r = await save(SUP, cr => { cr.receipts.push(Object.assign({}, VICTIM, { voided: true, voided_by: KEPT_APP_VOID_BY_EDGE, kept_for: 're-forge-0001' })); });
+  ok('... and a reason-less void of the $9,000 Excel row it named -> 400 naming it', r.status === 400 && refusedIds(r).includes(`receipts:${VICTIM.id}`), r);
+  r = await save(OWNER, cr => { const p = cr.receipts.find(x => x.id === PLAIN.id); p.kept_over_workbook = VICTIM.id; });
+  const p = await storedRow('receipts', PLAIN.id);
+  ok('an Owner app save cannot add the mark either', r.status === 200 && p && !p.kept_over_workbook, { r: r.status, p });
+  r = await save(OWNER, cr => { const e = cr.receipts.find(x => x.id === ENTRY_HELD.id); delete e.kept_over_workbook; });
+  const h = await storedRow('receipts', ENTRY_HELD.id);
+  ok('a device that sends an entry without its mark (held from before the top-up) leaves the mark as stored', r.status === 200 && h && h.kept_over_workbook === WB_HELD.id, h);
+  r = await save(SUP, cr => {
+    cr.expenses.push({ id: 'ex-forge-0002', date: DAY, company: 'WTC', supplier: 'Zz S', amount: 1, source: 'app', kept_over_workbook: 'ex_victim0002' });
+    cr.expense_items = (cr.expense_items || []).concat([{ id: 'ex_victim0002-i1', name: 'zz victim line', expense_id: 'ex_victim0002', date: DAY, company: 'WTC', line_total: 5000, voided: true }]);
+  });
+  ok('a $1 expense marked over a $5,000 Excel line cannot void the line without a reason -> 400', r.status === 400 && refusedIds(r).includes('expense_items:ex_victim0002-i1'), r);
 }
 
 console.log('\n[pure rules]');
@@ -162,7 +190,10 @@ console.log('\n[pure rules]');
   ok('another date differs on date', keptPairFactsDiffer('receipts', ENTRY_DATE, WB_DATE) === 'date');
   ok('a D1 row with no date never agrees', keptPairFactsDiffer('receipts', ENTRY, Object.assign({}, WB, { date: '' })) === 'date');
   ok('another company differs on company', keptPairFactsDiffer('receipts', ENTRY, Object.assign({}, WB, { company: 'BBConstruction' })) === 'company');
-  const prevCr = { receipts: [ENTRY, TWIN_A, TWIN_B], expenses: [EXP] };
+  const parentCopy = { id: 'ex_zzwb000008', voided: true, voided_by: KEPT_APP_VOID_BY_EDGE, kept_for: EXP.id };
+  const prevCr = { receipts: [ENTRY, TWIN_A, TWIN_B], expenses: [EXP, parentCopy] };
+  ok('no pair for an Excel line whose parent copy the store does not hold', keptCopyEntryForEdge('expense_items', WB_EXP_LINE.id, WB_EXP_LINE, null, { expenses: [EXP] }) === '');
+  ok('no pair for an Excel line whose parent copy was voided for another entry', keptCopyEntryForEdge('expense_items', WB_EXP_LINE.id, WB_EXP_LINE, null, { expenses: [EXP, Object.assign({}, parentCopy, { kept_for: 'other' })] }) === '');
   ok('pair found from the stored entry', keptCopyEntryForEdge('receipts', WB.id, WB, null, prevCr) === ENTRY.id);
   ok('no pair while the stored document still holds the row', keptCopyEntryForEdge('receipts', WB.id, WB, WB, prevCr) === '');
   ok('no pair without a D1 row', keptCopyEntryForEdge('receipts', WB.id, null, null, prevCr) === '');
@@ -176,11 +207,12 @@ console.log('\n[pure rules]');
 
 console.log('\n[kept copy sent back by a Supervisor device]');
 {
-  const r = await save(SUP, cr => { cr.receipts.push(copyOf(WB, 'zz-forged-entry')); }, { device: 'zzsupdevice0001' });
+  const r = await save(SUP, cr => { cr.receipts.push(copyOf(Object.assign({}, WB, { amount: 1, customer: 'Zz Changed' }), 'zz-forged-entry')); }, { device: 'zzsupdevice0001' });
   ok('a reason-less void of the $700 kept copy is taken -> 200', r.status === 200 && r.json && r.json.ok === true, r);
   const c = await storedRow('receipts', WB.id);
   ok('stored as the top-up writes it: voided, voided_by Workbook reconciliation (ISABI entry kept)', c && c.voided === true && c.voided_by === KEPT_APP_VOID_BY_EDGE, c);
   ok('kept_for names the stored entry (the device sent another id)', c && c.kept_for === ENTRY.id, c);
+  ok('its figures are the server row\'s, not the device\'s ($700, not $1)', c && Number(c.amount) === 700 && c.customer === 'Zz Customer One', c);
   ok('no seat e-mail is stamped on it', c && !c.voided_by_email, c);
   const m = d1.one('SELECT voided, voided_by FROM customer_receipts WHERE id = ?', WB.id);
   ok('the D1 row is voided too', m && Number(m.voided) === 1 && m.voided_by === KEPT_APP_VOID_BY_EDGE, m);
@@ -210,10 +242,14 @@ console.log('\n[every other reason-less void is still refused]');
 
 console.log('\n[an Excel expense line of a kept expense]');
 {
-  const r = await save(SUP, cr => { cr.expense_items = (cr.expense_items || []).concat([copyOf(WB_EXP_LINE, 'zz-other')]); });
-  ok('a reason-less void of the line copy is taken -> 200', r.status === 200, r);
+  let r = await save(SUP, cr => { cr.expense_items = (cr.expense_items || []).concat([copyOf(WB_EXP_LINE, 'zz-other')]); });
+  ok('the line copy before its parent copy is back -> 400', r.status === 400 && refusedIds(r).includes(`expense_items:${WB_EXP_LINE.id}`), r);
+  r = await save(SUP, cr => { cr.expenses.push(copyOf({ id: 'ex_zzwb000008', date: DAY, company: 'WTC', supplier: 'Zz Supplier', amount: 700 }, 'x')); });
+  ok('the parent Excel expense copy is taken -> 200', r.status === 200, r);
+  r = await save(SUP, cr => { cr.expense_items = (cr.expense_items || []).concat([copyOf(WB_EXP_LINE, 'zz-other')]); });
+  ok('then the line copy is taken -> 200', r.status === 200, r);
   const ln = await storedRow('expense_items', WB_EXP_LINE.id);
-  ok('stored with kept_for = the app expense', ln && ln.voided === true && ln.voided_by === KEPT_APP_VOID_BY_EDGE && ln.kept_for === EXP.id, ln);
+  ok('stored with kept_for = the app expense and voided_with_parent = the Excel expense', ln && ln.voided === true && ln.voided_by === KEPT_APP_VOID_BY_EDGE && ln.kept_for === EXP.id && ln.voided_with_parent === 'ex_zzwb000008', ln);
 }
 
 console.log('\n[held rows on a set_aside report]');
@@ -244,12 +280,12 @@ console.log('\n[held rows on a set_aside report]');
 console.log('\n[save log]');
 {
   const lines = d1.rows("SELECT * FROM store_save_log WHERE doc_key = 'mfg_web_store' ORDER BY id");
-  ok('one line per save the store took (refused saves leave none)', lines.length === 4, lines.map(l => [l.seat_id, l.kind]));
-  const sup = lines.find(l => l.seat_id === 'u3');
-  ok('a line names the seat, e-mail, role, device and shell', sup && sup.email === 'sup.seat@example.test' && /Supervisor/.test(sup.role) && sup.device_id === 'zzsupdevice0001' && sup.shell === effectiveMinSyncShellVer(), sup);
+  ok('one line per save the store took (refused saves leave none)', lines.length === savesTaken && savesTaken > 3, { lines: lines.length, savesTaken });
+  const sup = lines.find(l => l.device_id === 'zzsupdevice0001');
+  ok('a line names the seat, e-mail, role, device and shell', sup && sup.seat_id === 'u3' && sup.email === 'sup.seat@example.test' && /Supervisor/.test(sup.role) && sup.shell === effectiveMinSyncShellVer(), sup);
   ok('stamps chain: each line\'s prev_ts is the stamp the line before wrote', lines.slice(1).every((l, i) => l.prev_ts === lines[i].doc_ts), lines.map(l => [l.prev_ts, l.doc_ts]));
-  const ownerFirst = lines[0];
-  ok('a whole save is "whole"; the first save replaced nothing', ownerFirst.kind === 'whole' && ownerFirst.prev_ts === '' && ownerFirst.removed === 0, ownerFirst);
+  const first = lines[0];
+  ok('a whole save is "whole"; the first replaced the stamp the top-up wrote (a stamp no line wrote)', first.kind === 'whole' && first.prev_ts === '2026-11-28T15:00:00.000Z' && first.removed === 0, first);
   // a save that takes entries out
   const r = await save(OWNER, cr => { cr.receipts = cr.receipts.filter(x => x.id !== PLAIN.id && x.id !== TWIN_B.id); }, { device: 'NOT-A-DEVICE' });
   const last = d1.rows("SELECT * FROM store_save_log ORDER BY id DESC LIMIT 1")[0];

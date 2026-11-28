@@ -5,7 +5,8 @@
 // it: store_row_index keeps revision numbers only. Every save through /api/sync now leaves one line here, written after
 // the head row took the new text (a refused or lost save leaves none):
 //   saved_at   server clock;            doc_ts / prev_ts   the stamp written and the stamp it replaced;
-//   row_rev    the row index revision the save was written at (null when the index was behind and a reader rebuilds it);
+//   row_rev    the row index revision whose index describes exactly the text this save stored (null when the index
+//              was behind or had already moved on; a reader then gives the save's entries a later revision);
 //   seat_id, email, role   from the session (a build ticket reads "build-ticket");
 //   device_id  the device id the app sends with its save (blank from older apps and scripts);  shell  X-ISABI-Shell;
 //   kind       'delta' or 'whole';   removed / removed_ids   how many entries the save took out of customRecords and
@@ -40,11 +41,9 @@ export const SAVE_LOG_SCHEMA_STMTS = [
   'CREATE INDEX IF NOT EXISTS idx_store_save_log_rev ON store_save_log (doc_key, row_rev)'
 ];
 
-const _schemaReadyFor = new WeakSet();
+// The deploy applies the table (migrations/0001_schema.sql); it is made here only when a write finds it missing.
 async function ensureSaveLogSchema(db) {
-  if (!db || _schemaReadyFor.has(db)) return;
   for (const sql of SAVE_LOG_SCHEMA_STMTS) await db.prepare(sql).run();
-  _schemaReadyFor.add(db);
 }
 
 function rowKeyOf(r) {
@@ -79,8 +78,7 @@ export function removedRowIds(prevDoc, nextDoc) {
 // delta, prevDoc, nextDoc, nowIso }.
 export async function recordStoreSave(db, entry) {
   if (!db || !entry || typeof entry !== 'object') return false;
-  await ensureSaveLogSchema(db);
-  const s = entry.session && typeof entry.session === 'object' ? entry.session : {};
+  const s =entry.session && typeof entry.session === 'object' ? entry.session : {};
   const removed = removedRowIds(entry.prevDoc, entry.nextDoc);
   const nowIso = String(entry.nowIso || new Date().toISOString());
   const dev = String(entry.deviceId == null ? '' : entry.deviceId).trim();
@@ -88,7 +86,7 @@ export async function recordStoreSave(db, entry) {
   const rowRev = Number.isInteger(entry.rowRev) && entry.rowRev >= 0 ? entry.rowRev : null;
   const cutoff = new Date(Date.parse(nowIso) - SAVE_LOG_KEEP_DAYS * 86400000).toISOString();
   const docKey = String(entry.docKey || 'mfg_web_store');
-  await db.batch([
+  const write = () => db.batch([
     db.prepare(
       `INSERT INTO store_save_log (doc_key, saved_at, doc_ts, prev_ts, row_rev, seat_id, email, role, device_id, shell, kind, removed, removed_ids)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`
@@ -109,5 +107,12 @@ export async function recordStoreSave(db, entry) {
     ),
     db.prepare('DELETE FROM store_save_log WHERE doc_key = ?1 AND saved_at < ?2').bind(docKey, cutoff)
   ]);
+  try {
+    await write();
+  } catch (err) {
+    if (!/no such table/i.test(String((err && err.message) || err))) throw err;
+    await ensureSaveLogSchema(db);
+    await write();
+  }
   return true;
 }
