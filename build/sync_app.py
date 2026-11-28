@@ -124,6 +124,8 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_multi_slip_stepper.mjs", "node"),     # Multi-slip 1-of-N stepper queue + 6-vertical cross-module auto-routing
     ("isabi-app", "build/verify_insp_return_and_compound_nav.mjs", "node"), # Back to 360° Inspector return pill + 6-industry compound Ask ISABI hub filter jumps
     ("isabi-app", "build/verify_table_craft.mjs", "node"),                 # 6-vertical table visual-craft gate (monograms, opacity, alignment, typography, rail clearance)
+    ("isabi-app", "build/verify_voucher_name_guard.py", "python"),   # a voucher number is never a person's name: loader stop, top-up order, app/loader rule parity, saved seed clean
+    ("isabi-app", "build/verify_voucher_name_guard.mjs", "node"),    # the entry forms refuse a voucher code as Staff / Driver / Cashier name (EN/AR/FR)
     # The leader's PC deploys (owner 2026-11-26); these stood before a deploy only on the GitHub runner (2 s together).
     ("isabi", "build/verify_deploy_preflight.py", "python"),         # Edge entry files parse; 0001_schema.sql can run on every deploy
     ("isabi", "build/verify_kiosk_cloud.mjs", "node"),               # tablet kiosk routes: station keys, pos_sales, <site>__att
@@ -176,6 +178,7 @@ SEED_RELEASE_GATES = (
     ("isabi-app", "build/verify_statement_books.mjs", "node"),
     ("isabi-app", "build/verify_multi_slip_stepper.mjs", "node"),
     ("isabi-app", "build/verify_insp_return_and_compound_nav.mjs", "node"),
+    ("isabi-app", "build/verify_voucher_name_guard.py", "python"),
 )
 
 

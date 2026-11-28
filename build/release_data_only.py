@@ -85,6 +85,7 @@ DEFAULT_SEED_RELEASE_GATES = (
     ("isabi-app", "build/verify_statement_books.mjs", "node"),
     ("isabi-app", "build/verify_multi_slip_stepper.mjs", "node"),
     ("isabi-app", "build/verify_insp_return_and_compound_nav.mjs", "node"),
+    ("isabi-app", "build/verify_voucher_name_guard.py", "python"),
 )
 _mono = time.monotonic
 _sleep = time.sleep
