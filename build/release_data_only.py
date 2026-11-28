@@ -167,6 +167,16 @@ def mods():
     return _MODS["E"], _MODS["D"]
 
 
+def year_files_mod():
+    """build/seed_parts_r2.py as committed at HEAD; None on a HEAD from before year files (nothing to do then)."""
+    if "Y" not in _MODS:
+        try:
+            _MODS["Y"] = _load_committed("seed_parts_r2")
+        except subprocess.CalledProcessError:
+            _MODS["Y"] = None
+    return _MODS["Y"]
+
+
 def live_updated_at() -> str:
     """updatedAt of the live store document, read straight from the Edge (no cache fallback)."""
     E, _ = mods()
@@ -764,6 +774,11 @@ def stage_r2() -> None:
         meta["r2_seed_synced_head"] = head
         D.save_edge_meta(meta)
     print("Private seeds in R2 match the committed manifest.")
+    # The records seed by year, beside the whole file (build/seed_parts_r2.py): with them a device downloads the
+    # current year instead of the whole seed. Best effort, after the whole files are in place; it never raises.
+    Y = year_files_mod()
+    if Y is not None:
+        Y.ensure_year_files(D, env, _seed_file("records"), app_dir=ISABI_APP, acct=_acct or "", manifest=hm, repo_dir=ISABI)
 
 
 def stage_pages(message: str = "", keep: bool = False) -> None:

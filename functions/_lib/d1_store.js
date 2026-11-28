@@ -2567,7 +2567,11 @@ export async function handleSeedGet(request, env, session, kindRaw) {
   if (!session) return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
   if (isDemoHeader(request)) return jsonResponse({ ok: false, error: 'Demo sandbox uses synthetic demo seeds.' }, 403);
   const kind = String(kindRaw || '').trim().toLowerCase();
-  if (kind !== 'core' && kind !== 'records' && kind !== 'industries') {
+  // rhead / rpart: the records seed by year (build/seed_parts_r2.py). `rhead?d=` is asked for by the hash of the
+  // whole records seed, `rpart?d=` by the hash of the year file itself. Each is that one object or a 404: there is
+  // no "latest" to fall back to, so a device never reads a year of another seed.
+  const isYearFile = kind === 'rhead' || kind === 'rpart';
+  if (kind !== 'core' && kind !== 'records' && kind !== 'industries' && !isYearFile) {
     return jsonResponse({ ok: false, error: 'Invalid seed kind.' }, 400);
   }
   if (!env || !env.BUCKET) {
@@ -2588,11 +2592,16 @@ export async function handleSeedGet(request, env, session, kindRaw) {
     wantHash = cleaned;
   }
   let obj = null;
-  if (wantHash) {
-    obj = await env.BUCKET.get(`seeds/seed_${kind}.${wantHash}.json`);
-  }
-  if (!obj) {
-    obj = await env.BUCKET.get(`seeds/seed_${kind}.json`);
+  if (isYearFile) {
+    if (!wantHash) return jsonResponse({ ok: false, error: 'Invalid seed hash parameter.' }, 400);
+    obj = await env.BUCKET.get(`seeds/parts/${kind === 'rhead' ? 'head' : 'part'}.${wantHash}.json`);
+  } else {
+    if (wantHash) {
+      obj = await env.BUCKET.get(`seeds/seed_${kind}.${wantHash}.json`);
+    }
+    if (!obj) {
+      obj = await env.BUCKET.get(`seeds/seed_${kind}.json`);
+    }
   }
   if (!obj) {
     return jsonResponse({ ok: false, error: 'Seed snapshot not found in vault.' }, 404);
