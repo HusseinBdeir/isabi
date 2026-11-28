@@ -1356,7 +1356,7 @@
       const dStr = String(r.date || '').slice(0, 10);
 
       const mc = Number(r.cost || 0);
-      if (mc > 0) {
+      if (Number.isFinite(mc) && Math.abs(mc) > 1e-6) {
         const mk = `${normKey(co)}|${normKey(site)}|${normKey(prod)}|${normKey(sOwner)}`;
         let mCur = matMap.get(mk);
         if (!mCur) {
@@ -1371,13 +1371,13 @@
           mCur.last_date = dStr;
           mCur.last_mc = mc;
           mCur.last_qty = q;
-          mCur.last_uc = Number(r.unit_cost || 0) > 0 ? Number(r.unit_cost) : (q > 0 ? roundFn(mc / q) : mc);
+          mCur.last_uc = (Number.isFinite(Number(r.unit_cost)) && Math.abs(Number(r.unit_cost || 0)) > 1e-6) ? Number(r.unit_cost) : (q > 0 ? roundFn(mc / q) : mc);
           if (r.uom) mCur.uom = r.uom;
         }
       }
 
       const tc = Number(r.trans_cost || 0);
-      if (tc > 0 && r.transport_by !== 'Company fleet') {
+      if (Number.isFinite(tc) && Math.abs(tc) > 1e-6 && r.transport_by !== 'Company fleet') {
         const hauler = tOwner || '(3rd-Party Hauler)';
         const hk = `${normKey(co)}|${normKey(hauler)}|${normKey(site)}`;
         let hCur = haulMap.get(hk);
@@ -1392,7 +1392,7 @@
           hCur.last_date = dStr;
           hCur.last_tc = tc;
           hCur.last_qty = q;
-          hCur.last_tuc = Number(r.trans_unit_cost || 0) > 0 ? Number(r.trans_unit_cost) : (q > 0 ? roundFn(tc / q) : tc);
+          hCur.last_tuc = (Number.isFinite(Number(r.trans_unit_cost)) && Math.abs(Number(r.trans_unit_cost || 0)) > 1e-6) ? Number(r.trans_unit_cost) : (q > 0 ? roundFn(tc / q) : tc);
           if (r.uom) hCur.uom = r.uom;
         }
       }
@@ -1502,7 +1502,8 @@
       const endDate = rule && rule.end_date ? String(rule.end_date).slice(0, 10) : '';
       const isLapsed = Boolean(endDate && endDate < asAtDate);
       // Agreed - Last: negative means supplier billed MORE than the agreed purchase rate
-      const agreedMinusLast = agreed != null && agreed > 0 ? roundFn(agreed - lastRate) : null;
+      const agreedNonZero = agreed != null && Number.isFinite(agreed) && Math.abs(agreed) > 1e-6;
+      const agreedMinusLast = agreedNonZero ? roundFn(agreed - lastRate) : null;
       return {
         company: m.company,
         site: m.site,
@@ -1515,7 +1516,7 @@
         bundled_loads: m.bundled_loads,
         known_haul_rate: knownHaulRate,
         rule_name: rule ? (rule.name || '') : '',
-        agreed_rate: agreed != null && agreed > 0 ? agreed : null,
+        agreed_rate: agreedNonZero ? agreed : null,
         end_date: endDate,
         is_lapsed: isLapsed,
         last_rate: lastRate,
@@ -1538,7 +1539,8 @@
       const avgRate = roundFn(isFlat ? (h.loads > 0 ? h.haul_cost / h.loads : 0) : (h.qty > 0 ? h.haul_cost / h.qty : 0));
       const endDate = rule && rule.end_date ? String(rule.end_date).slice(0, 10) : '';
       const isLapsed = Boolean(endDate && endDate < asAtDate);
-      const agreedMinusLast = agreed != null && agreed > 0 ? roundFn(agreed - lastRate) : null;
+      const agreedNonZero = agreed != null && Number.isFinite(agreed) && Math.abs(agreed) > 1e-6;
+      const agreedMinusLast = agreedNonZero ? roundFn(agreed - lastRate) : null;
       return {
         company: h.company,
         truck_owner: h.truck_owner,
@@ -1547,7 +1549,7 @@
         basis: isFlat ? 'Per Truck Load' : `Per ${h.uom || 'm³'}`,
         is_flat: isFlat,
         rule_name: rule ? (rule.name || '') : '',
-        agreed_rate: agreed != null && agreed > 0 ? agreed : null,
+        agreed_rate: agreedNonZero ? agreed : null,
         end_date: endDate,
         is_lapsed: isLapsed,
         last_rate: lastRate,
@@ -1567,16 +1569,16 @@
       matRows,
       haulRows,
       overAgreedCount: overAgreedMatCount + overAgreedHaulCount,
-      matUnitChartRows: matRows.filter(r => !r.is_flat && r.last_rate > 0 && r.last_rate < 100).slice(0, 8).map(r => ({
+      matUnitChartRows: matRows.filter(r => !r.is_flat && Math.abs(Number(r.last_rate || 0)) > 1e-6 && Math.abs(Number(r.last_rate || 0)) < 100).slice(0, 8).map(r => ({
         ...r,
         label: r.includes_transport ? `${r.label} (Delivered)` : r.label,
         agreed_chart: r.agreed_rate != null ? r.agreed_rate : r.avg_rate
       })),
-      haulFlatChartRows: haulRows.filter(r => r.is_flat && r.last_rate > 0).slice(0, 8).map(r => ({
+      haulFlatChartRows: haulRows.filter(r => r.is_flat && Math.abs(Number(r.last_rate || 0)) > 1e-6).slice(0, 8).map(r => ({
         ...r,
         agreed_chart: r.agreed_rate != null ? r.agreed_rate : r.avg_rate
       })),
-      haulUnitChartRows: haulRows.filter(r => !r.is_flat && r.last_rate > 0 && r.last_rate < 40).slice(0, 8).map(r => ({
+      haulUnitChartRows: haulRows.filter(r => !r.is_flat && Math.abs(Number(r.last_rate || 0)) > 1e-6 && Math.abs(Number(r.last_rate || 0)) < 40).slice(0, 8).map(r => ({
         ...r,
         agreed_chart: r.agreed_rate != null ? r.agreed_rate : r.avg_rate
       }))
@@ -1637,7 +1639,7 @@
     { key: 'credit_terms', group: '1 · Sales, Pricing & Receivables', label: 'Customer Credit Terms', dvn: 'bhf_creditterm', form: 'creditterm', cols: ['name', 'company', 'customer', 'credit_days', 'credit_limit', 'ar_balance', 'start_date', 'end_date', 'notes'], relTables: ['customers', 'sales_tickets', 'receipts'], views: [{ id: 'all', label: 'All Credit Terms' }, { id: 'active', label: 'Active Policies', fn: r => !r.end_date }] },
 
     // 2 · Purchases, Expenses & Payables (8 BU-scoped)
-    { key: 'raw_purchases', group: '2 · Purchases, Expenses & Payables', label: 'Raw Material Purchases', dvn: 'bhf_rawpurchase', form: 'raw', cols: ['date', 'rep_date', 'ticket_no', 'company', 'site', 'site_owner', 'transport_by', 'truck_owner', 'truck', 'driver', 'overtime', 'product', 'qty', 'uom', 'unit_cost', 'cost', 'trans_cost', 'total'], relTables: ['sites', 'suppliers', 'price_rules', 'equipment', 'drivers', 'products', 'settlements'], views: [{ id: 'all', label: 'All Raw Purchases' }, { id: 'bundled', label: 'Delivery Included', fn: r => isBundledRawTicketPbi(r) }, { id: 'supplier_haul', label: 'Third-Party Transport', fn: r => Number(r.trans_cost || 0) > 0 }, { id: 'company_haul', label: 'Company Fleet Transport', fn: r => /company/i.test(r.transport_by) && !isBundledRawTicketPbi(r) }, { id: 'overtime', label: 'Overtime Loads', fn: r => Boolean(r.overtime) }] },
+    { key: 'raw_purchases', group: '2 · Purchases, Expenses & Payables', label: 'Raw Material Purchases', dvn: 'bhf_rawpurchase', form: 'raw', cols: ['date', 'rep_date', 'ticket_no', 'company', 'site', 'site_owner', 'transport_by', 'truck_owner', 'truck', 'driver', 'overtime', 'product', 'qty', 'uom', 'unit_cost', 'cost', 'trans_cost', 'total'], relTables: ['sites', 'suppliers', 'price_rules', 'equipment', 'drivers', 'products', 'settlements'], views: [{ id: 'all', label: 'All Raw Purchases' }, { id: 'bundled', label: 'Delivery Included', fn: r => isBundledRawTicketPbi(r) }, { id: 'supplier_haul', label: 'Third-Party Transport', fn: r => Math.abs(Number(r.trans_cost || 0)) > 1e-6 || /^third[-\s]*party/i.test(String(r.transport_by || '')) }, { id: 'company_haul', label: 'Company Fleet Transport', fn: r => /company/i.test(r.transport_by) && !isBundledRawTicketPbi(r) }, { id: 'overtime', label: 'Overtime Loads', fn: r => Boolean(r.overtime) }] },
     { key: 'expenses', group: '2 · Purchases, Expenses & Payables', label: 'General & Fleet Expenses', dvn: 'bhf_mfgexpense', form: 'expense', cols: ['date', 'rep_date', 'name', 'company', 'category', 'subcategory', 'item_summary', 'supplier', 'equipment', 'method', 'qty', 'gross_amount', 'discount', 'amount', 'vat', 'total_ttc', 'invoice', 'reference', 'notes'], relTables: ['expense_items', 'recurring_expenses', 'expense_categories', 'expense_subcategories', 'suppliers', 'equipment', 'settlements'], views: [{ id: 'all', label: 'All Expenses' }, { id: 'pending_price', label: 'Pending Invoice Price ($0)', fn: r => Boolean(r.price_pending) }, { id: 'fleet', label: 'Equipment & Fleet Tagged', fn: r => Boolean(r.equipment || r.for_equipment) }, { id: 'overhead', label: 'Plant & General Overhead', fn: r => !r.equipment && !r.for_equipment }] },
     { key: 'expense_items', group: '2 · Purchases, Expenses & Payables', navView: 'expenses', label: 'Expense Item Tickets', dvn: 'bhf_mfgexpenseitem', form: 'expense', cols: ['date', 'expense_ref', 'company', 'item_name', 'category', 'allocation_mode', 'target_equipment', 'qty', 'uom', 'unit_cost', 'line_discount', 'line_total', 'supplier'], relTables: ['expenses', 'items', 'equipment', 'warehouse_movements', 'suppliers'], views: [
       { id: 'all', label: 'All Expense Items' },

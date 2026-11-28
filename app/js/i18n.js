@@ -16901,7 +16901,17 @@
       "Your seat does not have entry rights to add this counterparty tax profile.": "لا يملك مقعدك صلاحية إدخال لإضافة هذا الملف الضريبي.",
       "Current Tenant is required when Occupancy Status is Occupied.": "اسم المستأجر الحالي مطلوب عندما تكون حالة الإشغال مشغول.",
       "Duplicate MoF Tax Number blocked by server.": "تم حظر رقم المالية المكرر من قبل الخادم.",
-      "● Duplicate MoF # blocked sync": "● تعذر المزامنة بسبب رقم مالية مكرر"
+      "● Duplicate MoF # blocked sync": "● تعذر المزامنة بسبب رقم مالية مكرر",
+      "Sync Health": "سلامة المزامنة",
+      "Lighter sync switched itself off: a device's copy did not match the cloud. Devices download everything again until this is reset": "توقّفت المزامنة الخفيفة تلقائياً: نسخة أحد الأجهزة لم تطابق السحابة. تعيد الأجهزة تنزيل كل البيانات إلى أن يُعاد الضبط",
+      "Device copies fell out of step with the cloud": "نسخ الأجهزة لم تعد مطابقة للسحابة",
+      "The per-entry copy did not match the stored file": "النسخة المحفوظة قيداً بقيد لم تطابق الملف المخزَّن",
+      "Per-entry saving went back to saving the whole file": "عاد الحفظ قيداً بقيد إلى حفظ الملف كاملاً",
+      "times": "مرات",
+      "Clear this notice and switch the lighter sync back on.": "امسح هذا التنبيه وأعد تشغيل المزامنة الخفيفة.",
+      "Sync health reset": "أُعيد ضبط سلامة المزامنة",
+      "Could not reset sync health": "تعذّرت إعادة ضبط سلامة المزامنة",
+      "This is a voucher number, not a person's name. Enter the person's name.": "هذا رقم سند وليس اسم شخص. أدخل اسم الشخص."
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -33784,7 +33794,17 @@
       "Your seat does not have entry rights to add this counterparty tax profile.": "Votre poste ne dispose pas des droits de saisie pour ajouter ce profil fiscal.",
       "Current Tenant is required when Occupancy Status is Occupied.": "Le locataire actuel est requis lorsque le statut d'occupation est Occupé.",
       "Duplicate MoF Tax Number blocked by server.": "Numéro fiscal MoF en double bloqué par le serveur.",
-      "● Duplicate MoF # blocked sync": "● N° fiscal en double : sync bloquée"
+      "● Duplicate MoF # blocked sync": "● N° fiscal en double : sync bloquée",
+      "Sync Health": "État de la synchronisation",
+      "Lighter sync switched itself off: a device's copy did not match the cloud. Devices download everything again until this is reset": "La synchronisation allégée s'est désactivée : la copie d'un appareil ne correspondait pas au cloud. Les appareils retéléchargent tout jusqu'à la réinitialisation",
+      "Device copies fell out of step with the cloud": "Les copies des appareils ne suivent plus le cloud",
+      "The per-entry copy did not match the stored file": "La copie écriture par écriture ne correspondait pas au fichier enregistré",
+      "Per-entry saving went back to saving the whole file": "L'enregistrement écriture par écriture est revenu à l'enregistrement du fichier entier",
+      "times": "fois",
+      "Clear this notice and switch the lighter sync back on.": "Effacer cet avis et réactiver la synchronisation allégée.",
+      "Sync health reset": "État de la synchronisation réinitialisé",
+      "Could not reset sync health": "Impossible de réinitialiser l'état de la synchronisation",
+      "This is a voucher number, not a person's name. Enter the person's name.": "Ceci est un numéro de pièce, pas le nom d'une personne. Saisissez le nom de la personne."
     }
   };
 

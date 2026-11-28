@@ -3428,12 +3428,34 @@
       });
     }
 
+    const firstNonZeroRate = (...vals) => {
+      for (let i = 0; i < vals.length; i++) {
+        const v = vals[i];
+        if (v != null && v !== '') {
+          const n = Number(v);
+          if (Number.isFinite(n) && Math.abs(n) > 1e-6) return n;
+        }
+      }
+      return 0;
+    };
     const getRuleRate = pr => {
       if (!pr) return 0;
-      if (/^Transport Price|^Haulage/i.test(String(pr.rule_type || ''))) {
-        return Number(pr.trans_unit_price ?? pr.trans_price ?? pr.transport_rate ?? pr.indiff_price ?? pr.trans_indiff_price ?? pr.unit_price ?? pr.price ?? pr.rate ?? 0);
+      const rt = String(pr.rule_type || '').trim();
+      const isTrRule = /^(Transport Price|Haulage)/i.test(rt);
+      const isFlatTr = isTrRule
+        ? (/^truck$/i.test(String(pr.rate_per || pr.unit || '').trim()) || (pr.trans_indiff_price != null && pr.trans_indiff_price !== '' && Number(pr.trans_indiff_price) !== 0) || (pr.indiff_price != null && pr.indiff_price !== '' && Number(pr.indiff_price) !== 0))
+        : (/^truck$/i.test(String(pr.rate_per || '').trim()) || (pr.trans_indiff_price != null && pr.trans_indiff_price !== '' && Number(pr.trans_indiff_price) !== 0));
+      const isFlatMat = !isTrRule && (/^truck$/i.test(String(pr.unit || '').trim()) || (pr.indiff_price != null && pr.indiff_price !== '' && Number(pr.indiff_price) !== 0));
+      if (isTrRule) {
+        if (isFlatTr) {
+          return firstNonZeroRate(pr.trans_indiff_price, pr.indiff_price, pr.trans_unit_price, pr.trans_price, pr.unit_price, pr.price, pr.transport_rate, pr.rate);
+        }
+        return firstNonZeroRate(pr.trans_unit_price, pr.trans_price, pr.transport_rate, pr.indiff_price, pr.trans_indiff_price, pr.unit_price, pr.price, pr.rate);
       }
-      return Number(pr.unit_price ?? pr.price ?? pr.rate ?? pr.material_price ?? pr.indiff_price ?? pr.trans_unit_price ?? pr.trans_price ?? 0);
+      if (isFlatMat) {
+        return firstNonZeroRate(pr.indiff_price, pr.unit_price, pr.price, pr.rate, pr.material_price);
+      }
+      return firstNonZeroRate(pr.unit_price, pr.price, pr.rate, pr.material_price, pr.indiff_price, pr.trans_unit_price, pr.trans_price);
     };
     const getRawQty = rp => Number((rp && (rp.qty ?? rp.tons ?? rp.m3_qty ?? rp.m3)) || 0);
     const rawQtyInTons = rp => {
@@ -3458,15 +3480,19 @@
       const itemDescRaw = (parts[2] || 'Raw Aggregate').replace(/^site\s*:\s*/i, '').trim();
       const itemDesc = itemDescRaw || (siteHint || 'Raw Aggregate');
       const qtyMatch = line.match(/([\d,.]+)\s*(?:ton|t\b|m3|m³|trucks?|طن|نقلة)/i);
-      const rateMatch = line.match(/rate\s*:\s*\$?([\d,.]+)/i);
-      const billedMatch = line.match(/billed\s*:\s*\$?([\d,.]+)/i);
+      const parseTaggedMoney = m => m ? Number(String(m[1]).replace(/[$,\s]/g, '')) : NaN;
+      const rateMatch = line.match(/rate\s*:\s*(-\$?\s*[\d,.]+|\$?\s*-?[\d,.]+)/i);
+      const billedMatch = line.match(/billed\s*:\s*(-\$?\s*[\d,.]+|\$?\s*-?[\d,.]+)/i);
       const dateMatch = line.match(/(\d{4}-\d{2}-\d{2})/);
       const rowDate = dateMatch ? dateMatch[1] : todayFallback;
-      const nums = (line.match(/\d[\d,]*(?:\.\d+)?/g) || []).map(s => Number(s.replace(/,/g, '')));
+      const cleanNumSrc = line.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ').replace(/-\s*\$/g, '$-').replace(/\$/g, '');
+      const nums = Array.from(cleanNumSrc.matchAll(/(?:^|[\s|:])(-?\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)/g)).map(m => Number((m[1] || m[2]).replace(/,/g, '')));
 
       const qty = qtyMatch ? Number(qtyMatch[1].replace(/,/g, '')) : (nums[0] || 36);
-      let contractRate = rateMatch ? Number(rateMatch[1].replace(/,/g, '')) : (nums.length >= 3 ? nums[nums.length - 2] : 9);
-      const billedUsd = billedMatch ? Number(billedMatch[1].replace(/,/g, '')) : (nums.length >= 2 ? nums[nums.length - 1] : round2(qty * contractRate));
+      const parsedRateVal = parseTaggedMoney(rateMatch);
+      let contractRate = Number.isFinite(parsedRateVal) ? parsedRateVal : (nums.length >= 3 ? nums[nums.length - 2] : 9);
+      const parsedBilledVal = parseTaggedMoney(billedMatch);
+      const billedUsd = Number.isFinite(parsedBilledVal) ? parsedBilledVal : (nums.length >= 2 ? nums[nums.length - 1] : round2(qty * contractRate));
 
       const ranked = rankCandidatesByScoreAndFreq(supPool, supRaw, 'supplier', 0.48);
       const matchedSup = ranked.length ? ranked[0].label : (/chekka|شكا/i.test(supRaw) ? 'Chekka Quarry' : (/afif|عفيف/i.test(supRaw) ? 'Afif Transport' : sanitizeOutward(supRaw)));
@@ -3561,11 +3587,11 @@
       const stmtBilledUnit = /\btons?\b|\bt\b|طن/i.test(line)
         ? 'Ton'
         : (/m3|m³|م3/i.test(line) ? 'm³' : (/\btrucks?\b|نقلة/i.test(line) ? 'Truck' : normUomFn(matchedUom || 'Ton')));
-      const parsedExplicitRate = rateMatch ? Number(String(rateMatch[1] || '').replace(/,/g, '')) : 0;
-      const stmtBilledRate = parsedExplicitRate > 0
+      const parsedExplicitRate = parseTaggedMoney(rateMatch);
+      const stmtBilledRate = Number.isFinite(parsedExplicitRate) && Math.abs(parsedExplicitRate) > 1e-6
         ? round4(parsedExplicitRate)
-        : ((billedUsd > 0 && qty > 0) ? (isIva ? round4((billedUsd / 1.11) / qty) : round4(billedUsd / qty)) : 0);
-      const stmtHintBase = stmtBilledRate > 0
+        : ((Math.abs(billedUsd) > 1e-6 && qty > 0) ? (isIva ? round4((billedUsd / 1.11) / qty) : round4(billedUsd / qty)) : 0);
+      const stmtHintBase = Math.abs(stmtBilledRate) > 1e-6
         ? { billedRate: stmtBilledRate, billedUnit: stmtBilledUnit, billedUsd: round2(billedUsd), qty: round2(qty), ticketRef: sanitizeOutward(ticketRef) }
         : null;
 
@@ -3638,7 +3664,7 @@
         : null;
       if (!hitRule) {
         hitRule = rawRules.find(pr => {
-          if (!pr || pr.voided || getRuleRate(pr) <= 0) return false;
+          if (!pr || pr.voided || Math.abs(getRuleRate(pr)) <= 1e-6) return false;
           if (pr.rule_type && !wantRuleTypes.includes(pr.rule_type)) return false;
           if (pr.start_date && String(pr.start_date).slice(0, 10) > rowDate) return false;
           if (pr.end_date && String(pr.end_date).slice(0, 10) < rowDate) return false;
@@ -3656,15 +3682,16 @@
       const hitRuleUnit = hitRule
         ? normUomFn((inferredLeg === 'transportation' ? (hitRule.rate_per || hitRule.unit) : hitRule.unit) || 'm³')
         : 'Ton';
-      if (!isDemoShowcaseSample && hitRuleRate > 0) {
+      const hasHitRuleRate = Math.abs(hitRuleRate) > 1e-6;
+      if (!isDemoShowcaseSample && hasHitRuleRate) {
         contractRate = hitRuleRate;
-      } else if (!rateMatch && hitRuleRate > 0) {
+      } else if (!rateMatch && hasHitRuleRate) {
         contractRate = hitRuleRate;
       }
 
       const loadsCount = Math.max(1, loadsTagMatch ? Number(String(loadsTagMatch[1]).replace(/,/g, '')) : (matchedRawRows.length || 1));
       let expectedUnits = qty;
-      if (!isDemoShowcaseSample && hitRuleRate > 0) {
+      if (!isDemoShowcaseSample && hasHitRuleRate) {
         if (/^truck/i.test(hitRuleUnit)) {
           expectedUnits = /^truck/i.test(stmtBilledUnit) ? qty : loadsCount;
         } else if (/^m[³3]$/i.test(hitRuleUnit) && stmtBilledUnit === 'Ton') {
@@ -3672,15 +3699,15 @@
           expectedUnits = loggedM3 > 0 ? loggedM3 : round4(qty / 1.6);
         }
       }
-      const expectedNet = (!isDemoShowcaseSample && hitRuleRate > 0)
+      const expectedNet = (!isDemoShowcaseSample && hasHitRuleRate)
         ? round2(expectedUnits * contractRate)
         : round2(qty * contractRate);
       const vatUsd = isIva ? round2(expectedNet * 0.11) : 0;
       const expectedUsd = round2(expectedNet + vatUsd);
       const varianceUsd = round2(billedUsd - expectedUsd);
       const netBilledUsd = isIva ? (billedUsd / 1.11) : billedUsd;
-      const effBilledRate = (!isDemoShowcaseSample && hitRuleRate > 0)
-        ? ((normUomFn(stmtBilledUnit) === normUomFn(hitRuleUnit) && stmtBilledRate > 0)
+      const effBilledRate = (!isDemoShowcaseSample && hasHitRuleRate)
+        ? ((normUomFn(stmtBilledUnit) === normUomFn(hitRuleUnit) && Math.abs(stmtBilledRate) > 1e-6)
           ? stmtBilledRate
           : (expectedUnits > 0 ? round4(netBilledUsd / expectedUnits) : stmtBilledRate))
         : stmtBilledRate;
@@ -3693,7 +3720,7 @@
       // Deterministic S20 Weighbridge & Cumulative Cash Cap Gatekeeper
       const cumCashPaid = apRow ? round2(Number(apRow.quarry_pd || 0) + Number(apRow.trans_pd || 0) + Number(apRow.exp_pd_usd || 0) + Number(apRow.exp_vat_pd_usd || 0)) : 0;
       const cumCreditedUsd = apRow ? round2(Number(apRow.quarry_cr || 0) + Number(apRow.trans_cr || 0) + (Number(apRow.exp_cr_usd || 0) - Number(apRow.exp_ret_wtc_usd || 0) - Number(apRow.exp_ret_other_usd || 0)) + Number(apRow.exp_vat_cr_usd || 0)) : 0;
-      const documentedZeroVal = hitRuleRate > 0
+      const documentedZeroVal = hasHitRuleRate
         ? round2(zeroLoadRows.reduce((sumZ, rp) => {
           const uQty = /^ton/i.test(hitRuleUnit) ? rawQtyInTons(rp) : (/^truck/i.test(hitRuleUnit) ? 1 : getRawQty(rp));
           return sumZ + (uQty * hitRuleRate);
@@ -3708,7 +3735,7 @@
 
       const exceedsLoggedQty = matchedRawRows.length > 0 && loggedQty > 0 && qty > round2(loggedQty * 1.03);
       const exceedsS20QuotedCap = !isDemoShowcaseSample
-        && ((billedUsd > 0 && projectedExcessUsd >= minS20Usd) || (matchedZeroLoads > 0 && hitRuleRate <= 0 && billedUsd > 0));
+        && ((billedUsd > 0 && projectedExcessUsd >= minS20Usd) || (matchedZeroLoads > 0 && !hasHitRuleRate && billedUsd > 0));
 
       let gateReason = '';
       if (exceedsLoggedQty) gateReason = 'Exceeds Logged Weighbridge';
@@ -3725,11 +3752,11 @@
         && canReviewLeg
         && hitRule
         && hitRule.id
-        && hitRuleRate > 0
+        && Math.abs(hitRuleRate) > 1e-6
         && matchedZeroLoads === 0
         && !exceedsLoggedQty
         && !hasScaleDrift
-        && effBilledRate > 0
+        && Math.abs(effBilledRate) > 1e-6
         && Math.abs(effBilledRate - hitRuleRate) >= 0.005
         && Math.abs(varianceUsd) >= 0.5
       );
