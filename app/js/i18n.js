@@ -16911,7 +16911,23 @@
       "Clear this notice and switch the lighter sync back on.": "امسح هذا التنبيه وأعد تشغيل المزامنة الخفيفة.",
       "Sync health reset": "أُعيد ضبط سلامة المزامنة",
       "Could not reset sync health": "تعذّرت إعادة ضبط سلامة المزامنة",
-      "This is a voucher number, not a person's name. Enter the person's name.": "هذا رقم سند وليس اسم شخص. أدخل اسم الشخص."
+      "This is a voucher number, not a person's name. Enter the person's name.": "هذا رقم سند وليس اسم شخص. أدخل اسم الشخص.",
+      "No WhatsApp #": "بدون واتساب #",
+      "Landline only": "خط أرضي فقط",
+      "No mobile WhatsApp": "لا يوجد رقم واتساب خلوي",
+      "Same account above": "نفس الحساب أعلاه",
+      "WhatsApp mobile number": "رقم واتساب خلوي",
+      "Enter a mobile WhatsApp number (03 / 70 / 71 / 76 / 78 / 79 / 81 or +country)": "أدخل رقم واتساب خلوي (03 / 70 / 71 / 76 / 78 / 79 / 81 أو +رمز الدولة)",
+      "1-click selects entire Single Day, Week, Month, or Year": "نقرة واحدة تحدد اليوم أو الأسبوع أو الشهر أو السنة بالكامل",
+      "Click picks From Date (Start)": "النقر يختار تاريخ البداية (من)",
+      "Click picks To Date (End)": "النقر يختار تاريخ النهاية (إلى)",
+      "Hide this column (restore anytime via Columns menu)": "إخفاء هذا العمود (يمكن استعادته في أي وقت من قائمة الأعمدة)",
+      "Narrow column width": "تضييق عرض العمود",
+      "Reset to All-Time (2024 to 2030)": "إعادة الضبط لكل الأوقات (2024 إلى 2030)",
+      "Widen column width": "توسيع عرض العمود",
+      "Entitled ($)": "المستحق ($)",
+      "Drawn ($)": "المسحوب ($)",
+      "Season Rate ($)": "تعرفة الموسم ($)"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -24022,7 +24038,7 @@
       "Open PDI & Warranty Claims": "Ordres PDI & Réclamations Garantie Ouverts",
       "Open POS Till Closes": "Ouvrir les Clôtures de Caisse POS",
       "Open Partner Payable": "Solde Associés à Payer",
-      "Open Payable": "Solde à Payer",
+      "Open Payable": "Dettes à Payer",
       "Open Payable Ex-VAT": "Solde à Payer HT",
       "Open Payees": "Bénéficiaires Ouverts",
       "Open Period-Close Studio": "Ouvrir l atelier de cloture mensuelle",
@@ -33804,7 +33820,23 @@
       "Clear this notice and switch the lighter sync back on.": "Effacer cet avis et réactiver la synchronisation allégée.",
       "Sync health reset": "État de la synchronisation réinitialisé",
       "Could not reset sync health": "Impossible de réinitialiser l'état de la synchronisation",
-      "This is a voucher number, not a person's name. Enter the person's name.": "Ceci est un numéro de pièce, pas le nom d'une personne. Saisissez le nom de la personne."
+      "This is a voucher number, not a person's name. Enter the person's name.": "Ceci est un numéro de pièce, pas le nom d'une personne. Saisissez le nom de la personne.",
+      "No WhatsApp #": "Sans WhatsApp #",
+      "Landline only": "Ligne fixe uniquement",
+      "No mobile WhatsApp": "Pas de WhatsApp mobile",
+      "Same account above": "Même compte ci-dessus",
+      "WhatsApp mobile number": "Numéro WhatsApp mobile",
+      "Enter a mobile WhatsApp number (03 / 70 / 71 / 76 / 78 / 79 / 81 or +country)": "Saisissez un numéro WhatsApp mobile (03 / 70 / 71 / 76 / 78 / 79 / 81 ou +indicatif)",
+      "1-click selects entire Single Day, Week, Month, or Year": "Un clic sélectionne le jour, la semaine, le mois ou l'année entière",
+      "Click picks From Date (Start)": "Cliquer choisit la date de début (Du)",
+      "Click picks To Date (End)": "Cliquer choisit la date de fin (Au)",
+      "Hide this column (restore anytime via Columns menu)": "Masquer cette colonne (restaurable à tout moment via le menu Colonnes)",
+      "Narrow column width": "Réduire la largeur de colonne",
+      "Reset to All-Time (2024 to 2030)": "Réinitialiser sur toute la période (2024 à 2030)",
+      "Widen column width": "Élargir la colonne",
+      "Entitled ($)": "Dû ($)",
+      "Drawn ($)": "Prélevé ($)",
+      "Season Rate ($)": "Tarif Saison ($)"
     }
   };
 
@@ -34944,6 +34976,37 @@
     if (m) {
       const d = translateMonthTokens(m[1].trim(), lang);
       return lang === 'ar' ? `اضغط لمعاينة كافة حركات المازوت في ${d}` : `Cliquer pour inspecter tous les mouvements gasoil de ${d}`;
+    }
+
+    m = trimmed.match(/^Inspect all cash till entries in\s+(.+)$/i);
+    if (m) {
+      const d = translateMonthTokens(m[1].trim(), lang);
+      return lang === 'ar' ? `معاينة كافة قيود الصندوق النقدي في ${d}` : `Inspecter toutes les écritures de caisse de ${d}`;
+    }
+
+    m = trimmed.match(/^Filter all cash entries for\s+(.+)$/i);
+    if (m) {
+      const party = m[1].trim();
+      return lang === 'ar' ? `تصفية كافة قيود الصندوق لـ ${party}` : `Filtrer toutes les écritures de caisse pour ${party}`;
+    }
+
+    m = trimmed.match(/^Filter entries to\s+(.+)$/i);
+    if (m) {
+      const dt = m[1].trim();
+      return lang === 'ar' ? `تصفية القيود ليوم ${dt}` : `Filtrer les écritures au ${dt}`;
+    }
+
+    m = trimmed.match(/^Preview \/ Print Ticket #(.+)$/i);
+    if (m) {
+      const ref = m[1].trim();
+      return lang === 'ar' ? `معاينة / طباعة الوصل #${ref}` : `Aperçu / Imprimer le bon n°${ref}`;
+    }
+
+    m = trimmed.match(/^Click to inspect ([\d,]+) cash entr(?:y|ies) on\s+(.+)$/i);
+    if (m) {
+      const cnt = m[1].trim();
+      const dt = m[2].trim();
+      return lang === 'ar' ? `اضغط لمعاينة ${cnt} قيداً نقدياً في ${dt}` : `Cliquer pour inspecter ${cnt} écriture(s) de caisse le ${dt}`;
     }
 
     m = trimmed.match(/^Reporting Date differs\s*·\s*Tx Date\s+(\S+)\s*·\s*Reporting Date\s+(\S+)$/i);

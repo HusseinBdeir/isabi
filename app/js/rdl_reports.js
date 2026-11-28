@@ -4478,11 +4478,15 @@
     const fmtMinHrs = (minVal, hrsVal) => {
       const m = Math.round((Number(minVal) || 0) * 10) / 10;
       const h = Number(hrsVal) || 0;
-      if (Math.abs(m) < 0.05 && Math.abs(h) < 0.005) return '-';
+      if (Math.abs(m) < 0.05 && Math.abs(h) < 0.005) return '—';
       const mStr = Math.abs(m - Math.round(m)) < 0.05 ? fmtNum(Math.round(m), 0) : fmtNum(m, 1);
       return `${mStr}m (${fmtNum(h, 2)}h)`;
     };
     const prePaydayMonth = String(p.to || p.from || '').slice(0, 7);
+    const fmtAttSplitDate = iso => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '').trim());
+      return m ? `${m[3]}-${m[2]}-${m[1]}` : (String(iso || '').trim() || '—');
+    };
 
     const totPaid = rows.reduce((s, r) => s + Number(r.paid_usd || 0), 0);
     const viewRows = rows.slice(0, 160);
@@ -4617,7 +4621,7 @@
           <div style="font-size:11px;color:#334155;line-height:1.45">
             ${wins.map((w, idx) => `
               <div style="${idx > 0 ? 'margin-top:3px;' : ''}">
-                <strong>${wins.length > 1 ? `Window ${idx + 1} (${esc(w.fromDate)} to ${esc(w.toDate)})` : 'Active Policy'}:</strong>
+                <strong>${wins.length > 1 ? `Window ${idx + 1} (${esc(fmtAttSplitDate(w.fromDate))} to ${esc(fmtAttSplitDate(w.toDate))})` : 'Active Policy'}:</strong>
                 ${esc(policySummaryText(w.policy))}
               </div>
             `).join('')}
@@ -4664,39 +4668,39 @@
                 : esc(policySummaryText(firstPol));
               const otMoneyCell = !canPayUsd
                 ? '<span class="muted">Restricted</span>'
-                : (Math.abs(bk.otPayUsd || 0) > 0.005 ? `+${fmtUsd(bk.otPayUsd, 2)}` : '-');
+                : (Math.abs(bk.otPayUsd || 0) > 0.005 ? `+${fmtUsd(bk.otPayUsd, 2)}` : '—');
               const lateTxt = bk.lateBilledMin > 0 || bk.lateRawMin > 0
                 ? `${fmtMinHrs(bk.lateBilledMin, bk.lateHours)}${bk.lateRawMin !== bk.lateBilledMin ? ` (raw ${fmtNum(bk.lateRawMin, 0)}m)` : ''}`
-                : '-';
+                : '—';
               const lateMoneyCell = !canPayUsd
                 ? '<span class="muted">Restricted</span>'
-                : (Math.abs(bk.lateDedUsd || 0) > 0.005 ? `-${fmtUsd(bk.lateDedUsd, 2)}` : '-');
+                : (Math.abs(bk.lateDedUsd || 0) > 0.005 ? `-${fmtUsd(bk.lateDedUsd, 2)}` : '—');
               const absCell = bk.absDays > 0 || Math.abs(bk.absDedUsd || 0) > 0.005
                 ? `${fmtNum(bk.absDays || 0, 1)}d${canPayUsd ? ` (-${fmtUsd(bk.absDedUsd || 0, 2)})` : ''}`
-                : '-';
+                : '—';
               const extCell = !canPayUsd
                 ? '<span class="muted">Restricted</span>'
-                : (Math.abs(bk.extUsd || 0) > 0.005 ? fmtUsdSigned(bk.extUsd, 2) : '-');
+                : (Math.abs(bk.extUsd || 0) > 0.005 ? fmtUsdSigned(bk.extUsd, 2) : '—');
               const netCell = !canPayUsd
                 ? '<span class="muted">Restricted</span>'
                 : fmtUsdSigned(bk.netAttUsd || 0, 2);
               const subRowsHtml = (bk.hasPolicySplit && wins.length > 1) ? wins.map((w, wi) => `
                 <tr class="rdl-subtotal-row rdl-att-split-subrow" style="background:#fffdf7;font-size:11px;color:#475569">
-                  <td style="padding-inline-start:18px">Split ${wi + 1}: ${esc(w.fromDate)} to ${esc(w.toDate)}</td>
+                  <td style="padding-inline-start:18px">Split ${wi + 1}: ${esc(fmtAttSplitDate(w.fromDate))} to ${esc(fmtAttSplitDate(w.toDate))}</td>
                   ${ctxSingleCo ? '' : `<td>${esc(bk.company || 'WTC')}</td>`}
                   <td>${esc(policySummaryText(w.policy))}</td>
                   <td class="num">${esc(fmtMinHrs(w.otMin, w.otHours))}</td>
-                  <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (Math.abs(w.otPayUsd || 0) > 0.005 ? `+${fmtUsd(w.otPayUsd, 2)}` : '-')}</td>
-                  <td class="num">${w.lateBilledMin > 0 || w.lateRawMin > 0 ? esc(`${fmtMinHrs(w.lateBilledMin, w.lateHours)}${w.lateRawMin !== w.lateBilledMin ? ` (raw ${fmtNum(w.lateRawMin, 0)}m)` : ''}`) : '-'}</td>
-                  <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (Math.abs(w.lateDedUsd || 0) > 0.005 ? `-${fmtUsd(w.lateDedUsd, 2)}` : '-')}</td>
-                  <td class="num">${w.absDays > 0 || Math.abs(w.absDedUsd || 0) > 0.005 ? `${fmtNum(w.absDays || 0, 1)}d${canPayUsd ? ` (-${fmtUsd(w.absDedUsd || 0, 2)})` : ''}` : '-'}</td>
-                  <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (Math.abs(w.extUsd || 0) > 0.005 ? fmtUsdSigned(w.extUsd, 2) : '-')}</td>
+                  <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (Math.abs(w.otPayUsd || 0) > 0.005 ? `+${fmtUsd(w.otPayUsd, 2)}` : '—')}</td>
+                  <td class="num">${w.lateBilledMin > 0 || w.lateRawMin > 0 ? esc(`${fmtMinHrs(w.lateBilledMin, w.lateHours)}${w.lateRawMin !== w.lateBilledMin ? ` (raw ${fmtNum(w.lateRawMin, 0)}m)` : ''}`) : '—'}</td>
+                  <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (Math.abs(w.lateDedUsd || 0) > 0.005 ? `-${fmtUsd(w.lateDedUsd, 2)}` : '—')}</td>
+                  <td class="num">${w.absDays > 0 || Math.abs(w.absDedUsd || 0) > 0.005 ? `${fmtNum(w.absDays || 0, 1)}d${canPayUsd ? ` (-${fmtUsd(w.absDedUsd || 0, 2)})` : ''}` : '—'}</td>
+                  <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (Math.abs(w.extUsd || 0) > 0.005 ? fmtUsdSigned(w.extUsd, 2) : '—')}</td>
                   <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : fmtUsdSigned(w.netAttUsd || 0, 2)}</td>
                 </tr>
               `).join('') : '';
               return `
                 <tr>
-                  <td class="bold">${staffCellHtml(bk.staff, bk.company)}${missBadge} <button type="button" class="no-print" data-rdl-prepayday-staff="${esc(bk.staff)}" data-rdl-prepayday-co="${esc(bk.company || '')}" data-rdl-prepayday-ym="${esc(prePaydayMonth)}" title="Open Pre-Payday Attendance Card" style="margin-inline-start:6px;padding:1px 6px;font-size:10px;border:1px solid #d4b886;border-radius:5px;background:#fffaf0;color:#8a5a14;cursor:pointer">Card</button></td>
+                  <td class="bold">${staffCellHtml(bk.staff, bk.company)}${missBadge} <button type="button" class="no-print" data-rdl-prepayday-staff="${esc(bk.staff)}" data-rdl-prepayday-co="${esc(bk.company || '')}" data-rdl-prepayday-ym="${esc(prePaydayMonth)}" data-ui-tip="Open Pre-Payday Attendance Card" style="margin-inline-start:6px;padding:1px 6px;font-size:10px;border:1px solid #d4b886;border-radius:5px;background:#fffaf0;color:#8a5a14;cursor:pointer">Card</button></td>
                   ${ctxSingleCo ? '' : `<td>${esc(bk.company || 'WTC')}</td>`}
                   <td style="font-size:11px">${polCol}</td>
                   <td class="num">${esc(fmtMinHrs(bk.otMin, bk.otHours))}</td>
@@ -4718,7 +4722,7 @@
               <td class="num">${esc(fmtMinHrs(attTotals.lateBilledMin, attTotals.lateHours))}</td>
               <td class="num">${!canPayUsd ? 'Restricted' : `-${fmtUsd(attTotals.lateDed, 2)}`}</td>
               <td class="num">${fmtNum(attTotals.absDays, 1)}d${canPayUsd ? ` (-${fmtUsd(attTotals.absDed, 2)})` : ''}</td>
-              <td class="num">${!canPayUsd ? 'Restricted' : (Math.abs(attTotals.extUsd || 0) > 0.005 ? fmtUsdSigned(attTotals.extUsd, 2) : '-')}</td>
+              <td class="num">${!canPayUsd ? 'Restricted' : (Math.abs(attTotals.extUsd || 0) > 0.005 ? fmtUsdSigned(attTotals.extUsd, 2) : '—')}</td>
               <td class="num">${!canPayUsd ? 'Restricted' : fmtUsdSigned(attTotals.netAttUsd, 2)}</td>
             </tr>
           </tfoot>
@@ -4756,9 +4760,9 @@
                 <td class="bold">${staffCellHtml(sr.staff, sr.company)}${stAudHtml}</td>
                 ${ctxSingleCo ? '' : `<td>${esc(sr.company || 'WTC')}</td>`}
                 <td class="num">${maskUsd(sr.base || 0, false)}</td>
-                <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (sr.reimb ? fmtUsd(sr.reimb, 2) : '-')}</td>
-                <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (Math.abs(otSite) > 0.005 ? fmtUsdSigned(otSite, 2) : '-')}</td>
-                <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (dedTot > 0.005 ? fmtUsd(dedTot, 2) : '-')}</td>
+                <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (sr.reimb ? fmtUsd(sr.reimb, 2) : '—')}</td>
+                <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (Math.abs(otSite) > 0.005 ? fmtUsdSigned(otSite, 2) : '—')}</td>
+                <td class="num">${!canPayUsd ? '<span class="muted">Restricted</span>' : (dedTot > 0.005 ? fmtUsd(dedTot, 2) : '—')}</td>
                 <td class="num bold">${maskUsd(sr.earnings || 0, false)}</td>
                 <td class="num">${maskUsd(sr.paid || 0, false)}</td>
                 <td class="num bold">${maskUsd(sr.balance || 0, true)}</td>
@@ -4802,7 +4806,7 @@
         <tbody>
           ${auditDetailRows.map(item => {
             const r = item.row;
-            const clockStr = [r.in_time ? `IN ${r.in_time}` : '', r.out_time ? `OUT ${r.out_time}` : ''].filter(Boolean).join(' · ') || '-';
+            const clockStr = [r.in_time ? `IN ${r.in_time}` : '', r.out_time ? `OUT ${r.out_time}` : ''].filter(Boolean).join(' · ') || '—';
             const otMin = r.approved_ot_min != null ? Math.round(Number(r.approved_ot_min)) : Math.round(Number(r.overtime_hours || 0) * 60);
             const lateMin = r.billable_late_min != null ? Math.round(Number(r.billable_late_min)) : Math.round(Number(r.late_hours || 0) * 60);
             const billStr = [
@@ -4816,13 +4820,13 @@
                 : 0));
             return `
               <tr>
-                <td class="mono">${esc(item.dStr)}</td>
+                <td class="mono">${esc(fmtAttSplitDate(item.dStr))}</td>
                 <td class="bold">${staffCellHtml(r.staff, item.coLbl)}</td>
                 <td>${esc(item.coLbl)}</td>
                 <td class="mono">${esc(clockStr)}</td>
                 <td>${item.pills.map(pl => `<span class="att-rule-audit-pill ${esc(pl.tone)}" data-rule-audit-kind="${esc(pl.kind)}">${esc(pl.text)}</span>`).join(' ')}</td>
                 <td class="num mono">${esc(billStr)}</td>
-                ${canPayUsd ? `<td class="num">${Math.abs(impUsd) > 0.005 ? fmtUsdSigned(impUsd, 2) : '-'}</td>` : ''}
+                ${canPayUsd ? `<td class="num">${Math.abs(impUsd) > 0.005 ? fmtUsdSigned(impUsd, 2) : '—'}</td>` : ''}
               </tr>`;
           }).join('')}
         </tbody>
@@ -4846,9 +4850,9 @@
         <tbody>
           ${viewRows.map(r => `
             <tr>
-              <td class="mono">${esc(rowDate(r, ctx.basis))}</td>
+              <td class="mono">${esc(fmtAttSplitDate(rowDate(r, ctx.basis)))}</td>
               <td class="bold">${staffCellHtml(r.staff, r.company)}</td>
-              <td>${esc(r.role || '-')}</td>
+              <td>${esc((r.role && r.role !== '-') ? r.role : '—')}</td>
               <td>${esc(r.type || 'Cash')}</td>
               <td class="num bold">${maskUsd(r.paid_usd, false)}</td>
             </tr>
@@ -13275,6 +13279,22 @@
     function wireInteractiveSheetEnhancements(meta) {
       const sheet = root.querySelector('#printableSheet');
       if (!sheet) return;
+      sheet.querySelectorAll('table.rdl-table tbody td, table.rdl-table tfoot td').forEach(td => {
+        if (td.querySelector('input, select, textarea, button, u, .badge, .rel-link, [data-masked-payroll], .cell-empty, .cell-zero')) return;
+        const txt = (td.textContent || '').trim();
+        if (txt === '-' || txt === '—') {
+          if (txt === '-' && td.childElementCount === 0) td.textContent = '—';
+          td.classList.add('cell-empty');
+        } else if ((td.classList.contains('r') || td.classList.contains('num')) && /^[+-]?(?:\$0(?:\.00)?|0(?:\.00)?\s*(?:LL|LBP|USD)?)$/i.test(txt)) {
+          td.classList.add('cell-zero');
+        }
+      });
+      sheet.querySelectorAll('[title]').forEach(el => {
+        if (el.tagName === 'IFRAME' || (el.closest && el.closest('svg'))) return;
+        const tVal = el.getAttribute('title');
+        if (tVal && !el.hasAttribute('data-ui-tip')) el.setAttribute('data-ui-tip', tVal);
+        el.removeAttribute('title');
+      });
 
       // 1. Multi-section switcher bar + collapsible section headings (for RDL-01, RDL-02, RDL-18, etc.)
       const secTitles = [...sheet.querySelectorAll('.rdl-sec-title')];
