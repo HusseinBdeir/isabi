@@ -4544,6 +4544,7 @@ export async function handleRecordsPost(request, env, session, body) {
       recordToWrite.entered_at = new Date().toISOString();
     }
     sanitizeIncomingTwinKeys(recordToWrite, null, session, perms);
+    sanitizeIncomingKeptKeys(recordToWrite, null, session);
     if (Boolean(recordToWrite.voided) && !deferred400) {
       const vrCfg = await loadVoidReasonRuleCfgEdge(env.DB);
       const vrErr = checkMandatoryVoidReasonEdge(canonTable, recordToWrite, session, vrCfg, null);
@@ -4664,6 +4665,7 @@ export async function handleRecordsPost(request, env, session, body) {
       }
     }
     sanitizeIncomingTwinKeys(recordToWrite, exHydrated, session, perms);
+    sanitizeIncomingKeptKeys(recordToWrite, exHydrated, session);
     if (!wasVoid && nowVoid && !deferred400) {
       const vrCfg = await loadVoidReasonRuleCfgEdge(env.DB);
       const vrErr = checkMandatoryVoidReasonEdge(canonTable, recordToWrite, session, vrCfg, exHydrated);
@@ -11408,7 +11410,8 @@ async function enforceSyncVoidActors(db, incomingDoc, prevDoc, session, syncOpts
 
   if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
-    for (const [k, list] of Object.entries(incomingDoc.customRecords)) {
+    const sameSaveParents = new Map();   // as in enforceSyncVoidReasonAndTwinGuards
+    for (const [k, list] of keptOrderedEntries(incomingDoc.customRecords)) {
       if (!Array.isArray(list) || !list.length) continue;
       const canonTable = CR_KEY_TO_TABLE[k] || k;
       const patchedSet = patchedCrIds ? (patchedCrIds.get(canonTable) || null) : null;
@@ -11466,13 +11469,28 @@ async function enforceSyncVoidActors(db, incomingDoc, prevDoc, session, syncOpts
           }
           continue;
         }
+        // The pair marks stay as the void-reason pass left them (the stored document's): a row copied over the incoming
+        // one below may come from D1, which other routes write.
+        const keptMarks = {};
+        for (const mk of KEPT_PAIR_KEYS_EDGE) if (mk in ir) keptMarks[mk] = ir[mk];
         const preserved = preserveNewerDbRowOverStaleSync(ir, d1r, pr);
         if (!preserved) {
           const base = pickSyncBase(d1r, pr);
           if (!preserveNewerSyncBaseOverStaleNonVoid(ir, base, canonTable)) {
             const newVoid = Boolean(ir.voided) && !(base && base.voided);
             enforceServerVoidActorFields(ir, base, session, nowIso, { allowDoorTablet: canonTable === 'attendance' });
-            if (newVoid) applyKeptCopyVoidStamp(ir, keptCopyEntryForEdge(k, rid, d1r, pr, prevCr), nowIso, k, d1r);
+            const keptEntry = newVoid ? keptCopyEntryForEdge(k, rid, d1r, pr, prevCr, sameSaveParents) : '';
+            if (keptEntry) {
+              applyKeptCopyVoidStamp(ir, keptEntry, nowIso, k, d1r);
+              if (k === 'expenses') sameSaveParents.set(rid, keptEntry);
+              keptMarks.kept_for = keptEntry;
+            }
+          }
+        }
+        if (!session.build_ticket) {
+          for (const mk of KEPT_PAIR_KEYS_EDGE) {
+            if (mk in keptMarks) ir[mk] = keptMarks[mk];
+            else delete ir[mk];
           }
         }
         if (canonTable === 'attendance') {
@@ -11636,7 +11654,12 @@ export function keptPairFactsDiffer(crKey, entry, serverRow) {
 }
 // The id of the stored entry whose kept Excel copy `rid` is, or '' (see above). `serverRow` = the server's D1 row of
 // `rid`; `storedRow` = the stored document's row of `rid` (null when the document no longer holds it).
-export function keptCopyEntryForEdge(crKey, rid, serverRow, storedRow, prevCr) {
+// customRecords in save order, with expense_items last: an Excel line's parent copy can be put back in the same save.
+function keptOrderedEntries(cr) {
+  const all = Object.entries(cr || {});
+  return all.filter(([k]) => k !== 'expense_items').concat(all.filter(([k]) => k === 'expense_items'));
+}
+export function keptCopyEntryForEdge(crKey, rid, serverRow, storedRow, prevCr, sameSaveParents = null) {
   const k = String(crKey || '');
   const id = String(rid || '').trim();
   if (!id || storedRow || !serverRow || typeof serverRow !== 'object' || serverRow.voided) return '';
@@ -11659,8 +11682,10 @@ export function keptCopyEntryForEdge(crKey, rid, serverRow, storedRow, prevCr) {
     // very entry (the parent copy is itself either the top-up's or one this rule took, both checked on amounts).
     const exp = Array.isArray(prevCr && prevCr.expenses) ? prevCr.expenses : [];
     const parentCopy = exp.find(r => r && typeof r === 'object' && String(r.id || '').trim() === markId);
-    if (!parentCopy || !parentCopy.voided || parentCopy.voided_by !== KEPT_APP_VOID_BY_EDGE
-      || String(parentCopy.kept_for || '').trim() !== String(hit.id).trim()) return '';
+    const heldParent = Boolean(parentCopy && parentCopy.voided && parentCopy.voided_by === KEPT_APP_VOID_BY_EDGE
+      && String(parentCopy.kept_for || '').trim() === String(hit.id).trim());
+    const parentThisSave = Boolean(sameSaveParents instanceof Map && sameSaveParents.get(markId) === String(hit.id).trim());
+    if (!heldParent && !parentThisSave) return '';
   }
   return String(hit.id).trim();
 }
@@ -11723,7 +11748,8 @@ async function enforceSyncVoidReasonAndTwinGuards(db, incomingDoc, prevDoc, sess
 
   if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
-    for (const [k, list] of Object.entries(incomingDoc.customRecords)) {
+    const sameSaveParents = new Map();   // Excel expense copies this save puts back -> their entry (for their lines)
+    for (const [k, list] of keptOrderedEntries(incomingDoc.customRecords)) {
       if (!Array.isArray(list) || !list.length) continue;
       const canonTable = CR_KEY_TO_TABLE[k] || k;
       const pList = Array.isArray(prevCr[k]) ? prevCr[k] : [];
@@ -11757,9 +11783,13 @@ async function enforceSyncVoidReasonAndTwinGuards(db, incomingDoc, prevDoc, sess
         const d1r = d1Map.get(rid) || null;
         const existing = (d1r && (d1r.voided || !pr)) ? d1r : (pr || d1r || null);
         if (!trustedTwin) sanitizeIncomingTwinKeys(ir, existing, session, perms);
-        sanitizeIncomingKeptKeys(ir, pr || d1r, session);
+        sanitizeIncomingKeptKeys(ir, pr, session);   // the stored document only: D1 rows are written by other routes too
         if (Boolean(ir.voided) && !(existing && existing.voided)) {
-          if (keptCopyEntryForEdge(k, rid, d1r, pr, prevCr)) continue;
+          const keptEntry = keptCopyEntryForEdge(k, rid, d1r, pr, prevCr, sameSaveParents);
+          if (keptEntry) {
+            if (k === 'expenses') sameSaveParents.set(rid, keptEntry);
+            continue;
+          }
           const cfg = await getRuleCfg();
           const checkObj = existing ? Object.assign({}, existing, ir) : ir;
           const vrErr = checkMandatoryVoidReasonEdge(k, checkObj, session, cfg, existing);

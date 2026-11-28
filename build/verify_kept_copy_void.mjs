@@ -147,6 +147,9 @@ for (const [t, r] of [['customer_receipts', WB], ['customer_receipts', WB_DIFF],
 }
 d1Row('expense_items', { id: WB_EXP_LINE.id, name: WB_EXP_LINE.name, expense_id: WB_EXP_LINE.expense_id, date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz Supplier', item_name: 'Zz Part', qty: 1, unit_cost: 700, line_total: 700, voided: 0 });
 
+const EXP2 = { id: 'ex-zzkeep10-kkkkkk', date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz Supplier Two', method: 'Cash', amount: 650, source: 'app', kept_over_workbook: 'ex_zzwb000010' };
+d1Row('expenses', { id: 'ex_zzwb000010', name: 'zz wb expense two', date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz Supplier Two', method: 'Cash', amount: 650, voided: 0 });
+d1Row('expense_items', { id: 'ex_zzwb000010-i1', name: 'zz line two', expense_id: 'ex_zzwb000010', date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz Supplier Two', item_name: 'Zz', qty: 1, unit_cost: 650, line_total: 650, voided: 0 });
 d1Row('expenses', { id: 'ex_zzwb000008', name: 'zz wb expense', date: DAY, rep_date: DAY, company: 'WTC', supplier: 'Zz Supplier', category: 'Repairs and Maintenance', method: 'Cash', amount: 700, voided: 0 });
 const VICTIM = { id: 'rc_victim0001', name: 'RCPT zz victim', date: DAY, company: 'WTC', customer: 'Zz Victim', method: 'Payment', amount: 9000 };
 d1Row('customer_receipts', { id: VICTIM.id, name: VICTIM.name, date: DAY, rep_date: DAY, company: 'WTC', customer: VICTIM.customer, method: 'Payment', amount: 9000, voided: 0 });
@@ -156,7 +159,7 @@ console.log('\n[the stored entries, as a top-up writes them]');
 {
   // A top-up writes the store directly (build ticket or Wrangler): the marks come from there only.
   const seedDoc = { minShellVer: effectiveMinSyncShellVer(), updatedAt: '2026-11-28T15:00:00.000Z',
-    customRecords: { receipts: [ENTRY, ENTRY_DIFF, ENTRY_DATE, TWIN_A, TWIN_B, ENTRY_NO_D1, ENTRY_HELD, PLAIN], expenses: [EXP] } };
+    customRecords: { receipts: [ENTRY, ENTRY_DIFF, ENTRY_DATE, TWIN_A, TWIN_B, ENTRY_NO_D1, ENTRY_HELD, PLAIN], expenses: [EXP, EXP2] } };
   d1.db.prepare("INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) VALUES ('mfg_web_store', ?, ?, 'system-reconcile', 1)")
     .run(JSON.stringify(seedDoc), seedDoc.updatedAt);
   const back = await storedRow('receipts', ENTRY.id);
@@ -181,6 +184,37 @@ console.log('\n[only a top-up writes the pair marks]');
     cr.expense_items = (cr.expense_items || []).concat([{ id: 'ex_victim0002-i1', name: 'zz victim line', expense_id: 'ex_victim0002', date: DAY, company: 'WTC', line_total: 5000, voided: true }]);
   });
   ok('a $1 expense marked over a $5,000 Excel line cannot void the line without a reason -> 400', r.status === 400 && refusedIds(r).includes('expense_items:ex_victim0002-i1'), r);
+
+  // Path A (round 2): the mark written into D1 through POST /api/records, then a sync that makes the guard read D1.
+  r = await api('records', { method: 'POST', headers: as(SUP), body: { table: 'receipts', record: { id: 're-forge-0003', date: DAY, company: 'WTC', customer: 'Zz F3', method: 'Payment', amount: 9000, kept_over_workbook: VICTIM.id, kept_for: 'x' } } });
+  const pa = d1.one('SELECT payload_json FROM customer_receipts WHERE id = ?', 're-forge-0003');
+  ok('POST /api/records does not store kept_over_workbook / kept_for for a seat', r.status === 200 && pa && !/kept_over_workbook|kept_for/.test(String(pa.payload_json || '')), { r: r.status, pa });
+  d1.db.prepare("UPDATE customer_receipts SET payload_json = json_set(COALESCE(NULLIF(payload_json,''),'{}'), '$.kept_over_workbook', ?) WHERE id = 're-forge-0003'").run(VICTIM.id);
+  r = await save(SUP, cr => { cr.receipts.push({ id: 're-forge-0003', date: DAY, company: 'WTC', customer: 'Zz F3', method: 'Payment', amount: 9000, twin_of: 'zz' }); });
+  const fa = await storedRow('receipts', 're-forge-0003');
+  ok('a mark in the D1 row (written by any route) never reaches the stored entry', r.status === 200 && fa && !fa.kept_over_workbook, fa);
+  r = await save(SUP, cr => { cr.receipts.push(Object.assign({}, VICTIM, { voided: true })); });
+  ok('... and the reason-less void of the $9,000 row it names -> 400', r.status === 400 && refusedIds(r).includes(`receipts:${VICTIM.id}`), r);
+
+  // Path B (round 2): a newer D1 row (with the mark) copied over the incoming entry after the clean-up.
+  d1.db.prepare("UPDATE customer_receipts SET payload_json = json_set(COALESCE(NULLIF(payload_json,''),'{}'), '$.kept_over_workbook', ?, '$.modified_at', '2099-01-01T00:00:00.000Z'), modified_at = '2099-01-01T00:00:00.000Z' WHERE id = 're-forge-0003'").run(VICTIM.id);
+  r = await save(SUP, cr => { const x = cr.receipts.find(y => y.id === 're-forge-0003'); x.client_updated_at = new Date().toISOString(); });
+  const fb = await storedRow('receipts', 're-forge-0003');
+  ok('a newer D1 row copied over the incoming entry does not carry the mark into the store', r.status === 200 && fb && !fb.kept_over_workbook, fb);
+  r = await save(SUP, cr => { cr.receipts.push(Object.assign({}, VICTIM, { voided: true })); });
+  ok('... and the reason-less void of the $9,000 row -> 400', r.status === 400 && refusedIds(r).includes(`receipts:${VICTIM.id}`), r);
+}
+
+console.log('\n[an expense copy and its Excel line in the same save]');
+{
+  const r = await save(SUP, cr => {
+    cr.expenses.push(copyOf({ id: 'ex_zzwb000010', date: DAY, company: 'WTC', supplier: 'Zz Supplier Two', amount: 650 }, 'x'));
+    cr.expense_items = (cr.expense_items || []).concat([copyOf({ id: 'ex_zzwb000010-i1', expense_id: 'ex_zzwb000010', date: DAY, company: 'WTC', line_total: 650 }, 'x')]);
+  });
+  const p = await storedRow('expenses', 'ex_zzwb000010');
+  const l = await storedRow('expense_items', 'ex_zzwb000010-i1');
+  ok('both taken in one save -> 200', r.status === 200, r);
+  ok('both stored as the top-up writes them', p && p.voided && p.kept_for === EXP2.id && l && l.voided && l.kept_for === EXP2.id && l.voided_with_parent === 'ex_zzwb000010', { p, l });
 }
 
 console.log('\n[pure rules]');
