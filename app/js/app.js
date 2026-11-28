@@ -574,6 +574,20 @@
     return Boolean(s && VOUCHER_REF_AS_PERSON_RE.test(s));
   }
   if (typeof window !== 'undefined') window.__mfgIsVoucherRefNotStaff = isVoucherRefNotPersonName;
+  // A voucher reference is never a person's name (owner 2026-11-28): entry forms refuse one typed or pasted into a
+  // person field, the top-ups stop on one (build/person_name_guard.py, same fields). `name` is the person only on the
+  // registers below; on a salary row it is the voucher number itself.
+  const VOUCHER_REF_PERSON_KEYS = ['staff', 'employee', 'approved_by', 'cashier', 'producer', 'driver', 'staff_name', 'employee_name'];
+  const VOUCHER_REF_PERSON_NAME_TABLES = new Set(['staff_members', 'drivers']);
+  const VOUCHER_REF_AS_PERSON_MSG = "This is a voucher number, not a person's name. Enter the person's name.";
+  function voucherRefPersonFieldHit(tbl, row) {
+    if (!row || typeof row !== 'object' || row.voided) return null;
+    const keys = VOUCHER_REF_PERSON_NAME_TABLES.has(tbl) ? VOUCHER_REF_PERSON_KEYS.concat(['name', 'full_name']) : VOUCHER_REF_PERSON_KEYS;
+    for (const k of keys) {
+      if (typeof row[k] === 'string' && isVoucherRefNotPersonName(row[k])) return { key: k, value: row[k].trim() };
+    }
+    return null;
+  }
   function ensureCanonicalMultiIndustrySeat(u) {
     if (!u || typeof u !== 'object') return u;
     const uid = String(u.id || '').trim().toLowerCase();
@@ -690,6 +704,7 @@
     cashflowBehind: null,
     sourceBehind: null,
     changedEntries: null,
+    rowStoreHealth: null,
     devicesHolding: null,
     devicesMinSyncShellVer: '',
     behindDayPrev: null,
@@ -10858,9 +10873,9 @@
     );
     if (isTruckRate) {
       const capM3 = Number(r.truck_capacity_m3 || r.truck_size || 27) || 27;
-      return (rawP / capM3) > 250;
+      return Math.abs(rawP / capM3) > 250;
     }
-    return rawP > 250;
+    return Math.abs(rawP) > 250;
   }
 
   let _quarryRouteTransCacheKey = '';
@@ -10890,31 +10905,32 @@
       const isIndiff = isTransIndiffRule(tr);
       const rawP = isIndiff ? ruleTransIndiffPrice(tr) : (tr.trans_unit_price ?? tr.trans_price ?? tr.unit_price ?? tr.price ?? null);
       const numP = Number(rawP);
-      if (!(numP > 0)) continue;
-      const uNorm = norm(tr.unit || '');
+      if (!Number.isFinite(numP) || Math.abs(numP) <= 1e-6) continue;
+      const rawUnit = tr.rate_per || tr.unit || '';
+      const uNorm = norm(rawUnit);
       let perM3 = null;
       let normNote = '';
       if (isIndiff || /\b(truck|trip|load)\b/i.test(uNorm)) {
         const capM3 = Number(tr.truck_capacity_m3 || tr.truck_size || 27) || 27;
         perM3 = numP / capM3;
-        normNote = `$${round2(numP)}/truck / ${capM3}m3`;
+        normNote = `${fmtUSD(numP, 2)}/truck / ${capM3}m3`;
       } else if (/m3|m³/.test(uNorm) || !uNorm) {
         perM3 = numP;
-        normNote = `$${round2(numP)}/m3`;
+        normNote = `${fmtUSD(numP, 2)}/m3`;
       } else if (/ton/.test(uNorm)) {
         const pObj = prodMap.get(norm(tr.product || '')) || null;
         const tf = (typeof effectiveTonFactor === 'function' ? effectiveTonFactor(pObj || { name: tr.product || '' }, tr) : 0) || 1.6;
         perM3 = numP * tf;
-        normNote = `$${round2(numP)}/ton x ${tf} t/m3`;
+        normNote = `${fmtUSD(numP, 2)}/ton x ${tf} t/m3`;
       }
-      if (!(perM3 > 0)) continue;
+      if (!Number.isFinite(perM3) || Math.abs(perM3) <= 1e-6) continue;
       const key = `${norm(tr.company || '')}||${norm(tr.site || '')}`;
       if (!key || key.endsWith('||')) continue;
       if (!byCoSite.has(key)) byCoSite.set(key, []);
       byCoSite.get(key).push({
         perM3,
         rawPrice: numP,
-        unit: isIndiff ? 'Truck' : (tr.unit || 'm³'),
+        unit: isIndiff ? 'Truck' : (rawUnit || 'm³'),
         supplier: String(tr.supplier || '').trim(),
         startDate: sd || '0000-00-00',
         endDate: ed,
@@ -10933,24 +10949,24 @@
     const isMatIndiff = isMatIndiffRule(r);
     const rawMat = isMatIndiff ? ruleIndiffPrice(r) : (r.unit_price ?? r.price ?? null);
     const numMat = Number(rawMat);
-    if (!(numMat > 0)) return null;
+    if (!Number.isFinite(numMat) || Math.abs(numMat) <= 1e-6) return null;
     const uNorm = norm(r.unit || '');
     let matPerM3 = null;
     let matNote = '';
     if (isMatIndiff || /\b(truck|trip|load)\b/i.test(uNorm)) {
       const capM3 = Number(r.truck_capacity_m3 || r.truck_size || 27) || 27;
       matPerM3 = numMat / capM3;
-      matNote = `$${round2(numMat)}/truck / ${capM3}m3 = $${round2(matPerM3)}/m3`;
+      matNote = `${fmtUSD(numMat, 2)}/truck / ${capM3}m3 = ${fmtUSD(matPerM3, 2)}/m3`;
     } else if (/m3|m³/.test(uNorm)) {
       matPerM3 = numMat;
-      matNote = `$${round2(numMat)}/m3`;
+      matNote = `${fmtUSD(numMat, 2)}/m3`;
     } else if (/ton/.test(uNorm)) {
       const pObj = typeof productByName === 'function' ? productByName(r.product) : null;
       const tfRaw = typeof effectiveTonFactor === 'function' ? effectiveTonFactor(pObj || { name: r.product || '' }, r) : 0;
       const tf = tfRaw > 0 ? tfRaw : 1.6;
       const estTag = tfRaw > 0 ? '' : ' (est.)';
       matPerM3 = numMat * tf;
-      matNote = `$${round2(numMat)}/ton x ${tf}${estTag} t/m3 = $${round2(matPerM3)}/m3`;
+      matNote = `${fmtUSD(numMat, 2)}/ton x ${tf}${estTag} t/m3 = ${fmtUSD(matPerM3, 2)}/m3`;
     } else {
       return null;
     }
@@ -10975,7 +10991,7 @@
     }
     const isTrIndiff = isTransIndiffRule(r);
     const directTrans = isTrIndiff ? ruleTransIndiffPrice(r) : (r.trans_unit_price ?? r.trans_price ?? 0);
-    if (Number(directTrans) > 0) {
+    if (Number.isFinite(Number(directTrans)) && Math.abs(Number(directTrans)) > 1e-6) {
       let trM3 = Number(directTrans);
       if (isTrIndiff || /\b(truck|trip|load)\b/i.test(norm(r.rate_per || r.unit || ''))) {
         const capM3 = Number(r.truck_capacity_m3 || r.truck_size || 27) || 27;
@@ -10989,7 +11005,7 @@
         transPerM3: trM3,
         mode: 'computed',
         haulerCount: 1,
-        note: `Mat ${matNote} + Route Trans $${trM3.toFixed(2)}/m3 = $${tot.toFixed(2)}/m3`
+        note: `Mat ${matNote} + Route Trans ${fmtUSD(trM3, 2)}/m3 = ${fmtUSD(tot, 2)}/m3`
       };
     }
     const idx = transIndex || buildQuarryRouteTransM3Index();
@@ -11029,7 +11045,7 @@
       transPerM3: avgTransM3,
       mode: 'computed',
       haulerCount: uniqueRates.length,
-      note: `Mat ${matNote} + Site Transport $${avgTransM3.toFixed(2)}/m3 (${haulerNote}) = $${tot.toFixed(2)}/m3`
+      note: `Mat ${matNote} + Site Transport ${fmtUSD(avgTransM3, 2)}/m3 (${haulerNote}) = ${fmtUSD(tot, 2)}/m3`
     };
   }
 
@@ -11108,7 +11124,7 @@
         isBest: false,
         deltaVsBest: 0
       };
-      if (card.landedPerM3 != null && card.landedPerM3 > 0) {
+      if (card.landedPerM3 != null && Number.isFinite(card.landedPerM3)) {
         grp.completeCards.push(card);
         totalComplete++;
       } else {
@@ -14102,12 +14118,14 @@
       STATE.cashflowBehind = null;
       STATE.sourceBehind = null;
       STATE.changedEntries = null;
+      STATE.rowStoreHealth = null;
       return false;
     }
-    const [cfRes, srcRes, ceRes] = await Promise.all([
+    const [cfRes, srcRes, ceRes, shRes] = await Promise.all([
       fetchOwnerNoticeDoc('./api/cashflow_behind', 'cashflow_behind'),
       fetchOwnerNoticeDoc('./api/source_behind', 'source_behind'),
-      fetchOwnerNoticeDoc('./api/changed_entries', 'changed_entries')
+      fetchOwnerNoticeDoc('./api/changed_entries', 'changed_entries'),
+      fetchOwnerNoticeDoc('./api/row_store', 'row_store')
     ]);
     if (myGen !== _cashflowBehindGen || !ownerNow()) return false;
     let changed = false;
@@ -14122,6 +14140,7 @@
     apply('cashflowBehind', cfRes);
     apply('sourceBehind', srcRes);
     apply('changedEntries', ceRes);
+    apply('rowStoreHealth', shRes);
     if (changed && (STATE.view === 'cashflow' || STATE.view === 'overview')) safeRender();
     return cfRes.kind === 'ok';
   }
@@ -14510,6 +14529,64 @@
     const untilRaw = String(b.until || '').slice(0, 10);
     const leadHtml = `<span class="cf-behind-lead"><span>Loaded entries changed in the workbooks</span>${/^\d{4}-\d{2}-\d{2}$/.test(untilRaw) ? ` <span class="cf-behind-cut cf-behind-num" data-no-i18n="1">(${esc(fmtDateDMY(untilRaw))})</span>` : ''}<span data-no-i18n="1">:</span></span> `;
     return `<div class="cf-behind-note mfg-changed-entries-note" id="mfgChangedEntriesNote" role="status"><span class="badge badge-warn cf-behind-badge"><span>Edited in Workbook</span></span> <span class="cf-behind-items">${leadHtml}${segs.join('<span class="cf-behind-sep" aria-hidden="true" data-no-i18n="1"> · </span>')}${moreHtml}</span> <span class="cf-behind-tail"><span>Included in the last update</span></span></div>`;
+  }
+
+  // Sync health (Owner): the lighter sync switched itself off, device copies keep failing to follow the cloud, the
+  // per-entry copy of the store stopped matching the stored file, or per-entry saving went back to the whole file.
+  // The cloud reports these at /api/row_store; nothing else would tell anyone. Reset clears the counts there, which
+  // puts the lighter sync back on.
+  const SYNC_HEALTH_ISSUE_TEXT = {
+    partial_off: "Lighter sync switched itself off: a device's copy did not match the cloud. Devices download everything again until this is reset",
+    copies_failing: 'Device copies fell out of step with the cloud',
+    rows_mismatch: 'The per-entry copy did not match the stored file',
+    fell_back: 'Per-entry saving went back to saving the whole file'
+  };
+  let _syncHealthResetBusy = false;
+
+  function getSyncHealthIssues() {
+    const h = STATE.rowStoreHealth;
+    if (!h || typeof h !== 'object' || h.status !== 'attention' || !Array.isArray(h.issues)) return [];
+    return h.issues.filter(x => x && typeof x === 'object' && SYNC_HEALTH_ISSUE_TEXT[String(x.code || '')]);
+  }
+
+  function renderSyncHealthNoteHtml() {
+    const issues = getSyncHealthIssues();
+    if (!issues.length || !isOwner(activeUser())) return '';
+    const segs = issues.map(x => {
+      const day = String(x.at || '').slice(0, 10);
+      const dayHtml = /^\d{4}-\d{2}-\d{2}$/.test(day) ? ` <span class="cf-behind-cut cf-behind-num" data-no-i18n="1">(${esc(fmtDateDMY(day))})</span>` : '';
+      const n = _posFiniteInt(x.n);
+      const countHtml = (String(x.code) === 'copies_failing' && n > 1) ? ` <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(n))}</b> <span>times</span>` : '';
+      return `<span class="cf-behind-co sh-item" data-sh-code="${esc(String(x.code))}"><span>${esc(SYNC_HEALTH_ISSUE_TEXT[String(x.code)])}</span>${countHtml}${dayHtml}</span>`;
+    });
+    const resetBtn = `<button type="button" class="cf-behind-day sync-health-reset" id="mfgSyncHealthResetBtn" data-sync-health-reset="1"${_syncHealthResetBusy ? ' disabled aria-busy="true"' : ''} data-ui-tip="Clear this notice and switch the lighter sync back on."><span>Reset</span></button>`;
+    return `<div class="cf-behind-note mfg-sync-health-note" id="mfgSyncHealthNote" role="status"><span class="badge badge-warn cf-behind-badge"><span>Sync Health</span></span> <span class="cf-behind-items">${segs.join('<span class="cf-behind-sep" aria-hidden="true" data-no-i18n="1"> · </span>')}</span> <span class="cf-behind-tail">${resetBtn}</span></div>`;
+  }
+
+  async function resetSyncHealth() {
+    if (_syncHealthResetBusy) return false;
+    if (!hasServerApi() || !STATE.authed || isDemoSandboxSession() || isDemoScopeActive() || !isOwner(activeUser())) return false;
+    _syncHealthResetBusy = true;
+    safeRender();
+    let done = false;
+    try {
+      const r = await edgeApiFetch('./api/row_store', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'reset' })
+      });
+      const d = r ? await r.json().catch(() => null) : null;
+      if (r && r.ok && d && d.ok) {
+        // A notice read that started before this Reset would put the old state back: it is dropped.
+        _cashflowBehindGen++;
+        STATE.rowStoreHealth = (d.row_store && typeof d.row_store === 'object') ? d.row_store : null;
+        done = true;
+      }
+    } catch (_) {}
+    _syncHealthResetBusy = false;
+    toast(done ? 'Sync health reset' : 'Could not reset sync health', done ? 'ok' : 'err');
+    safeRender();
+    return done;
   }
 
   function _extractDetachedCellText(node) {
@@ -18819,9 +18896,9 @@
       const mc = Number(r.cost || 0);
       if (r.transport_by === 'Company fleet' || isBuName(r.truck_owner)) {
         st.ownLoads += 1;
-      } else if (tc > 0 || tuc > 0) {
+      } else if (Math.abs(tc) > 1e-6 || Math.abs(tuc) > 1e-6) {
         st.paidHaulLoads += 1;
-      } else if (mc > 0) {
+      } else if (Math.abs(mc) > 1e-6) {
         st.bundledLoads += 1;
       }
     });
@@ -18830,7 +18907,7 @@
       const sk = norm(pr.site);
       if (!sk) return;
       const st = ensureRawSt(sk);
-      if (pr.rule_type === 'Transport Price (Site)' && Number(pr.trans_unit_price || pr.indiff_price || pr.unit_price || pr.price || 0) > 0) {
+      if (pr.rule_type === 'Transport Price (Site)' && Math.abs(Number(pr.trans_unit_price || pr.indiff_price || pr.trans_indiff_price || pr.unit_price || pr.price || 0)) > 1e-6) {
         st.hasTransRule = true;
       } else if (pr.rule_type === 'Purchase Price (Site)') {
         st.hasPurchRule = true;
@@ -18883,7 +18960,7 @@
       if (hasOwnOrPeerHaul) {
         pr.includes_transport = false;
       } else if (pr.includes_transport === undefined && pr.source !== 'app') {
-        const hasTr = Number(pr.trans_unit_price || pr.trans_indiff_price || 0) > 0;
+        const hasTr = Math.abs(Number(pr.trans_unit_price || pr.trans_indiff_price || 0)) > 1e-6;
         pr.includes_transport = Boolean(!hasTr && pr.site && bundledSeedSiteNorms.has(norm(pr.site)));
       }
     });
@@ -18955,7 +19032,7 @@
         const sk = norm(pr.site);
         if (!sk) return;
         const p = ensureP(sk);
-        if (pr.rule_type === 'Transport Price (Site)' && Number(pr.trans_unit_price || pr.indiff_price || pr.unit_price || pr.price || 0) > 0) p.hasTransRule = true;
+        if (pr.rule_type === 'Transport Price (Site)' && Math.abs(Number(pr.trans_unit_price || pr.indiff_price || pr.trans_indiff_price || pr.unit_price || pr.price || 0)) > 1e-6) p.hasTransRule = true;
         else if (pr.rule_type === 'Purchase Price (Site)') p.hasPurchRule = true;
       });
       rawsArr.forEach(r => {
@@ -19058,7 +19135,7 @@
 
   function isBundledRawPriceRule(pr) {
     if (!pr || pr.voided || pr.rule_type !== 'Purchase Price (Site)') return false;
-    if (Number(pr.trans_unit_price || pr.trans_indiff_price || 0) > 0.004) return false;
+    if (Math.abs(Number(pr.trans_unit_price || pr.trans_indiff_price || 0)) > 0.004) return false;
     if (pr.site) return Boolean(isSupplierDeliveredSite(pr.site) && pr.includes_transport !== false);
     if (pr.includes_transport === true || pr.includes_transport === 1) return true;
     return false;
@@ -22411,8 +22488,8 @@
             r.mat_indiff = matFlatS;
             r.trans_indiff = transFlatS;
             r.qty = effCap;
-            if (!matFlatS) r.price = signedLegAmount(effCap * Number(r.unit_price || 0) + Number(r.tier_adj || 0), discS);
-            if (String(r.sale_type || 'Delivery') === 'Delivery' && !transFlatS) r.trans_price = round2(effCap * Number(r.trans_unit_price || 0) + Number(r.trans_tier_adj || 0));
+            if (!matFlatS && Math.abs(Number(r.unit_price || 0)) > 1e-6) r.price = signedLegAmount(effCap * Number(r.unit_price || 0) + Number(r.tier_adj || 0), discS);
+            if (String(r.sale_type || 'Delivery') === 'Delivery' && !transFlatS && Math.abs(Number(r.trans_unit_price || 0)) > 1e-6) r.trans_price = round2(effCap * Number(r.trans_unit_price || 0) + Number(r.trans_tier_adj || 0));
             r.total = round2(Number(r.price || 0) + Number(r.trans_price || 0));
             const wasTax = Math.abs(Number(r.vat || 0)) > 0.005 || Boolean(r.vat_invoice);
             r.vat = (wasTax && ticketSign(r) !== 0) ? round2(r.total * getVatFraction(dt)) : 0;
@@ -23474,8 +23551,8 @@
       const derived = new Set(CHRONO_DERIVED_KEYS[crKey] || []);
       if (crKey === 'price_rules') {
         // An agreement priced as a fixed sum (no rate per unit) holds its value in the sum itself
-        if (!(Number(savedRow.unit_price) > 0 || Number(origRow.unit_price) > 0)) derived.delete('price');
-        if (!(Number(savedRow.trans_unit_price) > 0 || Number(origRow.trans_unit_price) > 0)) derived.delete('trans_price');
+        if (!(Math.abs(Number(savedRow.unit_price || 0)) > 1e-6 || Math.abs(Number(origRow.unit_price || 0)) > 1e-6)) derived.delete('price');
+        if (!(Math.abs(Number(savedRow.trans_unit_price || 0)) > 1e-6 || Math.abs(Number(origRow.trans_unit_price || 0)) > 1e-6)) derived.delete('trans_price');
       }
       if (crKey === 'logistics_allowances' && !(Number(savedRow.daily_usd) > 0 || Number(origRow.daily_usd) > 0)) {
         derived.delete('amount'); derived.delete('usd_amount'); derived.delete('lbp_amount');
@@ -24897,16 +24974,8 @@
     const isSalesSide = isListRule || /Sales|Haulage \(Customer Site\)/i.test(rtNew) || /Sales|Haulage \(Customer Site\)/i.test(rtOld);
     const isRawSide = isListRule || /Purchase Price|Transport Price \(Site\)/i.test(rtNew) || /Purchase Price|Transport Price \(Site\)/i.test(rtOld);
 
-    const ruleMatVal = r => {
-      if (!r) return 0;
-      if (isMatIndiffRule(r)) return Number(ruleIndiffPrice(r) || 0);
-      return Number(r.unit_price || r.price || r.indiff_price || r.rate || 0);
-    };
-    const ruleTransVal = r => {
-      if (!r) return 0;
-      if (isTransIndiffRule(r)) return Number(ruleTransIndiffPrice(r) || 0);
-      return Number(r.trans_unit_price || r.trans_price || r.trans_indiff_price || 0);
-    };
+    const ruleMatVal = r => r ? (isMatIndiffRule(r) ? Number(ruleIndiffPrice(r) ?? 0) : Number(r.unit_price ?? r.price ?? r.rate ?? 0)) : 0;
+    const ruleTransVal = r => r ? (isTransIndiffRule(r) ? Number(ruleTransIndiffPrice(r) ?? 0) : Number(r.trans_unit_price ?? r.trans_price ?? 0)) : 0;
     // Tiers and the fuel surcharge clause: a change to either re-prices the tickets in the agreement's window.
     const ruleTierSig = r => r ? [r.qty1, r.adj1, r.trans_adj1, r.qty2, r.adj2, r.trans_adj2, r.fuel_base_price, r.fuel_step, r.fuel_surcharge].map(v => Number(v || 0)).join('|') : '';
 
@@ -25481,14 +25550,14 @@
         const corruptedRawMat = Boolean(
           !multiTruckMatR
           && !ovSet.has('f_unitprice') && !r.price_entered_manually && pRuleActive && isMatIndiffRule(pRuleActive)
-          && origQtyR > 1.001 && origUcR > 0
+          && origQtyR > 1.001 && Math.abs(origUcR) > 1e-6
           && Math.abs(origUcR - Number(ruleIndiffPrice(pRuleActive) || 0)) <= 0.01
           && Math.abs(origCostR - signedLegAmount(origQtyR * origUcR + Number(r.tier_adj || 0), origDiscR)) <= 0.05
         );
         const corruptedRawTrans = Boolean(
           !multiTruckTransR
           && !isZeroSeparateHaulInit && !ovSet.has('f_transunitprice') && tRuleActive && isTransIndiffRule(tRuleActive)
-          && origQtyR > 1.001 && origTucR > 0
+          && origQtyR > 1.001 && Math.abs(origTucR) > 1e-6
           && Math.abs(origTucR - Number(ruleTransIndiffPrice(tRuleActive) || 0)) <= 0.01
           && Math.abs(origTransCostR - round2(origQtyR * origTucR + Number(r.trans_tier_adj || 0))) <= 0.05
         );
@@ -25519,13 +25588,13 @@
             const baseRate = ruleIndiff
               ? Number(ruleIndiffPrice(pRule) || 0)
               : Number(pRule.unit_price ?? pRule.price ?? pRule.rate ?? 0);
-            const matConv = !ruleIndiff ? convertRateForTicketUom(baseRate, rawMatUnit, uom, rawTonFactor) : { rate: round2(baseRate) };
+            const matConv = !ruleIndiff ? convertRateForTicketUom(baseRate, rawMatUnit, uom, rawTonFactor, { signed: true }) : { rate: round2(baseRate) };
             const targetUc = Number(matConv.rate || 0);
             const matTier = (!matFlat && capForTier > 0 && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(pRule, Number(capForTier)) : { adj: 0 };
             const targetTierAdj = matFlat ? 0 : Number(matTier.adj || 0);
             const targetRuleName = pRule.name || nextPriceRule;
             const bundled = isBundledRawPriceRule(pRule);
-            const targetPending = targetUc > 0 ? false : nextPending;
+            const targetPending = Math.abs(targetUc) > 1e-6 ? false : nextPending;
             if (bundled && (!/^supplier-delivered$/i.test(nextTransportBy) || !nextInclTrans || Math.abs(nextTuc) > 1e-4 || Math.abs(nextTransTierAdj) > 1e-4)) {
               nextTransportBy = 'Supplier-delivered';
               nextInclTrans = true;
@@ -25540,7 +25609,7 @@
               haulLegChanged = true;
               rowChanged = true;
             }
-            if (targetUc >= 0 && (
+            if (Number.isFinite(targetUc) && (
               Math.abs(nextUc - targetUc) > 1e-4
               || nextMatFlat !== matFlat
               || Math.abs(nextTierAdj - targetTierAdj) > 1e-4
@@ -25596,12 +25665,12 @@
               ? Number(ruleTransIndiffPrice(tRule) || 0)
               : Number(tRule.trans_unit_price ?? tRule.trans_price ?? tRule.unit_price ?? tRule.price ?? tRule.rate ?? 0);
             const trUnit = tRule.rate_per || tRule.unit || 'm³';
-            const trConv = !trIndiff ? convertRateForTicketUom(tRate, trUnit, uom, rawTonFactor) : { rate: round2(tRate) };
+            const trConv = !trIndiff ? convertRateForTicketUom(tRate, trUnit, uom, rawTonFactor, { signed: true }) : { rate: round2(tRate) };
             const targetTuc = Number(trConv.rate || 0);
             const haulTier = (!trFlat && capForTier > 0 && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(tRule, Number(capForTier)) : { adj: 0, transAdj: 0 };
             const targetTrTierAdj = trFlat ? 0 : Number(haulTier.transAdj || haulTier.adj || 0);
             const targetHaulName = tRule.name || nextHaulRule;
-            if (targetTuc >= 0 && (
+            if (Number.isFinite(targetTuc) && (
               Math.abs(nextTuc - targetTuc) > 1e-4
               || nextTransFlat !== trFlat
               || Math.abs(nextTransTierAdj - targetTrTierAdj) > 1e-4
@@ -25659,7 +25728,7 @@
           r.price_pending = nextPending;
           r.transport_by = nextTransportBy;
           if ('includes_transport' in r || nextInclTrans) r.includes_transport = nextInclTrans;
-          r.trans_unit_cost = isZeroSeparateHaul ? 0 : nextTuc;
+          r.trans_unit_cost = tucD;
           r.trans_indiff = isZeroSeparateHaul ? false : nextTransFlat;
           r.trans_tier_adj = isZeroSeparateHaul ? 0 : nextTransTierAdj;
           r.haul_rule = isZeroSeparateHaul ? '' : nextHaulRule;
@@ -28573,6 +28642,7 @@
     const attActionCount = (arOvd > 0 ? 1 : 0) + (lens.sentinels ? openSentinels.length : 0) + totPending + (lens.books && tb.ok === false ? 1 : 0);
 
     return `
+      ${renderSyncHealthNoteHtml()}
       ${renderChangedEntriesNoteHtml(getActiveChangedEntries())}
       <div class="mob-pocket-brief-launch-bar"${canUsePocketBrief(activeUser()) ? '' : ' hidden'}>
         <button type="button" class="btn btn-outline-bar mob-pocket-brief-launch-btn" id="overviewPocketBriefBtn" data-open-pocket-brief="1">${ic('sparkles')}<span>Morning Pocket Brief</span></button>
@@ -48597,9 +48667,9 @@
     const shown = rules.slice(0, shownCount('raw_pricing'));
     const chip = (key, label) => `<button type="button" class="filter-chip ${STATE.chipFilter === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
 
-    const matUnitRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && !isMatIndiffRule(r) && !isOutlier(r) && Number(r.unit_price ?? r.price ?? 0) > 0);
+    const matUnitRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && !isMatIndiffRule(r) && !isOutlier(r) && Math.abs(Number(r.unit_price ?? r.price ?? 0)) > 1e-6);
     const matFlatRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && ruleAnyIndiffPrice(r) != null);
-    const haulUnitRules = rules.filter(r => (r.rule_type === 'Transport Price (Site)' || r.rule_type === 'Haulage (Customer Site)') && !isTransIndiffRule(r) && ruleAnyIndiffPrice(r) == null && Number(r.trans_unit_price || r.unit_price || 0) > 0 && Number(r.trans_unit_price || r.unit_price || 0) <= 100);
+    const haulUnitRules = rules.filter(r => (r.rule_type === 'Transport Price (Site)' || r.rule_type === 'Haulage (Customer Site)') && !isTransIndiffRule(r) && ruleAnyIndiffPrice(r) == null && Math.abs(Number(r.trans_unit_price || r.unit_price || 0)) > 1e-6 && Math.abs(Number(r.trans_unit_price || r.unit_price || 0)) <= 100);
     const haulFlatRules = rules.filter(r => (r.rule_type === 'Transport Price (Site)' || r.rule_type === 'Haulage (Customer Site)') && ruleAnyIndiffPrice(r) != null);
     const allIndRules = rules.filter(r => ruleAnyIndiffPrice(r) != null);
 
@@ -48632,7 +48702,7 @@
       return Object.assign({}, r, {
         includes_transport: inc,
         supply_basis: inc ? 'Delivery Included' : 'Material Only',
-        landed_rate: r.landed_rate != null ? r.landed_rate : (inc ? r.avg_rate : (r.known_haul_rate > 0 ? round2(Number(r.avg_rate || 0) + Number(r.known_haul_rate || 0)) : r.avg_rate))
+        landed_rate: r.landed_rate != null ? r.landed_rate : (inc ? r.avg_rate : (Math.abs(Number(r.known_haul_rate || 0)) > 1e-6 ? round2(Number(r.avg_rate || 0) + Number(r.known_haul_rate || 0)) : r.avg_rate))
       });
     }).filter(r => {
       if (!qSearch) return true;
@@ -48785,15 +48855,15 @@
             label: 'Avg Site Material Rate',
             badge: `${fmtNum(matFlatRules.length)} Per Load`,
             badgeCls: 'emerald',
-            val: `${avgMatUnit ? fmtUSD(avgMatUnit, 2) : (avgMatFlat ? fmtUSD(avgMatFlat, 0) : '—')} <small>${avgMatUnit ? '/ m³' : '/ load'}</small>`,
+            val: `${matUnitRules.length > 0 ? fmtUSD(avgMatUnit, 2) : (matFlatRules.length > 0 ? fmtUSD(avgMatFlat, 0) : '—')} <small>${matUnitRules.length > 0 ? '/ m³' : '/ load'}</small>`,
             valCls: 'emerald',
-            sub: `Per-truck purchase avg <b>${avgMatFlat ? fmtUSD(avgMatFlat, 0) + '/load' : '—'}</b> across source sites`,
+            sub: `Per-truck purchase avg <b>${matFlatRules.length > 0 ? fmtUSD(avgMatFlat, 0) + '/load' : '—'}</b> across source sites`,
             tone: 'emerald'
           })}
           ${insightCard({
             label: 'Avg Material Transport Rate',
-            badge: avgHaulUnit ? `Unit: ${fmtUSD(avgHaulUnit, 2)}/m³` : `${fmtNum(haulFlatRules.length)} Per Load`,
-            val: `${avgHaulFlat ? fmtUSD(avgHaulFlat, 0) : (avgHaulUnit ? fmtUSD(avgHaulUnit, 2) : '—')} <small>${avgHaulFlat ? '/ load' : '/ m³'}</small>`,
+            badge: haulUnitRules.length > 0 ? `Unit: ${fmtUSD(avgHaulUnit, 2)}/m³` : `${fmtNum(haulFlatRules.length)} Per Load`,
+            val: `${haulFlatRules.length > 0 ? fmtUSD(avgHaulFlat, 0) : (haulUnitRules.length > 0 ? fmtUSD(avgHaulUnit, 2) : '—')} <small>${haulFlatRules.length > 0 ? '/ load' : '/ m³'}</small>`,
             sub: `<b>${fmtNum(haulCompRows.length)}</b> active hauler × site pairs (${fmtNum(totHaulLoads)} transport loads)`,
             tone: 'steel'
           })}
@@ -48883,9 +48953,9 @@
             <tfoot>
               <tr>
                 <td colspan="6"><b>TOTAL (${fmtNum(rules.length)} MATERIAL &amp; TRANSPORT AGREEMENTS · ${fmtNum(rules.filter(isActive).length)} ACTIVE)</b></td>
-                <td class="r"><span class="mu" style="font-size:10px">Avg </span><b>${!restrictRawCost ? (avgMatUnit ? fmtUSD(avgMatUnit, 2) : (avgMatFlat ? fmtUSD(avgMatFlat, 2) : '—')) : '—'}</b></td>
-                <td class="r"><span class="mu" style="font-size:10px">Avg </span><b>${!restrictRawCost ? (avgHaulUnit ? fmtUSD(avgHaulUnit, 2) : (avgHaulFlat ? fmtUSD(avgHaulFlat, 2) : '—')) : '—'}</b></td>
-                <td class="r"><span class="mu" style="font-size:10px">Avg </span><b>${!restrictRawCost && avgImpliedLanded ? fmtUSD(avgImpliedLanded, 2) : '—'}</b></td>
+                <td class="r"><span class="mu" style="font-size:10px">Avg </span><b>${!restrictRawCost ? (matUnitRules.length > 0 ? fmtUSD(avgMatUnit, 2) : (matFlatRules.length > 0 ? fmtUSD(avgMatFlat, 2) : '—')) : '—'}</b></td>
+                <td class="r"><span class="mu" style="font-size:10px">Avg </span><b>${!restrictRawCost ? (haulUnitRules.length > 0 ? fmtUSD(avgHaulUnit, 2) : (haulFlatRules.length > 0 ? fmtUSD(avgHaulFlat, 2) : '—')) : '—'}</b></td>
+                <td class="r"><span class="mu" style="font-size:10px">Avg </span><b>${!restrictRawCost && landedVals.length > 0 ? fmtUSD(avgImpliedLanded, 2) : '—'}</b></td>
                 <td colspan="3"></td>
               </tr>
             </tfoot>
@@ -48983,8 +49053,8 @@
                   <td class="r">${fmtUSD(r.avg_rate, 2)}</td>
                   <td class="r">${r.includes_transport
                     ? `<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Cost ($0.00 separate transport charge)">${fmtUSD(r.avg_rate, 2)} Incl.</span>`
-                    : (r.known_haul_rate > 0
-                        ? `<span data-ui-tip="Material Only Avg (${fmtUSD(r.avg_rate, 2)}) + Separate 3rd-Party Transport Avg (${fmtUSD(r.known_haul_rate, 2)})"><strong>${fmtUSD(r.landed_rate, 2)}</strong> <small class="mu">(+${fmtUSD(r.known_haul_rate, 2)})</small></span>`
+                    : (Math.abs(Number(r.known_haul_rate || 0)) > 1e-6
+                        ? `<span data-ui-tip="Material Only Avg (${fmtUSD(r.avg_rate, 2)}) + Separate 3rd-Party Transport Avg (${fmtUSD(r.known_haul_rate, 2)})"><strong>${fmtUSD(r.landed_rate, 2)}</strong> <small class="mu">(${Number(r.known_haul_rate) < 0 ? '' : '+'}${fmtUSD(r.known_haul_rate, 2)})</small></span>`
                         : (r.uses_own_fleet
                             ? '<span class="mu" data-ui-tip="Transported by Company Fleet; internal diesel and driver cost tracked separately">+ Own Fleet</span>'
                             : '<span class="mu">Separate</span>'))}</td>
@@ -92199,6 +92269,13 @@
           return;
         }
       }
+      const voucherIdeFld = ['ide_cashier', 'ide_producer', 'ide_staff', 'ide_employee', 'ide_driver'].find(id => $(id) && isVoucherRefNotPersonName(strVal(id)));
+      if (voucherIdeFld) {
+        try { $(voucherIdeFld).focus({ preventScroll: false }); } catch (_) {}
+        showMsg(VOUCHER_REF_AS_PERSON_MSG, true);
+        toast(VOUCHER_REF_AS_PERSON_MSG, 'err');
+        return;
+      }
       domPostAttempted = true;
       const domNcd = runDomainNearCopyCheck();
       if (domNcd && domNcd.block) {
@@ -112773,10 +112850,22 @@
           ${rawRepField}
           ${timeField(true)}
           ${fld('Ticket # *', inp('f_ticketno', 'text', pendRawEditRow ? (pendRawEditRow.ticket_no || '') : '', 'inputmode="numeric" placeholder="Enter ticket no."'), { id: 'wrap_f_ticketno', ...(pendRawEditRow ? { lockField: 'f_ticketno', lockReason: 'Locked while entering final supplier invoice price' } : { afterHtml: '<div id="tktSeriesFieldBar" class="tkt-series-field-bar"></div>' }), hintId: 'hint_ticket', hint: '' })}
-          ${fld('Transported By *', sel('f_transportby', [
-            ['Company fleet', 'Company fleet (Own Truck)'],
-            ['Third-party truck', 'Third-party truck (Hauler)']
-          ], (pendRawEditRow && pendRawEditRow.transport_by === 'Third-party truck') ? 'Third-party truck' : 'Company fleet'), { id: 'wrap_f_transportby', ...(pendRawEditRow ? { lockField: 'f_transportby', lockReason: 'Locked while entering final supplier invoice price' } : {}) })}
+          ${(() => {
+            const pendTrOpts = [
+              ['Company fleet', 'Company fleet (Own Truck)'],
+              ['Third-party truck', 'Third-party truck (Hauler)']
+            ];
+            const pendIsSuppDeliv = Boolean(pendRawEditRow && isBundledRawTicket(pendRawEditRow));
+            if (pendIsSuppDeliv) {
+              pendTrOpts.push(['Supplier-delivered', 'Supplier-delivered (Delivery Included)']);
+            }
+            const pendTrVal = pendRawEditRow
+              ? (pendIsSuppDeliv
+                  ? 'Supplier-delivered'
+                  : ((pendRawEditRow.transport_by === 'Third-party truck' || Math.abs(Number(pendRawEditRow.trans_cost || 0)) > 1e-6 || Math.abs(Number(pendRawEditRow.trans_unit_cost || 0)) > 1e-6) ? 'Third-party truck' : 'Company fleet'))
+              : 'Company fleet';
+            return fld('Transported By *', sel('f_transportby', pendTrOpts, pendTrVal), { id: 'wrap_f_transportby', ...(pendRawEditRow ? { lockField: 'f_transportby', lockReason: 'Locked while entering final supplier invoice price' } : {}) });
+          })()}
           ${fld('Raw Material (Product) *', inp('f_product', 'text', pendRawEditRow ? (pendRawEditRow.product || '') : '', 'list="dl_products" placeholder="Select or type grade..."') + dlMeta('dl_products', rawProdMeta), { id: 'wrap_f_product', ...(pendRawEditRow ? { lockField: 'f_product', lockReason: 'Locked while entering final supplier invoice price' } : {}), hintId: 'hint_product', hint: '' })}
           ${renderOriginDispatchBarHtml(effRawCo, 'raw')}
           <input type="hidden" id="f_raw_bundled" value="${(pendRawEditRow && isBundledRawTicket(pendRawEditRow)) ? '1' : '0'}">
@@ -112796,11 +112885,11 @@
           ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initRawUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initRawUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill${initRawUom === 'Truck' ? ' active' : ''}" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initRawUom), { id: 'wrap_f_uom', ...(pendRawEditRow ? { lockField: 'f_uom', lockReason: 'Locked while entering final supplier invoice price' } : {}), hintId: 'hint_uom', hint: '' })}
           ${fld(
             `<span style="display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;flex-wrap:wrap"><span id="lbl_unitprice">Material Unit Cost ($ / ${initRawUom}) *</span> <span id="lbl_pricelock" hidden>-</span>${pendRawEditRow ? `<span class="badge badge-ok">Enter Final Price</span>` : `<span class="uom-quick-pills" id="rawPriceModePills"><button type="button" class="uom-qpill active" data-raw-price-mode="priced">Agreed / Priced</button><button type="button" class="uom-qpill" data-raw-price-mode="pending">Price Pending ($0)</button></span>`}</span>`,
-            `<div id="rawPriceInputWrap">${inp('f_unitprice', 'number', '', `step="0.01" min="0" inputmode="decimal" placeholder="${pendRawEditRow ? 'Enter final supplier unit cost ($) *' : 'Auto from Site Rule...'}" ${pendRawEditRow ? '' : 'readonly'}`)}</div><button type="button" class="exp-pending-banner" id="rawSwitchToPricedBtn" data-raw-price-mode="priced" hidden><strong>⏳ Supplier Invoice Price Pending ($0.00 Material Leg)</strong><small>Logs receipt quantity into Material &amp; Site ledger now · click to enter a unit price</small></button>`,
+            `<div id="rawPriceInputWrap">${inp('f_unitprice', 'number', '', `step="0.01" placeholder="${pendRawEditRow ? 'Enter final supplier unit cost ($) *' : 'Auto from Site Rule...'}" ${pendRawEditRow ? '' : 'readonly'}`)}</div><button type="button" class="exp-pending-banner" id="rawSwitchToPricedBtn" data-raw-price-mode="priced" hidden><strong>⏳ Supplier Invoice Price Pending ($0.00 Material Leg)</strong><small>Logs receipt quantity into Material &amp; Site ledger now · click to enter a unit price</small></button>`,
             { id: 'wrap_f_unitprice', lockField: 'f_unitprice', lockReason: 'Locked to Purchase Price (Site) or List Price', hintId: 'hint_price', hint: '' }
           )}
           ${fld('Material Cost (USD) *', inp('f_mat_total', 'number', '0.00', 'step="0.01" readonly'), { id: 'wrap_f_mat_total', lockField: 'f_mat_total', lockReason: 'Computed as Quantity × Material Unit Cost − Discount' })}
-          ${fld(`<span id="lbl_transunitprice">Transport Unit Cost ($ / ${initRawUom})</span>`, inp('f_transunitprice', 'number', pendRawEditRow ? Number(pendRawEditRow.trans_unit_cost || 0).toFixed(2) : '0.00', 'step="0.01" min="0" inputmode="decimal" readonly'), { id: 'wrap_f_transunitprice', lockField: 'f_transunitprice', lockReason: 'Locked to Transport Price (Site) agreement on third-party loads', hintId: 'hint_trans', hint: '' })}
+          ${fld(`<span id="lbl_transunitprice">Transport Unit Cost ($ / ${initRawUom})</span>`, inp('f_transunitprice', 'number', pendRawEditRow ? Number(pendRawEditRow.trans_unit_cost || 0).toFixed(2) : '0.00', 'step="0.01" readonly'), { id: 'wrap_f_transunitprice', lockField: 'f_transunitprice', lockReason: 'Locked to Transport Price (Site) agreement on third-party loads', hintId: 'hint_trans', hint: '' })}
           ${fld('Transport Cost (USD)', inp('f_trans_total', 'number', pendRawEditRow ? Number(pendRawEditRow.trans_cost || 0).toFixed(2) : '0.00', 'step="0.01" readonly'), { id: 'wrap_f_trans_total', lockField: 'f_trans_total', lockReason: 'Computed as Quantity × Transport Unit Cost' })}
           ${fld('Total Payable (USD) *', inp('f_total_usd', 'number', pendRawEditRow ? Number(pendRawEditRow.total || 0).toFixed(2) : '0.00', 'step="0.01" readonly'), { id: 'wrap_f_total_usd', lockField: 'f_total_usd', lockReason: 'Computed as Material Cost + Transport Cost' })}
           ${pendRawEditRow ? '' : nearCopyAmtJumpHtml()}
@@ -118158,8 +118247,16 @@
     return u || (prod && prod.uom) || 'm³';
   }
 
-  function convertRateForTicketUom(rawRate, srcUnit, ticketUom, tonFactor) {
-    const rate = Number(rawRate || 0);
+  // opts.signed: a purchase or site-transport rate may be negative (reverse-charge: the site pays us to take the
+  // material, e.g. -$3.00/m3). It converts by magnitude and preserves sign; without opts.signed a rate at or below
+  // zero still reads as no rate, as before (sales, customer haulage, fuel surcharge, list price).
+  function convertRateForTicketUom(rawRate, srcUnit, ticketUom, tonFactor, opts) {
+    const signedRate = Number(rawRate || 0);
+    if (opts && opts.signed && Number.isFinite(signedRate) && signedRate < 0) {
+      const mag = convertRateForTicketUom(-signedRate, srcUnit, ticketUom, tonFactor);
+      return { rate: -mag.rate, converted: mag.converted, note: mag.note ? mag.note.replace(/^converted from \$/, 'converted from -$') : '' };
+    }
+    const rate = signedRate;
     if (!(rate > 0)) return { rate: 0, converted: false, note: '' };
     const r4 = v => { const n = Number(v || 0); return Number.isFinite(n) ? Number(n.toFixed(4)) : 0; };
     const sU = String(srcUnit || 'm³').trim();
@@ -119593,7 +119690,7 @@
 
     const rawMatUnit = effectiveRuleMatUnit(rule, prod, company, owner, effDate);
     const baseMatCost = rule ? (matIsIndiff ? Number(ruleIndiffPrice(rule) || 0) : Number(rule.unit_price ?? rule.price ?? 0)) : 0;
-    const rawMatConv = (rule && !matIsIndiff) ? convertRateForTicketUom(baseMatCost, rawMatUnit, uom, rawTonFactor) : { rate: baseMatCost, converted: false, note: '' };
+    const rawMatConv = (rule && !matIsIndiff) ? convertRateForTicketUom(baseMatCost, rawMatUnit, uom, rawTonFactor, { signed: true }) : { rate: baseMatCost, converted: false, note: '' };
     const agreedMatCost = rawMatConv.rate;
 
     const haulSrcUnit = haulRule ? (haulRule.rate_per || haulRule.unit || 'm³') : 'm³';
@@ -119602,7 +119699,7 @@
           ? Number(ruleTransIndiffPrice(haulRule) || 0)
           : Number(haulRule.trans_unit_price || haulRule.price || haulRule.unit_price || 0))
       : 0;
-    const rawHaulConv = (haulRule && !haulIsIndiff) ? convertRateForTicketUom(baseHaulCost, haulSrcUnit, uom, rawTonFactor) : { rate: baseHaulCost, converted: false, note: '' };
+    const rawHaulConv = (haulRule && !haulIsIndiff) ? convertRateForTicketUom(baseHaulCost, haulSrcUnit, uom, rawTonFactor, { signed: true }) : { rate: baseHaulCost, converted: false, note: '' };
     const agreedHaulCost = rawHaulConv.rate;
 
     if (rawPricePending && upEl) {
@@ -119613,7 +119710,8 @@
     } else if (pendRawEditRow && upEl) {
       setText('lbl_pricelock', 'FINAL INVOICE PRICE');
       const curUp = num('f_unitprice');
-      setHint('hint_price', curUp > 0 ? `Clears Pending Price · ${fmtUSD(curUp, 2)} / ${uom}` : 'Enter the final supplier invoice unit price ($) above zero', curUp > 0 ? 'ok' : 'warn');
+      const curUpSet = Math.abs(curUp) > 1e-6;
+      setHint('hint_price', curUpSet ? `Clears Pending Price · ${fmtUSD(curUp, 2)} / ${uom}` : 'Enter the final supplier invoice unit price ($), not zero (negative for a reverse charge)', curUpSet ? 'ok' : 'warn');
     } else if ((priceLocked || isAutoEditUnlockedField('f_unitprice')) && !FORM_UI.priceManual && upEl) {
       if (rule) {
         upEl.value = agreedMatCost.toFixed(2);
@@ -119648,9 +119746,14 @@
         tpEl.value = '0.00';
       } else {
         if ((transLocked || isAutoEditUnlockedField('f_transunitprice')) && !FORM_UI.transManual) {
-          tpEl.value = haulRule ? agreedHaulCost.toFixed(2) : '0.00';
+          tpEl.value = pendRawEditRow
+            ? Number(pendRawEditRow.trans_unit_cost || 0).toFixed(2)
+            : (haulRule ? agreedHaulCost.toFixed(2) : '0.00');
         }
-        setHint('hint_trans', haulRule ? `${haulRule.rule_type}${haulIsIndiff ? ' · Per Truck Load' : (rawHaulConv.converted ? ` · ${rawHaulConv.note}` : '')}${haulRule.site ? ' · ' + haulRule.site : ''}` : '', haulRule ? 'ok' : '');
+        setHint('hint_trans', pendRawEditRow
+          ? `Preserved from logged ticket (${pendRawEditRow.trans_indiff ? 'Per Truck Load' : (uom || 'm³')})`
+          : (haulRule ? `${haulRule.rule_type}${haulIsIndiff ? ' · Per Truck Load' : (rawHaulConv.converted ? ` · ${rawHaulConv.note}` : '')}${haulRule.site ? ' · ' + haulRule.site : ''}` : ''),
+          (pendRawEditRow || haulRule) ? 'ok' : '');
       }
     }
     const isRawSubCharter = Boolean(is3PHauler && truckRow && truckRow.supplier && truckOwner && normOwnerName(truckOwner) !== normOwnerName(truckRow.supplier));
@@ -119671,7 +119774,18 @@
 
     // 7. Formula Locks, Tier 1/2/3 Adjustments & Method Lock
     const qty = num('f_qty'), up = num('f_unitprice'), tp = !is3PHauler ? 0 : num('f_transunitprice'), disc = num('f_discount');
-    const editRawOrig = (STATE.editingRecord && STATE.editingRecord.crKey === 'raw_purchases') ? STATE.editingRecord.orig : null;
+    const editRawOrig = (STATE.editingRecord && STATE.editingRecord.crKey === 'raw_purchases')
+      ? STATE.editingRecord.orig
+      : (pendRawEditRow || null);
+    const editRawEditedSet = (editRawOrig && pendRawEditRow && !(STATE.editingRecord && STATE.editingRecord.crKey === 'raw_purchases'))
+      ? new Set([
+          'unit_cost',
+          'discount',
+          ...(FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') ? ['trans_unit_cost'] : []),
+          ...(FORM_UI.qtyManual || isFieldAdminUnlocked('f_qty') ? ['qty'] : []),
+          ...(FORM_UI.uomManual || isFieldAdminUnlocked('f_uom') ? ['uom'] : [])
+        ])
+      : null;
     const editRawCalc = editRawOrig ? resolveInspectorRawTicketCalc(editRawOrig, {
       company,
       date,
@@ -119686,34 +119800,41 @@
       unit_cost: up,
       trans_unit_cost: tp,
       discount: disc
-    }) : null;
+    }, editRawEditedSet) : null;
+    const isPendOnlyEdit = Boolean(pendRawEditRow && !(STATE.editingRecord && STATE.editingRecord.crKey === 'raw_purchases'));
     const multiTruckLoadR = isTruckUom && qty > 1.001 && (FORM_UI.qtyManual || isFieldAdminUnlocked('f_qty'));
     const singleTruckLoadR = isTruckUom && !multiTruckLoadR;
-    const useMatIndiff = editRawCalc ? editRawCalc.matIsFlat : Boolean(!multiTruckLoadR && (singleTruckLoadR || matIsIndiff));
+    const useMatIndiff = isPendOnlyEdit
+      ? Boolean(!multiTruckLoadR && (singleTruckLoadR || pendRawEditRow.mat_indiff === true))
+      : (editRawCalc ? editRawCalc.matIsFlat : Boolean(!multiTruckLoadR && (singleTruckLoadR || matIsIndiff)));
     const effHaulIsIndiff = editRawCalc ? editRawCalc.transIsFlat : Boolean(is3PHauler && !multiTruckLoadR && (singleTruckLoadR || haulIsIndiff));
-    const matTier = (rule && !useMatIndiff && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(rule, Number(effCap)) : { tier: 0, adj: 0 };
-    const haulTier = (haulRule && !effHaulIsIndiff && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(haulRule, Number(effCap)) : { tier: 0, adj: 0, transAdj: 0 };
-    const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff) ? 0 : Number(matTier.adj || 0);
-    const tierTrAdj = (FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') || !is3PHauler || effHaulIsIndiff) ? 0 : Number(haulTier.transAdj || haulTier.adj || 0);
+    const matTier = (rule && !useMatIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(rule, Number(effCap)) : { tier: 0, adj: 0 };
+    const haulTier = (haulRule && !effHaulIsIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(haulRule, Number(effCap)) : { tier: 0, adj: 0, transAdj: 0 };
+    const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff || isPendOnlyEdit) ? 0 : Number(matTier.adj || 0);
+    const tierTrAdj = (FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') || !is3PHauler || effHaulIsIndiff || isPendOnlyEdit) ? 0 : Number(haulTier.transAdj || haulTier.adj || 0);
     const signedRawLeg = (gross, d) => {
       const g = round2(gross);
       if (g < 0) return round2(g - Math.max(0, d));
       const net = round2(g - d);
       return d < 0 ? net : Math.max(0, net);
     };
-    const mat = editRawCalc
-      ? editRawCalc.cost
-      : (useMatIndiff
-          ? signedRawLeg(up, disc)
-          : signedRawLeg(qty * up + tierAdj, disc));
-    const tr = !is3PHauler
-      ? 0
+    const mat = isPendOnlyEdit
+      ? (useMatIndiff ? signedRawLeg(up, disc) : signedRawLeg(qty * up, disc))
       : (editRawCalc
-          ? editRawCalc.transCost
-          : (effHaulIsIndiff
-              ? round2(tp)
-              : round2(qty * tp + tierTrAdj)));
-    const rawTot = editRawCalc ? editRawCalc.total : round2(mat + tr);
+          ? editRawCalc.cost
+          : (useMatIndiff
+              ? signedRawLeg(up, disc)
+              : signedRawLeg(qty * up + tierAdj, disc)));
+    const tr = isPendOnlyEdit
+      ? (editRawCalc ? editRawCalc.transCost : (is3PHauler ? Number(pendRawEditRow.trans_cost || 0) : 0))
+      : (!is3PHauler
+          ? 0
+          : (editRawCalc
+              ? editRawCalc.transCost
+              : (effHaulIsIndiff
+                  ? round2(tp)
+                  : round2(qty * tp + tierTrAdj))));
+    const rawTot = (editRawCalc && !isPendOnlyEdit) ? editRawCalc.total : round2(mat + tr);
     const matLocked = applyFieldLockState('f_mat_total', true, useMatIndiff ? 'Material Cost = Per Truck Load price - Discount (not multiplied by m³)' : 'Material Cost = Qty × Material Unit Cost + Tier Adj - Discount');
     const trTotLocked = applyFieldLockState('f_trans_total', true, effHaulIsIndiff ? 'Transport Cost = Per Truck Load price (not multiplied by m³)' : 'Transport Cost = Qty × Transport Unit Cost + Tier Transportation Adj');
     const totLocked = applyFieldLockState('f_total_usd', true, 'Total Payable = Material Cost + Transport Cost');
@@ -122602,6 +122723,7 @@
     exWorksRef: (company, product, uomKey, dateIso) => resolveExWorksReference(company, product, uomKey, dateIso || todayISO()),
     // Re-pricing after an agreement edit, for the headless gate only: changes stay in memory, nothing is posted.
     backfillRule: (ruleRow, origRow) => (window.__MFG_HEADLESS_TEST ? backfillPriceRuleToTickets(ruleRow, origRow, [], {}) : null),
+    backfillTruckWin: (eq, win, bfOpts) => (window.__MFG_HEADLESS_TEST ? backfillTruckWindowToTickets(eq, win, bfOpts || {}) : null),
     inspect: (key, id) => (window.__MFG_HEADLESS_TEST ? showRecordInspector(key, id) : null),
     editRecord: (key, id) => (window.__MFG_HEADLESS_TEST ? openEntryModalForRecord(key, id) : null),
     tankRates: () => {
@@ -125955,7 +126077,7 @@
         const isSalesPick = rt === 'Sales (Pickup)';
         const isList = rt === 'List Price';
         const isComm = rt === 'Commission';
-        const isPurch = rt === 'Purchase Price (Site)';
+        const isPurch = rt === 'Purchase Price (Site)' || rt === 'Purchase Price (Supplier)';
         const isTransSite = rt === 'Transport Price (Site)';
         const isHaulCust = rt === 'Haulage (Customer Site)';
         const isRawDomain = isPurch || isTransSite;
@@ -126212,10 +126334,17 @@
         setFieldVisible('wrap_pr_uom', hasMat && !noMatCharge);
         setFieldVisible('wrap_pr_matprice', hasMat);
         setFieldVisible('wrap_pr_nomatcharge', allowNoMatCharge);
+        const allowNegPrRate = isPurch || isTransSite;
         if ($('f_unitprice')) {
           $('f_unitprice').readOnly = noMatCharge;
           $('f_unitprice').classList.toggle('is-locked', noMatCharge);
+          if (allowNegPrRate) $('f_unitprice').removeAttribute('min');
+          else $('f_unitprice').setAttribute('min', '0');
           if (noMatCharge && $('f_unitprice').value !== '0.00') $('f_unitprice').value = '0.00';
+        }
+        if ($('f_transunitprice')) {
+          if (allowNegPrRate) $('f_transunitprice').removeAttribute('min');
+          else $('f_transunitprice').setAttribute('min', '0');
         }
         setFieldVisible('wrap_pr_transrate', hasTrans);
         setFieldVisible('wrap_pr_transprice', hasTrans);
@@ -126368,8 +126497,8 @@
           if (noMatCharge) {
             setHint('hint_pr_matprice', 'Explicit $0.00 material charge (does not fall back to List Price)', 'ok');
           } else if (isTruckMat) {
-            setHint('hint_pr_matprice', up > 0 ? 'Billed per truck load (not multiplied by m³)' : '', up > 0 ? 'ok' : '');
-          } else if (up > 0 && prTf > 0 && prTf !== 1) {
+            setHint('hint_pr_matprice', Math.abs(up) > 1e-6 ? 'Billed per truck load (not multiplied by m³)' : '', Math.abs(up) > 1e-6 ? 'ok' : '');
+          } else if (Math.abs(up) > 1e-6 && prTf > 0 && prTf !== 1) {
             if (/^m/i.test(uomVal)) {
               setHint('hint_pr_matprice', `≈ ${fmtUSD(up / prTf, 2)} / Ton (÷ ${prTf} t/m³)`, 'ok');
             } else if (/^tons?$/i.test(uomVal)) {
@@ -126377,7 +126506,7 @@
             } else {
               setHint('hint_pr_matprice', '', '');
             }
-          } else if (!(up > 0) && prProduct && !isList) {
+          } else if (up === 0 && prProduct && !isList) {
             const lpR = listPriceRule(prCo, prProduct, val('f_date') || SEED_DATE);
             const rawLp = lpR ? Number(lpR.unit_price || 0) : listPrice(prProduct);
             if (rawLp > 0) {
@@ -126393,7 +126522,7 @@
           setHint('hint_pr_matprice', '', '');
         }
         if (hasTrans) {
-          setHint('hint_pr_transprice', (isTruckRate && tp > 0) ? 'Billed per truck load (not multiplied by m³)' : '', (isTruckRate && tp > 0) ? 'ok' : '');
+          setHint('hint_pr_transprice', (isTruckRate && Math.abs(tp) > 1e-6) ? 'Billed per truck load (not multiplied by m³)' : '', (isTruckRate && Math.abs(tp) > 1e-6) ? 'ok' : '');
         } else {
           setHint('hint_pr_transprice', '', '');
         }
@@ -126429,8 +126558,11 @@
           const baseStr = sameUnit
             ? `${fmtUSD(up, 2)} + ${fmtUSD(tp, 2)} / ${matUnitDisp}`
             : ([matPart, trPart].filter(Boolean).join(' + ') || `${fmtUSD(0, 2)} / ${matUnitDisp}`);
-          const eqPreview = (!isTruckMat && up > 0 && prTf > 0 && prTf !== 1)
-            ? (/^m/i.test(uomVal) ? `≈ ${fmtUSD(up / prTf, 2)} / Ton (${prTf} t/m³)` : (/^tons?$/i.test(uomVal) ? `≈ ${fmtUSD(up * prTf, 2)} / m³ (${prTf} t/m³)` : '—'))
+          const eqUnit = hasMat ? uomVal : ratePer;
+          const eqVal = hasMat ? up : tp;
+          const eqIsTruck = hasMat ? isTruckMat : isTruckRate;
+          const eqPreview = (!eqIsTruck && Math.abs(eqVal) > 1e-6 && prTf > 0 && prTf !== 1)
+            ? (/^m/i.test(eqUnit) ? `≈ ${fmtUSD(eqVal / prTf, 2)} / Ton (${prTf} t/m³)` : (/^tons?$/i.test(eqUnit) ? `≈ ${fmtUSD(eqVal * prTf, 2)} / m³ (${prTf} t/m³)` : '—'))
             : '—';
           const tier1MatSample = hasMat ? (matIsM3 ? (q1 * up + a1) : (isTruckMat ? up : 0)) : 0;
           const tier1TrSample = hasTrans ? (transIsM3 ? (q1 * tp + ta1) : (isTruckRate ? tp : 0)) : 0;
@@ -126438,10 +126570,10 @@
           const tier2TrSample = hasTrans ? (transIsM3 ? (q2 * tp + ta2) : (isTruckRate ? tp : 0)) : 0;
           setText('calc_mat', `${baseStr}${tSize > 0 ? ` · Size ${tSize} m³` : ''}`);
           setText('calc_tr', q1 > 0
-            ? `${q1} m³ → ${hasMat ? fmtUSD(tier1MatSample, 2) : ''}${hasMat && hasTrans && (tp > 0 || ta1 !== 0) ? ' + trans ' + fmtUSD(tier1TrSample, 2) : (!hasMat && hasTrans ? fmtUSD(tier1TrSample, 2) : '')}`
+            ? `${q1} m³ → ${hasMat ? fmtUSD(tier1MatSample, 2) : ''}${hasMat && hasTrans && (Math.abs(tp) > 1e-6 || ta1 !== 0) ? ' + trans ' + fmtUSD(tier1TrSample, 2) : (!hasMat && hasTrans ? fmtUSD(tier1TrSample, 2) : '')}`
             : (tSize > 0 && anyLegIsM3 ? `${tSize} m³ → ${fmtUSD((matIsM3 ? tSize * up : (isTruckMat ? up : 0)) + (transIsM3 ? tSize * tp : (isTruckRate ? tp : 0)), 2)}` : eqPreview));
           setText('calc_vat', q2 > 0
-            ? `${q2} m³ → ${hasMat ? fmtUSD(tier2MatSample, 2) : ''}${hasMat && hasTrans && (tp > 0 || ta2 !== 0) ? ' + trans ' + fmtUSD(tier2TrSample, 2) : (!hasMat && hasTrans ? fmtUSD(tier2TrSample, 2) : '')}`
+            ? `${q2} m³ → ${hasMat ? fmtUSD(tier2MatSample, 2) : ''}${hasMat && hasTrans && (Math.abs(tp) > 1e-6 || ta2 !== 0) ? ' + trans ' + fmtUSD(tier2TrSample, 2) : (!hasMat && hasTrans ? fmtUSD(tier2TrSample, 2) : '')}`
             : '—');
           setText('calc_total', sameUnit
             ? `${fmtUSD(up + tp, 2)} / ${matUnitDisp}`
@@ -135378,23 +135510,28 @@
     } else if (f === 'raw') {
       const pendRawEditRow = STATE.editingPendingRawId ? findRawPurchaseRecordById(STATE.editingPendingRawId) : null;
       if (pendRawEditRow) {
-        if (!(c.up > 0)) addErr('f_unitprice', 'Enter the final supplier invoice unit price above zero.');
+        if (!Number.isFinite(c.up) || Math.abs(c.up) <= 1e-6) addErr('f_unitprice', 'Enter the final supplier invoice unit price, not zero (negative for a reverse charge).');
         if (!c.owner) addErr('f_siteowner', 'Site owner (material payee) is required.');
         const pendRawOrigPre = Object.assign({}, pendRawEditRow);
+        const transEditedPend = Boolean(FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice'));
+        const effPendTp = transEditedPend ? c.tp : (pendRawEditRow.trans_unit_cost != null ? Number(pendRawEditRow.trans_unit_cost) : c.tp);
+        const effPendTr = transEditedPend ? c.tr : (pendRawEditRow.trans_cost != null ? Number(pendRawEditRow.trans_cost) : c.tr);
+        const effPendTransIndiff = transEditedPend ? Boolean(c.haulIsIndiff) : Boolean(pendRawEditRow.trans_indiff || c.haulIsIndiff);
         record = Object.assign({}, pendRawEditRow, {
           _pend_row_orig: pendRawOrigPre,
           company,
           date,
           rep_date: repDate,
           site_owner: c.owner || pendRawEditRow.site_owner,
+          transport_by: pendRawEditRow.transport_by || c.transportBy,
           discount: c.disc || 0,
           unit_cost: c.up,
           cost: c.mat,
-          trans_unit_cost: c.tp,
-          trans_cost: c.tr,
           mat_indiff: Boolean(c.matIsIndiff),
-          trans_indiff: Boolean(c.haulIsIndiff),
-          total: round2(c.mat + c.tr),
+          trans_unit_cost: effPendTp,
+          trans_cost: effPendTr,
+          trans_indiff: effPendTransIndiff,
+          total: round2(c.mat + effPendTr),
           price_pending: false,
           price_entered_manually: true,
           external_invoice: val('f_extinvoice'),
@@ -135474,10 +135611,12 @@
             } else if (c.tonGuard && c.tonGuard.blocked) {
               addErr('f_qty', c.tonGuard.hint);
             }
-            if ((c.up > 0 || c.pricePending) && !c.owner) addErr('f_siteowner', 'Site owner (material payee) is required.');
-            const skipMatAgreeOnStmt16Haul = Boolean(FORM_UI.stmt16RawSlipLock && FORM_UI.stmt16RawSlipLock.leg === 'transport' && !(c.up > 0));
+            const keepEditPendingR = Boolean(editCtx && editCtx.crKey === 'raw_purchases' && editCtx.orig && editCtx.orig.price_pending && Math.abs(c.up) <= 1e-6);
+            const effPricePendingR = Boolean(c.pricePending || keepEditPendingR);
+            if ((Math.abs(c.up) > 1e-6 || effPricePendingR) && !c.owner) addErr('f_siteowner', 'Site owner (material payee) is required.');
+            const skipMatAgreeOnStmt16Haul = Boolean(FORM_UI.stmt16RawSlipLock && FORM_UI.stmt16RawSlipLock.leg === 'transport' && Math.abs(c.up) <= 1e-6);
             const agrErrR = skipMatAgreeOnStmt16Haul ? '' : ticketAgreementCheck('raw', {
-              company, owner: c.owner, product: c.product, site: c.site, pricePending: Boolean(c.pricePending),
+              company, owner: c.owner, product: c.product, site: c.site, pricePending: effPricePendingR,
               date, repDate, effDate: (FORM_UI.repDateManual && val('f_repdate')) ? val('f_repdate') : date,
               orig: editCtx && editCtx.crKey === 'raw_purchases' ? editCtx.orig : null
             });
@@ -135498,7 +135637,9 @@
           }
           const origR = c.origin || syncOriginDispatchUI('raw', false);
           if (!isRetR && !isSuppDeliv && origR.originType === 'site' && !origR.originSite) addErr('f_origin_site', 'Starting Site is required when Starting Point is Other Site.');
-          const baseMethR = c.pricePending ? 'Credit' : (val('f_method') || 'Credit');
+          const keepEditPendingSaveR = Boolean(!isRetR && editCtx && editCtx.crKey === 'raw_purchases' && editCtx.orig && editCtx.orig.price_pending && Math.abs(c.up) <= 1e-6);
+          const effPricePendingSaveR = Boolean(!isRetR && (c.pricePending || keepEditPendingSaveR));
+          const baseMethR = effPricePendingSaveR ? 'Credit' : (val('f_method') || 'Credit');
           const retMethR = /^cash|^c\b/i.test(baseMethR) ? 'C Return' : 'CR Return';
           const effEstKmR = isRetR ? dispR.oneWayKm : origR.estKm;
           const effRtKmR = isRetR ? dispR.roundTripKm : origR.estRoundTripKm;
@@ -135528,11 +135669,11 @@
           const effUomR = isRetR ? ((matchedOutR && matchedOutR.uom) || c.uom || (c.prod ? c.prod.uom : 'm³')) : (c.uom || (c.prod ? c.prod.uom : 'm³'));
           const effQtyR = isRetR ? (matchedOutR ? Number(matchedOutR.qty || 0) : 0) : c.qty;
           const effDiscR = isRetR ? (matchedOutR ? Number(matchedOutR.discount || 0) : 0) : (c.disc || 0);
-          const effUpR = isRetR ? (matchedOutR ? Number(matchedOutR.unit_cost || 0) : 0) : (c.pricePending ? 0 : c.up);
-          const effMatR = isRetR ? (matchedOutR ? Number(matchedOutR.cost || 0) : 0) : (c.pricePending ? 0 : c.mat);
+          const effUpR = isRetR ? (matchedOutR ? Number(matchedOutR.unit_cost || 0) : 0) : (effPricePendingSaveR ? 0 : c.up);
+          const effMatR = isRetR ? (matchedOutR ? Number(matchedOutR.cost || 0) : 0) : (effPricePendingSaveR ? 0 : c.mat);
           const effTpR = isSuppDeliv ? 0 : (isRetR ? (matchedOutR ? Number(matchedOutR.trans_unit_cost || 0) : 0) : c.tp);
           const effTrR = isSuppDeliv ? 0 : (isRetR ? (matchedOutR ? Number(matchedOutR.trans_cost || 0) : 0) : c.tr);
-          const effTotR = isRetR ? (matchedOutR ? Number(matchedOutR.total || 0) : 0) : round2((c.pricePending ? 0 : c.mat) + effTrR);
+          const effTotR = isRetR ? (matchedOutR ? Number(matchedOutR.total || 0) : 0) : round2((effPricePendingSaveR ? 0 : c.mat) + effTrR);
           const effTransportByR = isSuppDeliv ? 'Supplier-delivered' : c.transportBy;
           const effTruckOwnerR = isSuppDeliv
             ? (val('f_truckowner') || c.owner || c.site)
@@ -135557,7 +135698,7 @@
             discount: effDiscR,
             unit_cost: effUpR,
             cost: effMatR,
-            ...(!isRetR && c.pricePending ? { price_pending: true } : {}),
+            price_pending: effPricePendingSaveR,
             trans_unit_cost: effTpR,
             trans_cost: effTrR,
             mat_indiff: Boolean(!isRetR && c.matIsIndiff),
@@ -135996,6 +136137,9 @@
       const tSizeV = (prTruck && val('f_trucksize')) ? num('f_trucksize') : null;
       const roundPrRate = v => { const n = Number(v || 0); return Number.isFinite(n) ? Number(n.toFixed(4)) : 0; };
       const up0 = prNoMatCharge ? 0 : roundPrRate(num('f_unitprice')), tp0 = roundPrRate(num('f_transunitprice'));
+      const allowNegPrRateSave = /^(Purchase Price \(Site\)|Purchase Price \(Supplier\)|Transport Price \(Site\))$/i.test(rt);
+      if (!allowNegPrRateSave && up0 < 0) addErr('f_unitprice', 'Material unit price cannot be negative.');
+      if (!allowNegPrRateSave && tp0 < 0) addErr('f_transunitprice', 'Transportation unit price cannot be negative.');
       const isSiteDelTransOrSize = rt === 'Sales (Delivery)' && Boolean(val('f_site')) && (tp0 !== 0 || (tSizeV != null && tSizeV > 0));
       if (prNoMatCharge && !prod) {
         addErr('f_product', 'Product / Grade is required for a No material charge agreement.');
@@ -138005,7 +138149,7 @@
         const isDispZeroedEdit = Boolean(record.removed_slip || (record.return_to_wtc && !record._post_as_paired_return && !isReturnTicket(orig)));
         const isHealedFlatTicket = Boolean((f === 'sales' || f === 'raw') && c && (c.corruptedFlatMat || c.corruptedFlatTrans));
         if (!anyPriceDriverEdited && !isDispZeroedEdit && !isHealedFlatTicket) {
-          ['unit_price', 'price', 'indiff_price', 'trans_unit_price', 'trans_indiff_price', 'trans_price', 'unit_cost', 'cost', 'trans_unit_cost', 'trans_cost', 'total', 'vat', 'vat_amount', 'net_amount', 'total_ttc', 'amount', 'daily_usd', 'extra_usd', 'usd_amount', 'lbp_amount', 'fx_rate', 'exchange_rate', 'mat_indiff', 'trans_indiff'].forEach(k => {
+          ['unit_price', 'price', 'indiff_price', 'trans_unit_price', 'trans_indiff_price', 'trans_price', 'unit_cost', 'cost', 'trans_unit_cost', 'trans_cost', 'total', 'vat', 'vat_amount', 'net_amount', 'total_ttc', 'amount', 'daily_usd', 'extra_usd', 'usd_amount', 'lbp_amount', 'fx_rate', 'exchange_rate', 'mat_indiff', 'trans_indiff', 'price_pending'].forEach(k => {
             if ((f === 'receipt' || f === 'settlement') && (k === 'usd_amount' || k === 'lbp_amount')) return;
             if (orig[k] !== undefined) record[k] = orig[k];
           });
@@ -138140,6 +138284,11 @@
       if (moneyChanged) {
         addErr($('f_amount') ? 'f_amount' : 'f_date', 'This row is one side of a Group Transfer. To change the amount, dates, settlement or companies, void the transfer and enter it again.');
       }
+    }
+    const voucherPersonHit = record ? voucherRefPersonFieldHit(crKey, record) : null;
+    if (voucherPersonHit) {
+      const vFid = ['f_' + voucherPersonHit.key, crKey === 'drivers' ? 'f_driver' : 'f_staff'].find(id => $(id)) || '';
+      addErr(vFid, VOUCHER_REF_AS_PERSON_MSG);
     }
     // A second copy at the keyboard (owner 2026-11-17): warn at Post, post once the box is ticked. An edit is checked
     // only when it changes what identifies the entry, and never against the entry it was already confirmed beside.
@@ -143564,7 +143713,7 @@
   function fmtUnpricedRateLabel(rate, uom) {
     const num = round4(rate);
     const hasSubCent = Math.abs(num - round2(num)) >= 0.00005;
-    const usdStr = hasSubCent ? `$${num.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}` : fmtUSD(num, 2);
+    const usdStr = hasSubCent ? `${num < 0 ? '-' : ''}$${Math.abs(num).toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}` : fmtUSD(num, 2);
     return `${usdStr}/${uom || 'm³'}`;
   }
 
@@ -143615,7 +143764,7 @@
         const isTrIndiff = typeof isTransIndiffRule === 'function' && isTransIndiffRule(r);
         const rate = isTrIndiff ? Number(ruleTransIndiffPrice(r) || 0) : Number(r.trans_unit_price ?? r.trans_price ?? 0);
         const ruleUom = isTrIndiff ? 'Truck' : normUnpricedQueueUom(r.rate_per || r.unit || 'm³');
-        if (!(rate > 0) || norm(ruleUom) !== targetUomNorm) continue;
+        if (!Number.isFinite(rate) || Math.abs(rate) <= 1e-6 || norm(ruleUom) !== targetUomNorm) continue;
         if (targetProdNorm) {
           if (rProdNorm && rProdNorm !== targetProdNorm) continue;
         } else if (rProdNorm) {
@@ -143642,7 +143791,7 @@
         const isMatIndiff = typeof isMatIndiffRule === 'function' && isMatIndiffRule(r);
         const rate = isMatIndiff ? Number(ruleIndiffPrice(r) || 0) : Number(r.unit_price ?? r.price ?? 0);
         const ruleUom = isMatIndiff ? 'Truck' : normUnpricedQueueUom(r.unit || 'm³');
-        if (!(rate > 0) || norm(ruleUom) !== targetUomNorm) continue;
+        if (!Number.isFinite(rate) || Math.abs(rate) <= 1e-6 || norm(ruleUom) !== targetUomNorm) continue;
 
         const rSiteObj = siteInfo(r.site || '');
         const rSupRaw = String(r.supplier || (rSiteObj && (rSiteObj.supplier || rSiteObj.site_owner)) || '').trim();
@@ -144156,7 +144305,7 @@
       }
     }
     const canSeeExpensesHint = (typeof seatLens === 'function') ? Boolean(seatLens().expenses) : true;
-    const hasStmtHint = Boolean(stmtHint && Number(stmtHint.billedRate) > 0 && canSeeExpensesHint);
+    const hasStmtHint = Boolean(stmtHint && Math.abs(Number(stmtHint.billedRate || 0)) > 1e-6 && canSeeExpensesHint);
     const lastSug = resolveUnpricedLastRateSuggestion({
       legMode: liveLegMode,
       company: liveCo,
@@ -144166,7 +144315,7 @@
       uom: liveUom
     });
     const curEnteredRate = Number(liveHaul ? val('f_transunitprice') : val('f_unitprice'));
-    const lastChipActive = Boolean(lastSug && curEnteredRate > 0 && Math.abs(curEnteredRate - Number(lastSug.rate)) < 0.00005);
+    const lastChipActive = Boolean(lastSug && Math.abs(curEnteredRate) > 1e-6 && Math.abs(curEnteredRate - Number(lastSug.rate)) < 0.00005);
 
     if (!hasStmtHint && !lastSug) {
       rowEl.hidden = true;
@@ -146733,7 +146882,7 @@
       const isBundRaw = isBundledRawTicket(row);
       const trBy = isBundRaw
         ? 'Company fleet'
-        : (row.transport_by === 'Third-party truck' || (!row.transport_by && row.truck_owner && norm(row.truck_owner) !== norm(rowCo)) ? 'Third-party truck' : 'Company fleet');
+        : (row.transport_by === 'Third-party truck' || (!row.transport_by && ((row.truck_owner && norm(row.truck_owner) !== norm(rowCo)) || Math.abs(Number(row.trans_cost || 0)) > 1e-6 || Math.abs(Number(row.trans_unit_cost || 0)) > 1e-6)) ? 'Third-party truck' : 'Company fleet');
       setModalControlVal('f_raw_bundled', isBundRaw ? '1' : '0');
       FORM_UI.rawSupplyModeManual = true;
       setModalControlVal('f_ticketno', row.ticket_no || '');
@@ -150184,7 +150333,7 @@
       }
       if (isBundledPr) {
         priceParts.push('Delivery Included by Supplier ($0 separate transport)');
-      } else if (isTransOnly || isFlatTrans || trVal > 0) {
+      } else if (isTransOnly || isFlatTrans || Math.abs(trVal) > 1e-6) {
         priceParts.push(isFlatTrans ? `Transportation Price: ${fmtUSD(trVal, 2)} / Truck Load` : `Transportation Unit Price: ${fmtUSD(trVal, 2)} / ${row.rate_per || row.unit || 'm³'}`);
       }
       const priceSummary = priceParts.join(' · ');
@@ -151076,7 +151225,7 @@
     const maskTaxTblCockpit = ['vat_invoices', 'vat_rates'].includes(key) && !genLens.tax;
     const maskNonPayrollCockpit = maskSupPrCockpit || maskCommPrCockpit || maskExpTblCockpit || maskBooksTblCockpit || maskPartnerTblCockpit || maskTaxTblCockpit;
     const prMoney = (key === 'price_rules' && !maskSupPrCockpit && !maskCommPrCockpit)
-      ? (Number(row.unit_price || 0) > 0 ? row.unit_price : (Number(row.trans_unit_price || 0) > 0 ? row.trans_unit_price : (ruleAnyIndiffPrice(row) ?? (isNoMatChargeRule(row) ? 0 : null))))
+      ? (Math.abs(Number(row.unit_price || 0)) > 1e-6 ? row.unit_price : (Math.abs(Number(row.trans_unit_price || 0)) > 1e-6 ? row.trans_unit_price : (ruleAnyIndiffPrice(row) ?? (isNoMatChargeRule(row) ? 0 : null))))
       : ((maskSupPrCockpit || maskCommPrCockpit) ? null : row.unit_price);
     const empMoney = (!maskPayrollCockpit && key === 'employments') ? empContractPackageUsd(row) : null;
     const empReimbMoney = (!maskPayrollCockpit && key === 'employments') ? empContractReimbUsd(row) : 0;
@@ -151770,7 +151919,7 @@
     const site = getStr('site');
     const owner = getStr('site_owner');
     const product = getStr('product');
-    const transportBy = getStr('transport_by') || (isBundledRawTicket(base) ? 'Supplier-delivered' : (origTransCost > 0 || origTuc > 0 ? 'Third-party truck' : 'Company fleet'));
+    const transportBy = getStr('transport_by') || (isBundledRawTicket(base) ? 'Supplier-delivered' : (Math.abs(origTransCost) > 1e-6 || Math.abs(origTuc) > 1e-6 ? 'Third-party truck' : 'Company fleet'));
     const isSuppDeliv = /^supplier[-\s]*delivered$/i.test(transportBy);
     const isCoFleet = /^company/i.test(transportBy);
     const isZeroSeparateHaul = isCoFleet || isSuppDeliv;
@@ -151822,13 +151971,13 @@
     const flatMatRef = matRule ? Number(ruleIndiffPrice(matRule) || 0) : (rawLpIsFlat ? Number(rawLpRule.indiff_price ?? rawLpRule.unit_price ?? rawLpRule.price ?? 0) : 0);
     const corruptedFlatMat = Boolean(
       !wordOnlySeat && !multiTruckMatSummary && resolvedRuleMatFlat
-      && origQty > 1.001 && origUc > 0
+      && origQty > 1.001 && Math.abs(origUc) > 1e-6
       && Math.abs(origUc - flatMatRef) <= 0.01
       && Math.abs(origCost - signedTicketLeg(origQty * origUc + Number(base.tier_adj || 0), origDisc)) <= 0.05
     );
     const corruptedFlatTrans = Boolean(
       !wordOnlySeat && !isZeroSeparateHaul && !multiTruckTransSummary && resolvedRuleTransFlat
-      && origQty > 1.001 && origTuc > 0
+      && origQty > 1.001 && Math.abs(origTuc) > 1e-6
       && Math.abs(origTuc - Number(ruleTransIndiffPrice(haulRule) || 0)) <= 0.01
       && Math.abs(origTransCost - round2(origQty * origTuc + Number(base.trans_tier_adj || 0))) <= 0.05
     );
@@ -152240,14 +152389,14 @@
           { key: 'product', label: 'Raw Material Grade *', type: 'combo', dl: 'dl_insp_products', sec: 2 },
           { key: 'site', label: 'Source Site *', type: 'combo', dl: 'dl_insp_sites', sec: 2 },
           { key: 'site_owner', label: 'Site Owner (Material Payee) *', type: 'combo', dl: 'dl_insp_suppliers', sec: 1 },
-          { key: 'transport_by', label: 'Transported By *', type: 'select', options: [['Company fleet', 'Company fleet (Own Truck)'], ['Third-party truck', 'Third-party truck (Hauler)'], ['Supplier-delivered', 'Supplier-delivered (Delivery Included)']], sec: 2, getVal: r => isBundledRawTicket(r) ? 'Supplier-delivered' : (r.transport_by || (Number(r.trans_cost || r.trans_unit_cost || 0) > 0 ? 'Third-party truck' : 'Company fleet')) },
-          { key: 'truck_owner', label: (row && !isBundledRawTicket(row) && (row.transport_by === 'Third-party truck' || Number(row.trans_cost || row.trans_unit_cost || 0) > 0)) ? 'Truck Owner (Hauler Payee) *' : 'Truck Owner (Hauler Payee)', type: 'combo', dl: 'dl_insp_suppliers', sec: 2 },
+          { key: 'transport_by', label: 'Transported By *', type: 'select', options: [['Company fleet', 'Company fleet (Own Truck)'], ['Third-party truck', 'Third-party truck (Hauler)'], ['Supplier-delivered', 'Supplier-delivered (Delivery Included)']], sec: 2, getVal: r => isBundledRawTicket(r) ? 'Supplier-delivered' : (r.transport_by || ((Math.abs(Number(r.trans_cost || 0)) > 1e-6 || Math.abs(Number(r.trans_unit_cost || 0)) > 1e-6) ? 'Third-party truck' : 'Company fleet')) },
+          { key: 'truck_owner', label: (row && !isBundledRawTicket(row) && (row.transport_by === 'Third-party truck' || Math.abs(Number(row.trans_cost || 0)) > 1e-6 || Math.abs(Number(row.trans_unit_cost || 0)) > 1e-6)) ? 'Truck Owner (Hauler Payee) *' : 'Truck Owner (Hauler Payee)', type: 'combo', dl: 'dl_insp_suppliers', sec: 2 },
           { key: 'truck', label: 'Truck *', type: 'combo', dl: 'dl_insp_equip', sec: 2 },
           { key: 'driver', label: (row && isBundledRawTicket(row)) ? 'Driver' : 'Driver *', type: 'combo', dl: 'dl_insp_drivers', sec: 2 },
           { key: 'qty', label: 'Quantity *', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³' },
-          { key: 'unit_cost', label: rpInitCalc && rpInitCalc.matIsFlat ? 'Material Cost ($ / Load)' : 'Material Unit Cost ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
-          { key: 'trans_unit_cost', label: rpInitCalc && rpInitCalc.transIsFlat ? 'Transport Cost ($ / Load)' : 'Transport Unit Cost ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
+          { key: 'unit_cost', label: rpInitCalc && rpInitCalc.matIsFlat ? 'Material Cost ($ / Load)' : 'Material Unit Cost ($)', type: 'number', step: '0.01', sec: 3 },
+          { key: 'trans_unit_cost', label: rpInitCalc && rpInitCalc.transIsFlat ? 'Transport Cost ($ / Load)' : 'Transport Unit Cost ($)', type: 'number', step: '0.01', sec: 3 },
           { key: 'discount', label: 'Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'method', label: 'Settlement Method *', type: 'select', options: [['Credit', 'Credit (AP)'], ['Cash', 'Cash']], sec: 3, getVal: r => r.method || 'Credit' },
           { key: 'external_invoice', label: 'Supplier Invoice #', type: 'text', sec: 3 },
@@ -152347,11 +152496,11 @@
         { key: 'supplier', label: 'Plant Owner / Beneficiary *', type: 'combo', dl: 'dl_insp_suppliers', sec: 1 },
         { key: 'product', label: 'Product / Grade *', type: 'combo', dl: 'dl_insp_products', sec: 2 },
         { key: 'unit', label: 'Commission Unit *', type: 'select', options: prUnitOpts, sec: 3, getVal: r => prNormUnit(r.unit || 'Ton') },
-        { key: 'unit_price', label: prRowIsMatFlat ? 'Commission Rate ($) *' : 'Commission Rate ($ / Unit) *', type: 'number', step: '0.0001', sec: 3, getVal: r => isMatIndiffRule(r) ? (ruleIndiffPrice(r) ?? '') : (r.unit_price ?? r.price ?? '') },
+        { key: 'unit_price', label: prRowIsMatFlat ? 'Commission Rate ($) *' : 'Commission Rate ($ / Unit) *', type: 'number', step: '0.0001', min: '0', sec: 3, getVal: r => isMatIndiffRule(r) ? (ruleIndiffPrice(r) ?? '') : (r.unit_price ?? r.price ?? '') },
         { key: 'start_date', label: 'Effective Start Date *', type: 'date', sec: 2 },
         { key: 'end_date', label: 'End Date (Blank = Open)', type: 'date', sec: 2 },
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
-      ] : (/^(Purchase Price \(Site\)|Transport Price \(Site\))$/i.test(String((row && row.rule_type) || '').trim()) ? [
+      ] : (/^(Purchase Price \(Site\)|Purchase Price \(Supplier\)|Transport Price \(Site\))$/i.test(String((row && row.rule_type) || '').trim()) ? [
         { key: 'rule_type', label: 'Material & Transport Rate Type *', type: 'select', options: ['Purchase Price (Site)', 'Transport Price (Site)'], sec: 1 },
         { key: 'includes_transport', label: 'Supplier Delivers (Delivery Included)', type: 'bool', sec: 1, getVal: r => isBundledRawPriceRule(r) },
         { key: 'supplier', label: 'Site Owner / Hauler *', type: 'combo', dl: 'dl_insp_suppliers', sec: 1 },
@@ -152380,9 +152529,9 @@
         { key: 'product', label: 'Product / Grade *', type: 'combo', dl: 'dl_insp_products', sec: 2 },
         { key: 'unit', label: 'Material Pricing Unit', type: 'select', options: prUnitOpts, sec: 3, getVal: r => isMatIndiffRule(r) ? 'Truck' : prNormUnit(r.unit || 'm³') },
         { key: 'rate_per', label: 'Transportation Pricing Unit', type: 'select', options: prUnitOpts, sec: 3, getVal: r => isTransIndiffRule(r) ? 'Truck' : prNormUnit(r.rate_per || 'm³') },
-        { key: 'unit_price', label: prRowIsMatFlat ? 'Material Price ($)' : 'Material Unit Price ($)', type: 'number', step: '0.0001', sec: 3, getVal: r => isMatIndiffRule(r) ? (ruleIndiffPrice(r) ?? '') : (r.unit_price ?? r.price ?? '') },
+        { key: 'unit_price', label: prRowIsMatFlat ? 'Material Price ($)' : 'Material Unit Price ($)', type: 'number', step: '0.0001', min: '0', sec: 3, getVal: r => isMatIndiffRule(r) ? (ruleIndiffPrice(r) ?? '') : (r.unit_price ?? r.price ?? '') },
         { key: 'no_material_charge', label: 'No material charge', type: 'bool', sec: 3, getVal: r => isNoMatChargeRule(r) },
-        { key: 'trans_unit_price', label: prRowIsTransFlat ? 'Transportation Price ($)' : 'Transportation Unit Price ($)', type: 'number', step: '0.0001', sec: 3, getVal: r => isTransIndiffRule(r) ? (ruleTransIndiffPrice(r) ?? '') : (r.trans_unit_price ?? r.trans_price ?? '') },
+        { key: 'trans_unit_price', label: prRowIsTransFlat ? 'Transportation Price ($)' : 'Transportation Unit Price ($)', type: 'number', step: '0.0001', min: '0', sec: 3, getVal: r => isTransIndiffRule(r) ? (ruleTransIndiffPrice(r) ?? '') : (r.trans_unit_price ?? r.trans_price ?? '') },
         { key: 'truck', label: 'Target Truck Plate (Optional)', type: 'combo', dl: 'dl_insp_equip', sec: 2 },
         { key: 'truck_size', label: 'Client Truck Size (m³)', type: 'number', step: '0.5', sec: 2 },
         { key: 'qty1', label: 'Tier 1 Truck Size (m³)', type: 'number', step: '0.5', sec: 3 },
@@ -157453,7 +157602,7 @@
         const otSel = $('insp_edit_overtime');
         const curTime = getModVal('time');
         const curDrv = getModVal('driver');
-        const origTrByDef = isBundledRawTicket(row) ? 'Supplier-delivered' : (row.transport_by || (Number(row.trans_cost || row.trans_unit_cost || 0) > 0 ? 'Third-party truck' : 'Company fleet'));
+        const origTrByDef = isBundledRawTicket(row) ? 'Supplier-delivered' : (row.transport_by || ((Math.abs(Number(row.trans_cost || 0)) > 1e-6 || Math.abs(Number(row.trans_unit_cost || 0)) > 1e-6) ? 'Third-party truck' : 'Company fleet'));
         const curTrBy = getModVal('transport_by') || origTrByDef;
         const isModSuppDeliv = /^supplier[-\s]*delivered$/i.test(curTrBy);
         const effDtOt = getModVal('rep_date') || getModVal('date') || row.rep_date || row.date || '';
@@ -158029,6 +158178,21 @@
             validationError = 'Tonnage Factor (t / m³) must be greater than 0.';
             return;
           }
+          if (isUserEdited && (key === 'sales_tickets' || key === 'raw_purchases') && fk === 'qty' && !isRemovedTicket(row) && !isReturnTicket(row) && !(Number(nextVal) > 0)) {
+            validationError = 'Quantity must be above zero.';
+            return;
+          }
+          if (isUserEdited && fDef.type === 'number' && nextVal !== null && nextVal !== '' && fDef.min != null && Number(nextVal) < Number(fDef.min) && fk !== 'latitude' && fk !== 'longitude') {
+            const lblClean = String(fDef.label || fk).replace(/\s*\*\s*$/, '');
+            validationError = fk === 'unit_price'
+              ? 'Material unit price cannot be negative.'
+              : (fk === 'trans_unit_price'
+                  ? 'Transportation unit price cannot be negative.'
+                  : (fk === 'discount'
+                      ? 'Settlement Discount cannot be negative.'
+                      : (Number(fDef.min) === 0 ? `${lblClean} cannot be negative.` : `${lblClean} must be at least ${fDef.min}.`)));
+            return;
+          }
           if (isUserEdited && (key === 'equipment' || key === 'company_equipment') && fk === 'capacity' && /^(truck|mixer)/i.test(($('insp_edit_type') && $('insp_edit_type').value) || row.type || (targetEqRow && targetEqRow.type) || 'Truck') && !(Number(nextVal) > 0)) {
             validationError = 'Box Capacity (m³) must be greater than 0 for trucks and mixers.';
             return;
@@ -158302,9 +158466,28 @@
             }
           }
         }
-        if (key === 'price_rules' && ('no_material_charge' in pendingUpdates || 'rule_type' in pendingUpdates || 'product' in pendingUpdates || 'unit_price' in pendingUpdates)) {
+        if (key === 'price_rules' && ('no_material_charge' in pendingUpdates || 'rule_type' in pendingUpdates || 'product' in pendingUpdates || 'unit_price' in pendingUpdates || 'trans_unit_price' in pendingUpdates)) {
           const candPr = Object.assign({}, row, pendingUpdates);
           const candRt = String(candPr.rule_type || '').trim();
+          const allowNegInspPr = /^(Purchase Price \(Site\)|Purchase Price \(Supplier\)|Transport Price \(Site\))$/i.test(candRt);
+          const candUp = 'unit_price' in pendingUpdates
+            ? Number(pendingUpdates.unit_price || 0)
+            : (isMatIndiffRule(row) ? Number(ruleIndiffPrice(row) || 0) : Number(row.unit_price ?? row.price ?? 0));
+          const candTp = 'trans_unit_price' in pendingUpdates
+            ? Number(pendingUpdates.trans_unit_price || 0)
+            : (isTransIndiffRule(row) ? Number(ruleTransIndiffPrice(row) || 0) : Number(row.trans_unit_price ?? row.trans_price ?? 0));
+          if (!allowNegInspPr && candUp < 0) {
+            toast('Material unit price cannot be negative.', 'err');
+            return;
+          }
+          if (!allowNegInspPr && candTp < 0) {
+            toast('Transportation unit price cannot be negative.', 'err');
+            return;
+          }
+          if (/^Commission$/i.test(candRt) && !(candUp > 0)) {
+            toast('Commission rate ($ / unit) must be above zero.', 'err');
+            return;
+          }
           const candProd = String(candPr.product || '').trim();
           const candNmcRaw = candPr.no_material_charge === true || candPr.no_material_charge === 1 || candPr.no_material_charge === '1' || /^yes$/i.test(String(candPr.no_material_charge || '').trim());
           const explicitNmcTrue = 'no_material_charge' in pendingUpdates && candNmcRaw;
@@ -158339,7 +158522,7 @@
         if ((key === 'sales_tickets' || key === 'raw_purchases') && ['customer', 'product', 'site', 'site_owner', 'sale_type', 'date', 'rep_date', 'company', 'unit_cost', 'price_pending'].some(k => k in pendingUpdates)) {
           const cand = Object.assign({}, row, pendingUpdates);
           const isSalesT = key === 'sales_tickets';
-          const candPending = !isSalesT && Boolean('price_pending' in pendingUpdates ? pendingUpdates.price_pending : row.price_pending) && !(Number(pendingUpdates.unit_cost) > 0);
+          const candPending = !isSalesT && Boolean('price_pending' in pendingUpdates ? pendingUpdates.price_pending : row.price_pending) && !(Math.abs(Number(pendingUpdates.unit_cost || 0)) > 1e-6);
           const agrErrI = ticketAgreementCheck(isSalesT ? 'sales' : 'raw', {
             company: cand.company, customer: cand.customer, product: cand.product, site: cand.site, owner: cand.site_owner,
             saleType: cand.sale_type || 'Delivery', pricePending: candPending,
@@ -158391,7 +158574,7 @@
             }
           } else if ('unit_price' in pendingUpdates && !isMatIndiffRule(inspCandRow)) {
             const upCand = Number(inspCandRow.unit_price || 0);
-            inspCandRow.price = (Number.isFinite(upCand) && upCand > 0) ? upCand : null;
+            inspCandRow.price = (Number.isFinite(upCand) && Math.abs(upCand) > 1e-6) ? upCand : null;
           }
         }
         // A price agreement change shows the exact tickets it re-prices before it is saved (owner 2026-11-20), as
@@ -158619,12 +158802,14 @@
           row.cost = rawCalc.cost;
           row.trans_cost = rawCalc.transCost;
           row.total = rawCalc.total;
-          if (Number(row.unit_cost || 0) > 0 && row.price_pending) {
+          if (Math.abs(Number(row.unit_cost || 0)) > 1e-6 && row.price_pending) {
             row.price_pending = false;
             changedCount++;
           }
-          if (rawCalc.matEdited || rawCalc.transEdited) {
+          if (rawCalc.matEdited || rawCalc.corruptedFlatMat) {
             row.mat_indiff = Boolean(rawCalc.matIsFlat);
+          }
+          if (rawCalc.transEdited || rawCalc.corruptedFlatTrans) {
             row.trans_indiff = Boolean(rawCalc.transIsFlat);
           }
           if (!isSaveWordOnly && !isInspPinOnlySeat && (rawCalc.corruptedFlatMat || rawCalc.corruptedFlatTrans)) {
@@ -158920,8 +159105,8 @@
             if (isTransOnlyPr) row.indiff_price = null;
           }
             const effUpSave = Number(row.unit_price || 0);
-            row.total1 = (row.qty1 != null && effUpSave > 0) ? round2(Number(row.qty1) * effUpSave + Number(row.adj1 || 0)) : null;
-            row.total2 = (row.qty2 != null && effUpSave > 0) ? round2(Number(row.qty2) * effUpSave + Number(row.adj2 || 0)) : null;
+            row.total1 = (row.qty1 != null && Math.abs(effUpSave) > 1e-6) ? round2(Number(row.qty1) * effUpSave + Number(row.adj1 || 0)) : null;
+            row.total2 = (row.qty2 != null && Math.abs(effUpSave) > 1e-6) ? round2(Number(row.qty2) * effUpSave + Number(row.adj2 || 0)) : null;
           }
         } else if (key === 'equipment_defects') {
           if (!isDefectOpen(row)) {
@@ -161469,7 +161654,7 @@
           const rEdMs = _stampMs(_lastPreVoidEditTs(r));
           const curEdMs = _stampMs(_lastPreVoidEditTs(cur));
           const sameModNewerServerEdit = Boolean(rModTs && (rModTs === curModTs || (rModMs > 0 && rModMs === curModMs)) && rEdMs > curEdMs);
-          const completedPending = (cur.price_pending && !r.price_pending && Number(r.amount ?? r.total ?? 0) > 0)
+          const completedPending = (cur.price_pending && !r.price_pending && (Math.abs(Number(r.amount ?? r.total ?? 0)) > 1e-6 || Math.abs(Number(r.unit_cost ?? r.unit_price ?? 0)) > 1e-6 || Math.abs(Number(r.cost ?? r.price ?? 0)) > 1e-6))
             || (cur.salary_pending && !r.salary_pending && Number(r.amount || 0) > 0)
             || (!cur.out_time && Boolean(r.out_time))
             || (Array.isArray(r.adj_windows) && (!Array.isArray(cur.adj_windows) || r.adj_windows.length > cur.adj_windows.length));
@@ -174658,6 +174843,7 @@
     STATE.cashflowBehind = null;
     STATE.sourceBehind = null;
     STATE.changedEntries = null;
+    STATE.rowStoreHealth = null;
     STATE.devicesHolding = null;
     STATE.devicesMinSyncShellVer = '';
     _cloudStoreHealthSnap = null;
@@ -174911,6 +175097,7 @@
     STATE.cashflowBehind = null;
     STATE.sourceBehind = null;
     STATE.changedEntries = null;
+    STATE.rowStoreHealth = null;
     STATE.devicesHolding = null;
     STATE.devicesMinSyncShellVer = '';
     _cloudStoreHealthSnap = null;
@@ -175624,6 +175811,7 @@
       STATE.cashflowBehind = null;
       STATE.sourceBehind = null;
       STATE.changedEntries = null;
+      STATE.rowStoreHealth = null;
     }
     if (isMobPhoneViewport() && isPocketBriefAutoEnabled() && canUsePocketBrief(finalAuthedUser)) {
       openPocketBrief({ fromLogin: true });
@@ -217946,6 +218134,11 @@
       STATE.shown = {};
       STATE.pbiTablePage = {};
       rerenderAnchoredPayrollBar(barEl);
+    }));
+    container.querySelectorAll('[data-sync-health-reset]').forEach(el => el.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      resetSyncHealth();
     }));
     container.querySelectorAll('[data-behind-day]').forEach(el => el.addEventListener('click', ev => {
       ev.preventDefault();

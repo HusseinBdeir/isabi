@@ -5105,6 +5105,7 @@ button.cockpit-pill-tag.cf-tieout-pill:focus-visible { outline: 2px solid var(--
 .cf-behind-note .cf-behind-day:hover { background: var(--warn-bg); }
 .cf-behind-note .cf-behind-day:focus-visible { outline: 2px solid var(--brass); outline-offset: 1px; }
 .cf-behind-note .cf-behind-day.is-active { background: var(--brass); border-color: var(--brass); color: #1A1408; }
+.cf-behind-note .cf-behind-day[disabled] { opacity: .55; cursor: default; }
 .cf-behind-note .cf-behind-co { unicode-bidi: isolate; }
 .cf-behind-note .cf-behind-co-name,
 .cf-behind-note .cf-behind-party { unicode-bidi: plaintext; }
