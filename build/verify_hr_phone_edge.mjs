@@ -155,6 +155,61 @@ async function createTestContext({ strippedLegacy = false } = {}) {
   const wtcSupTok = await signEdgeSession({
     sid: 'sess_wtc_1', sub: 'u3', email: 'sup.wtc@example.test', role: 'Supervisor + Entry', companies: 'WTC'
   }, env);
+  d1.db.prepare(
+    "INSERT INTO users (id, full_name, email, role, companies, pbi_access, statements_access, custom_perms, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run('u4', 'WTC Sales', 'sales.wtc@example.test', 'Sales', 'WTC', 'partial', 'partial', '{}', 'Active');
+  d1.db.prepare(
+    "INSERT INTO users (id, full_name, email, role, companies, pbi_access, statements_access, custom_perms, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run('u5', 'AP Only Custom', 'ap.wtc@example.test', 'Custom', 'WTC', 'custom', 'custom', JSON.stringify({
+    rights: { read_ops: false, read_fin: false, enter_accounting: true, enter_master: false, enter_payroll_jv: false, modify_text: true, modify_data: true },
+    dashboards: { dash_expenses_vat: true, dash_payroll_hr: false }
+  }), 'Active');
+  d1.db.prepare(
+    "INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies, logged_in_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).run('sess_sales_1', 'u4', 'sales.wtc@example.test', 'WTC Sales', 'Sales', 'WTC', '2026-11-15T10:00:00Z');
+  d1.db.prepare(
+    "INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies, logged_in_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).run('sess_ap_1', 'u5', 'ap.wtc@example.test', 'AP Only Custom', 'Custom', 'WTC', '2026-11-15T10:00:00Z');
+  const salesTok = await signEdgeSession({
+    sid: 'sess_sales_1', sub: 'u4', email: 'sales.wtc@example.test', role: 'Sales', companies: 'WTC'
+  }, env);
+  const apCustomTok = await signEdgeSession({
+    sid: 'sess_ap_1', sub: 'u5', email: 'ap.wtc@example.test', role: 'Custom', companies: 'WTC'
+  }, env);
+  d1.db.prepare(
+    "INSERT INTO users (id, full_name, email, role, companies, pbi_access, statements_access, custom_perms, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run('u6', 'Fin Only Custom', 'fin.wtc@example.test', 'Custom', 'WTC', 'custom', 'custom', JSON.stringify({
+    rights: { read_ops: false, read_fin: true, enter_accounting: false, enter_master: false, enter_payroll_jv: false },
+    dashboards: { dash_financial_gl: true, dash_payroll_hr: false }
+  }), 'Active');
+  d1.db.prepare(
+    "INSERT INTO users (id, full_name, email, role, companies, pbi_access, statements_access, custom_perms, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run('u7', 'WTC Viewer', 'viewer.wtc@example.test', 'Viewer', 'WTC', 'partial', 'partial', '{}', 'Active');
+  d1.db.prepare(
+    "INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies, logged_in_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).run('sess_fin_1', 'u6', 'fin.wtc@example.test', 'Fin Only Custom', 'Custom', 'WTC', '2026-11-15T10:00:00Z');
+  d1.db.prepare(
+    "INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies, logged_in_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).run('sess_view_1', 'u7', 'viewer.wtc@example.test', 'WTC Viewer', 'Viewer', 'WTC', '2026-11-15T10:00:00Z');
+  const finCustomTok = await signEdgeSession({
+    sid: 'sess_fin_1', sub: 'u6', email: 'fin.wtc@example.test', role: 'Custom', companies: 'WTC'
+  }, env);
+  const viewerTok = await signEdgeSession({
+    sid: 'sess_view_1', sub: 'u7', email: 'viewer.wtc@example.test', role: 'Viewer', companies: 'WTC'
+  }, env);
+  d1.db.prepare(
+    "INSERT INTO users (id, full_name, email, role, companies, pbi_access, statements_access, custom_perms, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run('u8', 'Master NoStaff', 'master.nostaff@example.test', 'Custom', 'ALL', 'custom', 'custom', JSON.stringify({
+    tables: { staff_members: false },
+    rights: { read_ops: true, enter_master: true, modify_text: true, modify_data: true },
+    dashboards: { dash_payroll_hr: false }
+  }), 'Active');
+  d1.db.prepare(
+    "INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies, logged_in_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).run('sess_mns_1', 'u8', 'master.nostaff@example.test', 'Master NoStaff', 'Custom', 'ALL', '2026-11-15T10:00:00Z');
+  const masterNoStaffTok = await signEdgeSession({
+    sid: 'sess_mns_1', sub: 'u8', email: 'master.nostaff@example.test', role: 'Custom', companies: 'ALL'
+  }, env);
 
   async function callEdge(method, pathAndQuery, body = null, headers = {}, envOverride = null) {
     const fullUrl = `https://isabisystems.com${pathAndQuery}`;
@@ -180,7 +235,7 @@ async function createTestContext({ strippedLegacy = false } = {}) {
     return { status: res.status, headers: res.headers, text, json };
   }
 
-  return { d1, bucket, env, ownerTok, wtcSupTok, callEdge };
+  return { d1, bucket, env, ownerTok, wtcSupTok, salesTok, apCustomTok, finCustomTok, viewerTok, masterNoStaffTok, callEdge };
 }
 
 try {
@@ -833,6 +888,111 @@ try {
       r2File0: stkR2Get.json?.session?.pages?.[0]?.fileName,
       r2Slip0: stkR2Get.json?.session?.pages?.[0]?.stackSlip,
       badSvgStatus: badSvgPost.status
+    }
+  );
+
+  // 9. Permanent /api/blobs HR ID scope (`docScope: 'hr_id'`) RBAC, RLS, overwrite protection & demo denial
+  const hrBlobId = 'hr-id-wtc-' + Date.now();
+  const apBlobId = 'ap-inv-wtc-' + Date.now();
+  const hrPostOk = await ctx.callEdge('POST', '/app/api/blobs', {
+    id: hrBlobId, dataUrl: TINY_PNG_DATA_URL, company: 'WTC', docScope: 'hr_id'
+  }, { 'X-ISABI-Session': ctx.wtcSupTok });
+  const apPostOk = await ctx.callEdge('POST', '/app/api/blobs', {
+    id: apBlobId, dataUrl: TINY_PNG_DATA_URL, company: 'WTC', docScope: ''
+  }, { 'X-ISABI-Session': ctx.apCustomTok });
+  const hrGetOk = await ctx.callEdge('GET', `/app/api/blobs?id=${encodeURIComponent(hrBlobId)}`, null, { 'X-ISABI-Session': ctx.wtcSupTok });
+  const hrSalesGet403 = await ctx.callEdge('GET', `/app/api/blobs?id=${encodeURIComponent(hrBlobId)}`, null, { 'X-ISABI-Session': ctx.salesTok });
+  const hrApGet403 = await ctx.callEdge('GET', `/app/api/blobs?id=${encodeURIComponent(hrBlobId)}`, null, { 'X-ISABI-Session': ctx.apCustomTok });
+  const apApGet200 = await ctx.callEdge('GET', `/app/api/blobs?id=${encodeURIComponent(apBlobId)}`, null, { 'X-ISABI-Session': ctx.apCustomTok });
+  const hrApOverwrite403 = await ctx.callEdge('POST', '/app/api/blobs', {
+    id: hrBlobId, dataUrl: TINY_PNG_DATA_URL, company: 'WTC', docScope: ''
+  }, { 'X-ISABI-Session': ctx.apCustomTok });
+  const hrSalesPost403 = await ctx.callEdge('POST', '/app/api/blobs', {
+    id: 'hr-sales-' + Date.now(), dataUrl: TINY_PNG_DATA_URL, company: 'WTC', docScope: 'hr_id'
+  }, { 'X-ISABI-Session': ctx.salesTok });
+  const hrApDel403 = await ctx.callEdge('DELETE', `/app/api/blobs?id=${encodeURIComponent(hrBlobId)}`, null, { 'X-ISABI-Session': ctx.apCustomTok });
+  const hrFinGet403 = await ctx.callEdge('GET', `/app/api/blobs?id=${encodeURIComponent(hrBlobId)}`, null, { 'X-ISABI-Session': ctx.finCustomTok });
+  const hrSalesRec403 = await ctx.callEdge('GET', '/app/api/records?table=staff_members&company=WTC', null, { 'X-ISABI-Session': ctx.salesTok });
+  const hrApRec403 = await ctx.callEdge('GET', '/app/api/records?table=staff_members&company=WTC', null, { 'X-ISABI-Session': ctx.apCustomTok });
+  const hrFinRec403 = await ctx.callEdge('GET', '/app/api/records?table=staff_members&company=WTC', null, { 'X-ISABI-Session': ctx.finCustomTok });
+  const viewerInitQr403 = await ctx.callEdge('POST', '/app/api/phone-scan', {
+    sid: 'ps_view_' + Date.now(), k: 'tok_view_1', op: 'init_id_card', company: 'WTC'
+  }, { 'X-ISABI-Session': ctx.viewerTok, 'CF-Connecting-IP': '198.51.100.91' });
+  const salesInitQr403 = await ctx.callEdge('POST', '/app/api/phone-scan', {
+    sid: 'ps_sales_' + Date.now(), k: 'tok_sales_1', op: 'init_id_card', company: 'WTC'
+  }, { 'X-ISABI-Session': ctx.salesTok, 'CF-Connecting-IP': '198.51.100.92' });
+  await ctx.callEdge('POST', '/app/api/sync', {
+    op: 'patch',
+    patch: {
+      mfg_web_store: {
+        minShellVer: MIN_SYNC_SHELL_VER,
+        customRecords: {
+          staff_members: [{ id: 'sm-pii-edge', name: 'Rami Pii Test', company: 'WTC', reference: '0004455', status: 'Active' }]
+        }
+      }
+    }
+  }, { 'X-ISABI-Session': ctx.ownerTok });
+  const salesSync = await ctx.callEdge('POST', '/app/api/sync', { op: 'get_mfg' }, { 'X-ISABI-Session': ctx.salesTok });
+  const salesSyncStaffLen = ((salesSync.json?.docs?.mfg_web_store?.customRecords || {}).staff_members || []).length;
+  const masterRecCreate403 = await ctx.callEdge('POST', '/app/api/records', {
+    table: 'staff_members',
+    record: { id: 'sm-mns-blocked-1', name: 'Blocked Write Staff', company: 'WTC', status: 'Active' }
+  }, { 'X-ISABI-Session': ctx.masterNoStaffTok });
+  const masterRecVoid403 = await ctx.callEdge('POST', '/app/api/records', {
+    table: 'staff_members',
+    record: { id: 'sm-pii-edge', voided: true, void_reason: 'Unauthorized overwrite' }
+  }, { 'X-ISABI-Session': ctx.masterNoStaffTok });
+  await ctx.callEdge('POST', '/app/api/sync', {
+    op: 'patch',
+    patch: {
+      mfg_web_store: {
+        minShellVer: MIN_SYNC_SHELL_VER,
+        customRecords: {
+          staff_members: [{ id: 'sm-mns-sync-blocked', name: 'Blocked Sync Staff', company: 'WTC', status: 'Active' }]
+        }
+      }
+    }
+  }, { 'X-ISABI-Session': ctx.masterNoStaffTok });
+  const ownerSyncAfter = await ctx.callEdge('POST', '/app/api/sync', { op: 'get_mfg' }, { 'X-ISABI-Session': ctx.ownerTok });
+  const ownerStaffAfter = ((ownerSyncAfter.json?.docs?.mfg_web_store?.customRecords || {}).staff_members || []);
+  const masterSyncPersisted = ownerStaffAfter.some(r => r && r.id === 'sm-mns-sync-blocked');
+  const ownerStaffPreserved = ownerStaffAfter.some(r => r && r.id === 'sm-pii-edge');
+  const hrDemoGet403 = await ctx.callEdge('GET', `/app/api/blobs?id=${encodeURIComponent(hrBlobId)}`, null, {
+    'X-ISABI-Session': ctx.ownerTok, 'X-ISABI-Demo': '1'
+  });
+  const hrSvg400 = await ctx.callEdge('POST', '/app/api/blobs', {
+    id: 'hr-svg-' + Date.now(),
+    dataUrl: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg==',
+    company: 'WTC',
+    docScope: 'hr_id'
+  }, { 'X-ISABI-Session': ctx.ownerTok });
+  const hrOwnerDel200 = await ctx.callEdge('DELETE', `/app/api/blobs?id=${encodeURIComponent(hrBlobId)}`, null, { 'X-ISABI-Session': ctx.ownerTok });
+
+  ok('9. /api/blobs docScope="hr_id", /api/records staff_members, /api/sync & init_id_card enforce strict RBAC across Sales, Fin-Only, AP-Custom, Viewer & Demo',
+    hrPostOk.status === 200
+    && hrPostOk.json?.docScope === 'hr_id'
+    && apPostOk.status === 200
+    && hrGetOk.status === 200 && hrGetOk.json?.found === true && hrGetOk.json?.docScope === 'hr_id'
+    && hrSalesGet403.status === 403
+    && hrApGet403.status === 403
+    && hrFinGet403.status === 403
+    && hrSalesRec403.status === 403
+    && hrApRec403.status === 403
+    && hrFinRec403.status === 403
+    && viewerInitQr403.status === 403
+    && salesInitQr403.status === 403
+    && salesSync.status === 200 && salesSyncStaffLen === 0
+    && masterRecCreate403.status === 403 && masterRecVoid403.status === 403
+    && !masterSyncPersisted && ownerStaffPreserved
+    && apApGet200.status === 200 && apApGet200.json?.found === true
+    && hrApOverwrite403.status === 403
+    && hrSalesPost403.status === 403
+    && hrApDel403.status === 403
+    && hrDemoGet403.status === 403
+    && hrSvg400.status === 400
+    && hrOwnerDel200.status === 200,
+    {
+      statuses: [hrPostOk.status, apPostOk.status, hrGetOk.status, hrSalesGet403.status, hrApGet403.status, hrFinGet403.status, hrSalesRec403.status, hrApRec403.status, hrFinRec403.status, viewerInitQr403.status, salesInitQr403.status, salesSyncStaffLen, apApGet200.status, hrApOverwrite403.status, hrSalesPost403.status, hrApDel403.status, hrDemoGet403.status, hrSvg400.status, hrOwnerDel200.status]
     }
   );
 
