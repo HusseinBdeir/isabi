@@ -533,7 +533,7 @@
 
   function summarizeRawList(ctx, rows) {
     let loads = 0, otLoads = 0, ownLoads = 0, haulerLoads = 0;
-    let matCost = 0, haulCost = 0, totalCost = 0, m3 = 0, tons = 0, discUsd = 0;
+    let matCost = 0, haulCost = 0, totalCost = 0, m3 = 0, tons = 0, discUsd = 0, sitePaid = 0;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       loads += 1;
@@ -541,6 +541,8 @@
       if (r.transport_by === 'Company fleet') ownLoads += 1;
       else haulerLoads += 1;
       const mat = Number(r.cost || 0);
+      // Site Pays Us: a material leg below zero is money the site pays us (it stays inside matCost).
+      if (mat < 0) sitePaid -= mat;
       const haul = Number(r.trans_cost || 0);
       const tot = Number(r.total != null ? r.total : (mat + haul));
       matCost += mat;
@@ -557,6 +559,7 @@
       ownLoads,
       haulerLoads,
       matCost: ctx.round2(matCost),
+      sitePaid: ctx.round2(sitePaid),
       haulCost: ctx.round2(haulCost),
       totalCost: ctx.round2(totalCost),
       discUsd: ctx.round2(discUsd),
@@ -596,6 +599,9 @@
     else if (rt === 'Purchase Price (Site)') badge = 'Material Buy';
     else if (rt === 'Transport Price (Site)') badge = 'Material Trans';
     else if (/^commission$/i.test(rt)) badge = 'Commission';
+    // Site Pays Us: a purchase rate below zero (per unit, or per truck load) is what the site pays us.
+    const sitePays = (rt === 'Purchase Price (Site)' || rt === 'Purchase Price (Supplier)') && (up < 0 || (!(Math.abs(up) > 0) && ind < 0));
+    if (sitePays) badge = 'Site Pays Us';
 
     const party = r.customer || r.supplier || r.site || r.product || 'General';
     const subBits = [];
@@ -603,11 +609,14 @@
     if (r.site && r.site !== party) subBits.push(r.site);
     const rateBits = [];
     if (up > 0) rateBits.push(`${ctx.fmtUSD(up, Number.isInteger(up) ? 0 : 2)}/${uom}`);
+    else if (sitePays && up < 0) rateBits.push(`${ctx.fmtUSD(-up, Number.isInteger(up) ? 0 : 2)}/${uom}`);
     if (tp > 0) rateBits.push(`Trans ${ctx.fmtUSD(tp, Number.isInteger(tp) ? 0 : 2)}/${uom}`);
     if (!rateBits.length && ind > 0) rateBits.push(`Flat ${ctx.fmtUSD(ind, 0)}/Truck`);
+    else if (!rateBits.length && sitePays && ind < 0) rateBits.push(`Flat ${ctx.fmtUSD(-ind, 0)}/Truck`);
     return {
       badge,
       party,
+      sitePays,
       sub: subBits.join(' · '),
       primaryRate: rateBits[0] || 'Custom Rate',
       haulRate: rateBits.length > 1 ? `+${rateBits.slice(1).join(' ')}` : '',
@@ -2126,7 +2135,7 @@
       const taStamp = getTaStamp('raw_purchases', r);
       stream.push({
         rkey: 'raw_purchases', rid: r.id, company: r.company || 'WTC',
-        group: 'raw', kindCls: 'raw', kindLbl: 'Material',
+        group: 'raw', kindCls: 'raw', kindLbl: 'Material', isSitePays: Number(r.cost || 0) < 0 && !r.price_pending && !/^(C Return|CR Return|Cash Return|Credit Return|Free|Remove|Config)$/.test(String(r.method || '').trim()) && !(r.return_to_wtc === true && r.in_place_return === true),
         isAfterHours: isAh, isOvertime: Boolean(r.overtime), isPendingPrice: Boolean(r.price_pending), isRepShifted: hasRepShift(r), isTurnaround: Boolean(taStamp && taStamp.turnaround_flagged), turnaroundStamp: taStamp, repDate: repDateOf(r), txDate: txDateOf(r), time: String(r.time || '').slice(0, 5),
         ref: r.ticket_no ? `#${r.ticket_no}` : compactRef(r.name, r.id, 'R'),
         party: capField('supplier', r.site_owner || r.truck_owner || r.site || 'Material Source', 'raw_purchases'), detail: [capField('product', r.product, 'raw_purchases'), capField('site', r.site, 'raw_purchases'), capField('truck', r.truck, 'raw_purchases')].filter(Boolean).join(' · '),
@@ -3013,7 +3022,7 @@
       <div class="dops-stat-strip-3 dops-substrip">
         <div class="dops-stat-box" data-dops-open-drawer="raw">
           <small>Raw Material (${fmtNum(dm.rawSum.loads)} loads)</small>
-          <b>${fmtUSD(dm.rawSum.matCost, 0)} <span class="dops-stat-muted">· ${fmtNum(dm.rawSum.m3, 0)} m³ (${fmtNum(dm.rawSum.tons, 0)} t)</span></b>
+          <b>${fmtUSD(dm.rawSum.matCost, 0)} <span class="dops-stat-muted">· ${fmtNum(dm.rawSum.m3, 0)} m³ (${fmtNum(dm.rawSum.tons, 0)} t)</span>${Number(dm.rawSum.sitePaid || 0) > 0.5 ? ` <span class="dops-stat-muted dops-site-paid" data-ui-tip="Money sites pay us to take their material. It is already taken off the material cost.">· <span>Sites Paid Us</span> <span data-no-i18n="1">${fmtUSD(dm.rawSum.sitePaid, 0)}</span></span>` : ''}</b>
         </div>
         <div class="dops-stat-box" data-dops-open-drawer="raw">
           <small>Transport (Own vs Haulers)</small>
@@ -3252,8 +3261,8 @@
                       <small class="dops-cell-sub">Own ${fmtNum(q.ownLoads)} · Haulers ${fmtNum(q.haulerLoads)}${q.haulersTxt ? ` (${esc(String(q.haulersTxt).split(',').map(h => capField('supplier', h.trim(), 'raw_purchases')).join(', '))})` : ''}</small>
                     </td>
                     <td class="r">
-                      <strong>${fmtUSD(q.totalCost, 0)}</strong>
-                      <small class="dops-cell-sub">Material ${fmtUSD(q.matCost, 0)} · Transport ${fmtUSD(q.haulCost, 0)}</small>
+                      ${(q.matCost < 0 && q.totalCost < 0) ? `<span class="dops-site-pays-badge">Net Received</span><strong data-no-i18n="1">${fmtUSD(-q.totalCost, 0)}</strong>` : `<strong>${fmtUSD(q.totalCost, 0)}</strong>`}
+                      <small class="dops-cell-sub">${q.matCost < 0 ? `Received ${fmtUSD(-q.matCost, 0)}` : `Material ${fmtUSD(q.matCost, 0)}`} · Transport ${fmtUSD(q.haulCost, 0)}</small>
                     </td>
                   </tr>
                   ${subTkts.map(t => {
@@ -3279,7 +3288,7 @@
                           </div>
                         </td>
                         <td class="dops-trunc"><b>${fmtNum(m3, m3 % 1 ? 1 : 0)}m³</b> · ${esc(haulerTag.trim())}</td>
-                        <td class="r"><strong>${fmtUSD(tot, 0)}</strong> <small style="color:var(--muted)">Material ${fmtUSD(mat, 0)} · Transport ${fmtUSD(haul, 0)}</small></td>
+                        <td class="r">${(mat < 0 && tot < 0) ? `<span class="dops-site-pays-badge">Net Received</span><strong data-no-i18n="1">${fmtUSD(-tot, 0)}</strong>` : `<strong>${fmtUSD(tot, 0)}</strong>`} <small style="color:var(--muted)">${mat < 0 ? `Received ${fmtUSD(-mat, 0)}` : `Material ${fmtUSD(mat, 0)}`} · Transport ${fmtUSD(haul, 0)}</small></td>
                       </tr>
                     `;
                   }).join('')}
@@ -3292,7 +3301,7 @@
                   <tr class="rrow" data-rkey="price_rules" data-rid="${esc(String(pr.id || ''))}">
                     <td class="dops-trunc"><span class="dops-kind rule">New</span> <strong>${esc(info.party)}</strong></td>
                     <td class="dops-trunc">${esc(info.sub || pr.rule_type || 'Agreement')}</td>
-                    <td class="r"><strong>${esc(info.primaryRate)}</strong>${info.haulRate ? `<small class="dops-cell-sub">${esc(info.haulRate)}</small>` : ''}</td>
+                    <td class="r">${info.sitePays ? '<span class="dops-site-pays-badge" data-ui-tip="The site pays us this rate to take the material. It is money owed to us, not a cost.">Site Pays Us</span>' : ''}<strong>${esc(info.primaryRate)}</strong>${info.haulRate ? `<small class="dops-cell-sub">${esc(info.haulRate)}</small>` : ''}</td>
                   </tr>
                 `;
               }).join('')}
@@ -3302,7 +3311,7 @@
                   <tr class="rrow" data-rkey="price_rules" data-rid="${esc(String(ru.rule.id || ''))}">
                     <td class="dops-trunc"><span class="dops-kind cash">Agreed</span> <strong>${esc(info.party)}</strong></td>
                     <td class="dops-trunc">${esc(info.sub || info.badge)} (${fmtNum(ru.loads)} ${ru.loads === 1 ? 'load' : 'loads'})</td>
-                    <td class="r"><strong>${esc(info.primaryRate)}</strong>${info.haulRate ? `<small class="dops-cell-sub">${esc(info.haulRate)}</small>` : ''}</td>
+                    <td class="r">${info.sitePays ? '<span class="dops-site-pays-badge" data-ui-tip="The site pays us this rate to take the material. It is money owed to us, not a cost.">Site Pays Us</span>' : ''}<strong>${esc(info.primaryRate)}</strong>${info.haulRate ? `<small class="dops-cell-sub">${esc(info.haulRate)}</small>` : ''}</td>
                   </tr>
                 `;
               }).join('')}
@@ -4934,9 +4943,9 @@
               <td class="dops-type-cell">
                 <span class="dops-kind ${row.kindCls}">${esc(row.kindLbl)}</span>
               </td>
-              <td class="dops-trunc">${!isSingleCo ? `${coBadge(row.company)} ` : ''}${row.isRepShifted ? renderRepBadge(ctx, row.txDate, row.repDate) : ''}${row.isAfterHours ? `<span class="dops-ah-badge" data-ui-tip="Occurred on ${esc(fmtShortDay(row.txDate))} after accountants left · logged via Yesterday's After-Hours">${ic('moon')}After-Hours</span>` : ''}${row.isOvertime ? `<span class="dops-ot-badge" data-ui-tip="Overtime shift load">${ic('overtime')}Overtime</span>` : ''}${row.isPendingPrice ? `<span class="dops-pend-badge" data-ui-tip="Pending supplier invoice price">${ic('clock')}Pending $</span>` : ''}${renderTurnaroundBadgeHtml(ctx, row.turnaroundStamp)}<strong>${esc(row.party)}</strong>${row.detail ? ` <span style="color:var(--muted)">· ${esc(row.detail)}</span>` : ''}</td>
+              <td class="dops-trunc">${!isSingleCo ? `${coBadge(row.company)} ` : ''}${row.isRepShifted ? renderRepBadge(ctx, row.txDate, row.repDate) : ''}${row.isAfterHours ? `<span class="dops-ah-badge" data-ui-tip="Occurred on ${esc(fmtShortDay(row.txDate))} after accountants left · logged via Yesterday's After-Hours">${ic('moon')}After-Hours</span>` : ''}${row.isOvertime ? `<span class="dops-ot-badge" data-ui-tip="Overtime shift load">${ic('overtime')}Overtime</span>` : ''}${row.isPendingPrice ? `<span class="dops-pend-badge" data-ui-tip="Pending supplier invoice price">${ic('clock')}Pending $</span>` : ''}${row.isSitePays ? '<span class="dops-site-pays-badge" data-ui-tip="The site pays us for this load. It is money owed to us, not a cost.">Site Pays Us</span>' : ''}${renderTurnaroundBadgeHtml(ctx, row.turnaroundStamp)}<strong>${esc(row.party)}</strong>${row.detail ? ` <span style="color:var(--muted)">· ${esc(row.detail)}</span>` : ''}</td>
               <td class="r dops-vol-cell">${esc(row.qtyTxt || '-')}</td>
-              <td class="r dops-amt-cell">${hideRowAmt ? '<span style="color:var(--muted)">Restricted</span>' : (row.amount == null ? '-' : `<strong style="color:${row.inflow ? 'var(--good)' : (row.amount < 0 ? 'var(--crit)' : 'var(--ink)')}">${fmtUSD(row.amount, 0)}</strong>`)}</td>
+              <td class="r dops-amt-cell">${hideRowAmt ? '<span style="color:var(--muted)">Restricted</span>' : (row.amount == null ? '-' : `<strong style="color:${(row.inflow || (row.isSitePays && row.amount < 0)) ? 'var(--good)' : (row.amount < 0 ? 'var(--crit)' : 'var(--ink)')}">${fmtUSD(row.amount, 0)}</strong>`)}</td>
             </tr>
           `;
           }).join('')}

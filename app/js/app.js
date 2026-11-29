@@ -2039,6 +2039,78 @@
     return (n < 0 ? '-$' : '+$') + s;
   }
 
+  // ══ Site Pays Us (owner 2026-11-28) ═══════════════════════════════════════════════════════════════════════════
+  // A purchase material rate or cost below zero means the site pays us to take the material. The stored figure
+  // keeps its minus sign (no data change); a screen reads the amount with its direction in words instead.
+  // A CSV export takes the signed figure from data-csv (_extractDetachedCellText), so exported columns stay numbers.
+  const SITE_PAYS_TEXT = {
+    rate: ['Site Pays Us', 'The site pays us this rate to take the material. It is money owed to us, not a cost.'],
+    amount: ['Received', 'The site pays us for this load. It is money owed to us, not a cost.', 'Received (money)'],
+    net: ['Net Received', 'What the site pays us for this load is more than its haulage.'],
+    balance: ['Owes Us', 'This party owes us under an agreement where it pays us. It is not an overpayment.'],
+    total: ['Paid by Sites', 'Money sites pay us to take their material. It is already taken off the material cost.']
+  };
+  function isSitePaysAmount(v) {
+    const n = Number(v);
+    return Number.isFinite(n) && n < -0.0000005;
+  }
+  function sitePaysMoneyHtml(signedVal, kind, decimals = 2, unitLbl = '') {
+    const n = Number(signedVal || 0);
+    const txt = SITE_PAYS_TEXT[kind] || SITE_PAYS_TEXT.amount;
+    return `<span class="site-pays-cell" data-csv="${esc(fmtUSD(n, decimals))}" data-ui-tip="${esc(txt[1])}"><span class="badge badge-ok site-pays-pill"${txt[2] ? ` data-i18n-as="${esc(txt[2])}"` : ''}>${txt[0]}</span> <strong data-no-i18n="1">${fmtUSD(Math.abs(n), decimals)}${unitLbl ? ' / ' + esc(unitLbl) : ''}</strong></span>`;
+  }
+  // Plain-text form for hints, live totals and one-line summaries.
+  function sitePaysMoneyText(signedVal, kind, decimals = 2, unitLbl = '') {
+    const txt = SITE_PAYS_TEXT[kind] || SITE_PAYS_TEXT.amount;
+    return `${txt[0]} ${fmtUSD(Math.abs(Number(signedVal || 0)), decimals)}${unitLbl ? ' / ' + unitLbl : ''}`;
+  }
+  // A raw material ticket whose material leg is money the site pays us (a return of such a load is not one).
+  function isSitePaysRawTicket(r) {
+    return Boolean(r && !r.voided && isSitePaysAmount(r.cost) && rawSign(r) > 0);
+  }
+  // A purchase agreement whose material rate (per unit or per truck load) is money the site pays us.
+  function isSitePaysRule(r) {
+    if (!r || r.voided || !/^Purchase Price \((Site|Supplier)\)$/i.test(String(r.rule_type || '').trim())) return false;
+    return isSitePaysAmount(isMatIndiffRule(r) ? ruleIndiffPrice(r) : (r.unit_price ?? r.price));
+  }
+  // Money sites paid us inside a raw material cost figure, for the period, basis and company in view (or
+  // opts.company / opts.basis / opts.ignorePeriod). Read from the tickets, because the stored period totals carry
+  // no such split: ready is false until the ticket records are loaded, and a screen then shows no split at all.
+  // Never changes a total: it only says how much of the material figure is money coming in.
+  const _sitePaidWeak = new WeakMap();
+  function computeSitePaidSplit(opts = {}) {
+    const list = (SEED && SEED.records && SEED.records.raw_purchases) || [];
+    if (!list.length || !SEED._recordsReady) return { paid: 0, loads: 0, sites: 0, ready: false };
+    const rows = filterRecords(list, {
+      ignoreSearch: true, tableKey: 'raw_purchases',
+      basis: opts.basis || STATE.basis || 'tx',
+      company: opts.company || STATE.company,
+      ignorePeriod: Boolean(opts.ignorePeriod)
+    });
+    const hit = _sitePaidWeak.get(rows);
+    if (hit) return hit;
+    const out = sumSitePaidRows(rows);
+    _sitePaidWeak.set(rows, out);
+    return out;
+  }
+  function sumSitePaidRows(rows) {
+    let paid = 0, loads = 0;
+    const sites = new Set();
+    for (let i = 0; i < (rows || []).length; i++) {
+      const r = rows[i];
+      if (!r || r.voided || !isSitePaysAmount(r.cost)) continue;
+      const sgn = rawSign(r);
+      if (!sgn) continue;
+      paid -= sgn * Number(r.cost || 0);
+      if (sgn > 0) {
+        loads += 1;
+        if (r.site) sites.add(String(r.site).trim().toLowerCase());
+      }
+    }
+    return { paid: round2(Math.max(0, paid)), loads, sites: sites.size, ready: true };
+  }
+  window.__mfgSitePaidSplit = computeSitePaidSplit;
+
   function fmtSignedLBP(v) {
     const n = Math.round(Number(v || 0));
     if (Math.abs(n) <= 1) return '0 LL';
@@ -6654,10 +6726,16 @@
           quarry_qty: 0,
           quarry_bundled_loads: 0,
           quarry_mat_only_loads: 0,
+          // Site Pays Us: the part of the material credit that is money the site owes us for loads we took
+          // (cost below zero), and how much of a balance in our favour it explains (the rest is an overpayment).
+          quarry_site_paid: 0,
+          quarry_owes_us: 0,
           _sitesSet: new Set(),
           trans_cr: 0,
           trans_pd: 0,
           trans_rem: 0,
+          trans_paid_to_us: 0,
+          trans_owes_us: 0,
           trans_sup_loads: 0,
           trans_sup_cr: 0,
           trans_cust_loads: 0,
@@ -6698,6 +6776,7 @@
         const rSo = ensureRow(effSup(rp.site_owner, rp.company, rpDate));
         if (rSo) {
           rSo.quarry_cr += sgn * Number(rp.cost || 0);
+          if (Number(rp.cost || 0) < 0) rSo.quarry_site_paid -= sgn * Number(rp.cost || 0);
           if (sgn > 0) rSo.quarry_loads += 1;
           rSo.quarry_qty += sgn * ticketProductQty(rp);
           const stLbl = String(rp.site || '').trim();
@@ -6716,6 +6795,7 @@
           const tcVal = Number(rp.trans_cost || 0);
           rTo.trans_cr += sgn * tcVal;
           rTo.trans_sup_cr += sgn * tcVal;
+          if (tcVal < 0) rTo.trans_paid_to_us -= sgn * tcVal;
           if (sgn > 0 && tcVal !== 0) rTo.trans_sup_loads += 1;
         }
       }
@@ -6891,10 +6971,22 @@
     let totExpCrUsd = 0, totExpPdUsd = 0, totExpRemUsd = 0;
     let totExpVatRemUsd = 0, totExpRemLbp = 0, totExpRemTtc = 0;
     let quarryPayees = 0, transPayees = 0, expPayees = 0;
+    let totQuarrySitePaid = 0, totQuarryOwesUs = 0, totTransOwesUs = 0;
 
     byNorm.forEach(r => {
       const qRem = r.quarry_cr - r.quarry_pd;
       const tRem = r.trans_cr - r.trans_pd;
+      // A balance in our favour is "owed to us" up to what the party was charged for loads we took; anything
+      // beyond that is money we paid above the credit (an overpayment), as before.
+      const qSitePaid = Math.max(0, r.quarry_site_paid);
+      const tPaidToUs = Math.max(0, r.trans_paid_to_us);
+      r.quarry_site_paid = round2(qSitePaid);
+      r.quarry_owes_us = round2(Math.min(Math.max(0, -qRem), qSitePaid));
+      r.trans_paid_to_us = round2(tPaidToUs);
+      r.trans_owes_us = round2(Math.min(Math.max(0, -tRem), tPaidToUs));
+      totQuarrySitePaid += r.quarry_site_paid;
+      totQuarryOwesUs += r.quarry_owes_us;
+      totTransOwesUs += r.trans_owes_us;
       const eRetAll = r.exp_ret_wtc_usd + r.exp_ret_other_usd;
       const eRemU = (r.exp_cr_usd - eRetAll) - r.exp_pd_usd;
       const eVatRemU = r.exp_vat_cr_usd - r.exp_vat_pd_usd;
@@ -6963,6 +7055,9 @@
         quarry_cr: round2(totQuarryCr),
         quarry_pd: round2(totQuarryPd),
         quarry_rem: round2(totQuarryRem),
+        quarry_site_paid: round2(totQuarrySitePaid),
+        quarry_owes_us: round2(totQuarryOwesUs),
+        trans_owes_us: round2(totTransOwesUs),
         quarry_payees: quarryPayees,
         trans_cr: round2(totTransCr),
         trans_sup_cr: round2(totTransSupCr),
@@ -6989,6 +7084,34 @@
     return out;
   }
   window.__mfgComputeThreeLegPayables = computeThreeLegPayablesBreakdown;
+
+  // Is a supplier's net balance in our favour fully money they owe us for loads we took (Site Pays Us)? Then a
+  // screen reads "Owes Us $X" for it. Any part beyond that is an overpayment and keeps the existing wording.
+  // coKey: the company the balance was worked out for (the 360 view reads one company's figures even while the
+  // group is in view); the dates follow the 360 view's own range. A leg paid above its credit is an overpayment
+  // whatever the other legs hold, so the answer is then no.
+  function payableLegsOverpaidPart(row) {
+    if (!row) return 0;
+    const qOver = row.quarry_rem < -0.005 ? Math.max(0, -row.quarry_rem - Number(row.quarry_owes_us || 0)) : 0;
+    const tOver = row.trans_rem < -0.005 ? Math.max(0, -row.trans_rem - Number(row.trans_owes_us || 0)) : 0;
+    const eOver = row.exp_rem_ttc < -0.005 ? -row.exp_rem_ttc : 0;
+    return round2(qOver + tOver + eOver);
+  }
+  function supplierOwesUsOnly(supName, apBal, coKey) {
+    const bal = Number(apBal || 0);
+    if (!(bal < -0.005) || !supName) return false;
+    let brk = null;
+    try {
+      const inspRng = typeof getActiveInspectorDateRange === 'function' ? getActiveInspectorDateRange() : null;
+      // The balance in a dated view is the closing balance at the range's end, so the payables are read from the
+      // start of the books through that end date (never the period alone).
+      brk = computeThreeLegPayablesBreakdown(Object.assign({ company: coKey || STATE.company }, (inspRng && inspRng.to) ? { range: { from: '', to: inspRng.to } } : { ignorePeriod: true }));
+    } catch (_) { brk = null; }
+    const row = brk && brk.byNorm ? brk.byNorm.get(normSupPayable(supName)) : null;
+    if (!row) return false;
+    const owes = round2(Number(row.quarry_owes_us || 0) + Number(row.trans_owes_us || 0));
+    return owes > 0.005 && (-bal - owes) <= 0.005 && payableLegsOverpaidPart(row) <= 0.005;
+  }
 
   function normStmt16Leg(rawLeg) {
     const s = String(rawLeg || '').trim().toLowerCase();
@@ -7113,7 +7236,10 @@
               srcKey: 'raw_purchases',
               srcId: String(rp.id || ''),
               srcLeg: 'material',
-              type: sgn < 0 ? 'Material Return' : 'Raw Material',
+              // A load the site pays us to take (cost below zero) is named so on the statement, and marked so a
+              // closing balance in our favour can read "Balance Due to Us" (a return of such a load takes it back).
+              type: sgn < 0 ? 'Material Return' : (isSitePaysAmount(rp.cost) ? 'Site Pays Us' : 'Raw Material'),
+              site_pays: isSitePaysAmount(rp.cost),
               desc: `${matName} (${fmtQ(qtyVal)} ${rp.uom || 't'})`,
               cr: matCr,
               dr: 0,
@@ -7143,6 +7269,8 @@
               srcId: String(rp.id || ''),
               srcLeg: 'transport',
               type: sgn < 0 ? 'Supplier Trans Return' : 'Supplier Transport',
+              // A transport leg below zero (the hauler pays us) carries the same mark as a load the site pays for.
+              site_pays: isSitePaysAmount(rp.trans_cost),
               desc: `Inbound Transport - ${matName}${rp.truck ? ' (' + rp.truck + ')' : ''}`,
               cr: trCr,
               dr: 0,
@@ -8251,14 +8379,23 @@
     return true;
   }
 
-  function renderCustStmtActionsHtml(partyName, panelId, canShareBooks) {
-    if (STATE.kioskLocked || !canAccessRdlReport('14')) return '';
+  function renderCustStmtActionsHtml(partyName, panelId, canShareBooks, settleSpec = null) {
+    if (STATE.kioskLocked) return '';
     const party = String(partyName || '').trim();
     if (!party || party === 'ALL' || party.startsWith('(')) return '';
-    const shareBtn = canShareBooks
+    const canStmt = canAccessRdlReport('14');
+    const canSettle = Boolean(settleSpec && settleSpec.canSettle && Number(settleSpec.openUsd || 0) > 0.005);
+    if (!canStmt && !canSettle) return '';
+    const stmtBtn = canStmt
+      ? `<button type="button" class="raw-leg-act-btn" data-open-cust-stmt="${esc(party)}" data-stmt-panel="${esc(panelId || '')}" data-ui-tip="Open Statement 14 (Customer SOA)" aria-label="Open Statement 14 (Customer SOA)">${ic('statements')}</button>`
+      : '';
+    const shareBtn = (canStmt && canShareBooks)
       ? `<button type="button" class="raw-leg-act-btn raw-leg-act-wa" data-open-cust-stmt="${esc(party)}" data-stmt-share="1" data-stmt-panel="${esc(panelId || '')}" data-ui-tip="Share Statement (WhatsApp / PDF)" aria-label="Share Statement (WhatsApp / PDF)">${ic('send_msg')}</button>`
       : '';
-    return `<span class="raw-leg-stmt-actions no-print"><button type="button" class="raw-leg-act-btn" data-open-cust-stmt="${esc(party)}" data-stmt-panel="${esc(panelId || '')}" data-ui-tip="Open Statement 14 (Customer SOA)" aria-label="Open Statement 14 (Customer SOA)">${ic('statements')}</button>${shareBtn}</span>`;
+    const settleBtn = canSettle
+      ? `<button type="button" class="raw-leg-act-btn raw-leg-act-settle" data-ar-quick-settle="${esc(settleSpec.kind || 'mfg_receipt')}" data-qs-co="${esc(settleSpec.co || '')}" data-qs-party="${esc(party)}" data-qs-prop="${esc(settleSpec.prop || '')}" data-qs-unit="${esc(settleSpec.unit || '')}" data-qs-ref="${esc(settleSpec.ref || '')}" data-qs-id="${esc(settleSpec.rowId || '')}" data-qs-open="${Number(settleSpec.openUsd || 0).toFixed(2)}" data-ui-tip="Record Receipt" aria-label="Record Receipt">${ic('receipt')}</button>`
+      : '';
+    return `<span class="raw-leg-stmt-actions no-print">${stmtBtn}${shareBtn}${settleBtn}</span>`;
   }
 
   function normMofTaxId(raw) {
@@ -15209,6 +15346,8 @@
       const tag = cur.tagName;
       if (tag === 'STYLE' || tag === 'SCRIPT' || cur.hidden) return;
       if (cur.style && cur.style.display === 'none') return;
+      // A cell that words a figure (Site Pays Us $3.00) exports the signed figure itself.
+      if (cur.hasAttribute && cur.hasAttribute('data-csv')) { out += cur.getAttribute('data-csv') || ''; return; }
       if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('ar-stmt-sent-sub') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-csv-ignore') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id'))) return;
       if (tag === 'BR') { out += ' '; return; }
       const isBlock = tag === 'DIV' || tag === 'P' || tag === 'LI' || tag === 'SMALL' || tag === 'TR' || tag === 'SECTION' || tag === 'BLOCKQUOTE' || /^H[1-6]$/.test(tag);
@@ -16404,7 +16543,7 @@
   const WORD_EDITABLE_ID_KEY_RE = /^(id|name|code|ticket_no|origin_ticket_no|invoice_no|invoice|external_invoice|vat_invoice|voucher|reference|phone|contact|mof_no|financial_no|plate_no|serial_no)$/i;
   const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|no_material_charge|includes_transport|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending)$/i;
   const WORD_LOCK_MODAL_ID_SET = new Set([
-    'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_transunitprice', 'f_discount', 'f_tip', 'f_standing_disc',
+    'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_pr_paydir', 'f_transunitprice', 'f_discount', 'f_tip', 'f_standing_disc',
     'f_mat_total', 'f_trans_total', 'f_total_usd', 'f_gross_amount', 'f_amount', 'f_vat', 'f_net', 'f_total',
     'f_usd', 'f_lbp', 'f_fxrate', 'f_rate', 'f_vatpct', 'f_vatfx',
     'f_days', 'f_hours', 'f_sched_hours', 'f_worked_hours', 'f_ot_hours', 'f_late_hours', 'f_leave_days',
@@ -27352,6 +27491,136 @@
     const c = customerInfo(customer);
     return c && c.in_ar_book ? Number(c.ar_balance || 0) : null;
   }
+  function getLiveCustomerArAndAdvanceProfile(customerName, selectedCompany = '') {
+    const rawName = String(customerName || '').trim();
+    const empty = {
+      customer: rawName,
+      entityCompany: '',
+      inArBook: false,
+      entityNetBalance: null,
+      openArUsd: 0,
+      sameCoAdvanceUsd: 0,
+      sisterAdvances: [],
+      sisterAdvanceUsd: 0,
+      bestArCompany: '',
+      bestArUsd: 0
+    };
+    if (!rawName) return empty;
+    const normCust = norm(rawName);
+    const allowedSet = new Set((typeof allowedCompanyNames === 'function' ? allowedCompanyNames() : []).map(n => norm(canonCompany(n) || n)));
+    const isAllowedCo = coNm => isOwner() || !allowedSet.size || allowedSet.has(norm(canonCompany(coNm) || coNm));
+    const selCanon = canonCompany(selectedCompany || '') || String(selectedCompany || '').trim();
+    const isTrdSel = selCanon === 'Shacman' || selCanon === 'Korri Auto'
+      || (!selCanon && getActiveIndustry(STATE.company) === 'Automotive & Heavy Trading');
+
+    if (isTrdSel && typeof computeTradingOperations === 'function') {
+      const trdCos = ['Shacman', 'Korri Auto'].filter(isAllowedCo);
+      const trdAll = computeTradingOperations({ company: 'industry:Automotive & Heavy Trading', ignoreSearch: true, ignoreRls: true, ignorePeriod: true });
+      const rows = (trdAll && Array.isArray(trdAll.receivableRows)) ? trdAll.receivableRows : [];
+      const byCo = new Map();
+      rows.forEach(r => {
+        if (!r || !r.company) return;
+        const rCo = canonCompany(r.company) || String(r.company).trim();
+        if (!isAllowedCo(rCo)) return;
+        const rCust = typeof trdEffCust === 'function' ? trdEffCust(r.customer, rCo, '') : r.customer;
+        const match = norm(rCust) === normCust || norm(r.customer) === normCust
+          || (typeof resolveMfgPartyAtRead === 'function' && norm(resolveMfgPartyAtRead('customer', r.customer, rCo, '')) === normCust);
+        if (!match) return;
+        const cur = byCo.get(rCo) || { gross: 0, adv: 0 };
+        cur.gross = round2(cur.gross + Math.max(0, Number(r.gross_ar_usd || 0)));
+        cur.adv = round2(cur.adv + Math.max(0, Number(r.advance_usd || 0)));
+        byCo.set(rCo, cur);
+      });
+      let bestCo = '';
+      let bestAr = 0;
+      trdCos.forEach(coNm => {
+        const hit = byCo.get(coNm);
+        if (hit && hit.gross > bestAr + 0.005) { bestAr = hit.gross; bestCo = coNm; }
+      });
+      const targetCo = (selCanon && trdCos.includes(selCanon)) ? selCanon : (bestCo || trdCos[0] || 'Shacman');
+      const curHit = byCo.get(targetCo) || null;
+      const openArUsd = curHit ? curHit.gross : 0;
+      const sameCoAdvanceUsd = curHit ? curHit.adv : 0;
+      const sisterAdvances = [];
+      byCo.forEach((v, coNm) => {
+        if (coNm !== targetCo && v.adv > 0.005) sisterAdvances.push({ company: coNm, advanceUsd: v.adv });
+      });
+      const sisterAdvanceUsd = round2(sisterAdvances.reduce((s, x) => s + x.advanceUsd, 0));
+      return {
+        customer: rawName,
+        entityCompany: targetCo,
+        inArBook: Boolean(curHit),
+        entityNetBalance: curHit ? round2(openArUsd - sameCoAdvanceUsd) : null,
+        openArUsd,
+        sameCoAdvanceUsd,
+        sisterAdvances,
+        sisterAdvanceUsd,
+        bestArCompany: bestCo || targetCo,
+        bestArUsd: bestAr
+      };
+    }
+
+    const mfgBuList = [
+      { key: 'wtc', name: 'WTC' },
+      { key: 'bbconstruction', name: 'BBConstruction' },
+      { key: 'lionstransport', name: 'Lions Transport' }
+    ].filter(b => isAllowedCo(b.name));
+    const hyOnMfg = typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Manufacturing');
+    const resolvedTargetNorm = (hyOnMfg && typeof resolveMfgPartyAtRead === 'function')
+      ? norm(resolveMfgPartyAtRead('customer', rawName, selCanon || '', ''))
+      : normCust;
+    const matchCustRow = (row, coNm) => {
+      if (!row || !row.Customer) return false;
+      const rn = norm(row.Customer);
+      if (rn === normCust || rn === resolvedTargetNorm) return true;
+      if (hyOnMfg && typeof resolveMfgPartyAtRead === 'function') {
+        return norm(resolveMfgPartyAtRead('customer', row.Customer, coNm, '')) === resolvedTargetNorm;
+      }
+      return false;
+    };
+    const perBu = new Map();
+    mfgBuList.forEach(({ key, name }) => {
+      const mdlObj = SEED.models && SEED.models[key];
+      if (!mdlObj) return;
+      const list = typeof getScopedModelCustomers === 'function' ? getScopedModelCustomers(mdlObj, { ignorePeriod: true }) : (mdlObj.customers || []);
+      const hit = list.find(c => matchCustRow(c, name));
+      if (hit) perBu.set(name, round2(Number(hit.ar_balance || 0)));
+    });
+    let bestCo = '';
+    let bestAr = 0;
+    mfgBuList.forEach(({ name }) => {
+      const bal = perBu.get(name);
+      if (bal != null && bal > bestAr + 0.005) { bestAr = bal; bestCo = name; }
+    });
+    const selIsBu = mfgBuList.some(b => norm(b.name) === norm(selCanon));
+    const targetCo = selIsBu ? mfgBuList.find(b => norm(b.name) === norm(selCanon)).name : (bestCo || '');
+    let entityNetBalance = null;
+    if (targetCo && perBu.has(targetCo)) {
+      entityNetBalance = perBu.get(targetCo);
+    } else if (!selIsBu) {
+      const fb = customerInfo(rawName);
+      if (fb && fb.in_ar_book) entityNetBalance = round2(Number(fb.ar_balance || 0));
+    }
+    const sisterAdvances = [];
+    perBu.forEach((bal, coNm) => {
+      if (coNm !== targetCo && bal < -0.005) {
+        sisterAdvances.push({ company: coNm, advanceUsd: round2(Math.abs(bal)) });
+      }
+    });
+    const sisterAdvanceUsd = round2(sisterAdvances.reduce((s, x) => s + x.advanceUsd, 0));
+    return {
+      customer: rawName,
+      entityCompany: targetCo || selCanon,
+      inArBook: entityNetBalance != null,
+      entityNetBalance,
+      openArUsd: entityNetBalance != null ? Math.max(0, round2(entityNetBalance)) : 0,
+      sameCoAdvanceUsd: (entityNetBalance != null && entityNetBalance < -0.005) ? round2(Math.abs(entityNetBalance)) : 0,
+      sisterAdvances,
+      sisterAdvanceUsd,
+      bestArCompany: bestCo || targetCo,
+      bestArUsd: bestAr
+    };
+  }
   function openApBalance(supplier) {
     const s = supplierInfo(supplier);
     return s && s.in_ap_book ? Number(s.ap_balance || 0) : null;
@@ -28341,7 +28610,7 @@
           ${bridge.steps.map(st => {
             const pct = Math.max(4, Math.min(100, Number(st.barPct || 0)));
             return `
-              <div class="ceo-bridge-step${st.isFinal ? ' is-final' : ''}${st.jump ? ' kpi-link' : ''}" ${st.jump ? `data-nav-jump="${esc(st.jump)}" role="button" tabindex="0"` : ''}>
+              <div class="ceo-bridge-step${st.isFinal ? ' is-final' : ''}${st.jump ? ' kpi-link' : ''}" ${st.jump ? `data-nav-jump="${esc(st.jump)}" role="button" tabindex="0"` : ''}${st.tip ? ` data-ui-tip="${esc(cleanCeoText(st.tip))}"` : ''}>
                 <div class="ceo-bridge-top">
                   <span class="ceo-bridge-lbl">${st.op ? `<b class="ceo-bridge-op">${esc(st.op)}</b> ` : ''}${esc(cleanCeoText(st.label))}</span>
                   <span class="ceo-bridge-pct ${esc(st.pctTone || '')}">${esc(cleanCeoText(st.pctTxt || ''))}</span>
@@ -29220,6 +29489,10 @@
     const avgSellUnit = Number(k.avg_price_ttc || k.avg_price_net || 0);
     const avgRawUnit = Number(k.avg_raw_cost || (Number(k.raw_qty || 0) > 0 ? rawVal / Number(k.raw_qty) : 0));
     const spreadMultiple = (avgSellUnit > 0 && avgRawUnit > 0) ? (avgSellUnit / avgRawUnit).toFixed(1) + 'x spread' : '';
+    // Site Pays Us: how much of the Raw figure is money sites paid us (already inside it), from the tickets. The
+    // step is too narrow for a second figure, so it is the step's tip; the raw register and dashboards show it in full.
+    const ovSitePaid = lens.profit ? computeSitePaidSplit() : null;
+    const ovSitePaidTip = (ovSitePaid && ovSitePaid.ready && ovSitePaid.paid > 0.5) ? `Sites Paid Us ${fmtUSDk(ovSitePaid.paid)}` : '';
     const pnlBridge = lens.profit ? {
       title: lens.tax
         ? (isGroupScope ? 'Consolidated P&L Value Bridge (Ex-VAT)' : 'P&L Value Bridge (Ex-VAT)')
@@ -29227,7 +29500,7 @@
       meta: avgSellUnit > 0 ? `$${avgSellUnit.toFixed(2)}/m³ sell${avgRawUnit > 0 ? ' vs $' + avgRawUnit.toFixed(2) + '/m³ raw (' + spreadMultiple + ')' : ''}` : `${fmtNum(k.loads)} dispatches`,
       steps: [
         { label: lens.tax ? 'Net Sales' : 'Total Sales', pctTxt: netSales > 0 ? '100%' : '0%', valHtml: fmtUSDk(lens.tax ? netSales : salesVal), barPct: salesVal > 0 ? 100 : 0, barTone: 'cobalt', sub: `Billed ${fmtUSDk(salesVal)}`, jump: 'sales' },
-        { op: '-', label: 'Raw', pctTxt: `${rawPctNum.toFixed(1)}%`, valHtml: `-${fmtUSDk(rawVal)}`, barPct: rawPctNum, barTone: 'amber', sub: `${fmtNum(k.raw_loads || 0)} raw loads`, jump: 'raw' },
+        { op: '-', label: 'Raw', pctTxt: `${rawPctNum.toFixed(1)}%`, valHtml: `-${fmtUSDk(rawVal)}`, barPct: rawPctNum, barTone: 'amber', sub: `${fmtNum(k.raw_loads || 0)} raw loads`, tip: ovSitePaidTip, jump: 'raw' },
         { op: '=', label: 'Margin', pctTxt: gmPctStr, pctTone: 'good', valHtml: fmtUSDk(grossMargin), barPct: netSales > 0 ? Math.max(4, (grossMargin / revDen) * 100) : 0, barTone: 'cerulean', sub: 'Realized spread', jump: 'pricing' },
         { op: '-', label: 'OpEx', pctTxt: `${netSales > 0 ? ((opexAndPay / revDen) * 100).toFixed(1) : '0.0'}%`, valHtml: `-${fmtUSDk(opexAndPay)}`, barPct: netSales > 0 ? (opexAndPay / revDen) * 100 : 0, barTone: 'brass', sub: `Exp ${fmtUSDk(expVal)} + Pay`, jump: 'expenses' },
         { op: '=', label: 'Profit', pctTxt: opMarginPctStr, pctTone: opProfit < 0 ? 'crit' : 'good', valHtml: fmtUSDk(opProfit), barPct: netSales > 0 ? Math.max(6, profPctNum) : 0, barTone: opProfit < 0 ? 'amber' : 'emerald', sub: 'Net cash profit', jump: 'statements', isFinal: true }
@@ -34062,8 +34335,8 @@
         const brk = computeThreeLegPayablesBreakdown({ company: val('f_company') || STATE.company, ignorePeriod: true });
         const row = brk && brk.byNorm ? brk.byNorm.get(normSupPayable(sup)) : null;
         if (row) {
-          const qO = row.quarry_rem < -0.005 ? -row.quarry_rem : 0;
-          const tO = row.trans_rem < -0.005 ? -row.trans_rem : 0;
+          const qO = row.quarry_rem < -0.005 ? Math.max(0, -row.quarry_rem - Number(row.quarry_owes_us || 0)) : 0;
+          const tO = row.trans_rem < -0.005 ? Math.max(0, -row.trans_rem - Number(row.trans_owes_us || 0)) : 0;
           const eO = (row.exp_rem_ttc < -0.005 && row.exp_rem_usd < -0.005) ? -row.exp_rem_ttc : 0;
           return round2(Math.max(qO + tO + eO, 0));
         }
@@ -37011,7 +37284,7 @@
     let wdSig = String(_wdStaffArr.length);
     for (let i = 0; i < _wdStaffArr.length; i++) {
       const sr = _wdStaffArr[i];
-      if (sr) wdSig += '|' + (sr.id || '') + ':' + (sr.nationality || '') + ':' + (sr.status || '') + ':' + (sr.id_expiry_date || '') + ':' + (sr.work_permit_expiry || '') + ':' + (sr.residency_expiry || '') + ':' + (sr.renewal_status || '') + ':' + (sr.renewal_receipt_no || '') + ':' + (sr.renewal_submitted_date || '');
+      if (sr) wdSig += '|' + (sr.id || '') + ':' + (sr.nationality || '') + ':' + (sr.status || '') + ':' + (sr.id_expiry_date || '') + ':' + (sr.work_permit_expiry || '') + ':' + (sr.residency_expiry || '') + ':' + (sr.driving_licence_expiry || '') + ':' + (sr.health_card_expiry || '') + ':' + (sr.renewal_status || '') + ':' + (sr.renewal_receipt_no || '') + ':' + (sr.renewal_submitted_date || '');
     }
     const qSnapUi = _getMapsQuotaSnapForUi();
     const qSig = `${qSnapUi.band}:${qSnapUi.metrics.tiles_2d.used}:${qSnapUi.metrics.places_text.used}:${qSnapUi.metrics.routes_compute.used}:${qSnapUi.gcp && qSnapUi.gcp.budgetConfirmed ? 1 : 0}`;
@@ -39562,7 +39835,7 @@
     const rows = warmOnly ? filteredRaw : sortRows(filteredRaw, 'raw', 'date', 'desc');
     const shown = warmOnly ? [] : rows.slice(0, shownCount('raw'));
     const canRawExp = Boolean(seatLens().expenses);
-    const activeOwnerChip = (!canRawExp && (STATE.rawOwnerFilter === 'owed' || STATE.rawOwnerFilter === 'advance' || STATE.rawOwnerFilter === 'no_whatsapp')) ? 'all' : (STATE.rawOwnerFilter || 'all');
+    const activeOwnerChip = (!canRawExp && (STATE.rawOwnerFilter === 'owed' || STATE.rawOwnerFilter === 'advance' || STATE.rawOwnerFilter === 'owes_us' || STATE.rawOwnerFilter === 'no_whatsapp')) ? 'all' : (STATE.rawOwnerFilter || 'all');
     const activeTransChip = (!canRawExp && (STATE.rawTransFilter === 'owed' || STATE.rawTransFilter === 'advance' || STATE.rawTransFilter === 'no_whatsapp')) ? 'all' : (STATE.rawTransFilter || 'all');
     if (STATE.rawOwnerFilter !== activeOwnerChip && activeOwnerChip === 'all') STATE.rawOwnerFilter = 'all';
     if (STATE.rawTransFilter !== activeTransChip && activeTransChip === 'all') STATE.rawTransFilter = 'all';
@@ -39580,9 +39853,10 @@
     let rAgg = (useRawAggCache && filteredRaw._rawAgg && filteredRaw._rawAgg.key === rawAggKey) ? filteredRaw._rawAgg : null;
     if (!rAgg) {
       let _sumQty = 0, _sumTons = 0, _sumMat = 0, _sumHaul = 0, _sumTot = 0;
+      let _sumSitePaid = 0, _sitePaidLoads = 0;
       const _byCo = {
-        WTC: { loads: 0, qty: 0, tons: 0, mat: 0, haul: 0, tot: 0, salesHaul: 0 },
-        BBConstruction: { loads: 0, qty: 0, tons: 0, mat: 0, haul: 0, tot: 0, salesHaul: 0 }
+        WTC: { loads: 0, qty: 0, tons: 0, mat: 0, haul: 0, tot: 0, salesHaul: 0, sitePaid: 0 },
+        BBConstruction: { loads: 0, qty: 0, tons: 0, mat: 0, haul: 0, tot: 0, salesHaul: 0, sitePaid: 0 }
       };
       let _fleetRawLoads = 0, _thirdRawLoads = 0, _otRawLoads = 0;
       let _bundledLoads = 0, _bundledQty = 0, _bundledTons = 0, _bundledMat = 0;
@@ -39606,6 +39880,11 @@
         _sumMat += mat;
         _sumHaul += haul;
         _sumTot += tot;
+        // Site Pays Us: the part of the material figure that is money coming in (it is inside _sumMat, below zero).
+        if (isSitePaysAmount(r.cost)) {
+          _sumSitePaid -= mat;
+          if (rSgn > 0) _sitePaidLoads += 1;
+        }
         if (isBundledRawTicket(r)) {
           if (rSgn > 0) _bundledLoads += 1;
           _bundledQty += q;
@@ -39626,6 +39905,7 @@
           b.mat += mat;
           b.haul += haul;
           b.tot += tot;
+          if (isSitePaysAmount(r.cost)) b.sitePaid -= mat;
         }
         if (rSgn > 0) {
           if (r.transport_by === 'Company fleet') _fleetRawLoads += 1;
@@ -39640,6 +39920,7 @@
       rAgg = {
         key: rawAggKey,
         sumQty: _sumQty, sumTons: _sumTons, sumMat: _sumMat, sumHaul: _sumHaul, sumTot: _sumTot,
+        sumSitePaid: Math.max(0, round2(_sumSitePaid)), sitePaidLoads: _sitePaidLoads,
         byCo: _byCo, fleetRawLoads: _fleetRawLoads, thirdRawLoads: _thirdRawLoads, otRawLoads: _otRawLoads,
         bundledLoads: _bundledLoads, bundledQty: _bundledQty, bundledTons: _bundledTons, bundledMat: _bundledMat,
         exQLoads: _exQLoads, exQQty: _exQQty, exQTons: _exQTons, exQMat: _exQMat, exQHaul: _exQHaul,
@@ -39648,6 +39929,10 @@
       if (useRawAggCache) Object.defineProperty(filteredRaw, '_rawAgg', { value: rAgg, configurable: true });
     }
     const { sumQty, sumTons, sumMat, sumHaul, sumTot, byCo, fleetRawLoads, thirdRawLoads, otRawLoads, rawSiteMap, rawProdMap, rawTruckSet } = rAgg;
+    // Site Pays Us: material bought and money paid by sites, shown side by side wherever the material total is.
+    const sumSitePaid = Number(rAgg.sumSitePaid || 0);
+    const hasSitePaid = sumSitePaid > 0.005;
+    const sumMatBought = round2(sumMat + sumSitePaid);
     const rawHaulerSet = new Set(rAgg.rawHaulerSet);
     const wtcR = byCo.WTC;
     const bbcR = byCo.BBConstruction;
@@ -39723,6 +40008,7 @@
             own_mat_loads: 0,
             mat_qty: 0,
             mat_credit: 0,
+            site_paid: 0,
             quarry_haul: 0,
             sales_haul: 0,
             sales_ttc: 0
@@ -39761,6 +40047,7 @@
         }
         st.mat_qty += q;
         st.mat_credit += mat;
+        if (!isCash && isSitePaysAmount(r.cost)) st.site_paid -= mat;
         st.quarry_haul += haul;
       }
 
@@ -39907,7 +40194,9 @@
           quarry_qty: lr.quarry_qty || 0,
           quarry_cr: lr._raw_quarry_cr !== undefined ? lr._raw_quarry_cr : (lr.quarry_cr || 0),
           quarry_pd: lr._raw_quarry_pd !== undefined ? lr._raw_quarry_pd : (lr.quarry_pd || 0),
-          quarry_rem: lr._raw_quarry_rem !== undefined ? lr._raw_quarry_rem : (lr.quarry_rem || 0)
+          quarry_rem: lr._raw_quarry_rem !== undefined ? lr._raw_quarry_rem : (lr.quarry_rem || 0),
+          quarry_site_paid: lr.quarry_site_paid || 0,
+          quarry_owes_us: lr.quarry_owes_us || 0
         });
       }
       if (Math.abs(lr.trans_cr) > 0.005 || Math.abs(lr.trans_pd) > 0.005 || Math.abs(lr.trans_rem) > 0.005) {
@@ -39922,20 +40211,24 @@
           trans_cust_cr: lr._raw_trans_cust_cr !== undefined ? lr._raw_trans_cust_cr : (lr.trans_cust_cr || 0),
           trans_cr: lr._raw_trans_cr !== undefined ? lr._raw_trans_cr : (lr.trans_cr || 0),
           trans_pd: lr._raw_trans_pd !== undefined ? lr._raw_trans_pd : (lr.trans_pd || 0),
-          trans_rem: lr._raw_trans_rem !== undefined ? lr._raw_trans_rem : (lr.trans_rem || 0)
+          trans_rem: lr._raw_trans_rem !== undefined ? lr._raw_trans_rem : (lr.trans_rem || 0),
+          trans_owes_us: lr.trans_owes_us || 0
         });
       }
     }
+    // A balance in our favour: the part owed to us for loads we took (Site Pays Us) and the part overpaid.
+    const remOverpaidPart = (rem, owesUs) => Math.max(0, round2(-Number(rem || 0) - Number(owesUs || 0)));
     const rawSupWaDir = canRawExp ? buildScopedMobileWhatsappDir('supplier', { ind: 'Manufacturing' }) : null;
     const rawIsInternalSup = canRawExp ? buildInternalOrPartnerCounterpartyChecker() : null;
     const isRawOwnerNoWa = r => Boolean(canRawExp && r && Number(r.quarry_rem || 0) > 0.005 && !rawIsInternalSup(r.supplier, r) && !rawSupWaDir.hasMobile(r.supplier));
     const isRawTransNoWa = r => Boolean(canRawExp && r && Number(r.trans_rem || 0) > 0.005 && !rawIsInternalSup(r.supplier, r) && !rawSupWaDir.hasMobile(r.supplier));
-    let soOwedCnt = 0, soAdvCnt = 0, soBundledCnt = 0;
+    let soOwedCnt = 0, soAdvCnt = 0, soBundledCnt = 0, soOwesUsCnt = 0;
     const soNoWaKeys = new Set();
     for (let i = 0; i < siteOwnerAll.length; i++) {
       const r = siteOwnerAll[i];
       if (r.quarry_rem > 0.005) soOwedCnt += 1;
-      else if (r.quarry_rem < -0.005) soAdvCnt += 1;
+      else if (r.quarry_rem < -0.005 && remOverpaidPart(r.quarry_rem, r.quarry_owes_us) > 0.005) soAdvCnt += 1;
+      if (r.quarry_owes_us > 0.005) soOwesUsCnt += 1;
       if (r.quarry_bundled_loads > 0) soBundledCnt += 1;
       if (isRawOwnerNoWa(r)) { const k = norm(r.supplier); if (k) soNoWaKeys.add(k); }
     }
@@ -39943,7 +40236,8 @@
     const rawOwnerPred = r => {
       if (activeOwnerChip === 'owed') return r.quarry_rem > 0.005;
       if (activeOwnerChip === 'no_whatsapp') return isRawOwnerNoWa(r);
-      if (activeOwnerChip === 'advance') return r.quarry_rem < -0.005;
+      if (activeOwnerChip === 'advance') return r.quarry_rem < -0.005 && remOverpaidPart(r.quarry_rem, r.quarry_owes_us) > 0.005;
+      if (activeOwnerChip === 'owes_us') return r.quarry_owes_us > 0.005;
       if (activeOwnerChip === 'bundled') return r.quarry_bundled_loads > 0;
       return true;
     };
@@ -39973,7 +40267,7 @@
     for (let i = 0; i < transPayAll.length; i++) {
       const r = transPayAll[i];
       if (r.trans_rem > 0.005) trOwedCnt += 1;
-      else if (r.trans_rem < -0.005) trAdvCnt += 1;
+      else if (r.trans_rem < -0.005 && remOverpaidPart(r.trans_rem, r.trans_owes_us) > 0.005) trAdvCnt += 1;
       if (Math.abs(r.trans_sup_cr) > 0.005 || r.trans_sup_loads > 0) trSupCnt += 1;
       if (Math.abs(r.trans_cust_cr) > 0.005 || r.trans_cust_loads > 0) trCustCnt += 1;
       if (r.trans_scope === 'Supplier + Customer') trBothCnt += 1;
@@ -39983,7 +40277,7 @@
     const rawTransPred = r => {
       if (activeTransChip === 'owed') return r.trans_rem > 0.005;
       if (activeTransChip === 'no_whatsapp') return isRawTransNoWa(r);
-      if (activeTransChip === 'advance') return r.trans_rem < -0.005;
+      if (activeTransChip === 'advance') return r.trans_rem < -0.005 && remOverpaidPart(r.trans_rem, r.trans_owes_us) > 0.005;
       if (activeTransChip === 'sup_trans') return Math.abs(r.trans_sup_cr) > 0.005 || r.trans_sup_loads > 0;
       if (activeTransChip === 'cust_trans') return Math.abs(r.trans_cust_cr) > 0.005 || r.trans_cust_loads > 0;
       if (activeTransChip === 'both_legs') return r.trans_scope === 'Supplier + Customer';
@@ -40101,11 +40395,16 @@
       ? getOverpaidPayablesSentinelData()
       : null;
     const critOverUsd = Number((opRawAlert && opRawAlert.critUsd) || getAlertParam('S20', 'crit_overpaid_usd', 5000) || 5000);
-    const fmtRemCell = v => {
+    const fmtRemCell = (v, owesUs = 0) => {
       if (!canRawExp) return '<span class="mu">Restricted</span>';
       if (Math.abs(v) < 0.005) return '<span class="muted">$0.00</span>';
       if (v > 0) return `<strong style="color:var(--crit)" data-ui-tip="Net payable owed to counterparty">${fmtUSD(v, 2)}</strong>`;
-      return `<strong style="color:${v <= -critOverUsd ? 'var(--crit)' : 'var(--warn)'}" data-ui-tip="Paid exceeds accrued credit (overpayment or unbacked settlement)">${fmtUSD(v, 2)}</strong>`;
+      // In our favour: what the party owes us for loads we took reads "Owes Us"; only the rest is an overpayment.
+      const overPart = remOverpaidPart(v, owesUs);
+      if (Number(owesUs || 0) > 0.005 && overPart <= 0.005) return sitePaysMoneyHtml(v, 'balance');
+      const overHtml = `<strong style="color:${overPart >= critOverUsd ? 'var(--crit)' : 'var(--warn)'}" data-ui-tip="Paid exceeds accrued credit (overpayment or unbacked settlement)">${fmtUSD(Number(owesUs || 0) > 0.005 ? -overPart : v, 2)}</strong>`;
+      if (Number(owesUs || 0) > 0.005) return `<span class="site-pays-mixed" data-csv="${esc(fmtUSD(v, 2))}">${sitePaysMoneyHtml(-owesUs, 'balance')} ${overHtml}</span>`;
+      return overHtml;
     };
     const qtOverSupRows = (opRawAlert && Array.isArray(opRawAlert.rows))
       ? opRawAlert.rows.filter(r => (Number(r.q_over || 0) + Number(r.t_over || 0)) > 0.005)
@@ -40208,15 +40507,18 @@
             const qtRem = round2(qRem + tRem);
             const qtCred = round2(legBrk.totals.quarry_cr + legBrk.totals.trans_cr);
             const qtPaid = round2(legBrk.totals.quarry_pd + legBrk.totals.trans_pd);
-            const isQtOver = qtRem < -0.005;
+            // A net figure in our favour is "Owed to Us" when what sites owe us for loads we took covers it.
+            const qtOwesUs = round2(Number(legBrk.totals.quarry_owes_us || 0) + Number(legBrk.totals.trans_owes_us || 0));
+            const isQtOwedToUs = qtRem < -0.005 && qtOwesUs > 0.005 && (-qtRem - qtOwesUs) <= 0.005;
+            const isQtOver = qtRem < -0.005 && !isQtOwedToUs;
             return insightCard({
               label: 'Material & Transport Remaining',
-              badge: isQtOver ? 'Overpaid' : `${fmtNum(legBrk.totals.quarry_payees + legBrk.totals.trans_payees)} Payees`,
+              badge: isQtOver ? 'Overpaid' : (isQtOwedToUs ? 'Owed to Us' : `${fmtNum(legBrk.totals.quarry_payees + legBrk.totals.trans_payees)} Payees`),
               badgeCls: isQtOver ? 'crit' : (qtRem > 0 ? 'warn' : 'good'),
-              val: `${fmtUSD(qtRem, 2)}`,
+              val: isQtOwedToUs ? `${fmtUSD(-qtRem, 2)}` : `${fmtUSD(qtRem, 2)}`,
               valCls: (isQtOver || qtRem > 0) ? 'amber' : 'emerald',
               pct: qtRem > 0 && qtCred > 0 ? Math.min(100, Math.round((qtPaid / qtCred) * 100)) : 100,
-              sub: `Material <b>${fmtUSD(qRem, 2)}</b> · Transport <b>${fmtUSD(tRem, 2)}</b>`,
+              sub: `Material <b>${fmtUSD(qRem, 2)}</b> · Transport <b>${fmtUSD(tRem, 2)}</b>${qtOwesUs > 0.005 ? ` · <span data-ui-tip="${esc(SITE_PAYS_TEXT.balance[1])}">Sites Owe Us</span> <b>${fmtUSD(qtOwesUs, 2)}</b>` : ''}`,
               tone: (isQtOver || qtRem > 0) ? 'amber' : 'emerald'
             });
           })()}
@@ -40258,6 +40560,7 @@
             <div class="sales-recon-head"><span class="badge badge-brass">WTC</span><b>${fmtNum(wtcR.loads)} Loads (${fmtNum(wtcR.qty, 0)} m³ · ${fmtNum(wtcR.tons, 0)} t)</b><span class="sales-recon-act">Filter WTC Only</span></div>
             <div class="sales-recon-metrics">
               <span><small>Material Leg</small><b>${fmtUSD(wtcR.mat, 2)}</b></span>
+              ${wtcR.sitePaid > 0.005 ? `<span class="site-paid-metric" data-ui-tip="${esc(SITE_PAYS_TEXT.total[1])}"><small>Paid by Sites</small><b>${fmtUSD(wtcR.sitePaid, 2)}</b></span>` : ''}
               <span><small>Supplier Transport</small><b>${fmtUSD(wtcR.haul, 2)}</b></span>
               <span><small>Raw Total</small><b class="brass">${fmtUSD(wtcR.tot, 2)}</b></span>
               ${wtcR.salesHaul > 0 ? `<span data-scroll-panel="rawSalesHaulPanel" style="cursor:pointer" title="Click to inspect itemized 3rd-party customer delivery transport tickets (Combined Mat + All Trans = ${fmtUSD(wtcR.tot + wtcR.salesHaul, 2)})"><small>+ Customer Transport</small><b>${fmtUSD(wtcR.salesHaul, 2)}</b></span>` : ''}
@@ -40267,6 +40570,7 @@
             <div class="sales-recon-head"><span class="badge badge-info">BBConstruction</span><b>${fmtNum(bbcR.loads)} Loads (${fmtNum(bbcR.qty, 0)} m³ · ${fmtNum(bbcR.tons, 0)} t)</b><span class="sales-recon-act">Filter BBC Only</span></div>
             <div class="sales-recon-metrics">
               <span><small>Material Leg</small><b>${fmtUSD(bbcR.mat, 2)}</b></span>
+              ${bbcR.sitePaid > 0.005 ? `<span class="site-paid-metric" data-ui-tip="${esc(SITE_PAYS_TEXT.total[1])}"><small>Paid by Sites</small><b>${fmtUSD(bbcR.sitePaid, 2)}</b></span>` : ''}
               <span><small>Supplier Transport</small><b>${fmtUSD(bbcR.haul, 2)}</b></span>
               <span><small>Raw Total</small><b class="brass">${fmtUSD(bbcR.tot, 2)}</b></span>
               ${bbcR.salesHaul > 0 ? `<span data-scroll-panel="rawSalesHaulPanel" style="cursor:pointer" title="Click to inspect itemized 3rd-party customer delivery transport tickets"><small>+ Customer Transport</small><b>${fmtUSD(bbcR.salesHaul, 2)}</b></span>` : ''}
@@ -40283,6 +40587,7 @@
             </div>
             <div class="sales-recon-metrics">
               <span><small>Material Leg</small><b>${fmtUSD(sumMat, 2)}</b></span>
+              ${hasSitePaid ? `<span data-ui-tip="${esc(SITE_PAYS_TEXT.total[1])}"><small>Material Bought</small><b>${fmtUSD(sumMatBought, 2)}</b></span><span class="site-paid-metric" data-ui-tip="${esc(SITE_PAYS_TEXT.total[1])}"><small>Paid by Sites</small><b>${fmtUSD(sumSitePaid, 2)}</b></span>` : ''}
               <span><small>Supplier Transport</small><b>${fmtUSD(sumHaul, 2)}</b></span>
               <span><small>Raw Total</small><b class="brass">${fmtUSD(sumTot, 2)}</b></span>
               ${sumSalesHaul > 0 ? `<span data-scroll-panel="rawSalesHaulPanel" style="cursor:pointer" title="Click to jump to the 3rd-Party Customer-Site Transportation table below"><small>+ Customer Transport</small><b>${fmtUSD(sumSalesHaul, 2)}</b></span>` : ''}
@@ -40314,6 +40619,15 @@
                     ? `<span class="badge badge-warn tkt-ot-badge" title="${esc(kmInf ? kmInf.label : 'Returned load')}">Return · ${kmInf ? fmtNum(kmInf.roundTripKm, 1) : '0.0'} km RT</span>`
                     : '');
                 const isBundledRow = isBundledRawTicket(r);
+                // Site Pays Us: the material leg reads "Received $87.00", and the Total is the net cost of the
+                // load (haulage less what the site pays), or "Net Received" when the site pays more than the haulage.
+                const spRow = !isPendingPriceRaw(r) && isSitePaysRawTicket(r);
+                const rowTotV = rSgn * Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0)));
+                const totCellHtml = spRow
+                  ? (rowTotV < -0.005
+                      ? sitePaysMoneyHtml(rowTotV, 'net')
+                      : `<strong data-ui-tip="Net cost of the load: haulage less what the site pays us">${fmtUSD(rowTotV, 2)}</strong>`)
+                  : `<strong>${fmtUSD(rowTotV, 2)}</strong>`;
                 return `
                 <tr class="rrow" data-rkey="raw_purchases" data-rid="${esc(r.id)}">
                   <td class="mono">${esc(recordDateDMY(r))}${repDateShiftBadge(r)}${appCell(r, 'raw_purchases')}</td>
@@ -40324,9 +40638,9 @@
                   <td>${r.truck_owner ? relLink('suppliers', r.truck_owner) : esc(r.transport_by === 'Company fleet' ? 'Company fleet' : (isBundledRow ? 'Supplier-delivered' : (r.transport_by || '—')))}</td>
                   <td>${relLink('products', r.product)}</td>
                   <td class="r">${fmtTicketQtyCell(r, rSgn, false)}</td>
-                  <td class="r">${isPendingPriceRaw(r) ? `<span class="badge badge-warn" style="display:inline-flex;align-items:center;gap:3px">${ic('clock')} Pending Price</span>${(canModifyData() || canEnterForm('raw')) ? ` <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10.5px;margin-left:4px" data-set-pending-raw-price-id="${esc(r.id)}">Enter Price</button>` : ''}` : fmtUSD(rSgn * Number(r.cost || 0), 2)}</td>
+                  <td class="r">${isPendingPriceRaw(r) ? `<span class="badge badge-warn" style="display:inline-flex;align-items:center;gap:3px">${ic('clock')} Pending Price</span>${(canModifyData() || canEnterForm('raw')) ? ` <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10.5px;margin-left:4px" data-set-pending-raw-price-id="${esc(r.id)}">Enter Price</button>` : ''}` : (spRow ? sitePaysMoneyHtml(rSgn * Number(r.cost || 0), 'amount') : fmtUSD(rSgn * Number(r.cost || 0), 2))}</td>
                   <td class="r">${isBundledRow && Math.abs(Number(r.trans_cost || 0)) < 0.005 ? '<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Cost ($0.00 separate transport charge)">Included</span>' : fmtUSD(rSgn * Number(r.trans_cost || 0), 2)}</td>
-                  <td class="r"><strong>${fmtUSD(rSgn * Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0))), 2)}</strong></td>
+                  <td class="r">${totCellHtml}</td>
                 </tr>
               `;
               }).join('') || emptyRow(11, periodEmptyMsg(SEED.records.raw_purchases, 'raw material receipts'))}
@@ -40356,7 +40670,7 @@
             <span class="ph-sub">Source-site material credit accrued vs. supplier settlements allocated to the material leg</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <div class="chip-bar">${ownerChip('all', `All Site Owners (${siteOwnerAll.length})`)}${canRawExp ? `${ownerChip('owed', `Owed by Us (${soOwedCnt})`)}${ownerChip('no_whatsapp', `No WhatsApp # (${soNoWaCnt})`)}${ownerChip('advance', `Advance / Credit (${soAdvCnt})`)}` : ''}${soBundledCnt > 0 || activeOwnerChip === 'bundled' ? ownerChip('bundled', `Delivery Included (${soBundledCnt})`) : ''}</div>
+            <div class="chip-bar">${ownerChip('all', `All Site Owners (${siteOwnerAll.length})`)}${canRawExp ? `${ownerChip('owed', `Owed by Us (${soOwedCnt})`)}${ownerChip('no_whatsapp', `No WhatsApp # (${soNoWaCnt})`)}${ownerChip('advance', `Advance / Credit (${soAdvCnt})`)}${soOwesUsCnt > 0 || activeOwnerChip === 'owes_us' ? ownerChip('owes_us', `Owes Us (${soOwesUsCnt})`) : ''}` : ''}${soBundledCnt > 0 || activeOwnerChip === 'bundled' ? ownerChip('bundled', `Delivery Included (${soBundledCnt})`) : ''}</div>
             <span class="panel-meta" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               ${(canRawExp && canViewView('suppliers')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="suppliers">Suppliers &amp; Payables</button>' : ''}
               ${(canRawExp && canEnterForm('settlement')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-open-modal="settlement" data-prefill-leg="quarry">+ Supplier Settlement</button>' : ''}
@@ -40407,7 +40721,7 @@
                   <td class="r">${r.quarry_qty ? `${fmtNum(r.quarry_qty, 0)} m³` : '—'}</td>
                   <td class="r">${canRawExp ? (Math.abs(r.quarry_cr) >= 0.005 ? fmtUSD(r.quarry_cr, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
                   <td class="r">${canRawExp ? (Math.abs(r.quarry_pd) >= 0.005 ? fmtUSD(r.quarry_pd, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
-                  <td class="r">${fmtRemCell(r.quarry_rem)}</td>
+                  <td class="r">${fmtRemCell(r.quarry_rem, r.quarry_owes_us)}</td>
                 </tr>`;
               }).join('') || emptyRow(8, qRaw ? `No site owners match "${STATE.search}".` : 'No site owner payable balances in this scope')}
               ${showMoreRow('raw_site_owners', siteOwnerRows.length, 8)}
@@ -40487,7 +40801,7 @@
                   <td class="r">${canRawExp ? (Math.abs(r.trans_cust_cr) >= 0.005 ? fmtUSD(r.trans_cust_cr, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
                   <td class="r">${canRawExp ? `<strong>${Math.abs(r.trans_cr) >= 0.005 ? fmtUSD(r.trans_cr, 2) : '—'}</strong>` : '<span class="mu">Restricted</span>'}</td>
                   <td class="r">${canRawExp ? (Math.abs(r.trans_pd) >= 0.005 ? fmtUSD(r.trans_pd, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
-                  <td class="r">${fmtRemCell(r.trans_rem)}</td>
+                  <td class="r">${fmtRemCell(r.trans_rem, r.trans_owes_us)}</td>
                 </tr>`;
               }).join('') || emptyRow(9, qRaw ? `No transporters match "${STATE.search}".` : 'No transportation payable balances in this scope')}
               ${showMoreRow('raw_trans_pay', transPayRows.length, 9)}
@@ -40536,7 +40850,7 @@
                     <td>${s.site.startsWith('(') ? esc(s.site) : relLink('sites', s.site, s.site, true)}</td>
                     <td><span class="badge ${(s.site_kind === 'JV 50/50' || s.is_bundled_only || s.is_mixed_bundled) ? 'badge-brass' : (s.site_kind === '3P Customer Trans' ? 'badge-info' : 'badge-neutral')}">${esc(s.site_kind)}</span>${s.unpriced_raw_loads > 0 ? (!STATE.kioskLocked && canEnterForm('pricerule_raw') && !s.site.startsWith('(') ? ` <button type="button" class="badge badge-warn btn-set-site-price" data-set-site-price="${esc(s.site)}" data-ui-tip="Set Material &amp; Transport Rate prefilled from earliest $0 delivery">Unpriced (${fmtNum(s.unpriced_raw_loads)})</button>` : ` <span class="badge badge-warn" data-ui-tip="External supplier deliveries logged at $0.00 Credit">Unpriced (${fmtNum(s.unpriced_raw_loads)})</span>`) : (s.is_own_material ? ` <span class="badge badge-neutral" data-ui-tip="Company-owned quarry material ($0.00 external supplier credit expected)">Own Material</span>` : '')}</td>
                     <td class="r">${Math.abs(s.mat_qty) >= 0.05 ? `${fmtNum(s.mat_qty, 0)} m³` : '—'}</td>
-                    <td class="r">${canRawExp ? (s.mat_credit !== 0 ? fmtUSD(s.mat_credit, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
+                    <td class="r">${canRawExp ? (s.mat_credit !== 0 ? (s.mat_credit < -0.005 && Number(s.site_paid || 0) + s.mat_credit >= -0.005 ? sitePaysMoneyHtml(s.mat_credit, 'amount') : fmtUSD(s.mat_credit, 2)) : '—') : '<span class="mu">Restricted</span>'}</td>
                     <td class="r">${canRawExp ? (s.quarry_haul !== 0 ? fmtUSD(s.quarry_haul, 2) : (s.is_bundled_only ? '<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Credit ($0.00 separate transport charge)">Included</span>' : '—')) : '<span class="mu">Restricted</span>'}</td>
                     <td class="r">${canRawExp ? (s.sales_haul !== 0 ? fmtUSD(s.sales_haul, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
                     <td class="r">${canRawExp ? `<strong>${s.total_credit !== 0 ? fmtUSD(s.total_credit, 2) : '—'}</strong>` : '<span class="mu">Restricted</span>'}</td>
@@ -43488,19 +43802,15 @@
       const item = dt[k];
       if (!item) return;
       const hasClk = Boolean(item.start_time && item.end_time);
-      const hasGr = Boolean(parseOptionalGraceMin(item.grace_min) != null || parseOptionalGraceMin(item.early_leave_grace_min) != null);
-      if (!hasClk && !hasGr) return;
+      if (!hasClk) return;
       const sig = dayTimingWinSig(item);
       if (!grouped.has(sig)) grouped.set(sig, { item, days: [] });
       grouped.get(sig).days.push(SHIFT_DAY_SHORT_NAMES[k] || 'Day');
     });
     grouped.forEach(({ item, days }) => {
-      const grTag = formatDayTimingGraceTag(item);
       if (item.start_time && item.end_time) {
         const hrs = Number(item.hours || computeShiftWorkedHours(item.start_time, item.end_time) || 0);
-        parts.push(`${days.join(', ')} ${item.start_time}-${item.end_time}${hrs > 0 ? ` (${fmtNum(hrs, 1)}h)` : ''}${grTag ? ` ${grTag}` : ''}`);
-      } else if (grTag) {
-        parts.push(`${days.join(', ')} ${grTag}`);
+        parts.push(`${days.join(', ')} ${item.start_time}-${item.end_time}${hrs > 0 ? ` (${fmtNum(hrs, 1)}h)` : ''}`);
       }
     });
     dList.forEach(dItem => {
@@ -43512,10 +43822,11 @@
         parts.push(`${prefix}${dateLbl} Closed`);
         return;
       }
-      if (dItem.shorten_min || dItem.start_shift_min || dItem.end_shift_min || dItem.grace_min != null || dItem.early_leave_grace_min != null) {
+      if (dItem.shorten_min || dItem.start_shift_min || dItem.end_shift_min) {
         parts.push(`${prefix}${dateLbl} ${fmtRelativeDateTimingText(dItem)}`);
         return;
       }
+      if (!dItem.start_time || !dItem.end_time) return;
       const hrs = Number(dItem.hours || computeShiftWorkedHours(dItem.start_time, dItem.end_time) || 0);
       parts.push(`${prefix}${dateLbl} ${dItem.start_time}-${dItem.end_time}${hrs > 0 ? ` (${fmtNum(hrs, 1)}h)` : ''}`);
     });
@@ -43619,6 +43930,7 @@
     }
     const baseStart = fmtAttClockTime(shiftOrRule.start_time || shiftOrRule.custom_start || '08:00') || '08:00';
     const baseEnd = fmtAttClockTime(shiftOrRule.end_time || shiftOrRule.custom_end || '16:00') || '16:00';
+    // IN/OUT grace is owned exclusively by Policy & Perks Groups (never work shifts or weekday timing entries).
     const baseGraceIn = parseRequiredGraceMin(shiftOrRule.grace_min, 10, 180);
     const baseGraceOut = parseRequiredGraceMin(shiftOrRule.early_leave_grace_min, baseGraceIn, 180);
     const dt = normalizeDayTimingsMap(
@@ -43632,8 +43944,6 @@
     const hasDayClk = Boolean(dayEntry && dayEntry.start_time && dayEntry.end_time);
     const st = hasDayClk ? dayEntry.start_time : baseStart;
     const et = hasDayClk ? dayEntry.end_time : baseEnd;
-    const dayGraceIn = dayEntry ? parseOptionalGraceMin(dayEntry.grace_min, 180) : null;
-    const dayGraceOut = dayEntry ? parseOptionalGraceMin(dayEntry.early_leave_grace_min, 180) : null;
     const hasDayHours = Boolean(hasDayClk && (st !== baseStart || et !== baseEnd));
     const sMin = parseClockMinutes(st);
     const eMin = parseClockMinutes(et);
@@ -43646,12 +43956,12 @@
       end_time: et,
       hours,
       overnight,
-      grace_min: dayGraceIn != null ? dayGraceIn : baseGraceIn,
-      early_leave_grace_min: dayGraceOut != null ? dayGraceOut : baseGraceOut,
-      hasDayGraceIn: dayGraceIn != null,
-      hasDayGraceOut: dayGraceOut != null,
+      grace_min: baseGraceIn,
+      early_leave_grace_min: baseGraceOut,
+      hasDayGraceIn: false,
+      hasDayGraceOut: false,
       hasDayHours,
-      isDaySpecific: Boolean(dayEntry && (hasDayHours || dayGraceIn != null || dayGraceOut != null)),
+      isDaySpecific: Boolean(dayEntry && hasDayHours),
       isDateSpecific: false,
       dateTiming: null,
       forcesWorkday: false,
@@ -43687,8 +43997,6 @@
         });
         const m = matches[0];
         const base = resolveShiftTimingForWeekday(shiftOrRule, dayIdx);
-        const dtGraceIn = parseOptionalGraceMin(m.grace_min, 180);
-        const dtGraceOut = parseOptionalGraceMin(m.early_leave_grace_min, 180);
         if (m.day_off) {
           // Closed on this date: no clock window, so the day is not a workday (see resolveStaffShiftForDate).
           return Object.assign({}, base, {
@@ -43740,10 +44048,10 @@
               end_time: clk(endMin),
               hours,
               overnight: endMin >= 1440,
-              grace_min: dtGraceIn != null ? dtGraceIn : base.grace_min,
-              early_leave_grace_min: dtGraceOut != null ? dtGraceOut : base.early_leave_grace_min,
-              hasDayGraceIn: dtGraceIn != null ? true : base.hasDayGraceIn,
-              hasDayGraceOut: dtGraceOut != null ? true : base.hasDayGraceOut,
+              grace_min: base.grace_min,
+              early_leave_grace_min: base.early_leave_grace_min,
+              hasDayGraceIn: false,
+              hasDayGraceOut: false,
               isDaySpecific: true,
               isDateSpecific: true,
               isShortened: true,
@@ -43766,10 +44074,10 @@
           end_time: effEt,
           hours,
           overnight,
-          grace_min: dtGraceIn != null ? dtGraceIn : base.grace_min,
-          early_leave_grace_min: dtGraceOut != null ? dtGraceOut : base.early_leave_grace_min,
-          hasDayGraceIn: dtGraceIn != null ? true : base.hasDayGraceIn,
-          hasDayGraceOut: dtGraceOut != null ? true : base.hasDayGraceOut,
+          grace_min: base.grace_min,
+          early_leave_grace_min: base.early_leave_grace_min,
+          hasDayGraceIn: false,
+          hasDayGraceOut: false,
           isDaySpecific: true,
           isDateSpecific: true,
           dateTiming: m,
@@ -43845,11 +44153,10 @@
 
   function hasRawStaffCustomGrace(raw) {
     if (!raw || typeof raw !== 'object' || raw.reset_default) return false;
-    const shNorm = normalizeShiftCodeAlias(raw.shift_id || '');
+    const explicitKeyOrNoPkg = raw.custom_policy_override === true || (!('custom_policy_override' in raw) && !raw.policy_group_id && !raw.follows_company_default);
     return Boolean(
-      shNorm === 'custom'
-      || raw.custom_grace_override === true
-      || (!('custom_grace_override' in raw) && raw.custom_policy_override === true && (raw.grace_min != null || raw.early_leave_grace_min != null) && !raw._from_policy_group)
+      raw.custom_grace_override === true
+      || (!('custom_grace_override' in raw) && explicitKeyOrNoPkg && (raw.grace_min != null || raw.early_leave_grace_min != null) && !raw._from_policy_group)
     );
   }
 
@@ -43890,7 +44197,7 @@
     r.day_timings = normalizeDayTimingsMap(r.day_timings, r.sat_diff_enabled, r.sat_start_time, r.sat_end_time);
     r.date_timings = normalizeDateTimingsList(r.date_timings);
     const satEntry = r.day_timings['6'] || null;
-    r.sat_diff_enabled = Boolean(satEntry && (satEntry.start_time !== r.start_time || satEntry.end_time !== r.end_time || parseOptionalGraceMin(satEntry.grace_min) != null || parseOptionalGraceMin(satEntry.early_leave_grace_min) != null));
+    r.sat_diff_enabled = Boolean(satEntry && satEntry.start_time && satEntry.end_time && (satEntry.start_time !== r.start_time || satEntry.end_time !== r.end_time));
     r.sat_start_time = (satEntry && satEntry.start_time) ? satEntry.start_time : (r.sat_start_time || '07:00');
     r.sat_end_time = (satEntry && satEntry.end_time) ? satEntry.end_time : (r.sat_end_time || '14:00');
     r.has_day_timings = Object.keys(pruneDayTimingsToWorkdays(r.day_timings, r.days)).length > 0 || r.date_timings.length > 0;
@@ -44831,15 +45138,20 @@
     const list = (SEED.records && SEED.records.work_shifts) || [];
     const targetEffCoNorm = coNorm || norm(defaultEntryCompany() || 'WTC');
     const voidedShiftCodes = _getCompanyVoidedShiftMap(targetEffCoNorm);
+    const isVoidedOnDate = (codeKey, rowTs = '') => {
+      if (!codeKey || !voidedShiftCodes.has(codeKey)) return false;
+      const vTs = voidedShiftCodes.get(codeKey) || '';
+      if (rowTs && vTs && rowTs > vTs) return false;
+      const info = voidedShiftCodes.info && voidedShiftCodes.info.get(codeKey);
+      const effD = info && info.effectiveDate ? String(info.effectiveDate).slice(0, 10) : '';
+      if (effD && d < effD) return false;
+      return true;
+    };
     const matching = list.filter(r => {
       if (!r || r.voided) return false;
       if (coNorm && r.company && norm(r.company) !== norm('All BUs') && norm(r.company) !== norm('All Companies') && norm(r.company) !== coNorm) return false;
       const codeN = normalizeShiftCodeAlias(r.shift_code || r.shift_id || r.id || '');
-      if (codeN && voidedShiftCodes.has(codeN)) {
-        const rTs = String(r.modified_at || r.updated_at || '');
-        const vTs = voidedShiftCodes.get(codeN) || '';
-        if (!rTs || !vTs || rTs <= vTs) return false;
-      }
+      if (isVoidedOnDate(codeN, String(r.modified_at || r.updated_at || ''))) return false;
       return norm(r.shift_code || '') === qNorm || norm(r.shift_id || '') === qNorm || norm(r.name || '') === qNorm || norm(r.id || '') === qNorm;
     });
     const inWindow = matching.filter(r => {
@@ -44858,15 +45170,25 @@
       s && !s.voided
       && (!coNorm || !s.company || norm(s.company) === norm('All BUs') || norm(s.company) === norm('All Companies') || norm(s.company) === coNorm)
       && (norm(normalizeShiftCodeAlias(s.id || '')) === qNorm || norm(s.name || '') === qNorm)
-      && !voidedShiftCodes.has(normalizeShiftCodeAlias(s.id || ''))
+      && !isVoidedOnDate(normalizeShiftCodeAlias(s.id || ''), String(s.updated_at || ''))
     );
     const rawBuiltin = DEFAULT_SHIFT_TYPES.find(def => norm(def.id) === qNorm || norm(def.name) === qNorm);
-    const builtinMatch = (rawBuiltin && !voidedShiftCodes.has(rawBuiltin.id)) ? rawBuiltin : null;
-    if (customMatch || builtinMatch) {
-      return hydrateWorkShiftRowComputed(Object.assign({}, builtinMatch || {}, customMatch || {}, {
+    const builtinMatch = (rawBuiltin && !isVoidedOnDate(rawBuiltin.id)) ? rawBuiltin : null;
+    let tombSnap = null;
+    if (!customMatch && voidedShiftCodes.info) {
+      voidedShiftCodes.info.forEach((info, tCode) => {
+        if (tombSnap || !info || !info.rec || isVoidedOnDate(tCode)) return;
+        const rec = info.rec;
+        if (norm(normalizeShiftCodeAlias(rec.id || rec.shift_code || '')) !== qNorm && norm(rec.name || '') !== qNorm) return;
+        if (!rawBuiltin && rec.start_date && String(rec.start_date).slice(0, 10) > d) return;
+        tombSnap = rec;
+      });
+    }
+    if (customMatch || tombSnap || builtinMatch) {
+      return hydrateWorkShiftRowComputed(Object.assign({}, builtinMatch || {}, customMatch || tombSnap || {}, {
         company: companyRaw || defaultEntryCompany() || 'WTC',
-        shift_code: (customMatch && customMatch.id) || (builtinMatch && builtinMatch.id) || aliasedInput,
-        shift_id: (customMatch && customMatch.id) || (builtinMatch && builtinMatch.id) || aliasedInput
+        shift_code: (customMatch && customMatch.id) || (tombSnap && (tombSnap.shift_code || tombSnap.id)) || (builtinMatch && builtinMatch.id) || aliasedInput,
+        shift_id: (customMatch && customMatch.id) || (tombSnap && (tombSnap.shift_code || tombSnap.id)) || (builtinMatch && builtinMatch.id) || aliasedInput
       }));
     }
     return getBuDefaultShift(companyRaw, d);
@@ -45273,10 +45595,6 @@
     const presetOnly = Boolean(opts && Array.isArray(opts.limitWindows));
     rulesOnShift.forEach(existingRule => {
       if (!presetOnly && existingRule && !existingRule.reset_default) {
-        if (!hasRawStaffCustomGrace(existingRule)) {
-          existingRule.grace_min = ref.grace_min != null ? ref.grace_min : existingRule.grace_min;
-          existingRule.early_leave_grace_min = ref.early_leave_grace_min != null ? ref.early_leave_grace_min : existingRule.early_leave_grace_min;
-        }
         if (!existingRule.use_custom_day_timings) {
           existingRule.day_timings = Object.assign({}, ref.day_timings || {});
           existingRule.date_timings = normalizeDateTimingsList(ref.date_timings);
@@ -49864,10 +50182,15 @@
     const bundledRuleCount = base.filter(isBundledRawPriceRule).length;
     const activeCount = base.filter(isActive).length;
     const indiffCount = base.filter(r => ruleAnyIndiffPrice(r) != null).length;
+    // A seat that may not see rates gets no Site Pays Us count or filter (it would tell which rates are below zero).
+    const sitePaysChipOff = !seatLens().expenses;
+    const sitePaysRuleCount = sitePaysChipOff ? 0 : base.filter(isSitePaysRule).length;
+    if (sitePaysChipOff && STATE.chipFilter === 'site_pays') STATE.chipFilter = 'all';
 
     const rules = sortRows(base.filter(r => {
       if (STATE.chipFilter === 'active') return isActive(r);
       if (STATE.chipFilter === 'lapsed') return !isActive(r);
+      if (STATE.chipFilter === 'site_pays') return isSitePaysRule(r);
       if (STATE.chipFilter === 'bundled') return isBundledRawPriceRule(r);
       if (STATE.chipFilter === 'indiff') return ruleAnyIndiffPrice(r) != null;
       if (STATE.chipFilter === 'unit_rate') return ruleAnyIndiffPrice(r) == null;
@@ -49879,11 +50202,12 @@
     const shown = rules.slice(0, shownCount('raw_pricing'));
     const chip = (key, label) => `<button type="button" class="filter-chip ${STATE.chipFilter === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
 
-    const matUnitRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && !isMatIndiffRule(r) && !isOutlier(r) && Math.abs(Number(r.unit_price ?? r.price ?? 0)) > 1e-6);
-    const matFlatRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && ruleAnyIndiffPrice(r) != null);
+    // Average material rates are averages of what we pay: an agreement where the site pays us stays out of them.
+    const matUnitRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && !isMatIndiffRule(r) && !isOutlier(r) && !isSitePaysRule(r) && Math.abs(Number(r.unit_price ?? r.price ?? 0)) > 1e-6);
+    const matFlatRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && !isSitePaysRule(r) && ruleAnyIndiffPrice(r) != null);
     const haulUnitRules = rules.filter(r => (r.rule_type === 'Transport Price (Site)' || r.rule_type === 'Haulage (Customer Site)') && !isTransIndiffRule(r) && ruleAnyIndiffPrice(r) == null && Math.abs(Number(r.trans_unit_price || r.unit_price || 0)) > 1e-6 && Math.abs(Number(r.trans_unit_price || r.unit_price || 0)) <= 100);
     const haulFlatRules = rules.filter(r => (r.rule_type === 'Transport Price (Site)' || r.rule_type === 'Haulage (Customer Site)') && ruleAnyIndiffPrice(r) != null);
-    const allIndRules = rules.filter(r => ruleAnyIndiffPrice(r) != null);
+    const allIndRules = rules.filter(r => ruleAnyIndiffPrice(r) != null && !isSitePaysRule(r));
 
     const avgMatUnit = matUnitRules.length ? matUnitRules.reduce((a, r) => a + Number(r.unit_price ?? r.price ?? 0), 0) / matUnitRules.length : 0;
     const avgMatFlat = matFlatRules.length ? matFlatRules.reduce((a, r) => a + Number(ruleAnyIndiffPrice(r) || 0), 0) / matFlatRules.length : 0;
@@ -50098,7 +50422,7 @@
         <div class="table-toolbar">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             ${searchBox('Search site owner, hauler, source site, material...')}
-            <div class="chip-bar">${chip('all', `All Material (${base.length})`)}${chip('active', `Active (${activeCount})`)}${chip('lapsed', 'Lapsed')}${chip('Purchase Price (Site)', `Purchase (${purchCount})`)}${chip('bundled', `Delivery Included (${bundledRuleCount})`)}${chip('Transport Price (Site)', `Transport (${transCount})`)}${chip('indiff', `Per Truck Load (${indiffCount})`)}${chip('unit_rate', 'Per m³ / Ton')}${chip('app', 'App-entered')}</div>
+            <div class="chip-bar">${chip('all', `All Material (${base.length})`)}${chip('active', `Active (${activeCount})`)}${chip('lapsed', 'Lapsed')}${chip('Purchase Price (Site)', `Purchase (${purchCount})`)}${!sitePaysChipOff && (sitePaysRuleCount > 0 || STATE.chipFilter === 'site_pays') ? chip('site_pays', `Site Pays Us (${sitePaysRuleCount})`) : ''}${chip('bundled', `Delivery Included (${bundledRuleCount})`)}${chip('Transport Price (Site)', `Transport (${transCount})`)}${chip('indiff', `Per Truck Load (${indiffCount})`)}${chip('unit_rate', 'Per m³ / Ton')}${chip('app', 'App-entered')}</div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn ${STATE.rawPricingCompareByGrade ? 'btn-primary' : 'btn-ghost-bar'}" id="rawPricingCompareGradeBtn" data-raw-compare-grade="1" aria-pressed="${STATE.rawPricingCompareByGrade ? 'true' : 'false'}">${ic('layers')} Compare by Grade</button>
@@ -50151,7 +50475,7 @@
                   <td>${pr.site ? relLink('sites', pr.site) : (isBundledRule ? '' : '<span class="mu">—</span>')}${isBundledRule ? `${pr.site ? ' ' : ''}<span class="quarry-landed-pill is-bundled" data-ui-tip="Supplier's price includes delivery; no separate transport charge">Delivered</span>` : ''}</td>
                   <td>${pr.product ? relLink('products', pr.product) : '(All Grades)'}</td>
                   <td class="mono">${esc(unitTxt)}${pr.truck_size ? ` <span class="badge badge-brass" title="Site Truck Size Override (${pr.truck || 'All trucks'})">${fmtNum(pr.truck_size, 1)} m³</span>` : ''}</td>
-                  <td class="r">${restrictRawCost ? '<span class="muted">Restricted</span>' : (upVal != null ? `<strong>${fmtUSD(upVal, 2)}</strong>` : '—')}</td>
+                  <td class="r">${restrictRawCost ? '<span class="muted">Restricted</span>' : (upVal != null ? (isSitePaysAmount(upVal) ? sitePaysMoneyHtml(upVal, 'rate') : `<strong>${fmtUSD(upVal, 2)}</strong>`) : '—')}</td>
                   <td class="r">${restrictRawCost ? '<span class="muted">Restricted</span>' : (tpVal != null ? `<strong>${fmtUSD(tpVal, 2)}</strong>` : (isBundledRule ? '<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Price ($0.00 separate transport charge)">Included</span>' : '—'))}</td>
                   <td class="r">${impCellHtml}</td>
                   <td class="mono">${esc(fmtDateDMY(pr.start_date))}</td>
@@ -50487,7 +50811,7 @@
     const canArBooks = Boolean(seatLens().books);
     const canTax = canSeeTaxBreakdown();
     const showTaxCols = canTax && Boolean(STATE.showSalesTaxBreakdown);
-    if (!canArBooks && (STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'no_whatsapp')) {
+    if (!canArBooks && (STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'cust_advances' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'no_whatsapp')) {
       STATE.chipFilter = 'all';
     }
     if (!canTax && (STATE.chipFilter === 'vat_rec' || STATE.chipFilter === 'vat_reg' || /^vat/i.test(String(STATE.chipFilter || '')))) {
@@ -50556,10 +50880,13 @@
     const custOverdueAmt = c => c.ar_overdue != null ? Number(c.ar_overdue || 0) : ((c.ar_31_60 != null || c.ar_60_plus != null) ? (Number(c.ar_31_60 || 0) + Number(c.ar_60_plus || 0)) : Math.max(0, Number(c.ar_balance || 0) - Number(c.ar_current || 0)));
     const isOverdueArCust = c => Number(c.ar_balance || 0) > 0 && custOverdueAmt(c) > 0.005;
     const isCurrentArCust = c => Number(c.ar_balance || 0) > 0 && custOverdueAmt(c) <= 0.005;
+    const isAdvCust = c => Number(c.ar_balance || 0) < -0.005;
+    const advCustCount = canArBooks ? custAll.filter(isAdvCust).length : 0;
     const custFiltered = custAll.filter(c => {
       if (q && !String(c.Customer || '').toLowerCase().includes(q)) return false;
       if (STATE.chipFilter === 'open_ar') return Number(c.ar_balance || 0) > 0;
       if (STATE.chipFilter === 'unconfirmed_ar') return isUnconfirmedArCust(c);
+      if (STATE.chipFilter === 'cust_advances') return canArBooks && isAdvCust(c);
       if (STATE.chipFilter === 'no_whatsapp') return isNoWaCust(c);
       if (STATE.chipFilter === 'current_ar') return isCurrentArCust(c);
       if (STATE.chipFilter === 'overdue_ar') return isOverdueArCust(c);
@@ -50570,6 +50897,7 @@
     const custs = sortRows(custFiltered, 'custs', STATE.chipFilter === 'unconfirmed_ar' ? 'unconfirmed_ar_usd' : 'ar_balance', 'desc');
     const shownCusts = custs.slice(0, shownCount('custs'));
     const openArCustSet = new Set(custAll.filter(c => Number(c.ar_balance || 0) > 0).map(c => norm(c.Customer)));
+    const advCustSet = new Set(custAll.filter(isAdvCust).map(c => norm(c.Customer)));
     const currentArCustSet = new Set(custAll.filter(isCurrentArCust).map(c => norm(c.Customer)));
     const overdueArCustSet = new Set(custAll.filter(isOverdueArCust).map(c => norm(c.Customer)));
     const over60CustSet = new Set(custAll.filter(c => Number(c.ar_60_plus || 0) > 0).map(c => norm(c.Customer)));
@@ -50585,6 +50913,7 @@
       if (STATE.chipFilter === 'vat_rec') return receiptKind(r) === 'VAT received';
       if (STATE.chipFilter === 'open_ar') return openArCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'unconfirmed_ar') return unconfirmedArCustSet.has(rcptCustNorm(r));
+      if (STATE.chipFilter === 'cust_advances') return canArBooks && advCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'no_whatsapp') return noWaCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'current_ar') return currentArCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'overdue_ar') return overdueArCustSet.has(rcptCustNorm(r));
@@ -50662,7 +50991,7 @@
     const over60Pct = Math.max(0, Math.min(100, (ar60 / arBucketTot) * 100));
     const openCustCount = custAll.filter(c => Number(c.ar_balance || 0) > 0).length;
     const over60CustCount = custAll.filter(c => Number(c.ar_60_plus || 0) > 0).length;
-    const isCustFiltered = Boolean(q || STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'no_whatsapp' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'vat_reg');
+    const isCustFiltered = Boolean(q || STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'cust_advances' || STATE.chipFilter === 'no_whatsapp' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'vat_reg');
     const bucketSrc = isCustFiltered ? custs : custAll;
     const sumCustField = fld => round2(bucketSrc.reduce((s, r) => s + Number(r[fld] || 0), 0));
     const useCustSums = isCustFiltered || (k.ar_current == null && k.ar_balance == null);
@@ -50915,7 +51244,7 @@
         </div>
         ${canArBooks ? `
         <div class="table-toolbar" style="padding-top:6px;padding-bottom:6px">
-          <div class="chip-bar">${chip('all', 'All')}${chip('open_ar', 'Open AR')}${chip('unconfirmed_ar', `Unconfirmed AR (${fmtNum(unconfirmedCustCount)})`)}${chip('no_whatsapp', `No WhatsApp # (${noWaCustCount})`)}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}</div>
+          <div class="chip-bar">${chip('all', 'All')}${chip('open_ar', 'Open AR')}${chip('unconfirmed_ar', `Unconfirmed AR (${fmtNum(unconfirmedCustCount)})`)}${chip('cust_advances', advCustCount > 0 ? `Customer Advances (${advCustCount})` : 'Customer Advances')}${chip('no_whatsapp', `No WhatsApp # (${noWaCustCount})`)}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}</div>
         </div>` : ''}
         ${renderColFilterBar('custs')}
         <div class="table-wrap">
@@ -50927,9 +51256,30 @@
               </tr>
             </thead>
             <tbody>
-              ${shownCusts.map(c => `
+              ${(() => {
+                const canSettleMfgCust = Boolean(!STATE.kioskLocked && canArBooks && canEnterAny() && canEnterForm('receipt') && !canModifyTextOnly());
+                const selMfgBu = COMPANY_BU_MATCH[STATE.company] || '';
+                const mfgCoForProf = ['WTC', 'BBConstruction', 'Lions Transport'].includes(selMfgBu) ? selMfgBu : '';
+                return shownCusts.map(c => {
+                  const balVal = Number(c.ar_balance || 0);
+                  const liveProf = canArBooks ? getLiveCustomerArAndAdvanceProfile(c.Customer, mfgCoForProf) : null;
+                  const settleCo = mfgCoForProf || (liveProf && liveProf.bestArCompany) || '';
+                  const settleOpenUsd = !mfgCoForProf
+                    ? ((liveProf && liveProf.openArUsd > 0.005) ? liveProf.openArUsd : (balVal > 0.005 ? balVal : 0))
+                    : (balVal > 0.005 ? balVal : 0);
+                  const settleSpec = (canSettleMfgCust && settleOpenUsd > 0.005)
+                    ? { kind: 'mfg_receipt', co: settleCo, openUsd: settleOpenUsd, canSettle: true }
+                    : null;
+                  const advSubHtml = canArBooks
+                    ? (liveProf && liveProf.sisterAdvanceUsd > 0.005 && (settleOpenUsd > 0.005 || balVal > 0.005)
+                        ? `<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Sister BU Adv</span><span data-no-i18n="1">: ${fmtUSD(liveProf.sisterAdvanceUsd, 2)}</span></div>`
+                        : (balVal < -0.005
+                            ? '<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Advance Credit</span></div>'
+                            : ''))
+                    : '';
+                  return `
                 <tr class="rrow" data-rkey="customers" data-rid="${esc((customerInfo(c.Customer) || {}).id || c.Customer)}">
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('customers', c.Customer, c.Customer, true), c.Customer)}${appCell(customerInfo(c.Customer) || { id: c.Customer, name: c.Customer }, 'customers')}${renderCustStmtActionsHtml(c.Customer, 'custPanel', canArBooks)}${STATE.chipFilter === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: c.Customer, ind: 'Manufacturing', panelId: 'custPanel', landlineRaw: custWaDir ? custWaDir.landline(c.Customer) : '' }) : ''}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('customers', c.Customer, c.Customer, true), c.Customer)}${appCell(customerInfo(c.Customer) || { id: c.Customer, name: c.Customer }, 'customers')}${renderCustStmtActionsHtml(c.Customer, 'custPanel', canArBooks, settleSpec)}${STATE.chipFilter === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: c.Customer, ind: 'Manufacturing', panelId: 'custPanel', landlineRaw: custWaDir ? custWaDir.landline(c.Customer) : '' }) : ''}</td>
                   ${showTaxCols
                     ? `<td>${c['VAT Registered'] === 'Yes' ? '<span class="badge badge-info">11% VAT</span>' : '<span class="mu">No</span>'} <span class="mono mu" style="font-size:10px">· ${fmtNum(c.credit_days || 30)}d${canArBooks && c.credit_limit > 0 ? ' / ' + fmtUSDk(c.credit_limit) : ''}</span></td>`
                     : `<td><span class="mono">${fmtNum(c.credit_days || 30)}d${canArBooks && c.credit_limit > 0 ? ' · ' + fmtUSDk(c.credit_limit) : ''}</span></td>`}
@@ -50941,10 +51291,12 @@
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? fmtUSD(c.ar_current, 0) : '<span class="muted">Restricted</span>'}</td>
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? (Number(c.ar_1_60 || 0) > 0 ? `<span style="color:var(--warn)">${fmtUSD(c.ar_1_60, 0)}</span>` : '—') : '<span class="muted">Restricted</span>'}</td>
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? (Number(c.ar_60_plus || 0) > 0 ? `<span style="color:var(--crit)">${fmtUSD(c.ar_60_plus, 0)}</span>` : '—') : '<span class="muted">Restricted</span>'}</td>
-                  <td class="${canArBooks ? 'r' : ''}"${(canTax && canArBooks) ? ` data-ui-tip="${esc(`Ex-VAT Rem: ${fmtUSD(c.ar_rem_ex_vat != null ? c.ar_rem_ex_vat : (Number(c.ar_balance || 0) - Number(c.vat_receivable || 0)), 2)} · VAT Due: ${fmtUSD(c.vat_receivable || 0, 2)}`)}"` : ''}>${canArBooks ? `<strong>${fmtUSD(c.ar_balance, 2)}</strong>${renderArSentSubLabelHtml({ canBooks: canArBooks, openArUsd: c.ar_balance, hasSentMark: c.has_sent_mark, sentThrough: c.sent_through, unconfirmedArUsd: c.unconfirmed_ar_usd, isChipActive: STATE.chipFilter === 'unconfirmed_ar', isInternal: custIsInternal(c.Customer, c) })}` : '<span class="muted">Restricted</span>'}</td>
+                  <td class="${canArBooks ? 'r' : ''}"${(canTax && canArBooks) ? ` data-ui-tip="${esc(`Ex-VAT Rem: ${fmtUSD(c.ar_rem_ex_vat != null ? c.ar_rem_ex_vat : (Number(c.ar_balance || 0) - Number(c.vat_receivable || 0)), 2)} · VAT Due: ${fmtUSD(c.vat_receivable || 0, 2)}`)}"` : ''}>${canArBooks ? `<strong>${fmtUSD(c.ar_balance, 2)}</strong>${renderArSentSubLabelHtml({ canBooks: canArBooks, openArUsd: c.ar_balance, hasSentMark: c.has_sent_mark, sentThrough: c.sent_through, unconfirmedArUsd: c.unconfirmed_ar_usd, isChipActive: STATE.chipFilter === 'unconfirmed_ar', isInternal: custIsInternal(c.Customer, c) })}${advSubHtml}` : '<span class="muted">Restricted</span>'}</td>
                   <td class="mono">${esc(fmtDateDMY(c.last_sale))}</td>
                 </tr>
-              `).join('') || emptyRow(custCols, q ? `No customers match "${STATE.search}".` : 'No customer balances for this entity')}
+              `;
+                }).join('');
+              })() || emptyRow(custCols, q ? `No customers match "${STATE.search}".` : 'No customer balances for this entity')}
               ${showMoreRow('custs', custs.length, custCols)}
             </tbody>
             <tfoot>
@@ -51077,6 +51429,13 @@
 
     const seenSupSet = new Set();
     const legApBrk = computeThreeLegPayablesBreakdown();
+    // ap_balance below is the closing balance at the period's end, so what a party owes us (Site Pays Us) and any
+    // leg paid above its credit are read through that same end date, not for the period alone.
+    const supOwesRng = periodRange(STATE.period);
+    const legOwesBrk = getActiveIndustry() === 'Manufacturing'
+      ? computeThreeLegPayablesBreakdown((supOwesRng && supOwesRng.to) ? { range: { from: '', to: supOwesRng.to } } : { ignorePeriod: true })
+      : legApBrk;
+    const supOwesRowOf = name => (legOwesBrk && legOwesBrk.byNorm ? legOwesBrk.byNorm.get(normSupPayable(name)) : null) || null;
     const opApData = (isAlertRuleEnabled('S20') && seatLens().expenses && typeof getOverpaidPayablesSentinelData === 'function')
       ? getOverpaidPayablesSentinelData()
       : null;
@@ -51095,7 +51454,9 @@
         trans_rem: legRow ? legRow.trans_rem : 0,
         exp_rem_usd: legRow ? legRow.exp_rem_usd : 0,
         exp_rem_lbp: legRow ? legRow.exp_rem_lbp : 0,
-        exp_rem_ttc: legRow ? legRow.exp_rem_ttc : 0
+        exp_rem_ttc: legRow ? legRow.exp_rem_ttc : 0,
+        owes_us: (o => (o ? round2(Number(o.quarry_owes_us || 0) + Number(o.trans_owes_us || 0)) : 0))(supOwesRowOf(s.Supplier)),
+        legs_over: payableLegsOverpaidPart(supOwesRowOf(s.Supplier))
       }));
     });
     cashExpBySup.forEach((rawCashAmt, sk) => {
@@ -51125,13 +51486,19 @@
         trans_rem: legRow ? legRow.trans_rem : 0,
         exp_rem_usd: legRow ? legRow.exp_rem_usd : 0,
         exp_rem_lbp: legRow ? legRow.exp_rem_lbp : 0,
-        exp_rem_ttc: legRow ? legRow.exp_rem_ttc : 0
+        exp_rem_ttc: legRow ? legRow.exp_rem_ttc : 0,
+        owes_us: (o => (o ? round2(Number(o.quarry_owes_us || 0) + Number(o.trans_owes_us || 0)) : 0))(supOwesRowOf((supObj && supObj.name) || dispName)),
+        legs_over: payableLegsOverpaidPart(supOwesRowOf((supObj && supObj.name) || dispName))
       });
     });
 
+    // A net balance in our favour that the party owes us for loads we took (Site Pays Us) is not an overpayment.
+    const supOverPart = s => Math.max(0, round2(-Number(s.ap_balance || 0) - Number(s.owes_us || 0)));
+    const supInOpAlert = s => Boolean(opApData && opApData.bySupNorm && opApData.bySupNorm.has(normSupPayable(s.Supplier)));
+    const isSupOwesUsOnly = s => Number(s.ap_balance || 0) < -0.005 && Number(s.owes_us || 0) > 0.005 && supOverPart(s) <= 0.005 && Number(s.legs_over || 0) <= 0.005 && !supInOpAlert(s);
     const overpaidSupSet = new Set(supAll.filter(s => {
-      if (Number(s.ap_balance || 0) < -0.005) return true;
-      return Boolean(opApData && opApData.bySupNorm && opApData.bySupNorm.has(normSupPayable(s.Supplier)));
+      if (Number(s.ap_balance || 0) < -0.005 && (supOverPart(s) > 0.005 || Number(s.legs_over || 0) > 0.005)) return true;
+      return supInOpAlert(s);
     }).map(s => normSupPayable(s.Supplier)).filter(Boolean));
     const overpaidSupCnt = overpaidSupSet.size;
     const isNoWaSup = s => Boolean(canSupApWa && s && Number(s.ap_balance || 0) > 0.005 && !supIsInternal(s.Supplier, s) && !supWaDir.hasMobile(s.Supplier));
@@ -51451,7 +51818,7 @@
                     <td class="r">${s.cash_expense ? fmtUSD(s.cash_expense, 0) : '—'}</td>
                     <td class="r"><strong>${fmtUSD(s.ap_on_credit, 0)}</strong></td>
                     <td class="r">${fmtUSD(s.ap_settled != null ? s.ap_settled : s.settlements_paid, 0)}</td>
-                    <td class="r" data-ui-tip="${esc(`Material Rem: ${fmtUSD(s.quarry_rem || 0, 2)} · Transport Rem: ${fmtUSD(s.trans_rem || 0, 2)} · Expense Ex-VAT: ${fmtUSD(s.exp_rem_usd || 0, 2)} · IVA LBP: ${fmtNum(s.exp_rem_lbp || 0, 0)} LL · Expense Incl. VAT: ${fmtUSD(s.exp_rem_ttc || 0, 2)}`)}">${(Number(s.ap_balance || 0) < -0.005 || (opApData && opApData.bySupNorm && opApData.bySupNorm.has(normSupPayable(s.Supplier)))) ? `<strong style="color:${Number(s.ap_balance || 0) < -0.005 ? 'var(--crit)' : 'var(--warn)'}">${fmtUSD(s.ap_balance, 2)}</strong> <span class="badge badge-warn">Overpaid</span>` : `<strong>${fmtUSD(s.ap_balance, 2)}</strong>`}</td>
+                    <td class="r" data-ui-tip="${esc(`Material Rem: ${fmtUSD(s.quarry_rem || 0, 2)} · Transport Rem: ${fmtUSD(s.trans_rem || 0, 2)} · Expense Ex-VAT: ${fmtUSD(s.exp_rem_usd || 0, 2)} · IVA LBP: ${fmtNum(s.exp_rem_lbp || 0, 0)} LL · Expense Incl. VAT: ${fmtUSD(s.exp_rem_ttc || 0, 2)}`)}">${isSupOwesUsOnly(s) ? sitePaysMoneyHtml(s.ap_balance, 'balance') : ((Number(s.ap_balance || 0) < -0.005 || supInOpAlert(s)) ? `<strong style="color:${Number(s.ap_balance || 0) < -0.005 ? 'var(--crit)' : 'var(--warn)'}">${fmtUSD(s.ap_balance, 2)}</strong> <span class="badge badge-warn">Overpaid</span>` : `<strong>${fmtUSD(s.ap_balance, 2)}</strong>`)}</td>
                   </tr>`;
                 }).join('');
                 })() || emptyRow(supColCount, q ? `No counterparties match "${STATE.search}".` : 'No supplier or vendor balances for this entity')}
@@ -60218,16 +60585,12 @@
                       ${th('pay_work_shifts', 'Hrs', 'scheduled_hours', 'r')}
                       ${th('pay_work_shifts', 'Workdays', 'workdays_label')}
                       ${th('pay_work_shifts', 'Timing Exceptions', 'day_schedule_summary')}
-                      ${th('pay_work_shifts', 'Grace In / Out', 'grace_min', 'r')}
                       ${th('pay_work_shifts', 'Staff', 'associated_staff_count', 'r')}
                       ${th('pay_work_shifts', 'Notes', 'notes')}
                     </tr>
                   </thead>
                   <tbody>
-                    ${shownWs.map(ws => {
-                      const gIn = ws.grace_min != null ? Number(ws.grace_min) : 10;
-                      const gOut = ws.early_leave_grace_min != null ? Number(ws.early_leave_grace_min) : 10;
-                      return `
+                    ${shownWs.map(ws => `
                       <tr class="rrow" data-rkey="work_shifts" data-rid="${esc(ws.id)}">
                         <td><strong>${esc(ws.shift_name)}</strong>${ws.is_bu_default ? ' <span class="badge badge-brass">Default</span>' : ''}${appCell(ws, 'work_shifts')}</td>
                         <td>${coBadge(ws.company || 'WTC')}</td>
@@ -60238,19 +60601,17 @@
                         <td class="r mono"><b>${fmtNum(ws.scheduled_hours || 8, 1)}h</b></td>
                         <td>${esc(ws.workdays_label || 'Mon-Sat')}</td>
                         <td><span class="badge ${ws.day_schedule_summary && ws.day_schedule_summary !== 'Same Every Workday' ? 'badge-info' : ''}">${esc(ws.day_schedule_summary || 'Same Every Workday')}</span></td>
-                        <td class="r mono">${gIn === gOut ? `${fmtNum(gIn, 0)}m` : `${fmtNum(gIn, 0)}m / ${fmtNum(gOut, 0)}m`}</td>
                         <td class="r mono"><b>${fmtNum(ws.associated_staff_count || 0)}</b></td>
                         <td class="mu">${esc(ws.notes || '-')}</td>
                       </tr>
-                    `;
-                    }).join('') || emptyRow(12, 'No shift timing rows match filter')}
-                    ${showMoreRow('pay_work_shifts', sortedWs.length, 12)}
+                    `).join('') || emptyRow(11, 'No shift timing rows match filter')}
+                    ${showMoreRow('pay_work_shifts', sortedWs.length, 11)}
                   </tbody>
                   <tfoot>
                     <tr>
                       <td colspan="6"><b>TOTAL (${fmtNum(sortedWs.length)} SHIFT TIMING ROWS)</b></td>
                       <td class="r"><b>Avg ${fmtNum(avgWsHrs, 1)}h</b></td>
-                      <td colspan="3"></td>
+                      <td colspan="2"></td>
                       <td class="r"><b>${fmtNum(sumWsStaff, 0)} staff</b></td>
                       <td></td>
                     </tr>
@@ -72969,7 +73330,20 @@
       { id: 'MEM-2026-006', company: 'La Una', member: 'Gourmet Circle VIP (12 Cards)', unit: 'Private Cellar Locker #L-03', season: 'Annual 2026', start_date: '2026-01-01', end_date: '2026-12-31', contract_usd: 18000, paid_usd: 18000, balance_usd: 0, due_date: '2026-02-01', status: 'Paid in Full', notes: 'Corporate dining & private cellar membership' },
       { id: 'MEM-2026-007', company: 'Platinum', member: 'Levant Executive Group', unit: 'Penthouse Suite #PT-01', season: 'Annual 2026', start_date: '2026-01-01', end_date: '2026-12-31', contract_usd: 42000, paid_usd: 34000, balance_usd: 8000, due_date: '2026-09-01', status: 'Overdue Arrears', notes: 'Remaining corporate hospitality retainer balance' }
     ]);
-    const mergedMemRows = _filterVoidedDomainRows('hsp_memberships', mergeCustomOverSeededRows(membershipRows, getIndustryCustomRows('hsp_memberships'), 'hsp_memberships'));
+    const mergedMemRows = _filterVoidedDomainRows('hsp_memberships', mergeCustomOverSeededRows(membershipRows, getIndustryCustomRows('hsp_memberships'), 'hsp_memberships')).map(r => {
+      const p = r && r.id ? getIndustryWorkflowPatch('hsp_memberships', r.id) : null;
+      if (!p) return r;
+      const cur = Object.assign({}, r, p);
+      const cont = round2(Math.max(0, Number(cur.contract_usd || 0)));
+      const paid = round2(Math.max(0, Number(cur.paid_usd || 0)));
+      const bal = Math.max(0, round2(cont - paid));
+      return Object.assign(cur, {
+        contract_usd: cont,
+        paid_usd: paid,
+        balance_usd: bal,
+        status: bal <= 0.005 ? 'Paid in Full' : (p.status || cur.status || 'Partial / Active')
+      });
+    });
     const scopedMemRows = mergedMemRows.filter(r => activeNames.has(r.company) && hspPm.matchSpan(r.start_date, r.end_date));
     membershipRows.length = 0; membershipRows.push(...scopedMemRows);
 
@@ -73720,22 +74094,28 @@
               </tr>
             </thead>
             <tbody>
-              ${(() => { const _seenMemWa = new Set(); return shownMem.length ? shownMem.map(r => {
+              ${(() => {
+                const _seenMemWa = new Set();
+                const canSettleHspMem = Boolean(!STATE.kioskLocked && canHspMemBooks && canEnterAny() && canEnterDomainForm('hsp_memberships') && !canModifyTextOnly());
+                return shownMem.length ? shownMem.map(r => {
                 const _mk = norm(r.member);
                 const _dupMem = _seenMemWa.has(_mk);
                 if (_mk) _seenMemWa.add(_mk);
+                const hspSettleSpec = (canSettleHspMem && Number(r.balance_usd || 0) > 0.005)
+                  ? { kind: 'hsp_memberships', co: r.company, unit: r.unit, ref: r.season, rowId: r.id, openUsd: r.balance_usd, canSettle: true }
+                  : null;
                 return `
                 <tr class="rrow" data-ind-row-tbl="hsp_memberships" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                   <td class="mono"><strong>${esc(r.id)}</strong>${renderDomainRowAttBadgeHtml('hsp_memberships', r.id)}</td>
                   <td${coStyle}>${coBadge(r.company)}</td>
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.member), r.member)}${renderCustStmtActionsHtml(r.member, 'hspMembershipsPanel', canHspMemBooks)}${memF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.member, rowCo: r.company, ind: 'Hospitality & Resorts', panelId: 'hspMembershipsPanel', landlineRaw: hspWaDir ? hspWaDir.landline(r.member) : '', duplicateInPanel: _dupMem }) : ''}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.member), r.member)}${renderCustStmtActionsHtml(r.member, 'hspMembershipsPanel', canHspMemBooks, hspSettleSpec)}${memF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.member, rowCo: r.company, ind: 'Hospitality & Resorts', panelId: 'hspMembershipsPanel', landlineRaw: hspWaDir ? hspWaDir.landline(r.member) : '', duplicateInPanel: _dupMem }) : ''}</td>
                   <td>${esc(r.unit)}</td>
                   <td class="mono">${esc(r.season)}</td>
                   <td class="r mono"><strong>${fmtUSD(r.contract_usd, 2)}</strong></td>
                   <td class="r mono ${canHspMemBooks ? 'good' : ''}">${canHspMemBooks ? fmtUSD(r.paid_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono ${canHspMemBooks ? (r.balance_usd > 0 ? 'warn' : 'good') : ''}">${canHspMemBooks ? `<strong>${fmtUSD(r.balance_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                   <td class="mono">${esc(fmtDateDMY(r.due_date))}</td>
-                  <td><span class="badge ${r.status === 'Overdue Arrears' ? 'badge-crit' : (r.balance_usd > 0 ? 'badge-warn' : 'badge-good')}">${esc(r.status)}</span>${(canHspMemBooks && r.balance_usd > 0) ? ` <button type="button" class="btn-ind-wf" data-ind-workflow="hsp_mem_collect" data-wf-id="${esc(r.id)}" data-wf-co="${esc(r.company)}" data-wf-member="${esc(r.member)}" data-wf-unit="${esc(r.unit)}" data-wf-season="${esc(r.season)}" data-wf-contract="${r.contract_usd}">Collect</button>` : ''}</td>
+                  <td><span class="badge ${r.status === 'Overdue Arrears' ? 'badge-crit' : (r.balance_usd > 0 ? 'badge-warn' : 'badge-good')}">${esc(r.status)}</span>${(canSettleHspMem && r.balance_usd > 0) ? ` <button type="button" class="btn-ind-wf" data-ind-workflow="hsp_mem_collect" data-wf-id="${esc(r.id)}" data-wf-co="${esc(r.company)}" data-wf-member="${esc(r.member)}" data-wf-unit="${esc(r.unit)}" data-wf-season="${esc(r.season)}" data-wf-contract="${r.contract_usd}">Collect</button>` : ''}</td>
                   <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis">${esc(r.notes)}</td>
                 </tr>`;
               }).join('') : emptyRow(11, 'No seasonal memberships match current filter'); })()}
@@ -75494,19 +75874,29 @@
                 </tr>
               </thead>
               <tbody>
-                ${(() => { const _seenTrdArWa = new Set(); return shownAr.length ? shownAr.map(r => {
+                ${(() => {
+                  const _seenTrdArWa = new Set();
+                  const canSettleTrd = Boolean(!STATE.kioskLocked && canTrdSalBooks && canEnterAny() && canEnterDomainForm('trd_receipts') && !canModifyTextOnly());
+                  return shownAr.length ? shownAr.map(r => {
                   const _tk = norm(r.customer);
                   const _dupTrdAr = _seenTrdArWa.has(_tk);
                   if (_tk) _seenTrdArWa.add(_tk);
+                  const trdProf = (canTrdSalBooks && Number(r.gross_ar_usd || 0) > 0.005) ? getLiveCustomerArAndAdvanceProfile(r.customer, r.company) : null;
+                  const trdSettleSpec = (canSettleTrd && Number(r.gross_ar_usd || 0) > 0.005)
+                    ? { kind: 'trd_receipts', co: r.company, openUsd: r.gross_ar_usd, canSettle: true }
+                    : null;
+                  const sisAdvTrdHtml = (trdProf && trdProf.sisterAdvanceUsd > 0.005)
+                    ? `<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Sister Entity Adv</span><span data-no-i18n="1">: ${fmtUSD(trdProf.sisterAdvanceUsd, 2)}</span></div>`
+                    : '';
                   return `
                   <tr class="rrow" data-ind-row-tbl="trd_receivables" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company || '')}">
                     <td class="mono"><strong>${esc(r.id)}</strong></td>
                     <td${coStyle}>${coBadge(r.company)}</td>
-                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.customer), r.customer)}${renderCustStmtActionsHtml(r.customer, 'trdReceivablesPanel', canTrdSalBooks)}${arF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.customer, rowCo: r.company, ind: 'Automotive & Heavy Trading', panelId: 'trdReceivablesPanel', landlineRaw: trdCustWaDir ? trdCustWaDir.landline(r.customer) : '', duplicateInPanel: _dupTrdAr }) : ''}</td>
+                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.customer), r.customer)}${renderCustStmtActionsHtml(r.customer, 'trdReceivablesPanel', canTrdSalBooks, trdSettleSpec)}${arF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.customer, rowCo: r.company, ind: 'Automotive & Heavy Trading', panelId: 'trdReceivablesPanel', landlineRaw: trdCustWaDir ? trdCustWaDir.landline(r.customer) : '', duplicateInPanel: _dupTrdAr }) : ''}</td>
                     <td class="r mono">${fmtUSD(r.invoiced_ttc, 2)}</td>
                     <td class="r mono">${canTrdSalBooks ? fmtUSD(r.settled_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono ${canTrdSalBooks && r.gross_ar_usd > 0 ? 'warn' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.gross_ar_usd, 2)}</strong>${renderArSentSubLabelHtml({ canBooks: canTrdSalBooks, openArUsd: r.gross_ar_usd, hasSentMark: r.has_sent_mark, sentThrough: r.sent_through, unconfirmedArUsd: r.unconfirmed_ar_usd, isChipActive: arF === 'unconfirmed_ar', isInternal: trdIsInternalCust(r.customer, r) })}` : '<span class="muted">Restricted</span>'}</td>
-                    <td class="r mono ${canTrdSalBooks && r.advance_usd > 0 ? 'good' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.advance_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                    <td class="r mono ${canTrdSalBooks && r.advance_usd > 0 ? 'good' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.advance_usd, 2)}</strong>${sisAdvTrdHtml}` : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canTrdSalBooks ? (r.dso_days > 0 ? `${r.dso_days.toFixed(1)}d` : '—') : '<span class="muted">Restricted</span>'}</td>
                     <td class="mono">${canTrdSalBooks ? (r.promise_date && r.promise_date !== '—' ? esc(fmtDateDMY(r.promise_date)) : '<span class="mu">—</span>') : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canTrdSalBooks ? (r.promise_usd > 0 ? fmtUSD(r.promise_usd, 2) : '—') : '<span class="muted">Restricted</span>'}</td>
@@ -77188,12 +77578,22 @@
             inv.status = inv.open_ar_usd <= 0.005 ? 'Paid' : (inv.collected_usd > 0.005 ? 'Partial' : 'Open');
             rem = round2(rem - take);
           });
-          if (rem > 0.005 && !isSeededRct) {
-            rc.allocated_inv_usd = round2(Math.max(0, curAlloc - rem));
-            rc._overDiscountFlag = Number(rc.discount_usd || 0) > rc.allocated_inv_usd + 0.005;
-            const cashAllocatedPart = Math.max(0, round2(rc.allocated_inv_usd - Number(rc.discount_usd || 0)));
-            rc.unallocated_adv_usd = Math.max(0, round2(Number(rc.gross_usd || 0) - cashAllocatedPart - Number(rc.deposit_gl4196_usd || 0)));
-            rc.status = rc.unallocated_adv_usd > 0.005 ? 'Advance Pool' : 'Allocated';
+          if (rem > 0.005) {
+            if (!isSeededRct) {
+              rc.allocated_inv_usd = round2(Math.max(0, curAlloc - rem));
+              rc._overDiscountFlag = Number(rc.discount_usd || 0) > rc.allocated_inv_usd + 0.005;
+              const cashAllocatedPart = Math.max(0, round2(rc.allocated_inv_usd - Number(rc.discount_usd || 0)));
+              rc.unallocated_adv_usd = Math.max(0, round2(Number(rc.gross_usd || 0) - cashAllocatedPart - Number(rc.deposit_gl4196_usd || 0)));
+              rc.status = rc.unallocated_adv_usd > 0.005 ? 'Advance Pool' : 'Allocated';
+            } else {
+              const nextClamped = round2(Math.max(baseAlloc, curAlloc - rem));
+              const reclaim = round2(curAlloc - nextClamped);
+              if (reclaim > 0.005) {
+                rc.allocated_inv_usd = nextClamped;
+                rc.unallocated_adv_usd = round2(Math.max(0, Number(rc.unallocated_adv_usd || 0) + reclaim));
+                rc.status = rc.unallocated_adv_usd > 0.005 ? 'Advance Pool' : 'Allocated';
+              }
+            }
           }
         } else {
           let remBack = Math.abs(delta);
@@ -77719,6 +78119,9 @@
       const sumTtc = filteredInv.reduce((a, r) => a + r.amount_ttc_usd, 0);
       const sumCol = filteredInv.reduce((a, r) => a + r.collected_usd, 0);
       const sumAr = filteredInv.reduce((a, r) => a + r.open_ar_usd, 0);
+      const canSettleReInv = Boolean(!STATE.kioskLocked && canReLBooks && canEnterAny() && canEnterDomainForm('re_receipts') && !canModifyTextOnly());
+      const reInvAdvMap = canReLBooks ? computeReTenantUnappliedAdvanceMap(data) : new Map();
+      const _seenReAdvNote = new Set();
       return `
         ${bannerHtml}
         ${renderRePhase3BillingQueueHtml(data, { submode: 'invoicing', canBooks: canReLBooks, canTax: canReLTax, hideCo })}
@@ -77770,19 +78173,26 @@
                   const mofPillHtml = (mofSt && (mofSt.missingMof || mofSt.dupHolder))
                     ? `<div><button type="button" class="badge badge-warn re-mof-missing-pill no-print" data-fix-party-mof="${esc(r.tenant)}" data-party-role="customer">${mofSt.dupHolder ? 'Duplicate MoF VAT #' : 'MoF VAT # Needed'}</button></div>`
                     : '';
+                  const reAdvKey = `${norm(r.company || '')}::${norm(resolvePartyAtReadForInd('Real Estate & Property', 'customer', r.tenant || '', r.company || '', r.date || ''))}`;
+                  const reAdvHit = canReLBooks && Number(r.open_ar_usd || 0) > 0.005 ? reInvAdvMap.get(reAdvKey) : null;
+                  const showReAdvNote = Boolean(reAdvHit && reAdvHit.unappliedAdvUsd > 0.005 && !_seenReAdvNote.has(reAdvKey));
+                  if (showReAdvNote) _seenReAdvNote.add(reAdvKey);
+                  const reAdvSubHtml = showReAdvNote
+                    ? `<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Advance Credit</span><span data-no-i18n="1">: ${fmtUSD(reAdvHit.unappliedAdvUsd, 2)}</span></div>`
+                    : '';
                   return `
                   <tr class="rrow" data-ind-row-tbl="re_invoicing" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                     <td class="mono"><strong>${esc(r.id)}</strong>${invPrintBtn}${renderDomainRowAttBadgeHtml('re_invoicing', r.id)}</td>
                     <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
                     <td class="mono">${esc(r.tax_seq)}</td>
-                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.tenant), r.tenant)}${renderCustStmtActionsHtml(r.tenant, 'reInvoicingPanel', canReLBooks)}${mofPillHtml}<div class="muted" style="font-size:11px">${esc(r.audit_note)}</div>${reInvF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.tenant, rowCo: r.company, ind: 'Real Estate & Property', panelId: 'reInvoicingPanel', landlineRaw: reCustWaDir ? reCustWaDir.landline(r.tenant) : '', duplicateInPanel: _dupReInv }) : ''}</td>
+                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.tenant), r.tenant)}${renderCustStmtActionsHtml(r.tenant, 'reInvoicingPanel', canReLBooks, (canSettleReInv && Number(r.open_ar_usd || 0) > 0.005) ? { kind: 're_receipts', co: r.company, prop: r.property, ref: r.tax_seq || r.id, rowId: r.id, openUsd: r.open_ar_usd, canSettle: true } : null)}${mofPillHtml}<div class="muted" style="font-size:11px">${esc(r.audit_note)}</div>${reInvF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.tenant, rowCo: r.company, ind: 'Real Estate & Property', panelId: 'reInvoicingPanel', landlineRaw: reCustWaDir ? reCustWaDir.landline(r.tenant) : '', duplicateInPanel: _dupReInv }) : ''}</td>
                     <td>${esc(r.period)}</td>
                     <td class="r mono">${canReLTax ? fmtUSD(r.net_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canReLTax ? fmtUSD(r.vat_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono"><strong>${fmtUSD(r.amount_ttc_usd, 2)}</strong></td>
                     <td class="r mono">${canReLBooks ? fmtUSD(r.collected_usd, 2) : '<span class="muted">Restricted</span>'}</td>
-                    <td class="r mono ${canReLBooks && r.open_ar_usd > 0 ? 'crit' : ''}">${canReLBooks ? `<strong>${fmtUSD(r.open_ar_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                    <td class="r mono ${canReLBooks && r.open_ar_usd > 0 ? 'crit' : ''}">${canReLBooks ? `<strong>${fmtUSD(r.open_ar_usd, 2)}</strong>${reAdvSubHtml}` : '<span class="muted">Restricted</span>'}</td>
                     <td><span class="badge ${r.status === 'Paid' ? 'badge-good' : ((r.status === 'Partial' || r.status === 'Open') ? 'badge-warn' : 'badge-crit')}">${esc(r.status)}</span></td>
                   </tr>`;
                 }).join('') : emptyRow(hideCo ? 11 : 12, 'No period rent invoices match current filter'); })()}
@@ -79211,7 +79621,35 @@
   // REAL ESTATE PHASE 3A — 30-DAY PRE-DUE, STEPPED ESCALATIONS, 1-CLICK BILLING & WHATSAPP NOTICE
   // ============================================================================
   const _rePhase3BillInFlight = new Set();
+  const _rePhase3AdvInFlight = new Set();
   let _reTenantNoticeState = null;
+
+  function computeReTenantUnappliedAdvanceMap(reData) {
+    const out = new Map();
+    const rows = (reData && Array.isArray(reData.receipts)) ? reData.receipts : [];
+    rows.forEach(rc => {
+      if (!rc || rc.voided || rc.voided_at) return;
+      if (String(rc.id || '').trim().toUpperCase() === 'RCT-IRAQ-TR01' || /remittance pool/i.test(String(rc.type || ''))) return;
+      const adv = round2(Math.max(0, Number(rc.unallocated_adv_usd || 0)));
+      if (!(adv > 0.005)) return;
+      const co = String(rc.company || '4235 Company S.A.L').trim();
+      const ten = typeof resolvePartyAtReadForInd === 'function'
+        ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', rc.tenant || '', co, rc.date || '')
+        : String(rc.tenant || '').trim();
+      const key = `${norm(co)}::${norm(ten)}`;
+      if (!norm(ten)) return;
+      if (!out.has(key)) {
+        out.set(key, { key, company: co, tenant: ten, unappliedAdvUsd: 0, advReceipts: [] });
+      }
+      const g = out.get(key);
+      g.unappliedAdvUsd = round2(g.unappliedAdvUsd + adv);
+      g.advReceipts.push(rc);
+    });
+    out.forEach(g => {
+      g.advReceipts.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+    });
+    return out;
+  }
 
   function addMonthsClampedISO(isoStr, months) {
     const s = String(isoStr || '').trim().slice(0, 10);
@@ -79541,6 +79979,15 @@
     });
 
     const allInvoices = Array.isArray(allRe.invoices) ? allRe.invoices : [];
+    const advMap = canBooks ? computeReTenantUnappliedAdvanceMap(allRe) : new Map();
+    const getTenAdv = (coStr, tenStr) => {
+      if (!canBooks || !tenStr) return 0;
+      const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+        ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', tenStr, coStr || '', '')
+        : tenStr;
+      const hit = advMap.get(`${norm(coStr || '')}::${norm(tenCanon)}`);
+      return hit ? hit.unappliedAdvUsd : 0;
+    };
     const dueSoonRows = [];
     const escalationRows = [];
 
@@ -79552,7 +79999,7 @@
       const alreadyBilled = isReLeasePeriodAlreadyBilled(lease, spec, allInvoices);
       const beforeEnd = !endIso || spec.dueIso <= endIso;
       if (!alreadyBilled && beforeEnd && ((hasExplicitDue && spec.daysToDue <= 30) || Number(lease.unbilled_periods || 0) > 0)) {
-        dueSoonRows.push({ lease, spec });
+        dueSoonRows.push({ lease, spec, unappliedAdvUsd: getTenAdv(lease.company, lease.tenant) });
       }
       if (spec.stepUpOnDue) {
         escalationRows.push({
@@ -79627,7 +80074,15 @@
       });
     }
     const arrearsRows = Array.from(arrearsMap.values()).sort((a, b) => b.openArUsd - a.openArUsd);
-    arrearsRows.forEach(g => g.invoices.sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))));
+    arrearsRows.forEach(g => {
+      g.invoices.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+      const advUsd = getTenAdv(g.company, g.tenant);
+      g.unappliedAdvUsd = advUsd;
+      g.advAppliedPreviewUsd = round2(Math.min(g.openArUsd, advUsd));
+      g.netCashDueUsd = Math.max(0, round2(g.openArUsd - advUsd));
+      g.oldestInvRef = (g.invoices[0] && (g.invoices[0].tax_seq || g.invoices[0].id)) || '';
+    });
+    const totalAdvHeldOnOpenArUsd = round2(arrearsRows.reduce((s, r) => s + Number(r.advAppliedPreviewUsd || 0), 0));
 
     return {
       refDateIso,
@@ -79639,6 +80094,7 @@
       allInvoices,
       totalDueSoonTtcUsd: round2(dueSoonRows.reduce((s, x) => s + x.spec.dueTtcUsd, 0)),
       totalOpenArUsd: round2(arrearsRows.reduce((s, x) => s + x.openArUsd, 0)),
+      totalAdvHeldOnOpenArUsd,
       stepUpOnDueCount: dueSoonRows.filter(x => x.spec.stepUpOnDue).length
     };
   }
@@ -79647,6 +80103,7 @@
     const qData = computeRePhase3BillingQueue(data, opts);
     const u = activeUser();
     const canBill = Boolean(!STATE.kioskLocked && qData.canBooks && qData.canTax && canEnterAny(u) && canEnterDomainForm('re_invoicing', u) && !canModifyTextOnly(u));
+    const canSettleRe = Boolean(!STATE.kioskLocked && qData.canBooks && canEnterAny(u) && canEnterDomainForm('re_receipts', u) && !canModifyTextOnly(u));
     const canWa = Boolean(!STATE.kioskLocked && qData.canBooks);
     const canStmt14 = Boolean(canAccessRdlReport('14'));
     const canStmt20 = Boolean(canAccessRdlReport('20'));
@@ -79674,7 +80131,7 @@
       if (!qData.dueSoonRows.length) {
         bodyHtml = `<div class="re-p3-empty">${ic('check_circle')} <span>No active leases due for billing within the next 30 days.</span></div>`;
       } else {
-        bodyHtml = qData.dueSoonRows.map(({ lease, spec }) => {
+        bodyHtml = qData.dueSoonRows.map(({ lease, spec, unappliedAdvUsd }) => {
           const d = spec.daysToDue;
           const dueCls = d < 0 ? 'badge-crit' : 'badge-warn';
           const dueLbl = d < 0
@@ -79685,6 +80142,9 @@
             : '';
           const vatBadge = qData.canTax
             ? `<span class="re-unit-meta-chip" data-no-i18n="1">${spec.vatRate > 0 ? `${fmtNum(spec.vatRate, 0)}% VAT` : esc(reTr('Exempt'))}</span>`
+            : '';
+          const advBadge = (qData.canBooks && Number(unappliedAdvUsd || 0) > 0.005)
+            ? `<span class="badge badge-good" data-no-i18n="1">${esc(reTr('Advance Credit'))}: ${fmtUSD(unappliedAdvUsd, 2)}</span>`
             : '';
           const netTxt = qData.canTax
             ? `<span class="muted" data-no-i18n="1">${esc(reTr('Net'))} ${fmtUSD(spec.dueNetPeriodUsd, 2)}</span>`
@@ -79698,6 +80158,7 @@
                   <span class="badge ${dueCls}">${dueLbl}</span>
                   ${stepPill}
                   ${vatBadge}
+                  ${advBadge}
                 </div>
                 <div class="re-p3-item-meta">
                   <span data-no-i18n="1">${esc(lease.unit || lease.property)}</span>
@@ -79779,6 +80240,7 @@
             }
             return `<span class="re-unit-meta-chip" data-no-i18n="1">${label} (${fmtUSD(iv.open_ar_usd, 0)})</span>`;
           }).join('') + (ar.invoices.length > 4 ? `<span class="re-unit-meta-chip" data-no-i18n="1">+${fmtNum(ar.invoices.length - 4, 0)}</span>` : '');
+          const hasAdv = Number(ar.unappliedAdvUsd || 0) > 0.005;
           return `
             <div class="re-p3-item is-crit" data-re-p3-ar="${esc(ar.tenant)}">
               <div class="re-p3-item-main">
@@ -79786,6 +80248,7 @@
                   <strong class="re-p3-tenant" data-no-i18n="1">${esc(capDisp(ar.tenant))}</strong>
                   ${!hideCo ? `<span class="re-unit-meta-chip" data-no-i18n="1">${esc(ar.company)}</span>` : ''}
                   <span class="badge badge-crit" data-no-i18n="1">${fmtNum(ar.invCount, 0)} ${esc(reTr('Open'))}</span>
+                  ${hasAdv ? `<span class="badge badge-good" data-no-i18n="1">${esc(reTr('Advance Credit'))}: ${fmtUSD(ar.unappliedAdvUsd, 2)}</span>` : ''}
                   ${ar.oldestDateIso ? `<span class="muted mono" data-no-i18n="1">${esc(reTr('Since'))} ${esc(fmtDateDMY(ar.oldestDateIso))}</span>` : ''}
                 </div>
                 <div class="re-p3-item-meta">${invTags}</div>
@@ -79793,9 +80256,13 @@
               <div class="re-p3-item-right">
                 <div class="re-p3-amt">
                   <strong class="mono crit" data-no-i18n="1">${fmtUSD(ar.openArUsd, 2)}</strong>
-                  <span class="muted">Open Rent AR</span>
+                  ${hasAdv
+                    ? `<span class="muted" data-no-i18n="1">${esc(reTr('Net Cash Due'))}: ${fmtUSD(ar.netCashDueUsd, 2)}</span>`
+                    : `<span class="muted">Open Rent AR</span>`}
                 </div>
                 <div class="re-p3-acts">
+                  ${(canSettleRe && hasAdv) ? `<button type="button" class="btn btn-sm btn-outline-bar" data-re-p3-apply-adv="${esc(ar.tenant)}" data-re-co="${esc(ar.company)}" data-ui-tip="Apply Unallocated Advance Credit FIFO">${ic('check')} <span>Apply Advance</span></button>` : ''}
+                  ${canSettleRe ? `<button type="button" class="btn btn-sm btn-primary" data-ar-quick-settle="re_receipts" data-qs-co="${esc(ar.company)}" data-qs-party="${esc(ar.tenant)}" data-qs-prop="${esc(ar.property || '')}" data-qs-ref="${esc(ar.oldestInvRef)}" data-qs-open="${ar.openArUsd.toFixed(2)}" data-ui-tip="Open Receipt Form Pre-Filled">${ic('receipt')} <span>Record Receipt</span></button>` : ''}
                   ${canWa ? `<button type="button" class="btn btn-sm btn-outline-bar" data-re-wa-notice="arrears" data-re-tenant="${esc(ar.tenant)}" data-re-co="${esc(ar.company)}" data-ui-tip="Send EN / AR / FR WhatsApp Rent Arrears Notice">${ic('send_msg')} <span>WhatsApp Notice</span></button>` : ''}
                   ${canStmt14 ? `<button type="button" class="btn btn-sm btn-ghost-bar" data-open-cust-stmt="${esc(ar.tenant)}" data-stmt-panel="${opts.submode === 'invoicing' ? 'reInvoicingPanel' : 'reLeasesPanel'}">${ic('statements')} <span>Statement</span></button>` : ''}
                 </div>
@@ -79808,7 +80275,8 @@
 
     const summaryBadges = [
       qData.stepUpOnDueCount > 0 ? `<span class="badge badge-warn" data-no-i18n="1">${fmtNum(qData.stepUpOnDueCount, 0)} ${esc(reTr('Stepped Due'))}</span>` : '',
-      (qData.canBooks && qData.totalOpenArUsd > 0) ? `<span class="badge badge-crit" data-no-i18n="1">${esc(reTr('Open AR'))}: ${fmtUSD(qData.totalOpenArUsd, 2)}</span>` : ''
+      (qData.canBooks && qData.totalOpenArUsd > 0) ? `<span class="badge badge-crit" data-no-i18n="1">${esc(reTr('Open AR'))}: ${fmtUSD(qData.totalOpenArUsd, 2)}</span>` : '',
+      (qData.canBooks && qData.totalAdvHeldOnOpenArUsd > 0.005) ? `<span class="badge badge-good" data-no-i18n="1">${esc(reTr('Advance Credit'))}: ${fmtUSD(qData.totalAdvHeldOnOpenArUsd, 2)}</span>` : ''
     ].filter(Boolean).join(' ');
 
     return `
@@ -79979,6 +80447,127 @@
     }
   }
 
+  function applyReTenantUnallocatedAdvance(company, tenant) {
+    if (!STATE.authed || STATE.kioskLocked) {
+      return { ok: false, code: 'forbidden', error: 'Sign in required' };
+    }
+    const u = activeUser();
+    const lens = seatLens(u);
+    if (!u || !lens.books || !canEnterAny(u) || !canEnterDomainForm('re_receipts', u) || canModifyTextOnly(u)) {
+      toast('Supervisor or Entry Finance seat required to apply tenant advance', 'err');
+      return { ok: false, code: 'forbidden', error: 'Restricted by seat permissions' };
+    }
+    const co = String(company || '').trim();
+    const ten = String(tenant || '').trim();
+    if (!co || !ten) return { ok: false, code: 'missing_target' };
+    if (!isOwner(u) && (!canAccessGeoIndustry('Real Estate & Property', u) || !canAccessGeoCompany(co, u))) {
+      toast('Cannot apply tenant advance outside your assigned entity', 'err');
+      return { ok: false, code: 'forbidden' };
+    }
+    const lockKey = `${norm(co)}::${norm(ten)}`;
+    if (_rePhase3AdvInFlight.has(lockKey)) return { ok: false, code: 'in_flight' };
+    const allRe = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true });
+    const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+      ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', ten, co, '')
+      : ten;
+    const advEntry = computeReTenantUnappliedAdvanceMap(allRe).get(`${norm(co)}::${norm(tenCanon)}`);
+    const openInvs = (allRe.invoices || []).filter(inv => inv
+      && norm(inv.company || '') === norm(co)
+      && norm(resolvePartyAtReadForInd('Real Estate & Property', 'customer', inv.tenant || '', inv.company || '', inv.date || '')) === norm(tenCanon)
+      && Number(inv.open_ar_usd || 0) > 0.005
+    );
+    const openBeforeUsd = round2(openInvs.reduce((s, inv) => s + Math.max(0, Number(inv.open_ar_usd || 0)), 0));
+    if (!advEntry || !(advEntry.unappliedAdvUsd > 0.005) || !(openBeforeUsd > 0.005)) {
+      toast('No matching open rent invoice and unallocated advance credit to apply', 'info');
+      return { ok: false, code: 'nothing_to_apply' };
+    }
+    const todayIso = typeof todayISO === 'function' ? todayISO() : SEED_DATE;
+    const checkDates = []
+      .concat(openInvs.map(inv => String(inv.date || '').slice(0, 10)))
+      .concat(advEntry.advReceipts.map(rc => String(rc.date || '').slice(0, 10)))
+      .filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d));
+    if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function') {
+      const spanDates = checkDates.concat([todayIso].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d))).sort();
+      const minAffectedIso = spanDates[0] || todayIso;
+      const maxAffectedIso = spanDates[spanDates.length - 1] || todayIso;
+      const pcg = window.MFG_AI_EDGE.checkPeriodCloseGuard(co, minAffectedIso, maxAffectedIso, { industry: 'Real Estate & Property' });
+      if (pcg && pcg.blocked) {
+        toast(pcg.message, 'err');
+        return { ok: false, code: 'period_closed', error: pcg.message };
+      }
+    }
+    if (typeof statementLockFor === 'function' && checkDates.length) {
+      const wm = statementLockFor('re_invoicing', co, [ten, tenCanon], checkDates, 'revenue');
+      if (wm) {
+        const msg = `Customer statement for ${tenCanon} is confirmed sent through ${wm.through}.`;
+        toast(msg, 'err');
+        return { ok: false, code: 'statement_locked', error: msg };
+      }
+    }
+    const applyTotal = round2(Math.min(openBeforeUsd, advEntry.unappliedAdvUsd));
+    if (!(applyTotal > 0.005)) return { ok: false, code: 'nothing_to_apply' };
+
+    _rePhase3AdvInFlight.add(lockKey);
+    try {
+      const prevEditsSnap = JSON.parse(JSON.stringify(getIndustryRowEditStore()));
+      const forceEditKeys = [];
+      let remToApply = applyTotal;
+      const prevDefer = _deferIndustryDomainServerPost;
+      _deferIndustryDomainServerPost = true;
+      try {
+        advEntry.advReceipts.forEach(rc => {
+          if (!(remToApply > 0.005) || !rc || !rc.id) return;
+          const avail = Math.max(0, round2(Number(rc.unallocated_adv_usd || 0)));
+          if (!(avail > 0.005)) return;
+          const take = round2(Math.min(remToApply, avail));
+          const prevAlloc = Math.max(0, round2(Number(rc.allocated_inv_usd || 0)));
+          const nextAlloc = round2(prevAlloc + take);
+          const nextAdv = Math.max(0, round2(avail - take));
+          saveIndustryWorkflowPatch('re_receipts', rc.id, {
+            allocated_inv_usd: nextAlloc,
+            unallocated_adv_usd: nextAdv,
+            status: nextAdv > 0.005 ? 'Advance Pool' : 'Allocated',
+            prev_allocated_inv_usd: prevAlloc,
+            prev_unallocated_adv_usd: avail
+          });
+          forceEditKeys.push(`WF::re_receipts::${String(rc.id).trim()}`);
+          remToApply = round2(remToApply - take);
+        });
+      } finally {
+        _deferIndustryDomainServerPost = prevDefer;
+      }
+      if (!forceEditKeys.length) return { ok: false, code: 'nothing_to_apply' };
+      if (hasServerApi() && !isDemoScopeActive() && !_deferIndustryDomainServerPost) {
+        const postP = postIndustryDomainStoreToLocalApi({ forceEditKeys });
+        if (postP && typeof postP.then === 'function') {
+          postP.then(res => {
+            if (res && !res.networkErr && !res.networkError && (res.ok === false || Number(res.status) >= 400)) {
+              STATE.industryRowEdits = prevEditsSnap;
+              saveIndustryRowEditStore(prevEditsSnap, { skipServerPost: true });
+              _reOpsCache = null;
+              _reOpsSig = '';
+              invalidateIndustryDomainCaches();
+              if (typeof renderApp === 'function') renderApp();
+              toast(res.error || 'Permission denied: cannot apply tenant advance', 'err');
+              return;
+            }
+            if (typeof syncWithCloud === 'function') syncWithCloud(true);
+          }).catch(() => {});
+        }
+      } else if (!isDemoScopeActive() && !_deferIndustryDomainServerPost && typeof syncWithCloud === 'function') {
+        syncWithCloud(true);
+      }
+      _reOpsCache = null;
+      _reOpsSig = '';
+      invalidateIndustryDomainCaches();
+      if (typeof renderApp === 'function') renderApp();
+      toast(`Applied ${fmtUSD(applyTotal, 2)} unallocated advance credit for ${tenCanon}`, 'ok');
+      return { ok: true, appliedUsd: applyTotal, receiptsUpdated: forceEditKeys.length };
+    } finally {
+      _rePhase3AdvInFlight.delete(lockKey);
+    }
+  }
+
   function buildReTenantWhatsappNoticeText(ctx, langMode = 'en_ar') {
     if (!ctx || !STATE.authed || STATE.kioskLocked) return '';
     const u = activeUser();
@@ -80008,14 +80597,26 @@
         `Dear ${tenantName},`
       ];
       if (kind === 'arrears' && ar) {
+        const advCredit = round2(Math.max(0, Number(ar.unappliedAdvUsd || 0)));
+        const netDue = advCredit > 0.005 ? Math.max(0, round2(ar.openArUsd - advCredit)) : round2(ar.openArUsd);
         lines.push(`Please note the open rent balance on your account${propName ? ` for ${propName}` : ''}:`);
         (ar.invoices || []).slice(0, 8).forEach(iv => {
           const ref = String(iv.tax_seq || iv.id || 'Invoice').trim();
           const dt = iv.date ? fmtDateDMY(iv.date) : '';
           lines.push(`- Invoice ${ref}${iv.period ? ` (${iv.period})` : ''}${dt ? ` dated ${dt}` : ''}: ${usdFmt(iv.open_ar_usd)}`);
         });
-        lines.push(`Total Balance Due: ${usdFmt(ar.openArUsd)}`);
+        if (advCredit > 0.005) {
+          lines.push(`Gross Open Invoices: ${usdFmt(ar.openArUsd)}`);
+          lines.push(`Less Unapplied Advance Credit: -${usdFmt(advCredit)}`);
+          lines.push(`Net Balance Due: ${usdFmt(netDue)}`);
+          if (netDue <= 0.005) {
+            lines.push('Your existing advance credit covers this balance in full with $0.00 net payment required.');
+          }
+        } else {
+          lines.push(`Total Balance Due: ${usdFmt(ar.openArUsd)}`);
+        }
       } else if (lease && spec) {
+        const advPre = round2(Math.max(0, Number(ctx.unappliedAdvUsd || 0)));
         if (propName || unitName) lines.push(`Property: ${[propName, unitName].filter(Boolean).join(', ')}`);
         if (kind === 'escalation') {
           const escObj = spec.stepUpOnDue
@@ -80049,9 +80650,15 @@
           } else {
             lines.push(`Total Rent Due: ${usdFmt(spec.dueTtcUsd)}`);
           }
+          if (advPre > 0.005) {
+            lines.push(`Available Advance Credit: ${usdFmt(advPre)}`);
+            lines.push(`Estimated Net Cash Due: ${usdFmt(Math.max(0, round2(spec.dueTtcUsd - advPre)))}`);
+          }
         }
       }
-      lines.push('Kindly confirm settlement at your earliest convenience. Thank you.');
+      if (!(kind === 'arrears' && ar && Number(ar.unappliedAdvUsd || 0) >= Number(ar.openArUsd || 0) - 0.005)) {
+        lines.push('Kindly confirm settlement at your earliest convenience. Thank you.');
+      }
       return lines.join('\n');
     };
 
@@ -80064,14 +80671,26 @@
         `حضرة ${tenantName} المحترم،`
       ];
       if (kind === 'arrears' && ar) {
+        const advCredit = round2(Math.max(0, Number(ar.unappliedAdvUsd || 0)));
+        const netDue = advCredit > 0.005 ? Math.max(0, round2(ar.openArUsd - advCredit)) : round2(ar.openArUsd);
         lines.push(`نود تذكيركم بالرصيد المفتوح المستحق على حسابكم${propName ? ` عن ${propName}` : ''}:`);
         (ar.invoices || []).slice(0, 8).forEach(iv => {
           const ref = String(iv.tax_seq || iv.id || 'فاتورة').trim();
           const dt = iv.date ? fmtDateDMY(iv.date) : '';
           lines.push(`- فاتورة ${ref}${iv.period ? ` (${iv.period})` : ''}${dt ? ` تاريخ ${dt}` : ''}: ${usdFmt(iv.open_ar_usd)}`);
         });
-        lines.push(`إجمالي الرصيد المستحق: ${usdFmt(ar.openArUsd)}`);
+        if (advCredit > 0.005) {
+          lines.push(`إجمالي الفواتير المفتوحة: ${usdFmt(ar.openArUsd)}`);
+          lines.push(`يُحسم رصيد الدفعة المقدمة غير المخصصة: -${usdFmt(advCredit)}`);
+          lines.push(`صافي الرصيد المستحق: ${usdFmt(netDue)}`);
+          if (netDue <= 0.005) {
+            lines.push('يغطي رصيد الدفعة المقدمة الموجود هذا المستحق بالكامل دون الحاجة إلى أي دفعة صافية.');
+          }
+        } else {
+          lines.push(`إجمالي الرصيد المستحق: ${usdFmt(ar.openArUsd)}`);
+        }
       } else if (lease && spec) {
+        const advPre = round2(Math.max(0, Number(ctx.unappliedAdvUsd || 0)));
         if (propName || unitName) lines.push(`العقار: ${[propName, unitName].filter(Boolean).join(' - ')}`);
         if (kind === 'escalation') {
           const escObj = spec.stepUpOnDue
@@ -80105,9 +80724,15 @@
           } else {
             lines.push(`إجمالي الإيجار المستحق: ${usdFmt(spec.dueTtcUsd)}`);
           }
+          if (advPre > 0.005) {
+            lines.push(`رصيد الدفعة المقدمة المتاح: ${usdFmt(advPre)}`);
+            lines.push(`صافي المبلغ النقدي المستحق بعد الحسم: ${usdFmt(Math.max(0, round2(spec.dueTtcUsd - advPre)))}`);
+          }
         }
       }
-      lines.push('يرجى تأكيد التسديد عند التيسّر. مع الشكر.');
+      if (!(kind === 'arrears' && ar && Number(ar.unappliedAdvUsd || 0) >= Number(ar.openArUsd || 0) - 0.005)) {
+        lines.push('يرجى تأكيد التسديد عند التيسّر. مع الشكر.');
+      }
       return lines.join('\n');
     };
 
@@ -80120,14 +80745,26 @@
         `Bonjour ${tenantName},`
       ];
       if (kind === 'arrears' && ar) {
+        const advCredit = round2(Math.max(0, Number(ar.unappliedAdvUsd || 0)));
+        const netDue = advCredit > 0.005 ? Math.max(0, round2(ar.openArUsd - advCredit)) : round2(ar.openArUsd);
         lines.push(`Nous vous prions de bien vouloir noter le solde locatif ouvert sur votre compte${propName ? ` pour ${propName}` : ''} :`);
         (ar.invoices || []).slice(0, 8).forEach(iv => {
           const ref = String(iv.tax_seq || iv.id || 'Facture').trim();
           const dt = iv.date ? fmtDateDMY(iv.date) : '';
           lines.push(`- Facture ${ref}${iv.period ? ` (${iv.period})` : ''}${dt ? ` du ${dt}` : ''} : ${usdFmt(iv.open_ar_usd)}`);
         });
-        lines.push(`Solde total dû : ${usdFmt(ar.openArUsd)}`);
+        if (advCredit > 0.005) {
+          lines.push(`Total factures ouvertes : ${usdFmt(ar.openArUsd)}`);
+          lines.push(`Moins avance non affectée : -${usdFmt(advCredit)}`);
+          lines.push(`Solde net dû : ${usdFmt(netDue)}`);
+          if (netDue <= 0.005) {
+            lines.push('Votre avance disponible couvre intégralement ce solde, avec $0.00 net à régler.');
+          }
+        } else {
+          lines.push(`Solde total dû : ${usdFmt(ar.openArUsd)}`);
+        }
       } else if (lease && spec) {
+        const advPre = round2(Math.max(0, Number(ctx.unappliedAdvUsd || 0)));
         if (propName || unitName) lines.push(`Bien : ${[propName, unitName].filter(Boolean).join(', ')}`);
         if (kind === 'escalation') {
           const escObj = spec.stepUpOnDue
@@ -80161,9 +80798,15 @@
           } else {
             lines.push(`Total dû : ${usdFmt(spec.dueTtcUsd)}`);
           }
+          if (advPre > 0.005) {
+            lines.push(`Avance disponible : ${usdFmt(advPre)}`);
+            lines.push(`Montant net estimé à régler : ${usdFmt(Math.max(0, round2(spec.dueTtcUsd - advPre)))}`);
+          }
         }
       }
-      lines.push('Merci de bien vouloir confirmer le règlement dès que possible.');
+      if (!(kind === 'arrears' && ar && Number(ar.unappliedAdvUsd || 0) >= Number(ar.openArUsd || 0) - 0.005)) {
+        lines.push('Merci de bien vouloir confirmer le règlement dès que possible.');
+      }
       return lines.join('\n');
     };
 
@@ -80425,6 +81068,11 @@
         return false;
       }
       const spec = computeReLeasePeriodSpec(lease, opts.dueIso);
+      const advMap = computeReTenantUnappliedAdvanceMap(allRe);
+      const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+        ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', lease.tenant || '', lease.company || '', '')
+        : (lease.tenant || '');
+      const advHit = advMap.get(`${norm(lease.company || '')}::${norm(tenCanon)}`);
       ctx = {
         kind: kind === 'escalation' ? 'escalation' : 'pre_due',
         company: lease.company,
@@ -80432,7 +81080,8 @@
         unit: lease.unit || '',
         tenant: lease.tenant,
         lease,
-        spec
+        spec,
+        unappliedAdvUsd: advHit ? advHit.unappliedAdvUsd : 0
       };
     }
     let modal = $('reTenantNoticeModal');
@@ -80741,6 +81390,7 @@
     });
     billing.length = 0; billing.push(...cleanBilling);
     const excludeBillIdUp = opts && opts.excludeBillingId ? String(opts.excludeBillingId).trim().toUpperCase() : '';
+    const clientAdvancesByNorm = {};
     billing
       .filter(r => r && r._isClientReceipt && Number(r.collected_usd || 0) > 0.005
         && (!excludeBillIdUp || String(r.id || '').trim().toUpperCase() !== excludeBillIdUp))
@@ -80777,6 +81427,11 @@
           }
           rem = round2(rem - take);
         });
+        const unalloc = rem > 0.005 ? round2(rem) : 0;
+        rc.unallocated_adv_usd = unalloc;
+        if (unalloc > 0.005) {
+          clientAdvancesByNorm[rcCli] = round2((clientAdvancesByNorm[rcCli] || 0) + unalloc);
+        }
       });
     const mItems = _filterVoidedDomainRows('ins_items', mergeCustomOverSeededRows(items, getIndustryCustomRows('ins_items'), 'ins_items'));
     items.length = 0; items.push(...mItems);
@@ -80920,6 +81575,7 @@
       renewals: rlsRen,
       items: rlsItems,
       billing: fBilling,
+      clientAdvancesByNorm: rlsInsAllowed ? clientAdvancesByNorm : {},
       remittances: fRemittances,
       statements: fStatements,
       claims: fClaims,
@@ -81609,21 +82265,36 @@
               </tr>
             </thead>
             <tbody>
-              ${(() => { const _seenInsBilWa = new Set(); const _shownInsBil = sliceRows('ins_billing', filteredBil); return _shownInsBil.length ? _shownInsBil.map(r => {
+              ${(() => {
+                const _seenInsBilWa = new Set();
+                const _seenInsAdvNote = new Set();
+                const canSettleIns = Boolean(!STATE.kioskLocked && canInsBBooks && canEnterAny() && canEnterDomainForm('ins_billing') && !canModifyTextOnly());
+                const _shownInsBil = sliceRows('ins_billing', filteredBil);
+                return _shownInsBil.length ? _shownInsBil.map(r => {
                 const _ik = norm(r.client);
                 const _dupInsBil = _seenInsBilWa.has(_ik);
                 if (_ik) _seenInsBilWa.add(_ik);
+                const insCliCanon = norm(resolvePartyAtReadForInd('Insurance & Brokerage', 'customer', r.client || r.insured || '', r.company || 'Insurance Company', r.date || ''));
+                const insAdvAmt = (canInsBBooks && data.clientAdvancesByNorm && insCliCanon) ? Number(data.clientAdvancesByNorm[insCliCanon] || 0) : 0;
+                const showInsAdvNote = Boolean(canInsBBooks && Number(r.open_ar_4112_usd || 0) > 0.005 && insAdvAmt > 0.005 && !_seenInsAdvNote.has(insCliCanon));
+                if (showInsAdvNote) _seenInsAdvNote.add(insCliCanon);
+                const insAdvSubHtml = showInsAdvNote
+                  ? `<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Advance Credit</span><span data-no-i18n="1">: ${fmtUSD(insAdvAmt, 2)}</span></div>`
+                  : '';
+                const insSettleSpec = (canSettleIns && !r._isClientReceipt && Number(r.open_ar_4112_usd || 0) > 0.005)
+                  ? { kind: 'ins_billing', co: r.company || 'Insurance Company', ref: r.policy_no, rowId: r.id, openUsd: r.open_ar_4112_usd, canSettle: true }
+                  : null;
                 return `
                 <tr class="rrow" data-ind-row-tbl="ins_billing" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company || 'Insurance Company')}">
                   <td class="mono"><strong>${esc(r.id)}</strong>${renderDomainRowAttBadgeHtml('ins_billing', r.id)}</td>
                   <td class="mono">${esc(fmtDateDMY(r.due_date))}</td>
                   <td style="display:none">${coBadge(r.company)}</td>
                   <td class="mono">${esc(r.policy_no)}</td>
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.client), r.client)}${renderCustStmtActionsHtml(r.client, 'insBillingPanel', canInsBBooks)}<div class="muted" style="font-size:11px">${esc(r.instalment)}</div>${insBilF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.client, rowCo: r.company, ind: 'Insurance & Brokerage', panelId: 'insBillingPanel', landlineRaw: insCustWaDir ? insCustWaDir.landline(r.client) : '', duplicateInPanel: _dupInsBil }) : ''}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.client), r.client)}${renderCustStmtActionsHtml(r.client, 'insBillingPanel', canInsBBooks, insSettleSpec)}<div class="muted" style="font-size:11px">${esc(r.instalment)}</div>${insBilF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.client, rowCo: r.company, ind: 'Insurance & Brokerage', panelId: 'insBillingPanel', landlineRaw: insCustWaDir ? insCustWaDir.landline(r.client) : '', duplicateInPanel: _dupInsBil }) : ''}</td>
                   <td>${esc(r.carrier)}</td>
                   <td class="r mono">${fmtUSD(r.client_billed_4112_usd, 0)}</td>
                   <td class="r mono">${canInsBBooks ? fmtUSD(r.collected_usd, 0) : '<span class="muted">Restricted</span>'}</td>
-                  <td class="r mono ${canInsBBooks && r.open_ar_4112_usd > 0 ? 'warn' : ''}">${canInsBBooks ? `<strong>${fmtUSD(r.open_ar_4112_usd, 0)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                  <td class="r mono ${canInsBBooks && r.open_ar_4112_usd > 0 ? 'warn' : ''}">${canInsBBooks ? `<strong>${fmtUSD(r.open_ar_4112_usd, 0)}</strong>${insAdvSubHtml}` : '<span class="muted">Restricted</span>'}</td>
                   <td class="mono">${esc(r.receipt_ref)}</td>
                   <td><span class="badge ${(r.status === 'Paid' || r.status === 'Receipt Applied') ? 'badge-good' : (String(r.status || '').includes('Overdue') ? 'badge-crit' : 'badge-warn')}">${esc(r.status || 'Open')}</span></td>
                 </tr>`;
@@ -89204,6 +89875,7 @@
       const woCost = dFloor(34000, s.woActualUsd);
       const rentDiscUsd = Math.min(round2(Number(s.totalCollectedRentUsd || 0)), round2(Number(s.totalRentDiscountUsd || 0)));
       const cashRentCollectedUsd = round2(Math.max(0, Number(s.totalCollectedRentUsd || 0) - rentDiscUsd));
+      const unappliedRentAdvUsd = dFloor(0, s.unallocatedAdvancesUsd);
       const ownEnt = round2((re.ownership || []).reduce((a, o) => a + Number(o.entitled_noi_usd || 0), 0));
       const ownDist = round2((re.ownership || []).reduce((a, o) => a + Number(o.distributed_usd || 0), 0));
       rawTb = [
@@ -89211,10 +89883,11 @@
         { code: '213', name: 'Investment Land Plots & Commercial Buildings', cls: '2', debit: demoGl ? 2150000 : round2(s.portfolioShareUsd || 0), credit: 0, source_module: 'Properties & Valuation (LGB)', debit_rule: 'Commercial towers, Msaytbeh 4235 Center & land bank', credit_rule: 'Deed title transfer cost release' },
         { code: '4011', name: 'Fit-Out Contractors & Building Maintenance AP', cls: '4', debit: dConst(22000), credit: dFloor(56000, woCost), source_module: 'Work Orders', debit_rule: 'Contractor payment settlements', credit_rule: 'MEP, facade & tenant fit-out contractor bills' },
         { code: '4111', name: 'Tenant Rent & Property Buyer Instalment AR', cls: '4', debit: round2(s.totalInvoicedTtcUsd + s.salesContractUsd), credit: round2(s.totalCollectedRentUsd + s.salesPaidUsd), source_module: 'Rent Roll & Deed Sales', debit_rule: 'Period rent invoices & deed sale instalment schedules', credit_rule: 'Tenant rent receipts & buyer instalment collections' },
+        { code: '4191', name: 'Tenant Advances & Unapplied Rent Credit', cls: '4', debit: 0, credit: unappliedRentAdvUsd, source_module: 'Tenant Receipts & Advance Pool', debit_rule: 'Unapplied advance credit allocated FIFO to rent invoices', credit_rule: 'Unallocated tenant advance receipts held prior to invoice allocation' },
         { code: '4196', name: 'Tenant Security Deposits & Deferred Rent', cls: '4', debit: 0, credit: dFloor(68000, s.securityDepositsHeldUsd), source_module: 'Lease Contracts', debit_rule: 'Deposit refund or damage offset at lease exit', credit_rule: 'Refundable security deposits held across active leases' },
         { code: '4427', name: '4235 Company S.A.L Official 11% Output VAT (#1..#6)', cls: '4', debit: 0, credit: vat4235, source_module: '4235 S.A.L VAT Register', debit_rule: 'Quarterly VAT declaration payment', credit_rule: '11% VAT on 4235 Company S.A.L sequential tax invoices #1..#6' },
         { code: '4515', name: 'Co-Owner NOI Distribution Accounts (/2400 Shares)', cls: '4', debit: dFloor(95000, ownDist), credit: dFloor(210000, ownEnt), source_module: 'Owner Distributions', debit_rule: 'Quarterly NOI cash payouts to co-owners', credit_rule: 'Net operating income allocated by /2400 Mulk deed shares' },
-        { code: '5121', name: 'Property Escrow & Rent Collection Bank Accounts', cls: '5', debit: round2(cashRentCollectedUsd + deedPaid), credit: dFloor(145000, ownDist), source_module: 'Real Estate Treasury', debit_rule: 'Rent collections & buyer deed instalments received', credit_rule: 'Contractor payouts & co-owner NOI distributions' },
+        { code: '5121', name: 'Property Escrow & Rent Collection Bank Accounts', cls: '5', debit: round2(cashRentCollectedUsd + unappliedRentAdvUsd + deedPaid), credit: dFloor(145000, ownDist), source_module: 'Real Estate Treasury', debit_rule: 'Rent collections, tenant advances & buyer deed instalments received', credit_rule: 'Contractor payouts & co-owner NOI distributions' },
         { code: '614', name: 'Building Fit-Out, MEP Repairs & Municipal Taxes', cls: '6', debit: woCost, credit: 0, source_module: 'Work Orders & Recharges', debit_rule: 'Landlord maintenance & fit-out work orders', credit_rule: 'Tenant-fault repair recharges' },
         ...(rentDiscUsd > 0 ? [{ code: '709', name: 'Discounts Allowed on Rent & Tenant Concessions', cls: '7', debit: rentDiscUsd, credit: 0, source_module: 'Tenant Receipts', debit_rule: 'Settlement discounts granted on rent receipts', credit_rule: 'Discount reversals' }] : []),
         { code: '706', name: 'Commercial & Residential Lease Rent & Deed Revenue', cls: '7', debit: 0, credit: round2(rentBase + deedPaid), source_module: 'Leases & Property Sales', debit_rule: 'Rent concessions', credit_rule: 'Recognized lease rental income + property sale revenue' }
@@ -89223,6 +89896,7 @@
         makeVoucherPair('2026-10-30', '4235 Company S.A.L', 'VAT-4235-06', '4111', 'Tenant Rent & Property Buyer Instalment AR', '706', 'Commercial & Residential Lease Rent & Deed Revenue', '4235 Msaytbeh Anchor Tenants', 'Official 4235 S.A.L commercial rent billing (Sequence #1..#6)', rentBase),
         makeVoucherPair('2026-10-30', '4235 Company S.A.L', 'VAT-4235-06V', '4111', 'Tenant Rent & Property Buyer Instalment AR', '4427', '4235 Company S.A.L Official 11% Output VAT (#1..#6)', '4235 Msaytbeh Anchor Tenants', '11% Output VAT on 4235 S.A.L official tax invoices', vat4235),
         makeVoucherPair('2026-10-28', 'Properties', 'RCPT-RE-112', '5121', 'Property Escrow & Rent Collection Bank Accounts', '4111', 'Tenant Rent & Property Buyer Instalment AR', 'Commercial & Residential Tenants', 'Collected lease rent & buyer deed instalments', demoGl ? round2(cashRentCollectedUsd || 245000) : cashRentCollectedUsd),
+        ...(unappliedRentAdvUsd > 0 ? makeVoucherPair('2026-10-28', 'Properties', 'ADV-RE-4191', '5121', 'Property Escrow & Rent Collection Bank Accounts', '4191', 'Tenant Advances & Unapplied Rent Credit', 'Commercial & Residential Tenants', 'Unallocated tenant advance receipts held in GL 4191', unappliedRentAdvUsd) : []),
         ...(rentDiscUsd > 0 ? makeVoucherPair('2026-10-28', 'Properties', 'DISC-RE-709', '709', 'Discounts Allowed on Rent & Tenant Concessions', '4111', 'Tenant Rent & Property Buyer Instalment AR', 'Commercial & Residential Tenants', 'Settlement discounts granted on tenant receipts', rentDiscUsd) : []),
         makeVoucherPair('2026-10-26', 'Properties', 'DEP-4196-08', '5121', 'Property Escrow & Rent Collection Bank Accounts', '4196', 'Tenant Security Deposits & Deferred Rent', 'Active Lease Tenants', 'Security deposits held in escrow across active leases', dFloor(68000, s.securityDepositsHeldUsd)),
         makeVoucherPair('2026-10-24', 'Properties', 'WO-MNT-19', '614', 'Building Fit-Out, MEP Repairs & Municipal Taxes', '4011', 'Fit-Out Contractors & Building Maintenance AP', 'MEP & Facade Contractors', 'Completed building maintenance & tenant fit-out work orders', woCost),
@@ -93346,6 +94020,10 @@
       toast('Your seat has no entry rights for this form', 'err');
       return false;
     }
+    if (prefill && prefill._workflowTargetId && (STATE.kioskLocked || canModifyTextOnly() || (spec.key === 'hsp_memberships' && !seatLens(activeUser()).books))) {
+      toast('Supervisor or Finance entry rights required', 'err');
+      return false;
+    }
     if (window.MFG_CMD_PALETTE && typeof window.MFG_CMD_PALETTE.recordUsage === 'function' && spec && spec.key) {
       window.MFG_CMD_PALETTE.recordUsage('form', spec.key);
     }
@@ -93471,7 +94149,7 @@
     `;
     const inpStyle = 'padding:6px 9px;border:1px solid var(--line,#CBD5E1);border-radius:5px;background:var(--card,#ffffff);color:var(--ink,#0F172A);font-size:12.5px;font-weight:600';
     const roStyle = 'padding:6px 9px;border:1px solid var(--line,#E2E8F0);border-radius:5px;background:var(--bg,#F1F5F9);color:var(--ink,#0F172A);font-size:12.5px;font-weight:700';
-    const idLockAttr = isEditMode ? `readonly style="${roStyle}"` : `style="${inpStyle}"`;
+    const idLockAttr = (isEditMode || Boolean(prefill && prefill._workflowTargetId)) ? `readonly style="${roStyle}"` : `style="${inpStyle}"`;
 
     const coSelectHtml = `<select id="ide_company" data-plain-options="1" style="${inpStyle}">${entityOptions.map(c => `<option value="${esc(c)}" ${c === defCo ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>`;
     const domainFifoSplitBtnHtml = () => `<button type="button" class="ide-fifo-split-btn" id="ideFifoSplitBtn" aria-haspopup="dialog" aria-expanded="false" hidden>${typeof ic === 'function' ? ic('receipt') : ''}<span>View Invoice Split</span></button>`;
@@ -93546,6 +94224,7 @@
         ${fldWrap('Open Client AR ($)', `<input type="text" id="ide_open_ar" class="mono" readonly style="${roStyle}" value="$0.00">`)}
         ${fldWrap('Receipt Ref', `<input type="text" id="ide_ref" style="${inpStyle}" value="${esc(prefill.receipt_ref || '')}" placeholder="Cheque / transfer ref...">`)}
         ${fldWrap('Notes', `<input type="text" id="ide_notes" style="${inpStyle}" value="${esc(prefill.notes || '')}" placeholder="Optional note...">`)}
+        <div id="ideArContextStrip" class="att-contract-strip" hidden style="grid-column:1/-1;margin-top:4px"></div>
       `;
     } else if (spec.key === 'ins_claims') {
       const carriers = freqRankCandidates('carrier', ['Allianz SNA', 'MedGulf', 'Bankers Assurance', 'AXA Middle East', 'Libano-Suisse', 'Arope Insurance']);
@@ -93702,6 +94381,7 @@
         ${fldWrap('Security Deposit ($)', `<input type="number" id="ide_deposit" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(prefill.deposit_gl4196_usd != null ? prefill.deposit_gl4196_usd : '0')}">`)}
         ${fldWrap('Unallocated Advance ($)', `<input type="text" id="ide_unallocated" class="mono" readonly style="${roStyle}" value="$0.00">`)}
         ${fldWrap('Reference / Note', `<input type="text" id="ide_notes" style="${inpStyle}" value="${esc(prefill.audit_flag || prefill.notes || '')}" placeholder="Transfer / cheque / invoice ref...">`)}
+        <div id="ideArContextStrip" class="att-contract-strip" hidden style="grid-column:1/-1;margin-top:4px"></div>
       `;
     } else if (spec.key === 're_sales') {
       fieldsHtml = `
@@ -93846,6 +94526,7 @@
         ${fldWrap('Unallocated Credit ($)', `<input type="text" id="ide_trd_unallocated" class="mono" readonly style="${roStyle}" value="$0.00">`)}
         ${fldWrap('Reference', `<input type="text" id="ide_ref" style="${inpStyle}" value="${esc(prefill.reference || '')}" placeholder="Cheque / transfer / receipt no.">`)}
         ${fldWrap('Notes', `<input type="text" id="ide_notes" style="${inpStyle}" value="${esc(prefill.notes || '')}" placeholder="Optional settlement note...">`)}
+        <div id="ideArContextStrip" class="att-contract-strip" hidden style="grid-column:1/-1;margin-top:4px"></div>
       `;
     } else if (spec.key === 'trd_purchases') {
       const sups = freqRankCandidates('supplier', ['Shaanxi Heavy Duty Automobile Imp & Exp Co.', 'Weichai Power & Fast Gear OEM Export', 'Shandong Heavy Tyre & Radial Works', 'EuroDiesel Filters & Brake Components GmbH']);
@@ -93983,17 +94664,31 @@
       const defSd = prefill.start_date || '2026-05-01';
       const initMemHit = lookupActiveHospitalityTariff(defCo, defUnit, defSd);
       const defContract = prefill.contract_usd != null ? prefill.contract_usd : initMemHit.seasonal_rate_usd;
+      const isHspCollectMode = Boolean(prefill && prefill._workflowTargetId);
+      const priorPaidInit = isHspCollectMode
+        ? Math.max(0, round2(Number(prefill._priorPaidUsd != null ? prefill._priorPaidUsd : (prefill.paid_usd || 0))))
+        : 0;
+      const openBalInit = Math.max(0, round2(Number(defContract || 0) - priorPaidInit));
+      const colAmtInit = isHspCollectMode
+        ? (prefill.collect_now_usd != null ? prefill.collect_now_usd : openBalInit)
+        : (prefill.paid_usd != null ? prefill.paid_usd : defContract);
+      const hspCoFieldHtml = isHspCollectMode
+        ? `<input type="text" id="ide_company" readonly style="${roStyle}" value="${esc(defCo)}">`
+        : coSelectHtml;
+      const hspLockAttr = isHspCollectMode ? `readonly style="${roStyle}"` : `style="${inpStyle}"`;
       fieldsHtml = `
-        ${fldWrap('Resort Property *', coSelectHtml)}
+        ${fldWrap('Resort Property *', hspCoFieldHtml)}
         ${fldWrap('Membership Contract # *', `<input type="text" id="ide_id" class="mono" ${idLockAttr} value="${esc(prefill.id || 'MEM-2026-' + String(Math.floor(100 + Math.random() * 899)))}">`)}
-        ${fldWrap('Member / Family Name *', `<input type="text" id="ide_member" style="${inpStyle}" value="${esc(prefill.member || 'Frem Family Beach Trust')}">`)}
-        ${fldWrap('Assigned Chalet / Cabana *', `<input type="text" id="ide_unit" style="${inpStyle}" value="${esc(defUnit)}">`)}
-        ${fldWrap('Season Package', `<input type="text" id="ide_season" style="${inpStyle}" value="${esc(prefill.season || initMemHit.season || 'Summer 2026')}">`)}
-        ${fldWrap('Start Date *', `<input type="date" id="ide_start_date" style="${inpStyle}" value="${esc(defSd)}">`)}
-        ${fldWrap('End Date *', `<input type="date" id="ide_end_date" style="${inpStyle}" value="${esc(prefill.end_date || '2026-10-31')}">`)}
-        ${fldWrap('Seasonal Contract Value ($) *', `<input type="number" id="ide_contract" class="mono" step="0.01" min="0.01" style="${inpStyle}" value="${esc(defContract)}">`, `<span id="ideRateSourceHint">${esc(initMemHit.isFallback ? 'Baseline rate (' + initMemHit.tariffId + ' · ' + fmtUSD(initMemHit.seasonal_rate_usd, 0) + ')' : 'Chrono Tariff ' + initMemHit.tariffId + ' (' + fmtUSD(initMemHit.seasonal_rate_usd, 0) + ')')}</span>`)}
-        ${fldWrap('Amount Collected ($)', `<input type="number" id="ide_paid" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(prefill.paid_usd != null ? prefill.paid_usd : defContract)}">`)}
+        ${fldWrap('Member / Family Name *', `<input type="text" id="ide_member" ${hspLockAttr} value="${esc(prefill.member || 'Frem Family Beach Trust')}">`)}
+        ${fldWrap('Assigned Chalet / Cabana *', `<input type="text" id="ide_unit" ${hspLockAttr} value="${esc(defUnit)}">`)}
+        ${fldWrap('Season Package', `<input type="text" id="ide_season" ${hspLockAttr} value="${esc(prefill.season || initMemHit.season || 'Summer 2026')}">`)}
+        ${fldWrap('Start Date *', `<input type="date" id="ide_start_date" ${hspLockAttr} value="${esc(defSd)}">`)}
+        ${fldWrap('End Date *', `<input type="date" id="ide_end_date" ${hspLockAttr} value="${esc(prefill.end_date || '2026-10-31')}">`)}
+        ${fldWrap('Seasonal Contract Value ($) *', `<input type="number" id="ide_contract" class="mono" step="0.01" min="0.01" ${hspLockAttr} value="${esc(defContract)}">`, `<span id="ideRateSourceHint">${esc(initMemHit.isFallback ? 'Baseline rate (' + initMemHit.tariffId + ' · ' + fmtUSD(initMemHit.seasonal_rate_usd, 0) + ')' : 'Chrono Tariff ' + initMemHit.tariffId + ' (' + fmtUSD(initMemHit.seasonal_rate_usd, 0) + ')')}</span>`)}
+        ${isHspCollectMode ? fldWrap('Collection Date *', `<input type="date" id="ide_date" style="${inpStyle}" value="${esc(prefill.date || today)}">`) : ''}
+        ${fldWrap(isHspCollectMode ? 'Collect Now ($) *' : 'Amount Collected ($)', `<input type="number" id="ide_paid" class="mono" step="0.01" min="${isHspCollectMode ? '0.01' : '0'}" style="${inpStyle}" value="${esc(colAmtInit)}">`)}
         ${fldWrap('Remaining Balance ($)', `<input type="text" id="ide_balance" class="mono" readonly style="${roStyle}" value="$0.00">`)}
+        <div id="ideArContextStrip" class="att-contract-strip" hidden style="grid-column:1/-1;margin-top:4px"></div>
       `;
     } else if (spec.key === 'hsp_stock') {
       fieldsHtml = `
@@ -94416,6 +95111,24 @@
       }
     };
 
+    const syncIdeArContextStrip = (html, extraCls = '') => {
+      const stripEl = $('ideArContextStrip');
+      if (!stripEl) return;
+      const booksAllowed = Boolean(seatLens(activeUser()).books);
+      if (!booksAllowed || !html) {
+        stripEl.hidden = true;
+        stripEl.innerHTML = '';
+        stripEl.className = 'att-contract-strip';
+        return;
+      }
+      stripEl.hidden = false;
+      stripEl.className = `att-contract-strip${extraCls ? ' ' + extraCls : ''}`;
+      stripEl.innerHTML = html;
+      if (typeof window !== 'undefined' && window.MFG_I18N && typeof window.MFG_I18N.getLang === 'function' && window.MFG_I18N.getLang() !== 'en' && typeof window.MFG_I18N.translateDom === 'function') {
+        window.MFG_I18N.translateDom(stripEl);
+      }
+    };
+
     const recalcLive = () => {
       showMsg('');
       if (spec.key === 'ins_policies') {
@@ -94437,10 +95150,12 @@
         const billedRaw = numVal('ide_billed');
         const billed = billedRaw > 0.005 ? billedRaw : 0;
         const insClient = strVal('ide_client');
+        const coIns = strVal('ide_company') || defCo;
+        const polNoIns = strVal('ide_policy_no');
         const fifoIns = previewInsuranceBillingFifo({
-          company: strVal('ide_company') || defCo,
+          company: coIns,
           client: insClient,
-          policyNo: strVal('ide_policy_no'),
+          policyNo: polNoIns,
           billedUsd: billed,
           collectedUsd: col,
           editRow: isEditMode ? prefill : null
@@ -94449,6 +95164,47 @@
         if ($('ide_ins_unallocated')) $('ide_ins_unallocated').value = fmtUSD(fifoIns.unallocatedUsd, 2);
         if ($('ide_open_ar')) $('ide_open_ar').value = fmtUSD(fifoIns.remainingOpenArUsd, 2);
         syncFifoSplitBtn(fifoIns, insClient, 'ins_billing');
+        if (!insClient) {
+          syncIdeArContextStrip('');
+        } else {
+          const editInsIdUp = (isEditMode && prefill && prefill.id) ? String(prefill.id).trim().toUpperCase() : '';
+          const insOpsCtx = typeof computeInsuranceOperations === 'function'
+            ? computeInsuranceOperations({ ignoreSearch: true, ignoreRls: true, ignorePeriod: true, excludeBillingId: editInsIdUp })
+            : null;
+          const cliCanonIns = norm(resolvePartyAtReadForInd('Insurance & Brokerage', 'customer', insClient, coIns, ''));
+          const advHeldIns = (insOpsCtx && insOpsCtx.clientAdvancesByNorm && cliCanonIns) ? Number(insOpsCtx.clientAdvancesByNorm[cliCanonIns] || 0) : 0;
+          const polUp = String(polNoIns || '').trim().toUpperCase();
+          const policyOpenUsd = (polUp && insOpsCtx && Array.isArray(insOpsCtx.billing))
+            ? round2(insOpsCtx.billing.filter(dn => dn && !dn._isClientReceipt
+                && (!editInsIdUp || String(dn.id || '').trim().toUpperCase() !== editInsIdUp)
+                && Number(dn.client_billed_4112_usd || 0) > 0.005
+                && Number(dn.open_ar_4112_usd || 0) > 0.005
+                && norm(dn.company || 'Insurance Company') === norm(coIns)
+                && norm(resolvePartyAtReadForInd('Insurance & Brokerage', 'customer', dn.client || dn.insured || '', dn.company || 'Insurance Company', dn.date || '')) === cliCanonIns
+                && String(dn.policy_no || '').trim().toUpperCase() === polUp
+              ).reduce((s, dn) => s + Number(dn.open_ar_4112_usd || 0), 0))
+            : 0;
+          const netAfterAdvIns = advHeldIns > 0.005 && fifoIns.openBeforeUsd > 0.005
+            ? Math.max(0, round2(fifoIns.openBeforeUsd - advHeldIns))
+            : null;
+          const showQf = billed <= 0.005;
+          const stCls = fifoIns.unallocatedUsd > 0.005 ? 'is-advance' : (fifoIns.openBeforeUsd > 0.005 && fifoIns.remainingOpenArUsd <= 0.005 ? 'is-ok' : '');
+          syncIdeArContextStrip(`
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong data-no-i18n="1">${esc(insClient)}</strong>
+              ${advHeldIns > 0.005 ? `<span class="badge badge-good"><span>Advance Credit Held</span><span data-no-i18n="1">: ${fmtUSD(advHeldIns, 2)}</span></span>` : ''}
+              ${showQf && policyOpenUsd > 0.005 && Math.abs(policyOpenUsd - fifoIns.openBeforeUsd) > 0.01 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_collected" data-val="${policyOpenUsd.toFixed(2)}"><span>Settle Policy AR</span><span data-no-i18n="1"> (${fmtUSD(policyOpenUsd, 2)})</span></button>` : ''}
+              ${showQf && fifoIns.openBeforeUsd > 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_collected" data-val="${fifoIns.openBeforeUsd.toFixed(2)}"><span>Full Open AR</span><span data-no-i18n="1"> (${fmtUSD(fifoIns.openBeforeUsd, 2)})</span></button>` : ''}
+              ${showQf && netAfterAdvIns != null && netAfterAdvIns > 0.005 && netAfterAdvIns < fifoIns.openBeforeUsd - 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_collected" data-val="${netAfterAdvIns.toFixed(2)}"><span>Net After Advance</span><span data-no-i18n="1"> (${fmtUSD(netAfterAdvIns, 2)})</span></button>` : ''}
+            </div>
+            <div class="att-contract-metrics">
+              ${polUp && policyOpenUsd > 0.005 ? `<span><small>Open Policy AR</small><b data-no-i18n="1">${fmtUSD(policyOpenUsd, 2)}</b></span>` : ''}
+              <span><small>Total Client AR</small><b data-no-i18n="1">${fmtUSD(fifoIns.openBeforeUsd, 2)}</b></span>
+              ${advHeldIns > 0.005 ? `<span><small>Advance Credit</small><b class="good" data-no-i18n="1">${fmtUSD(advHeldIns, 2)}</b></span>` : ''}
+              <span><small>Remaining Open AR</small><b data-no-i18n="1">${fmtUSD(fifoIns.remainingOpenArUsd, 2)}</b></span>
+            </div>
+          `, stCls);
+        }
       } else if (spec.key === 'ins_remittances') {
         const pay = round2(numVal('ide_gwp') - numVal('ide_comm') - numVal('ide_settled'));
         if ($('ide_payable')) $('ide_payable').value = fmtUSD(Math.max(0, pay), 2);
@@ -94525,8 +95281,42 @@
         });
         const alloc = fifoRe.allocatedUsd;
         const cashAllocatedRe = Math.max(0, round2(alloc - disc));
-        if ($('ide_unallocated')) $('ide_unallocated').value = fmtUSD(Math.max(0, round2(gross - cashAllocatedRe - dep)), 2);
+        const unallocNowRe = Math.max(0, round2(gross - cashAllocatedRe - dep));
+        if ($('ide_unallocated')) $('ide_unallocated').value = fmtUSD(unallocNowRe, 2);
         syncFifoSplitBtn(fifoRe, tenR, 're_receipts');
+        if (!tenR) {
+          syncIdeArContextStrip('');
+        } else {
+          const reCtxOps = typeof computeRealEstateOperations === 'function'
+            ? computeRealEstateOperations({ ignoreSearch: true, ignoreRls: true, ignorePeriod: true, excludeReceiptId: (isEditMode && prefill && prefill.id) ? String(prefill.id) : '' })
+            : null;
+          const tenCanonRe = typeof resolvePartyAtReadForInd === 'function'
+            ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', tenR, coR, '')
+            : tenR;
+          const advHitRe = (reCtxOps && typeof computeReTenantUnappliedAdvanceMap === 'function')
+            ? computeReTenantUnappliedAdvanceMap(reCtxOps).get(`${norm(coR)}::${norm(tenCanonRe)}`)
+            : null;
+          const advHeldRe = advHitRe ? advHitRe.unappliedAdvUsd : 0;
+          const netCashDueRe = Math.max(0, round2(fifoRe.openBeforeUsd - advHeldRe));
+          const canApplyReAdv = Boolean(!isEditMode && !STATE.kioskLocked && canEnterAny() && canEnterDomainForm('re_receipts') && !canModifyTextOnly() && fifoRe.openBeforeUsd > 0.005 && advHeldRe > 0.005);
+          const reStripCls = unallocNowRe > 0.005 ? 'is-advance' : (fifoRe.openBeforeUsd > 0.005 && fifoRe.remainingOpenArUsd <= 0.005 ? 'is-ok' : '');
+          syncIdeArContextStrip(`
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong data-no-i18n="1">${esc(tenR)}</strong>
+              ${advHeldRe > 0.005 ? `<span class="badge badge-good"><span>Advance Credit Held</span><span data-no-i18n="1">: ${fmtUSD(advHeldRe, 2)}</span></span>` : ''}
+              ${advHeldRe > 0.005 && fifoRe.openBeforeUsd > 0.005 && netCashDueRe <= 0.005 ? '<span class="badge badge-ok"><span>Open Balance Covered by Advance</span></span>' : ''}
+              ${fifoRe.openBeforeUsd > 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_gross" data-val="${fifoRe.openBeforeUsd.toFixed(2)}"><span>Full Open AR</span><span data-no-i18n="1"> (${fmtUSD(fifoRe.openBeforeUsd, 2)})</span></button>` : ''}
+              ${advHeldRe > 0.005 && netCashDueRe > 0.005 && netCashDueRe < fifoRe.openBeforeUsd - 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_gross" data-val="${netCashDueRe.toFixed(2)}"><span>Net After Advance</span><span data-no-i18n="1"> (${fmtUSD(netCashDueRe, 2)})</span></button>` : ''}
+              ${canApplyReAdv ? `<button type="button" class="btn btn-sm btn-outline-bar" id="ideApplyReAdvBtn">${ic('check')} <span>Apply Advance</span></button>` : ''}
+            </div>
+            <div class="att-contract-metrics">
+              <span><small>Open Rent AR</small><b data-no-i18n="1">${fmtUSD(fifoRe.openBeforeUsd, 2)}</b></span>
+              ${advHeldRe > 0.005 ? `<span><small>Advance Credit</small><b class="good" data-no-i18n="1">${fmtUSD(advHeldRe, 2)}</b></span>` : ''}
+              ${advHeldRe > 0.005 ? `<span><small>Net Cash Due</small><b data-no-i18n="1">${fmtUSD(netCashDueRe, 2)}</b></span>` : ''}
+              <span><small>Remaining Open AR</small><b data-no-i18n="1">${fmtUSD(fifoRe.remainingOpenArUsd, 2)}</b></span>
+            </div>
+          `, reStripCls);
+        }
         if (discStRe.over100) {
           showMsg('Discount percentage cannot exceed 100%.', true);
           return false;
@@ -94596,6 +95386,32 @@
         if ($('ide_trd_allocated')) $('ide_trd_allocated').value = fmtUSD(fifoTrd.allocatedUsd, 2);
         if ($('ide_trd_unallocated')) $('ide_trd_unallocated').value = fmtUSD(fifoTrd.unallocatedUsd, 2);
         syncFifoSplitBtn(fifoTrd, trdCust, 'trd_receipts');
+        if (!trdCust) {
+          syncIdeArContextStrip('');
+        } else {
+          const coTrdNow = strVal('ide_company') || defCo;
+          const trdProf = getLiveCustomerArAndAdvanceProfile(trdCust, coTrdNow);
+          const openTrdVal = fifoTrd.openBeforeUsd > 0.005 ? fifoTrd.openBeforeUsd : trdProf.openArUsd;
+          const totAdvTrd = round2(trdProf.sameCoAdvanceUsd + trdProf.sisterAdvanceUsd);
+          const netAfterAdvTrd = (openTrdVal > 0.005 && totAdvTrd > 0.005) ? Math.max(0, round2(openTrdVal - totAdvTrd)) : null;
+          const sisBadgesTrd = (trdProf.sisterAdvances || []).map(sa => `<span class="badge badge-good"><span>Advance on</span><span data-no-i18n="1"> ${esc(sa.company)}: ${fmtUSD(sa.advanceUsd, 2)}</span></span>`).join('');
+          const trdStripCls = fifoTrd.unallocatedUsd > 0.005 ? 'is-advance' : (openTrdVal > 0.005 && fifoTrd.remainingOpenArUsd <= 0.005 ? 'is-ok' : '');
+          syncIdeArContextStrip(`
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong data-no-i18n="1">${esc(trdCust)}</strong>
+              ${trdProf.sameCoAdvanceUsd > 0.005 ? `<span class="badge badge-good"><span>Advance Credit Held</span><span data-no-i18n="1">: ${fmtUSD(trdProf.sameCoAdvanceUsd, 2)}</span></span>` : ''}
+              ${sisBadgesTrd}
+              ${openTrdVal > 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_amount" data-val="${openTrdVal.toFixed(2)}"><span>Full Open AR</span><span data-no-i18n="1"> (${fmtUSD(openTrdVal, 2)})</span></button>` : ''}
+              ${netAfterAdvTrd != null && netAfterAdvTrd > 0.005 && netAfterAdvTrd < openTrdVal - 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_amount" data-val="${netAfterAdvTrd.toFixed(2)}"><span>Net After Advance</span><span data-no-i18n="1"> (${fmtUSD(netAfterAdvTrd, 2)})</span></button>` : ''}
+            </div>
+            <div class="att-contract-metrics">
+              <span><small>Open Invoice AR</small><b data-no-i18n="1">${fmtUSD(openTrdVal, 2)}</b></span>
+              ${trdProf.sameCoAdvanceUsd > 0.005 ? `<span><small>Advance Credit</small><b class="good" data-no-i18n="1">${fmtUSD(trdProf.sameCoAdvanceUsd, 2)}</b></span>` : ''}
+              <span><small>Allocated Now</small><b data-no-i18n="1">${fmtUSD(fifoTrd.allocatedUsd, 2)}</b></span>
+              <span><small>Unallocated Credit</small><b data-no-i18n="1">${fmtUSD(fifoTrd.unallocatedUsd, 2)}</b></span>
+            </div>
+          `, trdStripCls);
+        }
         if (discStTrd.over100) {
           showMsg('Discount percentage cannot exceed 100%.', true);
           return false;
@@ -94748,8 +95564,31 @@
         const diff = round2(counted - billed);
         if ($('ide_var')) $('ide_var').value = `${fmtUSD(diff, 2)} (${Math.abs(diff) <= 1 ? 'Balanced' : 'Close Variance'})`;
       } else if (spec.key === 'hsp_memberships') {
-        const bal = Math.max(0, round2(numVal('ide_contract') - numVal('ide_paid')));
+        const contractHsp = Math.max(0, round2(numVal('ide_contract')));
+        const paidInputHsp = Math.max(0, round2(numVal('ide_paid')));
+        const isHspCollectMode = Boolean(prefill && prefill._workflowTargetId);
+        const hasPrior = isHspCollectMode || Boolean(prefill && prefill._priorPaidUsd != null);
+        const priorPaid = hasPrior ? Math.max(0, round2(Number(prefill._priorPaidUsd != null ? prefill._priorPaidUsd : (prefill.paid_usd || 0)))) : 0;
+        const paidTotalHsp = isHspCollectMode ? Math.min(contractHsp, round2(priorPaid + paidInputHsp)) : Math.min(contractHsp, paidInputHsp);
+        const openBeforeCollect = Math.max(0, round2(contractHsp - priorPaid));
+        const bal = Math.max(0, round2(contractHsp - paidTotalHsp));
         if ($('ide_balance')) $('ide_balance').value = fmtUSD(bal, 2);
+        const memNm = strVal('ide_member');
+        const hspCls = contractHsp > 0.005 && bal <= 0.005 ? 'is-ok' : '';
+        const qfAmtHsp = isHspCollectMode ? openBeforeCollect : contractHsp;
+        const qfLblHsp = isHspCollectMode ? 'Settle Remaining Balance' : 'Settle Full Contract';
+        syncIdeArContextStrip(memNm ? `
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong data-no-i18n="1">${esc(memNm)}</strong>
+            ${qfAmtHsp > 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_paid" data-val="${qfAmtHsp.toFixed(2)}"><span>${qfLblHsp}</span><span data-no-i18n="1"> (${fmtUSD(qfAmtHsp, 2)})</span></button>` : ''}
+          </div>
+          <div class="att-contract-metrics">
+            <span><small>Seasonal Contract</small><b data-no-i18n="1">${fmtUSD(contractHsp, 2)}</b></span>
+            ${hasPrior ? `<span><small>Prior Paid</small><b data-no-i18n="1">${fmtUSD(priorPaid, 2)}</b></span>` : ''}
+            <span><small>Paid Now</small><b data-no-i18n="1">${fmtUSD(paidInputHsp, 2)}</b></span>
+            <span><small>Remaining Balance</small><b data-no-i18n="1">${fmtUSD(bal, 2)}</b></span>
+          </div>
+        ` : '', hspCls);
         const sd = strVal('ide_start_date');
         const ed = strVal('ide_end_date');
         if (sd && ed && sd >= ed) {
@@ -95081,22 +95920,24 @@
       });
       syncHspChronoBounds();
     } else if (spec.key === 'hsp_memberships') {
-      const syncHspMembershipTariff = () => {
-        const hit = lookupActiveHospitalityTariff(strVal('ide_company'), strVal('ide_unit'), strVal('ide_start_date') || today);
-        if ($('ide_contract')) $('ide_contract').value = String(hit.seasonal_rate_usd);
-        if (!isEditMode && $('ide_season') && hit.season) $('ide_season').value = hit.season;
-        const hintEl = $('ideRateSourceHint');
-        if (hintEl) {
-          hintEl.textContent = hit.isFallback
-            ? `Baseline rate (${hit.tariffId} · ${fmtUSD(hit.seasonal_rate_usd, 0)})`
-            : `Chrono Tariff ${hit.tariffId} (${fmtUSD(hit.seasonal_rate_usd, 0)})`;
-        }
-        recalcLive();
-      };
-      ['ide_company', 'ide_unit', 'ide_start_date'].forEach(fid => {
-        const el = $(fid);
-        if (el) el.addEventListener('change', syncHspMembershipTariff);
-      });
+      if (!(prefill && prefill._workflowTargetId)) {
+        const syncHspMembershipTariff = () => {
+          const hit = lookupActiveHospitalityTariff(strVal('ide_company'), strVal('ide_unit'), strVal('ide_start_date') || today);
+          if ($('ide_contract')) $('ide_contract').value = String(hit.seasonal_rate_usd);
+          if (!isEditMode && $('ide_season') && hit.season) $('ide_season').value = hit.season;
+          const hintEl = $('ideRateSourceHint');
+          if (hintEl) {
+            hintEl.textContent = hit.isFallback
+              ? `Baseline rate (${hit.tariffId} · ${fmtUSD(hit.seasonal_rate_usd, 0)})`
+              : `Chrono Tariff ${hit.tariffId} (${fmtUSD(hit.seasonal_rate_usd, 0)})`;
+          }
+          recalcLive();
+        };
+        ['ide_company', 'ide_unit', 'ide_start_date'].forEach(fid => {
+          const el = $(fid);
+          if (el) el.addEventListener('change', syncHspMembershipTariff);
+        });
+      }
     } else if (spec.key === 'hsp_revenue') {
       const syncHspRevenueTariff = () => {
         const catStr = strVal('ide_category');
@@ -95271,7 +96112,9 @@
       }
       const prevSig = FORM_UI.lastDomainNearCopySig || '';
       const tickedBefore = Boolean($('ide_nearcopyok') && $('ide_nearcopyok').checked);
-      const domOrig = isEditMode ? prefill : null;
+      const domOrig = (isEditMode || (prefill && prefill._workflowTargetId))
+        ? Object.assign({}, prefill, prefill._workflowTargetId ? { id: prefill._workflowTargetId } : {})
+        : null;
       const ncd = domainNearCopyDecision(spec.key, cand, domOrig, hit => tickedBefore && prevSig === domainNearCopySig(spec.key, hit));
       syncDomainNearCopyBanner(spec.key, ncd.hit);
       return ncd;
@@ -95300,6 +96143,38 @@
     const ideNcCb = $('ide_nearcopyok');
     if (ideNcCb) ideNcCb.addEventListener('change', () => { if (ideNcCb.checked) showMsg(''); });
     formEl.addEventListener('click', ev => {
+      const qfBtn = ev.target && ev.target.closest ? ev.target.closest('[data-ide-quickfill]') : null;
+      if (qfBtn) {
+        ev.preventDefault();
+        const fid = qfBtn.getAttribute('data-ide-quickfill');
+        const qVal = qfBtn.getAttribute('data-val');
+        if (fid && $(fid) && qVal != null) {
+          $(fid).value = qVal;
+          $(fid).dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        return;
+      }
+      const applyReAdvBtn = ev.target && ev.target.closest ? ev.target.closest('#ideApplyReAdvBtn') : null;
+      if (applyReAdvBtn) {
+        ev.preventDefault();
+        const coNow = strVal('ide_company') || defCo;
+        const tenNow = strVal('ide_tenant');
+        const res = applyReTenantUnallocatedAdvance(coNow, tenNow);
+        if (res && res.ok) {
+          const reAfter = typeof computeRealEstateOperations === 'function' ? computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true }) : null;
+          const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+            ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', tenNow, coNow, '')
+            : tenNow;
+          const remOpen = round2(((reAfter && reAfter.invoices) || []).filter(iv => iv
+            && norm(iv.company || '') === norm(coNow)
+            && norm(resolvePartyAtReadForInd('Real Estate & Property', 'customer', iv.tenant || '', iv.company || '', iv.date || '')) === norm(tenCanon)
+            && Number(iv.open_ar_usd || 0) > 0.005
+          ).reduce((s, iv) => s + Number(iv.open_ar_usd || 0), 0));
+          if ($('ide_gross')) $('ide_gross').value = remOpen > 0.005 ? remOpen.toFixed(2) : '0.00';
+          recalcLive();
+        }
+        return;
+      }
       const unitBtn = ev.target && ev.target.closest ? ev.target.closest('[data-ide-disc-unit]') : null;
       if (!unitBtn) return;
       ev.preventDefault();
@@ -95371,6 +96246,10 @@
       }
       if (isEditMode && (!canModifyRecord() || canModifyTextOnly())) {
         toast('Supervisor permission required to edit financial amounts in Smart Form', 'err');
+        return;
+      }
+      if (prefill && prefill._workflowTargetId && (STATE.kioskLocked || canModifyTextOnly() || (spec.key === 'hsp_memberships' && !seatLens(activeUser()).books))) {
+        toast('Supervisor or Finance entry rights required', 'err');
         return;
       }
       if (!canManageSiblingChronoSchedule(spec.key)) {
@@ -95627,6 +96506,15 @@
         const isClientRct = !(billedRaw > 0.005);
         const billed = isClientRct ? 0 : billedRaw;
         const dt = strVal('ide_date') || today;
+        if (typeof statementLockFor === 'function') {
+          const wm = statementLockFor('ins_policies', co, [client, `${co} · ${client}`], [dt], 'revenue');
+          if (wm) {
+            const msg = `Customer statement for ${client} is confirmed sent through ${wm.through}.`;
+            showMsg(msg, true);
+            toast(msg, 'err');
+            return;
+          }
+        }
         const openAr = isClientRct ? 0 : Math.max(0, round2(billed - col));
         addIndustryCustomRow('ins_billing', {
           id: recId,
@@ -95790,6 +96678,16 @@
       } else if (spec.key === 're_receipts') {
         const tenant = strVal('ide_tenant');
         if (!tenant) { showMsg('Tenant Name is required.', true); return; }
+        const rctDt = strVal('ide_date') || today;
+        if (typeof statementLockFor === 'function') {
+          const wm = statementLockFor('re_invoicing', co, [tenant, `${co} · ${tenant}`], [rctDt], 'revenue');
+          if (wm) {
+            const msg = `Customer statement for ${tenant} is confirmed sent through ${wm.through}.`;
+            showMsg(msg, true);
+            toast(msg, 'err');
+            return;
+          }
+        }
         const gross = Math.max(0, round2(numVal('ide_gross')));
         const dep = Math.max(0, round2(numVal('ide_deposit')));
         const discStRe = evalDiscInputState(numVal('ide_discount'), FORM_UI.ideDiscUnit === 'pct' ? (FORM_UI.ideSettleBase > 0 ? FORM_UI.ideSettleBase : Math.max(0, round2(gross - dep))) : Math.max(0, round2(gross - dep)), FORM_UI.ideDiscUnit);
@@ -96004,6 +96902,15 @@
         const customer = strVal('ide_customer');
         if (!customer) { showMsg('Customer is required.', true); return; }
         const dt = strVal('ide_date') || today;
+        if (typeof statementLockFor === 'function') {
+          const wm = statementLockFor('trd_sales', co, [customer, `${co} · ${customer}`], [dt], 'revenue');
+          if (wm) {
+            const msg = `Customer statement for ${customer} is confirmed sent through ${wm.through}.`;
+            showMsg(msg, true);
+            toast(msg, 'err');
+            return;
+          }
+        }
         const fx = getLbpFxRate(dt) || 89500;
         const usdAmt = Math.max(0, round2(numVal('ide_amount')));
         const lbpAmt = Math.max(0, Math.round(numVal('ide_lbp')));
@@ -96268,24 +97175,71 @@
         });
       } else if (spec.key === 'hsp_memberships') {
         const contract = numVal('ide_contract');
-        const paid = Math.min(contract, numVal('ide_paid'));
-        const bal = round2(contract - paid);
-        addIndustryCustomRow('hsp_memberships', {
-          id: recId,
-          company: co,
-          member: strVal('ide_member') || 'Seasonal Member',
-          unit: strVal('ide_unit') || 'Beach Cabana',
-          season: strVal('ide_season') || 'Summer 2026',
-          start_date: strVal('ide_start_date') || '2026-05-01',
-          end_date: strVal('ide_end_date') || '2026-10-31',
-          contract_usd: contract,
-          paid_usd: paid,
-          balance_usd: bal,
-          due_date: '2026-10-15',
-          status: bal <= 0 ? 'Paid in Full' : 'Partial / Active',
-          notes: 'Seasonal membership contract',
-          ...domNearCopyLink
-        });
+        const memName = strVal('ide_member') || 'Seasonal Member';
+        const unitVal = strVal('ide_unit') || 'Beach Cabana';
+        const seasonVal = strVal('ide_season') || 'Summer 2026';
+        const sdVal = strVal('ide_start_date') || '2026-05-01';
+        const edVal = strVal('ide_end_date') || '2026-10-31';
+        const wfTargetMemId = String((prefill && prefill._workflowTargetId) || '').trim();
+        const payDt = strVal('ide_date') || today;
+        if (wfTargetMemId) {
+          const hspAllCur = typeof computeHospitalityOperations === 'function' ? computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true }) : { membershipRows: [] };
+          const canonMem = (hspAllCur.membershipRows || []).find(m => m && String(m.id || '').trim() === wfTargetMemId) || null;
+          const canonCo = (canonMem && canonMem.company) || co;
+          const canonMemName = (canonMem && canonMem.member) || memName;
+          if (typeof statementLockFor === 'function') {
+            const wm = statementLockFor('hsp_memberships', canonCo, [canonMemName, `${canonCo} · ${canonMemName}`], [payDt], 'revenue');
+            if (wm) {
+              const msg = `Customer statement for ${canonMemName} is confirmed sent through ${wm.through}.`;
+              showMsg(msg, true);
+              toast(msg, 'err');
+              return;
+            }
+          }
+          const collectNow = Math.max(0, round2(numVal('ide_paid')));
+          if (!(collectNow > 0.005)) {
+            showMsg('Collection Amount ($) > 0 is required.', true);
+            return;
+          }
+          const canonContract = canonMem ? round2(Number(canonMem.contract_usd || contract)) : round2(contract);
+          const canonPriorPaid = canonMem ? Math.max(0, round2(Number(canonMem.paid_usd || 0))) : Math.max(0, round2(Number(prefill._priorPaidUsd || 0)));
+          const nextPaid = Math.min(canonContract, round2(canonPriorPaid + collectNow));
+          const nextBal = Math.max(0, round2(canonContract - nextPaid));
+          saveIndustryWorkflowPatch('hsp_memberships', wfTargetMemId, {
+            paid_usd: nextPaid,
+            balance_usd: nextBal,
+            last_collection_date: payDt,
+            status: nextBal <= 0.005 ? 'Paid in Full' : 'Partial / Active'
+          });
+        } else {
+          if (typeof statementLockFor === 'function') {
+            const wm = statementLockFor('hsp_memberships', co, [memName, `${co} · ${memName}`], [sdVal], 'revenue');
+            if (wm) {
+              const msg = `Customer statement for ${memName} is confirmed sent through ${wm.through}.`;
+              showMsg(msg, true);
+              toast(msg, 'err');
+              return;
+            }
+          }
+          const paid = Math.min(contract, numVal('ide_paid'));
+          const bal = round2(contract - paid);
+          addIndustryCustomRow('hsp_memberships', {
+            id: recId,
+            company: co,
+            member: memName,
+            unit: unitVal,
+            season: seasonVal,
+            start_date: sdVal,
+            end_date: edVal,
+            contract_usd: contract,
+            paid_usd: paid,
+            balance_usd: bal,
+            due_date: '2026-10-15',
+            status: bal <= 0.005 ? 'Paid in Full' : 'Partial / Active',
+            notes: 'Seasonal membership contract',
+            ...domNearCopyLink
+          });
+        }
       } else if (spec.key === 'hsp_stock') {
         const opn = numVal('ide_open');
         const pur = numVal('ide_purch');
@@ -96551,13 +97505,13 @@
         formEl._rateImpactOkSig = '';
       }
 
-      const wfImpPatchTargetId = (spec.key === 'trd_purchases' && prefill && prefill._workflowTargetId) ? String(prefill._workflowTargetId).trim() : '';
+      const wfImpPatchTargetId = ((spec.key === 'trd_purchases' || spec.key === 'hsp_memberships') && prefill && prefill._workflowTargetId) ? String(prefill._workflowTargetId).trim() : '';
       if (spec.key !== 'hld_extended' && spec.key !== 'trd_receipts') {
         const modalForceRowIds = wfImpPatchTargetId ? [] : [`${spec.key}::${recId}`];
         if (spec.key === 're_leases' && !isEditMode) modalForceRowIds.push(`re_invoicing::INV-${recId}`);
         // The kept schedule (closed the day before) and a later one that handed its link over are sent too
         if (keptSplit) (keptSplit.postIds || []).forEach(pid => modalForceRowIds.push(`${spec.key}::${pid}`));
-        const modalForceEditKeys = wfImpPatchTargetId ? [`WF::trd_purchases::${wfImpPatchTargetId}`] : [];
+        const modalForceEditKeys = wfImpPatchTargetId ? [`WF::${spec.key}::${wfImpPatchTargetId}`] : [];
         // A schedule kept apart keeps its own cell edits, all but its end and status (the split closed it)
         if (keptSplit && prefill && prefill._editKey && trimKeptSiblingCellEdits(prefill._editKey)) modalForceEditKeys.push(prefill._editKey);
         if (isEditMode && prefill && prefill._editKey && !keptSplit) {
@@ -123082,7 +124036,7 @@
       if (rule) {
         upEl.value = agreedMatCost.toFixed(2);
         setText('lbl_pricelock', 'AGREEMENT');
-        setHint('hint_price', `${rule.rule_type || 'Agreement'}${(isSuppDeliv || isBundledRawPriceRule(rule)) ? ' · Delivery Included (No Separate Transport)' : ''}${matIsIndiff ? ' · Per Truck Load' : ''}${rawMatConv.converted ? ' · ' + rawMatConv.note : ''}${rule.site ? ' · ' + rule.site : ''}`, 'ok');
+        setHint('hint_price', `${isSitePaysAmount(agreedMatCost) ? sitePaysMoneyText(agreedMatCost, 'rate', 2, matIsIndiff ? '' : uom) + ' · ' : ''}${rule.rule_type || 'Agreement'}${(isSuppDeliv || isBundledRawPriceRule(rule)) ? ' · Delivery Included (No Separate Transport)' : ''}${matIsIndiff ? ' · Per Truck Load' : ''}${rawMatConv.converted ? ' · ' + rawMatConv.note : ''}${rule.site ? ' · ' + rule.site : ''}`, 'ok');
       } else {
         const lpRule = rawLpRule;
         const lpConv = resolveListPriceRuleRate(lpRule, null, baseUom, uom, rawTonFactor);
@@ -123279,7 +124233,8 @@
   function recalcReceipt() {
     const customer = val('f_customer');
     const cust = customerInfo(customer);
-    const before = openArBalance(customer);
+    const arProf = getLiveCustomerArAndAdvanceProfile(customer, val('f_company'));
+    const before = arProf.inArBook ? arProf.entityNetBalance : openArBalance(customer);
     const methodRct = val('f_method') || 'Payment';
     syncDiscUnitPillsDom($('modalBody'), FORM_UI.discInputUnit, Boolean(canModifyTextOnly()), 'modal');
     if (FORM_UI.discInputUnit === 'pct' && FORM_UI._lastModalInputId === 'f_amount') {
@@ -123342,7 +124297,8 @@
 
     const rStrip = $('rcptQuickContextStrip');
     if (rStrip) {
-      if (!customer) {
+      const rBooksAllowed = Boolean(seatLens(activeUser()).books);
+      if (!customer || !rBooksAllowed) {
         rStrip.hidden = true;
         rStrip.innerHTML = '';
       } else {
@@ -123356,21 +124312,35 @@
               : (totCredit > 0 && before != null
                   ? `<span class="badge badge-info">Partial · ${fmtUSD(Math.max(0, openVal - totCredit), 2)} Remaining</span>`
                   : (openVal > 0 ? `<span class="badge badge-brass">${fmtUSD(openVal, 2)} Open AR</span>` : `<span class="badge badge-ok">$0.00 Open AR · Any Receipt = Advance</span>`)));
+        const sameAdvBadge = arProf && arProf.sameCoAdvanceUsd > 0.005
+          ? `<span class="badge badge-good"><span>Advance Credit Held</span><span data-no-i18n="1">: ${fmtUSD(arProf.sameCoAdvanceUsd, 2)}</span></span>`
+          : '';
+        const sisAdvBadges = (arProf && Array.isArray(arProf.sisterAdvances))
+          ? arProf.sisterAdvances.map(sa => `<span class="badge badge-good"><span>Advance on</span><span data-no-i18n="1"> ${esc(sa.company)}: ${fmtUSD(sa.advanceUsd, 2)}</span></span>`).join('')
+          : '';
+        const netAfterSis = (openVal > 0.005 && arProf && arProf.sisterAdvanceUsd > 0.005)
+          ? Math.max(0, round2(openVal - arProf.sisterAdvanceUsd))
+          : null;
         rStrip.hidden = false;
         rStrip.className = `att-contract-strip${isAdv ? ' is-advance' : (isFull ? ' is-ok' : '')}`;
         rStrip.innerHTML = `
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <strong>${esc(customer)}</strong> ${stBadge}
-            ${openVal > 0 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${openVal.toFixed(2)}">Receive Full Open AR (${fmtUSD(openVal, 2)})</button>` : ''}
-            ${ov60 > 0 && Math.abs(ov60 - openVal) > 1 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${ov60.toFixed(2)}">60+d Overdue (${fmtUSD(ov60, 2)})</button>` : ''}
+            <strong>${esc(customer)}</strong> ${stBadge} ${sameAdvBadge} ${sisAdvBadges}
+            ${openVal > 0 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${openVal.toFixed(2)}"><span>Receive Full Open AR</span><span data-no-i18n="1"> (${fmtUSD(openVal, 2)})</span></button>` : ''}
+            ${netAfterSis != null && netAfterSis < openVal - 0.005 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${netAfterSis.toFixed(2)}"><span>Net After Sister Advance</span><span data-no-i18n="1"> (${fmtUSD(netAfterSis, 2)})</span></button>` : ''}
+            ${ov60 > 0 && Math.abs(ov60 - openVal) > 1 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${ov60.toFixed(2)}"><span>60+d Overdue</span><span data-no-i18n="1"> (${fmtUSD(ov60, 2)})</span></button>` : ''}
           </div>
           <div class="att-contract-metrics">
-            <span><small>Open AR Before</small><b>${before != null ? fmtUSD(before, 2) : '$0.00'}</b></span>
-            ${ov60 > 0 ? `<span><small>60+d Overdue</small><b class="amber">${fmtUSD(ov60, 2)}</b></span>` : ''}
-            ${ct ? `<span><small>Terms</small><b>Net ${ct.days}d · Limit ${fmtUSD(ct.limit, 0)}</b></span>` : ''}
-            <span><small>After Receipt</small><b>${afterBal == null ? '—' : (afterBal < -0.005 ? 'Advance +' + fmtUSD(Math.abs(afterBal), 2) : fmtUSD(afterBal, 2) + ' Left')}</b></span>
+            <span><small>Open AR Before</small><b data-no-i18n="1">${before != null ? fmtUSD(before, 2) : '$0.00'}</b></span>
+            ${arProf && arProf.sameCoAdvanceUsd > 0.005 ? `<span><small>Advance Credit</small><b class="good" data-no-i18n="1">${fmtUSD(arProf.sameCoAdvanceUsd, 2)}</b></span>` : ''}
+            ${ov60 > 0 ? `<span><small>60+d Overdue</small><b class="amber" data-no-i18n="1">${fmtUSD(ov60, 2)}</b></span>` : ''}
+            ${ct ? `<span><small>Terms</small><b data-no-i18n="1">Net ${ct.days}d · Limit ${fmtUSD(ct.limit, 0)}</b></span>` : ''}
+            <span><small>After Receipt</small><b>${afterBal == null ? '<span data-no-i18n="1">—</span>' : (afterBal < -0.005 ? `<span>Advance</span><span data-no-i18n="1"> +${fmtUSD(Math.abs(afterBal), 2)}</span>` : `<span data-no-i18n="1">${fmtUSD(afterBal, 2)} </span><span>Left</span>`)}</b></span>
           </div>
         `;
+        if (window.MFG_I18N && typeof window.MFG_I18N.getLang === 'function' && window.MFG_I18N.getLang() !== 'en' && typeof window.MFG_I18N.translateDom === 'function') {
+          window.MFG_I18N.translateDom(rStrip);
+        }
       }
     }
     const dupHit = syncVoucherDupBanner('receipt', {
@@ -126653,7 +127623,7 @@
       let o = siteAggOp.get(sk);
       if (!o) {
         const disp = siteCanonMap.get(sk) || lbl;
-        o = { site: disp, is_jv: jvSiteKeysOp.has(sk) || /\bjv\b/i.test(disp), raw_loads: 0, unpriced_loads: 0, mat_qty: 0, mat_credit: 0, quarry_haul: 0, sales_haul: 0, paid: 0 };
+        o = { site: disp, is_jv: jvSiteKeysOp.has(sk) || /\bjv\b/i.test(disp), raw_loads: 0, unpriced_loads: 0, mat_qty: 0, mat_credit: 0, site_paid: 0, quarry_haul: 0, sales_haul: 0, paid: 0 };
         siteAggOp.set(sk, o);
       }
       return o;
@@ -126683,6 +127653,8 @@
         if (rSgn > 0) st.raw_loads += 1;
         st.mat_qty += q;
         st.mat_credit += mat;
+        // Site Pays Us: money the site owes us for loads we took is never an overpayment of that site.
+        if (isCredRaw && isSitePaysAmount(rp.cost)) st.site_paid -= mat;
         st.quarry_haul += haul;
         if (rp.site_owner && soNorm && soNorm !== 'excluded' && soNorm !== 'none') {
           const prev = supScopeAgg.get(soNorm) || { credit: 0, qty: 0 };
@@ -126786,8 +127758,9 @@
     let trdUnlinkedBlCount = 0, trdUnlinkedBlUsd = 0;
     const defaultCoLbl = COMPANY_BU_MATCH[targetCo] || (indTargetSet ? activeInd : (targetCo === 'manufacturing-group' ? 'WTC / BBC' : targetCo));
     (brk && brk.rows ? brk.rows : []).forEach(r => {
-      const qOver = (isMfg && r.quarry_rem < -0.005) ? round2(-r.quarry_rem) : 0;
-      const tOver = (isMfg && r.trans_rem < -0.005) ? round2(-r.trans_rem) : 0;
+      // Money a party owes us for loads we took (Site Pays Us) is not an overpayment: only the rest counts.
+      const qOver = (isMfg && r.quarry_rem < -0.005) ? Math.max(0, round2(-r.quarry_rem - Number(r.quarry_owes_us || 0))) : 0;
+      const tOver = (isMfg && r.trans_rem < -0.005) ? Math.max(0, round2(-r.trans_rem - Number(r.trans_owes_us || 0))) : 0;
       const eOver = (r.exp_rem_ttc < -0.005 && r.exp_rem_usd < -0.005) ? round2(-r.exp_rem_ttc) : 0;
       const overpaidUsd = round2(qOver + tOver + eOver);
       if (overpaidUsd < minUsd - 0.005) return;
@@ -126890,7 +127863,8 @@
         const totCred = round2(st.mat_credit + st.quarry_haul + st.sales_haul);
         const pd = round2(st.paid);
         const rem = round2(totCred - pd);
-        const overUsd = rem < -0.005 ? round2(-rem) : 0;
+        const siteOwesUs = Math.min(Math.max(0, -rem), Math.max(0, round2(st.site_paid)));
+        const overUsd = rem < -0.005 ? Math.max(0, round2(-rem - siteOwesUs)) : 0;
         if (overUsd < minUsd - 0.005) return;
         const siteKind = st.is_jv ? 'JV 50/50' : (st.raw_loads > 0 ? 'Source Site' : (st.sales_haul !== 0 ? '3P Customer Trans' : 'Settlement'));
         const flagType = siteKind === 'Settlement' ? 'Settlement · No Tickets' : (st.unpriced_loads > 0 ? 'Paid on $0 Loads' : 'Overpaid Site');
@@ -129869,9 +130843,33 @@
         const prAutoBundled = Boolean(isPurch && prSite && isSupplierDeliveredSite(prSiteObj || prSite));
         if ($('f_pr_incl_transport')) $('f_pr_incl_transport').checked = prAutoBundled;
         const prInclTransChecked = prAutoBundled;
+        // Who pays for the material (Purchase Price agreements): the field holds the amount, the choice holds the
+        // direction, and the agreement is saved with a minus sign when the site pays us. A minus sign typed or
+        // filled into the field (a suggestion chip, an older agreement) switches the choice and leaves the amount.
+        const payDirEl = $('f_pr_paydir');
+        if (payDirEl) {
+          if (!isPurch) {
+            if (payDirEl.value !== 'we_pay') payDirEl.value = 'we_pay';
+          } else if ($('f_unitprice') && Number($('f_unitprice').value) < 0) {
+            payDirEl.value = 'site_pays';
+            $('f_unitprice').value = String(Math.abs(Number($('f_unitprice').value)));
+          }
+        }
+        const prSitePays = Boolean(isPurch && payDirEl && payDirEl.value === 'site_pays');
+        const payDirBar = $('prPayDirBar');
+        if (payDirBar) {
+          payDirBar.querySelectorAll('[data-pr-paydir]').forEach(b => {
+            const on = b.getAttribute('data-pr-paydir') === (prSitePays ? 'site_pays' : 'we_pay');
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-pressed', on ? 'true' : 'false');
+          });
+        }
+        setHint('hint_pr_paydir', prSitePays ? 'Type the amount without a minus sign. It is saved as money the site owes us.' : '', prSitePays ? 'ok' : '');
         if (matLbl) {
           matLbl.textContent = isComm
             ? (isTruckMat ? 'Commission Rate ($) *' : `Commission Rate ($ / ${uomVal}) *`)
+            : prSitePays
+            ? (isTruckMat ? 'Site Pays Us ($) *' : `Site Pays Us ($ / ${uomVal}) *`)
             : (prInclTransChecked
                 ? (isTruckMat ? 'Delivered Price (Incl. Transport, $) *' : `Delivered Unit Price (Incl. Transport, $ / ${uomVal}) *`)
                 : (isList
@@ -129890,6 +130888,7 @@
         setFieldVisible('wrap_pr_site_region', prNeedSiteReg);
         setFieldVisible('wrap_pr_incl_transport', prAutoBundled);
         setFieldVisible('wrap_pr_uom', hasMat && !noMatCharge);
+        setFieldVisible('wrap_pr_paydir', isPurch);
         setFieldVisible('wrap_pr_matprice', hasMat);
         setFieldVisible('wrap_pr_nomatcharge', allowNoMatCharge);
         const allowNegPrRate = isPurch || isTransSite;
@@ -129981,7 +130980,8 @@
           if ($('f_transadj2') && $('f_transadj2').value !== '0.00') $('f_transadj2').value = '0.00';
         }
 
-        const up = (hasMat && !noMatCharge) ? num('f_unitprice') : 0;
+        const upTyped = (hasMat && !noMatCharge) ? num('f_unitprice') : 0;
+        const up = prSitePays ? -Math.abs(upTyped) : upTyped;
         const tp = hasTrans ? num('f_transunitprice') : 0;
 
         // Ex-Works Floor (List Price agreements) and the fuel surcharge clause (delivery agreements).
@@ -130058,9 +131058,9 @@
             setHint('hint_pr_matprice', Math.abs(up) > 1e-6 ? 'Billed per truck load (not multiplied by m³)' : '', Math.abs(up) > 1e-6 ? 'ok' : '');
           } else if (Math.abs(up) > 1e-6 && prTf > 0 && prTf !== 1) {
             if (/^m/i.test(uomVal)) {
-              setHint('hint_pr_matprice', `≈ ${fmtUSD(up / prTf, 2)} / Ton (÷ ${prTf} t/m³)`, 'ok');
+              setHint('hint_pr_matprice', `≈ ${fmtUSD((prSitePays ? -up : up) / prTf, 2)} / Ton (÷ ${prTf} t/m³)`, 'ok');
             } else if (/^tons?$/i.test(uomVal)) {
-              setHint('hint_pr_matprice', `≈ ${fmtUSD(up * prTf, 2)} / m³ (× ${prTf} t/m³)`, 'ok');
+              setHint('hint_pr_matprice', `≈ ${fmtUSD((prSitePays ? -up : up) * prTf, 2)} / m³ (× ${prTf} t/m³)`, 'ok');
             } else {
               setHint('hint_pr_matprice', '', '');
             }
@@ -130104,12 +131104,25 @@
           setText('calc_vat', `${fmtDateDMY(startDt)} to ${endDt ? fmtDateDMY(endDt) : 'Open'}`);
           setText('calc_total', `${fmtUSD(up, 2)} / ${uLbl}`);
         } else {
-          if (lMat) lMat.textContent = hasMat && hasTrans ? 'Base Rate (Material + Transport)' : (hasMat ? 'Material Price' : 'Transportation Price');
+          if (lMat) lMat.textContent = prSitePays ? 'Site Pays Us' : (hasMat && hasTrans ? 'Base Rate (Material + Transport)' : (hasMat ? 'Material Price' : 'Transportation Price'));
           if (lTr) lTr.textContent = (q1 > 0 || tSize > 0) ? 'Tier 1 Sample' : 'Unit Equivalence';
           if (lVat) lVat.textContent = 'Tier 2 Sample';
-          if (lTot) lTot.textContent = 'Headline Rate';
+          if (lTot) lTot.textContent = prSitePays ? 'Site Pays Us' : 'Headline Rate';
           const matUnitDisp = uomVal === 'Truck' ? 'Truck Load' : uomVal;
           const trUnitDisp = ratePer === 'Truck' ? 'Truck Load' : ratePer;
+          // Site Pays Us: the four figures below read as amounts the site pays (the labels say so), never with a minus.
+          if (prSitePays) {
+            const spTier1 = matIsM3 ? (q1 * up + a1) : (isTruckMat ? up : 0);
+            const spTier2 = matIsM3 ? (q2 * up + a2) : (isTruckMat ? up : 0);
+            const spRate = `${fmtUSD(-up, 2)} / ${matUnitDisp}`;
+            const spEq = (!isTruckMat && Math.abs(up) > 1e-6 && prTf > 0 && prTf !== 1)
+              ? (/^m/i.test(uomVal) ? `≈ ${fmtUSD(-up / prTf, 2)} / Ton (${prTf} t/m³)` : (/^tons?$/i.test(uomVal) ? `≈ ${fmtUSD(-up * prTf, 2)} / m³ (${prTf} t/m³)` : '—'))
+              : '—';
+            setText('calc_mat', `${spRate}${tSize > 0 ? ` · Size ${tSize} m³` : ''}`);
+            setText('calc_tr', q1 > 0 ? `${q1} m³ → ${fmtUSD(-spTier1, 2)}` : (tSize > 0 && matIsM3 ? `${tSize} m³ → ${fmtUSD(-(tSize * up), 2)}` : spEq));
+            setText('calc_vat', q2 > 0 ? `${q2} m³ → ${fmtUSD(-spTier2, 2)}` : '—');
+            setText('calc_total', spRate);
+          } else {
           const matPart = hasMat ? `${fmtUSD(up, 2)} / ${matUnitDisp}` : '';
           const trPart = hasTrans ? `${fmtUSD(tp, 2)} / ${trUnitDisp}` : '';
           const sameUnit = hasMat && hasTrans && norm(uomVal) === norm(ratePer);
@@ -130138,6 +131151,7 @@
             : (hasMat && !hasTrans
                 ? `${fmtUSD(up, 2)} / ${matUnitDisp}`
                 : (!hasMat && hasTrans ? `${fmtUSD(tp, 2)} / ${trUnitDisp}` : `${matPart}${trPart ? ' + ' + trPart : ''}`)));
+          }
         }
         // Live price floor (pickup + fuel at the latest diesel price + night trip pay) for delivery agreements.
         renderPriceRuleFloorStrip({
@@ -130472,8 +131486,17 @@
         const showNssfFields = Boolean(nssfToggle && nssfToggle.checked) || hasNssfData;
         const showRenToggle = isNonLebaneseNationality(staffNat) || hasAnyExpiry || hasRenData;
         const showRenFields = Boolean(renToggle && renToggle.checked) || hasRenData;
+        const hasDlData = Boolean(val('f_driving_licence_category') || val('f_driving_licence_no') || val('f_driving_licence_expiry'));
+        const showDlFields = doesStaffRoleNeedDrivingLicence(curRole) || showEquipField || hasDlData;
+        const hasHcData = Boolean(val('f_health_card_no') || val('f_health_card_expiry'));
+        const showHcFields = doesStaffRoleNeedHealthCard(curRole) || hasHcData;
         setFieldVisible('wrap_toggle_staff_equip', showEquipToggle);
         setFieldVisible('wrap_staff_truck', showEquipField);
+        setFieldVisible('wrap_staff_dl_cat', showDlFields);
+        setFieldVisible('wrap_staff_dl_no', showDlFields);
+        setFieldVisible('wrap_staff_dl_exp', showDlFields);
+        setFieldVisible('wrap_staff_hc_no', showHcFields);
+        setFieldVisible('wrap_staff_hc_exp', showHcFields);
         setFieldVisible('wrap_staff_id_expiry', hasIdExpData);
         setFieldVisible('wrap_staff_wp_no', hasForeignData);
         setFieldVisible('wrap_staff_wp_exp', hasForeignData);
@@ -130738,12 +131761,8 @@
           if (!satDiff && wsWorkdays.includes(Number(dIdx))) return;
           const dIn = fmtAttClockTime(val(`f_day_in_${dIdx}`)) || '';
           const dOut = fmtAttClockTime(val(`f_day_out_${dIdx}`)) || '';
-          const dGrIn = parseOptionalGraceMin(val(`f_day_grace_${dIdx}`));
-          const dGrOut = parseOptionalGraceMin(val(`f_day_early_grace_${dIdx}`));
           if (dIn && dOut) {
-            dayMap[dIdx] = makeDayTimingEntry(dIn, dOut, dGrIn, dGrOut);
-          } else if (!dIn && !dOut && (dGrIn != null || dGrOut != null)) {
-            dayMap[dIdx] = makeDayTimingEntry('', '', dGrIn, dGrOut);
+            dayMap[dIdx] = makeDayTimingEntry(dIn, dOut);
           }
         });
         const dateList = satDiff ? normalizeDateTimingsList(val('f_date_timings_json') || '[]') : [];
@@ -136571,6 +137590,20 @@
       selEl.dispatchEvent(new Event('change', { bubbles: true }));
     };
 
+    // Raw material agreement: Who Pays (We Pay the Site | The Site Pays Us).
+    body.querySelectorAll('[data-pr-paydir]').forEach(btn => {
+      btn.addEventListener('click', ev => {
+        ev.preventDefault();
+        // The choice is the sign of the price: a seat that may not change the price may not change it either.
+        const prUpEl = $('f_unitprice');
+        if (prUpEl && (prUpEl.readOnly || prUpEl.disabled)) return;
+        if (STATE.editingRecord && canModifyTextOnly() && !canModifyData()) return;
+        if ($('f_pr_paydir')) $('f_pr_paydir').value = btn.getAttribute('data-pr-paydir') === 'site_pays' ? 'site_pays' : 'we_pay';
+        FORM_UI.userInteracted = true;
+        recalcForm();
+      });
+    });
+
     body.querySelectorAll('[data-wh-dir]').forEach(btn => {
       btn.addEventListener('click', ev => {
         ev.preventDefault();
@@ -139752,7 +140785,11 @@
       const prTruck = anyLegIsM3 ? (val('f_pr_truck') || '') : '';
       const tSizeV = (prTruck && val('f_trucksize')) ? num('f_trucksize') : null;
       const roundPrRate = v => { const n = Number(v || 0); return Number.isFinite(n) ? Number(n.toFixed(4)) : 0; };
-      const up0 = prNoMatCharge ? 0 : roundPrRate(num('f_unitprice')), tp0 = roundPrRate(num('f_transunitprice'));
+      // Who Pays = The Site Pays Us: the amount is typed without a sign and saved below zero (the stored form of a
+      // rate the site pays us). A minus sign still found in the field means the same and is never doubled.
+      const prSitePaysSave = /^Purchase Price \((Site|Supplier)\)$/i.test(rt) && val('f_pr_paydir') === 'site_pays';
+      const up0 = prNoMatCharge ? 0 : roundPrRate(prSitePaysSave ? -Math.abs(num('f_unitprice')) : num('f_unitprice')), tp0 = roundPrRate(num('f_transunitprice'));
+      if (prSitePaysSave && !(Math.abs(up0) > 0)) addErr('f_unitprice', 'Enter the amount the site pays us, above zero.');
       const allowNegPrRateSave = /^(Purchase Price \(Site\)|Purchase Price \(Supplier\)|Transport Price \(Site\))$/i.test(rt);
       if (!allowNegPrRateSave && up0 < 0) addErr('f_unitprice', 'Material unit price cannot be negative.');
       if (!allowNegPrRateSave && tp0 < 0) addErr('f_transunitprice', 'Transportation unit price cannot be negative.');
@@ -140261,6 +141298,8 @@
       const idExpVal = cleanOptIso('f_id_expiry_date', 'ID Expiry Date');
       const wpExpVal = cleanOptIso('f_work_permit_expiry', 'Work Permit Expiry');
       const resExpVal = cleanOptIso('f_residency_expiry', 'Residency Expiry');
+      const dlExpVal = cleanOptIso('f_driving_licence_expiry', 'Driving Licence Expiry');
+      const hcExpVal = cleanOptIso('f_health_card_expiry', 'Health Card Expiry');
       const renSubDateRaw = cleanOptIso('f_renewal_submitted_date', 'Renewal Submitted Date');
       const renRcptVal = String(val('f_renewal_receipt_no') || '').trim();
       let renStatusVal = normalizeStaffRenewalStatus(val('f_renewal_status'));
@@ -140293,6 +141332,11 @@
         work_permit_expiry: wpExpVal,
         residency_no: val('f_residency_no') || '',
         residency_expiry: resExpVal,
+        driving_licence_category: normalizeDrivingLicenceCategory(val('f_driving_licence_category')),
+        driving_licence_no: String(val('f_driving_licence_no') || '').trim(),
+        driving_licence_expiry: dlExpVal,
+        health_card_no: String(val('f_health_card_no') || '').trim(),
+        health_card_expiry: hcExpVal,
         renewal_status: renStatusVal,
         renewal_receipt_no: renRcptVal,
         renewal_submitted_date: renSubDateVal,
@@ -140376,8 +141420,6 @@
       const outT = fmtAttClockTime(val('f_out_time') || (isSplit ? '15:00' : '16:00')) || (isSplit ? '15:00' : '16:00');
       const splitS2 = fmtAttClockTime(val('f_split_s2') || '19:00') || '19:00';
       const splitE2 = fmtAttClockTime(val('f_split_e2') || '23:00') || '23:00';
-      const graceMin = parseRequiredGraceMin(val('f_grace_min'), 10, 180);
-      const earlyGraceMin = parseRequiredGraceMin(val('f_early_grace_min'), graceMin, 180);
       const workdaysRaw = val('f_working_days') || 'Mon,Tue,Wed,Thu,Fri,Sat';
       const daysArr = parseWorkdaysArrayFromLabel(workdaysRaw, [1, 2, 3, 4, 5, 6]);
       const satDiff = val('f_sat_diff') === 'Yes';
@@ -140414,7 +141456,7 @@
           const dIn = fmtAttClockTime(val(`f_day_in_${dIdx}`));
           const dOut = fmtAttClockTime(val(`f_day_out_${dIdx}`));
           if (Boolean(dIn) !== Boolean(dOut)) {
-            addErr(dIn ? `f_day_out_${dIdx}` : `f_day_in_${dIdx}`, 'Enter both Start and End time, or leave both blank for grace-only');
+            addErr(dIn ? `f_day_out_${dIdx}` : `f_day_in_${dIdx}`, 'Enter both Start and End time, or leave both blank');
             break;
           }
         }
@@ -140434,6 +141476,8 @@
       if (sameDayShift) {
         addErr('f_date', `A shift timing window for "${shName}" in ${company} already starts on ${fmtDateDMY(date)}. Modify that row or pick a later Effective Start Date.`);
       }
+      const presGrace = (editOrigWs && editOrigWs.grace_min != null) ? editOrigWs.grace_min : (base && base.grace_min != null ? base.grace_min : 10);
+      const presEarlyGrace = (editOrigWs && editOrigWs.early_leave_grace_min != null) ? editOrigWs.early_leave_grace_min : (base && base.early_leave_grace_min != null ? base.early_leave_grace_min : presGrace);
       record = hydrateWorkShiftRowComputed({
         ...base,
         name: shName,
@@ -140450,8 +141494,8 @@
         end_time: isSplit ? splitE2 : outT,
         days: daysArr,
         working_days: workdaysRaw,
-        grace_min: graceMin,
-        early_leave_grace_min: earlyGraceMin,
+        grace_min: presGrace,
+        early_leave_grace_min: presEarlyGrace,
         ot_mode: val('f_ot_mode') || 'none',
         sat_diff_enabled: Boolean(dayTimings['6']),
         sat_start_time: (dayTimings['6'] && dayTimings['6'].start_time) || '07:00',
@@ -141761,7 +142805,7 @@
           }
         });
         const priceDriverIds = [
-          'f_date', 'f_repdate', 'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_transunitprice', 'f_mat_basis', 'f_trans_basis', 'f_discount', 'f_tip',
+          'f_date', 'f_repdate', 'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_pr_paydir', 'f_transunitprice', 'f_mat_basis', 'f_trans_basis', 'f_discount', 'f_tip',
           'f_saletype', 'f_transportby', 'f_raw_bundled', 'f_pr_incl_transport', 'f_pr_nomatcharge', 'f_customer', 'f_supplier', 'f_product', 'f_site', 'f_owner', 'f_truckowner',
           'f_amount', 'f_vat', 'f_usd', 'f_lbp', 'f_fxrate', 'f_direction', 'f_days', 'f_hours', 'f_sched_hours', 'f_worked_hours',
           'f_late_hours', 'f_leave_days', 'f_share', 'f_qty1', 'f_adj1', 'f_transadj1', 'f_qty2', 'f_adj2', 'f_transadj2',
@@ -148006,6 +149050,8 @@
           } else {
             if ($('f_uom') && uomVal) { $('f_uom').value = uomVal; FORM_UI.uomManual = true; }
             if ($('f_unitprice')) {
+              // The suggested rate carries its own direction: a rate below zero switches Who Pays back on.
+              if ($('f_pr_paydir')) $('f_pr_paydir').value = 'we_pay';
               $('f_unitprice').value = rateVal;
               FORM_UI.priceManual = true;
             }
@@ -148657,6 +149703,7 @@
         } else {
           if ($('f_uom') && unitStr) { $('f_uom').value = unitStr; FORM_UI.uomManual = true; }
           if ($('f_unitprice')) {
+            if ($('f_pr_paydir')) $('f_pr_paydir').value = 'we_pay';
             $('f_unitprice').value = rateStr;
             FORM_UI.priceManual = true;
             $('f_unitprice').dispatchEvent(new Event('input', { bubbles: true }));
@@ -149676,7 +150723,13 @@
         if ($('f_lbp')) $('f_lbp').value = '';
       }
       if (prefill.cost != null && prefill.cost !== '' && $('f_new_cost')) $('f_new_cost').value = prefill.cost;
+      if (prefill.method && $('f_method')) $('f_method').value = String(prefill.method);
+      if (prefill.amount != null && prefill.amount !== '' && $('f_amount')) $('f_amount').value = String(prefill.amount);
+      if (prefill.reference && $('f_reference')) $('f_reference').value = String(prefill.reference);
       if (prefill.notes && $('f_notes')) $('f_notes').value = prefill.notes;
+      if (form === 'receipt' && (prefill.customer || prefill.cust || prefill.amount != null || prefill.method || prefill.reference)) {
+        recalcForm();
+      }
       if (prefill.docType && $('f_doc_type')) $('f_doc_type').value = prefill.docType;
       if (prefill.title && $('f_doc_title')) $('f_doc_title').value = prefill.title;
       if (prefill.parentTable && $('f_parent_table')) $('f_parent_table').value = prefill.parentTable;
@@ -150806,7 +151859,10 @@
       const effTrPrice = trUnit === 'Truck'
         ? (ruleTransIndiffPrice(row) ?? row.indiff_price ?? row.trans_unit_price)
         : (row.trans_unit_price ?? row.trans_price ?? (/^(Transport Price \(Site\)|Haulage \(Customer Site\))$/i.test(rt) ? (row.unit_price ?? row.price) : ''));
-      setModalControlVal('f_unitprice', effMatPrice != null && effMatPrice !== '' ? effMatPrice : '');
+      // A purchase rate stored below zero opens as "The Site Pays Us" with the amount unsigned.
+      const prRowSitePays = Boolean($('f_pr_paydir')) && /^Purchase Price \((Site|Supplier)\)$/i.test(rt) && isSitePaysAmount(effMatPrice);
+      setModalControlVal('f_pr_paydir', prRowSitePays ? 'site_pays' : 'we_pay');
+      setModalControlVal('f_unitprice', effMatPrice != null && effMatPrice !== '' ? (prRowSitePays ? Math.abs(Number(effMatPrice)) : effMatPrice) : '');
       setModalControlVal('f_transunitprice', effTrPrice != null && effTrPrice !== '' ? effTrPrice : '');
       setModalControlVal('f_pr_truck', row.truck || '');
       setModalControlVal('f_trucksize', row.truck_size != null ? row.truck_size : '');
@@ -151179,6 +152235,11 @@
       setModalControlVal('f_work_permit_expiry', row.work_permit_expiry ? String(row.work_permit_expiry).slice(0, 10) : '');
       setModalControlVal('f_residency_no', row.residency_no || '');
       setModalControlVal('f_residency_expiry', row.residency_expiry ? String(row.residency_expiry).slice(0, 10) : '');
+      setDrivingLicenceCategorySelectValue($('f_driving_licence_category'), row.driving_licence_category);
+      setModalControlVal('f_driving_licence_no', row.driving_licence_no || '');
+      setModalControlVal('f_driving_licence_expiry', row.driving_licence_expiry ? String(row.driving_licence_expiry).slice(0, 10) : '');
+      setModalControlVal('f_health_card_no', row.health_card_no || '');
+      setModalControlVal('f_health_card_expiry', row.health_card_expiry ? String(row.health_card_expiry).slice(0, 10) : '');
       const hydRenSt = normalizeStaffRenewalStatus(row.renewal_status);
       setModalControlVal('f_renewal_status', hydRenSt);
       setModalControlVal('f_renewal_receipt_no', row.renewal_receipt_no || '');
@@ -151232,8 +152293,6 @@
       setModalControlVal('f_out_time', isSplit ? (row.split_end_1 || '15:00') : (row.end_time || '16:00'));
       setModalControlVal('f_split_s2', row.split_start_2 || '19:00');
       setModalControlVal('f_split_e2', row.split_end_2 || '23:00');
-      setModalControlVal('f_grace_min', row.grace_min != null ? row.grace_min : 10);
-      setModalControlVal('f_early_grace_min', row.early_leave_grace_min != null ? row.early_leave_grace_min : (row.grace_min != null ? row.grace_min : 10));
       // Load the row's own workdays (it used to open on the Mon-Sat default and re-save any other set as Mon-Sat).
       // A set that is none of the three choices gets its own option, so an untouched save keeps it.
       const rowDaysArr = parseWorkdaysArrayFromLabel(row.days || row.working_days, [1, 2, 3, 4, 5, 6])
@@ -151259,8 +152318,6 @@
         const dSpec = dtMap[dIdx];
         if ($(`f_day_in_${dIdx}`)) $(`f_day_in_${dIdx}`).value = $(`f_day_in_${dIdx}`).dataset.wsLoaded = (dSpec && dSpec.start_time) ? dSpec.start_time : '';
         if ($(`f_day_out_${dIdx}`)) $(`f_day_out_${dIdx}`).value = $(`f_day_out_${dIdx}`).dataset.wsLoaded = (dSpec && dSpec.end_time) ? dSpec.end_time : '';
-        if ($(`f_day_grace_${dIdx}`)) $(`f_day_grace_${dIdx}`).value = $(`f_day_grace_${dIdx}`).dataset.wsLoaded = (dSpec && dSpec.grace_min != null) ? String(dSpec.grace_min) : '';
-        if ($(`f_day_early_grace_${dIdx}`)) $(`f_day_early_grace_${dIdx}`).value = $(`f_day_early_grace_${dIdx}`).dataset.wsLoaded = (dSpec && dSpec.early_leave_grace_min != null) ? String(dSpec.early_leave_grace_min) : '';
       });
       if ($('f_day_timings_json')) $('f_day_timings_json').value = JSON.stringify(dtMap);
       if ($('f_date_timings_json')) $('f_date_timings_json').value = JSON.stringify(dtDates);
@@ -153738,6 +154795,7 @@
     }
     if (key === 'site_category') return formatSiteCategoryLabel(v);
     if (key === 'id_doc_kind') return formatIdDocKindBadgeLabel(v);
+    if (key === 'driving_licence_category') return formatDrivingLicenceCategoryLabel(v);
     if (key === 'effective_to') return /^\d{4}-\d{2}-\d{2}/.test(String(v)) ? fmtDateDMY(v) : String(v);
     if (/date|last_sale|last_purchase/i.test(key)) return fmtDateDMY(v);
     const s = String(v);
@@ -154526,13 +155584,15 @@
       const siHaul = getInspectorScopedSupplierInfo(row.truck_owner, cockMdlOverride) || {};
       const tot = Number(row.total != null ? row.total : (Number(row.cost || 0) + Number(row.trans_cost || 0)));
       const isBundledR = isBundledRawTicket(row);
+      // Site Pays Us: the material leg is money the site pays us, shown as an amount under that name.
+      const spTkt = isSitePaysRawTicket(row);
       return {
-        bu, title, pill: fmtUSD(tot, 2),
+        bu, title, pill: (spTkt && tot < -0.005) ? sitePaysMoneyText(tot, 'net') : fmtUSD(tot, 2),
         cards: [
-          { lbl: isBundledR ? 'DELIVERY INCLUDED RATE' : 'LEG 1 · RAW MATERIAL', tag: isBundledR ? 'DELIVERED' : 'SITE OWNER', tone: 'good', val: fmtUSD(row.cost, 2), sub1: `Payee: ${row.site_owner || '—'} · Rate: ${fmtUSD(row.unit_cost, 2)}/${row.uom || 'm³'}`, sub2: `Site: ${row.site || '—'}${seatLens().books ? ` · Open AP: ${fmtUSD(siSite.ap_balance || 0, 0)}` : ''}`, pct: tot > 0 ? Math.round((Number(row.cost || 0) / tot) * 100) : 60 },
+          { lbl: spTkt ? 'LEG 1 · SITE PAYS US' : (isBundledR ? 'DELIVERY INCLUDED RATE' : 'LEG 1 · RAW MATERIAL'), tag: isBundledR ? 'DELIVERED' : 'SITE OWNER', tone: 'good', val: fmtUSD(spTkt ? -row.cost : row.cost, 2), sub1: `${spTkt ? 'Payer' : 'Payee'}: ${row.site_owner || '—'} · Rate: ${fmtUSD(spTkt ? -row.unit_cost : row.unit_cost, 2)}/${row.uom || 'm³'}`, sub2: `Site: ${row.site || '—'}${seatLens().books ? ` · ${supplierOwesUsOnly(row.site_owner, siSite.ap_balance, (() => { const b = resolveInspectorMfgSingleBu(row); return b ? (COMPANY_KEY_BY_NAME[b] || norm(b)) : ''; })()) ? sitePaysMoneyText(siSite.ap_balance, 'balance', 0) : `Open AP: ${fmtUSD(siSite.ap_balance || 0, 0)}`}` : ''}`, pct: (tot > 0 && !spTkt) ? Math.round((Number(row.cost || 0) / tot) * 100) : 60 },
           { lbl: 'LEG 2 · TRANSPORT', tag: isBundledR ? 'INCLUDED' : (/company/i.test(row.transport_by || '') ? 'OWN FLEET' : 'HAULER AP'), tone: 'info', val: isBundledR ? 'Included ($0.00)' : fmtUSD(row.trans_cost, 2), sub1: isBundledR ? 'Supplier provides transport' : `Hauler: ${row.truck_owner || row.transport_by || '—'}`, sub2: isBundledR ? 'No separate transport charge' : `Truck: ${row.truck || '—'}${seatLens().books ? ` · Hauler AP: ${fmtUSD(siHaul.ap_balance || 0, 0)}` : ''}`, pct: isBundledR ? 100 : (tot > 0 ? Math.round((Number(row.trans_cost || 0) / tot) * 100) : 40) },
           { lbl: 'INTAKE VOLUME & TONNAGE', tag: row.uom || 'M³', tone: 'good', val: `${fmtNum(row.qty, 2)} ${row.uom || 'm³'}`, sub1: `Estimated Weight: ${fmtNum(ticketTons(row), 1)} tons`, sub2: `Grade: ${row.product || 'Raw Aggregate'}`, pct: 80 },
-          { lbl: isBundledR ? 'DELIVERED LANDED COST' : 'COMBINED LANDED COST', tag: isBundledR ? 'DELIVERED' : '2-LEG SPLIT', tone: 'info', val: fmtUSD(tot, 2), sub1: `Landed Unit Cost: ${row.qty > 0 ? fmtUSD(tot / row.qty, 2) : '—'}/${row.uom || 'm³'}`, sub2: `Tx Date: ${row.date || '—'} · Rep Date: ${row.rep_date || row.date || '—'}`, pct: 90 }
+          { lbl: (spTkt && tot < -0.005) ? 'NET RECEIVED' : (isBundledR ? 'DELIVERED LANDED COST' : 'COMBINED LANDED COST'), tag: isBundledR ? 'DELIVERED' : '2-LEG SPLIT', tone: 'info', val: fmtUSD((spTkt && tot < -0.005) ? -tot : tot, 2), sub1: (spTkt && tot < -0.005) ? (row.qty > 0 ? sitePaysMoneyText(tot / row.qty, 'net', 2, row.uom || 'm³') : 'Site Pays Us') : `Landed Unit Cost: ${row.qty > 0 ? fmtUSD(tot / row.qty, 2) : '—'}/${row.uom || 'm³'}`, sub2: `Tx Date: ${row.date || '—'} · Rep Date: ${row.rep_date || row.date || '—'}`, pct: 90 }
         ]
       };
     }
@@ -154596,10 +155656,10 @@
       const liveSettledVal = spays.reduce((a, s) => a + Number(s.amount || 0), 0);
       const settledVal = inspRange ? (si.ap_settled != null ? si.ap_settled : liveSettledVal) : (si.ap_settled || si.settlements_paid || liveSettledVal);
       return {
-        bu: singleBuCockpit || 'ALL BUs', title, pill: canBooksSupInsp ? `AP ${fmtUSD(apBal, 2)}` : `${fmtNum(totRawLoads)} Loads`,
+        bu: singleBuCockpit || 'ALL BUs', title, pill: canBooksSupInsp ? (supplierOwesUsOnly(row.name || row.Supplier, apBal, supBuKey) ? sitePaysMoneyText(apBal, 'balance') : `AP ${fmtUSD(apBal, 2)}`) : `${fmtNum(totRawLoads)} Loads`,
         cards: [
           canBooksSupInsp
-            ? { lbl: 'NET 3-LEG AP BALANCE', tag: '3-LEG AP', tone: apBal > 0 ? 'warn' : 'good', val: fmtUSD(apBal, 2), sub1: supCkLens.expenses ? `Mat: ${fmtUSD(si.ap_material || 0, 0)} · Haul: ${fmtUSD(si.ap_haulage || 0, 0)}` : 'Restricted by seat permissions', sub2: supCkLens.expenses ? expRemSub : `Expenses Billed: ${fmtNum(exps.length)} vouchers`, pct: 75 }
+            ? { lbl: supplierOwesUsOnly(row.name || row.Supplier, apBal, supBuKey) ? 'OWES US' : 'NET 3-LEG AP BALANCE', tag: '3-LEG AP', tone: apBal > 0 ? 'warn' : 'good', val: supplierOwesUsOnly(row.name || row.Supplier, apBal, supBuKey) ? fmtUSD(-apBal, 2) : fmtUSD(apBal, 2), sub1: supCkLens.expenses ? `Mat: ${fmtUSD(si.ap_material || 0, 0)} · Haul: ${fmtUSD(si.ap_haulage || 0, 0)}` : 'Restricted by seat permissions', sub2: supCkLens.expenses ? expRemSub : `Expenses Billed: ${fmtNum(exps.length)} vouchers`, pct: 75 }
             : { lbl: 'NET 3-LEG AP BALANCE', tag: 'RESTRICTED', tone: 'info', val: 'Restricted', sub1: 'Requires Cash Flow & Ledger access', sub2: `Expenses Billed: ${fmtNum(exps.length)} vouchers`, pct: 0 },
           { lbl: 'MATERIAL & HAULAGE LOADS', tag: `${fmtNum(matLoads.length + haulLoads.length)} TICKETS`, tone: 'info', val: fmtNum(totRawLoads), sub1: `As Site Owner: ${fmtNum(matLoads.length)} · As Hauler: ${fmtNum(haulLoads.length)}`, sub2: `Expenses Billed: ${fmtNum(exps.length)} vouchers`, pct: 80 },
           canBooksSupInsp
@@ -154923,14 +155983,12 @@
     if (key === 'work_shifts') {
       hydrateWorkShiftRowComputed(row);
       const ended = Boolean(row.end_date && String(row.end_date).slice(0, 10) < todayISO());
-      const inspIn = parseRequiredGraceMin(row.grace_min, 10, 180);
-      const inspOut = parseRequiredGraceMin(row.early_leave_grace_min, inspIn, 180);
       return {
         bu: row.company || 'WTC',
         title: `${row.name || 'Shift'} (${row.start_time}-${row.end_time})`,
         pill: row.is_bu_default ? `BU DEFAULT · ${row.company || 'WTC'}` : (ended ? 'HISTORICAL WINDOW' : 'ACTIVE SHIFT'),
         cards: [
-          { lbl: 'REGULAR CLOCK WINDOW', tag: row.is_bu_default ? 'BU DEFAULT' : 'SHIFT TIMING', tone: 'good', val: `${row.start_time} - ${row.end_time}`, sub1: `${fmtNum(row.hours || 8, 1)}h · Workdays: ${row.workdays_label || 'Mon-Sat'}`, sub2: `IN Tol: ${inspIn}m · OUT Tol: ${inspOut}m`, pct: 95 },
+          { lbl: 'REGULAR CLOCK WINDOW', tag: row.is_bu_default ? 'BU DEFAULT' : 'SHIFT TIMING', tone: 'good', val: `${row.start_time} - ${row.end_time}`, sub1: `${fmtNum(row.hours || 8, 1)}h · Workdays: ${row.workdays_label || 'Mon-Sat'}`, sub2: `${row.overnight ? 'Overnight (+1d)' : 'Same Day'} · Grace set in Policy Group`, pct: 95 },
           { lbl: 'TIMING EXCEPTIONS', tag: row.has_day_timings ? 'CUSTOM TIMING' : 'UNIFORM', tone: row.has_day_timings ? 'info' : 'good', val: row.day_schedule_summary || 'Same Every Workday', sub1: row.has_day_timings ? 'Weekday / Date Overrides Active' : 'Same timing on all workdays', sub2: `Entity: ${row.company || 'WTC'}`, pct: 90 },
           { lbl: 'ASSOCIATED STAFF & BACKFILL', tag: `${fmtNum(row.associated_staff_count || 0)} STAFF`, tone: 'info', val: `${fmtNum(row.associated_staff_count || 0)} Staff`, sub1: row.is_bu_default ? `Default for all ${row.company || 'WTC'} staff` : 'Assigned to this shift', sub2: 'Changes backfill from Effective Date', pct: 88 },
           { lbl: 'EFFECTIVE WINDOW', tag: ended ? 'HISTORICAL' : 'OPEN', tone: ended ? 'warn' : 'good', val: fmtDateDMY(row.start_date), sub1: `Start: ${fmtDateDMY(row.start_date)}`, sub2: `End: ${row.end_date ? fmtDateDMY(row.end_date) : 'Open (Active)'}`, pct: ended ? 60 : 100 }
@@ -155011,7 +156069,9 @@
       const qvLensS = seatLens();
       const canBooksQv = qvLensS.books;
       const qvKvsS = [
-        ['Net 3-Leg AP', canBooksQv ? fmtUSD(si.ap_balance || 0, 2) : 'Restricted'],
+        (canBooksQv && supplierOwesUsOnly(supName, si.ap_balance, (() => { const b = resolveInspectorMfgSingleBu(row); return b ? (COMPANY_KEY_BY_NAME[b] || norm(b)) : ''; })()))
+          ? ['Owes Us', fmtUSD(-Number(si.ap_balance || 0), 2)]
+          : ['Net 3-Leg AP', canBooksQv ? fmtUSD(si.ap_balance || 0, 2) : 'Restricted'],
         ['Material / Haul AP', (canBooksQv && qvLensS.expenses) ? `${fmtUSD(si.ap_material || 0, 0)} / ${fmtUSD(si.ap_haulage || 0, 0)}` : 'Restricted'],
         ['Registered Trucks', fmtNum(si.trucks_count || (si.trucks || []).length || 0)]
       ];
@@ -156449,6 +157509,11 @@
         { key: 'phone', label: 'Phone', type: 'tel', sec: 1, placeholder: '+961 ...' },
         { key: 'nationality_ar', label: 'Nationality (Arabic)', type: 'text', sec: 1, hiddenInput: true },
         { key: 'default_equipment', label: 'Assigned Equipment', type: 'combo', dl: 'dl_insp_equip', sec: 2, condGroup: 'equip' },
+        { key: 'driving_licence_category', label: 'Driving Licence Category', type: 'select', options: staffDrivingLicenceCategoryOptions(), sec: 2, condGroup: 'licence', getVal: r => normalizeDrivingLicenceCategory(r.driving_licence_category) },
+        { key: 'driving_licence_no', label: 'Driving Licence #', type: 'text', sec: 2, condGroup: 'licence' },
+        { key: 'driving_licence_expiry', label: 'Driving Licence Expiry', type: 'date', sec: 2, condGroup: 'licence' },
+        { key: 'health_card_no', label: 'Health Card #', type: 'text', sec: 2, condGroup: 'health_card' },
+        { key: 'health_card_expiry', label: 'Health Card Expiry', type: 'date', sec: 2, condGroup: 'health_card' },
         { key: 'work_permit_no', label: 'Work Permit #', type: 'text', sec: 2, condGroup: 'permits' },
         { key: 'work_permit_expiry', label: 'Work Permit Expiry', type: 'date', sec: 2, condGroup: 'permits' },
         { key: 'residency_no', label: 'Residency #', type: 'text', sec: 2, condGroup: 'permits' },
@@ -156485,8 +157550,6 @@
         { key: 'is_bu_default', label: 'BU Default Shift', type: 'bool', sec: 1 },
         { key: 'start_time', label: 'Regular Start Time (IN) *', type: 'text', sec: 2, placeholder: '08:00' },
         { key: 'end_time', label: 'Regular End Time (OUT) *', type: 'text', sec: 2, placeholder: '16:00' },
-        { key: 'grace_min', label: 'Clock-IN Tolerance (min)', type: 'number', step: '1', sec: 2 },
-        { key: 'early_leave_grace_min', label: 'Clock-OUT Tolerance (min)', type: 'number', step: '1', sec: 2 },
         { key: 'start_date', label: 'Effective Start Date *', type: 'date', sec: 2 },
         { key: 'end_date', label: 'Effective End Date (Blank = Open)', type: 'date', sec: 2 },
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
@@ -157037,6 +158100,18 @@
         hidden.add('renewal_status');
         hidden.add('renewal_receipt_no');
         hidden.add('renewal_submitted_date');
+      }
+      // Same rule as the Modify drawer: by role, an assigned vehicle, or a stored value; never for office roles.
+      const hasStoredDl = Boolean(String(row.driving_licence_category || '').trim() || String(row.driving_licence_no || '').trim() || String(row.driving_licence_expiry || '').trim());
+      if (!doesStaffRoleNeedDrivingLicence(row.role || '') && !doesStaffRoleOperateEquipment(row.role || '') && !String(row.default_equipment || '').trim() && !hasStoredDl) {
+        hidden.add('driving_licence_category');
+        hidden.add('driving_licence_no');
+        hidden.add('driving_licence_expiry');
+      }
+      const hasStoredHc = Boolean(String(row.health_card_no || '').trim() || String(row.health_card_expiry || '').trim());
+      if (!doesStaffRoleNeedHealthCard(row.role || '') && !hasStoredHc) {
+        hidden.add('health_card_no');
+        hidden.add('health_card_expiry');
       }
     }
     if (key === 'staff_roles') {
@@ -160564,7 +161639,9 @@
         }
         const inspCompTarget = inspLinkedSm || row;
         const inspCompEv = evaluateStaffComplianceRow(inspCompTarget, SEED);
-        if (!inspCompEv || (!inspCompEv.isActionable && inspCompEv.tier !== 'renewal_submitted')) return '';
+        // The renewal receipt bar is for ID / work permit / residency renewals: a person whose only due document is a
+        // driving licence or health card gets no bar (a receipt would not clear that flag).
+        if (!inspCompEv || inspCompEv.inactive || (!inspCompEv.statutoryActionable && normalizeStaffRenewalStatus(inspCompEv.renewalStatus) !== 'submitted')) return '';
         const effRenStatus = normalizeStaffRenewalStatus(row.renewal_status || (inspLinkedSm && inspLinkedSm.renewal_status) || '');
         const isRenSub = effRenStatus === 'submitted';
         const effRenRcpt = String(row.renewal_receipt_no || (inspLinkedSm && inspLinkedSm.renewal_receipt_no) || '').trim();
@@ -161510,7 +162587,10 @@
         if (tucLbl) tucLbl.textContent = rc.transIsFlat ? 'Transport Cost ($ / Load)' : 'Transport Unit Cost ($)';
         html = isModSuppDeliv
           ? `<span>Delivered${rc.matIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.cost, 2)}</b></span><span>Transport Leg: <b>Included ($0.00 separate)</b></span><span>Total Payable: <b>${fmtUSD(rc.total, 2)}</b></span>`
-          : `<span>Material Leg${rc.matIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.cost, 2)}</b></span><span>Transport Leg${rc.transIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.transCost, 2)}</b></span><span>Total Payable: <b>${fmtUSD(rc.total, 2)}</b></span>`;
+          : (isSitePaysAmount(rc.cost)
+              // Site Pays Us: the material leg is money the site pays us; the total is the net cost of the load.
+              ? `<span><span>Received from Site</span>${rc.matIsFlat ? ' <span>(Flat / Load)</span>' : ''}: <b>${fmtUSD(-rc.cost, 2)}</b></span><span>Transport Leg${rc.transIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.transCost, 2)}</b></span><span><span>${rc.total < -0.005 ? 'Net Received' : 'Total Payable'}</span>: <b>${fmtUSD(Math.abs(rc.total), 2)}</b></span>`
+              : `<span>Material Leg${rc.matIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.cost, 2)}</b></span><span>Transport Leg${rc.transIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.transCost, 2)}</b></span><span>Total Payable: <b>${fmtUSD(rc.total, 2)}</b></span>`);
       } else if (key === 'vat_invoices') {
         const net = getModNum('net_amount');
         const effViDate = getModVal('date') || row.date || todayISO();
@@ -161812,6 +162892,8 @@
       else if (/^(work_permit_no|work_permit_expiry|residency_no|residency_expiry)$/.test(focusKey || '')) inspStaffFocusExpanded.add('permits');
       else if (/^(nssf_no|full_name_ar|father_name_ar|mother_name|mother_name_ar)$/.test(focusKey || '')) inspStaffFocusExpanded.add('nssf');
       else if (/^(renewal_status|renewal_receipt_no|renewal_submitted_date)$/.test(focusKey || '')) inspStaffFocusExpanded.add('renewal');
+      else if (/^driving_licence_(category|no|expiry)$/.test(focusKey || '')) inspStaffFocusExpanded.add('licence');
+      else if (/^health_card_(no|expiry)$/.test(focusKey || '')) inspStaffFocusExpanded.add('health_card');
 
       const inspCoNm = String(row.company || COMPANY_BU_MATCH[STATE.company] || defaultEntryCompany() || '').trim();
       const inspCoKey = (typeof COMPANY_KEY_BY_NAME !== 'undefined' && COMPANY_KEY_BY_NAME[inspCoNm]) || STATE.company;
@@ -161848,8 +162930,13 @@
       if (nssfChk && !nssfChk.dataset.userToggled) nssfChk.checked = hasNssfData || inspStaffFocusExpanded.has('nssf');
       if (renChk && !renChk.dataset.userToggled) renChk.checked = hasRenData || inspStaffFocusExpanded.has('renewal');
 
+      const showEquipGroup = roleUsesEquip || Boolean(equipVal) || Boolean(eqChk && eqChk.checked) || inspStaffFocusExpanded.has('equip');
+      const hasDlData = Boolean(valOf('insp_edit_driving_licence_category') || valOf('insp_edit_driving_licence_no') || valOf('insp_edit_driving_licence_expiry'));
+      const hasHcData = Boolean(valOf('insp_edit_health_card_no') || valOf('insp_edit_health_card_expiry'));
       const groups = {
-        equip: roleUsesEquip || Boolean(equipVal) || Boolean(eqChk && eqChk.checked) || inspStaffFocusExpanded.has('equip'),
+        equip: showEquipGroup,
+        licence: doesStaffRoleNeedDrivingLicence(roleVal) || showEquipGroup || hasDlData || inspStaffFocusExpanded.has('licence'),
+        health_card: doesStaffRoleNeedHealthCard(roleVal) || hasHcData || inspStaffFocusExpanded.has('health_card'),
         id_expiry: doesStaffIdDocExpire(docKindVal, natVal) || Boolean(idExpVal) || inspStaffFocusExpanded.has('id_expiry'),
         permits: isNonLebaneseNationality(natVal) || Boolean(wpNoVal || wpExpVal || resNoVal || resExpVal) || inspStaffFocusExpanded.has('permits'),
         nssf: Boolean(nssfChk && nssfChk.checked) || hasNssfData || inspStaffFocusExpanded.has('nssf'),
@@ -162207,7 +163294,7 @@
             return;
           }
           if (isUserEdited && (key === 'staff_members' || key === 'employments' || key === 'freelance_entries')
-            && (fk === 'id_expiry_date' || fk === 'work_permit_expiry' || fk === 'residency_expiry' || fk === 'dob' || fk === 'renewal_submitted_date')) {
+            && (fk === 'id_expiry_date' || fk === 'work_permit_expiry' || fk === 'residency_expiry' || fk === 'driving_licence_expiry' || fk === 'health_card_expiry' || fk === 'dob' || fk === 'renewal_submitted_date')) {
             const dtStr = String(nextVal ?? '').trim();
             if (dtStr && !isValidStrictIsoCalendarDate(dtStr)) {
               validationError = `${String(fDef.label || fk).replace(/\s*\*\s*$/, '')} must be a valid calendar YYYY-MM-DD date.`;
@@ -185030,7 +186117,20 @@
     { id: 'night_7_3', name: 'Night Shift', short: 'Night', start_time: '19:00', end_time: '03:00', hours: 8.0, overnight: true, days: [1, 2, 3, 4, 5, 6], grace_min: 10, tone: 'indigo', isBuiltin: true }
   ];
 
-  const AVAILABLE_STAFF_PERKS = [];
+  const AVAILABLE_STAFF_PERKS = [
+    { id: 'Site Transport', label: 'Site Transport', icon: 'truck' },
+    { id: 'Paid Leave', label: 'Paid Leave', icon: 'check_circle' },
+    { id: 'Meal Allowance', label: 'Meal Allowance', icon: 'dollar' },
+    { id: 'Driver Trip OT', label: 'Driver Trip OT', icon: 'truck' },
+    { id: 'Fuel & Phone Perk', label: 'Fuel & Phone Perk', icon: 'fuel' },
+    { id: 'Attendance Bonus', label: 'Attendance Bonus', icon: 'check_circle' },
+    { id: 'Service Charge Share', label: 'Service Charge Share', icon: 'dollar' },
+    { id: 'Staff Meal', label: 'Staff Meal', icon: 'check_circle' },
+    { id: 'Late Shuttle', label: 'Late Shuttle', icon: 'truck' },
+    { id: 'Sales Commission Eligible', label: 'Sales Commission Eligible', icon: 'dollar' },
+    { id: 'On-Call Housing Perk', label: 'On-Call Housing Perk', icon: 'check_circle' },
+    { id: 'Utility Allowance', label: 'Utility Allowance', icon: 'dollar' }
+  ];
 
   const LEGACY_POLICY_GROUP_ALIASES = {
     standard: 'pkg_15_open_15d',
@@ -185372,6 +186472,139 @@
     }
     return best;
   }
+  function normalizeShiftTimelineWindow(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const s = String(raw.start_date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+    const eRaw = String(raw.end_date || '').slice(0, 10);
+    const e = /^\d{4}-\d{2}-\d{2}$/.test(eRaw) ? eRaw : '';
+    if (e && e < s) return null;
+    const rawSid = String(raw.shift_id || raw.shift_code || '').trim();
+    if (!rawSid) return null;
+    const sid = rawSid === 'custom' ? 'custom' : (normalizeShiftCodeAlias(rawSid) || rawSid);
+    const out = {
+      id: String(raw.id || uid('stl')),
+      start_date: s,
+      end_date: e,
+      shift_id: sid,
+      updated_at: String(raw.updated_at || '')
+    };
+    if (raw.custom_name) out.custom_name = String(raw.custom_name);
+    if (raw.custom_start) out.custom_start = fmtAttClockTime(raw.custom_start) || '08:00';
+    if (raw.custom_end) out.custom_end = fmtAttClockTime(raw.custom_end) || '16:00';
+    if (Array.isArray(raw.custom_days) && raw.custom_days.length) {
+      out.custom_days = Array.from(new Set(raw.custom_days.map(Number).filter(n => Number.isInteger(n) && n >= 0 && n <= 6))).sort((a, b) => a - b);
+    }
+    if (raw.day_timings && typeof raw.day_timings === 'object') out.day_timings = Object.assign({}, raw.day_timings);
+    if (Array.isArray(raw.date_timings)) out.date_timings = normalizeDateTimingsList(raw.date_timings);
+    if (raw.grace_min != null && Number.isFinite(Number(raw.grace_min))) out.grace_min = Number(raw.grace_min);
+    if (raw.early_leave_grace_min != null && Number.isFinite(Number(raw.early_leave_grace_min))) out.early_leave_grace_min = Number(raw.early_leave_grace_min);
+    return out;
+  }
+  function normalizeShiftTimelineList(list) {
+    if (!Array.isArray(list)) return [];
+    const seenIds = new Set();
+    const out = [];
+    list.forEach(item => {
+      const n = normalizeShiftTimelineWindow(item);
+      if (!n) return;
+      if (seenIds.has(n.id)) n.id = uid('stl');
+      seenIds.add(n.id);
+      out.push(n);
+    });
+    out.sort((a, b) => a.start_date.localeCompare(b.start_date) || String(a.end_date || '9999').localeCompare(String(b.end_date || '9999')));
+    return out;
+  }
+  function matchShiftTimelineAtDate(list, isoDate) {
+    const dStr = String(isoDate || todayISO()).slice(0, 10);
+    const normList = normalizeShiftTimelineList(list);
+    let best = null;
+    for (let i = 0; i < normList.length; i++) {
+      const w = normList[i];
+      if (w.start_date <= dStr && (!w.end_date || dStr <= w.end_date)) {
+        best = w;
+      }
+    }
+    return best;
+  }
+  function recordPreDeleteShiftInTimeline(existingList, deletedCode, today, yesterday, nowIso, fallbackId = '', ruleMeta = null) {
+    const normList = normalizeShiftTimelineList(existingList);
+    const kept = [];
+    let maxEndBeforeToday = '';
+    const customGracePatch = (deletedCode === 'custom' && ruleMeta && typeof ruleMeta === 'object')
+      ? Object.assign(
+          {},
+          ruleMeta.grace_min != null && Number.isFinite(Number(ruleMeta.grace_min)) ? { grace_min: Number(ruleMeta.grace_min) } : {},
+          ruleMeta.early_leave_grace_min != null && Number.isFinite(Number(ruleMeta.early_leave_grace_min)) ? { early_leave_grace_min: Number(ruleMeta.early_leave_grace_min) } : {}
+        )
+      : {};
+    normList.forEach(w => {
+      if (w.end_date && w.end_date < today) {
+        kept.push(w);
+        if (!maxEndBeforeToday || w.end_date > maxEndBeforeToday) maxEndBeforeToday = w.end_date;
+        return;
+      }
+      if (w.start_date <= yesterday) {
+        kept.push(Object.assign({}, w, { end_date: yesterday, updated_at: nowIso || w.updated_at }));
+        maxEndBeforeToday = yesterday;
+        return;
+      }
+      if (normalizeShiftCodeAlias(w.shift_id) !== deletedCode) {
+        kept.push(w);
+      } else if (fallbackId) {
+        kept.push(Object.assign({}, w, { shift_id: fallbackId, updated_at: nowIso || w.updated_at }));
+      }
+    });
+    if (!kept.length || !maxEndBeforeToday) {
+      kept.push(Object.assign({ id: 'stl_base', start_date: '2000-01-01', end_date: yesterday, shift_id: deletedCode, updated_at: nowIso || '' }, customGracePatch));
+    } else if (maxEndBeforeToday < yesterday) {
+      const gapStart = shiftIsoDateByDays(maxEndBeforeToday, 1);
+      if (gapStart && gapStart <= yesterday) {
+        kept.push(Object.assign({ id: uid('stl'), start_date: gapStart, end_date: yesterday, shift_id: deletedCode, updated_at: nowIso || '' }, customGracePatch));
+      }
+    }
+    return normalizeShiftTimelineList(kept);
+  }
+  function splitShiftOverridesOnDelete(overrides, rawId, normCode, fbId, fbStart, fbEnd, today, yesterday, existedBeforeToday) {
+    if (!Array.isArray(overrides) || !overrides.length) return { list: Array.isArray(overrides) ? overrides : [], changed: false };
+    let changed = false;
+    const next = [];
+    overrides.forEach(o => {
+      if (!o || !o.start_date) return;
+      const oRaw = String(o.shift_id || '');
+      const oNorm = normalizeShiftCodeAlias(oRaw);
+      const matches = (oRaw === rawId || (normCode && oNorm === normCode));
+      if (!matches) {
+        next.push(o);
+        return;
+      }
+      const oStart = String(o.start_date).slice(0, 10);
+      const oEnd = String(o.end_date || o.start_date).slice(0, 10);
+      if (existedBeforeToday && oEnd < today) {
+        next.push(o);
+        return;
+      }
+      changed = true;
+      if (existedBeforeToday && oStart < today && oEnd >= today) {
+        next.push(Object.assign({}, o, { end_date: yesterday }));
+        next.push(Object.assign({}, o, {
+          id: `${String(o.id || uid('sov'))}_post`,
+          shift_id: fbId,
+          custom_start: fbStart || o.custom_start || '08:00',
+          custom_end: fbEnd || o.custom_end || '16:00',
+          start_date: today,
+          end_date: oEnd
+        }));
+        return;
+      }
+      next.push(Object.assign({}, o, {
+        shift_id: fbId,
+        custom_start: fbStart || o.custom_start || '08:00',
+        custom_end: fbEnd || o.custom_end || '16:00'
+      }));
+    });
+    return { list: next.slice(0, 40), changed };
+  }
 
   const DEFAULT_POLICY_GROUPS = [
     {
@@ -185396,7 +186629,7 @@
       grace_min: 10,
       early_leave_grace_min: 10,
       no_clock_out_rule: 'half_day',
-      perks: [],
+      perks: ['Site Transport', 'Paid Leave', 'Meal Allowance'],
       company: 'All Companies',
       tone: 'emerald',
       isBuiltin: true
@@ -185423,7 +186656,7 @@
       grace_min: 10,
       early_leave_grace_min: 10,
       no_clock_out_rule: 'half_day',
-      perks: [],
+      perks: ['Site Transport', 'Paid Leave'],
       company: 'All Companies',
       tone: 'amber',
       isBuiltin: true
@@ -185450,7 +186683,7 @@
       grace_min: 10,
       early_leave_grace_min: 10,
       no_clock_out_rule: 'half_day',
-      perks: [],
+      perks: ['Site Transport', 'Paid Leave'],
       company: 'All Companies',
       tone: 'sapphire',
       isBuiltin: true
@@ -185477,7 +186710,7 @@
       grace_min: 15,
       early_leave_grace_min: 15,
       no_clock_out_rule: 'auto_shift_end',
-      perks: [],
+      perks: ['Fuel & Phone Perk', 'Paid Leave', 'Attendance Bonus'],
       company: 'All Companies',
       tone: 'indigo',
       isBuiltin: true
@@ -185504,7 +186737,7 @@
       grace_min: 10,
       early_leave_grace_min: 10,
       no_clock_out_rule: 'half_day',
-      perks: [],
+      perks: ['Driver Trip OT', 'Site Transport'],
       company: 'All Companies',
       tone: 'rose',
       isBuiltin: true
@@ -185679,17 +186912,15 @@
       const hasShiftOvDates = Array.isArray(raw.shift_overrides) && raw.shift_overrides.length > 0;
       const hasCustomDayTimings = Boolean(raw.use_custom_day_timings && raw.day_timings && typeof raw.day_timings === 'object' && !Array.isArray(raw.day_timings) && Object.keys(raw.day_timings).length > 0);
       const hasCustomTimings = Boolean((Array.isArray(raw.date_timings) && raw.date_timings.length) || hasCustomDayTimings);
-      const targetShiftObj = (rawShiftNorm && rawShiftNorm !== 'custom' ? shiftById.get(rawShiftNorm) : null) || coShiftObj;
-      const shiftBaseGrace = (targetShiftObj && targetShiftObj.grace_min != null) ? Number(targetShiftObj.grace_min) : 10;
-      const shiftBaseEarlyGrace = (targetShiftObj && targetShiftObj.early_leave_grace_min != null) ? Number(targetShiftObj.early_leave_grace_min) : shiftBaseGrace;
-      const stGrace = raw.grace_min != null ? Number(raw.grace_min) : shiftBaseGrace;
+      const polBaseGrace = (coPolObj && coPolObj.grace_min != null) ? Number(coPolObj.grace_min) : 10;
+      const polBaseEarlyGrace = (coPolObj && coPolObj.early_leave_grace_min != null) ? Number(coPolObj.early_leave_grace_min) : polBaseGrace;
+      const stGrace = raw.grace_min != null ? Number(raw.grace_min) : polBaseGrace;
       const stEarlyGrace = raw.early_leave_grace_min != null ? Number(raw.early_leave_grace_min) : stGrace;
       const hasCustomGraceDiff = Boolean(
-        rawShiftNorm !== 'custom'
-        && hasRawStaffCustomGrace(raw)
-        && (stGrace !== shiftBaseGrace || stEarlyGrace !== shiftBaseEarlyGrace)
+        hasRawStaffCustomGrace(raw)
+        && (stGrace !== polBaseGrace || stEarlyGrace !== polBaseEarlyGrace)
       );
-      const shiftDiff = hasShiftIdDiff || hasShiftOvDates || hasCustomTimings || hasCustomGraceDiff;
+      const shiftDiff = hasShiftIdDiff || hasShiftOvDates || hasCustomTimings;
 
       const notInheritingFlag = raw.follows_company_default === false;
       const isFollowingDefaultFlag = raw.follows_company_default === true;
@@ -185700,7 +186931,7 @@
         || (!('custom_policy_override' in raw) && !isFollowingDefaultFlag && _rawStaffRuleHasIndividualPolicyFields(raw))
       );
       const hasPolTimeline = Array.isArray(raw.policy_timeline) && raw.policy_timeline.length > 0;
-      const policyDiff = Boolean(hasGrpDiff || hasCustomPolFields || hasPolTimeline || notInheritingFlag);
+      const policyDiff = Boolean(hasGrpDiff || hasCustomPolFields || hasPolTimeline || hasCustomGraceDiff || notInheritingFlag);
 
       const stSnapMode = normalizeOtSnapMode(raw.ot_snap_mode != null ? raw.ot_snap_mode : coSnapMode);
       const stBlockMin = normalizeOtBlockMin(raw.ot_block_min != null ? raw.ot_block_min : coBlockMin);
@@ -185733,14 +186964,13 @@
           details.push((stObj && (stObj.short || stObj.name)) || rawShiftRaw);
         } else if (hasShiftOvDates) {
           details.push(`${raw.shift_overrides.length} date ov`);
-        } else if (hasCustomGraceDiff) {
-          details.push(formatShiftGracePill(stGrace, stEarlyGrace));
         } else {
           details.push('Custom timing');
         }
       }
       if (policyDiff) {
         reasons.push('policy');
+        if (hasCustomGraceDiff) details.push(formatShiftGracePill(stGrace, stEarlyGrace));
         if (hasGrpDiff) {
           const pgObj = polById.get(rawPolNorm);
           details.push((pgObj && pgObj.name) || raw.policy_group_id);
@@ -186516,10 +187746,12 @@
           const wSnapLbl = w.ot_snap_mode && w.ot_snap_mode !== 'exact'
             ? ` · ${formatOtSnapShort(w.ot_snap_mode, w.ot_block_min, w.ot_snap_at_min, true)}`
             : '';
-          const wEnd = w.end_date ? fmtDateDMY(w.end_date) : 'Present';
+          const wEndHtml = w.end_date
+            ? `<span data-no-i18n="1">${esc(fmtDateDMY(w.end_date))}</span>`
+            : `<span>Present</span>`;
           const wThresh = w.ot_threshold_min != null ? `OT ≥${w.ot_threshold_min}m` : '';
           return `<span class="att-co-win-chip">
-            <span>${esc(fmtDateDMY(w.start_date))}-${esc(wEnd)}: <b>${esc(wGrpLbl)}</b> · $/min${wThresh ? ` · ${wThresh}` : ''}${wSnapLbl ? esc(wSnapLbl) : ''}</span>
+            <span><span data-no-i18n="1">${esc(fmtDateDMY(w.start_date))}-</span>${wEndHtml}<span data-no-i18n="1">: </span><b>${esc(wGrpLbl)}</b><span data-no-i18n="1"> · $/min${wThresh ? ` · ${wThresh}` : ''}${wSnapLbl ? esc(wSnapLbl) : ''}</span></span>
             <button type="button" class="stm-exc-chip-rm" data-co-policy-rm-win="${esc(w.id)}" data-co-policy-co="${esc(bu)}" data-ui-tip="Remove window" aria-label="Remove window"${canWriteCo ? '' : ' disabled'}>${ic('trash')}</button>
           </span>`;
         }).join('')}
@@ -186566,7 +187798,6 @@
                 </div>
                 <div class="att-co-def-tile-meta">
                   <span class="att-meta-pill">${esc(formatWorkdaysCompact(curShiftDays))}</span>
-                  <span class="att-meta-pill">${esc(formatShiftGracePill(curShiftObj && curShiftObj.grace_min, curShiftObj && curShiftObj.early_leave_grace_min))}</span>
                   ${hasShiftExc ? `<span class="att-meta-pill is-exc">${esc(curShiftExc)}</span>` : ''}
                   ${!isLocked ? '<span class="att-card-act-spacer is-co-def" aria-hidden="true"></span>' : ''}
                 </div>
@@ -186581,7 +187812,7 @@
                 ${buPolicyOpts.map(pg => `<option value="${esc(pg.id)}" ${pg.id === selPolDefId ? 'selected' : ''}>${esc(pg.name)}</option>`).join('')}
               </select>
             </div>
-            <button type="button" class="att-co-def-tile" data-tone="${esc((curPolObj && curPolObj.tone) || 'emerald')}" data-edit-policy-group="${esc(selPolDefId)}" data-edit-co="${esc(bu)}" data-ui-tip="${canWritePolCat ? 'Edit default attendance &amp; OT policy' : 'Inspect default attendance &amp; OT policy'}"${isLocked ? ' disabled' : ''}>
+            <button type="button" class="att-co-def-tile" data-tone="${esc((curPolObj && curPolObj.tone) || 'emerald')}" data-edit-policy-group="${esc(selPolDefId)}" data-edit-co="${esc(bu)}" data-ui-tip="${canWritePolCat ? 'Edit default Policy &amp; Perks Group' : 'Inspect default Policy &amp; Perks Group'}"${isLocked ? ' disabled' : ''}>
               <div class="att-co-def-tile-top">
                 <span class="att-co-def-tile-kicker">Active Policy · Click to Edit</span>
                 <span class="att-co-def-tile-end">
@@ -186593,11 +187824,13 @@
                 <strong>${esc((curPolObj && curPolObj.name) || selPolDefId)}</strong>
               </div>
               <div class="att-co-def-tile-meta">
+                <span class="pgc-rule-chip">${esc(formatShiftGracePill(curPolObj && curPolObj.grace_min, curPolObj && curPolObj.early_leave_grace_min))}</span>
                 <span class="pgc-rule-chip">${esc(formatPolicyLateChip(curPolObj))}</span>
                 <span class="pgc-rule-chip ${curPolObj.ot_mode === 'none' ? 'is-muted' : 'is-ot'}">${esc(formatPolicyOtChip(curPolObj))}</span>
                 <span class="pgc-rule-chip">${fmtNum(curPolObj.vacation_days, 0)}d Vac</span>
                 <span class="pgc-rule-chip is-basis">${fmtNum(curPolObj.working_days || 30, 0)}d Basis</span>
                 <span class="pgc-rule-chip is-basis">1-Punch ${esc(noOutShort)}</span>
+                ${(curPolObj && Array.isArray(curPolObj.perks) && curPolObj.perks.length) ? `<span class="pgc-rule-chip is-basis">${fmtNum(curPolObj.perks.length)} perks</span>` : ''}
               </div>
             </button>
             <div class="att-co-def-math-row">
@@ -186644,14 +187877,15 @@
     const sickDays = finiteClamp(base.sick_days, 7, 0, 60, true);
     const workDaysNum = Number(base.working_days);
     const workDays = [26, 30].includes(workDaysNum) ? workDaysNum : 30;
-    const graceM = finiteClamp(base.grace_min, 10, 0, 180, true);
-    const earlyGraceM = finiteClamp(base.early_leave_grace_min, graceM, 0, 180, true);
+    const rawBaseGraceIn = base.grace_min != null ? base.grace_min : base.late_grace_min;
+    const graceM = parseRequiredGraceMin(rawBaseGraceIn, 10, 180);
+    const earlyGraceM = parseRequiredGraceMin(base.early_leave_grace_min, graceM, 180);
     const noOutRule = ['half_day', 'full_absence', 'deduct_2h', 'auto_shift_end'].includes(base.no_clock_out_rule)
       ? base.no_clock_out_rule
       : 'half_day';
     const perksArr = Array.isArray(base.perks)
       ? Array.from(new Set(base.perks.map(p => String(p || '').trim()).filter(Boolean)))
-      : [];
+      : ['Site Transport', 'Paid Leave'];
     const versionsArr = normalizePolicyTimelineList(base.versions);
     const otModeShort = otMode === 'always'
       ? 'Open OT'
@@ -186672,7 +187906,8 @@
     const otMultLbl = otMode === 'none' ? 'No OT' : `OT ${fmtPolicyDec(otMult)}x (${otModeShort})`;
     const otSnapTag = otMode !== 'none' && otSnapMode !== 'exact' ? ` · ${formatOtSnapShort(otSnapMode, otBlockMin, otSnapAtMin, true)}` : '';
     const otThreshTag = otMode !== 'none' && otThresholdMin !== 10 ? ` · OT >=${otThresholdMin}m` : '';
-    const summaryText = `${lateMultLbl} · ${otMultLbl}${otSnapTag}${otThreshTag} · ${vacDays}d Vac · ${workDays}d`;
+    const graceTag = graceM === earlyGraceM ? `${graceM}m Grace` : `IN ${graceM}m / OUT ${earlyGraceM}m`;
+    const summaryText = `${graceTag} · ${lateMultLbl} · ${otMultLbl}${otSnapTag}${otThreshTag} · ${vacDays}d Vac · ${workDays}d`;
     const isBuiltin = Boolean(base.isBuiltin || DEFAULT_POLICY_GROUPS.some(d => d.id === base.id));
     const coScope = isBuiltin ? 'All Companies' : (String(base.company || 'All Companies').trim() || 'All Companies');
     const derivedShort = derivePolicyGroupShortLabel({
@@ -186718,7 +187953,9 @@
       sort_order: (base.sort_order != null && base.sort_order !== '' && Number.isFinite(Number(base.sort_order))) ? Number(base.sort_order) : null,
       sort_order_updated_at: String(base.sort_order_updated_at || ''),
       content_updated_at: String(base.content_updated_at || ''),
+      start_date: base.start_date && /^\d{4}-\d{2}-\d{2}$/.test(String(base.start_date).slice(0, 10)) ? String(base.start_date).slice(0, 10) : '',
       voided: Boolean(base.voided),
+      voided_effective_date: base.voided ? String(base.voided_effective_date || '').slice(0, 10) : '',
       updated_at: String(base.updated_at || '')
     };
   }
@@ -186743,12 +187980,105 @@
     return bestById;
   }
 
-  function _getVoidedPolicyGroupIds() {
+  function _getVoidedPolicyGroupIds(refDate = '') {
     const out = new Set();
+    const dKey = refDate ? String(refDate).slice(0, 10) : '';
     _resolveLatestPolicyGroupEntries().forEach((g, gid) => {
-      if (g && g.voided) out.add(gid);
+      if (!g || !g.voided) return;
+      const effD = g.voided_effective_date ? String(g.voided_effective_date).slice(0, 10) : '';
+      if (dKey && effD && dKey < effD) return;
+      out.add(gid);
     });
     return out;
+  }
+
+  function _policyGroupExistedBeforeDate(ws, grpId, refToday = todayISO()) {
+    const id = normalizePolicyGroupIdAlias(grpId);
+    if (!id) return false;
+    if (DEFAULT_POLICY_GROUPS.some(d => d.id === id)) return true;
+    const today = String(refToday || todayISO()).slice(0, 10);
+    if (!ws || typeof ws !== 'object') return false;
+    const pgMatches = (ws.policyGroups || []).filter(g => g && normalizePolicyGroupIdAlias(g.id) === id);
+    let pgStart = '';
+    const pgHit = pgMatches.some(g => {
+      const sd = g.start_date && /^\d{4}-\d{2}-\d{2}$/.test(String(g.start_date).slice(0, 10))
+        ? String(g.start_date).slice(0, 10)
+        : '';
+      if (sd && (!pgStart || sd < pgStart)) pgStart = sd;
+      if (!sd || sd < today) return true;
+      return Array.isArray(g.versions) && g.versions.some(v => v && v.start_date && String(v.start_date).slice(0, 10) < today);
+    });
+    if (pgHit) return true;
+    const checkTl = tl => Array.isArray(tl) && tl.some(w => w && normalizePolicyGroupIdAlias(w.policy_group_id || '') === id && (!w.start_date || String(w.start_date).slice(0, 10) < today));
+    if (Object.values(ws.companyPolicyDefaults || {}).some(cd => {
+      if (!cd || typeof cd !== 'object') return false;
+      if (cd.group_id && normalizePolicyGroupIdAlias(cd.group_id) === id) {
+        const effCdStart = cd.start_date ? String(cd.start_date).slice(0, 10) : pgStart;
+        if (!effCdStart || effCdStart < today) return true;
+      }
+      return checkTl(cd.policy_timeline);
+    })) {
+      return true;
+    }
+    return Object.values(ws.staffRules || {}).some(sr => {
+      if (!sr || typeof sr !== 'object' || sr.reset_default) return false;
+      if (sr.policy_group_id && normalizePolicyGroupIdAlias(sr.policy_group_id) === id) {
+        const effSrStart = sr.start_date ? String(sr.start_date).slice(0, 10) : pgStart;
+        if (!effSrStart || effSrStart < today) return true;
+      }
+      return checkTl(sr.policy_timeline);
+    });
+  }
+
+  function _fillPreCutoverPolicyGap(tlList, closedGrpId, closedGrpObj, rawObj, today, yesterday, idPrefix, includeFullPolicyFields = false) {
+    let list = normalizePolicyTimelineList(tlList);
+    if (!(today > '2000-01-01') || matchPolicyTimelineAtDate(list, yesterday)) {
+      return { list, changed: false };
+    }
+    let maxClosedEnd = '';
+    for (let i = 0; i < list.length; i++) {
+      const w = list[i];
+      if (!w || !w.end_date) continue;
+      const e = String(w.end_date).slice(0, 10);
+      if (e < today && e > maxClosedEnd) maxClosedEnd = e;
+    }
+    const gapStart = maxClosedEnd ? shiftIsoDateByDays(maxClosedEnd, 1) : '2000-01-01';
+    if (!gapStart || gapStart > yesterday) return { list, changed: false };
+    const src = rawObj || {};
+    const grp = closedGrpObj || {};
+    const blk = normalizeOtBlockMin(src.ot_block_min != null ? src.ot_block_min : grp.ot_block_min);
+    const win = {
+      id: maxClosedEnd ? `${idPrefix}_gap_${gapStart.replace(/-/g, '')}` : idPrefix,
+      start_date: gapStart,
+      end_date: yesterday,
+      policy_group_id: closedGrpId,
+      math_mode: normalizeAttMathMode(src.math_mode || grp.math_mode),
+      ot_threshold_min: clampAttThresholdMin(src.ot_threshold_min != null ? src.ot_threshold_min : grp.ot_threshold_min, 10),
+      ot_early_threshold_min: clampAttThresholdMin(src.ot_early_threshold_min != null ? src.ot_early_threshold_min : grp.ot_early_threshold_min, 15),
+      ot_count_from: normalizeOtCountFrom(src.ot_count_from || grp.ot_count_from),
+      ot_snap_mode: normalizeOtSnapMode(src.ot_snap_mode != null ? src.ot_snap_mode : grp.ot_snap_mode),
+      ot_block_min: blk,
+      ot_snap_at_min: clampOtSnapAtMin(src.ot_snap_at_min != null ? src.ot_snap_at_min : grp.ot_snap_at_min, blk),
+      note: 'Prior Baseline'
+    };
+    if (includeFullPolicyFields) {
+      win.ot_multiplier = src.ot_multiplier != null ? src.ot_multiplier : grp.ot_multiplier;
+      win.ot_mode = src.ot_mode || grp.ot_mode;
+      win.late_penalty_mode = src.late_penalty_mode || grp.late_penalty_mode;
+      win.late_brackets = normalizeLateBrackets(src.late_brackets || grp.late_brackets);
+      win.late_below_bracket_mode = normalizeLateBelowBracketMode(src.late_below_bracket_mode || grp.late_below_bracket_mode);
+      win.late_half_day_after_min = src.late_half_day_after_min != null ? src.late_half_day_after_min : grp.late_half_day_after_min;
+      win.late_multiplier = src.late_multiplier != null ? src.late_multiplier : grp.late_multiplier;
+      win.custom_grace_override = typeof hasRawStaffCustomGrace === 'function'
+        ? hasRawStaffCustomGrace(src)
+        : Boolean(src.custom_grace_override);
+      if (win.custom_grace_override) {
+        if (src.grace_min != null) win.grace_min = src.grace_min;
+        if (src.early_leave_grace_min != null) win.early_leave_grace_min = src.early_leave_grace_min;
+        else if (src.grace_min != null) win.early_leave_grace_min = src.grace_min;
+      }
+    }
+    return { list: upsertPolicyTimelineWindow(list, win), changed: true };
   }
 
   function _pickActiveFallbackPolicyGroupId(excludeId = '', companyRaw = '') {
@@ -186787,12 +188117,12 @@
     let pgStamp = '';
     for (let i = 0; i < pgArr.length; i++) {
       const g = pgArr[i];
-      if (g) pgStamp += `${g.id || ''}:${g.sort_order ?? ''}:${g.updated_at || ''}:${g.voided ? 1 : 0}:${Array.isArray(g.versions) ? g.versions.length : 0}:${g.grace_min ?? ''}:${g.early_leave_grace_min ?? ''}:${g.late_penalty_mode || ''}:${serializeLateBrackets(g.late_brackets)}:${g.late_below_bracket_mode || ''}:${g.late_multiplier ?? ''}:${g.ot_mode || ''}:${g.ot_multiplier ?? ''}:${g.ot_max_hours ?? ''}:${g.ot_snap_mode || ''}:${g.ot_block_min ?? ''}:${g.ot_snap_at_min ?? ''}:${g.company || ''}:${g.name || ''}:${Array.isArray(g.perks) ? g.perks.join(',') : ''};`;
+      if (g) pgStamp += `${g.id || ''}:${g.sort_order ?? ''}:${g.updated_at || ''}:${g.voided ? 1 : 0}:${g.voided_effective_date || ''}:${Array.isArray(g.versions) ? g.versions.length : 0}:${g.grace_min ?? ''}:${g.early_leave_grace_min ?? ''}:${g.late_penalty_mode || ''}:${serializeLateBrackets(g.late_brackets)}:${g.late_below_bracket_mode || ''}:${g.late_multiplier ?? ''}:${g.ot_mode || ''}:${g.ot_multiplier ?? ''}:${g.ot_max_hours ?? ''}:${g.ot_snap_mode || ''}:${g.ot_block_min ?? ''}:${g.ot_snap_at_min ?? ''}:${g.company || ''}:${g.name || ''}:${Array.isArray(g.perks) ? g.perks.join(',') : ''};`;
     }
     let stStamp = '';
     for (let i = 0; i < stArr.length; i++) {
       const s = stArr[i];
-      if (s) stStamp += `${s.id || ''}:${s.company || ''}:${s.sort_order ?? ''}:${s.voided ? 1 : 0}:${s.updated_at || ''};`;
+      if (s) stStamp += `${s.id || ''}:${s.company || ''}:${s.sort_order ?? ''}:${s.voided ? 1 : 0}:${s.voided_effective_date || ''}:${s.updated_at || ''};`;
     }
     const rev = `${_TIME24_WS_REV}|${(SEED && SEED._customRev) || 0}|${_GLOBAL_RATES_REV}|${STATE.enterpriseScalePreview ? 1 : 0}|${todayISO()}|${stArr.length}|${stStamp}|${pgStamp}`;
     if (
@@ -186832,9 +188162,20 @@
       if (hit) return Object.assign({}, hit);
     }
     const groups = getPolicyGroups(companyOpt || '');
-    const grp = (typeof groupOrId === 'object' && groupOrId && groupOrId.versions)
-      ? normalizePolicyGroupObj(groupOrId)
-      : (groups.find(g => g.id === gid) || groups[0] || normalizePolicyGroupObj(DEFAULT_POLICY_GROUPS[0]));
+    let grp = null;
+    if (typeof groupOrId === 'object' && groupOrId && groupOrId.versions) {
+      grp = normalizePolicyGroupObj(groupOrId);
+    } else {
+      grp = groups.find(g => g.id === gid) || null;
+      if (!grp && gid) {
+        const tomb = _resolveLatestPolicyGroupEntries().get(gid);
+        const effVoidD = tomb && tomb.voided && tomb.voided_effective_date ? String(tomb.voided_effective_date).slice(0, 10) : '';
+        if (effVoidD && dKey < effVoidD) {
+          grp = normalizePolicyGroupObj(tomb, DEFAULT_POLICY_GROUPS.find(d => d.id === gid) || null);
+        }
+      }
+      if (!grp) grp = groups[0] || normalizePolicyGroupObj(DEFAULT_POLICY_GROUPS[0]);
+    }
     const win = matchPolicyTimelineAtDate(grp.versions, isoDate);
     let res;
     if (!win) {
@@ -187005,7 +188346,7 @@
 
   function _getStaffGroupOverrideFlags(raw, grpId, fromDate = '', toDate = '', companyHint = '') {
     if (!raw || typeof raw !== 'object' || raw.reset_default) {
-      return { hasAnyOverride: false, hasCustomPolicy: false, hasCustomMath: false, timelineCoversSpan: false, isFullOverride: false };
+      return { hasAnyOverride: false, hasCustomPolicy: false, hasCustomMath: false, hasCustomGrace: false, timelineCoversSpan: false, isFullOverride: false };
     }
     const hasTimeline = Array.isArray(raw.policy_timeline) && raw.policy_timeline.length > 0;
     const hasCustomPolicy = Boolean(
@@ -187016,16 +188357,22 @@
       raw.custom_math_override === true
       || (!('custom_math_override' in raw) && _rawStaffRuleHasLegacyMathFields(raw))
     );
+    const hasCustomGrace = hasRawStaffCustomGrace(raw);
     const timelineCoversSpan = hasTimeline && Boolean(fromDate)
       ? _policyTimelineCoversSpan(raw.policy_timeline, fromDate, toDate || fromDate)
       : false;
-    const hasAnyOverride = Boolean(hasCustomPolicy || hasCustomMath || hasTimeline);
+    const hasAnyOverride = Boolean(hasCustomPolicy || hasCustomMath || hasCustomGrace || hasTimeline);
     const isFullOverride = Boolean(timelineCoversSpan || (hasCustomPolicy && hasCustomMath));
-    return { hasAnyOverride, hasCustomPolicy, hasCustomMath, timelineCoversSpan, isFullOverride };
+    return { hasAnyOverride, hasCustomPolicy, hasCustomMath, hasCustomGrace, timelineCoversSpan, isFullOverride };
   }
 
   function _applyGroupFieldsForOverrideFlags(targetRule, grpObj, ov) {
     if (!targetRule || !grpObj || !ov) return;
+    if (!hasRawStaffCustomGrace(targetRule)) {
+      const grpGraceIn = parseRequiredGraceMin(grpObj.grace_min, 10, 180);
+      targetRule.grace_min = grpGraceIn;
+      targetRule.early_leave_grace_min = parseRequiredGraceMin(grpObj.early_leave_grace_min, grpGraceIn, 180);
+    }
     if (!ov.hasCustomPolicy) {
       targetRule.late_penalty_mode = grpObj.late_penalty_mode;
       targetRule.late_brackets = normalizeLateBrackets(grpObj.late_brackets);
@@ -187089,9 +188436,9 @@
     }
     const nextId = reqId || _pickActiveFallbackPolicyGroupId('', co);
     const prevDefId = getCompanyDefaultPolicyGroupId(co);
-    const nowIso = new Date().toISOString();
     const prevCoDef = ws.companyPolicyDefaults[coKey];
     const prevObj = (prevCoDef && typeof prevCoDef === 'object') ? Object.assign({}, prevCoDef) : (prevCoDef ? { group_id: String(prevCoDef) } : {});
+    const nowIso = _nextWsUpdatedIso(prevObj && prevObj.updated_at);
     const grpObj = visibleGroups.find(g => g.id === nextId) || visibleGroups[0] || normalizePolicyGroupObj(DEFAULT_POLICY_GROUPS[0]);
     const today = todayISO();
     const effFrom = opts.effective_from && /^\d{4}-\d{2}-\d{2}$/.test(String(opts.effective_from).slice(0, 10))
@@ -187340,14 +188687,15 @@
     return sortedOut.slice();
   }
 
-  function inferDefaultPolicyGroupId(staffName, company, rawRule = null, profOpt = null) {
-    const voidedPgIds = _getVoidedPolicyGroupIds();
+  function inferDefaultPolicyGroupId(staffName, company, rawRule = null, profOpt = null, refDate = '') {
+    const dStr = refDate ? String(refDate).slice(0, 10) : '';
+    const voidedPgIds = _getVoidedPolicyGroupIds(dStr);
     if (rawRule && !rawRule.reset_default && rawRule.policy_group_id) {
       const rPgId = normalizePolicyGroupIdAlias(rawRule.policy_group_id);
       if (rPgId && !voidedPgIds.has(rPgId)) return rPgId;
     }
     const effCo = company || (rawRule && rawRule.company) || defaultEntryCompany() || 'WTC';
-    const coDefPkgId = getCompanyDefaultPolicyGroupId(effCo);
+    const coDefPkgId = dStr ? resolveCompanyDefaultPolicyGroupAtDate(effCo, dStr).id : getCompanyDefaultPolicyGroupId(effCo);
     const pickPg = id => (id && !voidedPgIds.has(id) ? id : coDefPkgId);
     const prof = profOpt || getStaffContractProfile(staffName, effCo);
     const roleStr = String((prof && prof.role) || '').toLowerCase();
@@ -187425,26 +188773,51 @@
     return win;
   }
 
-  function _revertCompanyPolicyDefaultsForGroup(ws, targetGrpId, nowIso, refDate, skipCoKey = '') {
+  function _revertCompanyPolicyDefaultsForGroup(ws, targetGrpId, nowIso, refDate, skipCoKey = '', existedBeforeTodayOpt = null) {
     const revertedCos = new Set();
-    if (!ws || !ws.companyPolicyDefaults || typeof ws.companyPolicyDefaults !== 'object') return revertedCos;
-    Object.keys(ws.companyPolicyDefaults).forEach(coKey => {
-      if (skipCoKey && coKey === skipCoKey) return;
-      const curDef = ws.companyPolicyDefaults[coKey];
-      const curDefId = normalizePolicyGroupIdAlias(typeof curDef === 'object' && curDef ? curDef.group_id : curDef);
-      const curTimeline = (curDef && typeof curDef === 'object' && Array.isArray(curDef.policy_timeline)) ? curDef.policy_timeline : [];
+    if (!ws || typeof ws !== 'object') return revertedCos;
+    if (!ws.companyPolicyDefaults || typeof ws.companyPolicyDefaults !== 'object') ws.companyPolicyDefaults = {};
+    const today = String(refDate || todayISO()).slice(0, 10);
+    const yesterday = shiftIsoDateByDays(today, -1);
+    const existedBeforeToday = existedBeforeTodayOpt != null
+      ? Boolean(existedBeforeTodayOpt)
+      : _policyGroupExistedBeforeDate(ws, targetGrpId, today);
+    const candByKey = new Map();
+    Object.keys(ws.companyPolicyDefaults).forEach(k => {
+      const n = norm(k);
+      if (n && !candByKey.has(n)) candByKey.set(n, k);
+    });
+    if (!skipCoKey) {
+      (getCompanyCatalog() || []).forEach(c => {
+        const cn = norm(c && c.name);
+        if (cn && !candByKey.has(cn)) candByKey.set(cn, cn);
+      });
+      Object.keys(DEFAULT_COMPANY_POLICY_GROUP_MAP).forEach(k => {
+        const cn = norm(k);
+        if (cn && !candByKey.has(cn)) candByKey.set(cn, cn);
+      });
+    }
+    candByKey.forEach((storeKey, coNormKey) => {
+      if (skipCoKey && coNormKey === skipCoKey) return;
+      const curDef = ws.companyPolicyDefaults[storeKey];
+      const curObj = (curDef && typeof curDef === 'object') ? curDef : (curDef ? { group_id: String(curDef), updated_at: '' } : {});
+      const hasExplicitDefId = Boolean(curObj.group_id);
+      const curDefId = normalizePolicyGroupIdAlias(curObj.group_id || DEFAULT_COMPANY_POLICY_GROUP_MAP[coNormKey] || 'pkg_15_open_15d');
+      const curTimeline = normalizePolicyTimelineList(curObj.policy_timeline);
       const hasTimelineHit = curTimeline.some(w => w && normalizePolicyGroupIdAlias(w.policy_group_id) === targetGrpId);
-      if (curDefId !== targetGrpId && !hasTimelineHit) return;
-      revertedCos.add(coKey);
-      const fallbackId = _pickActiveFallbackPolicyGroupId(targetGrpId, curDef && curDef.company ? curDef.company : coKey);
-      const coDisplay = String((curDef && curDef.company) || COMPANY_BU_MATCH[coKey] || coKey).trim();
-      const fbGrp = resolvePolicyGroupAtDate(fallbackId, coDisplay, refDate);
-      const nextEntry = Object.assign(
-        {},
-        (curDef && typeof curDef === 'object') ? curDef : {},
-        { company: coDisplay, updated_at: nowIso }
-      );
-      if (curDefId === targetGrpId) {
+      const matchesDefault = curDefId === targetGrpId;
+      if (!matchesDefault && !hasTimelineHit) return;
+      revertedCos.add(storeKey);
+      const coDisplay = String(curObj.company || COMPANY_BU_MATCH[coNormKey] || (getCompanyCatalog().find(c => norm(c.name) === coNormKey) || {}).name || coNormKey).trim();
+      const prevMaxCoTs = (curObj.policy_timeline_updated_at && curObj.policy_timeline_updated_at > (curObj.updated_at || ''))
+        ? curObj.policy_timeline_updated_at
+        : (curObj.updated_at || '');
+      const coNowIso = _nextWsUpdatedIso(prevMaxCoTs > nowIso ? prevMaxCoTs : nowIso);
+      const fallbackId = _pickActiveFallbackPolicyGroupId(targetGrpId, coDisplay);
+      const fbGrp = resolvePolicyGroupAtDate(fallbackId, coDisplay, today);
+      const oldGrp = resolvePolicyGroupAtDate(targetGrpId, coDisplay, yesterday);
+      const nextEntry = Object.assign({}, curObj, { company: coDisplay, updated_at: coNowIso });
+      if (matchesDefault || (hasExplicitDefId && curDefId === targetGrpId)) {
         nextEntry.group_id = fallbackId;
         delete nextEntry.math_override_at;
         delete nextEntry.math_mode;
@@ -187455,10 +188828,68 @@
         delete nextEntry.ot_block_min;
         delete nextEntry.ot_snap_at_min;
       }
-      if (hasTimelineHit) {
-        nextEntry.policy_timeline = normalizePolicyTimelineList(curTimeline.map(w => {
-          if (!w || normalizePolicyGroupIdAlias(w.policy_group_id) !== targetGrpId) return w;
-          const cleaned = Object.assign({}, w, {
+      let nextTimeline = [];
+      let tlTouched = false;
+      if (curTimeline.length > 0 && (hasTimelineHit || matchesDefault)) {
+        curTimeline.forEach(w => {
+          if (!w) return;
+          const wEnd = w.end_date ? String(w.end_date).slice(0, 10) : '';
+          const wIsTarget = normalizePolicyGroupIdAlias(w.policy_group_id) === targetGrpId;
+          if (wEnd && wEnd < today) {
+            nextTimeline.push(w);
+            return;
+          }
+          if (wIsTarget && w.start_date < today && existedBeforeToday) {
+            nextTimeline.push(Object.assign({}, w, { end_date: yesterday }));
+            nextTimeline.push(_stripLegacyCoTimelineWinFields(Object.assign({}, w, {
+              id: `${String(w.id || uid('ptw'))}_post`,
+              start_date: today,
+              end_date: wEnd,
+              policy_group_id: fallbackId,
+              math_mode: fbGrp.math_mode,
+              ot_threshold_min: fbGrp.ot_threshold_min,
+              ot_early_threshold_min: fbGrp.ot_early_threshold_min,
+              ot_count_from: fbGrp.ot_count_from,
+              ot_snap_mode: normalizeOtSnapMode(fbGrp.ot_snap_mode),
+              ot_block_min: normalizeOtBlockMin(fbGrp.ot_block_min),
+              ot_snap_at_min: clampOtSnapAtMin(fbGrp.ot_snap_at_min, fbGrp.ot_block_min)
+            })));
+            tlTouched = true;
+            return;
+          }
+          if (wIsTarget) {
+            nextTimeline.push(_stripLegacyCoTimelineWinFields(Object.assign({}, w, {
+              policy_group_id: fallbackId,
+              math_mode: fbGrp.math_mode,
+              ot_threshold_min: fbGrp.ot_threshold_min,
+              ot_early_threshold_min: fbGrp.ot_early_threshold_min,
+              ot_count_from: fbGrp.ot_count_from,
+              ot_snap_mode: normalizeOtSnapMode(fbGrp.ot_snap_mode),
+              ot_block_min: normalizeOtBlockMin(fbGrp.ot_block_min),
+              ot_snap_at_min: clampOtSnapAtMin(fbGrp.ot_snap_at_min, fbGrp.ot_block_min)
+            })));
+            tlTouched = true;
+            return;
+          }
+          if (!wEnd && w.start_date < today && matchesDefault && existedBeforeToday) {
+            nextTimeline.push(Object.assign({}, w, { end_date: yesterday }));
+            tlTouched = true;
+            return;
+          }
+          nextTimeline.push(w);
+        });
+        nextTimeline = normalizePolicyTimelineList(nextTimeline);
+      }
+      if (existedBeforeToday && matchesDefault && today > '2000-01-01') {
+        const gapRes = _fillPreCutoverPolicyGap(nextTimeline, targetGrpId, oldGrp, curObj, today, yesterday, 'co_base', false);
+        if (gapRes.changed) {
+          nextTimeline = gapRes.list;
+          tlTouched = true;
+        }
+        if (!matchPolicyTimelineAtDate(nextTimeline, today)) {
+          nextTimeline = upsertPolicyTimelineWindow(nextTimeline, {
+            start_date: today,
+            end_date: '',
             policy_group_id: fallbackId,
             math_mode: fbGrp.math_mode,
             ot_threshold_min: fbGrp.ot_threshold_min,
@@ -187466,20 +188897,24 @@
             ot_count_from: fbGrp.ot_count_from,
             ot_snap_mode: normalizeOtSnapMode(fbGrp.ot_snap_mode),
             ot_block_min: normalizeOtBlockMin(fbGrp.ot_block_min),
-            ot_snap_at_min: clampOtSnapAtMin(fbGrp.ot_snap_at_min, fbGrp.ot_block_min)
+            ot_snap_at_min: clampOtSnapAtMin(fbGrp.ot_snap_at_min, fbGrp.ot_block_min),
+            note: ''
           });
-          return _stripLegacyCoTimelineWinFields(cleaned);
-        }));
-        nextEntry.policy_timeline_updated_at = nowIso;
+          tlTouched = true;
+        }
       }
-      ws.companyPolicyDefaults[coKey] = nextEntry;
+      if (tlTouched) {
+        nextEntry.policy_timeline = nextTimeline.map(w => _stripLegacyCoTimelineWinFields(Object.assign({}, w)));
+        nextEntry.policy_timeline_updated_at = coNowIso;
+      }
+      ws.companyPolicyDefaults[storeKey] = nextEntry;
     });
     return revertedCos;
   }
 
   function savePolicyGroup(spec = {}) {
     if (!canEditPolicyGroupsCatalog()) {
-      return { ok: false, error: 'Full-group scheduling rights are required to edit Attendance & OT Policies' };
+      return { ok: false, error: 'Full-group scheduling rights are required to edit Policy & Perks Groups' };
     }
     _TIME24_WS_REV++;
     const ws = ensureWorkSchedulesState();
@@ -187538,6 +188973,11 @@
     const specLateBrackets = spec.late_brackets != null ? normalizeLateBrackets(spec.late_brackets) : normalizeLateBrackets(prev && prev.late_brackets);
     const specLateBelowBrk = spec.late_below_bracket_mode != null ? normalizeLateBelowBracketMode(spec.late_below_bracket_mode) : normalizeLateBelowBracketMode(prev && prev.late_below_bracket_mode);
     const specLateHdMin = spec.late_half_day_after_min != null ? finiteClamp(spec.late_half_day_after_min, 60, 5, 360, true) : (prev ? finiteClamp(prev.late_half_day_after_min, 60, 5, 360, true) : 60);
+    const rawSpecGraceIn = spec.grace_min != null ? spec.grace_min : spec.late_grace_min;
+    const specGraceIn = rawSpecGraceIn != null ? parseRequiredGraceMin(rawSpecGraceIn, 10, 180) : (prev ? parseRequiredGraceMin(prev.grace_min, 10, 180) : 10);
+    const specGraceOut = spec.early_leave_grace_min != null
+      ? parseRequiredGraceMin(spec.early_leave_grace_min, specGraceIn, 180)
+      : (rawSpecGraceIn != null ? specGraceIn : (prev ? parseRequiredGraceMin(prev.early_leave_grace_min, specGraceIn, 180) : specGraceIn));
 
     if (effFrom) {
       if (!nextVersions.length && !Array.isArray(spec.versions) && prev && effFrom > '2000-01-01') {
@@ -187553,6 +188993,8 @@
           ot_snap_mode: prev.ot_snap_mode,
           ot_block_min: prev.ot_block_min,
           ot_snap_at_min: prev.ot_snap_at_min,
+          grace_min: prev.grace_min,
+          early_leave_grace_min: prev.early_leave_grace_min,
           ot_multiplier: prev.ot_multiplier,
           ot_mode: prev.ot_mode,
           ot_max_hours: prev.ot_max_hours,
@@ -187576,6 +189018,8 @@
         ot_snap_mode: specOtSnapMode,
         ot_block_min: specOtBlockMin,
         ot_snap_at_min: specOtSnapAtMin,
+        grace_min: specGraceIn,
+        early_leave_grace_min: specGraceOut,
         ot_multiplier: spec.ot_multiplier != null ? Number(spec.ot_multiplier) : (prev ? prev.ot_multiplier : 1.5),
         ot_mode: spec.ot_mode || (prev ? prev.ot_mode : 'always'),
         ot_max_hours: spec.ot_max_hours != null ? Number(spec.ot_max_hours) : (prev ? prev.ot_max_hours : 2),
@@ -187598,6 +189042,8 @@
           ot_snap_mode: specOtSnapMode,
           ot_block_min: specOtBlockMin,
           ot_snap_at_min: specOtSnapAtMin,
+          grace_min: specGraceIn,
+          early_leave_grace_min: specGraceOut,
           ot_multiplier: spec.ot_multiplier != null ? Number(spec.ot_multiplier) : (actVer.ot_multiplier != null ? actVer.ot_multiplier : (prev ? prev.ot_multiplier : 1.5)),
           ot_mode: spec.ot_mode || actVer.ot_mode || (prev ? prev.ot_mode : 'always'),
           ot_max_hours: spec.ot_max_hours != null ? Number(spec.ot_max_hours) : (actVer.ot_max_hours != null ? actVer.ot_max_hours : (prev ? prev.ot_max_hours : 2)),
@@ -187613,16 +189059,37 @@
       }
     }
 
-    const activeSpecForToday = (effFrom && effFrom > today && prev)
-      ? Object.assign({}, prev, {
+    const isNonCurrentWindowEdit = Boolean(effFrom && (effFrom > today || (effTo && effTo < today)) && prev);
+    const todayVerAfter = isNonCurrentWindowEdit ? matchPolicyTimelineAtDate(nextVersions, today) : null;
+    const activeSpecForToday = isNonCurrentWindowEdit
+      ? Object.assign({}, prev, todayVerAfter ? {
+          math_mode: todayVerAfter.math_mode != null ? todayVerAfter.math_mode : prev.math_mode,
+          ot_threshold_min: todayVerAfter.ot_threshold_min != null ? todayVerAfter.ot_threshold_min : prev.ot_threshold_min,
+          ot_early_threshold_min: todayVerAfter.ot_early_threshold_min != null ? todayVerAfter.ot_early_threshold_min : prev.ot_early_threshold_min,
+          ot_count_from: todayVerAfter.ot_count_from != null ? todayVerAfter.ot_count_from : prev.ot_count_from,
+          ot_snap_mode: todayVerAfter.ot_snap_mode != null ? todayVerAfter.ot_snap_mode : prev.ot_snap_mode,
+          ot_block_min: todayVerAfter.ot_block_min != null ? todayVerAfter.ot_block_min : prev.ot_block_min,
+          ot_snap_at_min: todayVerAfter.ot_snap_at_min != null ? todayVerAfter.ot_snap_at_min : prev.ot_snap_at_min,
+          grace_min: todayVerAfter.grace_min != null ? todayVerAfter.grace_min : prev.grace_min,
+          early_leave_grace_min: todayVerAfter.early_leave_grace_min != null ? todayVerAfter.early_leave_grace_min : prev.early_leave_grace_min,
+          ot_multiplier: todayVerAfter.ot_multiplier != null ? todayVerAfter.ot_multiplier : prev.ot_multiplier,
+          ot_mode: todayVerAfter.ot_mode || prev.ot_mode,
+          ot_max_hours: todayVerAfter.ot_max_hours != null ? todayVerAfter.ot_max_hours : prev.ot_max_hours,
+          late_penalty_mode: todayVerAfter.late_penalty_mode || prev.late_penalty_mode,
+          late_brackets: todayVerAfter.late_brackets || prev.late_brackets,
+          late_below_bracket_mode: todayVerAfter.late_below_bracket_mode || prev.late_below_bracket_mode,
+          late_half_day_after_min: todayVerAfter.late_half_day_after_min != null ? todayVerAfter.late_half_day_after_min : prev.late_half_day_after_min,
+          late_multiplier: todayVerAfter.late_multiplier != null ? todayVerAfter.late_multiplier : prev.late_multiplier
+        } : {}, {
           name: spec.name != null ? spec.name : prev.name,
           short: spec.short != null ? spec.short : prev.short,
           tone: spec.tone != null ? spec.tone : prev.tone,
           company: spec.company != null ? spec.company : prev.company,
+          perks: Array.isArray(spec.perks) ? spec.perks : prev.perks,
           versions: nextVersions
         })
       : Object.assign({}, prev || {}, spec, { versions: nextVersions });
-    if (!(effFrom && effFrom > today && prev) && (spec.short == null || !String(spec.short).trim())) {
+    if ((!isNonCurrentWindowEdit || todayVerAfter) && (spec.short == null || !String(spec.short).trim())) {
       activeSpecForToday.short = '';
     }
 
@@ -187643,11 +189110,12 @@
         ? nowIso
         : ((prevRaw && !prevRaw.voided && prevRaw.sort_order_updated_at) || (nextPgSort != null ? nowIso : '')),
       content_updated_at: nowIso,
+      start_date: String(spec.start_date || (prevRaw && prevRaw.start_date) || (existingBuiltin ? '2025-01-01' : today)).slice(0, 10),
       voided: false,
       updated_at: nowIso
     }), existingBuiltin);
     if (!normalized.name) {
-      return { ok: false, error: 'Attendance & OT Policy name is required' };
+      return { ok: false, error: 'Policy & Perks Group name is required' };
     }
     const newCoN = norm(normalized.company || 'All Companies');
     const isSingleScoped = Boolean(newCoN && newCoN !== norm('All Companies') && newCoN !== norm('All BUs'));
@@ -187656,11 +189124,19 @@
         g.id !== grpId && (!g.company || norm(g.company) === norm('All Companies') || norm(g.company) === norm('All BUs'))
       );
       if (activeUnivOthers.length < 1) {
-        return { ok: false, error: 'At least one company-wide Attendance & OT Policy must remain' };
+        return { ok: false, error: 'At least one company-wide Policy & Perks Group must remain' };
       }
     }
+    const graceRefDate = effFrom || today;
+    const prevGrpAtSpan = prev ? resolvePolicyGroupAtDate(forkedFromId || grpId, '', graceRefDate) : null;
+    const prevGrpGraceIn = prevGrpAtSpan ? parseRequiredGraceMin(prevGrpAtSpan.grace_min, 10, 180) : null;
+    const prevGrpGraceOut = prevGrpAtSpan ? parseRequiredGraceMin(prevGrpAtSpan.early_leave_grace_min, prevGrpGraceIn ?? 10, 180) : null;
     if (existingIdx >= 0) ws.policyGroups[existingIdx] = normalized;
     else ws.policyGroups.push(normalized);
+    const nextGrpAtSpan = resolvePolicyGroupAtDate(grpId, '', graceRefDate);
+    const nextGrpGraceIn = parseRequiredGraceMin(nextGrpAtSpan.grace_min, 10, 180);
+    const nextGrpGraceOut = parseRequiredGraceMin(nextGrpAtSpan.early_leave_grace_min, nextGrpGraceIn, 180);
+    const graceChanged = prevGrpAtSpan == null || prevGrpGraceIn !== nextGrpGraceIn || prevGrpGraceOut !== nextGrpGraceOut;
 
     const revertedDefaultCos = isSingleScoped ? _revertCompanyPolicyDefaultsForGroup(ws, grpId, nowIso, today, newCoN) : new Set();
     const syncedDefaultCos = new Set();
@@ -187717,6 +189193,9 @@
     const spanEndToday = effTo
       ? ((effFrom && effFrom > today) || spec.includeFutureBackfill ? effTo : (effTo < today ? effTo : today))
       : ((effFrom && effFrom > today) ? '9999-12-31' : today);
+    const isInsulatedFullOverride = (ov, grpGraceDidChange) => Boolean(
+      ov.timelineCoversSpan || (ov.hasCustomPolicy && ov.hasCustomMath && (!grpGraceDidChange || ov.hasCustomGrace))
+    );
     const applyForkMove = (staffName, company, rk, curGroupId, rawRule) => {
       if (norm(company || '') !== newCoN) return;
       const pk = `${newCoN}|${norm(staffName)}`;
@@ -187728,7 +189207,7 @@
       const handledByCoDef = Boolean(forkWillSetCoDef && !_staffRuleHasExplicitCustomization(rawRule, prevCoDefId, true));
       if (!wasOnForkSource || handledByCoDef) return;
       const ov = _getStaffGroupOverrideFlags(rawRule, forkedFromId, spanFrom, spanEndToday, company);
-      if (ov.isFullOverride) return;
+      if (isInsulatedFullOverride(ov, graceChanged)) return;
       if (spec.backfill !== false) {
         recordAffected(staffName, company);
         if (rawRule && !rawRule.reset_default && ov.hasAnyOverride) {
@@ -187801,7 +189280,11 @@
             }
             owned.updated_at = nowIso;
           }
-          if (spec.backfill !== false && !ov.isFullOverride) {
+          const fbAtSpan = resolvePolicyGroupAtDate(fallbackDefId, s.company, graceRefDate);
+          const fbGraceIn = parseRequiredGraceMin(fbAtSpan.grace_min, 10, 180);
+          const fbGraceOut = parseRequiredGraceMin(fbAtSpan.early_leave_grace_min, fbGraceIn, 180);
+          const fbGraceChanged = prevGrpAtSpan == null || prevGrpGraceIn !== fbGraceIn || prevGrpGraceOut !== fbGraceOut;
+          if (spec.backfill !== false && !isInsulatedFullOverride(ov, fbGraceChanged)) {
             recordAffected(s.name, s.company);
             backfilledStaff++;
           }
@@ -187820,7 +189303,7 @@
         }
         return;
       }
-      if (ov.isFullOverride) return;
+      if (isInsulatedFullOverride(ov, graceChanged)) return;
       if (spec.backfill !== false) {
         recordAffected(s.name, s.company);
         if (raw && !raw.reset_default && (!effFrom || effFrom <= today)) {
@@ -187836,7 +189319,7 @@
               owned.updated_at = nowIso;
             }
           } else {
-            saveStaffWorkRule(s.name, {
+            const bfPatch = {
               company: s.company,
               policy_group_id: grpId,
               late_penalty_mode: todayResolved.late_penalty_mode,
@@ -187859,7 +189342,12 @@
               ot_block_min: normalizeOtBlockMin(todayResolved.ot_block_min),
               ot_snap_at_min: clampOtSnapAtMin(todayResolved.ot_snap_at_min, todayResolved.ot_block_min),
               perks: todayResolved.perks.slice()
-            }, { deferSave: true, skipRecalc: true, fromPolicyGroup: true });
+            };
+            if (!hasRawStaffCustomGrace(raw)) {
+              bfPatch.grace_min = parseRequiredGraceMin(todayResolved.grace_min, 10, 180);
+              bfPatch.early_leave_grace_min = parseRequiredGraceMin(todayResolved.early_leave_grace_min, bfPatch.grace_min, 180);
+            }
+            saveStaffWorkRule(s.name, bfPatch, { deferSave: true, skipRecalc: true, fromPolicyGroup: true });
           }
         }
         backfilledStaff++;
@@ -187956,8 +189444,8 @@
               company: revDef.company || coKey,
               group_id: revDef.group_id,
               policy_timeline: Array.isArray(revDef.policy_timeline) ? revDef.policy_timeline : [],
-              policy_timeline_updated_at: revDef.policy_timeline_updated_at || nowIso,
-              updated_at: nowIso
+              policy_timeline_updated_at: revDef.policy_timeline_updated_at || revDef.updated_at || nowIso,
+              updated_at: revDef.updated_at || nowIso
             });
           }
         });
@@ -188003,7 +189491,7 @@
 
   function deletePolicyGroup(groupId) {
     if (!canEditPolicyGroupsCatalog()) {
-      return { ok: false, error: 'Full-group scheduling rights are required to delete Attendance & OT Policies' };
+      return { ok: false, error: 'Full-group scheduling rights are required to delete Policy & Perks Groups' };
     }
     const id = String(groupId || '');
     if (!id) return { ok: false, error: 'Policy not found' };
@@ -188018,17 +189506,20 @@
     }
     const remaining = activeAll.filter(g => g.id !== id);
     if (remaining.length < 1) {
-      return { ok: false, error: 'At least one active Attendance & OT Policy must remain' };
+      return { ok: false, error: 'At least one active Policy & Perks Group must remain' };
     }
     const isUniversalTarget = !targetEntry.company || norm(targetEntry.company) === norm('All Companies') || norm(targetEntry.company) === norm('All BUs');
     const remUniversal = remaining.filter(g => !g.company || norm(g.company) === norm('All Companies') || norm(g.company) === norm('All BUs'));
     if (isUniversalTarget && remUniversal.length < 1) {
-      return { ok: false, error: 'At least one company-wide Attendance & OT Policy must remain' };
+      return { ok: false, error: 'At least one company-wide Policy & Perks Group must remain' };
     }
     _TIME24_WS_REV++;
+    const today = todayISO();
+    const yesterday = shiftIsoDateByDays(today, -1);
     const snapPg = JSON.parse(JSON.stringify(ws.policyGroups || []));
     const snapCpd = JSON.parse(JSON.stringify(ws.companyPolicyDefaults || {}));
     const snapSr = JSON.parse(JSON.stringify(ws.staffRules || {}));
+    const existedPgBeforeToday = _policyGroupExistedBeforeDate(ws, id, today);
     const nowIso = _nextWsUpdatedIso(prevRec && prevRec.updated_at);
     const tombBase = prevRec || builtinDef || targetEntry;
     const tombEntry = Object.assign({}, tombBase, {
@@ -188036,67 +189527,177 @@
       _sortOnlyReorder: false,
       content_updated_at: nowIso,
       voided: true,
+      voided_effective_date: existedPgBeforeToday ? today : '',
       updated_at: nowIso
     });
     if (idx >= 0) ws.policyGroups[idx] = tombEntry;
     else ws.policyGroups.push(tombEntry);
-    const revertedOnDeleteCos = _revertCompanyPolicyDefaultsForGroup(ws, id, nowIso, todayISO(), '');
+    const revertedOnDeleteCos = _revertCompanyPolicyDefaultsForGroup(ws, id, nowIso, today, '', existedPgBeforeToday);
+    const splitStaffPolicyTimelineOnDelete = (tlList, fallbackGrp, includeOpenGap, parentRule, parentHasCustomGrace) => {
+      const curList = normalizePolicyTimelineList(tlList);
+      if (!curList.length) return { list: curList, changed: false };
+      let changed = false;
+      const out = [];
+      const fbGraceIn = parseRequiredGraceMin(fallbackGrp.grace_min, 10, 180);
+      const fbGraceOut = parseRequiredGraceMin(fallbackGrp.early_leave_grace_min, fbGraceIn, 180);
+      const mkFallbackWinFields = existingWin => {
+        const winHasCustomKey = Boolean(existingWin && ('custom_grace_override' in existingWin));
+        const winCustomGrace = Boolean(
+          existingWin && (
+            winHasCustomKey
+              ? existingWin.custom_grace_override
+              : ((existingWin.grace_min != null || existingWin.early_leave_grace_min != null)
+                 && !(parentRule && parentRule.custom_grace_override === false)
+                 && (Boolean(parentHasCustomGrace) || !parentRule || !('custom_grace_override' in parentRule)))
+          )
+        );
+        const baseFields = {
+          policy_group_id: fallbackGrp.id,
+          late_penalty_mode: fallbackGrp.late_penalty_mode,
+          late_brackets: normalizeLateBrackets(fallbackGrp.late_brackets),
+          late_below_bracket_mode: normalizeLateBelowBracketMode(fallbackGrp.late_below_bracket_mode),
+          late_half_day_after_min: fallbackGrp.late_half_day_after_min,
+          late_multiplier: fallbackGrp.late_multiplier,
+          ot_multiplier: fallbackGrp.ot_multiplier,
+          ot_mode: fallbackGrp.ot_mode,
+          ot_max_hours: fallbackGrp.ot_max_hours,
+          ot_threshold_min: fallbackGrp.ot_threshold_min,
+          ot_early_threshold_min: fallbackGrp.ot_early_threshold_min,
+          ot_count_from: fallbackGrp.ot_count_from,
+          ot_snap_mode: normalizeOtSnapMode(fallbackGrp.ot_snap_mode),
+          ot_block_min: normalizeOtBlockMin(fallbackGrp.ot_block_min),
+          ot_snap_at_min: clampOtSnapAtMin(fallbackGrp.ot_snap_at_min, fallbackGrp.ot_block_min),
+          perks: (fallbackGrp.perks || []).slice(),
+          custom_grace_override: winCustomGrace
+        };
+        if (!winCustomGrace) {
+          baseFields.grace_min = fbGraceIn;
+          baseFields.early_leave_grace_min = fbGraceOut;
+        }
+        return baseFields;
+      };
+      curList.forEach(te => {
+        if (!te) return;
+        const teEnd = te.end_date ? String(te.end_date).slice(0, 10) : '';
+        const teMatches = normalizePolicyGroupIdAlias(te.policy_group_id || '') === id;
+        if (teEnd && teEnd < today) {
+          out.push(te);
+          return;
+        }
+        if (teMatches && te.start_date < today && existedPgBeforeToday) {
+          out.push(Object.assign({}, te, { end_date: yesterday }));
+          out.push(Object.assign({}, te, { id: `${String(te.id || uid('ptw'))}_post`, start_date: today, end_date: teEnd }, mkFallbackWinFields(te)));
+          changed = true;
+          return;
+        }
+        if (teMatches) {
+          out.push(Object.assign({}, te, mkFallbackWinFields(te)));
+          changed = true;
+          return;
+        }
+        if (includeOpenGap && !teEnd && te.start_date < today && existedPgBeforeToday) {
+          out.push(Object.assign({}, te, { end_date: yesterday }));
+          changed = true;
+          return;
+        }
+        out.push(te);
+      });
+      return { list: normalizePolicyTimelineList(out), changed };
+    };
     const touchedKeys = new Set();
     getKioskStaffDirectory({ includeEnded: true, lite: true, allIndustries: true }).forEach(s => {
       const rawEntry = getStaffRuleEntry(s.name, s.company).raw;
       if (!rawEntry || rawEntry.reset_default) return;
-      const curRule = getStaffWorkRule(s.name, s.company);
-      if (curRule.policy_group_id === id) {
+      const isPureFollower = Boolean(
+        rawEntry.follows_company_default === true
+        && !rawEntry.custom_policy_override
+        && !rawEntry.custom_math_override
+        && !hasRawStaffCustomGrace(rawEntry)
+        && !(Array.isArray(rawEntry.policy_timeline) && rawEntry.policy_timeline.length > 0)
+      );
+      if (!isPureFollower) return;
+      if (normalizePolicyGroupIdAlias(rawEntry.policy_group_id) === id) {
         touchedKeys.add(norm(staffRuleKey(s.name, s.company)));
-        const keepCoDef = Boolean(rawEntry.follows_company_default || curRule.follows_company_default);
+        const fallbackId = getCompanyDefaultPolicyGroupId(s.company);
         saveStaffWorkRule(s.name, {
           company: s.company,
-          apply_policy_group_id: getCompanyDefaultPolicyGroupId(s.company),
-          follows_company_default: keepCoDef
-        }, { deferSave: true, fromCompanyDefault: keepCoDef });
+          apply_policy_group_id: fallbackId,
+          follows_company_default: true
+        }, { deferSave: true, fromCompanyDefault: true });
       }
     });
     if (ws.staffRules && typeof ws.staffRules === 'object') {
       Object.keys(ws.staffRules).forEach(rk => {
         const r = ws.staffRules[rk];
-        if (!r || typeof r !== 'object') return;
-        const fallbackId = getCompanyDefaultPolicyGroupId(r.company || '');
-        const coGroups = getPolicyGroups(r.company || '');
+        if (!r || typeof r !== 'object' || r.reset_default) return;
+        const rkNorm = norm(rk);
+        if (touchedKeys.has(rkNorm)) return;
+        const rCo = r.company || resolveStaffRuleCompany(r.staff || rk, '') || '';
+        const fallbackId = getCompanyDefaultPolicyGroupId(rCo);
+        const coGroups = getPolicyGroups(rCo);
         const grp = coGroups.find(g => g.id === fallbackId) || coGroups[0] || remaining[0];
         if (!grp) return;
-        let timelineChanged = false;
-        if (Array.isArray(r.policy_timeline)) {
-          r.policy_timeline.forEach(te => {
-            if (te && normalizePolicyGroupIdAlias(te.policy_group_id || '') === id) {
-              Object.assign(te, {
+        const explicitMatch = normalizePolicyGroupIdAlias(r.policy_group_id) === id;
+        const implicitMatch = !explicitMatch && !r.policy_group_id && r.follows_company_default !== true && inferDefaultPolicyGroupId(r.staff || rk, rCo, r, null, yesterday) === id;
+        const matchPrimary = explicitMatch || implicitMatch;
+        const rHasCustomGrace = typeof hasRawStaffCustomGrace === 'function'
+          ? hasRawStaffCustomGrace(r)
+          : Boolean(r.custom_grace_override);
+        const splitRes = Array.isArray(r.policy_timeline)
+          ? splitStaffPolicyTimelineOnDelete(r.policy_timeline, grp, matchPrimary, r, rHasCustomGrace)
+          : { list: [], changed: false };
+        let timelineChanged = splitRes.changed;
+        if (!matchPrimary && !timelineChanged) return;
+        let nextTl = Array.isArray(r.policy_timeline) ? splitRes.list : [];
+        if (matchPrimary) {
+          const grpGraceIn = parseRequiredGraceMin(grp.grace_min, 10, 180);
+          const grpGraceOut = parseRequiredGraceMin(grp.early_leave_grace_min, grpGraceIn, 180);
+          if (r.follows_company_default !== true && existedPgBeforeToday && today > '2000-01-01') {
+            const oldGrp = resolvePolicyGroupAtDate(id, rCo, yesterday);
+            const gapRes = _fillPreCutoverPolicyGap(nextTl, id, oldGrp, r, today, yesterday, 'stf_base', true);
+            if (gapRes.changed) {
+              nextTl = gapRes.list;
+              timelineChanged = true;
+            }
+            if (!matchPolicyTimelineAtDate(nextTl, today)) {
+              const fbBlk = normalizeOtBlockMin(grp.ot_block_min);
+              nextTl = upsertPolicyTimelineWindow(nextTl, {
+                start_date: today,
+                end_date: '',
                 policy_group_id: grp.id,
+                math_mode: grp.math_mode,
+                ot_threshold_min: grp.ot_threshold_min,
+                ot_early_threshold_min: grp.ot_early_threshold_min,
+                ot_count_from: grp.ot_count_from,
+                ot_snap_mode: normalizeOtSnapMode(grp.ot_snap_mode),
+                ot_block_min: fbBlk,
+                ot_snap_at_min: clampOtSnapAtMin(grp.ot_snap_at_min, fbBlk),
+                ot_multiplier: grp.ot_multiplier,
+                ot_mode: grp.ot_mode,
                 late_penalty_mode: grp.late_penalty_mode,
                 late_brackets: normalizeLateBrackets(grp.late_brackets),
                 late_below_bracket_mode: normalizeLateBelowBracketMode(grp.late_below_bracket_mode),
                 late_half_day_after_min: grp.late_half_day_after_min,
                 late_multiplier: grp.late_multiplier,
-                ot_multiplier: grp.ot_multiplier,
-                ot_mode: grp.ot_mode,
-                ot_max_hours: grp.ot_max_hours,
-                ot_threshold_min: grp.ot_threshold_min,
-                ot_early_threshold_min: grp.ot_early_threshold_min,
-                ot_count_from: grp.ot_count_from,
-                ot_snap_mode: normalizeOtSnapMode(grp.ot_snap_mode),
-                ot_block_min: normalizeOtBlockMin(grp.ot_block_min),
-                ot_snap_at_min: clampOtSnapAtMin(grp.ot_snap_at_min, grp.ot_block_min),
-                perks: (grp.perks || []).slice()
+                custom_grace_override: rHasCustomGrace,
+                grace_min: (rHasCustomGrace && r.grace_min != null) ? r.grace_min : grpGraceIn,
+                early_leave_grace_min: (rHasCustomGrace && (r.early_leave_grace_min != null || r.grace_min != null))
+                  ? (r.early_leave_grace_min != null ? r.early_leave_grace_min : r.grace_min)
+                  : grpGraceOut,
+                note: ''
               });
               timelineChanged = true;
             }
-          });
-        }
-        const matchPrimary = normalizePolicyGroupIdAlias(r.policy_group_id) === id && !touchedKeys.has(norm(rk));
-        if (!matchPrimary && !timelineChanged) return;
-        if (matchPrimary) {
+            r.policy_timeline = nextTl;
+          } else if (splitRes.changed) {
+            r.policy_timeline = nextTl;
+          }
           Object.assign(r, {
             policy_group_id: grp.id,
             custom_policy_override: false,
             custom_math_override: false,
+            custom_grace_override: rHasCustomGrace,
+            ...(!rHasCustomGrace ? { grace_min: grpGraceIn, early_leave_grace_min: grpGraceOut } : {}),
             late_penalty_mode: grp.late_penalty_mode,
             late_brackets: normalizeLateBrackets(grp.late_brackets),
             late_below_bracket_mode: normalizeLateBelowBracketMode(grp.late_below_bracket_mode),
@@ -188118,30 +189719,39 @@
             ot_snap_at_min: clampOtSnapAtMin(grp.ot_snap_at_min, grp.ot_block_min),
             perks: (grp.perks || []).slice()
           });
+        } else if (splitRes.changed) {
+          r.policy_timeline = nextTl;
         }
+        if (timelineChanged) r.policy_timeline_updated_at = nowIso;
         r.updated_at = _nextWsUpdatedIso(r.updated_at);
+        touchedKeys.add(rkNorm);
+        if (!_POLICY_SIM_SANDBOX) recalcStaffTodayPunchAndAttendance(r.staff || rk);
       });
     }
     saveLocalAuthAndRecords();
-    const syncPromise = postWorkScheduleMutation({ op: 'delete_policy_group', id, item: tombEntry });
-    const dispatchSecondaryPolWrites = () => {
+    const wsMutPromise = postWorkScheduleMutation({ op: 'delete_policy_group', id, item: tombEntry });
+    const dispatchSecondaryPolWrites = async () => {
+      const revWrites = [];
       revertedOnDeleteCos.forEach(coKey => {
         const revDef = ws.companyPolicyDefaults && ws.companyPolicyDefaults[coKey];
         if (revDef && typeof revDef === 'object') {
-          postWorkScheduleMutation({
+          revWrites.push(postWorkScheduleMutation({
             op: 'set_company_policy_default',
             company: revDef.company || coKey,
             group_id: revDef.group_id,
             policy_timeline: Array.isArray(revDef.policy_timeline) ? revDef.policy_timeline : [],
-            policy_timeline_updated_at: revDef.policy_timeline_updated_at || nowIso,
-            updated_at: nowIso
-          });
+            policy_timeline_updated_at: revDef.policy_timeline_updated_at || revDef.updated_at || nowIso,
+            updated_at: revDef.updated_at || nowIso
+          }));
         }
       });
-      syncWithCloud(true);
+      if (revWrites.length) await Promise.allSettled(revWrites);
+      await syncWithCloud(true);
+      if (syncInFlight) await syncInFlight;
     };
-    if (syncPromise && typeof syncPromise.then === 'function') {
-      syncPromise.then(srvRes => {
+    let syncPromise;
+    if (wsMutPromise && typeof wsMutPromise.then === 'function') {
+      syncPromise = wsMutPromise.then(async srvRes => {
         if (srvRes && srvRes.ok === false && !srvRes.local) {
           ws.policyGroups = snapPg;
           ws.companyPolicyDefaults = snapCpd;
@@ -188151,19 +189761,20 @@
           saveLocalAuthAndRecords();
           if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen) refreshPayrollPolicySectionInPlace();
           else if (STATE.view === 'kiosks') renderApp();
-          return;
+          return srvRes;
         }
-        dispatchSecondaryPolWrites();
+        await dispatchSecondaryPolWrites();
+        return srvRes;
       }).catch(() => {});
     } else {
-      dispatchSecondaryPolWrites();
+      syncPromise = dispatchSecondaryPolWrites().then(() => wsMutPromise);
     }
     return { ok: true, touchedCount: touchedKeys.size, syncPromise };
   }
 
   function reorderPolicyGroups(orderedIds = [], companyOpt = '') {
     if (!canEditPolicyGroupsCatalog()) {
-      return { ok: false, error: 'Full-group scheduling rights are required to reorder Attendance & OT Policies' };
+      return { ok: false, error: 'Full-group scheduling rights are required to reorder Policy & Perks Groups' };
     }
     const reqOrder = (Array.isArray(orderedIds) ? orderedIds : []).map(x => String(x || '').trim()).filter(Boolean);
     if (!reqOrder.length) return { ok: false, error: 'Order list is required' };
@@ -188302,6 +189913,20 @@
              && (Boolean(rule.custom_grace_override) || !rawEntry || !('custom_grace_override' in rawEntry)))
       );
       hasStaffCustomGrace = winHasCustomGrace;
+      const winGrpGraceIn = parseRequiredGraceMin(resolvedGrp.grace_min, 10, 180);
+      const winGrpGraceOut = parseRequiredGraceMin(resolvedGrp.early_leave_grace_min, winGrpGraceIn, 180);
+      const effWinGraceIn = winHasCustomGrace
+        ? parseRequiredGraceMin(matchedStaffWin.grace_min != null ? matchedStaffWin.grace_min : rule.grace_min, winGrpGraceIn, 180)
+        : winGrpGraceIn;
+      const effWinGraceOut = winHasCustomGrace
+        ? parseRequiredGraceMin(
+            matchedStaffWin.early_leave_grace_min != null
+              ? matchedStaffWin.early_leave_grace_min
+              : (matchedStaffWin.grace_min != null ? matchedStaffWin.grace_min : rule.early_leave_grace_min),
+            effWinGraceIn,
+            180
+          )
+        : winGrpGraceOut;
       effectiveRule = Object.assign({}, rule, {
         policy_group_id: grpId,
         late_penalty_mode: matchedStaffWin.late_penalty_mode || resolvedGrp.late_penalty_mode || rule.late_penalty_mode,
@@ -188312,10 +189937,8 @@
         ot_multiplier: matchedStaffWin.ot_multiplier != null ? matchedStaffWin.ot_multiplier : (resolvedGrp.ot_multiplier != null ? resolvedGrp.ot_multiplier : rule.ot_multiplier),
         ot_mode: matchedStaffWin.ot_mode || resolvedGrp.ot_mode || rule.ot_mode,
         ot_max_hours: resolvedGrp.ot_max_hours != null ? resolvedGrp.ot_max_hours : rule.ot_max_hours,
-        grace_min: (winHasCustomGrace && matchedStaffWin.grace_min != null) ? matchedStaffWin.grace_min : rule.grace_min,
-        early_leave_grace_min: (winHasCustomGrace && matchedStaffWin.early_leave_grace_min != null)
-          ? matchedStaffWin.early_leave_grace_min
-          : ((winHasCustomGrace && matchedStaffWin.grace_min != null) ? matchedStaffWin.grace_min : rule.early_leave_grace_min),
+        grace_min: effWinGraceIn,
+        early_leave_grace_min: effWinGraceOut,
         no_clock_out_rule: resolvedGrp.no_clock_out_rule || rule.no_clock_out_rule,
         vacation_days: resolvedGrp.vacation_days != null ? resolvedGrp.vacation_days : rule.vacation_days,
         sick_days: resolvedGrp.sick_days != null ? resolvedGrp.sick_days : rule.sick_days,
@@ -188340,9 +189963,15 @@
       otSnapMode = hasCustomMath && rule.ot_snap_mode != null ? normalizeOtSnapMode(rule.ot_snap_mode) : normalizeOtSnapMode(grpAtDate.ot_snap_mode);
       otBlockMin = hasCustomMath && rule.ot_block_min != null ? normalizeOtBlockMin(rule.ot_block_min) : normalizeOtBlockMin(grpAtDate.ot_block_min);
       otSnapAtMin = hasCustomMath && rule.ot_snap_at_min != null ? clampOtSnapAtMin(rule.ot_snap_at_min, otBlockMin) : clampOtSnapAtMin(grpAtDate.ot_snap_at_min, otBlockMin);
+      const grpGraceIn = parseRequiredGraceMin(grpAtDate.grace_min, 10, 180);
+      const grpGraceOut = parseRequiredGraceMin(grpAtDate.early_leave_grace_min, grpGraceIn, 180);
+      const effCustGraceIn = hasStaffCustomGrace ? parseRequiredGraceMin(rule.grace_min, grpGraceIn, 180) : grpGraceIn;
+      const effCustGraceOut = hasStaffCustomGrace ? parseRequiredGraceMin(rule.early_leave_grace_min, effCustGraceIn, 180) : grpGraceOut;
       effectiveRule = hasCustomPolicy
         ? Object.assign({}, rule, {
             policy_group_id: grpId,
+            grace_min: effCustGraceIn,
+            early_leave_grace_min: effCustGraceOut,
             math_mode: mathMode,
             ot_threshold_min: otThreshMin,
             ot_early_threshold_min: otEarlyThreshMin,
@@ -188361,8 +189990,8 @@
             ot_multiplier: grpAtDate.ot_multiplier != null ? grpAtDate.ot_multiplier : rule.ot_multiplier,
             ot_mode: grpAtDate.ot_mode || rule.ot_mode,
             ot_max_hours: grpAtDate.ot_max_hours != null ? grpAtDate.ot_max_hours : rule.ot_max_hours,
-            grace_min: rule.grace_min,
-            early_leave_grace_min: rule.early_leave_grace_min,
+            grace_min: effCustGraceIn,
+            early_leave_grace_min: effCustGraceOut,
             no_clock_out_rule: grpAtDate.no_clock_out_rule || rule.no_clock_out_rule,
             vacation_days: grpAtDate.vacation_days != null ? grpAtDate.vacation_days : rule.vacation_days,
             sick_days: grpAtDate.sick_days != null ? grpAtDate.sick_days : rule.sick_days,
@@ -188376,7 +190005,16 @@
             ot_snap_at_min: otSnapAtMin
           });
     } else {
-      const inferredGrpId = normalizePolicyGroupIdAlias(rule.policy_group_id || inferDefaultPolicyGroupId(staffName, effCo, rawEntry) || coResolved.id);
+      const hasDatedRawRule = Boolean(rawEntry && !rawEntry.reset_default);
+      const explicitRawPgId = (hasDatedRawRule && rawEntry.policy_group_id)
+        ? normalizePolicyGroupIdAlias(rawEntry.policy_group_id)
+        : '';
+      const validRawPgAtDate = (explicitRawPgId && !_getVoidedPolicyGroupIds(dStr).has(explicitRawPgId))
+        ? explicitRawPgId
+        : '';
+      const inferredGrpId = hasDatedRawRule
+        ? normalizePolicyGroupIdAlias(validRawPgAtDate || inferDefaultPolicyGroupId(staffName, effCo, rawEntry, null, dStr) || coResolved.id)
+        : normalizePolicyGroupIdAlias(inferDefaultPolicyGroupId(staffName, effCo, rawEntry, getStaffContractProfile(staffName, effCo, dStr), dStr) || coResolved.id);
       const followsCoGroup = Boolean((rawEntry && rawEntry.follows_company_default) || inferredGrpId === baseCoDefId);
       if (coResolved.window) {
         sourceScope = 'company_timeline';
@@ -188389,6 +190027,10 @@
         otSnapMode = coResolved.window.ot_snap_mode != null ? normalizeOtSnapMode(coResolved.window.ot_snap_mode) : normalizeOtSnapMode(resolvedGrp.ot_snap_mode);
         otBlockMin = coResolved.window.ot_block_min != null ? normalizeOtBlockMin(coResolved.window.ot_block_min) : normalizeOtBlockMin(resolvedGrp.ot_block_min);
         otSnapAtMin = coResolved.window.ot_snap_at_min != null ? clampOtSnapAtMin(coResolved.window.ot_snap_at_min, otBlockMin) : clampOtSnapAtMin(resolvedGrp.ot_snap_at_min, otBlockMin);
+        const coGrpGraceIn = parseRequiredGraceMin(resolvedGrp.grace_min, 10, 180);
+        const coGrpGraceOut = parseRequiredGraceMin(resolvedGrp.early_leave_grace_min, coGrpGraceIn, 180);
+        const effCoGraceIn = hasStaffCustomGrace ? parseRequiredGraceMin(rule.grace_min, coGrpGraceIn, 180) : coGrpGraceIn;
+        const effCoGraceOut = hasStaffCustomGrace ? parseRequiredGraceMin(rule.early_leave_grace_min, effCoGraceIn, 180) : coGrpGraceOut;
         effectiveRule = Object.assign({}, rule, {
           policy_group_id: grpId,
           late_penalty_mode: resolvedGrp.late_penalty_mode || rule.late_penalty_mode,
@@ -188399,8 +190041,8 @@
           ot_multiplier: resolvedGrp.ot_multiplier != null ? resolvedGrp.ot_multiplier : rule.ot_multiplier,
           ot_mode: resolvedGrp.ot_mode || rule.ot_mode,
           ot_max_hours: resolvedGrp.ot_max_hours != null ? resolvedGrp.ot_max_hours : rule.ot_max_hours,
-          grace_min: rule.grace_min,
-          early_leave_grace_min: rule.early_leave_grace_min,
+          grace_min: effCoGraceIn,
+          early_leave_grace_min: effCoGraceOut,
           no_clock_out_rule: resolvedGrp.no_clock_out_rule || rule.no_clock_out_rule,
           vacation_days: resolvedGrp.vacation_days != null ? resolvedGrp.vacation_days : rule.vacation_days,
           sick_days: resolvedGrp.sick_days != null ? resolvedGrp.sick_days : rule.sick_days,
@@ -188426,6 +190068,10 @@
         if (resolvedGrp.activeVersion) {
           sourceScope = 'policy_group_version';
           const av = resolvedGrp.activeVersion;
+          const avGraceIn = parseRequiredGraceMin(av.grace_min != null ? av.grace_min : resolvedGrp.grace_min, 10, 180);
+          const avGraceOut = parseRequiredGraceMin(av.early_leave_grace_min != null ? av.early_leave_grace_min : resolvedGrp.early_leave_grace_min, avGraceIn, 180);
+          const effAvGraceIn = hasStaffCustomGrace ? parseRequiredGraceMin(rule.grace_min, avGraceIn, 180) : avGraceIn;
+          const effAvGraceOut = hasStaffCustomGrace ? parseRequiredGraceMin(rule.early_leave_grace_min, effAvGraceIn, 180) : avGraceOut;
           effectiveRule = Object.assign({}, rule, {
             policy_group_id: grpId,
             late_penalty_mode: av.late_penalty_mode || resolvedGrp.late_penalty_mode || rule.late_penalty_mode,
@@ -188436,8 +190082,8 @@
             ot_multiplier: av.ot_multiplier != null ? av.ot_multiplier : (resolvedGrp.ot_multiplier != null ? resolvedGrp.ot_multiplier : rule.ot_multiplier),
             ot_mode: av.ot_mode || resolvedGrp.ot_mode || rule.ot_mode,
             ot_max_hours: av.ot_max_hours != null ? av.ot_max_hours : (resolvedGrp.ot_max_hours != null ? resolvedGrp.ot_max_hours : rule.ot_max_hours),
-            grace_min: rule.grace_min,
-            early_leave_grace_min: rule.early_leave_grace_min,
+            grace_min: effAvGraceIn,
+            early_leave_grace_min: effAvGraceOut,
             no_clock_out_rule: av.no_clock_out_rule || resolvedGrp.no_clock_out_rule || rule.no_clock_out_rule,
             vacation_days: av.vacation_days != null ? av.vacation_days : (resolvedGrp.vacation_days != null ? resolvedGrp.vacation_days : rule.vacation_days),
             sick_days: av.sick_days != null ? av.sick_days : (resolvedGrp.sick_days != null ? resolvedGrp.sick_days : rule.sick_days),
@@ -188452,6 +190098,10 @@
           });
         } else {
           sourceScope = 'company_default';
+          const defGrpGraceIn = parseRequiredGraceMin(resolvedGrp.grace_min, 10, 180);
+          const defGrpGraceOut = parseRequiredGraceMin(resolvedGrp.early_leave_grace_min, defGrpGraceIn, 180);
+          const effDefGraceIn = hasStaffCustomGrace ? parseRequiredGraceMin(rule.grace_min, defGrpGraceIn, 180) : defGrpGraceIn;
+          const effDefGraceOut = hasStaffCustomGrace ? parseRequiredGraceMin(rule.early_leave_grace_min, effDefGraceIn, 180) : defGrpGraceOut;
           effectiveRule = Object.assign({}, rule, {
             policy_group_id: grpId,
             late_penalty_mode: resolvedGrp.late_penalty_mode || rule.late_penalty_mode,
@@ -188462,8 +190112,8 @@
             ot_multiplier: resolvedGrp.ot_multiplier != null ? resolvedGrp.ot_multiplier : rule.ot_multiplier,
             ot_mode: resolvedGrp.ot_mode || rule.ot_mode,
             ot_max_hours: resolvedGrp.ot_max_hours != null ? resolvedGrp.ot_max_hours : rule.ot_max_hours,
-            grace_min: rule.grace_min,
-            early_leave_grace_min: rule.early_leave_grace_min,
+            grace_min: effDefGraceIn,
+            early_leave_grace_min: effDefGraceOut,
             no_clock_out_rule: resolvedGrp.no_clock_out_rule || rule.no_clock_out_rule,
             vacation_days: resolvedGrp.vacation_days != null ? resolvedGrp.vacation_days : rule.vacation_days,
             sick_days: resolvedGrp.sick_days != null ? resolvedGrp.sick_days : rule.sick_days,
@@ -188477,18 +190127,6 @@
             ot_snap_at_min: otSnapAtMin
           });
         }
-      }
-    }
-
-    if (!hasStaffCustomGrace && effectiveRule && rule && rule.shift_id && rule.shift_id !== 'custom') {
-      const shAtDate = resolveShiftAtDate(rule.shift_id, effCo, dStr);
-      if (shAtDate) {
-        const shDateIn = shAtDate.grace_min != null ? Number(shAtDate.grace_min) : effectiveRule.grace_min;
-        const shDateOut = shAtDate.early_leave_grace_min != null
-          ? Number(shAtDate.early_leave_grace_min)
-          : (shAtDate.grace_min != null ? shDateIn : effectiveRule.early_leave_grace_min);
-        effectiveRule.grace_min = shDateIn;
-        effectiveRule.early_leave_grace_min = shDateOut;
       }
     }
 
@@ -188873,7 +190511,7 @@
     const today = todayISO();
 
     if (mode === 'policy_group' && !canEditPolicyGroupsCatalog()) {
-      return { ok: false, error: 'Full-group scheduling rights are required to edit Attendance & OT Policies' };
+      return { ok: false, error: 'Full-group scheduling rights are required to edit Policy & Perks Groups' };
     }
     if (mode === 'company_default' && !canEditShiftsAndRules(null, spec.company || '')) {
       return { ok: false, error: 'You do not have rights to update policy defaults for this company' };
@@ -188967,6 +190605,16 @@
       const grpIdN = normalizePolicyGroupIdAlias(pgPayloadRaw.forked_from_group_id || pgPayloadRaw.id);
       const coScope = pgPayloadRaw.company && !/^all/i.test(String(pgPayloadRaw.company)) ? norm(pgPayloadRaw.company) : '';
       const isNarrowing = !pgPayloadRaw.forked_from_group_id && Boolean(coScope && coScope !== norm('All Companies') && coScope !== norm('All BUs'));
+      const curSimGrp = resolvePolicyGroupAtDate(grpIdN, coScope || '', startD);
+      const curSimGraceIn = parseRequiredGraceMin(curSimGrp && curSimGrp.grace_min, 10, 180);
+      const curSimGraceOut = parseRequiredGraceMin(curSimGrp && curSimGrp.early_leave_grace_min, curSimGraceIn, 180);
+      const rawSimGraceIn = pgPayloadRaw.grace_min != null ? pgPayloadRaw.grace_min : pgPayloadRaw.late_grace_min;
+      const nextSimGraceIn = rawSimGraceIn != null ? parseRequiredGraceMin(rawSimGraceIn, curSimGraceIn, 180) : curSimGraceIn;
+      const nextSimGraceOut = pgPayloadRaw.early_leave_grace_min != null
+        ? parseRequiredGraceMin(pgPayloadRaw.early_leave_grace_min, nextSimGraceIn, 180)
+        : (rawSimGraceIn != null ? nextSimGraceIn : curSimGraceOut);
+      const simGraceChanged = nextSimGraceIn !== curSimGraceIn || nextSimGraceOut !== curSimGraceOut;
+      const isSimInsulated = ov => Boolean(ov.timelineCoversSpan || (ov.hasCustomPolicy && ov.hasCustomMath && (!simGraceChanged || ov.hasCustomGrace)));
       const bfSimSet = (!isNarrowing && Array.isArray(pgPayloadRaw.backfillScopeCompanies) && pgPayloadRaw.backfillScopeCompanies.length)
         ? new Set(pgPayloadRaw.backfillScopeCompanies.map(c => norm(canonCompany(c))).filter(Boolean))
         : null;
@@ -188979,7 +190627,7 @@
         const raw = getStaffRuleEntry(s.name, s.company).raw || null;
         const rule = getStaffWorkRule(s.name, s.company);
         const ov = _getStaffGroupOverrideFlags(raw, grpIdN, startD, simSpanEnd, s.company);
-        if (normalizePolicyGroupIdAlias(rule.policy_group_id) === grpIdN && ov.isFullOverride) {
+        if (normalizePolicyGroupIdAlias(rule.policy_group_id) === grpIdN && isSimInsulated(ov)) {
           overriddenStaff.push({ staff: s.name, company: s.company, reason: 'custom_rule' });
         }
       });
@@ -188992,7 +190640,7 @@
           seenSimPairs.add(pk);
           const ov = _getStaffGroupOverrideFlags(r, grpIdN, startD, simSpanEnd, r.company);
           const rGid = normalizePolicyGroupIdAlias(r.policy_group_id || getStaffWorkRule(r.staff, r.company).policy_group_id);
-          if (rGid === grpIdN && ov.isFullOverride) {
+          if (rGid === grpIdN && isSimInsulated(ov)) {
             overriddenStaff.push({ staff: r.staff, company: r.company, reason: 'custom_rule' });
           }
         });
@@ -189118,7 +190766,7 @@
         const pgPayload = Object.assign({}, pgPayloadRaw, { skipAttBackfill: true, deferSync: true });
         const simRes = savePolicyGroup(pgPayload);
         if (!simRes || !simRes.ok) {
-          return { ok: false, error: (simRes && simRes.error) || 'Could not simulate Attendance & OT Policy changes' };
+          return { ok: false, error: (simRes && simRes.error) || 'Could not simulate Policy & Perks Group changes' };
         }
         const targetDefCo = String(spec.targetDefCo || '').trim();
         const singleBfCo = (!pgPayload.company || /^all/i.test(String(pgPayload.company)))
@@ -191689,7 +193337,35 @@
       }
     });
     bestByCode.forEach((entry, code) => {
-      if (entry.rec && entry.rec.voided) out.set(code, entry.ts);
+      if (entry.rec && entry.rec.voided) {
+        let latestNonVoidTs = '';
+        (ws.shiftTypes || []).forEach(s => {
+          if (!s || s.voided) return;
+          const sCoN = norm(s.company || '');
+          if (coNorm && sCoN && sCoN !== allBUsN && sCoN !== allCosN && sCoN !== coNorm) return;
+          if (normalizeShiftCodeAlias(s.id || s.shift_code || '') !== code) return;
+          const sTs = String(s.updated_at || '');
+          if (sTs > latestNonVoidTs) latestNonVoidTs = sTs;
+        });
+        let effDate = String(entry.rec.voided_effective_date || '').slice(0, 10);
+        (ws.shiftTypes || []).forEach(s => {
+          if (!s || !s.voided) return;
+          const sCoN = norm(s.company || '');
+          if (coNorm && sCoN && sCoN !== allBUsN && sCoN !== allCosN && sCoN !== coNorm) return;
+          if (normalizeShiftCodeAlias(s.id || s.shift_code || '') !== code) return;
+          const sTs = String(s.updated_at || '');
+          if (latestNonVoidTs && sTs <= latestNonVoidTs) return;
+          const dVal = String(s.voided_effective_date || '').slice(0, 10);
+          if (dVal && (!effDate || dVal < effDate)) effDate = dVal;
+        });
+        out.set(code, entry.ts);
+        if (!out.info) out.info = new Map();
+        out.info.set(code, {
+          ts: entry.ts,
+          effectiveDate: effDate,
+          rec: entry.rec
+        });
+      }
     });
     return out;
   }
@@ -191726,7 +193402,8 @@
       || parseOptionalGraceMin(satSpec.grace_min) != null
       || parseOptionalGraceMin(satSpec.early_leave_grace_min) != null
     ));
-    const graceM = parseRequiredGraceMin(base.grace_min, 10, 180);
+    const rawBaseGraceIn = base.grace_min != null ? base.grace_min : base.late_grace_min;
+    const graceM = parseRequiredGraceMin(rawBaseGraceIn, 10, 180);
     const earlyGraceM = parseRequiredGraceMin(base.early_leave_grace_min, graceM, 180);
     const excSummary = formatShiftExceptionsSummary(pruneDayTimingsToWorkdays(dayTimings, daysArr), dateTimings, effStart, effEnd);
     return {
@@ -191768,6 +193445,7 @@
       sort_order_updated_at: String(base.sort_order_updated_at || ''),
       content_updated_at: String(base.content_updated_at || ''),
       voided: Boolean(base.voided),
+      voided_effective_date: base.voided ? String(base.voided_effective_date || '').slice(0, 10) : '',
       updated_at: String(base.updated_at || '')
     };
   }
@@ -192345,10 +194023,12 @@
       const maxOrd = curVisibleShifts.reduce((mx, s) => Math.max(mx, s.sort_order != null ? Number(s.sort_order) : -1), -1);
       nextSortOrder = maxOrd + 1;
     }
+    const effStart = String(spec.start_date || todayISO()).slice(0, 10);
     const normalized = normalizeShiftTypeObj(Object.assign({}, prevBase || {}, spec, {
       id: shiftCode,
       shift_code: shiftCode,
       company: co,
+      start_date: String(spec.start_date || (prevBase && prevBase.start_date) || effStart).slice(0, 10),
       _orderOnly: false,
       _sortOnlyReorder: false,
       sort_order: nextSortOrder,
@@ -192366,7 +194046,6 @@
     else ws.shiftTypes.push(normalized);
 
     // Also persist/update in SEED.records.work_shifts & STATE.customRecords.work_shifts with chronological effective date & backfill
-    const effStart = String(spec.start_date || todayISO()).slice(0, 10);
     const effEnd = String(spec.end_date || '').slice(0, 10);
     if (!Array.isArray(STATE.customRecords.work_shifts)) STATE.customRecords.work_shifts = [];
     const pool = (SEED.records && SEED.records.work_shifts) || [];
@@ -192621,11 +194300,13 @@
     `;
   }
 
-  // One floating preview at a time, anchored to the armed delete button. Fixed position so it works inside cards
+  // Shared "who is affected" preview for any armed (two-click) destructive button: one floating preview at a time,
+  // anchored to the armed button (which carries data-armed="1" while armed). Fixed position so it works inside cards
   // and modal footers alike; it closes when its button disarms or leaves the page (navigation, kiosk lock, re-render),
   // the page scrolls (not the preview itself) or the window resizes. `anchor` limits a hide to that button's preview.
+  // Callers build the body HTML (English source; the i18n engine translates it in place) from a read-only impact.
   let _attDelImpactPop = null;
-  function hideTemplateDeleteImpact(anchor = null) {
+  function hideArmedImpactPop(anchor = null) {
     if (_attDelImpactPop && (!anchor || _attDelImpactPop._anchor === anchor)) {
       const p = _attDelImpactPop;
       _attDelImpactPop = null;
@@ -192635,38 +194316,70 @@
       if (p.parentNode) p.parentNode.removeChild(p);
     }
   }
+  function hideTemplateDeleteImpact(anchor = null) {
+    hideArmedImpactPop(anchor);
+  }
   function showTemplateDeleteImpact(anchorBtn, impact) {
-    hideTemplateDeleteImpact();
+    showArmedImpactPop(anchorBtn, renderTemplateDeleteImpactHtml(impact));
+  }
+  function showArmedImpactPop(anchorBtn, bodyHtml, opts = {}) {
+    hideArmedImpactPop();
     if (!anchorBtn || !document.body.contains(anchorBtn)) return;
     const pop = document.createElement('div');
-    pop.className = 'att-del-impact-pop no-print';
+    pop.className = `att-del-impact-pop no-print${opts.wide ? ' is-wide' : ''}`;
     pop.id = 'attDelImpactPop';
+    if (opts.kind) pop.setAttribute('data-impact-kind', String(opts.kind));
     pop.setAttribute('role', 'status');
     pop.setAttribute('aria-live', 'polite');
-    pop.innerHTML = renderTemplateDeleteImpactHtml(impact);
+    pop.innerHTML = bodyHtml;
     document.body.appendChild(pop);
-    const r = anchorBtn.getBoundingClientRect();
-    const vw = document.documentElement.clientWidth || window.innerWidth;
-    const vh = window.innerHeight;
-    const pw = pop.offsetWidth;
-    const ph = pop.offsetHeight;
-    const isRtl = document.documentElement.getAttribute('dir') === 'rtl';
-    let left = isRtl ? r.left : r.right - pw;
-    left = Math.max(16, Math.min(left, vw - pw - 16));
-    let top = r.bottom + 6;
-    if (top + ph > vh - 8 && r.top - ph - 6 > 8) top = r.top - ph - 6;
-    pop.style.left = `${Math.round(left)}px`;
-    pop.style.top = `${Math.round(Math.max(8, top))}px`;
+    // A button re-drawn while its tall dialog is scrolled elsewhere can sit off screen: bring it in first. The
+    // scroll that causes (within a short quiet window) moves the preview with it instead of closing it.
+    const vh0 = window.innerHeight;
+    const r0 = anchorBtn.getBoundingClientRect();
+    let quietUntil = 0;
+    if ((r0.top >= vh0 || r0.bottom <= 0) && typeof anchorBtn.scrollIntoView === 'function') {
+      anchorBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      quietUntil = Date.now() + 300;
+    }
+    const place = () => {
+      const r = anchorBtn.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const vh = window.innerHeight;
+      const pw = pop.offsetWidth;
+      const ph = pop.offsetHeight;
+      const isRtl = document.documentElement.getAttribute('dir') === 'rtl';
+      let left = isRtl ? r.left : r.right - pw;
+      left = Math.max(16, Math.min(left, vw - pw - 16));
+      let top = r.bottom + 6;
+      if (top + ph > vh - 8 && r.top - ph - 6 > 8) top = r.top - ph - 6;
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(Math.max(8, top))}px`;
+    };
+    place();
+    let placedAt = anchorBtn.getBoundingClientRect();
+    const shownAt = Date.now();
     pop._anchor = anchorBtn;
+    // Any scroll closes the preview, as before, except in its first moments when a scroll that leaves the armed
+    // button where it was is the re-render restoring a list's scroll position (or our own scroll-in above).
     pop._onMove = ev => {
       if (ev && ev.type === 'scroll' && ev.target && ev.target.nodeType === 1 && pop.contains(ev.target)) return;
-      hideTemplateDeleteImpact(anchorBtn);
+      if (ev && ev.type === 'scroll') {
+        const now = anchorBtn.getBoundingClientRect();
+        const unmoved = Math.abs(now.top - placedAt.top) <= 1 && Math.abs(now.left - placedAt.left) <= 1;
+        if (Date.now() < quietUntil || (unmoved && Date.now() - shownAt < 400)) {
+          place();
+          placedAt = now;
+          return;
+        }
+      }
+      hideArmedImpactPop(anchorBtn);
     };
     window.addEventListener('scroll', pop._onMove, true);
     window.addEventListener('resize', pop._onMove);
     pop._watch = setInterval(() => {
       if (!anchorBtn.isConnected || anchorBtn.dataset.armed !== '1' || STATE.kioskLocked || !anchorBtn.getClientRects().length) {
-        hideTemplateDeleteImpact(anchorBtn);
+        hideArmedImpactPop(anchorBtn);
       }
     }, 400);
     _attDelImpactPop = pop;
@@ -192814,11 +194527,26 @@
     const snapSr = JSON.parse(JSON.stringify(ws.staffRules || {}));
     const snapSeedWs = SEED && SEED.records && Array.isArray(SEED.records.work_shifts) ? JSON.parse(JSON.stringify(SEED.records.work_shifts)) : null;
     const snapCustWs = STATE && STATE.customRecords && Array.isArray(STATE.customRecords.work_shifts) ? JSON.parse(JSON.stringify(STATE.customRecords.work_shifts)) : null;
+    const today = todayISO();
+    const yesterday = shiftIsoDateByDays(today, -1);
     const prevCustom = idx >= 0 ? ws.shiftTypes[idx] : (tombAnyIdx >= 0 ? ws.shiftTypes[tombAnyIdx] : null);
-    const nowIso = _nextWsUpdatedIso(prevCustom && prevCustom.updated_at);
     const modStamp = nextMonotonicIso();
+    const minUpdatedSeed = (prevCustom && prevCustom.updated_at && prevCustom.updated_at > modStamp) ? prevCustom.updated_at : modStamp;
+    const nowIso = _nextWsUpdatedIso(minUpdatedSeed);
     const u = (typeof activeUser === 'function' && activeUser()) || {};
-    const tombBase = prevCustom || builtinDef || (customAllCoRec && explicitCo ? customAllCoRec : {});
+    const preDelCoShift = (!isDeletingUniversalCustom && delCo)
+      ? (getShiftTypes(delCo).find(s => s.id === normCode) || null)
+      : null;
+    const tombBase = prevCustom || preDelCoShift || builtinDef || (customAllCoRec && explicitCo ? customAllCoRec : {});
+    const candidateWsRows = isDeletingUniversalCustom
+      ? [
+          ...((SEED && SEED.records && SEED.records.work_shifts) || []),
+          ...STATE.customRecords.work_shifts
+        ].filter(r => r && !r.voided && (normalizeShiftCodeAlias(r.shift_code || r.shift_id || r.id || '') === normCode || String(r.id || '') === id))
+      : voidRows;
+    const existedBeforeToday = Boolean(builtinDef) || (candidateWsRows.length > 0
+      ? candidateWsRows.some(r => (!delCoNorm || norm(r.company || 'WTC') === delCoNorm) && (!r.start_date || String(r.start_date).slice(0, 10) < today))
+      : Boolean(tombBase && (!tombBase.start_date || String(tombBase.start_date).slice(0, 10) < today)));
     const tombShift = Object.assign({}, tombBase, {
       id: normCode || id,
       shift_code: normCode || id,
@@ -192826,6 +194554,7 @@
       _sortOnlyReorder: false,
       content_updated_at: nowIso,
       voided: true,
+      voided_effective_date: existedBeforeToday ? today : '',
       updated_at: nowIso
     });
     const tombstoneWsEntries = [];
@@ -192841,7 +194570,7 @@
     }
     if (isDeletingUniversalCustom) {
       ws.shiftTypes.forEach((entry, eIdx) => {
-        if (!entry || entry === tombShift) return;
+        if (!entry || entry === tombShift || entry.voided) return;
         const eCode = normalizeShiftCodeAlias(entry.shift_code || entry.id || '');
         if (String(entry.id || '') !== id && eCode !== normCode) return;
         const sibNow = _nextWsUpdatedIso(entry.updated_at || nowIso);
@@ -192851,6 +194580,7 @@
           _sortOnlyReorder: false,
           content_updated_at: sibNow,
           voided: true,
+          voided_effective_date: existedBeforeToday ? today : '',
           updated_at: sibNow
         });
         ws.shiftTypes[eIdx] = sibTomb;
@@ -192860,25 +194590,35 @@
     const postPairs = [];
     let voidedWsCount = 0;
     const sawDefaultVoidedInCo = new Set();
-    const rowsToVoid = isDeletingUniversalCustom
-      ? [
-          ...((SEED && SEED.records && SEED.records.work_shifts) || []),
-          ...STATE.customRecords.work_shifts
-        ].filter(r => r && !r.voided && (normalizeShiftCodeAlias(r.shift_code || r.shift_id || r.id || '') === normCode || String(r.id || '') === id))
-      : voidRows;
+    const hadPriorDefaultByCo = new Map();
+    const rowsToVoid = candidateWsRows;
     rowsToVoid.forEach(r => {
       if (r.voided) return;
       if (delCoNorm && norm(r.company || 'WTC') !== delCoNorm) return;
       const rCoN = norm(r.company || 'WTC');
-      if (r.is_bu_default === true || r.is_bu_default === 'Yes' || r.is_bu_default === 1) {
-        sawDefaultVoidedInCo.add(rCoN);
+      const rStart = String(r.start_date || '2025-01-01').slice(0, 10);
+      const rEnd = String(r.end_date || '').slice(0, 10);
+      const rIsDef = (r.is_bu_default === true || r.is_bu_default === 'Yes' || r.is_bu_default === 1);
+      if (rIsDef && rStart < today) hadPriorDefaultByCo.set(rCoN, true);
+      if (rEnd && rEnd < today) return;
+      if (rIsDef) sawDefaultVoidedInCo.add(rCoN);
+      if (rStart < today) {
+        r.end_date = yesterday;
+        r._explicitEnd = true;
+        r._reopenedExplicitly = false;
+        r._auto_closed_by_id = '';
+        r.modified_by = u.full_name || u.email || 'admin';
+        r.modified_by_email = u.email || '';
+        stampWorkShiftRowModified(r, modStamp);
+        hydrateWorkShiftRowComputed(r);
+      } else {
+        r.voided = true;
+        r.voided_at = modStamp;
+        r.voided_by = u.full_name || u.email || 'admin';
+        r.voided_by_email = u.email || '';
+        r.void_reason = 'Removed shift type template';
+        stampWorkShiftRowModified(r, modStamp);
       }
-      r.voided = true;
-      r.voided_at = modStamp;
-      r.voided_by = u.full_name || u.email || 'admin';
-      r.voided_by_email = u.email || '';
-      r.void_reason = 'Removed shift type template';
-      stampWorkShiftRowModified(r, modStamp);
       if (r.id) {
         const ci = STATE.customRecords.work_shifts.findIndex(x => x && String(x.id) === String(r.id));
         if (ci >= 0) Object.assign(STATE.customRecords.work_shifts[ci], r);
@@ -192908,16 +194648,105 @@
           && norm(r.company || 'WTC') === coN
           && normalizeShiftCodeAlias(r.shift_code || r.shift_id || '') === nextDef.id
         );
+        const hadPriorDefBeforeToday = Boolean(hadPriorDefaultByCo.get(coN) || existedBeforeToday);
+        const upsertWsCustomAndPost = rowObj => {
+          const ci = STATE.customRecords.work_shifts.findIndex(x => x && String(x.id) === String(rowObj.id));
+          if (ci >= 0) Object.assign(STATE.customRecords.work_shifts[ci], rowObj);
+          else STATE.customRecords.work_shifts.unshift(Object.assign({}, rowObj));
+          postPairs.push(['work_shifts', Object.assign({}, rowObj)]);
+        };
         if (existingPromo) {
-          existingPromo.is_bu_default = true;
-          stampWorkShiftRowModified(existingPromo, modStamp);
-          hydrateWorkShiftRowComputed(existingPromo);
-          const ci = STATE.customRecords.work_shifts.findIndex(x => x && String(x.id) === String(existingPromo.id));
-          if (ci >= 0) Object.assign(STATE.customRecords.work_shifts[ci], existingPromo);
-          else STATE.customRecords.work_shifts.unshift(Object.assign({}, existingPromo));
-          postPairs.push(['work_shifts', Object.assign({}, existingPromo)]);
+          const promoStart = String(existingPromo.start_date || '2025-01-01').slice(0, 10);
+          const promoEnd = String(existingPromo.end_date || '').slice(0, 10);
+          if (hadPriorDefBeforeToday && promoStart < today) {
+            existingPromo.end_date = yesterday;
+            existingPromo._explicitEnd = true;
+            existingPromo._reopenedExplicitly = false;
+            existingPromo._auto_closed_by_id = '';
+            existingPromo.is_bu_default = false;
+            stampWorkShiftRowModified(existingPromo, modStamp);
+            hydrateWorkShiftRowComputed(existingPromo);
+            upsertWsCustomAndPost(existingPromo);
+            const promoRowId = `ws_${coN.replace(/[^a-z0-9]+/g, '')}_${nextDef.id}_${today.replace(/-/g, '')}`;
+            const promoTodayRow = hydrateWorkShiftRowComputed(Object.assign({}, existingPromo, {
+              id: promoRowId,
+              company: coName,
+              shift_code: nextDef.id,
+              shift_id: nextDef.id,
+              is_bu_default: true,
+              _explicitEnd: false,
+              _reopenedExplicitly: false,
+              _auto_closed_by_id: '',
+              start_date: today,
+              end_date: (promoEnd && promoEnd >= today) ? promoEnd : '',
+              date: today,
+              rep_date: today,
+              source: 'app',
+              entered_by: u.full_name || u.email || 'admin',
+              entered_by_email: u.email || '',
+              entered_at: nowIso,
+              voided: false
+            }));
+            stampWorkShiftRowModified(promoTodayRow, modStamp, '');
+            const existingToday = pool.find(r => r && !r.voided && String(r.id) === promoRowId);
+            if (existingToday) Object.assign(existingToday, promoTodayRow);
+            else if (SEED && SEED.records && Array.isArray(SEED.records.work_shifts)) SEED.records.work_shifts.unshift(promoTodayRow);
+            upsertWsCustomAndPost(promoTodayRow);
+          } else {
+            existingPromo.is_bu_default = true;
+            stampWorkShiftRowModified(existingPromo, modStamp);
+            hydrateWorkShiftRowComputed(existingPromo);
+            upsertWsCustomAndPost(existingPromo);
+          }
         } else {
-          const effDt = String(nextDef.start_date || '2025-01-01').slice(0, 10);
+          const baseStart = String(nextDef.start_date || '2025-01-01').slice(0, 10);
+          const baseEnd = String(nextDef.end_date || '').slice(0, 10);
+          const splitOnPromote = Boolean(hadPriorDefBeforeToday && baseStart < today);
+          if (splitOnPromote) {
+            const histRow = hydrateWorkShiftRowComputed({
+              id: `ws_${coN.replace(/[^a-z0-9]+/g, '')}_${nextDef.id}_${baseStart.replace(/-/g, '')}`,
+              company: coName,
+              shift_code: nextDef.id,
+              shift_id: nextDef.id,
+              name: nextDef.name,
+              short: nextDef.short,
+              is_bu_default: false,
+              _explicitEnd: true,
+              split_enabled: Boolean(nextDef.split_enabled),
+              split_start_1: nextDef.split_start_1 || nextDef.start_time,
+              split_end_1: nextDef.split_end_1 || nextDef.end_time,
+              split_start_2: nextDef.split_start_2 || '19:00',
+              split_end_2: nextDef.split_end_2 || '23:00',
+              start_time: nextDef.start_time,
+              end_time: nextDef.end_time,
+              hours: nextDef.hours,
+              overnight: nextDef.overnight,
+              days: Array.isArray(nextDef.days) ? nextDef.days.slice() : [1, 2, 3, 4, 5, 6],
+              grace_min: nextDef.grace_min,
+              early_leave_grace_min: nextDef.early_leave_grace_min,
+              sat_diff_enabled: nextDef.sat_diff_enabled,
+              sat_start_time: nextDef.sat_start_time,
+              sat_end_time: nextDef.sat_end_time,
+              day_timings: nextDef.day_timings || {},
+              date_timings: nextDef.date_timings || [],
+              start_date: baseStart,
+              end_date: yesterday,
+              date: baseStart,
+              rep_date: baseStart,
+              tone: nextDef.tone || 'amber',
+              source: 'app',
+              entered_by: u.full_name || u.email || 'admin',
+              entered_by_email: u.email || '',
+              entered_at: nowIso,
+              voided: false
+            });
+            stampWorkShiftRowModified(histRow, modStamp, '');
+            if (SEED && SEED.records && Array.isArray(SEED.records.work_shifts)) {
+              SEED.records.work_shifts.unshift(histRow);
+            }
+            upsertWsCustomAndPost(histRow);
+          }
+          const effDt = splitOnPromote ? today : (hadPriorDefBeforeToday ? today : baseStart);
           const promoRow = hydrateWorkShiftRowComputed({
             id: `ws_${coN.replace(/[^a-z0-9]+/g, '')}_${nextDef.id}_${effDt.replace(/-/g, '')}`,
             company: coName,
@@ -192944,7 +194773,7 @@
             day_timings: nextDef.day_timings || {},
             date_timings: nextDef.date_timings || [],
             start_date: effDt,
-            end_date: nextDef.end_date || '',
+            end_date: (baseEnd && baseEnd >= effDt) ? baseEnd : '',
             date: effDt,
             rep_date: effDt,
             tone: nextDef.tone || 'amber',
@@ -192958,8 +194787,7 @@
           if (SEED && SEED.records && Array.isArray(SEED.records.work_shifts)) {
             SEED.records.work_shifts.unshift(promoRow);
           }
-          STATE.customRecords.work_shifts.unshift(Object.assign({}, promoRow));
-          postPairs.push(['work_shifts', Object.assign({}, promoRow)]);
+          upsertWsCustomAndPost(promoRow);
         }
       }
       if (nextDef) coFallbackShiftId.set(coN, nextDef.id);
@@ -192977,9 +194805,69 @@
         bareCosByName.get(k).set(norm(s.company), s.company);
       });
     }
+    const coFallbackMeta = new Map();
+    const getFbMetaForCo = (coStr, fbId) => {
+      const k = `${norm(coStr)}|${fbId}`;
+      if (!coFallbackMeta.has(k)) {
+        const fbSh = resolveShiftAtDate(fbId, coStr, today);
+        coFallbackMeta.set(k, { start: (fbSh && fbSh.start_time) || '08:00', end: (fbSh && fbSh.end_time) || '16:00' });
+      }
+      return coFallbackMeta.get(k);
+    };
 
     Object.entries(ws.staffRules).forEach(([rk, r]) => {
-      if (!r || !(r.shift_id === id || normalizeShiftCodeAlias(r.shift_id || '') === normCode)) return;
+      if (!r || typeof r !== 'object' || r.reset_default) return;
+      const matchPrimary = (r.shift_id === id || normalizeShiftCodeAlias(r.shift_id || '') === normCode);
+      const hasMatchOv = Array.isArray(r.shift_overrides) && r.shift_overrides.some(o => o && (o.shift_id === id || normalizeShiftCodeAlias(o.shift_id || '') === normCode));
+      const hasMatchTl = Array.isArray(r.shift_timeline) && r.shift_timeline.some(w => w && (!w.end_date || String(w.end_date).slice(0, 10) >= today) && (w.shift_id === id || normalizeShiftCodeAlias(w.shift_id || '') === normCode));
+      if (!matchPrimary && !hasMatchOv && !hasMatchTl) return;
+      const applyShiftRuleCutover = (targetRule, targetCo, fbId) => {
+        const fbMeta = getFbMetaForCo(targetCo, fbId);
+        let didChange = false;
+        const rNextTs = _nextWsUpdatedIso(targetRule.updated_at);
+        if (targetRule.shift_id === id || normalizeShiftCodeAlias(targetRule.shift_id || '') === normCode) {
+          if (existedBeforeToday && today > '2000-01-01') {
+            targetRule.shift_timeline = recordPreDeleteShiftInTimeline(targetRule.shift_timeline, normCode || id, today, yesterday, rNextTs, fbId, targetRule);
+          } else if (Array.isArray(targetRule.shift_timeline) && targetRule.shift_timeline.length) {
+            targetRule.shift_timeline = targetRule.shift_timeline.filter(w => !(w && normalizeShiftCodeAlias(w.shift_id || '') === normCode));
+          }
+          targetRule.shift_id = fbId;
+          didChange = true;
+        } else if (hasMatchTl && Array.isArray(targetRule.shift_timeline)) {
+          const splitTl = [];
+          targetRule.shift_timeline.forEach(w => {
+            if (!w) return;
+            const wEnd = w.end_date ? String(w.end_date).slice(0, 10) : '';
+            const wMatches = (w.shift_id === id || normalizeShiftCodeAlias(w.shift_id || '') === normCode);
+            if ((wEnd && wEnd < today) || !wMatches) {
+              splitTl.push(w);
+              return;
+            }
+            didChange = true;
+            if (w.start_date < today && existedBeforeToday && today > '2000-01-01') {
+              splitTl.push(Object.assign({}, w, { end_date: yesterday }));
+              splitTl.push(Object.assign({}, w, {
+                id: `${String(w.id || uid('stl'))}_post`,
+                start_date: today,
+                end_date: wEnd,
+                shift_id: fbId,
+                updated_at: rNextTs
+              }));
+            } else {
+              splitTl.push(Object.assign({}, w, { shift_id: fbId, updated_at: rNextTs }));
+            }
+          });
+          targetRule.shift_timeline = normalizeShiftTimelineList(splitTl);
+        }
+        if (Array.isArray(targetRule.shift_overrides) && targetRule.shift_overrides.length) {
+          const ovRes = splitShiftOverridesOnDelete(targetRule.shift_overrides, id, normCode, fbId, fbMeta.start, fbMeta.end, today, yesterday, existedBeforeToday);
+          if (ovRes.changed) {
+            targetRule.shift_overrides = ovRes.list;
+            didChange = true;
+          }
+        }
+        if (didChange) targetRule.updated_at = rNextTs;
+      };
       const isBare = !String(rk).includes('|');
       if (isBare && isDeletingUniversalCustom) {
         const cos = bareCosByName.get(norm(rk)) || new Map();
@@ -192987,10 +194875,12 @@
           const fbId = coFallbackShiftId.get(coN);
           const coKey = `${coN}|${rk}`;
           if (!fbId || ws.staffRules[coKey]) return;
-          ws.staffRules[coKey] = Object.assign({}, r, { company: coDisp, shift_id: fbId, updated_at: _nextWsUpdatedIso(r.updated_at) });
+          const clonedRule = JSON.parse(JSON.stringify(r));
+          clonedRule.company = coDisp;
+          applyShiftRuleCutover(clonedRule, coDisp, fbId);
+          ws.staffRules[coKey] = clonedRule;
         });
-        r.shift_id = globalFallbackShiftId;
-        r.updated_at = _nextWsUpdatedIso(r.updated_at);
+        applyShiftRuleCutover(r, r.company || delCo || '', globalFallbackShiftId);
         return;
       }
       if (isBare) {
@@ -192998,18 +194888,20 @@
           const coKey = `${delCoNorm}|${rk}`;
           const fbId = coFallbackShiftId.get(delCoNorm) || globalFallbackShiftId;
           if (!ws.staffRules[coKey]) {
-            ws.staffRules[coKey] = Object.assign({}, r, { company: delCo, shift_id: fbId, updated_at: _nextWsUpdatedIso(r.updated_at) });
+            const clonedRule = JSON.parse(JSON.stringify(r));
+            clonedRule.company = delCo;
+            applyShiftRuleCutover(clonedRule, delCo, fbId);
+            ws.staffRules[coKey] = clonedRule;
           }
           return;
         }
-        r.shift_id = globalFallbackShiftId;
-        r.updated_at = _nextWsUpdatedIso(r.updated_at);
+        applyShiftRuleCutover(r, r.company || delCo || '', globalFallbackShiftId);
         return;
       }
       const rCoN = norm(r.company || String(rk).split('|')[0] || '');
       if (delCoNorm && rCoN !== delCoNorm) return;
-      r.shift_id = coFallbackShiftId.get(rCoN) || globalFallbackShiftId;
-      r.updated_at = _nextWsUpdatedIso(r.updated_at);
+      const fbId = coFallbackShiftId.get(rCoN) || globalFallbackShiftId;
+      applyShiftRuleCutover(r, r.company || delCo || '', fbId);
     });
     _TIME24_WS_REV++;
     if (SEED) {
@@ -193022,13 +194914,15 @@
     const syncItem = isDeletingUniversalCustom
       ? tombShift
       : (ws.shiftTypes.find(x => x && normalizeShiftCodeAlias(x.id || '') === (normCode || id) && (!delCoNorm || norm(x.company || '') === delCoNorm)) || tombShift);
-    const syncPromise = postWorkScheduleMutation({ op: 'delete_shift', id: syncItem.id, company: delCo, item: syncItem });
-    const dispatchSecondaryShiftWrites = () => {
-      if (postPairs.length) postRecordPairsChunked(postPairs);
-      syncWithCloud(true);
+    const wsMutPromise = postWorkScheduleMutation({ op: 'delete_shift', id: syncItem.id, company: delCo, item: syncItem });
+    const dispatchSecondaryShiftWrites = async () => {
+      if (postPairs.length) await postRecordPairsChunked(postPairs);
+      await syncWithCloud(true);
+      if (syncInFlight) await syncInFlight;
     };
-    if (syncPromise && typeof syncPromise.then === 'function') {
-      syncPromise.then(srvRes => {
+    let syncPromise;
+    if (wsMutPromise && typeof wsMutPromise.then === 'function') {
+      syncPromise = wsMutPromise.then(async srvRes => {
         if (srvRes && srvRes.ok === false && !srvRes.local) {
           ws.shiftTypes = snapSt;
           ws.staffRules = snapSr;
@@ -193044,12 +194938,13 @@
           saveLocalAuthAndRecords();
           if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen) refreshPayrollPolicySectionInPlace();
           else if (STATE.view === 'kiosks') renderApp();
-          return;
+          return srvRes;
         }
-        dispatchSecondaryShiftWrites();
+        await dispatchSecondaryShiftWrites();
+        return srvRes;
       }).catch(() => {});
     } else {
-      dispatchSecondaryShiftWrites();
+      syncPromise = dispatchSecondaryShiftWrites().then(() => wsMutPromise);
     }
     return { ok: true, voidedRows: voidedWsCount, fallbackShiftId: globalFallbackShiftId, syncPromise };
   }
@@ -193255,7 +195150,7 @@
     if (!key || key === norm(staffName)) return raw;
     if (ws.staffRules[key] === raw) return raw;
     if (ws.staffRules[norm(staffName)] !== raw) return raw;
-    const copy = Object.assign({}, raw, { staff: raw.staff || staffName, company: String(company), updated_at: new Date().toISOString() });
+    const copy = Object.assign({}, raw, { staff: raw.staff || staffName, company: String(company), updated_at: _nextWsUpdatedIso(raw && raw.updated_at) });
     ws.staffRules[key] = copy;
     return copy;
   }
@@ -193364,12 +195259,8 @@
     const coDefOtCountFrom = (coAtToday.window && coAtToday.window.ot_count_from)
       || resolvedPkgToday.ot_count_from
       || 'shift_end';
-    const defGrace = resolvedShiftRow && resolvedShiftRow.grace_min != null
-      ? Number(resolvedShiftRow.grace_min)
-      : 10;
-    const defEarlyGrace = resolvedShiftRow && resolvedShiftRow.early_leave_grace_min != null
-      ? Number(resolvedShiftRow.early_leave_grace_min)
-      : defGrace;
+    const defGrace = parseRequiredGraceMin(resolvedPkgToday && resolvedPkgToday.grace_min, 10, 180);
+    const defEarlyGrace = parseRequiredGraceMin(resolvedPkgToday && resolvedPkgToday.early_leave_grace_min, defGrace, 180);
     const hasCustomGrace = hasRawStaffCustomGrace(raw);
     const defVacDays = (prof.hasContract && prof.vacationDays != null && Number(prof.vacationDays) > 0)
       ? Number(prof.vacationDays)
@@ -193433,6 +195324,7 @@
       ot_snap_mode: coDefOtSnapMode,
       ot_block_min: coDefOtBlockMin,
       ot_snap_at_min: coDefOtSnapAtMin,
+      shift_timeline: [],
       shift_overrides: [],
       ot_mode: resolvedPkgToday.ot_mode || 'none',
       ot_multiplier: defOtMult,
@@ -193507,6 +195399,7 @@
       || parseOptionalGraceMin(satRuleSpec.grace_min) != null
       || parseOptionalGraceMin(satRuleSpec.early_leave_grace_min) != null
     ));
+    base.shift_timeline = normalizeShiftTimelineList(base.shift_timeline);
     base.shift_overrides = Array.isArray(base.shift_overrides) ? base.shift_overrides.filter(o => o && o.start_date) : [];
     base.ot_passes = Array.isArray(base.ot_passes) ? base.ot_passes.filter(p => p && p.start_date) : [];
     if (memo.staffRule.size > 4096) memo.staffRule.clear();
@@ -193585,7 +195478,7 @@
       return { ok: false, error: 'You do not have rights to update work rules for this company' };
     }
     const cur = getStaffWorkRule(staffName, ruleCo);
-    const nowIso = new Date().toISOString();
+    const nowIso = _nextWsUpdatedIso(entry.raw && entry.raw.updated_at);
     const today = todayISO();
 
     const rawEffFrom = patch.effective_from != null ? patch.effective_from : opts.effective_from;
@@ -193606,12 +195499,15 @@
     delete effectivePatch.timeline_note;
     delete effectivePatch.timeline_id;
 
+    const isAssigningPolicyGroup = Boolean(patch.apply_policy_group_id);
     if (patch.apply_policy_group_id) {
       const targetCo = ruleCo || cur.company;
       const grp = resolvePolicyGroupAtDate(patch.apply_policy_group_id, targetCo, effFrom || today)
         || getPolicyGroups(targetCo).find(g => g.id === patch.apply_policy_group_id);
       if (grp) {
-        effectivePatch = Object.assign({
+        const grpGraceIn = parseRequiredGraceMin(grp.grace_min, 10, 180);
+        const grpGraceOut = parseRequiredGraceMin(grp.early_leave_grace_min, grpGraceIn, 180);
+        const groupFields = {
           policy_group_id: grp.id,
           late_penalty_mode: grp.late_penalty_mode,
           late_brackets: normalizeLateBrackets(grp.late_brackets),
@@ -193633,7 +195529,12 @@
           ot_block_min: normalizeOtBlockMin(grp.ot_block_min),
           ot_snap_at_min: clampOtSnapAtMin(grp.ot_snap_at_min, grp.ot_block_min),
           perks: Array.isArray(grp.perks) ? grp.perks.slice() : []
-        }, effectivePatch);
+        };
+        if (!cur.custom_grace_override && patch.custom_grace_override !== true) {
+          groupFields.grace_min = grpGraceIn;
+          groupFields.early_leave_grace_min = grpGraceOut;
+        }
+        effectivePatch = Object.assign(groupFields, effectivePatch);
         delete effectivePatch.apply_policy_group_id;
       }
     }
@@ -193642,6 +195543,7 @@
       ? normalizePolicyTimelineList(effectivePatch.policy_timeline)
       : normalizePolicyTimelineList(cur.policy_timeline);
     let timelineTouched = Array.isArray(effectivePatch.policy_timeline);
+    const patchHasExplicitGrace = !opts.fromCompanyDefault && !opts.fromPolicyGroup && (patch.grace_min != null || patch.early_leave_grace_min != null);
 
     if (effFrom) {
       if (!nextTimeline.length && !Array.isArray(effectivePatch.policy_timeline) && effFrom > '2000-01-01') {
@@ -193680,9 +195582,8 @@
       }
       const winBlk = effectivePatch.ot_block_min != null ? normalizeOtBlockMin(effectivePatch.ot_block_min) : normalizeOtBlockMin(cur.ot_block_min);
       const winHasCustomGrace = effectivePatch.custom_grace_override !== false && (
-        effectivePatch.grace_min != null
-        || effectivePatch.early_leave_grace_min != null
-        || effectivePatch.custom_grace_override === true
+        effectivePatch.custom_grace_override === true
+        || patchHasExplicitGrace
         || Boolean(cur.custom_grace_override)
       );
       const effWinPayload = {
@@ -193708,10 +195609,10 @@
         note: String(patch.timeline_note || opts.timeline_note || '')
       };
       if (winHasCustomGrace) {
-        effWinPayload.grace_min = effectivePatch.grace_min != null ? Number(effectivePatch.grace_min) : cur.grace_min;
-        effWinPayload.early_leave_grace_min = effectivePatch.early_leave_grace_min != null
-          ? Number(effectivePatch.early_leave_grace_min)
-          : (effectivePatch.grace_min != null ? Number(effectivePatch.grace_min) : cur.early_leave_grace_min);
+        effWinPayload.grace_min = patchHasExplicitGrace && patch.grace_min != null ? Number(patch.grace_min) : cur.grace_min;
+        effWinPayload.early_leave_grace_min = patchHasExplicitGrace && patch.early_leave_grace_min != null
+          ? Number(patch.early_leave_grace_min)
+          : (patchHasExplicitGrace && patch.grace_min != null ? Number(patch.grace_min) : cur.early_leave_grace_min);
       }
       nextTimeline = upsertPolicyTimelineWindow(nextTimeline, effWinPayload);
       timelineTouched = true;
@@ -193776,20 +195677,24 @@
           late_half_day_after_min: effectivePatch.late_half_day_after_min != null ? Number(effectivePatch.late_half_day_after_min) : (actWin.late_half_day_after_min != null ? actWin.late_half_day_after_min : cur.late_half_day_after_min),
           late_multiplier: effectivePatch.late_multiplier != null ? Number(effectivePatch.late_multiplier) : (actWin.late_multiplier != null ? actWin.late_multiplier : cur.late_multiplier)
         });
-        if (effectivePatch.custom_grace_override === false) {
+        const actWinHasCustomGrace = effectivePatch.custom_grace_override !== false && (
+          effectivePatch.custom_grace_override === true
+          || patchHasExplicitGrace
+          || Boolean(cur.custom_grace_override)
+          || ('custom_grace_override' in actWin ? Boolean(actWin.custom_grace_override) : (actWin.grace_min != null || actWin.early_leave_grace_min != null))
+        );
+        if (!actWinHasCustomGrace) {
           updatedActWin.custom_grace_override = false;
           delete updatedActWin.grace_min;
           delete updatedActWin.early_leave_grace_min;
-        } else if (effectivePatch.grace_min != null || effectivePatch.early_leave_grace_min != null || cur.custom_grace_override || actWin.custom_grace_override || actWin.grace_min != null || actWin.early_leave_grace_min != null) {
-          updatedActWin.custom_grace_override = true;
-          updatedActWin.grace_min = effectivePatch.grace_min != null ? Number(effectivePatch.grace_min) : (actWin.grace_min != null ? actWin.grace_min : cur.grace_min);
-          updatedActWin.early_leave_grace_min = effectivePatch.early_leave_grace_min != null
-            ? Number(effectivePatch.early_leave_grace_min)
-            : (effectivePatch.grace_min != null
-              ? Number(effectivePatch.grace_min)
-              : (actWin.early_leave_grace_min != null ? actWin.early_leave_grace_min : cur.early_leave_grace_min));
         } else {
-          updatedActWin.custom_grace_override = false;
+          updatedActWin.custom_grace_override = true;
+          updatedActWin.grace_min = (patchHasExplicitGrace && patch.grace_min != null) ? Number(patch.grace_min) : (actWin.grace_min != null ? actWin.grace_min : cur.grace_min);
+          updatedActWin.early_leave_grace_min = (patchHasExplicitGrace && patch.early_leave_grace_min != null)
+            ? Number(patch.early_leave_grace_min)
+            : ((patchHasExplicitGrace && patch.grace_min != null)
+              ? Number(patch.grace_min)
+              : (actWin.early_leave_grace_min != null ? actWin.early_leave_grace_min : cur.early_leave_grace_min));
         }
         nextTimeline = normalizePolicyTimelineList(
           nextTimeline.map(w => (w && w.id === actWin.id ? updatedActWin : w))
@@ -193870,21 +195775,19 @@
     if (!isFutureEffective && effectivePatch.custom_grace_override === false) {
       next.custom_grace_override = false;
       delete next._from_policy_group;
-    } else if (!isFutureEffective && (applyFields.grace_min != null || applyFields.early_leave_grace_min != null || effectivePatch.custom_grace_override === true) && !opts.fromCompanyDefault && !opts.fromPolicyGroup) {
+    } else if (!isFutureEffective && (effectivePatch.custom_grace_override === true || ((patch.grace_min != null || patch.early_leave_grace_min != null) && !opts.fromCompanyDefault && !opts.fromPolicyGroup))) {
       next.custom_grace_override = true;
       delete next._from_policy_group;
     } else {
       next.custom_grace_override = Boolean(cur.custom_grace_override);
     }
-    if (!next.custom_grace_override && next.shift_id !== 'custom') {
-      const targetSidForGrace = next.shift_id
-        ? normalizeShiftCodeAlias(next.shift_id)
-        : companyDefaultShiftIdFor(staffName, ruleCo || cur.company);
-      const shiftForGrace = (targetSidForGrace !== 'custom' ? resolveShiftAtDate(targetSidForGrace, ruleCo || cur.company, today) : null) || getBuDefaultShift(ruleCo || cur.company);
-      const shInGrace = shiftForGrace && shiftForGrace.grace_min != null ? Number(shiftForGrace.grace_min) : 10;
-      const shOutGrace = shiftForGrace && shiftForGrace.early_leave_grace_min != null ? Number(shiftForGrace.early_leave_grace_min) : shInGrace;
-      next.grace_min = shInGrace;
-      next.early_leave_grace_min = shOutGrace;
+    if (!next.custom_grace_override) {
+      const targetPkgIdForGrace = normalizePolicyGroupIdAlias(next.policy_group_id || getCompanyDefaultPolicyGroupId(ruleCo || cur.company));
+      const pkgForGrace = resolvePolicyGroupAtDate(targetPkgIdForGrace, ruleCo || cur.company, today);
+      const pgInGrace = parseRequiredGraceMin(pkgForGrace && pkgForGrace.grace_min, 10, 180);
+      const pgOutGrace = parseRequiredGraceMin(pkgForGrace && pkgForGrace.early_leave_grace_min, pgInGrace, 180);
+      next.grace_min = pgInGrace;
+      next.early_leave_grace_min = pgOutGrace;
     }
     next.late_when = ['both', 'arrival_only', 'early_out_only', 'short_hours'].includes(next.late_when) ? next.late_when : 'both';
     next.late_count_from = ['shift_start', 'after_grace'].includes(next.late_count_from) ? next.late_count_from : 'shift_start';
@@ -193917,6 +195820,21 @@
     next.sat_diff_enabled = Boolean(next.day_timings['6']);
     next.sat_start_time = (next.day_timings['6'] && next.day_timings['6'].start_time) || fmtAttClockTime(next.sat_start_time || '07:00') || '07:00';
     next.sat_end_time = (next.day_timings['6'] && next.day_timings['6'].end_time) || fmtAttClockTime(next.sat_end_time || '14:00') || '14:00';
+    next.shift_timeline = normalizeShiftTimelineList(next.shift_timeline);
+    if (!isFutureEffective && effectivePatch.shift_id != null && !Array.isArray(effectivePatch.shift_timeline) && next.shift_timeline.length > 0) {
+      const cutFrom = effFrom || today;
+      const cutPrev = shiftIsoDateByDays(cutFrom, -1);
+      const cleanedShiftTl = [];
+      next.shift_timeline.forEach(w => {
+        if (!w) return;
+        if (w.end_date && w.end_date < cutFrom) {
+          cleanedShiftTl.push(w);
+        } else if (w.start_date < cutFrom && cutPrev >= w.start_date) {
+          cleanedShiftTl.push(Object.assign({}, w, { end_date: cutPrev }));
+        }
+      });
+      next.shift_timeline = normalizeShiftTimelineList(cleanedShiftTl);
+    }
     next.shift_overrides = Array.isArray(next.shift_overrides) ? next.shift_overrides.filter(o => o && o.start_date) : [];
     if (isFutureEffective && effectivePatch.shift_id != null && !Array.isArray(effectivePatch.shift_overrides)) {
       const targetSid = String(effectivePatch.shift_id || 'day_8_4').trim() || 'day_8_4';
@@ -193973,11 +195891,11 @@
     if (!norm(staffName)) return { ok: false };
     _TIME24_WS_REV++;
     const ws = ensureWorkSchedulesState();
-    const nowIso = new Date().toISOString();
     const staffEntry = company ? null : (getKioskStaffDirectory().find(s => norm(s.name) === norm(staffName)) || null);
     const entry = getStaffRuleEntry(staffName, company || (staffEntry && staffEntry.company) || '');
     const k = entry.key;
     const prevRule = entry.raw && typeof entry.raw === 'object' ? entry.raw : null;
+    const nowIso = _nextWsUpdatedIso(prevRule && prevRule.updated_at);
     const ruleCo = String(entry.company || (prevRule && prevRule.company) || (staffEntry && staffEntry.company) || defaultEntryCompany() || 'WTC');
     if (!canEditShiftsAndRules(null, ruleCo)) {
       return { ok: false, error: 'You do not have rights to reset work rules for this company' };
@@ -194053,14 +195971,11 @@
     const effCo = company || rule.company || defaultEntryCompany();
     const datedPol = resolveStaffPolicyForDate(staffName, effCo, dStr);
     const datedRule = (datedPol && datedPol.rule) || rule;
-    const hasDatedGrace = Boolean(
-      (datedPol && datedPol.sourceScope === 'staff_timeline')
-        ? datedPol.hasStaffCustomGrace
-        : ((datedPol && datedPol.hasStaffCustomGrace) || (rule && rule.custom_grace_override))
-    );
     const types = getShiftTypes(effCo);
     const wk = attDateWeekdayInfo(dStr);
     const activeOv = (rule.shift_overrides || []).find(o => o && o.start_date <= dStr && dStr <= (o.end_date || o.start_date)) || null;
+    const matchedShiftWin = activeOv ? null : matchShiftTimelineAtDate(rule.shift_timeline, dStr);
+    const isCustomShiftOnDate = matchedShiftWin ? (matchedShiftWin.shift_id === 'custom') : (rule.shift_id === 'custom');
 
     let chosenShift = null;
     if (activeOv) {
@@ -194106,47 +196021,57 @@
       } else {
         const datedOvShift = resolveShiftAtDate(activeOv.shift_id, effCo, dStr);
         const foundOv = (datedOvShift ? normalizeShiftTypeObj(datedOvShift) : null) || types.find(t => t.id === activeOv.shift_id) || types[0];
-        chosenShift = Object.assign({}, foundOv, { days: [0, 1, 2, 3, 4, 5, 6] });
-        if (hasDatedGrace && datedRule.grace_min != null) {
-          chosenShift.grace_min = parseRequiredGraceMin(datedRule.grace_min, chosenShift.grace_min, 180);
-          chosenShift.early_leave_grace_min = parseRequiredGraceMin(datedRule.early_leave_grace_min, chosenShift.early_leave_grace_min != null ? chosenShift.early_leave_grace_min : chosenShift.grace_min, 180);
-        }
+        const ovGraceIn = parseRequiredGraceMin(datedRule.grace_min, 10, 180);
+        const ovGraceOut = parseRequiredGraceMin(datedRule.early_leave_grace_min, ovGraceIn, 180);
+        chosenShift = Object.assign({}, foundOv, {
+          days: [0, 1, 2, 3, 4, 5, 6],
+          grace_min: ovGraceIn,
+          early_leave_grace_min: ovGraceOut
+        });
       }
-    } else if (rule.shift_id === 'custom') {
+    } else if (isCustomShiftOnDate) {
+      const cSrc = matchedShiftWin || rule;
       const cGrace = parseRequiredGraceMin(datedRule.grace_min, 10, 180);
       chosenShift = normalizeShiftTypeObj({
         id: 'custom',
-        name: rule.custom_name || 'Custom Shift',
+        name: cSrc.custom_name || rule.custom_name || 'Custom Shift',
         short: 'Custom',
-        start_time: rule.custom_start,
-        end_time: rule.custom_end,
-        days: rule.custom_days,
+        start_time: cSrc.custom_start || rule.custom_start,
+        end_time: cSrc.custom_end || rule.custom_end,
+        days: cSrc.custom_days || rule.custom_days,
         grace_min: cGrace,
         early_leave_grace_min: parseRequiredGraceMin(datedRule.early_leave_grace_min, cGrace, 180),
         sat_diff_enabled: rule.sat_diff_enabled,
         sat_start_time: rule.sat_start_time,
         sat_end_time: rule.sat_end_time,
-        day_timings: rule.day_timings,
-        date_timings: rule.date_timings,
+        day_timings: cSrc.day_timings || rule.day_timings,
+        date_timings: cSrc.date_timings || rule.date_timings,
         tone: 'emerald'
       });
     } else {
-      const datedShift = resolveShiftAtDate(rule.shift_id, effCo, dStr);
-      const found = (datedShift ? normalizeShiftTypeObj(datedShift) : null) || types.find(t => t.id === rule.shift_id) || types[0];
-      chosenShift = Object.assign({}, found);
+      let effShiftId = rule.shift_id;
+      if (matchedShiftWin) {
+        effShiftId = matchedShiftWin.shift_id;
+      } else if (resolveStaffShiftAssignment(staffName, effCo, { ruleOnly: true }).how === 'default') {
+        const datedBuDef = getBuDefaultShift(effCo, dStr);
+        if (datedBuDef && (datedBuDef.shift_code || datedBuDef.shift_id)) {
+          effShiftId = normalizeShiftCodeAlias(datedBuDef.shift_code || datedBuDef.shift_id);
+        }
+      }
+      const datedShift = resolveShiftAtDate(effShiftId, effCo, dStr);
+      const found = (datedShift ? normalizeShiftTypeObj(datedShift) : null) || types.find(t => t.id === effShiftId) || types[0];
+      const polGraceIn = parseRequiredGraceMin(datedRule.grace_min, 10, 180);
+      const polGraceOut = parseRequiredGraceMin(datedRule.early_leave_grace_min, polGraceIn, 180);
+      chosenShift = Object.assign({}, found, {
+        grace_min: polGraceIn,
+        early_leave_grace_min: polGraceOut
+      });
       const ownRule = hasExplicitStaffWorkRule(staffName, effCo);
-      if (ownRule && Array.isArray(rule.custom_days) && rule.use_custom_days) {
+      const useCurShiftCustoms = ownRule && (!matchedShiftWin || matchedShiftWin.shift_id === rule.shift_id);
+      if (useCurShiftCustoms && Array.isArray(rule.custom_days) && rule.use_custom_days) {
         chosenShift.days = rule.custom_days;
       }
-      if (hasDatedGrace && datedRule.grace_min != null) {
-        chosenShift.grace_min = parseRequiredGraceMin(datedRule.grace_min, chosenShift.grace_min, 180);
-      }
-      if (hasDatedGrace && datedRule.early_leave_grace_min != null) {
-        chosenShift.early_leave_grace_min = parseRequiredGraceMin(datedRule.early_leave_grace_min, chosenShift.grace_min, 180);
-      } else if (chosenShift.early_leave_grace_min == null) {
-        chosenShift.early_leave_grace_min = chosenShift.grace_min;
-      }
-      if (ownRule && rule.use_custom_day_timings) {
+      if (useCurShiftCustoms && rule.use_custom_day_timings) {
         chosenShift.day_timings = normalizeDayTimingsMap(rule.day_timings, rule.sat_diff_enabled, rule.sat_start_time, rule.sat_end_time);
         // Company calendar presets (holidays, Ramadan, winter hours) live on the shift and still reach a person
         // with their own timings; the person's own dated exception for the same span wins. Preset copies the
@@ -194680,6 +196605,9 @@
     const dStr = String(shiftDate || todayISO()).slice(0, 10);
     const resolvedPol = resolveStaffPolicyForDate(staffName, company, dStr);
     let rule = resolvedPol.rule || getStaffWorkRule(staffName, company);
+    const preOvRule = rule;
+    let ovApplied = false;
+    let isGroupPreviewOv = false;
     if (opts && opts.overridePolicy && typeof opts.overridePolicy === 'object') {
       const ov = opts.overridePolicy;
       const inOvFrom = !ov.fromDate || dStr >= String(ov.fromDate).slice(0, 10);
@@ -194687,7 +196615,33 @@
       const matchCo = !ov.company || norm(ov.company) === norm(company || resolvedPol.company || '');
       const matchStaff = !Array.isArray(ov.staffNames) || !ov.staffNames.length || ov.staffNames.some(sn => norm(sn) === norm(staffName));
       if (inOvFrom && inOvTo && matchCo && matchStaff) {
-        rule = Object.assign({}, rule, ov);
+        isGroupPreviewOv = ov._overrideScope === 'policy_group';
+        if (isGroupPreviewOv) {
+          const rawForOv = getStaffRuleEntry(staffName, company || resolvedPol.company || '').raw || null;
+          const staffOv = _getStaffGroupOverrideFlags(rawForOv, ov.policy_group_id || rule.policy_group_id, dStr, dStr, company || resolvedPol.company || '');
+          if (!staffOv.timelineCoversSpan) {
+            ovApplied = true;
+            const filteredOv = Object.assign({}, rule);
+            if (!hasRawStaffCustomGrace(rawForOv) && !rule.custom_grace_override) {
+              if (ov.grace_min != null) filteredOv.grace_min = ov.grace_min;
+              if (ov.early_leave_grace_min != null) filteredOv.early_leave_grace_min = ov.early_leave_grace_min;
+            }
+            if (!staffOv.hasCustomPolicy) {
+              ['late_penalty_mode', 'late_brackets', 'late_below_bracket_mode', 'late_half_day_after_min', 'late_multiplier', 'ot_multiplier', 'ot_mode', 'ot_max_hours', 'no_clock_out_rule'].forEach(k => {
+                if (ov[k] !== undefined) filteredOv[k] = ov[k];
+              });
+            }
+            if (!staffOv.hasCustomMath) {
+              ['math_mode', 'ot_threshold_min', 'ot_early_threshold_min', 'ot_count_from', 'ot_snap_mode', 'ot_block_min', 'ot_snap_at_min'].forEach(k => {
+                if (ov[k] !== undefined) filteredOv[k] = ov[k];
+              });
+            }
+            rule = filteredOv;
+          }
+        } else {
+          ovApplied = true;
+          rule = Object.assign({}, rule, ov);
+        }
       }
     }
     const shift = resolveStaffShiftForDate(staffName, company, dStr);
@@ -194710,32 +196664,33 @@
     const schedDurMin = shift.isWorkday ? Math.max(0, schedEndMin - schedStartMin) : 0;
     const scheduledHours = roundH(schedDurMin / 60);
 
-    const ovPolicyObj = (opts && opts.overridePolicy && typeof opts.overridePolicy === 'object') ? opts.overridePolicy : null;
     const hasTimelineGrace = Boolean(
       (resolvedPol && resolvedPol.sourceScope === 'staff_timeline')
         ? resolvedPol.hasStaffCustomGrace
-        : ((resolvedPol && resolvedPol.hasStaffCustomGrace) || (rule && rule.custom_grace_override))
+        : ((resolvedPol && resolvedPol.hasStaffCustomGrace) || (preOvRule && preOvRule.custom_grace_override))
     );
+    const staffPreviewOv = (ovApplied && !isGroupPreviewOv) ? opts.overridePolicy : null;
+    const groupPreviewOv = (ovApplied && isGroupPreviewOv && !hasTimelineGrace) ? opts.overridePolicy : null;
     const graceMin = Math.max(0, Number(
-      (ovPolicyObj && ovPolicyObj.grace_min != null)
-        ? ovPolicyObj.grace_min
-        : ((shift && shift.hasOwnDateGrace && shift.grace_min != null)
-          ? shift.grace_min
-          : ((shift && shift.hasDayGraceIn && shift.grace_min != null)
-            ? shift.grace_min
-            : ((hasTimelineGrace && rule.grace_min != null)
-              ? rule.grace_min
+      (shift && shift.hasOwnDateGrace && shift.grace_min != null)
+        ? shift.grace_min
+        : ((staffPreviewOv && staffPreviewOv.grace_min != null)
+          ? staffPreviewOv.grace_min
+          : ((hasTimelineGrace && preOvRule.grace_min != null)
+            ? preOvRule.grace_min
+            : ((groupPreviewOv && groupPreviewOv.grace_min != null)
+              ? groupPreviewOv.grace_min
               : (shift.grace_min != null ? shift.grace_min : (rule.grace_min != null ? rule.grace_min : 10)))))
     ));
     const earlyGraceMin = Math.max(0, Number(
-      (ovPolicyObj && ovPolicyObj.early_leave_grace_min != null)
-        ? ovPolicyObj.early_leave_grace_min
-        : ((shift && shift.hasOwnDateEarlyGrace && shift.early_leave_grace_min != null)
-          ? shift.early_leave_grace_min
-          : ((shift && shift.hasDayGraceOut && shift.early_leave_grace_min != null)
-            ? shift.early_leave_grace_min
-            : ((hasTimelineGrace && rule.early_leave_grace_min != null)
-              ? rule.early_leave_grace_min
+      (shift && shift.hasOwnDateEarlyGrace && shift.early_leave_grace_min != null)
+        ? shift.early_leave_grace_min
+        : ((staffPreviewOv && staffPreviewOv.early_leave_grace_min != null)
+          ? staffPreviewOv.early_leave_grace_min
+          : ((hasTimelineGrace && preOvRule.early_leave_grace_min != null)
+            ? preOvRule.early_leave_grace_min
+            : ((groupPreviewOv && groupPreviewOv.early_leave_grace_min != null)
+              ? groupPreviewOv.early_leave_grace_min
               : (shift.early_leave_grace_min != null
                 ? shift.early_leave_grace_min
                 : (rule.early_leave_grace_min != null ? rule.early_leave_grace_min : graceMin)))))
@@ -199075,6 +201030,79 @@
     return /\b(driver|chauffeur|operat|loader|excavat|bulldozer|crusher|forklift|crane|captain|skipper|tractor|bobcat|mixer)\b/i.test(nm);
   }
 
+  // Driving licence and municipal health card are shown by role, never by industry: a canteen cook at a plant
+  // needs a health card and a holding company's chauffeur needs a licence. Stored values always stay visible.
+  // Office words that mean the role does not handle food or drive for work even when a trade word appears
+  // ("Delivery Manager", "Chef comptable", "F&B Cost Controller", "SQL Server DBA").
+  function _staffOfficeRoleRe() {
+    return /\b(manager|director|coordinator|controller|accountant|comptable|sales|commercial|marketing|administrator|admin|dba|analyst|planner|engineer|it|projet|chantier|d['’]\s*(é|e)quipe|de service|de bureau|sql)\b/i;
+  }
+
+  function _staffRestaurantCaptainRe() {
+    return /\b(restaurant|banquet|bell|f\s*&\s*b|bar)\b.*\bcaptain\b|\bcaptain\b.*\b(restaurant|banquet|waiters?|bar)\b|\bma[iî]tre d/i;
+  }
+
+  function doesStaffRoleNeedDrivingLicence(roleName) {
+    const nm = String(roleName || '').trim();
+    if (!nm) return false;
+    if (_staffRestaurantCaptainRe().test(nm)) return false;
+    if (/\bconducteur\s+de\s+(travaux|chantier)\b/i.test(nm)) return false;
+    const driverWord = /\b(drivers?|chauffeurs?|couriers?|riders?|valet|motorcyclist|livreurs?|coursiers?|conducteurs?|cariste|grutier|operators?|op[ée]rateurs?)\b/i.test(nm)
+      || /(سائق|سواق|شوفير|مشغل|عامل توصيل|ديليفري)/.test(nm);
+    const notOperatorDesk = !/\b(switchboard|telephone|phone|call|data|computer|system|tour|camera|cctv|pos|control|radio|sewing)\b/i.test(nm);
+    if (driverWord && notOperatorDesk) return true;
+    if (_staffOfficeRoleRe().test(nm)) return false;
+    if (/\b(delivery)\b/i.test(nm)) return true;
+    return doesStaffRoleOperateEquipment(nm);
+  }
+
+  function doesStaffRoleNeedHealthCard(roleName) {
+    const nm = String(roleName || '').trim();
+    if (!nm) return false;
+    if (/\b(server\s+admin\w*|sql\s+server|cost\s+controller|bender|fixer|steel)\b/i.test(nm)) return false;
+    if (_staffOfficeRoleRe().test(nm) && !/\b(f\s*&\s*b|food(\s*(&|and)\s*beverage)?|kitchen|restaurant|bar|banquet|catering|housekeeping)\s+(manager|director|supervisor)\b|\bexecutive\s+(chef|housekeeper)\b/i.test(nm)) return false;
+    if (_staffRestaurantCaptainRe().test(nm)) return true;
+    return /\b(cooks?|chefs?|commis|kitchen|stewards?|stewarding|waiters?|waitress(es)?|servers?|bartenders?|barman|barmaid|baristas?|sommeliers?|bar|restaurant|bakers?|bakery|butchers?|pastry|p[aâ]tissi(er|[eè]re)|confectioner|food|f\s*&\s*b|fnb|catering|caterers?|canteen|cafeteria|housekeeping|housekeepers?|room attendants?|room service|chambermaid|laundry|dishwashers?|busboys?|lifeguards?|cuisini(er|[eè]re)|serveur|serveuse|plongeur|boulanger|boucher|femme de chambre|gouvernante)\b/i.test(nm)
+      || /(طباخ|شيف|مطبخ|نادل|جرسون|خباز|حلواني|حلويات|ساقي|خدمة الغرف|مدبرة|عاملة تنظيف الغرف)/.test(nm);
+  }
+
+  function staffDrivingLicenceCategoryOptions() {
+    return [
+      ['', 'Not Specified'],
+      ['private', 'Private Car'],
+      ['public', 'Public (Taxi / Bus)'],
+      ['heavy', 'Truck / Heavy Vehicle'],
+      ['machinery', 'Construction Machinery'],
+      ['motorcycle', 'Motorcycle']
+    ];
+  }
+
+  // Known codes are stored lower-case; anything else (an import or API value such as "C") is kept as typed so a
+  // stored value is never blanked by a later save.
+  function normalizeDrivingLicenceCategory(v) {
+    const raw = String(v == null ? '' : v).trim();
+    const s = raw.toLowerCase();
+    return staffDrivingLicenceCategoryOptions().some(([k]) => k && k === s) ? s : raw;
+  }
+
+  function formatDrivingLicenceCategoryLabel(v) {
+    const code = normalizeDrivingLicenceCategory(v);
+    const hit = staffDrivingLicenceCategoryOptions().find(([k]) => k && k === code);
+    return hit ? hit[1] : code;
+  }
+
+  function setDrivingLicenceCategorySelectValue(el, rawVal) {
+    if (!el) return;
+    const v = normalizeDrivingLicenceCategory(rawVal);
+    if (el.tagName === 'SELECT' && v && !Array.from(el.options || []).some(o => o.value === v)) {
+      const opt = document.createElement('option');
+      opt.value = v;
+      opt.textContent = v;
+      el.appendChild(opt);
+    }
+    el.value = v;
+  }
+
   function doesStaffIdDocExpire(docKind, nationality) {
     const dk = String(docKind || '').trim().toLowerCase();
     if (dk && /^(passport|foreign_id|ikama|work_permit|residency(_permit)?)$/i.test(dk)) return true;
@@ -199122,6 +201150,10 @@
     window.__mfgDeriveArabicNationality = deriveArabicNationality;
     window.__mfgDoesStaffRoleOperateEquipment = doesStaffRoleOperateEquipment;
     window.__mfgDoesStaffIdDocExpire = doesStaffIdDocExpire;
+    window.__mfgDoesStaffRoleNeedDrivingLicence = doesStaffRoleNeedDrivingLicence;
+    window.__mfgDoesStaffRoleNeedHealthCard = doesStaffRoleNeedHealthCard;
+    window.__mfgStaffDrivingLicenceCategoryOptions = staffDrivingLicenceCategoryOptions;
+    window.__mfgFindLinkedStaffMemberForEmp = findLinkedStaffMemberForEmp;
   }
 
   function _complianceNormIso(raw) {
@@ -199405,6 +201437,10 @@
     const wpExp = _complianceNormIso(s.work_permit_expiry || '');
     const resNo = String(s.residency_no || '').trim();
     const resExp = _complianceNormIso(s.residency_expiry || '');
+    const dlNo = String(s.driving_licence_no || '').trim();
+    const dlExp = _complianceNormIso(s.driving_licence_expiry || '');
+    const hcNo = String(s.health_card_no || '').trim();
+    const hcExp = _complianceNormIso(s.health_card_expiry || '');
     const renewalStatus = normalizeStaffRenewalStatus(s.renewal_status);
     const renewalReceiptNo = String(s.renewal_receipt_no || '').trim();
     const renewalSubmittedDate = _complianceNormIso(s.renewal_submitted_date || '');
@@ -199427,6 +201463,8 @@
       pushDoc('id_card', 'ID / Passport', s.reference || '', idExp);
       pushDoc('work_permit', 'Work Permit', wpNo, wpExp);
       pushDoc('residency', 'Residency', resNo, resExp);
+      pushDoc('driving_licence', 'Driving Licence', dlNo, dlExp);
+      pushDoc('health_card', 'Health Card', hcNo, hcExp);
     }
     docs.sort((a, b) => a.daysLeft - b.daysLeft);
     const urgent = docs.length ? docs[0] : null;
@@ -199448,26 +201486,45 @@
       underlyingTier = 'ok';
     }
     const isSubmittedRenewal = !explicitlyInactive && !allEmpsEnded && renewalStatus === 'submitted';
-    const tier = isSubmittedRenewal ? 'renewal_submitted' : underlyingTier;
+    // A General Security / MoL renewal receipt covers the ID, work permit and residency only. A driving licence or
+    // health card that is due keeps flagging the person even while that receipt is on file.
+    const actionableDocTier = t => t === 'expired' || t === 'critical_7' || t === 'due_30' || t === 'watch_60';
+    const isCredentialDoc = d => d && (d.kind === 'driving_licence' || d.kind === 'health_card');
+    const statutoryUrgent = docs.find(d => !isCredentialDoc(d)) || null;
+    const credentialDue = docs.find(d => isCredentialDoc(d) && actionableDocTier(d.tier)) || null;
+    const statutoryActionable = !explicitlyInactive && !allEmpsEnded
+      && (Boolean(statutoryUrgent && actionableDocTier(statutoryUrgent.tier)) || missingForeignPermit);
+    let tier = underlyingTier;
+    let effUrgent = urgent;
+    let effMinDays = minDays;
+    if (isSubmittedRenewal) {
+      if (credentialDue) {
+        tier = credentialDue.tier;
+        effUrgent = credentialDue;
+        effMinDays = credentialDue.daysLeft;
+      } else {
+        tier = 'renewal_submitted';
+      }
+    }
     let badgeText = '';
     if (tier === 'renewal_submitted') {
       badgeText = renewalReceiptNo ? `Renewal Submitted · #${renewalReceiptNo}` : 'Renewal Submitted';
     }
-    else if (tier === 'expired') badgeText = `Expired (${Math.abs(minDays)}d ago)`;
-    else if (tier === 'critical_7') badgeText = minDays === 0 ? `${urgent.label} due today` : `${urgent.label} ${minDays}d`;
-    else if (tier === 'due_30') badgeText = `${urgent.label} ${minDays}d`;
-    else if (tier === 'watch_60') badgeText = `${urgent.label} ${minDays}d`;
+    else if (tier === 'expired') badgeText = `Expired (${Math.abs(effMinDays)}d ago)`;
+    else if (tier === 'critical_7') badgeText = effMinDays === 0 ? `${effUrgent.label} due today` : `${effUrgent.label} ${effMinDays}d`;
+    else if (tier === 'due_30') badgeText = `${effUrgent.label} ${effMinDays}d`;
+    else if (tier === 'watch_60') badgeText = `${effUrgent.label} ${effMinDays}d`;
     else if (missingForeignPermit) badgeText = 'Missing Work Permit';
-    else if (tier === 'ok' && urgent) badgeText = `Valid (${urgent.daysLeft}d)`;
+    else if (tier === 'ok' && effUrgent) badgeText = `Valid (${effUrgent.daysLeft}d)`;
     else if (tier === 'inactive') badgeText = 'Inactive';
     const summaryText = tier === 'renewal_submitted'
       ? [
           renewalReceiptNo ? `Receipt #${renewalReceiptNo}` : 'Renewal receipt submitted',
           renewalSubmittedDate ? `Submitted ${fmtDateDMY(renewalSubmittedDate)}` : '',
-          urgent ? `${urgent.label}: ${fmtDateDMY(urgent.expiryDate)}` : (missingForeignPermit ? 'Pending permit issue' : '')
+          statutoryUrgent ? `${statutoryUrgent.label}: ${fmtDateDMY(statutoryUrgent.expiryDate)}` : (missingForeignPermit ? 'Pending permit issue' : '')
         ].filter(Boolean).join(' · ')
       : (tier === 'expired' || tier === 'critical_7' || tier === 'due_30' || tier === 'watch_60'
-          ? `${urgent.label}: ${fmtDateDMY(urgent.expiryDate)} (${minDays < 0 ? Math.abs(minDays) + 'd overdue' : minDays + 'd left'})`
+          ? `${effUrgent.label}: ${fmtDateDMY(effUrgent.expiryDate)} (${effMinDays < 0 ? Math.abs(effMinDays) + 'd overdue' : effMinDays + 'd left'})`
           : (missingForeignPermit ? `Nationality ${s.nationality || 'Foreign'}: missing Work Permit expiry` : badgeText));
     return {
       staffId: sid,
@@ -199482,6 +201539,10 @@
       workPermitExpiry: wpExp,
       residencyNo: resNo,
       residencyExpiry: resExp,
+      drivingLicenceNo: dlNo,
+      drivingLicenceExpiry: dlExp,
+      healthCardNo: hcNo,
+      healthCardExpiry: hcExp,
       renewalStatus,
       renewalReceiptNo,
       renewalSubmittedDate,
@@ -199489,8 +201550,9 @@
       critDays,
       warnDays,
       docs,
-      urgentDoc: urgent,
-      minDays,
+      urgentDoc: effUrgent,
+      minDays: effMinDays,
+      statutoryActionable,
       tier,
       isActionable: tier !== 'ok' && tier !== 'none' && tier !== 'inactive' && tier !== 'renewal_submitted',
       badgeText,
@@ -199502,7 +201564,8 @@
     const tKey = String(tier || 'all').trim() || 'all';
     if (!ev || ev.inactive) return tKey === 'all';
     if (tKey === 'all') return true;
-    if (tKey === 'renewal_submitted') return ev.tier === 'renewal_submitted';
+    // In renewal = a receipt is on file, even when a due licence / health card sets the person's tier.
+    if (tKey === 'renewal_submitted') return ev.tier === 'renewal_submitted' || normalizeStaffRenewalStatus(ev.renewalStatus) === 'submitted';
     if (ev.tier === 'renewal_submitted') return false;
     if (tKey === 'missing_permit') return ev.tier === 'missing_permit' || Boolean(ev.missingForeignPermit);
     if (tKey === 'actionable') return ev.tier !== 'ok' && ev.tier !== 'none' && ev.tier !== 'inactive' && ev.tier !== 'renewal_submitted';
@@ -203134,6 +205197,7 @@
     let draftSickDays = Number(rule.sick_days != null ? rule.sick_days : 7);
     let draftWorkingDays = [26, 30].includes(Number(rule.working_days)) ? Number(rule.working_days) : 30;
     let draftPerks = Array.isArray(rule.perks) ? rule.perks.slice() : [];
+    let draftCustomPerkInp = '';
     // Public holidays are opt-in per person (default: does not receive them).
     const savedHolidaysOn = staffReceivesHolidays(entry.name, entry.company);
     let draftHolidaysOn = savedHolidaysOn;
@@ -203296,10 +205360,14 @@
       const canShowSsmDollars = canViewPayrollDollarAmounts();
       const ssmProf = canShowSsmDollars ? getStaffContractProfile(entry.name, entry.company, focusDate || today) : null;
       const ssmHrRate = ssmProf && Number(ssmProf.hourlyRate || 0) > 0 ? Number(ssmProf.hourlyRate) : 0;
-      const shiftGraceRefObj = draftShiftId !== 'custom' ? (liveShiftTypes.find(t => t.id === draftShiftId) || curShiftObj) : null;
-      const shiftBaseInGrace = (shiftGraceRefObj && shiftGraceRefObj.grace_min != null) ? Number(shiftGraceRefObj.grace_min) : 10;
-      const shiftBaseOutGrace = (shiftGraceRefObj && shiftGraceRefObj.early_leave_grace_min != null) ? Number(shiftGraceRefObj.early_leave_grace_min) : shiftBaseInGrace;
-      const graceDiffersFromShift = draftShiftId !== 'custom' && (draftCustomGraceOverride || Number(draftGrace) !== shiftBaseInGrace || Number(draftEarlyGrace) !== shiftBaseOutGrace);
+      const resolvedCurPolForGrace = resolvePolicyGroupAtDate(
+        draftPolicyGroupId || getCompanyDefaultPolicyGroupId(entry.company),
+        entry.company,
+        today
+      );
+      const polBaseInGrace = parseRequiredGraceMin(resolvedCurPolForGrace && resolvedCurPolForGrace.grace_min, 10, 180);
+      const polBaseOutGrace = parseRequiredGraceMin(resolvedCurPolForGrace && resolvedCurPolForGrace.early_leave_grace_min, polBaseInGrace, 180);
+      const graceDiffersFromPolicy = Boolean(draftCustomGraceOverride || Number(draftGrace) !== polBaseInGrace || Number(draftEarlyGrace) !== polBaseOutGrace);
       const ssmNoOutShortMap = { half_day: '0.5d', full_absence: '1.0d', deduct_2h: '-2h', auto_shift_end: 'Full' };
       const ssmPreviewFrom = /^\d{4}-\d{2}-\d{2}$/.test(draftPolEffFrom) ? draftPolEffFrom : today;
       const ssmPreviewTo = /^\d{4}-\d{2}-\d{2}$/.test(draftPolEffTo) ? draftPolEffTo : today;
@@ -203369,7 +205437,7 @@
                   ${coBadge(entry.company)}
                   ${freshEntry.isEndedContract ? `<span class="badge badge-warn">Ended</span>` : `<span class="badge badge-ok">Active</span>`}
                 </div>
-                <div class="modal-sub">Interactive shift &amp; grace, attendance &amp; OT policy, leave baseline, and biometric PIN studio</div>
+                <div class="modal-sub">Interactive work shift, Policy &amp; Perks Group, punctuality grace, and biometric PIN studio</div>
               </div>
             </div>
             <div class="ssm-head-actions">
@@ -203388,14 +205456,14 @@
             <div class="ssm-live-summary-strip" id="ssmLiveSummaryStrip">
               <div class="ssm-live-pills">
                 <div class="ssm-live-kpi">
-                  <span class="ssm-lk-lbl">Shift &amp; Grace</span>
+                  <span class="ssm-lk-lbl">Work Shift</span>
                   <strong class="mono">${esc(curShiftObj.name)} · ${esc(curShiftObj.split_enabled && curShiftObj.split_window_label ? curShiftObj.split_window_label : `${curShiftObj.start_time}-${curShiftObj.end_time}`)}</strong>
-                  <span class="ssm-lk-sub mono">IN &gt; ${esc(cutoffClockLbl)} (${draftGrace}m) · OUT &lt; ${esc(outCutoffClockLbl)} (${draftEarlyGrace}m)</span>
+                  <span class="ssm-lk-sub mono">${esc(formatWorkdaysCompact(draftDays))}${dayTimingsSummaryTxt !== 'Same Every Workday' ? ` · ${esc(dayTimingsSummaryTxt)}` : ''}</span>
                 </div>
                 <div class="ssm-live-kpi">
-                  <span class="ssm-lk-lbl">Attendance &amp; OT Policy</span>
+                  <span class="ssm-lk-lbl">Policy &amp; Perks Group</span>
                   <strong>${esc(curPolicyGrp ? curPolicyGrp.name : 'Custom Policy')}</strong>
-                  <span class="ssm-lk-sub mono">${fmtNum(draftVacationDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkingDays}d Basis</span>
+                  <span class="ssm-lk-sub mono">IN &gt; ${esc(cutoffClockLbl)} (${draftGrace}m) · OUT &lt; ${esc(outCutoffClockLbl)} (${draftEarlyGrace}m) · ${fmtNum(draftPerks.length)} perks</span>
                 </div>
                 <div class="ssm-live-kpi">
                   <span class="ssm-lk-lbl">Late &amp; 1-Punch Rule</span>
@@ -203421,8 +205489,8 @@
                 </div>
                 <div class="ssm-studio-nav" role="tablist" aria-label="Studio Sections">
                   <button type="button" class="ssm-studio-tab ${draftStudioSection === 'all' ? 'active' : ''}" data-ssm-studio-tab="all">All Sections</button>
-                  <button type="button" class="ssm-studio-tab ${draftStudioSection === 'shift' ? 'active' : ''}" data-ssm-studio-tab="shift">1. Shift &amp; Grace</button>
-                  <button type="button" class="ssm-studio-tab ${draftStudioSection === 'policy' ? 'active' : ''}" data-ssm-studio-tab="policy">2. Attendance &amp; OT Policy</button>
+                  <button type="button" class="ssm-studio-tab ${draftStudioSection === 'shift' ? 'active' : ''}" data-ssm-studio-tab="shift">1. Work Shift</button>
+                  <button type="button" class="ssm-studio-tab ${draftStudioSection === 'policy' ? 'active' : ''}" data-ssm-studio-tab="policy">2. Policy &amp; Perks</button>
                   <button type="button" class="ssm-studio-tab ${draftStudioSection === 'ot' ? 'active' : ''}" data-ssm-studio-tab="ot">3. OT Passes &amp; Rotations</button>
                 </div>
               </div>
@@ -203432,8 +205500,8 @@
             <div class="ssm-section" id="ssmShiftSection" ${showSec('shift') ? '' : 'hidden'}>
               <div class="ssm-sec-head" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
                 <div>
-                  <strong>1. Shift &amp; Punctuality Grace</strong>
-                  <span class="muted" style="margin-left:8px">Choose regular shift, workdays, weekday/date exceptions, and arrival/leaving grace</span>
+                  <strong>1. Work Shift</strong>
+                  <span class="muted" style="margin-left:8px">Choose regular shift, workdays, and weekday or date clock exceptions</span>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
                   <button type="button" class="btn kiosk-mini-btn ${draftShowShiftTable ? 'btn-primary' : ''}" id="ssmToggleShiftTableBtn">
@@ -203551,14 +205619,6 @@
                     `).join('')}
                   </div>
                 </div>
-                <div class="ssm-grace-wrap">
-                  <label for="ssmGraceMin">Arrival Grace (min)</label>
-                  <input type="number" id="ssmGraceMin" class="mono" min="0" max="180" step="5" value="${draftGrace}" style="width:68px">
-                  <label for="ssmTopEarlyGraceMin">Leaving Grace (min)</label>
-                  <input type="number" id="ssmTopEarlyGraceMin" class="mono" min="0" max="180" step="5" value="${draftEarlyGrace}" style="width:68px">
-                  <span class="badge mono" id="ssmShiftGraceCutoffs">IN &gt; ${esc(cutoffClockLbl)} · OUT &lt; ${esc(outCutoffClockLbl)}</span>
-                  ${graceDiffersFromShift ? `<button type="button" class="btn kiosk-mini-btn" id="ssmResetShiftGraceBtn" data-ui-tip="Restore IN/OUT grace back to ${esc(curShiftObj.name)}">Follow Shift (${shiftBaseInGrace}m / ${shiftBaseOutGrace}m)</button>` : ''}
-                </div>
               </div>
 
               <!-- TIMING EXCEPTIONS (RECURRING WEEKDAYS & SPECIFIC CALENDAR DATES) -->
@@ -203575,7 +205635,7 @@
                     <div class="stm-exc-subcard">
                       <div class="stm-exc-subhead">
                         <strong>Workdays With Different Hours</strong>
-                        <span class="muted">Blank keeps the regular hours or grace; days off are not listed</span>
+                        <span class="muted">Blank keeps the regular shift hours; days off are not listed</span>
                       </div>
                       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px">
                         <select id="ssmExcQuickDay" class="kiosk-select" data-plain-options="1" style="height:28px;font-size:11.5px;min-width:130px">
@@ -203590,8 +205650,6 @@
                           const rawPair = draftRawDayInputs && draftRawDayInputs[String(dIdx)] ? draftRawDayInputs[String(dIdx)] : null;
                           const inVal = rawPair ? rawPair.inVal : (dtObj ? dtObj.start_time : '');
                           const outVal = rawPair ? rawPair.outVal : (dtObj ? dtObj.end_time : '');
-                          const grInVal = rawPair ? (rawPair.graceInVal != null ? rawPair.graceInVal : '') : (dtObj && dtObj.grace_min != null ? String(dtObj.grace_min) : '');
-                          const grOutVal = rawPair ? (rawPair.graceOutVal != null ? rawPair.graceOutVal : '') : (dtObj && dtObj.early_leave_grace_min != null ? String(dtObj.early_leave_grace_min) : '');
                           return `
                             <div class="ssm-field" style="background:var(--bg);padding:6px;border-radius:6px;border:1px solid var(--line)">
                               <label style="font-size:11px;font-weight:700">${ATT_WEEKDAYS[dIdx]} Override</label>
@@ -203599,11 +205657,6 @@
                                 <input type="text" data-time24="1" data-optional-time="1" data-ssm-day-in="${dIdx}" class="pa-time24-input mono" placeholder="${esc(curShiftObj.start_time)}" value="${esc(inVal)}" style="width:62px;font-size:11.5px;padding:3px 5px">
                                 <span class="muted">-</span>
                                 <input type="text" data-time24="1" data-optional-time="1" data-ssm-day-out="${dIdx}" class="pa-time24-input mono" placeholder="${esc(curShiftObj.end_time)}" value="${esc(outVal)}" style="width:62px;font-size:11.5px;padding:3px 5px">
-                              </div>
-                              <div class="ssm-day-exc-grace-row" style="display:flex;gap:4px;align-items:center;margin-top:4px">
-                                <input type="number" min="0" max="180" step="5" data-ssm-day-grace="${dIdx}" class="mono" placeholder="IN ${draftGrace}m" aria-label="${ATT_WEEKDAYS[dIdx]} Arrival Grace (min)" value="${esc(grInVal)}" style="width:62px;font-size:11px;padding:2px 4px">
-                                <span class="muted" style="font-size:10px">/</span>
-                                <input type="number" min="0" max="180" step="5" data-ssm-day-early-grace="${dIdx}" class="mono" placeholder="OUT ${draftEarlyGrace}m" aria-label="${ATT_WEEKDAYS[dIdx]} Leaving Grace (min)" value="${esc(grOutVal)}" style="width:62px;font-size:11px;padding:2px 4px">
                               </div>
                             </div>
                           `;
@@ -203659,7 +205712,7 @@
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
                   <div>
                     <strong style="font-size:12.5px">${ic('clock')} Company Shift &amp; Policy Defaults</strong>
-                    <div class="muted" style="font-size:11.5px">Customize each company's default shift and default attendance &amp; OT policy, or change shift timings with an Effective Date to backfill associated staff</div>
+                    <div class="muted" style="font-size:11.5px">Customize each company's default shift and default Policy &amp; Perks Group, or change shift timings with an Effective Date to backfill associated staff</div>
                   </div>
                 </div>
                 <div class="att-co-defaults-bar is-ssm-bar" id="ssmBuDefaultBar">
@@ -203775,17 +205828,17 @@
               </div>
             </div>
 
-            <!-- SECTION 2: ATTENDANCE & OT POLICY, LATENESS & CONTRACT LEAVE -->
+            <!-- SECTION 2: POLICY & PERKS GROUP, GRACE, LATENESS & CONTRACT LEAVE -->
             <div class="ssm-section" id="ssmPolicySection" ${showSec('policy') ? '' : 'hidden'}>
               <div class="ssm-sec-head" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
                 <div>
-                  <strong>2. Attendance &amp; OT Policy</strong>
-                  <span class="muted" style="margin-left:8px">Select a policy template or customize overtime, lateness deduction, and leave rules for this employee</span>
+                  <strong>2. Policy &amp; Perks Group</strong>
+                  <span class="muted" style="margin-left:8px">Select a policy &amp; perks group or customize grace, overtime, lateness, leave, and perks for this employee</span>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-                  <button type="button" class="btn kiosk-mini-btn" id="ssmCustomizePolicyGroupBtn"${(!draftPolicyGroupId || STATE.kioskLocked) ? ' disabled' : ''}>${canEditPolCat ? 'Edit Selected Policy' : 'View Selected Policy'}</button>
-                  <button type="button" class="btn kiosk-mini-btn" id="ssmSaveAsPolicyGroupBtn"${canEditPolCat ? '' : ' disabled'}>+ Save Current as Policy</button>
-                  <button type="button" class="btn kiosk-mini-btn btn-primary" id="ssmNewPolicyGroupBtn"${canEditPolCat ? '' : ' disabled'}>+ New Policy</button>
+                  <button type="button" class="btn kiosk-mini-btn" id="ssmCustomizePolicyGroupBtn"${(!draftPolicyGroupId || STATE.kioskLocked) ? ' disabled' : ''}>${canEditPolCat ? 'Edit Selected Group' : 'View Selected Group'}</button>
+                  <button type="button" class="btn kiosk-mini-btn" id="ssmSaveAsPolicyGroupBtn"${canEditPolCat ? '' : ' disabled'}>+ Save Current as Group</button>
+                  <button type="button" class="btn kiosk-mini-btn btn-primary" id="ssmNewPolicyGroupBtn"${canEditPolCat ? '' : ' disabled'}>+ New Policy Group</button>
                 </div>
               </div>
 
@@ -203793,16 +205846,57 @@
                 ${livePolicyGroups.map(pg => {
                   const isSel = draftPolicyGroupId === pg.id;
                   const pgNoOutShort = ssmNoOutShortMap[pg.no_clock_out_rule || 'half_day'] || '0.5d';
+                  const pgPerks = Array.isArray(pg.perks) ? pg.perks : [];
                   return `
                     <button type="button" class="ssm-policy-group-card ssm-pg-select-btn ${isSel ? 'active' : ''}" data-tone="${esc(pg.tone)}" data-ssm-policy-group="${esc(pg.id)}"${canEditStaffRule ? '' : ' disabled'}>
                       <div class="ssm-pg-top">
                         <strong>${esc(pg.name)}</strong>
                       </div>
                       <div class="ssm-pg-metrics mono">${esc(pg.summaryText)}</div>
-                      <div class="ssm-pg-perks"><span class="ssm-pg-tag">${pg.working_days}d Basis</span><span class="ssm-pg-tag">1-Punch ${esc(pgNoOutShort)}</span></div>
+                      <div class="ssm-pg-perks">
+                        <span class="ssm-pg-tag">${pg.working_days}d Basis</span>
+                        <span class="ssm-pg-tag">1-Punch ${esc(pgNoOutShort)}</span>
+                        ${pgPerks.slice(0, 2).map(pk => `<span class="ssm-pg-tag">${esc(pk)}</span>`).join('')}
+                        ${pgPerks.length > 2 ? `<span class="ssm-pg-tag">+${pgPerks.length - 2}</span>` : ''}
+                      </div>
                     </button>
                   `;
                 }).join('')}
+              </div>
+
+              <div class="pgm-section-card" id="ssmGracePolicyCard" style="margin-top:8px">
+                <div class="pgm-sec-head" style="padding-bottom:6px">
+                  <div class="pgm-sec-title-grp">
+                    <strong class="pgm-sec-title">Punctuality Grace (IN / OUT)</strong>
+                    <span class="badge ${draftCustomGraceOverride ? 'badge-brass' : ''}">${draftCustomGraceOverride ? 'Custom Override' : `Inherited: ${esc(curPolicyGrp ? curPolicyGrp.name : 'Group')}`}</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span class="badge mono" id="ssmPolicyGraceCutoffs">IN &gt; ${esc(cutoffClockLbl)} · OUT &lt; ${esc(outCutoffClockLbl)}</span>
+                    ${graceDiffersFromPolicy ? `<button type="button" class="btn kiosk-mini-btn" id="ssmResetPolicyGraceBtn" data-ui-tip="Restore IN/OUT grace back to ${esc(curPolicyGrp ? curPolicyGrp.name : 'Policy Group')}">Reset to Policy Group (${polBaseInGrace}m / ${polBaseOutGrace}m)</button>` : ''}
+                  </div>
+                </div>
+                <div class="pgm-grace-grid">
+                  <div class="pgm-grace-card">
+                    <label for="ssmGraceMin" style="font-size:11.5px;font-weight:700;margin:0">Arrival Grace (IN)</label>
+                    <div class="pgm-grace-input-row">
+                      <div class="ssm-seg-pills">
+                        ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${Number(draftGrace) === m ? 'active' : ''}" data-ssm-grace-chip="${m}">${m}m</button>`).join('')}
+                      </div>
+                      <input type="number" id="ssmGraceMin" class="mono" min="0" max="180" step="1" value="${draftGrace}">
+                      <span class="muted" style="font-size:11px">min after start</span>
+                    </div>
+                  </div>
+                  <div class="pgm-grace-card">
+                    <label for="ssmTopEarlyGraceMin" style="font-size:11.5px;font-weight:700;margin:0">Leaving Grace (OUT)</label>
+                    <div class="pgm-grace-input-row">
+                      <div class="ssm-seg-pills">
+                        ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${Number(draftEarlyGrace) === m ? 'active' : ''}" data-ssm-early-grace-chip="${m}">${m}m</button>`).join('')}
+                      </div>
+                      <input type="number" id="ssmTopEarlyGraceMin" class="mono" min="0" max="180" step="1" value="${draftEarlyGrace}">
+                      <span class="muted" style="font-size:11px">min before end</span>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               ${(() => {
@@ -204055,6 +206149,35 @@
                 </div>
               </div>
 
+              ${(() => {
+                const ssmPerkCatalog = AVAILABLE_STAFF_PERKS.slice();
+                draftPerks.forEach(pk => {
+                  if (!ssmPerkCatalog.some(x => norm(x.id) === norm(pk))) {
+                    ssmPerkCatalog.push({ id: pk, label: pk, icon: 'check_circle' });
+                  }
+                });
+                return `
+                  <div class="ssm-perks-box" style="margin-top:8px">
+                    <div class="ssm-perks-head">
+                      <div>
+                        <strong style="font-size:12px">Employee Perks &amp; Allowances</strong>
+                        <span class="badge mono" style="margin-inline-start:6px">${fmtNum(draftPerks.length)} active</span>
+                      </div>
+                      <div class="ssm-custom-perk-add">
+                        <input type="text" id="ssmCustomPerkInp" value="${esc(draftCustomPerkInp)}" placeholder="Add custom perk..." aria-label="Custom perk name">
+                        <button type="button" class="btn kiosk-mini-btn" id="ssmAddCustomPerkBtn">${ic('plus')} <span>Add</span></button>
+                      </div>
+                    </div>
+                    <div class="ssm-perks-studio-grid">
+                      ${ssmPerkCatalog.map(p => {
+                        const isOn = draftPerks.some(x => norm(x) === norm(p.id));
+                        return `<button type="button" class="ssm-perk-chip ${isOn ? 'active' : ''}" data-ssm-perk="${esc(p.id)}" aria-pressed="${isOn ? 'true' : 'false'}"><span class="ssm-perk-ico">${ic(p.icon || 'check_circle')}</span><span>${esc(p.label)}</span></button>`;
+                      }).join('')}
+                    </div>
+                  </div>
+                `;
+              })()}
+
               <div class="att-policy-timeline-box" style="margin-top:8px">
                 <div class="ssm-comp-head" style="margin-bottom:6px">
                   <label style="font-size:12px;font-weight:700">${draftPolEditWinId ? 'Edit Staff Policy Timeline Window' : 'Effective Date &amp; Staff Policy Timeline'}</label>
@@ -204274,6 +206397,7 @@
         if ($('ssmPolEffTo')) draftPolEffTo = String($('ssmPolEffTo').value || '').trim().slice(0, 10);
         if ($('ssmPolEffNote')) draftPolEffNote = String($('ssmPolEffNote').value || '');
         if ($('ssmPolBackfillChk')) draftPolBackfill = Boolean($('ssmPolBackfillChk').checked);
+        if ($('ssmCustomPerkInp')) draftCustomPerkInp = String($('ssmCustomPerkInp').value || '');
         if ($('ssmDiffExcChk') && $('ssmDiffExcChk').checked) {
           const dayInputs = modal.querySelectorAll('[data-ssm-day-in]');
           if (dayInputs.length) {
@@ -204281,29 +206405,17 @@
             const offDays = [0, 1, 2, 3, 4, 5, 6].filter(d => !draftDays.includes(d));
             const nextDtMap = pruneDayTimingsToWorkdays(draftDayTimings, offDays);
             const nextRawMap = {};
-            const liveShift = (draftShiftId === 'custom')
-              ? { start_time: draftCustomStart, end_time: draftCustomEnd }
-              : (liveShiftTypes.find(t => t.id === draftShiftId) || { start_time: '08:00', end_time: '16:00' });
             dayInputs.forEach(inp => {
               const dIdxStr = String(inp.getAttribute('data-ssm-day-in') || '');
               const outInp = modal.querySelector(`[data-ssm-day-out="${dIdxStr}"]`);
-              const grInInp = modal.querySelector(`[data-ssm-day-grace="${dIdxStr}"]`);
-              const grOutInp = modal.querySelector(`[data-ssm-day-early-grace="${dIdxStr}"]`);
               const rawIn = String(inp.value || '').trim();
               const rawOut = String((outInp && outInp.value) || '').trim();
-              const gIn = parseOptionalGraceMin(grInInp ? grInInp.value : '');
-              const gOut = parseOptionalGraceMin(grOutInp ? grOutInp.value : '');
-              const giStr = gIn != null ? String(gIn) : '';
-              const goStr = gOut != null ? String(gOut) : '';
-              nextRawMap[dIdxStr] = { inVal: rawIn, outVal: rawOut, graceInVal: giStr, graceOutVal: goStr };
+              nextRawMap[dIdxStr] = { inVal: rawIn, outVal: rawOut };
               if (rawIn && rawOut) {
                 const stC = normalize24hClockTime(rawIn, '08:00');
                 const etC = normalize24hClockTime(rawOut, '16:00');
-                nextRawMap[dIdxStr] = { inVal: stC, outVal: etC, graceInVal: giStr, graceOutVal: goStr };
-                nextDtMap[dIdxStr] = makeDayTimingEntry(stC, etC, gIn, gOut);
-              } else if (!rawIn && !rawOut && (gIn != null || gOut != null)) {
-                const entry = makeDayTimingEntry('', '', gIn, gOut);
-                if (entry) nextDtMap[dIdxStr] = entry;
+                nextRawMap[dIdxStr] = { inVal: stC, outVal: etC };
+                nextDtMap[dIdxStr] = makeDayTimingEntry(stC, etC);
               }
             });
             draftRawDayInputs = nextRawMap;
@@ -204370,6 +206482,10 @@
         draftWorkingDays = grp.working_days;
         draftNoClockOutRule = grp.no_clock_out_rule;
         draftPerks = Array.isArray(grp.perks) ? grp.perks.slice() : [];
+        if (!draftCustomGraceOverride) {
+          draftGrace = parseRequiredGraceMin(grp.grace_min, 10, 180);
+          draftEarlyGrace = parseRequiredGraceMin(grp.early_leave_grace_min, draftGrace, 180);
+        }
         draftCustomMathOverride = false;
         draftMathMode = 'per_minute';
         draftOtThreshMin = clampAttThresholdMin(grp.ot_threshold_min, 10);
@@ -204453,10 +206569,8 @@
           else if (w.grace_min != null) draftEarlyGrace = draftGrace;
         } else if (w.custom_grace_override === false) {
           draftCustomGraceOverride = false;
-          if (draftShiftId !== 'custom') {
-            draftGrace = shiftBaseInGrace;
-            draftEarlyGrace = shiftBaseOutGrace;
-          }
+          draftGrace = polBaseInGrace;
+          draftEarlyGrace = polBaseOutGrace;
         }
         renderModalInner();
       }));
@@ -204533,9 +206647,12 @@
           ot_multiplier: draftOtMultiplier,
           ot_mode: draftOtMode,
           ot_max_hours: draftOtMaxHours,
+          grace_min: draftGrace,
+          early_leave_grace_min: draftEarlyGrace,
           vacation_days: draftVacationDays,
           sick_days: draftSickDays,
           working_days: draftWorkingDays,
+          perks: draftPerks.slice(),
           no_clock_out_rule: draftNoClockOutRule
         }, savedGrp => {
           const scopedNow = getPolicyGroups(entry.company);
@@ -204558,7 +206675,7 @@
         syncLiveInputs();
         draftOtMultCustom = true;
         renderModalInner();
-        setTimeout(() => $('ssmOtMultInput')?.focus(), 10);
+        setTimeout(() => $('ssmOtMultInput')?.focus({ preventScroll: true }), 10);
       });
 
       ['ssmOtMultInput', 'ssmVacationDaysInput', 'ssmSickDaysInput', 'ssmLateMultInput', 'ssmLateHdMinInput', 'ssmOtMaxHours', 'ssmOtWinStart', 'ssmOtWinEnd'].forEach(id => {
@@ -204605,7 +206722,7 @@
           syncLiveInputs();
           if (!draftExcQuickDay) {
             toast('Select a weekday first before applying a preset', 'warn');
-            $('ssmExcQuickDay')?.focus();
+            $('ssmExcQuickDay')?.focus({ preventScroll: true });
             return;
           }
           const [ps, pe] = String(btn.getAttribute('data-ssm-day-preset') || '07:00|14:00').split('|');
@@ -204643,13 +206760,6 @@
           }
         });
       });
-      modal.querySelectorAll('[data-ssm-day-grace], [data-ssm-day-early-grace]').forEach(inp => {
-        inp.addEventListener('change', () => {
-          draftUseCustomDayTimings = true;
-          syncLiveInputs();
-          renderModalInner();
-        });
-      });
       $('ssmDateExcFrom')?.addEventListener('change', e => {
         const fd = String(e.target.value || '').slice(0, 10);
         const toEl = $('ssmDateExcTo');
@@ -204660,7 +206770,7 @@
         const fd = String(draftPendingDateFrom || '').slice(0, 10);
         if (!/^\d{4}-\d{2}-\d{2}$/.test(fd)) {
           toast('Choose a From Date first', 'warn');
-          $('ssmDateExcFrom')?.focus();
+          $('ssmDateExcFrom')?.focus({ preventScroll: true });
           return;
         }
         const td = /^\d{4}-\d{2}-\d{2}$/.test(draftPendingDateTo) ? draftPendingDateTo : fd;
@@ -205027,7 +207137,7 @@
       $('ssmResetBtn')?.addEventListener('click', () => {
         if (!canEditShiftsAndRules(null, entry.company)) return;
         resetStaffWorkRule(entry.name, entry.company);
-        toast(`Reset ${entry.name} to default shift, 10m Grace & No Overtime`, 'ok');
+        toast(`Reset ${entry.name} to company default Shift & Policy Group`, 'ok');
         closeStaffScheduleModal();
       });
 
@@ -205036,6 +207146,7 @@
         const patch = {
           policy_group_id: draftPolicyGroupId,
           custom_math_override: draftCustomMathOverride,
+          custom_grace_override: Boolean(draftCustomGraceOverride),
           math_mode: draftMathMode,
           ot_threshold_min: draftOtThreshMin,
           ot_early_threshold_min: draftOtEarlyThreshMin,
@@ -205055,9 +207166,14 @@
           vacation_days: draftVacationDays,
           sick_days: draftSickDays,
           working_days: draftWorkingDays,
+          perks: draftPerks.slice(),
           late_half_day_after_min: draftLateHalfDayMin,
           no_clock_out_rule: draftNoClockOutRule
         };
+        if (draftCustomGraceOverride) {
+          patch.grace_min = draftGrace;
+          patch.early_leave_grace_min = draftEarlyGrace;
+        }
         if (draftPolEffFrom) patch.effective_from = draftPolEffFrom;
         if (draftPolEffTo) patch.effective_to = draftPolEffTo;
         return patch;
@@ -205105,7 +207221,7 @@
         saveLocalAuthAndRecords();
         postWorkScheduleMutation({ op: 'bulk_company_policy', company: entry.company });
         syncWithCloud(true);
-        toast(`Applied attendance & OT policy to all ${coStaff.length} active staff in ${entry.company}${bfCnt ? ` · Recalculated ${bfCnt} logs` : ''}`, 'ok');
+        toast(`Applied Policy & Perks Group to all ${coStaff.length} active staff in ${entry.company}${bfCnt ? ` · Recalculated ${bfCnt} logs` : ''}`, 'ok');
         closeStaffScheduleModal();
       };
       $('ssmSimCompanyLateBtn')?.addEventListener('click', () => {
@@ -205150,10 +207266,6 @@
                 draftDateTimings = normalizeDateTimingsList(st.date_timings);
                 draftHasTimingExc = Object.keys(pruneDayTimingsToWorkdays(draftDayTimings, draftDays)).length > 0 || draftDateTimings.length > 0;
                 resetDraftRawDayInputsFromTimings();
-              }
-              if (!draftCustomGraceOverride) {
-                draftGrace = st.grace_min != null ? Number(st.grace_min) : 10;
-                draftEarlyGrace = st.early_leave_grace_min != null ? Number(st.early_leave_grace_min) : draftGrace;
               }
             }
           }
@@ -205217,8 +207329,8 @@
           const kpis = modal.querySelectorAll('#ssmLiveSummaryStrip .ssm-live-kpi strong');
           const subs = modal.querySelectorAll('#ssmLiveSummaryStrip .ssm-live-kpi .ssm-lk-sub');
           if (kpis[0]) kpis[0].textContent = `${draftCustomName || 'Custom Shift'} · ${draftCustomStart}-${draftCustomEnd}`;
-          if (subs[0]) subs[0].textContent = `IN > ${cutLbl} (${draftGrace}m) · OUT < ${outCutLbl} (${draftEarlyGrace}m)`;
-          if ($('ssmShiftGraceCutoffs')) $('ssmShiftGraceCutoffs').textContent = `IN > ${cutLbl} · OUT < ${outCutLbl}`;
+          if (subs[1]) subs[1].textContent = `IN > ${cutLbl} (${draftGrace}m) · OUT < ${outCutLbl} (${draftEarlyGrace}m) · ${fmtNum(draftPerks.length)} perks`;
+          if ($('ssmPolicyGraceCutoffs')) $('ssmPolicyGraceCutoffs').textContent = `IN > ${cutLbl} · OUT < ${outCutLbl}`;
         }
       };
 
@@ -205319,11 +207431,52 @@
         syncLiveInputs('top_early_grace');
         renderModalInner();
       });
-      $('ssmResetShiftGraceBtn')?.addEventListener('click', () => {
+      modal.querySelectorAll('[data-ssm-grace-chip]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncLiveInputs();
+          draftCustomGraceOverride = true;
+          draftGrace = parseRequiredGraceMin(btn.getAttribute('data-ssm-grace-chip'), 10, 180);
+          renderModalInner();
+        });
+      });
+      modal.querySelectorAll('[data-ssm-early-grace-chip]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncLiveInputs();
+          draftCustomGraceOverride = true;
+          draftEarlyGrace = parseRequiredGraceMin(btn.getAttribute('data-ssm-early-grace-chip'), draftGrace, 180);
+          renderModalInner();
+        });
+      });
+      $('ssmResetPolicyGraceBtn')?.addEventListener('click', () => {
         draftCustomGraceOverride = false;
-        draftGrace = shiftBaseInGrace;
-        draftEarlyGrace = shiftBaseOutGrace;
+        draftGrace = polBaseInGrace;
+        draftEarlyGrace = polBaseOutGrace;
         renderModalInner();
+      });
+      modal.querySelectorAll('[data-ssm-perk]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncLiveInputs();
+          const pk = String(btn.getAttribute('data-ssm-perk') || '').trim();
+          if (!pk) return;
+          if (draftPerks.includes(pk)) draftPerks = draftPerks.filter(x => x !== pk);
+          else draftPerks = draftPerks.concat([pk]);
+          renderModalInner();
+        });
+      });
+      const addStaffCustomPerk = () => {
+        syncLiveInputs();
+        const val = String(draftCustomPerkInp || '').trim().slice(0, 60);
+        if (!val) return;
+        if (!draftPerks.some(p => norm(p) === norm(val))) draftPerks = draftPerks.concat([val]);
+        draftCustomPerkInp = '';
+        renderModalInner();
+      };
+      $('ssmAddCustomPerkBtn')?.addEventListener('click', addStaffCustomPerk);
+      $('ssmCustomPerkInp')?.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          addStaffCustomPerk();
+        }
       });
 
       $('ssmLateBelowBrk')?.addEventListener('change', () => {
@@ -205575,12 +207728,12 @@
         const hasSat = Boolean(finalDayMap['6']);
         if (draftPolEffTo && !draftPolEffFrom) {
           toast('Enter an Effective From date when setting Effective To', 'warn');
-          $('ssmPolEffFrom')?.focus();
+          $('ssmPolEffFrom')?.focus({ preventScroll: true });
           return;
         }
         if (draftPolEffTo && draftPolEffFrom && draftPolEffTo < draftPolEffFrom) {
           toast('Effective End Date must be on or after Start Date', 'warn');
-          $('ssmPolEffTo')?.focus();
+          $('ssmPolEffTo')?.focus({ preventScroll: true });
           return;
         }
         const effGrpForSave = getPolicyGroups(entry.company).find(g => g.id === draftPolicyGroupId) || null;
@@ -205607,7 +207760,7 @@
           day_timings: finalDayMap,
           date_timings: finalDateList,
           use_custom_day_timings: draftUseCustomDayTimings,
-          custom_grace_override: Boolean(draftCustomGraceOverride || draftShiftId === 'custom'),
+          custom_grace_override: Boolean(draftCustomGraceOverride),
           late_when: draftLateWhen,
           late_count_from: draftLateCountFrom,
           late_penalty_mode: draftLatePenaltyMode,
@@ -205632,7 +207785,7 @@
           timeline_id: draftPolEditWinId || undefined,
           timeline_note: draftPolEffNote
         };
-        if (draftCustomGraceOverride || draftShiftId === 'custom') {
+        if (draftCustomGraceOverride) {
           staffSavePatch.grace_min = draftGrace;
           staffSavePatch.early_leave_grace_min = draftEarlyGrace;
         }
@@ -205751,20 +207904,18 @@
       ? normalizeDayTimingsMap(seedSt.day_timings, seedSt.sat_diff_enabled, seedSt.sat_start_time, seedSt.sat_end_time, baseStart1, baseEnd1)
       : {};
     let draftDateTimings = seedSt ? normalizeDateTimingsList(seedSt.date_timings) : [];
-    const hasInitExceptions = Object.keys(pruneDayTimingsToWorkdays(initDayMap, draftDays)).length > 0 || draftDateTimings.length > 0;
+    const hasInitExceptions = Object.values(pruneDayTimingsToWorkdays(initDayMap, draftDays)).some(w => w && w.start_time && w.end_time) || draftDateTimings.length > 0;
     const initGroupedDayWin = [];
     const _seenWin = new Map();
     SHIFT_DAY_ORDER_KEYS.forEach(dk => {
       const w = initDayMap[dk];
-      if (!w) return;
+      if (!w || !w.start_time || !w.end_time) return;
       const sig = dayTimingWinSig(w);
       if (!_seenWin.has(sig)) {
         const g = {
           sig,
           start_time: w.start_time,
           end_time: w.end_time,
-          grace_min: parseOptionalGraceMin(w.grace_min),
-          early_leave_grace_min: parseOptionalGraceMin(w.early_leave_grace_min),
           days: []
         };
         _seenWin.set(sig, g);
@@ -205779,14 +207930,12 @@
     let draftSelectedExcDays = [];
     let initExcStart = initSplit ? '' : '07:00';
     let initExcEnd = initSplit ? '' : '14:00';
-    let initExcGraceIn = '';
-    let initExcGraceOut = '';
     let draftExtraDayMap = {};
     let draftOffDayMap = {};
     initGroupedDayWin.forEach(g => {
       g.days.forEach(dIdx => {
         const target = draftDays.includes(dIdx) ? draftExtraDayMap : draftOffDayMap;
-        target[String(dIdx)] = makeDayTimingEntry(g.start_time, g.end_time, g.grace_min, g.early_leave_grace_min);
+        target[String(dIdx)] = makeDayTimingEntry(g.start_time, g.end_time, null, null);
       });
     });
     const getGroupedActiveExtraDayWindows = (dayMap = draftExtraDayMap) => {
@@ -205796,17 +207945,13 @@
         const w = pruned[dk];
         if (!w) return;
         const hasClk = Boolean(w.start_time && w.end_time);
-        const gi = parseOptionalGraceMin(w.grace_min);
-        const go = parseOptionalGraceMin(w.early_leave_grace_min);
-        if (!hasClk && gi == null && go == null) return;
+        if (!hasClk) return;
         const sig = dayTimingWinSig(w);
         if (!grouped.has(sig)) {
           grouped.set(sig, {
             sig,
             start_time: w.start_time || '',
             end_time: w.end_time || '',
-            grace_min: gi,
-            early_leave_grace_min: go,
             days: []
           });
         }
@@ -205818,10 +207963,8 @@
     if (initActiveGroups.length === 1) {
       initExcStart = initActiveGroups[0].start_time || '';
       initExcEnd = initActiveGroups[0].end_time || '';
-      initExcGraceIn = initActiveGroups[0].grace_min != null ? String(initActiveGroups[0].grace_min) : '';
-      initExcGraceOut = initActiveGroups[0].early_leave_grace_min != null ? String(initActiveGroups[0].early_leave_grace_min) : '';
     }
-    let baselineExcSig = `${initExcStart}|${initExcEnd}|${initExcGraceIn}|${initExcGraceOut}`;
+    let baselineExcSig = `${initExcStart}|${initExcEnd}`;
     let excInputsTouched = false;
     const initEffDate = (draftPatch && draftPatch.effective_from)
       ? String(draftPatch.effective_from).slice(0, 10)
@@ -205870,13 +208013,9 @@
       const rawE = $('stmExcEnd') ? String($('stmExcEnd').value || '').trim() : initExcEnd;
       const stClock = rawS ? normalize24hClockTime(rawS, '') : '';
       const etClock = rawE ? normalize24hClockTime(rawE, '') : '';
-      const gIn = parseOptionalGraceMin($('stmExcGrace')?.value);
-      const gOut = parseOptionalGraceMin($('stmExcEarlyGrace')?.value);
-      const giStr = gIn != null ? String(gIn) : '';
-      const goStr = gOut != null ? String(gOut) : '';
       const halfClock = Boolean(stClock) !== Boolean(etClock);
-      const hasAny = !halfClock && Boolean((stClock && etClock) || gIn != null || gOut != null);
-      return { stClock, etClock, gIn, gOut, halfClock, hasAny, sig: `${stClock}|${etClock}|${giStr}|${goStr}` };
+      const hasAny = !halfClock && Boolean(stClock && etClock);
+      return { stClock, etClock, gIn: null, gOut: null, halfClock, hasAny, sig: `${stClock}|${etClock}` };
     };
     const hasPendingExcWindowEdit = () => Boolean($('stmDiffChk')?.checked) && (excInputsTouched || currentExcWindow().sig !== baselineExcSig);
     const resetExcWindowDirty = sigOpt => {
@@ -205915,9 +208054,8 @@
       const eff = buildEffectiveDraftDayMap();
       return [1, 2, 3, 4, 5, 6, 0].map(dIdx => {
         const own = draftDays.includes(dIdx) ? eff[String(dIdx)] : null;
-        const grTag = own ? formatDayTimingGraceTag(own) : '';
         const clkTxt = (own && own.start_time && own.end_time) ? `${own.start_time}-${own.end_time}` : '';
-        return `<button type="button" class="ssm-day-pill ${draftDays.includes(dIdx) ? 'active' : ''} ${own ? 'has-own-hours' : ''}" data-stm-day="${dIdx}"${cohortLockAttr}>${ATT_WEEKDAYS[dIdx]}${clkTxt ? ` <span class="stm-day-own mono">${esc(clkTxt)}</span>` : ''}${grTag ? ` <span class="stm-day-own mono">${esc(grTag)}</span>` : ''}</button>`;
+        return `<button type="button" class="ssm-day-pill ${draftDays.includes(dIdx) ? 'active' : ''} ${own ? 'has-own-hours' : ''}" data-stm-day="${dIdx}"${cohortLockAttr}>${ATT_WEEKDAYS[dIdx]}${clkTxt ? ` <span class="stm-day-own mono">${esc(clkTxt)}</span>` : ''}</button>`;
       }).join('');
     };
 
@@ -205942,12 +208080,10 @@
       return groups.map(g => {
         const dayLbl = g.days.map(k => SHIFT_DAY_SHORT_NAMES[k] || 'Day').join(', ');
         const hasClk = Boolean(g.start_time && g.end_time);
-        const hrs = hasClk ? (computeShiftWorkedHours(g.start_time, g.end_time) || 0) : 0;
-        const grTag = formatDayTimingGraceTag(g);
+        if (!hasClk) return '';
+        const hrs = computeShiftWorkedHours(g.start_time, g.end_time) || 0;
         const dayKeysAttr = esc(g.days.join(','));
-        const bodyTxt = hasClk
-          ? ` ${esc(g.start_time)}-${esc(g.end_time)}${hrs ? ` (${fmtNum(hrs, 1)}h)` : ''}${grTag ? ` <span class="mono">${esc(grTag)}</span>` : ''}`
-          : (grTag ? ` <span class="mono">${esc(grTag)}</span>` : '');
+        const bodyTxt = ` ${esc(g.start_time)}-${esc(g.end_time)}${hrs ? ` (${fmtNum(hrs, 1)}h)` : ''}`;
         return `<span class="stm-exc-chip"><button type="button" class="stm-exc-chip-edit" data-stm-edit-day-sig="${esc(g.sig)}" data-stm-day-keys="${dayKeysAttr}" data-ui-tip="Edit weekday timing"><b>${esc(dayLbl)}</b>${bodyTxt}</button><button type="button" class="stm-exc-chip-rm" data-stm-rm-day-sig="${esc(g.sig)}" data-stm-day-keys="${dayKeysAttr}" data-ui-tip="Remove weekday timing" aria-label="Remove weekday timing">${ic('trash')}</button></span>`;
       }).join('');
     };
@@ -206059,7 +208195,7 @@
               <input type="text" id="stmShort" maxlength="10" value="${esc(existing ? existing.short : '')}" placeholder="e.g. Day"${cohortLockAttr}>
             </div>
           </div>
-          <div class="stm-reg-timing-grid">
+          <div class="stm-reg-timing-grid${cohortProp ? ' is-cohort' : ''}">
             <div class="ssm-field">
               <label for="stmStart" id="stmStartLbl">${initSplit ? 'Window 1 Start (24h)' : 'Regular Start (24h)'}</label>
               <input type="text" data-time24="1" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="pa-time24-input mono" id="stmStart" value="${esc(normalize24hClockTime(initStart1, '08:00'))}">
@@ -206068,14 +208204,16 @@
               <label for="stmEnd" id="stmEndLbl">${initSplit ? 'Window 1 End (24h)' : 'Regular End (24h)'}</label>
               <input type="text" data-time24="1" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="pa-time24-input mono" id="stmEnd" value="${esc(normalize24hClockTime(initEnd1, '16:00'))}">
             </div>
-            <div class="ssm-field">
-              <label for="stmGrace">Arrival Grace (min)</label>
-              <input type="number" id="stmGrace" min="0" max="180" step="5" value="${initGraceVal}">
-            </div>
-            <div class="ssm-field">
-              <label for="stmEarlyGrace">Leaving Grace (min)</label>
-              <input type="number" id="stmEarlyGrace" min="0" max="180" step="5" value="${initEarlyGraceVal}">
-            </div>
+            ${cohortProp ? `
+              <div class="ssm-field">
+                <label for="stmGrace">Arrival Grace (min)</label>
+                <input type="number" id="stmGrace" min="0" max="180" step="5" value="${initGraceVal}">
+              </div>
+              <div class="ssm-field">
+                <label for="stmEarlyGrace">Leaving Grace (min)</label>
+                <input type="number" id="stmEarlyGrace" min="0" max="180" step="5" value="${initEarlyGraceVal}">
+              </div>
+            ` : ''}
             <div class="ssm-field">
               <label for="stmStartDate">Effective Date</label>
               <input type="date" id="stmStartDate" value="${esc(initEffDate)}">
@@ -206134,14 +208272,6 @@
                   <div class="ssm-field">
                     <label for="stmExcEnd">End (24h)</label>
                     <input type="text" data-time24="1" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="pa-time24-input mono" id="stmExcEnd" value="${initExcEnd ? esc(normalize24hClockTime(initExcEnd, '')) : ''}">
-                  </div>
-                  <div class="ssm-field">
-                    <label for="stmExcGrace">Arrival Grace (min)</label>
-                    <input type="number" id="stmExcGrace" min="0" max="180" step="5" placeholder="e.g. ${initGraceVal} (default)" value="${esc(initExcGraceIn)}">
-                  </div>
-                  <div class="ssm-field">
-                    <label for="stmExcEarlyGrace">Leaving Grace (min)</label>
-                    <input type="number" id="stmExcEarlyGrace" min="0" max="180" step="5" placeholder="e.g. ${initEarlyGraceVal} (default)" value="${esc(initExcGraceOut)}">
                   </div>
                 </div>
                 <div class="stm-exc-preset-row">
@@ -206310,18 +208440,8 @@
       }
       refreshStmExceptionsUi();
     });
-    const syncExcGracePlaceholders = () => {
-      const regGIn = parseRequiredGraceMin($('stmGrace')?.value, initGraceVal, 180);
-      const regGOut = parseRequiredGraceMin($('stmEarlyGrace')?.value, regGIn, 180);
-      if ($('stmExcGrace')) $('stmExcGrace').placeholder = `e.g. ${regGIn} (default)`;
-      if ($('stmExcEarlyGrace')) $('stmExcEarlyGrace').placeholder = `e.g. ${regGOut} (default)`;
-    };
-    $('stmGrace')?.addEventListener('input', syncExcGracePlaceholders);
-    $('stmGrace')?.addEventListener('change', syncExcGracePlaceholders);
-    $('stmEarlyGrace')?.addEventListener('input', syncExcGracePlaceholders);
-    $('stmEarlyGrace')?.addEventListener('change', syncExcGracePlaceholders);
 
-    ['stmExcStart', 'stmExcEnd', 'stmExcGrace', 'stmExcEarlyGrace'].forEach(id => {
+    ['stmExcStart', 'stmExcEnd'].forEach(id => {
       const onExcInput = () => {
         excInputsTouched = currentExcWindow().sig !== baselineExcSig;
         refreshStmExceptionsUi();
@@ -206341,14 +208461,12 @@
       refreshStmExceptionsUi();
     });
     $('stmResetExcHoursBtn')?.addEventListener('click', () => {
-      const [rawS, rawE, rawGi = '', rawGo = ''] = String(baselineExcSig || `${initExcStart}|${initExcEnd}||`).split('|');
+      const [rawS, rawE] = String(baselineExcSig || `${initExcStart}|${initExcEnd}`).split('|');
       const stR = rawS ? normalize24hClockTime(rawS, '') : '';
       const etR = rawE ? normalize24hClockTime(rawE, '') : '';
       if ($('stmExcStart')) $('stmExcStart').value = stR;
       if ($('stmExcEnd')) $('stmExcEnd').value = etR;
-      if ($('stmExcGrace')) $('stmExcGrace').value = rawGi;
-      if ($('stmExcEarlyGrace')) $('stmExcEarlyGrace').value = rawGo;
-      resetExcWindowDirty(`${stR}|${etR}|${rawGi}|${rawGo}`);
+      resetExcWindowDirty(`${stR}|${etR}`);
       refreshStmExceptionsUi();
     });
     $('stmShareBtn')?.addEventListener('click', () => {
@@ -206361,8 +208479,6 @@
       const et = normalize24hClockTime($('stmEnd')?.value, isSplit ? '15:00' : '16:00');
       const spS2 = normalize24hClockTime($('stmSplitS2')?.value || '19:00', '19:00');
       const spE2 = normalize24hClockTime($('stmSplitE2')?.value || '23:00', '23:00');
-      const gr = parseRequiredGraceMin($('stmGrace')?.value, initGraceVal, 180);
-      const egr = parseRequiredGraceMin($('stmEarlyGrace')?.value, gr, 180);
       const effDt = String($('stmStartDate')?.value || todayISO()).slice(0, 10);
       const isDiffOn = Boolean($('stmDiffChk')?.checked);
       const draftDayMap = isDiffOn ? buildEffectiveDraftDayMap() : {};
@@ -206381,8 +208497,8 @@
         start_time: st,
         end_time: isSplit ? spE2 : et,
         days: draftDays.slice(),
-        grace_min: gr,
-        early_leave_grace_min: egr,
+        grace_min: existing && existing.grace_min != null ? existing.grace_min : 10,
+        early_leave_grace_min: existing && existing.early_leave_grace_min != null ? existing.early_leave_grace_min : 10,
         day_timings: draftDayMap,
         date_timings: draftDateList,
         tone: draftTone
@@ -206390,20 +208506,20 @@
       openShiftShareModal(draftShift.id, { company: co, draftShift });
     });
     $('stmAddWeekdayRuleBtn')?.addEventListener('click', () => {
-      const { stClock, etClock, gIn, gOut, halfClock, hasAny, sig } = currentExcWindow();
+      const { stClock, etClock, halfClock, hasAny, sig } = currentExcWindow();
       if (halfClock) {
-        toast('Enter both Start and End time, or leave both blank for grace-only', 'warn');
+        toast('Enter both Start and End time, or leave both blank', 'warn');
         return;
       }
       if (!hasAny) {
-        toast('Enter weekday hours or arrival/leaving grace first', 'warn');
+        toast('Enter weekday Start and End hours first', 'warn');
         return;
       }
       if (!draftSelectedExcDays.length) {
         const activeGroups = getGroupedActiveExtraDayWindows();
         if (activeGroups.length === 1) {
           activeGroups[0].days.forEach(dk => {
-            draftExtraDayMap[dk] = makeDayTimingEntry(stClock, etClock, gIn, gOut);
+            draftExtraDayMap[dk] = makeDayTimingEntry(stClock, etClock);
           });
           resetExcWindowDirty(sig);
           refreshStmExceptionsUi();
@@ -206413,7 +208529,7 @@
         return;
       }
       draftSelectedExcDays.filter(dIdx => draftDays.includes(dIdx)).forEach(dIdx => {
-        draftExtraDayMap[String(dIdx)] = makeDayTimingEntry(stClock, etClock, gIn, gOut);
+        draftExtraDayMap[String(dIdx)] = makeDayTimingEntry(stClock, etClock);
       });
       draftSelectedExcDays = [];
       resetExcWindowDirty(sig);
@@ -206422,10 +208538,10 @@
     $('stmWeekdayRulesList')?.addEventListener('click', e => {
       const editBtn = e.target.closest('[data-stm-edit-day-sig]');
       if (editBtn) {
-        const { stClock: curSt, etClock: curEt, gIn: curGi, gOut: curGo, hasAny: curHasAny } = currentExcWindow();
+        const { stClock: curSt, etClock: curEt, hasAny: curHasAny } = currentExcWindow();
         if (draftSelectedExcDays.length && curHasAny) {
           draftSelectedExcDays.filter(dIdx => draftDays.includes(dIdx)).forEach(dIdx => {
-            draftExtraDayMap[String(dIdx)] = makeDayTimingEntry(curSt, curEt, curGi, curGo);
+            draftExtraDayMap[String(dIdx)] = makeDayTimingEntry(curSt, curEt);
           });
         }
         const rawSig = String(editBtn.getAttribute('data-stm-edit-day-sig') || '');
@@ -206434,22 +208550,16 @@
           ? rawKeys
           : Object.keys(draftExtraDayMap).filter(k => draftExtraDayMap[k] && dayTimingWinSig(draftExtraDayMap[k]) === rawSig);
         const firstWin = dayKeys.length ? draftExtraDayMap[dayKeys[0]] : null;
-        const [sigS, sigE, sigGi = '', sigGo = ''] = rawSig.split('|');
+        const [sigS, sigE] = rawSig.split('|');
         const rawLoadS = sigS || (firstWin && firstWin.start_time) || '';
         const rawLoadE = sigE || (firstWin && firstWin.end_time) || '';
         const stLoad = rawLoadS ? normalize24hClockTime(rawLoadS, '') : '';
         const etLoad = rawLoadE ? normalize24hClockTime(rawLoadE, '') : '';
-        const giOpt = firstWin ? parseOptionalGraceMin(firstWin.grace_min) : parseOptionalGraceMin(sigGi);
-        const goOpt = firstWin ? parseOptionalGraceMin(firstWin.early_leave_grace_min) : parseOptionalGraceMin(sigGo);
-        const giLoad = giOpt != null ? String(giOpt) : '';
-        const goLoad = goOpt != null ? String(goOpt) : '';
         dayKeys.forEach(k => { delete draftExtraDayMap[k]; });
         draftSelectedExcDays = dayKeys.map(Number).filter(d => draftDays.includes(d)).sort((a, b) => a - b);
         if ($('stmExcStart')) $('stmExcStart').value = stLoad;
         if ($('stmExcEnd')) $('stmExcEnd').value = etLoad;
-        if ($('stmExcGrace')) $('stmExcGrace').value = giLoad;
-        if ($('stmExcEarlyGrace')) $('stmExcEarlyGrace').value = goLoad;
-        resetExcWindowDirty(`${stLoad}|${etLoad}|${giLoad}|${goLoad}`);
+        resetExcWindowDirty(`${stLoad}|${etLoad}`);
         refreshStmExceptionsUi();
         if (!window.matchMedia || !window.matchMedia('(pointer: coarse)').matches) {
           $('stmExcEnd')?.focus({ preventScroll: true });
@@ -206505,7 +208615,7 @@
       const fd = String($('stmDateFrom')?.value || '').slice(0, 10);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(fd)) {
         toast('Choose a From Date first', 'warn');
-        $('stmDateFrom')?.focus();
+        $('stmDateFrom')?.focus({ preventScroll: true });
         return;
       }
       if ($('stmDiffChk')) $('stmDiffChk').checked = true;
@@ -206620,13 +208730,13 @@
       const et = normalize24hClockTime($('stmEnd')?.value, isSplit ? '15:00' : '16:00');
       const spS2 = normalize24hClockTime($('stmSplitS2')?.value || '19:00', '19:00');
       const spE2 = normalize24hClockTime($('stmSplitE2')?.value || '23:00', '23:00');
-      const gr = parseRequiredGraceMin($('stmGrace')?.value, initGraceVal, 180);
-      const egr = parseRequiredGraceMin($('stmEarlyGrace')?.value, gr, 180);
       const effDt = String($('stmStartDate')?.value || todayISO()).slice(0, 10);
       const isBuDef = Boolean($('stmBuDefault')?.checked);
       const isDiffOn = Boolean($('stmDiffChk')?.checked);
       const doBackfill = Boolean($('stmBackfill')?.checked);
       if (cohortProp) {
+        const gr = parseRequiredGraceMin($('stmGrace')?.value, initGraceVal, 180);
+        const egr = parseRequiredGraceMin($('stmEarlyGrace')?.value, gr, 180);
         const res = applyRoleSiteDriftProposal(cohortProp, {
           recommendedStartTime: st,
           recommendedEndTime: isSplit ? spE2 : et,
@@ -206655,7 +208765,7 @@
         return;
       }
       if (isDiffOn && (draftSelectedExcDays.length || excInputsTouched) && currentExcWindow().halfClock) {
-        toast('Enter both Start and End time, or leave both blank for grace-only', 'warn');
+        toast('Enter both Start and End time, or leave both blank', 'warn');
         $('stmExcEnd')?.focus({ preventScroll: true });
         return;
       }
@@ -206703,6 +208813,8 @@
         let n = 2;
         while (usedCodes.has(normalizeShiftCodeAlias(newShiftId))) newShiftId = `${baseCode}_${n++}`;
       }
+      const inertGrace = seedSt && seedSt.grace_min != null ? seedSt.grace_min : 10;
+      const inertEarlyGrace = seedSt && seedSt.early_leave_grace_min != null ? seedSt.early_leave_grace_min : inertGrace;
       const res = saveShiftType({
         id: newShiftId,
         name: nm,
@@ -206718,8 +208830,8 @@
         start_time: st,
         end_time: isSplit ? spE2 : et,
         days: draftDays,
-        grace_min: gr,
-        early_leave_grace_min: egr,
+        grace_min: inertGrace,
+        early_leave_grace_min: inertEarlyGrace,
         sat_diff_enabled: hasSat,
         sat_start_time: (hasSat && finalDayMap['6'].start_time) ? finalDayMap['6'].start_time : '07:00',
         sat_end_time: (hasSat && finalDayMap['6'].end_time) ? finalDayMap['6'].end_time : '14:00',
@@ -206825,8 +208937,8 @@
     let winPart = '';
     if (item.day_off) {
       winPart = lang === 'ar' ? 'مغلق (عطلة)' : (lang === 'fr' ? 'Fermé' : 'Closed');
-    } else if (item.shorten_min || item.start_shift_min || item.end_shift_min || item.grace_min != null || item.early_leave_grace_min != null) {
-      if (item.shorten_min && !item.start_shift_min && !item.end_shift_min && item.grace_min == null && item.early_leave_grace_min == null) {
+    } else if (item.shorten_min || item.start_shift_min || item.end_shift_min) {
+      if (item.shorten_min && !item.start_shift_min && !item.end_shift_min) {
         const hrsVal = fmtNum(item.shorten_min / 60, item.shorten_min % 60 ? 1 : 0);
         winPart = lang === 'ar' ? `دوام أقصر بـ ${hrsVal} س` : (lang === 'fr' ? `${hrsVal}h plus court` : `${hrsVal}h shorter`);
       } else {
@@ -206839,17 +208951,6 @@
         const endDelta = Number(item.end_shift_min || 0) - Number(item.shorten_min || 0);
         if (endDelta) {
           pieces.push(`${lang === 'ar' ? 'النهاية' : (lang === 'fr' ? 'fin' : 'end')} ${sgn(endDelta)} ${minLbl}`);
-        }
-        if (item.grace_min != null && item.early_leave_grace_min != null) {
-          pieces.push(lang === 'ar'
-            ? `سماح دخول ${item.grace_min}${minLbl} / خروج ${item.early_leave_grace_min}${minLbl}`
-            : (lang === 'fr'
-              ? `tolérance entrée ${item.grace_min}m / sortie ${item.early_leave_grace_min}m`
-              : `grace IN ${item.grace_min}m / OUT ${item.early_leave_grace_min}m`));
-        } else if (item.grace_min != null) {
-          pieces.push(`${lang === 'ar' ? 'السماح' : (lang === 'fr' ? 'tolérance' : 'grace')} ${item.grace_min} ${minLbl}`);
-        } else if (item.early_leave_grace_min != null) {
-          pieces.push(`${lang === 'ar' ? 'سماح الانصراف' : (lang === 'fr' ? 'tolérance départ' : 'OUT grace')} ${item.early_leave_grace_min} ${minLbl}`);
         }
         winPart = pieces.join(', ');
       }
@@ -206877,10 +208978,8 @@
     );
     const daySig = SHIFT_DAY_ORDER_KEYS.map(k => (dt[k] ? `${k}:${dayTimingWinSig(dt[k])}` : '')).filter(Boolean).join(';');
     const dateSig = normalizeDateTimingsList(sh.date_timings).map(d =>
-      `${d.start_date}..${d.end_date}:${d.day_off ? 'off' : `${d.start_time}-${d.end_time}`}:${d.shorten_min || 0}:${d.start_shift_min || 0}:${d.end_shift_min || 0}:${d.grace_min != null ? d.grace_min : ''}:${d.early_leave_grace_min != null ? d.early_leave_grace_min : ''}:${d.note || ''}`
+      `${d.start_date}..${d.end_date}:${d.day_off ? 'off' : `${d.start_time}-${d.end_time}`}:${d.shorten_min || 0}:${d.start_shift_min || 0}:${d.end_shift_min || 0}:${d.note || ''}`
     ).join(';');
-    const graceIn = parseRequiredGraceMin(sh.grace_min, 10, 180);
-    const graceOut = parseRequiredGraceMin(sh.early_leave_grace_min, graceIn, 180);
     return [
       sh.start_time || '',
       sh.end_time || '',
@@ -206890,8 +208989,6 @@
       sh.split_start_2 || '',
       sh.split_end_2 || '',
       days.join(','),
-      graceIn,
-      graceOut,
       daySig,
       dateSig
     ].join('|');
@@ -207020,18 +209117,13 @@
     const _excSeen = new Map();
     SHIFT_DAY_ORDER_KEYS.forEach(dk => {
       const w = dayTimingsPruned[dk];
-      if (!w) return;
-      const gi = parseOptionalGraceMin(w.grace_min);
-      const go = parseOptionalGraceMin(w.early_leave_grace_min);
-      if ((!w.start_time || !w.end_time) && gi == null && go == null) return;
-      const sig = dayTimingWinSig(w);
+      if (!w || !w.start_time || !w.end_time) return;
+      const sig = `${w.start_time}|${w.end_time}`;
       if (!_excSeen.has(sig)) {
         const g = {
           sig,
-          start_time: w.start_time || '',
-          end_time: w.end_time || '',
-          grace_min: gi,
-          early_leave_grace_min: go,
+          start_time: w.start_time,
+          end_time: w.end_time,
           days: []
         };
         _excSeen.set(sig, g);
@@ -207050,31 +209142,13 @@
         : '';
       return `${st.start_time}-${st.end_time}${ovn}`;
     };
-    const formatShareGroupGraceSuffix = (g, lang) => {
-      const gi = parseOptionalGraceMin(g && g.grace_min);
-      const go = parseOptionalGraceMin(g && g.early_leave_grace_min);
-      if (gi == null && go == null) return '';
-      if (lang === 'ar') {
-        if (gi != null && go != null) return gi === go ? ` [سماح ${gi}د]` : ` [دخول ${gi}د / خروج ${go}د]`;
-        return gi != null ? ` [دخول ${gi}د]` : ` [خروج ${go}د]`;
-      }
-      if (lang === 'fr') {
-        if (gi != null && go != null) return gi === go ? ` [Tol. ${gi}m]` : ` [Entrée ${gi}m / Sortie ${go}m]`;
-        return gi != null ? ` [Entrée ${gi}m]` : ` [Sortie ${go}m]`;
-      }
-      if (gi != null && go != null) return gi === go ? ` [${gi}m grace]` : ` [IN ${gi}m / OUT ${go}m]`;
-      return gi != null ? ` [IN ${gi}m]` : ` [OUT ${go}m]`;
-    };
     const buildScheduleLine = lang => {
       const segs = [];
       if (regDays.length) {
         segs.push(`${formatShiftDaysLabelByLang(regDays, lang)} ${buildRegularWindowTxt(lang)}`);
       }
       excGroups.forEach(g => {
-        const winTxt = (g.start_time && g.end_time)
-          ? `${g.start_time}-${g.end_time}${formatShareGroupGraceSuffix(g, lang)}`
-          : formatShareGroupGraceSuffix(g, lang).trim();
-        segs.push(`${formatShiftDaysLabelByLang(g.days, lang)} ${winTxt}`);
+        segs.push(`${formatShiftDaysLabelByLang(g.days, lang)} ${g.start_time}-${g.end_time}`);
       });
       if (!segs.length) {
         segs.push(`${formatShiftDaysLabelByLang(activeDays, lang)} ${buildRegularWindowTxt(lang)}`);
@@ -207170,8 +209244,6 @@
       shiftOptions,
       activeDays,
       offDays,
-      graceMin: parseRequiredGraceMin(st.grace_min, 10, 180),
-      earlyGraceMin: parseRequiredGraceMin(st.early_leave_grace_min, parseRequiredGraceMin(st.grace_min, 10, 180), 180),
       effectiveDate: st.start_date ? fmtDateDMY(st.start_date) : '',
       hours: Number(st.hours || computeShiftWorkedHours(st.start_time, st.end_time) || 8),
       scheduleLine: {
@@ -207210,8 +209282,6 @@
         lines.push(`الوردية: ${st.name}`);
         lines.push(`أوقات العمل: ${ctx.scheduleLine.ar}`);
         lines.push(`أيام العطلة الأسبوعية: ${ctx.offDaysLabel.ar}`);
-        lines.push(`فترة السماح عند الحضور: ${fmtNum(ctx.graceMin, 0)} دقيقة`);
-        if (ctx.earlyGraceMin != null) lines.push(`فترة السماح عند الانصراف: ${fmtNum(ctx.earlyGraceMin, 0)} دقيقة`);
         if (ctx.effectiveDate) lines.push(`ساري من: ${ctx.effectiveDate}`);
         lines.push(`عدد الموظفين: ${fmtNum(ctx.assignedCount, 0)}`);
         if (ctx.upcomingDates.length) {
@@ -207232,8 +209302,6 @@
         lines.push(`Equipe / Horaire: ${st.name}`);
         lines.push(`Heures: ${ctx.scheduleLine.fr}`);
         lines.push(`Jours de repos: ${ctx.offDaysLabel.fr}`);
-        lines.push(`Tolérance d'arrivée: ${fmtNum(ctx.graceMin, 0)} min`);
-        if (ctx.earlyGraceMin != null) lines.push(`Tolérance de départ: ${fmtNum(ctx.earlyGraceMin, 0)} min`);
         if (ctx.effectiveDate) lines.push(`Date d'effet: ${ctx.effectiveDate}`);
         lines.push(`Effectif assigné: ${fmtNum(ctx.assignedCount, 0)}`);
         if (ctx.upcomingDates.length) {
@@ -207254,8 +209322,6 @@
         lines.push(`Shift: ${st.name}`);
         lines.push(`Hours: ${ctx.scheduleLine.en}`);
         lines.push(`Off Days: ${ctx.offDaysLabel.en}`);
-        lines.push(`Arrival Grace: ${fmtNum(ctx.graceMin, 0)} min`);
-        if (ctx.earlyGraceMin != null) lines.push(`Leaving Grace: ${fmtNum(ctx.earlyGraceMin, 0)} min`);
         if (ctx.effectiveDate) lines.push(`Effective Date: ${ctx.effectiveDate}`);
         lines.push(`Assigned Crew: ${fmtNum(ctx.assignedCount, 0)} staff`);
         if (ctx.upcomingDates.length) {
@@ -207322,10 +209388,6 @@
           <div class="sss-kpi">
             <span>${esc(L('Off Days', 'العطلة الأسبوعية', 'Jours de repos'))}</span>
             <b>${esc(isAr ? ctx.offDaysLabel.ar : (isFr ? ctx.offDaysLabel.fr : ctx.offDaysLabel.en))}${isBi ? ` / ${esc(ctx.offDaysLabel.ar)}` : ''}</b>
-          </div>
-          <div class="sss-kpi">
-            <span>${esc(L('Grace (IN / OUT)', 'فترة السماح (دخول / خروج)', 'Tolérance (Entrée / Sortie)'))}</span>
-            <b class="mono">${ctx.earlyGraceMin != null && ctx.earlyGraceMin !== ctx.graceMin ? `${fmtNum(ctx.graceMin, 0)}${isAr ? 'د' : 'm'} / ${fmtNum(ctx.earlyGraceMin, 0)}${isAr ? 'د' : 'm'}` : `${fmtNum(ctx.graceMin, 0)} ${isAr ? 'دقيقة' : 'min'}`}</b>
           </div>
           <div class="sss-kpi">
             <span>${esc(L('Assigned Crew', 'عدد الموظفين', 'Effectif'))}</span>
@@ -208058,6 +210120,275 @@
     return { ok: true, businessesChanged, datesCarried, legacyRemoved, recalcRows, handKept, staffNow, holidays: nextItems.length };
   }
 
+  // Read-only: who loses a holiday day if applyCompanyHolidays(spec) runs now, and what that does to pay. It
+  // follows applyCompanyHolidays step by step (same businesses, the same people periods from the same ticks,
+  // the same dates carried to other businesses) and recalcHolidayAttendance row by row (rows up to today, the
+  // same protection test: hand-edited, closed month, rows without clock times are left). Each row that would be
+  // re-worked is worked out under the new selection on a throwaway swap of the stored selections, put back in
+  // `finally` before anything else runs. Dollar figures only for a seat that may see payroll dollars.
+  function computeHolidayLossImpact(spec) {
+    const out = {
+      year: '', remove: Boolean(spec && spec.remove), holidays: [], people: 0, pastRows: 0, handKept: 0,
+      closedKept: 0, futureDays: 0, gainDays: 0, showDollars: false, netUsd: 0
+    };
+    if (!spec) return out;
+    const allowed = allowedCompanyNames();
+    const companies = (spec.companies || []).filter(co => co && (!allowed.length || allowed.some(n => norm(n) === norm(co))));
+    if (!companies.length) return out;
+    const year = String(Number(spec.year) || Number(todayISO().slice(0, 4)));
+    out.year = year;
+    const nextItems = spec.remove ? [] : normalizeHolidayItems((spec.rows || []).filter(r => r && r.on));
+    const staffOn = spec.staffOn || {};
+    const today = todayISO();
+    const yday = shiftCalAddDays(today, -1);
+    const staffFrom = /^\d{4}-\d{2}-\d{2}$/.test(String(spec.staffFrom || '')) ? String(spec.staffFrom) : today;
+    const plans = [];
+    companies.forEach(co => {
+      const prev = getCompanyHolidayConfig(co);
+      let people = prev.people;
+      Object.keys(staffOn).forEach(k => {
+        const cut = k.indexOf('|');
+        if (cut < 0 || norm(k.slice(0, cut)) !== norm(co)) return;
+        const sk = norm(k.slice(cut + 1));
+        if (!sk) return;
+        const open = holidayPeopleOpen(people[sk]);
+        if (staffOn[k] && !open) people = holidayPeopleStart(people, sk, staffFrom);
+        else if (!staffOn[k] && open) people = holidayPeopleStop(people, sk, yday);
+      });
+      const years = Object.assign({}, prev.years);
+      if (nextItems.length) years[year] = nextItems;
+      else delete years[year];
+      plans.push({ co, prevPeople: prev.people, nextPeople: people, prevYears: prev.years, nextYears: years });
+    });
+    // Dates changed in the dialog are carried to the other businesses observing that holiday (as applyCompanyHolidays does).
+    const movedHols = new Set((spec.rows || []).filter(r => r && r.on && r.moved && r.hol).map(r => String(r.hol)));
+    if (!spec.remove && movedHols.size) {
+      const byHol = new Map(nextItems.filter(it => movedHols.has(it.hol)).map(it => [it.hol, it]));
+      const wsC = ensureWorkSchedulesState();
+      Object.keys(wsC.companyPolicyDefaults || {}).forEach(coKey => {
+        const entry = wsC.companyPolicyDefaults[coKey];
+        if (!entry || typeof entry !== 'object' || !entry.holidays) return;
+        const coName = String(entry.company || coKey);
+        if (companies.some(c => norm(c) === norm(coName))) return;
+        if (allowed.length && !allowed.some(n => norm(n) === norm(coName))) return;
+        const cfg = getCompanyHolidayConfig(coName);
+        const cur = cfg.years[year] || [];
+        let moved = false;
+        const upd = cur.map(it => {
+          const src = byHol.get(it.hol);
+          if (src && (src.start_date !== it.start_date || src.end_date !== it.end_date)) {
+            moved = true;
+            return Object.assign({}, it, { start_date: src.start_date, end_date: src.end_date });
+          }
+          return it;
+        });
+        if (moved) plans.push({ co: coName, prevPeople: cfg.people, nextPeople: cfg.people, prevYears: cfg.years, nextYears: Object.assign({}, cfg.years, { [year]: upd }) });
+      });
+    }
+    const allItems = years => {
+      const a = [];
+      Object.keys(years || {}).forEach(y => (years[y] || []).forEach(it => a.push(it)));
+      return a;
+    };
+    const firstCovering = (items, d) => items.find(w => w.start_date <= d && d <= w.end_date) || null;
+    const nameByKey = new Map();
+    getKioskStaffDirectory({ includeEnded: true, lite: true, allIndustries: true }).forEach(s => {
+      if (s && s.name) nameByKey.set(`${norm(s.company)}|${norm(s.name)}`, String(s.name).trim());
+    });
+    const groups = new Map();
+    const lossByCo = new Map();
+    const gainByCo = new Map();
+    const personSeen = new Set();
+    plans.forEach(p => {
+      const coN = norm(p.co);
+      const prevAll = allItems(p.prevYears);
+      const nextAll = allItems(p.nextYears);
+      const losses = lossByCo.get(coN) || new Map();
+      lossByCo.set(coN, losses);
+      Object.keys(p.prevPeople || {}).forEach(sk => {
+        const pp = p.prevPeople[sk];
+        const np = p.nextPeople[sk];
+        prevAll.forEach(it => {
+          for (let d = it.start_date, guard = 0; d && d <= it.end_date && guard < 400; d = shiftCalAddDays(d, 1), guard++) {
+            const lk = `${sk}|${d}`;
+            if (losses.has(lk) || !holidayPeopleReceiveOn(pp, d)) continue;
+            if (holidayPeopleReceiveOn(np, d) && nextAll.some(w => w.start_date <= d && d <= w.end_date)) continue;
+            const hit = firstCovering(prevAll, d) || it;
+            const gk = `${coN}|${hit.hol}|${hit.start_date}|${hit.end_date}`;
+            let g = groups.get(gk);
+            if (!g) {
+              g = { company: p.co, hol: hit.hol, name: hit.name, start_date: hit.start_date, end_date: hit.end_date, people: new Map(), pastDays: 0, futureDays: 0 };
+              groups.set(gk, g);
+            }
+            let person = g.people.get(sk);
+            if (!person) {
+              person = { key: sk, name: nameByKey.get(`${coN}|${sk}`) || sk, pastDays: 0, futureDays: 0, usd: 0 };
+              g.people.set(sk, person);
+            }
+            losses.set(lk, { g, person });
+            personSeen.add(`${coN}|${sk}`);
+            if (d <= today) { g.pastDays++; person.pastDays++; }
+            else { g.futureDays++; person.futureDays++; out.futureDays++; }
+          }
+        });
+      });
+      // Days gained in the same apply (a date moved or added): the real recalculation re-works those rows too,
+      // so they count in the rows and the pay total (not in the list of people losing a day).
+      const gains = gainByCo.get(coN) || new Set();
+      gainByCo.set(coN, gains);
+      Object.keys(p.nextPeople || {}).forEach(sk => {
+        const pp = p.prevPeople[sk];
+        const np = p.nextPeople[sk];
+        nextAll.forEach(it => {
+          for (let d = it.start_date, guard = 0; d && d <= it.end_date && guard < 400; d = shiftCalAddDays(d, 1), guard++) {
+            const lk = `${sk}|${d}`;
+            if (gains.has(lk) || !holidayPeopleReceiveOn(np, d)) continue;
+            if (holidayPeopleReceiveOn(pp, d) && prevAll.some(w => w.start_date <= d && d <= w.end_date)) continue;
+            gains.add(lk);
+            out.gainDays++;
+          }
+        });
+      });
+    });
+    out.people = personSeen.size;
+    // Attendance already recorded on a lost day: the rows recalcHolidayAttendance would re-work.
+    const attRows = (SEED && SEED.records && SEED.records.attendance) || [];
+    const customAttIds = new Set(((STATE.customRecords && STATE.customRecords.attendance) || []).map(x => x && String(x.id || '').trim()).filter(Boolean));
+    const queued = [];
+    const coNameByN = new Map(plans.map(p => [norm(p.co), p.co]));
+    if (lossByCo.size) {
+      for (let i = 0; i < attRows.length; i++) {
+        const a = attRows[i];
+        if (!a || a.voided || !a.staff) continue;
+        const coN = norm(a.company || 'WTC');
+        const losses = lossByCo.get(coN);
+        const gains = gainByCo.get(coN);
+        if ((!losses || !losses.size) && (!gains || !gains.size)) continue;
+        const d = String(a.set_date || a.rep_date || a.date || '').slice(0, 10);
+        if (!d || d > today) continue;
+        const lk = `${norm(a.staff)}|${d}`;
+        const hit = (losses && losses.get(lk)) || ((gains && gains.has(lk)) ? { g: { company: coNameByN.get(coN) || a.company }, person: null } : null);
+        if (!hit) continue;
+        const coName = hit.g.company;
+        const prot = isAttendanceProtectedFromShiftBackfill(a, customAttIds, coName, d);
+        if (prot === 'hand_owned') { out.handKept++; continue; }
+        if (prot === 'skip_closed') { out.closedKept++; continue; }
+        if (prot) continue;
+        out.pastRows++;
+        queued.push({ a, d, coName, person: hit.person });
+      }
+    }
+    out.showDollars = Boolean(canViewPayrollDollarAmounts());
+    if (out.showDollars && queued.length) {
+      queued.forEach(q => {
+        q.prof = getStaffContractProfile(q.a.staff, q.a.company || q.coName, q.d);
+        q.oldImp = computeAttendanceRowDollarImpact(q.a, q.prof);
+      });
+      const wsS = ensureWorkSchedulesState();
+      const saved = [];
+      try {
+        plans.forEach(p => {
+          const k = norm(p.co);
+          if (saved.some(s => s.k === k)) return;
+          const had = Object.prototype.hasOwnProperty.call(wsS.companyPolicyDefaults, k);
+          const prevEntry = wsS.companyPolicyDefaults[k];
+          saved.push({ k, had, prevEntry });
+          const base = (prevEntry && typeof prevEntry === 'object') ? prevEntry : (prevEntry ? { group_id: String(prevEntry) } : {});
+          wsS.companyPolicyDefaults[k] = Object.assign({}, base, {
+            company: base.company || p.co,
+            holidays: { years: p.nextYears, people: p.nextPeople, updated_at: String((base.holidays && base.holidays.updated_at) || '') }
+          });
+        });
+        _holidayCfgRev = (_holidayCfgRev || 0) + 1;
+        _TIME24_WS_REV++;
+        queued.forEach(q => {
+          const a = q.a;
+          const co = a.company || q.coName;
+          const shiftOnDate = resolveStaffShiftForDate(a.staff, co, q.d);
+          const schedH = shiftOnDate.isWorkday ? Number(shiftOnDate.hours || 8) : 0;
+          const inT = fmtAttClockTime(a.in_time || a.check_in || '');
+          const outT = fmtAttClockTime(a.out_time || a.check_out || '');
+          const evalRes = evaluateShiftPunchTiming(a.staff, co, q.d, inT, outT);
+          const isPaired = Boolean(inT && outT);
+          const workedH = evalRes.workedHours;
+          const otH = isPaired ? evalRes.overtimeHours : 0;
+          const penLeaveDays = Number(evalRes.penaltyLeaveDays || 0);
+          const ltH = penLeaveDays > 0 ? 0 : Number(evalRes.lateHours || 0);
+          const effType = otH > 0 ? 'Overtime' : (penLeaveDays >= 1 ? 'Absence' : (penLeaveDays >= 0.5 ? 'Half Day' : (ltH > 0 ? 'Lateness' : 'Present')));
+          const effTally = otH > 0 ? otH : (penLeaveDays > 0 ? penLeaveDays : (ltH > 0 ? ltH : workedH));
+          const simRow = Object.assign({}, a, {
+            shift_id: shiftOnDate.id,
+            shift_label: shiftOnDate.badgeLabel,
+            scheduled_start: shiftOnDate.start_time,
+            scheduled_end: shiftOnDate.end_time,
+            scheduled_hours: schedH,
+            worked_hours: workedH,
+            regular_hours: isPaired ? evalRes.regularHours : (workedH > 0 ? Math.min(schedH, workedH) : 0),
+            overtime_hours: otH,
+            unapproved_ot_hours: isPaired ? evalRes.unapprovedOtHours : 0,
+            late_hours: ltH,
+            raw_late_hours: Number(evalRes.rawLateHours || 0),
+            raw_late_min: Number(evalRes.rawLateMin || 0),
+            leave_days: penLeaveDays,
+            type: effType,
+            status: effType,
+            tally: effTally
+          });
+          syncAttRowAuditFromEvalRes(simRow, evalRes, { isPaired, penaltyLeaveDays: penLeaveDays });
+          delete simRow._attDollarImpactCacheKey;
+          const newImp = computeAttendanceRowDollarImpact(simRow, q.prof);
+          const delta = round2(Number(newImp.netImpactUsd || 0) - Number(q.oldImp.netImpactUsd || 0));
+          if (q.person) q.person.usd = round2(q.person.usd + delta);
+          out.netUsd = round2(out.netUsd + delta);
+        });
+      } finally {
+        saved.forEach(s => {
+          if (s.had) wsS.companyPolicyDefaults[s.k] = s.prevEntry;
+          else delete wsS.companyPolicyDefaults[s.k];
+        });
+        _holidayCfgRev = (_holidayCfgRev || 0) + 1;
+        _TIME24_WS_REV++;
+      }
+    }
+    out.holidays = Array.from(groups.values())
+      .map(g => Object.assign({}, g, { people: Array.from(g.people.values()).sort((x, y) => x.name.localeCompare(y.name)) }))
+      .sort((x, y) => x.start_date.localeCompare(y.start_date) || x.company.localeCompare(y.company));
+    return out;
+  }
+
+  // Source text is English; the i18n engine translates it in place (AR / FR). Staff, business and holiday names
+  // (a holiday name can be typed by hand) are never translated.
+  function renderHolidayLossImpactHtml(impact) {
+    const multiCo = new Set(impact.holidays.map(h => norm(h.company))).size > 1;
+    const coTag = co => (multiCo && co) ? ` <span class="att-del-imp-co" data-no-i18n="1">${esc(co)}</span>` : '';
+    const countLine = (label, val, cls = '') => `<div class="${cls}"><span>${label}</span> <strong class="att-del-imp-n mono">${val}</strong></div>`;
+    const span = h => (h.start_date === h.end_date ? fmtDateDMY(h.start_date) : `${fmtDateDMY(h.start_date)} - ${fmtDateDMY(h.end_date)}`);
+    const NAME_CAP = 24;
+    const groupsHtml = impact.holidays.map(h => {
+      const shown = h.people.slice(0, NAME_CAP);
+      const more = h.people.length - shown.length;
+      return `
+        <div class="att-del-imp-grp">
+          <div class="att-del-imp-to"><strong data-no-i18n="1">${esc(h.name)}</strong> <span class="mono" data-no-i18n="1">${esc(span(h))}</span>${coTag(h.company)}</div>
+          <div class="att-del-imp-names">${shown.map(pp => `<span class="att-del-imp-name" data-no-i18n="1">${esc(pp.name)}${(impact.showDollars && Math.abs(pp.usd) >= 0.005) ? ` <b class="mono">${esc(fmtSignedUSD(pp.usd))}</b>` : ''}</span>`).join('')}${more > 0 ? `<span class="att-del-imp-more"><span>More:</span> <b class="mono">${fmtNum(more)}</b></span>` : ''}</div>
+        </div>`;
+    }).join('');
+    const notes = [];
+    if (impact.pastRows > 0) notes.push(countLine('Past attendance rows re-worked:', fmtNum(impact.pastRows), 'att-del-imp-note'));
+    if (impact.showDollars && impact.pastRows > 0) notes.push(countLine('Pay change on those rows:', esc(fmtSignedUSD(impact.netUsd)), 'att-del-imp-note is-def'));
+    // (rows and pay above include days gained in the same apply; the names list only who loses a day)
+    if (impact.handKept > 0) notes.push(countLine('Rows edited by hand stay as they are:', fmtNum(impact.handKept), 'att-del-imp-note'));
+    if (impact.closedKept > 0) notes.push(countLine('Rows in a closed payroll month stay as they are:', fmtNum(impact.closedKept), 'att-del-imp-note'));
+    if (impact.futureDays > 0) notes.push(countLine('Upcoming holiday days taken away:', fmtNum(impact.futureDays), 'att-del-imp-note'));
+    if (impact.gainDays > 0) notes.push(countLine('Holiday days gained in this change:', fmtNum(impact.gainDays), 'att-del-imp-note'));
+    return `
+      ${countLine('Staff losing a holiday:', fmtNum(impact.people), 'att-del-imp-head')}
+      ${groupsHtml}
+      ${notes.join('')}
+      <div class="att-del-imp-hint">Click again to confirm</div>
+    `;
+  }
+
   const SHIFT_CAL_PRESETS = [
     { id: 'holidays', label: 'Public Holidays & Eids', sub: 'One list, chosen per business and person', kind: 'closed' },
     { id: 'ramadan', label: 'Ramadan Hours', sub: 'Shorter days for the month', kind: 'hours', shortenBy: 2 },
@@ -208698,7 +211029,8 @@
       const chosen = buList.filter(co => st.companies.has(co));
       const staff = staffNow();
       const today = todayISO();
-      const next = normalizeHolidayItems(st.rows.filter(r => r.on));
+      // While Remove is armed the counts below are what the removal does (the year's selection goes).
+      const next = st.removeArmed ? [] : normalizeHolidayItems(st.rows.filter(r => r.on));
       const inAny = (items, d) => items.some(w => w.start_date <= d && d <= w.end_date);
       const perCo = new Map();
       const yday = shiftCalAddDays(today, -1);
@@ -208721,6 +211053,9 @@
       });
       let recalcAtt = 0;
       let handAtt = 0;
+      // Same protection test as recalcHolidayAttendance (and the armed preview): hand-edited rows are kept,
+      // closed-month rows and rows without clock times are not re-worked.
+      const customAttIds = new Set(((STATE.customRecords && STATE.customRecords.attendance) || []).map(x => x && String(x.id || '').trim()).filter(Boolean));
       ((SEED && SEED.records && SEED.records.attendance) || []).forEach(a => {
         if (!a || a.voided || !a.staff) return;
         const c = perCo.get(norm(a.company || 'WTC'));
@@ -208731,13 +211066,15 @@
         const before = holidayPeopleReceiveOn(c.prevPeople[sk], d) && inAny(c.prevAll, d);
         const after = holidayPeopleReceiveOn(c.nextPeople[sk], d) && inAny(c.nextAll, d);
         if (before === after) return;
-        if (a.modified_by) handAtt++;
-        else recalcAtt++;
+        const prot = isAttendanceProtectedFromShiftBackfill(a, customAttIds, a.company || 'WTC', d);
+        if (prot === 'hand_owned') handAtt++;
+        else if (!prot) recalcAtt++;
       });
       const days = next.reduce((acc, r) => acc + Math.max(1, Math.round((Date.parse(`${r.end_date}T00:00:00Z`) - Date.parse(`${r.start_date}T00:00:00Z`)) / 86400000) + 1), 0);
-      // Other businesses that observe a holiday whose date differs from the one shown here: their date follows.
+      // Other businesses that observe a holiday whose date differs from the one shown here: their date follows
+      // (never on Remove, which carries no date).
       const group = groupHolidayItemsForYear(st.year);
-      const movedRows = st.rows.filter(r => r.on && r.hol && (r.start_date !== r.loaded_start || r.end_date !== r.loaded_end));
+      const movedRows = st.removeArmed ? [] : st.rows.filter(r => r.on && r.hol && (r.start_date !== r.loaded_start || r.end_date !== r.loaded_end));
       const carried = new Set();
       const ws = ensureWorkSchedulesState().companyPolicyDefaults || {};
       const allowed = allowedCompanyNames();
@@ -208984,11 +211321,11 @@
           </div>
           <div class="modal-foot" style="justify-content:space-between">
             <div>
-              ${canWrite ? `<button type="button" class="btn btn-danger-outline${st.removeArmed ? ' armed' : ''}" id="scpRemoveBtn" data-ui-tip="Remove This Preset">${ic('trash')}<span>${st.removeArmed ? 'Confirm Remove' : 'Remove This Preset'}</span></button>` : ''}
+              ${canWrite ? `<button type="button" class="btn btn-danger-outline${st.removeArmed ? ' armed' : ''}" id="scpRemoveBtn" data-ui-tip="Remove This Preset"${st.removeArmed ? ' data-armed="1"' : ''}>${ic('trash')}<span>${st.removeArmed ? 'Confirm Remove' : 'Remove This Preset'}</span></button>` : ''}
             </div>
             <div style="display:flex;gap:8px">
               <button type="button" class="btn" id="scpCancelBtn">Cancel</button>
-              ${canWrite ? `<button type="button" class="btn btn-primary" id="scpApplyBtn">${st.confirmArmed ? 'Confirm and Apply' : (isHol ? 'Apply Holidays' : 'Apply to Shifts')}</button>` : '<span class="muted">View only: your seat cannot change shifts</span>'}
+              ${canWrite ? `<button type="button" class="btn btn-primary" id="scpApplyBtn"${st.confirmArmed ? ' data-armed="1"' : ''}>${st.confirmArmed ? 'Confirm and Apply' : (isHol ? 'Apply Holidays' : 'Apply to Shifts')}</button>` : '<span class="muted">View only: your seat cannot change shifts</span>'}
             </div>
           </div>
         </div>`;
@@ -209002,6 +211339,20 @@
       const nextStaffBox = modal.querySelector('.scp-staff');
       if (nextBody && keepBodyTop) nextBody.scrollTop = keepBodyTop;
       if (nextStaffBox && keepStaffTop) nextStaffBox.scrollTop = keepStaffTop;
+      // Armed Apply / Remove on holidays: who loses a holiday day, and what that does to pay, before the second click.
+      if (isHol && canWrite && (st.confirmArmed || st.removeArmed)) {
+        const armedBtn = st.removeArmed ? $('scpRemoveBtn') : $('scpApplyBtn');
+        let imp = null;
+        try {
+          imp = computeHolidayLossImpact(holidaySpecNow(st.removeArmed));
+        } catch (err) {
+          console.warn('[holiday impact] preview not worked out', err);
+        }
+        if (window.__MFG_HEADLESS_TEST) window.__lastHolidayLossImpact = imp;
+        if (armedBtn && imp && imp.people > 0) {
+          showArmedImpactPop(armedBtn, renderHolidayLossImpactHtml(imp), { wide: true, kind: 'holiday' });
+        }
+      }
     };
 
     const readInputs = () => {
@@ -209023,6 +211374,13 @@
       if ($('scpFixedEnd')) st.fixedEnd = normalize24hClockTime($('scpFixedEnd').value, st.fixedEnd);
     };
 
+    // The exact spec Apply / Remove hands to applyCompanyHolidays; the armed preview reads the same one.
+    const holidaySpecNow = remove => {
+      const companies = buList.filter(co => st.companies.has(co));
+      const rowsOut = st.rows.map(r => Object.assign({}, r, { moved: Boolean(r.hol) && (r.start_date !== r.loaded_start || r.end_date !== r.loaded_end) }));
+      return { year: st.year, rows: rowsOut, companies, staffOn: Object.assign({}, st.staffOn), staffFrom: st.staffFrom, remove: Boolean(remove) };
+    };
+
     const runApply = remove => {
       readInputs();
       if (st.presetId === 'holidays') {
@@ -209030,13 +211388,12 @@
           toast('Tick at least one date', 'warn');
           return;
         }
-        const companies = buList.filter(co => st.companies.has(co));
-        if (!companies.length) {
+        const hSpec = holidaySpecNow(remove);
+        if (!hSpec.companies.length) {
           toast('Choose at least one business', 'warn');
           return;
         }
-        const rowsOut = st.rows.map(r => Object.assign({}, r, { moved: Boolean(r.hol) && (r.start_date !== r.loaded_start || r.end_date !== r.loaded_end) }));
-        const res = applyCompanyHolidays({ year: st.year, rows: rowsOut, companies, staffOn: Object.assign({}, st.staffOn), staffFrom: st.staffFrom, remove: Boolean(remove) });
+        const res = applyCompanyHolidays(hSpec);
         if (!res.ok) {
           toast(res.error || 'Could not apply the preset', 'err');
           return;
@@ -209212,6 +211569,11 @@
       $('scpApplyBtn')?.addEventListener('click', () => {
         if (!st.confirmArmed) {
           readInputs();
+          // Nothing ticked: Apply would be refused on the second click, so do not arm (or preview a loss) at all.
+          if (st.presetId === 'holidays' && !st.rows.some(r => r.on)) {
+            toast('Tick at least one date', 'warn');
+            return;
+          }
           st.confirmArmed = true;
           st.removeArmed = false;
           render();
@@ -212508,7 +214870,7 @@
     const normGroupId = normalizePolicyGroupIdAlias(groupId);
     let existing = normGroupId ? groups.find(g => g.id === normGroupId) : null;
     if (!canEdit && !existing) {
-      toast('Full-group scheduling rights are required to edit Attendance & OT Policies', 'warn');
+      toast('Full-group scheduling rights are required to edit Policy & Perks Groups', 'warn');
       return null;
     }
     let forkedFromGroup = null;
@@ -212532,11 +214894,14 @@
     const effDefCo = coVal => (coVal && coVal !== 'All Companies' && coVal !== 'All BUs') ? coVal : (draftTargetDefCo || (industryAllowedCos.length === 1 ? industryAllowedCos[0] : ''));
     const seedOnlyTarget = seedSpec && Object.keys(seedSpec).length === 1 && Object.prototype.hasOwnProperty.call(seedSpec, 'targetCompany');
     const effSeedSpec = seedOnlyTarget ? null : seedSpec;
-    const base = normalizePolicyGroupObj(Object.assign({}, existing || effSeedSpec || {
+    const resolvedExistingToday = existing ? resolvePolicyGroupAtDate(existing, activeTargetCo, todayISO()) : null;
+    const base = normalizePolicyGroupObj(Object.assign({}, resolvedExistingToday || existing || effSeedSpec || {
       name: '',
       short: '',
       company: 'All Companies',
       math_mode: 'per_minute',
+      grace_min: 10,
+      early_leave_grace_min: 10,
       ot_threshold_min: 10,
       ot_early_threshold_min: 15,
       ot_count_from: 'shift_end',
@@ -212549,6 +214914,7 @@
       sick_days: 7,
       working_days: 30,
       no_clock_out_rule: 'half_day',
+      perks: ['Site Transport', 'Paid Leave'],
       tone: 'emerald'
     }));
     let draftName = existing ? existing.name : ((seedSpec && seedSpec.name) || '');
@@ -212556,6 +214922,8 @@
     const resolvedInitCo = effDefCo(draftCompany);
     let draftSetCoDef = Boolean(existing && resolvedInitCo && getCompanyDefaultPolicyGroupId(resolvedInitCo) === existing.id);
     let draftMathMode = 'per_minute';
+    let draftGraceMin = parseRequiredGraceMin(base.grace_min, 10, 180);
+    let draftEarlyGraceMin = parseRequiredGraceMin(base.early_leave_grace_min, draftGraceMin, 180);
     let draftOtThreshMin = base.ot_threshold_min;
     let draftOtEarlyThreshMin = base.ot_early_threshold_min;
     let draftOtCountFrom = base.ot_count_from;
@@ -212576,6 +214944,8 @@
     let draftSickDays = base.sick_days;
     let draftWorkDays = base.working_days;
     let draftNoOut = base.no_clock_out_rule;
+    let draftPerks = Array.isArray(base.perks) ? base.perks.slice() : [];
+    let draftCustomPerkInp = '';
     let draftTone = base.tone || 'emerald';
     let draftVersions = normalizePolicyTimelineList(base.versions);
     let draftVersionsEdited = false;
@@ -212615,7 +214985,10 @@
       document.body.appendChild(modal);
     }
 
+    let pgmFirstRender = true;
     const renderGroupModal = () => {
+      const prevBody = modal.querySelector('.modal-body');
+      const prevScrollTop = pgmFirstRender ? 0 : (prevBody ? prevBody.scrollTop : 0);
       draftMathMode = 'per_minute';
       const isExistingUnivNow = Boolean(existing && (existing.isBuiltin || !existing.company || existing.company === 'All Companies' || existing.company === 'All BUs'));
       const isSingleDraftCo = Boolean(draftCompany && draftCompany !== 'All Companies' && draftCompany !== 'All BUs');
@@ -212670,6 +215043,8 @@
       const previewTo = /^\d{4}-\d{2}-\d{2}$/.test(draftEffTo) ? draftEffTo : today;
       const hasDraftRuleChange = Boolean(
         draftEffFrom
+        || draftGraceMin !== parseRequiredGraceMin(base.grace_min, 10, 180)
+        || draftEarlyGraceMin !== parseRequiredGraceMin(base.early_leave_grace_min, base.grace_min, 180)
         || draftOtThreshMin !== base.ot_threshold_min
         || draftOtEarlyThreshMin !== base.ot_early_threshold_min
         || draftOtCountFrom !== base.ot_count_from
@@ -212697,7 +215072,11 @@
                 fromDate: previewFrom,
                 toDate: previewTo,
                 overridePolicy: {
+                  _overrideScope: 'policy_group',
+                  policy_group_id: existing ? existing.id : draftForkId,
                   math_mode: 'per_minute',
+                  grace_min: draftGraceMin,
+                  early_leave_grace_min: draftEarlyGraceMin,
                   ot_threshold_min: draftOtThreshMin,
                   ot_early_threshold_min: draftOtEarlyThreshMin,
                   ot_count_from: draftOtCountFrom,
@@ -212726,10 +215105,16 @@
 
       const lateModeHintMap = {
         exact_hours: 'Deducts exact late or early-out minutes at 1.0x rate.',
-        round_30m: 'Rounds any lateness beyond shift grace up into 30m increments at 1.0x.',
-        round_hour: 'Rounds any lateness beyond shift grace up to full 60m increments at 1.0x.',
-        half_day_any: 'Any late arrival or early departure beyond shift grace converts the day to 0.5d.',
+        round_30m: 'Rounds any lateness beyond policy grace up into 30m increments at 1.0x.',
+        round_hour: 'Rounds any lateness beyond policy grace up to full 60m increments at 1.0x.',
+        half_day_any: 'Any late arrival or early departure beyond policy grace converts the day to 0.5d.',
         none: 'Logs late minutes on attendance without payroll deduction.'
+      };
+      const noOutLabelMap = {
+        half_day: '0.5d Half Day',
+        full_absence: '1.0d Absent',
+        deduct_2h: '-2.0h Late',
+        auto_shift_end: 'Full Shift'
       };
 
       const otActive = draftOtMode !== 'none';
@@ -212766,47 +215151,185 @@
             `
             : '');
 
-      modal.innerHTML = `
-        <div class="modal-card" style="width:min(780px,96vw);max-width:780px">
-          <div class="modal-head">
+      const perkCatalog = AVAILABLE_STAFF_PERKS.slice();
+      draftPerks.forEach(pName => {
+        if (!perkCatalog.some(x => norm(x.id) === norm(pName))) {
+          perkCatalog.push({ id: pName, label: pName, icon: 'check_circle' });
+        }
+      });
+
+      const gracePillTxt = formatShiftGracePill(draftGraceMin, draftEarlyGraceMin);
+      const lateChipTxt = formatPolicyLateChip({ late_penalty_mode: draftLateMode, late_multiplier: draftLateMult, late_brackets: draftLateBrackets, late_below_bracket_mode: draftLateBelowBrk, late_half_day_after_min: draftLateHalfDayMin });
+      const otChipTxt = otActive ? formatPolicyOtChip({ ot_mode: draftOtMode, ot_multiplier: draftOtMult, ot_max_hours: draftOtMaxHrs, ot_snap_mode: draftOtSnapMode, ot_block_min: draftOtBlockMin, ot_snap_at_min: draftOtSnapAtMin }) : 'No OT';
+      const noOutShortLbl = noOutLabelMap[draftNoOut] || '0.5d Half Day';
+      const TONE_SWATCHES = [
+        { id: 'emerald', lbl: 'Green', hex: '#10B981' },
+        { id: 'amber', lbl: 'Brass', hex: '#D97706' },
+        { id: 'sapphire', lbl: 'Blue', hex: '#2563EB' },
+        { id: 'indigo', lbl: 'Indigo', hex: '#4F46E5' },
+        { id: 'rose', lbl: 'Rose', hex: '#E11D48' }
+      ];
+
+      const headInnerHtml = `
             <div>
-              <div class="modal-title">${ic('sliders')} ${existing ? (isRo ? `View Attendance &amp; OT Policy: ${esc(existing.name)}` : `Edit Attendance &amp; OT Policy: ${esc(existing.name)}`) : 'New Attendance &amp; OT Policy'}${isRo ? ` <span class="badge badge-muted">View Only</span>` : ''}</div>
-              <div class="modal-sub">Define overtime allowance, snap blocks, lateness deduction, and leave baseline</div>
+              <div class="modal-title">${ic('sliders')} ${existing ? (isRo ? `View Policy &amp; Perks Group: ${esc(existing.name)}` : `Edit Policy &amp; Perks Group: ${esc(existing.name)}`) : 'New Policy &amp; Perks Group'}${isRo ? ` <span class="badge badge-muted">View Only</span>` : ''}</div>
+              <div class="modal-sub">Configure arrival &amp; leaving grace, lateness deduction, overtime, leave entitlements, and group perks</div>
             </div>
-            <button type="button" class="icon-btn" id="pgmCloseBtn" aria-label="Close">✕</button>
-          </div>
-          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+            <button type="button" class="icon-btn" id="pgmCloseBtn" aria-label="Close">✕</button>`;
+      const ribbonInnerHtml = `
+            <div class="pgm-ribbon-cell">
+              <span class="pgm-ribbon-kicker">Grace (IN / OUT)</span>
+              <span class="pgm-ribbon-val mono" id="pgmRibGraceVal">${esc(gracePillTxt)}</span>
+            </div>
+            <div class="pgm-ribbon-cell">
+              <span class="pgm-ribbon-kicker">Lateness &amp; 1-Punch</span>
+              <span class="pgm-ribbon-val" id="pgmRibLateVal">${esc(lateChipTxt)} · ${esc(noOutShortLbl)}</span>
+            </div>
+            <div class="pgm-ribbon-cell">
+              <span class="pgm-ribbon-kicker">Overtime Rule</span>
+              <span class="pgm-ribbon-val" id="pgmRibOtVal">${esc(otChipTxt)}</span>
+            </div>
+            <div class="pgm-ribbon-cell">
+              <span class="pgm-ribbon-kicker">Leave &amp; Perks</span>
+              <span class="pgm-ribbon-val" id="pgmRibLeaveVal">${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d · ${fmtNum(draftPerks.length)} perks</span>
+            </div>`;
+      const bodyInnerHtml = `
             ${forkBannerHtml}
-            <div class="pgm-top-grid">
-              <div class="ssm-field">
-                <label for="pgmName">Policy Name</label>
-                <input type="text" id="pgmName" value="${esc(draftName)}" placeholder="e.g. Standard 1.5x Open OT">
-              </div>
-              <div class="ssm-field">
-                <label for="pgmCompany">Company Scope</label>
-                <select id="pgmCompany" class="kiosk-select" data-plain-options="1" ${existing && existing.isBuiltin ? 'disabled' : ''}>
-                  ${(!forkedFromGroup && ((!pinnedPgmSingleCo && isFullGroupSeat()) || draftCompany === 'All Companies' || isExistingUnivNow)) ? `<option value="All Companies" ${draftCompany === 'All Companies' ? 'selected' : ''}>All Companies (Universal)</option>` : ''}
-                  ${pgmAllowedCos.map(co => `<option value="${esc(co)}" ${draftCompany === co ? 'selected' : ''}>${esc(co)} Only</option>`).join('')}
-                </select>
-              </div>
-              <div class="ssm-field">
-                <label>Badge Color</label>
-                <div class="ssm-seg-pills">
-                  ${[
-                    { id: 'emerald', lbl: 'Green' },
-                    { id: 'amber', lbl: 'Brass' },
-                    { id: 'sapphire', lbl: 'Blue' },
-                    { id: 'indigo', lbl: 'Indigo' },
-                    { id: 'rose', lbl: 'Rose' }
-                  ].map(t => `<button type="button" class="kiosk-qchip ${draftTone === t.id ? 'active' : ''}" data-pgm-tone="${t.id}">${t.lbl}</button>`).join('')}
+            <div class="pgm-identity-card">
+              <div class="pgm-top-grid">
+                <div class="ssm-field" style="margin:0">
+                  <label for="pgmName">Policy Group Name</label>
+                  <input type="text" id="pgmName" value="${esc(draftName)}" placeholder="e.g. Standard 1.5x Open OT">
+                </div>
+                <div class="ssm-field" style="margin:0">
+                  <label for="pgmCompany">Company Scope</label>
+                  <select id="pgmCompany" class="kiosk-select" data-plain-options="1" ${existing && existing.isBuiltin ? 'disabled' : ''}>
+                    ${(!forkedFromGroup && ((!pinnedPgmSingleCo && isFullGroupSeat()) || draftCompany === 'All Companies' || isExistingUnivNow)) ? `<option value="All Companies" ${draftCompany === 'All Companies' ? 'selected' : ''}>All Companies (Universal)</option>` : ''}
+                    ${pgmAllowedCos.map(co => `<option value="${esc(co)}" ${draftCompany === co ? 'selected' : ''}>${esc(co)} Only</option>`).join('')}
+                  </select>
+                </div>
+                <div class="ssm-field" style="margin:0">
+                  <label>Badge Color</label>
+                  <div class="ssm-seg-pills">
+                    ${TONE_SWATCHES.map(t => `<button type="button" class="kiosk-qchip ${draftTone === t.id ? 'active' : ''}" data-pgm-tone="${t.id}"><span class="pgm-tone-dot" style="background:${t.hex}" aria-hidden="true"></span><span>${t.lbl}</span></button>`).join('')}
+                  </div>
                 </div>
               </div>
             </div>
 
-            <div class="att-policy-timeline-box pgm-ot-card">
-              <div class="ssm-comp-head" style="margin-bottom:6px">
-                <label style="font-size:12px;font-weight:700">Overtime Rules</label>
-                <span class="badge ${otActive ? 'badge-brass' : ''} mono">${esc(otActive ? formatPolicyOtChip({ ot_mode: draftOtMode, ot_multiplier: draftOtMult, ot_max_hours: draftOtMaxHrs, ot_snap_mode: draftOtSnapMode, ot_block_min: draftOtBlockMin, ot_snap_at_min: draftOtSnapAtMin }) : 'No OT')}</span>
+            <div class="pgm-section-card" data-pgm-sec="01">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">01</span>
+                  <strong class="pgm-sec-title">Punctuality, Lateness &amp; Incomplete Punch</strong>
+                </div>
+                <span class="badge mono" id="pgmSec1Badge">${esc(gracePillTxt)} · ${esc(lateChipTxt)}</span>
+              </div>
+              <div class="pgm-grace-grid">
+                <div class="pgm-grace-card">
+                  <label for="pgmGrace" style="font-size:11.5px;font-weight:700;margin:0">Arrival Grace (IN)</label>
+                  <div class="pgm-grace-input-row">
+                    <div class="ssm-seg-pills">
+                      ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${draftGraceMin === m ? 'active' : ''}" data-pgm-grace-in="${m}">${m}m</button>`).join('')}
+                    </div>
+                    <input type="number" id="pgmGrace" class="mono" min="0" max="180" step="1" value="${draftGraceMin}">
+                    <span class="muted" style="font-size:11px">min after shift start</span>
+                  </div>
+                </div>
+                <div class="pgm-grace-card">
+                  <label for="pgmEarlyGrace" style="font-size:11.5px;font-weight:700;margin:0">Leaving Grace (OUT)</label>
+                  <div class="pgm-grace-input-row">
+                    <div class="ssm-seg-pills">
+                      ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${draftEarlyGraceMin === m ? 'active' : ''}" data-pgm-grace-out="${m}">${m}m</button>`).join('')}
+                    </div>
+                    <input type="number" id="pgmEarlyGrace" class="mono" min="0" max="180" step="1" value="${draftEarlyGraceMin}">
+                    <span class="muted" style="font-size:11px">min before shift end</span>
+                  </div>
+                </div>
+              </div>
+              <div class="pgm-punch-rule-grid">
+                <div class="ssm-comp-card">
+                  <div class="ssm-comp-head">
+                    <label for="pgmLateMode">Lateness Deduction</label>
+                    <span class="badge mono" id="pgmLateChipBadge">${esc(lateChipTxt)}</span>
+                  </div>
+                  <div class="ssm-field" style="margin:0 0 4px">
+                    <select id="pgmLateMode" class="kiosk-select" data-plain-options="1">
+                      <option value="exact_hours" ${draftLateMode === 'exact_hours' ? 'selected' : ''}>Exact Minutes (1.0x)</option>
+                      <option value="multiplier" ${draftLateMode === 'multiplier' ? 'selected' : ''}>Rate Multiplier (e.g. 1.5x / 2x)</option>
+                      <option value="step_brackets" ${draftLateMode === 'step_brackets' ? 'selected' : ''}>Step Brackets (e.g. &gt;15m=30m, &gt;30m=60m)</option>
+                      <option value="round_30m" ${draftLateMode === 'round_30m' ? 'selected' : ''}>Round Up 30m (0.50h Blocks)</option>
+                      <option value="round_hour" ${draftLateMode === 'round_hour' ? 'selected' : ''}>Round Up 1h (60m Blocks)</option>
+                      <option value="tiered_half_day" ${draftLateMode === 'tiered_half_day' ? 'selected' : ''}>Tiered Half Day (&gt;=X min = 0.5d)</option>
+                      <option value="half_day_any" ${draftLateMode === 'half_day_any' ? 'selected' : ''}>Any Late = Half Day (0.5d)</option>
+                      <option value="none" ${draftLateMode === 'none' ? 'selected' : ''}>Track Only ($0)</option>
+                    </select>
+                  </div>
+                  ${draftLateMode === 'multiplier' ? `
+                    <div class="att-bracket-row" style="margin-top:4px">
+                      <label for="pgmLateMult" style="font-size:11px;margin:0">Rate Multiplier:</label>
+                      <input type="number" id="pgmLateMult" class="mono" min="1" max="5" step="0.25" value="${draftLateMult}" aria-label="Lateness Multiplier" style="width:74px">
+                      <span class="muted" style="font-size:11px">x $/min</span>
+                    </div>
+                  ` : (draftLateMode === 'step_brackets' ? `
+                    <div class="att-bracket-editor" id="pgmLateBracketsBox">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+                        <span class="muted" style="font-size:11px">Step Brackets (priced 1.0x at $/min):</span>
+                        <div style="display:flex;gap:4px">
+                          <button type="button" class="btn kiosk-mini-btn" id="pgmBrkPreset15Btn">Preset &gt;15m=30m, &gt;30m=60m</button>
+                          <button type="button" class="btn kiosk-mini-btn" id="pgmAddBrkBtn">+ Tier</button>
+                        </div>
+                      </div>
+                      ${draftLateBrackets.map((bk, bIdx) => `
+                        <div class="att-bracket-row" data-pgm-brk-row="${bIdx}">
+                          <span>Over (&gt;)</span>
+                          <input type="number" class="mono" min="0" max="480" step="1" data-pgm-brk-over="${bIdx}" value="${bk.over_min}" aria-label="Minutes late threshold">
+                          <span>m = Bill</span>
+                          <input type="number" class="mono" min="1" max="720" step="5" data-pgm-brk-pen="${bIdx}" value="${bk.penalty_min}" aria-label="Penalty minutes billed">
+                          <span>m</span>
+                          ${draftLateBrackets.length > 1 ? `<button type="button" class="btn btn-sm btn-icon-danger" data-pgm-brk-del="${bIdx}" data-ui-tip="Remove tier" aria-label="Remove tier">${ic('trash')}</button>` : ''}
+                        </div>
+                      `).join('')}
+                      <div class="att-bracket-row">
+                        <label for="pgmLateBelowBrk" style="font-size:11px;margin:0">Below 1st Tier (&lt;=${draftLateBrackets[0].over_min}m):</label>
+                        <select id="pgmLateBelowBrk" class="kiosk-select" data-plain-options="1" style="width:auto;min-width:140px">
+                          <option value="exact" ${draftLateBelowBrk === 'exact' ? 'selected' : ''}>Charge Exact Minutes (1x)</option>
+                          <option value="waive" ${draftLateBelowBrk === 'waive' ? 'selected' : ''}>Waive ($0)</option>
+                        </select>
+                      </div>
+                    </div>
+                  ` : (draftLateMode === 'tiered_half_day' ? `
+                    <div class="att-bracket-row" style="margin-top:4px">
+                      <label for="pgmLateHalfDayMin" style="font-size:11px;margin:0">Half Day Trigger (min):</label>
+                      <input type="number" id="pgmLateHalfDayMin" class="mono" min="5" max="360" step="5" value="${draftLateHalfDayMin}">
+                    </div>
+                  ` : `
+                    <div class="att-snap-hint muted">${esc(lateModeHintMap[draftLateMode] || lateModeHintMap.exact_hours)}</div>
+                  `))}
+                </div>
+                <div class="ssm-comp-card">
+                  <div class="ssm-comp-head">
+                    <label>Single / Incomplete Punch Rule</label>
+                    <span class="badge">${esc(noOutShortLbl)}</span>
+                  </div>
+                  <div class="ssm-seg-pills">
+                    <button type="button" class="kiosk-qchip ${draftNoOut === 'half_day' ? 'active' : ''}" data-pgm-noout="half_day">0.5d Half Day</button>
+                    <button type="button" class="kiosk-qchip ${draftNoOut === 'full_absence' ? 'active' : ''}" data-pgm-noout="full_absence">1.0d Absent</button>
+                    <button type="button" class="kiosk-qchip ${draftNoOut === 'deduct_2h' ? 'active' : ''}" data-pgm-noout="deduct_2h">-2.0h Late</button>
+                    <button type="button" class="kiosk-qchip ${draftNoOut === 'auto_shift_end' ? 'active' : ''}" data-pgm-noout="auto_shift_end">Full Shift</button>
+                  </div>
+                  <div class="att-snap-hint muted">Applies when an employee logs only Clock-IN or only Clock-OUT.</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="pgm-section-card" data-pgm-sec="02">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">02</span>
+                  <strong class="pgm-sec-title">Overtime Rules</strong>
+                </div>
+                <span class="badge ${otActive ? 'badge-brass' : ''} mono" id="pgmSec2Badge">${esc(otChipTxt)}</span>
               </div>
               <div class="pgm-ot-top-row">
                 <div class="ssm-field" style="margin:0">
@@ -212833,7 +215356,7 @@
                 ` : ''}
               </div>
               ${otActive ? `
-                <div class="att-snap-row" style="margin-top:8px">
+                <div class="att-snap-row" style="margin-top:4px">
                   <div class="ssm-field" style="margin:0">
                     <label for="pgmOtThreshMin">OT Start Threshold (min)</label>
                     <input type="number" id="pgmOtThreshMin" class="mono" min="0" max="180" step="1" value="${draftOtThreshMin}">
@@ -212850,7 +215373,7 @@
                     </select>
                   </div>
                 </div>
-                <div class="att-snap-row" style="margin-top:8px">
+                <div class="att-snap-row" style="margin-top:4px">
                   <div class="ssm-field" style="margin:0">
                     <label for="pgmOtSnapMode">Overtime Snap / Block Rule</label>
                     <select id="pgmOtSnapMode" class="kiosk-select" data-plain-options="1">
@@ -212875,89 +215398,17 @@
                 </div>
                 <div class="att-snap-hint">${esc(otSnapExampleHint)}</div>
               ` : `
-                <div class="att-snap-hint muted">Overtime is disabled under this policy. Employees clock out at actual departure with 0h paid OT.</div>
+                <div class="att-snap-hint muted">Overtime is disabled under this group. Employees clock out at actual departure with 0h paid OT.</div>
               `}
             </div>
 
-            <div class="ssm-comp-workbench">
-              <div class="ssm-comp-card">
-                <div class="ssm-comp-head">
-                  <label for="pgmLateMode">Lateness Deduction</label>
-                  <span class="badge mono">${esc(formatPolicyLateChip({ late_penalty_mode: draftLateMode, late_multiplier: draftLateMult, late_brackets: draftLateBrackets, late_below_bracket_mode: draftLateBelowBrk, late_half_day_after_min: draftLateHalfDayMin }))}</span>
+            <div class="pgm-section-card" data-pgm-sec="03">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">03</span>
+                  <strong class="pgm-sec-title">Leave Entitlements &amp; Payroll Basis</strong>
                 </div>
-                <div class="ssm-field" style="margin:0 0 4px">
-                  <select id="pgmLateMode" class="kiosk-select" data-plain-options="1">
-                    <option value="exact_hours" ${draftLateMode === 'exact_hours' ? 'selected' : ''}>Exact Minutes (1.0x)</option>
-                    <option value="multiplier" ${draftLateMode === 'multiplier' ? 'selected' : ''}>Rate Multiplier (e.g. 1.5x / 2x)</option>
-                    <option value="step_brackets" ${draftLateMode === 'step_brackets' ? 'selected' : ''}>Step Brackets (e.g. &gt;15m=30m, &gt;30m=60m)</option>
-                    <option value="round_30m" ${draftLateMode === 'round_30m' ? 'selected' : ''}>Round Up 30m (0.50h Blocks)</option>
-                    <option value="round_hour" ${draftLateMode === 'round_hour' ? 'selected' : ''}>Round Up 1h (60m Blocks)</option>
-                    <option value="tiered_half_day" ${draftLateMode === 'tiered_half_day' ? 'selected' : ''}>Tiered Half Day (&gt;=X min = 0.5d)</option>
-                    <option value="half_day_any" ${draftLateMode === 'half_day_any' ? 'selected' : ''}>Any Late = Half Day (0.5d)</option>
-                    <option value="none" ${draftLateMode === 'none' ? 'selected' : ''}>Track Only ($0)</option>
-                  </select>
-                </div>
-                ${draftLateMode === 'multiplier' ? `
-                  <div class="att-bracket-row" style="margin-top:4px">
-                    <label for="pgmLateMult" style="font-size:11px;margin:0">Rate Multiplier:</label>
-                    <input type="number" id="pgmLateMult" class="mono" min="1" max="5" step="0.25" value="${draftLateMult}" aria-label="Lateness Multiplier" style="width:74px">
-                    <span class="muted" style="font-size:11px">x $/min</span>
-                  </div>
-                ` : (draftLateMode === 'step_brackets' ? `
-                  <div class="att-bracket-editor" id="pgmLateBracketsBox">
-                    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
-                      <span class="muted" style="font-size:11px">Step Brackets (priced 1.0x at $/min):</span>
-                      <div style="display:flex;gap:4px">
-                        <button type="button" class="btn kiosk-mini-btn" id="pgmBrkPreset15Btn">Preset &gt;15m=30m, &gt;30m=60m</button>
-                        <button type="button" class="btn kiosk-mini-btn" id="pgmAddBrkBtn">+ Tier</button>
-                      </div>
-                    </div>
-                    ${draftLateBrackets.map((bk, bIdx) => `
-                      <div class="att-bracket-row" data-pgm-brk-row="${bIdx}">
-                        <span>Over (&gt;)</span>
-                        <input type="number" class="mono" min="0" max="480" step="1" data-pgm-brk-over="${bIdx}" value="${bk.over_min}" aria-label="Minutes late threshold">
-                        <span>m = Bill</span>
-                        <input type="number" class="mono" min="1" max="720" step="5" data-pgm-brk-pen="${bIdx}" value="${bk.penalty_min}" aria-label="Penalty minutes billed">
-                        <span>m</span>
-                        ${draftLateBrackets.length > 1 ? `<button type="button" class="btn btn-sm btn-icon-danger" data-pgm-brk-del="${bIdx}" data-ui-tip="Remove tier" aria-label="Remove tier">${ic('trash')}</button>` : ''}
-                      </div>
-                    `).join('')}
-                    <div class="att-bracket-row">
-                      <label for="pgmLateBelowBrk" style="font-size:11px;margin:0">Below 1st Tier (&lt;=${draftLateBrackets[0].over_min}m):</label>
-                      <select id="pgmLateBelowBrk" class="kiosk-select" data-plain-options="1" style="width:auto;min-width:140px">
-                        <option value="exact" ${draftLateBelowBrk === 'exact' ? 'selected' : ''}>Charge Exact Minutes (1x)</option>
-                        <option value="waive" ${draftLateBelowBrk === 'waive' ? 'selected' : ''}>Waive ($0)</option>
-                      </select>
-                    </div>
-                  </div>
-                ` : (draftLateMode === 'tiered_half_day' ? `
-                  <div class="att-bracket-row" style="margin-top:4px">
-                    <label for="pgmLateHalfDayMin" style="font-size:11px;margin:0">Half Day Trigger (min):</label>
-                    <input type="number" id="pgmLateHalfDayMin" class="mono" min="5" max="360" step="5" value="${draftLateHalfDayMin}">
-                  </div>
-                ` : `
-                  <div class="att-snap-hint muted">${esc(lateModeHintMap[draftLateMode] || lateModeHintMap.exact_hours)}</div>
-                `))}
-              </div>
-
-              <div class="ssm-comp-card">
-                <div class="ssm-comp-head">
-                  <label>Single / Incomplete Punch Rule</label>
-                </div>
-                <div class="ssm-seg-pills">
-                  <button type="button" class="kiosk-qchip ${draftNoOut === 'half_day' ? 'active' : ''}" data-pgm-noout="half_day">0.5d Half Day</button>
-                  <button type="button" class="kiosk-qchip ${draftNoOut === 'full_absence' ? 'active' : ''}" data-pgm-noout="full_absence">1.0d Absent</button>
-                  <button type="button" class="kiosk-qchip ${draftNoOut === 'deduct_2h' ? 'active' : ''}" data-pgm-noout="deduct_2h">-2.0h Late</button>
-                  <button type="button" class="kiosk-qchip ${draftNoOut === 'auto_shift_end' ? 'active' : ''}" data-pgm-noout="auto_shift_end">Full Shift</button>
-                </div>
-                <div class="att-snap-hint muted">Applies when an employee logs only Clock-IN or only Clock-OUT.</div>
-              </div>
-            </div>
-
-            <div class="att-policy-timeline-box">
-              <div class="ssm-comp-head" style="margin-bottom:6px">
-                <label style="font-size:12px;font-weight:700">Contract &amp; Leave Baseline</label>
-                <span class="badge mono">${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d/mo</span>
+                <span class="badge mono" id="pgmSec3Badge">${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d/mo</span>
               </div>
               <div class="pgm-leave-grid">
                 <div class="ssm-field" style="margin:0">
@@ -212978,9 +215429,32 @@
               </div>
             </div>
 
-            <div class="att-policy-timeline-box">
-              <div class="ssm-comp-head" style="margin-bottom:6px">
-                <label style="font-size:12px;font-weight:700">${draftEditingVersionId ? 'Edit Policy Version Window' : 'Effective Date &amp; Version History'}</label>
+            <div class="pgm-section-card" data-pgm-sec="04">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">04</span>
+                  <strong class="pgm-sec-title">Group Perks &amp; Allowances</strong>
+                  <span class="badge mono" id="pgmSec4Badge">${fmtNum(draftPerks.length)} active</span>
+                </div>
+                <div class="ssm-custom-perk-add">
+                  <input type="text" id="pgmCustomPerkInp" value="${esc(draftCustomPerkInp)}" placeholder="Add custom perk..." aria-label="Custom perk name">
+                  <button type="button" class="btn kiosk-mini-btn" id="pgmAddPerkBtn">${ic('plus')} <span>Add</span></button>
+                </div>
+              </div>
+              <div class="ssm-perks-studio-grid">
+                ${perkCatalog.map(p => {
+                  const isOn = draftPerks.some(x => norm(x) === norm(p.id));
+                  return `<button type="button" class="ssm-perk-chip ${isOn ? 'active' : ''}" data-pgm-perk="${esc(p.id)}" aria-pressed="${isOn ? 'true' : 'false'}"><span class="ssm-perk-ico">${ic(p.icon || 'check_circle')}</span><span>${esc(p.label)}</span></button>`;
+                }).join('')}
+              </div>
+            </div>
+
+            <div class="pgm-section-card" data-pgm-sec="05">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">05</span>
+                  <strong class="pgm-sec-title">${draftEditingVersionId ? 'Edit Policy Version Window' : 'Effective Date, Version History &amp; Assignment'}</strong>
+                </div>
                 ${draftEditingVersionId ? `<button type="button" class="btn kiosk-mini-btn" id="pgmCancelVerEditBtn">Cancel Edit</button>` : `<span class="muted" style="font-size:11px">Leave dates blank to update baseline in place, or enter a start date to record a chronological policy switch</span>`}
               </div>
               <div class="pgm-eff-grid">
@@ -213006,9 +215480,10 @@
                     const vSnapLbl = formatOtSnapShort(v.ot_snap_mode, v.ot_block_min, v.ot_snap_at_min, true);
                     const vLateLbl = formatPolicyLateChip(v);
                     const vOtLbl = v.ot_mode === 'none' ? 'No OT' : `OT >=${vt}m · ${vSnapLbl}`;
+                    const vGraceLbl = v.grace_min != null ? ` · ${formatShiftGracePill(v.grace_min, v.early_leave_grace_min)}` : '';
                     return `<div class="att-policy-ver-row ${draftEditingVersionId === v.id ? 'is-editing' : ''}">
                       <span class="mono"><b>${esc(vFrom)}</b> .. ${esc(vTo)}</span>
-                      <span class="mono">${esc(vOtLbl)} · ${esc(vLateLbl)}</span>
+                      <span class="mono">${esc(vOtLbl)} · ${esc(vLateLbl)}${esc(vGraceLbl)}</span>
                       ${v.note ? `<span class="muted">${esc(v.note)}</span>` : '<span></span>'}
                       <span style="display:inline-flex;gap:4px;margin-inline-start:auto">
                         <button type="button" class="btn kiosk-mini-btn" data-pgm-edit-ver="${esc(v.id)}">Edit</button>
@@ -213030,48 +215505,48 @@
                 const pgmLegHtml = renderLegacyTenthBackfillPillHtml({ company: draftCompany !== 'All Companies' ? draftCompany : (explicitTargetCo || ''), staffNames: assignedStaff.map(s => s.name) });
                 return pgmLegHtml ? `<div class="att-backfill-preview" id="pgmBackfillPreview">${pgmLegHtml}</div>` : '';
               })()}
-            </div>
 
-            ${(() => {
-              const showTargetCoPicker = (!draftCompany || draftCompany === 'All Companies' || draftCompany === 'All BUs') && industryAllowedCos.length > 1;
-              const targetDefCoNow = effDefCo(draftCompany);
-              const canToggleDef = Boolean(targetDefCoNow) && !isRo;
-              const wasCoDefNow = Boolean(existing && targetDefCoNow && getCompanyDefaultPolicyGroupId(targetDefCoNow) === existing.id);
-              let revertHtml = '';
-              if (wasCoDefNow && !draftSetCoDef) {
-                const fbId = _pickActiveFallbackPolicyGroupId(existing.id, targetDefCoNow);
-                const fbGrp = groups.find(g => g.id === fbId) || (DEFAULT_POLICY_GROUPS || []).find(g => g.id === fbId);
-                const fbName = fbGrp ? fbGrp.name : fbId;
-                revertHtml = `<div class="pgm-default-revert-note">${ic('info')} Unchecking restores ${esc(targetDefCoNow)} default back to <strong>${esc(fbName)}</strong>.</div>`;
-              }
-              return `
-                ${isRo ? `<div class="pgm-ro-banner">${ic('lock')} <span><strong>View Only:</strong> Full-group scheduling rights are required to modify Attendance &amp; OT Policies.</span></div>` : ''}
-                ${showTargetCoPicker ? `
-                  <div class="pgm-default-target-row">
-                    <label for="pgmDefaultTargetCo">Default Target Company</label>
-                    <select id="pgmDefaultTargetCo" class="kiosk-select" data-plain-options="1"${isRo ? ' disabled' : ''}>
-                      <option value="">Select company...</option>
-                      ${industryAllowedCos.map(coName => `<option value="${esc(coName)}"${coName === draftTargetDefCo ? ' selected' : ''}>${esc(coName)}</option>`).join('')}
-                    </select>
-                  </div>
-                ` : ''}
-                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
-                  <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:${canToggleDef ? 'pointer' : 'not-allowed'};margin:0;opacity:${targetDefCoNow ? '1' : '0.68'}">
-                    <input type="checkbox" id="pgmSetCoDefaultChk" ${draftSetCoDef ? 'checked' : ''}${canToggleDef ? '' : ' disabled'}>
-                    <span>${targetDefCoNow ? `Set as Default Policy for ${esc(targetDefCoNow)}` : 'Select a target company above to set as Default Policy'}</span>
-                  </label>
-                  ${(existing || (forkedFromGroup && isSingleDraftCo)) ? `
-                    <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:${isRo ? 'not-allowed' : 'pointer'};margin:0">
-                      <input type="checkbox" id="pgmBackfillChk" ${draftBackfill ? 'checked' : ''}${isRo ? ' disabled' : ''}>
-                      <span>${existing ? `Backfill all ${fmtNum(assignedCnt)} staff assigned to ${esc(existing.name)}` : `Move &amp; backfill ${fmtNum(assignedCnt)} ${esc(draftCompany)} staff from ${esc(forkedFromGroup.name)}`}</span>
-                    </label>
+              ${(() => {
+                const showTargetCoPicker = (!draftCompany || draftCompany === 'All Companies' || draftCompany === 'All BUs') && industryAllowedCos.length > 1;
+                const targetDefCoNow = effDefCo(draftCompany);
+                const canToggleDef = Boolean(targetDefCoNow) && !isRo;
+                const wasCoDefNow = Boolean(existing && targetDefCoNow && getCompanyDefaultPolicyGroupId(targetDefCoNow) === existing.id);
+                let revertHtml = '';
+                if (wasCoDefNow && !draftSetCoDef) {
+                  const fbId = _pickActiveFallbackPolicyGroupId(existing.id, targetDefCoNow);
+                  const fbGrp = groups.find(g => g.id === fbId) || (DEFAULT_POLICY_GROUPS || []).find(g => g.id === fbId);
+                  const fbName = fbGrp ? fbGrp.name : fbId;
+                  revertHtml = `<div class="pgm-default-revert-note">${ic('info')} Unchecking restores ${esc(targetDefCoNow)} default back to <strong>${esc(fbName)}</strong>.</div>`;
+                }
+                return `
+                  ${isRo ? `<div class="pgm-ro-banner">${ic('lock')} <span><strong>View Only:</strong> Full-group scheduling rights are required to modify Policy &amp; Perks Groups.</span></div>` : ''}
+                  ${showTargetCoPicker ? `
+                    <div class="pgm-default-target-row">
+                      <label for="pgmDefaultTargetCo">Default Target Company</label>
+                      <select id="pgmDefaultTargetCo" class="kiosk-select" data-plain-options="1"${isRo ? ' disabled' : ''}>
+                        <option value="">Select company...</option>
+                        ${industryAllowedCos.map(coName => `<option value="${esc(coName)}"${coName === draftTargetDefCo ? ' selected' : ''}>${esc(coName)}</option>`).join('')}
+                      </select>
+                    </div>
                   ` : ''}
-                </div>
-                ${revertHtml}
-              `;
-            })()}
-          </div>
-          <div class="modal-foot" style="justify-content:space-between">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding-top:4px">
+                    <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:${canToggleDef ? 'pointer' : 'not-allowed'};margin:0;opacity:${targetDefCoNow ? '1' : '0.68'}">
+                      <input type="checkbox" id="pgmSetCoDefaultChk" ${draftSetCoDef ? 'checked' : ''}${canToggleDef ? '' : ' disabled'}>
+                      <span>${targetDefCoNow ? `Set as Default Group for ${esc(targetDefCoNow)}` : 'Select a target company above to set as Default Group'}</span>
+                    </label>
+                    ${(existing || (forkedFromGroup && isSingleDraftCo)) ? `
+                      <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:${isRo ? 'not-allowed' : 'pointer'};margin:0">
+                        <input type="checkbox" id="pgmBackfillChk" ${draftBackfill ? 'checked' : ''}${isRo ? ' disabled' : ''}>
+                        <span>${existing ? `Backfill all ${fmtNum(assignedCnt)} staff assigned to ${esc(existing.name)}` : `Move &amp; backfill ${fmtNum(assignedCnt)} ${esc(draftCompany)} staff from ${esc(forkedFromGroup.name)}`}</span>
+                      </label>
+                    ` : ''}
+                  </div>
+                  ${revertHtml}
+                `;
+              })()}
+            </div>
+      `;
+      const footInnerHtml = `
             <div>
               ${(() => {
                 if (!existing || isRo) return '';
@@ -213080,26 +215555,49 @@
                 const pgIsUniv = !existing.company || norm(existing.company) === norm('All Companies') || norm(existing.company) === norm('All BUs');
                 const pgRemUniv = pgRem.filter(g => !g.company || norm(g.company) === norm('All Companies') || norm(g.company) === norm('All BUs'));
                 const pgBlockedLast = pgRem.length < 1 || (pgIsUniv && pgRemUniv.length < 1);
-                return `<button type="button" class="btn btn-danger-outline" id="pgmDeleteBtn"${pgBlockedLast ? ' disabled data-ui-tip="At least one company-wide Attendance &amp; OT Policy must remain"' : ''}>${ic('trash')}<span>Delete Policy</span></button>`;
+                return `<button type="button" class="btn btn-danger-outline" id="pgmDeleteBtn"${pgBlockedLast ? ' disabled data-ui-tip="At least one company-wide Policy &amp; Perks Group must remain"' : ''}>${ic('trash')}<span>Delete Group</span></button>`;
               })()}
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button type="button" class="btn" id="pgmCancelBtn">${isRo ? 'Close' : 'Cancel'}</button>
               ${isRo ? '' : `<button type="button" class="btn" id="pgmSimulateDiffBtn">${ic('sliders')} <span>Simulate Employee Diff</span></button>`}
-              ${isRo ? '' : `<button type="button" class="btn btn-primary" id="pgmSaveBtn">${ic('check_circle')} ${existing ? 'Save Policy &amp; Backfill' : 'Create Policy'}</button>`}
+              ${isRo ? '' : `<button type="button" class="btn btn-primary" id="pgmSaveBtn">${ic('check_circle')} ${existing ? 'Save Group &amp; Backfill' : 'Create Group'}</button>`}
             </div>
-          </div>
-        </div>
       `;
+      const existingCardEl = modal.querySelector('.pgm-modal-card');
+      const existingHeadEl = existingCardEl ? existingCardEl.querySelector('.modal-head') : null;
+      const existingRibbonEl = existingCardEl ? existingCardEl.querySelector('#pgmLiveRibbon') : null;
+      const existingBodyEl = existingCardEl ? existingCardEl.querySelector('.modal-body') : null;
+      const existingFootEl = existingCardEl ? existingCardEl.querySelector('.modal-foot') : null;
+      if (existingCardEl && existingHeadEl && existingRibbonEl && existingBodyEl && existingFootEl) {
+        existingCardEl.setAttribute('data-tone', draftTone);
+        existingHeadEl.innerHTML = headInnerHtml;
+        existingRibbonEl.innerHTML = ribbonInnerHtml;
+        existingBodyEl.innerHTML = bodyInnerHtml;
+        existingFootEl.innerHTML = footInnerHtml;
+      } else {
+        modal.innerHTML = `
+          <div class="modal-card pgm-modal-card" data-tone="${esc(draftTone)}">
+            <div class="modal-head">${headInnerHtml}</div>
+            <div class="pgm-live-ribbon" id="pgmLiveRibbon">${ribbonInnerHtml}</div>
+            <div class="modal-body pgm-modal-body">${bodyInnerHtml}</div>
+            <div class="modal-foot" style="justify-content:space-between">${footInnerHtml}</div>
+          </div>
+        `;
+      }
 
       $('pgmCloseBtn')?.addEventListener('click', closePolicyGroupModal);
       $('pgmCancelBtn')?.addEventListener('click', closePolicyGroupModal);
       if (isRo) {
         wireModalSuggestions(modal);
+        if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(modal);
         stripNativeTitles(modal);
         modal.querySelectorAll('.modal-body input, .modal-body select, .modal-body textarea, .modal-body button').forEach(el => {
           el.disabled = true;
         });
+        const nextRoBody = modal.querySelector('.modal-body');
+        if (nextRoBody) nextRoBody.scrollTop = pgmFirstRender ? 0 : prevScrollTop;
+        pgmFirstRender = false;
         return;
       }
 
@@ -213107,6 +215605,8 @@
         if ($('pgmName')) draftName = $('pgmName').value;
         if ($('pgmCompany') && !$('pgmCompany').disabled) draftCompany = $('pgmCompany').value || 'All Companies';
         draftMathMode = 'per_minute';
+        if ($('pgmGrace')) draftGraceMin = parseRequiredGraceMin($('pgmGrace').value, draftGraceMin, 180);
+        if ($('pgmEarlyGrace')) draftEarlyGraceMin = parseRequiredGraceMin($('pgmEarlyGrace').value, draftEarlyGraceMin, 180);
         if ($('pgmOtThreshMin')) draftOtThreshMin = clampAttThresholdMin($('pgmOtThreshMin').value, 10);
         if ($('pgmOtEarlyThreshMin')) draftOtEarlyThreshMin = clampAttThresholdMin($('pgmOtEarlyThreshMin').value, 15);
         if ($('pgmOtCountFrom')) draftOtCountFrom = normalizeOtCountFrom($('pgmOtCountFrom').value);
@@ -213143,9 +215643,81 @@
         if ($('pgmOtMaxHrs')) draftOtMaxHrs = finiteClamp($('pgmOtMaxHrs').value, draftOtMaxHrs, 0, 24);
         if ($('pgmVacDays')) draftVacDays = finiteClamp($('pgmVacDays').value, draftVacDays, 0, 90, true);
         if ($('pgmSickDays')) draftSickDays = finiteClamp($('pgmSickDays').value, draftSickDays, 0, 60, true);
+        if ($('pgmCustomPerkInp')) draftCustomPerkInp = $('pgmCustomPerkInp').value;
         if ($('pgmSetCoDefaultChk')) draftSetCoDef = Boolean($('pgmSetCoDefaultChk').checked);
         if ($('pgmBackfillChk')) draftBackfill = Boolean($('pgmBackfillChk').checked);
       };
+
+      const updatePgmRibbonInPlace = () => {
+        syncPgmDom();
+        const gTxt = formatShiftGracePill(draftGraceMin, draftEarlyGraceMin);
+        const lTxt = formatPolicyLateChip({ late_penalty_mode: draftLateMode, late_multiplier: draftLateMult, late_brackets: draftLateBrackets, late_below_bracket_mode: draftLateBelowBrk, late_half_day_after_min: draftLateHalfDayMin });
+        const oTxt = draftOtMode !== 'none'
+          ? formatPolicyOtChip({ ot_mode: draftOtMode, ot_multiplier: draftOtMult, ot_max_hours: draftOtMaxHrs, ot_snap_mode: draftOtSnapMode, ot_block_min: draftOtBlockMin, ot_snap_at_min: draftOtSnapAtMin })
+          : 'No OT';
+        const noTxt = noOutLabelMap[draftNoOut] || '0.5d Half Day';
+        if ($('pgmRibGraceVal')) $('pgmRibGraceVal').textContent = gTxt;
+        if ($('pgmRibLateVal')) $('pgmRibLateVal').textContent = `${lTxt} · ${noTxt}`;
+        if ($('pgmRibOtVal')) $('pgmRibOtVal').textContent = oTxt;
+        if ($('pgmRibLeaveVal')) $('pgmRibLeaveVal').textContent = `${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d · ${fmtNum(draftPerks.length)} perks`;
+        if ($('pgmSec1Badge')) $('pgmSec1Badge').textContent = `${gTxt} · ${lTxt}`;
+        if ($('pgmSec2Badge')) $('pgmSec2Badge').textContent = oTxt;
+        if ($('pgmSec3Badge')) $('pgmSec3Badge').textContent = `${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d/mo`;
+        if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') {
+          if ($('pgmLiveRibbon')) window.MFG_I18N.translateDom($('pgmLiveRibbon'));
+          [$('pgmSec1Badge'), $('pgmSec2Badge'), $('pgmSec3Badge')].forEach(el => {
+            if (el) window.MFG_I18N.translateDom(el);
+          });
+        }
+        modal.querySelectorAll('[data-pgm-grace-in]').forEach(btn => {
+          btn.classList.toggle('active', Number(btn.getAttribute('data-pgm-grace-in')) === draftGraceMin);
+        });
+        modal.querySelectorAll('[data-pgm-grace-out]').forEach(btn => {
+          btn.classList.toggle('active', Number(btn.getAttribute('data-pgm-grace-out')) === draftEarlyGraceMin);
+        });
+      };
+
+      ['pgmName', 'pgmGrace', 'pgmEarlyGrace', 'pgmVacDays', 'pgmSickDays', 'pgmOtMaxHrs', 'pgmOtThreshMin', 'pgmOtEarlyThreshMin', 'pgmOtSnapAtMin', 'pgmOtMult', 'pgmLateMult', 'pgmLateHalfDayMin', 'pgmVersionNote', 'pgmCustomPerkInp'].forEach(id => {
+        $(id)?.addEventListener('input', updatePgmRibbonInPlace);
+      });
+      modal.querySelectorAll('[data-pgm-grace-in]').forEach(b => b.addEventListener('click', () => {
+        syncPgmDom();
+        draftGraceMin = parseRequiredGraceMin(b.getAttribute('data-pgm-grace-in'), draftGraceMin, 180);
+        renderGroupModal();
+      }));
+      modal.querySelectorAll('[data-pgm-grace-out]').forEach(b => b.addEventListener('click', () => {
+        syncPgmDom();
+        draftEarlyGraceMin = parseRequiredGraceMin(b.getAttribute('data-pgm-grace-out'), draftEarlyGraceMin, 180);
+        renderGroupModal();
+      }));
+      $('pgmGrace')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
+      $('pgmEarlyGrace')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
+      modal.querySelectorAll('[data-pgm-perk]').forEach(b => b.addEventListener('click', () => {
+        syncPgmDom();
+        const pk = b.getAttribute('data-pgm-perk') || '';
+        if (!pk) return;
+        const existsIdx = draftPerks.findIndex(x => norm(x) === norm(pk));
+        if (existsIdx >= 0) draftPerks = draftPerks.filter((_, i) => i !== existsIdx);
+        else draftPerks = draftPerks.concat([pk]);
+        renderGroupModal();
+      }));
+      const addCustomPgmPerk = () => {
+        syncPgmDom();
+        const cleanPerk = String(draftCustomPerkInp || '').trim();
+        if (!cleanPerk) return;
+        if (!draftPerks.some(x => norm(x) === norm(cleanPerk))) {
+          draftPerks = draftPerks.concat([cleanPerk]);
+        }
+        draftCustomPerkInp = '';
+        renderGroupModal();
+      };
+      $('pgmAddPerkBtn')?.addEventListener('click', addCustomPgmPerk);
+      $('pgmCustomPerkInp')?.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          addCustomPgmPerk();
+        }
+      });
 
       $('pgmOtSnapMode')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
       $('pgmOtBlockMin')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
@@ -213208,6 +215780,8 @@
         draftEffTo = v.end_date || '';
         draftVersionNote = v.note || '';
         draftMathMode = 'per_minute';
+        if (v.grace_min != null) draftGraceMin = parseRequiredGraceMin(v.grace_min, draftGraceMin, 180);
+        if (v.early_leave_grace_min != null) draftEarlyGraceMin = parseRequiredGraceMin(v.early_leave_grace_min, draftGraceMin, 180);
         if (v.ot_mode) draftOtMode = v.ot_mode;
         if (v.ot_max_hours != null) draftOtMaxHrs = Number(v.ot_max_hours);
         if (v.ot_threshold_min != null) draftOtThreshMin = clampAttThresholdMin(v.ot_threshold_min, 10);
@@ -213265,7 +215839,7 @@
         syncPgmDom();
         draftOtMultCustom = true;
         renderGroupModal();
-        setTimeout(() => $('pgmOtMult')?.focus(), 10);
+        setTimeout(() => $('pgmOtMult')?.focus({ preventScroll: true }), 10);
       });
       $('pgmOtMult')?.addEventListener('change', () => {
         syncPgmDom();
@@ -213311,7 +215885,7 @@
               pgDelBtn.dataset.armed = '';
               pgDelBtn.classList.remove('armed');
               const s = pgDelBtn.querySelector('span');
-              if (s) s.textContent = _trAttUi('Delete Policy');
+              if (s) s.textContent = _trAttUi('Delete Group');
             }
             hideTemplateDeleteImpact(pgDelBtn);
           }, pgImpact ? 9000 : 3500);
@@ -213322,10 +215896,8 @@
         const r = deletePolicyGroup(existing.id);
         if (r.ok) {
           closePolicyGroupModal();
-          if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen && !r.touchedCount) {
-            refreshPayrollPolicySectionInPlace();
-          } else if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') {
-            renderApp();
+          if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') {
+            renderPayrollViewPreservingScroll({ fullPage: Boolean(r.touchedCount) });
           }
           if (typeof onSaved === 'function') onSaved(null);
           toast(`${_trAttUi('Deleted policy')} ${existing.name}`, 'ok');
@@ -213361,6 +215933,8 @@
           draftEffTo = '';
           draftVersionNote = '';
           const resNow = resolvePolicyGroupAtDate(srcGrp, chosenCo, todayISO());
+          draftGraceMin = parseRequiredGraceMin(resNow.grace_min, 10, 180);
+          draftEarlyGraceMin = parseRequiredGraceMin(resNow.early_leave_grace_min, draftGraceMin, 180);
           draftOtThreshMin = resNow.ot_threshold_min;
           draftOtEarlyThreshMin = resNow.ot_early_threshold_min;
           draftOtCountFrom = resNow.ot_count_from;
@@ -213402,18 +215976,18 @@
         syncPgmDom();
         const cleanName = String(draftName || '').trim();
         if (!cleanName) {
-          toast('Enter a name for the Attendance & OT Policy', 'warn');
-          $('pgmName')?.focus();
+          toast('Enter a name for the Policy & Perks Group', 'warn');
+          $('pgmName')?.focus({ preventScroll: true });
           return null;
         }
         if (draftEffTo && !draftEffFrom) {
           toast('Enter an Effective From date when setting Effective To', 'warn');
-          $('pgmEffectiveFrom')?.focus();
+          $('pgmEffectiveFrom')?.focus({ preventScroll: true });
           return null;
         }
         if (draftEffTo && draftEffFrom && draftEffTo < draftEffFrom) {
           toast('Effective End Date must be on or after Start Date', 'warn');
-          $('pgmEffectiveTo')?.focus();
+          $('pgmEffectiveTo')?.focus({ preventScroll: true });
           return null;
         }
         const targetDefCo = effDefCo(draftCompany);
@@ -213426,6 +216000,8 @@
           name: cleanName,
           company: existing && existing.isBuiltin ? 'All Companies' : draftCompany,
           math_mode: 'per_minute',
+          grace_min: draftGraceMin,
+          early_leave_grace_min: draftEarlyGraceMin,
           ot_threshold_min: draftOtThreshMin,
           ot_early_threshold_min: draftOtEarlyThreshMin,
           ot_count_from: draftOtCountFrom,
@@ -213444,6 +216020,7 @@
           sick_days: draftSickDays,
           working_days: draftWorkDays,
           no_clock_out_rule: draftNoOut,
+          perks: draftPerks.slice(),
           tone: draftTone,
           effective_from: draftEffFrom,
           effective_to: draftEffTo,
@@ -213499,10 +216076,8 @@
             .map(s => s.name);
           const pgRemLeg = detectLegacyTenthHourBackfill({ company: pgScopeCo, staffNames: pgStaffNames.length ? pgStaffNames : null, countOnly: true });
           closePolicyGroupModal();
-          if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen && totalAttBfCount === 0) {
-            refreshPayrollPolicySectionInPlace();
-          } else if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') {
-            renderApp();
+          if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') {
+            renderPayrollViewPreservingScroll({ fullPage: totalAttBfCount > 0 });
           }
           if (typeof onSaved === 'function') onSaved(res.policyGroup);
           toast(
@@ -213513,7 +216088,7 @@
               : undefined
           );
         } else {
-          toast(res.error || 'Could not save Attendance & OT Policy', 'err');
+          toast(res.error || 'Could not save Policy & Perks Group', 'err');
         }
       };
       const openPgmSim = () => {
@@ -213540,7 +216115,11 @@
         if (ctx) commitPgmSaveContext(ctx);
       });
       wireModalSuggestions(modal);
+      if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(modal);
       stripNativeTitles(modal);
+      const nextBody = modal.querySelector('.modal-body');
+      if (nextBody) nextBody.scrollTop = pgmFirstRender ? 0 : prevScrollTop;
+      pgmFirstRender = false;
     };
 
     _auxModalDirty = false;
@@ -214013,6 +216592,37 @@
     };
   }
 
+  function renderPayrollViewPreservingScroll(opts = {}) {
+    if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen && !opts.fullPage) {
+      refreshPayrollPolicySectionInPlace();
+      return;
+    }
+    const wsEl = $('workspace');
+    const prevWsScroll = wsEl ? wsEl.scrollTop : 0;
+    const prevWrapScrolls = new Map();
+    if (wsEl) {
+      wsEl.querySelectorAll('.table-wrap').forEach((tw, idx) => {
+        const tbl = tw.querySelector('table[id]');
+        const k = tw.id ? `#${tw.id}` : (tbl ? tbl.id : `idx:${idx}`);
+        if (tw.scrollTop || tw.scrollLeft) prevWrapScrolls.set(k, { top: tw.scrollTop, left: tw.scrollLeft });
+      });
+    }
+    renderApp();
+    const wsAfter = $('workspace');
+    if (wsAfter) {
+      wsAfter.querySelectorAll('.table-wrap').forEach((tw, idx) => {
+        const tbl = tw.querySelector('table[id]');
+        const k = tw.id ? `#${tw.id}` : (tbl ? tbl.id : `idx:${idx}`);
+        const saved = prevWrapScrolls.get(k);
+        if (saved) {
+          tw.scrollTop = saved.top;
+          tw.scrollLeft = saved.left;
+        }
+      });
+      wsAfter.scrollTop = prevWsScroll;
+    }
+  }
+
   function refreshPayrollPolicySectionInPlace() {
     if (STATE.view !== 'payroll_attendance') {
       renderApp();
@@ -214030,6 +216640,14 @@
       renderApp();
       return;
     }
+    const wsEl = $('workspace');
+    const prevWsScroll = wsEl ? wsEl.scrollTop : 0;
+    const prevWrapScrolls = new Map();
+    curSec.querySelectorAll('.table-wrap').forEach((tw, idx) => {
+      const tbl = tw.querySelector('table[id]');
+      const k = tw.id ? `#${tw.id}` : (tbl ? tbl.id : `idx:${idx}`);
+      if (tw.scrollTop || tw.scrollLeft) prevWrapScrolls.set(k, { top: tw.scrollTop, left: tw.scrollLeft });
+    });
     if (_uiTipObserver) _uiTipObserver.disconnect();
     try {
       curSec.replaceWith(nextSec);
@@ -214096,6 +216714,16 @@
         window.MFG_I18N.translateDom(nextSec);
       }
       stripNativeTitles(nextSec);
+      nextSec.querySelectorAll('.table-wrap').forEach((tw, idx) => {
+        const tbl = tw.querySelector('table[id]');
+        const k = tw.id ? `#${tw.id}` : (tbl ? tbl.id : `idx:${idx}`);
+        const saved = prevWrapScrolls.get(k);
+        if (saved) {
+          tw.scrollTop = saved.top;
+          tw.scrollLeft = saved.left;
+        }
+      });
+      if (wsEl) wsEl.scrollTop = prevWsScroll;
       if (_uiTipObserver && document.body) {
         _uiTipObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['title'] });
       }
@@ -214292,9 +216920,9 @@
       const hasInlineOt = !/No OT/i.test(pg.otMultLbl || '');
       return `
         <div class="kiosk-inline-type-cell">
-          <select class="kiosk-select kiosk-inline-policy-select" data-plain-options="1" data-inline-policy-group-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" aria-label="Attendance &amp; OT Policy for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
+          <select class="kiosk-select kiosk-inline-policy-select" data-plain-options="1" data-inline-policy-group-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" aria-label="Policy &amp; Perks Group for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
             ${staffPolicies.map(grp => `<option value="${esc(grp.id)}" ${pg.id === grp.id ? 'selected' : ''}>${esc(grp.name)} (${esc(grp.short)})</option>`).join('')}
-            ${canWritePolCat ? '<option value="__new_policy_group__">+ New Attendance &amp; OT Policy...</option>' : ''}
+            ${canWritePolCat ? '<option value="__new_policy_group__">+ New Policy &amp; Perks Group...</option>' : ''}
           </select>
           <button type="button" class="kiosk-cell-sublink mono" data-open-staff-policy="${esc(s.name)}">${esc(pg.summaryLine)}</button>
           <div class="att-kiosk-dollar-pills mono">
@@ -214337,13 +216965,13 @@
           <div class="att-catalog-title-col">
             <div class="att-catalog-title-row">
               ${ic('sliders')}
-              <strong>Attendance &amp; OT Policies</strong>
+              <strong>Policy &amp; Perks Groups</strong>
               <span class="att-catalog-cnt">${fmtNum(policyGroupsCatalog.length)}</span>
             </div>
-            <span class="att-catalog-sub">${canWritePolCat ? 'Click any policy to edit, reorder with arrows or drag, or delete' : 'Click any policy to inspect overtime, lateness &amp; leave defaults'}</span>
+            <span class="att-catalog-sub">${canWritePolCat ? 'Click any group to edit grace, lateness, overtime, leave &amp; perks, reorder, or delete' : 'Click any group to inspect grace, overtime, lateness, leave &amp; perks'}</span>
           </div>
           <div class="att-catalog-actions">
-            <button type="button" class="btn btn-primary att-add-btn" data-new-policy-group="1"${editCoAttr}${canWritePolCat ? '' : ' disabled'}>${ic('plus')} New Policy</button>
+            <button type="button" class="btn btn-primary att-add-btn" data-new-policy-group="1"${editCoAttr}${canWritePolCat ? '' : ' disabled'}>${ic('plus')} New Policy Group</button>
           </div>
         </div>
         <div class="policy-groups-strip">
@@ -214362,6 +216990,9 @@
             );
             const remUnivCnt = policyGroupsCatalog.filter(x => x.id !== grp.id && (!x.company || norm(x.company) === norm('All Companies') || norm(x.company) === norm('All BUs'))).length;
             const pgDelBlocked = policyGroupsCatalog.length <= 1 || (isUnivGrp && remUnivCnt < 1);
+            const perksList = Array.isArray(grp.perks) ? grp.perks : [];
+            const shownPerks = perksList.slice(0, 2);
+            const extraPerks = Math.max(0, perksList.length - shownPerks.length);
             return `
               <div class="att-template-cell" data-drag-kind="policy" data-drag-id="${esc(grp.id)}"${editCoAttr}${canWritePolCat && !STATE.kioskLocked ? ' draggable="true"' : ''}>
                 ${renderAttCardStaffBtnHtml('policy', grp.id, grpCnt, grp.tone)}
@@ -214374,11 +217005,18 @@
                     <span class="pgc-cnt att-staff-cnt-ph ${grpCnt > 0 ? 'is-populated' : 'is-zero'}" aria-hidden="true">${fmtNum(grpCnt)} staff</span>
                   </div>
                   <div class="pgc-rules">
+                    <span class="pgc-rule-chip">${esc(formatShiftGracePill(grp.grace_min, grp.early_leave_grace_min))}</span>
                     <span class="pgc-rule-chip">${esc(formatPolicyLateChip(grp))}</span>
                     <span class="pgc-rule-chip ${grp.ot_mode === 'none' ? 'is-muted' : 'is-ot'}">${esc(formatPolicyOtChip(grp))}</span>
                     <span class="pgc-rule-chip">${fmtNum(grp.vacation_days, 0)}d Vac</span>
                     <span class="pgc-rule-chip is-basis">${fmtNum(grp.working_days || 30, 0)}d Basis</span>
                   </div>
+                  ${perksList.length ? `
+                    <div class="pgc-perks-row">
+                      ${shownPerks.map(pk => `<span class="ssm-pg-tag">${esc(pk)}</span>`).join('')}
+                      ${extraPerks > 0 ? `<span class="ssm-pg-tag">+${fmtNum(extraPerks)}</span>` : ''}
+                    </div>
+                  ` : ''}
                   <div class="pgc-foot">
                     <div class="pgc-meta-row">
                       <span class="att-meta-pill">1-Punch ${esc(noOutShort)}</span>
@@ -214396,7 +217034,7 @@
                     </div>
                     <span class="att-card-act-grp">
                       <button type="button" class="att-card-clone-btn" data-clone-policy-card="${esc(grp.id)}"${editCoAttr} data-ui-tip="Clone as New Policy" aria-label="Clone as New Policy">${ic('copy')}</button>
-                      <button type="button" class="att-card-del-btn" data-del-policy-card="${esc(grp.id)}" data-del-confirm="${(grpCnt > 0 || polDefBadge || hasGlobalDefaultOrStaff) ? '1' : '0'}"${editCoAttr}${pgDelBlocked ? ' disabled data-ui-tip="At least one company-wide Attendance &amp; OT Policy must remain"' : ' data-ui-tip="Delete Policy"'} aria-label="Delete Policy">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
+                      <button type="button" class="att-card-del-btn" data-del-policy-card="${esc(grp.id)}" data-del-confirm="${(grpCnt > 0 || polDefBadge || hasGlobalDefaultOrStaff) ? '1' : '0'}"${editCoAttr}${pgDelBlocked ? ' disabled data-ui-tip="At least one company-wide Policy &amp; Perks Group must remain"' : ' data-ui-tip="Delete Group"'} aria-label="Delete Group">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
                     </span>
                   </div>
                 ` : ''}
@@ -214434,7 +217072,7 @@
     ` : '';
     const buildPolicyPodHtml = () => `
       <div class="sched-filter-group kiosk-filter-pod">
-        <span class="kiosk-bar-lbl">Attendance &amp; OT Policy</span>
+        <span class="kiosk-bar-lbl">Policy &amp; Perks Group</span>
         <div class="kiosk-filter-chips">
           <button type="button" class="kiosk-qchip ${policyGroupFilter === 'all' ? 'active' : ''}" data-policy-group-filter="all">All ${fCnt(countByCriteria({ pkg: 'all' }))}</button>
           ${policyGroupsCatalog.map(grp => {
@@ -214556,7 +217194,7 @@
         const pgObj = policyGroupsCatalog.find(g => g.id === policyGroupFilter);
         attDrawerChips.push({
           key: 'policy_group',
-          label: 'Attendance & OT Policy',
+          label: 'Policy & Perks Group',
           value: pgObj ? pgObj.name : policyGroupFilter,
           noI18nValue: !(pgObj && pgObj.isBuiltin)
         });
@@ -214681,7 +217319,7 @@
                   <div class="att-sched-templates-meta">
                     ${ic('sliders')}
                     <strong>Shift &amp; Policy Templates</strong>
-                    <span class="att-templates-cnt-pill">${fmtNum(shiftTypesCatalog.length)} Work Shifts · ${fmtNum(policyGroupsCatalog.length)} Attendance &amp; OT Policies</span>
+                    <span class="att-templates-cnt-pill">${fmtNum(shiftTypesCatalog.length)} Work Shifts · ${fmtNum(policyGroupsCatalog.length)} Policy &amp; Perks Groups</span>
                   </div>
                   <div class="att-sched-templates-actions">
                     <button type="button" class="btn kiosk-mini-btn" id="kioskToggleTemplatesBtn" aria-expanded="${STATE.kioskTemplatesCollapsed ? 'false' : 'true'}">${STATE.kioskTemplatesCollapsed ? 'Show Templates' : 'Hide Templates'}</button>
@@ -214748,7 +217386,6 @@
                               <div class="stc-foot">
                                 <div class="stc-chips">
                                   <span class="att-meta-pill">${esc(formatWorkdaysCompact(st.days))}</span>
-                                  <span class="att-meta-pill">${esc(formatShiftGracePill(st.grace_min, st.early_leave_grace_min))}</span>
                                   ${hasExc ? `<span class="att-meta-pill is-exc">${esc(excSum)}</span>` : ''}
                                 </div>
                                 <span class="att-card-foot-end" aria-hidden="true">
@@ -214789,7 +217426,7 @@
                         <th>Staff Member</th>
                         ${showCoCol ? '<th>Co.</th>' : ''}
                         <th>Shift Type</th>
-                        <th>Attendance &amp; OT Policy</th>
+                        <th>Policy &amp; Perks Group</th>
                         <th>Tolerances &amp; 1-Punch</th>
                         ${weekDates.map(wd => `<th class="c ${wd.isToday ? 'is-today-col' : ''}">${esc(wd.short)} <small class="mono">${esc(wd.dayNum)}</small></th>`).join('')}
                       </tr>
@@ -214859,8 +217496,8 @@
                 ${STATE.kioskTabPoliciesOpen ? buildPolicyGroupsStripHtml() : ''}
                 <div class="late-policy-bulk-bar" id="kioskLateBulkPolicyBar"${STATE.kioskBulkBarOpen ? '' : ' hidden'}>
                   <div class="lp-bulk-title">
-                    <strong>${ic('warn')} Bulk Shift Rota, Attendance &amp; OT Policy</strong>
-                    <span class="muted">Apply default shift rota, attendance &amp; OT policy, tolerance (0-30m for IN &amp; OUT), when lateness occurs, late deduction, single-punch rule, and overtime to all ${fmtNum(filteredRoster.length)} filtered staff</span>
+                    <strong>${ic('warn')} Bulk Shift Rota, Policy &amp; Perks Group</strong>
+                    <span class="muted">Apply default shift rota, Policy &amp; Perks Group, tolerance (0-30m for IN &amp; OUT), when lateness occurs, late deduction, single-punch rule, and overtime to all ${fmtNum(filteredRoster.length)} filtered staff</span>
                   </div>
                   <div class="lp-bulk-controls">
                     <div class="ssm-field">
@@ -214888,7 +217525,7 @@
                       </select>
                     </div>
                     <div class="ssm-field">
-                      <label for="kioskBulkPolicyGroup">Attendance &amp; OT Policy</label>
+                      <label for="kioskBulkPolicyGroup">Policy &amp; Perks Group</label>
                       <select id="kioskBulkPolicyGroup" class="kiosk-select" data-plain-options="1"${canWriteShiftCat ? '' : ' disabled'}>
                         <option value="keep" selected>Keep Current Policy</option>
                         ${policyGroupsCatalog.map(grp => `<option value="${esc(grp.id)}">${esc(grp.name)} (${esc(grp.short)})</option>`).join('')}
@@ -214992,7 +217629,7 @@
                         <th>Staff Member</th>
                         ${showCoCol ? '<th>Co.</th>' : ''}
                         <th>Shift Type</th>
-                        <th>Attendance &amp; OT Policy</th>
+                        <th>Policy &amp; Perks Group</th>
                         <th>Tolerance (IN &amp; OUT)</th>
                         <th>When Late Occurs</th>
                         <th>Late Deduction</th>
@@ -215141,7 +217778,7 @@
                         <th>Staff Member</th>
                         ${showCoCol ? '<th>Co.</th>' : ''}
                         <th>Shift Type</th>
-                        <th>Attendance &amp; OT Policy</th>
+                        <th>Policy &amp; Perks Group</th>
                         <th>Lateness &amp; Penalty Rule</th>
                         <th>Overtime Rule</th>
                         <th>Today's Clock IN / OUT</th>
@@ -216140,7 +218777,7 @@
           backfillShiftTimingChange(targetRow, { fromDate: todayISO() });
         }
         toast(`Set ${(stObj && stObj.name) || shiftCode} as default shift for ${bu}`, 'ok');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     container.querySelectorAll('[data-ws-retire]').forEach(btn => {
@@ -216167,7 +218804,7 @@
         } else {
           toast(wsUiT((res && res.error) || 'Shift not found or already ended'), 'err');
         }
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     // Staff Clocking Another Shift: Assign one row at once; Assign All arms first (click again within 5 seconds).
@@ -216190,7 +218827,7 @@
           company: tr.getAttribute('data-ws-wrong-co') || '',
           shiftId: tr.getAttribute('data-ws-wrong-shift') || ''
         }]));
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     container.querySelectorAll('[data-ws-assign-all]').forEach(btn => {
@@ -216217,19 +218854,19 @@
           shiftId: tr.getAttribute('data-ws-wrong-shift') || ''
         }));
         wsAssignToast(assignStaffToClockedShift(items));
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     const onPayCoPolicyChange = (el, bu, src, field) => {
       const key = getCoDefCardKey(el, bu);
       if (STATE.kioskCoEffOpen && STATE.kioskCoEffOpen[key]) {
         snapshotCoPolicyDraftFromCard(el, bu, { field });
-        if (field !== 'thresh') renderApp();
+        if (field !== 'thresh') renderPayrollViewPreservingScroll();
         return;
       }
       const res = applyCompanyDefaultPolicyFromCard(el, bu, { source: src });
       if (res && !res.ok && res.error) toast(res.error, 'warn');
-      renderApp();
+      renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
     };
     container.querySelectorAll('[data-pay-bu-policy-default]').forEach(sel => {
       sel.addEventListener('change', () => onPayCoPolicyChange(sel, sel.getAttribute('data-pay-bu-policy-default') || 'WTC', 'group_select', 'group_select'));
@@ -216257,7 +218894,7 @@
           const hadDraft = Boolean(STATE.kioskCoPolicyDraft && STATE.kioskCoPolicyDraft[key]);
           if (STATE.kioskCoPolicyDraft) delete STATE.kioskCoPolicyDraft[key];
           if (hadDraft) {
-            renderApp();
+            renderPayrollViewPreservingScroll();
           } else {
             btn.setAttribute('aria-expanded', 'false');
             const drawer = card ? card.querySelector('[data-co-eff-drawer]') : null;
@@ -216270,7 +218907,7 @@
       btn.addEventListener('click', () => {
         const res = applyCompanyDefaultPolicyFromCard(btn, btn.getAttribute('data-pay-bu-policy-apply') || 'WTC', { source: 'math_or_apply' });
         if (res && !res.ok && res.error) toast(res.error, 'warn');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     container.querySelectorAll('[data-pay-bu-policy-sim]').forEach(btn => {
@@ -216283,12 +218920,12 @@
       btn.addEventListener('click', () => {
         const rmCo = btn.getAttribute('data-co-policy-co') || 'WTC';
         if (!canEditShiftsAndRules(null, rmCo)) {
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         removeCompanyPolicyTimelineWindow(rmCo, btn.getAttribute('data-co-policy-rm-win') || '');
         toast('Removed company policy window and recalculated', 'ok');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     container.querySelectorAll('[data-edit-shift-type]').forEach(btn => {
@@ -216324,10 +218961,7 @@
       });
     });
 
-    const refreshCatalogUi = () => {
-      if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen) refreshPayrollPolicySectionInPlace();
-      else renderApp();
-    };
+    const refreshCatalogUi = () => renderPayrollViewPreservingScroll();
     const syncAttOrdBtnsForDir = root => {
       if (!root) return;
       const isRtl = document.documentElement.getAttribute('dir') === 'rtl';
@@ -216635,13 +219269,13 @@
         const stfCo = sel.getAttribute('data-inline-staff-co') || '';
         if (!stf) return;
         if (!canEditShiftsAndRules(null, stfCo)) {
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         const val = sel.value || 'day_8_4';
         if (val === '__new_shift__') {
           openShiftTypeModal('', stfCo ? { company: stfCo } : {});
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         if (val === 'custom') {
@@ -216651,7 +219285,7 @@
         saveStaffWorkRule(stf, Object.assign(stfCo ? { company: stfCo } : {}, { shift_id: val }));
         const shUpd = resolveStaffShiftForDate(stf, stfCo, todayISO());
         toast(`Updated shift for ${stf} (${shUpd.name} · ${shUpd.windowLabel})`, 'ok');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     feedCard.querySelectorAll('[data-inline-policy-group-staff]').forEach(sel => {
@@ -216660,30 +219294,30 @@
         const stfCo = sel.getAttribute('data-inline-staff-co') || '';
         if (!stf) return;
         if (!canEditShiftsAndRules(null, stfCo)) {
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         const val = sel.value || '';
         if (val === '__new_policy_group__') {
           if (!canEditPolicyGroupsCatalog()) {
-            renderApp();
+            renderPayrollViewPreservingScroll();
             return;
           }
           openPolicyGroupModal('', stfCo ? { targetCompany: stfCo } : null, grp => {
             if (grp && grp.id) {
               saveStaffWorkRule(stf, Object.assign(stfCo ? { company: stfCo } : {}, { apply_policy_group_id: grp.id }));
               toast(`Assigned ${grp.name} to ${stf}`, 'ok');
-              renderApp();
+              renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
             }
           });
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         if (!val) return;
         saveStaffWorkRule(stf, Object.assign(stfCo ? { company: stfCo } : {}, { apply_policy_group_id: val }));
         const pgUpd = describeStaffPolicyGroup(stf, stfCo);
         toast(`Assigned ${pgUpd.name} (${pgUpd.summaryLine}) to ${stf}`, 'ok');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     feedCard.querySelectorAll('tr[data-staff-row]').forEach(tr => {
@@ -216709,7 +219343,7 @@
         const st = btn.getAttribute('data-kiosk-staff-status') || 'all';
         STATE.kioskStaffStatusFilter = ['all', 'active', 'inactive'].includes(st) ? st : 'all';
         STATE.payrollStaffStatus = STATE.kioskStaffStatusFilter;
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     feedCard.querySelectorAll('[data-kiosk-policy-co]').forEach(btn => {
@@ -216855,7 +219489,7 @@
         const fld = sel.getAttribute('data-inline-late-field') || '';
         if (!stf || !fld) return;
         if (!canEditShiftsAndRules(null, stfCo)) {
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         let patch = {};
@@ -216876,12 +219510,12 @@
         if (fld === 'ot_combo') {
           const otUpd = describeStaffOvertimeRule(stf, stfCo, todayISO());
           toast(`Updated overtime rule for ${stf} (${otUpd.badgeText})`, 'ok');
-          renderApp();
+          renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
           if (openOtModalAfter) openStaffScheduleModal(stf, { focusSection: 'ot', company: stfCo });
         } else {
           const ltUpd = describeStaffLatenessRule(stf, stfCo, todayISO());
           toast(`Updated lateness rule for ${stf} (${ltUpd.badgeLabel})`, 'ok');
-          renderApp();
+          renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
         }
       });
     });
@@ -217009,7 +219643,7 @@
       }
       const bulkNames = writableStaff.map(s => s.name);
       const bulkRemLeg = detectLegacyTenthHourBackfill({ company: bulkScopeCo || '', staffNames: bulkNames.length ? bulkNames : null, countOnly: true });
-      renderApp();
+      renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       toast(
         `Applied policy, lateness, OT snap & threshold rules to ${writableStaff.length} staff${effFrom ? ` from ${fmtDateDMY(effFrom)}` : ''}${bulkSpec.shiftBulkVal && bulkSpec.shiftBulkVal !== 'keep' ? ' · Shift updated' : ''}${bfCnt ? ` · Recalculated ${bfCnt} logs` : ''}`,
         'ok',
@@ -217207,7 +219841,7 @@
         return;
       }
       toast(res.pin ? `Saved 4-digit PIN for ${res.staff}` : `Cleared PIN for ${res.staff}`, 'ok');
-      renderApp();
+      renderPayrollViewPreservingScroll();
     };
     if (saveInlinePinBtn) {
       saveInlinePinBtn.addEventListener('click', e => {
@@ -221291,15 +223925,22 @@
           });
         } else if (wfAction === 'hsp_mem_collect') {
           const cont = Number(wfBtn.getAttribute('data-wf-contract') || 20000);
-          openIndustryDomainEntryModal('hsp_memberships', {
-            company: wfCo || 'Blanca',
-            member: wfBtn.getAttribute('data-wf-member') || '',
-            unit: wfBtn.getAttribute('data-wf-unit') || '',
-            season: wfBtn.getAttribute('data-wf-season') || 'Summer 2026',
-            contract_usd: cont,
-            paid_usd: cont,
-            _onPosted: () => { if (wfId) saveIndustryWorkflowPatch('hsp_memberships', wfId, { paid_usd: cont, balance_usd: 0, status: 'Paid in Full' }); }
-          });
+          const hspAll = typeof computeHospitalityOperations === 'function' ? computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true }) : { membershipRows: [] };
+          const existingMem = (hspAll.membershipRows || []).find(m => m && String(m.id || '').trim() === String(wfId || '').trim()) || null;
+          const memCont = existingMem ? Number(existingMem.contract_usd || cont) : cont;
+          const memPrior = existingMem ? Math.max(0, round2(Number(existingMem.paid_usd || 0))) : 0;
+          const memRem = Math.max(0, round2(memCont - memPrior));
+          openIndustryDomainEntryModal('hsp_memberships', Object.assign({}, existingMem || {}, {
+            id: wfId || (existingMem && existingMem.id) || undefined,
+            _workflowTargetId: wfId || (existingMem && existingMem.id) || undefined,
+            company: (existingMem && existingMem.company) || wfCo || 'Blanca',
+            member: (existingMem && existingMem.member) || wfBtn.getAttribute('data-wf-member') || '',
+            unit: (existingMem && existingMem.unit) || wfBtn.getAttribute('data-wf-unit') || '',
+            season: (existingMem && existingMem.season) || wfBtn.getAttribute('data-wf-season') || 'Summer 2026',
+            contract_usd: memCont,
+            _priorPaidUsd: memPrior,
+            collect_now_usd: memRem
+          }));
         } else if (wfAction === 'trd_imp_landed') {
           const targetImpId = wfBtn.getAttribute('data-wf-imp-id') || wfId;
           const wfDate = wfBtn.getAttribute('data-wf-date') || '';
@@ -221484,6 +224125,110 @@
           tenant: reWaBtn.getAttribute('data-re-tenant') || '',
           company: reWaBtn.getAttribute('data-re-co') || ''
         });
+        return;
+      }
+      const reApplyAdvBtn = e.target.closest('[data-re-p3-apply-adv]');
+      if (reApplyAdvBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        applyReTenantUnallocatedAdvance(reApplyAdvBtn.getAttribute('data-re-co') || '', reApplyAdvBtn.getAttribute('data-re-p3-apply-adv') || '');
+        return;
+      }
+      const qsBtn = e.target.closest('[data-ar-quick-settle]');
+      if (qsBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (STATE.kioskLocked) return;
+        const uNow = activeUser();
+        const lensNow = seatLens(uNow);
+        if (!uNow || !lensNow.books || !canEnterAny(uNow) || canModifyTextOnly(uNow)) {
+          toast('Supervisor or Finance entry rights required to record receipts', 'err');
+          return;
+        }
+        const qsKind = qsBtn.getAttribute('data-ar-quick-settle') || 'mfg_receipt';
+        const qsCo = qsBtn.getAttribute('data-qs-co') || '';
+        const qsParty = qsBtn.getAttribute('data-qs-party') || '';
+        const qsProp = qsBtn.getAttribute('data-qs-prop') || '';
+        const qsUnit = qsBtn.getAttribute('data-qs-unit') || '';
+        const qsRef = qsBtn.getAttribute('data-qs-ref') || '';
+        const qsId = qsBtn.getAttribute('data-qs-id') || '';
+        const qsOpen = Math.max(0, round2(Number(qsBtn.getAttribute('data-qs-open') || 0)));
+        if (qsKind === 'mfg_receipt') {
+          if (!canEnterForm('receipt', uNow)) {
+            toast('Your seat has no entry rights for this form', 'err');
+            return;
+          }
+          openEntryModal('receipt', {
+            company: qsCo || undefined,
+            customer: qsParty,
+            method: 'Payment',
+            amount: qsOpen > 0.005 ? qsOpen.toFixed(2) : undefined,
+            reference: qsRef || undefined,
+            notes: qsRef ? `Settlement for ${qsRef}` : undefined
+          });
+        } else if (qsKind === 're_receipts') {
+          const allReNow = typeof computeRealEstateOperations === 'function' ? computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true }) : null;
+          const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+            ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', qsParty, qsCo, '')
+            : qsParty;
+          const advHit = (allReNow && typeof computeReTenantUnappliedAdvanceMap === 'function')
+            ? computeReTenantUnappliedAdvanceMap(allReNow).get(`${norm(qsCo)}::${norm(tenCanon)}`)
+            : null;
+          const advUsd = advHit ? Number(advHit.unappliedAdvUsd || 0) : 0;
+          const netCashDue = Math.max(0, round2(qsOpen - advUsd));
+          const prefillAmt = advUsd > 0.005 ? netCashDue : qsOpen;
+          openIndustryDomainEntryModal('re_receipts', {
+            company: qsCo || undefined,
+            tenant: qsParty,
+            property: qsProp || undefined,
+            gross_usd: (advUsd > 0.005 || prefillAmt > 0.005) ? prefillAmt.toFixed(2) : undefined,
+            audit_flag: qsRef ? `Settlement for ${qsRef}` : undefined
+          });
+        } else if (qsKind === 'trd_receipts') {
+          openIndustryDomainEntryModal('trd_receipts', {
+            company: qsCo || undefined,
+            customer: qsParty,
+            method: 'Payment',
+            usd_amount: qsOpen > 0.005 ? qsOpen.toFixed(2) : undefined,
+            reference: qsRef || undefined
+          });
+        } else if (qsKind === 'hsp_memberships') {
+          const hspNow = typeof computeHospitalityOperations === 'function' ? computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true }) : { membershipRows: [] };
+          const existingMem = (hspNow.membershipRows || []).find(m => m && qsId && String(m.id || '').trim() === String(qsId).trim()) || null;
+          const memCont = existingMem ? Number(existingMem.contract_usd || qsOpen) : qsOpen;
+          const memPrior = existingMem ? Math.max(0, round2(Number(existingMem.paid_usd || 0))) : 0;
+          const memRem = Math.max(0, round2(memCont - memPrior));
+          openIndustryDomainEntryModal('hsp_memberships', Object.assign({}, existingMem || {
+            company: qsCo || 'Blanca',
+            member: qsParty,
+            unit: qsUnit || '',
+            season: qsRef || 'Summer 2026',
+            contract_usd: qsOpen
+          }, {
+            id: (existingMem && existingMem.id) || qsId || undefined,
+            _workflowTargetId: (existingMem && existingMem.id) || qsId || undefined,
+            _priorPaidUsd: memPrior,
+            collect_now_usd: memRem
+          }));
+        } else if (qsKind === 'ins_billing') {
+          const insNow = typeof computeInsuranceOperations === 'function' ? computeInsuranceOperations({ ignoreSearch: true, ignorePeriod: true }) : { policies: [], billing: [] };
+          const polUp = String(qsRef || '').trim().toUpperCase();
+          const rowUp = String(qsId || '').trim().toUpperCase();
+          const polHit = (insNow.policies || []).find(p => p && polUp && String(p.policy_no || p.id || '').trim().toUpperCase() === polUp)
+            || (insNow.billing || []).find(b => b && rowUp && String(b.id || '').trim().toUpperCase() === rowUp)
+            || null;
+          openIndustryDomainEntryModal('ins_billing', {
+            company: qsCo || 'Insurance Company',
+            client: qsParty,
+            policy_no: qsRef || '',
+            carrier: (polHit && polHit.carrier) || undefined,
+            instalment: 'Client Receipt',
+            _isClientReceipt: true,
+            client_billed_4112_usd: 0,
+            collected_usd: qsOpen > 0.005 ? qsOpen.toFixed(2) : undefined,
+            notes: qsRef ? `Premium receipt for ${qsRef}` : 'Client premium collection'
+          });
+        }
         return;
       }
 
@@ -228470,6 +231215,7 @@
       resolveStaffShiftAssignment: (staff, co) => resolveStaffShiftAssignment(staff, co),
       resolveStaffShiftForDate: (staff, co, dateStr) => resolveStaffShiftForDate(staff, co, dateStr),
       resolveStaffPolicyForDate: (staff, co, dateStr) => resolveStaffPolicyForDate(staff, co, dateStr),
+      resolvePolicyGroupAtDate: (g, co, d) => resolvePolicyGroupAtDate(g, co, d),
       normalizeAttMathMode: v => normalizeAttMathMode(v),
       applyOvertimeSnapMinutes: (m, mode, blk, at) => applyOvertimeSnapMinutes(m, mode, blk, at),
       previewPolicyChangeImpact: (spec = {}) => previewPolicyChangeImpact(spec),
@@ -228483,6 +231229,7 @@
       holidayCalendars: () => HOLIDAY_CALENDARS.map(c => Object.assign({}, c)),
       getCompanyHolidayConfig: co => getCompanyHolidayConfig(co),
       applyCompanyHolidays: spec => applyCompanyHolidays(spec),
+      computeHolidayLossImpact: spec => computeHolidayLossImpact(spec),
       staffHolidayOn: (staff, co, dateStr) => staffHolidayOn(staff, co, dateStr),
       staffReceivesHolidays: (staff, co) => staffReceivesHolidays(staff, co),
       setStaffReceivesHolidays: (staff, co, on, fromIso) => setStaffReceivesHolidays(staff, co, on, fromIso),
@@ -228680,6 +231427,8 @@
     window.__openModalForm = (fid, prefill, opts) => openEntryModal(fid, prefill, opts || { forceSwitch: true });
     window.__openEntryModalForRecord = (crKey, id) => openEntryModalForRecord(crKey, id);
     window.__validateModalForm = opts => validateAndBuild(opts);
+    // Check-only (build/verify_site_pays_us.mjs): the CSV text of a table, as the Export button builds it.
+    window.__tableToCsvForCheck = table => tableToCsv(table);
     window.__openPendingSalaryModal = id => openPendingSalaryModal(id);
     window.__getStaffContractProfile = (staff, co, dt) => getStaffContractProfile(staff, co, dt);
     window.__computeStaffPayrollRegister = opts => computeStaffPayrollRegister(opts);
@@ -230594,9 +233343,11 @@
       };
     },
     computeRealEstateOperations: typeof computeRealEstateOperations === 'function' ? computeRealEstateOperations : null,
+    computeReTenantUnappliedAdvanceMap: typeof computeReTenantUnappliedAdvanceMap === 'function' ? computeReTenantUnappliedAdvanceMap : null,
     computeReLeasePeriodSpec: typeof computeReLeasePeriodSpec === 'function' ? computeReLeasePeriodSpec : null,
     computeRePhase3BillingQueue: typeof computeRePhase3BillingQueue === 'function' ? computeRePhase3BillingQueue : null,
     postRePeriodRentInvoice: typeof postRePeriodRentInvoice === 'function' ? postRePeriodRentInvoice : null,
+    applyReTenantUnallocatedAdvance: typeof applyReTenantUnallocatedAdvance === 'function' ? applyReTenantUnallocatedAdvance : null,
     openReTenantNoticeModal: typeof openReTenantNoticeModal === 'function' ? openReTenantNoticeModal : null,
     buildReTenantWhatsappNoticeText: typeof buildReTenantWhatsappNoticeText === 'function' ? buildReTenantWhatsappNoticeText : null,
     nextReOfficialTaxSeq: typeof nextReOfficialTaxSeq === 'function' ? nextReOfficialTaxSeq : null,

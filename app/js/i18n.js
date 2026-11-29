@@ -17168,7 +17168,148 @@
       "unconfirmed": "غير مؤكّد",
       "Not sent yet": "لم يُرسَل بعد",
       "Statement period not locked yet": "فترة الكشف غير مقفلة بعد",
-      "Statement shared? Lock records through": "هل تم إرسال الكشف؟ اقفل القيود حتى"
+      "Statement shared? Lock records through": "هل تم إرسال الكشف؟ اقفل القيود حتى",
+      "Arrival Grace (IN)": "مهلة الوصول (دخول)",
+      "Leaving Grace (OUT)": "مهلة المغادرة (خروج)",
+      "Policy Group Name": "اسم مجموعة السياسات",
+      "Custom perk name": "اسم ميزة مخصصة",
+      "Edit Policy & Perks Group": "تعديل مجموعة السياسات والمزايا",
+      "1. Work Shift": "1. وردية العمل",
+      "Choose regular shift, workdays, and weekday or date clock exceptions": "اختر الوردية المنتظمة وأيام العمل واستثناءات الساعات حسب اليوم أو التاريخ",
+      "26d Working": "26 يوم عمل",
+      "30d Monthly": "30 يوم شهري",
+      "Configure arrival & leaving grace, lateness deduction, overtime, leave entitlements, and group perks": "إعداد مهل الحضور والانصراف، خصم التأخير، الإضافي، رصيد الإجازات ومزايا المجموعة",
+      "Full-group scheduling rights are required to modify Policy & Perks Groups.": "يلزم وجود صلاحيات جدولة المجموعة الكاملة لتعديل مجموعات السياسات والمزايا.",
+      "Grace (IN / OUT)": "المهلة (دخول / خروج)",
+      "Group Perks & Allowances": "مزايا وبدلات المجموعة",
+      "Employee Perks & Allowances": "مزايا وبدلات الموظف",
+      "Lateness & 1-Punch": "التأخير والبصمة الواحدة",
+      "Leave & Perks": "الإجازات والمزايا",
+      "Leave Entitlements & Payroll Basis": "استحقاقات الإجازات وأساس الراتب",
+      "Overtime is disabled under this group. Employees clock out at actual departure with 0h paid OT.": "الإضافي معطّل ضمن هذه المجموعة. يسجل الموظفون الخروج عند المغادرة الفعلية بدون ساعات إضافية مدفوعة.",
+      "Punctuality, Lateness & Incomplete Punch": "الالتزام بالموعد، التأخير والبصمة الناقصة",
+      "Punctuality Grace (IN / OUT)": "مهلة الالتزام بالموعد (دخول / خروج)",
+      "min after shift start": "دقيقة بعد بدء الوردية",
+      "min before shift end": "دقيقة قبل نهاية الوردية",
+      "min after start": "دقيقة بعد البداية",
+      "min before end": "دقيقة قبل النهاية",
+      "Custom perk...": "ميزة مخصصة...",
+      "Custom Override": "تخصيص فردي",
+      "Default Policy & Perks Group": "مجموعة السياسات والمزايا الافتراضية",
+      "Save Policy & Perks Group": "حفظ مجموعة السياسات والمزايا",
+      "Create Group": "إنشاء المجموعة",
+      "Save as New Policy & Perks Group": "حفظ كمجموعة سياسات ومزايا جديدة",
+      "Reset to Policy Group": "إعادة إلى مجموعة السياسات",
+      "Housing / Dorm": "سكن / مبيت",
+      "Staff Meals": "وجبات الموظفين",
+      "Medical Insurance": "تأمين صحي",
+      "NSSF Enrolled": "مضمون في الصندوق الوطني",
+      "Phone Allowance": "بدل هاتف",
+      "Fuel / Mileage": "بدل وقود / تنقل",
+      "Uniform / PPE": "زي عمل / معدات وقاية",
+      "Schooling Stipend": "منحة تعليم",
+      "Flight Ticket / Yr": "تذكرة سفر / سنوياً",
+      "Applies to all companies (except per-staff custom overrides).": "ينطبق على جميع الشركات (باستثناء التعديلات الفردية للموظفين).",
+      "Punctuality Grace": "مهلة الالتزام بالموعد",
+      "Company Policy Default": "سياسة الشركة الافتراضية",
+      "Reset to Default Group": "إعادة إلى المجموعة الافتراضية",
+      "Effective Date, Version History & Assignment": "تاريخ السريان، سجل الإصدارات والتعيين",
+      "Select a target company above to set as Default Group": "اختر شركة مستهدفة أعلاه لتعيينها كمجموعة افتراضية",
+      "At least one company-wide Policy & Perks Group must remain": "يجب بقاء مجموعة سياسات ومزايا واحدة على مستوى الشركات على الأقل",
+      "Rounds any lateness beyond policy grace up into 30m increments at 1.0x.": "يقرّب أي تأخير يتجاوز مهلة السياسة إلى مضاعفات 30 دقيقة بمعدل 1.0x.",
+      "Rounds any lateness beyond policy grace up to full 60m increments at 1.0x.": "يقرّب أي تأخير يتجاوز مهلة السياسة إلى ساعات كاملة 60 دقيقة بمعدل 1.0x.",
+      "Any late arrival or early departure beyond policy grace converts the day to 0.5d.": "أي تأخير في الحضور أو انصراف مبكر يتجاوز مهلة السياسة يحول اليوم إلى 0.5 يوم.",
+      "Interactive work shift, Policy & Perks Group, punctuality grace, and biometric PIN studio": "استوديو الوردية التفاعلي، مجموعة السياسات والمزايا، مهلة الحضور ورمز البصمة",
+      "Blank keeps the regular shift hours; days off are not listed": "اتركه فارغاً للحفاظ على ساعات الوردية العادية؛ أيام الإجازة لا تظهر",
+      "Select a policy & perks group or customize grace, overtime, lateness, leave, and perks for this employee": "اختر مجموعة سياسات ومزايا أو خصّص المهلة والإضافي والتأخير والإجازات والمزايا لهذا الموظف",
+      "Bulk Shift Rota, Policy & Perks Group": "تحديث جماعي لجدول المناوبة ومجموعة السياسات والمزايا",
+      "Click any group to edit grace, lateness, overtime, leave & perks, reorder, or delete": "انقر على أي مجموعة لتعديل المهلة والتأخير والإضافي والإجازات والمزايا أو إعادة الترتيب أو الحذف",
+      "Record Receipt": "تسجيل إيصال قبض",
+      "Advance Credit": "رصيد دفعة مقدمة",
+      "Net Cash Due": "الصافي النقدي المستحق",
+      "Apply Advance": "تطبيق الدفعة المقدمة",
+      "Apply Unallocated Advance Credit FIFO": "تطبيق رصيد الدفعة المقدمة غير المخصص وفق الأقدمية",
+      "Open Receipt Form Pre-Filled": "فتح نموذج الإيصال مملوءاً مسبقاً",
+      "Advance Credit Held": "رصيد الدفعة المقدمة المحتفظ به",
+      "Advance on": "دفعة مقدمة في",
+      "Sister BU Adv": "دفعة مقدمة لدى شركة شقيقة",
+      "Sister Entity Adv": "دفعة مقدمة لدى كيان شقيق",
+      "Net After Advance": "الصافي بعد خصم الدفعة المقدمة",
+      "Net After Sister Advance": "الصافي بعد دفعة الشركة الشقيقة",
+      "Full Open AR": "كامل الذمم المفتوحة",
+      "Settle Full Contract": "تسديد كامل العقد",
+      "Settle Policy AR": "تسديد ذمم البوليصة",
+      "Open Invoice AR": "ذمم الفواتير المفتوحة",
+      "Open Policy AR": "ذمم البوليصة المفتوحة",
+      "Total Client AR": "إجمالي ذمم العميل",
+      "Prior Paid": "المدفوع سابقاً",
+      "Seasonal Contract": "العقد الموسمي",
+      "Settle Remaining Balance": "تسديد الرصيد المتبقي",
+      "Collection Date *": "تاريخ التحصيل *",
+      "Collect Now ($) *": "المحصّل الآن ($) *",
+      "Open Balance Covered by Advance": "الرصيد المفتوح مغطّى بالدفعة المقدمة",
+      "Left": "متبقي",
+      "Receive Full Open AR": "استلام كامل الذمم المفتوحة",
+      "60+d Overdue": "متأخر 60+ يوماً",
+      "Settles Full AR ($0.00 Left)": "يسدّد كامل الذمم ($0.00 متبقي)",
+      "After Receipt": "بعد الإيصال",
+      "Payee": "المستفيد",
+      "Payer": "الدافع",
+      "Received (money)": "مقبوض",
+      "NET RECEIVED": "صافي المقبوض",
+      "SITE PAYS US": "الموقع يدفع لنا",
+      "LEG 1 · SITE PAYS US": "الطرف 1 · الموقع يدفع لنا",
+      "Total Payable": "إجمالي المستحق",
+      "(Flat / Load)": "(مقطوع / حمولة)",
+      "Who Pays *": "من يدفع *",
+      "We Pay the Site": "نحن ندفع للموقع",
+      "The Site Pays Us": "الموقع يدفع لنا",
+      "Who pays for the material": "من يدفع ثمن المواد",
+      "Type the amount without a minus sign. It is saved as money the site owes us.": "أدخل المبلغ بدون إشارة سالب. يُحفظ كمبلغ مستحق لنا على الموقع.",
+      "Site Pays Us": "الموقع يدفع لنا",
+      "Site Pays Us ($) *": "الموقع يدفع لنا ($) *",
+      "Net Received": "صافي المقبوض",
+      "Owes Us": "مدين لنا",
+      "OWES US": "مدين لنا",
+      "Paid by Sites": "مدفوع من المواقع",
+      "Sites Paid Us": "دفعت لنا المواقع",
+      "Sites Owe Us": "المواقع مدينة لنا",
+      "Material Bought": "مواد مشتراة",
+      "Received from Site": "مقبوض من الموقع",
+      "The site pays us this rate to take the material. It is money owed to us, not a cost.": "يدفع لنا الموقع هذا السعر مقابل أخذ المواد. هو مبلغ مستحق لنا وليس تكلفة.",
+      "The site pays us for this load. It is money owed to us, not a cost.": "يدفع لنا الموقع عن هذه الحمولة. هو مبلغ مستحق لنا وليس تكلفة.",
+      "What the site pays us for this load is more than its haulage.": "ما يدفعه لنا الموقع عن هذه الحمولة يزيد على كلفة نقلها.",
+      "This party owes us under an agreement where it pays us. It is not an overpayment.": "هذا الطرف مدين لنا بموجب اتفاق يدفع لنا فيه. ليست دفعة زائدة.",
+      "Money sites pay us to take their material. It is already taken off the material cost.": "مبالغ تدفعها لنا المواقع مقابل أخذ موادها. وهي مخصومة أصلاً من تكلفة المواد.",
+      "Enter the amount the site pays us, above zero.": "أدخل المبلغ الذي يدفعه لنا الموقع، أكبر من صفر.",
+      "Net cost of the load: haulage less what the site pays us": "صافي تكلفة الحمولة: النقل ناقص ما يدفعه لنا الموقع",
+      "Balance Due to Us": "الرصيد المستحق لنا",
+      "Balance Due to Us (the site pays us for the loads we took)": "الرصيد المستحق لنا (الموقع يدفع لنا عن الحمولات التي أخذناها)",
+      "Driving Licence": "رخصة السوق",
+      "Driving Licence Category": "فئة رخصة السوق",
+      "Driving Licence #": "رقم رخصة السوق",
+      "Driving Licence Expiry": "تاريخ انتهاء رخصة السوق",
+      "Health Card": "البطاقة الصحية",
+      "Health Card #": "رقم البطاقة الصحية",
+      "Health Card Expiry": "تاريخ انتهاء البطاقة الصحية",
+      "Private Car": "خصوصي (سيارة)",
+      "Public (Taxi / Bus)": "عمومي (تاكسي / باص)",
+      "Truck / Heavy Vehicle": "شاحنة / آلية ثقيلة",
+      "Construction Machinery": "آليات أشغال",
+      "Motorcycle": "دراجة نارية",
+      "Licence number...": "رقم الرخصة...",
+      "Municipal health card number...": "رقم البطاقة الصحية الصادرة عن البلدية...",
+      "Driving Licence Expiry must be a valid calendar YYYY-MM-DD date.": "يجب أن يكون تاريخ انتهاء رخصة السوق تاريخاً صحيحاً بصيغة YYYY-MM-DD.",
+      "Health Card Expiry must be a valid calendar YYYY-MM-DD date.": "يجب أن يكون تاريخ انتهاء البطاقة الصحية تاريخاً صحيحاً بصيغة YYYY-MM-DD.",
+      "Staff losing a holiday:": "موظفون يفقدون يوم عطلة:",
+      "Past attendance rows re-worked:": "سجلات حضور سابقة يُعاد احتسابها:",
+      "Pay change on those rows:": "تغيّر الأجر على هذه السجلات:",
+      "Rows edited by hand stay as they are:": "السجلات المعدّلة يدوياً تبقى كما هي:",
+      "Rows in a closed payroll month stay as they are:": "سجلات في شهر رواتب مقفل تبقى كما هي:",
+      "Upcoming holiday days taken away:": "أيام عطل قادمة تُسحب:",
+      "Holiday days gained in this change:": "أيام عطلة مكتسبة في هذا التغيير:",
+      "More:": "المزيد:",
+      "Click again to confirm": "انقر مرة أخرى للتأكيد"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -34318,7 +34459,148 @@
       "unconfirmed": "non confirmés",
       "Not sent yet": "Pas encore envoyé",
       "Statement period not locked yet": "Période du relevé non verrouillée",
-      "Statement shared? Lock records through": "Relevé partagé ? Verrouiller les écritures jusqu'au"
+      "Statement shared? Lock records through": "Relevé partagé ? Verrouiller les écritures jusqu'au",
+      "Arrival Grace (IN)": "Tolérance d'arrivée (Entrée)",
+      "Leaving Grace (OUT)": "Tolérance de départ (Sortie)",
+      "Policy Group Name": "Nom du groupe de politiques",
+      "Custom perk name": "Nom d'avantage personnalisé",
+      "Edit Policy & Perks Group": "Modifier le groupe politique & avantages",
+      "1. Work Shift": "1. Poste de travail",
+      "Choose regular shift, workdays, and weekday or date clock exceptions": "Choisissez le poste régulier, les jours ouvrés et les exceptions horaires par jour ou date",
+      "26d Working": "26j ouvrés",
+      "30d Monthly": "30j mensuels",
+      "Configure arrival & leaving grace, lateness deduction, overtime, leave entitlements, and group perks": "Configurer les tolérances E/S, pénalités de retard, heures sup., congés et avantages du groupe",
+      "Full-group scheduling rights are required to modify Policy & Perks Groups.": "Les droits de planification complets sont requis pour modifier les groupes politiques & avantages.",
+      "Grace (IN / OUT)": "Tolérance (Entrée / Sortie)",
+      "Group Perks & Allowances": "Avantages & indemnités du groupe",
+      "Employee Perks & Allowances": "Avantages & indemnités de l'employé",
+      "Lateness & 1-Punch": "Retard & pointage unique",
+      "Leave & Perks": "Congés & avantages",
+      "Leave Entitlements & Payroll Basis": "Droits aux congés & base de paie",
+      "Overtime is disabled under this group. Employees clock out at actual departure with 0h paid OT.": "Les heures supplémentaires sont désactivées pour ce groupe. Départ réel enregistré avec 0h sup. payée.",
+      "Punctuality, Lateness & Incomplete Punch": "Ponctualité, retard & pointage incomplet",
+      "Punctuality Grace (IN / OUT)": "Tolérance de ponctualité (Entrée / Sortie)",
+      "min after shift start": "min après le début du poste",
+      "min before shift end": "min avant la fin du poste",
+      "min after start": "min après le début",
+      "min before end": "min avant la fin",
+      "Custom perk...": "Avantage personnalisé...",
+      "Custom Override": "Personnalisé",
+      "Default Policy & Perks Group": "Groupe politique & avantages par défaut",
+      "Save Policy & Perks Group": "Enregistrer le groupe politique & avantages",
+      "Create Group": "Créer le groupe",
+      "Save as New Policy & Perks Group": "Enregistrer comme nouveau groupe politique & avantages",
+      "Reset to Policy Group": "Réinitialiser sur le groupe politique",
+      "Housing / Dorm": "Logement / Dortoir",
+      "Staff Meals": "Repas du personnel",
+      "Medical Insurance": "Assurance médicale",
+      "NSSF Enrolled": "Affilié CNSS",
+      "Phone Allowance": "Indemnité téléphone",
+      "Fuel / Mileage": "Carburant / Kilométrage",
+      "Uniform / PPE": "Uniforme / EPI",
+      "Schooling Stipend": "Indemnité scolaire",
+      "Flight Ticket / Yr": "Billet d'avion / an",
+      "Applies to all companies (except per-staff custom overrides).": "S'applique à toutes les sociétés (sauf dérogations individuelles).",
+      "Punctuality Grace": "Tolérance de ponctualité",
+      "Company Policy Default": "Politique par défaut de la société",
+      "Reset to Default Group": "Réinitialiser sur le groupe par défaut",
+      "Effective Date, Version History & Assignment": "Date d'effet, historique des versions & affectation",
+      "Select a target company above to set as Default Group": "Sélectionnez une société cible ci-dessus pour la définir par défaut",
+      "At least one company-wide Policy & Perks Group must remain": "Au moins un groupe politique & avantages multi-sociétés doit rester",
+      "Rounds any lateness beyond policy grace up into 30m increments at 1.0x.": "Arrondit tout retard au-delà de la tolérance par tranches de 30 min à 1,0x.",
+      "Rounds any lateness beyond policy grace up to full 60m increments at 1.0x.": "Arrondit tout retard au-delà de la tolérance par heures complètes de 60 min à 1,0x.",
+      "Any late arrival or early departure beyond policy grace converts the day to 0.5d.": "Tout retard ou départ anticipé au-delà de la tolérance convertit la journée en 0,5j.",
+      "Interactive work shift, Policy & Perks Group, punctuality grace, and biometric PIN studio": "Studio interactif de poste, groupe politique & avantages, tolérance et code PIN biométrique",
+      "Blank keeps the regular shift hours; days off are not listed": "Laissez vide pour garder les heures normales ; les jours de repos sont masqués",
+      "Select a policy & perks group or customize grace, overtime, lateness, leave, and perks for this employee": "Sélectionnez un groupe politique & avantages ou personnalisez tolérance, HS, retard, congés et avantages",
+      "Bulk Shift Rota, Policy & Perks Group": "Mise à jour groupée : poste, politique & avantages",
+      "Click any group to edit grace, lateness, overtime, leave & perks, reorder, or delete": "Cliquez sur un groupe pour modifier tolérance, retard, HS, congés & avantages, réorganiser ou supprimer",
+      "Record Receipt": "Enregistrer un reçu",
+      "Advance Credit": "Crédit d'avance",
+      "Net Cash Due": "Net à payer",
+      "Apply Advance": "Appliquer l'avance",
+      "Apply Unallocated Advance Credit FIFO": "Appliquer l'avance non affectée par ordre FIFO",
+      "Open Receipt Form Pre-Filled": "Ouvrir le formulaire de reçu pré-rempli",
+      "Advance Credit Held": "Avance client disponible",
+      "Advance on": "Avance sur",
+      "Sister BU Adv": "Avance entité sœur",
+      "Sister Entity Adv": "Avance entité sœur",
+      "Net After Advance": "Net après avance",
+      "Net After Sister Advance": "Net après avance entité sœur",
+      "Full Open AR": "Solde ouvert total",
+      "Settle Full Contract": "Régler le contrat complet",
+      "Settle Policy AR": "Régler la police",
+      "Open Invoice AR": "Factures ouvertes",
+      "Open Policy AR": "Solde police ouvert",
+      "Total Client AR": "Encours client total",
+      "Prior Paid": "Déjà réglé",
+      "Seasonal Contract": "Contrat saisonnier",
+      "Settle Remaining Balance": "Régler le solde restant",
+      "Collection Date *": "Date d'encaissement *",
+      "Collect Now ($) *": "Encaissé maintenant ($) *",
+      "Open Balance Covered by Advance": "Solde ouvert couvert par l'avance",
+      "Left": "restant",
+      "Receive Full Open AR": "Recevoir tout le solde ouvert",
+      "60+d Overdue": "En retard 60+j",
+      "Settles Full AR ($0.00 Left)": "Règle tout le solde ($0.00 restant)",
+      "After Receipt": "Après reçu",
+      "Payee": "Bénéficiaire",
+      "Payer": "Payeur",
+      "Received (money)": "Reçu",
+      "NET RECEIVED": "NET REÇU",
+      "SITE PAYS US": "LE SITE NOUS PAIE",
+      "LEG 1 · SITE PAYS US": "VOLET 1 · LE SITE NOUS PAIE",
+      "Total Payable": "Total à payer",
+      "(Flat / Load)": "(Forfait / chargement)",
+      "Who Pays *": "Qui paie *",
+      "We Pay the Site": "Nous payons le site",
+      "The Site Pays Us": "Le site nous paie",
+      "Who pays for the material": "Qui paie le matériau",
+      "Type the amount without a minus sign. It is saved as money the site owes us.": "Saisissez le montant sans signe moins. Il est enregistré comme une somme que le site nous doit.",
+      "Site Pays Us": "Le site nous paie",
+      "Site Pays Us ($) *": "Le site nous paie ($) *",
+      "Net Received": "Net reçu",
+      "Owes Us": "Nous doit",
+      "OWES US": "NOUS DOIT",
+      "Paid by Sites": "Payé par les sites",
+      "Sites Paid Us": "Les sites nous ont payé",
+      "Sites Owe Us": "Les sites nous doivent",
+      "Material Bought": "Matériaux achetés",
+      "Received from Site": "Reçu du site",
+      "The site pays us this rate to take the material. It is money owed to us, not a cost.": "Le site nous paie ce tarif pour enlever le matériau. C'est une somme qui nous est due, pas un coût.",
+      "The site pays us for this load. It is money owed to us, not a cost.": "Le site nous paie pour ce chargement. C'est une somme qui nous est due, pas un coût.",
+      "What the site pays us for this load is more than its haulage.": "Ce que le site nous paie pour ce chargement dépasse son transport.",
+      "This party owes us under an agreement where it pays us. It is not an overpayment.": "Ce tiers nous doit une somme au titre d'un accord où il nous paie. Ce n'est pas un trop-payé.",
+      "Money sites pay us to take their material. It is already taken off the material cost.": "Sommes que les sites nous paient pour enlever leur matériau. Elles sont déjà déduites du coût des matériaux.",
+      "Enter the amount the site pays us, above zero.": "Saisissez le montant que le site nous paie, supérieur à zéro.",
+      "Net cost of the load: haulage less what the site pays us": "Coût net du chargement : transport moins ce que le site nous paie",
+      "Balance Due to Us": "Solde dû en notre faveur",
+      "Balance Due to Us (the site pays us for the loads we took)": "Solde dû en notre faveur (le site nous paie les chargements enlevés)",
+      "Driving Licence": "Permis de conduire",
+      "Driving Licence Category": "Catégorie de permis de conduire",
+      "Driving Licence #": "N° permis de conduire",
+      "Driving Licence Expiry": "Expiration permis de conduire",
+      "Health Card": "Carte sanitaire",
+      "Health Card #": "N° carte sanitaire",
+      "Health Card Expiry": "Expiration carte sanitaire",
+      "Private Car": "Véhicule particulier",
+      "Public (Taxi / Bus)": "Transport public (taxi / bus)",
+      "Truck / Heavy Vehicle": "Camion / poids lourd",
+      "Construction Machinery": "Engins de chantier",
+      "Motorcycle": "Moto",
+      "Licence number...": "N° de permis...",
+      "Municipal health card number...": "N° de carte sanitaire municipale...",
+      "Driving Licence Expiry must be a valid calendar YYYY-MM-DD date.": "L'expiration du permis de conduire doit être une date valide au format AAAA-MM-JJ.",
+      "Health Card Expiry must be a valid calendar YYYY-MM-DD date.": "L'expiration de la carte sanitaire doit être une date valide au format AAAA-MM-JJ.",
+      "Staff losing a holiday:": "Employés qui perdent un jour férié :",
+      "Past attendance rows re-worked:": "Lignes de présence passées recalculées :",
+      "Pay change on those rows:": "Écart de paie sur ces lignes :",
+      "Rows edited by hand stay as they are:": "Les lignes modifiées à la main restent inchangées :",
+      "Rows in a closed payroll month stay as they are:": "Les lignes d'un mois de paie clôturé restent inchangées :",
+      "Upcoming holiday days taken away:": "Jours fériés à venir retirés :",
+      "Holiday days gained in this change:": "Jours fériés gagnés avec ce changement :",
+      "More:": "Autres :",
+      "Click again to confirm": "Cliquez à nouveau pour confirmer"
     }
   };
 
@@ -35359,6 +35641,17 @@
 
     m = trimmed.match(/^Rem\.?\s+([+-]?\$[\d,.]+[kMB]?)$/i);
     if (m) return lang === 'ar' ? `المتبقي ${m[1]}` : `Reste ${m[1]}`;
+
+    // Site Pays Us (a purchase rate, cost or balance that is money coming to us): "<label> $amount" with an optional
+    // " / unit", and the agreement form's price label "Site Pays Us ($ / m³) *". The label goes through the dictionary.
+    m = trimmed.match(/^(Site Pays Us|Net Received|Received|Owes Us|Paid by Sites|Sites Paid Us|Sites Owe Us)\s+([+-]?\$[\d,.]+[kMB]?)(?:\s*\/\s*(.+))?$/i);
+    if (m) {
+      const spLbl = translateCore(m[1].trim(), lang, depth + 1);
+      const spUnit = m[3] ? ` / ${translateCore(m[3].trim(), lang, depth + 1)}` : '';
+      return `${spLbl} ${m[2]}${spUnit}`;
+    }
+    m = trimmed.match(/^Site Pays Us \(\$ \/ (.+)\) \*$/i);
+    if (m) return `${translateCore('Site Pays Us', lang, depth + 1)} ($ / ${translateCore(m[1].trim(), lang, depth + 1)}) *`;
 
     m = trimmed.match(/^(\d+)\s+Gaps?\s*\(([^)]+)\)$/i);
     if (m) return lang === 'ar' ? `${m[1]} فجوة (${m[2]})` : `${m[1]} ${Number(m[1]) > 1 ? 'Écarts' : 'Écart'} (${m[2]})`;
@@ -40152,20 +40445,58 @@
     m = trimmed.match(/^(\d+)d\s+Basis$/i);
     if (m) return lang === 'ar' ? `أساس ${m[1]} يوم` : `Base ${m[1]}j`;
 
-    m = trimmed.match(/^Edit (?:Policy\s*&\s*Perks Group|Attendance\s*&\s*OT Policy):\s*(.+)$/i);
+    m = trimmed.match(/^Edit Policy\s*&\s*Perks Group:\s*(.+)$/i);
     if (m) {
       const rawNm = m[1].trim();
       const nmRes = evalCore(rawNm, lang, depth + 1);
       const nmOut = nmRes.ok ? nmRes.out : rawNm;
-      return lang === 'ar' ? `تعديل سياسة الحضور والإضافي: ${nmOut}` : `Modifier la politique présence & HS : ${nmOut}`;
+      return lang === 'ar' ? `تعديل مجموعة السياسات والمزايا: ${nmOut}` : `Modifier le groupe politique & avantages : ${nmOut}`;
     }
 
-    m = trimmed.match(/^View (?:Policy\s*&\s*Perks Group|Attendance\s*&\s*OT Policy):\s*(.+)$/i);
+    m = trimmed.match(/^Edit Attendance\s*&\s*OT Policy:\s*(.+)$/i);
     if (m) {
       const rawNm = m[1].trim();
       const nmRes = evalCore(rawNm, lang, depth + 1);
       const nmOut = nmRes.ok ? nmRes.out : rawNm;
-      return lang === 'ar' ? `عرض سياسة الحضور والإضافي: ${nmOut}` : `Consulter la politique présence & HS : ${nmOut}`;
+      return lang === 'ar' ? `تعديل مجموعة السياسات والمزايا: ${nmOut}` : `Modifier le groupe politique & avantages : ${nmOut}`;
+    }
+
+    m = trimmed.match(/^View Policy\s*&\s*Perks Group:\s*(.+)$/i);
+    if (m) {
+      const rawNm = m[1].trim();
+      const nmRes = evalCore(rawNm, lang, depth + 1);
+      const nmOut = nmRes.ok ? nmRes.out : rawNm;
+      return lang === 'ar' ? `عرض مجموعة السياسات والمزايا: ${nmOut}` : `Consulter le groupe politique & avantages : ${nmOut}`;
+    }
+
+    m = trimmed.match(/^View Attendance\s*&\s*OT Policy:\s*(.+)$/i);
+    if (m) {
+      const rawNm = m[1].trim();
+      const nmRes = evalCore(rawNm, lang, depth + 1);
+      const nmOut = nmRes.ok ? nmRes.out : rawNm;
+      return lang === 'ar' ? `عرض مجموعة السياسات والمزايا: ${nmOut}` : `Consulter le groupe politique & avantages : ${nmOut}`;
+    }
+
+    m = trimmed.match(/^Inherited:\s*(.+)$/i);
+    if (m) {
+      const rawNm = m[1].trim();
+      const nmRes = evalCore(rawNm, lang, depth + 1);
+      const nmOut = nmRes.ok ? nmRes.out : rawNm;
+      return lang === 'ar' ? `موروث: ${nmOut}` : `Hérité : ${nmOut}`;
+    }
+
+    m = trimmed.match(/^Reset to Policy Group\s*\((\d+m)\s*\/\s*(\d+m)\)$/i);
+    if (m) {
+      return lang === 'ar' ? `إعادة إلى مجموعة السياسات (${m[1]} / ${m[2]})` : `Réinitialiser sur le groupe (${m[1]} / ${m[2]})`;
+    }
+
+    m = trimmed.match(/^IN\s*>\s*(\d{2}:\d{2})\s*\((\d+m)\)\s*·\s*OUT\s*<\s*(\d{2}:\d{2})\s*\((\d+m)\)(?:\s*·\s*(\d+)\s+perks?)?$/i);
+    if (m) {
+      const pAr = m[5] ? ` · ${m[5]} مزايا` : '';
+      const pFr = m[5] ? ` · ${m[5]} avantages` : '';
+      return lang === 'ar'
+        ? `دخول > ${m[1]} (${m[2].replace(/m$/, 'د')}) · خروج < ${m[3]} (${m[4].replace(/m$/, 'د')})${pAr}`
+        : `Entrée > ${m[1]} (${m[2]}) · Sortie < ${m[3]} (${m[4]})${pFr}`;
     }
 
     m = trimmed.match(/^Default\s*·\s*(\d+)\s+Cos$/i);
@@ -40212,10 +40543,42 @@
       return lang === 'ar' ? `إلغاء التحديد يعيد افتراضي ${co} إلى` : `Décocher rétablit le défaut de ${co} sur`;
     }
 
+    m = trimmed.match(/^Set as Default Group for\s+(.+)$/i);
+    if (m) {
+      const co = translateCore(m[1].trim(), lang, depth + 1);
+      return lang === 'ar' ? `تعيين كالمجموعة الافتراضية لـ ${co}` : `Définir comme groupe par défaut pour ${co}`;
+    }
+
+    m = trimmed.match(/^(\d+)d\s+Vac\s*·\s*(\d+)d\s+Sick\s*·\s*(\d+)d\s*·\s*(\d+)\s+perks?$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `${m[1]} يوم إجازة · ${m[2]} يوم مرضية · ${m[3]} يوم · ${m[4]} مزايا`
+        : `${m[1]}j congés · ${m[2]}j maladie · ${m[3]}j · ${m[4]} avantages`;
+    }
+
+    m = trimmed.match(/^(\d+)d\s+Vac\s*·\s*(\d+)d\s+Sick\s*·\s*(\d+)d\/mo$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `${m[1]} يوم إجازة · ${m[2]} يوم مرضية · ${m[3]} يوم/شهر`
+        : `${m[1]}j congés · ${m[2]}j maladie · ${m[3]}j/mois`;
+    }
+
+    m = trimmed.match(/^(\d+)\s+active$/i);
+    if (m) {
+      return lang === 'ar' ? `${m[1]} مفعّلة` : `${m[1]} actifs`;
+    }
+
+    m = trimmed.match(/^(\d+)\s+perks?$/i);
+    if (m) {
+      return lang === 'ar'
+        ? (Number(m[1]) === 1 ? 'ميزة واحدة' : `${m[1]} مزايا`)
+        : (Number(m[1]) === 1 ? '1 avantage' : `${m[1]} avantages`);
+    }
+
     m = trimmed.match(/^Set as Default Policy(?:\s*&\s*Perks Group)? for\s+(.+)$/i);
     if (m) {
       const co = translateCore(m[1].trim(), lang, depth + 1);
-      return lang === 'ar' ? `تعيين كالسياسة الافتراضية لـ ${co}` : `Définir comme politique par défaut pour ${co}`;
+      return lang === 'ar' ? `تعيين كمجموعة السياسات الافتراضية لـ ${co}` : `Définir comme groupe politique & avantages par défaut pour ${co}`;
     }
 
     m = trimmed.match(/^Manage Policy Templates\s*\(([\d,]+)\)$/i);
@@ -40240,9 +40603,9 @@
       return lang === 'ar' ? `إعادة مهلة الدخول/الخروج إلى ${sh}` : `Rétablir la tolérance E/S sur ${sh}`;
     }
 
-    m = trimmed.match(/^Attendance\s*&\s*OT Policy for\s+(.+)$/i);
+    m = trimmed.match(/^(?:Policy\s*&\s*Perks Group|Attendance\s*&\s*OT Policy) for\s+(.+)$/i);
     if (m) {
-      return lang === 'ar' ? `سياسة الحضور والإضافي لـ ${m[1].trim()}` : `Politique présence & HS pour ${m[1].trim()}`;
+      return lang === 'ar' ? `مجموعة السياسات والمزايا لـ ${m[1].trim()}` : `Groupe politique & avantages pour ${m[1].trim()}`;
     }
 
     m = trimmed.match(/^1-Punch\s+(.+)$/i);
@@ -40766,16 +41129,29 @@
     m = trimmed.match(/^Valid\s*\((\d+)d\)$/i);
     if (m) return lang === 'ar' ? `ساري (${m[1]} يوم)` : `Valide (${m[1]} j)`;
 
-    m = trimmed.match(/^(ID\s*\/\s*Passport|Work\s+Permit|Residency)\s+(\d+)d$/i);
+    m = trimmed.match(/^(ID\s*\/\s*Passport|Work\s+Permit|Residency|Driving\s+Licence|Health\s+Card)\s+(\d+)d$/i);
     if (m) {
       const docLbl = translateCore(m[1].trim(), lang, depth + 1);
       return lang === 'ar' ? `${docLbl} (${m[2]} يوم)` : `${docLbl} (${m[2]} j)`;
     }
 
-    m = trimmed.match(/^(ID\s*\/\s*Passport|Work\s+Permit|Residency)\s+due\s+today$/i);
+    m = trimmed.match(/^(ID\s*\/\s*Passport|Work\s+Permit|Residency|Driving\s+Licence|Health\s+Card)\s+due\s+today$/i);
     if (m) {
       const docLbl = translateCore(m[1].trim(), lang, depth + 1);
       return lang === 'ar' ? `${docLbl} ينتهي اليوم` : `${docLbl} expire aujourd'hui`;
+    }
+
+    m = trimmed.match(/^Linked category:\s*(.+?)\s*\((Monthly|Daily)\s+basis\)$/i);
+    if (m) {
+      const catLbl = translateCore(m[1].trim(), lang, depth + 1);
+      const basisLbl = translateCore(m[2].trim(), lang, depth + 1);
+      return lang === 'ar' ? `الفئة المرتبطة: ${catLbl} (أساس ${basisLbl})` : `Catégorie liée : ${catLbl} (base ${basisLbl})`;
+    }
+
+    m = trimmed.match(/^New role will register under\s+(.+)$/i);
+    if (m) {
+      const catLbl = translateCore(m[1].trim(), lang, depth + 1);
+      return lang === 'ar' ? `سيُسجَّل الدور الجديد ضمن ${catLbl}` : `Le nouveau rôle sera enregistré sous ${catLbl}`;
     }
 
     m = trimmed.match(/^([\d,]+)\s+staff\s+compliance\s+items?\s+flagged(?:\s*\(Top priority:\s*(.+?)\s*-\s*(.+?)\))?$/i);
@@ -40862,6 +41238,9 @@
     // A material figure can be negative (a quarry that pays the company per load, WTC 2026-11-20 quarry rebate).
     m = trimmed.match(/^Material\s+([-−]?\$[\d.,]+)\s*·\s*(?:Haulage|Transport)\s+([-−]?\$[\d.,]+)$/i);
     if (m) return lang === 'ar' ? `المواد ${m[1]} · النقل ${m[2]}` : `Matériau ${m[1]} · Transport ${m[2]}`;
+    // Site Pays Us: the material leg of the same line when the site pays us for it.
+    m = trimmed.match(/^Received\s+([-−]?\$[\d.,]+)\s*·\s*(?:Haulage|Transport)\s+([-−]?\$[\d.,]+)$/i);
+    if (m) return lang === 'ar' ? `المقبوض ${m[1]} · النقل ${m[2]}` : `Reçu ${m[1]} · Transport ${m[2]}`;
 
     m = trimmed.match(/^Own\s+([\d,]+)\s*·\s*Haulers\s+([\d,]+)(?:\s*\((.+)\))?$/i);
     if (m) return lang === 'ar' ? `شاحناتنا ${m[1]} · الناقلون ${m[2]}${m[3] ? ` (${m[3]})` : ''}` : `Propre ${m[1]} · Tiers ${m[2]}${m[3] ? ` (${m[3]})` : ''}`;
@@ -42438,9 +42817,15 @@
           n.__enApplied = n.__enText;
           if (_auditVisualMode && p) p.removeAttribute('data-i18n-missing');
         } else {
-          const origTrim = n.__enText.trim();
-          const res = evalCached(origTrim, _activeLang);
-          const nextVal = res.out === origTrim ? n.__enText : translateString(n.__enText, _activeLang);
+          // data-i18n-as on the parent names the dictionary key for a word that needs its own translation in
+          // this place (e.g. "Received" as money received, not goods received).
+          const asKey = (p && p.getAttribute) ? String(p.getAttribute('data-i18n-as') || '').trim() : '';
+          let origTrim = asKey || n.__enText.trim();
+          let res = evalCached(origTrim, _activeLang);
+          // A language that lacks the named key falls back to the word's own translation.
+          const asKeyOk = Boolean(asKey && res.ok && res.out !== origTrim);
+          if (asKey && !asKeyOk) { origTrim = n.__enText.trim(); res = evalCached(origTrim, _activeLang); }
+          const nextVal = asKeyOk ? res.out : (res.out === n.__enText.trim() ? n.__enText : translateString(n.__enText, _activeLang));
           if (n.nodeValue !== nextVal) n.nodeValue = nextVal;
           n.__enApplied = nextVal;
           if (!res.ok && p && !isAuditExcludedElement(p)) {

@@ -1736,7 +1736,7 @@
       { id: 'leave', label: 'Absence & Leave', fn: r => Number(r.leave_days || 0) !== 0 || /Absence|VacAbsence|Sick|Leave|Unpaid/i.test(r.type || r.status || '') },
       { id: 'extra', label: 'Extra & Config', fn: r => /^(?:extra|config)/i.test(r.type || r.status || '') }
     ] },
-    { key: 'work_shifts', group: '4 · Payroll, Attendance & Workforce', navView: 'payroll_attendance', label: 'Regular Shift & Clock Timings', singularLabel: 'Shift & Clock Timing', dvn: 'bhf_workshift', form: 'workshift', pbiPage: 'p12_payroll', chronoSeries: true, seriesKeys: ['company', 'shift_code'], cols: ['name', 'company', 'is_bu_default', 'start_time', 'end_time', 'hours', 'day_schedule_summary', 'workdays_label', 'grace_min', 'early_leave_grace_min', 'associated_staff_count', 'status', 'start_date', 'end_date', 'notes'], relTables: ['attendance', 'employments', 'staff_members'], views: [
+    { key: 'work_shifts', group: '4 · Payroll, Attendance & Workforce', navView: 'payroll_attendance', label: 'Regular Shift & Clock Timings', singularLabel: 'Shift & Clock Timing', dvn: 'bhf_workshift', form: 'workshift', pbiPage: 'p12_payroll', chronoSeries: true, seriesKeys: ['company', 'shift_code'], cols: ['name', 'company', 'is_bu_default', 'start_time', 'end_time', 'hours', 'day_schedule_summary', 'workdays_label', 'associated_staff_count', 'status', 'start_date', 'end_date', 'notes'], relTables: ['attendance', 'employments', 'staff_members'], views: [
       { id: 'all', label: 'All Shifts' },
       { id: 'bu_defaults', label: 'BU Defaults', fn: r => Boolean(r && (r.is_bu_default === true || r.is_bu_default === 'Yes' || r.is_bu_default === 1)) },
       { id: 'day_diff', label: 'Custom Day / Date Timing', fn: r => Boolean(r && (r.has_day_timings || r.sat_diff_enabled || (r.day_timings && Object.keys(r.day_timings).length > 0) || (Array.isArray(r.date_timings) && r.date_timings.length > 0))) },
@@ -4775,6 +4775,20 @@
     const activeSlicerEntries = bodyOnly ? [] : Object.entries(sl).filter(([kKey, vVal]) => Boolean(vVal));
     const activeSlicerCount = activeSlicerEntries.length;
     const hasAnySlicer = activeSlicerCount > 0;
+    // Site Pays Us: money sites paid us inside the material cost of the period in view, read from the tickets
+    // (js/app.js computeSitePaidSplit). Worked out only by a page that shows it, and never while a slicer narrows
+    // the page, because the split is not sliced.
+    let _sitePaidPbiTxt;
+    const sitePaidPbiTxt = () => {
+      if (_sitePaidPbiTxt !== undefined) return _sitePaidPbiTxt;
+      _sitePaidPbiTxt = '';
+      if (pbiLens.expenses && !hasAnySlicer && typeof window !== 'undefined' && typeof window.__mfgSitePaidSplit === 'function') {
+        let spPbi = null;
+        try { spPbi = window.__mfgSitePaidSplit(); } catch (_) { spPbi = null; }
+        if (spPbi && spPbi.ready && spPbi.paid > 0.5) _sitePaidPbiTxt = ' · Sites Paid Us ' + fmtUSDk(spPbi.paid);
+      }
+      return _sitePaidPbiTxt;
+    };
 
     const rec = SEED.records || {};
     const sentinels = SEED.sentinels || {};
@@ -6130,7 +6144,7 @@
           ])}
           ${kpiBand('2 · Direct Costs, Expenses, Payroll & Margins', [
             pbiLens.expenses
-              ? { label: 'Raw Material Cost', value: fmtUSD(sc(k.raw_cost), 0), sub: 'Mat ' + fmtUSDk(sc(k.raw_mat_cost)) + ' + Haul ' + fmtUSDk(sc(k.raw_haulage)), navPage: 'p08_stock' }
+              ? { label: 'Raw Material Cost', value: fmtUSD(sc(k.raw_cost), 0), sub: 'Mat ' + fmtUSDk(sc(k.raw_mat_cost)) + ' + Haul ' + fmtUSDk(sc(k.raw_haulage)) + sitePaidPbiTxt(), navPage: 'p08_stock' }
               : { label: 'Raw Material Cost', value: 'Restricted', sub: 'Restricted by seat permissions' },
             pbiLens.profit
               ? { label: 'Gross Margin ($ / %)', value: fmtUSD(sc(k.gross_margin), 0), sub: fmtPct(k.gm_pct, k.gross_margin, k.net_sales) + ' of Net Sales', tone: 'good', navPage: 'p16_financial' }
@@ -7496,7 +7510,7 @@
         <div class="pbi-overview-bands">
           ${kpiBand('1 · Raw Material Intake, Tonnage & Two-Leg Cost Split', [
             { label: 'Total Raw Cost', value: fmtUSD(sc(k.raw_cost), 0), sub: fmtNum(k.raw_loads) + ' raw loads', tone: 'brass' },
-            { label: 'Material Cost (Site Owners)', value: fmtUSD(sc(k.raw_mat_cost), 0), sub: legTotP08 ? ('Material Rem: ' + fmtUSD(legTotP08.quarry_rem, 2) + ' · ' + fmtPct(null, k.raw_mat_cost, k.raw_cost)) : (fmtPct(null, k.raw_mat_cost, k.raw_cost) + ' of raw cost') },
+            { label: 'Material Cost (Site Owners)', value: fmtUSD(sc(k.raw_mat_cost), 0), sub: legTotP08 ? ('Material Rem: ' + fmtUSD(legTotP08.quarry_rem, 2) + ' · ' + fmtPct(null, k.raw_mat_cost, k.raw_cost) + sitePaidPbiTxt()) : (fmtPct(null, k.raw_mat_cost, k.raw_cost) + ' of raw cost' + sitePaidPbiTxt()) },
             { label: 'Transport Cost (3rd-Party)', value: fmtUSD(sc(k.raw_haulage), 0), sub: legTotP08 ? ('Trans Rem: ' + fmtUSD(legTotP08.trans_rem, 2) + ' · ' + fmtPct(null, k.raw_haulage, k.raw_cost)) : (fmtPct(null, k.raw_haulage, k.raw_cost) + ' of raw cost') },
             { label: 'Raw Tons Purchased', value: fmtNum(k.raw_tons, 0) + ' t', sub: fmtNum(k.raw_qty, 0) + ' m³ purchased', tone: 'good' },
             { label: 'Avg Raw Cost / m³', value: fmtUSD(p08RawCostPerM3, 2), sub: pbiLens.profit ? ('Sell price: ' + fmtUSD(p08SellNet, 2) + '/m³') : 'Raw intake average' },
@@ -7745,7 +7759,7 @@
         <div class="pbi-overview-bands">
           ${kpiBand('1 · Raw Material Intake, Tonnage & Two-Leg Cost Split', [
             { label: 'Total Raw Cost', value: fmtUSD(sc(k.raw_cost), 0), sub: fmtNum(k.raw_loads) + ' raw loads', tone: 'brass' },
-            { label: 'Material Cost (Site Owners)', value: fmtUSD(sc(k.raw_mat_cost), 0), sub: legTotP08Ap ? ('Material Rem: ' + fmtUSD(legTotP08Ap.quarry_rem, 2) + ' · ' + fmtPct(null, k.raw_mat_cost, k.raw_cost)) : (fmtPct(null, k.raw_mat_cost, k.raw_cost) + ' of raw cost') },
+            { label: 'Material Cost (Site Owners)', value: fmtUSD(sc(k.raw_mat_cost), 0), sub: legTotP08Ap ? ('Material Rem: ' + fmtUSD(legTotP08Ap.quarry_rem, 2) + ' · ' + fmtPct(null, k.raw_mat_cost, k.raw_cost) + sitePaidPbiTxt()) : (fmtPct(null, k.raw_mat_cost, k.raw_cost) + ' of raw cost' + sitePaidPbiTxt()) },
             { label: 'Transport Cost (3rd-Party)', value: fmtUSD(sc(k.raw_haulage), 0), sub: legTotP08Ap ? ('Trans Rem: ' + fmtUSD(legTotP08Ap.trans_rem, 2) + ' · ' + fmtPct(null, k.raw_haulage, k.raw_cost)) : (fmtPct(null, k.raw_haulage, k.raw_cost) + ' of raw cost') },
             { label: 'Raw Tons Purchased', value: fmtNum(k.raw_tons, 0) + ' t', sub: fmtNum(k.raw_qty, 0) + ' m³ purchased', tone: 'good' },
             { label: 'Avg Raw Cost / m³', value: fmtUSD(p08ApRawCostPerM3, 2), sub: pbiLens.profit ? ('Sell price: ' + fmtUSD(p08ApSellNet, 2) + '/m³') : 'Raw intake average' },
@@ -11281,6 +11295,11 @@
     work_permit_expiry: 'Work Permit Expiry',
     residency_no: 'Residency No.',
     residency_expiry: 'Residency Expiry',
+    driving_licence_category: 'Driving Licence Category',
+    driving_licence_no: 'Driving Licence #',
+    driving_licence_expiry: 'Driving Licence Expiry',
+    health_card_no: 'Health Card #',
+    health_card_expiry: 'Health Card Expiry',
     attendance_days: 'Att. Logs',
     payments_count: 'Pay Vouchers',
     total_earned: 'Total Earned ($)',
