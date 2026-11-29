@@ -213,5 +213,106 @@ for argv, want_ok in ((["--dry", "--skip-speed-gate", "ran by hand"], True), (["
 asm_main_src = inspect.getsource(asm.main)
 check("skip_speed_gate=args.skip_speed_gate" in asm_main_src, "6 assemble.main forwards --skip-speed-gate to sync_command_app")
 
+# 7. Parallel gate scheduler honors ISABI_SYNC_JOBS, tier classification, and fail-fast stderr
+saved_jobs = os.environ.get(sa.SYNC_JOBS_ENV)
+try:
+    dflt_jobs = max(1, min(6, os.cpu_count() or 4))
+    jobs_seen = {}
+    for raw in ("4", "1", "0", "99", "abc", ""):
+        os.environ[sa.SYNC_JOBS_ENV] = raw
+        jobs_seen[raw] = sa.sync_gate_jobs()
+    check(
+        jobs_seen == {"4": 4, "1": 1, "0": dflt_jobs, "99": sa.SYNC_JOBS_MAX, "abc": dflt_jobs, "": dflt_jobs},
+        "7 ISABI_SYNC_JOBS clamps cleanly between 1 and SYNC_JOBS_MAX and ignores invalid input",
+        repr(jobs_seen),
+    )
+    os.environ[sa.SYNC_JOBS_ENV] = "2"
+    with tempfile.TemporaryDirectory() as td_par:
+        os.makedirs(os.path.join(td_par, "build"))
+        with open(os.path.join(td_par, "build", "t_unit.py"), "w", encoding="utf-8") as fh:
+            fh.write("print('ok')\n")
+        with open(os.path.join(td_par, "build", "t_light.mjs"), "w", encoding="utf-8") as fh:
+            fh.write("const args = ['--headless'];\n")
+        with open(os.path.join(td_par, "build", "t_slot.mjs"), "w", encoding="utf-8") as fh:
+            fh.write("await acquireBrowserSlot();\n")
+        for g in sa.RELEASE_GATES:
+            if g[0] == "isabi-app":
+                os.makedirs(os.path.dirname(os.path.join(td_par, *g[1].split("/"))), exist_ok=True)
+                open(os.path.join(td_par, *g[1].split("/")), "w").close()
+        orig_gates = list(sa.RELEASE_GATES)
+        fail_target = [g for g in orig_gates if g[0] == "isabi-app"][1][1]
+
+        def fail_one_run(cmd, **kw):
+            if fail_target in " ".join(str(x) for x in cmd).replace("\\", "/"):
+                return subprocess.CompletedProcess(cmd, 1, "", "boom from parallel gate\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        sa.RELEASE_GATES[:] = [g for g in orig_gates if g[0] == "isabi-app"][:3]
+        sa.subprocess.run = fail_one_run
+        sa._node_runtime = lambda: ("node", dict(os.environ))
+        sa.APP_SRC_ROOT = td_par
+        p_err = io.StringIO()
+        p_out = io.StringIO()
+        p_stopped = False
+        try:
+            check(
+                sa._gate_tier("isabi-app", "build/t_unit.py") == "unit"
+                and sa._gate_tier("isabi-app", "build/t_light.mjs") == "light_browser"
+                and sa._gate_tier("isabi-app", "build/t_slot.mjs") == "slot",
+                "7 _gate_tier classifies unit, light_browser, and slot scripts",
+            )
+            with contextlib.redirect_stderr(p_err), contextlib.redirect_stdout(p_out):
+                try:
+                    sa.run_release_gates()
+                except SystemExit as ex:
+                    p_stopped = ex.code not in (0, None)
+            check(
+                p_stopped and "boom from parallel gate" in p_err.getvalue(),
+                "7 parallel run_release_gates fails fast with failing gate stderr",
+                p_err.getvalue().strip()[-160:],
+            )
+
+            # Tier concurrency caps: light_browser <= min(2, jobs) and slot == 1
+            seen_workers = []
+            real_tpe = sa.concurrent.futures.ThreadPoolExecutor
+
+            class RecordingPool(real_tpe):
+                def __init__(self, max_workers=None, *a, **kw):
+                    seen_workers.append(max_workers)
+                    super().__init__(max_workers=max_workers, *a, **kw)
+
+            os.environ[sa.SYNC_JOBS_ENV] = "6"
+            sa.RELEASE_GATES[:] = [
+                ("isabi-app", "build/t_unit.py", "python"),
+                ("isabi-app", "build/t_unit.py", "python"),
+                ("isabi-app", "build/t_light.mjs", "node"),
+                ("isabi-app", "build/t_light.mjs", "node"),
+                ("isabi-app", "build/t_light.mjs", "node"),
+                ("isabi-app", "build/t_slot.mjs", "node"),
+                ("isabi-app", "build/t_slot.mjs", "node"),
+            ]
+            sa.subprocess.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+            sa.concurrent.futures.ThreadPoolExecutor = RecordingPool
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sa.run_release_gates()
+            finally:
+                sa.concurrent.futures.ThreadPoolExecutor = real_tpe
+            check(
+                seen_workers == [2, 2],
+                "7 ThreadPoolExecutor caps unit=min(6,2) and light_browser=min(2,3)=2 while slot runs serial",
+                repr(seen_workers),
+            )
+        finally:
+            sa.RELEASE_GATES[:] = orig_gates
+            sa.subprocess.run = orig["run"]
+            sa._node_runtime = orig["node"]
+            sa.APP_SRC_ROOT = orig["src"]
+finally:
+    if saved_jobs is None:
+        os.environ.pop(sa.SYNC_JOBS_ENV, None)
+    else:
+        os.environ[sa.SYNC_JOBS_ENV] = saved_jobs
+
 print(f"\nverify_speed_gate_wiring: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

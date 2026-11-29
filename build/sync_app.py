@@ -5,6 +5,7 @@ Usage:
   python build/sync_app.py [--dry] [--skip-release-gates] [--skip-i18n-audit] [--skip-speed-gate "<reason>"]
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -224,21 +225,65 @@ def _warning_block(stdout: str) -> list[str]:
     return out
 
 
-def _run_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None) -> None:
+SYNC_JOBS_ENV = "ISABI_SYNC_JOBS"
+SYNC_JOBS_MAX = 8
+_LIGHT_BROWSER_MARKERS = (
+    "makeTestProfileDir",
+    "--headless",
+    "msedge",
+    "remote-debugging-port",
+    "launchParityBrowser",
+)
+
+
+def sync_gate_jobs() -> int:
+    """Worker count for parallel unit RELEASE_GATES (default min(6, cpu_count or 4); 1 = serial)."""
+    raw = (os.environ.get(SYNC_JOBS_ENV) or "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return min(int(raw), SYNC_JOBS_MAX)
+    return max(1, min(6, os.cpu_count() or 4))
+
+
+def _gate_tier(repo: str, rel: str) -> str:
+    """Classify a RELEASE_GATES script into 'unit', 'light_browser', or 'slot'."""
     roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
     script = os.path.join(roots[repo], *rel.split("/"))
     if not os.path.isfile(script):
-        print(f"SKIP: release gate {repo}/{rel} is not in this tree")
-        return
+        return "unit"
+    if rel == "build/verify_browser_slot.mjs":
+        return "unit"
+    try:
+        with open(script, "r", encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return "unit"
+    if "acquireBrowserSlot" in txt:
+        return "slot"
+    if rel != "build/verify_parity_browser.mjs" and any(m in txt for m in _LIGHT_BROWSER_MARKERS):
+        return "light_browser"
+    return "unit"
+
+
+def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None) -> dict:
+    roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
+    script = os.path.join(roots[repo], *rel.split("/"))
+    if not os.path.isfile(script):
+        return {"ok": True, "rc": 0, "stdout_lines": [f"SKIP: release gate {repo}/{rel} is not in this tree"], "stderr_lines": []}
     env = dict(os.environ)
     if interp == "python":
         exe = sys.executable
     else:
         rt = _node_runtime()
         if rt is None:
-            print(f"ERROR: release gate {repo}/{rel} needs Node.js, and none was found (PATH, ~/.local/node, "
-                  f"Program Files, VS Code). Install Node 22.5+ or pass {skip_hint} for this run.", file=sys.stderr)
-            raise SystemExit(1)
+            return {
+                "ok": False,
+                "rc": 1,
+                "stdout_lines": [],
+                "stderr_lines": [
+                    f"ERROR: release gate {repo}/{rel} needs Node.js, and none was found (PATH, ~/.local/node, "
+                    f"Program Files, VS Code). Install Node 22.5+ or pass {skip_hint} for this run."
+                ],
+            }
         exe, env = rt
     env["ISABI_ROOT"] = ISABI_ROOT
     env["ISABI_APP_SRC"] = APP_SRC_ROOT
@@ -250,23 +295,39 @@ def _run_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, 
         chk = subprocess.run([exe, script], capture_output=True, text=True, encoding="utf-8", errors="replace",
                              cwd=roots[repo], env=env, timeout=timeout_s, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        print(f"ERROR: release gate {repo}/{rel} did not finish within {timeout_s} s; sync stopped.", file=sys.stderr)
+        errs = [f"ERROR: release gate {repo}/{rel} did not finish within {timeout_s} s; sync stopped."]
         if interp != "python":
-            print(f"  A browser gate first waits for this PC's one browser slot, and that wait counts. Run sync_app.py again,\n"
-                  f"  or allow longer for this run: set {GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does).", file=sys.stderr)
-        raise SystemExit(1)
+            errs.append(
+                f"  A browser gate first waits for this PC's one browser slot, and that wait counts. Run sync_app.py again,\n"
+                f"  or allow longer for this run: set {GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does)."
+            )
+        return {"ok": False, "rc": 1, "stdout_lines": [], "stderr_lines": errs}
     tail = (chk.stdout.strip().splitlines() or ["(no output)"])[-1]
     if chk.returncode != 0:
-        print(f"ERROR: release gate {repo}/{rel} failed (exit {chk.returncode}) in sync_app.py!", file=sys.stderr)
+        errs = [f"ERROR: release gate {repo}/{rel} failed (exit {chk.returncode}) in sync_app.py!"]
         if chk.stdout:
-            print(chk.stdout[-6000:], file=sys.stderr)
+            errs.append(chk.stdout[-6000:])
         if chk.stderr:
-            print(chk.stderr[-3000:], file=sys.stderr)
-        raise SystemExit(chk.returncode or 1)
-    print(f"OK: release gate {repo}/{rel}: {tail}")
+            errs.append(chk.stderr[-3000:])
+        return {"ok": False, "rc": chk.returncode or 1, "stdout_lines": [], "stderr_lines": errs}
+    out_lines = [f"OK: release gate {repo}/{rel}: {tail}"]
     if show_warnings:
         for line in _warning_block(chk.stdout):
-            print(f"  {line}")
+            out_lines.append(f"  {line}")
+    return {"ok": True, "rc": 0, "stdout_lines": out_lines, "stderr_lines": []}
+
+
+def _emit_gate_result(res: dict) -> None:
+    for line in res.get("stdout_lines") or ():
+        print(line)
+    for line in res.get("stderr_lines") or ():
+        print(line, file=sys.stderr)
+    if not res.get("ok"):
+        raise SystemExit(res.get("rc") or 1)
+
+
+def _run_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None) -> None:
+    _emit_gate_result(_exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env))
 
 
 def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False) -> None:
@@ -274,8 +335,40 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         print("WARN: release gates skipped (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)")
         return
     gate_extra = {"ISABI_SYNC_IN_PROGRESS": "1"} if sync_in_progress else None
+    timeout_s = gate_timeout_s()
+    jobs = sync_gate_jobs()
+    tiers: dict[str, list[tuple[str, str, str]]] = {"unit": [], "light_browser": [], "slot": []}
     for repo, rel, interp in RELEASE_GATES:
-        _run_gate(repo, rel, interp, gate_timeout_s(), "--skip-release-gates", extra_env=gate_extra)
+        tiers[_gate_tier(repo, rel)].append((repo, rel, interp))
+
+    def run_tier(items: list[tuple[str, str, str]], max_workers: int) -> None:
+        if not items:
+            return
+        if max_workers <= 1 or len(items) == 1:
+            for repo, rel, interp in items:
+                _run_gate(repo, rel, interp, timeout_s, "--skip-release-gates", extra_env=gate_extra)
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+            fut_to_idx = {
+                pool.submit(_exec_gate, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra): idx
+                for idx, (repo, rel, interp) in enumerate(items)
+            }
+            results: list[dict | None] = [None] * len(items)
+            for fut in concurrent.futures.as_completed(fut_to_idx):
+                idx = fut_to_idx[fut]
+                res = fut.result()
+                if not res.get("ok"):
+                    for pending in fut_to_idx:
+                        pending.cancel()
+                    _emit_gate_result(res)
+                results[idx] = res
+            for res in results:
+                if res is not None:
+                    _emit_gate_result(res)
+
+    run_tier(tiers["unit"], jobs)
+    run_tier(tiers["light_browser"], min(2, jobs))
+    run_tier(tiers["slot"], 1)
 
 
 def run_speed_gate(*, skip_reason: str = "") -> None:

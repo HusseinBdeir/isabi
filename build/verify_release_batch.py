@@ -1103,9 +1103,28 @@ def main() -> int:  # noqa: PLR0915
         for sess, ent in ((IA, eS_1), (IB, eS_2)):
             quiet(RB.leave, sess, ent["id"])
 
-        # 17d. Conflicting translation for the same key fails closed (second branch is LEFT_OUT)
-        i18n_branch(iappA, "wt/conf1", {"Clash Key": "خيار ١"}, {"Clash Key": "Choix 1"})
-        i18n_branch(iappB, "wt/conf2", {"Clash Key": "خيار ٢"}, {"Clash Key": "Choix 1"})
+        # 17d-1. Newly added i18n key added concurrently with different values uses deterministic HEAD tie-breaker
+        i18n_branch(iappA, "wt/conf_new1", {"Clash Key": "خيار ١"}, {"Clash Key": "Choix 1"}, files={"js/other.js": "new1\n"})
+        i18n_branch(iappB, "wt/conf_new2", {"Clash Key": "خيار ٢"}, {"Clash Key": "Choix 1"}, files={"js/other.js": "other\n"})
+        tick()
+        eCN1 = quiet(RB.join, IA, holder="sess CN1", summary="Conf new 1", app_branch="wt/conf_new1")
+        tick()
+        eCN2 = quiet(RB.join, IB, holder="sess CN2", summary="Conf new 2", app_branch="wt/conf_new2")
+        tick()
+        bConfNew = quiet(RB.take, IA, holder="sess CN1")
+        check(
+            [e["id"] for e in bConfNew["entries"]] == [eCN1["id"], eCN2["id"]]
+            and not bConfNew["left_out"]
+            and _json.loads(text(iappA / "build" / "i18n_dict.json"))["ar"].get("Clash Key") == "خيار ١",
+            "newly added key in both branches deterministically keeps HEAD translation",
+        )
+        quiet(RB.abort, IA)
+        for sess, ent in ((IA, eCN1), (IB, eCN2)):
+            quiet(RB.leave, sess, ent["id"])
+
+        # 17d-2. Conflicting edits to an existing merge-base key still fail closed (second branch is LEFT_OUT)
+        i18n_branch(iappA, "wt/conf1", {"Base Key": "أساس ١"}, {"Base Key": "Base 1"}, files={"js/other.js": "edit1\n"})
+        i18n_branch(iappB, "wt/conf2", {"Base Key": "أساس ٢"}, {"Base Key": "Base 1"}, files={"js/other.js": "other\n"})
         tick()
         eC1 = quiet(RB.join, IA, holder="sess C1", summary="Conf 1", app_branch="wt/conf1")
         tick()
@@ -1116,11 +1135,54 @@ def main() -> int:  # noqa: PLR0915
             [e["id"] for e in bConf["entries"]] == [eC1["id"]]
             and [x["id"] for x in bConf["left_out"]] == [eC2["id"]]
             and "conflicting translation key(s)" in bConf["left_out"][0]["why"]
-            and _json.loads(text(iappA / "build" / "i18n_dict.json"))["ar"].get("Clash Key") == "خيار ١",
-            "conflicting translation value for same key leaves second branch out, naming conflict",
+            and _json.loads(text(iappA / "build" / "i18n_dict.json"))["ar"].get("Base Key") == "أساس ١",
+            "conflicting edits to existing merge-base key leave second branch out, naming conflict",
         )
         quiet(RB.abort, IA)
         for sess, ent in ((IA, eC1), (IB, eC2)):
+            quiet(RB.leave, sess, ent["id"])
+
+        # 17d-3. Edit-vs-delete of existing merge-base key AND empty/whitespace new key translation both fail closed
+        git(iappB, "fetch", "-q", "origin")
+        git(iappB, "checkout", "-q", "-B", "wt/del_base", "origin/main")
+        d_del = _json.loads(text(iappB / "build" / "i18n_dict.json"))
+        d_del["ar"].pop("Base Key", None)
+        d_del["fr"].pop("Base Key", None)
+        put(iappB / "build" / "i18n_dict.json", _json.dumps(d_del, ensure_ascii=False, indent=2) + "\n")
+        subprocess.run([sys.executable, str(iappB / "build" / "build_i18n.py")], cwd=str(iappB), check=True, stdin=subprocess.DEVNULL)
+        git(iappB, "add", "-A")
+        git(iappB, "commit", "-q", "-m", "wt/del_base")
+        git(iappB, "push", "-q", "-f", "origin", "wt/del_base")
+        tick()
+        eEd = quiet(RB.join, IA, holder="sess Ed", summary="Edit base", app_branch="wt/conf1")
+        tick()
+        eDl = quiet(RB.join, IB, holder="sess Dl", summary="Del base", app_branch="wt/del_base")
+        tick()
+        bEdDl = quiet(RB.take, IA, holder="sess Ed")
+        check(
+            [e["id"] for e in bEdDl["entries"]] == [eEd["id"]]
+            and [x["id"] for x in bEdDl["left_out"]] == [eDl["id"]],
+            "edit-vs-delete of existing merge-base key still fails closed and leaves delete branch out",
+        )
+        quiet(RB.abort, IA)
+        for sess, ent in ((IA, eEd), (IB, eDl)):
+            quiet(RB.leave, sess, ent["id"])
+
+        i18n_branch(iappA, "wt/ws_new1", {"Empty New": "   "}, {"Empty New": "Vide 1"}, files={"js/other.js": "w1\n"})
+        i18n_branch(iappB, "wt/ws_new2", {"Empty New": "غير فارغ"}, {"Empty New": "Vide 2"}, files={"js/other.js": "w2\n"})
+        tick()
+        eW1 = quiet(RB.join, IA, holder="sess W1", summary="WS new 1", app_branch="wt/ws_new1")
+        tick()
+        eW2 = quiet(RB.join, IB, holder="sess W2", summary="WS new 2", app_branch="wt/ws_new2")
+        tick()
+        bWs = quiet(RB.take, IA, holder="sess W1")
+        check(
+            [e["id"] for e in bWs["entries"]] == [eW1["id"]]
+            and [x["id"] for x in bWs["left_out"]] == [eW2["id"]],
+            "whitespace new key value does not trigger tie-breaker and still fails closed",
+        )
+        quiet(RB.abort, IA)
+        for sess, ent in ((IA, eW1), (IB, eW2)):
             quiet(RB.leave, sess, ent["id"])
 
         # 17e. Uncompiled hand-edit in js/i18n.js fails closed even when first in line
@@ -1616,6 +1678,115 @@ def main() -> int:  # noqa: PLR0915
         finally:
             for k in RB.SESSION_ENV:
                 os.environ.pop(k, None)
+
+        # 18. Progressive slot refill: when a picked entry conflicts, take() pulls waiting replacements up to cap
+        # and stamps leftOutLockId so the blocking batch can be tracked.
+        D_s = session(tmp, "R4")
+        appD_s = D_s.parent / "isabi-app"
+        feature(appA, "wt/refill1", {"js/refill_shared.js": "one\n"})
+        feature(appB, "wt/refill2", {"js/refill_shared.js": "two\n"})
+        feature(appC, "wt/refill3", {"js/refill3.js": "three\n"})
+        feature(appD_s, "wt/refill4", {"js/refill4.js": "four\n"})
+        tick()
+        eR1 = quiet(RB.join, A, holder="session R1", summary="refill 1", app_branch="wt/refill1")
+        tick()
+        eR2 = quiet(RB.join, B, holder="session R2", summary="refill 2", app_branch="wt/refill2")
+        tick()
+        eR3 = quiet(RB.join, C, holder="session R3", summary="refill 3", app_branch="wt/refill3")
+        tick()
+        eR4 = quiet(RB.join, D_s, holder="session R4", summary="refill 4", app_branch="wt/refill4")
+        tick()
+        bRef = quiet(RB.take, A, holder="session R1", max_changes=3)
+        r2_stored = entry(A, eR2["id"])
+        check(
+            [e["id"] for e in bRef["entries"]] == [eR1["id"], eR3["id"], eR4["id"]]
+            and [x["id"] for x in bRef["left_out"]] == [eR2["id"]]
+            and r2_stored.get("leftOutLockId") == bRef["lockId"]
+            and line_ids(A, "waiting") == [eR1["id"], eR3["id"], eR4["id"]],
+            "take(cap=3) progressively refills vacated conflict slot with #4 and stamps leftOutLockId",
+        )
+        quiet(RB.abort, A)
+        for sess, ent in ((A, eR1), (B, eR2), (C, eR3), (D_s, eR4)):
+            quiet(RB.leave, sess, ent["id"], force=True)
+
+        # 19. build/sync_app.py AST union-merge for RELEASE_GATES / SEED_RELEASE_GATES + fail closed on non-gate edits
+        git(seed, "fetch", "-q", "origin")
+        git(seed, "checkout", "-q", "-B", "main", "origin/main")
+        base_sync = (
+            "RELEASE_GATES = [\n"
+            "    ('isabi-app', 'build/verify_base.py', 'python'),\n"
+            "]\n"
+            "SEED_RELEASE_GATES = (\n"
+            "    ('isabi-app', 'build/verify_base.py', 'python'),\n"
+            ")\n"
+        )
+        put(seed / "build" / "sync_app.py", base_sync)
+        git(seed, "add", "-A")
+        git(seed, "commit", "-q", "-m", "seed sync_app")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        for repo_s, sbr, gpath, cmt in (
+            (A, "wt/sa1", "build/verify_sa1.py", "gate one comment"),
+            (B, "wt/sa2", "build/verify_sa2.py", "gate two comment"),
+        ):
+            git(repo_s, "fetch", "-q", "origin")
+            git(repo_s, "checkout", "-q", "-B", sbr, "origin/main")
+            put(
+                repo_s / "build" / "sync_app.py",
+                (
+                    "RELEASE_GATES = [\n"
+                    "    ('isabi-app', 'build/verify_base.py', 'python'),\n"
+                    f"    ('isabi-app', '{gpath}', 'python'),  # {cmt}\n"
+                    "]\n"
+                    "SEED_RELEASE_GATES = (\n"
+                    "    ('isabi-app', 'build/verify_base.py', 'python'),\n"
+                    f"    ('isabi-app', '{gpath}', 'python'),  # {cmt}\n"
+                    ")\n"
+                ),
+            )
+            git(repo_s, "add", "-A")
+            git(repo_s, "commit", "-q", "-m", sbr)
+            git(repo_s, "push", "-q", "-f", "origin", sbr)
+        tick()
+        eSA1 = quiet(RB.join, A, holder="session SA1", summary="sync gate 1", site_branch="wt/sa1")
+        tick()
+        eSA2 = quiet(RB.join, B, holder="session SA2", summary="sync gate 2", site_branch="wt/sa2")
+        tick()
+        bSA = quiet(RB.take, A, holder="session SA1")
+        merged_sa = text(A / "build" / "sync_app.py")
+        check(
+            [e["id"] for e in bSA["entries"]] == [eSA1["id"], eSA2["id"]]
+            and not bSA["left_out"]
+            and merged_sa.count("build/verify_sa1.py") == 2
+            and merged_sa.count("build/verify_sa2.py") == 2
+            and merged_sa.count("# gate one comment") == 2
+            and merged_sa.count("# gate two comment") == 2,
+            "build/sync_app.py AST union-merge merges concurrent RELEASE_GATES and SEED_RELEASE_GATES preserving comments",
+        )
+        quiet(RB.abort, A)
+        quiet(RB.leave, A, eSA1["id"])
+        quiet(RB.leave, B, eSA2["id"])
+
+        for repo_s, sbr, tout in ((A, "wt/sa_bad1", "111"), (B, "wt/sa_bad2", "222")):
+            git(repo_s, "fetch", "-q", "origin")
+            git(repo_s, "checkout", "-q", "-B", sbr, "origin/main")
+            put(repo_s / "build" / "sync_app.py", base_sync + f"SYNC_TIMEOUT_S = {tout}\n")
+            git(repo_s, "add", "-A")
+            git(repo_s, "commit", "-q", "-m", sbr)
+            git(repo_s, "push", "-q", "-f", "origin", sbr)
+        tick()
+        eSB1 = quiet(RB.join, A, holder="session SB1", summary="sync bad 1", site_branch="wt/sa_bad1")
+        tick()
+        eSB2 = quiet(RB.join, B, holder="session SB2", summary="sync bad 2", site_branch="wt/sa_bad2")
+        tick()
+        bSB = quiet(RB.take, A, holder="session SB1")
+        check(
+            [e["id"] for e in bSB["entries"]] == [eSB1["id"]]
+            and [x["id"] for x in bSB["left_out"]] == [eSB2["id"]],
+            "build/sync_app.py non-gate edit conflict still fails closed and leaves second branch out",
+        )
+        quiet(RB.abort, A)
+        quiet(RB.leave, A, eSB1["id"])
+        quiet(RB.leave, B, eSB2["id"])
 
         # Stopped session (>3h without keepalive) stays skipped in drive unless --stopped-sessions is explicitly given
         feature(appB, "wt/st_owner", {"js/st_owner.js": "st_owner\n"})

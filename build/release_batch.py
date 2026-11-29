@@ -78,9 +78,9 @@ its checks on a push to main and deploys nothing, so a GitHub outage or a red ru
 
 Commands
   python build/release_batch.py status [--json]
+  python build/release_batch.py join  (zero-token session entry: join, spawn heartbeat keepalive, and exit; host driver ships)
   python build/release_batch.py ship --holder "<session>" --summary "<what ships>" [--app-branch wt/x]
                                      [--site-branch wt/y] [--gate "isabi-app: node build/verify_x.mjs"]... [--wait 540]
-  python build/release_batch.py join  (same arguments as ship; only joins)
   python build/release_batch.py wait --id <entry> [--wait 540]
   python build/release_batch.py take --holder "<session>" [--version 19.6.N]
   python build/release_batch.py drop <entry> --reason "<which gate failed>" [--reset]
@@ -88,7 +88,7 @@ Commands
   python build/release_batch.py abort
   python build/release_batch.py leave --id <entry> [--force]
   python build/release_batch.py lead --holder "<session>" [--max N] [--from gates|main|sync|deploy|push]
-  python build/release_batch.py drive --holder "<session>" [--batches N] [--wait 1800] [--idle 0] [--stopped-sessions]
+  python build/release_batch.py drive --holder "<session>" [--batches N] [--wait 1800] [--idle 0] [--stopped-sessions] [--auto-drop]
 ship and wait end with one line, `RESULT: <STATE>: ...`: LEADER (you hold the lock: run the release steps), SHIPPED
 (live), LEFT_OUT (why), WAITING (run the same command again), TURN (run take now), HALF_FORMED (run abort), GONE.
 Test: python build/verify_release_batch.py
@@ -143,6 +143,9 @@ I18N_SECTIONS = ("ar", "fr", "noun_plurals", "search_terms")
 _MISSING = object()
 SITE_GENERATED_DIR = "app"
 SITE_GENERATED_FILE = "functions/_lib/deployed_shell.js"
+SYNC_APP_FILE = "build/sync_app.py"
+SYNC_GATE_TARGETS = ("RELEASE_GATES", "SEED_RELEASE_GATES")
+MAX_AUTO_DROPS_PER_BATCH = 6
 STATES = ("waiting", "left_out", "shipped")
 STALE_AFTER_MIN = 180   # a waiting entry whose session gave no sign of life for this long is skipped, not shipped
 HEARTBEAT_S = 600       # a session waiting in line refreshes its entry this often
@@ -1460,9 +1463,11 @@ def _parse_i18n_dict(raw: bytes | None, label: str) -> tuple[dict | None, str]:
     return data, ""
 
 
-def _merge_i18n_dicts(base_d: dict, head_d: dict, branch_d: dict) -> tuple[dict | None, str, int]:
+def _merge_i18n_dicts(base_d: dict, head_d: dict, branch_d: dict,
+                      *, kept_head_out: list[str] | None = None) -> tuple[dict | None, str, int]:
     """Deterministic 3-way union merge of build/i18n_dict.json across all 4 sections.
-    Fails closed when both sides mutate the same key differently or AR/FR parity breaks."""
+    Keeps batch HEAD's translation when both branches newly add the same key (absent from merge-base);
+    fails closed when both sides mutate or delete an existing merge-base key differently or AR/FR parity breaks."""
     merged: dict[str, dict] = {}
     conflicts: list[str] = []
     branch_changes = 0
@@ -1480,6 +1485,14 @@ def _merge_i18n_dicts(base_d: dict, head_d: dict, branch_d: dict) -> tuple[dict 
                 branch_changes += 1
             elif b_val == h_val:
                 val = h_val
+            elif o_val is _MISSING and h_val is not _MISSING and b_val is not _MISSING and (
+                (isinstance(h_val, str) and bool(h_val.strip()) and isinstance(b_val, str) and bool(b_val.strip()))
+                or (sec in ("noun_plurals", "search_terms") and isinstance(h_val, (list, dict)) and bool(h_val)
+                    and isinstance(b_val, (list, dict)) and bool(b_val))
+            ):
+                val = h_val
+                if kept_head_out is not None:
+                    kept_head_out.append(f"{sec}[{k!r}]")
             else:
                 conflicts.append(f"{sec}[{k!r}]")
                 continue
@@ -1577,10 +1590,14 @@ def _prepare_app_i18n_merge(app: Path, sha: str) -> tuple[str, dict | None, str]
     br_d, err = _parse_i18n_dict(_blob(app, f"{sha}:{I18N_DICT_FILE}"), "branch")
     if br_d is None:
         return "conflict", None, err
-    merged, err, branch_changes = _merge_i18n_dicts(base_d, head_d, br_d)
+    kept_head: list[str] = []
+    merged, err, branch_changes = _merge_i18n_dicts(base_d, head_d, br_d, kept_head_out=kept_head)
     if merged is None:
         return "conflict", None, err
     note = f"auto-merged {I18N_DICT_FILE} ({branch_changes} branch key change(s)) and regenerated {I18N_OUT_FILE}"
+    if kept_head:
+        detail = ", ".join(kept_head[:6]) + (", ..." if len(kept_head) > 6 else "")
+        note += f" (kept batch HEAD translation for duplicate new key(s): {detail})"
     return "merge", merged, note
 
 
@@ -1625,9 +1642,179 @@ def _normalised_app_commit(app: Path, sha: str, ver: str, *, carry_head_paths: t
     return _out(["commit-tree", tree, "-p", sha, "-m", f"batch: shell version stamps as on main (v{ver})"], app, env_extra=_IDENT)
 
 
-def _normalised_site_commit(cwd: Path, sha: str) -> tuple[str, bool]:
-    """A commit on top of `sha` whose generated files (app/, deployed_shell.js) equal the batch's: sync_app.py
-    rewrites them for the batch anyway. Returns (commit, did the branch carry its own app/ changes?)."""
+def _sync_gate_ast_info(src_bytes: bytes) -> tuple[dict[str, tuple[int, int, list[tuple[str, str, str]], list[tuple[int, int, tuple[str, str, str], str]]]], bool]:
+    """Parse top-level RELEASE_GATES / SEED_RELEASE_GATES assignments from build/sync_app.py bytes.
+    Returns ({name: (val_start_byte, val_end_byte, tuples, elt_spans)}, ok)."""
+    try:
+        src_text = src_bytes.decode("utf-8")
+        tree = ast.parse(src_text)
+    except (UnicodeDecodeError, SyntaxError):
+        return {}, False
+    lines = src_bytes.splitlines(keepends=True)
+    line_starts = [0]
+    for ln in lines:
+        line_starts.append(line_starts[-1] + len(ln))
+
+    def byte_pos(lineno: int, col_off: int) -> int:
+        return line_starts[lineno - 1] + col_off
+
+    info: dict[str, tuple[int, int, list[tuple[str, str, str]], list[tuple[int, int, tuple[str, str, str], str]]]] = {}
+    for node in tree.body:
+        val_node = None
+        names: list[str] = []
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+            val_node = node.value
+        if val_node is None:
+            continue
+        matched = [n for n in names if n in SYNC_GATE_TARGETS]
+        if not matched:
+            continue
+        if len(matched) != 1 or len(names) != 1 or not isinstance(val_node, (ast.List, ast.Tuple)):
+            return {}, False
+        name = matched[0]
+        if name in info or val_node.lineno is None or val_node.end_lineno is None or val_node.end_col_offset is None:
+            return {}, False
+        tuples: list[tuple[str, str, str]] = []
+        elt_spans: list[tuple[int, int, tuple[str, str, str], str]] = []
+        for elt in val_node.elts:
+            if not isinstance(elt, ast.Tuple) or len(elt.elts) != 3:
+                return {}, False
+            vals: list[str] = []
+            for c in elt.elts:
+                if not isinstance(c, ast.Constant) or not isinstance(c.value, str):
+                    return {}, False
+                vals.append(c.value)
+            t3 = (vals[0], vals[1], vals[2])
+            if elt.lineno is None or elt.end_lineno is None or elt.end_col_offset is None:
+                return {}, False
+            comment = ""
+            if elt.lineno == elt.end_lineno:
+                ln_bytes = lines[elt.end_lineno - 1].rstrip(b"\r\n")
+                tail = ln_bytes[elt.end_col_offset:].decode("utf-8", errors="replace").lstrip(" \t,")
+                if tail.startswith("#"):
+                    comment = tail
+            tuples.append(t3)
+            elt_spans.append((byte_pos(elt.lineno, elt.col_offset), byte_pos(elt.end_lineno, elt.end_col_offset), t3, comment))
+        info[name] = (
+            byte_pos(val_node.lineno, val_node.col_offset),
+            byte_pos(val_node.end_lineno, val_node.end_col_offset),
+            tuples,
+            elt_spans,
+        )
+    return info, bool(info)
+
+
+def _mask_sync_gate_spans(src_bytes: bytes, info: dict) -> bytes:
+    """Replace each gate-list literal span with a fixed marker so edits outside the gate lists are detected."""
+    spans = sorted(((v[0], v[1], name) for name, v in info.items()), reverse=True)
+    out = src_bytes
+    for st, en, name in spans:
+        out = out[:st] + f"__GATE_SPAN_{name}__".encode("ascii") + out[en:]
+    return out
+
+
+def _prepare_site_sync_gates_merge(cwd: Path, sha: str) -> tuple[str, bytes | None, str]:
+    """Deterministically union-merge RELEASE_GATES / SEED_RELEASE_GATES tuple changes in build/sync_app.py when
+    both batch HEAD and `sha` edited build/sync_app.py and `sha` touched ONLY those tuple lists."""
+    mbase = _out(["merge-base", "HEAD", sha], cwd, check=False)
+    if not mbase:
+        return "none", None, ""
+    watched = (SYNC_APP_FILE,)
+    base_oids = _tree_oids(cwd, mbase, watched)
+    head_oids = _tree_oids(cwd, "HEAD", watched)
+    sha_oids = _tree_oids(cwd, sha, watched)
+    if head_oids.get(SYNC_APP_FILE) == base_oids.get(SYNC_APP_FILE) or sha_oids.get(SYNC_APP_FILE) == base_oids.get(SYNC_APP_FILE):
+        return "none", None, ""
+    base_raw = (_blob(cwd, f"{mbase}:{SYNC_APP_FILE}") or b"").replace(b"\r\n", b"\n")
+    head_raw = (_blob(cwd, f"HEAD:{SYNC_APP_FILE}") or b"").replace(b"\r\n", b"\n")
+    sha_raw = (_blob(cwd, f"{sha}:{SYNC_APP_FILE}") or b"").replace(b"\r\n", b"\n")
+    if not (base_raw and head_raw and sha_raw):
+        return "none", None, ""
+    base_info, ok_b = _sync_gate_ast_info(base_raw)
+    head_info, ok_h = _sync_gate_ast_info(head_raw)
+    sha_info, ok_s = _sync_gate_ast_info(sha_raw)
+    if not (ok_b and ok_h and ok_s) or set(base_info.keys()) != set(sha_info.keys()):
+        return "none", None, ""
+    if _mask_sync_gate_spans(base_raw, base_info) != _mask_sync_gate_spans(sha_raw, sha_info):
+        return "none", None, ""
+    if not set(base_info.keys()) <= set(head_info.keys()):
+        return "none", None, ""
+
+    merged_bytes = head_raw
+    added_total = 0
+    removed_total = 0
+    expected_final: dict[str, list[tuple[str, str, str]]] = {}
+    # Apply splices from bottom of file upward so byte offsets for earlier targets stay valid.
+    for name in sorted(base_info.keys(), key=lambda n: head_info[n][0], reverse=True):
+        base_tuples = base_info[name][2]
+        head_start, head_end, head_tuples, head_elts = head_info[name]
+        sha_tuples = sha_info[name][2]
+        sha_comments = {t3: cmt for _s, _e, t3, cmt in sha_info[name][3] if cmt}
+        base_set, sha_set, head_set = set(base_tuples), set(sha_tuples), set(head_tuples)
+        removed_set = base_set - sha_set
+        added_list = [t for t in sha_tuples if t not in base_set and t not in head_set]
+        expected_final[name] = [t for t in head_tuples if t not in removed_set] + added_list
+        if not removed_set and not added_list:
+            continue
+        span_bytes = merged_bytes[head_start:head_end]
+        lines = span_bytes.splitlines(keepends=True)
+        if not lines or len(lines) < 2:
+            return "none", None, ""
+        # Remove single-line tuples deleted by `sha`.
+        if removed_set:
+            rem_lines: set[int] = set()
+            for es, ee, t3, _cmt in head_elts:
+                if t3 not in removed_set:
+                    continue
+                rel_s, rel_e = es - head_start, ee - head_start
+                if b"\n" in span_bytes[rel_s:rel_e]:
+                    return "none", None, ""
+                idx = span_bytes[:rel_s].count(b"\n")
+                if idx <= 0 or idx >= len(lines) - 1:
+                    return "none", None, ""
+                rem_lines.add(idx)
+            lines = [ln for idx, ln in enumerate(lines) if idx not in rem_lines]
+            removed_total += len(rem_lines)
+        # Append newly added tuples right before the closing bracket line.
+        if added_list:
+            closing_ln = lines[-1]
+            # Ensure the preceding element line ends with a comma before appending.
+            if len(lines) >= 2:
+                for p_idx in range(len(lines) - 2, 0, -1):
+                    stripped = lines[p_idx].rstrip(b"\r\n")
+                    code_part = stripped.split(b"#", 1)[0].rstrip()
+                    if not code_part:
+                        continue
+                    if not code_part.endswith(b","):
+                        lines[p_idx] = code_part + b"," + stripped[len(code_part):] + b"\n"
+                    break
+            insert_lines: list[bytes] = []
+            for repo_k, rel_k, interp_k in added_list:
+                cmt = sha_comments.get((repo_k, rel_k, interp_k), "")
+                suffix = f"  {cmt}" if cmt else ""
+                insert_lines.append(
+                    f"    ({json.dumps(repo_k)}, {json.dumps(rel_k)}, {json.dumps(interp_k)}),{suffix}\n".encode("utf-8")
+                )
+            lines = [*lines[:-1], *insert_lines, closing_ln]
+            added_total += len(added_list)
+        merged_bytes = merged_bytes[:head_start] + b"".join(lines) + merged_bytes[head_end:]
+
+    chk_info, ok_chk = _sync_gate_ast_info(merged_bytes)
+    if not ok_chk:
+        return "none", None, ""
+    for name, want_list in expected_final.items():
+        if name not in chk_info or chk_info[name][2] != want_list:
+            return "none", None, ""
+    return "merge", merged_bytes, f"auto-merged {SYNC_APP_FILE} gate list (+{added_total} added, -{removed_total} removed)"
+
+
+def _normalised_site_commit(cwd: Path, sha: str, *, carry_head_paths: tuple[str, ...] = ()) -> tuple[str, bool]:
+    """A commit on top of `sha` whose generated files (app/, deployed_shell.js) and optionally auto-merged paths
+    equal the batch's: sync_app.py rewrites them for the batch anyway. Returns (commit, did the branch carry its own app/ changes?)."""
     idx, env = _temp_index_env(cwd)
     try:
         _run(["read-tree", sha], cwd, env_extra=env)
@@ -1639,6 +1826,15 @@ def _normalised_site_commit(cwd: Path, sha: str) -> tuple[str, bool]:
         if ls:
             mode, _typ, blob = ls.split()[:3]
             _run(["update-index", "--add", "--cacheinfo", f"{mode},{blob},{SITE_GENERATED_FILE}"], cwd, env_extra=env)
+        if carry_head_paths:
+            head_oids = _tree_oids(cwd, "HEAD", carry_head_paths)
+            sha_oids = _tree_oids(cwd, sha, carry_head_paths)
+            removals = [f for f in carry_head_paths if f not in head_oids and f in sha_oids]
+            if removals:
+                _run(["rm", "-f", "-q", "--cached", "--ignore-unmatch", "--", *removals], cwd, env_extra=env)
+            for f in carry_head_paths:
+                if f in head_oids and head_oids[f] != sha_oids.get(f):
+                    _run(["update-index", "--add", "--cacheinfo", f"{head_oids[f][0]},{head_oids[f][1]},{f}"], cwd, env_extra=env)
         tree = _out(["write-tree"], cwd, env_extra=env)
     finally:
         try:
@@ -1767,6 +1963,7 @@ def _merge_entry(cwd: Path, app: Path, entry: dict, base_ver: str, notes: list[s
         if RL._in(repo, sha, "HEAD"):
             continue
         i18n_mode, merged_i18n, i18n_msg = "none", None, ""
+        sync_mode, merged_sync, sync_msg = "none", None, ""
         if kind == "app":
             i18n_mode, merged_i18n, i18n_msg = _prepare_app_i18n_merge(app, sha)
             if i18n_mode == "conflict":
@@ -1775,17 +1972,25 @@ def _merge_entry(cwd: Path, app: Path, entry: dict, base_ver: str, notes: list[s
             commit = _normalised_app_commit(app, sha, base_ver,
                                             carry_head_paths=(I18N_DICT_FILE, I18N_OUT_FILE) if i18n_mode == "merge" else ())
         else:
-            commit, own_app = _normalised_site_commit(cwd, sha)
+            sync_mode, merged_sync, sync_msg = _prepare_site_sync_gates_merge(cwd, sha)
+            commit, own_app = _normalised_site_commit(
+                cwd, sha, carry_head_paths=(SYNC_APP_FILE,) if sync_mode == "merge" else ()
+            )
             if own_app:
                 notes.append(f"{entry['id']}: isabi {branch} also changed app/; ignored (app/ is rebuilt from isabi-app by sync_app.py)")
         msg = f"batch: {str(entry.get('summary', ''))[:140]} ({entry.get('holder', '?')}; {branch} {sha[:7]})"
-        r = _run(["merge", "--no-ff", "--no-edit", "-q", "-m", msg, commit], repo, check=False, env_extra=_ident_env(repo))
+        r = _run(["merge", "-X", "histogram", "--no-ff", "--no-edit", "-q", "-m", msg, commit], repo, check=False, env_extra=_ident_env(repo))
         if r.returncode != 0:
             files = [f for f in _out(["diff", "--name-only", "--diff-filter=U"], repo, check=False).splitlines() if f.strip()]
             detail = (", ".join(files[:6]) + (", ..." if len(files) > 6 else "")) if files else \
                 (r.stderr or r.stdout).decode("utf-8", errors="replace").strip()[:200]
             undo()
             return False, f"does not merge cleanly with main plus the changes ahead of it in the batch ({label}: {detail})", [], False
+        if kind == "site" and sync_mode == "merge" and merged_sync is not None:
+            (cwd / SYNC_APP_FILE).write_bytes(merged_sync)
+            _run(["-c", "core.autocrlf=false", "add", "--", SYNC_APP_FILE], cwd)
+            _run(["commit", "--amend", "--no-edit", "-q"], cwd, env_extra=_ident_env(cwd))
+            notes.append(f"{entry['id']}: {sync_msg}")
         if kind == "app":
             comp_env = dict(os.environ)
             comp_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1854,10 +2059,12 @@ def _batch_branch(lock: dict) -> str:
 
 
 def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], ver: str, *,
-              exclude: dict[str, tuple[dict, str]] | None = None) -> dict:
-    """Check out the batch branch at origin/main in both worktrees and merge the candidates in line order.
-    `exclude` = {entry id: (entry, why)} already left out by the caller (drop): never merged, and anything built on
-    top of them is left out with them."""
+              exclude: dict[str, tuple[dict, str]] | None = None,
+              cap: int = 0, own_ids: set[str] | None = None) -> dict:
+    """Check out the batch branch at origin/main in both worktrees and merge candidates in line order.
+    When `cap > 0`, `cands` is the full eligible waiting pool and vacated slots from left-out or already-shipped
+    candidates are progressively refilled up to `cap` (keeping any leader entry from `own_ids`, plus unreleased-commit
+    riders above `cap`). `exclude` = {entry id: (entry, why)} already left out by the caller (drop)."""
     branch = _batch_branch(lock)
     # app/ in isabi is sync_app.py output. Files it copied for an earlier or dropped batch are untracked, survive a
     # checkout or reset, and the deploy stages app/ from disk: clear them (ignored seed files are kept).
@@ -1868,17 +2075,30 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
     base_ver = shell_ver_of(_blob(app, "HEAD:sw.js"))
     if not base_ver:
         raise BatchError(f"cannot read the shell version of isabi-app origin/main ({app}/sw.js)")
+    pool = list(cands)
+    pos_map = {e["id"]: idx for idx, e in enumerate(pool)}
+    own_set = set(own_ids or ())
     left: list[dict] = []
     notes: list[str] = []
     stamp = {"lockId": lock["lockId"], "holder": holder, "version": ver, "at": RL._iso(RL._now())}
-    live: list[dict] = []  # the entries stamped as in this batch, in line order
-    for e in cands:
-        cur = _set_fields(cwd, e["id"], {"batch": stamp}, only_if=lambda x: x.get("state") == "waiting")
+    stamped: dict[str, dict] = {}
+    withdrawn: set[str] = set()
+
+    def ensure_stamped(e: dict) -> dict | None:
+        eid = e["id"]
+        if eid in stamped:
+            return stamped[eid]
+        if eid in withdrawn:
+            return None
+        cur = _set_fields(cwd, eid, {"batch": stamp}, only_if=lambda x: x.get("state") == "waiting")
         if cur is None:
-            left.append({"id": e["id"], "holder": e.get("holder"), "summary": e.get("summary"),
+            withdrawn.add(eid)
+            left.append({"id": eid, "holder": e.get("holder"), "summary": e.get("summary"),
                          "why": "it changed or was withdrawn while the batch was forming (still in line if it exists)"})
-            continue
-        live.append(cur)
+            return None
+        stamped[eid] = cur
+        return cur
+
     # Left out: id -> (entry, why). `exclude` = left out by the caller already (drop), not merged and not marked here.
     out: dict[str, tuple[dict, str]] = dict(exclude or {})
     given = set(out)
@@ -1908,7 +2128,7 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
                 return who
         return None
 
-    in_this_batch = {c["id"] for c in cands}
+    in_this_batch = {c["id"] for c in pool}
     for x in read_line(cwd):
         if x.get("state") == "left_out":
             block(x, str(x.get("note") or "left out of an earlier batch"))
@@ -1920,6 +2140,14 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
     for x, why in out.values():
         block(x, why)
     fetched_branches: set[tuple[str, str]] = set()
+    if len(pool) > 1:
+        for kind, repo in repos.items():
+            brs = [(e.get(kind) or {}).get("branch", "") for e in pool if (e.get(kind) or {}).get("sha")]
+            _fetch_branches(repo, brs)
+            for b in brs:
+                if b:
+                    fetched_branches.add((str(repo), b))
+    final_riders: set[str] = set()
     while True:
         # One pass builds the batch from origin/main without everything left out so far. A change left out may have
         # commits in the batch through a change built on top of it (on either of its halves, in this batch or a
@@ -1928,11 +2156,16 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
         for repo in (cwd, app):
             _run(["checkout", "-q", "--no-track", "-B", branch, f"{RL.REMOTE}/main"], repo)
         merged: list[dict] = []
+        merged_ids: set[str] = set()
         pass_notes: list[str] = []
+        pass_riders: set[str] = set()
         bump = False
-        for cur in live:
-            if cur["id"] in out or cur["id"] in shipped:
-                continue
+
+        def try_candidate(cand: dict) -> str:
+            nonlocal bump
+            cur = ensure_stamped(cand)
+            if cur is None:
+                return "withdrawn"
             ok, why, brought, all_on_main = _merge_entry(
                 cwd, app, cur, base_ver, pass_notes, fetched_branches=fetched_branches,
                 target_ver=ver if (bump or (cur.get("app") or {}).get("sha")) else base_ver,
@@ -1943,22 +2176,70 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
                 live_ok, bar = _live_evidence(cwd, cur, (lock.get("tookOverFrom") or {}).get("deployed") or [])
                 if live_ok:
                     _set_fields(cwd, cur["id"], {"state": "shipped", "shippedVersion": bar, "shippedAt": RL._iso(RL._now()),
-                                                 "shippedBy": "an earlier release", "batch": None})
+                                                 "shippedBy": "an earlier release", "batch": None, "leftOutLockId": None})
                     notes.append(f"{cur['id']} ({cur.get('summary')}) is already on main and live: marked shipped, not released again")
                     shipped.add(cur["id"])
-                    continue
+                    stamped.pop(cur["id"], None)
+                    return "shipped"
                 pass_notes.append(f"{cur['id']} ({cur.get('summary')}) is on main but there is no sign it went live: it "
                                   "stays in this batch, which takes it live")
                 merged.append(cur)
+                merged_ids.add(cur["id"])
                 bump = bump or bool((cur.get("app") or {}).get("sha"))
-            elif ok:
+                return "merged"
+            if ok:
                 merged.append(cur)
+                merged_ids.add(cur["id"])
                 bump = bump or "app" in brought
-            else:
-                out[cur["id"]] = (cur, why)
-                block(cur, why)
-        grew = False
-        for m in live:
+                return "merged"
+            out[cur["id"]] = (cur, why)
+            block(cur, why)
+            return "out"
+
+        reserved_own_id = (
+            next((e["id"] for e in pool if e["id"] in own_set and e["id"] not in out and e["id"] not in shipped and e["id"] not in withdrawn), "")
+            if cap > 0 else ""
+        )
+        for cur in pool:
+            eid = cur["id"]
+            if eid in out or eid in shipped or eid in withdrawn:
+                continue
+            if cap > 0:
+                own_pending = (
+                    bool(reserved_own_id)
+                    and reserved_own_id not in merged_ids
+                    and reserved_own_id not in out
+                    and reserved_own_id not in shipped
+                    and reserved_own_id not in withdrawn
+                )
+                if own_pending and eid != reserved_own_id and len(merged) >= cap - 1:
+                    continue
+                if not own_pending and len(merged) >= cap:
+                    break
+            try_candidate(cur)
+        if cap > 0 and len(merged) < cap:
+            for cur in pool:
+                if len(merged) >= cap:
+                    break
+                eid = cur["id"]
+                if eid in merged_ids or eid in out or eid in shipped or eid in withdrawn:
+                    continue
+                try_candidate(cur)
+        rider_failed = False
+        if cap > 0 and merged:
+            eligible_rest = [e for e in pool if e["id"] not in merged_ids and e["id"] not in out and e["id"] not in shipped and e["id"] not in withdrawn]
+            if eligible_rest:
+                picked_with_riders = set(merged_ids)
+                rider_notes = _expand_unreleased_riders(cwd, app, pool, eligible_rest, picked_with_riders, cap)
+                for r_e in pool:
+                    if r_e["id"] in picked_with_riders and r_e["id"] not in merged_ids:
+                        pass_riders.add(r_e["id"])
+                        if try_candidate(r_e) == "out":
+                            rider_failed = True
+                if rider_notes and not rider_failed:
+                    pass_notes.extend(rider_notes)
+        grew = rider_failed
+        for m in merged:
             if m["id"] in out or m["id"] in shipped:
                 continue
             who = built_on(m)
@@ -1970,19 +2251,31 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
                 block(m, why)
                 grew = True
         if not grew:
+            final_riders = pass_riders
             break
+    merged.sort(key=lambda e: pos_map.get(e["id"], 0))
+    merged_id_set = {e["id"] for e in merged}
+    for eid in list(stamped):
+        if eid not in merged_id_set and eid not in out and eid not in shipped:
+            _set_fields(cwd, eid, {"batch": None}, only_if=lambda x: (x.get("batch") or {}).get("lockId") == lock["lockId"])
     for (kind, sha), who in blocked.items():  # the invariant, checked on what was actually built
         if in_batch_only(kind, sha, "HEAD"):
             raise BatchError(f"{who[0]} was left out but its commit {sha[:7]} is still in the batch; not building a batch "
                              "that ships it.")
     notes += pass_notes
+    if cap > 0:
+        refilled = [e["id"] for e in merged if pos_map.get(e["id"], 0) >= cap and e["id"] not in own_set and e["id"] not in final_riders]
+        n_left_here = len(out) - len(given)
+        if refilled and n_left_here > 0:
+            notes.append(f"refilled {len(refilled)} waiting change(s) into batch after {n_left_here} ahead change(s) were left out")
     for xid, (x, why) in out.items():
         if xid in given:
             continue
         if _set_fields(cwd, xid, {"state": "left_out", "note": why, "leftOutBy": holder,
-                                  "leftOutAt": RL._iso(RL._now()), "batch": None}) is None:
+                                  "leftOutLockId": lock["lockId"], "leftOutAt": RL._iso(RL._now()), "batch": None}) is None:
             notes.append(f"{xid}: could not write the left-out mark (it changed on the remote); tell {x.get('holder')}")
         left.append({"id": xid, "holder": x.get("holder"), "summary": x.get("summary"), "why": why})
+    later_pool = [e for e in pool if e["id"] not in merged_id_set and e["id"] not in out and e["id"] not in shipped and e["id"] not in withdrawn]
     shell = ""
     if bump:
         _bump(app, ver, len(merged))
@@ -1993,6 +2286,7 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
         "lockId": lock["lockId"], "holder": holder, "branch": branch, "version": ver, "shell": shell,
         "base": {"app": _out(["rev-parse", f"{RL.REMOTE}/main"], app), "site": _out(["rev-parse", f"{RL.REMOTE}/main"], cwd)},
         "entries": [_pub(e) for e in merged], "left_out": left, "notes": notes,
+        "later": [{"id": e["id"], "holder": e.get("holder"), "summary": e.get("summary")} for e in later_pool],
     }
 
 
@@ -2198,17 +2492,15 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
             RL._fetch_main(repo)
         fresh = _waiting(line)
         cap = batch_cap(max_changes, len(fresh))
-        cands, later, pick_notes = _pick_batch(cwd, app, fresh, cap)
+        own_ids = set(_local_json(cwd, JOINED_FILE))
         ver = batch_version(cwd, app, version)
-        batch = _assemble(cwd, app, lock, holder, cands, ver)
-        batch["notes"] += pick_notes
+        batch = _assemble(cwd, app, lock, holder, fresh, ver, cap=cap, own_ids=own_ids)
         if max_changes is None and not os.environ.get(MAX_BATCH_ENV, "").strip() and cap == MAX_BATCH_LONG != MAX_BATCH:
             batch["notes"].append(f"the line is long ({len(fresh)} changes waiting, more than {LONG_LINE_OVER}): this batch "
                                   f"takes up to {cap}, not {MAX_BATCH}")
         batch["notes"] += [f"{e['id']} ({e.get('summary')}; {e.get('holder')}) skipped: no sign of its session for "
                            f"{STALE_AFTER_MIN // 60} h; it ships when that session joins again"
                            for e in line if e.get("state") == "waiting" and _is_stale(e)]
-        batch["later"] = [{"id": e["id"], "holder": e.get("holder"), "summary": e.get("summary")} for e in later]
         batch["cap"] = cap
     except BaseException:
         _give_up(cwd, lock["lockId"])
@@ -2302,7 +2594,8 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
     if in_line and in_line.get("state") == "waiting":
         # Must be written before the rebuild: an entry still marked waiting would be led, or shipped, by its session.
         if _set_fields(cwd, hit["id"], {"state": "left_out", "note": f"gates failed in the batch: {reason}",
-                                        "leftOutBy": batch["holder"], "leftOutAt": RL._iso(RL._now()), "batch": None},
+                                        "leftOutBy": batch["holder"], "leftOutLockId": batch["lockId"],
+                                        "leftOutAt": RL._iso(RL._now()), "batch": None},
                        only_if=lambda x: x.get("state") == "waiting") is None:
             raise BatchError(f"could not mark {hit['id']} as left out (it kept changing on the remote). Nothing was rebuilt: "
                              "run status, then drop again.")
@@ -2384,7 +2677,7 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     ids = [e["id"] for e in batch["entries"]]
     for eid in ids:
         _set_fields(cwd, eid, {"state": "shipped", "shippedVersion": shell, "shippedAt": RL._iso(RL._now()),
-                               "shippedBy": batch["holder"], "batch": None},
+                               "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None},
                     only_if=lambda x: (x.get("batch") or {}).get("lockId") == batch["lockId"])
     _prune(cwd, batch["lockId"])
     RL.release(cwd, quiet=True)
@@ -2887,7 +3180,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                                   f"this worktree's ({left:.0f} min left). Fix it, or leave out the change that broke it "
                                   f'(python build/release_batch.py drop <entry> --reason "<gate>" --reset), then run lead again: '
                                   "it carries on from here. Giving up: python build/release_batch.py abort."),
-                       step=unit["step"], key=key, log=str(log), version=shell, entries=ids)
+                       step=unit["step"], key=key, log=str(log), version=shell, entries=ids,
+                       culprit_id=str(e.get("id") or ""))
         st["done"].append(key)
         st["secs"][key] = secs
         if key != "done":
@@ -2965,11 +3259,134 @@ def _cap_lock_ttl_on_predeploy_fail(cwd: Path, *, step: str, ttl_min: int = DRIV
         return None
 
 
+_RE_SYNC_GATE_FAIL = re.compile(r"ERROR:\s+release gate\s+(isabi|isabi-app)/(build/[^\s:]+)\s+failed")
+_NON_ISOLATABLE_GATES = frozenset({
+    "build/verify_speed_budget.mjs",
+    "build/verify_mfg.mjs",
+    "build/verify_min_shell_parity.py",
+    "build/verify_deployed_shell.py",
+})
+
+
+def _extract_failed_sync_gate(log_path_str: str) -> tuple[str, str] | None:
+    """Return (repo_key, rel_script) from the tail of a failed sync_app.py lead log, or None."""
+    if not log_path_str:
+        return None
+    p = Path(log_path_str)
+    if not p.is_file():
+        return None
+    try:
+        txt = p.read_text(encoding="utf-8", errors="replace")[-16000:]
+    except OSError:
+        return None
+    hits = _RE_SYNC_GATE_FAIL.findall(txt)
+    if not hits:
+        return None
+    return hits[-1][0], hits[-1][1]
+
+
+def _isolate_sync_gate_culprit(cwd: Path, app: Path, entries: list[dict], repo_k: str, rel_k: str) -> str:
+    """Test each batch entry solo on origin/main in a temporary detached worktree for `repo_k/rel_k`.
+    Returns the failing entry id (newest-first), or '' if isolation cannot run or every entry passes solo."""
+    if rel_k in _NON_ISOLATABLE_GATES or len(entries) <= 1:
+        return ""
+    if not (cwd / ".git").exists() or not (app / ".git").exists():
+        return ""
+    tmp_root = Path(tempfile.mkdtemp(prefix="isabi-autodrop-"))
+    wt_site = tmp_root / "isabi"
+    wt_app = tmp_root / "isabi-app"
+    try:
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"], cwd, check=True, timeout=180)
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"], app, check=True, timeout=180)
+        base_ver = shell_ver_of(_blob(wt_app, "HEAD:sw.js")) or "19.6.1"
+        try:
+            import sync_app as _sa  # noqa: PLC0415
+            node_rt = _sa._node_runtime()
+        except Exception:
+            node_rt = None
+        if node_rt is None:
+            import shutil as _shutil  # noqa: PLC0415
+            node_exe = _shutil.which("node")
+            if node_exe:
+                node_rt = (node_exe, dict(os.environ))
+        for cand in reversed(entries):
+            _run(["merge", "--abort"], wt_site, check=False)
+            _run(["merge", "--abort"], wt_app, check=False)
+            _run(["reset", "--hard", "-q", f"{RL.REMOTE}/main"], wt_site, check=True)
+            _run(["reset", "--hard", "-q", f"{RL.REMOTE}/main"], wt_app, check=True)
+            ok, _why, _br, _am = _merge_entry(wt_site, wt_app, cand, base_ver, [])
+            if not ok:
+                return cand["id"]
+            target_repo = wt_app if repo_k == "isabi-app" else wt_site
+            script_path = target_repo / rel_k
+            if not script_path.is_file():
+                continue
+            if rel_k.endswith(".py"):
+                interp = sys.executable
+                env = dict(os.environ)
+            else:
+                if node_rt is None:
+                    return ""
+                interp, base_node_env = node_rt
+                env = dict(base_node_env)
+            env["ISABI_ROOT"] = str(wt_site)
+            env["ISABI_APP_SRC"] = str(wt_app)
+            env["ISABI_SYNC_IN_PROGRESS"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            if rel_k == "build/verify_public_names.py":
+                env["ISABI_NAMES_REQUIRE_REPO"] = "1"
+            try:
+                chk = subprocess.run([interp, str(script_path)], cwd=str(target_repo), env=env,
+                                     capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                     timeout=240, stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                return ""
+            if chk.returncode != 0:
+                return cand["id"]
+    except (BatchError, OSError, subprocess.SubprocessError):
+        return ""
+    finally:
+        for repo, wt in ((cwd, wt_site), (app, wt_app)):
+            if wt.exists():
+                _run(["worktree", "remove", "--force", str(wt)], repo, check=False, timeout=120)
+        import shutil as _shutil  # noqa: PLC0415
+        _shutil.rmtree(tmp_root, ignore_errors=True)
+    return ""
+
+
+def _auto_drop_target(cwd: Path, app: Path, res: dict, batch: dict) -> tuple[str, str] | None:
+    """Pick (entry_id, reason) to auto-drop after a pre-deploy lead failure, or None if not safe."""
+    step = str(res.get("step") or "")
+    if step not in ("gates", "main", "sync"):
+        return None
+    entries = list(batch.get("entries") or [])
+    if not entries:
+        return None
+    culprit = str(res.get("culprit_id") or "").strip()
+    key = str(res.get("key") or step)
+    if culprit and any(e.get("id") == culprit for e in entries):
+        return culprit, f"{key} failed"
+    if len(entries) == 1:
+        sync_gate = _extract_failed_sync_gate(str(res.get("log") or "")) if step == "sync" else None
+        lbl = f"{sync_gate[0]}/{sync_gate[1]}" if sync_gate else key
+        return str(entries[0]["id"]), f"{lbl} failed"
+    if step == "sync":
+        sync_gate = _extract_failed_sync_gate(str(res.get("log") or ""))
+        if sync_gate:
+            repo_k, rel_k = sync_gate
+            iso_id = _isolate_sync_gate_culprit(cwd, app, entries, repo_k, rel_k)
+            if iso_id:
+                return iso_id, f"{repo_k}/{rel_k} failed (isolated)"
+            return str(entries[-1]["id"]), f"{repo_k}/{rel_k} failed in combined batch; dropped last-merged change"
+    return str(entries[-1]["id"]), f"{key} failed in combined batch; dropped last-merged change"
+
+
 def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None, batches: int = 0,
           wait_s: int = DRIVE_WAIT_S, idle_s: int = 0, poll_s: int = POLL_S, stopped_sessions: bool = False,
-          retries: int = 1, quiet: bool = False) -> tuple[str, str]:
+          retries: int = 1, auto_drop: bool = False, quiet: bool = False) -> tuple[str, str]:
     """Lead batch after batch until the line is empty: the lock never sits free while changes wait. One driver session
-    per line is enough; any other session still leads when its own turn comes (the lock decides). Returns:
+    per line is enough; any other session still leads when its own turn comes (the lock decides). With `auto_drop=True`,
+    pre-deploy gate failures leave out only the offending (or last-merged) change and carry on. Returns:
     EMPTY    nothing is waiting any more
     DONE     --batches N reached
     WAITING  another session has been releasing for wait_s (run drive again)
@@ -2978,9 +3395,9 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
     if not holder:
         raise BatchError("--holder is needed (who drives the line)")
     batch_cap(max_changes)
-    app_root(cwd)
+    app = app_root(cwd)
     shipped: list[dict] = []
-    nothing = busy = 0
+    nothing = busy = auto_drops = 0
     wait_from: float | None = None
     idle_from: float | None = None
     shown = ""
@@ -3003,6 +3420,10 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             lock_sha, lock = RL.read_remote_lock(cwd)
             own = _own_batch(cwd, lock_sha, lock)
             if own and own[0] != "LEADER":
+                if own[0] == "HALF_FORMED" and auto_drop:
+                    say("[drive] clearing dead HALF_FORMED batch before continuing")
+                    abort(cwd, quiet=quiet)
+                    continue
                 capped = _cap_lock_ttl_on_predeploy_fail(cwd, step="half_formed") if own[0] == "HALF_FORMED" else None
                 note = f" (lock TTL capped to {capped} min)" if capped is not None else ""
                 return "FAILED", own[1] + note + " " + tally() + "."
@@ -3044,10 +3465,12 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             wait_from, busy = None, 0
         if state == "SHIPPED":
             nothing = 0
+            auto_drops = 0
             shipped.append(res)
             if batches and len(shipped) >= batches:
                 return "DONE", f"{tally()}; stopped after {batches} as asked."
         elif state == "NOTHING":
+            auto_drops = 0
             nothing += 1  # everything picked was left out or is live already: those entries no longer wait
             if nothing >= 3:
                 return "FAILED", f"three batches in a row had nothing to release though changes wait: run status. {tally()}."
@@ -3061,6 +3484,19 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             say(f"[drive] {res.get('message')}")
             _sleep(max(0, poll_s))
         else:
+            if auto_drop and auto_drops < MAX_AUTO_DROPS_PER_BATCH:
+                try:
+                    batch_now, lock_now = _leading(cwd)
+                    if not RL.last_deploy(lock_now):
+                        target = _auto_drop_target(cwd, app, res, batch_now)
+                        if target:
+                            drop_id, drop_reason = target
+                            auto_drops += 1
+                            say(f"[drive] auto-drop {drop_id}: {drop_reason}")
+                            drop(cwd, drop_id, reason=drop_reason, reset=True, quiet=quiet)
+                            continue
+                except RL.LockError:
+                    pass
             capped = _cap_lock_ttl_on_predeploy_fail(cwd, step=str(res.get("step") or ""))
             msg = str(res.get("message") or "lead failed")
             if capped is not None:
@@ -3156,8 +3592,10 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"if you lead: at most N changes in the batch (default {MAX_BATCH}, or {MAX_BATCH_ENV}; 0 = no limit)")
     sh.add_argument("--no-keepalive", action="store_true",
                     help="do not spawn a background heartbeat worker when --wait expires in WAITING")
-    j = sub.add_parser("join", help="join the line without waiting")
+    j = sub.add_parser("join", help="join the line without waiting (spawns background heartbeat; host driver ships)")
     _add_ship_args(j)
+    j.add_argument("--no-keepalive", action="store_true",
+                   help="do not spawn a background heartbeat worker after joining")
     w = sub.add_parser("wait", help="wait for an entry: shipped, left out, or its turn to lead")
     w.add_argument("--id", required=True)
     w.add_argument("--wait", type=int, default=DEFAULT_WAIT_S)
@@ -3203,6 +3641,8 @@ def main(argv: list[str] | None = None) -> int:
     dv.add_argument("--stopped-sessions", action="store_true",
                     help="also ship waiting changes whose session has gone quiet (STALE); only on the owner's word, each time")
     dv.add_argument("--retries", type=int, default=1)
+    dv.add_argument("--auto-drop", action="store_true",
+                    help="automatically drop the offending (or last-merged) change on a pre-deploy gate failure and keep driving")
     args = ap.parse_args(argv)
     if getattr(args, "wait", 0) < 0 or getattr(args, "wait", 0) > 3600:  # noqa: PLR2004
         ap.error("--wait must be 0 to 3600 seconds")
@@ -3236,8 +3676,10 @@ def main(argv: list[str] | None = None) -> int:
                       f'  python build/release_batch.py take --holder "{args.holder}"')
             return 3 if state in ("LEFT_OUT", "GONE", "HALF_FORMED") else 0
         elif args.cmd == "join":
-            join(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch, site_branch=args.site_branch,
-                 gates=args.gate, force=args.force)
+            entry = join(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
+                         site_branch=args.site_branch, gates=args.gate, force=args.force)
+            if not args.no_keepalive and entry.get("state") == "waiting" and _spawn_keepalive(cwd, entry["id"]):
+                print(f"Background heartbeat active for {entry['id']} (stays fresh past 3 h).")
         elif args.cmd == "wait":
             state, msg = wait(cwd, args.id, wait_s=args.wait)
             print(f"RESULT: {state}: {msg}")
@@ -3270,7 +3712,8 @@ def main(argv: list[str] | None = None) -> int:
             return {"SHIPPED": 0, "NOTHING": 0, "BUSY": 4}.get(state, 1)
         elif args.cmd == "drive":
             state, msg = drive(cwd, holder=args.holder, max_changes=args.max_changes, batches=args.batches, wait_s=args.wait,
-                               idle_s=args.idle, stopped_sessions=args.stopped_sessions, retries=args.retries)
+                               idle_s=args.idle, stopped_sessions=args.stopped_sessions, retries=args.retries,
+                               auto_drop=args.auto_drop)
             print(f"RESULT: {state}: {msg}")
             return {"EMPTY": 0, "DONE": 0, "WAITING": 0}.get(state, 1)
         else:
