@@ -42,6 +42,10 @@ if (keep) {
     && run('raw_purchases', { price_entered_manually: true }, { price_entered_manually: true }).price_entered_manually === true
     && run('raw_purchases', null, { price_entered_manually: true }).price_entered_manually === true,
     '7. price_entered_manually: refused on a stored raw ticket, allowed for a Price Pending completion, kept when stored, a new row (schedule notes) unchanged');
+  check(run('sales_tickets', null, { price_rule: 'Manual', sale_type: 'Delivery', _is_statement_adj: true }).price_rule === 'Manual'
+    && J(run('sales_tickets', { price_rule: 'ZZ Rule' }, { price_rule: 'Manual', sale_type: 'Delivery', _is_statement_adj: true, admin_overrides: ['f_unitprice'] })) === J({ price_rule: 'ZZ Rule', sale_type: 'Delivery', _is_statement_adj: true, admin_overrides: [] })
+    && run('sales_tickets', { price_rule: '' }, { price_rule: 'Manual', sale_type: 'Delivery' }).price_rule === '',
+    '7b. a new statement adjustment row keeps its Manual price; a flag added to an existing ticket does not exempt it; a refused Manual restores the stored (empty) rule');
   check(run('sales_tickets', { price_rule: 'ZZ Rule' }, { price_rule: 'Manual', sale_type: 'Delivery' }).price_rule === 'ZZ Rule'
     && run('sales_tickets', null, { price_rule: 'Manual', sale_type: 'Pickup' }).price_rule === 'List Price'
     && run('sales_tickets', null, { price_rule: 'Manual', sale_type: 'Unregistered' }).price_rule === 'Manual'

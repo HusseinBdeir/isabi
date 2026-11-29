@@ -4233,6 +4233,9 @@ function ticketOvList(v) {
 }
 function keepTicketRateOverridesAsStored(canonTable, base, row) {
   if (!TICKET_RATE_OV_TABLES.has(canonTable) || !row || typeof row !== 'object') return row;
+  // statement Debit / Credit adjustment rows the app writes are priced by the statement, not by an agreement
+  // (on a new row, or when the stored row is one: a flag added to an existing ticket does not count)
+  if ((!base && row._is_statement_adj) || (base && base._is_statement_adj)) return row;
   const b = (base && typeof base === 'object') ? base : {};
   if (Object.prototype.hasOwnProperty.call(row, 'admin_overrides')) {
     const ov = ticketOvList(row.admin_overrides) || [];
@@ -4246,7 +4249,7 @@ function keepTicketRateOverridesAsStored(canonTable, base, row) {
   }
   if (canonTable === 'sales_tickets' && String(row.price_rule || '') === 'Manual' && String(b.price_rule || '') !== 'Manual'
     && String(row.sale_type || b.sale_type || '') !== 'Unregistered') {
-    row.price_rule = base ? String(b.price_rule || 'List Price') : 'List Price';
+    row.price_rule = base ? String(b.price_rule || '') : 'List Price';
   }
   return row;
 }
