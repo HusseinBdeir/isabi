@@ -4724,8 +4724,6 @@ table.ledger-table .badge { white-space: nowrap; text-align: center; padding: 2p
 .form-field .hint.crit { color: var(--crit); font-weight: 600; }
 .form-field.span-2 { grid-column: span 2; }
 .form-grid-3 > #wrap_sal_usd { grid-column-start: 1; }
-.form-grid-3:has(#wrap_sal_method[hidden]):has(#wrap_f_repdate[hidden]) > #wrap_sal_staff { grid-column: span 2; }
-.form-grid-3:has(#wrap_f_repdate:not([hidden])):has(#wrap_sal_method:not([hidden])) > #wrap_sal_method { grid-column: 1 / -1; }
 .form-field.span-3, .form-grid-3 > .span-3 { grid-column: 1 / -1; }
 .form-field label .badge { margin-left: 6px; vertical-align: middle; }
 .form-field.check-field { flex-direction: row; align-items: center; gap: 8px; padding-top: 20px; }
@@ -5359,9 +5357,7 @@ html.sw-resuming body.locked .app-shell { pointer-events: auto; user-select: aut
   .row2, .row3, .statements-grid, .split-grid-2, .mini-table-grid { grid-template-columns: 1fr; }
   .form-grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .form-grid-3 > .form-field.span-2,
-  .form-grid-3 > #wrap_sal_usd,
-  .form-grid-3:has(#wrap_sal_method[hidden]):has(#wrap_f_repdate[hidden]) > #wrap_sal_staff,
-  .form-grid-3:has(#wrap_f_repdate:not([hidden])):has(#wrap_sal_method:not([hidden])) > #wrap_sal_method { grid-column: auto; }
+  .form-grid-3 > #wrap_sal_usd { grid-column: auto; }
 }
 
 @media (max-width: 860px) {
@@ -5819,7 +5815,7 @@ html.sw-resuming body.locked .app-shell { pointer-events: auto; user-select: aut
     align-items: stretch;
     gap: 5px;
     overflow: visible;
-    padding: 7px 12px;
+    padding: 7px 14px;
     flex-shrink: 0;
   }
   .modal-tabs::-webkit-scrollbar { display: none; }
@@ -16346,7 +16342,7 @@ td.user-role-perm-cell {
 
 /* Record Inspector Modify Drawer */
 .insp-modify-drawer {
-  margin: 10px 16px;
+  margin: 0 0 var(--modal-gap, 10px);
   padding: 12px 14px;
   border-radius: 7px;
   border: 1px solid var(--brass);
@@ -34882,7 +34878,12 @@ body.kiosk-locked.kiosk-night-sleep .app-shell {
 }
 .kiosk-submodal-backdrop .modal-foot.ksa-modal-foot {
   flex-wrap: nowrap;
-  padding: 10px 14px;
+  padding: 10px 22px;
+}
+@media (max-width: 860px) {
+  .kiosk-submodal-backdrop .modal-foot.ksa-modal-foot {
+    padding: 10px 14px;
+  }
 }
 
 /* ==================== UNSAVED ENTRY MID-WAY SWITCH GUARD (#entryUnsavedPrompt) ==================== */
@@ -35488,6 +35489,7 @@ body.kiosk-locked.kiosk-night-sleep .app-shell {
   overflow-x: hidden;
   scrollbar-gutter: stable;
   -webkit-overflow-scrolling: touch;
+  padding: 14px 18px;
 }
 #indDomainEntryModal .ide-unified-tabs {
   padding: 7px 18px;
@@ -35727,8 +35729,14 @@ body.kiosk-locked.kiosk-night-sleep .app-shell {
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  #indDomainEntryModal .modal-header {
+    padding: 11px 14px;
+  }
   #indDomainEntryModal .ide-unified-tabs {
-    padding: 7px 12px;
+    padding: 7px 14px;
+  }
+  #indDomainEntryModal .modal-body {
+    padding: 12px 14px calc(12px + var(--safe-bottom));
   }
   #indDomainEntryModal .modal-card {
     height: calc(100dvh - var(--safe-top) - 6px);
@@ -35808,7 +35816,7 @@ body.kiosk-locked.kiosk-night-sleep .app-shell {
     padding: 11px 14px;
   }
   #entryModal .modal-tabs {
-    padding: 7px 12px;
+    padding: 7px 14px;
   }
   #entryModal .modal-body {
     padding: 12px 14px calc(12px + var(--safe-bottom));
@@ -38951,7 +38959,7 @@ html[dir="rtl"] .ceo-pv-d {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  padding: 10px 20px;
+  padding: 10px 22px;
   border-bottom: 1px solid var(--line);
   background: color-mix(in srgb, var(--pgm-accent) 6%, var(--surface-2));
   flex-shrink: 0;
@@ -38985,7 +38993,7 @@ html[dir="rtl"] .ceo-pv-d {
   display: flex;
   flex-direction: column;
   gap: 13px;
-  padding: 16px 20px 18px;
+  padding: 16px 22px 18px;
 }
 .pgm-identity-card,
 .pgm-section-card {
@@ -39409,13 +39417,17 @@ html[dir="rtl"] .ceo-pv-d {
   opacity: 0.42;
 }
 
+@media (max-width: 860px) {
+  .pgm-live-ribbon {
+    padding: 8px 14px;
+  }
+  .pgm-modal-body {
+    padding: 12px 14px 14px;
+  }
+}
 @media (max-width: 768px) {
   .pgm-live-ribbon {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    padding: 8px 12px;
-  }
-  .pgm-modal-body {
-    padding: 12px 12px 14px;
   }
   .pgm-top-grid,
   .pgm-grace-grid,
@@ -39664,10 +39676,15 @@ video::-webkit-media-controls-start-playback-button {
 .staff-enrol-modal-body {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 14px 18px;
+  padding: 14px 22px;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
+}
+@media (max-width: 860px) {
+  .staff-enrol-modal-body {
+    padding: 14px;
+  }
 }
 
 /* Step 1: Tactile Staff Roster Stage */
@@ -43573,9 +43590,14 @@ button.badge.btn-set-site-price {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 12px 20px;
+  padding: 12px 22px;
   border-top: 1px solid var(--line);
   background: var(--surface);
+}
+@media (max-width: 768px) {
+  .bp-modal-foot {
+    padding: 10px 14px;
+  }
 }
 .bp-foot-sum {
   font-size: 12.5px;
@@ -44130,7 +44152,7 @@ button.badge.btn-set-site-price {
 /* ==================== Draft from Quote (signed quote or WhatsApp text to draft agreement rows) ==================== */
 #quoteDraftModal.modal-backdrop { z-index: 1300; }
 #quoteDraftModal .modal-card { width: min(920px, calc(100vw - 24px)); }
-#quoteDraftModal .modal-body { padding: 14px 20px 18px; display: flex; flex-direction: column; gap: 12px; }
+#quoteDraftModal .modal-body { padding: 14px 22px 18px; display: flex; flex-direction: column; gap: 12px; }
 .qd-intro { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.45; }
 .qd-kind-bar { display: flex; gap: 6px; flex-wrap: wrap; }
 .qd-input-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 220px); gap: 10px; align-items: stretch; }
@@ -44165,9 +44187,11 @@ button.badge.btn-set-site-price {
 .qd-table tr.is-opened td { background: var(--good-bg); }
 .qd-note { font-size: 11.5px; color: var(--muted); }
 .qd-footer { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+@media (max-width: 768px) {
+  #quoteDraftModal .modal-body { padding: 12px 14px; }
+}
 @media (max-width: 720px) {
   .qd-input-grid { grid-template-columns: minmax(0, 1fr); }
-  #quoteDraftModal .modal-body { padding: 12px; }
   .qd-input-grid textarea, .qd-eff input, .qd-table input, .qd-table select { font-size: 16px !important; }
 }
 .qd-target { font-size: 13px; font-weight: 700; color: var(--ink); }
@@ -45608,14 +45632,56 @@ g.hub-drill-bar.reg-drill-armed .pbi-col-hit { fill: rgba(192, 137, 47, 0.16); s
   overflow: hidden;
 }
 
+#fatherBackfillModal .modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 15px 22px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+#fatherBackfillModal .modal-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15.5px;
+  font-weight: 800;
+  color: var(--ink);
+  line-height: 1.25;
+}
+#fatherBackfillModal .modal-sub {
+  margin-top: 3px;
+  font-size: 11.8px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+#fatherBackfillModal .icon-btn {
+  appearance: none;
+  background: var(--surface-2);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
 .fb-modal-body {
   display: flex;
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 14px 16px;
+  padding: 14px 22px;
   min-width: 0;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .fb-modal-foot {
@@ -45624,6 +45690,22 @@ g.hub-drill-bar.reg-drill-armed .pbi-col-hit { fill: rgba(192, 137, 47, 0.16); s
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  margin-top: 0;
+  padding: 13px 22px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-2);
+  flex-shrink: 0;
+}
+@media (max-width: 768px) {
+  #fatherBackfillModal .modal-head {
+    padding: 11px 14px;
+  }
+  .fb-modal-body {
+    padding: 12px 14px;
+  }
+  .fb-modal-foot {
+    padding: 10px 14px;
+  }
 }
 
 .fb-kpi-strip {
@@ -52930,6 +53012,601 @@ table:is(.ledger-table, .data-table, .rdl-table) td :is(.mono:not(code):not(kbd)
   .re-wa-phone-input-row input { font-size: 16px !important; }
 }
 
+
+
+/* ==========================================================================
+   Page proportions (owner 2026-11-29): every page-level section shares the
+   same left and right edges and one vertical rhythm, on every page now and
+   to come, at every width.
+   The page gutter belongs to the workspace (16px desktop, 12px phone), never
+   to a component. Several components still carried their own legacy gutter
+   (.panel-card margin 16px 20px / 10px 12px, .pbi-grid-* / .mini-table-grid /
+   .row2 padding, dashboard strips) that the workspace only cancelled for its
+   direct children, so a section wrapped in a plain container sat narrower
+   than the strip above it, and on a phone every card sat 12px inside the
+   notes and strips around it. These rules cancel it wherever the component
+   sits at section level (not inside a card). :where() keeps them at class
+   weight, so grids, named panels and nested cards keep their own spacing.
+   Locked kiosk stations (body.kiosk-locked) keep their own tuned layout.
+   Gate: build/verify_page_proportions.mjs
+   ========================================================================== */
+:root {
+  --page-gap: 10px;
+  --page-gutter: 12px;
+}
+@media (max-width: 860px) {
+  body:not(.kiosk-locked) .workspace {
+    padding-left: var(--page-gutter);
+    padding-right: var(--page-gutter);
+  }
+  :where(body:not(.kiosk-locked) .workspace) :is(.mob-reg-summary-fold-bar, .hub-charts-head) {
+    padding-left: 0;
+    padding-right: 0;
+  }
+  body:not(.kiosk-locked) .workspace > :is(.pbi-grid-1, .pbi-grid-2, .pbi-grid-3, .pbi-grid-62-38),
+  body:not(.kiosk-locked) .workspace :is(.kiosk-unlock-bar, .kiosk-quick-strip, .panel-card.kiosk-control-deck) {
+    margin-left: 0;
+    margin-right: 0;
+  }
+  body:not(.kiosk-locked) .workspace :is(.kiosk-work-grid, .kiosk-att-shell) {
+    padding-left: 0;
+    padding-right: 0;
+  }
+}
+:where(body:not(.kiosk-locked) .workspace) .panel-card:not(:where(.panel-card *, .grid-2 *, .split-grid-2 *, .row2 *, .row3 *, .pbi-grid-1 > *, .pbi-grid-2 > *, .pbi-grid-3 > *, .pbi-grid-62-38 > *)) {
+  margin: 0 0 var(--page-gap);
+}
+/* A card that follows a section that is not a card (a note, strip, drop zone or chart)
+   keeps the rhythm above it too, so the two never touch. In block flow this collapses
+   with the bottom margin already there; an empty mount or the hidden phone fold bar
+   adds nothing at the top of a page. Carries .workspace weight to beat the older
+   ".workspace > .panel-card { margin: 0 0 10px }"; stacked .panel sections follow too.
+   Flex and grid wrappers that already space their children with a gap are excluded. */
+body:not(.kiosk-locked) .workspace :where(:not(.panel-card, .mob-reg-summary-fold-bar, script, style, template, [hidden]):not(:empty)) + .panel-card:not(:where(.panel-card *, .grid-2 *, .split-grid-2 *, .row2 *, .row3 *, .pbi-grid-1 > *, .pbi-grid-2 > *, .pbi-grid-3 > *, .pbi-grid-62-38 > *, .overview-kpi-page > *, .kiosk-work-grid > *, .kiosk-att-shell > *, .mini-table-grid > *)),
+body:not(.kiosk-locked) .workspace .panel + .panel:not(:where(.panel-card *, .grid-2 *, .split-grid-2 *, .row2 *, .row3 *, .pbi-grid-1 > *, .pbi-grid-2 > *, .pbi-grid-3 > *, .pbi-grid-62-38 > *, .overview-kpi-page > *, .kiosk-work-grid > *, .kiosk-att-shell > *, .mini-table-grid > *)) {
+  margin-top: var(--page-gap);
+}
+/* The KPI row at the top of the industry domain pages keeps the rhythm under it. */
+body:not(.kiosk-locked) .workspace .kpi-row:not(:where(.panel-card *, .pbi-grid-1 > *, .pbi-grid-2 > *, .pbi-grid-3 > *, .pbi-grid-62-38 > *)) {
+  margin-bottom: var(--page-gap);
+}
+:where(body:not(.kiosk-locked) .workspace) :is(.pbi-grid-1, .pbi-grid-2, .pbi-grid-3, .pbi-grid-62-38, .pbi-overview-bands, .mini-table-grid, .row2, .row3, .page-pad, .split-grid-2, .grid-2, .statements-grid):not(:where(.panel-card *)) {
+  padding-left: 0;
+  padding-right: 0;
+}
+:where(body:not(.kiosk-locked) .workspace) :is(.pbi-studio-hdr, .pbi-sec-switcher, .pbi-kpi-sec, .pbi-sec-heading):not(:where(.panel-card *)) {
+  margin-left: 0;
+  margin-right: 0;
+}
+/* Wrappers that space their cards with a grid gap: the gap is the rhythm, and an
+   empty render mount (nothing to show today) must not add a second gap. The gap rule
+   carries .workspace weight because css/workflow.css (loaded later) sets these gaps. */
+body:not(.kiosk-locked) .workspace :is(.apv-inbox, .vlog-root) {
+  gap: var(--page-gap);
+}
+:where(body:not(.kiosk-locked) .workspace) :is(.apv-inbox, .vlog-root) > :empty {
+  display: none;
+}
+body:not(.kiosk-locked) .workspace :is(.apv-inbox, .vlog-root, .vlog-root > *) > .panel-card {
+  margin: 0;
+}
+/* Statements & Reports (#statements): strip legacy 16px/20px/8px/6px horizontal gutters inside .workspace */
+:where(body:not(.kiosk-locked) .workspace) :is(.rdl-suite-hdr, .rdl-tab-bar, #rdlParamContainer) {
+  margin-left: 0;
+  margin-right: 0;
+}
+:where(body:not(.kiosk-locked) .workspace) .rdl-suite-hdr {
+  margin-top: 0;
+}
+@media screen {
+  :where(body:not(.kiosk-locked) .workspace) :is(.rdl-suite-wrap, .rdl-viewer-shell, .rdl-canvas) {
+    background: transparent;
+  }
+  :where(body:not(.kiosk-locked) .workspace) .rdl-canvas {
+    padding: var(--page-gap) 0 0;
+  }
+  :where(body:not(.kiosk-locked) .workspace) .mod-analytics-hub {
+    margin-top: var(--page-gap);
+  }
+  :where(body:not(.kiosk-locked) .workspace) .rdl-sheet {
+    max-width: none;
+    width: 100%;
+    margin: 0;
+    box-sizing: border-box;
+  }
+}
+
+/* ==========================================================================
+   Modal, Inspector & Form Proportions (owner 2026-11-29):
+   1. Every section inside #recordInspector / #industryDomainInspectorView /
+      modal bodies shares the same left/right edges and --modal-gap rhythm.
+   2. Every form grid (current and future) runs on a 12-track grid balanced by
+      window.MFG_FORM_PROPORTIONS so no row leaves a trailing empty hole.
+   Gate: build/verify_form_proportions.mjs
+   ========================================================================== */
+:root {
+  --modal-gap: 10px;
+}
+#inspectorBody > :not(.modal-tabs, .pa-subgrids-wrap, .modal-foot, [hidden], style, script) {
+  margin-left: 0;
+  margin-right: 0;
+  margin-bottom: var(--modal-gap);
+}
+#inspectorBody > .pa-subgrids-wrap {
+  gap: var(--modal-gap);
+  margin-top: 0;
+  margin-bottom: var(--modal-gap);
+}
+#inspectorBody > .pa-subgrid-box {
+  margin-bottom: var(--modal-gap) !important;
+}
+#inspectorBody > .modal-foot {
+  margin: var(--modal-gap) 0 0;
+}
+:where(.modal-body, #industryDomainInspectorView, [role="dialog"]) .panel-card:not(:where(.grid-2 *, .split-grid-2 *, .row2 *, .row3 *)) {
+  margin: 0 0 var(--modal-gap);
+}
+#industryDomainInspectorView > .panel-card,
+#industryDomainInspectorView > .aie-draft-box,
+#industryDomainInspectorView > .pa-subgrid-box {
+  margin: 0;
+}
+.ind-domain-insp-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--modal-gap);
+}
+
+/* 12-track proportional form grids (desktop -> tablet -> mobile) */
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+}
+body:not(.kiosk-locked) .form-grid {
+  --prop-cols: 2;
+}
+body:not(.kiosk-locked) :is(.form-grid-3, .alert-custom-grid, .sfe-ns-grid) {
+  --prop-cols: 3;
+}
+body:not(.kiosk-locked) :is(.ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid) {
+  --prop-cols: 4;
+  gap: 10px;
+}
+body:not(.kiosk-locked) #indDomainModifyForm.is-compact {
+  gap: 8px;
+}
+@media (max-width: 1180px) {
+  body:not(.kiosk-locked) .form-grid-3 {
+    --prop-cols: 2;
+  }
+}
+@media (max-width: 1024px) {
+  body:not(.kiosk-locked) .alert-custom-grid {
+    --prop-cols: 2;
+  }
+  body:not(.kiosk-locked) :is(.ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid) {
+    --prop-cols: 3;
+  }
+}
+@media (max-width: 768px) {
+  body:not(.kiosk-locked) :is(.ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .sfe-ns-grid) {
+    --prop-cols: 2;
+  }
+}
+@media (max-width: 640px) {
+  body:not(.kiosk-locked) .alert-custom-grid {
+    --prop-cols: 1;
+  }
+}
+@media (max-width: 480px) {
+  body:not(.kiosk-locked) :is(.ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .sfe-ns-grid) {
+    --prop-cols: 1;
+  }
+}
+
+/* Fallback spans at :where() weight so native 1 / -1 rules win automatically */
+:where(body:not(.kiosk-locked)) :where(.form-grid-3, .alert-custom-grid, .sfe-ns-grid) > * {
+  grid-column: span 4;
+}
+:where(body:not(.kiosk-locked)) :where(.form-grid) > * {
+  grid-column: span 6;
+}
+:where(body:not(.kiosk-locked)) :where(.ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid) > * {
+  grid-column: span 3;
+}
+@media (min-width: 861px) {
+  :where(body:not(.kiosk-locked)) .form-grid-3 > .form-field.span-2 {
+    grid-column: span 8;
+  }
+}
+@media (max-width: 1180px) and (min-width: 861px) {
+  :where(body:not(.kiosk-locked)) .form-grid-3 > .form-field.span-2 {
+    grid-column: span 6;
+  }
+}
+
+/* Balanced row spans assigned by MFG_FORM_PROPORTIONS */
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > [data-prop-span="3"],
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > * > [data-prop-span="3"] {
+  grid-column: span 3 !important;
+}
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > [data-prop-span="4"],
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > * > [data-prop-span="4"] {
+  grid-column: span 4 !important;
+}
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > [data-prop-span="6"],
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > * > [data-prop-span="6"] {
+  grid-column: span 6 !important;
+}
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > [data-prop-span="8"],
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > * > [data-prop-span="8"] {
+  grid-column: span 8 !important;
+}
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > [data-prop-span="12"],
+body:not(.kiosk-locked) :is(.form-grid-3, .form-grid, .ind-prop-grid-4, #indEntryFieldsGrid, #indDomainModifyForm, .insp-modify-grid, .alert-custom-grid, .sfe-ns-grid) > * > [data-prop-span="12"] {
+  grid-column: 1 / -1 !important;
+}
+/* ============================================================================
+   Table Craft Standard (owner 2026-11-29: "tables shouldn't look this cheap,
+   the current ones and the future ones"). Gate: build/verify_table_craft.mjs (h).
+   1. A control inside a read table is quiet: it reads as text until the row is
+      hovered or the control is focused. Entry grids (drafts, batch intake) keep
+      visible fields; read tables never show a wall of boxed dropdowns.
+   2. One value, then at most one muted plain detail line. No pill row repeating
+      what the line already says.
+   3. The default state carries no badge (no "Active" on every row); repeated
+      values recede, only exceptions carry colour.
+   4. Row actions are quiet until the row is hovered (full strength on touch).
+   ============================================================================ */
+:root {
+  --cell-quiet-caret: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%237A889B' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+/* 1. Quiet in-cell select (opt in with .cell-quiet-select; applied to every select
+   sitting directly in a clickable row of a read table). */
+table:is(.ledger-table, .data-table) select.cell-quiet-select,
+table:is(.ledger-table, .data-table) tbody tr:is(.rrow, .kiosk-staff-row, [tabindex]) > td > select:not(.cell-boxed-select) {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  margin: 0;
+  margin-inline-start: -6px;
+  padding-block: 2px;
+  padding-inline: 6px 20px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background-color: transparent;
+  background-image: none;
+  background-repeat: no-repeat;
+  background-position: right 6px center;
+  background-size: 10px 10px;
+  box-shadow: none;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.4px;
+  font-weight: 650;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+[dir="rtl"] table:is(.ledger-table, .data-table) select.cell-quiet-select,
+[dir="rtl"] table:is(.ledger-table, .data-table) tbody tr:is(.rrow, .kiosk-staff-row, [tabindex]) > td > select:not(.cell-boxed-select) {
+  background-position: left 6px center;
+}
+table:is(.ledger-table, .data-table) tbody tr:is(:hover, :focus-within) select.cell-quiet-select:not(:disabled),
+table:is(.ledger-table, .data-table) tbody tr:is(.rrow, .kiosk-staff-row, [tabindex]):is(:hover, :focus-within) > td > select:not(.cell-boxed-select):not(:disabled) {
+  background-image: var(--cell-quiet-caret);
+}
+table:is(.ledger-table, .data-table) select.cell-quiet-select:not(:disabled):is(:hover, :focus, :focus-visible),
+table:is(.ledger-table, .data-table) tbody tr:is(.rrow, .kiosk-staff-row, [tabindex]) > td > select:not(.cell-boxed-select):not(:disabled):is(:hover, :focus, :focus-visible) {
+  border-color: var(--line-strong);
+  background-color: var(--surface);
+  background-image: var(--cell-quiet-caret);
+  outline: none;
+}
+table:is(.ledger-table, .data-table) select.cell-quiet-select:focus-visible {
+  border-color: var(--brass);
+}
+table:is(.ledger-table, .data-table) select.cell-quiet-select:disabled,
+table:is(.ledger-table, .data-table) tbody tr:is(.rrow, .kiosk-staff-row, [tabindex]) > td > select:not(.cell-boxed-select):disabled {
+  opacity: 1;
+  color: var(--ink);
+  cursor: default;
+  background-image: none;
+}
+@media (hover: none), (pointer: coarse) {
+  table:is(.ledger-table, .data-table) select.cell-quiet-select:not(:disabled) {
+    background-image: var(--cell-quiet-caret);
+  }
+}
+@media (max-width: 860px) {
+  table:is(.ledger-table, .data-table) select.cell-quiet-select {
+    font-size: 16px !important; /* iOS: never zoom on focus */
+  }
+}
+
+/* 2. One muted plain detail line under a value (never monospace, never a pill row) */
+.att-staff-table .kiosk-inline-type-cell {
+  gap: 1px;
+  min-width: 0;
+  max-width: 236px;
+}
+.att-staff-table .kiosk-cell-sublink,
+.att-staff-table .kiosk-perks-sub,
+.att-staff-table td .drv-sub {
+  font-family: inherit;
+  font-size: 11.2px;
+  font-weight: 500;
+  color: var(--muted);
+  line-height: 1.4;
+  letter-spacing: 0;
+}
+.att-staff-table .kiosk-cell-sublink {
+  max-width: 236px;
+  text-decoration: none;
+}
+.att-staff-table .kiosk-cell-sublink:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.att-staff-table .drv-sub .mono {
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Rule values read as text, not candy pills (the colour stays for exceptions) */
+.att-staff-table .kiosk-late-pill,
+.att-staff-table .kiosk-ot-pill {
+  display: inline-block;
+  max-width: none;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--ink) !important;
+  font-size: 12.2px;
+  font-weight: 650;
+  line-height: 1.35;
+  text-align: start;
+  white-space: nowrap;
+}
+.att-staff-table .kiosk-ot-pill[data-tone="muted"] {
+  color: var(--muted) !important;
+  font-weight: 500;
+}
+.att-staff-table .kiosk-late-pill:hover,
+.att-staff-table .kiosk-ot-pill:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.att-staff-table .kiosk-today-pill.is-off {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 500;
+}
+.att-staff-table .kiosk-today-pill.is-off .ktp-dot {
+  background: var(--line-strong);
+}
+
+/* 3. Calm staff cell: no "Active" pill, a small calm "Ended" mark only when ended */
+.att-staff-table .kiosk-staff-name-line .badge-muted {
+  padding: 0 6px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+.att-staff-table tbody td {
+  padding-block: 9px;
+  vertical-align: middle;
+}
+.att-staff-table-wrap {
+  max-height: min(72vh, 780px);
+}
+
+/* Shift Schedule grid: the usual hours recede, other hours and one-day changes stand out */
+.sched-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  padding: 2px 4px 8px;
+  color: var(--muted);
+  font-size: 11.4px;
+  font-weight: 500;
+}
+.sched-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.sched-legend-hint {
+  margin-inline-start: auto;
+  font-style: italic;
+}
+.sched-legend-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: transparent;
+}
+.sched-legend-swatch.is-regular { background: var(--surface-2); }
+.sched-legend-swatch.is-diff { background: color-mix(in srgb, var(--brass) 22%, var(--surface)); border-color: color-mix(in srgb, var(--brass) 45%, var(--line)); }
+.sched-legend-swatch.is-override { background: rgba(35, 86, 168, 0.12); border-color: rgba(35, 86, 168, 0.5); }
+.sched-matrix-table th.sched-day-th {
+  min-width: 78px;
+}
+.sched-matrix-table .sched-day-cell {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink-soft, var(--ink));
+  font-size: 11.8px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+.sched-matrix-table .sched-day-cell .sdc-main {
+  font-family: inherit;
+}
+.sched-matrix-table .sched-day-cell.is-regular {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+.sched-matrix-table .sched-day-cell.is-diff {
+  background: color-mix(in srgb, var(--brass) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--brass) 34%, var(--line));
+  color: #74490B;
+  font-weight: 700;
+}
+:root[data-theme="dark"] .sched-matrix-table .sched-day-cell.is-diff {
+  background: rgba(192, 137, 47, 0.18);
+  border-color: rgba(192, 137, 47, 0.42);
+  color: #F3C978;
+}
+.sched-matrix-table .sched-day-cell.is-override {
+  background: rgba(35, 86, 168, 0.09);
+  border-color: rgba(35, 86, 168, 0.42);
+  box-shadow: none;
+  color: #1D468A;
+  font-weight: 700;
+}
+:root[data-theme="dark"] .sched-matrix-table .sched-day-cell.is-override {
+  background: rgba(74, 144, 217, 0.16);
+  border-color: rgba(74, 144, 217, 0.5);
+  color: #9BC4F5;
+}
+.sched-matrix-table .sched-day-cell.is-off {
+  border-style: solid;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 500;
+}
+.sched-matrix-table .sched-day-cell.is-closed {
+  font-style: italic;
+}
+.sched-matrix-table .sched-day-cell:hover,
+.sched-matrix-table .sched-day-cell:focus-visible {
+  border-color: var(--line-strong);
+  background-color: var(--surface);
+  outline: none;
+}
+.sched-matrix-table .sched-day-cell.is-diff:hover { border-color: var(--brass); }
+.sched-matrix-table .sched-day-cell.is-override:hover { border-color: #2356A8; }
+.sched-matrix-table .sdc-ot,
+.sched-legend .sdc-ot {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(31, 122, 76, 0.14);
+  color: #18633C;
+  font-size: 9.6px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+:root[data-theme="dark"] .sched-matrix-table .sdc-ot,
+:root[data-theme="dark"] .sched-legend .sdc-ot {
+  background: rgba(45, 164, 104, 0.2);
+  color: #7EE0AC;
+}
+
+/* 4. Row actions stay quiet until the row is hovered or focused (touch: always full) */
+@media (hover: hover) and (pointer: fine) {
+  .att-staff-table tbody tr :is(.kiosk-bio-btn, .kiosk-pin-pill, .kiosk-quick-clock-btn) {
+    opacity: 0.5;
+    transition: opacity 0.14s ease;
+  }
+  .att-staff-table tbody tr:is(:hover, :focus-within) :is(.kiosk-bio-btn, .kiosk-pin-pill, .kiosk-quick-clock-btn) {
+    opacity: 1;
+  }
+}
+
+/* 1b. The app's picker wrapper around a quiet in-cell select: hug the value, caret only on row hover / focus / open */
+table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet {
+  display: inline-flex;
+  width: auto;
+  max-width: 100%;
+}
+table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet > select.cell-quiet-select {
+  padding-inline-end: 24px !important;
+  padding-right: 24px !important;
+}
+[dir="rtl"] table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet > select.cell-quiet-select {
+  padding-right: 6px !important;
+  padding-left: 24px !important;
+}
+table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet > select.cell-quiet-select {
+  background-image: none !important;
+}
+table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet > .pa-suggest-clear {
+  display: none !important;
+}
+table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet > .pa-suggest-caret {
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+[dir="rtl"] table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet > .pa-suggest-caret {
+  right: auto;
+  left: 2px;
+}
+table:is(.ledger-table, .data-table) tbody tr:is(:hover, :focus-within) .pa-select-wrap.is-cell-quiet > select:not(:disabled) ~ .pa-suggest-caret,
+table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet.open > .pa-suggest-caret {
+  opacity: 1;
+}
+table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet > select:disabled ~ .pa-suggest-caret {
+  display: none;
+}
+@media (hover: none), (pointer: coarse) {
+  table:is(.ledger-table, .data-table) .pa-select-wrap.is-cell-quiet > select:not(:disabled) ~ .pa-suggest-caret {
+    opacity: 1;
+  }
+}
+/* 5. A wide read table pins its first column (the person / record) while the rest scrolls sideways */
+.att-staff-table thead th:first-child,
+.att-staff-table tbody td:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 2;
+  background: var(--surface);
+  box-shadow: inset -1px 0 0 var(--line);
+}
+[dir="rtl"] .att-staff-table thead th:first-child,
+[dir="rtl"] .att-staff-table tbody td:first-child {
+  box-shadow: inset 1px 0 0 var(--line);
+}
+.att-staff-table thead th:first-child {
+  z-index: 4;
+  background: var(--surface-2);
+}
+.att-staff-table tbody tr.is-ended-row td:first-child {
+  background: color-mix(in srgb, var(--surface-2) 68%, var(--surface));
+}
+.att-staff-table tbody tr.kiosk-staff-row:is(:hover, :focus-visible) td:first-child {
+  background: color-mix(in srgb, var(--brass) 8%, var(--surface-2));
+}
+.sched-matrix-table .kiosk-inline-type-cell,
+.sched-matrix-table .kiosk-cell-sublink {
+  max-width: 206px;
+}
 
 /* ============================================================================
    Staff Career, Compensation & Tenure History (#inspStaffCareerBox & #payCareerLedgerPanel)

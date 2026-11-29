@@ -1777,7 +1777,7 @@
               ['Resolved - Repaired / Part Changed', 'Resolved - Repaired / Part Changed'],
               ['Closed - Inspected OK', 'Closed - Inspected OK']
             ], 'Open - Warning Active'))}
-            <div class="form-field check-field" style="grid-column:span 2"><input type="checkbox" id="f_sync_unit_status"><label for="f_sync_unit_status">Flag unit Fleet Status as "Under repair" until resolved</label></div>
+            <div class="form-field check-field span-2"><input type="checkbox" id="f_sync_unit_status"><label for="f_sync_unit_status">Flag unit Fleet Status as "Under repair" until resolved</label></div>
             ${fld('Issue Description *', inp('f_description', 'text', '', 'placeholder="Describe symptom, leak, noise, warning light, or worn component..."'), { span: true })}
             ${fld('Action Plan & Notes', inp('f_notes', 'text', '', 'placeholder="Parts to check in warehouse, vendor inspection, or target repair date..."'), { span: true })}
           </div>
