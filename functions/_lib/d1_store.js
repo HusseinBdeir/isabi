@@ -590,7 +590,9 @@ async function getTableColumns(db, table) {
     const staffExtraCols = [
       'father_name', 'father_name_ar', 'full_name_ar',
       'mother_name', 'mother_name_ar',
+      'dob', 'birth_year', 'nationality',
       'nationality_ar', 'id_doc_kind',
+      'reference', 'civil_registry_no', 'civil_registry_place', 'marital_status',
       'nssf_no', 'id_expiry_date',
       'work_permit_no', 'work_permit_expiry',
       'residency_no', 'residency_expiry',
@@ -609,6 +611,13 @@ async function getTableColumns(db, table) {
       res = await db.prepare(`PRAGMA table_info(${table})`).all();
       cols = new Set((res.results || []).map(r => String(r.name)));
     }
+  }
+  if (table === 'document_blobs' && cols.size > 0 && !cols.has('doc_scope')) {
+    try {
+      await db.prepare("ALTER TABLE document_blobs ADD COLUMN doc_scope TEXT DEFAULT ''").run();
+      res = await db.prepare('PRAGMA table_info(document_blobs)').all();
+      cols = new Set((res.results || []).map(r => String(r.name)));
+    } catch (_) {}
   }
   if (table === 'phone_scan_sessions' && cols.size > 0 && !cols.has('meta_json')) {
     try {
@@ -3035,6 +3044,9 @@ export async function handleRecordsGet(request, env, session, url) {
   if (table === 'users') {
     return jsonResponse({ ok: false, error: 'Direct query of users via /records is forbidden.' }, 403);
   }
+  if (table === 'staff_members' && !canSessionAccessHrIds(session, 'read')) {
+    return jsonResponse({ ok: false, error: 'Role permission: unauthorized staff directory / ID access.' }, 403);
+  }
   if (!ALLOWED_TABLES.has(table)) {
     return jsonResponse({ ok: false, error: 'Invalid table' }, 400);
   }
@@ -4434,11 +4446,14 @@ export async function handleRecordsPost(request, env, session, body) {
   }
   if (!USER_WRITABLE_TABLES.has(canonTable) || !record || typeof record !== 'object' || !record.id) {
     if (
-      USER_WRITABLE_TABLES.has(canonTable) &&
-      perms.roleKey !== 'Owner' &&
-      !canCreateTableRecord(perms, canonTable) &&
-      !canEditExistingTableRecord(perms, canonTable) &&
-      !(perms.voidData && perms.roleKey === 'Supervisor')
+      USER_WRITABLE_TABLES.has(canonTable) && (
+        (canonTable === 'staff_members' && !canSessionAccessHrIds(session, 'read')) || (
+          perms.roleKey !== 'Owner' &&
+          !canCreateTableRecord(perms, canonTable) &&
+          !canEditExistingTableRecord(perms, canonTable) &&
+          !(perms.voidData && perms.roleKey === 'Supervisor')
+        )
+      )
     ) {
       return jsonResponse({ ok: false, error: 'Role permission: seat cannot modify records in this table.' }, 403);
     }
@@ -4574,6 +4589,10 @@ export async function handleRecordsPost(request, env, session, body) {
         return jsonResponse({ ok: false, error: 'Row-level security: unauthorized industry counterparty write.' }, 403);
       }
     }
+  }
+
+  if (canonTable === 'staff_members' && !canSessionAccessHrIds(session, 'read')) {
+    return jsonResponse({ ok: false, error: 'Role permission: seat cannot modify records in this table.' }, 403);
   }
 
   let recordToWrite = record;
@@ -10388,6 +10407,7 @@ function expandDeltaMfgPatch(incomingDoc, prevDoc) {
 export function scopedSeatSeesCrRow(session, tableKey, r) {
   if (!r || typeof r !== 'object') return false;
   const canonTable = CR_KEY_TO_TABLE[tableKey] || tableKey;
+  if (canonTable === 'staff_members' && !canSessionAccessHrIds(session, 'read')) return false;
   if (GLOBAL_RATE_TABLES.has(canonTable)) return true;
   if (UNIVERSAL_UNIQUE_TABLES.has(canonTable)) return canAccessUniversalGeoRow(session, canonTable, r);
   const co = String(r.company || '').trim();
@@ -10696,6 +10716,10 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         continue;
       }
       const canonTable = CR_KEY_TO_TABLE[k] || k;
+      if (canonTable === 'staff_members' && !canSessionAccessHrIds(session, 'read')) {
+        incomingDoc.customRecords[k] = Array.isArray(prevCr[k]) ? prevCr[k] : [];
+        continue;
+      }
       const pList = Array.isArray(prevCr[k]) ? prevCr[k] : [];
       const iList = Array.isArray(incomingDoc.customRecords[k]) ? incomingDoc.customRecords[k] : [];
       const pMap = new Map();
@@ -12802,6 +12826,9 @@ export async function handlePhoneScan(request, env, url, body, session) {
     if (reqCo && !isOwnerOrFullGroupSession(session) && !canAccessCompany(session, reqCo) && !canAccessSentinelScope(session, reqCo)) {
       return jsonResponse({ ok: false, error: 'Row-level security: unauthorized entity scope.' }, 403);
     }
+    if (!canSessionAccessHrIds(session, 'write')) {
+      return jsonResponse({ ok: false, error: 'Role permission: unauthorized staff identity scan initiation.' }, 403);
+    }
     if (existing) {
       return jsonResponse({ ok: false, error: 'Session id already exists.' }, 409);
     }
@@ -13005,15 +13032,52 @@ function buildSafeRawBlobHeaders(rawMime) {
   return headers;
 }
 
+function canSessionAccessHrIds(session, mode = 'read') {
+  if (!session || session.locked || session.kioskLocked) return false;
+  if (String(session.status || '').trim().toLowerCase() === 'suspended') return false;
+  if (/^kiosk_/i.test(String(session.sub || ''))) return false;
+  let cp = session.custom_perms;
+  if (typeof cp === 'string' && cp.trim()) {
+    try { cp = JSON.parse(cp); } catch (_) { cp = null; }
+  }
+  if (!cp || typeof cp !== 'object' || Array.isArray(cp)) cp = {};
+  if (cp.tables && typeof cp.tables === 'object' && cp.tables.staff_members === false) return false;
+  const perms = getSessionWritePerms(session);
+  if (mode === 'write') {
+    if (!perms || !canEditExistingTableRecord(perms, 'staff_members')) return false;
+  }
+  if (isOwnerOrFullGroupSession(session) || perms.roleKey === 'Full Access (Owner)') return true;
+  if (perms.roleKey === 'Sales') return false;
+  const rawPbi = String(session.pbi_access != null ? session.pbi_access : (session.pbi || '')).trim().toLowerCase();
+  if (perms.roleKey === 'Custom' || rawPbi === 'custom') {
+    const rights = (cp.rights && typeof cp.rights === 'object') ? cp.rights : {};
+    const dashes = (cp.dashboards && typeof cp.dashboards === 'object') ? cp.dashboards : {};
+    const readOps = perms.roleKey === 'Custom'
+      ? Boolean(rights.read_ops)
+      : (Object.prototype.hasOwnProperty.call(rights, 'read_ops') ? Boolean(rights.read_ops) : true);
+    return Boolean(readOps || dashes.dash_payroll_hr || perms.enterPayrollJv || perms.enterMaster);
+  }
+  return true;
+}
+
 export async function handleBlobs(request, env, session, url, body) {
   if (!env || !env.DB) return jsonResponse({ ok: false, error: 'Storage unavailable' }, 503);
   if (!session) return jsonResponse({ ok: false, error: 'Authentication required' }, 401);
+  await getTableColumns(env.DB, 'document_blobs');
 
   if (request.method === 'GET') {
     const blobId = String(url.searchParams.get('id') || '').trim();
     if (!blobId) return jsonResponse({ ok: false, error: 'Missing blob id' }, 400);
     const meta = await env.DB.prepare('SELECT * FROM document_blobs WHERE blob_id = ?1').bind(blobId).first();
     if (!meta) return jsonResponse({ ok: true, found: false });
+    if (String(meta.doc_scope || '').trim().toLowerCase() === 'hr_id') {
+      if (isDemoHeader(request)) {
+        return jsonResponse({ ok: false, error: 'Demo sandbox cannot access staff identity documents' }, 403);
+      }
+      if (!canSessionAccessHrIds(session, 'read')) {
+        return jsonResponse({ ok: false, error: 'Role permission: unauthorized staff identity attachment access' }, 403);
+      }
+    }
     if (!isOwnerOrFullGroupSession(session) && (!meta.company || !canAccessCompany(session, meta.company))) {
       return jsonResponse({ ok: false, error: 'Unauthorized entity attachment' }, 403);
     }
@@ -13041,6 +13105,7 @@ export async function handleBlobs(request, env, session, url, body) {
           found: true,
           id: blobId,
           mimeType: meta.mime_type || 'image/jpeg',
+          docScope: meta.doc_scope || '',
           dataUrl: `data:${meta.mime_type || 'image/jpeg'};base64,${b64}`,
           storage: 'r2'
         });
@@ -13061,6 +13126,7 @@ export async function handleBlobs(request, env, session, url, body) {
         found: true,
         id: blobId,
         mimeType: meta.mime_type || 'image/jpeg',
+        docScope: meta.doc_scope || '',
         dataUrl: `data:${meta.mime_type || 'image/jpeg'};base64,${meta.data_b64}`,
         storage: 'd1'
       });
@@ -13073,7 +13139,10 @@ export async function handleBlobs(request, env, session, url, body) {
   if (request.method === 'DELETE') {
     const blobId = String(url.searchParams.get('id') || (body && body.id) || '').trim();
     if (!blobId) return jsonResponse({ ok: false, error: 'Missing blob id' }, 400);
-    const meta = await env.DB.prepare('SELECT r2_key, company FROM document_blobs WHERE blob_id = ?1').bind(blobId).first();
+    const meta = await env.DB.prepare('SELECT r2_key, company, doc_scope FROM document_blobs WHERE blob_id = ?1').bind(blobId).first();
+    if (meta && String(meta.doc_scope || '').trim().toLowerCase() === 'hr_id' && !canSessionAccessHrIds(session, 'write')) {
+      return jsonResponse({ ok: false, error: 'Role permission: unauthorized staff identity attachment delete' }, 403);
+    }
     if (meta && !isOwnerOrFullGroupSession(session) && (!meta.company || !canAccessCompany(session, meta.company))) {
       return jsonResponse({ ok: false, error: 'Unauthorized entity attachment delete' }, 403);
     }
@@ -13088,6 +13157,7 @@ export async function handleBlobs(request, env, session, url, body) {
   const blobId = String((body && body.id) || '').trim().slice(0, 128);
   const safeBlobId = blobId.replace(/[^a-zA-Z0-9_.:-]/g, '_');
   const dataUrl = String((body && body.dataUrl) || '');
+  const reqScope = String((body && (body.docScope || body.doc_scope)) || '').trim().toLowerCase() === 'hr_id' ? 'hr_id' : '';
   let company = canonicalizeCompanyName(String((body && body.company) || '').trim());
   if (!company || !isKnownCanonicalCompany(company)) {
     const sessCos = parseAllowedCompanies(session && session.companies).filter(c => c !== '*');
@@ -13100,8 +13170,12 @@ export async function handleBlobs(request, env, session, url, body) {
   if (!isOwnerOrFullGroupSession(session) && (!company || !canAccessCompany(session, company))) {
     return jsonResponse({ ok: false, error: 'Unauthorized entity attachment upload' }, 403);
   }
+  const exBlob = await env.DB.prepare('SELECT company, doc_scope FROM document_blobs WHERE blob_id = ?1').bind(blobId).first();
+  const effScope = (reqScope === 'hr_id' || (exBlob && String(exBlob.doc_scope || '').trim().toLowerCase() === 'hr_id')) ? 'hr_id' : '';
+  if (effScope === 'hr_id' && !canSessionAccessHrIds(session, 'write')) {
+    return jsonResponse({ ok: false, error: 'Role permission: unauthorized staff identity attachment upload' }, 403);
+  }
   if (!isOwnerOrFullGroupSession(session)) {
-    const exBlob = await env.DB.prepare('SELECT company FROM document_blobs WHERE blob_id = ?1').bind(blobId).first();
     if (exBlob && (!exBlob.company || !canAccessCompany(session, exBlob.company))) {
       return jsonResponse({ ok: false, error: 'Cannot overwrite another entity attachment' }, 403);
     }
@@ -13109,6 +13183,9 @@ export async function handleBlobs(request, env, session, url, body) {
 
   const [prefix, b64Data] = dataUrl.split(';base64,');
   const mimeType = String(prefix.replace(/^data:/i, '') || 'image/jpeg').slice(0, 100);
+  if (/svg|xml|html|javascript/i.test(mimeType)) {
+    return jsonResponse({ ok: false, error: 'Unsupported attachment MIME type' }, 400);
+  }
   const approxBytes = Math.floor((b64Data.length * 3) / 4);
   if (approxBytes > 8 * 1024 * 1024) {
     return jsonResponse({ ok: false, error: 'Attachment exceeds 8 MB limit' }, 413);
@@ -13129,10 +13206,10 @@ export async function handleBlobs(request, env, session, url, body) {
       httpMetadata: { contentType: mimeType }
     });
     await env.DB.prepare(
-      `INSERT OR REPLACE INTO document_blobs (blob_id, mime_type, company, size_bytes, r2_key, data_b64, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, '', ?6)`
-    ).bind(blobId, mimeType, company, bytes.byteLength, r2Key, nowIso).run();
-    return jsonResponse({ ok: true, id: blobId, storage: 'r2', sizeBytes: bytes.byteLength });
+      `INSERT OR REPLACE INTO document_blobs (blob_id, mime_type, company, doc_scope, size_bytes, r2_key, data_b64, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7)`
+    ).bind(blobId, mimeType, company, effScope, bytes.byteLength, r2Key, nowIso).run();
+    return jsonResponse({ ok: true, id: blobId, docScope: effScope, storage: 'r2', sizeBytes: bytes.byteLength });
   }
 
   // Automatic D1 fallback when R2 bucket is not yet activated (up to 1.4 MB)
@@ -13140,10 +13217,10 @@ export async function handleBlobs(request, env, session, url, body) {
     return jsonResponse({ ok: false, error: 'Enable R2 bucket for attachments larger than 1.4 MB' }, 413);
   }
   await env.DB.prepare(
-    `INSERT OR REPLACE INTO document_blobs (blob_id, mime_type, company, size_bytes, r2_key, data_b64, created_at)
-     VALUES (?1, ?2, ?3, ?4, '', ?5, ?6)`
-  ).bind(blobId, mimeType, company, approxBytes, b64Data, nowIso).run();
-  return jsonResponse({ ok: true, id: blobId, storage: 'd1', sizeBytes: approxBytes });
+    `INSERT OR REPLACE INTO document_blobs (blob_id, mime_type, company, doc_scope, size_bytes, r2_key, data_b64, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7)`
+  ).bind(blobId, mimeType, company, effScope, approxBytes, b64Data, nowIso).run();
+  return jsonResponse({ ok: true, id: blobId, docScope: effScope, storage: 'd1', sizeBytes: approxBytes });
 }
 
 export async function handleShowcaseLead(request, env, body) {
