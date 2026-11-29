@@ -507,6 +507,78 @@ def main() -> int:  # noqa: PLR0915
         finally:
             (D / "build" / "sync_app.py").unlink(missing_ok=True)
 
+        # 10c. drive --auto-drop isolates and drops a single named-gate failing entry and ships the clean entry
+        e_good = join(1, "ad_good")
+        bad_gate = ga
+        e_bad = join(2, "ad_bad", gates=(bad_gate,))
+        tick()
+        fail[f"gates:{bad_gate}"] = 2
+        (st_def, msg_def), _ = said(RB.drive, D, holder="driver", poll_s=0)
+        check(
+            st_def == "FAILED" and "stopped at step gates" in msg_def
+            and V.entry(S[0], e_bad["id"]).get("state") == "waiting",
+            "drive without --auto-drop stops and keeps lock on gate failure",
+        )
+        quiet(RB.abort, D)
+        fail[f"gates:{bad_gate}"] = 2
+        tick()
+        (st_ad, msg_ad), out_ad = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True)
+        check(
+            st_ad == "EMPTY"
+            and f"[drive] auto-drop {e_bad['id']}:" in out_ad
+            and V.entry(S[0], e_good["id"]).get("state") == "shipped"
+            and V.entry(S[0], e_bad["id"]).get("state") == "left_out"
+            and bad_gate in str(V.entry(S[0], e_bad["id"]).get("note") or ""),
+            "drive --auto-drop isolates failing named gate, moves offender to left_out, and ships remaining batch",
+        )
+
+        # 10d. drive --auto-drop isolates entries[0] on step=='sync' gate failure; never drops on deploy failure
+        put(D / "build" / "verify_iso.py", (
+            "import pathlib, sys\n"
+            "app = pathlib.Path(__file__).resolve().parent.parent.parent / 'isabi-app'\n"
+            "sys.exit(1 if (app / 'js' / 'iso_bad.js').exists() else 0)\n"
+        ))
+        git(D, "add", "build/verify_iso.py")
+        git(D, "commit", "-q", "-m", "add verify_iso.py on main")
+        git(D, "push", "-q", "origin", "HEAD:main")
+        e_iso_bad = join(1, "iso_bad")
+        e_iso_ok = join(2, "iso_ok")
+        tick()
+        real_fake_exec = RB._lead_exec
+
+        def sync_iso_fail_exec(unit, log, env, cwd):
+            rc = real_fake_exec(unit, log, env, cwd)
+            if unit["key"] == "sync" and (cwd.parent / "isabi-app" / "js" / "iso_bad.js").exists():
+                log.write_text("ERROR: release gate isabi/build/verify_iso.py failed (exit 1) in sync_app.py!\n", encoding="utf-8")
+                return 1
+            return rc
+
+        RB._lead_exec = sync_iso_fail_exec
+        try:
+            (st_iso, _msg_iso), out_iso = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True)
+        finally:
+            RB._lead_exec = real_fake_exec
+        check(
+            st_iso == "EMPTY"
+            and f"[drive] auto-drop {e_iso_bad['id']}:" in out_iso
+            and "isabi/build/verify_iso.py failed (isolated)" in str(V.entry(S[0], e_iso_bad["id"]).get("note") or "")
+            and V.entry(S[0], e_iso_bad["id"]).get("state") == "left_out"
+            and V.entry(S[0], e_iso_ok["id"]).get("state") == "shipped",
+            "drive --auto-drop isolates failing sync_app.py gate to entries[0] (not blind last-merged) and ships entries[1]",
+        )
+        e_dep = join(1, "ad_deploy")
+        tick()
+        fail["deploy"] = 1
+        (st_dep, msg_dep), _ = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True)
+        fail.clear()
+        check(
+            st_dep == "FAILED" and "stopped at step deploy" in msg_dep
+            and V.entry(S[0], e_dep["id"]).get("state") == "waiting",
+            "drive --auto-drop refuses to drop when failure happens at deploy",
+        )
+        quiet(RB.abort, D)
+        quiet(RB.leave, S[0], e_dep["id"])
+
         # 11. wiring
         check(V.exits(RB.main, ["drive"]) == 2 and V.exits(RB.main, ["lead", "--max", "few"]) == 2,
               "the CLI refuses drive without --holder and a limit that is not a number (exit 2)")
