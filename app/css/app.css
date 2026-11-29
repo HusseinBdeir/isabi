@@ -29187,6 +29187,143 @@ label.exp-inline-bar-lbl {
     padding: 0 7px;
   }
 }
+/* Clone + Delete sit together at the end of the card control bar */
+.att-card-act-grp {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.att-card-clone-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  min-width: 22px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.att-card-clone-btn svg.ic {
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+}
+.att-card-clone-btn:not(:disabled):hover,
+.att-card-clone-btn:not(:disabled):focus-visible {
+  border-color: var(--brass);
+  background: var(--brass-tint);
+  color: var(--brass-strong);
+  outline: none;
+}
+:root[data-theme="dark"] .att-card-clone-btn:not(:disabled):hover,
+:root[data-theme="dark"] .att-card-clone-btn:not(:disabled):focus-visible {
+  color: var(--brass);
+}
+@media (pointer: coarse) {
+  .att-card-clone-btn {
+    height: 30px;
+    min-width: 30px;
+    padding: 0 7px;
+  }
+}
+.att-clone-src {
+  font-size: 12px;
+  font-weight: 600;
+  margin-inline-start: 6px;
+}
+/* Who a shift / policy delete moves, shown while Delete is armed (#attDelImpactPop) */
+.att-del-impact-pop {
+  position: fixed;
+  z-index: 2600;
+  width: min(320px, calc(100vw - 32px));
+  max-height: min(360px, calc(100vh - 32px));
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--crit) 38%, var(--line));
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 12px 32px rgba(15, 30, 56, 0.16), 0 2px 6px rgba(15, 30, 56, 0.06);
+  font-size: 12px;
+  line-height: 1.4;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.att-del-imp-head {
+  font-weight: 700;
+  color: var(--ink);
+}
+.att-del-imp-n {
+  color: var(--crit);
+}
+.att-del-imp-grp {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.att-del-imp-to {
+  color: var(--ink-2);
+}
+.att-del-imp-to strong,
+.att-del-imp-note strong {
+  color: var(--ink);
+}
+.att-del-imp-co {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.att-del-imp-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.att-del-imp-name,
+.att-del-imp-more {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.att-del-imp-more {
+  color: var(--muted);
+  font-weight: 600;
+}
+.att-del-imp-note {
+  color: var(--ink-2);
+}
+.att-del-imp-note.is-def {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--brass) 10%, var(--surface));
+}
+.att-del-imp-hint {
+  color: var(--muted);
+  font-size: 11px;
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+@media print {
+  .att-del-impact-pop {
+    display: none !important;
+  }
+}
 .att-card-foot-end {
   display: inline-flex;
   align-items: center;
@@ -45057,6 +45194,91 @@ g.hub-drill-bar.reg-drill-armed .pbi-col-hit { fill: rgba(192, 137, 47, 0.16); s
   background: var(--bg-card);
   color: var(--ink);
 }
+.form-field[hidden],
+.sfe-ns-field[hidden],
+.staff-cond-toggles-bar[hidden],
+.staff-cond-chk[hidden],
+.insp-emp-identity-bar[hidden] {
+  display: none !important;
+}
+.staff-cond-toggles-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 8px 12px;
+  margin: 4px 0;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.staff-cond-toggles-bar.span-3 {
+  grid-column: 1 / -1;
+}
+.sfe-cond-toggles-bar {
+  grid-column: 1 / -1;
+}
+.staff-cond-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.staff-cond-chk input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent, #b45309);
+  flex-shrink: 0;
+}
+.insp-emp-identity-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12.5px;
+  color: var(--ink);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.insp-emp-identity-bar > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+@media (max-width: 640px) {
+  .staff-cond-toggles-bar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+  .insp-emp-identity-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .insp-emp-identity-bar .btn {
+    width: 100%;
+  }
+}
 #hrPackBordereauDoc .hr-bordereau-kpis {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -46444,6 +46666,154 @@ td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-hr-pack-inline-btn {
 }
 .co-override-popover[hidden] {
   display: none !important;
+}
+
+/* Staff count on Work Shift / Attendance & OT Policy cards: a real button laid over the card's own
+   count (which stays as an invisible placeholder so the head keeps its layout). Offsets = card border
+   (1px) + card padding (11px 12px). A disabled card (read-only seat) still lets you see who is on it. */
+.att-staff-cnt-ph {
+  visibility: hidden;
+}
+.att-staff-cnt-btn {
+  --att-accent: var(--brass);
+  position: absolute;
+  top: 12px;
+  inset-inline-end: 13px;
+  z-index: 2;
+  appearance: none;
+  font-family: inherit;
+  line-height: normal;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease;
+}
+.att-staff-cnt-btn[data-tone="amber"] { --att-accent: #C0892F; }
+.att-staff-cnt-btn[data-tone="indigo"] { --att-accent: #2356A8; }
+.att-staff-cnt-btn[data-tone="sapphire"] { --att-accent: #3B82C4; }
+.att-staff-cnt-btn[data-tone="emerald"] { --att-accent: #1F7A4C; }
+.att-staff-cnt-btn[data-tone="rose"] { --att-accent: #C8333B; }
+:root[data-theme="dark"] .att-staff-cnt-btn[data-tone="amber"] { --att-accent: #D9A54A; }
+:root[data-theme="dark"] .att-staff-cnt-btn[data-tone="indigo"] { --att-accent: #5B9CF0; }
+:root[data-theme="dark"] .att-staff-cnt-btn[data-tone="sapphire"] { --att-accent: #63A8EA; }
+:root[data-theme="dark"] .att-staff-cnt-btn[data-tone="emerald"] { --att-accent: #3DB36A; }
+:root[data-theme="dark"] .att-staff-cnt-btn[data-tone="rose"] { --att-accent: #E25A61; }
+.att-staff-cnt-btn:hover,
+.att-staff-cnt-btn[aria-expanded="true"] {
+  border-color: var(--att-accent);
+  color: var(--ink);
+  opacity: 1;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--att-accent) 18%, transparent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.att-staff-cnt-btn:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 2px;
+}
+/* follow the card's 1px hover lift so the count never looks detached */
+.att-template-cell:has(> .policy-group-card:not(:disabled):hover) > .att-staff-cnt-btn,
+.shift-type-card-slot:has(> .shift-type-card:not(:disabled):hover) > .att-staff-cnt-btn {
+  transform: translateY(-1px);
+}
+.att-staff-pop-search {
+  padding: 8px 12px 0;
+}
+.att-staff-pop-search input {
+  width: 100%;
+  box-sizing: border-box;
+}
+.att-staff-pop-list {
+  gap: 5px;
+}
+.att-staff-pop-row {
+  padding: 5px 8px 5px 10px;
+}
+.att-staff-pop-row .co-ov-row-info {
+  gap: 1px;
+}
+.att-staff-pop-row.is-ended {
+  opacity: 0.62;
+}
+.att-staff-pop-pick {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 auto;
+  cursor: pointer;
+}
+.att-staff-pop-pick input {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--brass);
+}
+.att-staff-pop-pick input:disabled + .co-ov-row-info {
+  cursor: default;
+}
+.att-staff-pop-ended {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 10.3px;
+  font-weight: 700;
+}
+.att-staff-pop-foot {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.att-staff-pop-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+}
+.att-staff-pop-all b {
+  color: var(--muted);
+  font-weight: 700;
+}
+.att-staff-pop-move {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+  min-width: 0;
+}
+.att-staff-pop-select {
+  min-width: 0;
+  max-width: 220px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong, var(--line));
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}
+.att-staff-pop-note {
+  padding: 0 12px 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+@media (max-width: 768px) {
+  .att-staff-pop-move {
+    width: 100%;
+    margin-inline-start: 0;
+  }
+  .att-staff-pop-select {
+    flex: 1 1 auto;
+    max-width: none;
+    height: 36px;
+  }
+}
+@media print {
+  .att-staff-cnt-ph {
+    visibility: visible;
+  }
 }
 .co-ov-head {
   display: flex;

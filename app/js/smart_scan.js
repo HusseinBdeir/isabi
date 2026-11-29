@@ -3300,7 +3300,10 @@
       ? D.findNearPartyMatch(rawStr, candidates, { kind, company: co, ind })
       : null;
     if (nearMatch && norm(nearMatch) !== norm(rawStr)) {
-      const prefixKey = `One letter off existing ${kindLbl}:`;
+      // Same name under a title or legal suffix ("Eng. X" / "X SARL") reads as a match, not a typo.
+      const isCoreHit = typeof D.partyNamesShareCleanCore === 'function' && D.partyNamesShareCleanCore(rawStr, nearMatch);
+      const prefixKey = isCoreHit ? `Matches existing ${kindLbl}:` : `One letter off existing ${kindLbl}:`;
+      const connectorKey = isCoreHit ? 'maps to' : 'matches';
       return {
         type: 'party',
         kind,
@@ -3310,8 +3313,8 @@
         suggested: nearMatch,
         isAlias: false,
         prefixKey,
-        connectorKey: 'matches',
-        text: `${prefixKey} "${rawStr}", matches "${nearMatch}"`
+        connectorKey,
+        text: `${prefixKey} "${rawStr}", ${connectorKey} "${nearMatch}"`
       };
     }
     return null;
