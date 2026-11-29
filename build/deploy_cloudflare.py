@@ -1293,6 +1293,26 @@ def upload_r2_private_seeds(env: dict, r2_enabled: bool, *, force_r2_seeds: bool
                 save_edge_meta(meta)
 
 
+def ensure_r2_record_year_files(env: dict, acct_id: str, manifest: dict | None, repo_dir: pathlib.Path | None = None) -> None:
+    """The records seed by year, beside the whole file in the vault (build/seed_parts_r2.py). Best effort: a
+    release never stops here, and without year files a device reads the whole records seed as before."""
+    try:
+        root = repo_dir or ISABI_ROOT
+        want = str((manifest or {}).get("recordsHash") or "")
+        src, _sha = _find_matching_local_seed_file("records", want, root, _resolve_app_js_dir(root))
+        if src is None:
+            print(f"Year files: no local records seed {want or '?'} on this PC; the vault is left as it is.")
+            return
+        import seed_parts_r2
+
+        app_repo = resolve_app_repo_dir(root)
+        seed_parts_r2.ensure_year_files(
+            sys.modules[__name__], env, src, app_dir=app_repo or src.parent.parent, acct=acct_id, manifest=manifest, repo_dir=root
+        )
+    except Exception as exc:
+        print(f"WARN: year files skipped ({exc}); devices read the whole records seed.")
+
+
 def stage_r2_private_seeds(
     env: dict,
     *,
@@ -3244,6 +3264,7 @@ def main(argv: list[str] | None = None):
                 ISABI_ROOT,
                 auto_upload_local=True,
             )
+            ensure_r2_record_year_files(env, acct_id, pages_manifest, ISABI_ROOT)
             apply_d1_schema_for_pages_only(env)
         except BaseException:
             _release_new_lock_on_early_abort()
@@ -3272,6 +3293,7 @@ def main(argv: list[str] | None = None):
         ensure_pages_project(env)
         upload_secrets(env, rotate_secrets=args.rotate_secrets)
         upload_r2_private_seeds(env, r2_ok, force_r2_seeds=args.force_r2_seeds)
+        ensure_r2_record_year_files(env, acct_id, pre_manifest, ISABI_ROOT)
         seed_remote_d1(
             env,
             force_schema=args.force_schema,

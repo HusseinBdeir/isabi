@@ -113,6 +113,10 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_mobile_popovers.mjs", "node"),       # mobile/tablet/desktop popover bounds, .geo-place-menu & iOS visualViewport fit
     ("isabi", "build/verify_period_close_routes.py", "python"),      # PERIOD_CLOSE_STUDIO_VIEWS & HOLDING_CLOSE_GATE_VIEWS match verify_live_parity.mjs
     ("isabi", "build/verify_r2_seed_parity.py", "python"),           # seed_manifest.js, demo seeds, and R2 seed hash parity guard
+    ("isabi-app", "build/verify_seed_parts.py", "python"),           # records seed by year: the year files reassemble to the whole file; a closed year keeps its bytes
+    ("isabi-app", "build/verify_seed_parts_e2e.mjs", "node"),        # records seed by year in the worker and the real app: only the changed year is downloaded; whole file when anything does not fit
+    ("isabi", "build/verify_seed_parts_edge.mjs", "node"),           # GET /api/seed/rhead and /rpart: that object or a 404, session only, the three whole seeds unchanged
+    ("isabi", "build/verify_seed_parts_r2.py", "python"),            # year files in the vault: years first, head last and only when the years are seen; clean-up deletes nothing when unsure
     ("isabi", "build/verify_sync_delta_edge.mjs", "node"),         # 64MB unstick /sync gate, shift-backfill prune parity & deltaSyncV1 + RLS
     ("isabi", "build/verify_row_sync_edge.mjs", "node"),           # row sync: changed entries only, index rebuilds itself, RLS, live entries without edit history
     ("isabi-app", "build/verify_row_sync_e2e.mjs", "node"),          # row sync in the browser against the real Edge code: partial reads, own save, conflict, fallback
