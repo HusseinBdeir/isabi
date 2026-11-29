@@ -29075,18 +29075,40 @@ label.exp-inline-bar-lbl {
 .att-template-cell.is-drop-after::after {
   inset-inline-end: -5px;
 }
-.att-card-ctrl-bar {
-  display: flex;
+/* In-card tools (owner 2026-11-29): reorder, delete and share sit inside the card footer,
+   bottom-end beside the chevron, as one quiet cluster. They are siblings of the card button
+   (never nested), positioned over the footer spacer `.att-card-act-spacer.has-tools`. Widths:
+   fine pointer shift 142px / policy 112px; coarse pointer shift 176px / policy 140px.
+   Cards keep a 188px floor (240px on touch; .shift-types-strip / .policy-groups-strip) so the
+   toolbar never reaches the card's start edge. */
+.att-card-tools {
+  position: absolute;
+  bottom: 12px;
+  inset-inline-end: 43px;
+  z-index: 2;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
-  padding: 0 2px;
+  height: 24px;
+}
+.att-card-tools > .stc-share-btn {
+  position: static;
+}
+.att-card-ctrl-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   min-height: 24px;
+  transition: opacity 0.16s ease;
 }
 .att-card-ord-grp {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  overflow: hidden;
   direction: ltr;
 }
 .att-card-ord-btn,
@@ -29096,18 +29118,29 @@ label.exp-inline-bar-lbl {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 22px;
-  min-width: 22px;
-  padding: 0 5px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--ink-2);
+  padding: 0;
   font-family: inherit;
   font-size: 10.5px;
   font-weight: 700;
   cursor: pointer;
   transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.att-card-ord-btn {
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-2);
+}
+.att-card-del-btn {
+  height: 24px;
+  min-width: 24px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
 }
 .att-card-ord-btn svg.ic,
 .att-card-del-btn svg.ic {
@@ -29117,20 +29150,15 @@ label.exp-inline-bar-lbl {
 }
 .att-card-ord-btn:not(:disabled):hover,
 .att-card-ord-btn:not(:disabled):focus-visible {
-  border-color: var(--brass);
   background: var(--brass-tint);
   color: var(--brass-strong);
   outline: none;
 }
-.att-card-del-btn {
-  color: #B91C1C;
-  border-color: color-mix(in srgb, var(--crit) 32%, var(--line));
-}
 .att-card-del-btn:not(:disabled):hover,
 .att-card-del-btn:not(:disabled):focus-visible {
   border-color: var(--crit);
-  background: color-mix(in srgb, var(--crit) 11%, var(--surface));
-  color: #991B1B;
+  background: color-mix(in srgb, var(--crit) 10%, var(--surface));
+  color: #B91C1C;
   outline: none;
 }
 .att-card-del-lbl {
@@ -29141,70 +29169,103 @@ label.exp-inline-bar-lbl {
   border-color: var(--crit);
   background: var(--crit);
   color: #FFFFFF;
-  padding: 0 7px;
+  padding: 0 8px;
 }
 .att-card-del-btn.armed .att-card-del-lbl {
   display: inline;
 }
-.att-card-ord-btn:disabled,
+.att-card-ctrl-bar:has(.att-card-del-btn.armed) .att-card-ord-grp,
+.att-card-ctrl-bar:has(.att-card-del-btn.armed) .att-card-clone-btn {
+  display: none;
+}
+.att-card-ord-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
 .att-card-del-btn:disabled {
-  opacity: 0.36;
+  opacity: 0.4;
   cursor: not-allowed;
 }
 .att-card-drag-grip {
-  font-size: 11px;
-  line-height: 1;
-  letter-spacing: -1px;
-  color: var(--muted);
+  --grip-dot: var(--muted);
+  display: inline-block;
+  flex-shrink: 0;
+  width: 8px;
+  height: 12px;
+  margin: 0 1px;
+  background-image: radial-gradient(circle, var(--grip-dot) 1px, transparent 1.4px);
+  background-size: 4px 4px;
+  background-repeat: repeat;
   cursor: grab;
   user-select: none;
-  padding: 2px 3px;
+}
+.att-card-drag-grip:hover {
+  --grip-dot: var(--brass);
 }
 .att-card-drag-grip:active {
   cursor: grabbing;
+}
+@media (hover: hover) and (pointer: fine) {
+  .att-card-ctrl-bar {
+    opacity: 0.55;
+  }
+  .att-template-cell:hover .att-card-ctrl-bar,
+  .att-card-ctrl-bar:focus-within,
+  .att-card-ctrl-bar:has(.att-card-del-btn.armed) {
+    opacity: 1;
+  }
 }
 :root[data-theme="dark"] .att-card-ord-btn:not(:disabled):hover,
 :root[data-theme="dark"] .att-card-ord-btn:not(:disabled):focus-visible {
   color: var(--brass);
 }
-:root[data-theme="dark"] .att-card-del-btn {
+:root[data-theme="dark"] .att-card-del-btn:not(:disabled):hover,
+:root[data-theme="dark"] .att-card-del-btn:not(:disabled):focus-visible {
   color: #FCA5A5;
-  border-color: rgba(239, 68, 68, 0.38);
+  border-color: rgba(239, 68, 68, 0.6);
+  background: rgba(239, 68, 68, 0.14);
 }
 :root[data-theme="dark"] .att-card-del-btn.armed {
   border-color: #EF4444;
   background: #B91C1C;
   color: #FFFFFF;
 }
+.pgc-foot {
+  flex-wrap: wrap;
+}
 @media (pointer: coarse) {
+  .att-card-tools {
+    height: 30px;
+  }
   .att-card-ctrl-bar {
     min-height: 30px;
   }
-  .att-card-ord-btn,
+  .att-card-ord-grp {
+    height: 30px;
+  }
+  .att-card-ord-btn {
+    width: 30px;
+    min-width: 30px;
+    height: 28px;
+  }
   .att-card-del-btn {
     height: 30px;
     min-width: 30px;
-    padding: 0 7px;
   }
 }
-/* Clone + Delete sit together at the end of the card control bar */
-.att-card-act-grp {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
+/* Clone sits between the reorder pill and Delete inside the in-card toolbar (.att-card-ctrl-bar) */
 .att-card-clone-btn {
   appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 22px;
-  min-width: 22px;
-  padding: 0 5px;
-  border-radius: 6px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border-radius: 7px;
   border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--ink-2);
+  background: var(--surface);
+  color: var(--muted);
   cursor: pointer;
   transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
 }
@@ -29228,7 +29289,7 @@ label.exp-inline-bar-lbl {
   .att-card-clone-btn {
     height: 30px;
     min-width: 30px;
-    padding: 0 7px;
+    padding: 0;
   }
 }
 .att-clone-src {
@@ -29345,6 +29406,12 @@ label.exp-inline-bar-lbl {
 .att-card-act-spacer.is-co-def {
   margin-inline-start: auto;
 }
+.att-card-act-spacer.has-tools {
+  width: 142px;
+}
+.att-card-act-spacer.has-tools.is-policy {
+  width: 112px;
+}
 .stc-share-btn {
   position: absolute;
   bottom: 12px;
@@ -29391,6 +29458,12 @@ label.exp-inline-bar-lbl {
     width: 30px;
     height: 30px;
   }
+  .att-card-act-spacer.has-tools {
+    width: 176px;
+  }
+  .att-card-act-spacer.has-tools.is-policy {
+    width: 140px;
+  }
   .stc-share-btn {
     width: 30px;
     height: 30px;
@@ -29405,9 +29478,14 @@ label.exp-inline-bar-lbl {
 
 .shift-types-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(172px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(188px, 1fr));
   gap: 9px;
   min-width: 0;
+}
+@media (pointer: coarse) {
+  .shift-types-strip {
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  }
 }
 .shift-type-card {
   appearance: none;
@@ -38648,9 +38726,14 @@ html[dir="rtl"] .ceo-pv-d {
 /* Policy & Perks Groups Catalog Strip */
 .policy-groups-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(172px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(188px, 1fr));
   gap: 9px;
   min-width: 0;
+}
+@media (pointer: coarse) {
+  .policy-groups-strip {
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  }
 }
 
 .policy-group-card {

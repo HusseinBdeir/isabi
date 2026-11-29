@@ -23747,7 +23747,7 @@
   function salesRuleHasMatPrice(r) {
     return Boolean(r && (isNoMatChargeRule(r) || Number(r.unit_price || r.price || 0) > 0 || ruleIndiffPrice(r) != null));
   }
-  function resolveListPriceRuleRate(lpRule, fallbackLp, baseUom, targetUom, tonFactor) {
+  function resolveListPriceRuleRate(lpRule, fallbackLp, baseUom, targetUom, tonFactor, convOpts) {
     const lpUnit = (lpRule && lpRule.unit) ? lpRule.unit : (baseUom || 'm³');
     const isFlat = /^truck$/i.test(String(lpUnit || '').trim());
     const raw = lpRule
@@ -23755,8 +23755,8 @@
       : (fallbackLp != null ? Number(fallbackLp) : null);
     if (raw == null || !Number.isFinite(raw) || !(raw > 0)) return { rate: null, isFlat: false, converted: false, note: '' };
     if (isFlat) return { rate: round2(raw), isFlat: true, converted: false, note: 'Per Truck Load' };
-    const conv = convertRateForTicketUom(raw, lpUnit, targetUom || lpUnit, tonFactor);
-    return { rate: Number(conv.rate || 0), isFlat: false, converted: Boolean(conv.converted), note: String(conv.note || '') };
+    const conv = convertRateForTicketUom(raw, lpUnit, targetUom || lpUnit, tonFactor, convOpts);
+    return { rate: Number(conv.rate || 0), isFlat: false, converted: Boolean(conv.converted), note: String(conv.note || ''), needsTruckSize: Boolean(conv.needsTruckSize) };
   }
   function signedLegAmount(gross, disc = 0) {
     const g = round2(gross);
@@ -23810,19 +23810,24 @@
     const ov = Array.isArray(rec.admin_overrides) ? rec.admin_overrides : [];
     return ov.includes(leg === 'trans' ? 'f_transunitprice' : 'f_unitprice') ? pick : '';
   }
-  // 360 Modify drawer selects for the same choice (number-locked for Words-Only seats via WORD_LOCK_NUMERIC_KEY_RE)
-  function inspLegBasisFields(row, isRaw) {
-    if (!row || row.removed_slip || (typeof isReturnTicket === 'function' && isReturnTicket(row))) return [];
-    if (!isRaw && String(row.sale_type || 'Delivery') === 'Unregistered') return [];
-    const uom = String(row.uom || 'm³').trim();
-    if (/^truck$/i.test(uom)) return [];
-    const opts = [['', 'As the Agreement'], ['truck', 'Per Truck Load'], ['qty', /^ton/i.test(uom) ? 'Per Ton' : 'Per m³']];
-    const out = [{ key: 'mat_basis', label: 'Material Rate Basis', type: 'select', options: opts, sec: 3, getVal: r => ticketLegBasisPick(r, 'mat') }];
-    const hasHaul = isRaw
-      ? !(/^company|^supplier[-\s]*delivered/i.test(String(row.transport_by || '')) || (typeof isBundledRawTicket === 'function' && isBundledRawTicket(row)))
-      : String(row.sale_type || 'Delivery') === 'Delivery';
-    if (hasHaul) out.push({ key: 'trans_basis', label: 'Transport Rate Basis', type: 'select', options: opts, sec: 3, getVal: r => ticketLegBasisPick(r, 'trans') });
-    return out;
+  // 360 Modify drawer selects for the same choice: retired with rate typing on tickets (owner 2026-11-29). A basis
+  // already saved on a ticket keeps working through ticketLegBasisPick while its typed rate is kept.
+  function inspLegBasisFields() {
+    return [];
+  }
+  // 360 Modify drawer: ticket rates and the unit follow the price agreement (owner 2026-11-29), for every seat. An
+  // Unregistered (spot cash) sale keeps its typed price; any other ticket changes its unit from the ticket form (Edit),
+  // where the price is converted to the unit chosen.
+  function inspAgreementLock(row, kind, isRaw, leg) {
+    if (!row) return {};
+    if (!isRaw && String(row.sale_type || '') === 'Unregistered') return {};
+    // A Price Pending raw ticket takes its final supplier invoice cost (material leg), as in the entry form
+    if (isRaw && leg === 'mat' && row.price_pending) return {};
+    return {
+      agreementLocked: kind === 'uom'
+        ? 'The unit follows the price agreement · change it from the ticket form (Edit), where the price is converted'
+        : 'Rates come only from the price agreement · change the agreement to change this price'
+    };
   }
   // Drawer save: a basis choice marks that leg's rate as Admin-overridden (so backfill leaves it), "As the Agreement" clears it
   function applyInspLegBasisSave(row, editedKeySet, isRaw) {
@@ -25983,7 +25988,7 @@
         const uom = String(s.uom || baseUom || 'm³');
         const isTruckUom = /^truck$/i.test(uom);
         const tonFactor = resolveProductTonFactor(prod, s.product);
-        const trkRow = (anyCandidateTruckSize || activeSalesRule || activeTrRule) && s.truck
+        const trkRow = (anyCandidateTruckSize || activeSalesRule || activeTrRule || isTruckUom) && s.truck
           ? equipInfo(s.truck, s.company || 'WTC', false, { date: d, side: 'sales', customer: s.customer, site: isDelivery ? s.site : '', subTruck: s.wb_truck, owner: s.truck_owner })
           : null;
         const tsMatch = (anyCandidateTruckSize || (activeSalesRule && Number(activeSalesRule.truck_size) > 0) || (activeTrRule && Number(activeTrRule.truck_size) > 0))
@@ -26098,15 +26103,16 @@
               : (ruleIndiff
                   ? Number(ruleIndiffPrice(activeSalesRule) || 0)
                   : Number(activeSalesRule.unit_price ?? activeSalesRule.price ?? activeSalesRule.rate ?? 0));
-            const matConv = noMatCharge ? { rate: 0 } : (!ruleIndiff ? convertRateForTicketUom(rawRate, ruleMatUnit, uom, tonFactor) : { rate: round2(rawRate) });
-            const targetUp = noMatCharge ? 0 : Number(matConv.rate || 0);
+            const matConv = noMatCharge ? { rate: 0 } : (!ruleIndiff ? convertRateForTicketUom(rawRate, ruleMatUnit, uom, tonFactor, truckConvOptsFor(effCap, d, s, 'mat')) : { rate: round2(rawRate) });
+            // per-truck price from a per m3 / per Ton agreement keeps its truck-size tier adjustment, as in the form
+            const targetUp = noMatCharge ? 0 : Number((Number(matConv.rate || 0) + ((isTruckUom && matConv.converted && effCap > 0 && window.MFG_FORMS) ? Number((window.MFG_FORMS.matchTier(activeSalesRule, Number(effCap)) || {}).adj || 0) : 0)).toFixed(4));
             let tierObj = { tier: 0, adj: 0 };
             if (!matFlat && !noMatCharge && window.MFG_FORMS) {
               if (capForTier > 0) tierObj = window.MFG_FORMS.matchTier(activeSalesRule, Number(capForTier));
               else if (activeSalesRule.qty1 != null && !isPickup) tierObj = window.MFG_FORMS.matchTier(activeSalesRule, null);
             }
             const targetTier = (matFlat || noMatCharge) ? 0 : Number(tierObj.tier || 0);
-            const targetTierAdj = (matFlat || noMatCharge) ? 0 : Number(tierObj.adj || 0);
+            const targetTierAdj = (matFlat || noMatCharge || (isTruckUom && matConv.converted)) ? 0 : Number(tierObj.adj || 0);
             const targetRuleName = activeSalesRule.name || nextPriceRule;
             if ((targetUp > 0 || noMatCharge) && (
               Math.abs(nextUp - targetUp) > 1e-4
@@ -26124,7 +26130,7 @@
             }
           } else {
             const lpObj = s.product ? listPriceRule(s.company, s.product, d) : null;
-            const lpRes = resolveListPriceRuleRate(lpObj, s.product ? listPrice(s.product) : null, baseUom, uom, tonFactor);
+            const lpRes = resolveListPriceRuleRate(lpObj, s.product ? listPrice(s.product) : null, baseUom, uom, tonFactor, truckConvOptsFor(effCap, d, s, 'mat'));
             if (lpRes.rate != null && lpRes.rate > 0) {
               const targetUp = Number(lpRes.rate || 0);
               const matFlat = Boolean(!multiTruckMatS && (singleTruckUomMatS || lpRes.isFlat));
@@ -26168,7 +26174,7 @@
                   : (activeTrRule.trans_unit_price ?? activeTrRule.trans_price ?? 0)));
             const rawTr = baseTr + (bfFuelOn ? bfFuel.perUnit : 0);
             const trUnit = trSrcRule.rate_per || trSrcRule.unit || 'm³';
-            const trConv = !trIndiff ? convertRateForTicketUom(rawTr, trUnit, uom, tonFactor) : { rate: round2(rawTr) };
+            const trConv = !trIndiff ? convertRateForTicketUom(rawTr, trUnit, uom, tonFactor, truckConvOptsFor(effCap, d, s, 'trans')) : { rate: round2(rawTr) };
             const targetTp = Number(trConv.rate || 0);
             const trTierObj = (activeTrRule && !trFlat && capForTier > 0 && window.MFG_FORMS)
               ? window.MFG_FORMS.matchTier(activeTrRule, Number(capForTier))
@@ -26181,7 +26187,7 @@
               transLegChanged = true;
               rowChanged = true;
             }
-            if (bfFuelOn) bfFuelUnit = trIndiff ? bfFuel.perUnit : Number(convertRateForTicketUom(bfFuel.perUnit, trUnit, uom, tonFactor).rate || 0);
+            if (bfFuelOn) bfFuelUnit = trIndiff ? bfFuel.perUnit : Number(convertRateForTicketUom(bfFuel.perUnit, trUnit, uom, tonFactor, truckConvOptsFor(effCap, d, s, 'trans')).rate || 0);
           } else if (Math.abs(nextTp) > 1e-4 || nextTransFlat || Math.abs(nextTransTierAdj) > 1e-4) {
             nextTp = 0;
             nextTransFlat = false;
@@ -26334,7 +26340,7 @@
         const uom = String(r.uom || baseUom || 'm³');
         const isTruckUom = /^truck$/i.test(uom);
         const rawTonFactor = resolveProductTonFactor(prod, r.product);
-        const trkRow = (anyCandidateTruckSize || pRule || checkHaulLeg) && r.truck
+        const trkRow = (anyCandidateTruckSize || pRule || checkHaulLeg || isTruckUom) && r.truck
           ? equipInfo(r.truck, r.company || 'WTC', false, { date: d, side: 'raw', site: r.site, subTruck: r.wb_truck, owner: r.truck_owner })
           : null;
         const tsMatch = anyCandidateTruckSize
@@ -26441,9 +26447,10 @@
             const baseRate = ruleIndiff
               ? Number(ruleIndiffPrice(pRule) || 0)
               : Number(pRule.unit_price ?? pRule.price ?? pRule.rate ?? 0);
-            const matConv = !ruleIndiff ? convertRateForTicketUom(baseRate, rawMatUnit, uom, rawTonFactor, { signed: true }) : { rate: round2(baseRate) };
-            const targetUc = Number(matConv.rate || 0);
-            const matTier = (!matFlat && capForTier > 0 && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(pRule, Number(capForTier)) : { adj: 0 };
+            const matConv = !ruleIndiff ? convertRateForTicketUom(baseRate, rawMatUnit, uom, rawTonFactor, Object.assign({ signed: true }, truckConvOptsFor(effCap, d, r, 'mat'))) : { rate: round2(baseRate) };
+            // per-truck cost from a per m3 / per Ton agreement keeps its truck-size tier adjustment, as in the form
+            const targetUc = Number((Number(matConv.rate || 0) + ((isTruckUom && matConv.converted && effCap > 0 && window.MFG_FORMS) ? Number((window.MFG_FORMS.matchTier(pRule, Number(effCap)) || {}).adj || 0) : 0)).toFixed(4));
+            const matTier = (!matFlat && capForTier > 0 && window.MFG_FORMS && !(isTruckUom && matConv.converted)) ? window.MFG_FORMS.matchTier(pRule, Number(capForTier)) : { adj: 0 };
             const targetTierAdj = matFlat ? 0 : Number(matTier.adj || 0);
             const targetRuleName = pRule.name || nextPriceRule;
             const bundled = isBundledRawPriceRule(pRule);
@@ -26479,7 +26486,7 @@
             }
           } else {
             const lpRule = r.product ? listPriceRule(r.company, r.product, d) : null;
-            const lpRes = resolveListPriceRuleRate(lpRule, null, baseUom, uom, rawTonFactor);
+            const lpRes = resolveListPriceRuleRate(lpRule, null, baseUom, uom, rawTonFactor, truckConvOptsFor(effCap, d, r, 'mat'));
             if (lpRes.rate != null && lpRes.rate > 0) {
               const targetUc = Number(lpRes.rate || 0);
               const matFlat = Boolean(!multiTruckMatR && (singleTruckUomMatR || lpRes.isFlat));
@@ -26518,7 +26525,7 @@
               ? Number(ruleTransIndiffPrice(tRule) || 0)
               : Number(tRule.trans_unit_price ?? tRule.trans_price ?? tRule.unit_price ?? tRule.price ?? tRule.rate ?? 0);
             const trUnit = tRule.rate_per || tRule.unit || 'm³';
-            const trConv = !trIndiff ? convertRateForTicketUom(tRate, trUnit, uom, rawTonFactor, { signed: true }) : { rate: round2(tRate) };
+            const trConv = !trIndiff ? convertRateForTicketUom(tRate, trUnit, uom, rawTonFactor, Object.assign({ signed: true }, truckConvOptsFor(effCap, d, r, 'trans'))) : { rate: round2(tRate) };
             const targetTuc = Number(trConv.rate || 0);
             const haulTier = (!trFlat && capForTier > 0 && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(tRule, Number(capForTier)) : { adj: 0, transAdj: 0 };
             const targetTrTierAdj = trFlat ? 0 : Number(haulTier.transAdj || haulTier.adj || 0);
@@ -26661,7 +26668,10 @@
         const origUpLp = Number(s.unit_price || 0);
         const origPriceLp = Number(s.price || 0);
         const lpIsProdFlat = /^truck$/i.test(String(prodUomLp).trim()) && !/^truck$/i.test(String(sUomLp).trim());
-        const effLp = lpIsProdFlat ? round2(newLp) : Number(convertRateForTicketUom(newLp, prodUomLp, sUomLp, tfLp).rate || 0);
+        const trkLp = (s.truck && /^truck$/i.test(sUomLp)) ? equipInfo(s.truck, s.company, false, { date: d, side: 'sales', customer: s.customer, site: s.site }) : null;
+        const tsLp = trkLp ? resolveAgreementTruckSize({ company: s.company || 'WTC', side: 'sales', customer: s.customer, site: String(s.sale_type || 'Delivery') === 'Delivery' ? s.site : '', product: s.product, truckOwner: s.truck_owner, truckRow: trkLp, date: d, matchedRules: [] }) : null;
+        const capLp = (tsLp && tsLp.size > 0) ? Number(tsLp.size) : (trkLp && Number(trkLp.capacity) > 0 ? Number(trkLp.capacity) : 0);
+        const effLp = lpIsProdFlat ? round2(newLp) : Number(convertRateForTicketUom(newLp, prodUomLp, sUomLp, tfLp, truckConvOptsFor(capLp, d, s, 'mat')).rate || 0);
         const multiTruckLp = isMultiTruckSummaryLeg(sUomLp, qty, origUpLp, origPriceLp, disc, s.tier_adj);
         const singleTruckLp = /^truck$/i.test(String(sUomLp).trim()) && !multiTruckLp;
         s.unit_price = effLp;
@@ -116950,7 +116960,7 @@
 
           ${secHdr('2. Quantities & Amounts')}
           ${fld(`Quantity (<span id="lbl_uom">${initSalesUom}</span>) *`, inp('f_qty', 'number', '', 'step="0.01" min="0.01" inputmode="decimal"'), { id: 'wrap_f_qty', lockField: 'f_qty', lockReason: 'Locked to Truck Capacity (m³) when measured in m³; unlocked & blank when Unit = Ton so you can enter weighed tons', hintId: 'hint_qty', hint: '' })}
-          ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initSalesUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initSalesUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initSalesUom), { id: 'wrap_f_uom', hintId: 'hint_uom', hint: '' })}
+          ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initSalesUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initSalesUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initSalesUom), { id: 'wrap_f_uom', lockField: 'f_uom', lockReason: 'Locked to the unit of the price agreement', hintId: 'hint_uom', hint: '' })}
           ${fld('Customer-declared Qty', inp('f_extqty', 'number', '', 'step="0.01" min="0" inputmode="decimal" placeholder="Customer ticket qty"'), { id: 'wrap_f_extqty', hidden: true })}
           ${fld(`<span id="lbl_unitprice">Unit Price ($ / ${initSalesUom}) *</span> <span id="lbl_pricelock" hidden>—</span>`, inp('f_unitprice', 'number', '', 'step="0.01" min="0" inputmode="decimal" placeholder="Auto from Agreement..." readonly'), { id: 'wrap_f_unitprice', lockField: 'f_unitprice', lockReason: 'Locked on Pickup & Delivery to active Price Agreement or List Price', hintId: 'hint_price', hint: '' })}
           ${fld('<span id="lbl_mat_total">Material Total (USD) *</span>', inp('f_mat_total', 'number', '0.00', 'step="0.01" readonly'), { id: 'wrap_f_mat_total', lockField: 'f_mat_total', lockReason: 'Computed as Quantity × Unit Price + Tier Adjustment − Discount', hintId: 'hint_mat_total', hint: 'Qty × Unit Price + Tier Adj − Discount' })}
@@ -117053,7 +117063,7 @@
           <input type="hidden" id="f_raw_price_pending" value="0">
           ${fld('Discount ($)', inp('f_discount', 'number', pendRawEditRow ? Number(pendRawEditRow.discount || 0).toFixed(2) : '0.00', 'step="0.01" min="0" inputmode="decimal"'), { id: 'wrap_f_discount' })}
           ${fld(`Quantity (<span id="lbl_uom">${initRawUom}</span>) *`, inp('f_qty', 'number', pendRawEditRow ? String(pendRawEditRow.qty || '') : '', 'step="0.01" min="0.01" inputmode="decimal"'), { id: 'wrap_f_qty', lockField: 'f_qty', lockReason: 'Locked to Truck Capacity (m³) when measured in m³; unlocked & blank when Unit = Ton so you can enter weighed tons', hintId: 'hint_qty', hint: '' })}
-          ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initRawUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initRawUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill${initRawUom === 'Truck' ? ' active' : ''}" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initRawUom), { id: 'wrap_f_uom', ...(pendRawEditRow ? { lockField: 'f_uom', lockReason: 'Locked while entering final supplier invoice price' } : {}), hintId: 'hint_uom', hint: '' })}
+          ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initRawUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initRawUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill${initRawUom === 'Truck' ? ' active' : ''}" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initRawUom), { id: 'wrap_f_uom', lockField: 'f_uom', lockReason: pendRawEditRow ? 'Locked while entering final supplier invoice price' : 'Locked to the unit of the price agreement', hintId: 'hint_uom', hint: '' })}
           ${fld(
             `<span style="display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;flex-wrap:wrap"><span id="lbl_unitprice">Material Unit Cost ($ / ${initRawUom}) *</span> <span id="lbl_pricelock" hidden>-</span>${pendRawEditRow ? `<span class="badge badge-ok">Enter Final Price</span>` : `<span class="uom-quick-pills" id="rawPriceModePills"><button type="button" class="uom-qpill active" data-raw-price-mode="priced">Agreed / Priced</button><button type="button" class="uom-qpill" data-raw-price-mode="pending">Price Pending ($0)</button></span>`}</span>`,
             `<div id="rawPriceInputWrap">${inp('f_unitprice', 'number', '', `step="0.01" placeholder="${pendRawEditRow ? 'Enter final supplier unit cost ($) *' : 'Auto from Site Rule...'}" ${pendRawEditRow ? '' : 'readonly'}`)}</div><button type="button" class="exp-pending-banner" id="rawSwitchToPricedBtn" data-raw-price-mode="priced" hidden><strong>⏳ Supplier Invoice Price Pending ($0.00 Material Leg)</strong><small>Logs receipt quantity into Material &amp; Site ledger now · click to enter a unit price</small></button>`,
@@ -118401,7 +118411,23 @@
     return allowedCompanyNames(activeUser())[0] || 'WTC';
   }
 
+  // Sales and Raw Material ticket rates come only from the price agreement or list price (owner 2026-11-29): no seat
+  // unlocks them, not even a Supervisor. A rate typed before this rule stays as posted (it reads as unlocked so every
+  // recalculation keeps it, but the input stays read-only) until someone hands it back to the agreement.
+  function isAgreementRateField(fieldId) {
+    // An Unregistered (spot cash) sale has no agreement: its price stays typed, as before
+    return (fieldId === 'f_unitprice' || fieldId === 'f_transunitprice')
+      && (STATE.modalForm === 'raw' || (STATE.modalForm === 'sales' && val('f_saletype') !== 'Unregistered'));
+  }
+  function legacyTypedRateKept(fieldId) {
+    const er = STATE.editingRecord;
+    const orig = (er && (er.crKey === 'sales_tickets' || er.crKey === 'raw_purchases')) ? er.orig : null;
+    if (!orig || !Array.isArray(orig.admin_overrides) || !orig.admin_overrides.includes(fieldId)) return false;
+    return !(FORM_UI.legacyRateReleased && FORM_UI.legacyRateReleased[fieldId]);
+  }
+
   function isFieldAdminUnlocked(fieldId) {
+    if (isAgreementRateField(fieldId)) return legacyTypedRateKept(fieldId);
     if (FORM_UI.adminUnlockCompany && norm(resolveCurrentFormOverrideCompany()) !== norm(FORM_UI.adminUnlockCompany)) {
       return false;
     }
@@ -118660,6 +118686,22 @@
     const isAdmin = isAdminUser();
     const roleCanUnlock = canUnlockField(fieldId);
 
+    if (adminOpen && isAgreementRateField(fieldId)) {
+      // A rate typed before rates came only from the agreement: kept as posted, never typed over
+      if (wrap) {
+        wrap.classList.add('is-policy-locked');
+        wrap.classList.remove('is-admin-unlocked');
+      }
+      if (el.tagName === 'INPUT') el.readOnly = true;
+      el.dataset.policyLockedNow = '0';
+      if (pill) {
+        pill.className = 'pa-lock-pill locked';
+        pill.innerHTML = `${ic('lock')} <span class="lp-short">Kept</span><span class="sr-only"> KEPT AS POSTED</span>`;
+        pill.removeAttribute('title');
+        pill.setAttribute('data-ui-tip', 'Typed before rates came only from the price agreement · kept as posted · click to price it from the agreement instead');
+      }
+      return false;
+    }
     if (adminOpen) {
       if (wrap) {
         wrap.classList.remove('is-policy-locked');
@@ -118764,6 +118806,8 @@
     body.querySelectorAll('.form-field[data-policy-lock]').forEach(w => {
       if (w.hidden) return;
       const fid = w.getAttribute('data-policy-lock');
+      // Ticket rates follow the price agreement and are never offered for unlock
+      if (isAgreementRateField(fid)) return;
       const lblEl = w.querySelector('.pa-fld-lbl');
       const lblClone = lblEl ? lblEl.cloneNode(true) : null;
       if (lblClone) lblClone.querySelectorAll('[hidden]').forEach(h => h.remove());
@@ -118791,6 +118835,12 @@
   function openAdminUnlockPrompt(targetFieldId) {
     const box = $('paAdminUnlockBox');
     if (!box) return;
+    if (isAgreementRateField(targetFieldId)) {
+      box.hidden = true;
+      box.innerHTML = '';
+      toast('Ticket rates come only from the price agreement or list price. To change this price, change the agreement.', 'err');
+      return;
+    }
     if (STATE.editingRecord && STATE.editingRecord.id && canModifyTextOnly() && /^(f_unitprice|f_transunitprice|f_qty|f_uom|f_mat_total|f_trans_total|f_total_usd|f_fxrate)$/.test(String(targetFieldId || ''))) {
       box.hidden = true;
       box.innerHTML = '';
@@ -119228,6 +119278,7 @@
       btnRelockAll.addEventListener('click', () => {
         FORM_UI.adminUnlocked = {};
         FORM_UI.adminUnlockCompany = '';
+        FORM_UI.legacyRateReleased = { f_unitprice: true, f_transunitprice: true };
         FORM_UI.priceManual = false;
         FORM_UI.transManual = false;
         FORM_UI.methodManual = false;
@@ -122459,11 +122510,23 @@
   // opts.signed: a purchase or site-transport rate may be negative (reverse-charge: the site pays us to take the
   // material, e.g. -$3.00/m3). It converts by magnitude and preserves sign; without opts.signed a rate at or below
   // zero still reads as no rate, as before (sales, customer haulage, fuel surcharge, list price).
+  // opts.truckM3: the ticket's truck size in m³ (agreement truck size or the truck's capacity). A per m³ / per Ton rate
+  // on a Truck-unit ticket is charged per load: rate × truck m³ (× t/m³ for a Ton rate). Without a truck size the rate
+  // is left as it is and needsTruckSize is set, so the form can stop the Post (owner 2026-11-29).
+  // Agreement and list-price re-pricing converts a per m³ / per Ton rate to a per-truck price only on tickets dated
+  // from the day that rule shipped: an older Truck-unit ticket keeps the figures it was posted with (owner: old
+  // tickets stay as they are).
+  function truckConvOptsFor(truckM3, ticketDate, row, leg) {
+    // a leg the form priced per truck load carries truck_rate_per_load_mat / _trans, whatever the ticket's date
+    // (back-dated, after hours); each leg is judged by its own stamp
+    return (row && row[leg === 'trans' ? 'truck_rate_per_load_trans' : 'truck_rate_per_load_mat'] === true)
+      || String(ticketDate || '').slice(0, 10) >= '2026-11-29' ? { truckM3 } : {};
+  }
   function convertRateForTicketUom(rawRate, srcUnit, ticketUom, tonFactor, opts) {
     const signedRate = Number(rawRate || 0);
     if (opts && opts.signed && Number.isFinite(signedRate) && signedRate < 0) {
-      const mag = convertRateForTicketUom(-signedRate, srcUnit, ticketUom, tonFactor);
-      return { rate: -mag.rate, converted: mag.converted, note: mag.note ? mag.note.replace(/^converted from \$/, 'converted from -$') : '' };
+      const mag = convertRateForTicketUom(-signedRate, srcUnit, ticketUom, tonFactor, { truckM3: opts.truckM3 });
+      return { rate: -mag.rate, converted: mag.converted, note: mag.note ? mag.note.replace(/^converted from \$/, 'converted from -$') : '', needsTruckSize: Boolean(mag.needsTruckSize) };
     }
     const rate = signedRate;
     if (!(rate > 0)) return { rate: 0, converted: false, note: '' };
@@ -122471,6 +122534,15 @@
     const sU = String(srcUnit || 'm³').trim();
     const tU = String(ticketUom || 'm³').trim();
     const tf = Number(tonFactor) > 0 ? Number(tonFactor) : 0;
+    if (/^truck$/i.test(tU) && !/^truck$/i.test(sU)) {
+      const cap = Number(opts && opts.truckM3);
+      if (!(cap > 0)) return { rate: r4(rate), converted: false, note: '', needsTruckSize: true };
+      if (/^tons?$/i.test(sU)) {
+        const tpm = tf > 0 ? tf : 1;
+        return { rate: r4(rate * tpm * cap), converted: true, note: `converted from ${fmtUSD(rate, 2)}/Ton × ${fmtNum(cap, 2)} m³ truck${tpm !== 1 ? ` × ${tpm} t/m³` : ''}` };
+      }
+      return { rate: r4(rate * cap), converted: true, note: `converted from ${fmtUSD(rate, 2)}/m³ × ${fmtNum(cap, 2)} m³ truck` };
+    }
     if (/^m/i.test(sU) && /^tons?$/i.test(tU) && tf > 0 && tf !== 1) {
       const conv = r4(rate / tf);
       return { rate: conv, converted: true, note: `converted from ${fmtUSD(rate, 2)}/m³ ÷ ${tf} t/m³` };
@@ -122557,6 +122629,32 @@
     };
   }
 
+  // Sales and Raw Material tickets: the unit follows the price agreement (owner 2026-11-29). Locked unless a Supervisor
+  // unlocks it; an edit opens on the ticket's own unit and locks again once that already is the agreement's unit (an
+  // older ticket saved in another unit stays as saved, with the mismatch note).
+  function syncAgreementUomLock(locked, targetUom) {
+    const uEl = $('f_uom');
+    if (!uEl) return false;
+    if (locked && !FORM_UI.hydrating && isAutoEditUnlockedField('f_uom') && norm(uEl.value) === norm(targetUom)) {
+      FORM_UI.autoUnlockedForEdit.delete('f_uom');
+      if (FORM_UI.adminUnlocked) delete FORM_UI.adminUnlocked.f_uom;
+      FORM_UI.uomManual = false;   // same value; from here a keyboard change on the locked select is put back
+    }
+    // A new ticket follows the agreement's unit whatever filled the select (Smart Scan, the keyboard on a locked
+    // select); a return mirrors its outbound ticket and a Price Pending completion keeps the logged unit
+    const isNewTicket = !(STATE.editingRecord && STATE.editingRecord.id) && !STATE.editingPendingRawId;
+    if (locked && isNewTicket && !isFieldAdminUnlocked('f_uom') && FORM_UI.ticketDisposition !== 'return_wtc') {
+      FORM_UI.uomManual = false;
+    }
+    return applyFieldLockState('f_uom', Boolean(locked), locked ? `Locked to the unit of the price agreement (${targetUom})` : 'Select m³, Ton, or Truck');
+  }
+  // Note under an unlocked unit that differs from the agreement's: the ticket still prices by the unit chosen
+  function agreementUomMismatchNote(uom, targetUom, perLoad) {
+    if (!uom || !targetUom || norm(uom) === norm(targetUom)) return '';
+    if (perLoad) return `Differs from the price agreement (Per Truck Load) · the price stays per load`;
+    return `Differs from the price agreement (per ${targetUom}) · the rate is converted to ${/^truck$/i.test(String(uom)) ? 'a price per truck load' : 'per ' + uom}`;
+  }
+
   function syncUomQuickPillsUI(activeUom) {
     const bar = $('uomQuickPills');
     if (!bar) return;
@@ -122566,11 +122664,10 @@
     });
   }
 
-  // Rate basis pills under an Admin-unlocked unit rate on Sales and Raw Material tickets (owner 2026-11-28):
-  // "Per Truck Load" charges the rate once, "Per m³ / Per Ton" multiplies it by the quantity. The agreement is not
-  // touched; the choice is saved on the ticket (mat_basis / trans_basis) and kept by later re-pricing while the rate
-  // stays overridden. Shown only to full-edit seats with the rate unlocked, never on a Truck unit or a return.
-  // Returns { on, pick, calcVal }: calcVal is what the 360 calc and the save read (undefined = keep what the ticket has).
+  // Rate basis pills (owner 2026-11-28) are retired with rate typing on tickets (owner 2026-11-29): the unit, locked
+  // to the price agreement, now says how a leg is charged. A basis saved on a ticket whose typed rate is kept stays
+  // with it; once that rate goes back to the agreement, so does the basis. Returns { on, pick, calcVal } as before:
+  // calcVal is what the 360 calc and the save read (undefined = keep what the ticket has).
   function syncFormLegBasisPills(leg, uom, legShown) {
     const isTr = leg === 'trans';
     const fid = isTr ? 'f_transunitprice' : 'f_unitprice';
@@ -122578,70 +122675,11 @@
     const er = STATE.editingRecord;
     const orig = (er && (er.crKey === 'raw_purchases' || er.crKey === 'sales_tickets')) ? er.orig : null;
     const wordOnly = typeof canModifyTextOnly === 'function' && canModifyTextOnly();
-    const disp = FORM_UI.ticketDisposition || 'standard';
-    const on = Boolean(wrap && legShown && !wordOnly && disp === 'standard'
-      && !/^truck$/i.test(String(uom || '').trim()) && isFieldAdminUnlocked(fid));
-    if (!FORM_UI.legBasis) FORM_UI.legBasis = {};
-    const origPick = orig ? ticketLegBasisPick(orig, leg, orig.uom) : '';
-    const pick = normTicketLegBasis(FORM_UI.legBasis[leg] !== undefined ? FORM_UI.legBasis[leg] : origPick);
-    let box = $(isTr ? 'transBasisPills' : 'matBasisPills');
-    if (!on) {
-      if (box) box.hidden = true;
-      // An Admin who locks the rate again hands the leg back to the agreement; anyone else leaves the ticket's choice as it is
-      const relocked = Boolean(orig && !wordOnly && legShown && wrap && !isFieldAdminUnlocked(fid));
-      const hidOff = $(isTr ? 'f_trans_basis' : 'f_mat_basis');
-      if (hidOff && relocked && hidOff.value !== '') hidOff.value = '';
-      return { on: false, pick: '', calcVal: relocked ? '' : undefined };
-    }
-    if (!box) {
-      box = document.createElement('div');
-      box.className = 'leg-basis-pills';
-      box.id = isTr ? 'transBasisPills' : 'matBasisPills';
-      box.setAttribute('role', 'group');
-      box.setAttribute('aria-label', 'Rate Basis');
-      box.innerHTML = `<span class="leg-basis-lbl" data-ui-tip="Admin choice for this ticket only: charge the rate once per load, or multiply it by the quantity. The agreement stays as it is.">Rate Basis</span>`
-        + `<button type="button" class="uom-qpill" data-leg-basis="truck">Per Truck Load</button>`
-        + `<button type="button" class="uom-qpill" data-leg-basis="qty">Per m³</button>`
-        + `<input type="hidden" id="${isTr ? 'f_trans_basis' : 'f_mat_basis'}" value="${esc(origPick)}">`;
-      const hid = box.querySelector('input[type="hidden"]');
-      if (hid) hid.dataset.initVal = origPick;
-      box.addEventListener('click', ev => {
-        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-leg-basis]') : null;
-        if (!btn) return;
-        ev.preventDefault();
-        ev.stopPropagation();
-        const v = btn.getAttribute('data-leg-basis');
-        const cur = normTicketLegBasis(FORM_UI.legBasis && FORM_UI.legBasis[leg] !== undefined ? FORM_UI.legBasis[leg] : origPick);
-        if (!FORM_UI.legBasis) FORM_UI.legBasis = {};
-        // A second tap on the chosen pill hands the leg back to the agreement
-        const nextPick = cur === v ? '' : v;
-        FORM_UI.legBasis[leg] = nextPick;
-        if (!FORM_UI.legBasisAutoTaken) FORM_UI.legBasisAutoTaken = {};
-        const rateEl = $(fid);
-        const rateUntouched = Boolean(rateEl && rateEl.dataset && rateEl.dataset.initVal !== undefined && String(rateEl.value ?? '') === String(rateEl.dataset.initVal));
-        if (nextPick === origPick && FORM_UI.legBasisAutoTaken[leg] && rateUntouched && FORM_UI.autoUnlockedForEdit instanceof Set) {
-          // Back where the ticket started with the rate untouched: the rate is not an override after all
-          FORM_UI.autoUnlockedForEdit.add(fid);
-          FORM_UI.legBasisAutoTaken[leg] = false;
-        } else if (FORM_UI.autoUnlockedForEdit instanceof Set && FORM_UI.autoUnlockedForEdit.has(fid)) {
-          FORM_UI.autoUnlockedForEdit.delete(fid);
-          FORM_UI.legBasisAutoTaken[leg] = true;
-        }
-        if (isTr) FORM_UI.transManual = true; else FORM_UI.priceManual = true;
-        FORM_UI.userInteracted = true;
-        recalcForm();
-      });
-      wrap.appendChild(box);
-    }
-    box.hidden = false;
-    const qtyBtn = box.querySelector('[data-leg-basis="qty"]');
-    if (qtyBtn) {
-      const qLbl = /^ton/i.test(String(uom || '').trim()) ? 'Per Ton' : 'Per m³';
-      if (qtyBtn.dataset.lbl !== qLbl) { qtyBtn.dataset.lbl = qLbl; qtyBtn.textContent = qLbl; }
-    }
-    const hid = $(isTr ? 'f_trans_basis' : 'f_mat_basis');
-    if (hid && hid.value !== pick) hid.value = pick;
-    return { on: true, pick, calcVal: pick };
+    const box = $(isTr ? 'transBasisPills' : 'matBasisPills');
+    if (box) box.hidden = true;
+    // A full-edit seat on a leg the agreement prices hands any saved basis back to the agreement
+    const relocked = Boolean(orig && !wordOnly && legShown && wrap && !isFieldAdminUnlocked(fid));
+    return { on: false, pick: '', calcVal: relocked ? '' : undefined };
   }
   // Marks the pill the leg is charged by now (the Admin's pick, else what the agreement gives)
   function paintFormLegBasisPills(leg, isFlat, ui) {
@@ -123150,7 +123188,8 @@
     const targetUom = tonMode.isTon
       ? 'Ton'
       : ((!matNoCharge && matRule && matRule.unit && !matIsIndiff) ? matRule.unit : (product ? baseUom : (company === 'BBConstruction' ? 'Ton' : 'm³')));
-    applyFieldLockState('f_uom', false, 'Select m³, Ton, or Truck');
+    const uomAgrLocked = !isUnreg && Boolean(product);
+    syncAgreementUomLock(uomAgrLocked, targetUom);
     if (uomEl && !FORM_UI.uomManual) {
       uomEl.value = targetUom;
     }
@@ -123194,13 +123233,14 @@
           : (effCap
               ? `${truckRow ? truckRow.name + ' ' : ''}truck size (${fmtNum(effCap, 1)} m³)`
               : 'truck capacity (select Truck)'));
+    const uomOffAgr = uomAgrLocked ? agreementUomMismatchNote(uom, targetUom, matIsIndiff) : '';
     setHint('hint_uom',
-      isTonUom
+      (isTonUom
         ? (tonMode.reason || 'Weighed in Tons · Quantity unlocked')
         : (isTruckUom
             ? 'Measured per Truck load · Quantity locked to 1'
-            : `Measured in m³ · Quantity locked to ${m3LockSource}`),
-      isTonUom ? 'ok' : '');
+            : `Measured in m³ · Quantity locked to ${m3LockSource}`)) + (uomOffAgr ? ' · ' + uomOffAgr : ''),
+      uomOffAgr ? 'warn' : (isTonUom ? 'ok' : ''));
 
     const priceLocked = applyFieldLockState('f_unitprice', !isUnreg, 'Locked to active Price Agreement or List Price on Pickup & Delivery');
     const transLocked = applyFieldLockState('f_transunitprice', isDelivery, 'Locked to Price Agreement transport rate on Delivery');
@@ -123228,8 +123268,12 @@
 
     const ruleMatUnit = effectiveRuleMatUnit(matRule, prod, company, customer, effDate);
     const rawMatRate = (matRule && !matNoCharge) ? (matIsIndiff ? Number(ruleIndiffPrice(matRule) || 0) : Number(matRule.unit_price ?? matRule.price ?? 0)) : 0;
-    const matConv = (matRule && !matNoCharge && !matIsIndiff) ? convertRateForTicketUom(rawMatRate, ruleMatUnit, uom, tonFactor) : { rate: rawMatRate, converted: false, note: '' };
-    const agreedMatRate = matConv.rate;
+    const convOpts = { truckM3: effCap };
+    const matConv = (matRule && !matNoCharge && !matIsIndiff) ? convertRateForTicketUom(rawMatRate, ruleMatUnit, uom, tonFactor, convOpts) : { rate: rawMatRate, converted: false, note: '' };
+    // A per m³ / per Ton agreement charged per truck load keeps its truck-size tier adjustment (rate x m³ + tier)
+    const matTruckTier = (isTruckUom && matConv.converted && effCap && window.MFG_FORMS)
+      ? Number((window.MFG_FORMS.matchTier(matRule, Number(effCap)) || {}).adj || 0) : 0;
+    const agreedMatRate = Number((Number(matConv.rate || 0) + matTruckTier).toFixed(4));
     const baseTransRate = activeTransRule
       ? (transIsIndiff
           ? Number(ruleTransIndiffPrice(activeTransRule) || 0)
@@ -123238,9 +123282,17 @@
     // The surcharge is in the unit of the transport rate it rides on, so it is added before any m³ / Ton conversion.
     const rawTransRate = baseTransRate + (fuelSurOn ? fuelSur.perUnit : 0);
     const transRuleUnit = transSrcRule ? (transSrcRule.rate_per || transSrcRule.unit || 'm³') : 'm³';
-    const transConv = (transSrcRule && !transIsIndiff) ? convertRateForTicketUom(rawTransRate, transRuleUnit, uom, tonFactor) : { rate: rawTransRate, converted: false, note: '' };
+    const transConv = (transSrcRule && !transIsIndiff) ? convertRateForTicketUom(rawTransRate, transRuleUnit, uom, tonFactor, convOpts) : { rate: rawTransRate, converted: false, note: '' };
     const agreedTransRate = transConv.rate;
-    const fuelSurTicketUnit = !fuelSurOn ? 0 : (transIsIndiff ? fuelSur.perUnit : Number(convertRateForTicketUom(fuelSur.perUnit, transRuleUnit, uom, tonFactor).rate || 0));
+    const fuelSurTicketUnit = !fuelSurOn ? 0 : (transIsIndiff ? fuelSur.perUnit : Number(convertRateForTicketUom(fuelSur.perUnit, transRuleUnit, uom, tonFactor, convOpts).rate || 0));
+    // A per m³ / per Ton rate on a Truck-unit ticket needs the truck size to become a per-load price
+    // Stamped only when this save prices the leg from the converted rate (an edit keeping its posted price carries
+    // the stored stamp over unchanged)
+    FORM_UI.truckRatePerLoadMat = Boolean(isTruckUom && !isUnreg && matRule && matConv.converted && !FORM_UI.priceManual && (priceLocked || isAutoEditUnlockedField('f_unitprice')));
+    FORM_UI.truckRatePerLoadTrans = Boolean(isTruckUom && !isUnreg && isDelivery && transConv.converted && !FORM_UI.transManual && (transLocked || isAutoEditUnlockedField('f_transunitprice')));
+    FORM_UI.truckRateNeedsSize = Boolean(isTruckUom && !isUnreg && (
+      (matConv.needsTruckSize && (priceLocked || isAutoEditUnlockedField('f_unitprice')) && !FORM_UI.priceManual)
+      || (isDelivery && transConv.needsTruckSize && (transLocked || isAutoEditUnlockedField('f_transunitprice')) && !FORM_UI.transManual)));
 
     if ((priceLocked || isAutoEditUnlockedField('f_unitprice')) && !FORM_UI.priceManual && upEl) {
       if (matRule) {
@@ -123251,8 +123303,10 @@
       } else {
         if (tpEl && isDelivery && (transLocked || isAutoEditUnlockedField('f_transunitprice')) && !FORM_UI.transManual) tpEl.value = agreedTransRate.toFixed(2);
         const lpRule = salesLpRule;
-        const lpConv = resolveListPriceRuleRate(lpRule, product ? listPrice(product) : null, baseUom, uom, tonFactor);
+        const lpConv = resolveListPriceRuleRate(lpRule, product ? listPrice(product) : null, baseUom, uom, tonFactor, convOpts);
         const lp = lpConv ? lpConv.rate : null;
+        if (lpConv && lpConv.needsTruckSize) FORM_UI.truckRateNeedsSize = true;
+        if (lpConv && lpConv.converted && isTruckUom && lp != null) FORM_UI.truckRatePerLoadMat = true;
         if (lp != null) {
           upEl.value = lp.toFixed(2);
           setText('lbl_pricelock', 'LIST PRICE');
@@ -123282,15 +123336,19 @@
         } else {
           upEl.value = '';
           setText('lbl_pricelock', 'LOCKED');
-          setHint('hint_price', product ? 'No agreement or list price found — use Admin Unlock to enter spot price' : 'Select Product & Customer to auto-fill price', '');
+          setHint('hint_price', product ? 'No price agreement or list price for this product · add one before posting' : 'Select Product & Customer to auto-fill price', product ? 'warn' : '');
         }
       }
     } else if (upEl) {
       if (tpEl && isDelivery && (transLocked || isAutoEditUnlockedField('f_transunitprice')) && !FORM_UI.transManual) {
         tpEl.value = agreedTransRate.toFixed(2);
       }
-      setText('lbl_pricelock', isFieldAdminUnlocked('f_unitprice') ? 'ADMIN OVERRIDE' : 'MANUAL');
-      setHint('hint_price', matRule ? `Overrides ${matRule.rule_type || 'agreement'} (${fmtUSD(agreedMatRate, 2)})` : 'Manual / Admin-unlocked unit price', matRule ? 'warn' : '');
+      const keptTyped = isFieldAdminUnlocked('f_unitprice');
+      const offAgr = Boolean(matRule && Math.abs(Number(upEl.value || 0) - agreedMatRate) > 0.005);
+      setText('lbl_pricelock', keptTyped ? 'KEPT' : (STATE.editingRecord ? 'AS POSTED' : 'FILLED'));
+      setHint('hint_price', keptTyped
+        ? `Typed before rates came only from the price agreement · kept as posted${matRule ? ` · agreement ${fmtUSD(agreedMatRate, 2)}` : ''}`
+        : `${STATE.editingRecord ? 'As posted' : 'Filled in'}${offAgr ? ` · the agreement gives ${fmtUSD(agreedMatRate, 2)}` : ''}`, (keptTyped || offAgr) ? 'warn' : '');
     }
     if (isDelivery && !isUnreg && customer && site && !FORM_UI.hydrating) {
       const editOrigS = STATE.editingRecord && STATE.editingRecord.crKey === 'sales_tickets' ? STATE.editingRecord.orig : null;
@@ -123434,7 +123492,7 @@
       : ((isDelivery && trBasisUiS.pick) ? trBasisUiS.pick === 'truck' : Boolean(isDelivery && !multiTruckLoadS && (singleTruckLoadS || transIsIndiff)));
     paintFormLegBasisPills('mat', useMatIndiff, matBasisUiS);
     paintFormLegBasisPills('trans', effTransIsIndiff, trBasisUiS);
-    const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff) ? 0 : Number(tier.adj || 0);
+    const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff || (isTruckUom && matConv.converted)) ? 0 : Number(tier.adj || 0);
     const tierTrAdj = (FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') || !isDelivery || effTransIsIndiff) ? 0 : Number(tier.transAdj || 0);
     const matGross = editSalesCalc ? round2(editSalesCalc.price + disc) : (useMatIndiff ? round2(up) : round2(qty * up + tierAdj));
     const matNet = editSalesCalc ? editSalesCalc.price : round2(matGross - disc);
@@ -123842,7 +123900,9 @@
     const targetUom = tonMode.isTon
       ? 'Ton'
       : ((rule && rule.unit && !matIsIndiff) ? rule.unit : (product ? baseUom : (company === 'BBConstruction' ? 'Ton' : 'm³')));
-    applyFieldLockState('f_uom', false, 'Select m³, Ton, or Truck');
+    // A supplier-statement slip sets its own unit (rawSlipLock); every other raw ticket follows the agreement's unit
+    const uomAgrLocked = Boolean(product) && !rawSlipLock;
+    syncAgreementUomLock(uomAgrLocked, targetUom);
     if (uomEl && !FORM_UI.uomManual) uomEl.value = targetUom;
     const uom = val('f_uom') || targetUom;
     const uomChanged = !FORM_UI.hydrating && prevUom !== uom;
@@ -123886,13 +123946,14 @@
           : (effCap
               ? `${truckRow ? truckRow.name + ' ' : ''}truck size (${fmtNum(effCap, 1)} m³)`
               : 'truck capacity (select Truck)'));
+    const rawUomOffAgr = uomAgrLocked ? agreementUomMismatchNote(uom, targetUom, matIsIndiff) : '';
     setHint('hint_uom',
-      isTonUom
+      (isTonUom
         ? (tonMode.reason || 'Weighed in Tons · Quantity unlocked')
         : (isTruckUom
             ? 'Measured per Truck load · Quantity locked to 1'
-            : `Measured in m³ · Quantity locked to ${rawM3LockSource}`),
-      isTonUom ? 'ok' : '');
+            : `Measured in m³ · Quantity locked to ${rawM3LockSource}`)) + (rawUomOffAgr ? ' · ' + rawUomOffAgr : ''),
+      rawUomOffAgr ? 'warn' : (isTonUom ? 'ok' : ''));
 
     // 5. Quantity Lock & Quarry Site / Hauler Agreement Truck Size Override
     const truckHasNoCap = !!(truckRow && !(Number(effCap) > 0));
@@ -124010,8 +124071,11 @@
 
     const rawMatUnit = effectiveRuleMatUnit(rule, prod, company, owner, effDate);
     const baseMatCost = rule ? (matIsIndiff ? Number(ruleIndiffPrice(rule) || 0) : Number(rule.unit_price ?? rule.price ?? 0)) : 0;
-    const rawMatConv = (rule && !matIsIndiff) ? convertRateForTicketUom(baseMatCost, rawMatUnit, uom, rawTonFactor, { signed: true }) : { rate: baseMatCost, converted: false, note: '' };
-    const agreedMatCost = rawMatConv.rate;
+    const rawMatConv = (rule && !matIsIndiff) ? convertRateForTicketUom(baseMatCost, rawMatUnit, uom, rawTonFactor, { signed: true, truckM3: effCap }) : { rate: baseMatCost, converted: false, note: '' };
+    // A per m³ / per Ton agreement charged per truck load keeps its truck-size tier adjustment (rate x m³ + tier)
+    const rawMatTruckTier = (isTruckUom && rawMatConv.converted && effCap && window.MFG_FORMS)
+      ? Number((window.MFG_FORMS.matchTier(rule, Number(effCap)) || {}).adj || 0) : 0;
+    const agreedMatCost = Number((Number(rawMatConv.rate || 0) + rawMatTruckTier).toFixed(4));
 
     const haulSrcUnit = haulRule ? (haulRule.rate_per || haulRule.unit || 'm³') : 'm³';
     const baseHaulCost = haulRule
@@ -124019,8 +124083,18 @@
           ? Number(ruleTransIndiffPrice(haulRule) || 0)
           : Number(haulRule.trans_unit_price || haulRule.price || haulRule.unit_price || 0))
       : 0;
-    const rawHaulConv = (haulRule && !haulIsIndiff) ? convertRateForTicketUom(baseHaulCost, haulSrcUnit, uom, rawTonFactor, { signed: true }) : { rate: baseHaulCost, converted: false, note: '' };
+    const rawHaulConv = (haulRule && !haulIsIndiff) ? convertRateForTicketUom(baseHaulCost, haulSrcUnit, uom, rawTonFactor, { signed: true, truckM3: effCap }) : { rate: baseHaulCost, converted: false, note: '' };
     const agreedHaulCost = rawHaulConv.rate;
+    const rawLpConvEarly = (!rule && rawLpRule) ? resolveListPriceRuleRate(rawLpRule, null, baseUom, uom, rawTonFactor, { truckM3: effCap }) : null;
+    // A per m³ / per Ton rate on a Truck-unit ticket needs the truck size to become a per-load cost
+    // Stamped only when this save prices the leg from the converted rate (an edit keeping its posted cost carries the
+    // stored stamp over unchanged)
+    const rawMatFromAgr = !pendRawEditRow && !FORM_UI.priceManual && (priceLocked || isAutoEditUnlockedField('f_unitprice'));
+    FORM_UI.truckRatePerLoadMat = Boolean(isTruckUom && !rawPricePending && rawMatFromAgr && ((rule && rawMatConv.converted) || (!rule && rawLpConvEarly && rawLpConvEarly.converted)));
+    FORM_UI.truckRatePerLoadTrans = Boolean(isTruckUom && !rawPricePending && is3PHauler && rawHaulConv.converted && !pendRawEditRow && !FORM_UI.transManual && (transLocked || isAutoEditUnlockedField('f_transunitprice')));
+    FORM_UI.truckRateNeedsSize = Boolean(isTruckUom && !rawPricePending && !pendRawEditRow && (
+      ((rawMatConv.needsTruckSize || (rawLpConvEarly && rawLpConvEarly.needsTruckSize)) && (priceLocked || isAutoEditUnlockedField('f_unitprice')) && !FORM_UI.priceManual)
+      || (is3PHauler && rawHaulConv.needsTruckSize && (transLocked || isAutoEditUnlockedField('f_transunitprice')) && !FORM_UI.transManual)));
 
     if (rawPricePending && upEl) {
       upEl.value = '0.00';
@@ -124039,7 +124113,7 @@
         setHint('hint_price', `${isSitePaysAmount(agreedMatCost) ? sitePaysMoneyText(agreedMatCost, 'rate', 2, matIsIndiff ? '' : uom) + ' · ' : ''}${rule.rule_type || 'Agreement'}${(isSuppDeliv || isBundledRawPriceRule(rule)) ? ' · Delivery Included (No Separate Transport)' : ''}${matIsIndiff ? ' · Per Truck Load' : ''}${rawMatConv.converted ? ' · ' + rawMatConv.note : ''}${rule.site ? ' · ' + rule.site : ''}`, 'ok');
       } else {
         const lpRule = rawLpRule;
-        const lpConv = resolveListPriceRuleRate(lpRule, null, baseUom, uom, rawTonFactor);
+        const lpConv = rawLpConvEarly || resolveListPriceRuleRate(lpRule, null, baseUom, uom, rawTonFactor, { truckM3: effCap });
         if (lpRule && lpConv.rate != null) {
           upEl.value = lpConv.rate.toFixed(2);
           setText('lbl_pricelock', 'LIST PRICE');
@@ -124047,12 +124121,16 @@
         } else {
           upEl.value = '';
           setText('lbl_pricelock', 'LOCKED');
-          setHint('hint_price', product ? 'No purchase-price agreement - click Price Pending ($0) or use Admin Unlock' : '', '');
+          setHint('hint_price', product ? 'No purchase-price agreement or list price · click Price Pending ($0) or add an agreement' : '', product ? 'warn' : '');
         }
       }
     } else if (upEl) {
-      setText('lbl_pricelock', isFieldAdminUnlocked('f_unitprice') ? 'ADMIN OVERRIDE' : 'MANUAL');
-      setHint('hint_price', rule ? `Overrides ${rule.rule_type || 'agreement'} (${fmtUSD(agreedMatCost, 2)})` : '', rule ? 'warn' : '');
+      const keptTypedR = isFieldAdminUnlocked('f_unitprice');
+      const offAgrR = Boolean(rule && Math.abs(Number(upEl.value || 0) - agreedMatCost) > 0.005);
+      setText('lbl_pricelock', keptTypedR ? 'KEPT' : (STATE.editingRecord ? 'AS POSTED' : 'FILLED'));
+      setHint('hint_price', keptTypedR
+        ? `Typed before rates came only from the price agreement · kept as posted${rule ? ` · agreement ${fmtUSD(agreedMatCost, 2)}` : ''}`
+        : `${STATE.editingRecord ? 'As posted' : 'Filled in'}${offAgrR ? ` · the agreement gives ${fmtUSD(agreedMatCost, 2)}` : ''}`, (keptTypedR || offAgrR) ? 'warn' : '');
     }
     if (!pendRawEditRow && !rawPricePending && product && (owner || site) && !FORM_UI.hydrating) {
       const editOrigR = STATE.editingRecord && STATE.editingRecord.crKey === 'raw_purchases' ? STATE.editingRecord.orig : null;
@@ -124139,7 +124217,7 @@
       : ((is3PHauler && trBasisUiR.pick) ? trBasisUiR.pick === 'truck' : Boolean(is3PHauler && !multiTruckLoadR && (singleTruckLoadR || haulIsIndiff)));
     paintFormLegBasisPills('mat', useMatIndiff, matBasisUiR);
     paintFormLegBasisPills('trans', effHaulIsIndiff, trBasisUiR);
-    const matTier = (rule && !useMatIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(rule, Number(effCap)) : { tier: 0, adj: 0 };
+    const matTier = (rule && !useMatIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS && !(isTruckUom && rawMatConv.converted)) ? window.MFG_FORMS.matchTier(rule, Number(effCap)) : { tier: 0, adj: 0 };
     const haulTier = (haulRule && !effHaulIsIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(haulRule, Number(effCap)) : { tier: 0, adj: 0, transAdj: 0 };
     const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff || isPendOnlyEdit) ? 0 : Number(matTier.adj || 0);
     const tierTrAdj = (FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') || !is3PHauler || effHaulIsIndiff || isPendOnlyEdit) ? 0 : Number(haulTier.transAdj || haulTier.adj || 0);
@@ -136137,6 +136215,7 @@
     clearTimeout(modalFocusTimer);
     cancelNearCopyLiveCheck();
     FORM_UI.priceManual = false; FORM_UI.transManual = false; FORM_UI.methodManual = false; FORM_UI.uomManual = false; FORM_UI.meterTypeManual = false;
+    FORM_UI.legacyRateReleased = {}; FORM_UI.truckRateNeedsSize = false; FORM_UI.truckRatePerLoadMat = false; FORM_UI.truckRatePerLoadTrans = false;
     FORM_UI.fuelBaseTouched = false; FORM_UI.fuelBaseAuto = false;
     FORM_UI.otManual = false; FORM_UI.ticketManual = false; FORM_UI.qtyManual = false; FORM_UI.repDateManual = false; FORM_UI.showRepDate = false; FORM_UI.afterHoursYesterday = false;
     FORM_UI.ownerManuallyPicked = false; FORM_UI.driverManual = false; FORM_UI.settleLegManual = false; FORM_UI.settleLegLocked = false; FORM_UI.settleAmtTouched = false; FORM_UI.stmt16LegLockCtx = null; FORM_UI.stmt16SettleSupplierLock = ''; FORM_UI.stmt16ExpenseSlipLock = null; FORM_UI.stmt16RawSlipLock = null; FORM_UI.postAttempted = false;
@@ -136210,6 +136289,11 @@
         const uVal = btn.getAttribute('data-set-uom');
         const uEl = $('f_uom');
         if (!uVal || !uEl) return;
+        // The unit follows the price agreement: a locked unit opens only through the Supervisor unlock
+        if (uEl.dataset.policyLockedNow === '1' && !isFieldAdminUnlocked('f_uom')) {
+          if (norm(uEl.value) !== norm(uVal)) openAdminUnlockPrompt('f_uom');
+          return;
+        }
         uEl.value = uVal;
         FORM_UI.uomManual = true;
         FORM_UI.qtyManual = false;
@@ -138261,6 +138345,8 @@
         const fid = pill.getAttribute('data-lock-pill');
         if (!fid) return;
         if (isFieldAdminUnlocked(fid)) {
+          // A kept (pre-rule) typed rate handed back: from now on the agreement prices this leg
+          if (isAgreementRateField(fid)) FORM_UI.legacyRateReleased = Object.assign({}, FORM_UI.legacyRateReleased || {}, { [fid]: true });
           delete FORM_UI.adminUnlocked[fid];
           delete FORM_UI.adminUnlocked.__all;
           if (fid === 'f_unitprice') FORM_UI.priceManual = false;
@@ -139957,7 +140043,9 @@
       }
     }
     const origOverrides = new Set((editCtx && editCtx.orig && Array.isArray(editCtx.orig.admin_overrides)) ? editCtx.orig.admin_overrides : []);
-    const adminOverrides = Object.keys(FORM_UI.adminUnlocked || {}).filter(k => k !== '__all' && FORM_UI.adminUnlocked[k] && (!isAutoEditUnlockedField(k) || origOverrides.has(k)));
+    const adminOverrides = Object.keys(FORM_UI.adminUnlocked || {}).filter(k => k !== '__all' && FORM_UI.adminUnlocked[k] && (!isAutoEditUnlockedField(k) || origOverrides.has(k))
+      // A ticket rate is an override only while a rate typed before the agreement-only rule is kept
+      && (!isAgreementRateField(k) || isFieldAdminUnlocked(k)));
     const isAfterHoursPost = (f === 'sales' || f === 'raw') && Boolean(FORM_UI.afterHoursYesterday && date === yesterdayISO(today));
     const base = { id: uid(f.slice(0, 2)), date, rep_date: repDate, company: isUniversalForm ? '' : company, notes, source: 'app', entered_by: who.full_name, entered_by_email: who.email, entered_at: nowStamp(), voided: false, ...(adminOverrides.length ? { admin_overrides: adminOverrides } : {}), ...(isAfterHoursPost ? { after_hours: true, after_hours_logged_on: today } : {}) };
     let record = null;
@@ -140039,7 +140127,8 @@
             addErr('f_qty', c.tonGuard.hint);
           }
           if (c.up < 0) addErr('f_unitprice', 'Unit price cannot be negative.');
-          else if (c.product && val('f_unitprice') === '') addErr('f_unitprice', 'Unit price is required.');
+          else if (c.product && val('f_unitprice') === '') addErr('f_unitprice', c.saleType === 'Unregistered' ? 'Unit price is required.' : 'No price agreement or list price for this product. Add one before posting.');
+          if (FORM_UI.truckRateNeedsSize && c.saleType !== 'Unregistered') addErr('f_truck', 'The agreement prices per m³ or Ton: pick a truck with a known size so the rate can be charged per truck load.');
           else if (c.product && val('f_unitprice') !== '' && c.up === 0 && !notes && dispS.mode !== 'return_wtc' && ticketSign({ method: val('f_method') }) !== 0 && !(isNoMatChargeRule(c.rule) && !FORM_UI.priceManual && !isFieldAdminUnlocked('f_unitprice')) && !(editCtx && Number(editCtx.orig && editCtx.orig.unit_price || 0) === 0)) addErr('f_notes', 'A free ticket (unit price 0) needs a note.');
           if (c.saleType !== 'Unregistered' && c.transportBy !== 'Company fleet') {
             const tRow = val('f_truck') ? equipInfo(val('f_truck'), company, false, { date: repDate || date, side: 'sales', customer: c.customer, site: c.site, owner: val('f_truckowner'), subTruck: _editSubTruckForForm(val('f_truck'), company, editCtx) }) : null;
@@ -140131,6 +140220,8 @@
           mat_indiff: Boolean(!isRetS && c.matIsIndiff),
           trans_indiff: Boolean(!isRetS && c.transIsIndiff),
           ...legBasisRecordFields(c, editCtx, isRetS),
+          ...((!isRetS && FORM_UI.truckRatePerLoadMat) ? { truck_rate_per_load_mat: true } : {}),
+          ...((!isRetS && FORM_UI.truckRatePerLoadTrans) ? { truck_rate_per_load_trans: true } : {}),
           // Fuel surcharge inside the transport price, with the diesel price it was worked at (cleared on an edit that drops it).
           ...((!isRetS && c.fuelSur)
             ? { fuel_surcharge_unit: c.fuelSur.unit, fuel_steps: c.fuelSur.steps, fuel_price_ref: c.fuelSur.ref }
@@ -140148,7 +140239,8 @@
           reference: isRetS ? '' : val('f_reference'),
           time: val('f_time') || '12:00',
           overtime: !!($('f_overtime') && $('f_overtime').checked),
-          price_rule: isRetS ? '' : (c.rule ? c.rule.name : (c.up ? (FORM_UI.priceManual ? 'Manual' : 'List Price') : '')),
+          // 'Manual' (never re-priced) only for a typed price: an Unregistered sale or a rate typed before the agreement-only rule
+          price_rule: isRetS ? '' : (c.rule ? c.rule.name : (c.up ? ((FORM_UI.priceManual && (c.saleType === 'Unregistered' || isFieldAdminUnlocked('f_unitprice'))) ? 'Manual' : 'List Price') : '')),
           notes: isRetS && !notes ? `Customer rejected load · returned to ${company} (${dispS.roundTripKm.toFixed(1)} km RT)` : notes,
           duplicate_confirmed: Boolean(isRetS || (dup && dup.warn)),
           ...(isPairedPostS ? { _post_as_paired_return: true, _pair_ow_km: dispS.oneWayKm, _pair_rt_km: dispS.roundTripKm } : {})
@@ -140269,6 +140361,7 @@
               orig: editCtx && editCtx.crKey === 'raw_purchases' ? editCtx.orig : null
             });
             if (agrErrR) addErr('f_unitprice', agrErrR);
+            if (FORM_UI.truckRateNeedsSize && !effPricePendingR) addErr('f_truck', 'The agreement prices per m³ or Ton: pick a truck with a known size so the rate can be charged per truck load.');
           }
           if (!isSuppDeliv && !val('f_truck')) addErr('f_truck', 'Truck is required.');
           if (!isSuppDeliv && !val('f_driver') && !isRetR) addErr('f_driver', 'Active driver is required (assign in Equipment Log).');
@@ -140352,6 +140445,8 @@
             mat_indiff: Boolean(!isRetR && c.matIsIndiff),
             trans_indiff: Boolean(!isRetR && !isSuppDeliv && c.haulIsIndiff),
             ...legBasisRecordFields(c, editCtx, isRetR),
+            ...((!isRetR && FORM_UI.truckRatePerLoadMat) ? { truck_rate_per_load_mat: true } : {}),
+            ...((!isRetR && FORM_UI.truckRatePerLoadTrans) ? { truck_rate_per_load_trans: true } : {}),
             ...(!isRetR && c.tierAdj ? { tier_adj: c.tierAdj } : {}),
             ...(!isRetR && !isSuppDeliv && c.tierTrAdj ? { trans_tier_adj: c.tierTrAdj } : {}),
             ...(!isRetR && !isSuppDeliv && c.haulRule ? { haul_rule: c.haulRule.name } : {}),
@@ -142753,6 +142848,8 @@
       }
       record.id = String(orig.id);
       if (adminOverrides.length) record.admin_overrides = adminOverrides;
+      // Every override handed back: an empty list, since the save merges onto the stored copy (a missing key would keep the old list)
+      else if (Array.isArray(orig.admin_overrides) && orig.admin_overrides.length) record.admin_overrides = [];
       else delete record.admin_overrides;
       if (f !== 'oillog' && orig.source) record.source = orig.source;
       // A workbook row saved here stays a workbook row: the new-entry mark never lands on it (isAppRecord). By its
@@ -152440,6 +152537,10 @@
     } finally {
       FORM_UI.hydrating = false;
     }
+    // A ticket opened in the agreement's own unit locks it again (syncAgreementUomLock runs only outside hydration)
+    if ((form === 'sales' || form === 'raw') && isAutoEditUnlockedField('f_uom') && !canModifyTextOnly()) {
+      recalcForm();
+    }
     if (form === 'site') {
       const siteMapEl = $('modalSiteMapCanvas');
       if (siteMapEl && typeof siteMapEl._refreshSiteOverlay === 'function') {
@@ -156854,7 +156955,11 @@
     }
 
     const total = (!effMatCalcNeeded && !effTransCalcNeeded) ? origTotal : round2(cost + transCost);
-    return { cost, transCost, total, matIsFlat, transIsFlat, matEdited: effMatCalcNeeded, transEdited: effTransCalcNeeded, corruptedFlatMat, corruptedFlatTrans, effDate, isSuppDeliv };
+    // Which agreements price this ticket (the 360 drawer refuses a change that moves it to others)
+    const agrRid = r => (r ? String(r.id || r.name || [r.rule_type, r.customer, r.supplier, r.site, r.product, r.start_date].join('/')) : '');
+    // on a Truck unit the truck's size sets the per-load price, so a truck change counts as a move too
+    const agreementKey = `${matRule ? agrRid(matRule) : (rawLpRule ? 'lp:' + agrRid(rawLpRule) : '')}|${isZeroSeparateHaul ? '-' : agrRid(haulRule)}${isTruckUom ? '|t:' + norm(getStr('truck')) : ''}`;
+    return { cost, transCost, total, matIsFlat, transIsFlat, matEdited: effMatCalcNeeded, transEdited: effTransCalcNeeded, corruptedFlatMat, corruptedFlatTrans, effDate, isSuppDeliv, agreementKey };
   }
 
   function resolveInspectorSalesTicketCalc(origRow, overrides = {}, editedSet = null) {
@@ -157072,7 +157177,13 @@
       totalTtc = round2(total + vat);
     }
 
-    return { price, transPrice, total, vat, totalTtc, matIsFlat, transIsFlat, matEdited: effMatCalcNeededS, transEdited: effTransCalcNeededS, corruptedFlatMat, corruptedFlatTrans, effDate: date };
+    // Which agreements price this ticket (the 360 drawer refuses a change that moves it to others)
+    const agrRidS = r => (r ? String(r.id || r.name || [r.rule_type, r.customer, r.supplier, r.site, r.product, r.start_date].join('/')) : '');
+    const agrMatKeyS = isUnreg ? 'U'
+      : (salesRuleHasMatPrice(rule) ? agrRidS(rule) : (salesLpRule ? 'lp:' + agrRidS(salesLpRule) : (salesLpHasVal ? 'lp:' + norm(product) : '')));
+    // on a Truck unit the truck's size sets the per-load price, so a truck change counts as a move too
+    const agreementKey = `${agrMatKeyS}|${isDelivery && !isUnreg ? agrRidS(activeTransRule) : '-'}${isTruckUom && !isUnreg ? '|t:' + norm(getStr('truck')) : ''}`;
+    return { price, transPrice, total, vat, totalTtc, matIsFlat, transIsFlat, matEdited: effMatCalcNeededS, transEdited: effTransCalcNeededS, corruptedFlatMat, corruptedFlatTrans, effDate: date, agreementKey };
   }
 
   function isInspectorSchemaFieldBlocked(key, fieldKey, row, u) {
@@ -157209,10 +157320,10 @@
           { key: 'truck', label: 'Truck *', type: 'combo', dl: 'dl_insp_equip', sec: 2 },
           { key: 'driver', label: (row && (row.sale_type || 'Delivery') === 'Delivery') ? 'Driver *' : 'Driver', type: 'combo', dl: 'dl_insp_drivers', sec: 2 },
           { key: 'qty', label: 'Quantity *', type: 'number', step: '0.01', min: '0', sec: 3 },
-          { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³' },
+          { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³', ...inspAgreementLock(row, 'uom') },
           { key: 'external_qty', label: 'Customer-Declared Qty', type: 'number', step: '0.01', min: '0', sec: 3 },
-          { key: 'unit_price', label: stInitCalc && stInitCalc.matIsFlat ? 'Material Price ($ / Load)' : 'Material Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
-          { key: 'trans_unit_price', label: stInitCalc && stInitCalc.transIsFlat ? 'Transport Price ($ / Load)' : 'Transport Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
+          { key: 'unit_price', label: stInitCalc && stInitCalc.matIsFlat ? 'Material Price ($ / Load)' : 'Material Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3, ...inspAgreementLock(row, 'rate') },
+          { key: 'trans_unit_price', label: stInitCalc && stInitCalc.transIsFlat ? 'Transport Price ($ / Load)' : 'Transport Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3, ...inspAgreementLock(row, 'rate') },
           ...inspLegBasisFields(key === 'sales_tickets' ? row : null, false),
           { key: 'discount', label: 'Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'tip', label: 'Driver Tip ($)', type: 'number', step: '0.50', min: '0', sec: 3 },
@@ -157239,9 +157350,9 @@
           { key: 'truck', label: 'Truck *', type: 'combo', dl: 'dl_insp_equip', sec: 2 },
           { key: 'driver', label: (row && isBundledRawTicket(row)) ? 'Driver' : 'Driver *', type: 'combo', dl: 'dl_insp_drivers', sec: 2 },
           { key: 'qty', label: 'Quantity *', type: 'number', step: '0.01', min: '0', sec: 3 },
-          { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³' },
-          { key: 'unit_cost', label: rpInitCalc && rpInitCalc.matIsFlat ? 'Material Cost ($ / Load)' : 'Material Unit Cost ($)', type: 'number', step: '0.01', sec: 3 },
-          { key: 'trans_unit_cost', label: rpInitCalc && rpInitCalc.transIsFlat ? 'Transport Cost ($ / Load)' : 'Transport Unit Cost ($)', type: 'number', step: '0.01', sec: 3 },
+          { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³', ...inspAgreementLock(row, 'uom') },
+          { key: 'unit_cost', label: rpInitCalc && rpInitCalc.matIsFlat ? 'Material Cost ($ / Load)' : 'Material Unit Cost ($)', type: 'number', step: '0.01', sec: 3, ...inspAgreementLock(row, 'rate', true, 'mat') },
+          { key: 'trans_unit_cost', label: rpInitCalc && rpInitCalc.transIsFlat ? 'Transport Cost ($ / Load)' : 'Transport Unit Cost ($)', type: 'number', step: '0.01', sec: 3, ...inspAgreementLock(row, 'rate', true) },
           ...inspLegBasisFields(key === 'raw_purchases' ? row : null, true),
           { key: 'discount', label: 'Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'method', label: 'Settlement Method *', type: 'select', options: [['Credit', 'Credit (AP)'], ['Cash', 'Cash']], sec: 3, getVal: r => r.method || 'Credit' },
@@ -158352,7 +158463,7 @@
       const lblText = (k === 'total_ttc' && !secTaxAllowed)
         ? 'Total ($)'
         : (fDef ? fDef.label.replace(/\s*\*$/, '') : ((roLabels && roLabels[k]) || INSPECT_FUEL_RO_LABELS[k] || k.replace(/_/g, ' ')));
-      const canEditThisCell = canEditFull ? (fDef && valOverride === undefined) : (canEditWordOnly && fDef && valOverride === undefined && !isNumericInspectorField(k, fDef, row));
+      const canEditThisCell = (fDef && fDef.agreementLocked) ? false : (canEditFull ? (fDef && valOverride === undefined) : (canEditWordOnly && fDef && valOverride === undefined && !isNumericInspectorField(k, fDef, row)));
       const editableAttr = canEditThisCell ? ` data-edit-field="${esc(k)}" title="Click to modify ${esc(lblText)}"` : '';
       const cellCls = `inspector-cell${editableAttr ? ' is-editable-cell' : ''}${isEmpty && editableAttr ? ' is-empty-cell' : ''}`;
       let valHtml;
@@ -161416,8 +161527,13 @@
         (key === 'regions' && !allowInspRegionZoneEdit && /^(zone_type|zone_geojson|center_lat|center_lng|radius_km|distance_km)$/i.test(f)) ||
         (isInspPinOnlySeat && !isPinOnlyFieldAllowed)
       );
-      const isNumLocked = (isInspWordOnly && !isGeoInitialPinField && isNumericInspectorField(f, fDef, row)) || isGeoFieldLocked;
-      const lockBadgeHtml = isNumLocked ? `<span class="pa-lock-pill locked" style="margin-left:6px">🔒 Supervisor Only</span>` : '';
+      const isWordNumLocked = (isInspWordOnly && !isGeoInitialPinField && isNumericInspectorField(f, fDef, row)) || isGeoFieldLocked;
+      // Ticket rates and unit follow the price agreement (inspAgreementLock), for every seat
+      const isAgrLocked = Boolean(fDef.agreementLocked);
+      const isNumLocked = isWordNumLocked || isAgrLocked;
+      const lockBadgeHtml = isWordNumLocked
+        ? `<span class="pa-lock-pill locked" style="margin-left:6px">🔒 Supervisor Only</span>`
+        : (isAgrLocked ? `<span class="pa-lock-pill locked" style="margin-left:6px" data-ui-tip="${esc(fDef.agreementLocked)}">🔒 Price Agreement</span>` : '');
       const lockCtrlAttr = isNumLocked ? ' disabled readonly class="pa-locked-input"' : '';
       if (fDef.type === 'bool') {
         const isYes = Boolean(rawCur === true || rawCur === 'Yes' || rawCur === 'true' || rawCur === 1);
@@ -163223,6 +163339,8 @@
             (isInspPinOnlySeat && !isPinOnlyAllowedSave)
           );
           if ((isSaveWordOnly && !isInitPinAllowedSave && isNumericInspectorField(fk, fDef, row)) || isGeoFieldLockedSave) return;
+          // Ticket rates and unit follow the price agreement (inspAgreementLock): never taken from the drawer
+          if (fDef.agreementLocked) return;
           if (fk === 'effective_from') {
             effFromDate = inp.value || todayISO();
             return;
@@ -163323,6 +163441,17 @@
         if (validationError) {
           toast(validationError, 'err');
           return;
+        }
+        // Ticket rates come only from the price agreement (2026-11-29) and are locked here: a change that puts the
+        // ticket under another agreement (or list price) is made from the ticket form, where the price follows it
+        if ((key === 'sales_tickets' || key === 'raw_purchases') && Object.keys(pendingUpdates).length) {
+          const agrCalc = key === 'sales_tickets' ? resolveInspectorSalesTicketCalc : resolveInspectorRawTicketCalc;
+          const agrWas = agrCalc(row, {}).agreementKey;
+          const agrNow = agrCalc(row, Object.assign({}, row, pendingUpdates)).agreementKey;
+          if (agrWas !== agrNow) {
+            toast('This change puts the ticket under another price agreement. Make it from the ticket form (Edit), where the price follows the agreement.', 'err');
+            return;
+          }
         }
         if (key === 'suppliers' && 'standing_discount_pct' in pendingUpdates) {
           const sdPctMod = pendingUpdates.standing_discount_pct == null ? 0 : Number(pendingUpdates.standing_discount_pct);
@@ -163881,7 +164010,8 @@
           }
           if (editedKeySet.has('unit_price') || editedKeySet.has('discount') || editedKeySet.has('trans_unit_price') || editedKeySet.has('qty')) {
             const ovSet = new Set(Array.isArray(row.admin_overrides) ? row.admin_overrides : []);
-            if (editedKeySet.has('unit_price') || editedKeySet.has('discount')) ovSet.add('f_unitprice');
+            // A discount is its own figure: it never marks the agreement rate as overridden (2026-11-29)
+            if (editedKeySet.has('unit_price')) ovSet.add('f_unitprice');
             if (editedKeySet.has('trans_unit_price')) ovSet.add('f_transunitprice');
             if (editedKeySet.has('qty')) ovSet.add('f_qty');
             row.admin_overrides = Array.from(ovSet);
@@ -163916,8 +164046,10 @@
           }
           if (editedKeySet.has('unit_cost') || editedKeySet.has('discount') || editedKeySet.has('trans_unit_cost') || editedKeySet.has('qty')) {
             const ovSet = new Set(Array.isArray(row.admin_overrides) ? row.admin_overrides : []);
-            if (editedKeySet.has('unit_cost') || editedKeySet.has('discount')) {
-              ovSet.add('f_unitprice');
+            if (editedKeySet.has('unit_cost')) {
+              // Only a Price Pending ticket takes a typed cost here (its final supplier invoice price), as in the form:
+              // price_entered_manually keeps it, never a rate override
+              if (!origRowSnap.price_pending) ovSet.add('f_unitprice');
               row.price_entered_manually = true;
             }
             if (editedKeySet.has('trans_unit_cost')) ovSet.add('f_transunitprice');
@@ -217022,20 +217154,23 @@
                       <span class="att-meta-pill">1-Punch ${esc(noOutShort)}</span>
                       <span class="att-meta-pill is-scope">${esc(coTag)}</span>
                     </div>
-                    <span class="att-card-chev" aria-hidden="true">${ic('chevron_right')}</span>
+                    <span class="att-card-foot-end" aria-hidden="true">
+                      ${canWritePolCat && !STATE.kioskLocked ? '<span class="att-card-act-spacer has-tools is-policy"></span>' : ''}
+                      <span class="att-card-chev">${ic('chevron_right')}</span>
+                    </span>
                   </div>
                 </button>
                 ${canWritePolCat && !STATE.kioskLocked ? `
-                  <div class="att-card-ctrl-bar no-print">
-                    <div class="att-card-ord-grp">
-                      <button type="button" class="att-card-ord-btn" data-move-policy="${esc(grp.id)}" data-move-dir="-1"${editCoAttr} data-ui-tip="Move Left" aria-label="Move Left"${(isRtlCards ? idx === policyGroupsCatalog.length - 1 : idx === 0) ? ' disabled' : ''}>${ic('chevron_left')}</button>
-                      <span class="att-card-drag-grip" aria-hidden="true">&#8942;&#8942;</span>
-                      <button type="button" class="att-card-ord-btn" data-move-policy="${esc(grp.id)}" data-move-dir="1"${editCoAttr} data-ui-tip="Move Right" aria-label="Move Right"${(isRtlCards ? idx === 0 : idx === policyGroupsCatalog.length - 1) ? ' disabled' : ''}>${ic('chevron_right')}</button>
-                    </div>
-                    <span class="att-card-act-grp">
+                  <div class="att-card-tools no-print">
+                    <div class="att-card-ctrl-bar">
+                      <div class="att-card-ord-grp">
+                        <button type="button" class="att-card-ord-btn" data-move-policy="${esc(grp.id)}" data-move-dir="-1"${editCoAttr} data-ui-tip="Move Left" aria-label="Move Left"${(isRtlCards ? idx === policyGroupsCatalog.length - 1 : idx === 0) ? ' disabled' : ''}>${ic('chevron_left')}</button>
+                        <span class="att-card-drag-grip" aria-hidden="true" data-ui-tip="Drag to reorder"></span>
+                        <button type="button" class="att-card-ord-btn" data-move-policy="${esc(grp.id)}" data-move-dir="1"${editCoAttr} data-ui-tip="Move Right" aria-label="Move Right"${(isRtlCards ? idx === 0 : idx === policyGroupsCatalog.length - 1) ? ' disabled' : ''}>${ic('chevron_right')}</button>
+                      </div>
                       <button type="button" class="att-card-clone-btn" data-clone-policy-card="${esc(grp.id)}"${editCoAttr} data-ui-tip="Clone as New Policy" aria-label="Clone as New Policy">${ic('copy')}</button>
                       <button type="button" class="att-card-del-btn" data-del-policy-card="${esc(grp.id)}" data-del-confirm="${(grpCnt > 0 || polDefBadge || hasGlobalDefaultOrStaff) ? '1' : '0'}"${editCoAttr}${pgDelBlocked ? ' disabled data-ui-tip="At least one company-wide Policy &amp; Perks Group must remain"' : ' data-ui-tip="Delete Group"'} aria-label="Delete Group">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
-                    </span>
+                    </div>
                   </div>
                 ` : ''}
               </div>
@@ -217389,26 +217524,26 @@
                                   ${hasExc ? `<span class="att-meta-pill is-exc">${esc(excSum)}</span>` : ''}
                                 </div>
                                 <span class="att-card-foot-end" aria-hidden="true">
-                                  <span class="att-card-act-spacer"></span>
+                                  <span class="att-card-act-spacer${(canWriteShiftCat && !STATE.kioskLocked) ? ' has-tools' : ''}"></span>
                                   <span class="att-card-chev">${ic('chevron_right')}</span>
                                 </span>
                               </div>
                             </button>
-                            <button type="button" class="stc-share-btn att-card-act-btn no-print" data-share-shift-type="${esc(st.id)}"${editCoAttr} data-ui-tip="Share Shift Hours" aria-label="Share Shift Hours">${ic('send_msg')}</button>
-                          </div>
-                          ${(canWriteShiftCat && !STATE.kioskLocked) ? `
-                            <div class="att-card-ctrl-bar no-print">
-                              <div class="att-card-ord-grp">
-                                <button type="button" class="att-card-ord-btn" data-move-shift="${esc(st.id)}" data-move-dir="-1"${shiftOrderCoAttr} data-ui-tip="Move Left" aria-label="Move Left"${(isRtlCards ? idx === shiftTypesCatalog.length - 1 : idx === 0) ? ' disabled' : ''}>${ic('chevron_left')}</button>
-                                <span class="att-card-drag-grip" aria-hidden="true">&#8942;&#8942;</span>
-                                <button type="button" class="att-card-ord-btn" data-move-shift="${esc(st.id)}" data-move-dir="1"${shiftOrderCoAttr} data-ui-tip="Move Right" aria-label="Move Right"${(isRtlCards ? idx === 0 : idx === shiftTypesCatalog.length - 1) ? ' disabled' : ''}>${ic('chevron_right')}</button>
-                              </div>
-                              <span class="att-card-act-grp">
-                                <button type="button" class="att-card-clone-btn" data-clone-shift-card="${esc(st.id)}"${cardShiftEditCoAttr} data-ui-tip="Clone as New Shift" aria-label="Clone as New Shift">${ic('copy')}</button>
-                                <button type="button" class="att-card-del-btn" data-del-shift-card="${esc(st.id)}"${isGroupShiftScope ? ' data-del-scope-group="1"' : ''} data-del-confirm="${(assignedCnt > 0 || shiftDefBadge) ? '1' : '0'}"${cardShiftEditCoAttr}${shiftDelBlocked ? ' disabled data-ui-tip="At least one active work shift must remain"' : (isGroupShiftScope ? ' data-ui-tip="Pick company in modal to delete"' : ' data-ui-tip="Delete Shift Type"')} aria-label="Delete Shift Type">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
-                              </span>
+                            <div class="att-card-tools no-print">
+                              ${(canWriteShiftCat && !STATE.kioskLocked) ? `
+                                <div class="att-card-ctrl-bar">
+                                  <div class="att-card-ord-grp">
+                                    <button type="button" class="att-card-ord-btn" data-move-shift="${esc(st.id)}" data-move-dir="-1"${shiftOrderCoAttr} data-ui-tip="Move Left" aria-label="Move Left"${(isRtlCards ? idx === shiftTypesCatalog.length - 1 : idx === 0) ? ' disabled' : ''}>${ic('chevron_left')}</button>
+                                    <span class="att-card-drag-grip" aria-hidden="true" data-ui-tip="Drag to reorder"></span>
+                                    <button type="button" class="att-card-ord-btn" data-move-shift="${esc(st.id)}" data-move-dir="1"${shiftOrderCoAttr} data-ui-tip="Move Right" aria-label="Move Right"${(isRtlCards ? idx === 0 : idx === shiftTypesCatalog.length - 1) ? ' disabled' : ''}>${ic('chevron_right')}</button>
+                                  </div>
+                                  <button type="button" class="att-card-clone-btn" data-clone-shift-card="${esc(st.id)}"${cardShiftEditCoAttr} data-ui-tip="Clone as New Shift" aria-label="Clone as New Shift">${ic('copy')}</button>
+                                  <button type="button" class="att-card-del-btn" data-del-shift-card="${esc(st.id)}"${isGroupShiftScope ? ' data-del-scope-group="1"' : ''} data-del-confirm="${(assignedCnt > 0 || shiftDefBadge) ? '1' : '0'}"${cardShiftEditCoAttr}${shiftDelBlocked ? ' disabled data-ui-tip="At least one active work shift must remain"' : (isGroupShiftScope ? ' data-ui-tip="Pick company in modal to delete"' : ' data-ui-tip="Delete Shift Type"')} aria-label="Delete Shift Type">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
+                                </div>
+                              ` : ''}
+                              <button type="button" class="stc-share-btn att-card-act-btn" data-share-shift-type="${esc(st.id)}"${editCoAttr} data-ui-tip="Share Shift Hours" aria-label="Share Shift Hours">${ic('send_msg')}</button>
                             </div>
-                          ` : ''}
+                          </div>
                         </div>
                       `;
                     }).join('')}
