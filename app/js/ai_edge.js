@@ -10140,6 +10140,7 @@
     const baseUsd = safeNum(pos && (pos.baseSalary != null ? pos.baseSalary : pos.base));
     const reimbUsd = safeNum(pos && (pos.reimbursement != null ? pos.reimbursement : pos.reimb));
     const siteAllowUsd = safeNum(pos && (pos.siteAllowUsd != null ? pos.siteAllowUsd : pos.site_allow));
+    const perkAllowUsd = safeNum(pos && (pos.perkAllowUsd != null ? pos.perkAllowUsd : pos.perk_allow));
     const otPayUsd = safeNum(bk && bk.otPayUsd);
     const lateDedUsd = safeNum(bk && bk.lateDedUsd);
     const absDedUsd = safeNum(bk && bk.absDedUsd);
@@ -10150,7 +10151,7 @@
     const netPayableUsd = canDollars
       ? round2(Number(pos && (pos.remainingNet != null ? pos.remainingNet : pos.balance) != null
         ? (pos.remainingNet != null ? pos.remainingNet : pos.balance)
-        : (Number(baseUsd || 0) + Number(reimbUsd || 0) + Number(siteAllowUsd || 0) + Number(netAttUsd || 0) - Number(otherDedUsd || 0) - Number(advancesPaidUsd || 0))))
+        : (Number(baseUsd || 0) + Number(reimbUsd || 0) + Number(siteAllowUsd || 0) + Number(perkAllowUsd || 0) + Number(netAttUsd || 0) - Number(otherDedUsd || 0) - Number(advancesPaidUsd || 0))))
       : null;
 
     const windows = ((bk && bk.windows) || []).map(w => ({
@@ -10224,6 +10225,7 @@
       baseUsd,
       reimbUsd,
       siteAllowUsd,
+      perkAllowUsd,
       advancesPaidUsd,
       otherDedUsd,
       netPayableUsd,

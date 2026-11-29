@@ -4809,8 +4809,10 @@ td.td-has-sel-dot:not(.td-has-inline-act) > .void-btn.row-void-hover { inset-inl
 td.td-has-inline-act.td-has-sel-dot > .void-btn.row-void-hover { inset-inline-end: 4px; }
 #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .att-inline-badge) { padding-inline-end: 24px; }
 #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .att-inline-badge):has(> .void-btn.row-void-hover) { padding-inline-end: 48px; }
-#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):not(:has(> .void-btn.row-void-hover)) { padding-inline-end: 50px; }
-#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):has(> .void-btn.row-void-hover) { padding-inline-end: 74px; }
+#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):not(:has(> .staff-id-scan-inline-btn)):not(:has(> .void-btn.row-void-hover)) { padding-inline-end: 50px; }
+#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):not(:has(> .staff-id-scan-inline-btn)):has(> .void-btn.row-void-hover) { padding-inline-end: 74px; }
+#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-id-scan-inline-btn):not(:has(> .void-btn.row-void-hover)) { padding-inline-end: 74px; }
+#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-id-scan-inline-btn):has(> .void-btn.row-void-hover) { padding-inline-end: 98px; }
 td.td-has-inline-act > .staff-hr-pack-inline-btn {
   position: static;
   top: auto;
@@ -4822,11 +4824,13 @@ td.td-has-inline-act > .staff-hr-pack-inline-btn {
 }
 @media (min-width: 861px) {
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .att-inline-badge):has(> .void-btn.row-void-hover.armed) { padding-inline-end: 128px; }
-  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):has(> .void-btn.row-void-hover.armed) { padding-inline-end: 150px; }
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):not(:has(> .staff-id-scan-inline-btn)):has(> .void-btn.row-void-hover.armed) { padding-inline-end: 150px; }
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-id-scan-inline-btn):has(> .void-btn.row-void-hover.armed) { padding-inline-end: 174px; }
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .void-btn.row-void-hover.armed) > .staff-hr-pack-inline-btn { inset-inline-end: 124px; }
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .void-btn.row-void-hover.armed) > .staff-id-scan-inline-btn { inset-inline-end: 148px; }
 }
 @media (max-width: 860px) {
-  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .staff-hr-pack-inline-btn, > .att-inline-badge) {
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .staff-hr-pack-inline-btn, > .staff-id-scan-inline-btn, > .att-inline-badge) {
     white-space: normal;
   }
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot > .fpnl-only-btn,
@@ -4838,15 +4842,19 @@ td.td-has-inline-act > .staff-hr-pack-inline-btn {
   }
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-row-selected td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .fpnl-only-btn,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-row-selected td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-hr-pack-inline-btn,
+  #workspace table:is(.ledger-table, .data-table) tbody tr.is-row-selected td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-id-scan-inline-btn,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-row-selected td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .att-inline-badge,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-mob-peek-current td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .fpnl-only-btn,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-mob-peek-current td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-hr-pack-inline-btn,
+  #workspace table:is(.ledger-table, .data-table) tbody tr.is-mob-peek-current td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-id-scan-inline-btn,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-mob-peek-current td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .att-inline-badge,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover:focus-visible) > .fpnl-only-btn,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover:focus-visible) > .staff-hr-pack-inline-btn,
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover:focus-visible) > .staff-id-scan-inline-btn,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover:focus-visible) > .att-inline-badge,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover.armed) > .fpnl-only-btn,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover.armed) > .staff-hr-pack-inline-btn,
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover.armed) > .staff-id-scan-inline-btn,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover.armed) > .att-inline-badge {
     visibility: hidden;
     opacity: 0;
@@ -9147,56 +9155,97 @@ table.ledger-table tfoot tr td:last-child {
   flex-shrink: 0;
   margin-inline-start: auto;
 }
+/* Row pager (owner 2026-11-29: "previous and next look very ugly and cheap"):
+   one quiet segmented control, flat ghost halves, hairline dividers around the
+   position, same 32px height and 8px radius as the close button beside it.
+   The buttons carry their own reset so browser default button chrome never shows. */
 .insp-row-step-nav {
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 6px;
-  border: 1px solid var(--line-strong);
-  border-radius: 7px;
+  align-items: stretch;
+  height: 32px;
+  padding: 0;
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
   background: var(--surface);
+  box-shadow: 0 1px 2px rgba(15, 30, 56, 0.05);
+  overflow: hidden;
 }
 .insp-row-step-nav[hidden] {
   display: none !important;
 }
 .insp-row-step-btn {
+  -webkit-appearance: none;
+  appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-height: 30px;
-  padding: 3px 9px;
-  font-size: 11.8px;
-  font-weight: 700;
+  gap: 2px;
+  margin: 0;
+  min-height: 0;
+  padding: 0 11px 0 7px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  line-height: 1;
   white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.insp-row-step-btn#inspRowNextBtn {
+  padding: 0 7px 0 11px;
+}
+.insp-row-step-btn:hover {
+  background: var(--brass-tint);
+  color: var(--brass-ink);
+}
+.insp-row-step-btn:active {
+  background: var(--brass-border);
+}
+.insp-row-step-btn:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: -2px;
 }
 .insp-row-step-arr {
-  display: inline-block;
+  display: block;
+  flex: none;
+  opacity: 0.8;
 }
 [dir="rtl"] .insp-row-step-arr {
   transform: scaleX(-1);
 }
 .insp-row-step-btn:disabled {
-  opacity: 0.42;
+  color: var(--muted);
+  background: transparent;
+  opacity: 0.4;
   cursor: default;
   pointer-events: none;
 }
 .insp-row-step-pos {
-  font-size: 11.5px;
-  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  border-inline: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-weight: 600;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  padding: 0 3px;
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 :root[data-theme="dark"] .insp-row-step-nav {
-  background: var(--surface-2, #182334);
-  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: none;
 }
 @media (max-width: 640px) {
-  .insp-row-step-btn {
-    min-width: 30px;
-    padding: 3px 7px;
+  .insp-row-step-btn,
+  .insp-row-step-btn#inspRowNextBtn {
+    min-width: 32px;
+    padding: 0 7px;
   }
   .insp-row-step-btn .insp-row-step-lbl {
     display: none;
@@ -9219,7 +9268,16 @@ table.ledger-table tfoot tr td:last-child {
 #recordInspector .modal-close-btn {
   color: var(--ink);
   background: var(--surface);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line);
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(15, 30, 56, 0.05);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+#recordInspector .modal-close-btn:hover {
+  background: var(--brass-tint);
+  color: var(--brass-ink);
 }
 #recordInspector .modal-body {
   padding: 14px 18px 18px;
@@ -29075,18 +29133,40 @@ label.exp-inline-bar-lbl {
 .att-template-cell.is-drop-after::after {
   inset-inline-end: -5px;
 }
-.att-card-ctrl-bar {
-  display: flex;
+/* In-card tools (owner 2026-11-29): reorder, delete and share sit inside the card footer,
+   bottom-end beside the chevron, as one quiet cluster. They are siblings of the card button
+   (never nested), positioned over the footer spacer `.att-card-act-spacer.has-tools`. Widths:
+   fine pointer shift 142px / policy 112px; coarse pointer shift 176px / policy 140px.
+   Cards keep a 188px floor (240px on touch; .shift-types-strip / .policy-groups-strip) so the
+   toolbar never reaches the card's start edge. */
+.att-card-tools {
+  position: absolute;
+  bottom: 12px;
+  inset-inline-end: 43px;
+  z-index: 2;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
-  padding: 0 2px;
+  height: 24px;
+}
+.att-card-tools > .stc-share-btn {
+  position: static;
+}
+.att-card-ctrl-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   min-height: 24px;
+  transition: opacity 0.16s ease;
 }
 .att-card-ord-grp {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  overflow: hidden;
   direction: ltr;
 }
 .att-card-ord-btn,
@@ -29096,18 +29176,29 @@ label.exp-inline-bar-lbl {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 22px;
-  min-width: 22px;
-  padding: 0 5px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--ink-2);
+  padding: 0;
   font-family: inherit;
   font-size: 10.5px;
   font-weight: 700;
   cursor: pointer;
   transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.att-card-ord-btn {
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-2);
+}
+.att-card-del-btn {
+  height: 24px;
+  min-width: 24px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
 }
 .att-card-ord-btn svg.ic,
 .att-card-del-btn svg.ic {
@@ -29117,20 +29208,15 @@ label.exp-inline-bar-lbl {
 }
 .att-card-ord-btn:not(:disabled):hover,
 .att-card-ord-btn:not(:disabled):focus-visible {
-  border-color: var(--brass);
   background: var(--brass-tint);
   color: var(--brass-strong);
   outline: none;
 }
-.att-card-del-btn {
-  color: #B91C1C;
-  border-color: color-mix(in srgb, var(--crit) 32%, var(--line));
-}
 .att-card-del-btn:not(:disabled):hover,
 .att-card-del-btn:not(:disabled):focus-visible {
   border-color: var(--crit);
-  background: color-mix(in srgb, var(--crit) 11%, var(--surface));
-  color: #991B1B;
+  background: color-mix(in srgb, var(--crit) 10%, var(--surface));
+  color: #B91C1C;
   outline: none;
 }
 .att-card-del-lbl {
@@ -29141,70 +29227,103 @@ label.exp-inline-bar-lbl {
   border-color: var(--crit);
   background: var(--crit);
   color: #FFFFFF;
-  padding: 0 7px;
+  padding: 0 8px;
 }
 .att-card-del-btn.armed .att-card-del-lbl {
   display: inline;
 }
-.att-card-ord-btn:disabled,
+.att-card-ctrl-bar:has(.att-card-del-btn.armed) .att-card-ord-grp,
+.att-card-ctrl-bar:has(.att-card-del-btn.armed) .att-card-clone-btn {
+  display: none;
+}
+.att-card-ord-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
 .att-card-del-btn:disabled {
-  opacity: 0.36;
+  opacity: 0.4;
   cursor: not-allowed;
 }
 .att-card-drag-grip {
-  font-size: 11px;
-  line-height: 1;
-  letter-spacing: -1px;
-  color: var(--muted);
+  --grip-dot: var(--muted);
+  display: inline-block;
+  flex-shrink: 0;
+  width: 8px;
+  height: 12px;
+  margin: 0 1px;
+  background-image: radial-gradient(circle, var(--grip-dot) 1px, transparent 1.4px);
+  background-size: 4px 4px;
+  background-repeat: repeat;
   cursor: grab;
   user-select: none;
-  padding: 2px 3px;
+}
+.att-card-drag-grip:hover {
+  --grip-dot: var(--brass);
 }
 .att-card-drag-grip:active {
   cursor: grabbing;
+}
+@media (hover: hover) and (pointer: fine) {
+  .att-card-ctrl-bar {
+    opacity: 0.55;
+  }
+  .att-template-cell:hover .att-card-ctrl-bar,
+  .att-card-ctrl-bar:focus-within,
+  .att-card-ctrl-bar:has(.att-card-del-btn.armed) {
+    opacity: 1;
+  }
 }
 :root[data-theme="dark"] .att-card-ord-btn:not(:disabled):hover,
 :root[data-theme="dark"] .att-card-ord-btn:not(:disabled):focus-visible {
   color: var(--brass);
 }
-:root[data-theme="dark"] .att-card-del-btn {
+:root[data-theme="dark"] .att-card-del-btn:not(:disabled):hover,
+:root[data-theme="dark"] .att-card-del-btn:not(:disabled):focus-visible {
   color: #FCA5A5;
-  border-color: rgba(239, 68, 68, 0.38);
+  border-color: rgba(239, 68, 68, 0.6);
+  background: rgba(239, 68, 68, 0.14);
 }
 :root[data-theme="dark"] .att-card-del-btn.armed {
   border-color: #EF4444;
   background: #B91C1C;
   color: #FFFFFF;
 }
+.pgc-foot {
+  flex-wrap: wrap;
+}
 @media (pointer: coarse) {
+  .att-card-tools {
+    height: 30px;
+  }
   .att-card-ctrl-bar {
     min-height: 30px;
   }
-  .att-card-ord-btn,
+  .att-card-ord-grp {
+    height: 30px;
+  }
+  .att-card-ord-btn {
+    width: 30px;
+    min-width: 30px;
+    height: 28px;
+  }
   .att-card-del-btn {
     height: 30px;
     min-width: 30px;
-    padding: 0 7px;
   }
 }
-/* Clone + Delete sit together at the end of the card control bar */
-.att-card-act-grp {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
+/* Clone sits between the reorder pill and Delete inside the in-card toolbar (.att-card-ctrl-bar) */
 .att-card-clone-btn {
   appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 22px;
-  min-width: 22px;
-  padding: 0 5px;
-  border-radius: 6px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border-radius: 7px;
   border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--ink-2);
+  background: var(--surface);
+  color: var(--muted);
   cursor: pointer;
   transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
 }
@@ -29228,7 +29347,7 @@ label.exp-inline-bar-lbl {
   .att-card-clone-btn {
     height: 30px;
     min-width: 30px;
-    padding: 0 7px;
+    padding: 0;
   }
 }
 .att-clone-src {
@@ -29345,6 +29464,12 @@ label.exp-inline-bar-lbl {
 .att-card-act-spacer.is-co-def {
   margin-inline-start: auto;
 }
+.att-card-act-spacer.has-tools {
+  width: 142px;
+}
+.att-card-act-spacer.has-tools.is-policy {
+  width: 112px;
+}
 .stc-share-btn {
   position: absolute;
   bottom: 12px;
@@ -29391,6 +29516,12 @@ label.exp-inline-bar-lbl {
     width: 30px;
     height: 30px;
   }
+  .att-card-act-spacer.has-tools {
+    width: 176px;
+  }
+  .att-card-act-spacer.has-tools.is-policy {
+    width: 140px;
+  }
   .stc-share-btn {
     width: 30px;
     height: 30px;
@@ -29405,9 +29536,14 @@ label.exp-inline-bar-lbl {
 
 .shift-types-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(172px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(188px, 1fr));
   gap: 9px;
   min-width: 0;
+}
+@media (pointer: coarse) {
+  .shift-types-strip {
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  }
 }
 .shift-type-card {
   appearance: none;
@@ -38648,9 +38784,14 @@ html[dir="rtl"] .ceo-pv-d {
 /* Policy & Perks Groups Catalog Strip */
 .policy-groups-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(172px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(188px, 1fr));
   gap: 9px;
   min-width: 0;
+}
+@media (pointer: coarse) {
+  .policy-groups-strip {
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  }
 }
 
 .policy-group-card {
@@ -38921,11 +39062,85 @@ html[dir="rtl"] .ceo-pv-d {
   gap: 7px;
   flex-wrap: wrap;
 }
-.pgm-grace-input-row input[type="number"] {
-  width: 72px;
-  height: 30px;
-  text-align: center;
+/* Custom-minutes field: sits in the chip row as a sibling chip (same height,
+   radius and border), no native spinner, "m" unit inside like the chip labels.
+   Neutral while a preset chip is active; takes the active-chip border when
+   the value is custom (.is-custom). */
+.pgm-grace-num {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 58px;
+  height: 27px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  cursor: text;
+}
+.pgm-grace-num:hover {
+  border-color: color-mix(in srgb, #2356A8 55%, var(--line));
+}
+.pgm-grace-num.is-custom {
+  border-color: #2356A8;
+  box-shadow: 0 1px 2px rgba(15, 30, 56, 0.06);
+}
+.pgm-grace-num:focus-within {
+  border-color: #2356A8;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #2356A8 18%, transparent);
+}
+:root[data-theme="dark"] .pgm-grace-num:hover {
+  border-color: color-mix(in srgb, var(--brass) 55%, var(--line));
+}
+:root[data-theme="dark"] .pgm-grace-num.is-custom,
+:root[data-theme="dark"] .pgm-grace-num:focus-within {
+  border-color: var(--brass);
+}
+:root[data-theme="dark"] .pgm-grace-num:focus-within {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brass) 22%, transparent);
+}
+.pgm-grace-input-row .pgm-grace-num input[type="number"] {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0 20px 0 8px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  color: var(--ink);
+  font-size: 12px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+.pgm-grace-num input[type="number"]::-webkit-outer-spin-button,
+.pgm-grace-num input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.pgm-grace-unit {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  pointer-events: none;
+}
+@media (max-width: 768px) {
+  .pgm-grace-num {
+    width: 64px;
+    height: 32px;
+  }
+  .pgm-grace-unit {
+    font-size: 12px;
+  }
 }
 
 .pgm-ot-top-row {
@@ -38941,6 +39156,110 @@ html[dir="rtl"] .ceo-pv-d {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   align-items: end;
+}
+
+/* Posted perk months (Payroll by Staff) */
+.pay-perk-post-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 6px 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pay-perk-post-note > svg {
+  width: 14px;
+  height: 14px;
+}
+.pay-perk-post-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pay-perk-post-item.is-open {
+  color: var(--ink);
+}
+
+/* Perk amounts (Policy & Perks Group, section 04) */
+.pgm-perk-chip-amt {
+  margin-inline-start: auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pgm-perk-amounts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.pgm-perk-amt-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.pgm-perk-amt-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+.pgm-perk-amt-title .muted {
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.pgm-perk-amt-wrap {
+  overflow-x: auto;
+}
+.pgm-perk-amt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.pgm-perk-amt-table th {
+  text-align: start;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.pgm-perk-amt-table td {
+  padding: 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+  vertical-align: middle;
+}
+.pgm-perk-amt-table .r {
+  text-align: end;
+}
+.pgm-perk-amt-table input[type="number"] {
+  width: 96px;
+  text-align: end;
+}
+.pgm-perk-amt-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pgm-perk-amt-off {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.pgm-perk-amt-now {
+  font-size: 11.5px;
+  color: var(--muted);
+  min-width: 140px;
+}
+.pgm-perk-amt-table .ssm-seg-pills {
+  flex-wrap: nowrap;
 }
 
 .ssm-late-triggers-row {
@@ -45811,10 +46130,172 @@ td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-hr-pack-inline-btn {
     pointer-events: auto;
   }
 }
-.emp-hr-pack-btn svg,
-.staff-hr-pack-inline-btn svg {
+.staff-hr-pack-inline-btn svg,
+.staff-id-scan-inline-btn svg {
   width: 12px;
   height: 12px;
+}
+.staff-id-scan-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  inset-inline-end: 49px;
+  z-index: 2;
+  padding: 0;
+  width: 20px;
+  min-width: 20px;
+  height: 20px;
+  margin: 0;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--muted);
+  box-shadow: 0 0 0 2px var(--surface);
+  cursor: pointer;
+  transition: opacity 0.12s, background 0.12s, border-color 0.12s, color 0.12s;
+}
+td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-id-scan-inline-btn {
+  inset-inline-end: 73px;
+}
+td.td-has-inline-act > .staff-id-scan-inline-btn {
+  position: static;
+  top: auto;
+  transform: none;
+  inset-inline-end: auto;
+  margin-inline-start: 4px;
+  vertical-align: middle;
+  box-shadow: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .staff-id-scan-inline-btn {
+    opacity: 0;
+    pointer-events: none;
+  }
+  tr.rrow:hover .staff-id-scan-inline-btn,
+  tr.rrow:focus-within .staff-id-scan-inline-btn,
+  tr.rrow.is-row-selected .staff-id-scan-inline-btn,
+  tr.rrow.is-mob-peek-current .staff-id-scan-inline-btn,
+  .staff-id-scan-inline-btn:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+.staff-id-scan-inline-btn:hover,
+.staff-id-scan-inline-btn:focus-visible {
+  opacity: 1;
+  border-color: var(--brass);
+  background: var(--brass-tint);
+  color: #7A5219;
+  outline: none;
+}
+:root[data-theme="dark"] .staff-id-scan-inline-btn:hover,
+:root[data-theme="dark"] .staff-id-scan-inline-btn:focus-visible {
+  border-color: var(--brass);
+  background: rgba(217, 165, 74, 0.18);
+  color: #FDE68A;
+}
+
+/* Dedicated Staff IDs & Permits Vault (#reg_staff_ids) + Smart ID Scan Modal */
+.sidv-table-sub {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  font-weight: 500;
+}
+.sidv-files-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.sidv-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink);
+  cursor: pointer;
+}
+.sidv-file-chip:hover {
+  border-color: var(--brass);
+  background: var(--brass-tint);
+}
+.sidv-ar-notice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--brass) 45%, transparent);
+  background: color-mix(in srgb, var(--brass) 11%, transparent);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin-bottom: 12px;
+}
+.sidv-modal-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) 1fr;
+  gap: 14px;
+  align-items: start;
+}
+.sidv-preview-box {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  padding: 10px;
+}
+.sidv-preview-imgs {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+.sidv-preview-imgs img {
+  width: 100%;
+  max-height: 170px;
+  object-fit: contain;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.sidv-dropzone {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface-2);
+  margin-bottom: 12px;
+}
+.sidv-queue-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.sidv-cand-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+@media (max-width: 760px) {
+  .sidv-modal-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .emp-hr-pack-btn:hover,
 .staff-hr-pack-inline-btn:hover,
@@ -52449,3 +52930,137 @@ table:is(.ledger-table, .data-table, .rdl-table) td :is(.mono:not(code):not(kbd)
   .re-wa-phone-input-row input { font-size: 16px !important; }
 }
 
+
+/* ============================================================================
+   Staff Career, Compensation & Tenure History (#inspStaffCareerBox & #payCareerLedgerPanel)
+   ============================================================================ */
+.career-box {
+  border-color: var(--brass-border);
+}
+.career-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px 6px;
+}
+.career-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.career-kpi-card small {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.career-kpi-card b {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-word;
+}
+.career-kpi-card span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.career-inline-drawer {
+  margin: 8px 12px 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--brass-border);
+  background: var(--brass-tint);
+}
+.career-inline-drawer.is-stop {
+  border-color: rgba(200, 51, 59, 0.35);
+  background: rgba(200, 51, 59, 0.06);
+}
+:root[data-theme="dark"] .career-inline-drawer {
+  background: rgba(217, 165, 74, 0.09);
+}
+:root[data-theme="dark"] .career-inline-drawer.is-stop {
+  border-color: rgba(248, 113, 113, 0.35);
+  background: rgba(200, 51, 59, 0.14);
+}
+.career-inline-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 9px;
+}
+.career-inline-head strong {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.career-inline-head span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.career-inline-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+.career-timeline-table th,
+.career-timeline-table td {
+  vertical-align: top;
+}
+.career-col-date {
+  white-space: nowrap;
+}
+.career-sub-meta {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.career-sub-meta.is-up {
+  color: #166534;
+  font-weight: 700;
+}
+.career-sub-meta.is-down {
+  color: #991B1B;
+  font-weight: 700;
+}
+:root[data-theme="dark"] .career-sub-meta.is-up {
+  color: #86EFAC;
+}
+:root[data-theme="dark"] .career-sub-meta.is-down {
+  color: #FCA5A5;
+}
+.emp-career-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 5px;
+  margin-inline-start: 4px;
+  vertical-align: middle;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink);
+}
+@media (max-width: 860px) {
+  .career-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 480px) {
+  .career-kpi-strip {
+    grid-template-columns: 1fr;
+  }
+  .career-col-date {
+    white-space: normal;
+  }
+}
+@media print {
+  .emp-career-inline-btn {
+    display: none !important;
+  }
+}

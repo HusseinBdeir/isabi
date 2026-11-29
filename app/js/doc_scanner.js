@@ -2927,16 +2927,9 @@
       if (handled) return;
       handled = true;
       if (statusEl) {
-        statusEl.textContent = 'Received! Applying scanned ID fields...';
+        statusEl.textContent = 'Saving scanned ID securely...';
         statusEl.className = 'doc-cam-qr-status-pill is-ready';
       }
-      try {
-        await edgeFetch('./api/phone-scan', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sid, k: tok, op: 'consume' })
-        });
-      } catch (_) {}
 
       const pages = Array.isArray(pagesRaw) ? pagesRaw : [];
       const extFromMime = m => ({ 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'image/heif': 'heif' }[m] || 'jpg');
@@ -2954,18 +2947,41 @@
           ? (sideKey === 'back' ? `Phone_ID_Back.${ext}` : `Phone_ID_Front.${ext}`)
           : `Phone_ID_Scan.${ext}`;
         const f = dataUrlToFile(durl, fname);
+        const attId = 'att-qr-' + randomHex(5);
         attObjs.push({
-          id: 'att-qr-' + randomHex(5),
+          id: attId,
+          _blob_id: attId,
           name: fname,
+          file_name: fname,
           side: sideKey,
           type: safeMime,
           mime_type: safeMime,
           size: f ? f.size : Math.round(durl.length * 0.72),
+          file_size: f ? f.size : Math.round(durl.length * 0.72),
           data: durl,
           data_url: durl,
-          from_id_scan: true
+          from_id_scan: true,
+          is_id_doc: true,
+          doc_scope: 'hr_id'
         });
       });
+
+      // Persist ID images into permanent /api/blobs (R2/D1/SQLite) + IDB BEFORE consuming the ephemeral relay session
+      if (attObjs.length && typeof window.__mfgPersistHrIdBlob === 'function') {
+        try {
+          await Promise.all(attObjs.map(a => window.__mfgPersistHrIdBlob(a._blob_id, a.data_url, company)));
+        } catch (_) {}
+      }
+      if (statusEl) {
+        statusEl.textContent = 'Received! Applying scanned ID fields...';
+      }
+      try {
+        await edgeFetch('./api/phone-scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sid, k: tok, op: 'consume' })
+        });
+      } catch (_) {}
       const attObj = attObjs[0] || null;
       const previewDataUrl = (attObj && attObj.data_url) || '';
       const normFn = window.MFG_SMART_SCAN && window.MFG_SMART_SCAN.normalizeIdentityScanResult;
