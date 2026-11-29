@@ -12649,6 +12649,26 @@
     return `<th class="${cls || ''} sortable${on ? ' on' : ''}${hasFilter ? ' col-filtered th-filtered' : ''}" data-sort-view="${esc(view)}" data-sort-key="${esc(key)}" data-ui-tip="Click to sort by ${esc(label)}"><span class="th-lbl">${label}</span><i>${on ? (s.dir === 'asc' ? '▲' : '▼') : ''}</i><span class="th-filter-btn${hasFilter ? ' active' : ''}" data-th-filter-view="${esc(view)}" data-th-filter-key="${esc(key)}" data-th-filter-label="${esc(label)}" data-ui-tip="Filter ${esc(label)} column" aria-label="Filter ${esc(label)} column">${TH_FUNNEL_SVG}</span></th>`;
   }
 
+  // Class for an optional figure column (reimbursement, overtime, deduction...) whose every row in the
+  // filtered set is zero: js/table_columns.js hides th.is-all-zero and offers it back with the
+  // "Empty Columns" chip. Judged on the whole filtered set, never on the rows painted so far.
+  // Never on an empty table, nor while the column is filtered or carries the sort arrow (also the default
+  // sort). valFn may join a figure to its count (Driver OT with its trips) so a mistake is not hidden.
+  function zeroColCls(view, key, rows, valFn) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) return '';
+    const cf = (STATE.colFilters && STATE.colFilters[view]) || {};
+    if (cf[key] && String(cf[key]).trim()) return '';
+    const s = (STATE.sortBy && STATE.sortBy[view]) || _defaultSortBy[view] || {};
+    if (s.key === key) return '';
+    const get = typeof valFn === 'function' ? valFn : (r => (r ? r[key] : 0));
+    for (let i = 0; i < list.length; i++) {
+      const n = Number(get(list[i]) || 0);
+      if (!Number.isFinite(n) || Math.abs(n) >= 0.005) return '';
+    }
+    return ' is-all-zero';
+  }
+
   function getColLabel(colKey) {
     if (COL_FRIENDLY_LABELS[colKey]) return COL_FRIENDLY_LABELS[colKey];
     return String(colKey || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
@@ -16382,7 +16402,7 @@
     return canEnterForm('equipment', u) || canEnterForm('companyequipment', u) || canEnterForm('driver', u) || canEnterForm('sales', u) || canEnterForm('raw', u) || canEnterForm('fuel', u);
   }
   const WORD_EDITABLE_ID_KEY_RE = /^(id|name|code|ticket_no|origin_ticket_no|invoice_no|invoice|external_invoice|vat_invoice|voucher|reference|phone|contact|mof_no|financial_no|plate_no|serial_no)$/i;
-  const WORD_LOCK_NUMERIC_KEY_RE = /^(floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|no_material_charge|includes_transport|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending)$/i;
+  const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|no_material_charge|includes_transport|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending)$/i;
   const WORD_LOCK_MODAL_ID_SET = new Set([
     'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_transunitprice', 'f_discount', 'f_tip', 'f_standing_disc',
     'f_mat_total', 'f_trans_total', 'f_total_usd', 'f_gross_amount', 'f_amount', 'f_vat', 'f_net', 'f_total',
@@ -23082,13 +23102,15 @@
                         || findRule({ company: r.company || 'WTC', customer: r.customer, supplier: r.truck_owner, product: r.product, site: r.site, date: dt, types: ['Haulage (Customer Site)'] }))
                 )
               : null;
-            const matFlatS = Boolean(
+            const matPickS = ticketLegBasisPick(r, 'mat');
+            const trPickS = ticketLegBasisPick(r, 'trans');
+            const matFlatS = matPickS ? matPickS === 'truck' : Boolean(
               r.mat_indiff === true
               || (sMatRule && !isNoMatChargeRule(sMatRule) && isMatIndiffRule(sMatRule))
               || inferStoredTicketLegFlat(curQty, r.unit_price, r.price, discS, r.tier_adj)
             );
             const transFlatS = Boolean(
-              String(r.sale_type || 'Delivery') === 'Delivery' && (
+              String(r.sale_type || 'Delivery') === 'Delivery' && (trPickS ? trPickS === 'truck' :
                 r.trans_indiff === true
                 || (sTrRule && isTransIndiffRule(sTrRule))
                 || inferStoredTicketLegFlat(curQty, r.trans_unit_price, r.trans_price, 0, r.trans_tier_adj)
@@ -23162,13 +23184,15 @@
             const rTrRule = (!isZeroHaulR && !ovSetR.has('f_transunitprice') && (r.site || r.truck_owner))
               ? findRule({ company: r.company || 'WTC', supplier: r.truck_owner, site: r.site, product: r.product, date: dt, types: ['Transport Price (Site)'] })
               : null;
-            const matFlatR = Boolean(
+            const matPickR = ticketLegBasisPick(r, 'mat');
+            const trPickR = ticketLegBasisPick(r, 'trans');
+            const matFlatR = matPickR ? matPickR === 'truck' : Boolean(
               r.mat_indiff === true
               || (rMatRule && isMatIndiffRule(rMatRule))
               || inferStoredTicketLegFlat(curRawQty, r.unit_cost, r.cost, discR, r.tier_adj)
             );
             const transFlatR = Boolean(
-              !isZeroHaulR && (
+              !isZeroHaulR && (trPickR ? trPickR === 'truck' :
                 r.trans_indiff === true
                 || (rTrRule && isTransIndiffRule(rTrRule))
                 || inferStoredTicketLegFlat(curRawQty, r.trans_unit_cost, r.trans_cost, 0, r.trans_tier_adj)
@@ -23623,6 +23647,65 @@
     if (!(q > 1.001) || Math.abs(rate) <= 1e-6) return false;
     if (inferStoredTicketLegFlat(q, rate, amt, d, ta)) return false;
     return Math.abs(amt - signedLegAmount(q * rate + ta, d)) <= 0.05;
+  }
+  // Rate basis an Admin chose for one ticket leg (owner 2026-11-28): 'truck' = the rate is charged once per load,
+  // 'qty' = the rate is multiplied by the quantity. Stored on the ticket as mat_basis / trans_basis and honored only
+  // while that leg's rate stays Admin-overridden (admin_overrides holds f_unitprice / f_transunitprice) and the unit
+  // is not Truck (a Truck unit already means per load). No choice = the agreement decides, as before.
+  function normTicketLegBasis(v) {
+    const s = String(v == null ? '' : v).trim().toLowerCase();
+    return s === 'truck' ? 'truck' : (s === 'qty' ? 'qty' : '');
+  }
+  function ticketLegBasisPick(rec, leg, uom) {
+    if (!rec) return '';
+    if (/^truck$/i.test(String(uom || rec.uom || '').trim())) return '';
+    // Never on a leg the ticket does not charge: an Unregistered sale, or transport on a sale that is not a Delivery
+    // or a raw load with no separate haulage
+    const st = String(rec.sale_type || '').trim();
+    if (st === 'Unregistered') return '';
+    const isRawRow = rec.trans_unit_cost !== undefined || rec.trans_cost !== undefined || rec.unit_cost !== undefined;
+    if (leg === 'trans' && ((st && st !== 'Delivery')
+      || (isRawRow && /^company|^supplier[-\s]*delivered/i.test(String(rec.transport_by || '').trim())))) return '';
+    const pick = normTicketLegBasis(rec[leg === 'trans' ? 'trans_basis' : 'mat_basis']);
+    if (!pick) return '';
+    const ov = Array.isArray(rec.admin_overrides) ? rec.admin_overrides : [];
+    return ov.includes(leg === 'trans' ? 'f_transunitprice' : 'f_unitprice') ? pick : '';
+  }
+  // 360 Modify drawer selects for the same choice (number-locked for Words-Only seats via WORD_LOCK_NUMERIC_KEY_RE)
+  function inspLegBasisFields(row, isRaw) {
+    if (!row || row.removed_slip || (typeof isReturnTicket === 'function' && isReturnTicket(row))) return [];
+    if (!isRaw && String(row.sale_type || 'Delivery') === 'Unregistered') return [];
+    const uom = String(row.uom || 'm³').trim();
+    if (/^truck$/i.test(uom)) return [];
+    const opts = [['', 'As the Agreement'], ['truck', 'Per Truck Load'], ['qty', /^ton/i.test(uom) ? 'Per Ton' : 'Per m³']];
+    const out = [{ key: 'mat_basis', label: 'Material Rate Basis', type: 'select', options: opts, sec: 3, getVal: r => ticketLegBasisPick(r, 'mat') }];
+    const hasHaul = isRaw
+      ? !(/^company|^supplier[-\s]*delivered/i.test(String(row.transport_by || '')) || (typeof isBundledRawTicket === 'function' && isBundledRawTicket(row)))
+      : String(row.sale_type || 'Delivery') === 'Delivery';
+    if (hasHaul) out.push({ key: 'trans_basis', label: 'Transport Rate Basis', type: 'select', options: opts, sec: 3, getVal: r => ticketLegBasisPick(r, 'trans') });
+    return out;
+  }
+  // Drawer save: a basis choice marks that leg's rate as Admin-overridden (so backfill leaves it), "As the Agreement" clears it
+  function applyInspLegBasisSave(row, editedKeySet, isRaw) {
+    if (!row || !(editedKeySet instanceof Set) || !(editedKeySet.has('mat_basis') || editedKeySet.has('trans_basis'))) return;
+    const ovB = new Set(Array.isArray(row.admin_overrides) ? row.admin_overrides : []);
+    // Where the choice is ignored (Truck unit, Unregistered sale, no separate haulage) it is not saved and freezes nothing
+    const ignoredHere = /^truck$/i.test(String(row.uom || '').trim()) || (!isRaw && String(row.sale_type || 'Delivery') === 'Unregistered');
+    const haulIgnored = isRaw
+      ? (/^company|^supplier[-\s]*delivered/i.test(String(row.transport_by || '')) || (typeof isBundledRawTicket === 'function' && isBundledRawTicket(row)))
+      : String(row.sale_type || 'Delivery') !== 'Delivery';
+    [['mat_basis', 'f_unitprice'], ['trans_basis', 'f_transunitprice']].forEach(([bk, fid]) => {
+      if (!editedKeySet.has(bk)) return;
+      const p = (ignoredHere || (bk === 'trans_basis' && haulIgnored)) ? '' : normTicketLegBasis(row[bk]);
+      if (p) {
+        row[bk] = p;
+        ovB.add(fid);
+        if (isRaw && bk === 'mat_basis') row.price_entered_manually = true;
+      } else {
+        row[bk] = null;
+      }
+    });
+    row.admin_overrides = Array.from(ovB);
   }
 
   // Price Agreement lookup (mirrors fillPrices on the Dataverse ticket form): customer × product × site × date,
@@ -25808,7 +25891,9 @@
 
         let nextQty = origQtyS;
         let nextUp = origUpS;
-        let nextMatFlat = Boolean(
+        const matPickBfS = ticketLegBasisPick(s, 'mat', uom);
+        const trPickBfS = isDelivery ? ticketLegBasisPick(s, 'trans', uom) : '';
+        let nextMatFlat = matPickBfS ? matPickBfS === 'truck' : Boolean(
           singleTruckUomMatS
           || (!multiTruckMatS && s.mat_indiff === true)
           || (!multiTruckMatS && !ovSet.has('f_unitprice') && String(s.price_rule || '') !== 'Manual' && activeMatRule && !isNoMatChargeRule(activeSalesRule) && isMatIndiffRule(activeSalesRule))
@@ -25818,7 +25903,7 @@
         let nextTierAdj = Number(s.tier_adj || 0);
         let nextPriceRule = String(s.price_rule || '');
         let nextTp = origTpS;
-        let nextTransFlat = Boolean(
+        let nextTransFlat = trPickBfS ? trPickBfS === 'truck' : Boolean(
           isDelivery && (
             singleTruckUomTrS
             || (!multiTruckTransS && s.trans_indiff === true)
@@ -26148,7 +26233,9 @@
 
         let nextQty = origQtyR;
         let nextUc = origUcR;
-        let nextMatFlat = Boolean(
+        const matPickBfR = ticketLegBasisPick(r, 'mat', uom);
+        const trPickBfR = isZeroSeparateHaulInit ? '' : ticketLegBasisPick(r, 'trans', uom);
+        let nextMatFlat = matPickBfR ? matPickBfR === 'truck' : Boolean(
           singleTruckUomMatR
           || (!multiTruckMatR && r.mat_indiff === true)
           || (!multiTruckMatR && !ovSet.has('f_unitprice') && !r.price_entered_manually && pRuleActive && isMatIndiffRule(pRuleActive))
@@ -26160,7 +26247,7 @@
         let nextTransportBy = String(r.transport_by || '');
         let nextInclTrans = Boolean(r.includes_transport);
         let nextTuc = origTucR;
-        let nextTransFlat = Boolean(
+        let nextTransFlat = trPickBfR ? trPickBfR === 'truck' : Boolean(
           !isZeroSeparateHaulInit && (
             singleTruckUomTrR
             || (!multiTruckTransR && r.trans_indiff === true)
@@ -32821,6 +32908,26 @@
       whatFn: p => `Audits cumulative settlements versus accrued credit across all payable legs and flags any supplier or site overpaid by >= $${fmtNum(p.min_overpaid_usd, 0)} (critical at >= $${fmtNum(p.crit_overpaid_usd, 0)}) or settled against $0.00 unbacked credits.`,
       threshFn: p => `>= $${fmtNum(p.min_overpaid_usd, 0)} overpaid · Crit >= $${fmtNum(p.crit_overpaid_usd, 0)}`,
       previewFn: p => `Live Sentinel: Flags suppliers or sites overpaid by $${fmtNum(p.min_overpaid_usd, 0)}+ (critical at $${fmtNum(p.crit_overpaid_usd, 0)}+) and requires a note when posting a settlement past open AP.`
+    },
+    {
+      id: 'S23',
+      code: '#34',
+      name: 'Single Loads Charged Above the Per Truck Rate',
+      domain: 'Sales & Material',
+      behavior: 'audit',
+      whereLabel: 'AI Sentinels & Material, Transport & JVs',
+      jumpView: 'sentinels',
+      sentinelId: 'S23',
+      lockedActive: false,
+      why: 'A Per Truck Load agreement charges one price per load. A single-truck ticket whose material or haulage line comes to several times that price was most often multiplied by the m³ by mistake, or keyed with an extra digit. Caught here, it is fixed before the statement goes out.',
+      params: [
+        { key: 'lookback_days', label: 'Days of Tickets to Check', def: 90, min: 7, max: 365, step: 1, unit: 'days' },
+        { key: 'multiple_x', label: 'Flag Above This Many Times the Per Truck Rate', def: 3, min: 1.5, max: 20, step: 0.5, unit: 'x' },
+        { key: 'crit_usd', label: 'Critical Amount Above the Rate', def: 1000, min: 0, max: 50000, step: 100, unit: '$' }
+      ],
+      whatFn: p => `Reads every single-truck Sales and Raw Material ticket of the last <b>${fmtNum(p.lookback_days, 0)}</b> days whose agreement prices a leg Per Truck Load, and lists any material or haulage line above <b>${fmtNum(p.multiple_x, 1)}x</b> that rate. Critical once the amount above the rate reaches <b>$${fmtNum(p.crit_usd, 0)}</b>.`,
+      threshFn: p => `${fmtNum(p.lookback_days, 0)} days · Above ${fmtNum(p.multiple_x, 1)}x the Per Truck rate · Crit >= $${fmtNum(p.crit_usd, 0)}`,
+      previewFn: () => 'Live example: A 29 m³ load on a $100 Per Truck Load haulage agreement that was charged $2,900 is listed at 29x; open the ticket and set the line back to Per Truck Load, or keep Per m³ if that was meant.'
     }
   ];
 
@@ -36893,6 +37000,13 @@
     const tsSnSig = tsSn
       ? `${tsSn.trucksCnt}:${tsSn.loadsCnt}:${tsSn.m3Abs}:${tsSn.usdAbs}:${tsSn.judged}:${tsSn.noLog}:${tsSn.lookback}:${tsSn.rows.length}`
       : (tsSnOff ? 'off' : 'x');
+    // Single loads charged above their Per Truck Load rate (own cache, keyed on seat, scope, tickets, agreements and
+    // the rule's thresholds). Switched off in Alerts & Thresholds: no scan, the card shows as paused.
+    const ptSnOff = !isNonMfgSn && !isAlertRuleEnabled('S23');
+    const ptSn = (isNonMfgSn || ptSnOff) ? null : getPerTruckMultSentinelData();
+    const ptSnSig = ptSn
+      ? `${ptSn.legsCnt}:${ptSn.ticketsCnt}:${ptSn.excessUsd}:${ptSn.judged}:${ptSn.adminSet}:${ptSn.lookback}:${ptSn.mult}`
+      : (ptSnOff ? 'off' : 'x');
     const _wdStaffArr = (SEED.records && SEED.records.staff_members) || [];
     let wdSig = String(_wdStaffArr.length);
     for (let i = 0; i < _wdStaffArr.length; i++) {
@@ -36928,7 +37042,7 @@
       : (opSn ? `${opSn.restricted ? 'r' : '1'}:${opSn.supOverpaidCount}:${opSn.siteOverpaidCount}:${opSn.unpricedLoadsCount}:${opSn.supOverpaidUsd}:${opSn.siteOverpaidUsd}:${opSn.minUsd}:${opSn.critUsd}` : 'x');
     const csSnActive = Boolean(STATE.authed && !isDemoSandboxSession() && !isDemoScopeActive() && isOwner(activeUser()) && isAlertRuleEnabled('S21') && _cloudStoreHealthSnap && _cloudStoreHealthSnap.bytes >= CLOUD_STORE_WARN_BYTES);
     const csSig = csSnActive ? `${_cloudStoreHealthSnap.bytes}:${_cloudStoreHealthSnap.updatedAt}` : 'ok';
-    const rawItemsKey = `${snSlice._cacheKey || 'seed'}|${SEED._customRev || 0}|${SEED._recordsReady ? 1 : 0}|${isDemoScopeActive() ? 'DEMO' : 'LIVE'}|${allowedCompanyNames().join(',')}|own:${isOwner() ? 1 : 0}|${_TIME24_WS_REV}|${STATE.company}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${k.tb_check}|${k.diesel_in_tank}|${k.ar_60_plus}|${k.ar_balance}|${k.dso_days}|${_ALERT_RULES_REV}|${getLbpFxRate()}|${customSig}|${indMutSig}|${nbSnSig}|wd:${wdSig}|pay:${canViewPayrollDollarAmounts() ? 1 : 0}|${qSig}|${s14Sig}|ts:${tsSnSig}|sw:${swGeoSig}|op:${opSnSig}|cs:${csSig}`;
+    const rawItemsKey = `${snSlice._cacheKey || 'seed'}|${SEED._customRev || 0}|${SEED._recordsReady ? 1 : 0}|${isDemoScopeActive() ? 'DEMO' : 'LIVE'}|${allowedCompanyNames().join(',')}|own:${isOwner() ? 1 : 0}|${_TIME24_WS_REV}|${STATE.company}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${k.tb_check}|${k.diesel_in_tank}|${k.ar_60_plus}|${k.ar_balance}|${k.dso_days}|${_ALERT_RULES_REV}|${getLbpFxRate()}|${customSig}|${indMutSig}|${nbSnSig}|wd:${wdSig}|pay:${canViewPayrollDollarAmounts() ? 1 : 0}|${qSig}|${s14Sig}|ts:${tsSnSig}|pt:${ptSnSig}|sw:${swGeoSig}|op:${opSnSig}|cs:${csSig}`;
     const _sdCacheKey = `${rawItemsKey}|sd:${sdSnSig}`;
     if (!(_sentinelRawItemsCache instanceof Map)) _sentinelRawItemsCache = new Map();
     let rawItems = _sentinelRawItemsCache.get(_sdCacheKey);
@@ -37232,6 +37346,42 @@
         scrollPanel: 'snTruckSize',
         navView: 'fleet',
         navLabel: 'Open Fleet'
+      });
+    }
+    if (ptSnOff && (typeof canAccessTable !== 'function' || canAccessTable('sales_tickets') || canAccessTable('raw_purchases'))) {
+      rawItems.push({
+        id: 'S23',
+        code: 'Rule #34 · Per Truck Rates',
+        title: 'Single Loads Charged Above the Per Truck Rate',
+        detail: '',
+        severity: 'ok',
+        badge: 'PAUSED',
+        company: scope,
+        rawMetric: 0,
+        rawSecondary: 0,
+        navView: 'pricing',
+        navLabel: 'Open Pricing'
+      });
+    }
+    if (ptSn) {
+      const ptCritUsd = Number(getAlertParam('S23', 'crit_usd', 1000)) || 0;
+      const ptAdminTxt = ptSn.adminSet > 0 ? ` ${fmtNum(ptSn.adminSet)} more were set to Per m³ or Per Ton by an Admin and are not flagged.` : '';
+      const ptMultTxt = fmtNum(ptSn.mult, 1);
+      rawItems.push({
+        id: 'S23',
+        code: 'Rule #34 · Per Truck Rates',
+        title: 'Single Loads Charged Above the Per Truck Rate',
+        detail: ptSn.legsCnt > 0
+          ? `${fmtNum(ptSn.judged)} single-truck lines of the last ${fmtNum(ptSn.lookback)} days checked against their Per Truck Load agreement: ${fmtNum(ptSn.legsCnt)} lines on ${fmtNum(ptSn.ticketsCnt)} tickets come to more than ${ptMultTxt}x the rate (${fmtUSD(ptSn.excessUsd, 0)} above it in all).${ptAdminTxt}`
+          : `${fmtNum(ptSn.judged)} single-truck lines of the last ${fmtNum(ptSn.lookback)} days checked against their Per Truck Load agreement: none comes to more than ${ptMultTxt}x the rate.${ptAdminTxt}`,
+        severity: ptSn.legsCnt > 0 ? ((ptCritUsd > 0 && ptSn.excessUsd >= ptCritUsd) ? 'crit' : 'warn') : 'ok',
+        badge: ptSn.legsCnt > 0 ? `${fmtNum(ptSn.legsCnt)} LINES ABOVE RATE` : 'RATES MATCH',
+        company: scope,
+        rawMetric: ptSn.legsCnt,
+        rawSecondary: ptSn.ticketsCnt,
+        scrollPanel: 'snPerTruck',
+        navView: 'pricing',
+        navLabel: 'Open Pricing'
       });
     }
     if (isAlertRuleEnabled('G_MAPS_QUOTA')) rawItems.push(buildMapsQuotaSentinelItem({ ruleId: 'G_MAPS_QUOTA', itemId: 'M24', company: 'All Operations' }));
@@ -38305,6 +38455,7 @@
     const num1 = v => fmtNum(v, 1);
     const nbSnData = (isNonMfgSn || !isAlertRuleEnabled('S12')) ? null : getNetBackSentinelData();
     const tsSnData = (isNonMfgSn || !isAlertRuleEnabled('S17')) ? null : getTruckSizeSentinelData();
+    const ptSnData = (isNonMfgSn || !isAlertRuleEnabled('S23')) ? null : getPerTruckMultSentinelData();
     const nbUnitFmt = (v, r) => (v == null || !Number.isFinite(Number(v)))
       ? '-'
       : `<span data-no-i18n="1">${esc(usd2(v))}${r && r.unit ? ` / ${esc(r.unit)}` : ''}</span>`;
@@ -38592,6 +38743,21 @@
           { label: 'm³ Apart', key: 'm3_diff', r: true, fmt: v => `<span data-no-i18n="1">${Number(v || 0) > 0 ? '+' : ''}${fmtNum(v || 0, 1)}</span>` },
           { label: 'Worth', key: 'usd_diff', r: true, fmt: v => `<span data-no-i18n="1">${Number(v || 0) < 0 ? '-' : (Number(v || 0) > 0 ? '+' : '')}${usd2(Math.abs(Number(v || 0)))}</span>` }
         ], 'snTruckSize') : ''}
+        ${(ptSnData && ptSnData.rows.length) ? miniTable('SINGLE LOADS CHARGED ABOVE THE PER TRUCK RATE', ptSnData.rows, [
+          { label: 'Ticket', key: 'ticket', mono: true, fmt: v => `<span data-no-i18n="1">${esc(v || '-')}</span>` },
+          { label: 'Date', key: 'date', mono: true, fmt: v => `<span data-no-i18n="1">${esc(fmtDateDMY(v))}</span>` },
+          { label: 'Co.', key: 'company' },
+          { label: 'Tickets', key: 'side_label', fmt: v => `<span>${esc(v || '')}</span>` },
+          { label: 'Line', key: 'leg_label', fmt: v => `<span>${esc(v || '')}</span>` },
+          { label: 'Party', key: 'party', fmt: v => `<span data-no-i18n="1">${esc(v || '-')}</span>` },
+          { label: 'Site', key: 'site', fmt: v => `<span data-no-i18n="1">${esc(v || '-')}</span>` },
+          { label: 'Qty', key: 'qty', r: true, noFoot: true, fmt: (v, r) => `<span data-no-i18n="1">${fmtNum(v || 0, 2)}${r && r.uom ? ' ' + esc(r.uom) : ''}</span>` },
+          { label: 'Per Truck Rate', key: 'rate', r: true, noFoot: true, fmt: v => `<span data-no-i18n="1">${usd2(v || 0)}</span>` },
+          { label: 'Charged', key: 'charged', r: true, fmt: v => `<span data-no-i18n="1">${usd2(v || 0)}</span>` },
+          { label: 'Times the Rate', key: 'times', r: true, noFoot: true, fmt: v => `<span data-no-i18n="1">${fmtNum(v || 0, 1)}x</span>` },
+          { label: 'Likely Cause', key: 'cause_label', fmt: v => `<span>${esc(v || '')}</span>` },
+          { label: 'Above the Rate', key: 'excess', r: true, fmt: v => `<span data-no-i18n="1">${usd2(v || 0)}</span>` }
+        ], 'snPerTruck') : ''}
         ${miniTable('FUEL CONSUMPTION &amp; METER OUTLIERS', fleet.consumption_outliers || [], [
           { label: 'Equipment', key: 'equipment', mono: true }, { label: 'Type', key: 'type' }, { label: 'Metric', key: 'metric' },
           { label: 'Value', key: 'value', r: true, fmt: num1 }, { label: 'Distance / Hours', key: 'distance_km', r: true, fmt: (v, r) => fmtNum(v != null ? v : r.hours, 0) }, { label: 'Diesel (L)', key: 'diesel_l', r: true, fmt: v => fmtNum(v, 0) }
@@ -59670,9 +59836,9 @@
               <thead>
                 <tr>
                   ${th('pay_att_sum', 'Staff Member', 'staff')}${th('pay_att_sum', 'Co.', 'company')}${th('pay_att_sum', 'Status', 'contract_status')}
-                  ${th('pay_att_sum', 'Logs', 'logs_cnt', 'r')}${th('pay_att_sum', 'OT Hrs', 'ot_hrs', 'r')}${canShowAttDollars ? th('pay_att_sum', 'Shift OT ($)', 'att_ot_pay', 'r') : ''}
-                  ${th('pay_att_sum', 'OT Trips', 'trip_ot_cnt', 'r')}${canShowAttDollars ? th('pay_att_sum', 'Driver OT ($)', 'trip_ot_pay', 'r') : ''}
-                  ${th('pay_att_sum', 'Late Hrs', 'late_hrs', 'r')}${canShowAttDollars ? th('pay_att_sum', 'Lateness ($)', 'late_ded', 'r') : ''}${th('pay_att_sum', 'Absent Days', 'absent_days', 'r')}${th('pay_att_sum', 'Vac / Sick (d)', 'vac_days', 'r')}${canShowAttDollars ? `${th('pay_att_sum', 'Extras ($)', 'extras', 'r')}${th('pay_att_sum', 'Net OT/Att ($)', 'net_att_impact', 'r')}` : ''}
+                  ${th('pay_att_sum', 'Logs', 'logs_cnt', 'r')}${th('pay_att_sum', 'OT Hrs', 'ot_hrs', 'r' + zeroColCls('pay_att_sum', 'ot_hrs', filteredAttStaff, r => r.ot_hrs || (canShowAttDollars ? r.att_ot_pay : 0)))}${canShowAttDollars ? th('pay_att_sum', 'Shift OT ($)', 'att_ot_pay', 'r' + zeroColCls('pay_att_sum', 'att_ot_pay', filteredAttStaff, r => r.att_ot_pay || r.ot_hrs)) : ''}
+                  ${th('pay_att_sum', 'OT Trips', 'trip_ot_cnt', 'r' + zeroColCls('pay_att_sum', 'trip_ot_cnt', filteredAttStaff, r => r.trip_ot_cnt || (canShowAttDollars ? r.trip_ot_pay : 0)))}${canShowAttDollars ? th('pay_att_sum', 'Driver OT ($)', 'trip_ot_pay', 'r' + zeroColCls('pay_att_sum', 'trip_ot_pay', filteredAttStaff, r => r.trip_ot_pay || r.trip_ot_cnt)) : ''}
+                  ${th('pay_att_sum', 'Late Hrs', 'late_hrs', 'r' + zeroColCls('pay_att_sum', 'late_hrs', filteredAttStaff, r => r.late_hrs || (canShowAttDollars ? r.late_ded : 0)))}${canShowAttDollars ? th('pay_att_sum', 'Lateness ($)', 'late_ded', 'r' + zeroColCls('pay_att_sum', 'late_ded', filteredAttStaff, r => r.late_ded || r.late_hrs)) : ''}${th('pay_att_sum', 'Absent Days', 'absent_days', 'r' + zeroColCls('pay_att_sum', 'absent_days', filteredAttStaff, r => r.rec_absent_days || r.absent_days))}${th('pay_att_sum', 'Vac / Sick (d)', 'vac_days', 'r' + zeroColCls('pay_att_sum', 'vac_days', filteredAttStaff, r => Number(r.vac_days || 0) + Number(r.sick_days || 0)))}${canShowAttDollars ? `${th('pay_att_sum', 'Extras ($)', 'extras', 'r' + zeroColCls('pay_att_sum', 'extras', filteredAttStaff))}${th('pay_att_sum', 'Net OT/Att ($)', 'net_att_impact', 'r')}` : ''}
                 </tr>
               </thead>
               <tbody>
@@ -60278,7 +60444,7 @@
           ${renderColFilterBar('pay_emp')}
           <div class="table-wrap">
             <table class="ledger-table">
-              <thead><tr>${th('pay_emp', 'Staff', 'staff')}${th('pay_emp', 'Co.', 'company')}${th('pay_emp', 'Role', 'role')}${th('pay_emp', 'Type', 'type')}${th('pay_emp', 'Start', 'start_date')}${th('pay_emp', 'End', 'end_date')}${th('pay_emp', 'Status', 'status')}${th('pay_emp', 'Compliance', 'permit_status')}${th('pay_emp', 'Work Days', 'working_days', 'r')}${th('pay_emp', 'Hrs/Day', 'working_hours', 'r')}${th('pay_emp', 'Vac/Yr', 'vacation_days', 'r')}${th('pay_emp', 'OT ×', 'overtime_multiplier', 'r')}${canShowAttDollars ? `${th('pay_emp', 'Base ($)', 'salary_usd', 'r')}${th('pay_emp', 'Reimb. ($)', 'reimbursement', 'r')}${th('pay_emp', 'Total / Mo ($)', 'package_usd', 'r')}${th('pay_emp', 'Ded./Day', 'deduction', 'r')}` : ''}</tr></thead>
+              <thead><tr>${th('pay_emp', 'Staff', 'staff')}${th('pay_emp', 'Co.', 'company')}${th('pay_emp', 'Role', 'role')}${th('pay_emp', 'Type', 'type')}${th('pay_emp', 'Start', 'start_date')}${th('pay_emp', 'End', 'end_date')}${th('pay_emp', 'Status', 'status')}${th('pay_emp', 'Compliance', 'permit_status')}${th('pay_emp', 'Work Days', 'working_days', 'r')}${th('pay_emp', 'Hrs/Day', 'working_hours', 'r')}${th('pay_emp', 'Vac/Yr', 'vacation_days', 'r')}${th('pay_emp', 'OT ×', 'overtime_multiplier', 'r')}${canShowAttDollars ? `${th('pay_emp', 'Base ($)', 'salary_usd', 'r')}${th('pay_emp', 'Reimb. ($)', 'reimbursement', 'r' + zeroColCls('pay_emp', 'reimbursement', filteredEmp, e => empContractReimbUsd(e, fxRate)))}${th('pay_emp', 'Total / Mo ($)', 'package_usd', 'r')}${th('pay_emp', 'Ded./Day', 'deduction', 'r' + zeroColCls('pay_emp', 'deduction', filteredEmp, e => empContractDedUsd(e, fxRate)))}` : ''}</tr></thead>
               <tbody>
                 ${shownEmp.map(e => {
                   const ended = e.status === 'Ended' || (e.end_date && String(e.end_date) < today);
@@ -60587,8 +60753,8 @@
             <thead>
               <tr>
                 ${th('pay_staff', 'Staff Member', 'staff')}${th('pay_staff', 'Co.', 'company')}${th('pay_staff', 'Status', 'status')}
-                ${canShowAttDollars ? `${th('pay_staff', 'Base ($)', 'base', 'r')}${th('pay_staff', 'Reimb. ($)', 'reimb', 'r')}` : ''}${th('pay_staff', 'OT Hrs', 'ot_hrs', 'r')}${canShowAttDollars ? `${th('pay_staff', 'Shift OT ($)', 'att_ot_pay', 'r')}${th('pay_staff', 'Driver OT ($)', 'trip_ot_pay', 'r')}${th('pay_staff', 'Site Transp.', 'site_allow', 'r')}` : ''}
-                ${th('pay_staff', 'Late Hrs', 'late_hrs', 'r')}${canShowAttDollars ? th('pay_staff', 'Lateness ($)', 'late_ded', 'r') : ''}${th('pay_staff', 'Absent Days', 'absent_days', 'r')}${canShowAttDollars ? `${th('pay_staff', 'Absence ($)', 'abs_ded', 'r')}${th('pay_staff', 'Ded. ($)', 'ded', 'r')}${th('pay_staff', 'Earnings ($)', 'earnings', 'r')}${th('pay_staff', 'Paid ($)', 'paid', 'r')}${th('pay_staff', 'Rem. ($)', 'balance', 'r')}${th('pay_staff', 'Advances ($)', 'advances', 'r')}` : ''}
+                ${canShowAttDollars ? `${th('pay_staff', 'Base ($)', 'base', 'r')}${th('pay_staff', 'Reimb. ($)', 'reimb', 'r' + zeroColCls('pay_staff', 'reimb', filteredStaff))}` : ''}${th('pay_staff', 'OT Hrs', 'ot_hrs', 'r' + zeroColCls('pay_staff', 'ot_hrs', filteredStaff, r => r.ot_hrs || (canShowAttDollars ? r.att_ot_pay : 0)))}${canShowAttDollars ? `${th('pay_staff', 'Shift OT ($)', 'att_ot_pay', 'r' + zeroColCls('pay_staff', 'att_ot_pay', filteredStaff, r => r.att_ot_pay || r.ot_hrs))}${th('pay_staff', 'Driver OT ($)', 'trip_ot_pay', 'r' + zeroColCls('pay_staff', 'trip_ot_pay', filteredStaff, r => r.trip_ot_pay || r.trip_ot_cnt))}${th('pay_staff', 'Site Transp.', 'site_allow', 'r' + zeroColCls('pay_staff', 'site_allow', filteredStaff))}` : ''}
+                ${th('pay_staff', 'Late Hrs', 'late_hrs', 'r' + zeroColCls('pay_staff', 'late_hrs', filteredStaff, r => r.late_hrs || (canShowAttDollars ? r.late_ded : 0)))}${canShowAttDollars ? th('pay_staff', 'Lateness ($)', 'late_ded', 'r' + zeroColCls('pay_staff', 'late_ded', filteredStaff, r => r.late_ded || r.late_hrs)) : ''}${th('pay_staff', 'Absent Days', 'absent_days', 'r' + zeroColCls('pay_staff', 'absent_days', filteredStaff, r => r.absent_days || r.gap_days || r.unacc_vac_days || (canShowAttDollars ? r.abs_ded : 0)))}${canShowAttDollars ? `${th('pay_staff', 'Absence ($)', 'abs_ded', 'r' + zeroColCls('pay_staff', 'abs_ded', filteredStaff, r => r.abs_ded || r.absent_days || r.gap_days || r.unacc_vac_days))}${th('pay_staff', 'Ded. ($)', 'ded', 'r' + zeroColCls('pay_staff', 'ded', filteredStaff))}${th('pay_staff', 'Earnings ($)', 'earnings', 'r')}${th('pay_staff', 'Paid ($)', 'paid', 'r')}${th('pay_staff', 'Rem. ($)', 'balance', 'r')}${th('pay_staff', 'Advances ($)', 'advances', 'r' + zeroColCls('pay_staff', 'advances', filteredStaff))}` : ''}
               </tr>
             </thead>
             <tbody>
@@ -97233,6 +97399,7 @@
     let icOps = null;
     let nbSnBrief = null;
     let tsSnBrief = null;
+    let ptSnBrief = null;
     let swSnBrief = null;
     let customHitsMap = {};
 
@@ -97243,6 +97410,7 @@
       kpiData = getKPI();
       if (targetInd === 'Manufacturing') nbSnBrief = getNetBackSentinelData();
       if (targetInd === 'Manufacturing' && isAlertRuleEnabled('S17')) tsSnBrief = getTruckSizeSentinelData();
+      if (targetInd === 'Manufacturing' && isAlertRuleEnabled('S23')) ptSnBrief = getPerTruckMultSentinelData();
       if (targetInd === 'Manufacturing' && isAlertRuleEnabled('S18')) swSnBrief = getSteepWearSentinelData();
       if (targetInd !== 'Manufacturing') {
         indExcTables = buildIndustrySentinelExceptionTables(targetInd) || [];
@@ -98141,6 +98309,42 @@
               : 'Aucun camion ne répète des voyages à un volume autre que celui de son journal.',
             'Pour chaque camion, ajoutez un journal à partir du jour où le volume a changé, ou corrigez les bons saisis à la mauvaise quantité, avant validation.'
           ];
+        } else if (rid === 'S23') {
+          const ptd = ptSnBrief || { rows: [], legsCnt: 0, ticketsCnt: 0, excessUsd: 0, judged: 0, lookback: 90, mult: 3, adminSet: 0, byQtyCnt: 0 };
+          expUsd = round2(safeNum(ptd.excessUsd));
+          rowCnt = safeNum(ptd.legsCnt);
+          if (!(expUsd > 0)) {
+            physValEn = `${fmtNum(ptd.legsCnt, 0)} Lines Above Rate`;
+            physValAr = `${fmtNum(ptd.legsCnt, 0)} بنداً فوق السعر`;
+            physValFr = `${fmtNum(ptd.legsCnt, 0)} lignes au-dessus du tarif`;
+          }
+          const ptTop = (ptd.rows || [])[0] || null;
+          const ptX = fmtNum(ptd.mult, 1);
+          topParty = ptTop ? sanitizePlain(`#${ptTop.ticket} (${ptTop.company})`) : 'No Lines Above the Rate';
+          topSubEn = ptTop ? `${ptTop.leg_label} charged ${fmtUSD(ptTop.charged, 2)} against ${fmtUSD(ptTop.rate, 2)} per truck (${fmtNum(ptTop.times, 1)}x)` : 'Every single load sits within its Per Truck rate';
+          topSubAr = ptTop ? `${ptTop.leg === 'mat' ? 'المادة' : 'النقل'} محتسب ${fmtUSD(ptTop.charged, 2)} مقابل ${fmtUSD(ptTop.rate, 2)} لكل شاحنة (${fmtNum(ptTop.times, 1)} أضعاف)` : 'كل نقلة منفردة ضمن سعرها لكل شاحنة';
+          topSubFr = ptTop ? `${ptTop.leg === 'mat' ? 'Matière' : 'Transport'} facturé ${fmtUSD(ptTop.charged, 2)} pour ${fmtUSD(ptTop.rate, 2)} par camion (${fmtNum(ptTop.times, 1)}x)` : 'Chaque voyage unique reste dans son tarif par camion';
+          bEn = [
+            `${fmtNum(ptd.judged)} single-truck lines of the last ${fmtNum(ptd.lookback)} days were read against their Per Truck Load agreement: ${fmtNum(ptd.legsCnt)} lines on ${fmtNum(ptd.ticketsCnt)} tickets come to more than ${ptX}x the rate, ${fmtNum(ptd.byQtyCnt)} of them exactly the rate times the quantity.`,
+            ptTop
+              ? `The largest is ticket ${topParty}: ${topSubEn}, ${fmtUSD(ptTop.excess, 0)} above the rate.`
+              : 'No single load is charged above its Per Truck rate.',
+            'Open each ticket and set the line back to Per Truck Load, or keep Per m³ with the Admin rate basis if that price was agreed, before the statement goes out.'
+          ];
+          bAr = [
+            `تمت قراءة ${fmtNum(ptd.judged)} بنداً لشاحنة واحدة خلال آخر ${fmtNum(ptd.lookback)} يوماً مقابل اتفاقية السعر لكل نقلة: ${fmtNum(ptd.legsCnt)} بنداً على ${fmtNum(ptd.ticketsCnt)} إيصالاً تتجاوز ${ptX} أضعاف السعر، منها ${fmtNum(ptd.byQtyCnt)} تساوي السعر مضروباً بالكمية تماماً.`,
+            ptTop
+              ? `الأكبر هو الإيصال ${locOffender(topParty, 'ar')}: ${topSubAr}، أي ${fmtUSD(ptTop.excess, 0)} فوق السعر.`
+              : 'لا توجد نقلة منفردة محتسبة فوق سعرها لكل شاحنة.',
+            'افتح كل إيصال وأعد البند إلى السعر لكل نقلة، أو أبقِه لكل متر مكعب عبر أساس الاحتساب إن كان هذا السعر متفقاً عليه، قبل إرسال الكشف.'
+          ];
+          bFr = [
+            `${fmtNum(ptd.judged)} lignes de voyage unique des ${fmtNum(ptd.lookback)} derniers jours ont été comparées à leur accord par voyage camion : ${fmtNum(ptd.legsCnt)} lignes sur ${fmtNum(ptd.ticketsCnt)} bons dépassent ${ptX}x le tarif, dont ${fmtNum(ptd.byQtyCnt)} valent exactement le tarif multiplié par la quantité.`,
+            ptTop
+              ? `La plus élevée est le bon ${locOffender(topParty, 'fr')} : ${topSubFr}, soit ${fmtUSD(ptTop.excess, 0)} au-dessus du tarif.`
+              : 'Aucun voyage unique n est facturé au-dessus de son tarif par camion.',
+            'Ouvrez chaque bon et remettez la ligne en Par voyage camion, ou gardez Par m³ avec la base de calcul Admin si ce prix a été convenu, avant l envoi du relevé.'
+          ];
         } else if (rid === 'S18') {
           const swd = swSnBrief || getSteepWearSentinelData(evalCoKey);
           const swTop = (swd.flaggedUnits && swd.flaggedUnits[0]) || null;
@@ -98503,6 +98707,7 @@
         S15: { ar: 'مراقب مسارات GPS والرحلات خارج النطاق الجغرافي', fr: 'Contrôle trajectoires GPS & trajets hors corridor' },
         S16: { ar: 'مراقب التوقف المطوّل وانحراف موقع التفريغ', fr: 'Surveillance immobilisation prolongée & dérive site' },
         S17: { ar: 'نقلات بغير حجم الشاحنة المسجّل', fr: 'Voyages hors volume du journal du camion' },
+        S23: { ar: 'نقلات منفردة محتسبة فوق السعر لكل شاحنة', fr: 'Voyages uniques facturés au-dessus du tarif par camion' },
         S18: { ar: 'مراقب تآكل المكابح وناقل الحركة على المنحدرات', fr: 'Veille usure freins & transmission en pente' },
         S19: { ar: 'مراقب تكرار الإلغاء والإلغاء بعد الطباعة وإعادة القيد بقيمة أقل', fr: 'Contrôle annulations répétées, après impression & ressaisie minorée' },
         S20: { ar: 'مدفوعات تتجاوز الرصيد الدائن للموردين والمواقع', fr: 'Paiements dépassant le crédit dû aux fournisseurs et sites' },
@@ -121125,6 +121330,109 @@
     });
   }
 
+  // Rate basis pills under an Admin-unlocked unit rate on Sales and Raw Material tickets (owner 2026-11-28):
+  // "Per Truck Load" charges the rate once, "Per m³ / Per Ton" multiplies it by the quantity. The agreement is not
+  // touched; the choice is saved on the ticket (mat_basis / trans_basis) and kept by later re-pricing while the rate
+  // stays overridden. Shown only to full-edit seats with the rate unlocked, never on a Truck unit or a return.
+  // Returns { on, pick, calcVal }: calcVal is what the 360 calc and the save read (undefined = keep what the ticket has).
+  function syncFormLegBasisPills(leg, uom, legShown) {
+    const isTr = leg === 'trans';
+    const fid = isTr ? 'f_transunitprice' : 'f_unitprice';
+    const wrap = $(isTr ? 'wrap_f_transunitprice' : 'wrap_f_unitprice');
+    const er = STATE.editingRecord;
+    const orig = (er && (er.crKey === 'raw_purchases' || er.crKey === 'sales_tickets')) ? er.orig : null;
+    const wordOnly = typeof canModifyTextOnly === 'function' && canModifyTextOnly();
+    const disp = FORM_UI.ticketDisposition || 'standard';
+    const on = Boolean(wrap && legShown && !wordOnly && disp === 'standard'
+      && !/^truck$/i.test(String(uom || '').trim()) && isFieldAdminUnlocked(fid));
+    if (!FORM_UI.legBasis) FORM_UI.legBasis = {};
+    const origPick = orig ? ticketLegBasisPick(orig, leg, orig.uom) : '';
+    const pick = normTicketLegBasis(FORM_UI.legBasis[leg] !== undefined ? FORM_UI.legBasis[leg] : origPick);
+    let box = $(isTr ? 'transBasisPills' : 'matBasisPills');
+    if (!on) {
+      if (box) box.hidden = true;
+      // An Admin who locks the rate again hands the leg back to the agreement; anyone else leaves the ticket's choice as it is
+      const relocked = Boolean(orig && !wordOnly && legShown && wrap && !isFieldAdminUnlocked(fid));
+      const hidOff = $(isTr ? 'f_trans_basis' : 'f_mat_basis');
+      if (hidOff && relocked && hidOff.value !== '') hidOff.value = '';
+      return { on: false, pick: '', calcVal: relocked ? '' : undefined };
+    }
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'leg-basis-pills';
+      box.id = isTr ? 'transBasisPills' : 'matBasisPills';
+      box.setAttribute('role', 'group');
+      box.setAttribute('aria-label', 'Rate Basis');
+      box.innerHTML = `<span class="leg-basis-lbl" data-ui-tip="Admin choice for this ticket only: charge the rate once per load, or multiply it by the quantity. The agreement stays as it is.">Rate Basis</span>`
+        + `<button type="button" class="uom-qpill" data-leg-basis="truck">Per Truck Load</button>`
+        + `<button type="button" class="uom-qpill" data-leg-basis="qty">Per m³</button>`
+        + `<input type="hidden" id="${isTr ? 'f_trans_basis' : 'f_mat_basis'}" value="${esc(origPick)}">`;
+      const hid = box.querySelector('input[type="hidden"]');
+      if (hid) hid.dataset.initVal = origPick;
+      box.addEventListener('click', ev => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-leg-basis]') : null;
+        if (!btn) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const v = btn.getAttribute('data-leg-basis');
+        const cur = normTicketLegBasis(FORM_UI.legBasis && FORM_UI.legBasis[leg] !== undefined ? FORM_UI.legBasis[leg] : origPick);
+        if (!FORM_UI.legBasis) FORM_UI.legBasis = {};
+        // A second tap on the chosen pill hands the leg back to the agreement
+        const nextPick = cur === v ? '' : v;
+        FORM_UI.legBasis[leg] = nextPick;
+        if (!FORM_UI.legBasisAutoTaken) FORM_UI.legBasisAutoTaken = {};
+        const rateEl = $(fid);
+        const rateUntouched = Boolean(rateEl && rateEl.dataset && rateEl.dataset.initVal !== undefined && String(rateEl.value ?? '') === String(rateEl.dataset.initVal));
+        if (nextPick === origPick && FORM_UI.legBasisAutoTaken[leg] && rateUntouched && FORM_UI.autoUnlockedForEdit instanceof Set) {
+          // Back where the ticket started with the rate untouched: the rate is not an override after all
+          FORM_UI.autoUnlockedForEdit.add(fid);
+          FORM_UI.legBasisAutoTaken[leg] = false;
+        } else if (FORM_UI.autoUnlockedForEdit instanceof Set && FORM_UI.autoUnlockedForEdit.has(fid)) {
+          FORM_UI.autoUnlockedForEdit.delete(fid);
+          FORM_UI.legBasisAutoTaken[leg] = true;
+        }
+        if (isTr) FORM_UI.transManual = true; else FORM_UI.priceManual = true;
+        FORM_UI.userInteracted = true;
+        recalcForm();
+      });
+      wrap.appendChild(box);
+    }
+    box.hidden = false;
+    const qtyBtn = box.querySelector('[data-leg-basis="qty"]');
+    if (qtyBtn) {
+      const qLbl = /^ton/i.test(String(uom || '').trim()) ? 'Per Ton' : 'Per m³';
+      if (qtyBtn.dataset.lbl !== qLbl) { qtyBtn.dataset.lbl = qLbl; qtyBtn.textContent = qLbl; }
+    }
+    const hid = $(isTr ? 'f_trans_basis' : 'f_mat_basis');
+    if (hid && hid.value !== pick) hid.value = pick;
+    return { on: true, pick, calcVal: pick };
+  }
+  // Marks the pill the leg is charged by now (the Admin's pick, else what the agreement gives)
+  function paintFormLegBasisPills(leg, isFlat, ui) {
+    const box = $(leg === 'trans' ? 'transBasisPills' : 'matBasisPills');
+    if (!box || box.hidden || !ui || !ui.on) return;
+    const eff = isFlat ? 'truck' : 'qty';
+    box.classList.toggle('is-admin-set', Boolean(ui.pick));
+    box.querySelectorAll('[data-leg-basis]').forEach(btn => {
+      const v = btn.getAttribute('data-leg-basis');
+      btn.classList.toggle('active', v === eff);
+      btn.setAttribute('aria-pressed', v === eff ? 'true' : 'false');
+    });
+  }
+  // Save: the ticket keeps its choice unless this form set one or handed the leg back to the agreement
+  function legBasisRecordFields(c, editCtx, isRet) {
+    const out = {};
+    const orig = editCtx && editCtx.orig;
+    [['mat_basis', 'matBasis'], ['trans_basis', 'transBasis']].forEach(([k, ck]) => {
+      const v = c ? c[ck] : undefined;
+      if (v === undefined && !isRet) return;
+      const p = isRet ? '' : normTicketLegBasis(v);
+      if (p) out[k] = p;
+      else if (orig && orig[k] != null) out[k] = null;
+    });
+    return out;
+  }
+
   function _unitBrakeWearStatusForDispatch(unitName, company, swIdx, oilIdx, warnTonKm) {
     const uk = norm(unitName);
     if (!uk) return { overdue: false, pct: 0, extraKm: 0, scheduleType: '', effWearKm: null, intKm: null };
@@ -121858,6 +122166,8 @@
     // 8. Policy-Locked Totals & Live Calc
     const qty = num('f_qty'), up = num('f_unitprice'), tp = isDelivery ? num('f_transunitprice') : 0, disc = num('f_discount'), tip = num('f_tip');
     const editSalesOrig = (STATE.editingRecord && STATE.editingRecord.crKey === 'sales_tickets') ? STATE.editingRecord.orig : null;
+    const matBasisUiS = syncFormLegBasisPills('mat', uom, !isUnreg);
+    const trBasisUiS = syncFormLegBasisPills('trans', uom, isDelivery && !isUnreg);
     const editSalesCalc = editSalesOrig ? resolveInspectorSalesTicketCalc(editSalesOrig, {
       company,
       date,
@@ -121876,12 +122186,18 @@
       discount: disc,
       tip,
       method: val('f_method'),
-      vat_invoice: $('f_vatinvoice') ? val('f_vatinvoice') : String(editSalesOrig.vat_invoice || '')
+      vat_invoice: $('f_vatinvoice') ? val('f_vatinvoice') : String(editSalesOrig.vat_invoice || ''),
+      mat_basis: matBasisUiS.calcVal,
+      trans_basis: trBasisUiS.calcVal
     }) : null;
     const multiTruckLoadS = isTruckUom && qty > 1.001 && (FORM_UI.qtyManual || isFieldAdminUnlocked('f_qty'));
     const singleTruckLoadS = isTruckUom && !multiTruckLoadS;
-    const useMatIndiff = editSalesCalc ? editSalesCalc.matIsFlat : Boolean(!multiTruckLoadS && (singleTruckLoadS || matIsIndiff));
-    const effTransIsIndiff = editSalesCalc ? editSalesCalc.transIsFlat : Boolean(isDelivery && !multiTruckLoadS && (singleTruckLoadS || transIsIndiff));
+    const useMatIndiff = editSalesCalc ? editSalesCalc.matIsFlat
+      : (matBasisUiS.pick ? matBasisUiS.pick === 'truck' : Boolean(!multiTruckLoadS && (singleTruckLoadS || matIsIndiff)));
+    const effTransIsIndiff = editSalesCalc ? editSalesCalc.transIsFlat
+      : ((isDelivery && trBasisUiS.pick) ? trBasisUiS.pick === 'truck' : Boolean(isDelivery && !multiTruckLoadS && (singleTruckLoadS || transIsIndiff)));
+    paintFormLegBasisPills('mat', useMatIndiff, matBasisUiS);
+    paintFormLegBasisPills('trans', effTransIsIndiff, trBasisUiS);
     const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff) ? 0 : Number(tier.adj || 0);
     const tierTrAdj = (FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') || !isDelivery || effTransIsIndiff) ? 0 : Number(tier.transAdj || 0);
     const matGross = editSalesCalc ? round2(editSalesCalc.price + disc) : (useMatIndiff ? round2(up) : round2(qty * up + tierAdj));
@@ -121998,7 +122314,7 @@
       disp
     });
     renderAdminLockBar();
-    return { origin, disp, company, saleType, transportBy: isDelivery ? transportBy : (isPickup ? 'Customer truck' : 'Unregistered'), customer, product, site: isDelivery ? site : '', date, repDate: val('f_repdate') || date, prod, uom, cust, vatReg, rule: matRule, tier, tierAdj, tierTrAdj, matIsIndiff: useMatIndiff, transIsIndiff: effTransIsIndiff, corruptedFlatMat: Boolean(editSalesCalc && editSalesCalc.corruptedFlatMat), corruptedFlatTrans: Boolean(editSalesCalc && editSalesCalc.corruptedFlatTrans), qty, up, tp, disc, tip, mat: editSalesCalc ? editSalesCalc.price : matGross, tr: finalTr, net, vat, ttc, method: val('f_method'), estTons, effCap, tonFactor, tonGuard,
+    return { origin, disp, company, saleType, transportBy: isDelivery ? transportBy : (isPickup ? 'Customer truck' : 'Unregistered'), customer, product, site: isDelivery ? site : '', date, repDate: val('f_repdate') || date, prod, uom, cust, vatReg, rule: matRule, tier, tierAdj, tierTrAdj, matIsIndiff: useMatIndiff, transIsIndiff: effTransIsIndiff, matBasis: isUnreg ? (editSalesOrig && editSalesOrig.mat_basis != null ? '' : undefined) : matBasisUiS.calcVal, transBasis: (isDelivery && !isUnreg) ? trBasisUiS.calcVal : (editSalesOrig && editSalesOrig.trans_basis != null ? '' : undefined), corruptedFlatMat: Boolean(editSalesCalc && editSalesCalc.corruptedFlatMat), corruptedFlatTrans: Boolean(editSalesCalc && editSalesCalc.corruptedFlatTrans), qty, up, tp, disc, tip, mat: editSalesCalc ? editSalesCalc.price : matGross, tr: finalTr, net, vat, ttc, method: val('f_method'), estTons, effCap, tonFactor, tonGuard,
       // Recorded on the ticket only while the transport price is the agreed one (a typed price carries no surcharge).
       // The diesel price is noted even when it adds no surcharge yet (0 steps), so the ticket keeps the price of its day.
       fuelSur: (fuelSur && !fuelSur.noPrice && isDelivery && Math.abs(tp - agreedTransRate) < 0.006)
@@ -122545,13 +122861,18 @@
     const editRawOrig = (STATE.editingRecord && STATE.editingRecord.crKey === 'raw_purchases')
       ? STATE.editingRecord.orig
       : (pendRawEditRow || null);
+    const matBasisUiR = syncFormLegBasisPills('mat', uom, true);
+    const trBasisUiR = syncFormLegBasisPills('trans', uom, is3PHauler);
     const editRawEditedSet = (editRawOrig && pendRawEditRow && !(STATE.editingRecord && STATE.editingRecord.crKey === 'raw_purchases'))
       ? new Set([
           'unit_cost',
           'discount',
           ...(FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') ? ['trans_unit_cost'] : []),
           ...(FORM_UI.qtyManual || isFieldAdminUnlocked('f_qty') ? ['qty'] : []),
-          ...(FORM_UI.uomManual || isFieldAdminUnlocked('f_uom') ? ['uom'] : [])
+          ...(FORM_UI.uomManual || isFieldAdminUnlocked('f_uom') ? ['uom'] : []),
+          // An Admin rate basis picked while entering the final price counts as edited
+          ...(matBasisUiR.pick ? ['mat_basis'] : []),
+          ...(trBasisUiR.pick ? ['trans_basis'] : [])
         ])
       : null;
     const editRawCalc = editRawOrig ? resolveInspectorRawTicketCalc(editRawOrig, {
@@ -122567,15 +122888,21 @@
       qty,
       unit_cost: up,
       trans_unit_cost: tp,
-      discount: disc
+      discount: disc,
+      mat_basis: matBasisUiR.calcVal,
+      trans_basis: trBasisUiR.calcVal
     }, editRawEditedSet) : null;
     const isPendOnlyEdit = Boolean(pendRawEditRow && !(STATE.editingRecord && STATE.editingRecord.crKey === 'raw_purchases'));
     const multiTruckLoadR = isTruckUom && qty > 1.001 && (FORM_UI.qtyManual || isFieldAdminUnlocked('f_qty'));
     const singleTruckLoadR = isTruckUom && !multiTruckLoadR;
     const useMatIndiff = isPendOnlyEdit
-      ? Boolean(!multiTruckLoadR && (singleTruckLoadR || pendRawEditRow.mat_indiff === true))
-      : (editRawCalc ? editRawCalc.matIsFlat : Boolean(!multiTruckLoadR && (singleTruckLoadR || matIsIndiff)));
-    const effHaulIsIndiff = editRawCalc ? editRawCalc.transIsFlat : Boolean(is3PHauler && !multiTruckLoadR && (singleTruckLoadR || haulIsIndiff));
+      ? (matBasisUiR.pick ? matBasisUiR.pick === 'truck' : Boolean(!multiTruckLoadR && (singleTruckLoadR || pendRawEditRow.mat_indiff === true)))
+      : (editRawCalc ? editRawCalc.matIsFlat
+        : (matBasisUiR.pick ? matBasisUiR.pick === 'truck' : Boolean(!multiTruckLoadR && (singleTruckLoadR || matIsIndiff))));
+    const effHaulIsIndiff = editRawCalc ? editRawCalc.transIsFlat
+      : ((is3PHauler && trBasisUiR.pick) ? trBasisUiR.pick === 'truck' : Boolean(is3PHauler && !multiTruckLoadR && (singleTruckLoadR || haulIsIndiff)));
+    paintFormLegBasisPills('mat', useMatIndiff, matBasisUiR);
+    paintFormLegBasisPills('trans', effHaulIsIndiff, trBasisUiR);
     const matTier = (rule && !useMatIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(rule, Number(effCap)) : { tier: 0, adj: 0 };
     const haulTier = (haulRule && !effHaulIsIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(haulRule, Number(effCap)) : { tier: 0, adj: 0, transAdj: 0 };
     const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff || isPendOnlyEdit) ? 0 : Number(matTier.adj || 0);
@@ -122664,7 +122991,7 @@
       disp
     });
     renderAdminLockBar();
-    return { origin, disp, company, transportBy, site, owner, product, date, repDate: val('f_repdate') || date, prod, uom, rule, haulRule, tierAdj, tierTrAdj, matIsIndiff: useMatIndiff, haulIsIndiff: effHaulIsIndiff, corruptedFlatMat: Boolean(editRawCalc && editRawCalc.corruptedFlatMat), corruptedFlatTrans: Boolean(editRawCalc && editRawCalc.corruptedFlatTrans), qty, up, tp, disc, mat, tr, rawTot, estTons: rawEstTons, effCap, tonFactor: rawTonFactor, tonGuard: rawTonGuard, pricePending: rawPricePending };
+    return { origin, disp, company, transportBy, site, owner, product, date, repDate: val('f_repdate') || date, prod, uom, rule, haulRule, tierAdj, tierTrAdj, matIsIndiff: useMatIndiff, haulIsIndiff: effHaulIsIndiff, matBasis: matBasisUiR.calcVal, transBasis: is3PHauler ? trBasisUiR.calcVal : (editRawOrig && editRawOrig.trans_basis != null ? '' : undefined), corruptedFlatMat: Boolean(editRawCalc && editRawCalc.corruptedFlatMat), corruptedFlatTrans: Boolean(editRawCalc && editRawCalc.corruptedFlatTrans), qty, up, tp, disc, mat, tr, rawTot, estTons: rawEstTons, effCap, tonFactor: rawTonFactor, tonGuard: rawTonGuard, pricePending: rawPricePending };
   }
 
   function recalcReceipt() {
@@ -125700,6 +126027,187 @@
         st.overrides.S17 = Object.assign({}, st.overrides.S17, { enabled: Boolean(on) });
         invalidateAlertRuleCaches();
         return isAlertRuleEnabled('S17');
+      },
+    };
+  }
+
+  // Sentinel S23 (rule #34), owner 2026-11-28 after the v19.6.481 Per Truck Load fix: a single-truck ticket whose
+  // material or haulage line comes to several times the Per Truck Load rate its agreement gives that leg that day
+  // (a flat rate multiplied by the m³, or an extra digit). Deterministic and read-only. Only legs whose agreement is
+  // Per Truck Load are judged; a multi-truck line (Truck unit, quantity above 1) sums several loads and is skipped;
+  // a leg an Admin set to Per m³ / Per Ton on purpose (mat_basis / trans_basis) is counted apart and never flagged.
+  // One answer per seat and scope (a company switch and back is a hit), dropped with the other seed caches
+  // (invalidateAllSeedCaches) and skipped while window.__MFG_SPEED_CACHES_OFF is set
+  var _ptSentinelCache = new Map(); // var: invalidateAllSeedCaches may run before this line during start-up
+  const PT_SENTINEL_CACHE_MAX = 12;
+  let _ptSentinelScans = 0;   // how many times the tickets were read (the gate checks it is not on every screen change)
+  function getPerTruckMultSentinelData() {
+    if (getActiveIndustry(STATE.company) !== 'Manufacturing') return null;
+    if (!SEED || !SEED._recordsReady) return null;
+    const canSales = typeof canAccessTable !== 'function' || canAccessTable('sales_tickets');
+    const canRaw = typeof canAccessTable !== 'function' || canAccessTable('raw_purchases');
+    if (!canSales && !canRaw) return null;
+    const today = todayISO();
+    const recs = SEED.records || {};
+    const u = activeUser() || {};
+    const singleBu = COMPANY_BU_MATCH[STATE.company] || '';
+    const lookback = Math.min(730, Math.max(1, Math.round(Number(getAlertParam('S23', 'lookback_days', 90)) || 90)));
+    const mult = Math.max(1, Number(getAlertParam('S23', 'multiple_x', 3)) || 3);
+    const fromDt = new Date(today + 'T00:00:00Z');
+    fromDt.setUTCDate(fromDt.getUTCDate() - lookback);
+    const fromIso = fromDt.toISOString().slice(0, 10);
+    const key = [SEED._customRev || 0, STATE._customRev || 0, _WIN_REV, STATE.company, today, u.id || u.email || '', u.role || '',
+      (recs.sales_tickets || []).length, (recs.raw_purchases || []).length, (recs.price_rules || []).length,
+      isOfficialScopeActive() ? 'OFF' : 'ALL', lookback, mult, canSales ? 1 : 0, canRaw ? 1 : 0, allowedCompanyNames().join(',')].join('|');
+    const useCache = !window.__MFG_SPEED_CACHES_OFF;
+    if (useCache && _ptSentinelCache.has(key)) return _ptSentinelCache.get(key);
+    _ptSentinelScans += 1;
+
+    // The lowest Per Truck Load rate of any agreement (a line that cannot pass mult x that rate needs no lookup), and the
+    // sites and customers those agreements name (a ticket on none of them needs no lookup unless one names neither)
+    let minFlat = Infinity;
+    const flatSites = new Set(), flatCusts = new Set();
+    let flatUnanchored = false;
+    const siteKey = s => (typeof normSiteMatch === 'function' ? normSiteMatch(s) : norm(s));
+    (recs.price_rules || []).forEach(pr => {
+      if (!pr || pr.voided) return;
+      const m = isMatIndiffRule(pr) ? Math.abs(Number(ruleIndiffPrice(pr) || 0)) : 0;
+      const t = isTransIndiffRule(pr) ? Math.abs(Number(ruleTransIndiffPrice(pr) || 0)) : 0;
+      if (!(m > 0) && !(t > 0)) return;
+      if (m > 0 && m < minFlat) minFlat = m;
+      if (t > 0 && t < minFlat) minFlat = t;
+      const sk = pr.site ? siteKey(pr.site) : '';
+      const ck = pr.customer ? norm(pr.customer) : '';
+      if (sk) flatSites.add(sk);
+      if (ck) flatCusts.add(ck);
+      if (!sk && !ck) flatUnanchored = true;
+    });
+    const onFlatCorridor = r => flatUnanchored
+      || (r.site && flatSites.has(siteKey(r.site)))
+      || (r.customer && flatCusts.has(norm(r.customer)));
+    const allowedCoSet = new Set(allowedCompanyNames().map(n => norm(n)));
+    const ruleMemo = new Map();
+    const memoRule = (k, fn) => { if (!ruleMemo.has(k)) ruleMemo.set(k, fn()); return ruleMemo.get(k); };
+    const flatRateFor = (side, leg, r, co, dt) => {
+      if (side === 'sales') {
+        const isDel = String(r.sale_type || 'Delivery') === 'Delivery';
+        const wantType = String(r.sale_type || 'Delivery') === 'Pickup' ? 'Sales (Pickup)' : 'Sales (Delivery)';
+        const salesRule = memoRule(['s', co, r.customer, r.product, isDel ? r.site : '', dt, wantType].map(x => norm(x)).join('|'),
+          () => (r.customer && r.product) ? findRule({ company: co, customer: r.customer, product: r.product, site: isDel ? r.site : '', date: dt, types: [wantType], requireProduct: true }) : null);
+        if (leg === 'mat') {
+          return (salesRule && !isNoMatChargeRule(salesRule) && isMatIndiffRule(salesRule)) ? { rate: Number(ruleIndiffPrice(salesRule) || 0), rule: salesRule } : null;
+        }
+        if (!isDel) return null;
+        let tr = (salesRule && ruleTransIndiffPrice(salesRule) != null) ? salesRule : null;
+        // Same order the ticket form uses: the product deal's transport, else the site deal with a transport price,
+        // else the customer-site haulage deal
+        const hasTrPrice = x => Boolean(x && (Number(x.trans_unit_price || x.trans_price || 0) > 0 || ruleTransIndiffPrice(x) != null));
+        if (!tr && !hasTrPrice(salesRule)) {
+          const siteDeal = memoRule(['st', co, r.customer, r.site, dt].map(x => norm(x)).join('|'),
+            () => r.customer ? findRule({ company: co, customer: r.customer, product: '', site: r.site, date: dt, types: ['Sales (Delivery)'] }) : null);
+          tr = hasTrPrice(siteDeal) ? siteDeal
+            : memoRule(['sh', co, r.customer, r.truck_owner, r.product, r.site, dt].map(x => norm(x)).join('|'),
+              () => findRule({ company: co, customer: r.customer, supplier: r.truck_owner, product: r.product, site: r.site, date: dt, types: ['Haulage (Customer Site)'] }));
+        }
+        return (tr && isTransIndiffRule(tr)) ? { rate: Number(ruleTransIndiffPrice(tr) || 0), rule: tr } : null;
+      }
+      if (leg === 'mat') {
+        const pr = memoRule(['rm', co, r.site_owner, r.site, r.product, dt].map(x => norm(x)).join('|'),
+          () => ((r.site_owner || r.site) && r.product) ? findRule({ company: co, supplier: r.site_owner, site: r.site, product: r.product, date: dt, types: ['Purchase Price (Site)', 'Purchase Price (Supplier)'] }) : null);
+        return (pr && isMatIndiffRule(pr)) ? { rate: Number(ruleIndiffPrice(pr) || 0), rule: pr } : null;
+      }
+      const hr = memoRule(['rh', co, r.truck_owner, r.site, r.product, dt].map(x => norm(x)).join('|'),
+        () => (r.site || r.truck_owner) ? findRule({ company: co, supplier: r.truck_owner, site: r.site, product: r.product, date: dt, types: ['Transport Price (Site)'] }) : null);
+      return (hr && isTransIndiffRule(hr)) ? { rate: Number(ruleTransIndiffPrice(hr) || 0), rule: hr } : null;
+    };
+
+    const rows = [];
+    let scanned = 0, judged = 0, adminSet = 0;
+    const scan = (tableKey, side) => {
+      const pool = (recs[tableKey] || []).filter(r => {
+        if (!r || r.voided || r.removed_slip || r._is_statement_adj) return false;
+        const dt = String(r.date || '').slice(0, 10);
+        return Boolean(dt) && dt >= fromIso && dt <= today;
+      });
+      if (!pool.length) return;
+      const scoped = filterRecords(pool, { ignorePeriod: true, ignoreCompany: true, ignoreSearch: true, tableKey })
+        .filter(r => !singleBu || canonTwBu(r.company || 'WTC') === singleBu)
+        .filter(r => allowedCoSet.has(norm(canonTwBu(r.company || 'WTC'))));
+      scoped.forEach(r => {
+        if (isReturnTicket(r)) return;
+        const uom = String(r.uom || 'm³').trim();
+        const qty = Number(r.qty || 0);
+        if (/^truck$/i.test(uom) && qty > 1.001) return; // one line for several loads
+        scanned += 1;
+        if (!onFlatCorridor(r)) return;
+        const co = r.company || 'WTC';
+        const dt = String(r.date || '').slice(0, 10);
+        const effDt = String(r.rep_date || r.date || '').slice(0, 10) || dt;
+        const disc = Number(r.discount || 0);
+        const zeroHaul = side === 'raw'
+          ? (/^company|^supplier[-\s]*delivered/i.test(String(r.transport_by || '')) || isBundledRawTicket(r))
+          : String(r.sale_type || 'Delivery') !== 'Delivery';
+        const legs = side === 'sales'
+          ? [['mat', Number(r.price || 0) + disc], ['trans', zeroHaul ? 0 : Number(r.trans_price || 0)]]
+          : [['mat', Number(r.cost || 0) + disc], ['trans', zeroHaul ? 0 : Number(r.trans_cost || 0)]];
+        legs.forEach(([leg, gross]) => {
+          const charged = Math.abs(round2(gross));
+          if (!(charged > 0) || !(charged > mult * minFlat + 0.005)) return;
+          const fr = flatRateFor(side, leg, r, co, effDt);
+          const rate = fr ? Math.abs(Number(fr.rate || 0)) : 0;
+          if (!(rate > 0)) return;
+          judged += 1;
+          if (!(charged > mult * rate + 0.005)) return;
+          if (ticketLegBasisPick(r, leg, uom) === 'qty') { adminSet += 1; return; }
+          const nearQty = q => q > 1.001 && Math.abs(charged - round2(q * rate)) <= Math.max(0.5, 0.01 * charged);
+          const byQty = nearQty(qty) || (side === 'sales' && nearQty(Number(r.external_qty || 0)));
+          rows.push({
+            rkey: tableKey, rid: String(r.id || ''), ticket: String(r.ticket_no || ''), date: dt, company: canonTwBu(co), side,
+            side_label: side === 'sales' ? 'Sales' : 'Raw Material', leg, leg_label: leg === 'mat' ? 'Material' : 'Haulage',
+            party: String(side === 'sales' ? (r.customer || '') : (leg === 'mat' ? (r.site_owner || '') : (r.truck_owner || ''))),
+            site: String(r.site || ''), qty, uom, rate: round2(rate), charged: round2(charged),
+            times: round2(charged / rate), excess: round2(charged - rate), by_qty: byQty,
+            cause_label: byQty ? `Multiplied by ${/^ton/i.test(uom) ? 'Ton' : 'm³'}` : 'Above the Rate',
+            agreement: String((fr.rule && fr.rule.name) || '')
+          });
+        });
+      });
+    };
+    if (minFlat < Infinity) {
+      if (canSales) scan('sales_tickets', 'sales');
+      if (canRaw) scan('raw_purchases', 'raw');
+    }
+    rows.sort((a, b) => b.excess - a.excess || String(b.date).localeCompare(String(a.date)) || String(a.ticket).localeCompare(String(b.ticket)));
+    const data = {
+      rows, lookback, mult, fromIso, scanned, judged, adminSet,
+      legsCnt: rows.length,
+      ticketsCnt: new Set(rows.map(x => `${x.rkey}|${x.rid}`)).size,
+      byQtyCnt: rows.filter(x => x.by_qty).length,
+      excessUsd: round2(rows.reduce((s, x) => s + x.excess, 0)),
+    };
+    if (useCache) {
+      if (_ptSentinelCache.size >= PT_SENTINEL_CACHE_MAX) _ptSentinelCache.delete(_ptSentinelCache.keys().next().value);
+      _ptSentinelCache.set(key, data);
+    }
+    return data;
+  }
+  if (typeof window !== 'undefined') {
+    // Read by build/verify_per_truck_basis_sentinel.mjs
+    window.__mfgPerTruckSentinel = {
+      data: () => getPerTruckMultSentinelData(),
+      item: () => (buildSentinelItems() || []).find(x => x && x.id === 'S23') || null,
+      clearCache: () => { _ptSentinelCache.clear(); },
+      scans: () => _ptSentinelScans,
+      basisPick: (rec, leg, uom) => ticketLegBasisPick(rec, leg, uom),
+      rawCalc: (orig, ov, edited) => resolveInspectorRawTicketCalc(orig, ov, edited instanceof Set ? edited : (Array.isArray(edited) ? new Set(edited) : null)),
+      salesCalc: (orig, ov, edited) => resolveInspectorSalesTicketCalc(orig, ov, edited instanceof Set ? edited : (Array.isArray(edited) ? new Set(edited) : null)),
+      // The gate's on/off switch (headless only): the rule as Alerts & Thresholds would pause it
+      setRuleEnabledForCheck: on => {
+        if (!window.__MFG_HEADLESS_TEST) return isAlertRuleEnabled('S23');
+        const st = ensureAlertRulesState();
+        st.overrides.S23 = Object.assign({}, st.overrides.S23, { enabled: Boolean(on) });
+        invalidateAlertRuleCaches();
+        return isAlertRuleEnabled('S23');
       },
     };
   }
@@ -134297,6 +134805,7 @@
     FORM_UI.attachments = [];
     FORM_UI.lastDocParentTbl = null;
     FORM_UI.adminUnlocked = {}; FORM_UI.adminUnlockCompany = ''; FORM_UI.overrideNoteStamps = []; FORM_UI.unlockTargetField = ''; FORM_UI.unlockNote = '';
+    FORM_UI.legBasis = {}; FORM_UI.legBasisAutoTaken = {};
     FORM_UI.lastCompany = val('f_company'); FORM_UI.lastDate = val('f_date'); FORM_UI.lastCategory = null; FORM_UI.lastSubcategory = val('f_subcategory'); FORM_UI.initialSubcategory = val('f_subcategory'); FORM_UI.expItem0Manual = false; FORM_UI.catCache = null;
     FORM_UI.lastTruck = val('f_truck'); FORM_UI.lastExpTruck = val('f_truck'); FORM_UI.lastWhItem = ''; FORM_UI.lastOilUnit = ''; FORM_UI.lastOilType = '';
     FORM_UI.lastTruckOwner = val('f_truckowner');
@@ -138252,6 +138761,7 @@
           trans_tier_adj: (!isRetS && c.tierTrAdj) || 0,
           mat_indiff: Boolean(!isRetS && c.matIsIndiff),
           trans_indiff: Boolean(!isRetS && c.transIsIndiff),
+          ...legBasisRecordFields(c, editCtx, isRetS),
           // Fuel surcharge inside the transport price, with the diesel price it was worked at (cleared on an edit that drops it).
           ...((!isRetS && c.fuelSur)
             ? { fuel_surcharge_unit: c.fuelSur.unit, fuel_steps: c.fuelSur.steps, fuel_price_ref: c.fuelSur.ref }
@@ -138299,6 +138809,7 @@
           trans_unit_cost: effPendTp,
           trans_cost: effPendTr,
           trans_indiff: effPendTransIndiff,
+          ...legBasisRecordFields(c, { orig: pendRawOrigPre }, false),
           total: round2(c.mat + effPendTr),
           price_pending: false,
           price_entered_manually: true,
@@ -138471,6 +138982,7 @@
             trans_cost: effTrR,
             mat_indiff: Boolean(!isRetR && c.matIsIndiff),
             trans_indiff: Boolean(!isRetR && !isSuppDeliv && c.haulIsIndiff),
+            ...legBasisRecordFields(c, editCtx, isRetR),
             ...(!isRetR && c.tierAdj ? { tier_adj: c.tierAdj } : {}),
             ...(!isRetR && !isSuppDeliv && c.tierTrAdj ? { trans_tier_adj: c.tierTrAdj } : {}),
             ...(!isRetR && !isSuppDeliv && c.haulRule ? { haul_rule: c.haulRule.name } : {}),
@@ -140880,6 +141392,8 @@
         if (f === 'sales' && $('f_vatinvoice') && val('f_vatinvoice')) record.vat_invoice = val('f_vatinvoice');
         if (!record.mat_indiff) record.mat_indiff = false;
         if (!record.trans_indiff) record.trans_indiff = false;
+        // A removed slip carries no rate basis
+        if (record.removed_slip) ['mat_basis', 'trans_basis'].forEach(k => { if (orig[k] != null) record[k] = null; });
         if (FORM_UI.afterHoursYesterday) {
           record.after_hours = true;
           record.after_hours_logged_on = orig.after_hours_logged_on || (isAfterHoursPost ? today : String(orig.entered_at || today).slice(0, 10));
@@ -140904,7 +141418,7 @@
           }
         });
         const priceDriverIds = [
-          'f_date', 'f_repdate', 'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_transunitprice', 'f_discount', 'f_tip',
+          'f_date', 'f_repdate', 'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_transunitprice', 'f_mat_basis', 'f_trans_basis', 'f_discount', 'f_tip',
           'f_saletype', 'f_transportby', 'f_raw_bundled', 'f_pr_incl_transport', 'f_pr_nomatcharge', 'f_customer', 'f_supplier', 'f_product', 'f_site', 'f_owner', 'f_truckowner',
           'f_amount', 'f_vat', 'f_usd', 'f_lbp', 'f_fxrate', 'f_direction', 'f_days', 'f_hours', 'f_sched_hours', 'f_worked_hours',
           'f_late_hours', 'f_leave_days', 'f_share', 'f_qty1', 'f_adj1', 'f_transadj1', 'f_qty2', 'f_adj2', 'f_transadj2',
@@ -140912,8 +141426,14 @@
           'f_trucksize', 'f_wh_Cost', 'f_new_part_cost', 'f_repair_cost', 'f_sale_proceeds', 'f_out_parts', 'f_out_labor',
           'f_salary_pending', 'f_paytype', 'f_workdays', 'f_workhours'
         ];
+        // A rate basis set, changed or handed back on this save moves the leg's money even when no input changed
+        const basisMovedOnSave = (f === 'sales' || f === 'raw') && c && !canModifyTextOnly()
+          && [['matBasis', 'mat'], ['transBasis', 'trans']].some(([ck, leg]) => c[ck] !== undefined
+            && normTicketLegBasis(c[ck]) !== ticketLegBasisPick(orig, leg, orig.uom)
+            && !(normTicketLegBasis(c[ck]) === '' && !normTicketLegBasis(orig[leg + '_basis'])));
         const anyPriceDriverEdited = priceDriverIds.some(id => changedModalIds.has(id))
-          || Array.from(changedModalIds).some(id => /^f_exi_(qty|cost)_/.test(id));
+          || Array.from(changedModalIds).some(id => /^f_exi_(qty|cost)_/.test(id))
+          || basisMovedOnSave;
         const isDispZeroedEdit = Boolean(record.removed_slip || (record.return_to_wtc && !record._post_as_paired_return && !isReturnTicket(orig)));
         const isHealedFlatTicket = Boolean((f === 'sales' || f === 'raw') && c && (c.corruptedFlatMat || c.corruptedFlatTrans));
         if (!anyPriceDriverEdited && !isDispZeroedEdit && !isHealedFlatTicket) {
@@ -140930,6 +141450,16 @@
       const preLockSiteCleared = crKey === 'sites' ? Boolean(record._pinCleared) : false;
       if (canModifyTextOnly()) {
         enforceStrictNumericLockFromOrig(orig, record);
+        // A Words-Only save never changes whether the two rates are Admin-overridden (the rate basis rides on them)
+        if (crKey === 'sales_tickets' || crKey === 'raw_purchases') {
+          const RATE_OV = ['f_unitprice', 'f_transunitprice'];
+          const origOv = Array.isArray(orig.admin_overrides) ? orig.admin_overrides : [];
+          const nextOv = (Array.isArray(record.admin_overrides) ? record.admin_overrides : []).filter(k => !RATE_OV.includes(k))
+            .concat(origOv.filter(k => RATE_OV.includes(k)));
+          if (nextOv.length) record.admin_overrides = nextOv;
+          else delete record.admin_overrides;
+          ['mat_basis', 'trans_basis'].forEach(k => { if (orig[k] !== undefined) record[k] = orig[k]; else delete record[k]; });
+        }
       }
       if (crKey === 'sites') {
         const allowSiteGeoEdit = !canModifyTextOnly()
@@ -154776,20 +155306,36 @@
     const keepOrigFlatTrans = Boolean(!transRuleKeyEdited && !wasEdited('uom') && !multiTruckTransSummary && !wasEdited('transport_by') && (base.trans_indiff === true || storedTransFlat));
     const resolvedRuleMatFlat = Boolean(!ovSet.has('f_unitprice') && !base.price_entered_manually && (matRule ? isMatIndiffRule(matRule) : rawLpIsFlat));
     const resolvedRuleTransFlat = Boolean(!ovSet.has('f_transunitprice') && isTransIndiffRule(haulRule));
+    // Admin's Per Truck / Per m³ choice for the leg (entry form pills or the 360 drawer), honored while that rate is overridden
+    const basisPickOf = (bk, fid) => {
+      if (isTruckUom) return '';
+      const p = normTicketLegBasis(getStr(bk));
+      return (p && (wasEdited(bk) || ovSet.has(fid))) ? p : '';
+    };
+    const matBasisPick = basisPickOf('mat_basis', 'f_unitprice');
+    const transBasisPick = isZeroSeparateHaul ? '' : basisPickOf('trans_basis', 'f_transunitprice');
 
-    const matIsFlat = Boolean(!multiTruckMatSummary && (singleTruckMat || resolvedRuleMatFlat || keepOrigFlatMat));
-    const transIsFlat = Boolean(!isZeroSeparateHaul && !multiTruckTransSummary && (singleTruckTrans || resolvedRuleTransFlat || keepOrigFlatTrans));
+    // Choice handed back to the agreement on this save: the agreement's basis, even while the rate stays typed
+    const matBasisCleared = !matBasisPick && !isTruckUom && wasEdited('mat_basis');
+    const transBasisCleared = !transBasisPick && !isTruckUom && !isZeroSeparateHaul && wasEdited('trans_basis');
+
+    const matIsFlat = matBasisPick ? matBasisPick === 'truck'
+      : (matBasisCleared ? Boolean(matRule ? isMatIndiffRule(matRule) : rawLpIsFlat)
+        : Boolean(!multiTruckMatSummary && (singleTruckMat || resolvedRuleMatFlat || keepOrigFlatMat)));
+    const transIsFlat = transBasisPick ? transBasisPick === 'truck'
+      : (transBasisCleared ? Boolean(isTransIndiffRule(haulRule))
+        : Boolean(!isZeroSeparateHaul && !multiTruckTransSummary && (singleTruckTrans || resolvedRuleTransFlat || keepOrigFlatTrans)));
 
     const wordOnlySeat = typeof canModifyTextOnly === 'function' && canModifyTextOnly();
     const flatMatRef = matRule ? Number(ruleIndiffPrice(matRule) || 0) : (rawLpIsFlat ? Number(rawLpRule.indiff_price ?? rawLpRule.unit_price ?? rawLpRule.price ?? 0) : 0);
     const corruptedFlatMat = Boolean(
-      !wordOnlySeat && !multiTruckMatSummary && resolvedRuleMatFlat
+      !wordOnlySeat && !matBasisPick && !multiTruckMatSummary && resolvedRuleMatFlat
       && origQty > 1.001 && Math.abs(origUc) > 1e-6
       && Math.abs(origUc - flatMatRef) <= 0.01
       && Math.abs(origCost - signedTicketLeg(origQty * origUc + Number(base.tier_adj || 0), origDisc)) <= 0.05
     );
     const corruptedFlatTrans = Boolean(
-      !wordOnlySeat && !isZeroSeparateHaul && !multiTruckTransSummary && resolvedRuleTransFlat
+      !wordOnlySeat && !transBasisPick && !isZeroSeparateHaul && !multiTruckTransSummary && resolvedRuleTransFlat
       && origQty > 1.001 && Math.abs(origTuc) > 1e-6
       && Math.abs(origTuc - Number(ruleTransIndiffPrice(haulRule) || 0)) <= 0.01
       && Math.abs(origTransCost - round2(origQty * origTuc + Number(base.trans_tier_adj || 0))) <= 0.05
@@ -154798,10 +155344,10 @@
     const origMatWasFlat = Boolean(base.mat_indiff === true || storedMatFlat);
     const origTransWasFlat = Boolean(base.trans_indiff === true || storedTransFlat);
 
-    const matEdited = wasEdited('qty') || wasEdited('uom') || wasEdited('unit_cost') || wasEdited('discount');
-    const transEdited = wasEdited('qty') || wasEdited('uom') || wasEdited('trans_unit_cost') || wasEdited('transport_by');
-    const effMatCalcNeeded = matEdited || corruptedFlatMat || (matRuleKeyEdited && matIsFlat !== origMatWasFlat);
-    const effTransCalcNeeded = transEdited || corruptedFlatTrans || (transRuleKeyEdited && transIsFlat !== origTransWasFlat);
+    const matEdited = wasEdited('qty') || wasEdited('uom') || wasEdited('unit_cost') || wasEdited('discount') || wasEdited('mat_basis');
+    const transEdited = wasEdited('qty') || wasEdited('uom') || wasEdited('trans_unit_cost') || wasEdited('transport_by') || wasEdited('trans_basis');
+    const effMatCalcNeeded = matEdited || corruptedFlatMat || ((matRuleKeyEdited || matBasisPick) && matIsFlat !== origMatWasFlat);
+    const effTransCalcNeeded = transEdited || corruptedFlatTrans || ((transRuleKeyEdited || transBasisPick) && transIsFlat !== origTransWasFlat);
 
     let cost;
     if (!effMatCalcNeeded) {
@@ -154814,7 +155360,7 @@
       const impliedMatTier = base.tier_adj != null
         ? Number(base.tier_adj || 0)
         : ((origQty > 0 && Math.abs(origUc) > 1e-6 && !storedMatFlat) ? round2((origCost + origDisc) - origQty * origUc) : 0);
-      const keepMatTier = (!wasEdited('unit_cost') && Math.abs(impliedMatTier) <= 50) ? impliedMatTier : 0;
+      const keepMatTier = (!wasEdited('unit_cost') && !origMatWasFlat && Math.abs(impliedMatTier) <= 50) ? impliedMatTier : 0;
       cost = signedTicketLeg(qty * uc + keepMatTier, disc);
     }
 
@@ -154831,7 +155377,7 @@
       const impliedTransTier = base.trans_tier_adj != null
         ? Number(base.trans_tier_adj || 0)
         : ((origQty > 0 && Math.abs(origTuc) > 1e-6 && !storedTransFlat) ? round2(origTransCost - origQty * origTuc) : 0);
-      const keepTransTier = (!wasEdited('trans_unit_cost') && Math.abs(impliedTransTier) <= 50) ? impliedTransTier : 0;
+      const keepTransTier = (!wasEdited('trans_unit_cost') && !origTransWasFlat && Math.abs(impliedTransTier) <= 50) ? impliedTransTier : 0;
       transCost = round2(qty * tuc + keepTransTier);
     }
 
@@ -154956,21 +155502,34 @@
     const resolvedRuleMatFlatS = Boolean(!isUnreg && !ovSetS.has('f_unitprice') && String(base.price_rule || '') !== 'Manual' && !isNoMatChargeRule(rule) && (salesRuleHasMatPrice(rule) ? isMatIndiffRule(rule) : salesLpIsFlat));
     const resolvedRuleTransFlatS = Boolean(isDelivery && !isUnreg && !ovSetS.has('f_transunitprice') && isTransIndiffRule(activeTransRule));
 
-    const matIsFlat = Boolean(!multiTruckMatSummaryS && (singleTruckMatS || resolvedRuleMatFlatS || keepOrigFlatMatS));
-    const transIsFlat = Boolean(isDelivery && !multiTruckTransSummaryS && (singleTruckTransS || resolvedRuleTransFlatS || keepOrigFlatTransS));
+    const basisPickOfS = (bk, fid) => {
+      if (isTruckUom || isUnreg) return '';
+      const p = normTicketLegBasis(getStr(bk));
+      return (p && (wasEdited(bk) || ovSetS.has(fid))) ? p : '';
+    };
+    const matBasisPickS = basisPickOfS('mat_basis', 'f_unitprice');
+    const transBasisPickS = isDelivery ? basisPickOfS('trans_basis', 'f_transunitprice') : '';
+    const matBasisClearedS = !matBasisPickS && !isTruckUom && !isUnreg && wasEdited('mat_basis');
+    const transBasisClearedS = !transBasisPickS && !isTruckUom && !isUnreg && isDelivery && wasEdited('trans_basis');
+    const matIsFlat = matBasisPickS ? matBasisPickS === 'truck'
+      : (matBasisClearedS ? Boolean(!isNoMatChargeRule(rule) && (salesRuleHasMatPrice(rule) ? isMatIndiffRule(rule) : salesLpIsFlat))
+        : Boolean(!multiTruckMatSummaryS && (singleTruckMatS || resolvedRuleMatFlatS || keepOrigFlatMatS)));
+    const transIsFlat = transBasisPickS ? transBasisPickS === 'truck'
+      : (transBasisClearedS ? Boolean(isTransIndiffRule(activeTransRule))
+        : Boolean(isDelivery && !multiTruckTransSummaryS && (singleTruckTransS || resolvedRuleTransFlatS || keepOrigFlatTransS)));
 
     const wordOnlySeatS = typeof canModifyTextOnly === 'function' && canModifyTextOnly();
     const flatSalesMatRef = salesRuleHasMatPrice(rule)
       ? Number(ruleIndiffPrice(rule) || 0)
       : (salesLpIsFlat ? Number((salesLpRule ? (salesLpRule.indiff_price ?? salesLpRule.unit_price ?? salesLpRule.price) : (product ? listPrice(product) : 0)) ?? 0) : 0);
     const corruptedFlatMat = Boolean(
-      !wordOnlySeatS && !multiTruckMatSummaryS && resolvedRuleMatFlatS
+      !wordOnlySeatS && !matBasisPickS && !multiTruckMatSummaryS && resolvedRuleMatFlatS
       && origBillQty > 1.001 && origUp > 0
       && Math.abs(origUp - flatSalesMatRef) <= 0.01
       && Math.abs(origPrice - signedSaleLeg(origBillQty * origUp + Number(base.tier_adj || 0), origDisc)) <= 0.05
     );
     const corruptedFlatTrans = Boolean(
-      !wordOnlySeatS && !multiTruckTransSummaryS && resolvedRuleTransFlatS
+      !wordOnlySeatS && !transBasisPickS && !multiTruckTransSummaryS && resolvedRuleTransFlatS
       && origBillQty > 1.001 && origTp > 0
       && Math.abs(origTp - Number(ruleTransIndiffPrice(activeTransRule) || 0)) <= 0.01
       && Math.abs(origTransPrice - round2(origBillQty * origTp + Number(base.trans_tier_adj || 0))) <= 0.05
@@ -154979,10 +155538,10 @@
     const origMatWasFlatS = Boolean(base.mat_indiff === true || storedMatFlat);
     const origTransWasFlatS = Boolean(base.trans_indiff === true || storedTransFlat);
 
-    const matEdited = qtyOrUomEditedS || wasEdited('unit_price') || wasEdited('discount');
-    const transEdited = qtyOrUomEditedS || wasEdited('trans_unit_price') || wasEdited('sale_type');
-    const effMatCalcNeededS = matEdited || corruptedFlatMat || (matRuleKeyEditedS && matIsFlat !== origMatWasFlatS);
-    const effTransCalcNeededS = transEdited || corruptedFlatTrans || (transRuleKeyEditedS && transIsFlat !== origTransWasFlatS);
+    const matEdited = qtyOrUomEditedS || wasEdited('unit_price') || wasEdited('discount') || wasEdited('mat_basis');
+    const transEdited = qtyOrUomEditedS || wasEdited('trans_unit_price') || wasEdited('sale_type') || wasEdited('trans_basis');
+    const effMatCalcNeededS = matEdited || corruptedFlatMat || ((matRuleKeyEditedS || matBasisPickS) && matIsFlat !== origMatWasFlatS);
+    const effTransCalcNeededS = transEdited || corruptedFlatTrans || ((transRuleKeyEditedS || transBasisPickS) && transIsFlat !== origTransWasFlatS);
 
     let price;
     if (!effMatCalcNeededS) {
@@ -154992,7 +155551,7 @@
     } else if (matIsFlat) {
       price = signedSaleLeg(up, disc);
     } else {
-      const keepMatTier = !wasEdited('unit_price') ? Number(base.tier_adj || 0) : 0;
+      const keepMatTier = (!wasEdited('unit_price') && !origMatWasFlatS) ? Number(base.tier_adj || 0) : 0;
       price = signedSaleLeg(billQty * up + keepMatTier, disc);
     }
 
@@ -155006,7 +155565,7 @@
     } else if (transIsFlat) {
       transPrice = round2(tp);
     } else {
-      const keepTransTier = !wasEdited('trans_unit_price') ? Number(base.trans_tier_adj || 0) : 0;
+      const keepTransTier = (!wasEdited('trans_unit_price') && !origTransWasFlatS) ? Number(base.trans_tier_adj || 0) : 0;
       transPrice = round2(billQty * tp + keepTransTier);
     }
 
@@ -155182,6 +155741,7 @@
           { key: 'external_qty', label: 'Customer-Declared Qty', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'unit_price', label: stInitCalc && stInitCalc.matIsFlat ? 'Material Price ($ / Load)' : 'Material Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'trans_unit_price', label: stInitCalc && stInitCalc.transIsFlat ? 'Transport Price ($ / Load)' : 'Transport Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
+          ...inspLegBasisFields(key === 'sales_tickets' ? row : null, false),
           { key: 'discount', label: 'Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'tip', label: 'Driver Tip ($)', type: 'number', step: '0.50', min: '0', sec: 3 },
           { key: 'method', label: 'Payment Method *', type: 'select', options: [['Credit', 'Credit'], ['Cash', 'Cash'], ['Free', 'Free (Zero Charge)'], ['CR Return', 'CR Return'], ['C Return', 'C Return']], sec: 3, getVal: r => r.method || 'Credit' },
@@ -155210,6 +155770,7 @@
           { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³' },
           { key: 'unit_cost', label: rpInitCalc && rpInitCalc.matIsFlat ? 'Material Cost ($ / Load)' : 'Material Unit Cost ($)', type: 'number', step: '0.01', sec: 3 },
           { key: 'trans_unit_cost', label: rpInitCalc && rpInitCalc.transIsFlat ? 'Transport Cost ($ / Load)' : 'Transport Unit Cost ($)', type: 'number', step: '0.01', sec: 3 },
+          ...inspLegBasisFields(key === 'raw_purchases' ? row : null, true),
           { key: 'discount', label: 'Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'method', label: 'Settlement Method *', type: 'select', options: [['Credit', 'Credit (AP)'], ['Cash', 'Cash']], sec: 3, getVal: r => r.method || 'Credit' },
           { key: 'external_invoice', label: 'Supplier Invoice #', type: 'text', sec: 3 },
@@ -155961,7 +156522,7 @@
     const pricingDrivers = new Set([
       'qty', 'external_qty', 'litres', 'liters', 'days', 'days_count', 'hours', 'extra_hours', 'overtime_hours', 'worked_hours', 'late_hours',
       'unit_cost', 'trans_unit_cost', 'unit_price', 'trans_unit_price',
-      'indiff_price', 'trans_indiff_price', 'mat_indiff', 'trans_indiff', 'no_material_charge', 'includes_transport',
+      'indiff_price', 'trans_indiff_price', 'mat_indiff', 'trans_indiff', 'mat_basis', 'trans_basis', 'no_material_charge', 'includes_transport',
       'discount', 'tip', 'rate', 'rate_usd', 'base_salary', 'salary_usd', 'daily_rate', 'daily_usd',
       'usd_amount', 'lbp_amount', 'fx_rate', 'exchange_rate', 'net_amount', 'vat_amount', 'vat_percent', 'vat_fx_rate',
       'amount', 'cost', 'price', 'trans_cost', 'trans_price', 'total', 'total_ttc', 'line_total', 'total_cost', 'total_cost_usd',
@@ -158366,6 +158927,10 @@
       treasuryOpenLoansPanel: 'tr_open_close'
     };
     const panelCtxId = (panel && panel.id) || csvTarget || '';
+    // Columns hidden only because every row is zero stay in the file (templates read columns by position).
+    const restoreZeroCols = (window.MFG_TABLE_COLS && typeof window.MFG_TABLE_COLS.showZeroColumnsFor === 'function')
+      ? window.MFG_TABLE_COLS.showZeroColumnsFor(tables) : null;
+    try {
     const expandShownKeys = new Map();
     const tableMasks = tables.map(tbl => {
       const thEl = tbl.querySelector('thead th[data-sort-view]');
@@ -158447,6 +159012,9 @@
     downloadCsv(`ISABI_${exportLabel}${filt.parts.length ? '_Filtered' + (slug ? '_' + slug : '') : ''}_${STATE.company}_${STATE.period}_${todayISO()}.csv`, csv);
     toast('CSV downloaded');
     return true;
+    } finally {
+      if (restoreZeroCols) restoreZeroCols();
+    }
   }
 
   function exportAskHubSliceCsv(navSpec = {}) {
@@ -161603,6 +162171,7 @@
             if (editedKeySet.has('qty')) ovSet.add('f_qty');
             row.admin_overrides = Array.from(ovSet);
           }
+          applyInspLegBasisSave(row, editedKeySet, false);
         } else if (key === 'raw_purchases') {
           if (/^supplier[-\s]*delivered$/i.test(String(row.transport_by || ''))) {
             row.includes_transport = true;
@@ -161640,6 +162209,7 @@
             if (editedKeySet.has('qty')) ovSet.add('f_qty');
             row.admin_overrides = Array.from(ovSet);
           }
+          applyInspLegBasisSave(row, editedKeySet, true);
         } else if (key === 'vat_invoices') {
           if ('net_amount' in pendingUpdates || 'vat_amount' in pendingUpdates) {
             const net = round2(Number(row.net_amount || 0));
@@ -217074,7 +217644,20 @@
     );
   }
 
+  // Copied rows keep the columns hidden only because every row is zero, like the CSV export.
   function _extractSelectedTablesMatrix(selRows) {
+    const tbls = new Set();
+    _filterLiveSelectedRows(selRows).forEach(tr => { const t = tr.closest ? tr.closest('table') : null; if (t) tbls.add(t); });
+    const restoreZeroCols = (tbls.size && window.MFG_TABLE_COLS && typeof window.MFG_TABLE_COLS.showZeroColumnsFor === 'function')
+      ? window.MFG_TABLE_COLS.showZeroColumnsFor(Array.from(tbls)) : null;
+    try {
+      return _extractSelectedTablesMatrixRaw(selRows);
+    } finally {
+      if (restoreZeroCols) restoreZeroCols();
+    }
+  }
+
+  function _extractSelectedTablesMatrixRaw(selRows) {
     const liveRows = _filterLiveSelectedRows(selRows);
     const byTbl = new Map();
     liveRows.forEach(tr => {
@@ -227089,6 +227672,7 @@
     _FLEET_IDX = null;
     _FORM_INTEL_CACHE = null;
     _FORM_INTEL_TKT_CACHE = null;
+    if (_ptSentinelCache) _ptSentinelCache.clear();
     if (SEED) {
       SEED._tableRev = {};
       SEED._appliedCustomSig = {};

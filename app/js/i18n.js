@@ -17066,7 +17066,38 @@
       "Enter tenant mobile number to open WhatsApp directly or save for future notices": "أدخل رقم هاتف المستأجر لفتح واتساب مباشرة أو لحفظه للإشعارات القادمة",
       "Notice message copied": "تم نسخ نص الإشعار",
       "Supervisor or Entry Finance seat required to post rent invoices": "يتطلب صلاحية مشرف أو إدخال مالي لترحيل فواتير الإيجار",
-      "No open rent balance found for this tenant": "لا يوجد رصيد إيجار مفتوح لهذا المستأجر"
+      "No open rent balance found for this tenant": "لا يوجد رصيد إيجار مفتوح لهذا المستأجر",
+      "Empty Columns": "أعمدة فارغة",
+      "Hide Empty Columns": "إخفاء الأعمدة الفارغة",
+      "Columns with only zeros in this view are hidden. Click to show them": "الأعمدة التي لا تحوي إلا أصفاراً في هذا العرض مخفية. انقر لإظهارها",
+      "Hide the columns that show only zeros in this view": "إخفاء الأعمدة التي لا تُظهر إلا أصفاراً في هذا العرض",
+      "(All Zero)": "(كلها أصفار)",
+      "Only zeros in this view": "أصفار فقط في هذا العرض",
+      "As the Agreement": "حسب الاتفاقية",
+      "Material Rate Basis": "أساس احتساب سعر المادة",
+      "Transport Rate Basis": "أساس احتساب سعر النقل",
+      "Admin choice for this ticket only: charge the rate once per load, or multiply it by the quantity. The agreement stays as it is.": "خيار المسؤول لهذا الإيصال فقط: احتساب السعر مرة واحدة لكل نقلة، أو ضربه بالكمية. تبقى الاتفاقية كما هي.",
+      "Single Loads Charged Above the Per Truck Rate": "نقلات منفردة محتسبة فوق السعر لكل شاحنة",
+      "SINGLE LOADS CHARGED ABOVE THE PER TRUCK RATE": "نقلات منفردة محتسبة فوق السعر لكل شاحنة",
+      "Rule #34 · Per Truck Rates": "قاعدة #34 · الأسعار لكل شاحنة",
+      "Per Truck Rates": "الأسعار لكل شاحنة",
+      "AI Sentinels & Material, Transport & JVs": "المراقب الذكي والمواد والنقل والشراكات",
+      "A Per Truck Load agreement charges one price per load. A single-truck ticket whose material or haulage line comes to several times that price was most often multiplied by the m³ by mistake, or keyed with an extra digit. Caught here, it is fixed before the statement goes out.": "تحتسب اتفاقية السعر لكل نقلة سعراً واحداً لكل حمولة. إيصال لشاحنة واحدة يبلغ فيه بند المادة أو النقل أضعاف هذا السعر يكون غالباً قد ضُرب بالمتر المكعب خطأً، أو أُدخل برقم زائد. رصده هنا يتيح تصحيحه قبل إرسال الكشف.",
+      "Flag Above This Many Times the Per Truck Rate": "التنبيه فوق هذا العدد من أضعاف السعر لكل شاحنة",
+      "Critical Amount Above the Rate": "المبلغ الحرج فوق السعر",
+      "Reads every single-truck Sales and Raw Material ticket of the last": "يقرأ كل إيصال مبيعات ومواد أولية لشاحنة واحدة خلال آخر",
+      "days whose agreement prices a leg Per Truck Load, and lists any material or haulage line above": "يوماً تسعّر اتفاقيته أحد البنود لكل نقلة شاحنة، ويدرج أي بند مادة أو نقل يتجاوز",
+      "that rate. Critical once the amount above the rate reaches": "ذلك السعر. ويصبح حرجاً عندما يبلغ المبلغ الزائد عن السعر",
+      "Live example: A 29 m³ load on a $100 Per Truck Load haulage agreement that was charged $2,900 is listed at 29x; open the ticket and set the line back to Per Truck Load, or keep Per m³ if that was meant.": "مثال حي: نقلة بحجم 29 م³ على اتفاقية نقل بسعر 100$ لكل نقلة احتُسبت 2,900$ تُدرج بمعدل 29 ضعفاً؛ افتح الإيصال وأعد البند إلى السعر لكل نقلة، أو أبقِه لكل متر مكعب إن كان ذلك مقصوداً.",
+      "RATES MATCH": "الأسعار مطابقة",
+      "Party": "الطرف",
+      "Per Truck Rate": "السعر لكل شاحنة",
+      "Charged": "المحتسب",
+      "Times the Rate": "أضعاف السعر",
+      "Above the Rate": "فوق السعر",
+      "Multiplied by m³": "مضروب بالمتر المكعب",
+      "Multiplied by Ton": "مضروب بالطن",
+      "No Lines Above the Rate": "لا بنود فوق السعر"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -34114,7 +34145,38 @@
       "Enter tenant mobile number to open WhatsApp directly or save for future notices": "Saisissez le numéro du locataire pour ouvrir WhatsApp ou l'enregistrer",
       "Notice message copied": "Message d'avis copié",
       "Supervisor or Entry Finance seat required to post rent invoices": "Droits superviseur ou saisie financière requis pour facturer le loyer",
-      "No open rent balance found for this tenant": "Aucun solde de loyer ouvert pour ce locataire"
+      "No open rent balance found for this tenant": "Aucun solde de loyer ouvert pour ce locataire",
+      "Empty Columns": "Colonnes vides",
+      "Hide Empty Columns": "Masquer les colonnes vides",
+      "Columns with only zeros in this view are hidden. Click to show them": "Les colonnes ne contenant que des zéros dans cette vue sont masquées. Cliquez pour les afficher",
+      "Hide the columns that show only zeros in this view": "Masquer les colonnes qui n'affichent que des zéros dans cette vue",
+      "(All Zero)": "(Que des zéros)",
+      "Only zeros in this view": "Uniquement des zéros dans cette vue",
+      "As the Agreement": "Selon l'accord",
+      "Material Rate Basis": "Base de calcul matière",
+      "Transport Rate Basis": "Base de calcul transport",
+      "Admin choice for this ticket only: charge the rate once per load, or multiply it by the quantity. The agreement stays as it is.": "Choix Admin pour ce bon uniquement : facturer le tarif une fois par voyage, ou le multiplier par la quantité. L'accord reste inchangé.",
+      "Single Loads Charged Above the Per Truck Rate": "Voyages uniques facturés au-dessus du tarif par camion",
+      "SINGLE LOADS CHARGED ABOVE THE PER TRUCK RATE": "VOYAGES UNIQUES FACTURÉS AU-DESSUS DU TARIF PAR CAMION",
+      "Rule #34 · Per Truck Rates": "Règle #34 · Tarifs par camion",
+      "Per Truck Rates": "Tarifs par camion",
+      "AI Sentinels & Material, Transport & JVs": "Sentinelles IA & Matière, Transport & JV",
+      "A Per Truck Load agreement charges one price per load. A single-truck ticket whose material or haulage line comes to several times that price was most often multiplied by the m³ by mistake, or keyed with an extra digit. Caught here, it is fixed before the statement goes out.": "Un accord Par voyage camion facture un seul prix par chargement. Un bon d'un seul camion dont la ligne matière ou transport atteint plusieurs fois ce prix a le plus souvent été multiplié par les m³ par erreur, ou saisi avec un chiffre de trop. Repéré ici, il est corrigé avant l'envoi du relevé.",
+      "Flag Above This Many Times the Per Truck Rate": "Signaler au-delà de ce multiple du tarif par camion",
+      "Critical Amount Above the Rate": "Montant critique au-dessus du tarif",
+      "Reads every single-truck Sales and Raw Material ticket of the last": "Lit chaque bon de vente et de matière première d'un seul camion des",
+      "days whose agreement prices a leg Per Truck Load, and lists any material or haulage line above": "derniers jours dont l'accord tarife une ligne Par voyage camion, et liste toute ligne matière ou transport au-delà de",
+      "that rate. Critical once the amount above the rate reaches": "ce tarif. Critique dès que le montant au-dessus du tarif atteint",
+      "Live example: A 29 m³ load on a $100 Per Truck Load haulage agreement that was charged $2,900 is listed at 29x; open the ticket and set the line back to Per Truck Load, or keep Per m³ if that was meant.": "Exemple réel : un voyage de 29 m³ sur un accord de transport à 100 $ par voyage camion facturé 2 900 $ apparaît à 29x ; ouvrez le bon et remettez la ligne en Par voyage camion, ou gardez Par m³ si c était voulu.",
+      "RATES MATCH": "TARIFS CONFORMES",
+      "Party": "Tiers",
+      "Per Truck Rate": "Tarif par camion",
+      "Charged": "Facturé",
+      "Times the Rate": "Multiple du tarif",
+      "Above the Rate": "Au-dessus du tarif",
+      "Multiplied by m³": "Multiplié par les m³",
+      "Multiplied by Ton": "Multiplié par les tonnes",
+      "No Lines Above the Rate": "Aucune ligne au-dessus du tarif"
     }
   };
 
@@ -36534,6 +36596,28 @@
 
     m = trimmed.match(/^([\d,]+) days · Off by > ([\d.,]+) m³ · Loads >= ([\d,]+) · Crit >= (\$[\d.,]+)$/i);
     if (m) return lang === 'ar' ? `${m[1]} يوماً · فرق > ${m[2]} م³ · النقلات >= ${m[3]} · حرج >= ${m[4]}` : `${m[1]} jours · Écart > ${m[2]} m³ · Voyages >= ${m[3]} · Critique >= ${m[4]}`;
+
+    // Single loads charged above the Per Truck Load rate (rule #34 / S23)
+    m = trimmed.match(/^([\d,]+) single-truck lines of the last ([\d,]+) days checked against their Per Truck Load agreement: (?:([\d,]+) lines on ([\d,]+) tickets come to more than ([\d.,]+)x the rate \((-?\$[\d.,]+) above it in all\)|none comes to more than ([\d.,]+)x the rate)\.(?: ([\d,]+) more were set to Per m³ or Per Ton by an Admin and are not flagged\.)?$/i);
+    if (m) {
+      const tailAr = m[8] ? ` ${m[8]} بنداً آخر حدّد المسؤول احتسابه لكل متر مكعب أو طن ولا يُنبَّه عليه.` : '';
+      const tailFr = m[8] ? ` ${m[8]} autres ont été mises Par m³ ou Par tonne par un Admin et ne sont pas signalées.` : '';
+      const headAr = `تم فحص ${m[1]} بنداً لشاحنة واحدة خلال آخر ${m[2]} يوماً مقابل اتفاقية السعر لكل نقلة: `;
+      const headFr = `${m[1]} lignes de voyage unique des ${m[2]} derniers jours comparées à leur accord Par voyage camion : `;
+      if (m[7]) return lang === 'ar' ? `${headAr}لا يتجاوز أي بند ${m[7]} أضعاف السعر.${tailAr}` : `${headFr}aucune ne dépasse ${m[7]}x le tarif.${tailFr}`;
+      return lang === 'ar'
+        ? `${headAr}${m[3]} بنداً على ${m[4]} إيصالاً تتجاوز ${m[5]} أضعاف السعر (${m[6]} فوقه إجمالاً).${tailAr}`
+        : `${headFr}${m[3]} lignes sur ${m[4]} bons dépassent ${m[5]}x le tarif (${m[6]} au-dessus au total).${tailFr}`;
+    }
+
+    m = trimmed.match(/^([\d,]+) LINES ABOVE RATE$/);
+    if (m) return lang === 'ar' ? `${m[1]} بنداً فوق السعر` : `${m[1]} LIGNES AU-DESSUS DU TARIF`;
+
+    m = trimmed.match(/^([\d,]+) Lines Above Rate$/);
+    if (m) return lang === 'ar' ? `${m[1]} بنداً فوق السعر` : `${m[1]} lignes au-dessus du tarif`;
+
+    m = trimmed.match(/^([\d,]+) days · Above ([\d.,]+)x the Per Truck rate · Crit >= (\$[\d.,]+)$/i);
+    if (m) return lang === 'ar' ? `${m[1]} يوماً · فوق ${m[2]} أضعاف السعر لكل شاحنة · حرج >= ${m[3]}` : `${m[1]} jours · Au-delà de ${m[2]}x le tarif par camion · Critique >= ${m[3]}`;
 
     // Google Maps Free-Tier Quota Sentinel & Alert Rules (#24 / #06)
     m = trimmed.match(/^FREE TIER OK \(([\d.]+%)\)$/i);

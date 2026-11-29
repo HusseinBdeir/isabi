@@ -4,6 +4,8 @@
    - Automatic hiding of redundant "Co." / "Company" / "BU" columns across all
      workspace tables whenever a single corporation is selected (can still be
      toggled back on temporarily from the toolbar Columns popover)
+   - Automatic hiding of optional figure columns the renderer marks th.is-all-zero
+     (every filtered row is zero), with an "Empty Columns" chip that shows them again
    - Hide / Show any table column (via toolbar Columns popover or header quick-hide)
    - Widen / Narrow any table column (drag header edge resizer or click − / + buttons)
    - Dynamic tfoot / tbody colspan alignment & first-visible-column artifact sync
@@ -344,7 +346,33 @@
     });
   }
 
+  // Optional figure columns the renderer marked th.is-all-zero: every row of the filtered set (not
+  // only the rows on screen) is zero. The renderer decides; this file only hides and offers them back.
+  function getZeroAutoHiddenCols(table) {
+    const out = new Set();
+    // Only where the "Empty Columns" chip can be shown beside "Columns" (see mountTableControls).
+    if (!table || table.dataset.colMgrHost !== '1') return out;
+    const headRow = table.querySelector('thead tr');
+    if (!headRow) return out;
+    const ths = Array.from(headRow.children).filter(el => el.tagName === 'TH' || el.tagName === 'TD');
+    if (ths.length < 2) return out;
+    ths.forEach((th, ci) => {
+      if (th.classList.contains('is-all-zero')) out.add(ci);
+    });
+    if (out.size >= ths.length) out.clear();
+    return out;
+  }
+
   function getAutoHiddenCols(table, labelsOpt) {
+    const out = getCoAutoHiddenCols(table, labelsOpt);
+    getZeroAutoHiddenCols(table).forEach(ci => out.add(ci));
+    const headRow = table && table.querySelector('thead tr');
+    const n = headRow ? Array.from(headRow.children).filter(el => el.tagName === 'TH' || el.tagName === 'TD').length : 0;
+    if (n && out.size >= n) out.clear();
+    return out;
+  }
+
+  function getCoAutoHiddenCols(table, labelsOpt) {
     const out = new Set();
     if (!table || !currentSingleCorp) return out;
     if (table.hasAttribute('data-keep-co')) return out;
@@ -367,6 +395,70 @@
     });
     if (out.size >= ths.length) out.clear();
     return out;
+  }
+
+  // Empty columns that are hidden right now (a marked column ticked back on in the popover is not).
+  function getHiddenZeroCols(table, st) {
+    const zeroSet = getZeroAutoHiddenCols(table);
+    if (!zeroSet.size) return { zeroSet, hidden: [] };
+    const { eff } = computeEffectiveHidden(table, st, extractHeaderLabels(table).length);
+    return { zeroSet, hidden: Array.from(zeroSet).filter(ci => eff.has(ci)) };
+  }
+
+  // Show the empty columns again, or hide them again. The choice lasts until the view, company or
+  // table changes, like every other column choice here.
+  function toggleZeroColumns(table) {
+    if (!table || !table.dataset.colMgrId) return false;
+    const tableId = table.dataset.colMgrId;
+    const { zeroSet, hidden } = getHiddenZeroCols(table, getOrCreateState(tableId, false));
+    if (!zeroSet.size) return false;
+    const st = getOrCreateState(tableId, true);
+    zeroSet.forEach(ci => {
+      if (!hidden.length) st.shownCols.delete(ci);
+      else {
+        st.shownCols.add(ci);
+        st.hiddenCols.delete(ci);
+      }
+    });
+    if (!isStateCustomized(st)) TABLE_COL_STATE.delete(tableId);
+    applyTableColumnState(table);
+    return true;
+  }
+
+  // CSV export, selection copy and print keep the empty columns (payroll templates read columns by
+  // position): show them for the call and hand back a function that hides them again.
+  // A column the person hid by hand stays out.
+  function showZeroColumnsFor(tables) {
+    const touched = [];
+    Array.from(tables || []).forEach(table => {
+      if (!table || !table.dataset || !table.dataset.colMgrId) return;
+      const tableId = table.dataset.colMgrId;
+      const { hidden } = getHiddenZeroCols(table, getOrCreateState(tableId, false));
+      const st = hidden.length ? getOrCreateState(tableId, true) : null;
+      const added = st ? hidden.filter(ci => !st.hiddenCols.has(ci) && !st.shownCols.has(ci)) : [];
+      if (!added.length) {
+        if (st && !isStateCustomized(st)) TABLE_COL_STATE.delete(tableId);
+        return;
+      }
+      added.forEach(ci => st.shownCols.add(ci));
+      touched.push({ table, tableId, added });
+      applyTableColumnState(table);
+    });
+    let done = false;
+    return function restoreZeroColumns() {
+      if (done) return;
+      done = true;
+      touched.forEach(({ table, tableId, added }) => {
+        const st = getOrCreateState(tableId, false);
+        if (st) {
+          added.forEach(ci => st.shownCols.delete(ci));
+          if (!isStateCustomized(st)) TABLE_COL_STATE.delete(tableId);
+        }
+        // The register may have been painted again meanwhile (print does not block on phones).
+        const live = table.isConnected ? table : document.querySelector(`table[data-col-mgr-id="${CSS.escape(tableId)}"]`);
+        if (live) applyTableColumnState(live);
+      });
+    };
   }
 
   function computeEffectiveHidden(table, st, colCount, labelsOpt) {
@@ -562,6 +654,8 @@
 
     if (hiddenSet.size === 0 && widthMap.size === 0 && !table._hadColCustom) {
       if (DYNAMIC_HIDE_CSS.delete(tableId) && !batchingDynHide) flushDynamicHideCss();
+      // Empty columns shown again on an earlier paint: keep the chip that hides them.
+      if (table.querySelector(':scope > thead th.is-all-zero')) updateToolbarControlUI(table);
       return;
     }
     table._hadColCustom = hiddenSet.size > 0 || widthMap.size > 0;
@@ -937,6 +1031,7 @@
     const widthMap = (st && st.colWidths) ? st.colWidths : new Map();
     const visibleCount = colCount - hiddenSet.size;
     const customized = isStateCustomized(st);
+    const zeroSet = getZeroAutoHiddenCols(table);
 
     const headRow = table.querySelector('thead tr');
     const ths = headRow ? Array.from(headRow.children) : [];
@@ -954,7 +1049,8 @@
       <div class="tbl-col-pop-list" role="group" aria-label="Table columns">
         ${labels.map((lbl, ci) => {
           const isHidden = hiddenSet.has(ci);
-          const isAuto = autoSet.has(ci);
+          const isZero = zeroSet.has(ci);
+          const isAuto = autoSet.has(ci) && !isZero;
           const hasCustomW = widthMap.has(ci);
           const measuredW = ths[ci] && !isHidden ? Math.round(ths[ci].getBoundingClientRect().width || 0) : ((st && st.baseWidths && st.baseWidths[ci]) || 0);
           const dispW = hasCustomW ? `${widthMap.get(ci)}px` : (measuredW ? `${measuredW}px` : 'Auto');
@@ -963,7 +1059,7 @@
             <div class="tbl-col-pop-row ${isHidden ? 'is-hidden' : ''} ${hasCustomW ? 'is-resized' : ''}" data-col-idx="${ci}">
               <label class="tbl-col-pop-chk">
                 <input type="checkbox" data-col-toggle-idx="${ci}" ${isHidden ? '' : 'checked'} ${disableHide ? 'disabled' : ''}>
-                <span class="tbl-col-pop-name" data-ui-tip="${esc(lbl)}${isAuto ? ' (Auto-hidden when 1 corporation is selected)' : ''}">${esc(lbl)}${isAuto ? '<em class="tbl-col-auto-tag">(Single Co.)</em>' : ''}</span>
+                <span class="tbl-col-pop-name" data-ui-tip="${esc(lbl)}${isAuto ? ' (Auto-hidden when 1 corporation is selected)' : ''}">${esc(lbl)}${isAuto ? '<em class="tbl-col-auto-tag">(Single Co.)</em>' : ''}${isZero ? '<em class="tbl-col-auto-tag" data-ui-tip="Only zeros in this view">(All Zero)</em>' : ''}</span>
               </label>
               <div class="tbl-col-pop-size">
                 <button type="button" class="tbl-col-sz-btn" data-col-narrow-idx="${ci}" ${isHidden ? 'disabled' : ''} data-ui-tip="Narrow ${esc(lbl)} (−${STEP_COL_W}px)" aria-label="Narrow ${esc(lbl)}">−</button>
@@ -1012,6 +1108,8 @@
       resetBtn.hidden = !customized;
     }
 
+    syncZeroChip(table, mgrWrap, st);
+
     if (popover && !popover.hidden) {
       const existingRows = popover.querySelectorAll('.tbl-col-pop-row');
       if (existingRows.length !== colCount) {
@@ -1049,6 +1147,45 @@
             valBtn.setAttribute('data-ui-tip', hasCustomW ? 'Click to revert this column width to default' : 'Current column width');
           }
         });
+      }
+    }
+  }
+
+  // The chip beside "Columns" that says how many all-zero columns are hidden and brings them back.
+  // It stays on screen while they are shown (reading "Hide Empty Columns"), so nothing is hidden silently.
+  function syncZeroChip(table, mgrWrap, st) {
+    if (!table || !mgrWrap) return;
+    const { zeroSet, hidden } = getHiddenZeroCols(table, st);
+    let chip = mgrWrap.querySelector(':scope > .tbl-col-zero-chip');
+    if (!zeroSet.size) {
+      if (chip) chip.hidden = true;
+      return;
+    }
+    if (!chip) {
+      chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'btn btn-ghost-bar tbl-col-zero-chip';
+      chip.setAttribute('data-col-zero-toggle', table.dataset.colMgrId || '');
+      const trig = mgrWrap.querySelector(':scope > .tbl-col-trigger-btn');
+      if (trig) mgrWrap.insertBefore(chip, trig);
+      else mgrWrap.appendChild(chip);
+    }
+    const shown = hidden.length === 0;
+    const state = shown ? 'shown' : 'hidden';
+    if (chip.dataset.zeroState !== state || chip.dataset.zeroCount !== String(hidden.length) || chip.hidden) {
+      chip.hidden = false;
+      chip.dataset.zeroState = state;
+      chip.dataset.zeroCount = String(hidden.length);
+      chip.classList.toggle('is-showing', shown);
+      chip.setAttribute('aria-pressed', shown ? 'true' : 'false');
+      if (shown) {
+        chip.setAttribute('data-ui-tip', 'Hide the columns that show only zeros in this view');
+        chip.setAttribute('aria-label', 'Hide the columns that show only zeros in this view');
+        chip.innerHTML = `${ICONS.hide}<span class="tbl-col-zero-lbl">Hide Empty Columns</span>`;
+      } else {
+        chip.setAttribute('data-ui-tip', 'Columns with only zeros in this view are hidden. Click to show them');
+        chip.setAttribute('aria-label', 'Columns with only zeros in this view are hidden. Click to show them');
+        chip.innerHTML = `<span class="tbl-col-badge" data-no-i18n="1">${hidden.length}</span><span class="tbl-col-zero-lbl">Empty Columns</span>`;
       }
     }
   }
@@ -1308,6 +1445,16 @@
           resetTableToDefault(table);
         });
 
+        // The empty-columns chip is added later by syncZeroChip, so listen on the wrap.
+        mgr.addEventListener('click', e => {
+          const zeroBtn = e.target.closest('[data-col-zero-toggle]');
+          if (!zeroBtn || !mgr.contains(zeroBtn)) return;
+          e.stopPropagation();
+          e.preventDefault();
+          const liveTable = document.querySelector(`table[data-col-mgr-id="${CSS.escape(tableId)}"]`) || table;
+          toggleZeroColumns(liveTable);
+        });
+
         popover.addEventListener('click', e => {
           e.stopPropagation();
           const resetBtn = e.target.closest('[data-col-pop-reset]');
@@ -1350,6 +1497,7 @@
         }
         existing = mgr;
       }
+      table.dataset.colMgrHost = '1';
       // Saved views sit beside "Columns" on workspace tables (not inside forms or the 360 inspector).
       if (window.MFG_SAVED_VIEWS && !table.closest('#recordInspector, #entryModal, #inspModifyDrawer')) {
         try { window.MFG_SAVED_VIEWS.mount(existing, table, tableId); } catch (_) {}
@@ -1397,6 +1545,16 @@
       if (!e.target.closest('.tbl-col-mgr-wrap')) {
         closeAllColumnPopovers('');
       }
+    });
+    // A printed register carries its empty columns too.
+    let restoreAfterPrint = null;
+    window.addEventListener('beforeprint', () => {
+      if (restoreAfterPrint) restoreAfterPrint();
+      restoreAfterPrint = showZeroColumnsFor(document.querySelectorAll('table[data-col-mgr-id]'));
+    });
+    window.addEventListener('afterprint', () => {
+      if (restoreAfterPrint) restoreAfterPrint();
+      restoreAfterPrint = null;
     });
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape' && openPopoverTableId) {
@@ -1555,6 +1713,9 @@
     resetSingleColumnWidth,
     resetTableToDefault,
     resetAllTablesToDefault,
+    toggleZeroColumns,
+    showZeroColumnsFor,
+    getZeroHiddenCols: getZeroAutoHiddenCols,
     exportLayout,
     importLayout,
     isSingleCorporationScope,
