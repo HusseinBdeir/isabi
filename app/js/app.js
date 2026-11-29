@@ -43488,19 +43488,15 @@
       const item = dt[k];
       if (!item) return;
       const hasClk = Boolean(item.start_time && item.end_time);
-      const hasGr = Boolean(parseOptionalGraceMin(item.grace_min) != null || parseOptionalGraceMin(item.early_leave_grace_min) != null);
-      if (!hasClk && !hasGr) return;
+      if (!hasClk) return;
       const sig = dayTimingWinSig(item);
       if (!grouped.has(sig)) grouped.set(sig, { item, days: [] });
       grouped.get(sig).days.push(SHIFT_DAY_SHORT_NAMES[k] || 'Day');
     });
     grouped.forEach(({ item, days }) => {
-      const grTag = formatDayTimingGraceTag(item);
       if (item.start_time && item.end_time) {
         const hrs = Number(item.hours || computeShiftWorkedHours(item.start_time, item.end_time) || 0);
-        parts.push(`${days.join(', ')} ${item.start_time}-${item.end_time}${hrs > 0 ? ` (${fmtNum(hrs, 1)}h)` : ''}${grTag ? ` ${grTag}` : ''}`);
-      } else if (grTag) {
-        parts.push(`${days.join(', ')} ${grTag}`);
+        parts.push(`${days.join(', ')} ${item.start_time}-${item.end_time}${hrs > 0 ? ` (${fmtNum(hrs, 1)}h)` : ''}`);
       }
     });
     dList.forEach(dItem => {
@@ -43512,10 +43508,11 @@
         parts.push(`${prefix}${dateLbl} Closed`);
         return;
       }
-      if (dItem.shorten_min || dItem.start_shift_min || dItem.end_shift_min || dItem.grace_min != null || dItem.early_leave_grace_min != null) {
+      if (dItem.shorten_min || dItem.start_shift_min || dItem.end_shift_min) {
         parts.push(`${prefix}${dateLbl} ${fmtRelativeDateTimingText(dItem)}`);
         return;
       }
+      if (!dItem.start_time || !dItem.end_time) return;
       const hrs = Number(dItem.hours || computeShiftWorkedHours(dItem.start_time, dItem.end_time) || 0);
       parts.push(`${prefix}${dateLbl} ${dItem.start_time}-${dItem.end_time}${hrs > 0 ? ` (${fmtNum(hrs, 1)}h)` : ''}`);
     });
@@ -43619,6 +43616,7 @@
     }
     const baseStart = fmtAttClockTime(shiftOrRule.start_time || shiftOrRule.custom_start || '08:00') || '08:00';
     const baseEnd = fmtAttClockTime(shiftOrRule.end_time || shiftOrRule.custom_end || '16:00') || '16:00';
+    // IN/OUT grace is owned exclusively by Policy & Perks Groups (never work shifts or weekday timing entries).
     const baseGraceIn = parseRequiredGraceMin(shiftOrRule.grace_min, 10, 180);
     const baseGraceOut = parseRequiredGraceMin(shiftOrRule.early_leave_grace_min, baseGraceIn, 180);
     const dt = normalizeDayTimingsMap(
@@ -43632,8 +43630,6 @@
     const hasDayClk = Boolean(dayEntry && dayEntry.start_time && dayEntry.end_time);
     const st = hasDayClk ? dayEntry.start_time : baseStart;
     const et = hasDayClk ? dayEntry.end_time : baseEnd;
-    const dayGraceIn = dayEntry ? parseOptionalGraceMin(dayEntry.grace_min, 180) : null;
-    const dayGraceOut = dayEntry ? parseOptionalGraceMin(dayEntry.early_leave_grace_min, 180) : null;
     const hasDayHours = Boolean(hasDayClk && (st !== baseStart || et !== baseEnd));
     const sMin = parseClockMinutes(st);
     const eMin = parseClockMinutes(et);
@@ -43646,12 +43642,12 @@
       end_time: et,
       hours,
       overnight,
-      grace_min: dayGraceIn != null ? dayGraceIn : baseGraceIn,
-      early_leave_grace_min: dayGraceOut != null ? dayGraceOut : baseGraceOut,
-      hasDayGraceIn: dayGraceIn != null,
-      hasDayGraceOut: dayGraceOut != null,
+      grace_min: baseGraceIn,
+      early_leave_grace_min: baseGraceOut,
+      hasDayGraceIn: false,
+      hasDayGraceOut: false,
       hasDayHours,
-      isDaySpecific: Boolean(dayEntry && (hasDayHours || dayGraceIn != null || dayGraceOut != null)),
+      isDaySpecific: Boolean(dayEntry && hasDayHours),
       isDateSpecific: false,
       dateTiming: null,
       forcesWorkday: false,
@@ -43687,8 +43683,6 @@
         });
         const m = matches[0];
         const base = resolveShiftTimingForWeekday(shiftOrRule, dayIdx);
-        const dtGraceIn = parseOptionalGraceMin(m.grace_min, 180);
-        const dtGraceOut = parseOptionalGraceMin(m.early_leave_grace_min, 180);
         if (m.day_off) {
           // Closed on this date: no clock window, so the day is not a workday (see resolveStaffShiftForDate).
           return Object.assign({}, base, {
@@ -43740,10 +43734,10 @@
               end_time: clk(endMin),
               hours,
               overnight: endMin >= 1440,
-              grace_min: dtGraceIn != null ? dtGraceIn : base.grace_min,
-              early_leave_grace_min: dtGraceOut != null ? dtGraceOut : base.early_leave_grace_min,
-              hasDayGraceIn: dtGraceIn != null ? true : base.hasDayGraceIn,
-              hasDayGraceOut: dtGraceOut != null ? true : base.hasDayGraceOut,
+              grace_min: base.grace_min,
+              early_leave_grace_min: base.early_leave_grace_min,
+              hasDayGraceIn: false,
+              hasDayGraceOut: false,
               isDaySpecific: true,
               isDateSpecific: true,
               isShortened: true,
@@ -43766,10 +43760,10 @@
           end_time: effEt,
           hours,
           overnight,
-          grace_min: dtGraceIn != null ? dtGraceIn : base.grace_min,
-          early_leave_grace_min: dtGraceOut != null ? dtGraceOut : base.early_leave_grace_min,
-          hasDayGraceIn: dtGraceIn != null ? true : base.hasDayGraceIn,
-          hasDayGraceOut: dtGraceOut != null ? true : base.hasDayGraceOut,
+          grace_min: base.grace_min,
+          early_leave_grace_min: base.early_leave_grace_min,
+          hasDayGraceIn: false,
+          hasDayGraceOut: false,
           isDaySpecific: true,
           isDateSpecific: true,
           dateTiming: m,
@@ -43845,11 +43839,10 @@
 
   function hasRawStaffCustomGrace(raw) {
     if (!raw || typeof raw !== 'object' || raw.reset_default) return false;
-    const shNorm = normalizeShiftCodeAlias(raw.shift_id || '');
+    const explicitKeyOrNoPkg = raw.custom_policy_override === true || (!('custom_policy_override' in raw) && !raw.policy_group_id && !raw.follows_company_default);
     return Boolean(
-      shNorm === 'custom'
-      || raw.custom_grace_override === true
-      || (!('custom_grace_override' in raw) && raw.custom_policy_override === true && (raw.grace_min != null || raw.early_leave_grace_min != null) && !raw._from_policy_group)
+      raw.custom_grace_override === true
+      || (!('custom_grace_override' in raw) && explicitKeyOrNoPkg && (raw.grace_min != null || raw.early_leave_grace_min != null) && !raw._from_policy_group)
     );
   }
 
@@ -43890,7 +43883,7 @@
     r.day_timings = normalizeDayTimingsMap(r.day_timings, r.sat_diff_enabled, r.sat_start_time, r.sat_end_time);
     r.date_timings = normalizeDateTimingsList(r.date_timings);
     const satEntry = r.day_timings['6'] || null;
-    r.sat_diff_enabled = Boolean(satEntry && (satEntry.start_time !== r.start_time || satEntry.end_time !== r.end_time || parseOptionalGraceMin(satEntry.grace_min) != null || parseOptionalGraceMin(satEntry.early_leave_grace_min) != null));
+    r.sat_diff_enabled = Boolean(satEntry && satEntry.start_time && satEntry.end_time && (satEntry.start_time !== r.start_time || satEntry.end_time !== r.end_time));
     r.sat_start_time = (satEntry && satEntry.start_time) ? satEntry.start_time : (r.sat_start_time || '07:00');
     r.sat_end_time = (satEntry && satEntry.end_time) ? satEntry.end_time : (r.sat_end_time || '14:00');
     r.has_day_timings = Object.keys(pruneDayTimingsToWorkdays(r.day_timings, r.days)).length > 0 || r.date_timings.length > 0;
@@ -45273,10 +45266,6 @@
     const presetOnly = Boolean(opts && Array.isArray(opts.limitWindows));
     rulesOnShift.forEach(existingRule => {
       if (!presetOnly && existingRule && !existingRule.reset_default) {
-        if (!hasRawStaffCustomGrace(existingRule)) {
-          existingRule.grace_min = ref.grace_min != null ? ref.grace_min : existingRule.grace_min;
-          existingRule.early_leave_grace_min = ref.early_leave_grace_min != null ? ref.early_leave_grace_min : existingRule.early_leave_grace_min;
-        }
         if (!existingRule.use_custom_day_timings) {
           existingRule.day_timings = Object.assign({}, ref.day_timings || {});
           existingRule.date_timings = normalizeDateTimingsList(ref.date_timings);
@@ -60218,16 +60207,12 @@
                       ${th('pay_work_shifts', 'Hrs', 'scheduled_hours', 'r')}
                       ${th('pay_work_shifts', 'Workdays', 'workdays_label')}
                       ${th('pay_work_shifts', 'Timing Exceptions', 'day_schedule_summary')}
-                      ${th('pay_work_shifts', 'Grace In / Out', 'grace_min', 'r')}
                       ${th('pay_work_shifts', 'Staff', 'associated_staff_count', 'r')}
                       ${th('pay_work_shifts', 'Notes', 'notes')}
                     </tr>
                   </thead>
                   <tbody>
-                    ${shownWs.map(ws => {
-                      const gIn = ws.grace_min != null ? Number(ws.grace_min) : 10;
-                      const gOut = ws.early_leave_grace_min != null ? Number(ws.early_leave_grace_min) : 10;
-                      return `
+                    ${shownWs.map(ws => `
                       <tr class="rrow" data-rkey="work_shifts" data-rid="${esc(ws.id)}">
                         <td><strong>${esc(ws.shift_name)}</strong>${ws.is_bu_default ? ' <span class="badge badge-brass">Default</span>' : ''}${appCell(ws, 'work_shifts')}</td>
                         <td>${coBadge(ws.company || 'WTC')}</td>
@@ -60238,19 +60223,17 @@
                         <td class="r mono"><b>${fmtNum(ws.scheduled_hours || 8, 1)}h</b></td>
                         <td>${esc(ws.workdays_label || 'Mon-Sat')}</td>
                         <td><span class="badge ${ws.day_schedule_summary && ws.day_schedule_summary !== 'Same Every Workday' ? 'badge-info' : ''}">${esc(ws.day_schedule_summary || 'Same Every Workday')}</span></td>
-                        <td class="r mono">${gIn === gOut ? `${fmtNum(gIn, 0)}m` : `${fmtNum(gIn, 0)}m / ${fmtNum(gOut, 0)}m`}</td>
                         <td class="r mono"><b>${fmtNum(ws.associated_staff_count || 0)}</b></td>
                         <td class="mu">${esc(ws.notes || '-')}</td>
                       </tr>
-                    `;
-                    }).join('') || emptyRow(12, 'No shift timing rows match filter')}
-                    ${showMoreRow('pay_work_shifts', sortedWs.length, 12)}
+                    `).join('') || emptyRow(11, 'No shift timing rows match filter')}
+                    ${showMoreRow('pay_work_shifts', sortedWs.length, 11)}
                   </tbody>
                   <tfoot>
                     <tr>
                       <td colspan="6"><b>TOTAL (${fmtNum(sortedWs.length)} SHIFT TIMING ROWS)</b></td>
                       <td class="r"><b>Avg ${fmtNum(avgWsHrs, 1)}h</b></td>
-                      <td colspan="3"></td>
+                      <td colspan="2"></td>
                       <td class="r"><b>${fmtNum(sumWsStaff, 0)} staff</b></td>
                       <td></td>
                     </tr>
@@ -130738,12 +130721,8 @@
           if (!satDiff && wsWorkdays.includes(Number(dIdx))) return;
           const dIn = fmtAttClockTime(val(`f_day_in_${dIdx}`)) || '';
           const dOut = fmtAttClockTime(val(`f_day_out_${dIdx}`)) || '';
-          const dGrIn = parseOptionalGraceMin(val(`f_day_grace_${dIdx}`));
-          const dGrOut = parseOptionalGraceMin(val(`f_day_early_grace_${dIdx}`));
           if (dIn && dOut) {
-            dayMap[dIdx] = makeDayTimingEntry(dIn, dOut, dGrIn, dGrOut);
-          } else if (!dIn && !dOut && (dGrIn != null || dGrOut != null)) {
-            dayMap[dIdx] = makeDayTimingEntry('', '', dGrIn, dGrOut);
+            dayMap[dIdx] = makeDayTimingEntry(dIn, dOut);
           }
         });
         const dateList = satDiff ? normalizeDateTimingsList(val('f_date_timings_json') || '[]') : [];
@@ -140376,8 +140355,6 @@
       const outT = fmtAttClockTime(val('f_out_time') || (isSplit ? '15:00' : '16:00')) || (isSplit ? '15:00' : '16:00');
       const splitS2 = fmtAttClockTime(val('f_split_s2') || '19:00') || '19:00';
       const splitE2 = fmtAttClockTime(val('f_split_e2') || '23:00') || '23:00';
-      const graceMin = parseRequiredGraceMin(val('f_grace_min'), 10, 180);
-      const earlyGraceMin = parseRequiredGraceMin(val('f_early_grace_min'), graceMin, 180);
       const workdaysRaw = val('f_working_days') || 'Mon,Tue,Wed,Thu,Fri,Sat';
       const daysArr = parseWorkdaysArrayFromLabel(workdaysRaw, [1, 2, 3, 4, 5, 6]);
       const satDiff = val('f_sat_diff') === 'Yes';
@@ -140414,7 +140391,7 @@
           const dIn = fmtAttClockTime(val(`f_day_in_${dIdx}`));
           const dOut = fmtAttClockTime(val(`f_day_out_${dIdx}`));
           if (Boolean(dIn) !== Boolean(dOut)) {
-            addErr(dIn ? `f_day_out_${dIdx}` : `f_day_in_${dIdx}`, 'Enter both Start and End time, or leave both blank for grace-only');
+            addErr(dIn ? `f_day_out_${dIdx}` : `f_day_in_${dIdx}`, 'Enter both Start and End time, or leave both blank');
             break;
           }
         }
@@ -140434,6 +140411,8 @@
       if (sameDayShift) {
         addErr('f_date', `A shift timing window for "${shName}" in ${company} already starts on ${fmtDateDMY(date)}. Modify that row or pick a later Effective Start Date.`);
       }
+      const presGrace = (editOrigWs && editOrigWs.grace_min != null) ? editOrigWs.grace_min : (base && base.grace_min != null ? base.grace_min : 10);
+      const presEarlyGrace = (editOrigWs && editOrigWs.early_leave_grace_min != null) ? editOrigWs.early_leave_grace_min : (base && base.early_leave_grace_min != null ? base.early_leave_grace_min : presGrace);
       record = hydrateWorkShiftRowComputed({
         ...base,
         name: shName,
@@ -140450,8 +140429,8 @@
         end_time: isSplit ? splitE2 : outT,
         days: daysArr,
         working_days: workdaysRaw,
-        grace_min: graceMin,
-        early_leave_grace_min: earlyGraceMin,
+        grace_min: presGrace,
+        early_leave_grace_min: presEarlyGrace,
         ot_mode: val('f_ot_mode') || 'none',
         sat_diff_enabled: Boolean(dayTimings['6']),
         sat_start_time: (dayTimings['6'] && dayTimings['6'].start_time) || '07:00',
@@ -151232,8 +151211,6 @@
       setModalControlVal('f_out_time', isSplit ? (row.split_end_1 || '15:00') : (row.end_time || '16:00'));
       setModalControlVal('f_split_s2', row.split_start_2 || '19:00');
       setModalControlVal('f_split_e2', row.split_end_2 || '23:00');
-      setModalControlVal('f_grace_min', row.grace_min != null ? row.grace_min : 10);
-      setModalControlVal('f_early_grace_min', row.early_leave_grace_min != null ? row.early_leave_grace_min : (row.grace_min != null ? row.grace_min : 10));
       // Load the row's own workdays (it used to open on the Mon-Sat default and re-save any other set as Mon-Sat).
       // A set that is none of the three choices gets its own option, so an untouched save keeps it.
       const rowDaysArr = parseWorkdaysArrayFromLabel(row.days || row.working_days, [1, 2, 3, 4, 5, 6])
@@ -151259,8 +151236,6 @@
         const dSpec = dtMap[dIdx];
         if ($(`f_day_in_${dIdx}`)) $(`f_day_in_${dIdx}`).value = $(`f_day_in_${dIdx}`).dataset.wsLoaded = (dSpec && dSpec.start_time) ? dSpec.start_time : '';
         if ($(`f_day_out_${dIdx}`)) $(`f_day_out_${dIdx}`).value = $(`f_day_out_${dIdx}`).dataset.wsLoaded = (dSpec && dSpec.end_time) ? dSpec.end_time : '';
-        if ($(`f_day_grace_${dIdx}`)) $(`f_day_grace_${dIdx}`).value = $(`f_day_grace_${dIdx}`).dataset.wsLoaded = (dSpec && dSpec.grace_min != null) ? String(dSpec.grace_min) : '';
-        if ($(`f_day_early_grace_${dIdx}`)) $(`f_day_early_grace_${dIdx}`).value = $(`f_day_early_grace_${dIdx}`).dataset.wsLoaded = (dSpec && dSpec.early_leave_grace_min != null) ? String(dSpec.early_leave_grace_min) : '';
       });
       if ($('f_day_timings_json')) $('f_day_timings_json').value = JSON.stringify(dtMap);
       if ($('f_date_timings_json')) $('f_date_timings_json').value = JSON.stringify(dtDates);
@@ -154923,14 +154898,12 @@
     if (key === 'work_shifts') {
       hydrateWorkShiftRowComputed(row);
       const ended = Boolean(row.end_date && String(row.end_date).slice(0, 10) < todayISO());
-      const inspIn = parseRequiredGraceMin(row.grace_min, 10, 180);
-      const inspOut = parseRequiredGraceMin(row.early_leave_grace_min, inspIn, 180);
       return {
         bu: row.company || 'WTC',
         title: `${row.name || 'Shift'} (${row.start_time}-${row.end_time})`,
         pill: row.is_bu_default ? `BU DEFAULT · ${row.company || 'WTC'}` : (ended ? 'HISTORICAL WINDOW' : 'ACTIVE SHIFT'),
         cards: [
-          { lbl: 'REGULAR CLOCK WINDOW', tag: row.is_bu_default ? 'BU DEFAULT' : 'SHIFT TIMING', tone: 'good', val: `${row.start_time} - ${row.end_time}`, sub1: `${fmtNum(row.hours || 8, 1)}h · Workdays: ${row.workdays_label || 'Mon-Sat'}`, sub2: `IN Tol: ${inspIn}m · OUT Tol: ${inspOut}m`, pct: 95 },
+          { lbl: 'REGULAR CLOCK WINDOW', tag: row.is_bu_default ? 'BU DEFAULT' : 'SHIFT TIMING', tone: 'good', val: `${row.start_time} - ${row.end_time}`, sub1: `${fmtNum(row.hours || 8, 1)}h · Workdays: ${row.workdays_label || 'Mon-Sat'}`, sub2: `${row.overnight ? 'Overnight (+1d)' : 'Same Day'} · Grace set in Policy Group`, pct: 95 },
           { lbl: 'TIMING EXCEPTIONS', tag: row.has_day_timings ? 'CUSTOM TIMING' : 'UNIFORM', tone: row.has_day_timings ? 'info' : 'good', val: row.day_schedule_summary || 'Same Every Workday', sub1: row.has_day_timings ? 'Weekday / Date Overrides Active' : 'Same timing on all workdays', sub2: `Entity: ${row.company || 'WTC'}`, pct: 90 },
           { lbl: 'ASSOCIATED STAFF & BACKFILL', tag: `${fmtNum(row.associated_staff_count || 0)} STAFF`, tone: 'info', val: `${fmtNum(row.associated_staff_count || 0)} Staff`, sub1: row.is_bu_default ? `Default for all ${row.company || 'WTC'} staff` : 'Assigned to this shift', sub2: 'Changes backfill from Effective Date', pct: 88 },
           { lbl: 'EFFECTIVE WINDOW', tag: ended ? 'HISTORICAL' : 'OPEN', tone: ended ? 'warn' : 'good', val: fmtDateDMY(row.start_date), sub1: `Start: ${fmtDateDMY(row.start_date)}`, sub2: `End: ${row.end_date ? fmtDateDMY(row.end_date) : 'Open (Active)'}`, pct: ended ? 60 : 100 }
@@ -156485,8 +156458,6 @@
         { key: 'is_bu_default', label: 'BU Default Shift', type: 'bool', sec: 1 },
         { key: 'start_time', label: 'Regular Start Time (IN) *', type: 'text', sec: 2, placeholder: '08:00' },
         { key: 'end_time', label: 'Regular End Time (OUT) *', type: 'text', sec: 2, placeholder: '16:00' },
-        { key: 'grace_min', label: 'Clock-IN Tolerance (min)', type: 'number', step: '1', sec: 2 },
-        { key: 'early_leave_grace_min', label: 'Clock-OUT Tolerance (min)', type: 'number', step: '1', sec: 2 },
         { key: 'start_date', label: 'Effective Start Date *', type: 'date', sec: 2 },
         { key: 'end_date', label: 'Effective End Date (Blank = Open)', type: 'date', sec: 2 },
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
@@ -185030,7 +185001,20 @@
     { id: 'night_7_3', name: 'Night Shift', short: 'Night', start_time: '19:00', end_time: '03:00', hours: 8.0, overnight: true, days: [1, 2, 3, 4, 5, 6], grace_min: 10, tone: 'indigo', isBuiltin: true }
   ];
 
-  const AVAILABLE_STAFF_PERKS = [];
+  const AVAILABLE_STAFF_PERKS = [
+    { id: 'Site Transport', label: 'Site Transport', icon: 'truck' },
+    { id: 'Paid Leave', label: 'Paid Leave', icon: 'check_circle' },
+    { id: 'Meal Allowance', label: 'Meal Allowance', icon: 'dollar' },
+    { id: 'Driver Trip OT', label: 'Driver Trip OT', icon: 'truck' },
+    { id: 'Fuel & Phone Perk', label: 'Fuel & Phone Perk', icon: 'fuel' },
+    { id: 'Attendance Bonus', label: 'Attendance Bonus', icon: 'check_circle' },
+    { id: 'Service Charge Share', label: 'Service Charge Share', icon: 'dollar' },
+    { id: 'Staff Meal', label: 'Staff Meal', icon: 'check_circle' },
+    { id: 'Late Shuttle', label: 'Late Shuttle', icon: 'truck' },
+    { id: 'Sales Commission Eligible', label: 'Sales Commission Eligible', icon: 'dollar' },
+    { id: 'On-Call Housing Perk', label: 'On-Call Housing Perk', icon: 'check_circle' },
+    { id: 'Utility Allowance', label: 'Utility Allowance', icon: 'dollar' }
+  ];
 
   const LEGACY_POLICY_GROUP_ALIASES = {
     standard: 'pkg_15_open_15d',
@@ -185396,7 +185380,7 @@
       grace_min: 10,
       early_leave_grace_min: 10,
       no_clock_out_rule: 'half_day',
-      perks: [],
+      perks: ['Site Transport', 'Paid Leave', 'Meal Allowance'],
       company: 'All Companies',
       tone: 'emerald',
       isBuiltin: true
@@ -185423,7 +185407,7 @@
       grace_min: 10,
       early_leave_grace_min: 10,
       no_clock_out_rule: 'half_day',
-      perks: [],
+      perks: ['Site Transport', 'Paid Leave'],
       company: 'All Companies',
       tone: 'amber',
       isBuiltin: true
@@ -185450,7 +185434,7 @@
       grace_min: 10,
       early_leave_grace_min: 10,
       no_clock_out_rule: 'half_day',
-      perks: [],
+      perks: ['Site Transport', 'Paid Leave'],
       company: 'All Companies',
       tone: 'sapphire',
       isBuiltin: true
@@ -185477,7 +185461,7 @@
       grace_min: 15,
       early_leave_grace_min: 15,
       no_clock_out_rule: 'auto_shift_end',
-      perks: [],
+      perks: ['Fuel & Phone Perk', 'Paid Leave', 'Attendance Bonus'],
       company: 'All Companies',
       tone: 'indigo',
       isBuiltin: true
@@ -185504,7 +185488,7 @@
       grace_min: 10,
       early_leave_grace_min: 10,
       no_clock_out_rule: 'half_day',
-      perks: [],
+      perks: ['Driver Trip OT', 'Site Transport'],
       company: 'All Companies',
       tone: 'rose',
       isBuiltin: true
@@ -185679,17 +185663,15 @@
       const hasShiftOvDates = Array.isArray(raw.shift_overrides) && raw.shift_overrides.length > 0;
       const hasCustomDayTimings = Boolean(raw.use_custom_day_timings && raw.day_timings && typeof raw.day_timings === 'object' && !Array.isArray(raw.day_timings) && Object.keys(raw.day_timings).length > 0);
       const hasCustomTimings = Boolean((Array.isArray(raw.date_timings) && raw.date_timings.length) || hasCustomDayTimings);
-      const targetShiftObj = (rawShiftNorm && rawShiftNorm !== 'custom' ? shiftById.get(rawShiftNorm) : null) || coShiftObj;
-      const shiftBaseGrace = (targetShiftObj && targetShiftObj.grace_min != null) ? Number(targetShiftObj.grace_min) : 10;
-      const shiftBaseEarlyGrace = (targetShiftObj && targetShiftObj.early_leave_grace_min != null) ? Number(targetShiftObj.early_leave_grace_min) : shiftBaseGrace;
-      const stGrace = raw.grace_min != null ? Number(raw.grace_min) : shiftBaseGrace;
+      const polBaseGrace = (coPolObj && coPolObj.grace_min != null) ? Number(coPolObj.grace_min) : 10;
+      const polBaseEarlyGrace = (coPolObj && coPolObj.early_leave_grace_min != null) ? Number(coPolObj.early_leave_grace_min) : polBaseGrace;
+      const stGrace = raw.grace_min != null ? Number(raw.grace_min) : polBaseGrace;
       const stEarlyGrace = raw.early_leave_grace_min != null ? Number(raw.early_leave_grace_min) : stGrace;
       const hasCustomGraceDiff = Boolean(
-        rawShiftNorm !== 'custom'
-        && hasRawStaffCustomGrace(raw)
-        && (stGrace !== shiftBaseGrace || stEarlyGrace !== shiftBaseEarlyGrace)
+        hasRawStaffCustomGrace(raw)
+        && (stGrace !== polBaseGrace || stEarlyGrace !== polBaseEarlyGrace)
       );
-      const shiftDiff = hasShiftIdDiff || hasShiftOvDates || hasCustomTimings || hasCustomGraceDiff;
+      const shiftDiff = hasShiftIdDiff || hasShiftOvDates || hasCustomTimings;
 
       const notInheritingFlag = raw.follows_company_default === false;
       const isFollowingDefaultFlag = raw.follows_company_default === true;
@@ -185700,7 +185682,7 @@
         || (!('custom_policy_override' in raw) && !isFollowingDefaultFlag && _rawStaffRuleHasIndividualPolicyFields(raw))
       );
       const hasPolTimeline = Array.isArray(raw.policy_timeline) && raw.policy_timeline.length > 0;
-      const policyDiff = Boolean(hasGrpDiff || hasCustomPolFields || hasPolTimeline || notInheritingFlag);
+      const policyDiff = Boolean(hasGrpDiff || hasCustomPolFields || hasPolTimeline || hasCustomGraceDiff || notInheritingFlag);
 
       const stSnapMode = normalizeOtSnapMode(raw.ot_snap_mode != null ? raw.ot_snap_mode : coSnapMode);
       const stBlockMin = normalizeOtBlockMin(raw.ot_block_min != null ? raw.ot_block_min : coBlockMin);
@@ -185733,14 +185715,13 @@
           details.push((stObj && (stObj.short || stObj.name)) || rawShiftRaw);
         } else if (hasShiftOvDates) {
           details.push(`${raw.shift_overrides.length} date ov`);
-        } else if (hasCustomGraceDiff) {
-          details.push(formatShiftGracePill(stGrace, stEarlyGrace));
         } else {
           details.push('Custom timing');
         }
       }
       if (policyDiff) {
         reasons.push('policy');
+        if (hasCustomGraceDiff) details.push(formatShiftGracePill(stGrace, stEarlyGrace));
         if (hasGrpDiff) {
           const pgObj = polById.get(rawPolNorm);
           details.push((pgObj && pgObj.name) || raw.policy_group_id);
@@ -186566,7 +186547,6 @@
                 </div>
                 <div class="att-co-def-tile-meta">
                   <span class="att-meta-pill">${esc(formatWorkdaysCompact(curShiftDays))}</span>
-                  <span class="att-meta-pill">${esc(formatShiftGracePill(curShiftObj && curShiftObj.grace_min, curShiftObj && curShiftObj.early_leave_grace_min))}</span>
                   ${hasShiftExc ? `<span class="att-meta-pill is-exc">${esc(curShiftExc)}</span>` : ''}
                   ${!isLocked ? '<span class="att-card-act-spacer is-co-def" aria-hidden="true"></span>' : ''}
                 </div>
@@ -186581,7 +186561,7 @@
                 ${buPolicyOpts.map(pg => `<option value="${esc(pg.id)}" ${pg.id === selPolDefId ? 'selected' : ''}>${esc(pg.name)}</option>`).join('')}
               </select>
             </div>
-            <button type="button" class="att-co-def-tile" data-tone="${esc((curPolObj && curPolObj.tone) || 'emerald')}" data-edit-policy-group="${esc(selPolDefId)}" data-edit-co="${esc(bu)}" data-ui-tip="${canWritePolCat ? 'Edit default attendance &amp; OT policy' : 'Inspect default attendance &amp; OT policy'}"${isLocked ? ' disabled' : ''}>
+            <button type="button" class="att-co-def-tile" data-tone="${esc((curPolObj && curPolObj.tone) || 'emerald')}" data-edit-policy-group="${esc(selPolDefId)}" data-edit-co="${esc(bu)}" data-ui-tip="${canWritePolCat ? 'Edit default Policy &amp; Perks Group' : 'Inspect default Policy &amp; Perks Group'}"${isLocked ? ' disabled' : ''}>
               <div class="att-co-def-tile-top">
                 <span class="att-co-def-tile-kicker">Active Policy · Click to Edit</span>
                 <span class="att-co-def-tile-end">
@@ -186593,11 +186573,13 @@
                 <strong>${esc((curPolObj && curPolObj.name) || selPolDefId)}</strong>
               </div>
               <div class="att-co-def-tile-meta">
+                <span class="pgc-rule-chip">${esc(formatShiftGracePill(curPolObj && curPolObj.grace_min, curPolObj && curPolObj.early_leave_grace_min))}</span>
                 <span class="pgc-rule-chip">${esc(formatPolicyLateChip(curPolObj))}</span>
                 <span class="pgc-rule-chip ${curPolObj.ot_mode === 'none' ? 'is-muted' : 'is-ot'}">${esc(formatPolicyOtChip(curPolObj))}</span>
                 <span class="pgc-rule-chip">${fmtNum(curPolObj.vacation_days, 0)}d Vac</span>
                 <span class="pgc-rule-chip is-basis">${fmtNum(curPolObj.working_days || 30, 0)}d Basis</span>
                 <span class="pgc-rule-chip is-basis">1-Punch ${esc(noOutShort)}</span>
+                ${(curPolObj && Array.isArray(curPolObj.perks) && curPolObj.perks.length) ? `<span class="pgc-rule-chip is-basis">${fmtNum(curPolObj.perks.length)} perks</span>` : ''}
               </div>
             </button>
             <div class="att-co-def-math-row">
@@ -186644,14 +186626,15 @@
     const sickDays = finiteClamp(base.sick_days, 7, 0, 60, true);
     const workDaysNum = Number(base.working_days);
     const workDays = [26, 30].includes(workDaysNum) ? workDaysNum : 30;
-    const graceM = finiteClamp(base.grace_min, 10, 0, 180, true);
-    const earlyGraceM = finiteClamp(base.early_leave_grace_min, graceM, 0, 180, true);
+    const rawBaseGraceIn = base.grace_min != null ? base.grace_min : base.late_grace_min;
+    const graceM = parseRequiredGraceMin(rawBaseGraceIn, 10, 180);
+    const earlyGraceM = parseRequiredGraceMin(base.early_leave_grace_min, graceM, 180);
     const noOutRule = ['half_day', 'full_absence', 'deduct_2h', 'auto_shift_end'].includes(base.no_clock_out_rule)
       ? base.no_clock_out_rule
       : 'half_day';
     const perksArr = Array.isArray(base.perks)
       ? Array.from(new Set(base.perks.map(p => String(p || '').trim()).filter(Boolean)))
-      : [];
+      : ['Site Transport', 'Paid Leave'];
     const versionsArr = normalizePolicyTimelineList(base.versions);
     const otModeShort = otMode === 'always'
       ? 'Open OT'
@@ -186672,7 +186655,8 @@
     const otMultLbl = otMode === 'none' ? 'No OT' : `OT ${fmtPolicyDec(otMult)}x (${otModeShort})`;
     const otSnapTag = otMode !== 'none' && otSnapMode !== 'exact' ? ` · ${formatOtSnapShort(otSnapMode, otBlockMin, otSnapAtMin, true)}` : '';
     const otThreshTag = otMode !== 'none' && otThresholdMin !== 10 ? ` · OT >=${otThresholdMin}m` : '';
-    const summaryText = `${lateMultLbl} · ${otMultLbl}${otSnapTag}${otThreshTag} · ${vacDays}d Vac · ${workDays}d`;
+    const graceTag = graceM === earlyGraceM ? `${graceM}m Grace` : `IN ${graceM}m / OUT ${earlyGraceM}m`;
+    const summaryText = `${graceTag} · ${lateMultLbl} · ${otMultLbl}${otSnapTag}${otThreshTag} · ${vacDays}d Vac · ${workDays}d`;
     const isBuiltin = Boolean(base.isBuiltin || DEFAULT_POLICY_GROUPS.some(d => d.id === base.id));
     const coScope = isBuiltin ? 'All Companies' : (String(base.company || 'All Companies').trim() || 'All Companies');
     const derivedShort = derivePolicyGroupShortLabel({
@@ -187005,7 +186989,7 @@
 
   function _getStaffGroupOverrideFlags(raw, grpId, fromDate = '', toDate = '', companyHint = '') {
     if (!raw || typeof raw !== 'object' || raw.reset_default) {
-      return { hasAnyOverride: false, hasCustomPolicy: false, hasCustomMath: false, timelineCoversSpan: false, isFullOverride: false };
+      return { hasAnyOverride: false, hasCustomPolicy: false, hasCustomMath: false, hasCustomGrace: false, timelineCoversSpan: false, isFullOverride: false };
     }
     const hasTimeline = Array.isArray(raw.policy_timeline) && raw.policy_timeline.length > 0;
     const hasCustomPolicy = Boolean(
@@ -187016,16 +187000,22 @@
       raw.custom_math_override === true
       || (!('custom_math_override' in raw) && _rawStaffRuleHasLegacyMathFields(raw))
     );
+    const hasCustomGrace = hasRawStaffCustomGrace(raw);
     const timelineCoversSpan = hasTimeline && Boolean(fromDate)
       ? _policyTimelineCoversSpan(raw.policy_timeline, fromDate, toDate || fromDate)
       : false;
-    const hasAnyOverride = Boolean(hasCustomPolicy || hasCustomMath || hasTimeline);
+    const hasAnyOverride = Boolean(hasCustomPolicy || hasCustomMath || hasCustomGrace || hasTimeline);
     const isFullOverride = Boolean(timelineCoversSpan || (hasCustomPolicy && hasCustomMath));
-    return { hasAnyOverride, hasCustomPolicy, hasCustomMath, timelineCoversSpan, isFullOverride };
+    return { hasAnyOverride, hasCustomPolicy, hasCustomMath, hasCustomGrace, timelineCoversSpan, isFullOverride };
   }
 
   function _applyGroupFieldsForOverrideFlags(targetRule, grpObj, ov) {
     if (!targetRule || !grpObj || !ov) return;
+    if (!hasRawStaffCustomGrace(targetRule)) {
+      const grpGraceIn = parseRequiredGraceMin(grpObj.grace_min, 10, 180);
+      targetRule.grace_min = grpGraceIn;
+      targetRule.early_leave_grace_min = parseRequiredGraceMin(grpObj.early_leave_grace_min, grpGraceIn, 180);
+    }
     if (!ov.hasCustomPolicy) {
       targetRule.late_penalty_mode = grpObj.late_penalty_mode;
       targetRule.late_brackets = normalizeLateBrackets(grpObj.late_brackets);
@@ -187479,7 +187469,7 @@
 
   function savePolicyGroup(spec = {}) {
     if (!canEditPolicyGroupsCatalog()) {
-      return { ok: false, error: 'Full-group scheduling rights are required to edit Attendance & OT Policies' };
+      return { ok: false, error: 'Full-group scheduling rights are required to edit Policy & Perks Groups' };
     }
     _TIME24_WS_REV++;
     const ws = ensureWorkSchedulesState();
@@ -187538,6 +187528,11 @@
     const specLateBrackets = spec.late_brackets != null ? normalizeLateBrackets(spec.late_brackets) : normalizeLateBrackets(prev && prev.late_brackets);
     const specLateBelowBrk = spec.late_below_bracket_mode != null ? normalizeLateBelowBracketMode(spec.late_below_bracket_mode) : normalizeLateBelowBracketMode(prev && prev.late_below_bracket_mode);
     const specLateHdMin = spec.late_half_day_after_min != null ? finiteClamp(spec.late_half_day_after_min, 60, 5, 360, true) : (prev ? finiteClamp(prev.late_half_day_after_min, 60, 5, 360, true) : 60);
+    const rawSpecGraceIn = spec.grace_min != null ? spec.grace_min : spec.late_grace_min;
+    const specGraceIn = rawSpecGraceIn != null ? parseRequiredGraceMin(rawSpecGraceIn, 10, 180) : (prev ? parseRequiredGraceMin(prev.grace_min, 10, 180) : 10);
+    const specGraceOut = spec.early_leave_grace_min != null
+      ? parseRequiredGraceMin(spec.early_leave_grace_min, specGraceIn, 180)
+      : (rawSpecGraceIn != null ? specGraceIn : (prev ? parseRequiredGraceMin(prev.early_leave_grace_min, specGraceIn, 180) : specGraceIn));
 
     if (effFrom) {
       if (!nextVersions.length && !Array.isArray(spec.versions) && prev && effFrom > '2000-01-01') {
@@ -187553,6 +187548,8 @@
           ot_snap_mode: prev.ot_snap_mode,
           ot_block_min: prev.ot_block_min,
           ot_snap_at_min: prev.ot_snap_at_min,
+          grace_min: prev.grace_min,
+          early_leave_grace_min: prev.early_leave_grace_min,
           ot_multiplier: prev.ot_multiplier,
           ot_mode: prev.ot_mode,
           ot_max_hours: prev.ot_max_hours,
@@ -187576,6 +187573,8 @@
         ot_snap_mode: specOtSnapMode,
         ot_block_min: specOtBlockMin,
         ot_snap_at_min: specOtSnapAtMin,
+        grace_min: specGraceIn,
+        early_leave_grace_min: specGraceOut,
         ot_multiplier: spec.ot_multiplier != null ? Number(spec.ot_multiplier) : (prev ? prev.ot_multiplier : 1.5),
         ot_mode: spec.ot_mode || (prev ? prev.ot_mode : 'always'),
         ot_max_hours: spec.ot_max_hours != null ? Number(spec.ot_max_hours) : (prev ? prev.ot_max_hours : 2),
@@ -187598,6 +187597,8 @@
           ot_snap_mode: specOtSnapMode,
           ot_block_min: specOtBlockMin,
           ot_snap_at_min: specOtSnapAtMin,
+          grace_min: specGraceIn,
+          early_leave_grace_min: specGraceOut,
           ot_multiplier: spec.ot_multiplier != null ? Number(spec.ot_multiplier) : (actVer.ot_multiplier != null ? actVer.ot_multiplier : (prev ? prev.ot_multiplier : 1.5)),
           ot_mode: spec.ot_mode || actVer.ot_mode || (prev ? prev.ot_mode : 'always'),
           ot_max_hours: spec.ot_max_hours != null ? Number(spec.ot_max_hours) : (actVer.ot_max_hours != null ? actVer.ot_max_hours : (prev ? prev.ot_max_hours : 2)),
@@ -187613,16 +187614,37 @@
       }
     }
 
-    const activeSpecForToday = (effFrom && effFrom > today && prev)
-      ? Object.assign({}, prev, {
+    const isNonCurrentWindowEdit = Boolean(effFrom && (effFrom > today || (effTo && effTo < today)) && prev);
+    const todayVerAfter = isNonCurrentWindowEdit ? matchPolicyTimelineAtDate(nextVersions, today) : null;
+    const activeSpecForToday = isNonCurrentWindowEdit
+      ? Object.assign({}, prev, todayVerAfter ? {
+          math_mode: todayVerAfter.math_mode != null ? todayVerAfter.math_mode : prev.math_mode,
+          ot_threshold_min: todayVerAfter.ot_threshold_min != null ? todayVerAfter.ot_threshold_min : prev.ot_threshold_min,
+          ot_early_threshold_min: todayVerAfter.ot_early_threshold_min != null ? todayVerAfter.ot_early_threshold_min : prev.ot_early_threshold_min,
+          ot_count_from: todayVerAfter.ot_count_from != null ? todayVerAfter.ot_count_from : prev.ot_count_from,
+          ot_snap_mode: todayVerAfter.ot_snap_mode != null ? todayVerAfter.ot_snap_mode : prev.ot_snap_mode,
+          ot_block_min: todayVerAfter.ot_block_min != null ? todayVerAfter.ot_block_min : prev.ot_block_min,
+          ot_snap_at_min: todayVerAfter.ot_snap_at_min != null ? todayVerAfter.ot_snap_at_min : prev.ot_snap_at_min,
+          grace_min: todayVerAfter.grace_min != null ? todayVerAfter.grace_min : prev.grace_min,
+          early_leave_grace_min: todayVerAfter.early_leave_grace_min != null ? todayVerAfter.early_leave_grace_min : prev.early_leave_grace_min,
+          ot_multiplier: todayVerAfter.ot_multiplier != null ? todayVerAfter.ot_multiplier : prev.ot_multiplier,
+          ot_mode: todayVerAfter.ot_mode || prev.ot_mode,
+          ot_max_hours: todayVerAfter.ot_max_hours != null ? todayVerAfter.ot_max_hours : prev.ot_max_hours,
+          late_penalty_mode: todayVerAfter.late_penalty_mode || prev.late_penalty_mode,
+          late_brackets: todayVerAfter.late_brackets || prev.late_brackets,
+          late_below_bracket_mode: todayVerAfter.late_below_bracket_mode || prev.late_below_bracket_mode,
+          late_half_day_after_min: todayVerAfter.late_half_day_after_min != null ? todayVerAfter.late_half_day_after_min : prev.late_half_day_after_min,
+          late_multiplier: todayVerAfter.late_multiplier != null ? todayVerAfter.late_multiplier : prev.late_multiplier
+        } : {}, {
           name: spec.name != null ? spec.name : prev.name,
           short: spec.short != null ? spec.short : prev.short,
           tone: spec.tone != null ? spec.tone : prev.tone,
           company: spec.company != null ? spec.company : prev.company,
+          perks: Array.isArray(spec.perks) ? spec.perks : prev.perks,
           versions: nextVersions
         })
       : Object.assign({}, prev || {}, spec, { versions: nextVersions });
-    if (!(effFrom && effFrom > today && prev) && (spec.short == null || !String(spec.short).trim())) {
+    if ((!isNonCurrentWindowEdit || todayVerAfter) && (spec.short == null || !String(spec.short).trim())) {
       activeSpecForToday.short = '';
     }
 
@@ -187647,7 +187669,7 @@
       updated_at: nowIso
     }), existingBuiltin);
     if (!normalized.name) {
-      return { ok: false, error: 'Attendance & OT Policy name is required' };
+      return { ok: false, error: 'Policy & Perks Group name is required' };
     }
     const newCoN = norm(normalized.company || 'All Companies');
     const isSingleScoped = Boolean(newCoN && newCoN !== norm('All Companies') && newCoN !== norm('All BUs'));
@@ -187656,11 +187678,19 @@
         g.id !== grpId && (!g.company || norm(g.company) === norm('All Companies') || norm(g.company) === norm('All BUs'))
       );
       if (activeUnivOthers.length < 1) {
-        return { ok: false, error: 'At least one company-wide Attendance & OT Policy must remain' };
+        return { ok: false, error: 'At least one company-wide Policy & Perks Group must remain' };
       }
     }
+    const graceRefDate = effFrom || today;
+    const prevGrpAtSpan = prev ? resolvePolicyGroupAtDate(forkedFromId || grpId, '', graceRefDate) : null;
+    const prevGrpGraceIn = prevGrpAtSpan ? parseRequiredGraceMin(prevGrpAtSpan.grace_min, 10, 180) : null;
+    const prevGrpGraceOut = prevGrpAtSpan ? parseRequiredGraceMin(prevGrpAtSpan.early_leave_grace_min, prevGrpGraceIn ?? 10, 180) : null;
     if (existingIdx >= 0) ws.policyGroups[existingIdx] = normalized;
     else ws.policyGroups.push(normalized);
+    const nextGrpAtSpan = resolvePolicyGroupAtDate(grpId, '', graceRefDate);
+    const nextGrpGraceIn = parseRequiredGraceMin(nextGrpAtSpan.grace_min, 10, 180);
+    const nextGrpGraceOut = parseRequiredGraceMin(nextGrpAtSpan.early_leave_grace_min, nextGrpGraceIn, 180);
+    const graceChanged = prevGrpAtSpan == null || prevGrpGraceIn !== nextGrpGraceIn || prevGrpGraceOut !== nextGrpGraceOut;
 
     const revertedDefaultCos = isSingleScoped ? _revertCompanyPolicyDefaultsForGroup(ws, grpId, nowIso, today, newCoN) : new Set();
     const syncedDefaultCos = new Set();
@@ -187717,6 +187747,9 @@
     const spanEndToday = effTo
       ? ((effFrom && effFrom > today) || spec.includeFutureBackfill ? effTo : (effTo < today ? effTo : today))
       : ((effFrom && effFrom > today) ? '9999-12-31' : today);
+    const isInsulatedFullOverride = (ov, grpGraceDidChange) => Boolean(
+      ov.timelineCoversSpan || (ov.hasCustomPolicy && ov.hasCustomMath && (!grpGraceDidChange || ov.hasCustomGrace))
+    );
     const applyForkMove = (staffName, company, rk, curGroupId, rawRule) => {
       if (norm(company || '') !== newCoN) return;
       const pk = `${newCoN}|${norm(staffName)}`;
@@ -187728,7 +187761,7 @@
       const handledByCoDef = Boolean(forkWillSetCoDef && !_staffRuleHasExplicitCustomization(rawRule, prevCoDefId, true));
       if (!wasOnForkSource || handledByCoDef) return;
       const ov = _getStaffGroupOverrideFlags(rawRule, forkedFromId, spanFrom, spanEndToday, company);
-      if (ov.isFullOverride) return;
+      if (isInsulatedFullOverride(ov, graceChanged)) return;
       if (spec.backfill !== false) {
         recordAffected(staffName, company);
         if (rawRule && !rawRule.reset_default && ov.hasAnyOverride) {
@@ -187801,7 +187834,11 @@
             }
             owned.updated_at = nowIso;
           }
-          if (spec.backfill !== false && !ov.isFullOverride) {
+          const fbAtSpan = resolvePolicyGroupAtDate(fallbackDefId, s.company, graceRefDate);
+          const fbGraceIn = parseRequiredGraceMin(fbAtSpan.grace_min, 10, 180);
+          const fbGraceOut = parseRequiredGraceMin(fbAtSpan.early_leave_grace_min, fbGraceIn, 180);
+          const fbGraceChanged = prevGrpAtSpan == null || prevGrpGraceIn !== fbGraceIn || prevGrpGraceOut !== fbGraceOut;
+          if (spec.backfill !== false && !isInsulatedFullOverride(ov, fbGraceChanged)) {
             recordAffected(s.name, s.company);
             backfilledStaff++;
           }
@@ -187820,7 +187857,7 @@
         }
         return;
       }
-      if (ov.isFullOverride) return;
+      if (isInsulatedFullOverride(ov, graceChanged)) return;
       if (spec.backfill !== false) {
         recordAffected(s.name, s.company);
         if (raw && !raw.reset_default && (!effFrom || effFrom <= today)) {
@@ -187836,7 +187873,7 @@
               owned.updated_at = nowIso;
             }
           } else {
-            saveStaffWorkRule(s.name, {
+            const bfPatch = {
               company: s.company,
               policy_group_id: grpId,
               late_penalty_mode: todayResolved.late_penalty_mode,
@@ -187859,7 +187896,12 @@
               ot_block_min: normalizeOtBlockMin(todayResolved.ot_block_min),
               ot_snap_at_min: clampOtSnapAtMin(todayResolved.ot_snap_at_min, todayResolved.ot_block_min),
               perks: todayResolved.perks.slice()
-            }, { deferSave: true, skipRecalc: true, fromPolicyGroup: true });
+            };
+            if (!hasRawStaffCustomGrace(raw)) {
+              bfPatch.grace_min = parseRequiredGraceMin(todayResolved.grace_min, 10, 180);
+              bfPatch.early_leave_grace_min = parseRequiredGraceMin(todayResolved.early_leave_grace_min, bfPatch.grace_min, 180);
+            }
+            saveStaffWorkRule(s.name, bfPatch, { deferSave: true, skipRecalc: true, fromPolicyGroup: true });
           }
         }
         backfilledStaff++;
@@ -188003,7 +188045,7 @@
 
   function deletePolicyGroup(groupId) {
     if (!canEditPolicyGroupsCatalog()) {
-      return { ok: false, error: 'Full-group scheduling rights are required to delete Attendance & OT Policies' };
+      return { ok: false, error: 'Full-group scheduling rights are required to delete Policy & Perks Groups' };
     }
     const id = String(groupId || '');
     if (!id) return { ok: false, error: 'Policy not found' };
@@ -188018,12 +188060,12 @@
     }
     const remaining = activeAll.filter(g => g.id !== id);
     if (remaining.length < 1) {
-      return { ok: false, error: 'At least one active Attendance & OT Policy must remain' };
+      return { ok: false, error: 'At least one active Policy & Perks Group must remain' };
     }
     const isUniversalTarget = !targetEntry.company || norm(targetEntry.company) === norm('All Companies') || norm(targetEntry.company) === norm('All BUs');
     const remUniversal = remaining.filter(g => !g.company || norm(g.company) === norm('All Companies') || norm(g.company) === norm('All BUs'));
     if (isUniversalTarget && remUniversal.length < 1) {
-      return { ok: false, error: 'At least one company-wide Attendance & OT Policy must remain' };
+      return { ok: false, error: 'At least one company-wide Policy & Perks Group must remain' };
     }
     _TIME24_WS_REV++;
     const snapPg = JSON.parse(JSON.stringify(ws.policyGroups || []));
@@ -188163,7 +188205,7 @@
 
   function reorderPolicyGroups(orderedIds = [], companyOpt = '') {
     if (!canEditPolicyGroupsCatalog()) {
-      return { ok: false, error: 'Full-group scheduling rights are required to reorder Attendance & OT Policies' };
+      return { ok: false, error: 'Full-group scheduling rights are required to reorder Policy & Perks Groups' };
     }
     const reqOrder = (Array.isArray(orderedIds) ? orderedIds : []).map(x => String(x || '').trim()).filter(Boolean);
     if (!reqOrder.length) return { ok: false, error: 'Order list is required' };
@@ -188302,6 +188344,20 @@
              && (Boolean(rule.custom_grace_override) || !rawEntry || !('custom_grace_override' in rawEntry)))
       );
       hasStaffCustomGrace = winHasCustomGrace;
+      const winGrpGraceIn = parseRequiredGraceMin(resolvedGrp.grace_min, 10, 180);
+      const winGrpGraceOut = parseRequiredGraceMin(resolvedGrp.early_leave_grace_min, winGrpGraceIn, 180);
+      const effWinGraceIn = winHasCustomGrace
+        ? parseRequiredGraceMin(matchedStaffWin.grace_min != null ? matchedStaffWin.grace_min : rule.grace_min, winGrpGraceIn, 180)
+        : winGrpGraceIn;
+      const effWinGraceOut = winHasCustomGrace
+        ? parseRequiredGraceMin(
+            matchedStaffWin.early_leave_grace_min != null
+              ? matchedStaffWin.early_leave_grace_min
+              : (matchedStaffWin.grace_min != null ? matchedStaffWin.grace_min : rule.early_leave_grace_min),
+            effWinGraceIn,
+            180
+          )
+        : winGrpGraceOut;
       effectiveRule = Object.assign({}, rule, {
         policy_group_id: grpId,
         late_penalty_mode: matchedStaffWin.late_penalty_mode || resolvedGrp.late_penalty_mode || rule.late_penalty_mode,
@@ -188312,10 +188368,8 @@
         ot_multiplier: matchedStaffWin.ot_multiplier != null ? matchedStaffWin.ot_multiplier : (resolvedGrp.ot_multiplier != null ? resolvedGrp.ot_multiplier : rule.ot_multiplier),
         ot_mode: matchedStaffWin.ot_mode || resolvedGrp.ot_mode || rule.ot_mode,
         ot_max_hours: resolvedGrp.ot_max_hours != null ? resolvedGrp.ot_max_hours : rule.ot_max_hours,
-        grace_min: (winHasCustomGrace && matchedStaffWin.grace_min != null) ? matchedStaffWin.grace_min : rule.grace_min,
-        early_leave_grace_min: (winHasCustomGrace && matchedStaffWin.early_leave_grace_min != null)
-          ? matchedStaffWin.early_leave_grace_min
-          : ((winHasCustomGrace && matchedStaffWin.grace_min != null) ? matchedStaffWin.grace_min : rule.early_leave_grace_min),
+        grace_min: effWinGraceIn,
+        early_leave_grace_min: effWinGraceOut,
         no_clock_out_rule: resolvedGrp.no_clock_out_rule || rule.no_clock_out_rule,
         vacation_days: resolvedGrp.vacation_days != null ? resolvedGrp.vacation_days : rule.vacation_days,
         sick_days: resolvedGrp.sick_days != null ? resolvedGrp.sick_days : rule.sick_days,
@@ -188340,9 +188394,15 @@
       otSnapMode = hasCustomMath && rule.ot_snap_mode != null ? normalizeOtSnapMode(rule.ot_snap_mode) : normalizeOtSnapMode(grpAtDate.ot_snap_mode);
       otBlockMin = hasCustomMath && rule.ot_block_min != null ? normalizeOtBlockMin(rule.ot_block_min) : normalizeOtBlockMin(grpAtDate.ot_block_min);
       otSnapAtMin = hasCustomMath && rule.ot_snap_at_min != null ? clampOtSnapAtMin(rule.ot_snap_at_min, otBlockMin) : clampOtSnapAtMin(grpAtDate.ot_snap_at_min, otBlockMin);
+      const grpGraceIn = parseRequiredGraceMin(grpAtDate.grace_min, 10, 180);
+      const grpGraceOut = parseRequiredGraceMin(grpAtDate.early_leave_grace_min, grpGraceIn, 180);
+      const effCustGraceIn = hasStaffCustomGrace ? parseRequiredGraceMin(rule.grace_min, grpGraceIn, 180) : grpGraceIn;
+      const effCustGraceOut = hasStaffCustomGrace ? parseRequiredGraceMin(rule.early_leave_grace_min, effCustGraceIn, 180) : grpGraceOut;
       effectiveRule = hasCustomPolicy
         ? Object.assign({}, rule, {
             policy_group_id: grpId,
+            grace_min: effCustGraceIn,
+            early_leave_grace_min: effCustGraceOut,
             math_mode: mathMode,
             ot_threshold_min: otThreshMin,
             ot_early_threshold_min: otEarlyThreshMin,
@@ -188361,8 +188421,8 @@
             ot_multiplier: grpAtDate.ot_multiplier != null ? grpAtDate.ot_multiplier : rule.ot_multiplier,
             ot_mode: grpAtDate.ot_mode || rule.ot_mode,
             ot_max_hours: grpAtDate.ot_max_hours != null ? grpAtDate.ot_max_hours : rule.ot_max_hours,
-            grace_min: rule.grace_min,
-            early_leave_grace_min: rule.early_leave_grace_min,
+            grace_min: effCustGraceIn,
+            early_leave_grace_min: effCustGraceOut,
             no_clock_out_rule: grpAtDate.no_clock_out_rule || rule.no_clock_out_rule,
             vacation_days: grpAtDate.vacation_days != null ? grpAtDate.vacation_days : rule.vacation_days,
             sick_days: grpAtDate.sick_days != null ? grpAtDate.sick_days : rule.sick_days,
@@ -188389,6 +188449,10 @@
         otSnapMode = coResolved.window.ot_snap_mode != null ? normalizeOtSnapMode(coResolved.window.ot_snap_mode) : normalizeOtSnapMode(resolvedGrp.ot_snap_mode);
         otBlockMin = coResolved.window.ot_block_min != null ? normalizeOtBlockMin(coResolved.window.ot_block_min) : normalizeOtBlockMin(resolvedGrp.ot_block_min);
         otSnapAtMin = coResolved.window.ot_snap_at_min != null ? clampOtSnapAtMin(coResolved.window.ot_snap_at_min, otBlockMin) : clampOtSnapAtMin(resolvedGrp.ot_snap_at_min, otBlockMin);
+        const coGrpGraceIn = parseRequiredGraceMin(resolvedGrp.grace_min, 10, 180);
+        const coGrpGraceOut = parseRequiredGraceMin(resolvedGrp.early_leave_grace_min, coGrpGraceIn, 180);
+        const effCoGraceIn = hasStaffCustomGrace ? parseRequiredGraceMin(rule.grace_min, coGrpGraceIn, 180) : coGrpGraceIn;
+        const effCoGraceOut = hasStaffCustomGrace ? parseRequiredGraceMin(rule.early_leave_grace_min, effCoGraceIn, 180) : coGrpGraceOut;
         effectiveRule = Object.assign({}, rule, {
           policy_group_id: grpId,
           late_penalty_mode: resolvedGrp.late_penalty_mode || rule.late_penalty_mode,
@@ -188399,8 +188463,8 @@
           ot_multiplier: resolvedGrp.ot_multiplier != null ? resolvedGrp.ot_multiplier : rule.ot_multiplier,
           ot_mode: resolvedGrp.ot_mode || rule.ot_mode,
           ot_max_hours: resolvedGrp.ot_max_hours != null ? resolvedGrp.ot_max_hours : rule.ot_max_hours,
-          grace_min: rule.grace_min,
-          early_leave_grace_min: rule.early_leave_grace_min,
+          grace_min: effCoGraceIn,
+          early_leave_grace_min: effCoGraceOut,
           no_clock_out_rule: resolvedGrp.no_clock_out_rule || rule.no_clock_out_rule,
           vacation_days: resolvedGrp.vacation_days != null ? resolvedGrp.vacation_days : rule.vacation_days,
           sick_days: resolvedGrp.sick_days != null ? resolvedGrp.sick_days : rule.sick_days,
@@ -188426,6 +188490,10 @@
         if (resolvedGrp.activeVersion) {
           sourceScope = 'policy_group_version';
           const av = resolvedGrp.activeVersion;
+          const avGraceIn = parseRequiredGraceMin(av.grace_min != null ? av.grace_min : resolvedGrp.grace_min, 10, 180);
+          const avGraceOut = parseRequiredGraceMin(av.early_leave_grace_min != null ? av.early_leave_grace_min : resolvedGrp.early_leave_grace_min, avGraceIn, 180);
+          const effAvGraceIn = hasStaffCustomGrace ? parseRequiredGraceMin(rule.grace_min, avGraceIn, 180) : avGraceIn;
+          const effAvGraceOut = hasStaffCustomGrace ? parseRequiredGraceMin(rule.early_leave_grace_min, effAvGraceIn, 180) : avGraceOut;
           effectiveRule = Object.assign({}, rule, {
             policy_group_id: grpId,
             late_penalty_mode: av.late_penalty_mode || resolvedGrp.late_penalty_mode || rule.late_penalty_mode,
@@ -188436,8 +188504,8 @@
             ot_multiplier: av.ot_multiplier != null ? av.ot_multiplier : (resolvedGrp.ot_multiplier != null ? resolvedGrp.ot_multiplier : rule.ot_multiplier),
             ot_mode: av.ot_mode || resolvedGrp.ot_mode || rule.ot_mode,
             ot_max_hours: av.ot_max_hours != null ? av.ot_max_hours : (resolvedGrp.ot_max_hours != null ? resolvedGrp.ot_max_hours : rule.ot_max_hours),
-            grace_min: rule.grace_min,
-            early_leave_grace_min: rule.early_leave_grace_min,
+            grace_min: effAvGraceIn,
+            early_leave_grace_min: effAvGraceOut,
             no_clock_out_rule: av.no_clock_out_rule || resolvedGrp.no_clock_out_rule || rule.no_clock_out_rule,
             vacation_days: av.vacation_days != null ? av.vacation_days : (resolvedGrp.vacation_days != null ? resolvedGrp.vacation_days : rule.vacation_days),
             sick_days: av.sick_days != null ? av.sick_days : (resolvedGrp.sick_days != null ? resolvedGrp.sick_days : rule.sick_days),
@@ -188452,6 +188520,10 @@
           });
         } else {
           sourceScope = 'company_default';
+          const defGrpGraceIn = parseRequiredGraceMin(resolvedGrp.grace_min, 10, 180);
+          const defGrpGraceOut = parseRequiredGraceMin(resolvedGrp.early_leave_grace_min, defGrpGraceIn, 180);
+          const effDefGraceIn = hasStaffCustomGrace ? parseRequiredGraceMin(rule.grace_min, defGrpGraceIn, 180) : defGrpGraceIn;
+          const effDefGraceOut = hasStaffCustomGrace ? parseRequiredGraceMin(rule.early_leave_grace_min, effDefGraceIn, 180) : defGrpGraceOut;
           effectiveRule = Object.assign({}, rule, {
             policy_group_id: grpId,
             late_penalty_mode: resolvedGrp.late_penalty_mode || rule.late_penalty_mode,
@@ -188462,8 +188534,8 @@
             ot_multiplier: resolvedGrp.ot_multiplier != null ? resolvedGrp.ot_multiplier : rule.ot_multiplier,
             ot_mode: resolvedGrp.ot_mode || rule.ot_mode,
             ot_max_hours: resolvedGrp.ot_max_hours != null ? resolvedGrp.ot_max_hours : rule.ot_max_hours,
-            grace_min: rule.grace_min,
-            early_leave_grace_min: rule.early_leave_grace_min,
+            grace_min: effDefGraceIn,
+            early_leave_grace_min: effDefGraceOut,
             no_clock_out_rule: resolvedGrp.no_clock_out_rule || rule.no_clock_out_rule,
             vacation_days: resolvedGrp.vacation_days != null ? resolvedGrp.vacation_days : rule.vacation_days,
             sick_days: resolvedGrp.sick_days != null ? resolvedGrp.sick_days : rule.sick_days,
@@ -188477,18 +188549,6 @@
             ot_snap_at_min: otSnapAtMin
           });
         }
-      }
-    }
-
-    if (!hasStaffCustomGrace && effectiveRule && rule && rule.shift_id && rule.shift_id !== 'custom') {
-      const shAtDate = resolveShiftAtDate(rule.shift_id, effCo, dStr);
-      if (shAtDate) {
-        const shDateIn = shAtDate.grace_min != null ? Number(shAtDate.grace_min) : effectiveRule.grace_min;
-        const shDateOut = shAtDate.early_leave_grace_min != null
-          ? Number(shAtDate.early_leave_grace_min)
-          : (shAtDate.grace_min != null ? shDateIn : effectiveRule.early_leave_grace_min);
-        effectiveRule.grace_min = shDateIn;
-        effectiveRule.early_leave_grace_min = shDateOut;
       }
     }
 
@@ -188873,7 +188933,7 @@
     const today = todayISO();
 
     if (mode === 'policy_group' && !canEditPolicyGroupsCatalog()) {
-      return { ok: false, error: 'Full-group scheduling rights are required to edit Attendance & OT Policies' };
+      return { ok: false, error: 'Full-group scheduling rights are required to edit Policy & Perks Groups' };
     }
     if (mode === 'company_default' && !canEditShiftsAndRules(null, spec.company || '')) {
       return { ok: false, error: 'You do not have rights to update policy defaults for this company' };
@@ -188967,6 +189027,16 @@
       const grpIdN = normalizePolicyGroupIdAlias(pgPayloadRaw.forked_from_group_id || pgPayloadRaw.id);
       const coScope = pgPayloadRaw.company && !/^all/i.test(String(pgPayloadRaw.company)) ? norm(pgPayloadRaw.company) : '';
       const isNarrowing = !pgPayloadRaw.forked_from_group_id && Boolean(coScope && coScope !== norm('All Companies') && coScope !== norm('All BUs'));
+      const curSimGrp = resolvePolicyGroupAtDate(grpIdN, coScope || '', startD);
+      const curSimGraceIn = parseRequiredGraceMin(curSimGrp && curSimGrp.grace_min, 10, 180);
+      const curSimGraceOut = parseRequiredGraceMin(curSimGrp && curSimGrp.early_leave_grace_min, curSimGraceIn, 180);
+      const rawSimGraceIn = pgPayloadRaw.grace_min != null ? pgPayloadRaw.grace_min : pgPayloadRaw.late_grace_min;
+      const nextSimGraceIn = rawSimGraceIn != null ? parseRequiredGraceMin(rawSimGraceIn, curSimGraceIn, 180) : curSimGraceIn;
+      const nextSimGraceOut = pgPayloadRaw.early_leave_grace_min != null
+        ? parseRequiredGraceMin(pgPayloadRaw.early_leave_grace_min, nextSimGraceIn, 180)
+        : (rawSimGraceIn != null ? nextSimGraceIn : curSimGraceOut);
+      const simGraceChanged = nextSimGraceIn !== curSimGraceIn || nextSimGraceOut !== curSimGraceOut;
+      const isSimInsulated = ov => Boolean(ov.timelineCoversSpan || (ov.hasCustomPolicy && ov.hasCustomMath && (!simGraceChanged || ov.hasCustomGrace)));
       const bfSimSet = (!isNarrowing && Array.isArray(pgPayloadRaw.backfillScopeCompanies) && pgPayloadRaw.backfillScopeCompanies.length)
         ? new Set(pgPayloadRaw.backfillScopeCompanies.map(c => norm(canonCompany(c))).filter(Boolean))
         : null;
@@ -188979,7 +189049,7 @@
         const raw = getStaffRuleEntry(s.name, s.company).raw || null;
         const rule = getStaffWorkRule(s.name, s.company);
         const ov = _getStaffGroupOverrideFlags(raw, grpIdN, startD, simSpanEnd, s.company);
-        if (normalizePolicyGroupIdAlias(rule.policy_group_id) === grpIdN && ov.isFullOverride) {
+        if (normalizePolicyGroupIdAlias(rule.policy_group_id) === grpIdN && isSimInsulated(ov)) {
           overriddenStaff.push({ staff: s.name, company: s.company, reason: 'custom_rule' });
         }
       });
@@ -188992,7 +189062,7 @@
           seenSimPairs.add(pk);
           const ov = _getStaffGroupOverrideFlags(r, grpIdN, startD, simSpanEnd, r.company);
           const rGid = normalizePolicyGroupIdAlias(r.policy_group_id || getStaffWorkRule(r.staff, r.company).policy_group_id);
-          if (rGid === grpIdN && ov.isFullOverride) {
+          if (rGid === grpIdN && isSimInsulated(ov)) {
             overriddenStaff.push({ staff: r.staff, company: r.company, reason: 'custom_rule' });
           }
         });
@@ -189118,7 +189188,7 @@
         const pgPayload = Object.assign({}, pgPayloadRaw, { skipAttBackfill: true, deferSync: true });
         const simRes = savePolicyGroup(pgPayload);
         if (!simRes || !simRes.ok) {
-          return { ok: false, error: (simRes && simRes.error) || 'Could not simulate Attendance & OT Policy changes' };
+          return { ok: false, error: (simRes && simRes.error) || 'Could not simulate Policy & Perks Group changes' };
         }
         const targetDefCo = String(spec.targetDefCo || '').trim();
         const singleBfCo = (!pgPayload.company || /^all/i.test(String(pgPayload.company)))
@@ -191726,7 +191796,8 @@
       || parseOptionalGraceMin(satSpec.grace_min) != null
       || parseOptionalGraceMin(satSpec.early_leave_grace_min) != null
     ));
-    const graceM = parseRequiredGraceMin(base.grace_min, 10, 180);
+    const rawBaseGraceIn = base.grace_min != null ? base.grace_min : base.late_grace_min;
+    const graceM = parseRequiredGraceMin(rawBaseGraceIn, 10, 180);
     const earlyGraceM = parseRequiredGraceMin(base.early_leave_grace_min, graceM, 180);
     const excSummary = formatShiftExceptionsSummary(pruneDayTimingsToWorkdays(dayTimings, daysArr), dateTimings, effStart, effEnd);
     return {
@@ -193364,12 +193435,8 @@
     const coDefOtCountFrom = (coAtToday.window && coAtToday.window.ot_count_from)
       || resolvedPkgToday.ot_count_from
       || 'shift_end';
-    const defGrace = resolvedShiftRow && resolvedShiftRow.grace_min != null
-      ? Number(resolvedShiftRow.grace_min)
-      : 10;
-    const defEarlyGrace = resolvedShiftRow && resolvedShiftRow.early_leave_grace_min != null
-      ? Number(resolvedShiftRow.early_leave_grace_min)
-      : defGrace;
+    const defGrace = parseRequiredGraceMin(resolvedPkgToday && resolvedPkgToday.grace_min, 10, 180);
+    const defEarlyGrace = parseRequiredGraceMin(resolvedPkgToday && resolvedPkgToday.early_leave_grace_min, defGrace, 180);
     const hasCustomGrace = hasRawStaffCustomGrace(raw);
     const defVacDays = (prof.hasContract && prof.vacationDays != null && Number(prof.vacationDays) > 0)
       ? Number(prof.vacationDays)
@@ -193606,12 +193673,15 @@
     delete effectivePatch.timeline_note;
     delete effectivePatch.timeline_id;
 
+    const isAssigningPolicyGroup = Boolean(patch.apply_policy_group_id);
     if (patch.apply_policy_group_id) {
       const targetCo = ruleCo || cur.company;
       const grp = resolvePolicyGroupAtDate(patch.apply_policy_group_id, targetCo, effFrom || today)
         || getPolicyGroups(targetCo).find(g => g.id === patch.apply_policy_group_id);
       if (grp) {
-        effectivePatch = Object.assign({
+        const grpGraceIn = parseRequiredGraceMin(grp.grace_min, 10, 180);
+        const grpGraceOut = parseRequiredGraceMin(grp.early_leave_grace_min, grpGraceIn, 180);
+        const groupFields = {
           policy_group_id: grp.id,
           late_penalty_mode: grp.late_penalty_mode,
           late_brackets: normalizeLateBrackets(grp.late_brackets),
@@ -193633,7 +193703,12 @@
           ot_block_min: normalizeOtBlockMin(grp.ot_block_min),
           ot_snap_at_min: clampOtSnapAtMin(grp.ot_snap_at_min, grp.ot_block_min),
           perks: Array.isArray(grp.perks) ? grp.perks.slice() : []
-        }, effectivePatch);
+        };
+        if (!cur.custom_grace_override && patch.custom_grace_override !== true) {
+          groupFields.grace_min = grpGraceIn;
+          groupFields.early_leave_grace_min = grpGraceOut;
+        }
+        effectivePatch = Object.assign(groupFields, effectivePatch);
         delete effectivePatch.apply_policy_group_id;
       }
     }
@@ -193870,21 +193945,19 @@
     if (!isFutureEffective && effectivePatch.custom_grace_override === false) {
       next.custom_grace_override = false;
       delete next._from_policy_group;
-    } else if (!isFutureEffective && (applyFields.grace_min != null || applyFields.early_leave_grace_min != null || effectivePatch.custom_grace_override === true) && !opts.fromCompanyDefault && !opts.fromPolicyGroup) {
+    } else if (!isFutureEffective && (effectivePatch.custom_grace_override === true || ((patch.grace_min != null || patch.early_leave_grace_min != null) && !opts.fromCompanyDefault && !opts.fromPolicyGroup))) {
       next.custom_grace_override = true;
       delete next._from_policy_group;
     } else {
       next.custom_grace_override = Boolean(cur.custom_grace_override);
     }
-    if (!next.custom_grace_override && next.shift_id !== 'custom') {
-      const targetSidForGrace = next.shift_id
-        ? normalizeShiftCodeAlias(next.shift_id)
-        : companyDefaultShiftIdFor(staffName, ruleCo || cur.company);
-      const shiftForGrace = (targetSidForGrace !== 'custom' ? resolveShiftAtDate(targetSidForGrace, ruleCo || cur.company, today) : null) || getBuDefaultShift(ruleCo || cur.company);
-      const shInGrace = shiftForGrace && shiftForGrace.grace_min != null ? Number(shiftForGrace.grace_min) : 10;
-      const shOutGrace = shiftForGrace && shiftForGrace.early_leave_grace_min != null ? Number(shiftForGrace.early_leave_grace_min) : shInGrace;
-      next.grace_min = shInGrace;
-      next.early_leave_grace_min = shOutGrace;
+    if (!next.custom_grace_override) {
+      const targetPkgIdForGrace = normalizePolicyGroupIdAlias(next.policy_group_id || getCompanyDefaultPolicyGroupId(ruleCo || cur.company));
+      const pkgForGrace = resolvePolicyGroupAtDate(targetPkgIdForGrace, ruleCo || cur.company, today);
+      const pgInGrace = parseRequiredGraceMin(pkgForGrace && pkgForGrace.grace_min, 10, 180);
+      const pgOutGrace = parseRequiredGraceMin(pkgForGrace && pkgForGrace.early_leave_grace_min, pgInGrace, 180);
+      next.grace_min = pgInGrace;
+      next.early_leave_grace_min = pgOutGrace;
     }
     next.late_when = ['both', 'arrival_only', 'early_out_only', 'short_hours'].includes(next.late_when) ? next.late_when : 'both';
     next.late_count_from = ['shift_start', 'after_grace'].includes(next.late_count_from) ? next.late_count_from : 'shift_start';
@@ -194106,11 +194179,13 @@
       } else {
         const datedOvShift = resolveShiftAtDate(activeOv.shift_id, effCo, dStr);
         const foundOv = (datedOvShift ? normalizeShiftTypeObj(datedOvShift) : null) || types.find(t => t.id === activeOv.shift_id) || types[0];
-        chosenShift = Object.assign({}, foundOv, { days: [0, 1, 2, 3, 4, 5, 6] });
-        if (hasDatedGrace && datedRule.grace_min != null) {
-          chosenShift.grace_min = parseRequiredGraceMin(datedRule.grace_min, chosenShift.grace_min, 180);
-          chosenShift.early_leave_grace_min = parseRequiredGraceMin(datedRule.early_leave_grace_min, chosenShift.early_leave_grace_min != null ? chosenShift.early_leave_grace_min : chosenShift.grace_min, 180);
-        }
+        const ovGraceIn = parseRequiredGraceMin(datedRule.grace_min, 10, 180);
+        const ovGraceOut = parseRequiredGraceMin(datedRule.early_leave_grace_min, ovGraceIn, 180);
+        chosenShift = Object.assign({}, foundOv, {
+          days: [0, 1, 2, 3, 4, 5, 6],
+          grace_min: ovGraceIn,
+          early_leave_grace_min: ovGraceOut
+        });
       }
     } else if (rule.shift_id === 'custom') {
       const cGrace = parseRequiredGraceMin(datedRule.grace_min, 10, 180);
@@ -194133,18 +194208,15 @@
     } else {
       const datedShift = resolveShiftAtDate(rule.shift_id, effCo, dStr);
       const found = (datedShift ? normalizeShiftTypeObj(datedShift) : null) || types.find(t => t.id === rule.shift_id) || types[0];
-      chosenShift = Object.assign({}, found);
+      const polGraceIn = parseRequiredGraceMin(datedRule.grace_min, 10, 180);
+      const polGraceOut = parseRequiredGraceMin(datedRule.early_leave_grace_min, polGraceIn, 180);
+      chosenShift = Object.assign({}, found, {
+        grace_min: polGraceIn,
+        early_leave_grace_min: polGraceOut
+      });
       const ownRule = hasExplicitStaffWorkRule(staffName, effCo);
       if (ownRule && Array.isArray(rule.custom_days) && rule.use_custom_days) {
         chosenShift.days = rule.custom_days;
-      }
-      if (hasDatedGrace && datedRule.grace_min != null) {
-        chosenShift.grace_min = parseRequiredGraceMin(datedRule.grace_min, chosenShift.grace_min, 180);
-      }
-      if (hasDatedGrace && datedRule.early_leave_grace_min != null) {
-        chosenShift.early_leave_grace_min = parseRequiredGraceMin(datedRule.early_leave_grace_min, chosenShift.grace_min, 180);
-      } else if (chosenShift.early_leave_grace_min == null) {
-        chosenShift.early_leave_grace_min = chosenShift.grace_min;
       }
       if (ownRule && rule.use_custom_day_timings) {
         chosenShift.day_timings = normalizeDayTimingsMap(rule.day_timings, rule.sat_diff_enabled, rule.sat_start_time, rule.sat_end_time);
@@ -194680,6 +194752,9 @@
     const dStr = String(shiftDate || todayISO()).slice(0, 10);
     const resolvedPol = resolveStaffPolicyForDate(staffName, company, dStr);
     let rule = resolvedPol.rule || getStaffWorkRule(staffName, company);
+    const preOvRule = rule;
+    let ovApplied = false;
+    let isGroupPreviewOv = false;
     if (opts && opts.overridePolicy && typeof opts.overridePolicy === 'object') {
       const ov = opts.overridePolicy;
       const inOvFrom = !ov.fromDate || dStr >= String(ov.fromDate).slice(0, 10);
@@ -194687,7 +194762,33 @@
       const matchCo = !ov.company || norm(ov.company) === norm(company || resolvedPol.company || '');
       const matchStaff = !Array.isArray(ov.staffNames) || !ov.staffNames.length || ov.staffNames.some(sn => norm(sn) === norm(staffName));
       if (inOvFrom && inOvTo && matchCo && matchStaff) {
-        rule = Object.assign({}, rule, ov);
+        isGroupPreviewOv = ov._overrideScope === 'policy_group';
+        if (isGroupPreviewOv) {
+          const rawForOv = getStaffRuleEntry(staffName, company || resolvedPol.company || '').raw || null;
+          const staffOv = _getStaffGroupOverrideFlags(rawForOv, ov.policy_group_id || rule.policy_group_id, dStr, dStr, company || resolvedPol.company || '');
+          if (!staffOv.timelineCoversSpan) {
+            ovApplied = true;
+            const filteredOv = Object.assign({}, rule);
+            if (!hasRawStaffCustomGrace(rawForOv) && !rule.custom_grace_override) {
+              if (ov.grace_min != null) filteredOv.grace_min = ov.grace_min;
+              if (ov.early_leave_grace_min != null) filteredOv.early_leave_grace_min = ov.early_leave_grace_min;
+            }
+            if (!staffOv.hasCustomPolicy) {
+              ['late_penalty_mode', 'late_brackets', 'late_below_bracket_mode', 'late_half_day_after_min', 'late_multiplier', 'ot_multiplier', 'ot_mode', 'ot_max_hours', 'no_clock_out_rule'].forEach(k => {
+                if (ov[k] !== undefined) filteredOv[k] = ov[k];
+              });
+            }
+            if (!staffOv.hasCustomMath) {
+              ['math_mode', 'ot_threshold_min', 'ot_early_threshold_min', 'ot_count_from', 'ot_snap_mode', 'ot_block_min', 'ot_snap_at_min'].forEach(k => {
+                if (ov[k] !== undefined) filteredOv[k] = ov[k];
+              });
+            }
+            rule = filteredOv;
+          }
+        } else {
+          ovApplied = true;
+          rule = Object.assign({}, rule, ov);
+        }
       }
     }
     const shift = resolveStaffShiftForDate(staffName, company, dStr);
@@ -194710,32 +194811,33 @@
     const schedDurMin = shift.isWorkday ? Math.max(0, schedEndMin - schedStartMin) : 0;
     const scheduledHours = roundH(schedDurMin / 60);
 
-    const ovPolicyObj = (opts && opts.overridePolicy && typeof opts.overridePolicy === 'object') ? opts.overridePolicy : null;
     const hasTimelineGrace = Boolean(
       (resolvedPol && resolvedPol.sourceScope === 'staff_timeline')
         ? resolvedPol.hasStaffCustomGrace
-        : ((resolvedPol && resolvedPol.hasStaffCustomGrace) || (rule && rule.custom_grace_override))
+        : ((resolvedPol && resolvedPol.hasStaffCustomGrace) || (preOvRule && preOvRule.custom_grace_override))
     );
+    const staffPreviewOv = (ovApplied && !isGroupPreviewOv) ? opts.overridePolicy : null;
+    const groupPreviewOv = (ovApplied && isGroupPreviewOv && !hasTimelineGrace) ? opts.overridePolicy : null;
     const graceMin = Math.max(0, Number(
-      (ovPolicyObj && ovPolicyObj.grace_min != null)
-        ? ovPolicyObj.grace_min
-        : ((shift && shift.hasOwnDateGrace && shift.grace_min != null)
-          ? shift.grace_min
-          : ((shift && shift.hasDayGraceIn && shift.grace_min != null)
-            ? shift.grace_min
-            : ((hasTimelineGrace && rule.grace_min != null)
-              ? rule.grace_min
+      (shift && shift.hasOwnDateGrace && shift.grace_min != null)
+        ? shift.grace_min
+        : ((staffPreviewOv && staffPreviewOv.grace_min != null)
+          ? staffPreviewOv.grace_min
+          : ((hasTimelineGrace && preOvRule.grace_min != null)
+            ? preOvRule.grace_min
+            : ((groupPreviewOv && groupPreviewOv.grace_min != null)
+              ? groupPreviewOv.grace_min
               : (shift.grace_min != null ? shift.grace_min : (rule.grace_min != null ? rule.grace_min : 10)))))
     ));
     const earlyGraceMin = Math.max(0, Number(
-      (ovPolicyObj && ovPolicyObj.early_leave_grace_min != null)
-        ? ovPolicyObj.early_leave_grace_min
-        : ((shift && shift.hasOwnDateEarlyGrace && shift.early_leave_grace_min != null)
-          ? shift.early_leave_grace_min
-          : ((shift && shift.hasDayGraceOut && shift.early_leave_grace_min != null)
-            ? shift.early_leave_grace_min
-            : ((hasTimelineGrace && rule.early_leave_grace_min != null)
-              ? rule.early_leave_grace_min
+      (shift && shift.hasOwnDateEarlyGrace && shift.early_leave_grace_min != null)
+        ? shift.early_leave_grace_min
+        : ((staffPreviewOv && staffPreviewOv.early_leave_grace_min != null)
+          ? staffPreviewOv.early_leave_grace_min
+          : ((hasTimelineGrace && preOvRule.early_leave_grace_min != null)
+            ? preOvRule.early_leave_grace_min
+            : ((groupPreviewOv && groupPreviewOv.early_leave_grace_min != null)
+              ? groupPreviewOv.early_leave_grace_min
               : (shift.early_leave_grace_min != null
                 ? shift.early_leave_grace_min
                 : (rule.early_leave_grace_min != null ? rule.early_leave_grace_min : graceMin)))))
@@ -203134,6 +203236,7 @@
     let draftSickDays = Number(rule.sick_days != null ? rule.sick_days : 7);
     let draftWorkingDays = [26, 30].includes(Number(rule.working_days)) ? Number(rule.working_days) : 30;
     let draftPerks = Array.isArray(rule.perks) ? rule.perks.slice() : [];
+    let draftCustomPerkInp = '';
     // Public holidays are opt-in per person (default: does not receive them).
     const savedHolidaysOn = staffReceivesHolidays(entry.name, entry.company);
     let draftHolidaysOn = savedHolidaysOn;
@@ -203296,10 +203399,14 @@
       const canShowSsmDollars = canViewPayrollDollarAmounts();
       const ssmProf = canShowSsmDollars ? getStaffContractProfile(entry.name, entry.company, focusDate || today) : null;
       const ssmHrRate = ssmProf && Number(ssmProf.hourlyRate || 0) > 0 ? Number(ssmProf.hourlyRate) : 0;
-      const shiftGraceRefObj = draftShiftId !== 'custom' ? (liveShiftTypes.find(t => t.id === draftShiftId) || curShiftObj) : null;
-      const shiftBaseInGrace = (shiftGraceRefObj && shiftGraceRefObj.grace_min != null) ? Number(shiftGraceRefObj.grace_min) : 10;
-      const shiftBaseOutGrace = (shiftGraceRefObj && shiftGraceRefObj.early_leave_grace_min != null) ? Number(shiftGraceRefObj.early_leave_grace_min) : shiftBaseInGrace;
-      const graceDiffersFromShift = draftShiftId !== 'custom' && (draftCustomGraceOverride || Number(draftGrace) !== shiftBaseInGrace || Number(draftEarlyGrace) !== shiftBaseOutGrace);
+      const resolvedCurPolForGrace = resolvePolicyGroupAtDate(
+        draftPolicyGroupId || getCompanyDefaultPolicyGroupId(entry.company),
+        entry.company,
+        today
+      );
+      const polBaseInGrace = parseRequiredGraceMin(resolvedCurPolForGrace && resolvedCurPolForGrace.grace_min, 10, 180);
+      const polBaseOutGrace = parseRequiredGraceMin(resolvedCurPolForGrace && resolvedCurPolForGrace.early_leave_grace_min, polBaseInGrace, 180);
+      const graceDiffersFromPolicy = Boolean(draftCustomGraceOverride || Number(draftGrace) !== polBaseInGrace || Number(draftEarlyGrace) !== polBaseOutGrace);
       const ssmNoOutShortMap = { half_day: '0.5d', full_absence: '1.0d', deduct_2h: '-2h', auto_shift_end: 'Full' };
       const ssmPreviewFrom = /^\d{4}-\d{2}-\d{2}$/.test(draftPolEffFrom) ? draftPolEffFrom : today;
       const ssmPreviewTo = /^\d{4}-\d{2}-\d{2}$/.test(draftPolEffTo) ? draftPolEffTo : today;
@@ -203369,7 +203476,7 @@
                   ${coBadge(entry.company)}
                   ${freshEntry.isEndedContract ? `<span class="badge badge-warn">Ended</span>` : `<span class="badge badge-ok">Active</span>`}
                 </div>
-                <div class="modal-sub">Interactive shift &amp; grace, attendance &amp; OT policy, leave baseline, and biometric PIN studio</div>
+                <div class="modal-sub">Interactive work shift, Policy &amp; Perks Group, punctuality grace, and biometric PIN studio</div>
               </div>
             </div>
             <div class="ssm-head-actions">
@@ -203388,14 +203495,14 @@
             <div class="ssm-live-summary-strip" id="ssmLiveSummaryStrip">
               <div class="ssm-live-pills">
                 <div class="ssm-live-kpi">
-                  <span class="ssm-lk-lbl">Shift &amp; Grace</span>
+                  <span class="ssm-lk-lbl">Work Shift</span>
                   <strong class="mono">${esc(curShiftObj.name)} · ${esc(curShiftObj.split_enabled && curShiftObj.split_window_label ? curShiftObj.split_window_label : `${curShiftObj.start_time}-${curShiftObj.end_time}`)}</strong>
-                  <span class="ssm-lk-sub mono">IN &gt; ${esc(cutoffClockLbl)} (${draftGrace}m) · OUT &lt; ${esc(outCutoffClockLbl)} (${draftEarlyGrace}m)</span>
+                  <span class="ssm-lk-sub mono">${esc(formatWorkdaysCompact(draftDays))}${dayTimingsSummaryTxt !== 'Same Every Workday' ? ` · ${esc(dayTimingsSummaryTxt)}` : ''}</span>
                 </div>
                 <div class="ssm-live-kpi">
-                  <span class="ssm-lk-lbl">Attendance &amp; OT Policy</span>
+                  <span class="ssm-lk-lbl">Policy &amp; Perks Group</span>
                   <strong>${esc(curPolicyGrp ? curPolicyGrp.name : 'Custom Policy')}</strong>
-                  <span class="ssm-lk-sub mono">${fmtNum(draftVacationDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkingDays}d Basis</span>
+                  <span class="ssm-lk-sub mono">IN &gt; ${esc(cutoffClockLbl)} (${draftGrace}m) · OUT &lt; ${esc(outCutoffClockLbl)} (${draftEarlyGrace}m) · ${fmtNum(draftPerks.length)} perks</span>
                 </div>
                 <div class="ssm-live-kpi">
                   <span class="ssm-lk-lbl">Late &amp; 1-Punch Rule</span>
@@ -203421,8 +203528,8 @@
                 </div>
                 <div class="ssm-studio-nav" role="tablist" aria-label="Studio Sections">
                   <button type="button" class="ssm-studio-tab ${draftStudioSection === 'all' ? 'active' : ''}" data-ssm-studio-tab="all">All Sections</button>
-                  <button type="button" class="ssm-studio-tab ${draftStudioSection === 'shift' ? 'active' : ''}" data-ssm-studio-tab="shift">1. Shift &amp; Grace</button>
-                  <button type="button" class="ssm-studio-tab ${draftStudioSection === 'policy' ? 'active' : ''}" data-ssm-studio-tab="policy">2. Attendance &amp; OT Policy</button>
+                  <button type="button" class="ssm-studio-tab ${draftStudioSection === 'shift' ? 'active' : ''}" data-ssm-studio-tab="shift">1. Work Shift</button>
+                  <button type="button" class="ssm-studio-tab ${draftStudioSection === 'policy' ? 'active' : ''}" data-ssm-studio-tab="policy">2. Policy &amp; Perks</button>
                   <button type="button" class="ssm-studio-tab ${draftStudioSection === 'ot' ? 'active' : ''}" data-ssm-studio-tab="ot">3. OT Passes &amp; Rotations</button>
                 </div>
               </div>
@@ -203432,8 +203539,8 @@
             <div class="ssm-section" id="ssmShiftSection" ${showSec('shift') ? '' : 'hidden'}>
               <div class="ssm-sec-head" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
                 <div>
-                  <strong>1. Shift &amp; Punctuality Grace</strong>
-                  <span class="muted" style="margin-left:8px">Choose regular shift, workdays, weekday/date exceptions, and arrival/leaving grace</span>
+                  <strong>1. Work Shift</strong>
+                  <span class="muted" style="margin-left:8px">Choose regular shift, workdays, and weekday or date clock exceptions</span>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
                   <button type="button" class="btn kiosk-mini-btn ${draftShowShiftTable ? 'btn-primary' : ''}" id="ssmToggleShiftTableBtn">
@@ -203551,14 +203658,6 @@
                     `).join('')}
                   </div>
                 </div>
-                <div class="ssm-grace-wrap">
-                  <label for="ssmGraceMin">Arrival Grace (min)</label>
-                  <input type="number" id="ssmGraceMin" class="mono" min="0" max="180" step="5" value="${draftGrace}" style="width:68px">
-                  <label for="ssmTopEarlyGraceMin">Leaving Grace (min)</label>
-                  <input type="number" id="ssmTopEarlyGraceMin" class="mono" min="0" max="180" step="5" value="${draftEarlyGrace}" style="width:68px">
-                  <span class="badge mono" id="ssmShiftGraceCutoffs">IN &gt; ${esc(cutoffClockLbl)} · OUT &lt; ${esc(outCutoffClockLbl)}</span>
-                  ${graceDiffersFromShift ? `<button type="button" class="btn kiosk-mini-btn" id="ssmResetShiftGraceBtn" data-ui-tip="Restore IN/OUT grace back to ${esc(curShiftObj.name)}">Follow Shift (${shiftBaseInGrace}m / ${shiftBaseOutGrace}m)</button>` : ''}
-                </div>
               </div>
 
               <!-- TIMING EXCEPTIONS (RECURRING WEEKDAYS & SPECIFIC CALENDAR DATES) -->
@@ -203575,7 +203674,7 @@
                     <div class="stm-exc-subcard">
                       <div class="stm-exc-subhead">
                         <strong>Workdays With Different Hours</strong>
-                        <span class="muted">Blank keeps the regular hours or grace; days off are not listed</span>
+                        <span class="muted">Blank keeps the regular shift hours; days off are not listed</span>
                       </div>
                       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px">
                         <select id="ssmExcQuickDay" class="kiosk-select" data-plain-options="1" style="height:28px;font-size:11.5px;min-width:130px">
@@ -203590,8 +203689,6 @@
                           const rawPair = draftRawDayInputs && draftRawDayInputs[String(dIdx)] ? draftRawDayInputs[String(dIdx)] : null;
                           const inVal = rawPair ? rawPair.inVal : (dtObj ? dtObj.start_time : '');
                           const outVal = rawPair ? rawPair.outVal : (dtObj ? dtObj.end_time : '');
-                          const grInVal = rawPair ? (rawPair.graceInVal != null ? rawPair.graceInVal : '') : (dtObj && dtObj.grace_min != null ? String(dtObj.grace_min) : '');
-                          const grOutVal = rawPair ? (rawPair.graceOutVal != null ? rawPair.graceOutVal : '') : (dtObj && dtObj.early_leave_grace_min != null ? String(dtObj.early_leave_grace_min) : '');
                           return `
                             <div class="ssm-field" style="background:var(--bg);padding:6px;border-radius:6px;border:1px solid var(--line)">
                               <label style="font-size:11px;font-weight:700">${ATT_WEEKDAYS[dIdx]} Override</label>
@@ -203599,11 +203696,6 @@
                                 <input type="text" data-time24="1" data-optional-time="1" data-ssm-day-in="${dIdx}" class="pa-time24-input mono" placeholder="${esc(curShiftObj.start_time)}" value="${esc(inVal)}" style="width:62px;font-size:11.5px;padding:3px 5px">
                                 <span class="muted">-</span>
                                 <input type="text" data-time24="1" data-optional-time="1" data-ssm-day-out="${dIdx}" class="pa-time24-input mono" placeholder="${esc(curShiftObj.end_time)}" value="${esc(outVal)}" style="width:62px;font-size:11.5px;padding:3px 5px">
-                              </div>
-                              <div class="ssm-day-exc-grace-row" style="display:flex;gap:4px;align-items:center;margin-top:4px">
-                                <input type="number" min="0" max="180" step="5" data-ssm-day-grace="${dIdx}" class="mono" placeholder="IN ${draftGrace}m" aria-label="${ATT_WEEKDAYS[dIdx]} Arrival Grace (min)" value="${esc(grInVal)}" style="width:62px;font-size:11px;padding:2px 4px">
-                                <span class="muted" style="font-size:10px">/</span>
-                                <input type="number" min="0" max="180" step="5" data-ssm-day-early-grace="${dIdx}" class="mono" placeholder="OUT ${draftEarlyGrace}m" aria-label="${ATT_WEEKDAYS[dIdx]} Leaving Grace (min)" value="${esc(grOutVal)}" style="width:62px;font-size:11px;padding:2px 4px">
                               </div>
                             </div>
                           `;
@@ -203659,7 +203751,7 @@
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
                   <div>
                     <strong style="font-size:12.5px">${ic('clock')} Company Shift &amp; Policy Defaults</strong>
-                    <div class="muted" style="font-size:11.5px">Customize each company's default shift and default attendance &amp; OT policy, or change shift timings with an Effective Date to backfill associated staff</div>
+                    <div class="muted" style="font-size:11.5px">Customize each company's default shift and default Policy &amp; Perks Group, or change shift timings with an Effective Date to backfill associated staff</div>
                   </div>
                 </div>
                 <div class="att-co-defaults-bar is-ssm-bar" id="ssmBuDefaultBar">
@@ -203775,17 +203867,17 @@
               </div>
             </div>
 
-            <!-- SECTION 2: ATTENDANCE & OT POLICY, LATENESS & CONTRACT LEAVE -->
+            <!-- SECTION 2: POLICY & PERKS GROUP, GRACE, LATENESS & CONTRACT LEAVE -->
             <div class="ssm-section" id="ssmPolicySection" ${showSec('policy') ? '' : 'hidden'}>
               <div class="ssm-sec-head" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
                 <div>
-                  <strong>2. Attendance &amp; OT Policy</strong>
-                  <span class="muted" style="margin-left:8px">Select a policy template or customize overtime, lateness deduction, and leave rules for this employee</span>
+                  <strong>2. Policy &amp; Perks Group</strong>
+                  <span class="muted" style="margin-left:8px">Select a policy &amp; perks group or customize grace, overtime, lateness, leave, and perks for this employee</span>
                 </div>
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-                  <button type="button" class="btn kiosk-mini-btn" id="ssmCustomizePolicyGroupBtn"${(!draftPolicyGroupId || STATE.kioskLocked) ? ' disabled' : ''}>${canEditPolCat ? 'Edit Selected Policy' : 'View Selected Policy'}</button>
-                  <button type="button" class="btn kiosk-mini-btn" id="ssmSaveAsPolicyGroupBtn"${canEditPolCat ? '' : ' disabled'}>+ Save Current as Policy</button>
-                  <button type="button" class="btn kiosk-mini-btn btn-primary" id="ssmNewPolicyGroupBtn"${canEditPolCat ? '' : ' disabled'}>+ New Policy</button>
+                  <button type="button" class="btn kiosk-mini-btn" id="ssmCustomizePolicyGroupBtn"${(!draftPolicyGroupId || STATE.kioskLocked) ? ' disabled' : ''}>${canEditPolCat ? 'Edit Selected Group' : 'View Selected Group'}</button>
+                  <button type="button" class="btn kiosk-mini-btn" id="ssmSaveAsPolicyGroupBtn"${canEditPolCat ? '' : ' disabled'}>+ Save Current as Group</button>
+                  <button type="button" class="btn kiosk-mini-btn btn-primary" id="ssmNewPolicyGroupBtn"${canEditPolCat ? '' : ' disabled'}>+ New Policy Group</button>
                 </div>
               </div>
 
@@ -203793,16 +203885,57 @@
                 ${livePolicyGroups.map(pg => {
                   const isSel = draftPolicyGroupId === pg.id;
                   const pgNoOutShort = ssmNoOutShortMap[pg.no_clock_out_rule || 'half_day'] || '0.5d';
+                  const pgPerks = Array.isArray(pg.perks) ? pg.perks : [];
                   return `
                     <button type="button" class="ssm-policy-group-card ssm-pg-select-btn ${isSel ? 'active' : ''}" data-tone="${esc(pg.tone)}" data-ssm-policy-group="${esc(pg.id)}"${canEditStaffRule ? '' : ' disabled'}>
                       <div class="ssm-pg-top">
                         <strong>${esc(pg.name)}</strong>
                       </div>
                       <div class="ssm-pg-metrics mono">${esc(pg.summaryText)}</div>
-                      <div class="ssm-pg-perks"><span class="ssm-pg-tag">${pg.working_days}d Basis</span><span class="ssm-pg-tag">1-Punch ${esc(pgNoOutShort)}</span></div>
+                      <div class="ssm-pg-perks">
+                        <span class="ssm-pg-tag">${pg.working_days}d Basis</span>
+                        <span class="ssm-pg-tag">1-Punch ${esc(pgNoOutShort)}</span>
+                        ${pgPerks.slice(0, 2).map(pk => `<span class="ssm-pg-tag">${esc(pk)}</span>`).join('')}
+                        ${pgPerks.length > 2 ? `<span class="ssm-pg-tag">+${pgPerks.length - 2}</span>` : ''}
+                      </div>
                     </button>
                   `;
                 }).join('')}
+              </div>
+
+              <div class="pgm-section-card" id="ssmGracePolicyCard" style="margin-top:8px">
+                <div class="pgm-sec-head" style="padding-bottom:6px">
+                  <div class="pgm-sec-title-grp">
+                    <strong class="pgm-sec-title">Punctuality Grace (IN / OUT)</strong>
+                    <span class="badge ${draftCustomGraceOverride ? 'badge-brass' : ''}">${draftCustomGraceOverride ? 'Custom Override' : `Inherited: ${esc(curPolicyGrp ? curPolicyGrp.name : 'Group')}`}</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span class="badge mono" id="ssmPolicyGraceCutoffs">IN &gt; ${esc(cutoffClockLbl)} · OUT &lt; ${esc(outCutoffClockLbl)}</span>
+                    ${graceDiffersFromPolicy ? `<button type="button" class="btn kiosk-mini-btn" id="ssmResetPolicyGraceBtn" data-ui-tip="Restore IN/OUT grace back to ${esc(curPolicyGrp ? curPolicyGrp.name : 'Policy Group')}">Reset to Policy Group (${polBaseInGrace}m / ${polBaseOutGrace}m)</button>` : ''}
+                  </div>
+                </div>
+                <div class="pgm-grace-grid">
+                  <div class="pgm-grace-card">
+                    <label for="ssmGraceMin" style="font-size:11.5px;font-weight:700;margin:0">Arrival Grace (IN)</label>
+                    <div class="pgm-grace-input-row">
+                      <div class="ssm-seg-pills">
+                        ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${Number(draftGrace) === m ? 'active' : ''}" data-ssm-grace-chip="${m}">${m}m</button>`).join('')}
+                      </div>
+                      <input type="number" id="ssmGraceMin" class="mono" min="0" max="180" step="1" value="${draftGrace}">
+                      <span class="muted" style="font-size:11px">min after start</span>
+                    </div>
+                  </div>
+                  <div class="pgm-grace-card">
+                    <label for="ssmTopEarlyGraceMin" style="font-size:11.5px;font-weight:700;margin:0">Leaving Grace (OUT)</label>
+                    <div class="pgm-grace-input-row">
+                      <div class="ssm-seg-pills">
+                        ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${Number(draftEarlyGrace) === m ? 'active' : ''}" data-ssm-early-grace-chip="${m}">${m}m</button>`).join('')}
+                      </div>
+                      <input type="number" id="ssmTopEarlyGraceMin" class="mono" min="0" max="180" step="1" value="${draftEarlyGrace}">
+                      <span class="muted" style="font-size:11px">min before end</span>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               ${(() => {
@@ -204055,6 +204188,35 @@
                 </div>
               </div>
 
+              ${(() => {
+                const ssmPerkCatalog = AVAILABLE_STAFF_PERKS.slice();
+                draftPerks.forEach(pk => {
+                  if (!ssmPerkCatalog.some(x => norm(x.id) === norm(pk))) {
+                    ssmPerkCatalog.push({ id: pk, label: pk, icon: 'check_circle' });
+                  }
+                });
+                return `
+                  <div class="ssm-perks-box" style="margin-top:8px">
+                    <div class="ssm-perks-head">
+                      <div>
+                        <strong style="font-size:12px">Employee Perks &amp; Allowances</strong>
+                        <span class="badge mono" style="margin-inline-start:6px">${fmtNum(draftPerks.length)} active</span>
+                      </div>
+                      <div class="ssm-custom-perk-add">
+                        <input type="text" id="ssmCustomPerkInp" value="${esc(draftCustomPerkInp)}" placeholder="Add custom perk..." aria-label="Custom perk name">
+                        <button type="button" class="btn kiosk-mini-btn" id="ssmAddCustomPerkBtn">${ic('plus')} <span>Add</span></button>
+                      </div>
+                    </div>
+                    <div class="ssm-perks-studio-grid">
+                      ${ssmPerkCatalog.map(p => {
+                        const isOn = draftPerks.some(x => norm(x) === norm(p.id));
+                        return `<button type="button" class="ssm-perk-chip ${isOn ? 'active' : ''}" data-ssm-perk="${esc(p.id)}" aria-pressed="${isOn ? 'true' : 'false'}"><span class="ssm-perk-ico">${ic(p.icon || 'check_circle')}</span><span>${esc(p.label)}</span></button>`;
+                      }).join('')}
+                    </div>
+                  </div>
+                `;
+              })()}
+
               <div class="att-policy-timeline-box" style="margin-top:8px">
                 <div class="ssm-comp-head" style="margin-bottom:6px">
                   <label style="font-size:12px;font-weight:700">${draftPolEditWinId ? 'Edit Staff Policy Timeline Window' : 'Effective Date &amp; Staff Policy Timeline'}</label>
@@ -204274,6 +204436,7 @@
         if ($('ssmPolEffTo')) draftPolEffTo = String($('ssmPolEffTo').value || '').trim().slice(0, 10);
         if ($('ssmPolEffNote')) draftPolEffNote = String($('ssmPolEffNote').value || '');
         if ($('ssmPolBackfillChk')) draftPolBackfill = Boolean($('ssmPolBackfillChk').checked);
+        if ($('ssmCustomPerkInp')) draftCustomPerkInp = String($('ssmCustomPerkInp').value || '');
         if ($('ssmDiffExcChk') && $('ssmDiffExcChk').checked) {
           const dayInputs = modal.querySelectorAll('[data-ssm-day-in]');
           if (dayInputs.length) {
@@ -204281,29 +204444,17 @@
             const offDays = [0, 1, 2, 3, 4, 5, 6].filter(d => !draftDays.includes(d));
             const nextDtMap = pruneDayTimingsToWorkdays(draftDayTimings, offDays);
             const nextRawMap = {};
-            const liveShift = (draftShiftId === 'custom')
-              ? { start_time: draftCustomStart, end_time: draftCustomEnd }
-              : (liveShiftTypes.find(t => t.id === draftShiftId) || { start_time: '08:00', end_time: '16:00' });
             dayInputs.forEach(inp => {
               const dIdxStr = String(inp.getAttribute('data-ssm-day-in') || '');
               const outInp = modal.querySelector(`[data-ssm-day-out="${dIdxStr}"]`);
-              const grInInp = modal.querySelector(`[data-ssm-day-grace="${dIdxStr}"]`);
-              const grOutInp = modal.querySelector(`[data-ssm-day-early-grace="${dIdxStr}"]`);
               const rawIn = String(inp.value || '').trim();
               const rawOut = String((outInp && outInp.value) || '').trim();
-              const gIn = parseOptionalGraceMin(grInInp ? grInInp.value : '');
-              const gOut = parseOptionalGraceMin(grOutInp ? grOutInp.value : '');
-              const giStr = gIn != null ? String(gIn) : '';
-              const goStr = gOut != null ? String(gOut) : '';
-              nextRawMap[dIdxStr] = { inVal: rawIn, outVal: rawOut, graceInVal: giStr, graceOutVal: goStr };
+              nextRawMap[dIdxStr] = { inVal: rawIn, outVal: rawOut };
               if (rawIn && rawOut) {
                 const stC = normalize24hClockTime(rawIn, '08:00');
                 const etC = normalize24hClockTime(rawOut, '16:00');
-                nextRawMap[dIdxStr] = { inVal: stC, outVal: etC, graceInVal: giStr, graceOutVal: goStr };
-                nextDtMap[dIdxStr] = makeDayTimingEntry(stC, etC, gIn, gOut);
-              } else if (!rawIn && !rawOut && (gIn != null || gOut != null)) {
-                const entry = makeDayTimingEntry('', '', gIn, gOut);
-                if (entry) nextDtMap[dIdxStr] = entry;
+                nextRawMap[dIdxStr] = { inVal: stC, outVal: etC };
+                nextDtMap[dIdxStr] = makeDayTimingEntry(stC, etC);
               }
             });
             draftRawDayInputs = nextRawMap;
@@ -204370,6 +204521,10 @@
         draftWorkingDays = grp.working_days;
         draftNoClockOutRule = grp.no_clock_out_rule;
         draftPerks = Array.isArray(grp.perks) ? grp.perks.slice() : [];
+        if (!draftCustomGraceOverride) {
+          draftGrace = parseRequiredGraceMin(grp.grace_min, 10, 180);
+          draftEarlyGrace = parseRequiredGraceMin(grp.early_leave_grace_min, draftGrace, 180);
+        }
         draftCustomMathOverride = false;
         draftMathMode = 'per_minute';
         draftOtThreshMin = clampAttThresholdMin(grp.ot_threshold_min, 10);
@@ -204453,10 +204608,8 @@
           else if (w.grace_min != null) draftEarlyGrace = draftGrace;
         } else if (w.custom_grace_override === false) {
           draftCustomGraceOverride = false;
-          if (draftShiftId !== 'custom') {
-            draftGrace = shiftBaseInGrace;
-            draftEarlyGrace = shiftBaseOutGrace;
-          }
+          draftGrace = polBaseInGrace;
+          draftEarlyGrace = polBaseOutGrace;
         }
         renderModalInner();
       }));
@@ -204533,9 +204686,12 @@
           ot_multiplier: draftOtMultiplier,
           ot_mode: draftOtMode,
           ot_max_hours: draftOtMaxHours,
+          grace_min: draftGrace,
+          early_leave_grace_min: draftEarlyGrace,
           vacation_days: draftVacationDays,
           sick_days: draftSickDays,
           working_days: draftWorkingDays,
+          perks: draftPerks.slice(),
           no_clock_out_rule: draftNoClockOutRule
         }, savedGrp => {
           const scopedNow = getPolicyGroups(entry.company);
@@ -204558,7 +204714,7 @@
         syncLiveInputs();
         draftOtMultCustom = true;
         renderModalInner();
-        setTimeout(() => $('ssmOtMultInput')?.focus(), 10);
+        setTimeout(() => $('ssmOtMultInput')?.focus({ preventScroll: true }), 10);
       });
 
       ['ssmOtMultInput', 'ssmVacationDaysInput', 'ssmSickDaysInput', 'ssmLateMultInput', 'ssmLateHdMinInput', 'ssmOtMaxHours', 'ssmOtWinStart', 'ssmOtWinEnd'].forEach(id => {
@@ -204605,7 +204761,7 @@
           syncLiveInputs();
           if (!draftExcQuickDay) {
             toast('Select a weekday first before applying a preset', 'warn');
-            $('ssmExcQuickDay')?.focus();
+            $('ssmExcQuickDay')?.focus({ preventScroll: true });
             return;
           }
           const [ps, pe] = String(btn.getAttribute('data-ssm-day-preset') || '07:00|14:00').split('|');
@@ -204643,13 +204799,6 @@
           }
         });
       });
-      modal.querySelectorAll('[data-ssm-day-grace], [data-ssm-day-early-grace]').forEach(inp => {
-        inp.addEventListener('change', () => {
-          draftUseCustomDayTimings = true;
-          syncLiveInputs();
-          renderModalInner();
-        });
-      });
       $('ssmDateExcFrom')?.addEventListener('change', e => {
         const fd = String(e.target.value || '').slice(0, 10);
         const toEl = $('ssmDateExcTo');
@@ -204660,7 +204809,7 @@
         const fd = String(draftPendingDateFrom || '').slice(0, 10);
         if (!/^\d{4}-\d{2}-\d{2}$/.test(fd)) {
           toast('Choose a From Date first', 'warn');
-          $('ssmDateExcFrom')?.focus();
+          $('ssmDateExcFrom')?.focus({ preventScroll: true });
           return;
         }
         const td = /^\d{4}-\d{2}-\d{2}$/.test(draftPendingDateTo) ? draftPendingDateTo : fd;
@@ -205027,7 +205176,7 @@
       $('ssmResetBtn')?.addEventListener('click', () => {
         if (!canEditShiftsAndRules(null, entry.company)) return;
         resetStaffWorkRule(entry.name, entry.company);
-        toast(`Reset ${entry.name} to default shift, 10m Grace & No Overtime`, 'ok');
+        toast(`Reset ${entry.name} to company default Shift & Policy Group`, 'ok');
         closeStaffScheduleModal();
       });
 
@@ -205036,6 +205185,7 @@
         const patch = {
           policy_group_id: draftPolicyGroupId,
           custom_math_override: draftCustomMathOverride,
+          custom_grace_override: Boolean(draftCustomGraceOverride),
           math_mode: draftMathMode,
           ot_threshold_min: draftOtThreshMin,
           ot_early_threshold_min: draftOtEarlyThreshMin,
@@ -205055,9 +205205,14 @@
           vacation_days: draftVacationDays,
           sick_days: draftSickDays,
           working_days: draftWorkingDays,
+          perks: draftPerks.slice(),
           late_half_day_after_min: draftLateHalfDayMin,
           no_clock_out_rule: draftNoClockOutRule
         };
+        if (draftCustomGraceOverride) {
+          patch.grace_min = draftGrace;
+          patch.early_leave_grace_min = draftEarlyGrace;
+        }
         if (draftPolEffFrom) patch.effective_from = draftPolEffFrom;
         if (draftPolEffTo) patch.effective_to = draftPolEffTo;
         return patch;
@@ -205105,7 +205260,7 @@
         saveLocalAuthAndRecords();
         postWorkScheduleMutation({ op: 'bulk_company_policy', company: entry.company });
         syncWithCloud(true);
-        toast(`Applied attendance & OT policy to all ${coStaff.length} active staff in ${entry.company}${bfCnt ? ` · Recalculated ${bfCnt} logs` : ''}`, 'ok');
+        toast(`Applied Policy & Perks Group to all ${coStaff.length} active staff in ${entry.company}${bfCnt ? ` · Recalculated ${bfCnt} logs` : ''}`, 'ok');
         closeStaffScheduleModal();
       };
       $('ssmSimCompanyLateBtn')?.addEventListener('click', () => {
@@ -205150,10 +205305,6 @@
                 draftDateTimings = normalizeDateTimingsList(st.date_timings);
                 draftHasTimingExc = Object.keys(pruneDayTimingsToWorkdays(draftDayTimings, draftDays)).length > 0 || draftDateTimings.length > 0;
                 resetDraftRawDayInputsFromTimings();
-              }
-              if (!draftCustomGraceOverride) {
-                draftGrace = st.grace_min != null ? Number(st.grace_min) : 10;
-                draftEarlyGrace = st.early_leave_grace_min != null ? Number(st.early_leave_grace_min) : draftGrace;
               }
             }
           }
@@ -205217,8 +205368,8 @@
           const kpis = modal.querySelectorAll('#ssmLiveSummaryStrip .ssm-live-kpi strong');
           const subs = modal.querySelectorAll('#ssmLiveSummaryStrip .ssm-live-kpi .ssm-lk-sub');
           if (kpis[0]) kpis[0].textContent = `${draftCustomName || 'Custom Shift'} · ${draftCustomStart}-${draftCustomEnd}`;
-          if (subs[0]) subs[0].textContent = `IN > ${cutLbl} (${draftGrace}m) · OUT < ${outCutLbl} (${draftEarlyGrace}m)`;
-          if ($('ssmShiftGraceCutoffs')) $('ssmShiftGraceCutoffs').textContent = `IN > ${cutLbl} · OUT < ${outCutLbl}`;
+          if (subs[1]) subs[1].textContent = `IN > ${cutLbl} (${draftGrace}m) · OUT < ${outCutLbl} (${draftEarlyGrace}m) · ${fmtNum(draftPerks.length)} perks`;
+          if ($('ssmPolicyGraceCutoffs')) $('ssmPolicyGraceCutoffs').textContent = `IN > ${cutLbl} · OUT < ${outCutLbl}`;
         }
       };
 
@@ -205319,11 +205470,52 @@
         syncLiveInputs('top_early_grace');
         renderModalInner();
       });
-      $('ssmResetShiftGraceBtn')?.addEventListener('click', () => {
+      modal.querySelectorAll('[data-ssm-grace-chip]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncLiveInputs();
+          draftCustomGraceOverride = true;
+          draftGrace = parseRequiredGraceMin(btn.getAttribute('data-ssm-grace-chip'), 10, 180);
+          renderModalInner();
+        });
+      });
+      modal.querySelectorAll('[data-ssm-early-grace-chip]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncLiveInputs();
+          draftCustomGraceOverride = true;
+          draftEarlyGrace = parseRequiredGraceMin(btn.getAttribute('data-ssm-early-grace-chip'), draftGrace, 180);
+          renderModalInner();
+        });
+      });
+      $('ssmResetPolicyGraceBtn')?.addEventListener('click', () => {
         draftCustomGraceOverride = false;
-        draftGrace = shiftBaseInGrace;
-        draftEarlyGrace = shiftBaseOutGrace;
+        draftGrace = polBaseInGrace;
+        draftEarlyGrace = polBaseOutGrace;
         renderModalInner();
+      });
+      modal.querySelectorAll('[data-ssm-perk]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          syncLiveInputs();
+          const pk = String(btn.getAttribute('data-ssm-perk') || '').trim();
+          if (!pk) return;
+          if (draftPerks.includes(pk)) draftPerks = draftPerks.filter(x => x !== pk);
+          else draftPerks = draftPerks.concat([pk]);
+          renderModalInner();
+        });
+      });
+      const addStaffCustomPerk = () => {
+        syncLiveInputs();
+        const val = String(draftCustomPerkInp || '').trim().slice(0, 60);
+        if (!val) return;
+        if (!draftPerks.some(p => norm(p) === norm(val))) draftPerks = draftPerks.concat([val]);
+        draftCustomPerkInp = '';
+        renderModalInner();
+      };
+      $('ssmAddCustomPerkBtn')?.addEventListener('click', addStaffCustomPerk);
+      $('ssmCustomPerkInp')?.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          addStaffCustomPerk();
+        }
       });
 
       $('ssmLateBelowBrk')?.addEventListener('change', () => {
@@ -205575,12 +205767,12 @@
         const hasSat = Boolean(finalDayMap['6']);
         if (draftPolEffTo && !draftPolEffFrom) {
           toast('Enter an Effective From date when setting Effective To', 'warn');
-          $('ssmPolEffFrom')?.focus();
+          $('ssmPolEffFrom')?.focus({ preventScroll: true });
           return;
         }
         if (draftPolEffTo && draftPolEffFrom && draftPolEffTo < draftPolEffFrom) {
           toast('Effective End Date must be on or after Start Date', 'warn');
-          $('ssmPolEffTo')?.focus();
+          $('ssmPolEffTo')?.focus({ preventScroll: true });
           return;
         }
         const effGrpForSave = getPolicyGroups(entry.company).find(g => g.id === draftPolicyGroupId) || null;
@@ -205607,7 +205799,7 @@
           day_timings: finalDayMap,
           date_timings: finalDateList,
           use_custom_day_timings: draftUseCustomDayTimings,
-          custom_grace_override: Boolean(draftCustomGraceOverride || draftShiftId === 'custom'),
+          custom_grace_override: Boolean(draftCustomGraceOverride),
           late_when: draftLateWhen,
           late_count_from: draftLateCountFrom,
           late_penalty_mode: draftLatePenaltyMode,
@@ -205632,7 +205824,7 @@
           timeline_id: draftPolEditWinId || undefined,
           timeline_note: draftPolEffNote
         };
-        if (draftCustomGraceOverride || draftShiftId === 'custom') {
+        if (draftCustomGraceOverride) {
           staffSavePatch.grace_min = draftGrace;
           staffSavePatch.early_leave_grace_min = draftEarlyGrace;
         }
@@ -205751,20 +205943,18 @@
       ? normalizeDayTimingsMap(seedSt.day_timings, seedSt.sat_diff_enabled, seedSt.sat_start_time, seedSt.sat_end_time, baseStart1, baseEnd1)
       : {};
     let draftDateTimings = seedSt ? normalizeDateTimingsList(seedSt.date_timings) : [];
-    const hasInitExceptions = Object.keys(pruneDayTimingsToWorkdays(initDayMap, draftDays)).length > 0 || draftDateTimings.length > 0;
+    const hasInitExceptions = Object.values(pruneDayTimingsToWorkdays(initDayMap, draftDays)).some(w => w && w.start_time && w.end_time) || draftDateTimings.length > 0;
     const initGroupedDayWin = [];
     const _seenWin = new Map();
     SHIFT_DAY_ORDER_KEYS.forEach(dk => {
       const w = initDayMap[dk];
-      if (!w) return;
+      if (!w || !w.start_time || !w.end_time) return;
       const sig = dayTimingWinSig(w);
       if (!_seenWin.has(sig)) {
         const g = {
           sig,
           start_time: w.start_time,
           end_time: w.end_time,
-          grace_min: parseOptionalGraceMin(w.grace_min),
-          early_leave_grace_min: parseOptionalGraceMin(w.early_leave_grace_min),
           days: []
         };
         _seenWin.set(sig, g);
@@ -205779,14 +205969,12 @@
     let draftSelectedExcDays = [];
     let initExcStart = initSplit ? '' : '07:00';
     let initExcEnd = initSplit ? '' : '14:00';
-    let initExcGraceIn = '';
-    let initExcGraceOut = '';
     let draftExtraDayMap = {};
     let draftOffDayMap = {};
     initGroupedDayWin.forEach(g => {
       g.days.forEach(dIdx => {
         const target = draftDays.includes(dIdx) ? draftExtraDayMap : draftOffDayMap;
-        target[String(dIdx)] = makeDayTimingEntry(g.start_time, g.end_time, g.grace_min, g.early_leave_grace_min);
+        target[String(dIdx)] = makeDayTimingEntry(g.start_time, g.end_time, null, null);
       });
     });
     const getGroupedActiveExtraDayWindows = (dayMap = draftExtraDayMap) => {
@@ -205796,17 +205984,13 @@
         const w = pruned[dk];
         if (!w) return;
         const hasClk = Boolean(w.start_time && w.end_time);
-        const gi = parseOptionalGraceMin(w.grace_min);
-        const go = parseOptionalGraceMin(w.early_leave_grace_min);
-        if (!hasClk && gi == null && go == null) return;
+        if (!hasClk) return;
         const sig = dayTimingWinSig(w);
         if (!grouped.has(sig)) {
           grouped.set(sig, {
             sig,
             start_time: w.start_time || '',
             end_time: w.end_time || '',
-            grace_min: gi,
-            early_leave_grace_min: go,
             days: []
           });
         }
@@ -205818,10 +206002,8 @@
     if (initActiveGroups.length === 1) {
       initExcStart = initActiveGroups[0].start_time || '';
       initExcEnd = initActiveGroups[0].end_time || '';
-      initExcGraceIn = initActiveGroups[0].grace_min != null ? String(initActiveGroups[0].grace_min) : '';
-      initExcGraceOut = initActiveGroups[0].early_leave_grace_min != null ? String(initActiveGroups[0].early_leave_grace_min) : '';
     }
-    let baselineExcSig = `${initExcStart}|${initExcEnd}|${initExcGraceIn}|${initExcGraceOut}`;
+    let baselineExcSig = `${initExcStart}|${initExcEnd}`;
     let excInputsTouched = false;
     const initEffDate = (draftPatch && draftPatch.effective_from)
       ? String(draftPatch.effective_from).slice(0, 10)
@@ -205870,13 +206052,9 @@
       const rawE = $('stmExcEnd') ? String($('stmExcEnd').value || '').trim() : initExcEnd;
       const stClock = rawS ? normalize24hClockTime(rawS, '') : '';
       const etClock = rawE ? normalize24hClockTime(rawE, '') : '';
-      const gIn = parseOptionalGraceMin($('stmExcGrace')?.value);
-      const gOut = parseOptionalGraceMin($('stmExcEarlyGrace')?.value);
-      const giStr = gIn != null ? String(gIn) : '';
-      const goStr = gOut != null ? String(gOut) : '';
       const halfClock = Boolean(stClock) !== Boolean(etClock);
-      const hasAny = !halfClock && Boolean((stClock && etClock) || gIn != null || gOut != null);
-      return { stClock, etClock, gIn, gOut, halfClock, hasAny, sig: `${stClock}|${etClock}|${giStr}|${goStr}` };
+      const hasAny = !halfClock && Boolean(stClock && etClock);
+      return { stClock, etClock, gIn: null, gOut: null, halfClock, hasAny, sig: `${stClock}|${etClock}` };
     };
     const hasPendingExcWindowEdit = () => Boolean($('stmDiffChk')?.checked) && (excInputsTouched || currentExcWindow().sig !== baselineExcSig);
     const resetExcWindowDirty = sigOpt => {
@@ -205915,9 +206093,8 @@
       const eff = buildEffectiveDraftDayMap();
       return [1, 2, 3, 4, 5, 6, 0].map(dIdx => {
         const own = draftDays.includes(dIdx) ? eff[String(dIdx)] : null;
-        const grTag = own ? formatDayTimingGraceTag(own) : '';
         const clkTxt = (own && own.start_time && own.end_time) ? `${own.start_time}-${own.end_time}` : '';
-        return `<button type="button" class="ssm-day-pill ${draftDays.includes(dIdx) ? 'active' : ''} ${own ? 'has-own-hours' : ''}" data-stm-day="${dIdx}"${cohortLockAttr}>${ATT_WEEKDAYS[dIdx]}${clkTxt ? ` <span class="stm-day-own mono">${esc(clkTxt)}</span>` : ''}${grTag ? ` <span class="stm-day-own mono">${esc(grTag)}</span>` : ''}</button>`;
+        return `<button type="button" class="ssm-day-pill ${draftDays.includes(dIdx) ? 'active' : ''} ${own ? 'has-own-hours' : ''}" data-stm-day="${dIdx}"${cohortLockAttr}>${ATT_WEEKDAYS[dIdx]}${clkTxt ? ` <span class="stm-day-own mono">${esc(clkTxt)}</span>` : ''}</button>`;
       }).join('');
     };
 
@@ -205942,12 +206119,10 @@
       return groups.map(g => {
         const dayLbl = g.days.map(k => SHIFT_DAY_SHORT_NAMES[k] || 'Day').join(', ');
         const hasClk = Boolean(g.start_time && g.end_time);
-        const hrs = hasClk ? (computeShiftWorkedHours(g.start_time, g.end_time) || 0) : 0;
-        const grTag = formatDayTimingGraceTag(g);
+        if (!hasClk) return '';
+        const hrs = computeShiftWorkedHours(g.start_time, g.end_time) || 0;
         const dayKeysAttr = esc(g.days.join(','));
-        const bodyTxt = hasClk
-          ? ` ${esc(g.start_time)}-${esc(g.end_time)}${hrs ? ` (${fmtNum(hrs, 1)}h)` : ''}${grTag ? ` <span class="mono">${esc(grTag)}</span>` : ''}`
-          : (grTag ? ` <span class="mono">${esc(grTag)}</span>` : '');
+        const bodyTxt = ` ${esc(g.start_time)}-${esc(g.end_time)}${hrs ? ` (${fmtNum(hrs, 1)}h)` : ''}`;
         return `<span class="stm-exc-chip"><button type="button" class="stm-exc-chip-edit" data-stm-edit-day-sig="${esc(g.sig)}" data-stm-day-keys="${dayKeysAttr}" data-ui-tip="Edit weekday timing"><b>${esc(dayLbl)}</b>${bodyTxt}</button><button type="button" class="stm-exc-chip-rm" data-stm-rm-day-sig="${esc(g.sig)}" data-stm-day-keys="${dayKeysAttr}" data-ui-tip="Remove weekday timing" aria-label="Remove weekday timing">${ic('trash')}</button></span>`;
       }).join('');
     };
@@ -206059,7 +206234,7 @@
               <input type="text" id="stmShort" maxlength="10" value="${esc(existing ? existing.short : '')}" placeholder="e.g. Day"${cohortLockAttr}>
             </div>
           </div>
-          <div class="stm-reg-timing-grid">
+          <div class="stm-reg-timing-grid${cohortProp ? ' is-cohort' : ''}">
             <div class="ssm-field">
               <label for="stmStart" id="stmStartLbl">${initSplit ? 'Window 1 Start (24h)' : 'Regular Start (24h)'}</label>
               <input type="text" data-time24="1" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="pa-time24-input mono" id="stmStart" value="${esc(normalize24hClockTime(initStart1, '08:00'))}">
@@ -206068,14 +206243,16 @@
               <label for="stmEnd" id="stmEndLbl">${initSplit ? 'Window 1 End (24h)' : 'Regular End (24h)'}</label>
               <input type="text" data-time24="1" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="pa-time24-input mono" id="stmEnd" value="${esc(normalize24hClockTime(initEnd1, '16:00'))}">
             </div>
-            <div class="ssm-field">
-              <label for="stmGrace">Arrival Grace (min)</label>
-              <input type="number" id="stmGrace" min="0" max="180" step="5" value="${initGraceVal}">
-            </div>
-            <div class="ssm-field">
-              <label for="stmEarlyGrace">Leaving Grace (min)</label>
-              <input type="number" id="stmEarlyGrace" min="0" max="180" step="5" value="${initEarlyGraceVal}">
-            </div>
+            ${cohortProp ? `
+              <div class="ssm-field">
+                <label for="stmGrace">Arrival Grace (min)</label>
+                <input type="number" id="stmGrace" min="0" max="180" step="5" value="${initGraceVal}">
+              </div>
+              <div class="ssm-field">
+                <label for="stmEarlyGrace">Leaving Grace (min)</label>
+                <input type="number" id="stmEarlyGrace" min="0" max="180" step="5" value="${initEarlyGraceVal}">
+              </div>
+            ` : ''}
             <div class="ssm-field">
               <label for="stmStartDate">Effective Date</label>
               <input type="date" id="stmStartDate" value="${esc(initEffDate)}">
@@ -206134,14 +206311,6 @@
                   <div class="ssm-field">
                     <label for="stmExcEnd">End (24h)</label>
                     <input type="text" data-time24="1" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="pa-time24-input mono" id="stmExcEnd" value="${initExcEnd ? esc(normalize24hClockTime(initExcEnd, '')) : ''}">
-                  </div>
-                  <div class="ssm-field">
-                    <label for="stmExcGrace">Arrival Grace (min)</label>
-                    <input type="number" id="stmExcGrace" min="0" max="180" step="5" placeholder="e.g. ${initGraceVal} (default)" value="${esc(initExcGraceIn)}">
-                  </div>
-                  <div class="ssm-field">
-                    <label for="stmExcEarlyGrace">Leaving Grace (min)</label>
-                    <input type="number" id="stmExcEarlyGrace" min="0" max="180" step="5" placeholder="e.g. ${initEarlyGraceVal} (default)" value="${esc(initExcGraceOut)}">
                   </div>
                 </div>
                 <div class="stm-exc-preset-row">
@@ -206310,18 +206479,8 @@
       }
       refreshStmExceptionsUi();
     });
-    const syncExcGracePlaceholders = () => {
-      const regGIn = parseRequiredGraceMin($('stmGrace')?.value, initGraceVal, 180);
-      const regGOut = parseRequiredGraceMin($('stmEarlyGrace')?.value, regGIn, 180);
-      if ($('stmExcGrace')) $('stmExcGrace').placeholder = `e.g. ${regGIn} (default)`;
-      if ($('stmExcEarlyGrace')) $('stmExcEarlyGrace').placeholder = `e.g. ${regGOut} (default)`;
-    };
-    $('stmGrace')?.addEventListener('input', syncExcGracePlaceholders);
-    $('stmGrace')?.addEventListener('change', syncExcGracePlaceholders);
-    $('stmEarlyGrace')?.addEventListener('input', syncExcGracePlaceholders);
-    $('stmEarlyGrace')?.addEventListener('change', syncExcGracePlaceholders);
 
-    ['stmExcStart', 'stmExcEnd', 'stmExcGrace', 'stmExcEarlyGrace'].forEach(id => {
+    ['stmExcStart', 'stmExcEnd'].forEach(id => {
       const onExcInput = () => {
         excInputsTouched = currentExcWindow().sig !== baselineExcSig;
         refreshStmExceptionsUi();
@@ -206341,14 +206500,12 @@
       refreshStmExceptionsUi();
     });
     $('stmResetExcHoursBtn')?.addEventListener('click', () => {
-      const [rawS, rawE, rawGi = '', rawGo = ''] = String(baselineExcSig || `${initExcStart}|${initExcEnd}||`).split('|');
+      const [rawS, rawE] = String(baselineExcSig || `${initExcStart}|${initExcEnd}`).split('|');
       const stR = rawS ? normalize24hClockTime(rawS, '') : '';
       const etR = rawE ? normalize24hClockTime(rawE, '') : '';
       if ($('stmExcStart')) $('stmExcStart').value = stR;
       if ($('stmExcEnd')) $('stmExcEnd').value = etR;
-      if ($('stmExcGrace')) $('stmExcGrace').value = rawGi;
-      if ($('stmExcEarlyGrace')) $('stmExcEarlyGrace').value = rawGo;
-      resetExcWindowDirty(`${stR}|${etR}|${rawGi}|${rawGo}`);
+      resetExcWindowDirty(`${stR}|${etR}`);
       refreshStmExceptionsUi();
     });
     $('stmShareBtn')?.addEventListener('click', () => {
@@ -206361,8 +206518,6 @@
       const et = normalize24hClockTime($('stmEnd')?.value, isSplit ? '15:00' : '16:00');
       const spS2 = normalize24hClockTime($('stmSplitS2')?.value || '19:00', '19:00');
       const spE2 = normalize24hClockTime($('stmSplitE2')?.value || '23:00', '23:00');
-      const gr = parseRequiredGraceMin($('stmGrace')?.value, initGraceVal, 180);
-      const egr = parseRequiredGraceMin($('stmEarlyGrace')?.value, gr, 180);
       const effDt = String($('stmStartDate')?.value || todayISO()).slice(0, 10);
       const isDiffOn = Boolean($('stmDiffChk')?.checked);
       const draftDayMap = isDiffOn ? buildEffectiveDraftDayMap() : {};
@@ -206381,8 +206536,8 @@
         start_time: st,
         end_time: isSplit ? spE2 : et,
         days: draftDays.slice(),
-        grace_min: gr,
-        early_leave_grace_min: egr,
+        grace_min: existing && existing.grace_min != null ? existing.grace_min : 10,
+        early_leave_grace_min: existing && existing.early_leave_grace_min != null ? existing.early_leave_grace_min : 10,
         day_timings: draftDayMap,
         date_timings: draftDateList,
         tone: draftTone
@@ -206390,20 +206545,20 @@
       openShiftShareModal(draftShift.id, { company: co, draftShift });
     });
     $('stmAddWeekdayRuleBtn')?.addEventListener('click', () => {
-      const { stClock, etClock, gIn, gOut, halfClock, hasAny, sig } = currentExcWindow();
+      const { stClock, etClock, halfClock, hasAny, sig } = currentExcWindow();
       if (halfClock) {
-        toast('Enter both Start and End time, or leave both blank for grace-only', 'warn');
+        toast('Enter both Start and End time, or leave both blank', 'warn');
         return;
       }
       if (!hasAny) {
-        toast('Enter weekday hours or arrival/leaving grace first', 'warn');
+        toast('Enter weekday Start and End hours first', 'warn');
         return;
       }
       if (!draftSelectedExcDays.length) {
         const activeGroups = getGroupedActiveExtraDayWindows();
         if (activeGroups.length === 1) {
           activeGroups[0].days.forEach(dk => {
-            draftExtraDayMap[dk] = makeDayTimingEntry(stClock, etClock, gIn, gOut);
+            draftExtraDayMap[dk] = makeDayTimingEntry(stClock, etClock);
           });
           resetExcWindowDirty(sig);
           refreshStmExceptionsUi();
@@ -206413,7 +206568,7 @@
         return;
       }
       draftSelectedExcDays.filter(dIdx => draftDays.includes(dIdx)).forEach(dIdx => {
-        draftExtraDayMap[String(dIdx)] = makeDayTimingEntry(stClock, etClock, gIn, gOut);
+        draftExtraDayMap[String(dIdx)] = makeDayTimingEntry(stClock, etClock);
       });
       draftSelectedExcDays = [];
       resetExcWindowDirty(sig);
@@ -206422,10 +206577,10 @@
     $('stmWeekdayRulesList')?.addEventListener('click', e => {
       const editBtn = e.target.closest('[data-stm-edit-day-sig]');
       if (editBtn) {
-        const { stClock: curSt, etClock: curEt, gIn: curGi, gOut: curGo, hasAny: curHasAny } = currentExcWindow();
+        const { stClock: curSt, etClock: curEt, hasAny: curHasAny } = currentExcWindow();
         if (draftSelectedExcDays.length && curHasAny) {
           draftSelectedExcDays.filter(dIdx => draftDays.includes(dIdx)).forEach(dIdx => {
-            draftExtraDayMap[String(dIdx)] = makeDayTimingEntry(curSt, curEt, curGi, curGo);
+            draftExtraDayMap[String(dIdx)] = makeDayTimingEntry(curSt, curEt);
           });
         }
         const rawSig = String(editBtn.getAttribute('data-stm-edit-day-sig') || '');
@@ -206434,22 +206589,16 @@
           ? rawKeys
           : Object.keys(draftExtraDayMap).filter(k => draftExtraDayMap[k] && dayTimingWinSig(draftExtraDayMap[k]) === rawSig);
         const firstWin = dayKeys.length ? draftExtraDayMap[dayKeys[0]] : null;
-        const [sigS, sigE, sigGi = '', sigGo = ''] = rawSig.split('|');
+        const [sigS, sigE] = rawSig.split('|');
         const rawLoadS = sigS || (firstWin && firstWin.start_time) || '';
         const rawLoadE = sigE || (firstWin && firstWin.end_time) || '';
         const stLoad = rawLoadS ? normalize24hClockTime(rawLoadS, '') : '';
         const etLoad = rawLoadE ? normalize24hClockTime(rawLoadE, '') : '';
-        const giOpt = firstWin ? parseOptionalGraceMin(firstWin.grace_min) : parseOptionalGraceMin(sigGi);
-        const goOpt = firstWin ? parseOptionalGraceMin(firstWin.early_leave_grace_min) : parseOptionalGraceMin(sigGo);
-        const giLoad = giOpt != null ? String(giOpt) : '';
-        const goLoad = goOpt != null ? String(goOpt) : '';
         dayKeys.forEach(k => { delete draftExtraDayMap[k]; });
         draftSelectedExcDays = dayKeys.map(Number).filter(d => draftDays.includes(d)).sort((a, b) => a - b);
         if ($('stmExcStart')) $('stmExcStart').value = stLoad;
         if ($('stmExcEnd')) $('stmExcEnd').value = etLoad;
-        if ($('stmExcGrace')) $('stmExcGrace').value = giLoad;
-        if ($('stmExcEarlyGrace')) $('stmExcEarlyGrace').value = goLoad;
-        resetExcWindowDirty(`${stLoad}|${etLoad}|${giLoad}|${goLoad}`);
+        resetExcWindowDirty(`${stLoad}|${etLoad}`);
         refreshStmExceptionsUi();
         if (!window.matchMedia || !window.matchMedia('(pointer: coarse)').matches) {
           $('stmExcEnd')?.focus({ preventScroll: true });
@@ -206505,7 +206654,7 @@
       const fd = String($('stmDateFrom')?.value || '').slice(0, 10);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(fd)) {
         toast('Choose a From Date first', 'warn');
-        $('stmDateFrom')?.focus();
+        $('stmDateFrom')?.focus({ preventScroll: true });
         return;
       }
       if ($('stmDiffChk')) $('stmDiffChk').checked = true;
@@ -206620,13 +206769,13 @@
       const et = normalize24hClockTime($('stmEnd')?.value, isSplit ? '15:00' : '16:00');
       const spS2 = normalize24hClockTime($('stmSplitS2')?.value || '19:00', '19:00');
       const spE2 = normalize24hClockTime($('stmSplitE2')?.value || '23:00', '23:00');
-      const gr = parseRequiredGraceMin($('stmGrace')?.value, initGraceVal, 180);
-      const egr = parseRequiredGraceMin($('stmEarlyGrace')?.value, gr, 180);
       const effDt = String($('stmStartDate')?.value || todayISO()).slice(0, 10);
       const isBuDef = Boolean($('stmBuDefault')?.checked);
       const isDiffOn = Boolean($('stmDiffChk')?.checked);
       const doBackfill = Boolean($('stmBackfill')?.checked);
       if (cohortProp) {
+        const gr = parseRequiredGraceMin($('stmGrace')?.value, initGraceVal, 180);
+        const egr = parseRequiredGraceMin($('stmEarlyGrace')?.value, gr, 180);
         const res = applyRoleSiteDriftProposal(cohortProp, {
           recommendedStartTime: st,
           recommendedEndTime: isSplit ? spE2 : et,
@@ -206655,7 +206804,7 @@
         return;
       }
       if (isDiffOn && (draftSelectedExcDays.length || excInputsTouched) && currentExcWindow().halfClock) {
-        toast('Enter both Start and End time, or leave both blank for grace-only', 'warn');
+        toast('Enter both Start and End time, or leave both blank', 'warn');
         $('stmExcEnd')?.focus({ preventScroll: true });
         return;
       }
@@ -206703,6 +206852,8 @@
         let n = 2;
         while (usedCodes.has(normalizeShiftCodeAlias(newShiftId))) newShiftId = `${baseCode}_${n++}`;
       }
+      const inertGrace = seedSt && seedSt.grace_min != null ? seedSt.grace_min : 10;
+      const inertEarlyGrace = seedSt && seedSt.early_leave_grace_min != null ? seedSt.early_leave_grace_min : inertGrace;
       const res = saveShiftType({
         id: newShiftId,
         name: nm,
@@ -206718,8 +206869,8 @@
         start_time: st,
         end_time: isSplit ? spE2 : et,
         days: draftDays,
-        grace_min: gr,
-        early_leave_grace_min: egr,
+        grace_min: inertGrace,
+        early_leave_grace_min: inertEarlyGrace,
         sat_diff_enabled: hasSat,
         sat_start_time: (hasSat && finalDayMap['6'].start_time) ? finalDayMap['6'].start_time : '07:00',
         sat_end_time: (hasSat && finalDayMap['6'].end_time) ? finalDayMap['6'].end_time : '14:00',
@@ -206825,8 +206976,8 @@
     let winPart = '';
     if (item.day_off) {
       winPart = lang === 'ar' ? 'مغلق (عطلة)' : (lang === 'fr' ? 'Fermé' : 'Closed');
-    } else if (item.shorten_min || item.start_shift_min || item.end_shift_min || item.grace_min != null || item.early_leave_grace_min != null) {
-      if (item.shorten_min && !item.start_shift_min && !item.end_shift_min && item.grace_min == null && item.early_leave_grace_min == null) {
+    } else if (item.shorten_min || item.start_shift_min || item.end_shift_min) {
+      if (item.shorten_min && !item.start_shift_min && !item.end_shift_min) {
         const hrsVal = fmtNum(item.shorten_min / 60, item.shorten_min % 60 ? 1 : 0);
         winPart = lang === 'ar' ? `دوام أقصر بـ ${hrsVal} س` : (lang === 'fr' ? `${hrsVal}h plus court` : `${hrsVal}h shorter`);
       } else {
@@ -206839,17 +206990,6 @@
         const endDelta = Number(item.end_shift_min || 0) - Number(item.shorten_min || 0);
         if (endDelta) {
           pieces.push(`${lang === 'ar' ? 'النهاية' : (lang === 'fr' ? 'fin' : 'end')} ${sgn(endDelta)} ${minLbl}`);
-        }
-        if (item.grace_min != null && item.early_leave_grace_min != null) {
-          pieces.push(lang === 'ar'
-            ? `سماح دخول ${item.grace_min}${minLbl} / خروج ${item.early_leave_grace_min}${minLbl}`
-            : (lang === 'fr'
-              ? `tolérance entrée ${item.grace_min}m / sortie ${item.early_leave_grace_min}m`
-              : `grace IN ${item.grace_min}m / OUT ${item.early_leave_grace_min}m`));
-        } else if (item.grace_min != null) {
-          pieces.push(`${lang === 'ar' ? 'السماح' : (lang === 'fr' ? 'tolérance' : 'grace')} ${item.grace_min} ${minLbl}`);
-        } else if (item.early_leave_grace_min != null) {
-          pieces.push(`${lang === 'ar' ? 'سماح الانصراف' : (lang === 'fr' ? 'tolérance départ' : 'OUT grace')} ${item.early_leave_grace_min} ${minLbl}`);
         }
         winPart = pieces.join(', ');
       }
@@ -206877,10 +207017,8 @@
     );
     const daySig = SHIFT_DAY_ORDER_KEYS.map(k => (dt[k] ? `${k}:${dayTimingWinSig(dt[k])}` : '')).filter(Boolean).join(';');
     const dateSig = normalizeDateTimingsList(sh.date_timings).map(d =>
-      `${d.start_date}..${d.end_date}:${d.day_off ? 'off' : `${d.start_time}-${d.end_time}`}:${d.shorten_min || 0}:${d.start_shift_min || 0}:${d.end_shift_min || 0}:${d.grace_min != null ? d.grace_min : ''}:${d.early_leave_grace_min != null ? d.early_leave_grace_min : ''}:${d.note || ''}`
+      `${d.start_date}..${d.end_date}:${d.day_off ? 'off' : `${d.start_time}-${d.end_time}`}:${d.shorten_min || 0}:${d.start_shift_min || 0}:${d.end_shift_min || 0}:${d.note || ''}`
     ).join(';');
-    const graceIn = parseRequiredGraceMin(sh.grace_min, 10, 180);
-    const graceOut = parseRequiredGraceMin(sh.early_leave_grace_min, graceIn, 180);
     return [
       sh.start_time || '',
       sh.end_time || '',
@@ -206890,8 +207028,6 @@
       sh.split_start_2 || '',
       sh.split_end_2 || '',
       days.join(','),
-      graceIn,
-      graceOut,
       daySig,
       dateSig
     ].join('|');
@@ -207020,18 +207156,13 @@
     const _excSeen = new Map();
     SHIFT_DAY_ORDER_KEYS.forEach(dk => {
       const w = dayTimingsPruned[dk];
-      if (!w) return;
-      const gi = parseOptionalGraceMin(w.grace_min);
-      const go = parseOptionalGraceMin(w.early_leave_grace_min);
-      if ((!w.start_time || !w.end_time) && gi == null && go == null) return;
-      const sig = dayTimingWinSig(w);
+      if (!w || !w.start_time || !w.end_time) return;
+      const sig = `${w.start_time}|${w.end_time}`;
       if (!_excSeen.has(sig)) {
         const g = {
           sig,
-          start_time: w.start_time || '',
-          end_time: w.end_time || '',
-          grace_min: gi,
-          early_leave_grace_min: go,
+          start_time: w.start_time,
+          end_time: w.end_time,
           days: []
         };
         _excSeen.set(sig, g);
@@ -207050,31 +207181,13 @@
         : '';
       return `${st.start_time}-${st.end_time}${ovn}`;
     };
-    const formatShareGroupGraceSuffix = (g, lang) => {
-      const gi = parseOptionalGraceMin(g && g.grace_min);
-      const go = parseOptionalGraceMin(g && g.early_leave_grace_min);
-      if (gi == null && go == null) return '';
-      if (lang === 'ar') {
-        if (gi != null && go != null) return gi === go ? ` [سماح ${gi}د]` : ` [دخول ${gi}د / خروج ${go}د]`;
-        return gi != null ? ` [دخول ${gi}د]` : ` [خروج ${go}د]`;
-      }
-      if (lang === 'fr') {
-        if (gi != null && go != null) return gi === go ? ` [Tol. ${gi}m]` : ` [Entrée ${gi}m / Sortie ${go}m]`;
-        return gi != null ? ` [Entrée ${gi}m]` : ` [Sortie ${go}m]`;
-      }
-      if (gi != null && go != null) return gi === go ? ` [${gi}m grace]` : ` [IN ${gi}m / OUT ${go}m]`;
-      return gi != null ? ` [IN ${gi}m]` : ` [OUT ${go}m]`;
-    };
     const buildScheduleLine = lang => {
       const segs = [];
       if (regDays.length) {
         segs.push(`${formatShiftDaysLabelByLang(regDays, lang)} ${buildRegularWindowTxt(lang)}`);
       }
       excGroups.forEach(g => {
-        const winTxt = (g.start_time && g.end_time)
-          ? `${g.start_time}-${g.end_time}${formatShareGroupGraceSuffix(g, lang)}`
-          : formatShareGroupGraceSuffix(g, lang).trim();
-        segs.push(`${formatShiftDaysLabelByLang(g.days, lang)} ${winTxt}`);
+        segs.push(`${formatShiftDaysLabelByLang(g.days, lang)} ${g.start_time}-${g.end_time}`);
       });
       if (!segs.length) {
         segs.push(`${formatShiftDaysLabelByLang(activeDays, lang)} ${buildRegularWindowTxt(lang)}`);
@@ -207170,8 +207283,6 @@
       shiftOptions,
       activeDays,
       offDays,
-      graceMin: parseRequiredGraceMin(st.grace_min, 10, 180),
-      earlyGraceMin: parseRequiredGraceMin(st.early_leave_grace_min, parseRequiredGraceMin(st.grace_min, 10, 180), 180),
       effectiveDate: st.start_date ? fmtDateDMY(st.start_date) : '',
       hours: Number(st.hours || computeShiftWorkedHours(st.start_time, st.end_time) || 8),
       scheduleLine: {
@@ -207210,8 +207321,6 @@
         lines.push(`الوردية: ${st.name}`);
         lines.push(`أوقات العمل: ${ctx.scheduleLine.ar}`);
         lines.push(`أيام العطلة الأسبوعية: ${ctx.offDaysLabel.ar}`);
-        lines.push(`فترة السماح عند الحضور: ${fmtNum(ctx.graceMin, 0)} دقيقة`);
-        if (ctx.earlyGraceMin != null) lines.push(`فترة السماح عند الانصراف: ${fmtNum(ctx.earlyGraceMin, 0)} دقيقة`);
         if (ctx.effectiveDate) lines.push(`ساري من: ${ctx.effectiveDate}`);
         lines.push(`عدد الموظفين: ${fmtNum(ctx.assignedCount, 0)}`);
         if (ctx.upcomingDates.length) {
@@ -207232,8 +207341,6 @@
         lines.push(`Equipe / Horaire: ${st.name}`);
         lines.push(`Heures: ${ctx.scheduleLine.fr}`);
         lines.push(`Jours de repos: ${ctx.offDaysLabel.fr}`);
-        lines.push(`Tolérance d'arrivée: ${fmtNum(ctx.graceMin, 0)} min`);
-        if (ctx.earlyGraceMin != null) lines.push(`Tolérance de départ: ${fmtNum(ctx.earlyGraceMin, 0)} min`);
         if (ctx.effectiveDate) lines.push(`Date d'effet: ${ctx.effectiveDate}`);
         lines.push(`Effectif assigné: ${fmtNum(ctx.assignedCount, 0)}`);
         if (ctx.upcomingDates.length) {
@@ -207254,8 +207361,6 @@
         lines.push(`Shift: ${st.name}`);
         lines.push(`Hours: ${ctx.scheduleLine.en}`);
         lines.push(`Off Days: ${ctx.offDaysLabel.en}`);
-        lines.push(`Arrival Grace: ${fmtNum(ctx.graceMin, 0)} min`);
-        if (ctx.earlyGraceMin != null) lines.push(`Leaving Grace: ${fmtNum(ctx.earlyGraceMin, 0)} min`);
         if (ctx.effectiveDate) lines.push(`Effective Date: ${ctx.effectiveDate}`);
         lines.push(`Assigned Crew: ${fmtNum(ctx.assignedCount, 0)} staff`);
         if (ctx.upcomingDates.length) {
@@ -207322,10 +207427,6 @@
           <div class="sss-kpi">
             <span>${esc(L('Off Days', 'العطلة الأسبوعية', 'Jours de repos'))}</span>
             <b>${esc(isAr ? ctx.offDaysLabel.ar : (isFr ? ctx.offDaysLabel.fr : ctx.offDaysLabel.en))}${isBi ? ` / ${esc(ctx.offDaysLabel.ar)}` : ''}</b>
-          </div>
-          <div class="sss-kpi">
-            <span>${esc(L('Grace (IN / OUT)', 'فترة السماح (دخول / خروج)', 'Tolérance (Entrée / Sortie)'))}</span>
-            <b class="mono">${ctx.earlyGraceMin != null && ctx.earlyGraceMin !== ctx.graceMin ? `${fmtNum(ctx.graceMin, 0)}${isAr ? 'د' : 'm'} / ${fmtNum(ctx.earlyGraceMin, 0)}${isAr ? 'د' : 'm'}` : `${fmtNum(ctx.graceMin, 0)} ${isAr ? 'دقيقة' : 'min'}`}</b>
           </div>
           <div class="sss-kpi">
             <span>${esc(L('Assigned Crew', 'عدد الموظفين', 'Effectif'))}</span>
@@ -212508,7 +212609,7 @@
     const normGroupId = normalizePolicyGroupIdAlias(groupId);
     let existing = normGroupId ? groups.find(g => g.id === normGroupId) : null;
     if (!canEdit && !existing) {
-      toast('Full-group scheduling rights are required to edit Attendance & OT Policies', 'warn');
+      toast('Full-group scheduling rights are required to edit Policy & Perks Groups', 'warn');
       return null;
     }
     let forkedFromGroup = null;
@@ -212532,11 +212633,14 @@
     const effDefCo = coVal => (coVal && coVal !== 'All Companies' && coVal !== 'All BUs') ? coVal : (draftTargetDefCo || (industryAllowedCos.length === 1 ? industryAllowedCos[0] : ''));
     const seedOnlyTarget = seedSpec && Object.keys(seedSpec).length === 1 && Object.prototype.hasOwnProperty.call(seedSpec, 'targetCompany');
     const effSeedSpec = seedOnlyTarget ? null : seedSpec;
-    const base = normalizePolicyGroupObj(Object.assign({}, existing || effSeedSpec || {
+    const resolvedExistingToday = existing ? resolvePolicyGroupAtDate(existing, activeTargetCo, todayISO()) : null;
+    const base = normalizePolicyGroupObj(Object.assign({}, resolvedExistingToday || existing || effSeedSpec || {
       name: '',
       short: '',
       company: 'All Companies',
       math_mode: 'per_minute',
+      grace_min: 10,
+      early_leave_grace_min: 10,
       ot_threshold_min: 10,
       ot_early_threshold_min: 15,
       ot_count_from: 'shift_end',
@@ -212549,6 +212653,7 @@
       sick_days: 7,
       working_days: 30,
       no_clock_out_rule: 'half_day',
+      perks: ['Site Transport', 'Paid Leave'],
       tone: 'emerald'
     }));
     let draftName = existing ? existing.name : ((seedSpec && seedSpec.name) || '');
@@ -212556,6 +212661,8 @@
     const resolvedInitCo = effDefCo(draftCompany);
     let draftSetCoDef = Boolean(existing && resolvedInitCo && getCompanyDefaultPolicyGroupId(resolvedInitCo) === existing.id);
     let draftMathMode = 'per_minute';
+    let draftGraceMin = parseRequiredGraceMin(base.grace_min, 10, 180);
+    let draftEarlyGraceMin = parseRequiredGraceMin(base.early_leave_grace_min, draftGraceMin, 180);
     let draftOtThreshMin = base.ot_threshold_min;
     let draftOtEarlyThreshMin = base.ot_early_threshold_min;
     let draftOtCountFrom = base.ot_count_from;
@@ -212576,6 +212683,8 @@
     let draftSickDays = base.sick_days;
     let draftWorkDays = base.working_days;
     let draftNoOut = base.no_clock_out_rule;
+    let draftPerks = Array.isArray(base.perks) ? base.perks.slice() : [];
+    let draftCustomPerkInp = '';
     let draftTone = base.tone || 'emerald';
     let draftVersions = normalizePolicyTimelineList(base.versions);
     let draftVersionsEdited = false;
@@ -212615,7 +212724,10 @@
       document.body.appendChild(modal);
     }
 
+    let pgmFirstRender = true;
     const renderGroupModal = () => {
+      const prevBody = modal.querySelector('.modal-body');
+      const prevScrollTop = pgmFirstRender ? 0 : (prevBody ? prevBody.scrollTop : 0);
       draftMathMode = 'per_minute';
       const isExistingUnivNow = Boolean(existing && (existing.isBuiltin || !existing.company || existing.company === 'All Companies' || existing.company === 'All BUs'));
       const isSingleDraftCo = Boolean(draftCompany && draftCompany !== 'All Companies' && draftCompany !== 'All BUs');
@@ -212670,6 +212782,8 @@
       const previewTo = /^\d{4}-\d{2}-\d{2}$/.test(draftEffTo) ? draftEffTo : today;
       const hasDraftRuleChange = Boolean(
         draftEffFrom
+        || draftGraceMin !== parseRequiredGraceMin(base.grace_min, 10, 180)
+        || draftEarlyGraceMin !== parseRequiredGraceMin(base.early_leave_grace_min, base.grace_min, 180)
         || draftOtThreshMin !== base.ot_threshold_min
         || draftOtEarlyThreshMin !== base.ot_early_threshold_min
         || draftOtCountFrom !== base.ot_count_from
@@ -212697,7 +212811,11 @@
                 fromDate: previewFrom,
                 toDate: previewTo,
                 overridePolicy: {
+                  _overrideScope: 'policy_group',
+                  policy_group_id: existing ? existing.id : draftForkId,
                   math_mode: 'per_minute',
+                  grace_min: draftGraceMin,
+                  early_leave_grace_min: draftEarlyGraceMin,
                   ot_threshold_min: draftOtThreshMin,
                   ot_early_threshold_min: draftOtEarlyThreshMin,
                   ot_count_from: draftOtCountFrom,
@@ -212726,10 +212844,16 @@
 
       const lateModeHintMap = {
         exact_hours: 'Deducts exact late or early-out minutes at 1.0x rate.',
-        round_30m: 'Rounds any lateness beyond shift grace up into 30m increments at 1.0x.',
-        round_hour: 'Rounds any lateness beyond shift grace up to full 60m increments at 1.0x.',
-        half_day_any: 'Any late arrival or early departure beyond shift grace converts the day to 0.5d.',
+        round_30m: 'Rounds any lateness beyond policy grace up into 30m increments at 1.0x.',
+        round_hour: 'Rounds any lateness beyond policy grace up to full 60m increments at 1.0x.',
+        half_day_any: 'Any late arrival or early departure beyond policy grace converts the day to 0.5d.',
         none: 'Logs late minutes on attendance without payroll deduction.'
+      };
+      const noOutLabelMap = {
+        half_day: '0.5d Half Day',
+        full_absence: '1.0d Absent',
+        deduct_2h: '-2.0h Late',
+        auto_shift_end: 'Full Shift'
       };
 
       const otActive = draftOtMode !== 'none';
@@ -212766,47 +212890,185 @@
             `
             : '');
 
-      modal.innerHTML = `
-        <div class="modal-card" style="width:min(780px,96vw);max-width:780px">
-          <div class="modal-head">
+      const perkCatalog = AVAILABLE_STAFF_PERKS.slice();
+      draftPerks.forEach(pName => {
+        if (!perkCatalog.some(x => norm(x.id) === norm(pName))) {
+          perkCatalog.push({ id: pName, label: pName, icon: 'check_circle' });
+        }
+      });
+
+      const gracePillTxt = formatShiftGracePill(draftGraceMin, draftEarlyGraceMin);
+      const lateChipTxt = formatPolicyLateChip({ late_penalty_mode: draftLateMode, late_multiplier: draftLateMult, late_brackets: draftLateBrackets, late_below_bracket_mode: draftLateBelowBrk, late_half_day_after_min: draftLateHalfDayMin });
+      const otChipTxt = otActive ? formatPolicyOtChip({ ot_mode: draftOtMode, ot_multiplier: draftOtMult, ot_max_hours: draftOtMaxHrs, ot_snap_mode: draftOtSnapMode, ot_block_min: draftOtBlockMin, ot_snap_at_min: draftOtSnapAtMin }) : 'No OT';
+      const noOutShortLbl = noOutLabelMap[draftNoOut] || '0.5d Half Day';
+      const TONE_SWATCHES = [
+        { id: 'emerald', lbl: 'Green', hex: '#10B981' },
+        { id: 'amber', lbl: 'Brass', hex: '#D97706' },
+        { id: 'sapphire', lbl: 'Blue', hex: '#2563EB' },
+        { id: 'indigo', lbl: 'Indigo', hex: '#4F46E5' },
+        { id: 'rose', lbl: 'Rose', hex: '#E11D48' }
+      ];
+
+      const headInnerHtml = `
             <div>
-              <div class="modal-title">${ic('sliders')} ${existing ? (isRo ? `View Attendance &amp; OT Policy: ${esc(existing.name)}` : `Edit Attendance &amp; OT Policy: ${esc(existing.name)}`) : 'New Attendance &amp; OT Policy'}${isRo ? ` <span class="badge badge-muted">View Only</span>` : ''}</div>
-              <div class="modal-sub">Define overtime allowance, snap blocks, lateness deduction, and leave baseline</div>
+              <div class="modal-title">${ic('sliders')} ${existing ? (isRo ? `View Policy &amp; Perks Group: ${esc(existing.name)}` : `Edit Policy &amp; Perks Group: ${esc(existing.name)}`) : 'New Policy &amp; Perks Group'}${isRo ? ` <span class="badge badge-muted">View Only</span>` : ''}</div>
+              <div class="modal-sub">Configure arrival &amp; leaving grace, lateness deduction, overtime, leave entitlements, and group perks</div>
             </div>
-            <button type="button" class="icon-btn" id="pgmCloseBtn" aria-label="Close">✕</button>
-          </div>
-          <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+            <button type="button" class="icon-btn" id="pgmCloseBtn" aria-label="Close">✕</button>`;
+      const ribbonInnerHtml = `
+            <div class="pgm-ribbon-cell">
+              <span class="pgm-ribbon-kicker">Grace (IN / OUT)</span>
+              <span class="pgm-ribbon-val mono" id="pgmRibGraceVal">${esc(gracePillTxt)}</span>
+            </div>
+            <div class="pgm-ribbon-cell">
+              <span class="pgm-ribbon-kicker">Lateness &amp; 1-Punch</span>
+              <span class="pgm-ribbon-val" id="pgmRibLateVal">${esc(lateChipTxt)} · ${esc(noOutShortLbl)}</span>
+            </div>
+            <div class="pgm-ribbon-cell">
+              <span class="pgm-ribbon-kicker">Overtime Rule</span>
+              <span class="pgm-ribbon-val" id="pgmRibOtVal">${esc(otChipTxt)}</span>
+            </div>
+            <div class="pgm-ribbon-cell">
+              <span class="pgm-ribbon-kicker">Leave &amp; Perks</span>
+              <span class="pgm-ribbon-val" id="pgmRibLeaveVal">${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d · ${fmtNum(draftPerks.length)} perks</span>
+            </div>`;
+      const bodyInnerHtml = `
             ${forkBannerHtml}
-            <div class="pgm-top-grid">
-              <div class="ssm-field">
-                <label for="pgmName">Policy Name</label>
-                <input type="text" id="pgmName" value="${esc(draftName)}" placeholder="e.g. Standard 1.5x Open OT">
-              </div>
-              <div class="ssm-field">
-                <label for="pgmCompany">Company Scope</label>
-                <select id="pgmCompany" class="kiosk-select" data-plain-options="1" ${existing && existing.isBuiltin ? 'disabled' : ''}>
-                  ${(!forkedFromGroup && ((!pinnedPgmSingleCo && isFullGroupSeat()) || draftCompany === 'All Companies' || isExistingUnivNow)) ? `<option value="All Companies" ${draftCompany === 'All Companies' ? 'selected' : ''}>All Companies (Universal)</option>` : ''}
-                  ${pgmAllowedCos.map(co => `<option value="${esc(co)}" ${draftCompany === co ? 'selected' : ''}>${esc(co)} Only</option>`).join('')}
-                </select>
-              </div>
-              <div class="ssm-field">
-                <label>Badge Color</label>
-                <div class="ssm-seg-pills">
-                  ${[
-                    { id: 'emerald', lbl: 'Green' },
-                    { id: 'amber', lbl: 'Brass' },
-                    { id: 'sapphire', lbl: 'Blue' },
-                    { id: 'indigo', lbl: 'Indigo' },
-                    { id: 'rose', lbl: 'Rose' }
-                  ].map(t => `<button type="button" class="kiosk-qchip ${draftTone === t.id ? 'active' : ''}" data-pgm-tone="${t.id}">${t.lbl}</button>`).join('')}
+            <div class="pgm-identity-card">
+              <div class="pgm-top-grid">
+                <div class="ssm-field" style="margin:0">
+                  <label for="pgmName">Policy Group Name</label>
+                  <input type="text" id="pgmName" value="${esc(draftName)}" placeholder="e.g. Standard 1.5x Open OT">
+                </div>
+                <div class="ssm-field" style="margin:0">
+                  <label for="pgmCompany">Company Scope</label>
+                  <select id="pgmCompany" class="kiosk-select" data-plain-options="1" ${existing && existing.isBuiltin ? 'disabled' : ''}>
+                    ${(!forkedFromGroup && ((!pinnedPgmSingleCo && isFullGroupSeat()) || draftCompany === 'All Companies' || isExistingUnivNow)) ? `<option value="All Companies" ${draftCompany === 'All Companies' ? 'selected' : ''}>All Companies (Universal)</option>` : ''}
+                    ${pgmAllowedCos.map(co => `<option value="${esc(co)}" ${draftCompany === co ? 'selected' : ''}>${esc(co)} Only</option>`).join('')}
+                  </select>
+                </div>
+                <div class="ssm-field" style="margin:0">
+                  <label>Badge Color</label>
+                  <div class="ssm-seg-pills">
+                    ${TONE_SWATCHES.map(t => `<button type="button" class="kiosk-qchip ${draftTone === t.id ? 'active' : ''}" data-pgm-tone="${t.id}"><span class="pgm-tone-dot" style="background:${t.hex}" aria-hidden="true"></span><span>${t.lbl}</span></button>`).join('')}
+                  </div>
                 </div>
               </div>
             </div>
 
-            <div class="att-policy-timeline-box pgm-ot-card">
-              <div class="ssm-comp-head" style="margin-bottom:6px">
-                <label style="font-size:12px;font-weight:700">Overtime Rules</label>
-                <span class="badge ${otActive ? 'badge-brass' : ''} mono">${esc(otActive ? formatPolicyOtChip({ ot_mode: draftOtMode, ot_multiplier: draftOtMult, ot_max_hours: draftOtMaxHrs, ot_snap_mode: draftOtSnapMode, ot_block_min: draftOtBlockMin, ot_snap_at_min: draftOtSnapAtMin }) : 'No OT')}</span>
+            <div class="pgm-section-card" data-pgm-sec="01">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">01</span>
+                  <strong class="pgm-sec-title">Punctuality, Lateness &amp; Incomplete Punch</strong>
+                </div>
+                <span class="badge mono" id="pgmSec1Badge">${esc(gracePillTxt)} · ${esc(lateChipTxt)}</span>
+              </div>
+              <div class="pgm-grace-grid">
+                <div class="pgm-grace-card">
+                  <label for="pgmGrace" style="font-size:11.5px;font-weight:700;margin:0">Arrival Grace (IN)</label>
+                  <div class="pgm-grace-input-row">
+                    <div class="ssm-seg-pills">
+                      ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${draftGraceMin === m ? 'active' : ''}" data-pgm-grace-in="${m}">${m}m</button>`).join('')}
+                    </div>
+                    <input type="number" id="pgmGrace" class="mono" min="0" max="180" step="1" value="${draftGraceMin}">
+                    <span class="muted" style="font-size:11px">min after shift start</span>
+                  </div>
+                </div>
+                <div class="pgm-grace-card">
+                  <label for="pgmEarlyGrace" style="font-size:11.5px;font-weight:700;margin:0">Leaving Grace (OUT)</label>
+                  <div class="pgm-grace-input-row">
+                    <div class="ssm-seg-pills">
+                      ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${draftEarlyGraceMin === m ? 'active' : ''}" data-pgm-grace-out="${m}">${m}m</button>`).join('')}
+                    </div>
+                    <input type="number" id="pgmEarlyGrace" class="mono" min="0" max="180" step="1" value="${draftEarlyGraceMin}">
+                    <span class="muted" style="font-size:11px">min before shift end</span>
+                  </div>
+                </div>
+              </div>
+              <div class="pgm-punch-rule-grid">
+                <div class="ssm-comp-card">
+                  <div class="ssm-comp-head">
+                    <label for="pgmLateMode">Lateness Deduction</label>
+                    <span class="badge mono" id="pgmLateChipBadge">${esc(lateChipTxt)}</span>
+                  </div>
+                  <div class="ssm-field" style="margin:0 0 4px">
+                    <select id="pgmLateMode" class="kiosk-select" data-plain-options="1">
+                      <option value="exact_hours" ${draftLateMode === 'exact_hours' ? 'selected' : ''}>Exact Minutes (1.0x)</option>
+                      <option value="multiplier" ${draftLateMode === 'multiplier' ? 'selected' : ''}>Rate Multiplier (e.g. 1.5x / 2x)</option>
+                      <option value="step_brackets" ${draftLateMode === 'step_brackets' ? 'selected' : ''}>Step Brackets (e.g. &gt;15m=30m, &gt;30m=60m)</option>
+                      <option value="round_30m" ${draftLateMode === 'round_30m' ? 'selected' : ''}>Round Up 30m (0.50h Blocks)</option>
+                      <option value="round_hour" ${draftLateMode === 'round_hour' ? 'selected' : ''}>Round Up 1h (60m Blocks)</option>
+                      <option value="tiered_half_day" ${draftLateMode === 'tiered_half_day' ? 'selected' : ''}>Tiered Half Day (&gt;=X min = 0.5d)</option>
+                      <option value="half_day_any" ${draftLateMode === 'half_day_any' ? 'selected' : ''}>Any Late = Half Day (0.5d)</option>
+                      <option value="none" ${draftLateMode === 'none' ? 'selected' : ''}>Track Only ($0)</option>
+                    </select>
+                  </div>
+                  ${draftLateMode === 'multiplier' ? `
+                    <div class="att-bracket-row" style="margin-top:4px">
+                      <label for="pgmLateMult" style="font-size:11px;margin:0">Rate Multiplier:</label>
+                      <input type="number" id="pgmLateMult" class="mono" min="1" max="5" step="0.25" value="${draftLateMult}" aria-label="Lateness Multiplier" style="width:74px">
+                      <span class="muted" style="font-size:11px">x $/min</span>
+                    </div>
+                  ` : (draftLateMode === 'step_brackets' ? `
+                    <div class="att-bracket-editor" id="pgmLateBracketsBox">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+                        <span class="muted" style="font-size:11px">Step Brackets (priced 1.0x at $/min):</span>
+                        <div style="display:flex;gap:4px">
+                          <button type="button" class="btn kiosk-mini-btn" id="pgmBrkPreset15Btn">Preset &gt;15m=30m, &gt;30m=60m</button>
+                          <button type="button" class="btn kiosk-mini-btn" id="pgmAddBrkBtn">+ Tier</button>
+                        </div>
+                      </div>
+                      ${draftLateBrackets.map((bk, bIdx) => `
+                        <div class="att-bracket-row" data-pgm-brk-row="${bIdx}">
+                          <span>Over (&gt;)</span>
+                          <input type="number" class="mono" min="0" max="480" step="1" data-pgm-brk-over="${bIdx}" value="${bk.over_min}" aria-label="Minutes late threshold">
+                          <span>m = Bill</span>
+                          <input type="number" class="mono" min="1" max="720" step="5" data-pgm-brk-pen="${bIdx}" value="${bk.penalty_min}" aria-label="Penalty minutes billed">
+                          <span>m</span>
+                          ${draftLateBrackets.length > 1 ? `<button type="button" class="btn btn-sm btn-icon-danger" data-pgm-brk-del="${bIdx}" data-ui-tip="Remove tier" aria-label="Remove tier">${ic('trash')}</button>` : ''}
+                        </div>
+                      `).join('')}
+                      <div class="att-bracket-row">
+                        <label for="pgmLateBelowBrk" style="font-size:11px;margin:0">Below 1st Tier (&lt;=${draftLateBrackets[0].over_min}m):</label>
+                        <select id="pgmLateBelowBrk" class="kiosk-select" data-plain-options="1" style="width:auto;min-width:140px">
+                          <option value="exact" ${draftLateBelowBrk === 'exact' ? 'selected' : ''}>Charge Exact Minutes (1x)</option>
+                          <option value="waive" ${draftLateBelowBrk === 'waive' ? 'selected' : ''}>Waive ($0)</option>
+                        </select>
+                      </div>
+                    </div>
+                  ` : (draftLateMode === 'tiered_half_day' ? `
+                    <div class="att-bracket-row" style="margin-top:4px">
+                      <label for="pgmLateHalfDayMin" style="font-size:11px;margin:0">Half Day Trigger (min):</label>
+                      <input type="number" id="pgmLateHalfDayMin" class="mono" min="5" max="360" step="5" value="${draftLateHalfDayMin}">
+                    </div>
+                  ` : `
+                    <div class="att-snap-hint muted">${esc(lateModeHintMap[draftLateMode] || lateModeHintMap.exact_hours)}</div>
+                  `))}
+                </div>
+                <div class="ssm-comp-card">
+                  <div class="ssm-comp-head">
+                    <label>Single / Incomplete Punch Rule</label>
+                    <span class="badge">${esc(noOutShortLbl)}</span>
+                  </div>
+                  <div class="ssm-seg-pills">
+                    <button type="button" class="kiosk-qchip ${draftNoOut === 'half_day' ? 'active' : ''}" data-pgm-noout="half_day">0.5d Half Day</button>
+                    <button type="button" class="kiosk-qchip ${draftNoOut === 'full_absence' ? 'active' : ''}" data-pgm-noout="full_absence">1.0d Absent</button>
+                    <button type="button" class="kiosk-qchip ${draftNoOut === 'deduct_2h' ? 'active' : ''}" data-pgm-noout="deduct_2h">-2.0h Late</button>
+                    <button type="button" class="kiosk-qchip ${draftNoOut === 'auto_shift_end' ? 'active' : ''}" data-pgm-noout="auto_shift_end">Full Shift</button>
+                  </div>
+                  <div class="att-snap-hint muted">Applies when an employee logs only Clock-IN or only Clock-OUT.</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="pgm-section-card" data-pgm-sec="02">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">02</span>
+                  <strong class="pgm-sec-title">Overtime Rules</strong>
+                </div>
+                <span class="badge ${otActive ? 'badge-brass' : ''} mono" id="pgmSec2Badge">${esc(otChipTxt)}</span>
               </div>
               <div class="pgm-ot-top-row">
                 <div class="ssm-field" style="margin:0">
@@ -212833,7 +213095,7 @@
                 ` : ''}
               </div>
               ${otActive ? `
-                <div class="att-snap-row" style="margin-top:8px">
+                <div class="att-snap-row" style="margin-top:4px">
                   <div class="ssm-field" style="margin:0">
                     <label for="pgmOtThreshMin">OT Start Threshold (min)</label>
                     <input type="number" id="pgmOtThreshMin" class="mono" min="0" max="180" step="1" value="${draftOtThreshMin}">
@@ -212850,7 +213112,7 @@
                     </select>
                   </div>
                 </div>
-                <div class="att-snap-row" style="margin-top:8px">
+                <div class="att-snap-row" style="margin-top:4px">
                   <div class="ssm-field" style="margin:0">
                     <label for="pgmOtSnapMode">Overtime Snap / Block Rule</label>
                     <select id="pgmOtSnapMode" class="kiosk-select" data-plain-options="1">
@@ -212875,89 +213137,17 @@
                 </div>
                 <div class="att-snap-hint">${esc(otSnapExampleHint)}</div>
               ` : `
-                <div class="att-snap-hint muted">Overtime is disabled under this policy. Employees clock out at actual departure with 0h paid OT.</div>
+                <div class="att-snap-hint muted">Overtime is disabled under this group. Employees clock out at actual departure with 0h paid OT.</div>
               `}
             </div>
 
-            <div class="ssm-comp-workbench">
-              <div class="ssm-comp-card">
-                <div class="ssm-comp-head">
-                  <label for="pgmLateMode">Lateness Deduction</label>
-                  <span class="badge mono">${esc(formatPolicyLateChip({ late_penalty_mode: draftLateMode, late_multiplier: draftLateMult, late_brackets: draftLateBrackets, late_below_bracket_mode: draftLateBelowBrk, late_half_day_after_min: draftLateHalfDayMin }))}</span>
+            <div class="pgm-section-card" data-pgm-sec="03">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">03</span>
+                  <strong class="pgm-sec-title">Leave Entitlements &amp; Payroll Basis</strong>
                 </div>
-                <div class="ssm-field" style="margin:0 0 4px">
-                  <select id="pgmLateMode" class="kiosk-select" data-plain-options="1">
-                    <option value="exact_hours" ${draftLateMode === 'exact_hours' ? 'selected' : ''}>Exact Minutes (1.0x)</option>
-                    <option value="multiplier" ${draftLateMode === 'multiplier' ? 'selected' : ''}>Rate Multiplier (e.g. 1.5x / 2x)</option>
-                    <option value="step_brackets" ${draftLateMode === 'step_brackets' ? 'selected' : ''}>Step Brackets (e.g. &gt;15m=30m, &gt;30m=60m)</option>
-                    <option value="round_30m" ${draftLateMode === 'round_30m' ? 'selected' : ''}>Round Up 30m (0.50h Blocks)</option>
-                    <option value="round_hour" ${draftLateMode === 'round_hour' ? 'selected' : ''}>Round Up 1h (60m Blocks)</option>
-                    <option value="tiered_half_day" ${draftLateMode === 'tiered_half_day' ? 'selected' : ''}>Tiered Half Day (&gt;=X min = 0.5d)</option>
-                    <option value="half_day_any" ${draftLateMode === 'half_day_any' ? 'selected' : ''}>Any Late = Half Day (0.5d)</option>
-                    <option value="none" ${draftLateMode === 'none' ? 'selected' : ''}>Track Only ($0)</option>
-                  </select>
-                </div>
-                ${draftLateMode === 'multiplier' ? `
-                  <div class="att-bracket-row" style="margin-top:4px">
-                    <label for="pgmLateMult" style="font-size:11px;margin:0">Rate Multiplier:</label>
-                    <input type="number" id="pgmLateMult" class="mono" min="1" max="5" step="0.25" value="${draftLateMult}" aria-label="Lateness Multiplier" style="width:74px">
-                    <span class="muted" style="font-size:11px">x $/min</span>
-                  </div>
-                ` : (draftLateMode === 'step_brackets' ? `
-                  <div class="att-bracket-editor" id="pgmLateBracketsBox">
-                    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
-                      <span class="muted" style="font-size:11px">Step Brackets (priced 1.0x at $/min):</span>
-                      <div style="display:flex;gap:4px">
-                        <button type="button" class="btn kiosk-mini-btn" id="pgmBrkPreset15Btn">Preset &gt;15m=30m, &gt;30m=60m</button>
-                        <button type="button" class="btn kiosk-mini-btn" id="pgmAddBrkBtn">+ Tier</button>
-                      </div>
-                    </div>
-                    ${draftLateBrackets.map((bk, bIdx) => `
-                      <div class="att-bracket-row" data-pgm-brk-row="${bIdx}">
-                        <span>Over (&gt;)</span>
-                        <input type="number" class="mono" min="0" max="480" step="1" data-pgm-brk-over="${bIdx}" value="${bk.over_min}" aria-label="Minutes late threshold">
-                        <span>m = Bill</span>
-                        <input type="number" class="mono" min="1" max="720" step="5" data-pgm-brk-pen="${bIdx}" value="${bk.penalty_min}" aria-label="Penalty minutes billed">
-                        <span>m</span>
-                        ${draftLateBrackets.length > 1 ? `<button type="button" class="btn btn-sm btn-icon-danger" data-pgm-brk-del="${bIdx}" data-ui-tip="Remove tier" aria-label="Remove tier">${ic('trash')}</button>` : ''}
-                      </div>
-                    `).join('')}
-                    <div class="att-bracket-row">
-                      <label for="pgmLateBelowBrk" style="font-size:11px;margin:0">Below 1st Tier (&lt;=${draftLateBrackets[0].over_min}m):</label>
-                      <select id="pgmLateBelowBrk" class="kiosk-select" data-plain-options="1" style="width:auto;min-width:140px">
-                        <option value="exact" ${draftLateBelowBrk === 'exact' ? 'selected' : ''}>Charge Exact Minutes (1x)</option>
-                        <option value="waive" ${draftLateBelowBrk === 'waive' ? 'selected' : ''}>Waive ($0)</option>
-                      </select>
-                    </div>
-                  </div>
-                ` : (draftLateMode === 'tiered_half_day' ? `
-                  <div class="att-bracket-row" style="margin-top:4px">
-                    <label for="pgmLateHalfDayMin" style="font-size:11px;margin:0">Half Day Trigger (min):</label>
-                    <input type="number" id="pgmLateHalfDayMin" class="mono" min="5" max="360" step="5" value="${draftLateHalfDayMin}">
-                  </div>
-                ` : `
-                  <div class="att-snap-hint muted">${esc(lateModeHintMap[draftLateMode] || lateModeHintMap.exact_hours)}</div>
-                `))}
-              </div>
-
-              <div class="ssm-comp-card">
-                <div class="ssm-comp-head">
-                  <label>Single / Incomplete Punch Rule</label>
-                </div>
-                <div class="ssm-seg-pills">
-                  <button type="button" class="kiosk-qchip ${draftNoOut === 'half_day' ? 'active' : ''}" data-pgm-noout="half_day">0.5d Half Day</button>
-                  <button type="button" class="kiosk-qchip ${draftNoOut === 'full_absence' ? 'active' : ''}" data-pgm-noout="full_absence">1.0d Absent</button>
-                  <button type="button" class="kiosk-qchip ${draftNoOut === 'deduct_2h' ? 'active' : ''}" data-pgm-noout="deduct_2h">-2.0h Late</button>
-                  <button type="button" class="kiosk-qchip ${draftNoOut === 'auto_shift_end' ? 'active' : ''}" data-pgm-noout="auto_shift_end">Full Shift</button>
-                </div>
-                <div class="att-snap-hint muted">Applies when an employee logs only Clock-IN or only Clock-OUT.</div>
-              </div>
-            </div>
-
-            <div class="att-policy-timeline-box">
-              <div class="ssm-comp-head" style="margin-bottom:6px">
-                <label style="font-size:12px;font-weight:700">Contract &amp; Leave Baseline</label>
-                <span class="badge mono">${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d/mo</span>
+                <span class="badge mono" id="pgmSec3Badge">${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d/mo</span>
               </div>
               <div class="pgm-leave-grid">
                 <div class="ssm-field" style="margin:0">
@@ -212978,9 +213168,32 @@
               </div>
             </div>
 
-            <div class="att-policy-timeline-box">
-              <div class="ssm-comp-head" style="margin-bottom:6px">
-                <label style="font-size:12px;font-weight:700">${draftEditingVersionId ? 'Edit Policy Version Window' : 'Effective Date &amp; Version History'}</label>
+            <div class="pgm-section-card" data-pgm-sec="04">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">04</span>
+                  <strong class="pgm-sec-title">Group Perks &amp; Allowances</strong>
+                  <span class="badge mono" id="pgmSec4Badge">${fmtNum(draftPerks.length)} active</span>
+                </div>
+                <div class="ssm-custom-perk-add">
+                  <input type="text" id="pgmCustomPerkInp" value="${esc(draftCustomPerkInp)}" placeholder="Add custom perk..." aria-label="Custom perk name">
+                  <button type="button" class="btn kiosk-mini-btn" id="pgmAddPerkBtn">${ic('plus')} <span>Add</span></button>
+                </div>
+              </div>
+              <div class="ssm-perks-studio-grid">
+                ${perkCatalog.map(p => {
+                  const isOn = draftPerks.some(x => norm(x) === norm(p.id));
+                  return `<button type="button" class="ssm-perk-chip ${isOn ? 'active' : ''}" data-pgm-perk="${esc(p.id)}" aria-pressed="${isOn ? 'true' : 'false'}"><span class="ssm-perk-ico">${ic(p.icon || 'check_circle')}</span><span>${esc(p.label)}</span></button>`;
+                }).join('')}
+              </div>
+            </div>
+
+            <div class="pgm-section-card" data-pgm-sec="05">
+              <div class="pgm-sec-head">
+                <div class="pgm-sec-title-grp">
+                  <span class="pgm-sec-num mono">05</span>
+                  <strong class="pgm-sec-title">${draftEditingVersionId ? 'Edit Policy Version Window' : 'Effective Date, Version History &amp; Assignment'}</strong>
+                </div>
                 ${draftEditingVersionId ? `<button type="button" class="btn kiosk-mini-btn" id="pgmCancelVerEditBtn">Cancel Edit</button>` : `<span class="muted" style="font-size:11px">Leave dates blank to update baseline in place, or enter a start date to record a chronological policy switch</span>`}
               </div>
               <div class="pgm-eff-grid">
@@ -213006,9 +213219,10 @@
                     const vSnapLbl = formatOtSnapShort(v.ot_snap_mode, v.ot_block_min, v.ot_snap_at_min, true);
                     const vLateLbl = formatPolicyLateChip(v);
                     const vOtLbl = v.ot_mode === 'none' ? 'No OT' : `OT >=${vt}m · ${vSnapLbl}`;
+                    const vGraceLbl = v.grace_min != null ? ` · ${formatShiftGracePill(v.grace_min, v.early_leave_grace_min)}` : '';
                     return `<div class="att-policy-ver-row ${draftEditingVersionId === v.id ? 'is-editing' : ''}">
                       <span class="mono"><b>${esc(vFrom)}</b> .. ${esc(vTo)}</span>
-                      <span class="mono">${esc(vOtLbl)} · ${esc(vLateLbl)}</span>
+                      <span class="mono">${esc(vOtLbl)} · ${esc(vLateLbl)}${esc(vGraceLbl)}</span>
                       ${v.note ? `<span class="muted">${esc(v.note)}</span>` : '<span></span>'}
                       <span style="display:inline-flex;gap:4px;margin-inline-start:auto">
                         <button type="button" class="btn kiosk-mini-btn" data-pgm-edit-ver="${esc(v.id)}">Edit</button>
@@ -213030,48 +213244,48 @@
                 const pgmLegHtml = renderLegacyTenthBackfillPillHtml({ company: draftCompany !== 'All Companies' ? draftCompany : (explicitTargetCo || ''), staffNames: assignedStaff.map(s => s.name) });
                 return pgmLegHtml ? `<div class="att-backfill-preview" id="pgmBackfillPreview">${pgmLegHtml}</div>` : '';
               })()}
-            </div>
 
-            ${(() => {
-              const showTargetCoPicker = (!draftCompany || draftCompany === 'All Companies' || draftCompany === 'All BUs') && industryAllowedCos.length > 1;
-              const targetDefCoNow = effDefCo(draftCompany);
-              const canToggleDef = Boolean(targetDefCoNow) && !isRo;
-              const wasCoDefNow = Boolean(existing && targetDefCoNow && getCompanyDefaultPolicyGroupId(targetDefCoNow) === existing.id);
-              let revertHtml = '';
-              if (wasCoDefNow && !draftSetCoDef) {
-                const fbId = _pickActiveFallbackPolicyGroupId(existing.id, targetDefCoNow);
-                const fbGrp = groups.find(g => g.id === fbId) || (DEFAULT_POLICY_GROUPS || []).find(g => g.id === fbId);
-                const fbName = fbGrp ? fbGrp.name : fbId;
-                revertHtml = `<div class="pgm-default-revert-note">${ic('info')} Unchecking restores ${esc(targetDefCoNow)} default back to <strong>${esc(fbName)}</strong>.</div>`;
-              }
-              return `
-                ${isRo ? `<div class="pgm-ro-banner">${ic('lock')} <span><strong>View Only:</strong> Full-group scheduling rights are required to modify Attendance &amp; OT Policies.</span></div>` : ''}
-                ${showTargetCoPicker ? `
-                  <div class="pgm-default-target-row">
-                    <label for="pgmDefaultTargetCo">Default Target Company</label>
-                    <select id="pgmDefaultTargetCo" class="kiosk-select" data-plain-options="1"${isRo ? ' disabled' : ''}>
-                      <option value="">Select company...</option>
-                      ${industryAllowedCos.map(coName => `<option value="${esc(coName)}"${coName === draftTargetDefCo ? ' selected' : ''}>${esc(coName)}</option>`).join('')}
-                    </select>
-                  </div>
-                ` : ''}
-                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
-                  <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:${canToggleDef ? 'pointer' : 'not-allowed'};margin:0;opacity:${targetDefCoNow ? '1' : '0.68'}">
-                    <input type="checkbox" id="pgmSetCoDefaultChk" ${draftSetCoDef ? 'checked' : ''}${canToggleDef ? '' : ' disabled'}>
-                    <span>${targetDefCoNow ? `Set as Default Policy for ${esc(targetDefCoNow)}` : 'Select a target company above to set as Default Policy'}</span>
-                  </label>
-                  ${(existing || (forkedFromGroup && isSingleDraftCo)) ? `
-                    <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:${isRo ? 'not-allowed' : 'pointer'};margin:0">
-                      <input type="checkbox" id="pgmBackfillChk" ${draftBackfill ? 'checked' : ''}${isRo ? ' disabled' : ''}>
-                      <span>${existing ? `Backfill all ${fmtNum(assignedCnt)} staff assigned to ${esc(existing.name)}` : `Move &amp; backfill ${fmtNum(assignedCnt)} ${esc(draftCompany)} staff from ${esc(forkedFromGroup.name)}`}</span>
-                    </label>
+              ${(() => {
+                const showTargetCoPicker = (!draftCompany || draftCompany === 'All Companies' || draftCompany === 'All BUs') && industryAllowedCos.length > 1;
+                const targetDefCoNow = effDefCo(draftCompany);
+                const canToggleDef = Boolean(targetDefCoNow) && !isRo;
+                const wasCoDefNow = Boolean(existing && targetDefCoNow && getCompanyDefaultPolicyGroupId(targetDefCoNow) === existing.id);
+                let revertHtml = '';
+                if (wasCoDefNow && !draftSetCoDef) {
+                  const fbId = _pickActiveFallbackPolicyGroupId(existing.id, targetDefCoNow);
+                  const fbGrp = groups.find(g => g.id === fbId) || (DEFAULT_POLICY_GROUPS || []).find(g => g.id === fbId);
+                  const fbName = fbGrp ? fbGrp.name : fbId;
+                  revertHtml = `<div class="pgm-default-revert-note">${ic('info')} Unchecking restores ${esc(targetDefCoNow)} default back to <strong>${esc(fbName)}</strong>.</div>`;
+                }
+                return `
+                  ${isRo ? `<div class="pgm-ro-banner">${ic('lock')} <span><strong>View Only:</strong> Full-group scheduling rights are required to modify Policy &amp; Perks Groups.</span></div>` : ''}
+                  ${showTargetCoPicker ? `
+                    <div class="pgm-default-target-row">
+                      <label for="pgmDefaultTargetCo">Default Target Company</label>
+                      <select id="pgmDefaultTargetCo" class="kiosk-select" data-plain-options="1"${isRo ? ' disabled' : ''}>
+                        <option value="">Select company...</option>
+                        ${industryAllowedCos.map(coName => `<option value="${esc(coName)}"${coName === draftTargetDefCo ? ' selected' : ''}>${esc(coName)}</option>`).join('')}
+                      </select>
+                    </div>
                   ` : ''}
-                </div>
-                ${revertHtml}
-              `;
-            })()}
-          </div>
-          <div class="modal-foot" style="justify-content:space-between">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding-top:4px">
+                    <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:${canToggleDef ? 'pointer' : 'not-allowed'};margin:0;opacity:${targetDefCoNow ? '1' : '0.68'}">
+                      <input type="checkbox" id="pgmSetCoDefaultChk" ${draftSetCoDef ? 'checked' : ''}${canToggleDef ? '' : ' disabled'}>
+                      <span>${targetDefCoNow ? `Set as Default Group for ${esc(targetDefCoNow)}` : 'Select a target company above to set as Default Group'}</span>
+                    </label>
+                    ${(existing || (forkedFromGroup && isSingleDraftCo)) ? `
+                      <label style="display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;cursor:${isRo ? 'not-allowed' : 'pointer'};margin:0">
+                        <input type="checkbox" id="pgmBackfillChk" ${draftBackfill ? 'checked' : ''}${isRo ? ' disabled' : ''}>
+                        <span>${existing ? `Backfill all ${fmtNum(assignedCnt)} staff assigned to ${esc(existing.name)}` : `Move &amp; backfill ${fmtNum(assignedCnt)} ${esc(draftCompany)} staff from ${esc(forkedFromGroup.name)}`}</span>
+                      </label>
+                    ` : ''}
+                  </div>
+                  ${revertHtml}
+                `;
+              })()}
+            </div>
+      `;
+      const footInnerHtml = `
             <div>
               ${(() => {
                 if (!existing || isRo) return '';
@@ -213080,26 +213294,49 @@
                 const pgIsUniv = !existing.company || norm(existing.company) === norm('All Companies') || norm(existing.company) === norm('All BUs');
                 const pgRemUniv = pgRem.filter(g => !g.company || norm(g.company) === norm('All Companies') || norm(g.company) === norm('All BUs'));
                 const pgBlockedLast = pgRem.length < 1 || (pgIsUniv && pgRemUniv.length < 1);
-                return `<button type="button" class="btn btn-danger-outline" id="pgmDeleteBtn"${pgBlockedLast ? ' disabled data-ui-tip="At least one company-wide Attendance &amp; OT Policy must remain"' : ''}>${ic('trash')}<span>Delete Policy</span></button>`;
+                return `<button type="button" class="btn btn-danger-outline" id="pgmDeleteBtn"${pgBlockedLast ? ' disabled data-ui-tip="At least one company-wide Policy &amp; Perks Group must remain"' : ''}>${ic('trash')}<span>Delete Group</span></button>`;
               })()}
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button type="button" class="btn" id="pgmCancelBtn">${isRo ? 'Close' : 'Cancel'}</button>
               ${isRo ? '' : `<button type="button" class="btn" id="pgmSimulateDiffBtn">${ic('sliders')} <span>Simulate Employee Diff</span></button>`}
-              ${isRo ? '' : `<button type="button" class="btn btn-primary" id="pgmSaveBtn">${ic('check_circle')} ${existing ? 'Save Policy &amp; Backfill' : 'Create Policy'}</button>`}
+              ${isRo ? '' : `<button type="button" class="btn btn-primary" id="pgmSaveBtn">${ic('check_circle')} ${existing ? 'Save Group &amp; Backfill' : 'Create Group'}</button>`}
             </div>
-          </div>
-        </div>
       `;
+      const existingCardEl = modal.querySelector('.pgm-modal-card');
+      const existingHeadEl = existingCardEl ? existingCardEl.querySelector('.modal-head') : null;
+      const existingRibbonEl = existingCardEl ? existingCardEl.querySelector('#pgmLiveRibbon') : null;
+      const existingBodyEl = existingCardEl ? existingCardEl.querySelector('.modal-body') : null;
+      const existingFootEl = existingCardEl ? existingCardEl.querySelector('.modal-foot') : null;
+      if (existingCardEl && existingHeadEl && existingRibbonEl && existingBodyEl && existingFootEl) {
+        existingCardEl.setAttribute('data-tone', draftTone);
+        existingHeadEl.innerHTML = headInnerHtml;
+        existingRibbonEl.innerHTML = ribbonInnerHtml;
+        existingBodyEl.innerHTML = bodyInnerHtml;
+        existingFootEl.innerHTML = footInnerHtml;
+      } else {
+        modal.innerHTML = `
+          <div class="modal-card pgm-modal-card" data-tone="${esc(draftTone)}">
+            <div class="modal-head">${headInnerHtml}</div>
+            <div class="pgm-live-ribbon" id="pgmLiveRibbon">${ribbonInnerHtml}</div>
+            <div class="modal-body pgm-modal-body">${bodyInnerHtml}</div>
+            <div class="modal-foot" style="justify-content:space-between">${footInnerHtml}</div>
+          </div>
+        `;
+      }
 
       $('pgmCloseBtn')?.addEventListener('click', closePolicyGroupModal);
       $('pgmCancelBtn')?.addEventListener('click', closePolicyGroupModal);
       if (isRo) {
         wireModalSuggestions(modal);
+        if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(modal);
         stripNativeTitles(modal);
         modal.querySelectorAll('.modal-body input, .modal-body select, .modal-body textarea, .modal-body button').forEach(el => {
           el.disabled = true;
         });
+        const nextRoBody = modal.querySelector('.modal-body');
+        if (nextRoBody) nextRoBody.scrollTop = pgmFirstRender ? 0 : prevScrollTop;
+        pgmFirstRender = false;
         return;
       }
 
@@ -213107,6 +213344,8 @@
         if ($('pgmName')) draftName = $('pgmName').value;
         if ($('pgmCompany') && !$('pgmCompany').disabled) draftCompany = $('pgmCompany').value || 'All Companies';
         draftMathMode = 'per_minute';
+        if ($('pgmGrace')) draftGraceMin = parseRequiredGraceMin($('pgmGrace').value, draftGraceMin, 180);
+        if ($('pgmEarlyGrace')) draftEarlyGraceMin = parseRequiredGraceMin($('pgmEarlyGrace').value, draftEarlyGraceMin, 180);
         if ($('pgmOtThreshMin')) draftOtThreshMin = clampAttThresholdMin($('pgmOtThreshMin').value, 10);
         if ($('pgmOtEarlyThreshMin')) draftOtEarlyThreshMin = clampAttThresholdMin($('pgmOtEarlyThreshMin').value, 15);
         if ($('pgmOtCountFrom')) draftOtCountFrom = normalizeOtCountFrom($('pgmOtCountFrom').value);
@@ -213143,9 +213382,81 @@
         if ($('pgmOtMaxHrs')) draftOtMaxHrs = finiteClamp($('pgmOtMaxHrs').value, draftOtMaxHrs, 0, 24);
         if ($('pgmVacDays')) draftVacDays = finiteClamp($('pgmVacDays').value, draftVacDays, 0, 90, true);
         if ($('pgmSickDays')) draftSickDays = finiteClamp($('pgmSickDays').value, draftSickDays, 0, 60, true);
+        if ($('pgmCustomPerkInp')) draftCustomPerkInp = $('pgmCustomPerkInp').value;
         if ($('pgmSetCoDefaultChk')) draftSetCoDef = Boolean($('pgmSetCoDefaultChk').checked);
         if ($('pgmBackfillChk')) draftBackfill = Boolean($('pgmBackfillChk').checked);
       };
+
+      const updatePgmRibbonInPlace = () => {
+        syncPgmDom();
+        const gTxt = formatShiftGracePill(draftGraceMin, draftEarlyGraceMin);
+        const lTxt = formatPolicyLateChip({ late_penalty_mode: draftLateMode, late_multiplier: draftLateMult, late_brackets: draftLateBrackets, late_below_bracket_mode: draftLateBelowBrk, late_half_day_after_min: draftLateHalfDayMin });
+        const oTxt = draftOtMode !== 'none'
+          ? formatPolicyOtChip({ ot_mode: draftOtMode, ot_multiplier: draftOtMult, ot_max_hours: draftOtMaxHrs, ot_snap_mode: draftOtSnapMode, ot_block_min: draftOtBlockMin, ot_snap_at_min: draftOtSnapAtMin })
+          : 'No OT';
+        const noTxt = noOutLabelMap[draftNoOut] || '0.5d Half Day';
+        if ($('pgmRibGraceVal')) $('pgmRibGraceVal').textContent = gTxt;
+        if ($('pgmRibLateVal')) $('pgmRibLateVal').textContent = `${lTxt} · ${noTxt}`;
+        if ($('pgmRibOtVal')) $('pgmRibOtVal').textContent = oTxt;
+        if ($('pgmRibLeaveVal')) $('pgmRibLeaveVal').textContent = `${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d · ${fmtNum(draftPerks.length)} perks`;
+        if ($('pgmSec1Badge')) $('pgmSec1Badge').textContent = `${gTxt} · ${lTxt}`;
+        if ($('pgmSec2Badge')) $('pgmSec2Badge').textContent = oTxt;
+        if ($('pgmSec3Badge')) $('pgmSec3Badge').textContent = `${fmtNum(draftVacDays)}d Vac · ${fmtNum(draftSickDays)}d Sick · ${draftWorkDays}d/mo`;
+        if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') {
+          if ($('pgmLiveRibbon')) window.MFG_I18N.translateDom($('pgmLiveRibbon'));
+          [$('pgmSec1Badge'), $('pgmSec2Badge'), $('pgmSec3Badge')].forEach(el => {
+            if (el) window.MFG_I18N.translateDom(el);
+          });
+        }
+        modal.querySelectorAll('[data-pgm-grace-in]').forEach(btn => {
+          btn.classList.toggle('active', Number(btn.getAttribute('data-pgm-grace-in')) === draftGraceMin);
+        });
+        modal.querySelectorAll('[data-pgm-grace-out]').forEach(btn => {
+          btn.classList.toggle('active', Number(btn.getAttribute('data-pgm-grace-out')) === draftEarlyGraceMin);
+        });
+      };
+
+      ['pgmName', 'pgmGrace', 'pgmEarlyGrace', 'pgmVacDays', 'pgmSickDays', 'pgmOtMaxHrs', 'pgmOtThreshMin', 'pgmOtEarlyThreshMin', 'pgmOtSnapAtMin', 'pgmOtMult', 'pgmLateMult', 'pgmLateHalfDayMin', 'pgmVersionNote', 'pgmCustomPerkInp'].forEach(id => {
+        $(id)?.addEventListener('input', updatePgmRibbonInPlace);
+      });
+      modal.querySelectorAll('[data-pgm-grace-in]').forEach(b => b.addEventListener('click', () => {
+        syncPgmDom();
+        draftGraceMin = parseRequiredGraceMin(b.getAttribute('data-pgm-grace-in'), draftGraceMin, 180);
+        renderGroupModal();
+      }));
+      modal.querySelectorAll('[data-pgm-grace-out]').forEach(b => b.addEventListener('click', () => {
+        syncPgmDom();
+        draftEarlyGraceMin = parseRequiredGraceMin(b.getAttribute('data-pgm-grace-out'), draftEarlyGraceMin, 180);
+        renderGroupModal();
+      }));
+      $('pgmGrace')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
+      $('pgmEarlyGrace')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
+      modal.querySelectorAll('[data-pgm-perk]').forEach(b => b.addEventListener('click', () => {
+        syncPgmDom();
+        const pk = b.getAttribute('data-pgm-perk') || '';
+        if (!pk) return;
+        const existsIdx = draftPerks.findIndex(x => norm(x) === norm(pk));
+        if (existsIdx >= 0) draftPerks = draftPerks.filter((_, i) => i !== existsIdx);
+        else draftPerks = draftPerks.concat([pk]);
+        renderGroupModal();
+      }));
+      const addCustomPgmPerk = () => {
+        syncPgmDom();
+        const cleanPerk = String(draftCustomPerkInp || '').trim();
+        if (!cleanPerk) return;
+        if (!draftPerks.some(x => norm(x) === norm(cleanPerk))) {
+          draftPerks = draftPerks.concat([cleanPerk]);
+        }
+        draftCustomPerkInp = '';
+        renderGroupModal();
+      };
+      $('pgmAddPerkBtn')?.addEventListener('click', addCustomPgmPerk);
+      $('pgmCustomPerkInp')?.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          addCustomPgmPerk();
+        }
+      });
 
       $('pgmOtSnapMode')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
       $('pgmOtBlockMin')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
@@ -213208,6 +213519,8 @@
         draftEffTo = v.end_date || '';
         draftVersionNote = v.note || '';
         draftMathMode = 'per_minute';
+        if (v.grace_min != null) draftGraceMin = parseRequiredGraceMin(v.grace_min, draftGraceMin, 180);
+        if (v.early_leave_grace_min != null) draftEarlyGraceMin = parseRequiredGraceMin(v.early_leave_grace_min, draftGraceMin, 180);
         if (v.ot_mode) draftOtMode = v.ot_mode;
         if (v.ot_max_hours != null) draftOtMaxHrs = Number(v.ot_max_hours);
         if (v.ot_threshold_min != null) draftOtThreshMin = clampAttThresholdMin(v.ot_threshold_min, 10);
@@ -213265,7 +213578,7 @@
         syncPgmDom();
         draftOtMultCustom = true;
         renderGroupModal();
-        setTimeout(() => $('pgmOtMult')?.focus(), 10);
+        setTimeout(() => $('pgmOtMult')?.focus({ preventScroll: true }), 10);
       });
       $('pgmOtMult')?.addEventListener('change', () => {
         syncPgmDom();
@@ -213311,7 +213624,7 @@
               pgDelBtn.dataset.armed = '';
               pgDelBtn.classList.remove('armed');
               const s = pgDelBtn.querySelector('span');
-              if (s) s.textContent = _trAttUi('Delete Policy');
+              if (s) s.textContent = _trAttUi('Delete Group');
             }
             hideTemplateDeleteImpact(pgDelBtn);
           }, pgImpact ? 9000 : 3500);
@@ -213322,10 +213635,8 @@
         const r = deletePolicyGroup(existing.id);
         if (r.ok) {
           closePolicyGroupModal();
-          if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen && !r.touchedCount) {
-            refreshPayrollPolicySectionInPlace();
-          } else if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') {
-            renderApp();
+          if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') {
+            renderPayrollViewPreservingScroll({ fullPage: Boolean(r.touchedCount) });
           }
           if (typeof onSaved === 'function') onSaved(null);
           toast(`${_trAttUi('Deleted policy')} ${existing.name}`, 'ok');
@@ -213361,6 +213672,8 @@
           draftEffTo = '';
           draftVersionNote = '';
           const resNow = resolvePolicyGroupAtDate(srcGrp, chosenCo, todayISO());
+          draftGraceMin = parseRequiredGraceMin(resNow.grace_min, 10, 180);
+          draftEarlyGraceMin = parseRequiredGraceMin(resNow.early_leave_grace_min, draftGraceMin, 180);
           draftOtThreshMin = resNow.ot_threshold_min;
           draftOtEarlyThreshMin = resNow.ot_early_threshold_min;
           draftOtCountFrom = resNow.ot_count_from;
@@ -213402,18 +213715,18 @@
         syncPgmDom();
         const cleanName = String(draftName || '').trim();
         if (!cleanName) {
-          toast('Enter a name for the Attendance & OT Policy', 'warn');
-          $('pgmName')?.focus();
+          toast('Enter a name for the Policy & Perks Group', 'warn');
+          $('pgmName')?.focus({ preventScroll: true });
           return null;
         }
         if (draftEffTo && !draftEffFrom) {
           toast('Enter an Effective From date when setting Effective To', 'warn');
-          $('pgmEffectiveFrom')?.focus();
+          $('pgmEffectiveFrom')?.focus({ preventScroll: true });
           return null;
         }
         if (draftEffTo && draftEffFrom && draftEffTo < draftEffFrom) {
           toast('Effective End Date must be on or after Start Date', 'warn');
-          $('pgmEffectiveTo')?.focus();
+          $('pgmEffectiveTo')?.focus({ preventScroll: true });
           return null;
         }
         const targetDefCo = effDefCo(draftCompany);
@@ -213426,6 +213739,8 @@
           name: cleanName,
           company: existing && existing.isBuiltin ? 'All Companies' : draftCompany,
           math_mode: 'per_minute',
+          grace_min: draftGraceMin,
+          early_leave_grace_min: draftEarlyGraceMin,
           ot_threshold_min: draftOtThreshMin,
           ot_early_threshold_min: draftOtEarlyThreshMin,
           ot_count_from: draftOtCountFrom,
@@ -213444,6 +213759,7 @@
           sick_days: draftSickDays,
           working_days: draftWorkDays,
           no_clock_out_rule: draftNoOut,
+          perks: draftPerks.slice(),
           tone: draftTone,
           effective_from: draftEffFrom,
           effective_to: draftEffTo,
@@ -213499,10 +213815,8 @@
             .map(s => s.name);
           const pgRemLeg = detectLegacyTenthHourBackfill({ company: pgScopeCo, staffNames: pgStaffNames.length ? pgStaffNames : null, countOnly: true });
           closePolicyGroupModal();
-          if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen && totalAttBfCount === 0) {
-            refreshPayrollPolicySectionInPlace();
-          } else if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') {
-            renderApp();
+          if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') {
+            renderPayrollViewPreservingScroll({ fullPage: totalAttBfCount > 0 });
           }
           if (typeof onSaved === 'function') onSaved(res.policyGroup);
           toast(
@@ -213513,7 +213827,7 @@
               : undefined
           );
         } else {
-          toast(res.error || 'Could not save Attendance & OT Policy', 'err');
+          toast(res.error || 'Could not save Policy & Perks Group', 'err');
         }
       };
       const openPgmSim = () => {
@@ -213540,7 +213854,11 @@
         if (ctx) commitPgmSaveContext(ctx);
       });
       wireModalSuggestions(modal);
+      if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(modal);
       stripNativeTitles(modal);
+      const nextBody = modal.querySelector('.modal-body');
+      if (nextBody) nextBody.scrollTop = pgmFirstRender ? 0 : prevScrollTop;
+      pgmFirstRender = false;
     };
 
     _auxModalDirty = false;
@@ -214013,6 +214331,37 @@
     };
   }
 
+  function renderPayrollViewPreservingScroll(opts = {}) {
+    if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen && !opts.fullPage) {
+      refreshPayrollPolicySectionInPlace();
+      return;
+    }
+    const wsEl = $('workspace');
+    const prevWsScroll = wsEl ? wsEl.scrollTop : 0;
+    const prevWrapScrolls = new Map();
+    if (wsEl) {
+      wsEl.querySelectorAll('.table-wrap').forEach((tw, idx) => {
+        const tbl = tw.querySelector('table[id]');
+        const k = tw.id ? `#${tw.id}` : (tbl ? tbl.id : `idx:${idx}`);
+        if (tw.scrollTop || tw.scrollLeft) prevWrapScrolls.set(k, { top: tw.scrollTop, left: tw.scrollLeft });
+      });
+    }
+    renderApp();
+    const wsAfter = $('workspace');
+    if (wsAfter) {
+      wsAfter.querySelectorAll('.table-wrap').forEach((tw, idx) => {
+        const tbl = tw.querySelector('table[id]');
+        const k = tw.id ? `#${tw.id}` : (tbl ? tbl.id : `idx:${idx}`);
+        const saved = prevWrapScrolls.get(k);
+        if (saved) {
+          tw.scrollTop = saved.top;
+          tw.scrollLeft = saved.left;
+        }
+      });
+      wsAfter.scrollTop = prevWsScroll;
+    }
+  }
+
   function refreshPayrollPolicySectionInPlace() {
     if (STATE.view !== 'payroll_attendance') {
       renderApp();
@@ -214030,6 +214379,14 @@
       renderApp();
       return;
     }
+    const wsEl = $('workspace');
+    const prevWsScroll = wsEl ? wsEl.scrollTop : 0;
+    const prevWrapScrolls = new Map();
+    curSec.querySelectorAll('.table-wrap').forEach((tw, idx) => {
+      const tbl = tw.querySelector('table[id]');
+      const k = tw.id ? `#${tw.id}` : (tbl ? tbl.id : `idx:${idx}`);
+      if (tw.scrollTop || tw.scrollLeft) prevWrapScrolls.set(k, { top: tw.scrollTop, left: tw.scrollLeft });
+    });
     if (_uiTipObserver) _uiTipObserver.disconnect();
     try {
       curSec.replaceWith(nextSec);
@@ -214096,6 +214453,16 @@
         window.MFG_I18N.translateDom(nextSec);
       }
       stripNativeTitles(nextSec);
+      nextSec.querySelectorAll('.table-wrap').forEach((tw, idx) => {
+        const tbl = tw.querySelector('table[id]');
+        const k = tw.id ? `#${tw.id}` : (tbl ? tbl.id : `idx:${idx}`);
+        const saved = prevWrapScrolls.get(k);
+        if (saved) {
+          tw.scrollTop = saved.top;
+          tw.scrollLeft = saved.left;
+        }
+      });
+      if (wsEl) wsEl.scrollTop = prevWsScroll;
       if (_uiTipObserver && document.body) {
         _uiTipObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['title'] });
       }
@@ -214292,9 +214659,9 @@
       const hasInlineOt = !/No OT/i.test(pg.otMultLbl || '');
       return `
         <div class="kiosk-inline-type-cell">
-          <select class="kiosk-select kiosk-inline-policy-select" data-plain-options="1" data-inline-policy-group-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" aria-label="Attendance &amp; OT Policy for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
+          <select class="kiosk-select kiosk-inline-policy-select" data-plain-options="1" data-inline-policy-group-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" aria-label="Policy &amp; Perks Group for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
             ${staffPolicies.map(grp => `<option value="${esc(grp.id)}" ${pg.id === grp.id ? 'selected' : ''}>${esc(grp.name)} (${esc(grp.short)})</option>`).join('')}
-            ${canWritePolCat ? '<option value="__new_policy_group__">+ New Attendance &amp; OT Policy...</option>' : ''}
+            ${canWritePolCat ? '<option value="__new_policy_group__">+ New Policy &amp; Perks Group...</option>' : ''}
           </select>
           <button type="button" class="kiosk-cell-sublink mono" data-open-staff-policy="${esc(s.name)}">${esc(pg.summaryLine)}</button>
           <div class="att-kiosk-dollar-pills mono">
@@ -214337,13 +214704,13 @@
           <div class="att-catalog-title-col">
             <div class="att-catalog-title-row">
               ${ic('sliders')}
-              <strong>Attendance &amp; OT Policies</strong>
+              <strong>Policy &amp; Perks Groups</strong>
               <span class="att-catalog-cnt">${fmtNum(policyGroupsCatalog.length)}</span>
             </div>
-            <span class="att-catalog-sub">${canWritePolCat ? 'Click any policy to edit, reorder with arrows or drag, or delete' : 'Click any policy to inspect overtime, lateness &amp; leave defaults'}</span>
+            <span class="att-catalog-sub">${canWritePolCat ? 'Click any group to edit grace, lateness, overtime, leave &amp; perks, reorder, or delete' : 'Click any group to inspect grace, overtime, lateness, leave &amp; perks'}</span>
           </div>
           <div class="att-catalog-actions">
-            <button type="button" class="btn btn-primary att-add-btn" data-new-policy-group="1"${editCoAttr}${canWritePolCat ? '' : ' disabled'}>${ic('plus')} New Policy</button>
+            <button type="button" class="btn btn-primary att-add-btn" data-new-policy-group="1"${editCoAttr}${canWritePolCat ? '' : ' disabled'}>${ic('plus')} New Policy Group</button>
           </div>
         </div>
         <div class="policy-groups-strip">
@@ -214362,6 +214729,9 @@
             );
             const remUnivCnt = policyGroupsCatalog.filter(x => x.id !== grp.id && (!x.company || norm(x.company) === norm('All Companies') || norm(x.company) === norm('All BUs'))).length;
             const pgDelBlocked = policyGroupsCatalog.length <= 1 || (isUnivGrp && remUnivCnt < 1);
+            const perksList = Array.isArray(grp.perks) ? grp.perks : [];
+            const shownPerks = perksList.slice(0, 2);
+            const extraPerks = Math.max(0, perksList.length - shownPerks.length);
             return `
               <div class="att-template-cell" data-drag-kind="policy" data-drag-id="${esc(grp.id)}"${editCoAttr}${canWritePolCat && !STATE.kioskLocked ? ' draggable="true"' : ''}>
                 ${renderAttCardStaffBtnHtml('policy', grp.id, grpCnt, grp.tone)}
@@ -214374,11 +214744,18 @@
                     <span class="pgc-cnt att-staff-cnt-ph ${grpCnt > 0 ? 'is-populated' : 'is-zero'}" aria-hidden="true">${fmtNum(grpCnt)} staff</span>
                   </div>
                   <div class="pgc-rules">
+                    <span class="pgc-rule-chip">${esc(formatShiftGracePill(grp.grace_min, grp.early_leave_grace_min))}</span>
                     <span class="pgc-rule-chip">${esc(formatPolicyLateChip(grp))}</span>
                     <span class="pgc-rule-chip ${grp.ot_mode === 'none' ? 'is-muted' : 'is-ot'}">${esc(formatPolicyOtChip(grp))}</span>
                     <span class="pgc-rule-chip">${fmtNum(grp.vacation_days, 0)}d Vac</span>
                     <span class="pgc-rule-chip is-basis">${fmtNum(grp.working_days || 30, 0)}d Basis</span>
                   </div>
+                  ${perksList.length ? `
+                    <div class="pgc-perks-row">
+                      ${shownPerks.map(pk => `<span class="ssm-pg-tag">${esc(pk)}</span>`).join('')}
+                      ${extraPerks > 0 ? `<span class="ssm-pg-tag">+${fmtNum(extraPerks)}</span>` : ''}
+                    </div>
+                  ` : ''}
                   <div class="pgc-foot">
                     <div class="pgc-meta-row">
                       <span class="att-meta-pill">1-Punch ${esc(noOutShort)}</span>
@@ -214396,7 +214773,7 @@
                     </div>
                     <span class="att-card-act-grp">
                       <button type="button" class="att-card-clone-btn" data-clone-policy-card="${esc(grp.id)}"${editCoAttr} data-ui-tip="Clone as New Policy" aria-label="Clone as New Policy">${ic('copy')}</button>
-                      <button type="button" class="att-card-del-btn" data-del-policy-card="${esc(grp.id)}" data-del-confirm="${(grpCnt > 0 || polDefBadge || hasGlobalDefaultOrStaff) ? '1' : '0'}"${editCoAttr}${pgDelBlocked ? ' disabled data-ui-tip="At least one company-wide Attendance &amp; OT Policy must remain"' : ' data-ui-tip="Delete Policy"'} aria-label="Delete Policy">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
+                      <button type="button" class="att-card-del-btn" data-del-policy-card="${esc(grp.id)}" data-del-confirm="${(grpCnt > 0 || polDefBadge || hasGlobalDefaultOrStaff) ? '1' : '0'}"${editCoAttr}${pgDelBlocked ? ' disabled data-ui-tip="At least one company-wide Policy &amp; Perks Group must remain"' : ' data-ui-tip="Delete Group"'} aria-label="Delete Group">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
                     </span>
                   </div>
                 ` : ''}
@@ -214434,7 +214811,7 @@
     ` : '';
     const buildPolicyPodHtml = () => `
       <div class="sched-filter-group kiosk-filter-pod">
-        <span class="kiosk-bar-lbl">Attendance &amp; OT Policy</span>
+        <span class="kiosk-bar-lbl">Policy &amp; Perks Group</span>
         <div class="kiosk-filter-chips">
           <button type="button" class="kiosk-qchip ${policyGroupFilter === 'all' ? 'active' : ''}" data-policy-group-filter="all">All ${fCnt(countByCriteria({ pkg: 'all' }))}</button>
           ${policyGroupsCatalog.map(grp => {
@@ -214556,7 +214933,7 @@
         const pgObj = policyGroupsCatalog.find(g => g.id === policyGroupFilter);
         attDrawerChips.push({
           key: 'policy_group',
-          label: 'Attendance & OT Policy',
+          label: 'Policy & Perks Group',
           value: pgObj ? pgObj.name : policyGroupFilter,
           noI18nValue: !(pgObj && pgObj.isBuiltin)
         });
@@ -214681,7 +215058,7 @@
                   <div class="att-sched-templates-meta">
                     ${ic('sliders')}
                     <strong>Shift &amp; Policy Templates</strong>
-                    <span class="att-templates-cnt-pill">${fmtNum(shiftTypesCatalog.length)} Work Shifts · ${fmtNum(policyGroupsCatalog.length)} Attendance &amp; OT Policies</span>
+                    <span class="att-templates-cnt-pill">${fmtNum(shiftTypesCatalog.length)} Work Shifts · ${fmtNum(policyGroupsCatalog.length)} Policy &amp; Perks Groups</span>
                   </div>
                   <div class="att-sched-templates-actions">
                     <button type="button" class="btn kiosk-mini-btn" id="kioskToggleTemplatesBtn" aria-expanded="${STATE.kioskTemplatesCollapsed ? 'false' : 'true'}">${STATE.kioskTemplatesCollapsed ? 'Show Templates' : 'Hide Templates'}</button>
@@ -214748,7 +215125,6 @@
                               <div class="stc-foot">
                                 <div class="stc-chips">
                                   <span class="att-meta-pill">${esc(formatWorkdaysCompact(st.days))}</span>
-                                  <span class="att-meta-pill">${esc(formatShiftGracePill(st.grace_min, st.early_leave_grace_min))}</span>
                                   ${hasExc ? `<span class="att-meta-pill is-exc">${esc(excSum)}</span>` : ''}
                                 </div>
                                 <span class="att-card-foot-end" aria-hidden="true">
@@ -214789,7 +215165,7 @@
                         <th>Staff Member</th>
                         ${showCoCol ? '<th>Co.</th>' : ''}
                         <th>Shift Type</th>
-                        <th>Attendance &amp; OT Policy</th>
+                        <th>Policy &amp; Perks Group</th>
                         <th>Tolerances &amp; 1-Punch</th>
                         ${weekDates.map(wd => `<th class="c ${wd.isToday ? 'is-today-col' : ''}">${esc(wd.short)} <small class="mono">${esc(wd.dayNum)}</small></th>`).join('')}
                       </tr>
@@ -214859,8 +215235,8 @@
                 ${STATE.kioskTabPoliciesOpen ? buildPolicyGroupsStripHtml() : ''}
                 <div class="late-policy-bulk-bar" id="kioskLateBulkPolicyBar"${STATE.kioskBulkBarOpen ? '' : ' hidden'}>
                   <div class="lp-bulk-title">
-                    <strong>${ic('warn')} Bulk Shift Rota, Attendance &amp; OT Policy</strong>
-                    <span class="muted">Apply default shift rota, attendance &amp; OT policy, tolerance (0-30m for IN &amp; OUT), when lateness occurs, late deduction, single-punch rule, and overtime to all ${fmtNum(filteredRoster.length)} filtered staff</span>
+                    <strong>${ic('warn')} Bulk Shift Rota, Policy &amp; Perks Group</strong>
+                    <span class="muted">Apply default shift rota, Policy &amp; Perks Group, tolerance (0-30m for IN &amp; OUT), when lateness occurs, late deduction, single-punch rule, and overtime to all ${fmtNum(filteredRoster.length)} filtered staff</span>
                   </div>
                   <div class="lp-bulk-controls">
                     <div class="ssm-field">
@@ -214888,7 +215264,7 @@
                       </select>
                     </div>
                     <div class="ssm-field">
-                      <label for="kioskBulkPolicyGroup">Attendance &amp; OT Policy</label>
+                      <label for="kioskBulkPolicyGroup">Policy &amp; Perks Group</label>
                       <select id="kioskBulkPolicyGroup" class="kiosk-select" data-plain-options="1"${canWriteShiftCat ? '' : ' disabled'}>
                         <option value="keep" selected>Keep Current Policy</option>
                         ${policyGroupsCatalog.map(grp => `<option value="${esc(grp.id)}">${esc(grp.name)} (${esc(grp.short)})</option>`).join('')}
@@ -214992,7 +215368,7 @@
                         <th>Staff Member</th>
                         ${showCoCol ? '<th>Co.</th>' : ''}
                         <th>Shift Type</th>
-                        <th>Attendance &amp; OT Policy</th>
+                        <th>Policy &amp; Perks Group</th>
                         <th>Tolerance (IN &amp; OUT)</th>
                         <th>When Late Occurs</th>
                         <th>Late Deduction</th>
@@ -215141,7 +215517,7 @@
                         <th>Staff Member</th>
                         ${showCoCol ? '<th>Co.</th>' : ''}
                         <th>Shift Type</th>
-                        <th>Attendance &amp; OT Policy</th>
+                        <th>Policy &amp; Perks Group</th>
                         <th>Lateness &amp; Penalty Rule</th>
                         <th>Overtime Rule</th>
                         <th>Today's Clock IN / OUT</th>
@@ -216140,7 +216516,7 @@
           backfillShiftTimingChange(targetRow, { fromDate: todayISO() });
         }
         toast(`Set ${(stObj && stObj.name) || shiftCode} as default shift for ${bu}`, 'ok');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     container.querySelectorAll('[data-ws-retire]').forEach(btn => {
@@ -216167,7 +216543,7 @@
         } else {
           toast(wsUiT((res && res.error) || 'Shift not found or already ended'), 'err');
         }
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     // Staff Clocking Another Shift: Assign one row at once; Assign All arms first (click again within 5 seconds).
@@ -216190,7 +216566,7 @@
           company: tr.getAttribute('data-ws-wrong-co') || '',
           shiftId: tr.getAttribute('data-ws-wrong-shift') || ''
         }]));
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     container.querySelectorAll('[data-ws-assign-all]').forEach(btn => {
@@ -216217,19 +216593,19 @@
           shiftId: tr.getAttribute('data-ws-wrong-shift') || ''
         }));
         wsAssignToast(assignStaffToClockedShift(items));
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     const onPayCoPolicyChange = (el, bu, src, field) => {
       const key = getCoDefCardKey(el, bu);
       if (STATE.kioskCoEffOpen && STATE.kioskCoEffOpen[key]) {
         snapshotCoPolicyDraftFromCard(el, bu, { field });
-        if (field !== 'thresh') renderApp();
+        if (field !== 'thresh') renderPayrollViewPreservingScroll();
         return;
       }
       const res = applyCompanyDefaultPolicyFromCard(el, bu, { source: src });
       if (res && !res.ok && res.error) toast(res.error, 'warn');
-      renderApp();
+      renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
     };
     container.querySelectorAll('[data-pay-bu-policy-default]').forEach(sel => {
       sel.addEventListener('change', () => onPayCoPolicyChange(sel, sel.getAttribute('data-pay-bu-policy-default') || 'WTC', 'group_select', 'group_select'));
@@ -216257,7 +216633,7 @@
           const hadDraft = Boolean(STATE.kioskCoPolicyDraft && STATE.kioskCoPolicyDraft[key]);
           if (STATE.kioskCoPolicyDraft) delete STATE.kioskCoPolicyDraft[key];
           if (hadDraft) {
-            renderApp();
+            renderPayrollViewPreservingScroll();
           } else {
             btn.setAttribute('aria-expanded', 'false');
             const drawer = card ? card.querySelector('[data-co-eff-drawer]') : null;
@@ -216270,7 +216646,7 @@
       btn.addEventListener('click', () => {
         const res = applyCompanyDefaultPolicyFromCard(btn, btn.getAttribute('data-pay-bu-policy-apply') || 'WTC', { source: 'math_or_apply' });
         if (res && !res.ok && res.error) toast(res.error, 'warn');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     container.querySelectorAll('[data-pay-bu-policy-sim]').forEach(btn => {
@@ -216283,12 +216659,12 @@
       btn.addEventListener('click', () => {
         const rmCo = btn.getAttribute('data-co-policy-co') || 'WTC';
         if (!canEditShiftsAndRules(null, rmCo)) {
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         removeCompanyPolicyTimelineWindow(rmCo, btn.getAttribute('data-co-policy-rm-win') || '');
         toast('Removed company policy window and recalculated', 'ok');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     container.querySelectorAll('[data-edit-shift-type]').forEach(btn => {
@@ -216324,10 +216700,7 @@
       });
     });
 
-    const refreshCatalogUi = () => {
-      if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen) refreshPayrollPolicySectionInPlace();
-      else renderApp();
-    };
+    const refreshCatalogUi = () => renderPayrollViewPreservingScroll();
     const syncAttOrdBtnsForDir = root => {
       if (!root) return;
       const isRtl = document.documentElement.getAttribute('dir') === 'rtl';
@@ -216635,13 +217008,13 @@
         const stfCo = sel.getAttribute('data-inline-staff-co') || '';
         if (!stf) return;
         if (!canEditShiftsAndRules(null, stfCo)) {
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         const val = sel.value || 'day_8_4';
         if (val === '__new_shift__') {
           openShiftTypeModal('', stfCo ? { company: stfCo } : {});
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         if (val === 'custom') {
@@ -216651,7 +217024,7 @@
         saveStaffWorkRule(stf, Object.assign(stfCo ? { company: stfCo } : {}, { shift_id: val }));
         const shUpd = resolveStaffShiftForDate(stf, stfCo, todayISO());
         toast(`Updated shift for ${stf} (${shUpd.name} · ${shUpd.windowLabel})`, 'ok');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     feedCard.querySelectorAll('[data-inline-policy-group-staff]').forEach(sel => {
@@ -216660,30 +217033,30 @@
         const stfCo = sel.getAttribute('data-inline-staff-co') || '';
         if (!stf) return;
         if (!canEditShiftsAndRules(null, stfCo)) {
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         const val = sel.value || '';
         if (val === '__new_policy_group__') {
           if (!canEditPolicyGroupsCatalog()) {
-            renderApp();
+            renderPayrollViewPreservingScroll();
             return;
           }
           openPolicyGroupModal('', stfCo ? { targetCompany: stfCo } : null, grp => {
             if (grp && grp.id) {
               saveStaffWorkRule(stf, Object.assign(stfCo ? { company: stfCo } : {}, { apply_policy_group_id: grp.id }));
               toast(`Assigned ${grp.name} to ${stf}`, 'ok');
-              renderApp();
+              renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
             }
           });
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         if (!val) return;
         saveStaffWorkRule(stf, Object.assign(stfCo ? { company: stfCo } : {}, { apply_policy_group_id: val }));
         const pgUpd = describeStaffPolicyGroup(stf, stfCo);
         toast(`Assigned ${pgUpd.name} (${pgUpd.summaryLine}) to ${stf}`, 'ok');
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     feedCard.querySelectorAll('tr[data-staff-row]').forEach(tr => {
@@ -216709,7 +217082,7 @@
         const st = btn.getAttribute('data-kiosk-staff-status') || 'all';
         STATE.kioskStaffStatusFilter = ['all', 'active', 'inactive'].includes(st) ? st : 'all';
         STATE.payrollStaffStatus = STATE.kioskStaffStatusFilter;
-        renderApp();
+        renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       });
     });
     feedCard.querySelectorAll('[data-kiosk-policy-co]').forEach(btn => {
@@ -216855,7 +217228,7 @@
         const fld = sel.getAttribute('data-inline-late-field') || '';
         if (!stf || !fld) return;
         if (!canEditShiftsAndRules(null, stfCo)) {
-          renderApp();
+          renderPayrollViewPreservingScroll();
           return;
         }
         let patch = {};
@@ -216876,12 +217249,12 @@
         if (fld === 'ot_combo') {
           const otUpd = describeStaffOvertimeRule(stf, stfCo, todayISO());
           toast(`Updated overtime rule for ${stf} (${otUpd.badgeText})`, 'ok');
-          renderApp();
+          renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
           if (openOtModalAfter) openStaffScheduleModal(stf, { focusSection: 'ot', company: stfCo });
         } else {
           const ltUpd = describeStaffLatenessRule(stf, stfCo, todayISO());
           toast(`Updated lateness rule for ${stf} (${ltUpd.badgeLabel})`, 'ok');
-          renderApp();
+          renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
         }
       });
     });
@@ -217009,7 +217382,7 @@
       }
       const bulkNames = writableStaff.map(s => s.name);
       const bulkRemLeg = detectLegacyTenthHourBackfill({ company: bulkScopeCo || '', staffNames: bulkNames.length ? bulkNames : null, countOnly: true });
-      renderApp();
+      renderPayrollViewPreservingScroll({ fullPage: STATE.view === 'payroll_attendance' });
       toast(
         `Applied policy, lateness, OT snap & threshold rules to ${writableStaff.length} staff${effFrom ? ` from ${fmtDateDMY(effFrom)}` : ''}${bulkSpec.shiftBulkVal && bulkSpec.shiftBulkVal !== 'keep' ? ' · Shift updated' : ''}${bfCnt ? ` · Recalculated ${bfCnt} logs` : ''}`,
         'ok',
@@ -217207,7 +217580,7 @@
         return;
       }
       toast(res.pin ? `Saved 4-digit PIN for ${res.staff}` : `Cleared PIN for ${res.staff}`, 'ok');
-      renderApp();
+      renderPayrollViewPreservingScroll();
     };
     if (saveInlinePinBtn) {
       saveInlinePinBtn.addEventListener('click', e => {

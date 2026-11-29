@@ -17168,7 +17168,62 @@
       "unconfirmed": "غير مؤكّد",
       "Not sent yet": "لم يُرسَل بعد",
       "Statement period not locked yet": "فترة الكشف غير مقفلة بعد",
-      "Statement shared? Lock records through": "هل تم إرسال الكشف؟ اقفل القيود حتى"
+      "Statement shared? Lock records through": "هل تم إرسال الكشف؟ اقفل القيود حتى",
+      "Arrival Grace (IN)": "مهلة الوصول (دخول)",
+      "Leaving Grace (OUT)": "مهلة المغادرة (خروج)",
+      "Policy Group Name": "اسم مجموعة السياسات",
+      "Custom perk name": "اسم ميزة مخصصة",
+      "Edit Policy & Perks Group": "تعديل مجموعة السياسات والمزايا",
+      "1. Work Shift": "1. وردية العمل",
+      "Choose regular shift, workdays, and weekday or date clock exceptions": "اختر الوردية المنتظمة وأيام العمل واستثناءات الساعات حسب اليوم أو التاريخ",
+      "26d Working": "26 يوم عمل",
+      "30d Monthly": "30 يوم شهري",
+      "Configure arrival & leaving grace, lateness deduction, overtime, leave entitlements, and group perks": "إعداد مهل الحضور والانصراف، خصم التأخير، الإضافي، رصيد الإجازات ومزايا المجموعة",
+      "Full-group scheduling rights are required to modify Policy & Perks Groups.": "يلزم وجود صلاحيات جدولة المجموعة الكاملة لتعديل مجموعات السياسات والمزايا.",
+      "Grace (IN / OUT)": "المهلة (دخول / خروج)",
+      "Group Perks & Allowances": "مزايا وبدلات المجموعة",
+      "Employee Perks & Allowances": "مزايا وبدلات الموظف",
+      "Lateness & 1-Punch": "التأخير والبصمة الواحدة",
+      "Leave & Perks": "الإجازات والمزايا",
+      "Leave Entitlements & Payroll Basis": "استحقاقات الإجازات وأساس الراتب",
+      "Overtime is disabled under this group. Employees clock out at actual departure with 0h paid OT.": "الإضافي معطّل ضمن هذه المجموعة. يسجل الموظفون الخروج عند المغادرة الفعلية بدون ساعات إضافية مدفوعة.",
+      "Punctuality, Lateness & Incomplete Punch": "الالتزام بالموعد، التأخير والبصمة الناقصة",
+      "Punctuality Grace (IN / OUT)": "مهلة الالتزام بالموعد (دخول / خروج)",
+      "min after shift start": "دقيقة بعد بدء الوردية",
+      "min before shift end": "دقيقة قبل نهاية الوردية",
+      "min after start": "دقيقة بعد البداية",
+      "min before end": "دقيقة قبل النهاية",
+      "Custom perk...": "ميزة مخصصة...",
+      "Custom Override": "تخصيص فردي",
+      "Default Policy & Perks Group": "مجموعة السياسات والمزايا الافتراضية",
+      "Save Policy & Perks Group": "حفظ مجموعة السياسات والمزايا",
+      "Create Group": "إنشاء المجموعة",
+      "Save as New Policy & Perks Group": "حفظ كمجموعة سياسات ومزايا جديدة",
+      "Reset to Policy Group": "إعادة إلى مجموعة السياسات",
+      "Housing / Dorm": "سكن / مبيت",
+      "Staff Meals": "وجبات الموظفين",
+      "Medical Insurance": "تأمين صحي",
+      "NSSF Enrolled": "مضمون في الصندوق الوطني",
+      "Phone Allowance": "بدل هاتف",
+      "Fuel / Mileage": "بدل وقود / تنقل",
+      "Uniform / PPE": "زي عمل / معدات وقاية",
+      "Schooling Stipend": "منحة تعليم",
+      "Flight Ticket / Yr": "تذكرة سفر / سنوياً",
+      "Applies to all companies (except per-staff custom overrides).": "ينطبق على جميع الشركات (باستثناء التعديلات الفردية للموظفين).",
+      "Punctuality Grace": "مهلة الالتزام بالموعد",
+      "Company Policy Default": "سياسة الشركة الافتراضية",
+      "Reset to Default Group": "إعادة إلى المجموعة الافتراضية",
+      "Effective Date, Version History & Assignment": "تاريخ السريان، سجل الإصدارات والتعيين",
+      "Select a target company above to set as Default Group": "اختر شركة مستهدفة أعلاه لتعيينها كمجموعة افتراضية",
+      "At least one company-wide Policy & Perks Group must remain": "يجب بقاء مجموعة سياسات ومزايا واحدة على مستوى الشركات على الأقل",
+      "Rounds any lateness beyond policy grace up into 30m increments at 1.0x.": "يقرّب أي تأخير يتجاوز مهلة السياسة إلى مضاعفات 30 دقيقة بمعدل 1.0x.",
+      "Rounds any lateness beyond policy grace up to full 60m increments at 1.0x.": "يقرّب أي تأخير يتجاوز مهلة السياسة إلى ساعات كاملة 60 دقيقة بمعدل 1.0x.",
+      "Any late arrival or early departure beyond policy grace converts the day to 0.5d.": "أي تأخير في الحضور أو انصراف مبكر يتجاوز مهلة السياسة يحول اليوم إلى 0.5 يوم.",
+      "Interactive work shift, Policy & Perks Group, punctuality grace, and biometric PIN studio": "استوديو الوردية التفاعلي، مجموعة السياسات والمزايا، مهلة الحضور ورمز البصمة",
+      "Blank keeps the regular shift hours; days off are not listed": "اتركه فارغاً للحفاظ على ساعات الوردية العادية؛ أيام الإجازة لا تظهر",
+      "Select a policy & perks group or customize grace, overtime, lateness, leave, and perks for this employee": "اختر مجموعة سياسات ومزايا أو خصّص المهلة والإضافي والتأخير والإجازات والمزايا لهذا الموظف",
+      "Bulk Shift Rota, Policy & Perks Group": "تحديث جماعي لجدول المناوبة ومجموعة السياسات والمزايا",
+      "Click any group to edit grace, lateness, overtime, leave & perks, reorder, or delete": "انقر على أي مجموعة لتعديل المهلة والتأخير والإضافي والإجازات والمزايا أو إعادة الترتيب أو الحذف"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -34318,7 +34373,62 @@
       "unconfirmed": "non confirmés",
       "Not sent yet": "Pas encore envoyé",
       "Statement period not locked yet": "Période du relevé non verrouillée",
-      "Statement shared? Lock records through": "Relevé partagé ? Verrouiller les écritures jusqu'au"
+      "Statement shared? Lock records through": "Relevé partagé ? Verrouiller les écritures jusqu'au",
+      "Arrival Grace (IN)": "Tolérance d'arrivée (Entrée)",
+      "Leaving Grace (OUT)": "Tolérance de départ (Sortie)",
+      "Policy Group Name": "Nom du groupe de politiques",
+      "Custom perk name": "Nom d'avantage personnalisé",
+      "Edit Policy & Perks Group": "Modifier le groupe politique & avantages",
+      "1. Work Shift": "1. Poste de travail",
+      "Choose regular shift, workdays, and weekday or date clock exceptions": "Choisissez le poste régulier, les jours ouvrés et les exceptions horaires par jour ou date",
+      "26d Working": "26j ouvrés",
+      "30d Monthly": "30j mensuels",
+      "Configure arrival & leaving grace, lateness deduction, overtime, leave entitlements, and group perks": "Configurer les tolérances E/S, pénalités de retard, heures sup., congés et avantages du groupe",
+      "Full-group scheduling rights are required to modify Policy & Perks Groups.": "Les droits de planification complets sont requis pour modifier les groupes politiques & avantages.",
+      "Grace (IN / OUT)": "Tolérance (Entrée / Sortie)",
+      "Group Perks & Allowances": "Avantages & indemnités du groupe",
+      "Employee Perks & Allowances": "Avantages & indemnités de l'employé",
+      "Lateness & 1-Punch": "Retard & pointage unique",
+      "Leave & Perks": "Congés & avantages",
+      "Leave Entitlements & Payroll Basis": "Droits aux congés & base de paie",
+      "Overtime is disabled under this group. Employees clock out at actual departure with 0h paid OT.": "Les heures supplémentaires sont désactivées pour ce groupe. Départ réel enregistré avec 0h sup. payée.",
+      "Punctuality, Lateness & Incomplete Punch": "Ponctualité, retard & pointage incomplet",
+      "Punctuality Grace (IN / OUT)": "Tolérance de ponctualité (Entrée / Sortie)",
+      "min after shift start": "min après le début du poste",
+      "min before shift end": "min avant la fin du poste",
+      "min after start": "min après le début",
+      "min before end": "min avant la fin",
+      "Custom perk...": "Avantage personnalisé...",
+      "Custom Override": "Personnalisé",
+      "Default Policy & Perks Group": "Groupe politique & avantages par défaut",
+      "Save Policy & Perks Group": "Enregistrer le groupe politique & avantages",
+      "Create Group": "Créer le groupe",
+      "Save as New Policy & Perks Group": "Enregistrer comme nouveau groupe politique & avantages",
+      "Reset to Policy Group": "Réinitialiser sur le groupe politique",
+      "Housing / Dorm": "Logement / Dortoir",
+      "Staff Meals": "Repas du personnel",
+      "Medical Insurance": "Assurance médicale",
+      "NSSF Enrolled": "Affilié CNSS",
+      "Phone Allowance": "Indemnité téléphone",
+      "Fuel / Mileage": "Carburant / Kilométrage",
+      "Uniform / PPE": "Uniforme / EPI",
+      "Schooling Stipend": "Indemnité scolaire",
+      "Flight Ticket / Yr": "Billet d'avion / an",
+      "Applies to all companies (except per-staff custom overrides).": "S'applique à toutes les sociétés (sauf dérogations individuelles).",
+      "Punctuality Grace": "Tolérance de ponctualité",
+      "Company Policy Default": "Politique par défaut de la société",
+      "Reset to Default Group": "Réinitialiser sur le groupe par défaut",
+      "Effective Date, Version History & Assignment": "Date d'effet, historique des versions & affectation",
+      "Select a target company above to set as Default Group": "Sélectionnez une société cible ci-dessus pour la définir par défaut",
+      "At least one company-wide Policy & Perks Group must remain": "Au moins un groupe politique & avantages multi-sociétés doit rester",
+      "Rounds any lateness beyond policy grace up into 30m increments at 1.0x.": "Arrondit tout retard au-delà de la tolérance par tranches de 30 min à 1,0x.",
+      "Rounds any lateness beyond policy grace up to full 60m increments at 1.0x.": "Arrondit tout retard au-delà de la tolérance par heures complètes de 60 min à 1,0x.",
+      "Any late arrival or early departure beyond policy grace converts the day to 0.5d.": "Tout retard ou départ anticipé au-delà de la tolérance convertit la journée en 0,5j.",
+      "Interactive work shift, Policy & Perks Group, punctuality grace, and biometric PIN studio": "Studio interactif de poste, groupe politique & avantages, tolérance et code PIN biométrique",
+      "Blank keeps the regular shift hours; days off are not listed": "Laissez vide pour garder les heures normales ; les jours de repos sont masqués",
+      "Select a policy & perks group or customize grace, overtime, lateness, leave, and perks for this employee": "Sélectionnez un groupe politique & avantages ou personnalisez tolérance, HS, retard, congés et avantages",
+      "Bulk Shift Rota, Policy & Perks Group": "Mise à jour groupée : poste, politique & avantages",
+      "Click any group to edit grace, lateness, overtime, leave & perks, reorder, or delete": "Cliquez sur un groupe pour modifier tolérance, retard, HS, congés & avantages, réorganiser ou supprimer"
     }
   };
 
@@ -40152,20 +40262,58 @@
     m = trimmed.match(/^(\d+)d\s+Basis$/i);
     if (m) return lang === 'ar' ? `أساس ${m[1]} يوم` : `Base ${m[1]}j`;
 
-    m = trimmed.match(/^Edit (?:Policy\s*&\s*Perks Group|Attendance\s*&\s*OT Policy):\s*(.+)$/i);
+    m = trimmed.match(/^Edit Policy\s*&\s*Perks Group:\s*(.+)$/i);
     if (m) {
       const rawNm = m[1].trim();
       const nmRes = evalCore(rawNm, lang, depth + 1);
       const nmOut = nmRes.ok ? nmRes.out : rawNm;
-      return lang === 'ar' ? `تعديل سياسة الحضور والإضافي: ${nmOut}` : `Modifier la politique présence & HS : ${nmOut}`;
+      return lang === 'ar' ? `تعديل مجموعة السياسات والمزايا: ${nmOut}` : `Modifier le groupe politique & avantages : ${nmOut}`;
     }
 
-    m = trimmed.match(/^View (?:Policy\s*&\s*Perks Group|Attendance\s*&\s*OT Policy):\s*(.+)$/i);
+    m = trimmed.match(/^Edit Attendance\s*&\s*OT Policy:\s*(.+)$/i);
     if (m) {
       const rawNm = m[1].trim();
       const nmRes = evalCore(rawNm, lang, depth + 1);
       const nmOut = nmRes.ok ? nmRes.out : rawNm;
-      return lang === 'ar' ? `عرض سياسة الحضور والإضافي: ${nmOut}` : `Consulter la politique présence & HS : ${nmOut}`;
+      return lang === 'ar' ? `تعديل مجموعة السياسات والمزايا: ${nmOut}` : `Modifier le groupe politique & avantages : ${nmOut}`;
+    }
+
+    m = trimmed.match(/^View Policy\s*&\s*Perks Group:\s*(.+)$/i);
+    if (m) {
+      const rawNm = m[1].trim();
+      const nmRes = evalCore(rawNm, lang, depth + 1);
+      const nmOut = nmRes.ok ? nmRes.out : rawNm;
+      return lang === 'ar' ? `عرض مجموعة السياسات والمزايا: ${nmOut}` : `Consulter le groupe politique & avantages : ${nmOut}`;
+    }
+
+    m = trimmed.match(/^View Attendance\s*&\s*OT Policy:\s*(.+)$/i);
+    if (m) {
+      const rawNm = m[1].trim();
+      const nmRes = evalCore(rawNm, lang, depth + 1);
+      const nmOut = nmRes.ok ? nmRes.out : rawNm;
+      return lang === 'ar' ? `عرض مجموعة السياسات والمزايا: ${nmOut}` : `Consulter le groupe politique & avantages : ${nmOut}`;
+    }
+
+    m = trimmed.match(/^Inherited:\s*(.+)$/i);
+    if (m) {
+      const rawNm = m[1].trim();
+      const nmRes = evalCore(rawNm, lang, depth + 1);
+      const nmOut = nmRes.ok ? nmRes.out : rawNm;
+      return lang === 'ar' ? `موروث: ${nmOut}` : `Hérité : ${nmOut}`;
+    }
+
+    m = trimmed.match(/^Reset to Policy Group\s*\((\d+m)\s*\/\s*(\d+m)\)$/i);
+    if (m) {
+      return lang === 'ar' ? `إعادة إلى مجموعة السياسات (${m[1]} / ${m[2]})` : `Réinitialiser sur le groupe (${m[1]} / ${m[2]})`;
+    }
+
+    m = trimmed.match(/^IN\s*>\s*(\d{2}:\d{2})\s*\((\d+m)\)\s*·\s*OUT\s*<\s*(\d{2}:\d{2})\s*\((\d+m)\)(?:\s*·\s*(\d+)\s+perks?)?$/i);
+    if (m) {
+      const pAr = m[5] ? ` · ${m[5]} مزايا` : '';
+      const pFr = m[5] ? ` · ${m[5]} avantages` : '';
+      return lang === 'ar'
+        ? `دخول > ${m[1]} (${m[2].replace(/m$/, 'د')}) · خروج < ${m[3]} (${m[4].replace(/m$/, 'د')})${pAr}`
+        : `Entrée > ${m[1]} (${m[2]}) · Sortie < ${m[3]} (${m[4]})${pFr}`;
     }
 
     m = trimmed.match(/^Default\s*·\s*(\d+)\s+Cos$/i);
@@ -40212,10 +40360,42 @@
       return lang === 'ar' ? `إلغاء التحديد يعيد افتراضي ${co} إلى` : `Décocher rétablit le défaut de ${co} sur`;
     }
 
+    m = trimmed.match(/^Set as Default Group for\s+(.+)$/i);
+    if (m) {
+      const co = translateCore(m[1].trim(), lang, depth + 1);
+      return lang === 'ar' ? `تعيين كالمجموعة الافتراضية لـ ${co}` : `Définir comme groupe par défaut pour ${co}`;
+    }
+
+    m = trimmed.match(/^(\d+)d\s+Vac\s*·\s*(\d+)d\s+Sick\s*·\s*(\d+)d\s*·\s*(\d+)\s+perks?$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `${m[1]} يوم إجازة · ${m[2]} يوم مرضية · ${m[3]} يوم · ${m[4]} مزايا`
+        : `${m[1]}j congés · ${m[2]}j maladie · ${m[3]}j · ${m[4]} avantages`;
+    }
+
+    m = trimmed.match(/^(\d+)d\s+Vac\s*·\s*(\d+)d\s+Sick\s*·\s*(\d+)d\/mo$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `${m[1]} يوم إجازة · ${m[2]} يوم مرضية · ${m[3]} يوم/شهر`
+        : `${m[1]}j congés · ${m[2]}j maladie · ${m[3]}j/mois`;
+    }
+
+    m = trimmed.match(/^(\d+)\s+active$/i);
+    if (m) {
+      return lang === 'ar' ? `${m[1]} مفعّلة` : `${m[1]} actifs`;
+    }
+
+    m = trimmed.match(/^(\d+)\s+perks?$/i);
+    if (m) {
+      return lang === 'ar'
+        ? (Number(m[1]) === 1 ? 'ميزة واحدة' : `${m[1]} مزايا`)
+        : (Number(m[1]) === 1 ? '1 avantage' : `${m[1]} avantages`);
+    }
+
     m = trimmed.match(/^Set as Default Policy(?:\s*&\s*Perks Group)? for\s+(.+)$/i);
     if (m) {
       const co = translateCore(m[1].trim(), lang, depth + 1);
-      return lang === 'ar' ? `تعيين كالسياسة الافتراضية لـ ${co}` : `Définir comme politique par défaut pour ${co}`;
+      return lang === 'ar' ? `تعيين كمجموعة السياسات الافتراضية لـ ${co}` : `Définir comme groupe politique & avantages par défaut pour ${co}`;
     }
 
     m = trimmed.match(/^Manage Policy Templates\s*\(([\d,]+)\)$/i);
@@ -40240,9 +40420,9 @@
       return lang === 'ar' ? `إعادة مهلة الدخول/الخروج إلى ${sh}` : `Rétablir la tolérance E/S sur ${sh}`;
     }
 
-    m = trimmed.match(/^Attendance\s*&\s*OT Policy for\s+(.+)$/i);
+    m = trimmed.match(/^(?:Policy\s*&\s*Perks Group|Attendance\s*&\s*OT Policy) for\s+(.+)$/i);
     if (m) {
-      return lang === 'ar' ? `سياسة الحضور والإضافي لـ ${m[1].trim()}` : `Politique présence & HS pour ${m[1].trim()}`;
+      return lang === 'ar' ? `مجموعة السياسات والمزايا لـ ${m[1].trim()}` : `Groupe politique & avantages pour ${m[1].trim()}`;
     }
 
     m = trimmed.match(/^1-Punch\s+(.+)$/i);

@@ -95,7 +95,9 @@ const RETIRED_RELEASE_ANCHORS = new Set([
   // Entry modal Module switcher: retired v19.6.435 #modalIndustryQuickBar and replaced #ideUnsavedPrompt with #indUnsavedPrompt
   'modalIndustryQuickBar', 'ideUnsavedPrompt',
   // v19.6.485 Attendance & OT Policy streamline: retired policy-level & legacy Tab 3 grace inputs (Work Shifts own baseline grace)
-  'ssmEarlyGraceInput', 'pgmGrace', 'pgmEarlyGrace'
+  'ssmEarlyGraceInput', 'pgmGrace', 'pgmEarlyGrace',
+  // v19.6.489 Policy & Perks Studio: retired shift-owned grace controls (IN/OUT grace is exclusively Policy-owned)
+  'ssmResetShiftGraceBtn', 'stmExcGrace', 'stmExcEarlyGrace'
 ]);
 
 const NON_VISUAL_DOM_IDS = new Set([
