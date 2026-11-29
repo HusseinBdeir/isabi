@@ -16911,7 +16911,162 @@
       "Clear this notice and switch the lighter sync back on.": "امسح هذا التنبيه وأعد تشغيل المزامنة الخفيفة.",
       "Sync health reset": "أُعيد ضبط سلامة المزامنة",
       "Could not reset sync health": "تعذّرت إعادة ضبط سلامة المزامنة",
-      "This is a voucher number, not a person's name. Enter the person's name.": "هذا رقم سند وليس اسم شخص. أدخل اسم الشخص."
+      "This is a voucher number, not a person's name. Enter the person's name.": "هذا رقم سند وليس اسم شخص. أدخل اسم الشخص.",
+      "No WhatsApp #": "بدون واتساب #",
+      "Landline only": "خط أرضي فقط",
+      "No mobile WhatsApp": "لا يوجد رقم واتساب خلوي",
+      "Same account above": "نفس الحساب أعلاه",
+      "WhatsApp mobile number": "رقم واتساب خلوي",
+      "Enter a mobile WhatsApp number (03 / 70 / 71 / 76 / 78 / 79 / 81 or +country)": "أدخل رقم واتساب خلوي (03 / 70 / 71 / 76 / 78 / 79 / 81 أو +رمز الدولة)",
+      "1-click selects entire Single Day, Week, Month, or Year": "نقرة واحدة تحدد اليوم أو الأسبوع أو الشهر أو السنة بالكامل",
+      "Click picks From Date (Start)": "النقر يختار تاريخ البداية (من)",
+      "Click picks To Date (End)": "النقر يختار تاريخ النهاية (إلى)",
+      "Hide this column (restore anytime via Columns menu)": "إخفاء هذا العمود (يمكن استعادته في أي وقت من قائمة الأعمدة)",
+      "Narrow column width": "تضييق عرض العمود",
+      "Reset to All-Time (2024 to 2030)": "إعادة الضبط لكل الأوقات (2024 إلى 2030)",
+      "Widen column width": "توسيع عرض العمود",
+      "Entitled ($)": "المستحق ($)",
+      "Drawn ($)": "المسحوب ($)",
+      "Season Rate ($)": "تعرفة الموسم ($)",
+      "Edit OT Policy": "تعديل سياسة الإضافي",
+      "Save Shift & Policy": "حفظ الدوام والسياسة",
+      "Contract & Leave Baseline": "أساس العقد والإجازات",
+      "Contract Leave & Payroll Basis": "إجازات العقد وأساس الاحتساب",
+      "Count Late From": "احتساب التأخير من",
+      "Overtime Rules": "قواعد العمل الإضافي",
+      "Paid Sick Days": "الإجازات المرضية المدفوعة",
+      "Payroll Basis": "أساس احتساب الراتب",
+      "Policy Name": "اسم السياسة",
+      "Rate Multiplier:": "مضاعف الأجر:",
+      "Sick Days / Yr": "الإجازات المرضية / سنة",
+      "Vacation Days / Yr": "الإجازات السنوية / سنة",
+      "Attendance & OT Policy": "سياسة الحضور والإضافي",
+      "Custom Overtime Multiplier": "مضاعف إضافي مخصّص",
+      "Default Policy": "السياسة الافتراضية",
+      "Max Overtime Hours per Day": "الحد الأقصى لساعات الإضافي يومياً",
+      "Attendance & OT Policies": "سياسات الحضور والإضافي",
+      "New Attendance & OT Policy": "سياسة حضور وإضافي جديدة",
+      "New Policy": "سياسة جديدة",
+      "Edit Selected Policy": "تعديل السياسة المحددة",
+      "View Selected Policy": "عرض السياسة المحددة",
+      "+ Save Current as Policy": "+ حفظ الحالي كسياسة",
+      "Save Policy & Backfill": "حفظ السياسة وإعادة الاحتساب",
+      "Create Policy": "إنشاء السياسة",
+      "Delete Policy": "حذف السياسة",
+      "Active Policy · Click to Edit": "السياسة النشطة · انقر للتعديل",
+      "Select a target company above to set as Default Policy": "اختر شركة مستهدفة أعلاه لتعيينها كسياسة افتراضية",
+      "Define overtime allowance, snap blocks, lateness deduction, and leave baseline": "تحديد سماح الإضافي وتقريب الساعات وحسم التأخير وأساس الإجازات",
+      "1. Shift & Grace": "1. الدوام والمهلة",
+      "2. Attendance & OT Policy": "2. سياسة الحضور والإضافي",
+      "3. OT Passes & Rotations": "3. تصاريح الإضافي والمناوبات",
+      "1. Shift & Punctuality Grace": "1. الدوام ومهلة الالتزام",
+      "Shift & Grace": "الدوام والمهلة",
+      "Late & 1-Punch Rule": "التأخير والبصمة المفردة",
+      "3. OT Date Passes & Shift Rotations": "3. تصاريح الإضافي والمناوبات",
+      "Quick Approve OT Pass:": "اعتماد سريع لتصريح الإضافي:",
+      "Hide Policies": "إخفاء السياسات",
+      "Keep Current Policy": "الإبقاء على السياسة الحالية",
+      "+ New Attendance & OT Policy...": "+ سياسة حضور وإضافي جديدة...",
+      "Lateness Deduction": "حسم التأخير",
+      "Overtime is disabled under this policy. Employees clock out at actual departure with 0h paid OT.": "الإضافي معطّل بموجب هذه السياسة؛ يُسجَّل خروج الموظف الفعلي دون ساعات إضافي مدفوعة.",
+      "Applies when an employee logs only Clock-IN or only Clock-OUT.": "يُطبَّق عندما يسجّل الموظف بصمة دخول فقط أو خروج فقط.",
+      "Click any policy to edit overtime, lateness & leave defaults": "انقر على أي سياسة لتعديل الإضافي والتأخير والإجازات الافتراضية",
+      "Click any policy to inspect overtime, lateness & leave defaults": "انقر على أي سياسة لمعاينة الإضافي والتأخير والإجازات الافتراضية",
+      "Interactive shift & grace, attendance & OT policy, leave baseline, and biometric PIN studio": "استوديو الدوام والمهلة وسياسة الحضور والإضافي والإجازات ورمز البصمة",
+      "Choose regular shift, workdays, weekday/date exceptions, and arrival/leaving grace": "اختر الدوام المعتاد وأيام العمل واستثناءات الأيام والتواريخ ومهلة الحضور والانصراف",
+      "Select a policy template or customize overtime, lateness deduction, and leave rules for this employee": "اختر قالب سياسة أو خصّص الإضافي وحسم التأخير وقواعد الإجازة لهذا الموظف",
+      "Full-group scheduling rights are required to edit Attendance & OT Policies": "تتطلب صلاحيات جدولة المجموعة الكاملة لتعديل سياسات الحضور والإضافي",
+      "Full-group scheduling rights are required to modify Attendance & OT Policies.": "يلزم وجود صلاحيات الجدولة للمجموعة الكاملة لتعديل سياسات الحضور والإضافي.",
+      "Full-group scheduling rights are required to delete Attendance & OT Policies": "يلزم وجود صلاحيات جدولة المجموعة الكاملة لحذف سياسات الحضور والإضافي",
+      "Add approved OT dates here (switches No OT to Date Pass automatically).": "أضف تواريخ الإضافي المعتمدة هنا (يحوّل بلا إضافي إلى تصريح تاريخ تلقائياً).",
+      "Late Track ($0)": "تتبّع التأخير ($0)",
+      "Late 1.0x Exact": "تأخير 1.0x دقيق",
+      "Late Round 30m": "تأخير تقريب 30د",
+      "Late Round 1h": "تأخير تقريب 1س",
+      "Late Any = 0.5d": "أي تأخير = 0.5 يوم",
+      "Any = 0.5d": "أي تأخير = 0.5 يوم",
+      "0h Paid OT": "0 س إضافي مدفوع",
+      "Single IN or OUT punch counts as 0.5d until paired.": "تُحتسب البصمة المفردة كـ 0.5 يوم حتى يتم إقرانها.",
+      "Single IN or OUT counts as 1 unpaid absent day.": "تُحتسب البصمة المفردة كيوم غياب واحد غير مدفوع.",
+      "Full day present minus 2.0h incomplete-punch penalty.": "يوم حضور كامل مع حسم ساعتين (2.0 س) للبصمة الناقصة.",
+      "Credit scheduled shift hours with zero deduction.": "اعتماد ساعات الدوام المجدولة دون أي حسم.",
+      "Applies from today; past holidays keep their logged status. Configured under Holidays & Seasons.": "يسري من اليوم؛ وتحتفظ العطل السابقة بحالتها المسجلة. يُضبط ضمن العطل والمواسم.",
+      "Active OT Policy:": "سياسة الإضافي النشطة:",
+      "Overtime is disabled for this employee.": "الساعات الإضافية معطّلة لهذا الموظف.",
+      "Overtime is disabled for this employee. Add a Date Pass in Tab 3 to switch to approved dates.": "الإضافي معطّل لهذا الموظف؛ أضف تصريح تاريخ في التبويب 3 للتبديل إلى تواريخ معتمدة.",
+      "Deducts exact late or early-out minutes at 1.0x rate.": "يحسم دقائق التأخير أو الانصراف المبكر الفعلية بمعدل 1.0x.",
+      "Rounds any lateness beyond shift grace up into 30m increments at 1.0x.": "يقرّب أي تأخير بعد المهلة للأعلى إلى شرائح 30 دقيقة بمعدل 1.0x.",
+      "Rounds any lateness beyond shift grace up to full 60m increments at 1.0x.": "يقرّب أي تأخير بعد المهلة للأعلى إلى شرائح 60 دقيقة بمعدل 1.0x.",
+      "Any late arrival or early departure beyond shift grace converts the day to 0.5d.": "أي تأخير أو انصراف مبكر بعد المهلة يحوّل اليوم إلى 0.5 يوم.",
+      "Logs late minutes on attendance without payroll deduction.": "يسجّل دقائق التأخير في الحضور دون حسم من الراتب.",
+      "Edit default attendance & OT policy": "تعديل سياسة الحضور والإضافي الافتراضية",
+      "Inspect default attendance & OT policy": "معاينة سياسة الحضور والإضافي الافتراضية",
+      "x $/min": "× $/دقيقة",
+      "Bulk Shift Rota, Attendance & OT Policy": "تحديث جماعي لجدول المناوبة وسياسة الحضور والإضافي",
+      "Lateness Tiers (1x $/min)": "فئات التأخير (1x $/دقيقة)",
+      "Below 1st:": "دون الأولى:",
+      "Actual > penalty keeps exact": "الفعل > الجزاء يبقى دقيقاً",
+      "Could not simulate Attendance & OT Policy changes": "تعذّرت محاكاة تغييرات سياسة الحضور والإضافي",
+      "Could not save Attendance & OT Policy": "تعذر حفظ سياسة الحضور والإضافي",
+      "Search staff, shift, policy, or rule...": "ابحث بالاسم أو المناوبة أو السياسة أو القاعدة...",
+      "No staff match the selected shift, policy, lateness, or overtime filter": "لا يوجد موظفون يطابقون فلتر المناوبة أو السياسة أو التأخير أو الإضافي المحدد",
+      "No staff match the selected lateness, policy, tolerance, overtime, or deduction filter": "لا يوجد موظفون يطابقون فلتر التأخير أو السياسة أو السماحية أو الإضافي أو الخصم المحدد",
+      "No staff match the selected policy, lateness, or search filter": "لا يوجد موظفون يطابقون فلتر السياسة أو التأخير أو البحث المحدد",
+      "Policy is not available for this company": "السياسة غير متاحة لهذه الشركة",
+      "Click any policy to edit, reorder with arrows or drag, or delete": "انقر على أي سياسة للتعديل، أو أعد الترتيب بالأسهم أو السحب، أو احذف",
+      "At least one active Attendance & OT Policy must remain": "يجب بقاء سياسة حضور وإضافي نشطة واحدة على الأقل",
+      "At least one company-wide Attendance & OT Policy must remain": "يجب بقاء سياسة حضور وإضافي واحدة على مستوى الشركات على الأقل",
+      "Full-group scheduling rights are required to reorder Attendance & OT Policies": "مطلوب صلاحيات جدولة المجموعة الكاملة لإعادة ترتيب سياسات الحضور والإضافي",
+      "No policies found": "لم يتم العثور على سياسات",
+      "Policy not found": "السياسة غير موجودة",
+      "Deleted policy": "تم حذف السياسة",
+      "Cannot delete policy": "تعذر حذف السياسة",
+      "Reordered policies": "تمت إعادة ترتيب السياسات",
+      "Normalized name match": "تطابق الاسم الموحد",
+      "Hide Preview": "إخفاء المعاينة",
+      "Sent lock": "قفل الإرسال",
+      "Unifies alias into canonical at read time; raw workbook records stay intact": "يوحّد الاسم البديل مع المعتمد عند العرض؛ وتبقى سجلات الدفتر الأصلية كما هي",
+      "Held separate while marked as sent through": "يبقى منفصلاً طالما مُعلَّم كمرسَل حتى",
+      "No linked tickets or agreements on alias": "لا توجد إيصالات أو اتفاقيات مرتبطة بهذا الاسم البديل",
+      "reversible; unifies AR/AP, statements and agreements while keeping raw records intact": "قابل للتراجع؛ يوحّد الذمم المدينة والدائنة والكشوفات والاتفاقيات مع إبقاء السجلات الأصلية كما هي",
+      "30-Day Pre-Due Billing, Stepped Escalations & Rent Arrears": "فوترة ما قبل الاستحقاق (30 يوماً)، الزيادات المتدرجة ومتأخرات الإيجار",
+      "Deterministic due-date queue, stepped-rate verification, 1-click period invoicing, and trilingual tenant WhatsApp notices": "طابور استحقاقات دقيق، التحقق من الزيادة المتدرجة، إصدار فواتير الفترة بنقرة واحدة وإشعارات واتساب ثلاثية اللغات",
+      "Real Estate Billing Queue": "طابور فوترة العقارات",
+      "Due & 30d Pre-Due": "مستحق وقبل الاستحقاق (30 يوماً)",
+      "Stepped Escalations": "الزيادات المتدرجة",
+      "No active leases due for billing within the next 30 days.": "لا توجد عقود إيجار نشطة مستحقة للفوترة خلال الـ 30 يوماً القادمة.",
+      "No upcoming stepped-rent escalations in scope.": "لا توجد زيادات إيجار متدرجة قادمة ضمن النطاق.",
+      "No open tenant rent arrears in scope.": "لا توجد متأخرات إيجار مفتوحة على المستأجرين ضمن النطاق.",
+      "Exempt": "معفى",
+      "Step Date": "تاريخ الزيادة",
+      "Stepped": "متدرج",
+      "Stepped Due": "زيادة مستحقة",
+      "Stepped Rate Effective": "سريان السعر المتدرج",
+      "Due Today": "مستحق اليوم",
+      "Due:": "الاستحقاق:",
+      "Net restricted": "الصافي مقيد",
+      "Current Annual:": "السنوي الحالي:",
+      "New Annual:": "السنوي الجديد:",
+      "WhatsApp Notice": "إشعار واتساب",
+      "Bill Period": "فوترة الفترة",
+      "Review Form": "مراجعة النموذج",
+      "Send WhatsApp Notice": "إرسال إشعار واتساب",
+      "Open EN / AR / FR WhatsApp Billing Notice": "فتح إشعار الفوترة عبر واتساب (EN / عربي / FR)",
+      "Create Period Rent Invoice and Advance Next Due Date": "إنشاء فاتورة إيجار الفترة وتقديم تاريخ الاستحقاق القادم",
+      "Open Rent Invoice Form Pre-Filled": "فتح نموذج فاتورة الإيجار معبأ مسبقاً",
+      "Send EN / AR / FR Stepped Escalation Notice": "إرسال إشعار الزيادة المتدرجة عبر واتساب (EN / عربي / FR)",
+      "Send EN / AR / FR WhatsApp Rent Arrears Notice": "إرسال إشعار متأخرات الإيجار عبر واتساب (EN / عربي / FR)",
+      "Send EN / AR / FR WhatsApp Rent or Escalation Notice": "إرسال إشعار الإيجار أو الزيادة المتدرجة عبر واتساب (EN / عربي / FR)",
+      "View Official Invoice (Statement 20)": "عرض الفاتورة الرسمية (كشف 20)",
+      "WhatsApp Pre-Due Rent Notice": "إشعار استحقاق الإيجار عبر واتساب",
+      "WhatsApp Stepped Escalation Notice": "إشعار الزيادة المتدرجة عبر واتساب",
+      "WhatsApp Rent Arrears Notice": "إشعار متأخرات الإيجار عبر واتساب",
+      "Tenant WhatsApp #": "رقم واتساب المستأجر",
+      "Saved WhatsApp:": "واتساب المحفوظ:",
+      "Enter tenant mobile number to open WhatsApp directly or save for future notices": "أدخل رقم هاتف المستأجر لفتح واتساب مباشرة أو لحفظه للإشعارات القادمة",
+      "Notice message copied": "تم نسخ نص الإشعار",
+      "Supervisor or Entry Finance seat required to post rent invoices": "يتطلب صلاحية مشرف أو إدخال مالي لترحيل فواتير الإيجار",
+      "No open rent balance found for this tenant": "لا يوجد رصيد إيجار مفتوح لهذا المستأجر"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -24022,7 +24177,7 @@
       "Open PDI & Warranty Claims": "Ordres PDI & Réclamations Garantie Ouverts",
       "Open POS Till Closes": "Ouvrir les Clôtures de Caisse POS",
       "Open Partner Payable": "Solde Associés à Payer",
-      "Open Payable": "Solde à Payer",
+      "Open Payable": "Dettes à Payer",
       "Open Payable Ex-VAT": "Solde à Payer HT",
       "Open Payees": "Bénéficiaires Ouverts",
       "Open Period-Close Studio": "Ouvrir l atelier de cloture mensuelle",
@@ -33804,7 +33959,162 @@
       "Clear this notice and switch the lighter sync back on.": "Effacer cet avis et réactiver la synchronisation allégée.",
       "Sync health reset": "État de la synchronisation réinitialisé",
       "Could not reset sync health": "Impossible de réinitialiser l'état de la synchronisation",
-      "This is a voucher number, not a person's name. Enter the person's name.": "Ceci est un numéro de pièce, pas le nom d'une personne. Saisissez le nom de la personne."
+      "This is a voucher number, not a person's name. Enter the person's name.": "Ceci est un numéro de pièce, pas le nom d'une personne. Saisissez le nom de la personne.",
+      "No WhatsApp #": "Sans WhatsApp #",
+      "Landline only": "Ligne fixe uniquement",
+      "No mobile WhatsApp": "Pas de WhatsApp mobile",
+      "Same account above": "Même compte ci-dessus",
+      "WhatsApp mobile number": "Numéro WhatsApp mobile",
+      "Enter a mobile WhatsApp number (03 / 70 / 71 / 76 / 78 / 79 / 81 or +country)": "Saisissez un numéro WhatsApp mobile (03 / 70 / 71 / 76 / 78 / 79 / 81 ou +indicatif)",
+      "1-click selects entire Single Day, Week, Month, or Year": "Un clic sélectionne le jour, la semaine, le mois ou l'année entière",
+      "Click picks From Date (Start)": "Cliquer choisit la date de début (Du)",
+      "Click picks To Date (End)": "Cliquer choisit la date de fin (Au)",
+      "Hide this column (restore anytime via Columns menu)": "Masquer cette colonne (restaurable à tout moment via le menu Colonnes)",
+      "Narrow column width": "Réduire la largeur de colonne",
+      "Reset to All-Time (2024 to 2030)": "Réinitialiser sur toute la période (2024 à 2030)",
+      "Widen column width": "Élargir la colonne",
+      "Entitled ($)": "Dû ($)",
+      "Drawn ($)": "Prélevé ($)",
+      "Season Rate ($)": "Tarif Saison ($)",
+      "Edit OT Policy": "Modifier la politique HS",
+      "Save Shift & Policy": "Enregistrer horaire & politique",
+      "Contract & Leave Baseline": "Base contrat & congés",
+      "Contract Leave & Payroll Basis": "Congés contractuels & base paie",
+      "Count Late From": "Compter le retard depuis",
+      "Overtime Rules": "Règles d'heures sup",
+      "Paid Sick Days": "Congés maladie payés",
+      "Payroll Basis": "Base de paie",
+      "Policy Name": "Nom de la politique",
+      "Rate Multiplier:": "Multiplicateur :",
+      "Sick Days / Yr": "Jours maladie / an",
+      "Vacation Days / Yr": "Jours de congés / an",
+      "Attendance & OT Policy": "Politique présence & HS",
+      "Custom Overtime Multiplier": "Multiplicateur HS personnalisé",
+      "Default Policy": "Politique par défaut",
+      "Max Overtime Hours per Day": "Plafond heures sup par jour",
+      "Attendance & OT Policies": "Politiques présence & HS",
+      "New Attendance & OT Policy": "Nouvelle politique présence & HS",
+      "New Policy": "Nouvelle politique",
+      "Edit Selected Policy": "Modifier la politique sélectionnée",
+      "View Selected Policy": "Consulter la politique sélectionnée",
+      "+ Save Current as Policy": "+ Enregistrer en politique",
+      "Save Policy & Backfill": "Enregistrer & recalculer",
+      "Create Policy": "Créer la politique",
+      "Delete Policy": "Supprimer la politique",
+      "Active Policy · Click to Edit": "Politique active · Cliquer pour modifier",
+      "Select a target company above to set as Default Policy": "Sélectionnez une société ci-dessus pour la définir par défaut",
+      "Define overtime allowance, snap blocks, lateness deduction, and leave baseline": "Définir l'autorisation HS, les paliers d'arrondi, la déduction de retard et la base congés",
+      "1. Shift & Grace": "1. Horaire & tolérance",
+      "2. Attendance & OT Policy": "2. Politique présence & HS",
+      "3. OT Passes & Rotations": "3. Bons HS & rotations",
+      "1. Shift & Punctuality Grace": "1. Horaire & tolérance de ponctualité",
+      "Shift & Grace": "Horaire & tolérance",
+      "Late & 1-Punch Rule": "Retard & pointage unique",
+      "3. OT Date Passes & Shift Rotations": "3. Bons HS & rotations d'équipe",
+      "Quick Approve OT Pass:": "Validation rapide HS :",
+      "Hide Policies": "Masquer les politiques",
+      "Keep Current Policy": "Conserver la politique actuelle",
+      "+ New Attendance & OT Policy...": "+ Nouvelle politique présence & HS...",
+      "Lateness Deduction": "Déduction de retard",
+      "Overtime is disabled under this policy. Employees clock out at actual departure with 0h paid OT.": "Les heures sup sont désactivées dans cette politique ; le départ réel est enregistré avec 0h payée.",
+      "Applies when an employee logs only Clock-IN or only Clock-OUT.": "S'applique lorsqu'un employé n'enregistre qu'une entrée ou qu'une sortie.",
+      "Click any policy to edit overtime, lateness & leave defaults": "Cliquez sur une politique pour modifier heures sup, retard et congés par défaut",
+      "Click any policy to inspect overtime, lateness & leave defaults": "Cliquez sur une politique pour consulter heures sup, retard et congés par défaut",
+      "Interactive shift & grace, attendance & OT policy, leave baseline, and biometric PIN studio": "Studio interactif d'horaire, tolérance, politique présence & HS, congés et code PIN",
+      "Choose regular shift, workdays, weekday/date exceptions, and arrival/leaving grace": "Choisir l'horaire habituel, les jours travaillés, les exceptions et la tolérance d'arrivée/départ",
+      "Select a policy template or customize overtime, lateness deduction, and leave rules for this employee": "Sélectionner un modèle ou personnaliser heures sup, retard et congés pour ce salarié",
+      "Full-group scheduling rights are required to edit Attendance & OT Policies": "Les droits de planification complets sont requis pour modifier les politiques présence & HS",
+      "Full-group scheduling rights are required to modify Attendance & OT Policies.": "Les droits de planification complets sont requis pour modifier les politiques présence & HS.",
+      "Full-group scheduling rights are required to delete Attendance & OT Policies": "Les droits de planification complets sont requis pour supprimer les politiques présence & HS",
+      "Add approved OT dates here (switches No OT to Date Pass automatically).": "Ajoutez les dates HS approuvées ici (passe automatiquement de Sans HS à Bon par date).",
+      "Late Track ($0)": "Suivi retard ($0)",
+      "Late 1.0x Exact": "Retard 1,0x exact",
+      "Late Round 30m": "Retard arrondi 30m",
+      "Late Round 1h": "Retard arrondi 1h",
+      "Late Any = 0.5d": "Tout retard = 0,5 j",
+      "Any = 0.5d": "Tout retard = 0,5 j",
+      "0h Paid OT": "0 h HS payée",
+      "Single IN or OUT punch counts as 0.5d until paired.": "Un seul pointage (entrée ou sortie) compte 0,5 j jusqu'à appairage.",
+      "Single IN or OUT counts as 1 unpaid absent day.": "Un seul pointage (entrée ou sortie) compte 1 jour d'absence non payé.",
+      "Full day present minus 2.0h incomplete-punch penalty.": "Journée complète présente moins 2,0 h de pénalité pour pointage incomplet.",
+      "Credit scheduled shift hours with zero deduction.": "Créditer les heures prévues sans aucune déduction.",
+      "Applies from today; past holidays keep their logged status. Configured under Holidays & Seasons.": "S'applique dès aujourd'hui ; les jours fériés passés gardent leur statut. Configuré dans Jours fériés & Saisons.",
+      "Active OT Policy:": "Politique HS active :",
+      "Overtime is disabled for this employee.": "Les heures sup sont désactivées pour ce salarié.",
+      "Overtime is disabled for this employee. Add a Date Pass in Tab 3 to switch to approved dates.": "Les heures sup sont désactivées pour ce salarié ; ajoutez un bon de date à l'onglet 3.",
+      "Deducts exact late or early-out minutes at 1.0x rate.": "Déduit les minutes exactes de retard ou départ anticipé au taux 1,0x.",
+      "Rounds any lateness beyond shift grace up into 30m increments at 1.0x.": "Arrondit tout retard au-delà de la tolérance par tranches de 30 min à 1,0x.",
+      "Rounds any lateness beyond shift grace up to full 60m increments at 1.0x.": "Arrondit tout retard au-delà de la tolérance par tranches de 60 min à 1,0x.",
+      "Any late arrival or early departure beyond shift grace converts the day to 0.5d.": "Tout retard ou départ anticipé au-delà de la tolérance convertit la journée en 0,5 j.",
+      "Logs late minutes on attendance without payroll deduction.": "Enregistre les minutes de retard sans retenue sur salaire.",
+      "Edit default attendance & OT policy": "Modifier la politique présence & HS par défaut",
+      "Inspect default attendance & OT policy": "Consulter la politique présence & HS par défaut",
+      "x $/min": "x $/min",
+      "Bulk Shift Rota, Attendance & OT Policy": "Mise à jour groupée : équipe, présence & HS",
+      "Lateness Tiers (1x $/min)": "Paliers de retard (1x $/min)",
+      "Below 1st:": "Sous le 1er :",
+      "Actual > penalty keeps exact": "Réel > pénalité reste exact",
+      "Could not simulate Attendance & OT Policy changes": "Impossible de simuler les changements de politique présence & HS",
+      "Could not save Attendance & OT Policy": "Impossible d'enregistrer la politique présence & HS",
+      "Search staff, shift, policy, or rule...": "Rechercher employé, horaire, politique ou règle...",
+      "No staff match the selected shift, policy, lateness, or overtime filter": "Aucun employé ne correspond aux filtres d'équipe, politique, retard ou HS",
+      "No staff match the selected lateness, policy, tolerance, overtime, or deduction filter": "Aucun employé ne correspond aux filtres de retard, politique, tolérance, HS ou déduction",
+      "No staff match the selected policy, lateness, or search filter": "Aucun employé ne correspond aux filtres de politique, retard ou recherche",
+      "Policy is not available for this company": "Cette politique n'est pas disponible pour cette société",
+      "Click any policy to edit, reorder with arrows or drag, or delete": "Cliquez sur une politique pour la modifier, réorganisez avec les flèches ou par glisser-déposer, ou supprimez",
+      "At least one active Attendance & OT Policy must remain": "Au moins une politique de présence et heures sup. active doit rester",
+      "At least one company-wide Attendance & OT Policy must remain": "Au moins une politique de présence et heures sup. multi-sociétés doit rester",
+      "Full-group scheduling rights are required to reorder Attendance & OT Policies": "Les droits de planification complets du groupe sont requis pour réorganiser les politiques de présence et heures sup.",
+      "No policies found": "Aucune politique trouvée",
+      "Policy not found": "Politique introuvable",
+      "Deleted policy": "Politique supprimée",
+      "Cannot delete policy": "Impossible de supprimer la politique",
+      "Reordered policies": "Politiques réorganisées",
+      "Normalized name match": "Correspondance de nom normalisé",
+      "Hide Preview": "Masquer l’aperçu",
+      "Sent lock": "Verrou d’envoi",
+      "Unifies alias into canonical at read time; raw workbook records stay intact": "Unifie l’alias vers le nom retenu à la lecture ; les écritures brutes restent intactes",
+      "Held separate while marked as sent through": "Maintenu séparé tant que marqué envoyé jusqu’au",
+      "No linked tickets or agreements on alias": "Aucun bon ni accord lié à cet alias",
+      "reversible; unifies AR/AP, statements and agreements while keeping raw records intact": "réversible ; unifie clients/fournisseurs, relevés et accords tout en préservant les écritures brutes",
+      "30-Day Pre-Due Billing, Stepped Escalations & Rent Arrears": "Facturation pré-échéance (30 j), indexations et arriérés",
+      "Deterministic due-date queue, stepped-rate verification, 1-click period invoicing, and trilingual tenant WhatsApp notices": "File d'échéances déterministe, vérification des paliers, facturation en 1 clic et avis WhatsApp trilingues",
+      "Real Estate Billing Queue": "File de facturation immobilière",
+      "Due & 30d Pre-Due": "Échus et sous 30 jours",
+      "Stepped Escalations": "Indexations échelonnées",
+      "No active leases due for billing within the next 30 days.": "Aucun bail actif à facturer dans les 30 prochains jours.",
+      "No upcoming stepped-rent escalations in scope.": "Aucune indexation de loyer à venir dans le périmètre.",
+      "No open tenant rent arrears in scope.": "Aucun arriéré de loyer ouvert dans le périmètre.",
+      "Exempt": "Exonéré",
+      "Step Date": "Date d'indexation",
+      "Stepped": "Échelonné",
+      "Stepped Due": "Palier dû",
+      "Stepped Rate Effective": "Nouveau palier applicable",
+      "Due Today": "Dû aujourd'hui",
+      "Due:": "Échéance :",
+      "Net restricted": "Net restreint",
+      "Current Annual:": "Annuel actuel :",
+      "New Annual:": "Nouvel annuel :",
+      "WhatsApp Notice": "Avis WhatsApp",
+      "Bill Period": "Facturer la période",
+      "Review Form": "Vérifier le formulaire",
+      "Send WhatsApp Notice": "Envoyer un avis WhatsApp",
+      "Open EN / AR / FR WhatsApp Billing Notice": "Ouvrir l'avis de facturation WhatsApp (EN / AR / FR)",
+      "Create Period Rent Invoice and Advance Next Due Date": "Créer la facture de loyer et avancer la prochaine échéance",
+      "Open Rent Invoice Form Pre-Filled": "Ouvrir le formulaire de facture prérempli",
+      "Send EN / AR / FR Stepped Escalation Notice": "Envoyer l'avis d'indexation WhatsApp (EN / AR / FR)",
+      "Send EN / AR / FR WhatsApp Rent Arrears Notice": "Envoyer l'avis d'arriérés WhatsApp (EN / AR / FR)",
+      "Send EN / AR / FR WhatsApp Rent or Escalation Notice": "Envoyer l'avis de loyer ou d'indexation WhatsApp (EN / AR / FR)",
+      "View Official Invoice (Statement 20)": "Voir la facture officielle (Relevé 20)",
+      "WhatsApp Pre-Due Rent Notice": "Avis WhatsApp de loyer à échéance",
+      "WhatsApp Stepped Escalation Notice": "Avis WhatsApp d'indexation du loyer",
+      "WhatsApp Rent Arrears Notice": "Avis WhatsApp d'arriérés de loyer",
+      "Tenant WhatsApp #": "N° WhatsApp du locataire",
+      "Saved WhatsApp:": "WhatsApp enregistré :",
+      "Enter tenant mobile number to open WhatsApp directly or save for future notices": "Saisissez le numéro du locataire pour ouvrir WhatsApp ou l'enregistrer",
+      "Notice message copied": "Message d'avis copié",
+      "Supervisor or Entry Finance seat required to post rent invoices": "Droits superviseur ou saisie financière requis pour facturer le loyer",
+      "No open rent balance found for this tenant": "Aucun solde de loyer ouvert pour ce locataire"
     }
   };
 
@@ -34619,9 +34929,12 @@
       const uFr = u.startsWith('month') ? 'Mois' : u.startsWith('week') ? 'Semaines' : u.startsWith('day') ? 'Jours' : 'Heures';
       return `${m[1]} Derniers ${uFr}`;
     }
-    m = trimmed.match(/^(Today|Yesterday|This Week|Last Week)\s*\(([^)]+)\)$/i);
+    m = trimmed.match(/^(Today Only|Tomorrow|Today|Yesterday|This Week|Last Week)\s*\(([^)]+)\)$/i);
     if (m) {
-      const head = translateCore(m[1], lang, 2);
+      const kHead = m[1].toLowerCase();
+      const head = kHead === 'today only'
+        ? (lang === 'ar' ? 'اليوم فقط' : "Aujourd'hui seulement")
+        : (kHead === 'tomorrow' ? (lang === 'ar' ? 'غداً' : 'Demain') : translateCore(m[1], lang, 2));
       const inner = translateMonthTokens(m[2], lang);
       return `${head} (${inner})`;
     }
@@ -34944,6 +35257,37 @@
     if (m) {
       const d = translateMonthTokens(m[1].trim(), lang);
       return lang === 'ar' ? `اضغط لمعاينة كافة حركات المازوت في ${d}` : `Cliquer pour inspecter tous les mouvements gasoil de ${d}`;
+    }
+
+    m = trimmed.match(/^Inspect all cash till entries in\s+(.+)$/i);
+    if (m) {
+      const d = translateMonthTokens(m[1].trim(), lang);
+      return lang === 'ar' ? `معاينة كافة قيود الصندوق النقدي في ${d}` : `Inspecter toutes les écritures de caisse de ${d}`;
+    }
+
+    m = trimmed.match(/^Filter all cash entries for\s+(.+)$/i);
+    if (m) {
+      const party = m[1].trim();
+      return lang === 'ar' ? `تصفية كافة قيود الصندوق لـ ${party}` : `Filtrer toutes les écritures de caisse pour ${party}`;
+    }
+
+    m = trimmed.match(/^Filter entries to\s+(.+)$/i);
+    if (m) {
+      const dt = m[1].trim();
+      return lang === 'ar' ? `تصفية القيود ليوم ${dt}` : `Filtrer les écritures au ${dt}`;
+    }
+
+    m = trimmed.match(/^Preview \/ Print Ticket #(.+)$/i);
+    if (m) {
+      const ref = m[1].trim();
+      return lang === 'ar' ? `معاينة / طباعة الوصل #${ref}` : `Aperçu / Imprimer le bon n°${ref}`;
+    }
+
+    m = trimmed.match(/^Click to inspect ([\d,]+) cash entr(?:y|ies) on\s+(.+)$/i);
+    if (m) {
+      const cnt = m[1].trim();
+      const dt = m[2].trim();
+      return lang === 'ar' ? `اضغط لمعاينة ${cnt} قيداً نقدياً في ${dt}` : `Cliquer pour inspecter ${cnt} écriture(s) de caisse le ${dt}`;
     }
 
     m = trimmed.match(/^Reporting Date differs\s*·\s*Tx Date\s+(\S+)\s*·\s*Reporting Date\s+(\S+)$/i);
@@ -39582,20 +39926,20 @@
     m = trimmed.match(/^(\d+)d\s+Basis$/i);
     if (m) return lang === 'ar' ? `أساس ${m[1]} يوم` : `Base ${m[1]}j`;
 
-    m = trimmed.match(/^Edit Policy\s*&\s*Perks Group:\s*(.+)$/i);
+    m = trimmed.match(/^Edit (?:Policy\s*&\s*Perks Group|Attendance\s*&\s*OT Policy):\s*(.+)$/i);
     if (m) {
       const rawNm = m[1].trim();
       const nmRes = evalCore(rawNm, lang, depth + 1);
       const nmOut = nmRes.ok ? nmRes.out : rawNm;
-      return lang === 'ar' ? `تعديل مجموعة السياسات والمزايا: ${nmOut}` : `Modifier le groupe de politique et avantages : ${nmOut}`;
+      return lang === 'ar' ? `تعديل سياسة الحضور والإضافي: ${nmOut}` : `Modifier la politique présence & HS : ${nmOut}`;
     }
 
-    m = trimmed.match(/^View Policy\s*&\s*Perks Group:\s*(.+)$/i);
+    m = trimmed.match(/^View (?:Policy\s*&\s*Perks Group|Attendance\s*&\s*OT Policy):\s*(.+)$/i);
     if (m) {
       const rawNm = m[1].trim();
       const nmRes = evalCore(rawNm, lang, depth + 1);
       const nmOut = nmRes.ok ? nmRes.out : rawNm;
-      return lang === 'ar' ? `عرض مجموعة السياسات والمزايا: ${nmOut}` : `Consulter le groupe de politique et avantages : ${nmOut}`;
+      return lang === 'ar' ? `عرض سياسة الحضور والإضافي: ${nmOut}` : `Consulter la politique présence & HS : ${nmOut}`;
     }
 
     m = trimmed.match(/^Default\s*·\s*(\d+)\s+Cos$/i);
@@ -39642,10 +39986,43 @@
       return lang === 'ar' ? `إلغاء التحديد يعيد افتراضي ${co} إلى` : `Décocher rétablit le défaut de ${co} sur`;
     }
 
-    m = trimmed.match(/^Set as Default Policy\s*&\s*Perks Group for\s+(.+)$/i);
+    m = trimmed.match(/^Set as Default Policy(?:\s*&\s*Perks Group)? for\s+(.+)$/i);
     if (m) {
       const co = translateCore(m[1].trim(), lang, depth + 1);
-      return lang === 'ar' ? `تعيين كمجموعة السياسات والمزايا الافتراضية لـ ${co}` : `Définir comme groupe par défaut pour ${co}`;
+      return lang === 'ar' ? `تعيين كالسياسة الافتراضية لـ ${co}` : `Définir comme politique par défaut pour ${co}`;
+    }
+
+    m = trimmed.match(/^Manage Policy Templates\s*\(([\d,]+)\)$/i);
+    if (m) {
+      return lang === 'ar' ? `إدارة قوالب السياسات (${m[1]})` : `Gérer les modèles de politique (${m[1]})`;
+    }
+
+    m = trimmed.match(/^Apply Policy to All\s+(.+?)\s+Staff$/i);
+    if (m) {
+      const co = translateCore(m[1].trim(), lang, depth + 1);
+      return lang === 'ar' ? `تطبيق السياسة على جميع موظفي ${co}` : `Appliquer la politique à tout le personnel ${co}`;
+    }
+
+    m = trimmed.match(/^Follow Shift\s*\((\d+m)\s*\/\s*(\d+m)\)$/i);
+    if (m) {
+      return lang === 'ar' ? `اتباع الوردية (${m[1]} / ${m[2]})` : `Suivre la vacation (${m[1]} / ${m[2]})`;
+    }
+
+    m = trimmed.match(/^Restore IN\/OUT grace back to\s+(.+)$/i);
+    if (m) {
+      const sh = translateCore(m[1].trim(), lang, depth + 1);
+      return lang === 'ar' ? `إعادة مهلة الدخول/الخروج إلى ${sh}` : `Rétablir la tolérance E/S sur ${sh}`;
+    }
+
+    m = trimmed.match(/^Attendance\s*&\s*OT Policy for\s+(.+)$/i);
+    if (m) {
+      return lang === 'ar' ? `سياسة الحضور والإضافي لـ ${m[1].trim()}` : `Politique présence & HS pour ${m[1].trim()}`;
+    }
+
+    m = trimmed.match(/^1-Punch\s+(.+)$/i);
+    if (m) {
+      const v = translateCore(m[1].trim(), lang, depth + 1);
+      return lang === 'ar' ? `بصمة واحدة: ${v}` : `1 pointage : ${v}`;
     }
 
     m = trimmed.match(/^Backfill all\s+([\d,]+)\s+staff assigned to\s+(.+)$/i);
@@ -39840,10 +40217,10 @@
     m = trimmed.match(/^Apply to\s+([\d,]+)\s+Staff$/i);
     if (m) return lang === 'ar' ? `تطبيق على ${m[1]} موظفاً` : `Appliquer à ${m[1]} employés`;
 
-    m = trimmed.match(/^Apply (?:default shift rota,\s*)?policy & perks group, tolerance \(0-30m for IN & OUT\), when lateness occurs, (?:late deduction|punishment), single-punch rule, and overtime to all ([\d,]+) filtered staff$/i);
+    m = trimmed.match(/^Apply (?:default shift rota,\s*)?(?:attendance\s*&\s*OT policy|policy & perks group), tolerance \(0-30m for IN & OUT\), when lateness occurs, (?:late deduction|punishment), single-punch rule, and overtime to all ([\d,]+) filtered staff$/i);
     if (m) return lang === 'ar'
-      ? `تطبيق جدول المناوبة ومجموعة السياسات والمزايا، وفترة السماح (0-30د للدخول والخروج)، ومتى يُحتسب التأخير، وخصم التأخير، وقاعدة البصمة المفردة، والعمل الإضافي على جميع الموظفين المصفّين (${m[1]})`
-      : `Appliquer rotation d'équipe, groupe de politique, tolérance (0-30m Entrée/Sortie), portée du retard, retenue, pointage unique et HS aux ${m[1]} employés filtrés`;
+      ? `تطبيق جدول المناوبة وسياسة الحضور والإضافي وفترة السماح (0-30د للدخول والخروج)، ومتى يُحتسب التأخير، وخصم التأخير، وقاعدة البصمة المفردة، والعمل الإضافي على جميع الموظفين المصفّين (${m[1]})`
+      : `Appliquer rotation d'équipe, politique présence & HS, tolérance (0-30m Entrée/Sortie), portée du retard, retenue, pointage unique et HS aux ${m[1]} employés filtrés`;
 
     m = trimmed.match(/^Shift Type for\s+(.+)$/i);
     if (m) return lang === 'ar' ? `نوع الدوام لـ ${m[1].trim()}` : `Type d'horaire pour ${m[1].trim()}`;
@@ -39910,6 +40287,94 @@
 
     m = trimmed.match(/^Exact min base\s+([+-]?\$[\d,.]+)\s+vs snapped\s+([+-]?\$[\d,.]+)$/i);
     if (m) return lang === 'ar' ? `أساس الدقائق الدقيقة ${m[1]} مقابل المقرّب ${m[2]}` : `Base min exacte ${m[1]} vs arrondie ${m[2]}`;
+
+    m = trimmed.match(/^Exact min below\s+(\d+)m;\s*remainder\s*>=\s*(\d+)m\s+snaps up to\s+(\d+)m\s*\(daily cap applies after snap\)\.?$/i);
+    if (m) return lang === 'ar'
+      ? `دقائق دقيقة تحت ${m[1]}د؛ وما زاد عن >= ${m[2]}د يُقرّب إلى ${m[3]}د (يُطبَّق السقف اليومي بعد التقريب).`
+      : `Min exactes sous ${m[1]}m ; reste >= ${m[2]}m arrondi à ${m[3]}m (plafond journalier appliqué après arrondi).`;
+
+    m = trimmed.match(/^Pays completed\s+(\d+)m\s+blocks\s*\(remainder\s*>=\s*(\d+)m\s+snaps up;\s*<\s*(\d+)m\s+pays 0m\)\.?$/i);
+    if (m) return lang === 'ar'
+      ? `يدفع شرائح ${m[1]}د كاملة (ما >= ${m[2]}د يُقرّب للأعلى؛ وأقل من ${m[3]}د = 0د).`
+      : `Paie les tranches complètes de ${m[1]}m (reste >= ${m[2]}m arrondi ; < ${m[3]}m = 0m).`;
+
+    m = trimmed.match(/^Pays exact overtime minutes 1-for-1 at\s+\$\/min\s+once OT\s*>=\s*(\d+)m\.?$/i);
+    if (m) return lang === 'ar'
+      ? `يدفع دقائق الإضافي الفعلية 1 مقابل 1 بسعر $/دقيقة متى بلغ الإضافي >= ${m[1]}د.`
+      : `Paie les minutes exactes d'heures sup 1-pour-1 au tarif $/min dès ${m[1]}m.`;
+
+    m = trimmed.match(/^Example:\s*(\d+)m\s+pays\s+(\d+)m,\s*(\d+)m\s+pays\s+(\d+)m\s+(?:at\s+\$\/min\.?|\(block\s+(\d+)m,\s*snap\s*>=(\d+)m\)\.?)(?:\s*·\s*OT\s+(\$[\d.,]+\/min))?$/i);
+    if (m) {
+      const otTail = m[7] ? (lang === 'ar' ? ` · إضافي ${m[7]}` : ` · HS ${m[7]}`) : '';
+      if (m[5] && m[6]) {
+        return lang === 'ar'
+          ? `مثال: ${m[1]}د يدفع ${m[2]}د، و${m[3]}د يدفع ${m[4]}د (شريحة ${m[5]}د، تقريب >= ${m[6]}د).${otTail}`
+          : `Exemple : ${m[1]}m paie ${m[2]}m, ${m[3]}m paie ${m[4]}m (tranche ${m[5]}m, palier >= ${m[6]}m).${otTail}`;
+      }
+      return lang === 'ar'
+        ? `مثال: ${m[1]}د يدفع ${m[2]}د، و${m[3]}د يدفع ${m[4]}د بسعر $/دقيقة.${otTail}`
+        : `Exemple : ${m[1]}m paie ${m[2]}m, ${m[3]}m paie ${m[4]}m au tarif $/min.${otTail}`;
+    }
+
+    m = trimmed.match(/^Base\s+(\$[\d.,]+)\/hr\s*·$/i);
+    if (m) return lang === 'ar' ? `الأساس ${m[1]}/س ·` : `Base ${m[1]}/h ·`;
+
+    m = trimmed.match(/^Base\s+(\$[\d.,]+)\/hr\s*·\s*(\$[\d.,]+)\/min$/i);
+    if (m) return lang === 'ar' ? `الأساس ${m[1]}/س · ${m[2]}/د` : `Base ${m[1]}/h · ${m[2]}/min`;
+
+    m = trimmed.match(/^([\d,]+)d\s+Vac\s*·\s*([\d,]+)d\s+Sick\s*·\s*([\d,]+)d(?:\/mo|\s+Basis)$/i);
+    if (m) {
+      const isBasis = /Basis/i.test(trimmed);
+      return lang === 'ar'
+        ? `${m[1]}ي إجازة · ${m[2]}ي مرضية · ${m[3]}ي${isBasis ? ' أساس' : '/شهر'}`
+        : `${m[1]}j congés · ${m[2]}j maladie · Base ${m[3]}j`;
+    }
+
+    m = trimmed.match(/^IN\s*>\s*(\d{2}:\d{2})(?:\s*\((\d+)m\))?\s*·\s*OUT\s*<\s*(\d{2}:\d{2})(?:\s*\((\d+)m\))?$/i);
+    if (m) {
+      const g1 = m[2] ? (lang === 'ar' ? ` (${m[2]}د)` : ` (${m[2]}m)`) : '';
+      const g2 = m[4] ? (lang === 'ar' ? ` (${m[4]}د)` : ` (${m[4]}m)`) : '';
+      return lang === 'ar'
+        ? `دخول > ${m[1]}${g1} · خروج < ${m[3]}${g2}`
+        : `Entrée > ${m[1]}${g1} · Sortie < ${m[3]}${g2}`;
+    }
+
+    m = trimmed.match(/^IN\s+(\d+)m\s*\/\s*OUT\s+(\d+)m$/i);
+    if (m) return lang === 'ar' ? `دخول ${m[1]}د / خروج ${m[2]}د` : `Entrée ${m[1]}m / Sortie ${m[2]}m`;
+
+    m = trimmed.match(/^(?:Late\s+)?([\d.]+)x\s+Rate$/i);
+    if (m) return lang === 'ar' ? `تأخير بمعدل ${m[1]}x` : `Retard taux ${m[1]}x`;
+
+    m = trimmed.match(/^(?:Late\s+)?>=(\d+)m\s*=\s*0\.5d$/i);
+    if (m) return lang === 'ar' ? `تأخير >= ${m[1]}د = 0.5ي` : `Retard >= ${m[1]}m = 0,5 j`;
+
+    m = trimmed.match(/^Late\s+((?:>\d+m=\d+m(?:\s*·\s*)?)+)$/i);
+    if (m) return lang === 'ar' ? `تأخير ${m[1]}` : `Retard ${m[1]}`;
+
+    m = trimmed.match(/^Max\s+([\d.]+)h\s*\/\s*Day$/i);
+    if (m) return lang === 'ar' ? `حد أقصى ${m[1]} س / يوم` : `Max ${m[1]} h / jour`;
+
+    m = trimmed.match(/^(\d+)\s+Approved Date Pass(?:es)?$/i);
+    if (m) return lang === 'ar' ? `${m[1]} تصاريح تاريخ معتمدة` : `${m[1]} bon(s) de date approuvé(s)`;
+
+    m = trimmed.match(/^([\d.]+)x\s*·\s*[≥>=]+\s*(\d+)m\s*·\s*(.+)$/i);
+    if (m) {
+      const snapRes = evalCore(m[3].trim(), lang, depth + 1);
+      const snapTr = snapRes.ok ? snapRes.out : m[3].trim();
+      return lang === 'ar' ? `${m[1]}x · ≥${m[2]}د · ${snapTr}` : `${m[1]}x · ≥${m[2]}m · ${snapTr}`;
+    }
+
+    m = trimmed.match(/^(Whenever \(Open OT\)|Specific Date Pass|No Overtime \(0h\)|Max [\d.]+h \/ Day|\d+ Approved Date Passes?)\s*·\s*([\d.]+)x\s*·\s*[≥>=]+\s*(\d+)m$/i);
+    if (m) {
+      const headRes = evalCore(m[1].trim(), lang, depth + 1);
+      const headTr = headRes.ok ? headRes.out : m[1].trim();
+      return lang === 'ar' ? `${headTr} · ${m[2]}x · ≥${m[3]}د` : `${headTr} · ${m[2]}x · ≥${m[3]}m`;
+    }
+
+    m = trimmed.match(/^Optional start date records a chronological policy switch for\s+(.+)$/i);
+    if (m) return lang === 'ar'
+      ? `تاريخ البداية اختياري لتسجيل تبديل زمني في السياسة لـ ${m[1]}`
+      : `La date de début (optionnelle) enregistre un changement chronologique de politique pour ${m[1]}`;
 
     m = trimmed.match(/^Allocated\s+([+-]?\$[\d,.]+)\s*·\s*Payroll GL Delta\s+([+-]?\$[\d,.]+)$/i);
     if (m) return lang === 'ar' ? `الموزّع ${m[1]} · فرق أستاذ الرواتب ${m[2]}` : `Imputé ${m[1]} · Écart grand livre paie ${m[2]}`;
