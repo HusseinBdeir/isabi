@@ -141,6 +141,9 @@ RELEASE_GATES = [
     ("isabi", "build/verify_build_ticket.mjs", "node"),              # build-ticket sign-in through the real Edge router
     ("isabi", "build/verify_build_ticket_guard.py", "python"),       # build scripts never issue a ticket in a gate or a dry run
     ("isabi", "build/verify_pwa_ios_contract.py", "python"),      # iOS 26/27 standalone CSS, top-header backdrop-filter & ?v= contract
+    ("isabi", "build/verify_perk_pay_edge.mjs", "node"),  # Edge: perk amounts survive older apps; posted perk months merge by month; payroll/Owner rights
+    ("isabi-app", "build/verify_perk_values.mjs", "node"),  # perk amounts: dated rules, payroll register / salary form / Statement 10 tie-out
+    ("isabi-app", "build/verify_perk_pay_local.py", "python"),  # server.py keeps perk amounts an older app leaves out; no amount change without payroll dollar rights
 ]
 
 
