@@ -12957,7 +12957,10 @@ async function handleIdRenewalInit(env, body, session, request, sid, tok, nowMs)
   for (const pr of (prior.results || [])) {
     const pm = safeJsonParse(pr.meta_json, {}) || {};
     if (!isIdRenewalMeta(pm) || canonEntityKey(pm.company || '') !== canonEntityKey(reqCo)) continue;
-    if (pm.submitted && !pm.consumed) {
+    const prPages = safeJsonParse(pr.pages_json, []);
+    const hasPhotos = Array.isArray(prPages) && prPages.length > 0;
+    // A submitted request that holds no photo (a submission cut short) does not block a new request.
+    if (pm.submitted && !pm.consumed && hasPhotos) {
       return jsonResponse({ ok: false, code: 'renewal_pending_review', sid: pr.sid, error: 'Photos from this staff member are waiting for review. Review them before sending a new request.' }, 409);
     }
     await deleteIdRenewalRow(env, pr);
@@ -13340,9 +13343,31 @@ export async function handlePhoneScan(request, env, url, body, session) {
     }
     const nextMeta = Object.assign({}, existingMeta, { extracted, completedAtMs: nowMs },
       existingIsRenewal ? { submitted: true, submittedAtMs: nowMs, purgeAtMs: nowMs + ID_RENEWAL_REVIEW_KEEP_MS } : {});
-    await env.DB.prepare(
-      `UPDATE phone_scan_sessions SET status = 'id_ready', pages_json = ?1, meta_json = ?2, updated_ms = ?3 WHERE sid = ?4`
-    ).bind(JSON.stringify(idPages), JSON.stringify(nextMeta), nowMs, sid).run();
+    if (!existingIsRenewal) {
+      await env.DB.prepare(
+        `UPDATE phone_scan_sessions SET status = 'id_ready', pages_json = ?1, meta_json = ?2, updated_ms = ?3 WHERE sid = ?4`
+      ).bind(JSON.stringify(idPages), JSON.stringify(nextMeta), nowMs, sid).run();
+      return jsonResponse({ ok: true, status: 'id_ready' });
+    }
+    // Renewal: the final write is part of the same claim. If it fails, or HR closed the request in between
+    // (no row left), the photos just written are deleted and, when the row is still there, the link is given back.
+    let finalOk = false;
+    try {
+      const fin = await env.DB.prepare(
+        `UPDATE phone_scan_sessions SET status = 'id_ready', pages_json = ?1, meta_json = ?2, updated_ms = ?3 WHERE sid = ?4`
+      ).bind(JSON.stringify(idPages), JSON.stringify(nextMeta), nowMs, sid).run();
+      finalOk = Boolean(fin && fin.meta && Number(fin.meta.changes) > 0);
+    } catch (_) {
+      finalOk = false;
+    }
+    if (!finalOk) {
+      await purgePhoneScanR2Pages(env, JSON.stringify(idPages));
+      try {
+        await env.DB.prepare('UPDATE phone_scan_sessions SET meta_json = ?1, updated_ms = ?2 WHERE sid = ?3')
+          .bind(String(existing.meta_json || '{}'), nowMs, sid).run();
+      } catch (_) {}
+      return jsonResponse({ ok: false, error: 'Could not store the photos. Please try again.' }, 503);
+    }
     return jsonResponse({ ok: true, status: 'id_ready' });
   }
   if (existing && existingMeta.mode === 'id_card') {

@@ -361,6 +361,56 @@ try {
     && racePages.length > 0 && raceR2.length === racePages.length
     && racePages.every(p => raceR2.includes(p.r2Key)) && JSON.parse(raceRow.meta_json).submitted === true,
     { statuses, racePages: racePages.map(p => p.r2Key), raceR2 });
+
+  // 14. An R2 write fails mid-submission: 503, no photo left in R2, link given back, a retry lands
+  phase(14);
+  const fCtx = await createCtx();
+  await fCtx.ps({ sid: SID(30), k: TOK(30), op: 'init_id_renewal', company: 'WTC', staffId: 'stf-zz-30', docKind: 'id_card', lang: 'en' }, 'u3');
+  const realPut = fCtx.bucket.put;
+  fCtx.bucket.put = async (key, val, opts) => {
+    if (String(key).endsWith('/id-card-2.txt')) throw new Error('r2 test outage');
+    return realPut.call(fCtx.bucket, key, val, opts);
+  };
+  const r2Fail = await fCtx.ps({ sid: SID(30), k: TOK(30), op: 'complete_id_card', extracted: { idNumber: 'A' }, pages: two });
+  fCtx.bucket.put = realPut;
+  const leftAfterFail = [...fCtx.bucket.objects.keys()].filter(k => k.startsWith(`phone-scan/${SID(30)}/`)).length;
+  const subAfterFail = fCtx.meta(SID(30)).submitted;
+  const r2Retry = await fCtx.ps({ sid: SID(30), k: TOK(30), op: 'complete_id_card', extracted: { idNumber: 'A' }, pages: two });
+  ok('14. R2 write failure: 503, no photo left in R2, link not consumed; the retry stores both photos (200)',
+    r2Fail.status === 503 && leftAfterFail === 0 && subAfterFail === false
+    && r2Retry.status === 200 && [...fCtx.bucket.objects.keys()].filter(k => k.startsWith(`phone-scan/${SID(30)}/`)).length === 2,
+    { r2Fail: r2Fail.status, leftAfterFail, subAfterFail, r2Retry: r2Retry.status });
+
+  // 15. The final D1 write fails after the photos are in R2: 503, photos deleted, link given back
+  phase(15);
+  await fCtx.ps({ sid: SID(31), k: TOK(31), op: 'init_id_renewal', company: 'WTC', staffId: 'stf-zz-31', docKind: 'id_card', lang: 'en' }, 'u3');
+  const realPrepare = fCtx.d1.prepare.bind(fCtx.d1);
+  let failFinal = true;
+  fCtx.d1.prepare = sql => {
+    if (failFinal && /SET status = 'id_ready'/.test(sql)) {
+      failFinal = false;
+      return { bind() { return { async run() { throw new Error('d1 test outage'); } }; } };
+    }
+    return realPrepare(sql);
+  };
+  const finFail = await fCtx.ps({ sid: SID(31), k: TOK(31), op: 'complete_id_card', extracted: { idNumber: 'B' }, pages: two });
+  fCtx.d1.prepare = realPrepare;
+  const leftFin = [...fCtx.bucket.objects.keys()].filter(k => k.startsWith(`phone-scan/${SID(31)}/`)).length;
+  const subFin = fCtx.meta(SID(31)).submitted;
+  const finRetry = await fCtx.ps({ sid: SID(31), k: TOK(31), op: 'complete_id_card', extracted: { idNumber: 'B' }, pages: one });
+  ok('15. Final D1 write failure: 503, the photos just written are deleted, link not consumed; the retry lands (200)',
+    finFail.status === 503 && leftFin === 0 && subFin === false && finRetry.status === 200,
+    { finFail: finFail.status, leftFin, subFin, finRetry: finRetry.status });
+
+  // 16. A submitted request holding no photo does not block a new request for the same person
+  phase(16);
+  await fCtx.ps({ sid: SID(32), k: TOK(32), op: 'init_id_renewal', company: 'WTC', staffId: 'stf-zz-32', docKind: 'id_card', lang: 'en' }, 'u3');
+  const m32 = fCtx.meta(SID(32));
+  m32.submitted = true;
+  fCtx.d1.db.prepare("UPDATE phone_scan_sessions SET meta_json = ?, pages_json = '[]' WHERE sid = ?").run(JSON.stringify(m32), SID(32));
+  const newer = await fCtx.ps({ sid: SID(33), k: TOK(33), op: 'init_id_renewal', company: 'WTC', staffId: 'stf-zz-32', docKind: 'id_card', lang: 'en' }, 'u3');
+  ok('16. A submitted request with no photo is replaced by a new request (200, old row gone)',
+    newer.status === 200 && !fCtx.meta(SID(32)), { newer: newer.json });
 } catch (err) {
   fail++;
   console.log('  FAIL  unexpected error', err && err.stack ? err.stack : err);
