@@ -4809,8 +4809,10 @@ td.td-has-sel-dot:not(.td-has-inline-act) > .void-btn.row-void-hover { inset-inl
 td.td-has-inline-act.td-has-sel-dot > .void-btn.row-void-hover { inset-inline-end: 4px; }
 #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .att-inline-badge) { padding-inline-end: 24px; }
 #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .att-inline-badge):has(> .void-btn.row-void-hover) { padding-inline-end: 48px; }
-#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):not(:has(> .void-btn.row-void-hover)) { padding-inline-end: 50px; }
-#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):has(> .void-btn.row-void-hover) { padding-inline-end: 74px; }
+#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):not(:has(> .staff-id-scan-inline-btn)):not(:has(> .void-btn.row-void-hover)) { padding-inline-end: 50px; }
+#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):not(:has(> .staff-id-scan-inline-btn)):has(> .void-btn.row-void-hover) { padding-inline-end: 74px; }
+#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-id-scan-inline-btn):not(:has(> .void-btn.row-void-hover)) { padding-inline-end: 74px; }
+#workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-id-scan-inline-btn):has(> .void-btn.row-void-hover) { padding-inline-end: 98px; }
 td.td-has-inline-act > .staff-hr-pack-inline-btn {
   position: static;
   top: auto;
@@ -4822,11 +4824,13 @@ td.td-has-inline-act > .staff-hr-pack-inline-btn {
 }
 @media (min-width: 861px) {
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .att-inline-badge):has(> .void-btn.row-void-hover.armed) { padding-inline-end: 128px; }
-  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):has(> .void-btn.row-void-hover.armed) { padding-inline-end: 150px; }
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-hr-pack-inline-btn):not(:has(> .staff-id-scan-inline-btn)):has(> .void-btn.row-void-hover.armed) { padding-inline-end: 150px; }
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .staff-id-scan-inline-btn):has(> .void-btn.row-void-hover.armed) { padding-inline-end: 174px; }
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .void-btn.row-void-hover.armed) > .staff-hr-pack-inline-btn { inset-inline-end: 124px; }
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:not(.td-has-inline-act):has(> .void-btn.row-void-hover.armed) > .staff-id-scan-inline-btn { inset-inline-end: 148px; }
 }
 @media (max-width: 860px) {
-  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .staff-hr-pack-inline-btn, > .att-inline-badge) {
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .fpnl-only-btn, > .staff-hr-pack-inline-btn, > .staff-id-scan-inline-btn, > .att-inline-badge) {
     white-space: normal;
   }
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot > .fpnl-only-btn,
@@ -4838,15 +4842,19 @@ td.td-has-inline-act > .staff-hr-pack-inline-btn {
   }
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-row-selected td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .fpnl-only-btn,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-row-selected td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-hr-pack-inline-btn,
+  #workspace table:is(.ledger-table, .data-table) tbody tr.is-row-selected td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-id-scan-inline-btn,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-row-selected td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .att-inline-badge,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-mob-peek-current td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .fpnl-only-btn,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-mob-peek-current td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-hr-pack-inline-btn,
+  #workspace table:is(.ledger-table, .data-table) tbody tr.is-mob-peek-current td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-id-scan-inline-btn,
   #workspace table:is(.ledger-table, .data-table) tbody tr.is-mob-peek-current td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .att-inline-badge,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover:focus-visible) > .fpnl-only-btn,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover:focus-visible) > .staff-hr-pack-inline-btn,
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover:focus-visible) > .staff-id-scan-inline-btn,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover:focus-visible) > .att-inline-badge,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover.armed) > .fpnl-only-btn,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover.armed) > .staff-hr-pack-inline-btn,
+  #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover.armed) > .staff-id-scan-inline-btn,
   #workspace table:is(.ledger-table, .data-table) tbody td.td-has-sel-dot:has(> .void-btn.row-void-hover.armed) > .att-inline-badge {
     visibility: hidden;
     opacity: 0;
@@ -46122,10 +46130,172 @@ td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-hr-pack-inline-btn {
     pointer-events: auto;
   }
 }
-.emp-hr-pack-btn svg,
-.staff-hr-pack-inline-btn svg {
+.staff-hr-pack-inline-btn svg,
+.staff-id-scan-inline-btn svg {
   width: 12px;
   height: 12px;
+}
+.staff-id-scan-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  inset-inline-end: 49px;
+  z-index: 2;
+  padding: 0;
+  width: 20px;
+  min-width: 20px;
+  height: 20px;
+  margin: 0;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--muted);
+  box-shadow: 0 0 0 2px var(--surface);
+  cursor: pointer;
+  transition: opacity 0.12s, background 0.12s, border-color 0.12s, color 0.12s;
+}
+td.td-has-sel-dot:has(> .void-btn.row-void-hover) > .staff-id-scan-inline-btn {
+  inset-inline-end: 73px;
+}
+td.td-has-inline-act > .staff-id-scan-inline-btn {
+  position: static;
+  top: auto;
+  transform: none;
+  inset-inline-end: auto;
+  margin-inline-start: 4px;
+  vertical-align: middle;
+  box-shadow: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .staff-id-scan-inline-btn {
+    opacity: 0;
+    pointer-events: none;
+  }
+  tr.rrow:hover .staff-id-scan-inline-btn,
+  tr.rrow:focus-within .staff-id-scan-inline-btn,
+  tr.rrow.is-row-selected .staff-id-scan-inline-btn,
+  tr.rrow.is-mob-peek-current .staff-id-scan-inline-btn,
+  .staff-id-scan-inline-btn:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+.staff-id-scan-inline-btn:hover,
+.staff-id-scan-inline-btn:focus-visible {
+  opacity: 1;
+  border-color: var(--brass);
+  background: var(--brass-tint);
+  color: #7A5219;
+  outline: none;
+}
+:root[data-theme="dark"] .staff-id-scan-inline-btn:hover,
+:root[data-theme="dark"] .staff-id-scan-inline-btn:focus-visible {
+  border-color: var(--brass);
+  background: rgba(217, 165, 74, 0.18);
+  color: #FDE68A;
+}
+
+/* Dedicated Staff IDs & Permits Vault (#reg_staff_ids) + Smart ID Scan Modal */
+.sidv-table-sub {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  font-weight: 500;
+}
+.sidv-files-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.sidv-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink);
+  cursor: pointer;
+}
+.sidv-file-chip:hover {
+  border-color: var(--brass);
+  background: var(--brass-tint);
+}
+.sidv-ar-notice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--brass) 45%, transparent);
+  background: color-mix(in srgb, var(--brass) 11%, transparent);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+  margin-bottom: 12px;
+}
+.sidv-modal-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) 1fr;
+  gap: 14px;
+  align-items: start;
+}
+.sidv-preview-box {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  padding: 10px;
+}
+.sidv-preview-imgs {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+.sidv-preview-imgs img {
+  width: 100%;
+  max-height: 170px;
+  object-fit: contain;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.sidv-dropzone {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface-2);
+  margin-bottom: 12px;
+}
+.sidv-queue-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.sidv-cand-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+@media (max-width: 760px) {
+  .sidv-modal-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .emp-hr-pack-btn:hover,
 .staff-hr-pack-inline-btn:hover,

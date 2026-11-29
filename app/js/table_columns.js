@@ -556,7 +556,7 @@
         if (start === firstVisCol) firstVisTd = cell;
       }
       if (firstVisCol > 0 && col0Td && firstVisTd && col0Td !== firstVisTd) {
-        col0Td.querySelectorAll('.badge-app, .att-inline-badge, button.void-btn, .staff-hr-pack-inline-btn').forEach(el => {
+        col0Td.querySelectorAll('.badge-app, .att-inline-badge, button.void-btn, .staff-hr-pack-inline-btn, .staff-id-scan-inline-btn').forEach(el => {
           el.setAttribute('data-from-col0', '1');
           firstVisTd.appendChild(el);
         });

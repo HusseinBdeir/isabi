@@ -1012,8 +1012,9 @@
     });
   }
 
-  async function extractImageTextOcr(dataUrl, updateStatus) {
+  async function extractImageTextOcr(dataUrl, updateStatus, opts = {}) {
     if (!dataUrl) return '';
+    const ocrLang = String((opts && opts.ocrLang) || 'eng').trim() || 'eng';
     try {
       const canvas = await buildPreprocessedOcrCanvas(dataUrl);
       if (typeof window.TextDetector === 'function') {
@@ -1028,7 +1029,9 @@
               return ((a.boundingBox && a.boundingBox.left) || 0) - ((b.boundingBox && b.boundingBox.left) || 0);
             });
             const joined = blocks.map(b => String(b.rawValue || '').trim()).filter(Boolean).join('\n');
-            if (joined.length >= 12) return joined;
+            const needAra = ocrLang.includes('ara');
+            const hasEnough = joined.length >= 12 && (!needAra || /[\u0600-\u06FF]/.test(joined));
+            if (hasEnough) return joined;
           }
         } catch (_) {}
       }
@@ -1041,7 +1044,7 @@
       ]);
       if (Tesseract && typeof Tesseract.recognize === 'function') {
         const res = await Promise.race([
-          Tesseract.recognize(canvas, 'eng', {}),
+          Tesseract.recognize(canvas, ocrLang, {}),
           new Promise((_, rej) => setTimeout(() => rej(new Error('OCR recognition timeout')), 14000))
         ]);
         return String((res && res.data && res.data.text) || '').trim();
@@ -1050,7 +1053,7 @@
     return '';
   }
 
-  async function rasterizeScannedPdfPage1(arrayBuf, updateStatus) {
+  async function rasterizeScannedPdfPage1(arrayBuf, updateStatus, opts = {}) {
     if (isHeadlessEnv() && !window.__MFG_ALLOW_REMOTE_OCR) return '';
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return '';
     try {
@@ -1071,13 +1074,13 @@
       canvas.height = Math.round(vp.height);
       const ctx = canvas.getContext('2d');
       await page.render({ canvasContext: ctx, viewport: vp }).promise;
-      return await extractImageTextOcr(canvas.toDataURL('image/png'), updateStatus);
+      return await extractImageTextOcr(canvas.toDataURL('image/png'), updateStatus, opts);
     } catch (_) {
       return '';
     }
   }
 
-  async function extractAnyDocumentText(fileOrBlob, attObj, updateStatus) {
+  async function extractAnyDocumentText(fileOrBlob, attObj, updateStatus, opts = {}) {
     const fileName = String((fileOrBlob && fileOrBlob.name) || (attObj && attObj.file_name) || 'document').trim();
     const mime = String((fileOrBlob && fileOrBlob.type) || (attObj && attObj.mime_type) || '').toLowerCase();
     const dataUrl = String((attObj && attObj.data_url) || '');
@@ -1137,7 +1140,7 @@
       if (updateStatus) updateStatus('Extracting text & tables from PDF...');
       const pdfTxt = await extractPdfTextClient(arrayBuf);
       if (pdfTxt && pdfTxt.replace(/\s+/g, '').length >= 20) return pdfTxt;
-      const ocrPdfTxt = await rasterizeScannedPdfPage1(arrayBuf, updateStatus);
+      const ocrPdfTxt = await rasterizeScannedPdfPage1(arrayBuf, updateStatus, opts);
       if (ocrPdfTxt) return ocrPdfTxt;
       return pdfTxt || '';
     }
@@ -1151,7 +1154,7 @@
     let ocrTxt = '';
     if (imgSrc) {
       try {
-        ocrTxt = await extractImageTextOcr(imgSrc, updateStatus);
+        ocrTxt = await extractImageTextOcr(imgSrc, updateStatus, opts);
       } finally {
         if (!dataUrl && imgSrc.startsWith('blob:')) {
           try { URL.revokeObjectURL(imgSrc); } catch (_) {}
@@ -7538,22 +7541,70 @@
     return { latin: tit, ar: transliterateLatinNameToArabic(tit) };
   }
 
+  const _MONTH_BOUND_L = '(?:^|[\\s,./\\-–—:()0-9])';
+  const _MONTH_BOUND_R = '(?=$|[\\s,./\\-–—:()0-9])';
+  const _mkMonthRx = pat => new RegExp(`${_MONTH_BOUND_L}(?:${pat})${_MONTH_BOUND_R}`, 'i');
+  const AR_MONTH_WORDS = [
+    [_mkMonthRx('كانون\\s*(?:الثاني|ثاني)|يناير|janvier|january|jan'), 1],
+    [_mkMonthRx('شباط|فبراير|f[ée]vrier|february|feb'), 2],
+    [_mkMonthRx('آذار|اذار|مارس|mars|march|mar'), 3],
+    [_mkMonthRx('نيسان|أبريل|ابريل|avril|april|apr'), 4],
+    [_mkMonthRx('أيار|ايار|مايو|mai|may'), 5],
+    [_mkMonthRx('حزيران|يونيو|juin|june|jun'), 6],
+    [_mkMonthRx('تموز|يوليو|juillet|july|jul'), 7],
+    [_mkMonthRx('آب|اب|أغسطس|اغسطس|ao[ûu]t|august|aug'), 8],
+    [_mkMonthRx('أيلول|ايلول|سبتمبر|septembre|september|sep|sept'), 9],
+    [_mkMonthRx('تشرين\\s*(?:الأول|الاول|أول|اول)|أكتوبر|اكتوبر|octobre|october|oct'), 10],
+    [_mkMonthRx('تشرين\\s*(?:الثاني|ثاني)|نوفمبر|novembre|november|nov'), 11],
+    [_mkMonthRx('كانون\\s*(?:الأول|الاول|أول|اول)|ديسمبر|d[ée]cembre|december|dec'), 12]
+  ];
+
+  function canonicalizeMaritalStatus(raw) {
+    const s = cleanArabicRaw(String(raw || '')).toLowerCase();
+    if (!s) return '';
+    if (/(عازب|أعزب|اعزب|عزباء|single|c[ée]libataire)/i.test(s)) return 'Single';
+    if (/(متأهل|متاهل|متزوج|متأهلة|متزوجة|married|mari[ée]e?)/i.test(s)) return 'Married';
+    if (/(مطلق|مطلقة|divorced|divorc[ée]e?)/i.test(s)) return 'Divorced';
+    if (/(أرمل|ارمل|أرملة|ارملة|widowed|veuf|veuve)/i.test(s)) return 'Widowed';
+    return String(raw || '').trim().slice(0, 48);
+  }
+
+  function isStrictCalendarDob(y, mo, d) {
+    if (y < 1930 || y > new Date().getFullYear() || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+    const chk = new Date(Date.UTC(y, mo - 1, d));
+    return chk.getUTCFullYear() === y && chk.getUTCMonth() === mo - 1 && chk.getUTCDate() === d;
+  }
+
   function normalizeIdentityDate(raw) {
     const s = normalizeDigits(String(raw || '')).trim();
     if (!s) return { dob: '', birthYear: '' };
     const isoM = s.match(/\b((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
     if (isoM) {
       const y = Number(isoM[1]), mo = Number(isoM[2]), d = Number(isoM[3]);
-      if (y >= 1930 && y <= new Date().getFullYear() && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      if (isStrictCalendarDob(y, mo, d)) {
         return { dob: `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`, birthYear: String(y) };
       }
+      if (y >= 1930 && y <= new Date().getFullYear()) return { dob: '', birthYear: '' };
     }
     const dmyM = s.match(/\b(\d{1,2})[-/.](\d{1,2})[-/.]((?:19|20)\d{2})\b/);
     if (dmyM) {
       let d = Number(dmyM[1]), mo = Number(dmyM[2]), y = Number(dmyM[3]);
       if (mo > 12 && d <= 12) { const tmp = d; d = mo; mo = tmp; }
-      if (y >= 1930 && y <= new Date().getFullYear() && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      if (isStrictCalendarDob(y, mo, d)) {
         return { dob: `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`, birthYear: String(y) };
+      }
+      if (y >= 1930 && y <= new Date().getFullYear()) return { dob: '', birthYear: '' };
+    }
+    for (const [mRx, moNum] of AR_MONTH_WORDS) {
+      if (mRx.test(s)) {
+        const yrHit = s.match(/\b((?:19|20)\d{2})\b/);
+        const dayHit = s.match(/\b([0-3]?\d)\b/);
+        if (yrHit && dayHit) {
+          const y = Number(yrHit[1]), d = Number(dayHit[1]);
+          if (String(d) !== String(y) && isStrictCalendarDob(y, moNum, d)) {
+            return { dob: `${y}-${String(moNum).padStart(2, '0')}-${String(d).padStart(2, '0')}`, birthYear: String(y) };
+          }
+        }
       }
     }
     const yrM = s.match(/\b((?:19|20)\d{2})\b/);
@@ -7625,7 +7676,22 @@
           cutIdx = sm.index;
         }
       }
-      const valOut = rest.slice(0, cutIdx).replace(/^[\s:|\-/]+|[\s:|\-/]+$/g, '').trim();
+      let valOut = rest.slice(0, cutIdx).replace(/^[\s:|\-/]+|[\s:|\-/]+$/g, '').trim();
+      if (!valOut && nlIdx >= 0) {
+        const afterNl = rest.slice(nlIdx).replace(/^[\r\n]+/, '');
+        const lines = afterNl.split(/\r?\n/);
+        const nextLine = String(lines[0] || '').trim();
+        if (nextLine && !stopPatterns.some(sRx => sRx.test(' ' + nextLine))) {
+          let nextCut = nextLine.length;
+          for (const sRx of stopPatterns) {
+            const sm2 = nextLine.match(sRx);
+            if (sm2 && sm2.index != null && sm2.index > 0 && sm2.index < nextCut) {
+              nextCut = sm2.index;
+            }
+          }
+          valOut = nextLine.slice(0, nextCut).replace(/^[\s:|\-/]+|[\s:|\-/]+$/g, '').trim();
+        }
+      }
       if (valOut) return valOut;
     }
     return '';
@@ -7644,6 +7710,8 @@
       docKind = 'work_permit';
     } else if (/(بطاقة\s*إقامة|بطاقة\s*اقامة|اقامة|إقامة|الأمن\s*العام|general\s*security|s[ûu]ret[ée]\s*g[ée]n[ée]rale|residen(?:cy|ce)[\s_-]*(?:permit|card))/i.test(combined)) {
       docKind = 'residency_permit';
+    } else if (/(الجمهورية\s*العربية\s*السورية|البطاقة\s*الشخصية|syrian[\s_-]*(?:id|card))/i.test(combined)) {
+      docKind = 'syrian_id';
     } else if (/(بطاقة\s*هوية|الجمهورية\s*اللبنانية|lebanese\s*id|\bidentity\s*card\b)/i.test(combined)) {
       docKind = 'lebanese_id';
     } else if (/(passport|جواز\s*سفر)/i.test(combined)) {
@@ -7651,28 +7719,31 @@
     }
 
     const AR_STOPS = [
-      /[ \t]+(?:الاسم|الإسم|الشهرة|اسم\s*الأب|إسم\s*الأب|اسم\s*الاب|الأب|اسم\s*الأم|الأم|تاريخ\s*الولادة|تاريخ\s*الميلاد|تاريخ\s*الإصدار|تاريخ\s*الاصدار|تاريخ\s*الانتهاء|صلاحية|صالحة\s*لغاية|تمديد|تجديد|محل\s*الولادة|محل\s*القيد|الوضع\s*العائلي|الجنس|الجنسية|رقم\s*الهوية|رقم\s*السجل|رقم\s*التسجيل|رقم\s*المضمون|رقم\s*الضمان|رقم\s*(?:إجازة|اجازة)\s*العمل|رقم\s*(?:الإقامة|الاقامة)|الرقم)\s*[:=\-\u2013\u2014]?/,
+      /[ \t]+(?:الاسم|الإسم|الشهرة|الكنية|النسبة|اسم\s*الأب|إسم\s*الأب|اسم\s*الاب|الأب|الاب|اسم\s*الأم|الأم|الام|تاريخ\s*ومحل\s*الولادة|محل\s*وتاريخ\s*الولادة|تاريخ\s*الولادة|تاريخ\s*الميلاد|مواليد|تولد|تاريخ\s*الإصدار|تاريخ\s*الاصدار|تاريخ\s*الانتهاء|صلاحية|صالحة\s*لغاية|تمديد|تجديد|محل\s*الولادة|محل\s*القيد|الوضع\s*العائلي|الحالة\s*الاجتماعية|الجنس|الجنسية|رقم\s*الهوية|الرقم\s*الوطني|رقم\s*السجل|رقم\s*التسجيل|رقم\s*المضمون|رقم\s*الضمان|رقم\s*(?:إجازة|اجازة)\s*العمل|رقم\s*(?:الإقامة|الاقامة)|الرقم|الأمانة)\s*[:=\-\u2013\u2014]?/,
       /[ \t]+(?:Full\s*Name|First\s*Name|Last\s*Name|Surname|Father(?:'s)?\s*Name|Mother(?:'s)?\s*Name|Date\s*of\s*Birth|Birth\s*Date|Date\s*de\s*naissance|Issue\s*Date|Issued|Expiry\s*Date|Expires|Valid\s*(?:Until|Thru)|Renewed\s*(?:Until|Thru|To)|Extension|Date\s*d['’][ée]mission|Date\s*d['’]expiration|DOB|Nationality|Civil\s*Registry(?:\s*(?:No|Number|#))?|Register\s*(?:No|Number|#)|Place\s*of\s*Reg(?:istration)?|Marital\s*Status|ID\s*(?:No|Number|#)|NSSF\s*(?:No|Number|#)|CNSS\s*(?:No|Number|#)|Work\s*Permit\s*(?:No|Number|#|Expiry)|Residen(?:cy|ce)\s*(?:Permit\s*)?(?:No|Number|#|Expiry))\s*[:=\-\u2013\u2014]?/i
     ];
 
     const firstArRaw = extractIdSegmentAfter(normTxt, [
-      /(?:^|[\n\r|])[ \t]*(?:الاسم|الإسم)[ \t]*[:=\-\u2013\u2014][ \t]*/m,
-      /(?:^|[ \t])(?:الاسم|الإسم)(?![ \t]*(?:الأب|الاب|الأم|الشهرة|والشهرة|الكامل|المضمون))[ \t]*[:=\-\u2013\u2014]?[ \t]+(?=[\u0600-\u06FF])/
+      /(?:^|[\n\r|])[ \t]*(?:الاسم|الإسم)(?![ \t]*(?:الأب|الاب|الأم|الام|الشهرة|والشهرة|الكامل|المضمون))[ \t]*[:=\-\u2013\u2014]?[ \t]*/m,
+      /(?:^|[ \t])(?:الاسم|الإسم)(?![ \t]*(?:الأب|الاب|الأم|الام|الشهرة|والشهرة|الكامل|المضمون))[ \t]*[:=\-\u2013\u2014]?[ \t]+(?=[\u0600-\u06FF])/
     ], AR_STOPS);
     const lastArRaw = extractIdSegmentAfter(normTxt, [
-      /(?:^|[\n\r|]|[ \t])الشهرة[ \t]*[:=\-\u2013\u2014]?[ \t]*/m
+      /(?:^|[\n\r|]|[ \t])(?:الشهرة|الكنية|النسبة)[ \t]*[:=\-\u2013\u2014]?[ \t]*/m
     ], AR_STOPS);
     const fullArLabeled = extractIdSegmentAfter(normTxt, [
       /(?:اسم\s*المضمون\s*وشهرته|اسم\s*المضمون|الاسم\s*وشهرته|الاسم\s*والشهرة|الاسم\s*الكامل)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
     ], AR_STOPS);
     const fatherArRaw = extractIdSegmentAfter(normTxt, [
-      /(?:اسم\s*الأب|إسم\s*الأب|اسم\s*الاب|إسم\s*الاب)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
+      /(?:اسم\s*الأب|إسم\s*الأب|اسم\s*الاب|إسم\s*الاب)[ \t]*[:=\-\u2013\u2014]?[ \t]*/,
+      /(?:^|[\n\r|]|[ \t])(?:الأب|الاب)[ \t]*[:=\-\u2013\u2014][ \t]*/m,
+      /(?:^|[\n\r|])[ \t]*(?:الأب|الاب)[ \t]+(?=[\u0600-\u06FF])/m
     ], AR_STOPS);
     const motherArRaw = extractIdSegmentAfter(normTxt, [
-      /(?:اسم\s*الأم\s*وشهرتها|اسم\s*الأم|إسم\s*الأم)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
+      /(?:اسم\s*الأم\s*وشهرتها|اسم\s*الأم|إسم\s*الأم|الأم\s*وشهرتها)[ \t]*[:=\-\u2013\u2014]?[ \t]*/,
+      /(?:^|[\n\r|]|[ \t])(?:الأم|الام)[ \t]*[:=\-\u2013\u2014][ \t]*/m
     ], AR_STOPS);
     const dobArRaw = extractIdSegmentAfter(normTxt, [
-      /(?:تاريخ\s*الولادة|تاريخ\s*الميلاد|مواليد)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
+      /(?:تاريخ\s*ومحل\s*الولادة|محل\s*وتاريخ\s*الولادة|تاريخ\s*الولادة|تاريخ\s*الميلاد|مواليد|تولد)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
     ], AR_STOPS);
     const natArRaw = extractIdSegmentAfter(normTxt, [
       /(?:الجنسية)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
@@ -7684,7 +7755,7 @@
       /(?:رقم\s*السجل|السجل)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
     ], AR_STOPS);
     const civilRegPlaceArRaw = extractIdSegmentAfter(normTxt, [
-      /(?:محل\s*القيد|القيد)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
+      /(?:محل\s*القيد|القيد|الأمانة)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
     ], AR_STOPS);
     const maritalArRaw = extractIdSegmentAfter(normTxt, [
       /(?:الوضع\s*العائلي|الحالة\s*الاجتماعية)[ \t]*[:=\-\u2013\u2014]?[ \t]*/
@@ -7817,7 +7888,9 @@
     const dobCandidate = dobArRaw || dobLatRaw || '';
     const dateInfo = dobCandidate ? normalizeIdentityDate(dobCandidate) : { dob: '', birthYear: '' };
     let natInfo = canonicalizeNationality(natArRaw || natLatRaw);
-    if (!natInfo.latin && (docKind === 'lebanese_id' || docKind === 'civil_extract' || /(الجمهورية\s*اللبنانية|r[ée]publique\s*libanaise)/i.test(normTxt))) {
+    if (!natInfo.latin && (docKind === 'syrian_id' || /(الجمهورية\s*العربية\s*السورية|البطاقة\s*الشخصية)/i.test(normTxt))) {
+      natInfo = { latin: 'Syrian', ar: 'سوري' };
+    } else if (!natInfo.latin && (docKind === 'lebanese_id' || docKind === 'civil_extract' || /(الجمهورية\s*اللبنانية|r[ée]publique\s*libanaise)/i.test(normTxt))) {
       natInfo = { latin: 'Lebanese', ar: 'لبناني' };
     } else if (!natInfo.latin) {
       const catHit = NATIONALITY_CATALOG.find(entry => entry.rx.test(normTxt));
@@ -7825,11 +7898,15 @@
     }
 
     const idCand = idArRaw || idLatRaw || '';
-    const idDigits = (idCand.match(/[A-Z0-9-]{4,24}/i) || [])[0] || '';
+    let idDigits = (idCand.match(/[A-Z0-9-]{4,24}/i) || [])[0] || '';
+    if (!idDigits && (docKind === 'lebanese_id' || docKind === 'syrian_id')) {
+      const standMatch = normTxt.match(/\b(0{1,4}\d{6,10}|\d{9,12})\b/);
+      if (standMatch && standMatch[1]) idDigits = standMatch[1];
+    }
     const civilRegCand = civilRegNoLatRaw || civilRegNoArRaw || '';
     const civilRegNo = (civilRegCand.match(/[A-Z0-9/\-]{1,28}/i) || [])[0] || '';
     const civilRegistryPlace = String(civilRegPlaceLatRaw || civilRegPlaceArRaw || '').trim().slice(0, 80);
-    const maritalStatus = String(maritalLatRaw || maritalArRaw || '').trim().slice(0, 48);
+    const maritalStatus = canonicalizeMaritalStatus(maritalLatRaw || maritalArRaw || '');
     const nssfCand = nssfArRaw || nssfLatRaw || '';
     const nssfDigits = (nssfCand.match(/[A-Z0-9/-]{4,28}/i) || [])[0] || '';
     const wpCand = wpNoArRaw || wpNoLatRaw || '';
@@ -7855,6 +7932,26 @@
     const idExpiryDate = (docKind !== 'work_permit' && docKind !== 'residency_permit') ? genExpNorm : '';
     const nssfNumber = nssfDigits || (docKind === 'nssf_card' ? idDigits : '');
 
+    const isArabicOnlySource = Boolean(
+      hasArabicScript(normTxt)
+      && !fullLatLabeled
+      && !firstLatRaw
+      && !lastLatRaw
+      && !fatherLatRaw
+    );
+    if (!fullNameArabic && isArabicOnlySource) {
+      const arLines = normTxt.split(/\r?\n/).map(l => cleanArabicRaw(l)).filter(Boolean);
+      const headerRe = /(الجمهورية|بطاقة|الضمان|الأمن|وزارة|المديرية|الشخصية|هوية|رقم|تاريخ|محل|الجنسية|الوضع)/;
+      for (const ln of arLines) {
+        if (hasLatinScript(ln) || /\d/.test(ln) || headerRe.test(ln)) continue;
+        const wds = ln.split(/\s+/).filter(w => /^[\u0600-\u06FF]+$/.test(w));
+        if (wds.length >= 2 && wds.length <= 4) {
+          fullNameArabic = wds.join(' ');
+          break;
+        }
+      }
+    }
+
     if (!fullNameLatin && fullNameArabic) fullNameLatin = transliterateArabicNameToLatin(fullNameArabic);
     if (!fullNameArabic && fullNameLatin) fullNameArabic = transliterateLatinNameToArabic(fullNameLatin);
     if (!fatherNameLatin && fatherNameArabic) fatherNameLatin = transliterateArabicNameToLatin(fatherNameArabic);
@@ -7862,6 +7959,7 @@
 
     return normalizeIdentityScanResult({
       docKind,
+      isArabicOnlySource,
       fullNameLatin,
       fullNameArabic,
       firstNameLatin,
@@ -7923,16 +8021,24 @@
     fullLat = fullLat ? titleCaseLatin(fullLat) : '';
     fatherLat = fatherLat ? titleCaseLatin(fatherLat) : '';
 
-    const dateNorm = normalizeIdentityDate(r.dob || r.dateOfBirth || r.birthDate || r.birthYear || '');
+    const rawDobInput = String(r.dob || r.dateOfBirth || r.birthDate || '').trim();
+    const dateNorm = rawDobInput
+      ? normalizeIdentityDate(rawDobInput)
+      : { dob: '', birthYear: normalizeIdentityDate(r.birthYear || '').birthYear };
+    if (!dateNorm.birthYear && r.birthYear) {
+      const yOnly = normalizeIdentityDate(r.birthYear);
+      if (yOnly.birthYear) dateNorm.birthYear = yOnly.birthYear;
+    }
     const natNorm = canonicalizeNationality(r.nationalityLatin || r.nationality || r.nationalityArabic || '');
     const docKind = String(r.docKind || 'id_card').trim().toLowerCase();
+    const isArabicOnlySource = Boolean(r.isArabicOnlySource || r.isArabicOnlyCard || (!r.fullNameLatin && !r.firstNameLatin && !r.lastNameLatin && fullAr));
     const wpNo = normalizeDigits(String(r.workPermitNumber || r.work_permit_no || '').trim()).slice(0, 48);
     const resNo = normalizeDigits(String(r.residencyNumber || r.residency_no || '').trim()).slice(0, 48);
     const nssfRaw = normalizeDigits(String(r.nssfNumber || r.nssf_no || '').trim()).slice(0, 48);
     const rawIdNo = normalizeDigits(String(r.idNumber || '').trim()).slice(0, 48);
     const civilRegistryNumber = normalizeDigits(String(r.civilRegistryNumber || r.civil_registry_no || '').trim()).slice(0, 48);
     const civilRegistryPlace = String(r.civilRegistryPlace || r.civil_registry_place || '').trim().slice(0, 80);
-    const maritalStatus = String(r.maritalStatus || r.marital_status || '').trim().slice(0, 48);
+    const maritalStatus = canonicalizeMaritalStatus(r.maritalStatus || r.marital_status || '');
     const idNumber = rawIdNo || wpNo || resNo || nssfRaw || normalizeDigits(String(r.reference || '').trim()).slice(0, 48);
     const nssfNumber = nssfRaw || (docKind === 'nssf_card' ? idNumber : '');
     const issueDate = normalizeIdentityExpiryDate(r.issueDate || r.issue_date || '');
@@ -7943,6 +8049,7 @@
 
     return {
       docKind,
+      isArabicOnlySource,
       fullNameLatin: fullLat,
       fullNameArabic: fullAr,
       fatherNameLatin: fatherLat,
@@ -7993,13 +8100,14 @@
     const foldBackGenericExpToRes = mergedDocKind === 'residency_permit' && b.idExpiryDate && !b.residencyExpiryDate && (!b.docKind || b.docKind === 'id_card' || b.docKind === 'residency_permit');
     const normRes = normalizeIdentityScanResult({
       docKind: mergedDocKind,
+      isArabicOnlySource: Boolean(f.isArabicOnlySource || b.isArabicOnlySource),
       fullNameLatin: prefFront('fullNameLatin'),
       fullNameArabic: prefFront('fullNameArabic'),
       fatherNameLatin: prefFront('fatherNameLatin'),
       fatherNameArabic: prefFront('fatherNameArabic'),
       motherNameLatin: prefFront('motherNameLatin'),
       motherNameArabic: prefFront('motherNameArabic'),
-      dob: f.dob || b.dob || f.birthYear || b.birthYear || '',
+      dob: f.dob || b.dob || '',
       birthYear: f.birthYear || b.birthYear || '',
       nationalityLatin: prefFront('nationalityLatin'),
       nationalityArabic: prefFront('nationalityArabic'),
@@ -8027,13 +8135,30 @@
 
   function buildSampleIdentityCardFile(kind = 'lebanese_id') {
     const kNorm = String(kind || 'lebanese_id').trim().toLowerCase();
+    const isArOnly = kNorm === 'lebanese_id_ar_only' || kNorm === 'arabic_only';
     const isBack = kNorm === 'lebanese_id_back' || kNorm === 'id_back';
     const isNssf = kNorm === 'nssf_card' || kNorm === 'nssf';
     const isWorkPermit = kNorm === 'work_permit' || kNorm === 'permit';
     const isResidency = kNorm === 'residency_permit' || kNorm === 'residency';
     let svgStr = '';
     let fname = 'Sample_Lebanese_ID_Card.svg';
-    if (isBack) {
+    if (isArOnly) {
+      fname = 'Sample_Arabic_Only_ID.svg';
+      svgStr = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400" viewBox="0 0 640 400">
+          <rect width="100%" height="100%" rx="16" fill="#FBF9F4" stroke="#8C5E14" stroke-width="2.5"/>
+          <rect x="0" y="0" width="640" height="58" rx="14" fill="#8C5E14"/>
+          <text x="320" y="36" text-anchor="middle" font-family="sans-serif" font-size="18" font-weight="700" fill="#FFFFFF">الجمهورية اللبنانية - بطاقة هوية</text>
+          <text x="606" y="102" text-anchor="end" font-family="sans-serif" font-size="16" font-weight="700" fill="#1F1914">الاسم: رامي</text>
+          <text x="606" y="134" text-anchor="end" font-family="sans-serif" font-size="16" font-weight="700" fill="#1F1914">الشهرة: قسيس</text>
+          <text x="606" y="166" text-anchor="end" font-family="sans-serif" font-size="15" fill="#3B3128">اسم الأب: نبيل</text>
+          <text x="606" y="198" text-anchor="end" font-family="sans-serif" font-size="15" fill="#3B3128">اسم الأم وشهرتها: مريم منصور</text>
+          <text x="606" y="230" text-anchor="end" font-family="sans-serif" font-size="15" fill="#3B3128">تاريخ الولادة: ١٩٩٢</text>
+          <text x="606" y="262" text-anchor="end" font-family="sans-serif" font-size="15" fill="#3B3128">محل القيد: بيروت</text>
+          <text x="606" y="294" text-anchor="end" font-family="sans-serif" font-size="15" fill="#3B3128">رقم السجل: ١١٤</text>
+          <text x="606" y="326" text-anchor="end" font-family="sans-serif" font-size="15" fill="#3B3128">الوضع العائلي: متأهل</text>
+          <text x="606" y="362" text-anchor="end" font-family="monospace" font-size="14" font-weight="700" fill="#8C5E14">رقم الهوية: ٠٠٠٤٩١٨٢٧٥</text>
+        </svg>`;
+    } else if (isBack) {
       fname = 'Sample_Lebanese_ID_Back.svg';
       svgStr = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400" viewBox="0 0 640 400">
           <rect width="100%" height="100%" rx="16" fill="#FBF9F4" stroke="#8C5E14" stroke-width="2.5"/>
@@ -8159,7 +8284,7 @@
       const isTextBearing = /\.(svg|pdf|txt|csv|tsv|json|xml|docx|xlsx)$/i.test(fileName) || /svg|pdf|text|json|xml/i.test(rawMime);
       if (!extractedText && (!isHeadlessEnv() || isTextBearing || window.__MFG_TEST_LIVE_AI)) {
         try {
-          extractedText = await extractAnyDocumentText(fileItem, attObj, () => {});
+          extractedText = await extractAnyDocumentText(fileItem, attObj, () => {}, { ocrLang: (opts && opts.ocrLang) || 'ara+eng' });
         } catch (_) {
           extractedText = '';
         }
@@ -8231,6 +8356,7 @@
     const pickVal = (a, b) => (a && String(a).trim()) ? String(a).trim() : (b && String(b).trim() ? String(b).trim() : '');
     const merged = normalizeIdentityScanResult({
       docKind: pickVal(aiParsed && aiParsed.docKind !== 'id_card' ? aiParsed.docKind : '', detParsed.docKind),
+      isArabicOnlySource: Boolean((aiParsed && aiParsed.isArabicOnlySource) || detParsed.isArabicOnlySource),
       fullNameLatin: pickVal(aiParsed && aiParsed.fullNameLatin, detParsed.fullNameLatin),
       fullNameArabic: pickVal(aiParsed && aiParsed.fullNameArabic, detParsed.fullNameArabic),
       fatherNameLatin: pickVal(aiParsed && aiParsed.fatherNameLatin, detParsed.fatherNameLatin),
@@ -8265,6 +8391,221 @@
       attObjs: attObj ? [attObj] : [],
       previewDataUrl: (attObj && attObj.data_url) || rawDataUrl || ''
     });
+  }
+
+  function _foldPhoneticLatinToken(tok) {
+    let s = String(tok || '').toLowerCase().replace(/[^a-z]/g, '');
+    if (!s) return '';
+    s = s
+      .replace(/^(?:el|al)(?=[a-z]{3,})/, '')
+      .replace(/ph/g, 'f')
+      .replace(/ch|sh/g, 'S')
+      .replace(/kh/g, 'K')
+      .replace(/gh/g, 'G')
+      .replace(/th|dh/g, 'z')
+      .replace(/ou|oo|uu|ow/g, 'u')
+      .replace(/ee|ei|ey|ai|ay|ie/g, 'i')
+      .replace(/aa/g, 'a')
+      .replace(/[qc]/g, 'k')
+      .replace(/[vp]/g, 'b')
+      .replace(/([a-zSKG])\1+/g, '$1');
+    if (s.length > 2) {
+      s = s.charAt(0) + s.slice(1).replace(/[aeio]/g, '');
+      s = s.replace(/h$/i, '');
+    }
+    return s.toLowerCase();
+  }
+
+  function buildArabicPhoneticSkeleton(rawStr) {
+    const str = cleanArabicRaw(String(rawStr || ''));
+    if (!str) return '';
+    const tokens = str.split(/[\s-]+/).filter(Boolean);
+    const outTokens = [];
+    for (const rawTok of tokens) {
+      let latTok = rawTok;
+      if (hasArabicScript(rawTok)) {
+        const cleanAr = rawTok.replace(/[^\u0600-\u06FF]/g, '');
+        if (!cleanAr) continue;
+        // Direct dictionary map first, then pure Arabic consonant skeleton
+        const dictHit = getArToLatinWords()[cleanAr];
+        if (dictHit) {
+          latTok = dictHit;
+        } else {
+          let buf = '';
+          const arNoAl = cleanAr.startsWith('ال') && cleanAr.length > 3 ? cleanAr.slice(2) : cleanAr;
+          for (let i = 0; i < arNoAl.length; i++) {
+            const c = arNoAl[i];
+            if (c === 'ا' || c === 'أ' || c === 'إ' || c === 'آ' || c === 'ع' || c === 'ء' || c === 'ى') {
+              if (i === 0) buf += 'a';
+            } else if (c === 'ة' || c === 'ه') {
+              if (i < arNoAl.length - 1) buf += 'h';
+            } else if (c === 'ب') buf += 'b';
+            else if (c === 'ت' || c === 'ط') buf += 't';
+            else if (c === 'ث' || c === 'ذ' || c === 'ظ' || c === 'ز') buf += 'z';
+            else if (c === 'ج') buf += 'j';
+            else if (c === 'ح') buf += 'h';
+            else if (c === 'خ') buf += 'kh';
+            else if (c === 'د' || c === 'ض') buf += 'd';
+            else if (c === 'ر') buf += 'r';
+            else if (c === 'س' || c === 'ص') buf += 's';
+            else if (c === 'ش') buf += 'sh';
+            else if (c === 'غ') buf += 'gh';
+            else if (c === 'ف') buf += 'f';
+            else if (c === 'ق' || c === 'ك') buf += 'k';
+            else if (c === 'ل') buf += 'l';
+            else if (c === 'م') buf += 'm';
+            else if (c === 'ن') buf += 'n';
+            else if (c === 'و' || c === 'ؤ') buf += 'u';
+            else if (c === 'ي' || c === 'ئ') buf += 'i';
+          }
+          latTok = buf;
+        }
+      }
+      const folded = _foldPhoneticLatinToken(latTok);
+      if (folded) outTokens.push(folded);
+    }
+    return outTokens.join(' ').trim();
+  }
+
+  function _cleanIdDocNum(v) {
+    return normalizeDigits(String(v || '')).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+
+  function _skeletonTokensSimilarity(skA, skB) {
+    if (!skA || !skB) return 0;
+    if (skA === skB) return 1.0;
+    const tokA = skA.split(/\s+/).filter(Boolean);
+    const tokB = skB.split(/\s+/).filter(Boolean);
+    if (!tokA.length || !tokB.length) return 0;
+    const firstMatch = tokA[0] === tokB[0];
+    const lastA = tokA[tokA.length - 1];
+    const lastB = tokB[tokB.length - 1];
+    const lastMatch = lastA === lastB && tokA.length >= 2 && tokB.length >= 2;
+    if (firstMatch && lastMatch) return 0.94;
+    // Compare token bags
+    const setB = new Set(tokB);
+    let overlap = 0;
+    tokA.forEach(t => { if (setB.has(t)) overlap++; });
+    const denom = Math.max(tokA.length, tokB.length);
+    if (denom >= 2 && overlap >= 2) return 0.85 * (overlap / denom);
+    if (tokA.length === 1 && tokB.length === 1 && (tokA[0] === tokB[0])) return 0.90;
+    return 0;
+  }
+
+  function matchIdentityScanToStaff(scanObj, staffRows, opts = {}) {
+    const scan = normalizeIdentityScanResult(scanObj || {});
+    const rows = Array.isArray(staffRows) ? staffRows.filter(r => r && !r.voided && !r.archived) : [];
+    const activeCo = String((opts && opts.activeCompany) || '').trim().toLowerCase();
+
+    const scanIdDoc = _cleanIdDocNum(scan.idNumber);
+    const scanNssf = _cleanIdDocNum(scan.nssfNumber);
+    const scanWp = _cleanIdDocNum(scan.workPermitNumber);
+    const scanRes = _cleanIdDocNum(scan.residencyNumber);
+    const scanLatNorm = norm(scan.fullNameLatin || '');
+    const scanArNorm = cleanArabicRaw(scan.fullNameArabic || '').replace(/[أإآ]/g, 'ا');
+    const scanFatherLatNorm = norm(scan.fatherNameLatin || '');
+    const scanFatherArNorm = cleanArabicRaw(scan.fatherNameArabic || '').replace(/[أإآ]/g, 'ا');
+    const scanSkLat = buildArabicPhoneticSkeleton(scan.fullNameLatin || '');
+    const scanSkAr = buildArabicPhoneticSkeleton(scan.fullNameArabic || '');
+    const scanFatherSk = buildArabicPhoneticSkeleton(scan.fatherNameArabic || scan.fatherNameLatin || '');
+
+    const candidates = [];
+    for (const r of rows) {
+      const rName = String(r.name || r.staff || '').trim();
+      const rAr = cleanArabicRaw(r.full_name_ar || '').replace(/[أإآ]/g, 'ا');
+      const rFatherLat = norm(r.father_name || '');
+      const rFatherAr = cleanArabicRaw(r.father_name_ar || '').replace(/[أإآ]/g, 'ا');
+      const rCo = String(r.company || '').trim();
+      const sameCo = Boolean(activeCo && rCo && rCo.toLowerCase() === activeCo);
+      const isActive = !/ended|closed|terminated|inactive|cancelled/i.test(String(r.status || 'Active'));
+
+      let score = 0;
+      let matchType = '';
+      let reason = '';
+
+      // 1. Exact Document Number match
+      const rRef = _cleanIdDocNum(r.reference || r.id_number || '');
+      const rNssf = _cleanIdDocNum(r.nssf_no || '');
+      const rWp = _cleanIdDocNum(r.work_permit_no || '');
+      const rRes = _cleanIdDocNum(r.residency_no || '');
+      if (
+        (scanIdDoc && scanIdDoc.length >= 4 && rRef && scanIdDoc === rRef)
+        || (scanNssf && scanNssf.length >= 4 && rNssf && scanNssf === rNssf)
+        || (scanWp && scanWp.length >= 4 && rWp && scanWp === rWp)
+        || (scanRes && scanRes.length >= 4 && rRes && scanRes === rRes)
+      ) {
+        score = 1.0;
+        matchType = 'doc_number';
+        reason = 'Exact ID / Permit Number';
+      } else {
+        // 2. Exact Arabic or Latin Name match
+        const rNameNorm = norm(rName);
+        if ((scanArNorm && rAr && scanArNorm === rAr) || (scanLatNorm && rNameNorm && scanLatNorm === rNameNorm)) {
+          score = 0.96;
+          matchType = 'exact_name';
+          reason = (scanArNorm && rAr && scanArNorm === rAr) ? 'Exact Arabic Name' : 'Exact Latin Name';
+        } else {
+          // 3. Cross-script Phonetic Skeleton match
+          const rSk = buildArabicPhoneticSkeleton(rName);
+          const rSkAr = buildArabicPhoneticSkeleton(rAr);
+          const sim1 = _skeletonTokensSimilarity(scanSkAr, rSk);
+          const sim2 = _skeletonTokensSimilarity(scanSkLat, rSk);
+          const sim3 = _skeletonTokensSimilarity(scanSkAr, rSkAr);
+          const bestSim = Math.max(sim1, sim2, sim3);
+          if (bestSim >= 0.78) {
+            score = round2(0.82 + (bestSim - 0.78) * (0.12 / 0.22));
+            matchType = 'phonetic_name';
+            reason = scan.isArabicOnlySource ? 'Arabic-to-Latin Phonetic Match' : 'Phonetic Name Match';
+          }
+        }
+        // Father's name disambiguation
+        if (score >= 0.75 && (scanFatherLatNorm || scanFatherArNorm) && (rFatherLat || rFatherAr)) {
+          const rFatherSk = buildArabicPhoneticSkeleton(r.father_name_ar || r.father_name || '');
+          const sameFather = (scanFatherArNorm && rFatherAr && scanFatherArNorm === rFatherAr)
+            || (scanFatherLatNorm && rFatherLat && scanFatherLatNorm === rFatherLat)
+            || (scanFatherSk && rFatherSk && scanFatherSk === rFatherSk);
+          if (sameFather) {
+            score = Math.min(0.99, round2(score + 0.03));
+            reason += ' + Father Match';
+          } else {
+            score = Math.max(0.55, round2(score - 0.16));
+            reason += ' (Father differs)';
+          }
+        }
+      }
+
+      if (score >= 0.75) {
+        if (sameCo) score = round2(Math.min(1.0, score + 0.005));
+        candidates.push({
+          staff: r,
+          id: r.id,
+          name: rName,
+          full_name_ar: r.full_name_ar || '',
+          father_name: r.father_name || '',
+          company: rCo,
+          role: r.role || '',
+          status: r.status || 'Active',
+          isActive,
+          sameCo,
+          score,
+          matchType,
+          reason
+        });
+      }
+    }
+
+    candidates.sort((a, b) => (b.score - a.score) || ((b.isActive ? 1 : 0) - (a.isActive ? 1 : 0)) || ((b.sameCo ? 1 : 0) - (a.sameCo ? 1 : 0)));
+    const best = candidates[0] || null;
+    const second = candidates[1] || null;
+    const ambiguous = Boolean(best && second && best.score < 0.99 && Math.abs(best.score - second.score) < 0.04);
+    return {
+      bestMatch: best ? best.staff : null,
+      score: best ? best.score : 0,
+      matchType: best ? best.matchType : '',
+      reason: best ? best.reason : '',
+      ambiguous,
+      candidates: candidates.slice(0, 8)
+    };
   }
 
   function jaroWinklerSim(aRaw, bRaw) {
@@ -8922,6 +9263,9 @@
     normalizeIdentityScanResult,
     mergeTwoSidedIdentityScans,
     normalizeIdentityExpiryDate,
+    canonicalizeMaritalStatus,
+    buildArabicPhoneticSkeleton,
+    matchIdentityScanToStaff,
     buildSampleIdentityCardFile,
     transliterateArabicNameToLatin,
     transliterateLatinNameToArabic,

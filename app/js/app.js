@@ -15348,6 +15348,7 @@
       if (cur.nodeType !== 1) return;
       const tag = cur.tagName;
       if (tag === 'STYLE' || tag === 'SCRIPT' || cur.hidden) return;
+      if (cur.classList && (cur.classList.contains('staff-id-scan-inline-btn') || cur.hasAttribute('data-open-staff-id-scan'))) return;
       if (cur.style && cur.style.display === 'none') return;
       // A cell that words a figure (Site Pays Us $3.00) exports the signed figure itself.
       if (cur.hasAttribute && cur.hasAttribute('data-csv')) { out += cur.getAttribute('data-csv') || ''; return; }
@@ -16646,6 +16647,7 @@
     reg_equipment: 'equipment',
     reg_drivers: 'drivers',
     reg_staff: 'staff_members',
+    reg_staff_ids: 'staff_members',
     reg_roles: 'staff_roles',
     reg_sites: 'sites',
     reg_regions: 'regions',
@@ -16670,6 +16672,7 @@
     reg_equipment: ['equipment'],
     reg_drivers: ['drivers'],
     reg_staff: ['staff_members'],
+    reg_staff_ids: ['staff_members'],
     reg_roles: ['staff_roles'],
     reg_fx_rates: ['fx_rates', 'currencies'],
     reg_currencies: ['fx_rates', 'currencies'],
@@ -17615,6 +17618,7 @@
       universal: true,
       tabs: [
         { view: 'reg_staff', label: 'Staff Members', icon: 'reg_staff', universal: true, badgeFn: u => getStaffComplianceExceptionBadge(u) },
+        { view: 'reg_staff_ids', label: 'Staff IDs & Permits', icon: 'reg_staff_ids', universal: true },
         { view: 'reg_roles', label: 'Staff Roles', icon: 'reg_roles', universal: true }
       ]
     },
@@ -17951,7 +17955,7 @@
     if (parentHubId === 'univ_catalog' && (canonView === 'reg_products' || canonView === 'reg_items' || canonView === 'reg_categories') && Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_catalog') && !hp.hubs.univ_catalog) {
       return false;
     }
-    if ((canonView === 'reg_staff' || canonView === 'reg_roles') && !Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_staff') && Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_fleet')) {
+    if ((canonView === 'reg_staff' || canonView === 'reg_staff_ids' || canonView === 'reg_roles') && !Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_staff') && Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_fleet')) {
       return Boolean(hp.hubs.univ_fleet);
     }
     if (h && Array.isArray(h.tabs)) {
@@ -54693,15 +54697,16 @@
 
   const _docBlobEdgePending = new Set();
 
-  function putDocBlob(blobId, dataUrl, companyHint) {
-    if (!blobId || !dataUrl || typeof dataUrl !== 'string') return;
+  function putDocBlob(blobId, dataUrl, companyHint, docScope) {
+    if (!blobId || !dataUrl || typeof dataUrl !== 'string') return Promise.resolve(null);
     const bid = String(blobId);
+    const scopeNorm = String(docScope || '').trim().toLowerCase() === 'hr_id' ? 'hr_id' : '';
     _docBlobMem.set(bid, dataUrl);
     openDocBlobIdb().then(db => {
       if (!db) return;
       try {
         const tx = db.transaction('blobs', 'readwrite');
-        tx.objectStore('blobs').put({ id: bid, data_url: dataUrl, updated_at: Date.now() });
+        tx.objectStore('blobs').put({ id: bid, data_url: dataUrl, doc_scope: scopeNorm, updated_at: Date.now() });
       } catch (_) {}
     });
     if (hasServerApi() && !isDemoScopeActive() && dataUrl.includes(';base64,') && !/^data:image\/svg\+xml/i.test(dataUrl) && !/^(mi-doc-|dom-doc-)/.test(bid)) {
@@ -54719,17 +54724,31 @@
           if (Array.isArray(allowed) && allowed.length) co = String(allowed[0] || '').trim();
         } catch (_) {}
       }
-      edgeApiFetch('./api/blobs', {
+      return edgeApiFetch('./api/blobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: bid, dataUrl, company: co })
-      }).catch(() => {});
+        body: JSON.stringify({ id: bid, dataUrl, company: co, docScope: scopeNorm })
+      }).catch(() => null);
     }
+    return Promise.resolve(null);
+  }
+  if (typeof window !== 'undefined') {
+    window.__mfgPersistHrIdBlob = (blobId, dataUrl, companyHint) => putDocBlob(blobId, dataUrl, companyHint, 'hr_id');
+    window.__mfgDeleteHrIdBlob = blobId => deleteDocBlob(blobId);
+    window.__mfgTrackUnsavedHrBlob = blobId => {
+      if (blobId && STAFF_ID_SCAN_MODAL_STATE && STAFF_ID_SCAN_MODAL_STATE.open && STAFF_ID_SCAN_MODAL_STATE.uploadedBlobIds) {
+        STAFF_ID_SCAN_MODAL_STATE.uploadedBlobIds.add(String(blobId));
+      }
+    };
+    window.__mfgEvictDocBlobMemForTest = blobId => {
+      _docBlobMem.delete(String(blobId));
+      _docBlobEdgePending.delete(String(blobId));
+    };
   }
 
   function deleteDocBlob(blobId) {
     const bid = String(blobId || '').trim();
-    if (!bid) return;
+    if (!bid) return Promise.resolve(null);
     _docBlobMem.delete(bid);
     _docBlobEdgePending.delete(bid);
     openDocBlobIdb().then(db => {
@@ -54740,8 +54759,9 @@
       } catch (_) {}
     });
     if (hasServerApi() && !isDemoScopeActive()) {
-      edgeApiFetch(`./api/blobs?id=${encodeURIComponent(bid)}`, { method: 'DELETE' }).catch(() => {});
+      return edgeApiFetch(`./api/blobs?id=${encodeURIComponent(bid)}`, { method: 'DELETE' }).catch(() => null);
     }
+    return Promise.resolve(null);
   }
 
   function resolveDocDataUrl(item) {
@@ -54767,7 +54787,20 @@
               } catch (_) {}
             });
             _attCacheRev++;
-            if (typeof STATE !== 'undefined' && STATE && STATE.view === 'documents') safeRender();
+            if (typeof STATE !== 'undefined' && STATE && (STATE.view === 'documents' || STATE.view === 'reg_staff_ids')) {
+              safeRender();
+            }
+            const inspEl = $('recordInspector');
+            const topHist = (typeof STATE !== 'undefined' && STATE && Array.isArray(STATE.inspectorHistory) && STATE.inspectorHistory.length)
+              ? STATE.inspectorHistory[STATE.inspectorHistory.length - 1]
+              : null;
+            if (inspEl && !inspEl.hidden && topHist && (topHist.key === 'staff_members' || topHist.key === 'employments' || $('inspHrIdsBox'))) {
+              showRecordInspector(topHist.key, topHist.id, { fromCrumbIdx: STATE.inspectorHistory.length - 1, preserveScroll: true });
+            }
+            const prevModalEl = $('docPreviewModal');
+            if (prevModalEl && !prevModalEl.hidden && _activeDocPrevContext && _activeDocPrevContext.matchKeys && _activeDocPrevContext.matchKeys.includes(primaryKey)) {
+              openDocumentPreviewModal(_activeDocPrevContext.docOrAtt, _activeDocPrevContext.contextMeta);
+            }
           } else {
             _docBlobEdgePending.delete(primaryKey);
           }
@@ -54851,9 +54884,11 @@
     return 'application/octet-stream';
   }
 
-  function readAndCompressAttachmentFile(file, captureMethod = 'File Upload') {
+  function readAndCompressAttachmentFile(file, captureMethod = 'File Upload', opts = {}) {
     return new Promise((resolve, reject) => {
       if (!file) { reject(new Error('No file selected')); return; }
+      const docScopeNorm = String((opts && opts.docScope) || '').trim().toLowerCase() === 'hr_id' ? 'hr_id' : '';
+      const coHint = String((opts && opts.company) || '').trim();
       const inferredMime = inferAttachmentMimeType(file);
       const isImgMime = /^image\//i.test(inferredMime);
       const maxNonImgBytes = 12 * 1024 * 1024;
@@ -54869,7 +54904,11 @@
       const whoName = (typeof activeUser === 'function' && activeUser() && activeUser().full_name) ? activeUser().full_name : 'Admin';
       const attId = uid('at');
       const finishResolve = payload => {
-        if (payload && payload.data_url) putDocBlob(payload.id, payload.data_url);
+        if (payload && docScopeNorm === 'hr_id') {
+          payload.doc_scope = 'hr_id';
+          payload.is_id_doc = true;
+        }
+        if (payload && payload.data_url) putDocBlob(payload.id, payload.data_url, coHint, docScopeNorm);
         _attCacheRev++;
         resolve(payload);
       };
@@ -55666,6 +55705,18 @@
     return getRecordAttachmentsList(crKey, row).length;
   }
 
+  function isHrIdentityAttachmentOrDoc(obj, crKey) {
+    if (String(crKey || '').trim().toLowerCase() === 'staff_members') return true;
+    if (!obj || typeof obj !== 'object') return false;
+    const pTbl = String(obj.parent_table || '').trim().toLowerCase();
+    const dScope = String(obj.doc_scope || obj.docScope || '').trim().toLowerCase();
+    const dType = String(obj.doc_type || '').trim().toLowerCase();
+    return pTbl === 'staff_members'
+      || dScope === 'hr_id'
+      || Boolean(obj.is_id_doc || obj.from_id_scan)
+      || dType === 'staff identity / hr document';
+  }
+
   function syncRecordAttachmentsToDocumentVault(crKey, record, extraApiPosts) {
     if (!record || !crKey) return;
     ensureDocumentsVaultSeeded();
@@ -55674,6 +55725,46 @@
     if (!Array.isArray(SEED.records.documents)) SEED.records.documents = [];
     const whoName = (typeof activeUser === 'function' && activeUser() && activeUser().full_name) ? activeUser().full_name : 'Admin';
     const whoEmail = (typeof activeUser === 'function' && activeUser() && activeUser().email) ? activeUser().email : '';
+
+    // Staff IDs, Work Permits & HR personal documents live strictly inside the HR Vault (#reg_staff_ids)
+    // and never populate the AP/General Document Vault (#documents).
+    if (crKey === 'staff_members') {
+      const hrAtts = parseAttachmentsArray(record.attachments);
+      record.attachments = hrAtts;
+      hrAtts.forEach((att, idx) => {
+        if (!att || typeof att !== 'object') return;
+        const attUrl = resolveDocDataUrl(att);
+        const fName = att.file_name || att.name || `Staff_ID_${idx + 1}.jpg`;
+        const docId = att.doc_id || `hrdoc-${String(record.id)}-${idx + 1}`;
+        const blobKey = att._blob_id || att.id || docId;
+        att.id = att.id || blobKey;
+        att.doc_id = docId;
+        att._blob_id = blobKey;
+        att.file_name = fName;
+        att.name = fName;
+        att.mime_type = att.mime_type || att.type || inferAttachmentMimeType({ name: fName });
+        att.type = att.mime_type;
+        att.doc_scope = 'hr_id';
+        att.is_id_doc = true;
+        if (attUrl) putDocBlob(blobKey, attUrl, record.company || '', 'hr_id');
+      });
+      record.attachment_count = hrAtts.length;
+      // Purge/void any legacy documents-table copies of this staff member's IDs so AP seats cannot see them
+      const purgeLegacyStaffDocs = list => {
+        if (!Array.isArray(list)) return;
+        list.forEach(d => {
+          if (!d || d.voided) return;
+          if (norm(d.parent_table || '') === 'staff_members' && String(d.parent_id || '') === String(record.id)) {
+            d.voided = true;
+            d.voided_by = whoName;
+            d.voided_at = nowStamp();
+          }
+        });
+      };
+      purgeLegacyStaffDocs(STATE.customRecords.documents);
+      purgeLegacyStaffDocs(SEED.records.documents);
+      return;
+    }
 
     if (crKey === 'documents') {
       const recAtts = parseAttachmentsArray(record.attachments);
@@ -55793,6 +55884,7 @@
     atts.forEach((att, idx) => {
       const attUrl = resolveDocDataUrl(att);
       if (!att || (!attUrl && !att.file_name && !att.name)) return;
+      const isHrAtt = isHrIdentityAttachmentOrDoc(att, crKey);
       const fName = att.file_name || att.name || `Receipt_${idx + 1}.jpg`;
       const fMime = att.mime_type || att.type || inferAttachmentMimeType({ name: fName });
       const fSize = Number(att.file_size || att.size || 45000);
@@ -55800,7 +55892,8 @@
       const blobKey = att._blob_id || att.id || docId;
       att.doc_id = docId;
       att._blob_id = blobKey;
-      if (attUrl) putDocBlob(blobKey, attUrl);
+      if (attUrl) putDocBlob(blobKey, attUrl, record.company || '', isHrAtt ? 'hr_id' : '');
+      if (isHrAtt) return;
       const existingDoc = STATE.customRecords.documents.find(d => d && (String(d.id) === String(docId) || (String(d.parent_id) === String(record.id) && norm(d.file_name) === norm(fName)))) ||
         SEED.records.documents.find(d => d && String(d.id) === String(docId));
       const seqNum = String((SEED.records.documents.length + STATE.customRecords.documents.length + idx + 1)).padStart(4, '0');
@@ -55879,7 +55972,10 @@
     }
   }
 
+  let _activeDocPrevContext = null;
+
   function closeDocumentPreviewModal() {
+    _activeDocPrevContext = null;
     revokeActiveDocPrevBlobUrl();
     const modal = $('docPreviewModal');
     if (modal) modal.hidden = true;
@@ -56409,11 +56505,17 @@
       : [docOrAtt];
     const activeIdx = Math.max(0, Math.min(allAtts.length - 1, Number(contextMeta.activeIdx || 0)));
     const cur = allAtts[activeIdx] || docOrAtt;
+    _activeDocPrevContext = {
+      docOrAtt,
+      contextMeta,
+      matchKeys: [cur && cur._blob_id, cur && cur.att_id, cur && cur.doc_id, cur && cur.id].filter(Boolean).map(String)
+    };
 
     const title = cur.title || cur.file_name || cur.name || contextMeta.title || 'Saved Document & Receipt';
     const fileName = cur.file_name || cur.name || `${(cur.name || 'Document').replace(/[^A-Za-z0-9_-]/g, '_')}.svg`;
     const mime = String(cur.mime_type || cur.file_type || cur.type || inferAttachmentMimeType({ name: fileName })).toLowerCase();
-    const dataUrl = resolveDocDataUrl(cur) || buildSampleDocSvgDataUrl(cur);
+    const resolvedDataUrl = resolveDocDataUrl(cur);
+    const dataUrl = resolvedDataUrl || buildSampleDocSvgDataUrl(cur);
     const blobUrl = dataUrlToBlobUrl(dataUrl);
     if (blobUrl) _activeDocPrevBlobUrl = blobUrl;
     const safeHref = blobUrl || dataUrl;
@@ -56464,9 +56566,9 @@
       </div>
       <div class="doc-prev-stage">
         ${isImage
-          ? `<img src="${esc(safeHref)}" alt="${esc(title)}" class="doc-prev-img">`
+          ? `<img src="${esc(safeHref)}" alt="${esc(title)}" class="doc-prev-img" data-doc-prev-resolved="${resolvedDataUrl ? '1' : '0'}">`
           : (isPdf
-            ? `<iframe src="${esc(safeHref)}" class="doc-prev-pdf" title="${esc(title)}"></iframe>`
+            ? `<iframe src="${esc(safeHref)}" class="doc-prev-pdf" title="${esc(title)}" data-doc-prev-resolved="${resolvedDataUrl ? '1' : '0'}"></iframe>`
             : `<div class="doc-prev-fallback"><p><b>${esc(fileName)}</b> (${esc(formatFileSizeShort(cur.file_size || cur.size))})</p><p class="mu">Click <b>Download File</b> above to open this attachment on your device.</p></div>`)}
       </div>
     `;
@@ -56502,8 +56604,12 @@
     if (!targetRow) { toast('Record not found', 'err'); return; }
     try {
       const added = [];
+      const attachOpts = {
+        company: targetRow.company || '',
+        docScope: crKey === 'staff_members' ? 'hr_id' : ''
+      };
       for (const file of Array.from(fileList)) {
-        const att = await readAndCompressAttachmentFile(file, captureMethod);
+        const att = await readAndCompressAttachmentFile(file, captureMethod, attachOpts);
         if (att) added.push(att);
       }
       if (!added.length) return;
@@ -56592,7 +56698,7 @@
       ignoreSearch: true,
       tableKey: 'documents',
       cols: ['date', 'name', 'company', 'doc_type', 'title', 'counterparty', 'reference', 'parent_label', 'file_name', 'status', 'notes']
-    });
+    }).filter(d => !isHrIdentityAttachmentOrDoc(d, ''));
     const q = String(STATE.search || '').trim().toLowerCase();
     const matchQ = vals => !q || vals.filter(Boolean).join(' ').toLowerCase().includes(q);
     const dChipKey = STATE.docChipFilter || 'all';
@@ -143786,9 +143892,13 @@
         mother_name: val('f_mother_name') || '',
         mother_name_ar: val('f_mother_name_ar') || '',
         dob: val('f_dob') ? String(val('f_dob')).slice(0, 10) : '',
+        birth_year: val('f_birth_year') || (val('f_dob') ? String(val('f_dob')).slice(0, 4) : ''),
         nationality: staffNatVal,
         nationality_ar: effStaffNatAr,
         id_doc_kind: val('f_id_doc_kind') || '',
+        civil_registry_no: val('f_civil_registry_no') || '',
+        civil_registry_place: val('f_civil_registry_place') || '',
+        marital_status: val('f_marital_status') || '',
         nssf_no: val('f_nssf_no') || '',
         id_expiry_date: idExpVal,
         work_permit_no: val('f_work_permit_no') || '',
@@ -145811,7 +145921,7 @@
     try {
       const ctrl = new AbortController();
       t = setTimeout(() => ctrl.abort(), 8000);
-      const res = await edgeApiFetch('./api/records', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ table: tblName, record: _stripTurnaroundInternals(record) }), signal: ctrl.signal });
+      const res = await edgeApiFetch('./api/records', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ table: tblName, record: _slimAttachmentsForWire(_stripTurnaroundInternals(record)) }), signal: ctrl.signal });
       clearTimeout(t);
       t = null;
       if (!res) {
@@ -153748,9 +153858,13 @@
         setScanField('f_mother_name', res.motherNameLatin);
         setScanField('f_mother_name_ar', res.motherNameArabic);
         setScanField('f_dob', cleanIsoDate(res.dob));
+        setScanField('f_birth_year', res.birthYear || '');
         setScanField('f_nationality', res.nationalityLatin);
         setScanField('f_nationality_ar', deriveArabicNationality(res.nationalityLatin, res.nationalityArabic));
         setStaffDocKindSelectValue($('f_id_doc_kind'), res.docKind);
+        setScanField('f_civil_registry_no', res.civilRegistryNumber || '');
+        setScanField('f_civil_registry_place', res.civilRegistryPlace || '');
+        setScanField('f_marital_status', res.maritalStatus || '');
         const idRef = res.idNumber || res.civilRegistryNumber || res.nssfNumber || res.workPermitNumber || res.residencyNumber || '';
         setScanField('f_reference', idRef);
         setScanField('f_nssf_no', res.nssfNumber);
@@ -153771,7 +153885,7 @@
           : ((res.attObj && res.attObj.name) ? [res.attObj] : []);
         scanAtts.forEach(srcAtt => {
           if (!srcAtt || !srcAtt.name) return;
-          const nextIdAtt = Object.assign({}, srcAtt, { from_id_scan: true });
+          const nextIdAtt = Object.assign({}, srcAtt, { from_id_scan: true, is_id_doc: true, doc_scope: 'hr_id' });
           const exists = FORM_UI.attachments.some(a => a && (
             (nextIdAtt.id && a.id === nextIdAtt.id)
             || (a.name === nextIdAtt.name && a.size === nextIdAtt.size)
@@ -153821,6 +153935,7 @@
       const fileInp = $('staffIdFileInput');
       const phoneQrBtn = $('staffIdPhoneQrBtn');
       const sampleBtn = $('staffIdSampleBtn');
+      const arSampleBtn = $('staffIdArSampleBtn');
       if (camScanBtn) {
         camScanBtn.addEventListener('click', () => {
           if (typeof openDocumentCameraCapture === 'function') {
@@ -153857,6 +153972,9 @@
       }
       if (sampleBtn) {
         sampleBtn.addEventListener('click', () => applyStaffModalIdScan('lebanese_id', 'Sample ID Card'));
+      }
+      if (arSampleBtn) {
+        arSampleBtn.addEventListener('click', () => applyStaffModalIdScan('lebanese_id_ar_only', 'Sample Arabic-Only ID'));
       }
       const renStatEl = $('f_renewal_status');
       const renRcptEl = $('f_renewal_receipt_no');
@@ -154808,9 +154926,13 @@
       setModalControlVal('f_mother_name', row.mother_name || '');
       setModalControlVal('f_mother_name_ar', row.mother_name_ar || '');
       setModalControlVal('f_dob', row.dob ? String(row.dob).slice(0, 10) : '');
+      setModalControlVal('f_birth_year', row.birth_year || '');
       setModalControlVal('f_nationality', row.nationality || '');
       setModalControlVal('f_nationality_ar', row.nationality_ar || '');
       setStaffDocKindSelectValue($('f_id_doc_kind'), row.id_doc_kind || '');
+      setModalControlVal('f_civil_registry_no', row.civil_registry_no || '');
+      setModalControlVal('f_civil_registry_place', row.civil_registry_place || '');
+      setModalControlVal('f_marital_status', row.marital_status || '');
       setModalControlVal('f_nssf_no', row.nssf_no || '');
       setModalControlVal('f_id_expiry_date', row.id_expiry_date ? String(row.id_expiry_date).slice(0, 10) : '');
       setModalControlVal('f_work_permit_no', row.work_permit_no || '');
@@ -160120,6 +160242,10 @@
         { key: 'father_name_ar', label: "Father's Name (Arabic)", type: 'text', sec: 2, condGroup: 'nssf' },
         { key: 'mother_name', label: "Mother's Name", type: 'text', sec: 2, condGroup: 'nssf' },
         { key: 'mother_name_ar', label: "Mother's Name (Arabic)", type: 'text', sec: 2, condGroup: 'nssf' },
+        { key: 'birth_year', label: 'Birth Year', type: 'text', sec: 2, condGroup: 'nssf', placeholder: 'YYYY' },
+        { key: 'civil_registry_no', label: 'Civil Registry #', type: 'text', sec: 2, condGroup: 'nssf' },
+        { key: 'civil_registry_place', label: 'Place of Registration', type: 'text', sec: 2, condGroup: 'nssf' },
+        { key: 'marital_status', label: 'Marital Status', type: 'text', sec: 2, condGroup: 'nssf' },
         { key: 'renewal_status', label: 'Renewal Filing Status', type: 'select', options: [['', 'Active Tracking (No Pending Receipt)'], ['submitted', 'Renewal Submitted (Receipt on File)']], sec: 2, getVal: r => normalizeStaffRenewalStatus(r.renewal_status), hiddenInput: true },
         { key: 'renewal_receipt_no', label: 'Renewal Receipt #', type: 'text', sec: 2, condGroup: 'renewal' },
         { key: 'renewal_submitted_date', label: 'Renewal Submitted Date', type: 'date', sec: 2, condGroup: 'renewal' },
@@ -162737,7 +162863,7 @@
     'cashflow', 'ledger', 'external', 'external_movements', 'ledger_treasury', 'conversions'
   ]);
   const ASK_SLICE_PARTNER_VIEWS = new Set(['hld_partners', 'hld_partner_chrono', 'hld_distributions', 'hsp_partners', 'jv_partnerships', 'jv_distributions', 're_ownership']);
-  const ASK_SLICE_PAYROLL_VIEWS = new Set(['payroll', 'pay_emp', 'pay_sal', 'pay_staff', 'pay_site_daily', 'pay_site_staff', 'pay_log', 'pay_freelance', 'pay_driver_ot', 'payroll_contracts', 'payroll_allowances', 'reg_staff', 'ureg_staff_members', 'ureg_employments', 'tbl_staff_members', 'tbl_employments', 'tbl_salaries', 'tbl_attendance', 'tbl_freelance_entries', 'tbl_logistics_allowances', 'tbl_overtime_rates']);
+  const ASK_SLICE_PAYROLL_VIEWS = new Set(['payroll', 'pay_emp', 'pay_sal', 'pay_staff', 'pay_site_daily', 'pay_site_staff', 'pay_log', 'pay_freelance', 'pay_driver_ot', 'payroll_contracts', 'payroll_allowances', 'reg_staff', 'reg_staff_ids', 'ureg_staff_members', 'ureg_employments', 'tbl_staff_members', 'tbl_employments', 'tbl_salaries', 'tbl_attendance', 'tbl_freelance_entries', 'tbl_logistics_allowances', 'tbl_overtime_rates']);
   const ASK_SLICE_EXPENSE_VIEWS = new Set([
     'expenses', 'expense_items', 'raw', 'raw_purchases', 'raw_pricing', 'trd_purchases', 'trd_landed', 'trd_grn', 'trd_movements',
     're_workorders', 're_recharges', 'hsp_stock', 'hsp_energy', 'hsp_maint',
@@ -164204,6 +164330,7 @@
           ${key === 'equipment_defects' && isDefectOpen(row) && canEnterForm('partlog') ? `<button type="button" class="pa-cmd-btn" id="inspResolveWithPartBtn">${ic('cog')} + Log Part Change</button>` : ''}
           ${(key === 'staff_members' || key === 'employments' || key === 'staff_assignments') && canEnterForm('staffassignment') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspLogStaffAssignBtn">${ic('staffassignment')} + Log Role or Equipment</button>` : ''}
           ${key === 'staff_members' && canEnterForm('employment') ? `<button type="button" class="pa-cmd-btn" id="inspNewStaffContractBtn">${ic('employment')} + New Contract</button>` : ''}
+          ${(key === 'staff_members' || key === 'employments') && canEnterForm('staff') && !row.voided ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspScanStaffIdBtn">${ic('reg_staff_ids')} Scan ID / Permit</button>` : ''}
           ${(key === 'staff_members' || key === 'employments') && canAccessRdlReport('28') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspHrPrintPackBtn">${ic('printer')} HR Print Pack</button>` : ''}
           ${key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule_raw') ? `<button type="button" class="pa-cmd-btn" id="inspNewSiteRawRuleBtn">${ic('pricing')} + Material Agreement</button>` : ''}
           ${key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspNewSiteSalesRuleBtn">${ic('pricing')} + Sales Agreement</button>` : ''}
@@ -164571,17 +164698,78 @@
         </div>
       ` : ''}
 
+      <!-- Staff Identity Cards, Permits & Civil Registry Box (360° Inspector: staff_members & employments) -->
+      ${(key === 'staff_members' || key === 'employments') ? (() => {
+        ensureStaffMembersSeeded();
+        const smPool = ((SEED.records && SEED.records.staff_members) || []).filter(s => s && !s.voided && !s.archived);
+        let hrTarget = key === 'staff_members' ? row : null;
+        if (!hrTarget) {
+          const linkId = String(row.enrolled_staff_id || row.staff_id || '').trim();
+          const nm = norm(row.staff || row.name || '');
+          const co = row.company ? norm(canonCompany(row.company)) : '';
+          hrTarget = (linkId ? smPool.find(s => String(s.id || '') === linkId) : null)
+            || (nm ? (smPool.find(s => norm(s.name || s.staff) === nm && co && s.company && norm(canonCompany(s.company)) === co) || smPool.find(s => norm(s.name || s.staff) === nm)) : null);
+        }
+        const hrSrc = hrTarget || row;
+        const hrAtts = getRecordAttachmentsList('staff_members', hrSrc);
+        const canScanHr = !row.voided && canEnterForm('staff');
+        const hrPills = [
+          hrSrc.full_name_ar ? `<span class="badge" dir="rtl" data-no-i18n="1">${esc(hrSrc.full_name_ar)}</span>` : '',
+          hrSrc.father_name || hrSrc.father_name_ar ? `<span class="badge" data-no-i18n="1">Father: ${esc(hrSrc.father_name || hrSrc.father_name_ar)}</span>` : '',
+          hrSrc.reference ? `<span class="badge mono" data-no-i18n="1">ID #: ${esc(hrSrc.reference)}</span>` : '',
+          hrSrc.civil_registry_no ? `<span class="badge mono" data-no-i18n="1">Reg #: ${esc(hrSrc.civil_registry_no)}${hrSrc.civil_registry_place ? ` · ${esc(hrSrc.civil_registry_place)}` : ''}</span>` : '',
+          hrSrc.marital_status ? `<span class="badge" data-no-i18n="1">${esc(hrSrc.marital_status)}</span>` : '',
+          (!hrSrc.dob && hrSrc.birth_year) ? `<span class="badge mono" data-no-i18n="1">Born: ${esc(hrSrc.birth_year)}</span>` : '',
+          hrSrc.nssf_no ? `<span class="badge mono" data-no-i18n="1">NSSF: ${esc(hrSrc.nssf_no)}</span>` : '',
+          hrSrc.work_permit_no ? `<span class="badge mono" data-no-i18n="1">Work Permit: ${esc(hrSrc.work_permit_no)}</span>` : '',
+          hrSrc.residency_no ? `<span class="badge mono" data-no-i18n="1">Residency: ${esc(hrSrc.residency_no)}</span>` : ''
+        ].filter(Boolean).join(' ');
+        if (key === 'employments') {
+          return `
+            <div class="pa-subgrid-box" id="inspHrIdsBox" style="margin-bottom:14px">
+              <div class="pa-subgrid-hdr">
+                <div>
+                  <strong>${ic('reg_staff_ids')} Identity Cards, Work Permits &amp; HR Documents</strong>
+                  <span class="pa-subgrid-sub">Stored securely in HR Vault (isolated from AP).${hrPills ? ` <span style="display:inline-flex;gap:4px;flex-wrap:wrap;margin-inline-start:6px">${hrPills}</span>` : ''}</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span class="badge ${hrAtts.length ? 'badge-ok' : 'badge-warn'}">${hrAtts.length ? `${hrAtts.length} ID File${hrAtts.length === 1 ? '' : 's'}` : 'No ID Stored'}</span>
+                  ${hrTarget && hrTarget.id ? `<button type="button" class="btn btn-sm" data-preview-rec-att="staff_members" data-preview-rec-id="${esc(hrTarget.id)}"${hrAtts.length ? '' : ' hidden'}>${ic('eye')} Preview ID</button>` : ''}
+                  ${canScanHr ? `<button type="button" class="btn btn-brass btn-sm" data-open-staff-id-scan="${esc((hrTarget && hrTarget.id) || '')}">${ic('reg_staff_ids')} Scan ID / Permit</button>` : ''}
+                </div>
+              </div>
+            </div>
+          `;
+        }
+        return `
+          <div class="pa-subgrid-box" id="inspHrIdsBox" style="margin-bottom:10px">
+            <div class="pa-subgrid-hdr">
+              <div>
+                <strong>${ic('reg_staff_ids')} Identity Cards, Work Permits &amp; HR Metadata</strong>
+                <span class="pa-subgrid-sub">Permanent HR Vault storage (R2/D1 + IndexedDB · Isolated from AP).</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span class="badge ${hrAtts.length ? 'badge-ok' : 'badge-warn'}">${hrAtts.length ? `${hrAtts.length} ID Scan${hrAtts.length === 1 ? '' : 's'}` : 'No ID Stored'}</span>
+                ${canScanHr ? `<button type="button" class="btn btn-brass btn-sm" data-open-staff-id-scan="${esc(row.id || '')}">${ic('reg_staff_ids')} Scan / Update ID</button>` : ''}
+              </div>
+            </div>
+            ${hrPills ? `<div style="padding:10px 12px;display:flex;flex-wrap:wrap;gap:6px">${hrPills}</div>` : ''}
+          </div>
+        `;
+      })() : ''}
+
       <!-- Attached Receipts, Invoices & Supporting Documents (360° Inspector) -->
       ${(() => {
         const recAtts = getRecordAttachmentsList(key, row);
         const canUploadAtt = !row.voided && canModifyData();
         const hasParentLink = key === 'documents' && Boolean(row.parent_table && (row.parent_id || row.parent_label));
+        const isHrStaffInsp = key === 'staff_members';
         return `
           <div class="pa-subgrid-box" id="inspAttachmentsBox" style="margin-bottom:14px">
             <div class="pa-subgrid-hdr">
               <div>
-                <strong>${ic('receipt')} ${key === 'documents' ? 'Stored Document &amp; Receipt File' : 'Attached Receipts, Invoices &amp; Supporting Documents'}</strong>
-                <span class="pa-subgrid-sub">${key === 'documents' ? `Archived file for <b>${esc(row.title || row.name || row.id)}</b>.` : `Scanned invoices, thermal slips, PDFs, or photos linked to <b>${esc(row.name || row.invoice_no || row.ticket_no || row.id)}</b>. Any file uploaded here is also indexed in the Document Vault.`}</span>
+                <strong>${ic('receipt')} ${isHrStaffInsp ? 'Stored Identity Cards, Work Permits &amp; HR Files' : (key === 'documents' ? 'Stored Document &amp; Receipt File' : 'Attached Receipts, Invoices &amp; Supporting Documents')}</strong>
+                <span class="pa-subgrid-sub">${isHrStaffInsp ? `Scanned IDs, permits &amp; NSSF cards linked to <b>${esc(row.name || row.id)}</b>. Stored strictly in the HR Vault (excluded from AP Document Vault).` : (key === 'documents' ? `Archived file for <b>${esc(row.title || row.name || row.id)}</b>.` : `Scanned invoices, thermal slips, PDFs, or photos linked to <b>${esc(row.name || row.invoice_no || row.ticket_no || row.id)}</b>. Any file uploaded here is also indexed in the Document Vault.`)}</span>
               </div>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 ${hasParentLink ? `<button type="button" class="btn btn-outline-bar btn-sm" id="inspJumpParentRecordBtn">${ic('paperclip')} Open ${esc(row.parent_label || (CR_LABEL[row.parent_table] || 'Linked Record'))}</button>` : ''}
@@ -164841,6 +165029,46 @@
         const stName = row.staff || row.name || '';
         closeRecordInspector({ restoreFocus: false });
         openEntryModal('employment', { staff: stName, role: row.role || '', co: row.company || '', samePerson: true });
+      });
+    }
+    const inspScanStaffIdBtn = $('inspScanStaffIdBtn');
+    if (inspScanStaffIdBtn) {
+      inspScanStaffIdBtn.addEventListener('click', () => {
+        let targetStaffId = key === 'staff_members' ? (row.id || '') : (row.enrolled_staff_id || row.staff_id || '');
+        if (!targetStaffId && key === 'employments') {
+          ensureStaffMembersSeeded();
+          const stName = norm(row.staff || row.name || '');
+          const stCo = row.company ? norm(canonCompany(row.company)) : '';
+          const smHit = ((SEED.records && SEED.records.staff_members) || []).find(s => s && !s.voided && norm(s.name || s.staff) === stName && (!stCo || !s.company || norm(canonCompany(s.company)) === stCo));
+          if (smHit) targetStaffId = smHit.id;
+        }
+        openStaffIdSmartScanModal({
+          staffId: targetStaffId,
+          company: row.company || '',
+          onSaved: () => {
+            if ($('recordInspector') && !$('recordInspector').hidden) {
+              showRecordInspector(key, row.id || idOrName, { preserveScroll: true });
+            }
+          }
+        });
+      });
+    }
+    const inspBodyEl = $('inspectorBody');
+    if (inspBodyEl) {
+      inspBodyEl.querySelectorAll('[data-open-staff-id-scan]').forEach(btn => {
+        btn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          const targetId = btn.getAttribute('data-open-staff-id-scan') || '';
+          openStaffIdSmartScanModal({
+            staffId: targetId,
+            company: row.company || '',
+            onSaved: () => {
+              if ($('recordInspector') && !$('recordInspector').hidden) {
+                showRecordInspector(key, row.id || idOrName, { preserveScroll: true });
+              }
+            }
+          });
+        });
       });
     }
     const inspHrPrintPackBtn = $('inspHrPrintPackBtn');
@@ -170369,6 +170597,30 @@
 
   const _CLOUD_TOMB_TWIN_KEYS = ['source', 'company', 'date', 'rep_date', 'set_date', 'start_date', 'ticket_no', 'invoice', 'reference', 'customer', 'supplier', 'staff', 'site', 'equipment', 'counterparty', 'borrower', 'party', 'product', 'fuel_type', 'rule_type', 'type', 'method', 'status', 'name', 'driver', 'amount', 'total', 'total_ttc', 'qty', 'litres', 'unit_price', 'expense_id', 'payroll_month', 'usd_amount', 'lbp_amount', 'backpay_stamp', 'backpay_contract_id', 'backpay_voucher', 'kept_for', 'voided_with_parent', 'restored_at', '_reopenedExplicitly'];
 
+  function _slimAttachmentsForWire(r) {
+    if (!r || typeof r !== 'object' || !Array.isArray(r.attachments) || !r.attachments.length) return r;
+    let changed = false;
+    const slimAtts = r.attachments.map(a => {
+      if (!a || typeof a !== 'object') return a;
+      const blobRef = String(a._blob_id || a.id || '').trim();
+      const rawData = String(a.data_url || a.data || '');
+      const isSvg = /^data:image\/svg\+xml/i.test(rawData);
+      if (blobRef && !isSvg && rawData.length > 2048) {
+        changed = true;
+        const cloned = Object.assign({}, a);
+        delete cloned.data_url;
+        delete cloned.data;
+        if (!cloned._blob_id) cloned._blob_id = blobRef;
+        return cloned;
+      }
+      return a;
+    });
+    if (!changed) return r;
+    const copy = Object.assign({}, r);
+    copy.attachments = slimAtts;
+    return copy;
+  }
+
   function _slimRecordForCloud(r) {
     if (!r || typeof r !== 'object') return r;
     r = _stripTurnaroundInternals(r);
@@ -170399,7 +170651,7 @@
       }
       return r;
     }
-    let copy = r;
+    let copy = _slimAttachmentsForWire(r);
     const ensureCopy = () => { if (copy === r) copy = Object.assign({}, r); return copy; };
     if (r._seed_orig && typeof r._seed_orig === 'object') {
       ensureCopy()._seed_orig = buildSeedOrigMeta(r._seed_orig);
@@ -180438,6 +180690,7 @@
     reg_equipment: 'Equipment & Trucks',
     reg_drivers: 'Drivers & Operators',
     reg_staff: 'Staff Members',
+    reg_staff_ids: 'Staff IDs & Permits',
     reg_roles: 'Staff Roles',
     reg_sites: 'Sites & Regions',
     reg_regions: 'Sites & Regions',
@@ -180565,6 +180818,7 @@
     reg_equipment: 'Equipment & Trucks',
     reg_drivers: 'Drivers & Operators',
     reg_staff: 'Staff Members',
+    reg_staff_ids: 'Staff IDs & Permits',
     reg_roles: 'Staff Roles',
     reg_sites: 'Sites & Regions',
     reg_regions: 'Sites & Regions',
@@ -184637,7 +184891,7 @@
       ins_claims: 'defect', ins_catalogue: 'product', ins_agreements: 'pricerule',
       ledger: 'treasury', gl: 'treasury', ledger_treasury: 'treasury',
       tables: 'pricerule',
-      reg_equipment: 'equipment', reg_drivers: 'driver', reg_staff: 'staff', reg_roles: 'staffrole', reg_sites: 'site', reg_regions: 'region',
+      reg_equipment: 'equipment', reg_drivers: 'driver', reg_staff: 'staff', reg_staff_ids: 'staff', reg_roles: 'staffrole', reg_sites: 'site', reg_regions: 'region',
       reg_products: 'product', reg_items: 'item', reg_customers: 'customer', reg_suppliers: 'supplier', reg_categories: 'expensecategory',
       reg_fx_rates: 'fxrate', reg_currencies: 'currency', reg_vat_rates: 'vatrate'
     };
@@ -204391,7 +204645,7 @@
     return /^(submitted|renewal_submitted|receipt|in_progress|pending_renewal)$/.test(s) ? 'submitted' : '';
   }
 
-  const _HR_SYNC_COMPLIANCE_COLS = ['father_name', 'father_name_ar', 'full_name_ar', 'mother_name', 'mother_name_ar', 'dob', 'nationality', 'nationality_ar', 'reference', 'id_doc_kind', 'nssf_no', 'id_expiry_date', 'work_permit_no', 'work_permit_expiry', 'residency_no', 'residency_expiry', 'renewal_status', 'renewal_receipt_no', 'renewal_submitted_date'];
+  const _HR_SYNC_COMPLIANCE_COLS = ['father_name', 'father_name_ar', 'full_name_ar', 'mother_name', 'mother_name_ar', 'dob', 'birth_year', 'nationality', 'nationality_ar', 'reference', 'civil_registry_no', 'civil_registry_place', 'marital_status', 'id_doc_kind', 'nssf_no', 'id_expiry_date', 'work_permit_no', 'work_permit_expiry', 'residency_no', 'residency_expiry', 'renewal_status', 'renewal_receipt_no', 'renewal_submitted_date'];
 
   function syncHrComplianceFields(opts = {}) {
     const crKey = String((opts && opts.crKey) || '').trim();
@@ -205398,6 +205652,9 @@
         if (smSeedIdx >= 0 && Array.isArray(SEED.records.staff_members)) {
           Object.assign(SEED.records.staff_members[smSeedIdx], smTarget);
         }
+        if (Array.isArray(smTarget.attachments) && smTarget.attachments.length) {
+          syncRecordAttachmentsToDocumentVault('staff_members', smTarget);
+        }
         pairs.push(['staff_members', Object.assign({}, smTarget)]);
 
         FATHER_BACKFILL_STATE.selectedIds.delete(String(row.staffId));
@@ -206152,6 +206409,10 @@
     const cleanMotherAr = String((spec && (spec.motherNameArabic || spec.mother_name_ar)) || '').trim();
     const cleanIsoOpt = v => { const s = String(v || '').trim(); return (s && isValidStrictIsoCalendarDate(s)) ? s : ''; };
     const cleanDob = cleanIsoOpt(spec && spec.dob);
+    const cleanBirthYear = String((spec && (spec.birthYear || spec.birth_year)) || (cleanDob ? cleanDob.slice(0, 4) : '') || '').replace(/\D+/g, '').slice(0, 4);
+    const cleanCivilRegNo = String((spec && (spec.civilRegistryNumber || spec.civil_registry_no)) || '').trim();
+    const cleanCivilRegPlace = String((spec && (spec.civilRegistryPlace || spec.civil_registry_place)) || '').trim();
+    const cleanMaritalStatus = String((spec && (spec.maritalStatus || spec.marital_status)) || '').trim();
     const cleanNatRaw = String((spec && (spec.nationality || spec.nationalityLatin)) || '').trim();
     const cleanNat = (typeof window !== 'undefined' && window.MFG_CAP && cleanNatRaw) ? window.MFG_CAP.name(cleanNatRaw) : cleanNatRaw;
     const cleanNatAr = deriveArabicNationality(cleanNat, String((spec && (spec.nationalityArabic || spec.nationality_ar)) || '').trim());
@@ -206167,8 +206428,8 @@
       ? Object.assign({}, spec.idAttachment)
       : null;
     const idAtts = (Array.isArray(spec && spec.idAttachments) && spec.idAttachments.length)
-      ? spec.idAttachments.filter(a => a && typeof a === 'object' && a.name).map(a => Object.assign({}, a))
-      : (idAtt ? [idAtt] : []);
+      ? spec.idAttachments.filter(a => a && typeof a === 'object' && a.name).map(a => Object.assign({}, a, { is_id_doc: true, doc_scope: 'hr_id' }))
+      : (idAtt ? [Object.assign({}, idAtt, { is_id_doc: true, doc_scope: 'hr_id' })] : []);
     const mergeIdAtt = target => {
       if (!target || !idAtts.length) return;
       const list = Array.isArray(target.attachments) ? target.attachments.slice() : [];
@@ -206238,6 +206499,10 @@
       if (cleanMother) smRec.mother_name = cleanMother;
       if (cleanMotherAr) smRec.mother_name_ar = cleanMotherAr;
       if (cleanDob) smRec.dob = cleanDob;
+      if (cleanBirthYear) smRec.birth_year = cleanBirthYear;
+      if (cleanCivilRegNo) smRec.civil_registry_no = cleanCivilRegNo;
+      if (cleanCivilRegPlace) smRec.civil_registry_place = cleanCivilRegPlace;
+      if (cleanMaritalStatus) smRec.marital_status = cleanMaritalStatus;
       if (cleanNat) smRec.nationality = cleanNat;
       if (cleanNatAr) smRec.nationality_ar = cleanNatAr;
       if (cleanRef) smRec.reference = cleanRef;
@@ -206271,6 +206536,10 @@
         mother_name: cleanMother,
         mother_name_ar: cleanMotherAr,
         dob: cleanDob,
+        birth_year: cleanBirthYear,
+        civil_registry_no: cleanCivilRegNo,
+        civil_registry_place: cleanCivilRegPlace,
+        marital_status: cleanMaritalStatus,
         nationality: cleanNat,
         nationality_ar: cleanNatAr,
         id_doc_kind: cleanDocKind,
@@ -206371,6 +206640,10 @@
         mother_name: cleanMother,
         mother_name_ar: cleanMotherAr,
         dob: cleanDob,
+        birth_year: cleanBirthYear,
+        civil_registry_no: cleanCivilRegNo,
+        civil_registry_place: cleanCivilRegPlace,
+        marital_status: cleanMaritalStatus,
         nationality: cleanNat,
         nationality_ar: cleanNatAr,
         id_doc_kind: cleanDocKind,
@@ -206474,6 +206747,9 @@
       if (smSIdx >= 0) SEED.records.staff_members[smSIdx].enrolled_emp_id = empRec.id;
     }
 
+    if (Array.isArray(smRec.attachments) && smRec.attachments.length) {
+      syncRecordAttachmentsToDocumentVault('staff_members', smRec);
+    }
     SEED._staffMembersSeededRev = '';
     if (SEED._tableRev) {
       SEED._tableRev.staff_members = (SEED._tableRev.staff_members || 0) + 1;
@@ -224333,6 +224609,1136 @@
     lockShellScroll();
   }
 
+  // ==================== DEDICATED STAFF IDS & PERMITS VAULT (#reg_staff_ids) ====================
+  const STAFF_ID_SCAN_MODAL_STATE = {
+    open: false,
+    preselectStaffId: '',
+    defaultCompany: '',
+    onSaved: null,
+    cards: [],
+    uploadedBlobIds: new Set(),
+    activeIdx: 0,
+    busy: false,
+    phoneQrTimer: null,
+    keyHandler: null,
+    pasteHandler: null
+  };
+
+  function _clearUnsavedStaffIdBlobs() {
+    const S = STAFF_ID_SCAN_MODAL_STATE;
+    if (!S.uploadedBlobIds || !S.uploadedBlobIds.size) return;
+    const leftover = Array.from(S.uploadedBlobIds);
+    S.uploadedBlobIds.clear();
+    leftover.forEach(bid => { if (bid) deleteDocBlob(bid); });
+  }
+
+  function _idDocKindBadgeText(kind) {
+    const k = String(kind || 'id_card').trim().toLowerCase();
+    if (k === 'lebanese_id') return 'Lebanese ID';
+    if (k === 'syrian_id') return 'Syrian ID';
+    if (k === 'nssf_card') return 'NSSF Card';
+    if (k === 'civil_extract') return 'Civil Extract';
+    if (k === 'work_permit') return 'Work Permit';
+    if (k === 'residency_permit') return 'Residency Permit';
+    if (k === 'passport') return 'Passport';
+    return 'Identity Card';
+  }
+
+  function _staffIdsVaultScopedRows() {
+    ensureStaffMembersSeeded();
+    const rawPool = ((SEED.records && SEED.records.staff_members) || []).filter(r => r && !r.voided && !r.archived);
+    return rawPool.filter(r => isStaffInSelectedCompanyScope(r, SEED) && isStaffMemberAllowedForSeat(r, SEED));
+  }
+
+  function _staffIdsVaultFilterRows(baseRows) {
+    const chip = String((STATE && STATE.staffIdsVaultChip) || 'all').trim().toLowerCase();
+    const q = String((STATE && (STATE.staffIdsVaultSearch != null ? STATE.staffIdsVaultSearch : STATE.search)) || '').trim().toLowerCase();
+    return baseRows.filter(r => {
+      const atts = getRecordAttachmentsList('staff_members', r);
+      const comp = evaluateStaffComplianceRow(r, SEED);
+      const isInactive = /ended|closed|terminated|inactive|cancelled/i.test(String(r.status || 'Active'));
+      if (chip === 'stored' && !atts.length) return false;
+      if (chip === 'missing' && (atts.length > 0 || isInactive)) return false;
+      if (chip === 'arabic' && !String(r.full_name_ar || '').trim()) return false;
+      if (chip === 'expiring' && !(comp && (comp.tier === 'critical' || comp.tier === 'warning'))) return false;
+      if (chip === 'foreign' && (!r.nationality || /leban/i.test(String(r.nationality)))) return false;
+      if (q) {
+        const hay = [
+          r.name, r.staff, r.full_name_ar, r.father_name, r.father_name_ar,
+          r.mother_name, r.mother_name_ar, r.nationality, r.nationality_ar,
+          r.reference, r.civil_registry_no, r.civil_registry_place, r.marital_status,
+          r.nssf_no, r.work_permit_no, r.residency_no, r.role, r.company,
+          r.birth_year, r.dob
+        ].concat(atts.map(a => (a && (a.file_name || a.name)) || '')).filter(Boolean).join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function _renderStaffIdsVaultTableBodyHtml(filteredRows) {
+    const canEdit = canEnterForm('staff');
+    const shown = filteredRows.slice(0, shownCount('staff_ids_vault'));
+    const bodyHtml = shown.map(r => {
+      const atts = getRecordAttachmentsList('staff_members', r);
+      const comp = evaluateStaffComplianceRow(r, SEED);
+      const compCls = comp ? `permit-tier-${comp.tier}` : 'permit-tier-none';
+      const isInactive = /ended|closed|terminated|inactive|cancelled/i.test(String(r.status || 'Active'));
+      const dobDisplay = (r.dob && /^\d{4}-\d{2}-\d{2}/.test(String(r.dob)))
+        ? `<span class="mono" data-no-i18n="1">${esc(fmtDateDMY(String(r.dob).slice(0, 10)))}</span>`
+        : (r.birth_year
+          ? `<span class="mono" data-no-i18n="1">${esc(r.birth_year)}</span> <span class="badge">Year only</span>`
+          : '<span class="cell-empty">—</span>');
+      const idMetaLines = [
+        r.id_doc_kind ? `<span class="badge">${esc(_idDocKindBadgeText(r.id_doc_kind))}</span>` : '',
+        r.reference ? `<span class="mono" data-no-i18n="1">${esc(r.reference)}</span>` : '',
+        (r.civil_registry_no || r.civil_registry_place) ? `<span class="sidv-table-sub" data-no-i18n="1">Reg: ${esc([r.civil_registry_no, r.civil_registry_place].filter(Boolean).join(' · '))}</span>` : '',
+        r.marital_status ? `<span class="sidv-table-sub">${esc(r.marital_status)}</span>` : ''
+      ].filter(Boolean).join(' ');
+      const permitLines = [
+        r.nssf_no ? `<div class="mono" data-no-i18n="1">NSSF: ${esc(r.nssf_no)}</div>` : '',
+        (r.work_permit_no || r.work_permit_expiry) ? `<div class="mono" data-no-i18n="1">WP: ${esc([r.work_permit_no, r.work_permit_expiry ? fmtDateDMY(String(r.work_permit_expiry).slice(0, 10)) : ''].filter(Boolean).join(' · '))}</div>` : '',
+        (r.residency_no || r.residency_expiry) ? `<div class="mono" data-no-i18n="1">Res: ${esc([r.residency_no, r.residency_expiry ? fmtDateDMY(String(r.residency_expiry).slice(0, 10)) : ''].filter(Boolean).join(' · '))}</div>` : '',
+        r.id_expiry_date ? `<div class="mono" data-no-i18n="1">ID Exp: ${esc(fmtDateDMY(String(r.id_expiry_date).slice(0, 10)))}</div>` : '',
+        comp && comp.badgeText ? `<span class="permit-status-badge ${esc(compCls)}" data-no-i18n="1">${esc(comp.badgeText)}</span>` : ''
+      ].filter(Boolean).join('') || '<span class="cell-empty">—</span>';
+      const filesHtml = atts.length
+        ? `<div class="sidv-files-row">${atts.map((a, idx) => {
+            const sideLbl = a && a.side === 'back' ? 'Back' : (a && a.side === 'front' ? 'Front' : ((a && (a.file_name || a.name)) || `File ${idx + 1}`));
+            return `<button type="button" class="sidv-file-chip" data-preview-rec-att="staff_members" data-preview-rec-id="${esc(r.id)}" data-preview-att-idx="${idx}" data-ui-tip="Preview stored ID image / document">${ic('eye')}<span data-no-i18n="1">${esc(sideLbl)}</span></button>`;
+          }).join('')}</div>`
+        : `<span class="badge badge-neutral">No ID Stored</span>`;
+      const monoTxt = regNameMonogram(r.name || r.staff || 'S');
+      return `
+        <tr class="rrow${isInactive ? ' is-ended-row' : ''}" data-rkey="staff_members" data-rid="${esc(r.id)}">
+          <td>
+            <b class="reg-primary-name" data-monogram="${esc(monoTxt)}" data-no-i18n="1">${esc(r.name || r.staff || '')}</b>
+            ${r.full_name_ar ? `<span class="sidv-table-sub" dir="rtl" data-no-i18n="1">${esc(r.full_name_ar)}</span>` : ''}
+          </td>
+          <td>
+            ${r.father_name ? `<span data-no-i18n="1">${esc(r.father_name)}</span>` : '<span class="cell-empty">—</span>'}
+            ${r.father_name_ar ? `<span class="sidv-table-sub" dir="rtl" data-no-i18n="1">${esc(r.father_name_ar)}</span>` : ''}
+          </td>
+          <td>
+            ${r.nationality ? `<span>${esc(r.nationality)}</span>` : '<span class="cell-empty">—</span>'}
+            ${r.nationality_ar ? `<span class="sidv-table-sub" dir="rtl" data-no-i18n="1">${esc(r.nationality_ar)}</span>` : ''}
+          </td>
+          <td>${dobDisplay}</td>
+          <td>${idMetaLines || '<span class="cell-empty">—</span>'}</td>
+          <td>${permitLines}</td>
+          <td>${filesHtml}</td>
+          <td>
+            ${r.company ? coBadge(r.company) : ''}
+            ${r.role ? `<span class="sidv-table-sub" data-no-i18n="1">${esc(r.role)}</span>` : ''}
+          </td>
+          <td class="r" style="white-space:nowrap">
+            ${canEdit ? `<button type="button" class="btn btn-sm btn-brass" data-open-staff-id-scan="${esc(r.id)}">${ic('camera')} ${atts.length ? 'Update ID' : 'Scan ID'}</button>` : ''}
+            <button type="button" class="btn btn-sm btn-ghost-bar" data-inspect-table="staff_members" data-inspect-id="${esc(r.id)}">360°</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+    return `
+      <div class="table-wrap">
+        <table class="ledger-table" id="staffIdsVaultTable">
+          <thead>
+            <tr>
+              <th>Staff Member</th>
+              <th>Father's Name</th>
+              <th>Nationality</th>
+              <th>DOB / Birth Year</th>
+              <th>Civil ID &amp; Registry</th>
+              <th>Permits &amp; NSSF</th>
+              <th>Stored ID Files</th>
+              <th>BU &amp; Role</th>
+              <th class="r">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${bodyHtml || emptyRow(9, 'No staff IDs match the active filter.')}
+            ${showMoreRow('staff_ids_vault', filteredRows.length, 9)}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderStaffIdsVaultView() {
+    const canEdit = canEnterForm('staff');
+    const baseRows = _staffIdsVaultScopedRows();
+    const filteredRows = _staffIdsVaultFilterRows(baseRows);
+
+    let storedFilesTotal = 0;
+    let withIdCount = 0;
+    let missingScanCount = 0;
+    let missingArOrFatherCount = 0;
+    let expiringOrExpiredCount = 0;
+    baseRows.forEach(r => {
+      const atts = getRecordAttachmentsList('staff_members', r);
+      const isInactive = /ended|closed|terminated|inactive|cancelled/i.test(String(r.status || 'Active'));
+      if (atts.length > 0) {
+        withIdCount++;
+        storedFilesTotal += atts.length;
+      } else if (!isInactive) {
+        missingScanCount++;
+      }
+      if (!isInactive && (!String(r.full_name_ar || '').trim() || !String(r.father_name || '').trim())) {
+        missingArOrFatherCount++;
+      }
+      const comp = evaluateStaffComplianceRow(r, SEED);
+      if (comp && (comp.tier === 'critical' || comp.tier === 'warning')) expiringOrExpiredCount++;
+    });
+
+    const chipKey = String((STATE && STATE.staffIdsVaultChip) || 'all');
+    const chipBtn = (k, lbl, cnt) => `<button type="button" class="filter-chip ${chipKey === k ? 'active' : ''}" data-staff-id-vault-chip="${esc(k)}">${lbl} <span class="badge" data-no-i18n="1">${fmtNum(cnt)}</span></button>`;
+    const storedCnt = baseRows.filter(r => getRecordAttachmentsList('staff_members', r).length > 0).length;
+    const arCnt = baseRows.filter(r => Boolean(String(r.full_name_ar || '').trim())).length;
+    const foreignCnt = baseRows.filter(r => Boolean(r.nationality && !/leban/i.test(String(r.nationality)))).length;
+    const wdHtml = renderStaffPermitWatchdogStripHtml({ scope: 'reg_staff', staffRows: baseRows });
+    const searchVal = String((STATE && (STATE.staffIdsVaultSearch != null ? STATE.staffIdsVaultSearch : STATE.search)) || '');
+
+    return `
+      <div class="cockpit-banner has-insights">
+        <div class="cockpit-pills insight-grid">
+          ${insightCard({ k: 'Staff in Scope', v: fmtNum(baseRows.length), sub: `${fmtNum(withIdCount)} with ID on file`, tone: 'info' })}
+          ${insightCard({ k: 'Stored ID Files', v: fmtNum(storedFilesTotal), sub: 'Permanent HR Vault (R2 / D1 · Isolated from AP)', tone: 'ok' })}
+          ${insightCard({ k: 'Missing ID Scan', v: fmtNum(missingScanCount), sub: 'Active staff without scanned ID yet', tone: missingScanCount > 0 ? 'warn' : 'ok' })}
+          ${insightCard({ k: 'Arabic / Father Gap', v: fmtNum(missingArOrFatherCount), sub: 'Missing Arabic name or Father\'s Name', tone: missingArOrFatherCount > 0 ? 'warn' : 'ok' })}
+          ${insightCard({ k: 'Permits Due / Expired', v: fmtNum(expiringOrExpiredCount), sub: 'ID, Work Permit or Residency expiring <=30d', tone: expiringOrExpiredCount > 0 ? 'crit' : 'ok' })}
+        </div>
+      </div>
+      ${wdHtml}
+      <div class="panel-card" id="staffIdsVaultPanel" data-table="staff_members">
+        <div class="panel-hdr">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong>${ic('reg_staff_ids')} Staff IDs &amp; Permits Vault</strong>
+            <span class="badge badge-info" id="staffIdsVaultCountPill" data-no-i18n="1">${fmtNum(filteredRows.length)} / ${fmtNum(baseRows.length)}</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            ${canOpenFatherBackfill() ? `<button type="button" class="btn btn-sm btn-ghost-bar" data-open-father-backfill="1">${ic('reg_staff')} Father's Name Backfill</button>` : ''}
+            ${exportBtn('staffIdsVaultPanel', 'staff_members')}
+            ${canEdit ? `<button type="button" class="btn btn-brass" id="staffIdsVaultOpenScanBtn" data-open-staff-id-scan="">${ic('camera')} + Smart Scan ID / Permit</button>` : ''}
+          </div>
+        </div>
+        <div class="table-toolbar" style="flex-wrap:wrap;gap:8px">
+          <div class="search-box" style="min-width:240px;flex:1">
+            ${ic('search')}
+            <input type="text" id="staffIdsVaultSearchInp" value="${esc(searchVal)}" placeholder="Search staff name, Arabic name, ID #, NSSF, permit, civil registry..." autocomplete="off">
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${chipBtn('all', 'All Staff', baseRows.length)}
+            ${chipBtn('stored', 'ID Stored', storedCnt)}
+            ${chipBtn('missing', 'Missing ID Scan', missingScanCount)}
+            ${chipBtn('arabic', 'Arabic Linked', arCnt)}
+            ${chipBtn('expiring', 'Expiring / Expired', expiringOrExpiredCount)}
+            ${chipBtn('foreign', 'Foreign National', foreignCnt)}
+          </div>
+        </div>
+        <div id="staffIdsVaultTableWrap">
+          ${_renderStaffIdsVaultTableBodyHtml(filteredRows)}
+        </div>
+      </div>
+    `;
+  }
+
+  function _staffIdScanDraftFromMerged(merged, matchedStaff) {
+    const m = merged || {};
+    const existingName = matchedStaff ? String(matchedStaff.name || matchedStaff.staff || '').trim() : '';
+    return {
+      preservedName: existingName,
+      latinName: existingName || String(m.fullNameLatin || '').trim(),
+      fullNameAr: String(m.fullNameArabic || (matchedStaff && matchedStaff.full_name_ar) || '').trim(),
+      fatherName: String(m.fatherNameLatin || (matchedStaff && matchedStaff.father_name) || '').trim(),
+      fatherNameAr: String(m.fatherNameArabic || (matchedStaff && matchedStaff.father_name_ar) || '').trim(),
+      motherName: String(m.motherNameLatin || (matchedStaff && matchedStaff.mother_name) || '').trim(),
+      motherNameAr: String(m.motherNameArabic || (matchedStaff && matchedStaff.mother_name_ar) || '').trim(),
+      dob: String(m.dob || (matchedStaff && matchedStaff.dob) || '').slice(0, 10),
+      birthYear: String(m.birthYear || (m.dob ? String(m.dob).slice(0, 4) : '') || (matchedStaff && matchedStaff.birth_year) || '').replace(/\D+/g, '').slice(0, 4),
+      nationality: String(m.nationalityLatin || (matchedStaff && matchedStaff.nationality) || '').trim(),
+      nationalityAr: String(m.nationalityArabic || (matchedStaff && matchedStaff.nationality_ar) || '').trim(),
+      docKind: String(m.docKind || (matchedStaff && matchedStaff.id_doc_kind) || 'lebanese_id').trim(),
+      reference: String(m.idNumber || (matchedStaff && matchedStaff.reference) || '').trim(),
+      civilRegNo: String(m.civilRegistryNumber || (matchedStaff && matchedStaff.civil_registry_no) || '').trim(),
+      civilRegPlace: String(m.civilRegistryPlace || (matchedStaff && matchedStaff.civil_registry_place) || '').trim(),
+      maritalStatus: String(m.maritalStatus || (matchedStaff && matchedStaff.marital_status) || '').trim(),
+      nssfNo: String(m.nssfNumber || (matchedStaff && matchedStaff.nssf_no) || '').trim(),
+      idExpiryDate: String(m.idExpiryDate || (matchedStaff && matchedStaff.id_expiry_date) || '').slice(0, 10),
+      workPermitNo: String(m.workPermitNumber || (matchedStaff && matchedStaff.work_permit_no) || '').trim(),
+      workPermitExpiry: String(m.workPermitExpiryDate || (matchedStaff && matchedStaff.work_permit_expiry) || '').slice(0, 10),
+      residencyNo: String(m.residencyNumber || (matchedStaff && matchedStaff.residency_no) || '').trim(),
+      residencyExpiry: String(m.residencyExpiryDate || (matchedStaff && matchedStaff.residency_expiry) || '').slice(0, 10),
+      company: String((matchedStaff && matchedStaff.company) || STAFF_ID_SCAN_MODAL_STATE.defaultCompany || defaultEntryCompany() || 'WTC').trim(),
+      role: String((matchedStaff && matchedStaff.role) || (typeof getFrequencyRankedRolesForEnrol === 'function' ? (getFrequencyRankedRolesForEnrol(defaultEntryCompany())[0] || '') : '') || 'General Labour').trim(),
+      phone: String((matchedStaff && matchedStaff.phone) || '').trim()
+    };
+  }
+
+  function _staffPoolFrequencyRanked(activeCo) {
+    ensureStaffMembersSeeded();
+    const pool = ((SEED.records && SEED.records.staff_members) || []).filter(r => r && !r.voided && !r.archived && isStaffMemberAllowedForSeat(r, SEED));
+    const freqMap = new Map();
+    ['attendance', 'salaries', 'sales_tickets', 'employments'].forEach(tk => {
+      ((SEED.records && SEED.records[tk]) || []).forEach(row => {
+        if (!row || row.voided) return;
+        const nm = norm(row.staff || row.driver || row.name || '');
+        if (nm) freqMap.set(nm, (freqMap.get(nm) || 0) + 1);
+      });
+    });
+    const actNorm = norm(activeCo || '');
+    return pool.slice().sort((a, b) => {
+      const aCo = actNorm && norm(a.company || '') === actNorm ? 1 : 0;
+      const bCo = actNorm && norm(b.company || '') === actNorm ? 1 : 0;
+      if (bCo !== aCo) return bCo - aCo;
+      const aAct = !/ended|closed|terminated|inactive|cancelled/i.test(String(a.status || 'Active')) ? 1 : 0;
+      const bAct = !/ended|closed|terminated|inactive|cancelled/i.test(String(b.status || 'Active')) ? 1 : 0;
+      if (bAct !== aAct) return bAct - aAct;
+      const fDiff = (freqMap.get(norm(b.name || b.staff || '')) || 0) - (freqMap.get(norm(a.name || a.staff || '')) || 0);
+      return fDiff || String(a.name || '').localeCompare(String(b.name || ''));
+    });
+  }
+
+  async function scanAndMatchStaffIdFile(fileOrSpec, opts = {}) {
+    if (!window.MFG_SMART_SCAN || typeof window.MFG_SMART_SCAN.scanIdentityCard !== 'function') {
+      throw new Error('Smart ID Scanner module not available');
+    }
+    const activeCo = (opts && opts.company) || defaultEntryCompany() || '';
+    const frontRes = await window.MFG_SMART_SCAN.scanIdentityCard(fileOrSpec, Object.assign({ company: activeCo, ocrLang: 'ara+eng' }, opts));
+    const staffPool = _staffPoolFrequencyRanked(activeCo);
+    let backRes = null;
+    if (opts && opts.backFileOrSpec) {
+      backRes = await window.MFG_SMART_SCAN.scanIdentityCard(opts.backFileOrSpec, Object.assign({ company: activeCo, ocrLang: 'ara+eng' }, opts));
+    }
+    const mergedRes = backRes && window.MFG_SMART_SCAN.mergeTwoSidedIdentityScans
+      ? window.MFG_SMART_SCAN.mergeTwoSidedIdentityScans(frontRes, backRes)
+      : Object.assign({}, frontRes);
+    if (Array.isArray(mergedRes.attObjs)) {
+      mergedRes.attObjs.forEach((a, idx) => {
+        if (!a || typeof a !== 'object') return;
+        a.side = idx === 1 ? 'back' : (a.side || 'front');
+        a.is_id_doc = true;
+        a.doc_scope = 'hr_id';
+        a.from_id_scan = true;
+      });
+    }
+    let forcedStaff = null;
+    if (opts && opts.staffId) {
+      forcedStaff = staffPool.find(s => String(s.id) === String(opts.staffId)) || null;
+    }
+    const matchInfo = (window.MFG_SMART_SCAN && typeof window.MFG_SMART_SCAN.matchIdentityScanToStaff === 'function')
+      ? window.MFG_SMART_SCAN.matchIdentityScanToStaff(mergedRes, staffPool, { activeCompany: activeCo })
+      : { bestMatch: null, score: 0, candidates: [] };
+    if (forcedStaff && (!matchInfo.bestMatch || String(matchInfo.bestMatch.id) !== String(forcedStaff.id))) {
+      matchInfo.bestMatch = forcedStaff;
+      matchInfo.score = Math.max(matchInfo.score || 0, 1.0);
+      matchInfo.matchType = 'selected';
+      matchInfo.reason = 'Preselected Staff';
+    }
+    return { frontRes, backRes, mergedRes, matchInfo, staffPool };
+  }
+
+  function closeStaffIdSmartScanModal() {
+    _clearUnsavedStaffIdBlobs();
+    STAFF_ID_SCAN_MODAL_STATE.open = false;
+    STAFF_ID_SCAN_MODAL_STATE.busy = false;
+    if (STAFF_ID_SCAN_MODAL_STATE.keyHandler) {
+      document.removeEventListener('keydown', STAFF_ID_SCAN_MODAL_STATE.keyHandler);
+      STAFF_ID_SCAN_MODAL_STATE.keyHandler = null;
+    }
+    if (STAFF_ID_SCAN_MODAL_STATE.pasteHandler) {
+      document.removeEventListener('paste', STAFF_ID_SCAN_MODAL_STATE.pasteHandler);
+      STAFF_ID_SCAN_MODAL_STATE.pasteHandler = null;
+    }
+    const modal = $('staffIdScanModal');
+    if (modal) modal.hidden = true;
+    document.body.classList.remove('modal-open');
+  }
+
+  function _readStaffIdModalDraftFromDom(card) {
+    if (!card || !card.draft) return;
+    const readVal = id => {
+      const el = $(id);
+      return el ? String(el.value || '').trim() : '';
+    };
+    const d = card.draft;
+    if ($('sidvModeSelect')) card.mode = $('sidvModeSelect').value === 'new' ? 'new' : 'existing';
+    if ($('sidvStaffSelect') && card.mode === 'existing') card.selectedStaffId = $('sidvStaffSelect').value || '';
+    if ($('sidvOverrideNameChk')) card.overrideLatinName = Boolean($('sidvOverrideNameChk').checked);
+    if ($('sidvLatinNameInp')) d.latinName = readVal('sidvLatinNameInp');
+    if ($('sidvFullArInp')) d.fullNameAr = readVal('sidvFullArInp');
+    if ($('sidvFatherLatInp')) d.fatherName = readVal('sidvFatherLatInp');
+    if ($('sidvFatherArInp')) d.fatherNameAr = readVal('sidvFatherArInp');
+    if ($('sidvMotherArInp')) d.motherNameAr = readVal('sidvMotherArInp');
+    if ($('sidvDobInp')) d.dob = readVal('sidvDobInp');
+    if ($('sidvBirthYearInp')) d.birthYear = readVal('sidvBirthYearInp').replace(/\D+/g, '').slice(0, 4);
+    if ($('sidvNatLatInp')) d.nationality = readVal('sidvNatLatInp');
+    if ($('sidvNatArInp')) d.nationalityAr = readVal('sidvNatArInp');
+    if ($('sidvDocKindSel')) d.docKind = readVal('sidvDocKindSel') || 'lebanese_id';
+    if ($('sidvRefInp')) d.reference = readVal('sidvRefInp');
+    if ($('sidvCivilNoInp')) d.civilRegNo = readVal('sidvCivilNoInp');
+    if ($('sidvCivilPlaceInp')) d.civilRegPlace = readVal('sidvCivilPlaceInp');
+    if ($('sidvMaritalSel')) d.maritalStatus = readVal('sidvMaritalSel');
+    if ($('sidvNssfInp')) d.nssfNo = readVal('sidvNssfInp');
+    if ($('sidvIdExpInp')) d.idExpiryDate = readVal('sidvIdExpInp');
+    if ($('sidvWpNoInp')) d.workPermitNo = readVal('sidvWpNoInp');
+    if ($('sidvWpExpInp')) d.workPermitExpiry = readVal('sidvWpExpInp');
+    if ($('sidvResNoInp')) d.residencyNo = readVal('sidvResNoInp');
+    if ($('sidvResExpInp')) d.residencyExpiry = readVal('sidvResExpInp');
+    if ($('sidvBuSel')) d.company = readVal('sidvBuSel');
+    if ($('sidvRoleSel')) d.role = readVal('sidvRoleSel');
+    if ($('sidvPhoneInp')) d.phone = readVal('sidvPhoneInp');
+  }
+
+  function _renderStaffIdScanModalBody() {
+    const modal = $('staffIdScanModal');
+    if (!modal) return;
+    const S = STAFF_ID_SCAN_MODAL_STATE;
+    const cards = S.cards || [];
+    const activeIdx = Math.max(0, Math.min(S.activeIdx, Math.max(0, cards.length - 1)));
+    S.activeIdx = activeIdx;
+    const card = cards[activeIdx] || null;
+    const staffPool = _staffPoolFrequencyRanked(S.defaultCompany);
+    const matchedStaff = card && card.mode === 'existing' && card.selectedStaffId
+      ? (staffPool.find(s => String(s.id) === String(card.selectedStaffId)) || null)
+      : null;
+
+    const allowedCos = allowedCompanyNames();
+    const buList = (allowedCos && allowedCos.length ? allowedCos : getCompanyCatalog().map(c => c.name));
+    const rolesList = (typeof getFrequencyRankedRolesForEnrol === 'function' ? getFrequencyRankedRolesForEnrol((card && card.draft && card.draft.company) || buList[0] || 'WTC') : []).slice();
+    if (!rolesList.includes('General Labour')) rolesList.push('General Labour');
+
+    let sameNameWarning = '';
+    if (card && card.mode === 'new' && card.draft && card.draft.latinName) {
+      const dupHit = findActiveSameNameInCompany(card.draft.latinName, card.draft.company || buList[0]);
+      if (dupHit) {
+        const sug = typeof suggestDistinctStaffName === 'function' ? suggestDistinctStaffName(card.draft.latinName, card.draft.fatherName) : `${card.draft.latinName} (2)`;
+        sameNameWarning = `<div class="staff-same-name-box"><b>Active staff "${esc(dupHit.staff || card.draft.latinName)}" already exists in ${esc(card.draft.company || '')}.</b> Switch to "Match Existing Staff" to update them, or disambiguate the name (e.g. <span data-no-i18n="1">${esc(sug)}</span>).</div>`;
+      }
+    }
+
+    const queueBarHtml = cards.length > 1 ? `
+      <div class="sidv-queue-bar">
+        <span class="badge badge-info" data-no-i18n="1">Card ${activeIdx + 1} / ${cards.length}</span>
+        ${cards.map((c, i) => `<button type="button" class="filter-chip ${i === activeIdx ? 'active' : ''}" data-sidv-idx="${i}" data-no-i18n="1">${i + 1}. ${esc((c.draft && (c.draft.latinName || c.draft.fullNameAr)) || c.frontFileName || 'Card')}${c.saved ? ' ✓' : ''}</button>`).join('')}
+      </div>
+    ` : '';
+
+    let mainSectionHtml = `<div class="muted" style="padding:18px;text-align:center">Upload, drop, paste (Ctrl+V), snap with camera, scan from phone QR, or test with a sample ID card above.</div>`;
+    if (card) {
+      const d = card.draft;
+      const m = card.mergedRes || {};
+      const atts = Array.isArray(m.attObjs) && m.attObjs.length ? m.attObjs : (m.attObj ? [m.attObj] : []);
+      const cands = (card.matchInfo && card.matchInfo.candidates) || [];
+      const isArOnly = Boolean(m.isArabicOnlySource);
+      const arNoticeHtml = isArOnly ? `
+        <div class="sidv-ar-notice" id="sidvArabicOnlyNotice">
+          ${ic('info')}
+          <div>
+            ${card.mode === 'existing' && matchedStaff
+              ? `<strong>Arabic-Only ID Card:</strong> Canonical Latin name <b data-no-i18n="1">${esc(matchedStaff.name)}</b> is locked and preserved so contracts, attendance punches, and payroll stay linked cleanly.`
+              : `<strong>Arabic-Only ID Card:</strong> Latin name <b data-no-i18n="1">${esc(d.latinName || '')}</b> was transliterated from Arabic script. Verify the preferred Latin spelling before creating a new staff profile.`}
+          </div>
+        </div>
+      ` : '';
+
+      const candPillsHtml = cands.length ? `
+        <div class="sidv-cand-list">
+          ${cands.slice(0, 4).map(c => `<button type="button" class="filter-chip ${card.mode === 'existing' && String(card.selectedStaffId) === String(c.id) ? 'active' : ''}" data-sidv-pick-staff="${esc(c.id)}" data-no-i18n="1">${esc(c.name)} (${Math.round((c.score || 0) * 100)}% · ${esc(c.reason)})</button>`).join('')}
+        </div>
+      ` : '';
+
+      mainSectionHtml = `
+        ${arNoticeHtml}
+        <div class="sidv-modal-grid">
+          <div class="sidv-preview-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px;flex-wrap:wrap">
+              <span class="badge badge-ok" data-no-i18n="1">${esc(_idDocKindBadgeText(d.docKind))}${Number(m.sidesCaptured || 0) >= 2 ? ' · 2 Sides' : ''}</span>
+              <span class="badge badge-info">HR Vault (hr_id)</span>
+            </div>
+            <div class="sidv-preview-imgs">
+              ${atts.map((a, i) => {
+                const src = a && (a.data_url || a.data || resolveDocDataUrl(a));
+                return src ? `<div><small class="muted" data-no-i18n="1">${a.side === 'back' ? 'Back Side' : (i === 1 ? 'Back Side' : 'Front Side')}</small><img src="${esc(src)}" alt="${esc(a.file_name || a.name || 'ID')}"></div>` : '';
+              }).join('')}
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+              <button type="button" class="btn btn-sm" id="sidvAddBackBtn" ${S.busy ? 'disabled' : ''}>${ic('camera')} ${card.backRes ? 'Replace Back Side' : '+ Scan / Upload Back Side'}</button>
+              <button type="button" class="btn btn-sm btn-ghost-bar" id="sidvSampleBackBtn" ${S.busy ? 'disabled' : ''}>Sample Back</button>
+              <input type="file" id="sidvBackFileInp" accept="image/*,.pdf,.svg" hidden>
+            </div>
+          </div>
+
+          <div>
+            <div class="form-grid-2" style="margin-bottom:10px">
+              <div class="form-field">
+                <label for="sidvModeSelect">Target Action</label>
+                <select id="sidvModeSelect" class="kiosk-select" data-native-select="1">
+                  <option value="existing" ${card.mode === 'existing' ? 'selected' : ''}>Match &amp; Update Existing Staff Member</option>
+                  <option value="new" ${card.mode === 'new' ? 'selected' : ''}>Create New Staff Member</option>
+                </select>
+              </div>
+              ${card.mode === 'existing' ? `
+                <div class="form-field">
+                  <label for="sidvStaffSelect">Matched Staff Member</label>
+                  <select id="sidvStaffSelect" class="kiosk-select" data-native-select="1">
+                    <option value="">Select staff member...</option>
+                    ${staffPool.map(s => `<option value="${esc(s.id)}" ${String(card.selectedStaffId) === String(s.id) ? 'selected' : ''} data-no-i18n="1">${esc(s.name || s.staff || '')}${s.full_name_ar ? ` · ${esc(s.full_name_ar)}` : ''}${s.company ? ` (${esc(s.company)})` : ''}</option>`).join('')}
+                  </select>
+                </div>
+              ` : `
+                <div class="form-field">
+                  <label for="sidvBuSel">Business Unit *</label>
+                  <select id="sidvBuSel" class="kiosk-select" data-native-select="1">
+                    ${buList.map(c => `<option value="${esc(c)}" ${norm(d.company) === norm(c) ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+                  </select>
+                </div>
+              `}
+            </div>
+            ${candPillsHtml}
+            ${sameNameWarning}
+            <div class="form-grid-3" style="margin-top:8px">
+              <div class="form-field">
+                <label for="sidvLatinNameInp">${card.mode === 'existing' ? 'Canonical Latin Name (Locked)' : 'Full Name (Latin) *'}</label>
+                <input type="text" id="sidvLatinNameInp" value="${esc(d.latinName)}" ${(card.mode === 'existing' && matchedStaff && !card.overrideLatinName) ? 'readonly' : ''} autocomplete="off">
+                ${card.mode === 'existing' && matchedStaff ? `<label style="display:flex;align-items:center;gap:5px;margin-top:4px;font-size:11px;color:var(--muted)"><input type="checkbox" id="sidvOverrideNameChk" ${card.overrideLatinName ? 'checked' : ''}> Rename canonical Latin name</label>` : ''}
+              </div>
+              <div class="form-field">
+                <label for="sidvFullArInp">Full Name (Arabic)</label>
+                <input type="text" id="sidvFullArInp" dir="rtl" value="${esc(d.fullNameAr)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvDocKindSel">Document Type</label>
+                <select id="sidvDocKindSel" class="kiosk-select" data-native-select="1">
+                  ${[['lebanese_id', 'Lebanese ID'], ['syrian_id', 'Syrian ID'], ['nssf_card', 'NSSF Card'], ['civil_extract', 'Civil Extract'], ['work_permit', 'Work Permit'], ['residency_permit', 'Residency Permit'], ['passport', 'Passport'], ['id_card', 'Other ID Card']].map(([kv, kl]) => `<option value="${kv}" ${d.docKind === kv ? 'selected' : ''}>${kl}</option>`).join('')}
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="sidvFatherLatInp">Father's Name</label>
+                <input type="text" id="sidvFatherLatInp" value="${esc(d.fatherName)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvFatherArInp">Father's Name (Arabic)</label>
+                <input type="text" id="sidvFatherArInp" dir="rtl" value="${esc(d.fatherNameAr)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvMotherArInp">Mother's Name (Arabic)</label>
+                <input type="text" id="sidvMotherArInp" dir="rtl" value="${esc(d.motherNameAr)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvNatLatInp">Nationality</label>
+                <input type="text" id="sidvNatLatInp" value="${esc(d.nationality)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvDobInp">Date of Birth</label>
+                <input type="date" id="sidvDobInp" value="${esc(d.dob)}">
+              </div>
+              <div class="form-field">
+                <label for="sidvBirthYearInp">Birth Year (if DOB absent)</label>
+                <input type="text" id="sidvBirthYearInp" maxlength="4" value="${esc(d.birthYear)}" placeholder="YYYY">
+              </div>
+              <div class="form-field">
+                <label for="sidvRefInp">Civil ID / Document #</label>
+                <input type="text" id="sidvRefInp" value="${esc(d.reference)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvCivilNoInp">Civil Registry #</label>
+                <input type="text" id="sidvCivilNoInp" value="${esc(d.civilRegNo)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvCivilPlaceInp">Place of Registration</label>
+                <input type="text" id="sidvCivilPlaceInp" value="${esc(d.civilRegPlace)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvMaritalSel">Marital Status</label>
+                <select id="sidvMaritalSel" class="kiosk-select" data-native-select="1">
+                  ${['', 'Single', 'Married', 'Divorced', 'Widowed'].map(mv => `<option value="${mv}" ${d.maritalStatus === mv ? 'selected' : ''}>${mv || '—'}</option>`).join('')}
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="sidvNssfInp">NSSF Registration #</label>
+                <input type="text" id="sidvNssfInp" value="${esc(d.nssfNo)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvIdExpInp">ID Expiry Date</label>
+                <input type="date" id="sidvIdExpInp" value="${esc(d.idExpiryDate)}">
+              </div>
+              <div class="form-field">
+                <label for="sidvWpNoInp">Work Permit #</label>
+                <input type="text" id="sidvWpNoInp" value="${esc(d.workPermitNo)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvWpExpInp">Work Permit Expiry</label>
+                <input type="date" id="sidvWpExpInp" value="${esc(d.workPermitExpiry)}">
+              </div>
+              <div class="form-field">
+                <label for="sidvResNoInp">Residency #</label>
+                <input type="text" id="sidvResNoInp" value="${esc(d.residencyNo)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvResExpInp">Residency Expiry</label>
+                <input type="date" id="sidvResExpInp" value="${esc(d.residencyExpiry)}">
+              </div>
+              ${card.mode === 'new' ? `
+                <div class="form-field">
+                  <label for="sidvRoleSel">Role *</label>
+                  <select id="sidvRoleSel" class="kiosk-select" data-native-select="1">
+                    ${rolesList.map(rn => `<option value="${esc(rn)}" ${norm(d.role) === norm(rn) ? 'selected' : ''}>${esc(rn)}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="sidvPhoneInp">Phone</label>
+                  <input type="tel" id="sidvPhoneInp" value="${esc(d.phone)}" placeholder="+961 ...">
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    modal.innerHTML = `
+      <div class="modal-card fb-modal-card" style="max-width:980px">
+        <div class="modal-head">
+          <div>
+            <div class="modal-title">${ic('reg_staff_ids')} Smart Scan ID &amp; Permits</div>
+            <div class="modal-sub">Scan bilingual or Arabic-only IDs (Front + Back), match existing staff safely without breaking canonical Latin names, and store encrypted HR files separately from AP.</div>
+          </div>
+          <button type="button" class="icon-btn" id="sidvCloseBtn" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="sidv-dropzone" id="sidvDropZone">
+            <div>
+              <strong>Scan, Upload, Drop or Paste ID Cards</strong>
+              <div class="muted" style="font-size:12px">Supports 1-sided or 2-sided cards, Arabic-only IDs &amp; batch multi-file uploads</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn btn-primary btn-sm" id="sidvCamBtn" ${S.busy ? 'disabled' : ''}>${ic('camera')} Camera</button>
+              <button type="button" class="btn btn-sm" id="sidvUploadBtn" ${S.busy ? 'disabled' : ''}>${ic('upload')} Upload IDs (Batch)</button>
+              <button type="button" class="btn btn-sm" id="sidvPhoneQrBtn" ${S.busy ? 'disabled' : ''}>${ic('qr')} Phone QR</button>
+              <button type="button" class="btn btn-ghost-bar btn-sm" id="sidvSampleBiBtn" ${S.busy ? 'disabled' : ''}>Sample Bilingual ID</button>
+              <button type="button" class="btn btn-ghost-bar btn-sm" id="sidvSampleArBtn" ${S.busy ? 'disabled' : ''}>Sample Arabic-Only ID</button>
+              <input type="file" id="sidvFrontFilesInp" accept="image/*,.pdf,.svg" multiple hidden>
+            </div>
+          </div>
+          ${queueBarHtml}
+          <div id="sidvMainContent">${mainSectionHtml}</div>
+        </div>
+        <div class="modal-foot">
+          <span class="muted" id="sidvStatusMsg">${S.busy ? 'Scanning & matching ID...' : (card ? 'Ready to save into HR Vault' : 'Waiting for ID scan')}</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn" id="sidvCancelBtn">Close</button>
+            <button type="button" class="btn btn-primary" id="sidvSaveBtn" ${(!card || S.busy) ? 'disabled' : ''}>Save to HR Vault</button>
+          </div>
+        </div>
+      </div>
+    `;
+    if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(modal);
+
+    const addFilesToQueue = async items => {
+      if (!items || !items.length || S.busy) return;
+      S.busy = true;
+      _renderStaffIdScanModalBody();
+      try {
+        for (const it of items) {
+          const pack = await scanAndMatchStaffIdFile(it, { staffId: S.preselectStaffId, company: S.defaultCompany });
+          const matched = pack.matchInfo && pack.matchInfo.bestMatch;
+          const cardObj = {
+            uid: uid('sidc'),
+            frontFileName: pack.mergedRes.fileName || 'ID_Front',
+            frontRes: pack.frontRes,
+            backRes: pack.backRes,
+            mergedRes: pack.mergedRes,
+            matchInfo: pack.matchInfo,
+            mode: (S.preselectStaffId || matched) ? 'existing' : 'new',
+            selectedStaffId: S.preselectStaffId || (matched ? String(matched.id) : ''),
+            overrideLatinName: false,
+            draft: _staffIdScanDraftFromMerged(pack.mergedRes, matched),
+            saved: false
+          };
+          S.cards.push(cardObj);
+          S.activeIdx = S.cards.length - 1;
+        }
+      } catch (err) {
+        toast(`ID scan failed: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+      } finally {
+        S.busy = false;
+        _renderStaffIdScanModalBody();
+      }
+    };
+
+    const attachBackSide = async backSpec => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur || S.busy) return;
+      S.busy = true;
+      _renderStaffIdScanModalBody();
+      try {
+        _readStaffIdModalDraftFromDom(cur);
+        const backRes = await window.MFG_SMART_SCAN.scanIdentityCard(backSpec, { company: cur.draft.company || S.defaultCompany, ocrLang: 'ara+eng' });
+        cur.backRes = backRes;
+        cur.mergedRes = window.MFG_SMART_SCAN.mergeTwoSidedIdentityScans(cur.frontRes || cur.mergedRes, backRes);
+        if (Array.isArray(cur.mergedRes.attObjs)) {
+          cur.mergedRes.attObjs.forEach((a, idx) => {
+            if (!a) return;
+            a.side = idx === 1 ? 'back' : (a.side || 'front');
+            a.is_id_doc = true;
+            a.doc_scope = 'hr_id';
+            a.from_id_scan = true;
+          });
+        }
+        const curPool = _staffPoolFrequencyRanked(S.defaultCompany);
+        const matched = cur.mode === 'existing' && cur.selectedStaffId ? curPool.find(s => String(s.id) === String(cur.selectedStaffId)) : null;
+        const nextDraft = _staffIdScanDraftFromMerged(cur.mergedRes, matched);
+        if (cur.draft.latinName && cur.mode === 'new') nextDraft.latinName = cur.draft.latinName;
+        if (cur.draft.company) nextDraft.company = cur.draft.company;
+        if (cur.draft.role) nextDraft.role = cur.draft.role;
+        cur.draft = nextDraft;
+        toast('Front + Back sides merged.', 'ok');
+      } catch (err) {
+        toast(`Back scan failed: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+      } finally {
+        S.busy = false;
+        _renderStaffIdScanModalBody();
+      }
+    };
+
+    const saveActiveCard = async () => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur || S.busy) return;
+      _readStaffIdModalDraftFromDom(cur);
+      const d = cur.draft;
+      const checkDateField = (val, label) => {
+        const s = String(val || '').trim();
+        if (s && !isValidStrictIsoCalendarDate(s)) {
+          toast(`Invalid ${label}: "${s}". Use a real YYYY-MM-DD calendar date.`, 'err');
+          return false;
+        }
+        return true;
+      };
+      if (!checkDateField(d.dob, 'Date of Birth')
+        || !checkDateField(d.idExpiryDate, 'ID Expiry Date')
+        || !checkDateField(d.workPermitExpiry, 'Work Permit Expiry')
+        || !checkDateField(d.residencyExpiry, 'Residency Expiry')) {
+        return;
+      }
+      const m = cur.mergedRes || {};
+      const scanAtts = (Array.isArray(m.attObjs) && m.attObjs.length ? m.attObjs : (m.attObj ? [m.attObj] : []))
+        .map((a, idx) => Object.assign({}, a, {
+          id: a.id || a._blob_id || `hr-id-${Date.now()}-${idx + 1}`,
+          _blob_id: a._blob_id || a.id || `hr-id-${Date.now()}-${idx + 1}`,
+          doc_scope: 'hr_id',
+          is_id_doc: true,
+          from_id_scan: true,
+          side: a.side || (idx === 1 ? 'back' : 'front')
+        }));
+      S.busy = true;
+      _renderStaffIdScanModalBody();
+      const uploadedNowIds = [];
+      const cleanupUploadedNow = () => {
+        uploadedNowIds.forEach(bid => {
+          if (bid && S.uploadedBlobIds) S.uploadedBlobIds.delete(bid);
+          if (bid) deleteDocBlob(bid);
+        });
+      };
+      try {
+        if (cur.mode === 'new') {
+          if (!d.latinName || d.latinName.trim().length < 2) {
+            toast('Enter the staff member Latin full name (at least 2 characters).', 'err');
+            S.busy = false;
+            _renderStaffIdScanModalBody();
+            return;
+          }
+          const regRes = registerNewStaffFromEnrolStudio({
+            name: d.latinName,
+            company: d.company || defaultEntryCompany(),
+            role: d.role || 'General Labour',
+            phone: d.phone || '',
+            fatherName: d.fatherName,
+            fullNameArabic: d.fullNameAr,
+            fatherNameArabic: d.fatherNameAr,
+            motherName: d.motherName,
+            motherNameArabic: d.motherNameAr,
+            dob: d.dob,
+            birthYear: d.birthYear,
+            nationality: d.nationality,
+            nationalityArabic: d.nationalityAr,
+            reference: d.reference,
+            civilRegistryNumber: d.civilRegNo,
+            civilRegistryPlace: d.civilRegPlace,
+            maritalStatus: d.maritalStatus,
+            idDocKind: d.docKind,
+            nssfNumber: d.nssfNo,
+            idExpiryDate: d.idExpiryDate,
+            workPermitNumber: d.workPermitNo,
+            workPermitExpiryDate: d.workPermitExpiry,
+            residencyNumber: d.residencyNo,
+            residencyExpiryDate: d.residencyExpiry,
+            idAttachments: scanAtts,
+            openCapture: false
+          });
+          if (!regRes || !regRes.ok) {
+            toast((regRes && regRes.error) || 'Could not create staff profile.', 'err');
+            S.busy = false;
+            _renderStaffIdScanModalBody();
+            return;
+          }
+          if (!isDemoScopeActive()) {
+            const targetCo = (regRes.staffRec && regRes.staffRec.company) || d.company || '';
+            await Promise.all(scanAtts.map(a => {
+              if (!a.data_url) return Promise.resolve(null);
+              if (a._blob_id) uploadedNowIds.push(a._blob_id);
+              return putDocBlob(a._blob_id, a.data_url, targetCo, 'hr_id');
+            }));
+            if (STATE._lastEnrolPersistPromise) {
+              const pOut = await STATE._lastEnrolPersistPromise;
+              if (pOut && !pOut.ok && !pOut.deferredForShellUpdate) {
+                cleanupUploadedNow();
+                S.busy = false;
+                _renderStaffIdScanModalBody();
+                return;
+              }
+            }
+          }
+          scanAtts.forEach(a => { if (a._blob_id && S.uploadedBlobIds) S.uploadedBlobIds.delete(a._blob_id); });
+        } else {
+          const targetId = String(cur.selectedStaffId || '').trim();
+          if (!targetId) {
+            toast('Select an existing staff member or switch to Create New Staff Member.', 'err');
+            S.busy = false;
+            _renderStaffIdScanModalBody();
+            return;
+          }
+          ensureStaffMembersSeeded();
+          if (!Array.isArray(STATE.customRecords.staff_members)) STATE.customRecords.staff_members = [];
+          const preSnap = (hasServerApi() && !isDemoScopeActive())
+            ? captureStaffSameNameSnapshot(['staff_members', 'employments', 'freelance_entries'], [])
+            : null;
+          let smTarget = STATE.customRecords.staff_members.find(r => r && String(r.id) === targetId);
+          if (!smTarget) {
+            const sOrig = (SEED.records && SEED.records.staff_members || []).find(r => r && String(r.id) === targetId);
+            if (!sOrig) {
+              toast('Selected staff member was not found.', 'err');
+              S.busy = false;
+              _renderStaffIdScanModalBody();
+              return;
+            }
+            smTarget = Object.assign({}, sOrig, { same_person_confirmed: true });
+            STATE.customRecords.staff_members.unshift(smTarget);
+          }
+          const preTargetCopy = _cloneSameNameSnapRow(smTarget);
+          const prevCanonName = String(smTarget.name || smTarget.staff || '').trim();
+          const nowIso = new Date().toISOString();
+          const whoEmail = (activeUser() && activeUser().email) || '';
+          const nextOverride = (cur.overrideLatinName && d.latinName && d.latinName.trim().length >= 2) ? d.latinName.trim() : '';
+          if (nextOverride && norm(nextOverride) !== norm(prevCanonName)) {
+            const dupRename = findActiveSameNameInCompany(nextOverride, smTarget.company || defaultEntryCompany(), smTarget.id);
+            if (dupRename) {
+              toast(`Cannot rename to "${nextOverride}": another active staff member (${dupRename.staff || nextOverride}) already exists in ${smTarget.company || 'this company'}.`, 'err');
+              S.busy = false;
+              _renderStaffIdScanModalBody();
+              return;
+            }
+            smTarget.name = nextOverride;
+            smTarget.staff = nextOverride;
+          }
+          const applyVal = (k, valStr) => { if (valStr && String(valStr).trim()) smTarget[k] = String(valStr).trim(); };
+          applyVal('full_name_ar', d.fullNameAr);
+          applyVal('father_name', d.fatherName);
+          applyVal('father_name_ar', d.fatherNameAr);
+          applyVal('mother_name', d.motherName);
+          applyVal('mother_name_ar', d.motherNameAr);
+          if (d.dob && isValidStrictIsoCalendarDate(d.dob)) smTarget.dob = d.dob;
+          if (d.birthYear && /^\d{4}$/.test(d.birthYear)) smTarget.birth_year = d.birthYear;
+          applyVal('nationality', d.nationality);
+          applyVal('nationality_ar', d.nationalityAr);
+          applyVal('id_doc_kind', d.docKind);
+          applyVal('reference', d.reference);
+          applyVal('civil_registry_no', d.civilRegNo);
+          applyVal('civil_registry_place', d.civilRegPlace);
+          applyVal('marital_status', d.maritalStatus);
+          applyVal('nssf_no', d.nssfNo);
+          if (d.idExpiryDate && isValidStrictIsoCalendarDate(d.idExpiryDate)) smTarget.id_expiry_date = d.idExpiryDate;
+          applyVal('work_permit_no', d.workPermitNo);
+          if (d.workPermitExpiry && isValidStrictIsoCalendarDate(d.workPermitExpiry)) smTarget.work_permit_expiry = d.workPermitExpiry;
+          applyVal('residency_no', d.residencyNo);
+          if (d.residencyExpiry && isValidStrictIsoCalendarDate(d.residencyExpiry)) smTarget.residency_expiry = d.residencyExpiry;
+          smTarget.modified_by = whoEmail;
+          smTarget.modified_at = nowIso;
+          smTarget.updated_at = nowIso;
+
+          const existingAtts = parseAttachmentsArray(smTarget.attachments).slice();
+          scanAtts.forEach(sa => {
+            const exSideIdx = existingAtts.findIndex(ea => ea && ((sa.side && ea.side === sa.side) || (sa._blob_id && ea._blob_id === sa._blob_id) || (ea.file_name === sa.file_name && ea.file_size === sa.file_size)));
+            if (exSideIdx >= 0) existingAtts[exSideIdx] = sa;
+            else existingAtts.push(sa);
+          });
+          smTarget.attachments = existingAtts;
+          syncRecordAttachmentsToDocumentVault('staff_members', smTarget);
+          const sSeedIdx = (SEED.records.staff_members || []).findIndex(r => r && String(r.id) === String(smTarget.id));
+          if (sSeedIdx >= 0) Object.assign(SEED.records.staff_members[sSeedIdx], smTarget);
+
+          const extraHrPosts = [];
+          if (nextOverride && prevCanonName && norm(nextOverride) !== norm(prevCanonName)) {
+            const smCoNorm = norm(canonCompany(smTarget.company || 'WTC'));
+            const stIdStr = String(smTarget.id || '').trim();
+            ['employments', 'freelance_entries', 'staff_assignments'].forEach(relTbl => {
+              if (!Array.isArray(STATE.customRecords[relTbl])) STATE.customRecords[relTbl] = [];
+              const seenRel = new Set();
+              const renameRelRow = rr => {
+                if (!rr || rr.voided) return false;
+                const bySid = Boolean(stIdStr && String(rr.staff_id || '').trim() === stIdStr);
+                const byName = norm(rr.staff || '') === norm(prevCanonName) && (!rr.company || norm(canonCompany(rr.company)) === smCoNorm);
+                if (!bySid && !byName) return false;
+                if (norm(rr.staff || '') === norm(nextOverride)) return false;
+                rr.staff = nextOverride;
+                rr.modified_by = whoEmail;
+                rr.modified_at = nowIso;
+                rr.updated_at = nowIso;
+                return true;
+              };
+              STATE.customRecords[relTbl].forEach(cr => {
+                if (renameRelRow(cr)) {
+                  if (cr.id != null) seenRel.add(String(cr.id));
+                  const sr = (SEED.records[relTbl] || []).find(x => x && String(x.id) === String(cr.id));
+                  if (sr) Object.assign(sr, cr);
+                  extraHrPosts.push([relTbl, Object.assign({}, cr)]);
+                }
+              });
+              (SEED.records[relTbl] || []).forEach(sr => {
+                if (!sr || (sr.id != null && seenRel.has(String(sr.id)))) return;
+                const cl = Object.assign({}, sr);
+                if (renameRelRow(cl)) {
+                  STATE.customRecords[relTbl].unshift(cl);
+                  Object.assign(sr, cl);
+                  extraHrPosts.push([relTbl, Object.assign({}, cl)]);
+                }
+              });
+            });
+          }
+          syncHrComplianceFields({ crKey: 'staff_members', record: smTarget, isEditingExisting: true, extraApiPosts: extraHrPosts });
+
+          if (!isDemoScopeActive()) {
+            await Promise.all(scanAtts.map(a => {
+              if (!a.data_url) return Promise.resolve(null);
+              if (a._blob_id) uploadedNowIds.push(a._blob_id);
+              return putDocBlob(a._blob_id, a.data_url, smTarget.company || '', 'hr_id');
+            }));
+            const postRes = await postRecordToLocalApi('staff_members', smTarget, { deferRender: true });
+            if (!postRes || (!postRes.ok && !postRes.shellOutdated)) {
+              cleanupUploadedNow();
+              if (preSnap) restoreStaffSameNameSnapshot(preSnap);
+              else Object.assign(smTarget, preTargetCopy);
+              toast((postRes && postRes.error) || 'Failed to save ID scan to server; local changes rolled back.', 'err');
+              S.busy = false;
+              _renderStaffIdScanModalBody();
+              return;
+            }
+            for (const [ek, er] of extraHrPosts) {
+              await postRecordToLocalApi(ek, er, { deferRender: true });
+            }
+          }
+          scanAtts.forEach(a => { if (a._blob_id && S.uploadedBlobIds) S.uploadedBlobIds.delete(a._blob_id); });
+          SEED._staffMembersSeededRev = '';
+          SEED._customRev = (SEED._customRev || 0) + 1;
+          applyCustomRecordsToSeed();
+          if (typeof invalidateAllSeedCaches === 'function') invalidateAllSeedCaches();
+          ensureStaffMembersSeeded();
+          saveLocalAuthAndRecords();
+        }
+        cur.saved = true;
+        toast('Saved ID card & metadata to HR Vault.', 'ok');
+        const nextUnsavedIdx = S.cards.findIndex(c => c && !c.saved);
+        if (nextUnsavedIdx >= 0) {
+          S.activeIdx = nextUnsavedIdx;
+          S.busy = false;
+          _renderStaffIdScanModalBody();
+          renderApp();
+        } else {
+          const cb = S.onSaved;
+          closeStaffIdSmartScanModal();
+          renderApp();
+          if (typeof cb === 'function') cb();
+        }
+      } catch (err) {
+        toast(`Could not save ID scan: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+        S.busy = false;
+        _renderStaffIdScanModalBody();
+      }
+    };
+
+    $('sidvCloseBtn')?.addEventListener('click', closeStaffIdSmartScanModal);
+    $('sidvCancelBtn')?.addEventListener('click', closeStaffIdSmartScanModal);
+    $('sidvUploadBtn')?.addEventListener('click', () => $('sidvFrontFilesInp')?.click());
+    $('sidvFrontFilesInp')?.addEventListener('change', ev => {
+      const files = Array.from((ev.target && ev.target.files) || []);
+      if (ev.target) ev.target.value = '';
+      if (files.length) addFilesToQueue(files);
+    });
+    $('sidvCamBtn')?.addEventListener('click', () => {
+      if (typeof openDocumentCameraCapture === 'function') {
+        openDocumentCameraCapture(files => { if (files && files.length) addFilesToQueue(Array.from(files)); }, { preset: 'card', attachmentOnly: true });
+      } else {
+        toast('Camera capture is unavailable.', 'err');
+      }
+    });
+    $('sidvPhoneQrBtn')?.addEventListener('click', () => {
+      if (!window.MFG_DOC_SCANNER || typeof window.MFG_DOC_SCANNER.openHrPhoneIdQrHandoff !== 'function') {
+        toast('Phone QR handoff module is not loaded.', 'err');
+        return;
+      }
+      window.MFG_DOC_SCANNER.openHrPhoneIdQrHandoff({
+        title: 'Scan ID or Permit from Phone',
+        company: S.defaultCompany || defaultEntryCompany() || '',
+        onResult: res => {
+          if (!res || !res.ok) return;
+          if (Array.isArray(res.attObjs)) {
+            res.attObjs.forEach(a => {
+              const bid = a && (a._blob_id || a.id);
+              if (bid && S.uploadedBlobIds) S.uploadedBlobIds.add(String(bid));
+            });
+          } else if (res.attObj && (res.attObj._blob_id || res.attObj.id) && S.uploadedBlobIds) {
+            S.uploadedBlobIds.add(String(res.attObj._blob_id || res.attObj.id));
+          }
+          const staffPool = _staffPoolFrequencyRanked(S.defaultCompany);
+          const matchInfo = (window.MFG_SMART_SCAN && window.MFG_SMART_SCAN.matchIdentityScanToStaff)
+            ? window.MFG_SMART_SCAN.matchIdentityScanToStaff(res, staffPool, { activeCompany: S.defaultCompany })
+            : { bestMatch: null, score: 0, candidates: [] };
+          const matched = (S.preselectStaffId ? staffPool.find(s => String(s.id) === String(S.preselectStaffId)) : null) || matchInfo.bestMatch;
+          S.cards.push({
+            uid: uid('sidc'),
+            frontFileName: res.fileName || 'Phone_ID_Scan.jpg',
+            frontRes: res,
+            backRes: null,
+            mergedRes: res,
+            matchInfo,
+            mode: (S.preselectStaffId || matched) ? 'existing' : 'new',
+            selectedStaffId: S.preselectStaffId || (matched ? String(matched.id) : ''),
+            overrideLatinName: false,
+            draft: _staffIdScanDraftFromMerged(res, matched),
+            saved: false
+          });
+          S.activeIdx = S.cards.length - 1;
+          _renderStaffIdScanModalBody();
+        }
+      });
+    });
+    $('sidvSampleBiBtn')?.addEventListener('click', () => addFilesToQueue(['lebanese_id']));
+    $('sidvSampleArBtn')?.addEventListener('click', () => addFilesToQueue(['lebanese_id_ar_only']));
+    $('sidvAddBackBtn')?.addEventListener('click', () => $('sidvBackFileInp')?.click());
+    $('sidvBackFileInp')?.addEventListener('change', ev => {
+      const f = ev.target && ev.target.files && ev.target.files[0];
+      if (ev.target) ev.target.value = '';
+      if (f) attachBackSide(f);
+    });
+    $('sidvSampleBackBtn')?.addEventListener('click', () => attachBackSide('lebanese_id_back'));
+    $('sidvSaveBtn')?.addEventListener('click', saveActiveCard);
+
+    const dropEl = $('sidvDropZone');
+    if (dropEl) {
+      dropEl.addEventListener('dragover', ev => { ev.preventDefault(); dropEl.classList.add('is-drag'); });
+      dropEl.addEventListener('dragleave', () => dropEl.classList.remove('is-drag'));
+      dropEl.addEventListener('drop', ev => {
+        ev.preventDefault();
+        dropEl.classList.remove('is-drag');
+        const files = Array.from((ev.dataTransfer && ev.dataTransfer.files) || []);
+        if (files.length) addFilesToQueue(files);
+      });
+    }
+
+    modal.querySelectorAll('[data-sidv-idx]').forEach(b => {
+      b.addEventListener('click', () => {
+        if (S.cards[S.activeIdx]) _readStaffIdModalDraftFromDom(S.cards[S.activeIdx]);
+        S.activeIdx = Number(b.getAttribute('data-sidv-idx') || 0) || 0;
+        _renderStaffIdScanModalBody();
+      });
+    });
+    modal.querySelectorAll('[data-sidv-pick-staff]').forEach(b => {
+      b.addEventListener('click', () => {
+        const cur = S.cards[S.activeIdx];
+        if (!cur) return;
+        const pid = String(b.getAttribute('data-sidv-pick-staff') || '');
+        const hit = staffPool.find(s => String(s.id) === pid) || null;
+        cur.mode = 'existing';
+        cur.selectedStaffId = pid;
+        cur.overrideLatinName = false;
+        if (hit) cur.draft = _staffIdScanDraftFromMerged(cur.mergedRes, hit);
+        _renderStaffIdScanModalBody();
+      });
+    });
+    $('sidvModeSelect')?.addEventListener('change', ev => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur) return;
+      _readStaffIdModalDraftFromDom(cur);
+      cur.mode = ev.target.value === 'new' ? 'new' : 'existing';
+      const hit = cur.mode === 'existing' ? staffPool.find(s => String(s.id) === String(cur.selectedStaffId)) : null;
+      cur.draft = _staffIdScanDraftFromMerged(cur.mergedRes, hit);
+      _renderStaffIdScanModalBody();
+    });
+    $('sidvStaffSelect')?.addEventListener('change', ev => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur) return;
+      cur.selectedStaffId = String(ev.target.value || '');
+      cur.overrideLatinName = false;
+      const hit = staffPool.find(s => String(s.id) === cur.selectedStaffId) || null;
+      cur.draft = _staffIdScanDraftFromMerged(cur.mergedRes, hit);
+      _renderStaffIdScanModalBody();
+    });
+    $('sidvOverrideNameChk')?.addEventListener('change', ev => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur) return;
+      cur.overrideLatinName = Boolean(ev.target.checked);
+      const inp = $('sidvLatinNameInp');
+      if (inp) inp.readOnly = !cur.overrideLatinName;
+    });
+  }
+
+  function openStaffIdSmartScanModal(opts = {}) {
+    if (!canEnterForm('staff')) {
+      toast('Role permission: your seat cannot add or update staff IDs.', 'err');
+      return null;
+    }
+    let modal = $('staffIdScanModal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'staffIdScanModal';
+      modal.className = 'modal-backdrop';
+      modal.hidden = true;
+      modal.addEventListener('click', ev => { if (ev.target === modal) closeStaffIdSmartScanModal(); });
+      document.body.appendChild(modal);
+    }
+    STAFF_ID_SCAN_MODAL_STATE.open = true;
+    STAFF_ID_SCAN_MODAL_STATE.preselectStaffId = String((opts && opts.staffId) || '').trim();
+    STAFF_ID_SCAN_MODAL_STATE.defaultCompany = String((opts && opts.company) || defaultEntryCompany() || '').trim();
+    STAFF_ID_SCAN_MODAL_STATE.onSaved = (opts && typeof opts.onSaved === 'function') ? opts.onSaved : null;
+    STAFF_ID_SCAN_MODAL_STATE.cards = [];
+    STAFF_ID_SCAN_MODAL_STATE.uploadedBlobIds = new Set();
+    STAFF_ID_SCAN_MODAL_STATE.activeIdx = 0;
+    STAFF_ID_SCAN_MODAL_STATE.busy = false;
+    modal.hidden = false;
+    document.body.classList.add('modal-open');
+
+    if (STAFF_ID_SCAN_MODAL_STATE.keyHandler) document.removeEventListener('keydown', STAFF_ID_SCAN_MODAL_STATE.keyHandler);
+    STAFF_ID_SCAN_MODAL_STATE.keyHandler = ev => { if (ev.key === 'Escape' && STAFF_ID_SCAN_MODAL_STATE.open) closeStaffIdSmartScanModal(); };
+    document.addEventListener('keydown', STAFF_ID_SCAN_MODAL_STATE.keyHandler);
+
+    if (STAFF_ID_SCAN_MODAL_STATE.pasteHandler) document.removeEventListener('paste', STAFF_ID_SCAN_MODAL_STATE.pasteHandler);
+    STAFF_ID_SCAN_MODAL_STATE.pasteHandler = ev => {
+      if (!STAFF_ID_SCAN_MODAL_STATE.open || STAFF_ID_SCAN_MODAL_STATE.busy) return;
+      const files = Array.from((ev.clipboardData && ev.clipboardData.files) || []).filter(Boolean);
+      if (files.length) {
+        const up = $('sidvFrontFilesInp');
+        if (up) {
+          const dt = new DataTransfer();
+          files.forEach(f => dt.items.add(f));
+          up.files = dt.files;
+          up.dispatchEvent(new Event('change'));
+        }
+      }
+    };
+    document.addEventListener('paste', STAFF_ID_SCAN_MODAL_STATE.pasteHandler);
+
+    _renderStaffIdScanModalBody();
+    return STAFF_ID_SCAN_MODAL_STATE;
+  }
+
   function buildActiveWorkspaceViewHtml({ activeInd, univGroupKeys, canonicalViewTitle }) {
     let wsHtml = '';
     switch (STATE.view) {
@@ -224444,6 +225850,7 @@
       case 'coa_classes': wsHtml = renderCoaClasses(); break;
       case 'gl_automation': wsHtml = renderGlAutomation(); break;
       case 'ledger_treasury': wsHtml = renderLedgerTreasury(); break;
+      case 'reg_staff_ids': wsHtml = renderStaffIdsVaultView(); break;
       case 'reg_equipment':
       case 'reg_drivers':
       case 'reg_staff':
@@ -225313,7 +226720,7 @@
           .forEach(th => {
             const masked = th.hasAttribute('data-masked-payroll') || Boolean(th.querySelector('[data-masked-payroll]'));
             const clone = th.cloneNode(true);
-            clone.querySelectorAll(_LSB_STRIP_SEL + ', i').forEach(n => n.remove());
+            clone.querySelectorAll(_LSB_STRIP_SEL + ', .staff-id-scan-inline-btn, [data-open-staff-id-scan], i').forEach(n => n.remove());
             const visText = (clone.textContent || '').replace(/[▲▼▾▴]/g, '').replace(/\s+/g, ' ').trim();
             const cleanHeader = masked
               ? 'Restricted'
@@ -225336,7 +226743,7 @@
             let raw = '';
             if (!domMasked) {
               const tdClone = td.cloneNode(true);
-              tdClone.querySelectorAll(_LSB_STRIP_SEL).forEach(n => n.remove());
+              tdClone.querySelectorAll(_LSB_STRIP_SEL + ', .staff-id-scan-inline-btn, [data-open-staff-id-scan]').forEach(n => n.remove());
               raw = _extractDetachedCellText(tdClone).replace(/\s+/g, ' ').trim();
             }
             const masked = domMasked
@@ -226744,7 +228151,8 @@
         e.stopPropagation();
         const recKey = previewRecAttBtn.getAttribute('data-preview-rec-att') || '';
         const recId = previewRecAttBtn.getAttribute('data-preview-rec-id') || '';
-        if (recKey && recId) openDocumentPreviewModal({ crKey: recKey, id: recId, attIdx: 0 });
+        const attIdx = Math.max(0, Number(previewRecAttBtn.getAttribute('data-preview-att-idx') || 0) || 0);
+        if (recKey && recId) openDocumentPreviewModal({ crKey: recKey, id: recId, attIdx });
         return;
       }
 
@@ -226894,6 +228302,32 @@
       if (fatherBackfillBtn && container.contains(fatherBackfillBtn)) {
         e.stopPropagation();
         openFatherNameBackfillModal();
+        return;
+      }
+      const openStaffIdScanBtn = t.closest('[data-open-staff-id-scan]');
+      if (openStaffIdScanBtn && container.contains(openStaffIdScanBtn)) {
+        e.stopPropagation();
+        const sid = openStaffIdScanBtn.getAttribute('data-open-staff-id-scan') || '';
+        openStaffIdSmartScanModal({ staffId: sid });
+        return;
+      }
+      const staffIdVaultChip = t.closest('[data-staff-id-vault-chip]');
+      if (staffIdVaultChip && container.contains(staffIdVaultChip)) {
+        e.stopPropagation();
+        STATE.staffIdsVaultChip = String(staffIdVaultChip.getAttribute('data-staff-id-vault-chip') || 'all');
+        const wsEl = $('workspace');
+        const keepY = wsEl ? wsEl.scrollTop : 0;
+        renderApp();
+        if (wsEl) wsEl.scrollTop = keepY;
+        return;
+      }
+      const staffIdVaultInsp = t.closest('[data-inspect-table][data-inspect-id]');
+      if (staffIdVaultInsp && container.contains(staffIdVaultInsp)) {
+        e.stopPropagation();
+        showRecordInspector(
+          staffIdVaultInsp.getAttribute('data-inspect-table') || 'staff_members',
+          staffIdVaultInsp.getAttribute('data-inspect-id') || ''
+        );
         return;
       }
       const watchdogToggle = t.closest('[data-toggle-permit-watchdog]');
@@ -229324,6 +230758,21 @@
       payOpenPpdBtn.addEventListener('click', () => {
         if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.openPrePaydaySummaryModal === 'function') {
           window.MFG_AI_EDGE.openPrePaydaySummaryModal({ company: STATE.company });
+        }
+      });
+    }
+    const staffIdsSearchInp = $('staffIdsVaultSearchInp');
+    if (staffIdsSearchInp) {
+      staffIdsSearchInp.addEventListener('input', () => {
+        STATE.staffIdsVaultSearch = String(staffIdsSearchInp.value || '');
+        const baseRows = _staffIdsVaultScopedRows();
+        const filteredRows = _staffIdsVaultFilterRows(baseRows);
+        const wrapEl = $('staffIdsVaultTableWrap');
+        const pillEl = $('staffIdsVaultCountPill');
+        if (pillEl) pillEl.textContent = `${fmtNum(filteredRows.length)} / ${fmtNum(baseRows.length)}`;
+        if (wrapEl) {
+          wrapEl.innerHTML = _renderStaffIdsVaultTableBodyHtml(filteredRows);
+          if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(wrapEl);
         }
       });
     }
@@ -236904,6 +238353,10 @@
     getScopedMonthly: typeof getScopedMonthly === 'function' ? getScopedMonthly : null,
     revenueClass: window.__mfgRevenueClass || null,
     renderStatementSheet: typeof renderStatementSheet === 'function' ? renderStatementSheet : null,
+    renderStaffIdsVaultView: typeof renderStaffIdsVaultView === 'function' ? renderStaffIdsVaultView : null,
+    openStaffIdSmartScanModal: typeof openStaffIdSmartScanModal === 'function' ? openStaffIdSmartScanModal : null,
+    closeStaffIdSmartScanModal: typeof closeStaffIdSmartScanModal === 'function' ? closeStaffIdSmartScanModal : null,
+    scanAndMatchStaffIdFile: typeof scanAndMatchStaffIdFile === 'function' ? scanAndMatchStaffIdFile : null,
     resolveGroupTransferPlan: typeof resolveGroupTransferPlan === 'function' ? resolveGroupTransferPlan : null,
     groupTransferOptions: typeof groupTransferOptions === 'function' ? groupTransferOptions : null,
     passedOnNotReceived: typeof passedOnNotReceived === 'function' ? passedOnNotReceived : null,

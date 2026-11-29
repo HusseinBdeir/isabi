@@ -12337,7 +12337,9 @@
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
               ${searchBox('Search ' + String(meta.label || '').replace(/\s+Registry$/i, '') + '...')}
             </div>
-            <div style="display:flex;gap:6px">
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${meta.key === 'staff_members' && canEnterForm('staff') ? `<button type="button" class="btn btn-brass btn-sm" data-open-staff-id-scan="" data-ui-tip="Smart Scan Lebanese / Arabic ID, Work Permit or NSSF Card">${pbiIcon('reg_staff_ids')} Smart Scan ID</button>` : ''}
+              ${meta.key === 'staff_members' ? `<button type="button" class="btn btn-sm" data-nav-jump="reg_staff_ids" data-ui-tip="Open Dedicated Staff IDs &amp; Permits Vault">${pbiIcon('reg_staff_ids')} IDs &amp; Permits</button>` : ''}
               ${(meta.key === 'staff_members' && canOpenHrPack) ? `<button type="button" class="btn btn-sm" data-open-hr-pack data-ui-tip="Open Bilingual Contract &amp; NSSF Pack">${pbiIcon('printer')} Contract &amp; NSSF Pack</button><button type="button" class="btn btn-sm" data-open-hr-bordereau data-ui-tip="Open Company CNSS R3 &amp; Nominal Bordereau">${pbiIcon('printer')} CNSS R3 Bordereau</button>` : ''}
               ${exportBtn('univRegPanel', meta.key)}
               ${canEnterForm(meta.form) ? `<button type="button" class="btn btn-primary" data-open-modal="${esc(meta.form)}">+ New ${esc(meta.singularLabel || meta.label.replace(/ies$/, 'y').replace(/s$/, ''))}</button>` : ''}
@@ -12390,9 +12392,12 @@
                     const staffPackBtn = (meta.key === 'staff_members' && canOpenHrPack && ci === 0 && r && r.id)
                       ? `<button type="button" class="btn-xs staff-hr-pack-inline-btn" data-open-hr-pack data-hr-pack-staff="${esc(r.id)}" data-hr-pack-name="${esc(r.name || '')}" data-ui-tip="Contract &amp; NSSF Pack" aria-label="Contract &amp; NSSF Pack">${pbiIcon('printer')}</button>`
                       : '';
+                    const staffScanBtn = (meta.key === 'staff_members' && ci === 0 && r && r.id && canEnterForm('staff'))
+                      ? `<button type="button" class="btn-xs staff-id-scan-inline-btn" data-open-staff-id-scan="${esc(r.id)}" data-ui-tip="Scan ID / Permit" aria-label="Scan ID / Permit">${pbiIcon('reg_staff_ids')}</button>`
+                      : '';
                     const monoTxt = (ci === 0 && !isMaskedPay && (meta.key === 'staff_members' || meta.key === 'drivers' || meta.key === 'customers' || meta.key === 'suppliers')) ? regNameMonogram(cell) : '';
                     const primaryCellHtml = monoTxt ? `<b class="reg-primary-name" data-monogram="${esc(monoTxt)}">${innerHtml}</b>` : `<b>${innerHtml}</b>`;
-                    return `<td class="${!isMaskedPay && (isMoney || isNum) ? 'r' : ''}${/^dob$|date|effective_to|ticket|code|_no$|plate|version|^rate$|vat_fx_rate|active_rate|vat_percent/.test(c) ? ' mono' : ''}">${ci === 0 ? `${primaryCellHtml}${appCell(r, meta.key)}${staffPackBtn}` : innerHtml}</td>`;
+                    return `<td class="${!isMaskedPay && (isMoney || isNum) ? 'r' : ''}${/^dob$|date|effective_to|ticket|code|_no$|plate|version|^rate$|vat_fx_rate|active_rate|vat_percent/.test(c) ? ' mono' : ''}">${ci === 0 ? `${primaryCellHtml}${appCell(r, meta.key)}${staffPackBtn}${staffScanBtn}` : innerHtml}</td>`;
                   }).join('')}
                 </tr>
               `).join('') || emptyRow(activeCols.length, 'No rows match the active filter.')}

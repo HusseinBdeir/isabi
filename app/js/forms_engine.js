@@ -2140,6 +2140,7 @@
             <button type="button" class="btn btn-ghost-bar btn-sm" id="staffIdUploadBtn">${ic('upload')} Upload Card</button>
             <button type="button" class="btn btn-ghost-bar btn-sm" id="staffIdPhoneQrBtn">${ic('qr')} Scan from Phone</button>
             <button type="button" class="btn btn-ghost-bar btn-sm" id="staffIdSampleBtn">${ic('sparkles')} Sample ID</button>
+            <button type="button" class="btn btn-ghost-bar btn-sm" id="staffIdArSampleBtn">${ic('sparkles')} Sample Arabic-Only ID</button>
             <input type="file" id="staffIdFileInput" accept="image/*,.pdf,.svg" hidden>
           </div>
         </div>
@@ -2191,6 +2192,10 @@
           ${fld('Renewal Submitted Date', inp('f_renewal_submitted_date', 'date', '', 'min="2000-01-01" max="2060-12-31"'), { id: 'wrap_staff_ren_date', hidden: true })}
           <input type="hidden" id="f_renewal_status" value="">
           <input type="hidden" id="f_nationality_ar" value="">
+          <input type="hidden" id="f_birth_year" value="">
+          <input type="hidden" id="f_civil_registry_no" value="">
+          <input type="hidden" id="f_civil_registry_place" value="">
+          <input type="hidden" id="f_marital_status" value="">
           ${fld('Notes', inp('f_notes', 'text', '', 'placeholder="Skills, shift notes or emergency contact..."'), { span: true })}
         </div>
         <div class="staff-same-name-box" id="staffSameNameBox" hidden></div>
