@@ -12906,13 +12906,16 @@ async function handleIdRenewalHrOp(env, opKind, body, session, request) {
   }
   // fetch_renewal: the photos and fields the staff member sent, for HR review only.
   if (!meta.submitted) {
-    return jsonResponse({ ok: true, renewal: idRenewalHrSummary(row, meta, nowMs), pages: [], extracted: null });
+    return jsonResponse({ ok: true, renewal: idRenewalHrSummary(row, meta, nowMs), pages: [], storedPages: 0, readFailed: false, extracted: null });
   }
   const pages = safeJsonParse(row.pages_json, []);
   const outPages = [];
+  let storedPages = 0;
+  let readFailed = false;
   if (Array.isArray(pages)) {
     for (const pg of pages) {
       if (!pg) continue;
+      storedPages++;
       let dataUrl = pg.dataUrl || '';
       if (!dataUrl && pg.r2Key && env.BUCKET) {
         try {
@@ -12921,9 +12924,12 @@ async function handleIdRenewalHrOp(env, opKind, body, session, request) {
         } catch (_) {}
       }
       if (dataUrl) outPages.push({ id: String(pg.id || ''), side: pg.side === 'back' ? 'back' : 'front', mimeType: String(pg.mimeType || 'image/jpeg'), dataUrl });
+      else readFailed = true;
     }
   }
-  return jsonResponse({ ok: true, renewal: idRenewalHrSummary(row, meta, nowMs), pages: outPages, extracted: meta.extracted || null });
+  // storedPages / readFailed let the client tell "no photo was ever stored" (safe to close) from "a stored
+  // photo could not be read right now" (keep the request; never purge photos HR has not received).
+  return jsonResponse({ ok: true, renewal: idRenewalHrSummary(row, meta, nowMs), pages: outPages, storedPages, readFailed, extracted: meta.extracted || null });
 }
 
 async function handleIdRenewalInit(env, body, session, request, sid, tok, nowMs) {

@@ -411,6 +411,25 @@ try {
   const newer = await fCtx.ps({ sid: SID(33), k: TOK(33), op: 'init_id_renewal', company: 'WTC', staffId: 'stf-zz-32', docKind: 'id_card', lang: 'en' }, 'u3');
   ok('16. A submitted request with no photo is replaced by a new request (200, old row gone)',
     newer.status === 200 && !fCtx.meta(SID(32)), { newer: newer.json });
+
+  // 17. A stored photo that cannot be read at review time is reported, and nothing is deleted
+  phase(17);
+  await fCtx.ps({ sid: SID(34), k: TOK(34), op: 'init_id_renewal', company: 'WTC', staffId: 'stf-zz-34', docKind: 'id_card', lang: 'en' }, 'u3');
+  await fCtx.ps({ sid: SID(34), k: TOK(34), op: 'complete_id_card', extracted: { idNumber: 'C' }, pages: two });
+  const realGet = fCtx.bucket.get;
+  fCtx.bucket.get = async key => {
+    if (String(key).endsWith('/id-card-1.txt')) throw new Error('r2 read outage');
+    return realGet.call(fCtx.bucket, key);
+  };
+  const partial = await fCtx.ps({ op: 'fetch_renewal', sid: SID(34) }, 'u3');
+  fCtx.bucket.get = realGet;
+  const full = await fCtx.ps({ op: 'fetch_renewal', sid: SID(34) }, 'u3');
+  const r2Kept = [...fCtx.bucket.objects.keys()].filter(k => k.startsWith(`phone-scan/${SID(34)}/`)).length;
+  ok('17. fetch_renewal reports storedPages and readFailed when a stored photo cannot be read; the row and both photos stay; a later read returns both',
+    partial.status === 200 && partial.json?.storedPages === 2 && partial.json?.readFailed === true && partial.json?.pages?.length === 1
+    && r2Kept === 2 && Boolean(fCtx.meta(SID(34)))
+    && full.json?.storedPages === 2 && full.json?.readFailed === false && full.json?.pages?.length === 2,
+    { partial: { s: partial.status, stored: partial.json?.storedPages, rf: partial.json?.readFailed, n: partial.json?.pages?.length }, r2Kept, full: { stored: full.json?.storedPages, rf: full.json?.readFailed } });
 } catch (err) {
   fail++;
   console.log('  FAIL  unexpected error', err && err.stack ? err.stack : err);
