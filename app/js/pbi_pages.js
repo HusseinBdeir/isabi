@@ -104,7 +104,7 @@
     const t = String(tableKey || '').trim().toLowerCase();
     const c = String(colName || '').trim().toLowerCase();
     if (!c) return false;
-    if (t === 'staff_members') return /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status)$/.test(c);
+    if (t === 'staff_members') return /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|perk_allow|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status)$/.test(c);
     if (t === 'employments') return /^(?:monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|package_usd|daily_rate|deduction|total_paid|total_earned|rem_payment|lbp_amount|usd_amount)$/.test(c);
     if (t === 'salaries') return /^(?:amount|lbp_amount|usd_amount|monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|deduction|month_earnings|month_cum_paid|cash_usd|bank_usd|unmatched_usd)$/.test(c);
     if (t === 'attendance') return /^(?:extra_usd|overtime_usd|deduction_usd|net_usd|wage_usd|amount|usd_amount|sales_ot_usd|raw_ot_usd|total_ot_usd|in_payroll_usd|total|diff)$/.test(c);
@@ -1629,6 +1629,11 @@
   //      with start_date + end_date/effective_to is automatically governed by isEffectiveSeriesTable() (in-place edit, Start Date > prior
   //      entry guard, Open predecessor auto-close at prevDayISO(S_new), intentional gap preservation when _explicitEnd = true, default/List
   //      Price fallback during gaps, and declarative chronoBackfill onto dependent transaction tables on add/edit/void/restore).
+  function isStaffDriverOrOperatorRole(roleStr, catStr) {
+    if (/^Fleet\s*&\s*Drivers$/i.test(String(catStr || '').trim())) return true;
+    return /\b(driver|chauffeur|operator|loader|excavator|bulldozer|crusher)\b/i.test(String(roleStr || '').trim());
+  }
+
   // All 49 Relational Tables organized into 5 BU-Scoped Operational Domains + Dedicated 6 · Universal (All BUs) Shared Master Group
   const TABLE_CATALOG = [
     // 1 · Sales, Pricing & Receivables (5 BU-scoped)
@@ -1811,7 +1816,8 @@
       { id: 'open_rem', label: 'Remaining Payment > $0', fn: (r, rel) => { if (!canViewPayrollMoneyPbi(null)) return false; const sr = lookupRelStaffPbi(rel, r) || {}; return Number(sr.rem_payment || 0) > 0.5; } },
       { id: 'active_contracts', label: 'Active Contracted', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Number(sr.active_contracts_count || 0) > 0; } },
       { id: 'pending_salary', label: 'Pending Salary ($0)', fn: (r, rel) => { if (!canViewPayrollMoneyPbi(null)) return false; const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.has_pending_salary); } },
-      { id: 'drivers_ops', label: 'Drivers & Operators', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.is_driver_op || /driver|operat|loader|excavat|crusher|truck/i.test(String(r.role || r.role_category || r.worker_category || sr.role || ''))); } },
+      { id: 'drivers_ops', label: 'Drivers & Operators', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.is_driver_op || isStaffDriverOrOperatorRole(r.role || sr.active_role || sr.role || '', r.role_category || r.worker_category || '')); } },
+      { id: 'rehired_multispell', label: 'Returned / Multi-Spell', fn: r => { const tl = typeof window !== 'undefined' && typeof window.__mfgBuildStaffCareerTimeline === 'function' ? window.__mfgBuildStaffCareerTimeline(r) : null; return Boolean(tl && tl.summary && tl.summary.spellsCount > 1); } },
       { id: 'uncontracted', label: 'Registry Only (No Contract)', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Number(sr.contracts_count || 0) === 0; } }
     ] },
     { key: 'staff_roles', group: '6 · Universal (All BUs)', universal: true, navView: 'reg_roles', label: 'Staff Roles', singularLabel: 'Staff Role', dvn: 'bhf_staffrole', form: 'staffrole', cols: ['name', 'role_category', 'pay_basis', 'operates_equipment', 'staff_count', 'active_assignments_count', 'contracts_count', 'notes'], relTables: ['staff_members', 'staff_assignments', 'employments'], views: [
@@ -2998,7 +3004,7 @@
         if (sm.role_category && !st.role_category) st.role_category = sm.role_category;
         if (sm.phone && !st.phone) st.phone = sm.phone;
         if (sm.default_equipment && !st.default_equipment) st.default_equipment = sm.default_equipment;
-        if (/driver|operat/i.test(String(sm.role_category || sm.worker_category || sm.role || ''))) st.is_driver_op = true;
+        if (isStaffDriverOrOperatorRole(sm.role, sm.role_category || sm.worker_category) || Boolean(String(sm.default_equipment || '').trim())) st.is_driver_op = true;
       });
       if (sm.role && sName) {
         const re = ensure(rel.roleByName, sm.role, initRole);
@@ -3010,17 +3016,24 @@
       const sName = sa.staff || sa.name;
       const ended = sa.status === 'Ended' || Boolean(sa.end_date && String(sa.end_date).slice(0, 10) < seedDateIso);
       const sStart = String(sa.start_date || sa.date || '').slice(0, 10);
+      const isCustomSa = sa.source !== 'seed';
       ensureStaffTargets(sName, sa.company || singleBu).forEach(st => {
         if (sa.company) st.companies.add(sa.company);
-        if (!ended && (!st.active_assign_start || sStart >= st.active_assign_start)) {
+        const takeAsActive = !ended && (
+          !st.active_assign_start
+          || sStart > st.active_assign_start
+          || (sStart === st.active_assign_start && (isCustomSa || !st._active_is_custom))
+        );
+        if (takeAsActive) {
           st.active_assign_start = sStart;
+          st._active_is_custom = isCustomSa;
           if (sa.role) st.active_role = sa.role;
           if (sa.role_category) st.role_category = sa.role_category;
           st.active_equipment = sa.equipment || '';
         } else if (!st.role && sa.role) {
           st.role = sa.role;
         }
-        if (/driver|operat|loader|excavat|crusher|truck/i.test(String(sa.role || sa.role_category || ''))) st.is_driver_op = true;
+        if (isStaffDriverOrOperatorRole(sa.role, sa.role_category) || Boolean(String(sa.equipment || '').trim())) st.is_driver_op = true;
       });
       if (sa.role) {
         const re = ensure(rel.roleByName, sa.role, initRole);
@@ -3060,7 +3073,7 @@
           st.active_reimb_usd = round2((st.active_reimb_usd || 0) + mReimbUsd);
           st.active_salary_usd = round2(st.active_salary_usd + mBaseUsd + mReimbUsd);
         }
-        if (/driver|operat|loader|excavat|crusher|truck/i.test(String(emp.role || ''))) st.is_driver_op = true;
+        if (isStaffDriverOrOperatorRole(emp.role, emp.role_category)) st.is_driver_op = true;
       });
       if (emp.role) {
         const re = ensure(rel.roleByName, emp.role, initRole);
@@ -3594,14 +3607,14 @@
       }
       if (tableKey === 'staff_members') {
         const st = lookupRelStaffPbi(rel, r);
-        const effRole = (st && st.active_role) || r.role || (st && st.role) || 'Staff';
-        const re = rel.roleByName && rel.roleByName[norm(effRole)];
+        const effRole = (st && st._active_is_custom && st.active_role) || r.role || (st && st.active_role) || (st && st.role) || '';
+        const re = effRole && rel.roleByName ? rel.roleByName[norm(effRole)] : null;
         if (c === 'name') return r.name || r.staff || '';
         if (c === 'father_name') return r.father_name || (st && st.father_name) || null;
         if (c === 'nationality') return r.nationality || (st && st.nationality) || null;
         if (c === 'dob') return r.dob || (st && st.dob) || null;
-        if (c === 'role') return effRole;
-        if (c === 'role_category') return (re && re.category) || (st && st.role_category) || r.role_category || inferRoleCatPbi(effRole);
+        if (c === 'role') return effRole || null;
+        if (c === 'role_category') return (re && re.category) || (st && st.role_category) || r.role_category || (effRole ? inferRoleCatPbi(effRole) : 'Site & Operations');
         if (c === 'permit_status') {
           const ev = (typeof window !== 'undefined' && typeof window.__mfgEvaluateStaffComplianceRow === 'function')
             ? window.__mfgEvaluateStaffComplianceRow(r, (typeof window !== 'undefined' && (window.MFG_SEED || window.__MFG_SEED_INTERNAL || window.SEED)) || null)
@@ -4775,6 +4788,20 @@
     const activeSlicerEntries = bodyOnly ? [] : Object.entries(sl).filter(([kKey, vVal]) => Boolean(vVal));
     const activeSlicerCount = activeSlicerEntries.length;
     const hasAnySlicer = activeSlicerCount > 0;
+    // Site Pays Us: money sites paid us inside the material cost of the period in view, read from the tickets
+    // (js/app.js computeSitePaidSplit). Worked out only by a page that shows it, and never while a slicer narrows
+    // the page, because the split is not sliced.
+    let _sitePaidPbiTxt;
+    const sitePaidPbiTxt = () => {
+      if (_sitePaidPbiTxt !== undefined) return _sitePaidPbiTxt;
+      _sitePaidPbiTxt = '';
+      if (pbiLens.expenses && !hasAnySlicer && typeof window !== 'undefined' && typeof window.__mfgSitePaidSplit === 'function') {
+        let spPbi = null;
+        try { spPbi = window.__mfgSitePaidSplit(); } catch (_) { spPbi = null; }
+        if (spPbi && spPbi.ready && spPbi.paid > 0.5) _sitePaidPbiTxt = ' · Sites Paid Us ' + fmtUSDk(spPbi.paid);
+      }
+      return _sitePaidPbiTxt;
+    };
 
     const rec = SEED.records || {};
     const sentinels = SEED.sentinels || {};
@@ -6130,7 +6157,7 @@
           ])}
           ${kpiBand('2 · Direct Costs, Expenses, Payroll & Margins', [
             pbiLens.expenses
-              ? { label: 'Raw Material Cost', value: fmtUSD(sc(k.raw_cost), 0), sub: 'Mat ' + fmtUSDk(sc(k.raw_mat_cost)) + ' + Haul ' + fmtUSDk(sc(k.raw_haulage)), navPage: 'p08_stock' }
+              ? { label: 'Raw Material Cost', value: fmtUSD(sc(k.raw_cost), 0), sub: 'Mat ' + fmtUSDk(sc(k.raw_mat_cost)) + ' + Haul ' + fmtUSDk(sc(k.raw_haulage)) + sitePaidPbiTxt(), navPage: 'p08_stock' }
               : { label: 'Raw Material Cost', value: 'Restricted', sub: 'Restricted by seat permissions' },
             pbiLens.profit
               ? { label: 'Gross Margin ($ / %)', value: fmtUSD(sc(k.gross_margin), 0), sub: fmtPct(k.gm_pct, k.gross_margin, k.net_sales) + ' of Net Sales', tone: 'good', navPage: 'p16_financial' }
@@ -7496,7 +7523,7 @@
         <div class="pbi-overview-bands">
           ${kpiBand('1 · Raw Material Intake, Tonnage & Two-Leg Cost Split', [
             { label: 'Total Raw Cost', value: fmtUSD(sc(k.raw_cost), 0), sub: fmtNum(k.raw_loads) + ' raw loads', tone: 'brass' },
-            { label: 'Material Cost (Site Owners)', value: fmtUSD(sc(k.raw_mat_cost), 0), sub: legTotP08 ? ('Material Rem: ' + fmtUSD(legTotP08.quarry_rem, 2) + ' · ' + fmtPct(null, k.raw_mat_cost, k.raw_cost)) : (fmtPct(null, k.raw_mat_cost, k.raw_cost) + ' of raw cost') },
+            { label: 'Material Cost (Site Owners)', value: fmtUSD(sc(k.raw_mat_cost), 0), sub: legTotP08 ? ('Material Rem: ' + fmtUSD(legTotP08.quarry_rem, 2) + ' · ' + fmtPct(null, k.raw_mat_cost, k.raw_cost) + sitePaidPbiTxt()) : (fmtPct(null, k.raw_mat_cost, k.raw_cost) + ' of raw cost' + sitePaidPbiTxt()) },
             { label: 'Transport Cost (3rd-Party)', value: fmtUSD(sc(k.raw_haulage), 0), sub: legTotP08 ? ('Trans Rem: ' + fmtUSD(legTotP08.trans_rem, 2) + ' · ' + fmtPct(null, k.raw_haulage, k.raw_cost)) : (fmtPct(null, k.raw_haulage, k.raw_cost) + ' of raw cost') },
             { label: 'Raw Tons Purchased', value: fmtNum(k.raw_tons, 0) + ' t', sub: fmtNum(k.raw_qty, 0) + ' m³ purchased', tone: 'good' },
             { label: 'Avg Raw Cost / m³', value: fmtUSD(p08RawCostPerM3, 2), sub: pbiLens.profit ? ('Sell price: ' + fmtUSD(p08SellNet, 2) + '/m³') : 'Raw intake average' },
@@ -7745,7 +7772,7 @@
         <div class="pbi-overview-bands">
           ${kpiBand('1 · Raw Material Intake, Tonnage & Two-Leg Cost Split', [
             { label: 'Total Raw Cost', value: fmtUSD(sc(k.raw_cost), 0), sub: fmtNum(k.raw_loads) + ' raw loads', tone: 'brass' },
-            { label: 'Material Cost (Site Owners)', value: fmtUSD(sc(k.raw_mat_cost), 0), sub: legTotP08Ap ? ('Material Rem: ' + fmtUSD(legTotP08Ap.quarry_rem, 2) + ' · ' + fmtPct(null, k.raw_mat_cost, k.raw_cost)) : (fmtPct(null, k.raw_mat_cost, k.raw_cost) + ' of raw cost') },
+            { label: 'Material Cost (Site Owners)', value: fmtUSD(sc(k.raw_mat_cost), 0), sub: legTotP08Ap ? ('Material Rem: ' + fmtUSD(legTotP08Ap.quarry_rem, 2) + ' · ' + fmtPct(null, k.raw_mat_cost, k.raw_cost) + sitePaidPbiTxt()) : (fmtPct(null, k.raw_mat_cost, k.raw_cost) + ' of raw cost' + sitePaidPbiTxt()) },
             { label: 'Transport Cost (3rd-Party)', value: fmtUSD(sc(k.raw_haulage), 0), sub: legTotP08Ap ? ('Trans Rem: ' + fmtUSD(legTotP08Ap.trans_rem, 2) + ' · ' + fmtPct(null, k.raw_haulage, k.raw_cost)) : (fmtPct(null, k.raw_haulage, k.raw_cost) + ' of raw cost') },
             { label: 'Raw Tons Purchased', value: fmtNum(k.raw_tons, 0) + ' t', sub: fmtNum(k.raw_qty, 0) + ' m³ purchased', tone: 'good' },
             { label: 'Avg Raw Cost / m³', value: fmtUSD(p08ApRawCostPerM3, 2), sub: pbiLens.profit ? ('Sell price: ' + fmtUSD(p08ApSellNet, 2) + '/m³') : 'Raw intake average' },
@@ -8418,6 +8445,7 @@
             { label: 'Shift OT', key: 'att_ot_pay', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
             { label: 'Driver OT', key: 'trip_ot_pay', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
             { label: 'Site transp.', key: 'site_allow', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
+            ...(staffPayrollRows.some(r => r.perk_allow) ? [{ label: 'Perks', key: 'perk_allow', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' }] : []),
             { label: 'Extras', key: 'extras', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
             { label: 'Late hrs', key: 'late_hrs', r: true, fmt: v => fmtNum(v, 1) },
             { label: 'Lateness', key: 'late_ded', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
@@ -8446,6 +8474,7 @@
               { v: fmtUSD(totAttOtPay, 0), r: true },
               { v: fmtUSD(totTripOtPay, 0), r: true },
               { v: fmtUSD(totSiteAcc, 0), r: true },
+              ...(staffPayrollRows.some(r => r.perk_allow) ? [{ v: fmtUSD(staffPayrollRows.reduce((a, r) => a + (Number(r.perk_allow) || 0), 0), 0), r: true }] : []),
               { v: totExtras ? fmtUSD(totExtras, 0) : '-', r: true },
               { v: fmtNum(totLateHrs, 1), r: true },
               { v: totLateDed ? fmtUSD(totLateDed, 0) : '-', r: true },
@@ -11281,6 +11310,11 @@
     work_permit_expiry: 'Work Permit Expiry',
     residency_no: 'Residency No.',
     residency_expiry: 'Residency Expiry',
+    driving_licence_category: 'Driving Licence Category',
+    driving_licence_no: 'Driving Licence #',
+    driving_licence_expiry: 'Driving Licence Expiry',
+    health_card_no: 'Health Card #',
+    health_card_expiry: 'Health Card Expiry',
     attendance_days: 'Att. Logs',
     payments_count: 'Pay Vouchers',
     total_earned: 'Total Earned ($)',
@@ -12303,7 +12337,9 @@
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
               ${searchBox('Search ' + String(meta.label || '').replace(/\s+Registry$/i, '') + '...')}
             </div>
-            <div style="display:flex;gap:6px">
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${meta.key === 'staff_members' && canEnterForm('staff') ? `<button type="button" class="btn btn-brass btn-sm" data-open-staff-id-scan="" data-ui-tip="Smart Scan Lebanese / Arabic ID, Work Permit or NSSF Card">${pbiIcon('reg_staff_ids')} Smart Scan ID</button>` : ''}
+              ${meta.key === 'staff_members' ? `<button type="button" class="btn btn-sm" data-nav-jump="reg_staff_ids" data-ui-tip="Open Dedicated Staff IDs &amp; Permits Vault">${pbiIcon('reg_staff_ids')} IDs &amp; Permits</button>` : ''}
               ${(meta.key === 'staff_members' && canOpenHrPack) ? `<button type="button" class="btn btn-sm" data-open-hr-pack data-ui-tip="Open Bilingual Contract &amp; NSSF Pack">${pbiIcon('printer')} Contract &amp; NSSF Pack</button><button type="button" class="btn btn-sm" data-open-hr-bordereau data-ui-tip="Open Company CNSS R3 &amp; Nominal Bordereau">${pbiIcon('printer')} CNSS R3 Bordereau</button>` : ''}
               ${exportBtn('univRegPanel', meta.key)}
               ${canEnterForm(meta.form) ? `<button type="button" class="btn btn-primary" data-open-modal="${esc(meta.form)}">+ New ${esc(meta.singularLabel || meta.label.replace(/ies$/, 'y').replace(/s$/, ''))}</button>` : ''}
@@ -12356,9 +12392,12 @@
                     const staffPackBtn = (meta.key === 'staff_members' && canOpenHrPack && ci === 0 && r && r.id)
                       ? `<button type="button" class="btn-xs staff-hr-pack-inline-btn" data-open-hr-pack data-hr-pack-staff="${esc(r.id)}" data-hr-pack-name="${esc(r.name || '')}" data-ui-tip="Contract &amp; NSSF Pack" aria-label="Contract &amp; NSSF Pack">${pbiIcon('printer')}</button>`
                       : '';
+                    const staffScanBtn = (meta.key === 'staff_members' && ci === 0 && r && r.id && canEnterForm('staff'))
+                      ? `<button type="button" class="btn-xs staff-id-scan-inline-btn" data-open-staff-id-scan="${esc(r.id)}" data-ui-tip="Scan ID / Permit" aria-label="Scan ID / Permit">${pbiIcon('reg_staff_ids')}</button>`
+                      : '';
                     const monoTxt = (ci === 0 && !isMaskedPay && (meta.key === 'staff_members' || meta.key === 'drivers' || meta.key === 'customers' || meta.key === 'suppliers')) ? regNameMonogram(cell) : '';
                     const primaryCellHtml = monoTxt ? `<b class="reg-primary-name" data-monogram="${esc(monoTxt)}">${innerHtml}</b>` : `<b>${innerHtml}</b>`;
-                    return `<td class="${!isMaskedPay && (isMoney || isNum) ? 'r' : ''}${/^dob$|date|effective_to|ticket|code|_no$|plate|version|^rate$|vat_fx_rate|active_rate|vat_percent/.test(c) ? ' mono' : ''}">${ci === 0 ? `${primaryCellHtml}${appCell(r, meta.key)}${staffPackBtn}` : innerHtml}</td>`;
+                    return `<td class="${!isMaskedPay && (isMoney || isNum) ? 'r' : ''}${/^dob$|date|effective_to|ticket|code|_no$|plate|version|^rate$|vat_fx_rate|active_rate|vat_percent/.test(c) ? ' mono' : ''}">${ci === 0 ? `${primaryCellHtml}${appCell(r, meta.key)}${staffPackBtn}${staffScanBtn}` : innerHtml}</td>`;
                   }).join('')}
                 </tr>
               `).join('') || emptyRow(activeCols.length, 'No rows match the active filter.')}

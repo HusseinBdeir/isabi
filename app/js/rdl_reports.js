@@ -4224,6 +4224,7 @@
         ex.reimb = (ex.reimb || 0) + Number(sr.reimb || 0);
         ex.ot_pay = (ex.ot_pay || 0) + Number(sr.ot_pay || 0);
         ex.site_allow = (ex.site_allow || 0) + Number(sr.site_allow || 0);
+        ex.perk_allow = (ex.perk_allow || 0) + Number(sr.perk_allow || 0);
         ex.extras = (ex.extras || 0) + Number(sr.extras || 0);
         ex.late_ded = (ex.late_ded || 0) + Number(sr.late_ded || 0);
         ex.abs_ded = (ex.abs_ded || 0) + Number(sr.abs_ded || 0);
@@ -4448,7 +4449,7 @@
 
     const sumBase = staffEarnRows.reduce((s, r) => s + Number(r.base || 0), 0);
     const sumReimb = staffEarnRows.reduce((s, r) => s + Number(r.reimb || 0), 0);
-    const sumOtSite = staffEarnRows.reduce((s, r) => s + Number(r.ot_pay || 0) + Number(r.site_allow || 0) + Number(r.extras || 0), 0);
+    const sumOtSite = staffEarnRows.reduce((s, r) => s + Number(r.ot_pay || 0) + Number(r.site_allow || 0) + Number(r.perk_allow || 0) + Number(r.extras || 0), 0);
     const sumDedAll = staffEarnRows.reduce((s, r) => s + Number(r.late_ded || 0) + Number(r.abs_ded || 0) + Number(r.ded || 0), 0);
     const sumEarned = staffEarnRows.reduce((s, r) => s + Number(r.earnings || 0), 0);
     const sumPaidReg = staffEarnRows.reduce((s, r) => s + Number(r.paid || 0), 0);
@@ -4541,7 +4542,7 @@
     const attSeedList = staffEarnRows.length
       ? staffEarnRows.slice(0, 120)
       : ((p.staff && p.staff !== 'ALL')
-        ? [{ staff: p.staff, company: ctxSingleCo || 'WTC', base: 0, reimb: 0, ot_pay: 0, site_allow: 0, extras: 0, late_ded: 0, abs_ded: 0, ded: 0, earnings: 0, paid: 0, balance: 0 }]
+        ? [{ staff: p.staff, company: ctxSingleCo || 'WTC', base: 0, reimb: 0, ot_pay: 0, site_allow: 0, perk_allow: 0, extras: 0, late_ded: 0, abs_ded: 0, ded: 0, earnings: 0, paid: 0, balance: 0 }]
         : []);
     const attBreakdowns = (bridge && typeof bridge.computeStaffAttendancePeriodBreakdown === 'function')
       ? attSeedList.map(sr => {
@@ -4742,7 +4743,7 @@
               ${ctxSingleCo ? '' : '<th>Co.</th>'}
               <th class="num">${canPayUsd ? 'Base ($)' : 'Base'}</th>
               <th class="num">${canPayUsd ? 'Transp. / Reimb. ($)' : 'Transp. / Reimb.'}</th>
-              <th class="num">${canPayUsd ? 'OT, Site &amp; Extras ($)' : 'OT, Site &amp; Extras'}</th>
+              <th class="num">${canPayUsd ? 'OT, Site, Perks &amp; Extras ($)' : 'OT, Site, Perks &amp; Extras'}</th>
               <th class="num">${canPayUsd ? 'Deductions ($)' : 'Deductions'}</th>
               <th class="num">${canPayUsd ? 'Net Earned ($)' : 'Net Earned'}</th>
               <th class="num">${canPayUsd ? 'Paid ($)' : 'Paid'}</th>
@@ -4751,7 +4752,7 @@
           </thead>
           <tbody>
             ${staffEarnRows.slice(0, 120).map(sr => {
-              const otSite = Number(sr.ot_pay || 0) + Number(sr.site_allow || 0) + Number(sr.extras || 0);
+              const otSite = Number(sr.ot_pay || 0) + Number(sr.site_allow || 0) + Number(sr.perk_allow || 0) + Number(sr.extras || 0);
               const dedTot = Number(sr.late_ded || 0) + Number(sr.abs_ded || 0) + Number(sr.ded || 0);
               const stAud = staffAuditMap.get(`${normCoNm(sr.company || 'WTC')}|${normStaffNm(sr.staff)}`);
               const stAudHtml = stAud
@@ -7461,7 +7462,8 @@
         dr: lAp16.books ? Number(v.dr || 0) : 0,
         cash_usd: lAp16.books ? Number(v.cash_usd !== undefined ? v.cash_usd : (v.dr || 0)) : 0,
         discount_usd: lAp16.books ? Number(v.discount_usd || 0) : 0,
-        carried_usd: lAp16.books ? Number(v.carried_usd || 0) : 0
+        carried_usd: lAp16.books ? Number(v.carried_usd || 0) : 0,
+        site_pays: Boolean(v.site_pays)
       });
       tx = ((res16 && res16.vouchers) || []).filter(v => lAp16.books || v.type !== 'Settlement').map(mapMfgVoucher);
       allLegsTx = ((resAll16 && resAll16.vouchers) || []).filter(v => lAp16.books || v.type !== 'Settlement').map(mapMfgVoucher);
@@ -7568,6 +7570,27 @@
     }
     const hasPeriodDiscounts = Boolean(lAp16.books && Math.abs(totDiscount) >= 0.005);
     const closingBal = lAp16.books ? round2Local(openBal + totCr - totDr) : 0;
+    // Site Pays Us: a closing balance in our favour is money the party owes us up to what it was charged for the
+    // loads we took (vouchers marked site_pays, through the end date); anything beyond that is an advance, as before.
+    // Worked out leg by leg (a statement of all legs must not net one leg's overpayment against what the party
+    // owes us on another): on each leg the party owes us up to what that leg charged it, the rest is overpaid.
+    const owesByLeg = new Map();
+    tx.forEach(t => {
+      if (t.date > toD) return;
+      const lk = String(t.leg || '');
+      let a = owesByLeg.get(lk);
+      if (!a) { a = { bal: 0, paid: 0 }; owesByLeg.set(lk, a); }
+      a.bal += Number(t.cr || 0) - Number(t.dr || 0);
+      if (t.site_pays) a.paid -= Number(t.cr || 0);
+    });
+    let owesLegSum = 0, overLegSum = 0;
+    owesByLeg.forEach(a => {
+      const legOwes = Math.min(Math.max(0, -a.bal), Math.max(0, a.paid));
+      owesLegSum += legOwes;
+      overLegSum += Math.max(0, -a.bal - legOwes);
+    });
+    const owesUs = lAp16.books ? round2Local(Math.min(Math.max(0, -closingBal), owesLegSum)) : 0;
+    const owedToUsOnly = Boolean(owesUs > 0.005 && (-closingBal - owesUs) <= 0.005 && overLegSum <= 0.005);
     const allTimeLegBal = lAp16.books ? round2Local(tx.reduce((s, t) => s + Number(t.cr || 0) - Number(t.dr || 0), 0)) : 0;
 
     // Per-entity payable balances on this leg (prevents consolidated scope from attributing multi-entity sum to one BU)
@@ -7631,6 +7654,8 @@
       totCarried,
       hasPeriodDiscounts,
       closingBal,
+      owesUs,
+      owedToUsOnly,
       allTimeLegBal,
       byCoOpen,
       settleTargetCo,
@@ -7657,9 +7682,11 @@
     const coInfo = CO_LEGAL[m.co] || CO_LEGAL.WTC;
     const canBooks = Boolean(m.lAp16 && m.lAp16.books);
     const latest = m.periodRows.slice(-5);
-    const balWordEn = m.closingBal < -0.005 ? 'Advance / Credit in Favor' : 'Net Balance Due';
-    const balWordAr = m.closingBal < -0.005 ? 'رصيد مدفوع مقدماً' : 'صافي الرصيد المستحق';
-    const balWordFr = m.closingBal < -0.005 ? 'Avance en votre faveur' : 'Solde net à payer';
+    // In our favour because the party pays us for loads we took: the balance is due to us, not an advance we paid.
+    const balWordEn = m.owedToUsOnly ? 'Balance Due to Us' : (m.closingBal < -0.005 ? 'Advance / Credit in Favor' : 'Net Balance Due');
+    const balWordAr = m.owedToUsOnly ? 'الرصيد المستحق لنا' : (m.closingBal < -0.005 ? 'رصيد مدفوع مقدماً' : 'صافي الرصيد المستحق');
+    const balWordFr = m.owedToUsOnly ? 'Solde dû en notre faveur' : (m.closingBal < -0.005 ? 'Avance en votre faveur' : 'Solde net à payer');
+    const balAmtTxt = m.owedToUsOnly ? fmtUsd(-m.closingBal, 2) : fmtUsdSigned(m.closingBal, 2);
 
     const showDiscBreakdown = Boolean(canBooks && m.hasPeriodDiscounts);
     const hasCarried = Boolean(showDiscBreakdown && Math.abs(Number(m.totCarried || 0)) >= 0.005);
@@ -7677,7 +7704,7 @@
         showDiscBreakdown ? `  المدفوع نقداً أو مصرفياً: ${_fmtStmtUnsignedOrNeg(m.totCashPaid)}` : '',
         hasCarried ? `  رصيد منقول: ${_fmtStmtUnsignedOrNeg(m.totCarried)}` : '',
         showDiscBreakdown ? `  الحسومات المكتسبة: ${_fmtStmtUnsignedOrNeg(m.totDiscount)}` : '',
-        canBooks ? `${balWordAr}: ${fmtUsdSigned(m.closingBal, 2)}` : ''
+        canBooks ? `${balWordAr}: ${balAmtTxt}` : ''
       ].filter(Boolean);
       if (latest.length) {
         lines.push('', 'آخر الحركات:');
@@ -7703,7 +7730,7 @@
         showDiscBreakdown ? `  Payé (trésorerie) : ${_fmtStmtUnsignedOrNeg(m.totCashPaid)}` : '',
         hasCarried ? `  Solde reporté : ${_fmtStmtUnsignedOrNeg(m.totCarried)}` : '',
         showDiscBreakdown ? `  Remises obtenues : ${_fmtStmtUnsignedOrNeg(m.totDiscount)}` : '',
-        canBooks ? `${balWordFr} : ${fmtUsdSigned(m.closingBal, 2)}` : ''
+        canBooks ? `${balWordFr} : ${balAmtTxt}` : ''
       ].filter(Boolean);
       if (latest.length) {
         lines.push('', 'Derniers mouvements :');
@@ -7728,7 +7755,7 @@
       showDiscBreakdown ? `  Cash Paid: ${_fmtStmtUnsignedOrNeg(m.totCashPaid)}` : '',
       hasCarried ? `  Carried Balance: ${_fmtStmtUnsignedOrNeg(m.totCarried)}` : '',
       showDiscBreakdown ? `  Settlement Discounts: ${_fmtStmtUnsignedOrNeg(m.totDiscount)}` : '',
-      canBooks ? `${balWordEn}: ${fmtUsdSigned(m.closingBal, 2)}` : ''
+      canBooks ? `${balWordEn}: ${balAmtTxt}` : ''
     ].filter(Boolean);
     if (latest.length) {
       lines.push('', 'Latest Movements:');
@@ -8396,7 +8423,9 @@
           ['Payable Leg', legLbl.en],
           ['Account Code', '401 · Suppliers AP'],
           ['Transactions', `${periodRows.length} vouchers in period`],
-          ['Net Payable Balance', lAp16.books ? fmtUsdSigned(closingBal, 2) : 'Restricted']
+          (lAp16.books && m.owedToUsOnly)
+            ? ['Balance Due to Us', fmtUsd(-closingBal, 2)]
+            : ['Net Payable Balance', lAp16.books ? fmtUsdSigned(closingBal, 2) : 'Restricted']
         ])}
       </div>
       ${partyBlockHtml('Supplier Account / كشف حساب المورد', supName, `${legLbl.en} · ${dt.supSubtitle}`, 'Account Currency: Fresh USD', '')}
@@ -8466,6 +8495,11 @@
             <td class="num">${lAp16.books ? fmtUsd(openCr + totCr, 2) : fmtUsd(totCr, 2)}</td>
             <td class="num">${lAp16.books ? fmtUsdSigned(closingBal, 2) : 'Restricted'}</td>
           </tr>
+          ${(lAp16.books && m.owedToUsOnly) ? `
+          <tr class="rdl-subtotal-row rdl-owed-to-us-row">
+            <td colspan="6">Balance Due to Us (the site pays us for the loads we took)</td>
+            <td class="num bold">${fmtUsd(-closingBal, 2)}</td>
+          </tr>` : ''}
         </tfoot>
       </table>
       ${_renderStmtSettleTieoutHtml({

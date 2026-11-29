@@ -2039,6 +2039,78 @@
     return (n < 0 ? '-$' : '+$') + s;
   }
 
+  // ══ Site Pays Us (owner 2026-11-28) ═══════════════════════════════════════════════════════════════════════════
+  // A purchase material rate or cost below zero means the site pays us to take the material. The stored figure
+  // keeps its minus sign (no data change); a screen reads the amount with its direction in words instead.
+  // A CSV export takes the signed figure from data-csv (_extractDetachedCellText), so exported columns stay numbers.
+  const SITE_PAYS_TEXT = {
+    rate: ['Site Pays Us', 'The site pays us this rate to take the material. It is money owed to us, not a cost.'],
+    amount: ['Received', 'The site pays us for this load. It is money owed to us, not a cost.', 'Received (money)'],
+    net: ['Net Received', 'What the site pays us for this load is more than its haulage.'],
+    balance: ['Owes Us', 'This party owes us under an agreement where it pays us. It is not an overpayment.'],
+    total: ['Paid by Sites', 'Money sites pay us to take their material. It is already taken off the material cost.']
+  };
+  function isSitePaysAmount(v) {
+    const n = Number(v);
+    return Number.isFinite(n) && n < -0.0000005;
+  }
+  function sitePaysMoneyHtml(signedVal, kind, decimals = 2, unitLbl = '') {
+    const n = Number(signedVal || 0);
+    const txt = SITE_PAYS_TEXT[kind] || SITE_PAYS_TEXT.amount;
+    return `<span class="site-pays-cell" data-csv="${esc(fmtUSD(n, decimals))}" data-ui-tip="${esc(txt[1])}"><span class="badge badge-ok site-pays-pill"${txt[2] ? ` data-i18n-as="${esc(txt[2])}"` : ''}>${txt[0]}</span> <strong data-no-i18n="1">${fmtUSD(Math.abs(n), decimals)}${unitLbl ? ' / ' + esc(unitLbl) : ''}</strong></span>`;
+  }
+  // Plain-text form for hints, live totals and one-line summaries.
+  function sitePaysMoneyText(signedVal, kind, decimals = 2, unitLbl = '') {
+    const txt = SITE_PAYS_TEXT[kind] || SITE_PAYS_TEXT.amount;
+    return `${txt[0]} ${fmtUSD(Math.abs(Number(signedVal || 0)), decimals)}${unitLbl ? ' / ' + unitLbl : ''}`;
+  }
+  // A raw material ticket whose material leg is money the site pays us (a return of such a load is not one).
+  function isSitePaysRawTicket(r) {
+    return Boolean(r && !r.voided && isSitePaysAmount(r.cost) && rawSign(r) > 0);
+  }
+  // A purchase agreement whose material rate (per unit or per truck load) is money the site pays us.
+  function isSitePaysRule(r) {
+    if (!r || r.voided || !/^Purchase Price \((Site|Supplier)\)$/i.test(String(r.rule_type || '').trim())) return false;
+    return isSitePaysAmount(isMatIndiffRule(r) ? ruleIndiffPrice(r) : (r.unit_price ?? r.price));
+  }
+  // Money sites paid us inside a raw material cost figure, for the period, basis and company in view (or
+  // opts.company / opts.basis / opts.ignorePeriod). Read from the tickets, because the stored period totals carry
+  // no such split: ready is false until the ticket records are loaded, and a screen then shows no split at all.
+  // Never changes a total: it only says how much of the material figure is money coming in.
+  const _sitePaidWeak = new WeakMap();
+  function computeSitePaidSplit(opts = {}) {
+    const list = (SEED && SEED.records && SEED.records.raw_purchases) || [];
+    if (!list.length || !SEED._recordsReady) return { paid: 0, loads: 0, sites: 0, ready: false };
+    const rows = filterRecords(list, {
+      ignoreSearch: true, tableKey: 'raw_purchases',
+      basis: opts.basis || STATE.basis || 'tx',
+      company: opts.company || STATE.company,
+      ignorePeriod: Boolean(opts.ignorePeriod)
+    });
+    const hit = _sitePaidWeak.get(rows);
+    if (hit) return hit;
+    const out = sumSitePaidRows(rows);
+    _sitePaidWeak.set(rows, out);
+    return out;
+  }
+  function sumSitePaidRows(rows) {
+    let paid = 0, loads = 0;
+    const sites = new Set();
+    for (let i = 0; i < (rows || []).length; i++) {
+      const r = rows[i];
+      if (!r || r.voided || !isSitePaysAmount(r.cost)) continue;
+      const sgn = rawSign(r);
+      if (!sgn) continue;
+      paid -= sgn * Number(r.cost || 0);
+      if (sgn > 0) {
+        loads += 1;
+        if (r.site) sites.add(String(r.site).trim().toLowerCase());
+      }
+    }
+    return { paid: round2(Math.max(0, paid)), loads, sites: sites.size, ready: true };
+  }
+  window.__mfgSitePaidSplit = computeSitePaidSplit;
+
   function fmtSignedLBP(v) {
     const n = Math.round(Number(v || 0));
     if (Math.abs(n) <= 1) return '0 LL';
@@ -6654,10 +6726,16 @@
           quarry_qty: 0,
           quarry_bundled_loads: 0,
           quarry_mat_only_loads: 0,
+          // Site Pays Us: the part of the material credit that is money the site owes us for loads we took
+          // (cost below zero), and how much of a balance in our favour it explains (the rest is an overpayment).
+          quarry_site_paid: 0,
+          quarry_owes_us: 0,
           _sitesSet: new Set(),
           trans_cr: 0,
           trans_pd: 0,
           trans_rem: 0,
+          trans_paid_to_us: 0,
+          trans_owes_us: 0,
           trans_sup_loads: 0,
           trans_sup_cr: 0,
           trans_cust_loads: 0,
@@ -6698,6 +6776,7 @@
         const rSo = ensureRow(effSup(rp.site_owner, rp.company, rpDate));
         if (rSo) {
           rSo.quarry_cr += sgn * Number(rp.cost || 0);
+          if (Number(rp.cost || 0) < 0) rSo.quarry_site_paid -= sgn * Number(rp.cost || 0);
           if (sgn > 0) rSo.quarry_loads += 1;
           rSo.quarry_qty += sgn * ticketProductQty(rp);
           const stLbl = String(rp.site || '').trim();
@@ -6716,6 +6795,7 @@
           const tcVal = Number(rp.trans_cost || 0);
           rTo.trans_cr += sgn * tcVal;
           rTo.trans_sup_cr += sgn * tcVal;
+          if (tcVal < 0) rTo.trans_paid_to_us -= sgn * tcVal;
           if (sgn > 0 && tcVal !== 0) rTo.trans_sup_loads += 1;
         }
       }
@@ -6891,10 +6971,22 @@
     let totExpCrUsd = 0, totExpPdUsd = 0, totExpRemUsd = 0;
     let totExpVatRemUsd = 0, totExpRemLbp = 0, totExpRemTtc = 0;
     let quarryPayees = 0, transPayees = 0, expPayees = 0;
+    let totQuarrySitePaid = 0, totQuarryOwesUs = 0, totTransOwesUs = 0;
 
     byNorm.forEach(r => {
       const qRem = r.quarry_cr - r.quarry_pd;
       const tRem = r.trans_cr - r.trans_pd;
+      // A balance in our favour is "owed to us" up to what the party was charged for loads we took; anything
+      // beyond that is money we paid above the credit (an overpayment), as before.
+      const qSitePaid = Math.max(0, r.quarry_site_paid);
+      const tPaidToUs = Math.max(0, r.trans_paid_to_us);
+      r.quarry_site_paid = round2(qSitePaid);
+      r.quarry_owes_us = round2(Math.min(Math.max(0, -qRem), qSitePaid));
+      r.trans_paid_to_us = round2(tPaidToUs);
+      r.trans_owes_us = round2(Math.min(Math.max(0, -tRem), tPaidToUs));
+      totQuarrySitePaid += r.quarry_site_paid;
+      totQuarryOwesUs += r.quarry_owes_us;
+      totTransOwesUs += r.trans_owes_us;
       const eRetAll = r.exp_ret_wtc_usd + r.exp_ret_other_usd;
       const eRemU = (r.exp_cr_usd - eRetAll) - r.exp_pd_usd;
       const eVatRemU = r.exp_vat_cr_usd - r.exp_vat_pd_usd;
@@ -6963,6 +7055,9 @@
         quarry_cr: round2(totQuarryCr),
         quarry_pd: round2(totQuarryPd),
         quarry_rem: round2(totQuarryRem),
+        quarry_site_paid: round2(totQuarrySitePaid),
+        quarry_owes_us: round2(totQuarryOwesUs),
+        trans_owes_us: round2(totTransOwesUs),
         quarry_payees: quarryPayees,
         trans_cr: round2(totTransCr),
         trans_sup_cr: round2(totTransSupCr),
@@ -6989,6 +7084,34 @@
     return out;
   }
   window.__mfgComputeThreeLegPayables = computeThreeLegPayablesBreakdown;
+
+  // Is a supplier's net balance in our favour fully money they owe us for loads we took (Site Pays Us)? Then a
+  // screen reads "Owes Us $X" for it. Any part beyond that is an overpayment and keeps the existing wording.
+  // coKey: the company the balance was worked out for (the 360 view reads one company's figures even while the
+  // group is in view); the dates follow the 360 view's own range. A leg paid above its credit is an overpayment
+  // whatever the other legs hold, so the answer is then no.
+  function payableLegsOverpaidPart(row) {
+    if (!row) return 0;
+    const qOver = row.quarry_rem < -0.005 ? Math.max(0, -row.quarry_rem - Number(row.quarry_owes_us || 0)) : 0;
+    const tOver = row.trans_rem < -0.005 ? Math.max(0, -row.trans_rem - Number(row.trans_owes_us || 0)) : 0;
+    const eOver = row.exp_rem_ttc < -0.005 ? -row.exp_rem_ttc : 0;
+    return round2(qOver + tOver + eOver);
+  }
+  function supplierOwesUsOnly(supName, apBal, coKey) {
+    const bal = Number(apBal || 0);
+    if (!(bal < -0.005) || !supName) return false;
+    let brk = null;
+    try {
+      const inspRng = typeof getActiveInspectorDateRange === 'function' ? getActiveInspectorDateRange() : null;
+      // The balance in a dated view is the closing balance at the range's end, so the payables are read from the
+      // start of the books through that end date (never the period alone).
+      brk = computeThreeLegPayablesBreakdown(Object.assign({ company: coKey || STATE.company }, (inspRng && inspRng.to) ? { range: { from: '', to: inspRng.to } } : { ignorePeriod: true }));
+    } catch (_) { brk = null; }
+    const row = brk && brk.byNorm ? brk.byNorm.get(normSupPayable(supName)) : null;
+    if (!row) return false;
+    const owes = round2(Number(row.quarry_owes_us || 0) + Number(row.trans_owes_us || 0));
+    return owes > 0.005 && (-bal - owes) <= 0.005 && payableLegsOverpaidPart(row) <= 0.005;
+  }
 
   function normStmt16Leg(rawLeg) {
     const s = String(rawLeg || '').trim().toLowerCase();
@@ -7113,7 +7236,10 @@
               srcKey: 'raw_purchases',
               srcId: String(rp.id || ''),
               srcLeg: 'material',
-              type: sgn < 0 ? 'Material Return' : 'Raw Material',
+              // A load the site pays us to take (cost below zero) is named so on the statement, and marked so a
+              // closing balance in our favour can read "Balance Due to Us" (a return of such a load takes it back).
+              type: sgn < 0 ? 'Material Return' : (isSitePaysAmount(rp.cost) ? 'Site Pays Us' : 'Raw Material'),
+              site_pays: isSitePaysAmount(rp.cost),
               desc: `${matName} (${fmtQ(qtyVal)} ${rp.uom || 't'})`,
               cr: matCr,
               dr: 0,
@@ -7143,6 +7269,8 @@
               srcId: String(rp.id || ''),
               srcLeg: 'transport',
               type: sgn < 0 ? 'Supplier Trans Return' : 'Supplier Transport',
+              // A transport leg below zero (the hauler pays us) carries the same mark as a load the site pays for.
+              site_pays: isSitePaysAmount(rp.trans_cost),
               desc: `Inbound Transport - ${matName}${rp.truck ? ' (' + rp.truck + ')' : ''}`,
               cr: trCr,
               dr: 0,
@@ -8251,14 +8379,23 @@
     return true;
   }
 
-  function renderCustStmtActionsHtml(partyName, panelId, canShareBooks) {
-    if (STATE.kioskLocked || !canAccessRdlReport('14')) return '';
+  function renderCustStmtActionsHtml(partyName, panelId, canShareBooks, settleSpec = null) {
+    if (STATE.kioskLocked) return '';
     const party = String(partyName || '').trim();
     if (!party || party === 'ALL' || party.startsWith('(')) return '';
-    const shareBtn = canShareBooks
+    const canStmt = canAccessRdlReport('14');
+    const canSettle = Boolean(settleSpec && settleSpec.canSettle && Number(settleSpec.openUsd || 0) > 0.005);
+    if (!canStmt && !canSettle) return '';
+    const stmtBtn = canStmt
+      ? `<button type="button" class="raw-leg-act-btn" data-open-cust-stmt="${esc(party)}" data-stmt-panel="${esc(panelId || '')}" data-ui-tip="Open Statement 14 (Customer SOA)" aria-label="Open Statement 14 (Customer SOA)">${ic('statements')}</button>`
+      : '';
+    const shareBtn = (canStmt && canShareBooks)
       ? `<button type="button" class="raw-leg-act-btn raw-leg-act-wa" data-open-cust-stmt="${esc(party)}" data-stmt-share="1" data-stmt-panel="${esc(panelId || '')}" data-ui-tip="Share Statement (WhatsApp / PDF)" aria-label="Share Statement (WhatsApp / PDF)">${ic('send_msg')}</button>`
       : '';
-    return `<span class="raw-leg-stmt-actions no-print"><button type="button" class="raw-leg-act-btn" data-open-cust-stmt="${esc(party)}" data-stmt-panel="${esc(panelId || '')}" data-ui-tip="Open Statement 14 (Customer SOA)" aria-label="Open Statement 14 (Customer SOA)">${ic('statements')}</button>${shareBtn}</span>`;
+    const settleBtn = canSettle
+      ? `<button type="button" class="raw-leg-act-btn raw-leg-act-settle" data-ar-quick-settle="${esc(settleSpec.kind || 'mfg_receipt')}" data-qs-co="${esc(settleSpec.co || '')}" data-qs-party="${esc(party)}" data-qs-prop="${esc(settleSpec.prop || '')}" data-qs-unit="${esc(settleSpec.unit || '')}" data-qs-ref="${esc(settleSpec.ref || '')}" data-qs-id="${esc(settleSpec.rowId || '')}" data-qs-open="${Number(settleSpec.openUsd || 0).toFixed(2)}" data-ui-tip="Record Receipt" aria-label="Record Receipt">${ic('receipt')}</button>`
+      : '';
+    return `<span class="raw-leg-stmt-actions no-print">${stmtBtn}${shareBtn}${settleBtn}</span>`;
   }
 
   function normMofTaxId(raw) {
@@ -11244,7 +11381,7 @@
   }
 
   const _PAYROLL_MASKED_COL_RE = {
-    staff_members: /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|reimbursement|reimbursement_lbp|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status|amount|usd_amount|lbp_amount|total|total_ttc)$/i,
+    staff_members: /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|reimbursement|reimbursement_lbp|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|perk_allow|perk_usd|perk_lbp|perk_lines|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status|amount|usd_amount|lbp_amount|total|total_ttc)$/i,
     employments: /^(?:monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|salary_pending|reimbursement|reimbursement_lbp|package_usd|daily_rate|deduction|total_paid|total_earned|rem_payment|lbp_amount|usd_amount|base_salary|salary_status|amount|total|total_ttc)$/i,
     salaries: /^(?:amount|lbp_amount|usd_amount|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|reimbursement|reimbursement_lbp|deduction|month_earnings|month_cum_paid|cash_usd|bank_usd|unmatched_usd)$/i,
     attendance: /^(?:extra_usd|overtime_usd|deduction_usd|net_usd|wage_usd|amount|usd_amount|sales_ot_usd|raw_ot_usd|total_ot_usd|in_payroll_usd|total|diff|ot_pay_usd|late_ded_usd|abs_ded_usd|earned_usd|lost_usd|payroll_impact_usd|extra_lbp)$/i,
@@ -12094,7 +12231,7 @@
     const k = String(colKey || '');
     if (/^(cost_class|cost_bucket|working_days|assigned_trucks|trucksStr|companies_list|trucks_list|drivers_list|gps_status|lifecycle|last_load|supplier_role|payable_leg|in_time|out_time|check_in|check_out|shift_str|shift_basis_lbl|display_type|sal_status_lbl)$/i.test(k)) return false;
     if (isBooleanColKey(k)) return false;
-    return /(?:^|_)(?:cr|pd|rem)$|price|cost|amount|total|vat_amount|^vat$|limit|salary|balance|remaining|haul|adj|indiff|rate_usd|daily_usd|principal|^value$|previous_value|^change$|cash_in|cash_out|closing_till|in_usd|out_usd|net_usd|open_usd|close_usd|in_lbp|out_lbp|net_lbp|close_lbp|close_combined|rec_usd|gave_usd|owes_usd|owes_lbp|ext_received_usd|ext_gave_usd|ext_owes_usd|ext_owes_lbp|usd_delta|lbp_delta|^lbp$|entries_cnt|overtime_rate|ot_bonus|l_per_100km|flag_count|qty|litres|capacity|factor|pct|percentage|days|hours|_count$|odometer|interest_rate|exchange_rate|^lat|^long|loads|fills|rules|tickets|trips|km_run|debit|credit|earnings|paid|base|ot_hrs|ot_pay|late_hrs|late_ded|absent_days|abs_ded|site_allow|ar_current|ar_1_60|ar_60_plus|ap_material|ap_haulage|ap_expense|ap_settled|ap_on_credit|opening_ap|opening_ar|credit_sales_ttc|cash_sales_ttc|cash_expense|settlements_paid|sales_ttc|net_sum|tons_sold|qty_sold|trans_rev|tally|leave_days|extra_usd|payroll_impact_usd|unmatched_usd|vouchers|accrued|outstanding|paid_fifo|logs_cnt|ot_logs|late_logs|vac_days|sick_days|net_att_impact|reimbursement|deduction|overtime_multiplier/i.test(k);
+    return /(?:^|_)(?:cr|pd|rem)$|price|cost|amount|total|vat_amount|^vat$|limit|salary|balance|remaining|haul|adj|indiff|rate_usd|daily_usd|principal|^value$|previous_value|^change$|cash_in|cash_out|closing_till|in_usd|out_usd|net_usd|open_usd|close_usd|in_lbp|out_lbp|net_lbp|close_lbp|close_combined|rec_usd|gave_usd|owes_usd|owes_lbp|ext_received_usd|ext_gave_usd|ext_owes_usd|ext_owes_lbp|usd_delta|lbp_delta|^lbp$|entries_cnt|overtime_rate|ot_bonus|l_per_100km|flag_count|qty|litres|capacity|factor|pct|percentage|days|hours|_count$|odometer|interest_rate|exchange_rate|^lat|^long|loads|fills|rules|tickets|trips|km_run|debit|credit|earnings|paid|base|ot_hrs|ot_pay|late_hrs|late_ded|absent_days|abs_ded|site_allow|perk_allow|ar_current|ar_1_60|ar_60_plus|ap_material|ap_haulage|ap_expense|ap_settled|ap_on_credit|opening_ap|opening_ar|credit_sales_ttc|cash_sales_ttc|cash_expense|settlements_paid|sales_ttc|net_sum|tons_sold|qty_sold|trans_rev|tally|leave_days|extra_usd|payroll_impact_usd|unmatched_usd|vouchers|accrued|outstanding|paid_fifo|logs_cnt|ot_logs|late_logs|vac_days|sick_days|net_att_impact|reimbursement|deduction|overtime_multiplier/i.test(k);
   }
 
   function isDefaultDescSortKey(colKey) {
@@ -12654,17 +12791,20 @@
   // "Empty Columns" chip. Judged on the whole filtered set, never on the rows painted so far.
   // Never on an empty table, nor while the column is filtered or carries the sort arrow (also the default
   // sort). valFn may join a figure to its count (Driver OT with its trips) so a mistake is not hidden.
+  // A column it keeps carries zc-keep: the table's renderer then owns the judgement and the every-table
+  // pass (markAutoEmptyColumns) leaves the whole table alone, so its core columns are never hidden. The
+  // payroll registers are also listed in AUTO_EMPTY_OWNED_VIEWS, for the seats where no zeroColCls runs.
   function zeroColCls(view, key, rows, valFn) {
     const list = Array.isArray(rows) ? rows : [];
-    if (!list.length) return '';
+    if (!list.length) return ' zc-keep';
     const cf = (STATE.colFilters && STATE.colFilters[view]) || {};
-    if (cf[key] && String(cf[key]).trim()) return '';
+    if (cf[key] && String(cf[key]).trim()) return ' zc-keep';
     const s = (STATE.sortBy && STATE.sortBy[view]) || _defaultSortBy[view] || {};
-    if (s.key === key) return '';
+    if (s.key === key) return ' zc-keep';
     const get = typeof valFn === 'function' ? valFn : (r => (r ? r[key] : 0));
     for (let i = 0; i < list.length; i++) {
       const n = Number(get(list[i]) || 0);
-      if (!Number.isFinite(n) || Math.abs(n) >= 0.005) return '';
+      if (!Number.isFinite(n) || Math.abs(n) >= 0.005) return ' zc-keep';
     }
     return ' is-all-zero';
   }
@@ -15208,8 +15348,11 @@
       if (cur.nodeType !== 1) return;
       const tag = cur.tagName;
       if (tag === 'STYLE' || tag === 'SCRIPT' || cur.hidden) return;
+      if (cur.classList && (cur.classList.contains('staff-id-scan-inline-btn') || cur.hasAttribute('data-open-staff-id-scan'))) return;
       if (cur.style && cur.style.display === 'none') return;
-      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('ar-stmt-sent-sub') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-csv-ignore') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id'))) return;
+      // A cell that words a figure (Site Pays Us $3.00) exports the signed figure itself.
+      if (cur.hasAttribute && cur.hasAttribute('data-csv')) { out += cur.getAttribute('data-csv') || ''; return; }
+      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('ar-stmt-sent-sub') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('emp-career-inline-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-csv-ignore') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id') || cur.hasAttribute('data-open-staff-career'))) return;
       if (tag === 'BR') { out += ' '; return; }
       const isBlock = tag === 'DIV' || tag === 'P' || tag === 'LI' || tag === 'SMALL' || tag === 'TR' || tag === 'SECTION' || tag === 'BLOCKQUOTE' || /^H[1-6]$/.test(tag);
       if (isBlock) out += ' ';
@@ -16404,7 +16547,7 @@
   const WORD_EDITABLE_ID_KEY_RE = /^(id|name|code|ticket_no|origin_ticket_no|invoice_no|invoice|external_invoice|vat_invoice|voucher|reference|phone|contact|mof_no|financial_no|plate_no|serial_no)$/i;
   const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|no_material_charge|includes_transport|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending)$/i;
   const WORD_LOCK_MODAL_ID_SET = new Set([
-    'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_transunitprice', 'f_discount', 'f_tip', 'f_standing_disc',
+    'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_pr_paydir', 'f_transunitprice', 'f_discount', 'f_tip', 'f_standing_disc',
     'f_mat_total', 'f_trans_total', 'f_total_usd', 'f_gross_amount', 'f_amount', 'f_vat', 'f_net', 'f_total',
     'f_usd', 'f_lbp', 'f_fxrate', 'f_rate', 'f_vatpct', 'f_vatfx',
     'f_days', 'f_hours', 'f_sched_hours', 'f_worked_hours', 'f_ot_hours', 'f_late_hours', 'f_leave_days',
@@ -16504,6 +16647,7 @@
     reg_equipment: 'equipment',
     reg_drivers: 'drivers',
     reg_staff: 'staff_members',
+    reg_staff_ids: 'staff_members',
     reg_roles: 'staff_roles',
     reg_sites: 'sites',
     reg_regions: 'regions',
@@ -16528,6 +16672,7 @@
     reg_equipment: ['equipment'],
     reg_drivers: ['drivers'],
     reg_staff: ['staff_members'],
+    reg_staff_ids: ['staff_members'],
     reg_roles: ['staff_roles'],
     reg_fx_rates: ['fx_rates', 'currencies'],
     reg_currencies: ['fx_rates', 'currencies'],
@@ -17473,6 +17618,7 @@
       universal: true,
       tabs: [
         { view: 'reg_staff', label: 'Staff Members', icon: 'reg_staff', universal: true, badgeFn: u => getStaffComplianceExceptionBadge(u) },
+        { view: 'reg_staff_ids', label: 'Staff IDs & Permits', icon: 'reg_staff_ids', universal: true },
         { view: 'reg_roles', label: 'Staff Roles', icon: 'reg_roles', universal: true }
       ]
     },
@@ -17809,7 +17955,7 @@
     if (parentHubId === 'univ_catalog' && (canonView === 'reg_products' || canonView === 'reg_items' || canonView === 'reg_categories') && Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_catalog') && !hp.hubs.univ_catalog) {
       return false;
     }
-    if ((canonView === 'reg_staff' || canonView === 'reg_roles') && !Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_staff') && Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_fleet')) {
+    if ((canonView === 'reg_staff' || canonView === 'reg_staff_ids' || canonView === 'reg_roles') && !Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_staff') && Object.prototype.hasOwnProperty.call(hp.hubs, 'univ_fleet')) {
       return Boolean(hp.hubs.univ_fleet);
     }
     if (h && Array.isArray(h.tabs)) {
@@ -23608,7 +23754,7 @@
   function salesRuleHasMatPrice(r) {
     return Boolean(r && (isNoMatChargeRule(r) || Number(r.unit_price || r.price || 0) > 0 || ruleIndiffPrice(r) != null));
   }
-  function resolveListPriceRuleRate(lpRule, fallbackLp, baseUom, targetUom, tonFactor) {
+  function resolveListPriceRuleRate(lpRule, fallbackLp, baseUom, targetUom, tonFactor, convOpts) {
     const lpUnit = (lpRule && lpRule.unit) ? lpRule.unit : (baseUom || 'm³');
     const isFlat = /^truck$/i.test(String(lpUnit || '').trim());
     const raw = lpRule
@@ -23616,8 +23762,8 @@
       : (fallbackLp != null ? Number(fallbackLp) : null);
     if (raw == null || !Number.isFinite(raw) || !(raw > 0)) return { rate: null, isFlat: false, converted: false, note: '' };
     if (isFlat) return { rate: round2(raw), isFlat: true, converted: false, note: 'Per Truck Load' };
-    const conv = convertRateForTicketUom(raw, lpUnit, targetUom || lpUnit, tonFactor);
-    return { rate: Number(conv.rate || 0), isFlat: false, converted: Boolean(conv.converted), note: String(conv.note || '') };
+    const conv = convertRateForTicketUom(raw, lpUnit, targetUom || lpUnit, tonFactor, convOpts);
+    return { rate: Number(conv.rate || 0), isFlat: false, converted: Boolean(conv.converted), note: String(conv.note || ''), needsTruckSize: Boolean(conv.needsTruckSize) };
   }
   function signedLegAmount(gross, disc = 0) {
     const g = round2(gross);
@@ -23671,19 +23817,24 @@
     const ov = Array.isArray(rec.admin_overrides) ? rec.admin_overrides : [];
     return ov.includes(leg === 'trans' ? 'f_transunitprice' : 'f_unitprice') ? pick : '';
   }
-  // 360 Modify drawer selects for the same choice (number-locked for Words-Only seats via WORD_LOCK_NUMERIC_KEY_RE)
-  function inspLegBasisFields(row, isRaw) {
-    if (!row || row.removed_slip || (typeof isReturnTicket === 'function' && isReturnTicket(row))) return [];
-    if (!isRaw && String(row.sale_type || 'Delivery') === 'Unregistered') return [];
-    const uom = String(row.uom || 'm³').trim();
-    if (/^truck$/i.test(uom)) return [];
-    const opts = [['', 'As the Agreement'], ['truck', 'Per Truck Load'], ['qty', /^ton/i.test(uom) ? 'Per Ton' : 'Per m³']];
-    const out = [{ key: 'mat_basis', label: 'Material Rate Basis', type: 'select', options: opts, sec: 3, getVal: r => ticketLegBasisPick(r, 'mat') }];
-    const hasHaul = isRaw
-      ? !(/^company|^supplier[-\s]*delivered/i.test(String(row.transport_by || '')) || (typeof isBundledRawTicket === 'function' && isBundledRawTicket(row)))
-      : String(row.sale_type || 'Delivery') === 'Delivery';
-    if (hasHaul) out.push({ key: 'trans_basis', label: 'Transport Rate Basis', type: 'select', options: opts, sec: 3, getVal: r => ticketLegBasisPick(r, 'trans') });
-    return out;
+  // 360 Modify drawer selects for the same choice: retired with rate typing on tickets (owner 2026-11-29). A basis
+  // already saved on a ticket keeps working through ticketLegBasisPick while its typed rate is kept.
+  function inspLegBasisFields() {
+    return [];
+  }
+  // 360 Modify drawer: ticket rates and the unit follow the price agreement (owner 2026-11-29), for every seat. An
+  // Unregistered (spot cash) sale keeps its typed price; any other ticket changes its unit from the ticket form (Edit),
+  // where the price is converted to the unit chosen.
+  function inspAgreementLock(row, kind, isRaw, leg) {
+    if (!row) return {};
+    if (!isRaw && String(row.sale_type || '') === 'Unregistered') return {};
+    // A Price Pending raw ticket takes its final supplier invoice cost (material leg), as in the entry form
+    if (isRaw && leg === 'mat' && row.price_pending) return {};
+    return {
+      agreementLocked: kind === 'uom'
+        ? 'The unit follows the price agreement · change it from the ticket form (Edit), where the price is converted'
+        : 'Rates come only from the price agreement · change the agreement to change this price'
+    };
   }
   // Drawer save: a basis choice marks that leg's rate as Admin-overridden (so backfill leaves it), "As the Agreement" clears it
   function applyInspLegBasisSave(row, editedKeySet, isRaw) {
@@ -25844,7 +25995,7 @@
         const uom = String(s.uom || baseUom || 'm³');
         const isTruckUom = /^truck$/i.test(uom);
         const tonFactor = resolveProductTonFactor(prod, s.product);
-        const trkRow = (anyCandidateTruckSize || activeSalesRule || activeTrRule) && s.truck
+        const trkRow = (anyCandidateTruckSize || activeSalesRule || activeTrRule || isTruckUom) && s.truck
           ? equipInfo(s.truck, s.company || 'WTC', false, { date: d, side: 'sales', customer: s.customer, site: isDelivery ? s.site : '', subTruck: s.wb_truck, owner: s.truck_owner })
           : null;
         const tsMatch = (anyCandidateTruckSize || (activeSalesRule && Number(activeSalesRule.truck_size) > 0) || (activeTrRule && Number(activeTrRule.truck_size) > 0))
@@ -25959,15 +26110,16 @@
               : (ruleIndiff
                   ? Number(ruleIndiffPrice(activeSalesRule) || 0)
                   : Number(activeSalesRule.unit_price ?? activeSalesRule.price ?? activeSalesRule.rate ?? 0));
-            const matConv = noMatCharge ? { rate: 0 } : (!ruleIndiff ? convertRateForTicketUom(rawRate, ruleMatUnit, uom, tonFactor) : { rate: round2(rawRate) });
-            const targetUp = noMatCharge ? 0 : Number(matConv.rate || 0);
+            const matConv = noMatCharge ? { rate: 0 } : (!ruleIndiff ? convertRateForTicketUom(rawRate, ruleMatUnit, uom, tonFactor, truckConvOptsFor(effCap, d, s, 'mat')) : { rate: round2(rawRate) });
+            // per-truck price from a per m3 / per Ton agreement keeps its truck-size tier adjustment, as in the form
+            const targetUp = noMatCharge ? 0 : Number((Number(matConv.rate || 0) + ((isTruckUom && matConv.converted && effCap > 0 && window.MFG_FORMS) ? Number((window.MFG_FORMS.matchTier(activeSalesRule, Number(effCap)) || {}).adj || 0) : 0)).toFixed(4));
             let tierObj = { tier: 0, adj: 0 };
             if (!matFlat && !noMatCharge && window.MFG_FORMS) {
               if (capForTier > 0) tierObj = window.MFG_FORMS.matchTier(activeSalesRule, Number(capForTier));
               else if (activeSalesRule.qty1 != null && !isPickup) tierObj = window.MFG_FORMS.matchTier(activeSalesRule, null);
             }
             const targetTier = (matFlat || noMatCharge) ? 0 : Number(tierObj.tier || 0);
-            const targetTierAdj = (matFlat || noMatCharge) ? 0 : Number(tierObj.adj || 0);
+            const targetTierAdj = (matFlat || noMatCharge || (isTruckUom && matConv.converted)) ? 0 : Number(tierObj.adj || 0);
             const targetRuleName = activeSalesRule.name || nextPriceRule;
             if ((targetUp > 0 || noMatCharge) && (
               Math.abs(nextUp - targetUp) > 1e-4
@@ -25985,7 +26137,7 @@
             }
           } else {
             const lpObj = s.product ? listPriceRule(s.company, s.product, d) : null;
-            const lpRes = resolveListPriceRuleRate(lpObj, s.product ? listPrice(s.product) : null, baseUom, uom, tonFactor);
+            const lpRes = resolveListPriceRuleRate(lpObj, s.product ? listPrice(s.product) : null, baseUom, uom, tonFactor, truckConvOptsFor(effCap, d, s, 'mat'));
             if (lpRes.rate != null && lpRes.rate > 0) {
               const targetUp = Number(lpRes.rate || 0);
               const matFlat = Boolean(!multiTruckMatS && (singleTruckUomMatS || lpRes.isFlat));
@@ -26029,7 +26181,7 @@
                   : (activeTrRule.trans_unit_price ?? activeTrRule.trans_price ?? 0)));
             const rawTr = baseTr + (bfFuelOn ? bfFuel.perUnit : 0);
             const trUnit = trSrcRule.rate_per || trSrcRule.unit || 'm³';
-            const trConv = !trIndiff ? convertRateForTicketUom(rawTr, trUnit, uom, tonFactor) : { rate: round2(rawTr) };
+            const trConv = !trIndiff ? convertRateForTicketUom(rawTr, trUnit, uom, tonFactor, truckConvOptsFor(effCap, d, s, 'trans')) : { rate: round2(rawTr) };
             const targetTp = Number(trConv.rate || 0);
             const trTierObj = (activeTrRule && !trFlat && capForTier > 0 && window.MFG_FORMS)
               ? window.MFG_FORMS.matchTier(activeTrRule, Number(capForTier))
@@ -26042,7 +26194,7 @@
               transLegChanged = true;
               rowChanged = true;
             }
-            if (bfFuelOn) bfFuelUnit = trIndiff ? bfFuel.perUnit : Number(convertRateForTicketUom(bfFuel.perUnit, trUnit, uom, tonFactor).rate || 0);
+            if (bfFuelOn) bfFuelUnit = trIndiff ? bfFuel.perUnit : Number(convertRateForTicketUom(bfFuel.perUnit, trUnit, uom, tonFactor, truckConvOptsFor(effCap, d, s, 'trans')).rate || 0);
           } else if (Math.abs(nextTp) > 1e-4 || nextTransFlat || Math.abs(nextTransTierAdj) > 1e-4) {
             nextTp = 0;
             nextTransFlat = false;
@@ -26195,7 +26347,7 @@
         const uom = String(r.uom || baseUom || 'm³');
         const isTruckUom = /^truck$/i.test(uom);
         const rawTonFactor = resolveProductTonFactor(prod, r.product);
-        const trkRow = (anyCandidateTruckSize || pRule || checkHaulLeg) && r.truck
+        const trkRow = (anyCandidateTruckSize || pRule || checkHaulLeg || isTruckUom) && r.truck
           ? equipInfo(r.truck, r.company || 'WTC', false, { date: d, side: 'raw', site: r.site, subTruck: r.wb_truck, owner: r.truck_owner })
           : null;
         const tsMatch = anyCandidateTruckSize
@@ -26302,9 +26454,10 @@
             const baseRate = ruleIndiff
               ? Number(ruleIndiffPrice(pRule) || 0)
               : Number(pRule.unit_price ?? pRule.price ?? pRule.rate ?? 0);
-            const matConv = !ruleIndiff ? convertRateForTicketUom(baseRate, rawMatUnit, uom, rawTonFactor, { signed: true }) : { rate: round2(baseRate) };
-            const targetUc = Number(matConv.rate || 0);
-            const matTier = (!matFlat && capForTier > 0 && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(pRule, Number(capForTier)) : { adj: 0 };
+            const matConv = !ruleIndiff ? convertRateForTicketUom(baseRate, rawMatUnit, uom, rawTonFactor, Object.assign({ signed: true }, truckConvOptsFor(effCap, d, r, 'mat'))) : { rate: round2(baseRate) };
+            // per-truck cost from a per m3 / per Ton agreement keeps its truck-size tier adjustment, as in the form
+            const targetUc = Number((Number(matConv.rate || 0) + ((isTruckUom && matConv.converted && effCap > 0 && window.MFG_FORMS) ? Number((window.MFG_FORMS.matchTier(pRule, Number(effCap)) || {}).adj || 0) : 0)).toFixed(4));
+            const matTier = (!matFlat && capForTier > 0 && window.MFG_FORMS && !(isTruckUom && matConv.converted)) ? window.MFG_FORMS.matchTier(pRule, Number(capForTier)) : { adj: 0 };
             const targetTierAdj = matFlat ? 0 : Number(matTier.adj || 0);
             const targetRuleName = pRule.name || nextPriceRule;
             const bundled = isBundledRawPriceRule(pRule);
@@ -26340,7 +26493,7 @@
             }
           } else {
             const lpRule = r.product ? listPriceRule(r.company, r.product, d) : null;
-            const lpRes = resolveListPriceRuleRate(lpRule, null, baseUom, uom, rawTonFactor);
+            const lpRes = resolveListPriceRuleRate(lpRule, null, baseUom, uom, rawTonFactor, truckConvOptsFor(effCap, d, r, 'mat'));
             if (lpRes.rate != null && lpRes.rate > 0) {
               const targetUc = Number(lpRes.rate || 0);
               const matFlat = Boolean(!multiTruckMatR && (singleTruckUomMatR || lpRes.isFlat));
@@ -26379,7 +26532,7 @@
               ? Number(ruleTransIndiffPrice(tRule) || 0)
               : Number(tRule.trans_unit_price ?? tRule.trans_price ?? tRule.unit_price ?? tRule.price ?? tRule.rate ?? 0);
             const trUnit = tRule.rate_per || tRule.unit || 'm³';
-            const trConv = !trIndiff ? convertRateForTicketUom(tRate, trUnit, uom, rawTonFactor, { signed: true }) : { rate: round2(tRate) };
+            const trConv = !trIndiff ? convertRateForTicketUom(tRate, trUnit, uom, rawTonFactor, Object.assign({ signed: true }, truckConvOptsFor(effCap, d, r, 'trans'))) : { rate: round2(tRate) };
             const targetTuc = Number(trConv.rate || 0);
             const haulTier = (!trFlat && capForTier > 0 && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(tRule, Number(capForTier)) : { adj: 0, transAdj: 0 };
             const targetTrTierAdj = trFlat ? 0 : Number(haulTier.transAdj || haulTier.adj || 0);
@@ -26522,7 +26675,10 @@
         const origUpLp = Number(s.unit_price || 0);
         const origPriceLp = Number(s.price || 0);
         const lpIsProdFlat = /^truck$/i.test(String(prodUomLp).trim()) && !/^truck$/i.test(String(sUomLp).trim());
-        const effLp = lpIsProdFlat ? round2(newLp) : Number(convertRateForTicketUom(newLp, prodUomLp, sUomLp, tfLp).rate || 0);
+        const trkLp = (s.truck && /^truck$/i.test(sUomLp)) ? equipInfo(s.truck, s.company, false, { date: d, side: 'sales', customer: s.customer, site: s.site }) : null;
+        const tsLp = trkLp ? resolveAgreementTruckSize({ company: s.company || 'WTC', side: 'sales', customer: s.customer, site: String(s.sale_type || 'Delivery') === 'Delivery' ? s.site : '', product: s.product, truckOwner: s.truck_owner, truckRow: trkLp, date: d, matchedRules: [] }) : null;
+        const capLp = (tsLp && tsLp.size > 0) ? Number(tsLp.size) : (trkLp && Number(trkLp.capacity) > 0 ? Number(trkLp.capacity) : 0);
+        const effLp = lpIsProdFlat ? round2(newLp) : Number(convertRateForTicketUom(newLp, prodUomLp, sUomLp, tfLp, truckConvOptsFor(capLp, d, s, 'mat')).rate || 0);
         const multiTruckLp = isMultiTruckSummaryLeg(sUomLp, qty, origUpLp, origPriceLp, disc, s.tier_adj);
         const singleTruckLp = /^truck$/i.test(String(sUomLp).trim()) && !multiTruckLp;
         s.unit_price = effLp;
@@ -27351,6 +27507,136 @@
   function openArBalance(customer) {
     const c = customerInfo(customer);
     return c && c.in_ar_book ? Number(c.ar_balance || 0) : null;
+  }
+  function getLiveCustomerArAndAdvanceProfile(customerName, selectedCompany = '') {
+    const rawName = String(customerName || '').trim();
+    const empty = {
+      customer: rawName,
+      entityCompany: '',
+      inArBook: false,
+      entityNetBalance: null,
+      openArUsd: 0,
+      sameCoAdvanceUsd: 0,
+      sisterAdvances: [],
+      sisterAdvanceUsd: 0,
+      bestArCompany: '',
+      bestArUsd: 0
+    };
+    if (!rawName) return empty;
+    const normCust = norm(rawName);
+    const allowedSet = new Set((typeof allowedCompanyNames === 'function' ? allowedCompanyNames() : []).map(n => norm(canonCompany(n) || n)));
+    const isAllowedCo = coNm => isOwner() || !allowedSet.size || allowedSet.has(norm(canonCompany(coNm) || coNm));
+    const selCanon = canonCompany(selectedCompany || '') || String(selectedCompany || '').trim();
+    const isTrdSel = selCanon === 'Shacman' || selCanon === 'Korri Auto'
+      || (!selCanon && getActiveIndustry(STATE.company) === 'Automotive & Heavy Trading');
+
+    if (isTrdSel && typeof computeTradingOperations === 'function') {
+      const trdCos = ['Shacman', 'Korri Auto'].filter(isAllowedCo);
+      const trdAll = computeTradingOperations({ company: 'industry:Automotive & Heavy Trading', ignoreSearch: true, ignoreRls: true, ignorePeriod: true });
+      const rows = (trdAll && Array.isArray(trdAll.receivableRows)) ? trdAll.receivableRows : [];
+      const byCo = new Map();
+      rows.forEach(r => {
+        if (!r || !r.company) return;
+        const rCo = canonCompany(r.company) || String(r.company).trim();
+        if (!isAllowedCo(rCo)) return;
+        const rCust = typeof trdEffCust === 'function' ? trdEffCust(r.customer, rCo, '') : r.customer;
+        const match = norm(rCust) === normCust || norm(r.customer) === normCust
+          || (typeof resolveMfgPartyAtRead === 'function' && norm(resolveMfgPartyAtRead('customer', r.customer, rCo, '')) === normCust);
+        if (!match) return;
+        const cur = byCo.get(rCo) || { gross: 0, adv: 0 };
+        cur.gross = round2(cur.gross + Math.max(0, Number(r.gross_ar_usd || 0)));
+        cur.adv = round2(cur.adv + Math.max(0, Number(r.advance_usd || 0)));
+        byCo.set(rCo, cur);
+      });
+      let bestCo = '';
+      let bestAr = 0;
+      trdCos.forEach(coNm => {
+        const hit = byCo.get(coNm);
+        if (hit && hit.gross > bestAr + 0.005) { bestAr = hit.gross; bestCo = coNm; }
+      });
+      const targetCo = (selCanon && trdCos.includes(selCanon)) ? selCanon : (bestCo || trdCos[0] || 'Shacman');
+      const curHit = byCo.get(targetCo) || null;
+      const openArUsd = curHit ? curHit.gross : 0;
+      const sameCoAdvanceUsd = curHit ? curHit.adv : 0;
+      const sisterAdvances = [];
+      byCo.forEach((v, coNm) => {
+        if (coNm !== targetCo && v.adv > 0.005) sisterAdvances.push({ company: coNm, advanceUsd: v.adv });
+      });
+      const sisterAdvanceUsd = round2(sisterAdvances.reduce((s, x) => s + x.advanceUsd, 0));
+      return {
+        customer: rawName,
+        entityCompany: targetCo,
+        inArBook: Boolean(curHit),
+        entityNetBalance: curHit ? round2(openArUsd - sameCoAdvanceUsd) : null,
+        openArUsd,
+        sameCoAdvanceUsd,
+        sisterAdvances,
+        sisterAdvanceUsd,
+        bestArCompany: bestCo || targetCo,
+        bestArUsd: bestAr
+      };
+    }
+
+    const mfgBuList = [
+      { key: 'wtc', name: 'WTC' },
+      { key: 'bbconstruction', name: 'BBConstruction' },
+      { key: 'lionstransport', name: 'Lions Transport' }
+    ].filter(b => isAllowedCo(b.name));
+    const hyOnMfg = typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Manufacturing');
+    const resolvedTargetNorm = (hyOnMfg && typeof resolveMfgPartyAtRead === 'function')
+      ? norm(resolveMfgPartyAtRead('customer', rawName, selCanon || '', ''))
+      : normCust;
+    const matchCustRow = (row, coNm) => {
+      if (!row || !row.Customer) return false;
+      const rn = norm(row.Customer);
+      if (rn === normCust || rn === resolvedTargetNorm) return true;
+      if (hyOnMfg && typeof resolveMfgPartyAtRead === 'function') {
+        return norm(resolveMfgPartyAtRead('customer', row.Customer, coNm, '')) === resolvedTargetNorm;
+      }
+      return false;
+    };
+    const perBu = new Map();
+    mfgBuList.forEach(({ key, name }) => {
+      const mdlObj = SEED.models && SEED.models[key];
+      if (!mdlObj) return;
+      const list = typeof getScopedModelCustomers === 'function' ? getScopedModelCustomers(mdlObj, { ignorePeriod: true }) : (mdlObj.customers || []);
+      const hit = list.find(c => matchCustRow(c, name));
+      if (hit) perBu.set(name, round2(Number(hit.ar_balance || 0)));
+    });
+    let bestCo = '';
+    let bestAr = 0;
+    mfgBuList.forEach(({ name }) => {
+      const bal = perBu.get(name);
+      if (bal != null && bal > bestAr + 0.005) { bestAr = bal; bestCo = name; }
+    });
+    const selIsBu = mfgBuList.some(b => norm(b.name) === norm(selCanon));
+    const targetCo = selIsBu ? mfgBuList.find(b => norm(b.name) === norm(selCanon)).name : (bestCo || '');
+    let entityNetBalance = null;
+    if (targetCo && perBu.has(targetCo)) {
+      entityNetBalance = perBu.get(targetCo);
+    } else if (!selIsBu) {
+      const fb = customerInfo(rawName);
+      if (fb && fb.in_ar_book) entityNetBalance = round2(Number(fb.ar_balance || 0));
+    }
+    const sisterAdvances = [];
+    perBu.forEach((bal, coNm) => {
+      if (coNm !== targetCo && bal < -0.005) {
+        sisterAdvances.push({ company: coNm, advanceUsd: round2(Math.abs(bal)) });
+      }
+    });
+    const sisterAdvanceUsd = round2(sisterAdvances.reduce((s, x) => s + x.advanceUsd, 0));
+    return {
+      customer: rawName,
+      entityCompany: targetCo || selCanon,
+      inArBook: entityNetBalance != null,
+      entityNetBalance,
+      openArUsd: entityNetBalance != null ? Math.max(0, round2(entityNetBalance)) : 0,
+      sameCoAdvanceUsd: (entityNetBalance != null && entityNetBalance < -0.005) ? round2(Math.abs(entityNetBalance)) : 0,
+      sisterAdvances,
+      sisterAdvanceUsd,
+      bestArCompany: bestCo || targetCo,
+      bestArUsd: bestAr
+    };
   }
   function openApBalance(supplier) {
     const s = supplierInfo(supplier);
@@ -28341,7 +28627,7 @@
           ${bridge.steps.map(st => {
             const pct = Math.max(4, Math.min(100, Number(st.barPct || 0)));
             return `
-              <div class="ceo-bridge-step${st.isFinal ? ' is-final' : ''}${st.jump ? ' kpi-link' : ''}" ${st.jump ? `data-nav-jump="${esc(st.jump)}" role="button" tabindex="0"` : ''}>
+              <div class="ceo-bridge-step${st.isFinal ? ' is-final' : ''}${st.jump ? ' kpi-link' : ''}" ${st.jump ? `data-nav-jump="${esc(st.jump)}" role="button" tabindex="0"` : ''}${st.tip ? ` data-ui-tip="${esc(cleanCeoText(st.tip))}"` : ''}>
                 <div class="ceo-bridge-top">
                   <span class="ceo-bridge-lbl">${st.op ? `<b class="ceo-bridge-op">${esc(st.op)}</b> ` : ''}${esc(cleanCeoText(st.label))}</span>
                   <span class="ceo-bridge-pct ${esc(st.pctTone || '')}">${esc(cleanCeoText(st.pctTxt || ''))}</span>
@@ -29220,6 +29506,10 @@
     const avgSellUnit = Number(k.avg_price_ttc || k.avg_price_net || 0);
     const avgRawUnit = Number(k.avg_raw_cost || (Number(k.raw_qty || 0) > 0 ? rawVal / Number(k.raw_qty) : 0));
     const spreadMultiple = (avgSellUnit > 0 && avgRawUnit > 0) ? (avgSellUnit / avgRawUnit).toFixed(1) + 'x spread' : '';
+    // Site Pays Us: how much of the Raw figure is money sites paid us (already inside it), from the tickets. The
+    // step is too narrow for a second figure, so it is the step's tip; the raw register and dashboards show it in full.
+    const ovSitePaid = lens.profit ? computeSitePaidSplit() : null;
+    const ovSitePaidTip = (ovSitePaid && ovSitePaid.ready && ovSitePaid.paid > 0.5) ? `Sites Paid Us ${fmtUSDk(ovSitePaid.paid)}` : '';
     const pnlBridge = lens.profit ? {
       title: lens.tax
         ? (isGroupScope ? 'Consolidated P&L Value Bridge (Ex-VAT)' : 'P&L Value Bridge (Ex-VAT)')
@@ -29227,7 +29517,7 @@
       meta: avgSellUnit > 0 ? `$${avgSellUnit.toFixed(2)}/m³ sell${avgRawUnit > 0 ? ' vs $' + avgRawUnit.toFixed(2) + '/m³ raw (' + spreadMultiple + ')' : ''}` : `${fmtNum(k.loads)} dispatches`,
       steps: [
         { label: lens.tax ? 'Net Sales' : 'Total Sales', pctTxt: netSales > 0 ? '100%' : '0%', valHtml: fmtUSDk(lens.tax ? netSales : salesVal), barPct: salesVal > 0 ? 100 : 0, barTone: 'cobalt', sub: `Billed ${fmtUSDk(salesVal)}`, jump: 'sales' },
-        { op: '-', label: 'Raw', pctTxt: `${rawPctNum.toFixed(1)}%`, valHtml: `-${fmtUSDk(rawVal)}`, barPct: rawPctNum, barTone: 'amber', sub: `${fmtNum(k.raw_loads || 0)} raw loads`, jump: 'raw' },
+        { op: '-', label: 'Raw', pctTxt: `${rawPctNum.toFixed(1)}%`, valHtml: `-${fmtUSDk(rawVal)}`, barPct: rawPctNum, barTone: 'amber', sub: `${fmtNum(k.raw_loads || 0)} raw loads`, tip: ovSitePaidTip, jump: 'raw' },
         { op: '=', label: 'Margin', pctTxt: gmPctStr, pctTone: 'good', valHtml: fmtUSDk(grossMargin), barPct: netSales > 0 ? Math.max(4, (grossMargin / revDen) * 100) : 0, barTone: 'cerulean', sub: 'Realized spread', jump: 'pricing' },
         { op: '-', label: 'OpEx', pctTxt: `${netSales > 0 ? ((opexAndPay / revDen) * 100).toFixed(1) : '0.0'}%`, valHtml: `-${fmtUSDk(opexAndPay)}`, barPct: netSales > 0 ? (opexAndPay / revDen) * 100 : 0, barTone: 'brass', sub: `Exp ${fmtUSDk(expVal)} + Pay`, jump: 'expenses' },
         { op: '=', label: 'Profit', pctTxt: opMarginPctStr, pctTone: opProfit < 0 ? 'crit' : 'good', valHtml: fmtUSDk(opProfit), barPct: netSales > 0 ? Math.max(6, profPctNum) : 0, barTone: opProfit < 0 ? 'amber' : 'emerald', sub: 'Net cash profit', jump: 'statements', isFinal: true }
@@ -34062,8 +34352,8 @@
         const brk = computeThreeLegPayablesBreakdown({ company: val('f_company') || STATE.company, ignorePeriod: true });
         const row = brk && brk.byNorm ? brk.byNorm.get(normSupPayable(sup)) : null;
         if (row) {
-          const qO = row.quarry_rem < -0.005 ? -row.quarry_rem : 0;
-          const tO = row.trans_rem < -0.005 ? -row.trans_rem : 0;
+          const qO = row.quarry_rem < -0.005 ? Math.max(0, -row.quarry_rem - Number(row.quarry_owes_us || 0)) : 0;
+          const tO = row.trans_rem < -0.005 ? Math.max(0, -row.trans_rem - Number(row.trans_owes_us || 0)) : 0;
           const eO = (row.exp_rem_ttc < -0.005 && row.exp_rem_usd < -0.005) ? -row.exp_rem_ttc : 0;
           return round2(Math.max(qO + tO + eO, 0));
         }
@@ -37011,7 +37301,7 @@
     let wdSig = String(_wdStaffArr.length);
     for (let i = 0; i < _wdStaffArr.length; i++) {
       const sr = _wdStaffArr[i];
-      if (sr) wdSig += '|' + (sr.id || '') + ':' + (sr.nationality || '') + ':' + (sr.status || '') + ':' + (sr.id_expiry_date || '') + ':' + (sr.work_permit_expiry || '') + ':' + (sr.residency_expiry || '') + ':' + (sr.renewal_status || '') + ':' + (sr.renewal_receipt_no || '') + ':' + (sr.renewal_submitted_date || '');
+      if (sr) wdSig += '|' + (sr.id || '') + ':' + (sr.nationality || '') + ':' + (sr.status || '') + ':' + (sr.id_expiry_date || '') + ':' + (sr.work_permit_expiry || '') + ':' + (sr.residency_expiry || '') + ':' + (sr.driving_licence_expiry || '') + ':' + (sr.health_card_expiry || '') + ':' + (sr.renewal_status || '') + ':' + (sr.renewal_receipt_no || '') + ':' + (sr.renewal_submitted_date || '');
     }
     const qSnapUi = _getMapsQuotaSnapForUi();
     const qSig = `${qSnapUi.band}:${qSnapUi.metrics.tiles_2d.used}:${qSnapUi.metrics.places_text.used}:${qSnapUi.metrics.routes_compute.used}:${qSnapUi.gcp && qSnapUi.gcp.budgetConfirmed ? 1 : 0}`;
@@ -39562,7 +39852,7 @@
     const rows = warmOnly ? filteredRaw : sortRows(filteredRaw, 'raw', 'date', 'desc');
     const shown = warmOnly ? [] : rows.slice(0, shownCount('raw'));
     const canRawExp = Boolean(seatLens().expenses);
-    const activeOwnerChip = (!canRawExp && (STATE.rawOwnerFilter === 'owed' || STATE.rawOwnerFilter === 'advance' || STATE.rawOwnerFilter === 'no_whatsapp')) ? 'all' : (STATE.rawOwnerFilter || 'all');
+    const activeOwnerChip = (!canRawExp && (STATE.rawOwnerFilter === 'owed' || STATE.rawOwnerFilter === 'advance' || STATE.rawOwnerFilter === 'owes_us' || STATE.rawOwnerFilter === 'no_whatsapp')) ? 'all' : (STATE.rawOwnerFilter || 'all');
     const activeTransChip = (!canRawExp && (STATE.rawTransFilter === 'owed' || STATE.rawTransFilter === 'advance' || STATE.rawTransFilter === 'no_whatsapp')) ? 'all' : (STATE.rawTransFilter || 'all');
     if (STATE.rawOwnerFilter !== activeOwnerChip && activeOwnerChip === 'all') STATE.rawOwnerFilter = 'all';
     if (STATE.rawTransFilter !== activeTransChip && activeTransChip === 'all') STATE.rawTransFilter = 'all';
@@ -39580,9 +39870,10 @@
     let rAgg = (useRawAggCache && filteredRaw._rawAgg && filteredRaw._rawAgg.key === rawAggKey) ? filteredRaw._rawAgg : null;
     if (!rAgg) {
       let _sumQty = 0, _sumTons = 0, _sumMat = 0, _sumHaul = 0, _sumTot = 0;
+      let _sumSitePaid = 0, _sitePaidLoads = 0;
       const _byCo = {
-        WTC: { loads: 0, qty: 0, tons: 0, mat: 0, haul: 0, tot: 0, salesHaul: 0 },
-        BBConstruction: { loads: 0, qty: 0, tons: 0, mat: 0, haul: 0, tot: 0, salesHaul: 0 }
+        WTC: { loads: 0, qty: 0, tons: 0, mat: 0, haul: 0, tot: 0, salesHaul: 0, sitePaid: 0 },
+        BBConstruction: { loads: 0, qty: 0, tons: 0, mat: 0, haul: 0, tot: 0, salesHaul: 0, sitePaid: 0 }
       };
       let _fleetRawLoads = 0, _thirdRawLoads = 0, _otRawLoads = 0;
       let _bundledLoads = 0, _bundledQty = 0, _bundledTons = 0, _bundledMat = 0;
@@ -39606,6 +39897,11 @@
         _sumMat += mat;
         _sumHaul += haul;
         _sumTot += tot;
+        // Site Pays Us: the part of the material figure that is money coming in (it is inside _sumMat, below zero).
+        if (isSitePaysAmount(r.cost)) {
+          _sumSitePaid -= mat;
+          if (rSgn > 0) _sitePaidLoads += 1;
+        }
         if (isBundledRawTicket(r)) {
           if (rSgn > 0) _bundledLoads += 1;
           _bundledQty += q;
@@ -39626,6 +39922,7 @@
           b.mat += mat;
           b.haul += haul;
           b.tot += tot;
+          if (isSitePaysAmount(r.cost)) b.sitePaid -= mat;
         }
         if (rSgn > 0) {
           if (r.transport_by === 'Company fleet') _fleetRawLoads += 1;
@@ -39640,6 +39937,7 @@
       rAgg = {
         key: rawAggKey,
         sumQty: _sumQty, sumTons: _sumTons, sumMat: _sumMat, sumHaul: _sumHaul, sumTot: _sumTot,
+        sumSitePaid: Math.max(0, round2(_sumSitePaid)), sitePaidLoads: _sitePaidLoads,
         byCo: _byCo, fleetRawLoads: _fleetRawLoads, thirdRawLoads: _thirdRawLoads, otRawLoads: _otRawLoads,
         bundledLoads: _bundledLoads, bundledQty: _bundledQty, bundledTons: _bundledTons, bundledMat: _bundledMat,
         exQLoads: _exQLoads, exQQty: _exQQty, exQTons: _exQTons, exQMat: _exQMat, exQHaul: _exQHaul,
@@ -39648,6 +39946,10 @@
       if (useRawAggCache) Object.defineProperty(filteredRaw, '_rawAgg', { value: rAgg, configurable: true });
     }
     const { sumQty, sumTons, sumMat, sumHaul, sumTot, byCo, fleetRawLoads, thirdRawLoads, otRawLoads, rawSiteMap, rawProdMap, rawTruckSet } = rAgg;
+    // Site Pays Us: material bought and money paid by sites, shown side by side wherever the material total is.
+    const sumSitePaid = Number(rAgg.sumSitePaid || 0);
+    const hasSitePaid = sumSitePaid > 0.005;
+    const sumMatBought = round2(sumMat + sumSitePaid);
     const rawHaulerSet = new Set(rAgg.rawHaulerSet);
     const wtcR = byCo.WTC;
     const bbcR = byCo.BBConstruction;
@@ -39723,6 +40025,7 @@
             own_mat_loads: 0,
             mat_qty: 0,
             mat_credit: 0,
+            site_paid: 0,
             quarry_haul: 0,
             sales_haul: 0,
             sales_ttc: 0
@@ -39761,6 +40064,7 @@
         }
         st.mat_qty += q;
         st.mat_credit += mat;
+        if (!isCash && isSitePaysAmount(r.cost)) st.site_paid -= mat;
         st.quarry_haul += haul;
       }
 
@@ -39907,7 +40211,9 @@
           quarry_qty: lr.quarry_qty || 0,
           quarry_cr: lr._raw_quarry_cr !== undefined ? lr._raw_quarry_cr : (lr.quarry_cr || 0),
           quarry_pd: lr._raw_quarry_pd !== undefined ? lr._raw_quarry_pd : (lr.quarry_pd || 0),
-          quarry_rem: lr._raw_quarry_rem !== undefined ? lr._raw_quarry_rem : (lr.quarry_rem || 0)
+          quarry_rem: lr._raw_quarry_rem !== undefined ? lr._raw_quarry_rem : (lr.quarry_rem || 0),
+          quarry_site_paid: lr.quarry_site_paid || 0,
+          quarry_owes_us: lr.quarry_owes_us || 0
         });
       }
       if (Math.abs(lr.trans_cr) > 0.005 || Math.abs(lr.trans_pd) > 0.005 || Math.abs(lr.trans_rem) > 0.005) {
@@ -39922,20 +40228,24 @@
           trans_cust_cr: lr._raw_trans_cust_cr !== undefined ? lr._raw_trans_cust_cr : (lr.trans_cust_cr || 0),
           trans_cr: lr._raw_trans_cr !== undefined ? lr._raw_trans_cr : (lr.trans_cr || 0),
           trans_pd: lr._raw_trans_pd !== undefined ? lr._raw_trans_pd : (lr.trans_pd || 0),
-          trans_rem: lr._raw_trans_rem !== undefined ? lr._raw_trans_rem : (lr.trans_rem || 0)
+          trans_rem: lr._raw_trans_rem !== undefined ? lr._raw_trans_rem : (lr.trans_rem || 0),
+          trans_owes_us: lr.trans_owes_us || 0
         });
       }
     }
+    // A balance in our favour: the part owed to us for loads we took (Site Pays Us) and the part overpaid.
+    const remOverpaidPart = (rem, owesUs) => Math.max(0, round2(-Number(rem || 0) - Number(owesUs || 0)));
     const rawSupWaDir = canRawExp ? buildScopedMobileWhatsappDir('supplier', { ind: 'Manufacturing' }) : null;
     const rawIsInternalSup = canRawExp ? buildInternalOrPartnerCounterpartyChecker() : null;
     const isRawOwnerNoWa = r => Boolean(canRawExp && r && Number(r.quarry_rem || 0) > 0.005 && !rawIsInternalSup(r.supplier, r) && !rawSupWaDir.hasMobile(r.supplier));
     const isRawTransNoWa = r => Boolean(canRawExp && r && Number(r.trans_rem || 0) > 0.005 && !rawIsInternalSup(r.supplier, r) && !rawSupWaDir.hasMobile(r.supplier));
-    let soOwedCnt = 0, soAdvCnt = 0, soBundledCnt = 0;
+    let soOwedCnt = 0, soAdvCnt = 0, soBundledCnt = 0, soOwesUsCnt = 0;
     const soNoWaKeys = new Set();
     for (let i = 0; i < siteOwnerAll.length; i++) {
       const r = siteOwnerAll[i];
       if (r.quarry_rem > 0.005) soOwedCnt += 1;
-      else if (r.quarry_rem < -0.005) soAdvCnt += 1;
+      else if (r.quarry_rem < -0.005 && remOverpaidPart(r.quarry_rem, r.quarry_owes_us) > 0.005) soAdvCnt += 1;
+      if (r.quarry_owes_us > 0.005) soOwesUsCnt += 1;
       if (r.quarry_bundled_loads > 0) soBundledCnt += 1;
       if (isRawOwnerNoWa(r)) { const k = norm(r.supplier); if (k) soNoWaKeys.add(k); }
     }
@@ -39943,7 +40253,8 @@
     const rawOwnerPred = r => {
       if (activeOwnerChip === 'owed') return r.quarry_rem > 0.005;
       if (activeOwnerChip === 'no_whatsapp') return isRawOwnerNoWa(r);
-      if (activeOwnerChip === 'advance') return r.quarry_rem < -0.005;
+      if (activeOwnerChip === 'advance') return r.quarry_rem < -0.005 && remOverpaidPart(r.quarry_rem, r.quarry_owes_us) > 0.005;
+      if (activeOwnerChip === 'owes_us') return r.quarry_owes_us > 0.005;
       if (activeOwnerChip === 'bundled') return r.quarry_bundled_loads > 0;
       return true;
     };
@@ -39973,7 +40284,7 @@
     for (let i = 0; i < transPayAll.length; i++) {
       const r = transPayAll[i];
       if (r.trans_rem > 0.005) trOwedCnt += 1;
-      else if (r.trans_rem < -0.005) trAdvCnt += 1;
+      else if (r.trans_rem < -0.005 && remOverpaidPart(r.trans_rem, r.trans_owes_us) > 0.005) trAdvCnt += 1;
       if (Math.abs(r.trans_sup_cr) > 0.005 || r.trans_sup_loads > 0) trSupCnt += 1;
       if (Math.abs(r.trans_cust_cr) > 0.005 || r.trans_cust_loads > 0) trCustCnt += 1;
       if (r.trans_scope === 'Supplier + Customer') trBothCnt += 1;
@@ -39983,7 +40294,7 @@
     const rawTransPred = r => {
       if (activeTransChip === 'owed') return r.trans_rem > 0.005;
       if (activeTransChip === 'no_whatsapp') return isRawTransNoWa(r);
-      if (activeTransChip === 'advance') return r.trans_rem < -0.005;
+      if (activeTransChip === 'advance') return r.trans_rem < -0.005 && remOverpaidPart(r.trans_rem, r.trans_owes_us) > 0.005;
       if (activeTransChip === 'sup_trans') return Math.abs(r.trans_sup_cr) > 0.005 || r.trans_sup_loads > 0;
       if (activeTransChip === 'cust_trans') return Math.abs(r.trans_cust_cr) > 0.005 || r.trans_cust_loads > 0;
       if (activeTransChip === 'both_legs') return r.trans_scope === 'Supplier + Customer';
@@ -40101,11 +40412,16 @@
       ? getOverpaidPayablesSentinelData()
       : null;
     const critOverUsd = Number((opRawAlert && opRawAlert.critUsd) || getAlertParam('S20', 'crit_overpaid_usd', 5000) || 5000);
-    const fmtRemCell = v => {
+    const fmtRemCell = (v, owesUs = 0) => {
       if (!canRawExp) return '<span class="mu">Restricted</span>';
       if (Math.abs(v) < 0.005) return '<span class="muted">$0.00</span>';
       if (v > 0) return `<strong style="color:var(--crit)" data-ui-tip="Net payable owed to counterparty">${fmtUSD(v, 2)}</strong>`;
-      return `<strong style="color:${v <= -critOverUsd ? 'var(--crit)' : 'var(--warn)'}" data-ui-tip="Paid exceeds accrued credit (overpayment or unbacked settlement)">${fmtUSD(v, 2)}</strong>`;
+      // In our favour: what the party owes us for loads we took reads "Owes Us"; only the rest is an overpayment.
+      const overPart = remOverpaidPart(v, owesUs);
+      if (Number(owesUs || 0) > 0.005 && overPart <= 0.005) return sitePaysMoneyHtml(v, 'balance');
+      const overHtml = `<strong style="color:${overPart >= critOverUsd ? 'var(--crit)' : 'var(--warn)'}" data-ui-tip="Paid exceeds accrued credit (overpayment or unbacked settlement)">${fmtUSD(Number(owesUs || 0) > 0.005 ? -overPart : v, 2)}</strong>`;
+      if (Number(owesUs || 0) > 0.005) return `<span class="site-pays-mixed" data-csv="${esc(fmtUSD(v, 2))}">${sitePaysMoneyHtml(-owesUs, 'balance')} ${overHtml}</span>`;
+      return overHtml;
     };
     const qtOverSupRows = (opRawAlert && Array.isArray(opRawAlert.rows))
       ? opRawAlert.rows.filter(r => (Number(r.q_over || 0) + Number(r.t_over || 0)) > 0.005)
@@ -40208,15 +40524,18 @@
             const qtRem = round2(qRem + tRem);
             const qtCred = round2(legBrk.totals.quarry_cr + legBrk.totals.trans_cr);
             const qtPaid = round2(legBrk.totals.quarry_pd + legBrk.totals.trans_pd);
-            const isQtOver = qtRem < -0.005;
+            // A net figure in our favour is "Owed to Us" when what sites owe us for loads we took covers it.
+            const qtOwesUs = round2(Number(legBrk.totals.quarry_owes_us || 0) + Number(legBrk.totals.trans_owes_us || 0));
+            const isQtOwedToUs = qtRem < -0.005 && qtOwesUs > 0.005 && (-qtRem - qtOwesUs) <= 0.005;
+            const isQtOver = qtRem < -0.005 && !isQtOwedToUs;
             return insightCard({
               label: 'Material & Transport Remaining',
-              badge: isQtOver ? 'Overpaid' : `${fmtNum(legBrk.totals.quarry_payees + legBrk.totals.trans_payees)} Payees`,
+              badge: isQtOver ? 'Overpaid' : (isQtOwedToUs ? 'Owed to Us' : `${fmtNum(legBrk.totals.quarry_payees + legBrk.totals.trans_payees)} Payees`),
               badgeCls: isQtOver ? 'crit' : (qtRem > 0 ? 'warn' : 'good'),
-              val: `${fmtUSD(qtRem, 2)}`,
+              val: isQtOwedToUs ? `${fmtUSD(-qtRem, 2)}` : `${fmtUSD(qtRem, 2)}`,
               valCls: (isQtOver || qtRem > 0) ? 'amber' : 'emerald',
               pct: qtRem > 0 && qtCred > 0 ? Math.min(100, Math.round((qtPaid / qtCred) * 100)) : 100,
-              sub: `Material <b>${fmtUSD(qRem, 2)}</b> · Transport <b>${fmtUSD(tRem, 2)}</b>`,
+              sub: `Material <b>${fmtUSD(qRem, 2)}</b> · Transport <b>${fmtUSD(tRem, 2)}</b>${qtOwesUs > 0.005 ? ` · <span data-ui-tip="${esc(SITE_PAYS_TEXT.balance[1])}">Sites Owe Us</span> <b>${fmtUSD(qtOwesUs, 2)}</b>` : ''}`,
               tone: (isQtOver || qtRem > 0) ? 'amber' : 'emerald'
             });
           })()}
@@ -40258,6 +40577,7 @@
             <div class="sales-recon-head"><span class="badge badge-brass">WTC</span><b>${fmtNum(wtcR.loads)} Loads (${fmtNum(wtcR.qty, 0)} m³ · ${fmtNum(wtcR.tons, 0)} t)</b><span class="sales-recon-act">Filter WTC Only</span></div>
             <div class="sales-recon-metrics">
               <span><small>Material Leg</small><b>${fmtUSD(wtcR.mat, 2)}</b></span>
+              ${wtcR.sitePaid > 0.005 ? `<span class="site-paid-metric" data-ui-tip="${esc(SITE_PAYS_TEXT.total[1])}"><small>Paid by Sites</small><b>${fmtUSD(wtcR.sitePaid, 2)}</b></span>` : ''}
               <span><small>Supplier Transport</small><b>${fmtUSD(wtcR.haul, 2)}</b></span>
               <span><small>Raw Total</small><b class="brass">${fmtUSD(wtcR.tot, 2)}</b></span>
               ${wtcR.salesHaul > 0 ? `<span data-scroll-panel="rawSalesHaulPanel" style="cursor:pointer" title="Click to inspect itemized 3rd-party customer delivery transport tickets (Combined Mat + All Trans = ${fmtUSD(wtcR.tot + wtcR.salesHaul, 2)})"><small>+ Customer Transport</small><b>${fmtUSD(wtcR.salesHaul, 2)}</b></span>` : ''}
@@ -40267,6 +40587,7 @@
             <div class="sales-recon-head"><span class="badge badge-info">BBConstruction</span><b>${fmtNum(bbcR.loads)} Loads (${fmtNum(bbcR.qty, 0)} m³ · ${fmtNum(bbcR.tons, 0)} t)</b><span class="sales-recon-act">Filter BBC Only</span></div>
             <div class="sales-recon-metrics">
               <span><small>Material Leg</small><b>${fmtUSD(bbcR.mat, 2)}</b></span>
+              ${bbcR.sitePaid > 0.005 ? `<span class="site-paid-metric" data-ui-tip="${esc(SITE_PAYS_TEXT.total[1])}"><small>Paid by Sites</small><b>${fmtUSD(bbcR.sitePaid, 2)}</b></span>` : ''}
               <span><small>Supplier Transport</small><b>${fmtUSD(bbcR.haul, 2)}</b></span>
               <span><small>Raw Total</small><b class="brass">${fmtUSD(bbcR.tot, 2)}</b></span>
               ${bbcR.salesHaul > 0 ? `<span data-scroll-panel="rawSalesHaulPanel" style="cursor:pointer" title="Click to inspect itemized 3rd-party customer delivery transport tickets"><small>+ Customer Transport</small><b>${fmtUSD(bbcR.salesHaul, 2)}</b></span>` : ''}
@@ -40283,6 +40604,7 @@
             </div>
             <div class="sales-recon-metrics">
               <span><small>Material Leg</small><b>${fmtUSD(sumMat, 2)}</b></span>
+              ${hasSitePaid ? `<span data-ui-tip="${esc(SITE_PAYS_TEXT.total[1])}"><small>Material Bought</small><b>${fmtUSD(sumMatBought, 2)}</b></span><span class="site-paid-metric" data-ui-tip="${esc(SITE_PAYS_TEXT.total[1])}"><small>Paid by Sites</small><b>${fmtUSD(sumSitePaid, 2)}</b></span>` : ''}
               <span><small>Supplier Transport</small><b>${fmtUSD(sumHaul, 2)}</b></span>
               <span><small>Raw Total</small><b class="brass">${fmtUSD(sumTot, 2)}</b></span>
               ${sumSalesHaul > 0 ? `<span data-scroll-panel="rawSalesHaulPanel" style="cursor:pointer" title="Click to jump to the 3rd-Party Customer-Site Transportation table below"><small>+ Customer Transport</small><b>${fmtUSD(sumSalesHaul, 2)}</b></span>` : ''}
@@ -40314,6 +40636,15 @@
                     ? `<span class="badge badge-warn tkt-ot-badge" title="${esc(kmInf ? kmInf.label : 'Returned load')}">Return · ${kmInf ? fmtNum(kmInf.roundTripKm, 1) : '0.0'} km RT</span>`
                     : '');
                 const isBundledRow = isBundledRawTicket(r);
+                // Site Pays Us: the material leg reads "Received $87.00", and the Total is the net cost of the
+                // load (haulage less what the site pays), or "Net Received" when the site pays more than the haulage.
+                const spRow = !isPendingPriceRaw(r) && isSitePaysRawTicket(r);
+                const rowTotV = rSgn * Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0)));
+                const totCellHtml = spRow
+                  ? (rowTotV < -0.005
+                      ? sitePaysMoneyHtml(rowTotV, 'net')
+                      : `<strong data-ui-tip="Net cost of the load: haulage less what the site pays us">${fmtUSD(rowTotV, 2)}</strong>`)
+                  : `<strong>${fmtUSD(rowTotV, 2)}</strong>`;
                 return `
                 <tr class="rrow" data-rkey="raw_purchases" data-rid="${esc(r.id)}">
                   <td class="mono">${esc(recordDateDMY(r))}${repDateShiftBadge(r)}${appCell(r, 'raw_purchases')}</td>
@@ -40324,9 +40655,9 @@
                   <td>${r.truck_owner ? relLink('suppliers', r.truck_owner) : esc(r.transport_by === 'Company fleet' ? 'Company fleet' : (isBundledRow ? 'Supplier-delivered' : (r.transport_by || '—')))}</td>
                   <td>${relLink('products', r.product)}</td>
                   <td class="r">${fmtTicketQtyCell(r, rSgn, false)}</td>
-                  <td class="r">${isPendingPriceRaw(r) ? `<span class="badge badge-warn" style="display:inline-flex;align-items:center;gap:3px">${ic('clock')} Pending Price</span>${(canModifyData() || canEnterForm('raw')) ? ` <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10.5px;margin-left:4px" data-set-pending-raw-price-id="${esc(r.id)}">Enter Price</button>` : ''}` : fmtUSD(rSgn * Number(r.cost || 0), 2)}</td>
+                  <td class="r">${isPendingPriceRaw(r) ? `<span class="badge badge-warn" style="display:inline-flex;align-items:center;gap:3px">${ic('clock')} Pending Price</span>${(canModifyData() || canEnterForm('raw')) ? ` <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10.5px;margin-left:4px" data-set-pending-raw-price-id="${esc(r.id)}">Enter Price</button>` : ''}` : (spRow ? sitePaysMoneyHtml(rSgn * Number(r.cost || 0), 'amount') : fmtUSD(rSgn * Number(r.cost || 0), 2))}</td>
                   <td class="r">${isBundledRow && Math.abs(Number(r.trans_cost || 0)) < 0.005 ? '<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Cost ($0.00 separate transport charge)">Included</span>' : fmtUSD(rSgn * Number(r.trans_cost || 0), 2)}</td>
-                  <td class="r"><strong>${fmtUSD(rSgn * Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0))), 2)}</strong></td>
+                  <td class="r">${totCellHtml}</td>
                 </tr>
               `;
               }).join('') || emptyRow(11, periodEmptyMsg(SEED.records.raw_purchases, 'raw material receipts'))}
@@ -40356,7 +40687,7 @@
             <span class="ph-sub">Source-site material credit accrued vs. supplier settlements allocated to the material leg</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <div class="chip-bar">${ownerChip('all', `All Site Owners (${siteOwnerAll.length})`)}${canRawExp ? `${ownerChip('owed', `Owed by Us (${soOwedCnt})`)}${ownerChip('no_whatsapp', `No WhatsApp # (${soNoWaCnt})`)}${ownerChip('advance', `Advance / Credit (${soAdvCnt})`)}` : ''}${soBundledCnt > 0 || activeOwnerChip === 'bundled' ? ownerChip('bundled', `Delivery Included (${soBundledCnt})`) : ''}</div>
+            <div class="chip-bar">${ownerChip('all', `All Site Owners (${siteOwnerAll.length})`)}${canRawExp ? `${ownerChip('owed', `Owed by Us (${soOwedCnt})`)}${ownerChip('no_whatsapp', `No WhatsApp # (${soNoWaCnt})`)}${ownerChip('advance', `Advance / Credit (${soAdvCnt})`)}${soOwesUsCnt > 0 || activeOwnerChip === 'owes_us' ? ownerChip('owes_us', `Owes Us (${soOwesUsCnt})`) : ''}` : ''}${soBundledCnt > 0 || activeOwnerChip === 'bundled' ? ownerChip('bundled', `Delivery Included (${soBundledCnt})`) : ''}</div>
             <span class="panel-meta" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               ${(canRawExp && canViewView('suppliers')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="suppliers">Suppliers &amp; Payables</button>' : ''}
               ${(canRawExp && canEnterForm('settlement')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-open-modal="settlement" data-prefill-leg="quarry">+ Supplier Settlement</button>' : ''}
@@ -40407,7 +40738,7 @@
                   <td class="r">${r.quarry_qty ? `${fmtNum(r.quarry_qty, 0)} m³` : '—'}</td>
                   <td class="r">${canRawExp ? (Math.abs(r.quarry_cr) >= 0.005 ? fmtUSD(r.quarry_cr, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
                   <td class="r">${canRawExp ? (Math.abs(r.quarry_pd) >= 0.005 ? fmtUSD(r.quarry_pd, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
-                  <td class="r">${fmtRemCell(r.quarry_rem)}</td>
+                  <td class="r">${fmtRemCell(r.quarry_rem, r.quarry_owes_us)}</td>
                 </tr>`;
               }).join('') || emptyRow(8, qRaw ? `No site owners match "${STATE.search}".` : 'No site owner payable balances in this scope')}
               ${showMoreRow('raw_site_owners', siteOwnerRows.length, 8)}
@@ -40487,7 +40818,7 @@
                   <td class="r">${canRawExp ? (Math.abs(r.trans_cust_cr) >= 0.005 ? fmtUSD(r.trans_cust_cr, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
                   <td class="r">${canRawExp ? `<strong>${Math.abs(r.trans_cr) >= 0.005 ? fmtUSD(r.trans_cr, 2) : '—'}</strong>` : '<span class="mu">Restricted</span>'}</td>
                   <td class="r">${canRawExp ? (Math.abs(r.trans_pd) >= 0.005 ? fmtUSD(r.trans_pd, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
-                  <td class="r">${fmtRemCell(r.trans_rem)}</td>
+                  <td class="r">${fmtRemCell(r.trans_rem, r.trans_owes_us)}</td>
                 </tr>`;
               }).join('') || emptyRow(9, qRaw ? `No transporters match "${STATE.search}".` : 'No transportation payable balances in this scope')}
               ${showMoreRow('raw_trans_pay', transPayRows.length, 9)}
@@ -40536,7 +40867,7 @@
                     <td>${s.site.startsWith('(') ? esc(s.site) : relLink('sites', s.site, s.site, true)}</td>
                     <td><span class="badge ${(s.site_kind === 'JV 50/50' || s.is_bundled_only || s.is_mixed_bundled) ? 'badge-brass' : (s.site_kind === '3P Customer Trans' ? 'badge-info' : 'badge-neutral')}">${esc(s.site_kind)}</span>${s.unpriced_raw_loads > 0 ? (!STATE.kioskLocked && canEnterForm('pricerule_raw') && !s.site.startsWith('(') ? ` <button type="button" class="badge badge-warn btn-set-site-price" data-set-site-price="${esc(s.site)}" data-ui-tip="Set Material &amp; Transport Rate prefilled from earliest $0 delivery">Unpriced (${fmtNum(s.unpriced_raw_loads)})</button>` : ` <span class="badge badge-warn" data-ui-tip="External supplier deliveries logged at $0.00 Credit">Unpriced (${fmtNum(s.unpriced_raw_loads)})</span>`) : (s.is_own_material ? ` <span class="badge badge-neutral" data-ui-tip="Company-owned quarry material ($0.00 external supplier credit expected)">Own Material</span>` : '')}</td>
                     <td class="r">${Math.abs(s.mat_qty) >= 0.05 ? `${fmtNum(s.mat_qty, 0)} m³` : '—'}</td>
-                    <td class="r">${canRawExp ? (s.mat_credit !== 0 ? fmtUSD(s.mat_credit, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
+                    <td class="r">${canRawExp ? (s.mat_credit !== 0 ? (s.mat_credit < -0.005 && Number(s.site_paid || 0) + s.mat_credit >= -0.005 ? sitePaysMoneyHtml(s.mat_credit, 'amount') : fmtUSD(s.mat_credit, 2)) : '—') : '<span class="mu">Restricted</span>'}</td>
                     <td class="r">${canRawExp ? (s.quarry_haul !== 0 ? fmtUSD(s.quarry_haul, 2) : (s.is_bundled_only ? '<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Credit ($0.00 separate transport charge)">Included</span>' : '—')) : '<span class="mu">Restricted</span>'}</td>
                     <td class="r">${canRawExp ? (s.sales_haul !== 0 ? fmtUSD(s.sales_haul, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
                     <td class="r">${canRawExp ? `<strong>${s.total_credit !== 0 ? fmtUSD(s.total_credit, 2) : '—'}</strong>` : '<span class="mu">Restricted</span>'}</td>
@@ -43033,6 +43364,7 @@
     rec.staff_assignments.forEach(r => {
       if (r && r.id) byId.set(String(r.id), r);
     });
+    const visitedSeedIds = new Set();
 
     // Discover equipment links per staff from company_drivers, logistics_allowances, and staff_members
     const eqByStaff = new Map();
@@ -43055,7 +43387,7 @@
       }
     });
 
-    const today = String((SEED.meta && SEED.meta.as_of) || '2026-11-04').slice(0, 10);
+    const today = String((SEED.meta && SEED.meta.as_of) || todayISO()).slice(0, 10);
     const staffAnchored = new Set();
     const customEmpList = (STATE.customRecords && Array.isArray(STATE.customRecords.employments)) ? STATE.customRecords.employments : [];
     const customEmpIds = new Set(customEmpList.map(e => e && e.id != null ? String(e.id) : '').filter(Boolean));
@@ -43073,12 +43405,16 @@
       const co = e.company || 'WTC';
       const sDate = String(e.start_date || e.date || '2025-01-01').slice(0, 10);
       const eDate = String(e.end_date || '').slice(0, 10);
-      const sm = (rec.staff_members || []).find(x => x && !x.voided && norm(x.name || x.staff) === sk);
-      const roleVal = String(e.role || (sm && sm.role) || (eqByStaff.has(sk) ? 'Driver' : (/free|daily/i.test(String(e.type || '')) ? 'Freelance Technician' : 'General Labour'))).trim();
-      const roleCat = resolveRoleCategory(roleVal, (sm && (sm.role_category || sm.worker_category)) || '');
+      const ended = e.status === 'Ended' || Boolean(eDate && eDate < today);
+      const sm = (rec.staff_members || []).find(x => x && !x.voided && norm(x.name || x.staff) === sk && (!x.company || norm(canonCompany(x.company)) === norm(canonCompany(co))))
+        || (rec.staff_members || []).find(x => x && !x.voided && norm(x.name || x.staff) === sk);
+      const smExplicitRole = (sm && sm.role && !(sm.source === 'seed' && sm._syntheticRole)) ? String(sm.role).trim() : '';
+      // Never synthesize a fake role when the workbook contract left role unset; only seed from explicit e.role, open sm.role, or driver equipment links.
+      const roleVal = String(e.role || (!ended ? smExplicitRole : '') || (eqByStaff.has(sk) ? 'Driver' : '')).trim();
       const eqVal = e.equipment || e.truck || eqByStaff.get(sk) || (sm && sm.default_equipment) || '';
       const slug = sk.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || String(idx + 1);
       const seedId = `sa_seed_${slug}_${sDate.replace(/-/g, '')}_${norm(co).replace(/[^a-z0-9]+/g, '')}`;
+      if (!roleVal && !eqVal) return;
       staffAnchored.add(sk);
       if (voidedIds.has(seedId) || customById.has(seedId)) return;
       // Avoid colliding same-day seed row if user already posted an app assignment on the same staff + company + start_date
@@ -43086,10 +43422,21 @@
         const dupCustom = customList.some(cr => cr && !cr.voided && norm(cr.staff) === sk && norm(cr.company || 'WTC') === norm(co) && String(cr.start_date || '').slice(0, 10) === sDate);
         if (dupCustom) return;
       }
-      const ended = e.status === 'Ended' || Boolean(eDate && eDate < today);
+      const roleCat = resolveRoleCategory(roleVal, (sm && (sm.role_category || sm.worker_category)) || '');
+      visitedSeedIds.add(seedId);
       const existing = byId.get(seedId);
       if (existing) {
-        if (!existing.role_category) existing.role_category = roleCat;
+        if (existing.source === 'seed') {
+          existing.role = roleVal;
+          existing.role_category = roleCat;
+          existing.equipment = eqVal || '';
+          existing.end_date = eDate;
+          existing.status = ended ? 'Ended' : 'Current';
+          existing.notes = e.notes || '';
+          existing.name = `ASGN-${sDate.replace(/-/g, '')}-${st.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12) || 'STAFF'}`;
+        } else if (!existing.role_category) {
+          existing.role_category = roleCat;
+        }
         return;
       }
       const eInd = e._industry || (co ? resolveIndustryForCompany(co) : '');
@@ -43121,14 +43468,26 @@
       const st = String(sm.name || sm.staff || '').trim();
       const sk = norm(st);
       if (!sk || isVoucherRefNotPersonName(st) || staffAnchored.has(sk) || staffWithCustom.has(sk)) return;
-      if (!sm.role && !sm.default_equipment && !eqByStaff.has(sk)) return;
-      const sDate = String(sm.assign_start || sm.start_date || sm.date || '2025-01-01').slice(0, 10);
-      const roleVal = String(sm.role || (eqByStaff.has(sk) ? 'Driver' : 'General Labour')).trim();
-      const roleCat = resolveRoleCategory(roleVal, sm.role_category || sm.worker_category || '');
+      const smExplicitRole = (sm.role && !(sm.source === 'seed' && sm._syntheticRole)) ? String(sm.role).trim() : '';
+      const roleVal = String(smExplicitRole || (eqByStaff.has(sk) ? 'Driver' : '')).trim();
       const eqVal = sm.default_equipment || eqByStaff.get(sk) || '';
+      if (!roleVal && !eqVal) return;
+      const sDate = String(sm.assign_start || sm.start_date || sm.date || '2025-01-01').slice(0, 10);
+      const roleCat = resolveRoleCategory(roleVal, sm.role_category || sm.worker_category || '');
       const slug = sk.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || String(idx + 1);
       const seedId = `sa_seed_sm_${slug}`;
-      if (voidedIds.has(seedId) || byId.has(seedId)) return;
+      if (voidedIds.has(seedId) || customById.has(seedId)) return;
+      visitedSeedIds.add(seedId);
+      const existing = byId.get(seedId);
+      if (existing) {
+        if (existing.source === 'seed') {
+          existing.role = roleVal;
+          existing.role_category = roleCat;
+          existing.equipment = eqVal || '';
+          existing.name = `ASGN-${sDate.replace(/-/g, '')}-${st.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12) || 'STAFF'}`;
+        }
+        return;
+      }
       const smCo = sm.company || '';
       const smInd = sm._industry || (sm.company ? resolveIndustryForCompany(sm.company) : '');
       const saRow = {
@@ -43153,6 +43512,14 @@
       rec.staff_assignments.push(saRow);
       byId.set(seedId, saRow);
     });
+
+    for (let i = rec.staff_assignments.length - 1; i >= 0; i--) {
+      const r = rec.staff_assignments[i];
+      const rid = String((r && r.id) || '');
+      if (r && r.source === 'seed' && !visitedSeedIds.has(rid) && !customById.has(rid)) {
+        rec.staff_assignments.splice(i, 1);
+      }
+    }
 
     customList.forEach(r => {
       if (!r || r.voided || isVoucherRefNotPersonName(r.staff)) return;
@@ -43195,7 +43562,11 @@
       return (!s || s <= dt) && (!e || e >= dt);
     }));
     if (!pool.length) return null;
-    return pool.slice().sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')))[0];
+    return pool.slice().sort((a, b) => {
+      const cDt = String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || ''));
+      if (cDt !== 0) return cDt;
+      return (b.source !== 'seed' ? 1 : 0) - (a.source !== 'seed' ? 1 : 0);
+    })[0];
   }
 
   function syncStaffCurrentFromLogs(staffRaw, companyRaw) {
@@ -43203,12 +43574,29 @@
     if (!sk || !SEED || !SEED.records) return;
     const today = todayISO();
     const reqCo = companyRaw ? norm(canonCompany(companyRaw)) : '';
+    const customSaMap = new Map();
+    ((STATE.customRecords && STATE.customRecords.staff_assignments) || []).forEach(r => {
+      if (r && r.id != null) customSaMap.set(String(r.id), r);
+    });
     const allAssigns = ((SEED.records.staff_assignments || []).concat((STATE.customRecords && STATE.customRecords.staff_assignments) || []))
-      .filter(r => r && !r.voided && norm(r.staff) === sk)
-      .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+      .filter(r => r && !r.voided && norm(r.staff) === sk && (String(r.role || '').trim() || String(r.equipment || '').trim()))
+      .sort((a, b) => {
+        const cDt = String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || ''));
+        if (cDt !== 0) return cDt;
+        const aIsCustom = a.source !== 'seed' || customSaMap.has(String(a.id || ''));
+        const bIsCustom = b.source !== 'seed' || customSaMap.has(String(b.id || ''));
+        return (bIsCustom ? 1 : 0) - (aIsCustom ? 1 : 0);
+      });
     const allEmps = ((SEED.records.employments || []).concat((STATE.customRecords && STATE.customRecords.employments) || []))
       .filter(e => e && !e.voided && norm(e.staff || e.name) === sk)
       .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+
+    const customSmMap = new Map();
+    if (STATE.customRecords && Array.isArray(STATE.customRecords.staff_members)) {
+      STATE.customRecords.staff_members.forEach(x => {
+        if (x && !x.voided && x.id != null) customSmMap.set(String(x.id), x);
+      });
+    }
 
     const applyToProfile = sm => {
       if (!sm || sm.voided) return;
@@ -43217,18 +43605,31 @@
       if (reqCo && sm.company && norm(canonCompany(sm.company)) !== reqCo) return;
       const activeAssign = resolveStaffAssignmentAtDate(staffRaw, today, smCoRaw);
       const smAssigns = smCo ? allAssigns.filter(r => !r.company || norm(canonCompany(r.company)) === smCo) : allAssigns;
-      const latestOpenAssign = smAssigns.find(r => r.status !== 'Ended' && (!r.end_date || String(r.end_date).slice(0, 10) >= today)) || activeAssign || smAssigns[0] || null;
+      const latestOpenAssign = smAssigns.find(r => r.status !== 'Ended' && (!r.end_date || String(r.end_date).slice(0, 10) >= today))
+        || (activeAssign && (String(activeAssign.role || '').trim() || String(activeAssign.equipment || '').trim()) ? activeAssign : null)
+        || smAssigns[0]
+        || null;
       const smEmps = smCo ? allEmps.filter(e => !e.company || norm(canonCompany(e.company)) === smCo) : allEmps;
       const latestEmp = smEmps.find(e => e.status !== 'Ended' && (!e.end_date || String(e.end_date).slice(0, 10) >= today)) || smEmps[0] || null;
 
-      const nextRole = (latestOpenAssign && latestOpenAssign.role) || (latestEmp && latestEmp.role) || sm.role || '';
-      const nextCat = resolveRoleCategory(nextRole, (latestOpenAssign && latestOpenAssign.role_category) || sm.role_category || sm.worker_category || '');
+      const assignIsExplicitCustom = Boolean(latestOpenAssign && (latestOpenAssign.source !== 'seed' || customSaMap.has(String(latestOpenAssign.id || ''))));
+      const smHasExplicitRole = Boolean(String(sm.role || '').trim() && !(sm.source === 'seed' && sm._syntheticRole));
+      const customSmHit = (sm.id != null && customSmMap.get(String(sm.id))) || null;
+      const smIsCustom = Boolean(customSmHit || (sm.source && sm.source !== 'seed'));
+
+      // Never allow an inferred seed assignment to overwrite an explicit role saved on staff_members.
+      const nextRole = assignIsExplicitCustom
+        ? (String(latestOpenAssign.role || '').trim() || sm.role || (latestEmp && latestEmp.role) || '')
+        : ((smIsCustom && smHasExplicitRole)
+          ? sm.role
+          : ((latestOpenAssign && latestOpenAssign.role) || (latestEmp && latestEmp.role) || sm.role || ''));
+      const nextCat = resolveRoleCategory(nextRole, (assignIsExplicitCustom && latestOpenAssign && latestOpenAssign.role_category) || sm.role_category || sm.worker_category || '');
       if (nextRole) sm.role = nextRole;
       if (nextCat) {
         sm.role_category = nextCat;
         sm.worker_category = nextCat;
       }
-      if (latestOpenAssign && latestOpenAssign.equipment !== undefined) {
+      if (latestOpenAssign && latestOpenAssign.equipment !== undefined && (assignIsExplicitCustom || !String(sm.default_equipment || '').trim())) {
         sm.default_equipment = latestOpenAssign.equipment || '';
       }
     };
@@ -43249,6 +43650,1437 @@
       seenStaff.add(nk);
       syncStaffCurrentFromLogs(nm);
     });
+  }
+
+  function _isoToUtcMs(isoStr) {
+    const s = String(isoStr || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return NaN;
+    const [y, m, d] = s.split('-').map(Number);
+    return Date.UTC(y, m - 1, d);
+  }
+
+  function _inclusiveDaysIso(fromIso, toIso) {
+    const a = _isoToUtcMs(fromIso);
+    const b = _isoToUtcMs(toIso);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return 0;
+    return Math.round((b - a) / 86400000) + 1;
+  }
+
+  function formatTenureSpanDays(totalDays) {
+    const days = Math.max(0, Math.round(Number(totalDays || 0)));
+    if (days <= 0) return '0d';
+    if (days < 30) return `${days}d`;
+    const years = Math.floor(days / 365);
+    const remAfterYears = days - years * 365;
+    const months = Math.floor(remAfterYears / 30);
+    const remDays = remAfterYears - months * 30;
+    if (years > 0) {
+      return months > 0 ? `${years}y ${months}m` : (remDays > 0 ? `${years}y ${remDays}d` : `${years}y`);
+    }
+    return remDays > 0 ? `${months}m ${remDays}d` : `${months}m`;
+  }
+
+  function getStaffRoleModifyContext(staffRow, overrideCo = '') {
+    const staffName = String((staffRow && (staffRow.name || staffRow.staff)) || '').trim();
+    const sk = norm(staffName);
+    const coRaw = String(overrideCo || (staffRow && staffRow.company) || '').trim();
+    const coK = coRaw ? norm(canonCompany(coRaw)) : '';
+    const today = todayISO();
+    const customSaMap = new Map();
+    ((STATE && STATE.customRecords && STATE.customRecords.staff_assignments) || []).forEach(r => {
+      if (r && r.id != null) customSaMap.set(String(r.id), r);
+    });
+    const saMergedMap = new Map();
+    ((SEED && SEED.records && SEED.records.staff_assignments) || []).concat((STATE && STATE.customRecords && STATE.customRecords.staff_assignments) || []).forEach(r => {
+      if (!r || r.voided || norm(r.staff) !== sk) return;
+      if (coK && r.company && norm(canonCompany(r.company)) !== coK) return;
+      const rid = String(r.id || '');
+      if (rid) saMergedMap.set(rid, customSaMap.get(rid) || r);
+      else saMergedMap.set(`anon_${saMergedMap.size}`, r);
+    });
+    const allSa = Array.from(saMergedMap.values())
+      .filter(r => String(r.role || '').trim() || String(r.equipment || '').trim())
+      .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+    const openCustomAssign = allSa.find(r => (r.source !== 'seed' || customSaMap.has(String(r.id || '')))
+      && r.status !== 'Ended' && (!r.end_date || String(r.end_date).slice(0, 10) >= today)) || null;
+
+    const empMergedMap = new Map();
+    ((SEED && SEED.records && SEED.records.employments) || []).concat((STATE && STATE.customRecords && STATE.customRecords.employments) || []).forEach(e => {
+      if (!e || e.voided || norm(e.staff || e.name) !== sk) return;
+      if (coK && e.company && norm(canonCompany(e.company)) !== coK) return;
+      if (e.id != null) empMergedMap.set(String(e.id), e);
+    });
+    const allEmps = Array.from(empMergedMap.values())
+      .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+    const openEmp = allEmps.find(e => e.status !== 'Ended' && (!e.end_date || String(e.end_date).slice(0, 10) >= today)) || allEmps[0] || null;
+
+    const hasTimedPriorRole = Boolean(openCustomAssign && String(openCustomAssign.role || '').trim());
+    const inPlaceStart = (openCustomAssign && String(openCustomAssign.start_date || openCustomAssign.date || '').slice(0, 10))
+      || (openEmp && String(openEmp.start_date || openEmp.date || '').slice(0, 10))
+      || String((staffRow && (staffRow.assign_start || staffRow.start_date || staffRow.date)) || today).slice(0, 10)
+      || today;
+    const defaultEffFrom = hasTimedPriorRole ? today : inPlaceStart;
+    return { staffName, company: coRaw, openCustomAssign, openEmp, hasTimedPriorRole, inPlaceStart, defaultEffFrom };
+  }
+
+  function syncStaffRoleAndEquipmentOnSave(opts = {}) {
+    if (!STATE || !STATE.customRecords || !SEED || !SEED.records) return [];
+    const crKey = String(opts.crKey || '');
+    const record = opts.record;
+    const origRow = opts.origRow || null;
+    const isNew = Boolean(opts.isNew);
+    const rollbackSnap = opts.rollbackSnap || null;
+    const extraApiPosts = Array.isArray(opts.extraApiPosts) ? opts.extraApiPosts : [];
+    if (!record || !['staff_members', 'employments', 'staff_assignments'].includes(crKey)) return extraApiPosts;
+
+    const pushPost = (tbl, rowObj) => {
+      if (!tbl || !rowObj || !rowObj.id) return;
+      const tid = String(rowObj.id);
+      const dupIdx = extraApiPosts.findIndex(([t, r]) => t === tbl && r && String(r.id) === tid);
+      if (dupIdx >= 0) extraApiPosts[dupIdx] = [tbl, rowObj];
+      else extraApiPosts.push([tbl, rowObj]);
+    };
+    const upsertCustom = (tbl, rowObj, prepend = false) => {
+      if (!Array.isArray(STATE.customRecords[tbl])) STATE.customRecords[tbl] = [];
+      const arr = STATE.customRecords[tbl];
+      const ci = rowObj.id != null ? arr.findIndex(x => x && String(x.id) === String(rowObj.id)) : -1;
+      if (ci >= 0) {
+        Object.assign(arr[ci], rowObj);
+        return arr[ci];
+      }
+      if (prepend) arr.unshift(Object.assign({}, rowObj));
+      else arr.push(Object.assign({}, rowObj));
+      return arr[prepend ? 0 : arr.length - 1];
+    };
+    const who = (activeUser() && activeUser().email) || '';
+    const nowAt = record.modified_at || nextMonotonicIso();
+
+    if (crKey === 'staff_members') {
+      const staffName = String(record.name || record.staff || '').trim();
+      if (!staffName) return extraApiPosts;
+      const co = String(record.company || defaultEntryCompany() || '').trim();
+      const nextRole = String(record.role || '').trim();
+      const nextEq = String(record.default_equipment || '').trim();
+      const nextCat = resolveRoleCategory(nextRole, record.role_category || record.worker_category || 'Site & Operations') || 'Site & Operations';
+      record.role_category = nextCat;
+      record.worker_category = nextCat;
+      if (nextRole) {
+        const hadRole = Boolean(resolveStaffRole(nextRole));
+        const ensuredRole = ensureRoleInRegistry(nextRole, nextCat, nextEq);
+        if (!hadRole && ensuredRole && ensuredRole.id) pushPost('staff_roles', Object.assign({}, ensuredRole));
+      }
+      const ctx = getStaffRoleModifyContext(origRow || record, co);
+      const effFrom = String(opts.effectiveFrom || record._init_assign_start || record.assign_start || ctx.defaultEffFrom || todayISO()).slice(0, 10);
+      const roleChanged = !origRow || norm(origRow.role || '') !== norm(nextRole);
+      const eqChanged = !origRow || norm(origRow.default_equipment || '') !== norm(nextEq);
+      const nameChanged = Boolean(origRow && norm(origRow.name || origRow.staff || '') !== norm(staffName));
+      const openSa = ctx.openCustomAssign;
+      const openSaStart = openSa ? String(openSa.start_date || openSa.date || '').slice(0, 10) : '';
+      const stSlug = staffName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
+
+      if (openSa && !isNew && effFrom && openSaStart && effFrom > openSaStart && (roleChanged || eqChanged)) {
+        const closedSa = Object.assign({}, openSa, {
+          end_date: prevDayISO(effFrom) || openSaStart,
+          status: 'Ended',
+          same_person_confirmed: true,
+          modified_by: who,
+          modified_at: nowAt
+        });
+        upsertCustom('staff_assignments', closedSa, false);
+        pushPost('staff_assignments', closedSa);
+
+        const newSa = {
+          id: uid('sa'),
+          name: `ASGN-${effFrom.replace(/-/g, '')}-${stSlug}`,
+          company: co || openSa.company || '',
+          date: effFrom,
+          rep_date: effFrom,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: nextEq,
+          start_date: effFrom,
+          end_date: '',
+          status: 'Current',
+          notes: opts.note || `Updated from ${openSa.role || 'prior role'}`,
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedNewSa = upsertCustom('staff_assignments', newSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNewSa.id);
+        pushPost('staff_assignments', savedNewSa);
+      } else if (openSa && (roleChanged || eqChanged || nameChanged)) {
+        const updatedSa = Object.assign({}, openSa, {
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: nextEq,
+          same_person_confirmed: true,
+          modified_by: who,
+          modified_at: nowAt
+        });
+        if (effFrom && openSaStart && effFrom < openSaStart) {
+          updatedSa.start_date = effFrom;
+          updatedSa.date = effFrom;
+          updatedSa.rep_date = effFrom;
+        }
+        const savedUpdSa = upsertCustom('staff_assignments', updatedSa, false);
+        pushPost('staff_assignments', savedUpdSa);
+      } else if (!isNew && effFrom && ctx.inPlaceStart && effFrom > ctx.inPlaceStart && origRow && origRow.role && norm(origRow.role) !== norm(nextRole) && !/^General Labour$/i.test(String(origRow.role).trim())) {
+        const priorCat = resolveRoleCategory(origRow.role, origRow.role_category || '');
+        const priorSa = {
+          id: uid('sa'),
+          name: `ASGN-${ctx.inPlaceStart.replace(/-/g, '')}-${stSlug}-P`,
+          company: co,
+          date: ctx.inPlaceStart,
+          rep_date: ctx.inPlaceStart,
+          staff: staffName,
+          role: String(origRow.role).trim(),
+          role_category: priorCat,
+          equipment: String(origRow.default_equipment || '').trim(),
+          start_date: ctx.inPlaceStart,
+          end_date: prevDayISO(effFrom) || ctx.inPlaceStart,
+          status: 'Ended',
+          notes: 'Prior role period',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedPriorSa = upsertCustom('staff_assignments', priorSa, false);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedPriorSa.id);
+        pushPost('staff_assignments', savedPriorSa);
+
+        const nextSa = {
+          id: uid('sa'),
+          name: `ASGN-${effFrom.replace(/-/g, '')}-${stSlug}`,
+          company: co,
+          date: effFrom,
+          rep_date: effFrom,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: nextEq,
+          start_date: effFrom,
+          end_date: '',
+          status: 'Current',
+          notes: opts.note || '',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedNextSa = upsertCustom('staff_assignments', nextSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNextSa.id);
+        pushPost('staff_assignments', savedNextSa);
+      } else if (!openSa && (nextRole || nextEq) && !isNew) {
+        const initSa = {
+          id: uid('sa'),
+          name: `ASGN-${effFrom.replace(/-/g, '')}-${stSlug}`,
+          company: co,
+          date: effFrom,
+          rep_date: effFrom,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: nextEq,
+          start_date: effFrom,
+          end_date: '',
+          status: 'Current',
+          notes: opts.note || '',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedInitSa = upsertCustom('staff_assignments', initSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedInitSa.id);
+        pushPost('staff_assignments', savedInitSa);
+      }
+
+      if (ctx.openEmp && nextRole && (roleChanged || !String(ctx.openEmp.role || '').trim())) {
+        const empRoleBlankOrSame = !String(ctx.openEmp.role || '').trim() || (origRow && norm(ctx.openEmp.role) === norm(origRow.role || ''));
+        const baseStart = openSaStart || ctx.inPlaceStart || '';
+        const isInPlaceRoleFix = !(effFrom && baseStart && effFrom > baseStart);
+        if (empRoleBlankOrSame && isInPlaceRoleFix) {
+          const updEmp = Object.assign({}, ctx.openEmp, {
+            role: nextRole,
+            role_category: nextCat,
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: nowAt
+          });
+          upsertCustom('employments', updEmp, false);
+          pushPost('employments', updEmp);
+        }
+      }
+    } else if (crKey === 'employments') {
+      const staffName = String(record.staff || record.name || '').trim();
+      const nextRole = String(record.role || '').trim();
+      if (!staffName || !nextRole) return extraApiPosts;
+      const co = String(record.company || defaultEntryCompany() || '').trim();
+      const nextCat = resolveRoleCategory(nextRole, record.role_category || 'Site & Operations') || 'Site & Operations';
+      record.role_category = nextCat;
+      const startDt = String(record.start_date || record.date || todayISO()).slice(0, 10);
+      const endDt = String(record.end_date || '').slice(0, 10);
+      const ended = record.status === 'Ended' || Boolean(endDt && endDt < todayISO());
+      const ctx = getStaffRoleModifyContext({ name: staffName, company: co }, co);
+      const openSa = ctx.openCustomAssign;
+      const openSaStart = openSa ? String(openSa.start_date || openSa.date || '').slice(0, 10) : '';
+      const stSlug = staffName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
+
+      if (openSa && openSaStart === startDt) {
+        if (norm(openSa.role || '') !== norm(nextRole) || String(openSa.end_date || '').slice(0, 10) !== endDt) {
+          const updSa = Object.assign({}, openSa, {
+            role: nextRole,
+            role_category: nextCat,
+            end_date: endDt,
+            status: ended ? 'Ended' : 'Current',
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: nowAt
+          });
+          upsertCustom('staff_assignments', updSa, false);
+          pushPost('staff_assignments', updSa);
+        }
+      } else if (openSa && startDt > openSaStart && norm(openSa.role || '') !== norm(nextRole)) {
+        const closedSa = Object.assign({}, openSa, {
+          end_date: prevDayISO(startDt) || openSaStart,
+          status: 'Ended',
+          same_person_confirmed: true,
+          modified_by: who,
+          modified_at: nowAt
+        });
+        upsertCustom('staff_assignments', closedSa, false);
+        pushPost('staff_assignments', closedSa);
+        const newSa = {
+          id: uid('sa'),
+          name: `ASGN-${startDt.replace(/-/g, '')}-${stSlug}`,
+          company: co,
+          date: startDt,
+          rep_date: startDt,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: openSa.equipment || '',
+          start_date: startDt,
+          end_date: endDt,
+          status: ended ? 'Ended' : 'Current',
+          notes: record.notes || '',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedNew = upsertCustom('staff_assignments', newSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNew.id);
+        pushPost('staff_assignments', savedNew);
+      } else if (!openSa && !ended) {
+        const newSa = {
+          id: uid('sa'),
+          name: `ASGN-${startDt.replace(/-/g, '')}-${stSlug}`,
+          company: co,
+          date: startDt,
+          rep_date: startDt,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: '',
+          start_date: startDt,
+          end_date: endDt,
+          status: 'Current',
+          notes: record.notes || '',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedNew = upsertCustom('staff_assignments', newSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNew.id);
+        pushPost('staff_assignments', savedNew);
+      }
+
+      if (!ended && startDt <= todayISO()) {
+        const smHit = resolveStaffMember(staffName, co);
+        if (smHit && (norm(smHit.role || '') !== norm(nextRole) || norm(smHit.role_category || '') !== norm(nextCat))) {
+          const updSm = Object.assign({}, smHit, {
+            role: nextRole,
+            role_category: nextCat,
+            worker_category: nextCat,
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: nowAt
+          });
+          upsertCustom('staff_members', updSm, false);
+          pushPost('staff_members', updSm);
+        }
+      }
+    }
+    return extraApiPosts;
+  }
+
+  function buildStaffCareerTimeline(staffInput, opts = {}) {
+    if (!SEED || !SEED.records) return null;
+    ensureStaffMembersSeeded();
+    const isRowObj = Boolean(staffInput && typeof staffInput === 'object');
+    const rawName = isRowObj ? String(staffInput.staff || staffInput.name || '').trim() : String(staffInput || '').trim();
+    const coOpt = String(opts.company || '').trim();
+    const smRec = (isRowObj && staffInput.id && String(staffInput.id).startsWith('stf'))
+      ? staffInput
+      : (rawName ? resolveStaffMember(rawName, coOpt) : null);
+    const staffName = String((smRec && (smRec.name || smRec.staff)) || rawName).trim();
+    const sk = norm(staffName);
+    if (!sk) return null;
+
+    const today = todayISO();
+    const fx = getLbpFxRate();
+    const canSeeDollars = opts.maskDollars !== undefined ? !opts.maskDollars : (typeof canViewPayrollDollarAmounts === 'function' ? canViewPayrollDollarAmounts() : true);
+    const allowedCos = allowedCompanyNames();
+    const coFilterNorm = (!opts.allCompanies && coOpt) ? norm(canonCompany(coOpt)) : '';
+    const matchesScopeCo = coVal => {
+      const c = String(coVal || '').trim();
+      if (c && Array.isArray(allowedCos) && allowedCos.length > 0 && !allowedCos.includes(c)) return false;
+      if (coFilterNorm && c && norm(canonCompany(c)) !== coFilterNorm) return false;
+      return true;
+    };
+
+    const empMap = new Map();
+    ((SEED.records.employments || []).concat((STATE.customRecords && STATE.customRecords.employments) || [])).forEach(e => {
+      if (!e || e.voided) return;
+      if (norm(e.staff || e.name) !== sk) return;
+      if (!matchesScopeCo(e.company)) return;
+      const idK = e.id != null ? String(e.id) : `emp_${empMap.size}`;
+      empMap.set(idK, e);
+    });
+    const rawContracts = Array.from(empMap.values()).sort((a, b) => {
+      const sa = String(a.start_date || a.date || '').slice(0, 10);
+      const sb = String(b.start_date || b.date || '').slice(0, 10);
+      if (sa !== sb) return sa.localeCompare(sb);
+      const ea = String(a.end_date || '9999-12-31').slice(0, 10);
+      const eb = String(b.end_date || '9999-12-31').slice(0, 10);
+      if (ea !== eb) return ea.localeCompare(eb);
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
+    const customSaMap = new Map();
+    ((STATE.customRecords && STATE.customRecords.staff_assignments) || []).forEach(r => {
+      if (r && r.id != null) customSaMap.set(String(r.id), r);
+    });
+    const saMap = new Map();
+    ((SEED.records.staff_assignments || []).concat((STATE.customRecords && STATE.customRecords.staff_assignments) || [])).forEach(sa => {
+      if (!sa || sa.voided) return;
+      if (norm(sa.staff || sa.name) !== sk) return;
+      if (!matchesScopeCo(sa.company)) return;
+      const hasInfo = Boolean(String(sa.role || '').trim() || String(sa.equipment || '').trim());
+      if (!hasInfo) return;
+      const sid = sa.id != null ? String(sa.id) : `sa_${saMap.size}`;
+      saMap.set(sid, customSaMap.get(sid) || sa);
+    });
+    const rawAssigns = Array.from(saMap.values()).sort((a, b) => {
+      const sa = String(a.start_date || a.date || '').slice(0, 10);
+      const sb = String(b.start_date || b.date || '').slice(0, 10);
+      if (sa !== sb) return sa.localeCompare(sb);
+      const aIsCustom = a.source !== 'seed' || customSaMap.has(String(a.id || ''));
+      const bIsCustom = b.source !== 'seed' || customSaMap.has(String(b.id || ''));
+      if (aIsCustom !== bIsCustom) return aIsCustom ? -1 : 1;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
+    const flRows = ((SEED.records.freelance_entries || []).concat((STATE.customRecords && STATE.customRecords.freelance_entries) || []))
+      .filter(f => f && !f.voided && norm(f.staff || f.name) === sk && matchesScopeCo(f.company));
+
+    const resolveRoleForContract = (e, sDt) => {
+      const directRole = String(e.role || '').trim();
+      if (directRole && !/^General Labour$/i.test(directRole)) return directRole;
+      const saMatches = rawAssigns.filter(sa => {
+        if (e.company && sa.company && norm(canonCompany(sa.company)) !== norm(canonCompany(e.company))) return false;
+        const as = String(sa.start_date || sa.date || '').slice(0, 10);
+        const ae = String(sa.end_date || '').slice(0, 10);
+        return (!as || as <= sDt) && (!ae || ae >= sDt);
+      }).sort((a, b) => {
+        const as = String(a.start_date || a.date || '').slice(0, 10);
+        const bs = String(b.start_date || b.date || '').slice(0, 10);
+        if (as !== bs) return bs.localeCompare(as);
+        const aC = a.source !== 'seed' || customSaMap.has(String(a.id || ''));
+        const bC = b.source !== 'seed' || customSaMap.has(String(b.id || ''));
+        return (bC ? 1 : 0) - (aC ? 1 : 0);
+      });
+      const saHit = saMatches[0] || null;
+      if (saHit && saHit.role) return String(saHit.role).trim();
+      if (directRole) return directRole;
+      if (smRec && smRec.role && !(e.end_date && String(e.end_date).slice(0, 10) < today)) return String(smRec.role).trim();
+      return '';
+    };
+
+    const events = [];
+    const spells = [];
+    const contracts = [];
+    let currentSpell = null;
+    let spellNum = 0;
+    let totalBreakDays = 0;
+    let breaksCount = 0;
+    let rehiresCount = 0;
+    let salaryChangesCount = 0;
+    let roleChangesCount = 0;
+    let coveredUntil = '';
+    let openCovered = false;
+    let lastPkgUsd = null;
+    let lastRoleStr = '';
+    const workedIntervals = [];
+
+    rawContracts.forEach((e, idx) => {
+      const sDate = String(e.start_date || e.date || '').slice(0, 10) || today;
+      const eDate = String(e.end_date || '').slice(0, 10);
+      const ended = e.status === 'Ended' || Boolean(eDate && eDate < today);
+      const effEndForDur = eDate && eDate <= today ? eDate : today;
+      const workedDays = _inclusiveDaysIso(sDate, effEndForDur);
+      const workedLabel = formatTenureSpanDays(workedDays);
+      if (sDate <= effEndForDur && workedDays > 0) workedIntervals.push([sDate, effEndForDur]);
+
+      const isPend = isPendingSalaryEmployment(e);
+      const baseUsd = canSeeDollars ? (isPend ? 0 : empContractMonthlyUsd(e, fx)) : null;
+      const reimbUsd = canSeeDollars ? (isPend ? 0 : empContractReimbUsd(e, fx)) : null;
+      const pkgUsd = canSeeDollars ? (isPend ? 0 : round2((baseUsd || 0) + (reimbUsd || 0))) : null;
+      const payType = e.pay_type || (/Daily/i.test(String(e.type || '')) ? 'Daily' : 'Monthly');
+      const cRole = resolveRoleForContract(e, sDate);
+      const cCat = resolveRoleCategory(cRole, e.role_category || '');
+      const cEquip = String(e.equipment || e.truck || '').trim();
+
+      let gapBeforeDays = 0;
+      let gapBeforeLabel = '';
+      if (idx === 0 || (!openCovered && coveredUntil && sDate > (nextDayISO(coveredUntil) || coveredUntil))) {
+        spellNum++;
+        if (idx > 0 && coveredUntil) {
+          const gFrom = nextDayISO(coveredUntil);
+          const gTo = prevDayISO(sDate);
+          gapBeforeDays = gFrom && gTo ? _inclusiveDaysIso(gFrom, gTo) : 0;
+          gapBeforeLabel = gapBeforeDays > 0 ? formatTenureSpanDays(gapBeforeDays) : '';
+          if (gapBeforeDays > 0) {
+            totalBreakDays += gapBeforeDays;
+            breaksCount++;
+          }
+          rehiresCount++;
+        }
+        currentSpell = {
+          spellNum,
+          startDate: sDate,
+          endDate: eDate,
+          company: e.company || '',
+          isActive: !ended,
+          contracts: [],
+          breakBeforeDays: gapBeforeDays,
+          breakBeforeLabel: gapBeforeLabel
+        };
+        spells.push(currentSpell);
+      } else if (currentSpell) {
+        currentSpell.isActive = currentSpell.isActive || !ended;
+        currentSpell.endDate = currentSpell.isActive ? '' : (!currentSpell.endDate || (eDate && eDate > currentSpell.endDate) ? eDate : currentSpell.endDate);
+      }
+
+      let pkgDeltaUsd = null;
+      let pkgDeltaPct = null;
+      if (idx > 0 && canSeeDollars && lastPkgUsd != null && pkgUsd != null && !isPend) {
+        const diff = round2(pkgUsd - lastPkgUsd);
+        if (Math.abs(diff) > 0.01) {
+          pkgDeltaUsd = diff;
+          pkgDeltaPct = lastPkgUsd > 0 ? round2((diff / lastPkgUsd) * 100) : null;
+          salaryChangesCount++;
+        }
+      }
+      const roleChanged = Boolean(idx > 0 && cRole && lastRoleStr && norm(cRole) !== norm(lastRoleStr));
+      if (roleChanged) roleChangesCount++;
+
+      let evType = 'hired';
+      let badgeLabel = 'Hired · Initial Contract';
+      let badgeTone = 'good';
+      if (idx > 0 && gapBeforeDays > 0) {
+        evType = 'rehired';
+        badgeLabel = `Returned to Work · Spell #${spellNum}`;
+        badgeTone = 'info';
+      } else if (idx > 0 && pkgDeltaUsd != null && pkgDeltaUsd > 0.01) {
+        evType = 'salary_raise';
+        badgeLabel = 'Salary Raise';
+        badgeTone = 'good';
+      } else if (idx > 0 && pkgDeltaUsd != null && pkgDeltaUsd < -0.01) {
+        evType = 'salary_adjustment';
+        badgeLabel = 'Pay Adjusted';
+        badgeTone = 'warn';
+      } else if (roleChanged) {
+        evType = 'role_change';
+        badgeLabel = 'Role Change';
+        badgeTone = 'brass';
+      } else if (idx > 0) {
+        evType = 'contract_renewed';
+        badgeLabel = 'Contract Renewed';
+        badgeTone = 'neutral';
+      }
+
+      const detailParts = [];
+      if (gapBeforeDays > 0) detailParts.push(`Returned after ${gapBeforeLabel} break`);
+      if (roleChanged) detailParts.push(`Role: ${lastRoleStr} to ${cRole}`);
+
+      events.push({
+        sortKey: `${sDate}_1_${String(idx).padStart(3, '0')}`,
+        date: sDate,
+        endDate: eDate,
+        ended,
+        isCurrentPeriod: !ended,
+        eventType: evType,
+        badgeLabel,
+        badgeTone,
+        company: e.company || '',
+        role: cRole,
+        roleCategory: cCat,
+        equipment: cEquip,
+        equipFrom: '',
+        equipTo: '',
+        noteText: String(e.notes || '').trim(),
+        payType,
+        salaryPending: isPend,
+        baseUsd,
+        reimbUsd,
+        pkgUsd,
+        pkgDeltaUsd,
+        pkgDeltaPct,
+        breakDays: gapBeforeDays,
+        breakLabel: gapBeforeLabel,
+        workedDays,
+        workedLabel,
+        spellNum,
+        detail: detailParts.join(' · '),
+        recordTable: 'employments',
+        recordId: e.id || ''
+      });
+
+      if (eDate && (ended || eDate < today)) {
+        const nextAfterEnd = nextDayISO(eDate) || eDate;
+        const coveredByOther = rawContracts.some((other, j) => {
+          if (j === idx) return false;
+          const oS = String(other.start_date || other.date || '').slice(0, 10) || today;
+          const oE = String(other.end_date || '').slice(0, 10);
+          const oEnded = other.status === 'Ended' || Boolean(oE && oE < today);
+          return oS <= nextAfterEnd && (!oEnded || (oE && oE > eDate));
+        });
+        const nextLater = rawContracts.find((other, j) => {
+          if (j === idx) return false;
+          const oS = String(other.start_date || other.date || '').slice(0, 10) || today;
+          return oS > eDate;
+        }) || null;
+        if (!coveredByOther) {
+          const nextS = nextLater ? (String(nextLater.start_date || nextLater.date || '').slice(0, 10) || today) : '';
+          const breakEndRef = nextS ? prevDayISO(nextS) : today;
+          const breakSpanDays = nextS ? _inclusiveDaysIso(nextDayISO(eDate), breakEndRef) : _inclusiveDaysIso(nextDayISO(eDate), today);
+          events.push({
+            sortKey: `${eDate}_3_${String(idx).padStart(3, '0')}`,
+            date: eDate,
+            endDate: eDate,
+            ended: true,
+            isCurrentPeriod: false,
+            eventType: 'stopped_work',
+            badgeLabel: 'Stopped Working',
+            badgeTone: 'muted',
+            company: e.company || '',
+            role: cRole,
+            roleCategory: cCat,
+            equipment: cEquip,
+            payType,
+            salaryPending: false,
+            baseUsd: null,
+            reimbUsd: null,
+            pkgUsd: null,
+            pkgDeltaUsd: null,
+            pkgDeltaPct: null,
+            breakDays: breakSpanDays > 0 ? breakSpanDays : 0,
+            breakLabel: breakSpanDays > 0 ? formatTenureSpanDays(breakSpanDays) : '',
+            workedDays,
+            workedLabel,
+            spellNum,
+            detail: nextS
+              ? `Ended Spell #${spellNum} (${workedLabel} worked) · Break ${formatTenureSpanDays(breakSpanDays)} until ${fmtDateDMY(nextS)}`
+              : `Ended Spell #${spellNum} (${workedLabel} worked)`,
+            recordTable: 'employments',
+            recordId: e.id || ''
+          });
+        }
+      }
+
+      const cSummary = {
+        row: e,
+        startDate: sDate,
+        endDate: eDate,
+        ended,
+        spellNum,
+        role: cRole,
+        roleChanged,
+        payType,
+        salaryPending: isPend,
+        baseUsd,
+        reimbUsd,
+        pkgUsd,
+        pkgDeltaUsd,
+        pkgDeltaPct,
+        gapBeforeDays,
+        gapBeforeLabel,
+        workedDays,
+        workedLabel
+      };
+      contracts.push(cSummary);
+      if (currentSpell) currentSpell.contracts.push(cSummary);
+      if (!ended) openCovered = true;
+      else if (eDate && (!coveredUntil || eDate > coveredUntil)) coveredUntil = eDate;
+      if (!isPend && pkgUsd != null) lastPkgUsd = pkgUsd;
+      if (cRole) lastRoleStr = cRole;
+    });
+
+    // Overlay staff_assignments transitions (mid-contract or standalone role / equipment changes)
+    let prevSaRole = '';
+    let prevSaEq = '';
+    const seenContractRoleSig = new Set(events.filter(ev => ev.recordTable === 'employments').map(ev => `${ev.date}|${norm(ev.role || '')}`));
+    rawAssigns.forEach((sa, sIdx) => {
+      const aStart = String(sa.start_date || sa.date || '').slice(0, 10) || today;
+      const aEnd = String(sa.end_date || '').slice(0, 10);
+      const aEnded = sa.status === 'Ended' || Boolean(aEnd && aEnd < today);
+      const aRole = String(sa.role || '').trim();
+      const aEq = String(sa.equipment || '').trim();
+      const aCat = resolveRoleCategory(aRole, sa.role_category || '');
+      const isCustomSa = sa.source !== 'seed' || customSaMap.has(String(sa.id || ''));
+      const sig = `${aStart}|${norm(aRole)}`;
+      const coveredByContractRole = seenContractRoleSig.has(sig);
+      const roleMoved = Boolean(prevSaRole && aRole && norm(aRole) !== norm(prevSaRole) && !coveredByContractRole);
+      const eqMoved = Boolean(prevSaEq !== aEq && (aEq || prevSaEq));
+      const shouldEmit = isCustomSa
+        ? (!coveredByContractRole || eqMoved || rawContracts.length === 0)
+        : (rawContracts.length === 0 || (roleMoved && !coveredByContractRole));
+      if (shouldEmit && (aRole || aEq)) {
+        if (roleMoved) roleChangesCount++;
+        const lbl = roleMoved ? 'Role Change' : (eqMoved ? 'Equipment Change' : 'Role Assigned');
+        const detParts = [];
+        if (roleMoved) detParts.push(`Role: ${prevSaRole} to ${aRole}`);
+        const hasEquipDiff = Boolean(prevSaEq && aEq && norm(prevSaEq) !== norm(aEq));
+        const hasInitialEquip = Boolean(aEq && !prevSaEq);
+        events.push({
+          sortKey: `${aStart}_2_${String(sIdx).padStart(3, '0')}`,
+          date: aStart,
+          endDate: aEnd,
+          ended: aEnded,
+          isCurrentPeriod: !aEnded,
+          eventType: roleMoved ? 'role_change' : (eqMoved ? 'equipment_change' : 'role_assigned'),
+          badgeLabel: lbl,
+          badgeTone: roleMoved ? 'brass' : 'info',
+          company: sa.company || '',
+          role: aRole,
+          roleCategory: aCat,
+          equipment: aEq,
+          equipFrom: hasEquipDiff ? prevSaEq : '',
+          equipTo: (hasEquipDiff || hasInitialEquip) ? aEq : '',
+          noteText: String(sa.notes || '').trim(),
+          payType: '',
+          salaryPending: false,
+          baseUsd: null,
+          reimbUsd: null,
+          pkgUsd: null,
+          pkgDeltaUsd: null,
+          pkgDeltaPct: null,
+          breakDays: 0,
+          breakLabel: '',
+          workedDays: _inclusiveDaysIso(aStart, aEnd && aEnd <= today ? aEnd : today),
+          workedLabel: formatTenureSpanDays(_inclusiveDaysIso(aStart, aEnd && aEnd <= today ? aEnd : today)),
+          spellNum: 0,
+          detail: detParts.join(' · '),
+          recordTable: 'staff_assignments',
+          recordId: sa.id || ''
+        });
+      }
+      if (aRole) prevSaRole = aRole;
+      prevSaEq = aEq;
+    });
+
+    events.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+
+    const openContracts = contracts.filter(c => !c.ended);
+    const activeContract = openContracts[openContracts.length - 1] || null;
+    const latestContract = activeContract || contracts[contracts.length - 1] || null;
+    const isActive = Boolean(activeContract) || (rawContracts.length === 0 && Boolean(smRec && !smRec.archived && !/^ended$/i.test(String(smRec.status || ''))));
+    const latestEndedContract = !isActive && contracts.length ? contracts[contracts.length - 1] : null;
+    const awaySinceDate = (!isActive && latestEndedContract && latestEndedContract.endDate) ? latestEndedContract.endDate : '';
+    const awaySinceDays = awaySinceDate ? Math.max(0, _inclusiveDaysIso(nextDayISO(awaySinceDate) || awaySinceDate, today)) : 0;
+    const awaySinceLabel = awaySinceDays > 0 ? formatTenureSpanDays(awaySinceDays) : '';
+
+    const openSaLatest = rawAssigns
+      .filter(sa => sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today))
+      .sort((a, b) => {
+        const as = String(a.start_date || a.date || '').slice(0, 10);
+        const bs = String(b.start_date || b.date || '').slice(0, 10);
+        if (as !== bs) return bs.localeCompare(as);
+        const aC = a.source !== 'seed' || customSaMap.has(String(a.id || ''));
+        const bC = b.source !== 'seed' || customSaMap.has(String(b.id || ''));
+        return (bC ? 1 : 0) - (aC ? 1 : 0);
+      })[0]
+      || rawAssigns[rawAssigns.length - 1]
+      || null;
+    const currentRole = String(
+      (smRec && smRec.role && !(smRec.source === 'seed' && smRec._syntheticRole))
+        ? smRec.role
+        : ((openSaLatest && openSaLatest.role) || (latestContract && latestContract.role) || '')
+    ).trim();
+    const currentCategory = resolveRoleCategory(currentRole, (smRec && (smRec.role_category || smRec.worker_category)) || (openSaLatest && openSaLatest.role_category) || '');
+    const currentEquipment = String((smRec && smRec.default_equipment) || (openSaLatest && openSaLatest.equipment) || '').trim();
+
+    const pricedContracts = canSeeDollars ? contracts.filter(c => !c.salaryPending && c.pkgUsd != null && c.pkgUsd > 0) : [];
+    const initialPkgUsd = pricedContracts.length ? pricedContracts[0].pkgUsd : null;
+    const currentPkgUsd = (canSeeDollars && latestContract && !latestContract.salaryPending) ? latestContract.pkgUsd : ((canSeeDollars && pricedContracts.length) ? pricedContracts[pricedContracts.length - 1].pkgUsd : null);
+    const currentBaseUsd = (canSeeDollars && latestContract && !latestContract.salaryPending) ? latestContract.baseUsd : null;
+    const currentReimbUsd = (canSeeDollars && latestContract && !latestContract.salaryPending) ? latestContract.reimbUsd : null;
+    const netGrowthUsd = (canSeeDollars && initialPkgUsd != null && currentPkgUsd != null) ? round2(currentPkgUsd - initialPkgUsd) : null;
+    const netGrowthPct = (canSeeDollars && netGrowthUsd != null && initialPkgUsd > 0) ? round2((netGrowthUsd / initialPkgUsd) * 100) : null;
+    const mergedIntervals = [];
+    workedIntervals.slice().sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1])).forEach(iv => {
+      const prev = mergedIntervals[mergedIntervals.length - 1];
+      const nextAfterPrev = prev ? (nextDayISO(prev[1]) || prev[1]) : '';
+      if (prev && iv[0] <= nextAfterPrev) {
+        if (iv[1] > prev[1]) prev[1] = iv[1];
+      } else {
+        mergedIntervals.push([iv[0], iv[1]]);
+      }
+    });
+    const mergedActiveDays = mergedIntervals.reduce((s, iv) => s + _inclusiveDaysIso(iv[0], iv[1]), 0);
+    const activeTenureDays = mergedActiveDays > 0 ? mergedActiveDays : (rawAssigns.length ? _inclusiveDaysIso(String(rawAssigns[0].start_date || rawAssigns[0].date || today).slice(0, 10), today) : 0);
+
+    return {
+      staffName,
+      staffId: smRec ? String(smRec.id || '') : '',
+      primaryCompany: String((latestContract && latestContract.row && latestContract.row.company) || (smRec && smRec.company) || coOpt || '').trim(),
+      staffRecord: smRec || null,
+      contractsCount: contracts.length,
+      contracts,
+      assignments: rawAssigns,
+      spells,
+      events,
+      summary: {
+        isActive,
+        currentSpellNum: spellNum || (isActive ? 1 : 0),
+        spellsCount: spells.length,
+        contractsCount: contracts.length,
+        rehiresCount,
+        breaksCount,
+        totalBreakDays,
+        totalBreakLabel: formatTenureSpanDays(totalBreakDays),
+        activeTenureDays,
+        activeTenureLabel: formatTenureSpanDays(activeTenureDays),
+        firstStartDate: contracts.length ? contracts[0].startDate : (rawAssigns.length ? String(rawAssigns[0].start_date || rawAssigns[0].date || '').slice(0, 10) : ''),
+        awaySinceDate,
+        awaySinceDays,
+        awaySinceLabel,
+        currentRole,
+        currentCategory,
+        currentEquipment,
+        canSeeDollars,
+        initialPkgUsd,
+        currentPkgUsd,
+        currentPayType: latestContract ? latestContract.payType : 'Monthly',
+        currentBaseUsd,
+        currentReimbUsd,
+        netGrowthUsd,
+        netGrowthPct,
+        salaryChangesCount,
+        roleChangesCount,
+        freelanceCount: flRows.length,
+        freelanceHours: round2(flRows.reduce((s, f) => s + Number(f.hours || 0), 0)),
+        latestContract: latestContract ? latestContract.row : null,
+        latestEndedContract: latestEndedContract ? latestEndedContract.row : null
+      }
+    };
+  }
+  if (typeof window !== 'undefined') window.__mfgBuildStaffCareerTimeline = buildStaffCareerTimeline;
+
+  function renderStaffCareerSectionHtml(key, row, opts = {}) {
+    if (!row || !['staff_members', 'employments', 'staff_assignments'].includes(key)) return '';
+    const staffName = String(row.staff || row.name || '').trim();
+    if (!staffName) return '';
+    const tl = buildStaffCareerTimeline(key === 'staff_members' ? row : staffName, {
+      allCompanies: key === 'staff_members',
+      company: key === 'staff_members' ? '' : (row.company || '')
+    });
+    if (!tl) return '';
+
+    const s = tl.summary;
+    const isWordOnly = Boolean(opts.isInspWordOnly);
+    const canSeeDollars = Boolean(s.canSeeDollars);
+    const canChangeRole = !row.voided && !isWordOnly && (canModifyRecord() || canEnterForm('staffassignment'));
+    const canChangeSalary = !row.voided && !isWordOnly && canSeeDollars && (canModifyRecord() || canEnterForm('employment'));
+    const canStopOrRehire = !row.voided && !isWordOnly && (canModifyRecord() || canEnterForm('employment'));
+    const sortDesc = Boolean(STATE && STATE.careerSortDesc);
+    const evList = sortDesc ? tl.events.slice().reverse() : tl.events.slice();
+    const roleCtx = getStaffRoleModifyContext(tl.staffRecord || row, tl.primaryCompany || row.company || '');
+
+    const hdrBadge = s.spellsCount > 1
+      ? `${fmtNum(s.spellsCount, 0)} Spells · ${fmtNum(s.rehiresCount, 0)} ${s.rehiresCount === 1 ? 'Return' : 'Returns'}`
+      : (s.contractsCount > 0 ? `${fmtNum(tl.events.length, 0)} ${tl.events.length === 1 ? 'Milestone' : 'Milestones'}` : 'Profile Active');
+
+    const statusTitle = s.isActive
+      ? (s.spellsCount > 1 ? `Active · Spell #${s.currentSpellNum}` : 'Active')
+      : (s.awaySinceDate ? `Stopped ${fmtDateDMY(s.awaySinceDate)}` : 'Ended');
+    const statusSub = s.isActive
+      ? (s.firstStartDate ? `Since ${fmtDateDMY(s.firstStartDate)}` : 'No contract dates')
+      : (s.awaySinceLabel ? `Away ${s.awaySinceLabel}` : 'Inactive');
+
+    const pkgValStr = !canSeeDollars
+      ? 'Restricted'
+      : (s.currentPkgUsd != null ? `${fmtUSD(s.currentPkgUsd, 2)}${s.currentPayType === 'Daily' ? '/d' : '/mo'}` : 'Not Set');
+    const pkgSubStr = !canSeeDollars
+      ? 'Amounts masked'
+      : (s.currentBaseUsd != null
+          ? (s.currentReimbUsd > 0 ? `Base ${fmtUSD(s.currentBaseUsd, 2)} + Reimb. ${fmtUSD(s.currentReimbUsd, 2)}` : `${s.currentPayType || 'Monthly'} Base`)
+          : 'No active salary contract');
+
+    const tenureSubStr = s.breaksCount > 0
+      ? `${fmtNum(s.spellsCount, 0)} spells · ${s.totalBreakLabel} away`
+      : (s.freelanceCount > 0 ? `${fmtNum(s.freelanceCount, 0)} freelance logs` : 'Continuous service');
+
+    let growthValStr = 'Restricted';
+    let growthSubStr = `${fmtNum(s.roleChangesCount, 0)} role ${s.roleChangesCount === 1 ? 'change' : 'changes'}`;
+    if (canSeeDollars) {
+      if (s.netGrowthUsd != null && Math.abs(s.netGrowthUsd) > 0.01) {
+        growthValStr = `${s.netGrowthUsd > 0 ? '+' : '-'}${fmtUSD(Math.abs(s.netGrowthUsd), 2)}`;
+        growthSubStr = `${s.netGrowthPct != null ? `${s.netGrowthPct > 0 ? '+' : ''}${fmtNum(s.netGrowthPct, 1)}% · ` : ''}${fmtNum(s.salaryChangesCount, 0)} pay · ${fmtNum(s.roleChangesCount, 0)} role`;
+      } else {
+        growthValStr = s.roleChangesCount > 0 ? `${fmtNum(s.roleChangesCount, 0)} Role ${s.roleChangesCount === 1 ? 'Change' : 'Changes'}` : 'Initial Rate';
+        growthSubStr = `${fmtNum(s.salaryChangesCount, 0)} salary ${s.salaryChangesCount === 1 ? 'change' : 'changes'}`;
+      }
+    }
+
+    const rowHtml = evList.map(ev => {
+      const evToneCls = ev.badgeTone === 'good'
+        ? 'badge-ok'
+        : (ev.badgeTone === 'info' ? 'badge-info' : (ev.badgeTone === 'warn' ? 'badge-warn' : (ev.badgeTone === 'brass' ? 'badge-brass' : 'badge-muted')));
+      const periodStr = ev.eventType === 'stopped_work'
+        ? `<span data-i18n-audit="1">${esc(fmtDateDMY(ev.date))}</span>`
+        : `<span data-i18n-audit="1">${esc(fmtDateDMY(ev.date))}${ev.endDate ? ` to ${esc(fmtDateDMY(ev.endDate))}` : (ev.isCurrentPeriod ? ' to Present' : '')}</span>`;
+      let compHtml = '<span class="mu cell-empty">—</span>';
+      if (ev.recordTable === 'employments' && ev.eventType !== 'stopped_work') {
+        if (!canSeeDollars) {
+          compHtml = '<span class="mu">Restricted</span>';
+        } else if (ev.salaryPending) {
+          compHtml = '<span class="badge badge-warn">Salary Pending</span>';
+        } else if (ev.pkgUsd != null) {
+          const deltaHtml = (ev.pkgDeltaUsd != null && Math.abs(ev.pkgDeltaUsd) > 0.01)
+            ? `<div class="career-sub-meta ${ev.pkgDeltaUsd > 0 ? 'is-up' : 'is-down'}">${ev.pkgDeltaUsd > 0 ? '+' : '-'}${fmtUSD(Math.abs(ev.pkgDeltaUsd), 2)}${ev.pkgDeltaPct != null ? ` (${ev.pkgDeltaPct > 0 ? '+' : ''}${fmtNum(ev.pkgDeltaPct, 1)}%)` : ''}</div>`
+            : '';
+          const bkHtml = ev.reimbUsd > 0 ? `<div class="career-sub-meta">Base ${fmtUSD(ev.baseUsd, 2)} + ${fmtUSD(ev.reimbUsd, 2)}</div>` : '';
+          compHtml = `<strong>${fmtUSD(ev.pkgUsd, 2)}${ev.payType === 'Daily' ? '/d' : '/mo'}</strong>${deltaHtml}${bkHtml}`;
+        }
+      }
+      const roleEquipHtml = (ev.role || ev.equipment)
+        ? `${ev.role ? `<div><b>${esc(ev.role)}</b></div>` : ''}${ev.equipment ? `<div class="career-sub-meta" data-no-i18n="1">${esc(ev.equipment)}</div>` : ''}`
+        : '<span class="mu cell-empty">—</span>';
+      let tenureHtml = '<span class="mu cell-empty">—</span>';
+      if (ev.eventType === 'rehired' && ev.breakLabel) {
+        tenureHtml = `<span class="badge badge-warn">Returned after ${esc(ev.breakLabel)}</span><div class="career-sub-meta">Worked ${esc(ev.workedLabel)}</div>`;
+      } else if (ev.eventType === 'stopped_work') {
+        tenureHtml = ev.breakLabel
+          ? `<span class="badge badge-muted">${esc(ev.breakLabel)} away</span><div class="career-sub-meta">Spell #${ev.spellNum}: ${esc(ev.workedLabel)}</div>`
+          : `<span class="career-sub-meta">Worked ${esc(ev.workedLabel)}</span>`;
+      } else if (ev.workedLabel) {
+        tenureHtml = `<span data-i18n-audit="1">${esc(ev.workedLabel)}</span>${ev.spellNum ? `<div class="career-sub-meta">Spell #${ev.spellNum}</div>` : ''}`;
+      }
+      const canOpenEdit = Boolean(ev.recordTable && ev.recordId);
+      const editBtn = canOpenEdit
+        ? `<button type="button" class="btn btn-sm" data-rel-key="${esc(ev.recordTable)}" data-rel-val="${esc(ev.recordId)}">Inspect</button>`
+        : '<span class="mu cell-empty">—</span>';
+      const unitMetaHtml = ev.equipTo
+        ? `<div class="career-sub-meta"><span data-i18n-audit="1">Unit</span>: <span data-no-i18n="1">${esc(ev.equipFrom ? `${ev.equipFrom} / ${ev.equipTo}` : ev.equipTo)}</span></div>`
+        : '';
+      const noteMetaHtml = ev.noteText
+        ? `<div class="career-sub-meta" data-no-i18n="1">${esc(ev.noteText)}</div>`
+        : '';
+      return `
+        <tr class="${ev.ended ? 'is-ended-row' : ''}">
+          <td class="mono career-col-date"><div>${periodStr}</div>${ev.detail ? `<div class="career-sub-meta">${esc(ev.detail)}</div>` : ''}${unitMetaHtml}${noteMetaHtml}</td>
+          <td><span class="badge ${evToneCls}">${esc(ev.badgeLabel)}</span></td>
+          <td>${ev.company ? coBadge(ev.company) : '<span class="mu cell-empty">—</span>'}</td>
+          <td>${roleEquipHtml}</td>
+          <td class="r">${compHtml}</td>
+          <td>${tenureHtml}</td>
+          <td class="r">${editBtn}</td>
+        </tr>
+      `;
+    }).join('');
+
+    return `
+      <div class="pa-subgrid-box career-box" id="inspStaffCareerBox" style="margin-bottom:14px">
+        <div class="pa-subgrid-hdr">
+          <div>
+            <strong>${ic('history')} <span>Career, Compensation &amp; Tenure History</span></strong>
+            <span class="pa-subgrid-sub">Chronological record of contract spells, salary changes, role transitions, work stoppages, and returns to work for <b>${esc(tl.staffName)}</b>.</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="badge badge-brass">${esc(hdrBadge)}</span>
+            <button type="button" class="btn btn-sm" id="inspCareerSortToggle" data-ui-tip="Toggle timeline sort order">${ic('swap')} <span>${sortDesc ? 'Newest First' : 'Chronological'}</span></button>
+            ${canChangeRole ? `<button type="button" class="btn btn-outline-bar btn-sm" id="inspCareerRoleBtn">${ic('staffassignment')} <span>Change Role</span></button>` : ''}
+            ${canChangeSalary ? `<button type="button" class="btn btn-outline-bar btn-sm" id="inspCareerSalaryBtn">${ic('employments')} <span>Change Salary / Renew</span></button>` : ''}
+            ${canStopOrRehire && s.isActive && s.contractsCount > 0 ? `<button type="button" class="btn btn-outline-bar btn-sm" id="inspCareerStopBtn">${ic('pause')} <span>Record Stopped Work</span></button>` : ''}
+            ${canStopOrRehire && !s.isActive && s.contractsCount > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="inspCareerRehireBtn">${ic('plus')} <span>Return to Work (Rehire)</span></button>` : ''}
+          </div>
+        </div>
+
+        <div class="career-kpi-strip">
+          <div class="career-kpi-card">
+            <small>Tenure Status</small>
+            <b><span class="badge ${s.isActive ? 'badge-ok' : 'badge-muted'}">${esc(statusTitle)}</span></b>
+            <span>${esc(statusSub)}</span>
+          </div>
+          <div class="career-kpi-card">
+            <small>Current Role</small>
+            <b>${esc(s.currentRole || 'Unset')}</b>
+            <span>${esc(s.currentCategory || 'Site & Operations')}${s.currentEquipment ? ` · ${esc(s.currentEquipment)}` : ''}</span>
+          </div>
+          <div class="career-kpi-card">
+            <small>Current Package</small>
+            <b>${esc(pkgValStr)}</b>
+            <span>${esc(pkgSubStr)}</span>
+          </div>
+          <div class="career-kpi-card">
+            <small>Active Tenure</small>
+            <b>${esc(s.activeTenureLabel || '0d')}</b>
+            <span>${esc(tenureSubStr)}</span>
+          </div>
+          <div class="career-kpi-card">
+            <small>Progression</small>
+            <b>${esc(growthValStr)}</b>
+            <span>${esc(growthSubStr)}</span>
+          </div>
+        </div>
+
+        ${canChangeRole ? `
+          <div class="career-inline-drawer" id="inspCareerRoleDrawer" hidden>
+            <div class="career-inline-head">
+              <strong>Update Role &amp; Assigned Equipment</strong>
+              <span>Sets current role on Staff Profile, closes any older active assignment cleanly, and preserves history.</span>
+            </div>
+            <div class="form-grid-3">
+              <div class="form-field">
+                <label for="inspCareerRoleInp">New Role *</label>
+                <input type="text" id="inspCareerRoleInp" list="dl_insp_roles" value="${esc(s.currentRole)}" placeholder="Select or type role..." autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="inspCareerEquipInp">Assigned Equipment</label>
+                <input type="text" id="inspCareerEquipInp" list="dl_insp_equip" value="${esc(s.currentEquipment)}" placeholder="Optional truck or machine..." autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="inspCareerRoleDateInp">Role Effective From *</label>
+                <input type="date" id="inspCareerRoleDateInp" value="${esc(roleCtx.defaultEffFrom || todayISO())}">
+              </div>
+              <div class="form-field span-3">
+                <label for="inspCareerRoleNoteInp">Transition Note</label>
+                <input type="text" id="inspCareerRoleNoteInp" value="" placeholder="Optional reason or promotion note...">
+              </div>
+            </div>
+            <div class="career-inline-foot">
+              <button type="button" class="btn btn-sm" id="inspCareerRoleCancelBtn">Cancel</button>
+              <button type="button" class="btn btn-primary btn-sm" id="inspCareerRoleSaveBtn">Save Role</button>
+            </div>
+          </div>
+        ` : ''}
+
+        ${canStopOrRehire && s.isActive && s.contractsCount > 0 ? `
+          <div class="career-inline-drawer is-stop" id="inspCareerStopDrawer" hidden>
+            <div class="career-inline-head">
+              <strong>Record Work Stoppage (End Active Contract)</strong>
+              <span>Closes the active contract and role assignment on Last Working Day. You can rehire later when returning to work.</span>
+            </div>
+            <div class="form-grid-3">
+              <div class="form-field">
+                <label for="inspCareerStopDateInp">Last Working Day *</label>
+                <input type="date" id="inspCareerStopDateInp" value="${esc(todayISO())}">
+              </div>
+              <div class="form-field span-2">
+                <label for="inspCareerStopNoteInp">Reason / Notes</label>
+                <input type="text" id="inspCareerStopNoteInp" value="" placeholder="e.g. Seasonal leave, Resigned, Project ended...">
+              </div>
+            </div>
+            <div class="career-inline-foot">
+              <button type="button" class="btn btn-sm" id="inspCareerStopCancelBtn">Cancel</button>
+              <button type="button" class="btn btn-danger-outline btn-sm" id="inspCareerStopSaveBtn">Confirm Stop Work</button>
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="table-wrap" style="max-height:310px;overflow:auto">
+          <table class="ledger-table career-timeline-table">
+            <thead>
+              <tr>
+                <th>Date / Period</th>
+                <th>Milestone</th>
+                <th>Co.</th>
+                <th>Role &amp; Equipment</th>
+                <th class="r">Package &amp; Change</th>
+                <th>Tenure / Break</th>
+                <th class="r">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${evList.length ? rowHtml : emptyRow(7, 'No employment contracts or role transitions logged yet')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  function wireStaffCareerSection(bodyEl, key, row, opts = {}) {
+    const box = $('inspStaffCareerBox');
+    if (!box || !bodyEl) return;
+    const tl = buildStaffCareerTimeline(key === 'staff_members' ? row : String(row.staff || row.name || ''), {
+      allCompanies: key === 'staff_members',
+      company: key === 'staff_members' ? '' : (row.company || '')
+    });
+    if (!tl) return;
+    const staffName = tl.staffName;
+    const targetCo = tl.primaryCompany || row.company || defaultEntryCompany() || '';
+
+    const sortBtn = $('inspCareerSortToggle');
+    if (sortBtn) {
+      sortBtn.addEventListener('click', () => {
+        STATE.careerSortDesc = !STATE.careerSortDesc;
+        showRecordInspector(key, row.id || row.name || staffName, {
+          fromCrumbIdx: STATE.inspectorHistory.length - 1,
+          tab: (opts && opts.activeTab) || 'general',
+          preserveScroll: true
+        });
+      });
+    }
+
+    const roleBtn = $('inspCareerRoleBtn');
+    const roleDrawer = $('inspCareerRoleDrawer');
+    const roleCancelBtn = $('inspCareerRoleCancelBtn');
+    const roleSaveBtn = $('inspCareerRoleSaveBtn');
+    const stopBtn = $('inspCareerStopBtn');
+    const stopDrawer = $('inspCareerStopDrawer');
+    const stopCancelBtn = $('inspCareerStopCancelBtn');
+    const stopSaveBtn = $('inspCareerStopSaveBtn');
+
+    if (roleBtn && roleDrawer) {
+      roleBtn.addEventListener('click', () => {
+        if (stopDrawer) stopDrawer.hidden = true;
+        roleDrawer.hidden = !roleDrawer.hidden;
+        if (!roleDrawer.hidden && $('inspCareerRoleInp')) {
+          $('inspCareerRoleInp').focus();
+        }
+      });
+    }
+    if (roleCancelBtn && roleDrawer) {
+      roleCancelBtn.addEventListener('click', () => { roleDrawer.hidden = true; });
+    }
+
+    if (stopBtn && stopDrawer) {
+      stopBtn.addEventListener('click', () => {
+        if (roleDrawer) roleDrawer.hidden = true;
+        stopDrawer.hidden = !stopDrawer.hidden;
+        if (!stopDrawer.hidden && $('inspCareerStopDateInp')) {
+          $('inspCareerStopDateInp').focus();
+        }
+      });
+    }
+    if (stopCancelBtn && stopDrawer) {
+      stopCancelBtn.addEventListener('click', () => { stopDrawer.hidden = true; });
+    }
+
+    const salaryBtn = $('inspCareerSalaryBtn');
+    if (salaryBtn) {
+      salaryBtn.addEventListener('click', () => {
+        const lc = tl.summary.latestContract;
+        closeRecordInspector({ restoreFocus: false });
+        openEntryModal('employment', {
+          staff: staffName,
+          role: tl.summary.currentRole || (lc && lc.role) || '',
+          co: targetCo,
+          samePerson: true,
+          _careerSalaryChange: true,
+          prevContract: lc || null
+        });
+      });
+    }
+
+    const rehireBtn = $('inspCareerRehireBtn');
+    if (rehireBtn) {
+      rehireBtn.addEventListener('click', () => {
+        const lec = tl.summary.latestEndedContract || tl.summary.latestContract;
+        closeRecordInspector({ restoreFocus: false });
+        openEntryModal('employment', {
+          staff: staffName,
+          role: tl.summary.currentRole || (lec && lec.role) || '',
+          co: targetCo,
+          samePerson: true,
+          _careerRehire: true,
+          awaySinceDate: tl.summary.awaySinceDate || '',
+          awaySinceLabel: tl.summary.awaySinceLabel || '',
+          nextSpellNum: (tl.summary.spellsCount || 0) + 1,
+          prevContract: lec || null
+        });
+      });
+    }
+
+    if (roleSaveBtn && roleDrawer) {
+      let roleBusy = false;
+      roleSaveBtn.addEventListener('click', async () => {
+        if (roleBusy) return;
+        if (!(canModifyRecord() || canEnterForm('staffassignment')) || canModifyTextOnly()) return;
+        const nextRole = String(($('inspCareerRoleInp') && $('inspCareerRoleInp').value) || '').trim();
+        const nextEq = String(($('inspCareerEquipInp') && $('inspCareerEquipInp').value) || '').trim();
+        const effFrom = String(($('inspCareerRoleDateInp') && $('inspCareerRoleDateInp').value) || todayISO()).trim().slice(0, 10);
+        const note = String(($('inspCareerRoleNoteInp') && $('inspCareerRoleNoteInp').value) || '').trim();
+        if (!nextRole) {
+          toast('Role is required.', 'err');
+          return;
+        }
+        if (!isValidStrictIsoCalendarDate(effFrom)) {
+          toast('Role Effective From must be a valid calendar YYYY-MM-DD date.', 'err');
+          return;
+        }
+        const smOrigRef = tl.staffRecord || resolveStaffMember(staffName, targetCo);
+        if (!smOrigRef) {
+          toast('Staff profile not found for this record.', 'err');
+          return;
+        }
+        roleBusy = true;
+        roleSaveBtn.disabled = true;
+        const origSm = Object.assign({}, smOrigRef);
+        const smTarget = Object.assign({}, origSm);
+        const shouldPost = hasServerApi() && !isDemoScopeActive() && !window.__fastInspectorModifyTest;
+        const rbSnap = shouldPost ? _captureLedgerAndGeoRollbackSnap(['staff_members', 'staff_assignments', 'employments', 'staff_roles'], false) : null;
+        try {
+          const who = (activeUser() && activeUser().email) || '';
+          const modAt = nextMonotonicIsoForRecord(origSm, smTarget);
+          const nextCat = resolveRoleCategory(nextRole, smTarget.role_category || smTarget.worker_category || 'Site & Operations') || 'Site & Operations';
+          Object.assign(smTarget, {
+            role: nextRole,
+            role_category: nextCat,
+            worker_category: nextCat,
+            default_equipment: nextEq,
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: modAt
+          });
+          if (!Array.isArray(STATE.customRecords.staff_members)) STATE.customRecords.staff_members = [];
+          const ci = STATE.customRecords.staff_members.findIndex(x => x && String(x.id) === String(smTarget.id));
+          if (ci >= 0) Object.assign(STATE.customRecords.staff_members[ci], smTarget);
+          else STATE.customRecords.staff_members.unshift(Object.assign({}, smTarget));
+
+          const extraPosts = [];
+          const preCareerRoleRec = resolveStaffRole(nextRole);
+          const ensuredCareerRoleRec = ensureRoleInRegistry(nextRole, nextCat, nextEq);
+          if (!preCareerRoleRec && ensuredCareerRoleRec && ensuredCareerRoleRec.id) {
+            if (rbSnap && typeof rbSnap.dropOnRestore === 'function') rbSnap.dropOnRestore('staff_roles', ensuredCareerRoleRec.id);
+            extraPosts.push(['staff_roles', Object.assign({}, ensuredCareerRoleRec)]);
+          }
+          syncStaffRoleAndEquipmentOnSave({
+            crKey: 'staff_members',
+            record: smTarget,
+            origRow: origSm,
+            isNew: false,
+            effectiveFrom: effFrom,
+            note,
+            extraApiPosts: extraPosts,
+            rollbackSnap: rbSnap
+          });
+          applyCustomRecordsToSeed();
+          stampBatchModifiedAt(extraPosts, 'staff_members', smTarget);
+
+          if (shouldPost) {
+            const mainRes = await postRecordToLocalApi('staff_members', Object.assign({}, smTarget), { deferRender: true });
+            if (isServerRejectRes(mainRes)) {
+              const msg = await extractServerRejectMsg(mainRes, 'Could not update staff role.');
+              if (rbSnap) rbSnap.restore(msg);
+              showRecordInspector(key, row.id || row.name || staffName, {
+                fromCrumbIdx: STATE.inspectorHistory.length - 1,
+                tab: (opts && opts.activeTab) || 'general',
+                preserveScroll: true
+              });
+              return;
+            }
+            if (mainRes && mainRes.shellOutdated) {
+              enqueuePending426Pairs(extraPosts);
+              setPendingCloudPush(true);
+            } else if (extraPosts.length) {
+              const exRes = await postRecordPairsChunked(extraPosts, 8, { deferRender: true });
+              if (isServerRejectRes(exRes)) {
+                await rollbackRecordListOnServer(exRes && exRes.postedResults);
+                await rollbackRecordOnServer(mainRes);
+                const msg = await extractServerRejectMsg(exRes, 'Could not sync role history.');
+                if (rbSnap) rbSnap.restore(msg);
+                showRecordInspector(key, row.id || row.name || staffName, {
+                  fromCrumbIdx: STATE.inspectorHistory.length - 1,
+                  tab: (opts && opts.activeTab) || 'general',
+                  preserveScroll: true
+                });
+                return;
+              }
+            }
+          }
+          saveLocalAuthAndRecords();
+          renderApp();
+          if (shouldPost) syncWithCloud(true);
+          toast(`Role updated to ${nextRole} from ${fmtDateDMY(effFrom)}.`, 'ok');
+          showRecordInspector(key, row.id || row.name || staffName, {
+            fromCrumbIdx: STATE.inspectorHistory.length - 1,
+            tab: (opts && opts.activeTab) || 'general',
+            preserveScroll: true
+          });
+        } finally {
+          roleBusy = false;
+          if (roleSaveBtn && roleSaveBtn.isConnected) roleSaveBtn.disabled = false;
+        }
+      });
+    }
+
+    if (stopSaveBtn && stopDrawer) {
+      let stopBusy = false;
+      stopSaveBtn.addEventListener('click', async () => {
+        if (stopBusy) return;
+        if (!(canModifyRecord() || canEnterForm('employment')) || canModifyTextOnly()) return;
+        const stopDate = String(($('inspCareerStopDateInp') && $('inspCareerStopDateInp').value) || '').trim().slice(0, 10);
+        const stopReason = String(($('inspCareerStopNoteInp') && $('inspCareerStopNoteInp').value) || '').trim();
+        if (!isValidStrictIsoCalendarDate(stopDate)) {
+          toast('Last Working Day must be a valid calendar YYYY-MM-DD date.', 'err');
+          return;
+        }
+        const today = todayISO();
+        const openEmpContracts = tl.contracts
+          .filter(c => !c.ended && (!targetCo || !c.row.company || norm(canonCompany(c.row.company)) === norm(canonCompany(targetCo))))
+          .map(c => c.row);
+        if (!openEmpContracts.length) {
+          toast('No active employment contract to end.', 'err');
+          return;
+        }
+        const tooEarly = openEmpContracts.find(e => String(e.start_date || e.date || '').slice(0, 10) > stopDate);
+        if (tooEarly) {
+          toast(`Last Working Day cannot be before contract start date (${fmtDateDMY(tooEarly.start_date || tooEarly.date)}).`, 'err');
+          return;
+        }
+        stopBusy = true;
+        stopSaveBtn.disabled = true;
+        const shouldPost = hasServerApi() && !isDemoScopeActive() && !window.__fastInspectorModifyTest;
+        const rbSnap = shouldPost ? _captureLedgerAndGeoRollbackSnap(['employments', 'staff_assignments', 'staff_members'], false) : null;
+        try {
+          const who = (activeUser() && activeUser().email) || '';
+          const postPairs = [];
+          if (!Array.isArray(STATE.customRecords.employments)) STATE.customRecords.employments = [];
+          openEmpContracts.forEach(empOrig => {
+            const empRow = Object.assign({}, empOrig);
+            const nextNotes = stopReason
+              ? (empRow.notes ? `${String(empRow.notes).trim()} · Stopped work: ${stopReason}` : `Stopped work: ${stopReason}`)
+              : empRow.notes;
+            Object.assign(empRow, {
+              end_date: stopDate,
+              status: 'Ended',
+              _reopenedExplicitly: false,
+              notes: nextNotes || '',
+              same_person_confirmed: true,
+              modified_by: who,
+              modified_at: nextMonotonicIsoForRecord(empRow)
+            });
+            const ci = STATE.customRecords.employments.findIndex(x => x && String(x.id) === String(empRow.id));
+            if (ci >= 0) Object.assign(STATE.customRecords.employments[ci], empRow);
+            else STATE.customRecords.employments.unshift(Object.assign({}, empRow));
+            postPairs.push(['employments', Object.assign({}, empRow)]);
+          });
+
+          if (!Array.isArray(STATE.customRecords.staff_assignments)) STATE.customRecords.staff_assignments = [];
+          const openSas = (SEED.records.staff_assignments || []).concat(STATE.customRecords.staff_assignments || [])
+            .filter(sa => sa && !sa.voided && sa.source !== 'seed'
+              && norm(sa.staff) === norm(staffName)
+              && (!targetCo || !sa.company || norm(canonCompany(sa.company)) === norm(canonCompany(targetCo)))
+              && sa.status !== 'Ended'
+              && (!sa.end_date || String(sa.end_date).slice(0, 10) >= stopDate));
+          const seenSa = new Set();
+          openSas.forEach(saOrig => {
+            const sid = String(saOrig.id || '');
+            if (!sid || seenSa.has(sid)) return;
+            seenSa.add(sid);
+            const sa = Object.assign({}, saOrig);
+            const saStart = String(sa.start_date || sa.date || '').slice(0, 10);
+            if (saStart && saStart > stopDate) return;
+            Object.assign(sa, {
+              end_date: stopDate,
+              status: 'Ended',
+              same_person_confirmed: true,
+              modified_by: who,
+              modified_at: nextMonotonicIsoForRecord(sa)
+            });
+            const ci = STATE.customRecords.staff_assignments.findIndex(x => x && String(x.id) === sid);
+            if (ci >= 0) Object.assign(STATE.customRecords.staff_assignments[ci], sa);
+            else STATE.customRecords.staff_assignments.push(Object.assign({}, sa));
+            postPairs.push(['staff_assignments', Object.assign({}, sa)]);
+          });
+
+          applyCustomRecordsToSeed();
+          if (shouldPost && postPairs.length) {
+            const [firstPair, ...restPairs] = postPairs;
+            const res1 = await postRecordToLocalApi(firstPair[0], firstPair[1], { deferRender: true });
+            if (isServerRejectRes(res1)) {
+              const msg = await extractServerRejectMsg(res1, 'Could not record work stoppage.');
+              if (rbSnap) rbSnap.restore(msg);
+              showRecordInspector(key, row.id || row.name || staffName, {
+                fromCrumbIdx: STATE.inspectorHistory.length - 1,
+                tab: (opts && opts.activeTab) || 'general',
+                preserveScroll: true
+              });
+              return;
+            }
+            if (res1 && res1.shellOutdated) {
+              enqueuePending426Pairs(restPairs);
+              setPendingCloudPush(true);
+            } else if (restPairs.length) {
+              const res2 = await postRecordPairsChunked(restPairs, 8, { deferRender: true });
+              if (isServerRejectRes(res2)) {
+                await rollbackRecordListOnServer(res2 && res2.postedResults);
+                await rollbackRecordOnServer(res1);
+                const msg = await extractServerRejectMsg(res2, 'Could not sync stopped-work records.');
+                if (rbSnap) rbSnap.restore(msg);
+                showRecordInspector(key, row.id || row.name || staffName, {
+                  fromCrumbIdx: STATE.inspectorHistory.length - 1,
+                  tab: (opts && opts.activeTab) || 'general',
+                  preserveScroll: true
+                });
+                return;
+              }
+            }
+          }
+          saveLocalAuthAndRecords();
+          renderApp();
+          if (shouldPost) syncWithCloud(true);
+          toast(`Recorded work stoppage on ${fmtDateDMY(stopDate)}.`, 'ok');
+          showRecordInspector(key, row.id || row.name || staffName, {
+            fromCrumbIdx: STATE.inspectorHistory.length - 1,
+            tab: (opts && opts.activeTab) || 'general',
+            preserveScroll: true
+          });
+        } finally {
+          stopBusy = false;
+          if (stopSaveBtn && stopSaveBtn.isConnected) stopSaveBtn.disabled = false;
+        }
+      });
+    }
   }
 
   const SHIFT_DAY_SHORT_NAMES = { '0': 'Sun', '1': 'Mon', '2': 'Tue', '3': 'Wed', '4': 'Thu', '5': 'Fri', '6': 'Sat' };
@@ -44824,15 +46656,20 @@
     const list = (SEED.records && SEED.records.work_shifts) || [];
     const targetEffCoNorm = coNorm || norm(defaultEntryCompany() || 'WTC');
     const voidedShiftCodes = _getCompanyVoidedShiftMap(targetEffCoNorm);
+    const isVoidedOnDate = (codeKey, rowTs = '') => {
+      if (!codeKey || !voidedShiftCodes.has(codeKey)) return false;
+      const vTs = voidedShiftCodes.get(codeKey) || '';
+      if (rowTs && vTs && rowTs > vTs) return false;
+      const info = voidedShiftCodes.info && voidedShiftCodes.info.get(codeKey);
+      const effD = info && info.effectiveDate ? String(info.effectiveDate).slice(0, 10) : '';
+      if (effD && d < effD) return false;
+      return true;
+    };
     const matching = list.filter(r => {
       if (!r || r.voided) return false;
       if (coNorm && r.company && norm(r.company) !== norm('All BUs') && norm(r.company) !== norm('All Companies') && norm(r.company) !== coNorm) return false;
       const codeN = normalizeShiftCodeAlias(r.shift_code || r.shift_id || r.id || '');
-      if (codeN && voidedShiftCodes.has(codeN)) {
-        const rTs = String(r.modified_at || r.updated_at || '');
-        const vTs = voidedShiftCodes.get(codeN) || '';
-        if (!rTs || !vTs || rTs <= vTs) return false;
-      }
+      if (isVoidedOnDate(codeN, String(r.modified_at || r.updated_at || ''))) return false;
       return norm(r.shift_code || '') === qNorm || norm(r.shift_id || '') === qNorm || norm(r.name || '') === qNorm || norm(r.id || '') === qNorm;
     });
     const inWindow = matching.filter(r => {
@@ -44851,15 +46688,25 @@
       s && !s.voided
       && (!coNorm || !s.company || norm(s.company) === norm('All BUs') || norm(s.company) === norm('All Companies') || norm(s.company) === coNorm)
       && (norm(normalizeShiftCodeAlias(s.id || '')) === qNorm || norm(s.name || '') === qNorm)
-      && !voidedShiftCodes.has(normalizeShiftCodeAlias(s.id || ''))
+      && !isVoidedOnDate(normalizeShiftCodeAlias(s.id || ''), String(s.updated_at || ''))
     );
     const rawBuiltin = DEFAULT_SHIFT_TYPES.find(def => norm(def.id) === qNorm || norm(def.name) === qNorm);
-    const builtinMatch = (rawBuiltin && !voidedShiftCodes.has(rawBuiltin.id)) ? rawBuiltin : null;
-    if (customMatch || builtinMatch) {
-      return hydrateWorkShiftRowComputed(Object.assign({}, builtinMatch || {}, customMatch || {}, {
+    const builtinMatch = (rawBuiltin && !isVoidedOnDate(rawBuiltin.id)) ? rawBuiltin : null;
+    let tombSnap = null;
+    if (!customMatch && voidedShiftCodes.info) {
+      voidedShiftCodes.info.forEach((info, tCode) => {
+        if (tombSnap || !info || !info.rec || isVoidedOnDate(tCode)) return;
+        const rec = info.rec;
+        if (norm(normalizeShiftCodeAlias(rec.id || rec.shift_code || '')) !== qNorm && norm(rec.name || '') !== qNorm) return;
+        if (!rawBuiltin && rec.start_date && String(rec.start_date).slice(0, 10) > d) return;
+        tombSnap = rec;
+      });
+    }
+    if (customMatch || tombSnap || builtinMatch) {
+      return hydrateWorkShiftRowComputed(Object.assign({}, builtinMatch || {}, customMatch || tombSnap || {}, {
         company: companyRaw || defaultEntryCompany() || 'WTC',
-        shift_code: (customMatch && customMatch.id) || (builtinMatch && builtinMatch.id) || aliasedInput,
-        shift_id: (customMatch && customMatch.id) || (builtinMatch && builtinMatch.id) || aliasedInput
+        shift_code: (customMatch && customMatch.id) || (tombSnap && (tombSnap.shift_code || tombSnap.id)) || (builtinMatch && builtinMatch.id) || aliasedInput,
+        shift_id: (customMatch && customMatch.id) || (tombSnap && (tombSnap.shift_code || tombSnap.id)) || (builtinMatch && builtinMatch.id) || aliasedInput
       }));
     }
     return getBuDefaultShift(companyRaw, d);
@@ -49853,10 +51700,15 @@
     const bundledRuleCount = base.filter(isBundledRawPriceRule).length;
     const activeCount = base.filter(isActive).length;
     const indiffCount = base.filter(r => ruleAnyIndiffPrice(r) != null).length;
+    // A seat that may not see rates gets no Site Pays Us count or filter (it would tell which rates are below zero).
+    const sitePaysChipOff = !seatLens().expenses;
+    const sitePaysRuleCount = sitePaysChipOff ? 0 : base.filter(isSitePaysRule).length;
+    if (sitePaysChipOff && STATE.chipFilter === 'site_pays') STATE.chipFilter = 'all';
 
     const rules = sortRows(base.filter(r => {
       if (STATE.chipFilter === 'active') return isActive(r);
       if (STATE.chipFilter === 'lapsed') return !isActive(r);
+      if (STATE.chipFilter === 'site_pays') return isSitePaysRule(r);
       if (STATE.chipFilter === 'bundled') return isBundledRawPriceRule(r);
       if (STATE.chipFilter === 'indiff') return ruleAnyIndiffPrice(r) != null;
       if (STATE.chipFilter === 'unit_rate') return ruleAnyIndiffPrice(r) == null;
@@ -49868,11 +51720,12 @@
     const shown = rules.slice(0, shownCount('raw_pricing'));
     const chip = (key, label) => `<button type="button" class="filter-chip ${STATE.chipFilter === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
 
-    const matUnitRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && !isMatIndiffRule(r) && !isOutlier(r) && Math.abs(Number(r.unit_price ?? r.price ?? 0)) > 1e-6);
-    const matFlatRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && ruleAnyIndiffPrice(r) != null);
+    // Average material rates are averages of what we pay: an agreement where the site pays us stays out of them.
+    const matUnitRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && !isMatIndiffRule(r) && !isOutlier(r) && !isSitePaysRule(r) && Math.abs(Number(r.unit_price ?? r.price ?? 0)) > 1e-6);
+    const matFlatRules = rules.filter(r => r.rule_type === 'Purchase Price (Site)' && !isSitePaysRule(r) && ruleAnyIndiffPrice(r) != null);
     const haulUnitRules = rules.filter(r => (r.rule_type === 'Transport Price (Site)' || r.rule_type === 'Haulage (Customer Site)') && !isTransIndiffRule(r) && ruleAnyIndiffPrice(r) == null && Math.abs(Number(r.trans_unit_price || r.unit_price || 0)) > 1e-6 && Math.abs(Number(r.trans_unit_price || r.unit_price || 0)) <= 100);
     const haulFlatRules = rules.filter(r => (r.rule_type === 'Transport Price (Site)' || r.rule_type === 'Haulage (Customer Site)') && ruleAnyIndiffPrice(r) != null);
-    const allIndRules = rules.filter(r => ruleAnyIndiffPrice(r) != null);
+    const allIndRules = rules.filter(r => ruleAnyIndiffPrice(r) != null && !isSitePaysRule(r));
 
     const avgMatUnit = matUnitRules.length ? matUnitRules.reduce((a, r) => a + Number(r.unit_price ?? r.price ?? 0), 0) / matUnitRules.length : 0;
     const avgMatFlat = matFlatRules.length ? matFlatRules.reduce((a, r) => a + Number(ruleAnyIndiffPrice(r) || 0), 0) / matFlatRules.length : 0;
@@ -50087,7 +51940,7 @@
         <div class="table-toolbar">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             ${searchBox('Search site owner, hauler, source site, material...')}
-            <div class="chip-bar">${chip('all', `All Material (${base.length})`)}${chip('active', `Active (${activeCount})`)}${chip('lapsed', 'Lapsed')}${chip('Purchase Price (Site)', `Purchase (${purchCount})`)}${chip('bundled', `Delivery Included (${bundledRuleCount})`)}${chip('Transport Price (Site)', `Transport (${transCount})`)}${chip('indiff', `Per Truck Load (${indiffCount})`)}${chip('unit_rate', 'Per m³ / Ton')}${chip('app', 'App-entered')}</div>
+            <div class="chip-bar">${chip('all', `All Material (${base.length})`)}${chip('active', `Active (${activeCount})`)}${chip('lapsed', 'Lapsed')}${chip('Purchase Price (Site)', `Purchase (${purchCount})`)}${!sitePaysChipOff && (sitePaysRuleCount > 0 || STATE.chipFilter === 'site_pays') ? chip('site_pays', `Site Pays Us (${sitePaysRuleCount})`) : ''}${chip('bundled', `Delivery Included (${bundledRuleCount})`)}${chip('Transport Price (Site)', `Transport (${transCount})`)}${chip('indiff', `Per Truck Load (${indiffCount})`)}${chip('unit_rate', 'Per m³ / Ton')}${chip('app', 'App-entered')}</div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn ${STATE.rawPricingCompareByGrade ? 'btn-primary' : 'btn-ghost-bar'}" id="rawPricingCompareGradeBtn" data-raw-compare-grade="1" aria-pressed="${STATE.rawPricingCompareByGrade ? 'true' : 'false'}">${ic('layers')} Compare by Grade</button>
@@ -50140,7 +51993,7 @@
                   <td>${pr.site ? relLink('sites', pr.site) : (isBundledRule ? '' : '<span class="mu">—</span>')}${isBundledRule ? `${pr.site ? ' ' : ''}<span class="quarry-landed-pill is-bundled" data-ui-tip="Supplier's price includes delivery; no separate transport charge">Delivered</span>` : ''}</td>
                   <td>${pr.product ? relLink('products', pr.product) : '(All Grades)'}</td>
                   <td class="mono">${esc(unitTxt)}${pr.truck_size ? ` <span class="badge badge-brass" title="Site Truck Size Override (${pr.truck || 'All trucks'})">${fmtNum(pr.truck_size, 1)} m³</span>` : ''}</td>
-                  <td class="r">${restrictRawCost ? '<span class="muted">Restricted</span>' : (upVal != null ? `<strong>${fmtUSD(upVal, 2)}</strong>` : '—')}</td>
+                  <td class="r">${restrictRawCost ? '<span class="muted">Restricted</span>' : (upVal != null ? (isSitePaysAmount(upVal) ? sitePaysMoneyHtml(upVal, 'rate') : `<strong>${fmtUSD(upVal, 2)}</strong>`) : '—')}</td>
                   <td class="r">${restrictRawCost ? '<span class="muted">Restricted</span>' : (tpVal != null ? `<strong>${fmtUSD(tpVal, 2)}</strong>` : (isBundledRule ? '<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Price ($0.00 separate transport charge)">Included</span>' : '—'))}</td>
                   <td class="r">${impCellHtml}</td>
                   <td class="mono">${esc(fmtDateDMY(pr.start_date))}</td>
@@ -50476,7 +52329,7 @@
     const canArBooks = Boolean(seatLens().books);
     const canTax = canSeeTaxBreakdown();
     const showTaxCols = canTax && Boolean(STATE.showSalesTaxBreakdown);
-    if (!canArBooks && (STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'no_whatsapp')) {
+    if (!canArBooks && (STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'cust_advances' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'no_whatsapp')) {
       STATE.chipFilter = 'all';
     }
     if (!canTax && (STATE.chipFilter === 'vat_rec' || STATE.chipFilter === 'vat_reg' || /^vat/i.test(String(STATE.chipFilter || '')))) {
@@ -50545,10 +52398,13 @@
     const custOverdueAmt = c => c.ar_overdue != null ? Number(c.ar_overdue || 0) : ((c.ar_31_60 != null || c.ar_60_plus != null) ? (Number(c.ar_31_60 || 0) + Number(c.ar_60_plus || 0)) : Math.max(0, Number(c.ar_balance || 0) - Number(c.ar_current || 0)));
     const isOverdueArCust = c => Number(c.ar_balance || 0) > 0 && custOverdueAmt(c) > 0.005;
     const isCurrentArCust = c => Number(c.ar_balance || 0) > 0 && custOverdueAmt(c) <= 0.005;
+    const isAdvCust = c => Number(c.ar_balance || 0) < -0.005;
+    const advCustCount = canArBooks ? custAll.filter(isAdvCust).length : 0;
     const custFiltered = custAll.filter(c => {
       if (q && !String(c.Customer || '').toLowerCase().includes(q)) return false;
       if (STATE.chipFilter === 'open_ar') return Number(c.ar_balance || 0) > 0;
       if (STATE.chipFilter === 'unconfirmed_ar') return isUnconfirmedArCust(c);
+      if (STATE.chipFilter === 'cust_advances') return canArBooks && isAdvCust(c);
       if (STATE.chipFilter === 'no_whatsapp') return isNoWaCust(c);
       if (STATE.chipFilter === 'current_ar') return isCurrentArCust(c);
       if (STATE.chipFilter === 'overdue_ar') return isOverdueArCust(c);
@@ -50559,6 +52415,7 @@
     const custs = sortRows(custFiltered, 'custs', STATE.chipFilter === 'unconfirmed_ar' ? 'unconfirmed_ar_usd' : 'ar_balance', 'desc');
     const shownCusts = custs.slice(0, shownCount('custs'));
     const openArCustSet = new Set(custAll.filter(c => Number(c.ar_balance || 0) > 0).map(c => norm(c.Customer)));
+    const advCustSet = new Set(custAll.filter(isAdvCust).map(c => norm(c.Customer)));
     const currentArCustSet = new Set(custAll.filter(isCurrentArCust).map(c => norm(c.Customer)));
     const overdueArCustSet = new Set(custAll.filter(isOverdueArCust).map(c => norm(c.Customer)));
     const over60CustSet = new Set(custAll.filter(c => Number(c.ar_60_plus || 0) > 0).map(c => norm(c.Customer)));
@@ -50574,6 +52431,7 @@
       if (STATE.chipFilter === 'vat_rec') return receiptKind(r) === 'VAT received';
       if (STATE.chipFilter === 'open_ar') return openArCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'unconfirmed_ar') return unconfirmedArCustSet.has(rcptCustNorm(r));
+      if (STATE.chipFilter === 'cust_advances') return canArBooks && advCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'no_whatsapp') return noWaCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'current_ar') return currentArCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'overdue_ar') return overdueArCustSet.has(rcptCustNorm(r));
@@ -50651,7 +52509,7 @@
     const over60Pct = Math.max(0, Math.min(100, (ar60 / arBucketTot) * 100));
     const openCustCount = custAll.filter(c => Number(c.ar_balance || 0) > 0).length;
     const over60CustCount = custAll.filter(c => Number(c.ar_60_plus || 0) > 0).length;
-    const isCustFiltered = Boolean(q || STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'no_whatsapp' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'vat_reg');
+    const isCustFiltered = Boolean(q || STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'cust_advances' || STATE.chipFilter === 'no_whatsapp' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'vat_reg');
     const bucketSrc = isCustFiltered ? custs : custAll;
     const sumCustField = fld => round2(bucketSrc.reduce((s, r) => s + Number(r[fld] || 0), 0));
     const useCustSums = isCustFiltered || (k.ar_current == null && k.ar_balance == null);
@@ -50904,7 +52762,7 @@
         </div>
         ${canArBooks ? `
         <div class="table-toolbar" style="padding-top:6px;padding-bottom:6px">
-          <div class="chip-bar">${chip('all', 'All')}${chip('open_ar', 'Open AR')}${chip('unconfirmed_ar', `Unconfirmed AR (${fmtNum(unconfirmedCustCount)})`)}${chip('no_whatsapp', `No WhatsApp # (${noWaCustCount})`)}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}</div>
+          <div class="chip-bar">${chip('all', 'All')}${chip('open_ar', 'Open AR')}${chip('unconfirmed_ar', `Unconfirmed AR (${fmtNum(unconfirmedCustCount)})`)}${chip('cust_advances', advCustCount > 0 ? `Customer Advances (${advCustCount})` : 'Customer Advances')}${chip('no_whatsapp', `No WhatsApp # (${noWaCustCount})`)}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}</div>
         </div>` : ''}
         ${renderColFilterBar('custs')}
         <div class="table-wrap">
@@ -50916,9 +52774,30 @@
               </tr>
             </thead>
             <tbody>
-              ${shownCusts.map(c => `
+              ${(() => {
+                const canSettleMfgCust = Boolean(!STATE.kioskLocked && canArBooks && canEnterAny() && canEnterForm('receipt') && !canModifyTextOnly());
+                const selMfgBu = COMPANY_BU_MATCH[STATE.company] || '';
+                const mfgCoForProf = ['WTC', 'BBConstruction', 'Lions Transport'].includes(selMfgBu) ? selMfgBu : '';
+                return shownCusts.map(c => {
+                  const balVal = Number(c.ar_balance || 0);
+                  const liveProf = canArBooks ? getLiveCustomerArAndAdvanceProfile(c.Customer, mfgCoForProf) : null;
+                  const settleCo = mfgCoForProf || (liveProf && liveProf.bestArCompany) || '';
+                  const settleOpenUsd = !mfgCoForProf
+                    ? ((liveProf && liveProf.openArUsd > 0.005) ? liveProf.openArUsd : (balVal > 0.005 ? balVal : 0))
+                    : (balVal > 0.005 ? balVal : 0);
+                  const settleSpec = (canSettleMfgCust && settleOpenUsd > 0.005)
+                    ? { kind: 'mfg_receipt', co: settleCo, openUsd: settleOpenUsd, canSettle: true }
+                    : null;
+                  const advSubHtml = canArBooks
+                    ? (liveProf && liveProf.sisterAdvanceUsd > 0.005 && (settleOpenUsd > 0.005 || balVal > 0.005)
+                        ? `<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Sister BU Adv</span><span data-no-i18n="1">: ${fmtUSD(liveProf.sisterAdvanceUsd, 2)}</span></div>`
+                        : (balVal < -0.005
+                            ? '<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Advance Credit</span></div>'
+                            : ''))
+                    : '';
+                  return `
                 <tr class="rrow" data-rkey="customers" data-rid="${esc((customerInfo(c.Customer) || {}).id || c.Customer)}">
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('customers', c.Customer, c.Customer, true), c.Customer)}${appCell(customerInfo(c.Customer) || { id: c.Customer, name: c.Customer }, 'customers')}${renderCustStmtActionsHtml(c.Customer, 'custPanel', canArBooks)}${STATE.chipFilter === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: c.Customer, ind: 'Manufacturing', panelId: 'custPanel', landlineRaw: custWaDir ? custWaDir.landline(c.Customer) : '' }) : ''}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(relLink('customers', c.Customer, c.Customer, true), c.Customer)}${appCell(customerInfo(c.Customer) || { id: c.Customer, name: c.Customer }, 'customers')}${renderCustStmtActionsHtml(c.Customer, 'custPanel', canArBooks, settleSpec)}${STATE.chipFilter === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: c.Customer, ind: 'Manufacturing', panelId: 'custPanel', landlineRaw: custWaDir ? custWaDir.landline(c.Customer) : '' }) : ''}</td>
                   ${showTaxCols
                     ? `<td>${c['VAT Registered'] === 'Yes' ? '<span class="badge badge-info">11% VAT</span>' : '<span class="mu">No</span>'} <span class="mono mu" style="font-size:10px">· ${fmtNum(c.credit_days || 30)}d${canArBooks && c.credit_limit > 0 ? ' / ' + fmtUSDk(c.credit_limit) : ''}</span></td>`
                     : `<td><span class="mono">${fmtNum(c.credit_days || 30)}d${canArBooks && c.credit_limit > 0 ? ' · ' + fmtUSDk(c.credit_limit) : ''}</span></td>`}
@@ -50930,10 +52809,12 @@
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? fmtUSD(c.ar_current, 0) : '<span class="muted">Restricted</span>'}</td>
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? (Number(c.ar_1_60 || 0) > 0 ? `<span style="color:var(--warn)">${fmtUSD(c.ar_1_60, 0)}</span>` : '—') : '<span class="muted">Restricted</span>'}</td>
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? (Number(c.ar_60_plus || 0) > 0 ? `<span style="color:var(--crit)">${fmtUSD(c.ar_60_plus, 0)}</span>` : '—') : '<span class="muted">Restricted</span>'}</td>
-                  <td class="${canArBooks ? 'r' : ''}"${(canTax && canArBooks) ? ` data-ui-tip="${esc(`Ex-VAT Rem: ${fmtUSD(c.ar_rem_ex_vat != null ? c.ar_rem_ex_vat : (Number(c.ar_balance || 0) - Number(c.vat_receivable || 0)), 2)} · VAT Due: ${fmtUSD(c.vat_receivable || 0, 2)}`)}"` : ''}>${canArBooks ? `<strong>${fmtUSD(c.ar_balance, 2)}</strong>${renderArSentSubLabelHtml({ canBooks: canArBooks, openArUsd: c.ar_balance, hasSentMark: c.has_sent_mark, sentThrough: c.sent_through, unconfirmedArUsd: c.unconfirmed_ar_usd, isChipActive: STATE.chipFilter === 'unconfirmed_ar', isInternal: custIsInternal(c.Customer, c) })}` : '<span class="muted">Restricted</span>'}</td>
+                  <td class="${canArBooks ? 'r' : ''}"${(canTax && canArBooks) ? ` data-ui-tip="${esc(`Ex-VAT Rem: ${fmtUSD(c.ar_rem_ex_vat != null ? c.ar_rem_ex_vat : (Number(c.ar_balance || 0) - Number(c.vat_receivable || 0)), 2)} · VAT Due: ${fmtUSD(c.vat_receivable || 0, 2)}`)}"` : ''}>${canArBooks ? `<strong>${fmtUSD(c.ar_balance, 2)}</strong>${renderArSentSubLabelHtml({ canBooks: canArBooks, openArUsd: c.ar_balance, hasSentMark: c.has_sent_mark, sentThrough: c.sent_through, unconfirmedArUsd: c.unconfirmed_ar_usd, isChipActive: STATE.chipFilter === 'unconfirmed_ar', isInternal: custIsInternal(c.Customer, c) })}${advSubHtml}` : '<span class="muted">Restricted</span>'}</td>
                   <td class="mono">${esc(fmtDateDMY(c.last_sale))}</td>
                 </tr>
-              `).join('') || emptyRow(custCols, q ? `No customers match "${STATE.search}".` : 'No customer balances for this entity')}
+              `;
+                }).join('');
+              })() || emptyRow(custCols, q ? `No customers match "${STATE.search}".` : 'No customer balances for this entity')}
               ${showMoreRow('custs', custs.length, custCols)}
             </tbody>
             <tfoot>
@@ -51066,6 +52947,13 @@
 
     const seenSupSet = new Set();
     const legApBrk = computeThreeLegPayablesBreakdown();
+    // ap_balance below is the closing balance at the period's end, so what a party owes us (Site Pays Us) and any
+    // leg paid above its credit are read through that same end date, not for the period alone.
+    const supOwesRng = periodRange(STATE.period);
+    const legOwesBrk = getActiveIndustry() === 'Manufacturing'
+      ? computeThreeLegPayablesBreakdown((supOwesRng && supOwesRng.to) ? { range: { from: '', to: supOwesRng.to } } : { ignorePeriod: true })
+      : legApBrk;
+    const supOwesRowOf = name => (legOwesBrk && legOwesBrk.byNorm ? legOwesBrk.byNorm.get(normSupPayable(name)) : null) || null;
     const opApData = (isAlertRuleEnabled('S20') && seatLens().expenses && typeof getOverpaidPayablesSentinelData === 'function')
       ? getOverpaidPayablesSentinelData()
       : null;
@@ -51084,7 +52972,9 @@
         trans_rem: legRow ? legRow.trans_rem : 0,
         exp_rem_usd: legRow ? legRow.exp_rem_usd : 0,
         exp_rem_lbp: legRow ? legRow.exp_rem_lbp : 0,
-        exp_rem_ttc: legRow ? legRow.exp_rem_ttc : 0
+        exp_rem_ttc: legRow ? legRow.exp_rem_ttc : 0,
+        owes_us: (o => (o ? round2(Number(o.quarry_owes_us || 0) + Number(o.trans_owes_us || 0)) : 0))(supOwesRowOf(s.Supplier)),
+        legs_over: payableLegsOverpaidPart(supOwesRowOf(s.Supplier))
       }));
     });
     cashExpBySup.forEach((rawCashAmt, sk) => {
@@ -51114,13 +53004,19 @@
         trans_rem: legRow ? legRow.trans_rem : 0,
         exp_rem_usd: legRow ? legRow.exp_rem_usd : 0,
         exp_rem_lbp: legRow ? legRow.exp_rem_lbp : 0,
-        exp_rem_ttc: legRow ? legRow.exp_rem_ttc : 0
+        exp_rem_ttc: legRow ? legRow.exp_rem_ttc : 0,
+        owes_us: (o => (o ? round2(Number(o.quarry_owes_us || 0) + Number(o.trans_owes_us || 0)) : 0))(supOwesRowOf((supObj && supObj.name) || dispName)),
+        legs_over: payableLegsOverpaidPart(supOwesRowOf((supObj && supObj.name) || dispName))
       });
     });
 
+    // A net balance in our favour that the party owes us for loads we took (Site Pays Us) is not an overpayment.
+    const supOverPart = s => Math.max(0, round2(-Number(s.ap_balance || 0) - Number(s.owes_us || 0)));
+    const supInOpAlert = s => Boolean(opApData && opApData.bySupNorm && opApData.bySupNorm.has(normSupPayable(s.Supplier)));
+    const isSupOwesUsOnly = s => Number(s.ap_balance || 0) < -0.005 && Number(s.owes_us || 0) > 0.005 && supOverPart(s) <= 0.005 && Number(s.legs_over || 0) <= 0.005 && !supInOpAlert(s);
     const overpaidSupSet = new Set(supAll.filter(s => {
-      if (Number(s.ap_balance || 0) < -0.005) return true;
-      return Boolean(opApData && opApData.bySupNorm && opApData.bySupNorm.has(normSupPayable(s.Supplier)));
+      if (Number(s.ap_balance || 0) < -0.005 && (supOverPart(s) > 0.005 || Number(s.legs_over || 0) > 0.005)) return true;
+      return supInOpAlert(s);
     }).map(s => normSupPayable(s.Supplier)).filter(Boolean));
     const overpaidSupCnt = overpaidSupSet.size;
     const isNoWaSup = s => Boolean(canSupApWa && s && Number(s.ap_balance || 0) > 0.005 && !supIsInternal(s.Supplier, s) && !supWaDir.hasMobile(s.Supplier));
@@ -51440,7 +53336,7 @@
                     <td class="r">${s.cash_expense ? fmtUSD(s.cash_expense, 0) : '—'}</td>
                     <td class="r"><strong>${fmtUSD(s.ap_on_credit, 0)}</strong></td>
                     <td class="r">${fmtUSD(s.ap_settled != null ? s.ap_settled : s.settlements_paid, 0)}</td>
-                    <td class="r" data-ui-tip="${esc(`Material Rem: ${fmtUSD(s.quarry_rem || 0, 2)} · Transport Rem: ${fmtUSD(s.trans_rem || 0, 2)} · Expense Ex-VAT: ${fmtUSD(s.exp_rem_usd || 0, 2)} · IVA LBP: ${fmtNum(s.exp_rem_lbp || 0, 0)} LL · Expense Incl. VAT: ${fmtUSD(s.exp_rem_ttc || 0, 2)}`)}">${(Number(s.ap_balance || 0) < -0.005 || (opApData && opApData.bySupNorm && opApData.bySupNorm.has(normSupPayable(s.Supplier)))) ? `<strong style="color:${Number(s.ap_balance || 0) < -0.005 ? 'var(--crit)' : 'var(--warn)'}">${fmtUSD(s.ap_balance, 2)}</strong> <span class="badge badge-warn">Overpaid</span>` : `<strong>${fmtUSD(s.ap_balance, 2)}</strong>`}</td>
+                    <td class="r" data-ui-tip="${esc(`Material Rem: ${fmtUSD(s.quarry_rem || 0, 2)} · Transport Rem: ${fmtUSD(s.trans_rem || 0, 2)} · Expense Ex-VAT: ${fmtUSD(s.exp_rem_usd || 0, 2)} · IVA LBP: ${fmtNum(s.exp_rem_lbp || 0, 0)} LL · Expense Incl. VAT: ${fmtUSD(s.exp_rem_ttc || 0, 2)}`)}">${isSupOwesUsOnly(s) ? sitePaysMoneyHtml(s.ap_balance, 'balance') : ((Number(s.ap_balance || 0) < -0.005 || supInOpAlert(s)) ? `<strong style="color:${Number(s.ap_balance || 0) < -0.005 ? 'var(--crit)' : 'var(--warn)'}">${fmtUSD(s.ap_balance, 2)}</strong> <span class="badge badge-warn">Overpaid</span>` : `<strong>${fmtUSD(s.ap_balance, 2)}</strong>`)}</td>
                   </tr>`;
                 }).join('');
                 })() || emptyRow(supColCount, q ? `No counterparties match "${STATE.search}".` : 'No supplier or vendor balances for this entity')}
@@ -52801,15 +54697,16 @@
 
   const _docBlobEdgePending = new Set();
 
-  function putDocBlob(blobId, dataUrl, companyHint) {
-    if (!blobId || !dataUrl || typeof dataUrl !== 'string') return;
+  function putDocBlob(blobId, dataUrl, companyHint, docScope) {
+    if (!blobId || !dataUrl || typeof dataUrl !== 'string') return Promise.resolve(null);
     const bid = String(blobId);
+    const scopeNorm = String(docScope || '').trim().toLowerCase() === 'hr_id' ? 'hr_id' : '';
     _docBlobMem.set(bid, dataUrl);
     openDocBlobIdb().then(db => {
       if (!db) return;
       try {
         const tx = db.transaction('blobs', 'readwrite');
-        tx.objectStore('blobs').put({ id: bid, data_url: dataUrl, updated_at: Date.now() });
+        tx.objectStore('blobs').put({ id: bid, data_url: dataUrl, doc_scope: scopeNorm, updated_at: Date.now() });
       } catch (_) {}
     });
     if (hasServerApi() && !isDemoScopeActive() && dataUrl.includes(';base64,') && !/^data:image\/svg\+xml/i.test(dataUrl) && !/^(mi-doc-|dom-doc-)/.test(bid)) {
@@ -52827,17 +54724,31 @@
           if (Array.isArray(allowed) && allowed.length) co = String(allowed[0] || '').trim();
         } catch (_) {}
       }
-      edgeApiFetch('./api/blobs', {
+      return edgeApiFetch('./api/blobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: bid, dataUrl, company: co })
-      }).catch(() => {});
+        body: JSON.stringify({ id: bid, dataUrl, company: co, docScope: scopeNorm })
+      }).catch(() => null);
     }
+    return Promise.resolve(null);
+  }
+  if (typeof window !== 'undefined') {
+    window.__mfgPersistHrIdBlob = (blobId, dataUrl, companyHint) => putDocBlob(blobId, dataUrl, companyHint, 'hr_id');
+    window.__mfgDeleteHrIdBlob = blobId => deleteDocBlob(blobId);
+    window.__mfgTrackUnsavedHrBlob = blobId => {
+      if (blobId && STAFF_ID_SCAN_MODAL_STATE && STAFF_ID_SCAN_MODAL_STATE.open && STAFF_ID_SCAN_MODAL_STATE.uploadedBlobIds) {
+        STAFF_ID_SCAN_MODAL_STATE.uploadedBlobIds.add(String(blobId));
+      }
+    };
+    window.__mfgEvictDocBlobMemForTest = blobId => {
+      _docBlobMem.delete(String(blobId));
+      _docBlobEdgePending.delete(String(blobId));
+    };
   }
 
   function deleteDocBlob(blobId) {
     const bid = String(blobId || '').trim();
-    if (!bid) return;
+    if (!bid) return Promise.resolve(null);
     _docBlobMem.delete(bid);
     _docBlobEdgePending.delete(bid);
     openDocBlobIdb().then(db => {
@@ -52848,8 +54759,9 @@
       } catch (_) {}
     });
     if (hasServerApi() && !isDemoScopeActive()) {
-      edgeApiFetch(`./api/blobs?id=${encodeURIComponent(bid)}`, { method: 'DELETE' }).catch(() => {});
+      return edgeApiFetch(`./api/blobs?id=${encodeURIComponent(bid)}`, { method: 'DELETE' }).catch(() => null);
     }
+    return Promise.resolve(null);
   }
 
   function resolveDocDataUrl(item) {
@@ -52875,7 +54787,20 @@
               } catch (_) {}
             });
             _attCacheRev++;
-            if (typeof STATE !== 'undefined' && STATE && STATE.view === 'documents') safeRender();
+            if (typeof STATE !== 'undefined' && STATE && (STATE.view === 'documents' || STATE.view === 'reg_staff_ids')) {
+              safeRender();
+            }
+            const inspEl = $('recordInspector');
+            const topHist = (typeof STATE !== 'undefined' && STATE && Array.isArray(STATE.inspectorHistory) && STATE.inspectorHistory.length)
+              ? STATE.inspectorHistory[STATE.inspectorHistory.length - 1]
+              : null;
+            if (inspEl && !inspEl.hidden && topHist && (topHist.key === 'staff_members' || topHist.key === 'employments' || $('inspHrIdsBox'))) {
+              showRecordInspector(topHist.key, topHist.id, { fromCrumbIdx: STATE.inspectorHistory.length - 1, preserveScroll: true });
+            }
+            const prevModalEl = $('docPreviewModal');
+            if (prevModalEl && !prevModalEl.hidden && _activeDocPrevContext && _activeDocPrevContext.matchKeys && _activeDocPrevContext.matchKeys.includes(primaryKey)) {
+              openDocumentPreviewModal(_activeDocPrevContext.docOrAtt, _activeDocPrevContext.contextMeta);
+            }
           } else {
             _docBlobEdgePending.delete(primaryKey);
           }
@@ -52959,9 +54884,11 @@
     return 'application/octet-stream';
   }
 
-  function readAndCompressAttachmentFile(file, captureMethod = 'File Upload') {
+  function readAndCompressAttachmentFile(file, captureMethod = 'File Upload', opts = {}) {
     return new Promise((resolve, reject) => {
       if (!file) { reject(new Error('No file selected')); return; }
+      const docScopeNorm = String((opts && opts.docScope) || '').trim().toLowerCase() === 'hr_id' ? 'hr_id' : '';
+      const coHint = String((opts && opts.company) || '').trim();
       const inferredMime = inferAttachmentMimeType(file);
       const isImgMime = /^image\//i.test(inferredMime);
       const maxNonImgBytes = 12 * 1024 * 1024;
@@ -52977,7 +54904,11 @@
       const whoName = (typeof activeUser === 'function' && activeUser() && activeUser().full_name) ? activeUser().full_name : 'Admin';
       const attId = uid('at');
       const finishResolve = payload => {
-        if (payload && payload.data_url) putDocBlob(payload.id, payload.data_url);
+        if (payload && docScopeNorm === 'hr_id') {
+          payload.doc_scope = 'hr_id';
+          payload.is_id_doc = true;
+        }
+        if (payload && payload.data_url) putDocBlob(payload.id, payload.data_url, coHint, docScopeNorm);
         _attCacheRev++;
         resolve(payload);
       };
@@ -53774,6 +55705,18 @@
     return getRecordAttachmentsList(crKey, row).length;
   }
 
+  function isHrIdentityAttachmentOrDoc(obj, crKey) {
+    if (String(crKey || '').trim().toLowerCase() === 'staff_members') return true;
+    if (!obj || typeof obj !== 'object') return false;
+    const pTbl = String(obj.parent_table || '').trim().toLowerCase();
+    const dScope = String(obj.doc_scope || obj.docScope || '').trim().toLowerCase();
+    const dType = String(obj.doc_type || '').trim().toLowerCase();
+    return pTbl === 'staff_members'
+      || dScope === 'hr_id'
+      || Boolean(obj.is_id_doc || obj.from_id_scan)
+      || dType === 'staff identity / hr document';
+  }
+
   function syncRecordAttachmentsToDocumentVault(crKey, record, extraApiPosts) {
     if (!record || !crKey) return;
     ensureDocumentsVaultSeeded();
@@ -53782,6 +55725,46 @@
     if (!Array.isArray(SEED.records.documents)) SEED.records.documents = [];
     const whoName = (typeof activeUser === 'function' && activeUser() && activeUser().full_name) ? activeUser().full_name : 'Admin';
     const whoEmail = (typeof activeUser === 'function' && activeUser() && activeUser().email) ? activeUser().email : '';
+
+    // Staff IDs, Work Permits & HR personal documents live strictly inside the HR Vault (#reg_staff_ids)
+    // and never populate the AP/General Document Vault (#documents).
+    if (crKey === 'staff_members') {
+      const hrAtts = parseAttachmentsArray(record.attachments);
+      record.attachments = hrAtts;
+      hrAtts.forEach((att, idx) => {
+        if (!att || typeof att !== 'object') return;
+        const attUrl = resolveDocDataUrl(att);
+        const fName = att.file_name || att.name || `Staff_ID_${idx + 1}.jpg`;
+        const docId = att.doc_id || `hrdoc-${String(record.id)}-${idx + 1}`;
+        const blobKey = att._blob_id || att.id || docId;
+        att.id = att.id || blobKey;
+        att.doc_id = docId;
+        att._blob_id = blobKey;
+        att.file_name = fName;
+        att.name = fName;
+        att.mime_type = att.mime_type || att.type || inferAttachmentMimeType({ name: fName });
+        att.type = att.mime_type;
+        att.doc_scope = 'hr_id';
+        att.is_id_doc = true;
+        if (attUrl) putDocBlob(blobKey, attUrl, record.company || '', 'hr_id');
+      });
+      record.attachment_count = hrAtts.length;
+      // Purge/void any legacy documents-table copies of this staff member's IDs so AP seats cannot see them
+      const purgeLegacyStaffDocs = list => {
+        if (!Array.isArray(list)) return;
+        list.forEach(d => {
+          if (!d || d.voided) return;
+          if (norm(d.parent_table || '') === 'staff_members' && String(d.parent_id || '') === String(record.id)) {
+            d.voided = true;
+            d.voided_by = whoName;
+            d.voided_at = nowStamp();
+          }
+        });
+      };
+      purgeLegacyStaffDocs(STATE.customRecords.documents);
+      purgeLegacyStaffDocs(SEED.records.documents);
+      return;
+    }
 
     if (crKey === 'documents') {
       const recAtts = parseAttachmentsArray(record.attachments);
@@ -53901,6 +55884,7 @@
     atts.forEach((att, idx) => {
       const attUrl = resolveDocDataUrl(att);
       if (!att || (!attUrl && !att.file_name && !att.name)) return;
+      const isHrAtt = isHrIdentityAttachmentOrDoc(att, crKey);
       const fName = att.file_name || att.name || `Receipt_${idx + 1}.jpg`;
       const fMime = att.mime_type || att.type || inferAttachmentMimeType({ name: fName });
       const fSize = Number(att.file_size || att.size || 45000);
@@ -53908,7 +55892,8 @@
       const blobKey = att._blob_id || att.id || docId;
       att.doc_id = docId;
       att._blob_id = blobKey;
-      if (attUrl) putDocBlob(blobKey, attUrl);
+      if (attUrl) putDocBlob(blobKey, attUrl, record.company || '', isHrAtt ? 'hr_id' : '');
+      if (isHrAtt) return;
       const existingDoc = STATE.customRecords.documents.find(d => d && (String(d.id) === String(docId) || (String(d.parent_id) === String(record.id) && norm(d.file_name) === norm(fName)))) ||
         SEED.records.documents.find(d => d && String(d.id) === String(docId));
       const seqNum = String((SEED.records.documents.length + STATE.customRecords.documents.length + idx + 1)).padStart(4, '0');
@@ -53987,7 +55972,10 @@
     }
   }
 
+  let _activeDocPrevContext = null;
+
   function closeDocumentPreviewModal() {
+    _activeDocPrevContext = null;
     revokeActiveDocPrevBlobUrl();
     const modal = $('docPreviewModal');
     if (modal) modal.hidden = true;
@@ -54517,11 +56505,17 @@
       : [docOrAtt];
     const activeIdx = Math.max(0, Math.min(allAtts.length - 1, Number(contextMeta.activeIdx || 0)));
     const cur = allAtts[activeIdx] || docOrAtt;
+    _activeDocPrevContext = {
+      docOrAtt,
+      contextMeta,
+      matchKeys: [cur && cur._blob_id, cur && cur.att_id, cur && cur.doc_id, cur && cur.id].filter(Boolean).map(String)
+    };
 
     const title = cur.title || cur.file_name || cur.name || contextMeta.title || 'Saved Document & Receipt';
     const fileName = cur.file_name || cur.name || `${(cur.name || 'Document').replace(/[^A-Za-z0-9_-]/g, '_')}.svg`;
     const mime = String(cur.mime_type || cur.file_type || cur.type || inferAttachmentMimeType({ name: fileName })).toLowerCase();
-    const dataUrl = resolveDocDataUrl(cur) || buildSampleDocSvgDataUrl(cur);
+    const resolvedDataUrl = resolveDocDataUrl(cur);
+    const dataUrl = resolvedDataUrl || buildSampleDocSvgDataUrl(cur);
     const blobUrl = dataUrlToBlobUrl(dataUrl);
     if (blobUrl) _activeDocPrevBlobUrl = blobUrl;
     const safeHref = blobUrl || dataUrl;
@@ -54572,9 +56566,9 @@
       </div>
       <div class="doc-prev-stage">
         ${isImage
-          ? `<img src="${esc(safeHref)}" alt="${esc(title)}" class="doc-prev-img">`
+          ? `<img src="${esc(safeHref)}" alt="${esc(title)}" class="doc-prev-img" data-doc-prev-resolved="${resolvedDataUrl ? '1' : '0'}">`
           : (isPdf
-            ? `<iframe src="${esc(safeHref)}" class="doc-prev-pdf" title="${esc(title)}"></iframe>`
+            ? `<iframe src="${esc(safeHref)}" class="doc-prev-pdf" title="${esc(title)}" data-doc-prev-resolved="${resolvedDataUrl ? '1' : '0'}"></iframe>`
             : `<div class="doc-prev-fallback"><p><b>${esc(fileName)}</b> (${esc(formatFileSizeShort(cur.file_size || cur.size))})</p><p class="mu">Click <b>Download File</b> above to open this attachment on your device.</p></div>`)}
       </div>
     `;
@@ -54610,8 +56604,12 @@
     if (!targetRow) { toast('Record not found', 'err'); return; }
     try {
       const added = [];
+      const attachOpts = {
+        company: targetRow.company || '',
+        docScope: crKey === 'staff_members' ? 'hr_id' : ''
+      };
       for (const file of Array.from(fileList)) {
-        const att = await readAndCompressAttachmentFile(file, captureMethod);
+        const att = await readAndCompressAttachmentFile(file, captureMethod, attachOpts);
         if (att) added.push(att);
       }
       if (!added.length) return;
@@ -54700,7 +56698,7 @@
       ignoreSearch: true,
       tableKey: 'documents',
       cols: ['date', 'name', 'company', 'doc_type', 'title', 'counterparty', 'reference', 'parent_label', 'file_name', 'status', 'notes']
-    });
+    }).filter(d => !isHrIdentityAttachmentOrDoc(d, ''));
     const q = String(STATE.search || '').trim().toLowerCase();
     const matchQ = vals => !q || vals.filter(Boolean).join(' ').toLowerCase().includes(q);
     const dChipKey = STATE.docChipFilter || 'all';
@@ -56303,6 +58301,627 @@
     return _PAYROLL_INTEL_CACHE;
   }
 
+  // Which perks carry an amount on any Policy & Perks Group, and whether any company has posted perk months
+  // (memoized with the work-schedule memo). `sig` goes into the payroll caches only while either exists, so
+  // payroll caches are untouched until an amount is set.
+  function _getPerkPayIndex() {
+    const memo = _getWsPolicyMemo();
+    if (memo.perkPay) return memo.perkPay;
+    const rated = new Set();
+    let earliest = '';
+    const bounds = [];
+    (memo.ws.policyGroups || []).forEach(g => {
+      if (!g || !Array.isArray(g.perk_rates) || !g.perk_rates.length) return;
+      normalizePerkRateList(g.perk_rates).forEach(r => {
+        bounds.push(r.start_date);
+        if (r.end_date) bounds.push(shiftIsoDateByDays(r.end_date, 1));
+        if (g.voided || !isCashPerk(r.perk) || (!(r.usd > 0) && !(r.lbp > 0))) return;
+        rated.add(norm(r.perk));
+        if (!earliest || r.start_date < earliest) earliest = r.start_date;
+      });
+    });
+    let posted = false;
+    let postSig = '';
+    const cpd = memo.ws.companyPolicyDefaults || {};
+    Object.keys(cpd).forEach(k => {
+      const e = cpd[k];
+      const pp = e && typeof e === 'object' && e.perk_postings && typeof e.perk_postings === 'object' ? e.perk_postings : null;
+      if (!pp) return;
+      Object.keys(pp).forEach(ym => {
+        if (!/^\d{4}-\d{2}$/.test(ym) || !pp[ym]) return;
+        posted = true;
+        postSig += `${k}:${ym}:${pp[ym].rev || 1}:${pp[ym].posted_at || ''};`;
+      });
+    });
+    const active = rated.size > 0 || posted;
+    memo.perkPay = { any: rated.size > 0, posted, active, rated, earliest, bounds: Array.from(new Set(bounds)).sort(), sig: active ? `pk${memo.epoch}|${postSig.length}` : 'pk0' };
+    return memo.perkPay;
+  }
+
+  // Days a recorded attendance row takes off per-day perks: absence, unpaid, half day, leave, vacation and sick.
+  // Same day counts as the payroll register (leave_days first, then tally; a workbook vacation row with no tally
+  // counts 0, an app one 1). Holiday rows are left out: a holiday the person receives is not a workday already.
+  function perkAbsenceDaysOfAttRow(a) {
+    if (!a || a.voided) return 0;
+    const tp = String(a.type || a.status || '').trim();
+    if (!tp || /^config|^extra|^site\s*(?:present|off)$|^holiday|^present$|^call-?out$/i.test(tp)) return 0;
+    const tally = Number(a.tally != null ? a.tally : 0);
+    const lv = Number(a.leave_days || 0);
+    if (/^half\s*day$/i.test(tp)) return lv > 0 ? lv : (tally > 0 ? tally : 0.5);
+    if (/^vacabsence$|paid\s*leave/i.test(tp) || (a.pay_treatment === 'paid' && lv > 0)) return lv > 0 ? lv : (tally > 0 ? tally : (a.source === 'app' ? 1 : 0));
+    if (/^absence$|^absent$|unpaid|^sick|leave/i.test(tp)) return lv > 0 ? lv : (tally > 0 ? tally : 1);
+    return 0;
+  }
+
+  // Perk pay for one person in one company over [fromIso, toIso] (hard rule 15: plain arithmetic, no AI).
+  // A month the company has posted (perk_postings) is read from the posting and never worked out again, so a
+  // later change to groups, ticks, shifts, defaults or amounts leaves it as paid. Any other month is worked out
+  // from the set-up of today: per-day perks pay the days the shift calendar makes workdays (weekdays, a dated
+  // day-off or other-shift override, closed dates, holidays the person receives, a dated exception that makes a
+  // day a workday), each less the absence, leave or sick share recorded for it (a row holding several leave days
+  // covers the workdays from its date on), from fromIso up to opts.dayCutoff; per-month perks pay the amount
+  // times the share of the month's calendar days covered, counted from the 1st of fromIso's month as the base
+  // salary is. Only days inside opts.spans (the person's non-pending contracts) count, and a Site Transport day
+  // the Site Transport register pays (opts.siteClaimed) is never paid twice. opts.liveOnly skips postings (used
+  // to build a posting). Returns { total, usd, lbp, lbpUsd, days, lines, byYm, postedYms }.
+  function computeStaffPerkPay(staffName, company, fromIso, toIso, opts = {}) {
+    const empty = { total: 0, usd: 0, lbp: 0, lbpUsd: 0, days: 0, lines: [], byYm: new Map(), postedYms: [] };
+    const pIdx = _getPerkPayIndex();
+    if (!pIdx.active) return empty;
+    const co = String(company || '').trim();
+    if (!norm(staffName) || !co) return empty;
+    const fromDay = String(fromIso || '').slice(0, 10);
+    const to = String(toIso || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDay) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || fromDay > to) return empty;
+    const cutRaw = String(opts.dayCutoff || to).slice(0, 10);
+    const dayCut = /^\d{4}-\d{2}-\d{2}$/.test(cutRaw) && cutRaw < to ? cutRaw : to;
+    const skKey = norm(staffName);
+
+    const lineMap = new Map();
+    const byYm = new Map();
+    let usdSum = 0, lbpSum = 0, lbpUsdSum = 0, daysPaid = 0;
+    // A line keeps its units day by day (opts.withDays, used for postings: `days[d - 1]`, one month).
+    const addLine = (l, amt, dayUnits) => {
+      // An LBP amount gets one line per exchange rate, so a posting reads back each part at its own rate.
+      const lk = `${norm(l.perk)}|${l.basis}|${perkRateSig({ basis: l.basis, usd: l.usd_rate, lbp: l.lbp_rate })}|${Number(l.lbp_rate) > 0 ? (Number(l.fx) || '') : ''}`;
+      const ln = lineMap.get(lk) || { perk: l.perk, basis: l.basis, usd_rate: Number(l.usd_rate) || 0, lbp_rate: Number(l.lbp_rate) || 0, units: 0, amount: 0 };
+      ln.units += Number(l.units) || 0;
+      ln.amount += amt;
+      if (l.fx) ln.fx = l.fx;
+      if (l.day_div) ln.day_div = l.day_div;
+      if (opts.withDays && dayUnits) {
+        if (!ln.days) ln.days = [];
+        dayUnits.forEach((u, iso) => {
+          const di = Number(iso.slice(8, 10)) - 1;
+          ln.days[di] = Math.round(((ln.days[di] || 0) + u) * 1e6) / 1e6;
+        });
+      }
+      lineMap.set(lk, ln);
+    };
+
+    // 1. Posted months: the frozen lines, sliced to the days asked for (per-day lines from fromIso to the
+    //    cutoff, per-month lines from the 1st to toIso, as the live figures are counted).
+    const postedYms = new Set();
+    const postDayMax = new Map();
+    if (!opts.liveOnly && pIdx.posted) {
+      const posts = getCompanyPerkPostings(co);
+      let ymP = fromDay.slice(0, 7);
+      let gP = 0;
+      while (ymP <= to.slice(0, 7) && gP < 400) {
+        gP += 1;
+        if (posts[ymP]) {
+          postedYms.add(ymP);
+          const pe = posts[ymP].people && posts[ymP].people[skKey];
+          const { mStart: pmS, mEnd: pmE } = getPayrollMonthBounds(ymP);
+          const dayMaxArr = [];
+          (pe && Array.isArray(pe.lines) ? pe.lines : []).forEach(l => {
+            if (!l || !l.perk) return;
+            const usdR = Number(l.usd_rate) || 0;
+            const lbpR = Number(l.lbp_rate) || 0;
+            const fxL = Number(l.fx) || getLbpFxRate(pmE, 'LBP') || 89500;
+            let units;
+            if (Array.isArray(l.days)) {
+              const rs = l.basis === 'month' ? pmS : (fromDay > pmS ? fromDay : pmS);
+              const reRaw = l.basis === 'month' ? to : dayCut;
+              const re = reRaw < pmE ? reRaw : pmE;
+              let inRange = 0;
+              let all = 0;
+              l.days.forEach((v, i) => {
+                const n = Number(v) || 0;
+                all += n;
+                if (rs <= re && i + 1 >= Number(rs.slice(8, 10)) && i + 1 <= Number(re.slice(8, 10))) {
+                  inRange += n;
+                  if (l.basis !== 'month' && n > 0) dayMaxArr[i] = Math.max(dayMaxArr[i] || 0, n);
+                }
+              });
+              // Per-month lines hold whole covered days, divided by the month's day count; per-day lines hold the
+              // share of each day worked.
+              units = l.basis === 'month' && Number(l.day_div) > 0 ? inRange / Number(l.day_div) : inRange;
+              void all;
+            } else {
+              units = Number(l.units) || 0;
+            }
+            if (!(units > 1e-9)) return;
+            const usdPart = usdR * units;
+            const lbpPart = lbpR * units;
+            const amt = usdPart + (lbpPart / fxL);
+            usdSum += usdPart;
+            lbpSum += lbpPart;
+            lbpUsdSum += lbpPart / fxL;
+            byYm.set(ymP, (byYm.get(ymP) || 0) + amt);
+            addLine({ perk: l.perk, basis: l.basis, usd_rate: usdR, lbp_rate: lbpR, units, fx: fxL }, amt);
+          });
+          postDayMax.set(ymP, dayMaxArr.reduce((s, v) => s + (Number(v) || 0), 0));
+        }
+        ymP = shiftYearMonth(ymP, 1);
+      }
+      postDayMax.forEach(v => { daysPaid += v; });
+    }
+
+    // 2. Months not posted: worked out from today's set-up.
+    const finish = () => {
+      const lines = Array.from(lineMap.values()).map(l => Object.assign(l, { units: Math.round(l.units * 1000) / 1000, amount: round2(l.amount) }));
+      byYm.forEach((v, k) => byYm.set(k, round2(v)));
+      return {
+        total: round2(usdSum + lbpUsdSum),
+        usd: round2(usdSum),
+        lbp: Math.round(lbpSum),
+        lbpUsd: round2(lbpUsdSum),
+        days: Math.round(daysPaid * 1000) / 1000,
+        lines,
+        byYm,
+        postedYms: Array.from(postedYms).sort()
+      };
+    };
+    if (!pIdx.any) return finish();
+    let loopStart = `${fromDay.slice(0, 7)}-01`;
+    if (pIdx.earliest && loopStart < pIdx.earliest) loopStart = pIdx.earliest;
+    if (loopStart > to) return finish();
+    const rule0 = getStaffWorkRule(staffName, co);
+    if (!(rule0.perks || []).some(p => isCashPerk(p) && pIdx.rated.has(norm(p)))) return finish();
+    const spans = (Array.isArray(opts.spans) ? opts.spans : [])
+      .map(s => [String((s && s[0]) || '').slice(0, 10), String((s && s[1]) || '').slice(0, 10)])
+      .filter(s => /^\d{4}-\d{2}-\d{2}$/.test(s[0]) && /^\d{4}-\d{2}-\d{2}$/.test(s[1]) && s[0] <= s[1]);
+    if (!spans.length) return finish();
+
+    // Segments: nothing that sets the pay changes inside one (month, contract, policy windows, amounts).
+    const bset = new Set([loopStart]);
+    const addB = d => {
+      const x = String(d || '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(x) && x > loopStart && x <= to) bset.add(x);
+    };
+    let ymWalk = loopStart.slice(0, 7);
+    let guardM = 0;
+    while (ymWalk <= to.slice(0, 7) && guardM < 400) {
+      guardM += 1;
+      addB(`${ymWalk}-01`);
+      ymWalk = shiftYearMonth(ymWalk, 1);
+    }
+    spans.forEach(s => { addB(s[0]); addB(shiftIsoDateByDays(s[1], 1)); });
+    const addTimeline = tl => normalizePolicyTimelineList(tl).forEach(w => {
+      addB(w.start_date);
+      if (w.end_date) addB(shiftIsoDateByDays(w.end_date, 1));
+    });
+    addTimeline(rule0.policy_timeline);
+    const coDefEntry = getCompanyDefaultPolicyEntry(co);
+    if (coDefEntry && Array.isArray(coDefEntry.policy_timeline)) addTimeline(coDefEntry.policy_timeline);
+    pIdx.bounds.forEach(addB);
+    addB(fromDay);
+    addB(shiftIsoDateByDays(dayCut, 1));
+    const bounds = Array.from(bset).sort();
+
+    // Workday calendar, as the shift screens decide it.
+    const ownRule = hasExplicitStaffWorkRule(staffName, co);
+    const overrides = Array.isArray(rule0.shift_overrides) ? rule0.shift_overrides.filter(o => o && o.start_date) : [];
+    const shiftObjCache = new Map();
+    const shiftObjFor = (shiftId, iso, own) => {
+      const ck = `${shiftId}|${own ? 1 : 0}|${iso.slice(0, 7)}`;
+      if (shiftObjCache.has(ck)) return shiftObjCache.get(ck);
+      let so;
+      if (shiftId === 'custom') {
+        so = normalizeShiftTypeObj({
+          id: 'custom',
+          name: rule0.custom_name || 'Custom Shift',
+          start_time: rule0.custom_start,
+          end_time: rule0.custom_end,
+          days: rule0.custom_days,
+          sat_diff_enabled: rule0.sat_diff_enabled,
+          sat_start_time: rule0.sat_start_time,
+          sat_end_time: rule0.sat_end_time,
+          day_timings: rule0.day_timings,
+          date_timings: rule0.date_timings
+        });
+      } else {
+        const row = resolveShiftAtDate(shiftId, co, iso);
+        const types = getShiftTypes(co);
+        const found = (row ? normalizeShiftTypeObj(row) : null) || types.find(t => t.id === shiftId) || types[0] || null;
+        so = Object.assign({}, found || { days: [1, 2, 3, 4, 5, 6], date_timings: [] });
+        if (own && ownRule) {
+          if (rule0.use_custom_days && Array.isArray(rule0.custom_days) && rule0.custom_days.length) so.days = rule0.custom_days;
+          if (rule0.use_custom_day_timings) {
+            so.day_timings = normalizeDayTimingsMap(rule0.day_timings, rule0.sat_diff_enabled, rule0.sat_start_time, rule0.sat_end_time);
+            const presetDates = normalizeDateTimingsList(found && found.date_timings).filter(it => it.preset);
+            const ownDates = normalizeDateTimingsList(rule0.date_timings).filter(it => !it.preset);
+            so.date_timings = normalizeDateTimingsList(presetDates.concat(ownDates));
+          }
+        }
+      }
+      so.date_timings = normalizeDateTimingsList(so.date_timings).filter(it => !isLegacyShiftHolidayItem(it));
+      shiftObjCache.set(ck, so);
+      return so;
+    };
+    const workCache = new Map();
+    const isWorkdayOn = iso => {
+      if (workCache.has(iso)) return workCache.get(iso);
+      let isWork;
+      const ov = overrides.find(o => o.start_date <= iso && iso <= (o.end_date || o.start_date));
+      const dow = new Date(`${iso}T00:00:00Z`).getUTCDay();
+      if (ov && (ov.shift_id === 'off' || ov.shift_id === 'custom')) {
+        // A dated day off, or a one-off custom day: the person is told to work that day or not.
+        isWork = ov.shift_id !== 'off';
+      } else {
+        // The person's shift, or a scheduled switch to another shift: that shift's weekdays, closed dates and the
+        // holidays the person receives still apply.
+        const so = ov ? shiftObjFor(ov.shift_id, iso, false) : shiftObjFor(rule0.shift_id, iso, true);
+        isWork = Array.isArray(so.days) ? so.days.map(Number).includes(dow) : true;
+        const hol = staffHolidayOn(staffName, co, iso);
+        const useSo = hol
+          ? Object.assign({}, so, {
+              date_timings: normalizeDateTimingsList([{
+                id: `hol_${hol.hol}_${String(hol.start_date).replace(/-/g, '')}`,
+                start_date: hol.start_date,
+                end_date: hol.end_date,
+                day_off: true,
+                note: hol.name,
+                preset: `hol:${hol.year || String(hol.start_date).slice(0, 4)}`
+              }].concat(so.date_timings || []))
+            })
+          : so;
+        const t = resolveShiftTimingForDate(useSo, iso, dow);
+        if (t && t.isOff) isWork = false;
+        else if (t && t.isDateSpecific && t.forcesWorkday) isWork = true;
+      }
+      workCache.set(iso, isWork);
+      return isWork;
+    };
+
+    // Absence, leave and sick days by date (this person, this company); a row holding several leave days covers
+    // the workdays from its date on, so a leave that runs into the next month comes off that month.
+    const coKey = norm(co);
+    const idx = _getPayrollIntelIndex();
+    const events = [];
+    let ymA = shiftYearMonth(loopStart.slice(0, 7), -1);
+    const ymLast = shiftYearMonth(to.slice(0, 7), 1);
+    let guardA = 0;
+    while (ymA <= ymLast && guardA < 400) {
+      guardA += 1;
+      (idx.attByStaffMonth.get(`${skKey}|${ymA}`) || []).forEach(a => {
+        if (!a || a.voided || norm(a.company || co) !== coKey) return;
+        const n = perkAbsenceDaysOfAttRow(a);
+        if (!(n > 0)) return;
+        const d = String(a.set_date || a.date || '').slice(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d <= to) events.push({ d, n });
+      });
+      ymA = shiftYearMonth(ymA, 1);
+    }
+    events.sort((a, b) => a.d.localeCompare(b.d));
+    const absMap = new Map();
+    events.forEach(ev => {
+      if (ev.n <= 1) {
+        absMap.set(ev.d, (absMap.get(ev.d) || 0) + ev.n);
+        return;
+      }
+      let left = ev.n;
+      let cur = ev.d;
+      let g = 0;
+      while (left > 0.0001 && g < 400 && cur <= to) {
+        g += 1;
+        if (isWorkdayOn(cur)) {
+          const take = Math.min(1, left);
+          absMap.set(cur, (absMap.get(cur) || 0) + take);
+          left -= take;
+        }
+        cur = shiftIsoDateByDays(cur, 1);
+      }
+    });
+
+    const siteClaimed = opts.siteClaimed instanceof Set ? opts.siteClaimed : null;
+    for (let i = 0; i < bounds.length; i++) {
+      const segS = bounds[i];
+      const segE = i + 1 < bounds.length ? shiftIsoDateByDays(bounds[i + 1], -1) : to;
+      if (segS > segE) continue;
+      const ym = segS.slice(0, 7);
+      if (postedYms.has(ym)) continue;
+      if (!spans.some(s => s[0] <= segS && segS <= s[1])) continue;
+      const pol = resolveStaffPolicyForDate(staffName, co, segS) || {};
+      const grp = pol.group || {};
+      const rates = normalizePerkRateList(grp.perk_rates);
+      if (!rates.length) continue;
+      const perksNow = Array.from(new Set(((pol.rule && pol.rule.perks) || rule0.perks || []).map(p => String(p || '').trim()).filter(p => p && isCashPerk(p))));
+      if (!perksNow.length) continue;
+      const dim = getPayrollMonthBounds(ym).daysInMonth;
+      const fx = getLbpFxRate(segE, 'LBP') || 89500;
+      let segWork = null;
+      let segDaysMax = 0;
+      for (let pi = 0; pi < perksNow.length; pi++) {
+        const perk = perksNow[pi];
+        const r = perkRateAt(rates, perk, segS);
+        if (!r || (!(r.usd > 0) && !(r.lbp > 0))) continue;
+        let units = 0;
+        const dayUnits = opts.withDays ? new Map() : null;
+        if (r.basis === 'month') {
+          const [ay, am, ad] = segS.split('-').map(Number);
+          const [by, bm, bd] = segE.split('-').map(Number);
+          const nDays = Math.round((Date.UTC(by, bm - 1, bd) - Date.UTC(ay, am - 1, ad)) / 86400000) + 1;
+          units = dim > 0 ? nDays / dim : 0;
+          if (dayUnits && dim > 0) {
+            // Per-month lines keep whole covered days (read back as days / day_div), never a rounded share.
+            let cur = segS;
+            let g = 0;
+            while (cur <= segE && g < 40) { g += 1; dayUnits.set(cur, 1); cur = shiftIsoDateByDays(cur, 1); }
+          }
+        } else {
+          const dS = segS < fromDay ? fromDay : segS;
+          const dE = segE < dayCut ? segE : dayCut;
+          if (dS > dE) continue;
+          if (!segWork) {
+            segWork = [];
+            let cur = dS;
+            let g = 0;
+            while (cur <= dE && g < 400) {
+              g += 1;
+              if (isWorkdayOn(cur)) segWork.push(cur);
+              cur = shiftIsoDateByDays(cur, 1);
+            }
+          }
+          const isSiteTr = norm(perk) === norm('Site Transport');
+          segWork.forEach(d => {
+            if (isSiteTr && siteClaimed && siteClaimed.has(d)) return;
+            const u = Math.max(0, 1 - Math.min(1, absMap.get(d) || 0));
+            units += u;
+            if (dayUnits && u > 0) dayUnits.set(d, u);
+          });
+          if (units > segDaysMax) segDaysMax = units;
+        }
+        if (!(units > 0)) continue;
+        const usdPart = Number(r.usd || 0) * units;
+        const lbpPart = Number(r.lbp || 0) * units;
+        const amt = usdPart + (lbpPart / fx);
+        usdSum += usdPart;
+        lbpSum += lbpPart;
+        lbpUsdSum += lbpPart / fx;
+        byYm.set(ym, (byYm.get(ym) || 0) + amt);
+        addLine({ perk, basis: r.basis, usd_rate: r.usd, lbp_rate: r.lbp, units, fx, day_div: r.basis === 'month' ? dim : 0 }, amt, dayUnits);
+      }
+      daysPaid += segDaysMax;
+    }
+    return finish();
+  }
+
+  // Site Transport days a person's arrangements (logistics_allowances) cover in [fromIso, toIso], by the ticked
+  // weekdays: the days the Site Transport register pays, so a Site Transport perk never pays them again.
+  function siteTransportClaimedDates(staffName, company, fromIso, toIso) {
+    const out = new Set();
+    const coN = norm(company || '');
+    const sk = norm(staffName || '');
+    ((SEED.records && SEED.records.logistics_allowances) || []).forEach(l => {
+      if (!l || l.voided || norm(l.staff || '') !== sk || norm(l.company || company || '') !== coN) return;
+      const s0 = String(l.start_date || '2026-01-01').slice(0, 10);
+      const e0 = String(l.end_date || '2099-12-31').slice(0, 10);
+      const wS = s0 > fromIso ? s0 : fromIso;
+      const wE = e0 < toIso ? e0 : toIso;
+      if (wS > wE) return;
+      const dows = new Set();
+      ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].forEach((dk, di) => { if (l[dk]) dows.add(di); });
+      if (!dows.size) [1, 2, 3, 4, 5, 6].forEach(di => dows.add(di));
+      let cur = wS;
+      let g = 0;
+      while (cur <= wE && g < 400) {
+        g += 1;
+        if (dows.has(new Date(`${cur}T00:00:00Z`).getUTCDay())) out.add(cur);
+        cur = shiftIsoDateByDays(cur, 1);
+      }
+    });
+    return out;
+  }
+
+  // The posting of one company's month: every person on a non-pending contract in that month who has perk pay,
+  // worked out from today's set-up (liveOnly), per-day perks up to the data date like the payroll register, each
+  // line kept day by day so a period that cuts the month reads only its own days.
+  function buildPerkPostingForMonth(company, ym) {
+    const co = String(company || '').trim();
+    const { mStart, mEnd } = getPayrollMonthBounds(ym);
+    const coN = norm(co);
+    const cutoff = SEED_DATE && SEED_DATE < mEnd ? SEED_DATE : mEnd;
+    const byPerson = new Map();
+    ((SEED.records && SEED.records.employments) || []).forEach(e => {
+      if (!e || e.voided || isPendingSalaryEmployment(e) || norm(e.company || 'WTC') !== coN || !norm(e.staff || '')) return;
+      const s = String(e.start_date || '2025-01-01').slice(0, 10);
+      const en = String(e.end_date || '2030-12-31').slice(0, 10);
+      if (s > mEnd || en < mStart) return;
+      const k = norm(e.staff);
+      if (!byPerson.has(k)) byPerson.set(k, { staff: e.staff, spans: [] });
+      byPerson.get(k).spans.push([s, en]);
+    });
+    const people = {};
+    byPerson.forEach((pp, k) => {
+      const pay = computeStaffPerkPay(pp.staff, co, mStart, mEnd, {
+        spans: pp.spans,
+        dayCutoff: cutoff,
+        siteClaimed: siteTransportClaimedDates(pp.staff, co, mStart, mEnd),
+        liveOnly: true,
+        withDays: true
+      });
+      if (!(pay.total > 0)) return;
+      people[k] = { staff: pp.staff, total: pay.total, usd: pay.usd, lbp: pay.lbp, days: pay.days, lines: pay.lines };
+    });
+    return people;
+  }
+
+  // The payroll register reads per-day perks up to the data date: a month is posted only once its data is in.
+  function perkMonthDataIn(ym) {
+    return Boolean(SEED_DATE) && SEED_DATE >= getPayrollMonthBounds(ym).mEnd;
+  }
+
+  function perkMonthClosed(company, ym) {
+    const { mEnd } = getPayrollMonthBounds(ym);
+    const closeFn = window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function'
+      ? window.MFG_AI_EDGE.checkPeriodCloseGuard
+      : null;
+    const g = closeFn ? closeFn(company, mEnd, mEnd) : null;
+    return Boolean(g && g.blocked);
+  }
+
+  // Write postings for several (company, month) pairs in one local save and one server post. Only the
+  // `perk_postings` field of a company's entry is touched and its `updated_at` is left as it is, so a posting
+  // never carries this device's copy of the default group (or any other field) over a newer one; an entry this
+  // device has not got yet is created with the postings alone. All three merges take postings month by month.
+  function writePerkPostings(items) {
+    if (!items.length) return;
+    const ws = ensureWorkSchedulesState();
+    items.forEach(({ company, ym, posting }) => {
+      const coKey = norm(company);
+      const cur = ws.companyPolicyDefaults[coKey];
+      const curObj = (cur && typeof cur === 'object') ? cur : (cur ? { group_id: String(cur) } : { company });
+      const posts = normalizePerkPostingsMap(curObj.perk_postings);
+      posts[ym] = posting;
+      ws.companyPolicyDefaults[coKey] = Object.assign({}, curObj, { perk_postings: posts });
+    });
+    _TIME24_WS_REV++;
+    saveLocalAuthAndRecords();
+    // One after the other: the schedule save first, then the sync, so the two never race on the server.
+    Promise.resolve(postWorkScheduleMutation({ op: 'set_company_perk_postings', companies: Array.from(new Set(items.map(i => i.company))) }))
+      .catch(() => null)
+      .then(() => syncWithCloud(true));
+  }
+
+  function makePerkPosting(company, ym, prev) {
+    return {
+      posted_at: new Date().toISOString(),
+      posted_by: String((activeUser() || {}).name || ''),
+      rev: prev ? (Math.max(1, Number(prev.rev) || 1) + 1) : 1,
+      people: buildPerkPostingForMonth(company, ym)
+    };
+  }
+
+  // Post (or, with opts.repost by an Owner, post again) one company's perk month. Returns { ok, error, posting }.
+  function postPerkMonth(company, ym, opts = {}) {
+    const co = String(company || '').trim();
+    const ymK = String(ym || '').slice(0, 7);
+    if (!co || !/^\d{4}-\d{2}$/.test(ymK)) return { ok: false, error: 'Company and month are required' };
+    if (!canViewPayrollDollarAmounts() || !canEditShiftsAndRules(null, co)) return { ok: false, error: 'Payroll amount rights are required to post perks' };
+    if (!perkUtcMonthOver(ymK)) return { ok: false, error: 'A month can be posted once it is over' };
+    if (!perkMonthDataIn(ymK)) return { ok: false, error: 'This month\'s data is not in yet' };
+    const prev = getPostedPerkMonth(co, ymK);
+    if (prev && !opts.repost) return { ok: true, posting: prev, already: true };
+    if (prev && opts.repost && !isOwner()) return { ok: false, error: 'Only the Owner can post a month again' };
+    if (prev && opts.repost && perkMonthClosed(co, ymK)) return { ok: false, error: 'This month is closed; its perks stay as posted' };
+    const posting = makePerkPosting(co, ymK, prev);
+    writePerkPostings([{ company: co, ym: ymK, posting }]);
+    return { ok: true, posting };
+  }
+
+  // Months over and still open: from the first month with an amount to last month, per company in view.
+  function listUnpostedPerkMonths(companies) {
+    const pIdx = _getPerkPayIndex();
+    if (!pIdx.any || !pIdx.earliest) return [];
+    const lastYm = shiftYearMonth(new Date().toISOString().slice(0, 7), -1);
+    const out = [];
+    (companies || []).forEach(co => {
+      let ym = pIdx.earliest.slice(0, 7);
+      let g = 0;
+      while (ym <= lastYm && g < 120) {
+        g += 1;
+        if (!getPostedPerkMonth(co, ym)) out.push({ company: co, ym });
+        ym = shiftYearMonth(ym, 1);
+      }
+    });
+    return out;
+  }
+
+  // Payroll by Staff: which months over still have open perk pay (Post Perks) and the posted months of the last
+  // three not yet closed (an Owner may Post Again, two clicks, for example when a contract was added late).
+  // Shown only while perk pay exists and to seats that see payroll dollars.
+  function renderPerkPostingNoteHtml(companies) {
+    const pIdx = _getPerkPayIndex();
+    if (!pIdx.active || !canViewPayrollDollarAmounts()) return '';
+    const cos = (companies || []).filter(Boolean);
+    if (!cos.length) return '';
+    const curYm = todayISO().slice(0, 7);
+    const items = [];
+    cos.forEach(co => {
+      const canPost = canEditShiftsAndRules(null, co);
+      listUnpostedPerkMonths([co]).forEach(({ ym }) => {
+        items.push(`<span class="pay-perk-post-item is-open"><span class="mono" data-no-i18n>${esc(co)} · ${esc(ym)}</span> <span>Perks Not Posted</span>${!canPost ? '' : (perkMonthDataIn(ym) ? ` <button type="button" class="btn btn-ghost-bar" data-perk-post="${esc(co)}|${esc(ym)}">Post Perks</button>` : ' <span class="pay-perk-post-wait">This month\'s data is not in yet</span>')}</span>`);
+      });
+      for (let back = 1; back <= 3; back++) {
+        const ym = shiftYearMonth(curYm, -back);
+        const posted = getPostedPerkMonth(co, ym);
+        if (!posted) continue;
+        const closed = perkMonthClosed(co, ym);
+        items.push(`<span class="pay-perk-post-item"><span class="mono" data-no-i18n>${esc(co)} · ${esc(ym)}</span> <span>Perks Posted</span> <span class="mono" data-no-i18n>${esc(fmtDateDMY(String(posted.posted_at || '').slice(0, 10)))}</span>${(canPost && isOwner() && !closed && perkMonthDataIn(ym)) ? ` <button type="button" class="btn btn-ghost-bar" data-perk-post="${esc(co)}|${esc(ym)}" data-perk-repost="1">Post Again</button>` : ''}</span>`);
+      }
+    });
+    if (!items.length) return '';
+    return `<div class="pay-perk-post-note" id="payPerkPostNote">${ic('check_circle')} ${items.join('')}</div>`;
+  }
+  let _perkAutoPostTimer = 0;
+  function schedulePerkAutoPost() {
+    if (_perkAutoPostTimer) return;
+    _perkAutoPostTimer = setTimeout(() => {
+      _perkAutoPostTimer = 0;
+      let done = [];
+      try { done = maybeAutoPostPerkMonths(); } catch (_) { done = []; }
+      if (done.length) {
+        toast('Perks posted for the months that are over', 'ok');
+        if (STATE.view === 'payroll') renderPayrollViewPreservingScroll({ fullPage: true });
+      }
+    }, 1500);
+  }
+
+  // Posts, on its own, every month whose time is up (three days after it ends, or its period closed) and whose
+  // data is in (the data date has reached the month end). Runs when a payroll screen is open on a seat that
+  // sees payroll dollars and may edit that company's schedules, only online and after this page has pulled the
+  // cloud copy in the last ten minutes (a device that was offline never posts a month on old data), never in
+  // the scale preview, and only for companies with something to post. One save and one server post for all.
+  let _perkAutoPostBusy = false;
+  let _perkPullOkAt = 0;
+  let _perkPushOkAt = 0;
+  function maybeAutoPostPerkMonths(opts = {}) {
+    if (_perkAutoPostBusy || !canViewPayrollDollarAmounts() || STATE.enterpriseScalePreview) return [];
+    if (hasServerApi() && !isDemoScopeActive() && !opts.skipPullCheck) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return [];
+      if (!_perkPullOkAt || (Date.now() - _perkPullOkAt) > 10 * 60 * 1000) return [];
+    }
+    _perkAutoPostBusy = true;
+    const done = [];
+    try {
+      const cos = allowedCompanyNames().filter(co => canEditShiftsAndRules(null, co));
+      const writes = [];
+      listUnpostedPerkMonths(cos).forEach(({ company, ym }) => {
+        if (!perkMonthAutoPostDue(company, ym)) return;
+        if (!perkMonthDataIn(ym)) return;
+        const posting = makePerkPosting(company, ym, null);
+        if (!Object.keys(posting.people).length) return;
+        writes.push({ company, ym, posting });
+        done.push({ company, ym });
+      });
+      writePerkPostings(writes);
+    } finally {
+      _perkAutoPostBusy = false;
+    }
+    return done;
+  }
+  window.__mfgComputeStaffPerkPay = computeStaffPerkPay;
+  window.__mfgPerkRates = {
+    normalizePerkRateList, planPerkRateChange, perkRateAt, isCashPerk, perkAbsenceDaysOfAttRow, validatePerkRatesChange,
+    mergePerkPostingsMaps, getCompanyPerkPostings, postPerkMonth, buildPerkPostingForMonth, listUnpostedPerkMonths,
+    maybeAutoPostPerkMonths, perkMonthAutoPostDue, perkMonthClosed, perkMonthDataIn,
+    _setPullOkAt: v => { _perkPullOkAt = Number(v) || 0; },
+    _pullGuardActive: () => Boolean(hasServerApi() && !isDemoScopeActive()),
+    _setPushOkAt: v => { _perkPushOkAt = Number(v) || 0; }
+  };
+
   function computeStaffPayrollRegister(opts = {}) {
     const today = SEED_DATE;
     const fxRate = getLbpFxRate();
@@ -56395,7 +59014,7 @@
     const canMemoReg = !matchFn && !opts.empRows && !opts.logRows;
     const canPayMaskReg = canViewPayrollDollarAmounts() ? 1 : 0;
     const regCacheKey = canMemoReg
-      ? `${idx.rev}|${scopeCo}|${allowedCompanyNames().join(',')}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${rawFrom}..${rawTo}|${isOpenEnd ? 1 : 0}|${STATE.basis}|${cutoffMode}|mip:${inProgressMode}|${ignoreSearchFlag ? '' : STATE.search.trim().toLowerCase()}|${fxRate}|pay:${canPayMaskReg}`
+      ? `${idx.rev}|${scopeCo}|${allowedCompanyNames().join(',')}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${rawFrom}..${rawTo}|${isOpenEnd ? 1 : 0}|${STATE.basis}|${cutoffMode}|mip:${inProgressMode}|${ignoreSearchFlag ? '' : STATE.search.trim().toLowerCase()}|${fxRate}|pay:${canPayMaskReg}|${_getPerkPayIndex().sig}`
       : '';
     if (canMemoReg && idx.regCache.has(regCacheKey)) {
       return idx.regCache.get(regCacheKey);
@@ -56517,6 +59136,11 @@
           reimb: 0,
           ded: 0,
           site_allow: 0,
+          perk_allow: 0,
+          perk_usd: 0,
+          perk_lbp: 0,
+          perk_days: 0,
+          perk_lines: [],
           site_days_counted: 0,
           site_days: 0,
           site_act_days: 0,
@@ -56569,6 +59193,7 @@
           late_hrs: 0,
           ot_pay: 0,
           site_allow: 0,
+          perk_allow: 0,
           vouchers: 0
         });
       }
@@ -57488,6 +60113,42 @@
       }
     });
 
+    // 4b. Perk amounts set on Policy & Perks Groups (per day worked or per month; computeStaffPerkPay). Paid only
+    // inside the person's contracts that are not salary-pending, per-day perks only up to the data date, and a
+    // Site Transport day already paid by step 4 is not paid again.
+    if (_getPerkPayIndex().active) {
+      const perkPeople = new Map();
+      empAll.forEach(e => {
+        if (!e || e.voided || isPendingSalaryEmployment(e) || !norm(e.staff || '')) return;
+        const pk = `${norm(e.company || 'WTC')}|${norm(e.staff)}`;
+        if (!perkPeople.has(pk)) perkPeople.set(pk, { staff: e.staff, company: e.company || 'WTC', spans: [] });
+        perkPeople.get(pk).spans.push([String(e.start_date || '2025-01-01').slice(0, 10), String(e.end_date || '2030-12-31').slice(0, 10)]);
+      });
+      perkPeople.forEach((pp, pk) => {
+        const pay = computeStaffPerkPay(pp.staff, pp.company, effFromDate, effToDate, {
+          spans: pp.spans,
+          dayCutoff: effSiteCutoff,
+          siteClaimed: claimedAllowDatesByStaff.get(pk) || null
+        });
+        if (!(pay.total > 0)) return;
+        const s = ensureStaff(pp.staff, pp.company);
+        s.perk_allow += pay.total;
+        s.perk_usd += pay.usd;
+        s.perk_lbp += pay.lbp;
+        s.perk_days += pay.days;
+        s.perk_lines = s.perk_lines.concat(pay.lines);
+        s.earnings_usd += pay.usd;
+        s.earnings_lbp += pay.lbp;
+        pay.byYm.forEach((amt, ym) => {
+          const mb = ensureMonth(ym);
+          if (mb) {
+            mb.perk_allow = round2((mb.perk_allow || 0) + amt);
+            mb.earnings_m += amt;
+          }
+        });
+      });
+    }
+
     // 5. Salary disbursements (period payments vs post-cutoff advances)
     const salByStaffMap = new Map();
     salAll.forEach(p => {
@@ -57530,7 +60191,7 @@
 
     // 6. Finalize per-staff earnings, paid, remaining balance, advances & FIFO site allowance settlement
     const staffRows = Array.from(staffMap.values()).map(s => {
-      const rawEarn = s.base + s.att_ot_pay + s.trip_ot_pay + s.extras + s.reimb + s.site_allow - s.late_ded - s.abs_ded - s.ded;
+      const rawEarn = s.base + s.att_ot_pay + s.trip_ot_pay + s.extras + s.reimb + s.site_allow + s.perk_allow - s.late_ded - s.abs_ded - s.ded;
       const rawPaid = s.vouchers_paid + s.config_paid;
       // Earnings above are final. The share of the days cut off the end month now moves off Absence / Ded.
       // onto Base / Reimb.: base + reimb - abs_ded - ded is the same before and after.
@@ -57559,6 +60220,10 @@
       s.reimb = round2(s.reimb) || 0;
       s.ded = round2(s.ded) || 0;
       s.site_allow = round2(s.site_allow);
+      s.perk_allow = round2(s.perk_allow);
+      s.perk_usd = round2(s.perk_usd);
+      s.perk_lbp = Math.round(s.perk_lbp);
+      s.perk_days = Math.round(s.perk_days * 1000) / 1000;
       s.vouchers_paid = round2(s.vouchers_paid);
       s.config_paid = round2(s.config_paid);
       s.paid = round2(rawPaid);
@@ -58153,10 +60818,11 @@
     const monthMidDate = /^\d{4}-\d{2}$/.test(ym) ? `${ym}-15` : refTxDate;
     const fxRate = getLbpFxRate(monthMidDate, 'LBP');
     const coKey = norm(company);
-    const cacheKey = `${sk}|${coKey}|${ym}|${refTxDate}|${excludeSalId || ''}|${_skipPrev ? 1 : 0}|${_GLOBAL_RATES_REV}|${fxRate}`;
+    const perkSig = _getPerkPayIndex().sig;
+    const cacheKey = `${sk}|${coKey}|${ym}|${refTxDate}|${excludeSalId || ''}|${_skipPrev ? 1 : 0}|${_GLOBAL_RATES_REV}|${fxRate}|${perkSig}`;
     if (idx.posCache.has(cacheKey)) return idx.posCache.get(cacheKey);
 
-    const baseCacheKey = `${sk}|${coKey}|${ym}|${excludeSalId || ''}|${_GLOBAL_RATES_REV}|${fxRate}`;
+    const baseCacheKey = `${sk}|${coKey}|${ym}|${excludeSalId || ''}|${_GLOBAL_RATES_REV}|${fxRate}|${perkSig}`;
     let baseData = idx.monthPosBaseCache && idx.monthPosBaseCache.get(baseCacheKey);
     if (!baseData) {
       let profRefDate = monthMidDate;
@@ -58296,6 +60962,50 @@
         });
       }
 
+      // Perk amounts of the person's Policy & Perks Group for this month (the same calculation as the payroll
+      // register: per-day perks up to the data date, per-month perks pro-rated; Site Transport days the
+      // arrangement above already pays are left out).
+      let perkAllowUsd = 0;
+      let perkLines = [];
+      // Contracts decide the days (pending contracts are left out per contract below), as in the register.
+      if (/^\d{4}-\d{2}$/.test(ym) && _getPerkPayIndex().active) {
+        const { mStart, mEnd } = getPayrollMonthBounds(ym);
+        const perkCo = String(company || prof.contractCompany || prof.company || '').trim();
+        const perkCoN = norm(perkCo);
+        const perkEmps = (idx.empByStaff ? (idx.empByStaff.get(sk) || []) : (SEED.records.employments || []).filter(e => e && norm(e.staff) === sk))
+          .filter(e => e && !e.voided && !isPendingSalaryEmployment(e) && norm(e.company || 'WTC') === perkCoN);
+        const perkSpans = perkEmps.map(e => [String(e.start_date || '2025-01-01').slice(0, 10), String(e.end_date || '2030-12-31').slice(0, 10)]);
+        const claimed = new Set();
+        logArr.forEach(l => {
+          if (!l || l.voided || norm(l.company || perkCo) !== perkCoN) return;
+          const s0 = String(l.start_date || '2026-01-01').slice(0, 10);
+          const e0 = String(l.end_date || '2099-12-31').slice(0, 10);
+          const wS = s0 > mStart ? s0 : mStart;
+          const wE = e0 < mEnd ? e0 : mEnd;
+          if (wS > wE) return;
+          const dows = new Set();
+          ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].forEach((dk, di) => { if (l[dk]) dows.add(di); });
+          if (!dows.size) [1, 2, 3, 4, 5, 6].forEach(di => dows.add(di));
+          const [cy, cm, cd] = wS.split('-').map(Number);
+          const curC = new Date(Date.UTC(cy, cm - 1, cd));
+          const [qy, qm, qd] = wE.split('-').map(Number);
+          const endC = Date.UTC(qy, qm - 1, qd);
+          while (curC.getTime() <= endC) {
+            if (dows.has(curC.getUTCDay())) claimed.add(`${curC.getUTCFullYear()}-${String(curC.getUTCMonth() + 1).padStart(2, '0')}-${String(curC.getUTCDate()).padStart(2, '0')}`);
+            curC.setUTCDate(curC.getUTCDate() + 1);
+          }
+        });
+        if (perkCo && perkSpans.length) {
+          const perkPay = computeStaffPerkPay(staffName, perkCo, mStart, mEnd, {
+            spans: perkSpans,
+            dayCutoff: SEED_DATE < mEnd ? SEED_DATE : mEnd,
+            siteClaimed: claimed
+          });
+          perkAllowUsd = perkPay.total;
+          perkLines = perkPay.lines;
+        }
+      }
+
       // Historical fallback baseline if no contract exists
       const allStaffSals = sk ? (idx.salByStaff.get(sk) || []) : [];
       let histAvgMonthly = 0;
@@ -58313,7 +61023,7 @@
         }
       }
 
-      const netAttImpact = round2(otPay + extraUsd + siteAllowUsd - lateDed - absDed);
+      const netAttImpact = round2(otPay + extraUsd + siteAllowUsd + perkAllowUsd - lateDed - absDed);
       const monthNetEarned = prof.hasContract
         ? round2(Math.max(0, contractNetBase + netAttImpact))
         : round2(Math.max(0, histAvgMonthly + netAttImpact));
@@ -58329,7 +61039,7 @@
       baseData = {
         prof, baseSalary, reimbursement, contractDed, contractNetBase,
         attList, otHrs, otPay, lateHrs, lateDed, absDays, absDed, extraUsd, workedDays,
-        siteAllowUsd, primarySite, histAvgMonthly, netAttImpact, monthNetEarned,
+        siteAllowUsd, perkAllowUsd, perkLines, primarySite, histAvgMonthly, netAttImpact, monthNetEarned,
         vouchers, paidSoFar, remainingNet, remainingBase
       };
       if (idx.monthPosBaseCache) idx.monthPosBaseCache.set(baseCacheKey, baseData);
@@ -58338,7 +61048,7 @@
     const {
       prof, baseSalary, reimbursement, contractDed, contractNetBase,
       attList, otHrs, otPay, lateHrs, lateDed, absDays, absDed, extraUsd, workedDays,
-      siteAllowUsd, primarySite, histAvgMonthly, netAttImpact, monthNetEarned,
+      siteAllowUsd, perkAllowUsd, perkLines, primarySite, histAvgMonthly, netAttImpact, monthNetEarned,
       vouchers, paidSoFar, remainingNet, remainingBase
     } = baseData;
 
@@ -58428,6 +61138,8 @@
       extraUsd,
       siteAllowUsd,
       logUsd: siteAllowUsd,
+      perkAllowUsd: perkAllowUsd || 0,
+      perkLines: perkLines || [],
       flUsd: 0,
       primarySite,
       netAttImpact,
@@ -58776,7 +61488,7 @@
     if (typeof computeStaffMonthPayrollPosition === 'function') {
       try {
         const pos = computeStaffMonthPayrollPosition(c.staff, co, ym, todayISO());
-        if (pos) extras = round2((Number(pos.extraUsd) || 0) + (Number(pos.logUsd) || 0) + (Number(pos.flUsd) || 0));
+        if (pos) extras = round2((Number(pos.extraUsd) || 0) + (Number(pos.logUsd) || 0) + (Number(pos.perkAllowUsd) || 0) + (Number(pos.flUsd) || 0));
       } catch (_) { extras = 0; }
     }
     const since = String(c._backpay_first_on || c._backpay_on || '').slice(0, 10);
@@ -59441,6 +62153,18 @@
         empAll[i].package_usd = empContractPackageUsd(empAll[i], fxRate);
       }
     }
+    const _empCareerMap = new Map();
+    const _getEmpCareerTl = (stName, coName) => {
+      if (subMode !== 'contracts' || typeof buildStaffCareerTimeline !== 'function') return null;
+      const stKey = norm(stName || '');
+      if (!stKey) return null;
+      const coKey = coName ? norm(canonCompany(coName)) : '';
+      const cacheKey = `${coKey}|${stKey}`;
+      if (_empCareerMap.has(cacheKey)) return _empCareerMap.get(cacheKey);
+      const tl = buildStaffCareerTimeline(stName, { company: coName || '' });
+      _empCareerMap.set(cacheKey, tl || null);
+      return tl || null;
+    };
     const filteredEmpBase = subMode === 'contracts'
       ? (STATE.chipFilter === 'all' ? empAll : empAll.filter(e => {
           const ended = e.status === 'Ended' || (e.end_date && String(e.end_date) < today);
@@ -59449,6 +62173,22 @@
           if (STATE.chipFilter === 'ended_emp') return ended;
           if (STATE.chipFilter === 'freelance_emp') return /free|daily/i.test(String(e.type || ''));
           if (STATE.chipFilter === 'reimb_emp') return canShowAttDollars ? (empContractReimbUsd(e, fxRate) > 0 || empContractDedUsd(e, fxRate) > 0) : true;
+          if (STATE.chipFilter === 'rehired_emp') {
+            const tl = _getEmpCareerTl(e.staff, e.company || '');
+            const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+            return Boolean(c && c.gapBeforeDays > 0);
+          }
+          if (STATE.chipFilter === 'raised_emp') {
+            if (!canShowAttDollars) return true;
+            const tl = _getEmpCareerTl(e.staff, e.company || '');
+            const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+            return Boolean(c && c.pkgDeltaUsd != null && Math.abs(c.pkgDeltaUsd) > 0.01);
+          }
+          if (STATE.chipFilter === 'role_chg_emp') {
+            const tl = _getEmpCareerTl(e.staff, e.company || '');
+            const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+            return Boolean(c && c.roleChanged);
+          }
           if (STATE.chipFilter === 'app') return isAppRecord(e);
           return true;
         }))
@@ -60532,6 +63272,21 @@
       const pendingSalaryRows = empAll.filter(isPendingSalaryEmployment);
       const canSetPendingSal = canModifyData() || canEnterForm('employment') || canEnterForm('freelance');
       const reimbEmpCount = empAll.filter(e => empContractReimbUsd(e, fxRate) > 0 || empContractDedUsd(e, fxRate) > 0).length;
+      const rehiredEmpCount = empAll.filter(e => {
+        const tl = _getEmpCareerTl(e.staff, e.company || '');
+        const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+        return Boolean(c && c.gapBeforeDays > 0);
+      }).length;
+      const raisedEmpCount = canShowAttDollars ? empAll.filter(e => {
+        const tl = _getEmpCareerTl(e.staff, e.company || '');
+        const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+        return Boolean(c && c.pkgDeltaUsd != null && Math.abs(c.pkgDeltaUsd) > 0.01);
+      }).length : 0;
+      const roleChgEmpCount = empAll.filter(e => {
+        const tl = _getEmpCareerTl(e.staff, e.company || '');
+        const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+        return Boolean(c && c.roleChanged);
+      }).length;
       const flRowsAll = filterRecords(SEED.records.freelance_entries || []);
       const flSorted = sortRows(flRowsAll, 'pay_fl', 'date', 'desc');
       const flShown = flSorted.slice(0, shownCount('pay_fl'));
@@ -60558,9 +63313,9 @@
       const saActiveCount = saColFiltered.filter(sa => sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today)).length;
       const saWithEquipCount = saColFiltered.filter(sa => Boolean(sa.equipment)).length;
       const empRoleByKey = new Map();
-      const _pickEmpRole = (stName, coName, roleVal, isAct) => {
+      const _pickEmpRole = (stName, coName, roleVal, isAct, isSeed = false) => {
         const rClean = String(roleVal || '').trim();
-        if (!rClean || /^General Labour$/i.test(rClean)) return;
+        if (!rClean || (isSeed && /^General Labour$/i.test(rClean))) return;
         const sk = norm(stName || '');
         if (!sk) return;
         const ck = norm(coName || 'WTC');
@@ -60572,7 +63327,7 @@
       };
       saBase.forEach(sa => {
         const isAct = sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today);
-        _pickEmpRole(sa.staff, sa.company || 'WTC', sa.role, isAct);
+        _pickEmpRole(sa.staff, sa.company || 'WTC', sa.role, isAct, sa && sa.source === 'seed');
       });
       ((SEED.records && SEED.records.company_drivers) || []).forEach(cd => {
         if (!cd || cd.voided) return;
@@ -60609,6 +63364,9 @@
                 ${chip('ended_emp', `Ended (${empAll.length - activeEmpCount})`)}
                 ${chip('freelance_emp', `Freelance (${empAll.filter(e => /free|daily/i.test(String(e.type || ''))).length})`)}
                 ${(canShowAttDollars && reimbEmpCount) ? chip('reimb_emp', `With Reimb & Ded (${reimbEmpCount})`) : ''}
+                ${rehiredEmpCount ? chip('rehired_emp', `Returned (${rehiredEmpCount})`) : ''}
+                ${(canShowAttDollars && raisedEmpCount) ? chip('raised_emp', `Salary Changes (${raisedEmpCount})`) : ''}
+                ${roleChgEmpCount ? chip('role_chg_emp', `Role Changes (${roleChgEmpCount})`) : ''}
                 ${chip('app', 'App-entered')}
               </div>
             </div>
@@ -60649,12 +63407,14 @@
                     const stActive = empCf.status === stQfVal;
                     const pmQfVal = '=' + lbl;
                     const pmActive = empCf.permit_status === pmQfVal;
-                    const smRole = (smRec && smRec.role && !/^General Labour$/i.test(smRec.role)) ? smRec.role : '';
+                    const smRole = (smRec && smRec.role) ? smRec.role : '';
                     const empRoleHit = empRoleByKey.get(`${norm(e.company || 'WTC')}|${norm(e.staff || '')}`) || empRoleByKey.get(norm(e.staff || ''));
                     const empRole = e.role || smRole || (empRoleHit && empRoleHit.role) || '';
+                    const empTl = _getEmpCareerTl(e.staff, e.company || '');
+                    const careerBtn = `<button type="button" class="btn-xs staff-hr-pack-inline-btn emp-career-inline-btn" data-open-staff-career="1" data-staff="${esc(e.staff || '')}" data-co="${esc(e.company || '')}" data-ui-tip="Career, Salary &amp; Return-to-Work History" aria-label="Career, Salary &amp; Return-to-Work History">${ic('history')}${empTl && empTl.summary && empTl.summary.spellsCount > 1 ? `<span>${empTl.summary.spellsCount}×</span>` : ''}</button>`;
                     return `
                   <tr class="rrow ${ended ? 'is-ended-row' : (isPend ? 'pbi-row-amber' : '')}" data-rkey="employments" data-rid="${esc(e.id)}">
-                    <td>${wrapMonogramNameHtml(esc(e.staff), e.staff)}${appCell(e, 'employments')}${packBtn}</td>
+                    <td>${wrapMonogramNameHtml(esc(e.staff), e.staff)}${appCell(e, 'employments')}${packBtn}${careerBtn}</td>
                     <td>${coBadge(e.company)}</td>
                     <td>${empRole ? relLink('staff_roles', empRole) : '<span class="mu">—</span>'}</td>
                     <td>${esc(e.type || 'Staff')}</td>
@@ -60687,6 +63447,98 @@
             </table>
           </div>
         </div>
+
+        ${(() => {
+          const seenStaffCos = new Set();
+          const careerEvents = [];
+          filteredEmp.forEach(e => {
+            const stName = String(e.staff || '').trim();
+            if (!stName) return;
+            const coName = String(e.company || '').trim();
+            const ck = `${norm(canonCompany(coName))}|${norm(stName)}`;
+            if (seenStaffCos.has(ck)) return;
+            seenStaffCos.add(ck);
+            const tl = _getEmpCareerTl(stName, coName);
+            if (!tl || !Array.isArray(tl.events)) return;
+            tl.events.forEach(ev => {
+              if (ev && ev.date) careerEvents.push(Object.assign({ staff: tl.staffName || stName }, ev));
+            });
+          });
+          careerEvents.sort((a, b) => String(b.sortKey || b.date || '').localeCompare(String(a.sortKey || a.date || '')));
+          if (!careerEvents.length) return '';
+          const shownCareerEvents = careerEvents;
+          return `
+        <div class="panel-card" id="payCareerLedgerPanel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title"><span>CAREER, PAY &amp; RETURN-TO-WORK LOG (${fmtNum(careerEvents.length)} MILESTONES)</span></div>
+              <span class="ph-sub">Per-employee salary adjustments, role &amp; equipment changes, work stoppages, and returns to work</span>
+            </div>
+            <span class="panel-meta" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              ${exportBtn('payCareerLedgerPanel', 'Career_Pay_History')}
+            </span>
+          </div>
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>Staff</th>
+                  <th>Co.</th>
+                  <th>Date</th>
+                  <th>Milestone</th>
+                  <th>Role</th>
+                  <th class="r">Package / Delta</th>
+                  <th>Tenure / Break</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${shownCareerEvents.map(ev => {
+                  const evToneCls = ev.badgeTone === 'good'
+                    ? 'badge-ok'
+                    : (ev.badgeTone === 'info' ? 'badge-info' : (ev.badgeTone === 'warn' ? 'badge-warn' : (ev.badgeTone === 'brass' ? 'badge-brass' : 'badge-muted')));
+                  let pkgHtml = '<span class="mu cell-empty">—</span>';
+                  if (ev.recordTable === 'employments' && ev.eventType !== 'stopped_work') {
+                    if (!canShowAttDollars) {
+                      pkgHtml = '<span class="mu">Restricted</span>';
+                    } else if (ev.salaryPending) {
+                      pkgHtml = '<span class="badge badge-warn">Salary Pending</span>';
+                    } else if (ev.pkgUsd != null) {
+                      const deltaStr = (ev.pkgDeltaUsd != null && Math.abs(ev.pkgDeltaUsd) > 0.01)
+                        ? `<div class="career-sub-meta ${ev.pkgDeltaUsd > 0 ? 'is-up' : 'is-down'}">${ev.pkgDeltaUsd > 0 ? '+' : '-'}${fmtUSD(Math.abs(ev.pkgDeltaUsd), 2)}${ev.pkgDeltaPct != null ? ` (${ev.pkgDeltaPct > 0 ? '+' : ''}${fmtNum(ev.pkgDeltaPct, 1)}%)` : ''}</div>`
+                        : '';
+                      pkgHtml = `<strong>${fmtUSD(ev.pkgUsd, 2)}${ev.payType === 'Daily' ? '/d' : '/mo'}</strong>${deltaStr}`;
+                    }
+                  }
+                  let tenureHtml = '<span class="mu cell-empty">—</span>';
+                  if (ev.eventType === 'rehired' && ev.breakLabel) {
+                    tenureHtml = `<span class="badge badge-warn">Returned after ${esc(ev.breakLabel)}</span>`;
+                  } else if (ev.eventType === 'stopped_work') {
+                    tenureHtml = ev.breakLabel
+                      ? `<span class="badge badge-muted">${esc(ev.breakLabel)} away</span>`
+                      : (ev.workedLabel ? `<span class="career-sub-meta">Worked ${esc(ev.workedLabel)}</span>` : '<span class="mu cell-empty">—</span>');
+                  } else if (ev.workedLabel) {
+                    tenureHtml = `<span data-i18n-audit="1">${esc(ev.workedLabel)}</span>`;
+                  }
+                  const rowAttrs = ev.recordId
+                    ? `data-rkey="${esc(ev.recordTable || 'employments')}" data-rid="${esc(ev.recordId)}"`
+                    : `data-open-staff-career="1" data-staff="${esc(ev.staff || '')}" data-co="${esc(ev.company || '')}"`;
+                  return `
+                <tr class="rrow ${ev.ended ? 'is-ended-row' : ''}" ${rowAttrs}>
+                  <td>${wrapMonogramNameHtml(esc(ev.staff), ev.staff)}</td>
+                  <td>${ev.company ? coBadge(ev.company) : '<span class="mu cell-empty">—</span>'}</td>
+                  <td class="mono">${esc(fmtDateDMY(ev.date))}</td>
+                  <td><span class="badge ${evToneCls}">${esc(ev.badgeLabel)}</span></td>
+                  <td>${ev.role ? `<div><b>${esc(ev.role)}</b></div>` : ''}${ev.detail ? `<div class="career-sub-meta">${esc(ev.detail)}</div>` : ''}${ev.equipTo ? `<div class="career-sub-meta"><span data-i18n-audit="1">Unit</span>: <span data-no-i18n="1">${esc(ev.equipFrom ? `${ev.equipFrom} / ${ev.equipTo}` : ev.equipTo)}</span></div>` : ''}${ev.noteText ? `<div class="career-sub-meta" data-no-i18n="1">${esc(ev.noteText)}</div>` : ''}${(!ev.role && !ev.detail && !ev.equipTo && !ev.noteText) ? '<span class="mu cell-empty">—</span>' : ''}</td>
+                  <td class="r">${pkgHtml}</td>
+                  <td>${tenureHtml}</td>
+                </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+          `;
+        })()}
 
         <div class="panel-card" id="payRoleEquipLogPanel">
           <div class="panel-head">
@@ -60929,13 +63781,14 @@
           </div>
         </div>
         ${renderPayrollCutoffBarHtml('payrollCutoffBar', filteredStaff, { actionsHtml: exportBtn('payStaffRegPanel', 'Payroll_By_Staff') })}
+        ${canShowAttDollars ? renderPerkPostingNoteHtml(Array.from(new Set(filteredStaff.map(r => r.company).filter(Boolean)))) : ''}
         ${renderColFilterBar('pay_staff')}
         <div class="table-wrap">
           <table class="ledger-table">
             <thead>
               <tr>
                 ${th('pay_staff', 'Staff Member', 'staff')}${th('pay_staff', 'Co.', 'company')}${th('pay_staff', 'Status', 'status')}
-                ${canShowAttDollars ? `${th('pay_staff', 'Base ($)', 'base', 'r')}${th('pay_staff', 'Reimb. ($)', 'reimb', 'r' + zeroColCls('pay_staff', 'reimb', filteredStaff))}` : ''}${th('pay_staff', 'OT Hrs', 'ot_hrs', 'r' + zeroColCls('pay_staff', 'ot_hrs', filteredStaff, r => r.ot_hrs || (canShowAttDollars ? r.att_ot_pay : 0)))}${canShowAttDollars ? `${th('pay_staff', 'Shift OT ($)', 'att_ot_pay', 'r' + zeroColCls('pay_staff', 'att_ot_pay', filteredStaff, r => r.att_ot_pay || r.ot_hrs))}${th('pay_staff', 'Driver OT ($)', 'trip_ot_pay', 'r' + zeroColCls('pay_staff', 'trip_ot_pay', filteredStaff, r => r.trip_ot_pay || r.trip_ot_cnt))}${th('pay_staff', 'Site Transp.', 'site_allow', 'r' + zeroColCls('pay_staff', 'site_allow', filteredStaff))}` : ''}
+                ${canShowAttDollars ? `${th('pay_staff', 'Base ($)', 'base', 'r')}${th('pay_staff', 'Reimb. ($)', 'reimb', 'r' + zeroColCls('pay_staff', 'reimb', filteredStaff))}` : ''}${th('pay_staff', 'OT Hrs', 'ot_hrs', 'r' + zeroColCls('pay_staff', 'ot_hrs', filteredStaff, r => r.ot_hrs || (canShowAttDollars ? r.att_ot_pay : 0)))}${canShowAttDollars ? `${th('pay_staff', 'Shift OT ($)', 'att_ot_pay', 'r' + zeroColCls('pay_staff', 'att_ot_pay', filteredStaff, r => r.att_ot_pay || r.ot_hrs))}${th('pay_staff', 'Driver OT ($)', 'trip_ot_pay', 'r' + zeroColCls('pay_staff', 'trip_ot_pay', filteredStaff, r => r.trip_ot_pay || r.trip_ot_cnt))}${th('pay_staff', 'Site Transp.', 'site_allow', 'r' + zeroColCls('pay_staff', 'site_allow', filteredStaff))}${th('pay_staff', 'Perks ($)', 'perk_allow', 'r' + zeroColCls('pay_staff', 'perk_allow', filteredStaff))}` : ''}
                 ${th('pay_staff', 'Late Hrs', 'late_hrs', 'r' + zeroColCls('pay_staff', 'late_hrs', filteredStaff, r => r.late_hrs || (canShowAttDollars ? r.late_ded : 0)))}${canShowAttDollars ? th('pay_staff', 'Lateness ($)', 'late_ded', 'r' + zeroColCls('pay_staff', 'late_ded', filteredStaff, r => r.late_ded || r.late_hrs)) : ''}${th('pay_staff', 'Absent Days', 'absent_days', 'r' + zeroColCls('pay_staff', 'absent_days', filteredStaff, r => r.absent_days || r.gap_days || r.unacc_vac_days || (canShowAttDollars ? r.abs_ded : 0)))}${canShowAttDollars ? `${th('pay_staff', 'Absence ($)', 'abs_ded', 'r' + zeroColCls('pay_staff', 'abs_ded', filteredStaff, r => r.abs_ded || r.absent_days || r.gap_days || r.unacc_vac_days))}${th('pay_staff', 'Ded. ($)', 'ded', 'r' + zeroColCls('pay_staff', 'ded', filteredStaff))}${th('pay_staff', 'Earnings ($)', 'earnings', 'r')}${th('pay_staff', 'Paid ($)', 'paid', 'r')}${th('pay_staff', 'Rem. ($)', 'balance', 'r')}${th('pay_staff', 'Advances ($)', 'advances', 'r' + zeroColCls('pay_staff', 'advances', filteredStaff))}` : ''}
               </tr>
             </thead>
@@ -60952,21 +63805,21 @@
                     ? ` · Month in progress: ${fmtNum(r.cap_days, 0)} of ${fmtNum(r.cap_month_days, 0)} days still ahead, full month base ${fmtUSD(r.cap_full_base, 2)}`
                     : ` · Period ends mid-month: ${fmtNum(r.cap_days, 0)} of ${fmtNum(r.cap_month_days, 0)} days after the period end, full month base ${fmtUSD(r.cap_full_base, 2)}`) : ''}`)}"` : ''}>${r.salary_pending && r.base === 0 ? '<span class="badge badge-warn">Pending ($0.00)</span>' : fmtUSD(r.base, 2)}</td><td class="r">${r.reimb ? fmtUSD(r.reimb, 2) : '<span class="mu">—</span>'}</td>` : ''}
                   <td class="r">${r.ot_hrs ? fmtNum(r.ot_hrs, 1) : '<span class="mu">—</span>'}</td>
-                  ${canShowAttDollars ? `<td class="r">${r.att_ot_pay ? fmtUSD(r.att_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r"${r.trip_ot_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.trip_ot_cnt, 0)} night OT trips (${fmtNum(r.sales_ot_trips || 0, 0)} Sales · ${fmtNum(r.raw_ot_trips || 0, 0)} Material)`)}"` : ''}>${r.trip_ot_pay ? fmtUSD(r.trip_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.site_allow ? fmtUSD(r.site_allow, 2) : '<span class="mu">—</span>'}</td>` : ''}
+                  ${canShowAttDollars ? `<td class="r">${r.att_ot_pay ? fmtUSD(r.att_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r"${r.trip_ot_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.trip_ot_cnt, 0)} night OT trips (${fmtNum(r.sales_ot_trips || 0, 0)} Sales · ${fmtNum(r.raw_ot_trips || 0, 0)} Material)`)}"` : ''}>${r.trip_ot_pay ? fmtUSD(r.trip_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.site_allow ? fmtUSD(r.site_allow, 2) : '<span class="mu">—</span>'}</td><td class="r"${r.perk_allow ? ` data-ui-tip="${esc(describePerkPayLines(r.perk_lines))}"` : ''}>${r.perk_allow ? fmtUSD(r.perk_allow, 2) : '<span class="mu">—</span>'}</td>` : ''}
                   <td class="r">${r.late_hrs ? fmtNum(r.late_hrs, 1) : '<span class="mu">—</span>'}</td>
                   ${canShowAttDollars ? `<td class="r">${r.late_ded ? fmtUSD(r.late_ded, 2) : '<span class="mu">—</span>'}</td>` : ''}
                   <td class="r"${(r.gap_days > 0 || r.unacc_vac_days > 0) ? ` data-ui-tip="${esc(canShowAttDollars ? `${fmtNum(r.rec_absent_days, 1)}d recorded absence${r.gap_days > 0 ? ` (${fmtNum(r.gap_days, 0)}d contract start/end gap deducted in Absence $)` : ''}${r.unacc_vac_days > 0 ? ` (${fmtNum(r.unacc_vac_days, 1)}d vacation over the yearly allowance deducted in Absence $)` : ''}` : `${fmtNum(r.rec_absent_days, 1)}d recorded absence`)}"` : ''}>${r.absent_days ? fmtNum(r.absent_days, 1) : '<span class="mu">—</span>'}</td>
-                  ${canShowAttDollars ? `<td class="r">${r.abs_ded ? fmtUSD(r.abs_ded, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.ded ? fmtUSD(r.ded, 2) : '<span class="mu">—</span>'}</td><td class="r"${(r.reimb || r.extras || r.ded) ? ` data-ui-tip="${esc(`Base: ${fmtUSD(r.base, 2)} · Reimb: +${fmtUSD(r.reimb, 2)} · Extras: ${fmtSignedUSD(r.extras, 2)} · Reimb Ded: -${fmtUSD(r.ded, 2)}`)}"` : ''}><strong>${fmtUSD(r.earnings, 2)}</strong></td><td class="r"${r.config_paid ? ` data-ui-tip="${esc(`Vouchers: ${fmtUSD(r.vouchers_paid, 2)} · Opening Config: ${fmtUSD(r.config_paid, 2)}`)}"` : ''}><strong>${fmtUSD(r.paid, 2)}</strong></td><td class="r ${r.balance < 0 ? 'pbi-neg' : ''}"${lbpNote ? ` data-ui-tip="${esc(lbpNote)}"` : ''}><strong>${fmtUSD(r.balance, 2)}</strong></td><td class="r"${r.advance_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.advance_cnt, 0)} post-cutoff advance voucher(s)`)}"` : ''}>${r.advances ? `<span class="badge badge-brass">${fmtUSD(r.advances, 2)}</span>` : '<span class="mu">—</span>'}</td>` : ''}
+                  ${canShowAttDollars ? `<td class="r">${r.abs_ded ? fmtUSD(r.abs_ded, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.ded ? fmtUSD(r.ded, 2) : '<span class="mu">—</span>'}</td><td class="r"${(r.reimb || r.extras || r.ded || r.perk_allow) ? ` data-ui-tip="${esc(`Base: ${fmtUSD(r.base, 2)} · Reimb: +${fmtUSD(r.reimb, 2)} · Extras: ${fmtSignedUSD(r.extras, 2)}${r.perk_allow ? ` · Perks: +${fmtUSD(r.perk_allow, 2)}` : ''} · Reimb Ded: -${fmtUSD(r.ded, 2)}`)}"` : ''}><strong>${fmtUSD(r.earnings, 2)}</strong></td><td class="r"${r.config_paid ? ` data-ui-tip="${esc(`Vouchers: ${fmtUSD(r.vouchers_paid, 2)} · Opening Config: ${fmtUSD(r.config_paid, 2)}`)}"` : ''}><strong>${fmtUSD(r.paid, 2)}</strong></td><td class="r ${r.balance < 0 ? 'pbi-neg' : ''}"${lbpNote ? ` data-ui-tip="${esc(lbpNote)}"` : ''}><strong>${fmtUSD(r.balance, 2)}</strong></td><td class="r"${r.advance_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.advance_cnt, 0)} post-cutoff advance voucher(s)`)}"` : ''}>${r.advances ? `<span class="badge badge-brass">${fmtUSD(r.advances, 2)}</span>` : '<span class="mu">—</span>'}</td>` : ''}
                 </tr>`;
-              }).join('') || emptyRow(canShowAttDollars ? 18 : 6, 'No staff records match filter')}
-              ${showMoreRow('pay_staff', filteredStaff.length, canShowAttDollars ? 18 : 6)}
+              }).join('') || emptyRow(canShowAttDollars ? 19 : 6, 'No staff records match filter')}
+              ${showMoreRow('pay_staff', filteredStaff.length, canShowAttDollars ? 19 : 6)}
             </tbody>
             <tfoot>
               <tr>
                 <td colspan="3">TOTAL (${fmtNum(filteredStaff.length)} ${statusMode === 'all' ? '' : statusMode.toUpperCase() + ' '}STAFF)</td>
                 ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.base, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + (r.reimb || 0), 0), 2)}</td>` : ''}
                 <td class="r">${fmtNum(filteredStaff.reduce((a, r) => a + r.ot_hrs, 0), 1)}</td>
-                ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.att_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.trip_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(totalSiteAllow, 2)}</td>` : ''}
+                ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.att_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.trip_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(totalSiteAllow, 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + (r.perk_allow || 0), 0), 2)}</td>` : ''}
                 <td class="r">${fmtNum(filteredStaff.reduce((a, r) => a + r.late_hrs, 0), 1)}</td>
                 ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.late_ded, 0), 2)}</td>` : ''}
                 <td class="r">${fmtNum(filteredStaff.reduce((a, r) => a + r.absent_days, 0), 1)}</td>
@@ -60979,7 +63832,7 @@
 
       ${driverOtPanelHtml}
 
-      ${!canShowAttDollars ? '' : `<div class="panel-card" id="payUnmatchedPanel">
+      ${!canShowAttDollars ? '' : `<div class="panel-card" id="payUnmatchedPanel" data-keep-cols="1">
         <div class="panel-head">
           <div>
             <div class="panel-title"><span>UNMATCHED SALARY DISBURSEMENTS &amp; CONTRACT COVERAGE AUDIT (${fmtNum(filteredUnmatched.length)} STAFF · ${fmtUSD(unmatchedUsd, 2)})</span></div>
@@ -72952,7 +75805,20 @@
       { id: 'MEM-2026-006', company: 'La Una', member: 'Gourmet Circle VIP (12 Cards)', unit: 'Private Cellar Locker #L-03', season: 'Annual 2026', start_date: '2026-01-01', end_date: '2026-12-31', contract_usd: 18000, paid_usd: 18000, balance_usd: 0, due_date: '2026-02-01', status: 'Paid in Full', notes: 'Corporate dining & private cellar membership' },
       { id: 'MEM-2026-007', company: 'Platinum', member: 'Levant Executive Group', unit: 'Penthouse Suite #PT-01', season: 'Annual 2026', start_date: '2026-01-01', end_date: '2026-12-31', contract_usd: 42000, paid_usd: 34000, balance_usd: 8000, due_date: '2026-09-01', status: 'Overdue Arrears', notes: 'Remaining corporate hospitality retainer balance' }
     ]);
-    const mergedMemRows = _filterVoidedDomainRows('hsp_memberships', mergeCustomOverSeededRows(membershipRows, getIndustryCustomRows('hsp_memberships'), 'hsp_memberships'));
+    const mergedMemRows = _filterVoidedDomainRows('hsp_memberships', mergeCustomOverSeededRows(membershipRows, getIndustryCustomRows('hsp_memberships'), 'hsp_memberships')).map(r => {
+      const p = r && r.id ? getIndustryWorkflowPatch('hsp_memberships', r.id) : null;
+      if (!p) return r;
+      const cur = Object.assign({}, r, p);
+      const cont = round2(Math.max(0, Number(cur.contract_usd || 0)));
+      const paid = round2(Math.max(0, Number(cur.paid_usd || 0)));
+      const bal = Math.max(0, round2(cont - paid));
+      return Object.assign(cur, {
+        contract_usd: cont,
+        paid_usd: paid,
+        balance_usd: bal,
+        status: bal <= 0.005 ? 'Paid in Full' : (p.status || cur.status || 'Partial / Active')
+      });
+    });
     const scopedMemRows = mergedMemRows.filter(r => activeNames.has(r.company) && hspPm.matchSpan(r.start_date, r.end_date));
     membershipRows.length = 0; membershipRows.push(...scopedMemRows);
 
@@ -73703,22 +76569,28 @@
               </tr>
             </thead>
             <tbody>
-              ${(() => { const _seenMemWa = new Set(); return shownMem.length ? shownMem.map(r => {
+              ${(() => {
+                const _seenMemWa = new Set();
+                const canSettleHspMem = Boolean(!STATE.kioskLocked && canHspMemBooks && canEnterAny() && canEnterDomainForm('hsp_memberships') && !canModifyTextOnly());
+                return shownMem.length ? shownMem.map(r => {
                 const _mk = norm(r.member);
                 const _dupMem = _seenMemWa.has(_mk);
                 if (_mk) _seenMemWa.add(_mk);
+                const hspSettleSpec = (canSettleHspMem && Number(r.balance_usd || 0) > 0.005)
+                  ? { kind: 'hsp_memberships', co: r.company, unit: r.unit, ref: r.season, rowId: r.id, openUsd: r.balance_usd, canSettle: true }
+                  : null;
                 return `
                 <tr class="rrow" data-ind-row-tbl="hsp_memberships" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                   <td class="mono"><strong>${esc(r.id)}</strong>${renderDomainRowAttBadgeHtml('hsp_memberships', r.id)}</td>
                   <td${coStyle}>${coBadge(r.company)}</td>
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.member), r.member)}${renderCustStmtActionsHtml(r.member, 'hspMembershipsPanel', canHspMemBooks)}${memF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.member, rowCo: r.company, ind: 'Hospitality & Resorts', panelId: 'hspMembershipsPanel', landlineRaw: hspWaDir ? hspWaDir.landline(r.member) : '', duplicateInPanel: _dupMem }) : ''}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.member), r.member)}${renderCustStmtActionsHtml(r.member, 'hspMembershipsPanel', canHspMemBooks, hspSettleSpec)}${memF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.member, rowCo: r.company, ind: 'Hospitality & Resorts', panelId: 'hspMembershipsPanel', landlineRaw: hspWaDir ? hspWaDir.landline(r.member) : '', duplicateInPanel: _dupMem }) : ''}</td>
                   <td>${esc(r.unit)}</td>
                   <td class="mono">${esc(r.season)}</td>
                   <td class="r mono"><strong>${fmtUSD(r.contract_usd, 2)}</strong></td>
                   <td class="r mono ${canHspMemBooks ? 'good' : ''}">${canHspMemBooks ? fmtUSD(r.paid_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                   <td class="r mono ${canHspMemBooks ? (r.balance_usd > 0 ? 'warn' : 'good') : ''}">${canHspMemBooks ? `<strong>${fmtUSD(r.balance_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                   <td class="mono">${esc(fmtDateDMY(r.due_date))}</td>
-                  <td><span class="badge ${r.status === 'Overdue Arrears' ? 'badge-crit' : (r.balance_usd > 0 ? 'badge-warn' : 'badge-good')}">${esc(r.status)}</span>${(canHspMemBooks && r.balance_usd > 0) ? ` <button type="button" class="btn-ind-wf" data-ind-workflow="hsp_mem_collect" data-wf-id="${esc(r.id)}" data-wf-co="${esc(r.company)}" data-wf-member="${esc(r.member)}" data-wf-unit="${esc(r.unit)}" data-wf-season="${esc(r.season)}" data-wf-contract="${r.contract_usd}">Collect</button>` : ''}</td>
+                  <td><span class="badge ${r.status === 'Overdue Arrears' ? 'badge-crit' : (r.balance_usd > 0 ? 'badge-warn' : 'badge-good')}">${esc(r.status)}</span>${(canSettleHspMem && r.balance_usd > 0) ? ` <button type="button" class="btn-ind-wf" data-ind-workflow="hsp_mem_collect" data-wf-id="${esc(r.id)}" data-wf-co="${esc(r.company)}" data-wf-member="${esc(r.member)}" data-wf-unit="${esc(r.unit)}" data-wf-season="${esc(r.season)}" data-wf-contract="${r.contract_usd}">Collect</button>` : ''}</td>
                   <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis">${esc(r.notes)}</td>
                 </tr>`;
               }).join('') : emptyRow(11, 'No seasonal memberships match current filter'); })()}
@@ -75477,19 +78349,29 @@
                 </tr>
               </thead>
               <tbody>
-                ${(() => { const _seenTrdArWa = new Set(); return shownAr.length ? shownAr.map(r => {
+                ${(() => {
+                  const _seenTrdArWa = new Set();
+                  const canSettleTrd = Boolean(!STATE.kioskLocked && canTrdSalBooks && canEnterAny() && canEnterDomainForm('trd_receipts') && !canModifyTextOnly());
+                  return shownAr.length ? shownAr.map(r => {
                   const _tk = norm(r.customer);
                   const _dupTrdAr = _seenTrdArWa.has(_tk);
                   if (_tk) _seenTrdArWa.add(_tk);
+                  const trdProf = (canTrdSalBooks && Number(r.gross_ar_usd || 0) > 0.005) ? getLiveCustomerArAndAdvanceProfile(r.customer, r.company) : null;
+                  const trdSettleSpec = (canSettleTrd && Number(r.gross_ar_usd || 0) > 0.005)
+                    ? { kind: 'trd_receipts', co: r.company, openUsd: r.gross_ar_usd, canSettle: true }
+                    : null;
+                  const sisAdvTrdHtml = (trdProf && trdProf.sisterAdvanceUsd > 0.005)
+                    ? `<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Sister Entity Adv</span><span data-no-i18n="1">: ${fmtUSD(trdProf.sisterAdvanceUsd, 2)}</span></div>`
+                    : '';
                   return `
                   <tr class="rrow" data-ind-row-tbl="trd_receivables" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company || '')}">
                     <td class="mono"><strong>${esc(r.id)}</strong></td>
                     <td${coStyle}>${coBadge(r.company)}</td>
-                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.customer), r.customer)}${renderCustStmtActionsHtml(r.customer, 'trdReceivablesPanel', canTrdSalBooks)}${arF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.customer, rowCo: r.company, ind: 'Automotive & Heavy Trading', panelId: 'trdReceivablesPanel', landlineRaw: trdCustWaDir ? trdCustWaDir.landline(r.customer) : '', duplicateInPanel: _dupTrdAr }) : ''}</td>
+                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.customer), r.customer)}${renderCustStmtActionsHtml(r.customer, 'trdReceivablesPanel', canTrdSalBooks, trdSettleSpec)}${arF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.customer, rowCo: r.company, ind: 'Automotive & Heavy Trading', panelId: 'trdReceivablesPanel', landlineRaw: trdCustWaDir ? trdCustWaDir.landline(r.customer) : '', duplicateInPanel: _dupTrdAr }) : ''}</td>
                     <td class="r mono">${fmtUSD(r.invoiced_ttc, 2)}</td>
                     <td class="r mono">${canTrdSalBooks ? fmtUSD(r.settled_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono ${canTrdSalBooks && r.gross_ar_usd > 0 ? 'warn' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.gross_ar_usd, 2)}</strong>${renderArSentSubLabelHtml({ canBooks: canTrdSalBooks, openArUsd: r.gross_ar_usd, hasSentMark: r.has_sent_mark, sentThrough: r.sent_through, unconfirmedArUsd: r.unconfirmed_ar_usd, isChipActive: arF === 'unconfirmed_ar', isInternal: trdIsInternalCust(r.customer, r) })}` : '<span class="muted">Restricted</span>'}</td>
-                    <td class="r mono ${canTrdSalBooks && r.advance_usd > 0 ? 'good' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.advance_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                    <td class="r mono ${canTrdSalBooks && r.advance_usd > 0 ? 'good' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.advance_usd, 2)}</strong>${sisAdvTrdHtml}` : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canTrdSalBooks ? (r.dso_days > 0 ? `${r.dso_days.toFixed(1)}d` : '—') : '<span class="muted">Restricted</span>'}</td>
                     <td class="mono">${canTrdSalBooks ? (r.promise_date && r.promise_date !== '—' ? esc(fmtDateDMY(r.promise_date)) : '<span class="mu">—</span>') : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canTrdSalBooks ? (r.promise_usd > 0 ? fmtUSD(r.promise_usd, 2) : '—') : '<span class="muted">Restricted</span>'}</td>
@@ -76747,7 +79629,7 @@
 
       return `
         ${kpiHtml}
-        <div class="panel-card" id="trdReconPanel">
+        <div class="panel-card" id="trdReconPanel" data-keep-cols="1">
           <div class="panel-head" style="flex-wrap:wrap;gap:8px">
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
               <div class="panel-title"><span>${ic('trd_recon')} LIVE APP VS. HISTORICAL PARALLEL-RUN RECONCILIATION (${fmtNum(filteredRec.length)})</span></div>
@@ -77171,12 +80053,22 @@
             inv.status = inv.open_ar_usd <= 0.005 ? 'Paid' : (inv.collected_usd > 0.005 ? 'Partial' : 'Open');
             rem = round2(rem - take);
           });
-          if (rem > 0.005 && !isSeededRct) {
-            rc.allocated_inv_usd = round2(Math.max(0, curAlloc - rem));
-            rc._overDiscountFlag = Number(rc.discount_usd || 0) > rc.allocated_inv_usd + 0.005;
-            const cashAllocatedPart = Math.max(0, round2(rc.allocated_inv_usd - Number(rc.discount_usd || 0)));
-            rc.unallocated_adv_usd = Math.max(0, round2(Number(rc.gross_usd || 0) - cashAllocatedPart - Number(rc.deposit_gl4196_usd || 0)));
-            rc.status = rc.unallocated_adv_usd > 0.005 ? 'Advance Pool' : 'Allocated';
+          if (rem > 0.005) {
+            if (!isSeededRct) {
+              rc.allocated_inv_usd = round2(Math.max(0, curAlloc - rem));
+              rc._overDiscountFlag = Number(rc.discount_usd || 0) > rc.allocated_inv_usd + 0.005;
+              const cashAllocatedPart = Math.max(0, round2(rc.allocated_inv_usd - Number(rc.discount_usd || 0)));
+              rc.unallocated_adv_usd = Math.max(0, round2(Number(rc.gross_usd || 0) - cashAllocatedPart - Number(rc.deposit_gl4196_usd || 0)));
+              rc.status = rc.unallocated_adv_usd > 0.005 ? 'Advance Pool' : 'Allocated';
+            } else {
+              const nextClamped = round2(Math.max(baseAlloc, curAlloc - rem));
+              const reclaim = round2(curAlloc - nextClamped);
+              if (reclaim > 0.005) {
+                rc.allocated_inv_usd = nextClamped;
+                rc.unallocated_adv_usd = round2(Math.max(0, Number(rc.unallocated_adv_usd || 0) + reclaim));
+                rc.status = rc.unallocated_adv_usd > 0.005 ? 'Advance Pool' : 'Allocated';
+              }
+            }
           }
         } else {
           let remBack = Math.abs(delta);
@@ -77702,6 +80594,9 @@
       const sumTtc = filteredInv.reduce((a, r) => a + r.amount_ttc_usd, 0);
       const sumCol = filteredInv.reduce((a, r) => a + r.collected_usd, 0);
       const sumAr = filteredInv.reduce((a, r) => a + r.open_ar_usd, 0);
+      const canSettleReInv = Boolean(!STATE.kioskLocked && canReLBooks && canEnterAny() && canEnterDomainForm('re_receipts') && !canModifyTextOnly());
+      const reInvAdvMap = canReLBooks ? computeReTenantUnappliedAdvanceMap(data) : new Map();
+      const _seenReAdvNote = new Set();
       return `
         ${bannerHtml}
         ${renderRePhase3BillingQueueHtml(data, { submode: 'invoicing', canBooks: canReLBooks, canTax: canReLTax, hideCo })}
@@ -77753,19 +80648,26 @@
                   const mofPillHtml = (mofSt && (mofSt.missingMof || mofSt.dupHolder))
                     ? `<div><button type="button" class="badge badge-warn re-mof-missing-pill no-print" data-fix-party-mof="${esc(r.tenant)}" data-party-role="customer">${mofSt.dupHolder ? 'Duplicate MoF VAT #' : 'MoF VAT # Needed'}</button></div>`
                     : '';
+                  const reAdvKey = `${norm(r.company || '')}::${norm(resolvePartyAtReadForInd('Real Estate & Property', 'customer', r.tenant || '', r.company || '', r.date || ''))}`;
+                  const reAdvHit = canReLBooks && Number(r.open_ar_usd || 0) > 0.005 ? reInvAdvMap.get(reAdvKey) : null;
+                  const showReAdvNote = Boolean(reAdvHit && reAdvHit.unappliedAdvUsd > 0.005 && !_seenReAdvNote.has(reAdvKey));
+                  if (showReAdvNote) _seenReAdvNote.add(reAdvKey);
+                  const reAdvSubHtml = showReAdvNote
+                    ? `<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Advance Credit</span><span data-no-i18n="1">: ${fmtUSD(reAdvHit.unappliedAdvUsd, 2)}</span></div>`
+                    : '';
                   return `
                   <tr class="rrow" data-ind-row-tbl="re_invoicing" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                     <td class="mono"><strong>${esc(r.id)}</strong>${invPrintBtn}${renderDomainRowAttBadgeHtml('re_invoicing', r.id)}</td>
                     <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
                     <td class="mono">${esc(r.tax_seq)}</td>
-                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.tenant), r.tenant)}${renderCustStmtActionsHtml(r.tenant, 'reInvoicingPanel', canReLBooks)}${mofPillHtml}<div class="muted" style="font-size:11px">${esc(r.audit_note)}</div>${reInvF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.tenant, rowCo: r.company, ind: 'Real Estate & Property', panelId: 'reInvoicingPanel', landlineRaw: reCustWaDir ? reCustWaDir.landline(r.tenant) : '', duplicateInPanel: _dupReInv }) : ''}</td>
+                    <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.tenant), r.tenant)}${renderCustStmtActionsHtml(r.tenant, 'reInvoicingPanel', canReLBooks, (canSettleReInv && Number(r.open_ar_usd || 0) > 0.005) ? { kind: 're_receipts', co: r.company, prop: r.property, ref: r.tax_seq || r.id, rowId: r.id, openUsd: r.open_ar_usd, canSettle: true } : null)}${mofPillHtml}<div class="muted" style="font-size:11px">${esc(r.audit_note)}</div>${reInvF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.tenant, rowCo: r.company, ind: 'Real Estate & Property', panelId: 'reInvoicingPanel', landlineRaw: reCustWaDir ? reCustWaDir.landline(r.tenant) : '', duplicateInPanel: _dupReInv }) : ''}</td>
                     <td>${esc(r.period)}</td>
                     <td class="r mono">${canReLTax ? fmtUSD(r.net_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canReLTax ? fmtUSD(r.vat_usd, 2) : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono"><strong>${fmtUSD(r.amount_ttc_usd, 2)}</strong></td>
                     <td class="r mono">${canReLBooks ? fmtUSD(r.collected_usd, 2) : '<span class="muted">Restricted</span>'}</td>
-                    <td class="r mono ${canReLBooks && r.open_ar_usd > 0 ? 'crit' : ''}">${canReLBooks ? `<strong>${fmtUSD(r.open_ar_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                    <td class="r mono ${canReLBooks && r.open_ar_usd > 0 ? 'crit' : ''}">${canReLBooks ? `<strong>${fmtUSD(r.open_ar_usd, 2)}</strong>${reAdvSubHtml}` : '<span class="muted">Restricted</span>'}</td>
                     <td><span class="badge ${r.status === 'Paid' ? 'badge-good' : ((r.status === 'Partial' || r.status === 'Open') ? 'badge-warn' : 'badge-crit')}">${esc(r.status)}</span></td>
                   </tr>`;
                 }).join('') : emptyRow(hideCo ? 11 : 12, 'No period rent invoices match current filter'); })()}
@@ -79194,7 +82096,35 @@
   // REAL ESTATE PHASE 3A — 30-DAY PRE-DUE, STEPPED ESCALATIONS, 1-CLICK BILLING & WHATSAPP NOTICE
   // ============================================================================
   const _rePhase3BillInFlight = new Set();
+  const _rePhase3AdvInFlight = new Set();
   let _reTenantNoticeState = null;
+
+  function computeReTenantUnappliedAdvanceMap(reData) {
+    const out = new Map();
+    const rows = (reData && Array.isArray(reData.receipts)) ? reData.receipts : [];
+    rows.forEach(rc => {
+      if (!rc || rc.voided || rc.voided_at) return;
+      if (String(rc.id || '').trim().toUpperCase() === 'RCT-IRAQ-TR01' || /remittance pool/i.test(String(rc.type || ''))) return;
+      const adv = round2(Math.max(0, Number(rc.unallocated_adv_usd || 0)));
+      if (!(adv > 0.005)) return;
+      const co = String(rc.company || '4235 Company S.A.L').trim();
+      const ten = typeof resolvePartyAtReadForInd === 'function'
+        ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', rc.tenant || '', co, rc.date || '')
+        : String(rc.tenant || '').trim();
+      const key = `${norm(co)}::${norm(ten)}`;
+      if (!norm(ten)) return;
+      if (!out.has(key)) {
+        out.set(key, { key, company: co, tenant: ten, unappliedAdvUsd: 0, advReceipts: [] });
+      }
+      const g = out.get(key);
+      g.unappliedAdvUsd = round2(g.unappliedAdvUsd + adv);
+      g.advReceipts.push(rc);
+    });
+    out.forEach(g => {
+      g.advReceipts.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+    });
+    return out;
+  }
 
   function addMonthsClampedISO(isoStr, months) {
     const s = String(isoStr || '').trim().slice(0, 10);
@@ -79524,6 +82454,15 @@
     });
 
     const allInvoices = Array.isArray(allRe.invoices) ? allRe.invoices : [];
+    const advMap = canBooks ? computeReTenantUnappliedAdvanceMap(allRe) : new Map();
+    const getTenAdv = (coStr, tenStr) => {
+      if (!canBooks || !tenStr) return 0;
+      const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+        ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', tenStr, coStr || '', '')
+        : tenStr;
+      const hit = advMap.get(`${norm(coStr || '')}::${norm(tenCanon)}`);
+      return hit ? hit.unappliedAdvUsd : 0;
+    };
     const dueSoonRows = [];
     const escalationRows = [];
 
@@ -79535,7 +82474,7 @@
       const alreadyBilled = isReLeasePeriodAlreadyBilled(lease, spec, allInvoices);
       const beforeEnd = !endIso || spec.dueIso <= endIso;
       if (!alreadyBilled && beforeEnd && ((hasExplicitDue && spec.daysToDue <= 30) || Number(lease.unbilled_periods || 0) > 0)) {
-        dueSoonRows.push({ lease, spec });
+        dueSoonRows.push({ lease, spec, unappliedAdvUsd: getTenAdv(lease.company, lease.tenant) });
       }
       if (spec.stepUpOnDue) {
         escalationRows.push({
@@ -79610,7 +82549,15 @@
       });
     }
     const arrearsRows = Array.from(arrearsMap.values()).sort((a, b) => b.openArUsd - a.openArUsd);
-    arrearsRows.forEach(g => g.invoices.sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))));
+    arrearsRows.forEach(g => {
+      g.invoices.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+      const advUsd = getTenAdv(g.company, g.tenant);
+      g.unappliedAdvUsd = advUsd;
+      g.advAppliedPreviewUsd = round2(Math.min(g.openArUsd, advUsd));
+      g.netCashDueUsd = Math.max(0, round2(g.openArUsd - advUsd));
+      g.oldestInvRef = (g.invoices[0] && (g.invoices[0].tax_seq || g.invoices[0].id)) || '';
+    });
+    const totalAdvHeldOnOpenArUsd = round2(arrearsRows.reduce((s, r) => s + Number(r.advAppliedPreviewUsd || 0), 0));
 
     return {
       refDateIso,
@@ -79622,6 +82569,7 @@
       allInvoices,
       totalDueSoonTtcUsd: round2(dueSoonRows.reduce((s, x) => s + x.spec.dueTtcUsd, 0)),
       totalOpenArUsd: round2(arrearsRows.reduce((s, x) => s + x.openArUsd, 0)),
+      totalAdvHeldOnOpenArUsd,
       stepUpOnDueCount: dueSoonRows.filter(x => x.spec.stepUpOnDue).length
     };
   }
@@ -79630,6 +82578,7 @@
     const qData = computeRePhase3BillingQueue(data, opts);
     const u = activeUser();
     const canBill = Boolean(!STATE.kioskLocked && qData.canBooks && qData.canTax && canEnterAny(u) && canEnterDomainForm('re_invoicing', u) && !canModifyTextOnly(u));
+    const canSettleRe = Boolean(!STATE.kioskLocked && qData.canBooks && canEnterAny(u) && canEnterDomainForm('re_receipts', u) && !canModifyTextOnly(u));
     const canWa = Boolean(!STATE.kioskLocked && qData.canBooks);
     const canStmt14 = Boolean(canAccessRdlReport('14'));
     const canStmt20 = Boolean(canAccessRdlReport('20'));
@@ -79657,7 +82606,7 @@
       if (!qData.dueSoonRows.length) {
         bodyHtml = `<div class="re-p3-empty">${ic('check_circle')} <span>No active leases due for billing within the next 30 days.</span></div>`;
       } else {
-        bodyHtml = qData.dueSoonRows.map(({ lease, spec }) => {
+        bodyHtml = qData.dueSoonRows.map(({ lease, spec, unappliedAdvUsd }) => {
           const d = spec.daysToDue;
           const dueCls = d < 0 ? 'badge-crit' : 'badge-warn';
           const dueLbl = d < 0
@@ -79668,6 +82617,9 @@
             : '';
           const vatBadge = qData.canTax
             ? `<span class="re-unit-meta-chip" data-no-i18n="1">${spec.vatRate > 0 ? `${fmtNum(spec.vatRate, 0)}% VAT` : esc(reTr('Exempt'))}</span>`
+            : '';
+          const advBadge = (qData.canBooks && Number(unappliedAdvUsd || 0) > 0.005)
+            ? `<span class="badge badge-good" data-no-i18n="1">${esc(reTr('Advance Credit'))}: ${fmtUSD(unappliedAdvUsd, 2)}</span>`
             : '';
           const netTxt = qData.canTax
             ? `<span class="muted" data-no-i18n="1">${esc(reTr('Net'))} ${fmtUSD(spec.dueNetPeriodUsd, 2)}</span>`
@@ -79681,6 +82633,7 @@
                   <span class="badge ${dueCls}">${dueLbl}</span>
                   ${stepPill}
                   ${vatBadge}
+                  ${advBadge}
                 </div>
                 <div class="re-p3-item-meta">
                   <span data-no-i18n="1">${esc(lease.unit || lease.property)}</span>
@@ -79762,6 +82715,7 @@
             }
             return `<span class="re-unit-meta-chip" data-no-i18n="1">${label} (${fmtUSD(iv.open_ar_usd, 0)})</span>`;
           }).join('') + (ar.invoices.length > 4 ? `<span class="re-unit-meta-chip" data-no-i18n="1">+${fmtNum(ar.invoices.length - 4, 0)}</span>` : '');
+          const hasAdv = Number(ar.unappliedAdvUsd || 0) > 0.005;
           return `
             <div class="re-p3-item is-crit" data-re-p3-ar="${esc(ar.tenant)}">
               <div class="re-p3-item-main">
@@ -79769,6 +82723,7 @@
                   <strong class="re-p3-tenant" data-no-i18n="1">${esc(capDisp(ar.tenant))}</strong>
                   ${!hideCo ? `<span class="re-unit-meta-chip" data-no-i18n="1">${esc(ar.company)}</span>` : ''}
                   <span class="badge badge-crit" data-no-i18n="1">${fmtNum(ar.invCount, 0)} ${esc(reTr('Open'))}</span>
+                  ${hasAdv ? `<span class="badge badge-good" data-no-i18n="1">${esc(reTr('Advance Credit'))}: ${fmtUSD(ar.unappliedAdvUsd, 2)}</span>` : ''}
                   ${ar.oldestDateIso ? `<span class="muted mono" data-no-i18n="1">${esc(reTr('Since'))} ${esc(fmtDateDMY(ar.oldestDateIso))}</span>` : ''}
                 </div>
                 <div class="re-p3-item-meta">${invTags}</div>
@@ -79776,9 +82731,13 @@
               <div class="re-p3-item-right">
                 <div class="re-p3-amt">
                   <strong class="mono crit" data-no-i18n="1">${fmtUSD(ar.openArUsd, 2)}</strong>
-                  <span class="muted">Open Rent AR</span>
+                  ${hasAdv
+                    ? `<span class="muted" data-no-i18n="1">${esc(reTr('Net Cash Due'))}: ${fmtUSD(ar.netCashDueUsd, 2)}</span>`
+                    : `<span class="muted">Open Rent AR</span>`}
                 </div>
                 <div class="re-p3-acts">
+                  ${(canSettleRe && hasAdv) ? `<button type="button" class="btn btn-sm btn-outline-bar" data-re-p3-apply-adv="${esc(ar.tenant)}" data-re-co="${esc(ar.company)}" data-ui-tip="Apply Unallocated Advance Credit FIFO">${ic('check')} <span>Apply Advance</span></button>` : ''}
+                  ${canSettleRe ? `<button type="button" class="btn btn-sm btn-primary" data-ar-quick-settle="re_receipts" data-qs-co="${esc(ar.company)}" data-qs-party="${esc(ar.tenant)}" data-qs-prop="${esc(ar.property || '')}" data-qs-ref="${esc(ar.oldestInvRef)}" data-qs-open="${ar.openArUsd.toFixed(2)}" data-ui-tip="Open Receipt Form Pre-Filled">${ic('receipt')} <span>Record Receipt</span></button>` : ''}
                   ${canWa ? `<button type="button" class="btn btn-sm btn-outline-bar" data-re-wa-notice="arrears" data-re-tenant="${esc(ar.tenant)}" data-re-co="${esc(ar.company)}" data-ui-tip="Send EN / AR / FR WhatsApp Rent Arrears Notice">${ic('send_msg')} <span>WhatsApp Notice</span></button>` : ''}
                   ${canStmt14 ? `<button type="button" class="btn btn-sm btn-ghost-bar" data-open-cust-stmt="${esc(ar.tenant)}" data-stmt-panel="${opts.submode === 'invoicing' ? 'reInvoicingPanel' : 'reLeasesPanel'}">${ic('statements')} <span>Statement</span></button>` : ''}
                 </div>
@@ -79791,7 +82750,8 @@
 
     const summaryBadges = [
       qData.stepUpOnDueCount > 0 ? `<span class="badge badge-warn" data-no-i18n="1">${fmtNum(qData.stepUpOnDueCount, 0)} ${esc(reTr('Stepped Due'))}</span>` : '',
-      (qData.canBooks && qData.totalOpenArUsd > 0) ? `<span class="badge badge-crit" data-no-i18n="1">${esc(reTr('Open AR'))}: ${fmtUSD(qData.totalOpenArUsd, 2)}</span>` : ''
+      (qData.canBooks && qData.totalOpenArUsd > 0) ? `<span class="badge badge-crit" data-no-i18n="1">${esc(reTr('Open AR'))}: ${fmtUSD(qData.totalOpenArUsd, 2)}</span>` : '',
+      (qData.canBooks && qData.totalAdvHeldOnOpenArUsd > 0.005) ? `<span class="badge badge-good" data-no-i18n="1">${esc(reTr('Advance Credit'))}: ${fmtUSD(qData.totalAdvHeldOnOpenArUsd, 2)}</span>` : ''
     ].filter(Boolean).join(' ');
 
     return `
@@ -79962,6 +82922,127 @@
     }
   }
 
+  function applyReTenantUnallocatedAdvance(company, tenant) {
+    if (!STATE.authed || STATE.kioskLocked) {
+      return { ok: false, code: 'forbidden', error: 'Sign in required' };
+    }
+    const u = activeUser();
+    const lens = seatLens(u);
+    if (!u || !lens.books || !canEnterAny(u) || !canEnterDomainForm('re_receipts', u) || canModifyTextOnly(u)) {
+      toast('Supervisor or Entry Finance seat required to apply tenant advance', 'err');
+      return { ok: false, code: 'forbidden', error: 'Restricted by seat permissions' };
+    }
+    const co = String(company || '').trim();
+    const ten = String(tenant || '').trim();
+    if (!co || !ten) return { ok: false, code: 'missing_target' };
+    if (!isOwner(u) && (!canAccessGeoIndustry('Real Estate & Property', u) || !canAccessGeoCompany(co, u))) {
+      toast('Cannot apply tenant advance outside your assigned entity', 'err');
+      return { ok: false, code: 'forbidden' };
+    }
+    const lockKey = `${norm(co)}::${norm(ten)}`;
+    if (_rePhase3AdvInFlight.has(lockKey)) return { ok: false, code: 'in_flight' };
+    const allRe = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true });
+    const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+      ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', ten, co, '')
+      : ten;
+    const advEntry = computeReTenantUnappliedAdvanceMap(allRe).get(`${norm(co)}::${norm(tenCanon)}`);
+    const openInvs = (allRe.invoices || []).filter(inv => inv
+      && norm(inv.company || '') === norm(co)
+      && norm(resolvePartyAtReadForInd('Real Estate & Property', 'customer', inv.tenant || '', inv.company || '', inv.date || '')) === norm(tenCanon)
+      && Number(inv.open_ar_usd || 0) > 0.005
+    );
+    const openBeforeUsd = round2(openInvs.reduce((s, inv) => s + Math.max(0, Number(inv.open_ar_usd || 0)), 0));
+    if (!advEntry || !(advEntry.unappliedAdvUsd > 0.005) || !(openBeforeUsd > 0.005)) {
+      toast('No matching open rent invoice and unallocated advance credit to apply', 'info');
+      return { ok: false, code: 'nothing_to_apply' };
+    }
+    const todayIso = typeof todayISO === 'function' ? todayISO() : SEED_DATE;
+    const checkDates = []
+      .concat(openInvs.map(inv => String(inv.date || '').slice(0, 10)))
+      .concat(advEntry.advReceipts.map(rc => String(rc.date || '').slice(0, 10)))
+      .filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d));
+    if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function') {
+      const spanDates = checkDates.concat([todayIso].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d))).sort();
+      const minAffectedIso = spanDates[0] || todayIso;
+      const maxAffectedIso = spanDates[spanDates.length - 1] || todayIso;
+      const pcg = window.MFG_AI_EDGE.checkPeriodCloseGuard(co, minAffectedIso, maxAffectedIso, { industry: 'Real Estate & Property' });
+      if (pcg && pcg.blocked) {
+        toast(pcg.message, 'err');
+        return { ok: false, code: 'period_closed', error: pcg.message };
+      }
+    }
+    if (typeof statementLockFor === 'function' && checkDates.length) {
+      const wm = statementLockFor('re_invoicing', co, [ten, tenCanon], checkDates, 'revenue');
+      if (wm) {
+        const msg = `Customer statement for ${tenCanon} is confirmed sent through ${wm.through}.`;
+        toast(msg, 'err');
+        return { ok: false, code: 'statement_locked', error: msg };
+      }
+    }
+    const applyTotal = round2(Math.min(openBeforeUsd, advEntry.unappliedAdvUsd));
+    if (!(applyTotal > 0.005)) return { ok: false, code: 'nothing_to_apply' };
+
+    _rePhase3AdvInFlight.add(lockKey);
+    try {
+      const prevEditsSnap = JSON.parse(JSON.stringify(getIndustryRowEditStore()));
+      const forceEditKeys = [];
+      let remToApply = applyTotal;
+      const prevDefer = _deferIndustryDomainServerPost;
+      _deferIndustryDomainServerPost = true;
+      try {
+        advEntry.advReceipts.forEach(rc => {
+          if (!(remToApply > 0.005) || !rc || !rc.id) return;
+          const avail = Math.max(0, round2(Number(rc.unallocated_adv_usd || 0)));
+          if (!(avail > 0.005)) return;
+          const take = round2(Math.min(remToApply, avail));
+          const prevAlloc = Math.max(0, round2(Number(rc.allocated_inv_usd || 0)));
+          const nextAlloc = round2(prevAlloc + take);
+          const nextAdv = Math.max(0, round2(avail - take));
+          saveIndustryWorkflowPatch('re_receipts', rc.id, {
+            allocated_inv_usd: nextAlloc,
+            unallocated_adv_usd: nextAdv,
+            status: nextAdv > 0.005 ? 'Advance Pool' : 'Allocated',
+            prev_allocated_inv_usd: prevAlloc,
+            prev_unallocated_adv_usd: avail
+          });
+          forceEditKeys.push(`WF::re_receipts::${String(rc.id).trim()}`);
+          remToApply = round2(remToApply - take);
+        });
+      } finally {
+        _deferIndustryDomainServerPost = prevDefer;
+      }
+      if (!forceEditKeys.length) return { ok: false, code: 'nothing_to_apply' };
+      if (hasServerApi() && !isDemoScopeActive() && !_deferIndustryDomainServerPost) {
+        const postP = postIndustryDomainStoreToLocalApi({ forceEditKeys });
+        if (postP && typeof postP.then === 'function') {
+          postP.then(res => {
+            if (res && !res.networkErr && !res.networkError && (res.ok === false || Number(res.status) >= 400)) {
+              STATE.industryRowEdits = prevEditsSnap;
+              saveIndustryRowEditStore(prevEditsSnap, { skipServerPost: true });
+              _reOpsCache = null;
+              _reOpsSig = '';
+              invalidateIndustryDomainCaches();
+              if (typeof renderApp === 'function') renderApp();
+              toast(res.error || 'Permission denied: cannot apply tenant advance', 'err');
+              return;
+            }
+            if (typeof syncWithCloud === 'function') syncWithCloud(true);
+          }).catch(() => {});
+        }
+      } else if (!isDemoScopeActive() && !_deferIndustryDomainServerPost && typeof syncWithCloud === 'function') {
+        syncWithCloud(true);
+      }
+      _reOpsCache = null;
+      _reOpsSig = '';
+      invalidateIndustryDomainCaches();
+      if (typeof renderApp === 'function') renderApp();
+      toast(`Applied ${fmtUSD(applyTotal, 2)} unallocated advance credit for ${tenCanon}`, 'ok');
+      return { ok: true, appliedUsd: applyTotal, receiptsUpdated: forceEditKeys.length };
+    } finally {
+      _rePhase3AdvInFlight.delete(lockKey);
+    }
+  }
+
   function buildReTenantWhatsappNoticeText(ctx, langMode = 'en_ar') {
     if (!ctx || !STATE.authed || STATE.kioskLocked) return '';
     const u = activeUser();
@@ -79991,14 +83072,26 @@
         `Dear ${tenantName},`
       ];
       if (kind === 'arrears' && ar) {
+        const advCredit = round2(Math.max(0, Number(ar.unappliedAdvUsd || 0)));
+        const netDue = advCredit > 0.005 ? Math.max(0, round2(ar.openArUsd - advCredit)) : round2(ar.openArUsd);
         lines.push(`Please note the open rent balance on your account${propName ? ` for ${propName}` : ''}:`);
         (ar.invoices || []).slice(0, 8).forEach(iv => {
           const ref = String(iv.tax_seq || iv.id || 'Invoice').trim();
           const dt = iv.date ? fmtDateDMY(iv.date) : '';
           lines.push(`- Invoice ${ref}${iv.period ? ` (${iv.period})` : ''}${dt ? ` dated ${dt}` : ''}: ${usdFmt(iv.open_ar_usd)}`);
         });
-        lines.push(`Total Balance Due: ${usdFmt(ar.openArUsd)}`);
+        if (advCredit > 0.005) {
+          lines.push(`Gross Open Invoices: ${usdFmt(ar.openArUsd)}`);
+          lines.push(`Less Unapplied Advance Credit: -${usdFmt(advCredit)}`);
+          lines.push(`Net Balance Due: ${usdFmt(netDue)}`);
+          if (netDue <= 0.005) {
+            lines.push('Your existing advance credit covers this balance in full with $0.00 net payment required.');
+          }
+        } else {
+          lines.push(`Total Balance Due: ${usdFmt(ar.openArUsd)}`);
+        }
       } else if (lease && spec) {
+        const advPre = round2(Math.max(0, Number(ctx.unappliedAdvUsd || 0)));
         if (propName || unitName) lines.push(`Property: ${[propName, unitName].filter(Boolean).join(', ')}`);
         if (kind === 'escalation') {
           const escObj = spec.stepUpOnDue
@@ -80032,9 +83125,15 @@
           } else {
             lines.push(`Total Rent Due: ${usdFmt(spec.dueTtcUsd)}`);
           }
+          if (advPre > 0.005) {
+            lines.push(`Available Advance Credit: ${usdFmt(advPre)}`);
+            lines.push(`Estimated Net Cash Due: ${usdFmt(Math.max(0, round2(spec.dueTtcUsd - advPre)))}`);
+          }
         }
       }
-      lines.push('Kindly confirm settlement at your earliest convenience. Thank you.');
+      if (!(kind === 'arrears' && ar && Number(ar.unappliedAdvUsd || 0) >= Number(ar.openArUsd || 0) - 0.005)) {
+        lines.push('Kindly confirm settlement at your earliest convenience. Thank you.');
+      }
       return lines.join('\n');
     };
 
@@ -80047,14 +83146,26 @@
         `حضرة ${tenantName} المحترم،`
       ];
       if (kind === 'arrears' && ar) {
+        const advCredit = round2(Math.max(0, Number(ar.unappliedAdvUsd || 0)));
+        const netDue = advCredit > 0.005 ? Math.max(0, round2(ar.openArUsd - advCredit)) : round2(ar.openArUsd);
         lines.push(`نود تذكيركم بالرصيد المفتوح المستحق على حسابكم${propName ? ` عن ${propName}` : ''}:`);
         (ar.invoices || []).slice(0, 8).forEach(iv => {
           const ref = String(iv.tax_seq || iv.id || 'فاتورة').trim();
           const dt = iv.date ? fmtDateDMY(iv.date) : '';
           lines.push(`- فاتورة ${ref}${iv.period ? ` (${iv.period})` : ''}${dt ? ` تاريخ ${dt}` : ''}: ${usdFmt(iv.open_ar_usd)}`);
         });
-        lines.push(`إجمالي الرصيد المستحق: ${usdFmt(ar.openArUsd)}`);
+        if (advCredit > 0.005) {
+          lines.push(`إجمالي الفواتير المفتوحة: ${usdFmt(ar.openArUsd)}`);
+          lines.push(`يُحسم رصيد الدفعة المقدمة غير المخصصة: -${usdFmt(advCredit)}`);
+          lines.push(`صافي الرصيد المستحق: ${usdFmt(netDue)}`);
+          if (netDue <= 0.005) {
+            lines.push('يغطي رصيد الدفعة المقدمة الموجود هذا المستحق بالكامل دون الحاجة إلى أي دفعة صافية.');
+          }
+        } else {
+          lines.push(`إجمالي الرصيد المستحق: ${usdFmt(ar.openArUsd)}`);
+        }
       } else if (lease && spec) {
+        const advPre = round2(Math.max(0, Number(ctx.unappliedAdvUsd || 0)));
         if (propName || unitName) lines.push(`العقار: ${[propName, unitName].filter(Boolean).join(' - ')}`);
         if (kind === 'escalation') {
           const escObj = spec.stepUpOnDue
@@ -80088,9 +83199,15 @@
           } else {
             lines.push(`إجمالي الإيجار المستحق: ${usdFmt(spec.dueTtcUsd)}`);
           }
+          if (advPre > 0.005) {
+            lines.push(`رصيد الدفعة المقدمة المتاح: ${usdFmt(advPre)}`);
+            lines.push(`صافي المبلغ النقدي المستحق بعد الحسم: ${usdFmt(Math.max(0, round2(spec.dueTtcUsd - advPre)))}`);
+          }
         }
       }
-      lines.push('يرجى تأكيد التسديد عند التيسّر. مع الشكر.');
+      if (!(kind === 'arrears' && ar && Number(ar.unappliedAdvUsd || 0) >= Number(ar.openArUsd || 0) - 0.005)) {
+        lines.push('يرجى تأكيد التسديد عند التيسّر. مع الشكر.');
+      }
       return lines.join('\n');
     };
 
@@ -80103,14 +83220,26 @@
         `Bonjour ${tenantName},`
       ];
       if (kind === 'arrears' && ar) {
+        const advCredit = round2(Math.max(0, Number(ar.unappliedAdvUsd || 0)));
+        const netDue = advCredit > 0.005 ? Math.max(0, round2(ar.openArUsd - advCredit)) : round2(ar.openArUsd);
         lines.push(`Nous vous prions de bien vouloir noter le solde locatif ouvert sur votre compte${propName ? ` pour ${propName}` : ''} :`);
         (ar.invoices || []).slice(0, 8).forEach(iv => {
           const ref = String(iv.tax_seq || iv.id || 'Facture').trim();
           const dt = iv.date ? fmtDateDMY(iv.date) : '';
           lines.push(`- Facture ${ref}${iv.period ? ` (${iv.period})` : ''}${dt ? ` du ${dt}` : ''} : ${usdFmt(iv.open_ar_usd)}`);
         });
-        lines.push(`Solde total dû : ${usdFmt(ar.openArUsd)}`);
+        if (advCredit > 0.005) {
+          lines.push(`Total factures ouvertes : ${usdFmt(ar.openArUsd)}`);
+          lines.push(`Moins avance non affectée : -${usdFmt(advCredit)}`);
+          lines.push(`Solde net dû : ${usdFmt(netDue)}`);
+          if (netDue <= 0.005) {
+            lines.push('Votre avance disponible couvre intégralement ce solde, avec $0.00 net à régler.');
+          }
+        } else {
+          lines.push(`Solde total dû : ${usdFmt(ar.openArUsd)}`);
+        }
       } else if (lease && spec) {
+        const advPre = round2(Math.max(0, Number(ctx.unappliedAdvUsd || 0)));
         if (propName || unitName) lines.push(`Bien : ${[propName, unitName].filter(Boolean).join(', ')}`);
         if (kind === 'escalation') {
           const escObj = spec.stepUpOnDue
@@ -80144,9 +83273,15 @@
           } else {
             lines.push(`Total dû : ${usdFmt(spec.dueTtcUsd)}`);
           }
+          if (advPre > 0.005) {
+            lines.push(`Avance disponible : ${usdFmt(advPre)}`);
+            lines.push(`Montant net estimé à régler : ${usdFmt(Math.max(0, round2(spec.dueTtcUsd - advPre)))}`);
+          }
         }
       }
-      lines.push('Merci de bien vouloir confirmer le règlement dès que possible.');
+      if (!(kind === 'arrears' && ar && Number(ar.unappliedAdvUsd || 0) >= Number(ar.openArUsd || 0) - 0.005)) {
+        lines.push('Merci de bien vouloir confirmer le règlement dès que possible.');
+      }
       return lines.join('\n');
     };
 
@@ -80408,6 +83543,11 @@
         return false;
       }
       const spec = computeReLeasePeriodSpec(lease, opts.dueIso);
+      const advMap = computeReTenantUnappliedAdvanceMap(allRe);
+      const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+        ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', lease.tenant || '', lease.company || '', '')
+        : (lease.tenant || '');
+      const advHit = advMap.get(`${norm(lease.company || '')}::${norm(tenCanon)}`);
       ctx = {
         kind: kind === 'escalation' ? 'escalation' : 'pre_due',
         company: lease.company,
@@ -80415,7 +83555,8 @@
         unit: lease.unit || '',
         tenant: lease.tenant,
         lease,
-        spec
+        spec,
+        unappliedAdvUsd: advHit ? advHit.unappliedAdvUsd : 0
       };
     }
     let modal = $('reTenantNoticeModal');
@@ -80724,6 +83865,7 @@
     });
     billing.length = 0; billing.push(...cleanBilling);
     const excludeBillIdUp = opts && opts.excludeBillingId ? String(opts.excludeBillingId).trim().toUpperCase() : '';
+    const clientAdvancesByNorm = {};
     billing
       .filter(r => r && r._isClientReceipt && Number(r.collected_usd || 0) > 0.005
         && (!excludeBillIdUp || String(r.id || '').trim().toUpperCase() !== excludeBillIdUp))
@@ -80760,6 +83902,11 @@
           }
           rem = round2(rem - take);
         });
+        const unalloc = rem > 0.005 ? round2(rem) : 0;
+        rc.unallocated_adv_usd = unalloc;
+        if (unalloc > 0.005) {
+          clientAdvancesByNorm[rcCli] = round2((clientAdvancesByNorm[rcCli] || 0) + unalloc);
+        }
       });
     const mItems = _filterVoidedDomainRows('ins_items', mergeCustomOverSeededRows(items, getIndustryCustomRows('ins_items'), 'ins_items'));
     items.length = 0; items.push(...mItems);
@@ -80903,6 +84050,7 @@
       renewals: rlsRen,
       items: rlsItems,
       billing: fBilling,
+      clientAdvancesByNorm: rlsInsAllowed ? clientAdvancesByNorm : {},
       remittances: fRemittances,
       statements: fStatements,
       claims: fClaims,
@@ -81592,21 +84740,36 @@
               </tr>
             </thead>
             <tbody>
-              ${(() => { const _seenInsBilWa = new Set(); const _shownInsBil = sliceRows('ins_billing', filteredBil); return _shownInsBil.length ? _shownInsBil.map(r => {
+              ${(() => {
+                const _seenInsBilWa = new Set();
+                const _seenInsAdvNote = new Set();
+                const canSettleIns = Boolean(!STATE.kioskLocked && canInsBBooks && canEnterAny() && canEnterDomainForm('ins_billing') && !canModifyTextOnly());
+                const _shownInsBil = sliceRows('ins_billing', filteredBil);
+                return _shownInsBil.length ? _shownInsBil.map(r => {
                 const _ik = norm(r.client);
                 const _dupInsBil = _seenInsBilWa.has(_ik);
                 if (_ik) _seenInsBilWa.add(_ik);
+                const insCliCanon = norm(resolvePartyAtReadForInd('Insurance & Brokerage', 'customer', r.client || r.insured || '', r.company || 'Insurance Company', r.date || ''));
+                const insAdvAmt = (canInsBBooks && data.clientAdvancesByNorm && insCliCanon) ? Number(data.clientAdvancesByNorm[insCliCanon] || 0) : 0;
+                const showInsAdvNote = Boolean(canInsBBooks && Number(r.open_ar_4112_usd || 0) > 0.005 && insAdvAmt > 0.005 && !_seenInsAdvNote.has(insCliCanon));
+                if (showInsAdvNote) _seenInsAdvNote.add(insCliCanon);
+                const insAdvSubHtml = showInsAdvNote
+                  ? `<div class="muted no-print" data-csv-ignore="1" style="font-size:10.5px"><span>Advance Credit</span><span data-no-i18n="1">: ${fmtUSD(insAdvAmt, 2)}</span></div>`
+                  : '';
+                const insSettleSpec = (canSettleIns && !r._isClientReceipt && Number(r.open_ar_4112_usd || 0) > 0.005)
+                  ? { kind: 'ins_billing', co: r.company || 'Insurance Company', ref: r.policy_no, rowId: r.id, openUsd: r.open_ar_4112_usd, canSettle: true }
+                  : null;
                 return `
                 <tr class="rrow" data-ind-row-tbl="ins_billing" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company || 'Insurance Company')}">
                   <td class="mono"><strong>${esc(r.id)}</strong>${renderDomainRowAttBadgeHtml('ins_billing', r.id)}</td>
                   <td class="mono">${esc(fmtDateDMY(r.due_date))}</td>
                   <td style="display:none">${coBadge(r.company)}</td>
                   <td class="mono">${esc(r.policy_no)}</td>
-                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.client), r.client)}${renderCustStmtActionsHtml(r.client, 'insBillingPanel', canInsBBooks)}<div class="muted" style="font-size:11px">${esc(r.instalment)}</div>${insBilF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.client, rowCo: r.company, ind: 'Insurance & Brokerage', panelId: 'insBillingPanel', landlineRaw: insCustWaDir ? insCustWaDir.landline(r.client) : '', duplicateInPanel: _dupInsBil }) : ''}</td>
+                  <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.client), r.client)}${renderCustStmtActionsHtml(r.client, 'insBillingPanel', canInsBBooks, insSettleSpec)}<div class="muted" style="font-size:11px">${esc(r.instalment)}</div>${insBilF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.client, rowCo: r.company, ind: 'Insurance & Brokerage', panelId: 'insBillingPanel', landlineRaw: insCustWaDir ? insCustWaDir.landline(r.client) : '', duplicateInPanel: _dupInsBil }) : ''}</td>
                   <td>${esc(r.carrier)}</td>
                   <td class="r mono">${fmtUSD(r.client_billed_4112_usd, 0)}</td>
                   <td class="r mono">${canInsBBooks ? fmtUSD(r.collected_usd, 0) : '<span class="muted">Restricted</span>'}</td>
-                  <td class="r mono ${canInsBBooks && r.open_ar_4112_usd > 0 ? 'warn' : ''}">${canInsBBooks ? `<strong>${fmtUSD(r.open_ar_4112_usd, 0)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                  <td class="r mono ${canInsBBooks && r.open_ar_4112_usd > 0 ? 'warn' : ''}">${canInsBBooks ? `<strong>${fmtUSD(r.open_ar_4112_usd, 0)}</strong>${insAdvSubHtml}` : '<span class="muted">Restricted</span>'}</td>
                   <td class="mono">${esc(r.receipt_ref)}</td>
                   <td><span class="badge ${(r.status === 'Paid' || r.status === 'Receipt Applied') ? 'badge-good' : (String(r.status || '').includes('Overdue') ? 'badge-crit' : 'badge-warn')}">${esc(r.status || 'Open')}</span></td>
                 </tr>`;
@@ -89187,6 +92350,7 @@
       const woCost = dFloor(34000, s.woActualUsd);
       const rentDiscUsd = Math.min(round2(Number(s.totalCollectedRentUsd || 0)), round2(Number(s.totalRentDiscountUsd || 0)));
       const cashRentCollectedUsd = round2(Math.max(0, Number(s.totalCollectedRentUsd || 0) - rentDiscUsd));
+      const unappliedRentAdvUsd = dFloor(0, s.unallocatedAdvancesUsd);
       const ownEnt = round2((re.ownership || []).reduce((a, o) => a + Number(o.entitled_noi_usd || 0), 0));
       const ownDist = round2((re.ownership || []).reduce((a, o) => a + Number(o.distributed_usd || 0), 0));
       rawTb = [
@@ -89194,10 +92358,11 @@
         { code: '213', name: 'Investment Land Plots & Commercial Buildings', cls: '2', debit: demoGl ? 2150000 : round2(s.portfolioShareUsd || 0), credit: 0, source_module: 'Properties & Valuation (LGB)', debit_rule: 'Commercial towers, Msaytbeh 4235 Center & land bank', credit_rule: 'Deed title transfer cost release' },
         { code: '4011', name: 'Fit-Out Contractors & Building Maintenance AP', cls: '4', debit: dConst(22000), credit: dFloor(56000, woCost), source_module: 'Work Orders', debit_rule: 'Contractor payment settlements', credit_rule: 'MEP, facade & tenant fit-out contractor bills' },
         { code: '4111', name: 'Tenant Rent & Property Buyer Instalment AR', cls: '4', debit: round2(s.totalInvoicedTtcUsd + s.salesContractUsd), credit: round2(s.totalCollectedRentUsd + s.salesPaidUsd), source_module: 'Rent Roll & Deed Sales', debit_rule: 'Period rent invoices & deed sale instalment schedules', credit_rule: 'Tenant rent receipts & buyer instalment collections' },
+        { code: '4191', name: 'Tenant Advances & Unapplied Rent Credit', cls: '4', debit: 0, credit: unappliedRentAdvUsd, source_module: 'Tenant Receipts & Advance Pool', debit_rule: 'Unapplied advance credit allocated FIFO to rent invoices', credit_rule: 'Unallocated tenant advance receipts held prior to invoice allocation' },
         { code: '4196', name: 'Tenant Security Deposits & Deferred Rent', cls: '4', debit: 0, credit: dFloor(68000, s.securityDepositsHeldUsd), source_module: 'Lease Contracts', debit_rule: 'Deposit refund or damage offset at lease exit', credit_rule: 'Refundable security deposits held across active leases' },
         { code: '4427', name: '4235 Company S.A.L Official 11% Output VAT (#1..#6)', cls: '4', debit: 0, credit: vat4235, source_module: '4235 S.A.L VAT Register', debit_rule: 'Quarterly VAT declaration payment', credit_rule: '11% VAT on 4235 Company S.A.L sequential tax invoices #1..#6' },
         { code: '4515', name: 'Co-Owner NOI Distribution Accounts (/2400 Shares)', cls: '4', debit: dFloor(95000, ownDist), credit: dFloor(210000, ownEnt), source_module: 'Owner Distributions', debit_rule: 'Quarterly NOI cash payouts to co-owners', credit_rule: 'Net operating income allocated by /2400 Mulk deed shares' },
-        { code: '5121', name: 'Property Escrow & Rent Collection Bank Accounts', cls: '5', debit: round2(cashRentCollectedUsd + deedPaid), credit: dFloor(145000, ownDist), source_module: 'Real Estate Treasury', debit_rule: 'Rent collections & buyer deed instalments received', credit_rule: 'Contractor payouts & co-owner NOI distributions' },
+        { code: '5121', name: 'Property Escrow & Rent Collection Bank Accounts', cls: '5', debit: round2(cashRentCollectedUsd + unappliedRentAdvUsd + deedPaid), credit: dFloor(145000, ownDist), source_module: 'Real Estate Treasury', debit_rule: 'Rent collections, tenant advances & buyer deed instalments received', credit_rule: 'Contractor payouts & co-owner NOI distributions' },
         { code: '614', name: 'Building Fit-Out, MEP Repairs & Municipal Taxes', cls: '6', debit: woCost, credit: 0, source_module: 'Work Orders & Recharges', debit_rule: 'Landlord maintenance & fit-out work orders', credit_rule: 'Tenant-fault repair recharges' },
         ...(rentDiscUsd > 0 ? [{ code: '709', name: 'Discounts Allowed on Rent & Tenant Concessions', cls: '7', debit: rentDiscUsd, credit: 0, source_module: 'Tenant Receipts', debit_rule: 'Settlement discounts granted on rent receipts', credit_rule: 'Discount reversals' }] : []),
         { code: '706', name: 'Commercial & Residential Lease Rent & Deed Revenue', cls: '7', debit: 0, credit: round2(rentBase + deedPaid), source_module: 'Leases & Property Sales', debit_rule: 'Rent concessions', credit_rule: 'Recognized lease rental income + property sale revenue' }
@@ -89206,6 +92371,7 @@
         makeVoucherPair('2026-10-30', '4235 Company S.A.L', 'VAT-4235-06', '4111', 'Tenant Rent & Property Buyer Instalment AR', '706', 'Commercial & Residential Lease Rent & Deed Revenue', '4235 Msaytbeh Anchor Tenants', 'Official 4235 S.A.L commercial rent billing (Sequence #1..#6)', rentBase),
         makeVoucherPair('2026-10-30', '4235 Company S.A.L', 'VAT-4235-06V', '4111', 'Tenant Rent & Property Buyer Instalment AR', '4427', '4235 Company S.A.L Official 11% Output VAT (#1..#6)', '4235 Msaytbeh Anchor Tenants', '11% Output VAT on 4235 S.A.L official tax invoices', vat4235),
         makeVoucherPair('2026-10-28', 'Properties', 'RCPT-RE-112', '5121', 'Property Escrow & Rent Collection Bank Accounts', '4111', 'Tenant Rent & Property Buyer Instalment AR', 'Commercial & Residential Tenants', 'Collected lease rent & buyer deed instalments', demoGl ? round2(cashRentCollectedUsd || 245000) : cashRentCollectedUsd),
+        ...(unappliedRentAdvUsd > 0 ? makeVoucherPair('2026-10-28', 'Properties', 'ADV-RE-4191', '5121', 'Property Escrow & Rent Collection Bank Accounts', '4191', 'Tenant Advances & Unapplied Rent Credit', 'Commercial & Residential Tenants', 'Unallocated tenant advance receipts held in GL 4191', unappliedRentAdvUsd) : []),
         ...(rentDiscUsd > 0 ? makeVoucherPair('2026-10-28', 'Properties', 'DISC-RE-709', '709', 'Discounts Allowed on Rent & Tenant Concessions', '4111', 'Tenant Rent & Property Buyer Instalment AR', 'Commercial & Residential Tenants', 'Settlement discounts granted on tenant receipts', rentDiscUsd) : []),
         makeVoucherPair('2026-10-26', 'Properties', 'DEP-4196-08', '5121', 'Property Escrow & Rent Collection Bank Accounts', '4196', 'Tenant Security Deposits & Deferred Rent', 'Active Lease Tenants', 'Security deposits held in escrow across active leases', dFloor(68000, s.securityDepositsHeldUsd)),
         makeVoucherPair('2026-10-24', 'Properties', 'WO-MNT-19', '614', 'Building Fit-Out, MEP Repairs & Municipal Taxes', '4011', 'Fit-Out Contractors & Building Maintenance AP', 'MEP & Facade Contractors', 'Completed building maintenance & tenant fit-out work orders', woCost),
@@ -93243,6 +96409,7 @@
     }
     clearStmt16DeltaContextBanner();
     closeAllModalModulePopovers();
+    if (FORM_UI) FORM_UI._empCareerContext = null;
     const isInteractiveClose = Boolean((ev && ev.isTrusted) || window.__MFG_TEST_UNSAVED_CLOSE);
     if (force !== true && isInteractiveClose && isIndDomainModalDirty()) {
       promptUnsavedIndSwitch({ type: 'close' });
@@ -93327,6 +96494,10 @@
     }
     if (!isEditMode && !canEnterDomainForm(spec.key)) {
       toast('Your seat has no entry rights for this form', 'err');
+      return false;
+    }
+    if (prefill && prefill._workflowTargetId && (STATE.kioskLocked || canModifyTextOnly() || (spec.key === 'hsp_memberships' && !seatLens(activeUser()).books))) {
+      toast('Supervisor or Finance entry rights required', 'err');
       return false;
     }
     if (window.MFG_CMD_PALETTE && typeof window.MFG_CMD_PALETTE.recordUsage === 'function' && spec && spec.key) {
@@ -93454,7 +96625,7 @@
     `;
     const inpStyle = 'padding:6px 9px;border:1px solid var(--line,#CBD5E1);border-radius:5px;background:var(--card,#ffffff);color:var(--ink,#0F172A);font-size:12.5px;font-weight:600';
     const roStyle = 'padding:6px 9px;border:1px solid var(--line,#E2E8F0);border-radius:5px;background:var(--bg,#F1F5F9);color:var(--ink,#0F172A);font-size:12.5px;font-weight:700';
-    const idLockAttr = isEditMode ? `readonly style="${roStyle}"` : `style="${inpStyle}"`;
+    const idLockAttr = (isEditMode || Boolean(prefill && prefill._workflowTargetId)) ? `readonly style="${roStyle}"` : `style="${inpStyle}"`;
 
     const coSelectHtml = `<select id="ide_company" data-plain-options="1" style="${inpStyle}">${entityOptions.map(c => `<option value="${esc(c)}" ${c === defCo ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>`;
     const domainFifoSplitBtnHtml = () => `<button type="button" class="ide-fifo-split-btn" id="ideFifoSplitBtn" aria-haspopup="dialog" aria-expanded="false" hidden>${typeof ic === 'function' ? ic('receipt') : ''}<span>View Invoice Split</span></button>`;
@@ -93529,6 +96700,7 @@
         ${fldWrap('Open Client AR ($)', `<input type="text" id="ide_open_ar" class="mono" readonly style="${roStyle}" value="$0.00">`)}
         ${fldWrap('Receipt Ref', `<input type="text" id="ide_ref" style="${inpStyle}" value="${esc(prefill.receipt_ref || '')}" placeholder="Cheque / transfer ref...">`)}
         ${fldWrap('Notes', `<input type="text" id="ide_notes" style="${inpStyle}" value="${esc(prefill.notes || '')}" placeholder="Optional note...">`)}
+        <div id="ideArContextStrip" class="att-contract-strip" hidden style="grid-column:1/-1;margin-top:4px"></div>
       `;
     } else if (spec.key === 'ins_claims') {
       const carriers = freqRankCandidates('carrier', ['Allianz SNA', 'MedGulf', 'Bankers Assurance', 'AXA Middle East', 'Libano-Suisse', 'Arope Insurance']);
@@ -93685,6 +96857,7 @@
         ${fldWrap('Security Deposit ($)', `<input type="number" id="ide_deposit" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(prefill.deposit_gl4196_usd != null ? prefill.deposit_gl4196_usd : '0')}">`)}
         ${fldWrap('Unallocated Advance ($)', `<input type="text" id="ide_unallocated" class="mono" readonly style="${roStyle}" value="$0.00">`)}
         ${fldWrap('Reference / Note', `<input type="text" id="ide_notes" style="${inpStyle}" value="${esc(prefill.audit_flag || prefill.notes || '')}" placeholder="Transfer / cheque / invoice ref...">`)}
+        <div id="ideArContextStrip" class="att-contract-strip" hidden style="grid-column:1/-1;margin-top:4px"></div>
       `;
     } else if (spec.key === 're_sales') {
       fieldsHtml = `
@@ -93829,6 +97002,7 @@
         ${fldWrap('Unallocated Credit ($)', `<input type="text" id="ide_trd_unallocated" class="mono" readonly style="${roStyle}" value="$0.00">`)}
         ${fldWrap('Reference', `<input type="text" id="ide_ref" style="${inpStyle}" value="${esc(prefill.reference || '')}" placeholder="Cheque / transfer / receipt no.">`)}
         ${fldWrap('Notes', `<input type="text" id="ide_notes" style="${inpStyle}" value="${esc(prefill.notes || '')}" placeholder="Optional settlement note...">`)}
+        <div id="ideArContextStrip" class="att-contract-strip" hidden style="grid-column:1/-1;margin-top:4px"></div>
       `;
     } else if (spec.key === 'trd_purchases') {
       const sups = freqRankCandidates('supplier', ['Shaanxi Heavy Duty Automobile Imp & Exp Co.', 'Weichai Power & Fast Gear OEM Export', 'Shandong Heavy Tyre & Radial Works', 'EuroDiesel Filters & Brake Components GmbH']);
@@ -93966,17 +97140,31 @@
       const defSd = prefill.start_date || '2026-05-01';
       const initMemHit = lookupActiveHospitalityTariff(defCo, defUnit, defSd);
       const defContract = prefill.contract_usd != null ? prefill.contract_usd : initMemHit.seasonal_rate_usd;
+      const isHspCollectMode = Boolean(prefill && prefill._workflowTargetId);
+      const priorPaidInit = isHspCollectMode
+        ? Math.max(0, round2(Number(prefill._priorPaidUsd != null ? prefill._priorPaidUsd : (prefill.paid_usd || 0))))
+        : 0;
+      const openBalInit = Math.max(0, round2(Number(defContract || 0) - priorPaidInit));
+      const colAmtInit = isHspCollectMode
+        ? (prefill.collect_now_usd != null ? prefill.collect_now_usd : openBalInit)
+        : (prefill.paid_usd != null ? prefill.paid_usd : defContract);
+      const hspCoFieldHtml = isHspCollectMode
+        ? `<input type="text" id="ide_company" readonly style="${roStyle}" value="${esc(defCo)}">`
+        : coSelectHtml;
+      const hspLockAttr = isHspCollectMode ? `readonly style="${roStyle}"` : `style="${inpStyle}"`;
       fieldsHtml = `
-        ${fldWrap('Resort Property *', coSelectHtml)}
+        ${fldWrap('Resort Property *', hspCoFieldHtml)}
         ${fldWrap('Membership Contract # *', `<input type="text" id="ide_id" class="mono" ${idLockAttr} value="${esc(prefill.id || 'MEM-2026-' + String(Math.floor(100 + Math.random() * 899)))}">`)}
-        ${fldWrap('Member / Family Name *', `<input type="text" id="ide_member" style="${inpStyle}" value="${esc(prefill.member || 'Frem Family Beach Trust')}">`)}
-        ${fldWrap('Assigned Chalet / Cabana *', `<input type="text" id="ide_unit" style="${inpStyle}" value="${esc(defUnit)}">`)}
-        ${fldWrap('Season Package', `<input type="text" id="ide_season" style="${inpStyle}" value="${esc(prefill.season || initMemHit.season || 'Summer 2026')}">`)}
-        ${fldWrap('Start Date *', `<input type="date" id="ide_start_date" style="${inpStyle}" value="${esc(defSd)}">`)}
-        ${fldWrap('End Date *', `<input type="date" id="ide_end_date" style="${inpStyle}" value="${esc(prefill.end_date || '2026-10-31')}">`)}
-        ${fldWrap('Seasonal Contract Value ($) *', `<input type="number" id="ide_contract" class="mono" step="0.01" min="0.01" style="${inpStyle}" value="${esc(defContract)}">`, `<span id="ideRateSourceHint">${esc(initMemHit.isFallback ? 'Baseline rate (' + initMemHit.tariffId + ' · ' + fmtUSD(initMemHit.seasonal_rate_usd, 0) + ')' : 'Chrono Tariff ' + initMemHit.tariffId + ' (' + fmtUSD(initMemHit.seasonal_rate_usd, 0) + ')')}</span>`)}
-        ${fldWrap('Amount Collected ($)', `<input type="number" id="ide_paid" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(prefill.paid_usd != null ? prefill.paid_usd : defContract)}">`)}
+        ${fldWrap('Member / Family Name *', `<input type="text" id="ide_member" ${hspLockAttr} value="${esc(prefill.member || 'Frem Family Beach Trust')}">`)}
+        ${fldWrap('Assigned Chalet / Cabana *', `<input type="text" id="ide_unit" ${hspLockAttr} value="${esc(defUnit)}">`)}
+        ${fldWrap('Season Package', `<input type="text" id="ide_season" ${hspLockAttr} value="${esc(prefill.season || initMemHit.season || 'Summer 2026')}">`)}
+        ${fldWrap('Start Date *', `<input type="date" id="ide_start_date" ${hspLockAttr} value="${esc(defSd)}">`)}
+        ${fldWrap('End Date *', `<input type="date" id="ide_end_date" ${hspLockAttr} value="${esc(prefill.end_date || '2026-10-31')}">`)}
+        ${fldWrap('Seasonal Contract Value ($) *', `<input type="number" id="ide_contract" class="mono" step="0.01" min="0.01" ${hspLockAttr} value="${esc(defContract)}">`, `<span id="ideRateSourceHint">${esc(initMemHit.isFallback ? 'Baseline rate (' + initMemHit.tariffId + ' · ' + fmtUSD(initMemHit.seasonal_rate_usd, 0) + ')' : 'Chrono Tariff ' + initMemHit.tariffId + ' (' + fmtUSD(initMemHit.seasonal_rate_usd, 0) + ')')}</span>`)}
+        ${isHspCollectMode ? fldWrap('Collection Date *', `<input type="date" id="ide_date" style="${inpStyle}" value="${esc(prefill.date || today)}">`) : ''}
+        ${fldWrap(isHspCollectMode ? 'Collect Now ($) *' : 'Amount Collected ($)', `<input type="number" id="ide_paid" class="mono" step="0.01" min="${isHspCollectMode ? '0.01' : '0'}" style="${inpStyle}" value="${esc(colAmtInit)}">`)}
         ${fldWrap('Remaining Balance ($)', `<input type="text" id="ide_balance" class="mono" readonly style="${roStyle}" value="$0.00">`)}
+        <div id="ideArContextStrip" class="att-contract-strip" hidden style="grid-column:1/-1;margin-top:4px"></div>
       `;
     } else if (spec.key === 'hsp_stock') {
       fieldsHtml = `
@@ -94399,6 +97587,24 @@
       }
     };
 
+    const syncIdeArContextStrip = (html, extraCls = '') => {
+      const stripEl = $('ideArContextStrip');
+      if (!stripEl) return;
+      const booksAllowed = Boolean(seatLens(activeUser()).books);
+      if (!booksAllowed || !html) {
+        stripEl.hidden = true;
+        stripEl.innerHTML = '';
+        stripEl.className = 'att-contract-strip';
+        return;
+      }
+      stripEl.hidden = false;
+      stripEl.className = `att-contract-strip${extraCls ? ' ' + extraCls : ''}`;
+      stripEl.innerHTML = html;
+      if (typeof window !== 'undefined' && window.MFG_I18N && typeof window.MFG_I18N.getLang === 'function' && window.MFG_I18N.getLang() !== 'en' && typeof window.MFG_I18N.translateDom === 'function') {
+        window.MFG_I18N.translateDom(stripEl);
+      }
+    };
+
     const recalcLive = () => {
       showMsg('');
       if (spec.key === 'ins_policies') {
@@ -94420,10 +97626,12 @@
         const billedRaw = numVal('ide_billed');
         const billed = billedRaw > 0.005 ? billedRaw : 0;
         const insClient = strVal('ide_client');
+        const coIns = strVal('ide_company') || defCo;
+        const polNoIns = strVal('ide_policy_no');
         const fifoIns = previewInsuranceBillingFifo({
-          company: strVal('ide_company') || defCo,
+          company: coIns,
           client: insClient,
-          policyNo: strVal('ide_policy_no'),
+          policyNo: polNoIns,
           billedUsd: billed,
           collectedUsd: col,
           editRow: isEditMode ? prefill : null
@@ -94432,6 +97640,47 @@
         if ($('ide_ins_unallocated')) $('ide_ins_unallocated').value = fmtUSD(fifoIns.unallocatedUsd, 2);
         if ($('ide_open_ar')) $('ide_open_ar').value = fmtUSD(fifoIns.remainingOpenArUsd, 2);
         syncFifoSplitBtn(fifoIns, insClient, 'ins_billing');
+        if (!insClient) {
+          syncIdeArContextStrip('');
+        } else {
+          const editInsIdUp = (isEditMode && prefill && prefill.id) ? String(prefill.id).trim().toUpperCase() : '';
+          const insOpsCtx = typeof computeInsuranceOperations === 'function'
+            ? computeInsuranceOperations({ ignoreSearch: true, ignoreRls: true, ignorePeriod: true, excludeBillingId: editInsIdUp })
+            : null;
+          const cliCanonIns = norm(resolvePartyAtReadForInd('Insurance & Brokerage', 'customer', insClient, coIns, ''));
+          const advHeldIns = (insOpsCtx && insOpsCtx.clientAdvancesByNorm && cliCanonIns) ? Number(insOpsCtx.clientAdvancesByNorm[cliCanonIns] || 0) : 0;
+          const polUp = String(polNoIns || '').trim().toUpperCase();
+          const policyOpenUsd = (polUp && insOpsCtx && Array.isArray(insOpsCtx.billing))
+            ? round2(insOpsCtx.billing.filter(dn => dn && !dn._isClientReceipt
+                && (!editInsIdUp || String(dn.id || '').trim().toUpperCase() !== editInsIdUp)
+                && Number(dn.client_billed_4112_usd || 0) > 0.005
+                && Number(dn.open_ar_4112_usd || 0) > 0.005
+                && norm(dn.company || 'Insurance Company') === norm(coIns)
+                && norm(resolvePartyAtReadForInd('Insurance & Brokerage', 'customer', dn.client || dn.insured || '', dn.company || 'Insurance Company', dn.date || '')) === cliCanonIns
+                && String(dn.policy_no || '').trim().toUpperCase() === polUp
+              ).reduce((s, dn) => s + Number(dn.open_ar_4112_usd || 0), 0))
+            : 0;
+          const netAfterAdvIns = advHeldIns > 0.005 && fifoIns.openBeforeUsd > 0.005
+            ? Math.max(0, round2(fifoIns.openBeforeUsd - advHeldIns))
+            : null;
+          const showQf = billed <= 0.005;
+          const stCls = fifoIns.unallocatedUsd > 0.005 ? 'is-advance' : (fifoIns.openBeforeUsd > 0.005 && fifoIns.remainingOpenArUsd <= 0.005 ? 'is-ok' : '');
+          syncIdeArContextStrip(`
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong data-no-i18n="1">${esc(insClient)}</strong>
+              ${advHeldIns > 0.005 ? `<span class="badge badge-good"><span>Advance Credit Held</span><span data-no-i18n="1">: ${fmtUSD(advHeldIns, 2)}</span></span>` : ''}
+              ${showQf && policyOpenUsd > 0.005 && Math.abs(policyOpenUsd - fifoIns.openBeforeUsd) > 0.01 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_collected" data-val="${policyOpenUsd.toFixed(2)}"><span>Settle Policy AR</span><span data-no-i18n="1"> (${fmtUSD(policyOpenUsd, 2)})</span></button>` : ''}
+              ${showQf && fifoIns.openBeforeUsd > 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_collected" data-val="${fifoIns.openBeforeUsd.toFixed(2)}"><span>Full Open AR</span><span data-no-i18n="1"> (${fmtUSD(fifoIns.openBeforeUsd, 2)})</span></button>` : ''}
+              ${showQf && netAfterAdvIns != null && netAfterAdvIns > 0.005 && netAfterAdvIns < fifoIns.openBeforeUsd - 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_collected" data-val="${netAfterAdvIns.toFixed(2)}"><span>Net After Advance</span><span data-no-i18n="1"> (${fmtUSD(netAfterAdvIns, 2)})</span></button>` : ''}
+            </div>
+            <div class="att-contract-metrics">
+              ${polUp && policyOpenUsd > 0.005 ? `<span><small>Open Policy AR</small><b data-no-i18n="1">${fmtUSD(policyOpenUsd, 2)}</b></span>` : ''}
+              <span><small>Total Client AR</small><b data-no-i18n="1">${fmtUSD(fifoIns.openBeforeUsd, 2)}</b></span>
+              ${advHeldIns > 0.005 ? `<span><small>Advance Credit</small><b class="good" data-no-i18n="1">${fmtUSD(advHeldIns, 2)}</b></span>` : ''}
+              <span><small>Remaining Open AR</small><b data-no-i18n="1">${fmtUSD(fifoIns.remainingOpenArUsd, 2)}</b></span>
+            </div>
+          `, stCls);
+        }
       } else if (spec.key === 'ins_remittances') {
         const pay = round2(numVal('ide_gwp') - numVal('ide_comm') - numVal('ide_settled'));
         if ($('ide_payable')) $('ide_payable').value = fmtUSD(Math.max(0, pay), 2);
@@ -94508,8 +97757,42 @@
         });
         const alloc = fifoRe.allocatedUsd;
         const cashAllocatedRe = Math.max(0, round2(alloc - disc));
-        if ($('ide_unallocated')) $('ide_unallocated').value = fmtUSD(Math.max(0, round2(gross - cashAllocatedRe - dep)), 2);
+        const unallocNowRe = Math.max(0, round2(gross - cashAllocatedRe - dep));
+        if ($('ide_unallocated')) $('ide_unallocated').value = fmtUSD(unallocNowRe, 2);
         syncFifoSplitBtn(fifoRe, tenR, 're_receipts');
+        if (!tenR) {
+          syncIdeArContextStrip('');
+        } else {
+          const reCtxOps = typeof computeRealEstateOperations === 'function'
+            ? computeRealEstateOperations({ ignoreSearch: true, ignoreRls: true, ignorePeriod: true, excludeReceiptId: (isEditMode && prefill && prefill.id) ? String(prefill.id) : '' })
+            : null;
+          const tenCanonRe = typeof resolvePartyAtReadForInd === 'function'
+            ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', tenR, coR, '')
+            : tenR;
+          const advHitRe = (reCtxOps && typeof computeReTenantUnappliedAdvanceMap === 'function')
+            ? computeReTenantUnappliedAdvanceMap(reCtxOps).get(`${norm(coR)}::${norm(tenCanonRe)}`)
+            : null;
+          const advHeldRe = advHitRe ? advHitRe.unappliedAdvUsd : 0;
+          const netCashDueRe = Math.max(0, round2(fifoRe.openBeforeUsd - advHeldRe));
+          const canApplyReAdv = Boolean(!isEditMode && !STATE.kioskLocked && canEnterAny() && canEnterDomainForm('re_receipts') && !canModifyTextOnly() && fifoRe.openBeforeUsd > 0.005 && advHeldRe > 0.005);
+          const reStripCls = unallocNowRe > 0.005 ? 'is-advance' : (fifoRe.openBeforeUsd > 0.005 && fifoRe.remainingOpenArUsd <= 0.005 ? 'is-ok' : '');
+          syncIdeArContextStrip(`
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong data-no-i18n="1">${esc(tenR)}</strong>
+              ${advHeldRe > 0.005 ? `<span class="badge badge-good"><span>Advance Credit Held</span><span data-no-i18n="1">: ${fmtUSD(advHeldRe, 2)}</span></span>` : ''}
+              ${advHeldRe > 0.005 && fifoRe.openBeforeUsd > 0.005 && netCashDueRe <= 0.005 ? '<span class="badge badge-ok"><span>Open Balance Covered by Advance</span></span>' : ''}
+              ${fifoRe.openBeforeUsd > 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_gross" data-val="${fifoRe.openBeforeUsd.toFixed(2)}"><span>Full Open AR</span><span data-no-i18n="1"> (${fmtUSD(fifoRe.openBeforeUsd, 2)})</span></button>` : ''}
+              ${advHeldRe > 0.005 && netCashDueRe > 0.005 && netCashDueRe < fifoRe.openBeforeUsd - 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_gross" data-val="${netCashDueRe.toFixed(2)}"><span>Net After Advance</span><span data-no-i18n="1"> (${fmtUSD(netCashDueRe, 2)})</span></button>` : ''}
+              ${canApplyReAdv ? `<button type="button" class="btn btn-sm btn-outline-bar" id="ideApplyReAdvBtn">${ic('check')} <span>Apply Advance</span></button>` : ''}
+            </div>
+            <div class="att-contract-metrics">
+              <span><small>Open Rent AR</small><b data-no-i18n="1">${fmtUSD(fifoRe.openBeforeUsd, 2)}</b></span>
+              ${advHeldRe > 0.005 ? `<span><small>Advance Credit</small><b class="good" data-no-i18n="1">${fmtUSD(advHeldRe, 2)}</b></span>` : ''}
+              ${advHeldRe > 0.005 ? `<span><small>Net Cash Due</small><b data-no-i18n="1">${fmtUSD(netCashDueRe, 2)}</b></span>` : ''}
+              <span><small>Remaining Open AR</small><b data-no-i18n="1">${fmtUSD(fifoRe.remainingOpenArUsd, 2)}</b></span>
+            </div>
+          `, reStripCls);
+        }
         if (discStRe.over100) {
           showMsg('Discount percentage cannot exceed 100%.', true);
           return false;
@@ -94579,6 +97862,32 @@
         if ($('ide_trd_allocated')) $('ide_trd_allocated').value = fmtUSD(fifoTrd.allocatedUsd, 2);
         if ($('ide_trd_unallocated')) $('ide_trd_unallocated').value = fmtUSD(fifoTrd.unallocatedUsd, 2);
         syncFifoSplitBtn(fifoTrd, trdCust, 'trd_receipts');
+        if (!trdCust) {
+          syncIdeArContextStrip('');
+        } else {
+          const coTrdNow = strVal('ide_company') || defCo;
+          const trdProf = getLiveCustomerArAndAdvanceProfile(trdCust, coTrdNow);
+          const openTrdVal = fifoTrd.openBeforeUsd > 0.005 ? fifoTrd.openBeforeUsd : trdProf.openArUsd;
+          const totAdvTrd = round2(trdProf.sameCoAdvanceUsd + trdProf.sisterAdvanceUsd);
+          const netAfterAdvTrd = (openTrdVal > 0.005 && totAdvTrd > 0.005) ? Math.max(0, round2(openTrdVal - totAdvTrd)) : null;
+          const sisBadgesTrd = (trdProf.sisterAdvances || []).map(sa => `<span class="badge badge-good"><span>Advance on</span><span data-no-i18n="1"> ${esc(sa.company)}: ${fmtUSD(sa.advanceUsd, 2)}</span></span>`).join('');
+          const trdStripCls = fifoTrd.unallocatedUsd > 0.005 ? 'is-advance' : (openTrdVal > 0.005 && fifoTrd.remainingOpenArUsd <= 0.005 ? 'is-ok' : '');
+          syncIdeArContextStrip(`
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong data-no-i18n="1">${esc(trdCust)}</strong>
+              ${trdProf.sameCoAdvanceUsd > 0.005 ? `<span class="badge badge-good"><span>Advance Credit Held</span><span data-no-i18n="1">: ${fmtUSD(trdProf.sameCoAdvanceUsd, 2)}</span></span>` : ''}
+              ${sisBadgesTrd}
+              ${openTrdVal > 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_amount" data-val="${openTrdVal.toFixed(2)}"><span>Full Open AR</span><span data-no-i18n="1"> (${fmtUSD(openTrdVal, 2)})</span></button>` : ''}
+              ${netAfterAdvTrd != null && netAfterAdvTrd > 0.005 && netAfterAdvTrd < openTrdVal - 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_amount" data-val="${netAfterAdvTrd.toFixed(2)}"><span>Net After Advance</span><span data-no-i18n="1"> (${fmtUSD(netAfterAdvTrd, 2)})</span></button>` : ''}
+            </div>
+            <div class="att-contract-metrics">
+              <span><small>Open Invoice AR</small><b data-no-i18n="1">${fmtUSD(openTrdVal, 2)}</b></span>
+              ${trdProf.sameCoAdvanceUsd > 0.005 ? `<span><small>Advance Credit</small><b class="good" data-no-i18n="1">${fmtUSD(trdProf.sameCoAdvanceUsd, 2)}</b></span>` : ''}
+              <span><small>Allocated Now</small><b data-no-i18n="1">${fmtUSD(fifoTrd.allocatedUsd, 2)}</b></span>
+              <span><small>Unallocated Credit</small><b data-no-i18n="1">${fmtUSD(fifoTrd.unallocatedUsd, 2)}</b></span>
+            </div>
+          `, trdStripCls);
+        }
         if (discStTrd.over100) {
           showMsg('Discount percentage cannot exceed 100%.', true);
           return false;
@@ -94731,8 +98040,31 @@
         const diff = round2(counted - billed);
         if ($('ide_var')) $('ide_var').value = `${fmtUSD(diff, 2)} (${Math.abs(diff) <= 1 ? 'Balanced' : 'Close Variance'})`;
       } else if (spec.key === 'hsp_memberships') {
-        const bal = Math.max(0, round2(numVal('ide_contract') - numVal('ide_paid')));
+        const contractHsp = Math.max(0, round2(numVal('ide_contract')));
+        const paidInputHsp = Math.max(0, round2(numVal('ide_paid')));
+        const isHspCollectMode = Boolean(prefill && prefill._workflowTargetId);
+        const hasPrior = isHspCollectMode || Boolean(prefill && prefill._priorPaidUsd != null);
+        const priorPaid = hasPrior ? Math.max(0, round2(Number(prefill._priorPaidUsd != null ? prefill._priorPaidUsd : (prefill.paid_usd || 0)))) : 0;
+        const paidTotalHsp = isHspCollectMode ? Math.min(contractHsp, round2(priorPaid + paidInputHsp)) : Math.min(contractHsp, paidInputHsp);
+        const openBeforeCollect = Math.max(0, round2(contractHsp - priorPaid));
+        const bal = Math.max(0, round2(contractHsp - paidTotalHsp));
         if ($('ide_balance')) $('ide_balance').value = fmtUSD(bal, 2);
+        const memNm = strVal('ide_member');
+        const hspCls = contractHsp > 0.005 && bal <= 0.005 ? 'is-ok' : '';
+        const qfAmtHsp = isHspCollectMode ? openBeforeCollect : contractHsp;
+        const qfLblHsp = isHspCollectMode ? 'Settle Remaining Balance' : 'Settle Full Contract';
+        syncIdeArContextStrip(memNm ? `
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong data-no-i18n="1">${esc(memNm)}</strong>
+            ${qfAmtHsp > 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_paid" data-val="${qfAmtHsp.toFixed(2)}"><span>${qfLblHsp}</span><span data-no-i18n="1"> (${fmtUSD(qfAmtHsp, 2)})</span></button>` : ''}
+          </div>
+          <div class="att-contract-metrics">
+            <span><small>Seasonal Contract</small><b data-no-i18n="1">${fmtUSD(contractHsp, 2)}</b></span>
+            ${hasPrior ? `<span><small>Prior Paid</small><b data-no-i18n="1">${fmtUSD(priorPaid, 2)}</b></span>` : ''}
+            <span><small>Paid Now</small><b data-no-i18n="1">${fmtUSD(paidInputHsp, 2)}</b></span>
+            <span><small>Remaining Balance</small><b data-no-i18n="1">${fmtUSD(bal, 2)}</b></span>
+          </div>
+        ` : '', hspCls);
         const sd = strVal('ide_start_date');
         const ed = strVal('ide_end_date');
         if (sd && ed && sd >= ed) {
@@ -95064,22 +98396,24 @@
       });
       syncHspChronoBounds();
     } else if (spec.key === 'hsp_memberships') {
-      const syncHspMembershipTariff = () => {
-        const hit = lookupActiveHospitalityTariff(strVal('ide_company'), strVal('ide_unit'), strVal('ide_start_date') || today);
-        if ($('ide_contract')) $('ide_contract').value = String(hit.seasonal_rate_usd);
-        if (!isEditMode && $('ide_season') && hit.season) $('ide_season').value = hit.season;
-        const hintEl = $('ideRateSourceHint');
-        if (hintEl) {
-          hintEl.textContent = hit.isFallback
-            ? `Baseline rate (${hit.tariffId} · ${fmtUSD(hit.seasonal_rate_usd, 0)})`
-            : `Chrono Tariff ${hit.tariffId} (${fmtUSD(hit.seasonal_rate_usd, 0)})`;
-        }
-        recalcLive();
-      };
-      ['ide_company', 'ide_unit', 'ide_start_date'].forEach(fid => {
-        const el = $(fid);
-        if (el) el.addEventListener('change', syncHspMembershipTariff);
-      });
+      if (!(prefill && prefill._workflowTargetId)) {
+        const syncHspMembershipTariff = () => {
+          const hit = lookupActiveHospitalityTariff(strVal('ide_company'), strVal('ide_unit'), strVal('ide_start_date') || today);
+          if ($('ide_contract')) $('ide_contract').value = String(hit.seasonal_rate_usd);
+          if (!isEditMode && $('ide_season') && hit.season) $('ide_season').value = hit.season;
+          const hintEl = $('ideRateSourceHint');
+          if (hintEl) {
+            hintEl.textContent = hit.isFallback
+              ? `Baseline rate (${hit.tariffId} · ${fmtUSD(hit.seasonal_rate_usd, 0)})`
+              : `Chrono Tariff ${hit.tariffId} (${fmtUSD(hit.seasonal_rate_usd, 0)})`;
+          }
+          recalcLive();
+        };
+        ['ide_company', 'ide_unit', 'ide_start_date'].forEach(fid => {
+          const el = $(fid);
+          if (el) el.addEventListener('change', syncHspMembershipTariff);
+        });
+      }
     } else if (spec.key === 'hsp_revenue') {
       const syncHspRevenueTariff = () => {
         const catStr = strVal('ide_category');
@@ -95254,7 +98588,9 @@
       }
       const prevSig = FORM_UI.lastDomainNearCopySig || '';
       const tickedBefore = Boolean($('ide_nearcopyok') && $('ide_nearcopyok').checked);
-      const domOrig = isEditMode ? prefill : null;
+      const domOrig = (isEditMode || (prefill && prefill._workflowTargetId))
+        ? Object.assign({}, prefill, prefill._workflowTargetId ? { id: prefill._workflowTargetId } : {})
+        : null;
       const ncd = domainNearCopyDecision(spec.key, cand, domOrig, hit => tickedBefore && prevSig === domainNearCopySig(spec.key, hit));
       syncDomainNearCopyBanner(spec.key, ncd.hit);
       return ncd;
@@ -95283,6 +98619,38 @@
     const ideNcCb = $('ide_nearcopyok');
     if (ideNcCb) ideNcCb.addEventListener('change', () => { if (ideNcCb.checked) showMsg(''); });
     formEl.addEventListener('click', ev => {
+      const qfBtn = ev.target && ev.target.closest ? ev.target.closest('[data-ide-quickfill]') : null;
+      if (qfBtn) {
+        ev.preventDefault();
+        const fid = qfBtn.getAttribute('data-ide-quickfill');
+        const qVal = qfBtn.getAttribute('data-val');
+        if (fid && $(fid) && qVal != null) {
+          $(fid).value = qVal;
+          $(fid).dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        return;
+      }
+      const applyReAdvBtn = ev.target && ev.target.closest ? ev.target.closest('#ideApplyReAdvBtn') : null;
+      if (applyReAdvBtn) {
+        ev.preventDefault();
+        const coNow = strVal('ide_company') || defCo;
+        const tenNow = strVal('ide_tenant');
+        const res = applyReTenantUnallocatedAdvance(coNow, tenNow);
+        if (res && res.ok) {
+          const reAfter = typeof computeRealEstateOperations === 'function' ? computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true }) : null;
+          const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+            ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', tenNow, coNow, '')
+            : tenNow;
+          const remOpen = round2(((reAfter && reAfter.invoices) || []).filter(iv => iv
+            && norm(iv.company || '') === norm(coNow)
+            && norm(resolvePartyAtReadForInd('Real Estate & Property', 'customer', iv.tenant || '', iv.company || '', iv.date || '')) === norm(tenCanon)
+            && Number(iv.open_ar_usd || 0) > 0.005
+          ).reduce((s, iv) => s + Number(iv.open_ar_usd || 0), 0));
+          if ($('ide_gross')) $('ide_gross').value = remOpen > 0.005 ? remOpen.toFixed(2) : '0.00';
+          recalcLive();
+        }
+        return;
+      }
       const unitBtn = ev.target && ev.target.closest ? ev.target.closest('[data-ide-disc-unit]') : null;
       if (!unitBtn) return;
       ev.preventDefault();
@@ -95354,6 +98722,10 @@
       }
       if (isEditMode && (!canModifyRecord() || canModifyTextOnly())) {
         toast('Supervisor permission required to edit financial amounts in Smart Form', 'err');
+        return;
+      }
+      if (prefill && prefill._workflowTargetId && (STATE.kioskLocked || canModifyTextOnly() || (spec.key === 'hsp_memberships' && !seatLens(activeUser()).books))) {
+        toast('Supervisor or Finance entry rights required', 'err');
         return;
       }
       if (!canManageSiblingChronoSchedule(spec.key)) {
@@ -95610,6 +98982,15 @@
         const isClientRct = !(billedRaw > 0.005);
         const billed = isClientRct ? 0 : billedRaw;
         const dt = strVal('ide_date') || today;
+        if (typeof statementLockFor === 'function') {
+          const wm = statementLockFor('ins_policies', co, [client, `${co} · ${client}`], [dt], 'revenue');
+          if (wm) {
+            const msg = `Customer statement for ${client} is confirmed sent through ${wm.through}.`;
+            showMsg(msg, true);
+            toast(msg, 'err');
+            return;
+          }
+        }
         const openAr = isClientRct ? 0 : Math.max(0, round2(billed - col));
         addIndustryCustomRow('ins_billing', {
           id: recId,
@@ -95773,6 +99154,16 @@
       } else if (spec.key === 're_receipts') {
         const tenant = strVal('ide_tenant');
         if (!tenant) { showMsg('Tenant Name is required.', true); return; }
+        const rctDt = strVal('ide_date') || today;
+        if (typeof statementLockFor === 'function') {
+          const wm = statementLockFor('re_invoicing', co, [tenant, `${co} · ${tenant}`], [rctDt], 'revenue');
+          if (wm) {
+            const msg = `Customer statement for ${tenant} is confirmed sent through ${wm.through}.`;
+            showMsg(msg, true);
+            toast(msg, 'err');
+            return;
+          }
+        }
         const gross = Math.max(0, round2(numVal('ide_gross')));
         const dep = Math.max(0, round2(numVal('ide_deposit')));
         const discStRe = evalDiscInputState(numVal('ide_discount'), FORM_UI.ideDiscUnit === 'pct' ? (FORM_UI.ideSettleBase > 0 ? FORM_UI.ideSettleBase : Math.max(0, round2(gross - dep))) : Math.max(0, round2(gross - dep)), FORM_UI.ideDiscUnit);
@@ -95987,6 +99378,15 @@
         const customer = strVal('ide_customer');
         if (!customer) { showMsg('Customer is required.', true); return; }
         const dt = strVal('ide_date') || today;
+        if (typeof statementLockFor === 'function') {
+          const wm = statementLockFor('trd_sales', co, [customer, `${co} · ${customer}`], [dt], 'revenue');
+          if (wm) {
+            const msg = `Customer statement for ${customer} is confirmed sent through ${wm.through}.`;
+            showMsg(msg, true);
+            toast(msg, 'err');
+            return;
+          }
+        }
         const fx = getLbpFxRate(dt) || 89500;
         const usdAmt = Math.max(0, round2(numVal('ide_amount')));
         const lbpAmt = Math.max(0, Math.round(numVal('ide_lbp')));
@@ -96251,24 +99651,71 @@
         });
       } else if (spec.key === 'hsp_memberships') {
         const contract = numVal('ide_contract');
-        const paid = Math.min(contract, numVal('ide_paid'));
-        const bal = round2(contract - paid);
-        addIndustryCustomRow('hsp_memberships', {
-          id: recId,
-          company: co,
-          member: strVal('ide_member') || 'Seasonal Member',
-          unit: strVal('ide_unit') || 'Beach Cabana',
-          season: strVal('ide_season') || 'Summer 2026',
-          start_date: strVal('ide_start_date') || '2026-05-01',
-          end_date: strVal('ide_end_date') || '2026-10-31',
-          contract_usd: contract,
-          paid_usd: paid,
-          balance_usd: bal,
-          due_date: '2026-10-15',
-          status: bal <= 0 ? 'Paid in Full' : 'Partial / Active',
-          notes: 'Seasonal membership contract',
-          ...domNearCopyLink
-        });
+        const memName = strVal('ide_member') || 'Seasonal Member';
+        const unitVal = strVal('ide_unit') || 'Beach Cabana';
+        const seasonVal = strVal('ide_season') || 'Summer 2026';
+        const sdVal = strVal('ide_start_date') || '2026-05-01';
+        const edVal = strVal('ide_end_date') || '2026-10-31';
+        const wfTargetMemId = String((prefill && prefill._workflowTargetId) || '').trim();
+        const payDt = strVal('ide_date') || today;
+        if (wfTargetMemId) {
+          const hspAllCur = typeof computeHospitalityOperations === 'function' ? computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true }) : { membershipRows: [] };
+          const canonMem = (hspAllCur.membershipRows || []).find(m => m && String(m.id || '').trim() === wfTargetMemId) || null;
+          const canonCo = (canonMem && canonMem.company) || co;
+          const canonMemName = (canonMem && canonMem.member) || memName;
+          if (typeof statementLockFor === 'function') {
+            const wm = statementLockFor('hsp_memberships', canonCo, [canonMemName, `${canonCo} · ${canonMemName}`], [payDt], 'revenue');
+            if (wm) {
+              const msg = `Customer statement for ${canonMemName} is confirmed sent through ${wm.through}.`;
+              showMsg(msg, true);
+              toast(msg, 'err');
+              return;
+            }
+          }
+          const collectNow = Math.max(0, round2(numVal('ide_paid')));
+          if (!(collectNow > 0.005)) {
+            showMsg('Collection Amount ($) > 0 is required.', true);
+            return;
+          }
+          const canonContract = canonMem ? round2(Number(canonMem.contract_usd || contract)) : round2(contract);
+          const canonPriorPaid = canonMem ? Math.max(0, round2(Number(canonMem.paid_usd || 0))) : Math.max(0, round2(Number(prefill._priorPaidUsd || 0)));
+          const nextPaid = Math.min(canonContract, round2(canonPriorPaid + collectNow));
+          const nextBal = Math.max(0, round2(canonContract - nextPaid));
+          saveIndustryWorkflowPatch('hsp_memberships', wfTargetMemId, {
+            paid_usd: nextPaid,
+            balance_usd: nextBal,
+            last_collection_date: payDt,
+            status: nextBal <= 0.005 ? 'Paid in Full' : 'Partial / Active'
+          });
+        } else {
+          if (typeof statementLockFor === 'function') {
+            const wm = statementLockFor('hsp_memberships', co, [memName, `${co} · ${memName}`], [sdVal], 'revenue');
+            if (wm) {
+              const msg = `Customer statement for ${memName} is confirmed sent through ${wm.through}.`;
+              showMsg(msg, true);
+              toast(msg, 'err');
+              return;
+            }
+          }
+          const paid = Math.min(contract, numVal('ide_paid'));
+          const bal = round2(contract - paid);
+          addIndustryCustomRow('hsp_memberships', {
+            id: recId,
+            company: co,
+            member: memName,
+            unit: unitVal,
+            season: seasonVal,
+            start_date: sdVal,
+            end_date: edVal,
+            contract_usd: contract,
+            paid_usd: paid,
+            balance_usd: bal,
+            due_date: '2026-10-15',
+            status: bal <= 0.005 ? 'Paid in Full' : 'Partial / Active',
+            notes: 'Seasonal membership contract',
+            ...domNearCopyLink
+          });
+        }
       } else if (spec.key === 'hsp_stock') {
         const opn = numVal('ide_open');
         const pur = numVal('ide_purch');
@@ -96534,13 +99981,13 @@
         formEl._rateImpactOkSig = '';
       }
 
-      const wfImpPatchTargetId = (spec.key === 'trd_purchases' && prefill && prefill._workflowTargetId) ? String(prefill._workflowTargetId).trim() : '';
+      const wfImpPatchTargetId = ((spec.key === 'trd_purchases' || spec.key === 'hsp_memberships') && prefill && prefill._workflowTargetId) ? String(prefill._workflowTargetId).trim() : '';
       if (spec.key !== 'hld_extended' && spec.key !== 'trd_receipts') {
         const modalForceRowIds = wfImpPatchTargetId ? [] : [`${spec.key}::${recId}`];
         if (spec.key === 're_leases' && !isEditMode) modalForceRowIds.push(`re_invoicing::INV-${recId}`);
         // The kept schedule (closed the day before) and a later one that handed its link over are sent too
         if (keptSplit) (keptSplit.postIds || []).forEach(pid => modalForceRowIds.push(`${spec.key}::${pid}`));
-        const modalForceEditKeys = wfImpPatchTargetId ? [`WF::trd_purchases::${wfImpPatchTargetId}`] : [];
+        const modalForceEditKeys = wfImpPatchTargetId ? [`WF::${spec.key}::${wfImpPatchTargetId}`] : [];
         // A schedule kept apart keeps its own cell edits, all but its end and status (the split closed it)
         if (keptSplit && prefill && prefill._editKey && trimKeptSiblingCellEdits(prefill._editKey)) modalForceEditKeys.push(prefill._editKey);
         if (isEditMode && prefill && prefill._editKey && !keptSplit) {
@@ -115979,7 +119426,7 @@
 
           ${secHdr('2. Quantities & Amounts')}
           ${fld(`Quantity (<span id="lbl_uom">${initSalesUom}</span>) *`, inp('f_qty', 'number', '', 'step="0.01" min="0.01" inputmode="decimal"'), { id: 'wrap_f_qty', lockField: 'f_qty', lockReason: 'Locked to Truck Capacity (m³) when measured in m³; unlocked & blank when Unit = Ton so you can enter weighed tons', hintId: 'hint_qty', hint: '' })}
-          ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initSalesUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initSalesUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initSalesUom), { id: 'wrap_f_uom', hintId: 'hint_uom', hint: '' })}
+          ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initSalesUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initSalesUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initSalesUom), { id: 'wrap_f_uom', lockField: 'f_uom', lockReason: 'Locked to the unit of the price agreement', hintId: 'hint_uom', hint: '' })}
           ${fld('Customer-declared Qty', inp('f_extqty', 'number', '', 'step="0.01" min="0" inputmode="decimal" placeholder="Customer ticket qty"'), { id: 'wrap_f_extqty', hidden: true })}
           ${fld(`<span id="lbl_unitprice">Unit Price ($ / ${initSalesUom}) *</span> <span id="lbl_pricelock" hidden>—</span>`, inp('f_unitprice', 'number', '', 'step="0.01" min="0" inputmode="decimal" placeholder="Auto from Agreement..." readonly'), { id: 'wrap_f_unitprice', lockField: 'f_unitprice', lockReason: 'Locked on Pickup & Delivery to active Price Agreement or List Price', hintId: 'hint_price', hint: '' })}
           ${fld('<span id="lbl_mat_total">Material Total (USD) *</span>', inp('f_mat_total', 'number', '0.00', 'step="0.01" readonly'), { id: 'wrap_f_mat_total', lockField: 'f_mat_total', lockReason: 'Computed as Quantity × Unit Price + Tier Adjustment − Discount', hintId: 'hint_mat_total', hint: 'Qty × Unit Price + Tier Adj − Discount' })}
@@ -116082,7 +119529,7 @@
           <input type="hidden" id="f_raw_price_pending" value="0">
           ${fld('Discount ($)', inp('f_discount', 'number', pendRawEditRow ? Number(pendRawEditRow.discount || 0).toFixed(2) : '0.00', 'step="0.01" min="0" inputmode="decimal"'), { id: 'wrap_f_discount' })}
           ${fld(`Quantity (<span id="lbl_uom">${initRawUom}</span>) *`, inp('f_qty', 'number', pendRawEditRow ? String(pendRawEditRow.qty || '') : '', 'step="0.01" min="0.01" inputmode="decimal"'), { id: 'wrap_f_qty', lockField: 'f_qty', lockReason: 'Locked to Truck Capacity (m³) when measured in m³; unlocked & blank when Unit = Ton so you can enter weighed tons', hintId: 'hint_qty', hint: '' })}
-          ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initRawUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initRawUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill${initRawUom === 'Truck' ? ' active' : ''}" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initRawUom), { id: 'wrap_f_uom', ...(pendRawEditRow ? { lockField: 'f_uom', lockReason: 'Locked while entering final supplier invoice price' } : {}), hintId: 'hint_uom', hint: '' })}
+          ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initRawUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initRawUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill${initRawUom === 'Truck' ? ' active' : ''}" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initRawUom), { id: 'wrap_f_uom', lockField: 'f_uom', lockReason: pendRawEditRow ? 'Locked while entering final supplier invoice price' : 'Locked to the unit of the price agreement', hintId: 'hint_uom', hint: '' })}
           ${fld(
             `<span style="display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;flex-wrap:wrap"><span id="lbl_unitprice">Material Unit Cost ($ / ${initRawUom}) *</span> <span id="lbl_pricelock" hidden>-</span>${pendRawEditRow ? `<span class="badge badge-ok">Enter Final Price</span>` : `<span class="uom-quick-pills" id="rawPriceModePills"><button type="button" class="uom-qpill active" data-raw-price-mode="priced">Agreed / Priced</button><button type="button" class="uom-qpill" data-raw-price-mode="pending">Price Pending ($0)</button></span>`}</span>`,
             `<div id="rawPriceInputWrap">${inp('f_unitprice', 'number', '', `step="0.01" placeholder="${pendRawEditRow ? 'Enter final supplier unit cost ($) *' : 'Auto from Site Rule...'}" ${pendRawEditRow ? '' : 'readonly'}`)}</div><button type="button" class="exp-pending-banner" id="rawSwitchToPricedBtn" data-raw-price-mode="priced" hidden><strong>⏳ Supplier Invoice Price Pending ($0.00 Material Leg)</strong><small>Logs receipt quantity into Material &amp; Site ledger now · click to enter a unit price</small></button>`,
@@ -117430,7 +120877,23 @@
     return allowedCompanyNames(activeUser())[0] || 'WTC';
   }
 
+  // Sales and Raw Material ticket rates come only from the price agreement or list price (owner 2026-11-29): no seat
+  // unlocks them, not even a Supervisor. A rate typed before this rule stays as posted (it reads as unlocked so every
+  // recalculation keeps it, but the input stays read-only) until someone hands it back to the agreement.
+  function isAgreementRateField(fieldId) {
+    // An Unregistered (spot cash) sale has no agreement: its price stays typed, as before
+    return (fieldId === 'f_unitprice' || fieldId === 'f_transunitprice')
+      && (STATE.modalForm === 'raw' || (STATE.modalForm === 'sales' && val('f_saletype') !== 'Unregistered'));
+  }
+  function legacyTypedRateKept(fieldId) {
+    const er = STATE.editingRecord;
+    const orig = (er && (er.crKey === 'sales_tickets' || er.crKey === 'raw_purchases')) ? er.orig : null;
+    if (!orig || !Array.isArray(orig.admin_overrides) || !orig.admin_overrides.includes(fieldId)) return false;
+    return !(FORM_UI.legacyRateReleased && FORM_UI.legacyRateReleased[fieldId]);
+  }
+
   function isFieldAdminUnlocked(fieldId) {
+    if (isAgreementRateField(fieldId)) return legacyTypedRateKept(fieldId);
     if (FORM_UI.adminUnlockCompany && norm(resolveCurrentFormOverrideCompany()) !== norm(FORM_UI.adminUnlockCompany)) {
       return false;
     }
@@ -117689,6 +121152,22 @@
     const isAdmin = isAdminUser();
     const roleCanUnlock = canUnlockField(fieldId);
 
+    if (adminOpen && isAgreementRateField(fieldId)) {
+      // A rate typed before rates came only from the agreement: kept as posted, never typed over
+      if (wrap) {
+        wrap.classList.add('is-policy-locked');
+        wrap.classList.remove('is-admin-unlocked');
+      }
+      if (el.tagName === 'INPUT') el.readOnly = true;
+      el.dataset.policyLockedNow = '0';
+      if (pill) {
+        pill.className = 'pa-lock-pill locked';
+        pill.innerHTML = `${ic('lock')} <span class="lp-short">Kept</span><span class="sr-only"> KEPT AS POSTED</span>`;
+        pill.removeAttribute('title');
+        pill.setAttribute('data-ui-tip', 'Typed before rates came only from the price agreement · kept as posted · click to price it from the agreement instead');
+      }
+      return false;
+    }
     if (adminOpen) {
       if (wrap) {
         wrap.classList.remove('is-policy-locked');
@@ -117793,6 +121272,8 @@
     body.querySelectorAll('.form-field[data-policy-lock]').forEach(w => {
       if (w.hidden) return;
       const fid = w.getAttribute('data-policy-lock');
+      // Ticket rates follow the price agreement and are never offered for unlock
+      if (isAgreementRateField(fid)) return;
       const lblEl = w.querySelector('.pa-fld-lbl');
       const lblClone = lblEl ? lblEl.cloneNode(true) : null;
       if (lblClone) lblClone.querySelectorAll('[hidden]').forEach(h => h.remove());
@@ -117820,6 +121301,12 @@
   function openAdminUnlockPrompt(targetFieldId) {
     const box = $('paAdminUnlockBox');
     if (!box) return;
+    if (isAgreementRateField(targetFieldId)) {
+      box.hidden = true;
+      box.innerHTML = '';
+      toast('Ticket rates come only from the price agreement or list price. To change this price, change the agreement.', 'err');
+      return;
+    }
     if (STATE.editingRecord && STATE.editingRecord.id && canModifyTextOnly() && /^(f_unitprice|f_transunitprice|f_qty|f_uom|f_mat_total|f_trans_total|f_total_usd|f_fxrate)$/.test(String(targetFieldId || ''))) {
       box.hidden = true;
       box.innerHTML = '';
@@ -118257,6 +121744,7 @@
       btnRelockAll.addEventListener('click', () => {
         FORM_UI.adminUnlocked = {};
         FORM_UI.adminUnlockCompany = '';
+        FORM_UI.legacyRateReleased = { f_unitprice: true, f_transunitprice: true };
         FORM_UI.priceManual = false;
         FORM_UI.transManual = false;
         FORM_UI.methodManual = false;
@@ -121488,11 +124976,23 @@
   // opts.signed: a purchase or site-transport rate may be negative (reverse-charge: the site pays us to take the
   // material, e.g. -$3.00/m3). It converts by magnitude and preserves sign; without opts.signed a rate at or below
   // zero still reads as no rate, as before (sales, customer haulage, fuel surcharge, list price).
+  // opts.truckM3: the ticket's truck size in m³ (agreement truck size or the truck's capacity). A per m³ / per Ton rate
+  // on a Truck-unit ticket is charged per load: rate × truck m³ (× t/m³ for a Ton rate). Without a truck size the rate
+  // is left as it is and needsTruckSize is set, so the form can stop the Post (owner 2026-11-29).
+  // Agreement and list-price re-pricing converts a per m³ / per Ton rate to a per-truck price only on tickets dated
+  // from the day that rule shipped: an older Truck-unit ticket keeps the figures it was posted with (owner: old
+  // tickets stay as they are).
+  function truckConvOptsFor(truckM3, ticketDate, row, leg) {
+    // a leg the form priced per truck load carries truck_rate_per_load_mat / _trans, whatever the ticket's date
+    // (back-dated, after hours); each leg is judged by its own stamp
+    return (row && row[leg === 'trans' ? 'truck_rate_per_load_trans' : 'truck_rate_per_load_mat'] === true)
+      || String(ticketDate || '').slice(0, 10) >= '2026-11-29' ? { truckM3 } : {};
+  }
   function convertRateForTicketUom(rawRate, srcUnit, ticketUom, tonFactor, opts) {
     const signedRate = Number(rawRate || 0);
     if (opts && opts.signed && Number.isFinite(signedRate) && signedRate < 0) {
-      const mag = convertRateForTicketUom(-signedRate, srcUnit, ticketUom, tonFactor);
-      return { rate: -mag.rate, converted: mag.converted, note: mag.note ? mag.note.replace(/^converted from \$/, 'converted from -$') : '' };
+      const mag = convertRateForTicketUom(-signedRate, srcUnit, ticketUom, tonFactor, { truckM3: opts.truckM3 });
+      return { rate: -mag.rate, converted: mag.converted, note: mag.note ? mag.note.replace(/^converted from \$/, 'converted from -$') : '', needsTruckSize: Boolean(mag.needsTruckSize) };
     }
     const rate = signedRate;
     if (!(rate > 0)) return { rate: 0, converted: false, note: '' };
@@ -121500,6 +125000,15 @@
     const sU = String(srcUnit || 'm³').trim();
     const tU = String(ticketUom || 'm³').trim();
     const tf = Number(tonFactor) > 0 ? Number(tonFactor) : 0;
+    if (/^truck$/i.test(tU) && !/^truck$/i.test(sU)) {
+      const cap = Number(opts && opts.truckM3);
+      if (!(cap > 0)) return { rate: r4(rate), converted: false, note: '', needsTruckSize: true };
+      if (/^tons?$/i.test(sU)) {
+        const tpm = tf > 0 ? tf : 1;
+        return { rate: r4(rate * tpm * cap), converted: true, note: `converted from ${fmtUSD(rate, 2)}/Ton × ${fmtNum(cap, 2)} m³ truck${tpm !== 1 ? ` × ${tpm} t/m³` : ''}` };
+      }
+      return { rate: r4(rate * cap), converted: true, note: `converted from ${fmtUSD(rate, 2)}/m³ × ${fmtNum(cap, 2)} m³ truck` };
+    }
     if (/^m/i.test(sU) && /^tons?$/i.test(tU) && tf > 0 && tf !== 1) {
       const conv = r4(rate / tf);
       return { rate: conv, converted: true, note: `converted from ${fmtUSD(rate, 2)}/m³ ÷ ${tf} t/m³` };
@@ -121586,6 +125095,32 @@
     };
   }
 
+  // Sales and Raw Material tickets: the unit follows the price agreement (owner 2026-11-29). Locked unless a Supervisor
+  // unlocks it; an edit opens on the ticket's own unit and locks again once that already is the agreement's unit (an
+  // older ticket saved in another unit stays as saved, with the mismatch note).
+  function syncAgreementUomLock(locked, targetUom) {
+    const uEl = $('f_uom');
+    if (!uEl) return false;
+    if (locked && !FORM_UI.hydrating && isAutoEditUnlockedField('f_uom') && norm(uEl.value) === norm(targetUom)) {
+      FORM_UI.autoUnlockedForEdit.delete('f_uom');
+      if (FORM_UI.adminUnlocked) delete FORM_UI.adminUnlocked.f_uom;
+      FORM_UI.uomManual = false;   // same value; from here a keyboard change on the locked select is put back
+    }
+    // A new ticket follows the agreement's unit whatever filled the select (Smart Scan, the keyboard on a locked
+    // select); a return mirrors its outbound ticket and a Price Pending completion keeps the logged unit
+    const isNewTicket = !(STATE.editingRecord && STATE.editingRecord.id) && !STATE.editingPendingRawId;
+    if (locked && isNewTicket && !isFieldAdminUnlocked('f_uom') && FORM_UI.ticketDisposition !== 'return_wtc') {
+      FORM_UI.uomManual = false;
+    }
+    return applyFieldLockState('f_uom', Boolean(locked), locked ? `Locked to the unit of the price agreement (${targetUom})` : 'Select m³, Ton, or Truck');
+  }
+  // Note under an unlocked unit that differs from the agreement's: the ticket still prices by the unit chosen
+  function agreementUomMismatchNote(uom, targetUom, perLoad) {
+    if (!uom || !targetUom || norm(uom) === norm(targetUom)) return '';
+    if (perLoad) return `Differs from the price agreement (Per Truck Load) · the price stays per load`;
+    return `Differs from the price agreement (per ${targetUom}) · the rate is converted to ${/^truck$/i.test(String(uom)) ? 'a price per truck load' : 'per ' + uom}`;
+  }
+
   function syncUomQuickPillsUI(activeUom) {
     const bar = $('uomQuickPills');
     if (!bar) return;
@@ -121595,11 +125130,10 @@
     });
   }
 
-  // Rate basis pills under an Admin-unlocked unit rate on Sales and Raw Material tickets (owner 2026-11-28):
-  // "Per Truck Load" charges the rate once, "Per m³ / Per Ton" multiplies it by the quantity. The agreement is not
-  // touched; the choice is saved on the ticket (mat_basis / trans_basis) and kept by later re-pricing while the rate
-  // stays overridden. Shown only to full-edit seats with the rate unlocked, never on a Truck unit or a return.
-  // Returns { on, pick, calcVal }: calcVal is what the 360 calc and the save read (undefined = keep what the ticket has).
+  // Rate basis pills (owner 2026-11-28) are retired with rate typing on tickets (owner 2026-11-29): the unit, locked
+  // to the price agreement, now says how a leg is charged. A basis saved on a ticket whose typed rate is kept stays
+  // with it; once that rate goes back to the agreement, so does the basis. Returns { on, pick, calcVal } as before:
+  // calcVal is what the 360 calc and the save read (undefined = keep what the ticket has).
   function syncFormLegBasisPills(leg, uom, legShown) {
     const isTr = leg === 'trans';
     const fid = isTr ? 'f_transunitprice' : 'f_unitprice';
@@ -121607,70 +125141,11 @@
     const er = STATE.editingRecord;
     const orig = (er && (er.crKey === 'raw_purchases' || er.crKey === 'sales_tickets')) ? er.orig : null;
     const wordOnly = typeof canModifyTextOnly === 'function' && canModifyTextOnly();
-    const disp = FORM_UI.ticketDisposition || 'standard';
-    const on = Boolean(wrap && legShown && !wordOnly && disp === 'standard'
-      && !/^truck$/i.test(String(uom || '').trim()) && isFieldAdminUnlocked(fid));
-    if (!FORM_UI.legBasis) FORM_UI.legBasis = {};
-    const origPick = orig ? ticketLegBasisPick(orig, leg, orig.uom) : '';
-    const pick = normTicketLegBasis(FORM_UI.legBasis[leg] !== undefined ? FORM_UI.legBasis[leg] : origPick);
-    let box = $(isTr ? 'transBasisPills' : 'matBasisPills');
-    if (!on) {
-      if (box) box.hidden = true;
-      // An Admin who locks the rate again hands the leg back to the agreement; anyone else leaves the ticket's choice as it is
-      const relocked = Boolean(orig && !wordOnly && legShown && wrap && !isFieldAdminUnlocked(fid));
-      const hidOff = $(isTr ? 'f_trans_basis' : 'f_mat_basis');
-      if (hidOff && relocked && hidOff.value !== '') hidOff.value = '';
-      return { on: false, pick: '', calcVal: relocked ? '' : undefined };
-    }
-    if (!box) {
-      box = document.createElement('div');
-      box.className = 'leg-basis-pills';
-      box.id = isTr ? 'transBasisPills' : 'matBasisPills';
-      box.setAttribute('role', 'group');
-      box.setAttribute('aria-label', 'Rate Basis');
-      box.innerHTML = `<span class="leg-basis-lbl" data-ui-tip="Admin choice for this ticket only: charge the rate once per load, or multiply it by the quantity. The agreement stays as it is.">Rate Basis</span>`
-        + `<button type="button" class="uom-qpill" data-leg-basis="truck">Per Truck Load</button>`
-        + `<button type="button" class="uom-qpill" data-leg-basis="qty">Per m³</button>`
-        + `<input type="hidden" id="${isTr ? 'f_trans_basis' : 'f_mat_basis'}" value="${esc(origPick)}">`;
-      const hid = box.querySelector('input[type="hidden"]');
-      if (hid) hid.dataset.initVal = origPick;
-      box.addEventListener('click', ev => {
-        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-leg-basis]') : null;
-        if (!btn) return;
-        ev.preventDefault();
-        ev.stopPropagation();
-        const v = btn.getAttribute('data-leg-basis');
-        const cur = normTicketLegBasis(FORM_UI.legBasis && FORM_UI.legBasis[leg] !== undefined ? FORM_UI.legBasis[leg] : origPick);
-        if (!FORM_UI.legBasis) FORM_UI.legBasis = {};
-        // A second tap on the chosen pill hands the leg back to the agreement
-        const nextPick = cur === v ? '' : v;
-        FORM_UI.legBasis[leg] = nextPick;
-        if (!FORM_UI.legBasisAutoTaken) FORM_UI.legBasisAutoTaken = {};
-        const rateEl = $(fid);
-        const rateUntouched = Boolean(rateEl && rateEl.dataset && rateEl.dataset.initVal !== undefined && String(rateEl.value ?? '') === String(rateEl.dataset.initVal));
-        if (nextPick === origPick && FORM_UI.legBasisAutoTaken[leg] && rateUntouched && FORM_UI.autoUnlockedForEdit instanceof Set) {
-          // Back where the ticket started with the rate untouched: the rate is not an override after all
-          FORM_UI.autoUnlockedForEdit.add(fid);
-          FORM_UI.legBasisAutoTaken[leg] = false;
-        } else if (FORM_UI.autoUnlockedForEdit instanceof Set && FORM_UI.autoUnlockedForEdit.has(fid)) {
-          FORM_UI.autoUnlockedForEdit.delete(fid);
-          FORM_UI.legBasisAutoTaken[leg] = true;
-        }
-        if (isTr) FORM_UI.transManual = true; else FORM_UI.priceManual = true;
-        FORM_UI.userInteracted = true;
-        recalcForm();
-      });
-      wrap.appendChild(box);
-    }
-    box.hidden = false;
-    const qtyBtn = box.querySelector('[data-leg-basis="qty"]');
-    if (qtyBtn) {
-      const qLbl = /^ton/i.test(String(uom || '').trim()) ? 'Per Ton' : 'Per m³';
-      if (qtyBtn.dataset.lbl !== qLbl) { qtyBtn.dataset.lbl = qLbl; qtyBtn.textContent = qLbl; }
-    }
-    const hid = $(isTr ? 'f_trans_basis' : 'f_mat_basis');
-    if (hid && hid.value !== pick) hid.value = pick;
-    return { on: true, pick, calcVal: pick };
+    const box = $(isTr ? 'transBasisPills' : 'matBasisPills');
+    if (box) box.hidden = true;
+    // A full-edit seat on a leg the agreement prices hands any saved basis back to the agreement
+    const relocked = Boolean(orig && !wordOnly && legShown && wrap && !isFieldAdminUnlocked(fid));
+    return { on: false, pick: '', calcVal: relocked ? '' : undefined };
   }
   // Marks the pill the leg is charged by now (the Admin's pick, else what the agreement gives)
   function paintFormLegBasisPills(leg, isFlat, ui) {
@@ -122179,7 +125654,8 @@
     const targetUom = tonMode.isTon
       ? 'Ton'
       : ((!matNoCharge && matRule && matRule.unit && !matIsIndiff) ? matRule.unit : (product ? baseUom : (company === 'BBConstruction' ? 'Ton' : 'm³')));
-    applyFieldLockState('f_uom', false, 'Select m³, Ton, or Truck');
+    const uomAgrLocked = !isUnreg && Boolean(product);
+    syncAgreementUomLock(uomAgrLocked, targetUom);
     if (uomEl && !FORM_UI.uomManual) {
       uomEl.value = targetUom;
     }
@@ -122223,13 +125699,14 @@
           : (effCap
               ? `${truckRow ? truckRow.name + ' ' : ''}truck size (${fmtNum(effCap, 1)} m³)`
               : 'truck capacity (select Truck)'));
+    const uomOffAgr = uomAgrLocked ? agreementUomMismatchNote(uom, targetUom, matIsIndiff) : '';
     setHint('hint_uom',
-      isTonUom
+      (isTonUom
         ? (tonMode.reason || 'Weighed in Tons · Quantity unlocked')
         : (isTruckUom
             ? 'Measured per Truck load · Quantity locked to 1'
-            : `Measured in m³ · Quantity locked to ${m3LockSource}`),
-      isTonUom ? 'ok' : '');
+            : `Measured in m³ · Quantity locked to ${m3LockSource}`)) + (uomOffAgr ? ' · ' + uomOffAgr : ''),
+      uomOffAgr ? 'warn' : (isTonUom ? 'ok' : ''));
 
     const priceLocked = applyFieldLockState('f_unitprice', !isUnreg, 'Locked to active Price Agreement or List Price on Pickup & Delivery');
     const transLocked = applyFieldLockState('f_transunitprice', isDelivery, 'Locked to Price Agreement transport rate on Delivery');
@@ -122257,8 +125734,12 @@
 
     const ruleMatUnit = effectiveRuleMatUnit(matRule, prod, company, customer, effDate);
     const rawMatRate = (matRule && !matNoCharge) ? (matIsIndiff ? Number(ruleIndiffPrice(matRule) || 0) : Number(matRule.unit_price ?? matRule.price ?? 0)) : 0;
-    const matConv = (matRule && !matNoCharge && !matIsIndiff) ? convertRateForTicketUom(rawMatRate, ruleMatUnit, uom, tonFactor) : { rate: rawMatRate, converted: false, note: '' };
-    const agreedMatRate = matConv.rate;
+    const convOpts = { truckM3: effCap };
+    const matConv = (matRule && !matNoCharge && !matIsIndiff) ? convertRateForTicketUom(rawMatRate, ruleMatUnit, uom, tonFactor, convOpts) : { rate: rawMatRate, converted: false, note: '' };
+    // A per m³ / per Ton agreement charged per truck load keeps its truck-size tier adjustment (rate x m³ + tier)
+    const matTruckTier = (isTruckUom && matConv.converted && effCap && window.MFG_FORMS)
+      ? Number((window.MFG_FORMS.matchTier(matRule, Number(effCap)) || {}).adj || 0) : 0;
+    const agreedMatRate = Number((Number(matConv.rate || 0) + matTruckTier).toFixed(4));
     const baseTransRate = activeTransRule
       ? (transIsIndiff
           ? Number(ruleTransIndiffPrice(activeTransRule) || 0)
@@ -122267,9 +125748,17 @@
     // The surcharge is in the unit of the transport rate it rides on, so it is added before any m³ / Ton conversion.
     const rawTransRate = baseTransRate + (fuelSurOn ? fuelSur.perUnit : 0);
     const transRuleUnit = transSrcRule ? (transSrcRule.rate_per || transSrcRule.unit || 'm³') : 'm³';
-    const transConv = (transSrcRule && !transIsIndiff) ? convertRateForTicketUom(rawTransRate, transRuleUnit, uom, tonFactor) : { rate: rawTransRate, converted: false, note: '' };
+    const transConv = (transSrcRule && !transIsIndiff) ? convertRateForTicketUom(rawTransRate, transRuleUnit, uom, tonFactor, convOpts) : { rate: rawTransRate, converted: false, note: '' };
     const agreedTransRate = transConv.rate;
-    const fuelSurTicketUnit = !fuelSurOn ? 0 : (transIsIndiff ? fuelSur.perUnit : Number(convertRateForTicketUom(fuelSur.perUnit, transRuleUnit, uom, tonFactor).rate || 0));
+    const fuelSurTicketUnit = !fuelSurOn ? 0 : (transIsIndiff ? fuelSur.perUnit : Number(convertRateForTicketUom(fuelSur.perUnit, transRuleUnit, uom, tonFactor, convOpts).rate || 0));
+    // A per m³ / per Ton rate on a Truck-unit ticket needs the truck size to become a per-load price
+    // Stamped only when this save prices the leg from the converted rate (an edit keeping its posted price carries
+    // the stored stamp over unchanged)
+    FORM_UI.truckRatePerLoadMat = Boolean(isTruckUom && !isUnreg && matRule && matConv.converted && !FORM_UI.priceManual && (priceLocked || isAutoEditUnlockedField('f_unitprice')));
+    FORM_UI.truckRatePerLoadTrans = Boolean(isTruckUom && !isUnreg && isDelivery && transConv.converted && !FORM_UI.transManual && (transLocked || isAutoEditUnlockedField('f_transunitprice')));
+    FORM_UI.truckRateNeedsSize = Boolean(isTruckUom && !isUnreg && (
+      (matConv.needsTruckSize && (priceLocked || isAutoEditUnlockedField('f_unitprice')) && !FORM_UI.priceManual)
+      || (isDelivery && transConv.needsTruckSize && (transLocked || isAutoEditUnlockedField('f_transunitprice')) && !FORM_UI.transManual)));
 
     if ((priceLocked || isAutoEditUnlockedField('f_unitprice')) && !FORM_UI.priceManual && upEl) {
       if (matRule) {
@@ -122280,8 +125769,10 @@
       } else {
         if (tpEl && isDelivery && (transLocked || isAutoEditUnlockedField('f_transunitprice')) && !FORM_UI.transManual) tpEl.value = agreedTransRate.toFixed(2);
         const lpRule = salesLpRule;
-        const lpConv = resolveListPriceRuleRate(lpRule, product ? listPrice(product) : null, baseUom, uom, tonFactor);
+        const lpConv = resolveListPriceRuleRate(lpRule, product ? listPrice(product) : null, baseUom, uom, tonFactor, convOpts);
         const lp = lpConv ? lpConv.rate : null;
+        if (lpConv && lpConv.needsTruckSize) FORM_UI.truckRateNeedsSize = true;
+        if (lpConv && lpConv.converted && isTruckUom && lp != null) FORM_UI.truckRatePerLoadMat = true;
         if (lp != null) {
           upEl.value = lp.toFixed(2);
           setText('lbl_pricelock', 'LIST PRICE');
@@ -122311,15 +125802,19 @@
         } else {
           upEl.value = '';
           setText('lbl_pricelock', 'LOCKED');
-          setHint('hint_price', product ? 'No agreement or list price found — use Admin Unlock to enter spot price' : 'Select Product & Customer to auto-fill price', '');
+          setHint('hint_price', product ? 'No price agreement or list price for this product · add one before posting' : 'Select Product & Customer to auto-fill price', product ? 'warn' : '');
         }
       }
     } else if (upEl) {
       if (tpEl && isDelivery && (transLocked || isAutoEditUnlockedField('f_transunitprice')) && !FORM_UI.transManual) {
         tpEl.value = agreedTransRate.toFixed(2);
       }
-      setText('lbl_pricelock', isFieldAdminUnlocked('f_unitprice') ? 'ADMIN OVERRIDE' : 'MANUAL');
-      setHint('hint_price', matRule ? `Overrides ${matRule.rule_type || 'agreement'} (${fmtUSD(agreedMatRate, 2)})` : 'Manual / Admin-unlocked unit price', matRule ? 'warn' : '');
+      const keptTyped = isFieldAdminUnlocked('f_unitprice');
+      const offAgr = Boolean(matRule && Math.abs(Number(upEl.value || 0) - agreedMatRate) > 0.005);
+      setText('lbl_pricelock', keptTyped ? 'KEPT' : (STATE.editingRecord ? 'AS POSTED' : 'FILLED'));
+      setHint('hint_price', keptTyped
+        ? `Typed before rates came only from the price agreement · kept as posted${matRule ? ` · agreement ${fmtUSD(agreedMatRate, 2)}` : ''}`
+        : `${STATE.editingRecord ? 'As posted' : 'Filled in'}${offAgr ? ` · the agreement gives ${fmtUSD(agreedMatRate, 2)}` : ''}`, (keptTyped || offAgr) ? 'warn' : '');
     }
     if (isDelivery && !isUnreg && customer && site && !FORM_UI.hydrating) {
       const editOrigS = STATE.editingRecord && STATE.editingRecord.crKey === 'sales_tickets' ? STATE.editingRecord.orig : null;
@@ -122463,7 +125958,7 @@
       : ((isDelivery && trBasisUiS.pick) ? trBasisUiS.pick === 'truck' : Boolean(isDelivery && !multiTruckLoadS && (singleTruckLoadS || transIsIndiff)));
     paintFormLegBasisPills('mat', useMatIndiff, matBasisUiS);
     paintFormLegBasisPills('trans', effTransIsIndiff, trBasisUiS);
-    const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff) ? 0 : Number(tier.adj || 0);
+    const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff || (isTruckUom && matConv.converted)) ? 0 : Number(tier.adj || 0);
     const tierTrAdj = (FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') || !isDelivery || effTransIsIndiff) ? 0 : Number(tier.transAdj || 0);
     const matGross = editSalesCalc ? round2(editSalesCalc.price + disc) : (useMatIndiff ? round2(up) : round2(qty * up + tierAdj));
     const matNet = editSalesCalc ? editSalesCalc.price : round2(matGross - disc);
@@ -122871,7 +126366,9 @@
     const targetUom = tonMode.isTon
       ? 'Ton'
       : ((rule && rule.unit && !matIsIndiff) ? rule.unit : (product ? baseUom : (company === 'BBConstruction' ? 'Ton' : 'm³')));
-    applyFieldLockState('f_uom', false, 'Select m³, Ton, or Truck');
+    // A supplier-statement slip sets its own unit (rawSlipLock); every other raw ticket follows the agreement's unit
+    const uomAgrLocked = Boolean(product) && !rawSlipLock;
+    syncAgreementUomLock(uomAgrLocked, targetUom);
     if (uomEl && !FORM_UI.uomManual) uomEl.value = targetUom;
     const uom = val('f_uom') || targetUom;
     const uomChanged = !FORM_UI.hydrating && prevUom !== uom;
@@ -122915,13 +126412,14 @@
           : (effCap
               ? `${truckRow ? truckRow.name + ' ' : ''}truck size (${fmtNum(effCap, 1)} m³)`
               : 'truck capacity (select Truck)'));
+    const rawUomOffAgr = uomAgrLocked ? agreementUomMismatchNote(uom, targetUom, matIsIndiff) : '';
     setHint('hint_uom',
-      isTonUom
+      (isTonUom
         ? (tonMode.reason || 'Weighed in Tons · Quantity unlocked')
         : (isTruckUom
             ? 'Measured per Truck load · Quantity locked to 1'
-            : `Measured in m³ · Quantity locked to ${rawM3LockSource}`),
-      isTonUom ? 'ok' : '');
+            : `Measured in m³ · Quantity locked to ${rawM3LockSource}`)) + (rawUomOffAgr ? ' · ' + rawUomOffAgr : ''),
+      rawUomOffAgr ? 'warn' : (isTonUom ? 'ok' : ''));
 
     // 5. Quantity Lock & Quarry Site / Hauler Agreement Truck Size Override
     const truckHasNoCap = !!(truckRow && !(Number(effCap) > 0));
@@ -123039,8 +126537,11 @@
 
     const rawMatUnit = effectiveRuleMatUnit(rule, prod, company, owner, effDate);
     const baseMatCost = rule ? (matIsIndiff ? Number(ruleIndiffPrice(rule) || 0) : Number(rule.unit_price ?? rule.price ?? 0)) : 0;
-    const rawMatConv = (rule && !matIsIndiff) ? convertRateForTicketUom(baseMatCost, rawMatUnit, uom, rawTonFactor, { signed: true }) : { rate: baseMatCost, converted: false, note: '' };
-    const agreedMatCost = rawMatConv.rate;
+    const rawMatConv = (rule && !matIsIndiff) ? convertRateForTicketUom(baseMatCost, rawMatUnit, uom, rawTonFactor, { signed: true, truckM3: effCap }) : { rate: baseMatCost, converted: false, note: '' };
+    // A per m³ / per Ton agreement charged per truck load keeps its truck-size tier adjustment (rate x m³ + tier)
+    const rawMatTruckTier = (isTruckUom && rawMatConv.converted && effCap && window.MFG_FORMS)
+      ? Number((window.MFG_FORMS.matchTier(rule, Number(effCap)) || {}).adj || 0) : 0;
+    const agreedMatCost = Number((Number(rawMatConv.rate || 0) + rawMatTruckTier).toFixed(4));
 
     const haulSrcUnit = haulRule ? (haulRule.rate_per || haulRule.unit || 'm³') : 'm³';
     const baseHaulCost = haulRule
@@ -123048,8 +126549,18 @@
           ? Number(ruleTransIndiffPrice(haulRule) || 0)
           : Number(haulRule.trans_unit_price || haulRule.price || haulRule.unit_price || 0))
       : 0;
-    const rawHaulConv = (haulRule && !haulIsIndiff) ? convertRateForTicketUom(baseHaulCost, haulSrcUnit, uom, rawTonFactor, { signed: true }) : { rate: baseHaulCost, converted: false, note: '' };
+    const rawHaulConv = (haulRule && !haulIsIndiff) ? convertRateForTicketUom(baseHaulCost, haulSrcUnit, uom, rawTonFactor, { signed: true, truckM3: effCap }) : { rate: baseHaulCost, converted: false, note: '' };
     const agreedHaulCost = rawHaulConv.rate;
+    const rawLpConvEarly = (!rule && rawLpRule) ? resolveListPriceRuleRate(rawLpRule, null, baseUom, uom, rawTonFactor, { truckM3: effCap }) : null;
+    // A per m³ / per Ton rate on a Truck-unit ticket needs the truck size to become a per-load cost
+    // Stamped only when this save prices the leg from the converted rate (an edit keeping its posted cost carries the
+    // stored stamp over unchanged)
+    const rawMatFromAgr = !pendRawEditRow && !FORM_UI.priceManual && (priceLocked || isAutoEditUnlockedField('f_unitprice'));
+    FORM_UI.truckRatePerLoadMat = Boolean(isTruckUom && !rawPricePending && rawMatFromAgr && ((rule && rawMatConv.converted) || (!rule && rawLpConvEarly && rawLpConvEarly.converted)));
+    FORM_UI.truckRatePerLoadTrans = Boolean(isTruckUom && !rawPricePending && is3PHauler && rawHaulConv.converted && !pendRawEditRow && !FORM_UI.transManual && (transLocked || isAutoEditUnlockedField('f_transunitprice')));
+    FORM_UI.truckRateNeedsSize = Boolean(isTruckUom && !rawPricePending && !pendRawEditRow && (
+      ((rawMatConv.needsTruckSize || (rawLpConvEarly && rawLpConvEarly.needsTruckSize)) && (priceLocked || isAutoEditUnlockedField('f_unitprice')) && !FORM_UI.priceManual)
+      || (is3PHauler && rawHaulConv.needsTruckSize && (transLocked || isAutoEditUnlockedField('f_transunitprice')) && !FORM_UI.transManual)));
 
     if (rawPricePending && upEl) {
       upEl.value = '0.00';
@@ -123065,10 +126576,10 @@
       if (rule) {
         upEl.value = agreedMatCost.toFixed(2);
         setText('lbl_pricelock', 'AGREEMENT');
-        setHint('hint_price', `${rule.rule_type || 'Agreement'}${(isSuppDeliv || isBundledRawPriceRule(rule)) ? ' · Delivery Included (No Separate Transport)' : ''}${matIsIndiff ? ' · Per Truck Load' : ''}${rawMatConv.converted ? ' · ' + rawMatConv.note : ''}${rule.site ? ' · ' + rule.site : ''}`, 'ok');
+        setHint('hint_price', `${isSitePaysAmount(agreedMatCost) ? sitePaysMoneyText(agreedMatCost, 'rate', 2, matIsIndiff ? '' : uom) + ' · ' : ''}${rule.rule_type || 'Agreement'}${(isSuppDeliv || isBundledRawPriceRule(rule)) ? ' · Delivery Included (No Separate Transport)' : ''}${matIsIndiff ? ' · Per Truck Load' : ''}${rawMatConv.converted ? ' · ' + rawMatConv.note : ''}${rule.site ? ' · ' + rule.site : ''}`, 'ok');
       } else {
         const lpRule = rawLpRule;
-        const lpConv = resolveListPriceRuleRate(lpRule, null, baseUom, uom, rawTonFactor);
+        const lpConv = rawLpConvEarly || resolveListPriceRuleRate(lpRule, null, baseUom, uom, rawTonFactor, { truckM3: effCap });
         if (lpRule && lpConv.rate != null) {
           upEl.value = lpConv.rate.toFixed(2);
           setText('lbl_pricelock', 'LIST PRICE');
@@ -123076,12 +126587,16 @@
         } else {
           upEl.value = '';
           setText('lbl_pricelock', 'LOCKED');
-          setHint('hint_price', product ? 'No purchase-price agreement - click Price Pending ($0) or use Admin Unlock' : '', '');
+          setHint('hint_price', product ? 'No purchase-price agreement or list price · click Price Pending ($0) or add an agreement' : '', product ? 'warn' : '');
         }
       }
     } else if (upEl) {
-      setText('lbl_pricelock', isFieldAdminUnlocked('f_unitprice') ? 'ADMIN OVERRIDE' : 'MANUAL');
-      setHint('hint_price', rule ? `Overrides ${rule.rule_type || 'agreement'} (${fmtUSD(agreedMatCost, 2)})` : '', rule ? 'warn' : '');
+      const keptTypedR = isFieldAdminUnlocked('f_unitprice');
+      const offAgrR = Boolean(rule && Math.abs(Number(upEl.value || 0) - agreedMatCost) > 0.005);
+      setText('lbl_pricelock', keptTypedR ? 'KEPT' : (STATE.editingRecord ? 'AS POSTED' : 'FILLED'));
+      setHint('hint_price', keptTypedR
+        ? `Typed before rates came only from the price agreement · kept as posted${rule ? ` · agreement ${fmtUSD(agreedMatCost, 2)}` : ''}`
+        : `${STATE.editingRecord ? 'As posted' : 'Filled in'}${offAgrR ? ` · the agreement gives ${fmtUSD(agreedMatCost, 2)}` : ''}`, (keptTypedR || offAgrR) ? 'warn' : '');
     }
     if (!pendRawEditRow && !rawPricePending && product && (owner || site) && !FORM_UI.hydrating) {
       const editOrigR = STATE.editingRecord && STATE.editingRecord.crKey === 'raw_purchases' ? STATE.editingRecord.orig : null;
@@ -123168,7 +126683,7 @@
       : ((is3PHauler && trBasisUiR.pick) ? trBasisUiR.pick === 'truck' : Boolean(is3PHauler && !multiTruckLoadR && (singleTruckLoadR || haulIsIndiff)));
     paintFormLegBasisPills('mat', useMatIndiff, matBasisUiR);
     paintFormLegBasisPills('trans', effHaulIsIndiff, trBasisUiR);
-    const matTier = (rule && !useMatIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(rule, Number(effCap)) : { tier: 0, adj: 0 };
+    const matTier = (rule && !useMatIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS && !(isTruckUom && rawMatConv.converted)) ? window.MFG_FORMS.matchTier(rule, Number(effCap)) : { tier: 0, adj: 0 };
     const haulTier = (haulRule && !effHaulIsIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(haulRule, Number(effCap)) : { tier: 0, adj: 0, transAdj: 0 };
     const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff || isPendOnlyEdit) ? 0 : Number(matTier.adj || 0);
     const tierTrAdj = (FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') || !is3PHauler || effHaulIsIndiff || isPendOnlyEdit) ? 0 : Number(haulTier.transAdj || haulTier.adj || 0);
@@ -123262,7 +126777,8 @@
   function recalcReceipt() {
     const customer = val('f_customer');
     const cust = customerInfo(customer);
-    const before = openArBalance(customer);
+    const arProf = getLiveCustomerArAndAdvanceProfile(customer, val('f_company'));
+    const before = arProf.inArBook ? arProf.entityNetBalance : openArBalance(customer);
     const methodRct = val('f_method') || 'Payment';
     syncDiscUnitPillsDom($('modalBody'), FORM_UI.discInputUnit, Boolean(canModifyTextOnly()), 'modal');
     if (FORM_UI.discInputUnit === 'pct' && FORM_UI._lastModalInputId === 'f_amount') {
@@ -123325,7 +126841,8 @@
 
     const rStrip = $('rcptQuickContextStrip');
     if (rStrip) {
-      if (!customer) {
+      const rBooksAllowed = Boolean(seatLens(activeUser()).books);
+      if (!customer || !rBooksAllowed) {
         rStrip.hidden = true;
         rStrip.innerHTML = '';
       } else {
@@ -123339,21 +126856,35 @@
               : (totCredit > 0 && before != null
                   ? `<span class="badge badge-info">Partial · ${fmtUSD(Math.max(0, openVal - totCredit), 2)} Remaining</span>`
                   : (openVal > 0 ? `<span class="badge badge-brass">${fmtUSD(openVal, 2)} Open AR</span>` : `<span class="badge badge-ok">$0.00 Open AR · Any Receipt = Advance</span>`)));
+        const sameAdvBadge = arProf && arProf.sameCoAdvanceUsd > 0.005
+          ? `<span class="badge badge-good"><span>Advance Credit Held</span><span data-no-i18n="1">: ${fmtUSD(arProf.sameCoAdvanceUsd, 2)}</span></span>`
+          : '';
+        const sisAdvBadges = (arProf && Array.isArray(arProf.sisterAdvances))
+          ? arProf.sisterAdvances.map(sa => `<span class="badge badge-good"><span>Advance on</span><span data-no-i18n="1"> ${esc(sa.company)}: ${fmtUSD(sa.advanceUsd, 2)}</span></span>`).join('')
+          : '';
+        const netAfterSis = (openVal > 0.005 && arProf && arProf.sisterAdvanceUsd > 0.005)
+          ? Math.max(0, round2(openVal - arProf.sisterAdvanceUsd))
+          : null;
         rStrip.hidden = false;
         rStrip.className = `att-contract-strip${isAdv ? ' is-advance' : (isFull ? ' is-ok' : '')}`;
         rStrip.innerHTML = `
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <strong>${esc(customer)}</strong> ${stBadge}
-            ${openVal > 0 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${openVal.toFixed(2)}">Receive Full Open AR (${fmtUSD(openVal, 2)})</button>` : ''}
-            ${ov60 > 0 && Math.abs(ov60 - openVal) > 1 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${ov60.toFixed(2)}">60+d Overdue (${fmtUSD(ov60, 2)})</button>` : ''}
+            <strong>${esc(customer)}</strong> ${stBadge} ${sameAdvBadge} ${sisAdvBadges}
+            ${openVal > 0 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${openVal.toFixed(2)}"><span>Receive Full Open AR</span><span data-no-i18n="1"> (${fmtUSD(openVal, 2)})</span></button>` : ''}
+            ${netAfterSis != null && netAfterSis < openVal - 0.005 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${netAfterSis.toFixed(2)}"><span>Net After Sister Advance</span><span data-no-i18n="1"> (${fmtUSD(netAfterSis, 2)})</span></button>` : ''}
+            ${ov60 > 0 && Math.abs(ov60 - openVal) > 1 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${ov60.toFixed(2)}"><span>60+d Overdue</span><span data-no-i18n="1"> (${fmtUSD(ov60, 2)})</span></button>` : ''}
           </div>
           <div class="att-contract-metrics">
-            <span><small>Open AR Before</small><b>${before != null ? fmtUSD(before, 2) : '$0.00'}</b></span>
-            ${ov60 > 0 ? `<span><small>60+d Overdue</small><b class="amber">${fmtUSD(ov60, 2)}</b></span>` : ''}
-            ${ct ? `<span><small>Terms</small><b>Net ${ct.days}d · Limit ${fmtUSD(ct.limit, 0)}</b></span>` : ''}
-            <span><small>After Receipt</small><b>${afterBal == null ? '—' : (afterBal < -0.005 ? 'Advance +' + fmtUSD(Math.abs(afterBal), 2) : fmtUSD(afterBal, 2) + ' Left')}</b></span>
+            <span><small>Open AR Before</small><b data-no-i18n="1">${before != null ? fmtUSD(before, 2) : '$0.00'}</b></span>
+            ${arProf && arProf.sameCoAdvanceUsd > 0.005 ? `<span><small>Advance Credit</small><b class="good" data-no-i18n="1">${fmtUSD(arProf.sameCoAdvanceUsd, 2)}</b></span>` : ''}
+            ${ov60 > 0 ? `<span><small>60+d Overdue</small><b class="amber" data-no-i18n="1">${fmtUSD(ov60, 2)}</b></span>` : ''}
+            ${ct ? `<span><small>Terms</small><b data-no-i18n="1">Net ${ct.days}d · Limit ${fmtUSD(ct.limit, 0)}</b></span>` : ''}
+            <span><small>After Receipt</small><b>${afterBal == null ? '<span data-no-i18n="1">—</span>' : (afterBal < -0.005 ? `<span>Advance</span><span data-no-i18n="1"> +${fmtUSD(Math.abs(afterBal), 2)}</span>` : `<span data-no-i18n="1">${fmtUSD(afterBal, 2)} </span><span>Left</span>`)}</b></span>
           </div>
         `;
+        if (window.MFG_I18N && typeof window.MFG_I18N.getLang === 'function' && window.MFG_I18N.getLang() !== 'en' && typeof window.MFG_I18N.translateDom === 'function') {
+          window.MFG_I18N.translateDom(rStrip);
+        }
       }
     }
     const dupHit = syncVoucherDupBanner('receipt', {
@@ -126636,7 +130167,7 @@
       let o = siteAggOp.get(sk);
       if (!o) {
         const disp = siteCanonMap.get(sk) || lbl;
-        o = { site: disp, is_jv: jvSiteKeysOp.has(sk) || /\bjv\b/i.test(disp), raw_loads: 0, unpriced_loads: 0, mat_qty: 0, mat_credit: 0, quarry_haul: 0, sales_haul: 0, paid: 0 };
+        o = { site: disp, is_jv: jvSiteKeysOp.has(sk) || /\bjv\b/i.test(disp), raw_loads: 0, unpriced_loads: 0, mat_qty: 0, mat_credit: 0, site_paid: 0, quarry_haul: 0, sales_haul: 0, paid: 0 };
         siteAggOp.set(sk, o);
       }
       return o;
@@ -126666,6 +130197,8 @@
         if (rSgn > 0) st.raw_loads += 1;
         st.mat_qty += q;
         st.mat_credit += mat;
+        // Site Pays Us: money the site owes us for loads we took is never an overpayment of that site.
+        if (isCredRaw && isSitePaysAmount(rp.cost)) st.site_paid -= mat;
         st.quarry_haul += haul;
         if (rp.site_owner && soNorm && soNorm !== 'excluded' && soNorm !== 'none') {
           const prev = supScopeAgg.get(soNorm) || { credit: 0, qty: 0 };
@@ -126769,8 +130302,9 @@
     let trdUnlinkedBlCount = 0, trdUnlinkedBlUsd = 0;
     const defaultCoLbl = COMPANY_BU_MATCH[targetCo] || (indTargetSet ? activeInd : (targetCo === 'manufacturing-group' ? 'WTC / BBC' : targetCo));
     (brk && brk.rows ? brk.rows : []).forEach(r => {
-      const qOver = (isMfg && r.quarry_rem < -0.005) ? round2(-r.quarry_rem) : 0;
-      const tOver = (isMfg && r.trans_rem < -0.005) ? round2(-r.trans_rem) : 0;
+      // Money a party owes us for loads we took (Site Pays Us) is not an overpayment: only the rest counts.
+      const qOver = (isMfg && r.quarry_rem < -0.005) ? Math.max(0, round2(-r.quarry_rem - Number(r.quarry_owes_us || 0))) : 0;
+      const tOver = (isMfg && r.trans_rem < -0.005) ? Math.max(0, round2(-r.trans_rem - Number(r.trans_owes_us || 0))) : 0;
       const eOver = (r.exp_rem_ttc < -0.005 && r.exp_rem_usd < -0.005) ? round2(-r.exp_rem_ttc) : 0;
       const overpaidUsd = round2(qOver + tOver + eOver);
       if (overpaidUsd < minUsd - 0.005) return;
@@ -126873,7 +130407,8 @@
         const totCred = round2(st.mat_credit + st.quarry_haul + st.sales_haul);
         const pd = round2(st.paid);
         const rem = round2(totCred - pd);
-        const overUsd = rem < -0.005 ? round2(-rem) : 0;
+        const siteOwesUs = Math.min(Math.max(0, -rem), Math.max(0, round2(st.site_paid)));
+        const overUsd = rem < -0.005 ? Math.max(0, round2(-rem - siteOwesUs)) : 0;
         if (overUsd < minUsd - 0.005) return;
         const siteKind = st.is_jv ? 'JV 50/50' : (st.raw_loads > 0 ? 'Source Site' : (st.sales_haul !== 0 ? '3P Customer Trans' : 'Settlement'));
         const flagType = siteKind === 'Settlement' ? 'Settlement · No Tickets' : (st.unpriced_loads > 0 ? 'Paid on $0 Loads' : 'Overpaid Site');
@@ -128901,6 +132436,7 @@
               if (pos.otHours > 0) attParts.push(`+${fmtNum(pos.otHours, 1)}h OT (+${fmtUSD(pos.otPay, 2)})`);
               if (pos.extraUsd > 0) attParts.push(`+${fmtUSD(pos.extraUsd, 2)} Bonus`);
               if (pos.logUsd > 0) attParts.push(`+${fmtUSD(pos.logUsd, 2)} Site Transp.`);
+              if (pos.perkAllowUsd > 0) attParts.push(`+${fmtUSD(pos.perkAllowUsd, 2)} Perks`);
               if (pos.flUsd > 0) attParts.push(`+${fmtUSD(pos.flUsd, 2)} Freelance`);
               if (pos.lateHours > 0) attParts.push(`-${fmtNum(pos.lateHours, 1)}h Late (-${fmtUSD(pos.lateDed, 2)})`);
               if (pos.unpaidLeaveDays > 0) attParts.push(`-${fmtNum(pos.unpaidLeaveDays, 1)}d Leave (-${fmtUSD(pos.leaveDed, 2)})`);
@@ -129852,9 +133388,33 @@
         const prAutoBundled = Boolean(isPurch && prSite && isSupplierDeliveredSite(prSiteObj || prSite));
         if ($('f_pr_incl_transport')) $('f_pr_incl_transport').checked = prAutoBundled;
         const prInclTransChecked = prAutoBundled;
+        // Who pays for the material (Purchase Price agreements): the field holds the amount, the choice holds the
+        // direction, and the agreement is saved with a minus sign when the site pays us. A minus sign typed or
+        // filled into the field (a suggestion chip, an older agreement) switches the choice and leaves the amount.
+        const payDirEl = $('f_pr_paydir');
+        if (payDirEl) {
+          if (!isPurch) {
+            if (payDirEl.value !== 'we_pay') payDirEl.value = 'we_pay';
+          } else if ($('f_unitprice') && Number($('f_unitprice').value) < 0) {
+            payDirEl.value = 'site_pays';
+            $('f_unitprice').value = String(Math.abs(Number($('f_unitprice').value)));
+          }
+        }
+        const prSitePays = Boolean(isPurch && payDirEl && payDirEl.value === 'site_pays');
+        const payDirBar = $('prPayDirBar');
+        if (payDirBar) {
+          payDirBar.querySelectorAll('[data-pr-paydir]').forEach(b => {
+            const on = b.getAttribute('data-pr-paydir') === (prSitePays ? 'site_pays' : 'we_pay');
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-pressed', on ? 'true' : 'false');
+          });
+        }
+        setHint('hint_pr_paydir', prSitePays ? 'Type the amount without a minus sign. It is saved as money the site owes us.' : '', prSitePays ? 'ok' : '');
         if (matLbl) {
           matLbl.textContent = isComm
             ? (isTruckMat ? 'Commission Rate ($) *' : `Commission Rate ($ / ${uomVal}) *`)
+            : prSitePays
+            ? (isTruckMat ? 'Site Pays Us ($) *' : `Site Pays Us ($ / ${uomVal}) *`)
             : (prInclTransChecked
                 ? (isTruckMat ? 'Delivered Price (Incl. Transport, $) *' : `Delivered Unit Price (Incl. Transport, $ / ${uomVal}) *`)
                 : (isList
@@ -129873,6 +133433,7 @@
         setFieldVisible('wrap_pr_site_region', prNeedSiteReg);
         setFieldVisible('wrap_pr_incl_transport', prAutoBundled);
         setFieldVisible('wrap_pr_uom', hasMat && !noMatCharge);
+        setFieldVisible('wrap_pr_paydir', isPurch);
         setFieldVisible('wrap_pr_matprice', hasMat);
         setFieldVisible('wrap_pr_nomatcharge', allowNoMatCharge);
         const allowNegPrRate = isPurch || isTransSite;
@@ -129964,7 +133525,8 @@
           if ($('f_transadj2') && $('f_transadj2').value !== '0.00') $('f_transadj2').value = '0.00';
         }
 
-        const up = (hasMat && !noMatCharge) ? num('f_unitprice') : 0;
+        const upTyped = (hasMat && !noMatCharge) ? num('f_unitprice') : 0;
+        const up = prSitePays ? -Math.abs(upTyped) : upTyped;
         const tp = hasTrans ? num('f_transunitprice') : 0;
 
         // Ex-Works Floor (List Price agreements) and the fuel surcharge clause (delivery agreements).
@@ -130041,9 +133603,9 @@
             setHint('hint_pr_matprice', Math.abs(up) > 1e-6 ? 'Billed per truck load (not multiplied by m³)' : '', Math.abs(up) > 1e-6 ? 'ok' : '');
           } else if (Math.abs(up) > 1e-6 && prTf > 0 && prTf !== 1) {
             if (/^m/i.test(uomVal)) {
-              setHint('hint_pr_matprice', `≈ ${fmtUSD(up / prTf, 2)} / Ton (÷ ${prTf} t/m³)`, 'ok');
+              setHint('hint_pr_matprice', `≈ ${fmtUSD((prSitePays ? -up : up) / prTf, 2)} / Ton (÷ ${prTf} t/m³)`, 'ok');
             } else if (/^tons?$/i.test(uomVal)) {
-              setHint('hint_pr_matprice', `≈ ${fmtUSD(up * prTf, 2)} / m³ (× ${prTf} t/m³)`, 'ok');
+              setHint('hint_pr_matprice', `≈ ${fmtUSD((prSitePays ? -up : up) * prTf, 2)} / m³ (× ${prTf} t/m³)`, 'ok');
             } else {
               setHint('hint_pr_matprice', '', '');
             }
@@ -130087,12 +133649,25 @@
           setText('calc_vat', `${fmtDateDMY(startDt)} to ${endDt ? fmtDateDMY(endDt) : 'Open'}`);
           setText('calc_total', `${fmtUSD(up, 2)} / ${uLbl}`);
         } else {
-          if (lMat) lMat.textContent = hasMat && hasTrans ? 'Base Rate (Material + Transport)' : (hasMat ? 'Material Price' : 'Transportation Price');
+          if (lMat) lMat.textContent = prSitePays ? 'Site Pays Us' : (hasMat && hasTrans ? 'Base Rate (Material + Transport)' : (hasMat ? 'Material Price' : 'Transportation Price'));
           if (lTr) lTr.textContent = (q1 > 0 || tSize > 0) ? 'Tier 1 Sample' : 'Unit Equivalence';
           if (lVat) lVat.textContent = 'Tier 2 Sample';
-          if (lTot) lTot.textContent = 'Headline Rate';
+          if (lTot) lTot.textContent = prSitePays ? 'Site Pays Us' : 'Headline Rate';
           const matUnitDisp = uomVal === 'Truck' ? 'Truck Load' : uomVal;
           const trUnitDisp = ratePer === 'Truck' ? 'Truck Load' : ratePer;
+          // Site Pays Us: the four figures below read as amounts the site pays (the labels say so), never with a minus.
+          if (prSitePays) {
+            const spTier1 = matIsM3 ? (q1 * up + a1) : (isTruckMat ? up : 0);
+            const spTier2 = matIsM3 ? (q2 * up + a2) : (isTruckMat ? up : 0);
+            const spRate = `${fmtUSD(-up, 2)} / ${matUnitDisp}`;
+            const spEq = (!isTruckMat && Math.abs(up) > 1e-6 && prTf > 0 && prTf !== 1)
+              ? (/^m/i.test(uomVal) ? `≈ ${fmtUSD(-up / prTf, 2)} / Ton (${prTf} t/m³)` : (/^tons?$/i.test(uomVal) ? `≈ ${fmtUSD(-up * prTf, 2)} / m³ (${prTf} t/m³)` : '—'))
+              : '—';
+            setText('calc_mat', `${spRate}${tSize > 0 ? ` · Size ${tSize} m³` : ''}`);
+            setText('calc_tr', q1 > 0 ? `${q1} m³ → ${fmtUSD(-spTier1, 2)}` : (tSize > 0 && matIsM3 ? `${tSize} m³ → ${fmtUSD(-(tSize * up), 2)}` : spEq));
+            setText('calc_vat', q2 > 0 ? `${q2} m³ → ${fmtUSD(-spTier2, 2)}` : '—');
+            setText('calc_total', spRate);
+          } else {
           const matPart = hasMat ? `${fmtUSD(up, 2)} / ${matUnitDisp}` : '';
           const trPart = hasTrans ? `${fmtUSD(tp, 2)} / ${trUnitDisp}` : '';
           const sameUnit = hasMat && hasTrans && norm(uomVal) === norm(ratePer);
@@ -130121,6 +133696,7 @@
             : (hasMat && !hasTrans
                 ? `${fmtUSD(up, 2)} / ${matUnitDisp}`
                 : (!hasMat && hasTrans ? `${fmtUSD(tp, 2)} / ${trUnitDisp}` : `${matPart}${trPart ? ' + ' + trPart : ''}`)));
+          }
         }
         // Live price floor (pickup + fuel at the latest diesel price + night trip pay) for delivery agreements.
         renderPriceRuleFloorStrip({
@@ -130455,8 +134031,17 @@
         const showNssfFields = Boolean(nssfToggle && nssfToggle.checked) || hasNssfData;
         const showRenToggle = isNonLebaneseNationality(staffNat) || hasAnyExpiry || hasRenData;
         const showRenFields = Boolean(renToggle && renToggle.checked) || hasRenData;
+        const hasDlData = Boolean(val('f_driving_licence_category') || val('f_driving_licence_no') || val('f_driving_licence_expiry'));
+        const showDlFields = doesStaffRoleNeedDrivingLicence(curRole) || showEquipField || hasDlData;
+        const hasHcData = Boolean(val('f_health_card_no') || val('f_health_card_expiry'));
+        const showHcFields = doesStaffRoleNeedHealthCard(curRole) || hasHcData;
         setFieldVisible('wrap_toggle_staff_equip', showEquipToggle);
         setFieldVisible('wrap_staff_truck', showEquipField);
+        setFieldVisible('wrap_staff_dl_cat', showDlFields);
+        setFieldVisible('wrap_staff_dl_no', showDlFields);
+        setFieldVisible('wrap_staff_dl_exp', showDlFields);
+        setFieldVisible('wrap_staff_hc_no', showHcFields);
+        setFieldVisible('wrap_staff_hc_exp', showHcFields);
         setFieldVisible('wrap_staff_id_expiry', hasIdExpData);
         setFieldVisible('wrap_staff_wp_no', hasForeignData);
         setFieldVisible('wrap_staff_wp_exp', hasForeignData);
@@ -131519,10 +135104,17 @@
             const diffBase = amt > 0 && payBasis === 'Monthly' && !prof.salaryPending ? round2(amt - prof.monthlySalary) : null;
             empStrip.hidden = false;
             empStrip.className = 'att-contract-strip' + (sameDayDup ? ' is-warn' : '');
+            const careerCtx = (FORM_UI && FORM_UI._empCareerContext && !STATE.editingRecord) ? FORM_UI._empCareerContext : null;
+            const careerBannerBadge = careerCtx
+              ? (careerCtx.mode === 'rehire'
+                  ? `<span class="badge badge-warn">Return to Work · Spell #${fmtNum(careerCtx.nextSpellNum || 2, 0)}${careerCtx.awaySinceLabel ? ` (after ${esc(careerCtx.awaySinceLabel)} away)` : ''}</span>`
+                  : `<span class="badge badge-info">Salary / Contract Adjustment · Previous contract auto-closes the day before effective date</span>`)
+              : '';
             empStrip.innerHTML = `
               <div>
                 <strong>${esc(prof.staff)}</strong>
                 <span class="badge ${prof.status === 'Current' || prof.status === 'Active' ? 'badge-ok' : 'badge-neutral'}">${esc(prof.status)} Contract (${esc(prof.company || curCo)})</span>
+                ${careerBannerBadge}
                 ${prof.salaryPending ? '<span class="badge badge-warn">Salary Pending ($0.00)</span>' : ''}
                 ${diffBase != null && Math.abs(diffBase) > 0.01 ? `<span class="badge ${diffBase > 0 ? 'badge-info' : 'badge-warn'}">${diffBase > 0 ? '+' : ''}${fmtUSD(diffBase, 2)} vs Current Base</span>` : ''}
                 ${sameDayDup ? `<span class="badge badge-warn">Duplicate Start Date (${esc(fmtDateDMY(txDate))})</span>` : ''}
@@ -135097,6 +138689,7 @@
     clearTimeout(modalFocusTimer);
     cancelNearCopyLiveCheck();
     FORM_UI.priceManual = false; FORM_UI.transManual = false; FORM_UI.methodManual = false; FORM_UI.uomManual = false; FORM_UI.meterTypeManual = false;
+    FORM_UI.legacyRateReleased = {}; FORM_UI.truckRateNeedsSize = false; FORM_UI.truckRatePerLoadMat = false; FORM_UI.truckRatePerLoadTrans = false;
     FORM_UI.fuelBaseTouched = false; FORM_UI.fuelBaseAuto = false;
     FORM_UI.otManual = false; FORM_UI.ticketManual = false; FORM_UI.qtyManual = false; FORM_UI.repDateManual = false; FORM_UI.showRepDate = false; FORM_UI.afterHoursYesterday = false;
     FORM_UI.ownerManuallyPicked = false; FORM_UI.driverManual = false; FORM_UI.settleLegManual = false; FORM_UI.settleLegLocked = false; FORM_UI.settleAmtTouched = false; FORM_UI.stmt16LegLockCtx = null; FORM_UI.stmt16SettleSupplierLock = ''; FORM_UI.stmt16ExpenseSlipLock = null; FORM_UI.stmt16RawSlipLock = null; FORM_UI.postAttempted = false;
@@ -135170,6 +138763,11 @@
         const uVal = btn.getAttribute('data-set-uom');
         const uEl = $('f_uom');
         if (!uVal || !uEl) return;
+        // The unit follows the price agreement: a locked unit opens only through the Supervisor unlock
+        if (uEl.dataset.policyLockedNow === '1' && !isFieldAdminUnlocked('f_uom')) {
+          if (norm(uEl.value) !== norm(uVal)) openAdminUnlockPrompt('f_uom');
+          return;
+        }
         uEl.value = uVal;
         FORM_UI.uomManual = true;
         FORM_UI.qtyManual = false;
@@ -136550,6 +140148,20 @@
       selEl.dispatchEvent(new Event('change', { bubbles: true }));
     };
 
+    // Raw material agreement: Who Pays (We Pay the Site | The Site Pays Us).
+    body.querySelectorAll('[data-pr-paydir]').forEach(btn => {
+      btn.addEventListener('click', ev => {
+        ev.preventDefault();
+        // The choice is the sign of the price: a seat that may not change the price may not change it either.
+        const prUpEl = $('f_unitprice');
+        if (prUpEl && (prUpEl.readOnly || prUpEl.disabled)) return;
+        if (STATE.editingRecord && canModifyTextOnly() && !canModifyData()) return;
+        if ($('f_pr_paydir')) $('f_pr_paydir').value = btn.getAttribute('data-pr-paydir') === 'site_pays' ? 'site_pays' : 'we_pay';
+        FORM_UI.userInteracted = true;
+        recalcForm();
+      });
+    });
+
     body.querySelectorAll('[data-wh-dir]').forEach(btn => {
       btn.addEventListener('click', ev => {
         ev.preventDefault();
@@ -137207,6 +140819,8 @@
         const fid = pill.getAttribute('data-lock-pill');
         if (!fid) return;
         if (isFieldAdminUnlocked(fid)) {
+          // A kept (pre-rule) typed rate handed back: from now on the agreement prices this leg
+          if (isAgreementRateField(fid)) FORM_UI.legacyRateReleased = Object.assign({}, FORM_UI.legacyRateReleased || {}, { [fid]: true });
           delete FORM_UI.adminUnlocked[fid];
           delete FORM_UI.adminUnlocked.__all;
           if (fid === 'f_unitprice') FORM_UI.priceManual = false;
@@ -138903,7 +142517,9 @@
       }
     }
     const origOverrides = new Set((editCtx && editCtx.orig && Array.isArray(editCtx.orig.admin_overrides)) ? editCtx.orig.admin_overrides : []);
-    const adminOverrides = Object.keys(FORM_UI.adminUnlocked || {}).filter(k => k !== '__all' && FORM_UI.adminUnlocked[k] && (!isAutoEditUnlockedField(k) || origOverrides.has(k)));
+    const adminOverrides = Object.keys(FORM_UI.adminUnlocked || {}).filter(k => k !== '__all' && FORM_UI.adminUnlocked[k] && (!isAutoEditUnlockedField(k) || origOverrides.has(k))
+      // A ticket rate is an override only while a rate typed before the agreement-only rule is kept
+      && (!isAgreementRateField(k) || isFieldAdminUnlocked(k)));
     const isAfterHoursPost = (f === 'sales' || f === 'raw') && Boolean(FORM_UI.afterHoursYesterday && date === yesterdayISO(today));
     const base = { id: uid(f.slice(0, 2)), date, rep_date: repDate, company: isUniversalForm ? '' : company, notes, source: 'app', entered_by: who.full_name, entered_by_email: who.email, entered_at: nowStamp(), voided: false, ...(adminOverrides.length ? { admin_overrides: adminOverrides } : {}), ...(isAfterHoursPost ? { after_hours: true, after_hours_logged_on: today } : {}) };
     let record = null;
@@ -138985,7 +142601,8 @@
             addErr('f_qty', c.tonGuard.hint);
           }
           if (c.up < 0) addErr('f_unitprice', 'Unit price cannot be negative.');
-          else if (c.product && val('f_unitprice') === '') addErr('f_unitprice', 'Unit price is required.');
+          else if (c.product && val('f_unitprice') === '') addErr('f_unitprice', c.saleType === 'Unregistered' ? 'Unit price is required.' : 'No price agreement or list price for this product. Add one before posting.');
+          if (FORM_UI.truckRateNeedsSize && c.saleType !== 'Unregistered') addErr('f_truck', 'The agreement prices per m³ or Ton: pick a truck with a known size so the rate can be charged per truck load.');
           else if (c.product && val('f_unitprice') !== '' && c.up === 0 && !notes && dispS.mode !== 'return_wtc' && ticketSign({ method: val('f_method') }) !== 0 && !(isNoMatChargeRule(c.rule) && !FORM_UI.priceManual && !isFieldAdminUnlocked('f_unitprice')) && !(editCtx && Number(editCtx.orig && editCtx.orig.unit_price || 0) === 0)) addErr('f_notes', 'A free ticket (unit price 0) needs a note.');
           if (c.saleType !== 'Unregistered' && c.transportBy !== 'Company fleet') {
             const tRow = val('f_truck') ? equipInfo(val('f_truck'), company, false, { date: repDate || date, side: 'sales', customer: c.customer, site: c.site, owner: val('f_truckowner'), subTruck: _editSubTruckForForm(val('f_truck'), company, editCtx) }) : null;
@@ -139077,6 +142694,8 @@
           mat_indiff: Boolean(!isRetS && c.matIsIndiff),
           trans_indiff: Boolean(!isRetS && c.transIsIndiff),
           ...legBasisRecordFields(c, editCtx, isRetS),
+          ...((!isRetS && FORM_UI.truckRatePerLoadMat) ? { truck_rate_per_load_mat: true } : {}),
+          ...((!isRetS && FORM_UI.truckRatePerLoadTrans) ? { truck_rate_per_load_trans: true } : {}),
           // Fuel surcharge inside the transport price, with the diesel price it was worked at (cleared on an edit that drops it).
           ...((!isRetS && c.fuelSur)
             ? { fuel_surcharge_unit: c.fuelSur.unit, fuel_steps: c.fuelSur.steps, fuel_price_ref: c.fuelSur.ref }
@@ -139094,7 +142713,8 @@
           reference: isRetS ? '' : val('f_reference'),
           time: val('f_time') || '12:00',
           overtime: !!($('f_overtime') && $('f_overtime').checked),
-          price_rule: isRetS ? '' : (c.rule ? c.rule.name : (c.up ? (FORM_UI.priceManual ? 'Manual' : 'List Price') : '')),
+          // 'Manual' (never re-priced) only for a typed price: an Unregistered sale or a rate typed before the agreement-only rule
+          price_rule: isRetS ? '' : (c.rule ? c.rule.name : (c.up ? ((FORM_UI.priceManual && (c.saleType === 'Unregistered' || isFieldAdminUnlocked('f_unitprice'))) ? 'Manual' : 'List Price') : '')),
           notes: isRetS && !notes ? `Customer rejected load · returned to ${company} (${dispS.roundTripKm.toFixed(1)} km RT)` : notes,
           duplicate_confirmed: Boolean(isRetS || (dup && dup.warn)),
           ...(isPairedPostS ? { _post_as_paired_return: true, _pair_ow_km: dispS.oneWayKm, _pair_rt_km: dispS.roundTripKm } : {})
@@ -139215,6 +142835,7 @@
               orig: editCtx && editCtx.crKey === 'raw_purchases' ? editCtx.orig : null
             });
             if (agrErrR) addErr('f_unitprice', agrErrR);
+            if (FORM_UI.truckRateNeedsSize && !effPricePendingR) addErr('f_truck', 'The agreement prices per m³ or Ton: pick a truck with a known size so the rate can be charged per truck load.');
           }
           if (!isSuppDeliv && !val('f_truck')) addErr('f_truck', 'Truck is required.');
           if (!isSuppDeliv && !val('f_driver') && !isRetR) addErr('f_driver', 'Active driver is required (assign in Equipment Log).');
@@ -139298,6 +142919,8 @@
             mat_indiff: Boolean(!isRetR && c.matIsIndiff),
             trans_indiff: Boolean(!isRetR && !isSuppDeliv && c.haulIsIndiff),
             ...legBasisRecordFields(c, editCtx, isRetR),
+            ...((!isRetR && FORM_UI.truckRatePerLoadMat) ? { truck_rate_per_load_mat: true } : {}),
+            ...((!isRetR && FORM_UI.truckRatePerLoadTrans) ? { truck_rate_per_load_trans: true } : {}),
             ...(!isRetR && c.tierAdj ? { tier_adj: c.tierAdj } : {}),
             ...(!isRetR && !isSuppDeliv && c.tierTrAdj ? { trans_tier_adj: c.tierTrAdj } : {}),
             ...(!isRetR && !isSuppDeliv && c.haulRule ? { haul_rule: c.haulRule.name } : {}),
@@ -139731,7 +143354,11 @@
       const prTruck = anyLegIsM3 ? (val('f_pr_truck') || '') : '';
       const tSizeV = (prTruck && val('f_trucksize')) ? num('f_trucksize') : null;
       const roundPrRate = v => { const n = Number(v || 0); return Number.isFinite(n) ? Number(n.toFixed(4)) : 0; };
-      const up0 = prNoMatCharge ? 0 : roundPrRate(num('f_unitprice')), tp0 = roundPrRate(num('f_transunitprice'));
+      // Who Pays = The Site Pays Us: the amount is typed without a sign and saved below zero (the stored form of a
+      // rate the site pays us). A minus sign still found in the field means the same and is never doubled.
+      const prSitePaysSave = /^Purchase Price \((Site|Supplier)\)$/i.test(rt) && val('f_pr_paydir') === 'site_pays';
+      const up0 = prNoMatCharge ? 0 : roundPrRate(prSitePaysSave ? -Math.abs(num('f_unitprice')) : num('f_unitprice')), tp0 = roundPrRate(num('f_transunitprice'));
+      if (prSitePaysSave && !(Math.abs(up0) > 0)) addErr('f_unitprice', 'Enter the amount the site pays us, above zero.');
       const allowNegPrRateSave = /^(Purchase Price \(Site\)|Purchase Price \(Supplier\)|Transport Price \(Site\))$/i.test(rt);
       if (!allowNegPrRateSave && up0 < 0) addErr('f_unitprice', 'Material unit price cannot be negative.');
       if (!allowNegPrRateSave && tp0 < 0) addErr('f_transunitprice', 'Transportation unit price cannot be negative.');
@@ -140240,6 +143867,8 @@
       const idExpVal = cleanOptIso('f_id_expiry_date', 'ID Expiry Date');
       const wpExpVal = cleanOptIso('f_work_permit_expiry', 'Work Permit Expiry');
       const resExpVal = cleanOptIso('f_residency_expiry', 'Residency Expiry');
+      const dlExpVal = cleanOptIso('f_driving_licence_expiry', 'Driving Licence Expiry');
+      const hcExpVal = cleanOptIso('f_health_card_expiry', 'Health Card Expiry');
       const renSubDateRaw = cleanOptIso('f_renewal_submitted_date', 'Renewal Submitted Date');
       const renRcptVal = String(val('f_renewal_receipt_no') || '').trim();
       let renStatusVal = normalizeStaffRenewalStatus(val('f_renewal_status'));
@@ -140263,15 +143892,24 @@
         mother_name: val('f_mother_name') || '',
         mother_name_ar: val('f_mother_name_ar') || '',
         dob: val('f_dob') ? String(val('f_dob')).slice(0, 10) : '',
+        birth_year: val('f_birth_year') || (val('f_dob') ? String(val('f_dob')).slice(0, 4) : ''),
         nationality: staffNatVal,
         nationality_ar: effStaffNatAr,
         id_doc_kind: val('f_id_doc_kind') || '',
+        civil_registry_no: val('f_civil_registry_no') || '',
+        civil_registry_place: val('f_civil_registry_place') || '',
+        marital_status: val('f_marital_status') || '',
         nssf_no: val('f_nssf_no') || '',
         id_expiry_date: idExpVal,
         work_permit_no: val('f_work_permit_no') || '',
         work_permit_expiry: wpExpVal,
         residency_no: val('f_residency_no') || '',
         residency_expiry: resExpVal,
+        driving_licence_category: normalizeDrivingLicenceCategory(val('f_driving_licence_category')),
+        driving_licence_no: String(val('f_driving_licence_no') || '').trim(),
+        driving_licence_expiry: dlExpVal,
+        health_card_no: String(val('f_health_card_no') || '').trim(),
+        health_card_expiry: hcExpVal,
         renewal_status: renStatusVal,
         renewal_receipt_no: renRcptVal,
         renewal_submitted_date: renSubDateVal,
@@ -141688,6 +145326,8 @@
       }
       record.id = String(orig.id);
       if (adminOverrides.length) record.admin_overrides = adminOverrides;
+      // Every override handed back: an empty list, since the save merges onto the stored copy (a missing key would keep the old list)
+      else if (Array.isArray(orig.admin_overrides) && orig.admin_overrides.length) record.admin_overrides = [];
       else delete record.admin_overrides;
       if (f !== 'oillog' && orig.source) record.source = orig.source;
       // A workbook row saved here stays a workbook row: the new-entry mark never lands on it (isAppRecord). By its
@@ -141740,7 +145380,7 @@
           }
         });
         const priceDriverIds = [
-          'f_date', 'f_repdate', 'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_transunitprice', 'f_mat_basis', 'f_trans_basis', 'f_discount', 'f_tip',
+          'f_date', 'f_repdate', 'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_pr_paydir', 'f_transunitprice', 'f_mat_basis', 'f_trans_basis', 'f_discount', 'f_tip',
           'f_saletype', 'f_transportby', 'f_raw_bundled', 'f_pr_incl_transport', 'f_pr_nomatcharge', 'f_customer', 'f_supplier', 'f_product', 'f_site', 'f_owner', 'f_truckowner',
           'f_amount', 'f_vat', 'f_usd', 'f_lbp', 'f_fxrate', 'f_direction', 'f_days', 'f_hours', 'f_sched_hours', 'f_worked_hours',
           'f_late_hours', 'f_leave_days', 'f_share', 'f_qty1', 'f_adj1', 'f_transadj1', 'f_qty2', 'f_adj2', 'f_transadj2',
@@ -142281,7 +145921,7 @@
     try {
       const ctrl = new AbortController();
       t = setTimeout(() => ctrl.abort(), 8000);
-      const res = await edgeApiFetch('./api/records', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ table: tblName, record: _stripTurnaroundInternals(record) }), signal: ctrl.signal });
+      const res = await edgeApiFetch('./api/records', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ table: tblName, record: _slimAttachmentsForWire(_stripTurnaroundInternals(record)) }), signal: ctrl.signal });
       clearTimeout(t);
       t = null;
       if (!res) {
@@ -143203,8 +146843,8 @@
               date: initAssignStart,
               rep_date: initAssignStart,
               staff: record.name,
-              role: record.role || 'General Labour',
-              role_category: record.role_category || resolveRoleCategory(record.role || 'General Labour', ''),
+              role: record.role || '',
+              role_category: record.role_category || resolveRoleCategory(record.role || '', ''),
               equipment: record.default_equipment || '',
               start_date: initAssignStart,
               end_date: '',
@@ -143219,6 +146859,16 @@
             STATE.customRecords.staff_assignments.unshift(initSa);
             extraApiPosts.push(['staff_assignments', Object.assign({}, initSa)]);
           }
+        } else if (isEditingExisting) {
+          syncStaffRoleAndEquipmentOnSave({
+            crKey: 'staff_members',
+            record,
+            origRow: (editCtx && editCtx.orig) || null,
+            isNew: false,
+            effectiveFrom: initAssignStart,
+            extraApiPosts,
+            rollbackSnap: modalSaveRollbackSnap
+          });
         }
       }
       if (crKey === 'staff_members' || crKey === 'employments' || crKey === 'freelance_entries') {
@@ -143656,6 +147306,16 @@
       }
       if (record && (crKey === 'documents' || (Array.isArray(record.attachments) && record.attachments.length) || Boolean(editOrigModal))) {
         syncRecordAttachmentsToDocumentVault(crKey, record, extraApiPosts);
+      }
+      if (crKey === 'employments') {
+        syncStaffRoleAndEquipmentOnSave({
+          crKey: 'employments',
+          record,
+          origRow: editOrigModal,
+          isNew: !isEditingExisting || Boolean(keptPeriodModal),
+          extraApiPosts,
+          rollbackSnap: modalSaveRollbackSnap
+        });
       }
       applyCustomRecordsToSeed();
       if (isEffModalTbl || crKey === 'products') {
@@ -145105,6 +148765,7 @@
     const isEffVoidTbl = voidedTargetPre ? isEffectiveSeriesTable(crKey, voidedTargetPre) : false;
     const snapTables = [];
     if (!batchCollector && (isEffVoidTbl || crKey === 'products')) snapTables.push(crKey);
+    if (!batchCollector && (crKey === 'staff_assignments' || crKey === 'employments') && !snapTables.includes('staff_members')) snapTables.push('staff_members');
     const rbSnap = (batchCollector && batchCollector.rbSnap) ? batchCollector.rbSnap : _captureLedgerAndGeoRollbackSnap(snapTables, false);
     const canonTargetId = String((seedRow && seedRow.id) || (r && r.id) || q);
     rbSnap.snapSeedRow(crKey, canonTargetId);
@@ -145355,6 +149016,71 @@
       reopenedVoidPeers = reopenChronologicalSeriesOnVoid(crKey, voidedTarget, extraVoidPosts);
     }
     if (!batchCollector) applyCustomRecordsToSeed();
+    if (canModifyData() && voidedTarget && (crKey === 'staff_assignments' || crKey === 'employments')) {
+      const voidStaff = String(voidedTarget.staff || voidedTarget.name || '').trim();
+      const voidCo = String(voidedTarget.company || '').trim();
+      const skVoid = norm(voidStaff);
+      if (skVoid) {
+        const todayV = todayISO();
+        const smCandidates = (SEED.records && Array.isArray(SEED.records.staff_members) ? SEED.records.staff_members : [])
+          .concat((STATE.customRecords && Array.isArray(STATE.customRecords.staff_members)) ? STATE.customRecords.staff_members : []);
+        const customSaV = new Set(((STATE.customRecords && STATE.customRecords.staff_assignments) || []).map(x => x && x.id != null ? String(x.id) : '').filter(Boolean));
+        const allAssignV = ((SEED.records.staff_assignments || []).concat((STATE.customRecords && STATE.customRecords.staff_assignments) || []))
+          .filter(x => x && !x.voided && norm(x.staff) === skVoid && String(x.id || '') !== canonTargetId && (String(x.role || '').trim() || String(x.equipment || '').trim()))
+          .sort((a, b) => {
+            const cDt = String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || ''));
+            if (cDt !== 0) return cDt;
+            return (b.source !== 'seed' || customSaV.has(String(b.id || '')) ? 1 : 0) - (a.source !== 'seed' || customSaV.has(String(a.id || '')) ? 1 : 0);
+          });
+        const allEmpV = ((SEED.records.employments || []).concat((STATE.customRecords && STATE.customRecords.employments) || []))
+          .filter(x => x && !x.voided && norm(x.staff || x.name) === skVoid && String(x.id || '') !== canonTargetId)
+          .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+        const seenSmIds = new Set();
+        let syncedAnySm = false;
+        smCandidates.forEach(sm => {
+          if (!sm || sm.voided || sm.id == null) return;
+          const smIdStr = String(sm.id);
+          if (seenSmIds.has(smIdStr)) return;
+          if (norm(sm.name || sm.staff) !== skVoid) return;
+          const smCo = sm.company ? norm(canonCompany(sm.company)) : '';
+          if (voidCo && smCo && norm(canonCompany(voidCo)) !== smCo) return;
+          seenSmIds.add(smIdStr);
+          rbSnap.snapSeedRow('staff_members', smIdStr);
+          const prevRole = String(sm.role || '');
+          const prevCat = String(sm.role_category || '');
+          const prevEq = String(sm.default_equipment || '');
+          const coAssigns = smCo ? allAssignV.filter(x => !x.company || norm(canonCompany(x.company)) === smCo) : allAssignV;
+          const coEmps = smCo ? allEmpV.filter(x => !x.company || norm(canonCompany(x.company)) === smCo) : allEmpV;
+          const survAssign = coAssigns.find(x => x.status !== 'Ended' && (!x.end_date || String(x.end_date).slice(0, 10) >= todayV)) || coAssigns[0] || null;
+          const survEmp = coEmps.find(x => x.status !== 'Ended' && (!x.end_date || String(x.end_date).slice(0, 10) >= todayV)) || coEmps[0] || null;
+          const nextRole = (survAssign && survAssign.role) || (survEmp && survEmp.role) || '';
+          const roleWasVoidedTarget = Boolean(voidedTarget.role && norm(prevRole) === norm(voidedTarget.role));
+          if (nextRole && (roleWasVoidedTarget || !prevRole)) {
+            sm.role = nextRole;
+            const nextCat = resolveRoleCategory(nextRole, (survAssign && survAssign.role_category) || (survEmp && survEmp.role_category) || prevCat);
+            if (nextCat) {
+              sm.role_category = nextCat;
+              sm.worker_category = nextCat;
+            }
+          }
+          if (crKey === 'staff_assignments' && norm(prevEq) === norm(voidedTarget.equipment || '')) {
+            sm.default_equipment = (survAssign && survAssign.equipment) || '';
+          }
+          if (sm.role !== prevRole || sm.role_category !== prevCat || String(sm.default_equipment || '') !== prevEq) {
+            sm.modified_by = whoEmail || activeUser().email;
+            sm.modified_at = nextMonotonicIsoForRecord(sm, sm);
+            if (!Array.isArray(STATE.customRecords.staff_members)) STATE.customRecords.staff_members = [];
+            const ciSm = STATE.customRecords.staff_members.findIndex(x => x && String(x.id) === smIdStr);
+            if (ciSm >= 0) Object.assign(STATE.customRecords.staff_members[ciSm], sm);
+            else STATE.customRecords.staff_members.unshift(Object.assign({}, sm));
+            extraVoidPosts.push(['staff_members', Object.assign({}, sm)]);
+            syncedAnySm = true;
+          }
+        });
+        syncStaffCurrentFromLogs(voidStaff, voidCo);
+        if (syncedAnySm && !batchCollector) applyCustomRecordsToSeed();
+      }
+    }
     // Undo of a price agreement: what it re-priced back and which typed prices it left, shown once the void is done
     // and kept on the voided agreement
     const mfgUndoImpact = crKey === 'price_rules' ? newSiblingRepriceImpact() : null;
@@ -147985,6 +151711,8 @@
           } else {
             if ($('f_uom') && uomVal) { $('f_uom').value = uomVal; FORM_UI.uomManual = true; }
             if ($('f_unitprice')) {
+              // The suggested rate carries its own direction: a rate below zero switches Who Pays back on.
+              if ($('f_pr_paydir')) $('f_pr_paydir').value = 'we_pay';
               $('f_unitprice').value = rateVal;
               FORM_UI.priceManual = true;
             }
@@ -148636,6 +152364,7 @@
         } else {
           if ($('f_uom') && unitStr) { $('f_uom').value = unitStr; FORM_UI.uomManual = true; }
           if ($('f_unitprice')) {
+            if ($('f_pr_paydir')) $('f_pr_paydir').value = 'we_pay';
             $('f_unitprice').value = rateStr;
             FORM_UI.priceManual = true;
             $('f_unitprice').dispatchEvent(new Event('input', { bubbles: true }));
@@ -149421,7 +153150,9 @@
       } else if (canModifyTextOnly() && body) {
         applyWordOnlyModalNumberLocks(body);
       }
+      if (FORM_UI) FORM_UI._empCareerContext = null;
     } else if (prefill && typeof prefill === 'object') {
+      if (FORM_UI) FORM_UI._empCareerContext = null;
       const pfCo = prefill.co || prefill.company;
       if (pfCo && ($('f_company') || $('f_staff_company')) && allowedCompanyNames().includes(pfCo)) {
         if ($('f_company')) $('f_company').value = pfCo;
@@ -149450,7 +153181,35 @@
       }
       if (prefill.role && $('f_role')) $('f_role').value = prefill.role;
       if ((prefill.eq || prefill.equipment) && $('f_truck')) $('f_truck').value = prefill.eq || prefill.equipment;
-      if ((prefill.staff || prefill.role || prefill.eq || prefill.equipment)) recalcForm();
+      if (form === 'employment' && (prefill._careerSalaryChange || prefill._careerRehire)) {
+        const pc = prefill.prevContract || null;
+        const effCanDollars = typeof canViewPayrollDollarAmounts === 'function' ? canViewPayrollDollarAmounts() : true;
+        if (FORM_UI) {
+          FORM_UI._empCareerContext = {
+            mode: prefill._careerRehire ? 'rehire' : 'salary_change',
+            awaySinceDate: String(prefill.awaySinceDate || ''),
+            awaySinceLabel: String(prefill.awaySinceLabel || ''),
+            nextSpellNum: Number(prefill.nextSpellNum || 2)
+          };
+        }
+        if ($('f_date')) $('f_date').value = todayISO();
+        if (pc) {
+          if (pc.worker_category && $('f_emp_cat')) $('f_emp_cat').value = pc.worker_category;
+          if (pc.pay_type && $('f_paytype')) $('f_paytype').value = pc.pay_type;
+          if (effCanDollars) {
+            const baseAmt = Number(pc.salary_usd != null ? pc.salary_usd : (pc.monthly_salary || pc.amount || 0));
+            if (baseAmt > 0 && $('f_amount')) $('f_amount').value = String(baseAmt);
+            if (Number(pc.reimbursement || 0) > 0 && $('f_reimb')) $('f_reimb').value = String(pc.reimbursement);
+            if (Number(pc.deduction || 0) > 0 && $('f_ded')) $('f_ded').value = String(pc.deduction);
+          }
+          if (Number(pc.working_days || 0) > 0 && $('f_workdays')) $('f_workdays').value = String(pc.working_days);
+          if (Number(pc.working_hours || 0) > 0 && $('f_workhours')) $('f_workhours').value = String(pc.working_hours);
+          if (pc.vacation_days != null && $('f_vacdays')) $('f_vacdays').value = String(pc.vacation_days);
+        }
+        recalcForm();
+      } else if ((prefill.staff || prefill.role || prefill.eq || prefill.equipment)) {
+        recalcForm();
+      }
       if (prefill.cat && $('f_category')) {
         $('f_category').value = prefill.cat;
         FORM_UI.lastCategory = '';
@@ -149655,7 +153414,13 @@
         if ($('f_lbp')) $('f_lbp').value = '';
       }
       if (prefill.cost != null && prefill.cost !== '' && $('f_new_cost')) $('f_new_cost').value = prefill.cost;
+      if (prefill.method && $('f_method')) $('f_method').value = String(prefill.method);
+      if (prefill.amount != null && prefill.amount !== '' && $('f_amount')) $('f_amount').value = String(prefill.amount);
+      if (prefill.reference && $('f_reference')) $('f_reference').value = String(prefill.reference);
       if (prefill.notes && $('f_notes')) $('f_notes').value = prefill.notes;
+      if (form === 'receipt' && (prefill.customer || prefill.cust || prefill.amount != null || prefill.method || prefill.reference)) {
+        recalcForm();
+      }
       if (prefill.docType && $('f_doc_type')) $('f_doc_type').value = prefill.docType;
       if (prefill.title && $('f_doc_title')) $('f_doc_title').value = prefill.title;
       if (prefill.parentTable && $('f_parent_table')) $('f_parent_table').value = prefill.parentTable;
@@ -150093,9 +153858,13 @@
         setScanField('f_mother_name', res.motherNameLatin);
         setScanField('f_mother_name_ar', res.motherNameArabic);
         setScanField('f_dob', cleanIsoDate(res.dob));
+        setScanField('f_birth_year', res.birthYear || '');
         setScanField('f_nationality', res.nationalityLatin);
         setScanField('f_nationality_ar', deriveArabicNationality(res.nationalityLatin, res.nationalityArabic));
         setStaffDocKindSelectValue($('f_id_doc_kind'), res.docKind);
+        setScanField('f_civil_registry_no', res.civilRegistryNumber || '');
+        setScanField('f_civil_registry_place', res.civilRegistryPlace || '');
+        setScanField('f_marital_status', res.maritalStatus || '');
         const idRef = res.idNumber || res.civilRegistryNumber || res.nssfNumber || res.workPermitNumber || res.residencyNumber || '';
         setScanField('f_reference', idRef);
         setScanField('f_nssf_no', res.nssfNumber);
@@ -150116,7 +153885,7 @@
           : ((res.attObj && res.attObj.name) ? [res.attObj] : []);
         scanAtts.forEach(srcAtt => {
           if (!srcAtt || !srcAtt.name) return;
-          const nextIdAtt = Object.assign({}, srcAtt, { from_id_scan: true });
+          const nextIdAtt = Object.assign({}, srcAtt, { from_id_scan: true, is_id_doc: true, doc_scope: 'hr_id' });
           const exists = FORM_UI.attachments.some(a => a && (
             (nextIdAtt.id && a.id === nextIdAtt.id)
             || (a.name === nextIdAtt.name && a.size === nextIdAtt.size)
@@ -150166,6 +153935,7 @@
       const fileInp = $('staffIdFileInput');
       const phoneQrBtn = $('staffIdPhoneQrBtn');
       const sampleBtn = $('staffIdSampleBtn');
+      const arSampleBtn = $('staffIdArSampleBtn');
       if (camScanBtn) {
         camScanBtn.addEventListener('click', () => {
           if (typeof openDocumentCameraCapture === 'function') {
@@ -150202,6 +153972,9 @@
       }
       if (sampleBtn) {
         sampleBtn.addEventListener('click', () => applyStaffModalIdScan('lebanese_id', 'Sample ID Card'));
+      }
+      if (arSampleBtn) {
+        arSampleBtn.addEventListener('click', () => applyStaffModalIdScan('lebanese_id_ar_only', 'Sample Arabic-Only ID'));
       }
       const renStatEl = $('f_renewal_status');
       const renRcptEl = $('f_renewal_receipt_no');
@@ -150290,6 +154063,7 @@
     if (STATE.saving && !force) return;
     clearStmt16DeltaContextBanner();
     closeAllModalModulePopovers();
+    if (FORM_UI) FORM_UI._empCareerContext = null;
     cancelNearCopyLiveCheck();
     if (typeof closeNearCopyPeekPopover === 'function') closeNearCopyPeekPopover(false, 'mfg');
     FORM_UI.nearCopyPeekItems = [];
@@ -150785,7 +154559,10 @@
       const effTrPrice = trUnit === 'Truck'
         ? (ruleTransIndiffPrice(row) ?? row.indiff_price ?? row.trans_unit_price)
         : (row.trans_unit_price ?? row.trans_price ?? (/^(Transport Price \(Site\)|Haulage \(Customer Site\))$/i.test(rt) ? (row.unit_price ?? row.price) : ''));
-      setModalControlVal('f_unitprice', effMatPrice != null && effMatPrice !== '' ? effMatPrice : '');
+      // A purchase rate stored below zero opens as "The Site Pays Us" with the amount unsigned.
+      const prRowSitePays = Boolean($('f_pr_paydir')) && /^Purchase Price \((Site|Supplier)\)$/i.test(rt) && isSitePaysAmount(effMatPrice);
+      setModalControlVal('f_pr_paydir', prRowSitePays ? 'site_pays' : 'we_pay');
+      setModalControlVal('f_unitprice', effMatPrice != null && effMatPrice !== '' ? (prRowSitePays ? Math.abs(Number(effMatPrice)) : effMatPrice) : '');
       setModalControlVal('f_transunitprice', effTrPrice != null && effTrPrice !== '' ? effTrPrice : '');
       setModalControlVal('f_pr_truck', row.truck || '');
       setModalControlVal('f_trucksize', row.truck_size != null ? row.truck_size : '');
@@ -151149,15 +154926,24 @@
       setModalControlVal('f_mother_name', row.mother_name || '');
       setModalControlVal('f_mother_name_ar', row.mother_name_ar || '');
       setModalControlVal('f_dob', row.dob ? String(row.dob).slice(0, 10) : '');
+      setModalControlVal('f_birth_year', row.birth_year || '');
       setModalControlVal('f_nationality', row.nationality || '');
       setModalControlVal('f_nationality_ar', row.nationality_ar || '');
       setStaffDocKindSelectValue($('f_id_doc_kind'), row.id_doc_kind || '');
+      setModalControlVal('f_civil_registry_no', row.civil_registry_no || '');
+      setModalControlVal('f_civil_registry_place', row.civil_registry_place || '');
+      setModalControlVal('f_marital_status', row.marital_status || '');
       setModalControlVal('f_nssf_no', row.nssf_no || '');
       setModalControlVal('f_id_expiry_date', row.id_expiry_date ? String(row.id_expiry_date).slice(0, 10) : '');
       setModalControlVal('f_work_permit_no', row.work_permit_no || '');
       setModalControlVal('f_work_permit_expiry', row.work_permit_expiry ? String(row.work_permit_expiry).slice(0, 10) : '');
       setModalControlVal('f_residency_no', row.residency_no || '');
       setModalControlVal('f_residency_expiry', row.residency_expiry ? String(row.residency_expiry).slice(0, 10) : '');
+      setDrivingLicenceCategorySelectValue($('f_driving_licence_category'), row.driving_licence_category);
+      setModalControlVal('f_driving_licence_no', row.driving_licence_no || '');
+      setModalControlVal('f_driving_licence_expiry', row.driving_licence_expiry ? String(row.driving_licence_expiry).slice(0, 10) : '');
+      setModalControlVal('f_health_card_no', row.health_card_no || '');
+      setModalControlVal('f_health_card_expiry', row.health_card_expiry ? String(row.health_card_expiry).slice(0, 10) : '');
       const hydRenSt = normalizeStaffRenewalStatus(row.renewal_status);
       setModalControlVal('f_renewal_status', hydRenSt);
       setModalControlVal('f_renewal_receipt_no', row.renewal_receipt_no || '');
@@ -151357,6 +155143,10 @@
       }
     } finally {
       FORM_UI.hydrating = false;
+    }
+    // A ticket opened in the agreement's own unit locks it again (syncAgreementUomLock runs only outside hydration)
+    if ((form === 'sales' || form === 'raw') && isAutoEditUnlockedField('f_uom') && !canModifyTextOnly()) {
+      recalcForm();
     }
     if (form === 'site') {
       const siteMapEl = $('modalSiteMapCanvas');
@@ -153713,6 +157503,7 @@
     }
     if (key === 'site_category') return formatSiteCategoryLabel(v);
     if (key === 'id_doc_kind') return formatIdDocKindBadgeLabel(v);
+    if (key === 'driving_licence_category') return formatDrivingLicenceCategoryLabel(v);
     if (key === 'effective_to') return /^\d{4}-\d{2}-\d{2}/.test(String(v)) ? fmtDateDMY(v) : String(v);
     if (/date|last_sale|last_purchase/i.test(key)) return fmtDateDMY(v);
     const s = String(v);
@@ -154501,13 +158292,15 @@
       const siHaul = getInspectorScopedSupplierInfo(row.truck_owner, cockMdlOverride) || {};
       const tot = Number(row.total != null ? row.total : (Number(row.cost || 0) + Number(row.trans_cost || 0)));
       const isBundledR = isBundledRawTicket(row);
+      // Site Pays Us: the material leg is money the site pays us, shown as an amount under that name.
+      const spTkt = isSitePaysRawTicket(row);
       return {
-        bu, title, pill: fmtUSD(tot, 2),
+        bu, title, pill: (spTkt && tot < -0.005) ? sitePaysMoneyText(tot, 'net') : fmtUSD(tot, 2),
         cards: [
-          { lbl: isBundledR ? 'DELIVERY INCLUDED RATE' : 'LEG 1 · RAW MATERIAL', tag: isBundledR ? 'DELIVERED' : 'SITE OWNER', tone: 'good', val: fmtUSD(row.cost, 2), sub1: `Payee: ${row.site_owner || '—'} · Rate: ${fmtUSD(row.unit_cost, 2)}/${row.uom || 'm³'}`, sub2: `Site: ${row.site || '—'}${seatLens().books ? ` · Open AP: ${fmtUSD(siSite.ap_balance || 0, 0)}` : ''}`, pct: tot > 0 ? Math.round((Number(row.cost || 0) / tot) * 100) : 60 },
+          { lbl: spTkt ? 'LEG 1 · SITE PAYS US' : (isBundledR ? 'DELIVERY INCLUDED RATE' : 'LEG 1 · RAW MATERIAL'), tag: isBundledR ? 'DELIVERED' : 'SITE OWNER', tone: 'good', val: fmtUSD(spTkt ? -row.cost : row.cost, 2), sub1: `${spTkt ? 'Payer' : 'Payee'}: ${row.site_owner || '—'} · Rate: ${fmtUSD(spTkt ? -row.unit_cost : row.unit_cost, 2)}/${row.uom || 'm³'}`, sub2: `Site: ${row.site || '—'}${seatLens().books ? ` · ${supplierOwesUsOnly(row.site_owner, siSite.ap_balance, (() => { const b = resolveInspectorMfgSingleBu(row); return b ? (COMPANY_KEY_BY_NAME[b] || norm(b)) : ''; })()) ? sitePaysMoneyText(siSite.ap_balance, 'balance', 0) : `Open AP: ${fmtUSD(siSite.ap_balance || 0, 0)}`}` : ''}`, pct: (tot > 0 && !spTkt) ? Math.round((Number(row.cost || 0) / tot) * 100) : 60 },
           { lbl: 'LEG 2 · TRANSPORT', tag: isBundledR ? 'INCLUDED' : (/company/i.test(row.transport_by || '') ? 'OWN FLEET' : 'HAULER AP'), tone: 'info', val: isBundledR ? 'Included ($0.00)' : fmtUSD(row.trans_cost, 2), sub1: isBundledR ? 'Supplier provides transport' : `Hauler: ${row.truck_owner || row.transport_by || '—'}`, sub2: isBundledR ? 'No separate transport charge' : `Truck: ${row.truck || '—'}${seatLens().books ? ` · Hauler AP: ${fmtUSD(siHaul.ap_balance || 0, 0)}` : ''}`, pct: isBundledR ? 100 : (tot > 0 ? Math.round((Number(row.trans_cost || 0) / tot) * 100) : 40) },
           { lbl: 'INTAKE VOLUME & TONNAGE', tag: row.uom || 'M³', tone: 'good', val: `${fmtNum(row.qty, 2)} ${row.uom || 'm³'}`, sub1: `Estimated Weight: ${fmtNum(ticketTons(row), 1)} tons`, sub2: `Grade: ${row.product || 'Raw Aggregate'}`, pct: 80 },
-          { lbl: isBundledR ? 'DELIVERED LANDED COST' : 'COMBINED LANDED COST', tag: isBundledR ? 'DELIVERED' : '2-LEG SPLIT', tone: 'info', val: fmtUSD(tot, 2), sub1: `Landed Unit Cost: ${row.qty > 0 ? fmtUSD(tot / row.qty, 2) : '—'}/${row.uom || 'm³'}`, sub2: `Tx Date: ${row.date || '—'} · Rep Date: ${row.rep_date || row.date || '—'}`, pct: 90 }
+          { lbl: (spTkt && tot < -0.005) ? 'NET RECEIVED' : (isBundledR ? 'DELIVERED LANDED COST' : 'COMBINED LANDED COST'), tag: isBundledR ? 'DELIVERED' : '2-LEG SPLIT', tone: 'info', val: fmtUSD((spTkt && tot < -0.005) ? -tot : tot, 2), sub1: (spTkt && tot < -0.005) ? (row.qty > 0 ? sitePaysMoneyText(tot / row.qty, 'net', 2, row.uom || 'm³') : 'Site Pays Us') : `Landed Unit Cost: ${row.qty > 0 ? fmtUSD(tot / row.qty, 2) : '—'}/${row.uom || 'm³'}`, sub2: `Tx Date: ${row.date || '—'} · Rep Date: ${row.rep_date || row.date || '—'}`, pct: 90 }
         ]
       };
     }
@@ -154571,10 +158364,10 @@
       const liveSettledVal = spays.reduce((a, s) => a + Number(s.amount || 0), 0);
       const settledVal = inspRange ? (si.ap_settled != null ? si.ap_settled : liveSettledVal) : (si.ap_settled || si.settlements_paid || liveSettledVal);
       return {
-        bu: singleBuCockpit || 'ALL BUs', title, pill: canBooksSupInsp ? `AP ${fmtUSD(apBal, 2)}` : `${fmtNum(totRawLoads)} Loads`,
+        bu: singleBuCockpit || 'ALL BUs', title, pill: canBooksSupInsp ? (supplierOwesUsOnly(row.name || row.Supplier, apBal, supBuKey) ? sitePaysMoneyText(apBal, 'balance') : `AP ${fmtUSD(apBal, 2)}`) : `${fmtNum(totRawLoads)} Loads`,
         cards: [
           canBooksSupInsp
-            ? { lbl: 'NET 3-LEG AP BALANCE', tag: '3-LEG AP', tone: apBal > 0 ? 'warn' : 'good', val: fmtUSD(apBal, 2), sub1: supCkLens.expenses ? `Mat: ${fmtUSD(si.ap_material || 0, 0)} · Haul: ${fmtUSD(si.ap_haulage || 0, 0)}` : 'Restricted by seat permissions', sub2: supCkLens.expenses ? expRemSub : `Expenses Billed: ${fmtNum(exps.length)} vouchers`, pct: 75 }
+            ? { lbl: supplierOwesUsOnly(row.name || row.Supplier, apBal, supBuKey) ? 'OWES US' : 'NET 3-LEG AP BALANCE', tag: '3-LEG AP', tone: apBal > 0 ? 'warn' : 'good', val: supplierOwesUsOnly(row.name || row.Supplier, apBal, supBuKey) ? fmtUSD(-apBal, 2) : fmtUSD(apBal, 2), sub1: supCkLens.expenses ? `Mat: ${fmtUSD(si.ap_material || 0, 0)} · Haul: ${fmtUSD(si.ap_haulage || 0, 0)}` : 'Restricted by seat permissions', sub2: supCkLens.expenses ? expRemSub : `Expenses Billed: ${fmtNum(exps.length)} vouchers`, pct: 75 }
             : { lbl: 'NET 3-LEG AP BALANCE', tag: 'RESTRICTED', tone: 'info', val: 'Restricted', sub1: 'Requires Cash Flow & Ledger access', sub2: `Expenses Billed: ${fmtNum(exps.length)} vouchers`, pct: 0 },
           { lbl: 'MATERIAL & HAULAGE LOADS', tag: `${fmtNum(matLoads.length + haulLoads.length)} TICKETS`, tone: 'info', val: fmtNum(totRawLoads), sub1: `As Site Owner: ${fmtNum(matLoads.length)} · As Hauler: ${fmtNum(haulLoads.length)}`, sub2: `Expenses Billed: ${fmtNum(exps.length)} vouchers`, pct: 80 },
           canBooksSupInsp
@@ -154984,7 +158777,9 @@
       const qvLensS = seatLens();
       const canBooksQv = qvLensS.books;
       const qvKvsS = [
-        ['Net 3-Leg AP', canBooksQv ? fmtUSD(si.ap_balance || 0, 2) : 'Restricted'],
+        (canBooksQv && supplierOwesUsOnly(supName, si.ap_balance, (() => { const b = resolveInspectorMfgSingleBu(row); return b ? (COMPANY_KEY_BY_NAME[b] || norm(b)) : ''; })()))
+          ? ['Owes Us', fmtUSD(-Number(si.ap_balance || 0), 2)]
+          : ['Net 3-Leg AP', canBooksQv ? fmtUSD(si.ap_balance || 0, 2) : 'Restricted'],
         ['Material / Haul AP', (canBooksQv && qvLensS.expenses) ? `${fmtUSD(si.ap_material || 0, 0)} / ${fmtUSD(si.ap_haulage || 0, 0)}` : 'Restricted'],
         ['Registered Trucks', fmtNum(si.trucks_count || (si.trucks || []).length || 0)]
       ];
@@ -155767,7 +159562,11 @@
     }
 
     const total = (!effMatCalcNeeded && !effTransCalcNeeded) ? origTotal : round2(cost + transCost);
-    return { cost, transCost, total, matIsFlat, transIsFlat, matEdited: effMatCalcNeeded, transEdited: effTransCalcNeeded, corruptedFlatMat, corruptedFlatTrans, effDate, isSuppDeliv };
+    // Which agreements price this ticket (the 360 drawer refuses a change that moves it to others)
+    const agrRid = r => (r ? String(r.id || r.name || [r.rule_type, r.customer, r.supplier, r.site, r.product, r.start_date].join('/')) : '');
+    // on a Truck unit the truck's size sets the per-load price, so a truck change counts as a move too
+    const agreementKey = `${matRule ? agrRid(matRule) : (rawLpRule ? 'lp:' + agrRid(rawLpRule) : '')}|${isZeroSeparateHaul ? '-' : agrRid(haulRule)}${isTruckUom ? '|t:' + norm(getStr('truck')) : ''}`;
+    return { cost, transCost, total, matIsFlat, transIsFlat, matEdited: effMatCalcNeeded, transEdited: effTransCalcNeeded, corruptedFlatMat, corruptedFlatTrans, effDate, isSuppDeliv, agreementKey };
   }
 
   function resolveInspectorSalesTicketCalc(origRow, overrides = {}, editedSet = null) {
@@ -155985,7 +159784,13 @@
       totalTtc = round2(total + vat);
     }
 
-    return { price, transPrice, total, vat, totalTtc, matIsFlat, transIsFlat, matEdited: effMatCalcNeededS, transEdited: effTransCalcNeededS, corruptedFlatMat, corruptedFlatTrans, effDate: date };
+    // Which agreements price this ticket (the 360 drawer refuses a change that moves it to others)
+    const agrRidS = r => (r ? String(r.id || r.name || [r.rule_type, r.customer, r.supplier, r.site, r.product, r.start_date].join('/')) : '');
+    const agrMatKeyS = isUnreg ? 'U'
+      : (salesRuleHasMatPrice(rule) ? agrRidS(rule) : (salesLpRule ? 'lp:' + agrRidS(salesLpRule) : (salesLpHasVal ? 'lp:' + norm(product) : '')));
+    // on a Truck unit the truck's size sets the per-load price, so a truck change counts as a move too
+    const agreementKey = `${agrMatKeyS}|${isDelivery && !isUnreg ? agrRidS(activeTransRule) : '-'}${isTruckUom && !isUnreg ? '|t:' + norm(getStr('truck')) : ''}`;
+    return { price, transPrice, total, vat, totalTtc, matIsFlat, transIsFlat, matEdited: effMatCalcNeededS, transEdited: effTransCalcNeededS, corruptedFlatMat, corruptedFlatTrans, effDate: date, agreementKey };
   }
 
   function isInspectorSchemaFieldBlocked(key, fieldKey, row, u) {
@@ -156122,10 +159927,10 @@
           { key: 'truck', label: 'Truck *', type: 'combo', dl: 'dl_insp_equip', sec: 2 },
           { key: 'driver', label: (row && (row.sale_type || 'Delivery') === 'Delivery') ? 'Driver *' : 'Driver', type: 'combo', dl: 'dl_insp_drivers', sec: 2 },
           { key: 'qty', label: 'Quantity *', type: 'number', step: '0.01', min: '0', sec: 3 },
-          { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³' },
+          { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³', ...inspAgreementLock(row, 'uom') },
           { key: 'external_qty', label: 'Customer-Declared Qty', type: 'number', step: '0.01', min: '0', sec: 3 },
-          { key: 'unit_price', label: stInitCalc && stInitCalc.matIsFlat ? 'Material Price ($ / Load)' : 'Material Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
-          { key: 'trans_unit_price', label: stInitCalc && stInitCalc.transIsFlat ? 'Transport Price ($ / Load)' : 'Transport Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
+          { key: 'unit_price', label: stInitCalc && stInitCalc.matIsFlat ? 'Material Price ($ / Load)' : 'Material Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3, ...inspAgreementLock(row, 'rate') },
+          { key: 'trans_unit_price', label: stInitCalc && stInitCalc.transIsFlat ? 'Transport Price ($ / Load)' : 'Transport Unit Price ($)', type: 'number', step: '0.01', min: '0', sec: 3, ...inspAgreementLock(row, 'rate') },
           ...inspLegBasisFields(key === 'sales_tickets' ? row : null, false),
           { key: 'discount', label: 'Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'tip', label: 'Driver Tip ($)', type: 'number', step: '0.50', min: '0', sec: 3 },
@@ -156152,9 +159957,9 @@
           { key: 'truck', label: 'Truck *', type: 'combo', dl: 'dl_insp_equip', sec: 2 },
           { key: 'driver', label: (row && isBundledRawTicket(row)) ? 'Driver' : 'Driver *', type: 'combo', dl: 'dl_insp_drivers', sec: 2 },
           { key: 'qty', label: 'Quantity *', type: 'number', step: '0.01', min: '0', sec: 3 },
-          { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³' },
-          { key: 'unit_cost', label: rpInitCalc && rpInitCalc.matIsFlat ? 'Material Cost ($ / Load)' : 'Material Unit Cost ($)', type: 'number', step: '0.01', sec: 3 },
-          { key: 'trans_unit_cost', label: rpInitCalc && rpInitCalc.transIsFlat ? 'Transport Cost ($ / Load)' : 'Transport Unit Cost ($)', type: 'number', step: '0.01', sec: 3 },
+          { key: 'uom', label: 'Unit (UoM)', type: 'select', options: uomOpts, sec: 3, getVal: r => r.uom || 'm³', ...inspAgreementLock(row, 'uom') },
+          { key: 'unit_cost', label: rpInitCalc && rpInitCalc.matIsFlat ? 'Material Cost ($ / Load)' : 'Material Unit Cost ($)', type: 'number', step: '0.01', sec: 3, ...inspAgreementLock(row, 'rate', true, 'mat') },
+          { key: 'trans_unit_cost', label: rpInitCalc && rpInitCalc.transIsFlat ? 'Transport Cost ($ / Load)' : 'Transport Unit Cost ($)', type: 'number', step: '0.01', sec: 3, ...inspAgreementLock(row, 'rate', true) },
           ...inspLegBasisFields(key === 'raw_purchases' ? row : null, true),
           { key: 'discount', label: 'Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
           { key: 'method', label: 'Settlement Method *', type: 'select', options: [['Credit', 'Credit (AP)'], ['Cash', 'Cash']], sec: 3, getVal: r => r.method || 'Credit' },
@@ -156414,6 +160219,7 @@
         { key: 'name', label: 'Staff Name *', type: 'text', sec: 1, getVal: r => r.name || r.staff || '' },
         { key: 'father_name', label: "Father's Name", type: 'text', sec: 1, placeholder: "Optional father's name" },
         { key: 'role', label: 'Role *', type: 'combo', dl: 'dl_insp_roles', sec: 1, placeholder: 'Select or type role...' },
+        { key: 'effective_from', label: 'Role Effective From', type: 'date', sec: 1, drawerOnly: true, getVal: r => getStaffRoleModifyContext(r).defaultEffFrom },
         { key: 'nationality', label: 'Nationality', type: 'combo', dl: 'dl_insp_nationalities', sec: 1, placeholder: 'Select or type nationality...' },
         { key: 'dob', label: 'Date of Birth', type: 'date', sec: 1 },
         { key: 'id_doc_kind', label: 'ID Type', type: 'select', options: [['', 'Standard ID (No Expiry)'], ['lebanese_id', 'Lebanese ID Card'], ['civil_extract', 'Civil Extract'], ['passport', 'Passport'], ['residency', 'Residency Permit'], ['foreign_id', 'Foreign ID / Card']], sec: 1 },
@@ -156422,6 +160228,11 @@
         { key: 'phone', label: 'Phone', type: 'tel', sec: 1, placeholder: '+961 ...' },
         { key: 'nationality_ar', label: 'Nationality (Arabic)', type: 'text', sec: 1, hiddenInput: true },
         { key: 'default_equipment', label: 'Assigned Equipment', type: 'combo', dl: 'dl_insp_equip', sec: 2, condGroup: 'equip' },
+        { key: 'driving_licence_category', label: 'Driving Licence Category', type: 'select', options: staffDrivingLicenceCategoryOptions(), sec: 2, condGroup: 'licence', getVal: r => normalizeDrivingLicenceCategory(r.driving_licence_category) },
+        { key: 'driving_licence_no', label: 'Driving Licence #', type: 'text', sec: 2, condGroup: 'licence' },
+        { key: 'driving_licence_expiry', label: 'Driving Licence Expiry', type: 'date', sec: 2, condGroup: 'licence' },
+        { key: 'health_card_no', label: 'Health Card #', type: 'text', sec: 2, condGroup: 'health_card' },
+        { key: 'health_card_expiry', label: 'Health Card Expiry', type: 'date', sec: 2, condGroup: 'health_card' },
         { key: 'work_permit_no', label: 'Work Permit #', type: 'text', sec: 2, condGroup: 'permits' },
         { key: 'work_permit_expiry', label: 'Work Permit Expiry', type: 'date', sec: 2, condGroup: 'permits' },
         { key: 'residency_no', label: 'Residency #', type: 'text', sec: 2, condGroup: 'permits' },
@@ -156431,6 +160242,10 @@
         { key: 'father_name_ar', label: "Father's Name (Arabic)", type: 'text', sec: 2, condGroup: 'nssf' },
         { key: 'mother_name', label: "Mother's Name", type: 'text', sec: 2, condGroup: 'nssf' },
         { key: 'mother_name_ar', label: "Mother's Name (Arabic)", type: 'text', sec: 2, condGroup: 'nssf' },
+        { key: 'birth_year', label: 'Birth Year', type: 'text', sec: 2, condGroup: 'nssf', placeholder: 'YYYY' },
+        { key: 'civil_registry_no', label: 'Civil Registry #', type: 'text', sec: 2, condGroup: 'nssf' },
+        { key: 'civil_registry_place', label: 'Place of Registration', type: 'text', sec: 2, condGroup: 'nssf' },
+        { key: 'marital_status', label: 'Marital Status', type: 'text', sec: 2, condGroup: 'nssf' },
         { key: 'renewal_status', label: 'Renewal Filing Status', type: 'select', options: [['', 'Active Tracking (No Pending Receipt)'], ['submitted', 'Renewal Submitted (Receipt on File)']], sec: 2, getVal: r => normalizeStaffRenewalStatus(r.renewal_status), hiddenInput: true },
         { key: 'renewal_receipt_no', label: 'Renewal Receipt #', type: 'text', sec: 2, condGroup: 'renewal' },
         { key: 'renewal_submitted_date', label: 'Renewal Submitted Date', type: 'date', sec: 2, condGroup: 'renewal' },
@@ -157009,6 +160824,18 @@
         hidden.add('renewal_receipt_no');
         hidden.add('renewal_submitted_date');
       }
+      // Same rule as the Modify drawer: by role, an assigned vehicle, or a stored value; never for office roles.
+      const hasStoredDl = Boolean(String(row.driving_licence_category || '').trim() || String(row.driving_licence_no || '').trim() || String(row.driving_licence_expiry || '').trim());
+      if (!doesStaffRoleNeedDrivingLicence(row.role || '') && !doesStaffRoleOperateEquipment(row.role || '') && !String(row.default_equipment || '').trim() && !hasStoredDl) {
+        hidden.add('driving_licence_category');
+        hidden.add('driving_licence_no');
+        hidden.add('driving_licence_expiry');
+      }
+      const hasStoredHc = Boolean(String(row.health_card_no || '').trim() || String(row.health_card_expiry || '').trim());
+      if (!doesStaffRoleNeedHealthCard(row.role || '') && !hasStoredHc) {
+        hidden.add('health_card_no');
+        hidden.add('health_card_expiry');
+      }
     }
     if (key === 'staff_roles') {
       hidden.add('role');
@@ -157248,7 +161075,7 @@
       const lblText = (k === 'total_ttc' && !secTaxAllowed)
         ? 'Total ($)'
         : (fDef ? fDef.label.replace(/\s*\*$/, '') : ((roLabels && roLabels[k]) || INSPECT_FUEL_RO_LABELS[k] || k.replace(/_/g, ' ')));
-      const canEditThisCell = canEditFull ? (fDef && valOverride === undefined) : (canEditWordOnly && fDef && valOverride === undefined && !isNumericInspectorField(k, fDef, row));
+      const canEditThisCell = (fDef && fDef.agreementLocked) ? false : (canEditFull ? (fDef && valOverride === undefined) : (canEditWordOnly && fDef && valOverride === undefined && !isNumericInspectorField(k, fDef, row)));
       const editableAttr = canEditThisCell ? ` data-edit-field="${esc(k)}" title="Click to modify ${esc(lblText)}"` : '';
       const cellCls = `inspector-cell${editableAttr ? ' is-editable-cell' : ''}${isEmpty && editableAttr ? ' is-empty-cell' : ''}`;
       let valHtml;
@@ -157634,7 +161461,7 @@
       panel = document.createElement('div');
       panel.id = 'recordInspector';
       panel.className = 'modal-backdrop';
-      panel.innerHTML = '<div class="modal-card inspector-card" role="dialog" aria-modal="true" aria-labelledby="inspectorTitle"><div class="modal-header"><div><span class="modal-eyebrow" id="inspectorEyebrow"></span><h2 id="inspectorTitle"></h2></div><div class="insp-modal-hdr-acts"><div class="insp-row-step-nav" id="inspRowStepNav" role="group" aria-label="Row navigation" hidden><button type="button" class="insp-row-step-btn" id="inspRowPrevBtn" aria-label="Previous row (Alt+Up)" data-ui-tip="Previous row (Alt+Up)"><span class="insp-row-step-arr" aria-hidden="true">‹</span><span class="insp-row-step-lbl">Previous</span></button><span class="insp-row-step-pos" id="inspRowStepPos" data-no-i18n="1"></span><button type="button" class="insp-row-step-btn" id="inspRowNextBtn" aria-label="Next row (Alt+Down)" data-ui-tip="Next row (Alt+Down)"><span class="insp-row-step-lbl">Next</span><span class="insp-row-step-arr" aria-hidden="true">›</span></button></div><button type="button" class="modal-close-btn" id="inspectorCloseBtn" aria-label="Close">✕</button></div></div><div class="modal-body" id="inspectorBody"></div></div>';
+      panel.innerHTML = '<div class="modal-card inspector-card" role="dialog" aria-modal="true" aria-labelledby="inspectorTitle"><div class="modal-header"><div><span class="modal-eyebrow" id="inspectorEyebrow"></span><h2 id="inspectorTitle"></h2></div><div class="insp-modal-hdr-acts"><div class="insp-row-step-nav" id="inspRowStepNav" role="group" aria-label="Row navigation" hidden><button type="button" class="insp-row-step-btn" id="inspRowPrevBtn" aria-label="Previous row (Alt+Up)" data-ui-tip="Previous row (Alt+Up)"><svg class="insp-row-step-arr" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 6l-6 6 6 6"/></svg><span class="insp-row-step-lbl">Previous</span></button><span class="insp-row-step-pos" id="inspRowStepPos" data-no-i18n="1"></span><button type="button" class="insp-row-step-btn" id="inspRowNextBtn" aria-label="Next row (Alt+Down)" data-ui-tip="Next row (Alt+Down)"><span class="insp-row-step-lbl">Next</span><svg class="insp-row-step-arr" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 6l6 6-6 6"/></svg></button></div><button type="button" class="modal-close-btn" id="inspectorCloseBtn" aria-label="Close">✕</button></div></div><div class="modal-body" id="inspectorBody"></div></div>';
       document.body.appendChild(panel);
       wireBackdropDismiss(panel, closeRecordInspector);
       $('inspectorCloseBtn').addEventListener('click', closeRecordInspector);
@@ -159036,7 +162863,7 @@
     'cashflow', 'ledger', 'external', 'external_movements', 'ledger_treasury', 'conversions'
   ]);
   const ASK_SLICE_PARTNER_VIEWS = new Set(['hld_partners', 'hld_partner_chrono', 'hld_distributions', 'hsp_partners', 'jv_partnerships', 'jv_distributions', 're_ownership']);
-  const ASK_SLICE_PAYROLL_VIEWS = new Set(['payroll', 'pay_emp', 'pay_sal', 'pay_staff', 'pay_site_daily', 'pay_site_staff', 'pay_log', 'pay_freelance', 'pay_driver_ot', 'payroll_contracts', 'payroll_allowances', 'reg_staff', 'ureg_staff_members', 'ureg_employments', 'tbl_staff_members', 'tbl_employments', 'tbl_salaries', 'tbl_attendance', 'tbl_freelance_entries', 'tbl_logistics_allowances', 'tbl_overtime_rates']);
+  const ASK_SLICE_PAYROLL_VIEWS = new Set(['payroll', 'pay_emp', 'pay_sal', 'pay_staff', 'pay_site_daily', 'pay_site_staff', 'pay_log', 'pay_freelance', 'pay_driver_ot', 'payroll_contracts', 'payroll_allowances', 'reg_staff', 'reg_staff_ids', 'ureg_staff_members', 'ureg_employments', 'tbl_staff_members', 'tbl_employments', 'tbl_salaries', 'tbl_attendance', 'tbl_freelance_entries', 'tbl_logistics_allowances', 'tbl_overtime_rates']);
   const ASK_SLICE_EXPENSE_VIEWS = new Set([
     'expenses', 'expense_items', 'raw', 'raw_purchases', 'raw_pricing', 'trd_purchases', 'trd_landed', 'trd_grn', 'trd_movements',
     're_workorders', 're_recharges', 'hsp_stock', 'hsp_energy', 'hsp_maint',
@@ -160312,8 +164139,13 @@
         (key === 'regions' && !allowInspRegionZoneEdit && /^(zone_type|zone_geojson|center_lat|center_lng|radius_km|distance_km)$/i.test(f)) ||
         (isInspPinOnlySeat && !isPinOnlyFieldAllowed)
       );
-      const isNumLocked = (isInspWordOnly && !isGeoInitialPinField && isNumericInspectorField(f, fDef, row)) || isGeoFieldLocked;
-      const lockBadgeHtml = isNumLocked ? `<span class="pa-lock-pill locked" style="margin-left:6px">🔒 Supervisor Only</span>` : '';
+      const isWordNumLocked = (isInspWordOnly && !isGeoInitialPinField && isNumericInspectorField(f, fDef, row)) || isGeoFieldLocked;
+      // Ticket rates and unit follow the price agreement (inspAgreementLock), for every seat
+      const isAgrLocked = Boolean(fDef.agreementLocked);
+      const isNumLocked = isWordNumLocked || isAgrLocked;
+      const lockBadgeHtml = isWordNumLocked
+        ? `<span class="pa-lock-pill locked" style="margin-left:6px">🔒 Supervisor Only</span>`
+        : (isAgrLocked ? `<span class="pa-lock-pill locked" style="margin-left:6px" data-ui-tip="${esc(fDef.agreementLocked)}">🔒 Price Agreement</span>` : '');
       const lockCtrlAttr = isNumLocked ? ' disabled readonly class="pa-locked-input"' : '';
       if (fDef.type === 'bool') {
         const isYes = Boolean(rawCur === true || rawCur === 'Yes' || rawCur === 'true' || rawCur === 1);
@@ -160498,6 +164330,7 @@
           ${key === 'equipment_defects' && isDefectOpen(row) && canEnterForm('partlog') ? `<button type="button" class="pa-cmd-btn" id="inspResolveWithPartBtn">${ic('cog')} + Log Part Change</button>` : ''}
           ${(key === 'staff_members' || key === 'employments' || key === 'staff_assignments') && canEnterForm('staffassignment') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspLogStaffAssignBtn">${ic('staffassignment')} + Log Role or Equipment</button>` : ''}
           ${key === 'staff_members' && canEnterForm('employment') ? `<button type="button" class="pa-cmd-btn" id="inspNewStaffContractBtn">${ic('employment')} + New Contract</button>` : ''}
+          ${(key === 'staff_members' || key === 'employments') && canEnterForm('staff') && !row.voided ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspScanStaffIdBtn">${ic('reg_staff_ids')} Scan ID / Permit</button>` : ''}
           ${(key === 'staff_members' || key === 'employments') && canAccessRdlReport('28') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspHrPrintPackBtn">${ic('printer')} HR Print Pack</button>` : ''}
           ${key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule_raw') ? `<button type="button" class="pa-cmd-btn" id="inspNewSiteRawRuleBtn">${ic('pricing')} + Material Agreement</button>` : ''}
           ${key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspNewSiteSalesRuleBtn">${ic('pricing')} + Sales Agreement</button>` : ''}
@@ -160535,7 +164368,9 @@
         }
         const inspCompTarget = inspLinkedSm || row;
         const inspCompEv = evaluateStaffComplianceRow(inspCompTarget, SEED);
-        if (!inspCompEv || (!inspCompEv.isActionable && inspCompEv.tier !== 'renewal_submitted')) return '';
+        // The renewal receipt bar is for ID / work permit / residency renewals: a person whose only due document is a
+        // driving licence or health card gets no bar (a receipt would not clear that flag).
+        if (!inspCompEv || inspCompEv.inactive || (!inspCompEv.statutoryActionable && normalizeStaffRenewalStatus(inspCompEv.renewalStatus) !== 'submitted')) return '';
         const effRenStatus = normalizeStaffRenewalStatus(row.renewal_status || (inspLinkedSm && inspLinkedSm.renewal_status) || '');
         const isRenSub = effRenStatus === 'submitted';
         const effRenRcpt = String(row.renewal_receipt_no || (inspLinkedSm && inspLinkedSm.renewal_receipt_no) || '').trim();
@@ -160745,6 +164580,8 @@
           </div>
         ` : ''}
 
+        ${renderStaffCareerSectionHtml(key, row, { isInspWordOnly })}
+
         <!-- Structured Form Sections (m12_forms.py) -->
         <div class="pa-form-sections">
           ${sections.map(sec => `
@@ -160861,17 +164698,78 @@
         </div>
       ` : ''}
 
+      <!-- Staff Identity Cards, Permits & Civil Registry Box (360° Inspector: staff_members & employments) -->
+      ${(key === 'staff_members' || key === 'employments') ? (() => {
+        ensureStaffMembersSeeded();
+        const smPool = ((SEED.records && SEED.records.staff_members) || []).filter(s => s && !s.voided && !s.archived);
+        let hrTarget = key === 'staff_members' ? row : null;
+        if (!hrTarget) {
+          const linkId = String(row.enrolled_staff_id || row.staff_id || '').trim();
+          const nm = norm(row.staff || row.name || '');
+          const co = row.company ? norm(canonCompany(row.company)) : '';
+          hrTarget = (linkId ? smPool.find(s => String(s.id || '') === linkId) : null)
+            || (nm ? (smPool.find(s => norm(s.name || s.staff) === nm && co && s.company && norm(canonCompany(s.company)) === co) || smPool.find(s => norm(s.name || s.staff) === nm)) : null);
+        }
+        const hrSrc = hrTarget || row;
+        const hrAtts = getRecordAttachmentsList('staff_members', hrSrc);
+        const canScanHr = !row.voided && canEnterForm('staff');
+        const hrPills = [
+          hrSrc.full_name_ar ? `<span class="badge" dir="rtl" data-no-i18n="1">${esc(hrSrc.full_name_ar)}</span>` : '',
+          hrSrc.father_name || hrSrc.father_name_ar ? `<span class="badge" data-no-i18n="1">Father: ${esc(hrSrc.father_name || hrSrc.father_name_ar)}</span>` : '',
+          hrSrc.reference ? `<span class="badge mono" data-no-i18n="1">ID #: ${esc(hrSrc.reference)}</span>` : '',
+          hrSrc.civil_registry_no ? `<span class="badge mono" data-no-i18n="1">Reg #: ${esc(hrSrc.civil_registry_no)}${hrSrc.civil_registry_place ? ` · ${esc(hrSrc.civil_registry_place)}` : ''}</span>` : '',
+          hrSrc.marital_status ? `<span class="badge" data-no-i18n="1">${esc(hrSrc.marital_status)}</span>` : '',
+          (!hrSrc.dob && hrSrc.birth_year) ? `<span class="badge mono" data-no-i18n="1">Born: ${esc(hrSrc.birth_year)}</span>` : '',
+          hrSrc.nssf_no ? `<span class="badge mono" data-no-i18n="1">NSSF: ${esc(hrSrc.nssf_no)}</span>` : '',
+          hrSrc.work_permit_no ? `<span class="badge mono" data-no-i18n="1">Work Permit: ${esc(hrSrc.work_permit_no)}</span>` : '',
+          hrSrc.residency_no ? `<span class="badge mono" data-no-i18n="1">Residency: ${esc(hrSrc.residency_no)}</span>` : ''
+        ].filter(Boolean).join(' ');
+        if (key === 'employments') {
+          return `
+            <div class="pa-subgrid-box" id="inspHrIdsBox" style="margin-bottom:14px">
+              <div class="pa-subgrid-hdr">
+                <div>
+                  <strong>${ic('reg_staff_ids')} Identity Cards, Work Permits &amp; HR Documents</strong>
+                  <span class="pa-subgrid-sub">Stored securely in HR Vault (isolated from AP).${hrPills ? ` <span style="display:inline-flex;gap:4px;flex-wrap:wrap;margin-inline-start:6px">${hrPills}</span>` : ''}</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span class="badge ${hrAtts.length ? 'badge-ok' : 'badge-warn'}">${hrAtts.length ? `${hrAtts.length} ID File${hrAtts.length === 1 ? '' : 's'}` : 'No ID Stored'}</span>
+                  ${hrTarget && hrTarget.id ? `<button type="button" class="btn btn-sm" data-preview-rec-att="staff_members" data-preview-rec-id="${esc(hrTarget.id)}"${hrAtts.length ? '' : ' hidden'}>${ic('eye')} Preview ID</button>` : ''}
+                  ${canScanHr ? `<button type="button" class="btn btn-brass btn-sm" data-open-staff-id-scan="${esc((hrTarget && hrTarget.id) || '')}">${ic('reg_staff_ids')} Scan ID / Permit</button>` : ''}
+                </div>
+              </div>
+            </div>
+          `;
+        }
+        return `
+          <div class="pa-subgrid-box" id="inspHrIdsBox" style="margin-bottom:10px">
+            <div class="pa-subgrid-hdr">
+              <div>
+                <strong>${ic('reg_staff_ids')} Identity Cards, Work Permits &amp; HR Metadata</strong>
+                <span class="pa-subgrid-sub">Permanent HR Vault storage (R2/D1 + IndexedDB · Isolated from AP).</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span class="badge ${hrAtts.length ? 'badge-ok' : 'badge-warn'}">${hrAtts.length ? `${hrAtts.length} ID Scan${hrAtts.length === 1 ? '' : 's'}` : 'No ID Stored'}</span>
+                ${canScanHr ? `<button type="button" class="btn btn-brass btn-sm" data-open-staff-id-scan="${esc(row.id || '')}">${ic('reg_staff_ids')} Scan / Update ID</button>` : ''}
+              </div>
+            </div>
+            ${hrPills ? `<div style="padding:10px 12px;display:flex;flex-wrap:wrap;gap:6px">${hrPills}</div>` : ''}
+          </div>
+        `;
+      })() : ''}
+
       <!-- Attached Receipts, Invoices & Supporting Documents (360° Inspector) -->
       ${(() => {
         const recAtts = getRecordAttachmentsList(key, row);
         const canUploadAtt = !row.voided && canModifyData();
         const hasParentLink = key === 'documents' && Boolean(row.parent_table && (row.parent_id || row.parent_label));
+        const isHrStaffInsp = key === 'staff_members';
         return `
           <div class="pa-subgrid-box" id="inspAttachmentsBox" style="margin-bottom:14px">
             <div class="pa-subgrid-hdr">
               <div>
-                <strong>${ic('receipt')} ${key === 'documents' ? 'Stored Document &amp; Receipt File' : 'Attached Receipts, Invoices &amp; Supporting Documents'}</strong>
-                <span class="pa-subgrid-sub">${key === 'documents' ? `Archived file for <b>${esc(row.title || row.name || row.id)}</b>.` : `Scanned invoices, thermal slips, PDFs, or photos linked to <b>${esc(row.name || row.invoice_no || row.ticket_no || row.id)}</b>. Any file uploaded here is also indexed in the Document Vault.`}</span>
+                <strong>${ic('receipt')} ${isHrStaffInsp ? 'Stored Identity Cards, Work Permits &amp; HR Files' : (key === 'documents' ? 'Stored Document &amp; Receipt File' : 'Attached Receipts, Invoices &amp; Supporting Documents')}</strong>
+                <span class="pa-subgrid-sub">${isHrStaffInsp ? `Scanned IDs, permits &amp; NSSF cards linked to <b>${esc(row.name || row.id)}</b>. Stored strictly in the HR Vault (excluded from AP Document Vault).` : (key === 'documents' ? `Archived file for <b>${esc(row.title || row.name || row.id)}</b>.` : `Scanned invoices, thermal slips, PDFs, or photos linked to <b>${esc(row.name || row.invoice_no || row.ticket_no || row.id)}</b>. Any file uploaded here is also indexed in the Document Vault.`)}</span>
               </div>
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 ${hasParentLink ? `<button type="button" class="btn btn-outline-bar btn-sm" id="inspJumpParentRecordBtn">${ic('paperclip')} Open ${esc(row.parent_label || (CR_LABEL[row.parent_table] || 'Linked Record'))}</button>` : ''}
@@ -161133,6 +165031,46 @@
         openEntryModal('employment', { staff: stName, role: row.role || '', co: row.company || '', samePerson: true });
       });
     }
+    const inspScanStaffIdBtn = $('inspScanStaffIdBtn');
+    if (inspScanStaffIdBtn) {
+      inspScanStaffIdBtn.addEventListener('click', () => {
+        let targetStaffId = key === 'staff_members' ? (row.id || '') : (row.enrolled_staff_id || row.staff_id || '');
+        if (!targetStaffId && key === 'employments') {
+          ensureStaffMembersSeeded();
+          const stName = norm(row.staff || row.name || '');
+          const stCo = row.company ? norm(canonCompany(row.company)) : '';
+          const smHit = ((SEED.records && SEED.records.staff_members) || []).find(s => s && !s.voided && norm(s.name || s.staff) === stName && (!stCo || !s.company || norm(canonCompany(s.company)) === stCo));
+          if (smHit) targetStaffId = smHit.id;
+        }
+        openStaffIdSmartScanModal({
+          staffId: targetStaffId,
+          company: row.company || '',
+          onSaved: () => {
+            if ($('recordInspector') && !$('recordInspector').hidden) {
+              showRecordInspector(key, row.id || idOrName, { preserveScroll: true });
+            }
+          }
+        });
+      });
+    }
+    const inspBodyEl = $('inspectorBody');
+    if (inspBodyEl) {
+      inspBodyEl.querySelectorAll('[data-open-staff-id-scan]').forEach(btn => {
+        btn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          const targetId = btn.getAttribute('data-open-staff-id-scan') || '';
+          openStaffIdSmartScanModal({
+            staffId: targetId,
+            company: row.company || '',
+            onSaved: () => {
+              if ($('recordInspector') && !$('recordInspector').hidden) {
+                showRecordInspector(key, row.id || idOrName, { preserveScroll: true });
+              }
+            }
+          });
+        });
+      });
+    }
     const inspHrPrintPackBtn = $('inspHrPrintPackBtn');
     if (inspHrPrintPackBtn) {
       inspHrPrintPackBtn.addEventListener('click', () => {
@@ -161143,6 +165081,9 @@
         closeRecordInspector({ restoreFocus: false });
         openHrPrintPack({ staff: stName, staffId, empId, company: staffCo });
       });
+    }
+    if (!tc && activeTab === 'general') {
+      wireStaffCareerSection(bodyEl, key, row, { activeTab });
     }
     const inspMarkRenewalBtn = $('inspMarkRenewalBtn');
     const inspClearRenewalBtn = $('inspClearRenewalBtn');
@@ -161481,7 +165422,10 @@
         if (tucLbl) tucLbl.textContent = rc.transIsFlat ? 'Transport Cost ($ / Load)' : 'Transport Unit Cost ($)';
         html = isModSuppDeliv
           ? `<span>Delivered${rc.matIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.cost, 2)}</b></span><span>Transport Leg: <b>Included ($0.00 separate)</b></span><span>Total Payable: <b>${fmtUSD(rc.total, 2)}</b></span>`
-          : `<span>Material Leg${rc.matIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.cost, 2)}</b></span><span>Transport Leg${rc.transIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.transCost, 2)}</b></span><span>Total Payable: <b>${fmtUSD(rc.total, 2)}</b></span>`;
+          : (isSitePaysAmount(rc.cost)
+              // Site Pays Us: the material leg is money the site pays us; the total is the net cost of the load.
+              ? `<span><span>Received from Site</span>${rc.matIsFlat ? ' <span>(Flat / Load)</span>' : ''}: <b>${fmtUSD(-rc.cost, 2)}</b></span><span>Transport Leg${rc.transIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.transCost, 2)}</b></span><span><span>${rc.total < -0.005 ? 'Net Received' : 'Total Payable'}</span>: <b>${fmtUSD(Math.abs(rc.total), 2)}</b></span>`
+              : `<span>Material Leg${rc.matIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.cost, 2)}</b></span><span>Transport Leg${rc.transIsFlat ? ' (Flat / Load)' : ''}: <b>${fmtUSD(rc.transCost, 2)}</b></span><span>Total Payable: <b>${fmtUSD(rc.total, 2)}</b></span>`);
       } else if (key === 'vat_invoices') {
         const net = getModNum('net_amount');
         const effViDate = getModVal('date') || row.date || todayISO();
@@ -161678,6 +165622,20 @@
             html = `<span>Monthly Package: <b>${fmtUSD(effPkgMo, 2)}</b>${mReimb > 0 ? ` <small>(${fmtUSD(effBaseMo, 2)} Base + ${fmtUSD(mReimb, 2)} Reimb.${mDed > 0 ? ` · -${fmtUSD(mDed, 2)}/d abs` : ''})</small>` : ''}</span>${isPendingSalaryEmployment(row) && effPkgMo > 0 ? `<span>Status: <b style="color:var(--ok)">✓ Clears Pending Salary · Retroactive from ${esc(row.start_date || 'Start')}</b></span>` : ''}`;
           }
         }
+      } else if (key === 'staff_members') {
+        const nextRole = getModVal('role');
+        const nextEq = getModVal('default_equipment');
+        const roleCtx = getStaffRoleModifyContext(row);
+        const effDt = getModVal('effective_from') || roleCtx.defaultEffFrom || todayISO();
+        const roleCat = resolveRoleCategory(nextRole, row.role_category || row.worker_category || 'Site & Operations') || 'Site & Operations';
+        const openStart = roleCtx.openCustomAssign ? String(roleCtx.openCustomAssign.start_date || roleCtx.openCustomAssign.date || '').slice(0, 10) : '';
+        const isSplitMod = Boolean(roleCtx.openCustomAssign && openStart && effDt > openStart && (norm(nextRole) !== norm(roleCtx.openCustomAssign.role || '') || norm(nextEq) !== norm(roleCtx.openCustomAssign.equipment || '')));
+        if (isSplitMod) {
+          const prevEndDmy = fmtDateDMY(prevDayISO(effDt) || openStart);
+          html = `<span>Role Transition: <b>${esc(roleCtx.openCustomAssign.role || 'Prior')}</b> (ends ${esc(prevEndDmy)}) to <b>${esc(nextRole || 'Unset')}</b> (from ${esc(fmtDateDMY(effDt))})</span><span>Tip: <b>Set Role Effective From to ${esc(fmtDateDMY(openStart))} to correct in place</b></span>`;
+        } else {
+          html = `<span>Role Assignment: <b>${esc(nextRole || 'Unset')}</b> (${esc(roleCat)})</span><span>Effective From: <b>${esc(fmtDateDMY(effDt))}</b></span>${nextEq ? `<span>Unit: <b>${esc(nextEq)}</b></span>` : ''}`;
+        }
       } else if (key === 'fuel_malfunctions') {
         const mItem = getModVal('item') || row.item || 'Diesel';
         const mCls = classifyMalfunctionItem(mItem, row.category || '');
@@ -161783,6 +165741,8 @@
       else if (/^(work_permit_no|work_permit_expiry|residency_no|residency_expiry)$/.test(focusKey || '')) inspStaffFocusExpanded.add('permits');
       else if (/^(nssf_no|full_name_ar|father_name_ar|mother_name|mother_name_ar)$/.test(focusKey || '')) inspStaffFocusExpanded.add('nssf');
       else if (/^(renewal_status|renewal_receipt_no|renewal_submitted_date)$/.test(focusKey || '')) inspStaffFocusExpanded.add('renewal');
+      else if (/^driving_licence_(category|no|expiry)$/.test(focusKey || '')) inspStaffFocusExpanded.add('licence');
+      else if (/^health_card_(no|expiry)$/.test(focusKey || '')) inspStaffFocusExpanded.add('health_card');
 
       const inspCoNm = String(row.company || COMPANY_BU_MATCH[STATE.company] || defaultEntryCompany() || '').trim();
       const inspCoKey = (typeof COMPANY_KEY_BY_NAME !== 'undefined' && COMPANY_KEY_BY_NAME[inspCoNm]) || STATE.company;
@@ -161819,8 +165779,13 @@
       if (nssfChk && !nssfChk.dataset.userToggled) nssfChk.checked = hasNssfData || inspStaffFocusExpanded.has('nssf');
       if (renChk && !renChk.dataset.userToggled) renChk.checked = hasRenData || inspStaffFocusExpanded.has('renewal');
 
+      const showEquipGroup = roleUsesEquip || Boolean(equipVal) || Boolean(eqChk && eqChk.checked) || inspStaffFocusExpanded.has('equip');
+      const hasDlData = Boolean(valOf('insp_edit_driving_licence_category') || valOf('insp_edit_driving_licence_no') || valOf('insp_edit_driving_licence_expiry'));
+      const hasHcData = Boolean(valOf('insp_edit_health_card_no') || valOf('insp_edit_health_card_expiry'));
       const groups = {
-        equip: roleUsesEquip || Boolean(equipVal) || Boolean(eqChk && eqChk.checked) || inspStaffFocusExpanded.has('equip'),
+        equip: showEquipGroup,
+        licence: doesStaffRoleNeedDrivingLicence(roleVal) || showEquipGroup || hasDlData || inspStaffFocusExpanded.has('licence'),
+        health_card: doesStaffRoleNeedHealthCard(roleVal) || hasHcData || inspStaffFocusExpanded.has('health_card'),
         id_expiry: doesStaffIdDocExpire(docKindVal, natVal) || Boolean(idExpVal) || inspStaffFocusExpanded.has('id_expiry'),
         permits: isNonLebaneseNationality(natVal) || Boolean(wpNoVal || wpExpVal || resNoVal || resExpVal) || inspStaffFocusExpanded.has('permits'),
         nssf: Boolean(nssfChk && nssfChk.checked) || hasNssfData || inspStaffFocusExpanded.has('nssf'),
@@ -162107,6 +166072,8 @@
             (isInspPinOnlySeat && !isPinOnlyAllowedSave)
           );
           if ((isSaveWordOnly && !isInitPinAllowedSave && isNumericInspectorField(fk, fDef, row)) || isGeoFieldLockedSave) return;
+          // Ticket rates and unit follow the price agreement (inspAgreementLock): never taken from the drawer
+          if (fDef.agreementLocked) return;
           if (fk === 'effective_from') {
             effFromDate = inp.value || todayISO();
             return;
@@ -162178,7 +166145,7 @@
             return;
           }
           if (isUserEdited && (key === 'staff_members' || key === 'employments' || key === 'freelance_entries')
-            && (fk === 'id_expiry_date' || fk === 'work_permit_expiry' || fk === 'residency_expiry' || fk === 'dob' || fk === 'renewal_submitted_date')) {
+            && (fk === 'id_expiry_date' || fk === 'work_permit_expiry' || fk === 'residency_expiry' || fk === 'driving_licence_expiry' || fk === 'health_card_expiry' || fk === 'dob' || fk === 'renewal_submitted_date')) {
             const dtStr = String(nextVal ?? '').trim();
             if (dtStr && !isValidStrictIsoCalendarDate(dtStr)) {
               validationError = `${String(fDef.label || fk).replace(/\s*\*\s*$/, '')} must be a valid calendar YYYY-MM-DD date.`;
@@ -162207,6 +166174,17 @@
         if (validationError) {
           toast(validationError, 'err');
           return;
+        }
+        // Ticket rates come only from the price agreement (2026-11-29) and are locked here: a change that puts the
+        // ticket under another agreement (or list price) is made from the ticket form, where the price follows it
+        if ((key === 'sales_tickets' || key === 'raw_purchases') && Object.keys(pendingUpdates).length) {
+          const agrCalc = key === 'sales_tickets' ? resolveInspectorSalesTicketCalc : resolveInspectorRawTicketCalc;
+          const agrWas = agrCalc(row, {}).agreementKey;
+          const agrNow = agrCalc(row, Object.assign({}, row, pendingUpdates)).agreementKey;
+          if (agrWas !== agrNow) {
+            toast('This change puts the ticket under another price agreement. Make it from the ticket form (Edit), where the price follows the agreement.', 'err');
+            return;
+          }
         }
         if (key === 'suppliers' && 'standing_discount_pct' in pendingUpdates) {
           const sdPctMod = pendingUpdates.standing_discount_pct == null ? 0 : Number(pendingUpdates.standing_discount_pct);
@@ -162307,6 +166285,10 @@
         }
         if (effToDate && effToDate < effFromDate) {
           toast('Effective To Date cannot be before Effective From Date.', 'err');
+          return;
+        }
+        if (key === 'staff_members' && effFromDate && !isValidStrictIsoCalendarDate(effFromDate)) {
+          toast('Role Effective From must be a valid calendar YYYY-MM-DD date.', 'err');
           return;
         }
         const candStartDt = String((pendingUpdates.start_date !== undefined ? pendingUpdates.start_date : row.start_date) || '').slice(0, 10);
@@ -162604,8 +166586,9 @@
         const origRowSnap = Object.assign({}, row);
         const inspGeoTouched = key === 'sites' || key === 'regions' || key === 'customers' || key === 'suppliers';
         const inspRollbackSnap = (hasServerApi() && !isDemoScopeActive() && !window.__fastInspectorModifyTest)
-          ? _captureLedgerAndGeoRollbackSnap(['sites', 'regions', 'jv_partnerships', 'price_rules', 'customers', 'suppliers'], inspGeoTouched)
+          ? _captureLedgerAndGeoRollbackSnap(['sites', 'regions', 'jv_partnerships', 'price_rules', 'customers', 'suppliers', 'staff_members', 'staff_assignments', 'employments', 'staff_roles'], inspGeoTouched)
           : null;
+        const inspNewRolePosts = [];
         if (inspRollbackSnap) {
           inspRollbackSnap.snapSeedRow(key, row.id);
           if (targetEqRow && targetEqRow.id) inspRollbackSnap.snapSeedRow('equipment', targetEqRow.id);
@@ -162765,7 +166748,8 @@
           }
           if (editedKeySet.has('unit_price') || editedKeySet.has('discount') || editedKeySet.has('trans_unit_price') || editedKeySet.has('qty')) {
             const ovSet = new Set(Array.isArray(row.admin_overrides) ? row.admin_overrides : []);
-            if (editedKeySet.has('unit_price') || editedKeySet.has('discount')) ovSet.add('f_unitprice');
+            // A discount is its own figure: it never marks the agreement rate as overridden (2026-11-29)
+            if (editedKeySet.has('unit_price')) ovSet.add('f_unitprice');
             if (editedKeySet.has('trans_unit_price')) ovSet.add('f_transunitprice');
             if (editedKeySet.has('qty')) ovSet.add('f_qty');
             row.admin_overrides = Array.from(ovSet);
@@ -162800,8 +166784,10 @@
           }
           if (editedKeySet.has('unit_cost') || editedKeySet.has('discount') || editedKeySet.has('trans_unit_cost') || editedKeySet.has('qty')) {
             const ovSet = new Set(Array.isArray(row.admin_overrides) ? row.admin_overrides : []);
-            if (editedKeySet.has('unit_cost') || editedKeySet.has('discount')) {
-              ovSet.add('f_unitprice');
+            if (editedKeySet.has('unit_cost')) {
+              // Only a Price Pending ticket takes a typed cost here (its final supplier invoice price), as in the form:
+              // price_entered_manually keeps it, never a rate override
+              if (!origRowSnap.price_pending) ovSet.add('f_unitprice');
               row.price_entered_manually = true;
             }
             if (editedKeySet.has('trans_unit_cost')) ovSet.add('f_transunitprice');
@@ -163352,7 +167338,12 @@
             }
           }
           if (row.role) {
-            ensureRoleInRegistry(row.role, row.role_category || '', '');
+            const preRoleE = ((STATE.customRecords && STATE.customRecords.staff_roles) || []).concat((SEED.records && SEED.records.staff_roles) || []).find(sr => sr && !sr.voided && norm(sr.name || sr.role) === norm(row.role));
+            const ensuredE = ensureRoleInRegistry(row.role, row.role_category || '', '');
+            if (!preRoleE && ensuredE && ensuredE.id) {
+              inspNewRolePosts.push(['staff_roles', Object.assign({}, ensuredE)]);
+              if (inspRollbackSnap && typeof inspRollbackSnap.dropOnRestore === 'function') inspRollbackSnap.dropOnRestore('staff_roles', ensuredE.id);
+            }
             row.role_category = resolveRoleCategory(row.role, row.role_category || '');
           }
         } else if (key === 'staff_members') {
@@ -163369,7 +167360,14 @@
               pendingUpdates.nationality_ar = derivedNat;
             }
           }
-          if (row.role) ensureRoleInRegistry(row.role, row.role_category || '', row.default_equipment || '');
+          if (row.role) {
+            const preRoleM = ((STATE.customRecords && STATE.customRecords.staff_roles) || []).concat((SEED.records && SEED.records.staff_roles) || []).find(sr => sr && !sr.voided && norm(sr.name || sr.role) === norm(row.role));
+            const ensuredM = ensureRoleInRegistry(row.role, row.role_category || '', row.default_equipment || '');
+            if (!preRoleM && ensuredM && ensuredM.id) {
+              inspNewRolePosts.push(['staff_roles', Object.assign({}, ensuredM)]);
+              if (inspRollbackSnap && typeof inspRollbackSnap.dropOnRestore === 'function') inspRollbackSnap.dropOnRestore('staff_roles', ensuredM.id);
+            }
+          }
           const rCat = resolveRoleCategory(row.role || '', row.role_category || row.worker_category || 'Site & Operations') || 'Site & Operations';
           row.role_category = rCat;
           row.worker_category = rCat;
@@ -163410,7 +167408,14 @@
             });
           });
         } else if (key === 'staff_assignments') {
-          if (row.role) ensureRoleInRegistry(row.role, row.role_category || '', row.equipment || '');
+          if (row.role) {
+            const preRoleA = ((STATE.customRecords && STATE.customRecords.staff_roles) || []).concat((SEED.records && SEED.records.staff_roles) || []).find(sr => sr && !sr.voided && norm(sr.name || sr.role) === norm(row.role));
+            const ensuredA = ensureRoleInRegistry(row.role, row.role_category || '', row.equipment || '');
+            if (!preRoleA && ensuredA && ensuredA.id) {
+              inspNewRolePosts.push(['staff_roles', Object.assign({}, ensuredA)]);
+              if (inspRollbackSnap && typeof inspRollbackSnap.dropOnRestore === 'function') inspRollbackSnap.dropOnRestore('staff_roles', ensuredA.id);
+            }
+          }
           row.role_category = resolveRoleCategory(row.role || '', row.role_category || '');
           if (row.end_date && String(row.end_date).slice(0, 10) < todayISO()) row.status = 'Ended';
           if (row.staff) syncStaffCurrentFromLogs(row.staff);
@@ -163713,11 +167718,32 @@
             extraApiPosts: hrInspExtraPosts
           });
         }
+        if (key === 'staff_members' && ('role' in pendingUpdates || 'default_equipment' in pendingUpdates || 'name' in pendingUpdates || 'staff' in pendingUpdates)) {
+          syncStaffRoleAndEquipmentOnSave({
+            crKey: 'staff_members',
+            record: row,
+            origRow: origRowSnap,
+            isNew: false,
+            effectiveFrom: effFromDate,
+            extraApiPosts: hrInspExtraPosts,
+            rollbackSnap: inspRollbackSnap
+          });
+        }
         if (window.__fastInspectorModifyTest && (inspSiteCascadePosts.length || hrInspExtraPosts.length)) {
+          if (key === 'employments' && 'role' in pendingUpdates) {
+            syncStaffRoleAndEquipmentOnSave({
+              crKey: 'employments',
+              record: row,
+              origRow: origRowSnap,
+              isNew: false,
+              extraApiPosts: hrInspExtraPosts,
+              rollbackSnap: inspRollbackSnap
+            });
+          }
           applyCustomRecordsToSeed();
         }
         if (!window.__fastInspectorModifyTest) {
-          const inspExtraPosts = inspSiteCascadePosts.concat(hrInspExtraPosts);
+          const inspExtraPosts = inspSiteCascadePosts.concat(hrInspExtraPosts, inspNewRolePosts);
           // Back pay: the row was edited in place, so the contracts before the change are the seed's others plus the
           // row as it was (origRowSnap), when it belonged to the same staff and company.
           let inspBackpayCtx = null;
@@ -163738,6 +167764,16 @@
             if (keptPeriodInsp && inspRollbackSnap && typeof inspRollbackSnap.dropOnRestore === 'function') {
               inspRollbackSnap.dropOnRestore(key, keptPeriodInsp.newId);
             }
+          }
+          if (key === 'employments' && ('role' in pendingUpdates || keptPeriodInsp)) {
+            syncStaffRoleAndEquipmentOnSave({
+              crKey: 'employments',
+              record: row,
+              origRow: origRowSnap,
+              isNew: Boolean(keptPeriodInsp),
+              extraApiPosts: inspExtraPosts,
+              rollbackSnap: inspRollbackSnap
+            });
           }
           applyCustomRecordsToSeed();
           // What a price agreement save re-priced and which typed prices it left (shown once the save is through)
@@ -164320,6 +168356,15 @@
           const bNow = $('inspectorBody');
           if (bNow) restoreScrollSnapshot(bNow, targetInspSnap);
         });
+      }
+    } else if (opts.scrollToId) {
+      const targetScrollEl = bodyEl.querySelector(`#${CSS && CSS.escape ? CSS.escape(String(opts.scrollToId)) : String(opts.scrollToId)}`) || $(opts.scrollToId);
+      if (targetScrollEl) {
+        const bodyRect = bodyEl.getBoundingClientRect();
+        const tgtRect = targetScrollEl.getBoundingClientRect();
+        bodyEl.scrollTop = Math.max(0, bodyEl.scrollTop + (tgtRect.top - bodyRect.top) - 10);
+      } else {
+        bodyEl.scrollTop = 0;
       }
     } else if (!opts.focusModifyField) {
       bodyEl.scrollTop = 0;
@@ -166016,6 +170061,7 @@
     });
 
     enrichGlobalRateTables({ quiet: true });
+    ensureStaffAssignmentsSeeded();
     syncAllStaffCurrentFromLogs();
     applyUserEquipmentWindowsToTickets();
     applySiteCustomerSplits();
@@ -166404,7 +170450,7 @@
     return null;
   }
 
-  function mergeWorkSchedules(remoteSched) {
+  function mergeWorkSchedules(remoteSched, opts = {}) {
     if (!remoteSched || typeof remoteSched !== 'object') return false;
     const ws = ensureWorkSchedulesState();
     let changed = false;
@@ -166474,8 +170520,15 @@
         const incTl = Array.isArray(incObj.policy_timeline) ? incObj.policy_timeline : null;
         const curTlTs = String((curObj && curObj.policy_timeline_updated_at) || '');
         const incTlTs = String(incObj.policy_timeline_updated_at || '');
+        // Posted perk months merge month by month on their own rule (higher rev, then the earlier posting).
+        const perkPm = opts.skipPerkPostings
+          ? { map: (curObj && curObj.perk_postings) || {}, changed: false }
+          : mergePerkPostingsMaps(curObj && curObj.perk_postings, incObj.perk_postings);
         if (!curObj || String(incObj.updated_at || '') > String(curObj.updated_at || '')) {
           const merged = Object.assign({}, curObj || {}, incObj);
+          if (Object.keys(perkPm.map).length) merged.perk_postings = perkPm.map;
+          else if (perkPm.changed || opts.skipPerkPostings) delete merged.perk_postings;
+          if (perkPm.changed) _TIME24_WS_REV++;
           let bumpedMs = 0;
           // The holiday selection and policy_timeline each carry independent clocks so older clients or
           // separate updates cannot accidentally wipe them when touching another field on the company entry.
@@ -166508,8 +170561,16 @@
             patch.policy_timeline = incTl.map(w => _stripLegacyCoTimelineWinFields(Object.assign({}, w)));
             patch.policy_timeline_updated_at = incTlTs;
           }
+          if (perkPm.changed) patch.perk_postings = perkPm.map;
+          if (perkPm.changed && !Object.keys(perkPm.map).length) patch.perk_postings = undefined;
           ws.companyPolicyDefaults[normKey] = Object.assign({}, curObj, patch);
           _holidayCfgRev = (_holidayCfgRev || 0) + 1;
+          changed = true;
+        } else if (curObj && perkPm.changed) {
+          const nextEntry = Object.assign({}, curObj, { perk_postings: perkPm.map });
+          if (!Object.keys(perkPm.map).length) delete nextEntry.perk_postings;
+          ws.companyPolicyDefaults[normKey] = nextEntry;
+          _TIME24_WS_REV++;
           changed = true;
         }
       });
@@ -166535,6 +170596,30 @@
   }
 
   const _CLOUD_TOMB_TWIN_KEYS = ['source', 'company', 'date', 'rep_date', 'set_date', 'start_date', 'ticket_no', 'invoice', 'reference', 'customer', 'supplier', 'staff', 'site', 'equipment', 'counterparty', 'borrower', 'party', 'product', 'fuel_type', 'rule_type', 'type', 'method', 'status', 'name', 'driver', 'amount', 'total', 'total_ttc', 'qty', 'litres', 'unit_price', 'expense_id', 'payroll_month', 'usd_amount', 'lbp_amount', 'backpay_stamp', 'backpay_contract_id', 'backpay_voucher', 'kept_for', 'voided_with_parent', 'restored_at', '_reopenedExplicitly'];
+
+  function _slimAttachmentsForWire(r) {
+    if (!r || typeof r !== 'object' || !Array.isArray(r.attachments) || !r.attachments.length) return r;
+    let changed = false;
+    const slimAtts = r.attachments.map(a => {
+      if (!a || typeof a !== 'object') return a;
+      const blobRef = String(a._blob_id || a.id || '').trim();
+      const rawData = String(a.data_url || a.data || '');
+      const isSvg = /^data:image\/svg\+xml/i.test(rawData);
+      if (blobRef && !isSvg && rawData.length > 2048) {
+        changed = true;
+        const cloned = Object.assign({}, a);
+        delete cloned.data_url;
+        delete cloned.data;
+        if (!cloned._blob_id) cloned._blob_id = blobRef;
+        return cloned;
+      }
+      return a;
+    });
+    if (!changed) return r;
+    const copy = Object.assign({}, r);
+    copy.attachments = slimAtts;
+    return copy;
+  }
 
   function _slimRecordForCloud(r) {
     if (!r || typeof r !== 'object') return r;
@@ -166566,7 +170651,7 @@
       }
       return r;
     }
-    let copy = r;
+    let copy = _slimAttachmentsForWire(r);
     const ensureCopy = () => { if (copy === r) copy = Object.assign({}, r); return copy; };
     if (r._seed_orig && typeof r._seed_orig === 'object') {
       ensureCopy()._seed_orig = buildSeedOrigMeta(r._seed_orig);
@@ -168135,6 +172220,215 @@
     const sortView = thSort ? String(thSort.getAttribute('data-sort-view') || '') : '';
     return regRowFingerprintOk(table, view, domRows[0], rows[0], sortView) && (n === 1 || regRowFingerprintOk(table, view, domRows[n - 1], rows[n - 1], sortView));
   }
+
+  // ---- Empty columns on every table (owner 2026-11-29: "autohide shouldn't just be limited to payroll, it
+  // should be for all current and future tables") ------------------------------------------------------------
+  // A column that is blank or zero on every row the filters show is marked th.is-all-zero (with
+  // data-auto-empty) so js/table_columns.js hides it beside the "Empty Columns" chip, as on the payroll
+  // registers. table_columns.js calls this for every table it manages, so a future table needs no code.
+  // Judged on the whole filtered set: every painted cell must read blank or zero, and when the table paints
+  // only a page of its rows, every row of the register's own row list (`_tableShownRows` / `_regPanelRows`,
+  // checked against the painted rows first) must be blank or zero through the column's sort key. A table
+  // whose rows cannot be proven complete (no row list, and a pager, a "Show More" button or a page-sized row
+  // count) is left alone. Never marked: the first column, the sorted, filtered or drilled column, a column
+  // with a non-zero TOTAL, a cell holding a control, icon or link, a table whose renderer judges its own
+  // columns (`zeroColCls`, AUTO_EMPTY_OWNED_VIEWS), entry grids, statements, kiosk stations, and exception or
+  // audit lists (AUTO_EMPTY_EVIDENCE_VIEWS, `data-keep-cols` on the table or its panel). A figure where zero
+  // is a result (variance, balance, remaining, on hand, net, settled...) or any figure under a status chip
+  // is hidden only when blank, never for showing zeros.
+  const _autoEmptyRowsMemo = new WeakMap();
+  // Pages where every list is evidence (a zero or a blank there is the finding).
+  const AUTO_EMPTY_EVIDENCE_VIEWS = new Set(['sentinels', 'approvals', 'alert_rules', 'void_log', 'rate_changes']);
+  // Registers whose renderer judges its own columns with zeroColCls (core columns never hidden), on every seat.
+  const AUTO_EMPTY_OWNED_VIEWS = new Set(['pay_staff', 'pay_att_sum', 'pay_emp']);
+  // A figure that reads zero as a result, not as "never used": a variance of 0 proves parity, a balance of 0
+  // says settled. Such a column is hidden only when it is blank, never when it shows zeros.
+  const AUTO_EMPTY_ZERO_FINDING_LBL_RX = /(^|[^a-z])(variance|var|diff|difference|balance|bal|rem|remaining|outstanding|closing|opening|on[- ]?hand|net|due|owed|owes|gap|short|shortfall|unpaid|unsettled|open|settled|recorded)(?![a-z])/i;
+  const AUTO_EMPTY_ZERO_FINDING_KEY_RX = /(variance|diff|balance|(^|_)bal($|_)|(^|_)rem($|_)|remaining|outstanding|closing|on_?hand|(^|_)net($|_)|(^|_)due($|_)|owed|owes|(^|_)gap($|_)|short|unpaid|unsettled|(^|_)open($|_)|settled)/i;
+  // Any pager or "show more" control: the table paints a page, so without a row list it cannot be judged.
+  const AUTO_EMPTY_PAGER_SEL = '[data-fpnl-more], .fpnl-pagination, .pa-sg-pager:not([hidden]), [data-sg-page-next], [data-sg-page-prev], .show-more-btn, [data-show-more], [data-more], [data-page-next], [data-page], [class*="pager"], [class*="pagination"]';
+  const AUTO_EMPTY_PAGER_TXT_RX = /\b(show\s+(\d+\s+)?more|load\s+more|next\s+page|see\s+all|view\s+all)\b/i;
+  // At most this many row reads past the painted page per table (about 30 ms on the 27,000-row registers).
+  const AUTO_EMPTY_MAX_READS = 120000;
+  const AUTO_EMPTY_CELL_CTRL_SEL = 'svg, img, canvas, button, input, select, textarea, a[href], [role="button"], .rel-link, .badge, .pill, .att-inline-badge';
+  const _autoEmptyStats = { lastMs: 0, maxMs: 0, overCap: 0 };
+  // 'blank', 'zero', or '' when the cell carries something.
+  function autoEmptyCellKind(td) {
+    if (!td) return 'blank';
+    if (td.querySelector(AUTO_EMPTY_CELL_CTRL_SEL)) return '';
+    const txt = englishTextOf(td);
+    if (!txt) return 'blank';
+    const p = parseDisplayedNumber(txt);
+    if (p.empty) return 'blank';
+    return (!p.bad && Math.abs(p.n) < 0.005) ? 'zero' : '';
+  }
+  function autoEmptyValKind(v) {
+    if (v == null || v === false) return 'blank';
+    if (typeof v === 'number') return (Number.isFinite(v) && Math.abs(v) < 0.005) ? 'zero' : '';
+    if (typeof v === 'string') {
+      const s = v.replace(/ /g, ' ').trim();
+      if (!s || /^[-–—]$/.test(s)) return 'blank';
+      return /^[-+]?\$?0+(?:\.0+)?%?$/.test(s) ? 'zero' : '';
+    }
+    if (Array.isArray(v)) return v.length === 0 ? 'blank' : '';
+    return '';
+  }
+  // A table with no register row list: complete only when nothing around it pages and its row count is
+  // not a page size (25 a page, 10 on connection tables, 150 on staff registers).
+  function autoEmptyRowsAreComplete(table, n) {
+    if (n % 25 === 0 || n === 10) return false;
+    const scopes = [table.closest('.table-wrap, .table-scroll'), table.closest('.pa-subgrid-box'), table.closest('.panel-card, .panel')].filter(Boolean);
+    for (let i = 0; i < scopes.length; i++) {
+      const sc = scopes[i];
+      if (sc.querySelector(AUTO_EMPTY_PAGER_SEL)) return false;
+      const sib = sc.nextElementSibling;
+      if (sib && (sib.matches(AUTO_EMPTY_PAGER_SEL) || sib.querySelector(AUTO_EMPTY_PAGER_SEL))) return false;
+      const btns = sc.querySelectorAll('button, [role="button"]');
+      for (let b = 0; b < btns.length; b++) {
+        if (AUTO_EMPTY_PAGER_TXT_RX.test(englishTextOf(btns[b]))) return false;
+      }
+    }
+    const metas = Object.values(_shownSliceMeta);
+    for (let i = 0; i < metas.length; i++) {
+      const m = metas[i];
+      if (m && m.lim === n && m.len > m.lim) return false;
+    }
+    return true;
+  }
+  function markAutoEmptyColumns(table) {
+    if (!table || !table.querySelector) return 0;
+    const headRows = table.querySelectorAll(':scope > thead > tr');
+    if (headRows.length !== 1) return 0;
+    const allThs = Array.from(headRows[0].children).filter(el => el.tagName === 'TH' || el.tagName === 'TD');
+    // Clear this pass's earlier marks: the table may be judged again after a filter or a new page.
+    allThs.forEach(th => {
+      if (th.getAttribute('data-auto-empty') === '1') {
+        th.classList.remove('is-all-zero');
+        th.removeAttribute('data-auto-empty');
+      }
+    });
+    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const done = count => {
+      const t1 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      _autoEmptyStats.lastMs = t1 - t0;
+      if (_autoEmptyStats.lastMs > _autoEmptyStats.maxMs) _autoEmptyStats.maxMs = _autoEmptyStats.lastMs;
+      return count;
+    };
+    if (document.body && document.body.classList.contains('kiosk-locked')) return 0;
+    // Exception and audit lists: a zero there is the finding (a VAT header at $0, a salary with no bank
+    // payment, a parity variance of 0), so those pages and any table or panel marked data-keep-cols keep
+    // every column.
+    if (AUTO_EMPTY_EVIDENCE_VIEWS.has(String(STATE.view || ''))) return 0;
+    if (table.classList.contains('rdl-table') || table.closest('[data-keep-cols]')) return 0;
+    if (table.closest('#entryModal, #indDomainEntryModal, #inspModifyDrawer, form, .a4-sheet, .thermal-paper-roll, .rdl-viewer-shell')) return 0;
+    if (allThs.some(th => th.classList.contains('zc-keep') || th.classList.contains('is-all-zero') || Number(th.getAttribute('colspan') || 1) > 1)) return 0;
+    const thSort = table.querySelector('thead th[data-sort-view]');
+    const sortView = thSort ? String(thSort.getAttribute('data-sort-view') || '') : '';
+    if (AUTO_EMPTY_OWNED_VIEWS.has(sortView)) return 0;
+    const ths = tableTemplateThs(table);
+    if (ths.length < 3) return 0;
+    const domRows = tableDataTrs(table);
+    const n = domRows.length;
+    if (!n) return 0;
+
+    const panel = table.closest('.panel-card, .panel');
+    const regView = sortView || (panel && panel.id) || '';
+    const meta = regView ? getRegisterRowsMeta(sortView, panel) : null;
+    let fullRows = null;
+    if (meta && Array.isArray(meta.rows)) {
+      // A row list that does not match the painted rows is stale or belongs to another table: judge nothing.
+      if (!registerRowsMatchTable(table, regView, meta.rows, meta.limit)) return 0;
+      if (meta.rows.length > n) fullRows = meta.rows;
+    } else if (!autoEmptyRowsAreComplete(table, n)) {
+      return 0;
+    }
+
+    // With a status chip on (Balanced, Healthy, Pending...) the chip may be what makes a figure zero, so
+    // only blank columns go.
+    const chipOn = Boolean(STATE.chipFilter && STATE.chipFilter !== 'all');
+    const cf = (sortView && STATE.colFilters && STATE.colFilters[sortView]) || {};
+    const drill = regView ? getRegDrill(regView) : null;
+    const drillKeys = new Set(drill && Array.isArray(drill.conds) ? drill.conds.map(c => c && c.key).filter(Boolean) : []);
+    const cand = [];
+    ths.forEach((th, idx) => {
+      if (idx === 0) return;
+      if (th.hasAttribute('data-keep-col') || th.hasAttribute('data-row-sel-hdr') || th.querySelector('input, select')) return;
+      if (th.classList.contains('on') || th.classList.contains('col-filtered') || th.classList.contains('th-filtered')) return;
+      const lblEl = th.querySelector('.th-lbl') || th;
+      const lbl = (englishTextOf(lblEl) || th.dataset.colCleanLabel || '').trim();
+      if (!lbl) return;
+      const key = String(th.getAttribute('data-sort-key') || '');
+      if (key && (drillKeys.has(key) || (cf[key] && String(cf[key]).trim()))) return;
+      const foot = registerFootCell(table, idx, ths.length);
+      if (foot) {
+        const ft = parseDisplayedNumber(englishTextOf(foot));
+        if (!ft.empty && !ft.bad && Math.abs(ft.n) >= 0.005) return;
+      }
+      const zeroOk = !chipOn && !AUTO_EMPTY_ZERO_FINDING_LBL_RX.test(lbl) && !(key && AUTO_EMPTY_ZERO_FINDING_KEY_RX.test(key));
+      cand.push({ th, idx, key, keyView: th.getAttribute('data-sort-view') || '', zeroOk });
+    });
+    if (!cand.length) return done(0);
+
+    // 1. Every painted row.
+    let live = cand;
+    let checkedRows = 0;
+    for (let r = 0; r < n && live.length; r++) {
+      const tds = rowTemplateTds(domRows[r]);
+      if (tds.length !== ths.length) continue;
+      checkedRows += 1;
+      live = live.filter(c => {
+        const k = autoEmptyCellKind(tds[c.idx]);
+        return k === 'blank' || (k === 'zero' && c.zeroOk);
+      });
+    }
+    if (!checkedRows) return done(0);
+    // 2. The rows past the painted page, through the column's own value (the one sorting and filters use).
+    // Runs inside one lookup pass under a fixed work cap counted in rows, never in time, so the same data
+    // always gives the same screen (fast or slow PC, shortcuts on or off): each column is charged the whole
+    // row count whether it is read or remembered, and a column past the cap stays shown.
+    if (fullRows && live.length) {
+      const cachesOff = Boolean(window.__MFG_SPEED_CACHES_OFF);
+      let memo = cachesOff ? null : _autoEmptyRowsMemo.get(fullRows);
+      const u = typeof activeUser === 'function' ? activeUser() : null;
+      const memoSig = [
+        SEED._customRev || 0, SEED._industryRev || 0, STATE._indCustomRev || 0, STATE.basis || '', STATE.company || '',
+        regView, sortView, (u && u.id) || '', (typeof salesShowTaxCols === 'function' && salesShowTaxCols()) ? 1 : 0
+      ].join('|');
+      if (!memo || memo.sig !== memoSig) {
+        memo = { sig: memoSig, byKey: new Map() };
+        if (!cachesOff) _autoEmptyRowsMemo.set(fullRows, memo);
+      }
+      let readsLeft = AUTO_EMPTY_MAX_READS;
+      live = withRelPass(() => live.filter(c => {
+        if (!c.key) return false;
+        if (fullRows.length > readsLeft) { _autoEmptyStats.overCap += 1; return false; }
+        readsLeft -= fullRows.length;
+        const sv = c.keyView === sortView ? sortView : '';
+        const mk = sv + '|' + c.key;
+        let kind = memo.byKey.get(mk);
+        if (kind === undefined) {
+          kind = 'blank';
+          if (!sv && !fullRows.some(row => row && Object.prototype.hasOwnProperty.call(row, c.key))) kind = '';
+          for (let i = 0; kind && i < fullRows.length; i++) {
+            const k = autoEmptyValKind(regColVal(fullRows[i], c.key, regView, sv));
+            if (!k) kind = '';
+            else if (k === 'zero') kind = 'zero';
+          }
+          memo.byKey.set(mk, kind);
+        }
+        return kind === 'blank' || (kind === 'zero' && c.zeroOk);
+      }));
+    }
+    // Keep at least two columns on screen.
+    if (ths.length - live.length < 2) return done(0);
+    live.forEach(c => {
+      c.th.classList.add('is-all-zero');
+      c.th.setAttribute('data-auto-empty', '1');
+    });
+    return done(live.length);
+  }
+  window.MFG_EMPTY_COLS = { mark: markAutoEmptyColumns, stats: _autoEmptyStats };
+
   function mountRegisterChartSwitches(container) {
     if (!container) return;
     const prefs = readChartPrefs();
@@ -171950,7 +176244,9 @@
         if (dSr && dSr.reviews && mergeSentinelReviews(dSr.reviews)) auxLocalChanged = true;
         if (dAr && mergeAlertRules(dAr)) auxLocalChanged = true;
         if (dSb && dSb.staff_biometrics && mergeStaffBiometrics(dSb.staff_biometrics)) auxLocalChanged = true;
-        if (dWs && dWs.work_schedules && mergeWorkSchedules(dWs.work_schedules)) auxLocalChanged = true;
+        // On the Edge, posted perk months come only from the /api/sync view (the document merged with this row); the
+        // raw row can lag it after overlapping saves, and reading both would flip a device between them.
+        if (dWs && dWs.work_schedules && mergeWorkSchedules(dWs.work_schedules, { skipPerkPostings: Boolean(isEdgeActive && (window.__ISABI_TEST_EDGE || !IS_HEADLESS_HARNESS) && PARAMS.get('nosse') !== '1' && !navigator.webdriver) })) auxLocalChanged = true;
         if (!geoHoldStillPending && dGeo && dGeo.config && window.MFG_GEO && typeof window.MFG_GEO.importGeoConfig === 'function') {
           if (window.MFG_GEO.importGeoConfig(dGeo.config)) {
             if (typeof window.MFG_GEO.hydrateSeedGeo === 'function') window.MFG_GEO.hydrateSeedGeo(SEED, true);
@@ -172056,6 +176352,7 @@
           STATE.cloudStatus = '● Cloud Live';
           if (store.updatedAt) STATE.cloudUpdatedAt = store.updatedAt;
           noteCloudInSync();
+          _perkPullOkAt = Date.now();
           updateCloudBadges();
           return;
         }
@@ -172288,6 +176585,7 @@
       }
       STATE.cloudStatus = '● Cloud Live';
       STATE.cloudUpdatedAt = remote.updatedAt || '';
+      _perkPullOkAt = Date.now();
       // An unreported positional-id upgrade is itself a reason to push: otherwise a device whose upgrade left its
       // records equal to the cloud would hold the count back and the Edge sunset window could open too early.
       if (!pushChanges && (Number(STATE._legacyPosUpgrades) || 0) > 0) pushChanges = true;
@@ -176392,6 +180690,7 @@
     reg_equipment: 'Equipment & Trucks',
     reg_drivers: 'Drivers & Operators',
     reg_staff: 'Staff Members',
+    reg_staff_ids: 'Staff IDs & Permits',
     reg_roles: 'Staff Roles',
     reg_sites: 'Sites & Regions',
     reg_regions: 'Sites & Regions',
@@ -176519,6 +180818,7 @@
     reg_equipment: 'Equipment & Trucks',
     reg_drivers: 'Drivers & Operators',
     reg_staff: 'Staff Members',
+    reg_staff_ids: 'Staff IDs & Permits',
     reg_roles: 'Staff Roles',
     reg_sites: 'Sites & Regions',
     reg_regions: 'Sites & Regions',
@@ -180591,7 +184891,7 @@
       ins_claims: 'defect', ins_catalogue: 'product', ins_agreements: 'pricerule',
       ledger: 'treasury', gl: 'treasury', ledger_treasury: 'treasury',
       tables: 'pricerule',
-      reg_equipment: 'equipment', reg_drivers: 'driver', reg_staff: 'staff', reg_roles: 'staffrole', reg_sites: 'site', reg_regions: 'region',
+      reg_equipment: 'equipment', reg_drivers: 'driver', reg_staff: 'staff', reg_staff_ids: 'staff', reg_roles: 'staffrole', reg_sites: 'site', reg_regions: 'region',
       reg_products: 'product', reg_items: 'item', reg_customers: 'customer', reg_suppliers: 'supplier', reg_categories: 'expensecategory',
       reg_fx_rates: 'fxrate', reg_currencies: 'currency', reg_vat_rates: 'vatrate'
     };
@@ -185356,6 +189656,139 @@
     }
     return best;
   }
+  function normalizeShiftTimelineWindow(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const s = String(raw.start_date || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+    const eRaw = String(raw.end_date || '').slice(0, 10);
+    const e = /^\d{4}-\d{2}-\d{2}$/.test(eRaw) ? eRaw : '';
+    if (e && e < s) return null;
+    const rawSid = String(raw.shift_id || raw.shift_code || '').trim();
+    if (!rawSid) return null;
+    const sid = rawSid === 'custom' ? 'custom' : (normalizeShiftCodeAlias(rawSid) || rawSid);
+    const out = {
+      id: String(raw.id || uid('stl')),
+      start_date: s,
+      end_date: e,
+      shift_id: sid,
+      updated_at: String(raw.updated_at || '')
+    };
+    if (raw.custom_name) out.custom_name = String(raw.custom_name);
+    if (raw.custom_start) out.custom_start = fmtAttClockTime(raw.custom_start) || '08:00';
+    if (raw.custom_end) out.custom_end = fmtAttClockTime(raw.custom_end) || '16:00';
+    if (Array.isArray(raw.custom_days) && raw.custom_days.length) {
+      out.custom_days = Array.from(new Set(raw.custom_days.map(Number).filter(n => Number.isInteger(n) && n >= 0 && n <= 6))).sort((a, b) => a - b);
+    }
+    if (raw.day_timings && typeof raw.day_timings === 'object') out.day_timings = Object.assign({}, raw.day_timings);
+    if (Array.isArray(raw.date_timings)) out.date_timings = normalizeDateTimingsList(raw.date_timings);
+    if (raw.grace_min != null && Number.isFinite(Number(raw.grace_min))) out.grace_min = Number(raw.grace_min);
+    if (raw.early_leave_grace_min != null && Number.isFinite(Number(raw.early_leave_grace_min))) out.early_leave_grace_min = Number(raw.early_leave_grace_min);
+    return out;
+  }
+  function normalizeShiftTimelineList(list) {
+    if (!Array.isArray(list)) return [];
+    const seenIds = new Set();
+    const out = [];
+    list.forEach(item => {
+      const n = normalizeShiftTimelineWindow(item);
+      if (!n) return;
+      if (seenIds.has(n.id)) n.id = uid('stl');
+      seenIds.add(n.id);
+      out.push(n);
+    });
+    out.sort((a, b) => a.start_date.localeCompare(b.start_date) || String(a.end_date || '9999').localeCompare(String(b.end_date || '9999')));
+    return out;
+  }
+  function matchShiftTimelineAtDate(list, isoDate) {
+    const dStr = String(isoDate || todayISO()).slice(0, 10);
+    const normList = normalizeShiftTimelineList(list);
+    let best = null;
+    for (let i = 0; i < normList.length; i++) {
+      const w = normList[i];
+      if (w.start_date <= dStr && (!w.end_date || dStr <= w.end_date)) {
+        best = w;
+      }
+    }
+    return best;
+  }
+  function recordPreDeleteShiftInTimeline(existingList, deletedCode, today, yesterday, nowIso, fallbackId = '', ruleMeta = null) {
+    const normList = normalizeShiftTimelineList(existingList);
+    const kept = [];
+    let maxEndBeforeToday = '';
+    const customGracePatch = (deletedCode === 'custom' && ruleMeta && typeof ruleMeta === 'object')
+      ? Object.assign(
+          {},
+          ruleMeta.grace_min != null && Number.isFinite(Number(ruleMeta.grace_min)) ? { grace_min: Number(ruleMeta.grace_min) } : {},
+          ruleMeta.early_leave_grace_min != null && Number.isFinite(Number(ruleMeta.early_leave_grace_min)) ? { early_leave_grace_min: Number(ruleMeta.early_leave_grace_min) } : {}
+        )
+      : {};
+    normList.forEach(w => {
+      if (w.end_date && w.end_date < today) {
+        kept.push(w);
+        if (!maxEndBeforeToday || w.end_date > maxEndBeforeToday) maxEndBeforeToday = w.end_date;
+        return;
+      }
+      if (w.start_date <= yesterday) {
+        kept.push(Object.assign({}, w, { end_date: yesterday, updated_at: nowIso || w.updated_at }));
+        maxEndBeforeToday = yesterday;
+        return;
+      }
+      if (normalizeShiftCodeAlias(w.shift_id) !== deletedCode) {
+        kept.push(w);
+      } else if (fallbackId) {
+        kept.push(Object.assign({}, w, { shift_id: fallbackId, updated_at: nowIso || w.updated_at }));
+      }
+    });
+    if (!kept.length || !maxEndBeforeToday) {
+      kept.push(Object.assign({ id: 'stl_base', start_date: '2000-01-01', end_date: yesterday, shift_id: deletedCode, updated_at: nowIso || '' }, customGracePatch));
+    } else if (maxEndBeforeToday < yesterday) {
+      const gapStart = shiftIsoDateByDays(maxEndBeforeToday, 1);
+      if (gapStart && gapStart <= yesterday) {
+        kept.push(Object.assign({ id: uid('stl'), start_date: gapStart, end_date: yesterday, shift_id: deletedCode, updated_at: nowIso || '' }, customGracePatch));
+      }
+    }
+    return normalizeShiftTimelineList(kept);
+  }
+  function splitShiftOverridesOnDelete(overrides, rawId, normCode, fbId, fbStart, fbEnd, today, yesterday, existedBeforeToday) {
+    if (!Array.isArray(overrides) || !overrides.length) return { list: Array.isArray(overrides) ? overrides : [], changed: false };
+    let changed = false;
+    const next = [];
+    overrides.forEach(o => {
+      if (!o || !o.start_date) return;
+      const oRaw = String(o.shift_id || '');
+      const oNorm = normalizeShiftCodeAlias(oRaw);
+      const matches = (oRaw === rawId || (normCode && oNorm === normCode));
+      if (!matches) {
+        next.push(o);
+        return;
+      }
+      const oStart = String(o.start_date).slice(0, 10);
+      const oEnd = String(o.end_date || o.start_date).slice(0, 10);
+      if (existedBeforeToday && oEnd < today) {
+        next.push(o);
+        return;
+      }
+      changed = true;
+      if (existedBeforeToday && oStart < today && oEnd >= today) {
+        next.push(Object.assign({}, o, { end_date: yesterday }));
+        next.push(Object.assign({}, o, {
+          id: `${String(o.id || uid('sov'))}_post`,
+          shift_id: fbId,
+          custom_start: fbStart || o.custom_start || '08:00',
+          custom_end: fbEnd || o.custom_end || '16:00',
+          start_date: today,
+          end_date: oEnd
+        }));
+        return;
+      }
+      next.push(Object.assign({}, o, {
+        shift_id: fbId,
+        custom_start: fbStart || o.custom_start || '08:00',
+        custom_end: fbEnd || o.custom_end || '16:00'
+      }));
+    });
+    return { list: next.slice(0, 40), changed };
+  }
 
   const DEFAULT_POLICY_GROUPS = [
     {
@@ -186497,10 +190930,12 @@
           const wSnapLbl = w.ot_snap_mode && w.ot_snap_mode !== 'exact'
             ? ` · ${formatOtSnapShort(w.ot_snap_mode, w.ot_block_min, w.ot_snap_at_min, true)}`
             : '';
-          const wEnd = w.end_date ? fmtDateDMY(w.end_date) : 'Present';
+          const wEndHtml = w.end_date
+            ? `<span data-no-i18n="1">${esc(fmtDateDMY(w.end_date))}</span>`
+            : `<span>Present</span>`;
           const wThresh = w.ot_threshold_min != null ? `OT ≥${w.ot_threshold_min}m` : '';
           return `<span class="att-co-win-chip">
-            <span>${esc(fmtDateDMY(w.start_date))}-${esc(wEnd)}: <b>${esc(wGrpLbl)}</b> · $/min${wThresh ? ` · ${wThresh}` : ''}${wSnapLbl ? esc(wSnapLbl) : ''}</span>
+            <span><span data-no-i18n="1">${esc(fmtDateDMY(w.start_date))}-</span>${wEndHtml}<span data-no-i18n="1">: </span><b>${esc(wGrpLbl)}</b><span data-no-i18n="1"> · $/min${wThresh ? ` · ${wThresh}` : ''}${wSnapLbl ? esc(wSnapLbl) : ''}</span></span>
             <button type="button" class="stm-exc-chip-rm" data-co-policy-rm-win="${esc(w.id)}" data-co-policy-co="${esc(bu)}" data-ui-tip="Remove window" aria-label="Remove window"${canWriteCo ? '' : ' disabled'}>${ic('trash')}</button>
           </span>`;
         }).join('')}
@@ -186694,6 +191129,7 @@
       early_leave_grace_min: earlyGraceM,
       no_clock_out_rule: noOutRule,
       perks: perksArr,
+      perk_rates: normalizePerkRateList(base.perk_rates),
       versions: versionsArr,
       summaryText,
       tone: ['emerald', 'amber', 'sapphire', 'indigo', 'rose'].includes(base.tone) ? base.tone : 'emerald',
@@ -186702,9 +191138,246 @@
       sort_order: (base.sort_order != null && base.sort_order !== '' && Number.isFinite(Number(base.sort_order))) ? Number(base.sort_order) : null,
       sort_order_updated_at: String(base.sort_order_updated_at || ''),
       content_updated_at: String(base.content_updated_at || ''),
+      start_date: base.start_date && /^\d{4}-\d{2}-\d{2}$/.test(String(base.start_date).slice(0, 10)) ? String(base.start_date).slice(0, 10) : '',
       voided: Boolean(base.voided),
+      voided_effective_date: base.voided ? String(base.voided_effective_date || '').slice(0, 10) : '',
       updated_at: String(base.updated_at || '')
     };
+  }
+
+  // Perk amounts (owner 2026-11-29): a Policy & Perks Group can put a money amount on a perk, paid per day
+  // worked or per month. The amounts are their own dated list on the group (`perk_rates`), never part of the
+  // policy versions: a new amount starts on a date and closes the one before it the day before (hard rule 12),
+  // so a change never re-prices a month already paid. Eligibility perks (Paid Leave, commission, service charge,
+  // driver trip OT) are worked out elsewhere and never carry an amount here.
+  const PERK_ELIGIBILITY_ONLY = new Set(['paid leave', 'driver trip ot', 'sales commission eligible', 'service charge share']);
+  function isCashPerk(perkId) {
+    const k = norm(perkId);
+    return Boolean(k) && !PERK_ELIGIBILITY_ONLY.has(k);
+  }
+  function normalizePerkRateList(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    list.forEach(r => {
+      if (!r || typeof r !== 'object') return;
+      const perk = String(r.perk || '').trim();
+      const start = String(r.start_date || '').slice(0, 10);
+      if (!perk || !/^\d{4}-\d{2}-\d{2}$/.test(start)) return;
+      const endRaw = String(r.end_date || '').slice(0, 10);
+      const end = /^\d{4}-\d{2}-\d{2}$/.test(endRaw) && endRaw >= start ? endRaw : '';
+      const usd = Math.max(0, Math.min(100000, round2(Number(r.usd) || 0)));
+      const lbp = Math.max(0, Math.min(1e10, Math.round(Number(r.lbp) || 0)));
+      out.push({
+        id: String(r.id || `pkr_${norm(perk).replace(/[^a-z0-9]+/g, '_')}_${start.replace(/-/g, '')}`),
+        perk,
+        basis: r.basis === 'month' ? 'month' : 'day',
+        usd,
+        lbp,
+        start_date: start,
+        end_date: end,
+        set_at: String(r.set_at || ''),
+        set_by: String(r.set_by || '')
+      });
+    });
+    out.sort((a, b) => norm(a.perk).localeCompare(norm(b.perk)) || a.start_date.localeCompare(b.start_date));
+    return out;
+  }
+  function perkRateAt(rates, perkId, isoDate) {
+    const k = norm(perkId);
+    const d = String(isoDate || '').slice(0, 10);
+    const list = Array.isArray(rates) ? rates : [];
+    let hit = null;
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      if (!r || norm(r.perk) !== k) continue;
+      if (r.start_date <= d && (!r.end_date || r.end_date >= d)) hit = r;
+    }
+    return hit;
+  }
+  function perkRateSig(r) {
+    return r ? `${r.basis}|${round2(Number(r.usd) || 0)}|${Math.round(Number(r.lbp) || 0)}` : 'none';
+  }
+  // One amount change for one perk from `fromIso`. `want.basis` 'none' stops the amount (the open one is closed
+  // the day before). A date before the latest start of that perk is refused (forward chronology); a change on
+  // the same start date replaces that entry. Returns { ok, rates, changed, error }.
+  function planPerkRateChange(rates, perkId, want, fromIso, meta = {}) {
+    const list = normalizePerkRateList(rates);
+    const perk = String(perkId || '').trim();
+    const from = String(fromIso || '').slice(0, 10);
+    if (!perk) return { ok: false, rates: list, changed: false, error: 'Perk is required' };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) return { ok: false, rates: list, changed: false, error: 'Enter the date the perk amounts start' };
+    const basis = want && (want.basis === 'month' || want.basis === 'day') ? want.basis : 'none';
+    const usd = Math.max(0, round2(Number(want && want.usd) || 0));
+    const lbp = Math.max(0, Math.round(Number(want && want.lbp) || 0));
+    const isNone = basis === 'none' || (usd <= 0 && lbp <= 0);
+    const k = norm(perk);
+    const mine = list.filter(r => norm(r.perk) === k);
+    const later = mine.filter(r => r.start_date > from).sort((a, b) => a.start_date.localeCompare(b.start_date))[0];
+    if (later) {
+      return { ok: false, rates: list, changed: false, error: 'An amount for this perk already starts on a later date; choose that date or later', laterStart: later.start_date };
+    }
+    const cur = perkRateAt(list, perk, from);
+    const nextSig = isNone ? 'none' : perkRateSig({ basis, usd, lbp });
+    if (perkRateSig(cur) === nextSig) return { ok: true, rates: list, changed: false };
+    const dayBefore = shiftIsoDateByDays(from, -1);
+    let next = list.slice();
+    if (cur) {
+      next = next.filter(r => r !== cur);
+      if (cur.start_date < from) next.push(Object.assign({}, cur, { end_date: dayBefore }));
+    }
+    if (!isNone) {
+      next.push({ perk, basis, usd, lbp, start_date: from, end_date: '', set_at: String(meta.set_at || new Date().toISOString()), set_by: String(meta.set_by || '') });
+    }
+    return { ok: true, rates: normalizePerkRateList(next), changed: true };
+  }
+  // Every save of a group's perk amounts (dialog, scripts, forks) goes through this: what changes must start in
+  // the month in progress or later, one perk's amounts never overlap, and no company the group pays may be
+  // closed on the first day that changes. Returns '' or the refusal.
+  function validatePerkRatesChange(prevList, nextList, groupCompany) {
+    const prevR = normalizePerkRateList(prevList);
+    const nextR = normalizePerkRateList(nextList);
+    const sig = r => `${norm(r.perk)}|${r.basis}|${r.usd}|${r.lbp}|${r.start_date}|${r.end_date || ''}`;
+    const prevSigs = new Set(prevR.map(sig));
+    const nextSigs = new Set(nextR.map(sig));
+    if (prevSigs.size === nextSigs.size && Array.from(prevSigs).every(s => nextSigs.has(s))) return '';
+    const monthStart = `${todayISO().slice(0, 7)}-01`;
+    const tooEarly = 'Perk amounts can start in the month in progress or later; earlier months are already worked out';
+    let firstChanged = '';
+    const touch = d => { if (d && (!firstChanged || d < firstChanged)) firstChanged = d; };
+    const sameBody = (a, b) => norm(a.perk) === norm(b.perk) && a.start_date === b.start_date && a.basis === b.basis && a.usd === b.usd && a.lbp === b.lbp;
+    for (let i = 0; i < prevR.length; i++) {
+      const p = prevR[i];
+      if (nextSigs.has(sig(p))) continue;
+      const kept = nextR.find(n => sameBody(n, p));
+      if (kept) {
+        const oldEnd = p.end_date || '9999-12-31';
+        const newEnd = kept.end_date || '9999-12-31';
+        const from = shiftIsoDateByDays(newEnd < oldEnd ? newEnd : oldEnd, 1);
+        if (from < monthStart) return tooEarly;
+        touch(from);
+        continue;
+      }
+      if (p.start_date < monthStart) return tooEarly;
+      touch(p.start_date);
+    }
+    for (let i = 0; i < nextR.length; i++) {
+      const n = nextR[i];
+      if (prevSigs.has(sig(n)) || prevR.some(p => sameBody(p, n))) continue;
+      if (n.start_date < monthStart) return tooEarly;
+      touch(n.start_date);
+    }
+    for (let i = 1; i < nextR.length; i++) {
+      const a = nextR[i - 1];
+      const b = nextR[i];
+      if (norm(a.perk) === norm(b.perk) && (!a.end_date || a.end_date >= b.start_date)) {
+        return 'Two amounts of the same perk cannot cover the same days';
+      }
+    }
+    const closeFn = window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function'
+      ? window.MFG_AI_EDGE.checkPeriodCloseGuard
+      : null;
+    if (closeFn && firstChanged) {
+      const gco = String(groupCompany || '').trim();
+      const cos = (gco && !/^all(\s+(bus|companies))?$/i.test(gco)) ? [gco] : allowedCompanyNames();
+      for (let i = 0; i < cos.length; i++) {
+        const g = closeFn(cos[i], firstChanged, firstChanged);
+        if (g && g.blocked) return 'A company this group pays is closed through that date; start the perk amounts after the closed period';
+      }
+    }
+    return '';
+  }
+
+  // Posted perk months (owner 2026-11-29, "post monthly"): once a month is over, each company's perk pay for it
+  // is posted and frozen, so a later change to groups, ticks, shifts, defaults or amounts never re-prices it.
+  // Stored on the company's policy-defaults entry as `perk_postings` ({ 'YYYY-MM': { posted_at, posted_by, rev,
+  // people: { <staff key>: { staff, total, usd, lbp, days, lines } } } }), synced with its own rule on the
+  // device, server.py and the Edge: per month the higher rev wins, then the earlier posting, so two devices
+  // posting the same month keep one answer. An Owner re-post raises rev.
+  const PERK_POST_GRACE_DAYS = 3;
+  function normalizePerkPostingsMap(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    Object.keys(raw).forEach(ym => {
+      const m = raw[ym];
+      if (!/^\d{4}-\d{2}$/.test(ym) || !m || typeof m !== 'object') return;
+      out[ym] = {
+        posted_at: String(m.posted_at || ''),
+        posted_by: String(m.posted_by || ''),
+        rev: Math.max(1, Math.round(Number(m.rev) || 1)),
+        people: (m.people && typeof m.people === 'object') ? m.people : {}
+      };
+    });
+    return out;
+  }
+
+  // This device's postings (a) against the server's (b): the server's month is taken, unless this device holds a
+  // higher rev of it (an Owner Post Again not sent yet); months only here are kept until they are sent. The
+  // server decides which posting stands (first received; only an Owner raises rev), so every device ends with
+  // its copy. `changed` says whether the result differs from `a`.
+  function mergePerkPostingsMaps(a, b) {
+    const ma = (a && typeof a === 'object') ? a : {};
+    const mb = (b && typeof b === 'object') ? b : {};
+    const revOf = m => { const v = Number(m && m.rev != null ? m.rev : 1); return Number.isFinite(v) ? Math.max(1, Math.round(v)) : 1; };
+    const out = {};
+    let changed = false;
+    Array.from(new Set(Object.keys(ma).concat(Object.keys(mb)))).forEach(ym => {
+      const loc = ma[ym] || null;
+      const srv = mb[ym] || null;
+      // A higher rev held here stands only while the Owner is signed in (an Owner Post Again on its way); any
+      // other seat takes the server's, so a refused re-post never stays on one device.
+      // A month only here that was posted before this device's last accepted schedule save was refused by the
+      // server (malformed, or not over in UTC): it is dropped so it never stays on one device.
+      const refusedHere = Boolean(loc && !srv && _perkPushOkAt && (Date.parse(String(loc.posted_at || '')) || Infinity) < _perkPushOkAt - 5000);
+      const pick = refusedHere ? null : (!srv ? loc : (!loc ? srv : ((revOf(loc) > revOf(srv) && isOwner()) ? loc : srv)));
+      if (refusedHere) changed = true;
+      if (!pick) return;
+      out[ym] = pick;
+      if (pick !== loc && JSON.stringify(pick) !== JSON.stringify(loc)) changed = true;
+    });
+    return { map: out, changed };
+  }
+  // A month is over once the UTC month has moved past it (the servers judge by UTC too).
+  function perkUtcMonthOver(ym) {
+    return new Date().toISOString().slice(0, 7) > String(ym || '').slice(0, 7);
+  }
+  function getCompanyPerkPostings(company) {
+    const ws = ensureWorkSchedulesState();
+    const e = ws.companyPolicyDefaults && ws.companyPolicyDefaults[norm(company || '')];
+    return normalizePerkPostingsMap(e && typeof e === 'object' ? e.perk_postings : null);
+  }
+  function getPostedPerkMonth(company, ym) {
+    const m = getCompanyPerkPostings(company)[String(ym || '').slice(0, 7)];
+    return m || null;
+  }
+  // Last day a month can still change before it is posted on its own: three days after it ends, or the day the
+  // company's period close reaches its last day.
+  function perkMonthAutoPostDue(company, ym, todayIso = todayISO()) {
+    const { mEnd } = getPayrollMonthBounds(ym);
+    if (todayIso <= mEnd || !perkUtcMonthOver(ym)) return false;
+    if (todayIso > shiftIsoDateByDays(mEnd, PERK_POST_GRACE_DAYS)) return true;
+    const closeFn = window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function'
+      ? window.MFG_AI_EDGE.checkPeriodCloseGuard
+      : null;
+    const g = closeFn ? closeFn(company, mEnd, mEnd) : null;
+    return Boolean(g && g.blocked);
+  }
+
+  // Screen form of an amount: the figures stay untranslated, the basis is a dictionary phrase.
+  function perkRateHtml(r) {
+    if (!r) return '<span>Not Paid</span>';
+    const parts = [];
+    if (Number(r.usd) > 0) parts.push(fmtUSD(r.usd, 2));
+    if (Number(r.lbp) > 0) parts.push(`${fmtNum(r.lbp, 0)} LL`);
+    return `<span class="mono" data-no-i18n>${esc(parts.join(' + ') || '$0.00')}</span> <span>${r.basis === 'month' ? 'Per Month' : 'Per Day Worked'}</span>`;
+  }
+  function describePerkPayLines(lines) {
+    return (Array.isArray(lines) ? lines : []).filter(l => l && l.amount).map(l => {
+      const qty = l.basis === 'month' ? `${fmtNum(l.units, 2)} mo` : `${fmtNum(l.units, 1)}d`;
+      const amts = [];
+      if (Number(l.usd_rate) > 0) amts.push(fmtUSD(l.usd_rate, 2));
+      if (Number(l.lbp_rate) > 0) amts.push(`${fmtNum(l.lbp_rate, 0)} LL`);
+      return `${l.perk}: ${qty} x ${amts.join(' + ') || '$0.00'} ${l.basis === 'month' ? 'Per Month' : 'Per Day Worked'} = ${fmtUSD(l.amount, 2)}`;
+    }).join(' · ');
   }
 
   function _resolveLatestPolicyGroupEntries() {
@@ -186727,12 +191400,105 @@
     return bestById;
   }
 
-  function _getVoidedPolicyGroupIds() {
+  function _getVoidedPolicyGroupIds(refDate = '') {
     const out = new Set();
+    const dKey = refDate ? String(refDate).slice(0, 10) : '';
     _resolveLatestPolicyGroupEntries().forEach((g, gid) => {
-      if (g && g.voided) out.add(gid);
+      if (!g || !g.voided) return;
+      const effD = g.voided_effective_date ? String(g.voided_effective_date).slice(0, 10) : '';
+      if (dKey && effD && dKey < effD) return;
+      out.add(gid);
     });
     return out;
+  }
+
+  function _policyGroupExistedBeforeDate(ws, grpId, refToday = todayISO()) {
+    const id = normalizePolicyGroupIdAlias(grpId);
+    if (!id) return false;
+    if (DEFAULT_POLICY_GROUPS.some(d => d.id === id)) return true;
+    const today = String(refToday || todayISO()).slice(0, 10);
+    if (!ws || typeof ws !== 'object') return false;
+    const pgMatches = (ws.policyGroups || []).filter(g => g && normalizePolicyGroupIdAlias(g.id) === id);
+    let pgStart = '';
+    const pgHit = pgMatches.some(g => {
+      const sd = g.start_date && /^\d{4}-\d{2}-\d{2}$/.test(String(g.start_date).slice(0, 10))
+        ? String(g.start_date).slice(0, 10)
+        : '';
+      if (sd && (!pgStart || sd < pgStart)) pgStart = sd;
+      if (!sd || sd < today) return true;
+      return Array.isArray(g.versions) && g.versions.some(v => v && v.start_date && String(v.start_date).slice(0, 10) < today);
+    });
+    if (pgHit) return true;
+    const checkTl = tl => Array.isArray(tl) && tl.some(w => w && normalizePolicyGroupIdAlias(w.policy_group_id || '') === id && (!w.start_date || String(w.start_date).slice(0, 10) < today));
+    if (Object.values(ws.companyPolicyDefaults || {}).some(cd => {
+      if (!cd || typeof cd !== 'object') return false;
+      if (cd.group_id && normalizePolicyGroupIdAlias(cd.group_id) === id) {
+        const effCdStart = cd.start_date ? String(cd.start_date).slice(0, 10) : pgStart;
+        if (!effCdStart || effCdStart < today) return true;
+      }
+      return checkTl(cd.policy_timeline);
+    })) {
+      return true;
+    }
+    return Object.values(ws.staffRules || {}).some(sr => {
+      if (!sr || typeof sr !== 'object' || sr.reset_default) return false;
+      if (sr.policy_group_id && normalizePolicyGroupIdAlias(sr.policy_group_id) === id) {
+        const effSrStart = sr.start_date ? String(sr.start_date).slice(0, 10) : pgStart;
+        if (!effSrStart || effSrStart < today) return true;
+      }
+      return checkTl(sr.policy_timeline);
+    });
+  }
+
+  function _fillPreCutoverPolicyGap(tlList, closedGrpId, closedGrpObj, rawObj, today, yesterday, idPrefix, includeFullPolicyFields = false) {
+    let list = normalizePolicyTimelineList(tlList);
+    if (!(today > '2000-01-01') || matchPolicyTimelineAtDate(list, yesterday)) {
+      return { list, changed: false };
+    }
+    let maxClosedEnd = '';
+    for (let i = 0; i < list.length; i++) {
+      const w = list[i];
+      if (!w || !w.end_date) continue;
+      const e = String(w.end_date).slice(0, 10);
+      if (e < today && e > maxClosedEnd) maxClosedEnd = e;
+    }
+    const gapStart = maxClosedEnd ? shiftIsoDateByDays(maxClosedEnd, 1) : '2000-01-01';
+    if (!gapStart || gapStart > yesterday) return { list, changed: false };
+    const src = rawObj || {};
+    const grp = closedGrpObj || {};
+    const blk = normalizeOtBlockMin(src.ot_block_min != null ? src.ot_block_min : grp.ot_block_min);
+    const win = {
+      id: maxClosedEnd ? `${idPrefix}_gap_${gapStart.replace(/-/g, '')}` : idPrefix,
+      start_date: gapStart,
+      end_date: yesterday,
+      policy_group_id: closedGrpId,
+      math_mode: normalizeAttMathMode(src.math_mode || grp.math_mode),
+      ot_threshold_min: clampAttThresholdMin(src.ot_threshold_min != null ? src.ot_threshold_min : grp.ot_threshold_min, 10),
+      ot_early_threshold_min: clampAttThresholdMin(src.ot_early_threshold_min != null ? src.ot_early_threshold_min : grp.ot_early_threshold_min, 15),
+      ot_count_from: normalizeOtCountFrom(src.ot_count_from || grp.ot_count_from),
+      ot_snap_mode: normalizeOtSnapMode(src.ot_snap_mode != null ? src.ot_snap_mode : grp.ot_snap_mode),
+      ot_block_min: blk,
+      ot_snap_at_min: clampOtSnapAtMin(src.ot_snap_at_min != null ? src.ot_snap_at_min : grp.ot_snap_at_min, blk),
+      note: 'Prior Baseline'
+    };
+    if (includeFullPolicyFields) {
+      win.ot_multiplier = src.ot_multiplier != null ? src.ot_multiplier : grp.ot_multiplier;
+      win.ot_mode = src.ot_mode || grp.ot_mode;
+      win.late_penalty_mode = src.late_penalty_mode || grp.late_penalty_mode;
+      win.late_brackets = normalizeLateBrackets(src.late_brackets || grp.late_brackets);
+      win.late_below_bracket_mode = normalizeLateBelowBracketMode(src.late_below_bracket_mode || grp.late_below_bracket_mode);
+      win.late_half_day_after_min = src.late_half_day_after_min != null ? src.late_half_day_after_min : grp.late_half_day_after_min;
+      win.late_multiplier = src.late_multiplier != null ? src.late_multiplier : grp.late_multiplier;
+      win.custom_grace_override = typeof hasRawStaffCustomGrace === 'function'
+        ? hasRawStaffCustomGrace(src)
+        : Boolean(src.custom_grace_override);
+      if (win.custom_grace_override) {
+        if (src.grace_min != null) win.grace_min = src.grace_min;
+        if (src.early_leave_grace_min != null) win.early_leave_grace_min = src.early_leave_grace_min;
+        else if (src.grace_min != null) win.early_leave_grace_min = src.grace_min;
+      }
+    }
+    return { list: upsertPolicyTimelineWindow(list, win), changed: true };
   }
 
   function _pickActiveFallbackPolicyGroupId(excludeId = '', companyRaw = '') {
@@ -186764,6 +191530,7 @@
   }
 
   let _WS_POLICY_MEMO = null;
+  let _WS_POLICY_MEMO_EPOCH = 0;
   function _getWsPolicyMemo() {
     const ws = ensureWorkSchedulesState();
     const pgArr = ws.policyGroups || [];
@@ -186771,12 +191538,12 @@
     let pgStamp = '';
     for (let i = 0; i < pgArr.length; i++) {
       const g = pgArr[i];
-      if (g) pgStamp += `${g.id || ''}:${g.sort_order ?? ''}:${g.updated_at || ''}:${g.voided ? 1 : 0}:${Array.isArray(g.versions) ? g.versions.length : 0}:${g.grace_min ?? ''}:${g.early_leave_grace_min ?? ''}:${g.late_penalty_mode || ''}:${serializeLateBrackets(g.late_brackets)}:${g.late_below_bracket_mode || ''}:${g.late_multiplier ?? ''}:${g.ot_mode || ''}:${g.ot_multiplier ?? ''}:${g.ot_max_hours ?? ''}:${g.ot_snap_mode || ''}:${g.ot_block_min ?? ''}:${g.ot_snap_at_min ?? ''}:${g.company || ''}:${g.name || ''}:${Array.isArray(g.perks) ? g.perks.join(',') : ''};`;
+      if (g) pgStamp += `${g.id || ''}:${g.sort_order ?? ''}:${g.updated_at || ''}:${g.voided ? 1 : 0}:${g.voided_effective_date || ''}:${Array.isArray(g.versions) ? g.versions.length : 0}:${g.grace_min ?? ''}:${g.early_leave_grace_min ?? ''}:${g.late_penalty_mode || ''}:${serializeLateBrackets(g.late_brackets)}:${g.late_below_bracket_mode || ''}:${g.late_multiplier ?? ''}:${g.ot_mode || ''}:${g.ot_multiplier ?? ''}:${g.ot_max_hours ?? ''}:${g.ot_snap_mode || ''}:${g.ot_block_min ?? ''}:${g.ot_snap_at_min ?? ''}:${g.company || ''}:${g.name || ''}:${Array.isArray(g.perks) ? g.perks.join(',') : ''}:${Array.isArray(g.perk_rates) ? g.perk_rates.map(r => r ? `${r.perk}/${r.basis}/${r.usd}/${r.lbp}/${r.start_date}/${r.end_date || ''}` : '').join(',') : ''};`;
     }
     let stStamp = '';
     for (let i = 0; i < stArr.length; i++) {
       const s = stArr[i];
-      if (s) stStamp += `${s.id || ''}:${s.company || ''}:${s.sort_order ?? ''}:${s.voided ? 1 : 0}:${s.updated_at || ''};`;
+      if (s) stStamp += `${s.id || ''}:${s.company || ''}:${s.sort_order ?? ''}:${s.voided ? 1 : 0}:${s.voided_effective_date || ''}:${s.updated_at || ''};`;
     }
     const rev = `${_TIME24_WS_REV}|${(SEED && SEED._customRev) || 0}|${_GLOBAL_RATES_REV}|${STATE.enterpriseScalePreview ? 1 : 0}|${todayISO()}|${stArr.length}|${stStamp}|${pgStamp}`;
     if (
@@ -186788,8 +191555,11 @@
       || _WS_POLICY_MEMO.sr !== ws.staffRules
       || _WS_POLICY_MEMO.st !== ws.shiftTypes
     ) {
+      _WS_POLICY_MEMO_EPOCH += 1;
       _WS_POLICY_MEMO = {
         rev,
+        epoch: _WS_POLICY_MEMO_EPOCH,
+        perkPay: null,
         ws,
         pg: ws.policyGroups,
         co: ws.companyPolicyDefaults,
@@ -186816,9 +191586,20 @@
       if (hit) return Object.assign({}, hit);
     }
     const groups = getPolicyGroups(companyOpt || '');
-    const grp = (typeof groupOrId === 'object' && groupOrId && groupOrId.versions)
-      ? normalizePolicyGroupObj(groupOrId)
-      : (groups.find(g => g.id === gid) || groups[0] || normalizePolicyGroupObj(DEFAULT_POLICY_GROUPS[0]));
+    let grp = null;
+    if (typeof groupOrId === 'object' && groupOrId && groupOrId.versions) {
+      grp = normalizePolicyGroupObj(groupOrId);
+    } else {
+      grp = groups.find(g => g.id === gid) || null;
+      if (!grp && gid) {
+        const tomb = _resolveLatestPolicyGroupEntries().get(gid);
+        const effVoidD = tomb && tomb.voided && tomb.voided_effective_date ? String(tomb.voided_effective_date).slice(0, 10) : '';
+        if (effVoidD && dKey < effVoidD) {
+          grp = normalizePolicyGroupObj(tomb, DEFAULT_POLICY_GROUPS.find(d => d.id === gid) || null);
+        }
+      }
+      if (!grp) grp = groups[0] || normalizePolicyGroupObj(DEFAULT_POLICY_GROUPS[0]);
+    }
     const win = matchPolicyTimelineAtDate(grp.versions, isoDate);
     let res;
     if (!win) {
@@ -187079,9 +191860,9 @@
     }
     const nextId = reqId || _pickActiveFallbackPolicyGroupId('', co);
     const prevDefId = getCompanyDefaultPolicyGroupId(co);
-    const nowIso = new Date().toISOString();
     const prevCoDef = ws.companyPolicyDefaults[coKey];
     const prevObj = (prevCoDef && typeof prevCoDef === 'object') ? Object.assign({}, prevCoDef) : (prevCoDef ? { group_id: String(prevCoDef) } : {});
+    const nowIso = _nextWsUpdatedIso(prevObj && prevObj.updated_at);
     const grpObj = visibleGroups.find(g => g.id === nextId) || visibleGroups[0] || normalizePolicyGroupObj(DEFAULT_POLICY_GROUPS[0]);
     const today = todayISO();
     const effFrom = opts.effective_from && /^\d{4}-\d{2}-\d{2}$/.test(String(opts.effective_from).slice(0, 10))
@@ -187330,14 +192111,15 @@
     return sortedOut.slice();
   }
 
-  function inferDefaultPolicyGroupId(staffName, company, rawRule = null, profOpt = null) {
-    const voidedPgIds = _getVoidedPolicyGroupIds();
+  function inferDefaultPolicyGroupId(staffName, company, rawRule = null, profOpt = null, refDate = '') {
+    const dStr = refDate ? String(refDate).slice(0, 10) : '';
+    const voidedPgIds = _getVoidedPolicyGroupIds(dStr);
     if (rawRule && !rawRule.reset_default && rawRule.policy_group_id) {
       const rPgId = normalizePolicyGroupIdAlias(rawRule.policy_group_id);
       if (rPgId && !voidedPgIds.has(rPgId)) return rPgId;
     }
     const effCo = company || (rawRule && rawRule.company) || defaultEntryCompany() || 'WTC';
-    const coDefPkgId = getCompanyDefaultPolicyGroupId(effCo);
+    const coDefPkgId = dStr ? resolveCompanyDefaultPolicyGroupAtDate(effCo, dStr).id : getCompanyDefaultPolicyGroupId(effCo);
     const pickPg = id => (id && !voidedPgIds.has(id) ? id : coDefPkgId);
     const prof = profOpt || getStaffContractProfile(staffName, effCo);
     const roleStr = String((prof && prof.role) || '').toLowerCase();
@@ -187415,26 +192197,51 @@
     return win;
   }
 
-  function _revertCompanyPolicyDefaultsForGroup(ws, targetGrpId, nowIso, refDate, skipCoKey = '') {
+  function _revertCompanyPolicyDefaultsForGroup(ws, targetGrpId, nowIso, refDate, skipCoKey = '', existedBeforeTodayOpt = null) {
     const revertedCos = new Set();
-    if (!ws || !ws.companyPolicyDefaults || typeof ws.companyPolicyDefaults !== 'object') return revertedCos;
-    Object.keys(ws.companyPolicyDefaults).forEach(coKey => {
-      if (skipCoKey && coKey === skipCoKey) return;
-      const curDef = ws.companyPolicyDefaults[coKey];
-      const curDefId = normalizePolicyGroupIdAlias(typeof curDef === 'object' && curDef ? curDef.group_id : curDef);
-      const curTimeline = (curDef && typeof curDef === 'object' && Array.isArray(curDef.policy_timeline)) ? curDef.policy_timeline : [];
+    if (!ws || typeof ws !== 'object') return revertedCos;
+    if (!ws.companyPolicyDefaults || typeof ws.companyPolicyDefaults !== 'object') ws.companyPolicyDefaults = {};
+    const today = String(refDate || todayISO()).slice(0, 10);
+    const yesterday = shiftIsoDateByDays(today, -1);
+    const existedBeforeToday = existedBeforeTodayOpt != null
+      ? Boolean(existedBeforeTodayOpt)
+      : _policyGroupExistedBeforeDate(ws, targetGrpId, today);
+    const candByKey = new Map();
+    Object.keys(ws.companyPolicyDefaults).forEach(k => {
+      const n = norm(k);
+      if (n && !candByKey.has(n)) candByKey.set(n, k);
+    });
+    if (!skipCoKey) {
+      (getCompanyCatalog() || []).forEach(c => {
+        const cn = norm(c && c.name);
+        if (cn && !candByKey.has(cn)) candByKey.set(cn, cn);
+      });
+      Object.keys(DEFAULT_COMPANY_POLICY_GROUP_MAP).forEach(k => {
+        const cn = norm(k);
+        if (cn && !candByKey.has(cn)) candByKey.set(cn, cn);
+      });
+    }
+    candByKey.forEach((storeKey, coNormKey) => {
+      if (skipCoKey && coNormKey === skipCoKey) return;
+      const curDef = ws.companyPolicyDefaults[storeKey];
+      const curObj = (curDef && typeof curDef === 'object') ? curDef : (curDef ? { group_id: String(curDef), updated_at: '' } : {});
+      const hasExplicitDefId = Boolean(curObj.group_id);
+      const curDefId = normalizePolicyGroupIdAlias(curObj.group_id || DEFAULT_COMPANY_POLICY_GROUP_MAP[coNormKey] || 'pkg_15_open_15d');
+      const curTimeline = normalizePolicyTimelineList(curObj.policy_timeline);
       const hasTimelineHit = curTimeline.some(w => w && normalizePolicyGroupIdAlias(w.policy_group_id) === targetGrpId);
-      if (curDefId !== targetGrpId && !hasTimelineHit) return;
-      revertedCos.add(coKey);
-      const fallbackId = _pickActiveFallbackPolicyGroupId(targetGrpId, curDef && curDef.company ? curDef.company : coKey);
-      const coDisplay = String((curDef && curDef.company) || COMPANY_BU_MATCH[coKey] || coKey).trim();
-      const fbGrp = resolvePolicyGroupAtDate(fallbackId, coDisplay, refDate);
-      const nextEntry = Object.assign(
-        {},
-        (curDef && typeof curDef === 'object') ? curDef : {},
-        { company: coDisplay, updated_at: nowIso }
-      );
-      if (curDefId === targetGrpId) {
+      const matchesDefault = curDefId === targetGrpId;
+      if (!matchesDefault && !hasTimelineHit) return;
+      revertedCos.add(storeKey);
+      const coDisplay = String(curObj.company || COMPANY_BU_MATCH[coNormKey] || (getCompanyCatalog().find(c => norm(c.name) === coNormKey) || {}).name || coNormKey).trim();
+      const prevMaxCoTs = (curObj.policy_timeline_updated_at && curObj.policy_timeline_updated_at > (curObj.updated_at || ''))
+        ? curObj.policy_timeline_updated_at
+        : (curObj.updated_at || '');
+      const coNowIso = _nextWsUpdatedIso(prevMaxCoTs > nowIso ? prevMaxCoTs : nowIso);
+      const fallbackId = _pickActiveFallbackPolicyGroupId(targetGrpId, coDisplay);
+      const fbGrp = resolvePolicyGroupAtDate(fallbackId, coDisplay, today);
+      const oldGrp = resolvePolicyGroupAtDate(targetGrpId, coDisplay, yesterday);
+      const nextEntry = Object.assign({}, curObj, { company: coDisplay, updated_at: coNowIso });
+      if (matchesDefault || (hasExplicitDefId && curDefId === targetGrpId)) {
         nextEntry.group_id = fallbackId;
         delete nextEntry.math_override_at;
         delete nextEntry.math_mode;
@@ -187445,10 +192252,68 @@
         delete nextEntry.ot_block_min;
         delete nextEntry.ot_snap_at_min;
       }
-      if (hasTimelineHit) {
-        nextEntry.policy_timeline = normalizePolicyTimelineList(curTimeline.map(w => {
-          if (!w || normalizePolicyGroupIdAlias(w.policy_group_id) !== targetGrpId) return w;
-          const cleaned = Object.assign({}, w, {
+      let nextTimeline = [];
+      let tlTouched = false;
+      if (curTimeline.length > 0 && (hasTimelineHit || matchesDefault)) {
+        curTimeline.forEach(w => {
+          if (!w) return;
+          const wEnd = w.end_date ? String(w.end_date).slice(0, 10) : '';
+          const wIsTarget = normalizePolicyGroupIdAlias(w.policy_group_id) === targetGrpId;
+          if (wEnd && wEnd < today) {
+            nextTimeline.push(w);
+            return;
+          }
+          if (wIsTarget && w.start_date < today && existedBeforeToday) {
+            nextTimeline.push(Object.assign({}, w, { end_date: yesterday }));
+            nextTimeline.push(_stripLegacyCoTimelineWinFields(Object.assign({}, w, {
+              id: `${String(w.id || uid('ptw'))}_post`,
+              start_date: today,
+              end_date: wEnd,
+              policy_group_id: fallbackId,
+              math_mode: fbGrp.math_mode,
+              ot_threshold_min: fbGrp.ot_threshold_min,
+              ot_early_threshold_min: fbGrp.ot_early_threshold_min,
+              ot_count_from: fbGrp.ot_count_from,
+              ot_snap_mode: normalizeOtSnapMode(fbGrp.ot_snap_mode),
+              ot_block_min: normalizeOtBlockMin(fbGrp.ot_block_min),
+              ot_snap_at_min: clampOtSnapAtMin(fbGrp.ot_snap_at_min, fbGrp.ot_block_min)
+            })));
+            tlTouched = true;
+            return;
+          }
+          if (wIsTarget) {
+            nextTimeline.push(_stripLegacyCoTimelineWinFields(Object.assign({}, w, {
+              policy_group_id: fallbackId,
+              math_mode: fbGrp.math_mode,
+              ot_threshold_min: fbGrp.ot_threshold_min,
+              ot_early_threshold_min: fbGrp.ot_early_threshold_min,
+              ot_count_from: fbGrp.ot_count_from,
+              ot_snap_mode: normalizeOtSnapMode(fbGrp.ot_snap_mode),
+              ot_block_min: normalizeOtBlockMin(fbGrp.ot_block_min),
+              ot_snap_at_min: clampOtSnapAtMin(fbGrp.ot_snap_at_min, fbGrp.ot_block_min)
+            })));
+            tlTouched = true;
+            return;
+          }
+          if (!wEnd && w.start_date < today && matchesDefault && existedBeforeToday) {
+            nextTimeline.push(Object.assign({}, w, { end_date: yesterday }));
+            tlTouched = true;
+            return;
+          }
+          nextTimeline.push(w);
+        });
+        nextTimeline = normalizePolicyTimelineList(nextTimeline);
+      }
+      if (existedBeforeToday && matchesDefault && today > '2000-01-01') {
+        const gapRes = _fillPreCutoverPolicyGap(nextTimeline, targetGrpId, oldGrp, curObj, today, yesterday, 'co_base', false);
+        if (gapRes.changed) {
+          nextTimeline = gapRes.list;
+          tlTouched = true;
+        }
+        if (!matchPolicyTimelineAtDate(nextTimeline, today)) {
+          nextTimeline = upsertPolicyTimelineWindow(nextTimeline, {
+            start_date: today,
+            end_date: '',
             policy_group_id: fallbackId,
             math_mode: fbGrp.math_mode,
             ot_threshold_min: fbGrp.ot_threshold_min,
@@ -187456,13 +192321,17 @@
             ot_count_from: fbGrp.ot_count_from,
             ot_snap_mode: normalizeOtSnapMode(fbGrp.ot_snap_mode),
             ot_block_min: normalizeOtBlockMin(fbGrp.ot_block_min),
-            ot_snap_at_min: clampOtSnapAtMin(fbGrp.ot_snap_at_min, fbGrp.ot_block_min)
+            ot_snap_at_min: clampOtSnapAtMin(fbGrp.ot_snap_at_min, fbGrp.ot_block_min),
+            note: ''
           });
-          return _stripLegacyCoTimelineWinFields(cleaned);
-        }));
-        nextEntry.policy_timeline_updated_at = nowIso;
+          tlTouched = true;
+        }
       }
-      ws.companyPolicyDefaults[coKey] = nextEntry;
+      if (tlTouched) {
+        nextEntry.policy_timeline = nextTimeline.map(w => _stripLegacyCoTimelineWinFields(Object.assign({}, w)));
+        nextEntry.policy_timeline_updated_at = coNowIso;
+      }
+      ws.companyPolicyDefaults[storeKey] = nextEntry;
     });
     return revertedCos;
   }
@@ -187507,6 +192376,12 @@
       : '';
     if (effTo && effFrom && effTo < effFrom) {
       return { ok: false, error: 'Effective End Date must be on or after Start Date' };
+    }
+    // Perk amounts are pay: only a seat that sees payroll dollars may change them.
+    if (Array.isArray(spec.perk_rates) && !canViewPayrollDollarAmounts()) {
+      const prevSig = JSON.stringify(normalizePerkRateList(prev && prev.perk_rates).map(r => [r.perk, r.basis, r.usd, r.lbp, r.start_date, r.end_date]));
+      const nextSig = JSON.stringify(normalizePerkRateList(spec.perk_rates).map(r => [r.perk, r.basis, r.usd, r.lbp, r.start_date, r.end_date]));
+      if (prevSig !== nextSig) return { ok: false, error: 'Payroll amount rights are required to change perk amounts' };
     }
 
     let nextVersions = Array.isArray(spec.versions)
@@ -187641,6 +192516,7 @@
           tone: spec.tone != null ? spec.tone : prev.tone,
           company: spec.company != null ? spec.company : prev.company,
           perks: Array.isArray(spec.perks) ? spec.perks : prev.perks,
+          perk_rates: Array.isArray(spec.perk_rates) ? spec.perk_rates : prev.perk_rates,
           versions: nextVersions
         })
       : Object.assign({}, prev || {}, spec, { versions: nextVersions });
@@ -187665,12 +192541,25 @@
         ? nowIso
         : ((prevRaw && !prevRaw.voided && prevRaw.sort_order_updated_at) || (nextPgSort != null ? nowIso : '')),
       content_updated_at: nowIso,
+      start_date: String(spec.start_date || (prevRaw && prevRaw.start_date) || (existingBuiltin ? '2025-01-01' : today)).slice(0, 10),
       voided: false,
       updated_at: nowIso
     }), existingBuiltin);
     if (!normalized.name) {
       return { ok: false, error: 'Policy & Perks Group name is required' };
     }
+    // Perk amounts follow the same date rules wherever they are saved from (forward only, never before the month
+    // in progress, never inside a closed period of a company the group pays).
+    if (!prevRaw && forkedFromId && !Array.isArray(spec.perk_rates) && normalized.perk_rates.length) {
+      // A company copy saved without amounts of its own takes the source's running amounts from this month on.
+      const copyFrom = `${today.slice(0, 7)}-01`;
+      normalized.perk_rates = normalizePerkRateList(normalized.perk_rates
+        .filter(r => !r.end_date || r.end_date >= copyFrom)
+        .map(r => Object.assign({}, r, { id: undefined, start_date: r.start_date < copyFrom ? copyFrom : r.start_date })));
+    }
+    // (Compared with this group's own stored amounts; a company copy starts from none.)
+    const perkRateErr = validatePerkRatesChange((prevRaw && prev) ? prev.perk_rates : [], normalized.perk_rates, normalized.company);
+    if (perkRateErr) return { ok: false, error: perkRateErr };
     const newCoN = norm(normalized.company || 'All Companies');
     const isSingleScoped = Boolean(newCoN && newCoN !== norm('All Companies') && newCoN !== norm('All BUs'));
     if (isSingleScoped) {
@@ -187998,8 +192887,8 @@
               company: revDef.company || coKey,
               group_id: revDef.group_id,
               policy_timeline: Array.isArray(revDef.policy_timeline) ? revDef.policy_timeline : [],
-              policy_timeline_updated_at: revDef.policy_timeline_updated_at || nowIso,
-              updated_at: nowIso
+              policy_timeline_updated_at: revDef.policy_timeline_updated_at || revDef.updated_at || nowIso,
+              updated_at: revDef.updated_at || nowIso
             });
           }
         });
@@ -188068,9 +192957,12 @@
       return { ok: false, error: 'At least one company-wide Policy & Perks Group must remain' };
     }
     _TIME24_WS_REV++;
+    const today = todayISO();
+    const yesterday = shiftIsoDateByDays(today, -1);
     const snapPg = JSON.parse(JSON.stringify(ws.policyGroups || []));
     const snapCpd = JSON.parse(JSON.stringify(ws.companyPolicyDefaults || {}));
     const snapSr = JSON.parse(JSON.stringify(ws.staffRules || {}));
+    const existedPgBeforeToday = _policyGroupExistedBeforeDate(ws, id, today);
     const nowIso = _nextWsUpdatedIso(prevRec && prevRec.updated_at);
     const tombBase = prevRec || builtinDef || targetEntry;
     const tombEntry = Object.assign({}, tombBase, {
@@ -188078,67 +192970,177 @@
       _sortOnlyReorder: false,
       content_updated_at: nowIso,
       voided: true,
+      voided_effective_date: existedPgBeforeToday ? today : '',
       updated_at: nowIso
     });
     if (idx >= 0) ws.policyGroups[idx] = tombEntry;
     else ws.policyGroups.push(tombEntry);
-    const revertedOnDeleteCos = _revertCompanyPolicyDefaultsForGroup(ws, id, nowIso, todayISO(), '');
+    const revertedOnDeleteCos = _revertCompanyPolicyDefaultsForGroup(ws, id, nowIso, today, '', existedPgBeforeToday);
+    const splitStaffPolicyTimelineOnDelete = (tlList, fallbackGrp, includeOpenGap, parentRule, parentHasCustomGrace) => {
+      const curList = normalizePolicyTimelineList(tlList);
+      if (!curList.length) return { list: curList, changed: false };
+      let changed = false;
+      const out = [];
+      const fbGraceIn = parseRequiredGraceMin(fallbackGrp.grace_min, 10, 180);
+      const fbGraceOut = parseRequiredGraceMin(fallbackGrp.early_leave_grace_min, fbGraceIn, 180);
+      const mkFallbackWinFields = existingWin => {
+        const winHasCustomKey = Boolean(existingWin && ('custom_grace_override' in existingWin));
+        const winCustomGrace = Boolean(
+          existingWin && (
+            winHasCustomKey
+              ? existingWin.custom_grace_override
+              : ((existingWin.grace_min != null || existingWin.early_leave_grace_min != null)
+                 && !(parentRule && parentRule.custom_grace_override === false)
+                 && (Boolean(parentHasCustomGrace) || !parentRule || !('custom_grace_override' in parentRule)))
+          )
+        );
+        const baseFields = {
+          policy_group_id: fallbackGrp.id,
+          late_penalty_mode: fallbackGrp.late_penalty_mode,
+          late_brackets: normalizeLateBrackets(fallbackGrp.late_brackets),
+          late_below_bracket_mode: normalizeLateBelowBracketMode(fallbackGrp.late_below_bracket_mode),
+          late_half_day_after_min: fallbackGrp.late_half_day_after_min,
+          late_multiplier: fallbackGrp.late_multiplier,
+          ot_multiplier: fallbackGrp.ot_multiplier,
+          ot_mode: fallbackGrp.ot_mode,
+          ot_max_hours: fallbackGrp.ot_max_hours,
+          ot_threshold_min: fallbackGrp.ot_threshold_min,
+          ot_early_threshold_min: fallbackGrp.ot_early_threshold_min,
+          ot_count_from: fallbackGrp.ot_count_from,
+          ot_snap_mode: normalizeOtSnapMode(fallbackGrp.ot_snap_mode),
+          ot_block_min: normalizeOtBlockMin(fallbackGrp.ot_block_min),
+          ot_snap_at_min: clampOtSnapAtMin(fallbackGrp.ot_snap_at_min, fallbackGrp.ot_block_min),
+          perks: (fallbackGrp.perks || []).slice(),
+          custom_grace_override: winCustomGrace
+        };
+        if (!winCustomGrace) {
+          baseFields.grace_min = fbGraceIn;
+          baseFields.early_leave_grace_min = fbGraceOut;
+        }
+        return baseFields;
+      };
+      curList.forEach(te => {
+        if (!te) return;
+        const teEnd = te.end_date ? String(te.end_date).slice(0, 10) : '';
+        const teMatches = normalizePolicyGroupIdAlias(te.policy_group_id || '') === id;
+        if (teEnd && teEnd < today) {
+          out.push(te);
+          return;
+        }
+        if (teMatches && te.start_date < today && existedPgBeforeToday) {
+          out.push(Object.assign({}, te, { end_date: yesterday }));
+          out.push(Object.assign({}, te, { id: `${String(te.id || uid('ptw'))}_post`, start_date: today, end_date: teEnd }, mkFallbackWinFields(te)));
+          changed = true;
+          return;
+        }
+        if (teMatches) {
+          out.push(Object.assign({}, te, mkFallbackWinFields(te)));
+          changed = true;
+          return;
+        }
+        if (includeOpenGap && !teEnd && te.start_date < today && existedPgBeforeToday) {
+          out.push(Object.assign({}, te, { end_date: yesterday }));
+          changed = true;
+          return;
+        }
+        out.push(te);
+      });
+      return { list: normalizePolicyTimelineList(out), changed };
+    };
     const touchedKeys = new Set();
     getKioskStaffDirectory({ includeEnded: true, lite: true, allIndustries: true }).forEach(s => {
       const rawEntry = getStaffRuleEntry(s.name, s.company).raw;
       if (!rawEntry || rawEntry.reset_default) return;
-      const curRule = getStaffWorkRule(s.name, s.company);
-      if (curRule.policy_group_id === id) {
+      const isPureFollower = Boolean(
+        rawEntry.follows_company_default === true
+        && !rawEntry.custom_policy_override
+        && !rawEntry.custom_math_override
+        && !hasRawStaffCustomGrace(rawEntry)
+        && !(Array.isArray(rawEntry.policy_timeline) && rawEntry.policy_timeline.length > 0)
+      );
+      if (!isPureFollower) return;
+      if (normalizePolicyGroupIdAlias(rawEntry.policy_group_id) === id) {
         touchedKeys.add(norm(staffRuleKey(s.name, s.company)));
-        const keepCoDef = Boolean(rawEntry.follows_company_default || curRule.follows_company_default);
+        const fallbackId = getCompanyDefaultPolicyGroupId(s.company);
         saveStaffWorkRule(s.name, {
           company: s.company,
-          apply_policy_group_id: getCompanyDefaultPolicyGroupId(s.company),
-          follows_company_default: keepCoDef
-        }, { deferSave: true, fromCompanyDefault: keepCoDef });
+          apply_policy_group_id: fallbackId,
+          follows_company_default: true
+        }, { deferSave: true, fromCompanyDefault: true });
       }
     });
     if (ws.staffRules && typeof ws.staffRules === 'object') {
       Object.keys(ws.staffRules).forEach(rk => {
         const r = ws.staffRules[rk];
-        if (!r || typeof r !== 'object') return;
-        const fallbackId = getCompanyDefaultPolicyGroupId(r.company || '');
-        const coGroups = getPolicyGroups(r.company || '');
+        if (!r || typeof r !== 'object' || r.reset_default) return;
+        const rkNorm = norm(rk);
+        if (touchedKeys.has(rkNorm)) return;
+        const rCo = r.company || resolveStaffRuleCompany(r.staff || rk, '') || '';
+        const fallbackId = getCompanyDefaultPolicyGroupId(rCo);
+        const coGroups = getPolicyGroups(rCo);
         const grp = coGroups.find(g => g.id === fallbackId) || coGroups[0] || remaining[0];
         if (!grp) return;
-        let timelineChanged = false;
-        if (Array.isArray(r.policy_timeline)) {
-          r.policy_timeline.forEach(te => {
-            if (te && normalizePolicyGroupIdAlias(te.policy_group_id || '') === id) {
-              Object.assign(te, {
+        const explicitMatch = normalizePolicyGroupIdAlias(r.policy_group_id) === id;
+        const implicitMatch = !explicitMatch && !r.policy_group_id && r.follows_company_default !== true && inferDefaultPolicyGroupId(r.staff || rk, rCo, r, null, yesterday) === id;
+        const matchPrimary = explicitMatch || implicitMatch;
+        const rHasCustomGrace = typeof hasRawStaffCustomGrace === 'function'
+          ? hasRawStaffCustomGrace(r)
+          : Boolean(r.custom_grace_override);
+        const splitRes = Array.isArray(r.policy_timeline)
+          ? splitStaffPolicyTimelineOnDelete(r.policy_timeline, grp, matchPrimary, r, rHasCustomGrace)
+          : { list: [], changed: false };
+        let timelineChanged = splitRes.changed;
+        if (!matchPrimary && !timelineChanged) return;
+        let nextTl = Array.isArray(r.policy_timeline) ? splitRes.list : [];
+        if (matchPrimary) {
+          const grpGraceIn = parseRequiredGraceMin(grp.grace_min, 10, 180);
+          const grpGraceOut = parseRequiredGraceMin(grp.early_leave_grace_min, grpGraceIn, 180);
+          if (r.follows_company_default !== true && existedPgBeforeToday && today > '2000-01-01') {
+            const oldGrp = resolvePolicyGroupAtDate(id, rCo, yesterday);
+            const gapRes = _fillPreCutoverPolicyGap(nextTl, id, oldGrp, r, today, yesterday, 'stf_base', true);
+            if (gapRes.changed) {
+              nextTl = gapRes.list;
+              timelineChanged = true;
+            }
+            if (!matchPolicyTimelineAtDate(nextTl, today)) {
+              const fbBlk = normalizeOtBlockMin(grp.ot_block_min);
+              nextTl = upsertPolicyTimelineWindow(nextTl, {
+                start_date: today,
+                end_date: '',
                 policy_group_id: grp.id,
+                math_mode: grp.math_mode,
+                ot_threshold_min: grp.ot_threshold_min,
+                ot_early_threshold_min: grp.ot_early_threshold_min,
+                ot_count_from: grp.ot_count_from,
+                ot_snap_mode: normalizeOtSnapMode(grp.ot_snap_mode),
+                ot_block_min: fbBlk,
+                ot_snap_at_min: clampOtSnapAtMin(grp.ot_snap_at_min, fbBlk),
+                ot_multiplier: grp.ot_multiplier,
+                ot_mode: grp.ot_mode,
                 late_penalty_mode: grp.late_penalty_mode,
                 late_brackets: normalizeLateBrackets(grp.late_brackets),
                 late_below_bracket_mode: normalizeLateBelowBracketMode(grp.late_below_bracket_mode),
                 late_half_day_after_min: grp.late_half_day_after_min,
                 late_multiplier: grp.late_multiplier,
-                ot_multiplier: grp.ot_multiplier,
-                ot_mode: grp.ot_mode,
-                ot_max_hours: grp.ot_max_hours,
-                ot_threshold_min: grp.ot_threshold_min,
-                ot_early_threshold_min: grp.ot_early_threshold_min,
-                ot_count_from: grp.ot_count_from,
-                ot_snap_mode: normalizeOtSnapMode(grp.ot_snap_mode),
-                ot_block_min: normalizeOtBlockMin(grp.ot_block_min),
-                ot_snap_at_min: clampOtSnapAtMin(grp.ot_snap_at_min, grp.ot_block_min),
-                perks: (grp.perks || []).slice()
+                custom_grace_override: rHasCustomGrace,
+                grace_min: (rHasCustomGrace && r.grace_min != null) ? r.grace_min : grpGraceIn,
+                early_leave_grace_min: (rHasCustomGrace && (r.early_leave_grace_min != null || r.grace_min != null))
+                  ? (r.early_leave_grace_min != null ? r.early_leave_grace_min : r.grace_min)
+                  : grpGraceOut,
+                note: ''
               });
               timelineChanged = true;
             }
-          });
-        }
-        const matchPrimary = normalizePolicyGroupIdAlias(r.policy_group_id) === id && !touchedKeys.has(norm(rk));
-        if (!matchPrimary && !timelineChanged) return;
-        if (matchPrimary) {
+            r.policy_timeline = nextTl;
+          } else if (splitRes.changed) {
+            r.policy_timeline = nextTl;
+          }
           Object.assign(r, {
             policy_group_id: grp.id,
             custom_policy_override: false,
             custom_math_override: false,
+            custom_grace_override: rHasCustomGrace,
+            ...(!rHasCustomGrace ? { grace_min: grpGraceIn, early_leave_grace_min: grpGraceOut } : {}),
             late_penalty_mode: grp.late_penalty_mode,
             late_brackets: normalizeLateBrackets(grp.late_brackets),
             late_below_bracket_mode: normalizeLateBelowBracketMode(grp.late_below_bracket_mode),
@@ -188160,30 +193162,39 @@
             ot_snap_at_min: clampOtSnapAtMin(grp.ot_snap_at_min, grp.ot_block_min),
             perks: (grp.perks || []).slice()
           });
+        } else if (splitRes.changed) {
+          r.policy_timeline = nextTl;
         }
+        if (timelineChanged) r.policy_timeline_updated_at = nowIso;
         r.updated_at = _nextWsUpdatedIso(r.updated_at);
+        touchedKeys.add(rkNorm);
+        if (!_POLICY_SIM_SANDBOX) recalcStaffTodayPunchAndAttendance(r.staff || rk);
       });
     }
     saveLocalAuthAndRecords();
-    const syncPromise = postWorkScheduleMutation({ op: 'delete_policy_group', id, item: tombEntry });
-    const dispatchSecondaryPolWrites = () => {
+    const wsMutPromise = postWorkScheduleMutation({ op: 'delete_policy_group', id, item: tombEntry });
+    const dispatchSecondaryPolWrites = async () => {
+      const revWrites = [];
       revertedOnDeleteCos.forEach(coKey => {
         const revDef = ws.companyPolicyDefaults && ws.companyPolicyDefaults[coKey];
         if (revDef && typeof revDef === 'object') {
-          postWorkScheduleMutation({
+          revWrites.push(postWorkScheduleMutation({
             op: 'set_company_policy_default',
             company: revDef.company || coKey,
             group_id: revDef.group_id,
             policy_timeline: Array.isArray(revDef.policy_timeline) ? revDef.policy_timeline : [],
-            policy_timeline_updated_at: revDef.policy_timeline_updated_at || nowIso,
-            updated_at: nowIso
-          });
+            policy_timeline_updated_at: revDef.policy_timeline_updated_at || revDef.updated_at || nowIso,
+            updated_at: revDef.updated_at || nowIso
+          }));
         }
       });
-      syncWithCloud(true);
+      if (revWrites.length) await Promise.allSettled(revWrites);
+      await syncWithCloud(true);
+      if (syncInFlight) await syncInFlight;
     };
-    if (syncPromise && typeof syncPromise.then === 'function') {
-      syncPromise.then(srvRes => {
+    let syncPromise;
+    if (wsMutPromise && typeof wsMutPromise.then === 'function') {
+      syncPromise = wsMutPromise.then(async srvRes => {
         if (srvRes && srvRes.ok === false && !srvRes.local) {
           ws.policyGroups = snapPg;
           ws.companyPolicyDefaults = snapCpd;
@@ -188193,12 +193204,13 @@
           saveLocalAuthAndRecords();
           if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen) refreshPayrollPolicySectionInPlace();
           else if (STATE.view === 'kiosks') renderApp();
-          return;
+          return srvRes;
         }
-        dispatchSecondaryPolWrites();
+        await dispatchSecondaryPolWrites();
+        return srvRes;
       }).catch(() => {});
     } else {
-      dispatchSecondaryPolWrites();
+      syncPromise = dispatchSecondaryPolWrites().then(() => wsMutPromise);
     }
     return { ok: true, touchedCount: touchedKeys.size, syncPromise };
   }
@@ -188436,7 +193448,16 @@
             ot_snap_at_min: otSnapAtMin
           });
     } else {
-      const inferredGrpId = normalizePolicyGroupIdAlias(rule.policy_group_id || inferDefaultPolicyGroupId(staffName, effCo, rawEntry) || coResolved.id);
+      const hasDatedRawRule = Boolean(rawEntry && !rawEntry.reset_default);
+      const explicitRawPgId = (hasDatedRawRule && rawEntry.policy_group_id)
+        ? normalizePolicyGroupIdAlias(rawEntry.policy_group_id)
+        : '';
+      const validRawPgAtDate = (explicitRawPgId && !_getVoidedPolicyGroupIds(dStr).has(explicitRawPgId))
+        ? explicitRawPgId
+        : '';
+      const inferredGrpId = hasDatedRawRule
+        ? normalizePolicyGroupIdAlias(validRawPgAtDate || inferDefaultPolicyGroupId(staffName, effCo, rawEntry, null, dStr) || coResolved.id)
+        : normalizePolicyGroupIdAlias(inferDefaultPolicyGroupId(staffName, effCo, rawEntry, getStaffContractProfile(staffName, effCo, dStr), dStr) || coResolved.id);
       const followsCoGroup = Boolean((rawEntry && rawEntry.follows_company_default) || inferredGrpId === baseCoDefId);
       if (coResolved.window) {
         sourceScope = 'company_timeline';
@@ -191759,7 +196780,35 @@
       }
     });
     bestByCode.forEach((entry, code) => {
-      if (entry.rec && entry.rec.voided) out.set(code, entry.ts);
+      if (entry.rec && entry.rec.voided) {
+        let latestNonVoidTs = '';
+        (ws.shiftTypes || []).forEach(s => {
+          if (!s || s.voided) return;
+          const sCoN = norm(s.company || '');
+          if (coNorm && sCoN && sCoN !== allBUsN && sCoN !== allCosN && sCoN !== coNorm) return;
+          if (normalizeShiftCodeAlias(s.id || s.shift_code || '') !== code) return;
+          const sTs = String(s.updated_at || '');
+          if (sTs > latestNonVoidTs) latestNonVoidTs = sTs;
+        });
+        let effDate = String(entry.rec.voided_effective_date || '').slice(0, 10);
+        (ws.shiftTypes || []).forEach(s => {
+          if (!s || !s.voided) return;
+          const sCoN = norm(s.company || '');
+          if (coNorm && sCoN && sCoN !== allBUsN && sCoN !== allCosN && sCoN !== coNorm) return;
+          if (normalizeShiftCodeAlias(s.id || s.shift_code || '') !== code) return;
+          const sTs = String(s.updated_at || '');
+          if (latestNonVoidTs && sTs <= latestNonVoidTs) return;
+          const dVal = String(s.voided_effective_date || '').slice(0, 10);
+          if (dVal && (!effDate || dVal < effDate)) effDate = dVal;
+        });
+        out.set(code, entry.ts);
+        if (!out.info) out.info = new Map();
+        out.info.set(code, {
+          ts: entry.ts,
+          effectiveDate: effDate,
+          rec: entry.rec
+        });
+      }
     });
     return out;
   }
@@ -191839,6 +196888,7 @@
       sort_order_updated_at: String(base.sort_order_updated_at || ''),
       content_updated_at: String(base.content_updated_at || ''),
       voided: Boolean(base.voided),
+      voided_effective_date: base.voided ? String(base.voided_effective_date || '').slice(0, 10) : '',
       updated_at: String(base.updated_at || '')
     };
   }
@@ -192360,6 +197410,7 @@
           staffRules: scopedRules
         };
       }
+      const builtAt = Date.now();
       const payload = Object.assign({}, bodyObj || {}, { work_schedules: wsPayload });
       const res = await edgeApiFetch('./api/work_schedules', {
         method: 'POST',
@@ -192377,6 +197428,7 @@
         if (typeof toast === 'function') toast(errMsg, 'warn');
         return { ok: false, status: res.status, error: errMsg };
       }
+      _perkPushOkAt = Math.max(_perkPushOkAt || 0, builtAt);
       return { ok: true, status: res.status, data };
     } catch (err) {
       return { ok: false, status: 0, error: (err && err.message) || 'Network error' };
@@ -192416,10 +197468,12 @@
       const maxOrd = curVisibleShifts.reduce((mx, s) => Math.max(mx, s.sort_order != null ? Number(s.sort_order) : -1), -1);
       nextSortOrder = maxOrd + 1;
     }
+    const effStart = String(spec.start_date || todayISO()).slice(0, 10);
     const normalized = normalizeShiftTypeObj(Object.assign({}, prevBase || {}, spec, {
       id: shiftCode,
       shift_code: shiftCode,
       company: co,
+      start_date: String(spec.start_date || (prevBase && prevBase.start_date) || effStart).slice(0, 10),
       _orderOnly: false,
       _sortOnlyReorder: false,
       sort_order: nextSortOrder,
@@ -192437,7 +197491,6 @@
     else ws.shiftTypes.push(normalized);
 
     // Also persist/update in SEED.records.work_shifts & STATE.customRecords.work_shifts with chronological effective date & backfill
-    const effStart = String(spec.start_date || todayISO()).slice(0, 10);
     const effEnd = String(spec.end_date || '').slice(0, 10);
     if (!Array.isArray(STATE.customRecords.work_shifts)) STATE.customRecords.work_shifts = [];
     const pool = (SEED.records && SEED.records.work_shifts) || [];
@@ -192692,11 +197745,13 @@
     `;
   }
 
-  // One floating preview at a time, anchored to the armed delete button. Fixed position so it works inside cards
+  // Shared "who is affected" preview for any armed (two-click) destructive button: one floating preview at a time,
+  // anchored to the armed button (which carries data-armed="1" while armed). Fixed position so it works inside cards
   // and modal footers alike; it closes when its button disarms or leaves the page (navigation, kiosk lock, re-render),
   // the page scrolls (not the preview itself) or the window resizes. `anchor` limits a hide to that button's preview.
+  // Callers build the body HTML (English source; the i18n engine translates it in place) from a read-only impact.
   let _attDelImpactPop = null;
-  function hideTemplateDeleteImpact(anchor = null) {
+  function hideArmedImpactPop(anchor = null) {
     if (_attDelImpactPop && (!anchor || _attDelImpactPop._anchor === anchor)) {
       const p = _attDelImpactPop;
       _attDelImpactPop = null;
@@ -192706,38 +197761,70 @@
       if (p.parentNode) p.parentNode.removeChild(p);
     }
   }
+  function hideTemplateDeleteImpact(anchor = null) {
+    hideArmedImpactPop(anchor);
+  }
   function showTemplateDeleteImpact(anchorBtn, impact) {
-    hideTemplateDeleteImpact();
+    showArmedImpactPop(anchorBtn, renderTemplateDeleteImpactHtml(impact));
+  }
+  function showArmedImpactPop(anchorBtn, bodyHtml, opts = {}) {
+    hideArmedImpactPop();
     if (!anchorBtn || !document.body.contains(anchorBtn)) return;
     const pop = document.createElement('div');
-    pop.className = 'att-del-impact-pop no-print';
+    pop.className = `att-del-impact-pop no-print${opts.wide ? ' is-wide' : ''}`;
     pop.id = 'attDelImpactPop';
+    if (opts.kind) pop.setAttribute('data-impact-kind', String(opts.kind));
     pop.setAttribute('role', 'status');
     pop.setAttribute('aria-live', 'polite');
-    pop.innerHTML = renderTemplateDeleteImpactHtml(impact);
+    pop.innerHTML = bodyHtml;
     document.body.appendChild(pop);
-    const r = anchorBtn.getBoundingClientRect();
-    const vw = document.documentElement.clientWidth || window.innerWidth;
-    const vh = window.innerHeight;
-    const pw = pop.offsetWidth;
-    const ph = pop.offsetHeight;
-    const isRtl = document.documentElement.getAttribute('dir') === 'rtl';
-    let left = isRtl ? r.left : r.right - pw;
-    left = Math.max(16, Math.min(left, vw - pw - 16));
-    let top = r.bottom + 6;
-    if (top + ph > vh - 8 && r.top - ph - 6 > 8) top = r.top - ph - 6;
-    pop.style.left = `${Math.round(left)}px`;
-    pop.style.top = `${Math.round(Math.max(8, top))}px`;
+    // A button re-drawn while its tall dialog is scrolled elsewhere can sit off screen: bring it in first. The
+    // scroll that causes (within a short quiet window) moves the preview with it instead of closing it.
+    const vh0 = window.innerHeight;
+    const r0 = anchorBtn.getBoundingClientRect();
+    let quietUntil = 0;
+    if ((r0.top >= vh0 || r0.bottom <= 0) && typeof anchorBtn.scrollIntoView === 'function') {
+      anchorBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      quietUntil = Date.now() + 300;
+    }
+    const place = () => {
+      const r = anchorBtn.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const vh = window.innerHeight;
+      const pw = pop.offsetWidth;
+      const ph = pop.offsetHeight;
+      const isRtl = document.documentElement.getAttribute('dir') === 'rtl';
+      let left = isRtl ? r.left : r.right - pw;
+      left = Math.max(16, Math.min(left, vw - pw - 16));
+      let top = r.bottom + 6;
+      if (top + ph > vh - 8 && r.top - ph - 6 > 8) top = r.top - ph - 6;
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(Math.max(8, top))}px`;
+    };
+    place();
+    let placedAt = anchorBtn.getBoundingClientRect();
+    const shownAt = Date.now();
     pop._anchor = anchorBtn;
+    // Any scroll closes the preview, as before, except in its first moments when a scroll that leaves the armed
+    // button where it was is the re-render restoring a list's scroll position (or our own scroll-in above).
     pop._onMove = ev => {
       if (ev && ev.type === 'scroll' && ev.target && ev.target.nodeType === 1 && pop.contains(ev.target)) return;
-      hideTemplateDeleteImpact(anchorBtn);
+      if (ev && ev.type === 'scroll') {
+        const now = anchorBtn.getBoundingClientRect();
+        const unmoved = Math.abs(now.top - placedAt.top) <= 1 && Math.abs(now.left - placedAt.left) <= 1;
+        if (Date.now() < quietUntil || (unmoved && Date.now() - shownAt < 400)) {
+          place();
+          placedAt = now;
+          return;
+        }
+      }
+      hideArmedImpactPop(anchorBtn);
     };
     window.addEventListener('scroll', pop._onMove, true);
     window.addEventListener('resize', pop._onMove);
     pop._watch = setInterval(() => {
       if (!anchorBtn.isConnected || anchorBtn.dataset.armed !== '1' || STATE.kioskLocked || !anchorBtn.getClientRects().length) {
-        hideTemplateDeleteImpact(anchorBtn);
+        hideArmedImpactPop(anchorBtn);
       }
     }, 400);
     _attDelImpactPop = pop;
@@ -192885,11 +197972,26 @@
     const snapSr = JSON.parse(JSON.stringify(ws.staffRules || {}));
     const snapSeedWs = SEED && SEED.records && Array.isArray(SEED.records.work_shifts) ? JSON.parse(JSON.stringify(SEED.records.work_shifts)) : null;
     const snapCustWs = STATE && STATE.customRecords && Array.isArray(STATE.customRecords.work_shifts) ? JSON.parse(JSON.stringify(STATE.customRecords.work_shifts)) : null;
+    const today = todayISO();
+    const yesterday = shiftIsoDateByDays(today, -1);
     const prevCustom = idx >= 0 ? ws.shiftTypes[idx] : (tombAnyIdx >= 0 ? ws.shiftTypes[tombAnyIdx] : null);
-    const nowIso = _nextWsUpdatedIso(prevCustom && prevCustom.updated_at);
     const modStamp = nextMonotonicIso();
+    const minUpdatedSeed = (prevCustom && prevCustom.updated_at && prevCustom.updated_at > modStamp) ? prevCustom.updated_at : modStamp;
+    const nowIso = _nextWsUpdatedIso(minUpdatedSeed);
     const u = (typeof activeUser === 'function' && activeUser()) || {};
-    const tombBase = prevCustom || builtinDef || (customAllCoRec && explicitCo ? customAllCoRec : {});
+    const preDelCoShift = (!isDeletingUniversalCustom && delCo)
+      ? (getShiftTypes(delCo).find(s => s.id === normCode) || null)
+      : null;
+    const tombBase = prevCustom || preDelCoShift || builtinDef || (customAllCoRec && explicitCo ? customAllCoRec : {});
+    const candidateWsRows = isDeletingUniversalCustom
+      ? [
+          ...((SEED && SEED.records && SEED.records.work_shifts) || []),
+          ...STATE.customRecords.work_shifts
+        ].filter(r => r && !r.voided && (normalizeShiftCodeAlias(r.shift_code || r.shift_id || r.id || '') === normCode || String(r.id || '') === id))
+      : voidRows;
+    const existedBeforeToday = Boolean(builtinDef) || (candidateWsRows.length > 0
+      ? candidateWsRows.some(r => (!delCoNorm || norm(r.company || 'WTC') === delCoNorm) && (!r.start_date || String(r.start_date).slice(0, 10) < today))
+      : Boolean(tombBase && (!tombBase.start_date || String(tombBase.start_date).slice(0, 10) < today)));
     const tombShift = Object.assign({}, tombBase, {
       id: normCode || id,
       shift_code: normCode || id,
@@ -192897,6 +197999,7 @@
       _sortOnlyReorder: false,
       content_updated_at: nowIso,
       voided: true,
+      voided_effective_date: existedBeforeToday ? today : '',
       updated_at: nowIso
     });
     const tombstoneWsEntries = [];
@@ -192912,7 +198015,7 @@
     }
     if (isDeletingUniversalCustom) {
       ws.shiftTypes.forEach((entry, eIdx) => {
-        if (!entry || entry === tombShift) return;
+        if (!entry || entry === tombShift || entry.voided) return;
         const eCode = normalizeShiftCodeAlias(entry.shift_code || entry.id || '');
         if (String(entry.id || '') !== id && eCode !== normCode) return;
         const sibNow = _nextWsUpdatedIso(entry.updated_at || nowIso);
@@ -192922,6 +198025,7 @@
           _sortOnlyReorder: false,
           content_updated_at: sibNow,
           voided: true,
+          voided_effective_date: existedBeforeToday ? today : '',
           updated_at: sibNow
         });
         ws.shiftTypes[eIdx] = sibTomb;
@@ -192931,25 +198035,35 @@
     const postPairs = [];
     let voidedWsCount = 0;
     const sawDefaultVoidedInCo = new Set();
-    const rowsToVoid = isDeletingUniversalCustom
-      ? [
-          ...((SEED && SEED.records && SEED.records.work_shifts) || []),
-          ...STATE.customRecords.work_shifts
-        ].filter(r => r && !r.voided && (normalizeShiftCodeAlias(r.shift_code || r.shift_id || r.id || '') === normCode || String(r.id || '') === id))
-      : voidRows;
+    const hadPriorDefaultByCo = new Map();
+    const rowsToVoid = candidateWsRows;
     rowsToVoid.forEach(r => {
       if (r.voided) return;
       if (delCoNorm && norm(r.company || 'WTC') !== delCoNorm) return;
       const rCoN = norm(r.company || 'WTC');
-      if (r.is_bu_default === true || r.is_bu_default === 'Yes' || r.is_bu_default === 1) {
-        sawDefaultVoidedInCo.add(rCoN);
+      const rStart = String(r.start_date || '2025-01-01').slice(0, 10);
+      const rEnd = String(r.end_date || '').slice(0, 10);
+      const rIsDef = (r.is_bu_default === true || r.is_bu_default === 'Yes' || r.is_bu_default === 1);
+      if (rIsDef && rStart < today) hadPriorDefaultByCo.set(rCoN, true);
+      if (rEnd && rEnd < today) return;
+      if (rIsDef) sawDefaultVoidedInCo.add(rCoN);
+      if (rStart < today) {
+        r.end_date = yesterday;
+        r._explicitEnd = true;
+        r._reopenedExplicitly = false;
+        r._auto_closed_by_id = '';
+        r.modified_by = u.full_name || u.email || 'admin';
+        r.modified_by_email = u.email || '';
+        stampWorkShiftRowModified(r, modStamp);
+        hydrateWorkShiftRowComputed(r);
+      } else {
+        r.voided = true;
+        r.voided_at = modStamp;
+        r.voided_by = u.full_name || u.email || 'admin';
+        r.voided_by_email = u.email || '';
+        r.void_reason = 'Removed shift type template';
+        stampWorkShiftRowModified(r, modStamp);
       }
-      r.voided = true;
-      r.voided_at = modStamp;
-      r.voided_by = u.full_name || u.email || 'admin';
-      r.voided_by_email = u.email || '';
-      r.void_reason = 'Removed shift type template';
-      stampWorkShiftRowModified(r, modStamp);
       if (r.id) {
         const ci = STATE.customRecords.work_shifts.findIndex(x => x && String(x.id) === String(r.id));
         if (ci >= 0) Object.assign(STATE.customRecords.work_shifts[ci], r);
@@ -192979,16 +198093,105 @@
           && norm(r.company || 'WTC') === coN
           && normalizeShiftCodeAlias(r.shift_code || r.shift_id || '') === nextDef.id
         );
+        const hadPriorDefBeforeToday = Boolean(hadPriorDefaultByCo.get(coN) || existedBeforeToday);
+        const upsertWsCustomAndPost = rowObj => {
+          const ci = STATE.customRecords.work_shifts.findIndex(x => x && String(x.id) === String(rowObj.id));
+          if (ci >= 0) Object.assign(STATE.customRecords.work_shifts[ci], rowObj);
+          else STATE.customRecords.work_shifts.unshift(Object.assign({}, rowObj));
+          postPairs.push(['work_shifts', Object.assign({}, rowObj)]);
+        };
         if (existingPromo) {
-          existingPromo.is_bu_default = true;
-          stampWorkShiftRowModified(existingPromo, modStamp);
-          hydrateWorkShiftRowComputed(existingPromo);
-          const ci = STATE.customRecords.work_shifts.findIndex(x => x && String(x.id) === String(existingPromo.id));
-          if (ci >= 0) Object.assign(STATE.customRecords.work_shifts[ci], existingPromo);
-          else STATE.customRecords.work_shifts.unshift(Object.assign({}, existingPromo));
-          postPairs.push(['work_shifts', Object.assign({}, existingPromo)]);
+          const promoStart = String(existingPromo.start_date || '2025-01-01').slice(0, 10);
+          const promoEnd = String(existingPromo.end_date || '').slice(0, 10);
+          if (hadPriorDefBeforeToday && promoStart < today) {
+            existingPromo.end_date = yesterday;
+            existingPromo._explicitEnd = true;
+            existingPromo._reopenedExplicitly = false;
+            existingPromo._auto_closed_by_id = '';
+            existingPromo.is_bu_default = false;
+            stampWorkShiftRowModified(existingPromo, modStamp);
+            hydrateWorkShiftRowComputed(existingPromo);
+            upsertWsCustomAndPost(existingPromo);
+            const promoRowId = `ws_${coN.replace(/[^a-z0-9]+/g, '')}_${nextDef.id}_${today.replace(/-/g, '')}`;
+            const promoTodayRow = hydrateWorkShiftRowComputed(Object.assign({}, existingPromo, {
+              id: promoRowId,
+              company: coName,
+              shift_code: nextDef.id,
+              shift_id: nextDef.id,
+              is_bu_default: true,
+              _explicitEnd: false,
+              _reopenedExplicitly: false,
+              _auto_closed_by_id: '',
+              start_date: today,
+              end_date: (promoEnd && promoEnd >= today) ? promoEnd : '',
+              date: today,
+              rep_date: today,
+              source: 'app',
+              entered_by: u.full_name || u.email || 'admin',
+              entered_by_email: u.email || '',
+              entered_at: nowIso,
+              voided: false
+            }));
+            stampWorkShiftRowModified(promoTodayRow, modStamp, '');
+            const existingToday = pool.find(r => r && !r.voided && String(r.id) === promoRowId);
+            if (existingToday) Object.assign(existingToday, promoTodayRow);
+            else if (SEED && SEED.records && Array.isArray(SEED.records.work_shifts)) SEED.records.work_shifts.unshift(promoTodayRow);
+            upsertWsCustomAndPost(promoTodayRow);
+          } else {
+            existingPromo.is_bu_default = true;
+            stampWorkShiftRowModified(existingPromo, modStamp);
+            hydrateWorkShiftRowComputed(existingPromo);
+            upsertWsCustomAndPost(existingPromo);
+          }
         } else {
-          const effDt = String(nextDef.start_date || '2025-01-01').slice(0, 10);
+          const baseStart = String(nextDef.start_date || '2025-01-01').slice(0, 10);
+          const baseEnd = String(nextDef.end_date || '').slice(0, 10);
+          const splitOnPromote = Boolean(hadPriorDefBeforeToday && baseStart < today);
+          if (splitOnPromote) {
+            const histRow = hydrateWorkShiftRowComputed({
+              id: `ws_${coN.replace(/[^a-z0-9]+/g, '')}_${nextDef.id}_${baseStart.replace(/-/g, '')}`,
+              company: coName,
+              shift_code: nextDef.id,
+              shift_id: nextDef.id,
+              name: nextDef.name,
+              short: nextDef.short,
+              is_bu_default: false,
+              _explicitEnd: true,
+              split_enabled: Boolean(nextDef.split_enabled),
+              split_start_1: nextDef.split_start_1 || nextDef.start_time,
+              split_end_1: nextDef.split_end_1 || nextDef.end_time,
+              split_start_2: nextDef.split_start_2 || '19:00',
+              split_end_2: nextDef.split_end_2 || '23:00',
+              start_time: nextDef.start_time,
+              end_time: nextDef.end_time,
+              hours: nextDef.hours,
+              overnight: nextDef.overnight,
+              days: Array.isArray(nextDef.days) ? nextDef.days.slice() : [1, 2, 3, 4, 5, 6],
+              grace_min: nextDef.grace_min,
+              early_leave_grace_min: nextDef.early_leave_grace_min,
+              sat_diff_enabled: nextDef.sat_diff_enabled,
+              sat_start_time: nextDef.sat_start_time,
+              sat_end_time: nextDef.sat_end_time,
+              day_timings: nextDef.day_timings || {},
+              date_timings: nextDef.date_timings || [],
+              start_date: baseStart,
+              end_date: yesterday,
+              date: baseStart,
+              rep_date: baseStart,
+              tone: nextDef.tone || 'amber',
+              source: 'app',
+              entered_by: u.full_name || u.email || 'admin',
+              entered_by_email: u.email || '',
+              entered_at: nowIso,
+              voided: false
+            });
+            stampWorkShiftRowModified(histRow, modStamp, '');
+            if (SEED && SEED.records && Array.isArray(SEED.records.work_shifts)) {
+              SEED.records.work_shifts.unshift(histRow);
+            }
+            upsertWsCustomAndPost(histRow);
+          }
+          const effDt = splitOnPromote ? today : (hadPriorDefBeforeToday ? today : baseStart);
           const promoRow = hydrateWorkShiftRowComputed({
             id: `ws_${coN.replace(/[^a-z0-9]+/g, '')}_${nextDef.id}_${effDt.replace(/-/g, '')}`,
             company: coName,
@@ -193015,7 +198218,7 @@
             day_timings: nextDef.day_timings || {},
             date_timings: nextDef.date_timings || [],
             start_date: effDt,
-            end_date: nextDef.end_date || '',
+            end_date: (baseEnd && baseEnd >= effDt) ? baseEnd : '',
             date: effDt,
             rep_date: effDt,
             tone: nextDef.tone || 'amber',
@@ -193029,8 +198232,7 @@
           if (SEED && SEED.records && Array.isArray(SEED.records.work_shifts)) {
             SEED.records.work_shifts.unshift(promoRow);
           }
-          STATE.customRecords.work_shifts.unshift(Object.assign({}, promoRow));
-          postPairs.push(['work_shifts', Object.assign({}, promoRow)]);
+          upsertWsCustomAndPost(promoRow);
         }
       }
       if (nextDef) coFallbackShiftId.set(coN, nextDef.id);
@@ -193048,9 +198250,69 @@
         bareCosByName.get(k).set(norm(s.company), s.company);
       });
     }
+    const coFallbackMeta = new Map();
+    const getFbMetaForCo = (coStr, fbId) => {
+      const k = `${norm(coStr)}|${fbId}`;
+      if (!coFallbackMeta.has(k)) {
+        const fbSh = resolveShiftAtDate(fbId, coStr, today);
+        coFallbackMeta.set(k, { start: (fbSh && fbSh.start_time) || '08:00', end: (fbSh && fbSh.end_time) || '16:00' });
+      }
+      return coFallbackMeta.get(k);
+    };
 
     Object.entries(ws.staffRules).forEach(([rk, r]) => {
-      if (!r || !(r.shift_id === id || normalizeShiftCodeAlias(r.shift_id || '') === normCode)) return;
+      if (!r || typeof r !== 'object' || r.reset_default) return;
+      const matchPrimary = (r.shift_id === id || normalizeShiftCodeAlias(r.shift_id || '') === normCode);
+      const hasMatchOv = Array.isArray(r.shift_overrides) && r.shift_overrides.some(o => o && (o.shift_id === id || normalizeShiftCodeAlias(o.shift_id || '') === normCode));
+      const hasMatchTl = Array.isArray(r.shift_timeline) && r.shift_timeline.some(w => w && (!w.end_date || String(w.end_date).slice(0, 10) >= today) && (w.shift_id === id || normalizeShiftCodeAlias(w.shift_id || '') === normCode));
+      if (!matchPrimary && !hasMatchOv && !hasMatchTl) return;
+      const applyShiftRuleCutover = (targetRule, targetCo, fbId) => {
+        const fbMeta = getFbMetaForCo(targetCo, fbId);
+        let didChange = false;
+        const rNextTs = _nextWsUpdatedIso(targetRule.updated_at);
+        if (targetRule.shift_id === id || normalizeShiftCodeAlias(targetRule.shift_id || '') === normCode) {
+          if (existedBeforeToday && today > '2000-01-01') {
+            targetRule.shift_timeline = recordPreDeleteShiftInTimeline(targetRule.shift_timeline, normCode || id, today, yesterday, rNextTs, fbId, targetRule);
+          } else if (Array.isArray(targetRule.shift_timeline) && targetRule.shift_timeline.length) {
+            targetRule.shift_timeline = targetRule.shift_timeline.filter(w => !(w && normalizeShiftCodeAlias(w.shift_id || '') === normCode));
+          }
+          targetRule.shift_id = fbId;
+          didChange = true;
+        } else if (hasMatchTl && Array.isArray(targetRule.shift_timeline)) {
+          const splitTl = [];
+          targetRule.shift_timeline.forEach(w => {
+            if (!w) return;
+            const wEnd = w.end_date ? String(w.end_date).slice(0, 10) : '';
+            const wMatches = (w.shift_id === id || normalizeShiftCodeAlias(w.shift_id || '') === normCode);
+            if ((wEnd && wEnd < today) || !wMatches) {
+              splitTl.push(w);
+              return;
+            }
+            didChange = true;
+            if (w.start_date < today && existedBeforeToday && today > '2000-01-01') {
+              splitTl.push(Object.assign({}, w, { end_date: yesterday }));
+              splitTl.push(Object.assign({}, w, {
+                id: `${String(w.id || uid('stl'))}_post`,
+                start_date: today,
+                end_date: wEnd,
+                shift_id: fbId,
+                updated_at: rNextTs
+              }));
+            } else {
+              splitTl.push(Object.assign({}, w, { shift_id: fbId, updated_at: rNextTs }));
+            }
+          });
+          targetRule.shift_timeline = normalizeShiftTimelineList(splitTl);
+        }
+        if (Array.isArray(targetRule.shift_overrides) && targetRule.shift_overrides.length) {
+          const ovRes = splitShiftOverridesOnDelete(targetRule.shift_overrides, id, normCode, fbId, fbMeta.start, fbMeta.end, today, yesterday, existedBeforeToday);
+          if (ovRes.changed) {
+            targetRule.shift_overrides = ovRes.list;
+            didChange = true;
+          }
+        }
+        if (didChange) targetRule.updated_at = rNextTs;
+      };
       const isBare = !String(rk).includes('|');
       if (isBare && isDeletingUniversalCustom) {
         const cos = bareCosByName.get(norm(rk)) || new Map();
@@ -193058,10 +198320,12 @@
           const fbId = coFallbackShiftId.get(coN);
           const coKey = `${coN}|${rk}`;
           if (!fbId || ws.staffRules[coKey]) return;
-          ws.staffRules[coKey] = Object.assign({}, r, { company: coDisp, shift_id: fbId, updated_at: _nextWsUpdatedIso(r.updated_at) });
+          const clonedRule = JSON.parse(JSON.stringify(r));
+          clonedRule.company = coDisp;
+          applyShiftRuleCutover(clonedRule, coDisp, fbId);
+          ws.staffRules[coKey] = clonedRule;
         });
-        r.shift_id = globalFallbackShiftId;
-        r.updated_at = _nextWsUpdatedIso(r.updated_at);
+        applyShiftRuleCutover(r, r.company || delCo || '', globalFallbackShiftId);
         return;
       }
       if (isBare) {
@@ -193069,18 +198333,20 @@
           const coKey = `${delCoNorm}|${rk}`;
           const fbId = coFallbackShiftId.get(delCoNorm) || globalFallbackShiftId;
           if (!ws.staffRules[coKey]) {
-            ws.staffRules[coKey] = Object.assign({}, r, { company: delCo, shift_id: fbId, updated_at: _nextWsUpdatedIso(r.updated_at) });
+            const clonedRule = JSON.parse(JSON.stringify(r));
+            clonedRule.company = delCo;
+            applyShiftRuleCutover(clonedRule, delCo, fbId);
+            ws.staffRules[coKey] = clonedRule;
           }
           return;
         }
-        r.shift_id = globalFallbackShiftId;
-        r.updated_at = _nextWsUpdatedIso(r.updated_at);
+        applyShiftRuleCutover(r, r.company || delCo || '', globalFallbackShiftId);
         return;
       }
       const rCoN = norm(r.company || String(rk).split('|')[0] || '');
       if (delCoNorm && rCoN !== delCoNorm) return;
-      r.shift_id = coFallbackShiftId.get(rCoN) || globalFallbackShiftId;
-      r.updated_at = _nextWsUpdatedIso(r.updated_at);
+      const fbId = coFallbackShiftId.get(rCoN) || globalFallbackShiftId;
+      applyShiftRuleCutover(r, r.company || delCo || '', fbId);
     });
     _TIME24_WS_REV++;
     if (SEED) {
@@ -193093,13 +198359,15 @@
     const syncItem = isDeletingUniversalCustom
       ? tombShift
       : (ws.shiftTypes.find(x => x && normalizeShiftCodeAlias(x.id || '') === (normCode || id) && (!delCoNorm || norm(x.company || '') === delCoNorm)) || tombShift);
-    const syncPromise = postWorkScheduleMutation({ op: 'delete_shift', id: syncItem.id, company: delCo, item: syncItem });
-    const dispatchSecondaryShiftWrites = () => {
-      if (postPairs.length) postRecordPairsChunked(postPairs);
-      syncWithCloud(true);
+    const wsMutPromise = postWorkScheduleMutation({ op: 'delete_shift', id: syncItem.id, company: delCo, item: syncItem });
+    const dispatchSecondaryShiftWrites = async () => {
+      if (postPairs.length) await postRecordPairsChunked(postPairs);
+      await syncWithCloud(true);
+      if (syncInFlight) await syncInFlight;
     };
-    if (syncPromise && typeof syncPromise.then === 'function') {
-      syncPromise.then(srvRes => {
+    let syncPromise;
+    if (wsMutPromise && typeof wsMutPromise.then === 'function') {
+      syncPromise = wsMutPromise.then(async srvRes => {
         if (srvRes && srvRes.ok === false && !srvRes.local) {
           ws.shiftTypes = snapSt;
           ws.staffRules = snapSr;
@@ -193115,12 +198383,13 @@
           saveLocalAuthAndRecords();
           if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen) refreshPayrollPolicySectionInPlace();
           else if (STATE.view === 'kiosks') renderApp();
-          return;
+          return srvRes;
         }
-        dispatchSecondaryShiftWrites();
+        await dispatchSecondaryShiftWrites();
+        return srvRes;
       }).catch(() => {});
     } else {
-      dispatchSecondaryShiftWrites();
+      syncPromise = dispatchSecondaryShiftWrites().then(() => wsMutPromise);
     }
     return { ok: true, voidedRows: voidedWsCount, fallbackShiftId: globalFallbackShiftId, syncPromise };
   }
@@ -193326,7 +198595,7 @@
     if (!key || key === norm(staffName)) return raw;
     if (ws.staffRules[key] === raw) return raw;
     if (ws.staffRules[norm(staffName)] !== raw) return raw;
-    const copy = Object.assign({}, raw, { staff: raw.staff || staffName, company: String(company), updated_at: new Date().toISOString() });
+    const copy = Object.assign({}, raw, { staff: raw.staff || staffName, company: String(company), updated_at: _nextWsUpdatedIso(raw && raw.updated_at) });
     ws.staffRules[key] = copy;
     return copy;
   }
@@ -193500,6 +198769,7 @@
       ot_snap_mode: coDefOtSnapMode,
       ot_block_min: coDefOtBlockMin,
       ot_snap_at_min: coDefOtSnapAtMin,
+      shift_timeline: [],
       shift_overrides: [],
       ot_mode: resolvedPkgToday.ot_mode || 'none',
       ot_multiplier: defOtMult,
@@ -193574,6 +198844,7 @@
       || parseOptionalGraceMin(satRuleSpec.grace_min) != null
       || parseOptionalGraceMin(satRuleSpec.early_leave_grace_min) != null
     ));
+    base.shift_timeline = normalizeShiftTimelineList(base.shift_timeline);
     base.shift_overrides = Array.isArray(base.shift_overrides) ? base.shift_overrides.filter(o => o && o.start_date) : [];
     base.ot_passes = Array.isArray(base.ot_passes) ? base.ot_passes.filter(p => p && p.start_date) : [];
     if (memo.staffRule.size > 4096) memo.staffRule.clear();
@@ -193652,7 +198923,7 @@
       return { ok: false, error: 'You do not have rights to update work rules for this company' };
     }
     const cur = getStaffWorkRule(staffName, ruleCo);
-    const nowIso = new Date().toISOString();
+    const nowIso = _nextWsUpdatedIso(entry.raw && entry.raw.updated_at);
     const today = todayISO();
 
     const rawEffFrom = patch.effective_from != null ? patch.effective_from : opts.effective_from;
@@ -193717,6 +198988,7 @@
       ? normalizePolicyTimelineList(effectivePatch.policy_timeline)
       : normalizePolicyTimelineList(cur.policy_timeline);
     let timelineTouched = Array.isArray(effectivePatch.policy_timeline);
+    const patchHasExplicitGrace = !opts.fromCompanyDefault && !opts.fromPolicyGroup && (patch.grace_min != null || patch.early_leave_grace_min != null);
 
     if (effFrom) {
       if (!nextTimeline.length && !Array.isArray(effectivePatch.policy_timeline) && effFrom > '2000-01-01') {
@@ -193755,9 +199027,8 @@
       }
       const winBlk = effectivePatch.ot_block_min != null ? normalizeOtBlockMin(effectivePatch.ot_block_min) : normalizeOtBlockMin(cur.ot_block_min);
       const winHasCustomGrace = effectivePatch.custom_grace_override !== false && (
-        effectivePatch.grace_min != null
-        || effectivePatch.early_leave_grace_min != null
-        || effectivePatch.custom_grace_override === true
+        effectivePatch.custom_grace_override === true
+        || patchHasExplicitGrace
         || Boolean(cur.custom_grace_override)
       );
       const effWinPayload = {
@@ -193783,10 +199054,10 @@
         note: String(patch.timeline_note || opts.timeline_note || '')
       };
       if (winHasCustomGrace) {
-        effWinPayload.grace_min = effectivePatch.grace_min != null ? Number(effectivePatch.grace_min) : cur.grace_min;
-        effWinPayload.early_leave_grace_min = effectivePatch.early_leave_grace_min != null
-          ? Number(effectivePatch.early_leave_grace_min)
-          : (effectivePatch.grace_min != null ? Number(effectivePatch.grace_min) : cur.early_leave_grace_min);
+        effWinPayload.grace_min = patchHasExplicitGrace && patch.grace_min != null ? Number(patch.grace_min) : cur.grace_min;
+        effWinPayload.early_leave_grace_min = patchHasExplicitGrace && patch.early_leave_grace_min != null
+          ? Number(patch.early_leave_grace_min)
+          : (patchHasExplicitGrace && patch.grace_min != null ? Number(patch.grace_min) : cur.early_leave_grace_min);
       }
       nextTimeline = upsertPolicyTimelineWindow(nextTimeline, effWinPayload);
       timelineTouched = true;
@@ -193851,20 +199122,24 @@
           late_half_day_after_min: effectivePatch.late_half_day_after_min != null ? Number(effectivePatch.late_half_day_after_min) : (actWin.late_half_day_after_min != null ? actWin.late_half_day_after_min : cur.late_half_day_after_min),
           late_multiplier: effectivePatch.late_multiplier != null ? Number(effectivePatch.late_multiplier) : (actWin.late_multiplier != null ? actWin.late_multiplier : cur.late_multiplier)
         });
-        if (effectivePatch.custom_grace_override === false) {
+        const actWinHasCustomGrace = effectivePatch.custom_grace_override !== false && (
+          effectivePatch.custom_grace_override === true
+          || patchHasExplicitGrace
+          || Boolean(cur.custom_grace_override)
+          || ('custom_grace_override' in actWin ? Boolean(actWin.custom_grace_override) : (actWin.grace_min != null || actWin.early_leave_grace_min != null))
+        );
+        if (!actWinHasCustomGrace) {
           updatedActWin.custom_grace_override = false;
           delete updatedActWin.grace_min;
           delete updatedActWin.early_leave_grace_min;
-        } else if (effectivePatch.grace_min != null || effectivePatch.early_leave_grace_min != null || cur.custom_grace_override || actWin.custom_grace_override || actWin.grace_min != null || actWin.early_leave_grace_min != null) {
-          updatedActWin.custom_grace_override = true;
-          updatedActWin.grace_min = effectivePatch.grace_min != null ? Number(effectivePatch.grace_min) : (actWin.grace_min != null ? actWin.grace_min : cur.grace_min);
-          updatedActWin.early_leave_grace_min = effectivePatch.early_leave_grace_min != null
-            ? Number(effectivePatch.early_leave_grace_min)
-            : (effectivePatch.grace_min != null
-              ? Number(effectivePatch.grace_min)
-              : (actWin.early_leave_grace_min != null ? actWin.early_leave_grace_min : cur.early_leave_grace_min));
         } else {
-          updatedActWin.custom_grace_override = false;
+          updatedActWin.custom_grace_override = true;
+          updatedActWin.grace_min = (patchHasExplicitGrace && patch.grace_min != null) ? Number(patch.grace_min) : (actWin.grace_min != null ? actWin.grace_min : cur.grace_min);
+          updatedActWin.early_leave_grace_min = (patchHasExplicitGrace && patch.early_leave_grace_min != null)
+            ? Number(patch.early_leave_grace_min)
+            : ((patchHasExplicitGrace && patch.grace_min != null)
+              ? Number(patch.grace_min)
+              : (actWin.early_leave_grace_min != null ? actWin.early_leave_grace_min : cur.early_leave_grace_min));
         }
         nextTimeline = normalizePolicyTimelineList(
           nextTimeline.map(w => (w && w.id === actWin.id ? updatedActWin : w))
@@ -193990,6 +199265,21 @@
     next.sat_diff_enabled = Boolean(next.day_timings['6']);
     next.sat_start_time = (next.day_timings['6'] && next.day_timings['6'].start_time) || fmtAttClockTime(next.sat_start_time || '07:00') || '07:00';
     next.sat_end_time = (next.day_timings['6'] && next.day_timings['6'].end_time) || fmtAttClockTime(next.sat_end_time || '14:00') || '14:00';
+    next.shift_timeline = normalizeShiftTimelineList(next.shift_timeline);
+    if (!isFutureEffective && effectivePatch.shift_id != null && !Array.isArray(effectivePatch.shift_timeline) && next.shift_timeline.length > 0) {
+      const cutFrom = effFrom || today;
+      const cutPrev = shiftIsoDateByDays(cutFrom, -1);
+      const cleanedShiftTl = [];
+      next.shift_timeline.forEach(w => {
+        if (!w) return;
+        if (w.end_date && w.end_date < cutFrom) {
+          cleanedShiftTl.push(w);
+        } else if (w.start_date < cutFrom && cutPrev >= w.start_date) {
+          cleanedShiftTl.push(Object.assign({}, w, { end_date: cutPrev }));
+        }
+      });
+      next.shift_timeline = normalizeShiftTimelineList(cleanedShiftTl);
+    }
     next.shift_overrides = Array.isArray(next.shift_overrides) ? next.shift_overrides.filter(o => o && o.start_date) : [];
     if (isFutureEffective && effectivePatch.shift_id != null && !Array.isArray(effectivePatch.shift_overrides)) {
       const targetSid = String(effectivePatch.shift_id || 'day_8_4').trim() || 'day_8_4';
@@ -194046,11 +199336,11 @@
     if (!norm(staffName)) return { ok: false };
     _TIME24_WS_REV++;
     const ws = ensureWorkSchedulesState();
-    const nowIso = new Date().toISOString();
     const staffEntry = company ? null : (getKioskStaffDirectory().find(s => norm(s.name) === norm(staffName)) || null);
     const entry = getStaffRuleEntry(staffName, company || (staffEntry && staffEntry.company) || '');
     const k = entry.key;
     const prevRule = entry.raw && typeof entry.raw === 'object' ? entry.raw : null;
+    const nowIso = _nextWsUpdatedIso(prevRule && prevRule.updated_at);
     const ruleCo = String(entry.company || (prevRule && prevRule.company) || (staffEntry && staffEntry.company) || defaultEntryCompany() || 'WTC');
     if (!canEditShiftsAndRules(null, ruleCo)) {
       return { ok: false, error: 'You do not have rights to reset work rules for this company' };
@@ -194126,14 +199416,11 @@
     const effCo = company || rule.company || defaultEntryCompany();
     const datedPol = resolveStaffPolicyForDate(staffName, effCo, dStr);
     const datedRule = (datedPol && datedPol.rule) || rule;
-    const hasDatedGrace = Boolean(
-      (datedPol && datedPol.sourceScope === 'staff_timeline')
-        ? datedPol.hasStaffCustomGrace
-        : ((datedPol && datedPol.hasStaffCustomGrace) || (rule && rule.custom_grace_override))
-    );
     const types = getShiftTypes(effCo);
     const wk = attDateWeekdayInfo(dStr);
     const activeOv = (rule.shift_overrides || []).find(o => o && o.start_date <= dStr && dStr <= (o.end_date || o.start_date)) || null;
+    const matchedShiftWin = activeOv ? null : matchShiftTimelineAtDate(rule.shift_timeline, dStr);
+    const isCustomShiftOnDate = matchedShiftWin ? (matchedShiftWin.shift_id === 'custom') : (rule.shift_id === 'custom');
 
     let chosenShift = null;
     if (activeOv) {
@@ -194187,27 +199474,37 @@
           early_leave_grace_min: ovGraceOut
         });
       }
-    } else if (rule.shift_id === 'custom') {
+    } else if (isCustomShiftOnDate) {
+      const cSrc = matchedShiftWin || rule;
       const cGrace = parseRequiredGraceMin(datedRule.grace_min, 10, 180);
       chosenShift = normalizeShiftTypeObj({
         id: 'custom',
-        name: rule.custom_name || 'Custom Shift',
+        name: cSrc.custom_name || rule.custom_name || 'Custom Shift',
         short: 'Custom',
-        start_time: rule.custom_start,
-        end_time: rule.custom_end,
-        days: rule.custom_days,
+        start_time: cSrc.custom_start || rule.custom_start,
+        end_time: cSrc.custom_end || rule.custom_end,
+        days: cSrc.custom_days || rule.custom_days,
         grace_min: cGrace,
         early_leave_grace_min: parseRequiredGraceMin(datedRule.early_leave_grace_min, cGrace, 180),
         sat_diff_enabled: rule.sat_diff_enabled,
         sat_start_time: rule.sat_start_time,
         sat_end_time: rule.sat_end_time,
-        day_timings: rule.day_timings,
-        date_timings: rule.date_timings,
+        day_timings: cSrc.day_timings || rule.day_timings,
+        date_timings: cSrc.date_timings || rule.date_timings,
         tone: 'emerald'
       });
     } else {
-      const datedShift = resolveShiftAtDate(rule.shift_id, effCo, dStr);
-      const found = (datedShift ? normalizeShiftTypeObj(datedShift) : null) || types.find(t => t.id === rule.shift_id) || types[0];
+      let effShiftId = rule.shift_id;
+      if (matchedShiftWin) {
+        effShiftId = matchedShiftWin.shift_id;
+      } else if (resolveStaffShiftAssignment(staffName, effCo, { ruleOnly: true }).how === 'default') {
+        const datedBuDef = getBuDefaultShift(effCo, dStr);
+        if (datedBuDef && (datedBuDef.shift_code || datedBuDef.shift_id)) {
+          effShiftId = normalizeShiftCodeAlias(datedBuDef.shift_code || datedBuDef.shift_id);
+        }
+      }
+      const datedShift = resolveShiftAtDate(effShiftId, effCo, dStr);
+      const found = (datedShift ? normalizeShiftTypeObj(datedShift) : null) || types.find(t => t.id === effShiftId) || types[0];
       const polGraceIn = parseRequiredGraceMin(datedRule.grace_min, 10, 180);
       const polGraceOut = parseRequiredGraceMin(datedRule.early_leave_grace_min, polGraceIn, 180);
       chosenShift = Object.assign({}, found, {
@@ -194215,10 +199512,11 @@
         early_leave_grace_min: polGraceOut
       });
       const ownRule = hasExplicitStaffWorkRule(staffName, effCo);
-      if (ownRule && Array.isArray(rule.custom_days) && rule.use_custom_days) {
+      const useCurShiftCustoms = ownRule && (!matchedShiftWin || matchedShiftWin.shift_id === rule.shift_id);
+      if (useCurShiftCustoms && Array.isArray(rule.custom_days) && rule.use_custom_days) {
         chosenShift.days = rule.custom_days;
       }
-      if (ownRule && rule.use_custom_day_timings) {
+      if (useCurShiftCustoms && rule.use_custom_day_timings) {
         chosenShift.day_timings = normalizeDayTimingsMap(rule.day_timings, rule.sat_diff_enabled, rule.sat_start_time, rule.sat_end_time);
         // Company calendar presets (holidays, Ramadan, winter hours) live on the shift and still reach a person
         // with their own timings; the person's own dated exception for the same span wins. Preset copies the
@@ -199177,6 +204475,79 @@
     return /\b(driver|chauffeur|operat|loader|excavat|bulldozer|crusher|forklift|crane|captain|skipper|tractor|bobcat|mixer)\b/i.test(nm);
   }
 
+  // Driving licence and municipal health card are shown by role, never by industry: a canteen cook at a plant
+  // needs a health card and a holding company's chauffeur needs a licence. Stored values always stay visible.
+  // Office words that mean the role does not handle food or drive for work even when a trade word appears
+  // ("Delivery Manager", "Chef comptable", "F&B Cost Controller", "SQL Server DBA").
+  function _staffOfficeRoleRe() {
+    return /\b(manager|director|coordinator|controller|accountant|comptable|sales|commercial|marketing|administrator|admin|dba|analyst|planner|engineer|it|projet|chantier|d['’]\s*(é|e)quipe|de service|de bureau|sql)\b/i;
+  }
+
+  function _staffRestaurantCaptainRe() {
+    return /\b(restaurant|banquet|bell|f\s*&\s*b|bar)\b.*\bcaptain\b|\bcaptain\b.*\b(restaurant|banquet|waiters?|bar)\b|\bma[iî]tre d/i;
+  }
+
+  function doesStaffRoleNeedDrivingLicence(roleName) {
+    const nm = String(roleName || '').trim();
+    if (!nm) return false;
+    if (_staffRestaurantCaptainRe().test(nm)) return false;
+    if (/\bconducteur\s+de\s+(travaux|chantier)\b/i.test(nm)) return false;
+    const driverWord = /\b(drivers?|chauffeurs?|couriers?|riders?|valet|motorcyclist|livreurs?|coursiers?|conducteurs?|cariste|grutier|operators?|op[ée]rateurs?)\b/i.test(nm)
+      || /(سائق|سواق|شوفير|مشغل|عامل توصيل|ديليفري)/.test(nm);
+    const notOperatorDesk = !/\b(switchboard|telephone|phone|call|data|computer|system|tour|camera|cctv|pos|control|radio|sewing)\b/i.test(nm);
+    if (driverWord && notOperatorDesk) return true;
+    if (_staffOfficeRoleRe().test(nm)) return false;
+    if (/\b(delivery)\b/i.test(nm)) return true;
+    return doesStaffRoleOperateEquipment(nm);
+  }
+
+  function doesStaffRoleNeedHealthCard(roleName) {
+    const nm = String(roleName || '').trim();
+    if (!nm) return false;
+    if (/\b(server\s+admin\w*|sql\s+server|cost\s+controller|bender|fixer|steel)\b/i.test(nm)) return false;
+    if (_staffOfficeRoleRe().test(nm) && !/\b(f\s*&\s*b|food(\s*(&|and)\s*beverage)?|kitchen|restaurant|bar|banquet|catering|housekeeping)\s+(manager|director|supervisor)\b|\bexecutive\s+(chef|housekeeper)\b/i.test(nm)) return false;
+    if (_staffRestaurantCaptainRe().test(nm)) return true;
+    return /\b(cooks?|chefs?|commis|kitchen|stewards?|stewarding|waiters?|waitress(es)?|servers?|bartenders?|barman|barmaid|baristas?|sommeliers?|bar|restaurant|bakers?|bakery|butchers?|pastry|p[aâ]tissi(er|[eè]re)|confectioner|food|f\s*&\s*b|fnb|catering|caterers?|canteen|cafeteria|housekeeping|housekeepers?|room attendants?|room service|chambermaid|laundry|dishwashers?|busboys?|lifeguards?|cuisini(er|[eè]re)|serveur|serveuse|plongeur|boulanger|boucher|femme de chambre|gouvernante)\b/i.test(nm)
+      || /(طباخ|شيف|مطبخ|نادل|جرسون|خباز|حلواني|حلويات|ساقي|خدمة الغرف|مدبرة|عاملة تنظيف الغرف)/.test(nm);
+  }
+
+  function staffDrivingLicenceCategoryOptions() {
+    return [
+      ['', 'Not Specified'],
+      ['private', 'Private Car'],
+      ['public', 'Public (Taxi / Bus)'],
+      ['heavy', 'Truck / Heavy Vehicle'],
+      ['machinery', 'Construction Machinery'],
+      ['motorcycle', 'Motorcycle']
+    ];
+  }
+
+  // Known codes are stored lower-case; anything else (an import or API value such as "C") is kept as typed so a
+  // stored value is never blanked by a later save.
+  function normalizeDrivingLicenceCategory(v) {
+    const raw = String(v == null ? '' : v).trim();
+    const s = raw.toLowerCase();
+    return staffDrivingLicenceCategoryOptions().some(([k]) => k && k === s) ? s : raw;
+  }
+
+  function formatDrivingLicenceCategoryLabel(v) {
+    const code = normalizeDrivingLicenceCategory(v);
+    const hit = staffDrivingLicenceCategoryOptions().find(([k]) => k && k === code);
+    return hit ? hit[1] : code;
+  }
+
+  function setDrivingLicenceCategorySelectValue(el, rawVal) {
+    if (!el) return;
+    const v = normalizeDrivingLicenceCategory(rawVal);
+    if (el.tagName === 'SELECT' && v && !Array.from(el.options || []).some(o => o.value === v)) {
+      const opt = document.createElement('option');
+      opt.value = v;
+      opt.textContent = v;
+      el.appendChild(opt);
+    }
+    el.value = v;
+  }
+
   function doesStaffIdDocExpire(docKind, nationality) {
     const dk = String(docKind || '').trim().toLowerCase();
     if (dk && /^(passport|foreign_id|ikama|work_permit|residency(_permit)?)$/i.test(dk)) return true;
@@ -199224,6 +204595,10 @@
     window.__mfgDeriveArabicNationality = deriveArabicNationality;
     window.__mfgDoesStaffRoleOperateEquipment = doesStaffRoleOperateEquipment;
     window.__mfgDoesStaffIdDocExpire = doesStaffIdDocExpire;
+    window.__mfgDoesStaffRoleNeedDrivingLicence = doesStaffRoleNeedDrivingLicence;
+    window.__mfgDoesStaffRoleNeedHealthCard = doesStaffRoleNeedHealthCard;
+    window.__mfgStaffDrivingLicenceCategoryOptions = staffDrivingLicenceCategoryOptions;
+    window.__mfgFindLinkedStaffMemberForEmp = findLinkedStaffMemberForEmp;
   }
 
   function _complianceNormIso(raw) {
@@ -199270,7 +204645,7 @@
     return /^(submitted|renewal_submitted|receipt|in_progress|pending_renewal)$/.test(s) ? 'submitted' : '';
   }
 
-  const _HR_SYNC_COMPLIANCE_COLS = ['father_name', 'father_name_ar', 'full_name_ar', 'mother_name', 'mother_name_ar', 'dob', 'nationality', 'nationality_ar', 'reference', 'id_doc_kind', 'nssf_no', 'id_expiry_date', 'work_permit_no', 'work_permit_expiry', 'residency_no', 'residency_expiry', 'renewal_status', 'renewal_receipt_no', 'renewal_submitted_date'];
+  const _HR_SYNC_COMPLIANCE_COLS = ['father_name', 'father_name_ar', 'full_name_ar', 'mother_name', 'mother_name_ar', 'dob', 'birth_year', 'nationality', 'nationality_ar', 'reference', 'civil_registry_no', 'civil_registry_place', 'marital_status', 'id_doc_kind', 'nssf_no', 'id_expiry_date', 'work_permit_no', 'work_permit_expiry', 'residency_no', 'residency_expiry', 'renewal_status', 'renewal_receipt_no', 'renewal_submitted_date'];
 
   function syncHrComplianceFields(opts = {}) {
     const crKey = String((opts && opts.crKey) || '').trim();
@@ -199507,6 +204882,10 @@
     const wpExp = _complianceNormIso(s.work_permit_expiry || '');
     const resNo = String(s.residency_no || '').trim();
     const resExp = _complianceNormIso(s.residency_expiry || '');
+    const dlNo = String(s.driving_licence_no || '').trim();
+    const dlExp = _complianceNormIso(s.driving_licence_expiry || '');
+    const hcNo = String(s.health_card_no || '').trim();
+    const hcExp = _complianceNormIso(s.health_card_expiry || '');
     const renewalStatus = normalizeStaffRenewalStatus(s.renewal_status);
     const renewalReceiptNo = String(s.renewal_receipt_no || '').trim();
     const renewalSubmittedDate = _complianceNormIso(s.renewal_submitted_date || '');
@@ -199529,6 +204908,8 @@
       pushDoc('id_card', 'ID / Passport', s.reference || '', idExp);
       pushDoc('work_permit', 'Work Permit', wpNo, wpExp);
       pushDoc('residency', 'Residency', resNo, resExp);
+      pushDoc('driving_licence', 'Driving Licence', dlNo, dlExp);
+      pushDoc('health_card', 'Health Card', hcNo, hcExp);
     }
     docs.sort((a, b) => a.daysLeft - b.daysLeft);
     const urgent = docs.length ? docs[0] : null;
@@ -199550,26 +204931,45 @@
       underlyingTier = 'ok';
     }
     const isSubmittedRenewal = !explicitlyInactive && !allEmpsEnded && renewalStatus === 'submitted';
-    const tier = isSubmittedRenewal ? 'renewal_submitted' : underlyingTier;
+    // A General Security / MoL renewal receipt covers the ID, work permit and residency only. A driving licence or
+    // health card that is due keeps flagging the person even while that receipt is on file.
+    const actionableDocTier = t => t === 'expired' || t === 'critical_7' || t === 'due_30' || t === 'watch_60';
+    const isCredentialDoc = d => d && (d.kind === 'driving_licence' || d.kind === 'health_card');
+    const statutoryUrgent = docs.find(d => !isCredentialDoc(d)) || null;
+    const credentialDue = docs.find(d => isCredentialDoc(d) && actionableDocTier(d.tier)) || null;
+    const statutoryActionable = !explicitlyInactive && !allEmpsEnded
+      && (Boolean(statutoryUrgent && actionableDocTier(statutoryUrgent.tier)) || missingForeignPermit);
+    let tier = underlyingTier;
+    let effUrgent = urgent;
+    let effMinDays = minDays;
+    if (isSubmittedRenewal) {
+      if (credentialDue) {
+        tier = credentialDue.tier;
+        effUrgent = credentialDue;
+        effMinDays = credentialDue.daysLeft;
+      } else {
+        tier = 'renewal_submitted';
+      }
+    }
     let badgeText = '';
     if (tier === 'renewal_submitted') {
       badgeText = renewalReceiptNo ? `Renewal Submitted · #${renewalReceiptNo}` : 'Renewal Submitted';
     }
-    else if (tier === 'expired') badgeText = `Expired (${Math.abs(minDays)}d ago)`;
-    else if (tier === 'critical_7') badgeText = minDays === 0 ? `${urgent.label} due today` : `${urgent.label} ${minDays}d`;
-    else if (tier === 'due_30') badgeText = `${urgent.label} ${minDays}d`;
-    else if (tier === 'watch_60') badgeText = `${urgent.label} ${minDays}d`;
+    else if (tier === 'expired') badgeText = `Expired (${Math.abs(effMinDays)}d ago)`;
+    else if (tier === 'critical_7') badgeText = effMinDays === 0 ? `${effUrgent.label} due today` : `${effUrgent.label} ${effMinDays}d`;
+    else if (tier === 'due_30') badgeText = `${effUrgent.label} ${effMinDays}d`;
+    else if (tier === 'watch_60') badgeText = `${effUrgent.label} ${effMinDays}d`;
     else if (missingForeignPermit) badgeText = 'Missing Work Permit';
-    else if (tier === 'ok' && urgent) badgeText = `Valid (${urgent.daysLeft}d)`;
+    else if (tier === 'ok' && effUrgent) badgeText = `Valid (${effUrgent.daysLeft}d)`;
     else if (tier === 'inactive') badgeText = 'Inactive';
     const summaryText = tier === 'renewal_submitted'
       ? [
           renewalReceiptNo ? `Receipt #${renewalReceiptNo}` : 'Renewal receipt submitted',
           renewalSubmittedDate ? `Submitted ${fmtDateDMY(renewalSubmittedDate)}` : '',
-          urgent ? `${urgent.label}: ${fmtDateDMY(urgent.expiryDate)}` : (missingForeignPermit ? 'Pending permit issue' : '')
+          statutoryUrgent ? `${statutoryUrgent.label}: ${fmtDateDMY(statutoryUrgent.expiryDate)}` : (missingForeignPermit ? 'Pending permit issue' : '')
         ].filter(Boolean).join(' · ')
       : (tier === 'expired' || tier === 'critical_7' || tier === 'due_30' || tier === 'watch_60'
-          ? `${urgent.label}: ${fmtDateDMY(urgent.expiryDate)} (${minDays < 0 ? Math.abs(minDays) + 'd overdue' : minDays + 'd left'})`
+          ? `${effUrgent.label}: ${fmtDateDMY(effUrgent.expiryDate)} (${effMinDays < 0 ? Math.abs(effMinDays) + 'd overdue' : effMinDays + 'd left'})`
           : (missingForeignPermit ? `Nationality ${s.nationality || 'Foreign'}: missing Work Permit expiry` : badgeText));
     return {
       staffId: sid,
@@ -199584,6 +204984,10 @@
       workPermitExpiry: wpExp,
       residencyNo: resNo,
       residencyExpiry: resExp,
+      drivingLicenceNo: dlNo,
+      drivingLicenceExpiry: dlExp,
+      healthCardNo: hcNo,
+      healthCardExpiry: hcExp,
       renewalStatus,
       renewalReceiptNo,
       renewalSubmittedDate,
@@ -199591,8 +204995,9 @@
       critDays,
       warnDays,
       docs,
-      urgentDoc: urgent,
-      minDays,
+      urgentDoc: effUrgent,
+      minDays: effMinDays,
+      statutoryActionable,
       tier,
       isActionable: tier !== 'ok' && tier !== 'none' && tier !== 'inactive' && tier !== 'renewal_submitted',
       badgeText,
@@ -199604,7 +205009,8 @@
     const tKey = String(tier || 'all').trim() || 'all';
     if (!ev || ev.inactive) return tKey === 'all';
     if (tKey === 'all') return true;
-    if (tKey === 'renewal_submitted') return ev.tier === 'renewal_submitted';
+    // In renewal = a receipt is on file, even when a due licence / health card sets the person's tier.
+    if (tKey === 'renewal_submitted') return ev.tier === 'renewal_submitted' || normalizeStaffRenewalStatus(ev.renewalStatus) === 'submitted';
     if (ev.tier === 'renewal_submitted') return false;
     if (tKey === 'missing_permit') return ev.tier === 'missing_permit' || Boolean(ev.missingForeignPermit);
     if (tKey === 'actionable') return ev.tier !== 'ok' && ev.tier !== 'none' && ev.tier !== 'inactive' && ev.tier !== 'renewal_submitted';
@@ -200245,6 +205651,9 @@
         }
         if (smSeedIdx >= 0 && Array.isArray(SEED.records.staff_members)) {
           Object.assign(SEED.records.staff_members[smSeedIdx], smTarget);
+        }
+        if (Array.isArray(smTarget.attachments) && smTarget.attachments.length) {
+          syncRecordAttachmentsToDocumentVault('staff_members', smTarget);
         }
         pairs.push(['staff_members', Object.assign({}, smTarget)]);
 
@@ -201000,6 +206409,10 @@
     const cleanMotherAr = String((spec && (spec.motherNameArabic || spec.mother_name_ar)) || '').trim();
     const cleanIsoOpt = v => { const s = String(v || '').trim(); return (s && isValidStrictIsoCalendarDate(s)) ? s : ''; };
     const cleanDob = cleanIsoOpt(spec && spec.dob);
+    const cleanBirthYear = String((spec && (spec.birthYear || spec.birth_year)) || (cleanDob ? cleanDob.slice(0, 4) : '') || '').replace(/\D+/g, '').slice(0, 4);
+    const cleanCivilRegNo = String((spec && (spec.civilRegistryNumber || spec.civil_registry_no)) || '').trim();
+    const cleanCivilRegPlace = String((spec && (spec.civilRegistryPlace || spec.civil_registry_place)) || '').trim();
+    const cleanMaritalStatus = String((spec && (spec.maritalStatus || spec.marital_status)) || '').trim();
     const cleanNatRaw = String((spec && (spec.nationality || spec.nationalityLatin)) || '').trim();
     const cleanNat = (typeof window !== 'undefined' && window.MFG_CAP && cleanNatRaw) ? window.MFG_CAP.name(cleanNatRaw) : cleanNatRaw;
     const cleanNatAr = deriveArabicNationality(cleanNat, String((spec && (spec.nationalityArabic || spec.nationality_ar)) || '').trim());
@@ -201015,8 +206428,8 @@
       ? Object.assign({}, spec.idAttachment)
       : null;
     const idAtts = (Array.isArray(spec && spec.idAttachments) && spec.idAttachments.length)
-      ? spec.idAttachments.filter(a => a && typeof a === 'object' && a.name).map(a => Object.assign({}, a))
-      : (idAtt ? [idAtt] : []);
+      ? spec.idAttachments.filter(a => a && typeof a === 'object' && a.name).map(a => Object.assign({}, a, { is_id_doc: true, doc_scope: 'hr_id' }))
+      : (idAtt ? [Object.assign({}, idAtt, { is_id_doc: true, doc_scope: 'hr_id' })] : []);
     const mergeIdAtt = target => {
       if (!target || !idAtts.length) return;
       const list = Array.isArray(target.attachments) ? target.attachments.slice() : [];
@@ -201086,6 +206499,10 @@
       if (cleanMother) smRec.mother_name = cleanMother;
       if (cleanMotherAr) smRec.mother_name_ar = cleanMotherAr;
       if (cleanDob) smRec.dob = cleanDob;
+      if (cleanBirthYear) smRec.birth_year = cleanBirthYear;
+      if (cleanCivilRegNo) smRec.civil_registry_no = cleanCivilRegNo;
+      if (cleanCivilRegPlace) smRec.civil_registry_place = cleanCivilRegPlace;
+      if (cleanMaritalStatus) smRec.marital_status = cleanMaritalStatus;
       if (cleanNat) smRec.nationality = cleanNat;
       if (cleanNatAr) smRec.nationality_ar = cleanNatAr;
       if (cleanRef) smRec.reference = cleanRef;
@@ -201119,6 +206536,10 @@
         mother_name: cleanMother,
         mother_name_ar: cleanMotherAr,
         dob: cleanDob,
+        birth_year: cleanBirthYear,
+        civil_registry_no: cleanCivilRegNo,
+        civil_registry_place: cleanCivilRegPlace,
+        marital_status: cleanMaritalStatus,
         nationality: cleanNat,
         nationality_ar: cleanNatAr,
         id_doc_kind: cleanDocKind,
@@ -201219,6 +206640,10 @@
         mother_name: cleanMother,
         mother_name_ar: cleanMotherAr,
         dob: cleanDob,
+        birth_year: cleanBirthYear,
+        civil_registry_no: cleanCivilRegNo,
+        civil_registry_place: cleanCivilRegPlace,
+        marital_status: cleanMaritalStatus,
         nationality: cleanNat,
         nationality_ar: cleanNatAr,
         id_doc_kind: cleanDocKind,
@@ -201322,6 +206747,9 @@
       if (smSIdx >= 0) SEED.records.staff_members[smSIdx].enrolled_emp_id = empRec.id;
     }
 
+    if (Array.isArray(smRec.attachments) && smRec.attachments.length) {
+      syncRecordAttachmentsToDocumentVault('staff_members', smRec);
+    }
     SEED._staffMembersSeededRev = '';
     if (SEED._tableRev) {
       SEED._tableRev.staff_members = (SEED._tableRev.staff_members || 0) + 1;
@@ -203487,6 +208915,7 @@
                   <button type="button" class="btn kiosk-mini-btn" id="ssmNextStaffBtn" data-switch-staff="${esc(nextStaff.name)}" data-switch-staff-co="${esc(nextStaff.company || '')}">Next ›</button>
                 </div>
               ` : ''}
+              <button type="button" class="btn btn-sm btn-ghost-bar" id="ssmCareerBtn">${ic('history')} <span>Career &amp; Pay History</span></button>
               <button type="button" class="icon-btn" id="ssmCloseBtn" aria-label="Close">✕</button>
             </div>
           </div>
@@ -203921,7 +209350,10 @@
                       <div class="ssm-seg-pills">
                         ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${Number(draftGrace) === m ? 'active' : ''}" data-ssm-grace-chip="${m}">${m}m</button>`).join('')}
                       </div>
-                      <input type="number" id="ssmGraceMin" class="mono" min="0" max="180" step="1" value="${draftGrace}">
+                      <span class="pgm-grace-num ${[0, 5, 10, 15, 30].includes(Number(draftGrace)) ? '' : 'is-custom'}">
+                        <input type="number" id="ssmGraceMin" class="mono" min="0" max="180" step="1" inputmode="numeric" value="${draftGrace}">
+                        <span class="pgm-grace-unit mono" aria-hidden="true">m</span>
+                      </span>
                       <span class="muted" style="font-size:11px">min after start</span>
                     </div>
                   </div>
@@ -203931,7 +209363,10 @@
                       <div class="ssm-seg-pills">
                         ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${Number(draftEarlyGrace) === m ? 'active' : ''}" data-ssm-early-grace-chip="${m}">${m}m</button>`).join('')}
                       </div>
-                      <input type="number" id="ssmTopEarlyGraceMin" class="mono" min="0" max="180" step="1" value="${draftEarlyGrace}">
+                      <span class="pgm-grace-num ${[0, 5, 10, 15, 30].includes(Number(draftEarlyGrace)) ? '' : 'is-custom'}">
+                        <input type="number" id="ssmTopEarlyGraceMin" class="mono" min="0" max="180" step="1" inputmode="numeric" value="${draftEarlyGrace}">
+                        <span class="pgm-grace-unit mono" aria-hidden="true">m</span>
+                      </span>
                       <span class="muted" style="font-size:11px">min before end</span>
                     </div>
                   </div>
@@ -204463,6 +209898,21 @@
         }
       };
 
+      $('ssmCareerBtn')?.addEventListener('click', () => {
+        const targetNm = (entry && entry.name) || staffName || '';
+        const targetCo = (entry && entry.company) || (opts && opts.company) || '';
+        closeStaffScheduleModal();
+        const smHit = targetNm ? resolveStaffMember(targetNm, targetCo) : null;
+        if (smHit && smHit.id) {
+          showRecordInspector('staff_members', smHit.id, { scrollToId: 'inspStaffCareerBox' });
+          return;
+        }
+        const empPool = [].concat((STATE.customRecords && STATE.customRecords.employments) || [], (SEED && SEED.records && SEED.records.employments) || []).filter(x => x && !x.voided);
+        const empHit = empPool.find(x => norm(x.staff || '') === norm(targetNm) && (!targetCo || !x.company || norm(canonCompany(x.company)) === norm(canonCompany(targetCo)))) || empPool.find(x => norm(x.staff || '') === norm(targetNm));
+        if (empHit && empHit.id) {
+          showRecordInspector('employments', empHit.id, { scrollToId: 'inspStaffCareerBox' });
+        }
+      });
       $('ssmCloseBtn')?.addEventListener('click', closeStaffScheduleModal);
       $('ssmCancelBtn')?.addEventListener('click', closeStaffScheduleModal);
       modal.querySelectorAll('[data-switch-staff]').forEach(btn => {
@@ -208159,6 +213609,275 @@
     return { ok: true, businessesChanged, datesCarried, legacyRemoved, recalcRows, handKept, staffNow, holidays: nextItems.length };
   }
 
+  // Read-only: who loses a holiday day if applyCompanyHolidays(spec) runs now, and what that does to pay. It
+  // follows applyCompanyHolidays step by step (same businesses, the same people periods from the same ticks,
+  // the same dates carried to other businesses) and recalcHolidayAttendance row by row (rows up to today, the
+  // same protection test: hand-edited, closed month, rows without clock times are left). Each row that would be
+  // re-worked is worked out under the new selection on a throwaway swap of the stored selections, put back in
+  // `finally` before anything else runs. Dollar figures only for a seat that may see payroll dollars.
+  function computeHolidayLossImpact(spec) {
+    const out = {
+      year: '', remove: Boolean(spec && spec.remove), holidays: [], people: 0, pastRows: 0, handKept: 0,
+      closedKept: 0, futureDays: 0, gainDays: 0, showDollars: false, netUsd: 0
+    };
+    if (!spec) return out;
+    const allowed = allowedCompanyNames();
+    const companies = (spec.companies || []).filter(co => co && (!allowed.length || allowed.some(n => norm(n) === norm(co))));
+    if (!companies.length) return out;
+    const year = String(Number(spec.year) || Number(todayISO().slice(0, 4)));
+    out.year = year;
+    const nextItems = spec.remove ? [] : normalizeHolidayItems((spec.rows || []).filter(r => r && r.on));
+    const staffOn = spec.staffOn || {};
+    const today = todayISO();
+    const yday = shiftCalAddDays(today, -1);
+    const staffFrom = /^\d{4}-\d{2}-\d{2}$/.test(String(spec.staffFrom || '')) ? String(spec.staffFrom) : today;
+    const plans = [];
+    companies.forEach(co => {
+      const prev = getCompanyHolidayConfig(co);
+      let people = prev.people;
+      Object.keys(staffOn).forEach(k => {
+        const cut = k.indexOf('|');
+        if (cut < 0 || norm(k.slice(0, cut)) !== norm(co)) return;
+        const sk = norm(k.slice(cut + 1));
+        if (!sk) return;
+        const open = holidayPeopleOpen(people[sk]);
+        if (staffOn[k] && !open) people = holidayPeopleStart(people, sk, staffFrom);
+        else if (!staffOn[k] && open) people = holidayPeopleStop(people, sk, yday);
+      });
+      const years = Object.assign({}, prev.years);
+      if (nextItems.length) years[year] = nextItems;
+      else delete years[year];
+      plans.push({ co, prevPeople: prev.people, nextPeople: people, prevYears: prev.years, nextYears: years });
+    });
+    // Dates changed in the dialog are carried to the other businesses observing that holiday (as applyCompanyHolidays does).
+    const movedHols = new Set((spec.rows || []).filter(r => r && r.on && r.moved && r.hol).map(r => String(r.hol)));
+    if (!spec.remove && movedHols.size) {
+      const byHol = new Map(nextItems.filter(it => movedHols.has(it.hol)).map(it => [it.hol, it]));
+      const wsC = ensureWorkSchedulesState();
+      Object.keys(wsC.companyPolicyDefaults || {}).forEach(coKey => {
+        const entry = wsC.companyPolicyDefaults[coKey];
+        if (!entry || typeof entry !== 'object' || !entry.holidays) return;
+        const coName = String(entry.company || coKey);
+        if (companies.some(c => norm(c) === norm(coName))) return;
+        if (allowed.length && !allowed.some(n => norm(n) === norm(coName))) return;
+        const cfg = getCompanyHolidayConfig(coName);
+        const cur = cfg.years[year] || [];
+        let moved = false;
+        const upd = cur.map(it => {
+          const src = byHol.get(it.hol);
+          if (src && (src.start_date !== it.start_date || src.end_date !== it.end_date)) {
+            moved = true;
+            return Object.assign({}, it, { start_date: src.start_date, end_date: src.end_date });
+          }
+          return it;
+        });
+        if (moved) plans.push({ co: coName, prevPeople: cfg.people, nextPeople: cfg.people, prevYears: cfg.years, nextYears: Object.assign({}, cfg.years, { [year]: upd }) });
+      });
+    }
+    const allItems = years => {
+      const a = [];
+      Object.keys(years || {}).forEach(y => (years[y] || []).forEach(it => a.push(it)));
+      return a;
+    };
+    const firstCovering = (items, d) => items.find(w => w.start_date <= d && d <= w.end_date) || null;
+    const nameByKey = new Map();
+    getKioskStaffDirectory({ includeEnded: true, lite: true, allIndustries: true }).forEach(s => {
+      if (s && s.name) nameByKey.set(`${norm(s.company)}|${norm(s.name)}`, String(s.name).trim());
+    });
+    const groups = new Map();
+    const lossByCo = new Map();
+    const gainByCo = new Map();
+    const personSeen = new Set();
+    plans.forEach(p => {
+      const coN = norm(p.co);
+      const prevAll = allItems(p.prevYears);
+      const nextAll = allItems(p.nextYears);
+      const losses = lossByCo.get(coN) || new Map();
+      lossByCo.set(coN, losses);
+      Object.keys(p.prevPeople || {}).forEach(sk => {
+        const pp = p.prevPeople[sk];
+        const np = p.nextPeople[sk];
+        prevAll.forEach(it => {
+          for (let d = it.start_date, guard = 0; d && d <= it.end_date && guard < 400; d = shiftCalAddDays(d, 1), guard++) {
+            const lk = `${sk}|${d}`;
+            if (losses.has(lk) || !holidayPeopleReceiveOn(pp, d)) continue;
+            if (holidayPeopleReceiveOn(np, d) && nextAll.some(w => w.start_date <= d && d <= w.end_date)) continue;
+            const hit = firstCovering(prevAll, d) || it;
+            const gk = `${coN}|${hit.hol}|${hit.start_date}|${hit.end_date}`;
+            let g = groups.get(gk);
+            if (!g) {
+              g = { company: p.co, hol: hit.hol, name: hit.name, start_date: hit.start_date, end_date: hit.end_date, people: new Map(), pastDays: 0, futureDays: 0 };
+              groups.set(gk, g);
+            }
+            let person = g.people.get(sk);
+            if (!person) {
+              person = { key: sk, name: nameByKey.get(`${coN}|${sk}`) || sk, pastDays: 0, futureDays: 0, usd: 0 };
+              g.people.set(sk, person);
+            }
+            losses.set(lk, { g, person });
+            personSeen.add(`${coN}|${sk}`);
+            if (d <= today) { g.pastDays++; person.pastDays++; }
+            else { g.futureDays++; person.futureDays++; out.futureDays++; }
+          }
+        });
+      });
+      // Days gained in the same apply (a date moved or added): the real recalculation re-works those rows too,
+      // so they count in the rows and the pay total (not in the list of people losing a day).
+      const gains = gainByCo.get(coN) || new Set();
+      gainByCo.set(coN, gains);
+      Object.keys(p.nextPeople || {}).forEach(sk => {
+        const pp = p.prevPeople[sk];
+        const np = p.nextPeople[sk];
+        nextAll.forEach(it => {
+          for (let d = it.start_date, guard = 0; d && d <= it.end_date && guard < 400; d = shiftCalAddDays(d, 1), guard++) {
+            const lk = `${sk}|${d}`;
+            if (gains.has(lk) || !holidayPeopleReceiveOn(np, d)) continue;
+            if (holidayPeopleReceiveOn(pp, d) && prevAll.some(w => w.start_date <= d && d <= w.end_date)) continue;
+            gains.add(lk);
+            out.gainDays++;
+          }
+        });
+      });
+    });
+    out.people = personSeen.size;
+    // Attendance already recorded on a lost day: the rows recalcHolidayAttendance would re-work.
+    const attRows = (SEED && SEED.records && SEED.records.attendance) || [];
+    const customAttIds = new Set(((STATE.customRecords && STATE.customRecords.attendance) || []).map(x => x && String(x.id || '').trim()).filter(Boolean));
+    const queued = [];
+    const coNameByN = new Map(plans.map(p => [norm(p.co), p.co]));
+    if (lossByCo.size) {
+      for (let i = 0; i < attRows.length; i++) {
+        const a = attRows[i];
+        if (!a || a.voided || !a.staff) continue;
+        const coN = norm(a.company || 'WTC');
+        const losses = lossByCo.get(coN);
+        const gains = gainByCo.get(coN);
+        if ((!losses || !losses.size) && (!gains || !gains.size)) continue;
+        const d = String(a.set_date || a.rep_date || a.date || '').slice(0, 10);
+        if (!d || d > today) continue;
+        const lk = `${norm(a.staff)}|${d}`;
+        const hit = (losses && losses.get(lk)) || ((gains && gains.has(lk)) ? { g: { company: coNameByN.get(coN) || a.company }, person: null } : null);
+        if (!hit) continue;
+        const coName = hit.g.company;
+        const prot = isAttendanceProtectedFromShiftBackfill(a, customAttIds, coName, d);
+        if (prot === 'hand_owned') { out.handKept++; continue; }
+        if (prot === 'skip_closed') { out.closedKept++; continue; }
+        if (prot) continue;
+        out.pastRows++;
+        queued.push({ a, d, coName, person: hit.person });
+      }
+    }
+    out.showDollars = Boolean(canViewPayrollDollarAmounts());
+    if (out.showDollars && queued.length) {
+      queued.forEach(q => {
+        q.prof = getStaffContractProfile(q.a.staff, q.a.company || q.coName, q.d);
+        q.oldImp = computeAttendanceRowDollarImpact(q.a, q.prof);
+      });
+      const wsS = ensureWorkSchedulesState();
+      const saved = [];
+      try {
+        plans.forEach(p => {
+          const k = norm(p.co);
+          if (saved.some(s => s.k === k)) return;
+          const had = Object.prototype.hasOwnProperty.call(wsS.companyPolicyDefaults, k);
+          const prevEntry = wsS.companyPolicyDefaults[k];
+          saved.push({ k, had, prevEntry });
+          const base = (prevEntry && typeof prevEntry === 'object') ? prevEntry : (prevEntry ? { group_id: String(prevEntry) } : {});
+          wsS.companyPolicyDefaults[k] = Object.assign({}, base, {
+            company: base.company || p.co,
+            holidays: { years: p.nextYears, people: p.nextPeople, updated_at: String((base.holidays && base.holidays.updated_at) || '') }
+          });
+        });
+        _holidayCfgRev = (_holidayCfgRev || 0) + 1;
+        _TIME24_WS_REV++;
+        queued.forEach(q => {
+          const a = q.a;
+          const co = a.company || q.coName;
+          const shiftOnDate = resolveStaffShiftForDate(a.staff, co, q.d);
+          const schedH = shiftOnDate.isWorkday ? Number(shiftOnDate.hours || 8) : 0;
+          const inT = fmtAttClockTime(a.in_time || a.check_in || '');
+          const outT = fmtAttClockTime(a.out_time || a.check_out || '');
+          const evalRes = evaluateShiftPunchTiming(a.staff, co, q.d, inT, outT);
+          const isPaired = Boolean(inT && outT);
+          const workedH = evalRes.workedHours;
+          const otH = isPaired ? evalRes.overtimeHours : 0;
+          const penLeaveDays = Number(evalRes.penaltyLeaveDays || 0);
+          const ltH = penLeaveDays > 0 ? 0 : Number(evalRes.lateHours || 0);
+          const effType = otH > 0 ? 'Overtime' : (penLeaveDays >= 1 ? 'Absence' : (penLeaveDays >= 0.5 ? 'Half Day' : (ltH > 0 ? 'Lateness' : 'Present')));
+          const effTally = otH > 0 ? otH : (penLeaveDays > 0 ? penLeaveDays : (ltH > 0 ? ltH : workedH));
+          const simRow = Object.assign({}, a, {
+            shift_id: shiftOnDate.id,
+            shift_label: shiftOnDate.badgeLabel,
+            scheduled_start: shiftOnDate.start_time,
+            scheduled_end: shiftOnDate.end_time,
+            scheduled_hours: schedH,
+            worked_hours: workedH,
+            regular_hours: isPaired ? evalRes.regularHours : (workedH > 0 ? Math.min(schedH, workedH) : 0),
+            overtime_hours: otH,
+            unapproved_ot_hours: isPaired ? evalRes.unapprovedOtHours : 0,
+            late_hours: ltH,
+            raw_late_hours: Number(evalRes.rawLateHours || 0),
+            raw_late_min: Number(evalRes.rawLateMin || 0),
+            leave_days: penLeaveDays,
+            type: effType,
+            status: effType,
+            tally: effTally
+          });
+          syncAttRowAuditFromEvalRes(simRow, evalRes, { isPaired, penaltyLeaveDays: penLeaveDays });
+          delete simRow._attDollarImpactCacheKey;
+          const newImp = computeAttendanceRowDollarImpact(simRow, q.prof);
+          const delta = round2(Number(newImp.netImpactUsd || 0) - Number(q.oldImp.netImpactUsd || 0));
+          if (q.person) q.person.usd = round2(q.person.usd + delta);
+          out.netUsd = round2(out.netUsd + delta);
+        });
+      } finally {
+        saved.forEach(s => {
+          if (s.had) wsS.companyPolicyDefaults[s.k] = s.prevEntry;
+          else delete wsS.companyPolicyDefaults[s.k];
+        });
+        _holidayCfgRev = (_holidayCfgRev || 0) + 1;
+        _TIME24_WS_REV++;
+      }
+    }
+    out.holidays = Array.from(groups.values())
+      .map(g => Object.assign({}, g, { people: Array.from(g.people.values()).sort((x, y) => x.name.localeCompare(y.name)) }))
+      .sort((x, y) => x.start_date.localeCompare(y.start_date) || x.company.localeCompare(y.company));
+    return out;
+  }
+
+  // Source text is English; the i18n engine translates it in place (AR / FR). Staff, business and holiday names
+  // (a holiday name can be typed by hand) are never translated.
+  function renderHolidayLossImpactHtml(impact) {
+    const multiCo = new Set(impact.holidays.map(h => norm(h.company))).size > 1;
+    const coTag = co => (multiCo && co) ? ` <span class="att-del-imp-co" data-no-i18n="1">${esc(co)}</span>` : '';
+    const countLine = (label, val, cls = '') => `<div class="${cls}"><span>${label}</span> <strong class="att-del-imp-n mono">${val}</strong></div>`;
+    const span = h => (h.start_date === h.end_date ? fmtDateDMY(h.start_date) : `${fmtDateDMY(h.start_date)} - ${fmtDateDMY(h.end_date)}`);
+    const NAME_CAP = 24;
+    const groupsHtml = impact.holidays.map(h => {
+      const shown = h.people.slice(0, NAME_CAP);
+      const more = h.people.length - shown.length;
+      return `
+        <div class="att-del-imp-grp">
+          <div class="att-del-imp-to"><strong data-no-i18n="1">${esc(h.name)}</strong> <span class="mono" data-no-i18n="1">${esc(span(h))}</span>${coTag(h.company)}</div>
+          <div class="att-del-imp-names">${shown.map(pp => `<span class="att-del-imp-name" data-no-i18n="1">${esc(pp.name)}${(impact.showDollars && Math.abs(pp.usd) >= 0.005) ? ` <b class="mono">${esc(fmtSignedUSD(pp.usd))}</b>` : ''}</span>`).join('')}${more > 0 ? `<span class="att-del-imp-more"><span>More:</span> <b class="mono">${fmtNum(more)}</b></span>` : ''}</div>
+        </div>`;
+    }).join('');
+    const notes = [];
+    if (impact.pastRows > 0) notes.push(countLine('Past attendance rows re-worked:', fmtNum(impact.pastRows), 'att-del-imp-note'));
+    if (impact.showDollars && impact.pastRows > 0) notes.push(countLine('Pay change on those rows:', esc(fmtSignedUSD(impact.netUsd)), 'att-del-imp-note is-def'));
+    // (rows and pay above include days gained in the same apply; the names list only who loses a day)
+    if (impact.handKept > 0) notes.push(countLine('Rows edited by hand stay as they are:', fmtNum(impact.handKept), 'att-del-imp-note'));
+    if (impact.closedKept > 0) notes.push(countLine('Rows in a closed payroll month stay as they are:', fmtNum(impact.closedKept), 'att-del-imp-note'));
+    if (impact.futureDays > 0) notes.push(countLine('Upcoming holiday days taken away:', fmtNum(impact.futureDays), 'att-del-imp-note'));
+    if (impact.gainDays > 0) notes.push(countLine('Holiday days gained in this change:', fmtNum(impact.gainDays), 'att-del-imp-note'));
+    return `
+      ${countLine('Staff losing a holiday:', fmtNum(impact.people), 'att-del-imp-head')}
+      ${groupsHtml}
+      ${notes.join('')}
+      <div class="att-del-imp-hint">Click again to confirm</div>
+    `;
+  }
+
   const SHIFT_CAL_PRESETS = [
     { id: 'holidays', label: 'Public Holidays & Eids', sub: 'One list, chosen per business and person', kind: 'closed' },
     { id: 'ramadan', label: 'Ramadan Hours', sub: 'Shorter days for the month', kind: 'hours', shortenBy: 2 },
@@ -208799,7 +214518,8 @@
       const chosen = buList.filter(co => st.companies.has(co));
       const staff = staffNow();
       const today = todayISO();
-      const next = normalizeHolidayItems(st.rows.filter(r => r.on));
+      // While Remove is armed the counts below are what the removal does (the year's selection goes).
+      const next = st.removeArmed ? [] : normalizeHolidayItems(st.rows.filter(r => r.on));
       const inAny = (items, d) => items.some(w => w.start_date <= d && d <= w.end_date);
       const perCo = new Map();
       const yday = shiftCalAddDays(today, -1);
@@ -208822,6 +214542,9 @@
       });
       let recalcAtt = 0;
       let handAtt = 0;
+      // Same protection test as recalcHolidayAttendance (and the armed preview): hand-edited rows are kept,
+      // closed-month rows and rows without clock times are not re-worked.
+      const customAttIds = new Set(((STATE.customRecords && STATE.customRecords.attendance) || []).map(x => x && String(x.id || '').trim()).filter(Boolean));
       ((SEED && SEED.records && SEED.records.attendance) || []).forEach(a => {
         if (!a || a.voided || !a.staff) return;
         const c = perCo.get(norm(a.company || 'WTC'));
@@ -208832,13 +214555,15 @@
         const before = holidayPeopleReceiveOn(c.prevPeople[sk], d) && inAny(c.prevAll, d);
         const after = holidayPeopleReceiveOn(c.nextPeople[sk], d) && inAny(c.nextAll, d);
         if (before === after) return;
-        if (a.modified_by) handAtt++;
-        else recalcAtt++;
+        const prot = isAttendanceProtectedFromShiftBackfill(a, customAttIds, a.company || 'WTC', d);
+        if (prot === 'hand_owned') handAtt++;
+        else if (!prot) recalcAtt++;
       });
       const days = next.reduce((acc, r) => acc + Math.max(1, Math.round((Date.parse(`${r.end_date}T00:00:00Z`) - Date.parse(`${r.start_date}T00:00:00Z`)) / 86400000) + 1), 0);
-      // Other businesses that observe a holiday whose date differs from the one shown here: their date follows.
+      // Other businesses that observe a holiday whose date differs from the one shown here: their date follows
+      // (never on Remove, which carries no date).
       const group = groupHolidayItemsForYear(st.year);
-      const movedRows = st.rows.filter(r => r.on && r.hol && (r.start_date !== r.loaded_start || r.end_date !== r.loaded_end));
+      const movedRows = st.removeArmed ? [] : st.rows.filter(r => r.on && r.hol && (r.start_date !== r.loaded_start || r.end_date !== r.loaded_end));
       const carried = new Set();
       const ws = ensureWorkSchedulesState().companyPolicyDefaults || {};
       const allowed = allowedCompanyNames();
@@ -209085,11 +214810,11 @@
           </div>
           <div class="modal-foot" style="justify-content:space-between">
             <div>
-              ${canWrite ? `<button type="button" class="btn btn-danger-outline${st.removeArmed ? ' armed' : ''}" id="scpRemoveBtn" data-ui-tip="Remove This Preset">${ic('trash')}<span>${st.removeArmed ? 'Confirm Remove' : 'Remove This Preset'}</span></button>` : ''}
+              ${canWrite ? `<button type="button" class="btn btn-danger-outline${st.removeArmed ? ' armed' : ''}" id="scpRemoveBtn" data-ui-tip="Remove This Preset"${st.removeArmed ? ' data-armed="1"' : ''}>${ic('trash')}<span>${st.removeArmed ? 'Confirm Remove' : 'Remove This Preset'}</span></button>` : ''}
             </div>
             <div style="display:flex;gap:8px">
               <button type="button" class="btn" id="scpCancelBtn">Cancel</button>
-              ${canWrite ? `<button type="button" class="btn btn-primary" id="scpApplyBtn">${st.confirmArmed ? 'Confirm and Apply' : (isHol ? 'Apply Holidays' : 'Apply to Shifts')}</button>` : '<span class="muted">View only: your seat cannot change shifts</span>'}
+              ${canWrite ? `<button type="button" class="btn btn-primary" id="scpApplyBtn"${st.confirmArmed ? ' data-armed="1"' : ''}>${st.confirmArmed ? 'Confirm and Apply' : (isHol ? 'Apply Holidays' : 'Apply to Shifts')}</button>` : '<span class="muted">View only: your seat cannot change shifts</span>'}
             </div>
           </div>
         </div>`;
@@ -209103,6 +214828,20 @@
       const nextStaffBox = modal.querySelector('.scp-staff');
       if (nextBody && keepBodyTop) nextBody.scrollTop = keepBodyTop;
       if (nextStaffBox && keepStaffTop) nextStaffBox.scrollTop = keepStaffTop;
+      // Armed Apply / Remove on holidays: who loses a holiday day, and what that does to pay, before the second click.
+      if (isHol && canWrite && (st.confirmArmed || st.removeArmed)) {
+        const armedBtn = st.removeArmed ? $('scpRemoveBtn') : $('scpApplyBtn');
+        let imp = null;
+        try {
+          imp = computeHolidayLossImpact(holidaySpecNow(st.removeArmed));
+        } catch (err) {
+          console.warn('[holiday impact] preview not worked out', err);
+        }
+        if (window.__MFG_HEADLESS_TEST) window.__lastHolidayLossImpact = imp;
+        if (armedBtn && imp && imp.people > 0) {
+          showArmedImpactPop(armedBtn, renderHolidayLossImpactHtml(imp), { wide: true, kind: 'holiday' });
+        }
+      }
     };
 
     const readInputs = () => {
@@ -209124,6 +214863,13 @@
       if ($('scpFixedEnd')) st.fixedEnd = normalize24hClockTime($('scpFixedEnd').value, st.fixedEnd);
     };
 
+    // The exact spec Apply / Remove hands to applyCompanyHolidays; the armed preview reads the same one.
+    const holidaySpecNow = remove => {
+      const companies = buList.filter(co => st.companies.has(co));
+      const rowsOut = st.rows.map(r => Object.assign({}, r, { moved: Boolean(r.hol) && (r.start_date !== r.loaded_start || r.end_date !== r.loaded_end) }));
+      return { year: st.year, rows: rowsOut, companies, staffOn: Object.assign({}, st.staffOn), staffFrom: st.staffFrom, remove: Boolean(remove) };
+    };
+
     const runApply = remove => {
       readInputs();
       if (st.presetId === 'holidays') {
@@ -209131,13 +214877,12 @@
           toast('Tick at least one date', 'warn');
           return;
         }
-        const companies = buList.filter(co => st.companies.has(co));
-        if (!companies.length) {
+        const hSpec = holidaySpecNow(remove);
+        if (!hSpec.companies.length) {
           toast('Choose at least one business', 'warn');
           return;
         }
-        const rowsOut = st.rows.map(r => Object.assign({}, r, { moved: Boolean(r.hol) && (r.start_date !== r.loaded_start || r.end_date !== r.loaded_end) }));
-        const res = applyCompanyHolidays({ year: st.year, rows: rowsOut, companies, staffOn: Object.assign({}, st.staffOn), staffFrom: st.staffFrom, remove: Boolean(remove) });
+        const res = applyCompanyHolidays(hSpec);
         if (!res.ok) {
           toast(res.error || 'Could not apply the preset', 'err');
           return;
@@ -209313,6 +215058,11 @@
       $('scpApplyBtn')?.addEventListener('click', () => {
         if (!st.confirmArmed) {
           readInputs();
+          // Nothing ticked: Apply would be refused on the second click, so do not arm (or preview a loss) at all.
+          if (st.presetId === 'holidays' && !st.rows.some(r => r.on)) {
+            toast('Tick at least one date', 'warn');
+            return;
+          }
           st.confirmArmed = true;
           st.removeArmed = false;
           render();
@@ -212684,6 +218434,94 @@
     let draftWorkDays = base.working_days;
     let draftNoOut = base.no_clock_out_rule;
     let draftPerks = Array.isArray(base.perks) ? base.perks.slice() : [];
+    // Perk amounts: the stored dated list, the edits typed in this dialog (keyed by perk) and the date they start.
+    const draftPerkRatesStored = normalizePerkRateList(base.perk_rates);
+    let draftPerkEdits = {};
+    let draftPerkFrom = `${todayISO().slice(0, 7)}-01`;
+    const perkAmtWant = perk => {
+      const k = norm(perk);
+      if (draftPerkEdits[k]) return draftPerkEdits[k];
+      const r = perkRateAt(draftPerkRatesStored, perk, draftPerkFrom);
+      return r ? { basis: r.basis, usd: r.usd, lbp: r.lbp } : { basis: 'none', usd: 0, lbp: 0 };
+    };
+    // Rows: the ticked cash perks, plus any perk that still has an amount running or scheduled after it was
+    // unticked (people with their own tick keep being paid, so the amount must stay visible to be stopped).
+    const pgmAmountPerks = () => {
+      const out = draftPerks.filter(p => isCashPerk(p));
+      const todayIso = todayISO();
+      draftPerkRatesStored.forEach(r => {
+        if ((!r.end_date || r.end_date >= todayIso) && isCashPerk(r.perk) && !out.some(p => norm(p) === norm(r.perk))) out.push(r.perk);
+      });
+      return out;
+    };
+    const renderPgmPerkAmountsHtml = () => {
+      if (!canViewPayrollDollarAmounts()) return '';
+      const cashPerks = pgmAmountPerks();
+      if (!cashPerks.length) return '';
+      const todayIso = todayISO();
+      const monthStart = `${todayIso.slice(0, 7)}-01`;
+      const dis = isRo ? ' disabled' : '';
+      const rowsHtml = cashPerks.map(p => {
+        const w = perkAmtWant(p);
+        const off = w.basis !== 'day' && w.basis !== 'month';
+        const curNow = perkRateAt(draftPerkRatesStored, p, todayIso);
+        const nextUp = draftPerkRatesStored
+          .filter(r => norm(r.perk) === norm(p) && r.start_date > todayIso)
+          .sort((a, b) => a.start_date.localeCompare(b.start_date))[0];
+        const nowHtml = [
+          curNow
+            ? `${perkRateHtml(curNow)} <span>Since</span> <span class="mono" data-no-i18n>${esc(fmtDateDMY(curNow.start_date))}</span>`
+            : '<span>Not Paid Today</span>',
+          nextUp
+            ? `${perkRateHtml(nextUp)} <span>From</span> <span class="mono" data-no-i18n>${esc(fmtDateDMY(nextUp.start_date))}</span>`
+            : ''
+        ].filter(Boolean).join(' · ');
+        const pill = (val, lbl) => `<button type="button" class="kiosk-qchip ${w.basis === val || (val === 'none' && off) ? 'active' : ''}" data-pgm-perk-basis="${esc(p)}" data-basis="${val}"${dis}>${lbl}</button>`;
+        const inpDis = dis || (off ? ' disabled' : '');
+        return `<tr data-pgm-perk-row="${esc(p)}">
+          <td class="pgm-perk-amt-name">${esc(p)}${draftPerks.some(x => norm(x) === norm(p)) ? '' : ' <span class="pgm-perk-amt-off">Not Ticked</span>'}</td>
+          <td><div class="ssm-seg-pills">${pill('none', 'Not Paid')}${pill('day', 'Per Day Worked')}${pill('month', 'Per Month')}</div></td>
+          <td class="r"><input type="number" class="mono" min="0" step="0.01" inputmode="decimal" data-pgm-perk-usd="${esc(p)}" value="${off || !w.usd ? '' : esc(String(w.usd))}" placeholder="0.00" aria-label="Amount in USD"${inpDis}></td>
+          <td class="r"><input type="number" class="mono" min="0" step="1000" inputmode="numeric" data-pgm-perk-lbp="${esc(p)}" value="${off || !w.lbp ? '' : esc(String(w.lbp))}" placeholder="0" aria-label="Amount in LBP"${inpDis}></td>
+          <td class="pgm-perk-amt-now">${nowHtml}</td>
+        </tr>`;
+      }).join('');
+      return `<div class="pgm-perk-amounts" id="pgmPerkAmounts">
+        <div class="pgm-perk-amt-head">
+          <div class="pgm-perk-amt-title">
+            <strong>Perk Amounts</strong>
+            <span class="muted">Paid in payroll per day worked (absences, leave, days off and holidays are not paid) or per month. A new amount starts on the date here; months before it keep what they had.</span>
+          </div>
+          <div class="ssm-field" style="margin:0">
+            <label for="pgmPerkFrom">Amounts Start</label>
+            <input type="date" id="pgmPerkFrom" value="${esc(draftPerkFrom)}" min="${monthStart}"${dis}>
+          </div>
+        </div>
+        <div class="pgm-perk-amt-wrap">
+          <table class="pgm-perk-amt-table">
+            <thead><tr><th>Perk</th><th>Paid</th><th class="r">USD</th><th class="r">LBP</th><th>Now</th></tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      </div>`;
+    };
+    // The amounts typed in the table: an edit is kept only when it differs from what the row showed.
+    const syncPgmPerkAmountsDom = () => {
+      if (!modal) return;
+      // Inputs are compared with the date they were drawn for, then the date is read.
+      modal.querySelectorAll('[data-pgm-perk-usd]').forEach(inp => {
+        const p = inp.getAttribute('data-pgm-perk-usd') || '';
+        const lbpInp = Array.from(modal.querySelectorAll('[data-pgm-perk-lbp]')).find(x => x.getAttribute('data-pgm-perk-lbp') === p);
+        const w = perkAmtWant(p);
+        if (w.basis !== 'day' && w.basis !== 'month') return;
+        const usd = Math.max(0, round2(Number(inp.value) || 0));
+        const lbp = Math.max(0, Math.round(Number(lbpInp ? lbpInp.value : 0) || 0));
+        if (usd !== round2(Number(w.usd) || 0) || lbp !== Math.round(Number(w.lbp) || 0)) {
+          draftPerkEdits[norm(p)] = { basis: w.basis, usd, lbp };
+        }
+      });
+      if ($('pgmPerkFrom') && /^\d{4}-\d{2}-\d{2}$/.test($('pgmPerkFrom').value)) draftPerkFrom = $('pgmPerkFrom').value;
+    };
     let draftCustomPerkInp = '';
     let draftTone = base.tone || 'emerald';
     let draftVersions = normalizePolicyTimelineList(base.versions);
@@ -212971,7 +218809,10 @@
                     <div class="ssm-seg-pills">
                       ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${draftGraceMin === m ? 'active' : ''}" data-pgm-grace-in="${m}">${m}m</button>`).join('')}
                     </div>
-                    <input type="number" id="pgmGrace" class="mono" min="0" max="180" step="1" value="${draftGraceMin}">
+                    <span class="pgm-grace-num ${[0, 5, 10, 15, 30].includes(Number(draftGraceMin)) ? '' : 'is-custom'}">
+                      <input type="number" id="pgmGrace" class="mono" min="0" max="180" step="1" inputmode="numeric" value="${draftGraceMin}">
+                      <span class="pgm-grace-unit mono" aria-hidden="true">m</span>
+                    </span>
                     <span class="muted" style="font-size:11px">min after shift start</span>
                   </div>
                 </div>
@@ -212981,7 +218822,10 @@
                     <div class="ssm-seg-pills">
                       ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${draftEarlyGraceMin === m ? 'active' : ''}" data-pgm-grace-out="${m}">${m}m</button>`).join('')}
                     </div>
-                    <input type="number" id="pgmEarlyGrace" class="mono" min="0" max="180" step="1" value="${draftEarlyGraceMin}">
+                    <span class="pgm-grace-num ${[0, 5, 10, 15, 30].includes(Number(draftEarlyGraceMin)) ? '' : 'is-custom'}">
+                      <input type="number" id="pgmEarlyGrace" class="mono" min="0" max="180" step="1" inputmode="numeric" value="${draftEarlyGraceMin}">
+                      <span class="pgm-grace-unit mono" aria-hidden="true">m</span>
+                    </span>
                     <span class="muted" style="font-size:11px">min before shift end</span>
                   </div>
                 </div>
@@ -213183,9 +219027,11 @@
               <div class="ssm-perks-studio-grid">
                 ${perkCatalog.map(p => {
                   const isOn = draftPerks.some(x => norm(x) === norm(p.id));
-                  return `<button type="button" class="ssm-perk-chip ${isOn ? 'active' : ''}" data-pgm-perk="${esc(p.id)}" aria-pressed="${isOn ? 'true' : 'false'}"><span class="ssm-perk-ico">${ic(p.icon || 'check_circle')}</span><span>${esc(p.label)}</span></button>`;
+                  const amtNow = (isOn && showDollars && isCashPerk(p.id)) ? perkRateAt(draftPerkRatesStored, p.id, today) : null;
+                  return `<button type="button" class="ssm-perk-chip ${isOn ? 'active' : ''}" data-pgm-perk="${esc(p.id)}" aria-pressed="${isOn ? 'true' : 'false'}"><span class="ssm-perk-ico">${ic(p.icon || 'check_circle')}</span><span>${esc(p.label)}</span>${amtNow ? `<span class="pgm-perk-chip-amt">${perkRateHtml(amtNow)}</span>` : ''}</button>`;
                 }).join('')}
               </div>
+              ${renderPgmPerkAmountsHtml()}
             </div>
 
             <div class="pgm-section-card" data-pgm-sec="05">
@@ -213341,6 +219187,7 @@
       }
 
       const syncPgmDom = () => {
+        syncPgmPerkAmountsDom();
         if ($('pgmName')) draftName = $('pgmName').value;
         if ($('pgmCompany') && !$('pgmCompany').disabled) draftCompany = $('pgmCompany').value || 'All Companies';
         draftMathMode = 'per_minute';
@@ -213450,6 +219297,19 @@
         draftCustomPerkInp = '';
         renderGroupModal();
       };
+      modal.querySelectorAll('[data-pgm-perk-basis]').forEach(b => b.addEventListener('click', () => {
+        if (isRo) return;
+        syncPgmDom();
+        const pk = b.getAttribute('data-pgm-perk-basis') || '';
+        const basis = b.getAttribute('data-basis') || 'none';
+        if (!pk) return;
+        const cur = perkAmtWant(pk);
+        draftPerkEdits[norm(pk)] = (basis === 'day' || basis === 'month')
+          ? { basis, usd: Number(cur.usd) || 0, lbp: Number(cur.lbp) || 0 }
+          : { basis: 'none', usd: 0, lbp: 0 };
+        renderGroupModal();
+      }));
+      $('pgmPerkFrom')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
       $('pgmAddPerkBtn')?.addEventListener('click', addCustomPgmPerk);
       $('pgmCustomPerkInp')?.addEventListener('keydown', e => {
         if (e.key === 'Enter') {
@@ -213729,6 +219589,57 @@
           $('pgmEffectiveTo')?.focus({ preventScroll: true });
           return null;
         }
+        // Perk amounts: each changed amount starts on draftPerkFrom and closes the one before it (hard rule 12).
+        // Never before the month in progress, never inside a closed period of a company the group covers.
+        let perkRatesNext = null;
+        if (canViewPayrollDollarAmounts() && Object.keys(draftPerkEdits).length) {
+          let rates = draftPerkRatesStored.slice();
+          let changedAny = false;
+          const setBy = String((activeUser() || {}).name || '');
+          const cashPerks = pgmAmountPerks();
+          for (let i = 0; i < cashPerks.length; i++) {
+            const p = cashPerks[i];
+            const want = draftPerkEdits[norm(p)];
+            if (!want) continue;
+            if ((want.basis === 'day' || want.basis === 'month') && !(want.usd > 0) && !(want.lbp > 0)) {
+              toast('Enter a USD or LBP amount for each paid perk, or set it to Not Paid', 'warn');
+              return null;
+            }
+            const plan = planPerkRateChange(rates, p, want, draftPerkFrom, { set_by: setBy });
+            if (!plan.ok) {
+              toast(plan.error, 'warn');
+              $('pgmPerkFrom')?.focus({ preventScroll: true });
+              return null;
+            }
+            if (plan.changed) {
+              rates = plan.rates;
+              changedAny = true;
+            }
+          }
+          if (changedAny) {
+            const monthStartIso = `${todayISO().slice(0, 7)}-01`;
+            if (draftPerkFrom < monthStartIso) {
+              toast('Perk amounts can start in the month in progress or later; earlier months are already worked out', 'warn');
+              $('pgmPerkFrom')?.focus({ preventScroll: true });
+              return null;
+            }
+            const closeFn = window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function'
+              ? window.MFG_AI_EDGE.checkPeriodCloseGuard
+              : null;
+            if (closeFn) {
+              const blockedCo = getEffBackfillCos().find(co => {
+                const g = closeFn(co, draftPerkFrom, draftPerkFrom);
+                return Boolean(g && g.blocked);
+              });
+              if (blockedCo) {
+                toast('A company this group pays is closed through that date; start the perk amounts after the closed period', 'warn');
+                $('pgmPerkFrom')?.focus({ preventScroll: true });
+                return null;
+              }
+            }
+            perkRatesNext = rates;
+          }
+        }
         const targetDefCo = effDefCo(draftCompany);
         const willSetCoDef = Boolean(draftSetCoDef && targetDefCo);
         const willRevertCoDef = Boolean(!draftSetCoDef && existing && targetDefCo && getCompanyDefaultPolicyGroupId(targetDefCo) === existing.id);
@@ -213776,6 +219687,16 @@
         }
         if (draftVersionsEdited) {
           savePayload.versions = draftVersions.map(v => (v && typeof v === 'object') ? Object.assign({}, v, { policy_group_id: saveId }) : v);
+        }
+        if (perkRatesNext) {
+          savePayload.perk_rates = perkRatesNext;
+        } else if (!existing && draftPerkRatesStored.length && canViewPayrollDollarAmounts()) {
+          // A copy (Customize for <Company> only, Clone) takes the amounts still running or scheduled, from the 1st
+          // of the month in progress at the earliest: the months before stay paid by the group it came from.
+          const copyFrom = `${todayISO().slice(0, 7)}-01`;
+          savePayload.perk_rates = normalizePerkRateList(draftPerkRatesStored
+            .filter(r => !r.end_date || r.end_date >= copyFrom)
+            .map(r => Object.assign({}, r, { id: undefined, start_date: r.start_date < copyFrom ? copyFrom : r.start_date })));
         }
         return { targetDefCo, willSetCoDef, willRevertCoDef, willUpdateCoDefault, savePayload };
       };
@@ -214761,20 +220682,23 @@
                       <span class="att-meta-pill">1-Punch ${esc(noOutShort)}</span>
                       <span class="att-meta-pill is-scope">${esc(coTag)}</span>
                     </div>
-                    <span class="att-card-chev" aria-hidden="true">${ic('chevron_right')}</span>
+                    <span class="att-card-foot-end" aria-hidden="true">
+                      ${canWritePolCat && !STATE.kioskLocked ? '<span class="att-card-act-spacer has-tools is-policy"></span>' : ''}
+                      <span class="att-card-chev">${ic('chevron_right')}</span>
+                    </span>
                   </div>
                 </button>
                 ${canWritePolCat && !STATE.kioskLocked ? `
-                  <div class="att-card-ctrl-bar no-print">
-                    <div class="att-card-ord-grp">
-                      <button type="button" class="att-card-ord-btn" data-move-policy="${esc(grp.id)}" data-move-dir="-1"${editCoAttr} data-ui-tip="Move Left" aria-label="Move Left"${(isRtlCards ? idx === policyGroupsCatalog.length - 1 : idx === 0) ? ' disabled' : ''}>${ic('chevron_left')}</button>
-                      <span class="att-card-drag-grip" aria-hidden="true">&#8942;&#8942;</span>
-                      <button type="button" class="att-card-ord-btn" data-move-policy="${esc(grp.id)}" data-move-dir="1"${editCoAttr} data-ui-tip="Move Right" aria-label="Move Right"${(isRtlCards ? idx === 0 : idx === policyGroupsCatalog.length - 1) ? ' disabled' : ''}>${ic('chevron_right')}</button>
-                    </div>
-                    <span class="att-card-act-grp">
+                  <div class="att-card-tools no-print">
+                    <div class="att-card-ctrl-bar">
+                      <div class="att-card-ord-grp">
+                        <button type="button" class="att-card-ord-btn" data-move-policy="${esc(grp.id)}" data-move-dir="-1"${editCoAttr} data-ui-tip="Move Left" aria-label="Move Left"${(isRtlCards ? idx === policyGroupsCatalog.length - 1 : idx === 0) ? ' disabled' : ''}>${ic('chevron_left')}</button>
+                        <span class="att-card-drag-grip" aria-hidden="true" data-ui-tip="Drag to reorder"></span>
+                        <button type="button" class="att-card-ord-btn" data-move-policy="${esc(grp.id)}" data-move-dir="1"${editCoAttr} data-ui-tip="Move Right" aria-label="Move Right"${(isRtlCards ? idx === 0 : idx === policyGroupsCatalog.length - 1) ? ' disabled' : ''}>${ic('chevron_right')}</button>
+                      </div>
                       <button type="button" class="att-card-clone-btn" data-clone-policy-card="${esc(grp.id)}"${editCoAttr} data-ui-tip="Clone as New Policy" aria-label="Clone as New Policy">${ic('copy')}</button>
                       <button type="button" class="att-card-del-btn" data-del-policy-card="${esc(grp.id)}" data-del-confirm="${(grpCnt > 0 || polDefBadge || hasGlobalDefaultOrStaff) ? '1' : '0'}"${editCoAttr}${pgDelBlocked ? ' disabled data-ui-tip="At least one company-wide Policy &amp; Perks Group must remain"' : ' data-ui-tip="Delete Group"'} aria-label="Delete Group">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
-                    </span>
+                    </div>
                   </div>
                 ` : ''}
               </div>
@@ -215128,26 +221052,26 @@
                                   ${hasExc ? `<span class="att-meta-pill is-exc">${esc(excSum)}</span>` : ''}
                                 </div>
                                 <span class="att-card-foot-end" aria-hidden="true">
-                                  <span class="att-card-act-spacer"></span>
+                                  <span class="att-card-act-spacer${(canWriteShiftCat && !STATE.kioskLocked) ? ' has-tools' : ''}"></span>
                                   <span class="att-card-chev">${ic('chevron_right')}</span>
                                 </span>
                               </div>
                             </button>
-                            <button type="button" class="stc-share-btn att-card-act-btn no-print" data-share-shift-type="${esc(st.id)}"${editCoAttr} data-ui-tip="Share Shift Hours" aria-label="Share Shift Hours">${ic('send_msg')}</button>
-                          </div>
-                          ${(canWriteShiftCat && !STATE.kioskLocked) ? `
-                            <div class="att-card-ctrl-bar no-print">
-                              <div class="att-card-ord-grp">
-                                <button type="button" class="att-card-ord-btn" data-move-shift="${esc(st.id)}" data-move-dir="-1"${shiftOrderCoAttr} data-ui-tip="Move Left" aria-label="Move Left"${(isRtlCards ? idx === shiftTypesCatalog.length - 1 : idx === 0) ? ' disabled' : ''}>${ic('chevron_left')}</button>
-                                <span class="att-card-drag-grip" aria-hidden="true">&#8942;&#8942;</span>
-                                <button type="button" class="att-card-ord-btn" data-move-shift="${esc(st.id)}" data-move-dir="1"${shiftOrderCoAttr} data-ui-tip="Move Right" aria-label="Move Right"${(isRtlCards ? idx === 0 : idx === shiftTypesCatalog.length - 1) ? ' disabled' : ''}>${ic('chevron_right')}</button>
-                              </div>
-                              <span class="att-card-act-grp">
-                                <button type="button" class="att-card-clone-btn" data-clone-shift-card="${esc(st.id)}"${cardShiftEditCoAttr} data-ui-tip="Clone as New Shift" aria-label="Clone as New Shift">${ic('copy')}</button>
-                                <button type="button" class="att-card-del-btn" data-del-shift-card="${esc(st.id)}"${isGroupShiftScope ? ' data-del-scope-group="1"' : ''} data-del-confirm="${(assignedCnt > 0 || shiftDefBadge) ? '1' : '0'}"${cardShiftEditCoAttr}${shiftDelBlocked ? ' disabled data-ui-tip="At least one active work shift must remain"' : (isGroupShiftScope ? ' data-ui-tip="Pick company in modal to delete"' : ' data-ui-tip="Delete Shift Type"')} aria-label="Delete Shift Type">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
-                              </span>
+                            <div class="att-card-tools no-print">
+                              ${(canWriteShiftCat && !STATE.kioskLocked) ? `
+                                <div class="att-card-ctrl-bar">
+                                  <div class="att-card-ord-grp">
+                                    <button type="button" class="att-card-ord-btn" data-move-shift="${esc(st.id)}" data-move-dir="-1"${shiftOrderCoAttr} data-ui-tip="Move Left" aria-label="Move Left"${(isRtlCards ? idx === shiftTypesCatalog.length - 1 : idx === 0) ? ' disabled' : ''}>${ic('chevron_left')}</button>
+                                    <span class="att-card-drag-grip" aria-hidden="true" data-ui-tip="Drag to reorder"></span>
+                                    <button type="button" class="att-card-ord-btn" data-move-shift="${esc(st.id)}" data-move-dir="1"${shiftOrderCoAttr} data-ui-tip="Move Right" aria-label="Move Right"${(isRtlCards ? idx === 0 : idx === shiftTypesCatalog.length - 1) ? ' disabled' : ''}>${ic('chevron_right')}</button>
+                                  </div>
+                                  <button type="button" class="att-card-clone-btn" data-clone-shift-card="${esc(st.id)}"${cardShiftEditCoAttr} data-ui-tip="Clone as New Shift" aria-label="Clone as New Shift">${ic('copy')}</button>
+                                  <button type="button" class="att-card-del-btn" data-del-shift-card="${esc(st.id)}"${isGroupShiftScope ? ' data-del-scope-group="1"' : ''} data-del-confirm="${(assignedCnt > 0 || shiftDefBadge) ? '1' : '0'}"${cardShiftEditCoAttr}${shiftDelBlocked ? ' disabled data-ui-tip="At least one active work shift must remain"' : (isGroupShiftScope ? ' data-ui-tip="Pick company in modal to delete"' : ' data-ui-tip="Delete Shift Type"')} aria-label="Delete Shift Type">${ic('trash')}<span class="att-card-del-lbl" aria-hidden="true">Confirm</span></button>
+                                </div>
+                              ` : ''}
+                              <button type="button" class="stc-share-btn att-card-act-btn" data-share-shift-type="${esc(st.id)}"${editCoAttr} data-ui-tip="Share Shift Hours" aria-label="Share Shift Hours">${ic('send_msg')}</button>
                             </div>
-                          ` : ''}
+                          </div>
                         </div>
                       `;
                     }).join('')}
@@ -218685,6 +224609,1136 @@
     lockShellScroll();
   }
 
+  // ==================== DEDICATED STAFF IDS & PERMITS VAULT (#reg_staff_ids) ====================
+  const STAFF_ID_SCAN_MODAL_STATE = {
+    open: false,
+    preselectStaffId: '',
+    defaultCompany: '',
+    onSaved: null,
+    cards: [],
+    uploadedBlobIds: new Set(),
+    activeIdx: 0,
+    busy: false,
+    phoneQrTimer: null,
+    keyHandler: null,
+    pasteHandler: null
+  };
+
+  function _clearUnsavedStaffIdBlobs() {
+    const S = STAFF_ID_SCAN_MODAL_STATE;
+    if (!S.uploadedBlobIds || !S.uploadedBlobIds.size) return;
+    const leftover = Array.from(S.uploadedBlobIds);
+    S.uploadedBlobIds.clear();
+    leftover.forEach(bid => { if (bid) deleteDocBlob(bid); });
+  }
+
+  function _idDocKindBadgeText(kind) {
+    const k = String(kind || 'id_card').trim().toLowerCase();
+    if (k === 'lebanese_id') return 'Lebanese ID';
+    if (k === 'syrian_id') return 'Syrian ID';
+    if (k === 'nssf_card') return 'NSSF Card';
+    if (k === 'civil_extract') return 'Civil Extract';
+    if (k === 'work_permit') return 'Work Permit';
+    if (k === 'residency_permit') return 'Residency Permit';
+    if (k === 'passport') return 'Passport';
+    return 'Identity Card';
+  }
+
+  function _staffIdsVaultScopedRows() {
+    ensureStaffMembersSeeded();
+    const rawPool = ((SEED.records && SEED.records.staff_members) || []).filter(r => r && !r.voided && !r.archived);
+    return rawPool.filter(r => isStaffInSelectedCompanyScope(r, SEED) && isStaffMemberAllowedForSeat(r, SEED));
+  }
+
+  function _staffIdsVaultFilterRows(baseRows) {
+    const chip = String((STATE && STATE.staffIdsVaultChip) || 'all').trim().toLowerCase();
+    const q = String((STATE && (STATE.staffIdsVaultSearch != null ? STATE.staffIdsVaultSearch : STATE.search)) || '').trim().toLowerCase();
+    return baseRows.filter(r => {
+      const atts = getRecordAttachmentsList('staff_members', r);
+      const comp = evaluateStaffComplianceRow(r, SEED);
+      const isInactive = /ended|closed|terminated|inactive|cancelled/i.test(String(r.status || 'Active'));
+      if (chip === 'stored' && !atts.length) return false;
+      if (chip === 'missing' && (atts.length > 0 || isInactive)) return false;
+      if (chip === 'arabic' && !String(r.full_name_ar || '').trim()) return false;
+      if (chip === 'expiring' && !(comp && (comp.tier === 'critical' || comp.tier === 'warning'))) return false;
+      if (chip === 'foreign' && (!r.nationality || /leban/i.test(String(r.nationality)))) return false;
+      if (q) {
+        const hay = [
+          r.name, r.staff, r.full_name_ar, r.father_name, r.father_name_ar,
+          r.mother_name, r.mother_name_ar, r.nationality, r.nationality_ar,
+          r.reference, r.civil_registry_no, r.civil_registry_place, r.marital_status,
+          r.nssf_no, r.work_permit_no, r.residency_no, r.role, r.company,
+          r.birth_year, r.dob
+        ].concat(atts.map(a => (a && (a.file_name || a.name)) || '')).filter(Boolean).join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function _renderStaffIdsVaultTableBodyHtml(filteredRows) {
+    const canEdit = canEnterForm('staff');
+    const shown = filteredRows.slice(0, shownCount('staff_ids_vault'));
+    const bodyHtml = shown.map(r => {
+      const atts = getRecordAttachmentsList('staff_members', r);
+      const comp = evaluateStaffComplianceRow(r, SEED);
+      const compCls = comp ? `permit-tier-${comp.tier}` : 'permit-tier-none';
+      const isInactive = /ended|closed|terminated|inactive|cancelled/i.test(String(r.status || 'Active'));
+      const dobDisplay = (r.dob && /^\d{4}-\d{2}-\d{2}/.test(String(r.dob)))
+        ? `<span class="mono" data-no-i18n="1">${esc(fmtDateDMY(String(r.dob).slice(0, 10)))}</span>`
+        : (r.birth_year
+          ? `<span class="mono" data-no-i18n="1">${esc(r.birth_year)}</span> <span class="badge">Year only</span>`
+          : '<span class="cell-empty">—</span>');
+      const idMetaLines = [
+        r.id_doc_kind ? `<span class="badge">${esc(_idDocKindBadgeText(r.id_doc_kind))}</span>` : '',
+        r.reference ? `<span class="mono" data-no-i18n="1">${esc(r.reference)}</span>` : '',
+        (r.civil_registry_no || r.civil_registry_place) ? `<span class="sidv-table-sub" data-no-i18n="1">Reg: ${esc([r.civil_registry_no, r.civil_registry_place].filter(Boolean).join(' · '))}</span>` : '',
+        r.marital_status ? `<span class="sidv-table-sub">${esc(r.marital_status)}</span>` : ''
+      ].filter(Boolean).join(' ');
+      const permitLines = [
+        r.nssf_no ? `<div class="mono" data-no-i18n="1">NSSF: ${esc(r.nssf_no)}</div>` : '',
+        (r.work_permit_no || r.work_permit_expiry) ? `<div class="mono" data-no-i18n="1">WP: ${esc([r.work_permit_no, r.work_permit_expiry ? fmtDateDMY(String(r.work_permit_expiry).slice(0, 10)) : ''].filter(Boolean).join(' · '))}</div>` : '',
+        (r.residency_no || r.residency_expiry) ? `<div class="mono" data-no-i18n="1">Res: ${esc([r.residency_no, r.residency_expiry ? fmtDateDMY(String(r.residency_expiry).slice(0, 10)) : ''].filter(Boolean).join(' · '))}</div>` : '',
+        r.id_expiry_date ? `<div class="mono" data-no-i18n="1">ID Exp: ${esc(fmtDateDMY(String(r.id_expiry_date).slice(0, 10)))}</div>` : '',
+        comp && comp.badgeText ? `<span class="permit-status-badge ${esc(compCls)}" data-no-i18n="1">${esc(comp.badgeText)}</span>` : ''
+      ].filter(Boolean).join('') || '<span class="cell-empty">—</span>';
+      const filesHtml = atts.length
+        ? `<div class="sidv-files-row">${atts.map((a, idx) => {
+            const sideLbl = a && a.side === 'back' ? 'Back' : (a && a.side === 'front' ? 'Front' : ((a && (a.file_name || a.name)) || `File ${idx + 1}`));
+            return `<button type="button" class="sidv-file-chip" data-preview-rec-att="staff_members" data-preview-rec-id="${esc(r.id)}" data-preview-att-idx="${idx}" data-ui-tip="Preview stored ID image / document">${ic('eye')}<span data-no-i18n="1">${esc(sideLbl)}</span></button>`;
+          }).join('')}</div>`
+        : `<span class="badge badge-neutral">No ID Stored</span>`;
+      const monoTxt = regNameMonogram(r.name || r.staff || 'S');
+      return `
+        <tr class="rrow${isInactive ? ' is-ended-row' : ''}" data-rkey="staff_members" data-rid="${esc(r.id)}">
+          <td>
+            <b class="reg-primary-name" data-monogram="${esc(monoTxt)}" data-no-i18n="1">${esc(r.name || r.staff || '')}</b>
+            ${r.full_name_ar ? `<span class="sidv-table-sub" dir="rtl" data-no-i18n="1">${esc(r.full_name_ar)}</span>` : ''}
+          </td>
+          <td>
+            ${r.father_name ? `<span data-no-i18n="1">${esc(r.father_name)}</span>` : '<span class="cell-empty">—</span>'}
+            ${r.father_name_ar ? `<span class="sidv-table-sub" dir="rtl" data-no-i18n="1">${esc(r.father_name_ar)}</span>` : ''}
+          </td>
+          <td>
+            ${r.nationality ? `<span>${esc(r.nationality)}</span>` : '<span class="cell-empty">—</span>'}
+            ${r.nationality_ar ? `<span class="sidv-table-sub" dir="rtl" data-no-i18n="1">${esc(r.nationality_ar)}</span>` : ''}
+          </td>
+          <td>${dobDisplay}</td>
+          <td>${idMetaLines || '<span class="cell-empty">—</span>'}</td>
+          <td>${permitLines}</td>
+          <td>${filesHtml}</td>
+          <td>
+            ${r.company ? coBadge(r.company) : ''}
+            ${r.role ? `<span class="sidv-table-sub" data-no-i18n="1">${esc(r.role)}</span>` : ''}
+          </td>
+          <td class="r" style="white-space:nowrap">
+            ${canEdit ? `<button type="button" class="btn btn-sm btn-brass" data-open-staff-id-scan="${esc(r.id)}">${ic('camera')} ${atts.length ? 'Update ID' : 'Scan ID'}</button>` : ''}
+            <button type="button" class="btn btn-sm btn-ghost-bar" data-inspect-table="staff_members" data-inspect-id="${esc(r.id)}">360°</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+    return `
+      <div class="table-wrap">
+        <table class="ledger-table" id="staffIdsVaultTable">
+          <thead>
+            <tr>
+              <th>Staff Member</th>
+              <th>Father's Name</th>
+              <th>Nationality</th>
+              <th>DOB / Birth Year</th>
+              <th>Civil ID &amp; Registry</th>
+              <th>Permits &amp; NSSF</th>
+              <th>Stored ID Files</th>
+              <th>BU &amp; Role</th>
+              <th class="r">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${bodyHtml || emptyRow(9, 'No staff IDs match the active filter.')}
+            ${showMoreRow('staff_ids_vault', filteredRows.length, 9)}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderStaffIdsVaultView() {
+    const canEdit = canEnterForm('staff');
+    const baseRows = _staffIdsVaultScopedRows();
+    const filteredRows = _staffIdsVaultFilterRows(baseRows);
+
+    let storedFilesTotal = 0;
+    let withIdCount = 0;
+    let missingScanCount = 0;
+    let missingArOrFatherCount = 0;
+    let expiringOrExpiredCount = 0;
+    baseRows.forEach(r => {
+      const atts = getRecordAttachmentsList('staff_members', r);
+      const isInactive = /ended|closed|terminated|inactive|cancelled/i.test(String(r.status || 'Active'));
+      if (atts.length > 0) {
+        withIdCount++;
+        storedFilesTotal += atts.length;
+      } else if (!isInactive) {
+        missingScanCount++;
+      }
+      if (!isInactive && (!String(r.full_name_ar || '').trim() || !String(r.father_name || '').trim())) {
+        missingArOrFatherCount++;
+      }
+      const comp = evaluateStaffComplianceRow(r, SEED);
+      if (comp && (comp.tier === 'critical' || comp.tier === 'warning')) expiringOrExpiredCount++;
+    });
+
+    const chipKey = String((STATE && STATE.staffIdsVaultChip) || 'all');
+    const chipBtn = (k, lbl, cnt) => `<button type="button" class="filter-chip ${chipKey === k ? 'active' : ''}" data-staff-id-vault-chip="${esc(k)}">${lbl} <span class="badge" data-no-i18n="1">${fmtNum(cnt)}</span></button>`;
+    const storedCnt = baseRows.filter(r => getRecordAttachmentsList('staff_members', r).length > 0).length;
+    const arCnt = baseRows.filter(r => Boolean(String(r.full_name_ar || '').trim())).length;
+    const foreignCnt = baseRows.filter(r => Boolean(r.nationality && !/leban/i.test(String(r.nationality)))).length;
+    const wdHtml = renderStaffPermitWatchdogStripHtml({ scope: 'reg_staff', staffRows: baseRows });
+    const searchVal = String((STATE && (STATE.staffIdsVaultSearch != null ? STATE.staffIdsVaultSearch : STATE.search)) || '');
+
+    return `
+      <div class="cockpit-banner has-insights">
+        <div class="cockpit-pills insight-grid">
+          ${insightCard({ k: 'Staff in Scope', v: fmtNum(baseRows.length), sub: `${fmtNum(withIdCount)} with ID on file`, tone: 'info' })}
+          ${insightCard({ k: 'Stored ID Files', v: fmtNum(storedFilesTotal), sub: 'Permanent HR Vault (R2 / D1 · Isolated from AP)', tone: 'ok' })}
+          ${insightCard({ k: 'Missing ID Scan', v: fmtNum(missingScanCount), sub: 'Active staff without scanned ID yet', tone: missingScanCount > 0 ? 'warn' : 'ok' })}
+          ${insightCard({ k: 'Arabic / Father Gap', v: fmtNum(missingArOrFatherCount), sub: 'Missing Arabic name or Father\'s Name', tone: missingArOrFatherCount > 0 ? 'warn' : 'ok' })}
+          ${insightCard({ k: 'Permits Due / Expired', v: fmtNum(expiringOrExpiredCount), sub: 'ID, Work Permit or Residency expiring <=30d', tone: expiringOrExpiredCount > 0 ? 'crit' : 'ok' })}
+        </div>
+      </div>
+      ${wdHtml}
+      <div class="panel-card" id="staffIdsVaultPanel" data-table="staff_members">
+        <div class="panel-hdr">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong>${ic('reg_staff_ids')} Staff IDs &amp; Permits Vault</strong>
+            <span class="badge badge-info" id="staffIdsVaultCountPill" data-no-i18n="1">${fmtNum(filteredRows.length)} / ${fmtNum(baseRows.length)}</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            ${canOpenFatherBackfill() ? `<button type="button" class="btn btn-sm btn-ghost-bar" data-open-father-backfill="1">${ic('reg_staff')} Father's Name Backfill</button>` : ''}
+            ${exportBtn('staffIdsVaultPanel', 'staff_members')}
+            ${canEdit ? `<button type="button" class="btn btn-brass" id="staffIdsVaultOpenScanBtn" data-open-staff-id-scan="">${ic('camera')} + Smart Scan ID / Permit</button>` : ''}
+          </div>
+        </div>
+        <div class="table-toolbar" style="flex-wrap:wrap;gap:8px">
+          <div class="search-box" style="min-width:240px;flex:1">
+            ${ic('search')}
+            <input type="text" id="staffIdsVaultSearchInp" value="${esc(searchVal)}" placeholder="Search staff name, Arabic name, ID #, NSSF, permit, civil registry..." autocomplete="off">
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${chipBtn('all', 'All Staff', baseRows.length)}
+            ${chipBtn('stored', 'ID Stored', storedCnt)}
+            ${chipBtn('missing', 'Missing ID Scan', missingScanCount)}
+            ${chipBtn('arabic', 'Arabic Linked', arCnt)}
+            ${chipBtn('expiring', 'Expiring / Expired', expiringOrExpiredCount)}
+            ${chipBtn('foreign', 'Foreign National', foreignCnt)}
+          </div>
+        </div>
+        <div id="staffIdsVaultTableWrap">
+          ${_renderStaffIdsVaultTableBodyHtml(filteredRows)}
+        </div>
+      </div>
+    `;
+  }
+
+  function _staffIdScanDraftFromMerged(merged, matchedStaff) {
+    const m = merged || {};
+    const existingName = matchedStaff ? String(matchedStaff.name || matchedStaff.staff || '').trim() : '';
+    return {
+      preservedName: existingName,
+      latinName: existingName || String(m.fullNameLatin || '').trim(),
+      fullNameAr: String(m.fullNameArabic || (matchedStaff && matchedStaff.full_name_ar) || '').trim(),
+      fatherName: String(m.fatherNameLatin || (matchedStaff && matchedStaff.father_name) || '').trim(),
+      fatherNameAr: String(m.fatherNameArabic || (matchedStaff && matchedStaff.father_name_ar) || '').trim(),
+      motherName: String(m.motherNameLatin || (matchedStaff && matchedStaff.mother_name) || '').trim(),
+      motherNameAr: String(m.motherNameArabic || (matchedStaff && matchedStaff.mother_name_ar) || '').trim(),
+      dob: String(m.dob || (matchedStaff && matchedStaff.dob) || '').slice(0, 10),
+      birthYear: String(m.birthYear || (m.dob ? String(m.dob).slice(0, 4) : '') || (matchedStaff && matchedStaff.birth_year) || '').replace(/\D+/g, '').slice(0, 4),
+      nationality: String(m.nationalityLatin || (matchedStaff && matchedStaff.nationality) || '').trim(),
+      nationalityAr: String(m.nationalityArabic || (matchedStaff && matchedStaff.nationality_ar) || '').trim(),
+      docKind: String(m.docKind || (matchedStaff && matchedStaff.id_doc_kind) || 'lebanese_id').trim(),
+      reference: String(m.idNumber || (matchedStaff && matchedStaff.reference) || '').trim(),
+      civilRegNo: String(m.civilRegistryNumber || (matchedStaff && matchedStaff.civil_registry_no) || '').trim(),
+      civilRegPlace: String(m.civilRegistryPlace || (matchedStaff && matchedStaff.civil_registry_place) || '').trim(),
+      maritalStatus: String(m.maritalStatus || (matchedStaff && matchedStaff.marital_status) || '').trim(),
+      nssfNo: String(m.nssfNumber || (matchedStaff && matchedStaff.nssf_no) || '').trim(),
+      idExpiryDate: String(m.idExpiryDate || (matchedStaff && matchedStaff.id_expiry_date) || '').slice(0, 10),
+      workPermitNo: String(m.workPermitNumber || (matchedStaff && matchedStaff.work_permit_no) || '').trim(),
+      workPermitExpiry: String(m.workPermitExpiryDate || (matchedStaff && matchedStaff.work_permit_expiry) || '').slice(0, 10),
+      residencyNo: String(m.residencyNumber || (matchedStaff && matchedStaff.residency_no) || '').trim(),
+      residencyExpiry: String(m.residencyExpiryDate || (matchedStaff && matchedStaff.residency_expiry) || '').slice(0, 10),
+      company: String((matchedStaff && matchedStaff.company) || STAFF_ID_SCAN_MODAL_STATE.defaultCompany || defaultEntryCompany() || 'WTC').trim(),
+      role: String((matchedStaff && matchedStaff.role) || (typeof getFrequencyRankedRolesForEnrol === 'function' ? (getFrequencyRankedRolesForEnrol(defaultEntryCompany())[0] || '') : '') || 'General Labour').trim(),
+      phone: String((matchedStaff && matchedStaff.phone) || '').trim()
+    };
+  }
+
+  function _staffPoolFrequencyRanked(activeCo) {
+    ensureStaffMembersSeeded();
+    const pool = ((SEED.records && SEED.records.staff_members) || []).filter(r => r && !r.voided && !r.archived && isStaffMemberAllowedForSeat(r, SEED));
+    const freqMap = new Map();
+    ['attendance', 'salaries', 'sales_tickets', 'employments'].forEach(tk => {
+      ((SEED.records && SEED.records[tk]) || []).forEach(row => {
+        if (!row || row.voided) return;
+        const nm = norm(row.staff || row.driver || row.name || '');
+        if (nm) freqMap.set(nm, (freqMap.get(nm) || 0) + 1);
+      });
+    });
+    const actNorm = norm(activeCo || '');
+    return pool.slice().sort((a, b) => {
+      const aCo = actNorm && norm(a.company || '') === actNorm ? 1 : 0;
+      const bCo = actNorm && norm(b.company || '') === actNorm ? 1 : 0;
+      if (bCo !== aCo) return bCo - aCo;
+      const aAct = !/ended|closed|terminated|inactive|cancelled/i.test(String(a.status || 'Active')) ? 1 : 0;
+      const bAct = !/ended|closed|terminated|inactive|cancelled/i.test(String(b.status || 'Active')) ? 1 : 0;
+      if (bAct !== aAct) return bAct - aAct;
+      const fDiff = (freqMap.get(norm(b.name || b.staff || '')) || 0) - (freqMap.get(norm(a.name || a.staff || '')) || 0);
+      return fDiff || String(a.name || '').localeCompare(String(b.name || ''));
+    });
+  }
+
+  async function scanAndMatchStaffIdFile(fileOrSpec, opts = {}) {
+    if (!window.MFG_SMART_SCAN || typeof window.MFG_SMART_SCAN.scanIdentityCard !== 'function') {
+      throw new Error('Smart ID Scanner module not available');
+    }
+    const activeCo = (opts && opts.company) || defaultEntryCompany() || '';
+    const frontRes = await window.MFG_SMART_SCAN.scanIdentityCard(fileOrSpec, Object.assign({ company: activeCo, ocrLang: 'ara+eng' }, opts));
+    const staffPool = _staffPoolFrequencyRanked(activeCo);
+    let backRes = null;
+    if (opts && opts.backFileOrSpec) {
+      backRes = await window.MFG_SMART_SCAN.scanIdentityCard(opts.backFileOrSpec, Object.assign({ company: activeCo, ocrLang: 'ara+eng' }, opts));
+    }
+    const mergedRes = backRes && window.MFG_SMART_SCAN.mergeTwoSidedIdentityScans
+      ? window.MFG_SMART_SCAN.mergeTwoSidedIdentityScans(frontRes, backRes)
+      : Object.assign({}, frontRes);
+    if (Array.isArray(mergedRes.attObjs)) {
+      mergedRes.attObjs.forEach((a, idx) => {
+        if (!a || typeof a !== 'object') return;
+        a.side = idx === 1 ? 'back' : (a.side || 'front');
+        a.is_id_doc = true;
+        a.doc_scope = 'hr_id';
+        a.from_id_scan = true;
+      });
+    }
+    let forcedStaff = null;
+    if (opts && opts.staffId) {
+      forcedStaff = staffPool.find(s => String(s.id) === String(opts.staffId)) || null;
+    }
+    const matchInfo = (window.MFG_SMART_SCAN && typeof window.MFG_SMART_SCAN.matchIdentityScanToStaff === 'function')
+      ? window.MFG_SMART_SCAN.matchIdentityScanToStaff(mergedRes, staffPool, { activeCompany: activeCo })
+      : { bestMatch: null, score: 0, candidates: [] };
+    if (forcedStaff && (!matchInfo.bestMatch || String(matchInfo.bestMatch.id) !== String(forcedStaff.id))) {
+      matchInfo.bestMatch = forcedStaff;
+      matchInfo.score = Math.max(matchInfo.score || 0, 1.0);
+      matchInfo.matchType = 'selected';
+      matchInfo.reason = 'Preselected Staff';
+    }
+    return { frontRes, backRes, mergedRes, matchInfo, staffPool };
+  }
+
+  function closeStaffIdSmartScanModal() {
+    _clearUnsavedStaffIdBlobs();
+    STAFF_ID_SCAN_MODAL_STATE.open = false;
+    STAFF_ID_SCAN_MODAL_STATE.busy = false;
+    if (STAFF_ID_SCAN_MODAL_STATE.keyHandler) {
+      document.removeEventListener('keydown', STAFF_ID_SCAN_MODAL_STATE.keyHandler);
+      STAFF_ID_SCAN_MODAL_STATE.keyHandler = null;
+    }
+    if (STAFF_ID_SCAN_MODAL_STATE.pasteHandler) {
+      document.removeEventListener('paste', STAFF_ID_SCAN_MODAL_STATE.pasteHandler);
+      STAFF_ID_SCAN_MODAL_STATE.pasteHandler = null;
+    }
+    const modal = $('staffIdScanModal');
+    if (modal) modal.hidden = true;
+    document.body.classList.remove('modal-open');
+  }
+
+  function _readStaffIdModalDraftFromDom(card) {
+    if (!card || !card.draft) return;
+    const readVal = id => {
+      const el = $(id);
+      return el ? String(el.value || '').trim() : '';
+    };
+    const d = card.draft;
+    if ($('sidvModeSelect')) card.mode = $('sidvModeSelect').value === 'new' ? 'new' : 'existing';
+    if ($('sidvStaffSelect') && card.mode === 'existing') card.selectedStaffId = $('sidvStaffSelect').value || '';
+    if ($('sidvOverrideNameChk')) card.overrideLatinName = Boolean($('sidvOverrideNameChk').checked);
+    if ($('sidvLatinNameInp')) d.latinName = readVal('sidvLatinNameInp');
+    if ($('sidvFullArInp')) d.fullNameAr = readVal('sidvFullArInp');
+    if ($('sidvFatherLatInp')) d.fatherName = readVal('sidvFatherLatInp');
+    if ($('sidvFatherArInp')) d.fatherNameAr = readVal('sidvFatherArInp');
+    if ($('sidvMotherArInp')) d.motherNameAr = readVal('sidvMotherArInp');
+    if ($('sidvDobInp')) d.dob = readVal('sidvDobInp');
+    if ($('sidvBirthYearInp')) d.birthYear = readVal('sidvBirthYearInp').replace(/\D+/g, '').slice(0, 4);
+    if ($('sidvNatLatInp')) d.nationality = readVal('sidvNatLatInp');
+    if ($('sidvNatArInp')) d.nationalityAr = readVal('sidvNatArInp');
+    if ($('sidvDocKindSel')) d.docKind = readVal('sidvDocKindSel') || 'lebanese_id';
+    if ($('sidvRefInp')) d.reference = readVal('sidvRefInp');
+    if ($('sidvCivilNoInp')) d.civilRegNo = readVal('sidvCivilNoInp');
+    if ($('sidvCivilPlaceInp')) d.civilRegPlace = readVal('sidvCivilPlaceInp');
+    if ($('sidvMaritalSel')) d.maritalStatus = readVal('sidvMaritalSel');
+    if ($('sidvNssfInp')) d.nssfNo = readVal('sidvNssfInp');
+    if ($('sidvIdExpInp')) d.idExpiryDate = readVal('sidvIdExpInp');
+    if ($('sidvWpNoInp')) d.workPermitNo = readVal('sidvWpNoInp');
+    if ($('sidvWpExpInp')) d.workPermitExpiry = readVal('sidvWpExpInp');
+    if ($('sidvResNoInp')) d.residencyNo = readVal('sidvResNoInp');
+    if ($('sidvResExpInp')) d.residencyExpiry = readVal('sidvResExpInp');
+    if ($('sidvBuSel')) d.company = readVal('sidvBuSel');
+    if ($('sidvRoleSel')) d.role = readVal('sidvRoleSel');
+    if ($('sidvPhoneInp')) d.phone = readVal('sidvPhoneInp');
+  }
+
+  function _renderStaffIdScanModalBody() {
+    const modal = $('staffIdScanModal');
+    if (!modal) return;
+    const S = STAFF_ID_SCAN_MODAL_STATE;
+    const cards = S.cards || [];
+    const activeIdx = Math.max(0, Math.min(S.activeIdx, Math.max(0, cards.length - 1)));
+    S.activeIdx = activeIdx;
+    const card = cards[activeIdx] || null;
+    const staffPool = _staffPoolFrequencyRanked(S.defaultCompany);
+    const matchedStaff = card && card.mode === 'existing' && card.selectedStaffId
+      ? (staffPool.find(s => String(s.id) === String(card.selectedStaffId)) || null)
+      : null;
+
+    const allowedCos = allowedCompanyNames();
+    const buList = (allowedCos && allowedCos.length ? allowedCos : getCompanyCatalog().map(c => c.name));
+    const rolesList = (typeof getFrequencyRankedRolesForEnrol === 'function' ? getFrequencyRankedRolesForEnrol((card && card.draft && card.draft.company) || buList[0] || 'WTC') : []).slice();
+    if (!rolesList.includes('General Labour')) rolesList.push('General Labour');
+
+    let sameNameWarning = '';
+    if (card && card.mode === 'new' && card.draft && card.draft.latinName) {
+      const dupHit = findActiveSameNameInCompany(card.draft.latinName, card.draft.company || buList[0]);
+      if (dupHit) {
+        const sug = typeof suggestDistinctStaffName === 'function' ? suggestDistinctStaffName(card.draft.latinName, card.draft.fatherName) : `${card.draft.latinName} (2)`;
+        sameNameWarning = `<div class="staff-same-name-box"><b>Active staff "${esc(dupHit.staff || card.draft.latinName)}" already exists in ${esc(card.draft.company || '')}.</b> Switch to "Match Existing Staff" to update them, or disambiguate the name (e.g. <span data-no-i18n="1">${esc(sug)}</span>).</div>`;
+      }
+    }
+
+    const queueBarHtml = cards.length > 1 ? `
+      <div class="sidv-queue-bar">
+        <span class="badge badge-info" data-no-i18n="1">Card ${activeIdx + 1} / ${cards.length}</span>
+        ${cards.map((c, i) => `<button type="button" class="filter-chip ${i === activeIdx ? 'active' : ''}" data-sidv-idx="${i}" data-no-i18n="1">${i + 1}. ${esc((c.draft && (c.draft.latinName || c.draft.fullNameAr)) || c.frontFileName || 'Card')}${c.saved ? ' ✓' : ''}</button>`).join('')}
+      </div>
+    ` : '';
+
+    let mainSectionHtml = `<div class="muted" style="padding:18px;text-align:center">Upload, drop, paste (Ctrl+V), snap with camera, scan from phone QR, or test with a sample ID card above.</div>`;
+    if (card) {
+      const d = card.draft;
+      const m = card.mergedRes || {};
+      const atts = Array.isArray(m.attObjs) && m.attObjs.length ? m.attObjs : (m.attObj ? [m.attObj] : []);
+      const cands = (card.matchInfo && card.matchInfo.candidates) || [];
+      const isArOnly = Boolean(m.isArabicOnlySource);
+      const arNoticeHtml = isArOnly ? `
+        <div class="sidv-ar-notice" id="sidvArabicOnlyNotice">
+          ${ic('info')}
+          <div>
+            ${card.mode === 'existing' && matchedStaff
+              ? `<strong>Arabic-Only ID Card:</strong> Canonical Latin name <b data-no-i18n="1">${esc(matchedStaff.name)}</b> is locked and preserved so contracts, attendance punches, and payroll stay linked cleanly.`
+              : `<strong>Arabic-Only ID Card:</strong> Latin name <b data-no-i18n="1">${esc(d.latinName || '')}</b> was transliterated from Arabic script. Verify the preferred Latin spelling before creating a new staff profile.`}
+          </div>
+        </div>
+      ` : '';
+
+      const candPillsHtml = cands.length ? `
+        <div class="sidv-cand-list">
+          ${cands.slice(0, 4).map(c => `<button type="button" class="filter-chip ${card.mode === 'existing' && String(card.selectedStaffId) === String(c.id) ? 'active' : ''}" data-sidv-pick-staff="${esc(c.id)}" data-no-i18n="1">${esc(c.name)} (${Math.round((c.score || 0) * 100)}% · ${esc(c.reason)})</button>`).join('')}
+        </div>
+      ` : '';
+
+      mainSectionHtml = `
+        ${arNoticeHtml}
+        <div class="sidv-modal-grid">
+          <div class="sidv-preview-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px;flex-wrap:wrap">
+              <span class="badge badge-ok" data-no-i18n="1">${esc(_idDocKindBadgeText(d.docKind))}${Number(m.sidesCaptured || 0) >= 2 ? ' · 2 Sides' : ''}</span>
+              <span class="badge badge-info">HR Vault (hr_id)</span>
+            </div>
+            <div class="sidv-preview-imgs">
+              ${atts.map((a, i) => {
+                const src = a && (a.data_url || a.data || resolveDocDataUrl(a));
+                return src ? `<div><small class="muted" data-no-i18n="1">${a.side === 'back' ? 'Back Side' : (i === 1 ? 'Back Side' : 'Front Side')}</small><img src="${esc(src)}" alt="${esc(a.file_name || a.name || 'ID')}"></div>` : '';
+              }).join('')}
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+              <button type="button" class="btn btn-sm" id="sidvAddBackBtn" ${S.busy ? 'disabled' : ''}>${ic('camera')} ${card.backRes ? 'Replace Back Side' : '+ Scan / Upload Back Side'}</button>
+              <button type="button" class="btn btn-sm btn-ghost-bar" id="sidvSampleBackBtn" ${S.busy ? 'disabled' : ''}>Sample Back</button>
+              <input type="file" id="sidvBackFileInp" accept="image/*,.pdf,.svg" hidden>
+            </div>
+          </div>
+
+          <div>
+            <div class="form-grid-2" style="margin-bottom:10px">
+              <div class="form-field">
+                <label for="sidvModeSelect">Target Action</label>
+                <select id="sidvModeSelect" class="kiosk-select" data-native-select="1">
+                  <option value="existing" ${card.mode === 'existing' ? 'selected' : ''}>Match &amp; Update Existing Staff Member</option>
+                  <option value="new" ${card.mode === 'new' ? 'selected' : ''}>Create New Staff Member</option>
+                </select>
+              </div>
+              ${card.mode === 'existing' ? `
+                <div class="form-field">
+                  <label for="sidvStaffSelect">Matched Staff Member</label>
+                  <select id="sidvStaffSelect" class="kiosk-select" data-native-select="1">
+                    <option value="">Select staff member...</option>
+                    ${staffPool.map(s => `<option value="${esc(s.id)}" ${String(card.selectedStaffId) === String(s.id) ? 'selected' : ''} data-no-i18n="1">${esc(s.name || s.staff || '')}${s.full_name_ar ? ` · ${esc(s.full_name_ar)}` : ''}${s.company ? ` (${esc(s.company)})` : ''}</option>`).join('')}
+                  </select>
+                </div>
+              ` : `
+                <div class="form-field">
+                  <label for="sidvBuSel">Business Unit *</label>
+                  <select id="sidvBuSel" class="kiosk-select" data-native-select="1">
+                    ${buList.map(c => `<option value="${esc(c)}" ${norm(d.company) === norm(c) ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+                  </select>
+                </div>
+              `}
+            </div>
+            ${candPillsHtml}
+            ${sameNameWarning}
+            <div class="form-grid-3" style="margin-top:8px">
+              <div class="form-field">
+                <label for="sidvLatinNameInp">${card.mode === 'existing' ? 'Canonical Latin Name (Locked)' : 'Full Name (Latin) *'}</label>
+                <input type="text" id="sidvLatinNameInp" value="${esc(d.latinName)}" ${(card.mode === 'existing' && matchedStaff && !card.overrideLatinName) ? 'readonly' : ''} autocomplete="off">
+                ${card.mode === 'existing' && matchedStaff ? `<label style="display:flex;align-items:center;gap:5px;margin-top:4px;font-size:11px;color:var(--muted)"><input type="checkbox" id="sidvOverrideNameChk" ${card.overrideLatinName ? 'checked' : ''}> Rename canonical Latin name</label>` : ''}
+              </div>
+              <div class="form-field">
+                <label for="sidvFullArInp">Full Name (Arabic)</label>
+                <input type="text" id="sidvFullArInp" dir="rtl" value="${esc(d.fullNameAr)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvDocKindSel">Document Type</label>
+                <select id="sidvDocKindSel" class="kiosk-select" data-native-select="1">
+                  ${[['lebanese_id', 'Lebanese ID'], ['syrian_id', 'Syrian ID'], ['nssf_card', 'NSSF Card'], ['civil_extract', 'Civil Extract'], ['work_permit', 'Work Permit'], ['residency_permit', 'Residency Permit'], ['passport', 'Passport'], ['id_card', 'Other ID Card']].map(([kv, kl]) => `<option value="${kv}" ${d.docKind === kv ? 'selected' : ''}>${kl}</option>`).join('')}
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="sidvFatherLatInp">Father's Name</label>
+                <input type="text" id="sidvFatherLatInp" value="${esc(d.fatherName)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvFatherArInp">Father's Name (Arabic)</label>
+                <input type="text" id="sidvFatherArInp" dir="rtl" value="${esc(d.fatherNameAr)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvMotherArInp">Mother's Name (Arabic)</label>
+                <input type="text" id="sidvMotherArInp" dir="rtl" value="${esc(d.motherNameAr)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvNatLatInp">Nationality</label>
+                <input type="text" id="sidvNatLatInp" value="${esc(d.nationality)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvDobInp">Date of Birth</label>
+                <input type="date" id="sidvDobInp" value="${esc(d.dob)}">
+              </div>
+              <div class="form-field">
+                <label for="sidvBirthYearInp">Birth Year (if DOB absent)</label>
+                <input type="text" id="sidvBirthYearInp" maxlength="4" value="${esc(d.birthYear)}" placeholder="YYYY">
+              </div>
+              <div class="form-field">
+                <label for="sidvRefInp">Civil ID / Document #</label>
+                <input type="text" id="sidvRefInp" value="${esc(d.reference)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvCivilNoInp">Civil Registry #</label>
+                <input type="text" id="sidvCivilNoInp" value="${esc(d.civilRegNo)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvCivilPlaceInp">Place of Registration</label>
+                <input type="text" id="sidvCivilPlaceInp" value="${esc(d.civilRegPlace)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvMaritalSel">Marital Status</label>
+                <select id="sidvMaritalSel" class="kiosk-select" data-native-select="1">
+                  ${['', 'Single', 'Married', 'Divorced', 'Widowed'].map(mv => `<option value="${mv}" ${d.maritalStatus === mv ? 'selected' : ''}>${mv || '—'}</option>`).join('')}
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="sidvNssfInp">NSSF Registration #</label>
+                <input type="text" id="sidvNssfInp" value="${esc(d.nssfNo)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvIdExpInp">ID Expiry Date</label>
+                <input type="date" id="sidvIdExpInp" value="${esc(d.idExpiryDate)}">
+              </div>
+              <div class="form-field">
+                <label for="sidvWpNoInp">Work Permit #</label>
+                <input type="text" id="sidvWpNoInp" value="${esc(d.workPermitNo)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvWpExpInp">Work Permit Expiry</label>
+                <input type="date" id="sidvWpExpInp" value="${esc(d.workPermitExpiry)}">
+              </div>
+              <div class="form-field">
+                <label for="sidvResNoInp">Residency #</label>
+                <input type="text" id="sidvResNoInp" value="${esc(d.residencyNo)}" autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="sidvResExpInp">Residency Expiry</label>
+                <input type="date" id="sidvResExpInp" value="${esc(d.residencyExpiry)}">
+              </div>
+              ${card.mode === 'new' ? `
+                <div class="form-field">
+                  <label for="sidvRoleSel">Role *</label>
+                  <select id="sidvRoleSel" class="kiosk-select" data-native-select="1">
+                    ${rolesList.map(rn => `<option value="${esc(rn)}" ${norm(d.role) === norm(rn) ? 'selected' : ''}>${esc(rn)}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="sidvPhoneInp">Phone</label>
+                  <input type="tel" id="sidvPhoneInp" value="${esc(d.phone)}" placeholder="+961 ...">
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    modal.innerHTML = `
+      <div class="modal-card fb-modal-card" style="max-width:980px">
+        <div class="modal-head">
+          <div>
+            <div class="modal-title">${ic('reg_staff_ids')} Smart Scan ID &amp; Permits</div>
+            <div class="modal-sub">Scan bilingual or Arabic-only IDs (Front + Back), match existing staff safely without breaking canonical Latin names, and store encrypted HR files separately from AP.</div>
+          </div>
+          <button type="button" class="icon-btn" id="sidvCloseBtn" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="sidv-dropzone" id="sidvDropZone">
+            <div>
+              <strong>Scan, Upload, Drop or Paste ID Cards</strong>
+              <div class="muted" style="font-size:12px">Supports 1-sided or 2-sided cards, Arabic-only IDs &amp; batch multi-file uploads</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn btn-primary btn-sm" id="sidvCamBtn" ${S.busy ? 'disabled' : ''}>${ic('camera')} Camera</button>
+              <button type="button" class="btn btn-sm" id="sidvUploadBtn" ${S.busy ? 'disabled' : ''}>${ic('upload')} Upload IDs (Batch)</button>
+              <button type="button" class="btn btn-sm" id="sidvPhoneQrBtn" ${S.busy ? 'disabled' : ''}>${ic('qr')} Phone QR</button>
+              <button type="button" class="btn btn-ghost-bar btn-sm" id="sidvSampleBiBtn" ${S.busy ? 'disabled' : ''}>Sample Bilingual ID</button>
+              <button type="button" class="btn btn-ghost-bar btn-sm" id="sidvSampleArBtn" ${S.busy ? 'disabled' : ''}>Sample Arabic-Only ID</button>
+              <input type="file" id="sidvFrontFilesInp" accept="image/*,.pdf,.svg" multiple hidden>
+            </div>
+          </div>
+          ${queueBarHtml}
+          <div id="sidvMainContent">${mainSectionHtml}</div>
+        </div>
+        <div class="modal-foot">
+          <span class="muted" id="sidvStatusMsg">${S.busy ? 'Scanning & matching ID...' : (card ? 'Ready to save into HR Vault' : 'Waiting for ID scan')}</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn" id="sidvCancelBtn">Close</button>
+            <button type="button" class="btn btn-primary" id="sidvSaveBtn" ${(!card || S.busy) ? 'disabled' : ''}>Save to HR Vault</button>
+          </div>
+        </div>
+      </div>
+    `;
+    if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(modal);
+
+    const addFilesToQueue = async items => {
+      if (!items || !items.length || S.busy) return;
+      S.busy = true;
+      _renderStaffIdScanModalBody();
+      try {
+        for (const it of items) {
+          const pack = await scanAndMatchStaffIdFile(it, { staffId: S.preselectStaffId, company: S.defaultCompany });
+          const matched = pack.matchInfo && pack.matchInfo.bestMatch;
+          const cardObj = {
+            uid: uid('sidc'),
+            frontFileName: pack.mergedRes.fileName || 'ID_Front',
+            frontRes: pack.frontRes,
+            backRes: pack.backRes,
+            mergedRes: pack.mergedRes,
+            matchInfo: pack.matchInfo,
+            mode: (S.preselectStaffId || matched) ? 'existing' : 'new',
+            selectedStaffId: S.preselectStaffId || (matched ? String(matched.id) : ''),
+            overrideLatinName: false,
+            draft: _staffIdScanDraftFromMerged(pack.mergedRes, matched),
+            saved: false
+          };
+          S.cards.push(cardObj);
+          S.activeIdx = S.cards.length - 1;
+        }
+      } catch (err) {
+        toast(`ID scan failed: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+      } finally {
+        S.busy = false;
+        _renderStaffIdScanModalBody();
+      }
+    };
+
+    const attachBackSide = async backSpec => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur || S.busy) return;
+      S.busy = true;
+      _renderStaffIdScanModalBody();
+      try {
+        _readStaffIdModalDraftFromDom(cur);
+        const backRes = await window.MFG_SMART_SCAN.scanIdentityCard(backSpec, { company: cur.draft.company || S.defaultCompany, ocrLang: 'ara+eng' });
+        cur.backRes = backRes;
+        cur.mergedRes = window.MFG_SMART_SCAN.mergeTwoSidedIdentityScans(cur.frontRes || cur.mergedRes, backRes);
+        if (Array.isArray(cur.mergedRes.attObjs)) {
+          cur.mergedRes.attObjs.forEach((a, idx) => {
+            if (!a) return;
+            a.side = idx === 1 ? 'back' : (a.side || 'front');
+            a.is_id_doc = true;
+            a.doc_scope = 'hr_id';
+            a.from_id_scan = true;
+          });
+        }
+        const curPool = _staffPoolFrequencyRanked(S.defaultCompany);
+        const matched = cur.mode === 'existing' && cur.selectedStaffId ? curPool.find(s => String(s.id) === String(cur.selectedStaffId)) : null;
+        const nextDraft = _staffIdScanDraftFromMerged(cur.mergedRes, matched);
+        if (cur.draft.latinName && cur.mode === 'new') nextDraft.latinName = cur.draft.latinName;
+        if (cur.draft.company) nextDraft.company = cur.draft.company;
+        if (cur.draft.role) nextDraft.role = cur.draft.role;
+        cur.draft = nextDraft;
+        toast('Front + Back sides merged.', 'ok');
+      } catch (err) {
+        toast(`Back scan failed: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+      } finally {
+        S.busy = false;
+        _renderStaffIdScanModalBody();
+      }
+    };
+
+    const saveActiveCard = async () => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur || S.busy) return;
+      _readStaffIdModalDraftFromDom(cur);
+      const d = cur.draft;
+      const checkDateField = (val, label) => {
+        const s = String(val || '').trim();
+        if (s && !isValidStrictIsoCalendarDate(s)) {
+          toast(`Invalid ${label}: "${s}". Use a real YYYY-MM-DD calendar date.`, 'err');
+          return false;
+        }
+        return true;
+      };
+      if (!checkDateField(d.dob, 'Date of Birth')
+        || !checkDateField(d.idExpiryDate, 'ID Expiry Date')
+        || !checkDateField(d.workPermitExpiry, 'Work Permit Expiry')
+        || !checkDateField(d.residencyExpiry, 'Residency Expiry')) {
+        return;
+      }
+      const m = cur.mergedRes || {};
+      const scanAtts = (Array.isArray(m.attObjs) && m.attObjs.length ? m.attObjs : (m.attObj ? [m.attObj] : []))
+        .map((a, idx) => Object.assign({}, a, {
+          id: a.id || a._blob_id || `hr-id-${Date.now()}-${idx + 1}`,
+          _blob_id: a._blob_id || a.id || `hr-id-${Date.now()}-${idx + 1}`,
+          doc_scope: 'hr_id',
+          is_id_doc: true,
+          from_id_scan: true,
+          side: a.side || (idx === 1 ? 'back' : 'front')
+        }));
+      S.busy = true;
+      _renderStaffIdScanModalBody();
+      const uploadedNowIds = [];
+      const cleanupUploadedNow = () => {
+        uploadedNowIds.forEach(bid => {
+          if (bid && S.uploadedBlobIds) S.uploadedBlobIds.delete(bid);
+          if (bid) deleteDocBlob(bid);
+        });
+      };
+      try {
+        if (cur.mode === 'new') {
+          if (!d.latinName || d.latinName.trim().length < 2) {
+            toast('Enter the staff member Latin full name (at least 2 characters).', 'err');
+            S.busy = false;
+            _renderStaffIdScanModalBody();
+            return;
+          }
+          const regRes = registerNewStaffFromEnrolStudio({
+            name: d.latinName,
+            company: d.company || defaultEntryCompany(),
+            role: d.role || 'General Labour',
+            phone: d.phone || '',
+            fatherName: d.fatherName,
+            fullNameArabic: d.fullNameAr,
+            fatherNameArabic: d.fatherNameAr,
+            motherName: d.motherName,
+            motherNameArabic: d.motherNameAr,
+            dob: d.dob,
+            birthYear: d.birthYear,
+            nationality: d.nationality,
+            nationalityArabic: d.nationalityAr,
+            reference: d.reference,
+            civilRegistryNumber: d.civilRegNo,
+            civilRegistryPlace: d.civilRegPlace,
+            maritalStatus: d.maritalStatus,
+            idDocKind: d.docKind,
+            nssfNumber: d.nssfNo,
+            idExpiryDate: d.idExpiryDate,
+            workPermitNumber: d.workPermitNo,
+            workPermitExpiryDate: d.workPermitExpiry,
+            residencyNumber: d.residencyNo,
+            residencyExpiryDate: d.residencyExpiry,
+            idAttachments: scanAtts,
+            openCapture: false
+          });
+          if (!regRes || !regRes.ok) {
+            toast((regRes && regRes.error) || 'Could not create staff profile.', 'err');
+            S.busy = false;
+            _renderStaffIdScanModalBody();
+            return;
+          }
+          if (!isDemoScopeActive()) {
+            const targetCo = (regRes.staffRec && regRes.staffRec.company) || d.company || '';
+            await Promise.all(scanAtts.map(a => {
+              if (!a.data_url) return Promise.resolve(null);
+              if (a._blob_id) uploadedNowIds.push(a._blob_id);
+              return putDocBlob(a._blob_id, a.data_url, targetCo, 'hr_id');
+            }));
+            if (STATE._lastEnrolPersistPromise) {
+              const pOut = await STATE._lastEnrolPersistPromise;
+              if (pOut && !pOut.ok && !pOut.deferredForShellUpdate) {
+                cleanupUploadedNow();
+                S.busy = false;
+                _renderStaffIdScanModalBody();
+                return;
+              }
+            }
+          }
+          scanAtts.forEach(a => { if (a._blob_id && S.uploadedBlobIds) S.uploadedBlobIds.delete(a._blob_id); });
+        } else {
+          const targetId = String(cur.selectedStaffId || '').trim();
+          if (!targetId) {
+            toast('Select an existing staff member or switch to Create New Staff Member.', 'err');
+            S.busy = false;
+            _renderStaffIdScanModalBody();
+            return;
+          }
+          ensureStaffMembersSeeded();
+          if (!Array.isArray(STATE.customRecords.staff_members)) STATE.customRecords.staff_members = [];
+          const preSnap = (hasServerApi() && !isDemoScopeActive())
+            ? captureStaffSameNameSnapshot(['staff_members', 'employments', 'freelance_entries'], [])
+            : null;
+          let smTarget = STATE.customRecords.staff_members.find(r => r && String(r.id) === targetId);
+          if (!smTarget) {
+            const sOrig = (SEED.records && SEED.records.staff_members || []).find(r => r && String(r.id) === targetId);
+            if (!sOrig) {
+              toast('Selected staff member was not found.', 'err');
+              S.busy = false;
+              _renderStaffIdScanModalBody();
+              return;
+            }
+            smTarget = Object.assign({}, sOrig, { same_person_confirmed: true });
+            STATE.customRecords.staff_members.unshift(smTarget);
+          }
+          const preTargetCopy = _cloneSameNameSnapRow(smTarget);
+          const prevCanonName = String(smTarget.name || smTarget.staff || '').trim();
+          const nowIso = new Date().toISOString();
+          const whoEmail = (activeUser() && activeUser().email) || '';
+          const nextOverride = (cur.overrideLatinName && d.latinName && d.latinName.trim().length >= 2) ? d.latinName.trim() : '';
+          if (nextOverride && norm(nextOverride) !== norm(prevCanonName)) {
+            const dupRename = findActiveSameNameInCompany(nextOverride, smTarget.company || defaultEntryCompany(), smTarget.id);
+            if (dupRename) {
+              toast(`Cannot rename to "${nextOverride}": another active staff member (${dupRename.staff || nextOverride}) already exists in ${smTarget.company || 'this company'}.`, 'err');
+              S.busy = false;
+              _renderStaffIdScanModalBody();
+              return;
+            }
+            smTarget.name = nextOverride;
+            smTarget.staff = nextOverride;
+          }
+          const applyVal = (k, valStr) => { if (valStr && String(valStr).trim()) smTarget[k] = String(valStr).trim(); };
+          applyVal('full_name_ar', d.fullNameAr);
+          applyVal('father_name', d.fatherName);
+          applyVal('father_name_ar', d.fatherNameAr);
+          applyVal('mother_name', d.motherName);
+          applyVal('mother_name_ar', d.motherNameAr);
+          if (d.dob && isValidStrictIsoCalendarDate(d.dob)) smTarget.dob = d.dob;
+          if (d.birthYear && /^\d{4}$/.test(d.birthYear)) smTarget.birth_year = d.birthYear;
+          applyVal('nationality', d.nationality);
+          applyVal('nationality_ar', d.nationalityAr);
+          applyVal('id_doc_kind', d.docKind);
+          applyVal('reference', d.reference);
+          applyVal('civil_registry_no', d.civilRegNo);
+          applyVal('civil_registry_place', d.civilRegPlace);
+          applyVal('marital_status', d.maritalStatus);
+          applyVal('nssf_no', d.nssfNo);
+          if (d.idExpiryDate && isValidStrictIsoCalendarDate(d.idExpiryDate)) smTarget.id_expiry_date = d.idExpiryDate;
+          applyVal('work_permit_no', d.workPermitNo);
+          if (d.workPermitExpiry && isValidStrictIsoCalendarDate(d.workPermitExpiry)) smTarget.work_permit_expiry = d.workPermitExpiry;
+          applyVal('residency_no', d.residencyNo);
+          if (d.residencyExpiry && isValidStrictIsoCalendarDate(d.residencyExpiry)) smTarget.residency_expiry = d.residencyExpiry;
+          smTarget.modified_by = whoEmail;
+          smTarget.modified_at = nowIso;
+          smTarget.updated_at = nowIso;
+
+          const existingAtts = parseAttachmentsArray(smTarget.attachments).slice();
+          scanAtts.forEach(sa => {
+            const exSideIdx = existingAtts.findIndex(ea => ea && ((sa.side && ea.side === sa.side) || (sa._blob_id && ea._blob_id === sa._blob_id) || (ea.file_name === sa.file_name && ea.file_size === sa.file_size)));
+            if (exSideIdx >= 0) existingAtts[exSideIdx] = sa;
+            else existingAtts.push(sa);
+          });
+          smTarget.attachments = existingAtts;
+          syncRecordAttachmentsToDocumentVault('staff_members', smTarget);
+          const sSeedIdx = (SEED.records.staff_members || []).findIndex(r => r && String(r.id) === String(smTarget.id));
+          if (sSeedIdx >= 0) Object.assign(SEED.records.staff_members[sSeedIdx], smTarget);
+
+          const extraHrPosts = [];
+          if (nextOverride && prevCanonName && norm(nextOverride) !== norm(prevCanonName)) {
+            const smCoNorm = norm(canonCompany(smTarget.company || 'WTC'));
+            const stIdStr = String(smTarget.id || '').trim();
+            ['employments', 'freelance_entries', 'staff_assignments'].forEach(relTbl => {
+              if (!Array.isArray(STATE.customRecords[relTbl])) STATE.customRecords[relTbl] = [];
+              const seenRel = new Set();
+              const renameRelRow = rr => {
+                if (!rr || rr.voided) return false;
+                const bySid = Boolean(stIdStr && String(rr.staff_id || '').trim() === stIdStr);
+                const byName = norm(rr.staff || '') === norm(prevCanonName) && (!rr.company || norm(canonCompany(rr.company)) === smCoNorm);
+                if (!bySid && !byName) return false;
+                if (norm(rr.staff || '') === norm(nextOverride)) return false;
+                rr.staff = nextOverride;
+                rr.modified_by = whoEmail;
+                rr.modified_at = nowIso;
+                rr.updated_at = nowIso;
+                return true;
+              };
+              STATE.customRecords[relTbl].forEach(cr => {
+                if (renameRelRow(cr)) {
+                  if (cr.id != null) seenRel.add(String(cr.id));
+                  const sr = (SEED.records[relTbl] || []).find(x => x && String(x.id) === String(cr.id));
+                  if (sr) Object.assign(sr, cr);
+                  extraHrPosts.push([relTbl, Object.assign({}, cr)]);
+                }
+              });
+              (SEED.records[relTbl] || []).forEach(sr => {
+                if (!sr || (sr.id != null && seenRel.has(String(sr.id)))) return;
+                const cl = Object.assign({}, sr);
+                if (renameRelRow(cl)) {
+                  STATE.customRecords[relTbl].unshift(cl);
+                  Object.assign(sr, cl);
+                  extraHrPosts.push([relTbl, Object.assign({}, cl)]);
+                }
+              });
+            });
+          }
+          syncHrComplianceFields({ crKey: 'staff_members', record: smTarget, isEditingExisting: true, extraApiPosts: extraHrPosts });
+
+          if (!isDemoScopeActive()) {
+            await Promise.all(scanAtts.map(a => {
+              if (!a.data_url) return Promise.resolve(null);
+              if (a._blob_id) uploadedNowIds.push(a._blob_id);
+              return putDocBlob(a._blob_id, a.data_url, smTarget.company || '', 'hr_id');
+            }));
+            const postRes = await postRecordToLocalApi('staff_members', smTarget, { deferRender: true });
+            if (!postRes || (!postRes.ok && !postRes.shellOutdated)) {
+              cleanupUploadedNow();
+              if (preSnap) restoreStaffSameNameSnapshot(preSnap);
+              else Object.assign(smTarget, preTargetCopy);
+              toast((postRes && postRes.error) || 'Failed to save ID scan to server; local changes rolled back.', 'err');
+              S.busy = false;
+              _renderStaffIdScanModalBody();
+              return;
+            }
+            for (const [ek, er] of extraHrPosts) {
+              await postRecordToLocalApi(ek, er, { deferRender: true });
+            }
+          }
+          scanAtts.forEach(a => { if (a._blob_id && S.uploadedBlobIds) S.uploadedBlobIds.delete(a._blob_id); });
+          SEED._staffMembersSeededRev = '';
+          SEED._customRev = (SEED._customRev || 0) + 1;
+          applyCustomRecordsToSeed();
+          if (typeof invalidateAllSeedCaches === 'function') invalidateAllSeedCaches();
+          ensureStaffMembersSeeded();
+          saveLocalAuthAndRecords();
+        }
+        cur.saved = true;
+        toast('Saved ID card & metadata to HR Vault.', 'ok');
+        const nextUnsavedIdx = S.cards.findIndex(c => c && !c.saved);
+        if (nextUnsavedIdx >= 0) {
+          S.activeIdx = nextUnsavedIdx;
+          S.busy = false;
+          _renderStaffIdScanModalBody();
+          renderApp();
+        } else {
+          const cb = S.onSaved;
+          closeStaffIdSmartScanModal();
+          renderApp();
+          if (typeof cb === 'function') cb();
+        }
+      } catch (err) {
+        toast(`Could not save ID scan: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+        S.busy = false;
+        _renderStaffIdScanModalBody();
+      }
+    };
+
+    $('sidvCloseBtn')?.addEventListener('click', closeStaffIdSmartScanModal);
+    $('sidvCancelBtn')?.addEventListener('click', closeStaffIdSmartScanModal);
+    $('sidvUploadBtn')?.addEventListener('click', () => $('sidvFrontFilesInp')?.click());
+    $('sidvFrontFilesInp')?.addEventListener('change', ev => {
+      const files = Array.from((ev.target && ev.target.files) || []);
+      if (ev.target) ev.target.value = '';
+      if (files.length) addFilesToQueue(files);
+    });
+    $('sidvCamBtn')?.addEventListener('click', () => {
+      if (typeof openDocumentCameraCapture === 'function') {
+        openDocumentCameraCapture(files => { if (files && files.length) addFilesToQueue(Array.from(files)); }, { preset: 'card', attachmentOnly: true });
+      } else {
+        toast('Camera capture is unavailable.', 'err');
+      }
+    });
+    $('sidvPhoneQrBtn')?.addEventListener('click', () => {
+      if (!window.MFG_DOC_SCANNER || typeof window.MFG_DOC_SCANNER.openHrPhoneIdQrHandoff !== 'function') {
+        toast('Phone QR handoff module is not loaded.', 'err');
+        return;
+      }
+      window.MFG_DOC_SCANNER.openHrPhoneIdQrHandoff({
+        title: 'Scan ID or Permit from Phone',
+        company: S.defaultCompany || defaultEntryCompany() || '',
+        onResult: res => {
+          if (!res || !res.ok) return;
+          if (Array.isArray(res.attObjs)) {
+            res.attObjs.forEach(a => {
+              const bid = a && (a._blob_id || a.id);
+              if (bid && S.uploadedBlobIds) S.uploadedBlobIds.add(String(bid));
+            });
+          } else if (res.attObj && (res.attObj._blob_id || res.attObj.id) && S.uploadedBlobIds) {
+            S.uploadedBlobIds.add(String(res.attObj._blob_id || res.attObj.id));
+          }
+          const staffPool = _staffPoolFrequencyRanked(S.defaultCompany);
+          const matchInfo = (window.MFG_SMART_SCAN && window.MFG_SMART_SCAN.matchIdentityScanToStaff)
+            ? window.MFG_SMART_SCAN.matchIdentityScanToStaff(res, staffPool, { activeCompany: S.defaultCompany })
+            : { bestMatch: null, score: 0, candidates: [] };
+          const matched = (S.preselectStaffId ? staffPool.find(s => String(s.id) === String(S.preselectStaffId)) : null) || matchInfo.bestMatch;
+          S.cards.push({
+            uid: uid('sidc'),
+            frontFileName: res.fileName || 'Phone_ID_Scan.jpg',
+            frontRes: res,
+            backRes: null,
+            mergedRes: res,
+            matchInfo,
+            mode: (S.preselectStaffId || matched) ? 'existing' : 'new',
+            selectedStaffId: S.preselectStaffId || (matched ? String(matched.id) : ''),
+            overrideLatinName: false,
+            draft: _staffIdScanDraftFromMerged(res, matched),
+            saved: false
+          });
+          S.activeIdx = S.cards.length - 1;
+          _renderStaffIdScanModalBody();
+        }
+      });
+    });
+    $('sidvSampleBiBtn')?.addEventListener('click', () => addFilesToQueue(['lebanese_id']));
+    $('sidvSampleArBtn')?.addEventListener('click', () => addFilesToQueue(['lebanese_id_ar_only']));
+    $('sidvAddBackBtn')?.addEventListener('click', () => $('sidvBackFileInp')?.click());
+    $('sidvBackFileInp')?.addEventListener('change', ev => {
+      const f = ev.target && ev.target.files && ev.target.files[0];
+      if (ev.target) ev.target.value = '';
+      if (f) attachBackSide(f);
+    });
+    $('sidvSampleBackBtn')?.addEventListener('click', () => attachBackSide('lebanese_id_back'));
+    $('sidvSaveBtn')?.addEventListener('click', saveActiveCard);
+
+    const dropEl = $('sidvDropZone');
+    if (dropEl) {
+      dropEl.addEventListener('dragover', ev => { ev.preventDefault(); dropEl.classList.add('is-drag'); });
+      dropEl.addEventListener('dragleave', () => dropEl.classList.remove('is-drag'));
+      dropEl.addEventListener('drop', ev => {
+        ev.preventDefault();
+        dropEl.classList.remove('is-drag');
+        const files = Array.from((ev.dataTransfer && ev.dataTransfer.files) || []);
+        if (files.length) addFilesToQueue(files);
+      });
+    }
+
+    modal.querySelectorAll('[data-sidv-idx]').forEach(b => {
+      b.addEventListener('click', () => {
+        if (S.cards[S.activeIdx]) _readStaffIdModalDraftFromDom(S.cards[S.activeIdx]);
+        S.activeIdx = Number(b.getAttribute('data-sidv-idx') || 0) || 0;
+        _renderStaffIdScanModalBody();
+      });
+    });
+    modal.querySelectorAll('[data-sidv-pick-staff]').forEach(b => {
+      b.addEventListener('click', () => {
+        const cur = S.cards[S.activeIdx];
+        if (!cur) return;
+        const pid = String(b.getAttribute('data-sidv-pick-staff') || '');
+        const hit = staffPool.find(s => String(s.id) === pid) || null;
+        cur.mode = 'existing';
+        cur.selectedStaffId = pid;
+        cur.overrideLatinName = false;
+        if (hit) cur.draft = _staffIdScanDraftFromMerged(cur.mergedRes, hit);
+        _renderStaffIdScanModalBody();
+      });
+    });
+    $('sidvModeSelect')?.addEventListener('change', ev => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur) return;
+      _readStaffIdModalDraftFromDom(cur);
+      cur.mode = ev.target.value === 'new' ? 'new' : 'existing';
+      const hit = cur.mode === 'existing' ? staffPool.find(s => String(s.id) === String(cur.selectedStaffId)) : null;
+      cur.draft = _staffIdScanDraftFromMerged(cur.mergedRes, hit);
+      _renderStaffIdScanModalBody();
+    });
+    $('sidvStaffSelect')?.addEventListener('change', ev => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur) return;
+      cur.selectedStaffId = String(ev.target.value || '');
+      cur.overrideLatinName = false;
+      const hit = staffPool.find(s => String(s.id) === cur.selectedStaffId) || null;
+      cur.draft = _staffIdScanDraftFromMerged(cur.mergedRes, hit);
+      _renderStaffIdScanModalBody();
+    });
+    $('sidvOverrideNameChk')?.addEventListener('change', ev => {
+      const cur = S.cards[S.activeIdx];
+      if (!cur) return;
+      cur.overrideLatinName = Boolean(ev.target.checked);
+      const inp = $('sidvLatinNameInp');
+      if (inp) inp.readOnly = !cur.overrideLatinName;
+    });
+  }
+
+  function openStaffIdSmartScanModal(opts = {}) {
+    if (!canEnterForm('staff')) {
+      toast('Role permission: your seat cannot add or update staff IDs.', 'err');
+      return null;
+    }
+    let modal = $('staffIdScanModal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'staffIdScanModal';
+      modal.className = 'modal-backdrop';
+      modal.hidden = true;
+      modal.addEventListener('click', ev => { if (ev.target === modal) closeStaffIdSmartScanModal(); });
+      document.body.appendChild(modal);
+    }
+    STAFF_ID_SCAN_MODAL_STATE.open = true;
+    STAFF_ID_SCAN_MODAL_STATE.preselectStaffId = String((opts && opts.staffId) || '').trim();
+    STAFF_ID_SCAN_MODAL_STATE.defaultCompany = String((opts && opts.company) || defaultEntryCompany() || '').trim();
+    STAFF_ID_SCAN_MODAL_STATE.onSaved = (opts && typeof opts.onSaved === 'function') ? opts.onSaved : null;
+    STAFF_ID_SCAN_MODAL_STATE.cards = [];
+    STAFF_ID_SCAN_MODAL_STATE.uploadedBlobIds = new Set();
+    STAFF_ID_SCAN_MODAL_STATE.activeIdx = 0;
+    STAFF_ID_SCAN_MODAL_STATE.busy = false;
+    modal.hidden = false;
+    document.body.classList.add('modal-open');
+
+    if (STAFF_ID_SCAN_MODAL_STATE.keyHandler) document.removeEventListener('keydown', STAFF_ID_SCAN_MODAL_STATE.keyHandler);
+    STAFF_ID_SCAN_MODAL_STATE.keyHandler = ev => { if (ev.key === 'Escape' && STAFF_ID_SCAN_MODAL_STATE.open) closeStaffIdSmartScanModal(); };
+    document.addEventListener('keydown', STAFF_ID_SCAN_MODAL_STATE.keyHandler);
+
+    if (STAFF_ID_SCAN_MODAL_STATE.pasteHandler) document.removeEventListener('paste', STAFF_ID_SCAN_MODAL_STATE.pasteHandler);
+    STAFF_ID_SCAN_MODAL_STATE.pasteHandler = ev => {
+      if (!STAFF_ID_SCAN_MODAL_STATE.open || STAFF_ID_SCAN_MODAL_STATE.busy) return;
+      const files = Array.from((ev.clipboardData && ev.clipboardData.files) || []).filter(Boolean);
+      if (files.length) {
+        const up = $('sidvFrontFilesInp');
+        if (up) {
+          const dt = new DataTransfer();
+          files.forEach(f => dt.items.add(f));
+          up.files = dt.files;
+          up.dispatchEvent(new Event('change'));
+        }
+      }
+    };
+    document.addEventListener('paste', STAFF_ID_SCAN_MODAL_STATE.pasteHandler);
+
+    _renderStaffIdScanModalBody();
+    return STAFF_ID_SCAN_MODAL_STATE;
+  }
+
   function buildActiveWorkspaceViewHtml({ activeInd, univGroupKeys, canonicalViewTitle }) {
     let wsHtml = '';
     switch (STATE.view) {
@@ -218796,6 +225850,7 @@
       case 'coa_classes': wsHtml = renderCoaClasses(); break;
       case 'gl_automation': wsHtml = renderGlAutomation(); break;
       case 'ledger_treasury': wsHtml = renderLedgerTreasury(); break;
+      case 'reg_staff_ids': wsHtml = renderStaffIdsVaultView(); break;
       case 'reg_equipment':
       case 'reg_drivers':
       case 'reg_staff':
@@ -219612,7 +226667,7 @@
     return true;
   }
 
-  const _LSB_STRIP_SEL = '.ind-agr-pill, .cf-cand-pill, .void-btn, .row-sel-dot, [data-row-sel], .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .staff-hr-pack-inline-btn, .emp-hr-pack-btn, .tkt-print-mini, .tbl-th-tools, .th-filter-btn, .tbl-col-resizer, .btn-ind-wf, [data-open-prepayday-card], [data-set-pending-salary-id], [data-open-hr-pack]';
+  const _LSB_STRIP_SEL = '.ind-agr-pill, .cf-cand-pill, .void-btn, .row-sel-dot, [data-row-sel], .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .staff-hr-pack-inline-btn, .emp-hr-pack-btn, .emp-career-inline-btn, .tkt-print-mini, .tbl-th-tools, .th-filter-btn, .tbl-col-resizer, .btn-ind-wf, [data-open-prepayday-card], [data-set-pending-salary-id], [data-open-hr-pack], [data-open-staff-career]';
 
   function _filterLiveSelectedRows(selRows) {
     return (Array.isArray(selRows) ? selRows : []).filter(tr =>
@@ -219665,7 +226720,7 @@
           .forEach(th => {
             const masked = th.hasAttribute('data-masked-payroll') || Boolean(th.querySelector('[data-masked-payroll]'));
             const clone = th.cloneNode(true);
-            clone.querySelectorAll(_LSB_STRIP_SEL + ', i').forEach(n => n.remove());
+            clone.querySelectorAll(_LSB_STRIP_SEL + ', .staff-id-scan-inline-btn, [data-open-staff-id-scan], i').forEach(n => n.remove());
             const visText = (clone.textContent || '').replace(/[▲▼▾▴]/g, '').replace(/\s+/g, ' ').trim();
             const cleanHeader = masked
               ? 'Restricted'
@@ -219688,7 +226743,7 @@
             let raw = '';
             if (!domMasked) {
               const tdClone = td.cloneNode(true);
-              tdClone.querySelectorAll(_LSB_STRIP_SEL).forEach(n => n.remove());
+              tdClone.querySelectorAll(_LSB_STRIP_SEL + ', .staff-id-scan-inline-btn, [data-open-staff-id-scan]').forEach(n => n.remove());
               raw = _extractDetachedCellText(tdClone).replace(/\s+/g, ' ').trim();
             }
             const masked = domMasked
@@ -221096,7 +228151,8 @@
         e.stopPropagation();
         const recKey = previewRecAttBtn.getAttribute('data-preview-rec-att') || '';
         const recId = previewRecAttBtn.getAttribute('data-preview-rec-id') || '';
-        if (recKey && recId) openDocumentPreviewModal({ crKey: recKey, id: recId, attIdx: 0 });
+        const attIdx = Math.max(0, Number(previewRecAttBtn.getAttribute('data-preview-att-idx') || 0) || 0);
+        if (recKey && recId) openDocumentPreviewModal({ crKey: recKey, id: recId, attIdx });
         return;
       }
 
@@ -221248,6 +228304,32 @@
         openFatherNameBackfillModal();
         return;
       }
+      const openStaffIdScanBtn = t.closest('[data-open-staff-id-scan]');
+      if (openStaffIdScanBtn && container.contains(openStaffIdScanBtn)) {
+        e.stopPropagation();
+        const sid = openStaffIdScanBtn.getAttribute('data-open-staff-id-scan') || '';
+        openStaffIdSmartScanModal({ staffId: sid });
+        return;
+      }
+      const staffIdVaultChip = t.closest('[data-staff-id-vault-chip]');
+      if (staffIdVaultChip && container.contains(staffIdVaultChip)) {
+        e.stopPropagation();
+        STATE.staffIdsVaultChip = String(staffIdVaultChip.getAttribute('data-staff-id-vault-chip') || 'all');
+        const wsEl = $('workspace');
+        const keepY = wsEl ? wsEl.scrollTop : 0;
+        renderApp();
+        if (wsEl) wsEl.scrollTop = keepY;
+        return;
+      }
+      const staffIdVaultInsp = t.closest('[data-inspect-table][data-inspect-id]');
+      if (staffIdVaultInsp && container.contains(staffIdVaultInsp)) {
+        e.stopPropagation();
+        showRecordInspector(
+          staffIdVaultInsp.getAttribute('data-inspect-table') || 'staff_members',
+          staffIdVaultInsp.getAttribute('data-inspect-id') || ''
+        );
+        return;
+      }
       const watchdogToggle = t.closest('[data-toggle-permit-watchdog]');
       if (watchdogToggle && container.contains(watchdogToggle)) {
         e.stopPropagation();
@@ -221267,6 +228349,23 @@
         const keepY = wsEl ? wsEl.scrollTop : 0;
         renderApp();
         if (wsEl) wsEl.scrollTop = keepY;
+        return;
+      }
+      const openCareerBtn = t.closest('[data-open-staff-career]');
+      if (openCareerBtn && container.contains(openCareerBtn)) {
+        e.stopPropagation();
+        const stName = String(openCareerBtn.getAttribute('data-staff') || '').trim();
+        const coName = String(openCareerBtn.getAttribute('data-co') || '').trim();
+        const smHit = stName ? resolveStaffMember(stName, coName) : null;
+        if (smHit && smHit.id) {
+          showRecordInspector('staff_members', smHit.id, { scrollToId: 'inspStaffCareerBox' });
+          return;
+        }
+        const empPool = [].concat((STATE.customRecords && STATE.customRecords.employments) || [], (SEED && SEED.records && SEED.records.employments) || []).filter(x => x && !x.voided);
+        const empHit = empPool.find(x => norm(x.staff || '') === norm(stName) && (!coName || !x.company || norm(canonCompany(x.company)) === norm(canonCompany(coName)))) || empPool.find(x => norm(x.staff || '') === norm(stName));
+        if (empHit && empHit.id) {
+          showRecordInspector('employments', empHit.id, { scrollToId: 'inspStaffCareerBox' });
+        }
         return;
       }
       const hrPackBtn = t.closest('[data-open-hr-pack], .emp-hr-pack-btn, .staff-hr-pack-inline-btn');
@@ -221664,15 +228763,22 @@
           });
         } else if (wfAction === 'hsp_mem_collect') {
           const cont = Number(wfBtn.getAttribute('data-wf-contract') || 20000);
-          openIndustryDomainEntryModal('hsp_memberships', {
-            company: wfCo || 'Blanca',
-            member: wfBtn.getAttribute('data-wf-member') || '',
-            unit: wfBtn.getAttribute('data-wf-unit') || '',
-            season: wfBtn.getAttribute('data-wf-season') || 'Summer 2026',
-            contract_usd: cont,
-            paid_usd: cont,
-            _onPosted: () => { if (wfId) saveIndustryWorkflowPatch('hsp_memberships', wfId, { paid_usd: cont, balance_usd: 0, status: 'Paid in Full' }); }
-          });
+          const hspAll = typeof computeHospitalityOperations === 'function' ? computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true }) : { membershipRows: [] };
+          const existingMem = (hspAll.membershipRows || []).find(m => m && String(m.id || '').trim() === String(wfId || '').trim()) || null;
+          const memCont = existingMem ? Number(existingMem.contract_usd || cont) : cont;
+          const memPrior = existingMem ? Math.max(0, round2(Number(existingMem.paid_usd || 0))) : 0;
+          const memRem = Math.max(0, round2(memCont - memPrior));
+          openIndustryDomainEntryModal('hsp_memberships', Object.assign({}, existingMem || {}, {
+            id: wfId || (existingMem && existingMem.id) || undefined,
+            _workflowTargetId: wfId || (existingMem && existingMem.id) || undefined,
+            company: (existingMem && existingMem.company) || wfCo || 'Blanca',
+            member: (existingMem && existingMem.member) || wfBtn.getAttribute('data-wf-member') || '',
+            unit: (existingMem && existingMem.unit) || wfBtn.getAttribute('data-wf-unit') || '',
+            season: (existingMem && existingMem.season) || wfBtn.getAttribute('data-wf-season') || 'Summer 2026',
+            contract_usd: memCont,
+            _priorPaidUsd: memPrior,
+            collect_now_usd: memRem
+          }));
         } else if (wfAction === 'trd_imp_landed') {
           const targetImpId = wfBtn.getAttribute('data-wf-imp-id') || wfId;
           const wfDate = wfBtn.getAttribute('data-wf-date') || '';
@@ -221857,6 +228963,110 @@
           tenant: reWaBtn.getAttribute('data-re-tenant') || '',
           company: reWaBtn.getAttribute('data-re-co') || ''
         });
+        return;
+      }
+      const reApplyAdvBtn = e.target.closest('[data-re-p3-apply-adv]');
+      if (reApplyAdvBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        applyReTenantUnallocatedAdvance(reApplyAdvBtn.getAttribute('data-re-co') || '', reApplyAdvBtn.getAttribute('data-re-p3-apply-adv') || '');
+        return;
+      }
+      const qsBtn = e.target.closest('[data-ar-quick-settle]');
+      if (qsBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (STATE.kioskLocked) return;
+        const uNow = activeUser();
+        const lensNow = seatLens(uNow);
+        if (!uNow || !lensNow.books || !canEnterAny(uNow) || canModifyTextOnly(uNow)) {
+          toast('Supervisor or Finance entry rights required to record receipts', 'err');
+          return;
+        }
+        const qsKind = qsBtn.getAttribute('data-ar-quick-settle') || 'mfg_receipt';
+        const qsCo = qsBtn.getAttribute('data-qs-co') || '';
+        const qsParty = qsBtn.getAttribute('data-qs-party') || '';
+        const qsProp = qsBtn.getAttribute('data-qs-prop') || '';
+        const qsUnit = qsBtn.getAttribute('data-qs-unit') || '';
+        const qsRef = qsBtn.getAttribute('data-qs-ref') || '';
+        const qsId = qsBtn.getAttribute('data-qs-id') || '';
+        const qsOpen = Math.max(0, round2(Number(qsBtn.getAttribute('data-qs-open') || 0)));
+        if (qsKind === 'mfg_receipt') {
+          if (!canEnterForm('receipt', uNow)) {
+            toast('Your seat has no entry rights for this form', 'err');
+            return;
+          }
+          openEntryModal('receipt', {
+            company: qsCo || undefined,
+            customer: qsParty,
+            method: 'Payment',
+            amount: qsOpen > 0.005 ? qsOpen.toFixed(2) : undefined,
+            reference: qsRef || undefined,
+            notes: qsRef ? `Settlement for ${qsRef}` : undefined
+          });
+        } else if (qsKind === 're_receipts') {
+          const allReNow = typeof computeRealEstateOperations === 'function' ? computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true }) : null;
+          const tenCanon = typeof resolvePartyAtReadForInd === 'function'
+            ? resolvePartyAtReadForInd('Real Estate & Property', 'customer', qsParty, qsCo, '')
+            : qsParty;
+          const advHit = (allReNow && typeof computeReTenantUnappliedAdvanceMap === 'function')
+            ? computeReTenantUnappliedAdvanceMap(allReNow).get(`${norm(qsCo)}::${norm(tenCanon)}`)
+            : null;
+          const advUsd = advHit ? Number(advHit.unappliedAdvUsd || 0) : 0;
+          const netCashDue = Math.max(0, round2(qsOpen - advUsd));
+          const prefillAmt = advUsd > 0.005 ? netCashDue : qsOpen;
+          openIndustryDomainEntryModal('re_receipts', {
+            company: qsCo || undefined,
+            tenant: qsParty,
+            property: qsProp || undefined,
+            gross_usd: (advUsd > 0.005 || prefillAmt > 0.005) ? prefillAmt.toFixed(2) : undefined,
+            audit_flag: qsRef ? `Settlement for ${qsRef}` : undefined
+          });
+        } else if (qsKind === 'trd_receipts') {
+          openIndustryDomainEntryModal('trd_receipts', {
+            company: qsCo || undefined,
+            customer: qsParty,
+            method: 'Payment',
+            usd_amount: qsOpen > 0.005 ? qsOpen.toFixed(2) : undefined,
+            reference: qsRef || undefined
+          });
+        } else if (qsKind === 'hsp_memberships') {
+          const hspNow = typeof computeHospitalityOperations === 'function' ? computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true }) : { membershipRows: [] };
+          const existingMem = (hspNow.membershipRows || []).find(m => m && qsId && String(m.id || '').trim() === String(qsId).trim()) || null;
+          const memCont = existingMem ? Number(existingMem.contract_usd || qsOpen) : qsOpen;
+          const memPrior = existingMem ? Math.max(0, round2(Number(existingMem.paid_usd || 0))) : 0;
+          const memRem = Math.max(0, round2(memCont - memPrior));
+          openIndustryDomainEntryModal('hsp_memberships', Object.assign({}, existingMem || {
+            company: qsCo || 'Blanca',
+            member: qsParty,
+            unit: qsUnit || '',
+            season: qsRef || 'Summer 2026',
+            contract_usd: qsOpen
+          }, {
+            id: (existingMem && existingMem.id) || qsId || undefined,
+            _workflowTargetId: (existingMem && existingMem.id) || qsId || undefined,
+            _priorPaidUsd: memPrior,
+            collect_now_usd: memRem
+          }));
+        } else if (qsKind === 'ins_billing') {
+          const insNow = typeof computeInsuranceOperations === 'function' ? computeInsuranceOperations({ ignoreSearch: true, ignorePeriod: true }) : { policies: [], billing: [] };
+          const polUp = String(qsRef || '').trim().toUpperCase();
+          const rowUp = String(qsId || '').trim().toUpperCase();
+          const polHit = (insNow.policies || []).find(p => p && polUp && String(p.policy_no || p.id || '').trim().toUpperCase() === polUp)
+            || (insNow.billing || []).find(b => b && rowUp && String(b.id || '').trim().toUpperCase() === rowUp)
+            || null;
+          openIndustryDomainEntryModal('ins_billing', {
+            company: qsCo || 'Insurance Company',
+            client: qsParty,
+            policy_no: qsRef || '',
+            carrier: (polHit && polHit.carrier) || undefined,
+            instalment: 'Client Receipt',
+            _isClientReceipt: true,
+            client_billed_4112_usd: 0,
+            collected_usd: qsOpen > 0.005 ? qsOpen.toFixed(2) : undefined,
+            notes: qsRef ? `Premium receipt for ${qsRef}` : 'Client premium collection'
+          });
+        }
         return;
       }
 
@@ -223514,6 +230724,26 @@
       ev.preventDefault();
       openSalaryAdvanceReceiptModal(btn.getAttribute('data-sal-receipt-id') || '', { returnFocus: btn });
     }));
+    container.querySelectorAll('[data-perk-post]').forEach(btn => btn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const [pco, pym] = String(btn.getAttribute('data-perk-post') || '').split('|');
+      const again = btn.getAttribute('data-perk-repost') === '1';
+      if (again && btn.getAttribute('data-armed') !== '1') {
+        btn.setAttribute('data-armed', '1');
+        btn.textContent = 'Confirm Post Again';
+        if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(btn);
+        return;
+      }
+      const res = postPerkMonth(pco, pym, { repost: again });
+      if (res && res.ok) {
+        toast(again ? 'Perks posted again' : 'Perks posted', 'ok');
+        renderPayrollViewPreservingScroll({ fullPage: true });
+      } else {
+        toast((res && res.error) || 'Could not post perks', 'warn');
+      }
+    }));
+    if (container.querySelector('#payPerkPostNote')) schedulePerkAutoPost();
     container.querySelectorAll('[data-open-prepayday-card]').forEach(btn => btn.addEventListener('click', ev => {
       ev.stopPropagation();
       ev.preventDefault();
@@ -223528,6 +230758,21 @@
       payOpenPpdBtn.addEventListener('click', () => {
         if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.openPrePaydaySummaryModal === 'function') {
           window.MFG_AI_EDGE.openPrePaydaySummaryModal({ company: STATE.company });
+        }
+      });
+    }
+    const staffIdsSearchInp = $('staffIdsVaultSearchInp');
+    if (staffIdsSearchInp) {
+      staffIdsSearchInp.addEventListener('input', () => {
+        STATE.staffIdsVaultSearch = String(staffIdsSearchInp.value || '');
+        const baseRows = _staffIdsVaultScopedRows();
+        const filteredRows = _staffIdsVaultFilterRows(baseRows);
+        const wrapEl = $('staffIdsVaultTableWrap');
+        const pillEl = $('staffIdsVaultCountPill');
+        if (pillEl) pillEl.textContent = `${fmtNum(filteredRows.length)} / ${fmtNum(baseRows.length)}`;
+        if (wrapEl) {
+          wrapEl.innerHTML = _renderStaffIdsVaultTableBodyHtml(filteredRows);
+          if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(wrapEl);
         }
       });
     }
@@ -228843,6 +236088,7 @@
       resolveStaffShiftAssignment: (staff, co) => resolveStaffShiftAssignment(staff, co),
       resolveStaffShiftForDate: (staff, co, dateStr) => resolveStaffShiftForDate(staff, co, dateStr),
       resolveStaffPolicyForDate: (staff, co, dateStr) => resolveStaffPolicyForDate(staff, co, dateStr),
+      resolvePolicyGroupAtDate: (g, co, d) => resolvePolicyGroupAtDate(g, co, d),
       normalizeAttMathMode: v => normalizeAttMathMode(v),
       applyOvertimeSnapMinutes: (m, mode, blk, at) => applyOvertimeSnapMinutes(m, mode, blk, at),
       previewPolicyChangeImpact: (spec = {}) => previewPolicyChangeImpact(spec),
@@ -228856,6 +236102,7 @@
       holidayCalendars: () => HOLIDAY_CALENDARS.map(c => Object.assign({}, c)),
       getCompanyHolidayConfig: co => getCompanyHolidayConfig(co),
       applyCompanyHolidays: spec => applyCompanyHolidays(spec),
+      computeHolidayLossImpact: spec => computeHolidayLossImpact(spec),
       staffHolidayOn: (staff, co, dateStr) => staffHolidayOn(staff, co, dateStr),
       staffReceivesHolidays: (staff, co) => staffReceivesHolidays(staff, co),
       setStaffReceivesHolidays: (staff, co, on, fromIso) => setStaffReceivesHolidays(staff, co, on, fromIso),
@@ -228864,7 +236111,7 @@
       setCompanyDefaultPolicyGroupForTest: (co, gid, opts = {}) => setCompanyDefaultPolicyGroup(co, gid, Object.assign({ backfill: false }, opts)),
       attendanceFigureSig: row => attendanceFigureSig(row),
       renderPayroll: mode => renderPayroll(mode),
-      mergeWorkSchedulesForTest: remote => mergeWorkSchedules(remote),
+      mergeWorkSchedulesForTest: (remote, opts) => mergeWorkSchedules(remote, opts),
       saveCompanyHolidayConfigForTest: (co, cfg) => saveCompanyHolidayConfig(co, cfg),
       computeCompanyAttendanceOverrideDiff: co => computeCompanyAttendanceOverrideDiff(co),
       resetCompanyStaffOverrides: (co, names, opts) => resetCompanyStaffOverrides(co, names, opts),
@@ -229053,6 +236300,8 @@
     window.__openModalForm = (fid, prefill, opts) => openEntryModal(fid, prefill, opts || { forceSwitch: true });
     window.__openEntryModalForRecord = (crKey, id) => openEntryModalForRecord(crKey, id);
     window.__validateModalForm = opts => validateAndBuild(opts);
+    // Check-only (build/verify_site_pays_us.mjs): the CSV text of a table, as the Export button builds it.
+    window.__tableToCsvForCheck = table => tableToCsv(table);
     window.__openPendingSalaryModal = id => openPendingSalaryModal(id);
     window.__getStaffContractProfile = (staff, co, dt) => getStaffContractProfile(staff, co, dt);
     window.__computeStaffPayrollRegister = opts => computeStaffPayrollRegister(opts);
@@ -230967,9 +238216,11 @@
       };
     },
     computeRealEstateOperations: typeof computeRealEstateOperations === 'function' ? computeRealEstateOperations : null,
+    computeReTenantUnappliedAdvanceMap: typeof computeReTenantUnappliedAdvanceMap === 'function' ? computeReTenantUnappliedAdvanceMap : null,
     computeReLeasePeriodSpec: typeof computeReLeasePeriodSpec === 'function' ? computeReLeasePeriodSpec : null,
     computeRePhase3BillingQueue: typeof computeRePhase3BillingQueue === 'function' ? computeRePhase3BillingQueue : null,
     postRePeriodRentInvoice: typeof postRePeriodRentInvoice === 'function' ? postRePeriodRentInvoice : null,
+    applyReTenantUnallocatedAdvance: typeof applyReTenantUnallocatedAdvance === 'function' ? applyReTenantUnallocatedAdvance : null,
     openReTenantNoticeModal: typeof openReTenantNoticeModal === 'function' ? openReTenantNoticeModal : null,
     buildReTenantWhatsappNoticeText: typeof buildReTenantWhatsappNoticeText === 'function' ? buildReTenantWhatsappNoticeText : null,
     nextReOfficialTaxSeq: typeof nextReOfficialTaxSeq === 'function' ? nextReOfficialTaxSeq : null,
@@ -231102,6 +238353,10 @@
     getScopedMonthly: typeof getScopedMonthly === 'function' ? getScopedMonthly : null,
     revenueClass: window.__mfgRevenueClass || null,
     renderStatementSheet: typeof renderStatementSheet === 'function' ? renderStatementSheet : null,
+    renderStaffIdsVaultView: typeof renderStaffIdsVaultView === 'function' ? renderStaffIdsVaultView : null,
+    openStaffIdSmartScanModal: typeof openStaffIdSmartScanModal === 'function' ? openStaffIdSmartScanModal : null,
+    closeStaffIdSmartScanModal: typeof closeStaffIdSmartScanModal === 'function' ? closeStaffIdSmartScanModal : null,
+    scanAndMatchStaffIdFile: typeof scanAndMatchStaffIdFile === 'function' ? scanAndMatchStaffIdFile : null,
     resolveGroupTransferPlan: typeof resolveGroupTransferPlan === 'function' ? resolveGroupTransferPlan : null,
     groupTransferOptions: typeof groupTransferOptions === 'function' ? groupTransferOptions : null,
     passedOnNotReceived: typeof passedOnNotReceived === 'function' ? passedOnNotReceived : null,
