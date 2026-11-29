@@ -121,6 +121,7 @@
     boardSpeaking: false,
     hygieneAiSuggestions: {},
     hygieneSwappedPairs: {},
+    hygieneExpandedPreviews: {},
     hygieneBusy: false,
     hygieneReqGen: 0,
     hygieneShowResolved: false,
@@ -8160,6 +8161,7 @@
       EDGE_STATE.hygieneBusy = false;
       EDGE_STATE.hygieneAiSuggestions = {};
       EDGE_STATE.hygieneSwappedPairs = {};
+      EDGE_STATE.hygieneExpandedPreviews = {};
       EDGE_STATE.hygieneLastStatus = '';
       EDGE_STATE.hygieneLastStatusSpec = null;
       EDGE_STATE.mfgReconRows = null;
@@ -8176,6 +8178,7 @@
       EDGE_STATE.hygieneReqGen = (EDGE_STATE.hygieneReqGen || 0) + 1;
       EDGE_STATE.hygieneBusy = false;
       EDGE_STATE.hygieneSwappedPairs = {};
+      EDGE_STATE.hygieneExpandedPreviews = {};
       EDGE_STATE.hygieneLastStatus = '';
       EDGE_STATE.hygieneLastStatusSpec = null;
     }
@@ -8198,6 +8201,7 @@
       resetCloseStudioState();
       EDGE_STATE.hygieneAiSuggestions = {};
       EDGE_STATE.hygieneSwappedPairs = {};
+      EDGE_STATE.hygieneExpandedPreviews = {};
       EDGE_STATE.hygieneLastStatus = '';
       EDGE_STATE.hygieneLastStatusSpec = null;
     }
@@ -8375,6 +8379,7 @@
     EDGE_STATE.hygieneBusy = false;
     EDGE_STATE.hygieneAiSuggestions = {};
     EDGE_STATE.hygieneSwappedPairs = {};
+    EDGE_STATE.hygieneExpandedPreviews = {};
     EDGE_STATE.hygieneLastStatus = '';
     EDGE_STATE.hygieneLastStatusSpec = null;
   }
@@ -11019,8 +11024,20 @@
   };
 
   const DH_STOPWORDS = new Set([
-    'el', 'al', 'l', 'la', 'le', 'les', 'de', 'du', 'des', 'sal', 'sarl', 'llc',
-    'co', 'company', 'est', 'ets', 'inc', 'ltd', 'and', 'for', 'the'
+    'el', 'al', 'l', 'la', 'le', 'les', 'de', 'du', 'des', 'sal', 'sarl', 'llc', 'wll', 'sall', 'sgr',
+    'co', 'company', 'est', 'ets', 'inc', 'ltd', 'limited', 'corp', 'corporation', 'cie', 'fzco', 'fze',
+    'and', 'for', 'the',
+    'mr', 'mrs', 'ms', 'miss', 'dr', 'eng', 'engr', 'prof', 'me', 'maitre',
+    'haj', 'hajj', 'hajje', 'hajji', 'haji', 'sheikh', 'cheikh'
+  ]);
+
+  const DH_AR_STOPWORDS = new Set([
+    '\u0627\u0644\u0633\u064a\u062f', '\u0627\u0644\u0633\u064a\u062f\u0629', '\u0633\u064a\u062f', '\u0633\u064a\u062f\u0629',
+    '\u0627\u0644\u0645\u0647\u0646\u062f\u0633', '\u0627\u0644\u0645\u0647\u0646\u062f\u0633\u0629', '\u0645\u0647\u0646\u062f\u0633', '\u0645\u0647\u0646\u062f\u0633\u0629',
+    '\u0627\u0644\u062f\u0643\u062a\u0648\u0631', '\u0627\u0644\u062f\u0643\u062a\u0648\u0631\u0629', '\u062f\u0643\u062a\u0648\u0631', '\u062f\u0643\u062a\u0648\u0631\u0629',
+    '\u0627\u0644\u062d\u0627\u062c', '\u0627\u0644\u062d\u0627\u062c\u0629', '\u062d\u0627\u062c', '\u062d\u0627\u062c\u0629',
+    '\u0627\u0644\u0634\u064a\u062e', '\u0634\u064a\u062e',
+    '\u0634\u0645\u0644', '\u0634\u0645\u0645'
   ]);
 
   const DH_AR_CHAR = {
@@ -11036,10 +11053,33 @@
     return String(raw == null ? '' : raw).trim().replace(/\s+/g, ' ').toLowerCase();
   }
 
-  function dhAlphaTokens(raw) {
-    return dhNormBasic(raw)
+  function dhCollapseDottedAffixes(raw) {
+    let s = normalizeDigits(String(raw == null ? '' : raw))
       .normalize('NFD')
       .replace(/[\u0300-\u036f\u0640\u064B-\u065F]/g, '')
+      .trim()
+      .toLowerCase();
+    if (!s) return '';
+    // Collapse dotted/spaced Latin initialisms & legal suffixes (S.A.L., S.A.R.L., W.L.L., S.G.R.) without touching single trailing initials like "Maya S."
+    s = s.replace(/(^|[\s\-\/(&])((?:[a-z]\.\s*){2,}|(?:[a-z]\.\s*)+[a-z](?=\s|$|[,)\-\/&]))/g, (_, pre, run) => `${pre}${run.replace(/[.\s]+/g, '')} `);
+    // Collapse Arabic legal suffixes ش.م.ل / ش م ل / ش.م.م / ش م م
+    s = s.replace(/(^|[\s\-\/(&])\u0634[\s.]*\u0645[\s.]*\u0644\.?(?=$|[\s,\-\/)&])/g, '$1\u0634\u0645\u0644 ');
+    s = s.replace(/(^|[\s\-\/(&])\u0634[\s.]*\u0645[\s.]*\u0645\.?(?=$|[\s,\-\/)&])/g, '$1\u0634\u0645\u0645 ');
+    return s;
+  }
+
+  function dhStripArabicAffixes(str) {
+    if (!str) return '';
+    let s = String(str)
+      .replace(/(^|[\s\-\/(&])([^\s\-\/(&]+)/g, (m, pre, tok) => (DH_AR_STOPWORDS.has(tok) ? pre : m));
+    // Strip Arabic definite article Al-/El- ("ال") on Arabic tokens with >= 3 trailing chars
+    s = s.replace(/(^|[\s\-\/])\u0627\u0644(?=[\u0621-\u064A]{3,})/g, '$1');
+    s = s.replace(/(^|[\s\-\/(&])([^\s\-\/(&]+)/g, (m, pre, tok) => (DH_AR_STOPWORDS.has(tok) ? pre : m));
+    return s;
+  }
+
+  function dhAlphaTokens(raw) {
+    return dhCollapseDottedAffixes(raw)
       .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
       .split(/\s+/)
       .filter(Boolean);
@@ -11056,16 +11096,29 @@
     return false;
   }
 
+  function buildCleanCoreKey(rawName) {
+    let s = dhCollapseDottedAffixes(rawName);
+    if (!s) return '';
+    s = dhStripArabicAffixes(s)
+      .replace(/[\u0622\u0623\u0625]/g, '\u0627')
+      .replace(/\u0629/g, '\u0647')
+      .replace(/\u0649/g, '\u064a');
+    const rawToks = s
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .split(/\s+/)
+      .map(t => t.trim())
+      .filter(Boolean);
+    const nonStop = rawToks.filter(t => !DH_STOPWORDS.has(t) && !DH_AR_STOPWORDS.has(t));
+    if (!nonStop.length) return '';
+    const joined = nonStop.join('');
+    return joined.length >= 2 ? joined : '';
+  }
+
   function buildTransliterationSkeleton(rawName) {
-    let s = normalizeDigits(String(rawName == null ? '' : rawName))
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f\u0640\u064B-\u065F]/g, '')
-      .trim()
-      .toLowerCase();
+    let s = dhCollapseDottedAffixes(rawName);
     if (!s) return '';
 
-    // Strip Arabic definite article Al-/El- ("ال") on Arabic tokens with >= 3 trailing chars
-    s = s.replace(/(^|[\s\-\/])\u0627\u0644(?=[\u0621-\u064A]{3,})/g, '$1');
+    s = dhStripArabicAffixes(s);
 
     // Transliterate Arabic letters while keeping Latin alphanumerics intact
     let xlat = '';
@@ -11168,8 +11221,18 @@
     const scoreOf = nm => Number(freqMap.get(dhNormBasic(nm)) || 0);
     const orderedNames = names.slice().sort((a, b) => scoreOf(b) - scoreOf(a));
 
+    const cleanBuckets = new Map();
     const buckets = new Map();
     orderedNames.forEach(nm => {
+      const cleanKey = buildCleanCoreKey(nm);
+      if (cleanKey) {
+        let cArr = cleanBuckets.get(cleanKey);
+        if (!cArr) {
+          cArr = [];
+          cleanBuckets.set(cleanKey, cArr);
+        }
+        cArr.push(nm);
+      }
       const skel = buildTransliterationSkeleton(nm);
       if (!skel) return;
       let arr = buckets.get(skel);
@@ -11268,23 +11331,30 @@
       });
     };
 
-    buckets.forEach((arr, skelKey) => {
-      if (!arr || arr.length < 2) return;
-      let canon = arr[0];
-      let anchorPinned = false;
-      const target0 = resolveAnchorTarget(canon);
-      if (target0 && dhNormBasic(target0) !== dhNormBasic(canon)) {
-        const memberHit = arr.find(x => dhNormBasic(x) === dhNormBasic(target0));
-        if (memberHit) {
-          canon = memberHit;
-          anchorPinned = true;
+    const emitBucketPairs = (bucketMap, reasonBuilder, skelPrefix) => {
+      bucketMap.forEach((arr, keyVal) => {
+        if (!arr || arr.length < 2) return;
+        let canon = arr[0];
+        let anchorPinned = false;
+        const target0 = resolveAnchorTarget(canon);
+        if (target0 && dhNormBasic(target0) !== dhNormBasic(canon)) {
+          const memberHit = arr.find(x => dhNormBasic(x) === dhNormBasic(target0));
+          if (memberHit) {
+            canon = memberHit;
+            anchorPinned = true;
+          }
         }
-      }
-      for (let i = 0; i < arr.length; i++) {
-        if (dhNormBasic(arr[i]) === dhNormBasic(canon)) continue;
-        pushPair(canon, arr[i], 'deterministic', `Phonetic / cross-script skeleton "${skelKey}"`, skelKey, anchorPinned);
-      }
-    });
+        for (let i = 0; i < arr.length; i++) {
+          if (dhNormBasic(arr[i]) === dhNormBasic(canon)) continue;
+          pushPair(canon, arr[i], 'deterministic', reasonBuilder(keyVal), skelPrefix ? `${skelPrefix}${keyVal}` : keyVal, anchorPinned);
+        }
+      });
+    };
+
+    // Pass 1: exact clean-core matches after honorific/legal/punctuation stripping (minLen >= 2)
+    emitBucketPairs(cleanBuckets, k => `Clean core match "${k}"`, 'clean:');
+    // Pass 2: phonetic / cross-script skeleton matches (alphaOnly >= 4); pairMap deduplicates Pass 1 hits
+    emitBucketPairs(buckets, k => `Phonetic / cross-script skeleton "${k}"`, '');
 
     const aiList = (EDGE_STATE.hygieneAiSuggestions && Array.isArray(EDGE_STATE.hygieneAiSuggestions[`${ind}|${spec.kind}`]))
       ? EDGE_STATE.hygieneAiSuggestions[`${ind}|${spec.kind}`]
@@ -11342,6 +11412,9 @@
 
   function renderDhReasonHtml(item) {
     const raw = sanitizeOutward((item && item.reason) || '');
+    if (item && item.skeleton && String(item.skeleton).startsWith('clean:')) {
+      return `<span>Normalized name match</span> <span data-no-i18n="1">&quot;${esc(sanitizeOutward(String(item.skeleton).slice(6)))}&quot;</span>`;
+    }
     if (item && item.skeleton && item.skeleton !== 'ai' && item.skeleton !== 'saved') {
       return `<span>Phonetic / cross-script skeleton</span> <span data-no-i18n="1">&quot;${esc(sanitizeOutward(item.skeleton))}&quot;</span>`;
     }
@@ -11354,6 +11427,10 @@
     if (item && item.skeleton === 'saved') {
       if (!raw || /^Saved alias decision$/i.test(raw)) {
         return '<span>Saved alias decision</span>';
+      }
+      const cleanMatch = /^Clean core match "([^"]+)"$/i.exec(raw);
+      if (cleanMatch) {
+        return `<span>Normalized name match</span> <span data-no-i18n="1">&quot;${esc(cleanMatch[1])}&quot;</span>`;
       }
       const skMatch = /^Phonetic \/ cross-script skeleton "([^"]+)"$/i.exec(raw);
       if (skMatch) {
@@ -11372,7 +11449,7 @@
       if (spec.type === 'key' && spec.key) return `<span>${esc(spec.key)}</span>`;
       if (spec.type === 'ai_count') return `<b data-no-i18n="1">${Number(spec.count || 0)}</b> <span>AI-grounded alias candidate(s) ready for review.</span>`;
       if (spec.type === 'confirm') {
-        return `<span>Confirmed Alias</span><span data-no-i18n="1">: </span><b data-no-i18n="1">${esc(spec.alias || '')}</b> <span>maps to</span> <b data-no-i18n="1">${esc(spec.canonical || '')}</b><span data-no-i18n="1"> (</span><span>forms only; historical balances unchanged</span><span data-no-i18n="1">).</span>`;
+        return `<span>Confirmed Alias</span><span data-no-i18n="1">: </span><b data-no-i18n="1">${esc(spec.alias || '')}</b> <span>maps to</span> <b data-no-i18n="1">${esc(spec.canonical || '')}</b><span data-no-i18n="1"> (</span><span>reversible; unifies AR/AP, statements and agreements while keeping raw records intact</span><span data-no-i18n="1">).</span>`;
       }
       if (spec.type === 'dismiss') {
         return `<span>Kept Separate</span><span data-no-i18n="1">: </span><b data-no-i18n="1">${esc(spec.alias || '')}</b><span data-no-i18n="1"> / </span><b data-no-i18n="1">${esc(spec.canonical || '')}</b><span data-no-i18n="1"> (</span><span>will not be flagged together</span><span data-no-i18n="1">).</span>`;
@@ -11476,6 +11553,45 @@
     }
   }
 
+  function fmtDhUsd(val) {
+    const num = Number(val || 0);
+    const absStr = Math.abs(num).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return num < 0 ? `-$${absStr}` : `$${absStr}`;
+  }
+
+  function renderDhPreviewBoxHtml(idx, pv) {
+    const tCnt = Number((pv && pv.ticketCount) || 0);
+    const vCnt = Number((pv && pv.voucherCount) || 0);
+    const aCnt = Number((pv && pv.agreementCount) || 0);
+    const hasLinked = Boolean(pv && (tCnt > 0 || vCnt > 0 || aCnt > 0 || (!pv.currencyRestricted && Number(pv.openBalanceUsd || 0) !== 0)));
+    const hasWm = Boolean(pv && pv.watermarkHold && pv.watermarkHold.held);
+    const samples = (pv && Array.isArray(pv.sampleItems)) ? pv.sampleItems.slice(0, 6) : [];
+    return `
+      <div class="aie-dh-preview-box" data-dh-preview-box="${idx}">
+        <div class="aie-dh-preview-note"><span>Unifies alias into canonical at read time; raw workbook records stay intact</span></div>
+        ${hasLinked ? `
+          <div class="aie-dh-preview-stats">
+            <div class="aie-dh-stat"><span class="aie-dh-stat-lbl">Tickets</span><b data-no-i18n="1">${tCnt}</b></div>
+            <div class="aie-dh-stat"><span class="aie-dh-stat-lbl">Vouchers</span><b data-no-i18n="1">${vCnt}</b></div>
+            <div class="aie-dh-stat"><span class="aie-dh-stat-lbl">Agreements</span><b data-no-i18n="1">${aCnt}</b></div>
+            <div class="aie-dh-stat"><span class="aie-dh-stat-lbl">Open Balance</span>${pv.currencyRestricted ? '<b>Restricted</b>' : `<b data-no-i18n="1">${fmtDhUsd(pv.openBalanceUsd || 0)}</b>`}</div>
+          </div>
+        ` : '<div class="aie-dh-meta"><span>No linked tickets or agreements on alias</span></div>'}
+        ${hasWm ? `
+          <div class="aie-dh-wm-note"><b>Sent lock</b><span data-no-i18n="1">: </span><span>Held separate while marked as sent through</span><span data-no-i18n="1"> ${esc(pv.watermarkHold.lockedThrough || '')}</span></div>
+        ` : ''}
+        ${samples.length ? `
+          <div class="aie-dh-sample-list">${samples.map(s => {
+            const txt = (s.id && s.label && s.label !== s.id && !String(s.label).includes(String(s.id)))
+              ? `${s.id} · ${s.label}`
+              : (s.label || s.id || '');
+            return `<span class="aie-dh-sample-chip" data-no-i18n="1">${esc(txt)}${s.date ? ` (${esc(s.date)})` : ''}</span>`;
+          }).join('')}</div>
+        ` : ''}
+      </div>
+    `;
+  }
+
   function mountDataHygienePanel(forceRebuild) {
     const viewKey = (D && D.STATE && D.STATE.view) || '';
     const spec = DH_VIEW_SPEC[viewKey];
@@ -11496,8 +11612,26 @@
     const curLang = (typeof window !== 'undefined' && window.MFG_I18N && typeof window.MFG_I18N.getLang === 'function')
       ? String(window.MFG_I18N.getLang() || 'en')
       : 'en';
+    const expMap = (EDGE_STATE.hygieneExpandedPreviews && typeof EDGE_STATE.hygieneExpandedPreviews === 'object')
+      ? EDGE_STATE.hygieneExpandedPreviews
+      : {};
+    const pendingSlice = data.pending.slice(0, 30);
+    const previewByIdx = pendingSlice.map(it => {
+      const isExp = Boolean(it && it.swapKey && expMap[it.swapKey]);
+      if (!isExp || typeof D.previewPartyHygieneImpact !== 'function') return null;
+      return D.previewPartyHygieneImpact({
+        industry: data.industry,
+        kind: data.kind,
+        canonical: it.canonical,
+        alias: it.alias,
+        company: (D.STATE && D.STATE.company) || 'ALL'
+      });
+    });
     const dhSig = [
       viewKey,
+      (D.STATE && D.STATE.company) || '',
+      (D.STATE && D.STATE.activeUserIdx) || 0,
+      (D.STATE && D.STATE.officialBookScope) ? 1 : 0,
       data.industry,
       data.kind,
       curLang,
@@ -11507,7 +11641,14 @@
       pendingCnt,
       resolvedCnt,
       EDGE_STATE.hygieneLastStatus || '',
-      data.pending.slice(0, 30).map(it => `${it.canonical}\x1f${it.alias}\x1f${it.status}\x1f${it.source}\x1f${it.skeleton}\x1f${it.swapped ? 1 : 0}`).join('\x1e'),
+      pendingSlice.map((it, idx) => {
+        const pv = previewByIdx[idx];
+        const pvKey = pv
+          ? `${pv.ticketCount}|${pv.voucherCount}|${pv.agreementCount}|${pv.currencyRestricted ? 'R' : pv.openBalanceUsd}|${(pv.watermarkHold && pv.watermarkHold.held) ? pv.watermarkHold.lockedThrough : ''}`
+          : '';
+        const isExp = Boolean(it.swapKey && expMap[it.swapKey]);
+        return `${it.canonical}\x1f${it.alias}\x1f${it.status}\x1f${it.source}\x1f${it.skeleton}\x1f${it.swapped ? 1 : 0}\x1f${isExp ? 1 : 0}\x1f${pvKey}`;
+      }).join('\x1e'),
       EDGE_STATE.hygieneShowResolved
         ? data.resolved.slice(0, 40).map(it => `${it.canonical}\x1f${it.alias}\x1f${it.status}\x1f${(it.rule && it.rule.updated_at) || ''}`).join('\x1e')
         : ''
@@ -11524,8 +11665,11 @@
     panel.setAttribute('data-dh-kind', data.kind);
     panel.setAttribute('data-dh-sig', dhSig);
 
-    const rowsHtml = data.pending.length
-      ? data.pending.slice(0, 30).map((item, idx) => `
+    const rowsHtml = pendingSlice.length
+      ? pendingSlice.map((item, idx) => {
+          const pv = previewByIdx[idx];
+          const isExp = Boolean(item.swapKey && expMap[item.swapKey]);
+          return `
           <div class="aie-dh-row" data-dh-row="${idx}">
             <div class="aie-dh-pair">
               <span class="aie-dh-keep-lbl">Keep</span>
@@ -11536,11 +11680,14 @@
               <span class="aie-dh-meta"><span data-no-i18n="1">(</span><span class="aie-dh-src">${item.source === 'ai' ? 'AI Edge' : 'Local'}</span><span data-no-i18n="1"> · </span>${renderDhReasonHtml(item)}<span data-no-i18n="1">)</span></span>
             </div>
             <div class="aie-dh-row-btns">
+              <button type="button" class="btn btn-ghost-bar btn-sm" data-dh-preview="${idx}" aria-expanded="${isExp ? 'true' : 'false'}">${isExp ? 'Hide Preview' : 'Preview'}</button>
               <button type="button" class="btn btn-primary btn-sm" data-dh-confirm="${idx}">Confirm Alias</button>
               <button type="button" class="btn btn-ghost-bar btn-sm" data-dh-dismiss="${idx}">Keep Separate</button>
             </div>
+            ${isExp ? renderDhPreviewBoxHtml(idx, pv) : ''}
           </div>
-        `).join('')
+        `;
+        }).join('')
       : '<div class="aie-dh-empty">No unreviewed transliteration or phonetic alias clusters detected in this scope.</div>';
 
     const resolvedHtml = (EDGE_STATE.hygieneShowResolved && resolvedCnt > 0)
@@ -11605,6 +11752,22 @@
         mountDataHygienePanel(true);
       };
     }
+    panel.querySelectorAll('[data-dh-preview]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-dh-preview'));
+        const item = data.pending[idx];
+        if (!item || !item.swapKey) return;
+        if (!EDGE_STATE.hygieneExpandedPreviews || typeof EDGE_STATE.hygieneExpandedPreviews !== 'object') {
+          EDGE_STATE.hygieneExpandedPreviews = {};
+        }
+        if (EDGE_STATE.hygieneExpandedPreviews[item.swapKey]) {
+          delete EDGE_STATE.hygieneExpandedPreviews[item.swapKey];
+        } else {
+          EDGE_STATE.hygieneExpandedPreviews[item.swapKey] = true;
+        }
+        mountDataHygienePanel(true);
+      });
+    });
     panel.querySelectorAll('[data-dh-swap]').forEach(btn => {
       btn.addEventListener('click', () => {
         const idx = Number(btn.getAttribute('data-dh-swap'));
@@ -11636,7 +11799,7 @@
           reason: item.reason
         });
         EDGE_STATE.hygieneLastStatusSpec = { type: 'confirm', alias: item.canonical, canonical: item.alias };
-        EDGE_STATE.hygieneLastStatus = `Confirmed Alias: ${item.canonical} maps to ${item.alias} (forms only; historical balances unchanged).`;
+        EDGE_STATE.hygieneLastStatus = `Confirmed Alias: ${item.canonical} maps to ${item.alias} (reversible; unifies AR/AP, statements and agreements while keeping raw records intact).`;
         mountDataHygienePanel(true);
       });
     });
@@ -11657,8 +11820,11 @@
         if (item.swapKey && EDGE_STATE.hygieneSwappedPairs) {
           delete EDGE_STATE.hygieneSwappedPairs[item.swapKey];
         }
+        if (item.swapKey && EDGE_STATE.hygieneExpandedPreviews) {
+          delete EDGE_STATE.hygieneExpandedPreviews[item.swapKey];
+        }
         EDGE_STATE.hygieneLastStatusSpec = { type: 'confirm', alias: item.alias, canonical: item.canonical };
-        EDGE_STATE.hygieneLastStatus = `Confirmed Alias: ${item.alias} maps to ${item.canonical} (forms only; historical balances unchanged).`;
+        EDGE_STATE.hygieneLastStatus = `Confirmed Alias: ${item.alias} maps to ${item.canonical} (reversible; unifies AR/AP, statements and agreements while keeping raw records intact).`;
         mountDataHygienePanel(true);
       });
     });
@@ -11678,6 +11844,9 @@
         });
         if (item.swapKey && EDGE_STATE.hygieneSwappedPairs) {
           delete EDGE_STATE.hygieneSwappedPairs[item.swapKey];
+        }
+        if (item.swapKey && EDGE_STATE.hygieneExpandedPreviews) {
+          delete EDGE_STATE.hygieneExpandedPreviews[item.swapKey];
         }
         EDGE_STATE.hygieneLastStatusSpec = { type: 'dismiss', alias: item.alias, canonical: item.canonical };
         EDGE_STATE.hygieneLastStatus = `Kept Separate: ${item.alias} / ${item.canonical} (will not be flagged together).`;
@@ -11717,6 +11886,7 @@
     resetTransientDemoInputs,
     init,
     syncAllSurfacesNow,
+    buildCleanCoreKey,
     buildTransliterationSkeleton,
     computeDataHygieneClusters,
     runDataHygieneAiSuggest,

@@ -1076,6 +1076,94 @@
   flex-wrap: wrap;
   margin-inline-start: auto;
 }
+.aie-dh-preview-box {
+  flex: 1 0 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #FAF6EE;
+  border: 1px dashed #D8C7AE;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+:root[data-theme="dark"] .aie-dh-preview-box {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(250, 246, 238, 0.18);
+}
+.aie-dh-preview-note {
+  font-size: 11px;
+  color: #6E512D;
+}
+:root[data-theme="dark"] .aie-dh-preview-note {
+  color: #D4C8B4;
+}
+.aie-dh-preview-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.aie-dh-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: #FFFFFF;
+  border: 1px solid #E5DEC9;
+  font-size: 11px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+:root[data-theme="dark"] .aie-dh-stat {
+  background: #140F0B;
+  border-color: rgba(250, 246, 238, 0.14);
+  color: #F3EAD8;
+}
+.aie-dh-stat-lbl {
+  color: #6E512D;
+}
+:root[data-theme="dark"] .aie-dh-stat-lbl {
+  color: #C8BFA8;
+}
+.aie-dh-wm-note {
+  font-size: 11px;
+  color: #9A3412;
+  background: rgba(201, 106, 34, 0.09);
+  border: 1px solid rgba(201, 106, 34, 0.25);
+  border-radius: 5px;
+  padding: 4px 8px;
+}
+:root[data-theme="dark"] .aie-dh-wm-note {
+  color: #FDBA74;
+  background: rgba(240, 144, 69, 0.15);
+  border-color: rgba(240, 144, 69, 0.35);
+}
+.aie-dh-sample-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.aie-dh-sample-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #FFFFFF;
+  border: 1px solid #E5DEC9;
+  color: #3E2D20;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+:root[data-theme="dark"] .aie-dh-sample-chip {
+  background: #140F0B;
+  border-color: rgba(250, 246, 238, 0.14);
+  color: #EADFCC;
+}
 .aie-dh-empty {
   margin-top: 8px;
   font-size: 11.5px;
