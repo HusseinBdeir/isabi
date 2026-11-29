@@ -425,8 +425,14 @@ try {
   fCtx.bucket.get = realGet;
   const full = await fCtx.ps({ op: 'fetch_renewal', sid: SID(34) }, 'u3');
   const r2Kept = [...fCtx.bucket.objects.keys()].filter(k => k.startsWith(`phone-scan/${SID(34)}/`)).length;
-  ok('17. fetch_renewal reports storedPages and readFailed when a stored photo cannot be read; the row and both photos stay; a later read returns both',
-    partial.status === 200 && partial.json?.storedPages === 2 && partial.json?.readFailed === true && partial.json?.pages?.length === 1
+  // A claimed submission whose photos are still being written reports writing: true.
+  const m34 = fCtx.meta(SID(34));
+  fCtx.d1.db.prepare("UPDATE phone_scan_sessions SET status = 'connected' WHERE sid = ?").run(SID(34));
+  const midWrite = await fCtx.ps({ op: 'fetch_renewal', sid: SID(34) }, 'u3');
+  fCtx.d1.db.prepare("UPDATE phone_scan_sessions SET status = 'id_ready' WHERE sid = ?").run(SID(34));
+  ok('17. fetch_renewal reports storedPages and readFailed when a stored photo cannot be read, and writing while a submission is still being stored; the row and both photos stay; a later read returns both',
+    Boolean(m34 && m34.submitted) && midWrite.json?.writing === true && full.json?.writing === false
+    && partial.status === 200 && partial.json?.storedPages === 2 && partial.json?.readFailed === true && partial.json?.pages?.length === 1
     && r2Kept === 2 && Boolean(fCtx.meta(SID(34)))
     && full.json?.storedPages === 2 && full.json?.readFailed === false && full.json?.pages?.length === 2,
     { partial: { s: partial.status, stored: partial.json?.storedPages, rf: partial.json?.readFailed, n: partial.json?.pages?.length }, r2Kept, full: { stored: full.json?.storedPages, rf: full.json?.readFailed } });

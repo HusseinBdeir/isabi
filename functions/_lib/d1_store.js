@@ -12906,7 +12906,7 @@ async function handleIdRenewalHrOp(env, opKind, body, session, request) {
   }
   // fetch_renewal: the photos and fields the staff member sent, for HR review only.
   if (!meta.submitted) {
-    return jsonResponse({ ok: true, renewal: idRenewalHrSummary(row, meta, nowMs), pages: [], storedPages: 0, readFailed: false, extracted: null });
+    return jsonResponse({ ok: true, renewal: idRenewalHrSummary(row, meta, nowMs), pages: [], storedPages: 0, readFailed: false, writing: false, extracted: null });
   }
   const pages = safeJsonParse(row.pages_json, []);
   const outPages = [];
@@ -12929,7 +12929,9 @@ async function handleIdRenewalHrOp(env, opKind, body, session, request) {
   }
   // storedPages / readFailed let the client tell "no photo was ever stored" (safe to close) from "a stored
   // photo could not be read right now" (keep the request; never purge photos HR has not received).
-  return jsonResponse({ ok: true, renewal: idRenewalHrSummary(row, meta, nowMs), pages: outPages, storedPages, readFailed, extracted: meta.extracted || null });
+  // writing: the submission is claimed but its photos are still being stored (status turns id_ready at the end).
+  const writing = String(row.status || '') !== 'id_ready';
+  return jsonResponse({ ok: true, renewal: idRenewalHrSummary(row, meta, nowMs), pages: outPages, storedPages, readFailed, writing, extracted: meta.extracted || null });
 }
 
 async function handleIdRenewalInit(env, body, session, request, sid, tok, nowMs) {
