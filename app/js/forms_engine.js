@@ -1131,6 +1131,15 @@
           <div id="pr_comm_history_box" class="form-field span-3" ${isCommForm ? '' : 'hidden'} style="background:var(--surface-2);border:1px solid var(--line);border-left:3px solid var(--brass);border-radius:6px;padding:8px 12px;font-size:12px;line-height:1.45"></div>
           <div class="pa-form-sec-hdr"><span id="pr_sec2_hdr">${isCommForm ? '2. Commission Unit &amp; Rate' : '2. Pricing &amp; Volume Tiers'}</span></div>
           ${fld(isCommForm ? 'Commission Unit *' : 'Material Pricing Unit *', sel('f_uom', prUomOpts, 'm³'), { id: 'wrap_pr_uom', hintId: 'hint_pr_uom', hint: '' })}
+          ${isRawForm ? `<div class="form-field" id="wrap_pr_paydir" hidden>
+            <label><span class="pa-fld-lbl">Who Pays *</span></label>
+            <input type="hidden" id="f_pr_paydir" value="we_pay">
+            <div class="exp-price-mode-bar wh-dir-bar pr-paydir-bar" id="prPayDirBar" role="group" aria-label="Who pays for the material">
+              <button type="button" class="uom-qpill is-pr-we-pay active" data-pr-paydir="we_pay" aria-pressed="true">We Pay the Site</button>
+              <button type="button" class="uom-qpill is-pr-site-pays" data-pr-paydir="site_pays" aria-pressed="false">The Site Pays Us</button>
+            </div>
+            <span class="hint" id="hint_pr_paydir"></span>
+          </div>` : ''}
           ${fld(isCommForm ? 'Commission Rate ($ / m³) *' : 'Material Unit Price ($ / m³) *', inp('f_unitprice', 'number', '0.00', isRawForm ? 'step="0.01"' : 'step="0.01" min="0"'), { id: 'wrap_pr_matprice', hintId: 'hint_pr_matprice', hint: '' })}
           <div class="form-field check-field" id="wrap_pr_nomatcharge" ${isCommForm || isRawForm ? 'hidden' : ''}><input type="checkbox" id="f_pr_nomatcharge"><label for="f_pr_nomatcharge">No material charge</label></div>
           ${fld('Transportation Pricing Unit', sel('f_rateper', prUomOpts, 'm³'), { id: 'wrap_pr_transrate', hidden: isCommForm || isRawForm, hintId: 'hint_pr_transrate', hint: '' })}
@@ -2162,6 +2171,13 @@
             <label class="staff-cond-chk" id="wrap_toggle_staff_renewal" hidden><input type="checkbox" id="f_toggle_staff_renewal"> <span>Renewal submitted (receipt on file)</span></label>
           </div>
           ${fld('Assigned Equipment', inp('f_truck', 'text', '', 'list="dl_equip" placeholder="Optional assigned truck or machine..."') + dl('dl_equip', equipNames), { id: 'wrap_staff_truck', hidden: true })}
+          ${fld('Driving Licence Category', sel('f_driving_licence_category', (typeof window !== 'undefined' && typeof window.__mfgStaffDrivingLicenceCategoryOptions === 'function')
+            ? window.__mfgStaffDrivingLicenceCategoryOptions()
+            : [['', 'Not Specified']], ''), { id: 'wrap_staff_dl_cat', hidden: true })}
+          ${fld('Driving Licence #', inp('f_driving_licence_no', 'text', '', 'maxlength="40" placeholder="Licence number..."'), { id: 'wrap_staff_dl_no', hidden: true })}
+          ${fld('Driving Licence Expiry', inp('f_driving_licence_expiry', 'date', '', 'min="2000-01-01" max="2060-12-31"'), { id: 'wrap_staff_dl_exp', hidden: true })}
+          ${fld('Health Card #', inp('f_health_card_no', 'text', '', 'maxlength="40" placeholder="Municipal health card number..."'), { id: 'wrap_staff_hc_no', hidden: true })}
+          ${fld('Health Card Expiry', inp('f_health_card_expiry', 'date', '', 'min="2000-01-01" max="2060-12-31"'), { id: 'wrap_staff_hc_exp', hidden: true })}
           ${fld('Work Permit #', inp('f_work_permit_no', 'text', '', 'placeholder="MoL Work Permit # (foreign staff)..."'), { id: 'wrap_staff_wp_no', hidden: true })}
           ${fld('Work Permit Expiry', inp('f_work_permit_expiry', 'date', '', 'min="2000-01-01" max="2060-12-31"'), { id: 'wrap_staff_wp_exp', hidden: true })}
           ${fld('Residency #', inp('f_residency_no', 'text', '', 'placeholder="General Security Residency #..."'), { id: 'wrap_staff_res_no', hidden: true })}

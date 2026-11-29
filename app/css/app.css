@@ -29255,6 +29255,10 @@ label.exp-inline-bar-lbl {
   flex-direction: column;
   gap: 8px;
 }
+.att-del-impact-pop.is-wide {
+  width: min(380px, calc(100vw - 32px));
+  max-height: min(440px, calc(100vh - 32px));
+}
 .att-del-imp-head {
   font-weight: 700;
   color: var(--ink);
@@ -30926,6 +30930,37 @@ label.exp-inline-bar-lbl {
 .wh-dir-bar .uom-qpill.is-wh-out.active {
   border-color: color-mix(in srgb, var(--warn) 50%, var(--line));
   color: var(--warn);
+}
+/* Site Pays Us (owner 2026-11-28): a purchase rate, cost or balance that is money coming to us reads in words
+   (Site Pays Us / Received / Owes Us) with a green badge, never as a minus sign. */
+.pr-paydir-bar .uom-qpill.is-pr-site-pays.active {
+  border-color: color-mix(in srgb, var(--good) 45%, var(--line));
+  color: var(--good);
+}
+.site-pays-cell,
+.site-pays-mixed {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+/* The pill is a .badge.badge-ok (its colours and contrast come from there); only the size is set here. */
+.site-pays-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.site-pays-cell > strong {
+  color: var(--good);
+  font-variant-numeric: tabular-nums;
+}
+.sales-recon-metrics .site-paid-metric b {
+  color: var(--good);
 }
 @media (max-width: 768px) {
   .wh-dir-bar {
@@ -51012,6 +51047,12 @@ html[data-theme="dark"] .ovk-movers-popover {
   border-color: #16A34A;
   color: #15803D;
 }
+.raw-leg-act-btn.raw-leg-act-settle:hover,
+.raw-leg-act-btn.raw-leg-act-settle:focus-visible {
+  background: rgba(31, 122, 76, 0.12);
+  border-color: var(--good, #1F7A4C);
+  color: var(--good-ink, #14532D);
+}
 @media (pointer: coarse) {
   .raw-leg-act-btn {
     width: 30px;
@@ -51507,6 +51548,12 @@ html[data-theme="dark"] .ovk-movers-popover {
   background: var(--surface-2, #1E293B);
   border-color: rgba(148, 163, 184, 0.28);
   color: #E2E8F0;
+}
+:root[data-theme="dark"] .raw-leg-act-btn.raw-leg-act-settle:hover,
+:root[data-theme="dark"] .raw-leg-act-btn.raw-leg-act-settle:focus-visible {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: #34D399;
+  color: #6EE7B7;
 }
 :root[data-theme="dark"] .rdl-stmt16-leg-badge {
   color: #FCD34D;
