@@ -132,6 +132,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_multi_slip_stepper.mjs", "node"),     # Multi-slip 1-of-N stepper queue + 6-vertical cross-module auto-routing
     ("isabi-app", "build/verify_insp_return_and_compound_nav.mjs", "node"), # Back to 360° Inspector return pill + 6-industry compound Ask ISABI hub filter jumps
     ("isabi-app", "build/verify_table_craft.mjs", "node"),                 # 6-vertical table visual-craft gate (monograms, opacity, alignment, typography, rail clearance)
+    ("isabi-app", "build/verify_form_craft.mjs", "node"),                  # every entry form and payroll dialog, 6 industries: no spinners, no monospace, unit fields, one height, one label style, filled selected chips
     ("isabi-app", "build/verify_voucher_name_guard.py", "python"),   # a voucher number is never a person's name: loader stop, top-up order, app/loader rule parity, saved seed clean
     ("isabi-app", "build/verify_voucher_name_guard.mjs", "node"),    # the entry forms refuse a voucher code as Staff / Driver / Cashier name (EN/AR/FR)
     ("isabi-app", "build/verify_gate_theme_switch.py", "python"),   # a gate that switches to Dark also sets STATE.theme (renderApp puts it back otherwise)
