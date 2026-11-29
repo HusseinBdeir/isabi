@@ -89,6 +89,9 @@ RELEASE_GATES = [
     ("isabi", "build/verify_staff_rule_keys.mjs", "node"),           # staff rules per company: a rule filed under another company's key is never stored
     ("isabi", "build/verify_version_claims.py", "python"),           # deploy guard: refuse unbumped or peer-claimed shell versions
     ("isabi", "build/verify_same_name_edge.mjs", "node"),            # server-side same-name guard, sync floor, and staff_members.father_name
+    ("isabi", "build/verify_perk_pay_edge.mjs", "node"),             # Edge: perk amounts survive older apps; posted perk months merge by month; payroll/Owner rights
+    ("isabi-app", "build/verify_perk_values.mjs", "node"),           # perk amounts: dated rules, payroll register / salary form / Statement 10 tie-out
+    ("isabi-app", "build/verify_perk_pay_local.py", "python"),       # server.py keeps perk amounts an older app leaves out; no amount change without payroll dollar rights
     ("isabi", "build/verify_hr_phone_edge.mjs", "node"),             # single-use QR phone-scan lifecycle, R2 purge, RLS, and 13 HR columns
     ("isabi", "build/verify_map_controls_edge.mjs", "node"),         # 4-tier map-write controls, >=12-co RLS, deferred LIMIT & 6-vertical parity
     ("isabi-app", "build/verify_i18n_templates.mjs", "node"),        # dynamic EN/AR/FR template & edge-case coverage (negative $, empty date, fallbacks)

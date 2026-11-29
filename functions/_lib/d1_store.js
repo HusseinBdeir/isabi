@@ -37,7 +37,8 @@ import {
   verifyDriverGateToken,
   verifySeatPin,
   isSeatPreviewSessionRow,
-  SEAT_PREVIEW_TTL_SEC
+  SEAT_PREVIEW_TTL_SEC,
+  getSessionSeatLens
 } from './security.js';
 import { collectLegacyCandidates, scheduleLegacyIdHits, takeMfgLegacySignals } from './legacy_ids.js';
 import { DEPLOYED_SHELL_VER } from './deployed_shell.js';
@@ -5718,7 +5719,8 @@ export function mergeCompanyPolicyDefaultEntry(curRaw, incRaw) {
   const curTs = String(curObj.updated_at || '');
   const nxtTs = String(incObj.updated_at || '');
   const curMs = Date.parse(curTs);
-  const incWinsOverall = !curTs || !nxtTs || tsCmp(nxtTs, curTs) >= 0;
+  // An incoming entry with no clock (a device sending only its perk postings) never beats a stored one.
+  const incWinsOverall = !curTs || (Boolean(nxtTs) && tsCmp(nxtTs, curTs) >= 0);
   const merged = incWinsOverall ? Object.assign({}, curObj, incObj) : Object.assign({}, incObj, curObj);
   let bumpedMs = 0;
 
@@ -5754,6 +5756,10 @@ export function mergeCompanyPolicyDefaultEntry(curRaw, incRaw) {
     bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(curMs) ? curMs + 1000 : 0);
   }
 
+  // Posted perk months: their own month-by-month rule, whoever wins the entry.
+  const pp = mergePerkPostings(curObj.perk_postings, incObj.perk_postings);
+  if (Object.keys(pp).length) merged.perk_postings = pp;
+
   if (bumpedMs > 0) merged.updated_at = new Date(bumpedMs).toISOString();
   return merged;
 }
@@ -5775,7 +5781,143 @@ export function wsSortReorderDecision(curRec, incRec) {
   return null;
 }
 
-export function mergeWorkSchedulesDocs(prevWsRaw, nextWsRaw, session, restrictRls) {
+// A seat may change perk pay (amounts, posted perk months) only with payroll dollar rights. No session = a
+// system merge (stored copies), which is allowed.
+export function sessionHasPayrollDollars(session) {
+  if (!session) return true;
+  try {
+    return Boolean(getSessionSeatLens(session).payrollDollars);
+  } catch (_) {
+    return false;
+  }
+}
+
+export function sessionIsOwner(session) {
+  if (!session) return true;
+  try {
+    return Boolean(getSessionSeatLens(session).owner);
+  } catch (_) {
+    return false;
+  }
+}
+
+// Perk amounts (perk_rates) on a Policy & Perks Group are pay. An app version older than the field leaves it
+// out of the group it saves: keep the stored one. A seat without payroll dollar rights never changes the
+// amounts (server.py _keep_group_perk_pay_fields does the same).
+export function keepGroupPerkPayFields(cur, inc, session = null) {
+  if (!inc || typeof inc !== 'object') return inc;
+  const prev = (cur && typeof cur === 'object') ? cur : {};
+  let out = inc;
+  if (Object.prototype.hasOwnProperty.call(prev, 'perk_rates') && !Object.prototype.hasOwnProperty.call(out, 'perk_rates')) {
+    out = Object.assign({}, out, { perk_rates: prev.perk_rates });
+  }
+  if (session && !sessionHasPayrollDollars(session)) {
+    const prevRates = JSON.stringify(prev.perk_rates || []);
+    const nextRates = JSON.stringify(out.perk_rates || []);
+    if (prevRates !== nextRates) {
+      out = Object.assign({}, out);
+      if (Array.isArray(prev.perk_rates) && prev.perk_rates.length) out.perk_rates = prev.perk_rates;
+      else delete out.perk_rates;
+    }
+  }
+  return out;
+}
+
+// Posted perk months a payroll seat sends (server.py _guard_incoming_perk_postings does the same). The server's
+// copy decides (devices take it on pull): a month the server holds changes only by an Owner's Post Again (a
+// higher rev); a month it does not hold is taken once that month is over (UTC), and from a seat that is not the
+// Owner as a first posting (rev 1). Times a device claims are never used to pick between postings.
+export function perkPostingWellFormed(m) {
+  if (!m || typeof m !== 'object' || Array.isArray(m) || ('people' in m && (!m.people || typeof m.people !== 'object' || Array.isArray(m.people)))) return false;
+  const num = (v, lo = 0, hi = null) => { if (typeof v !== 'number') return false; const f = v; return Number.isFinite(f) && f >= lo && (hi === null || f <= hi); };
+  for (const pe of Object.values(m.people || {})) {
+    if (!pe || typeof pe !== 'object' || Array.isArray(pe)) return false;
+    if (pe.lines != null && !Array.isArray(pe.lines)) return false;
+    for (const ln of (pe.lines || [])) {
+      if (!ln || typeof ln !== 'object' || Array.isArray(ln)) return false;
+      if ((ln.usd_rate != null && !num(ln.usd_rate)) || (ln.lbp_rate != null && !num(ln.lbp_rate)) || (ln.units != null && !num(ln.units))) return false;
+      if (ln.day_div != null && !num(ln.day_div, 1, 31)) return false;
+      if (Number(ln.lbp_rate || 0) > 0 && !(num(ln.fx) && Number(ln.fx) > 0)) return false;
+      if (ln.days != null) {
+        if (!Array.isArray(ln.days) || ln.days.length > 31) return false;
+        if (ln.days.some(d => d != null && !num(d, 0, 1))) return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function guardIncomingPerkPostings(storedPp, incPp, isOwner, nowMs = Date.now(), actor = '') {
+  if (!incPp || typeof incPp !== 'object') return incPp;
+  const stored = (storedPp && typeof storedPp === 'object') ? storedPp : {};
+  const nowIso = new Date(nowMs).toISOString();
+  const curYm = nowIso.slice(0, 7);
+  // The server's clock and the signed-in seat, never what a device claims.
+  const stamp = (m, r) => Object.assign({}, m, { rev: r, posted_at: nowIso, posted_by: String(actor || m.posted_by || '') });
+  const rev = m => {
+    const v = Number(m && m.rev != null ? m.rev : 1);
+    return Number.isFinite(v) ? Math.max(1, Math.round(v)) : null;
+  };
+  const out = Object.assign({}, incPp);
+  let changed = false;
+  for (const ym of Object.keys(out)) {
+    const inc = out[ym];
+    const st = stored[ym];
+    if (!/^\d{4}-\d{2}$/.test(ym) || !inc || typeof inc !== 'object') {
+      if (st !== undefined) out[ym] = st;
+      else delete out[ym];
+      changed = true;
+      continue;
+    }
+    if (st === undefined) {
+      const ir = rev(inc);
+      const mo = Number(ym.slice(5, 7));
+      if (ym >= curYm || ir === null || mo < 1 || mo > 12 || !perkPostingWellFormed(inc)) delete out[ym];
+      else out[ym] = stamp(inc, isOwner ? ir : 1);
+      changed = true;
+      continue;
+    }
+    if (JSON.stringify(inc) === JSON.stringify(st)) continue;
+    const ir = rev(inc);
+    const sr = rev(st) || 1;
+    out[ym] = (isOwner && ir !== null && ir > sr && perkPostingWellFormed(inc)) ? stamp(inc, ir) : st;
+    changed = true;
+  }
+  return changed ? out : incPp;
+}
+
+// Posted perk months (companyPolicyDefaults[co].perk_postings): month by month, the higher rev wins, then the
+// earlier posting (js mergePerkPostingsMaps, server.py _merge_perk_postings).
+export function mergePerkPostings(curPp, incPp) {
+  const a = (curPp && typeof curPp === 'object') ? curPp : {};
+  const b = (incPp && typeof incPp === 'object') ? incPp : {};
+  const out = {};
+  for (const ym of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (!/^\d{4}-\d{2}$/.test(ym)) continue;
+    const x = a[ym] && typeof a[ym] === 'object' ? a[ym] : null;
+    const y = b[ym] && typeof b[ym] === 'object' ? b[ym] : null;
+    let pick;
+    if (!x || !y) pick = x || y;
+    else {
+      const rx = Math.max(1, Math.round(Number(x.rev) || 1));
+      const ry = Math.max(1, Math.round(Number(y.rev) || 1));
+      if (rx !== ry) pick = rx > ry ? x : y;
+      else {
+        const px = String(x.posted_at || '');
+        const py = String(y.posted_at || '');
+        if (px !== py) pick = (px && (!py || px < py)) ? x : y;
+        else pick = JSON.stringify(x) <= JSON.stringify(y) ? x : y;
+      }
+    }
+    if (pick) out[ym] = pick;
+  }
+  return out;
+}
+
+// opts.trustedPerkPostings: the incoming copy is the server's own, already guarded (the sync mirror into the
+// work_schedules row): its posted perk months merge by the plain rule, so the row keeps the same posting as the
+// document the sync read serves.
+export function mergeWorkSchedulesDocs(prevWsRaw, nextWsRaw, session, restrictRls, opts = {}) {
   const prevWs = (prevWsRaw && typeof prevWsRaw === 'object') ? prevWsRaw : {};
   const nextWs = (nextWsRaw && typeof nextWsRaw === 'object') ? nextWsRaw : {};
 
@@ -5797,13 +5939,13 @@ export function mergeWorkSchedulesDocs(prevWsRaw, nextWsRaw, session, restrictRl
       const srDec = wsSortReorderDecision(cur, g);
       if (srDec === 'skip') continue;
       if (srDec === 'accept') {
-        pgMap.set(gid, g);
+        pgMap.set(gid, keepGroupPerkPayFields(cur, g, session));
         continue;
       }
       const curTs = cur ? String(cur.updated_at || '') : '';
       const nxtTs = String(g.updated_at || '');
       if (!cur || !curTs || !nxtTs || tsCmp(nxtTs, curTs) >= 0) {
-        pgMap.set(gid, g);
+        pgMap.set(gid, keepGroupPerkPayFields(cur, g, session));
       }
     }
     mergedPg = Array.from(pgMap.values());
@@ -5837,7 +5979,24 @@ export function mergeWorkSchedulesDocs(prevWsRaw, nextWsRaw, session, restrictRl
     }
     const targetKey = defKeyByNorm.get(normK) || String(ck).trim();
     defKeyByNorm.set(normK, targetKey);
-    mergedDefs[targetKey] = mergeCompanyPolicyDefaultEntry(mergedDefs[targetKey], nv);
+    let nvIn = nv;
+    if (session && !(opts && opts.trustedPerkPostings) && Object.prototype.hasOwnProperty.call(nv, 'perk_postings')) {
+      const pvDef = mergedDefs[targetKey];
+      const storedPp = (pvDef && typeof pvDef === 'object' && pvDef.perk_postings && typeof pvDef.perk_postings === 'object') ? pvDef.perk_postings : null;
+      if (!sessionHasPayrollDollars(session)) {
+        // Posted perk months are pay: a seat without payroll dollar rights never posts or re-posts one.
+        nvIn = Object.assign({}, nv);
+        if (storedPp) nvIn.perk_postings = storedPp;
+        else delete nvIn.perk_postings;
+      } else if (nv.perk_postings && typeof nv.perk_postings === 'object') {
+        // One stamp per request: the sync path guards twice (merged doc, then the work_schedules row) and both
+        // copies must carry the same time.
+        if (!session.__perkStampMs) { try { session.__perkStampMs = Date.now(); } catch (_) {} }
+        const guarded = guardIncomingPerkPostings(storedPp || {}, nv.perk_postings, sessionIsOwner(session), session.__perkStampMs || Date.now(), String((session && (session.name || session.user_id || session.id)) || ''));
+        if (guarded !== nv.perk_postings) nvIn = Object.assign({}, nv, { perk_postings: guarded });
+      }
+    }
+    mergedDefs[targetKey] = mergeCompanyPolicyDefaultEntry(mergedDefs[targetKey], nvIn);
   }
 
   // 3. shiftTypes
@@ -6054,9 +6213,9 @@ async function overlayCanonicalSubStoresOnMfgDoc(db, docObj) {
   if (!db || !docObj || typeof docObj !== 'object') return docObj;
   try {
     const [sqlAr, wsRow, uRows] = await Promise.all([
-      loadCanonicalAlertRulesFromDb(db),
-      db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'work_schedules'").first(),
-      Array.isArray(docObj.users) ? db.prepare('SELECT id, email, seat_updated_at, payload_json FROM users').all() : Promise.resolve(null)
+      Promise.resolve().then(() => loadCanonicalAlertRulesFromDb(db)).catch(() => null),
+      Promise.resolve().then(() => db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'work_schedules'").first()).catch(() => null),
+      Array.isArray(docObj.users) ? Promise.resolve().then(() => db.prepare('SELECT id, email, seat_updated_at, payload_json FROM users').all()).catch(() => null) : Promise.resolve(null)
     ]);
     if (Array.isArray(docObj.users) && uRows && Array.isArray(uRows.results) && uRows.results.length) {
       const byId = new Map();
@@ -6084,7 +6243,7 @@ async function overlayCanonicalSubStoresOnMfgDoc(db, docObj) {
         return patched;
       });
     }
-    if (sqlAr.rowCount > 0) {
+    if (sqlAr && sqlAr.rowCount > 0) {
       const baseAr = (docObj.alertRules && typeof docObj.alertRules === 'object') ? docObj.alertRules : { overrides: {}, custom: [] };
       const mergedOv = Object.assign({}, baseAr.overrides || {});
       for (const [oid, ov] of Object.entries(sqlAr.overrides)) {
@@ -9135,7 +9294,7 @@ export async function mirrorStoreDeltaToD1Tables(db, storePayload, prevStorePayl
         const wsIso = String(storePayload.updatedAt || new Date().toISOString());
         const kvWsRow = await db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'work_schedules'").first();
         const liveKvWs = (kvWsRow && safeJsonParse(kvWsRow.payload_json, null)) || {};
-        const mergedWs = mergeWorkSchedulesDocs(liveKvWs, storePayload.workSchedules, session, restrictRls);
+        const mergedWs = mergeWorkSchedulesDocs(liveKvWs, storePayload.workSchedules, session, restrictRls, { trustedPerkPostings: true });
         storePayload.workSchedules = mergedWs;
         subStmts.push(
           db.prepare(
