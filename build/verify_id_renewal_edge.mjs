@@ -10,7 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { onRequest } from '../functions/app/api/[[route]].js';
-import { MIN_SYNC_SHELL_VER, ID_RENEWAL_LINK_TTL_MS, ID_RENEWAL_REVIEW_KEEP_MS } from '../functions/_lib/d1_store.js';
+import { MIN_SYNC_SHELL_VER, ID_RENEWAL_LINK_TTL_MS, ID_RENEWAL_REVIEW_KEEP_MS, ID_RENEWAL_EXPIRED_KEEP_MS } from '../functions/_lib/d1_store.js';
 import { signEdgeSession } from '../functions/_lib/security.js';
 
 class Stmt {
@@ -178,7 +178,7 @@ try {
     && created.status === 200 && created.json?.renewal === true && dupSid.status === 409
     && m1 && m1.renewal === true && m1.mode === 'id_card' && m1.staffId === 'stf-zz-1' && m1.company === 'WTC'
     && m1.docKind === 'residency' && m1.lang === 'ar'
-    && Math.abs(m1.expiresAtMs - (t0 + ID_RENEWAL_LINK_TTL_MS)) < 60000 && m1.purgeAtMs === m1.expiresAtMs,
+    && Math.abs(m1.expiresAtMs - (t0 + ID_RENEWAL_LINK_TTL_MS)) < 60000 && m1.purgeAtMs === m1.expiresAtMs + ID_RENEWAL_EXPIRED_KEEP_MS,
     { s: [unauth.status, demo.status, sales.status, viewer.status, otherCo.status, blankCo.status, allCo.status, noStaff.status, shortKey.status, created.status, dupSid.status], m1 });
 
   // 2. Link holder GET: state only; wrong key finds nothing
@@ -341,6 +341,26 @@ try {
     qrInit.status === 200 && qrMeta && !qrMeta.renewal && (qrMeta.expiresAtMs - qrMeta.createdAtMs) === 600000
     && qrScans.join() === '200,200,200,429' && qrClear.status === 200,
     { qrInit: qrInit.status, qrScans, qrClear: qrClear.status });
+
+  // 13. Two submissions racing on one renewal link: exactly one lands, and R2 holds exactly its photos
+  phase(13);
+  const raceCtx = await createCtx();
+  await raceCtx.ps({ sid: SID(20), k: TOK(20), op: 'init_id_renewal', company: 'WTC', staffId: 'stf-zz-20', docKind: 'id_card', lang: 'en' }, 'u3');
+  const two = [{ id: 'id-card-1', side: 'front', mimeType: 'image/png', dataUrl: TINY_PNG }, { id: 'id-card-2', side: 'back', mimeType: 'image/png', dataUrl: TINY_PNG }];
+  const one = [{ id: 'id-card-1', side: 'front', mimeType: 'image/png', dataUrl: TINY_PNG }];
+  const race = await Promise.all([
+    raceCtx.ps({ sid: SID(20), k: TOK(20), op: 'complete_id_card', extracted: { idNumber: 'A' }, pages: two }),
+    raceCtx.ps({ sid: SID(20), k: TOK(20), op: 'complete_id_card', extracted: { idNumber: 'B' }, pages: one })
+  ]);
+  const raceRow = raceCtx.d1.rows('SELECT pages_json, meta_json FROM phone_scan_sessions WHERE sid = ?', SID(20))[0];
+  const racePages = JSON.parse(raceRow?.pages_json || '[]');
+  const raceR2 = [...raceCtx.bucket.objects.keys()].filter(k => k.startsWith(`phone-scan/${SID(20)}/`));
+  const statuses = race.map(r => r.status).sort();
+  ok('13. Two simultaneous submissions on one link: one 200, one 403 already_submitted; R2 objects match the stored pages',
+    statuses.join() === '200,403' && race.some(r => r.json?.code === 'already_submitted')
+    && racePages.length > 0 && raceR2.length === racePages.length
+    && racePages.every(p => raceR2.includes(p.r2Key)) && JSON.parse(raceRow.meta_json).submitted === true,
+    { statuses, racePages: racePages.map(p => p.r2Key), raceR2 });
 } catch (err) {
   fail++;
   console.log('  FAIL  unexpected error', err && err.stack ? err.stack : err);

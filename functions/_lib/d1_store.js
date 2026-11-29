@@ -12805,6 +12805,8 @@ async function purgePhoneScanR2Pages(env, pagesJsonRaw) {
 export const ID_RENEWAL_LINK_TTL_MS = 72 * 3600 * 1000;
 export const ID_RENEWAL_REVIEW_KEEP_MS = 14 * 24 * 3600 * 1000;
 export const ID_RENEWAL_SCAN_LIMIT = 6;
+// An unanswered link stays listed (as expired) this long after it closes, so HR sees it lapsed.
+export const ID_RENEWAL_EXPIRED_KEEP_MS = 7 * 24 * 3600 * 1000;
 const ID_RENEWAL_DOC_KINDS = new Set(['id_card', 'work_permit', 'residency', 'driving_licence', 'health_card', 'missing_id']);
 const ID_RENEWAL_LANGS = new Set(['en', 'ar', 'fr']);
 
@@ -12875,9 +12877,11 @@ async function handleIdRenewalHrOp(env, opKind, body, session, request) {
   }
   const nowMs = Date.now();
   if (opKind === 'list_renewals') {
+    // Renewal rows are few (each is purged on close or at purgeAtMs), so read them all, filter by the seat's
+    // companies, then cap with photos waiting for review first: another company's rows never crowd a seat out.
     const res = await env.DB.prepare(
       `SELECT sid, status, meta_json, updated_ms FROM phone_scan_sessions
-       WHERE json_extract(meta_json, '$.renewal') = 1 ORDER BY updated_ms DESC LIMIT 500`
+       WHERE json_extract(meta_json, '$.renewal') = 1 ORDER BY updated_ms DESC LIMIT 20000`
     ).all();
     const items = [];
     for (const row of (res.results || [])) {
@@ -12885,7 +12889,9 @@ async function handleIdRenewalHrOp(env, opKind, body, session, request) {
       if (!isIdRenewalMeta(meta) || !idRenewalSeatSeesCompany(session, meta.company)) continue;
       items.push(idRenewalHrSummary(row, meta, nowMs));
     }
-    return jsonResponse({ ok: true, items });
+    items.sort((a, b) => ((b.status === 'submitted') - (a.status === 'submitted'))
+      || ((b.submittedAtMs || b.createdAtMs || 0) - (a.submittedAtMs || a.createdAtMs || 0)));
+    return jsonResponse({ ok: true, items: items.slice(0, 500) });
   }
   const sid = String((body && body.sid) || '').trim().slice(0, 64);
   if (!sid) return jsonResponse({ ok: false, error: 'Missing session id' }, 400);
@@ -12950,7 +12956,7 @@ async function handleIdRenewalInit(env, body, session, request, sid, tok, nowMs)
   ).bind(staffId).all();
   for (const pr of (prior.results || [])) {
     const pm = safeJsonParse(pr.meta_json, {}) || {};
-    if (!isIdRenewalMeta(pm) || String(pm.company || '').toLowerCase() !== reqCo.toLowerCase()) continue;
+    if (!isIdRenewalMeta(pm) || canonEntityKey(pm.company || '') !== canonEntityKey(reqCo)) continue;
     if (pm.submitted && !pm.consumed) {
       return jsonResponse({ ok: false, code: 'renewal_pending_review', sid: pr.sid, error: 'Photos from this staff member are waiting for review. Review them before sending a new request.' }, 409);
     }
@@ -12966,7 +12972,7 @@ async function handleIdRenewalInit(env, body, session, request, sid, tok, nowMs)
     createdBy: String((session && session.sub) || '').trim().slice(0, 80),
     createdAtMs: nowMs,
     expiresAtMs: nowMs + ID_RENEWAL_LINK_TTL_MS,
-    purgeAtMs: nowMs + ID_RENEWAL_LINK_TTL_MS,
+    purgeAtMs: nowMs + ID_RENEWAL_LINK_TTL_MS + ID_RENEWAL_EXPIRED_KEEP_MS,
     scansUsed: 0,
     consumed: false,
     consumedAtMs: 0,
@@ -13286,28 +13292,51 @@ export async function handlePhoneScan(request, env, url, body, session) {
         rawDataUrl
       });
     }
+    if (existingIsRenewal) {
+      if (!validatedPages.length) {
+        return jsonResponse({ ok: false, error: 'A renewal request needs at least one photo.' }, 400);
+      }
+      // Claim the single submission before any photo is written, so two submissions racing on one link can
+      // neither both land nor overwrite each other's R2 objects.
+      const claimMeta = Object.assign({}, existingMeta, { submitted: true, submittedAtMs: nowMs, purgeAtMs: nowMs + ID_RENEWAL_REVIEW_KEEP_MS });
+      const claim = await env.DB.prepare(
+        `UPDATE phone_scan_sessions SET meta_json = ?1, updated_ms = ?2
+         WHERE sid = ?3 AND COALESCE(json_extract(meta_json, '$.submitted'), 0) = 0`
+      ).bind(JSON.stringify(claimMeta), nowMs, sid).run();
+      if (!claim || !claim.meta || !(Number(claim.meta.changes) > 0)) {
+        return jsonResponse({ ok: false, code: 'already_submitted', error: 'This renewal link has already been used to send photos.' }, 403);
+      }
+    }
     if (validatedPages.length) {
       if (existing.pages_json) {
         await purgePhoneScanR2Pages(env, existing.pages_json);
       }
-      for (const vp of validatedPages) {
-        if (env.BUCKET) {
-          const r2Key = `phone-scan/${safeSidId}/${vp.pid}.txt`;
-          await env.BUCKET.put(r2Key, vp.rawDataUrl, {
-            httpMetadata: { contentType: 'text/plain; charset=utf-8' }
-          });
-          idPages.push({ id: vp.pid, side: vp.side, mimeType: vp.safeMime, r2Key, ts: nowMs });
-        } else {
-          idPages.push({ id: vp.pid, side: vp.side, mimeType: vp.safeMime, dataUrl: vp.rawDataUrl, ts: nowMs });
+      try {
+        for (const vp of validatedPages) {
+          if (env.BUCKET) {
+            const r2Key = `phone-scan/${safeSidId}/${vp.pid}.txt`;
+            await env.BUCKET.put(r2Key, vp.rawDataUrl, {
+              httpMetadata: { contentType: 'text/plain; charset=utf-8' }
+            });
+            idPages.push({ id: vp.pid, side: vp.side, mimeType: vp.safeMime, r2Key, ts: nowMs });
+          } else {
+            idPages.push({ id: vp.pid, side: vp.side, mimeType: vp.safeMime, dataUrl: vp.rawDataUrl, ts: nowMs });
+          }
         }
+      } catch (err) {
+        if (!existingIsRenewal) throw err;
+        // Give the link back so the staff member can send again, and drop any photo already written.
+        await purgePhoneScanR2Pages(env, JSON.stringify(idPages));
+        try {
+          await env.DB.prepare('UPDATE phone_scan_sessions SET meta_json = ?1, updated_ms = ?2 WHERE sid = ?3')
+            .bind(String(existing.meta_json || '{}'), nowMs, sid).run();
+        } catch (_) {}
+        return jsonResponse({ ok: false, error: 'Could not store the photos. Please try again.' }, 503);
       }
     }
     delete extracted.cardDataUrl;
     if (!Object.keys(extracted).length && !idPages.length) {
       return jsonResponse({ ok: false, error: 'No extracted identity fields supplied.' }, 400);
-    }
-    if (existingIsRenewal && !idPages.length) {
-      return jsonResponse({ ok: false, error: 'A renewal request needs at least one photo.' }, 400);
     }
     const nextMeta = Object.assign({}, existingMeta, { extracted, completedAtMs: nowMs },
       existingIsRenewal ? { submitted: true, submittedAtMs: nowMs, purgeAtMs: nowMs + ID_RENEWAL_REVIEW_KEEP_MS } : {});
