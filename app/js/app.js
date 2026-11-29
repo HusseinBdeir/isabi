@@ -15209,7 +15209,7 @@
       const tag = cur.tagName;
       if (tag === 'STYLE' || tag === 'SCRIPT' || cur.hidden) return;
       if (cur.style && cur.style.display === 'none') return;
-      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id'))) return;
+      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('ar-stmt-sent-sub') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-csv-ignore') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id'))) return;
       if (tag === 'BR') { out += ' '; return; }
       const isBlock = tag === 'DIV' || tag === 'P' || tag === 'LI' || tag === 'SMALL' || tag === 'TR' || tag === 'SECTION' || tag === 'BLOCKQUOTE' || /^H[1-6]$/.test(tag);
       if (isBlock) out += ' ';
@@ -50299,13 +50299,195 @@
   // ==========================================================================
   // VIEW 07: CUSTOMERS & RECEIVABLES (AR) — FIFO ALLOCATION, 11% VAT & CREDIT TERMS
   // ==========================================================================
+  function renderArSentSubLabelHtml({ canBooks, openArUsd, hasSentMark, sentThrough, unconfirmedArUsd, isChipActive, isInternal }) {
+    if (!canBooks || isInternal || Number(openArUsd || 0) <= 0.005) return '';
+    if (hasSentMark && sentThrough) {
+      const dm = fmtDateDMY(sentThrough) || sentThrough;
+      if (Number(unconfirmedArUsd || 0) > 0.005) {
+        const dp = Math.abs(Number(unconfirmedArUsd || 0)) < 1 ? 2 : 0;
+        return `<div class="ar-stmt-sent-sub is-unconfirmed no-print" data-csv-ignore="1"><span>Sent through</span> <span class="mono" data-no-i18n="1">${esc(dm)}</span> <span data-no-i18n="1">·</span> <b class="mono" data-no-i18n="1">${esc(fmtUSD(unconfirmedArUsd, dp))}</b> <span>unconfirmed</span></div>`;
+      }
+      return `<div class="ar-stmt-sent-sub is-confirmed no-print" data-csv-ignore="1"><span>Sent through</span> <span class="mono" data-no-i18n="1">${esc(dm)}</span></div>`;
+    }
+    if (isChipActive) {
+      return '<div class="ar-stmt-sent-sub is-never no-print" data-csv-ignore="1"><span>Not sent yet</span></div>';
+    }
+    return '';
+  }
+
+  let _mfgCustUnconfCacheKey = '';
+  let _mfgCustUnconfCacheVal = null;
+
+  function computeMfgCustomerSentWatermarkMap(custList, range) {
+    const list = Array.isArray(custList) ? custList : [];
+    const effMk = resolveEffectiveModelKey(STATE.company);
+    const rTo = (range && range.to) ? String(range.to).slice(0, 10) : '';
+    const hygSig = typeof computePartyHygieneSig === 'function' ? computePartyHygieneSig('Manufacturing') : '0';
+    const wmSig = computeWatermarkSig('Manufacturing');
+    const allowedCos = allowedCompanyNames();
+    const cacheKey = `${STATE.company || ''}|${effMk}|${rTo}|${STATE.basis || 'tx'}|${isOfficialScopeActive() ? 1 : 0}|${wmSig}|${allowedCos.join(',')}|${(SEED && SEED._customRev) || 0}|${hygSig}|${list.length}`;
+    if (_mfgCustUnconfCacheVal && _mfgCustUnconfCacheKey === cacheKey) return _mfgCustUnconfCacheVal;
+
+    const out = new Map();
+    const lockIdx = statementLockIndex();
+    if (!lockIdx.size) {
+      list.forEach(c => {
+        const ck = norm(c && c.Customer);
+        if (!ck) return;
+        const bal = Number(c.ar_balance || 0);
+        out.set(ck, {
+          has_sent_mark: false,
+          sent_through: '',
+          unconfirmed_ar_usd: bal > 0.005 ? round2(bal) : 0
+        });
+      });
+      _mfgCustUnconfCacheKey = cacheKey;
+      _mfgCustUnconfCacheVal = out;
+      return out;
+    }
+
+    const isGrp = effMk === 'manufacturing-group' || effMk === 'all';
+    const scopeCoSingle = !isGrp ? (COMPANY_BU_MATCH[effMk] || canonCompany(effMk) || '') : '';
+    const grpBus = (isGrp ? ['WTC', 'BBConstruction', 'Lions Transport'].filter(b => !allowedCos.length || allowedCos.includes(b)) : []);
+    const markedCusts = new Map();
+    let anyPartialGroupMarks = false;
+
+    list.forEach(c => {
+      const name = String((c && c.Customer) || '').trim();
+      const ck = norm(name);
+      if (!ck) return;
+      const bal = Number(c.ar_balance || 0);
+      let mark = null;
+      let isGroupWideMark = false;
+      let buMarks = null;
+      if (!isGrp) {
+        mark = statementSentMark({ industry: 'Manufacturing', company: scopeCoSingle || 'ALL', partyType: 'customer', partyName: name });
+      } else {
+        mark = statementSentMark({ industry: 'Manufacturing', company: 'ALL', partyType: 'customer', partyName: name });
+        if (mark) {
+          isGroupWideMark = true;
+        } else {
+          buMarks = new Map();
+          let bestBu = null;
+          for (let bi = 0; bi < grpBus.length; bi++) {
+            const bu = grpBus[bi];
+            const bm = statementSentMark({ industry: 'Manufacturing', company: bu, partyType: 'customer', partyName: name });
+            if (bm) {
+              buMarks.set(bu, bm);
+              if (!bestBu || bm.through > bestBu.through) bestBu = bm;
+            }
+          }
+          mark = bestBu;
+          if (mark) anyPartialGroupMarks = true;
+        }
+      }
+      if (!mark) {
+        out.set(ck, {
+          has_sent_mark: false,
+          sent_through: '',
+          unconfirmed_ar_usd: bal > 0.005 ? round2(bal) : 0
+        });
+      } else {
+        markedCusts.set(ck, { name, bal, mark, isGroupWideMark, buMarks });
+      }
+    });
+
+    if (markedCusts.size) {
+      const postWmByCk = new Map();
+      const postWmByCkBu = anyPartialGroupMarks ? new Map() : null;
+      const recCoOpts = (effMk && !/^all$/i.test(effMk))
+        ? { company: effMk, ...(effMk !== 'manufacturing-group' ? { strictBu: true } : {}) }
+        : {};
+      const salesPool = filterRecords(SEED.records.sales_tickets || [], Object.assign({ ignorePeriod: true, ignoreSearch: true }, recCoOpts));
+      const recDate = s => String((STATE.basis === 'rep' ? (s.rep_date || s.date) : s.date) || '').slice(0, 10);
+      salesPool.forEach(s => {
+        if (!s || !s.customer || !isCreditSaleTicket(s)) return;
+        const sgn = ticketSign(s);
+        if (sgn === 0) return;
+        const dIso = recDate(s);
+        if (!dIso || (rTo && dIso > rTo)) return;
+        let ck = norm(s.customer);
+        let entry = ck ? markedCusts.get(ck) : null;
+        if (!entry) {
+          const res = resolveRollupParty({ industry: 'Manufacturing', company: s.company, partyType: 'customer', rawName: s.customer, recordDate: dIso });
+          const resCk = res && res.party ? norm(res.party) : '';
+          if (resCk && markedCusts.has(resCk)) {
+            ck = resCk;
+            entry = markedCusts.get(resCk);
+          }
+        }
+        if (!entry) return;
+        const locked = statementLockFor('sales_tickets', s.company, [s.customer, entry.name], [dIso]);
+        if (locked) return;
+        const ttcVal = sgn * Number(s.total_ttc != null ? s.total_ttc : s.total || 0);
+        postWmByCk.set(ck, (postWmByCk.get(ck) || 0) + ttcVal);
+        if (postWmByCkBu && !entry.isGroupWideMark) {
+          const sCo = canonCompany(s.company) || String(s.company || '').trim();
+          const bKey = `${ck}||${sCo}`;
+          postWmByCkBu.set(bKey, (postWmByCkBu.get(bKey) || 0) + ttcVal);
+        }
+      });
+
+      let buCustArByBu = null;
+      if (anyPartialGroupMarks) {
+        buCustArByBu = new Map();
+        grpBus.forEach(bu => {
+          const mkBu = COMPANY_KEY_BY_NAME[bu];
+          if (!mkBu) return;
+          const arMap = new Map();
+          const buRows = getScopedModelCustomers(getModel(mkBu), range ? { range } : {});
+          buRows.forEach(bc => {
+            const bck = norm(bc && bc.Customer);
+            if (!bck) return;
+            const bBal = Math.max(0, Number(bc.ar_balance || 0));
+            if (bBal > 0.005) arMap.set(bck, (arMap.get(bck) || 0) + bBal);
+          });
+          buCustArByBu.set(bu, arMap);
+        });
+      }
+
+      markedCusts.forEach((entry, ck) => {
+        let unconf = 0;
+        if (entry.bal > 0.005) {
+          if (isGrp && !entry.isGroupWideMark && buCustArByBu && entry.buMarks) {
+            let sumBuUnconf = 0;
+            grpBus.forEach(bu => {
+              const arMap = buCustArByBu.get(bu);
+              const buBal = arMap ? (arMap.get(ck) || 0) : 0;
+              if (buBal <= 0.005) return;
+              if (entry.buMarks.has(bu)) {
+                const postBu = round2((postWmByCkBu && postWmByCkBu.get(`${ck}||${bu}`)) || 0);
+                sumBuUnconf += Math.max(0, Math.min(buBal, postBu));
+              } else {
+                sumBuUnconf += buBal;
+              }
+            });
+            unconf = round2(Math.max(0, Math.min(entry.bal, sumBuUnconf)));
+          } else {
+            const postNet = round2(postWmByCk.get(ck) || 0);
+            unconf = round2(Math.max(0, Math.min(entry.bal, postNet)));
+          }
+        }
+        out.set(ck, {
+          has_sent_mark: true,
+          sent_through: entry.mark.through,
+          unconfirmed_ar_usd: unconf
+        });
+      });
+    }
+
+    _mfgCustUnconfCacheKey = cacheKey;
+    _mfgCustUnconfCacheVal = out;
+    return out;
+  }
+
   function renderAR() {
     const k = getKPI();
     const m = getModel();
     const canArBooks = Boolean(seatLens().books);
     const canTax = canSeeTaxBreakdown();
     const showTaxCols = canTax && Boolean(STATE.showSalesTaxBreakdown);
-    if (!canArBooks && (STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'no_whatsapp')) {
+    if (!canArBooks && (STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'no_whatsapp')) {
       STATE.chipFilter = 'all';
     }
     if (!canTax && (STATE.chipFilter === 'vat_rec' || STATE.chipFilter === 'vat_reg' || /^vat/i.test(String(STATE.chipFilter || '')))) {
@@ -50334,34 +50516,50 @@
         }
       }
     });
-    const custAll = getScopedModelCustomers(m).map(c => {
-      const ct = ctMap.get(norm(c.Customer)) || (hyArOn ? ctMap.get(normMfgPartyRuleMatch('customer', c.Customer, '')) : null);
+    const scopedCustBase = getScopedModelCustomers(m);
+    const custWmMap = canArBooks ? computeMfgCustomerSentWatermarkMap(scopedCustBase, periodRange(STATE.period)) : null;
+    const custAll = scopedCustBase.map(c => {
+      const ck = norm(c.Customer);
+      const ct = ctMap.get(ck) || (hyArOn ? ctMap.get(normMfgPartyRuleMatch('customer', c.Customer, '')) : null);
       const cDays = ct && Number.isFinite(Number(ct.credit_days)) ? Number(ct.credit_days) : 30;
       const cLimit = ct && Number.isFinite(Number(ct.credit_limit)) ? Number(ct.credit_limit) : 0;
       const ar1_60 = round2(Number(c.ar_1_10 || 0) + Number(c.ar_11_30 || 0) + Number(c.ar_31_60 || 0));
+      const wm = custWmMap ? custWmMap.get(ck) : null;
       return {
         ...c,
         ar_1_60: ar1_60,
         credit_days: cDays,
         credit_limit: cLimit,
         sales_vat: round2(Number(c.sales_vat || 0)),
-        vat_receivable: round2(Number(c.vat_receivable || 0))
+        vat_receivable: round2(Number(c.vat_receivable || 0)),
+        has_sent_mark: wm ? wm.has_sent_mark : false,
+        sent_through: wm ? wm.sent_through : '',
+        unconfirmed_ar_usd: wm ? wm.unconfirmed_ar_usd : 0
       };
     });
     const custWaDir = canArBooks ? buildScopedMobileWhatsappDir('customer', { ind: 'Manufacturing' }) : null;
     const custIsInternal = canArBooks ? buildInternalOrPartnerCounterpartyChecker() : null;
     const isNoWaCust = c => Boolean(canArBooks && c && Number(c.ar_balance || 0) > 0.005 && !custIsInternal(c.Customer, c) && !custWaDir.hasMobile(c.Customer));
+    const isUnconfirmedArCust = c => Boolean(canArBooks && c && Number(c.ar_balance || 0) > 0.005 && Number(c.unconfirmed_ar_usd || 0) > 0.005 && !custIsInternal(c.Customer, c));
     const noWaCustSet = new Set();
+    const unconfirmedArCustSet = new Set();
     if (canArBooks) {
-      custAll.forEach(c => { if (isNoWaCust(c)) { const k = norm(c.Customer); if (k) noWaCustSet.add(k); } });
+      custAll.forEach(c => {
+        const kNorm = norm(c.Customer);
+        if (!kNorm) return;
+        if (isNoWaCust(c)) noWaCustSet.add(kNorm);
+        if (isUnconfirmedArCust(c)) unconfirmedArCustSet.add(kNorm);
+      });
     }
     const noWaCustCount = noWaCustSet.size;
+    const unconfirmedCustCount = unconfirmedArCustSet.size;
     const custOverdueAmt = c => c.ar_overdue != null ? Number(c.ar_overdue || 0) : ((c.ar_31_60 != null || c.ar_60_plus != null) ? (Number(c.ar_31_60 || 0) + Number(c.ar_60_plus || 0)) : Math.max(0, Number(c.ar_balance || 0) - Number(c.ar_current || 0)));
     const isOverdueArCust = c => Number(c.ar_balance || 0) > 0 && custOverdueAmt(c) > 0.005;
     const isCurrentArCust = c => Number(c.ar_balance || 0) > 0 && custOverdueAmt(c) <= 0.005;
     const custFiltered = custAll.filter(c => {
       if (q && !String(c.Customer || '').toLowerCase().includes(q)) return false;
       if (STATE.chipFilter === 'open_ar') return Number(c.ar_balance || 0) > 0;
+      if (STATE.chipFilter === 'unconfirmed_ar') return isUnconfirmedArCust(c);
       if (STATE.chipFilter === 'no_whatsapp') return isNoWaCust(c);
       if (STATE.chipFilter === 'current_ar') return isCurrentArCust(c);
       if (STATE.chipFilter === 'overdue_ar') return isOverdueArCust(c);
@@ -50369,7 +50567,7 @@
       if (STATE.chipFilter === 'vat_reg') return c['VAT Registered'] === 'Yes' || Number(c.sales_vat || 0) > 0;
       return true;
     });
-    const custs = sortRows(custFiltered, 'custs', 'ar_balance', 'desc');
+    const custs = sortRows(custFiltered, 'custs', STATE.chipFilter === 'unconfirmed_ar' ? 'unconfirmed_ar_usd' : 'ar_balance', 'desc');
     const shownCusts = custs.slice(0, shownCount('custs'));
     const openArCustSet = new Set(custAll.filter(c => Number(c.ar_balance || 0) > 0).map(c => norm(c.Customer)));
     const currentArCustSet = new Set(custAll.filter(isCurrentArCust).map(c => norm(c.Customer)));
@@ -50386,6 +50584,7 @@
       if (STATE.chipFilter === 'settlement_only') return receiptKind(r) === 'Settlement';
       if (STATE.chipFilter === 'vat_rec') return receiptKind(r) === 'VAT received';
       if (STATE.chipFilter === 'open_ar') return openArCustSet.has(rcptCustNorm(r));
+      if (STATE.chipFilter === 'unconfirmed_ar') return unconfirmedArCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'no_whatsapp') return noWaCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'current_ar') return currentArCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'overdue_ar') return overdueArCustSet.has(rcptCustNorm(r));
@@ -50463,7 +50662,7 @@
     const over60Pct = Math.max(0, Math.min(100, (ar60 / arBucketTot) * 100));
     const openCustCount = custAll.filter(c => Number(c.ar_balance || 0) > 0).length;
     const over60CustCount = custAll.filter(c => Number(c.ar_60_plus || 0) > 0).length;
-    const isCustFiltered = Boolean(q || STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'no_whatsapp' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'vat_reg');
+    const isCustFiltered = Boolean(q || STATE.chipFilter === 'open_ar' || STATE.chipFilter === 'unconfirmed_ar' || STATE.chipFilter === 'no_whatsapp' || STATE.chipFilter === 'current_ar' || STATE.chipFilter === 'overdue_ar' || STATE.chipFilter === 'overdue60' || STATE.chipFilter === 'vat_reg');
     const bucketSrc = isCustFiltered ? custs : custAll;
     const sumCustField = fld => round2(bucketSrc.reduce((s, r) => s + Number(r[fld] || 0), 0));
     const useCustSums = isCustFiltered || (k.ar_current == null && k.ar_balance == null);
@@ -50716,7 +50915,7 @@
         </div>
         ${canArBooks ? `
         <div class="table-toolbar" style="padding-top:6px;padding-bottom:6px">
-          <div class="chip-bar">${chip('all', 'All')}${chip('open_ar', 'Open AR')}${chip('no_whatsapp', `No WhatsApp # (${noWaCustCount})`)}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}</div>
+          <div class="chip-bar">${chip('all', 'All')}${chip('open_ar', 'Open AR')}${chip('unconfirmed_ar', `Unconfirmed AR (${fmtNum(unconfirmedCustCount)})`)}${chip('no_whatsapp', `No WhatsApp # (${noWaCustCount})`)}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}</div>
         </div>` : ''}
         ${renderColFilterBar('custs')}
         <div class="table-wrap">
@@ -50742,7 +50941,7 @@
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? fmtUSD(c.ar_current, 0) : '<span class="muted">Restricted</span>'}</td>
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? (Number(c.ar_1_60 || 0) > 0 ? `<span style="color:var(--warn)">${fmtUSD(c.ar_1_60, 0)}</span>` : '—') : '<span class="muted">Restricted</span>'}</td>
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? (Number(c.ar_60_plus || 0) > 0 ? `<span style="color:var(--crit)">${fmtUSD(c.ar_60_plus, 0)}</span>` : '—') : '<span class="muted">Restricted</span>'}</td>
-                  <td class="${canArBooks ? 'r' : ''}"${(canTax && canArBooks) ? ` data-ui-tip="${esc(`Ex-VAT Rem: ${fmtUSD(c.ar_rem_ex_vat != null ? c.ar_rem_ex_vat : (Number(c.ar_balance || 0) - Number(c.vat_receivable || 0)), 2)} · VAT Due: ${fmtUSD(c.vat_receivable || 0, 2)}`)}"` : ''}>${canArBooks ? `<strong>${fmtUSD(c.ar_balance, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                  <td class="${canArBooks ? 'r' : ''}"${(canTax && canArBooks) ? ` data-ui-tip="${esc(`Ex-VAT Rem: ${fmtUSD(c.ar_rem_ex_vat != null ? c.ar_rem_ex_vat : (Number(c.ar_balance || 0) - Number(c.vat_receivable || 0)), 2)} · VAT Due: ${fmtUSD(c.vat_receivable || 0, 2)}`)}"` : ''}>${canArBooks ? `<strong>${fmtUSD(c.ar_balance, 2)}</strong>${renderArSentSubLabelHtml({ canBooks: canArBooks, openArUsd: c.ar_balance, hasSentMark: c.has_sent_mark, sentThrough: c.sent_through, unconfirmedArUsd: c.unconfirmed_ar_usd, isChipActive: STATE.chipFilter === 'unconfirmed_ar', isInternal: custIsInternal(c.Customer, c) })}` : '<span class="muted">Restricted</span>'}</td>
                   <td class="mono">${esc(fmtDateDMY(c.last_sale))}</td>
                 </tr>
               `).join('') || emptyRow(custCols, q ? `No customers match "${STATE.search}".` : 'No customer balances for this entity')}
@@ -75051,6 +75250,7 @@
     return {
       scopedCompanies,
       salesRows,
+      allSalesRows: rawSalesRows.filter(r => scopeSet.has(r.company)),
       receivableRows,
       targetRows,
       importRows,
@@ -75167,25 +75367,63 @@
     `;
 
     if (submode === 'receivables') {
-      const arF = (!canTrdSalBooks && ['gross_ar', 'advances', 'promises', 'unscheduled_ar', 'no_whatsapp'].includes(f)) ? 'all' : f;
+      const arF = (!canTrdSalBooks && ['gross_ar', 'unconfirmed_ar', 'advances', 'promises', 'unscheduled_ar', 'no_whatsapp'].includes(f)) ? 'all' : f;
       if (STATE.chipFilter !== arF && arF === 'all') STATE.chipFilter = 'all';
       const arChip = (key, label) => `<button type="button" class="filter-chip ${arF === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
       const trdCustWaDir = canTrdSalBooks ? buildScopedMobileWhatsappDir('customer', { ind: 'Automotive & Heavy Trading' }) : null;
       const trdIsInternalCust = canTrdSalBooks ? buildInternalOrPartnerCounterpartyChecker() : null;
       const trdArOpenSumByParty = new Map();
       const trdArNoWaSet = new Set();
+      let unconfirmedTrdArCnt = 0;
+      const trdCreditSalesRows = (trd.allSalesRows || trd.salesRows || []).filter(inv => inv && !inv.is_gap && !inv.voided && !inv.voided_at && !/^cash$/i.test(String(inv.payment_term || '')));
+      const receivableWithWm = canTrdSalBooks
+        ? trd.receivableRows.map(r => {
+            if (!r) return r;
+            const grossAr = Number(r.gross_ar_usd || 0);
+            const mark = statementSentMark({ industry: 'Automotive & Heavy Trading', company: r.company || 'ALL', partyType: 'customer', partyName: r.customer });
+            if (grossAr <= 0.005) {
+              return { ...r, has_sent_mark: Boolean(mark), sent_through: mark ? mark.through : '', unconfirmed_ar_usd: 0 };
+            }
+            if (!mark) {
+              return { ...r, has_sent_mark: false, sent_through: '', unconfirmed_ar_usd: round2(grossAr) };
+            }
+            const rCoNorm = norm(canonCompany(r.company) || r.company || '');
+            const rCustNorm = norm(r.customer);
+            let postWmTtc = 0;
+            for (let si = 0; si < trdCreditSalesRows.length; si++) {
+              const inv = trdCreditSalesRows[si];
+              if (norm(canonCompany(inv.company) || inv.company || '') !== rCoNorm) continue;
+              let invCustMatch = norm(inv.customer) === rCustNorm;
+              if (!invCustMatch) {
+                const res = resolveRollupParty({ industry: 'Automotive & Heavy Trading', company: inv.company, partyType: 'customer', rawName: inv.customer, recordDate: inv.date });
+                invCustMatch = Boolean(res && res.party && norm(res.party) === rCustNorm);
+              }
+              if (!invCustMatch) continue;
+              if (statementLockFor('trd_sales', inv.company, [inv.customer, r.customer], [inv.date])) continue;
+              postWmTtc += Number(inv.ttc_usd || 0);
+            }
+            return {
+              ...r,
+              has_sent_mark: true,
+              sent_through: mark.through,
+              unconfirmed_ar_usd: round2(Math.max(0, Math.min(grossAr, postWmTtc)))
+            };
+          })
+        : trd.receivableRows;
       if (canTrdSalBooks) {
-        trd.receivableRows.forEach(r => {
+        receivableWithWm.forEach(r => {
           if (!r || Number(r.gross_ar_usd || 0) <= 0.005 || trdIsInternalCust(r.customer, r)) return;
           const pk = norm(r.customer);
           if (!pk) return;
           trdArOpenSumByParty.set(pk, (trdArOpenSumByParty.get(pk) || 0) + Number(r.gross_ar_usd || 0));
           if (!trdCustWaDir.hasMobile(r.customer)) trdArNoWaSet.add(pk);
+          if (Number(r.unconfirmed_ar_usd || 0) > 0.005) unconfirmedTrdArCnt += 1;
         });
       }
       const noWaTrdArCnt = trdArNoWaSet.size;
-      let filteredAr = trd.receivableRows.filter(r => {
+      let filteredAr = receivableWithWm.filter(r => {
         if (arF === 'gross_ar') return r.gross_ar_usd > 0;
+        if (arF === 'unconfirmed_ar') return Number(r.gross_ar_usd || 0) > 0.005 && Number(r.unconfirmed_ar_usd || 0) > 0.005 && !trdIsInternalCust(r.customer, r);
         if (arF === 'no_whatsapp') return Number(r.gross_ar_usd || 0) > 0.005 && !trdIsInternalCust(r.customer, r) && !trdCustWaDir.hasMobile(r.customer);
         if (arF === 'advances') return r.advance_usd > 0;
         if (arF === 'promises') return r.promise_usd > 0;
@@ -75194,7 +75432,12 @@
         if (arF === 'korri') return r.company === 'Korri Auto';
         return true;
       });
-      if (arF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.trd_receivables)) {
+      if (arF === 'unconfirmed_ar' && !(STATE.sortBy && STATE.sortBy.trd_receivables)) {
+        filteredAr = filteredAr.slice().sort((a, b) => (
+          (Number(b.unconfirmed_ar_usd || 0) - Number(a.unconfirmed_ar_usd || 0))
+          || (Number(b.gross_ar_usd || 0) - Number(a.gross_ar_usd || 0))
+        ));
+      } else if (arF === 'no_whatsapp' && !(STATE.sortBy && STATE.sortBy.trd_receivables)) {
         filteredAr = filteredAr.slice().sort((a, b) => (
           ((trdArOpenSumByParty.get(norm(b.customer)) || 0) - (trdArOpenSumByParty.get(norm(a.customer)) || 0))
           || (Number(b.gross_ar_usd || 0) - Number(a.gross_ar_usd || 0))
@@ -75217,6 +75460,7 @@
               <div class="chip-bar">
                 ${arChip('all', `All Accounts (${fmtNum(trd.receivableRows.length)})`)}
                 ${canTrdSalBooks ? arChip('gross_ar', 'Gross Receivables') : ''}
+                ${canTrdSalBooks ? arChip('unconfirmed_ar', `Unconfirmed AR (${fmtNum(unconfirmedTrdArCnt)})`) : ''}
                 ${canTrdSalBooks ? arChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaTrdArCnt)})`) : ''}
                 ${canTrdSalBooks ? arChip('advances', 'Customer Advances') : ''}
                 ${canTrdSalBooks ? arChip('promises', 'Collection Promises') : ''}
@@ -75261,7 +75505,7 @@
                     <td class="td-raw-leg-party">${wrapMonogramNameHtml(esc(r.customer), r.customer)}${renderCustStmtActionsHtml(r.customer, 'trdReceivablesPanel', canTrdSalBooks)}${arF === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'customer', partyName: r.customer, rowCo: r.company, ind: 'Automotive & Heavy Trading', panelId: 'trdReceivablesPanel', landlineRaw: trdCustWaDir ? trdCustWaDir.landline(r.customer) : '', duplicateInPanel: _dupTrdAr }) : ''}</td>
                     <td class="r mono">${fmtUSD(r.invoiced_ttc, 2)}</td>
                     <td class="r mono">${canTrdSalBooks ? fmtUSD(r.settled_usd, 2) : '<span class="muted">Restricted</span>'}</td>
-                    <td class="r mono ${canTrdSalBooks && r.gross_ar_usd > 0 ? 'warn' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.gross_ar_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                    <td class="r mono ${canTrdSalBooks && r.gross_ar_usd > 0 ? 'warn' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.gross_ar_usd, 2)}</strong>${renderArSentSubLabelHtml({ canBooks: canTrdSalBooks, openArUsd: r.gross_ar_usd, hasSentMark: r.has_sent_mark, sentThrough: r.sent_through, unconfirmedArUsd: r.unconfirmed_ar_usd, isChipActive: arF === 'unconfirmed_ar', isInternal: trdIsInternalCust(r.customer, r) })}` : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono ${canTrdSalBooks && r.advance_usd > 0 ? 'good' : ''}">${canTrdSalBooks ? `<strong>${fmtUSD(r.advance_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                     <td class="r mono">${canTrdSalBooks ? (r.dso_days > 0 ? `${r.dso_days.toFixed(1)}d` : '—') : '<span class="muted">Restricted</span>'}</td>
                     <td class="mono">${canTrdSalBooks ? (r.promise_date && r.promise_date !== '—' ? esc(fmtDateDMY(r.promise_date)) : '<span class="mu">—</span>') : '<span class="muted">Restricted</span>'}</td>

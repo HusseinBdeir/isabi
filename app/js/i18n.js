@@ -17162,7 +17162,13 @@
       "Ended contracts stay where they are": "العقود المنتهية تبقى كما هي",
       "Moves apply from today; past attendance is unchanged": "يسري النقل من اليوم؛ ولا يتغير الحضور السابق",
       "No other policy is open to these staff": "لا توجد سياسة أخرى متاحة لهؤلاء الموظفين",
-      "No other shift is open to these staff": "لا توجد وردية أخرى متاحة لهؤلاء الموظفين"
+      "No other shift is open to these staff": "لا توجد وردية أخرى متاحة لهؤلاء الموظفين",
+      "Unconfirmed AR": "ذمم غير مؤكدة",
+      "Sent through": "أُرسل حتى",
+      "unconfirmed": "غير مؤكّد",
+      "Not sent yet": "لم يُرسَل بعد",
+      "Statement period not locked yet": "فترة الكشف غير مقفلة بعد",
+      "Statement shared? Lock records through": "هل تم إرسال الكشف؟ اقفل القيود حتى"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -34306,7 +34312,13 @@
       "Ended contracts stay where they are": "Les contrats terminés restent inchangés",
       "Moves apply from today; past attendance is unchanged": "Le déplacement s'applique dès aujourd'hui ; les présences passées ne changent pas",
       "No other policy is open to these staff": "Aucune autre politique n'est disponible pour ces employés",
-      "No other shift is open to these staff": "Aucun autre poste n'est disponible pour ces employés"
+      "No other shift is open to these staff": "Aucun autre poste n'est disponible pour ces employés",
+      "Unconfirmed AR": "Soldes non confirmés",
+      "Sent through": "Envoyé jusqu'au",
+      "unconfirmed": "non confirmés",
+      "Not sent yet": "Pas encore envoyé",
+      "Statement period not locked yet": "Période du relevé non verrouillée",
+      "Statement shared? Lock records through": "Relevé partagé ? Verrouiller les écritures jusqu'au"
     }
   };
 

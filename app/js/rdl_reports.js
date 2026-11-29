@@ -5138,13 +5138,15 @@
       confirmedThrough: through
     };
   }
-  function sentStatementBarHtml(partyType, partyName, ctx, closingBal, opts) {
+  let _activeRdlRootEl = null;
+
+  function _buildSentStatementActionState(partyType, partyName, ctx, closingBal, opts) {
     const L = (typeof window !== 'undefined') ? window.MFG_STMT_LOCK : null;
-    if (!L || !partyName || partyName === 'ALL') return '';
+    if (!L || !partyName || partyName === 'ALL') return null;
     const readOnlyLegLabel = opts && opts.readOnlyLegLabel ? String(opts.readOnlyLegLabel) : '';
     const spec = sentStatementSpec(partyType, partyName, ctx);
     const to = spec.confirmedThrough;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(to)) return '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(to)) return null;
     const mark = L.get(spec);
     const metaR = (typeof L.getRollupMeta === 'function')
       ? L.getRollupMeta({ industry: ctx.ind || 'Manufacturing', company: ctx.co || 'ALL', partyType, partyName })
@@ -5182,12 +5184,33 @@
     const canMark = L.canMark();
     const canClear = L.canClear();
     const payload = esc(encodeURIComponent(JSON.stringify(Object.assign({}, spec, {
-      closingBalanceUsd: Math.round(Number(closingBal || 0) * 100) / 100,
+      closingBalanceUsd: (opts && opts.hideClosingBalance) ? null : Math.round(Number(closingBal || 0) * 100) / 100,
       mergedAliases: mergedForLock,
       activeMergedAliases: activeNorms,
       mergedAliasThrough: frozenAliasThrough
     }))));
     const isCust = partyType !== 'supplier';
+    const later = Boolean(mark && to > mark.through);
+    return {
+      L,
+      spec,
+      to,
+      mark,
+      metaR,
+      shownAliases,
+      readOnlyLegLabel,
+      canMark,
+      canClear,
+      payload,
+      isCust,
+      later
+    };
+  }
+
+  function sentStatementBarHtml(partyType, partyName, ctx, closingBal, opts) {
+    const st = _buildSentStatementActionState(partyType, partyName, ctx, closingBal, opts);
+    if (!st) return '';
+    const { to, mark, metaR, shownAliases, readOnlyLegLabel, canMark, canClear, payload, isCust, later } = st;
     const mergedNoteHtml = shownAliases.length
       ? `<div class="rdl-sent-sub" data-stmt-merged-aliases="1"><span>Combined aliases:</span> <b data-no-i18n="1">${esc(shownAliases.join(', '))}</b></div>`
       : '';
@@ -5204,7 +5227,6 @@
       ? `<div class="rdl-sent-sub" data-stmt-sent-leg-guard="1"><span>Single-leg view:</span> <span>${esc(readOnlyLegLabel)}</span> <span data-no-i18n="1">·</span> <span>Switch Leg to All to mark or remove the account-wide sent mark.</span></div>`
       : '';
     if (mark) {
-      const later = to > mark.through;
       return `
         <div class="rdl-sent-bar no-print is-sent" data-stmt-sent-bar="1">
           <span class="rdl-sent-ico">${ic('lock')}</span>
@@ -5229,6 +5251,107 @@
         </div>
         <div class="rdl-sent-actions">${markBtn}</div>
       </div>`;
+  }
+
+  function _canPromptModalSentMark(partyType, partyName, ctx, closingBal, opts) {
+    if (opts && opts.isDiscrepancy) return false;
+    const st = _buildSentStatementActionState(partyType, partyName, ctx, closingBal, opts);
+    if (!st || st.readOnlyLegLabel || !st.canMark) return false;
+    if (!st.mark) return true;
+    return Boolean(!st.mark.group && st.later);
+  }
+
+  function _renderShareModalSentBarHtml({ prefix, partyType, partyName, ctx, closingBal, state, opts }) {
+    if (opts && opts.isDiscrepancy) return '';
+    const st = _buildSentStatementActionState(partyType, partyName, ctx, closingBal, opts);
+    if (!st) return '';
+    const { to, mark, readOnlyLegLabel, canMark, canClear, payload, isCust, later } = st;
+    if (!mark && !canMark && !readOnlyLegLabel) return '';
+    if (readOnlyLegLabel) {
+      const headHtml = mark
+        ? `<span>${isCust ? 'Sent to the customer through' : 'Sent to the supplier through'}</span> <b class="mono" data-no-i18n="1">${esc(mark.through)}</b>`
+        : '<span>Not marked as sent</span>';
+      return `
+        <div class="hld-share-sent-bar no-print${mark ? ' is-sent' : ''}" id="${prefix}SentMarkBar" data-share-sent-bar="1">
+          <span class="hld-share-sent-ico">${ic('lock')}</span>
+          <div class="hld-share-sent-text">
+            <div>${headHtml}</div>
+            <div class="hld-share-sent-sub" data-share-sent-leg-guard="1"><span>Single-leg view:</span> <span>${esc(readOnlyLegLabel)}</span> <span data-no-i18n="1">·</span> <span>Switch Leg to All to mark or remove the account-wide sent mark.</span></div>
+          </div>
+        </div>`;
+    }
+    const isPrompt = Boolean(state && state.shareTriggered && canMark && (!mark || (!mark.group && later)));
+    const markBtn = canMark
+      ? `<button type="button" class="rdl-sent-btn" id="${prefix}MarkSentBtn" data-share-stmt-sent="mark" data-stmt-sent-spec="${payload}">${ic('lock')}<span>${mark && !mark.group ? 'Move the Sent Mark To' : 'Mark as Sent Through'}</span> <b data-no-i18n="1">${esc(to)}</b></button>`
+      : '';
+    if (mark) {
+      const clearBtn = (!mark.group && canClear)
+        ? `<button type="button" class="rdl-sent-btn is-ghost" id="${prefix}ClearSentBtn" data-share-stmt-sent="clear" data-stmt-sent-spec="${payload}"><span>Remove Sent Mark</span></button>`
+        : '';
+      const groupNote = mark.group ? '<span class="hld-share-sent-sub"><span>Marked on the group statement</span></span>' : '';
+      return `
+        <div class="hld-share-sent-bar no-print is-sent${isPrompt ? ' is-prompt' : ''}" id="${prefix}SentMarkBar" data-share-sent-bar="1">
+          <span class="hld-share-sent-ico">${ic('lock')}</span>
+          <div class="hld-share-sent-text">
+            <div><span>${isCust ? 'Sent to the customer through' : 'Sent to the supplier through'}</span> <b class="mono" data-no-i18n="1">${esc(mark.through)}</b>${mark.by ? ` <span class="rdl-sent-by" data-no-i18n="1">· ${esc(mark.by)}</span>` : ''}</div>
+            ${isPrompt ? `<div class="hld-share-sent-sub"><span>Statement shared? Lock records through</span> <b class="mono" data-no-i18n="1">${esc(to)}</b></div>` : ''}
+          </div>
+          <div class="hld-share-sent-actions">
+            ${later ? markBtn : ''}
+            ${groupNote}${clearBtn}
+          </div>
+        </div>`;
+    }
+    return `
+      <div class="hld-share-sent-bar no-print${isPrompt ? ' is-prompt' : ''}" id="${prefix}SentMarkBar" data-share-sent-bar="1">
+        <span class="hld-share-sent-ico">${ic('lock')}</span>
+        <div class="hld-share-sent-text">
+          <div>${isPrompt
+            ? `<span>Statement shared? Lock records through</span> <b class="mono" data-no-i18n="1">${esc(to)}</b>`
+            : '<span>Statement period not locked yet</span>'}</div>
+        </div>
+        <div class="hld-share-sent-actions">${markBtn}</div>
+      </div>`;
+  }
+
+  function _wireShareModalSentBar({ modal, wrap, prefix, state, isCurrentState, renderSentBarHtml, refreshModalState }) {
+    const syncWrap = () => {
+      if (!wrap || !wrap.isConnected || !isCurrentState()) return;
+      wrap.innerHTML = renderSentBarHtml();
+      _translateShareModalFragment(wrap);
+    };
+    if (wrap && !wrap.dataset.shareSentWired) {
+      wrap.dataset.shareSentWired = '1';
+      wrap.addEventListener('click', ev => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-share-stmt-sent]') : null;
+        if (!btn || !wrap.contains(btn) || !isCurrentState()) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const L = _rdlStmtLock();
+        if (!L) return;
+        let spec = null;
+        try { spec = JSON.parse(decodeURIComponent(btn.getAttribute('data-stmt-sent-spec') || '')); } catch (_) { spec = null; }
+        if (!spec) return;
+        const act = btn.getAttribute('data-share-stmt-sent');
+        const res = act === 'clear' ? L.clear(spec) : L.set(spec);
+        if (!res || !res.ok) return;
+        state.shareTriggered = false;
+        if (typeof refreshModalState === 'function') refreshModalState();
+        if (_activeRdlRootEl && _activeRdlRootEl.isConnected && typeof _activeRdlRootEl._stmtSentRerender === 'function') {
+          _activeRdlRootEl._stmtSentRerender();
+        }
+        if (isCurrentState() && modal && !modal.hidden) {
+          syncWrap();
+          const nextFocus = document.getElementById(`${prefix}ClearSentBtn`)
+            || document.getElementById(`${prefix}MarkSentBtn`)
+            || document.getElementById(`${prefix}ShareCloseBtn`);
+          if (nextFocus && typeof nextFocus.focus === 'function') {
+            try { nextFocus.focus({ preventScroll: true }); } catch (_) {}
+          }
+        }
+      });
+    }
+    return { syncWrap };
   }
 
   function _fmtStmtUnsignedOrNeg(v) {
@@ -5860,6 +5983,14 @@
             state: stateRef,
             noteSuffixHtml: ''
           })}
+          <div id="stmt14SentMarkBarWrap">${_renderShareModalSentBarHtml({
+            prefix: 'stmt14',
+            partyType: 'customer',
+            partyName: m.custName,
+            ctx,
+            closingBal: m.closingBal,
+            state: stateRef
+          })}</div>
           <div class="hld-share-actions">
             <button type="button" class="btn btn-ghost-bar" id="stmt14SharePrintBtn">${ic('printer')} <span>Print / Save PDF</span></button>
             <button type="button" class="btn btn-ghost-bar" id="stmt14ShareCopyBtn">${ic('copy')} <span>Copy Message</span></button>
@@ -5871,6 +6002,32 @@
 
     const ta = document.getElementById('stmt14ShareText');
     const wa = document.getElementById('stmt14ShareWaLink');
+    const sentWrap = document.getElementById('stmt14SentMarkBarWrap');
+    const sentCtl = _wireShareModalSentBar({
+      modal,
+      wrap: sentWrap,
+      prefix: 'stmt14',
+      state: stateRef,
+      isCurrentState: () => _stmt14ShareState === stateRef,
+      renderSentBarHtml: () => _renderShareModalSentBarHtml({
+        prefix: 'stmt14',
+        partyType: 'customer',
+        partyName: stateRef.model.custName,
+        ctx: stateRef.ctx,
+        closingBal: stateRef.model.closingBal,
+        state: stateRef
+      }),
+      refreshModalState: () => {
+        const ent = window.MFG_ENTERPRISE;
+        const seedObj = window.MFG_SEED || (typeof SEED !== 'undefined' ? SEED : {});
+        const stObj = (ent && ent.STATE) || window.STATE || {};
+        const nextCtx = buildRdlContext(seedObj, stObj);
+        const nextM = buildStmt14Model(nextCtx);
+        stateRef.ctx = nextCtx;
+        stateRef.model = nextM;
+        stateRef.scopeSig = _stmt14ShareScopeSig(nextCtx, nextM);
+      }
+    });
     _wireSharePhoneBar({
       modal,
       prefix: 'stmt14',
@@ -5885,6 +6042,13 @@
       renderBody: renderStmt14ShareModalBody,
       isCurrentState: () => _stmt14ShareState === stateRef
     });
+    if (wa) {
+      wa.addEventListener('click', ev => {
+        if (ev.defaultPrevented || !(_stmt14ShareState === stateRef)) return;
+        stateRef.shareTriggered = true;
+        setTimeout(() => { sentCtl.syncWrap(); }, 0);
+      });
+    }
     const closeBtn = document.getElementById('stmt14ShareCloseBtn');
     if (closeBtn) closeBtn.addEventListener('click', closeStmt14ShareModal);
     modal.querySelectorAll('[data-stmt14-share-lang]').forEach(btn => btn.addEventListener('click', () => {
@@ -5904,6 +6068,8 @@
           }
         };
         const done = () => {
+          stateRef.shareTriggered = true;
+          sentCtl.syncWrap();
           copyBtn.innerHTML = '<span>Copied</span>';
           trCopyBtn();
           setTimeout(() => {
@@ -5915,8 +6081,14 @@
         };
         const cleanCopy = _cleanOutwardCopy(ta.value);
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(cleanCopy).then(done).catch(() => { ta.select(); });
+          navigator.clipboard.writeText(cleanCopy).then(done).catch(() => {
+            stateRef.shareTriggered = true;
+            sentCtl.syncWrap();
+            ta.select();
+          });
         } else {
+          stateRef.shareTriggered = true;
+          sentCtl.syncWrap();
           ta.select();
         }
       });
@@ -5924,7 +6096,12 @@
     const printBtn = document.getElementById('stmt14SharePrintBtn');
     if (printBtn) {
       printBtn.addEventListener('click', () => {
-        closeStmt14ShareModal();
+        if (_canPromptModalSentMark('customer', stateRef.model.custName, stateRef.ctx, stateRef.model.closingBal)) {
+          stateRef.shareTriggered = true;
+          sentCtl.syncWrap();
+        } else {
+          closeStmt14ShareModal();
+        }
         setTimeout(() => { try { window.print(); } catch (_) {} }, 60);
       });
     }
@@ -7815,6 +7992,19 @@
             state: stateRef,
             noteSuffixHtml
           })}
+          <div id="stmt16SentMarkBarWrap">${_renderShareModalSentBarHtml({
+            prefix: 'stmt16',
+            partyType: 'supplier',
+            partyName: m.supName,
+            ctx,
+            closingBal: m.closingBal,
+            state: stateRef,
+            opts: {
+              isDiscrepancy: mode === 'discrepancy',
+              readOnlyLegLabel: m.leg !== 'ALL' ? m.legLbl.en : '',
+              hideClosingBalance: !canBooks
+            }
+          })}</div>
           <div class="hld-share-actions">
             ${mode === 'discrepancy' ? `<button type="button" class="btn btn-ghost-bar" id="stmt16ShareCsvBtn">${ic('download')} <span>Download CSV</span></button>` : ''}
             <button type="button" class="btn btn-ghost-bar" id="stmt16SharePrintBtn">${ic('printer')} <span>Print / Save PDF</span></button>
@@ -7827,6 +8017,41 @@
 
     const ta = document.getElementById('stmt16ShareText');
     const wa = document.getElementById('stmt16ShareWaLink');
+    const sentWrap = document.getElementById('stmt16SentMarkBarWrap');
+    const sentCtl = _wireShareModalSentBar({
+      modal,
+      wrap: sentWrap,
+      prefix: 'stmt16',
+      state: stateRef,
+      isCurrentState: () => _stmt16ShareState === stateRef,
+      renderSentBarHtml: () => {
+        const mm = stateRef.model;
+        const cBooks = Boolean(mm && mm.lAp16 && mm.lAp16.books);
+        return _renderShareModalSentBarHtml({
+          prefix: 'stmt16',
+          partyType: 'supplier',
+          partyName: mm.supName,
+          ctx: stateRef.ctx,
+          closingBal: mm.closingBal,
+          state: stateRef,
+          opts: {
+            isDiscrepancy: stateRef.mode === 'discrepancy',
+            readOnlyLegLabel: mm.leg !== 'ALL' ? mm.legLbl.en : '',
+            hideClosingBalance: !cBooks
+          }
+        });
+      },
+      refreshModalState: () => {
+        const ent = window.MFG_ENTERPRISE;
+        const seedObj = window.MFG_SEED || (typeof SEED !== 'undefined' ? SEED : {});
+        const stObj = (ent && ent.STATE) || window.STATE || {};
+        const nextCtx = buildRdlContext(seedObj, stObj);
+        const nextM = buildStmt16Model(nextCtx);
+        stateRef.ctx = nextCtx;
+        stateRef.model = nextM;
+        stateRef.scopeSig = _stmt16ShareScopeSig(nextCtx, nextM);
+      }
+    });
     _wireSharePhoneBar({
       modal,
       prefix: 'stmt16',
@@ -7841,6 +8066,15 @@
       renderBody: renderStmt16ShareModalBody,
       isCurrentState: () => _stmt16ShareState === stateRef
     });
+    if (wa) {
+      wa.addEventListener('click', ev => {
+        if (ev.defaultPrevented || !(_stmt16ShareState === stateRef)) return;
+        if (stateRef.mode !== 'discrepancy') {
+          stateRef.shareTriggered = true;
+          setTimeout(() => { sentCtl.syncWrap(); }, 0);
+        }
+      });
+    }
     const closeBtn = document.getElementById('stmt16ShareCloseBtn');
     if (closeBtn) closeBtn.addEventListener('click', closeStmt16ShareModal);
     modal.querySelectorAll('[data-stmt16-share-mode]').forEach(btn => btn.addEventListener('click', () => {
@@ -7883,6 +8117,10 @@
           }
         };
         const done = () => {
+          if (stateRef.mode !== 'discrepancy') {
+            stateRef.shareTriggered = true;
+            sentCtl.syncWrap();
+          }
           copyBtn.innerHTML = '<span>Copied</span>';
           trCopyBtn();
           setTimeout(() => {
@@ -7894,8 +8132,18 @@
         };
         const cleanCopy = _cleanOutwardCopy(ta.value);
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(cleanCopy).then(done).catch(() => { ta.select(); });
+          navigator.clipboard.writeText(cleanCopy).then(done).catch(() => {
+            if (stateRef.mode !== 'discrepancy') {
+              stateRef.shareTriggered = true;
+              sentCtl.syncWrap();
+            }
+            ta.select();
+          });
         } else {
+          if (stateRef.mode !== 'discrepancy') {
+            stateRef.shareTriggered = true;
+            sentCtl.syncWrap();
+          }
           ta.select();
         }
       });
@@ -7904,7 +8152,19 @@
     if (printBtn) {
       printBtn.addEventListener('click', () => {
         const isDiscPrint = Boolean(_stmt16ShareState && _stmt16ShareState.mode === 'discrepancy');
-        closeStmt16ShareModal();
+        const mm = stateRef.model;
+        const cBooks = Boolean(mm && mm.lAp16 && mm.lAp16.books);
+        const keepPromptOpen = !isDiscPrint && _canPromptModalSentMark('supplier', mm.supName, stateRef.ctx, mm.closingBal, {
+          isDiscrepancy: isDiscPrint,
+          readOnlyLegLabel: mm.leg !== 'ALL' ? mm.legLbl.en : '',
+          hideClosingBalance: !cBooks
+        });
+        if (keepPromptOpen) {
+          stateRef.shareTriggered = true;
+          sentCtl.syncWrap();
+        } else {
+          closeStmt16ShareModal();
+        }
         if (isDiscPrint && document.body) {
           if (_stmt16DiscPrintTimer) {
             clearTimeout(_stmt16DiscPrintTimer);
@@ -12484,6 +12744,7 @@
     }
 
     // Marked as sent (Customer and Supplier Statements) - delegated once on root so switching reports or parameters preserves wiring without stacking
+    _activeRdlRootEl = root;
     root._stmtSentRerender = rerenderFn;
     if (!root.dataset.stmtSentDelegated) {
       root.dataset.stmtSentDelegated = '1';
