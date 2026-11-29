@@ -134,6 +134,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_voucher_name_guard.mjs", "node"),    # the entry forms refuse a voucher code as Staff / Driver / Cashier name (EN/AR/FR)
     ("isabi-app", "build/verify_gate_theme_switch.py", "python"),   # a gate that switches to Dark also sets STATE.theme (renderApp puts it back otherwise)
     ("isabi-app", "build/verify_page_proportions.mjs", "node"),            # every page section shares the page edges and one rhythm, all views x 6 industries, desktop/wide/tablet/phone/RTL
+    ("isabi-app", "build/verify_form_proportions.mjs", "node"),            # all modals, 360 inspectors, and 12-track form grids x 6 industries, desktop/wide/tablet/phone/RTL/Dark
     # The leader's PC deploys (owner 2026-11-26); these stood before a deploy only on the GitHub runner (2 s together).
     ("isabi", "build/verify_deploy_preflight.py", "python"),         # Edge entry files parse; 0001_schema.sql can run on every deploy
     ("isabi", "build/verify_kiosk_cloud.mjs", "node"),               # tablet kiosk routes: station keys, pos_sales, <site>__att
