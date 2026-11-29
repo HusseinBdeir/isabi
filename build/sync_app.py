@@ -127,6 +127,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_repeated_ids_local.py", "python"),   # local server: a whole save that lists an id twice stores it once
     ("isabi", "build/verify_row_store_tools.py", "python"),       # build scripts read a store kept as rows, never swap a document over it; the switch-over command
     ("isabi-app", "build/verify_insp_step_and_rates.mjs", "node"),   # #recordInspector Prev/Next stepping + 1-tap Active Price/Rate Agreements share
+    ("isabi-app", "build/verify_inspector_cmd_bar.mjs", "node"),     # 360° Inspector .pa-cmd-bar priority order, Modify Record CTA, 0 EN/AR/FR toggle & Light/Dark contrast
     ("isabi-app", "build/verify_statement_books.mjs", "node"),       # statements 02-05 and 19: only what was recorded, cash at the counted till, sample figures in the demo only
     ("isabi-app", "build/verify_saved_workbook_row_till.mjs", "node"), # a workbook row saved in the app is counted once: till unchanged, no app mark from the entry form
     ("isabi-app", "build/verify_multi_slip_stepper.mjs", "node"),     # Multi-slip 1-of-N stepper queue + 6-vertical cross-module auto-routing
