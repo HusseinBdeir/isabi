@@ -30,6 +30,9 @@ import release_lock as RL  # noqa: E402
 # Offline means offline: an inherited backend choice must never point this gate at the live Cloudflare coordinator.
 for _k in ("ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", "ISABI_BATCH_MAX"):
     os.environ.pop(_k, None)
+# The same for the shell's own session id: every join here records no session unless a check sets one.
+for _k in RB.SESSION_ENV:
+    os.environ.pop(_k, None)
 
 RESULTS: list[tuple[bool, str]] = []
 NOW = "ISABI_RELEASE_LOCK_NOW"
@@ -1545,6 +1548,74 @@ def main() -> int:  # noqa: PLR0915
         check(RB._joined_entry_id_for_ship(A, "session A", "wt/jres", "wt/jres_s") == eJRes["id"],
               "_joined_entry_id_for_ship resolves two-branch ship entry ID")
         quiet(RB.leave, A, eJRes["id"])
+
+        # Session links (2026-11-29): an entry records the session that joined it (first 8 hex digits of its id), so
+        # the THEO sidebars show its place beside that session's name; --holder defaults to the session's own id.
+        claude_id = "8D47B890-9ff4-4f0a-bc10-a9d88fd4a48e"
+        agy_id = "6394e865-1111-2222-3333-444455556666"
+        try:
+            feature(appC, "wt/sl1", {"js/sl1.js": "sl1\n"})
+            tick()
+            eS1 = quiet(RB.join, C, holder="session C", summary="sl1", app_branch="wt/sl1")
+            check("session" not in entry(C, eS1["id"]), "with no session id in the shell an entry records no session")
+            os.environ["CLAUDE_CODE_SESSION_ID"] = claude_id
+            tick()
+            quiet(RB.join, C, holder="session C", summary="sl1", app_branch="wt/sl1")
+            got = entry(C, eS1["id"])
+            check(got.get("session") == {"provider": "claude", "id": "8d47b890"} and line_ids(C, "waiting").count(eS1["id"]) == 1,
+                  "an unchanged rejoin by the same holder links an older entry, keeps its place, stores only 8 hex digits")
+            os.environ.pop("CLAUDE_CODE_SESSION_ID")
+            feature(appC, "wt/sl2", {"js/sl2.js": "sl2\n"})
+            tick()
+            eS2 = quiet(RB.join, C, holder="session C", summary="sl2", app_branch="wt/sl2")
+            os.environ["CLAUDE_CODE_SESSION_ID"] = claude_id
+            tick()
+            quiet(RB.join, C, holder="session X", summary="sl2", app_branch="wt/sl2", force=True)
+            check("session" not in entry(C, eS2["id"]), "a rejoin under another holder does not link the entry to this session")
+            feature(appC, "wt/sl3", {"js/sl3.js": "sl3\n"})
+            tick()
+            eS3 = quiet(RB.join, C, holder="session C", summary="sl3", app_branch="wt/sl3")
+            check(entry(C, eS3["id"]).get("session") == {"provider": "claude", "id": "8d47b890"},
+                  "a new entry records the Claude session id from CLAUDE_CODE_SESSION_ID")
+            feature(appC, "wt/sl4", {"js/sl4.js": "sl4\n"})
+            tick()
+            eS4 = quiet(RB.join, C, holder="agy-18509b2a (till-date)", summary="sl4", app_branch="wt/sl4")
+            check("session" not in entry(C, eS4["id"]),
+                  "an entry joined under a holder naming another session keeps that session's link, not this one's")
+            check(RB._session_for_holder("claude-8d47b890 (x)") == {"provider": "claude", "id": "8d47b890"}
+                  and RB._session_for_holder("THEO hbdei (x)") == {"provider": "claude", "id": "8d47b890"},
+                  "a holder naming this session, or no session, takes this session's id")
+            check(RB.default_holder("wt/till-date") == "claude-8d47b890 (till-date)" and RB.default_holder() == "claude-8d47b890",
+                  "the default holder is the session's provider, 8 hex digits and the branch slug")
+            os.environ["ANTIGRAVITY_CONVERSATION_ID"] = agy_id
+            os.environ["CLAUDE_PID"] = str(os.getpid())
+            check(RB._own_session() == {"provider": "claude", "id": "8d47b890"},
+                  "with both ids and the Claude process an ancestor, the Claude session wins")
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                os.environ["CLAUDE_PID"] = str(child.pid)
+                check(RB._own_session() == {"provider": "antigravity", "id": "6394e865"},
+                      "a Claude id inherited from a process that is not an ancestor gives way to the Antigravity id")
+            finally:
+                child.kill()
+                child.wait()
+            os.environ.pop("CLAUDE_PID")
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "zz<script>"
+            check(RB._own_session() == {"provider": "antigravity", "id": "6394e865"}, "a malformed id is ignored")
+            os.environ["THEO_SESSION_ID"] = "ABCDEF01-2345"
+            check(RB._own_session() == {"provider": "antigravity", "id": "abcdef01"},
+                  "THEO_SESSION_ID wins over both; with no provider it is an Antigravity session")
+            os.environ["THEO_SESSION_PROVIDER"] = "claude"
+            check(RB._own_session() == {"provider": "claude", "id": "abcdef01"}, "THEO_SESSION_PROVIDER names the provider")
+            for k in RB.SESSION_ENV:
+                os.environ.pop(k, None)
+            check(exits(RB.main, ["join", "--summary", "x", "--app-branch", "wt/a"]) == 2,
+                  "join with no --holder and no session id in the shell stops with a usage error")
+            for e in (eS1, eS2, eS3, eS4):
+                quiet(RB.leave, C, e["id"], force=True)
+        finally:
+            for k in RB.SESSION_ENV:
+                os.environ.pop(k, None)
 
         # Stopped session (>3h without keepalive) stays skipped in drive unless --stopped-sessions is explicitly given
         feature(appB, "wt/st_owner", {"js/st_owner.js": "st_owner\n"})

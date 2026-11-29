@@ -784,6 +784,121 @@ def _validate_join_gates(
     return cleaned
 
 
+SESSION_ENV = ("THEO_SESSION_ID", "THEO_SESSION_PROVIDER", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID",
+               "ANTIGRAVITY_CONVERSATION_ID")
+_HOLDER_SESSION_RE = re.compile(r"(?:^|[^A-Za-z0-9])(agy|claude)-([0-9a-f]{8})(?=$|[^0-9a-f])", re.I)
+
+
+def _env_session_prefix(var: str) -> str:
+    """The first 8 hex digits of a session id in `var`, or "" when unset or not an id."""
+    sid = os.environ.get(var, "").strip().lower()
+    return sid[:8] if re.fullmatch(r"[0-9a-f]{8}[0-9a-f-]{0,56}", sid) else ""
+
+
+def _parent_pids() -> dict[int, int] | None:
+    """pid -> parent pid for every process, or None when it cannot be read."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class _PE(ctypes.Structure):
+                _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                            ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                            ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                            ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                            ("szExeFile", ctypes.c_char * 260)]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.Process32First.argtypes = k32.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PE)]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+            if not snap or snap == wintypes.HANDLE(-1).value:
+                return None
+            try:
+                pe = _PE()
+                pe.dwSize = ctypes.sizeof(_PE)
+                out: dict[int, int] = {}
+                ok = k32.Process32First(snap, ctypes.byref(pe))
+                while ok:
+                    out[int(pe.th32ProcessID)] = int(pe.th32ParentProcessID)
+                    ok = k32.Process32Next(snap, ctypes.byref(pe))
+                return out or None
+            finally:
+                k32.CloseHandle(snap)
+        out = {}
+        for d in Path("/proc").iterdir():
+            if d.name.isdigit():
+                try:
+                    out[int(d.name)] = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
+                except (OSError, ValueError, IndexError):
+                    continue
+        return out or None
+    except Exception:  # noqa: BLE001 (a best-effort check: unknown, never a crash)
+        return None
+
+
+def _is_ancestor_pid(pid_text: str) -> bool | None:
+    """True when process `pid_text` is this process or one of its ancestors, False when it is not, None when unknown."""
+    try:
+        want = int(str(pid_text).strip())
+    except ValueError:
+        return None
+    parents = _parent_pids()
+    if not parents:
+        return None
+    cur, seen = os.getpid(), set()
+    while cur and cur not in seen and len(seen) < 64:  # noqa: PLR2004
+        if cur == want:
+            return True
+        seen.add(cur)
+        cur = parents.get(cur, 0)
+    return False
+
+
+def _own_session() -> dict | None:
+    """The session running this command, when its agent says so, as {provider, id: first 8 hex digits}:
+    THEO_SESSION_ID (+ THEO_SESSION_PROVIDER, default antigravity) set by hand; else CLAUDE_CODE_SESSION_ID (Claude Code
+    sets it in every shell it starts), trusted only while CLAUDE_PID is an ancestor of this process, since a process
+    started from a Claude shell (a service, an editor, an Antigravity conversation it opened) inherits it; else
+    ANTIGRAVITY_CONVERSATION_ID. Claude wins over Antigravity when both are genuine (a Claude session opened from an
+    Antigravity terminal). Stored on the entry so the THEO sidebars show the change's place beside that session."""
+    theo = _env_session_prefix("THEO_SESSION_ID")
+    if theo:
+        prov = os.environ.get("THEO_SESSION_PROVIDER", "").strip().lower()
+        return {"provider": "claude" if prov == "claude" else "antigravity", "id": theo}
+    claude = _env_session_prefix("CLAUDE_CODE_SESSION_ID")
+    if claude and os.environ.get("CLAUDE_PID", "").strip() and _is_ancestor_pid(os.environ["CLAUDE_PID"]) is False:
+        claude = ""  # inherited from a Claude shell this process is not running under
+    if claude:
+        return {"provider": "claude", "id": claude}
+    agy = _env_session_prefix("ANTIGRAVITY_CONVERSATION_ID")
+    return {"provider": "antigravity", "id": agy} if agy else None
+
+
+def _session_for_holder(holder: str) -> dict | None:
+    """The session to record for an entry joined under `holder`: none when the holder names a different session (one
+    session re-queueing another's change keeps the link on the owner's row)."""
+    own = _own_session()
+    m = _HOLDER_SESSION_RE.search(holder or "")
+    if own and m and (m.group(2).lower() != own["id"] or (m.group(1).lower() == "claude") != (own["provider"] == "claude")):
+        return None
+    return own
+
+
+def default_holder(slug: str = "") -> str:
+    """The holder name when --holder is left out: "claude-<8 hex> (slug)" / "agy-<8 hex> (slug)" from the session's
+    own id, the slug being the branch that ships without its wt/ prefix."""
+    s = _own_session()
+    if not s:
+        return ""
+    name = f"{'claude' if s['provider'] == 'claude' else 'agy'}-{s['id']}"
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug.removeprefix("origin/").removeprefix("refs/heads/").removeprefix("wt/")).strip("-")[:48]
+    return f"{name} ({slug})" if slug else name
+
+
 def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), quiet: bool = False, force: bool = False) -> dict:
     """Put a finished, pushed change in the line. Joining again with the same commits keeps its place."""
@@ -827,6 +942,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         unchanged = all((old.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
         if old.get("state") == "waiting" and unchanged:
             changes = {"seenAt": RL._iso(RL._now())}
+            own = _session_for_holder(holder)
+            if own and not old.get("session") and old.get("holder") == holder:
+                changes["session"] = own  # an entry joined before sessions were recorded: link it now
             gates_skipped_live = False
             if gates and (old.get("gates") or []) != cleaned_gates:
                 if in_live_batch:
@@ -857,6 +975,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         "state": "waiting",
         **parts,
     }
+    own = _session_for_holder(holder)
+    if own:
+        entry["session"] = own
     entry = _create_entry(cwd, entry)
     _remember(cwd, entry)
     if not quiet:
@@ -3010,7 +3131,8 @@ def _print_status(st: dict) -> None:
 
 
 def _add_ship_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--holder", required=True, help="who is shipping (session name)")
+    p.add_argument("--holder", default="",
+                   help="who is shipping (session name); default claude-<8 hex> / agy-<8 hex> from the session's own id")
     p.add_argument("--summary", required=True, help="one line on what ships (goes in the batch commit and the release log)")
     p.add_argument("--app-branch", default="", help="pushed isabi-app branch holding the change, e.g. wt/till-date")
     p.add_argument("--site-branch", default="", help="pushed isabi branch holding site-side changes (functions/, build/)")
@@ -3084,6 +3206,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if getattr(args, "wait", 0) < 0 or getattr(args, "wait", 0) > 3600:  # noqa: PLR2004
         ap.error("--wait must be 0 to 3600 seconds")
+    if args.cmd in ("ship", "join") and not args.holder.strip():
+        args.holder = default_holder(args.app_branch or args.site_branch)
+        if not args.holder:
+            ap.error("--holder is needed: this shell does not say which session runs it "
+                     "(no CLAUDE_CODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID or THEO_SESSION_ID)")
     cwd = ISABI_ROOT
     try:
         if args.cmd == "status":
