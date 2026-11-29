@@ -17309,7 +17309,43 @@
       "Upcoming holiday days taken away:": "أيام عطل قادمة تُسحب:",
       "Holiday days gained in this change:": "أيام عطلة مكتسبة في هذا التغيير:",
       "More:": "المزيد:",
-      "Click again to confirm": "انقر مرة أخرى للتأكيد"
+      "Click again to confirm": "انقر مرة أخرى للتأكيد",
+      "Drag to reorder": "اسحب لإعادة الترتيب",
+      "Locked to the unit of the price agreement": "مقفل على وحدة اتفاقية السعر",
+      "Locked to the unit of the price agreement (m³)": "مقفل على وحدة اتفاقية السعر (م³)",
+      "Locked to the unit of the price agreement (Ton)": "مقفل على وحدة اتفاقية السعر (طن)",
+      "Locked to the unit of the price agreement (Truck)": "مقفل على وحدة اتفاقية السعر (شاحنة)",
+      "Differs from the price agreement (Per Truck Load)": "تختلف عن اتفاقية السعر (لكل حمولة شاحنة)",
+      "Differs from the price agreement (per m³)": "تختلف عن اتفاقية السعر (لكل م³)",
+      "Differs from the price agreement (per Ton)": "تختلف عن اتفاقية السعر (لكل طن)",
+      "Differs from the price agreement (per Truck)": "تختلف عن اتفاقية السعر (لكل شاحنة)",
+      "the price stays per load": "يبقى السعر لكل حمولة",
+      "the rate is converted to a price per truck load": "يُحوَّل السعر إلى سعر لكل حمولة شاحنة",
+      "the rate is converted to per m³": "يُحوَّل السعر إلى سعر لكل م³",
+      "the rate is converted to per Ton": "يُحوَّل السعر إلى سعر لكل طن",
+      "Ticket rates come only from the price agreement or list price. To change this price, change the agreement.": "أسعار التذاكر تأتي فقط من اتفاقية السعر أو السعر المعلن. لتغيير هذا السعر، غيّر الاتفاقية.",
+      "Kept": "محفوظ",
+      "KEPT": "محفوظ",
+      "KEPT AS POSTED": "محفوظ كما رُحّل",
+      "AS POSTED": "كما رُحّل",
+      "FILLED": "معبّأ",
+      "As posted": "كما رُحّل",
+      "Filled in": "معبّأ",
+      "Typed before rates came only from the price agreement": "أُدخل يدويًا قبل أن تأتي الأسعار من اتفاقية السعر فقط",
+      "kept as posted": "محفوظ كما رُحّل",
+      "click to price it from the agreement instead": "انقر لتسعيره من الاتفاقية بدلًا من ذلك",
+      "No price agreement or list price for this product": "لا توجد اتفاقية سعر أو سعر معلن لهذا المنتج",
+      "add one before posting": "أضف واحدًا قبل الترحيل",
+      "No price agreement or list price for this product. Add one before posting.": "لا توجد اتفاقية سعر أو سعر معلن لهذا المنتج. أضف واحدًا قبل الترحيل.",
+      "No purchase-price agreement or list price": "لا توجد اتفاقية سعر شراء أو سعر معلن",
+      "click Price Pending ($0) or add an agreement": "انقر على سعر معلّق ($0) أو أضف اتفاقية",
+      "The agreement prices per m³ or Ton: pick a truck with a known size so the rate can be charged per truck load.": "الاتفاقية تسعّر لكل م³ أو طن: اختر شاحنة معروفة الحجم ليُحتسب السعر لكل حمولة شاحنة.",
+      "🔒 Price Agreement": "🔒 اتفاقية السعر",
+      "The unit follows the price agreement": "الوحدة تتبع اتفاقية السعر",
+      "change it from the ticket form (Edit), where the price is converted": "غيّرها من نموذج التذكرة (تعديل) حيث يُحوَّل السعر",
+      "Rates come only from the price agreement": "الأسعار تأتي فقط من اتفاقية السعر",
+      "change the agreement to change this price": "غيّر الاتفاقية لتغيير هذا السعر",
+      "This change puts the ticket under another price agreement. Make it from the ticket form (Edit), where the price follows the agreement.": "هذا التعديل يضع التذكرة تحت اتفاقية سعر أخرى. أجرِه من نموذج التذكرة (تعديل)، حيث يتبع السعر الاتفاقية."
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -34600,7 +34636,43 @@
       "Upcoming holiday days taken away:": "Jours fériés à venir retirés :",
       "Holiday days gained in this change:": "Jours fériés gagnés avec ce changement :",
       "More:": "Autres :",
-      "Click again to confirm": "Cliquez à nouveau pour confirmer"
+      "Click again to confirm": "Cliquez à nouveau pour confirmer",
+      "Drag to reorder": "Glisser pour réorganiser",
+      "Locked to the unit of the price agreement": "Verrouillé sur l'unité de l'accord tarifaire",
+      "Locked to the unit of the price agreement (m³)": "Verrouillé sur l'unité de l'accord tarifaire (m³)",
+      "Locked to the unit of the price agreement (Ton)": "Verrouillé sur l'unité de l'accord tarifaire (t)",
+      "Locked to the unit of the price agreement (Truck)": "Verrouillé sur l'unité de l'accord tarifaire (camion)",
+      "Differs from the price agreement (Per Truck Load)": "Diffère de l'accord tarifaire (par chargement)",
+      "Differs from the price agreement (per m³)": "Diffère de l'accord tarifaire (par m³)",
+      "Differs from the price agreement (per Ton)": "Diffère de l'accord tarifaire (par tonne)",
+      "Differs from the price agreement (per Truck)": "Diffère de l'accord tarifaire (par camion)",
+      "the price stays per load": "le prix reste par chargement",
+      "the rate is converted to a price per truck load": "le tarif est converti en prix par chargement",
+      "the rate is converted to per m³": "le tarif est converti au m³",
+      "the rate is converted to per Ton": "le tarif est converti à la tonne",
+      "Ticket rates come only from the price agreement or list price. To change this price, change the agreement.": "Les tarifs des tickets viennent uniquement de l'accord tarifaire ou du prix catalogue. Pour changer ce prix, modifiez l'accord.",
+      "Kept": "Conservé",
+      "KEPT": "CONSERVÉ",
+      "KEPT AS POSTED": "CONSERVÉ TEL QUE SAISI",
+      "AS POSTED": "TEL QUE SAISI",
+      "FILLED": "REMPLI",
+      "As posted": "Tel que saisi",
+      "Filled in": "Rempli",
+      "Typed before rates came only from the price agreement": "Saisi avant que les tarifs ne viennent que de l'accord tarifaire",
+      "kept as posted": "conservé tel que saisi",
+      "click to price it from the agreement instead": "cliquez pour le tarifer selon l'accord",
+      "No price agreement or list price for this product": "Aucun accord tarifaire ni prix catalogue pour ce produit",
+      "add one before posting": "ajoutez-en un avant de valider",
+      "No price agreement or list price for this product. Add one before posting.": "Aucun accord tarifaire ni prix catalogue pour ce produit. Ajoutez-en un avant de valider.",
+      "No purchase-price agreement or list price": "Aucun accord de prix d'achat ni prix catalogue",
+      "click Price Pending ($0) or add an agreement": "cliquez sur Prix en attente (0 $) ou ajoutez un accord",
+      "The agreement prices per m³ or Ton: pick a truck with a known size so the rate can be charged per truck load.": "L'accord fixe un prix au m³ ou à la tonne : choisissez un camion de taille connue pour facturer le tarif par chargement.",
+      "🔒 Price Agreement": "🔒 Accord tarifaire",
+      "The unit follows the price agreement": "L'unité suit l'accord tarifaire",
+      "change it from the ticket form (Edit), where the price is converted": "modifiez-la depuis le formulaire du ticket (Modifier), où le prix est converti",
+      "Rates come only from the price agreement": "Les tarifs viennent uniquement de l'accord tarifaire",
+      "change the agreement to change this price": "modifiez l'accord pour changer ce prix",
+      "This change puts the ticket under another price agreement. Make it from the ticket form (Edit), where the price follows the agreement.": "Ce changement place le ticket sous un autre accord tarifaire. Faites-le depuis le formulaire du ticket (Modifier), où le prix suit l'accord."
     }
   };
 
@@ -35591,6 +35663,23 @@
 
   function translateParametricErp(trimmed, lang, depth) {
     let m;
+
+    // 0-agr. Ticket price segments (rates come only from the price agreement, 2026-11-29): "the agreement gives $12.00",
+    //     "agreement $12.00", "converted from $8.00/m³ × 12.00 m³ truck" and "converted from $5.00/Ton × 12.00 m³ truck × 1.6 t/m³"
+    m = trimmed.match(/^(the agreement gives|agreement) (-?\$[\d,]+(?:\.\d+)?)$/);
+    if (m) {
+      if (m[1] === 'agreement') return lang === 'ar' ? `الاتفاقية ${m[2]}` : `accord ${m[2]}`;
+      return lang === 'ar' ? `الاتفاقية تعطي ${m[2]}` : `l'accord donne ${m[2]}`;
+    }
+    m = trimmed.match(/^converted from (-?\$[\d,]+(?:\.\d+)?)\/(m³|Ton) × ([\d,]+(?:\.\d+)?) m³ truck(?: × ([\d.]+) t\/m³)?$/);
+    if (m) {
+      const tfAr = m[4] ? ` × ${m[4]} طن/م³` : '';
+      const tfFr = m[4] ? ` × ${m[4]} t/m³` : '';
+      const unitAr = m[2] === 'Ton' ? 'طن' : 'م³';
+      return lang === 'ar'
+        ? `محوّل من ${m[1]}/${unitAr} × شاحنة ${m[3]} م³${tfAr}`
+        : `converti de ${m[1]}/${m[2] === 'Ton' ? 't' : 'm³'} × camion de ${m[3]} m³${tfFr}`;
+    }
 
     // 0. Bilingual RDL Headers "English Title (العربية)" or "1. English Title (العربية)"
     m = trimmed.match(/^(?:(\d+\.)\s+)?([A-Za-z0-9 &/.,'()-]+?)\s*\(([\u0600-\u06FF][^()]*)\)$/);
