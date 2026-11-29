@@ -4218,6 +4218,25 @@ const WORD_EDITABLE_ID_KEY_RE = /^(id|name|code|ticket_no|origin_ticket_no|invoi
 const WORD_LOCK_META_SKIP_RE = /^(rev|attachment_count|_indCustomRev|version|seq|order|sort_order)$/i;
 const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending)$/i;
 
+// Sales and Raw Material ticket rates come only from the price agreement or list price (owner 2026-11-29). A save may
+// hand a typed rate back to the agreement (drop its override) but never mark a rate as overridden that the stored row
+// did not already carry. Mirrors _keep_ticket_rate_overrides_as_stored in isabi-app server.py.
+const TICKET_RATE_OV_TABLES = new Set(['sales_tickets', 'raw_purchases']);
+const TICKET_RATE_OV_KEYS = new Set(['f_unitprice', 'f_transunitprice']);
+function keepTicketRateOverridesAsStored(canonTable, base, row) {
+  if (!TICKET_RATE_OV_TABLES.has(canonTable) || !row || typeof row !== 'object') return row;
+  const ov = row.admin_overrides;
+  if (!Array.isArray(ov)) return row;
+  const bOv = (base && Array.isArray(base.admin_overrides)) ? base.admin_overrides : [];
+  const had = new Set(bOv.filter(k => TICKET_RATE_OV_KEYS.has(k)));
+  const next = ov.filter(k => !TICKET_RATE_OV_KEYS.has(k) || had.has(k));
+  if (next.length !== ov.length) {
+    if (next.length) row.admin_overrides = next;
+    else delete row.admin_overrides;
+  }
+  return row;
+}
+
 function enforceStrictNumericLockFromOrig(orig, updated) {
   if (!orig || !updated || typeof orig !== 'object' || typeof updated !== 'object') return updated;
   for (const k of Object.keys(orig)) {
@@ -4564,6 +4583,7 @@ export async function handleRecordsPost(request, env, session, body) {
       recordToWrite.entered_at = new Date().toISOString();
     }
     sanitizeIncomingTwinKeys(recordToWrite, null, session, perms);
+    keepTicketRateOverridesAsStored(canonTable, null, recordToWrite);
     sanitizeIncomingKeptKeys(recordToWrite, null, session);
     if (Boolean(recordToWrite.voided) && !deferred400) {
       const vrCfg = await loadVoidReasonRuleCfgEdge(env.DB);
@@ -4685,6 +4705,7 @@ export async function handleRecordsPost(request, env, session, body) {
       }
     }
     sanitizeIncomingTwinKeys(recordToWrite, exHydrated, session, perms);
+    keepTicketRateOverridesAsStored(canonTable, exHydrated, recordToWrite);
     sanitizeIncomingKeptKeys(recordToWrite, exHydrated, session);
     if (!wasVoid && nowVoid && !deferred400) {
       const vrCfg = await loadVoidReasonRuleCfgEdge(env.DB);
@@ -11817,6 +11838,8 @@ async function enforceSyncVoidReasonAndTwinGuards(db, incomingDoc, prevDoc, sess
         const d1r = d1Map.get(rid) || null;
         const existing = (d1r && (d1r.voided || !pr)) ? d1r : (pr || d1r || null);
         if (!trustedTwin) sanitizeIncomingTwinKeys(ir, existing, session, perms);
+        // every seat, the Owner too (build tickets never reach here)
+        keepTicketRateOverridesAsStored(canonTable, existing, ir);
         // the stored document only (D1 rows are written by other routes too), and only for the very same id
         sanitizeIncomingKeptKeys(ir, (pr && String(pr.id) === String(ir.id)) ? pr : null, session);
         if (Boolean(ir.voided) && !(existing && existing.voided)) {
