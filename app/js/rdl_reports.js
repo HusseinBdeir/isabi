@@ -1699,9 +1699,10 @@
       const vatInvByCust = new Map();
       rawVatInvs.forEach(vi => {
         if (!vi.customer || !vi.invoice_no) return;
-        const arr = vatInvByCust.get(vi.customer) || [];
+        const cKey = _rdlResolveRollup(ind, 'customer', vi.customer, co, rowDate(vi, basis), vi.company || co) || vi.customer;
+        const arr = vatInvByCust.get(cKey) || [];
         arr.push(vi);
-        vatInvByCust.set(vi.customer, arr);
+        vatInvByCust.set(cKey, arr);
       });
 
       let salesAll = rawSales.map(r => {
@@ -1715,9 +1716,10 @@
         const isBarter = m === 'Barter';
         const paid = r.paid_usd !== undefined ? sign * Number(r.paid_usd) : (isCash ? totTtc : 0);
         let vatInv = String(r.vat_invoice || r.vat_inv || '');
-        if (!vatInv && vat > 0 && vatInvByCust.has(r.customer)) {
+        const rCustLookup = r.customer ? (_rdlResolveRollup(ind, 'customer', r.customer, co, rowDate(r, basis), r.company || r.co || co) || r.customer) : '';
+        if (!vatInv && vat > 0 && rCustLookup && vatInvByCust.has(rCustLookup)) {
           const d = rowDate(r, basis);
-          const hit = vatInvByCust.get(r.customer).find(vi => (!vi.start_date || d >= vi.start_date) && (!vi.end_date || d <= vi.end_date));
+          const hit = vatInvByCust.get(rCustLookup).find(vi => (!vi.start_date || d >= vi.start_date) && (!vi.end_date || d <= vi.end_date));
           if (hit) vatInv = String(hit.invoice_no);
         }
         return {
@@ -2310,7 +2312,7 @@
           key,
           vat_inv: key,
           invoice_no: key,
-          customer: vi.customer || '—',
+          customer: effViCust || vi.customer || '—',
           site: rowsSlice[0] ? rowsSlice[0].site : '—',
           date: String(vi.date || rowsSlice[0].date || '').slice(0, 10),
           co: vi.company || co,
@@ -6499,7 +6501,20 @@
     if (opts && opts.allowBootResume && !_stmt16CompareBootHydrated && nextPersistKey) {
       _stmt16CompareBootHydrated = true;
       if (!_stmt16CompareState.open && !String(_stmt16CompareState.text || '').trim()) {
-        const saved = _getStmt16CmpEntry(nextPersistKey);
+        let saved = _getStmt16CmpEntry(nextPersistKey);
+        if (!saved && m && m.supName) {
+          const L16 = _rdlStmtLock();
+          const meta16 = (L16 && typeof L16.getRollupMeta === 'function')
+            ? L16.getRollupMeta({ industry: ctx.ind || 'Manufacturing', company: ctx.co || 'ALL', partyType: 'supplier', partyName: m.supName })
+            : null;
+          const uid16 = _stmt16CmpUid(ctx);
+          const demoPrefix = `${_isStmt16CmpDemo(ctx) ? 'demo' : 'live'}|${uid16}|${ctx.ind || 'Manufacturing'}|${ctx.co || 'ALL'}|`;
+          const aliasList = ((meta16 && meta16.mergedAliases) || []).concat((meta16 && meta16.frozenAliases) || []);
+          for (let ai = 0; ai < aliasList.length && !saved; ai++) {
+            const aNorm = String(aliasList[ai] || '').trim().toLowerCase().replace(/\s+/g, ' ');
+            if (aNorm) saved = _getStmt16CmpEntry(`${demoPrefix}${aNorm}`);
+          }
+        }
         if (saved && saved.wasOpen && _hydrateStmt16CmpFromSaved(saved, canBooks)) {
           _stmt16CompareState.open = true;
         }
@@ -9310,9 +9325,11 @@
           </tr>
         </thead>
         <tbody>
-          ${(pLines || pRows).map(p => `
+          ${(pLines || pRows).map(p => {
+            const pDisp = p.partner || p.name ? (_rdlResolveRollup('Holding & Treasury', 'customer', p.partner || p.name, ctx.co, p.periodFrom || '', p.entity || coKey) || p.partner || p.name) : '-';
+            return `
             <tr>
-              <td class="bold">${esc(p.partner || p.name || '-')}</td>
+              <td class="bold">${esc(pDisp)}</td>
               <td>${esc(p.role || 'Managing Shareholder')}</td>${pLines ? `<td class="mono">${pPeriodHtml(p)}</td>` : ''}
               <td class="num">${l23.partnerSplits ? `${fmtNum(p.sharePct || 0, 1)}%` : 'Restricted'}</td>
               <td class="num">${l23.partnerSplits ? fmtUsd(p.opening || 0, 2) : 'Restricted'}</td>
@@ -9320,7 +9337,7 @@
               <td class="num">${l23.partnerSplits ? fmtUsd(p.allocatedOverhead || 0, 2) : 'Restricted'}</td>
               <td class="num bold">${l23.partnerSplits ? fmtUsd(p.closingBalance || p.balance || 0, 2) : 'Restricted'}</td>
             </tr>
-          `).join('')}
+          `; }).join('')}
         </tbody>${pLines ? `
         <tfoot>
           <tr class="rdl-total-row">
@@ -9379,18 +9396,20 @@
           </tr>
         </thead>
         <tbody>
-          ${sRows.map(r => `
+          ${sRows.map(r => {
+            const gDisp = r.guest ? (_rdlResolveRollup('Hospitality & Resorts', 'customer', r.guest, ctx.co, r.date || '', r.company || coKey) || r.guest) : 'Walk-in Guest';
+            return `
             <tr>
               <td class="mono bold">${esc(r.receiptNo || r.id)}</td>
               <td class="mono">${esc(r.date)}</td>
               <td>${esc(r.company)}</td>
               <td>${esc(r.outlet || r.category)}</td>
-              <td>${esc(r.guest || 'Walk-in Guest')}</td>
+              <td>${esc(gDisp)}</td>
               <td class="num">${fmtNum(r.covers || 1, 0)}</td>
               <td>${esc(r.payMethod || 'Cash USD')}</td>
               <td class="num bold">${fmtUsd(r.totalTtc || 0, 2)}</td>
             </tr>
-          `).join('')}
+          `; }).join('')}
         </tbody>
         <tfoot>
           <tr class="rdl-total-row">
@@ -9416,18 +9435,20 @@
           </tr>
         </thead>
         <tbody>
-          ${mRows.map(m => `
+          ${mRows.map(m => {
+            const mDisp = m.member ? (_rdlResolveRollup('Hospitality & Resorts', 'customer', m.member, ctx.co, m.startDate || '', m.company || coKey) || m.member) : '';
+            return `
             <tr>
               <td class="mono bold">${esc(m.code || m.id)}</td>
               <td>${esc(m.company)}</td>
-              <td>${esc(m.member)}</td>
+              <td>${esc(mDisp)}</td>
               <td>${esc(m.tier)}</td>
               <td class="mono">${esc(m.startDate)} to ${esc(m.endDate)}</td>
               <td class="num">${fmtUsd(m.packageUsd || 0, 2)}</td>
               <td class="num">${l24.books ? fmtUsd(m.paidUsd || 0, 2) : 'Restricted'}</td>
               <td class="num bold">${l24.books ? fmtUsd(m.balanceUsd || 0, 2) : 'Restricted'}</td>
             </tr>
-          `).join('')}
+          `; }).join('')}
         </tbody>
       </table>
       ${renderDomainFieldPackGatePinsHtml('Hospitality & Resorts', 'rdlHospitalityGatePinsSection', '3. Resort Venue & Vendor Delivery Gate-Approach Pins', coKey, ctx)}
@@ -9476,18 +9497,20 @@
           </tr>
         </thead>
         <tbody>
-          ${sRows.map(r => `
+          ${sRows.map(r => {
+            const cDisp = r.customer ? (_rdlResolveRollup('Automotive & Heavy Trading', 'customer', r.customer, ctx.co, r.date || '', r.company || coKey) || r.customer) : '';
+            return `
             <tr>
               <td class="mono bold">${esc(r.invNo || r.id)}</td>
               <td class="mono">${esc(r.book)}</td>
               <td class="mono">${esc(r.date)}</td>
               <td>${esc(r.company)}</td>
-              <td>${esc(r.customer)}</td>
+              <td>${esc(cDisp)}</td>
               <td>${esc(r.description)}</td>
               <td class="num">${fmtUsd(r.totalTtc || 0, 2)}</td>
               <td class="num bold">${l25.books ? fmtUsd(r.balanceUsd || 0, 2) : 'Restricted'}</td>
             </tr>
-          `).join('')}
+          `; }).join('')}
         </tbody>
         <tfoot>
           <tr class="rdl-total-row">
@@ -9512,18 +9535,20 @@
           </tr>
         </thead>
         <tbody>
-          ${vRows.map(v => `
+          ${vRows.map(v => {
+            const bDisp = v.buyer ? (_rdlResolveRollup('Automotive & Heavy Trading', 'customer', v.buyer, ctx.co, v.saleDate || v.date || '', v.company || coKey) || v.buyer) : 'Showroom Yard';
+            return `
             <tr>
               <td class="mono bold">${esc(v.vin)}</td>
               <td>${esc(v.model)}</td>
               <td class="mono">${esc(v.customsNo)}</td>
-              <td>${esc(v.buyer || 'Showroom Yard')}</td>
+              <td>${esc(bDisp)}</td>
               <td class="num">${l25.profit ? fmtUsd(v.landedCostUsd || 0, 2) : 'Restricted'}</td>
               <td class="num">${fmtUsd(v.salePriceUsd || 0, 2)}</td>
               <td class="num bold">${l25.profit ? fmtUsd(v.marginUsd || 0, 2) : 'Restricted'}</td>
               <td>${esc(v.status)}</td>
             </tr>
-          `).join('')}
+          `; }).join('')}
         </tbody>
       </table>
       ${renderDomainFieldPackGatePinsHtml('Automotive & Heavy Trading', 'rdlTradingGatePinsSection', '3. Showroom, Customs & Bonded Yard Gate-Approach Pins', coKey, ctx)}
@@ -9576,18 +9601,20 @@
           </tr>
         </thead>
         <tbody>
-          ${lRows.map(l => `
+          ${lRows.map(l => {
+            const tDisp = l.tenant ? (_rdlResolveRollup('Real Estate & Property', 'customer', l.tenant, ctx.co, l.startDate || '', l.company || coKey) || l.tenant) : '';
+            return `
             <tr${lCounted(l) ? '' : ' class="rdl-row-not-counted" data-not-counted="1" style="opacity:.55"'}>
               <td class="mono bold">${esc(l.code)}</td>
               <td>${esc(l.company)}</td>
               <td>${esc(l.property)} · ${esc(l.unitCode)}</td>
-              <td>${esc(l.tenant)}</td>
+              <td>${esc(tDisp)}</td>
               <td class="mono">${esc(l.startDate)} to ${esc(l.endDate)}</td>
               <td class="num">${l26.tax ? fmtUsd(l.annualBaseUsd || 0, 2) : 'Restricted'}</td>
               <td class="num">${l26.tax ? fmtUsd(l.vatUsd || 0, 2) : 'Restricted'}</td>
               <td class="num bold">${fmtUsd(l.annualTtcUsd || 0, 2)}</td>
             </tr>
-          `).join('')}
+          `; }).join('')}
         </tbody>
         <tfoot>
           <tr class="rdl-total-row">
@@ -9615,18 +9642,20 @@
           </tr>
         </thead>
         <tbody>
-          ${rRows.map(r => `
+          ${rRows.map(r => {
+            const tDisp = r.tenant ? (_rdlResolveRollup('Real Estate & Property', 'customer', r.tenant, ctx.co, r.date || '', r.company || coKey) || r.tenant) : '';
+            return `
             <tr>
               <td class="mono bold">${esc(r.invNo)}</td>
               <td class="mono">${esc(r.date)}</td>
-              <td>${esc(r.tenant)}</td>
+              <td>${esc(tDisp)}</td>
               <td class="mono">${esc(r.unitCode)}</td>
               <td class="num">${l26.tax ? fmtUsd(r.baseUsd || 0, 2) : 'Restricted'}</td>
               <td class="num">${l26.tax ? fmtUsd(r.vatUsd || 0, 2) : 'Restricted'}</td>
               <td class="num">${fmtUsd(r.totalTtc || 0, 2)}</td>
               <td class="num bold">${l26.books ? fmtUsd(r.balanceUsd || 0, 2) : 'Restricted'}</td>
             </tr>
-          `).join('')}
+          `; }).join('')}
         </tbody>
       </table>
       ${renderDomainFieldPackGatePinsHtml('Real Estate & Property', 'rdlRealEstateGatePinsSection', '3. Leased Property & Deed Handover Gate-Approach Pins', coKey, ctx)}
