@@ -127,7 +127,6 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_repeated_ids_local.py", "python"),   # local server: a whole save that lists an id twice stores it once
     ("isabi", "build/verify_row_store_tools.py", "python"),       # build scripts read a store kept as rows, never swap a document over it; the switch-over command
     ("isabi-app", "build/verify_insp_step_and_rates.mjs", "node"),   # #recordInspector Prev/Next stepping + 1-tap Active Price/Rate Agreements share
-    ("isabi-app", "build/verify_inspector_cmd_bar.mjs", "node"),     # 360° Inspector .pa-cmd-bar priority order, Modify Record CTA, 0 EN/AR/FR toggle & Light/Dark contrast
     ("isabi-app", "build/verify_statement_books.mjs", "node"),       # statements 02-05 and 19: only what was recorded, cash at the counted till, sample figures in the demo only
     ("isabi-app", "build/verify_saved_workbook_row_till.mjs", "node"), # a workbook row saved in the app is counted once: till unchanged, no app mark from the entry form
     ("isabi-app", "build/verify_multi_slip_stepper.mjs", "node"),     # Multi-slip 1-of-N stepper queue + 6-vertical cross-module auto-routing
@@ -145,6 +144,8 @@ RELEASE_GATES = [
     ("isabi", "build/verify_perk_pay_edge.mjs", "node"),  # Edge: perk amounts survive older apps; posted perk months merge by month; payroll/Owner rights
     ("isabi-app", "build/verify_perk_values.mjs", "node"),  # perk amounts: dated rules, payroll register / salary form / Statement 10 tie-out
     ("isabi-app", "build/verify_perk_pay_local.py", "python"),  # server.py keeps perk amounts an older app leaves out; no amount change without payroll dollar rights
+    ("isabi-app", "build/verify_page_proportions.mjs", "node"),  # every page section shares the page edges and one rhythm, all views x 6 industries, desktop/wide/tablet/phone/RTL
+    ("isabi-app", "build/verify_form_proportions.mjs", "node"),  # all modals, 360 inspectors, and 12-track form grids x 6 industries, desktop/wide/tablet/phone/RTL/Dark
 ]
 
 

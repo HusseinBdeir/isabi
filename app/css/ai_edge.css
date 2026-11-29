@@ -351,7 +351,7 @@
 /* Daily Ops Brief & 360 Follow-Up Draft Box */
 .aie-brief-box,
 .aie-draft-box {
-  margin-top: 10px;
+  margin: 0 0 10px;
   padding: 12px 14px;
   border-radius: 9px;
   background: #FAF8F2;
