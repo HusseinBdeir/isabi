@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'isabi-mfg-v19.6.486';
+const SHELL_CACHE = 'isabi-mfg-v19.6.487';
 const SHELL_VER = SHELL_CACHE.replace(/^isabi-mfg-v/, '');
 const DATA_CACHE = 'isabi-mfg-data-v3';
 const SHELL_DIR = new URL('./', self.location.href).pathname;
@@ -8,54 +8,54 @@ const SHELL_DIR = new URL('./', self.location.href).pathname;
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './css/app.css?v=19.6.486',
-  './css/geo_dispatch.css?v=19.6.486',
-  './css/daily_ops.css?v=19.6.486',
-  './css/ask_isabi.css?v=19.6.486',
-  './css/fleet_pnl.css?v=19.6.486',
-  './css/smart_scan.css?v=19.6.486',
-  './css/doc_scanner.css?v=19.6.486',
-  './css/ai_edge.css?v=19.6.486',
-  './css/telematics.css?v=19.6.486',
-  './css/step_up_auth.css?v=19.6.486',
-  './css/command_palette.css?v=19.6.486',
-  './css/workflow.css?v=19.6.486',
-  './js/face.js?v=19.6.486',
-  './js/endpoints.js?v=19.6.486',
-  './js/seed_manifest.js?v=19.6.486',
-  './js/icons.js?v=19.6.486',
-  './js/geo_dispatch.js?v=19.6.486',
-  './js/forms_engine.js?v=19.6.486',
-  './js/pbi_pages.js?v=19.6.486',
-  './js/rdl_reports.js?v=19.6.486',
-  './js/kiosk_print.js?v=19.6.486',
-  './js/table_columns.js?v=19.6.486',
-  './js/daily_ops.js?v=19.6.486',
-  './js/i18n.js?v=19.6.486',
-  './js/ask_isabi.js?v=19.6.486',
-  './js/fleet_pnl.js?v=19.6.486',
-  './js/doc_scanner.js?v=19.6.486',
-  './js/smart_scan.js?v=19.6.486',
-  './js/ai_edge.js?v=19.6.486',
-  './js/telematics.js?v=19.6.486',
-  './js/local_dev_roster.js?v=19.6.486',
-  './js/step_up_auth.js?v=19.6.486',
-  './js/passkeys.js?v=19.6.486',
-  './js/command_palette.js?v=19.6.486',
-  './js/a11y_dialog.js?v=19.6.486',
-  './js/approvals.js?v=19.6.486',
-  './js/void_log.js?v=19.6.486',
-  './js/saved_views.js?v=19.6.486',
-  './js/app.js?v=19.6.486',
-  './manifest.json?v=19.6.486',
-  './favicon.ico?v=19.6.486',
-  './favicon-dark.ico?v=19.6.486',
-  './icon.svg?v=19.6.486',
-  './icon-dark.svg?v=19.6.486',
-  './icon-180.png?v=19.6.486',
-  './icon-192.png?v=19.6.486',
-  './icon-512.png?v=19.6.486',
-  './icon-512-maskable.png?v=19.6.486'
+  './css/app.css?v=19.6.487',
+  './css/geo_dispatch.css?v=19.6.487',
+  './css/daily_ops.css?v=19.6.487',
+  './css/ask_isabi.css?v=19.6.487',
+  './css/fleet_pnl.css?v=19.6.487',
+  './css/smart_scan.css?v=19.6.487',
+  './css/doc_scanner.css?v=19.6.487',
+  './css/ai_edge.css?v=19.6.487',
+  './css/telematics.css?v=19.6.487',
+  './css/step_up_auth.css?v=19.6.487',
+  './css/command_palette.css?v=19.6.487',
+  './css/workflow.css?v=19.6.487',
+  './js/face.js?v=19.6.487',
+  './js/endpoints.js?v=19.6.487',
+  './js/seed_manifest.js?v=19.6.487',
+  './js/icons.js?v=19.6.487',
+  './js/geo_dispatch.js?v=19.6.487',
+  './js/forms_engine.js?v=19.6.487',
+  './js/pbi_pages.js?v=19.6.487',
+  './js/rdl_reports.js?v=19.6.487',
+  './js/kiosk_print.js?v=19.6.487',
+  './js/table_columns.js?v=19.6.487',
+  './js/daily_ops.js?v=19.6.487',
+  './js/i18n.js?v=19.6.487',
+  './js/ask_isabi.js?v=19.6.487',
+  './js/fleet_pnl.js?v=19.6.487',
+  './js/doc_scanner.js?v=19.6.487',
+  './js/smart_scan.js?v=19.6.487',
+  './js/ai_edge.js?v=19.6.487',
+  './js/telematics.js?v=19.6.487',
+  './js/local_dev_roster.js?v=19.6.487',
+  './js/step_up_auth.js?v=19.6.487',
+  './js/passkeys.js?v=19.6.487',
+  './js/command_palette.js?v=19.6.487',
+  './js/a11y_dialog.js?v=19.6.487',
+  './js/approvals.js?v=19.6.487',
+  './js/void_log.js?v=19.6.487',
+  './js/saved_views.js?v=19.6.487',
+  './js/app.js?v=19.6.487',
+  './manifest.json?v=19.6.487',
+  './favicon.ico?v=19.6.487',
+  './favicon-dark.ico?v=19.6.487',
+  './icon.svg?v=19.6.487',
+  './icon-dark.svg?v=19.6.487',
+  './icon-180.png?v=19.6.487',
+  './icon-192.png?v=19.6.487',
+  './icon-512.png?v=19.6.487',
+  './icon-512-maskable.png?v=19.6.487'
 ];
 
 // Face ID engine + weights (about 13.7 MB): warmed for offline use only on a device that uses Face ID
@@ -491,8 +491,64 @@ function mergePendingWarmData(nextData) {
   });
 }
 
+// The records seed by year (js/app.js fetchRecordsSeedPayload, same order of choices): a device that holds the whole
+// file keeps it; else, when the vault has a head for this seed, the head and its year files are what is kept, and
+// only a year this device does not hold yet is downloaded. null = keep the whole file, as before.
+const SEED_PART_HASH_RE = /^[0-9a-f]{10}$/;
+// Counts sign-outs (PURGE_SEED_CACHE). A private seed file whose download began before a sign-out is not stored
+// after it.
+let seedPurgeGen = 0;
+async function resolveRecordYearUrls(cache, manifest) {
+  const gen = seedPurgeGen;
+  try {
+    const wholeHash = String((manifest && manifest.recordsHash) || '');
+    const wholeUrl = String((manifest && manifest.apiRecords) || '');
+    if (!SEED_PART_HASH_RE.test(wholeHash) || wholeUrl.indexOf('?d=' + wholeHash) < 0) return null;
+    if (await cache.match(new URL(wholeUrl, self.location.href).href)) return null;
+    const headHref = new URL('./api/seed/rhead?d=' + wholeHash, self.location.href).href;
+    let res = await cache.match(headHref);
+    let fromNet = false;
+    if (!res) {
+      res = await fetchDedup(headHref, { credentials: 'same-origin' });
+      fromNet = true;
+    }
+    if (!res || res.status !== 200) return null;
+    const head = await res.clone().json();
+    const ok = head && head.v === 1 && head.whole === wholeHash && Array.isArray(head.parts) && head.parts.length > 0 && head.parts.length <= 64 &&
+      head.parts.every(p => p && SEED_PART_HASH_RE.test(String(p.d || '')));
+    if (!ok) {
+      if (!fromNet) await cache.delete(headHref).catch(() => {});
+      return null;
+    }
+    if (gen !== seedPurgeGen) return null;
+    if (fromNet && isCacheableAsset(headHref, res)) {
+      await cache.put(headHref, res);
+      if (gen !== seedPurgeGen) { await cache.delete(headHref).catch(() => {}); return null; }
+    }
+    return [headHref].concat(head.parts.map(p => new URL('./api/seed/rpart?d=' + p.d, self.location.href).href));
+  } catch (_) {
+    return null;
+  }
+}
+
+// A year file is named by the hash of its bytes: one whose bytes hash to anything else is not kept.
+async function yearFileBytesFit(absUrl, res) {
+  const m = /\/api\/seed\/rpart\?d=([0-9a-f]{10})$/.exec(absUrl);
+  if (!m) return true;
+  try {
+    if (!(self.crypto && self.crypto.subtle && typeof self.crypto.subtle.digest === 'function')) return true;
+    const dig = new Uint8Array(await self.crypto.subtle.digest('SHA-256', await res.clone().arrayBuffer()));
+    let hex = '';
+    for (let i = 0; i < 5; i++) hex += dig[i].toString(16).padStart(2, '0');
+    return hex === m[1];
+  } catch (_) {
+    return false;
+  }
+}
+
 async function runWarmDataCache(rawData) {
   const data = rawData || {};
+  const runGen = seedPurgeGen;
   try {
     const cache = await caches.open(DATA_CACHE);
     const manifest = data.manifest || {};
@@ -502,6 +558,7 @@ async function runWarmDataCache(rawData) {
     let activeCoreHref = '';
     let activeRecHref = '';
     let activeIndHref = '';
+    let activeYearHrefs = null;
     if (data.isDemo) {
       if (manifest.demoCore) { targets.push(manifest.demoCore); activeCoreHref = new URL(manifest.demoCore, self.location.href).href; }
       if (!data.skipRecords && manifest.demoRecords) { targets.push(manifest.demoRecords); activeRecHref = new URL(manifest.demoRecords, self.location.href).href; }
@@ -509,7 +566,16 @@ async function runWarmDataCache(rawData) {
     } else if (data.isServerHeld) {
       if (data.authed === true) {
         if (manifest.apiCore) { targets.push(manifest.apiCore); activeCoreHref = new URL(manifest.apiCore, self.location.href).href; }
-        if (!data.skipRecords && manifest.apiRecords) { targets.push(manifest.apiRecords); activeRecHref = new URL(manifest.apiRecords, self.location.href).href; }
+        if (!data.skipRecords && manifest.apiRecords) {
+          const yearHrefs = await resolveRecordYearUrls(cache, manifest);
+          if (yearHrefs) {
+            activeYearHrefs = new Set(yearHrefs);
+            yearHrefs.forEach(u => targets.push(u));
+          } else {
+            targets.push(manifest.apiRecords);
+            activeRecHref = new URL(manifest.apiRecords, self.location.href).href;
+          }
+        }
         if (manifest.apiIndustries) { targets.push(manifest.apiIndustries); activeIndHref = new URL(manifest.apiIndustries, self.location.href).href; }
       }
     } else {
@@ -525,6 +591,9 @@ async function runWarmDataCache(rawData) {
         await cache.delete(req);
       } else if ((/\/seed_(?:demo_)?records\.json\b|\/api\/seed\/records\b/.test(req.url)) && activeRecHref && req.url !== activeRecHref) {
         await cache.delete(req);
+      } else if (activeYearHrefs && /\/api\/seed\/(?:records|rhead|rpart)\b/.test(req.url) && !activeYearHrefs.has(req.url)) {
+        // Year files in use: an older head, a year a top-up replaced, and any whole records file go.
+        await cache.delete(req);
       } else if ((/\/seed_(?:demo_)?industries\.json\b|\/api\/seed\/industries\b/.test(req.url)) && activeIndHref && req.url !== activeIndHref) {
         await cache.delete(req);
       }
@@ -539,8 +608,14 @@ async function runWarmDataCache(rawData) {
       if (!validHit) {
         if (hit) await cache.delete(absUrl, isVendor ? { ignoreSearch: true } : undefined).catch(() => {});
         try {
-          const res = await fetchDedup(absUrl, absUrl.includes('/api/seed/') ? { credentials: 'same-origin' } : undefined);
-          if (isCacheableAsset(absUrl, res)) await cache.put(absUrl, res);
+          const isSeed = absUrl.includes('/api/seed/');
+          if (isSeed && runGen !== seedPurgeGen) continue; // signed out since this warm-up began: no private seed file
+          const res = await fetchDedup(absUrl, isSeed ? { credentials: 'same-origin' } : undefined);
+          if (isSeed && runGen !== seedPurgeGen) continue; // signed out while it was arriving
+          if (isCacheableAsset(absUrl, res) && (await yearFileBytesFit(absUrl, res))) {
+            await cache.put(absUrl, res);
+            if (isSeed && runGen !== seedPurgeGen) await cache.delete(absUrl).catch(() => {});
+          }
         } catch (_) {}
       }
     }
@@ -558,6 +633,10 @@ async function runWarmDataCache(rawData) {
 self.addEventListener('message', event => {
   const data = event.data || {};
   if (data.type === 'PURGE_SEED_CACHE') {
+    seedPurgeGen++;
+    // A warm-up asked for before the sign-out and still waiting its turn was asked for by a signed-in seat: it
+    // is dropped, not run after the sign-out (the next page load asks again).
+    pendingWarmData = null;
     event.waitUntil(
       caches.open(DATA_CACHE).then(async cache => {
         const keys = await cache.keys();

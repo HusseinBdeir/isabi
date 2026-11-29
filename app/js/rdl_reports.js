@@ -10389,7 +10389,10 @@
     const motherAr = vOr(st.mother_name_ar || emp.mother_name_ar || st.mother_name);
     const dob = fmtDmy(st.dob || emp.dob);
     const nat = vOr(st.nationality || emp.nationality);
-    const natAr = vOr(st.nationality_ar || emp.nationality_ar, nat);
+    const derivedNatAr = (typeof window !== 'undefined' && typeof window.__mfgDeriveArabicNationality === 'function')
+      ? window.__mfgDeriveArabicNationality(st.nationality || emp.nationality || '', st.nationality_ar || emp.nationality_ar || '')
+      : (st.nationality_ar || emp.nationality_ar || '');
+    const natAr = vOr(derivedNatAr, nat);
     const natId = vOr(st.reference || emp.reference);
     const idExp = fmtDmy(st.id_expiry_date || emp.id_expiry_date);
     const phone = vOr(st.phone);

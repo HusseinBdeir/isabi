@@ -2136,38 +2136,46 @@
         </div>
         <div class="staff-id-scan-strip" id="staffIdScanResultStrip" hidden></div>
         <div class="form-grid-3">
-          ${secHdr('1. Staff Identity (Universal Registry · All BUs)')}
+          ${secHdr('1. Staff Identity & Role (Universal Registry · All BUs)', 'Core profile, ID / Passport details, and initial role assignment')}
           ${fld('Business Unit *', sel('f_staff_company', comps, company), { id: 'wrap_f_staff_company', hidden: Array.isArray(comps) && comps.length <= 1 })}
           ${fld('Staff Name *', inp('f_staff', 'text', '', 'placeholder="Full staff member name"'))}
           ${fld("Father's Name", inp('f_father_name', 'text', '', 'placeholder="Optional father\'s name"'))}
-          ${fld('Full Name (Arabic)', inp('f_staff_ar', 'text', '', 'dir="rtl" placeholder="الاسم والشهرة بالعربية"'))}
-          ${fld("Father's Name (Arabic)", inp('f_father_name_ar', 'text', '', 'dir="rtl" placeholder="اسم الأب بالعربية"'))}
-          ${fld('Date of Birth', inp('f_dob', 'date', '', 'min="1930-01-01" max="' + today + '"'))}
-          ${fld('Nationality', inp('f_nationality', 'text', '', 'list="dl_staff_nat" placeholder="Select or type nationality..."') + dl('dl_staff_nat', natPool))}
-          ${fld('Phone', inp('f_phone', 'text', '', 'placeholder="+961 ..."'))}
-          ${fld('Civil ID or NSSF #', inp('f_reference', 'text', '', 'placeholder="Civil ID, NSSF or work permit #..."'))}
-          ${fld('NSSF Registration #', inp('f_nssf_no', 'text', '', 'placeholder="CNSS / NSSF registration #..."'))}
-          ${fld('ID / Passport Expiry', inp('f_id_expiry_date', 'date', '', 'min="2000-01-01" max="2060-12-31"'))}
-          ${fld('Work Permit #', inp('f_work_permit_no', 'text', '', 'placeholder="MoL Work Permit # (foreign staff)..."'))}
-          ${fld('Work Permit Expiry', inp('f_work_permit_expiry', 'date', '', 'min="2000-01-01" max="2060-12-31"'))}
-          ${fld('Residency Permit #', inp('f_residency_no', 'text', '', 'placeholder="General Security Residency #..."'))}
-          ${fld('Residency Expiry', inp('f_residency_expiry', 'date', '', 'min="2000-01-01" max="2060-12-31"'))}
-          ${fld('Renewal Filing Status', sel('f_renewal_status', [
-            ['', 'Active Tracking (No Pending Receipt)'],
-            ['submitted', 'Renewal Submitted (Receipt on File)']
-          ], ''))}
-          ${fld('Renewal Receipt #', inp('f_renewal_receipt_no', 'text', '', 'maxlength="80" placeholder="General Security / MoL receipt no."'))}
-          ${fld('Renewal Submitted Date', inp('f_renewal_submitted_date', 'date', '', 'min="2000-01-01" max="2060-12-31"'))}
-          <input type="hidden" id="f_nationality_ar" value="">
-          <input type="hidden" id="f_id_doc_kind" value="">
-          <input type="hidden" id="f_mother_name" value="">
-          <input type="hidden" id="f_mother_name_ar" value="">
-          ${secHdr('2. Initial Role & Equipment Assignment (Logged by Effective Date)', 'Future role, equipment, and contract changes are tracked chronologically in Role & Equipment Log and Employment Contract')}
           ${fld('Effective Start Date *', inp('f_assign_start', 'date', today), { id: 'wrap_staff_assign_start' })}
           ${fld('Role *', inp('f_role', 'text', '', 'list="dl_roles" placeholder="Select or type staff role..."') + dlMeta('dl_roles', roleMetaItems), { id: 'wrap_staff_role', hintId: 'hint_staff_role', hint: '' })}
           ${frozenRoleCatField('')}
-          ${fld('Assigned Equipment', inp('f_truck', 'text', '', 'list="dl_equip" placeholder="Optional assigned truck or machine..."') + dl('dl_equip', equipNames), { id: 'wrap_staff_truck', hidden: !isFleetInd })}
-          ${fld('Notes', inp('f_notes', 'text', '', 'placeholder="Skills, shift notes or emergency contact..."'), { span2: true })}
+          ${fld('Nationality', inp('f_nationality', 'text', '', 'list="dl_staff_nat" placeholder="Select or type nationality..."') + dl('dl_staff_nat', natPool), { id: 'wrap_staff_nationality' })}
+          ${fld('Date of Birth', inp('f_dob', 'date', '', 'min="1930-01-01" max="' + today + '"'), { id: 'wrap_staff_dob' })}
+          ${fld('ID Type', sel('f_id_doc_kind', [
+            ['', 'Standard ID (No Expiry)'],
+            ['lebanese_id', 'Lebanese ID Card'],
+            ['civil_extract', 'Civil Extract'],
+            ['passport', 'Passport'],
+            ['residency', 'Residency Permit'],
+            ['foreign_id', 'Foreign ID / Card']
+          ], ''), { id: 'wrap_staff_id_doc_kind' })}
+          ${fld('ID / Passport #', inp('f_reference', 'text', '', 'placeholder="ID, passport or extract #..."'), { id: 'wrap_staff_reference' })}
+          ${fld('ID Expiry Date', inp('f_id_expiry_date', 'date', '', 'min="2000-01-01" max="2060-12-31"'), { id: 'wrap_staff_id_expiry', hidden: true })}
+          ${fld('Phone', inp('f_phone', 'text', '', 'placeholder="+961 ..."'), { id: 'wrap_staff_phone' })}
+          <div class="form-field span-3 staff-cond-toggles-bar" id="staffCondTogglesBar">
+            <label class="staff-cond-chk" id="wrap_toggle_staff_equip"${!isFleetInd ? ' hidden' : ''}><input type="checkbox" id="f_toggle_staff_equip"> <span>Assign equipment or vehicle</span></label>
+            <label class="staff-cond-chk" id="wrap_toggle_staff_nssf"><input type="checkbox" id="f_toggle_staff_nssf"> <span>Official NSSF / Arabic Contract details</span></label>
+            <label class="staff-cond-chk" id="wrap_toggle_staff_renewal" hidden><input type="checkbox" id="f_toggle_staff_renewal"> <span>Renewal submitted (receipt on file)</span></label>
+          </div>
+          ${fld('Assigned Equipment', inp('f_truck', 'text', '', 'list="dl_equip" placeholder="Optional assigned truck or machine..."') + dl('dl_equip', equipNames), { id: 'wrap_staff_truck', hidden: true })}
+          ${fld('Work Permit #', inp('f_work_permit_no', 'text', '', 'placeholder="MoL Work Permit # (foreign staff)..."'), { id: 'wrap_staff_wp_no', hidden: true })}
+          ${fld('Work Permit Expiry', inp('f_work_permit_expiry', 'date', '', 'min="2000-01-01" max="2060-12-31"'), { id: 'wrap_staff_wp_exp', hidden: true })}
+          ${fld('Residency #', inp('f_residency_no', 'text', '', 'placeholder="General Security Residency #..."'), { id: 'wrap_staff_res_no', hidden: true })}
+          ${fld('Residency Expiry', inp('f_residency_expiry', 'date', '', 'min="2000-01-01" max="2060-12-31"'), { id: 'wrap_staff_res_exp', hidden: true })}
+          ${fld('NSSF Reg #', inp('f_nssf_no', 'text', '', 'placeholder="CNSS / NSSF registration #..."'), { id: 'wrap_staff_nssf_no', hidden: true })}
+          ${fld('Full Name (Arabic)', inp('f_staff_ar', 'text', '', 'dir="rtl" placeholder="الاسم والشهرة بالعربية"'), { id: 'wrap_staff_name_ar', hidden: true })}
+          ${fld("Father's Name (Arabic)", inp('f_father_name_ar', 'text', '', 'dir="rtl" placeholder="اسم الأب بالعربية"'), { id: 'wrap_staff_father_ar', hidden: true })}
+          ${fld("Mother's Name", inp('f_mother_name', 'text', '', 'placeholder="Mother\'s full name (NSSF / MoL)"'), { id: 'wrap_staff_mother', hidden: true })}
+          ${fld("Mother's Name (Arabic)", inp('f_mother_name_ar', 'text', '', 'dir="rtl" placeholder="اسم الأم بالعربية"'), { id: 'wrap_staff_mother_ar', hidden: true })}
+          ${fld('Renewal Receipt #', inp('f_renewal_receipt_no', 'text', '', 'maxlength="80" placeholder="General Security / MoL receipt no."'), { id: 'wrap_staff_ren_rcpt', hidden: true })}
+          ${fld('Renewal Submitted Date', inp('f_renewal_submitted_date', 'date', '', 'min="2000-01-01" max="2060-12-31"'), { id: 'wrap_staff_ren_date', hidden: true })}
+          <input type="hidden" id="f_renewal_status" value="">
+          <input type="hidden" id="f_nationality_ar" value="">
+          ${fld('Notes', inp('f_notes', 'text', '', 'placeholder="Skills, shift notes or emergency contact..."'), { span: true })}
         </div>
         <div class="staff-same-name-box" id="staffSameNameBox" hidden></div>
         <div class="calc-strip" id="staffUnivContextStrip" hidden></div>
@@ -2206,13 +2214,16 @@
           ${fld('Role *', inp('f_role', 'text', '', 'list="dl_roles" placeholder="Select or type role..."') + dlMeta('dl_roles', roleMetaItems), { id: 'wrap_sa_role', hintId: 'hint_sa_role', hint: '' })}
           ${frozenRoleCatField('')}
           <div id="staffAssignContextStrip" class="att-contract-strip" hidden></div>
-          ${fld('Assigned Equipment', inp('f_truck', 'text', '', 'list="dl_equip" placeholder="Optional assigned truck, loader, crusher..."') + dl('dl_equip', equipNames), { id: 'wrap_sa_equip', hidden: !isFleetInd })}
-          ${fld('Notes', inp('f_notes', 'text', '', 'placeholder="Reason for role or machine transfer, shift change, or site note..."'), { id: 'wrap_sa_notes', span2: true })}
+          <div class="form-field span-3 staff-cond-toggles-bar" id="saCondTogglesBar"${!isFleetInd ? ' hidden' : ''}>
+            <label class="staff-cond-chk" id="wrap_toggle_sa_equip"><input type="checkbox" id="f_toggle_sa_equip"> <span>Assign equipment or vehicle</span></label>
+          </div>
+          ${fld('Assigned Equipment', inp('f_truck', 'text', '', 'list="dl_equip" placeholder="Optional assigned truck, loader, crusher..."') + dl('dl_equip', equipNames), { id: 'wrap_sa_equip', hidden: true })}
+          ${fld('Notes', inp('f_notes', 'text', '', 'placeholder="Reason for role or machine transfer, shift change, or site note..."'), { id: 'wrap_sa_notes', span: true })}
         </div>
         <div class="live-calc" id="staffAssignLiveCalc">
           <div><small>Prior Assignment</small><b id="calc_sa_prior">Select Staff</b></div>
           <div><small>Role Category</small><b id="calc_sa_cat">-</b></div>
-          ${isFleetInd ? '<div><small>Assigned Equipment</small><b id="calc_sa_equip">Unassigned</b></div>' : ''}
+          <div id="wrap_calc_sa_equip"${!isFleetInd ? ' hidden' : ''}><small>Assigned Equipment</small><b id="calc_sa_equip">Unassigned</b></div>
           <div><small>Effective Window</small><b id="calc_sa_win">Open</b></div>
         </div>
       `;
