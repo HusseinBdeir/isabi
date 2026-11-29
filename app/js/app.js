@@ -11381,7 +11381,7 @@
   }
 
   const _PAYROLL_MASKED_COL_RE = {
-    staff_members: /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|reimbursement|reimbursement_lbp|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status|amount|usd_amount|lbp_amount|total|total_ttc)$/i,
+    staff_members: /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|reimbursement|reimbursement_lbp|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|perk_allow|perk_usd|perk_lbp|perk_lines|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status|amount|usd_amount|lbp_amount|total|total_ttc)$/i,
     employments: /^(?:monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|salary_pending|reimbursement|reimbursement_lbp|package_usd|daily_rate|deduction|total_paid|total_earned|rem_payment|lbp_amount|usd_amount|base_salary|salary_status|amount|total|total_ttc)$/i,
     salaries: /^(?:amount|lbp_amount|usd_amount|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|reimbursement|reimbursement_lbp|deduction|month_earnings|month_cum_paid|cash_usd|bank_usd|unmatched_usd)$/i,
     attendance: /^(?:extra_usd|overtime_usd|deduction_usd|net_usd|wage_usd|amount|usd_amount|sales_ot_usd|raw_ot_usd|total_ot_usd|in_payroll_usd|total|diff|ot_pay_usd|late_ded_usd|abs_ded_usd|earned_usd|lost_usd|payroll_impact_usd|extra_lbp)$/i,
@@ -12231,7 +12231,7 @@
     const k = String(colKey || '');
     if (/^(cost_class|cost_bucket|working_days|assigned_trucks|trucksStr|companies_list|trucks_list|drivers_list|gps_status|lifecycle|last_load|supplier_role|payable_leg|in_time|out_time|check_in|check_out|shift_str|shift_basis_lbl|display_type|sal_status_lbl)$/i.test(k)) return false;
     if (isBooleanColKey(k)) return false;
-    return /(?:^|_)(?:cr|pd|rem)$|price|cost|amount|total|vat_amount|^vat$|limit|salary|balance|remaining|haul|adj|indiff|rate_usd|daily_usd|principal|^value$|previous_value|^change$|cash_in|cash_out|closing_till|in_usd|out_usd|net_usd|open_usd|close_usd|in_lbp|out_lbp|net_lbp|close_lbp|close_combined|rec_usd|gave_usd|owes_usd|owes_lbp|ext_received_usd|ext_gave_usd|ext_owes_usd|ext_owes_lbp|usd_delta|lbp_delta|^lbp$|entries_cnt|overtime_rate|ot_bonus|l_per_100km|flag_count|qty|litres|capacity|factor|pct|percentage|days|hours|_count$|odometer|interest_rate|exchange_rate|^lat|^long|loads|fills|rules|tickets|trips|km_run|debit|credit|earnings|paid|base|ot_hrs|ot_pay|late_hrs|late_ded|absent_days|abs_ded|site_allow|ar_current|ar_1_60|ar_60_plus|ap_material|ap_haulage|ap_expense|ap_settled|ap_on_credit|opening_ap|opening_ar|credit_sales_ttc|cash_sales_ttc|cash_expense|settlements_paid|sales_ttc|net_sum|tons_sold|qty_sold|trans_rev|tally|leave_days|extra_usd|payroll_impact_usd|unmatched_usd|vouchers|accrued|outstanding|paid_fifo|logs_cnt|ot_logs|late_logs|vac_days|sick_days|net_att_impact|reimbursement|deduction|overtime_multiplier/i.test(k);
+    return /(?:^|_)(?:cr|pd|rem)$|price|cost|amount|total|vat_amount|^vat$|limit|salary|balance|remaining|haul|adj|indiff|rate_usd|daily_usd|principal|^value$|previous_value|^change$|cash_in|cash_out|closing_till|in_usd|out_usd|net_usd|open_usd|close_usd|in_lbp|out_lbp|net_lbp|close_lbp|close_combined|rec_usd|gave_usd|owes_usd|owes_lbp|ext_received_usd|ext_gave_usd|ext_owes_usd|ext_owes_lbp|usd_delta|lbp_delta|^lbp$|entries_cnt|overtime_rate|ot_bonus|l_per_100km|flag_count|qty|litres|capacity|factor|pct|percentage|days|hours|_count$|odometer|interest_rate|exchange_rate|^lat|^long|loads|fills|rules|tickets|trips|km_run|debit|credit|earnings|paid|base|ot_hrs|ot_pay|late_hrs|late_ded|absent_days|abs_ded|site_allow|perk_allow|ar_current|ar_1_60|ar_60_plus|ap_material|ap_haulage|ap_expense|ap_settled|ap_on_credit|opening_ap|opening_ar|credit_sales_ttc|cash_sales_ttc|cash_expense|settlements_paid|sales_ttc|net_sum|tons_sold|qty_sold|trans_rev|tally|leave_days|extra_usd|payroll_impact_usd|unmatched_usd|vouchers|accrued|outstanding|paid_fifo|logs_cnt|ot_logs|late_logs|vac_days|sick_days|net_att_impact|reimbursement|deduction|overtime_multiplier/i.test(k);
   }
 
   function isDefaultDescSortKey(colKey) {
@@ -12791,17 +12791,20 @@
   // "Empty Columns" chip. Judged on the whole filtered set, never on the rows painted so far.
   // Never on an empty table, nor while the column is filtered or carries the sort arrow (also the default
   // sort). valFn may join a figure to its count (Driver OT with its trips) so a mistake is not hidden.
+  // A column it keeps carries zc-keep: the table's renderer then owns the judgement and the every-table
+  // pass (markAutoEmptyColumns) leaves the whole table alone, so its core columns are never hidden. The
+  // payroll registers are also listed in AUTO_EMPTY_OWNED_VIEWS, for the seats where no zeroColCls runs.
   function zeroColCls(view, key, rows, valFn) {
     const list = Array.isArray(rows) ? rows : [];
-    if (!list.length) return '';
+    if (!list.length) return ' zc-keep';
     const cf = (STATE.colFilters && STATE.colFilters[view]) || {};
-    if (cf[key] && String(cf[key]).trim()) return '';
+    if (cf[key] && String(cf[key]).trim()) return ' zc-keep';
     const s = (STATE.sortBy && STATE.sortBy[view]) || _defaultSortBy[view] || {};
-    if (s.key === key) return '';
+    if (s.key === key) return ' zc-keep';
     const get = typeof valFn === 'function' ? valFn : (r => (r ? r[key] : 0));
     for (let i = 0; i < list.length; i++) {
       const n = Number(get(list[i]) || 0);
-      if (!Number.isFinite(n) || Math.abs(n) >= 0.005) return '';
+      if (!Number.isFinite(n) || Math.abs(n) >= 0.005) return ' zc-keep';
     }
     return ' is-all-zero';
   }
@@ -15348,7 +15351,7 @@
       if (cur.style && cur.style.display === 'none') return;
       // A cell that words a figure (Site Pays Us $3.00) exports the signed figure itself.
       if (cur.hasAttribute && cur.hasAttribute('data-csv')) { out += cur.getAttribute('data-csv') || ''; return; }
-      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('ar-stmt-sent-sub') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-csv-ignore') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id'))) return;
+      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('ar-stmt-sent-sub') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('emp-career-inline-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-csv-ignore') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id') || cur.hasAttribute('data-open-staff-career'))) return;
       if (tag === 'BR') { out += ' '; return; }
       const isBlock = tag === 'DIV' || tag === 'P' || tag === 'LI' || tag === 'SMALL' || tag === 'TR' || tag === 'SECTION' || tag === 'BLOCKQUOTE' || /^H[1-6]$/.test(tag);
       if (isBlock) out += ' ';
@@ -43357,6 +43360,7 @@
     rec.staff_assignments.forEach(r => {
       if (r && r.id) byId.set(String(r.id), r);
     });
+    const visitedSeedIds = new Set();
 
     // Discover equipment links per staff from company_drivers, logistics_allowances, and staff_members
     const eqByStaff = new Map();
@@ -43379,7 +43383,7 @@
       }
     });
 
-    const today = String((SEED.meta && SEED.meta.as_of) || '2026-11-04').slice(0, 10);
+    const today = String((SEED.meta && SEED.meta.as_of) || todayISO()).slice(0, 10);
     const staffAnchored = new Set();
     const customEmpList = (STATE.customRecords && Array.isArray(STATE.customRecords.employments)) ? STATE.customRecords.employments : [];
     const customEmpIds = new Set(customEmpList.map(e => e && e.id != null ? String(e.id) : '').filter(Boolean));
@@ -43397,12 +43401,16 @@
       const co = e.company || 'WTC';
       const sDate = String(e.start_date || e.date || '2025-01-01').slice(0, 10);
       const eDate = String(e.end_date || '').slice(0, 10);
-      const sm = (rec.staff_members || []).find(x => x && !x.voided && norm(x.name || x.staff) === sk);
-      const roleVal = String(e.role || (sm && sm.role) || (eqByStaff.has(sk) ? 'Driver' : (/free|daily/i.test(String(e.type || '')) ? 'Freelance Technician' : 'General Labour'))).trim();
-      const roleCat = resolveRoleCategory(roleVal, (sm && (sm.role_category || sm.worker_category)) || '');
+      const ended = e.status === 'Ended' || Boolean(eDate && eDate < today);
+      const sm = (rec.staff_members || []).find(x => x && !x.voided && norm(x.name || x.staff) === sk && (!x.company || norm(canonCompany(x.company)) === norm(canonCompany(co))))
+        || (rec.staff_members || []).find(x => x && !x.voided && norm(x.name || x.staff) === sk);
+      const smExplicitRole = (sm && sm.role && !(sm.source === 'seed' && sm._syntheticRole)) ? String(sm.role).trim() : '';
+      // Never synthesize a fake role when the workbook contract left role unset; only seed from explicit e.role, open sm.role, or driver equipment links.
+      const roleVal = String(e.role || (!ended ? smExplicitRole : '') || (eqByStaff.has(sk) ? 'Driver' : '')).trim();
       const eqVal = e.equipment || e.truck || eqByStaff.get(sk) || (sm && sm.default_equipment) || '';
       const slug = sk.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || String(idx + 1);
       const seedId = `sa_seed_${slug}_${sDate.replace(/-/g, '')}_${norm(co).replace(/[^a-z0-9]+/g, '')}`;
+      if (!roleVal && !eqVal) return;
       staffAnchored.add(sk);
       if (voidedIds.has(seedId) || customById.has(seedId)) return;
       // Avoid colliding same-day seed row if user already posted an app assignment on the same staff + company + start_date
@@ -43410,10 +43418,21 @@
         const dupCustom = customList.some(cr => cr && !cr.voided && norm(cr.staff) === sk && norm(cr.company || 'WTC') === norm(co) && String(cr.start_date || '').slice(0, 10) === sDate);
         if (dupCustom) return;
       }
-      const ended = e.status === 'Ended' || Boolean(eDate && eDate < today);
+      const roleCat = resolveRoleCategory(roleVal, (sm && (sm.role_category || sm.worker_category)) || '');
+      visitedSeedIds.add(seedId);
       const existing = byId.get(seedId);
       if (existing) {
-        if (!existing.role_category) existing.role_category = roleCat;
+        if (existing.source === 'seed') {
+          existing.role = roleVal;
+          existing.role_category = roleCat;
+          existing.equipment = eqVal || '';
+          existing.end_date = eDate;
+          existing.status = ended ? 'Ended' : 'Current';
+          existing.notes = e.notes || '';
+          existing.name = `ASGN-${sDate.replace(/-/g, '')}-${st.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12) || 'STAFF'}`;
+        } else if (!existing.role_category) {
+          existing.role_category = roleCat;
+        }
         return;
       }
       const eInd = e._industry || (co ? resolveIndustryForCompany(co) : '');
@@ -43445,14 +43464,26 @@
       const st = String(sm.name || sm.staff || '').trim();
       const sk = norm(st);
       if (!sk || isVoucherRefNotPersonName(st) || staffAnchored.has(sk) || staffWithCustom.has(sk)) return;
-      if (!sm.role && !sm.default_equipment && !eqByStaff.has(sk)) return;
-      const sDate = String(sm.assign_start || sm.start_date || sm.date || '2025-01-01').slice(0, 10);
-      const roleVal = String(sm.role || (eqByStaff.has(sk) ? 'Driver' : 'General Labour')).trim();
-      const roleCat = resolveRoleCategory(roleVal, sm.role_category || sm.worker_category || '');
+      const smExplicitRole = (sm.role && !(sm.source === 'seed' && sm._syntheticRole)) ? String(sm.role).trim() : '';
+      const roleVal = String(smExplicitRole || (eqByStaff.has(sk) ? 'Driver' : '')).trim();
       const eqVal = sm.default_equipment || eqByStaff.get(sk) || '';
+      if (!roleVal && !eqVal) return;
+      const sDate = String(sm.assign_start || sm.start_date || sm.date || '2025-01-01').slice(0, 10);
+      const roleCat = resolveRoleCategory(roleVal, sm.role_category || sm.worker_category || '');
       const slug = sk.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || String(idx + 1);
       const seedId = `sa_seed_sm_${slug}`;
-      if (voidedIds.has(seedId) || byId.has(seedId)) return;
+      if (voidedIds.has(seedId) || customById.has(seedId)) return;
+      visitedSeedIds.add(seedId);
+      const existing = byId.get(seedId);
+      if (existing) {
+        if (existing.source === 'seed') {
+          existing.role = roleVal;
+          existing.role_category = roleCat;
+          existing.equipment = eqVal || '';
+          existing.name = `ASGN-${sDate.replace(/-/g, '')}-${st.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12) || 'STAFF'}`;
+        }
+        return;
+      }
       const smCo = sm.company || '';
       const smInd = sm._industry || (sm.company ? resolveIndustryForCompany(sm.company) : '');
       const saRow = {
@@ -43477,6 +43508,14 @@
       rec.staff_assignments.push(saRow);
       byId.set(seedId, saRow);
     });
+
+    for (let i = rec.staff_assignments.length - 1; i >= 0; i--) {
+      const r = rec.staff_assignments[i];
+      const rid = String((r && r.id) || '');
+      if (r && r.source === 'seed' && !visitedSeedIds.has(rid) && !customById.has(rid)) {
+        rec.staff_assignments.splice(i, 1);
+      }
+    }
 
     customList.forEach(r => {
       if (!r || r.voided || isVoucherRefNotPersonName(r.staff)) return;
@@ -43519,7 +43558,11 @@
       return (!s || s <= dt) && (!e || e >= dt);
     }));
     if (!pool.length) return null;
-    return pool.slice().sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')))[0];
+    return pool.slice().sort((a, b) => {
+      const cDt = String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || ''));
+      if (cDt !== 0) return cDt;
+      return (b.source !== 'seed' ? 1 : 0) - (a.source !== 'seed' ? 1 : 0);
+    })[0];
   }
 
   function syncStaffCurrentFromLogs(staffRaw, companyRaw) {
@@ -43527,12 +43570,29 @@
     if (!sk || !SEED || !SEED.records) return;
     const today = todayISO();
     const reqCo = companyRaw ? norm(canonCompany(companyRaw)) : '';
+    const customSaMap = new Map();
+    ((STATE.customRecords && STATE.customRecords.staff_assignments) || []).forEach(r => {
+      if (r && r.id != null) customSaMap.set(String(r.id), r);
+    });
     const allAssigns = ((SEED.records.staff_assignments || []).concat((STATE.customRecords && STATE.customRecords.staff_assignments) || []))
-      .filter(r => r && !r.voided && norm(r.staff) === sk)
-      .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+      .filter(r => r && !r.voided && norm(r.staff) === sk && (String(r.role || '').trim() || String(r.equipment || '').trim()))
+      .sort((a, b) => {
+        const cDt = String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || ''));
+        if (cDt !== 0) return cDt;
+        const aIsCustom = a.source !== 'seed' || customSaMap.has(String(a.id || ''));
+        const bIsCustom = b.source !== 'seed' || customSaMap.has(String(b.id || ''));
+        return (bIsCustom ? 1 : 0) - (aIsCustom ? 1 : 0);
+      });
     const allEmps = ((SEED.records.employments || []).concat((STATE.customRecords && STATE.customRecords.employments) || []))
       .filter(e => e && !e.voided && norm(e.staff || e.name) === sk)
       .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+
+    const customSmMap = new Map();
+    if (STATE.customRecords && Array.isArray(STATE.customRecords.staff_members)) {
+      STATE.customRecords.staff_members.forEach(x => {
+        if (x && !x.voided && x.id != null) customSmMap.set(String(x.id), x);
+      });
+    }
 
     const applyToProfile = sm => {
       if (!sm || sm.voided) return;
@@ -43541,18 +43601,31 @@
       if (reqCo && sm.company && norm(canonCompany(sm.company)) !== reqCo) return;
       const activeAssign = resolveStaffAssignmentAtDate(staffRaw, today, smCoRaw);
       const smAssigns = smCo ? allAssigns.filter(r => !r.company || norm(canonCompany(r.company)) === smCo) : allAssigns;
-      const latestOpenAssign = smAssigns.find(r => r.status !== 'Ended' && (!r.end_date || String(r.end_date).slice(0, 10) >= today)) || activeAssign || smAssigns[0] || null;
+      const latestOpenAssign = smAssigns.find(r => r.status !== 'Ended' && (!r.end_date || String(r.end_date).slice(0, 10) >= today))
+        || (activeAssign && (String(activeAssign.role || '').trim() || String(activeAssign.equipment || '').trim()) ? activeAssign : null)
+        || smAssigns[0]
+        || null;
       const smEmps = smCo ? allEmps.filter(e => !e.company || norm(canonCompany(e.company)) === smCo) : allEmps;
       const latestEmp = smEmps.find(e => e.status !== 'Ended' && (!e.end_date || String(e.end_date).slice(0, 10) >= today)) || smEmps[0] || null;
 
-      const nextRole = (latestOpenAssign && latestOpenAssign.role) || (latestEmp && latestEmp.role) || sm.role || '';
-      const nextCat = resolveRoleCategory(nextRole, (latestOpenAssign && latestOpenAssign.role_category) || sm.role_category || sm.worker_category || '');
+      const assignIsExplicitCustom = Boolean(latestOpenAssign && (latestOpenAssign.source !== 'seed' || customSaMap.has(String(latestOpenAssign.id || ''))));
+      const smHasExplicitRole = Boolean(String(sm.role || '').trim() && !(sm.source === 'seed' && sm._syntheticRole));
+      const customSmHit = (sm.id != null && customSmMap.get(String(sm.id))) || null;
+      const smIsCustom = Boolean(customSmHit || (sm.source && sm.source !== 'seed'));
+
+      // Never allow an inferred seed assignment to overwrite an explicit role saved on staff_members.
+      const nextRole = assignIsExplicitCustom
+        ? (String(latestOpenAssign.role || '').trim() || sm.role || (latestEmp && latestEmp.role) || '')
+        : ((smIsCustom && smHasExplicitRole)
+          ? sm.role
+          : ((latestOpenAssign && latestOpenAssign.role) || (latestEmp && latestEmp.role) || sm.role || ''));
+      const nextCat = resolveRoleCategory(nextRole, (assignIsExplicitCustom && latestOpenAssign && latestOpenAssign.role_category) || sm.role_category || sm.worker_category || '');
       if (nextRole) sm.role = nextRole;
       if (nextCat) {
         sm.role_category = nextCat;
         sm.worker_category = nextCat;
       }
-      if (latestOpenAssign && latestOpenAssign.equipment !== undefined) {
+      if (latestOpenAssign && latestOpenAssign.equipment !== undefined && (assignIsExplicitCustom || !String(sm.default_equipment || '').trim())) {
         sm.default_equipment = latestOpenAssign.equipment || '';
       }
     };
@@ -43573,6 +43646,1437 @@
       seenStaff.add(nk);
       syncStaffCurrentFromLogs(nm);
     });
+  }
+
+  function _isoToUtcMs(isoStr) {
+    const s = String(isoStr || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return NaN;
+    const [y, m, d] = s.split('-').map(Number);
+    return Date.UTC(y, m - 1, d);
+  }
+
+  function _inclusiveDaysIso(fromIso, toIso) {
+    const a = _isoToUtcMs(fromIso);
+    const b = _isoToUtcMs(toIso);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return 0;
+    return Math.round((b - a) / 86400000) + 1;
+  }
+
+  function formatTenureSpanDays(totalDays) {
+    const days = Math.max(0, Math.round(Number(totalDays || 0)));
+    if (days <= 0) return '0d';
+    if (days < 30) return `${days}d`;
+    const years = Math.floor(days / 365);
+    const remAfterYears = days - years * 365;
+    const months = Math.floor(remAfterYears / 30);
+    const remDays = remAfterYears - months * 30;
+    if (years > 0) {
+      return months > 0 ? `${years}y ${months}m` : (remDays > 0 ? `${years}y ${remDays}d` : `${years}y`);
+    }
+    return remDays > 0 ? `${months}m ${remDays}d` : `${months}m`;
+  }
+
+  function getStaffRoleModifyContext(staffRow, overrideCo = '') {
+    const staffName = String((staffRow && (staffRow.name || staffRow.staff)) || '').trim();
+    const sk = norm(staffName);
+    const coRaw = String(overrideCo || (staffRow && staffRow.company) || '').trim();
+    const coK = coRaw ? norm(canonCompany(coRaw)) : '';
+    const today = todayISO();
+    const customSaMap = new Map();
+    ((STATE && STATE.customRecords && STATE.customRecords.staff_assignments) || []).forEach(r => {
+      if (r && r.id != null) customSaMap.set(String(r.id), r);
+    });
+    const saMergedMap = new Map();
+    ((SEED && SEED.records && SEED.records.staff_assignments) || []).concat((STATE && STATE.customRecords && STATE.customRecords.staff_assignments) || []).forEach(r => {
+      if (!r || r.voided || norm(r.staff) !== sk) return;
+      if (coK && r.company && norm(canonCompany(r.company)) !== coK) return;
+      const rid = String(r.id || '');
+      if (rid) saMergedMap.set(rid, customSaMap.get(rid) || r);
+      else saMergedMap.set(`anon_${saMergedMap.size}`, r);
+    });
+    const allSa = Array.from(saMergedMap.values())
+      .filter(r => String(r.role || '').trim() || String(r.equipment || '').trim())
+      .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+    const openCustomAssign = allSa.find(r => (r.source !== 'seed' || customSaMap.has(String(r.id || '')))
+      && r.status !== 'Ended' && (!r.end_date || String(r.end_date).slice(0, 10) >= today)) || null;
+
+    const empMergedMap = new Map();
+    ((SEED && SEED.records && SEED.records.employments) || []).concat((STATE && STATE.customRecords && STATE.customRecords.employments) || []).forEach(e => {
+      if (!e || e.voided || norm(e.staff || e.name) !== sk) return;
+      if (coK && e.company && norm(canonCompany(e.company)) !== coK) return;
+      if (e.id != null) empMergedMap.set(String(e.id), e);
+    });
+    const allEmps = Array.from(empMergedMap.values())
+      .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+    const openEmp = allEmps.find(e => e.status !== 'Ended' && (!e.end_date || String(e.end_date).slice(0, 10) >= today)) || allEmps[0] || null;
+
+    const hasTimedPriorRole = Boolean(openCustomAssign && String(openCustomAssign.role || '').trim());
+    const inPlaceStart = (openCustomAssign && String(openCustomAssign.start_date || openCustomAssign.date || '').slice(0, 10))
+      || (openEmp && String(openEmp.start_date || openEmp.date || '').slice(0, 10))
+      || String((staffRow && (staffRow.assign_start || staffRow.start_date || staffRow.date)) || today).slice(0, 10)
+      || today;
+    const defaultEffFrom = hasTimedPriorRole ? today : inPlaceStart;
+    return { staffName, company: coRaw, openCustomAssign, openEmp, hasTimedPriorRole, inPlaceStart, defaultEffFrom };
+  }
+
+  function syncStaffRoleAndEquipmentOnSave(opts = {}) {
+    if (!STATE || !STATE.customRecords || !SEED || !SEED.records) return [];
+    const crKey = String(opts.crKey || '');
+    const record = opts.record;
+    const origRow = opts.origRow || null;
+    const isNew = Boolean(opts.isNew);
+    const rollbackSnap = opts.rollbackSnap || null;
+    const extraApiPosts = Array.isArray(opts.extraApiPosts) ? opts.extraApiPosts : [];
+    if (!record || !['staff_members', 'employments', 'staff_assignments'].includes(crKey)) return extraApiPosts;
+
+    const pushPost = (tbl, rowObj) => {
+      if (!tbl || !rowObj || !rowObj.id) return;
+      const tid = String(rowObj.id);
+      const dupIdx = extraApiPosts.findIndex(([t, r]) => t === tbl && r && String(r.id) === tid);
+      if (dupIdx >= 0) extraApiPosts[dupIdx] = [tbl, rowObj];
+      else extraApiPosts.push([tbl, rowObj]);
+    };
+    const upsertCustom = (tbl, rowObj, prepend = false) => {
+      if (!Array.isArray(STATE.customRecords[tbl])) STATE.customRecords[tbl] = [];
+      const arr = STATE.customRecords[tbl];
+      const ci = rowObj.id != null ? arr.findIndex(x => x && String(x.id) === String(rowObj.id)) : -1;
+      if (ci >= 0) {
+        Object.assign(arr[ci], rowObj);
+        return arr[ci];
+      }
+      if (prepend) arr.unshift(Object.assign({}, rowObj));
+      else arr.push(Object.assign({}, rowObj));
+      return arr[prepend ? 0 : arr.length - 1];
+    };
+    const who = (activeUser() && activeUser().email) || '';
+    const nowAt = record.modified_at || nextMonotonicIso();
+
+    if (crKey === 'staff_members') {
+      const staffName = String(record.name || record.staff || '').trim();
+      if (!staffName) return extraApiPosts;
+      const co = String(record.company || defaultEntryCompany() || '').trim();
+      const nextRole = String(record.role || '').trim();
+      const nextEq = String(record.default_equipment || '').trim();
+      const nextCat = resolveRoleCategory(nextRole, record.role_category || record.worker_category || 'Site & Operations') || 'Site & Operations';
+      record.role_category = nextCat;
+      record.worker_category = nextCat;
+      if (nextRole) {
+        const hadRole = Boolean(resolveStaffRole(nextRole));
+        const ensuredRole = ensureRoleInRegistry(nextRole, nextCat, nextEq);
+        if (!hadRole && ensuredRole && ensuredRole.id) pushPost('staff_roles', Object.assign({}, ensuredRole));
+      }
+      const ctx = getStaffRoleModifyContext(origRow || record, co);
+      const effFrom = String(opts.effectiveFrom || record._init_assign_start || record.assign_start || ctx.defaultEffFrom || todayISO()).slice(0, 10);
+      const roleChanged = !origRow || norm(origRow.role || '') !== norm(nextRole);
+      const eqChanged = !origRow || norm(origRow.default_equipment || '') !== norm(nextEq);
+      const nameChanged = Boolean(origRow && norm(origRow.name || origRow.staff || '') !== norm(staffName));
+      const openSa = ctx.openCustomAssign;
+      const openSaStart = openSa ? String(openSa.start_date || openSa.date || '').slice(0, 10) : '';
+      const stSlug = staffName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
+
+      if (openSa && !isNew && effFrom && openSaStart && effFrom > openSaStart && (roleChanged || eqChanged)) {
+        const closedSa = Object.assign({}, openSa, {
+          end_date: prevDayISO(effFrom) || openSaStart,
+          status: 'Ended',
+          same_person_confirmed: true,
+          modified_by: who,
+          modified_at: nowAt
+        });
+        upsertCustom('staff_assignments', closedSa, false);
+        pushPost('staff_assignments', closedSa);
+
+        const newSa = {
+          id: uid('sa'),
+          name: `ASGN-${effFrom.replace(/-/g, '')}-${stSlug}`,
+          company: co || openSa.company || '',
+          date: effFrom,
+          rep_date: effFrom,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: nextEq,
+          start_date: effFrom,
+          end_date: '',
+          status: 'Current',
+          notes: opts.note || `Updated from ${openSa.role || 'prior role'}`,
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedNewSa = upsertCustom('staff_assignments', newSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNewSa.id);
+        pushPost('staff_assignments', savedNewSa);
+      } else if (openSa && (roleChanged || eqChanged || nameChanged)) {
+        const updatedSa = Object.assign({}, openSa, {
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: nextEq,
+          same_person_confirmed: true,
+          modified_by: who,
+          modified_at: nowAt
+        });
+        if (effFrom && openSaStart && effFrom < openSaStart) {
+          updatedSa.start_date = effFrom;
+          updatedSa.date = effFrom;
+          updatedSa.rep_date = effFrom;
+        }
+        const savedUpdSa = upsertCustom('staff_assignments', updatedSa, false);
+        pushPost('staff_assignments', savedUpdSa);
+      } else if (!isNew && effFrom && ctx.inPlaceStart && effFrom > ctx.inPlaceStart && origRow && origRow.role && norm(origRow.role) !== norm(nextRole) && !/^General Labour$/i.test(String(origRow.role).trim())) {
+        const priorCat = resolveRoleCategory(origRow.role, origRow.role_category || '');
+        const priorSa = {
+          id: uid('sa'),
+          name: `ASGN-${ctx.inPlaceStart.replace(/-/g, '')}-${stSlug}-P`,
+          company: co,
+          date: ctx.inPlaceStart,
+          rep_date: ctx.inPlaceStart,
+          staff: staffName,
+          role: String(origRow.role).trim(),
+          role_category: priorCat,
+          equipment: String(origRow.default_equipment || '').trim(),
+          start_date: ctx.inPlaceStart,
+          end_date: prevDayISO(effFrom) || ctx.inPlaceStart,
+          status: 'Ended',
+          notes: 'Prior role period',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedPriorSa = upsertCustom('staff_assignments', priorSa, false);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedPriorSa.id);
+        pushPost('staff_assignments', savedPriorSa);
+
+        const nextSa = {
+          id: uid('sa'),
+          name: `ASGN-${effFrom.replace(/-/g, '')}-${stSlug}`,
+          company: co,
+          date: effFrom,
+          rep_date: effFrom,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: nextEq,
+          start_date: effFrom,
+          end_date: '',
+          status: 'Current',
+          notes: opts.note || '',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedNextSa = upsertCustom('staff_assignments', nextSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNextSa.id);
+        pushPost('staff_assignments', savedNextSa);
+      } else if (!openSa && (nextRole || nextEq) && !isNew) {
+        const initSa = {
+          id: uid('sa'),
+          name: `ASGN-${effFrom.replace(/-/g, '')}-${stSlug}`,
+          company: co,
+          date: effFrom,
+          rep_date: effFrom,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: nextEq,
+          start_date: effFrom,
+          end_date: '',
+          status: 'Current',
+          notes: opts.note || '',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedInitSa = upsertCustom('staff_assignments', initSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedInitSa.id);
+        pushPost('staff_assignments', savedInitSa);
+      }
+
+      if (ctx.openEmp && nextRole && (roleChanged || !String(ctx.openEmp.role || '').trim())) {
+        const empRoleBlankOrSame = !String(ctx.openEmp.role || '').trim() || (origRow && norm(ctx.openEmp.role) === norm(origRow.role || ''));
+        const baseStart = openSaStart || ctx.inPlaceStart || '';
+        const isInPlaceRoleFix = !(effFrom && baseStart && effFrom > baseStart);
+        if (empRoleBlankOrSame && isInPlaceRoleFix) {
+          const updEmp = Object.assign({}, ctx.openEmp, {
+            role: nextRole,
+            role_category: nextCat,
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: nowAt
+          });
+          upsertCustom('employments', updEmp, false);
+          pushPost('employments', updEmp);
+        }
+      }
+    } else if (crKey === 'employments') {
+      const staffName = String(record.staff || record.name || '').trim();
+      const nextRole = String(record.role || '').trim();
+      if (!staffName || !nextRole) return extraApiPosts;
+      const co = String(record.company || defaultEntryCompany() || '').trim();
+      const nextCat = resolveRoleCategory(nextRole, record.role_category || 'Site & Operations') || 'Site & Operations';
+      record.role_category = nextCat;
+      const startDt = String(record.start_date || record.date || todayISO()).slice(0, 10);
+      const endDt = String(record.end_date || '').slice(0, 10);
+      const ended = record.status === 'Ended' || Boolean(endDt && endDt < todayISO());
+      const ctx = getStaffRoleModifyContext({ name: staffName, company: co }, co);
+      const openSa = ctx.openCustomAssign;
+      const openSaStart = openSa ? String(openSa.start_date || openSa.date || '').slice(0, 10) : '';
+      const stSlug = staffName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
+
+      if (openSa && openSaStart === startDt) {
+        if (norm(openSa.role || '') !== norm(nextRole) || String(openSa.end_date || '').slice(0, 10) !== endDt) {
+          const updSa = Object.assign({}, openSa, {
+            role: nextRole,
+            role_category: nextCat,
+            end_date: endDt,
+            status: ended ? 'Ended' : 'Current',
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: nowAt
+          });
+          upsertCustom('staff_assignments', updSa, false);
+          pushPost('staff_assignments', updSa);
+        }
+      } else if (openSa && startDt > openSaStart && norm(openSa.role || '') !== norm(nextRole)) {
+        const closedSa = Object.assign({}, openSa, {
+          end_date: prevDayISO(startDt) || openSaStart,
+          status: 'Ended',
+          same_person_confirmed: true,
+          modified_by: who,
+          modified_at: nowAt
+        });
+        upsertCustom('staff_assignments', closedSa, false);
+        pushPost('staff_assignments', closedSa);
+        const newSa = {
+          id: uid('sa'),
+          name: `ASGN-${startDt.replace(/-/g, '')}-${stSlug}`,
+          company: co,
+          date: startDt,
+          rep_date: startDt,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: openSa.equipment || '',
+          start_date: startDt,
+          end_date: endDt,
+          status: ended ? 'Ended' : 'Current',
+          notes: record.notes || '',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedNew = upsertCustom('staff_assignments', newSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNew.id);
+        pushPost('staff_assignments', savedNew);
+      } else if (!openSa && !ended) {
+        const newSa = {
+          id: uid('sa'),
+          name: `ASGN-${startDt.replace(/-/g, '')}-${stSlug}`,
+          company: co,
+          date: startDt,
+          rep_date: startDt,
+          staff: staffName,
+          role: nextRole,
+          role_category: nextCat,
+          equipment: '',
+          start_date: startDt,
+          end_date: endDt,
+          status: 'Current',
+          notes: record.notes || '',
+          source: 'app',
+          entered_by: (activeUser() && activeUser().full_name) || who,
+          entered_by_email: who,
+          entered_at: nowStamp(),
+          modified_by: who,
+          modified_at: nowAt,
+          voided: false
+        };
+        const savedNew = upsertCustom('staff_assignments', newSa, true);
+        if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNew.id);
+        pushPost('staff_assignments', savedNew);
+      }
+
+      if (!ended && startDt <= todayISO()) {
+        const smHit = resolveStaffMember(staffName, co);
+        if (smHit && (norm(smHit.role || '') !== norm(nextRole) || norm(smHit.role_category || '') !== norm(nextCat))) {
+          const updSm = Object.assign({}, smHit, {
+            role: nextRole,
+            role_category: nextCat,
+            worker_category: nextCat,
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: nowAt
+          });
+          upsertCustom('staff_members', updSm, false);
+          pushPost('staff_members', updSm);
+        }
+      }
+    }
+    return extraApiPosts;
+  }
+
+  function buildStaffCareerTimeline(staffInput, opts = {}) {
+    if (!SEED || !SEED.records) return null;
+    ensureStaffMembersSeeded();
+    const isRowObj = Boolean(staffInput && typeof staffInput === 'object');
+    const rawName = isRowObj ? String(staffInput.staff || staffInput.name || '').trim() : String(staffInput || '').trim();
+    const coOpt = String(opts.company || '').trim();
+    const smRec = (isRowObj && staffInput.id && String(staffInput.id).startsWith('stf'))
+      ? staffInput
+      : (rawName ? resolveStaffMember(rawName, coOpt) : null);
+    const staffName = String((smRec && (smRec.name || smRec.staff)) || rawName).trim();
+    const sk = norm(staffName);
+    if (!sk) return null;
+
+    const today = todayISO();
+    const fx = getLbpFxRate();
+    const canSeeDollars = opts.maskDollars !== undefined ? !opts.maskDollars : (typeof canViewPayrollDollarAmounts === 'function' ? canViewPayrollDollarAmounts() : true);
+    const allowedCos = allowedCompanyNames();
+    const coFilterNorm = (!opts.allCompanies && coOpt) ? norm(canonCompany(coOpt)) : '';
+    const matchesScopeCo = coVal => {
+      const c = String(coVal || '').trim();
+      if (c && Array.isArray(allowedCos) && allowedCos.length > 0 && !allowedCos.includes(c)) return false;
+      if (coFilterNorm && c && norm(canonCompany(c)) !== coFilterNorm) return false;
+      return true;
+    };
+
+    const empMap = new Map();
+    ((SEED.records.employments || []).concat((STATE.customRecords && STATE.customRecords.employments) || [])).forEach(e => {
+      if (!e || e.voided) return;
+      if (norm(e.staff || e.name) !== sk) return;
+      if (!matchesScopeCo(e.company)) return;
+      const idK = e.id != null ? String(e.id) : `emp_${empMap.size}`;
+      empMap.set(idK, e);
+    });
+    const rawContracts = Array.from(empMap.values()).sort((a, b) => {
+      const sa = String(a.start_date || a.date || '').slice(0, 10);
+      const sb = String(b.start_date || b.date || '').slice(0, 10);
+      if (sa !== sb) return sa.localeCompare(sb);
+      const ea = String(a.end_date || '9999-12-31').slice(0, 10);
+      const eb = String(b.end_date || '9999-12-31').slice(0, 10);
+      if (ea !== eb) return ea.localeCompare(eb);
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
+    const customSaMap = new Map();
+    ((STATE.customRecords && STATE.customRecords.staff_assignments) || []).forEach(r => {
+      if (r && r.id != null) customSaMap.set(String(r.id), r);
+    });
+    const saMap = new Map();
+    ((SEED.records.staff_assignments || []).concat((STATE.customRecords && STATE.customRecords.staff_assignments) || [])).forEach(sa => {
+      if (!sa || sa.voided) return;
+      if (norm(sa.staff || sa.name) !== sk) return;
+      if (!matchesScopeCo(sa.company)) return;
+      const hasInfo = Boolean(String(sa.role || '').trim() || String(sa.equipment || '').trim());
+      if (!hasInfo) return;
+      const sid = sa.id != null ? String(sa.id) : `sa_${saMap.size}`;
+      saMap.set(sid, customSaMap.get(sid) || sa);
+    });
+    const rawAssigns = Array.from(saMap.values()).sort((a, b) => {
+      const sa = String(a.start_date || a.date || '').slice(0, 10);
+      const sb = String(b.start_date || b.date || '').slice(0, 10);
+      if (sa !== sb) return sa.localeCompare(sb);
+      const aIsCustom = a.source !== 'seed' || customSaMap.has(String(a.id || ''));
+      const bIsCustom = b.source !== 'seed' || customSaMap.has(String(b.id || ''));
+      if (aIsCustom !== bIsCustom) return aIsCustom ? -1 : 1;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+
+    const flRows = ((SEED.records.freelance_entries || []).concat((STATE.customRecords && STATE.customRecords.freelance_entries) || []))
+      .filter(f => f && !f.voided && norm(f.staff || f.name) === sk && matchesScopeCo(f.company));
+
+    const resolveRoleForContract = (e, sDt) => {
+      const directRole = String(e.role || '').trim();
+      if (directRole && !/^General Labour$/i.test(directRole)) return directRole;
+      const saMatches = rawAssigns.filter(sa => {
+        if (e.company && sa.company && norm(canonCompany(sa.company)) !== norm(canonCompany(e.company))) return false;
+        const as = String(sa.start_date || sa.date || '').slice(0, 10);
+        const ae = String(sa.end_date || '').slice(0, 10);
+        return (!as || as <= sDt) && (!ae || ae >= sDt);
+      }).sort((a, b) => {
+        const as = String(a.start_date || a.date || '').slice(0, 10);
+        const bs = String(b.start_date || b.date || '').slice(0, 10);
+        if (as !== bs) return bs.localeCompare(as);
+        const aC = a.source !== 'seed' || customSaMap.has(String(a.id || ''));
+        const bC = b.source !== 'seed' || customSaMap.has(String(b.id || ''));
+        return (bC ? 1 : 0) - (aC ? 1 : 0);
+      });
+      const saHit = saMatches[0] || null;
+      if (saHit && saHit.role) return String(saHit.role).trim();
+      if (directRole) return directRole;
+      if (smRec && smRec.role && !(e.end_date && String(e.end_date).slice(0, 10) < today)) return String(smRec.role).trim();
+      return '';
+    };
+
+    const events = [];
+    const spells = [];
+    const contracts = [];
+    let currentSpell = null;
+    let spellNum = 0;
+    let totalBreakDays = 0;
+    let breaksCount = 0;
+    let rehiresCount = 0;
+    let salaryChangesCount = 0;
+    let roleChangesCount = 0;
+    let coveredUntil = '';
+    let openCovered = false;
+    let lastPkgUsd = null;
+    let lastRoleStr = '';
+    const workedIntervals = [];
+
+    rawContracts.forEach((e, idx) => {
+      const sDate = String(e.start_date || e.date || '').slice(0, 10) || today;
+      const eDate = String(e.end_date || '').slice(0, 10);
+      const ended = e.status === 'Ended' || Boolean(eDate && eDate < today);
+      const effEndForDur = eDate && eDate <= today ? eDate : today;
+      const workedDays = _inclusiveDaysIso(sDate, effEndForDur);
+      const workedLabel = formatTenureSpanDays(workedDays);
+      if (sDate <= effEndForDur && workedDays > 0) workedIntervals.push([sDate, effEndForDur]);
+
+      const isPend = isPendingSalaryEmployment(e);
+      const baseUsd = canSeeDollars ? (isPend ? 0 : empContractMonthlyUsd(e, fx)) : null;
+      const reimbUsd = canSeeDollars ? (isPend ? 0 : empContractReimbUsd(e, fx)) : null;
+      const pkgUsd = canSeeDollars ? (isPend ? 0 : round2((baseUsd || 0) + (reimbUsd || 0))) : null;
+      const payType = e.pay_type || (/Daily/i.test(String(e.type || '')) ? 'Daily' : 'Monthly');
+      const cRole = resolveRoleForContract(e, sDate);
+      const cCat = resolveRoleCategory(cRole, e.role_category || '');
+      const cEquip = String(e.equipment || e.truck || '').trim();
+
+      let gapBeforeDays = 0;
+      let gapBeforeLabel = '';
+      if (idx === 0 || (!openCovered && coveredUntil && sDate > (nextDayISO(coveredUntil) || coveredUntil))) {
+        spellNum++;
+        if (idx > 0 && coveredUntil) {
+          const gFrom = nextDayISO(coveredUntil);
+          const gTo = prevDayISO(sDate);
+          gapBeforeDays = gFrom && gTo ? _inclusiveDaysIso(gFrom, gTo) : 0;
+          gapBeforeLabel = gapBeforeDays > 0 ? formatTenureSpanDays(gapBeforeDays) : '';
+          if (gapBeforeDays > 0) {
+            totalBreakDays += gapBeforeDays;
+            breaksCount++;
+          }
+          rehiresCount++;
+        }
+        currentSpell = {
+          spellNum,
+          startDate: sDate,
+          endDate: eDate,
+          company: e.company || '',
+          isActive: !ended,
+          contracts: [],
+          breakBeforeDays: gapBeforeDays,
+          breakBeforeLabel: gapBeforeLabel
+        };
+        spells.push(currentSpell);
+      } else if (currentSpell) {
+        currentSpell.isActive = currentSpell.isActive || !ended;
+        currentSpell.endDate = currentSpell.isActive ? '' : (!currentSpell.endDate || (eDate && eDate > currentSpell.endDate) ? eDate : currentSpell.endDate);
+      }
+
+      let pkgDeltaUsd = null;
+      let pkgDeltaPct = null;
+      if (idx > 0 && canSeeDollars && lastPkgUsd != null && pkgUsd != null && !isPend) {
+        const diff = round2(pkgUsd - lastPkgUsd);
+        if (Math.abs(diff) > 0.01) {
+          pkgDeltaUsd = diff;
+          pkgDeltaPct = lastPkgUsd > 0 ? round2((diff / lastPkgUsd) * 100) : null;
+          salaryChangesCount++;
+        }
+      }
+      const roleChanged = Boolean(idx > 0 && cRole && lastRoleStr && norm(cRole) !== norm(lastRoleStr));
+      if (roleChanged) roleChangesCount++;
+
+      let evType = 'hired';
+      let badgeLabel = 'Hired · Initial Contract';
+      let badgeTone = 'good';
+      if (idx > 0 && gapBeforeDays > 0) {
+        evType = 'rehired';
+        badgeLabel = `Returned to Work · Spell #${spellNum}`;
+        badgeTone = 'info';
+      } else if (idx > 0 && pkgDeltaUsd != null && pkgDeltaUsd > 0.01) {
+        evType = 'salary_raise';
+        badgeLabel = 'Salary Raise';
+        badgeTone = 'good';
+      } else if (idx > 0 && pkgDeltaUsd != null && pkgDeltaUsd < -0.01) {
+        evType = 'salary_adjustment';
+        badgeLabel = 'Pay Adjusted';
+        badgeTone = 'warn';
+      } else if (roleChanged) {
+        evType = 'role_change';
+        badgeLabel = 'Role Change';
+        badgeTone = 'brass';
+      } else if (idx > 0) {
+        evType = 'contract_renewed';
+        badgeLabel = 'Contract Renewed';
+        badgeTone = 'neutral';
+      }
+
+      const detailParts = [];
+      if (gapBeforeDays > 0) detailParts.push(`Returned after ${gapBeforeLabel} break`);
+      if (roleChanged) detailParts.push(`Role: ${lastRoleStr} to ${cRole}`);
+
+      events.push({
+        sortKey: `${sDate}_1_${String(idx).padStart(3, '0')}`,
+        date: sDate,
+        endDate: eDate,
+        ended,
+        isCurrentPeriod: !ended,
+        eventType: evType,
+        badgeLabel,
+        badgeTone,
+        company: e.company || '',
+        role: cRole,
+        roleCategory: cCat,
+        equipment: cEquip,
+        equipFrom: '',
+        equipTo: '',
+        noteText: String(e.notes || '').trim(),
+        payType,
+        salaryPending: isPend,
+        baseUsd,
+        reimbUsd,
+        pkgUsd,
+        pkgDeltaUsd,
+        pkgDeltaPct,
+        breakDays: gapBeforeDays,
+        breakLabel: gapBeforeLabel,
+        workedDays,
+        workedLabel,
+        spellNum,
+        detail: detailParts.join(' · '),
+        recordTable: 'employments',
+        recordId: e.id || ''
+      });
+
+      if (eDate && (ended || eDate < today)) {
+        const nextAfterEnd = nextDayISO(eDate) || eDate;
+        const coveredByOther = rawContracts.some((other, j) => {
+          if (j === idx) return false;
+          const oS = String(other.start_date || other.date || '').slice(0, 10) || today;
+          const oE = String(other.end_date || '').slice(0, 10);
+          const oEnded = other.status === 'Ended' || Boolean(oE && oE < today);
+          return oS <= nextAfterEnd && (!oEnded || (oE && oE > eDate));
+        });
+        const nextLater = rawContracts.find((other, j) => {
+          if (j === idx) return false;
+          const oS = String(other.start_date || other.date || '').slice(0, 10) || today;
+          return oS > eDate;
+        }) || null;
+        if (!coveredByOther) {
+          const nextS = nextLater ? (String(nextLater.start_date || nextLater.date || '').slice(0, 10) || today) : '';
+          const breakEndRef = nextS ? prevDayISO(nextS) : today;
+          const breakSpanDays = nextS ? _inclusiveDaysIso(nextDayISO(eDate), breakEndRef) : _inclusiveDaysIso(nextDayISO(eDate), today);
+          events.push({
+            sortKey: `${eDate}_3_${String(idx).padStart(3, '0')}`,
+            date: eDate,
+            endDate: eDate,
+            ended: true,
+            isCurrentPeriod: false,
+            eventType: 'stopped_work',
+            badgeLabel: 'Stopped Working',
+            badgeTone: 'muted',
+            company: e.company || '',
+            role: cRole,
+            roleCategory: cCat,
+            equipment: cEquip,
+            payType,
+            salaryPending: false,
+            baseUsd: null,
+            reimbUsd: null,
+            pkgUsd: null,
+            pkgDeltaUsd: null,
+            pkgDeltaPct: null,
+            breakDays: breakSpanDays > 0 ? breakSpanDays : 0,
+            breakLabel: breakSpanDays > 0 ? formatTenureSpanDays(breakSpanDays) : '',
+            workedDays,
+            workedLabel,
+            spellNum,
+            detail: nextS
+              ? `Ended Spell #${spellNum} (${workedLabel} worked) · Break ${formatTenureSpanDays(breakSpanDays)} until ${fmtDateDMY(nextS)}`
+              : `Ended Spell #${spellNum} (${workedLabel} worked)`,
+            recordTable: 'employments',
+            recordId: e.id || ''
+          });
+        }
+      }
+
+      const cSummary = {
+        row: e,
+        startDate: sDate,
+        endDate: eDate,
+        ended,
+        spellNum,
+        role: cRole,
+        roleChanged,
+        payType,
+        salaryPending: isPend,
+        baseUsd,
+        reimbUsd,
+        pkgUsd,
+        pkgDeltaUsd,
+        pkgDeltaPct,
+        gapBeforeDays,
+        gapBeforeLabel,
+        workedDays,
+        workedLabel
+      };
+      contracts.push(cSummary);
+      if (currentSpell) currentSpell.contracts.push(cSummary);
+      if (!ended) openCovered = true;
+      else if (eDate && (!coveredUntil || eDate > coveredUntil)) coveredUntil = eDate;
+      if (!isPend && pkgUsd != null) lastPkgUsd = pkgUsd;
+      if (cRole) lastRoleStr = cRole;
+    });
+
+    // Overlay staff_assignments transitions (mid-contract or standalone role / equipment changes)
+    let prevSaRole = '';
+    let prevSaEq = '';
+    const seenContractRoleSig = new Set(events.filter(ev => ev.recordTable === 'employments').map(ev => `${ev.date}|${norm(ev.role || '')}`));
+    rawAssigns.forEach((sa, sIdx) => {
+      const aStart = String(sa.start_date || sa.date || '').slice(0, 10) || today;
+      const aEnd = String(sa.end_date || '').slice(0, 10);
+      const aEnded = sa.status === 'Ended' || Boolean(aEnd && aEnd < today);
+      const aRole = String(sa.role || '').trim();
+      const aEq = String(sa.equipment || '').trim();
+      const aCat = resolveRoleCategory(aRole, sa.role_category || '');
+      const isCustomSa = sa.source !== 'seed' || customSaMap.has(String(sa.id || ''));
+      const sig = `${aStart}|${norm(aRole)}`;
+      const coveredByContractRole = seenContractRoleSig.has(sig);
+      const roleMoved = Boolean(prevSaRole && aRole && norm(aRole) !== norm(prevSaRole) && !coveredByContractRole);
+      const eqMoved = Boolean(prevSaEq !== aEq && (aEq || prevSaEq));
+      const shouldEmit = isCustomSa
+        ? (!coveredByContractRole || eqMoved || rawContracts.length === 0)
+        : (rawContracts.length === 0 || (roleMoved && !coveredByContractRole));
+      if (shouldEmit && (aRole || aEq)) {
+        if (roleMoved) roleChangesCount++;
+        const lbl = roleMoved ? 'Role Change' : (eqMoved ? 'Equipment Change' : 'Role Assigned');
+        const detParts = [];
+        if (roleMoved) detParts.push(`Role: ${prevSaRole} to ${aRole}`);
+        const hasEquipDiff = Boolean(prevSaEq && aEq && norm(prevSaEq) !== norm(aEq));
+        const hasInitialEquip = Boolean(aEq && !prevSaEq);
+        events.push({
+          sortKey: `${aStart}_2_${String(sIdx).padStart(3, '0')}`,
+          date: aStart,
+          endDate: aEnd,
+          ended: aEnded,
+          isCurrentPeriod: !aEnded,
+          eventType: roleMoved ? 'role_change' : (eqMoved ? 'equipment_change' : 'role_assigned'),
+          badgeLabel: lbl,
+          badgeTone: roleMoved ? 'brass' : 'info',
+          company: sa.company || '',
+          role: aRole,
+          roleCategory: aCat,
+          equipment: aEq,
+          equipFrom: hasEquipDiff ? prevSaEq : '',
+          equipTo: (hasEquipDiff || hasInitialEquip) ? aEq : '',
+          noteText: String(sa.notes || '').trim(),
+          payType: '',
+          salaryPending: false,
+          baseUsd: null,
+          reimbUsd: null,
+          pkgUsd: null,
+          pkgDeltaUsd: null,
+          pkgDeltaPct: null,
+          breakDays: 0,
+          breakLabel: '',
+          workedDays: _inclusiveDaysIso(aStart, aEnd && aEnd <= today ? aEnd : today),
+          workedLabel: formatTenureSpanDays(_inclusiveDaysIso(aStart, aEnd && aEnd <= today ? aEnd : today)),
+          spellNum: 0,
+          detail: detParts.join(' · '),
+          recordTable: 'staff_assignments',
+          recordId: sa.id || ''
+        });
+      }
+      if (aRole) prevSaRole = aRole;
+      prevSaEq = aEq;
+    });
+
+    events.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+
+    const openContracts = contracts.filter(c => !c.ended);
+    const activeContract = openContracts[openContracts.length - 1] || null;
+    const latestContract = activeContract || contracts[contracts.length - 1] || null;
+    const isActive = Boolean(activeContract) || (rawContracts.length === 0 && Boolean(smRec && !smRec.archived && !/^ended$/i.test(String(smRec.status || ''))));
+    const latestEndedContract = !isActive && contracts.length ? contracts[contracts.length - 1] : null;
+    const awaySinceDate = (!isActive && latestEndedContract && latestEndedContract.endDate) ? latestEndedContract.endDate : '';
+    const awaySinceDays = awaySinceDate ? Math.max(0, _inclusiveDaysIso(nextDayISO(awaySinceDate) || awaySinceDate, today)) : 0;
+    const awaySinceLabel = awaySinceDays > 0 ? formatTenureSpanDays(awaySinceDays) : '';
+
+    const openSaLatest = rawAssigns
+      .filter(sa => sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today))
+      .sort((a, b) => {
+        const as = String(a.start_date || a.date || '').slice(0, 10);
+        const bs = String(b.start_date || b.date || '').slice(0, 10);
+        if (as !== bs) return bs.localeCompare(as);
+        const aC = a.source !== 'seed' || customSaMap.has(String(a.id || ''));
+        const bC = b.source !== 'seed' || customSaMap.has(String(b.id || ''));
+        return (bC ? 1 : 0) - (aC ? 1 : 0);
+      })[0]
+      || rawAssigns[rawAssigns.length - 1]
+      || null;
+    const currentRole = String(
+      (smRec && smRec.role && !(smRec.source === 'seed' && smRec._syntheticRole))
+        ? smRec.role
+        : ((openSaLatest && openSaLatest.role) || (latestContract && latestContract.role) || '')
+    ).trim();
+    const currentCategory = resolveRoleCategory(currentRole, (smRec && (smRec.role_category || smRec.worker_category)) || (openSaLatest && openSaLatest.role_category) || '');
+    const currentEquipment = String((smRec && smRec.default_equipment) || (openSaLatest && openSaLatest.equipment) || '').trim();
+
+    const pricedContracts = canSeeDollars ? contracts.filter(c => !c.salaryPending && c.pkgUsd != null && c.pkgUsd > 0) : [];
+    const initialPkgUsd = pricedContracts.length ? pricedContracts[0].pkgUsd : null;
+    const currentPkgUsd = (canSeeDollars && latestContract && !latestContract.salaryPending) ? latestContract.pkgUsd : ((canSeeDollars && pricedContracts.length) ? pricedContracts[pricedContracts.length - 1].pkgUsd : null);
+    const currentBaseUsd = (canSeeDollars && latestContract && !latestContract.salaryPending) ? latestContract.baseUsd : null;
+    const currentReimbUsd = (canSeeDollars && latestContract && !latestContract.salaryPending) ? latestContract.reimbUsd : null;
+    const netGrowthUsd = (canSeeDollars && initialPkgUsd != null && currentPkgUsd != null) ? round2(currentPkgUsd - initialPkgUsd) : null;
+    const netGrowthPct = (canSeeDollars && netGrowthUsd != null && initialPkgUsd > 0) ? round2((netGrowthUsd / initialPkgUsd) * 100) : null;
+    const mergedIntervals = [];
+    workedIntervals.slice().sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1])).forEach(iv => {
+      const prev = mergedIntervals[mergedIntervals.length - 1];
+      const nextAfterPrev = prev ? (nextDayISO(prev[1]) || prev[1]) : '';
+      if (prev && iv[0] <= nextAfterPrev) {
+        if (iv[1] > prev[1]) prev[1] = iv[1];
+      } else {
+        mergedIntervals.push([iv[0], iv[1]]);
+      }
+    });
+    const mergedActiveDays = mergedIntervals.reduce((s, iv) => s + _inclusiveDaysIso(iv[0], iv[1]), 0);
+    const activeTenureDays = mergedActiveDays > 0 ? mergedActiveDays : (rawAssigns.length ? _inclusiveDaysIso(String(rawAssigns[0].start_date || rawAssigns[0].date || today).slice(0, 10), today) : 0);
+
+    return {
+      staffName,
+      staffId: smRec ? String(smRec.id || '') : '',
+      primaryCompany: String((latestContract && latestContract.row && latestContract.row.company) || (smRec && smRec.company) || coOpt || '').trim(),
+      staffRecord: smRec || null,
+      contractsCount: contracts.length,
+      contracts,
+      assignments: rawAssigns,
+      spells,
+      events,
+      summary: {
+        isActive,
+        currentSpellNum: spellNum || (isActive ? 1 : 0),
+        spellsCount: spells.length,
+        contractsCount: contracts.length,
+        rehiresCount,
+        breaksCount,
+        totalBreakDays,
+        totalBreakLabel: formatTenureSpanDays(totalBreakDays),
+        activeTenureDays,
+        activeTenureLabel: formatTenureSpanDays(activeTenureDays),
+        firstStartDate: contracts.length ? contracts[0].startDate : (rawAssigns.length ? String(rawAssigns[0].start_date || rawAssigns[0].date || '').slice(0, 10) : ''),
+        awaySinceDate,
+        awaySinceDays,
+        awaySinceLabel,
+        currentRole,
+        currentCategory,
+        currentEquipment,
+        canSeeDollars,
+        initialPkgUsd,
+        currentPkgUsd,
+        currentPayType: latestContract ? latestContract.payType : 'Monthly',
+        currentBaseUsd,
+        currentReimbUsd,
+        netGrowthUsd,
+        netGrowthPct,
+        salaryChangesCount,
+        roleChangesCount,
+        freelanceCount: flRows.length,
+        freelanceHours: round2(flRows.reduce((s, f) => s + Number(f.hours || 0), 0)),
+        latestContract: latestContract ? latestContract.row : null,
+        latestEndedContract: latestEndedContract ? latestEndedContract.row : null
+      }
+    };
+  }
+  if (typeof window !== 'undefined') window.__mfgBuildStaffCareerTimeline = buildStaffCareerTimeline;
+
+  function renderStaffCareerSectionHtml(key, row, opts = {}) {
+    if (!row || !['staff_members', 'employments', 'staff_assignments'].includes(key)) return '';
+    const staffName = String(row.staff || row.name || '').trim();
+    if (!staffName) return '';
+    const tl = buildStaffCareerTimeline(key === 'staff_members' ? row : staffName, {
+      allCompanies: key === 'staff_members',
+      company: key === 'staff_members' ? '' : (row.company || '')
+    });
+    if (!tl) return '';
+
+    const s = tl.summary;
+    const isWordOnly = Boolean(opts.isInspWordOnly);
+    const canSeeDollars = Boolean(s.canSeeDollars);
+    const canChangeRole = !row.voided && !isWordOnly && (canModifyRecord() || canEnterForm('staffassignment'));
+    const canChangeSalary = !row.voided && !isWordOnly && canSeeDollars && (canModifyRecord() || canEnterForm('employment'));
+    const canStopOrRehire = !row.voided && !isWordOnly && (canModifyRecord() || canEnterForm('employment'));
+    const sortDesc = Boolean(STATE && STATE.careerSortDesc);
+    const evList = sortDesc ? tl.events.slice().reverse() : tl.events.slice();
+    const roleCtx = getStaffRoleModifyContext(tl.staffRecord || row, tl.primaryCompany || row.company || '');
+
+    const hdrBadge = s.spellsCount > 1
+      ? `${fmtNum(s.spellsCount, 0)} Spells · ${fmtNum(s.rehiresCount, 0)} ${s.rehiresCount === 1 ? 'Return' : 'Returns'}`
+      : (s.contractsCount > 0 ? `${fmtNum(tl.events.length, 0)} ${tl.events.length === 1 ? 'Milestone' : 'Milestones'}` : 'Profile Active');
+
+    const statusTitle = s.isActive
+      ? (s.spellsCount > 1 ? `Active · Spell #${s.currentSpellNum}` : 'Active')
+      : (s.awaySinceDate ? `Stopped ${fmtDateDMY(s.awaySinceDate)}` : 'Ended');
+    const statusSub = s.isActive
+      ? (s.firstStartDate ? `Since ${fmtDateDMY(s.firstStartDate)}` : 'No contract dates')
+      : (s.awaySinceLabel ? `Away ${s.awaySinceLabel}` : 'Inactive');
+
+    const pkgValStr = !canSeeDollars
+      ? 'Restricted'
+      : (s.currentPkgUsd != null ? `${fmtUSD(s.currentPkgUsd, 2)}${s.currentPayType === 'Daily' ? '/d' : '/mo'}` : 'Not Set');
+    const pkgSubStr = !canSeeDollars
+      ? 'Amounts masked'
+      : (s.currentBaseUsd != null
+          ? (s.currentReimbUsd > 0 ? `Base ${fmtUSD(s.currentBaseUsd, 2)} + Reimb. ${fmtUSD(s.currentReimbUsd, 2)}` : `${s.currentPayType || 'Monthly'} Base`)
+          : 'No active salary contract');
+
+    const tenureSubStr = s.breaksCount > 0
+      ? `${fmtNum(s.spellsCount, 0)} spells · ${s.totalBreakLabel} away`
+      : (s.freelanceCount > 0 ? `${fmtNum(s.freelanceCount, 0)} freelance logs` : 'Continuous service');
+
+    let growthValStr = 'Restricted';
+    let growthSubStr = `${fmtNum(s.roleChangesCount, 0)} role ${s.roleChangesCount === 1 ? 'change' : 'changes'}`;
+    if (canSeeDollars) {
+      if (s.netGrowthUsd != null && Math.abs(s.netGrowthUsd) > 0.01) {
+        growthValStr = `${s.netGrowthUsd > 0 ? '+' : '-'}${fmtUSD(Math.abs(s.netGrowthUsd), 2)}`;
+        growthSubStr = `${s.netGrowthPct != null ? `${s.netGrowthPct > 0 ? '+' : ''}${fmtNum(s.netGrowthPct, 1)}% · ` : ''}${fmtNum(s.salaryChangesCount, 0)} pay · ${fmtNum(s.roleChangesCount, 0)} role`;
+      } else {
+        growthValStr = s.roleChangesCount > 0 ? `${fmtNum(s.roleChangesCount, 0)} Role ${s.roleChangesCount === 1 ? 'Change' : 'Changes'}` : 'Initial Rate';
+        growthSubStr = `${fmtNum(s.salaryChangesCount, 0)} salary ${s.salaryChangesCount === 1 ? 'change' : 'changes'}`;
+      }
+    }
+
+    const rowHtml = evList.map(ev => {
+      const evToneCls = ev.badgeTone === 'good'
+        ? 'badge-ok'
+        : (ev.badgeTone === 'info' ? 'badge-info' : (ev.badgeTone === 'warn' ? 'badge-warn' : (ev.badgeTone === 'brass' ? 'badge-brass' : 'badge-muted')));
+      const periodStr = ev.eventType === 'stopped_work'
+        ? `<span data-i18n-audit="1">${esc(fmtDateDMY(ev.date))}</span>`
+        : `<span data-i18n-audit="1">${esc(fmtDateDMY(ev.date))}${ev.endDate ? ` to ${esc(fmtDateDMY(ev.endDate))}` : (ev.isCurrentPeriod ? ' to Present' : '')}</span>`;
+      let compHtml = '<span class="mu cell-empty">—</span>';
+      if (ev.recordTable === 'employments' && ev.eventType !== 'stopped_work') {
+        if (!canSeeDollars) {
+          compHtml = '<span class="mu">Restricted</span>';
+        } else if (ev.salaryPending) {
+          compHtml = '<span class="badge badge-warn">Salary Pending</span>';
+        } else if (ev.pkgUsd != null) {
+          const deltaHtml = (ev.pkgDeltaUsd != null && Math.abs(ev.pkgDeltaUsd) > 0.01)
+            ? `<div class="career-sub-meta ${ev.pkgDeltaUsd > 0 ? 'is-up' : 'is-down'}">${ev.pkgDeltaUsd > 0 ? '+' : '-'}${fmtUSD(Math.abs(ev.pkgDeltaUsd), 2)}${ev.pkgDeltaPct != null ? ` (${ev.pkgDeltaPct > 0 ? '+' : ''}${fmtNum(ev.pkgDeltaPct, 1)}%)` : ''}</div>`
+            : '';
+          const bkHtml = ev.reimbUsd > 0 ? `<div class="career-sub-meta">Base ${fmtUSD(ev.baseUsd, 2)} + ${fmtUSD(ev.reimbUsd, 2)}</div>` : '';
+          compHtml = `<strong>${fmtUSD(ev.pkgUsd, 2)}${ev.payType === 'Daily' ? '/d' : '/mo'}</strong>${deltaHtml}${bkHtml}`;
+        }
+      }
+      const roleEquipHtml = (ev.role || ev.equipment)
+        ? `${ev.role ? `<div><b>${esc(ev.role)}</b></div>` : ''}${ev.equipment ? `<div class="career-sub-meta" data-no-i18n="1">${esc(ev.equipment)}</div>` : ''}`
+        : '<span class="mu cell-empty">—</span>';
+      let tenureHtml = '<span class="mu cell-empty">—</span>';
+      if (ev.eventType === 'rehired' && ev.breakLabel) {
+        tenureHtml = `<span class="badge badge-warn">Returned after ${esc(ev.breakLabel)}</span><div class="career-sub-meta">Worked ${esc(ev.workedLabel)}</div>`;
+      } else if (ev.eventType === 'stopped_work') {
+        tenureHtml = ev.breakLabel
+          ? `<span class="badge badge-muted">${esc(ev.breakLabel)} away</span><div class="career-sub-meta">Spell #${ev.spellNum}: ${esc(ev.workedLabel)}</div>`
+          : `<span class="career-sub-meta">Worked ${esc(ev.workedLabel)}</span>`;
+      } else if (ev.workedLabel) {
+        tenureHtml = `<span data-i18n-audit="1">${esc(ev.workedLabel)}</span>${ev.spellNum ? `<div class="career-sub-meta">Spell #${ev.spellNum}</div>` : ''}`;
+      }
+      const canOpenEdit = Boolean(ev.recordTable && ev.recordId);
+      const editBtn = canOpenEdit
+        ? `<button type="button" class="btn btn-sm" data-rel-key="${esc(ev.recordTable)}" data-rel-val="${esc(ev.recordId)}">Inspect</button>`
+        : '<span class="mu cell-empty">—</span>';
+      const unitMetaHtml = ev.equipTo
+        ? `<div class="career-sub-meta"><span data-i18n-audit="1">Unit</span>: <span data-no-i18n="1">${esc(ev.equipFrom ? `${ev.equipFrom} / ${ev.equipTo}` : ev.equipTo)}</span></div>`
+        : '';
+      const noteMetaHtml = ev.noteText
+        ? `<div class="career-sub-meta" data-no-i18n="1">${esc(ev.noteText)}</div>`
+        : '';
+      return `
+        <tr class="${ev.ended ? 'is-ended-row' : ''}">
+          <td class="mono career-col-date"><div>${periodStr}</div>${ev.detail ? `<div class="career-sub-meta">${esc(ev.detail)}</div>` : ''}${unitMetaHtml}${noteMetaHtml}</td>
+          <td><span class="badge ${evToneCls}">${esc(ev.badgeLabel)}</span></td>
+          <td>${ev.company ? coBadge(ev.company) : '<span class="mu cell-empty">—</span>'}</td>
+          <td>${roleEquipHtml}</td>
+          <td class="r">${compHtml}</td>
+          <td>${tenureHtml}</td>
+          <td class="r">${editBtn}</td>
+        </tr>
+      `;
+    }).join('');
+
+    return `
+      <div class="pa-subgrid-box career-box" id="inspStaffCareerBox" style="margin-bottom:14px">
+        <div class="pa-subgrid-hdr">
+          <div>
+            <strong>${ic('history')} <span>Career, Compensation &amp; Tenure History</span></strong>
+            <span class="pa-subgrid-sub">Chronological record of contract spells, salary changes, role transitions, work stoppages, and returns to work for <b>${esc(tl.staffName)}</b>.</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="badge badge-brass">${esc(hdrBadge)}</span>
+            <button type="button" class="btn btn-sm" id="inspCareerSortToggle" data-ui-tip="Toggle timeline sort order">${ic('swap')} <span>${sortDesc ? 'Newest First' : 'Chronological'}</span></button>
+            ${canChangeRole ? `<button type="button" class="btn btn-outline-bar btn-sm" id="inspCareerRoleBtn">${ic('staffassignment')} <span>Change Role</span></button>` : ''}
+            ${canChangeSalary ? `<button type="button" class="btn btn-outline-bar btn-sm" id="inspCareerSalaryBtn">${ic('employments')} <span>Change Salary / Renew</span></button>` : ''}
+            ${canStopOrRehire && s.isActive && s.contractsCount > 0 ? `<button type="button" class="btn btn-outline-bar btn-sm" id="inspCareerStopBtn">${ic('pause')} <span>Record Stopped Work</span></button>` : ''}
+            ${canStopOrRehire && !s.isActive && s.contractsCount > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="inspCareerRehireBtn">${ic('plus')} <span>Return to Work (Rehire)</span></button>` : ''}
+          </div>
+        </div>
+
+        <div class="career-kpi-strip">
+          <div class="career-kpi-card">
+            <small>Tenure Status</small>
+            <b><span class="badge ${s.isActive ? 'badge-ok' : 'badge-muted'}">${esc(statusTitle)}</span></b>
+            <span>${esc(statusSub)}</span>
+          </div>
+          <div class="career-kpi-card">
+            <small>Current Role</small>
+            <b>${esc(s.currentRole || 'Unset')}</b>
+            <span>${esc(s.currentCategory || 'Site & Operations')}${s.currentEquipment ? ` · ${esc(s.currentEquipment)}` : ''}</span>
+          </div>
+          <div class="career-kpi-card">
+            <small>Current Package</small>
+            <b>${esc(pkgValStr)}</b>
+            <span>${esc(pkgSubStr)}</span>
+          </div>
+          <div class="career-kpi-card">
+            <small>Active Tenure</small>
+            <b>${esc(s.activeTenureLabel || '0d')}</b>
+            <span>${esc(tenureSubStr)}</span>
+          </div>
+          <div class="career-kpi-card">
+            <small>Progression</small>
+            <b>${esc(growthValStr)}</b>
+            <span>${esc(growthSubStr)}</span>
+          </div>
+        </div>
+
+        ${canChangeRole ? `
+          <div class="career-inline-drawer" id="inspCareerRoleDrawer" hidden>
+            <div class="career-inline-head">
+              <strong>Update Role &amp; Assigned Equipment</strong>
+              <span>Sets current role on Staff Profile, closes any older active assignment cleanly, and preserves history.</span>
+            </div>
+            <div class="form-grid-3">
+              <div class="form-field">
+                <label for="inspCareerRoleInp">New Role *</label>
+                <input type="text" id="inspCareerRoleInp" list="dl_insp_roles" value="${esc(s.currentRole)}" placeholder="Select or type role..." autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="inspCareerEquipInp">Assigned Equipment</label>
+                <input type="text" id="inspCareerEquipInp" list="dl_insp_equip" value="${esc(s.currentEquipment)}" placeholder="Optional truck or machine..." autocomplete="off">
+              </div>
+              <div class="form-field">
+                <label for="inspCareerRoleDateInp">Role Effective From *</label>
+                <input type="date" id="inspCareerRoleDateInp" value="${esc(roleCtx.defaultEffFrom || todayISO())}">
+              </div>
+              <div class="form-field span-3">
+                <label for="inspCareerRoleNoteInp">Transition Note</label>
+                <input type="text" id="inspCareerRoleNoteInp" value="" placeholder="Optional reason or promotion note...">
+              </div>
+            </div>
+            <div class="career-inline-foot">
+              <button type="button" class="btn btn-sm" id="inspCareerRoleCancelBtn">Cancel</button>
+              <button type="button" class="btn btn-primary btn-sm" id="inspCareerRoleSaveBtn">Save Role</button>
+            </div>
+          </div>
+        ` : ''}
+
+        ${canStopOrRehire && s.isActive && s.contractsCount > 0 ? `
+          <div class="career-inline-drawer is-stop" id="inspCareerStopDrawer" hidden>
+            <div class="career-inline-head">
+              <strong>Record Work Stoppage (End Active Contract)</strong>
+              <span>Closes the active contract and role assignment on Last Working Day. You can rehire later when returning to work.</span>
+            </div>
+            <div class="form-grid-3">
+              <div class="form-field">
+                <label for="inspCareerStopDateInp">Last Working Day *</label>
+                <input type="date" id="inspCareerStopDateInp" value="${esc(todayISO())}">
+              </div>
+              <div class="form-field span-2">
+                <label for="inspCareerStopNoteInp">Reason / Notes</label>
+                <input type="text" id="inspCareerStopNoteInp" value="" placeholder="e.g. Seasonal leave, Resigned, Project ended...">
+              </div>
+            </div>
+            <div class="career-inline-foot">
+              <button type="button" class="btn btn-sm" id="inspCareerStopCancelBtn">Cancel</button>
+              <button type="button" class="btn btn-danger-outline btn-sm" id="inspCareerStopSaveBtn">Confirm Stop Work</button>
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="table-wrap" style="max-height:310px;overflow:auto">
+          <table class="ledger-table career-timeline-table">
+            <thead>
+              <tr>
+                <th>Date / Period</th>
+                <th>Milestone</th>
+                <th>Co.</th>
+                <th>Role &amp; Equipment</th>
+                <th class="r">Package &amp; Change</th>
+                <th>Tenure / Break</th>
+                <th class="r">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${evList.length ? rowHtml : emptyRow(7, 'No employment contracts or role transitions logged yet')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  function wireStaffCareerSection(bodyEl, key, row, opts = {}) {
+    const box = $('inspStaffCareerBox');
+    if (!box || !bodyEl) return;
+    const tl = buildStaffCareerTimeline(key === 'staff_members' ? row : String(row.staff || row.name || ''), {
+      allCompanies: key === 'staff_members',
+      company: key === 'staff_members' ? '' : (row.company || '')
+    });
+    if (!tl) return;
+    const staffName = tl.staffName;
+    const targetCo = tl.primaryCompany || row.company || defaultEntryCompany() || '';
+
+    const sortBtn = $('inspCareerSortToggle');
+    if (sortBtn) {
+      sortBtn.addEventListener('click', () => {
+        STATE.careerSortDesc = !STATE.careerSortDesc;
+        showRecordInspector(key, row.id || row.name || staffName, {
+          fromCrumbIdx: STATE.inspectorHistory.length - 1,
+          tab: (opts && opts.activeTab) || 'general',
+          preserveScroll: true
+        });
+      });
+    }
+
+    const roleBtn = $('inspCareerRoleBtn');
+    const roleDrawer = $('inspCareerRoleDrawer');
+    const roleCancelBtn = $('inspCareerRoleCancelBtn');
+    const roleSaveBtn = $('inspCareerRoleSaveBtn');
+    const stopBtn = $('inspCareerStopBtn');
+    const stopDrawer = $('inspCareerStopDrawer');
+    const stopCancelBtn = $('inspCareerStopCancelBtn');
+    const stopSaveBtn = $('inspCareerStopSaveBtn');
+
+    if (roleBtn && roleDrawer) {
+      roleBtn.addEventListener('click', () => {
+        if (stopDrawer) stopDrawer.hidden = true;
+        roleDrawer.hidden = !roleDrawer.hidden;
+        if (!roleDrawer.hidden && $('inspCareerRoleInp')) {
+          $('inspCareerRoleInp').focus();
+        }
+      });
+    }
+    if (roleCancelBtn && roleDrawer) {
+      roleCancelBtn.addEventListener('click', () => { roleDrawer.hidden = true; });
+    }
+
+    if (stopBtn && stopDrawer) {
+      stopBtn.addEventListener('click', () => {
+        if (roleDrawer) roleDrawer.hidden = true;
+        stopDrawer.hidden = !stopDrawer.hidden;
+        if (!stopDrawer.hidden && $('inspCareerStopDateInp')) {
+          $('inspCareerStopDateInp').focus();
+        }
+      });
+    }
+    if (stopCancelBtn && stopDrawer) {
+      stopCancelBtn.addEventListener('click', () => { stopDrawer.hidden = true; });
+    }
+
+    const salaryBtn = $('inspCareerSalaryBtn');
+    if (salaryBtn) {
+      salaryBtn.addEventListener('click', () => {
+        const lc = tl.summary.latestContract;
+        closeRecordInspector({ restoreFocus: false });
+        openEntryModal('employment', {
+          staff: staffName,
+          role: tl.summary.currentRole || (lc && lc.role) || '',
+          co: targetCo,
+          samePerson: true,
+          _careerSalaryChange: true,
+          prevContract: lc || null
+        });
+      });
+    }
+
+    const rehireBtn = $('inspCareerRehireBtn');
+    if (rehireBtn) {
+      rehireBtn.addEventListener('click', () => {
+        const lec = tl.summary.latestEndedContract || tl.summary.latestContract;
+        closeRecordInspector({ restoreFocus: false });
+        openEntryModal('employment', {
+          staff: staffName,
+          role: tl.summary.currentRole || (lec && lec.role) || '',
+          co: targetCo,
+          samePerson: true,
+          _careerRehire: true,
+          awaySinceDate: tl.summary.awaySinceDate || '',
+          awaySinceLabel: tl.summary.awaySinceLabel || '',
+          nextSpellNum: (tl.summary.spellsCount || 0) + 1,
+          prevContract: lec || null
+        });
+      });
+    }
+
+    if (roleSaveBtn && roleDrawer) {
+      let roleBusy = false;
+      roleSaveBtn.addEventListener('click', async () => {
+        if (roleBusy) return;
+        if (!(canModifyRecord() || canEnterForm('staffassignment')) || canModifyTextOnly()) return;
+        const nextRole = String(($('inspCareerRoleInp') && $('inspCareerRoleInp').value) || '').trim();
+        const nextEq = String(($('inspCareerEquipInp') && $('inspCareerEquipInp').value) || '').trim();
+        const effFrom = String(($('inspCareerRoleDateInp') && $('inspCareerRoleDateInp').value) || todayISO()).trim().slice(0, 10);
+        const note = String(($('inspCareerRoleNoteInp') && $('inspCareerRoleNoteInp').value) || '').trim();
+        if (!nextRole) {
+          toast('Role is required.', 'err');
+          return;
+        }
+        if (!isValidStrictIsoCalendarDate(effFrom)) {
+          toast('Role Effective From must be a valid calendar YYYY-MM-DD date.', 'err');
+          return;
+        }
+        const smOrigRef = tl.staffRecord || resolveStaffMember(staffName, targetCo);
+        if (!smOrigRef) {
+          toast('Staff profile not found for this record.', 'err');
+          return;
+        }
+        roleBusy = true;
+        roleSaveBtn.disabled = true;
+        const origSm = Object.assign({}, smOrigRef);
+        const smTarget = Object.assign({}, origSm);
+        const shouldPost = hasServerApi() && !isDemoScopeActive() && !window.__fastInspectorModifyTest;
+        const rbSnap = shouldPost ? _captureLedgerAndGeoRollbackSnap(['staff_members', 'staff_assignments', 'employments', 'staff_roles'], false) : null;
+        try {
+          const who = (activeUser() && activeUser().email) || '';
+          const modAt = nextMonotonicIsoForRecord(origSm, smTarget);
+          const nextCat = resolveRoleCategory(nextRole, smTarget.role_category || smTarget.worker_category || 'Site & Operations') || 'Site & Operations';
+          Object.assign(smTarget, {
+            role: nextRole,
+            role_category: nextCat,
+            worker_category: nextCat,
+            default_equipment: nextEq,
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: modAt
+          });
+          if (!Array.isArray(STATE.customRecords.staff_members)) STATE.customRecords.staff_members = [];
+          const ci = STATE.customRecords.staff_members.findIndex(x => x && String(x.id) === String(smTarget.id));
+          if (ci >= 0) Object.assign(STATE.customRecords.staff_members[ci], smTarget);
+          else STATE.customRecords.staff_members.unshift(Object.assign({}, smTarget));
+
+          const extraPosts = [];
+          const preCareerRoleRec = resolveStaffRole(nextRole);
+          const ensuredCareerRoleRec = ensureRoleInRegistry(nextRole, nextCat, nextEq);
+          if (!preCareerRoleRec && ensuredCareerRoleRec && ensuredCareerRoleRec.id) {
+            if (rbSnap && typeof rbSnap.dropOnRestore === 'function') rbSnap.dropOnRestore('staff_roles', ensuredCareerRoleRec.id);
+            extraPosts.push(['staff_roles', Object.assign({}, ensuredCareerRoleRec)]);
+          }
+          syncStaffRoleAndEquipmentOnSave({
+            crKey: 'staff_members',
+            record: smTarget,
+            origRow: origSm,
+            isNew: false,
+            effectiveFrom: effFrom,
+            note,
+            extraApiPosts: extraPosts,
+            rollbackSnap: rbSnap
+          });
+          applyCustomRecordsToSeed();
+          stampBatchModifiedAt(extraPosts, 'staff_members', smTarget);
+
+          if (shouldPost) {
+            const mainRes = await postRecordToLocalApi('staff_members', Object.assign({}, smTarget), { deferRender: true });
+            if (isServerRejectRes(mainRes)) {
+              const msg = await extractServerRejectMsg(mainRes, 'Could not update staff role.');
+              if (rbSnap) rbSnap.restore(msg);
+              showRecordInspector(key, row.id || row.name || staffName, {
+                fromCrumbIdx: STATE.inspectorHistory.length - 1,
+                tab: (opts && opts.activeTab) || 'general',
+                preserveScroll: true
+              });
+              return;
+            }
+            if (mainRes && mainRes.shellOutdated) {
+              enqueuePending426Pairs(extraPosts);
+              setPendingCloudPush(true);
+            } else if (extraPosts.length) {
+              const exRes = await postRecordPairsChunked(extraPosts, 8, { deferRender: true });
+              if (isServerRejectRes(exRes)) {
+                await rollbackRecordListOnServer(exRes && exRes.postedResults);
+                await rollbackRecordOnServer(mainRes);
+                const msg = await extractServerRejectMsg(exRes, 'Could not sync role history.');
+                if (rbSnap) rbSnap.restore(msg);
+                showRecordInspector(key, row.id || row.name || staffName, {
+                  fromCrumbIdx: STATE.inspectorHistory.length - 1,
+                  tab: (opts && opts.activeTab) || 'general',
+                  preserveScroll: true
+                });
+                return;
+              }
+            }
+          }
+          saveLocalAuthAndRecords();
+          renderApp();
+          if (shouldPost) syncWithCloud(true);
+          toast(`Role updated to ${nextRole} from ${fmtDateDMY(effFrom)}.`, 'ok');
+          showRecordInspector(key, row.id || row.name || staffName, {
+            fromCrumbIdx: STATE.inspectorHistory.length - 1,
+            tab: (opts && opts.activeTab) || 'general',
+            preserveScroll: true
+          });
+        } finally {
+          roleBusy = false;
+          if (roleSaveBtn && roleSaveBtn.isConnected) roleSaveBtn.disabled = false;
+        }
+      });
+    }
+
+    if (stopSaveBtn && stopDrawer) {
+      let stopBusy = false;
+      stopSaveBtn.addEventListener('click', async () => {
+        if (stopBusy) return;
+        if (!(canModifyRecord() || canEnterForm('employment')) || canModifyTextOnly()) return;
+        const stopDate = String(($('inspCareerStopDateInp') && $('inspCareerStopDateInp').value) || '').trim().slice(0, 10);
+        const stopReason = String(($('inspCareerStopNoteInp') && $('inspCareerStopNoteInp').value) || '').trim();
+        if (!isValidStrictIsoCalendarDate(stopDate)) {
+          toast('Last Working Day must be a valid calendar YYYY-MM-DD date.', 'err');
+          return;
+        }
+        const today = todayISO();
+        const openEmpContracts = tl.contracts
+          .filter(c => !c.ended && (!targetCo || !c.row.company || norm(canonCompany(c.row.company)) === norm(canonCompany(targetCo))))
+          .map(c => c.row);
+        if (!openEmpContracts.length) {
+          toast('No active employment contract to end.', 'err');
+          return;
+        }
+        const tooEarly = openEmpContracts.find(e => String(e.start_date || e.date || '').slice(0, 10) > stopDate);
+        if (tooEarly) {
+          toast(`Last Working Day cannot be before contract start date (${fmtDateDMY(tooEarly.start_date || tooEarly.date)}).`, 'err');
+          return;
+        }
+        stopBusy = true;
+        stopSaveBtn.disabled = true;
+        const shouldPost = hasServerApi() && !isDemoScopeActive() && !window.__fastInspectorModifyTest;
+        const rbSnap = shouldPost ? _captureLedgerAndGeoRollbackSnap(['employments', 'staff_assignments', 'staff_members'], false) : null;
+        try {
+          const who = (activeUser() && activeUser().email) || '';
+          const postPairs = [];
+          if (!Array.isArray(STATE.customRecords.employments)) STATE.customRecords.employments = [];
+          openEmpContracts.forEach(empOrig => {
+            const empRow = Object.assign({}, empOrig);
+            const nextNotes = stopReason
+              ? (empRow.notes ? `${String(empRow.notes).trim()} · Stopped work: ${stopReason}` : `Stopped work: ${stopReason}`)
+              : empRow.notes;
+            Object.assign(empRow, {
+              end_date: stopDate,
+              status: 'Ended',
+              _reopenedExplicitly: false,
+              notes: nextNotes || '',
+              same_person_confirmed: true,
+              modified_by: who,
+              modified_at: nextMonotonicIsoForRecord(empRow)
+            });
+            const ci = STATE.customRecords.employments.findIndex(x => x && String(x.id) === String(empRow.id));
+            if (ci >= 0) Object.assign(STATE.customRecords.employments[ci], empRow);
+            else STATE.customRecords.employments.unshift(Object.assign({}, empRow));
+            postPairs.push(['employments', Object.assign({}, empRow)]);
+          });
+
+          if (!Array.isArray(STATE.customRecords.staff_assignments)) STATE.customRecords.staff_assignments = [];
+          const openSas = (SEED.records.staff_assignments || []).concat(STATE.customRecords.staff_assignments || [])
+            .filter(sa => sa && !sa.voided && sa.source !== 'seed'
+              && norm(sa.staff) === norm(staffName)
+              && (!targetCo || !sa.company || norm(canonCompany(sa.company)) === norm(canonCompany(targetCo)))
+              && sa.status !== 'Ended'
+              && (!sa.end_date || String(sa.end_date).slice(0, 10) >= stopDate));
+          const seenSa = new Set();
+          openSas.forEach(saOrig => {
+            const sid = String(saOrig.id || '');
+            if (!sid || seenSa.has(sid)) return;
+            seenSa.add(sid);
+            const sa = Object.assign({}, saOrig);
+            const saStart = String(sa.start_date || sa.date || '').slice(0, 10);
+            if (saStart && saStart > stopDate) return;
+            Object.assign(sa, {
+              end_date: stopDate,
+              status: 'Ended',
+              same_person_confirmed: true,
+              modified_by: who,
+              modified_at: nextMonotonicIsoForRecord(sa)
+            });
+            const ci = STATE.customRecords.staff_assignments.findIndex(x => x && String(x.id) === sid);
+            if (ci >= 0) Object.assign(STATE.customRecords.staff_assignments[ci], sa);
+            else STATE.customRecords.staff_assignments.push(Object.assign({}, sa));
+            postPairs.push(['staff_assignments', Object.assign({}, sa)]);
+          });
+
+          applyCustomRecordsToSeed();
+          if (shouldPost && postPairs.length) {
+            const [firstPair, ...restPairs] = postPairs;
+            const res1 = await postRecordToLocalApi(firstPair[0], firstPair[1], { deferRender: true });
+            if (isServerRejectRes(res1)) {
+              const msg = await extractServerRejectMsg(res1, 'Could not record work stoppage.');
+              if (rbSnap) rbSnap.restore(msg);
+              showRecordInspector(key, row.id || row.name || staffName, {
+                fromCrumbIdx: STATE.inspectorHistory.length - 1,
+                tab: (opts && opts.activeTab) || 'general',
+                preserveScroll: true
+              });
+              return;
+            }
+            if (res1 && res1.shellOutdated) {
+              enqueuePending426Pairs(restPairs);
+              setPendingCloudPush(true);
+            } else if (restPairs.length) {
+              const res2 = await postRecordPairsChunked(restPairs, 8, { deferRender: true });
+              if (isServerRejectRes(res2)) {
+                await rollbackRecordListOnServer(res2 && res2.postedResults);
+                await rollbackRecordOnServer(res1);
+                const msg = await extractServerRejectMsg(res2, 'Could not sync stopped-work records.');
+                if (rbSnap) rbSnap.restore(msg);
+                showRecordInspector(key, row.id || row.name || staffName, {
+                  fromCrumbIdx: STATE.inspectorHistory.length - 1,
+                  tab: (opts && opts.activeTab) || 'general',
+                  preserveScroll: true
+                });
+                return;
+              }
+            }
+          }
+          saveLocalAuthAndRecords();
+          renderApp();
+          if (shouldPost) syncWithCloud(true);
+          toast(`Recorded work stoppage on ${fmtDateDMY(stopDate)}.`, 'ok');
+          showRecordInspector(key, row.id || row.name || staffName, {
+            fromCrumbIdx: STATE.inspectorHistory.length - 1,
+            tab: (opts && opts.activeTab) || 'general',
+            preserveScroll: true
+          });
+        } finally {
+          stopBusy = false;
+          if (stopSaveBtn && stopSaveBtn.isConnected) stopSaveBtn.disabled = false;
+        }
+      });
+    }
   }
 
   const SHIFT_DAY_SHORT_NAMES = { '0': 'Sun', '1': 'Mon', '2': 'Tue', '3': 'Wed', '4': 'Thu', '5': 'Fri', '6': 'Sat' };
@@ -56691,6 +58195,627 @@
     return _PAYROLL_INTEL_CACHE;
   }
 
+  // Which perks carry an amount on any Policy & Perks Group, and whether any company has posted perk months
+  // (memoized with the work-schedule memo). `sig` goes into the payroll caches only while either exists, so
+  // payroll caches are untouched until an amount is set.
+  function _getPerkPayIndex() {
+    const memo = _getWsPolicyMemo();
+    if (memo.perkPay) return memo.perkPay;
+    const rated = new Set();
+    let earliest = '';
+    const bounds = [];
+    (memo.ws.policyGroups || []).forEach(g => {
+      if (!g || !Array.isArray(g.perk_rates) || !g.perk_rates.length) return;
+      normalizePerkRateList(g.perk_rates).forEach(r => {
+        bounds.push(r.start_date);
+        if (r.end_date) bounds.push(shiftIsoDateByDays(r.end_date, 1));
+        if (g.voided || !isCashPerk(r.perk) || (!(r.usd > 0) && !(r.lbp > 0))) return;
+        rated.add(norm(r.perk));
+        if (!earliest || r.start_date < earliest) earliest = r.start_date;
+      });
+    });
+    let posted = false;
+    let postSig = '';
+    const cpd = memo.ws.companyPolicyDefaults || {};
+    Object.keys(cpd).forEach(k => {
+      const e = cpd[k];
+      const pp = e && typeof e === 'object' && e.perk_postings && typeof e.perk_postings === 'object' ? e.perk_postings : null;
+      if (!pp) return;
+      Object.keys(pp).forEach(ym => {
+        if (!/^\d{4}-\d{2}$/.test(ym) || !pp[ym]) return;
+        posted = true;
+        postSig += `${k}:${ym}:${pp[ym].rev || 1}:${pp[ym].posted_at || ''};`;
+      });
+    });
+    const active = rated.size > 0 || posted;
+    memo.perkPay = { any: rated.size > 0, posted, active, rated, earliest, bounds: Array.from(new Set(bounds)).sort(), sig: active ? `pk${memo.epoch}|${postSig.length}` : 'pk0' };
+    return memo.perkPay;
+  }
+
+  // Days a recorded attendance row takes off per-day perks: absence, unpaid, half day, leave, vacation and sick.
+  // Same day counts as the payroll register (leave_days first, then tally; a workbook vacation row with no tally
+  // counts 0, an app one 1). Holiday rows are left out: a holiday the person receives is not a workday already.
+  function perkAbsenceDaysOfAttRow(a) {
+    if (!a || a.voided) return 0;
+    const tp = String(a.type || a.status || '').trim();
+    if (!tp || /^config|^extra|^site\s*(?:present|off)$|^holiday|^present$|^call-?out$/i.test(tp)) return 0;
+    const tally = Number(a.tally != null ? a.tally : 0);
+    const lv = Number(a.leave_days || 0);
+    if (/^half\s*day$/i.test(tp)) return lv > 0 ? lv : (tally > 0 ? tally : 0.5);
+    if (/^vacabsence$|paid\s*leave/i.test(tp) || (a.pay_treatment === 'paid' && lv > 0)) return lv > 0 ? lv : (tally > 0 ? tally : (a.source === 'app' ? 1 : 0));
+    if (/^absence$|^absent$|unpaid|^sick|leave/i.test(tp)) return lv > 0 ? lv : (tally > 0 ? tally : 1);
+    return 0;
+  }
+
+  // Perk pay for one person in one company over [fromIso, toIso] (hard rule 15: plain arithmetic, no AI).
+  // A month the company has posted (perk_postings) is read from the posting and never worked out again, so a
+  // later change to groups, ticks, shifts, defaults or amounts leaves it as paid. Any other month is worked out
+  // from the set-up of today: per-day perks pay the days the shift calendar makes workdays (weekdays, a dated
+  // day-off or other-shift override, closed dates, holidays the person receives, a dated exception that makes a
+  // day a workday), each less the absence, leave or sick share recorded for it (a row holding several leave days
+  // covers the workdays from its date on), from fromIso up to opts.dayCutoff; per-month perks pay the amount
+  // times the share of the month's calendar days covered, counted from the 1st of fromIso's month as the base
+  // salary is. Only days inside opts.spans (the person's non-pending contracts) count, and a Site Transport day
+  // the Site Transport register pays (opts.siteClaimed) is never paid twice. opts.liveOnly skips postings (used
+  // to build a posting). Returns { total, usd, lbp, lbpUsd, days, lines, byYm, postedYms }.
+  function computeStaffPerkPay(staffName, company, fromIso, toIso, opts = {}) {
+    const empty = { total: 0, usd: 0, lbp: 0, lbpUsd: 0, days: 0, lines: [], byYm: new Map(), postedYms: [] };
+    const pIdx = _getPerkPayIndex();
+    if (!pIdx.active) return empty;
+    const co = String(company || '').trim();
+    if (!norm(staffName) || !co) return empty;
+    const fromDay = String(fromIso || '').slice(0, 10);
+    const to = String(toIso || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDay) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || fromDay > to) return empty;
+    const cutRaw = String(opts.dayCutoff || to).slice(0, 10);
+    const dayCut = /^\d{4}-\d{2}-\d{2}$/.test(cutRaw) && cutRaw < to ? cutRaw : to;
+    const skKey = norm(staffName);
+
+    const lineMap = new Map();
+    const byYm = new Map();
+    let usdSum = 0, lbpSum = 0, lbpUsdSum = 0, daysPaid = 0;
+    // A line keeps its units day by day (opts.withDays, used for postings: `days[d - 1]`, one month).
+    const addLine = (l, amt, dayUnits) => {
+      // An LBP amount gets one line per exchange rate, so a posting reads back each part at its own rate.
+      const lk = `${norm(l.perk)}|${l.basis}|${perkRateSig({ basis: l.basis, usd: l.usd_rate, lbp: l.lbp_rate })}|${Number(l.lbp_rate) > 0 ? (Number(l.fx) || '') : ''}`;
+      const ln = lineMap.get(lk) || { perk: l.perk, basis: l.basis, usd_rate: Number(l.usd_rate) || 0, lbp_rate: Number(l.lbp_rate) || 0, units: 0, amount: 0 };
+      ln.units += Number(l.units) || 0;
+      ln.amount += amt;
+      if (l.fx) ln.fx = l.fx;
+      if (l.day_div) ln.day_div = l.day_div;
+      if (opts.withDays && dayUnits) {
+        if (!ln.days) ln.days = [];
+        dayUnits.forEach((u, iso) => {
+          const di = Number(iso.slice(8, 10)) - 1;
+          ln.days[di] = Math.round(((ln.days[di] || 0) + u) * 1e6) / 1e6;
+        });
+      }
+      lineMap.set(lk, ln);
+    };
+
+    // 1. Posted months: the frozen lines, sliced to the days asked for (per-day lines from fromIso to the
+    //    cutoff, per-month lines from the 1st to toIso, as the live figures are counted).
+    const postedYms = new Set();
+    const postDayMax = new Map();
+    if (!opts.liveOnly && pIdx.posted) {
+      const posts = getCompanyPerkPostings(co);
+      let ymP = fromDay.slice(0, 7);
+      let gP = 0;
+      while (ymP <= to.slice(0, 7) && gP < 400) {
+        gP += 1;
+        if (posts[ymP]) {
+          postedYms.add(ymP);
+          const pe = posts[ymP].people && posts[ymP].people[skKey];
+          const { mStart: pmS, mEnd: pmE } = getPayrollMonthBounds(ymP);
+          const dayMaxArr = [];
+          (pe && Array.isArray(pe.lines) ? pe.lines : []).forEach(l => {
+            if (!l || !l.perk) return;
+            const usdR = Number(l.usd_rate) || 0;
+            const lbpR = Number(l.lbp_rate) || 0;
+            const fxL = Number(l.fx) || getLbpFxRate(pmE, 'LBP') || 89500;
+            let units;
+            if (Array.isArray(l.days)) {
+              const rs = l.basis === 'month' ? pmS : (fromDay > pmS ? fromDay : pmS);
+              const reRaw = l.basis === 'month' ? to : dayCut;
+              const re = reRaw < pmE ? reRaw : pmE;
+              let inRange = 0;
+              let all = 0;
+              l.days.forEach((v, i) => {
+                const n = Number(v) || 0;
+                all += n;
+                if (rs <= re && i + 1 >= Number(rs.slice(8, 10)) && i + 1 <= Number(re.slice(8, 10))) {
+                  inRange += n;
+                  if (l.basis !== 'month' && n > 0) dayMaxArr[i] = Math.max(dayMaxArr[i] || 0, n);
+                }
+              });
+              // Per-month lines hold whole covered days, divided by the month's day count; per-day lines hold the
+              // share of each day worked.
+              units = l.basis === 'month' && Number(l.day_div) > 0 ? inRange / Number(l.day_div) : inRange;
+              void all;
+            } else {
+              units = Number(l.units) || 0;
+            }
+            if (!(units > 1e-9)) return;
+            const usdPart = usdR * units;
+            const lbpPart = lbpR * units;
+            const amt = usdPart + (lbpPart / fxL);
+            usdSum += usdPart;
+            lbpSum += lbpPart;
+            lbpUsdSum += lbpPart / fxL;
+            byYm.set(ymP, (byYm.get(ymP) || 0) + amt);
+            addLine({ perk: l.perk, basis: l.basis, usd_rate: usdR, lbp_rate: lbpR, units, fx: fxL }, amt);
+          });
+          postDayMax.set(ymP, dayMaxArr.reduce((s, v) => s + (Number(v) || 0), 0));
+        }
+        ymP = shiftYearMonth(ymP, 1);
+      }
+      postDayMax.forEach(v => { daysPaid += v; });
+    }
+
+    // 2. Months not posted: worked out from today's set-up.
+    const finish = () => {
+      const lines = Array.from(lineMap.values()).map(l => Object.assign(l, { units: Math.round(l.units * 1000) / 1000, amount: round2(l.amount) }));
+      byYm.forEach((v, k) => byYm.set(k, round2(v)));
+      return {
+        total: round2(usdSum + lbpUsdSum),
+        usd: round2(usdSum),
+        lbp: Math.round(lbpSum),
+        lbpUsd: round2(lbpUsdSum),
+        days: Math.round(daysPaid * 1000) / 1000,
+        lines,
+        byYm,
+        postedYms: Array.from(postedYms).sort()
+      };
+    };
+    if (!pIdx.any) return finish();
+    let loopStart = `${fromDay.slice(0, 7)}-01`;
+    if (pIdx.earliest && loopStart < pIdx.earliest) loopStart = pIdx.earliest;
+    if (loopStart > to) return finish();
+    const rule0 = getStaffWorkRule(staffName, co);
+    if (!(rule0.perks || []).some(p => isCashPerk(p) && pIdx.rated.has(norm(p)))) return finish();
+    const spans = (Array.isArray(opts.spans) ? opts.spans : [])
+      .map(s => [String((s && s[0]) || '').slice(0, 10), String((s && s[1]) || '').slice(0, 10)])
+      .filter(s => /^\d{4}-\d{2}-\d{2}$/.test(s[0]) && /^\d{4}-\d{2}-\d{2}$/.test(s[1]) && s[0] <= s[1]);
+    if (!spans.length) return finish();
+
+    // Segments: nothing that sets the pay changes inside one (month, contract, policy windows, amounts).
+    const bset = new Set([loopStart]);
+    const addB = d => {
+      const x = String(d || '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(x) && x > loopStart && x <= to) bset.add(x);
+    };
+    let ymWalk = loopStart.slice(0, 7);
+    let guardM = 0;
+    while (ymWalk <= to.slice(0, 7) && guardM < 400) {
+      guardM += 1;
+      addB(`${ymWalk}-01`);
+      ymWalk = shiftYearMonth(ymWalk, 1);
+    }
+    spans.forEach(s => { addB(s[0]); addB(shiftIsoDateByDays(s[1], 1)); });
+    const addTimeline = tl => normalizePolicyTimelineList(tl).forEach(w => {
+      addB(w.start_date);
+      if (w.end_date) addB(shiftIsoDateByDays(w.end_date, 1));
+    });
+    addTimeline(rule0.policy_timeline);
+    const coDefEntry = getCompanyDefaultPolicyEntry(co);
+    if (coDefEntry && Array.isArray(coDefEntry.policy_timeline)) addTimeline(coDefEntry.policy_timeline);
+    pIdx.bounds.forEach(addB);
+    addB(fromDay);
+    addB(shiftIsoDateByDays(dayCut, 1));
+    const bounds = Array.from(bset).sort();
+
+    // Workday calendar, as the shift screens decide it.
+    const ownRule = hasExplicitStaffWorkRule(staffName, co);
+    const overrides = Array.isArray(rule0.shift_overrides) ? rule0.shift_overrides.filter(o => o && o.start_date) : [];
+    const shiftObjCache = new Map();
+    const shiftObjFor = (shiftId, iso, own) => {
+      const ck = `${shiftId}|${own ? 1 : 0}|${iso.slice(0, 7)}`;
+      if (shiftObjCache.has(ck)) return shiftObjCache.get(ck);
+      let so;
+      if (shiftId === 'custom') {
+        so = normalizeShiftTypeObj({
+          id: 'custom',
+          name: rule0.custom_name || 'Custom Shift',
+          start_time: rule0.custom_start,
+          end_time: rule0.custom_end,
+          days: rule0.custom_days,
+          sat_diff_enabled: rule0.sat_diff_enabled,
+          sat_start_time: rule0.sat_start_time,
+          sat_end_time: rule0.sat_end_time,
+          day_timings: rule0.day_timings,
+          date_timings: rule0.date_timings
+        });
+      } else {
+        const row = resolveShiftAtDate(shiftId, co, iso);
+        const types = getShiftTypes(co);
+        const found = (row ? normalizeShiftTypeObj(row) : null) || types.find(t => t.id === shiftId) || types[0] || null;
+        so = Object.assign({}, found || { days: [1, 2, 3, 4, 5, 6], date_timings: [] });
+        if (own && ownRule) {
+          if (rule0.use_custom_days && Array.isArray(rule0.custom_days) && rule0.custom_days.length) so.days = rule0.custom_days;
+          if (rule0.use_custom_day_timings) {
+            so.day_timings = normalizeDayTimingsMap(rule0.day_timings, rule0.sat_diff_enabled, rule0.sat_start_time, rule0.sat_end_time);
+            const presetDates = normalizeDateTimingsList(found && found.date_timings).filter(it => it.preset);
+            const ownDates = normalizeDateTimingsList(rule0.date_timings).filter(it => !it.preset);
+            so.date_timings = normalizeDateTimingsList(presetDates.concat(ownDates));
+          }
+        }
+      }
+      so.date_timings = normalizeDateTimingsList(so.date_timings).filter(it => !isLegacyShiftHolidayItem(it));
+      shiftObjCache.set(ck, so);
+      return so;
+    };
+    const workCache = new Map();
+    const isWorkdayOn = iso => {
+      if (workCache.has(iso)) return workCache.get(iso);
+      let isWork;
+      const ov = overrides.find(o => o.start_date <= iso && iso <= (o.end_date || o.start_date));
+      const dow = new Date(`${iso}T00:00:00Z`).getUTCDay();
+      if (ov && (ov.shift_id === 'off' || ov.shift_id === 'custom')) {
+        // A dated day off, or a one-off custom day: the person is told to work that day or not.
+        isWork = ov.shift_id !== 'off';
+      } else {
+        // The person's shift, or a scheduled switch to another shift: that shift's weekdays, closed dates and the
+        // holidays the person receives still apply.
+        const so = ov ? shiftObjFor(ov.shift_id, iso, false) : shiftObjFor(rule0.shift_id, iso, true);
+        isWork = Array.isArray(so.days) ? so.days.map(Number).includes(dow) : true;
+        const hol = staffHolidayOn(staffName, co, iso);
+        const useSo = hol
+          ? Object.assign({}, so, {
+              date_timings: normalizeDateTimingsList([{
+                id: `hol_${hol.hol}_${String(hol.start_date).replace(/-/g, '')}`,
+                start_date: hol.start_date,
+                end_date: hol.end_date,
+                day_off: true,
+                note: hol.name,
+                preset: `hol:${hol.year || String(hol.start_date).slice(0, 4)}`
+              }].concat(so.date_timings || []))
+            })
+          : so;
+        const t = resolveShiftTimingForDate(useSo, iso, dow);
+        if (t && t.isOff) isWork = false;
+        else if (t && t.isDateSpecific && t.forcesWorkday) isWork = true;
+      }
+      workCache.set(iso, isWork);
+      return isWork;
+    };
+
+    // Absence, leave and sick days by date (this person, this company); a row holding several leave days covers
+    // the workdays from its date on, so a leave that runs into the next month comes off that month.
+    const coKey = norm(co);
+    const idx = _getPayrollIntelIndex();
+    const events = [];
+    let ymA = shiftYearMonth(loopStart.slice(0, 7), -1);
+    const ymLast = shiftYearMonth(to.slice(0, 7), 1);
+    let guardA = 0;
+    while (ymA <= ymLast && guardA < 400) {
+      guardA += 1;
+      (idx.attByStaffMonth.get(`${skKey}|${ymA}`) || []).forEach(a => {
+        if (!a || a.voided || norm(a.company || co) !== coKey) return;
+        const n = perkAbsenceDaysOfAttRow(a);
+        if (!(n > 0)) return;
+        const d = String(a.set_date || a.date || '').slice(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d <= to) events.push({ d, n });
+      });
+      ymA = shiftYearMonth(ymA, 1);
+    }
+    events.sort((a, b) => a.d.localeCompare(b.d));
+    const absMap = new Map();
+    events.forEach(ev => {
+      if (ev.n <= 1) {
+        absMap.set(ev.d, (absMap.get(ev.d) || 0) + ev.n);
+        return;
+      }
+      let left = ev.n;
+      let cur = ev.d;
+      let g = 0;
+      while (left > 0.0001 && g < 400 && cur <= to) {
+        g += 1;
+        if (isWorkdayOn(cur)) {
+          const take = Math.min(1, left);
+          absMap.set(cur, (absMap.get(cur) || 0) + take);
+          left -= take;
+        }
+        cur = shiftIsoDateByDays(cur, 1);
+      }
+    });
+
+    const siteClaimed = opts.siteClaimed instanceof Set ? opts.siteClaimed : null;
+    for (let i = 0; i < bounds.length; i++) {
+      const segS = bounds[i];
+      const segE = i + 1 < bounds.length ? shiftIsoDateByDays(bounds[i + 1], -1) : to;
+      if (segS > segE) continue;
+      const ym = segS.slice(0, 7);
+      if (postedYms.has(ym)) continue;
+      if (!spans.some(s => s[0] <= segS && segS <= s[1])) continue;
+      const pol = resolveStaffPolicyForDate(staffName, co, segS) || {};
+      const grp = pol.group || {};
+      const rates = normalizePerkRateList(grp.perk_rates);
+      if (!rates.length) continue;
+      const perksNow = Array.from(new Set(((pol.rule && pol.rule.perks) || rule0.perks || []).map(p => String(p || '').trim()).filter(p => p && isCashPerk(p))));
+      if (!perksNow.length) continue;
+      const dim = getPayrollMonthBounds(ym).daysInMonth;
+      const fx = getLbpFxRate(segE, 'LBP') || 89500;
+      let segWork = null;
+      let segDaysMax = 0;
+      for (let pi = 0; pi < perksNow.length; pi++) {
+        const perk = perksNow[pi];
+        const r = perkRateAt(rates, perk, segS);
+        if (!r || (!(r.usd > 0) && !(r.lbp > 0))) continue;
+        let units = 0;
+        const dayUnits = opts.withDays ? new Map() : null;
+        if (r.basis === 'month') {
+          const [ay, am, ad] = segS.split('-').map(Number);
+          const [by, bm, bd] = segE.split('-').map(Number);
+          const nDays = Math.round((Date.UTC(by, bm - 1, bd) - Date.UTC(ay, am - 1, ad)) / 86400000) + 1;
+          units = dim > 0 ? nDays / dim : 0;
+          if (dayUnits && dim > 0) {
+            // Per-month lines keep whole covered days (read back as days / day_div), never a rounded share.
+            let cur = segS;
+            let g = 0;
+            while (cur <= segE && g < 40) { g += 1; dayUnits.set(cur, 1); cur = shiftIsoDateByDays(cur, 1); }
+          }
+        } else {
+          const dS = segS < fromDay ? fromDay : segS;
+          const dE = segE < dayCut ? segE : dayCut;
+          if (dS > dE) continue;
+          if (!segWork) {
+            segWork = [];
+            let cur = dS;
+            let g = 0;
+            while (cur <= dE && g < 400) {
+              g += 1;
+              if (isWorkdayOn(cur)) segWork.push(cur);
+              cur = shiftIsoDateByDays(cur, 1);
+            }
+          }
+          const isSiteTr = norm(perk) === norm('Site Transport');
+          segWork.forEach(d => {
+            if (isSiteTr && siteClaimed && siteClaimed.has(d)) return;
+            const u = Math.max(0, 1 - Math.min(1, absMap.get(d) || 0));
+            units += u;
+            if (dayUnits && u > 0) dayUnits.set(d, u);
+          });
+          if (units > segDaysMax) segDaysMax = units;
+        }
+        if (!(units > 0)) continue;
+        const usdPart = Number(r.usd || 0) * units;
+        const lbpPart = Number(r.lbp || 0) * units;
+        const amt = usdPart + (lbpPart / fx);
+        usdSum += usdPart;
+        lbpSum += lbpPart;
+        lbpUsdSum += lbpPart / fx;
+        byYm.set(ym, (byYm.get(ym) || 0) + amt);
+        addLine({ perk, basis: r.basis, usd_rate: r.usd, lbp_rate: r.lbp, units, fx, day_div: r.basis === 'month' ? dim : 0 }, amt, dayUnits);
+      }
+      daysPaid += segDaysMax;
+    }
+    return finish();
+  }
+
+  // Site Transport days a person's arrangements (logistics_allowances) cover in [fromIso, toIso], by the ticked
+  // weekdays: the days the Site Transport register pays, so a Site Transport perk never pays them again.
+  function siteTransportClaimedDates(staffName, company, fromIso, toIso) {
+    const out = new Set();
+    const coN = norm(company || '');
+    const sk = norm(staffName || '');
+    ((SEED.records && SEED.records.logistics_allowances) || []).forEach(l => {
+      if (!l || l.voided || norm(l.staff || '') !== sk || norm(l.company || company || '') !== coN) return;
+      const s0 = String(l.start_date || '2026-01-01').slice(0, 10);
+      const e0 = String(l.end_date || '2099-12-31').slice(0, 10);
+      const wS = s0 > fromIso ? s0 : fromIso;
+      const wE = e0 < toIso ? e0 : toIso;
+      if (wS > wE) return;
+      const dows = new Set();
+      ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].forEach((dk, di) => { if (l[dk]) dows.add(di); });
+      if (!dows.size) [1, 2, 3, 4, 5, 6].forEach(di => dows.add(di));
+      let cur = wS;
+      let g = 0;
+      while (cur <= wE && g < 400) {
+        g += 1;
+        if (dows.has(new Date(`${cur}T00:00:00Z`).getUTCDay())) out.add(cur);
+        cur = shiftIsoDateByDays(cur, 1);
+      }
+    });
+    return out;
+  }
+
+  // The posting of one company's month: every person on a non-pending contract in that month who has perk pay,
+  // worked out from today's set-up (liveOnly), per-day perks up to the data date like the payroll register, each
+  // line kept day by day so a period that cuts the month reads only its own days.
+  function buildPerkPostingForMonth(company, ym) {
+    const co = String(company || '').trim();
+    const { mStart, mEnd } = getPayrollMonthBounds(ym);
+    const coN = norm(co);
+    const cutoff = SEED_DATE && SEED_DATE < mEnd ? SEED_DATE : mEnd;
+    const byPerson = new Map();
+    ((SEED.records && SEED.records.employments) || []).forEach(e => {
+      if (!e || e.voided || isPendingSalaryEmployment(e) || norm(e.company || 'WTC') !== coN || !norm(e.staff || '')) return;
+      const s = String(e.start_date || '2025-01-01').slice(0, 10);
+      const en = String(e.end_date || '2030-12-31').slice(0, 10);
+      if (s > mEnd || en < mStart) return;
+      const k = norm(e.staff);
+      if (!byPerson.has(k)) byPerson.set(k, { staff: e.staff, spans: [] });
+      byPerson.get(k).spans.push([s, en]);
+    });
+    const people = {};
+    byPerson.forEach((pp, k) => {
+      const pay = computeStaffPerkPay(pp.staff, co, mStart, mEnd, {
+        spans: pp.spans,
+        dayCutoff: cutoff,
+        siteClaimed: siteTransportClaimedDates(pp.staff, co, mStart, mEnd),
+        liveOnly: true,
+        withDays: true
+      });
+      if (!(pay.total > 0)) return;
+      people[k] = { staff: pp.staff, total: pay.total, usd: pay.usd, lbp: pay.lbp, days: pay.days, lines: pay.lines };
+    });
+    return people;
+  }
+
+  // The payroll register reads per-day perks up to the data date: a month is posted only once its data is in.
+  function perkMonthDataIn(ym) {
+    return Boolean(SEED_DATE) && SEED_DATE >= getPayrollMonthBounds(ym).mEnd;
+  }
+
+  function perkMonthClosed(company, ym) {
+    const { mEnd } = getPayrollMonthBounds(ym);
+    const closeFn = window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function'
+      ? window.MFG_AI_EDGE.checkPeriodCloseGuard
+      : null;
+    const g = closeFn ? closeFn(company, mEnd, mEnd) : null;
+    return Boolean(g && g.blocked);
+  }
+
+  // Write postings for several (company, month) pairs in one local save and one server post. Only the
+  // `perk_postings` field of a company's entry is touched and its `updated_at` is left as it is, so a posting
+  // never carries this device's copy of the default group (or any other field) over a newer one; an entry this
+  // device has not got yet is created with the postings alone. All three merges take postings month by month.
+  function writePerkPostings(items) {
+    if (!items.length) return;
+    const ws = ensureWorkSchedulesState();
+    items.forEach(({ company, ym, posting }) => {
+      const coKey = norm(company);
+      const cur = ws.companyPolicyDefaults[coKey];
+      const curObj = (cur && typeof cur === 'object') ? cur : (cur ? { group_id: String(cur) } : { company });
+      const posts = normalizePerkPostingsMap(curObj.perk_postings);
+      posts[ym] = posting;
+      ws.companyPolicyDefaults[coKey] = Object.assign({}, curObj, { perk_postings: posts });
+    });
+    _TIME24_WS_REV++;
+    saveLocalAuthAndRecords();
+    // One after the other: the schedule save first, then the sync, so the two never race on the server.
+    Promise.resolve(postWorkScheduleMutation({ op: 'set_company_perk_postings', companies: Array.from(new Set(items.map(i => i.company))) }))
+      .catch(() => null)
+      .then(() => syncWithCloud(true));
+  }
+
+  function makePerkPosting(company, ym, prev) {
+    return {
+      posted_at: new Date().toISOString(),
+      posted_by: String((activeUser() || {}).name || ''),
+      rev: prev ? (Math.max(1, Number(prev.rev) || 1) + 1) : 1,
+      people: buildPerkPostingForMonth(company, ym)
+    };
+  }
+
+  // Post (or, with opts.repost by an Owner, post again) one company's perk month. Returns { ok, error, posting }.
+  function postPerkMonth(company, ym, opts = {}) {
+    const co = String(company || '').trim();
+    const ymK = String(ym || '').slice(0, 7);
+    if (!co || !/^\d{4}-\d{2}$/.test(ymK)) return { ok: false, error: 'Company and month are required' };
+    if (!canViewPayrollDollarAmounts() || !canEditShiftsAndRules(null, co)) return { ok: false, error: 'Payroll amount rights are required to post perks' };
+    if (!perkUtcMonthOver(ymK)) return { ok: false, error: 'A month can be posted once it is over' };
+    if (!perkMonthDataIn(ymK)) return { ok: false, error: 'This month\'s data is not in yet' };
+    const prev = getPostedPerkMonth(co, ymK);
+    if (prev && !opts.repost) return { ok: true, posting: prev, already: true };
+    if (prev && opts.repost && !isOwner()) return { ok: false, error: 'Only the Owner can post a month again' };
+    if (prev && opts.repost && perkMonthClosed(co, ymK)) return { ok: false, error: 'This month is closed; its perks stay as posted' };
+    const posting = makePerkPosting(co, ymK, prev);
+    writePerkPostings([{ company: co, ym: ymK, posting }]);
+    return { ok: true, posting };
+  }
+
+  // Months over and still open: from the first month with an amount to last month, per company in view.
+  function listUnpostedPerkMonths(companies) {
+    const pIdx = _getPerkPayIndex();
+    if (!pIdx.any || !pIdx.earliest) return [];
+    const lastYm = shiftYearMonth(new Date().toISOString().slice(0, 7), -1);
+    const out = [];
+    (companies || []).forEach(co => {
+      let ym = pIdx.earliest.slice(0, 7);
+      let g = 0;
+      while (ym <= lastYm && g < 120) {
+        g += 1;
+        if (!getPostedPerkMonth(co, ym)) out.push({ company: co, ym });
+        ym = shiftYearMonth(ym, 1);
+      }
+    });
+    return out;
+  }
+
+  // Payroll by Staff: which months over still have open perk pay (Post Perks) and the posted months of the last
+  // three not yet closed (an Owner may Post Again, two clicks, for example when a contract was added late).
+  // Shown only while perk pay exists and to seats that see payroll dollars.
+  function renderPerkPostingNoteHtml(companies) {
+    const pIdx = _getPerkPayIndex();
+    if (!pIdx.active || !canViewPayrollDollarAmounts()) return '';
+    const cos = (companies || []).filter(Boolean);
+    if (!cos.length) return '';
+    const curYm = todayISO().slice(0, 7);
+    const items = [];
+    cos.forEach(co => {
+      const canPost = canEditShiftsAndRules(null, co);
+      listUnpostedPerkMonths([co]).forEach(({ ym }) => {
+        items.push(`<span class="pay-perk-post-item is-open"><span class="mono" data-no-i18n>${esc(co)} · ${esc(ym)}</span> <span>Perks Not Posted</span>${!canPost ? '' : (perkMonthDataIn(ym) ? ` <button type="button" class="btn btn-ghost-bar" data-perk-post="${esc(co)}|${esc(ym)}">Post Perks</button>` : ' <span class="pay-perk-post-wait">This month\'s data is not in yet</span>')}</span>`);
+      });
+      for (let back = 1; back <= 3; back++) {
+        const ym = shiftYearMonth(curYm, -back);
+        const posted = getPostedPerkMonth(co, ym);
+        if (!posted) continue;
+        const closed = perkMonthClosed(co, ym);
+        items.push(`<span class="pay-perk-post-item"><span class="mono" data-no-i18n>${esc(co)} · ${esc(ym)}</span> <span>Perks Posted</span> <span class="mono" data-no-i18n>${esc(fmtDateDMY(String(posted.posted_at || '').slice(0, 10)))}</span>${(canPost && isOwner() && !closed && perkMonthDataIn(ym)) ? ` <button type="button" class="btn btn-ghost-bar" data-perk-post="${esc(co)}|${esc(ym)}" data-perk-repost="1">Post Again</button>` : ''}</span>`);
+      }
+    });
+    if (!items.length) return '';
+    return `<div class="pay-perk-post-note" id="payPerkPostNote">${ic('check_circle')} ${items.join('')}</div>`;
+  }
+  let _perkAutoPostTimer = 0;
+  function schedulePerkAutoPost() {
+    if (_perkAutoPostTimer) return;
+    _perkAutoPostTimer = setTimeout(() => {
+      _perkAutoPostTimer = 0;
+      let done = [];
+      try { done = maybeAutoPostPerkMonths(); } catch (_) { done = []; }
+      if (done.length) {
+        toast('Perks posted for the months that are over', 'ok');
+        if (STATE.view === 'payroll') renderPayrollViewPreservingScroll({ fullPage: true });
+      }
+    }, 1500);
+  }
+
+  // Posts, on its own, every month whose time is up (three days after it ends, or its period closed) and whose
+  // data is in (the data date has reached the month end). Runs when a payroll screen is open on a seat that
+  // sees payroll dollars and may edit that company's schedules, only online and after this page has pulled the
+  // cloud copy in the last ten minutes (a device that was offline never posts a month on old data), never in
+  // the scale preview, and only for companies with something to post. One save and one server post for all.
+  let _perkAutoPostBusy = false;
+  let _perkPullOkAt = 0;
+  let _perkPushOkAt = 0;
+  function maybeAutoPostPerkMonths(opts = {}) {
+    if (_perkAutoPostBusy || !canViewPayrollDollarAmounts() || STATE.enterpriseScalePreview) return [];
+    if (hasServerApi() && !isDemoScopeActive() && !opts.skipPullCheck) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return [];
+      if (!_perkPullOkAt || (Date.now() - _perkPullOkAt) > 10 * 60 * 1000) return [];
+    }
+    _perkAutoPostBusy = true;
+    const done = [];
+    try {
+      const cos = allowedCompanyNames().filter(co => canEditShiftsAndRules(null, co));
+      const writes = [];
+      listUnpostedPerkMonths(cos).forEach(({ company, ym }) => {
+        if (!perkMonthAutoPostDue(company, ym)) return;
+        if (!perkMonthDataIn(ym)) return;
+        const posting = makePerkPosting(company, ym, null);
+        if (!Object.keys(posting.people).length) return;
+        writes.push({ company, ym, posting });
+        done.push({ company, ym });
+      });
+      writePerkPostings(writes);
+    } finally {
+      _perkAutoPostBusy = false;
+    }
+    return done;
+  }
+  window.__mfgComputeStaffPerkPay = computeStaffPerkPay;
+  window.__mfgPerkRates = {
+    normalizePerkRateList, planPerkRateChange, perkRateAt, isCashPerk, perkAbsenceDaysOfAttRow, validatePerkRatesChange,
+    mergePerkPostingsMaps, getCompanyPerkPostings, postPerkMonth, buildPerkPostingForMonth, listUnpostedPerkMonths,
+    maybeAutoPostPerkMonths, perkMonthAutoPostDue, perkMonthClosed, perkMonthDataIn,
+    _setPullOkAt: v => { _perkPullOkAt = Number(v) || 0; },
+    _pullGuardActive: () => Boolean(hasServerApi() && !isDemoScopeActive()),
+    _setPushOkAt: v => { _perkPushOkAt = Number(v) || 0; }
+  };
+
   function computeStaffPayrollRegister(opts = {}) {
     const today = SEED_DATE;
     const fxRate = getLbpFxRate();
@@ -56783,7 +58908,7 @@
     const canMemoReg = !matchFn && !opts.empRows && !opts.logRows;
     const canPayMaskReg = canViewPayrollDollarAmounts() ? 1 : 0;
     const regCacheKey = canMemoReg
-      ? `${idx.rev}|${scopeCo}|${allowedCompanyNames().join(',')}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${rawFrom}..${rawTo}|${isOpenEnd ? 1 : 0}|${STATE.basis}|${cutoffMode}|mip:${inProgressMode}|${ignoreSearchFlag ? '' : STATE.search.trim().toLowerCase()}|${fxRate}|pay:${canPayMaskReg}`
+      ? `${idx.rev}|${scopeCo}|${allowedCompanyNames().join(',')}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${rawFrom}..${rawTo}|${isOpenEnd ? 1 : 0}|${STATE.basis}|${cutoffMode}|mip:${inProgressMode}|${ignoreSearchFlag ? '' : STATE.search.trim().toLowerCase()}|${fxRate}|pay:${canPayMaskReg}|${_getPerkPayIndex().sig}`
       : '';
     if (canMemoReg && idx.regCache.has(regCacheKey)) {
       return idx.regCache.get(regCacheKey);
@@ -56905,6 +59030,11 @@
           reimb: 0,
           ded: 0,
           site_allow: 0,
+          perk_allow: 0,
+          perk_usd: 0,
+          perk_lbp: 0,
+          perk_days: 0,
+          perk_lines: [],
           site_days_counted: 0,
           site_days: 0,
           site_act_days: 0,
@@ -56957,6 +59087,7 @@
           late_hrs: 0,
           ot_pay: 0,
           site_allow: 0,
+          perk_allow: 0,
           vouchers: 0
         });
       }
@@ -57876,6 +60007,42 @@
       }
     });
 
+    // 4b. Perk amounts set on Policy & Perks Groups (per day worked or per month; computeStaffPerkPay). Paid only
+    // inside the person's contracts that are not salary-pending, per-day perks only up to the data date, and a
+    // Site Transport day already paid by step 4 is not paid again.
+    if (_getPerkPayIndex().active) {
+      const perkPeople = new Map();
+      empAll.forEach(e => {
+        if (!e || e.voided || isPendingSalaryEmployment(e) || !norm(e.staff || '')) return;
+        const pk = `${norm(e.company || 'WTC')}|${norm(e.staff)}`;
+        if (!perkPeople.has(pk)) perkPeople.set(pk, { staff: e.staff, company: e.company || 'WTC', spans: [] });
+        perkPeople.get(pk).spans.push([String(e.start_date || '2025-01-01').slice(0, 10), String(e.end_date || '2030-12-31').slice(0, 10)]);
+      });
+      perkPeople.forEach((pp, pk) => {
+        const pay = computeStaffPerkPay(pp.staff, pp.company, effFromDate, effToDate, {
+          spans: pp.spans,
+          dayCutoff: effSiteCutoff,
+          siteClaimed: claimedAllowDatesByStaff.get(pk) || null
+        });
+        if (!(pay.total > 0)) return;
+        const s = ensureStaff(pp.staff, pp.company);
+        s.perk_allow += pay.total;
+        s.perk_usd += pay.usd;
+        s.perk_lbp += pay.lbp;
+        s.perk_days += pay.days;
+        s.perk_lines = s.perk_lines.concat(pay.lines);
+        s.earnings_usd += pay.usd;
+        s.earnings_lbp += pay.lbp;
+        pay.byYm.forEach((amt, ym) => {
+          const mb = ensureMonth(ym);
+          if (mb) {
+            mb.perk_allow = round2((mb.perk_allow || 0) + amt);
+            mb.earnings_m += amt;
+          }
+        });
+      });
+    }
+
     // 5. Salary disbursements (period payments vs post-cutoff advances)
     const salByStaffMap = new Map();
     salAll.forEach(p => {
@@ -57918,7 +60085,7 @@
 
     // 6. Finalize per-staff earnings, paid, remaining balance, advances & FIFO site allowance settlement
     const staffRows = Array.from(staffMap.values()).map(s => {
-      const rawEarn = s.base + s.att_ot_pay + s.trip_ot_pay + s.extras + s.reimb + s.site_allow - s.late_ded - s.abs_ded - s.ded;
+      const rawEarn = s.base + s.att_ot_pay + s.trip_ot_pay + s.extras + s.reimb + s.site_allow + s.perk_allow - s.late_ded - s.abs_ded - s.ded;
       const rawPaid = s.vouchers_paid + s.config_paid;
       // Earnings above are final. The share of the days cut off the end month now moves off Absence / Ded.
       // onto Base / Reimb.: base + reimb - abs_ded - ded is the same before and after.
@@ -57947,6 +60114,10 @@
       s.reimb = round2(s.reimb) || 0;
       s.ded = round2(s.ded) || 0;
       s.site_allow = round2(s.site_allow);
+      s.perk_allow = round2(s.perk_allow);
+      s.perk_usd = round2(s.perk_usd);
+      s.perk_lbp = Math.round(s.perk_lbp);
+      s.perk_days = Math.round(s.perk_days * 1000) / 1000;
       s.vouchers_paid = round2(s.vouchers_paid);
       s.config_paid = round2(s.config_paid);
       s.paid = round2(rawPaid);
@@ -58541,10 +60712,11 @@
     const monthMidDate = /^\d{4}-\d{2}$/.test(ym) ? `${ym}-15` : refTxDate;
     const fxRate = getLbpFxRate(monthMidDate, 'LBP');
     const coKey = norm(company);
-    const cacheKey = `${sk}|${coKey}|${ym}|${refTxDate}|${excludeSalId || ''}|${_skipPrev ? 1 : 0}|${_GLOBAL_RATES_REV}|${fxRate}`;
+    const perkSig = _getPerkPayIndex().sig;
+    const cacheKey = `${sk}|${coKey}|${ym}|${refTxDate}|${excludeSalId || ''}|${_skipPrev ? 1 : 0}|${_GLOBAL_RATES_REV}|${fxRate}|${perkSig}`;
     if (idx.posCache.has(cacheKey)) return idx.posCache.get(cacheKey);
 
-    const baseCacheKey = `${sk}|${coKey}|${ym}|${excludeSalId || ''}|${_GLOBAL_RATES_REV}|${fxRate}`;
+    const baseCacheKey = `${sk}|${coKey}|${ym}|${excludeSalId || ''}|${_GLOBAL_RATES_REV}|${fxRate}|${perkSig}`;
     let baseData = idx.monthPosBaseCache && idx.monthPosBaseCache.get(baseCacheKey);
     if (!baseData) {
       let profRefDate = monthMidDate;
@@ -58684,6 +60856,50 @@
         });
       }
 
+      // Perk amounts of the person's Policy & Perks Group for this month (the same calculation as the payroll
+      // register: per-day perks up to the data date, per-month perks pro-rated; Site Transport days the
+      // arrangement above already pays are left out).
+      let perkAllowUsd = 0;
+      let perkLines = [];
+      // Contracts decide the days (pending contracts are left out per contract below), as in the register.
+      if (/^\d{4}-\d{2}$/.test(ym) && _getPerkPayIndex().active) {
+        const { mStart, mEnd } = getPayrollMonthBounds(ym);
+        const perkCo = String(company || prof.contractCompany || prof.company || '').trim();
+        const perkCoN = norm(perkCo);
+        const perkEmps = (idx.empByStaff ? (idx.empByStaff.get(sk) || []) : (SEED.records.employments || []).filter(e => e && norm(e.staff) === sk))
+          .filter(e => e && !e.voided && !isPendingSalaryEmployment(e) && norm(e.company || 'WTC') === perkCoN);
+        const perkSpans = perkEmps.map(e => [String(e.start_date || '2025-01-01').slice(0, 10), String(e.end_date || '2030-12-31').slice(0, 10)]);
+        const claimed = new Set();
+        logArr.forEach(l => {
+          if (!l || l.voided || norm(l.company || perkCo) !== perkCoN) return;
+          const s0 = String(l.start_date || '2026-01-01').slice(0, 10);
+          const e0 = String(l.end_date || '2099-12-31').slice(0, 10);
+          const wS = s0 > mStart ? s0 : mStart;
+          const wE = e0 < mEnd ? e0 : mEnd;
+          if (wS > wE) return;
+          const dows = new Set();
+          ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].forEach((dk, di) => { if (l[dk]) dows.add(di); });
+          if (!dows.size) [1, 2, 3, 4, 5, 6].forEach(di => dows.add(di));
+          const [cy, cm, cd] = wS.split('-').map(Number);
+          const curC = new Date(Date.UTC(cy, cm - 1, cd));
+          const [qy, qm, qd] = wE.split('-').map(Number);
+          const endC = Date.UTC(qy, qm - 1, qd);
+          while (curC.getTime() <= endC) {
+            if (dows.has(curC.getUTCDay())) claimed.add(`${curC.getUTCFullYear()}-${String(curC.getUTCMonth() + 1).padStart(2, '0')}-${String(curC.getUTCDate()).padStart(2, '0')}`);
+            curC.setUTCDate(curC.getUTCDate() + 1);
+          }
+        });
+        if (perkCo && perkSpans.length) {
+          const perkPay = computeStaffPerkPay(staffName, perkCo, mStart, mEnd, {
+            spans: perkSpans,
+            dayCutoff: SEED_DATE < mEnd ? SEED_DATE : mEnd,
+            siteClaimed: claimed
+          });
+          perkAllowUsd = perkPay.total;
+          perkLines = perkPay.lines;
+        }
+      }
+
       // Historical fallback baseline if no contract exists
       const allStaffSals = sk ? (idx.salByStaff.get(sk) || []) : [];
       let histAvgMonthly = 0;
@@ -58701,7 +60917,7 @@
         }
       }
 
-      const netAttImpact = round2(otPay + extraUsd + siteAllowUsd - lateDed - absDed);
+      const netAttImpact = round2(otPay + extraUsd + siteAllowUsd + perkAllowUsd - lateDed - absDed);
       const monthNetEarned = prof.hasContract
         ? round2(Math.max(0, contractNetBase + netAttImpact))
         : round2(Math.max(0, histAvgMonthly + netAttImpact));
@@ -58717,7 +60933,7 @@
       baseData = {
         prof, baseSalary, reimbursement, contractDed, contractNetBase,
         attList, otHrs, otPay, lateHrs, lateDed, absDays, absDed, extraUsd, workedDays,
-        siteAllowUsd, primarySite, histAvgMonthly, netAttImpact, monthNetEarned,
+        siteAllowUsd, perkAllowUsd, perkLines, primarySite, histAvgMonthly, netAttImpact, monthNetEarned,
         vouchers, paidSoFar, remainingNet, remainingBase
       };
       if (idx.monthPosBaseCache) idx.monthPosBaseCache.set(baseCacheKey, baseData);
@@ -58726,7 +60942,7 @@
     const {
       prof, baseSalary, reimbursement, contractDed, contractNetBase,
       attList, otHrs, otPay, lateHrs, lateDed, absDays, absDed, extraUsd, workedDays,
-      siteAllowUsd, primarySite, histAvgMonthly, netAttImpact, monthNetEarned,
+      siteAllowUsd, perkAllowUsd, perkLines, primarySite, histAvgMonthly, netAttImpact, monthNetEarned,
       vouchers, paidSoFar, remainingNet, remainingBase
     } = baseData;
 
@@ -58816,6 +61032,8 @@
       extraUsd,
       siteAllowUsd,
       logUsd: siteAllowUsd,
+      perkAllowUsd: perkAllowUsd || 0,
+      perkLines: perkLines || [],
       flUsd: 0,
       primarySite,
       netAttImpact,
@@ -59164,7 +61382,7 @@
     if (typeof computeStaffMonthPayrollPosition === 'function') {
       try {
         const pos = computeStaffMonthPayrollPosition(c.staff, co, ym, todayISO());
-        if (pos) extras = round2((Number(pos.extraUsd) || 0) + (Number(pos.logUsd) || 0) + (Number(pos.flUsd) || 0));
+        if (pos) extras = round2((Number(pos.extraUsd) || 0) + (Number(pos.logUsd) || 0) + (Number(pos.perkAllowUsd) || 0) + (Number(pos.flUsd) || 0));
       } catch (_) { extras = 0; }
     }
     const since = String(c._backpay_first_on || c._backpay_on || '').slice(0, 10);
@@ -59829,6 +62047,18 @@
         empAll[i].package_usd = empContractPackageUsd(empAll[i], fxRate);
       }
     }
+    const _empCareerMap = new Map();
+    const _getEmpCareerTl = (stName, coName) => {
+      if (subMode !== 'contracts' || typeof buildStaffCareerTimeline !== 'function') return null;
+      const stKey = norm(stName || '');
+      if (!stKey) return null;
+      const coKey = coName ? norm(canonCompany(coName)) : '';
+      const cacheKey = `${coKey}|${stKey}`;
+      if (_empCareerMap.has(cacheKey)) return _empCareerMap.get(cacheKey);
+      const tl = buildStaffCareerTimeline(stName, { company: coName || '' });
+      _empCareerMap.set(cacheKey, tl || null);
+      return tl || null;
+    };
     const filteredEmpBase = subMode === 'contracts'
       ? (STATE.chipFilter === 'all' ? empAll : empAll.filter(e => {
           const ended = e.status === 'Ended' || (e.end_date && String(e.end_date) < today);
@@ -59837,6 +62067,22 @@
           if (STATE.chipFilter === 'ended_emp') return ended;
           if (STATE.chipFilter === 'freelance_emp') return /free|daily/i.test(String(e.type || ''));
           if (STATE.chipFilter === 'reimb_emp') return canShowAttDollars ? (empContractReimbUsd(e, fxRate) > 0 || empContractDedUsd(e, fxRate) > 0) : true;
+          if (STATE.chipFilter === 'rehired_emp') {
+            const tl = _getEmpCareerTl(e.staff, e.company || '');
+            const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+            return Boolean(c && c.gapBeforeDays > 0);
+          }
+          if (STATE.chipFilter === 'raised_emp') {
+            if (!canShowAttDollars) return true;
+            const tl = _getEmpCareerTl(e.staff, e.company || '');
+            const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+            return Boolean(c && c.pkgDeltaUsd != null && Math.abs(c.pkgDeltaUsd) > 0.01);
+          }
+          if (STATE.chipFilter === 'role_chg_emp') {
+            const tl = _getEmpCareerTl(e.staff, e.company || '');
+            const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+            return Boolean(c && c.roleChanged);
+          }
           if (STATE.chipFilter === 'app') return isAppRecord(e);
           return true;
         }))
@@ -60920,6 +63166,21 @@
       const pendingSalaryRows = empAll.filter(isPendingSalaryEmployment);
       const canSetPendingSal = canModifyData() || canEnterForm('employment') || canEnterForm('freelance');
       const reimbEmpCount = empAll.filter(e => empContractReimbUsd(e, fxRate) > 0 || empContractDedUsd(e, fxRate) > 0).length;
+      const rehiredEmpCount = empAll.filter(e => {
+        const tl = _getEmpCareerTl(e.staff, e.company || '');
+        const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+        return Boolean(c && c.gapBeforeDays > 0);
+      }).length;
+      const raisedEmpCount = canShowAttDollars ? empAll.filter(e => {
+        const tl = _getEmpCareerTl(e.staff, e.company || '');
+        const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+        return Boolean(c && c.pkgDeltaUsd != null && Math.abs(c.pkgDeltaUsd) > 0.01);
+      }).length : 0;
+      const roleChgEmpCount = empAll.filter(e => {
+        const tl = _getEmpCareerTl(e.staff, e.company || '');
+        const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
+        return Boolean(c && c.roleChanged);
+      }).length;
       const flRowsAll = filterRecords(SEED.records.freelance_entries || []);
       const flSorted = sortRows(flRowsAll, 'pay_fl', 'date', 'desc');
       const flShown = flSorted.slice(0, shownCount('pay_fl'));
@@ -60946,9 +63207,9 @@
       const saActiveCount = saColFiltered.filter(sa => sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today)).length;
       const saWithEquipCount = saColFiltered.filter(sa => Boolean(sa.equipment)).length;
       const empRoleByKey = new Map();
-      const _pickEmpRole = (stName, coName, roleVal, isAct) => {
+      const _pickEmpRole = (stName, coName, roleVal, isAct, isSeed = false) => {
         const rClean = String(roleVal || '').trim();
-        if (!rClean || /^General Labour$/i.test(rClean)) return;
+        if (!rClean || (isSeed && /^General Labour$/i.test(rClean))) return;
         const sk = norm(stName || '');
         if (!sk) return;
         const ck = norm(coName || 'WTC');
@@ -60960,7 +63221,7 @@
       };
       saBase.forEach(sa => {
         const isAct = sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today);
-        _pickEmpRole(sa.staff, sa.company || 'WTC', sa.role, isAct);
+        _pickEmpRole(sa.staff, sa.company || 'WTC', sa.role, isAct, sa && sa.source === 'seed');
       });
       ((SEED.records && SEED.records.company_drivers) || []).forEach(cd => {
         if (!cd || cd.voided) return;
@@ -60997,6 +63258,9 @@
                 ${chip('ended_emp', `Ended (${empAll.length - activeEmpCount})`)}
                 ${chip('freelance_emp', `Freelance (${empAll.filter(e => /free|daily/i.test(String(e.type || ''))).length})`)}
                 ${(canShowAttDollars && reimbEmpCount) ? chip('reimb_emp', `With Reimb & Ded (${reimbEmpCount})`) : ''}
+                ${rehiredEmpCount ? chip('rehired_emp', `Returned (${rehiredEmpCount})`) : ''}
+                ${(canShowAttDollars && raisedEmpCount) ? chip('raised_emp', `Salary Changes (${raisedEmpCount})`) : ''}
+                ${roleChgEmpCount ? chip('role_chg_emp', `Role Changes (${roleChgEmpCount})`) : ''}
                 ${chip('app', 'App-entered')}
               </div>
             </div>
@@ -61037,12 +63301,14 @@
                     const stActive = empCf.status === stQfVal;
                     const pmQfVal = '=' + lbl;
                     const pmActive = empCf.permit_status === pmQfVal;
-                    const smRole = (smRec && smRec.role && !/^General Labour$/i.test(smRec.role)) ? smRec.role : '';
+                    const smRole = (smRec && smRec.role) ? smRec.role : '';
                     const empRoleHit = empRoleByKey.get(`${norm(e.company || 'WTC')}|${norm(e.staff || '')}`) || empRoleByKey.get(norm(e.staff || ''));
                     const empRole = e.role || smRole || (empRoleHit && empRoleHit.role) || '';
+                    const empTl = _getEmpCareerTl(e.staff, e.company || '');
+                    const careerBtn = `<button type="button" class="btn-xs staff-hr-pack-inline-btn emp-career-inline-btn" data-open-staff-career="1" data-staff="${esc(e.staff || '')}" data-co="${esc(e.company || '')}" data-ui-tip="Career, Salary &amp; Return-to-Work History" aria-label="Career, Salary &amp; Return-to-Work History">${ic('history')}${empTl && empTl.summary && empTl.summary.spellsCount > 1 ? `<span>${empTl.summary.spellsCount}×</span>` : ''}</button>`;
                     return `
                   <tr class="rrow ${ended ? 'is-ended-row' : (isPend ? 'pbi-row-amber' : '')}" data-rkey="employments" data-rid="${esc(e.id)}">
-                    <td>${wrapMonogramNameHtml(esc(e.staff), e.staff)}${appCell(e, 'employments')}${packBtn}</td>
+                    <td>${wrapMonogramNameHtml(esc(e.staff), e.staff)}${appCell(e, 'employments')}${packBtn}${careerBtn}</td>
                     <td>${coBadge(e.company)}</td>
                     <td>${empRole ? relLink('staff_roles', empRole) : '<span class="mu">—</span>'}</td>
                     <td>${esc(e.type || 'Staff')}</td>
@@ -61075,6 +63341,98 @@
             </table>
           </div>
         </div>
+
+        ${(() => {
+          const seenStaffCos = new Set();
+          const careerEvents = [];
+          filteredEmp.forEach(e => {
+            const stName = String(e.staff || '').trim();
+            if (!stName) return;
+            const coName = String(e.company || '').trim();
+            const ck = `${norm(canonCompany(coName))}|${norm(stName)}`;
+            if (seenStaffCos.has(ck)) return;
+            seenStaffCos.add(ck);
+            const tl = _getEmpCareerTl(stName, coName);
+            if (!tl || !Array.isArray(tl.events)) return;
+            tl.events.forEach(ev => {
+              if (ev && ev.date) careerEvents.push(Object.assign({ staff: tl.staffName || stName }, ev));
+            });
+          });
+          careerEvents.sort((a, b) => String(b.sortKey || b.date || '').localeCompare(String(a.sortKey || a.date || '')));
+          if (!careerEvents.length) return '';
+          const shownCareerEvents = careerEvents;
+          return `
+        <div class="panel-card" id="payCareerLedgerPanel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title"><span>CAREER, PAY &amp; RETURN-TO-WORK LOG (${fmtNum(careerEvents.length)} MILESTONES)</span></div>
+              <span class="ph-sub">Per-employee salary adjustments, role &amp; equipment changes, work stoppages, and returns to work</span>
+            </div>
+            <span class="panel-meta" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              ${exportBtn('payCareerLedgerPanel', 'Career_Pay_History')}
+            </span>
+          </div>
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>Staff</th>
+                  <th>Co.</th>
+                  <th>Date</th>
+                  <th>Milestone</th>
+                  <th>Role</th>
+                  <th class="r">Package / Delta</th>
+                  <th>Tenure / Break</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${shownCareerEvents.map(ev => {
+                  const evToneCls = ev.badgeTone === 'good'
+                    ? 'badge-ok'
+                    : (ev.badgeTone === 'info' ? 'badge-info' : (ev.badgeTone === 'warn' ? 'badge-warn' : (ev.badgeTone === 'brass' ? 'badge-brass' : 'badge-muted')));
+                  let pkgHtml = '<span class="mu cell-empty">—</span>';
+                  if (ev.recordTable === 'employments' && ev.eventType !== 'stopped_work') {
+                    if (!canShowAttDollars) {
+                      pkgHtml = '<span class="mu">Restricted</span>';
+                    } else if (ev.salaryPending) {
+                      pkgHtml = '<span class="badge badge-warn">Salary Pending</span>';
+                    } else if (ev.pkgUsd != null) {
+                      const deltaStr = (ev.pkgDeltaUsd != null && Math.abs(ev.pkgDeltaUsd) > 0.01)
+                        ? `<div class="career-sub-meta ${ev.pkgDeltaUsd > 0 ? 'is-up' : 'is-down'}">${ev.pkgDeltaUsd > 0 ? '+' : '-'}${fmtUSD(Math.abs(ev.pkgDeltaUsd), 2)}${ev.pkgDeltaPct != null ? ` (${ev.pkgDeltaPct > 0 ? '+' : ''}${fmtNum(ev.pkgDeltaPct, 1)}%)` : ''}</div>`
+                        : '';
+                      pkgHtml = `<strong>${fmtUSD(ev.pkgUsd, 2)}${ev.payType === 'Daily' ? '/d' : '/mo'}</strong>${deltaStr}`;
+                    }
+                  }
+                  let tenureHtml = '<span class="mu cell-empty">—</span>';
+                  if (ev.eventType === 'rehired' && ev.breakLabel) {
+                    tenureHtml = `<span class="badge badge-warn">Returned after ${esc(ev.breakLabel)}</span>`;
+                  } else if (ev.eventType === 'stopped_work') {
+                    tenureHtml = ev.breakLabel
+                      ? `<span class="badge badge-muted">${esc(ev.breakLabel)} away</span>`
+                      : (ev.workedLabel ? `<span class="career-sub-meta">Worked ${esc(ev.workedLabel)}</span>` : '<span class="mu cell-empty">—</span>');
+                  } else if (ev.workedLabel) {
+                    tenureHtml = `<span data-i18n-audit="1">${esc(ev.workedLabel)}</span>`;
+                  }
+                  const rowAttrs = ev.recordId
+                    ? `data-rkey="${esc(ev.recordTable || 'employments')}" data-rid="${esc(ev.recordId)}"`
+                    : `data-open-staff-career="1" data-staff="${esc(ev.staff || '')}" data-co="${esc(ev.company || '')}"`;
+                  return `
+                <tr class="rrow ${ev.ended ? 'is-ended-row' : ''}" ${rowAttrs}>
+                  <td>${wrapMonogramNameHtml(esc(ev.staff), ev.staff)}</td>
+                  <td>${ev.company ? coBadge(ev.company) : '<span class="mu cell-empty">—</span>'}</td>
+                  <td class="mono">${esc(fmtDateDMY(ev.date))}</td>
+                  <td><span class="badge ${evToneCls}">${esc(ev.badgeLabel)}</span></td>
+                  <td>${ev.role ? `<div><b>${esc(ev.role)}</b></div>` : ''}${ev.detail ? `<div class="career-sub-meta">${esc(ev.detail)}</div>` : ''}${ev.equipTo ? `<div class="career-sub-meta"><span data-i18n-audit="1">Unit</span>: <span data-no-i18n="1">${esc(ev.equipFrom ? `${ev.equipFrom} / ${ev.equipTo}` : ev.equipTo)}</span></div>` : ''}${ev.noteText ? `<div class="career-sub-meta" data-no-i18n="1">${esc(ev.noteText)}</div>` : ''}${(!ev.role && !ev.detail && !ev.equipTo && !ev.noteText) ? '<span class="mu cell-empty">—</span>' : ''}</td>
+                  <td class="r">${pkgHtml}</td>
+                  <td>${tenureHtml}</td>
+                </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+          `;
+        })()}
 
         <div class="panel-card" id="payRoleEquipLogPanel">
           <div class="panel-head">
@@ -61317,13 +63675,14 @@
           </div>
         </div>
         ${renderPayrollCutoffBarHtml('payrollCutoffBar', filteredStaff, { actionsHtml: exportBtn('payStaffRegPanel', 'Payroll_By_Staff') })}
+        ${canShowAttDollars ? renderPerkPostingNoteHtml(Array.from(new Set(filteredStaff.map(r => r.company).filter(Boolean)))) : ''}
         ${renderColFilterBar('pay_staff')}
         <div class="table-wrap">
           <table class="ledger-table">
             <thead>
               <tr>
                 ${th('pay_staff', 'Staff Member', 'staff')}${th('pay_staff', 'Co.', 'company')}${th('pay_staff', 'Status', 'status')}
-                ${canShowAttDollars ? `${th('pay_staff', 'Base ($)', 'base', 'r')}${th('pay_staff', 'Reimb. ($)', 'reimb', 'r' + zeroColCls('pay_staff', 'reimb', filteredStaff))}` : ''}${th('pay_staff', 'OT Hrs', 'ot_hrs', 'r' + zeroColCls('pay_staff', 'ot_hrs', filteredStaff, r => r.ot_hrs || (canShowAttDollars ? r.att_ot_pay : 0)))}${canShowAttDollars ? `${th('pay_staff', 'Shift OT ($)', 'att_ot_pay', 'r' + zeroColCls('pay_staff', 'att_ot_pay', filteredStaff, r => r.att_ot_pay || r.ot_hrs))}${th('pay_staff', 'Driver OT ($)', 'trip_ot_pay', 'r' + zeroColCls('pay_staff', 'trip_ot_pay', filteredStaff, r => r.trip_ot_pay || r.trip_ot_cnt))}${th('pay_staff', 'Site Transp.', 'site_allow', 'r' + zeroColCls('pay_staff', 'site_allow', filteredStaff))}` : ''}
+                ${canShowAttDollars ? `${th('pay_staff', 'Base ($)', 'base', 'r')}${th('pay_staff', 'Reimb. ($)', 'reimb', 'r' + zeroColCls('pay_staff', 'reimb', filteredStaff))}` : ''}${th('pay_staff', 'OT Hrs', 'ot_hrs', 'r' + zeroColCls('pay_staff', 'ot_hrs', filteredStaff, r => r.ot_hrs || (canShowAttDollars ? r.att_ot_pay : 0)))}${canShowAttDollars ? `${th('pay_staff', 'Shift OT ($)', 'att_ot_pay', 'r' + zeroColCls('pay_staff', 'att_ot_pay', filteredStaff, r => r.att_ot_pay || r.ot_hrs))}${th('pay_staff', 'Driver OT ($)', 'trip_ot_pay', 'r' + zeroColCls('pay_staff', 'trip_ot_pay', filteredStaff, r => r.trip_ot_pay || r.trip_ot_cnt))}${th('pay_staff', 'Site Transp.', 'site_allow', 'r' + zeroColCls('pay_staff', 'site_allow', filteredStaff))}${th('pay_staff', 'Perks ($)', 'perk_allow', 'r' + zeroColCls('pay_staff', 'perk_allow', filteredStaff))}` : ''}
                 ${th('pay_staff', 'Late Hrs', 'late_hrs', 'r' + zeroColCls('pay_staff', 'late_hrs', filteredStaff, r => r.late_hrs || (canShowAttDollars ? r.late_ded : 0)))}${canShowAttDollars ? th('pay_staff', 'Lateness ($)', 'late_ded', 'r' + zeroColCls('pay_staff', 'late_ded', filteredStaff, r => r.late_ded || r.late_hrs)) : ''}${th('pay_staff', 'Absent Days', 'absent_days', 'r' + zeroColCls('pay_staff', 'absent_days', filteredStaff, r => r.absent_days || r.gap_days || r.unacc_vac_days || (canShowAttDollars ? r.abs_ded : 0)))}${canShowAttDollars ? `${th('pay_staff', 'Absence ($)', 'abs_ded', 'r' + zeroColCls('pay_staff', 'abs_ded', filteredStaff, r => r.abs_ded || r.absent_days || r.gap_days || r.unacc_vac_days))}${th('pay_staff', 'Ded. ($)', 'ded', 'r' + zeroColCls('pay_staff', 'ded', filteredStaff))}${th('pay_staff', 'Earnings ($)', 'earnings', 'r')}${th('pay_staff', 'Paid ($)', 'paid', 'r')}${th('pay_staff', 'Rem. ($)', 'balance', 'r')}${th('pay_staff', 'Advances ($)', 'advances', 'r' + zeroColCls('pay_staff', 'advances', filteredStaff))}` : ''}
               </tr>
             </thead>
@@ -61340,21 +63699,21 @@
                     ? ` · Month in progress: ${fmtNum(r.cap_days, 0)} of ${fmtNum(r.cap_month_days, 0)} days still ahead, full month base ${fmtUSD(r.cap_full_base, 2)}`
                     : ` · Period ends mid-month: ${fmtNum(r.cap_days, 0)} of ${fmtNum(r.cap_month_days, 0)} days after the period end, full month base ${fmtUSD(r.cap_full_base, 2)}`) : ''}`)}"` : ''}>${r.salary_pending && r.base === 0 ? '<span class="badge badge-warn">Pending ($0.00)</span>' : fmtUSD(r.base, 2)}</td><td class="r">${r.reimb ? fmtUSD(r.reimb, 2) : '<span class="mu">—</span>'}</td>` : ''}
                   <td class="r">${r.ot_hrs ? fmtNum(r.ot_hrs, 1) : '<span class="mu">—</span>'}</td>
-                  ${canShowAttDollars ? `<td class="r">${r.att_ot_pay ? fmtUSD(r.att_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r"${r.trip_ot_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.trip_ot_cnt, 0)} night OT trips (${fmtNum(r.sales_ot_trips || 0, 0)} Sales · ${fmtNum(r.raw_ot_trips || 0, 0)} Material)`)}"` : ''}>${r.trip_ot_pay ? fmtUSD(r.trip_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.site_allow ? fmtUSD(r.site_allow, 2) : '<span class="mu">—</span>'}</td>` : ''}
+                  ${canShowAttDollars ? `<td class="r">${r.att_ot_pay ? fmtUSD(r.att_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r"${r.trip_ot_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.trip_ot_cnt, 0)} night OT trips (${fmtNum(r.sales_ot_trips || 0, 0)} Sales · ${fmtNum(r.raw_ot_trips || 0, 0)} Material)`)}"` : ''}>${r.trip_ot_pay ? fmtUSD(r.trip_ot_pay, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.site_allow ? fmtUSD(r.site_allow, 2) : '<span class="mu">—</span>'}</td><td class="r"${r.perk_allow ? ` data-ui-tip="${esc(describePerkPayLines(r.perk_lines))}"` : ''}>${r.perk_allow ? fmtUSD(r.perk_allow, 2) : '<span class="mu">—</span>'}</td>` : ''}
                   <td class="r">${r.late_hrs ? fmtNum(r.late_hrs, 1) : '<span class="mu">—</span>'}</td>
                   ${canShowAttDollars ? `<td class="r">${r.late_ded ? fmtUSD(r.late_ded, 2) : '<span class="mu">—</span>'}</td>` : ''}
                   <td class="r"${(r.gap_days > 0 || r.unacc_vac_days > 0) ? ` data-ui-tip="${esc(canShowAttDollars ? `${fmtNum(r.rec_absent_days, 1)}d recorded absence${r.gap_days > 0 ? ` (${fmtNum(r.gap_days, 0)}d contract start/end gap deducted in Absence $)` : ''}${r.unacc_vac_days > 0 ? ` (${fmtNum(r.unacc_vac_days, 1)}d vacation over the yearly allowance deducted in Absence $)` : ''}` : `${fmtNum(r.rec_absent_days, 1)}d recorded absence`)}"` : ''}>${r.absent_days ? fmtNum(r.absent_days, 1) : '<span class="mu">—</span>'}</td>
-                  ${canShowAttDollars ? `<td class="r">${r.abs_ded ? fmtUSD(r.abs_ded, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.ded ? fmtUSD(r.ded, 2) : '<span class="mu">—</span>'}</td><td class="r"${(r.reimb || r.extras || r.ded) ? ` data-ui-tip="${esc(`Base: ${fmtUSD(r.base, 2)} · Reimb: +${fmtUSD(r.reimb, 2)} · Extras: ${fmtSignedUSD(r.extras, 2)} · Reimb Ded: -${fmtUSD(r.ded, 2)}`)}"` : ''}><strong>${fmtUSD(r.earnings, 2)}</strong></td><td class="r"${r.config_paid ? ` data-ui-tip="${esc(`Vouchers: ${fmtUSD(r.vouchers_paid, 2)} · Opening Config: ${fmtUSD(r.config_paid, 2)}`)}"` : ''}><strong>${fmtUSD(r.paid, 2)}</strong></td><td class="r ${r.balance < 0 ? 'pbi-neg' : ''}"${lbpNote ? ` data-ui-tip="${esc(lbpNote)}"` : ''}><strong>${fmtUSD(r.balance, 2)}</strong></td><td class="r"${r.advance_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.advance_cnt, 0)} post-cutoff advance voucher(s)`)}"` : ''}>${r.advances ? `<span class="badge badge-brass">${fmtUSD(r.advances, 2)}</span>` : '<span class="mu">—</span>'}</td>` : ''}
+                  ${canShowAttDollars ? `<td class="r">${r.abs_ded ? fmtUSD(r.abs_ded, 2) : '<span class="mu">—</span>'}</td><td class="r">${r.ded ? fmtUSD(r.ded, 2) : '<span class="mu">—</span>'}</td><td class="r"${(r.reimb || r.extras || r.ded || r.perk_allow) ? ` data-ui-tip="${esc(`Base: ${fmtUSD(r.base, 2)} · Reimb: +${fmtUSD(r.reimb, 2)} · Extras: ${fmtSignedUSD(r.extras, 2)}${r.perk_allow ? ` · Perks: +${fmtUSD(r.perk_allow, 2)}` : ''} · Reimb Ded: -${fmtUSD(r.ded, 2)}`)}"` : ''}><strong>${fmtUSD(r.earnings, 2)}</strong></td><td class="r"${r.config_paid ? ` data-ui-tip="${esc(`Vouchers: ${fmtUSD(r.vouchers_paid, 2)} · Opening Config: ${fmtUSD(r.config_paid, 2)}`)}"` : ''}><strong>${fmtUSD(r.paid, 2)}</strong></td><td class="r ${r.balance < 0 ? 'pbi-neg' : ''}"${lbpNote ? ` data-ui-tip="${esc(lbpNote)}"` : ''}><strong>${fmtUSD(r.balance, 2)}</strong></td><td class="r"${r.advance_cnt ? ` data-ui-tip="${esc(`${fmtNum(r.advance_cnt, 0)} post-cutoff advance voucher(s)`)}"` : ''}>${r.advances ? `<span class="badge badge-brass">${fmtUSD(r.advances, 2)}</span>` : '<span class="mu">—</span>'}</td>` : ''}
                 </tr>`;
-              }).join('') || emptyRow(canShowAttDollars ? 18 : 6, 'No staff records match filter')}
-              ${showMoreRow('pay_staff', filteredStaff.length, canShowAttDollars ? 18 : 6)}
+              }).join('') || emptyRow(canShowAttDollars ? 19 : 6, 'No staff records match filter')}
+              ${showMoreRow('pay_staff', filteredStaff.length, canShowAttDollars ? 19 : 6)}
             </tbody>
             <tfoot>
               <tr>
                 <td colspan="3">TOTAL (${fmtNum(filteredStaff.length)} ${statusMode === 'all' ? '' : statusMode.toUpperCase() + ' '}STAFF)</td>
                 ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.base, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + (r.reimb || 0), 0), 2)}</td>` : ''}
                 <td class="r">${fmtNum(filteredStaff.reduce((a, r) => a + r.ot_hrs, 0), 1)}</td>
-                ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.att_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.trip_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(totalSiteAllow, 2)}</td>` : ''}
+                ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.att_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.trip_ot_pay, 0), 2)}</td><td class="r">${fmtUSD(totalSiteAllow, 2)}</td><td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + (r.perk_allow || 0), 0), 2)}</td>` : ''}
                 <td class="r">${fmtNum(filteredStaff.reduce((a, r) => a + r.late_hrs, 0), 1)}</td>
                 ${canShowAttDollars ? `<td class="r">${fmtUSD(filteredStaff.reduce((a, r) => a + r.late_ded, 0), 2)}</td>` : ''}
                 <td class="r">${fmtNum(filteredStaff.reduce((a, r) => a + r.absent_days, 0), 1)}</td>
@@ -61367,7 +63726,7 @@
 
       ${driverOtPanelHtml}
 
-      ${!canShowAttDollars ? '' : `<div class="panel-card" id="payUnmatchedPanel">
+      ${!canShowAttDollars ? '' : `<div class="panel-card" id="payUnmatchedPanel" data-keep-cols="1">
         <div class="panel-head">
           <div>
             <div class="panel-title"><span>UNMATCHED SALARY DISBURSEMENTS &amp; CONTRACT COVERAGE AUDIT (${fmtNum(filteredUnmatched.length)} STAFF · ${fmtUSD(unmatchedUsd, 2)})</span></div>
@@ -77164,7 +79523,7 @@
 
       return `
         ${kpiHtml}
-        <div class="panel-card" id="trdReconPanel">
+        <div class="panel-card" id="trdReconPanel" data-keep-cols="1">
           <div class="panel-head" style="flex-wrap:wrap;gap:8px">
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
               <div class="panel-title"><span>${ic('trd_recon')} LIVE APP VS. HISTORICAL PARALLEL-RUN RECONCILIATION (${fmtNum(filteredRec.length)})</span></div>
@@ -93944,6 +96303,7 @@
     }
     clearStmt16DeltaContextBanner();
     closeAllModalModulePopovers();
+    if (FORM_UI) FORM_UI._empCareerContext = null;
     const isInteractiveClose = Boolean((ev && ev.isTrusted) || window.__MFG_TEST_UNSAVED_CLOSE);
     if (force !== true && isInteractiveClose && isIndDomainModalDirty()) {
       promptUnsavedIndSwitch({ type: 'close' });
@@ -129970,6 +132330,7 @@
               if (pos.otHours > 0) attParts.push(`+${fmtNum(pos.otHours, 1)}h OT (+${fmtUSD(pos.otPay, 2)})`);
               if (pos.extraUsd > 0) attParts.push(`+${fmtUSD(pos.extraUsd, 2)} Bonus`);
               if (pos.logUsd > 0) attParts.push(`+${fmtUSD(pos.logUsd, 2)} Site Transp.`);
+              if (pos.perkAllowUsd > 0) attParts.push(`+${fmtUSD(pos.perkAllowUsd, 2)} Perks`);
               if (pos.flUsd > 0) attParts.push(`+${fmtUSD(pos.flUsd, 2)} Freelance`);
               if (pos.lateHours > 0) attParts.push(`-${fmtNum(pos.lateHours, 1)}h Late (-${fmtUSD(pos.lateDed, 2)})`);
               if (pos.unpaidLeaveDays > 0) attParts.push(`-${fmtNum(pos.unpaidLeaveDays, 1)}d Leave (-${fmtUSD(pos.leaveDed, 2)})`);
@@ -132637,10 +134998,17 @@
             const diffBase = amt > 0 && payBasis === 'Monthly' && !prof.salaryPending ? round2(amt - prof.monthlySalary) : null;
             empStrip.hidden = false;
             empStrip.className = 'att-contract-strip' + (sameDayDup ? ' is-warn' : '');
+            const careerCtx = (FORM_UI && FORM_UI._empCareerContext && !STATE.editingRecord) ? FORM_UI._empCareerContext : null;
+            const careerBannerBadge = careerCtx
+              ? (careerCtx.mode === 'rehire'
+                  ? `<span class="badge badge-warn">Return to Work · Spell #${fmtNum(careerCtx.nextSpellNum || 2, 0)}${careerCtx.awaySinceLabel ? ` (after ${esc(careerCtx.awaySinceLabel)} away)` : ''}</span>`
+                  : `<span class="badge badge-info">Salary / Contract Adjustment · Previous contract auto-closes the day before effective date</span>`)
+              : '';
             empStrip.innerHTML = `
               <div>
                 <strong>${esc(prof.staff)}</strong>
                 <span class="badge ${prof.status === 'Current' || prof.status === 'Active' ? 'badge-ok' : 'badge-neutral'}">${esc(prof.status)} Contract (${esc(prof.company || curCo)})</span>
+                ${careerBannerBadge}
                 ${prof.salaryPending ? '<span class="badge badge-warn">Salary Pending ($0.00)</span>' : ''}
                 ${diffBase != null && Math.abs(diffBase) > 0.01 ? `<span class="badge ${diffBase > 0 ? 'badge-info' : 'badge-warn'}">${diffBase > 0 ? '+' : ''}${fmtUSD(diffBase, 2)} vs Current Base</span>` : ''}
                 ${sameDayDup ? `<span class="badge badge-warn">Duplicate Start Date (${esc(fmtDateDMY(txDate))})</span>` : ''}
@@ -144365,8 +146733,8 @@
               date: initAssignStart,
               rep_date: initAssignStart,
               staff: record.name,
-              role: record.role || 'General Labour',
-              role_category: record.role_category || resolveRoleCategory(record.role || 'General Labour', ''),
+              role: record.role || '',
+              role_category: record.role_category || resolveRoleCategory(record.role || '', ''),
               equipment: record.default_equipment || '',
               start_date: initAssignStart,
               end_date: '',
@@ -144381,6 +146749,16 @@
             STATE.customRecords.staff_assignments.unshift(initSa);
             extraApiPosts.push(['staff_assignments', Object.assign({}, initSa)]);
           }
+        } else if (isEditingExisting) {
+          syncStaffRoleAndEquipmentOnSave({
+            crKey: 'staff_members',
+            record,
+            origRow: (editCtx && editCtx.orig) || null,
+            isNew: false,
+            effectiveFrom: initAssignStart,
+            extraApiPosts,
+            rollbackSnap: modalSaveRollbackSnap
+          });
         }
       }
       if (crKey === 'staff_members' || crKey === 'employments' || crKey === 'freelance_entries') {
@@ -144818,6 +147196,16 @@
       }
       if (record && (crKey === 'documents' || (Array.isArray(record.attachments) && record.attachments.length) || Boolean(editOrigModal))) {
         syncRecordAttachmentsToDocumentVault(crKey, record, extraApiPosts);
+      }
+      if (crKey === 'employments') {
+        syncStaffRoleAndEquipmentOnSave({
+          crKey: 'employments',
+          record,
+          origRow: editOrigModal,
+          isNew: !isEditingExisting || Boolean(keptPeriodModal),
+          extraApiPosts,
+          rollbackSnap: modalSaveRollbackSnap
+        });
       }
       applyCustomRecordsToSeed();
       if (isEffModalTbl || crKey === 'products') {
@@ -146267,6 +148655,7 @@
     const isEffVoidTbl = voidedTargetPre ? isEffectiveSeriesTable(crKey, voidedTargetPre) : false;
     const snapTables = [];
     if (!batchCollector && (isEffVoidTbl || crKey === 'products')) snapTables.push(crKey);
+    if (!batchCollector && (crKey === 'staff_assignments' || crKey === 'employments') && !snapTables.includes('staff_members')) snapTables.push('staff_members');
     const rbSnap = (batchCollector && batchCollector.rbSnap) ? batchCollector.rbSnap : _captureLedgerAndGeoRollbackSnap(snapTables, false);
     const canonTargetId = String((seedRow && seedRow.id) || (r && r.id) || q);
     rbSnap.snapSeedRow(crKey, canonTargetId);
@@ -146517,6 +148906,71 @@
       reopenedVoidPeers = reopenChronologicalSeriesOnVoid(crKey, voidedTarget, extraVoidPosts);
     }
     if (!batchCollector) applyCustomRecordsToSeed();
+    if (canModifyData() && voidedTarget && (crKey === 'staff_assignments' || crKey === 'employments')) {
+      const voidStaff = String(voidedTarget.staff || voidedTarget.name || '').trim();
+      const voidCo = String(voidedTarget.company || '').trim();
+      const skVoid = norm(voidStaff);
+      if (skVoid) {
+        const todayV = todayISO();
+        const smCandidates = (SEED.records && Array.isArray(SEED.records.staff_members) ? SEED.records.staff_members : [])
+          .concat((STATE.customRecords && Array.isArray(STATE.customRecords.staff_members)) ? STATE.customRecords.staff_members : []);
+        const customSaV = new Set(((STATE.customRecords && STATE.customRecords.staff_assignments) || []).map(x => x && x.id != null ? String(x.id) : '').filter(Boolean));
+        const allAssignV = ((SEED.records.staff_assignments || []).concat((STATE.customRecords && STATE.customRecords.staff_assignments) || []))
+          .filter(x => x && !x.voided && norm(x.staff) === skVoid && String(x.id || '') !== canonTargetId && (String(x.role || '').trim() || String(x.equipment || '').trim()))
+          .sort((a, b) => {
+            const cDt = String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || ''));
+            if (cDt !== 0) return cDt;
+            return (b.source !== 'seed' || customSaV.has(String(b.id || '')) ? 1 : 0) - (a.source !== 'seed' || customSaV.has(String(a.id || '')) ? 1 : 0);
+          });
+        const allEmpV = ((SEED.records.employments || []).concat((STATE.customRecords && STATE.customRecords.employments) || []))
+          .filter(x => x && !x.voided && norm(x.staff || x.name) === skVoid && String(x.id || '') !== canonTargetId)
+          .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
+        const seenSmIds = new Set();
+        let syncedAnySm = false;
+        smCandidates.forEach(sm => {
+          if (!sm || sm.voided || sm.id == null) return;
+          const smIdStr = String(sm.id);
+          if (seenSmIds.has(smIdStr)) return;
+          if (norm(sm.name || sm.staff) !== skVoid) return;
+          const smCo = sm.company ? norm(canonCompany(sm.company)) : '';
+          if (voidCo && smCo && norm(canonCompany(voidCo)) !== smCo) return;
+          seenSmIds.add(smIdStr);
+          rbSnap.snapSeedRow('staff_members', smIdStr);
+          const prevRole = String(sm.role || '');
+          const prevCat = String(sm.role_category || '');
+          const prevEq = String(sm.default_equipment || '');
+          const coAssigns = smCo ? allAssignV.filter(x => !x.company || norm(canonCompany(x.company)) === smCo) : allAssignV;
+          const coEmps = smCo ? allEmpV.filter(x => !x.company || norm(canonCompany(x.company)) === smCo) : allEmpV;
+          const survAssign = coAssigns.find(x => x.status !== 'Ended' && (!x.end_date || String(x.end_date).slice(0, 10) >= todayV)) || coAssigns[0] || null;
+          const survEmp = coEmps.find(x => x.status !== 'Ended' && (!x.end_date || String(x.end_date).slice(0, 10) >= todayV)) || coEmps[0] || null;
+          const nextRole = (survAssign && survAssign.role) || (survEmp && survEmp.role) || '';
+          const roleWasVoidedTarget = Boolean(voidedTarget.role && norm(prevRole) === norm(voidedTarget.role));
+          if (nextRole && (roleWasVoidedTarget || !prevRole)) {
+            sm.role = nextRole;
+            const nextCat = resolveRoleCategory(nextRole, (survAssign && survAssign.role_category) || (survEmp && survEmp.role_category) || prevCat);
+            if (nextCat) {
+              sm.role_category = nextCat;
+              sm.worker_category = nextCat;
+            }
+          }
+          if (crKey === 'staff_assignments' && norm(prevEq) === norm(voidedTarget.equipment || '')) {
+            sm.default_equipment = (survAssign && survAssign.equipment) || '';
+          }
+          if (sm.role !== prevRole || sm.role_category !== prevCat || String(sm.default_equipment || '') !== prevEq) {
+            sm.modified_by = whoEmail || activeUser().email;
+            sm.modified_at = nextMonotonicIsoForRecord(sm, sm);
+            if (!Array.isArray(STATE.customRecords.staff_members)) STATE.customRecords.staff_members = [];
+            const ciSm = STATE.customRecords.staff_members.findIndex(x => x && String(x.id) === smIdStr);
+            if (ciSm >= 0) Object.assign(STATE.customRecords.staff_members[ciSm], sm);
+            else STATE.customRecords.staff_members.unshift(Object.assign({}, sm));
+            extraVoidPosts.push(['staff_members', Object.assign({}, sm)]);
+            syncedAnySm = true;
+          }
+        });
+        syncStaffCurrentFromLogs(voidStaff, voidCo);
+        if (syncedAnySm && !batchCollector) applyCustomRecordsToSeed();
+      }
+    }
     // Undo of a price agreement: what it re-priced back and which typed prices it left, shown once the void is done
     // and kept on the voided agreement
     const mfgUndoImpact = crKey === 'price_rules' ? newSiblingRepriceImpact() : null;
@@ -150586,7 +153040,9 @@
       } else if (canModifyTextOnly() && body) {
         applyWordOnlyModalNumberLocks(body);
       }
+      if (FORM_UI) FORM_UI._empCareerContext = null;
     } else if (prefill && typeof prefill === 'object') {
+      if (FORM_UI) FORM_UI._empCareerContext = null;
       const pfCo = prefill.co || prefill.company;
       if (pfCo && ($('f_company') || $('f_staff_company')) && allowedCompanyNames().includes(pfCo)) {
         if ($('f_company')) $('f_company').value = pfCo;
@@ -150615,7 +153071,35 @@
       }
       if (prefill.role && $('f_role')) $('f_role').value = prefill.role;
       if ((prefill.eq || prefill.equipment) && $('f_truck')) $('f_truck').value = prefill.eq || prefill.equipment;
-      if ((prefill.staff || prefill.role || prefill.eq || prefill.equipment)) recalcForm();
+      if (form === 'employment' && (prefill._careerSalaryChange || prefill._careerRehire)) {
+        const pc = prefill.prevContract || null;
+        const effCanDollars = typeof canViewPayrollDollarAmounts === 'function' ? canViewPayrollDollarAmounts() : true;
+        if (FORM_UI) {
+          FORM_UI._empCareerContext = {
+            mode: prefill._careerRehire ? 'rehire' : 'salary_change',
+            awaySinceDate: String(prefill.awaySinceDate || ''),
+            awaySinceLabel: String(prefill.awaySinceLabel || ''),
+            nextSpellNum: Number(prefill.nextSpellNum || 2)
+          };
+        }
+        if ($('f_date')) $('f_date').value = todayISO();
+        if (pc) {
+          if (pc.worker_category && $('f_emp_cat')) $('f_emp_cat').value = pc.worker_category;
+          if (pc.pay_type && $('f_paytype')) $('f_paytype').value = pc.pay_type;
+          if (effCanDollars) {
+            const baseAmt = Number(pc.salary_usd != null ? pc.salary_usd : (pc.monthly_salary || pc.amount || 0));
+            if (baseAmt > 0 && $('f_amount')) $('f_amount').value = String(baseAmt);
+            if (Number(pc.reimbursement || 0) > 0 && $('f_reimb')) $('f_reimb').value = String(pc.reimbursement);
+            if (Number(pc.deduction || 0) > 0 && $('f_ded')) $('f_ded').value = String(pc.deduction);
+          }
+          if (Number(pc.working_days || 0) > 0 && $('f_workdays')) $('f_workdays').value = String(pc.working_days);
+          if (Number(pc.working_hours || 0) > 0 && $('f_workhours')) $('f_workhours').value = String(pc.working_hours);
+          if (pc.vacation_days != null && $('f_vacdays')) $('f_vacdays').value = String(pc.vacation_days);
+        }
+        recalcForm();
+      } else if ((prefill.staff || prefill.role || prefill.eq || prefill.equipment)) {
+        recalcForm();
+      }
       if (prefill.cat && $('f_category')) {
         $('f_category').value = prefill.cat;
         FORM_UI.lastCategory = '';
@@ -151461,6 +153945,7 @@
     if (STATE.saving && !force) return;
     clearStmt16DeltaContextBanner();
     closeAllModalModulePopovers();
+    if (FORM_UI) FORM_UI._empCareerContext = null;
     cancelNearCopyLiveCheck();
     if (typeof closeNearCopyPeekPopover === 'function') closeNearCopyPeekPopover(false, 'mfg');
     FORM_UI.nearCopyPeekItems = [];
@@ -157612,6 +160097,7 @@
         { key: 'name', label: 'Staff Name *', type: 'text', sec: 1, getVal: r => r.name || r.staff || '' },
         { key: 'father_name', label: "Father's Name", type: 'text', sec: 1, placeholder: "Optional father's name" },
         { key: 'role', label: 'Role *', type: 'combo', dl: 'dl_insp_roles', sec: 1, placeholder: 'Select or type role...' },
+        { key: 'effective_from', label: 'Role Effective From', type: 'date', sec: 1, drawerOnly: true, getVal: r => getStaffRoleModifyContext(r).defaultEffFrom },
         { key: 'nationality', label: 'Nationality', type: 'combo', dl: 'dl_insp_nationalities', sec: 1, placeholder: 'Select or type nationality...' },
         { key: 'dob', label: 'Date of Birth', type: 'date', sec: 1 },
         { key: 'id_doc_kind', label: 'ID Type', type: 'select', options: [['', 'Standard ID (No Expiry)'], ['lebanese_id', 'Lebanese ID Card'], ['civil_extract', 'Civil Extract'], ['passport', 'Passport'], ['residency', 'Residency Permit'], ['foreign_id', 'Foreign ID / Card']], sec: 1 },
@@ -158849,7 +161335,7 @@
       panel = document.createElement('div');
       panel.id = 'recordInspector';
       panel.className = 'modal-backdrop';
-      panel.innerHTML = '<div class="modal-card inspector-card" role="dialog" aria-modal="true" aria-labelledby="inspectorTitle"><div class="modal-header"><div><span class="modal-eyebrow" id="inspectorEyebrow"></span><h2 id="inspectorTitle"></h2></div><div class="insp-modal-hdr-acts"><div class="insp-row-step-nav" id="inspRowStepNav" role="group" aria-label="Row navigation" hidden><button type="button" class="insp-row-step-btn" id="inspRowPrevBtn" aria-label="Previous row (Alt+Up)" data-ui-tip="Previous row (Alt+Up)"><span class="insp-row-step-arr" aria-hidden="true">‹</span><span class="insp-row-step-lbl">Previous</span></button><span class="insp-row-step-pos" id="inspRowStepPos" data-no-i18n="1"></span><button type="button" class="insp-row-step-btn" id="inspRowNextBtn" aria-label="Next row (Alt+Down)" data-ui-tip="Next row (Alt+Down)"><span class="insp-row-step-lbl">Next</span><span class="insp-row-step-arr" aria-hidden="true">›</span></button></div><button type="button" class="modal-close-btn" id="inspectorCloseBtn" aria-label="Close">✕</button></div></div><div class="modal-body" id="inspectorBody"></div></div>';
+      panel.innerHTML = '<div class="modal-card inspector-card" role="dialog" aria-modal="true" aria-labelledby="inspectorTitle"><div class="modal-header"><div><span class="modal-eyebrow" id="inspectorEyebrow"></span><h2 id="inspectorTitle"></h2></div><div class="insp-modal-hdr-acts"><div class="insp-row-step-nav" id="inspRowStepNav" role="group" aria-label="Row navigation" hidden><button type="button" class="insp-row-step-btn" id="inspRowPrevBtn" aria-label="Previous row (Alt+Up)" data-ui-tip="Previous row (Alt+Up)"><svg class="insp-row-step-arr" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 6l-6 6 6 6"/></svg><span class="insp-row-step-lbl">Previous</span></button><span class="insp-row-step-pos" id="inspRowStepPos" data-no-i18n="1"></span><button type="button" class="insp-row-step-btn" id="inspRowNextBtn" aria-label="Next row (Alt+Down)" data-ui-tip="Next row (Alt+Down)"><span class="insp-row-step-lbl">Next</span><svg class="insp-row-step-arr" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 6l6 6-6 6"/></svg></button></div><button type="button" class="modal-close-btn" id="inspectorCloseBtn" aria-label="Close">✕</button></div></div><div class="modal-body" id="inspectorBody"></div></div>';
       document.body.appendChild(panel);
       wireBackdropDismiss(panel, closeRecordInspector);
       $('inspectorCloseBtn').addEventListener('click', closeRecordInspector);
@@ -161967,6 +164453,8 @@
           </div>
         ` : ''}
 
+        ${renderStaffCareerSectionHtml(key, row, { isInspWordOnly })}
+
         <!-- Structured Form Sections (m12_forms.py) -->
         <div class="pa-form-sections">
           ${sections.map(sec => `
@@ -162365,6 +164853,9 @@
         closeRecordInspector({ restoreFocus: false });
         openHrPrintPack({ staff: stName, staffId, empId, company: staffCo });
       });
+    }
+    if (!tc && activeTab === 'general') {
+      wireStaffCareerSection(bodyEl, key, row, { activeTab });
     }
     const inspMarkRenewalBtn = $('inspMarkRenewalBtn');
     const inspClearRenewalBtn = $('inspClearRenewalBtn');
@@ -162902,6 +165393,20 @@
             const effPkgMo = round2(effBaseMo + mReimb);
             html = `<span>Monthly Package: <b>${fmtUSD(effPkgMo, 2)}</b>${mReimb > 0 ? ` <small>(${fmtUSD(effBaseMo, 2)} Base + ${fmtUSD(mReimb, 2)} Reimb.${mDed > 0 ? ` · -${fmtUSD(mDed, 2)}/d abs` : ''})</small>` : ''}</span>${isPendingSalaryEmployment(row) && effPkgMo > 0 ? `<span>Status: <b style="color:var(--ok)">✓ Clears Pending Salary · Retroactive from ${esc(row.start_date || 'Start')}</b></span>` : ''}`;
           }
+        }
+      } else if (key === 'staff_members') {
+        const nextRole = getModVal('role');
+        const nextEq = getModVal('default_equipment');
+        const roleCtx = getStaffRoleModifyContext(row);
+        const effDt = getModVal('effective_from') || roleCtx.defaultEffFrom || todayISO();
+        const roleCat = resolveRoleCategory(nextRole, row.role_category || row.worker_category || 'Site & Operations') || 'Site & Operations';
+        const openStart = roleCtx.openCustomAssign ? String(roleCtx.openCustomAssign.start_date || roleCtx.openCustomAssign.date || '').slice(0, 10) : '';
+        const isSplitMod = Boolean(roleCtx.openCustomAssign && openStart && effDt > openStart && (norm(nextRole) !== norm(roleCtx.openCustomAssign.role || '') || norm(nextEq) !== norm(roleCtx.openCustomAssign.equipment || '')));
+        if (isSplitMod) {
+          const prevEndDmy = fmtDateDMY(prevDayISO(effDt) || openStart);
+          html = `<span>Role Transition: <b>${esc(roleCtx.openCustomAssign.role || 'Prior')}</b> (ends ${esc(prevEndDmy)}) to <b>${esc(nextRole || 'Unset')}</b> (from ${esc(fmtDateDMY(effDt))})</span><span>Tip: <b>Set Role Effective From to ${esc(fmtDateDMY(openStart))} to correct in place</b></span>`;
+        } else {
+          html = `<span>Role Assignment: <b>${esc(nextRole || 'Unset')}</b> (${esc(roleCat)})</span><span>Effective From: <b>${esc(fmtDateDMY(effDt))}</b></span>${nextEq ? `<span>Unit: <b>${esc(nextEq)}</b></span>` : ''}`;
         }
       } else if (key === 'fuel_malfunctions') {
         const mItem = getModVal('item') || row.item || 'Diesel';
@@ -163554,6 +166059,10 @@
           toast('Effective To Date cannot be before Effective From Date.', 'err');
           return;
         }
+        if (key === 'staff_members' && effFromDate && !isValidStrictIsoCalendarDate(effFromDate)) {
+          toast('Role Effective From must be a valid calendar YYYY-MM-DD date.', 'err');
+          return;
+        }
         const candStartDt = String((pendingUpdates.start_date !== undefined ? pendingUpdates.start_date : row.start_date) || '').slice(0, 10);
         const candEndDt = String((pendingUpdates.end_date !== undefined ? pendingUpdates.end_date : (pendingUpdates.effective_to !== undefined ? pendingUpdates.effective_to : (row.end_date || row.effective_to))) || '').slice(0, 10);
         if (candStartDt && candEndDt && candEndDt < candStartDt) {
@@ -163849,8 +166358,9 @@
         const origRowSnap = Object.assign({}, row);
         const inspGeoTouched = key === 'sites' || key === 'regions' || key === 'customers' || key === 'suppliers';
         const inspRollbackSnap = (hasServerApi() && !isDemoScopeActive() && !window.__fastInspectorModifyTest)
-          ? _captureLedgerAndGeoRollbackSnap(['sites', 'regions', 'jv_partnerships', 'price_rules', 'customers', 'suppliers'], inspGeoTouched)
+          ? _captureLedgerAndGeoRollbackSnap(['sites', 'regions', 'jv_partnerships', 'price_rules', 'customers', 'suppliers', 'staff_members', 'staff_assignments', 'employments', 'staff_roles'], inspGeoTouched)
           : null;
+        const inspNewRolePosts = [];
         if (inspRollbackSnap) {
           inspRollbackSnap.snapSeedRow(key, row.id);
           if (targetEqRow && targetEqRow.id) inspRollbackSnap.snapSeedRow('equipment', targetEqRow.id);
@@ -164600,7 +167110,12 @@
             }
           }
           if (row.role) {
-            ensureRoleInRegistry(row.role, row.role_category || '', '');
+            const preRoleE = ((STATE.customRecords && STATE.customRecords.staff_roles) || []).concat((SEED.records && SEED.records.staff_roles) || []).find(sr => sr && !sr.voided && norm(sr.name || sr.role) === norm(row.role));
+            const ensuredE = ensureRoleInRegistry(row.role, row.role_category || '', '');
+            if (!preRoleE && ensuredE && ensuredE.id) {
+              inspNewRolePosts.push(['staff_roles', Object.assign({}, ensuredE)]);
+              if (inspRollbackSnap && typeof inspRollbackSnap.dropOnRestore === 'function') inspRollbackSnap.dropOnRestore('staff_roles', ensuredE.id);
+            }
             row.role_category = resolveRoleCategory(row.role, row.role_category || '');
           }
         } else if (key === 'staff_members') {
@@ -164617,7 +167132,14 @@
               pendingUpdates.nationality_ar = derivedNat;
             }
           }
-          if (row.role) ensureRoleInRegistry(row.role, row.role_category || '', row.default_equipment || '');
+          if (row.role) {
+            const preRoleM = ((STATE.customRecords && STATE.customRecords.staff_roles) || []).concat((SEED.records && SEED.records.staff_roles) || []).find(sr => sr && !sr.voided && norm(sr.name || sr.role) === norm(row.role));
+            const ensuredM = ensureRoleInRegistry(row.role, row.role_category || '', row.default_equipment || '');
+            if (!preRoleM && ensuredM && ensuredM.id) {
+              inspNewRolePosts.push(['staff_roles', Object.assign({}, ensuredM)]);
+              if (inspRollbackSnap && typeof inspRollbackSnap.dropOnRestore === 'function') inspRollbackSnap.dropOnRestore('staff_roles', ensuredM.id);
+            }
+          }
           const rCat = resolveRoleCategory(row.role || '', row.role_category || row.worker_category || 'Site & Operations') || 'Site & Operations';
           row.role_category = rCat;
           row.worker_category = rCat;
@@ -164658,7 +167180,14 @@
             });
           });
         } else if (key === 'staff_assignments') {
-          if (row.role) ensureRoleInRegistry(row.role, row.role_category || '', row.equipment || '');
+          if (row.role) {
+            const preRoleA = ((STATE.customRecords && STATE.customRecords.staff_roles) || []).concat((SEED.records && SEED.records.staff_roles) || []).find(sr => sr && !sr.voided && norm(sr.name || sr.role) === norm(row.role));
+            const ensuredA = ensureRoleInRegistry(row.role, row.role_category || '', row.equipment || '');
+            if (!preRoleA && ensuredA && ensuredA.id) {
+              inspNewRolePosts.push(['staff_roles', Object.assign({}, ensuredA)]);
+              if (inspRollbackSnap && typeof inspRollbackSnap.dropOnRestore === 'function') inspRollbackSnap.dropOnRestore('staff_roles', ensuredA.id);
+            }
+          }
           row.role_category = resolveRoleCategory(row.role || '', row.role_category || '');
           if (row.end_date && String(row.end_date).slice(0, 10) < todayISO()) row.status = 'Ended';
           if (row.staff) syncStaffCurrentFromLogs(row.staff);
@@ -164961,11 +167490,32 @@
             extraApiPosts: hrInspExtraPosts
           });
         }
+        if (key === 'staff_members' && ('role' in pendingUpdates || 'default_equipment' in pendingUpdates || 'name' in pendingUpdates || 'staff' in pendingUpdates)) {
+          syncStaffRoleAndEquipmentOnSave({
+            crKey: 'staff_members',
+            record: row,
+            origRow: origRowSnap,
+            isNew: false,
+            effectiveFrom: effFromDate,
+            extraApiPosts: hrInspExtraPosts,
+            rollbackSnap: inspRollbackSnap
+          });
+        }
         if (window.__fastInspectorModifyTest && (inspSiteCascadePosts.length || hrInspExtraPosts.length)) {
+          if (key === 'employments' && 'role' in pendingUpdates) {
+            syncStaffRoleAndEquipmentOnSave({
+              crKey: 'employments',
+              record: row,
+              origRow: origRowSnap,
+              isNew: false,
+              extraApiPosts: hrInspExtraPosts,
+              rollbackSnap: inspRollbackSnap
+            });
+          }
           applyCustomRecordsToSeed();
         }
         if (!window.__fastInspectorModifyTest) {
-          const inspExtraPosts = inspSiteCascadePosts.concat(hrInspExtraPosts);
+          const inspExtraPosts = inspSiteCascadePosts.concat(hrInspExtraPosts, inspNewRolePosts);
           // Back pay: the row was edited in place, so the contracts before the change are the seed's others plus the
           // row as it was (origRowSnap), when it belonged to the same staff and company.
           let inspBackpayCtx = null;
@@ -164986,6 +167536,16 @@
             if (keptPeriodInsp && inspRollbackSnap && typeof inspRollbackSnap.dropOnRestore === 'function') {
               inspRollbackSnap.dropOnRestore(key, keptPeriodInsp.newId);
             }
+          }
+          if (key === 'employments' && ('role' in pendingUpdates || keptPeriodInsp)) {
+            syncStaffRoleAndEquipmentOnSave({
+              crKey: 'employments',
+              record: row,
+              origRow: origRowSnap,
+              isNew: Boolean(keptPeriodInsp),
+              extraApiPosts: inspExtraPosts,
+              rollbackSnap: inspRollbackSnap
+            });
           }
           applyCustomRecordsToSeed();
           // What a price agreement save re-priced and which typed prices it left (shown once the save is through)
@@ -165568,6 +168128,15 @@
           const bNow = $('inspectorBody');
           if (bNow) restoreScrollSnapshot(bNow, targetInspSnap);
         });
+      }
+    } else if (opts.scrollToId) {
+      const targetScrollEl = bodyEl.querySelector(`#${CSS && CSS.escape ? CSS.escape(String(opts.scrollToId)) : String(opts.scrollToId)}`) || $(opts.scrollToId);
+      if (targetScrollEl) {
+        const bodyRect = bodyEl.getBoundingClientRect();
+        const tgtRect = targetScrollEl.getBoundingClientRect();
+        bodyEl.scrollTop = Math.max(0, bodyEl.scrollTop + (tgtRect.top - bodyRect.top) - 10);
+      } else {
+        bodyEl.scrollTop = 0;
       }
     } else if (!opts.focusModifyField) {
       bodyEl.scrollTop = 0;
@@ -167264,6 +169833,7 @@
     });
 
     enrichGlobalRateTables({ quiet: true });
+    ensureStaffAssignmentsSeeded();
     syncAllStaffCurrentFromLogs();
     applyUserEquipmentWindowsToTickets();
     applySiteCustomerSplits();
@@ -167652,7 +170222,7 @@
     return null;
   }
 
-  function mergeWorkSchedules(remoteSched) {
+  function mergeWorkSchedules(remoteSched, opts = {}) {
     if (!remoteSched || typeof remoteSched !== 'object') return false;
     const ws = ensureWorkSchedulesState();
     let changed = false;
@@ -167722,8 +170292,15 @@
         const incTl = Array.isArray(incObj.policy_timeline) ? incObj.policy_timeline : null;
         const curTlTs = String((curObj && curObj.policy_timeline_updated_at) || '');
         const incTlTs = String(incObj.policy_timeline_updated_at || '');
+        // Posted perk months merge month by month on their own rule (higher rev, then the earlier posting).
+        const perkPm = opts.skipPerkPostings
+          ? { map: (curObj && curObj.perk_postings) || {}, changed: false }
+          : mergePerkPostingsMaps(curObj && curObj.perk_postings, incObj.perk_postings);
         if (!curObj || String(incObj.updated_at || '') > String(curObj.updated_at || '')) {
           const merged = Object.assign({}, curObj || {}, incObj);
+          if (Object.keys(perkPm.map).length) merged.perk_postings = perkPm.map;
+          else if (perkPm.changed || opts.skipPerkPostings) delete merged.perk_postings;
+          if (perkPm.changed) _TIME24_WS_REV++;
           let bumpedMs = 0;
           // The holiday selection and policy_timeline each carry independent clocks so older clients or
           // separate updates cannot accidentally wipe them when touching another field on the company entry.
@@ -167756,8 +170333,16 @@
             patch.policy_timeline = incTl.map(w => _stripLegacyCoTimelineWinFields(Object.assign({}, w)));
             patch.policy_timeline_updated_at = incTlTs;
           }
+          if (perkPm.changed) patch.perk_postings = perkPm.map;
+          if (perkPm.changed && !Object.keys(perkPm.map).length) patch.perk_postings = undefined;
           ws.companyPolicyDefaults[normKey] = Object.assign({}, curObj, patch);
           _holidayCfgRev = (_holidayCfgRev || 0) + 1;
+          changed = true;
+        } else if (curObj && perkPm.changed) {
+          const nextEntry = Object.assign({}, curObj, { perk_postings: perkPm.map });
+          if (!Object.keys(perkPm.map).length) delete nextEntry.perk_postings;
+          ws.companyPolicyDefaults[normKey] = nextEntry;
+          _TIME24_WS_REV++;
           changed = true;
         }
       });
@@ -169383,6 +171968,215 @@
     const sortView = thSort ? String(thSort.getAttribute('data-sort-view') || '') : '';
     return regRowFingerprintOk(table, view, domRows[0], rows[0], sortView) && (n === 1 || regRowFingerprintOk(table, view, domRows[n - 1], rows[n - 1], sortView));
   }
+
+  // ---- Empty columns on every table (owner 2026-11-29: "autohide shouldn't just be limited to payroll, it
+  // should be for all current and future tables") ------------------------------------------------------------
+  // A column that is blank or zero on every row the filters show is marked th.is-all-zero (with
+  // data-auto-empty) so js/table_columns.js hides it beside the "Empty Columns" chip, as on the payroll
+  // registers. table_columns.js calls this for every table it manages, so a future table needs no code.
+  // Judged on the whole filtered set: every painted cell must read blank or zero, and when the table paints
+  // only a page of its rows, every row of the register's own row list (`_tableShownRows` / `_regPanelRows`,
+  // checked against the painted rows first) must be blank or zero through the column's sort key. A table
+  // whose rows cannot be proven complete (no row list, and a pager, a "Show More" button or a page-sized row
+  // count) is left alone. Never marked: the first column, the sorted, filtered or drilled column, a column
+  // with a non-zero TOTAL, a cell holding a control, icon or link, a table whose renderer judges its own
+  // columns (`zeroColCls`, AUTO_EMPTY_OWNED_VIEWS), entry grids, statements, kiosk stations, and exception or
+  // audit lists (AUTO_EMPTY_EVIDENCE_VIEWS, `data-keep-cols` on the table or its panel). A figure where zero
+  // is a result (variance, balance, remaining, on hand, net, settled...) or any figure under a status chip
+  // is hidden only when blank, never for showing zeros.
+  const _autoEmptyRowsMemo = new WeakMap();
+  // Pages where every list is evidence (a zero or a blank there is the finding).
+  const AUTO_EMPTY_EVIDENCE_VIEWS = new Set(['sentinels', 'approvals', 'alert_rules', 'void_log', 'rate_changes']);
+  // Registers whose renderer judges its own columns with zeroColCls (core columns never hidden), on every seat.
+  const AUTO_EMPTY_OWNED_VIEWS = new Set(['pay_staff', 'pay_att_sum', 'pay_emp']);
+  // A figure that reads zero as a result, not as "never used": a variance of 0 proves parity, a balance of 0
+  // says settled. Such a column is hidden only when it is blank, never when it shows zeros.
+  const AUTO_EMPTY_ZERO_FINDING_LBL_RX = /(^|[^a-z])(variance|var|diff|difference|balance|bal|rem|remaining|outstanding|closing|opening|on[- ]?hand|net|due|owed|owes|gap|short|shortfall|unpaid|unsettled|open|settled|recorded)(?![a-z])/i;
+  const AUTO_EMPTY_ZERO_FINDING_KEY_RX = /(variance|diff|balance|(^|_)bal($|_)|(^|_)rem($|_)|remaining|outstanding|closing|on_?hand|(^|_)net($|_)|(^|_)due($|_)|owed|owes|(^|_)gap($|_)|short|unpaid|unsettled|(^|_)open($|_)|settled)/i;
+  // Any pager or "show more" control: the table paints a page, so without a row list it cannot be judged.
+  const AUTO_EMPTY_PAGER_SEL = '[data-fpnl-more], .fpnl-pagination, .pa-sg-pager:not([hidden]), [data-sg-page-next], [data-sg-page-prev], .show-more-btn, [data-show-more], [data-more], [data-page-next], [data-page], [class*="pager"], [class*="pagination"]';
+  const AUTO_EMPTY_PAGER_TXT_RX = /\b(show\s+(\d+\s+)?more|load\s+more|next\s+page|see\s+all|view\s+all)\b/i;
+  // At most this many row reads past the painted page per table (about 30 ms on the 27,000-row registers).
+  const AUTO_EMPTY_MAX_READS = 120000;
+  const AUTO_EMPTY_CELL_CTRL_SEL = 'svg, img, canvas, button, input, select, textarea, a[href], [role="button"], .rel-link, .badge, .pill, .att-inline-badge';
+  const _autoEmptyStats = { lastMs: 0, maxMs: 0, overCap: 0 };
+  // 'blank', 'zero', or '' when the cell carries something.
+  function autoEmptyCellKind(td) {
+    if (!td) return 'blank';
+    if (td.querySelector(AUTO_EMPTY_CELL_CTRL_SEL)) return '';
+    const txt = englishTextOf(td);
+    if (!txt) return 'blank';
+    const p = parseDisplayedNumber(txt);
+    if (p.empty) return 'blank';
+    return (!p.bad && Math.abs(p.n) < 0.005) ? 'zero' : '';
+  }
+  function autoEmptyValKind(v) {
+    if (v == null || v === false) return 'blank';
+    if (typeof v === 'number') return (Number.isFinite(v) && Math.abs(v) < 0.005) ? 'zero' : '';
+    if (typeof v === 'string') {
+      const s = v.replace(/ /g, ' ').trim();
+      if (!s || /^[-–—]$/.test(s)) return 'blank';
+      return /^[-+]?\$?0+(?:\.0+)?%?$/.test(s) ? 'zero' : '';
+    }
+    if (Array.isArray(v)) return v.length === 0 ? 'blank' : '';
+    return '';
+  }
+  // A table with no register row list: complete only when nothing around it pages and its row count is
+  // not a page size (25 a page, 10 on connection tables, 150 on staff registers).
+  function autoEmptyRowsAreComplete(table, n) {
+    if (n % 25 === 0 || n === 10) return false;
+    const scopes = [table.closest('.table-wrap, .table-scroll'), table.closest('.pa-subgrid-box'), table.closest('.panel-card, .panel')].filter(Boolean);
+    for (let i = 0; i < scopes.length; i++) {
+      const sc = scopes[i];
+      if (sc.querySelector(AUTO_EMPTY_PAGER_SEL)) return false;
+      const sib = sc.nextElementSibling;
+      if (sib && (sib.matches(AUTO_EMPTY_PAGER_SEL) || sib.querySelector(AUTO_EMPTY_PAGER_SEL))) return false;
+      const btns = sc.querySelectorAll('button, [role="button"]');
+      for (let b = 0; b < btns.length; b++) {
+        if (AUTO_EMPTY_PAGER_TXT_RX.test(englishTextOf(btns[b]))) return false;
+      }
+    }
+    const metas = Object.values(_shownSliceMeta);
+    for (let i = 0; i < metas.length; i++) {
+      const m = metas[i];
+      if (m && m.lim === n && m.len > m.lim) return false;
+    }
+    return true;
+  }
+  function markAutoEmptyColumns(table) {
+    if (!table || !table.querySelector) return 0;
+    const headRows = table.querySelectorAll(':scope > thead > tr');
+    if (headRows.length !== 1) return 0;
+    const allThs = Array.from(headRows[0].children).filter(el => el.tagName === 'TH' || el.tagName === 'TD');
+    // Clear this pass's earlier marks: the table may be judged again after a filter or a new page.
+    allThs.forEach(th => {
+      if (th.getAttribute('data-auto-empty') === '1') {
+        th.classList.remove('is-all-zero');
+        th.removeAttribute('data-auto-empty');
+      }
+    });
+    const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const done = count => {
+      const t1 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      _autoEmptyStats.lastMs = t1 - t0;
+      if (_autoEmptyStats.lastMs > _autoEmptyStats.maxMs) _autoEmptyStats.maxMs = _autoEmptyStats.lastMs;
+      return count;
+    };
+    if (document.body && document.body.classList.contains('kiosk-locked')) return 0;
+    // Exception and audit lists: a zero there is the finding (a VAT header at $0, a salary with no bank
+    // payment, a parity variance of 0), so those pages and any table or panel marked data-keep-cols keep
+    // every column.
+    if (AUTO_EMPTY_EVIDENCE_VIEWS.has(String(STATE.view || ''))) return 0;
+    if (table.classList.contains('rdl-table') || table.closest('[data-keep-cols]')) return 0;
+    if (table.closest('#entryModal, #indDomainEntryModal, #inspModifyDrawer, form, .a4-sheet, .thermal-paper-roll, .rdl-viewer-shell')) return 0;
+    if (allThs.some(th => th.classList.contains('zc-keep') || th.classList.contains('is-all-zero') || Number(th.getAttribute('colspan') || 1) > 1)) return 0;
+    const thSort = table.querySelector('thead th[data-sort-view]');
+    const sortView = thSort ? String(thSort.getAttribute('data-sort-view') || '') : '';
+    if (AUTO_EMPTY_OWNED_VIEWS.has(sortView)) return 0;
+    const ths = tableTemplateThs(table);
+    if (ths.length < 3) return 0;
+    const domRows = tableDataTrs(table);
+    const n = domRows.length;
+    if (!n) return 0;
+
+    const panel = table.closest('.panel-card, .panel');
+    const regView = sortView || (panel && panel.id) || '';
+    const meta = regView ? getRegisterRowsMeta(sortView, panel) : null;
+    let fullRows = null;
+    if (meta && Array.isArray(meta.rows)) {
+      // A row list that does not match the painted rows is stale or belongs to another table: judge nothing.
+      if (!registerRowsMatchTable(table, regView, meta.rows, meta.limit)) return 0;
+      if (meta.rows.length > n) fullRows = meta.rows;
+    } else if (!autoEmptyRowsAreComplete(table, n)) {
+      return 0;
+    }
+
+    // With a status chip on (Balanced, Healthy, Pending...) the chip may be what makes a figure zero, so
+    // only blank columns go.
+    const chipOn = Boolean(STATE.chipFilter && STATE.chipFilter !== 'all');
+    const cf = (sortView && STATE.colFilters && STATE.colFilters[sortView]) || {};
+    const drill = regView ? getRegDrill(regView) : null;
+    const drillKeys = new Set(drill && Array.isArray(drill.conds) ? drill.conds.map(c => c && c.key).filter(Boolean) : []);
+    const cand = [];
+    ths.forEach((th, idx) => {
+      if (idx === 0) return;
+      if (th.hasAttribute('data-keep-col') || th.hasAttribute('data-row-sel-hdr') || th.querySelector('input, select')) return;
+      if (th.classList.contains('on') || th.classList.contains('col-filtered') || th.classList.contains('th-filtered')) return;
+      const lblEl = th.querySelector('.th-lbl') || th;
+      const lbl = (englishTextOf(lblEl) || th.dataset.colCleanLabel || '').trim();
+      if (!lbl) return;
+      const key = String(th.getAttribute('data-sort-key') || '');
+      if (key && (drillKeys.has(key) || (cf[key] && String(cf[key]).trim()))) return;
+      const foot = registerFootCell(table, idx, ths.length);
+      if (foot) {
+        const ft = parseDisplayedNumber(englishTextOf(foot));
+        if (!ft.empty && !ft.bad && Math.abs(ft.n) >= 0.005) return;
+      }
+      const zeroOk = !chipOn && !AUTO_EMPTY_ZERO_FINDING_LBL_RX.test(lbl) && !(key && AUTO_EMPTY_ZERO_FINDING_KEY_RX.test(key));
+      cand.push({ th, idx, key, keyView: th.getAttribute('data-sort-view') || '', zeroOk });
+    });
+    if (!cand.length) return done(0);
+
+    // 1. Every painted row.
+    let live = cand;
+    let checkedRows = 0;
+    for (let r = 0; r < n && live.length; r++) {
+      const tds = rowTemplateTds(domRows[r]);
+      if (tds.length !== ths.length) continue;
+      checkedRows += 1;
+      live = live.filter(c => {
+        const k = autoEmptyCellKind(tds[c.idx]);
+        return k === 'blank' || (k === 'zero' && c.zeroOk);
+      });
+    }
+    if (!checkedRows) return done(0);
+    // 2. The rows past the painted page, through the column's own value (the one sorting and filters use).
+    // Runs inside one lookup pass under a fixed work cap counted in rows, never in time, so the same data
+    // always gives the same screen (fast or slow PC, shortcuts on or off): each column is charged the whole
+    // row count whether it is read or remembered, and a column past the cap stays shown.
+    if (fullRows && live.length) {
+      const cachesOff = Boolean(window.__MFG_SPEED_CACHES_OFF);
+      let memo = cachesOff ? null : _autoEmptyRowsMemo.get(fullRows);
+      const u = typeof activeUser === 'function' ? activeUser() : null;
+      const memoSig = [
+        SEED._customRev || 0, SEED._industryRev || 0, STATE._indCustomRev || 0, STATE.basis || '', STATE.company || '',
+        regView, sortView, (u && u.id) || '', (typeof salesShowTaxCols === 'function' && salesShowTaxCols()) ? 1 : 0
+      ].join('|');
+      if (!memo || memo.sig !== memoSig) {
+        memo = { sig: memoSig, byKey: new Map() };
+        if (!cachesOff) _autoEmptyRowsMemo.set(fullRows, memo);
+      }
+      let readsLeft = AUTO_EMPTY_MAX_READS;
+      live = withRelPass(() => live.filter(c => {
+        if (!c.key) return false;
+        if (fullRows.length > readsLeft) { _autoEmptyStats.overCap += 1; return false; }
+        readsLeft -= fullRows.length;
+        const sv = c.keyView === sortView ? sortView : '';
+        const mk = sv + '|' + c.key;
+        let kind = memo.byKey.get(mk);
+        if (kind === undefined) {
+          kind = 'blank';
+          if (!sv && !fullRows.some(row => row && Object.prototype.hasOwnProperty.call(row, c.key))) kind = '';
+          for (let i = 0; kind && i < fullRows.length; i++) {
+            const k = autoEmptyValKind(regColVal(fullRows[i], c.key, regView, sv));
+            if (!k) kind = '';
+            else if (k === 'zero') kind = 'zero';
+          }
+          memo.byKey.set(mk, kind);
+        }
+        return kind === 'blank' || (kind === 'zero' && c.zeroOk);
+      }));
+    }
+    // Keep at least two columns on screen.
+    if (ths.length - live.length < 2) return done(0);
+    live.forEach(c => {
+      c.th.classList.add('is-all-zero');
+      c.th.setAttribute('data-auto-empty', '1');
+    });
+    return done(live.length);
+  }
+  window.MFG_EMPTY_COLS = { mark: markAutoEmptyColumns, stats: _autoEmptyStats };
+
   function mountRegisterChartSwitches(container) {
     if (!container) return;
     const prefs = readChartPrefs();
@@ -173198,7 +175992,9 @@
         if (dSr && dSr.reviews && mergeSentinelReviews(dSr.reviews)) auxLocalChanged = true;
         if (dAr && mergeAlertRules(dAr)) auxLocalChanged = true;
         if (dSb && dSb.staff_biometrics && mergeStaffBiometrics(dSb.staff_biometrics)) auxLocalChanged = true;
-        if (dWs && dWs.work_schedules && mergeWorkSchedules(dWs.work_schedules)) auxLocalChanged = true;
+        // On the Edge, posted perk months come only from the /api/sync view (the document merged with this row); the
+        // raw row can lag it after overlapping saves, and reading both would flip a device between them.
+        if (dWs && dWs.work_schedules && mergeWorkSchedules(dWs.work_schedules, { skipPerkPostings: Boolean(isEdgeActive && (window.__ISABI_TEST_EDGE || !IS_HEADLESS_HARNESS) && PARAMS.get('nosse') !== '1' && !navigator.webdriver) })) auxLocalChanged = true;
         if (!geoHoldStillPending && dGeo && dGeo.config && window.MFG_GEO && typeof window.MFG_GEO.importGeoConfig === 'function') {
           if (window.MFG_GEO.importGeoConfig(dGeo.config)) {
             if (typeof window.MFG_GEO.hydrateSeedGeo === 'function') window.MFG_GEO.hydrateSeedGeo(SEED, true);
@@ -173304,6 +176100,7 @@
           STATE.cloudStatus = '● Cloud Live';
           if (store.updatedAt) STATE.cloudUpdatedAt = store.updatedAt;
           noteCloudInSync();
+          _perkPullOkAt = Date.now();
           updateCloudBadges();
           return;
         }
@@ -173536,6 +176333,7 @@
       }
       STATE.cloudStatus = '● Cloud Live';
       STATE.cloudUpdatedAt = remote.updatedAt || '';
+      _perkPullOkAt = Date.now();
       // An unreported positional-id upgrade is itself a reason to push: otherwise a device whose upgrade left its
       // records equal to the cloud would hold the count back and the Edge sunset window could open too early.
       if (!pushChanges && (Number(STATE._legacyPosUpgrades) || 0) > 0) pushChanges = true;
@@ -188077,6 +190875,7 @@
       early_leave_grace_min: earlyGraceM,
       no_clock_out_rule: noOutRule,
       perks: perksArr,
+      perk_rates: normalizePerkRateList(base.perk_rates),
       versions: versionsArr,
       summaryText,
       tone: ['emerald', 'amber', 'sapphire', 'indigo', 'rose'].includes(base.tone) ? base.tone : 'emerald',
@@ -188090,6 +190889,241 @@
       voided_effective_date: base.voided ? String(base.voided_effective_date || '').slice(0, 10) : '',
       updated_at: String(base.updated_at || '')
     };
+  }
+
+  // Perk amounts (owner 2026-11-29): a Policy & Perks Group can put a money amount on a perk, paid per day
+  // worked or per month. The amounts are their own dated list on the group (`perk_rates`), never part of the
+  // policy versions: a new amount starts on a date and closes the one before it the day before (hard rule 12),
+  // so a change never re-prices a month already paid. Eligibility perks (Paid Leave, commission, service charge,
+  // driver trip OT) are worked out elsewhere and never carry an amount here.
+  const PERK_ELIGIBILITY_ONLY = new Set(['paid leave', 'driver trip ot', 'sales commission eligible', 'service charge share']);
+  function isCashPerk(perkId) {
+    const k = norm(perkId);
+    return Boolean(k) && !PERK_ELIGIBILITY_ONLY.has(k);
+  }
+  function normalizePerkRateList(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    list.forEach(r => {
+      if (!r || typeof r !== 'object') return;
+      const perk = String(r.perk || '').trim();
+      const start = String(r.start_date || '').slice(0, 10);
+      if (!perk || !/^\d{4}-\d{2}-\d{2}$/.test(start)) return;
+      const endRaw = String(r.end_date || '').slice(0, 10);
+      const end = /^\d{4}-\d{2}-\d{2}$/.test(endRaw) && endRaw >= start ? endRaw : '';
+      const usd = Math.max(0, Math.min(100000, round2(Number(r.usd) || 0)));
+      const lbp = Math.max(0, Math.min(1e10, Math.round(Number(r.lbp) || 0)));
+      out.push({
+        id: String(r.id || `pkr_${norm(perk).replace(/[^a-z0-9]+/g, '_')}_${start.replace(/-/g, '')}`),
+        perk,
+        basis: r.basis === 'month' ? 'month' : 'day',
+        usd,
+        lbp,
+        start_date: start,
+        end_date: end,
+        set_at: String(r.set_at || ''),
+        set_by: String(r.set_by || '')
+      });
+    });
+    out.sort((a, b) => norm(a.perk).localeCompare(norm(b.perk)) || a.start_date.localeCompare(b.start_date));
+    return out;
+  }
+  function perkRateAt(rates, perkId, isoDate) {
+    const k = norm(perkId);
+    const d = String(isoDate || '').slice(0, 10);
+    const list = Array.isArray(rates) ? rates : [];
+    let hit = null;
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      if (!r || norm(r.perk) !== k) continue;
+      if (r.start_date <= d && (!r.end_date || r.end_date >= d)) hit = r;
+    }
+    return hit;
+  }
+  function perkRateSig(r) {
+    return r ? `${r.basis}|${round2(Number(r.usd) || 0)}|${Math.round(Number(r.lbp) || 0)}` : 'none';
+  }
+  // One amount change for one perk from `fromIso`. `want.basis` 'none' stops the amount (the open one is closed
+  // the day before). A date before the latest start of that perk is refused (forward chronology); a change on
+  // the same start date replaces that entry. Returns { ok, rates, changed, error }.
+  function planPerkRateChange(rates, perkId, want, fromIso, meta = {}) {
+    const list = normalizePerkRateList(rates);
+    const perk = String(perkId || '').trim();
+    const from = String(fromIso || '').slice(0, 10);
+    if (!perk) return { ok: false, rates: list, changed: false, error: 'Perk is required' };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) return { ok: false, rates: list, changed: false, error: 'Enter the date the perk amounts start' };
+    const basis = want && (want.basis === 'month' || want.basis === 'day') ? want.basis : 'none';
+    const usd = Math.max(0, round2(Number(want && want.usd) || 0));
+    const lbp = Math.max(0, Math.round(Number(want && want.lbp) || 0));
+    const isNone = basis === 'none' || (usd <= 0 && lbp <= 0);
+    const k = norm(perk);
+    const mine = list.filter(r => norm(r.perk) === k);
+    const later = mine.filter(r => r.start_date > from).sort((a, b) => a.start_date.localeCompare(b.start_date))[0];
+    if (later) {
+      return { ok: false, rates: list, changed: false, error: 'An amount for this perk already starts on a later date; choose that date or later', laterStart: later.start_date };
+    }
+    const cur = perkRateAt(list, perk, from);
+    const nextSig = isNone ? 'none' : perkRateSig({ basis, usd, lbp });
+    if (perkRateSig(cur) === nextSig) return { ok: true, rates: list, changed: false };
+    const dayBefore = shiftIsoDateByDays(from, -1);
+    let next = list.slice();
+    if (cur) {
+      next = next.filter(r => r !== cur);
+      if (cur.start_date < from) next.push(Object.assign({}, cur, { end_date: dayBefore }));
+    }
+    if (!isNone) {
+      next.push({ perk, basis, usd, lbp, start_date: from, end_date: '', set_at: String(meta.set_at || new Date().toISOString()), set_by: String(meta.set_by || '') });
+    }
+    return { ok: true, rates: normalizePerkRateList(next), changed: true };
+  }
+  // Every save of a group's perk amounts (dialog, scripts, forks) goes through this: what changes must start in
+  // the month in progress or later, one perk's amounts never overlap, and no company the group pays may be
+  // closed on the first day that changes. Returns '' or the refusal.
+  function validatePerkRatesChange(prevList, nextList, groupCompany) {
+    const prevR = normalizePerkRateList(prevList);
+    const nextR = normalizePerkRateList(nextList);
+    const sig = r => `${norm(r.perk)}|${r.basis}|${r.usd}|${r.lbp}|${r.start_date}|${r.end_date || ''}`;
+    const prevSigs = new Set(prevR.map(sig));
+    const nextSigs = new Set(nextR.map(sig));
+    if (prevSigs.size === nextSigs.size && Array.from(prevSigs).every(s => nextSigs.has(s))) return '';
+    const monthStart = `${todayISO().slice(0, 7)}-01`;
+    const tooEarly = 'Perk amounts can start in the month in progress or later; earlier months are already worked out';
+    let firstChanged = '';
+    const touch = d => { if (d && (!firstChanged || d < firstChanged)) firstChanged = d; };
+    const sameBody = (a, b) => norm(a.perk) === norm(b.perk) && a.start_date === b.start_date && a.basis === b.basis && a.usd === b.usd && a.lbp === b.lbp;
+    for (let i = 0; i < prevR.length; i++) {
+      const p = prevR[i];
+      if (nextSigs.has(sig(p))) continue;
+      const kept = nextR.find(n => sameBody(n, p));
+      if (kept) {
+        const oldEnd = p.end_date || '9999-12-31';
+        const newEnd = kept.end_date || '9999-12-31';
+        const from = shiftIsoDateByDays(newEnd < oldEnd ? newEnd : oldEnd, 1);
+        if (from < monthStart) return tooEarly;
+        touch(from);
+        continue;
+      }
+      if (p.start_date < monthStart) return tooEarly;
+      touch(p.start_date);
+    }
+    for (let i = 0; i < nextR.length; i++) {
+      const n = nextR[i];
+      if (prevSigs.has(sig(n)) || prevR.some(p => sameBody(p, n))) continue;
+      if (n.start_date < monthStart) return tooEarly;
+      touch(n.start_date);
+    }
+    for (let i = 1; i < nextR.length; i++) {
+      const a = nextR[i - 1];
+      const b = nextR[i];
+      if (norm(a.perk) === norm(b.perk) && (!a.end_date || a.end_date >= b.start_date)) {
+        return 'Two amounts of the same perk cannot cover the same days';
+      }
+    }
+    const closeFn = window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function'
+      ? window.MFG_AI_EDGE.checkPeriodCloseGuard
+      : null;
+    if (closeFn && firstChanged) {
+      const gco = String(groupCompany || '').trim();
+      const cos = (gco && !/^all(\s+(bus|companies))?$/i.test(gco)) ? [gco] : allowedCompanyNames();
+      for (let i = 0; i < cos.length; i++) {
+        const g = closeFn(cos[i], firstChanged, firstChanged);
+        if (g && g.blocked) return 'A company this group pays is closed through that date; start the perk amounts after the closed period';
+      }
+    }
+    return '';
+  }
+
+  // Posted perk months (owner 2026-11-29, "post monthly"): once a month is over, each company's perk pay for it
+  // is posted and frozen, so a later change to groups, ticks, shifts, defaults or amounts never re-prices it.
+  // Stored on the company's policy-defaults entry as `perk_postings` ({ 'YYYY-MM': { posted_at, posted_by, rev,
+  // people: { <staff key>: { staff, total, usd, lbp, days, lines } } } }), synced with its own rule on the
+  // device, server.py and the Edge: per month the higher rev wins, then the earlier posting, so two devices
+  // posting the same month keep one answer. An Owner re-post raises rev.
+  const PERK_POST_GRACE_DAYS = 3;
+  function normalizePerkPostingsMap(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    Object.keys(raw).forEach(ym => {
+      const m = raw[ym];
+      if (!/^\d{4}-\d{2}$/.test(ym) || !m || typeof m !== 'object') return;
+      out[ym] = {
+        posted_at: String(m.posted_at || ''),
+        posted_by: String(m.posted_by || ''),
+        rev: Math.max(1, Math.round(Number(m.rev) || 1)),
+        people: (m.people && typeof m.people === 'object') ? m.people : {}
+      };
+    });
+    return out;
+  }
+
+  // This device's postings (a) against the server's (b): the server's month is taken, unless this device holds a
+  // higher rev of it (an Owner Post Again not sent yet); months only here are kept until they are sent. The
+  // server decides which posting stands (first received; only an Owner raises rev), so every device ends with
+  // its copy. `changed` says whether the result differs from `a`.
+  function mergePerkPostingsMaps(a, b) {
+    const ma = (a && typeof a === 'object') ? a : {};
+    const mb = (b && typeof b === 'object') ? b : {};
+    const revOf = m => { const v = Number(m && m.rev != null ? m.rev : 1); return Number.isFinite(v) ? Math.max(1, Math.round(v)) : 1; };
+    const out = {};
+    let changed = false;
+    Array.from(new Set(Object.keys(ma).concat(Object.keys(mb)))).forEach(ym => {
+      const loc = ma[ym] || null;
+      const srv = mb[ym] || null;
+      // A higher rev held here stands only while the Owner is signed in (an Owner Post Again on its way); any
+      // other seat takes the server's, so a refused re-post never stays on one device.
+      // A month only here that was posted before this device's last accepted schedule save was refused by the
+      // server (malformed, or not over in UTC): it is dropped so it never stays on one device.
+      const refusedHere = Boolean(loc && !srv && _perkPushOkAt && (Date.parse(String(loc.posted_at || '')) || Infinity) < _perkPushOkAt - 5000);
+      const pick = refusedHere ? null : (!srv ? loc : (!loc ? srv : ((revOf(loc) > revOf(srv) && isOwner()) ? loc : srv)));
+      if (refusedHere) changed = true;
+      if (!pick) return;
+      out[ym] = pick;
+      if (pick !== loc && JSON.stringify(pick) !== JSON.stringify(loc)) changed = true;
+    });
+    return { map: out, changed };
+  }
+  // A month is over once the UTC month has moved past it (the servers judge by UTC too).
+  function perkUtcMonthOver(ym) {
+    return new Date().toISOString().slice(0, 7) > String(ym || '').slice(0, 7);
+  }
+  function getCompanyPerkPostings(company) {
+    const ws = ensureWorkSchedulesState();
+    const e = ws.companyPolicyDefaults && ws.companyPolicyDefaults[norm(company || '')];
+    return normalizePerkPostingsMap(e && typeof e === 'object' ? e.perk_postings : null);
+  }
+  function getPostedPerkMonth(company, ym) {
+    const m = getCompanyPerkPostings(company)[String(ym || '').slice(0, 7)];
+    return m || null;
+  }
+  // Last day a month can still change before it is posted on its own: three days after it ends, or the day the
+  // company's period close reaches its last day.
+  function perkMonthAutoPostDue(company, ym, todayIso = todayISO()) {
+    const { mEnd } = getPayrollMonthBounds(ym);
+    if (todayIso <= mEnd || !perkUtcMonthOver(ym)) return false;
+    if (todayIso > shiftIsoDateByDays(mEnd, PERK_POST_GRACE_DAYS)) return true;
+    const closeFn = window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function'
+      ? window.MFG_AI_EDGE.checkPeriodCloseGuard
+      : null;
+    const g = closeFn ? closeFn(company, mEnd, mEnd) : null;
+    return Boolean(g && g.blocked);
+  }
+
+  // Screen form of an amount: the figures stay untranslated, the basis is a dictionary phrase.
+  function perkRateHtml(r) {
+    if (!r) return '<span>Not Paid</span>';
+    const parts = [];
+    if (Number(r.usd) > 0) parts.push(fmtUSD(r.usd, 2));
+    if (Number(r.lbp) > 0) parts.push(`${fmtNum(r.lbp, 0)} LL`);
+    return `<span class="mono" data-no-i18n>${esc(parts.join(' + ') || '$0.00')}</span> <span>${r.basis === 'month' ? 'Per Month' : 'Per Day Worked'}</span>`;
+  }
+  function describePerkPayLines(lines) {
+    return (Array.isArray(lines) ? lines : []).filter(l => l && l.amount).map(l => {
+      const qty = l.basis === 'month' ? `${fmtNum(l.units, 2)} mo` : `${fmtNum(l.units, 1)}d`;
+      const amts = [];
+      if (Number(l.usd_rate) > 0) amts.push(fmtUSD(l.usd_rate, 2));
+      if (Number(l.lbp_rate) > 0) amts.push(`${fmtNum(l.lbp_rate, 0)} LL`);
+      return `${l.perk}: ${qty} x ${amts.join(' + ') || '$0.00'} ${l.basis === 'month' ? 'Per Month' : 'Per Day Worked'} = ${fmtUSD(l.amount, 2)}`;
+    }).join(' · ');
   }
 
   function _resolveLatestPolicyGroupEntries() {
@@ -188242,6 +191276,7 @@
   }
 
   let _WS_POLICY_MEMO = null;
+  let _WS_POLICY_MEMO_EPOCH = 0;
   function _getWsPolicyMemo() {
     const ws = ensureWorkSchedulesState();
     const pgArr = ws.policyGroups || [];
@@ -188249,7 +191284,7 @@
     let pgStamp = '';
     for (let i = 0; i < pgArr.length; i++) {
       const g = pgArr[i];
-      if (g) pgStamp += `${g.id || ''}:${g.sort_order ?? ''}:${g.updated_at || ''}:${g.voided ? 1 : 0}:${g.voided_effective_date || ''}:${Array.isArray(g.versions) ? g.versions.length : 0}:${g.grace_min ?? ''}:${g.early_leave_grace_min ?? ''}:${g.late_penalty_mode || ''}:${serializeLateBrackets(g.late_brackets)}:${g.late_below_bracket_mode || ''}:${g.late_multiplier ?? ''}:${g.ot_mode || ''}:${g.ot_multiplier ?? ''}:${g.ot_max_hours ?? ''}:${g.ot_snap_mode || ''}:${g.ot_block_min ?? ''}:${g.ot_snap_at_min ?? ''}:${g.company || ''}:${g.name || ''}:${Array.isArray(g.perks) ? g.perks.join(',') : ''};`;
+      if (g) pgStamp += `${g.id || ''}:${g.sort_order ?? ''}:${g.updated_at || ''}:${g.voided ? 1 : 0}:${g.voided_effective_date || ''}:${Array.isArray(g.versions) ? g.versions.length : 0}:${g.grace_min ?? ''}:${g.early_leave_grace_min ?? ''}:${g.late_penalty_mode || ''}:${serializeLateBrackets(g.late_brackets)}:${g.late_below_bracket_mode || ''}:${g.late_multiplier ?? ''}:${g.ot_mode || ''}:${g.ot_multiplier ?? ''}:${g.ot_max_hours ?? ''}:${g.ot_snap_mode || ''}:${g.ot_block_min ?? ''}:${g.ot_snap_at_min ?? ''}:${g.company || ''}:${g.name || ''}:${Array.isArray(g.perks) ? g.perks.join(',') : ''}:${Array.isArray(g.perk_rates) ? g.perk_rates.map(r => r ? `${r.perk}/${r.basis}/${r.usd}/${r.lbp}/${r.start_date}/${r.end_date || ''}` : '').join(',') : ''};`;
     }
     let stStamp = '';
     for (let i = 0; i < stArr.length; i++) {
@@ -188266,8 +191301,11 @@
       || _WS_POLICY_MEMO.sr !== ws.staffRules
       || _WS_POLICY_MEMO.st !== ws.shiftTypes
     ) {
+      _WS_POLICY_MEMO_EPOCH += 1;
       _WS_POLICY_MEMO = {
         rev,
+        epoch: _WS_POLICY_MEMO_EPOCH,
+        perkPay: null,
         ws,
         pg: ws.policyGroups,
         co: ws.companyPolicyDefaults,
@@ -189085,6 +192123,12 @@
     if (effTo && effFrom && effTo < effFrom) {
       return { ok: false, error: 'Effective End Date must be on or after Start Date' };
     }
+    // Perk amounts are pay: only a seat that sees payroll dollars may change them.
+    if (Array.isArray(spec.perk_rates) && !canViewPayrollDollarAmounts()) {
+      const prevSig = JSON.stringify(normalizePerkRateList(prev && prev.perk_rates).map(r => [r.perk, r.basis, r.usd, r.lbp, r.start_date, r.end_date]));
+      const nextSig = JSON.stringify(normalizePerkRateList(spec.perk_rates).map(r => [r.perk, r.basis, r.usd, r.lbp, r.start_date, r.end_date]));
+      if (prevSig !== nextSig) return { ok: false, error: 'Payroll amount rights are required to change perk amounts' };
+    }
 
     let nextVersions = Array.isArray(spec.versions)
       ? normalizePolicyTimelineList(spec.versions)
@@ -189218,6 +192262,7 @@
           tone: spec.tone != null ? spec.tone : prev.tone,
           company: spec.company != null ? spec.company : prev.company,
           perks: Array.isArray(spec.perks) ? spec.perks : prev.perks,
+          perk_rates: Array.isArray(spec.perk_rates) ? spec.perk_rates : prev.perk_rates,
           versions: nextVersions
         })
       : Object.assign({}, prev || {}, spec, { versions: nextVersions });
@@ -189249,6 +192294,18 @@
     if (!normalized.name) {
       return { ok: false, error: 'Policy & Perks Group name is required' };
     }
+    // Perk amounts follow the same date rules wherever they are saved from (forward only, never before the month
+    // in progress, never inside a closed period of a company the group pays).
+    if (!prevRaw && forkedFromId && !Array.isArray(spec.perk_rates) && normalized.perk_rates.length) {
+      // A company copy saved without amounts of its own takes the source's running amounts from this month on.
+      const copyFrom = `${today.slice(0, 7)}-01`;
+      normalized.perk_rates = normalizePerkRateList(normalized.perk_rates
+        .filter(r => !r.end_date || r.end_date >= copyFrom)
+        .map(r => Object.assign({}, r, { id: undefined, start_date: r.start_date < copyFrom ? copyFrom : r.start_date })));
+    }
+    // (Compared with this group's own stored amounts; a company copy starts from none.)
+    const perkRateErr = validatePerkRatesChange((prevRaw && prev) ? prev.perk_rates : [], normalized.perk_rates, normalized.company);
+    if (perkRateErr) return { ok: false, error: perkRateErr };
     const newCoN = norm(normalized.company || 'All Companies');
     const isSingleScoped = Boolean(newCoN && newCoN !== norm('All Companies') && newCoN !== norm('All BUs'));
     if (isSingleScoped) {
@@ -194099,6 +197156,7 @@
           staffRules: scopedRules
         };
       }
+      const builtAt = Date.now();
       const payload = Object.assign({}, bodyObj || {}, { work_schedules: wsPayload });
       const res = await edgeApiFetch('./api/work_schedules', {
         method: 'POST',
@@ -194116,6 +197174,7 @@
         if (typeof toast === 'function') toast(errMsg, 'warn');
         return { ok: false, status: res.status, error: errMsg };
       }
+      _perkPushOkAt = Math.max(_perkPushOkAt || 0, builtAt);
       return { ok: true, status: res.status, data };
     } catch (err) {
       return { ok: false, status: 0, error: (err && err.message) || 'Network error' };
@@ -205580,6 +208639,7 @@
                   <button type="button" class="btn kiosk-mini-btn" id="ssmNextStaffBtn" data-switch-staff="${esc(nextStaff.name)}" data-switch-staff-co="${esc(nextStaff.company || '')}">Next ›</button>
                 </div>
               ` : ''}
+              <button type="button" class="btn btn-sm btn-ghost-bar" id="ssmCareerBtn">${ic('history')} <span>Career &amp; Pay History</span></button>
               <button type="button" class="icon-btn" id="ssmCloseBtn" aria-label="Close">✕</button>
             </div>
           </div>
@@ -206014,7 +209074,10 @@
                       <div class="ssm-seg-pills">
                         ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${Number(draftGrace) === m ? 'active' : ''}" data-ssm-grace-chip="${m}">${m}m</button>`).join('')}
                       </div>
-                      <input type="number" id="ssmGraceMin" class="mono" min="0" max="180" step="1" value="${draftGrace}">
+                      <span class="pgm-grace-num ${[0, 5, 10, 15, 30].includes(Number(draftGrace)) ? '' : 'is-custom'}">
+                        <input type="number" id="ssmGraceMin" class="mono" min="0" max="180" step="1" inputmode="numeric" value="${draftGrace}">
+                        <span class="pgm-grace-unit mono" aria-hidden="true">m</span>
+                      </span>
                       <span class="muted" style="font-size:11px">min after start</span>
                     </div>
                   </div>
@@ -206024,7 +209087,10 @@
                       <div class="ssm-seg-pills">
                         ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${Number(draftEarlyGrace) === m ? 'active' : ''}" data-ssm-early-grace-chip="${m}">${m}m</button>`).join('')}
                       </div>
-                      <input type="number" id="ssmTopEarlyGraceMin" class="mono" min="0" max="180" step="1" value="${draftEarlyGrace}">
+                      <span class="pgm-grace-num ${[0, 5, 10, 15, 30].includes(Number(draftEarlyGrace)) ? '' : 'is-custom'}">
+                        <input type="number" id="ssmTopEarlyGraceMin" class="mono" min="0" max="180" step="1" inputmode="numeric" value="${draftEarlyGrace}">
+                        <span class="pgm-grace-unit mono" aria-hidden="true">m</span>
+                      </span>
                       <span class="muted" style="font-size:11px">min before end</span>
                     </div>
                   </div>
@@ -206556,6 +209622,21 @@
         }
       };
 
+      $('ssmCareerBtn')?.addEventListener('click', () => {
+        const targetNm = (entry && entry.name) || staffName || '';
+        const targetCo = (entry && entry.company) || (opts && opts.company) || '';
+        closeStaffScheduleModal();
+        const smHit = targetNm ? resolveStaffMember(targetNm, targetCo) : null;
+        if (smHit && smHit.id) {
+          showRecordInspector('staff_members', smHit.id, { scrollToId: 'inspStaffCareerBox' });
+          return;
+        }
+        const empPool = [].concat((STATE.customRecords && STATE.customRecords.employments) || [], (SEED && SEED.records && SEED.records.employments) || []).filter(x => x && !x.voided);
+        const empHit = empPool.find(x => norm(x.staff || '') === norm(targetNm) && (!targetCo || !x.company || norm(canonCompany(x.company)) === norm(canonCompany(targetCo)))) || empPool.find(x => norm(x.staff || '') === norm(targetNm));
+        if (empHit && empHit.id) {
+          showRecordInspector('employments', empHit.id, { scrollToId: 'inspStaffCareerBox' });
+        }
+      });
       $('ssmCloseBtn')?.addEventListener('click', closeStaffScheduleModal);
       $('ssmCancelBtn')?.addEventListener('click', closeStaffScheduleModal);
       modal.querySelectorAll('[data-switch-staff]').forEach(btn => {
@@ -215077,6 +218158,94 @@
     let draftWorkDays = base.working_days;
     let draftNoOut = base.no_clock_out_rule;
     let draftPerks = Array.isArray(base.perks) ? base.perks.slice() : [];
+    // Perk amounts: the stored dated list, the edits typed in this dialog (keyed by perk) and the date they start.
+    const draftPerkRatesStored = normalizePerkRateList(base.perk_rates);
+    let draftPerkEdits = {};
+    let draftPerkFrom = `${todayISO().slice(0, 7)}-01`;
+    const perkAmtWant = perk => {
+      const k = norm(perk);
+      if (draftPerkEdits[k]) return draftPerkEdits[k];
+      const r = perkRateAt(draftPerkRatesStored, perk, draftPerkFrom);
+      return r ? { basis: r.basis, usd: r.usd, lbp: r.lbp } : { basis: 'none', usd: 0, lbp: 0 };
+    };
+    // Rows: the ticked cash perks, plus any perk that still has an amount running or scheduled after it was
+    // unticked (people with their own tick keep being paid, so the amount must stay visible to be stopped).
+    const pgmAmountPerks = () => {
+      const out = draftPerks.filter(p => isCashPerk(p));
+      const todayIso = todayISO();
+      draftPerkRatesStored.forEach(r => {
+        if ((!r.end_date || r.end_date >= todayIso) && isCashPerk(r.perk) && !out.some(p => norm(p) === norm(r.perk))) out.push(r.perk);
+      });
+      return out;
+    };
+    const renderPgmPerkAmountsHtml = () => {
+      if (!canViewPayrollDollarAmounts()) return '';
+      const cashPerks = pgmAmountPerks();
+      if (!cashPerks.length) return '';
+      const todayIso = todayISO();
+      const monthStart = `${todayIso.slice(0, 7)}-01`;
+      const dis = isRo ? ' disabled' : '';
+      const rowsHtml = cashPerks.map(p => {
+        const w = perkAmtWant(p);
+        const off = w.basis !== 'day' && w.basis !== 'month';
+        const curNow = perkRateAt(draftPerkRatesStored, p, todayIso);
+        const nextUp = draftPerkRatesStored
+          .filter(r => norm(r.perk) === norm(p) && r.start_date > todayIso)
+          .sort((a, b) => a.start_date.localeCompare(b.start_date))[0];
+        const nowHtml = [
+          curNow
+            ? `${perkRateHtml(curNow)} <span>Since</span> <span class="mono" data-no-i18n>${esc(fmtDateDMY(curNow.start_date))}</span>`
+            : '<span>Not Paid Today</span>',
+          nextUp
+            ? `${perkRateHtml(nextUp)} <span>From</span> <span class="mono" data-no-i18n>${esc(fmtDateDMY(nextUp.start_date))}</span>`
+            : ''
+        ].filter(Boolean).join(' · ');
+        const pill = (val, lbl) => `<button type="button" class="kiosk-qchip ${w.basis === val || (val === 'none' && off) ? 'active' : ''}" data-pgm-perk-basis="${esc(p)}" data-basis="${val}"${dis}>${lbl}</button>`;
+        const inpDis = dis || (off ? ' disabled' : '');
+        return `<tr data-pgm-perk-row="${esc(p)}">
+          <td class="pgm-perk-amt-name">${esc(p)}${draftPerks.some(x => norm(x) === norm(p)) ? '' : ' <span class="pgm-perk-amt-off">Not Ticked</span>'}</td>
+          <td><div class="ssm-seg-pills">${pill('none', 'Not Paid')}${pill('day', 'Per Day Worked')}${pill('month', 'Per Month')}</div></td>
+          <td class="r"><input type="number" class="mono" min="0" step="0.01" inputmode="decimal" data-pgm-perk-usd="${esc(p)}" value="${off || !w.usd ? '' : esc(String(w.usd))}" placeholder="0.00" aria-label="Amount in USD"${inpDis}></td>
+          <td class="r"><input type="number" class="mono" min="0" step="1000" inputmode="numeric" data-pgm-perk-lbp="${esc(p)}" value="${off || !w.lbp ? '' : esc(String(w.lbp))}" placeholder="0" aria-label="Amount in LBP"${inpDis}></td>
+          <td class="pgm-perk-amt-now">${nowHtml}</td>
+        </tr>`;
+      }).join('');
+      return `<div class="pgm-perk-amounts" id="pgmPerkAmounts">
+        <div class="pgm-perk-amt-head">
+          <div class="pgm-perk-amt-title">
+            <strong>Perk Amounts</strong>
+            <span class="muted">Paid in payroll per day worked (absences, leave, days off and holidays are not paid) or per month. A new amount starts on the date here; months before it keep what they had.</span>
+          </div>
+          <div class="ssm-field" style="margin:0">
+            <label for="pgmPerkFrom">Amounts Start</label>
+            <input type="date" id="pgmPerkFrom" value="${esc(draftPerkFrom)}" min="${monthStart}"${dis}>
+          </div>
+        </div>
+        <div class="pgm-perk-amt-wrap">
+          <table class="pgm-perk-amt-table">
+            <thead><tr><th>Perk</th><th>Paid</th><th class="r">USD</th><th class="r">LBP</th><th>Now</th></tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      </div>`;
+    };
+    // The amounts typed in the table: an edit is kept only when it differs from what the row showed.
+    const syncPgmPerkAmountsDom = () => {
+      if (!modal) return;
+      // Inputs are compared with the date they were drawn for, then the date is read.
+      modal.querySelectorAll('[data-pgm-perk-usd]').forEach(inp => {
+        const p = inp.getAttribute('data-pgm-perk-usd') || '';
+        const lbpInp = Array.from(modal.querySelectorAll('[data-pgm-perk-lbp]')).find(x => x.getAttribute('data-pgm-perk-lbp') === p);
+        const w = perkAmtWant(p);
+        if (w.basis !== 'day' && w.basis !== 'month') return;
+        const usd = Math.max(0, round2(Number(inp.value) || 0));
+        const lbp = Math.max(0, Math.round(Number(lbpInp ? lbpInp.value : 0) || 0));
+        if (usd !== round2(Number(w.usd) || 0) || lbp !== Math.round(Number(w.lbp) || 0)) {
+          draftPerkEdits[norm(p)] = { basis: w.basis, usd, lbp };
+        }
+      });
+      if ($('pgmPerkFrom') && /^\d{4}-\d{2}-\d{2}$/.test($('pgmPerkFrom').value)) draftPerkFrom = $('pgmPerkFrom').value;
+    };
     let draftCustomPerkInp = '';
     let draftTone = base.tone || 'emerald';
     let draftVersions = normalizePolicyTimelineList(base.versions);
@@ -215364,7 +218533,10 @@
                     <div class="ssm-seg-pills">
                       ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${draftGraceMin === m ? 'active' : ''}" data-pgm-grace-in="${m}">${m}m</button>`).join('')}
                     </div>
-                    <input type="number" id="pgmGrace" class="mono" min="0" max="180" step="1" value="${draftGraceMin}">
+                    <span class="pgm-grace-num ${[0, 5, 10, 15, 30].includes(Number(draftGraceMin)) ? '' : 'is-custom'}">
+                      <input type="number" id="pgmGrace" class="mono" min="0" max="180" step="1" inputmode="numeric" value="${draftGraceMin}">
+                      <span class="pgm-grace-unit mono" aria-hidden="true">m</span>
+                    </span>
                     <span class="muted" style="font-size:11px">min after shift start</span>
                   </div>
                 </div>
@@ -215374,7 +218546,10 @@
                     <div class="ssm-seg-pills">
                       ${[0, 5, 10, 15, 30].map(m => `<button type="button" class="kiosk-qchip mono ${draftEarlyGraceMin === m ? 'active' : ''}" data-pgm-grace-out="${m}">${m}m</button>`).join('')}
                     </div>
-                    <input type="number" id="pgmEarlyGrace" class="mono" min="0" max="180" step="1" value="${draftEarlyGraceMin}">
+                    <span class="pgm-grace-num ${[0, 5, 10, 15, 30].includes(Number(draftEarlyGraceMin)) ? '' : 'is-custom'}">
+                      <input type="number" id="pgmEarlyGrace" class="mono" min="0" max="180" step="1" inputmode="numeric" value="${draftEarlyGraceMin}">
+                      <span class="pgm-grace-unit mono" aria-hidden="true">m</span>
+                    </span>
                     <span class="muted" style="font-size:11px">min before shift end</span>
                   </div>
                 </div>
@@ -215576,9 +218751,11 @@
               <div class="ssm-perks-studio-grid">
                 ${perkCatalog.map(p => {
                   const isOn = draftPerks.some(x => norm(x) === norm(p.id));
-                  return `<button type="button" class="ssm-perk-chip ${isOn ? 'active' : ''}" data-pgm-perk="${esc(p.id)}" aria-pressed="${isOn ? 'true' : 'false'}"><span class="ssm-perk-ico">${ic(p.icon || 'check_circle')}</span><span>${esc(p.label)}</span></button>`;
+                  const amtNow = (isOn && showDollars && isCashPerk(p.id)) ? perkRateAt(draftPerkRatesStored, p.id, today) : null;
+                  return `<button type="button" class="ssm-perk-chip ${isOn ? 'active' : ''}" data-pgm-perk="${esc(p.id)}" aria-pressed="${isOn ? 'true' : 'false'}"><span class="ssm-perk-ico">${ic(p.icon || 'check_circle')}</span><span>${esc(p.label)}</span>${amtNow ? `<span class="pgm-perk-chip-amt">${perkRateHtml(amtNow)}</span>` : ''}</button>`;
                 }).join('')}
               </div>
+              ${renderPgmPerkAmountsHtml()}
             </div>
 
             <div class="pgm-section-card" data-pgm-sec="05">
@@ -215734,6 +218911,7 @@
       }
 
       const syncPgmDom = () => {
+        syncPgmPerkAmountsDom();
         if ($('pgmName')) draftName = $('pgmName').value;
         if ($('pgmCompany') && !$('pgmCompany').disabled) draftCompany = $('pgmCompany').value || 'All Companies';
         draftMathMode = 'per_minute';
@@ -215843,6 +219021,19 @@
         draftCustomPerkInp = '';
         renderGroupModal();
       };
+      modal.querySelectorAll('[data-pgm-perk-basis]').forEach(b => b.addEventListener('click', () => {
+        if (isRo) return;
+        syncPgmDom();
+        const pk = b.getAttribute('data-pgm-perk-basis') || '';
+        const basis = b.getAttribute('data-basis') || 'none';
+        if (!pk) return;
+        const cur = perkAmtWant(pk);
+        draftPerkEdits[norm(pk)] = (basis === 'day' || basis === 'month')
+          ? { basis, usd: Number(cur.usd) || 0, lbp: Number(cur.lbp) || 0 }
+          : { basis: 'none', usd: 0, lbp: 0 };
+        renderGroupModal();
+      }));
+      $('pgmPerkFrom')?.addEventListener('change', () => { syncPgmDom(); renderGroupModal(); });
       $('pgmAddPerkBtn')?.addEventListener('click', addCustomPgmPerk);
       $('pgmCustomPerkInp')?.addEventListener('keydown', e => {
         if (e.key === 'Enter') {
@@ -216122,6 +219313,57 @@
           $('pgmEffectiveTo')?.focus({ preventScroll: true });
           return null;
         }
+        // Perk amounts: each changed amount starts on draftPerkFrom and closes the one before it (hard rule 12).
+        // Never before the month in progress, never inside a closed period of a company the group covers.
+        let perkRatesNext = null;
+        if (canViewPayrollDollarAmounts() && Object.keys(draftPerkEdits).length) {
+          let rates = draftPerkRatesStored.slice();
+          let changedAny = false;
+          const setBy = String((activeUser() || {}).name || '');
+          const cashPerks = pgmAmountPerks();
+          for (let i = 0; i < cashPerks.length; i++) {
+            const p = cashPerks[i];
+            const want = draftPerkEdits[norm(p)];
+            if (!want) continue;
+            if ((want.basis === 'day' || want.basis === 'month') && !(want.usd > 0) && !(want.lbp > 0)) {
+              toast('Enter a USD or LBP amount for each paid perk, or set it to Not Paid', 'warn');
+              return null;
+            }
+            const plan = planPerkRateChange(rates, p, want, draftPerkFrom, { set_by: setBy });
+            if (!plan.ok) {
+              toast(plan.error, 'warn');
+              $('pgmPerkFrom')?.focus({ preventScroll: true });
+              return null;
+            }
+            if (plan.changed) {
+              rates = plan.rates;
+              changedAny = true;
+            }
+          }
+          if (changedAny) {
+            const monthStartIso = `${todayISO().slice(0, 7)}-01`;
+            if (draftPerkFrom < monthStartIso) {
+              toast('Perk amounts can start in the month in progress or later; earlier months are already worked out', 'warn');
+              $('pgmPerkFrom')?.focus({ preventScroll: true });
+              return null;
+            }
+            const closeFn = window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function'
+              ? window.MFG_AI_EDGE.checkPeriodCloseGuard
+              : null;
+            if (closeFn) {
+              const blockedCo = getEffBackfillCos().find(co => {
+                const g = closeFn(co, draftPerkFrom, draftPerkFrom);
+                return Boolean(g && g.blocked);
+              });
+              if (blockedCo) {
+                toast('A company this group pays is closed through that date; start the perk amounts after the closed period', 'warn');
+                $('pgmPerkFrom')?.focus({ preventScroll: true });
+                return null;
+              }
+            }
+            perkRatesNext = rates;
+          }
+        }
         const targetDefCo = effDefCo(draftCompany);
         const willSetCoDef = Boolean(draftSetCoDef && targetDefCo);
         const willRevertCoDef = Boolean(!draftSetCoDef && existing && targetDefCo && getCompanyDefaultPolicyGroupId(targetDefCo) === existing.id);
@@ -216169,6 +219411,16 @@
         }
         if (draftVersionsEdited) {
           savePayload.versions = draftVersions.map(v => (v && typeof v === 'object') ? Object.assign({}, v, { policy_group_id: saveId }) : v);
+        }
+        if (perkRatesNext) {
+          savePayload.perk_rates = perkRatesNext;
+        } else if (!existing && draftPerkRatesStored.length && canViewPayrollDollarAmounts()) {
+          // A copy (Customize for <Company> only, Clone) takes the amounts still running or scheduled, from the 1st
+          // of the month in progress at the earliest: the months before stay paid by the group it came from.
+          const copyFrom = `${todayISO().slice(0, 7)}-01`;
+          savePayload.perk_rates = normalizePerkRateList(draftPerkRatesStored
+            .filter(r => !r.end_date || r.end_date >= copyFrom)
+            .map(r => Object.assign({}, r, { id: undefined, start_date: r.start_date < copyFrom ? copyFrom : r.start_date })));
         }
         return { targetDefCo, willSetCoDef, willRevertCoDef, willUpdateCoDefault, savePayload };
       };
@@ -222008,7 +225260,7 @@
     return true;
   }
 
-  const _LSB_STRIP_SEL = '.ind-agr-pill, .cf-cand-pill, .void-btn, .row-sel-dot, [data-row-sel], .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .staff-hr-pack-inline-btn, .emp-hr-pack-btn, .tkt-print-mini, .tbl-th-tools, .th-filter-btn, .tbl-col-resizer, .btn-ind-wf, [data-open-prepayday-card], [data-set-pending-salary-id], [data-open-hr-pack]';
+  const _LSB_STRIP_SEL = '.ind-agr-pill, .cf-cand-pill, .void-btn, .row-sel-dot, [data-row-sel], .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .staff-hr-pack-inline-btn, .emp-hr-pack-btn, .emp-career-inline-btn, .tkt-print-mini, .tbl-th-tools, .th-filter-btn, .tbl-col-resizer, .btn-ind-wf, [data-open-prepayday-card], [data-set-pending-salary-id], [data-open-hr-pack], [data-open-staff-career]';
 
   function _filterLiveSelectedRows(selRows) {
     return (Array.isArray(selRows) ? selRows : []).filter(tr =>
@@ -223663,6 +226915,23 @@
         const keepY = wsEl ? wsEl.scrollTop : 0;
         renderApp();
         if (wsEl) wsEl.scrollTop = keepY;
+        return;
+      }
+      const openCareerBtn = t.closest('[data-open-staff-career]');
+      if (openCareerBtn && container.contains(openCareerBtn)) {
+        e.stopPropagation();
+        const stName = String(openCareerBtn.getAttribute('data-staff') || '').trim();
+        const coName = String(openCareerBtn.getAttribute('data-co') || '').trim();
+        const smHit = stName ? resolveStaffMember(stName, coName) : null;
+        if (smHit && smHit.id) {
+          showRecordInspector('staff_members', smHit.id, { scrollToId: 'inspStaffCareerBox' });
+          return;
+        }
+        const empPool = [].concat((STATE.customRecords && STATE.customRecords.employments) || [], (SEED && SEED.records && SEED.records.employments) || []).filter(x => x && !x.voided);
+        const empHit = empPool.find(x => norm(x.staff || '') === norm(stName) && (!coName || !x.company || norm(canonCompany(x.company)) === norm(canonCompany(coName)))) || empPool.find(x => norm(x.staff || '') === norm(stName));
+        if (empHit && empHit.id) {
+          showRecordInspector('employments', empHit.id, { scrollToId: 'inspStaffCareerBox' });
+        }
         return;
       }
       const hrPackBtn = t.closest('[data-open-hr-pack], .emp-hr-pack-btn, .staff-hr-pack-inline-btn');
@@ -226021,6 +229290,26 @@
       ev.preventDefault();
       openSalaryAdvanceReceiptModal(btn.getAttribute('data-sal-receipt-id') || '', { returnFocus: btn });
     }));
+    container.querySelectorAll('[data-perk-post]').forEach(btn => btn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const [pco, pym] = String(btn.getAttribute('data-perk-post') || '').split('|');
+      const again = btn.getAttribute('data-perk-repost') === '1';
+      if (again && btn.getAttribute('data-armed') !== '1') {
+        btn.setAttribute('data-armed', '1');
+        btn.textContent = 'Confirm Post Again';
+        if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(btn);
+        return;
+      }
+      const res = postPerkMonth(pco, pym, { repost: again });
+      if (res && res.ok) {
+        toast(again ? 'Perks posted again' : 'Perks posted', 'ok');
+        renderPayrollViewPreservingScroll({ fullPage: true });
+      } else {
+        toast((res && res.error) || 'Could not post perks', 'warn');
+      }
+    }));
+    if (container.querySelector('#payPerkPostNote')) schedulePerkAutoPost();
     container.querySelectorAll('[data-open-prepayday-card]').forEach(btn => btn.addEventListener('click', ev => {
       ev.stopPropagation();
       ev.preventDefault();
@@ -231373,7 +234662,7 @@
       setCompanyDefaultPolicyGroupForTest: (co, gid, opts = {}) => setCompanyDefaultPolicyGroup(co, gid, Object.assign({ backfill: false }, opts)),
       attendanceFigureSig: row => attendanceFigureSig(row),
       renderPayroll: mode => renderPayroll(mode),
-      mergeWorkSchedulesForTest: remote => mergeWorkSchedules(remote),
+      mergeWorkSchedulesForTest: (remote, opts) => mergeWorkSchedules(remote, opts),
       saveCompanyHolidayConfigForTest: (co, cfg) => saveCompanyHolidayConfig(co, cfg),
       computeCompanyAttendanceOverrideDiff: co => computeCompanyAttendanceOverrideDiff(co),
       resetCompanyStaffOverrides: (co, names, opts) => resetCompanyStaffOverrides(co, names, opts),

@@ -4,8 +4,9 @@
    - Automatic hiding of redundant "Co." / "Company" / "BU" columns across all
      workspace tables whenever a single corporation is selected (can still be
      toggled back on temporarily from the toolbar Columns popover)
-   - Automatic hiding of optional figure columns the renderer marks th.is-all-zero
-     (every filtered row is zero), with an "Empty Columns" chip that shows them again
+   - Automatic hiding of columns marked th.is-all-zero (blank or zero on every filtered row): by the
+     renderer (payroll) or, on every other table, by js/app.js markAutoEmptyColumns, with an
+     "Empty Columns" chip that shows them again
    - Hide / Show any table column (via toolbar Columns popover or header quick-hide)
    - Widen / Narrow any table column (drag header edge resizer or click − / + buttons)
    - Dynamic tfoot / tbody colspan alignment & first-visible-column artifact sync
@@ -1059,7 +1060,7 @@
             <div class="tbl-col-pop-row ${isHidden ? 'is-hidden' : ''} ${hasCustomW ? 'is-resized' : ''}" data-col-idx="${ci}">
               <label class="tbl-col-pop-chk">
                 <input type="checkbox" data-col-toggle-idx="${ci}" ${isHidden ? '' : 'checked'} ${disableHide ? 'disabled' : ''}>
-                <span class="tbl-col-pop-name" data-ui-tip="${esc(lbl)}${isAuto ? ' (Auto-hidden when 1 corporation is selected)' : ''}">${esc(lbl)}${isAuto ? '<em class="tbl-col-auto-tag">(Single Co.)</em>' : ''}${isZero ? '<em class="tbl-col-auto-tag" data-ui-tip="Only zeros in this view">(All Zero)</em>' : ''}</span>
+                <span class="tbl-col-pop-name" data-ui-tip="${esc(lbl)}${isAuto ? ' (Auto-hidden when 1 corporation is selected)' : ''}">${esc(lbl)}${isAuto ? '<em class="tbl-col-auto-tag">(Single Co.)</em>' : ''}${isZero ? '<em class="tbl-col-auto-tag" data-ui-tip="Blank or zero on every row in this view">(Empty)</em>' : ''}</span>
               </label>
               <div class="tbl-col-pop-size">
                 <button type="button" class="tbl-col-sz-btn" data-col-narrow-idx="${ci}" ${isHidden ? 'disabled' : ''} data-ui-tip="Narrow ${esc(lbl)} (−${STEP_COL_W}px)" aria-label="Narrow ${esc(lbl)}">−</button>
@@ -1151,7 +1152,7 @@
     }
   }
 
-  // The chip beside "Columns" that says how many all-zero columns are hidden and brings them back.
+  // The chip beside "Columns" that says how many empty (blank or zero) columns are hidden and brings them back.
   // It stays on screen while they are shown (reading "Hide Empty Columns"), so nothing is hidden silently.
   function syncZeroChip(table, mgrWrap, st) {
     if (!table || !mgrWrap) return;
@@ -1179,12 +1180,12 @@
       chip.classList.toggle('is-showing', shown);
       chip.setAttribute('aria-pressed', shown ? 'true' : 'false');
       if (shown) {
-        chip.setAttribute('data-ui-tip', 'Hide the columns that show only zeros in this view');
-        chip.setAttribute('aria-label', 'Hide the columns that show only zeros in this view');
+        chip.setAttribute('data-ui-tip', 'Hide the columns that are blank or zero on every row in this view');
+        chip.setAttribute('aria-label', 'Hide the columns that are blank or zero on every row in this view');
         chip.innerHTML = `${ICONS.hide}<span class="tbl-col-zero-lbl">Hide Empty Columns</span>`;
       } else {
-        chip.setAttribute('data-ui-tip', 'Columns with only zeros in this view are hidden. Click to show them');
-        chip.setAttribute('aria-label', 'Columns with only zeros in this view are hidden. Click to show them');
+        chip.setAttribute('data-ui-tip', 'Columns that are blank or zero on every row in this view are hidden. Click to show them');
+        chip.setAttribute('aria-label', 'Columns that are blank or zero on every row in this view are hidden. Click to show them');
         chip.innerHTML = `<span class="tbl-col-badge" data-no-i18n="1">${hidden.length}</span><span class="tbl-col-zero-lbl">Empty Columns</span>`;
       }
     }
@@ -1688,6 +1689,11 @@
     batchingDynHide = true;
     try {
       tables.forEach((table, idx) => {
+        // Every managed table, present and future: js/app.js marks the columns that are blank or zero on
+        // every filtered row (markAutoEmptyColumns), then they hide like the renderer-marked ones.
+        if (window.MFG_EMPTY_COLS && typeof window.MFG_EMPTY_COLS.mark === 'function') {
+          try { window.MFG_EMPTY_COLS.mark(table); } catch (err) { console.warn('[table_columns] empty columns', err); }
+        }
         mountTableControls(table, idx);
       });
       dataTables.forEach((table, dIdx) => {

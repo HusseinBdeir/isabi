@@ -4224,6 +4224,7 @@
         ex.reimb = (ex.reimb || 0) + Number(sr.reimb || 0);
         ex.ot_pay = (ex.ot_pay || 0) + Number(sr.ot_pay || 0);
         ex.site_allow = (ex.site_allow || 0) + Number(sr.site_allow || 0);
+        ex.perk_allow = (ex.perk_allow || 0) + Number(sr.perk_allow || 0);
         ex.extras = (ex.extras || 0) + Number(sr.extras || 0);
         ex.late_ded = (ex.late_ded || 0) + Number(sr.late_ded || 0);
         ex.abs_ded = (ex.abs_ded || 0) + Number(sr.abs_ded || 0);
@@ -4448,7 +4449,7 @@
 
     const sumBase = staffEarnRows.reduce((s, r) => s + Number(r.base || 0), 0);
     const sumReimb = staffEarnRows.reduce((s, r) => s + Number(r.reimb || 0), 0);
-    const sumOtSite = staffEarnRows.reduce((s, r) => s + Number(r.ot_pay || 0) + Number(r.site_allow || 0) + Number(r.extras || 0), 0);
+    const sumOtSite = staffEarnRows.reduce((s, r) => s + Number(r.ot_pay || 0) + Number(r.site_allow || 0) + Number(r.perk_allow || 0) + Number(r.extras || 0), 0);
     const sumDedAll = staffEarnRows.reduce((s, r) => s + Number(r.late_ded || 0) + Number(r.abs_ded || 0) + Number(r.ded || 0), 0);
     const sumEarned = staffEarnRows.reduce((s, r) => s + Number(r.earnings || 0), 0);
     const sumPaidReg = staffEarnRows.reduce((s, r) => s + Number(r.paid || 0), 0);
@@ -4541,7 +4542,7 @@
     const attSeedList = staffEarnRows.length
       ? staffEarnRows.slice(0, 120)
       : ((p.staff && p.staff !== 'ALL')
-        ? [{ staff: p.staff, company: ctxSingleCo || 'WTC', base: 0, reimb: 0, ot_pay: 0, site_allow: 0, extras: 0, late_ded: 0, abs_ded: 0, ded: 0, earnings: 0, paid: 0, balance: 0 }]
+        ? [{ staff: p.staff, company: ctxSingleCo || 'WTC', base: 0, reimb: 0, ot_pay: 0, site_allow: 0, perk_allow: 0, extras: 0, late_ded: 0, abs_ded: 0, ded: 0, earnings: 0, paid: 0, balance: 0 }]
         : []);
     const attBreakdowns = (bridge && typeof bridge.computeStaffAttendancePeriodBreakdown === 'function')
       ? attSeedList.map(sr => {
@@ -4742,7 +4743,7 @@
               ${ctxSingleCo ? '' : '<th>Co.</th>'}
               <th class="num">${canPayUsd ? 'Base ($)' : 'Base'}</th>
               <th class="num">${canPayUsd ? 'Transp. / Reimb. ($)' : 'Transp. / Reimb.'}</th>
-              <th class="num">${canPayUsd ? 'OT, Site &amp; Extras ($)' : 'OT, Site &amp; Extras'}</th>
+              <th class="num">${canPayUsd ? 'OT, Site, Perks &amp; Extras ($)' : 'OT, Site, Perks &amp; Extras'}</th>
               <th class="num">${canPayUsd ? 'Deductions ($)' : 'Deductions'}</th>
               <th class="num">${canPayUsd ? 'Net Earned ($)' : 'Net Earned'}</th>
               <th class="num">${canPayUsd ? 'Paid ($)' : 'Paid'}</th>
@@ -4751,7 +4752,7 @@
           </thead>
           <tbody>
             ${staffEarnRows.slice(0, 120).map(sr => {
-              const otSite = Number(sr.ot_pay || 0) + Number(sr.site_allow || 0) + Number(sr.extras || 0);
+              const otSite = Number(sr.ot_pay || 0) + Number(sr.site_allow || 0) + Number(sr.perk_allow || 0) + Number(sr.extras || 0);
               const dedTot = Number(sr.late_ded || 0) + Number(sr.abs_ded || 0) + Number(sr.ded || 0);
               const stAud = staffAuditMap.get(`${normCoNm(sr.company || 'WTC')}|${normStaffNm(sr.staff)}`);
               const stAudHtml = stAud

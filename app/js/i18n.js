@@ -17069,10 +17069,6 @@
       "No open rent balance found for this tenant": "لا يوجد رصيد إيجار مفتوح لهذا المستأجر",
       "Empty Columns": "أعمدة فارغة",
       "Hide Empty Columns": "إخفاء الأعمدة الفارغة",
-      "Columns with only zeros in this view are hidden. Click to show them": "الأعمدة التي لا تحوي إلا أصفاراً في هذا العرض مخفية. انقر لإظهارها",
-      "Hide the columns that show only zeros in this view": "إخفاء الأعمدة التي لا تُظهر إلا أصفاراً في هذا العرض",
-      "(All Zero)": "(كلها أصفار)",
-      "Only zeros in this view": "أصفار فقط في هذا العرض",
       "As the Agreement": "حسب الاتفاقية",
       "Material Rate Basis": "أساس احتساب سعر المادة",
       "Transport Rate Basis": "أساس احتساب سعر النقل",
@@ -17345,7 +17341,118 @@
       "change it from the ticket form (Edit), where the price is converted": "غيّرها من نموذج التذكرة (تعديل) حيث يُحوَّل السعر",
       "Rates come only from the price agreement": "الأسعار تأتي فقط من اتفاقية السعر",
       "change the agreement to change this price": "غيّر الاتفاقية لتغيير هذا السعر",
-      "This change puts the ticket under another price agreement. Make it from the ticket form (Edit), where the price follows the agreement.": "هذا التعديل يضع التذكرة تحت اتفاقية سعر أخرى. أجرِه من نموذج التذكرة (تعديل)، حيث يتبع السعر الاتفاقية."
+      "This change puts the ticket under another price agreement. Make it from the ticket form (Edit), where the price follows the agreement.": "هذا التعديل يضع التذكرة تحت اتفاقية سعر أخرى. أجرِه من نموذج التذكرة (تعديل)، حيث يتبع السعر الاتفاقية.",
+      "Role Effective From": "تاريخ سريان الدور",
+      "Role Effective From *": "تاريخ سريان الدور *",
+      "Confirm Stop Work": "تأكيد التوقف عن العمل",
+      "Save Role": "حفظ الدور",
+      "Last Working Day *": "آخر يوم عمل *",
+      "Transition Note": "ملاحظة الانتقال",
+      "Milestone": "المحطة",
+      "Package & Change": "الراتب والتغيير",
+      "Package / Delta": "الراتب / الفرق",
+      "Tenure / Break": "المدة / الانقطاع",
+      "Career, Salary & Return-to-Work History": "المسار المهني والرواتب وسجل العودة للعمل",
+      "Toggle timeline sort order": "تبديل ترتيب الخط الزمني",
+      "Optional reason or promotion note...": "سبب اختياري أو ملاحظة ترقية...",
+      "Optional truck or machine...": "شاحنة أو آلية اختيارية...",
+      "Returned / Multi-Spell": "عائدون للعمل / فترات متعددة",
+      "Career, Compensation & Tenure History": "المسار المهني والرواتب ومدة الخدمة",
+      "Career & Pay History": "المسار المهني والرواتب",
+      "Newest First": "الأحدث أولاً",
+      "Chronological": "تسلسل زمني",
+      "Change Role": "تغيير الدور",
+      "Change Salary / Renew": "تعديل الراتب / تجديد",
+      "Record Stopped Work": "تسجيل توقف عن العمل",
+      "Return to Work (Rehire)": "العودة للعمل (إعادة توظيف)",
+      "Profile Active": "الملف نشط",
+      "Tenure Status": "حالة الخدمة",
+      "Continuous service": "خدمة متواصلة",
+      "Current Role": "الدور الحالي",
+      "Current Package": "الراتب الحالي",
+      "Active Tenure": "مدة الخدمة الفعلية",
+      "Progression": "التدرج",
+      "Initial Rate": "الأجر الأولي",
+      "Amounts masked": "المبالغ محجوبة",
+      "No active salary contract": "لا يوجد عقد راتب نشط",
+      "No contract dates": "لا توجد تواريخ عقد",
+      "Update Role & Assigned Equipment": "تحديث الدور والآلية المخصصة",
+      "Sets current role on Staff Profile, closes any older active assignment cleanly, and preserves history.": "يحدّث الدور الحالي في ملف الموظف ويغلق التعيين السابق بدقة مع حفظ السجل.",
+      "New Role *": "الدور الجديد *",
+      "Record Work Stoppage (End Active Contract)": "تسجيل توقف عن العمل (إنهاء العقد النشط)",
+      "Closes the active contract and role assignment on Last Working Day. You can rehire later when returning to work.": "يغلق العقد النشط وتعيين الدور في آخر يوم عمل، مع إمكانية إعادة التوظيف عند العودة.",
+      "Reason / Notes": "السبب / الملاحظات",
+      "e.g. Seasonal leave, Resigned, Project ended...": "مثال: إجازة موسمية، استقالة، انتهاء مشروع...",
+      "Date / Period": "التاريخ / الفترة",
+      "Role & Equipment": "الدور والآلية",
+      "No employment contracts or role transitions logged yet": "لا توجد عقود عمل أو تغييرات دور مسجلة بعد",
+      "Per-employee salary adjustments, role & equipment changes, work stoppages, and returns to work": "سجل كل موظف لتعديلات الرواتب وتغييرات الدور والآليات والتوقفات والعودة للعمل",
+      "Role is required.": "الدور مطلوب.",
+      "Role Effective From must be a valid calendar YYYY-MM-DD date.": "يجب أن يكون تاريخ سريان الدور تاريخاً صحيحاً بصيغة YYYY-MM-DD.",
+      "Last Working Day must be a valid calendar YYYY-MM-DD date.": "يجب أن يكون آخر يوم عمل تاريخاً صحيحاً بصيغة YYYY-MM-DD.",
+      "No active employment contract to end.": "لا يوجد عقد عمل نشط لإنهائه.",
+      "Salary / Contract Adjustment · Previous contract auto-closes the day before effective date": "تعديل الراتب / العقد · يُغلق العقد السابق تلقائياً في اليوم السابق لتاريخ السريان",
+      "Edit in place if fixing a typo on the same role start date, or advance Role Effective From to close the previous role on the day before and start a new role transition.": "عدّل في المكان نفسه لتصحيح خطأ كتابي بنفس تاريخ البدء، أو قدّم تاريخ سريان الدور لإغلاق الدور السابق في اليوم السابق وبدء انتقال جديد.",
+      "Closing Older Assignment · Edits prior assignment cleanly from new effective date": "إغلاق التعيين السابق · يحدّث التعيين السابق بدقة من تاريخ السريان الجديد",
+      "Same Effective Date · In-place correction (no extra history split)": "نفس تاريخ السريان · تصحيح مباشر دون تقسيم إضافي",
+      "Unset": "غير محدد",
+      "Hired · Initial Contract": "توظيف · العقد الأولي",
+      "Stopped Working": "توقف عن العمل",
+      "Role Change": "تغيير الدور",
+      "Salary Raise": "زيادة راتب",
+      "Pay Adjusted": "تعديل الراتب",
+      "Contract Renewed": "تجديد العقد",
+      "Chronological record of contract spells, salary changes, role transitions, work stoppages, and returns to work for": "السجل الزمني لفترات التعاقد وتعديلات الرواتب وتغييرات الدور والتوقفات والعودة للعمل للموظف",
+      "Accountant": "محاسب",
+      "Senior Accountant": "محاسب أول",
+      "Chief Accountant": "رئيس محاسبين",
+      "Financial Controller": "مراقب مالي",
+      "Role Assigned": "تعيين الدور",
+      "Equipment Change": "تغيير المعدة",
+      "Columns that are blank or zero on every row in this view are hidden. Click to show them": "الأعمدة الفارغة أو التي تساوي صفراً في كل صفوف هذا العرض مخفية. انقر لإظهارها",
+      "Hide the columns that are blank or zero on every row in this view": "إخفاء الأعمدة الفارغة أو التي تساوي صفراً في كل صفوف هذا العرض",
+      "(Empty)": "(فارغ)",
+      "Blank or zero on every row in this view": "فارغ أو صفر في كل صفوف هذا العرض",
+      "This month's data is not in yet": "لم تكتمل بيانات هذا الشهر بعد",
+      "This month is closed; its perks stay as posted": "هذا الشهر مقفل؛ تبقى مزاياه كما رُحّلت",
+      "Perks Not Posted": "المزايا غير مُرحّلة",
+      "Post Perks": "ترحيل المزايا",
+      "Perks Posted": "المزايا مُرحّلة",
+      "Post Again": "ترحيل من جديد",
+      "Confirm Post Again": "تأكيد الترحيل من جديد",
+      "Perks posted": "تم ترحيل المزايا",
+      "Perks posted again": "أُعيد ترحيل المزايا",
+      "Could not post perks": "تعذّر ترحيل المزايا",
+      "Perks posted for the months that are over": "تم ترحيل مزايا الأشهر المنتهية",
+      "Company and month are required": "الشركة والشهر مطلوبان",
+      "Payroll amount rights are required to post perks": "يلزم صلاحية مبالغ الرواتب لترحيل المزايا",
+      "A month can be posted once it is over": "يمكن ترحيل الشهر بعد انتهائه",
+      "Only the Owner can post a month again": "المالك وحده يمكنه ترحيل شهر من جديد",
+      "Perk is required": "الميزة مطلوبة",
+      "Enter the date the perk amounts start": "أدخل تاريخ بدء مبالغ المزايا",
+      "An amount for this perk already starts on a later date; choose that date or later": "يوجد مبلغ لهذه الميزة يبدأ في تاريخ لاحق؛ اختر ذلك التاريخ أو ما بعده",
+      "Enter a USD or LBP amount for each paid perk, or set it to Not Paid": "أدخل مبلغاً بالدولار أو بالليرة لكل ميزة مدفوعة، أو اجعلها غير مدفوعة",
+      "A company this group pays is closed through that date; start the perk amounts after the closed period": "إحدى الشركات التي تدفع لها هذه المجموعة مقفلة حتى ذلك التاريخ؛ ابدأ مبالغ المزايا بعد الفترة المقفلة",
+      "Two amounts of the same perk cannot cover the same days": "لا يمكن لمبلغين للميزة نفسها أن يغطيا الأيام نفسها",
+      "Not Ticked": "غير محددة",
+      "Perks": "المزايا",
+      "Amount in USD": "المبلغ بالدولار",
+      "Amount in LBP": "المبلغ بالليرة",
+      "Perk Amounts": "مبالغ المزايا",
+      "Paid in payroll per day worked (absences, leave, days off and holidays are not paid) or per month. A new amount starts on the date here; months before it keep what they had.": "تُدفع في الرواتب عن كل يوم عمل (لا تُدفع أيام الغياب والإجازات وأيام العطلة والأعياد) أو شهرياً. يبدأ المبلغ الجديد من التاريخ المحدد هنا، وتحتفظ الأشهر السابقة بما كان لها.",
+      "Amounts Start": "بدء المبالغ",
+      "Perk": "الميزة",
+      "USD": "دولار",
+      "LBP": "ل.ل",
+      "Not Paid": "غير مدفوعة",
+      "Not Paid Today": "غير مدفوعة اليوم",
+      "Per Day Worked": "عن كل يوم عمل",
+      "Per Month": "شهرياً",
+      "Perks ($)": "المزايا ($)",
+      "OT, Site, Perks & Extras ($)": "إضافي ومواقع ومزايا ومكافآت ($)",
+      "OT, Site, Perks & Extras": "إضافي ومواقع ومزايا ومكافآت",
+      "Perk amounts can start in the month in progress or later; earlier months are already worked out": "يمكن أن تبدأ مبالغ المزايا في الشهر الجاري أو بعده؛ الأشهر السابقة احتُسبت بالفعل",
+      "Payroll amount rights are required to change perk amounts": "يلزم صلاحية مبالغ الرواتب لتغيير مبالغ المزايا"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -34396,10 +34503,6 @@
       "No open rent balance found for this tenant": "Aucun solde de loyer ouvert pour ce locataire",
       "Empty Columns": "Colonnes vides",
       "Hide Empty Columns": "Masquer les colonnes vides",
-      "Columns with only zeros in this view are hidden. Click to show them": "Les colonnes ne contenant que des zéros dans cette vue sont masquées. Cliquez pour les afficher",
-      "Hide the columns that show only zeros in this view": "Masquer les colonnes qui n'affichent que des zéros dans cette vue",
-      "(All Zero)": "(Que des zéros)",
-      "Only zeros in this view": "Uniquement des zéros dans cette vue",
       "As the Agreement": "Selon l'accord",
       "Material Rate Basis": "Base de calcul matière",
       "Transport Rate Basis": "Base de calcul transport",
@@ -34672,7 +34775,118 @@
       "change it from the ticket form (Edit), where the price is converted": "modifiez-la depuis le formulaire du ticket (Modifier), où le prix est converti",
       "Rates come only from the price agreement": "Les tarifs viennent uniquement de l'accord tarifaire",
       "change the agreement to change this price": "modifiez l'accord pour changer ce prix",
-      "This change puts the ticket under another price agreement. Make it from the ticket form (Edit), where the price follows the agreement.": "Ce changement place le ticket sous un autre accord tarifaire. Faites-le depuis le formulaire du ticket (Modifier), où le prix suit l'accord."
+      "This change puts the ticket under another price agreement. Make it from the ticket form (Edit), where the price follows the agreement.": "Ce changement place le ticket sous un autre accord tarifaire. Faites-le depuis le formulaire du ticket (Modifier), où le prix suit l'accord.",
+      "Role Effective From": "Date d'effet du poste",
+      "Role Effective From *": "Date d'effet du poste *",
+      "Confirm Stop Work": "Confirmer l'arrêt de travail",
+      "Save Role": "Enregistrer le poste",
+      "Last Working Day *": "Dernier jour travaillé *",
+      "Transition Note": "Note de transition",
+      "Milestone": "Étape",
+      "Package & Change": "Rémunération & Évolution",
+      "Package / Delta": "Rémunération / Écart",
+      "Tenure / Break": "Ancienneté / Interruption",
+      "Career, Salary & Return-to-Work History": "Carrière, salaires et historique de reprise",
+      "Toggle timeline sort order": "Inverser l'ordre chronologique",
+      "Optional reason or promotion note...": "Motif ou note de promotion (optionnel)...",
+      "Optional truck or machine...": "Camion ou engin (optionnel)...",
+      "Returned / Multi-Spell": "Reprises / Multi-périodes",
+      "Career, Compensation & Tenure History": "Carrière, rémunération & ancienneté",
+      "Career & Pay History": "Carrière & Rémunération",
+      "Newest First": "Plus récents",
+      "Chronological": "Chronologique",
+      "Change Role": "Changer de poste",
+      "Change Salary / Renew": "Modifier salaire / Renouveler",
+      "Record Stopped Work": "Enregistrer un arrêt",
+      "Return to Work (Rehire)": "Reprise du travail (Réembauche)",
+      "Profile Active": "Profil actif",
+      "Tenure Status": "Statut d'ancienneté",
+      "Continuous service": "Service continu",
+      "Current Role": "Poste actuel",
+      "Current Package": "Rémunération actuelle",
+      "Active Tenure": "Ancienneté active",
+      "Progression": "Progression",
+      "Initial Rate": "Taux initial",
+      "Amounts masked": "Montants masqués",
+      "No active salary contract": "Aucun contrat salarial actif",
+      "No contract dates": "Aucune date de contrat",
+      "Update Role & Assigned Equipment": "Mettre à jour le poste et l'engin",
+      "Sets current role on Staff Profile, closes any older active assignment cleanly, and preserves history.": "Définit le poste actuel sur la fiche salarié, clôture proprement l'ancien poste et conserve l'historique.",
+      "New Role *": "Nouveau poste *",
+      "Record Work Stoppage (End Active Contract)": "Enregistrer un arrêt de travail (Clôturer contrat)",
+      "Closes the active contract and role assignment on Last Working Day. You can rehire later when returning to work.": "Clôture le contrat et le poste actifs au dernier jour travaillé. Réembauche possible au retour.",
+      "Reason / Notes": "Motif / Notes",
+      "e.g. Seasonal leave, Resigned, Project ended...": "Ex. congé saisonnier, démission, fin de chantier...",
+      "Date / Period": "Date / Période",
+      "Role & Equipment": "Poste & Équipement",
+      "No employment contracts or role transitions logged yet": "Aucun contrat ni changement de poste enregistré",
+      "Per-employee salary adjustments, role & equipment changes, work stoppages, and returns to work": "Suivi par salarié des révisions salariales, changements de poste, arrêts et reprises",
+      "Role is required.": "Le poste est obligatoire.",
+      "Role Effective From must be a valid calendar YYYY-MM-DD date.": "La date d'effet du poste doit être valide (AAAA-MM-JJ).",
+      "Last Working Day must be a valid calendar YYYY-MM-DD date.": "Le dernier jour travaillé doit être une date valide (AAAA-MM-JJ).",
+      "No active employment contract to end.": "Aucun contrat actif à clôturer.",
+      "Salary / Contract Adjustment · Previous contract auto-closes the day before effective date": "Révision salariale / Contrat · Le contrat précédent se clôture la veille de la date d'effet",
+      "Edit in place if fixing a typo on the same role start date, or advance Role Effective From to close the previous role on the day before and start a new role transition.": "Modifiez sur place pour corriger une saisie à la même date, ou avancez la date d'effet pour clôturer le poste précédent la veille.",
+      "Closing Older Assignment · Edits prior assignment cleanly from new effective date": "Clôture du poste précédent · Mise à jour propre à la nouvelle date d'effet",
+      "Same Effective Date · In-place correction (no extra history split)": "Même date d'effet · Correction sur place sans scission",
+      "Unset": "Non défini",
+      "Hired · Initial Contract": "Embauche · Contrat initial",
+      "Stopped Working": "Arrêt de travail",
+      "Role Change": "Changement de poste",
+      "Salary Raise": "Augmentation salariale",
+      "Pay Adjusted": "Salaire ajusté",
+      "Contract Renewed": "Contrat renouvelé",
+      "Chronological record of contract spells, salary changes, role transitions, work stoppages, and returns to work for": "Historique chronologique des périodes de contrat, révisions salariales, changements de poste, arrêts et reprises pour",
+      "Accountant": "Comptable",
+      "Senior Accountant": "Comptable principal",
+      "Chief Accountant": "Chef comptable",
+      "Financial Controller": "Contrôleur financier",
+      "Role Assigned": "Poste attribué",
+      "Equipment Change": "Changement d'équipement",
+      "Columns that are blank or zero on every row in this view are hidden. Click to show them": "Les colonnes vides ou à zéro sur toutes les lignes de cette vue sont masquées. Cliquez pour les afficher",
+      "Hide the columns that are blank or zero on every row in this view": "Masquer les colonnes vides ou à zéro sur toutes les lignes de cette vue",
+      "(Empty)": "(Vide)",
+      "Blank or zero on every row in this view": "Vide ou à zéro sur toutes les lignes de cette vue",
+      "This month's data is not in yet": "Les données de ce mois ne sont pas encore complètes",
+      "This month is closed; its perks stay as posted": "Ce mois est clôturé ; ses avantages restent tels que validés",
+      "Perks Not Posted": "Avantages non validés",
+      "Post Perks": "Valider les avantages",
+      "Perks Posted": "Avantages validés",
+      "Post Again": "Valider à nouveau",
+      "Confirm Post Again": "Confirmer la nouvelle validation",
+      "Perks posted": "Avantages validés",
+      "Perks posted again": "Avantages validés à nouveau",
+      "Could not post perks": "Impossible de valider les avantages",
+      "Perks posted for the months that are over": "Avantages validés pour les mois terminés",
+      "Company and month are required": "La société et le mois sont requis",
+      "Payroll amount rights are required to post perks": "Les droits sur les montants de paie sont requis pour valider les avantages",
+      "A month can be posted once it is over": "Un mois peut être validé une fois terminé",
+      "Only the Owner can post a month again": "Seul le propriétaire peut valider un mois à nouveau",
+      "Perk is required": "L'avantage est requis",
+      "Enter the date the perk amounts start": "Indiquez la date de début des montants des avantages",
+      "An amount for this perk already starts on a later date; choose that date or later": "Un montant pour cet avantage commence déjà à une date ultérieure ; choisissez cette date ou plus tard",
+      "Enter a USD or LBP amount for each paid perk, or set it to Not Paid": "Saisissez un montant en USD ou en LBP pour chaque avantage payé, ou choisissez Non payé",
+      "A company this group pays is closed through that date; start the perk amounts after the closed period": "Une société payée par ce groupe est clôturée jusqu'à cette date ; faites commencer les montants après la période clôturée",
+      "Two amounts of the same perk cannot cover the same days": "Deux montants du même avantage ne peuvent pas couvrir les mêmes jours",
+      "Not Ticked": "Non cochée",
+      "Perks": "Avantages",
+      "Amount in USD": "Montant en USD",
+      "Amount in LBP": "Montant en LBP",
+      "Perk Amounts": "Montants des avantages",
+      "Paid in payroll per day worked (absences, leave, days off and holidays are not paid) or per month. A new amount starts on the date here; months before it keep what they had.": "Payés en paie par jour travaillé (absences, congés, jours de repos et jours fériés non payés) ou par mois. Un nouveau montant commence à la date indiquée ici ; les mois précédents gardent leur montant.",
+      "Amounts Start": "Début des montants",
+      "Perk": "Avantage",
+      "USD": "USD",
+      "LBP": "LBP",
+      "Not Paid": "Non payé",
+      "Not Paid Today": "Non payé aujourd'hui",
+      "Per Day Worked": "Par jour travaillé",
+      "Per Month": "Par mois",
+      "Perks ($)": "Avantages ($)",
+      "OT, Site, Perks & Extras ($)": "HS, Chantier, Avantages & Primes ($)",
+      "OT, Site, Perks & Extras": "HS, Chantier, Avantages & Primes",
+      "Perk amounts can start in the month in progress or later; earlier months are already worked out": "Les montants des avantages peuvent commencer le mois en cours ou plus tard ; les mois précédents sont déjà calculés",
+      "Payroll amount rights are required to change perk amounts": "Les droits sur les montants de paie sont requis pour modifier les montants des avantages"
     }
   };
 
@@ -37940,6 +38154,100 @@
     m = trimmed.match(/^TOTAL PARTNER ACCOUNTS\s*\(([\d,]+)\)$/i);
     if (m) return lang === 'ar' ? `إجمالي حسابات الشركاء (${m[1]})` : `TOTAL COMPTES ASSOCIÉS (${m[1]})`;
 
+    // Staff Career, Compensation & Tenure History dynamic labels
+    const _trCareerDur = raw => {
+      let s = String(raw || '').trim();
+      if (!s) return s;
+      if (lang === 'ar') {
+        s = s.replace(/\b(\d+)y\b/g, '$1 سنة').replace(/\b(\d+)m\b/g, '$1 شهر').replace(/\b(\d+)d\b/g, '$1 يوم');
+      } else if (lang === 'fr') {
+        s = s.replace(/\b(\d+)y\b/g, '$1 an(s)').replace(/\b(\d+)m\b/g, '$1 mois').replace(/\b(\d+)d\b/g, '$1 j');
+      }
+      return s;
+    };
+    m = trimmed.match(/^Returned\s*\((\d+)\)$/i);
+    if (m) return lang === 'ar' ? `عائدون للعمل (${m[1]})` : `Reprises (${m[1]})`;
+    m = trimmed.match(/^Salary Changes\s*\((\d+)\)$/i);
+    if (m) return lang === 'ar' ? `تغييرات الراتب (${m[1]})` : `Révisions salariales (${m[1]})`;
+    m = trimmed.match(/^Role Changes\s*\((\d+)\)$/i);
+    if (m) return lang === 'ar' ? `تغييرات الدور (${m[1]})` : `Changements de poste (${m[1]})`;
+    m = trimmed.match(/^CAREER,\s*PAY\s*&\s*RETURN-TO-WORK LOG\s*\(([\d,]+)\s+MILESTONES?\)$/i);
+    if (m) return lang === 'ar' ? `سجل المسار المهني والرواتب والعودة للعمل (${m[1]} محطة)` : `HISTORIQUE CARRIÈRE, SALAIRES & REPRISES (${m[1]} ÉTAPES)`;
+    m = trimmed.match(/^([\d,]+)\s+Spells?\s*·\s*([\d,]+)\s+Returns?$/i);
+    if (m) return lang === 'ar' ? `${m[1]} فترات عمل · ${m[2]} عودة` : `${m[1]} périodes · ${m[2]} reprise(s)`;
+    m = trimmed.match(/^([\d,]+)\s+Milestones?$/i);
+    if (m) return lang === 'ar' ? `${m[1]} محطة` : `${m[1]} étape(s)`;
+    m = trimmed.match(/^Active\s*·\s*Spell\s*#(\d+)$/i);
+    if (m) return lang === 'ar' ? `نشط · الفترة #${m[1]}` : `Actif · Période n°${m[1]}`;
+    m = trimmed.match(/^Spell\s*#(\d+)$/i);
+    if (m) return lang === 'ar' ? `الفترة #${m[1]}` : `Période n°${m[1]}`;
+    m = trimmed.match(/^Spell\s*#(\d+):\s*(.+)$/i);
+    if (m) return lang === 'ar' ? `الفترة #${m[1]}: ${_trCareerDur(m[2])}` : `Période n°${m[1]} : ${_trCareerDur(m[2])}`;
+    m = trimmed.match(/^Stopped\s+(\d{2}-\d{2}-\d{4})$/i);
+    if (m) return lang === 'ar' ? `توقف ${m[1]}` : `Arrêt le ${m[1]}`;
+    m = trimmed.match(/^Since\s+(\d{2}-\d{2}-\d{4})$/i);
+    if (m) return lang === 'ar' ? `منذ ${m[1]}` : `Depuis le ${m[1]}`;
+    m = trimmed.match(/^Away\s+(.+)$/i);
+    if (m) return lang === 'ar' ? `غائب منذ ${_trCareerDur(m[1])}` : `Absent ${_trCareerDur(m[1])}`;
+    m = trimmed.match(/^Returned after\s+(.+)$/i);
+    if (m) return lang === 'ar' ? `عاد بعد ${_trCareerDur(m[1])}` : `Reprise après ${_trCareerDur(m[1])}`;
+    m = trimmed.match(/^Worked\s+(.+)$/i);
+    if (m) return lang === 'ar' ? `مدة العمل ${_trCareerDur(m[1])}` : `Travaillé ${_trCareerDur(m[1])}`;
+    m = trimmed.match(/^(.+?)\s+away$/i);
+    if (m) return lang === 'ar' ? `انقطاع ${_trCareerDur(m[1])}` : `${_trCareerDur(m[1])} d'absence`;
+    m = trimmed.match(/^([\d,]+)\s+spells?\s*·\s*(.+?)\s+away$/i);
+    if (m) return lang === 'ar' ? `${m[1]} فترات · انقطاع ${_trCareerDur(m[2])}` : `${m[1]} périodes · ${_trCareerDur(m[2])} d'absence`;
+    m = trimmed.match(/^([\d,]+)\s+freelance logs?$/i);
+    if (m) return lang === 'ar' ? `${m[1]} سجل عمل حر` : `${m[1]} mission(s) freelance`;
+    m = trimmed.match(/^([\d,]+)\s+role changes?$/i);
+    if (m) return lang === 'ar' ? `${m[1]} تغيير دور` : `${m[1]} changement(s) de poste`;
+    m = trimmed.match(/^([\d,]+)\s+salary changes?$/i);
+    if (m) return lang === 'ar' ? `${m[1]} تغيير راتب` : `${m[1]} révision(s) salariale(s)`;
+    m = trimmed.match(/^Return to Work\s*·\s*Spell\s*#(\d+)(?:\s*\(after\s+(.+?)\s+away\))?$/i);
+    if (m) {
+      const gap = m[2] ? (lang === 'ar' ? ` (بعد انقطاع ${_trCareerDur(m[2])})` : ` (après ${_trCareerDur(m[2])} d'absence)`) : '';
+      return lang === 'ar' ? `عودة للعمل · الفترة #${m[1]}${gap}` : `Reprise du travail · Période n°${m[1]}${gap}`;
+    }
+    m = trimmed.match(/^Returned to Work\s*·\s*Spell\s*#(\d+)$/i);
+    if (m) return lang === 'ar' ? `عودة للعمل · الفترة #${m[1]}` : `Reprise du travail · Période n°${m[1]}`;
+    m = trimmed.match(/^([+-]?[\d.]+%)\s*·\s*(\d+)\s+pay\s*·\s*(\d+)\s+role$/i);
+    if (m) return lang === 'ar' ? `${m[1]} · ${m[2]} راتب · ${m[3]} دور` : `${m[1]} · ${m[2]} paie · ${m[3]} poste`;
+    m = trimmed.match(/^(?:\d+y(?:\s+\d+m)?(?:\s+\d+d)?|\d+m(?:\s+\d+d)?)$/i);
+    if (m) return _trCareerDur(trimmed);
+    m = trimmed.match(/^Role Transition:\s*(.+?)\s+to\s+(.+)$/i);
+    if (m) return lang === 'ar' ? `انتقال الدور: ${translateCore(m[1].trim(), lang, depth + 1)} إلى ${translateCore(m[2].trim(), lang, depth + 1)}` : `Changement de poste : ${translateCore(m[1].trim(), lang, depth + 1)} vers ${translateCore(m[2].trim(), lang, depth + 1)}`;
+    m = trimmed.match(/^Role:\s*(.+?)\s+to\s+(.+)$/i);
+    if (m) return lang === 'ar' ? `الدور: ${translateCore(m[1].trim(), lang, depth + 1)} إلى ${translateCore(m[2].trim(), lang, depth + 1)}` : `Poste : ${translateCore(m[1].trim(), lang, depth + 1)} vers ${translateCore(m[2].trim(), lang, depth + 1)}`;
+    m = trimmed.match(/^Unit:\s*(.+?)\s+to\s+(.+)$/i);
+    if (m) return lang === 'ar' ? `المعدة: ${translateCore(m[1].trim(), lang, depth + 1)} إلى ${translateCore(m[2].trim(), lang, depth + 1)}` : `Équipement : ${translateCore(m[1].trim(), lang, depth + 1)} vers ${translateCore(m[2].trim(), lang, depth + 1)}`;
+    m = trimmed.match(/^Assigned unit\s+(.+)$/i);
+    if (m) return lang === 'ar' ? `المعدة المعيّنة ${translateCore(m[1].trim(), lang, depth + 1)}` : `Équipement affecté : ${translateCore(m[1].trim(), lang, depth + 1)}`;
+    m = trimmed.match(/^Returned after\s+(.+?)\s+break$/i);
+    if (m) return lang === 'ar' ? `عاد بعد انقطاع ${_trCareerDur(m[1].trim())}` : `Reprise après ${_trCareerDur(m[1].trim())} d'absence`;
+    m = trimmed.match(/^Ended Spell\s+#(\d+)\s+\((.+?)\s+worked\)$/i);
+    if (m) return lang === 'ar' ? `نهاية الفترة #${m[1]} (${_trCareerDur(m[2].trim())} عمل)` : `Fin période n°${m[1]} (${_trCareerDur(m[2].trim())} travaillés)`;
+    m = trimmed.match(/^Break\s+(.+?)\s+until\s+(\d{2}-\d{2}-\d{4})$/i);
+    if (m) return lang === 'ar' ? `انقطاع ${_trCareerDur(m[1].trim())} حتى ${m[2]}` : `Absence ${_trCareerDur(m[1].trim())} jusqu'au ${m[2]}`;
+    m = trimmed.match(/^(\d{2}-\d{2}-\d{4})\s+to\s+(\d{2}-\d{2}-\d{4}|Present)$/i);
+    if (m) {
+      const rhs = /^Present$/i.test(m[2]) ? (lang === 'ar' ? 'حتى الآن' : 'Présent') : m[2];
+      return lang === 'ar' ? `${m[1]} إلى ${rhs}` : `${m[1]} au ${rhs}`;
+    }
+    m = trimmed.match(/^Base\s+(\$[\d.,]+)\s+\+\s+(Reimb\.\s+)?(\$[\d.,]+)$/i);
+    if (m) return lang === 'ar' ? `الأساسي ${m[1]} + بدل ${m[3]}` : `Base ${m[1]} + Indemn. ${m[3]}`;
+    if (trimmed.indexOf(' · ') > 0 && /(?:Returned after |Ended Spell #|Role:\s|Unit:\s|Assigned unit\s)/i.test(trimmed)) {
+      const parts = trimmed.split(' · ').map(part => translateCore(part.trim(), lang, depth + 1));
+      return parts.join(' · ');
+    }
+    m = trimmed.match(/^Role updated to\s+(.+?)\s+from\s+(\d{2}-\d{2}-\d{4})\.$/i);
+    if (m) return lang === 'ar' ? `تم تحديث الدور إلى ${translateCore(m[1].trim(), lang, depth + 1)} اعتباراً من ${m[2]}.` : `Poste mis à jour vers ${translateCore(m[1].trim(), lang, depth + 1)} à compter du ${m[2]}.`;
+    m = trimmed.match(/^Recorded work stoppage on\s+(\d{2}-\d{2}-\d{4})\.$/i);
+    if (m) return lang === 'ar' ? `تم تسجيل التوقف عن العمل بتاريخ ${m[1]}.` : `Arrêt de travail enregistré le ${m[1]}.`;
+    m = trimmed.match(/^Last Working Day cannot be before contract start date\s*\(([^)]+)\)\.$/i);
+    if (m) return lang === 'ar' ? `لا يمكن أن يكون آخر يوم عمل قبل تاريخ بدء العقد (${m[1]}).` : `Le dernier jour travaillé ne peut pas être antérieur à la date de début (${m[1]}).`;
+    m = trimmed.match(/^Chronological record of contract spells, salary changes, role transitions, work stoppages, and returns to work for\s+(.+)\.$/i);
+    if (m) return lang === 'ar' ? `السجل الزمني لفترات التعاقد وتعديلات الرواتب وتغييرات الدور والتوقفات والعودة للعمل للموظف ${m[1]}.` : `Historique chronologique des périodes de contrat, révisions salariales, changements de poste, arrêts et reprises pour ${m[1]}.`;
+
     m = trimmed.match(/^NET DRAWER IMPACT\s*\(([\d,]+)\s+CONVERSIONS\s*·\s*VOL\s+(\$[\d.,]+)\)$/i);
     if (m) return lang === 'ar' ? `صافي أثر الصندوق (${m[1]} عملية صرافة · حجم ${m[2]})` : `IMPACT NET CAISSE (${m[1]} OPÉRATIONS · VOL. ${m[2]})`;
 
@@ -38700,6 +39008,31 @@
 
     m = trimmed.match(/^(?:Quarry|Material) Rem:\s*(\$[\d.,-]+)\s*\|\s*Trans Rem:\s*(\$[\d.,-]+)\s*\|\s*Tip Rem:\s*(\$[\d.,-]+)$/i);
     if (m) return lang === 'ar' ? `متبقي المواد: ${m[1]} | متبقي النقل: ${m[2]} | متبقي الإكرامية: ${m[3]}` : `Reste Matières : ${m[1]} | Reste Transp. : ${m[2]} | Reste Pourboire : ${m[3]}`;
+
+    m = trimmed.match(/^Base:\s*([+-]?\$[\d.,]+)\s*·\s*Reimb:\s*([+-]?\$[\d.,]+)\s*·\s*Extras:\s*([+-]?\$[\d.,]+)\s*·\s*Perks:\s*([+-]?\$[\d.,]+)\s*·\s*Reimb Ded:\s*([+-]?\$[\d.,]+)$/i);
+    if (m) return lang === 'ar'
+      ? `الأساسي: ${m[1]} · بدل النقل: ${m[2]} · الإضافات: ${m[3]} · المزايا: ${m[4]} · حسم النقل: ${m[5]}`
+      : `Base : ${m[1]} · Transport : ${m[2]} · Primes : ${m[3]} · Avantages : ${m[4]} · Retenue Transp. : ${m[5]}`;
+
+    // Salary form "OT & Adj." parts: "+$96.00 Perks", "+$40.00 Site Transp.", "+$120.00 Freelance"
+    m = trimmed.match(/^([+-]\$[\d.,]+)\s+(Perks|Site Transp\.|Freelance)$/);
+    if (m) {
+      const nounMap = {
+        Perks: { ar: 'المزايا', fr: 'Avantages' },
+        'Site Transp.': { ar: 'نقل المواقع', fr: 'Transp. chantier' },
+        Freelance: { ar: 'عمل حر', fr: 'Indépendant' }
+      };
+      return `${m[1]} ${nounMap[m[2]][lang === 'ar' ? 'ar' : 'fr']}`;
+    }
+
+    // Perk pay line (Payroll by Staff, Perks column tooltip): "<perk>: 24d x $4.00 Per Day Worked = $96.00"
+    m = trimmed.match(/^(.+?):\s*([\d.,]+)\s*(d|mo)\s+x\s+((?:\$[\d.,]+)?(?:\s*\+\s*)?(?:[\d.,]+\s*LL)?)\s+(Per Day Worked|Per Month)\s*=\s*([+-]?\$[\d.,]+)$/);
+    if (m) {
+      const pk = translateCore(m[1].trim(), lang, depth + 1);
+      const unit = m[3] === 'mo' ? (lang === 'ar' ? 'شهر' : 'mois') : (lang === 'ar' ? 'يوم' : 'j');
+      const basis = m[5] === 'Per Month' ? (lang === 'ar' ? 'شهرياً' : 'par mois') : (lang === 'ar' ? 'عن كل يوم عمل' : 'par jour travaillé');
+      return `${pk}: ${m[2]} ${unit} × ${m[4]} ${basis} = ${m[6]}`;
+    }
 
     m = trimmed.match(/^Base:\s*([+-]?\$[\d.,]+)\s*·\s*Reimb:\s*([+-]?\$[\d.,]+)\s*·\s*Extras:\s*([+-]?\$[\d.,]+)\s*·\s*Reimb Ded:\s*([+-]?\$[\d.,]+)$/i);
     if (m) return lang === 'ar'
@@ -42739,7 +43072,7 @@
         const trCls = (tr && tr.className && typeof tr.className === 'string') ? tr.className : '';
         const isSummaryRow = /\b(total|subtotal|group-hdr|group-row|summary|footer)\b/i.test(trCls);
         if (!isSummaryRow) {
-          const uiInner = el.closest('button, .btn, .badge, .status-badge, .pill, .chip, .quarry-landed-pill');
+          const uiInner = el.closest('button, .btn, .badge, .status-badge, .pill, .chip, .quarry-landed-pill, .career-sub-meta, [data-i18n-audit="1"]');
           if (!uiInner || !td.contains(uiInner)) return true;
         }
       }
