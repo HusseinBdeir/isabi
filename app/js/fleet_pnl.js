@@ -2924,7 +2924,7 @@
         </div>
       </div>
       <div class="table-wrap fpnl-table-wrap">
-        <table class="ledger-table">
+        <table class="ledger-table" data-keep-cols="1">
           <thead><tr>
             <th class="sortable" data-fpnl-sort="zero:date"><span>Date</span>${sortIndicator(STATE.zeroColSort, STATE.zeroColDir, 'date')}</th>
             ${hideCo ? '' : `<th class="sortable" data-fpnl-sort="zero:company"><span>Co.</span>${sortIndicator(STATE.zeroColSort, STATE.zeroColDir, 'company')}</th>`}

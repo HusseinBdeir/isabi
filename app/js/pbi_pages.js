@@ -104,7 +104,7 @@
     const t = String(tableKey || '').trim().toLowerCase();
     const c = String(colName || '').trim().toLowerCase();
     if (!c) return false;
-    if (t === 'staff_members') return /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status)$/.test(c);
+    if (t === 'staff_members') return /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|perk_allow|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status)$/.test(c);
     if (t === 'employments') return /^(?:monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|package_usd|daily_rate|deduction|total_paid|total_earned|rem_payment|lbp_amount|usd_amount)$/.test(c);
     if (t === 'salaries') return /^(?:amount|lbp_amount|usd_amount|monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|deduction|month_earnings|month_cum_paid|cash_usd|bank_usd|unmatched_usd)$/.test(c);
     if (t === 'attendance') return /^(?:extra_usd|overtime_usd|deduction_usd|net_usd|wage_usd|amount|usd_amount|sales_ot_usd|raw_ot_usd|total_ot_usd|in_payroll_usd|total|diff)$/.test(c);
@@ -1629,6 +1629,11 @@
   //      with start_date + end_date/effective_to is automatically governed by isEffectiveSeriesTable() (in-place edit, Start Date > prior
   //      entry guard, Open predecessor auto-close at prevDayISO(S_new), intentional gap preservation when _explicitEnd = true, default/List
   //      Price fallback during gaps, and declarative chronoBackfill onto dependent transaction tables on add/edit/void/restore).
+  function isStaffDriverOrOperatorRole(roleStr, catStr) {
+    if (/^Fleet\s*&\s*Drivers$/i.test(String(catStr || '').trim())) return true;
+    return /\b(driver|chauffeur|operator|loader|excavator|bulldozer|crusher)\b/i.test(String(roleStr || '').trim());
+  }
+
   // All 49 Relational Tables organized into 5 BU-Scoped Operational Domains + Dedicated 6 · Universal (All BUs) Shared Master Group
   const TABLE_CATALOG = [
     // 1 · Sales, Pricing & Receivables (5 BU-scoped)
@@ -1811,7 +1816,8 @@
       { id: 'open_rem', label: 'Remaining Payment > $0', fn: (r, rel) => { if (!canViewPayrollMoneyPbi(null)) return false; const sr = lookupRelStaffPbi(rel, r) || {}; return Number(sr.rem_payment || 0) > 0.5; } },
       { id: 'active_contracts', label: 'Active Contracted', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Number(sr.active_contracts_count || 0) > 0; } },
       { id: 'pending_salary', label: 'Pending Salary ($0)', fn: (r, rel) => { if (!canViewPayrollMoneyPbi(null)) return false; const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.has_pending_salary); } },
-      { id: 'drivers_ops', label: 'Drivers & Operators', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.is_driver_op || /driver|operat|loader|excavat|crusher|truck/i.test(String(r.role || r.role_category || r.worker_category || sr.role || ''))); } },
+      { id: 'drivers_ops', label: 'Drivers & Operators', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.is_driver_op || isStaffDriverOrOperatorRole(r.role || sr.active_role || sr.role || '', r.role_category || r.worker_category || '')); } },
+      { id: 'rehired_multispell', label: 'Returned / Multi-Spell', fn: r => { const tl = typeof window !== 'undefined' && typeof window.__mfgBuildStaffCareerTimeline === 'function' ? window.__mfgBuildStaffCareerTimeline(r) : null; return Boolean(tl && tl.summary && tl.summary.spellsCount > 1); } },
       { id: 'uncontracted', label: 'Registry Only (No Contract)', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Number(sr.contracts_count || 0) === 0; } }
     ] },
     { key: 'staff_roles', group: '6 · Universal (All BUs)', universal: true, navView: 'reg_roles', label: 'Staff Roles', singularLabel: 'Staff Role', dvn: 'bhf_staffrole', form: 'staffrole', cols: ['name', 'role_category', 'pay_basis', 'operates_equipment', 'staff_count', 'active_assignments_count', 'contracts_count', 'notes'], relTables: ['staff_members', 'staff_assignments', 'employments'], views: [
@@ -2998,7 +3004,7 @@
         if (sm.role_category && !st.role_category) st.role_category = sm.role_category;
         if (sm.phone && !st.phone) st.phone = sm.phone;
         if (sm.default_equipment && !st.default_equipment) st.default_equipment = sm.default_equipment;
-        if (/driver|operat/i.test(String(sm.role_category || sm.worker_category || sm.role || ''))) st.is_driver_op = true;
+        if (isStaffDriverOrOperatorRole(sm.role, sm.role_category || sm.worker_category) || Boolean(String(sm.default_equipment || '').trim())) st.is_driver_op = true;
       });
       if (sm.role && sName) {
         const re = ensure(rel.roleByName, sm.role, initRole);
@@ -3010,17 +3016,24 @@
       const sName = sa.staff || sa.name;
       const ended = sa.status === 'Ended' || Boolean(sa.end_date && String(sa.end_date).slice(0, 10) < seedDateIso);
       const sStart = String(sa.start_date || sa.date || '').slice(0, 10);
+      const isCustomSa = sa.source !== 'seed';
       ensureStaffTargets(sName, sa.company || singleBu).forEach(st => {
         if (sa.company) st.companies.add(sa.company);
-        if (!ended && (!st.active_assign_start || sStart >= st.active_assign_start)) {
+        const takeAsActive = !ended && (
+          !st.active_assign_start
+          || sStart > st.active_assign_start
+          || (sStart === st.active_assign_start && (isCustomSa || !st._active_is_custom))
+        );
+        if (takeAsActive) {
           st.active_assign_start = sStart;
+          st._active_is_custom = isCustomSa;
           if (sa.role) st.active_role = sa.role;
           if (sa.role_category) st.role_category = sa.role_category;
           st.active_equipment = sa.equipment || '';
         } else if (!st.role && sa.role) {
           st.role = sa.role;
         }
-        if (/driver|operat|loader|excavat|crusher|truck/i.test(String(sa.role || sa.role_category || ''))) st.is_driver_op = true;
+        if (isStaffDriverOrOperatorRole(sa.role, sa.role_category) || Boolean(String(sa.equipment || '').trim())) st.is_driver_op = true;
       });
       if (sa.role) {
         const re = ensure(rel.roleByName, sa.role, initRole);
@@ -3060,7 +3073,7 @@
           st.active_reimb_usd = round2((st.active_reimb_usd || 0) + mReimbUsd);
           st.active_salary_usd = round2(st.active_salary_usd + mBaseUsd + mReimbUsd);
         }
-        if (/driver|operat|loader|excavat|crusher|truck/i.test(String(emp.role || ''))) st.is_driver_op = true;
+        if (isStaffDriverOrOperatorRole(emp.role, emp.role_category)) st.is_driver_op = true;
       });
       if (emp.role) {
         const re = ensure(rel.roleByName, emp.role, initRole);
@@ -3594,14 +3607,14 @@
       }
       if (tableKey === 'staff_members') {
         const st = lookupRelStaffPbi(rel, r);
-        const effRole = (st && st.active_role) || r.role || (st && st.role) || 'Staff';
-        const re = rel.roleByName && rel.roleByName[norm(effRole)];
+        const effRole = (st && st._active_is_custom && st.active_role) || r.role || (st && st.active_role) || (st && st.role) || '';
+        const re = effRole && rel.roleByName ? rel.roleByName[norm(effRole)] : null;
         if (c === 'name') return r.name || r.staff || '';
         if (c === 'father_name') return r.father_name || (st && st.father_name) || null;
         if (c === 'nationality') return r.nationality || (st && st.nationality) || null;
         if (c === 'dob') return r.dob || (st && st.dob) || null;
-        if (c === 'role') return effRole;
-        if (c === 'role_category') return (re && re.category) || (st && st.role_category) || r.role_category || inferRoleCatPbi(effRole);
+        if (c === 'role') return effRole || null;
+        if (c === 'role_category') return (re && re.category) || (st && st.role_category) || r.role_category || (effRole ? inferRoleCatPbi(effRole) : 'Site & Operations');
         if (c === 'permit_status') {
           const ev = (typeof window !== 'undefined' && typeof window.__mfgEvaluateStaffComplianceRow === 'function')
             ? window.__mfgEvaluateStaffComplianceRow(r, (typeof window !== 'undefined' && (window.MFG_SEED || window.__MFG_SEED_INTERNAL || window.SEED)) || null)
@@ -8432,6 +8445,7 @@
             { label: 'Shift OT', key: 'att_ot_pay', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
             { label: 'Driver OT', key: 'trip_ot_pay', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
             { label: 'Site transp.', key: 'site_allow', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
+            ...(staffPayrollRows.some(r => r.perk_allow) ? [{ label: 'Perks', key: 'perk_allow', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' }] : []),
             { label: 'Extras', key: 'extras', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
             { label: 'Late hrs', key: 'late_hrs', r: true, fmt: v => fmtNum(v, 1) },
             { label: 'Lateness', key: 'late_ded', r: true, fmt: v => v ? fmtUSD(v, 0) : '-' },
@@ -8460,6 +8474,7 @@
               { v: fmtUSD(totAttOtPay, 0), r: true },
               { v: fmtUSD(totTripOtPay, 0), r: true },
               { v: fmtUSD(totSiteAcc, 0), r: true },
+              ...(staffPayrollRows.some(r => r.perk_allow) ? [{ v: fmtUSD(staffPayrollRows.reduce((a, r) => a + (Number(r.perk_allow) || 0), 0), 0), r: true }] : []),
               { v: totExtras ? fmtUSD(totExtras, 0) : '-', r: true },
               { v: fmtNum(totLateHrs, 1), r: true },
               { v: totLateDed ? fmtUSD(totLateDed, 0) : '-', r: true },

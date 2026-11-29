@@ -9147,56 +9147,97 @@ table.ledger-table tfoot tr td:last-child {
   flex-shrink: 0;
   margin-inline-start: auto;
 }
+/* Row pager (owner 2026-11-29: "previous and next look very ugly and cheap"):
+   one quiet segmented control, flat ghost halves, hairline dividers around the
+   position, same 32px height and 8px radius as the close button beside it.
+   The buttons carry their own reset so browser default button chrome never shows. */
 .insp-row-step-nav {
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 6px;
-  border: 1px solid var(--line-strong);
-  border-radius: 7px;
+  align-items: stretch;
+  height: 32px;
+  padding: 0;
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
   background: var(--surface);
+  box-shadow: 0 1px 2px rgba(15, 30, 56, 0.05);
+  overflow: hidden;
 }
 .insp-row-step-nav[hidden] {
   display: none !important;
 }
 .insp-row-step-btn {
+  -webkit-appearance: none;
+  appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-height: 30px;
-  padding: 3px 9px;
-  font-size: 11.8px;
-  font-weight: 700;
+  gap: 2px;
+  margin: 0;
+  min-height: 0;
+  padding: 0 11px 0 7px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  line-height: 1;
   white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.insp-row-step-btn#inspRowNextBtn {
+  padding: 0 7px 0 11px;
+}
+.insp-row-step-btn:hover {
+  background: var(--brass-tint);
+  color: var(--brass-ink);
+}
+.insp-row-step-btn:active {
+  background: var(--brass-border);
+}
+.insp-row-step-btn:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: -2px;
 }
 .insp-row-step-arr {
-  display: inline-block;
+  display: block;
+  flex: none;
+  opacity: 0.8;
 }
 [dir="rtl"] .insp-row-step-arr {
   transform: scaleX(-1);
 }
 .insp-row-step-btn:disabled {
-  opacity: 0.42;
+  color: var(--muted);
+  background: transparent;
+  opacity: 0.4;
   cursor: default;
   pointer-events: none;
 }
 .insp-row-step-pos {
-  font-size: 11.5px;
-  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  border-inline: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-weight: 600;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  padding: 0 3px;
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 :root[data-theme="dark"] .insp-row-step-nav {
-  background: var(--surface-2, #182334);
-  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: none;
 }
 @media (max-width: 640px) {
-  .insp-row-step-btn {
-    min-width: 30px;
-    padding: 3px 7px;
+  .insp-row-step-btn,
+  .insp-row-step-btn#inspRowNextBtn {
+    min-width: 32px;
+    padding: 0 7px;
   }
   .insp-row-step-btn .insp-row-step-lbl {
     display: none;
@@ -9219,7 +9260,16 @@ table.ledger-table tfoot tr td:last-child {
 #recordInspector .modal-close-btn {
   color: var(--ink);
   background: var(--surface);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line);
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(15, 30, 56, 0.05);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+#recordInspector .modal-close-btn:hover {
+  background: var(--brass-tint);
+  color: var(--brass-ink);
 }
 #recordInspector .modal-body {
   padding: 14px 18px 18px;
@@ -39004,11 +39054,85 @@ html[dir="rtl"] .ceo-pv-d {
   gap: 7px;
   flex-wrap: wrap;
 }
-.pgm-grace-input-row input[type="number"] {
-  width: 72px;
-  height: 30px;
-  text-align: center;
+/* Custom-minutes field: sits in the chip row as a sibling chip (same height,
+   radius and border), no native spinner, "m" unit inside like the chip labels.
+   Neutral while a preset chip is active; takes the active-chip border when
+   the value is custom (.is-custom). */
+.pgm-grace-num {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 58px;
+  height: 27px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  cursor: text;
+}
+.pgm-grace-num:hover {
+  border-color: color-mix(in srgb, #2356A8 55%, var(--line));
+}
+.pgm-grace-num.is-custom {
+  border-color: #2356A8;
+  box-shadow: 0 1px 2px rgba(15, 30, 56, 0.06);
+}
+.pgm-grace-num:focus-within {
+  border-color: #2356A8;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #2356A8 18%, transparent);
+}
+:root[data-theme="dark"] .pgm-grace-num:hover {
+  border-color: color-mix(in srgb, var(--brass) 55%, var(--line));
+}
+:root[data-theme="dark"] .pgm-grace-num.is-custom,
+:root[data-theme="dark"] .pgm-grace-num:focus-within {
+  border-color: var(--brass);
+}
+:root[data-theme="dark"] .pgm-grace-num:focus-within {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brass) 22%, transparent);
+}
+.pgm-grace-input-row .pgm-grace-num input[type="number"] {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0 20px 0 8px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  color: var(--ink);
+  font-size: 12px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+.pgm-grace-num input[type="number"]::-webkit-outer-spin-button,
+.pgm-grace-num input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.pgm-grace-unit {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  pointer-events: none;
+}
+@media (max-width: 768px) {
+  .pgm-grace-num {
+    width: 64px;
+    height: 32px;
+  }
+  .pgm-grace-unit {
+    font-size: 12px;
+  }
 }
 
 .pgm-ot-top-row {
@@ -39024,6 +39148,110 @@ html[dir="rtl"] .ceo-pv-d {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   align-items: end;
+}
+
+/* Posted perk months (Payroll by Staff) */
+.pay-perk-post-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 6px 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pay-perk-post-note > svg {
+  width: 14px;
+  height: 14px;
+}
+.pay-perk-post-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pay-perk-post-item.is-open {
+  color: var(--ink);
+}
+
+/* Perk amounts (Policy & Perks Group, section 04) */
+.pgm-perk-chip-amt {
+  margin-inline-start: auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pgm-perk-amounts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.pgm-perk-amt-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.pgm-perk-amt-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+.pgm-perk-amt-title .muted {
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.pgm-perk-amt-wrap {
+  overflow-x: auto;
+}
+.pgm-perk-amt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.pgm-perk-amt-table th {
+  text-align: start;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.pgm-perk-amt-table td {
+  padding: 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+  vertical-align: middle;
+}
+.pgm-perk-amt-table .r {
+  text-align: end;
+}
+.pgm-perk-amt-table input[type="number"] {
+  width: 96px;
+  text-align: end;
+}
+.pgm-perk-amt-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pgm-perk-amt-off {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.pgm-perk-amt-now {
+  font-size: 11.5px;
+  color: var(--muted);
+  min-width: 140px;
+}
+.pgm-perk-amt-table .ssm-seg-pills {
+  flex-wrap: nowrap;
 }
 
 .ssm-late-triggers-row {
@@ -52532,3 +52760,137 @@ table:is(.ledger-table, .data-table, .rdl-table) td :is(.mono:not(code):not(kbd)
   .re-wa-phone-input-row input { font-size: 16px !important; }
 }
 
+
+/* ============================================================================
+   Staff Career, Compensation & Tenure History (#inspStaffCareerBox & #payCareerLedgerPanel)
+   ============================================================================ */
+.career-box {
+  border-color: var(--brass-border);
+}
+.career-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px 6px;
+}
+.career-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.career-kpi-card small {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.career-kpi-card b {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-word;
+}
+.career-kpi-card span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.career-inline-drawer {
+  margin: 8px 12px 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--brass-border);
+  background: var(--brass-tint);
+}
+.career-inline-drawer.is-stop {
+  border-color: rgba(200, 51, 59, 0.35);
+  background: rgba(200, 51, 59, 0.06);
+}
+:root[data-theme="dark"] .career-inline-drawer {
+  background: rgba(217, 165, 74, 0.09);
+}
+:root[data-theme="dark"] .career-inline-drawer.is-stop {
+  border-color: rgba(248, 113, 113, 0.35);
+  background: rgba(200, 51, 59, 0.14);
+}
+.career-inline-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 9px;
+}
+.career-inline-head strong {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.career-inline-head span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.career-inline-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+.career-timeline-table th,
+.career-timeline-table td {
+  vertical-align: top;
+}
+.career-col-date {
+  white-space: nowrap;
+}
+.career-sub-meta {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.career-sub-meta.is-up {
+  color: #166534;
+  font-weight: 700;
+}
+.career-sub-meta.is-down {
+  color: #991B1B;
+  font-weight: 700;
+}
+:root[data-theme="dark"] .career-sub-meta.is-up {
+  color: #86EFAC;
+}
+:root[data-theme="dark"] .career-sub-meta.is-down {
+  color: #FCA5A5;
+}
+.emp-career-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 5px;
+  margin-inline-start: 4px;
+  vertical-align: middle;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink);
+}
+@media (max-width: 860px) {
+  .career-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 480px) {
+  .career-kpi-strip {
+    grid-template-columns: 1fr;
+  }
+  .career-col-date {
+    white-space: normal;
+  }
+}
+@media print {
+  .emp-career-inline-btn {
+    display: none !important;
+  }
+}
