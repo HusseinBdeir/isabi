@@ -1846,6 +1846,22 @@ body.is-daily-ops-view .period-basis-row {
   margin-right: 3px;
   vertical-align: middle;
 }
+/* Site Pays Us: a raw load the site pays us to take (green: the money comes in) */
+.dops-site-pays-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  padding: 1px 4.5px;
+  border-radius: 999px;
+  font-size: 9.1px;
+  font-weight: 700;
+  background: var(--good-bg);
+  border: 1px solid color-mix(in srgb, var(--good) 35%, var(--line));
+  color: var(--good);
+  white-space: nowrap;
+  margin-right: 3px;
+  vertical-align: middle;
+}
 
 /* Dedicated Reporting-Date-Differs Badge (Tx Date != Rep Date / Set Date) */
 .dops-rep-badge {
