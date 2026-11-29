@@ -145,6 +145,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_perk_values.mjs", "node"),  # perk amounts: dated rules, payroll register / salary form / Statement 10 tie-out
     ("isabi-app", "build/verify_perk_pay_local.py", "python"),  # server.py keeps perk amounts an older app leaves out; no amount change without payroll dollar rights
     ("isabi-app", "build/verify_page_proportions.mjs", "node"),  # every page section shares the page edges and one rhythm, all views x 6 industries, desktop/wide/tablet/phone/RTL
+    ("isabi-app", "build/verify_form_proportions.mjs", "node"),  # all modals, 360 inspectors, and 12-track form grids x 6 industries, desktop/wide/tablet/phone/RTL/Dark
 ]
 
 
