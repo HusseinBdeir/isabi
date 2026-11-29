@@ -3086,8 +3086,7 @@
         box = document.createElement('div');
         box.id = 'inspAiDraftDrawer';
         box.className = 'aie-draft-box';
-        if (isDomainInsp) cmdBar.parentElement.insertAdjacentElement('beforebegin', box);
-        else cmdBar.closest('.pa-cmd-bar').insertAdjacentElement('afterend', box);
+        (cmdBar.closest('.pa-cmd-bar') || cmdBar.parentElement).insertAdjacentElement('afterend', box);
       }
       const ctx = extractInspectorContext(inspectorRoot, isDomainInsp);
       const msg = sanitizeOutward(buildGroundedFollowUpDraft(ctx, EDGE_STATE.inspDraftLang));

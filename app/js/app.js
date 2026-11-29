@@ -96547,7 +96547,7 @@
               <button type="button" class="btn btn-brass" id="unsavedIndPostBtn">Post</button>
             </div>
           </div>
-          <div class="modal-body" id="indEntryModalBody" style="background:var(--card,#ffffff);padding:14px 18px"></div>
+          <div class="modal-body" id="indEntryModalBody" style="background:var(--card,#ffffff)"></div>
         </div>
       `;
       document.body.appendChild(modal);
@@ -97496,7 +97496,7 @@
       ${datalistsHtml}
       ${indScanBarHtml}
       <form id="indDomainEntryForm" autocomplete="off">
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:10px" id="indEntryFieldsGrid">
+        <div class="ind-prop-grid-4" id="indEntryFieldsGrid">
           ${fieldsHtml}
         </div>
         <div class="form-field check-field near-copy-field" id="wrap_ide_nearcopyok" hidden style="margin-top:10px">
@@ -100336,6 +100336,7 @@
     if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') {
       window.MFG_I18N.translateDom(modal);
     }
+    if (typeof balanceAllFormGrids === 'function') balanceAllFormGrids(modal);
     return true;
   }
 
@@ -112918,7 +112919,7 @@
       clearStmt16DeltaContextBanner();
       bodyEl._activeTableContext = null;
       bodyEl.innerHTML = `
-        <div id="industryDomainInspectorView" style="display:flex;flex-direction:column;gap:14px">
+        <div id="industryDomainInspectorView" class="ind-domain-insp-view">
           <div class="pa-cmd-bar" style="margin-bottom:0">
             <div class="pa-breadcrumbs">
               <span class="pa-crumb-btn">${esc(ind)}</span>
@@ -112964,7 +112965,7 @@
               </div>
               <span class="badge ${tillOwned ? 'badge-info' : (textOnlyLock ? 'badge-brass' : 'badge-good')}" id="indInspRuleStatusBadge">${tillOwned ? 'From the Gate Till, Read Only' : (textOnlyLock ? 'Words-Only Seat · Numbers Locked (🔒 Supervisor Only)' : 'Live Domain Guardrails Active')}</span>
             </div>
-            <div id="indDomainModifyForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:8px">
+            <div id="indDomainModifyForm" class="ind-prop-grid-4 is-compact">
               ${inspDatalistsHtml}
               ${editableFieldsHtml}
             </div>
@@ -114545,6 +114546,7 @@
         });
       }
     }
+    if (typeof balanceAllFormGrids === 'function') balanceAllFormGrids(bodyEl);
     restoreInspStepFocus(opts);
   }
 
@@ -137528,6 +137530,14 @@
 
       const wrap = document.createElement('div');
       wrap.className = 'pa-suggest-wrap pa-select-wrap';
+      // Table craft standard (owner 2026-11-29): a picker inside a clickable row of a read table reads as text
+      // until the row is hovered or the picker is focused. Entry grids opt out with .cell-boxed-select.
+      if (!selEl.classList.contains('cell-boxed-select')
+        && (selEl.classList.contains('cell-quiet-select')
+          || selEl.closest('table:is(.ledger-table, .data-table) tbody tr:is(.rrow, .kiosk-staff-row, [tabindex])'))) {
+        selEl.classList.add('cell-quiet-select');
+        wrap.classList.add('is-cell-quiet');
+      }
       selEl.parentNode.insertBefore(wrap, selEl);
       wrap.appendChild(selEl);
       if (!wrap.closest('.form-field')) observeSelectWrapFit(wrap);
@@ -154057,6 +154067,7 @@
       }
       renderRateDiffModalBar(rdCtx);
     }
+    if (typeof balanceAllFormGrids === 'function') balanceAllFormGrids($('entryModal'));
   }
 
   function closeEntryModal(force, ev) {
@@ -160006,8 +160017,8 @@
         { key: 'discount', label: 'Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3, getVal: r => Number(r.discount || 0) },
         { key: 'amount', label: 'Amount ($) *', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'reference', label: 'Reference', type: 'text', sec: 3 },
-        { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true },
-        { key: 'price_pending', label: 'Awaiting Invoice Price ($0 Pending)', type: 'bool', sec: 3, getVal: r => Boolean(isPendingPriceExpense(r)) }
+        { key: 'price_pending', label: 'Awaiting Invoice Price ($0 Pending)', type: 'bool', sec: 3, getVal: r => Boolean(isPendingPriceExpense(r)) },
+        { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
       ],
       recurring_expenses: [
         { key: 'start_date', label: 'Start Date *', type: 'date', sec: 1, getVal: r => r.start_date || r.date || '' },
@@ -162224,6 +162235,7 @@
     if (window.MFG_I18N && window.MFG_I18N.getLang && window.MFG_I18N.getLang() !== 'en') {
       try { window.MFG_I18N.translateDom(panel); } catch (_) {}
     }
+    if (typeof balanceAllFormGrids === 'function') balanceAllFormGrids(bodyEl);
     restoreInspStepFocus(opts);
   }
 
@@ -168375,6 +168387,7 @@
     if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') {
       window.MFG_I18N.translateDom(panel);
     }
+    if (typeof balanceAllFormGrids === 'function') balanceAllFormGrids(bodyEl);
     restoreInspStepFocus(opts);
   }
 
@@ -220552,6 +220565,21 @@
     };
     const fCnt = n => `<span class="kf-cnt ${Number(n) === 0 ? 'is-zero' : ''}">${fmtNum(n)}</span>`;
     const staffInitials = nm => String(nm || '').trim().split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]?.toUpperCase() || '').join('') || 'ST';
+    // Table craft standard (owner 2026-11-29): the default state carries no badge (no "Active" pill on every row),
+    // only an ended contract is marked, and calmly. Every pay rule runs on $ / Min, so that segment is noise in a cell.
+    const stripPerMinSeg = txt => String(txt || '').replace(/^\$ \/ Min\s*·\s*/, '');
+    const renderAttStaffIdCellHtml = (name, role, isEnded, endDate, onNow) => `
+      <div class="kiosk-staff-id-cell">
+        <span class="kiosk-staff-avatar ${onNow ? 'is-onsite' : ''}">${esc(staffInitials(name))}${onNow ? '<span class="ksa-dot"></span>' : ''}</span>
+        <div class="kiosk-staff-id-txt">
+          <div class="kiosk-staff-name-line">
+            <strong>${esc(name)}</strong>
+            ${isEnded ? '<span class="badge badge-muted">Ended</span>' : ''}
+          </div>
+          ${role || (isEnded && endDate) ? `<div class="drv-sub">${esc(role || '')}${isEnded && endDate ? `${role ? ' · ' : ''}Ended ${esc(fmtDateDMY(endDate))}` : ''}</div>` : ''}
+        </div>
+      </div>
+    `;
 
     const renderInlineShiftTypeCell = (s, sh, subText) => {
       const ruleObj = getStaffWorkRule(s.name, s.company);
@@ -220562,17 +220590,17 @@
       const canWriteRow = canEditShiftsAndRules(null, s.company);
       return `
         <div class="kiosk-inline-type-cell">
-          <select class="kiosk-select kiosk-inline-shift-select" data-plain-options="1" data-inline-shift-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" aria-label="Shift Type for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
-            ${staffShifts.map(st => `<option value="${esc(st.id)}" ${effectiveSelId === st.id ? 'selected' : ''}>${esc(st.name)} (${esc(st.split_enabled && st.split_window_label ? st.split_window_label : `${st.start_time}-${st.end_time}`)})</option>`).join('')}
+          <select class="kiosk-select kiosk-inline-shift-select cell-quiet-select" data-plain-options="1" data-inline-shift-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" aria-label="Shift Type for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
+            ${staffShifts.map(st => `<option value="${esc(st.id)}" ${effectiveSelId === st.id ? 'selected' : ''}>${esc(st.name)}</option>`).join('')}
             <option value="custom" ${effectiveSelId === 'custom' ? 'selected' : ''}>Custom (${esc(ruleObj.custom_start || '08:00')}-${esc(ruleObj.custom_end || '16:00')})</option>
             ${canWriteRow ? '<option value="__new_shift__">+ New Shift Type...</option>' : ''}
           </select>
-          <button type="button" class="kiosk-cell-sublink mono" data-open-staff-sched="${esc(s.name)}">${esc(subText || sh.dayScheduleSub || sh.windowLabel)}</button>
+          ${subText === null ? '' : `<button type="button" class="kiosk-cell-sublink" data-open-staff-sched="${esc(s.name)}">${esc(subText || sh.dayScheduleSub || sh.windowLabel)}</button>`}
         </div>
       `;
     };
 
-    const renderInlinePolicyGroupCell = (s, pg) => {
+    const renderInlinePolicyGroupCell = (s, pg, opts = {}) => {
       const staffPolicies = getPolicyGroups(s.company);
       const sProf = canShowKioskDollars ? getStaffContractProfile(s.name, s.company, todayISO()) : null;
       const canWriteRow = canEditShiftsAndRules(null, s.company);
@@ -220580,17 +220608,12 @@
       const hasInlineOt = !/No OT/i.test(pg.otMultLbl || '');
       return `
         <div class="kiosk-inline-type-cell">
-          <select class="kiosk-select kiosk-inline-policy-select" data-plain-options="1" data-inline-policy-group-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" aria-label="Policy &amp; Perks Group for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
-            ${staffPolicies.map(grp => `<option value="${esc(grp.id)}" ${pg.id === grp.id ? 'selected' : ''}>${esc(grp.name)} (${esc(grp.short)})</option>`).join('')}
+          <select class="kiosk-select kiosk-inline-policy-select cell-quiet-select" data-plain-options="1" data-inline-policy-group-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" aria-label="Policy &amp; Perks Group for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
+            ${staffPolicies.map(grp => `<option value="${esc(grp.id)}" ${pg.id === grp.id ? 'selected' : ''}>${esc(grp.name)}</option>`).join('')}
             ${canWritePolCat ? '<option value="__new_policy_group__">+ New Policy &amp; Perks Group...</option>' : ''}
           </select>
-          <button type="button" class="kiosk-cell-sublink mono" data-open-staff-policy="${esc(s.name)}">${esc(pg.summaryLine)}</button>
-          <div class="att-kiosk-dollar-pills mono">
-            ${hasInlineOt ? `<span class="att-math-pill is-min">$/Min · OT &gt;=${pg.otThresholdMin}m</span>` : '<span class="att-math-pill is-min">$/Min</span>'}
-            ${hasInlineOt && pg.otSnapMode && pg.otSnapMode !== 'exact' ? `<span class="att-math-pill">${esc(formatOtSnapShort(pg.otSnapMode, pg.otBlockMin, pg.otSnapAtMin, true))}</span>` : ''}
-            ${pg.timelineCount ? `<span class="att-math-pill">${pg.timelineCount} sch</span>` : ''}
-            ${canShowKioskDollars && sProf && !sProf.salaryPending && sProf.hourlyRate > 0 ? `<span class="att-math-pill">${esc(fmtUSD(sProf.hourlyRate / 60, 4))}/m</span>` : ''}
-          </div>
+          <button type="button" class="kiosk-cell-sublink" data-open-staff-policy="${esc(s.name)}">${esc(stripPerMinSeg(pg.summaryLine))}</button>
+          ${opts.perks ? `<div class="drv-sub kiosk-perks-sub">${esc(pg.perksLine)}${canShowKioskDollars && sProf && !sProf.salaryPending && sProf.hourlyRate > 0 ? ` · <span class="mono">${esc(fmtUSD(sProf.hourlyRate / 60, 4))}/m</span>` : ''}</div>` : ''}
         </div>
       `;
     };
@@ -221082,59 +221105,75 @@
 
                 ${renderContextualAttFilterBarHtml('schedule', schedWeekNavHtml)}
 
-                <div class="table-wrap" style="max-height:400px">
-                  <table class="ledger-table sched-matrix-table" id="kioskShiftScheduleTable">
+                <div class="sched-legend no-print" aria-hidden="true">
+                  <span class="sched-legend-item"><span class="sched-legend-swatch is-regular"></span>Regular Hours</span>
+                  <span class="sched-legend-item"><span class="sched-legend-swatch is-diff"></span>Different Hours</span>
+                  <span class="sched-legend-item"><span class="sched-legend-swatch is-override"></span>Changed for This Day</span>
+                  <span class="sched-legend-item"><span class="sdc-ot">+OT</span>OT Allowed</span>
+                  <span class="sched-legend-hint">Click a day to change it</span>
+                </div>
+                <div class="table-wrap att-staff-table-wrap">
+                  <table class="ledger-table sched-matrix-table att-staff-table" id="kioskShiftScheduleTable">
                     <thead>
                       <tr>
                         <th>Staff Member</th>
                         ${showCoCol ? '<th>Co.</th>' : ''}
                         <th>Shift Type</th>
                         <th>Policy &amp; Perks Group</th>
-                        <th>Tolerances &amp; 1-Punch</th>
-                        ${weekDates.map(wd => `<th class="c ${wd.isToday ? 'is-today-col' : ''}">${esc(wd.short)} <small class="mono">${esc(wd.dayNum)}</small></th>`).join('')}
+                        ${weekDates.map(wd => `<th class="c sched-day-th ${wd.isToday ? 'is-today-col' : ''}">${esc(wd.short)} <small class="mono">${esc(wd.dayNum)}</small></th>`).join('')}
                       </tr>
                     </thead>
                     <tbody>
-                      ${schedRoster.map(s => {
+                      ${(() => {
+                        // Repeated values recede, exceptions stand out (owner 2026-11-29): a day reads as quiet text when it
+                        // carries the hours most people on the same shift work that day (a short Saturday of the shift is
+                        // regular); only a person's other hours, a one-day change, a day off or a closure is marked.
+                        const rowsData = schedRoster.map(s => {
+                          const ruleShiftId = normalizeShiftCodeAlias(getStaffWorkRule(s.name, s.company).shift_id || 'day_8_4');
+                          const groupKey = ruleShiftId === 'custom' ? `custom|${norm(s.company)}|${norm(s.name)}` : `${norm(s.company)}|${ruleShiftId}`;
+                          const weekCells = weekDates.map(wd => {
+                            const dayShift = resolveStaffShiftForDate(s.name, s.company, wd.iso);
+                            const dayOt = describeStaffOvertimeRule(s.name, s.company, wd.iso);
+                            const winTxt = dayShift.isWorkday
+                              ? (dayShift.split_enabled ? (dayShift.split_window_label || '11-15+19-23') : `${String(dayShift.start_time || '').slice(0, 5)}-${String(dayShift.end_time || '').slice(0, 5)}`)
+                              : '';
+                            return { wd, dayShift, winTxt, hasPass: Boolean(dayOt.pass && dayOt.activeToday) };
+                          });
+                          return { s, groupKey, weekCells };
+                        });
+                        const dayWinFreq = new Map();
+                        rowsData.forEach(r => r.weekCells.forEach(c => {
+                          if (!c.winTxt || c.dayShift.isOverride) return;
+                          const k = `${r.groupKey}|${c.wd.iso}`;
+                          const m = dayWinFreq.get(k) || new Map();
+                          m.set(c.winTxt, (m.get(c.winTxt) || 0) + 1);
+                          dayWinFreq.set(k, m);
+                        }));
+                        const usualWinFor = (groupKey, iso) => {
+                          const m = dayWinFreq.get(`${groupKey}|${iso}`);
+                          return m ? Array.from(m.entries()).sort((a, b) => b[1] - a[1])[0][0] : '';
+                        };
+                        return rowsData.map(({ s, groupKey, weekCells }) => {
                         const sh = s.shift || resolveStaffShiftForDate(s.name, s.company, todayISO());
-                        const lt = s.lateDesc || describeStaffLatenessRule(s.name, s.company, todayISO());
                         const pg = s.policyDesc || describeStaffPolicyGroup(s.name, s.company);
                         const lp = latestByStaff.get(norm(s.name));
                         const onNow = isPunchActiveOnSite(lp, nowMs);
                         return `
-                          <tr class="kiosk-staff-row" data-staff-row="${esc(s.name)}" data-staff-row-co="${esc(s.company || '')}" tabindex="0">
-                            <td>
-                              <div class="kiosk-staff-id-cell">
-                                <span class="kiosk-staff-avatar ${onNow ? 'is-onsite' : ''}">${esc(staffInitials(s.name))}${onNow ? '<span class="ksa-dot"></span>' : ''}</span>
-                                <div class="kiosk-staff-id-txt">
-                                  <div class="kiosk-staff-name-line">
-                                    <strong>${esc(s.name)}</strong>
-                                    ${s.isEndedContract ? `<span class="badge badge-warn" style="font-size:9.5px;padding:1px 5px">Ended</span>` : `<span class="badge badge-ok" style="font-size:9.5px;padding:1px 5px">Active</span>`}
-                                  </div>
-                                  <div class="drv-sub">${esc(s.role)}${s.isEndedContract && s.endDate ? ` · Ended ${esc(fmtDateDMY(s.endDate))}` : ''}</div>
-                                </div>
-                              </div>
-                            </td>
+                          <tr class="kiosk-staff-row ${s.isEndedContract ? 'is-ended-row' : ''}" data-staff-row="${esc(s.name)}" data-staff-row-co="${esc(s.company || '')}" tabindex="0">
+                            <td>${renderAttStaffIdCellHtml(s.name, s.role, s.isEndedContract, s.endDate, onNow)}</td>
                             ${showCoCol ? `<td>${coBadge(s.company)}</td>` : ''}
-                            <td>${renderInlineShiftTypeCell(s, sh, sh.dayScheduleSub)}</td>
+                            <td>${renderInlineShiftTypeCell(s, sh, null)}</td>
                             <td>${renderInlinePolicyGroupCell(s, pg)}</td>
-                            <td>
-                              <button type="button" class="kiosk-late-pill" data-tone="${esc(lt.tone || 'sapphire')}" data-open-staff-late="${esc(s.name)}">
-                                ${esc(lt.badgeText)}
-                              </button>
-                              <div class="drv-sub mono">${esc(lt.subText)}</div>
-                            </td>
-                            ${weekDates.map(wd => {
-                              const dayShift = resolveStaffShiftForDate(s.name, s.company, wd.iso);
-                              const dayOt = describeStaffOvertimeRule(s.name, s.company, wd.iso);
-                              const hasPass = Boolean(dayOt.pass && dayOt.activeToday);
-                              const cellTxt = !dayShift.isWorkday
-                                ? (dayShift.isClosedDay ? 'Closed' : 'Off')
-                                : (dayShift.split_enabled ? '11-15+19-23' : `${dayShift.start_time.slice(0, 5)}-${dayShift.end_time.slice(0, 5)}`);
+                            ${weekCells.map(({ wd, dayShift, winTxt, hasPass }) => {
+                              const isWork = Boolean(dayShift.isWorkday);
+                              const stateCls = !isWork
+                                ? (dayShift.isClosedDay ? 'is-off is-closed' : 'is-off')
+                                : (dayShift.isOverride ? 'is-override' : (winTxt === usualWinFor(groupKey, wd.iso) ? 'is-regular' : 'is-diff'));
+                              const cellTxt = isWork ? winTxt : (dayShift.isClosedDay ? 'Closed' : 'Off');
                               return `
                                 <td class="c ${wd.isToday ? 'is-today-col' : ''}">
-                                  <button type="button" class="sched-day-cell ${!dayShift.isWorkday ? 'is-off' : ''} ${dayShift.isOverride ? 'is-override' : ''}" data-tone="${esc(dayShift.isWorkday ? (dayShift.tone || 'amber') : 'muted')}" data-sched-cell-staff="${esc(s.name)}" data-sched-cell-date="${esc(wd.iso)}">
-                                    <span class="sdc-main mono">${esc(cellTxt)}</span>
+                                  <button type="button" class="sched-day-cell ${stateCls}" data-sched-cell-staff="${esc(s.name)}" data-sched-cell-date="${esc(wd.iso)}">
+                                    <span class="sdc-main">${esc(cellTxt)}</span>
                                     ${hasPass ? '<span class="sdc-ot">+OT</span>' : ''}
                                   </button>
                                 </td>
@@ -221142,7 +221181,8 @@
                             }).join('')}
                           </tr>
                         `;
-                      }).join('') || emptyRow(showCoCol ? 12 : 11, 'No staff match the selected shift, policy, lateness, or overtime filter')}
+                      }).join('');
+                      })() || emptyRow(showCoCol ? 11 : 10, 'No staff match the selected shift, policy, lateness, or overtime filter')}
                     </tbody>
                   </table>
                 </div>
@@ -221285,8 +221325,8 @@
                 </div>
                 ${renderContextualAttFilterBarHtml('lateness')}
 
-                <div class="table-wrap" style="max-height:460px">
-                  <table class="ledger-table" id="kioskLatenessRulesTable">
+                <div class="table-wrap att-staff-table-wrap">
+                  <table class="ledger-table att-staff-table att-rules-table" id="kioskLatenessRulesTable">
                     <thead>
                       <tr>
                         <th>Staff Member</th>
@@ -221336,30 +221376,20 @@
                         const lpDec = lp && lp.math_mode === 'per_minute' ? 2 : 1;
                         const canWriteRow = canEditShiftsAndRules(null, s.company);
                         return `
-                          <tr class="kiosk-staff-row" data-staff-row="${esc(s.name)}" data-staff-row-co="${esc(s.company || '')}" tabindex="0">
-                            <td>
-                              <div class="kiosk-staff-id-cell">
-                                <span class="kiosk-staff-avatar ${onNow ? 'is-onsite' : ''}">${esc(staffInitials(s.name))}${onNow ? '<span class="ksa-dot"></span>' : ''}</span>
-                                <div class="kiosk-staff-id-txt">
-                                  <div class="kiosk-staff-name-line">
-                                    <strong>${esc(s.name)}</strong>
-                                    ${s.isEndedContract ? `<span class="badge badge-warn" style="font-size:9.5px;padding:1px 5px">Ended</span>` : `<span class="badge badge-ok" style="font-size:9.5px;padding:1px 5px">Active</span>`}
-                                  </div>
-                                  <div class="drv-sub">${esc(s.role)}${s.isEndedContract && s.endDate ? ` · Ended ${esc(fmtDateDMY(s.endDate))}` : ''}</div>
-                                </div>
-                              </div>
-                            </td>
+                          <tr class="kiosk-staff-row ${s.isEndedContract ? 'is-ended-row' : ''}" data-staff-row="${esc(s.name)}" data-staff-row-co="${esc(s.company || '')}" tabindex="0">
+                            <td>${renderAttStaffIdCellHtml(s.name, s.role, s.isEndedContract, s.endDate, onNow)}</td>
+
                             ${showCoCol ? `<td>${coBadge(s.company)}</td>` : ''}
                             <td>${renderInlineShiftTypeCell(s, sh, lt.cutoffSummary)}</td>
                             <td>${renderInlinePolicyGroupCell(s, pg)}</td>
                             <td>
-                              <select class="kiosk-select kiosk-inline-rule-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="grace_min" aria-label="Tolerance minutes for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
+                              <select class="kiosk-select kiosk-inline-rule-select cell-quiet-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="grace_min" aria-label="Tolerance minutes for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
                                 ${tolSteps.map(m => `<option value="${m}" ${curTol === m ? 'selected' : ''}>${m} min</option>`).join('')}
                               </select>
                               ${lt.earlyGraceMin !== lt.graceMin ? `<div class="drv-sub mono">IN ${lt.graceMin}m · OUT ${lt.earlyGraceMin}m</div>` : ''}
                             </td>
                             <td>
-                              <select class="kiosk-select kiosk-inline-rule-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="late_when" aria-label="When lateness occurs for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
+                              <select class="kiosk-select kiosk-inline-rule-select cell-quiet-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="late_when" aria-label="When lateness occurs for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
                                 <option value="both" ${lt.lateWhen === 'both' ? 'selected' : ''}>IN + OUT</option>
                                 <option value="arrival_only" ${lt.lateWhen === 'arrival_only' ? 'selected' : ''}>IN Only</option>
                                 <option value="early_out_only" ${lt.lateWhen === 'early_out_only' ? 'selected' : ''}>OUT Only</option>
@@ -221367,7 +221397,7 @@
                               </select>
                             </td>
                             <td>
-                              <select class="kiosk-select kiosk-inline-rule-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="penalty_combo" aria-label="Late deduction rule for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
+                              <select class="kiosk-select kiosk-inline-rule-select cell-quiet-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="penalty_combo" aria-label="Late deduction rule for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
                                 <option value="exact_hours" ${penComboVal === 'exact_hours' ? 'selected' : ''}>Exact 1x</option>
                                 <option value="multiplier_1.5" ${penComboVal === 'multiplier_1.5' ? 'selected' : ''}>1.5x Rate</option>
                                 <option value="multiplier_2" ${penComboVal === 'multiplier_2' ? 'selected' : ''}>2.0x Rate</option>
@@ -221381,7 +221411,7 @@
                               </select>
                             </td>
                             <td>
-                              <select class="kiosk-select kiosk-inline-rule-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="no_clock_out_rule" aria-label="Single incomplete punch rule for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
+                              <select class="kiosk-select kiosk-inline-rule-select cell-quiet-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="no_clock_out_rule" aria-label="Single incomplete punch rule for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
                                 <option value="half_day" ${lt.noOutRule === 'half_day' ? 'selected' : ''}>Half Day (0.5d)</option>
                                 <option value="full_absence" ${lt.noOutRule === 'full_absence' ? 'selected' : ''}>Absent (1.0d)</option>
                                 <option value="deduct_2h" ${lt.noOutRule === 'deduct_2h' ? 'selected' : ''}>Deduct 2.0h</option>
@@ -221389,18 +221419,14 @@
                               </select>
                             </td>
                             <td>
-                              <select class="kiosk-select kiosk-inline-rule-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="ot_combo" aria-label="Overtime rule for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
+                              <select class="kiosk-select kiosk-inline-rule-select cell-quiet-select" data-plain-options="1" data-inline-late-staff="${esc(s.name)}" data-inline-staff-co="${esc(s.company || '')}" data-inline-late-field="ot_combo" aria-label="Overtime rule for ${esc(s.name)}"${canWriteRow ? '' : ' disabled'}>
                                 <option value="none" ${otComboVal === 'none' ? 'selected' : ''}>No Overtime</option>
                                 <option value="always" ${otComboVal === 'always' ? 'selected' : ''}>Open OT</option>
                                 <option value="max_2" ${otComboVal === 'max_2' ? 'selected' : ''}>Max ${fmtNum(maxHoursCap, 1)}h/d</option>
                                 <option value="today_pass" ${otComboVal === 'today_pass' ? 'selected' : ''}>Today Only</option>
                                 <option value="date_range" ${otComboVal === 'date_range' ? 'selected' : ''}>Date Pass</option>
                               </select>
-                              <div class="drv-sub mono"><button type="button" class="kiosk-pin-edit-link" data-open-staff-ot="${esc(s.name)}">${esc(ot.badgeText)}</button></div>
-                              <div class="att-kiosk-dollar-pills mono">
-                                <span class="att-math-pill">OT &gt;=${pg.otThresholdMin}m${ot.otSnapMode && ot.otSnapMode !== 'exact' ? ` · ${esc(ot.otSnapShort)}` : ''}</span>
-                                ${otRateMinTxt ? `<span class="att-earn-pos">${esc(otRateMinTxt)}</span>` : ''}
-                              </div>
+                              <div class="drv-sub"><button type="button" class="kiosk-cell-sublink" data-open-staff-ot="${esc(s.name)}">${esc(ot.badgeText)}${ot.otSnapMode && ot.otSnapMode !== 'exact' ? ` · ${esc(ot.otSnapShort)}` : ''}</button>${otRateMinTxt ? ` · <span class="mono">${esc(otRateMinTxt)}</span>` : ''}</div>
                             </td>
                             <td>
                               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
@@ -221433,9 +221459,9 @@
                 ${STATE.kioskTabPoliciesOpen ? buildPolicyGroupsStripHtml() : ''}
               ` : ''}
               ${renderContextualAttFilterBarHtml(STATE.kioskLocked ? 'all' : feedFilter)}
-              <div class="table-wrap" style="max-height:420px">
+              <div class="table-wrap att-staff-table-wrap">
                 ${feedFilter === 'roster' && !STATE.kioskLocked ? `
-                  <table class="ledger-table" id="kioskAttFeedTable">
+                  <table class="ledger-table att-staff-table" id="kioskAttFeedTable">
                     <thead>
                       <tr>
                         <th>Staff Member</th>
@@ -221462,34 +221488,24 @@
                         const pg = s.policyDesc || describeStaffPolicyGroup(s.name, s.company);
                         const ruleRow = getStaffWorkRule(s.name, s.company);
                         const otSubLbl = (ot.mode === 'none'
-                          ? '0h Paid OT'
+                          ? ''
                           : (ot.mode === 'always'
                             ? 'Open Beyond Shift'
                             : (ot.mode === 'max_hours' || ot.mode === 'hours'
                               ? `Cap ${fmtNum(ruleRow.ot_max_hours || 2, 1)}h/day`
-                              : (ot.activeToday ? 'Approved Today' : 'Date Pass')))) + ` · OT >=${pg.otThresholdMin}m`;
+                              : (ot.activeToday ? 'Approved Today' : 'Date Pass')))) + (ot.mode === 'none' ? '' : ` · OT >=${pg.otThresholdMin}m`);
                         const lpRDate = (lp && (lp.shift_date || lp.date)) || todayISO();
                         const lpRDec = lp && lp.math_mode === 'per_minute' ? 2 : 1;
                         return `
-                          <tr class="kiosk-staff-row" data-staff-row="${esc(s.name)}" data-staff-row-co="${esc(s.company || '')}" tabindex="0">
-                            <td>
-                              <div class="kiosk-staff-id-cell">
-                                <span class="kiosk-staff-avatar ${onNow ? 'is-onsite' : ''}">${esc(staffInitials(s.name))}${onNow ? '<span class="ksa-dot"></span>' : ''}</span>
-                                <div class="kiosk-staff-id-txt">
-                                  <div class="kiosk-staff-name-line">
-                                    <strong>${esc(s.name)}</strong>
-                                    ${s.isEndedContract ? `<span class="badge badge-warn" style="font-size:9.5px;padding:1px 5px">Ended</span>` : `<span class="badge badge-ok" style="font-size:9.5px;padding:1px 5px">Active</span>`}
-                                  </div>
-                                  <div class="drv-sub">${esc(s.role)}${s.isEndedContract && s.endDate ? ` · Ended ${esc(fmtDateDMY(s.endDate))}` : ''}</div>
-                                </div>
-                              </div>
-                            </td>
+                          <tr class="kiosk-staff-row ${s.isEndedContract ? 'is-ended-row' : ''}" data-staff-row="${esc(s.name)}" data-staff-row-co="${esc(s.company || '')}" tabindex="0">
+                            <td>${renderAttStaffIdCellHtml(s.name, s.role, s.isEndedContract, s.endDate, onNow)}</td>
+
                             ${showCoCol ? `<td>${coBadge(s.company)}</td>` : ''}
-                            <td>${renderInlineShiftTypeCell(s, sh, `${sh.dayScheduleSub} · ${lt.cutoffSummary}`)}</td>
-                            <td>${renderInlinePolicyGroupCell(s, pg)}</td>
+                            <td>${renderInlineShiftTypeCell(s, sh, sh.dayScheduleSub)}</td>
+                            <td>${renderInlinePolicyGroupCell(s, pg, { perks: true })}</td>
                             <td>
                               <button type="button" class="kiosk-late-pill" data-tone="${esc(lt.tone || 'sapphire')}" data-open-staff-late="${esc(s.name)}">
-                                ${esc(lt.badgeText)}
+                                ${esc(stripPerMinSeg(lt.badgeText))}
                               </button>
                               <div class="drv-sub mono kiosk-nowrap-sub">${esc(lt.subText)}</div>
                             </td>
@@ -221497,7 +221513,7 @@
                               <button type="button" class="kiosk-ot-pill" data-tone="${esc(ot.tone || 'muted')}" data-open-staff-ot="${esc(s.name)}">
                                 ${esc(ot.badgeText)}
                               </button>
-                              <div class="drv-sub mono kiosk-nowrap-sub">${esc(otSubLbl)}</div>
+                              ${otSubLbl ? `<div class="drv-sub kiosk-nowrap-sub">${esc(otSubLbl)}</div>` : ''}
                             </td>
                             <td>
                               ${onNow
@@ -224502,6 +224518,7 @@
     const parked = ws.getElementsByClassName('ws-later');
     let n = 0;
     while (parked.length) { parked[0].classList.remove('ws-later'); n++; }
+    if (n && typeof balanceAllFormGrids === 'function') balanceAllFormGrids(ws);
     return n;
   }
   // Step 1, straight after the new screen is in the page and before anything has measured it.
@@ -226265,6 +226282,7 @@
         _uiTipObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['title'] });
       }
       _mapsQuotaSigShown = _mapsQuotaSigBuilt || null;
+      if (typeof balanceAllFormGrids === 'function') balanceAllFormGrids(container);
       try { settleWorkspaceLaterBlocks(container); } catch (err) { releaseWorkspaceLaterBlocks(); console.warn('two-step paint', err); }
     }
   }
@@ -239565,6 +239583,284 @@
     } else {
       window.addEventListener('load', kickHydration, { once: true });
     }
+  }
+
+  // ---- 12-track deterministic form grid balancer ----
+  const PROP_GRID_SELECTOR = [
+    '.form-grid-3',
+    '.form-grid',
+    '.ind-prop-grid-4',
+    '#indEntryFieldsGrid',
+    '#indDomainModifyForm',
+    '.insp-modify-grid',
+    '.alert-custom-grid',
+    '.sfe-ns-grid'
+  ].join(', ');
+
+  function _packBalancedRows(segment, cols) {
+    if (!segment.length) return [];
+    if (cols <= 1) return segment.map(() => 12);
+    const allUnit = segment.every(it => it.w === 1);
+    const n = segment.length;
+    if (allUnit) {
+      if (cols === 2) {
+        const out = new Array(n).fill(6);
+        if (n % 2 === 1) out[n - 1] = 12;
+        return out;
+      }
+      if (cols === 3) {
+        if (n === 1) return [12];
+        if (n === 2) return [6, 6];
+        if (n === 4) return [6, 6, 6, 6];
+        const rem = n % 3;
+        if (rem === 0) return new Array(n).fill(4);
+        if (rem === 2) return new Array(n - 2).fill(4).concat([6, 6]);
+        return new Array(n - 4).fill(4).concat([6, 6, 6, 6]);
+      }
+      // cols === 4
+      if (n === 1) return [12];
+      if (n === 2) return [6, 6];
+      if (n === 3) return [4, 4, 4];
+      if (n === 5) return [4, 4, 4, 6, 6];
+      const rem = n % 4;
+      if (rem === 0) return new Array(n).fill(3);
+      if (rem === 3) return new Array(n - 3).fill(3).concat([4, 4, 4]);
+      if (rem === 2) return new Array(n - 6).fill(3).concat(new Array(6).fill(4));
+      return new Array(n - 9).fill(3).concat(new Array(9).fill(4));
+    }
+    const rows = [];
+    let cur = [];
+    let curSum = 0;
+    for (const it of segment) {
+      const w = Math.min(it.w, cols);
+      if (cur.length && curSum + w > cols) {
+        rows.push(cur);
+        cur = [w];
+        curSum = w;
+      } else {
+        cur.push(w);
+        curSum += w;
+      }
+    }
+    if (cur.length) rows.push(cur);
+    if (rows.length >= 2) {
+      const last = rows[rows.length - 1];
+      const prev = rows[rows.length - 2];
+      if (last.length === 1 && last[0] === 1 && prev.length === cols && prev.every(v => v === 1)) {
+        if (cols === 3) {
+          rows[rows.length - 2] = [1, 1];
+          rows[rows.length - 1] = [1, 1];
+        } else if (cols === 4) {
+          rows[rows.length - 2] = [1, 1, 1];
+          rows[rows.length - 1] = [1, 1];
+        }
+      }
+    }
+    const spans = [];
+    for (const row of rows) {
+      const sum = row.reduce((a, b) => a + b, 0);
+      const scale = sum > 0 ? Math.round(12 / sum) : 12;
+      for (const w of row) {
+        spans.push(Math.min(12, Math.max(3, w * scale)));
+      }
+    }
+    return spans;
+  }
+
+  function _collectGridLeafItems(root) {
+    const out = [];
+    for (const ch of Array.from(root.children)) {
+      if (ch.nodeType !== 1) continue;
+      if (ch.hidden || ch.classList.contains('hidden')) {
+        if (ch.hasAttribute('data-prop-span')) ch.removeAttribute('data-prop-span');
+        continue;
+      }
+      const ccs = getComputedStyle(ch);
+      if (ccs.display === 'none') {
+        if (ch.hasAttribute('data-prop-span')) ch.removeAttribute('data-prop-span');
+        continue;
+      }
+      if (ccs.display === 'contents') {
+        if (ch.hasAttribute('data-prop-span')) ch.removeAttribute('data-prop-span');
+        out.push(..._collectGridLeafItems(ch));
+        continue;
+      }
+      out.push(ch);
+    }
+    return out;
+  }
+
+  function balanceFormGrid(grid) {
+    if (!grid || grid.nodeType !== 1) return false;
+    if (grid.hasAttribute('data-prop-fixed')) return false;
+    if (document.body && document.body.classList.contains('kiosk-locked')) return false;
+    const cs = getComputedStyle(grid);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    if (cs.display !== 'grid' && cs.display !== 'inline-grid') return false;
+    let cols = parseInt(cs.getPropertyValue('--prop-cols'), 10);
+    if (!Number.isFinite(cols) || cols < 1) {
+      const trackCount = String(cs.gridTemplateColumns || '').split(/\s+/).filter(Boolean).length;
+      cols = trackCount > 0 && trackCount <= 4 ? trackCount : 3;
+    }
+    if (cols > 4) cols = 4;
+
+    const kids = _collectGridLeafItems(grid);
+    const prevSpans = kids.map(ch => ch.getAttribute('data-prop-span'));
+    for (const ch of kids) {
+      if (ch.hasAttribute('data-prop-span')) ch.removeAttribute('data-prop-span');
+    }
+
+    const active = [];
+    for (let i = 0; i < kids.length; i++) {
+      const ch = kids[i];
+      const ccs = getComputedStyle(ch);
+      if (ch.hidden || ch.classList.contains('hidden') || ccs.display === 'none') continue;
+      const styleAttr = ch.getAttribute('style') || '';
+      const isFull = ch.id === 'wrap_att_notes'
+        || ch.id === 'wrap_f_map_region_search'
+        || ch.classList.contains('span-full')
+        || ch.classList.contains('span-3')
+        || ch.classList.contains('insp-modify-span')
+        || ch.classList.contains('form-actions')
+        || ch.classList.contains('sfe-ns-actions')
+        || ch.hasAttribute('data-prop-full')
+        || ccs.gridColumnEnd === '-1'
+        || /1\s*\/\s*-1/.test(styleAttr);
+      if (isFull) {
+        active.push({ idx: i, full: true, w: cols, breakBefore: true });
+        continue;
+      }
+      const isSpan2 = ch.classList.contains('span-2')
+        || /\bspan\s+2\b/i.test(ccs.gridColumnEnd)
+        || /\bspan\s+2\b/i.test(ccs.gridColumnStart)
+        || /\bspan\s+2\b/i.test(styleAttr);
+      const breakBefore = (ch.id === 'wrap_sal_usd' && cols >= 3)
+        || (ccs.gridColumnStart === '1' && ccs.gridColumnEnd !== '-1');
+      active.push({ idx: i, full: false, w: isSpan2 ? Math.min(2, cols) : 1, breakBefore });
+    }
+
+    const nextSpans = new Array(kids.length).fill(null);
+    let segment = [];
+    const flushSegment = () => {
+      if (!segment.length) return;
+      const spans = _packBalancedRows(segment, cols);
+      for (let j = 0; j < segment.length; j++) {
+        nextSpans[segment[j].idx] = String(spans[j]);
+      }
+      segment = [];
+    };
+
+    for (const item of active) {
+      if (item.full) {
+        flushSegment();
+        nextSpans[item.idx] = '12';
+      } else {
+        if (item.breakBefore) flushSegment();
+        segment.push(item);
+      }
+    }
+    flushSegment();
+
+    for (let i = 0; i < kids.length; i++) {
+      const ch = kids[i];
+      const next = nextSpans[i];
+      if (next != null) {
+        if (ch.getAttribute('data-prop-span') !== next) ch.setAttribute('data-prop-span', next);
+      } else if (prevSpans[i] != null && ch.hasAttribute('data-prop-span')) {
+        ch.removeAttribute('data-prop-span');
+      }
+    }
+    return true;
+  }
+
+  function balanceAllFormGrids(root) {
+    const scope = (root && root.nodeType === 1) ? root : document;
+    const targets = new Set();
+    if (root && root.nodeType === 1 && typeof root.matches === 'function' && root.matches(PROP_GRID_SELECTOR)) {
+      targets.add(root);
+    }
+    if (typeof scope.querySelectorAll === 'function') {
+      for (const el of scope.querySelectorAll(PROP_GRID_SELECTOR)) targets.add(el);
+    }
+    let count = 0;
+    for (const g of targets) {
+      if (balanceFormGrid(g)) count++;
+    }
+    return count;
+  }
+
+  window.MFG_FORM_PROPORTIONS = {
+    balanceFormGrid,
+    balanceAllFormGrids,
+    GRID_SELECTOR: PROP_GRID_SELECTOR
+  };
+
+  if (typeof document !== 'undefined' && typeof MutationObserver !== 'undefined' && !window.__isabiFormPropWired) {
+    window.__isabiFormPropWired = true;
+    const pendingGrids = new Set();
+    let flushScheduled = false;
+    const flushGrids = () => {
+      flushScheduled = false;
+      const batch = Array.from(pendingGrids);
+      pendingGrids.clear();
+      for (const g of batch) balanceFormGrid(g);
+    };
+    const queueClosestGrid = (node) => {
+      if (!node || node.nodeType !== 1 || typeof node.closest !== 'function') return;
+      const g = node.closest(PROP_GRID_SELECTOR);
+      if (g) pendingGrids.add(g);
+    };
+    const queueAddedSubtree = (node) => {
+      if (!node || node.nodeType !== 1) return;
+      if (typeof node.matches === 'function' && node.matches(PROP_GRID_SELECTOR)) {
+        pendingGrids.add(node);
+      } else {
+        queueClosestGrid(node);
+      }
+      if (node.firstElementChild && typeof node.querySelectorAll === 'function') {
+        for (const g of node.querySelectorAll(PROP_GRID_SELECTOR)) pendingGrids.add(g);
+      }
+    };
+    const wireObservers = () => {
+      if (!document.body) return;
+      const obs = new MutationObserver(mutations => {
+        if (document.body.classList.contains('kiosk-locked')) return;
+        for (const m of mutations) {
+          if (m.type === 'childList') {
+            queueClosestGrid(m.target);
+            for (const n of m.addedNodes) queueAddedSubtree(n);
+          } else if (m.type === 'attributes') {
+            const t = m.target;
+            queueClosestGrid(t);
+            if (t && t.nodeType === 1 && !t.hidden && !(t.classList && t.classList.contains('hidden')) && t.firstElementChild && !t.closest('table')) {
+              if (m.attributeName === 'hidden' || (typeof t.querySelector === 'function' && t.querySelector(PROP_GRID_SELECTOR))) {
+                queueAddedSubtree(t);
+              }
+            }
+          }
+        }
+        if (pendingGrids.size && !flushScheduled) {
+          flushScheduled = true;
+          queueMicrotask(flushGrids);
+        }
+      });
+      obs.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['hidden', 'class', 'style']
+      });
+      let resizeRaf = 0;
+      window.addEventListener('resize', () => {
+        if (resizeRaf) return;
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = 0;
+          balanceAllFormGrids(document);
+        });
+      }, { passive: true });
+    };
+    if (document.body) wireObservers();
+    else document.addEventListener('DOMContentLoaded', wireObservers, { once: true });
   }
 
   _iifeBooted = true;

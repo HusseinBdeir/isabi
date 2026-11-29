@@ -842,7 +842,7 @@ html.phone-scan-companion body {
   border: 1px solid #7DD3FC;
 }
 .doc-cam-precheck-strip {
-  margin: 6px 14px 0;
+  margin: 6px 0 0;
   padding: 9px 12px;
   border-radius: 8px;
   border: 1px solid rgba(201, 106, 34, 0.44);
