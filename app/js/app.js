@@ -43605,10 +43605,19 @@
       if (reqCo && sm.company && norm(canonCompany(sm.company)) !== reqCo) return;
       const activeAssign = resolveStaffAssignmentAtDate(staffRaw, today, smCoRaw);
       const smAssigns = smCo ? allAssigns.filter(r => !r.company || norm(canonCompany(r.company)) === smCo) : allAssigns;
-      const latestOpenAssign = smAssigns.find(r => r.status !== 'Ended' && (!r.end_date || String(r.end_date).slice(0, 10) >= today))
+      // The entry in force today: a change scheduled for a later day shows on its day, not before (owner 2026-11-29,
+      // From a Date). An entry with an end date counts by its dates (a split marks the old one Ended at once).
+      const saStart = r => String(r.start_date || r.date || '').slice(0, 10);
+      const inForceToday = r => {
+        const s = saStart(r);
+        const e = String(r.end_date || '').slice(0, 10);
+        if (s && s > today) return false;
+        return e ? e >= today : r.status !== 'Ended';
+      };
+      const latestOpenAssign = smAssigns.find(inForceToday)
         || (activeAssign && (String(activeAssign.role || '').trim() || String(activeAssign.equipment || '').trim()) ? activeAssign : null)
-        || smAssigns[0]
-        || null;
+        || smAssigns.find(r => !saStart(r) || saStart(r) <= today)
+        || null;   // only scheduled entries: the profile keeps its role until the first one starts
       const smEmps = smCo ? allEmps.filter(e => !e.company || norm(canonCompany(e.company)) === smCo) : allEmps;
       const latestEmp = smEmps.find(e => e.status !== 'Ended' && (!e.end_date || String(e.end_date).slice(0, 10) >= today)) || smEmps[0] || null;
 
@@ -43680,7 +43689,7 @@
     return remDays > 0 ? `${months}m ${remDays}d` : `${months}m`;
   }
 
-  function getStaffRoleModifyContext(staffRow, overrideCo = '') {
+  function getStaffRoleModifyContext(staffRow, overrideCo = '', asOf = '') {
     const staffName = String((staffRow && (staffRow.name || staffRow.staff)) || '').trim();
     const sk = norm(staffName);
     const coRaw = String(overrideCo || (staffRow && staffRow.company) || '').trim();
@@ -43701,8 +43710,19 @@
     const allSa = Array.from(saMergedMap.values())
       .filter(r => String(r.role || '').trim() || String(r.equipment || '').trim())
       .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')));
-    const openCustomAssign = allSa.find(r => (r.source !== 'seed' || customSaMap.has(String(r.id || '')))
-      && r.status !== 'Ended' && (!r.end_date || String(r.end_date).slice(0, 10) >= today)) || null;
+    // The app entry a save works on: the one in force on asOf (default today; a save passes the later of its own
+    // date and today). So From the Start and a date up to today land on today's entry and never rewrite a change
+    // planned for later, while a date on or after a scheduled start edits or splits that scheduled entry.
+    // A split marks the old entry Ended at once though it runs until the day before the new start, so an entry
+    // with an end date counts by its dates alone.
+    const onDay = (asOf && /^\d{4}-\d{2}-\d{2}$/.test(String(asOf)) && String(asOf) > today) ? String(asOf) : today;
+    const openCustomAssign = allSa.find(r => {
+      if (!(r.source !== 'seed' || customSaMap.has(String(r.id || '')))) return false;
+      const s = String(r.start_date || r.date || '').slice(0, 10);
+      const e = String(r.end_date || '').slice(0, 10);
+      if (s && s > onDay) return false;
+      return e ? e >= onDay : r.status !== 'Ended';
+    }) || null;
 
     const empMergedMap = new Map();
     ((SEED && SEED.records && SEED.records.employments) || []).concat((STATE && STATE.customRecords && STATE.customRecords.employments) || []).forEach(e => {
@@ -43719,10 +43739,166 @@
       || (openEmp && String(openEmp.start_date || openEmp.date || '').slice(0, 10))
       || String((staffRow && (staffRow.assign_start || staffRow.start_date || staffRow.date)) || today).slice(0, 10)
       || today;
-    const defaultEffFrom = hasTimedPriorRole ? today : inPlaceStart;
-    return { staffName, company: coRaw, openCustomAssign, openEmp, hasTimedPriorRole, inPlaceStart, defaultEffFrom };
+    // "From the Start" = the start of the contract in force today (owner 2026-11-29: a role change says whether it
+    // applies from the beginning or from a point in time); a renewal starting later is not it. No such contract:
+    // the open entry's start, as before, and no contract role is rewritten (currentEmp null).
+    const currentEmp = allEmps.find(e => {
+      const s = String(e.start_date || e.date || '').slice(0, 10);
+      return (!s || s <= today) && e.status !== 'Ended' && (!e.end_date || String(e.end_date).slice(0, 10) >= today);
+    }) || null;
+    const fromStartDate = (currentEmp && String(currentEmp.start_date || currentEmp.date || '').slice(0, 10)) || inPlaceStart;
+    const defaultMode = hasTimedPriorRole ? 'date' : 'start';
+    const defaultEffFrom = defaultMode === 'date' ? today : fromStartDate;
+    return { staffName, company: coRaw, openCustomAssign, openEmp, currentEmp, hasTimedPriorRole, inPlaceStart, fromStartDate, defaultMode, defaultEffFrom };
   }
 
+  // The company a role save works under (syncStaffRoleAndEquipmentOnSave: record.company || defaultEntryCompany()),
+  // so the choice's hint shows the date the save will use.
+  function staffRoleSaveCompany(staffRow) {
+    return String((staffRow && staffRow.company) || defaultEntryCompany() || '').trim();
+  }
+
+  // Closing an entry never moves its end later than it already was (it would run over the entry after it)
+  function earlierEndISO(existingEnd, proposed) {
+    const ex = String(existingEnd || '').slice(0, 10);
+    return (/^\d{4}-\d{2}-\d{2}$/.test(ex) && (!proposed || ex < proposed)) ? ex : proposed;
+  }
+
+  // The From the Start | From a Date choice shown above Role Effective From (360 Modify drawer and the profile's
+  // Change Role box). From the Start hides the date and corrects the role back to ctx.fromStartDate.
+  function staffRoleFromChoiceHtml(barId, ctx, locked = false) {
+    const mode = (ctx && ctx.defaultMode) === 'start' ? 'start' : 'date';
+    const chip = (m, lbl) => `<button type="button" class="uom-qpill${mode === m ? ' active' : ''}" data-role-from="${m}" aria-pressed="${mode === m ? 'true' : 'false'}"${locked ? ' disabled' : ''}>${lbl}</button>`;
+    return `<div class="exp-price-mode-bar wh-dir-bar staff-role-from-bar" id="${esc(barId)}" role="group" aria-label="When the new role applies" data-role-from-mode="${mode}">${chip('start', 'From the Start')}${chip('date', 'From a Date')}</div>`;
+  }
+
+  function staffRoleFromHintHtml(mode, ctx) {
+    if (mode === 'start') {
+      return `<span>Corrects the role back to the start of the current contract:</span> <b data-no-i18n="1" dir="ltr">${esc(fmtDateDMY((ctx && ctx.fromStartDate) || todayISO()))}</b>`;
+    }
+    return '<span>The current role ends the day before the date you pick.</span>';
+  }
+
+  function readStaffRoleFromMode(bar) {
+    return bar && bar.getAttribute('data-role-from-mode') === 'start' ? 'start' : 'date';
+  }
+
+  // dateInp keeps the picked date while From the Start is on, so switching back restores it.
+  function wireStaffRoleFromChoice(bar, dateInp, hintEl, ctx, onChange) {
+    if (!bar || !dateInp) return;
+    const dateWrap = dateInp.closest('.staff-role-from-date') || dateInp;
+    let typedDate = readStaffRoleFromMode(bar) === 'date' ? (dateInp.value || todayISO()) : todayISO();
+    const apply = (mode, fromUser) => {
+      bar.setAttribute('data-role-from-mode', mode);
+      bar.querySelectorAll('[data-role-from]').forEach(b => {
+        const on = b.getAttribute('data-role-from') === mode;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      if (mode === 'start') {
+        if (fromUser && dateInp.value) typedDate = dateInp.value;
+        dateInp.value = (ctx && ctx.fromStartDate) || dateInp.value;
+      } else if (fromUser) {
+        dateInp.value = typedDate || todayISO();
+      }
+      dateWrap.hidden = mode === 'start';
+      if (hintEl) hintEl.innerHTML = staffRoleFromHintHtml(mode, ctx);
+      if (fromUser && typeof onChange === 'function') onChange(mode);
+    };
+    bar.querySelectorAll('[data-role-from]').forEach(b => {
+      b.addEventListener('click', () => {
+        if (b.disabled) return;
+        apply(b.getAttribute('data-role-from') === 'start' ? 'start' : 'date', true);
+      });
+    });
+    const initialMode = readStaffRoleFromMode(bar);
+    const initialDate = dateInp.value;
+    // Cancel / close puts the choice and the date back as they opened
+    bar._resetRoleFrom = () => {
+      typedDate = todayISO();
+      dateInp.value = initialDate;
+      apply(initialMode, false);
+    };
+    apply(initialMode, false);
+  }
+
+  // See the call in syncStaffRoleAndEquipmentOnSave: keeps one role log entry in force per day for a person and company.
+  // App entries are settled first; seed rows are then judged against the app entries still live, so a seed row hidden
+  // only by an app entry this pass voided is settled too instead of coming back. A row with no company is left alone
+  // when the save names one (it may belong to another company of a person working for two).
+  function trimStaffAssignmentsAround(o) {
+    const sk = norm(o.staffName);
+    if (!sk || !o.keepStart) return;
+    const coK = o.co ? norm(canonCompany(o.co)) : '';
+    const today = todayISO();
+    const customArr = () => (STATE.customRecords && STATE.customRecords.staff_assignments) || [];
+    const seedArr = (SEED && SEED.records && SEED.records.staff_assignments) || [];
+    const customById = new Map();
+    customArr().forEach(r => { if (r && r.id != null) customById.set(String(r.id), r); });
+    const sameOwner = r => Boolean(r && norm(r.staff) === sk && (coK ? (r.company && norm(canonCompany(r.company)) === coK) : !r.company));
+    const startOf = r => String((r && (r.start_date || r.date)) || '').slice(0, 10);
+    const settle = (r, isCustom) => {
+      const s = startOf(r);
+      const e = String(r.end_date || '').slice(0, 10);
+      if (!s || s > today) return;   // a scheduled change stays as planned
+      let next = null;
+      if (s >= o.keepStart) {
+        next = Object.assign({}, r, {
+          voided: true,
+          voided_by: o.who,
+          voided_at: o.nowAt,
+          void_reason: `Replaced by the role from ${o.keepStart}`,
+          modified_by: o.who,
+          modified_at: o.nowAt
+        });
+      } else if (!e || e >= o.keepStart) {
+        next = Object.assign({}, r, {
+          end_date: prevDayISO(o.keepStart) || s,
+          status: 'Ended',
+          same_person_confirmed: true,
+          modified_by: o.who,
+          modified_at: o.nowAt
+        });
+      }
+      if (!next) return;
+      const saved = o.upsertCustom('staff_assignments', next, false);
+      if (!isCustom && o.rollbackSnap && typeof o.rollbackSnap.dropOnRestore === 'function') o.rollbackSnap.dropOnRestore('staff_assignments', saved.id);
+      o.pushPost('staff_assignments', saved);
+    };
+    // 1. App entries
+    Array.from(customById.entries()).forEach(([rid, r]) => {
+      if (!r || r.voided || rid === o.keepId || !sameOwner(r)) return;
+      settle(r, true);
+    });
+    // 2. Seed rows the log still shows once the app entries above are settled (ensureStaffAssignmentsSeeded:
+    //    profile-made sa_seed_sm_* rows hide behind any app entry, contract-made ones behind an app entry of the
+    //    same start and company)
+    const liveCustom = customArr().filter(r => r && !r.voided && norm(r.staff) === sk);
+    seedArr.forEach(r => {
+      if (!r || r.id == null || r.voided || r.source !== 'seed') return;
+      const rid = String(r.id);
+      if (customById.has(rid) || rid === o.keepId || !sameOwner(r) || /^sa_seed_sm_/.test(rid)) return;
+      const s = startOf(r);
+      if (liveCustom.some(c => startOf(c) === s && norm(c.company || 'WTC') === norm(r.company || 'WTC'))) return;
+      settle(r, false);
+    });
+    // 3. An open-ended new role stops the day before the next scheduled change, so the two never run side by side
+    const keeper = customArr().find(r => r && String(r.id) === o.keepId);
+    if (keeper && !String(keeper.end_date || '').trim()) {
+      let nextStart = '';
+      const consider = r => {
+        if (!r || r.voided || String(r.id) === o.keepId || !sameOwner(r)) return;
+        const s = startOf(r);
+        if (s && s > today && s > o.keepStart && (!nextStart || s < nextStart)) nextStart = s;
+      };
+      customArr().forEach(consider);
+      seedArr.forEach(r => { if (r && r.source === 'seed' && !customById.has(String(r.id))) consider(r); });
+      if (nextStart) {
+        const capped = o.upsertCustom('staff_assignments', Object.assign({}, keeper, { end_date: prevDayISO(nextStart) || keeper.start_date }), false);
+        o.pushPost('staff_assignments', capped);
+      }
+    }
+  }
   function syncStaffRoleAndEquipmentOnSave(opts = {}) {
     if (!STATE || !STATE.customRecords || !SEED || !SEED.records) return [];
     const crKey = String(opts.crKey || '');
@@ -43770,17 +43946,19 @@
         if (!hadRole && ensuredRole && ensuredRole.id) pushPost('staff_roles', Object.assign({}, ensuredRole));
       }
       const ctx = getStaffRoleModifyContext(origRow || record, co);
-      const effFrom = String(opts.effectiveFrom || record._init_assign_start || record.assign_start || ctx.defaultEffFrom || todayISO()).slice(0, 10);
+      const effFrom = String((opts.fromStart && ctx.fromStartDate) || opts.effectiveFrom || record._init_assign_start || record.assign_start || ctx.defaultEffFrom || todayISO()).slice(0, 10);
       const roleChanged = !origRow || norm(origRow.role || '') !== norm(nextRole);
       const eqChanged = !origRow || norm(origRow.default_equipment || '') !== norm(nextEq);
       const nameChanged = Boolean(origRow && norm(origRow.name || origRow.staff || '') !== norm(staffName));
-      const openSa = ctx.openCustomAssign;
+      let roleKeeper = null;   // the log entry that carries the new role after this save (see the trim below)
+      // The entry in force on the save's own day (or today): see getStaffRoleModifyContext asOf
+      const openSa = getStaffRoleModifyContext(origRow || record, co, effFrom).openCustomAssign;
       const openSaStart = openSa ? String(openSa.start_date || openSa.date || '').slice(0, 10) : '';
       const stSlug = staffName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
 
       if (openSa && !isNew && effFrom && openSaStart && effFrom > openSaStart && (roleChanged || eqChanged)) {
         const closedSa = Object.assign({}, openSa, {
-          end_date: prevDayISO(effFrom) || openSaStart,
+          end_date: earlierEndISO(openSa.end_date, prevDayISO(effFrom) || openSaStart),
           status: 'Ended',
           same_person_confirmed: true,
           modified_by: who,
@@ -43814,6 +43992,7 @@
         const savedNewSa = upsertCustom('staff_assignments', newSa, true);
         if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNewSa.id);
         pushPost('staff_assignments', savedNewSa);
+        roleKeeper = savedNewSa;
       } else if (openSa && (roleChanged || eqChanged || nameChanged)) {
         const updatedSa = Object.assign({}, openSa, {
           staff: staffName,
@@ -43824,14 +44003,15 @@
           modified_by: who,
           modified_at: nowAt
         });
-        if (effFrom && openSaStart && effFrom < openSaStart) {
+        if ((roleChanged || eqChanged) && effFrom && openSaStart && effFrom < openSaStart) {
           updatedSa.start_date = effFrom;
           updatedSa.date = effFrom;
           updatedSa.rep_date = effFrom;
         }
         const savedUpdSa = upsertCustom('staff_assignments', updatedSa, false);
         pushPost('staff_assignments', savedUpdSa);
-      } else if (!isNew && effFrom && ctx.inPlaceStart && effFrom > ctx.inPlaceStart && origRow && origRow.role && norm(origRow.role) !== norm(nextRole) && !/^General Labour$/i.test(String(origRow.role).trim())) {
+        if (roleChanged || eqChanged) roleKeeper = savedUpdSa;
+      } else if (!isNew && !ctx.openCustomAssign && effFrom && ctx.inPlaceStart && effFrom > ctx.inPlaceStart && origRow && origRow.role && norm(origRow.role) !== norm(nextRole) && !/^General Labour$/i.test(String(origRow.role).trim())) {
         const priorCat = resolveRoleCategory(origRow.role, origRow.role_category || '');
         const priorSa = {
           id: uid('sa'),
@@ -43884,6 +44064,7 @@
         const savedNextSa = upsertCustom('staff_assignments', nextSa, true);
         if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNextSa.id);
         pushPost('staff_assignments', savedNextSa);
+        roleKeeper = savedNextSa;
       } else if (!openSa && (nextRole || nextEq) && !isNew) {
         const initSa = {
           id: uid('sa'),
@@ -43910,14 +44091,33 @@
         const savedInitSa = upsertCustom('staff_assignments', initSa, true);
         if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedInitSa.id);
         pushPost('staff_assignments', savedInitSa);
+        roleKeeper = savedInitSa;
       }
 
-      if (ctx.openEmp && nextRole && (roleChanged || !String(ctx.openEmp.role || '').trim())) {
-        const empRoleBlankOrSame = !String(ctx.openEmp.role || '').trim() || (origRow && norm(ctx.openEmp.role) === norm(origRow.role || ''));
+      // The entry that now carries the new role holds from its start onward, so no other entry of this person and
+      // company may still run inside that span: an entry starting inside it (up to today) is voided, one starting
+      // before it is ended the day before. Entries starting after today (a scheduled change) are left alone.
+      // Seed rows the log already hides behind an app entry (same start, or profile-made sa_seed_sm_*) are skipped,
+      // so a trim never brings one back.
+      if (roleKeeper && (roleChanged || eqChanged) && !opts.wordsOnly) {
+        const keepStart = String(roleKeeper.start_date || roleKeeper.date || '').slice(0, 10);
+        if (keepStart) {
+          trimStaffAssignmentsAround({
+            staffName, co, keepId: String(roleKeeper.id || ''), keepStart, who, nowAt, rollbackSnap, pushPost, upsertCustom
+          });
+        }
+      }
+
+      // From the Start: the person held the new role all through the contract in force today, so that contract's role
+      // follows (never an ended contract, never a renewal starting later: ctx.currentEmp)
+      const empFromStart = Boolean(opts.fromStart && ctx.currentEmp);
+      const empTarget = empFromStart ? ctx.currentEmp : ctx.openEmp;
+      if (empTarget && nextRole && (roleChanged || !String(empTarget.role || '').trim())) {
+        const empRoleBlankOrSame = empFromStart || !String(empTarget.role || '').trim() || (origRow && norm(empTarget.role) === norm(origRow.role || ''));
         const baseStart = openSaStart || ctx.inPlaceStart || '';
-        const isInPlaceRoleFix = !(effFrom && baseStart && effFrom > baseStart);
+        const isInPlaceRoleFix = empFromStart || !(effFrom && baseStart && effFrom > baseStart);
         if (empRoleBlankOrSame && isInPlaceRoleFix) {
-          const updEmp = Object.assign({}, ctx.openEmp, {
+          const updEmp = Object.assign({}, empTarget, {
             role: nextRole,
             role_category: nextCat,
             same_person_confirmed: true,
@@ -43938,7 +44138,7 @@
       const startDt = String(record.start_date || record.date || todayISO()).slice(0, 10);
       const endDt = String(record.end_date || '').slice(0, 10);
       const ended = record.status === 'Ended' || Boolean(endDt && endDt < todayISO());
-      const ctx = getStaffRoleModifyContext({ name: staffName, company: co }, co);
+      const ctx = getStaffRoleModifyContext({ name: staffName, company: co }, co, startDt);
       const openSa = ctx.openCustomAssign;
       const openSaStart = openSa ? String(openSa.start_date || openSa.date || '').slice(0, 10) : '';
       const stSlug = staffName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
@@ -43959,7 +44159,7 @@
         }
       } else if (openSa && startDt > openSaStart && norm(openSa.role || '') !== norm(nextRole)) {
         const closedSa = Object.assign({}, openSa, {
-          end_date: prevDayISO(startDt) || openSaStart,
+          end_date: earlierEndISO(openSa.end_date, prevDayISO(startDt) || openSaStart),
           status: 'Ended',
           same_person_confirmed: true,
           modified_by: who,
@@ -44512,6 +44712,8 @@
     };
   }
   if (typeof window !== 'undefined') window.__mfgBuildStaffCareerTimeline = buildStaffCareerTimeline;
+  // Test hook for build/verify_staff_role_from_choice.mjs (contract-save path), headless test pages only
+  if (typeof window !== 'undefined' && window.__MFG_HEADLESS_TEST) window.__mfgSyncStaffRoleOnSave = syncStaffRoleAndEquipmentOnSave;
 
   function renderStaffCareerSectionHtml(key, row, opts = {}) {
     if (!row || !['staff_members', 'employments', 'staff_assignments'].includes(key)) return '';
@@ -44531,7 +44733,7 @@
     const canStopOrRehire = !row.voided && !isWordOnly && (canModifyRecord() || canEnterForm('employment'));
     const sortDesc = Boolean(STATE && STATE.careerSortDesc);
     const evList = sortDesc ? tl.events.slice().reverse() : tl.events.slice();
-    const roleCtx = getStaffRoleModifyContext(tl.staffRecord || row, tl.primaryCompany || row.company || '');
+    const roleCtx = getStaffRoleModifyContext(tl.staffRecord || row, staffRoleSaveCompany(tl.staffRecord || row));
 
     const hdrBadge = s.spellsCount > 1
       ? `${fmtNum(s.spellsCount, 0)} Spells · ${fmtNum(s.rehiresCount, 0)} ${s.rehiresCount === 1 ? 'Return' : 'Returns'}`
@@ -44686,9 +44888,13 @@
                 <label for="inspCareerEquipInp">Assigned Equipment</label>
                 <input type="text" id="inspCareerEquipInp" list="dl_insp_equip" value="${esc(s.currentEquipment)}" placeholder="Optional truck or machine..." autocomplete="off">
               </div>
-              <div class="form-field">
+              <div class="form-field staff-role-from-field">
                 <label for="inspCareerRoleDateInp">Role Effective From *</label>
-                <input type="date" id="inspCareerRoleDateInp" value="${esc(roleCtx.defaultEffFrom || todayISO())}">
+                ${staffRoleFromChoiceHtml('inspCareerRoleFromBar', roleCtx)}
+                <div class="staff-role-from-date">
+                  <input type="date" id="inspCareerRoleDateInp" value="${esc(roleCtx.defaultEffFrom || todayISO())}">
+                </div>
+                <span class="hint staff-role-from-hint" id="inspCareerRoleFromHint"></span>
               </div>
               <div class="form-field span-3">
                 <label for="inspCareerRoleNoteInp">Transition Note</label>
@@ -44788,8 +44994,16 @@
         }
       });
     }
+    const careerRoleFromBar = $('inspCareerRoleFromBar');
+    if (careerRoleFromBar && $('inspCareerRoleDateInp')) {
+      wireStaffRoleFromChoice(careerRoleFromBar, $('inspCareerRoleDateInp'), $('inspCareerRoleFromHint'),
+        getStaffRoleModifyContext(tl.staffRecord || row, staffRoleSaveCompany(tl.staffRecord || row)));
+    }
     if (roleCancelBtn && roleDrawer) {
-      roleCancelBtn.addEventListener('click', () => { roleDrawer.hidden = true; });
+      roleCancelBtn.addEventListener('click', () => {
+        roleDrawer.hidden = true;
+        if (careerRoleFromBar && typeof careerRoleFromBar._resetRoleFrom === 'function') careerRoleFromBar._resetRoleFrom();
+      });
     }
 
     if (stopBtn && stopDrawer) {
@@ -44847,7 +45061,9 @@
         if (!(canModifyRecord() || canEnterForm('staffassignment')) || canModifyTextOnly()) return;
         const nextRole = String(($('inspCareerRoleInp') && $('inspCareerRoleInp').value) || '').trim();
         const nextEq = String(($('inspCareerEquipInp') && $('inspCareerEquipInp').value) || '').trim();
-        const effFrom = String(($('inspCareerRoleDateInp') && $('inspCareerRoleDateInp').value) || todayISO()).trim().slice(0, 10);
+        const careerFromStart = readStaffRoleFromMode($('inspCareerRoleFromBar')) === 'start';
+        const effFrom = String((careerFromStart && getStaffRoleModifyContext(tl.staffRecord || row, staffRoleSaveCompany(tl.staffRecord || row)).fromStartDate)
+          || ($('inspCareerRoleDateInp') && $('inspCareerRoleDateInp').value) || todayISO()).trim().slice(0, 10);
         const note = String(($('inspCareerRoleNoteInp') && $('inspCareerRoleNoteInp').value) || '').trim();
         if (!nextRole) {
           toast('Role is required.', 'err');
@@ -44899,6 +45115,7 @@
             origRow: origSm,
             isNew: false,
             effectiveFrom: effFrom,
+            fromStart: careerFromStart,
             note,
             extraApiPosts: extraPosts,
             rollbackSnap: rbSnap
@@ -112918,21 +113135,24 @@
     if (bodyEl) {
       clearStmt16DeltaContextBanner();
       bodyEl._activeTableContext = null;
+      const domAiActions = joinInspectorCmdTiers([
+        [
+          canEditAny ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-primary" id="indInspModifyRecordBtn">${ic('edit')} <span>${textOnlyLock ? 'Modify Words' : 'Modify Record'}</span></button>` : ''
+        ],
+        [
+          domHasTopDate ? `<button type="button" class="pa-cmd-btn pa-cmd-scope-btn${_inspForceAllTime ? ' is-all-time' : ''}" id="inspScopePeriodToggle" data-insp-scope-toggle="1">${ic('calendar')} <span class="insp-scope-lbl">${esc(domScopeLbl)}</span></button>` : '',
+          domHubTarget && canViewView(domHubTarget.view) ? `<button type="button" class="pa-cmd-btn" id="indInspOpenHubBtn">${ic('tables')} Open in Hub ↗</button>` : '',
+          `<button type="button" class="pa-cmd-btn insp-share-summary-btn" id="inspShareSummaryBtn" data-insp-share-summary="1" data-ui-tip="Share or copy summary">${ic('copy')} <span class="insp-share-lbl">${isMobPhoneViewport() ? 'Share Summary' : 'Copy Summary'}</span></button>`
+        ],
+        [
+          `<button type="button" class="pa-cmd-btn insp-ai-act-btn insp-explain-btn" id="indInspExplainBriefBtn" data-insp-explain="1" aria-haspopup="dialog" aria-expanded="false" data-ui-tip="Explain 360° counterparty brief, aging, active rate rules &amp; WhatsApp follow-up">${ic('sparkles')} <span class="insp-exp-lbl">360° Brief</span></button>`,
+          `<button type="button" class="pa-cmd-btn insp-ai-act-btn insp-listen-btn" id="indInspListenReviewBtn" data-insp-summary="1" aria-pressed="false" data-ui-tip="Listen to pre-meeting 360° account review">${ic('audio')} <span class="insp-lsn-lbl">Listen</span></button>`
+        ]
+      ]);
       bodyEl.innerHTML = `
         <div id="industryDomainInspectorView" class="ind-domain-insp-view">
           <div class="pa-cmd-bar" style="margin-bottom:0">
-            <div class="pa-breadcrumbs">
-              <span class="pa-crumb-btn">${esc(ind)}</span>
-              <span class="pa-crumb-sep">›</span>
-              <span class="pa-crumb-btn current">${esc(primaryId)} · ${esc(secondaryLbl)}</span>
-            </div>
-            <div class="pa-cmd-actions">
-              ${domHasTopDate ? `<button type="button" class="pa-cmd-btn pa-cmd-scope-btn${_inspForceAllTime ? ' is-all-time' : ''}" id="inspScopePeriodToggle" data-insp-scope-toggle="1">${ic('calendar')} <span class="insp-scope-lbl">${esc(domScopeLbl)}</span></button>` : ''}
-              ${domHubTarget && canViewView(domHubTarget.view) ? `<button type="button" class="pa-cmd-btn" id="indInspOpenHubBtn">${ic('tables')} Open in Hub ↗</button>` : ''}
-              <button type="button" class="pa-cmd-btn insp-ai-act-btn insp-explain-btn" id="indInspExplainBriefBtn" data-insp-explain="1" aria-haspopup="dialog" aria-expanded="false" title="Explain 360° counterparty brief, aging, active rate rules &amp; WhatsApp follow-up">${ic('sparkles')} <span class="insp-exp-lbl">360° Brief</span></button>
-              <button type="button" class="pa-cmd-btn insp-ai-act-btn insp-listen-btn" id="indInspListenReviewBtn" data-insp-summary="1" aria-pressed="false" title="Listen to pre-meeting 360° account review">${ic('audio')} <span class="insp-lsn-lbl">Listen</span></button>
-              <span class="share-action-group">${renderShareLangQuickToggleHtml()}<button type="button" class="pa-cmd-btn insp-share-summary-btn" id="inspShareSummaryBtn" data-insp-share-summary="1" data-ui-tip="Share or copy summary">${ic('copy')} <span class="insp-share-lbl">${isMobPhoneViewport() ? 'Share Summary' : 'Copy Summary'}</span></button></span>
-            </div>
+            <div class="pa-cmd-actions">${domAiActions}</div>
           </div>
           <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
             <div class="kpi-card">
@@ -114462,6 +114682,22 @@
           cells,
           source: 'domain_cmd'
         });
+      }
+      const domModBtn = $('indInspModifyRecordBtn');
+      if (domModBtn) {
+        domModBtn.onclick = () => {
+          const formEl = $('indDomainModifyForm');
+          if (!formEl) return;
+          const cardEl = formEl.closest('.panel-card') || formEl;
+          try { cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (_) {}
+          if (!window.matchMedia || !window.matchMedia('(pointer: coarse)').matches) {
+            const firstInp = Array.from(formEl.querySelectorAll('.ind-domain-edit-input, input:not([type="hidden"]), select, textarea'))
+              .find(el => el && !el.disabled && !el.readOnly && el.offsetParent !== null);
+            if (firstInp) {
+              try { firstInp.focus({ preventScroll: true }); } catch (_) {}
+            }
+          }
+        };
       }
       const indSugBtn = $('indInspSuggestGatePinBtn');
       if (indSugBtn && domainGeoSpec && window.MFG_GEO && typeof window.MFG_GEO.openSuggestGatePinModal === 'function') {
@@ -161525,6 +161761,18 @@
     return panel;
   }
 
+  function joinInspectorCmdTiers(tiers, tailHtml = '') {
+    const parts = [];
+    (Array.isArray(tiers) ? tiers : []).forEach(group => {
+      const items = (Array.isArray(group) ? group : []).filter(Boolean);
+      if (!items.length) return;
+      if (parts.length) parts.push('<span class="pa-cmd-sep" aria-hidden="true"></span>');
+      parts.push(...items);
+    });
+    if (tailHtml) parts.push(tailHtml);
+    return parts.join('');
+  }
+
   function canRemoveWeighbridgeTicket() {
     return canVoid();
   }
@@ -162111,6 +162359,23 @@
     const bodyEl = $('inspectorBody');
     bodyEl._activeTableContext = null;
     bodyEl._preModifySnap = null;
+    const wbCmdActionsHtml = joinInspectorCmdTiers([
+      [
+        firstGapNo ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-primary" id="wbCmdEnterSalesBtn" data-wb-enter-stream="sales" data-wb-enter-no="${esc(firstGapNo)}" data-wb-enter-date="${esc(item.date || (book && book.lastDate) || '')}" data-wb-enter-co="${esc(co)}">+ Enter Sales #${esc(firstGapNo)}</button>` : '',
+        firstGapNo ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-accent" id="wbCmdEnterRawBtn" data-wb-enter-stream="raw" data-wb-enter-no="${esc(firstGapNo)}" data-wb-enter-date="${esc(item.date || (book && book.lastDate) || '')}" data-wb-enter-co="${esc(co)}">+ Enter Raw #${esc(firstGapNo)}</button>` : '',
+        firstGapNo && canRemoveWeighbridgeTicket() ? `<button type="button" class="pa-cmd-btn" id="wbCmdRemoveSlipBtn" data-wb-enter-stream="sales" data-wb-enter-no="${esc(firstGapNo)}" data-wb-enter-date="${esc(item.date || (book && book.lastDate) || '')}" data-wb-enter-co="${esc(co)}" data-wb-enter-disp="removed">Remove Ticket · 0 KM (#${esc(firstGapNo)})</button>` : ''
+      ],
+      [
+        prevRec ? `<button type="button" class="pa-cmd-btn" data-wb-open-rec-key="${esc(prevRec.rkey)}" data-wb-open-rec-id="${esc(prevRec.id)}">Open #${esc(prevRec.ticket_no)} (Before)</button>` : '',
+        nextRec && (!prevRec || String(nextRec.id) !== String(prevRec.id)) ? `<button type="button" class="pa-cmd-btn" data-wb-open-rec-key="${esc(nextRec.rkey)}" data-wb-open-rec-id="${esc(nextRec.id)}">Open #${esc(nextRec.ticket_no)} (After)</button>` : '',
+        `<button type="button" class="pa-cmd-btn insp-share-summary-btn" id="inspShareSummaryBtn" data-insp-share-summary="1" data-ui-tip="Share or copy summary">${ic('copy')} <span class="insp-share-lbl">${isMobPhoneViewport() ? 'Share Summary' : 'Copy Summary'}</span></button>`,
+        `<button type="button" class="pa-cmd-btn" id="inspPrintBtn">${ic('printer')} Print Audit</button>`
+      ],
+      [
+        `<button type="button" class="pa-cmd-btn insp-ai-act-btn insp-explain-btn" id="inspExplainBriefBtn" data-insp-explain="1" aria-haspopup="dialog" aria-expanded="false" data-ui-tip="Explain 360° counterparty brief, aging, active rate rules &amp; WhatsApp follow-up">${ic('sparkles')} <span class="insp-exp-lbl">360° Brief</span></button>`,
+        `<button type="button" class="pa-cmd-btn insp-ai-act-btn insp-listen-btn" id="inspListenReviewBtn" data-insp-summary="1" aria-pressed="false" data-ui-tip="Listen to pre-meeting 360° account review">${ic('audio')} <span class="insp-lsn-lbl">Listen</span></button>`
+      ]
+    ]);
     bodyEl.innerHTML = `
       <div class="pa-cmd-bar">
         <div class="pa-breadcrumbs">
@@ -162120,17 +162385,7 @@
           <span class="pa-crumb-sep">›</span>
           <span class="pa-crumb-btn current">${esc(cleanSerialLbl)}</span>
         </div>
-        <div class="pa-cmd-actions">
-          <button type="button" class="pa-cmd-btn insp-ai-act-btn insp-explain-btn" id="inspExplainBriefBtn" data-insp-explain="1" aria-haspopup="dialog" aria-expanded="false" title="Explain 360° counterparty brief, aging, active rate rules &amp; WhatsApp follow-up">${ic('sparkles')} <span class="insp-exp-lbl">360° Brief</span></button>
-          <button type="button" class="pa-cmd-btn insp-ai-act-btn insp-listen-btn" id="inspListenReviewBtn" data-insp-summary="1" aria-pressed="false" title="Listen to pre-meeting 360° account review">${ic('audio')} <span class="insp-lsn-lbl">Listen</span></button>
-          <span class="share-action-group">${renderShareLangQuickToggleHtml()}<button type="button" class="pa-cmd-btn insp-share-summary-btn" id="inspShareSummaryBtn" data-insp-share-summary="1" data-ui-tip="Share or copy summary">${ic('copy')} <span class="insp-share-lbl">${isMobPhoneViewport() ? 'Share Summary' : 'Copy Summary'}</span></button></span>
-          ${firstGapNo ? `<button type="button" class="pa-cmd-btn btn-primary" id="wbCmdEnterSalesBtn" data-wb-enter-stream="sales" data-wb-enter-no="${esc(firstGapNo)}" data-wb-enter-date="${esc(item.date || (book && book.lastDate) || '')}" data-wb-enter-co="${esc(co)}">+ Enter Sales #${esc(firstGapNo)}</button>` : ''}
-          ${firstGapNo ? `<button type="button" class="pa-cmd-btn btn-brass" id="wbCmdEnterRawBtn" data-wb-enter-stream="raw" data-wb-enter-no="${esc(firstGapNo)}" data-wb-enter-date="${esc(item.date || (book && book.lastDate) || '')}" data-wb-enter-co="${esc(co)}">+ Enter Raw #${esc(firstGapNo)}</button>` : ''}
-          ${firstGapNo && canRemoveWeighbridgeTicket() ? `<button type="button" class="pa-cmd-btn" id="wbCmdRemoveSlipBtn" data-wb-enter-stream="sales" data-wb-enter-no="${esc(firstGapNo)}" data-wb-enter-date="${esc(item.date || (book && book.lastDate) || '')}" data-wb-enter-co="${esc(co)}" data-wb-enter-disp="removed">Remove Ticket · 0 KM (#${esc(firstGapNo)})</button>` : ''}
-          ${prevRec ? `<button type="button" class="pa-cmd-btn" data-wb-open-rec-key="${esc(prevRec.rkey)}" data-wb-open-rec-id="${esc(prevRec.id)}">Open #${esc(prevRec.ticket_no)} (Before)</button>` : ''}
-          ${nextRec && (!prevRec || String(nextRec.id) !== String(prevRec.id)) ? `<button type="button" class="pa-cmd-btn" data-wb-open-rec-key="${esc(nextRec.rkey)}" data-wb-open-rec-id="${esc(nextRec.id)}">Open #${esc(nextRec.ticket_no)} (After)</button>` : ''}
-          <button type="button" class="pa-cmd-btn" id="inspPrintBtn">${ic('printer')} Print Audit</button>
-        </div>
+        <div class="pa-cmd-actions">${wbCmdActionsHtml}</div>
       </div>
 
       <div class="pa-rec-banner ${esc(bannerTone)}" id="inspLiveBanner">
@@ -164219,6 +164474,19 @@
       const phAttr = fDef.placeholder ? ` placeholder="${esc(fDef.placeholder)}"` : '';
       const isoCandidate = rawCur == null ? '' : String(rawCur).slice(0, 10);
       const initValStr = String(rawCur == null ? '' : (inpType === 'date' ? (/^\d{4}-\d{2}-\d{2}$/.test(isoCandidate) ? isoCandidate : '') : rawCur));
+      if (f === 'effective_from' && key === 'staff_members') {
+        // From the Start | From a Date (wired with wireStaffRoleFromChoice once the drawer is in the page)
+        return `
+        <div class="form-field staff-role-from-field${spanCls}"${condAttr}>
+          <label for="insp_edit_${esc(f)}">${esc(lbl)}${lockBadgeHtml}</label>
+          ${staffRoleFromChoiceHtml('inspRoleFromBar', getStaffRoleModifyContext(row, staffRoleSaveCompany(row)), Boolean(lockCtrlAttr) || isInspWordOnly)}
+          <div class="staff-role-from-date">
+            <input type="date" id="insp_edit_${esc(f)}" data-insp-edit-field="${esc(f)}" data-mod-field="${esc(f)}" data-mod-type="date" data-init-val="${esc(initValStr)}" value="${esc(initValStr)}" autocomplete="off"${lockCtrlAttr}>
+          </div>
+          <span class="hint staff-role-from-hint" id="inspRoleFromHint"></span>
+        </div>
+      `;
+      }
       return `
         <div class="form-field${spanCls}"${condAttr}>
           <label for="insp_edit_${esc(f)}">${esc(lbl)}${lockBadgeHtml}</label>
@@ -164293,6 +164561,50 @@
       }
       return null;
     })();
+    const hasInspModifyBtn = Boolean(!row.voided && !isInspGlobalRateLocked && (canModifyRecord() || allowInspInitialSitePinFill || ((isEquipInspect || key === 'drivers') && canSwitchEquipmentDriver())));
+    const inspTier1PrimaryCls = hasInspModifyBtn ? 'pa-cmd-btn-accent' : 'pa-cmd-btn-primary';
+    const inspCmdActionsHtml = joinInspectorCmdTiers([
+      [
+        hasInspModifyBtn ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-primary" id="inspModifyRecordBtn" aria-expanded="false">${ic('edit')} <span>${isInspWordOnly ? 'Modify Words' : 'Modify Record'}</span></button>` : '',
+        (!row.voided && ((key === 'expenses' && isPendingPriceExpense(row) && (canModifyData() || canEnterForm('expense'))) || (key === 'raw_purchases' && isPendingPriceRaw(row) && (canModifyData() || canEnterForm('raw'))))) ? `<button type="button" class="pa-cmd-btn ${inspTier1PrimaryCls}" id="inspSetInvoicePriceBtn">${ic('dollar')} Enter Final Price</button>` : '',
+        (!row.voided && (key === 'employments' && isPendingSalaryEmployment(row) && canViewPayrollDollarAmounts() && (canModifyData() || canEnterForm('employment') || canEnterForm('freelance')))) ? `<button type="button" class="pa-cmd-btn ${inspTier1PrimaryCls}" id="inspSetInvoicePriceBtn">${ic('dollar')} Enter Final Salary</button>` : '',
+        (allowInspGeoPinEdit && !hasInspSitePin) ? `<button type="button" class="pa-cmd-btn ${inspTier1PrimaryCls}" id="inspPinSiteQuickBtn">${ic('pin')} Pin Location</button>` : '',
+        tc ? `<button type="button" class="pa-cmd-btn ${inspTier1PrimaryCls}" id="inspOpenFull360Btn">Open Full 360° Profile ↗</button>` : ''
+      ],
+      [
+        ((key === 'staff_members' || key === 'employments') && canEnterForm('staff') && !row.voided) ? `<button type="button" class="pa-cmd-btn" id="inspScanStaffIdBtn">${ic('reg_staff_ids')} Scan ID / Permit</button>` : '',
+        (key === 'staff_members' && canEnterForm('employment')) ? `<button type="button" class="pa-cmd-btn" id="inspNewStaffContractBtn">${ic('employment')} + New Contract</button>` : '',
+        ((key === 'staff_members' || key === 'employments' || key === 'staff_assignments') && canEnterForm('staffassignment')) ? `<button type="button" class="pa-cmd-btn" id="inspLogStaffAssignBtn">${ic('staffassignment')} + Log Role or Equipment</button>` : '',
+        (['employments', 'staff_members', 'employees', 'attendance', 'salaries', 'freelance_entries', 'staff_assignments', 'drivers'].includes(key) && row && (row.staff || row.name) && (canViewView('payroll_attendance') || canViewView('payroll'))) ? `<button type="button" class="pa-cmd-btn" id="inspPrePaydayCardBtn">${ic('receipt')} Pre-Payday Card</button>` : '',
+        ((key === 'staff_members' || key === 'employments') && canAccessRdlReport('28')) ? `<button type="button" class="pa-cmd-btn" id="inspHrPrintPackBtn">${ic('printer')} HR Print Pack</button>` : '',
+        (key === 'salaries' && row && !row.voided && row.batch_id && canAccessTable('salaries') && canViewPayrollDollarAmounts()) ? `<button type="button" class="pa-cmd-btn" id="inspBatchSignOffBtn" data-bp-signoff-batch="${esc(row.batch_id)}">${ic('printer')} Batch Sign-Off Sheet</button>` : '',
+        (key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule')) ? `<button type="button" class="pa-cmd-btn" id="inspNewSiteSalesRuleBtn">${ic('pricing')} + Sales Agreement</button>` : '',
+        (key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule_raw')) ? `<button type="button" class="pa-cmd-btn" id="inspNewSiteRawRuleBtn">${ic('pricing')} + Material Agreement</button>` : '',
+        (key === 'sites' || key === 'regions' || ((key === 'sales_tickets' || key === 'raw_purchases') && row.site)) ? `<button type="button" class="pa-cmd-btn" id="inspViewOnMapBtn">${ic('reg_sites')} View on Map</button>` : '',
+        ['sales_tickets', 'raw_purchases', 'fuel_intakes'].includes(key) ? `<button type="button" class="pa-cmd-btn" id="inspThermalPrintBtn">${ic('printer')} Thermal Receipt (80/58mm)</button>` : '',
+        (inspTicketGatePin && inspTicketGatePin.whatsappUrl) ? `<a class="pa-cmd-btn" id="inspWhatsAppGatePinBtn" href="${esc(inspTicketGatePin.whatsappUrl)}" target="_blank" rel="noopener">${ic('send')} WhatsApp Gate Pin</a>` : '',
+        ((key === 'sites' || ((key === 'sales_tickets' || key === 'raw_purchases') && row.site)) && canAccessGeoCompany(row.company || COMPANY_BU_MATCH[STATE.company] || '') && window.MFG_GEO && typeof window.MFG_GEO.canMintDriverGateLink === 'function' && window.MFG_GEO.canMintDriverGateLink()) ? `<button type="button" class="pa-cmd-btn" id="inspDriverGateLinkBtn">${ic('send')} Driver Gate Link</button>` : '',
+        ((key === 'sites' || ((key === 'sales_tickets' || key === 'raw_purchases') && row.site)) && canAccessGeoCompany(row.company || COMPANY_BU_MATCH[STATE.company] || '')) ? `<button type="button" class="pa-cmd-btn" id="inspSuggestGatePinBtn">${ic('pin')} Suggest Gate Pin</button>` : '',
+        (key === 'equipment_defects' && isDefectOpen(row) && canEnterForm('repair')) ? `<button type="button" class="pa-cmd-btn" id="inspResolveWithRepairBtn">${ic('repair')} + Log Repair</button>` : '',
+        (isEquipInspect && canEnterForm('repair')) ? `<button type="button" class="pa-cmd-btn" id="inspLogRepairBtn">${ic('repair')} + Log Repair</button>` : '',
+        (key === 'equipment_defects' && isDefectOpen(row) && canEnterForm('partlog')) ? `<button type="button" class="pa-cmd-btn" id="inspResolveWithPartBtn">${ic('cog')} + Log Part Change</button>` : '',
+        (isEquipInspect && canEnterForm('partlog')) ? `<button type="button" class="pa-cmd-btn" id="inspLogPartBtn">${ic('cog')} + Log Part</button>` : '',
+        (isEquipInspect && canEnterForm('oillog')) ? `<button type="button" class="pa-cmd-btn" id="inspLogOilBtn">${ic('oillog')} + Log Oil</button>` : '',
+        (isEquipInspect && canEnterForm('defect')) ? `<button type="button" class="pa-cmd-btn" id="inspReportDefectBtn">${ic('warn')} + Report Warning</button>` : '',
+        isEquipInspect ? `<button type="button" class="pa-cmd-btn" data-insp-scroll-sg="truck_windows">${ic('ruler')} Truck Size Windows (${eqWindows.length})</button>` : ''
+      ],
+      [
+        hasTopbarDateFilterActive() ? `<button type="button" class="pa-cmd-btn pa-cmd-scope-btn${_inspForceAllTime ? ' is-all-time' : ''}" id="inspScopePeriodToggle" data-insp-scope-toggle="1">${ic('calendar')} <span class="insp-scope-lbl">${esc(_inspForceAllTime ? 'All-Time (Filter Paused)' : `Scoped: ${formatInspectorRangeShort(getActiveInspectorDateRange())}`)}</span></button>` : '',
+        `<button type="button" class="pa-cmd-btn" data-insp-open-hub="${esc(key)}">${ic('tables')} Open in Hub ↗</button>`,
+        (quickFilterCol && quickFilterVal) ? `<button type="button" class="pa-cmd-btn" id="inspFilterCurrentTableBtn" data-qf-col="${esc(quickFilterCol)}" data-qf-val="${esc(quickFilterVal)}" data-ui-tip="Close 360° Inspector and filter the current register by ${esc(quickFilterVal)}">${ic('sliders')} <span>Filter Table by "${esc(quickFilterVal)}"</span></button>` : '',
+        `<button type="button" class="pa-cmd-btn insp-share-summary-btn" id="inspShareSummaryBtn" data-insp-share-summary="1" data-ui-tip="Share or copy summary">${ic('copy')} <span class="insp-share-lbl">${isMobPhoneViewport() ? 'Share Summary' : 'Copy Summary'}</span></button>`,
+        `<button type="button" class="pa-cmd-btn" id="inspPrintBtn">${ic('printer')} Print Form</button>`
+      ],
+      [
+        `<button type="button" class="pa-cmd-btn insp-ai-act-btn insp-explain-btn" id="inspExplainBriefBtn" data-insp-explain="1" aria-haspopup="dialog" aria-expanded="false" data-ui-tip="Explain 360° counterparty brief, aging, active rate rules &amp; WhatsApp follow-up">${ic('sparkles')} <span class="insp-exp-lbl">360° Brief</span></button>`,
+        `<button type="button" class="pa-cmd-btn insp-ai-act-btn insp-listen-btn" id="inspListenReviewBtn" data-insp-summary="1" aria-pressed="false" data-ui-tip="Listen to pre-meeting 360° account review">${ic('audio')} <span class="insp-lsn-lbl">Listen</span></button>`
+      ]
+    ], (!row.voided && !isInspGlobalRateLocked && canVoid()) ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-danger" id="inspCmdVoidBtn" data-ui-tip="Void or delete this record (2-click confirmation)">${ic('trash')} <span>Void / Delete</span></button>` : '');
     bodyEl.innerHTML = `
       <!-- Shared Searchable Datalists for Inspector Modification Drawer & Equipment Log -->
       <div hidden aria-hidden="true">
@@ -164318,48 +164630,14 @@
       ${opts && opts.stmt16DeltaCtx ? '<div id="inspStmt16DeltaAnchor"></div>' : ''}
       <!-- Top Command Bar & Relational Breadcrumb Trail -->
       <div class="pa-cmd-bar">
-        <div class="pa-breadcrumbs">
+        <div class="pa-breadcrumbs"${STATE.inspectorHistory.length <= 1 ? ' hidden' : ''}>
           ${STATE.inspectorHistory.length > 1 ? `<button type="button" class="pa-crumb-back" id="inspBackBtn">← Back</button>` : ''}
           ${STATE.inspectorHistory.map((h, idx) => `
             ${idx > 0 ? '<span class="pa-crumb-sep">›</span>' : ''}
             <button type="button" class="pa-crumb-btn ${idx === STATE.inspectorHistory.length - 1 ? 'current' : ''}" data-crumb-idx="${idx}">${esc(h.label)}</button>
           `).join('')}
         </div>
-        <div class="pa-cmd-actions">
-          <button type="button" class="pa-cmd-btn insp-ai-act-btn insp-explain-btn" id="inspExplainBriefBtn" data-insp-explain="1" aria-haspopup="dialog" aria-expanded="false" title="Explain 360° counterparty brief, aging, active rate rules &amp; WhatsApp follow-up">${ic('sparkles')} <span class="insp-exp-lbl">360° Brief</span></button>
-          <button type="button" class="pa-cmd-btn insp-ai-act-btn insp-listen-btn" id="inspListenReviewBtn" data-insp-summary="1" aria-pressed="false" title="Listen to pre-meeting 360° account review">${ic('audio')} <span class="insp-lsn-lbl">Listen</span></button>
-          <span class="share-action-group">${renderShareLangQuickToggleHtml()}<button type="button" class="pa-cmd-btn insp-share-summary-btn" id="inspShareSummaryBtn" data-insp-share-summary="1" data-ui-tip="Share or copy summary">${ic('copy')} <span class="insp-share-lbl">${isMobPhoneViewport() ? 'Share Summary' : 'Copy Summary'}</span></button></span>
-          ${tc ? `<button type="button" class="pa-cmd-btn btn-primary" id="inspOpenFull360Btn">Open Full 360° Profile ↗</button>` : ''}
-          ${quickFilterCol && quickFilterVal ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspFilterCurrentTableBtn" data-qf-col="${esc(quickFilterCol)}" data-qf-val="${esc(quickFilterVal)}" title="Close 360° Inspector and filter the current register by ${esc(quickFilterVal)}">⚡ Filter Table by "${esc(quickFilterVal)}"</button>` : ''}
-          ${(!row.voided && ((key === 'expenses' && isPendingPriceExpense(row) && (canModifyData() || canEnterForm('expense'))) || (key === 'raw_purchases' && isPendingPriceRaw(row) && (canModifyData() || canEnterForm('raw'))))) ? `<button type="button" class="pa-cmd-btn btn-primary" id="inspSetInvoicePriceBtn">${ic('dollar')} Enter Final Price</button>` : ''}
-          ${(!row.voided && (key === 'employments' && isPendingSalaryEmployment(row) && canViewPayrollDollarAmounts() && (canModifyData() || canEnterForm('employment') || canEnterForm('freelance')))) ? `<button type="button" class="pa-cmd-btn btn-primary" id="inspSetInvoicePriceBtn">${ic('dollar')} Enter Final Salary</button>` : ''}
-          ${(!row.voided && !isInspGlobalRateLocked && (canModifyRecord() || allowInspInitialSitePinFill || ((isEquipInspect || key === 'drivers') && canSwitchEquipmentDriver()))) ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspModifyRecordBtn">${ic('edit')} ${isInspWordOnly ? 'Modify Words' : 'Modify Record'}</button>` : ''}
-          ${isEquipInspect && canEnterForm('defect') ? `<button type="button" class="pa-cmd-btn" id="inspReportDefectBtn">${ic('warn')} + Report Warning</button>` : ''}
-          ${isEquipInspect && canEnterForm('repair') ? `<button type="button" class="pa-cmd-btn" id="inspLogRepairBtn">${ic('repair')} + Log Repair</button>` : ''}
-          ${isEquipInspect && canEnterForm('oillog') ? `<button type="button" class="pa-cmd-btn" id="inspLogOilBtn">${ic('oillog')} + Log Oil</button>` : ''}
-          ${isEquipInspect && canEnterForm('partlog') ? `<button type="button" class="pa-cmd-btn" id="inspLogPartBtn">${ic('cog')} + Log Part</button>` : ''}
-          ${key === 'equipment_defects' && isDefectOpen(row) && canEnterForm('repair') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspResolveWithRepairBtn">${ic('repair')} + Log Repair</button>` : ''}
-          ${key === 'equipment_defects' && isDefectOpen(row) && canEnterForm('partlog') ? `<button type="button" class="pa-cmd-btn" id="inspResolveWithPartBtn">${ic('cog')} + Log Part Change</button>` : ''}
-          ${(key === 'staff_members' || key === 'employments' || key === 'staff_assignments') && canEnterForm('staffassignment') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspLogStaffAssignBtn">${ic('staffassignment')} + Log Role or Equipment</button>` : ''}
-          ${key === 'staff_members' && canEnterForm('employment') ? `<button type="button" class="pa-cmd-btn" id="inspNewStaffContractBtn">${ic('employment')} + New Contract</button>` : ''}
-          ${(key === 'staff_members' || key === 'employments') && canEnterForm('staff') && !row.voided ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspScanStaffIdBtn">${ic('reg_staff_ids')} Scan ID / Permit</button>` : ''}
-          ${(key === 'staff_members' || key === 'employments') && canAccessRdlReport('28') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspHrPrintPackBtn">${ic('printer')} HR Print Pack</button>` : ''}
-          ${key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule_raw') ? `<button type="button" class="pa-cmd-btn" id="inspNewSiteRawRuleBtn">${ic('pricing')} + Material Agreement</button>` : ''}
-          ${key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule') ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspNewSiteSalesRuleBtn">${ic('pricing')} + Sales Agreement</button>` : ''}
-          ${isEquipInspect ? `<button type="button" class="pa-cmd-btn" data-insp-scroll-sg="truck_windows">${ic('ruler')} Truck Size Windows (${eqWindows.length})</button>` : ''}
-          ${(!row.voided && !isInspGlobalRateLocked && canVoid()) ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-danger" id="inspCmdVoidBtn" data-ui-tip="Void or delete this record (2-click confirmation)">${ic('trash')} <span>Void / Delete</span></button>` : ''}
-          ${['sales_tickets', 'raw_purchases', 'fuel_intakes'].includes(key) ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspThermalPrintBtn">${ic('printer')} Thermal Receipt (80/58mm)</button>` : ''}
-          ${inspTicketGatePin && inspTicketGatePin.whatsappUrl ? `<a class="pa-cmd-btn btn-brass" id="inspWhatsAppGatePinBtn" href="${esc(inspTicketGatePin.whatsappUrl)}" target="_blank" rel="noopener">${ic('send')} WhatsApp Gate Pin</a>` : ''}
-          ${allowInspGeoPinEdit && !hasInspSitePin ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspPinSiteQuickBtn">${ic('pin')} Pin Location</button>` : ''}
-          ${((key === 'sites' || ((key === 'sales_tickets' || key === 'raw_purchases') && row.site)) && canAccessGeoCompany(row.company || COMPANY_BU_MATCH[STATE.company] || '')) ? `<button type="button" class="pa-cmd-btn" id="inspSuggestGatePinBtn">${ic('pin')} Suggest Gate Pin</button>` : ''}
-          ${((key === 'sites' || ((key === 'sales_tickets' || key === 'raw_purchases') && row.site)) && canAccessGeoCompany(row.company || COMPANY_BU_MATCH[STATE.company] || '') && window.MFG_GEO && typeof window.MFG_GEO.canMintDriverGateLink === 'function' && window.MFG_GEO.canMintDriverGateLink()) ? `<button type="button" class="pa-cmd-btn" id="inspDriverGateLinkBtn">${ic('send')} Driver Gate Link</button>` : ''}
-          ${(key === 'sites' || key === 'regions' || ((key === 'sales_tickets' || key === 'raw_purchases') && row.site)) ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspViewOnMapBtn">${ic('reg_sites')} View on Map</button>` : ''}
-          ${hasTopbarDateFilterActive() ? `<button type="button" class="pa-cmd-btn pa-cmd-scope-btn${_inspForceAllTime ? ' is-all-time' : ''}" id="inspScopePeriodToggle" data-insp-scope-toggle="1">${ic('calendar')} <span class="insp-scope-lbl">${esc(_inspForceAllTime ? 'All-Time (Filter Paused)' : `Scoped: ${formatInspectorRangeShort(getActiveInspectorDateRange())}`)}</span></button>` : ''}
-          <button type="button" class="pa-cmd-btn" data-insp-open-hub="${esc(key)}">${ic('tables')} Open in Hub ↗</button>
-          ${(['employments', 'staff_members', 'employees', 'attendance', 'salaries', 'freelance_entries', 'staff_assignments', 'drivers'].includes(key) && row && (row.staff || row.name) && (canViewView('payroll_attendance') || canViewView('payroll'))) ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspPrePaydayCardBtn">${ic('receipt')} Pre-Payday Card</button>` : ''}
-          ${(key === 'salaries' && row && !row.voided && row.batch_id && canAccessTable('salaries') && canViewPayrollDollarAmounts()) ? `<button type="button" class="pa-cmd-btn btn-brass" id="inspBatchSignOffBtn" data-bp-signoff-batch="${esc(row.batch_id)}">${ic('printer')} Batch Sign-Off Sheet</button>` : ''}
-          <button type="button" class="pa-cmd-btn" id="inspPrintBtn">${ic('printer')} Print Form</button>
-        </div>
+        <div class="pa-cmd-actions">${inspCmdActionsHtml}</div>
       </div>
 
       ${(key === 'staff_members' || key === 'employments') && (canModifyRecord() || canModifyData()) && !isInspWordOnly ? (() => {
@@ -165637,14 +165915,21 @@
       } else if (key === 'staff_members') {
         const nextRole = getModVal('role');
         const nextEq = getModVal('default_equipment');
-        const roleCtx = getStaffRoleModifyContext(row);
-        const effDt = getModVal('effective_from') || roleCtx.defaultEffFrom || todayISO();
+        const roleCtx = getStaffRoleModifyContext(row, staffRoleSaveCompany(row));
+        const roleFromStartMod = readStaffRoleFromMode($('inspRoleFromBar')) === 'start';
+        const effDt = roleFromStartMod
+          ? (roleCtx.fromStartDate || todayISO())
+          : (getModVal('effective_from') || roleCtx.defaultEffFrom || todayISO());
         const roleCat = resolveRoleCategory(nextRole, row.role_category || row.worker_category || 'Site & Operations') || 'Site & Operations';
-        const openStart = roleCtx.openCustomAssign ? String(roleCtx.openCustomAssign.start_date || roleCtx.openCustomAssign.date || '').slice(0, 10) : '';
-        const isSplitMod = Boolean(roleCtx.openCustomAssign && openStart && effDt > openStart && (norm(nextRole) !== norm(roleCtx.openCustomAssign.role || '') || norm(nextEq) !== norm(roleCtx.openCustomAssign.equipment || '')));
-        if (isSplitMod) {
+        // The entry the save will split: the one in force on the picked day (as syncStaffRoleAndEquipmentOnSave)
+        const openAtEff = getStaffRoleModifyContext(row, staffRoleSaveCompany(row), effDt).openCustomAssign;
+        const openStart = openAtEff ? String(openAtEff.start_date || openAtEff.date || '').slice(0, 10) : '';
+        const isSplitMod = Boolean(!roleFromStartMod && openAtEff && openStart && effDt > openStart && (norm(nextRole) !== norm(openAtEff.role || '') || norm(nextEq) !== norm(openAtEff.equipment || '')));
+        if (roleFromStartMod) {
+          html = `<span><span>Role Correction</span>: <b>${esc(nextRole || 'Unset')}</b> (${esc(roleCat)})</span><span><span>Since</span>: <b dir="ltr" data-no-i18n="1">${esc(fmtDateDMY(effDt))}</b></span>${nextEq ? `<span>Unit: <b>${esc(nextEq)}</b></span>` : ''}`;
+        } else if (isSplitMod) {
           const prevEndDmy = fmtDateDMY(prevDayISO(effDt) || openStart);
-          html = `<span>Role Transition: <b>${esc(roleCtx.openCustomAssign.role || 'Prior')}</b> (ends ${esc(prevEndDmy)}) to <b>${esc(nextRole || 'Unset')}</b> (from ${esc(fmtDateDMY(effDt))})</span><span>Tip: <b>Set Role Effective From to ${esc(fmtDateDMY(openStart))} to correct in place</b></span>`;
+          html = `<span>Role Transition: <b>${esc(openAtEff.role || 'Prior')}</b> (ends ${esc(prevEndDmy)}) to <b>${esc(nextRole || 'Unset')}</b> (from ${esc(fmtDateDMY(effDt))})</span>`;
         } else {
           html = `<span>Role Assignment: <b>${esc(nextRole || 'Unset')}</b> (${esc(roleCat)})</span><span>Effective From: <b>${esc(fmtDateDMY(effDt))}</b></span>${nextEq ? `<span>Unit: <b>${esc(nextEq)}</b></span>` : ''}`;
         }
@@ -165837,6 +166122,10 @@
         bodyEl._preModifySnap = captureScrollSnapshot(bodyEl);
       }
       modDrawer.hidden = false;
+      if (modBtn) {
+        modBtn.classList.add('is-open');
+        modBtn.setAttribute('aria-expanded', 'true');
+      }
       _auxModalDirty = false;
       syncStaffInspectorConditionalFields(focusFieldKey);
       syncStaffAssignInspectorConditionalFields(focusFieldKey);
@@ -165955,11 +166244,17 @@
         if (window.MFG_GEO && typeof window.MFG_GEO.cleanupInspectorGeoMap === 'function') {
           window.MFG_GEO.cleanupInspectorGeoMap();
         }
+        const rfBarReset = $('inspRoleFromBar');
+        if (rfBarReset && typeof rfBarReset._resetRoleFrom === 'function') rfBarReset._resetRoleFrom();
         syncStaffInspectorConditionalFields('');
         syncStaffAssignInspectorConditionalFields('');
         syncModifyLiveSummary();
       }
       if (modDrawer) modDrawer.hidden = true;
+      if (modBtn) {
+        modBtn.classList.remove('is-open');
+        modBtn.setAttribute('aria-expanded', 'false');
+      }
       _auxModalDirty = false;
       if (typeof syncSwUpdateReadyPill === 'function') syncSwUpdateReadyPill();
       if (bodyEl._preModifySnap) {
@@ -166035,6 +166330,16 @@
           syncModifyLiveSummary();
         });
       });
+      if (key === 'staff_members') {
+        const rfBar = $('inspRoleFromBar');
+        const rfDate = $('insp_edit_effective_from');
+        if (rfBar && rfDate) {
+          wireStaffRoleFromChoice(rfBar, rfDate, $('inspRoleFromHint'), getStaffRoleModifyContext(row, staffRoleSaveCompany(row)), () => {
+            markInspFieldEdited(rfDate);
+            syncModifyLiveSummary();
+          });
+        }
+      }
       syncModifyLiveSummary();
     }
 
@@ -166299,6 +166604,10 @@
           toast('Effective To Date cannot be before Effective From Date.', 'err');
           return;
         }
+        // From the Start: the role applies from the start of the current contract, whatever the hidden date holds
+        // Words-Only seats cannot rewrite the role history (chips disabled; the old default date applies)
+        const inspRoleFromStart = key === 'staff_members' && !isSaveWordOnly && readStaffRoleFromMode($('inspRoleFromBar')) === 'start';
+        if (inspRoleFromStart) effFromDate = getStaffRoleModifyContext(row, staffRoleSaveCompany(row)).fromStartDate || effFromDate;
         if (key === 'staff_members' && effFromDate && !isValidStrictIsoCalendarDate(effFromDate)) {
           toast('Role Effective From must be a valid calendar YYYY-MM-DD date.', 'err');
           return;
@@ -167737,6 +168046,8 @@
             origRow: origRowSnap,
             isNew: false,
             effectiveFrom: effFromDate,
+            fromStart: inspRoleFromStart,
+            wordsOnly: isSaveWordOnly,
             extraApiPosts: hrInspExtraPosts,
             rollbackSnap: inspRollbackSnap
           });
@@ -224627,11 +224938,16 @@
   }
 
   // ==================== DEDICATED STAFF IDS & PERMITS VAULT (#reg_staff_ids) ====================
+  // WhatsApp renewal requests listed from /api/phone-scan op list_renewals (see refreshStaffIdRenewals).
+  const STAFF_ID_RENEWALS = { items: [], fetchedAt: 0, inflight: null, failed: false, seat: '' };
+  const STAFF_ID_RENEWAL_REFRESH_MS = 60000;
   const STAFF_ID_SCAN_MODAL_STATE = {
     open: false,
     preselectStaffId: '',
     defaultCompany: '',
     onSaved: null,
+    renewalSid: '',
+    discardArmed: false,
     cards: [],
     uploadedBlobIds: new Set(),
     activeIdx: 0,
@@ -224661,6 +224977,12 @@
     return 'Identity Card';
   }
 
+  // ID, Work Permit, Residency, Driving Licence or Health Card expired or due within 30 days (tiers from
+  // evaluateStaffComplianceRow: expired, critical_7, due_30; the 31 to 60 day watch window stays out).
+  function _staffIdsVaultIsDueOrExpired(comp) {
+    return Boolean(comp && (comp.tier === 'expired' || comp.tier === 'critical_7' || comp.tier === 'due_30'));
+  }
+
   function _staffIdsVaultScopedRows() {
     ensureStaffMembersSeeded();
     const rawPool = ((SEED.records && SEED.records.staff_members) || []).filter(r => r && !r.voided && !r.archived);
@@ -224677,7 +224999,11 @@
       if (chip === 'stored' && !atts.length) return false;
       if (chip === 'missing' && (atts.length > 0 || isInactive)) return false;
       if (chip === 'arabic' && !String(r.full_name_ar || '').trim()) return false;
-      if (chip === 'expiring' && !(comp && (comp.tier === 'critical' || comp.tier === 'warning'))) return false;
+      if (chip === 'expiring' && !_staffIdsVaultIsDueOrExpired(comp)) return false;
+      if (chip === 'renewal') {
+        const req = staffIdRenewalForStaff(r.id, r.company);
+        if (!req || req.status !== 'submitted') return false;
+      }
       if (chip === 'foreign' && (!r.nationality || /leban/i.test(String(r.nationality)))) return false;
       if (q) {
         const hay = [
@@ -224693,8 +225019,28 @@
     });
   }
 
+  function _staffIdRenewalCellHtml(r, need, canRequest) {
+    const req = staffIdRenewalForStaff(r.id, r.company);
+    if (req && req.status === 'submitted') {
+      return `<button type="button" class="btn btn-sm btn-brass" data-staff-id-renew-review="${esc(req.sid)}" data-ui-tip="Photos sent by the staff member through the WhatsApp link">${ic('eye')} Review Photos</button>`;
+    }
+    const parts = [];
+    if (req && (req.status === 'waiting' || req.status === 'connected')) {
+      const sentIso = new Date(Number(req.createdAtMs || 0) || Date.now()).toISOString().slice(0, 10);
+      parts.push(`<span class="sidv-renew-state" data-ui-tip="WhatsApp renewal request sent, waiting for photos">${ic('clock')} <span>Requested</span> <span data-no-i18n="1">${esc(fmtDateDMY(sentIso))}</span></span>`);
+    } else if (req && req.status === 'expired') {
+      parts.push(`<span class="sidv-renew-state" data-ui-tip="The WhatsApp link closed before photos arrived">${ic('clock')} Link expired</span>`);
+    }
+    if (need && canRequest) {
+      const again = Boolean(req && (req.status === 'waiting' || req.status === 'connected' || req.status === 'expired'));
+      parts.push(`<button type="button" class="btn btn-sm btn-ghost-bar" data-staff-id-renew-wa="${esc(r.id)}" data-ui-tip="Send a WhatsApp message with a secure link for the renewed document photos">${ic('send_msg')} ${again ? 'Send Again' : 'WhatsApp'}</button>`);
+    }
+    return parts.join(' ');
+  }
+
   function _renderStaffIdsVaultTableBodyHtml(filteredRows) {
     const canEdit = canEnterForm('staff');
+    const canRequest = canEdit && staffIdRenewalsEnabled();
     const shown = filteredRows.slice(0, shownCount('staff_ids_vault'));
     const bodyHtml = shown.map(r => {
       const atts = getRecordAttachmentsList('staff_members', r);
@@ -224749,6 +225095,7 @@
             ${r.role ? `<span class="sidv-table-sub" data-no-i18n="1">${esc(r.role)}</span>` : ''}
           </td>
           <td class="r" style="white-space:nowrap">
+            ${_staffIdRenewalCellHtml(r, staffIdRenewalNeed(r, comp, atts), canRequest)}
             ${canEdit ? `<button type="button" class="btn btn-sm btn-brass" data-open-staff-id-scan="${esc(r.id)}">${ic('camera')} ${atts.length ? 'Update ID' : 'Scan ID'}</button>` : ''}
             <button type="button" class="btn btn-sm btn-ghost-bar" data-inspect-table="staff_members" data-inspect-id="${esc(r.id)}">360°</button>
           </td>
@@ -224803,8 +225150,12 @@
         missingArOrFatherCount++;
       }
       const comp = evaluateStaffComplianceRow(r, SEED);
-      if (comp && (comp.tier === 'critical' || comp.tier === 'warning')) expiringOrExpiredCount++;
+      if (_staffIdsVaultIsDueOrExpired(comp)) expiringOrExpiredCount++;
     });
+    if (staffIdRenewalsEnabled() && !STAFF_ID_RENEWALS.inflight && Date.now() - STAFF_ID_RENEWALS.fetchedAt >= STAFF_ID_RENEWAL_REFRESH_MS) {
+      setTimeout(() => { refreshStaffIdRenewals(false); }, 0);
+    }
+    const renewalReceivedCnt = staffIdRenewalReceivedCount(baseRows);
 
     const chipKey = String((STATE && STATE.staffIdsVaultChip) || 'all');
     const chipBtn = (k, lbl, cnt) => `<button type="button" class="filter-chip ${chipKey === k ? 'active' : ''}" data-staff-id-vault-chip="${esc(k)}">${lbl} <span class="badge" data-no-i18n="1">${fmtNum(cnt)}</span></button>`;
@@ -224817,11 +225168,11 @@
     return `
       <div class="cockpit-banner has-insights">
         <div class="cockpit-pills insight-grid">
-          ${insightCard({ k: 'Staff in Scope', v: fmtNum(baseRows.length), sub: `${fmtNum(withIdCount)} with ID on file`, tone: 'info' })}
-          ${insightCard({ k: 'Stored ID Files', v: fmtNum(storedFilesTotal), sub: 'Permanent HR Vault (R2 / D1 · Isolated from AP)', tone: 'ok' })}
-          ${insightCard({ k: 'Missing ID Scan', v: fmtNum(missingScanCount), sub: 'Active staff without scanned ID yet', tone: missingScanCount > 0 ? 'warn' : 'ok' })}
-          ${insightCard({ k: 'Arabic / Father Gap', v: fmtNum(missingArOrFatherCount), sub: 'Missing Arabic name or Father\'s Name', tone: missingArOrFatherCount > 0 ? 'warn' : 'ok' })}
-          ${insightCard({ k: 'Permits Due / Expired', v: fmtNum(expiringOrExpiredCount), sub: 'ID, Work Permit or Residency expiring <=30d', tone: expiringOrExpiredCount > 0 ? 'crit' : 'ok' })}
+          ${insightCard({ label: 'Staff in Scope', val: fmtNum(baseRows.length), sub: `${fmtNum(withIdCount)} with ID on file`, tone: 'info' })}
+          ${insightCard({ label: 'Stored ID Files', val: fmtNum(storedFilesTotal), sub: 'Permanent HR Vault (R2 / D1 · Isolated from AP)', tone: 'ok' })}
+          ${insightCard({ label: 'Missing ID Scan', val: fmtNum(missingScanCount), sub: 'Active staff without scanned ID yet', tone: missingScanCount > 0 ? 'warn' : 'ok' })}
+          ${insightCard({ label: 'Arabic / Father Gap', val: fmtNum(missingArOrFatherCount), sub: 'Missing Arabic name or Father\'s Name', tone: missingArOrFatherCount > 0 ? 'warn' : 'ok' })}
+          ${insightCard({ label: 'Permits Due / Expired', val: fmtNum(expiringOrExpiredCount), sub: 'ID, Work Permit or Residency expiring <=30d', tone: expiringOrExpiredCount > 0 ? 'crit' : 'ok' })}
         </div>
       </div>
       ${wdHtml}
@@ -224848,6 +225199,7 @@
             ${chipBtn('missing', 'Missing ID Scan', missingScanCount)}
             ${chipBtn('arabic', 'Arabic Linked', arCnt)}
             ${chipBtn('expiring', 'Expiring / Expired', expiringOrExpiredCount)}
+            ${(renewalReceivedCnt > 0 || chipKey === 'renewal') ? chipBtn('renewal', 'Photos Received', renewalReceivedCnt) : ''}
             ${chipBtn('foreign', 'Foreign National', foreignCnt)}
           </div>
         </div>
@@ -224951,6 +225303,17 @@
       matchInfo.reason = 'Preselected Staff';
     }
     return { frontRes, backRes, mergedRes, matchInfo, staffPool };
+  }
+
+  // Close, Escape and the backdrop wait while a save is running, so a save cannot finish into a review opened
+  // after it (the save itself also only acts on the window it started in: saveActiveCard saveToken).
+  function _userCloseStaffIdSmartScanModal() {
+    const S = STAFF_ID_SCAN_MODAL_STATE;
+    if (S.renewalSid && S.savingToken && S.savingToken === S.openToken) {
+      toast('Still saving. Wait until it finishes.', 'err');
+      return;
+    }
+    closeStaffIdSmartScanModal();
   }
 
   function closeStaffIdSmartScanModal() {
@@ -225057,7 +225420,8 @@
         </div>
       ` : '';
 
-      const candPillsHtml = cands.length ? `
+      // A renewal review belongs to the person the request was sent to: no other candidate can be picked.
+      const candPillsHtml = (cands.length && !S.renewalSid) ? `
         <div class="sidv-cand-list">
           ${cands.slice(0, 4).map(c => `<button type="button" class="filter-chip ${card.mode === 'existing' && String(card.selectedStaffId) === String(c.id) ? 'active' : ''}" data-sidv-pick-staff="${esc(c.id)}" data-no-i18n="1">${esc(c.name)} (${Math.round((c.score || 0) * 100)}% · ${esc(c.reason)})</button>`).join('')}
         </div>
@@ -225077,18 +225441,18 @@
                 return src ? `<div><small class="muted" data-no-i18n="1">${a.side === 'back' ? 'Back Side' : (i === 1 ? 'Back Side' : 'Front Side')}</small><img src="${esc(src)}" alt="${esc(a.file_name || a.name || 'ID')}"></div>` : '';
               }).join('')}
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+            ${S.renewalSid ? '' : `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
               <button type="button" class="btn btn-sm" id="sidvAddBackBtn" ${S.busy ? 'disabled' : ''}>${ic('camera')} ${card.backRes ? 'Replace Back Side' : '+ Scan / Upload Back Side'}</button>
               <button type="button" class="btn btn-sm btn-ghost-bar" id="sidvSampleBackBtn" ${S.busy ? 'disabled' : ''}>Sample Back</button>
               <input type="file" id="sidvBackFileInp" accept="image/*,.pdf,.svg" hidden>
-            </div>
+            </div>`}
           </div>
 
           <div>
             <div class="form-grid-2" style="margin-bottom:10px">
               <div class="form-field">
                 <label for="sidvModeSelect">Target Action</label>
-                <select id="sidvModeSelect" class="kiosk-select" data-native-select="1">
+                <select id="sidvModeSelect" class="kiosk-select" data-native-select="1" ${S.renewalSid ? 'disabled' : ''}>
                   <option value="existing" ${card.mode === 'existing' ? 'selected' : ''}>Match &amp; Update Existing Staff Member</option>
                   <option value="new" ${card.mode === 'new' ? 'selected' : ''}>Create New Staff Member</option>
                 </select>
@@ -225096,7 +225460,7 @@
               ${card.mode === 'existing' ? `
                 <div class="form-field">
                   <label for="sidvStaffSelect">Matched Staff Member</label>
-                  <select id="sidvStaffSelect" class="kiosk-select" data-native-select="1">
+                  <select id="sidvStaffSelect" class="kiosk-select" data-native-select="1" ${S.renewalSid ? 'disabled' : ''}>
                     <option value="">Select staff member...</option>
                     ${staffPool.map(s => `<option value="${esc(s.id)}" ${String(card.selectedStaffId) === String(s.id) ? 'selected' : ''} data-no-i18n="1">${esc(s.name || s.staff || '')}${s.full_name_ar ? ` · ${esc(s.full_name_ar)}` : ''}${s.company ? ` (${esc(s.company)})` : ''}</option>`).join('')}
                   </select>
@@ -225222,7 +225586,7 @@
           <button type="button" class="icon-btn" id="sidvCloseBtn" aria-label="Close">✕</button>
         </div>
         <div class="modal-body">
-          <div class="sidv-dropzone" id="sidvDropZone">
+          <div class="sidv-dropzone" id="sidvDropZone" ${S.renewalSid ? 'hidden' : ''}>
             <div>
               <strong>Scan, Upload, Drop or Paste ID Cards</strong>
               <div class="muted" style="font-size:12px">Supports 1-sided or 2-sided cards, Arabic-only IDs &amp; batch multi-file uploads</div>
@@ -225240,8 +225604,9 @@
           <div id="sidvMainContent">${mainSectionHtml}</div>
         </div>
         <div class="modal-foot">
-          <span class="muted" id="sidvStatusMsg">${S.busy ? 'Scanning & matching ID...' : (card ? 'Ready to save into HR Vault' : 'Waiting for ID scan')}</span>
+          <span class="muted" id="sidvStatusMsg">${S.busy ? 'Scanning & matching ID...' : (card ? (S.renewalSid ? 'Photos sent by the staff member through WhatsApp. Check them, then save.' : 'Ready to save into HR Vault') : 'Waiting for ID scan')}</span>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${S.renewalSid ? `<button type="button" class="btn btn-ghost-bar" id="sidvDiscardRenewalBtn" ${S.busy ? 'disabled' : ''}>${ic('trash')} ${S.discardArmed ? 'Tap Again to Discard' : 'Discard Photos'}</button>` : ''}
             <button type="button" class="btn" id="sidvCancelBtn">Close</button>
             <button type="button" class="btn btn-primary" id="sidvSaveBtn" ${(!card || S.busy) ? 'disabled' : ''}>Save to HR Vault</button>
           </div>
@@ -225251,12 +225616,15 @@
     if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(modal);
 
     const addFilesToQueue = async items => {
-      if (!items || !items.length || S.busy) return;
+      // A renewal review holds only the photos the staff member sent: no other card can join it.
+      if (!items || !items.length || S.busy || S.renewalSid) return;
+      const queueToken = S.openToken;
       S.busy = true;
       _renderStaffIdScanModalBody();
       try {
         for (const it of items) {
           const pack = await scanAndMatchStaffIdFile(it, { staffId: S.preselectStaffId, company: S.defaultCompany });
+          if (!S.open || S.openToken !== queueToken) return;
           const matched = pack.matchInfo && pack.matchInfo.bestMatch;
           const cardObj = {
             uid: uid('sidc'),
@@ -225275,16 +225643,19 @@
           S.activeIdx = S.cards.length - 1;
         }
       } catch (err) {
-        toast(`ID scan failed: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+        if (S.open && S.openToken === queueToken) toast(`ID scan failed: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
       } finally {
-        S.busy = false;
-        _renderStaffIdScanModalBody();
+        if (S.open && S.openToken === queueToken) {
+          S.busy = false;
+          _renderStaffIdScanModalBody();
+        }
       }
     };
 
     const attachBackSide = async backSpec => {
       const cur = S.cards[S.activeIdx];
-      if (!cur || S.busy) return;
+      // A renewal review keeps exactly the two sides the staff member sent (Discard and send again to redo).
+      if (!cur || S.busy || S.renewalSid || cur.renewalSid) return;
       S.busy = true;
       _renderStaffIdScanModalBody();
       try {
@@ -225318,8 +225689,30 @@
     };
 
     const saveActiveCard = async () => {
+      if (!S.cards[S.activeIdx] || S.busy) return;
+      const tok = S.openToken;
+      S.savingToken = tok;
+      try {
+        await _saveActiveCardOnce();
+      } finally {
+        if (S.savingToken === tok) S.savingToken = 0;
+      }
+    };
+    const _saveActiveCardOnce = async () => {
       const cur = S.cards[S.activeIdx];
       if (!cur || S.busy) return;
+      // This save's own copy of the window it belongs to: a renewal request is closed (its photos deleted on the
+      // server) only for the request this save stored, never for a review opened later in the same modal.
+      const saveToken = S.openToken;
+      // Only the card built from the staff member's WhatsApp photos may close their request.
+      const saveRenewalSid = (cur.renewalSid && cur.renewalSid === S.renewalSid) ? cur.renewalSid : '';
+      const saveOnSaved = (S.renewalSid && !saveRenewalSid) ? null : S.onSaved;
+      let storeFailed = false;
+      const sameWindow = () => S.open && S.openToken === saveToken;
+      // A renewal upload that hangs counts as failed after 45 s (the request stays open), so Close is never stuck.
+      const _renewalUploadLimit = p => (saveRenewalSid
+        ? Promise.race([p, new Promise(res => setTimeout(() => res(null), 45000))])
+        : p);
       _readStaffIdModalDraftFromDom(cur);
       const d = cur.draft;
       const checkDateField = (val, label) => {
@@ -225399,13 +225792,15 @@
           }
           if (!isDemoScopeActive()) {
             const targetCo = (regRes.staffRec && regRes.staffRec.company) || d.company || '';
-            await Promise.all(scanAtts.map(a => {
+            const blobResults = await Promise.all(scanAtts.map(a => {
               if (!a.data_url) return Promise.resolve(null);
               if (a._blob_id) uploadedNowIds.push(a._blob_id);
-              return putDocBlob(a._blob_id, a.data_url, targetCo, 'hr_id');
+              return _renewalUploadLimit(putDocBlob(a._blob_id, a.data_url, targetCo, 'hr_id'));
             }));
+            if (saveRenewalSid && scanAtts.some((a, i) => a.data_url && !(blobResults[i] && blobResults[i].ok))) storeFailed = true;
             if (STATE._lastEnrolPersistPromise) {
               const pOut = await STATE._lastEnrolPersistPromise;
+              if (saveRenewalSid && !(pOut && pOut.ok === true)) storeFailed = true;
               if (pOut && !pOut.ok && !pOut.deferredForShellUpdate) {
                 cleanupUploadedNow();
                 S.busy = false;
@@ -225533,12 +225928,14 @@
           syncHrComplianceFields({ crKey: 'staff_members', record: smTarget, isEditingExisting: true, extraApiPosts: extraHrPosts });
 
           if (!isDemoScopeActive()) {
-            await Promise.all(scanAtts.map(a => {
+            const blobResults = await Promise.all(scanAtts.map(a => {
               if (!a.data_url) return Promise.resolve(null);
               if (a._blob_id) uploadedNowIds.push(a._blob_id);
-              return putDocBlob(a._blob_id, a.data_url, smTarget.company || '', 'hr_id');
+              return _renewalUploadLimit(putDocBlob(a._blob_id, a.data_url, smTarget.company || '', 'hr_id'));
             }));
+            if (saveRenewalSid && scanAtts.some((a, i) => a.data_url && !(blobResults[i] && blobResults[i].ok))) storeFailed = true;
             const postRes = await postRecordToLocalApi('staff_members', smTarget, { deferRender: true });
+            if (saveRenewalSid && !(postRes && postRes.ok === true)) storeFailed = true;
             if (!postRes || (!postRes.ok && !postRes.shellOutdated)) {
               cleanupUploadedNow();
               if (preSnap) restoreStaffSameNameSnapshot(preSnap);
@@ -225562,6 +225959,21 @@
         }
         cur.saved = true;
         toast('Saved ID card & metadata to HR Vault.', 'ok');
+        // A renewal request is closed (its photos deleted from the server) only when both photos reached the
+        // HR vault and the staff record saved; otherwise it stays open for another review.
+        const keepRenewalOpen = Boolean(saveRenewalSid && storeFailed);
+        const finishCallback = () => {
+          if (keepRenewalOpen) {
+            toast('The photos did not reach the server. The request stays open: open Review Photos and save again.', 'err');
+          } else if (typeof saveOnSaved === 'function') {
+            saveOnSaved();
+          }
+        };
+        if (!sameWindow()) {
+          renderApp();
+          finishCallback();
+          return;
+        }
         const nextUnsavedIdx = S.cards.findIndex(c => c && !c.saved);
         if (nextUnsavedIdx >= 0) {
           S.activeIdx = nextUnsavedIdx;
@@ -225569,20 +225981,36 @@
           _renderStaffIdScanModalBody();
           renderApp();
         } else {
-          const cb = S.onSaved;
           closeStaffIdSmartScanModal();
           renderApp();
-          if (typeof cb === 'function') cb();
+          finishCallback();
         }
       } catch (err) {
         toast(`Could not save ID scan: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
-        S.busy = false;
-        _renderStaffIdScanModalBody();
+        if (sameWindow()) {
+          S.busy = false;
+          _renderStaffIdScanModalBody();
+        }
       }
     };
 
-    $('sidvCloseBtn')?.addEventListener('click', closeStaffIdSmartScanModal);
-    $('sidvCancelBtn')?.addEventListener('click', closeStaffIdSmartScanModal);
+    $('sidvCloseBtn')?.addEventListener('click', _userCloseStaffIdSmartScanModal);
+    $('sidvCancelBtn')?.addEventListener('click', _userCloseStaffIdSmartScanModal);
+    $('sidvDiscardRenewalBtn')?.addEventListener('click', async () => {
+      if (S.busy || !S.renewalSid) return;
+      if (!S.discardArmed) {
+        S.discardArmed = true;
+        _renderStaffIdScanModalBody();
+        return;
+      }
+      const dropSid = S.renewalSid;
+      S.renewalSid = '';
+      S.onSaved = null;
+      closeStaffIdSmartScanModal();
+      const closed = await closeStaffIdRenewalRequest(dropSid);
+      toast(closed ? 'Photos discarded. You can send a new request.' : 'Could not discard the photos. Try again.', closed ? 'ok' : 'err');
+      renderApp();
+    });
     $('sidvUploadBtn')?.addEventListener('click', () => $('sidvFrontFilesInp')?.click());
     $('sidvFrontFilesInp')?.addEventListener('change', ev => {
       const files = Array.from((ev.target && ev.target.files) || []);
@@ -225718,13 +226146,17 @@
       modal.id = 'staffIdScanModal';
       modal.className = 'modal-backdrop';
       modal.hidden = true;
-      modal.addEventListener('click', ev => { if (ev.target === modal) closeStaffIdSmartScanModal(); });
+      modal.addEventListener('click', ev => { if (ev.target === modal) _userCloseStaffIdSmartScanModal(); });
       document.body.appendChild(modal);
     }
     STAFF_ID_SCAN_MODAL_STATE.open = true;
+    STAFF_ID_SCAN_MODAL_STATE.openToken = (Number(STAFF_ID_SCAN_MODAL_STATE.openToken) || 0) + 1;
     STAFF_ID_SCAN_MODAL_STATE.preselectStaffId = String((opts && opts.staffId) || '').trim();
     STAFF_ID_SCAN_MODAL_STATE.defaultCompany = String((opts && opts.company) || defaultEntryCompany() || '').trim();
     STAFF_ID_SCAN_MODAL_STATE.onSaved = (opts && typeof opts.onSaved === 'function') ? opts.onSaved : null;
+    STAFF_ID_SCAN_MODAL_STATE.renewalSid = String((opts && opts.renewalSid) || '').trim();
+    STAFF_ID_SCAN_MODAL_STATE.renewalStoreFailed = false;
+    STAFF_ID_SCAN_MODAL_STATE.discardArmed = false;
     STAFF_ID_SCAN_MODAL_STATE.cards = [];
     STAFF_ID_SCAN_MODAL_STATE.uploadedBlobIds = new Set();
     STAFF_ID_SCAN_MODAL_STATE.activeIdx = 0;
@@ -225733,7 +226165,7 @@
     document.body.classList.add('modal-open');
 
     if (STAFF_ID_SCAN_MODAL_STATE.keyHandler) document.removeEventListener('keydown', STAFF_ID_SCAN_MODAL_STATE.keyHandler);
-    STAFF_ID_SCAN_MODAL_STATE.keyHandler = ev => { if (ev.key === 'Escape' && STAFF_ID_SCAN_MODAL_STATE.open) closeStaffIdSmartScanModal(); };
+    STAFF_ID_SCAN_MODAL_STATE.keyHandler = ev => { if (ev.key === 'Escape' && STAFF_ID_SCAN_MODAL_STATE.open) _userCloseStaffIdSmartScanModal(); };
     document.addEventListener('keydown', STAFF_ID_SCAN_MODAL_STATE.keyHandler);
 
     if (STAFF_ID_SCAN_MODAL_STATE.pasteHandler) document.removeEventListener('paste', STAFF_ID_SCAN_MODAL_STATE.pasteHandler);
@@ -225753,7 +226185,571 @@
     document.addEventListener('paste', STAFF_ID_SCAN_MODAL_STATE.pasteHandler);
 
     _renderStaffIdScanModalBody();
+    const initFront = opts && opts.initialFiles && opts.initialFiles.front;
+    if (initFront) _queueStaffIdInitialPair(initFront, opts.initialFiles.back || null);
     return STAFF_ID_SCAN_MODAL_STATE;
+  }
+
+  // Review of photos a staff member sent through a WhatsApp renewal link: both sides go through the same
+  // 2-sided scan and match as an upload, locked to the person the request was sent to.
+  async function _queueStaffIdInitialPair(frontFile, backFile) {
+    const S = STAFF_ID_SCAN_MODAL_STATE;
+    if (!S.open || S.busy) return;
+    // Pinned to the window (and person) it was started for: a scan that finishes after HR closed this review
+    // and opened another one never lands in the other one.
+    const pairToken = S.openToken;
+    const pairStaffId = S.preselectStaffId;
+    const pairRenewalSid = S.renewalSid;
+    const stillMine = () => S.open && S.openToken === pairToken;
+    S.busy = true;
+    _renderStaffIdScanModalBody();
+    try {
+      const pack = await scanAndMatchStaffIdFile(frontFile, { staffId: pairStaffId, company: S.defaultCompany, backFileOrSpec: backFile || undefined });
+      // The scan already put working copies on the server: they are deleted on Close / Discard unless saved
+      // (uploadedBlobIds), or at once when this window is gone.
+      const scanBlobIds = ((pack.mergedRes && Array.isArray(pack.mergedRes.attObjs)) ? pack.mergedRes.attObjs : [])
+        .map(a => a && (a._blob_id || a.id)).filter(Boolean).map(String);
+      if (!stillMine()) {
+        scanBlobIds.forEach(bid => deleteDocBlob(bid));
+        return;
+      }
+      scanBlobIds.forEach(bid => S.uploadedBlobIds && S.uploadedBlobIds.add(bid));
+      const matched = pack.matchInfo && pack.matchInfo.bestMatch;
+      S.cards.push({
+        renewalSid: pairRenewalSid,
+        uid: uid('sidc'),
+        frontFileName: pack.mergedRes.fileName || 'ID_Front',
+        frontRes: pack.frontRes,
+        backRes: pack.backRes,
+        mergedRes: pack.mergedRes,
+        matchInfo: pack.matchInfo,
+        mode: (pairStaffId || matched) ? 'existing' : 'new',
+        selectedStaffId: pairStaffId || (matched ? String(matched.id) : ''),
+        overrideLatinName: false,
+        draft: _staffIdScanDraftFromMerged(pack.mergedRes, matched),
+        saved: false
+      });
+      S.activeIdx = S.cards.length - 1;
+    } catch (err) {
+      if (stillMine()) toast(`ID scan failed: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+    } finally {
+      if (stillMine()) {
+        S.busy = false;
+        _renderStaffIdScanModalBody();
+      }
+    }
+  }
+
+  // ==================== ID RENEWAL REQUESTS VIA WHATSAPP (#reg_staff_ids) ====================
+  // HR sends one staff member a WhatsApp message carrying a link that only uploads photos (72 h, one submission,
+  // server: functions/_lib/d1_store.js ID_RENEWAL_* and server.py _ID_RENEWAL_*). The photos land in a review
+  // queue read only by HR seats of that company; Review opens them in the 2-sided scan modal for that person.
+  const STAFF_ID_RENEWAL_MODAL = { open: false, busy: false, staff: null, need: null, lang: 'ar', sid: '', link: '', keyHandler: null, opener: null };
+  const STAFF_ID_RENEWAL_DOC_TEXT = {
+    id_card: { en: 'ID card', ar: 'بطاقة الهوية', fr: 'carte d’identité', frFem: true },
+    missing_id: { en: 'ID card', ar: 'بطاقة الهوية', fr: 'carte d’identité', frFem: true },
+    work_permit: { en: 'work permit', ar: 'إجازة العمل', fr: 'permis de travail', frFem: false },
+    residency: { en: 'residency permit', ar: 'الإقامة', fr: 'titre de séjour', frFem: false },
+    driving_licence: { en: 'driving licence', ar: 'رخصة القيادة', fr: 'permis de conduire', frFem: false },
+    health_card: { en: 'health card', ar: 'البطاقة الصحية', fr: 'carte sanitaire', frFem: true }
+  };
+  const STAFF_ID_RENEWAL_LINK_SLOT = {
+    en: '(secure link added when you send)',
+    ar: '(يُضاف الرابط الآمن عند الإرسال)',
+    fr: '(lien sécurisé ajouté à l’envoi)'
+  };
+
+  // Off in Demo Company and on a loopback host (a link to localhost cannot reach the staff member's phone);
+  // a LAN plant server reached by its network address works. The cached list belongs to one seat.
+  function staffIdRenewalsEnabled() {
+    const host = String((typeof location !== 'undefined' && location.hostname) || '');
+    const loopback = /^(localhost|127\.|0\.0\.0\.0|\[?::1\]?$)/i.test(host) && !window.__ISABI_TEST_EDGE;
+    if (!hasServerApi() || loopback || isDemoScopeActive() || !canEnterForm('staff')) return false;
+    const seatId = String(((typeof activeUser === 'function' && activeUser()) || {}).id || '');
+    if (STAFF_ID_RENEWALS.seat !== seatId) {
+      STAFF_ID_RENEWALS.seat = seatId;
+      STAFF_ID_RENEWALS.items = [];
+      STAFF_ID_RENEWALS.fetchedAt = 0;
+    }
+    return true;
+  }
+
+  function _staffIdRenewalRerender() {
+    if (!STATE || STATE.view !== 'reg_staff_ids') return;
+    const wsEl = $('workspace');
+    const keepY = wsEl ? wsEl.scrollTop : 0;
+    renderApp();
+    if (wsEl) wsEl.scrollTop = keepY;
+  }
+
+  function refreshStaffIdRenewals(force) {
+    if (!staffIdRenewalsEnabled()) {
+      STAFF_ID_RENEWALS.items = [];
+      return Promise.resolve(STAFF_ID_RENEWALS.items);
+    }
+    if (STAFF_ID_RENEWALS.inflight) return STAFF_ID_RENEWALS.inflight;
+    if (!force && Date.now() - STAFF_ID_RENEWALS.fetchedAt < STAFF_ID_RENEWAL_REFRESH_MS) return Promise.resolve(STAFF_ID_RENEWALS.items);
+    const sigOf = arr => (arr || []).map(it => `${it.sid}:${it.status}`).sort().join('|');
+    const reqSeat = STAFF_ID_RENEWALS.seat;
+    STAFF_ID_RENEWALS.inflight = (async () => {
+      const prevSig = sigOf(STAFF_ID_RENEWALS.items);
+      try {
+        const r = await edgeApiFetch('./api/phone-scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ op: 'list_renewals' })
+        });
+        const j = await r.json().catch(() => null);
+        if (STAFF_ID_RENEWALS.seat !== reqSeat) {
+          // The seat changed while this list was loading: it belongs to the previous person, drop it.
+        } else if (r.ok && j && Array.isArray(j.items)) {
+          STAFF_ID_RENEWALS.items = j.items.filter(it => it && it.sid && it.staffId);
+          STAFF_ID_RENEWALS.failed = false;
+        } else {
+          STAFF_ID_RENEWALS.failed = true;
+        }
+      } catch (_) {
+        STAFF_ID_RENEWALS.failed = true;
+      } finally {
+        if (STAFF_ID_RENEWALS.seat === reqSeat) STAFF_ID_RENEWALS.fetchedAt = Date.now();
+        STAFF_ID_RENEWALS.inflight = null;
+      }
+      if (sigOf(STAFF_ID_RENEWALS.items) !== prevSig) _staffIdRenewalRerender();
+      return STAFF_ID_RENEWALS.items;
+    })();
+    return STAFF_ID_RENEWALS.inflight;
+  }
+
+  function staffIdRenewalForStaff(staffId, company) {
+    const sidStr = String(staffId || '');
+    const coN = norm(company || '');
+    let best = null;
+    (STAFF_ID_RENEWALS.items || []).forEach(it => {
+      if (!it || String(it.staffId) !== sidStr) return;
+      if (coN && norm(it.company || '') !== coN) return;
+      if (!best) { best = it; return; }
+      const itSub = it.status === 'submitted';
+      const bestSub = best.status === 'submitted';
+      if (itSub !== bestSub) { if (itSub) best = it; return; }
+      if (Number(it.createdAtMs || 0) > Number(best.createdAtMs || 0)) best = it;
+    });
+    return best;
+  }
+
+  function staffIdRenewalReceivedCount(rows) {
+    let n = 0;
+    (rows || []).forEach(r => {
+      const req = r ? staffIdRenewalForStaff(r.id, r.company) : null;
+      if (req && req.status === 'submitted') n++;
+    });
+    return n;
+  }
+
+  // What the renewal request asks for: the most urgent statutory or credential document that is expired or due
+  // within 30 days, a foreign worker's missing work permit, or an active person with no ID on file.
+  function staffIdRenewalNeed(r, comp, atts) {
+    if (!r) return null;
+    const isInactive = /ended|closed|terminated|inactive|cancelled/i.test(String(r.status || 'Active'));
+    if (isInactive || (comp && comp.inactive)) return null;
+    const u = comp && comp.urgentDoc;
+    if (comp && u && (comp.tier === 'expired' || comp.tier === 'critical_7' || comp.tier === 'due_30')) {
+      return {
+        docKind: STAFF_ID_RENEWAL_DOC_TEXT[u.kind] ? u.kind : 'id_card',
+        label: u.label,
+        expiryDate: u.expiryDate || '',
+        daysLeft: Number(u.daysLeft),
+        state: Number(u.daysLeft) < 0 ? 'expired' : 'due'
+      };
+    }
+    if (comp && comp.tier === 'missing_permit') return { docKind: 'work_permit', label: 'Work Permit', expiryDate: '', daysLeft: null, state: 'missing' };
+    if (!atts || !atts.length) return { docKind: 'missing_id', label: 'ID Card', expiryDate: '', daysLeft: null, state: 'missing' };
+    return null;
+  }
+
+  // wa.me wants the full international number in digits. Local Lebanese numbers (03 123456, 70 123456) get 961;
+  // a Syrian national's local 09 mobile gets 963.
+  function normalizeStaffWaPhone(raw, nationality) {
+    let d = String(raw || '').trim().replace(/[\s().\-\/]/g, '');
+    if (!d) return '';
+    if (d.startsWith('+')) d = d.slice(1);
+    else if (d.startsWith('00')) d = d.slice(2);
+    else if (/^0?9\d{8}$/.test(d) && /syria/i.test(String(nationality || ''))) d = '963' + d.replace(/^0/, '');
+    else if (/^0?\d{7,8}$/.test(d)) d = '961' + d.replace(/^0/, '');
+    return /^\d{10,15}$/.test(d) ? d : '';
+  }
+
+  function _staffIdRenewalDefaultLang(staff) {
+    const nat = String((staff && staff.nationality) || '').toLowerCase();
+    if (/french|france|ivoir|senegal|cameroon|congo|madagascar|belg/.test(nat)) return 'fr';
+    if (/filip|philipp|sri lank|ethiop|kenya|nigeria|ghana|india|bangladesh|nepal|pakistan|british|american|canad|austral/.test(nat)) return 'en';
+    return 'ar';
+  }
+
+  function buildStaffIdRenewalMessage({ lang, staff, need, link }) {
+    const L = lang === 'fr' || lang === 'en' ? lang : 'ar';
+    const docT = STAFF_ID_RENEWAL_DOC_TEXT[(need && need.docKind) || 'id_card'] || STAFF_ID_RENEWAL_DOC_TEXT.id_card;
+    const latinFirst = String((staff && (staff.name || staff.staff)) || '').trim().split(/\s+/)[0] || '';
+    const arFirst = String((staff && staff.full_name_ar) || '').trim().split(/\s+/)[0] || '';
+    const first = L === 'ar' ? (arFirst || latinFirst) : latinFirst;
+    const co = String((staff && staff.company) || '').trim();
+    const iso = String((need && need.expiryDate) || '').slice(0, 10);
+    const dateTxt = /^\d{4}-\d{2}-\d{2}$/.test(iso) ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '';
+    const state = (need && need.state) || 'missing';
+    const linkTxt = link || STAFF_ID_RENEWAL_LINK_SLOT[L];
+    if (L === 'ar') {
+      const doc = docT.ar;
+      const hello = `مرحباً${first ? ' ' + first : ''}، معك فريق الموارد البشرية${co ? ' في ' + co : ''}.`;
+      let body;
+      if (state === 'expired') body = `انتهت صلاحية ${doc}${dateTxt ? ' بتاريخ ' + dateTxt : ''}. يرجى إرسال صورة واضحة للوجهين الأمامي والخلفي من ${doc} بعد تجديدها عبر هذا الرابط الآمن:`;
+      else if (state === 'due') body = `تنتهي صلاحية ${doc}${dateTxt ? ' بتاريخ ' + dateTxt : ' قريباً'}. بعد التجديد، يرجى إرسال صورة واضحة للوجهين الأمامي والخلفي عبر هذا الرابط الآمن:`;
+      else body = `لا توجد لدينا نسخة من ${doc} في ملفك بعد. يرجى إرسال صورة واضحة للوجهين الأمامي والخلفي عبر هذا الرابط الآمن:`;
+      return `${hello}\n${body}\n${linkTxt}\n\nيمكن استخدام الرابط مرة واحدة ويبقى صالحاً لمدة 3 أيام. شكراً لك.`;
+    }
+    if (L === 'fr') {
+      const doc = docT.fr;
+      const renewed = docT.frFem ? 'renouvelée' : 'renouvelé';
+      const hello = `Bonjour${first ? ' ' + first : ''}, ici l’équipe RH${co ? ' de ' + co : ''}.`;
+      let body;
+      if (state === 'expired') body = `Votre ${doc} a expiré${dateTxt ? ' le ' + dateTxt : ''}. Merci d’envoyer une photo nette du recto et du verso de votre ${doc} ${renewed} via ce lien sécurisé :`;
+      else if (state === 'due') body = `Votre ${doc} expire${dateTxt ? ' le ' + dateTxt : ' bientôt'}. Une fois ${renewed}, merci d’en envoyer une photo nette du recto et du verso via ce lien sécurisé :`;
+      else body = `Nous n’avons pas encore de copie de votre ${doc} dans votre dossier. Merci d’en envoyer une photo nette du recto et du verso via ce lien sécurisé :`;
+      return `${hello}\n${body}\n${linkTxt}\n\nLe lien ne peut être utilisé qu’une seule fois et reste valable 3 jours. Merci.`;
+    }
+    const doc = docT.en;
+    const hello = `Hello${first ? ' ' + first : ''}, this is the HR team${co ? ' at ' + co : ''}.`;
+    let body;
+    if (state === 'expired') body = `Your ${doc} expired${dateTxt ? ' on ' + dateTxt : ''}. Please send a clear photo of the front and back of your renewed ${doc} through this secure link:`;
+    else if (state === 'due') body = `Your ${doc} expires${dateTxt ? ' on ' + dateTxt : ' soon'}. Once it is renewed, please send a clear photo of the front and back through this secure link:`;
+    else body = `We do not have a copy of your ${doc} on file yet. Please send a clear photo of the front and back through this secure link:`;
+    return `${hello}\n${body}\n${linkTxt}\n\nThe link can be used once and stays open for 3 days. Thank you.`;
+  }
+
+  function _staffIdRenewalInsertLink(lang, text, link) {
+    const L = STAFF_ID_RENEWAL_LINK_SLOT[lang] ? lang : 'ar';
+    const raw = String(text || '');
+    let out = raw;
+    Object.keys(STAFF_ID_RENEWAL_LINK_SLOT).forEach(k => { out = out.split(STAFF_ID_RENEWAL_LINK_SLOT[k]).join(link); });
+    if (!out.includes(link)) out = `${raw.replace(STAFF_ID_RENEWAL_LINK_SLOT[L], '').trim()}\n${link}`;
+    return out;
+  }
+
+  function _staffIdRenewalHex(nBytes) {
+    const a = new Uint8Array(nBytes);
+    (window.crypto || window.msCrypto).getRandomValues(a);
+    return Array.from(a, b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function _staffIdRenewalLink(sid, tok, lang) {
+    const base = location.origin + location.pathname;
+    return `${base}?ps=${encodeURIComponent(sid)}.${encodeURIComponent(tok)}.i&lang=${encodeURIComponent(lang)}`;
+  }
+
+  function _staffIdRenewalStaffById(staffId) {
+    ensureStaffMembersSeeded();
+    return ((SEED.records && SEED.records.staff_members) || []).find(r => r && String(r.id) === String(staffId)) || null;
+  }
+
+  function closeStaffIdRenewalModal() {
+    const M = STAFF_ID_RENEWAL_MODAL;
+    M.open = false;
+    M.busy = false;
+    if (M.keyHandler) {
+      document.removeEventListener('keydown', M.keyHandler);
+      M.keyHandler = null;
+    }
+    const modal = $('staffIdRenewWaModal');
+    if (modal) modal.remove();
+    document.body.classList.remove('modal-open');
+  }
+
+  function _renderStaffIdRenewalModal() {
+    const M = STAFF_ID_RENEWAL_MODAL;
+    const st = M.staff;
+    if (!st) return;
+    let modal = $('staffIdRenewWaModal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'staffIdRenewWaModal';
+      modal.className = 'modal-backdrop';
+      modal.addEventListener('click', ev => { if (ev.target === modal && !M.busy) closeStaffIdRenewalModal(); });
+      document.body.appendChild(modal);
+    }
+    const prior = staffIdRenewalForStaff(st.id, st.company);
+    const priorOpen = prior && (prior.status === 'waiting' || prior.status === 'connected');
+    const needIso = String(M.need.expiryDate || '').slice(0, 10);
+    const needDateHtml = /^\d{4}-\d{2}-\d{2}$/.test(needIso) ? ` <span data-no-i18n="1">${esc(fmtDateDMY(needIso))}</span>` : '';
+    const needHtml = `<span>${esc(M.need.label)}</span> · <span>${M.need.state === 'missing' ? 'Not on File' : (M.need.state === 'expired' ? 'Expired' : 'Due Soon')}</span>${needDateHtml}`;
+    const langChip = (code, lbl) => `<button type="button" class="filter-chip ${M.lang === code ? 'active' : ''}" data-sidr-lang="${code}" aria-pressed="${M.lang === code ? 'true' : 'false'}" data-no-i18n="1">${lbl}</button>`;
+    modal.innerHTML = `
+      <div class="modal-card sidr-modal-card" role="dialog" aria-modal="true" aria-labelledby="sidrTitle">
+        <div class="modal-header">
+          <div class="sidr-head-txt">
+            <h2 id="sidrTitle">${ic('send_msg')} Request Renewal via WhatsApp</h2>
+            <div class="sidr-head-sub"><b data-no-i18n="1">${esc(st.name || st.staff || '')}</b> · <span data-no-i18n="1">${esc(st.company || '')}</span> · ${needHtml}</div>
+          </div>
+          <button type="button" class="modal-close-btn" id="sidrCloseBtn" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          ${priorOpen ? `<div class="sidr-note" id="sidrPriorNote">${ic('clock')} <span>A request is already open for this person. Sending again closes the earlier link.</span></div>` : ''}
+          <div class="form-grid-2">
+            <div class="form-field">
+              <label for="sidrPhoneInp">WhatsApp Number</label>
+              <input type="tel" id="sidrPhoneInp" value="${esc(st.phone || '')}" placeholder="+961 3 123 456" autocomplete="off" data-no-i18n="1">
+            </div>
+            <div class="form-field">
+              <label>Message Language</label>
+              <div class="sidr-lang-row" role="group" aria-label="Message Language">
+                ${langChip('ar', 'عربي')}${langChip('en', 'EN')}${langChip('fr', 'FR')}
+              </div>
+            </div>
+          </div>
+          <div class="form-field">
+            <label for="sidrMsgTxt">Message</label>
+            <textarea id="sidrMsgTxt" rows="8" dir="${M.lang === 'ar' ? 'rtl' : 'ltr'}" data-no-i18n="1">${esc(buildStaffIdRenewalMessage({ lang: M.lang, staff: st, need: M.need, link: M.link }))}</textarea>
+          </div>
+          <div class="sidr-help">The link only uploads photos, works once and closes after 3 days. Photos arrive here for review before anything is saved.</div>
+        </div>
+        <div class="modal-foot">
+          <span class="muted" id="sidrStatusMsg">${M.busy ? 'Creating secure link...' : ''}</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn" id="sidrCancelBtn" ${M.busy ? 'disabled' : ''}>Cancel</button>
+            <button type="button" class="btn" id="sidrCopyBtn" ${M.busy ? 'disabled' : ''}>${ic('copy')} Copy Message</button>
+            <button type="button" class="btn btn-primary" id="sidrSendBtn" ${M.busy ? 'disabled' : ''}>${ic('send_msg')} Open WhatsApp</button>
+          </div>
+        </div>
+      </div>
+    `;
+    if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(modal);
+    $('sidrCloseBtn')?.addEventListener('click', () => { if (!M.busy) closeStaffIdRenewalModal(); });
+    $('sidrCancelBtn')?.addEventListener('click', () => { if (!M.busy) closeStaffIdRenewalModal(); });
+    modal.querySelectorAll('[data-sidr-lang]').forEach(b => {
+      b.addEventListener('click', () => {
+        if (M.busy) return;
+        const next = String(b.getAttribute('data-sidr-lang') || 'ar');
+        if (next === M.lang) return;
+        const phoneVal = $('sidrPhoneInp') ? $('sidrPhoneInp').value : '';
+        M.lang = next;
+        _renderStaffIdRenewalModal();
+        if ($('sidrPhoneInp')) $('sidrPhoneInp').value = phoneVal;
+      });
+    });
+    $('sidrSendBtn')?.addEventListener('click', () => sendStaffIdRenewalRequest('wa'));
+    $('sidrCopyBtn')?.addEventListener('click', () => sendStaffIdRenewalRequest('copy'));
+  }
+
+  function openStaffIdRenewalModal(staffId) {
+    if (!staffIdRenewalsEnabled()) {
+      toast(isDemoScopeActive() ? 'WhatsApp renewal requests are not available in Demo Company.' : 'Role permission: your seat cannot request staff IDs.', 'err');
+      return null;
+    }
+    const st = _staffIdRenewalStaffById(staffId);
+    if (!st) {
+      toast('Selected staff member was not found.', 'err');
+      return null;
+    }
+    const comp = evaluateStaffComplianceRow(st, SEED);
+    const need = staffIdRenewalNeed(st, comp, getRecordAttachmentsList('staff_members', st))
+      || { docKind: 'id_card', label: 'ID Card', expiryDate: '', daysLeft: null, state: 'missing' };
+    const M = STAFF_ID_RENEWAL_MODAL;
+    M.open = true;
+    M.busy = false;
+    M.staff = st;
+    M.need = need;
+    M.lang = _staffIdRenewalDefaultLang(st);
+    M.sid = '';
+    M.link = '';
+    M.opener = document.activeElement;
+    if (M.keyHandler) document.removeEventListener('keydown', M.keyHandler);
+    M.keyHandler = ev => { if (ev.key === 'Escape' && M.open && !M.busy) closeStaffIdRenewalModal(); };
+    document.addEventListener('keydown', M.keyHandler);
+    document.body.classList.add('modal-open');
+    _renderStaffIdRenewalModal();
+    return M;
+  }
+
+  async function sendStaffIdRenewalRequest(mode) {
+    const M = STAFF_ID_RENEWAL_MODAL;
+    if (!M.open || M.busy || !M.staff) return false;
+    const st = M.staff;
+    const phoneRaw = $('sidrPhoneInp') ? $('sidrPhoneInp').value : '';
+    const digits = normalizeStaffWaPhone(phoneRaw, st.nationality);
+    if (mode === 'wa' && !digits) {
+      toast('Enter the staff member’s mobile number with its country code, for example +961 3 123 456.', 'err');
+      $('sidrPhoneInp')?.focus();
+      return false;
+    }
+    const msgDraft = $('sidrMsgTxt') ? $('sidrMsgTxt').value : buildStaffIdRenewalMessage({ lang: M.lang, staff: st, need: M.need, link: '' });
+    // Open the WhatsApp tab inside the click so the browser does not block it while the link is created.
+    let preWin = null;
+    if (mode === 'wa') {
+      try { preWin = window.open('about:blank', '_blank'); } catch (_) { preWin = null; }
+    }
+    M.busy = true;
+    const statusEl = $('sidrStatusMsg');
+    if (statusEl) statusEl.textContent = 'Creating secure link...';
+    ['sidrSendBtn', 'sidrCopyBtn', 'sidrCancelBtn'].forEach(id => { const b = $(id); if (b) b.disabled = true; });
+    try {
+      if (!M.link) {
+        const sid = 'psr_' + _staffIdRenewalHex(10);
+        const tok = _staffIdRenewalHex(16);
+        const r = await edgeApiFetch('./api/phone-scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ op: 'init_id_renewal', sid, k: tok, company: st.company || '', staffId: st.id, docKind: M.need.docKind, lang: M.lang })
+        });
+        const j = await r.json().catch(() => null);
+        if (!r.ok || !j || !j.ok || j.demo_isolated) {
+          if (preWin) { try { preWin.close(); } catch (_) {} }
+          const why = j && j.code === 'renewal_pending_review'
+            ? 'Photos from this staff member are waiting for review. Review them before sending a new request.'
+            : ((j && j.error) || 'Could not create the renewal link.');
+          toast(why, 'err');
+          return false;
+        }
+        M.sid = sid;
+        M.link = _staffIdRenewalLink(sid, tok, M.lang);
+      }
+      const finalText = _staffIdRenewalInsertLink(M.lang, msgDraft, M.link);
+      if (mode === 'wa') {
+        const waUrl = `https://wa.me/${digits}?text=${encodeURIComponent(finalText)}`;
+        M.lastWaUrl = waUrl;
+        if (preWin) {
+          try { preWin.opener = null; } catch (_) {}
+          preWin.location.href = waUrl;
+        } else {
+          window.open(waUrl, '_blank', 'noopener');
+        }
+        toast('Renewal request opened in WhatsApp. Press send there.', 'ok');
+      } else {
+        M.lastCopiedText = finalText;
+        let copied = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(finalText);
+            copied = true;
+          }
+        } catch (_) {}
+        if (!copied) {
+          const ta = $('sidrMsgTxt');
+          if (ta) { ta.value = finalText; ta.focus(); ta.select(); }
+          toast('Message with the secure link is selected. Copy it with Ctrl+C.', 'ok');
+          M.busy = false;
+          ['sidrSendBtn', 'sidrCopyBtn', 'sidrCancelBtn'].forEach(id => { const b = $(id); if (b) b.disabled = false; });
+          refreshStaffIdRenewals(true);
+          return true;
+        }
+        toast('Message with the secure link copied.', 'ok');
+      }
+      M.busy = false;
+      closeStaffIdRenewalModal();
+      refreshStaffIdRenewals(true);
+      return true;
+    } catch (err) {
+      if (preWin) { try { preWin.close(); } catch (_) {} }
+      toast(`Could not create the renewal link: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+      return false;
+    } finally {
+      if (M.open && M.busy) {
+        M.busy = false;
+        ['sidrSendBtn', 'sidrCopyBtn', 'sidrCancelBtn'].forEach(id => { const b = $(id); if (b) b.disabled = false; });
+        if (statusEl) statusEl.textContent = '';
+      }
+    }
+  }
+
+  function _staffIdRenewalDataUrlToFile(dataUrl, fileName) {
+    const parts = String(dataUrl || '').split(';base64,');
+    if (parts.length < 2) return null;
+    let mime = (parts[0].replace(/^data:/, '') || 'image/jpeg').toLowerCase();
+    if (mime === 'image/jpg') mime = 'image/jpeg';
+    if (!/^image\/(jpeg|png|webp)$/.test(mime)) return null;
+    const bin = atob(parts[1]);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return new File([arr], fileName, { type: mime });
+  }
+
+  async function closeStaffIdRenewalRequest(sid) {
+    if (!sid) return false;
+    try {
+      const r = await edgeApiFetch('./api/phone-scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: 'close_renewal', sid })
+      });
+      const j = await r.json().catch(() => null);
+      return Boolean(r.ok && j && j.closed);
+    } catch (_) {
+      return false;
+    } finally {
+      STAFF_ID_RENEWALS.items = (STAFF_ID_RENEWALS.items || []).filter(it => it && it.sid !== sid);
+      refreshStaffIdRenewals(true);
+    }
+  }
+
+  async function reviewStaffIdRenewal(sid) {
+    if (!staffIdRenewalsEnabled() || !sid) return false;
+    const req = (STAFF_ID_RENEWALS.items || []).find(it => it && it.sid === sid) || null;
+    let j = null;
+    try {
+      const r = await edgeApiFetch('./api/phone-scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: 'fetch_renewal', sid })
+      });
+      j = await r.json().catch(() => null);
+      if (!r.ok || !j || !j.ok) {
+        toast((j && j.error) || 'Could not load the photos for this request.', 'err');
+        refreshStaffIdRenewals(true);
+        return false;
+      }
+    } catch (err) {
+      toast(`Could not load the photos: ${err && err.message ? err.message : 'Unknown error'}`, 'err');
+      return false;
+    }
+    const pages = Array.isArray(j.pages) ? j.pages : [];
+    const storedPages = typeof j.storedPages === 'number' ? j.storedPages : -1;
+    const reqStatus = String((j.renewal && j.renewal.status) || '');
+    const submittedAgoMs = Date.now() - Number((j.renewal && j.renewal.submittedAtMs) || 0);
+    // Closing deletes the photos on the server, so it happens here only when the request is submitted, the
+    // server says it stored no photo and is not still writing one, and the submission is over 2 minutes old
+    // (a submission cut short). Anything else that cannot be read in full stays open.
+    if (reqStatus === 'submitted' && storedPages === 0 && j.readFailed === false && j.writing === false && submittedAgoMs > 120000) {
+      await closeStaffIdRenewalRequest(sid);
+      toast('No readable photo came with this request, so it was closed. Send a new request.', 'err');
+      _staffIdRenewalRerender();
+      return false;
+    }
+    const frontPg = pages.find(p => p && p.side !== 'back') || pages[0] || null;
+    const backPg = pages.find(p => p && p.side === 'back' && p !== frontPg) || null;
+    const front = frontPg ? _staffIdRenewalDataUrlToFile(frontPg.dataUrl, 'Renewal_ID_Front.jpg') : null;
+    const back = backPg ? _staffIdRenewalDataUrlToFile(backPg.dataUrl, 'Renewal_ID_Back.jpg') : null;
+    const readCount = (front ? 1 : 0) + (back ? 1 : 0);
+    if (reqStatus !== 'submitted' || j.readFailed !== false || j.writing === true || storedPages < 1 || !front || readCount < storedPages) {
+      toast('The photos for this request could not be read right now. The request stays open: try Review Photos again shortly.', 'err');
+      refreshStaffIdRenewals(true);
+      return false;
+    }
+    const SM = STAFF_ID_SCAN_MODAL_STATE;
+    if (SM.open && SM.savingToken && SM.savingToken === SM.openToken) {
+      toast('Still saving. Wait until it finishes.', 'err');
+      return false;
+    }
+    const meta = j.renewal || req || {};
+    const staffId = String(meta.staffId || (req && req.staffId) || '');
+    const st = _staffIdRenewalStaffById(staffId);
+    if (!st) {
+      toast('The staff member for this request was not found.', 'err');
+      return false;
+    }
+    const S = openStaffIdSmartScanModal({
+      staffId,
+      company: st.company || meta.company || '',
+      renewalSid: sid,
+      initialFiles: { front, back },
+      onSaved: () => { closeStaffIdRenewalRequest(sid); }
+    });
+    return Boolean(S);
   }
 
   function buildActiveWorkspaceViewHtml({ activeInd, univGroupKeys, canonicalViewTitle }) {
@@ -228327,6 +229323,21 @@
         e.stopPropagation();
         const sid = openStaffIdScanBtn.getAttribute('data-open-staff-id-scan') || '';
         openStaffIdSmartScanModal({ staffId: sid });
+        return;
+      }
+      const renewWaBtn = t.closest('[data-staff-id-renew-wa]');
+      if (renewWaBtn && container.contains(renewWaBtn)) {
+        e.stopPropagation();
+        openStaffIdRenewalModal(renewWaBtn.getAttribute('data-staff-id-renew-wa') || '');
+        return;
+      }
+      const renewReviewBtn = t.closest('[data-staff-id-renew-review]');
+      if (renewReviewBtn && container.contains(renewReviewBtn)) {
+        e.stopPropagation();
+        if (renewReviewBtn.disabled) return;
+        renewReviewBtn.disabled = true;
+        reviewStaffIdRenewal(renewReviewBtn.getAttribute('data-staff-id-renew-review') || '')
+          .finally(() => { if (renewReviewBtn.isConnected) renewReviewBtn.disabled = false; });
         return;
       }
       const staffIdVaultChip = t.closest('[data-staff-id-vault-chip]');
@@ -238375,6 +239386,14 @@
     openStaffIdSmartScanModal: typeof openStaffIdSmartScanModal === 'function' ? openStaffIdSmartScanModal : null,
     closeStaffIdSmartScanModal: typeof closeStaffIdSmartScanModal === 'function' ? closeStaffIdSmartScanModal : null,
     scanAndMatchStaffIdFile: typeof scanAndMatchStaffIdFile === 'function' ? scanAndMatchStaffIdFile : null,
+    openStaffIdRenewalModal: typeof openStaffIdRenewalModal === 'function' ? openStaffIdRenewalModal : null,
+    closeStaffIdRenewalModal: typeof closeStaffIdRenewalModal === 'function' ? closeStaffIdRenewalModal : null,
+    sendStaffIdRenewalRequest: typeof sendStaffIdRenewalRequest === 'function' ? sendStaffIdRenewalRequest : null,
+    refreshStaffIdRenewals: typeof refreshStaffIdRenewals === 'function' ? refreshStaffIdRenewals : null,
+    reviewStaffIdRenewal: typeof reviewStaffIdRenewal === 'function' ? reviewStaffIdRenewal : null,
+    staffIdRenewalForStaff: typeof staffIdRenewalForStaff === 'function' ? staffIdRenewalForStaff : null,
+    normalizeStaffWaPhone: typeof normalizeStaffWaPhone === 'function' ? normalizeStaffWaPhone : null,
+    buildStaffIdRenewalMessage: typeof buildStaffIdRenewalMessage === 'function' ? buildStaffIdRenewalMessage : null,
     resolveGroupTransferPlan: typeof resolveGroupTransferPlan === 'function' ? resolveGroupTransferPlan : null,
     groupTransferOptions: typeof groupTransferOptions === 'function' ? groupTransferOptions : null,
     passedOnNotReceived: typeof passedOnNotReceived === 'function' ? passedOnNotReceived : null,
