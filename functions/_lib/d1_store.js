@@ -64,6 +64,8 @@ import {
   noteRowAuditResult,
   readRowMeta,
   rehydrateTrails,
+  rowMetaOf,
+  rowMetaStmt,
   rowSumsOf,
   rowSyncElides,
   rowSyncServing,
@@ -82,6 +84,8 @@ import {
   readRowsForRestore,
   readRowsMasterDoc,
   resetRowStoreCounters,
+  rowsGlanceOf,
+  rowsGlanceStmts,
   setRowStoreMode,
   shadowAfterSave,
   writeRowsMasterDoc
@@ -6230,6 +6234,11 @@ export function checkWorkScheduleMinFloors(wsDoc, targetCo = '') {
 
 async function loadCanonicalAlertRulesFromDb(db) {
   const res = await db.prepare('SELECT * FROM alert_rules').all();
+  return canonicalAlertRulesOf(res.results || []);
+}
+
+function canonicalAlertRulesOf(rows) {
+  const res = { results: Array.isArray(rows) ? rows : [] };
   const overrides = {};
   const custom = [];
   const deletedCustomIds = new Set();
@@ -6266,14 +6275,53 @@ async function patchMfgStoreSubDoc(db, mutatorFn, updatedBy = '') {
   } catch (_) {}
 }
 
-async function overlayCanonicalSubStoresOnMfgDoc(db, docObj) {
+// What the overlay below reads beside the store itself: the alert rules, the work schedules document and the seats'
+// lock settings. One list of statements, so a whole read and a "nothing changed" answer (answerMfgUnchanged) read
+// exactly the same things, in the same shape.
+const MFG_OVERLAY_SQL = [
+  'SELECT * FROM alert_rules',
+  "SELECT payload_json FROM edge_kv_store WHERE doc_key = 'work_schedules'",
+  'SELECT id, email, seat_updated_at, payload_json FROM users'
+];
+
+function mfgOverlayStmts(db) {
+  return MFG_OVERLAY_SQL.map(sql => db.prepare(sql));
+}
+
+// The three statements' rows as the overlay takes them: { arRows, wsRow, uRows }.
+function mfgOverlayInputsOf(arRows, wsRows, uRows) {
+  return {
+    arRows: Array.isArray(arRows) ? arRows : [],
+    wsRow: (Array.isArray(wsRows) && wsRows[0]) ? wsRows[0] : null,
+    uRows: Array.isArray(uRows) ? uRows : []
+  };
+}
+
+// Reads the overlay's inputs. One that cannot be read is left out (null) and the overlay skips it, as it always has;
+// `whole` then says so, and no "nothing changed" key is issued for an answer built without it.
+async function readMfgOverlayInputs(db) {
+  const rowsOf = i => Promise.resolve()
+    .then(() => db.prepare(MFG_OVERLAY_SQL[i]).all())
+    .then(r => ((r && Array.isArray(r.results)) ? r.results : []))
+    .catch(() => null);
+  const [arRows, wsRows, uRows] = await Promise.all([rowsOf(0), rowsOf(1), rowsOf(2)]);
+  const whole = Boolean(arRows && wsRows && uRows);
+  return {
+    arRows,
+    wsRow: (wsRows && wsRows[0]) ? wsRows[0] : null,
+    uRows,
+    whole
+  };
+}
+
+// `pre`: inputs already read (readMfgOverlayInputs, or a batch of mfgOverlayStmts through mfgOverlayInputsOf).
+async function overlayCanonicalSubStoresOnMfgDoc(db, docObj, pre = null) {
   if (!db || !docObj || typeof docObj !== 'object') return docObj;
   try {
-    const [sqlAr, wsRow, uRows] = await Promise.all([
-      Promise.resolve().then(() => loadCanonicalAlertRulesFromDb(db)).catch(() => null),
-      Promise.resolve().then(() => db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'work_schedules'").first()).catch(() => null),
-      Array.isArray(docObj.users) ? Promise.resolve().then(() => db.prepare('SELECT id, email, seat_updated_at, payload_json FROM users').all()).catch(() => null) : Promise.resolve(null)
-    ]);
+    const inp = pre || await readMfgOverlayInputs(db);
+    const sqlAr = inp.arRows ? canonicalAlertRulesOf(inp.arRows) : null;
+    const wsRow = inp.wsRow;
+    const uRows = (Array.isArray(docObj.users) && inp.uRows) ? { results: inp.uRows } : null;
     if (Array.isArray(docObj.users) && uRows && Array.isArray(uRows.results) && uRows.results.length) {
       const byId = new Map();
       const byEm = new Map();
@@ -12164,6 +12212,180 @@ async function computeSyncDocEtag(docObj) {
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('').slice(0, 24);
 }
 
+// ---- "Nothing changed", answered without loading the store ----------------------------------------------------------
+// A device asks every half minute and the store has usually not changed in between. Working that out the long way
+// means reading, parsing, scoping and hashing the whole store. Once the rows are the master (row_store.js) there is a
+// short way. Every answer to a read carries an `unchangedKey`: a digest of everything that answer was built from
+// besides the entries themselves:
+//   the head row (commit record, stamp, revision: every save moves all three with the lines, so together they name
+//     the stored text),
+//   the row index line's switch and anchor (what travels, and that the index describes that text),
+//   the three inputs of the overlay (alert rules, work schedules, the seats' lock settings) exactly as read,
+//   the whole session as verified for this request, the shape of the request, and this deploy's versions,
+//   and the etag of the document the answer described.
+// The device sends the key back with that etag (`ifUnchangedKey` beside `ifNoneMatchEtag`). answerMfgUnchanged reads
+// the same small things again, in one batch, and builds the key again around the etag the device sent. Equal keys:
+// a whole read would be handed the same inputs, so it would describe the same document, and the answer is "nothing
+// changed" without one entry being read. Anything else (no key, another key, a document at the head, a read that
+// fails, a request that needs the whole read) falls through to the whole read, which answers exactly as it always
+// has and issues a fresh key. A device that sends no key is never answered this way.
+//
+// A key is honoured for MFG_UNCHANGED_KEY_MAX_AGE_MIN minutes from the minute it was issued, and the short answer
+// hands the same key back, never a newer one. So every device still takes the long way a few times an hour, and
+// whatever this digest might one day fail to cover (a deploy that changes a scoping rule and keeps the shell
+// version, lines damaged under an untouched head row) is put right within that time, not at the next save. The long
+// way also checks the short one: a key that still holds for a document whose etag came out different is logged
+// (noteUnchangedKeyMiss).
+export const MFG_UNCHANGED_KEY_VER = 'u1';
+export const MFG_UNCHANGED_KEY_MAX_AGE_MIN = 15;
+const MFG_UNCHANGED_KEY_RE = /^u1\.([0-9a-z]{1,9})\.[0-9a-f]{32}$/;
+
+async function sha256HexOf(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// JSON with every object's keys in order, so the same session always reads the same. Keys this module adds to a
+// session for the length of one request (`__perkStampMs`) are left out.
+function stableJsonOf(val) {
+  if (val === null || typeof val !== 'object') {
+    const s = JSON.stringify(val === undefined ? null : val);
+    return s === undefined ? 'null' : s;
+  }
+  if (Array.isArray(val)) return `[${val.map(stableJsonOf).join(',')}]`;
+  const parts = [];
+  for (const k of Object.keys(val).sort()) {
+    if (k.startsWith('__') || val[k] === undefined) continue;
+    parts.push(`${JSON.stringify(k)}:${stableJsonOf(val[k])}`);
+  }
+  return `{${parts.join(',')}}`;
+}
+
+// A digest of everything a read's answer is built from besides the store's entries and the etag.
+//   head    { commit, stamp, rev } of the store as read
+//   keyed   { mode, docTs, hasReq, noTrails } (shapeMfgStoreRead)
+//   inputs  { arRows, wsRow, uRows } (the overlay's inputs)
+async function mfgUnchangedBase(session, head, keyed, inputs) {
+  return sha256HexOf(JSON.stringify([
+    MFG_UNCHANGED_KEY_VER,
+    String(DEPLOYED_SHELL_VER || ''),
+    MIN_SYNC_SHELL_VER,
+    String(head.commit),
+    String(head.stamp),
+    Number(head.rev),
+    keyed.mode === null || keyed.mode === undefined ? null : Number(keyed.mode),
+    String(keyed.docTs),
+    Boolean(keyed.hasReq),
+    Boolean(keyed.noTrails),
+    stableJsonOf(session),
+    inputs.arRows,
+    inputs.wsRow ? String(inputs.wsRow.payload_json === undefined || inputs.wsRow.payload_json === null ? '' : inputs.wsRow.payload_json) : null,
+    inputs.uRows
+  ]));
+}
+
+function unchangedKeyMinute(nowMs = Date.now()) {
+  return Math.floor(nowMs / 60000).toString(36);
+}
+
+export async function mfgUnchangedKeyFor(base, etag, minute36) {
+  return `${MFG_UNCHANGED_KEY_VER}.${minute36}.${(await sha256HexOf(`${base}|${etag}|${minute36}`)).slice(0, 32)}`;
+}
+
+// The minute a key says it was issued at (base 36), when the key is well formed and still of an age to be honoured.
+function unchangedKeyLiveMinute(key, nowMs = Date.now()) {
+  const m = typeof key === 'string' ? MFG_UNCHANGED_KEY_RE.exec(key) : null;
+  if (!m) return '';
+  const age = Math.floor(nowMs / 60000) - parseInt(m[1], 36);
+  // One minute of grace the other way: two machines' clocks.
+  return (age >= -1 && age <= MFG_UNCHANGED_KEY_MAX_AGE_MIN) ? m[1] : '';
+}
+
+function unchangedKeyRequest(request, session, body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  if (typeof body.ifNoneMatchEtag !== 'string' || !body.ifNoneMatchEtag) return null;
+  if (typeof body.ifUnchangedKey !== 'string' || !MFG_UNCHANGED_KEY_RE.test(body.ifUnchangedKey)) return null;
+  if (!session || session.build_ticket || isDemoHeader(request)) return null;
+  return { etag: body.ifNoneMatchEtag, key: body.ifUnchangedKey };
+}
+
+// The short way. Returns the "nothing changed" answer, or null: take the long way.
+async function answerMfgUnchanged(db, request, session, body) {
+  const sent = unchangedKeyRequest(request, session, body);
+  if (!sent) return null;
+  const minute36 = unchangedKeyLiveMinute(sent.key);
+  if (!minute36) return null;
+  const req = (body.rowSync && typeof body.rowSync === 'object' && !Array.isArray(body.rowSync)) ? body.rowSync : null;
+  // A comparison result rides on this read: the whole read notes it.
+  if (req && req.auditResult && typeof req.auditResult === 'object') return null;
+  const noTrails = body.noTrails === true;
+  try {
+    // One batch, so one moment: the head row, the document's own `updatedAt`, the index line, the overlay's inputs.
+    const res = await db.batch([...rowsGlanceStmts(db), rowMetaStmt(db), ...mfgOverlayStmts(db)]);
+    const rowsAt = i => ((res && res[i] && Array.isArray(res[i].results)) ? res[i].results : null);
+    if (!res || res.length !== 6 || [0, 1, 2, 3, 4, 5].some(i => !rowsAt(i))) return null;
+    const head = rowsGlanceOf(rowsAt(0)[0], rowsAt(1)[0]);
+    if (!head) return null;
+    const meta = rowMetaOf(rowsAt(2)[0]);
+    let keyed = null;
+    if (!req && !noTrails) keyed = { mode: null, docTs: '', hasReq: false, noTrails: false };
+    else if (!req) keyed = { mode: meta ? meta.mode : null, docTs: '', hasReq: false, noTrails };
+    else if (meta) keyed = { mode: meta.mode, docTs: meta.doc_ts, hasReq: true, noTrails };
+    if (!keyed) return null;
+    const base = await mfgUnchangedBase(session, head, keyed, mfgOverlayInputsOf(rowsAt(3), rowsAt(4), rowsAt(5)));
+    if ((await mfgUnchangedKeyFor(base, sent.etag, minute36)) !== sent.key) return null;
+    // From here the answer is the whole read's "nothing changed", field for field.
+    const resp = { ok: true, edge: true, deltaSyncV1: true, notModified: true, etag: sent.etag, updatedAt: head.docUpdatedAt };
+    const elide = Boolean(keyed.noTrails && rowSyncElides(meta));
+    if (keyed.hasReq && rowSyncServing(meta)) {
+      resp.rowSyncV1 = true;
+      resp.rowSync = { epoch: meta.epoch, rev: meta.rev, scope: sessionScopeSig(session, [String(DEPLOYED_SHELL_VER || ''), elide ? 1 : 0]) };
+    }
+    if (elide) resp.trailsOnDemand = true;
+    resp.unchangedKey = sent.key;
+    resp.viaUnchangedKey = true;
+    return resp;
+  } catch (err) {
+    console.error(`[sync] "nothing changed" could not be answered the short way: ${String((err && err.message) || err).slice(0, 200)}`);
+    return null;
+  }
+}
+
+// The long way's half: the key for the answer it is about to give (`etag`), or null when this answer is not one to
+// issue a key for (a document at the head, a demo or build read, an overlay input that could not be read, an index
+// that could not be brought in line). `row` as readEdgeKvDoc returned it, `shaped` from shapeMfgStoreRead, `ovl` the
+// overlay inputs the answer was built with.
+async function issueMfgUnchangedKey(request, session, body, row, shaped, ovl, etag) {
+  try {
+    if (!row || !row.rowsMaster || !row.commit || row.rowsDamaged || !shaped || !shaped.keyed || !ovl || !ovl.whole || !etag) return null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    if (!session || session.build_ticket || isDemoHeader(request)) return null;
+    const head = { commit: row.commit, stamp: String(row.updated_at || ''), rev: Number(row.rev || 0) };
+    const base = await mfgUnchangedBase(session, head, shaped.keyed, { arRows: ovl.arRows, wsRow: ovl.wsRow, uRows: ovl.uRows });
+    return { base, key: await mfgUnchangedKeyFor(base, etag, unchangedKeyMinute()) };
+  } catch (err) {
+    console.error(`[sync] no "nothing changed" key issued: ${String((err && err.message) || err).slice(0, 200)}`);
+    return null;
+  }
+}
+
+// The long way checking the short one. The device sent a key and an etag, and the whole read found another etag. If
+// that key is still the one these inputs give for the etag the device sent, the short way would have answered
+// "nothing changed" for a document that is not the device's: something the answer depends on is missing from the key.
+// (A key past its age is checked too; the short way had simply stopped honouring it.)
+export async function noteUnchangedKeyMiss(body, issued, etag) {
+  try {
+    if (!issued || !body || typeof body.ifUnchangedKey !== 'string' || typeof body.ifNoneMatchEtag !== 'string') return false;
+    const m = MFG_UNCHANGED_KEY_RE.exec(body.ifUnchangedKey);
+    if (!m || !body.ifNoneMatchEtag || body.ifNoneMatchEtag === etag) return false;
+    if ((await mfgUnchangedKeyFor(issued.base, body.ifNoneMatchEtag, m[1])) !== body.ifUnchangedKey) return false;
+    console.error(`[sync] a "nothing changed" key held for a document that changed (key ${body.ifUnchangedKey}, etag ${body.ifNoneMatchEtag} -> ${etag})`);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 // Row sync and lighter entries (functions/_lib/row_sync.js), applied to one read of the Manufacturing store: the GET
 // answer and the "someone saved before you" answers. A device opts in per request (`rowSync`, `noTrails`); a request
 // without them gets exactly the answer it got before. `storedDoc` is the document as read (its keyed row sets
@@ -12177,12 +12399,19 @@ async function computeSyncDocEtag(docObj) {
 // Two steps. shapeMfgStoreRead brings the index in line and decides what travels; completeMfgStoreShape, called
 // only for an answer that carries entries, works out the digests the device checks its copy against and the partial
 // answer. A "nothing changed" answer skips the second step and its pass over every entry.
+//   keyed     what of the index line this answer was built from ({ mode, docTs, hasReq, noTrails }), for the
+//             "nothing changed" key (issueMfgUnchangedKey); null when the answer is not one to issue a key for
 async function shapeMfgStoreRead(db, request, session, body, storedDoc, scopedDoc, headRow) {
-  const out = { doc: scopedDoc, fields: {}, delta: null, wantDocs: true, anchor: null, plan: null };
+  const out = { doc: scopedDoc, fields: {}, delta: null, wantDocs: true, anchor: null, plan: null, keyed: null };
   const req = (body && body.rowSync && typeof body.rowSync === 'object' && !Array.isArray(body.rowSync)) ? body.rowSync : null;
   const noTrails = Boolean(body && body.noTrails === true);
-  if ((!req && !noTrails) || !headRow || !scopedDoc || typeof scopedDoc !== 'object') return out;
+  if (!headRow || !scopedDoc || typeof scopedDoc !== 'object') return out;
   if (isDemoHeader(request) || (session && session.build_ticket)) return out;
+  if (!req && !noTrails) {
+    // Answered as before row sync: nothing of the index line is read.
+    out.keyed = { mode: null, docTs: '', hasReq: false, noTrails: false };
+    return out;
+  }
   const seesAll = isOwnerOrFullGroupSession(session);
   const reqRev = (req && Number.isInteger(req.rev) && req.rev >= 0) ? req.rev : null;
   let cur = null;
@@ -12206,6 +12435,11 @@ async function shapeMfgStoreRead(db, request, session, body, storedDoc, scopedDo
   // The store's switch (store_row_meta.mode) could not be read: answer as before row sync, history included.
   if (!metaKnown) return out;
   const elide = noTrails && rowSyncElides(meta);
+  // A device that asked of the index gets a key only when the index was found describing this read (`cur`): the
+  // key then carries the index's anchor, and holds only while the index line still carries it.
+  if (!req || (cur && cur.meta)) {
+    out.keyed = { mode: meta ? meta.mode : null, docTs: req ? cur.meta.doc_ts : '', hasReq: Boolean(req), noTrails };
+  }
   if (elide) {
     out.doc = elideTrailsInDoc(scopedDoc, (k, r) => k === 'attendance' && attendanceRowTravelsWhole(r));
     out.fields.trailsOnDemand = true;
@@ -12343,6 +12577,11 @@ export async function handleSync(request, env, session, body, _ctx) {
     if (targetKey !== 'mfg_web_store' && !isOwnerOrFullGroupSession(session)) {
       return jsonResponse({ ok: false, error: 'Owner permissions required for control store.' }, 403);
     }
+    if (targetKey === 'mfg_web_store') {
+      // "Nothing changed", from the head row and a few small reads (answerMfgUnchanged). Null: the whole read below.
+      const unchanged = await answerMfgUnchanged(env.DB, request, session, body);
+      if (unchanged) return jsonResponse(unchanged);
+    }
     const row = await readEdgeKvDoc(env.DB, targetKey);
     // A stored document that does not parse (torn __part_ rows, incident 2026-11-13) is flagged, never passed off
     // as an empty store: scripts check `storeUnreadable` and refuse to write back. The document stays `{}` so a
@@ -12354,8 +12593,10 @@ export async function handleSync(request, env, session, body, _ctx) {
       console.error(`[sync] ${targetKey} is unreadable (${row ? String(row.payload_json || '').length + ' chars stitched' : 'parts without a head row'})`);
     }
     if (row && row.updated_at && !rawDocObj.updatedAt) rawDocObj.updatedAt = row.updated_at;
+    let overlayInputs = null;
     if (targetKey === 'mfg_web_store') {
-      await overlayCanonicalSubStoresOnMfgDoc(env.DB, rawDocObj);
+      overlayInputs = await readMfgOverlayInputs(env.DB);
+      await overlayCanonicalSubStoresOnMfgDoc(env.DB, rawDocObj, overlayInputs);
       capMinShellVerForRead(rawDocObj);
     }
     const scopedDocObj = targetKey === 'mfg_web_store' ? scopeStoreDocForSession(rawDocObj, session) : rawDocObj;
@@ -12364,6 +12605,8 @@ export async function handleSync(request, env, session, body, _ctx) {
       : null;
     const docObj = shaped ? shaped.doc : scopedDocObj;
     const etag = await computeSyncDocEtag(docObj);
+    // The key a device sends back with this etag to be told "nothing changed" the short way (null: none issued).
+    const issuedKey = shaped ? await issueMfgUnchangedKey(request, session, body, row, shaped, overlayInputs, etag) : null;
     if (
       targetKey === 'mfg_web_store' &&
       !storeUnreadable &&
@@ -12388,8 +12631,10 @@ export async function handleSync(request, env, session, body, _ctx) {
       }
       if (shaped && shaped.fields.trailsOnDemand) notModResp.trailsOnDemand = true;
       if (shaped && shaped.fields.rowAuditNoted) notModResp.rowAuditNoted = true;
+      if (issuedKey) notModResp.unchangedKey = issuedKey.key;
       return jsonResponse(notModResp);
     }
+    if (issuedKey) await noteUnchangedKeyMiss(body, issuedKey, etag);
     if (shaped) completeMfgStoreShape(shaped);
     const getResp = {
       ok: true,
@@ -12402,6 +12647,7 @@ export async function handleSync(request, env, session, body, _ctx) {
     if (shaped && shaped.delta) getResp.rowDelta = shaped.delta;
     if (!shaped || shaped.wantDocs) getResp.docs = { [targetKey]: docObj };
     if (storeUnreadable) getResp.storeUnreadable = true;
+    if (issuedKey) getResp.unchangedKey = issuedKey.key;
     return jsonResponse(getResp);
   }
 

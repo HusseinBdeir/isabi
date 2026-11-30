@@ -574,7 +574,44 @@ export async function readRowsMasterDoc(db, head) {
     m = { commit: h.payload_json, stamp: h.updated_at, rev: h.rev, text: assembleText(lines), lines: lineMap };
     _memo = m;
   }
-  return { payload_json: m.text, updated_at: m.stamp, rev: m.rev, partsInStep: true, rowsMaster: true };
+  // `commit`: the record this text was read under. With the stamp and the revision it names the text exactly (every
+  // save moves all three in the batch that moves the lines), which is what a "nothing changed" answer is keyed on.
+  return { payload_json: m.text, updated_at: m.stamp, rev: m.rev, partsInStep: true, rowsMaster: true, commit: m.commit };
+}
+
+// ---- what a "nothing changed" answer reads --------------------------------------------------------------------------
+
+// Two statements for one batch. The head row, with its payload only when that is a commit record (the head row of a
+// document is a 60,000-character slice that says nothing here), and the line holding the document's own `updatedAt`.
+export function rowsGlanceStmts(db) {
+  return [
+    db.prepare(
+      `SELECT CASE WHEN substr(payload_json, 1, ${ROWS_HEAD_PREFIX.length}) = '${ROWS_HEAD_PREFIX}' THEN payload_json ELSE '' END AS commit_rec,
+              updated_at, rev
+       FROM edge_kv_store WHERE doc_key = ?1`
+    ).bind(ROW_SYNC_DOC_KEY),
+    db.prepare(
+      `SELECT kind, json FROM store_rows WHERE doc_key = ?1 AND bucket = '${B_TOP}' AND row_id = 'updatedAt'`
+    ).bind(ROW_SYNC_DOC_KEY)
+  ];
+}
+
+// What those two statements returned, as { commit, stamp, rev, docUpdatedAt }. Null unless the rows are the master and
+// the `updatedAt` line reads cleanly. `docUpdatedAt` is what a whole read answers a "nothing changed" with: the
+// document's own `updatedAt` when it has one, else the head row's stamp.
+export function rowsGlanceOf(headRow, updatedAtLine) {
+  if (!headRow) return null;
+  const commit = String(headRow.commit_rec || '');
+  if (!isRowsHead(commit) || !parseCommit(commit)) return null;
+  const stamp = String(headRow.updated_at || '');
+  let docUpdatedAt = stamp;
+  if (updatedAtLine) {
+    if (Number(updatedAtLine.kind) !== KIND_VALUE) return null;
+    let val = null;
+    try { val = JSON.parse(String(updatedAtLine.json)); } catch (_) { return null; }
+    if (val) docUpdatedAt = String(val);
+  }
+  return { commit, stamp, rev: Number(headRow.rev || 0), docUpdatedAt };
 }
 
 // Writes the document `jsonStr` (stamp `updatedAt`) to a store whose head row is a commit record: the head row and

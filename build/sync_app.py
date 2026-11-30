@@ -123,6 +123,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_row_sync_edge.mjs", "node"),           # row sync: changed entries only, index rebuilds itself, RLS, live entries without edit history
     ("isabi-app", "build/verify_row_sync_e2e.mjs", "node"),          # row sync in the browser against the real Edge code: partial reads, own save, conflict, fallback
     ("isabi", "build/verify_row_store_edge.mjs", "node"),          # row store: one entry per row, exact, switch-over and fallback, damaged rows, an id listed twice, Owner notice
+    ("isabi", "build/verify_sync_unchanged_edge.mjs", "node"),     # "nothing changed" answered from the head row and a key: equal to the whole read on every ask, what ends a key, never for a ticket or the demo
     ("isabi-app", "build/verify_sync_health_notice.mjs", "node"),    # Owner notice: Sync Health line and Reset (EN/AR/FR)
     ("isabi-app", "build/verify_repeated_ids_local.py", "python"),   # local server: a whole save that lists an id twice stores it once
     ("isabi", "build/verify_row_store_tools.py", "python"),       # build scripts read a store kept as rows, never swap a document over it; the switch-over command

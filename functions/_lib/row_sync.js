@@ -576,6 +576,15 @@ export async function readRowMeta(db) {
   return normMeta(await metaStmt(db).first());
 }
 
+// The same read as a statement for a caller's own batch, and its row as readRowMeta returns it.
+export function rowMetaStmt(db) {
+  return metaStmt(db);
+}
+
+export function rowMetaOf(row) {
+  return normMeta(row);
+}
+
 // Statements that apply [[set, id, hash, deleted, vis]] lines at the revision the meta row holds, only while the meta
 // row carries `anchor` (and, when `rev` is given, that revision), so a batch that lost its turn writes nothing.
 // A line that changes keeps what decided its visibility before (`pvis`, one stub per line of text) and the revision
