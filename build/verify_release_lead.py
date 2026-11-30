@@ -31,7 +31,7 @@ import verify_release_batch as V  # noqa: E402
 
 check, git, tick, quiet, raises, put, text = V.check, V.git, V.tick, V.quiet, V.raises, V.put, V.text
 ENV_KEYS = ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.BATCH_LOG_ENV,
-            RB.LEAD_RESULT_ENV, V.NOW, V.LIVE, *V.IDENT)
+            RB.LEAD_RESULT_ENV, RB.SYNC_TELEMETRY_ENV, V.NOW, V.LIVE, *V.IDENT)
 
 
 def ids(batch: dict, key: str = "entries") -> list[str]:
@@ -99,16 +99,24 @@ def main() -> int:  # noqa: PLR0915
             gate_limits.add(env.get(RB.LEAD_GATE_TIMEOUT_ENV, ""))
             gate_limits.add("unbuffered" if env.get("PYTHONUNBUFFERED") == "1" else "buffered")
             log.write_text(f"$ {' '.join(unit['argv'])}\nfirst line\nlast line of {key}\n", encoding="utf-8")
-            for k in list(fail):
-                if k in key and fail[k] > 0:
-                    fail[k] -= 1
-                    if key == "sync" and extra.get("tick_sync_s"):
-                        tick(int(extra["tick_sync_s"]))
-                    return 1
-            app = cwd.parent / "isabi-app"
             if key == "sync":
                 if extra.get("tick_sync_s"):
                     tick(int(extra["tick_sync_s"]))
+                tel_path = env.get(RB.SYNC_TELEMETRY_ENV)
+                if tel_path:
+                    if extra.get("bad_sync_telemetry"):
+                        pathlib.Path(tel_path).write_text("{bad json", encoding="utf-8")
+                    else:
+                        pathlib.Path(tel_path).write_text(json.dumps({
+                            "syncTiers": {"i18n": 1.4, "unit": 18.2, "light_browser": 420.5, "slot": 890.0, "speed": 310.3},
+                            "gateSecsTop": {"isabi-app/build/verify_page_proportions.mjs": 412.6, "isabi-app/build/verify_speed_budget.mjs": 310.3},
+                        }), encoding="utf-8")
+            for k in list(fail):
+                if k in key and fail[k] > 0:
+                    fail[k] -= 1
+                    return 1
+            app = cwd.parent / "isabi-app"
+            if key == "sync":
                 ver = RB.shell_ver_of((app / "sw.js").read_bytes())
                 body = text(app / "sw.js")
                 (cwd / "app").mkdir(exist_ok=True)
@@ -190,9 +198,17 @@ def main() -> int:  # noqa: PLR0915
               "isabi-mfg-v19.6.101" in git(seed, "show", "origin/main:app/sw.js"),
               "isabi main carries the synced bundle in one commit that names the batch")
         rec = [json.loads(ln) for ln in batch_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        lead_log_dir = RL.git_dir(D) / RB.LEAD_LOG_DIR
         check(len(rec) == 1 and rec[0]["version"] == "19.6.101" and rec[0]["changes"] == 6 and rec[0]["cap"] == 6
               and {"sync", "deploy", "main:desktop", "done"} <= set(rec[0]["secs"]) and rec[0]["holder"] == "driver",
               "the batch log keeps one line for the batch: version, changes, and the time of each step")
+        check((rec[0].get("syncTiers") or {}).get("slot") == 890.0
+              and list((rec[0].get("gateSecsTop") or {}).items()) == [
+                  ("isabi-app/build/verify_page_proportions.mjs", 412.6),
+                  ("isabi-app/build/verify_speed_budget.mjs", 310.3),
+              ]
+              and not list(lead_log_dir.glob("*-sync-telemetry.json")),
+              "the batch log records syncTiers and gateSecsTop from sync_app.py and cleans up the telemetry sidecar")
         check(not (RL.git_dir(D) / RB.LEAD_FILE).exists() and RB.poll_once(S[0], p[6]["id"])[0] == "TURN",
               "nothing of the finished batch is left in the leader's worktree; the next change can lead")
 
@@ -253,6 +269,65 @@ def main() -> int:  # noqa: PLR0915
         (state, msg), out = said(RB.lead, D, holder="driver")
         check(state == "SHIPPED" and keys(n2)[:2] == [f"gates:{ga}", f"gates:{ga}"] and "on try 2" in out,
               "a gate that passes on its second run counts as passed, and the output says so")
+
+        # 4b. sync telemetry persists across a resumed lead (deploy fails then succeeds), and corrupt JSON degrades cleanly
+        r_res = [join(1, "r_res")]
+        fail["deploy"] = 1
+        tick()
+        (st_res1, _), _ = said(RB.lead, D, holder="driver")
+        (st_res2, _), _ = said(RB.lead, D)
+        rec_after_res = [json.loads(ln) for ln in batch_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        check(st_res1 == "FAILED" and st_res2 == "SHIPPED"
+              and (rec_after_res[-1].get("gateSecsTop") or {}).get("isabi-app/build/verify_page_proportions.mjs") == 412.6,
+              "syncTiers and gateSecsTop survive a resumed lead when deploy fails and retries without re-running sync")
+        r_bad = [join(1, "r_bad")]
+        extra["bad_sync_telemetry"] = True
+        tick()
+        try:
+            (st_bad, _), _ = said(RB.lead, D, holder="driver")
+        finally:
+            extra.pop("bad_sync_telemetry", None)
+        rec_after_bad = [json.loads(ln) for ln in batch_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        check(st_bad == "SHIPPED"
+              and rec_after_bad[-1].get("syncTiers") == {}
+              and rec_after_bad[-1].get("gateSecsTop") == {}
+              and not list((RL.git_dir(D) / RB.LEAD_LOG_DIR).glob("*-sync-telemetry.json")),
+              "corrupt sync telemetry JSON degrades gracefully to empty dicts without failing lead")
+
+        # 4b-extra. direct _read_sync_telemetry filtering/cap (<=50) and --from deploy clearing failed-sync telemetry
+        tel_filter_path = tmp / "tel-filter.json"
+        tel_filter_path.write_text(json.dumps({
+            "syncTiers": {"unit": 4.24, "neg": -1, "flag": True, "bad": "x"},
+            "gateSecsTop": {**{f"g{i:02d}": float(i) for i in range(30)}, "neg": -3, "bool": False, "nan_str": "NaN"},
+        }), encoding="utf-8")
+        f_tiers, f_top = RB._read_sync_telemetry(tel_filter_path)
+        check(
+            not tel_filter_path.exists()
+            and f_tiers == {"unit": 4.2}
+            and len(f_top) == 30
+            and list(f_top.items())[0] == ("g29", 29.0)
+            and "neg" not in f_top and "bool" not in f_top,
+            "_read_sync_telemetry filters invalid types/negatives, preserves up to 50 entries, and deletes sidecar",
+        )
+        V.feature(S[0], "wt/s_from_dep", {"functions/s_fd.js": "// fd\n"})
+        tick()
+        quiet(RB.join, S[0], holder="session 1", summary="site fd", site_branch="wt/s_from_dep")
+        fail["sync"] = 1
+        tick()
+        (st_fd1, _), _ = said(RB.lead, D, holder="driver")
+        lead_mid = RB._local_json(D, RB.LEAD_FILE)
+        fail.pop("sync", None)
+        (st_fd2, _), _ = said(RB.lead, D, from_step="deploy")
+        rec_after_fd = [json.loads(ln) for ln in batch_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        check(
+            st_fd1 == "FAILED"
+            and bool(lead_mid.get("gateSecsTop"))
+            and st_fd2 == "SHIPPED"
+            and rec_after_fd[-1].get("syncTiers") == {}
+            and rec_after_fd[-1].get("gateSecsTop") == {}
+            and "sync" not in (rec_after_fd[-1].get("secs") or {}),
+            "lead --from deploy after a failed sync clears failed-sync telemetry and stale sync secs",
+        )
 
         # 5. the leader drops the change whose gate fails: every step runs again for the smaller batch
         x = join(1, "x1", gates=(ga,))

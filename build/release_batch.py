@@ -99,6 +99,7 @@ import argparse
 import ast
 import datetime as dt
 import json
+import math
 import os
 import re
 import shlex
@@ -2730,6 +2731,7 @@ LEAD_FROM = ("gates", "main", "sync", "deploy", "push")   # lead --from: the ste
 # slot. The leader goes next but never interrupts a running suite (a speed run takes 10 to 20 minutes), so lead allows
 # each gate this long instead (sync_app.py reads ISABI_GATE_TIMEOUT_S; a value the caller already set is kept).
 LEAD_GATE_TIMEOUT_ENV, LEAD_GATE_TIMEOUT_S = "ISABI_GATE_TIMEOUT_S", 1800
+SYNC_TELEMETRY_ENV = "ISABI_SYNC_TELEMETRY_OUT"
 # A named gate is a check: build/verify_*, build/audit_* or build/check_* (in a subfolder too). Never a script that
 # releases, deploys, syncs, seeds or pushes: with the release lock held by this worktree, `deploy_cloudflare.py` named
 # as a "gate" would take the batch live before its checks ran, and `release_lock.py release` would free the lock.
@@ -2917,6 +2919,42 @@ def _log_batch(rec: dict) -> None:
         pass
 
 
+def _read_sync_telemetry(path: Path) -> tuple[dict[str, float], dict[str, float]]:
+    """Read and clean up sync_app.py telemetry JSON; never raises on missing or malformed files."""
+    raw: object = None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        raw = None
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if not isinstance(raw, dict):
+        return {}, {}
+    tiers: dict[str, float] = {}
+    raw_tiers = raw.get("syncTiers")
+    if isinstance(raw_tiers, dict):
+        for k, v in raw_tiers.items():
+            if len(tiers) >= 10:
+                break
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                if math.isfinite(fv) and fv >= 0.0:
+                    tiers[k] = round(fv, 1)
+    top_items: list[tuple[str, float]] = []
+    raw_top = raw.get("gateSecsTop")
+    if isinstance(raw_top, dict):
+        for k, v in raw_top.items():
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                if math.isfinite(fv) and fv >= 0.0:
+                    top_items.append((k, fv))
+    top_items.sort(key=lambda item: (-round(item[1], 1), -item[1], item[0]))
+    return tiers, {k: round(v, 1) for k, v in top_items[:50]}
+
+
 def _step_minutes(secs: dict) -> str:
     by: dict[str, float] = {}
     for key, v in secs.items():
@@ -3034,11 +3072,21 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     if not same:
         if st.get("lockId") == batch["lockId"] and st.get("done"):
             say("[lead] the batch changed since the last run here (a drop, or a commit on the batch branch): every step runs again.")
-        st = {"lockId": batch["lockId"], "entries": ids, "heads": heads, "done": [], "secs": {}, "startedAt": RL._iso(RL._now())}
+        st = {"lockId": batch["lockId"], "entries": ids, "heads": heads, "done": [], "secs": {},
+              "syncTiers": {}, "gateSecsTop": {}, "startedAt": RL._iso(RL._now())}
     if from_step:
         first = LEAD_STEPS.index(from_step)
+        prev_done = set(st.get("done") or [])
         st["done"] = [u["key"] for u in units if LEAD_STEPS.index(u["step"]) < first]
         st["byHand"] = from_step
+        secs_map = st.setdefault("secs", {})
+        for u in units:
+            if LEAD_STEPS.index(u["step"]) >= first:
+                secs_map.pop(u["key"], None)
+        if first <= LEAD_STEPS.index("sync") or "sync" not in prev_done:
+            st["syncTiers"] = {}
+            st["gateSecsTop"] = {}
+            secs_map.pop("sync", None)
         if first > LEAD_STEPS.index("commit"):
             st["siteAfterCommit"] = heads["site"]
     _write_local_json(cwd, LEAD_FILE, st)
@@ -3086,9 +3134,18 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     unit["cwd"], unit["argv"] = _gate_command(unit["gate"], cwd, app)
             except BatchError as exc:
                 ok, note = False, str(exc)
+            sync_tel: Path | None = None
+            unit_env = env
+            if key == "sync":
+                sync_tel = logs / f"{tag}-{i:02d}-sync-telemetry.json"
+                try:
+                    sync_tel.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                unit_env = {**env, SYNC_TELEMETRY_ENV: str(sync_tel)}
             rc = 0
             while ok:
-                rc = _lead_exec(unit, log, env, cwd)
+                rc = _lead_exec(unit, log, unit_env, cwd)
                 if rc == 0 or not unit.get("retry") or tries > retries:
                     break
                 say(f"[lead] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
@@ -3097,10 +3154,15 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 except OSError:
                     pass
                 tries += 1
+            if sync_tel is not None:
+                s_tiers, s_top = _read_sync_telemetry(sync_tel)
+                st["syncTiers"] = s_tiers
+                st["gateSecsTop"] = s_top
             if ok and rc != 0:
                 ok, note = False, f"exit {rc}" + (" (over its time limit)" if rc == -9 else "")
         secs = round(time.monotonic() - t0, 1)
         if not ok:
+            st.get("secs", {}).pop(key, None)
             tail = []
             if log.is_file():
                 tail = [ln for ln in log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()][-30:]
@@ -3129,7 +3191,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     steps = _step_minutes(st["secs"])
     rec = {"at": RL._iso(RL._now()), "version": shell, "holder": batch.get("holder"), "pc": socket.gethostname(),
            "changes": len(ids), "cap": batch.get("cap"), "leftOut": len(batch.get("left_out") or []),
-           "secs": st["secs"], "totalSecs": round(total, 1), "startedAt": st.get("startedAt"), "byHand": st.get("byHand", "")}
+           "secs": st["secs"], "totalSecs": round(total, 1),
+           "syncTiers": st.get("syncTiers") or {}, "gateSecsTop": st.get("gateSecsTop") or {},
+           "startedAt": st.get("startedAt"), "byHand": st.get("byHand", "")}
     _log_batch(rec)
     return end("SHIPPED", f"batch {name} with {len(ids)} change{'s' if len(ids) != 1 else ''} is live and on both mains; the "
                           f"release lock is free. Steps took {total / 60:.1f} min ({steps}).",
