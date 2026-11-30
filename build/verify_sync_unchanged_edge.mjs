@@ -15,7 +15,9 @@
 //      company's save (the seat's document is the same, the key is a new one), each of the overlay's three inputs
 //      changed under the same stamp, the seat's own rights, the role policies, the index line's switch.
 //   5. A key holds only for the etag it was issued with, the seat it was issued to, the shape of the request, and
-//      for MFG_UNCHANGED_KEY_MAX_AGE_MIN minutes; the short answer never hands out a newer key.
+//      for less than MFG_UNCHANGED_KEY_MAX_AGE_MIN minutes; the short answer never hands out a newer key and
+//      carries no field the whole read's answer does not. A seat's record changing where no answer shows it
+//      (a face enrolled, a PIN re-hashed) ends no key, so no other seat can tell it happened.
 //   6. Never the short way: a build ticket, the demo header, an ask that carries a comparison result, a document at
 //      the head again (restore_document), a malformed key.
 //   7. A read the short way cannot make (the index tables gone) falls through to the whole read.
@@ -221,11 +223,12 @@ async function makeWorld() {
     return { status: res.status, json: await res.json() };
   }
   async function ticketRead(body) {
+    const from = d1.log.length;
     const res = await handleSync(
       new Request('https://example.test/app/api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': SHELL }, body: JSON.stringify(body) }),
       env, TICKET, body, { waitUntil() {} }
     );
-    return { status: res.status, json: await res.json() };
+    return { status: res.status, json: await res.json(), ran: d1.log.slice(from) };
   }
   const head = () => d1.one("SELECT payload_json, updated_at, rev FROM edge_kv_store WHERE doc_key = 'mfg_web_store'");
   // A save as an older device sends it (changed entries only, or the whole document).
@@ -242,13 +245,17 @@ async function makeWorld() {
 // ---- a device, as the app asks ---------------------------------------------------------------------------------------
 // shape 'row': row sync and lighter entries (today's shell); 'trails': lighter entries only (a page that stopped
 // asking for partial answers); 'plain': neither (`?rowsync=0`).
+// An answer without its key: the short answer and the whole read must agree on every other field, in order.
 const strip = j => {
   const c = Object.assign({}, j);
   delete c.unchangedKey;
-  delete c.viaUnchangedKey;
   return JSON.stringify(c);
 };
 const isEntryRead = e => /FROM store_rows WHERE doc_key = \?1$/.test(e.sql) || /doc_key LIKE/.test(e.sql) || /FROM store_row_index/.test(e.sql);
+// The short answer is told from the whole read by what was run for it, not by anything in it (the two answers carry
+// the same fields): the whole read always reads the stored document's rows, the short answer never does.
+const shortWay = (json, ran, sentKey) => Boolean(json && json.notModified === true && sentKey && ran.filter(isEntryRead).length === 0);
+const isShort = r => shortWay(r.json, r.ran, true);
 const SHORT_STATEMENTS = 6;
 
 let pass = 0;
@@ -282,23 +289,28 @@ class Device {
     if (mutate) mutate(body);
     const res = await this.w.api('sync', { token: this.token, body, headers });
     const j = res.json || {};
-    const short = j.viaUnchangedKey === true;
+    const short = shortWay(j, res.ran, body.ifUnchangedKey);
     tally.asks += 1;
     const entryReads = res.ran.filter(isEntryRead).length;
     const chars = res.ran.reduce((n, e) => n + e.chars, 0);
     let twinJson = null;
+    let twinCold = false;
     if (twin && body.ifUnchangedKey) {
       const tBody = JSON.parse(JSON.stringify(body));
       delete tBody.ifUnchangedKey;
+      // The twin reads the store from the database, never from the copy this process holds in memory: that copy is
+      // matched on the head row alone, as the key is, and would agree with the short answer whatever the rows held.
+      forgetRowStoreMemo();
       const tRes = await this.w.api('sync', { token: this.token, body: tBody, headers });
       twinJson = tRes.json || {};
+      twinCold = tRes.ran.some(e => /FROM store_rows WHERE doc_key = \?1$/.test(e.sql));
       tally.longAsks += 1;
       tally.longChars += tRes.ran.reduce((n, e) => n + e.chars, 0);
       if (short) {
         tally.short += 1;
         tally.shortEntryReads += entryReads;
         tally.shortChars += chars;
-        if (twinJson.viaUnchangedKey || strip(j) !== strip(twinJson)) tally.twinDiff.push({ dev: this.name, short: strip(j), long: strip(twinJson) });
+        if (!twinCold || strip(j) !== strip(twinJson)) tally.twinDiff.push({ dev: this.name, twinCold, short: strip(j), long: strip(twinJson) });
       } else if (strip(j) !== strip(twinJson) && !j.rowDelta && !twinJson.rowDelta) {
         // Not the short way: the key changed nothing about the answer. (An answer with changed entries is settled
         // into the device's copy below and cannot be asked for twice; its twin is compared by etag.)
@@ -323,7 +335,7 @@ class Device {
       this.kg.takeEtag(j.etag);
       this.kg.note(j);
     }
-    return { json: j, short, kind: j.notModified ? 'notModified' : (j.rowDelta ? 'partial' : 'whole'), ran: res.ran, entryReads, chars, twin: twinJson, req: body };
+    return { json: j, short, kind: j.notModified ? 'notModified' : (j.rowDelta ? 'partial' : 'whole'), ran: res.ran, entryReads, chars, twin: twinJson, twinCold, req: body };
   }
 }
 
@@ -399,7 +411,7 @@ const ALL = [owner, wtc, bbc, wtcTrails, wtcPlain];
   ok('2d. from six statements in one batch, none of them reading an entry or the index',
     second.ran.filter(e => !/auth_sessions|FROM users WHERE id|role_tab_policies|doc_key = 'mfg_web_store' LIMIT 1|SELECT 1 AS ok/.test(e.sql)).length === SHORT_STATEMENTS && second.entryReads === 0,
     second.ran.map(e => e.sql.slice(0, 90)));
-  ok('2e. the same ask without the key reads the entries (the whole read)', second.twin && second.twin.notModified === true && second.twin.viaUnchangedKey === undefined);
+  ok('2e. the same ask without the key reads every entry from the database (the whole read)', second.twin && second.twin.notModified === true && second.twinCold === true);
   ok('2f. the two answers are the same, field for field', strip(second.json) === strip(second.twin), { s: strip(second.json), l: strip(second.twin) });
   ok('2g. the short answer carries what a device needs: etag, the document\'s updatedAt, where the index stands',
     second.json.etag === first.json.etag && second.json.updatedAt === first.json.docs[DOC_KEY].updatedAt && second.json.rowSyncV1 === true
@@ -428,10 +440,11 @@ console.log('\n[3. A device that sends no key]');
   await old.ask();
   const body = { op: 'get_mfg', doc: DOC_KEY, ifNoneMatchEtag: old.kg.etag(), noTrails: true };
   const res = await W.api('sync', { token: W.tok.wtc, body });
-  ok('3a. an etag alone is answered the long way, as before', res.json.notModified === true && res.json.viaUnchangedKey === undefined && res.ran.filter(isEntryRead).length >= 0 && res.json.etag === old.kg.etag());
+  ok('3a. an etag alone is answered the long way, as before', res.json.notModified === true && res.ran.filter(isEntryRead).length > 0 && res.json.etag === old.kg.etag());
   ok('3b. the long answer offers a key', typeof res.json.unchangedKey === 'string');
   const legacy = await W.api('sync', { token: W.tok.wtc, body: { op: 'get_mfg', doc: DOC_KEY } });
   ok('3c. an ask with nothing gets the whole document', Boolean(legacy.json.docs && legacy.json.docs[DOC_KEY]) && legacy.json.notModified === undefined);
+  ok('3d. no answer carries a field the whole read did not have before, beyond the key itself', !('viaUnchangedKey' in res.json) && !('viaUnchangedKey' in legacy.json));
 }
 
 console.log('\n[4. What ends a key]');
@@ -476,6 +489,11 @@ console.log('\n[4. What ends a key]');
   r = await allShort();
   ok('4i. a seat\'s lock setting changed: no short answer', r.every(a => !a.short), r.map(a => [a.kind, a.short]));
   await settle();
+  // A seat's record changed in a way no answer shows (a face enrolled, a PIN re-hashed at sign-in): such a write does
+  // not restamp the store, and before keys no other seat could tell it had happened. It must not end anyone's key.
+  W.d1.run("UPDATE users SET payload_json = ? WHERE id = 'u8'", JSON.stringify({ face_enrolled_at: '2026-11-30T09:00:00Z', pin_hash: 'p'.repeat(64) }));
+  r = await allShort();
+  ok('4i2. another seat\'s record changed where no answer shows it: every key stands, so no seat can tell', r.every(a => a.short), r.map(a => [a.kind, a.short]));
   W.d1.run("INSERT INTO alert_rules (id, kind, payload_json, updated_at) VALUES ('ar-gate-1', 'custom', ?, '2026-11-30T00:00:00.000Z')", JSON.stringify({ id: 'ar-gate-1', company: 'WTC', metric: 'till', updated_at: '2026-11-30T00:00:00.000Z' }));
   r = await allShort();
   ok('4j. an alert rule added: no short answer; the seats that see it are handed it', r.every(a => !a.short) && r[0].kind !== 'notModified' && r[1].kind !== 'notModified', r.map(a => [a.kind, a.short]));
@@ -526,24 +544,24 @@ console.log('\n[5. What a key is bound to]');
     return W.api('sync', { token, body: b });
   };
   const same = await send(W.tok.wtc, () => {});
-  ok('5a. the ask repeated as it was: the short answer', same.json.viaUnchangedKey === true);
+  ok('5a. the ask repeated as it was: the short answer', isShort(same));
   const otherEtag = await send(W.tok.wtc, b => { b.ifNoneMatchEtag = b.ifNoneMatchEtag.replace(/.$/, c => (c === '0' ? '1' : '0')); });
-  ok('5b. the key with another etag: the whole read, and the document', otherEtag.json.viaUnchangedKey === undefined && otherEtag.json.notModified === undefined);
+  ok('5b. the key with another etag: the whole read, and the document', !isShort(otherEtag) && otherEtag.json.notModified === undefined);
   const otherSeat = await send(W.tok.bbc, () => {});
   ok('5c. the key and etag of one seat sent by another: the whole read of that seat\'s own document',
-    otherSeat.json.viaUnchangedKey === undefined && otherSeat.json.notModified === undefined && !JSON.stringify(otherSeat.json).includes('ZzCust 3'));
+    !isShort(otherSeat) && otherSeat.json.notModified === undefined && !JSON.stringify(otherSeat.json).includes('ZzCust 3'));
   const otherShape = await send(W.tok.wtc, b => { delete b.rowSync; });
-  ok('5d. the key under another request shape: the long way', otherShape.json.viaUnchangedKey === undefined);
+  ok('5d. the key under another request shape: the long way', !isShort(otherShape));
   const noTrailsOff = await send(W.tok.wtc, b => { delete b.noTrails; });
-  ok('5e. the key without "lighter entries": the long way (the document then carries history)', noTrailsOff.json.viaUnchangedKey === undefined && noTrailsOff.json.notModified === undefined);
+  ok('5e. the key without "lighter entries": the long way (the document then carries history)', !isShort(noTrailsOff) && noTrailsOff.json.notModified === undefined);
   const bad = [];
   for (const k of ['', 'u1', 'u1..', 'u2.' + base.ifUnchangedKey.slice(3), base.ifUnchangedKey + '0', base.ifUnchangedKey.toUpperCase(), 12345, null, { a: 1 }, ['u1']]) {
     const r = await send(W.tok.wtc, b => { b.ifUnchangedKey = k; });
-    bad.push(r.status === 200 && r.json.notModified === true && r.json.viaUnchangedKey === undefined);
+    bad.push(r.status === 200 && r.json.notModified === true && !isShort(r));
   }
   ok('5f. a malformed key is simply not a key: the long way, the same answer', bad.every(Boolean), bad);
   const flipped = await send(W.tok.wtc, b => { b.ifUnchangedKey = b.ifUnchangedKey.replace(/.$/, c => (c === '0' ? '1' : '0')); });
-  ok('5g. one character of the key changed: the long way', flipped.json.notModified === true && flipped.json.viaUnchangedKey === undefined);
+  ok('5g. one character of the key changed: the long way', flipped.json.notModified === true && !isShort(flipped));
 
   // Age.
   const issuedAt = Date.now();
@@ -551,15 +569,15 @@ console.log('\n[5. What a key is bound to]');
   tick((MFG_UNCHANGED_KEY_MAX_AGE_MIN - 1) * MIN);
   const young = await wtc.ask();
   ok(`5h. ${MFG_UNCHANGED_KEY_MAX_AGE_MIN - 1} minutes on, the key is still honoured and still the same key`, young.short && wtc.kg.key() === k0);
-  tick(3 * MIN);
+  tick(1 * MIN);
   const aged = await wtc.ask();
-  ok(`5i. past ${MFG_UNCHANGED_KEY_MAX_AGE_MIN} minutes it is not: the whole read answers, with a key of the new minute`,
-    !aged.short && aged.kind === 'notModified' && wtc.kg.key() !== k0 && Date.now() - issuedAt > MFG_UNCHANGED_KEY_MAX_AGE_MIN * MIN, { k0, k1: wtc.kg.key() });
+  ok(`5i. at ${MFG_UNCHANGED_KEY_MAX_AGE_MIN} minutes it is not: the whole read answers, with a key of the new minute`,
+    !aged.short && aged.kind === 'notModified' && wtc.kg.key() !== k0 && Date.now() - issuedAt === MFG_UNCHANGED_KEY_MAX_AGE_MIN * MIN, { k0, k1: wtc.kg.key() });
   const fresh = await wtc.ask();
   ok('5j. the new key is honoured', fresh.short);
   const future = `${MFG_UNCHANGED_KEY_VER}.${(Math.floor(Date.now() / MIN) + 30).toString(36)}.${wtc.kg.key().split('.')[2]}`;
   const fut = await send(W.tok.wtc, b => { b.ifNoneMatchEtag = wtc.kg.etag(); b.ifUnchangedKey = future; });
-  ok('5k. a key dated ahead of the clock is not honoured', fut.json.viaUnchangedKey === undefined);
+  ok('5k. a key dated ahead of the clock is not honoured', !isShort(fut));
 }
 
 console.log('\n[6. Never the short way]');
@@ -567,15 +585,15 @@ console.log('\n[6. Never the short way]');
   for (const d of ALL) { await d.ask(); await d.ask(); }
   const req = (await owner.ask()).req;
   const tk = await W.ticketRead(JSON.parse(JSON.stringify(req)));
-  ok('6a. a build ticket sending a seat\'s etag and key: the whole read', tk.json.viaUnchangedKey === undefined);
+  ok('6a. a build ticket sending a seat\'s etag and key: the whole read', !isShort(tk));
   const demo = await W.api('sync', { token: W.tok.owner, body: JSON.parse(JSON.stringify(req)), headers: { 'X-ISABI-Demo': '1' } });
-  ok('6b. the demo header: never short, and no key issued', demo.json.viaUnchangedKey === undefined && demo.json.unchangedKey === undefined, Object.keys(demo.json));
+  ok('6b. the demo header: never short, and no key issued', !isShort(demo) && demo.json.unchangedKey === undefined, Object.keys(demo.json));
   const audit = JSON.parse(JSON.stringify(req));
   audit.rowSync = Object.assign({}, audit.rowSync, { auditResult: { epoch: audit.rowSync.epoch, rev: audit.rowSync.rev, ok: true, rows: 1, bad: 0, sample: '' } });
   const withAudit = await W.api('sync', { token: W.tok.owner, body: audit });
-  ok('6c. an ask that carries a comparison result is read whole, and the result is noted', withAudit.json.viaUnchangedKey === undefined && withAudit.json.rowAuditNoted === true && withAudit.json.notModified === true);
+  ok('6c. an ask that carries a comparison result is read whole, and the result is noted', !isShort(withAudit) && withAudit.json.rowAuditNoted === true && withAudit.json.notModified === true);
   const get = await W.api('sync', { token: W.tok.owner, method: 'GET' });
-  ok('6d. a GET (no body, so no key) reads whole', Boolean(get.json.docs) && get.json.viaUnchangedKey === undefined);
+  ok('6d. a GET (no body, so no key) reads whole', Boolean(get.json.docs) && !isShort(get));
 
   // A document at the head again.
   const restored = await W.ticketAction('restore_document');
@@ -591,7 +609,7 @@ console.log('\n[6. Never the short way]');
     const b = ALL[i].body().body;
     b.ifUnchangedKey = kept[i];
     const r = await W.api('sync', { token: ALL[i].token, body: b });
-    if (r.json.viaUnchangedKey) stale += 1;
+    if (isShort(r)) stale += 1;
   }
   ok('6f. switched over again: keys from before the document came back are worth nothing', cut2.json.ok === true && isRowsHead(W.head().payload_json) && stale === 0, { stale });
   for (const d of ALL) { await d.ask(); await d.ask(); }
@@ -694,7 +712,7 @@ console.log('\n[Totals]');
   ok('T1. over the whole gate: no short answer differed from the whole read made beside it', tally.twinDiff.length === 0, tally.twinDiff.slice(0, 3));
   const perShort = Math.round(tally.shortChars / Math.max(1, tally.short));
   const perLong = Math.round(tally.longChars / Math.max(1, tally.longAsks));
-  console.log(`  ${tally.asks} asks, ${tally.short} answered the short way; characters read from the database per ask: ${perShort} short, ${perLong} whole (most whole reads here found the store in the Worker's memory; check 2k reads it from the database)`);
+  console.log(`  ${tally.asks} asks, ${tally.short} answered the short way; characters read from the database per ask: ${perShort} short, ${perLong} whole (each whole read beside a short answer read the store from the database)`);
   const unexpected = errors.filter(e => !/could not be answered the short way|held for a document that changed|at odds with their commit record|is unreadable/.test(e));
   ok('T2. nothing unexpected was logged as an error', unexpected.length === 0, unexpected.slice(0, 5));
 }

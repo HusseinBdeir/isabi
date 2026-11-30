@@ -12220,7 +12220,9 @@ async function computeSyncDocEtag(docObj) {
 //   the head row (commit record, stamp, revision: every save moves all three with the lines, so together they name
 //     the stored text),
 //   the row index line's switch and anchor (what travels, and that the index describes that text),
-//   the three inputs of the overlay (alert rules, work schedules, the seats' lock settings) exactly as read,
+//   the three inputs of the overlay: the alert rules and the work schedules exactly as read (a save of either
+//     restamps the store, so every seat is told anyway), and of the seats table only what the overlay takes from it
+//     (overlayUsersKeyOf),
 //   the whole session as verified for this request, the shape of the request, and this deploy's versions,
 //   and the etag of the document the answer described.
 // The device sends the key back with that etag (`ifUnchangedKey` beside `ifNoneMatchEtag`). answerMfgUnchanged reads
@@ -12230,7 +12232,7 @@ async function computeSyncDocEtag(docObj) {
 // fails, a request that needs the whole read) falls through to the whole read, which answers exactly as it always
 // has and issues a fresh key. A device that sends no key is never answered this way.
 //
-// A key is honoured for MFG_UNCHANGED_KEY_MAX_AGE_MIN minutes from the minute it was issued, and the short answer
+// A key is honoured for less than MFG_UNCHANGED_KEY_MAX_AGE_MIN minutes from when it was issued, and the short answer
 // hands the same key back, never a newer one. So every device still takes the long way a few times an hour, and
 // whatever this digest might one day fail to cover (a deploy that changes a scoping rule and keeps the shell
 // version, lines damaged under an untouched head row) is put right within that time, not at the next save. The long
@@ -12238,7 +12240,7 @@ async function computeSyncDocEtag(docObj) {
 // (noteUnchangedKeyMiss).
 export const MFG_UNCHANGED_KEY_VER = 'u1';
 export const MFG_UNCHANGED_KEY_MAX_AGE_MIN = 15;
-const MFG_UNCHANGED_KEY_RE = /^u1\.([0-9a-z]{1,9})\.[0-9a-f]{32}$/;
+const MFG_UNCHANGED_KEY_RE = new RegExp(`^${MFG_UNCHANGED_KEY_VER}\\.([0-9a-z]{1,9})\\.[0-9a-f]{32}$`);
 
 async function sha256HexOf(text) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
@@ -12261,6 +12263,23 @@ function stableJsonOf(val) {
   return `{${parts.join(',')}}`;
 }
 
+// What the overlay takes from the seats table, row by row and in order: id, e-mail, seat_updated_at and the lock
+// setting, read exactly as overlayCanonicalSubStoresOnMfgDoc reads them. Nothing else of a seat's record is in the
+// key: a seat's own record changes without the store being restamped (a face enrolled, a PIN re-hashed at sign-in),
+// and a key that moved with it would tell every other seat that it had.
+function overlayUsersKeyOf(uRows) {
+  return (Array.isArray(uRows) ? uRows : []).map(ur => {
+    if (!ur) return null;
+    const pj = safeJsonParse(ur.payload_json, {});
+    return [
+      ur.id ? String(ur.id).trim() : '',
+      ur.email ? String(ur.email).trim().toLowerCase() : '',
+      String(ur.seat_updated_at || ''),
+      normalizeIdleLockMin(pj && pj.idle_lock_min)
+    ];
+  });
+}
+
 // A digest of everything a read's answer is built from besides the store's entries and the etag.
 //   head    { commit, stamp, rev } of the store as read
 //   keyed   { mode, docTs, hasReq, noTrails } (shapeMfgStoreRead)
@@ -12280,7 +12299,7 @@ async function mfgUnchangedBase(session, head, keyed, inputs) {
     stableJsonOf(session),
     inputs.arRows,
     inputs.wsRow ? String(inputs.wsRow.payload_json === undefined || inputs.wsRow.payload_json === null ? '' : inputs.wsRow.payload_json) : null,
-    inputs.uRows
+    overlayUsersKeyOf(inputs.uRows)
   ]));
 }
 
@@ -12296,9 +12315,10 @@ export async function mfgUnchangedKeyFor(base, etag, minute36) {
 function unchangedKeyLiveMinute(key, nowMs = Date.now()) {
   const m = typeof key === 'string' ? MFG_UNCHANGED_KEY_RE.exec(key) : null;
   if (!m) return '';
+  // Whole minutes since the minute of issue, so a key is honoured for less than the limit, never more. A key dated
+  // ahead of this machine's clock is not honoured either (the whole read answers and issues one dated here).
   const age = Math.floor(nowMs / 60000) - parseInt(m[1], 36);
-  // One minute of grace the other way: two machines' clocks.
-  return (age >= -1 && age <= MFG_UNCHANGED_KEY_MAX_AGE_MIN) ? m[1] : '';
+  return (age >= 0 && age < MFG_UNCHANGED_KEY_MAX_AGE_MIN) ? m[1] : '';
 }
 
 function unchangedKeyRequest(request, session, body) {
@@ -12342,8 +12362,8 @@ async function answerMfgUnchanged(db, request, session, body) {
       resp.rowSync = { epoch: meta.epoch, rev: meta.rev, scope: sessionScopeSig(session, [String(DEPLOYED_SHELL_VER || ''), elide ? 1 : 0]) };
     }
     if (elide) resp.trailsOnDemand = true;
+    // The same key again, never a newer one: its age keeps counting from the whole read that issued it.
     resp.unchangedKey = sent.key;
-    resp.viaUnchangedKey = true;
     return resp;
   } catch (err) {
     console.error(`[sync] "nothing changed" could not be answered the short way: ${String((err && err.message) || err).slice(0, 200)}`);
