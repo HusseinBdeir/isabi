@@ -24486,7 +24486,7 @@
     const endIso = _rowEndIso(row);
     if (crKey === 'employments' || crKey === 'staff_assignments') {
       if (!row._prev_status) row._prev_status = row.status || 'Current';
-      row.status = 'Ended';
+      row.status = (endIso && endIso >= todayISO()) ? 'Current' : 'Ended';
     } else if (crKey === 'recurring_expenses') {
       if (!row._prev_status) row._prev_status = row.status || 'In Force';
       row.status = (endIso && endIso >= todayISO()) ? 'In Force' : 'Ended';
@@ -24499,7 +24499,8 @@
   function _applyReopenStatus(crKey, row) {
     if (!row) return;
     if (crKey === 'employments' || crKey === 'staff_assignments') {
-      row.status = row._prev_status || 'Current';
+      const rStart = String(row.start_date || row.date || '').slice(0, 10);
+      row.status = (rStart && rStart > todayISO()) ? 'Scheduled' : (row._prev_status && !/^ended$/i.test(row._prev_status) ? row._prev_status : 'Current');
     } else if (crKey === 'recurring_expenses') {
       row.status = row._prev_status || 'In Force';
     } else if (typeof row.status === 'string' && /^(ended|closed|historical)$/i.test(row.status.trim())) {
@@ -33362,6 +33363,26 @@
       whatFn: p => `Reads every single-truck Sales and Raw Material ticket of the last <b>${fmtNum(p.lookback_days, 0)}</b> days whose agreement prices a leg Per Truck Load, and lists any material or haulage line above <b>${fmtNum(p.multiple_x, 1)}x</b> that rate. Critical once the amount above the rate reaches <b>$${fmtNum(p.crit_usd, 0)}</b>.`,
       threshFn: p => `${fmtNum(p.lookback_days, 0)} days · Above ${fmtNum(p.multiple_x, 1)}x the Per Truck rate · Crit >= $${fmtNum(p.crit_usd, 0)}`,
       previewFn: () => 'Live example: A 29 m³ load on a $100 Per Truck Load haulage agreement that was charged $2,900 is listed at 29x; open the ticket and set the line back to Per Truck Load, or keep Per m³ if that was meant.'
+    },
+    {
+      id: 'S24',
+      code: '#35',
+      name: 'First-Hire 90-Day Probation Cliff Watchdog',
+      domain: 'Payroll & Workforce',
+      behavior: 'audit',
+      whereLabel: 'AI Sentinels & Contracts',
+      jumpView: 'sentinels',
+      sentinelId: 'S24',
+      lockedActive: false,
+      why: 'Under Lebanese labor practice, the 90-day initial probation window is the formal decision point before full notice and indemnity obligations vest. Catching active first-hire employees between days 75 and 90 prompts a timely confirm-or-end review without flagging rehired returnees or settled tenured staff.',
+      params: [
+        { key: 'start_day', label: 'Alert Window Start Day', def: 75, min: 30, max: 89, step: 1, unit: 'day' },
+        { key: 'probation_days', label: 'Probation Period Length', def: 90, min: 30, max: 180, step: 1, unit: 'days' },
+        { key: 'crit_days_left', label: 'Critical Days Remaining', def: 5, min: 0, max: 30, step: 1, unit: 'days' }
+      ],
+      whatFn: p => `Scans active first-hire employment contracts (initial Spell #1 only; excludes rehired returnees and past renewals beyond day ${fmtNum(p.probation_days, 0)}) and flags staff between day <b>${fmtNum(p.start_day, 0)}</b> and day <b>${fmtNum(p.probation_days, 0)}</b> of service. Turns critical once <b>${fmtNum(p.crit_days_left, 0)}</b> days or fewer remain.`,
+      threshFn: p => `First hire · Day ${fmtNum(p.start_day, 0)} to ${fmtNum(p.probation_days, 0)} · Crit <= ${fmtNum(p.crit_days_left, 0)}d left`,
+      previewFn: () => 'Live example: A new hire starting 86 days ago is flagged Critical with 5 days left in the 90-day probation window so HR and management can confirm retention before the cliff date.'
     }
   ];
 
@@ -36331,7 +36352,7 @@
       : allCustomRules.filter(cr => Boolean(scopedCaMetrics[cr.metric]));
     let indSentByRule = null;
 
-    const universalRuleIds = new Set(['S22', 'G_BACKDATE_NOTE', 'G_REPDATE_GAP', 'S8', 'S4', 'S1', 'S7', 'G_KIOSK_PUNCH', 'S13', 'G_VOID_REASON', 'S20']);
+    const universalRuleIds = new Set(['S22', 'G_BACKDATE_NOTE', 'G_REPDATE_GAP', 'S8', 'S4', 'S1', 'S7', 'G_KIOSK_PUNCH', 'S13', 'S24', 'G_VOID_REASON', 'S20']);
     const scopedBuiltInCatalog = isMfgScope
       ? ALERT_RULE_CATALOG
       : ALERT_RULE_CATALOG.filter(r => universalRuleIds.has(r.id));
@@ -37386,6 +37407,270 @@
     return outVal;
   }
 
+  function _addDaysIsoUtc(isoStr, deltaDays) {
+    const s = String(isoStr || '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '';
+    const d = new Date(s + 'T00:00:00Z');
+    if (Number.isNaN(d.getTime())) return '';
+    d.setUTCDate(d.getUTCDate() + Math.trunc(Number(deltaDays || 0)));
+    return d.toISOString().slice(0, 10);
+  }
+
+  let _probationSentinelCache = new Map();
+  function getFirstHireProbationSentinelData(opts = {}) {
+    if (!SEED || !SEED._recordsReady) {
+      return {
+        startDay: 75, probationDays: 90, critDaysLeft: 5, refTodayIso: todayISO(),
+        rows: [], flaggedCount: 0, critCount: 0, warnCount: 0,
+        totalActiveFirstSpellChecked: 0, totalMonthlyPkgUsd: null
+      };
+    }
+    ensureMultiIndustrySpineSeeded();
+    ensureStaffMembersSeeded();
+
+    const u = opts.user || activeUser();
+    const targetCo = String(opts.company || STATE.company || 'manufacturing-group');
+    const refTodayIso = String(opts.today || todayISO()).slice(0, 10);
+    const canSeeDollars = typeof canViewPayrollDollarAmounts === 'function' ? Boolean(canViewPayrollDollarAmounts(u)) : false;
+    const probationDays = Math.max(30, Math.round(Number(getAlertParam('S24', 'probation_days', 90)) || 90));
+    const startDay = Math.min(probationDays, Math.max(1, Math.round(Number(getAlertParam('S24', 'start_day', 75)) || 75)));
+    const rawCritLeft = Number(getAlertParam('S24', 'crit_days_left', 5));
+    const critDaysLeft = Math.max(0, Math.round(Number.isFinite(rawCritLeft) ? rawCritLeft : 5));
+
+    const allowedCos = allowedCompanyNames(u);
+    const offScope = isOfficialScopeActive(u);
+    const demoActive = isDemoScopeActive();
+    const fxRate = getLbpFxRate();
+    const recs = SEED.records || {};
+    const custRecs = (STATE && STATE.customRecords) ? STATE.customRecords : {};
+    const memoKey = [
+      SEED._customRev || 0, STATE._customRev || 0, STATE._indRev || 0, _GLOBAL_RATES_REV, _ALERT_RULES_REV,
+      targetCo, allowedCos.join(','), offScope ? 1 : 0, demoActive ? 1 : 0, canSeeDollars ? 1 : 0, fxRate,
+      refTodayIso, startDay, probationDays, critDaysLeft,
+      (recs.employments || []).length, (custRecs.employments || []).length,
+      (recs.staff_members || []).length, (custRecs.staff_members || []).length,
+      (recs.staff_assignments || []).length, (custRecs.staff_assignments || []).length,
+      (u && (u.id || u.email)) || '', String((u && u.role) || ''), String((u && u.book_scope) || '')
+    ].join('|');
+
+    if (!opts._noMemo && !opts.today && !window.__MFG_SPEED_CACHES_OFF && _probationSentinelCache.has(memoKey)) {
+      return _probationSentinelCache.get(memoKey);
+    }
+
+    const activeInd = (typeof getActiveIndustry === 'function' ? getActiveIndustry(targetCo) : 'Manufacturing') || 'Manufacturing';
+    const scopeKey = COMPANY_KEY_BY_NAME[targetCo] || targetCo;
+    const isDemoCoScope = scopeKey === DEMO_COMPANY_KEY;
+    const isIndustryScope = scopeKey.startsWith('industry:') || isDemoCoScope;
+    const indTarget = isDemoCoScope ? activeInd : (scopeKey.startsWith('industry:') ? scopeKey.slice(9) : '');
+    const buTarget = (!isIndustryScope && COMPANY_BU_MATCH[scopeKey]) ? COMPANY_BU_MATCH[scopeKey] : null;
+    const indCoSet = isIndustryScope
+      ? new Set(getCompanyCatalog().filter(c => (c.industry || 'Manufacturing') === indTarget).map(c => c.name))
+      : null;
+
+    const scopedSeedEmp = filterRecords(recs.employments || [], {
+      tableKey: 'employments', company: targetCo, user: u, ignorePeriod: true, ignoreSearch: true
+    });
+    const scopedById = new Map();
+    scopedSeedEmp.forEach(e => {
+      if (!e || e.voided || e.archived) return;
+      const eid = e.id != null ? String(e.id) : `se_${scopedById.size}`;
+      scopedById.set(eid, e);
+    });
+    (custRecs.employments || []).forEach(e => {
+      if (!e) return;
+      const eid = e.id != null ? String(e.id) : '';
+      if (e.voided || e.archived) {
+        if (eid) scopedById.delete(eid);
+        return;
+      }
+      if (!demoActive && e._demoSpineRow) return;
+      const rowInd = e._industry || (e.company ? getActiveIndustry(e.company) : 'Manufacturing');
+      if (activeInd === 'Manufacturing' && (e._multiIndustrySeed || (rowInd && rowInd !== 'Manufacturing'))) return;
+      if (activeInd !== 'Manufacturing' && rowInd && rowInd !== activeInd) return;
+      const cName = e.company ? canonCompany(e.company) : '';
+      if (buTarget && cName && cName !== buTarget) return;
+      if (indCoSet && cName && !indCoSet.has(cName)) return;
+      if (!isDemoCoScope && allowedCos && allowedCos.length && cName && !allowedCos.includes(cName)) return;
+      if (offScope && !isOfficialRecord(e, 'employments')) return;
+      if (eid) scopedById.set(eid, e);
+    });
+
+    const scopedEmpList = Array.from(scopedById.values());
+
+    // Index all non-voided employments in the active vertical to guard against earlier-BU spells/transfers.
+    const allVertEmpByStaff = new Map();
+    const seenAllEmpIds = new Set();
+    (recs.employments || []).concat(custRecs.employments || []).forEach(e => {
+      if (!e || e.voided || e.archived) return;
+      const eid = e.id != null ? String(e.id) : '';
+      if (eid && seenAllEmpIds.has(eid)) return;
+      if (eid) seenAllEmpIds.add(eid);
+      if (!demoActive && e._demoSpineRow) return;
+      const rowInd = e._industry || (e.company ? getActiveIndustry(e.company) : 'Manufacturing');
+      if (rowInd !== activeInd) return;
+      const sk = norm(e.staff || e.name || '');
+      if (!sk) return;
+      if (!allVertEmpByStaff.has(sk)) allVertEmpByStaff.set(sk, []);
+      allVertEmpByStaff.get(sk).push(e);
+    });
+
+    // Lookup staff_members merged custom + seed
+    const smById = new Map();
+    const smByName = new Map();
+    const ingestSm = s => {
+      if (!s) return;
+      if (s.voided || s.archived) {
+        if (s.id) smById.delete(String(s.id));
+        const nk = norm(s.name || s.staff || '');
+        if (nk) smByName.delete(nk);
+        return;
+      }
+      if (s.id) smById.set(String(s.id), s);
+      const nk = norm(s.name || s.staff || '');
+      if (nk) smByName.set(nk, s);
+    };
+    (recs.staff_members || []).forEach(ingestSm);
+    (custRecs.staff_members || []).forEach(ingestSm);
+
+    // Index staff_assignments by staff to detect prior closed assignment spells before Spell #1 startDate
+    const saByStaffCo = new Map();
+    const seenSaIds = new Set();
+    (custRecs.staff_assignments || []).concat(recs.staff_assignments || []).forEach(sa => {
+      if (!sa || sa.voided || sa.archived) return;
+      const sid = sa.id != null ? String(sa.id) : '';
+      if (sid && seenSaIds.has(sid)) return;
+      if (sid) seenSaIds.add(sid);
+      const sk = norm(sa.staff || sa.name || '');
+      if (!sk) return;
+      const coK = norm(canonCompany(sa.company || 'WTC'));
+      const k = `${coK}|${sk}`;
+      if (!saByStaffCo.has(k)) saByStaffCo.set(k, []);
+      saByStaffCo.get(k).push(sa);
+    });
+
+    // Group scoped contracts by (company, staff)
+    const candidatePairs = new Map();
+    scopedEmpList.forEach(e => {
+      const staffName = String(e.staff || e.name || '').trim();
+      if (!staffName || isVoucherRefNotPersonName(staffName)) return;
+      const empCo = canonCompany(e.company || (buTarget || 'WTC'));
+      const k = `${norm(empCo)}|${norm(staffName)}`;
+      if (!candidatePairs.has(k)) candidatePairs.set(k, { empCo, staffName, sampleEmp: e });
+    });
+
+    const rows = [];
+    let totalActiveFirstSpellChecked = 0;
+
+    candidatePairs.forEach(({ empCo, staffName, sampleEmp }) => {
+      const sk = norm(staffName);
+      const smRec = (sampleEmp.staff_id && smById.get(String(sampleEmp.staff_id))) || smByName.get(sk) || null;
+      if (smRec) {
+        if (smRec.voided || smRec.archived) return;
+        if (/^(inactive|terminated|resigned|ended|left)$/i.test(String(smRec.status || '').trim())) return;
+        if (!isStaffMemberAllowedForSeat(smRec, SEED, u)) return;
+        const wCat = String(smRec.worker_category || smRec.employment_type || '').trim();
+        if (/^freelance$/i.test(wCat)) return;
+      }
+
+      const tl = buildStaffCareerTimeline(smRec || staffName, { company: empCo, maskDollars: !canSeeDollars });
+      if (!tl || !Array.isArray(tl.spells) || tl.spells.length !== 1 || Number(tl.rehiresCount || 0) > 0) return;
+      const spell1 = tl.spells[0];
+      if (!spell1 || !spell1.startDate) return;
+
+      const firstHireStart = String(spell1.startDate).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(firstHireStart) || firstHireStart > refTodayIso) return;
+
+      // Guard against an earlier contract in another company within the same industry
+      const allVertRows = allVertEmpByStaff.get(sk) || [];
+      if (allVertRows.some(oe => {
+        const os = String(oe.start_date || oe.date || '').slice(0, 10);
+        return /^\d{4}-\d{2}-\d{2}$/.test(os) && os < firstHireStart;
+      })) return;
+
+      // Guard against a prior closed assignment spell preceding Spell #1 start date
+      const saKey = `${norm(empCo)}|${sk}`;
+      const priorEndedAssign = (saByStaffCo.get(saKey) || []).some(sa => {
+        const ae = String(sa.end_date || '').slice(0, 10);
+        const dayBeforeHire = prevDayISO(firstHireStart) || firstHireStart;
+        return /^\d{4}-\d{2}-\d{2}$/.test(ae) && ae < dayBeforeHire;
+      });
+      if (priorEndedAssign) return;
+
+      // Require an active non-ended, non-freelance contract in Spell #1 covering refTodayIso
+      const spellContracts = Array.isArray(spell1.contracts) ? spell1.contracts : [];
+      const covering = spellContracts.filter(c => {
+        const er = c && c.row;
+        if (!er || er.voided || er.archived || er.status === 'Ended') return false;
+        if (/freelance/i.test(String(er.type || ''))) return false;
+        const cs = String(c.startDate || er.start_date || er.date || '').slice(0, 10);
+        const ce = String(c.endDate || er.end_date || '').slice(0, 10);
+        return (!cs || cs <= refTodayIso) && (!ce || ce >= refTodayIso);
+      });
+      if (!covering.length) return;
+      const activeEmp = covering[covering.length - 1].row;
+
+      totalActiveFirstSpellChecked += 1;
+      const tenureDays = _inclusiveDaysIso(firstHireStart, refTodayIso);
+      if (tenureDays < startDay || tenureDays > probationDays) return;
+
+      const probationEndDate = _addDaysIsoUtc(firstHireStart, probationDays - 1) || firstHireStart;
+      const daysLeft = Math.max(0, probationDays - tenureDays);
+      const isCrit = daysLeft <= critDaysLeft;
+
+      let roleLbl = '';
+      if (typeof resolveStaffAssignmentAtDate === 'function') {
+        const saAt = resolveStaffAssignmentAtDate(staffName, refTodayIso, empCo);
+        if (saAt && saAt.role) roleLbl = String(saAt.role).trim();
+      }
+      if (!roleLbl) roleLbl = String(activeEmp.role || (smRec && smRec.role) || 'Staff').trim();
+
+      const isPendSal = typeof isPendingSalaryEmployment === 'function' ? Boolean(isPendingSalaryEmployment(activeEmp)) : false;
+      const pkgUsd = canSeeDollars ? (isPendSal ? 0 : round2(empContractPackageUsd(activeEmp, fxRate))) : null;
+
+      rows.push({
+        rkey: 'employments',
+        rid: String(activeEmp.id || ''),
+        emp_id: String(activeEmp.id || ''),
+        staff_id: smRec ? String(smRec.id || '') : '',
+        staff: staffName,
+        company: empCo,
+        role: roleLbl,
+        hire_date: firstHireStart,
+        probation_end_date: probationEndDate,
+        tenure_days: tenureDays,
+        days_left: daysLeft,
+        severity: isCrit ? 'crit' : 'warn',
+        status_badge: isCrit ? 'CRIT' : 'DUE SOON',
+        pkg_usd: pkgUsd,
+        is_pending_salary: isPendSal
+      });
+    });
+
+    rows.sort((a, b) => (a.days_left - b.days_left) || (b.tenure_days - a.tenure_days) || String(a.staff || '').localeCompare(String(b.staff || '')));
+    const critCount = rows.filter(r => r.severity === 'crit').length;
+    const warnCount = rows.length - critCount;
+    const totalMonthlyPkgUsd = canSeeDollars ? round2(rows.reduce((s, r) => s + Number(r.pkg_usd || 0), 0)) : null;
+
+    const result = {
+      startDay,
+      probationDays,
+      critDaysLeft,
+      refTodayIso,
+      rows,
+      flaggedCount: rows.length,
+      critCount,
+      warnCount,
+      totalActiveFirstSpellChecked,
+      totalMonthlyPkgUsd
+    };
+    if (!opts._noMemo && !opts.today && !window.__MFG_SPEED_CACHES_OFF) {
+      if (_probationSentinelCache.size > 24) _probationSentinelCache.clear();
+      _probationSentinelCache.set(memoKey, result);
+    }
+    return result;
+  }
+  window.__mfgProbationSentinelTest = getFirstHireProbationSentinelData;
+
   function buildSentinelItems() {
     const k = getKPI();
     const snSlice = sentinelSlice();
@@ -37477,7 +37762,12 @@
       : (opSn ? `${opSn.restricted ? 'r' : '1'}:${opSn.supOverpaidCount}:${opSn.siteOverpaidCount}:${opSn.unpricedLoadsCount}:${opSn.supOverpaidUsd}:${opSn.siteOverpaidUsd}:${opSn.minUsd}:${opSn.critUsd}` : 'x');
     const csSnActive = Boolean(STATE.authed && !isDemoSandboxSession() && !isDemoScopeActive() && isOwner(activeUser()) && isAlertRuleEnabled('S21') && _cloudStoreHealthSnap && _cloudStoreHealthSnap.bytes >= CLOUD_STORE_WARN_BYTES);
     const csSig = csSnActive ? `${_cloudStoreHealthSnap.bytes}:${_cloudStoreHealthSnap.updatedAt}` : 'ok';
-    const rawItemsKey = `${snSlice._cacheKey || 'seed'}|${SEED._customRev || 0}|${SEED._recordsReady ? 1 : 0}|${isDemoScopeActive() ? 'DEMO' : 'LIVE'}|${allowedCompanyNames().join(',')}|own:${isOwner() ? 1 : 0}|${_TIME24_WS_REV}|${STATE.company}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${k.tb_check}|${k.diesel_in_tank}|${k.ar_60_plus}|${k.ar_balance}|${k.dso_days}|${_ALERT_RULES_REV}|${getLbpFxRate()}|${customSig}|${indMutSig}|${nbSnSig}|wd:${wdSig}|pay:${canViewPayrollDollarAmounts() ? 1 : 0}|${qSig}|${s14Sig}|ts:${tsSnSig}|pt:${ptSnSig}|sw:${swGeoSig}|op:${opSnSig}|cs:${csSig}`;
+    const s24Enabled = isAlertRuleEnabled('S24');
+    const prbSn = s24Enabled ? getFirstHireProbationSentinelData() : null;
+    const prbSnSig = !s24Enabled
+      ? 'off'
+      : (prbSn ? `${prbSn.startDay}:${prbSn.probationDays}:${prbSn.critDaysLeft}:${prbSn.flaggedCount}:${prbSn.critCount}:${prbSn.totalActiveFirstSpellChecked}:${prbSn.refTodayIso}` : 'x');
+    const rawItemsKey = `${snSlice._cacheKey || 'seed'}|${SEED._customRev || 0}|${SEED._recordsReady ? 1 : 0}|${isDemoScopeActive() ? 'DEMO' : 'LIVE'}|${allowedCompanyNames().join(',')}|own:${isOwner() ? 1 : 0}|${_TIME24_WS_REV}|${STATE.company}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${k.tb_check}|${k.diesel_in_tank}|${k.ar_60_plus}|${k.ar_balance}|${k.dso_days}|${_ALERT_RULES_REV}|${getLbpFxRate()}|${customSig}|${indMutSig}|${nbSnSig}|wd:${wdSig}|pay:${canViewPayrollDollarAmounts() ? 1 : 0}|${qSig}|${s14Sig}|ts:${tsSnSig}|pt:${ptSnSig}|sw:${swGeoSig}|op:${opSnSig}|cs:${csSig}|prb:${prbSnSig}`;
     const _sdCacheKey = `${rawItemsKey}|sd:${sdSnSig}`;
     if (!(_sentinelRawItemsCache instanceof Map)) _sentinelRawItemsCache = new Map();
     let rawItems = _sentinelRawItemsCache.get(_sdCacheKey);
@@ -37902,6 +38192,32 @@
         scrollPanel: null,
         navView: 'reg_staff',
         navLabel: 'Open Staff Roster'
+      });
+
+      const prbWinLabel = prbSn ? `Day ${fmtNum(prbSn.startDay, 0)} to ${fmtNum(prbSn.probationDays, 0)}` : 'Day 75 to 90';
+      const prbTop = (prbSn && prbSn.rows && prbSn.rows[0]) || null;
+      const prbFlagCnt = prbSn ? prbSn.flaggedCount : 0;
+      const prbCritCnt = prbSn ? prbSn.critCount : 0;
+      rawItems.push({
+        id: 'S24',
+        ruleId: 'S24',
+        code: 'Rule #35 · Payroll & Workforce',
+        title: 'First-Hire 90-Day Probation Cliff Watchdog',
+        detail: !s24Enabled
+          ? 'Paused in Alerts & Thresholds.'
+          : (prbFlagCnt > 0
+            ? `${fmtNum(prbFlagCnt)} active first-hire contract${prbFlagCnt === 1 ? '' : 's'} in the ${prbWinLabel} probation review window (${fmtNum(prbCritCnt)} critical <= ${fmtNum(prbSn.critDaysLeft, 0)}d left)${canViewPayrollDollarAmounts() && prbSn.totalMonthlyPkgUsd != null ? ` · Monthly commitment ${fmtUSD(prbSn.totalMonthlyPkgUsd, 0)}` : ''}. Next cliff: ${prbTop.staff} (Day ${fmtNum(prbTop.tenure_days, 0)} / ${fmtNum(prbSn.probationDays, 0)}, ${fmtNum(prbTop.days_left, 0)}d left).`
+            : `${fmtNum(prbSn ? prbSn.totalActiveFirstSpellChecked : 0)} active first-hire contract${(prbSn && prbSn.totalActiveFirstSpellChecked === 1) ? '' : 's'} checked: none currently inside the ${prbWinLabel} probation review window.`),
+        severity: !s24Enabled ? 'ok' : (prbCritCnt > 0 ? 'crit' : (prbFlagCnt > 0 ? 'warn' : 'ok')),
+        badge: !s24Enabled
+          ? 'PAUSED'
+          : (prbCritCnt > 0 ? `${fmtNum(prbCritCnt)} CRITICAL` : (prbFlagCnt > 0 ? `${fmtNum(prbFlagCnt)} IN WINDOW` : 'NONE IN WINDOW')),
+        company: scope,
+        rawMetric: prbFlagCnt,
+        rawSecondary: prbCritCnt,
+        scrollPanel: prbFlagCnt > 0 ? 'snProbation' : '',
+        navView: 'payroll_contracts',
+        navLabel: 'Open Contracts'
       });
 
       const sdMfgItem = buildStandingDiscountSentinelItem(sdSnOff, sdSn, scope, 'Manufacturing');
@@ -39096,14 +39412,31 @@
           { label: 'Paid ($)', key: 'paid', r: true, fmt: usd2 },
           { label: 'Overpaid ($)', key: 'overpaid_usd', r: true, fmt: usd2 }
         ], 'snOverpaidSites') : '';
+        const prbSnData = isAlertRuleEnabled('S24') ? getFirstHireProbationSentinelData() : null;
+        const canSeePrbDollars = canViewPayrollDollarAmounts();
+        const prbCols = [
+          { label: 'Staff', key: 'staff', fmt: v => `<span data-no-i18n="1">${esc(v || '-')}</span>` },
+          { label: 'Co.', key: 'company' },
+          { label: 'Role', key: 'role' },
+          { label: 'Hire Date', key: 'hire_date', mono: true },
+          { label: 'Cliff Date', key: 'probation_end_date', mono: true },
+          { label: 'Day', key: 'tenure_days', r: true, noFoot: true, fmt: v => `Day ${fmtNum(v || 0, 0)} / ${fmtNum((prbSnData && prbSnData.probationDays) || 90, 0)}` },
+          { label: 'Days Left', key: 'days_left', r: true, noFoot: true, fmt: (v, r) => `<span class="badge ${r && r.severity === 'crit' ? 'badge-err' : 'badge-warn'}">${fmtNum(v || 0, 0)}d left</span>` }
+        ];
+        if (canSeePrbDollars) {
+          prbCols.push({ label: 'Package ($)', key: 'pkg_usd', r: true, fmt: (v, r) => r && r.is_pending_salary ? '<span class="mu">Pending</span>' : usd2(v) });
+        }
+        const prbTableHtml = (prbSnData && prbSnData.rows && prbSnData.rows.length > 0)
+          ? miniTable('FIRST-HIRE 90-DAY PROBATION CLIFF WATCHDOG', prbSnData.rows, prbCols, 'snProbation')
+          : '';
         if (isNonMfgSn) {
           const customTblHtml = customHitRows.length ? miniTable('CUSTOM ALERT EXCEPTIONS', customHitRows, [
             { label: 'Alert', key: 'rule_name' }, { label: 'Date', key: 'date', mono: true }, { label: 'Co.', key: 'company' },
             { label: 'Party / Unit', key: 'party' }, { label: 'Detail', key: 'detail' },
             { label: 'Value', key: 'value', r: true, fmt: (v, r) => r.unit === '$' ? usd2(v) : `${fmtNum(v, 1)} ${r.unit || ''}` }
           ], 'snCustomAlerts') : '';
-          return (sdTableHtml || opSupTableHtml || customTblHtml)
-            ? `<div class="mini-table-grid">${sdTableHtml}${opSupTableHtml}${customTblHtml}</div>`
+          return (sdTableHtml || opSupTableHtml || prbTableHtml || customTblHtml)
+            ? `<div class="mini-table-grid">${sdTableHtml}${opSupTableHtml}${prbTableHtml}${customTblHtml}</div>`
             : '';
         }
         return `
@@ -39111,6 +39444,7 @@
 
       <div class="mini-table-grid">
         ${sdTableHtml}
+        ${prbTableHtml}
         ${opSupTableHtml}
         ${opSiteTableHtml}
         ${miniTable('CUSTOMER RECEIVABLES OVERDUE &gt; 60 DAYS', overdueArRows || [], [
@@ -43482,9 +43816,12 @@
     const rev = `${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${(rec.employments || []).length}|${(rec.company_drivers || []).length}|${(rec.logistics_allowances || []).length}|${(rec.staff_members || []).length}|${customList.length}`;
     if (SEED._staffAssignmentsSeededRev === rev && rec.staff_assignments.length > 0) return rec.staff_assignments;
 
+    const today = String((SEED.meta && SEED.meta.as_of) || todayISO()).slice(0, 10);
     const voidedIds = new Set();
     const customById = new Map();
     const staffWithCustom = new Set();
+    const staffWithCustomCoverToday = new Set();
+    const earliestFutureCustomByStaff = new Map();
     customList.forEach(r => {
       if (!r) return;
       const rid = String(r.id || '');
@@ -43494,7 +43831,16 @@
       }
       if (rid) customById.set(rid, r);
       const sk = norm(r.staff);
-      if (sk) staffWithCustom.add(sk);
+      if (sk) {
+        staffWithCustom.add(sk);
+        const rStart = String(r.start_date || r.date || '').slice(0, 10);
+        if (!rStart || rStart <= today) {
+          staffWithCustomCoverToday.add(sk);
+        } else {
+          const prevMin = earliestFutureCustomByStaff.get(sk);
+          if (!prevMin || rStart < prevMin) earliestFutureCustomByStaff.set(sk, rStart);
+        }
+      }
     });
 
     // Retain non-voided app rows and rebuild clean deterministic seed rows where needed
@@ -43532,7 +43878,6 @@
       }
     });
 
-    const today = String((SEED.meta && SEED.meta.as_of) || todayISO()).slice(0, 10);
     const staffAnchored = new Set();
     const customEmpList = (STATE.customRecords && Array.isArray(STATE.customRecords.employments)) ? STATE.customRecords.employments : [];
     const customEmpIds = new Set(customEmpList.map(e => e && e.id != null ? String(e.id) : '').filter(Boolean));
@@ -43612,12 +43957,16 @@
       if (!sm || sm.voided) return;
       const st = String(sm.name || sm.staff || '').trim();
       const sk = norm(st);
-      if (!sk || isVoucherRefNotPersonName(st) || staffAnchored.has(sk) || staffWithCustom.has(sk)) return;
+      if (!sk || isVoucherRefNotPersonName(st) || staffAnchored.has(sk) || staffWithCustomCoverToday.has(sk)) return;
       const smExplicitRole = (sm.role && !(sm.source === 'seed' && sm._syntheticRole)) ? String(sm.role).trim() : '';
       const roleVal = String(smExplicitRole || (eqByStaff.has(sk) ? 'Driver' : '')).trim();
       const eqVal = sm.default_equipment || eqByStaff.get(sk) || '';
       if (!roleVal && !eqVal) return;
+      const futureCutover = earliestFutureCustomByStaff.get(sk) || '';
       const sDate = String(sm.assign_start || sm.start_date || sm.date || '2025-01-01').slice(0, 10);
+      const effSDate = (futureCutover && sDate >= futureCutover) ? (prevDayISO(futureCutover) || sDate) : sDate;
+      const effEndDate = (futureCutover && futureCutover > effSDate) ? (prevDayISO(futureCutover) || '') : '';
+      const effStatus = (effEndDate && effEndDate < today) ? 'Ended' : 'Current';
       const roleCat = resolveRoleCategory(roleVal, sm.role_category || sm.worker_category || '');
       const slug = sk.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || String(idx + 1);
       const seedId = `sa_seed_sm_${slug}`;
@@ -43629,7 +43978,12 @@
           existing.role = roleVal;
           existing.role_category = roleCat;
           existing.equipment = eqVal || '';
-          existing.name = `ASGN-${sDate.replace(/-/g, '')}-${st.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12) || 'STAFF'}`;
+          existing.start_date = effSDate;
+          existing.date = effSDate;
+          existing.rep_date = effSDate;
+          existing.end_date = effEndDate;
+          existing.status = effStatus;
+          existing.name = `ASGN-${effSDate.replace(/-/g, '')}-${st.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12) || 'STAFF'}`;
         }
         return;
       }
@@ -43637,17 +43991,17 @@
       const smInd = sm._industry || (sm.company ? resolveIndustryForCompany(sm.company) : '');
       const saRow = {
         id: seedId,
-        name: `ASGN-${sDate.replace(/-/g, '')}-${st.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12) || 'STAFF'}`,
+        name: `ASGN-${effSDate.replace(/-/g, '')}-${st.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 12) || 'STAFF'}`,
         company: smCo,
-        date: sDate,
-        rep_date: sDate,
+        date: effSDate,
+        rep_date: effSDate,
         staff: st,
         role: roleVal,
         role_category: roleCat,
         equipment: eqVal,
-        start_date: sDate,
-        end_date: '',
-        status: 'Current',
+        start_date: effSDate,
+        end_date: effEndDate,
+        status: effStatus,
         notes: '',
         source: 'seed',
         voided: false
@@ -43714,6 +44068,28 @@
     })[0];
   }
 
+  function isStaffAssignInForceAt(r, refIso) {
+    if (!r || r.voided) return false;
+    const dt = String(refIso || todayISO()).slice(0, 10);
+    const s = String(r.start_date || r.date || '').slice(0, 10);
+    const eRaw = String(r.end_date || '').trim();
+    const e = (eRaw && !/^open$/i.test(eRaw)) ? eRaw.slice(0, 10) : '';
+    if (s && s > dt) return false;
+    if (e) return e >= dt;
+    return !/^ended$/i.test(String(r.status || '').trim());
+  }
+
+  function isStaffAssignScheduledAfter(r, refIso) {
+    if (!r || r.voided) return false;
+    const dt = String(refIso || todayISO()).slice(0, 10);
+    const s = String(r.start_date || r.date || '').slice(0, 10);
+    if (!s || s <= dt) return false;
+    const eRaw = String(r.end_date || '').trim();
+    const e = (eRaw && !/^open$/i.test(eRaw)) ? eRaw.slice(0, 10) : '';
+    if (e && e < s) return false;
+    return !/^ended$/i.test(String(r.status || '').trim());
+  }
+
   function syncStaffCurrentFromLogs(staffRaw, companyRaw) {
     const sk = norm(staffRaw);
     if (!sk || !SEED || !SEED.records) return;
@@ -43764,7 +44140,7 @@
         || smAssigns.find(r => !saStart(r) || saStart(r) <= today)
         || null;   // only scheduled entries: the profile keeps its role until the first one starts
       const smEmps = smCo ? allEmps.filter(e => !e.company || norm(canonCompany(e.company)) === smCo) : allEmps;
-      const latestEmp = smEmps.find(e => e.status !== 'Ended' && (!e.end_date || String(e.end_date).slice(0, 10) >= today)) || smEmps[0] || null;
+      const latestEmp = smEmps.find(e => inForceToday(e)) || smEmps.find(e => !saStart(e) || saStart(e) <= today) || null;
 
       const assignIsExplicitCustom = Boolean(latestOpenAssign && (latestOpenAssign.source !== 'seed' || customSaMap.has(String(latestOpenAssign.id || ''))));
       const smHasExplicitRole = Boolean(String(sm.role || '').trim() && !(sm.source === 'seed' && sm._syntheticRole));
@@ -43893,8 +44269,59 @@
     }) || null;
     const fromStartDate = (currentEmp && String(currentEmp.start_date || currentEmp.date || '').slice(0, 10)) || inPlaceStart;
     const defaultMode = hasTimedPriorRole ? 'date' : 'start';
+    const isCustFn = r => Boolean(r && (r.source !== 'seed' || customSaMap.has(String(r.id || ''))));
+    const inForceCustomAssign = allSa.find(r => isCustFn(r) && isStaffAssignInForceAt(r, today)) || null;
+    const scheduledFutureAssign = allSa.filter(r => isCustFn(r) && isStaffAssignScheduledAfter(r, today)).sort((a, b) => String(a.start_date || a.date || '').localeCompare(String(b.start_date || b.date || '')))[0] || null;
     const defaultEffFrom = defaultMode === 'date' ? today : fromStartDate;
-    return { staffName, company: coRaw, openCustomAssign, openEmp, currentEmp, hasTimedPriorRole, inPlaceStart, fromStartDate, defaultMode, defaultEffFrom };
+    return { staffName, company: coRaw, allSa, customSaMap, openCustomAssign, inForceCustomAssign, scheduledFutureAssign, openEmp, currentEmp, hasTimedPriorRole, inPlaceStart, fromStartDate, defaultMode, defaultEffFrom };
+  }
+
+  function validateStaffRoleEffectiveDate(opts = {}) {
+    const staffName = String(opts.staffName || (opts.origRow && (opts.origRow.name || opts.origRow.staff)) || '').trim();
+    const effFrom = String(opts.effFrom || '').trim().slice(0, 10);
+    if (!effFrom) return { ok: true, trimPeers: [], ctx: null };
+    if (!isValidStrictIsoCalendarDate(effFrom)) {
+      return { ok: false, error: 'Role Effective From must be a valid calendar YYYY-MM-DD date.', trimPeers: [], ctx: null };
+    }
+    if (!staffName) return { ok: true, trimPeers: [], ctx: null };
+    const coRaw = String(opts.company || (opts.origRow && opts.origRow.company) || defaultEntryCompany() || '').trim();
+    const ctx = getStaffRoleModifyContext(opts.origRow || { name: staffName, company: coRaw }, coRaw);
+    if (opts.fromStart) return { ok: true, trimPeers: [], ctx };
+    const openSa = ctx.inForceCustomAssign || ctx.openCustomAssign;
+    const openSaId = openSa && openSa.id != null ? String(openSa.id) : '';
+    const openSaStart = openSa ? String(openSa.start_date || openSa.date || '').slice(0, 10) : '';
+    const curStart = openSaStart || ctx.inPlaceStart || '';
+    const peers = (ctx.allSa || [])
+      .filter(r => {
+        if (!r || r.voided) return false;
+        const rid = r.id != null ? String(r.id) : '';
+        if (openSaId && rid === openSaId) return false;
+        if (!openSaId && r.source === 'seed' && curStart && String(r.start_date || r.date || '').slice(0, 10) === curStart) return false;
+        return true;
+      })
+      .sort((a, b) => String(a.start_date || a.date || '').localeCompare(String(b.start_date || b.date || '')));
+    const trimPeers = [];
+    if (curStart && effFrom < curStart) {
+      for (let i = 0; i < peers.length; i++) {
+        const p = peers[i];
+        const pStart = String(p.start_date || p.date || '').slice(0, 10);
+        if (!pStart || pStart > curStart) continue;
+        const pEndRaw = String(p.end_date || '').trim();
+        const pEnd = (pEndRaw && !/^open$/i.test(pEndRaw)) ? pEndRaw.slice(0, 10) : '';
+        if (effFrom <= pStart) {
+          return {
+            ok: false,
+            error: `Role Effective From (${fmtDateDMY(effFrom)}) overlaps prior role "${p.role || 'Assignment'}" (${fmtDateDMY(pStart)} to ${pEnd ? fmtDateDMY(pEnd) : 'Open'}). Choose a date after ${fmtDateDMY(pStart)}, or edit that log entry directly.`,
+            trimPeers: [],
+            ctx
+          };
+        }
+        if (!pEnd || pEnd >= effFrom) {
+          trimPeers.push(p);
+        }
+      }
+    }
+    return { ok: true, trimPeers, ctx };
   }
 
   // The company a role save works under (syncStaffRoleAndEquipmentOnSave: record.company || defaultEntryCompany()),
@@ -43997,15 +44424,20 @@
           modified_at: o.nowAt
         });
       } else if (!e || e >= o.keepStart) {
+        const trimEnd = prevDayISO(o.keepStart) || s;
         next = Object.assign({}, r, {
-          end_date: prevDayISO(o.keepStart) || s,
-          status: 'Ended',
+          _prev_end_date: r.end_date || '',
+          end_date: trimEnd,
+          status: (trimEnd && trimEnd < today) ? 'Ended' : 'Current',
           same_person_confirmed: true,
           modified_by: o.who,
           modified_at: o.nowAt
         });
       }
       if (!next) return;
+      if (isCustom && o.rollbackSnap && typeof o.rollbackSnap.snapSeedRow === 'function' && r.id != null) {
+        o.rollbackSnap.snapSeedRow('staff_assignments', String(r.id));
+      }
       const saved = o.upsertCustom('staff_assignments', next, false);
       if (!isCustom && o.rollbackSnap && typeof o.rollbackSnap.dropOnRestore === 'function') o.rollbackSnap.dropOnRestore('staff_assignments', saved.id);
       o.pushPost('staff_assignments', saved);
@@ -44090,8 +44522,15 @@
         const ensuredRole = ensureRoleInRegistry(nextRole, nextCat, nextEq);
         if (!hadRole && ensuredRole && ensuredRole.id) pushPost('staff_roles', Object.assign({}, ensuredRole));
       }
+      const today = todayISO();
       const ctx = getStaffRoleModifyContext(origRow || record, co);
-      const effFrom = String((opts.fromStart && ctx.fromStartDate) || opts.effectiveFrom || record._init_assign_start || record.assign_start || ctx.defaultEffFrom || todayISO()).slice(0, 10);
+      const effFrom = String((opts.fromStart && ctx.fromStartDate) || opts.effectiveFrom || record._init_assign_start || record.assign_start || ctx.defaultEffFrom || today).slice(0, 10);
+      const isFutureScheduled = Boolean(!opts.fromStart && effFrom && effFrom > today);
+      const dateCheck = validateStaffRoleEffectiveDate({ staffName, company: co, origRow: origRow || record, effFrom, fromStart: Boolean(opts.fromStart) });
+      if (!dateCheck.ok) {
+        if (typeof toast === 'function') toast(dateCheck.error, 'err');
+        return extraApiPosts;
+      }
       const roleChanged = !origRow || norm(origRow.role || '') !== norm(nextRole);
       const eqChanged = !origRow || norm(origRow.default_equipment || '') !== norm(nextEq);
       const nameChanged = Boolean(origRow && norm(origRow.name || origRow.staff || '') !== norm(staffName));
@@ -44100,11 +44539,49 @@
       const openSa = getStaffRoleModifyContext(origRow || record, co, effFrom).openCustomAssign;
       const openSaStart = openSa ? String(openSa.start_date || openSa.date || '').slice(0, 10) : '';
       const stSlug = staffName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
+      const rowStatusForRange = (sDt, eDt) => {
+        if (eDt && eDt < today) return 'Ended';
+        if (sDt && sDt > today) return 'Scheduled';
+        return 'Current';
+      };
+      const openSaDiff = Boolean(openSa && (norm(openSa.role || '') !== norm(nextRole) || norm(openSa.equipment || '') !== norm(nextEq)));
+      const nextLaterSa = (ctx.allSa || [])
+        .filter(r => r && !r.voided && (!openSa || String(r.id || '') !== String(openSa.id || '')) && String(r.start_date || r.date || '').slice(0, 10) > (openSaStart || effFrom))
+        .sort((a, b) => String(a.start_date || a.date || '').localeCompare(String(b.start_date || b.date || '')))[0] || null;
+      const canMoveOpenSaStart = Boolean(opts.effFromEdited && openSa && openSaStart && effFrom && effFrom !== openSaStart && (effFrom < openSaStart || ((!openSa.end_date || effFrom <= String(openSa.end_date).slice(0, 10)) && (!nextLaterSa || effFrom < String(nextLaterSa.start_date || nextLaterSa.date || '').slice(0, 10)))));
 
-      if (openSa && !isNew && effFrom && openSaStart && effFrom > openSaStart && (roleChanged || eqChanged)) {
+      if (Array.isArray(dateCheck.trimPeers) && dateCheck.trimPeers.length && !opts.wordsOnly) {
+        const trimEnd = prevDayISO(effFrom);
+        const trimStatus = (trimEnd && trimEnd < today) ? 'Ended' : 'Current';
+        dateCheck.trimPeers.forEach(p => {
+          if (!p || !trimEnd) return;
+          if (rollbackSnap && typeof rollbackSnap.snapSeedRow === 'function' && p.id != null) {
+            rollbackSnap.snapSeedRow('staff_assignments', String(p.id));
+          }
+          const trimmedP = Object.assign({}, p, {
+            _prev_end_date: p.end_date || '',
+            end_date: trimEnd,
+            status: trimStatus,
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: nowAt
+          });
+          const savedTrim = upsertCustom('staff_assignments', trimmedP, false);
+          pushPost('staff_assignments', savedTrim);
+        });
+      }
+
+      if (openSa && !isNew && effFrom && openSaStart && effFrom > openSaStart && (roleChanged || eqChanged || openSaDiff)) {
+        if (rollbackSnap && typeof rollbackSnap.snapSeedRow === 'function' && openSa.id != null) {
+          rollbackSnap.snapSeedRow('staff_assignments', String(openSa.id));
+        }
+        const newSaId = uid('sa');
+        const closedEnd = earlierEndISO(openSa.end_date, prevDayISO(effFrom) || openSaStart);
         const closedSa = Object.assign({}, openSa, {
-          end_date: earlierEndISO(openSa.end_date, prevDayISO(effFrom) || openSaStart),
-          status: 'Ended',
+          _prev_end_date: openSa.end_date || '',
+          end_date: closedEnd,
+          status: rowStatusForRange(openSaStart, closedEnd),
+          _auto_closed_by_id: newSaId,
           same_person_confirmed: true,
           modified_by: who,
           modified_at: nowAt
@@ -44113,7 +44590,7 @@
         pushPost('staff_assignments', closedSa);
 
         const newSa = {
-          id: uid('sa'),
+          id: newSaId,
           name: `ASGN-${effFrom.replace(/-/g, '')}-${stSlug}`,
           company: co || openSa.company || '',
           date: effFrom,
@@ -44124,7 +44601,8 @@
           equipment: nextEq,
           start_date: effFrom,
           end_date: '',
-          status: 'Current',
+          status: rowStatusForRange(effFrom, ''),
+          _auto_closed_prev_id: String(openSa.id || ''),
           notes: opts.note || `Updated from ${openSa.role || 'prior role'}`,
           source: 'app',
           entered_by: (activeUser() && activeUser().full_name) || who,
@@ -44138,28 +44616,38 @@
         if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNewSa.id);
         pushPost('staff_assignments', savedNewSa);
         roleKeeper = savedNewSa;
-      } else if (openSa && (roleChanged || eqChanged || nameChanged)) {
+      } else if (openSa && (roleChanged || eqChanged || nameChanged || openSaDiff || canMoveOpenSaStart)) {
+        if (rollbackSnap && typeof rollbackSnap.snapSeedRow === 'function' && openSa.id != null) {
+          rollbackSnap.snapSeedRow('staff_assignments', String(openSa.id));
+        }
+        const moveStart = Boolean(((roleChanged || eqChanged || openSaDiff) && effFrom && openSaStart && effFrom < openSaStart) || canMoveOpenSaStart);
+        const updStart = moveStart ? effFrom : openSaStart;
         const updatedSa = Object.assign({}, openSa, {
           staff: staffName,
           role: nextRole,
           role_category: nextCat,
           equipment: nextEq,
+          status: rowStatusForRange(updStart, String(openSa.end_date || '').slice(0, 10)),
           same_person_confirmed: true,
           modified_by: who,
           modified_at: nowAt
         });
-        if ((roleChanged || eqChanged) && effFrom && openSaStart && effFrom < openSaStart) {
+        if (moveStart) {
           updatedSa.start_date = effFrom;
           updatedSa.date = effFrom;
           updatedSa.rep_date = effFrom;
         }
+        if (opts.note) updatedSa.notes = opts.note;
         const savedUpdSa = upsertCustom('staff_assignments', updatedSa, false);
         pushPost('staff_assignments', savedUpdSa);
-        if (roleChanged || eqChanged) roleKeeper = savedUpdSa;
-      } else if (!isNew && !ctx.openCustomAssign && effFrom && ctx.inPlaceStart && effFrom > ctx.inPlaceStart && origRow && origRow.role && norm(origRow.role) !== norm(nextRole) && !/^General Labour$/i.test(String(origRow.role).trim())) {
+        if (roleChanged || eqChanged || openSaDiff || canMoveOpenSaStart) roleKeeper = savedUpdSa;
+      } else if (!isNew && !ctx.openCustomAssign && effFrom && ctx.inPlaceStart && effFrom > ctx.inPlaceStart && origRow && origRow.role && norm(origRow.role) !== norm(nextRole) && !/^General Labour$/i.test(String(origRow.role).trim()) && !(origRow.source === 'seed' && origRow._syntheticRole)) {
         const priorCat = resolveRoleCategory(origRow.role, origRow.role_category || '');
+        const priorId = uid('sa');
+        const nextId = uid('sa');
+        const priorEnd = prevDayISO(effFrom) || ctx.inPlaceStart;
         const priorSa = {
-          id: uid('sa'),
+          id: priorId,
           name: `ASGN-${ctx.inPlaceStart.replace(/-/g, '')}-${stSlug}-P`,
           company: co,
           date: ctx.inPlaceStart,
@@ -44169,8 +44657,9 @@
           role_category: priorCat,
           equipment: String(origRow.default_equipment || '').trim(),
           start_date: ctx.inPlaceStart,
-          end_date: prevDayISO(effFrom) || ctx.inPlaceStart,
-          status: 'Ended',
+          end_date: priorEnd,
+          status: rowStatusForRange(ctx.inPlaceStart, priorEnd),
+          _auto_closed_by_id: nextId,
           notes: 'Prior role period',
           source: 'app',
           entered_by: (activeUser() && activeUser().full_name) || who,
@@ -44185,7 +44674,7 @@
         pushPost('staff_assignments', savedPriorSa);
 
         const nextSa = {
-          id: uid('sa'),
+          id: nextId,
           name: `ASGN-${effFrom.replace(/-/g, '')}-${stSlug}`,
           company: co,
           date: effFrom,
@@ -44196,7 +44685,8 @@
           equipment: nextEq,
           start_date: effFrom,
           end_date: '',
-          status: 'Current',
+          status: rowStatusForRange(effFrom, ''),
+          _auto_closed_prev_id: priorId,
           notes: opts.note || '',
           source: 'app',
           entered_by: (activeUser() && activeUser().full_name) || who,
@@ -44223,7 +44713,7 @@
           equipment: nextEq,
           start_date: effFrom,
           end_date: '',
-          status: 'Current',
+          status: rowStatusForRange(effFrom, ''),
           notes: opts.note || '',
           source: 'app',
           entered_by: (activeUser() && activeUser().full_name) || who,
@@ -44244,7 +44734,7 @@
       // before it is ended the day before. Entries starting after today (a scheduled change) are left alone.
       // Seed rows the log already hides behind an app entry (same start, or profile-made sa_seed_sm_*) are skipped,
       // so a trim never brings one back.
-      if (roleKeeper && (roleChanged || eqChanged) && !opts.wordsOnly) {
+      if (roleKeeper && (roleChanged || eqChanged || openSaDiff || canMoveOpenSaStart) && !opts.wordsOnly) {
         const keepStart = String(roleKeeper.start_date || roleKeeper.date || '').slice(0, 10);
         if (keepStart) {
           trimStaffAssignmentsAround({
@@ -44253,24 +44743,48 @@
         }
       }
 
-      // From the Start: the person held the new role all through the contract in force today, so that contract's role
-      // follows (never an ended contract, never a renewal starting later: ctx.currentEmp)
-      const empFromStart = Boolean(opts.fromStart && ctx.currentEmp);
-      const empTarget = empFromStart ? ctx.currentEmp : ctx.openEmp;
-      if (empTarget && nextRole && (roleChanged || !String(empTarget.role || '').trim())) {
-        const empRoleBlankOrSame = empFromStart || !String(empTarget.role || '').trim() || (origRow && norm(empTarget.role) === norm(origRow.role || ''));
-        const baseStart = openSaStart || ctx.inPlaceStart || '';
-        const isInPlaceRoleFix = empFromStart || !(effFrom && baseStart && effFrom > baseStart);
-        if (empRoleBlankOrSame && isInPlaceRoleFix) {
-          const updEmp = Object.assign({}, empTarget, {
-            role: nextRole,
-            role_category: nextCat,
-            same_person_confirmed: true,
-            modified_by: who,
-            modified_at: nowAt
-          });
-          upsertCustom('employments', updEmp, false);
-          pushPost('employments', updEmp);
+      if (isFutureScheduled) {
+        // Future-dated role changes remain scheduled in staff_assignments until start_date arrives.
+        const curInForce = (ctx.inForceCustomAssign && isStaffAssignInForceAt(ctx.inForceCustomAssign, today)) ? ctx.inForceCustomAssign : null;
+        const activeTodayAssign = curInForce || resolveStaffAssignmentAtDate(staffName, today, co);
+        const keepRole = String((activeTodayAssign && activeTodayAssign.role) || (curInForce ? '' : (origRow && origRow.role)) || (ctx.openEmp && ctx.openEmp.role) || '').trim();
+        const keepCat = resolveRoleCategory(keepRole, (activeTodayAssign && activeTodayAssign.role_category) || (origRow && (origRow.role_category || origRow.worker_category)) || 'Site & Operations') || 'Site & Operations';
+        const keepEq = String((activeTodayAssign && activeTodayAssign.equipment !== undefined) ? activeTodayAssign.equipment : ((origRow && origRow.default_equipment) || '')).trim();
+        record.role = keepRole;
+        record.role_category = keepCat;
+        record.worker_category = keepCat;
+        record.default_equipment = keepEq;
+        if (record.id != null && Array.isArray(STATE.customRecords.staff_members)) {
+          const smIdx = STATE.customRecords.staff_members.findIndex(x => x && String(x.id) === String(record.id));
+          if (smIdx >= 0) {
+            Object.assign(STATE.customRecords.staff_members[smIdx], {
+              role: keepRole,
+              role_category: keepCat,
+              worker_category: keepCat,
+              default_equipment: keepEq
+            });
+          }
+        }
+      } else {
+        // From the Start: the person held the new role all through the contract in force today, so that contract's role
+        // follows (never an ended contract, never a renewal starting later: ctx.currentEmp)
+        const empFromStart = Boolean(opts.fromStart && ctx.currentEmp);
+        const empTarget = empFromStart ? ctx.currentEmp : ctx.openEmp;
+        if (empTarget && nextRole && (roleChanged || !String(empTarget.role || '').trim())) {
+          const empRoleBlankOrSame = empFromStart || !String(empTarget.role || '').trim() || (origRow && norm(empTarget.role) === norm(origRow.role || ''));
+          const baseStart = openSaStart || ctx.inPlaceStart || '';
+          const isInPlaceRoleFix = empFromStart || !(effFrom && baseStart && effFrom > baseStart);
+          if (empRoleBlankOrSame && isInPlaceRoleFix) {
+            const updEmp = Object.assign({}, empTarget, {
+              role: nextRole,
+              role_category: nextCat,
+              same_person_confirmed: true,
+              modified_by: who,
+              modified_at: nowAt
+            });
+            upsertCustom('employments', updEmp, false);
+            pushPost('employments', updEmp);
+          }
         }
       }
     } else if (crKey === 'employments') {
@@ -44280,21 +44794,72 @@
       const co = String(record.company || defaultEntryCompany() || '').trim();
       const nextCat = resolveRoleCategory(nextRole, record.role_category || 'Site & Operations') || 'Site & Operations';
       record.role_category = nextCat;
-      const startDt = String(record.start_date || record.date || todayISO()).slice(0, 10);
+      const today = todayISO();
+      const startDt = String(record.start_date || record.date || today).slice(0, 10);
       const endDt = String(record.end_date || '').slice(0, 10);
-      const ended = record.status === 'Ended' || Boolean(endDt && endDt < todayISO());
-      const ctx = getStaffRoleModifyContext({ name: staffName, company: co }, co, startDt);
-      const openSa = ctx.openCustomAssign;
-      const openSaStart = openSa ? String(openSa.start_date || openSa.date || '').slice(0, 10) : '';
+      const ended = record.status === 'Ended' || Boolean(endDt && endDt < today);
+      const empStatusFor = (sDt, eDt) => {
+        if (ended || (eDt && eDt < today)) return 'Ended';
+        if (sDt && sDt > today) return 'Scheduled';
+        return 'Current';
+      };
+      const empStartChangedOrNew = Boolean(isNew || !origRow || String(origRow.start_date || origRow.date || '').slice(0, 10) !== startDt);
+      const dateCheck = empStartChangedOrNew
+        ? validateStaffRoleEffectiveDate({ staffName, company: co, origRow: origRow || { name: staffName, company: co }, effFrom: startDt })
+        : { ok: true, trimPeers: [], ctx: getStaffRoleModifyContext({ name: staffName, company: co }, co, startDt) };
+      if (!dateCheck.ok) {
+        if (typeof toast === 'function') toast(dateCheck.error, 'err');
+        return extraApiPosts;
+      }
+      const ctx = dateCheck.ctx || getStaffRoleModifyContext({ name: staffName, company: co }, co, startDt);
+      const isCustEmpSa = r => Boolean(r && (r.source !== 'seed' || (ctx.customSaMap && ctx.customSaMap.has(String(r.id || '')))));
+      if (empStartChangedOrNew && Array.isArray(dateCheck.trimPeers) && dateCheck.trimPeers.length) {
+        const trimEndEmp = prevDayISO(startDt);
+        dateCheck.trimPeers.forEach(p => {
+          if (!p || !trimEndEmp) return;
+          if (rollbackSnap && typeof rollbackSnap.snapSeedRow === 'function' && p.id != null) {
+            rollbackSnap.snapSeedRow('staff_assignments', String(p.id));
+          }
+          const trimmedEmpP = Object.assign({}, p, {
+            _prev_end_date: p.end_date || '',
+            end_date: earlierEndISO(p.end_date, trimEndEmp),
+            status: (trimEndEmp && trimEndEmp < today) ? 'Ended' : (String(p.start_date || '').slice(0, 10) > today ? 'Scheduled' : 'Current'),
+            same_person_confirmed: true,
+            modified_by: who,
+            modified_at: nowAt
+          });
+          const savedEmpTrim = upsertCustom('staff_assignments', trimmedEmpP, false);
+          pushPost('staff_assignments', savedEmpTrim);
+        });
+      }
+      const sameDaySa = (ctx.allSa || []).find(r => r && !r.voided && isCustEmpSa(r) && String(r.start_date || r.date || '').slice(0, 10) === startDt) || null;
+      const predSa = (ctx.allSa || [])
+        .filter(r => {
+          if (!r || r.voided || !isCustEmpSa(r)) return false;
+          const rs = String(r.start_date || r.date || '').slice(0, 10);
+          const re = String(r.end_date || '').trim().slice(0, 10);
+          return Boolean(rs && rs < startDt && (!re || re >= startDt));
+        })
+        .sort((a, b) => String(b.start_date || b.date || '').localeCompare(String(a.start_date || a.date || '')))[0] || null;
+      const nextLaterEmpSa = (ctx.allSa || [])
+        .filter(r => r && !r.voided && String(r.start_date || r.date || '').slice(0, 10) > startDt)
+        .sort((a, b) => String(a.start_date || a.date || '').localeCompare(String(b.start_date || b.date || '')))[0] || null;
+      const cappedEmpEnd = endDt || (nextLaterEmpSa ? (prevDayISO(String(nextLaterEmpSa.start_date || nextLaterEmpSa.date || '').slice(0, 10)) || '') : '');
+      const laterEmpSplitExists = Boolean(nextLaterEmpSa && (!endDt || String(nextLaterEmpSa.start_date || nextLaterEmpSa.date || '').slice(0, 10) <= endDt));
       const stSlug = staffName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
 
-      if (openSa && openSaStart === startDt) {
-        if (norm(openSa.role || '') !== norm(nextRole) || String(openSa.end_date || '').slice(0, 10) !== endDt) {
-          const updSa = Object.assign({}, openSa, {
+      if (sameDaySa) {
+        const nextSameEnd = laterEmpSplitExists ? String(sameDaySa.end_date || '').slice(0, 10) : endDt;
+        const nextSameStatus = laterEmpSplitExists ? (sameDaySa.status || empStatusFor(startDt, nextSameEnd)) : empStatusFor(startDt, nextSameEnd);
+        if (norm(sameDaySa.role || '') !== norm(nextRole) || String(sameDaySa.end_date || '').slice(0, 10) !== nextSameEnd || sameDaySa.status !== nextSameStatus) {
+          if (rollbackSnap && typeof rollbackSnap.snapSeedRow === 'function' && sameDaySa.id != null) {
+            rollbackSnap.snapSeedRow('staff_assignments', String(sameDaySa.id));
+          }
+          const updSa = Object.assign({}, sameDaySa, {
             role: nextRole,
             role_category: nextCat,
-            end_date: endDt,
-            status: ended ? 'Ended' : 'Current',
+            end_date: nextSameEnd,
+            status: nextSameStatus,
             same_person_confirmed: true,
             modified_by: who,
             modified_at: nowAt
@@ -44302,10 +44867,17 @@
           upsertCustom('staff_assignments', updSa, false);
           pushPost('staff_assignments', updSa);
         }
-      } else if (openSa && startDt > openSaStart && norm(openSa.role || '') !== norm(nextRole)) {
-        const closedSa = Object.assign({}, openSa, {
-          end_date: earlierEndISO(openSa.end_date, prevDayISO(startDt) || openSaStart),
-          status: 'Ended',
+      } else if (predSa && (norm(predSa.role || '') !== norm(nextRole) || startDt > today || Boolean(dateCheck.trimPeers && dateCheck.trimPeers.length))) {
+        if (rollbackSnap && typeof rollbackSnap.snapSeedRow === 'function' && predSa.id != null) {
+          rollbackSnap.snapSeedRow('staff_assignments', String(predSa.id));
+        }
+        const newSaId = uid('sa');
+        const closedEndEmp = earlierEndISO(predSa.end_date, prevDayISO(startDt) || String(predSa.start_date || predSa.date || startDt).slice(0, 10));
+        const closedSa = Object.assign({}, predSa, {
+          _prev_end_date: predSa.end_date || '',
+          end_date: closedEndEmp,
+          status: (closedEndEmp && closedEndEmp < today) ? 'Ended' : (String(predSa.start_date || '').slice(0, 10) > today ? 'Scheduled' : 'Current'),
+          _auto_closed_by_id: newSaId,
           same_person_confirmed: true,
           modified_by: who,
           modified_at: nowAt
@@ -44313,7 +44885,7 @@
         upsertCustom('staff_assignments', closedSa, false);
         pushPost('staff_assignments', closedSa);
         const newSa = {
-          id: uid('sa'),
+          id: newSaId,
           name: `ASGN-${startDt.replace(/-/g, '')}-${stSlug}`,
           company: co,
           date: startDt,
@@ -44321,10 +44893,11 @@
           staff: staffName,
           role: nextRole,
           role_category: nextCat,
-          equipment: openSa.equipment || '',
+          equipment: predSa.equipment || '',
           start_date: startDt,
-          end_date: endDt,
-          status: ended ? 'Ended' : 'Current',
+          end_date: cappedEmpEnd,
+          status: empStatusFor(startDt, cappedEmpEnd),
+          _auto_closed_prev_id: String(predSa.id || ''),
           notes: record.notes || '',
           source: 'app',
           entered_by: (activeUser() && activeUser().full_name) || who,
@@ -44337,7 +44910,7 @@
         const savedNew = upsertCustom('staff_assignments', newSa, true);
         if (rollbackSnap && typeof rollbackSnap.dropOnRestore === 'function') rollbackSnap.dropOnRestore('staff_assignments', savedNew.id);
         pushPost('staff_assignments', savedNew);
-      } else if (!openSa && !ended) {
+      } else if (!ended) {
         const newSa = {
           id: uid('sa'),
           name: `ASGN-${startDt.replace(/-/g, '')}-${stSlug}`,
@@ -44349,8 +44922,8 @@
           role_category: nextCat,
           equipment: '',
           start_date: startDt,
-          end_date: endDt,
-          status: 'Current',
+          end_date: cappedEmpEnd,
+          status: empStatusFor(startDt, cappedEmpEnd),
           notes: record.notes || '',
           source: 'app',
           entered_by: (activeUser() && activeUser().full_name) || who,
@@ -44365,7 +44938,7 @@
         pushPost('staff_assignments', savedNew);
       }
 
-      if (!ended && startDt <= todayISO()) {
+      if (!ended && startDt <= today && !laterEmpSplitExists) {
         const smHit = resolveStaffMember(staffName, co);
         if (smHit && (norm(smHit.role || '') !== norm(nextRole) || norm(smHit.role_category || '') !== norm(nextCat))) {
           const updSm = Object.assign({}, smHit, {
@@ -44704,7 +45277,8 @@
     rawAssigns.forEach((sa, sIdx) => {
       const aStart = String(sa.start_date || sa.date || '').slice(0, 10) || today;
       const aEnd = String(sa.end_date || '').slice(0, 10);
-      const aEnded = sa.status === 'Ended' || Boolean(aEnd && aEnd < today);
+      const aScheduled = isStaffAssignScheduledAfter(sa, today);
+      const aEnded = !aScheduled && (sa.status === 'Ended' || Boolean(aEnd && aEnd < today));
       const aRole = String(sa.role || '').trim();
       const aEq = String(sa.equipment || '').trim();
       const aCat = resolveRoleCategory(aRole, sa.role_category || '');
@@ -44717,21 +45291,24 @@
         ? (!coveredByContractRole || eqMoved || rawContracts.length === 0)
         : (rawContracts.length === 0 || (roleMoved && !coveredByContractRole));
       if (shouldEmit && (aRole || aEq)) {
-        if (roleMoved) roleChangesCount++;
-        const lbl = roleMoved ? 'Role Change' : (eqMoved ? 'Equipment Change' : 'Role Assigned');
+        if (roleMoved && !aScheduled) roleChangesCount++;
+        const lbl = aScheduled ? 'Scheduled Role' : (roleMoved ? 'Role Change' : (eqMoved ? 'Equipment Change' : 'Role Assigned'));
         const detParts = [];
+        if (aScheduled) detParts.push(`Scheduled from ${fmtDateDMY(aStart)}`);
         if (roleMoved) detParts.push(`Role: ${prevSaRole} to ${aRole}`);
         const hasEquipDiff = Boolean(prevSaEq && aEq && norm(prevSaEq) !== norm(aEq));
         const hasInitialEquip = Boolean(aEq && !prevSaEq);
+        const spanDays = aScheduled ? 0 : _inclusiveDaysIso(aStart, aEnd && aEnd <= today ? aEnd : today);
         events.push({
           sortKey: `${aStart}_2_${String(sIdx).padStart(3, '0')}`,
           date: aStart,
           endDate: aEnd,
           ended: aEnded,
-          isCurrentPeriod: !aEnded,
-          eventType: roleMoved ? 'role_change' : (eqMoved ? 'equipment_change' : 'role_assigned'),
+          scheduled: aScheduled,
+          isCurrentPeriod: !aEnded && !aScheduled,
+          eventType: aScheduled ? 'scheduled_role' : (roleMoved ? 'role_change' : (eqMoved ? 'equipment_change' : 'role_assigned')),
           badgeLabel: lbl,
-          badgeTone: roleMoved ? 'brass' : 'info',
+          badgeTone: aScheduled ? 'info' : (roleMoved ? 'brass' : 'info'),
           company: sa.company || '',
           role: aRole,
           roleCategory: aCat,
@@ -44748,8 +45325,8 @@
           pkgDeltaPct: null,
           breakDays: 0,
           breakLabel: '',
-          workedDays: _inclusiveDaysIso(aStart, aEnd && aEnd <= today ? aEnd : today),
-          workedLabel: formatTenureSpanDays(_inclusiveDaysIso(aStart, aEnd && aEnd <= today ? aEnd : today)),
+          workedDays: spanDays,
+          workedLabel: aScheduled ? `Starts ${fmtDateDMY(aStart)}` : formatTenureSpanDays(spanDays),
           spellNum: 0,
           detail: detParts.join(' · '),
           recordTable: 'staff_assignments',
@@ -44771,8 +45348,8 @@
     const awaySinceDays = awaySinceDate ? Math.max(0, _inclusiveDaysIso(nextDayISO(awaySinceDate) || awaySinceDate, today)) : 0;
     const awaySinceLabel = awaySinceDays > 0 ? formatTenureSpanDays(awaySinceDays) : '';
 
-    const openSaLatest = rawAssigns
-      .filter(sa => sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today))
+    const inForceSaList = rawAssigns
+      .filter(sa => isStaffAssignInForceAt(sa, today))
       .sort((a, b) => {
         const as = String(a.start_date || a.date || '').slice(0, 10);
         const bs = String(b.start_date || b.date || '').slice(0, 10);
@@ -44780,9 +45357,17 @@
         const aC = a.source !== 'seed' || customSaMap.has(String(a.id || ''));
         const bC = b.source !== 'seed' || customSaMap.has(String(b.id || ''));
         return (bC ? 1 : 0) - (aC ? 1 : 0);
-      })[0]
-      || rawAssigns[rawAssigns.length - 1]
-      || null;
+      });
+    const pastSaFallback = rawAssigns
+      .filter(sa => {
+        const sDt = String(sa.start_date || sa.date || '').slice(0, 10);
+        return !sDt || sDt <= today;
+      })
+      .slice(-1)[0] || null;
+    const openSaLatest = inForceSaList[0] || pastSaFallback || null;
+    const nextScheduledSa = rawAssigns
+      .filter(sa => isStaffAssignScheduledAfter(sa, today))
+      .sort((a, b) => String(a.start_date || a.date || '').localeCompare(String(b.start_date || b.date || '')))[0] || null;
     const currentRole = String(
       (smRec && smRec.role && !(smRec.source === 'seed' && smRec._syntheticRole))
         ? smRec.role
@@ -44839,6 +45424,8 @@
         currentRole,
         currentCategory,
         currentEquipment,
+        scheduledRole: nextScheduledSa ? String(nextScheduledSa.role || '').trim() : '',
+        scheduledRoleDate: nextScheduledSa ? String(nextScheduledSa.start_date || nextScheduledSa.date || '').slice(0, 10) : '',
         canSeeDollars,
         initialPkgUsd,
         currentPkgUsd,
@@ -44922,7 +45509,7 @@
         : (ev.badgeTone === 'info' ? 'badge-info' : (ev.badgeTone === 'warn' ? 'badge-warn' : (ev.badgeTone === 'brass' ? 'badge-brass' : 'badge-muted')));
       const periodStr = ev.eventType === 'stopped_work'
         ? `<span data-i18n-audit="1">${esc(fmtDateDMY(ev.date))}</span>`
-        : `<span data-i18n-audit="1">${esc(fmtDateDMY(ev.date))}${ev.endDate ? ` to ${esc(fmtDateDMY(ev.endDate))}` : (ev.isCurrentPeriod ? ' to Present' : '')}</span>`;
+        : `<span data-i18n-audit="1">${esc(fmtDateDMY(ev.date))}${ev.endDate ? ` to ${esc(fmtDateDMY(ev.endDate))}` : (ev.scheduled ? ' (Scheduled)' : (ev.isCurrentPeriod ? ' to Present' : ''))}</span>`;
       let compHtml = '<span class="mu cell-empty">—</span>';
       if (ev.recordTable === 'employments' && ev.eventType !== 'stopped_work') {
         if (!canSeeDollars) {
@@ -44999,7 +45586,7 @@
           <div class="career-kpi-card">
             <small>Current Role</small>
             <b>${esc(s.currentRole || 'Unset')}</b>
-            <span>${esc(s.currentCategory || 'Site & Operations')}${s.currentEquipment ? ` · ${esc(s.currentEquipment)}` : ''}</span>
+            <span>${esc(s.currentCategory || 'Site & Operations')}${s.currentEquipment ? ` · ${esc(s.currentEquipment)}` : ''}${s.scheduledRole && s.scheduledRoleDate ? ` · Scheduled: ${esc(s.scheduledRole)} (${esc(fmtDateDMY(s.scheduledRoleDate))})` : ''}</span>
           </div>
           <div class="career-kpi-card">
             <small>Current Package</small>
@@ -45223,6 +45810,11 @@
           toast('Staff profile not found for this record.', 'err');
           return;
         }
+        const roleDateChk = validateStaffRoleEffectiveDate({ staffName, company: targetCo, origRow: smOrigRef, effFrom, fromStart: careerFromStart });
+        if (!roleDateChk.ok) {
+          toast(roleDateChk.error, 'err');
+          return;
+        }
         roleBusy = true;
         roleSaveBtn.disabled = true;
         const origSm = Object.assign({}, smOrigRef);
@@ -45233,11 +45825,12 @@
           const who = (activeUser() && activeUser().email) || '';
           const modAt = nextMonotonicIsoForRecord(origSm, smTarget);
           const nextCat = resolveRoleCategory(nextRole, smTarget.role_category || smTarget.worker_category || 'Site & Operations') || 'Site & Operations';
+          const isFutureRoleEff = !careerFromStart && effFrom > todayISO();
           Object.assign(smTarget, {
-            role: nextRole,
-            role_category: nextCat,
-            worker_category: nextCat,
-            default_equipment: nextEq,
+            role: isFutureRoleEff ? (origSm.role || '') : nextRole,
+            role_category: isFutureRoleEff ? (origSm.role_category || origSm.worker_category || nextCat) : nextCat,
+            worker_category: isFutureRoleEff ? (origSm.worker_category || origSm.role_category || nextCat) : nextCat,
+            default_equipment: isFutureRoleEff ? (origSm.default_equipment || '') : nextEq,
             same_person_confirmed: true,
             modified_by: who,
             modified_at: modAt
@@ -45254,9 +45847,15 @@
             if (rbSnap && typeof rbSnap.dropOnRestore === 'function') rbSnap.dropOnRestore('staff_roles', ensuredCareerRoleRec.id);
             extraPosts.push(['staff_roles', Object.assign({}, ensuredCareerRoleRec)]);
           }
+          const careerRoleSaveRec = Object.assign({}, smTarget, {
+            role: nextRole,
+            role_category: nextCat,
+            worker_category: nextCat,
+            default_equipment: nextEq
+          });
           syncStaffRoleAndEquipmentOnSave({
             crKey: 'staff_members',
-            record: smTarget,
+            record: careerRoleSaveRec,
             origRow: origSm,
             isNew: false,
             effectiveFrom: effFrom,
@@ -45265,6 +45864,13 @@
             extraApiPosts: extraPosts,
             rollbackSnap: rbSnap
           });
+          Object.assign(smTarget, {
+            role: careerRoleSaveRec.role,
+            role_category: careerRoleSaveRec.role_category,
+            worker_category: careerRoleSaveRec.worker_category,
+            default_equipment: careerRoleSaveRec.default_equipment
+          });
+          if (ci >= 0) Object.assign(STATE.customRecords.staff_members[ci], smTarget);
           applyCustomRecordsToSeed();
           stampBatchModifiedAt(extraPosts, 'staff_members', smTarget);
 
@@ -45302,7 +45908,9 @@
           saveLocalAuthAndRecords();
           renderApp();
           if (shouldPost) syncWithCloud(true);
-          toast(`Role updated to ${nextRole} from ${fmtDateDMY(effFrom)}.`, 'ok');
+          toast(isFutureRoleEff
+            ? `Role change to ${nextRole} scheduled for ${fmtDateDMY(effFrom)}.`
+            : `Role updated to ${nextRole} from ${fmtDateDMY(effFrom)}.`, 'ok');
           showRecordInspector(key, row.id || row.name || staffName, {
             fromCrumbIdx: STATE.inspectorHistory.length - 1,
             tab: (opts && opts.activeTab) || 'general',
@@ -62627,6 +63235,14 @@
       _empCareerMap.set(cacheKey, tl || null);
       return tl || null;
     };
+    const _probationSnData = (subMode === 'contracts' && isAlertRuleEnabled('S24') && typeof getFirstHireProbationSentinelData === 'function')
+      ? getFirstHireProbationSentinelData()
+      : null;
+    const _probationStartDay = _probationSnData ? _probationSnData.startDay : 75;
+    const _probationEndDay = _probationSnData ? _probationSnData.probationDays : 90;
+    const _probationEmpIdSet = _probationSnData
+      ? new Set((_probationSnData.rows || []).map(r => String(r.emp_id || r.rid || '')).filter(Boolean))
+      : new Set();
     const filteredEmpBase = subMode === 'contracts'
       ? (STATE.chipFilter === 'all' ? empAll : empAll.filter(e => {
           const ended = e.status === 'Ended' || (e.end_date && String(e.end_date) < today);
@@ -62650,6 +63266,9 @@
             const tl = _getEmpCareerTl(e.staff, e.company || '');
             const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
             return Boolean(c && c.roleChanged);
+          }
+          if (STATE.chipFilter === 'probation_emp') {
+            return _probationEmpIdSet.has(String(e.id || ''));
           }
           if (STATE.chipFilter === 'app') return isAppRecord(e);
           return true;
@@ -63749,6 +64368,7 @@
         const c = (tl && Array.isArray(tl.contracts)) ? tl.contracts.find(x => x && x.row && String(x.row.id || '') === String(e.id || '')) : null;
         return Boolean(c && c.roleChanged);
       }).length;
+      const probationEmpCount = empAll.filter(e => _probationEmpIdSet.has(String(e.id || ''))).length;
       const flRowsAll = filterRecords(SEED.records.freelance_entries || []);
       const flSorted = sortRows(flRowsAll, 'pay_fl', 'date', 'desc');
       const flShown = flSorted.slice(0, shownCount('pay_fl'));
@@ -63772,7 +64392,7 @@
       const saSorted = sortRows(saSearched, 'pay_sa', 'start_date', 'desc');
       const saColFiltered = saSorted;
       const saShown = saSorted.slice(0, shownCount('pay_sa'));
-      const saActiveCount = saColFiltered.filter(sa => sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today)).length;
+      const saActiveCount = saColFiltered.filter(sa => isStaffAssignInForceAt(sa, today)).length;
       const saWithEquipCount = saColFiltered.filter(sa => Boolean(sa.equipment)).length;
       const empRoleByKey = new Map();
       const _pickEmpRole = (stName, coName, roleVal, isAct, isSeed = false) => {
@@ -63788,7 +64408,8 @@
         if (!barePrev || (isAct && !barePrev.isAct)) empRoleByKey.set(sk, { role: rClean, isAct: Boolean(isAct) });
       };
       saBase.forEach(sa => {
-        const isAct = sa.status !== 'Ended' && (!sa.end_date || String(sa.end_date).slice(0, 10) >= today);
+        if (isStaffAssignScheduledAfter(sa, today)) return;
+        const isAct = isStaffAssignInForceAt(sa, today);
         _pickEmpRole(sa.staff, sa.company || 'WTC', sa.role, isAct, sa && sa.source === 'seed');
       });
       ((SEED.records && SEED.records.company_drivers) || []).forEach(cd => {
@@ -63829,6 +64450,7 @@
                 ${rehiredEmpCount ? chip('rehired_emp', `Returned (${rehiredEmpCount})`) : ''}
                 ${(canShowAttDollars && raisedEmpCount) ? chip('raised_emp', `Salary Changes (${raisedEmpCount})`) : ''}
                 ${roleChgEmpCount ? chip('role_chg_emp', `Role Changes (${roleChgEmpCount})`) : ''}
+                ${(probationEmpCount || STATE.chipFilter === 'probation_emp') ? chip('probation_emp', `Probation ${_probationStartDay}-${_probationEndDay}d (${probationEmpCount})`) : ''}
                 ${chip('app', 'App-entered')}
               </div>
             </div>
@@ -64024,7 +64646,8 @@
               </thead>
               <tbody>
                 ${saShown.map(sa => {
-                  const ended = sa.status === 'Ended' || Boolean(sa.end_date && String(sa.end_date).slice(0, 10) < today);
+                  const scheduled = isStaffAssignScheduledAfter(sa, today);
+                  const ended = !scheduled && (sa.status === 'Ended' || Boolean(sa.end_date && String(sa.end_date).slice(0, 10) < today));
                   const rCat = sa.role_category || resolveRoleCategory(sa.role, '');
                   return `
                   <tr class="rrow ${ended ? 'is-ended-row' : ''}" data-rkey="staff_assignments" data-rid="${esc(sa.id)}">
@@ -64035,7 +64658,7 @@
                     <td class="mono">${sa.equipment ? relLink('equipment', sa.equipment) : '<span class="mu">—</span>'}</td>
                     <td class="mono">${esc(fmtDateDMY(sa.start_date))}</td>
                     <td class="mono">${esc(sa.end_date ? fmtDateDMY(sa.end_date) : 'Open')}</td>
-                    <td><span class="badge ${ended ? 'badge-muted' : 'badge-ok'}">${ended ? 'Ended' : 'Active'}</span></td>
+                    <td><span class="badge ${scheduled ? 'badge-info' : (ended ? 'badge-muted' : 'badge-ok')}">${scheduled ? 'Scheduled' : (ended ? 'Ended' : 'Active')}</span></td>
                     <td>${sa.notes ? esc(sa.notes) : '<span class="mu">—</span>'}</td>
                   </tr>`;
                 }).join('') || emptyRow(9, 'No staff role & equipment assignments match filter')}
@@ -64102,7 +64725,7 @@
                     <td>${coBadge(f.company || 'WTC')}</td>
                     <td>${wrapMonogramNameHtml(relLink('employments', f.staff, f.staff, true), f.staff, { staff: true, company: f.company || '' })}</td>
                     <td>${f.site ? relLink('sites', f.site) : '—'}</td>
-                    <td class="r">${fmtNum(f.hours || 0, 1)}</td>
+                    <td class="r">${Number(f.hours || 0) > 0 ? fmtNum(f.hours, 1) : '<span class="mu">—</span>'}</td>
                     <td class="r">${Number(f.extra_hours || 0) > 0 ? fmtNum(f.extra_hours, 1) : '<span class="mu">—</span>'}</td>
                     ${canShowAttDollars ? `<td class="r">${fmtUSD(f.rate_usd || 0, 2)}</td><td class="r"><strong>${fmtUSD(rowTot, 2)}</strong></td>` : ''}
                     <td class="mu">${f.notes ? esc(f.notes) : '<span class="mu">—</span>'}</td>
@@ -101547,6 +102170,7 @@
     let tsSnBrief = null;
     let ptSnBrief = null;
     let swSnBrief = null;
+    let prbSnBrief = null;
     let customHitsMap = {};
 
     try {
@@ -101554,6 +102178,7 @@
       items = buildSentinelItems();
       snSliceData = sentinelSlice();
       kpiData = getKPI();
+      if (isAlertRuleEnabled('S24')) prbSnBrief = getFirstHireProbationSentinelData();
       if (targetInd === 'Manufacturing') nbSnBrief = getNetBackSentinelData();
       if (targetInd === 'Manufacturing' && isAlertRuleEnabled('S17')) tsSnBrief = getTruckSizeSentinelData();
       if (targetInd === 'Manufacturing' && isAlertRuleEnabled('S23')) ptSnBrief = getPerTruckMultSentinelData();
@@ -101954,6 +102579,49 @@
               ? `${fmtNum(inRen, 0)} salarié(s) disposent d’un récépissé de renouvellement déposé en attente de délivrance officielle.`
               : 'Aucun document expiré, proche d’échéance ou permis manquant n’a été détecté.'),
           'Ouvrez le Registre du personnel ou les Contrats pour mettre à jour les dates d’expiration, saisir un récépissé de renouvellement ou éditer le Dossier Contrat & CNSS avant signature.'
+        ];
+        return { expUsd, rowCnt, topParty, topSubEn, topSubAr, topSubFr, physValEn, physValAr, physValFr, bEn, bAr, bFr };
+      }
+
+      if (rid === 'S24') {
+        const prb = prbSnBrief || { startDay: 75, probationDays: 90, critDaysLeft: 5, rows: [], flaggedCount: 0, critCount: 0, warnCount: 0, totalActiveFirstSpellChecked: 0, totalMonthlyPkgUsd: null };
+        const canSeePay = typeof canViewPayrollDollarAmounts === 'function' && Boolean(canViewPayrollDollarAmounts());
+        expUsd = (canSeePay && prb.totalMonthlyPkgUsd != null) ? prb.totalMonthlyPkgUsd : 0;
+        rowCnt = prb.flaggedCount || 0;
+        const top = (prb.rows && prb.rows[0]) || null;
+        topParty = top ? sanitizePlain(top.staff) : 'No Repeat Offenders';
+        topSubEn = top ? `Day ${fmtNum(top.tenure_days, 0)} / ${fmtNum(prb.probationDays, 0)} · ${fmtNum(top.days_left, 0)}d left (${fmtDateDMY(top.probation_end_date)})` : 'No first hires in probation window';
+        topSubAr = top ? `اليوم ${fmtNum(top.tenure_days, 0)} من ${fmtNum(prb.probationDays, 0)} · متبقٍ ${fmtNum(top.days_left, 0)} ي (${fmtDateDMY(top.probation_end_date)})` : 'لا يوجد معيّنون جدد في نافذة التجربة';
+        topSubFr = top ? `Jour ${fmtNum(top.tenure_days, 0)} / ${fmtNum(prb.probationDays, 0)} · ${fmtNum(top.days_left, 0)} j restants (${fmtDateDMY(top.probation_end_date)})` : 'Aucune première embauche en fin d’essai';
+        physValEn = `${fmtNum(rowCnt, 0)} in Day ${fmtNum(prb.startDay, 0)} to ${fmtNum(prb.probationDays, 0)} (${fmtNum(prb.critCount || 0, 0)} critical)`;
+        physValAr = `${fmtNum(rowCnt, 0)} بين اليوم ${fmtNum(prb.startDay, 0)} و${fmtNum(prb.probationDays, 0)} (${fmtNum(prb.critCount || 0, 0)} حرج)`;
+        physValFr = `${fmtNum(rowCnt, 0)} du jour ${fmtNum(prb.startDay, 0)} au ${fmtNum(prb.probationDays, 0)} (${fmtNum(prb.critCount || 0, 0)} critique)`;
+        bEn = [
+          top
+            ? `${fmtNum(rowCnt, 0)} active first-hire contract(s) in ${companyEn} are inside the Day ${fmtNum(prb.startDay, 0)} to ${fmtNum(prb.probationDays, 0)} probation window (${fmtNum(prb.critCount || 0, 0)} within ${fmtNum(prb.critDaysLeft, 0)}d of cliff)${canSeePay && prb.totalMonthlyPkgUsd != null ? ` · monthly commitment ${fmtUSD(prb.totalMonthlyPkgUsd, 0)}` : ''}.`
+            : `${fmtNum(prb.totalActiveFirstSpellChecked || 0, 0)} active first-hire contract(s) in ${companyEn} were checked: none sit inside the Day ${fmtNum(prb.startDay, 0)} to ${fmtNum(prb.probationDays, 0)} probation window (rehired returnees excluded).`,
+          top
+            ? `Urgent review: ${topParty} (${sanitizePlain(top.role || 'Staff')}, hired ${fmtDateDMY(top.hire_date)}) reaches the Day ${fmtNum(prb.probationDays, 0)} cliff on ${fmtDateDMY(top.probation_end_date)} (${fmtNum(top.days_left, 0)}d left).`
+            : 'No initial-hire contracts are approaching their 90-day probation threshold right now.',
+          `Open Contracts (Probation ${fmtNum(prb.startDay, 0)}-${fmtNum(prb.probationDays, 0)}d filter) or click a flagged row to confirm retention or close the contract before the ${fmtNum(prb.probationDays, 0)}-day cliff.`
+        ];
+        bAr = [
+          top
+            ? `يوجد ${fmtNum(rowCnt, 0)} عقد تعيين أول نشط في ${companyAr} ضمن نافذة نهاية التجربة من اليوم ${fmtNum(prb.startDay, 0)} إلى ${fmtNum(prb.probationDays, 0)} (${fmtNum(prb.critCount || 0, 0)} خلال ${fmtNum(prb.critDaysLeft, 0)} أيام من الموعد)${canSeePay && prb.totalMonthlyPkgUsd != null ? ` · الالتزام الشهري ${fmtUSD(prb.totalMonthlyPkgUsd, 0)}` : ''}.`
+            : `تم فحص ${fmtNum(prb.totalActiveFirstSpellChecked || 0, 0)} عقد تعيين أول نشط في ${companyAr}: لا يوجد موظفون ضمن نافذة اليوم ${fmtNum(prb.startDay, 0)} إلى ${fmtNum(prb.probationDays, 0)} (المعاد تعيينهم مستبعدون).`,
+          top
+            ? `المراجعة العاجلة: ${locOffender(topParty, 'ar')} (تاريخ التعيين ${fmtDateDMY(top.hire_date)}) يصل إلى نهاية الـ ${fmtNum(prb.probationDays, 0)} يوماً في ${fmtDateDMY(top.probation_end_date)} (متبقٍ ${fmtNum(top.days_left, 0)} يوم).`
+            : 'لا توجد عقود تعيين أول تقترب حالياً من حد فترة التجربة البالغ 90 يوماً.',
+          `افتح العقود (مرشّح التجربة ${fmtNum(prb.startDay, 0)}-${fmtNum(prb.probationDays, 0)} يوماً) أو انقر على الصف المرصود لتأكيد التثبيت أو إنهاء العقد قبل انتهاء مهلة الـ ${fmtNum(prb.probationDays, 0)} يوماً.`
+        ];
+        bFr = [
+          top
+            ? `${fmtNum(rowCnt, 0)} contrat(s) actif(s) en 1re embauche sur ${companyFr} se trouvent dans la fenêtre d’essai jour ${fmtNum(prb.startDay, 0)} à ${fmtNum(prb.probationDays, 0)} (${fmtNum(prb.critCount || 0, 0)} à <= ${fmtNum(prb.critDaysLeft, 0)} j de l’échéance)${canSeePay && prb.totalMonthlyPkgUsd != null ? ` · engagement mensuel ${fmtUSD(prb.totalMonthlyPkgUsd, 0)}` : ''}.`
+            : `${fmtNum(prb.totalActiveFirstSpellChecked || 0, 0)} contrat(s) actif(s) en 1re embauche vérifié(s) sur ${companyFr} : aucun n’est dans la fenêtre jour ${fmtNum(prb.startDay, 0)} à ${fmtNum(prb.probationDays, 0)} (réembauches exclues).`,
+          top
+            ? `Priorité : ${locOffender(topParty, 'fr')} (embauché le ${fmtDateDMY(top.hire_date)}) atteint l’échéance du ${fmtNum(prb.probationDays, 0)}e jour le ${fmtDateDMY(top.probation_end_date)} (${fmtNum(top.days_left, 0)} j restants).`
+            : 'Aucun nouveau recrutement initial n’approche actuellement de l’échéance des 90 jours.',
+          `Ouvrez Contrats (filtre Essai ${fmtNum(prb.startDay, 0)}-${fmtNum(prb.probationDays, 0)} j) ou cliquez sur la ligne signalée pour confirmer ou clôturer le contrat avant l’échéance des ${fmtNum(prb.probationDays, 0)} jours.`
         ];
         return { expUsd, rowCnt, topParty, topSubEn, topSubAr, topSubFr, physValEn, physValAr, physValFr, bEn, bAr, bFr };
       }
@@ -102854,6 +103522,7 @@
         S16: { ar: 'مراقب التوقف المطوّل وانحراف موقع التفريغ', fr: 'Surveillance immobilisation prolongée & dérive site' },
         S17: { ar: 'نقلات بغير حجم الشاحنة المسجّل', fr: 'Voyages hors volume du journal du camion' },
         S23: { ar: 'نقلات منفردة محتسبة فوق السعر لكل شاحنة', fr: 'Voyages uniques facturés au-dessus du tarif par camion' },
+        S24: { ar: 'مراقب نهاية فترة التجربة (90 يوماً) للتعيين الأول', fr: 'Veille de fin de période d’essai (90 jours - 1re embauche)' },
         S18: { ar: 'مراقب تآكل المكابح وناقل الحركة على المنحدرات', fr: 'Veille usure freins & transmission en pente' },
         S19: { ar: 'مراقب تكرار الإلغاء والإلغاء بعد الطباعة وإعادة القيد بقيمة أقل', fr: 'Contrôle annulations répétées, après impression & ressaisie minorée' },
         S20: { ar: 'مدفوعات تتجاوز الرصيد الدائن للموردين والمواقع', fr: 'Paiements dépassant le crédit dû aux fournisseurs et sites' },
@@ -135430,6 +136099,26 @@
         }
         return { mode: 'shift', worked, sched, otH, ltH, impactUsd: canShowAttDollars ? impactUsd : null };
       }
+      if (STATE.modalForm === 'freelance' && val('f_fl_mode') === 'work') {
+        const flLump = /^lump/i.test(val('f_paytype') || '');
+        const flDaysWrap = $('wrap_fl_days');
+        if (flDaysWrap) flDaysWrap.hidden = flLump;
+        const flAmtLbl = $('lbl_emp_amount');
+        if (flAmtLbl) flAmtLbl.textContent = flLump ? 'Amount ($) *' : 'Day Rate ($) *';
+        // Rounded as the save rounds them, so the total shown is the total posted.
+        const flDays = flLump ? 0 : Math.max(0, round2(num('f_fl_days')));
+        const flAmt = Math.max(0, round2(num('f_amount')));
+        const flEd = STATE.editingRecord && STATE.editingRecord.crKey === 'freelance_entries' ? (STATE.editingRecord.orig || {}) : null;
+        const flExtraLive = (flEd && !flEd.pay_type) ? Math.max(0, Number(flEd.extra_hours || 0)) : 0;
+        const flFigTouched = ['f_amount', 'f_fl_days', 'f_paytype'].some(id => { const el = $(id); return Boolean(el && el.dataset && el.dataset.initVal !== undefined && String(el.value ?? '') !== String(el.dataset.initVal ?? '')); });
+        const flTotal = (flEd && !flEd.pay_type && !flFigTouched && flEd.total != null && flEd.total !== '')
+          ? round2(Number(flEd.total) || 0)
+          : (flLump ? round2(flAmt) : round2((flDays + flExtraLive) * flAmt));
+        setText('calc_emp_basis', flLump ? 'Lump Sum' : 'Daily');
+        setText('calc_fl_days', flLump ? '—' : fmtNum(flDays, flDays % 1 ? 1 : 0));
+        setText('calc_emp_total', canViewPayrollDollarAmounts() ? fmtUSD(flTotal, 2) : 'Restricted');
+        return { mode: 'freelance_work', total: flTotal };
+      }
       if (STATE.modalForm === 'employment' || STATE.modalForm === 'freelance') {
         const isContract = STATE.modalForm === 'employment';
         const pendSalEditRow = STATE.editingPendingSalaryId ? findEmploymentRecordById(STATE.editingPendingSalaryId) : null;
@@ -140583,6 +141272,34 @@
         try { stEl.focus({ preventScroll: true }); } catch (_) {}
       });
     }
+    // Freelance Work: Work Done (a dated entry) or Ongoing Arrangement. The two kinds have different fields, so the form
+    // is drawn again in the chosen kind, keeping what was already typed in the fields both share.
+    body.querySelectorAll('[data-fl-mode]').forEach(btn => {
+      btn.addEventListener('click', ev => {
+        ev.preventDefault();
+        const nextMode = btn.getAttribute('data-fl-mode') === 'arrangement' ? 'arrangement' : 'work';
+        if (val('f_fl_mode') === nextMode) return;
+        const keep = {};
+        ['f_company', 'f_date', 'f_staff', 'f_notes', 'f_paytype', 'f_amount'].forEach(id => { if ($(id)) keep[id] = $(id).value; });
+        const keepAtts = Array.isArray(FORM_UI.attachments) ? FORM_UI.attachments.slice() : [];
+        STATE.freelanceFormMode = nextMode;
+        openEntryModal('freelance', null, { forceSwitch: true, flModeSwitch: true });
+        // Pay basis options differ (Daily / Lump Sum both sides): a value the new kind does not offer is left as drawn.
+        Object.keys(keep).forEach(id => {
+          const el = $(id);
+          if (!el || keep[id] === '') return;
+          if (el.tagName === 'SELECT' && !Array.from(el.options).some(o => o.value === keep[id])) return;
+          setModalControlVal(id, keep[id]);
+        });
+        if (keepAtts.length) {
+          FORM_UI.attachments = keepAtts;
+          if (typeof renderEntryAttachmentsListUI === 'function') renderEntryAttachmentsListUI();
+        }
+        recalcForm();
+        const nextBtn = document.querySelector(`#flModeBar [data-fl-mode="${nextMode}"]`);
+        if (nextBtn) { try { nextBtn.focus({ preventScroll: true }); } catch (_) {} }
+      });
+    });
     body.querySelectorAll('[data-emp-salary-mode]').forEach(btn => {
       btn.addEventListener('click', ev => {
         ev.preventDefault();
@@ -144371,6 +145088,10 @@
       }
       if (!roleVal) addErr('f_role', 'Role is required.');
       if (!assignStartRaw) addErr('f_assign_start', 'Effective Start Date is required.');
+      else if (editCtx && editCtx.crKey === 'staff_members' && editCtx.orig) {
+        const staffDateChk = validateStaffRoleEffectiveDate({ staffName: nm, company: staffCo, origRow: editCtx.orig, effFrom: assignStart });
+        if (!staffDateChk.ok) addErr('f_assign_start', staffDateChk.error);
+      }
       const cleanOptIso = (fid, lbl) => {
         const s = val(fid);
         if (s && !isValidStrictIsoCalendarDate(s)) addErr(fid, `${lbl} must be a valid calendar YYYY-MM-DD date.`);
@@ -144480,7 +145201,8 @@
         addErr('f_date', `A role & equipment assignment for ${st} already starts on ${fmtDateDMY(date)}. Modify the existing log entry or choose a new Start Date.`);
       }
       const roleCat = resolveRoleCategory(roleVal, '');
-      const effStatus = (endDate && endDate < todayISO()) ? 'Ended' : 'Current';
+      const todayIsoBuild = todayISO();
+      const effStatus = (endDate && endDate < todayIsoBuild) ? 'Ended' : (date > todayIsoBuild ? 'Scheduled' : 'Current');
       const stSlug = String(st || 'STAFF').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
       const saSeq = String((((SEED.records && SEED.records.staff_assignments) || []).filter(a => a && norm(a.staff) === norm(st)).length) + 1).padStart(3, '0');
       record = {
@@ -144933,6 +145655,53 @@
         const isDoorTabletEditSave = Boolean(editCtx && editCtx.crKey === 'attendance' && editCtx.orig && editCtx.orig.origin === 'door_tablet');
         if (matchesTimingSave && !isDoorTabletEditSave) record.tab_sig = attendanceFigureSig(record);
       }
+    } else if (f === 'freelance' && val('f_fl_mode') === 'work') {
+      // Work Done: one dated piece of freelance work, saved to the Freelance Work ledger (freelance_entries). Daily =
+      // days worked x day rate; Lump Sum = the amount. Same staff, company and month explains a salary payment as
+      // "Freelance" and lists the person in Staff Members (owner 2026-11-30).
+      const st = val('f_staff');
+      const payBasis = /^lump/i.test(val('f_paytype') || '') ? 'Lump Sum' : 'Daily';
+      const amt = round2(num('f_amount'));
+      const days = payBasis === 'Daily' ? round2(num('f_fl_days')) : 0;
+      if (!st) addErr('f_staff', 'Staff is required.');
+      else if (isVoucherRefNotPersonName(st)) addErr('f_staff', VOUCHER_REF_AS_PERSON_MSG);
+      if (payBasis === 'Daily' && !(days > 0)) addErr('f_fl_days', 'Enter the days worked above zero.');
+      if (!(amt > 0)) addErr('f_amount', payBasis === 'Daily' ? 'Enter the day rate above zero.' : 'Enter the amount above zero.');
+      const origFl = (editCtx && editCtx.crKey === 'freelance_entries' && editCtx.orig) ? editCtx.orig : null;
+      crKey = 'freelance_entries';
+      // One pricing rule (shared with the 360 drawer, freelanceWorkTotal): a row with a pay basis is paid days x day
+      // rate (Daily) or its amount (Lump Sum); an older row without one keeps (hours + OT hours) x rate.
+      const flExtra = (origFl && !origFl.pay_type && Number(origFl.extra_hours || 0) > 0) ? Number(origFl.extra_hours) : 0;
+      // An older row whose figures were not touched keeps its own hours, rate, total and shape (a notes, date or site
+      // edit never re-prices it or turns it into a Lump Sum).
+      const flCtrlChanged = id => { const el = $(id); return Boolean(el && el.dataset && el.dataset.initVal !== undefined && String(el.value ?? '') !== String(el.dataset.initVal ?? '')); };
+      const keepOlderFigures = Boolean(origFl && !origFl.pay_type && !['f_amount', 'f_fl_days', 'f_paytype'].some(flCtrlChanged));
+      // A work entry under a name already active in this company is that person (one name per company): never a
+      // second identity, so the server's same-name guard is told so.
+      const flNewPerson = !origFl || !(typeof isSameNameEditOf === 'function' && isSameNameEditOf(origFl, st, company));
+      const flSameName = (flNewPerson && st && typeof findActiveSameNameInCompany === 'function')
+        ? findActiveSameNameInCompany(st, company, { refDate: date })
+        : null;
+      // An older row with OT hours stays on the older rule ((days + OT) x rate) when its figures change: a pay basis
+      // written on it would drop the OT on the next edit. Lump Sum is a pay basis the person chose, so it is written.
+      const flKeepOlderRule = Boolean(origFl && !origFl.pay_type && flExtra > 0 && payBasis === 'Daily');
+      record = {
+        ...base,
+        name: (origFl && origFl.name) ? origFl.name : `FLW ${date} ${st}`,
+        rep_date: repDate,
+        staff: st,
+        site: val('f_site') || '',
+        ...(keepOlderFigures
+          ? { hours: origFl.hours, extra_hours: origFl.extra_hours, rate_usd: origFl.rate_usd, total: origFl.total }
+          : {
+            ...(flKeepOlderRule ? {} : { pay_type: payBasis }),
+            hours: payBasis === 'Daily' ? days : null,
+            extra_hours: flExtra,
+            rate_usd: amt,
+            total: payBasis === 'Daily' ? round2((days + flExtra) * amt) : amt
+          }),
+        ...(flSameName ? { same_person_confirmed: true } : {})
+      };
     } else if (f === 'freelance' || f === 'employment') {
       const pendSalEditRow = STATE.editingPendingSalaryId ? findEmploymentRecordById(STATE.editingPendingSalaryId) : null;
       const salaryPending = !pendSalEditRow && val('f_salary_pending') === '1';
@@ -144987,13 +145756,21 @@
         if (sameDayContract) {
           addErr('f_date', `A contract for ${st} already starts on ${fmtDateDMY(date)}. Modify the existing contract or pick a new Start Date.`);
         }
+        const empRoleVal = val('f_role');
+        const isEmpStartEditOrNew = !editCtx || editCtx.crKey !== 'employments'
+          || (date && date !== String((editCtx.orig && (editCtx.orig.start_date || editCtx.orig.date)) || '').slice(0, 10));
+        if (st && empRoleVal && date && isEmpStartEditOrNew) {
+          const empRoleDateChk = validateStaffRoleEffectiveDate({ staffName: st, company, origRow: (editCtx && editCtx.crKey === 'employments' ? editCtx.orig : { name: st, company }), effFrom: date });
+          if (!empRoleDateChk.ok) addErr('f_date', empRoleDateChk.error);
+        }
         const wDays = Math.max(1, Math.round(num('f_workdays') || (/Daily/i.test(payType) ? 26 : 30)));
         const wHours = Math.max(1, round2(num('f_workhours') || 8));
         const vacRaw = val('f_vacdays');
         const vacDays = vacRaw !== '' ? Math.max(0, round2(num('f_vacdays'))) : 0;
         const reimbVal = salaryPending ? 0 : Math.max(0, round2(num('f_reimb')));
         const dedVal = salaryPending ? 0 : Math.max(0, round2(num('f_ded')));
-        const effStatus = (endDate && endDate < todayISO()) ? 'Ended' : 'Current';
+        const todayIsoEmp = todayISO();
+        const effStatus = (endDate && endDate < todayIsoEmp) ? 'Ended' : (date > todayIsoEmp ? 'Scheduled' : 'Current');
         if (pendSalEditRow) {
           record = Object.assign({}, pendSalEditRow, {
             company,
@@ -145899,7 +146676,7 @@
           'f_late_hours', 'f_leave_days', 'f_share', 'f_qty1', 'f_adj1', 'f_transadj1', 'f_qty2', 'f_adj2', 'f_transadj2',
           'f_floorprice', 'f_fuelbase', 'f_fuelstep', 'f_fuelsur',
           'f_trucksize', 'f_wh_Cost', 'f_new_part_cost', 'f_repair_cost', 'f_sale_proceeds', 'f_out_parts', 'f_out_labor',
-          'f_salary_pending', 'f_paytype', 'f_workdays', 'f_workhours'
+          'f_salary_pending', 'f_paytype', 'f_workdays', 'f_workhours', 'f_fl_days'
         ];
         // A rate basis set, changed or handed back on this save moves the leg's money even when no input changed
         const basisMovedOnSave = (f === 'sales' || f === 'raw') && c && !canModifyTextOnly()
@@ -147361,7 +148138,7 @@
               equipment: record.default_equipment || '',
               start_date: initAssignStart,
               end_date: '',
-              status: initAssignStart < todayISO() ? 'Current' : 'Current',
+              status: initAssignStart > todayISO() ? 'Scheduled' : 'Current',
               notes: record.notes || 'Initial profile role & equipment assignment',
               source: 'app',
               entered_by: record.entered_by,
@@ -147371,6 +148148,21 @@
             };
             STATE.customRecords.staff_assignments.unshift(initSa);
             extraApiPosts.push(['staff_assignments', Object.assign({}, initSa)]);
+          }
+          if (initAssignStart > todayISO()) {
+            // New staff member created with a future effective role date: hold profile role until start date arrives.
+            record.role = '';
+            record.default_equipment = '';
+            record.role_category = 'Site & Operations';
+            record.worker_category = 'Site & Operations';
+            if (Array.isArray(STATE.customRecords.staff_members)) {
+              const smNewIdx = STATE.customRecords.staff_members.findIndex(x => x && String(x.id) === String(record.id));
+              if (smNewIdx >= 0) {
+                Object.assign(STATE.customRecords.staff_members[smNewIdx], {
+                  role: '', default_equipment: '', role_category: 'Site & Operations', worker_category: 'Site & Operations'
+                });
+              }
+            }
           }
         } else if (isEditingExisting) {
           syncStaffRoleAndEquipmentOnSave({
@@ -147757,7 +148549,7 @@
               prev._prev_end_date = prev.end_date || '';
               if (crKey === 'employments' || crKey === 'staff_assignments') {
                 prev._prev_status = prev.status || 'Current';
-                prev.status = 'Ended';
+                prev.status = (prevCloseDate && prevCloseDate >= todayISO()) ? 'Current' : 'Ended';
               }
               prev.end_date = prevCloseDate;
               if (pid) closedIds.push(pid);
@@ -149564,8 +150356,12 @@
           const prevEq = String(sm.default_equipment || '');
           const coAssigns = smCo ? allAssignV.filter(x => !x.company || norm(canonCompany(x.company)) === smCo) : allAssignV;
           const coEmps = smCo ? allEmpV.filter(x => !x.company || norm(canonCompany(x.company)) === smCo) : allEmpV;
-          const survAssign = coAssigns.find(x => x.status !== 'Ended' && (!x.end_date || String(x.end_date).slice(0, 10) >= todayV)) || coAssigns[0] || null;
-          const survEmp = coEmps.find(x => x.status !== 'Ended' && (!x.end_date || String(x.end_date).slice(0, 10) >= todayV)) || coEmps[0] || null;
+          const survAssign = coAssigns.find(x => isStaffAssignInForceAt(x, todayV))
+            || coAssigns.find(x => !x.start_date || String(x.start_date).slice(0, 10) <= todayV)
+            || null;
+          const survEmp = coEmps.find(x => isStaffAssignInForceAt(x, todayV))
+            || coEmps.find(x => !x.start_date || String(x.start_date).slice(0, 10) <= todayV)
+            || null;
           const nextRole = (survAssign && survAssign.role) || (survEmp && survEmp.role) || '';
           const roleWasVoidedTarget = Boolean(voidedTarget.role && norm(prevRole) === norm(voidedTarget.role));
           if (nextRole && (roleWasVoidedTarget || !prevRole)) {
@@ -153191,6 +153987,8 @@
     STATE.editingPendingExpenseId = pendingExpRow ? String(pendingExpRow.id) : '';
     STATE.editingPendingRawId = pendingRawRow ? String(pendingRawRow.id) : '';
     STATE.editingPendingSalaryId = pendingSalRow ? String(pendingSalRow.id) : '';
+    // Freelance Work opens in Work Done every time; only its own Work Done / Ongoing Arrangement switch carries a kind.
+    if (!(opts && opts.flModeSwitch)) STATE.freelanceFormMode = '';
     const kBody = $('kioskFormBody');
     if (kBody) kBody.innerHTML = ''; // Prevent duplicate #f_* IDs while #entryModal is open
     STATE.modalForm = form;
@@ -155148,6 +155946,16 @@
         setModalControlVal('f_hours', Number(row.overtime_hours || 0));
         setModalControlVal('f_late_hours', Number(row.late_hours || 0));
       }
+    } else if (form === 'freelance' && crKey === 'freelance_entries') {
+      const flTot = Number(row.total != null && row.total !== '' ? row.total : (Number(row.hours || 0) * Number(row.rate_usd || 0))) || 0;
+      const flDays = Number(row.hours || 0);
+      // Older work entries carry no pay basis: hours with a rate read as Daily, a bare total as Lump Sum.
+      const flLump = /^lump/i.test(String(row.pay_type || '')) || (!row.pay_type && !(flDays > 0 && Number(row.rate_usd || 0) > 0));
+      setModalControlVal('f_staff', row.staff || '');
+      setModalControlVal('f_site', row.site || '');
+      setModalControlVal('f_paytype', flLump ? 'Lump Sum' : 'Daily');
+      setModalControlVal('f_fl_days', flLump ? '' : (flDays > 0 ? flDays : 1));
+      setModalControlVal('f_amount', flLump ? round2(flTot) : (Number(row.rate_usd || 0) || ''));
     } else if (form === 'employment' || form === 'freelance') {
       setModalControlVal('f_staff', row.staff || '');
       if ($('f_father_name')) {
@@ -166192,13 +167000,22 @@
         const openAtEff = getStaffRoleModifyContext(row, staffRoleSaveCompany(row), effDt).openCustomAssign;
         const openStart = openAtEff ? String(openAtEff.start_date || openAtEff.date || '').slice(0, 10) : '';
         const isSplitMod = Boolean(!roleFromStartMod && openAtEff && openStart && effDt > openStart && (norm(nextRole) !== norm(openAtEff.role || '') || norm(nextEq) !== norm(openAtEff.equipment || '')));
+        const modDateChk = validateStaffRoleEffectiveDate({ staffName: row.name || row.staff || '', company: staffRoleSaveCompany(row), origRow: row, effFrom: effDt, fromStart: roleFromStartMod });
+        const modEffEl = $('insp_edit_effective_from');
+        const modEffEdited = Boolean(modEffEl && modEffEl.dataset.userEdited === '1');
         if (roleFromStartMod) {
           html = `<span><span>Role Correction</span>: <b>${esc(nextRole || 'Unset')}</b> (${esc(roleCat)})</span><span><span>Since</span>: <b dir="ltr" data-no-i18n="1">${esc(fmtDateDMY(effDt))}</b></span>${nextEq ? `<span>Unit: <b>${esc(nextEq)}</b></span>` : ''}`;
+        } else if (!modDateChk.ok) {
+          html = `<span style="color:var(--crit)">${esc(modDateChk.error)}</span>`;
+        } else if (effDt > todayISO() && (norm(nextRole) !== norm(row.role || '') || norm(nextEq) !== norm(row.default_equipment || '') || modEffEdited)) {
+          html = `<span>${esc(`Scheduled Role: ${nextRole || 'Unset'} from ${fmtDateDMY(effDt)}`)}</span><span>${esc(`Active role remains ${row.role || 'Unset'} until that date`)}</span>`;
+        } else if (modDateChk.trimPeers && modDateChk.trimPeers.length) {
+          const trimP = modDateChk.trimPeers[0];
+          html = `<span>${esc(`Role Assignment: ${nextRole || 'Unset'} from ${fmtDateDMY(effDt)}`)}</span><span>${esc(`Trims prior ${trimP.role || 'Role'} end date to ${fmtDateDMY(prevDayISO(effDt))}`)}</span>`;
         } else if (isSplitMod) {
-          const prevEndDmy = fmtDateDMY(prevDayISO(effDt) || openStart);
-          html = `<span>Role Transition: <b>${esc(openAtEff.role || 'Prior')}</b> (ends ${esc(prevEndDmy)}) to <b>${esc(nextRole || 'Unset')}</b> (from ${esc(fmtDateDMY(effDt))})</span>`;
+          html = `<span>${esc(`Role Transition: ${openAtEff.role || 'Prior'} to ${nextRole || 'Unset'}`)}</span><span><span>Effective From</span>: <b data-no-i18n="1">${esc(fmtDateDMY(effDt))}</b></span>`;
         } else {
-          html = `<span>Role Assignment: <b>${esc(nextRole || 'Unset')}</b> (${esc(roleCat)})</span><span>Effective From: <b>${esc(fmtDateDMY(effDt))}</b></span>${nextEq ? `<span>Unit: <b>${esc(nextEq)}</b></span>` : ''}`;
+          html = `<span><span>Role Assignment</span>: <b>${esc(nextRole || 'Unset')}</b> · <span>${esc(roleCat)}</span></span><span><span>Effective From</span>: <b data-no-i18n="1">${esc(fmtDateDMY(effDt))}</b></span>${nextEq ? `<span><span>Unit</span>: <b data-no-i18n="1">${esc(nextEq)}</b></span>` : ''}`;
         }
       } else if (key === 'fuel_malfunctions') {
         const mItem = getModVal('item') || row.item || 'Diesel';
@@ -166638,6 +167455,7 @@
         const pendingUpdates = {};
         let effFromDate = todayISO();
         let effToDate = '';
+        let inspEffFromEdited = false;
         let validationError = '';
 
         modDrawer.querySelectorAll('[data-mod-field]').forEach(inp => {
@@ -166660,6 +167478,7 @@
           if (fDef.agreementLocked) return;
           if (fk === 'effective_from') {
             effFromDate = inp.value || todayISO();
+            if (inp.dataset.userEdited === '1') inspEffFromEdited = true;
             return;
           }
           if (fk === 'effective_to') {
@@ -166878,6 +167697,26 @@
         if (key === 'staff_members' && effFromDate && !isValidStrictIsoCalendarDate(effFromDate)) {
           toast('Role Effective From must be a valid calendar YYYY-MM-DD date.', 'err');
           return;
+        }
+        if (key === 'staff_members' && !inspRoleFromStart && ('role' in pendingUpdates || 'default_equipment' in pendingUpdates || inspEffFromEdited)) {
+          const inspDateChk = validateStaffRoleEffectiveDate({ staffName: row.name || row.staff || '', company: staffRoleSaveCompany(row), origRow: row, effFrom: effFromDate, fromStart: inspRoleFromStart });
+          if (!inspDateChk.ok) {
+            toast(inspDateChk.error, 'err');
+            return;
+          }
+        }
+        if (key === 'employments' && 'start_date' in pendingUpdates) {
+          const empStartCand = String(pendingUpdates.start_date !== undefined ? pendingUpdates.start_date : (row.start_date || row.date || '')).slice(0, 10);
+          const empRoleCand = String(pendingUpdates.role !== undefined ? pendingUpdates.role : (row.role || '')).trim();
+          const empStaffCand = String(pendingUpdates.staff !== undefined ? pendingUpdates.staff : (row.staff || row.name || '')).trim();
+          const empCoCand = String(pendingUpdates.company !== undefined ? pendingUpdates.company : (row.company || defaultEntryCompany() || '')).trim();
+          if (empStaffCand && empRoleCand && empStartCand) {
+            const empChk = validateStaffRoleEffectiveDate({ staffName: empStaffCand, company: empCoCand, origRow: row, effFrom: empStartCand });
+            if (!empChk.ok) {
+              toast(empChk.error, 'err');
+              return;
+            }
+          }
         }
         const candStartDt = String((pendingUpdates.start_date !== undefined ? pendingUpdates.start_date : row.start_date) || '').slice(0, 10);
         const candEndDt = String((pendingUpdates.end_date !== undefined ? pendingUpdates.end_date : (pendingUpdates.effective_to !== undefined ? pendingUpdates.effective_to : (row.end_date || row.effective_to))) || '').slice(0, 10);
@@ -167543,8 +168382,17 @@
           }
         } else if (key === 'freelance_entries') {
           if (('hours' in pendingUpdates || 'extra_hours' in pendingUpdates || 'rate_usd' in pendingUpdates) && !('total' in pendingUpdates)) {
-            const hrs = Number(row.hours || 0) + Number(row.extra_hours || 0);
-            row.total = round2(hrs * Number(row.rate_usd || 0));
+            // Same rule as the Freelance Work form: Lump Sum = its amount (kept in rate_usd); Daily = days (hours) x
+            // day rate, OT hours never priced at a day rate; an older row with no pay basis = (hours + OT hours) x rate.
+            const flPay = String(row.pay_type || '');
+            if (/^lump/i.test(flPay)) {
+              row.total = round2(Number(row.rate_usd || 0));
+            } else if (/^daily/i.test(flPay)) {
+              row.total = round2(Number(row.hours || 0) * Number(row.rate_usd || 0));
+            } else {
+              const hrs = Number(row.hours || 0) + Number(row.extra_hours || 0);
+              row.total = round2(hrs * Number(row.rate_usd || 0));
+            }
           }
         } else if (key === 'conversions') {
           if ('type' in pendingUpdates || 'usd_amount' in pendingUpdates || 'lbp_amount' in pendingUpdates || 'exchange_rate' in pendingUpdates) {
@@ -168306,7 +169154,7 @@
             extraApiPosts: hrInspExtraPosts
           });
         }
-        if (key === 'staff_members' && ('role' in pendingUpdates || 'default_equipment' in pendingUpdates || 'name' in pendingUpdates || 'staff' in pendingUpdates)) {
+        if (key === 'staff_members' && ('role' in pendingUpdates || 'default_equipment' in pendingUpdates || 'name' in pendingUpdates || 'staff' in pendingUpdates || inspEffFromEdited)) {
           syncStaffRoleAndEquipmentOnSave({
             crKey: 'staff_members',
             record: row,
@@ -168314,6 +169162,7 @@
             isNew: false,
             effectiveFrom: effFromDate,
             fromStart: inspRoleFromStart,
+            effFromEdited: inspEffFromEdited,
             wordsOnly: isSaveWordOnly,
             extraApiPosts: hrInspExtraPosts,
             rollbackSnap: inspRollbackSnap
@@ -168355,7 +169204,7 @@
               inspRollbackSnap.dropOnRestore(key, keptPeriodInsp.newId);
             }
           }
-          if (key === 'employments' && ('role' in pendingUpdates || keptPeriodInsp)) {
+          if (key === 'employments' && ('role' in pendingUpdates || 'start_date' in pendingUpdates || 'end_date' in pendingUpdates || 'status' in pendingUpdates || keptPeriodInsp)) {
             syncStaffRoleAndEquipmentOnSave({
               crKey: 'employments',
               record: row,
@@ -168461,7 +169310,10 @@
             return;
           }
           syncWithCloud(true);
-          toast(changedCount ? `✓ Record modified (${changedCount} field${changedCount === 1 ? '' : 's'} updated)` : '✓ Record saved');
+          const isScheduledStaffMod = Boolean(key === 'staff_members' && !inspRoleFromStart && effFromDate && effFromDate > todayISO() && ('role' in pendingUpdates || 'default_equipment' in pendingUpdates || inspEffFromEdited));
+          toast(isScheduledStaffMod
+            ? `Role change scheduled for ${fmtDateDMY(effFromDate)}.`
+            : (changedCount ? `✓ Record modified (${changedCount} field${changedCount === 1 ? '' : 's'} updated)` : '✓ Record saved'));
           if (inspBackpayHit) toast(backpayToastText(inspBackpayHit, row.staff || row.name), 'warn');
           if (keptPeriodInsp) toast(chronoKeptPeriodToastText(keptPeriodInsp), 'ok');
           showRecordInspector(key, row.id || row.name || idOrName, { fromCrumbIdx: STATE.inspectorHistory.length - 1, tab: activeTab, tableContext: tc, preserveScroll: true });
@@ -183596,7 +184448,11 @@
         opened = true;
       } else {
         if (!canEnterForm(snap.modalForm)) return false;
-        openEntryModal(snap.modalForm, null, { groupId: snap.modalGroupOverride || undefined, forceSwitch: true });
+        // A Freelance Work draft comes back in the kind it was typed in (Work Done or Ongoing Arrangement).
+        const flModeCtrl = snap.modalForm === 'freelance' ? (snap.controls || []).find(c => c && c.id === 'f_fl_mode') : null;
+        const flModeSnap = flModeCtrl ? String(flModeCtrl.value != null ? flModeCtrl.value : (flModeCtrl.val || '')) : '';
+        if (flModeSnap) STATE.freelanceFormMode = flModeSnap === 'arrangement' ? 'arrangement' : 'work';
+        openEntryModal(snap.modalForm, null, Object.assign({ groupId: snap.modalGroupOverride || undefined, forceSwitch: true }, flModeSnap ? { flModeSwitch: true } : {}));
         opened = true;
       }
       const m = $('entryModal');
@@ -206048,7 +206904,61 @@
     return indCos.some(c => cos.has(c));
   }
 
+  // In a scope of several companies (an industry group, All Companies) one person can hold a staff profile in each
+  // company. List the profile of the company the person's contract or freelance work is in and leave the others out
+  // (owner 2026-11-30: a person whose only contract is in BBConstruction also showed through their WTC profile). A
+  // profile with no company stands for every company. When none of a person's profiles is in a contract company, all
+  // stay, so a person is never dropped from the list; a contract with no company keeps every profile. A single-company
+  // scope is left as it is: there the list already shows only that company's contract staff.
+  function pickContractCompanyStaffProfiles(list, seedObj, scopeKeyOverride) {
+    const rows = Array.isArray(list) ? list : [];
+    if (rows.length < 2) return rows;
+    const hasOverride = scopeKeyOverride != null && String(scopeKeyOverride).trim() !== '';
+    const rawScope = String(hasOverride ? scopeKeyOverride : ((STATE && STATE.company) || 'manufacturing-group')).trim();
+    const scopeKey = COMPANY_KEY_BY_NAME[rawScope] || rawScope;
+    const isAllScope = rawScope === 'ALL' || Boolean(STATE && STATE._explicitAllScope && (!hasOverride || rawScope === STATE.company));
+    if (!isAllScope && scopeKey !== DEMO_COMPANY_KEY && !scopeKey.startsWith('industry:') && COMPANY_BU_MATCH[scopeKey]) return rows;
+    const idx = getStaffContractCompanies(seedObj);
+    const groups = new Map();
+    rows.forEach(r => {
+      const nm = String((r && (r.name || r.staff)) || '').trim();
+      if (!nm) return;
+      const keys = Array.from(freelanceStaffKeys(nm, r.company));
+      const pk = keys[0] || '';
+      if (!pk) return;
+      let g = groups.get(pk);
+      if (!g) { g = { rows: [], cos: new Set() }; groups.set(pk, g); }
+      g.rows.push(r);
+      keys.forEach(k => { const s = idx.get(k); if (s) s.forEach(c => g.cos.add(c)); });
+    });
+    const drop = new Set();
+    groups.forEach(g => {
+      if (g.rows.length < 2 || !g.cos.size || g.cos.has('*')) return;
+      const inContractCo = r => {
+        const co = String((r && r.company) || '').trim();
+        return !co || g.cos.has(norm(canonCompany(co)));
+      };
+      if (!g.rows.some(inContractCo)) return;
+      // Papers are copied to the profile of the record's own company only, so a profile the permit watchdog would
+      // flag (expired, due, watch window, missing permit, renewal in progress) stays, or this view would hide the
+      // alert. A profile with valid or no papers (a plain nationality, a valid ID) is left out as above.
+      g.rows.forEach(r => { if (!inContractCo(r) && !staffProfileHasPaperAlert(r, seedObj)) drop.add(r); });
+    });
+    return drop.size ? rows.filter(r => !drop.has(r)) : rows;
+  }
+  const STAFF_PAPER_ALERT_TIERS = new Set(['expired', 'critical_7', 'due_30', 'watch_60', 'missing_permit', 'renewal_submitted']);
+  function staffProfileHasPaperAlert(r, seedObj) {
+    if (!r || typeof evaluateStaffComplianceRow !== 'function') return false;
+    try {
+      const ev = evaluateStaffComplianceRow(r, seedObj);
+      return Boolean(ev && STAFF_PAPER_ALERT_TIERS.has(String(ev.tier || '')));
+    } catch (_) {
+      return false;
+    }
+  }
+
   window.__mfgIsStaffMemberAllowedForSeat = isStaffMemberAllowedForSeat;
+  window.__mfgPickContractCompanyStaffProfiles = pickContractCompanyStaffProfiles;
   window.__mfgIsStaffInSelectedCompanyScope = isStaffInSelectedCompanyScope;
   window.__mfgIsStaffContractedInScope = isStaffContractedInScope;
   window.__mfgCanAccessRdlReport = canAccessRdlReport;
@@ -232495,6 +233405,10 @@
         }
         if (cid === 'S20' && v === 'suppliers') {
           setView(v, { chipFilter: 'overpaid_ap' });
+          return;
+        }
+        if (cid === 'S24' && v === 'payroll_contracts' && isAlertRuleEnabled('S24') && typeof getFirstHireProbationSentinelData === 'function' && (getFirstHireProbationSentinelData().flaggedCount || 0) > 0) {
+          setView(v, { chipFilter: 'probation_emp' });
           return;
         }
         setView(v);
