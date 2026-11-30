@@ -3063,18 +3063,30 @@
     const btnId = isDomainInsp ? 'indInspAiDraftBtn' : 'inspAiDraftBtn';
     if (inspectorRoot.querySelector('#' + btnId)) return;
 
-    const cmdBar = isDomainInsp
-      ? (inspectorRoot.querySelector('#indInspThermalSlipBtn') && inspectorRoot.querySelector('#indInspThermalSlipBtn').parentElement)
-      : inspectorRoot.querySelector('.pa-cmd-actions');
+    const cmdBar = inspectorRoot.querySelector('.pa-cmd-actions')
+      || (isDomainInsp && inspectorRoot.querySelector('#indInspThermalSlipBtn') && inspectorRoot.querySelector('#indInspThermalSlipBtn').parentElement);
     if (!cmdBar) return;
 
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.id = btnId;
-    btn.className = isDomainInsp ? 'btn btn-outline-bar' : 'pa-cmd-btn btn-brass';
+    btn.className = isDomainInsp && !cmdBar.classList.contains('pa-cmd-actions')
+      ? 'btn btn-outline-bar'
+      : 'pa-cmd-btn insp-ai-act-btn';
     btn.setAttribute('data-ui-tip', tr('Draft human-prepared EN / AR / FR client or supplier follow-up grounded on this record'));
-    btn.innerHTML = `${ic('send_msg')} ${esc(tr('Draft Follow-Up'))}`;
-    cmdBar.insertBefore(btn, cmdBar.firstChild);
+    btn.innerHTML = `${ic('send_msg')} <span>Draft Follow-Up</span>`;
+    if (window.MFG_I18N && typeof window.MFG_I18N.translateDom === 'function') {
+      window.MFG_I18N.translateDom(btn);
+    }
+    const explainBtn = cmdBar.querySelector('#indInspExplainBriefBtn, #inspExplainBriefBtn');
+    const voidBtn = cmdBar.querySelector('#inspCmdVoidBtn');
+    if (explainBtn && explainBtn.parentNode === cmdBar) {
+      explainBtn.insertAdjacentElement('afterend', btn);
+    } else if (voidBtn && voidBtn.parentNode === cmdBar) {
+      cmdBar.insertBefore(btn, voidBtn);
+    } else {
+      cmdBar.appendChild(btn);
+    }
 
     const renderDraftBox = () => {
       let box = inspectorRoot.querySelector('#inspAiDraftDrawer');
@@ -3086,8 +3098,7 @@
         box = document.createElement('div');
         box.id = 'inspAiDraftDrawer';
         box.className = 'aie-draft-box';
-        if (isDomainInsp) cmdBar.parentElement.insertAdjacentElement('beforebegin', box);
-        else cmdBar.closest('.pa-cmd-bar').insertAdjacentElement('afterend', box);
+        (cmdBar.closest('.pa-cmd-bar') || cmdBar.parentElement).insertAdjacentElement('afterend', box);
       }
       const ctx = extractInspectorContext(inspectorRoot, isDomainInsp);
       const msg = sanitizeOutward(buildGroundedFollowUpDraft(ctx, EDGE_STATE.inspDraftLang));

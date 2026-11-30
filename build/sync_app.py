@@ -145,6 +145,10 @@ RELEASE_GATES = [
     ("isabi", "build/verify_perk_pay_edge.mjs", "node"),  # Edge: perk amounts survive older apps; posted perk months merge by month; payroll/Owner rights
     ("isabi-app", "build/verify_perk_values.mjs", "node"),  # perk amounts: dated rules, payroll register / salary form / Statement 10 tie-out
     ("isabi-app", "build/verify_perk_pay_local.py", "python"),  # server.py keeps perk amounts an older app leaves out; no amount change without payroll dollar rights
+    ("isabi-app", "build/verify_page_proportions.mjs", "node"),  # every page section shares the page edges and one rhythm, all views x 6 industries, desktop/wide/tablet/phone/RTL
+    ("isabi-app", "build/verify_form_proportions.mjs", "node"),  # all modals, 360 inspectors, and 12-track form grids x 6 industries, desktop/wide/tablet/phone/RTL/Dark
+    ("isabi-app", "build/verify_inspector_cmd_bar.mjs", "node"),  # 360° Inspector .pa-cmd-bar priority order, Modify Record CTA, 0 EN/AR/FR toggle & Light/Dark contrast
+    ("isabi", "build/verify_id_renewal_edge.mjs", "node"),  # WhatsApp ID renewal links: upload-only, one submission, HR-only company-scoped list/fetch/close
 ]
 
 

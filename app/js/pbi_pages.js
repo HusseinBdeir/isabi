@@ -97,6 +97,47 @@
     return true;
   }
 
+  // Staff Members lists the people with an employment contract (employments, any status) or freelance work
+  // (freelance_entries) in the selected company scope, all 6 industries (owner 2026-11-30). A profile linked only
+  // through drivers, salaries, attendance, role logs or a bare staff profile stays out of the list unless the person
+  // asks to see those profiles (STATE.showUncontractedStaff, the note under the views). The shell's cheap contract
+  // index decides (window.__mfgIsStaffContractedInScope, shared with the permit strip and the sidebar badge); the
+  // register's relation index is only the fallback. The company scope helper used by the HR pack, forms and statements
+  // (isStaffAllowedPbi) is unchanged.
+  function hasStaffContractPbi(r, rel) {
+    if (typeof window !== 'undefined' && typeof window.__mfgIsStaffContractedInScope === 'function') {
+      return Boolean(window.__mfgIsStaffContractedInScope(r, null));
+    }
+    const sr = lookupRelStaffPbi(rel || getHubRelIndex(typeof SEED !== 'undefined' ? SEED : null), r);
+    return Boolean(sr && (Number(sr.contracts_count || 0) > 0 || sr.has_daily_contract));
+  }
+  const _staffCheapCheckPbi = () => typeof window !== 'undefined' && typeof window.__mfgIsStaffContractedInScope === 'function';
+  function showUncontractedStaffPbi(ctx) {
+    const st = (ctx && ctx.STATE) || _activePbiState || (typeof window !== 'undefined' ? window.STATE : null);
+    return Boolean(st && st.showUncontractedStaff);
+  }
+  // { list, hidden }: the staff rows the register shows, and how many allowed profiles it leaves out.
+  function scopeStaffRegisterRowsPbi(rawList, seedObj, ctx) {
+    const allowed = (rawList || []).filter(r => isStaffAllowedPbi(r, seedObj, ctx));
+    const rel = _staffCheapCheckPbi() ? null : getHubRelIndex(seedObj);
+    if (showUncontractedStaffPbi(ctx)) {
+      return { list: allowed, hidden: 0, shownUncontracted: allowed.filter(r => !hasStaffContractPbi(r, rel)).length };
+    }
+    const list = allowed.filter(r => hasStaffContractPbi(r, rel));
+    return { list, hidden: allowed.length - list.length, shownUncontracted: 0 };
+  }
+  function staffHiddenNoteHtml(scoped) {
+    if (!scoped) return '';
+    const line = (n, one, many, btnLbl, flag) => `<div class="pa-staff-hidden-note mu" data-staff-hidden-note="1"><span class="mono" data-no-i18n="1">${fmtNum(n)}</span><span>${n === 1 ? one : many}</span><button type="button" class="btn btn-ghost-bar btn-sm" data-toggle-uncontracted-staff="${flag}">${btnLbl}</button></div>`;
+    if (scoped.hidden > 0) {
+      return line(scoped.hidden, 'staff profile without a contract is hidden', 'staff profiles without a contract are hidden', 'Show', '1');
+    }
+    if (scoped.shownUncontracted > 0) {
+      return line(scoped.shownUncontracted, 'staff profile without a contract is shown', 'staff profiles without a contract are shown', 'Hide', '0');
+    }
+    return '';
+  }
+
   function isMaskedPayrollColPbi(tableKey, colName) {
     if (typeof window !== 'undefined' && typeof window.__mfgIsMaskedPayrollCol === 'function') {
       return Boolean(window.__mfgIsMaskedPayrollCol(tableKey, colName));
@@ -1817,8 +1858,9 @@
       { id: 'active_contracts', label: 'Active Contracted', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Number(sr.active_contracts_count || 0) > 0; } },
       { id: 'pending_salary', label: 'Pending Salary ($0)', fn: (r, rel) => { if (!canViewPayrollMoneyPbi(null)) return false; const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.has_pending_salary); } },
       { id: 'drivers_ops', label: 'Drivers & Operators', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.is_driver_op || isStaffDriverOrOperatorRole(r.role || sr.active_role || sr.role || '', r.role_category || r.worker_category || '')); } },
-      { id: 'rehired_multispell', label: 'Returned / Multi-Spell', fn: r => { const tl = typeof window !== 'undefined' && typeof window.__mfgBuildStaffCareerTimeline === 'function' ? window.__mfgBuildStaffCareerTimeline(r) : null; return Boolean(tl && tl.summary && tl.summary.spellsCount > 1); } },
-      { id: 'uncontracted', label: 'Registry Only (No Contract)', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Number(sr.contracts_count || 0) === 0; } }
+      { id: 'rehired_multispell', label: 'Returned / Multi-Spell', fn: r => { const tl = typeof window !== 'undefined' && typeof window.__mfgBuildStaffCareerTimeline === 'function' ? window.__mfgBuildStaffCareerTimeline(r) : null; return Boolean(tl && tl.summary && tl.summary.spellsCount > 1); } }
+      // 'Registry Only (No Contract)' was removed 2026-11-30: the list now holds contract and freelance staff only, and
+      // the note under the views shows the profiles without a contract on request (STATE.showUncontractedStaff).
     ] },
     { key: 'staff_roles', group: '6 · Universal (All BUs)', universal: true, navView: 'reg_roles', label: 'Staff Roles', singularLabel: 'Staff Role', dvn: 'bhf_staffrole', form: 'staffrole', cols: ['name', 'role_category', 'pay_basis', 'operates_equipment', 'staff_count', 'active_assignments_count', 'contracts_count', 'notes'], relTables: ['staff_members', 'staff_assignments', 'employments'], views: [
       { id: 'all', label: 'All Staff Roles' },
@@ -1960,6 +2002,34 @@
     if (!parts.length) return '';
     if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
     return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
+  }
+
+  // Role colour + status fill for a staff or driver monogram (window.MFG_ROLE_TONE in js/app.js).
+  // Staff Members read the row's own Status column, so the fill never disagrees with it; a seat
+  // that cannot read that column gets the colour only.
+  function regMonoToneAttrs(tableKey, colKey, r, nameTxt, rel, ctx, viewId) {
+    const api = typeof window !== 'undefined' ? window.MFG_ROLE_TONE : null;
+    if (!api || !r || !nameTxt) return '';
+    let tone = null;
+    if (tableKey === 'staff_members' && colKey === 'name') {
+      // The row's own Role and Status cells, so the chip always agrees with its row; '—' keeps a
+      // blank Role as "no role set" instead of reading another record.
+      const masked = isMaskedHubColPbi('staff_members', 'salary_status', r, ctx, viewId);
+      const st = masked ? '' : String(cellValue(r, 'salary_status', 'staff_members', rel) || '').trim();
+      const facts = staffToneFactsPbi(nameTxt, r.company);
+      tone = api.forStaff(nameTxt, {
+        known: true,
+        company: r.company || '',
+        role: String(cellValue(r, 'role', 'staff_members', rel) || '').trim() || '—',
+        category: facts ? facts.category : '',
+        active: masked || !st ? null : api.isActiveStatus(st)
+      });
+    } else if (tableKey === 'drivers' && (colKey === 'name' || colKey === 'driver')) {
+      tone = api.forStaff(nameTxt, { company: r.company || '', fallbackFamily: 'fleet' });
+    } else if (tableKey === 'employments' && colKey === 'staff') {
+      tone = api.forStaff(nameTxt, { company: r.company || '' });
+    }
+    return tone ? api.attrs(tone) : '';
   }
 
   function wrapQuickFilterBadge(badgeHtml, qfCtx, colKey, valStr) {
@@ -3001,6 +3071,7 @@
         if (sm.company && st.companies) st.companies.add(sm.company);
         if (sm.father_name && !st.father_name) st.father_name = sm.father_name;
         if (sm.role && !st.role) st.role = sm.role;
+        if (sm.role && !st.sm_role) st.sm_role = sm.role;
         if (sm.role_category && !st.role_category) st.role_category = sm.role_category;
         if (sm.phone && !st.phone) st.phone = sm.phone;
         if (sm.default_equipment && !st.default_equipment) st.default_equipment = sm.default_equipment;
@@ -3687,6 +3758,48 @@
       : '';
     if (cCo && rel.staffByKey && rel.staffByKey[`${cCo}|${nm}`]) return rel.staffByKey[`${cCo}|${nm}`];
     return (rel.staffByName && rel.staffByName[nm]) || null;
+  }
+
+  // Role-colour facts for one person (window.MFG_ROLE_TONE in js/app.js), read from the Staff
+  // Members register's own index, which is scoped to the seat, its companies and the industry: a
+  // monogram on any screen shows the role and status that register shows, and nothing the seat
+  // cannot open there. Role in the register's order (its staff_members effRole). One index read is
+  // shared by every row of a render (cleared on the next microtask).
+  let _toneRelTick = null;
+  function staffToneFactsPbi(name, company) {
+    const nm = String(name || '').trim();
+    const seed = typeof window !== 'undefined' ? window.MFG_SEED : null;
+    if (!nm || !seed || !seed.records) return null;
+    const stRef = _activePbiState || (typeof window !== 'undefined' ? window.STATE : null);
+    const tickKey = `${seed._customRev || 0}|${(stRef && stRef.company) || ''}|${stRef && stRef.activeUserIdx != null ? stRef.activeUserIdx : ''}`;
+    if (!_toneRelTick || _toneRelTick.key !== tickKey) {
+      _toneRelTick = { key: tickKey, rel: getHubRelIndex(seed) };
+      const clear = () => { _toneRelTick = null; };
+      if (typeof queueMicrotask === 'function') queueMicrotask(clear); else Promise.resolve().then(clear);
+    }
+    const rel = _toneRelTick.rel;
+    const k = norm(nm);
+    const rawCo = String(company || '').trim();
+    const cCo = rawCo ? norm((typeof window.__mfgCanonCompany === 'function') ? window.__mfgCanonCompany(rawCo) : rawCo) : '';
+    let st = cCo && rel.staffByKey ? rel.staffByKey[`${cCo}|${k}`] : null;
+    if (!st) {
+      // No company on the row (or none matched): the by-name entry merges every company the
+      // industry scope let in. A seat limited to some companies gets nothing from it when the
+      // person also works for a company outside that seat's list.
+      st = rel.staffByName ? rel.staffByName[k] : null;
+      if (st && rel._rlsCoNormSet && st.companies && typeof st.companies.forEach === 'function') {
+        let outside = false;
+        st.companies.forEach(c => {
+          const canon = (typeof window.__mfgCanonCompany === 'function') ? window.__mfgCanonCompany(String(c || '')) : String(c || '');
+          const ck = norm(canon);
+          if (ck && !rel._rlsCoNormSet.has(ck)) outside = true;
+        });
+        if (outside) return null;
+      }
+    }
+    if (!st) return null;
+    const role = (st._active_is_custom && st.active_role) || st.sm_role || st.active_role || st.role || '';
+    return { role: String(role || ''), category: st.role_category || '', status: String(st.salary_status || '') };
   }
   function round2(n) { return Math.round(Number(n || 0) * 100) / 100; }
   function uniq(arr, freqMap) {
@@ -8313,6 +8426,32 @@
       const siteStaffRows = staffPayrollRows.filter(s => s.site_days_counted > 0 || s.site_days > 0 || s.site_allow > 0).sort((a, b) => b.site_allow - a.site_allow || b.earnings - a.earnings);
       logRows.sort((a, b) => String(b.start_date || '').localeCompare(String(a.start_date || '')) || (Number(b.daily_usd || b.usd_amount || 0) - Number(a.daily_usd || a.usd_amount || 0)));
       const freelanceContractStaff = empRows.filter(e => /Freelance|Daily/i.test(String(e.type || ''))).sort((a, b) => String(b.start_date || '').localeCompare(String(a.start_date || '')) || (Number(b.daily_rate || b.salary_usd || 0) - Number(a.daily_rate || a.salary_usd || 0)));
+      // Freelance work entries in scope (not voided), and the salary payments of the same staff, company and month that
+      // paid them (owner 2026-11-30: the $300 WTC freelance work of May 2026 was paid with salary voucher SAL #2510).
+      // Paid counts each month's matched payments up to that month's freelance total, plus any workbook freelance figure.
+      const flScopeRows = filterRecords(rec.freelance_entries || [], { ignoreSearch: true }).filter(r => r && !r.voided).filter(matchCommon);
+      const flEntryUsd = r => Number(r.total != null && r.total !== '' ? r.total : (Number(r.hours || 0) * Number(r.rate_usd || 0))) || 0;
+      const flEarnedUsd = flScopeRows.reduce((a, r) => a + flEntryUsd(r), 0);
+      const flMatch = typeof window !== 'undefined' && typeof window.__mfgGetFreelanceWorkForMonth === 'function' ? window.__mfgGetFreelanceWorkForMonth : null;
+      // Each staff/company/month of the in-scope entries, with what those entries earned; only payments of those months
+      // count (a payment may fall after the period's end), each month capped at its in-scope earned amount.
+      const flEarnedByMonth = new Map();
+      const flPaidByMonth = new Map();
+      if (flMatch && flScopeRows.length) {
+        flScopeRows.forEach(r => {
+          const hit = flMatch(r.staff, r.company, String(r.date || r.rep_date || '').slice(0, 7));
+          if (hit) flEarnedByMonth.set(hit, (flEarnedByMonth.get(hit) || 0) + flEntryUsd(r));
+        });
+        filterRecords(rec.salaries || [], { ignoreSearch: true, ignorePeriod: true }).filter(matchCommon).forEach(sv => {
+          if (!sv || sv.voided || !sv.staff) return;
+          const hit = flMatch(sv.staff, sv.company, String(sv.payroll_month || sv.date || '').slice(0, 7));
+          if (!hit || !flEarnedByMonth.has(hit)) return;
+          const usd = (typeof window !== 'undefined' && window.MFG_FX && typeof window.MFG_FX.voucherUsd === 'function') ? Number(window.MFG_FX.voucherUsd(sv) || 0) : Number(sv.amount || sv.usd_amount || 0);
+          flPaidByMonth.set(hit, (flPaidByMonth.get(hit) || 0) + usd);
+        });
+      }
+      let flPaidUsd = Number(k.freelance_paid || 0);
+      flPaidByMonth.forEach((paid, hit) => { flPaidUsd += Math.min(paid, flEarnedByMonth.get(hit) || 0); });
       const unmatchedSal = (prSn.unmatched_salary_by_staff || []).filter(matchCommon);
 
       const totBase = staffPayrollRows.reduce((a, r) => a + r.base, 0);
@@ -8631,11 +8770,11 @@
         <div class="pbi-overview-bands" style="padding-top:6px">
           ${kpiBand('', [
             { label: 'Freelancers', value: fmtNum(freelanceContractStaff.length), sub: 'With Freelance / Daily contract' },
-            { label: 'Shifts', value: fmtNum((rec.freelance_entries || []).length), sub: 'Logged freelance shifts' },
-            { label: 'Hours', value: fmtNum((rec.freelance_entries || []).reduce((a, r) => a + Number(r.hours || 0), 0), 1), sub: 'Regular + extra hours' },
-            { label: 'Earned', value: canPayUsd12 ? fmtUSD((rec.freelance_entries || []).reduce((a, r) => a + Number(r.total || 0), 0), 0) : 'Restricted', sub: canPayUsd12 ? 'From freelance work entries' : 'Payroll figures restricted' },
-            { label: 'Paid', value: canPayUsd12 ? fmtUSD(k.freelance_paid || 0, 0) : 'Restricted', sub: canPayUsd12 ? 'Freelance disbursements' : 'Payroll figures restricted' },
-            { label: 'Balance due', value: canPayUsd12 ? fmtUSD(((rec.freelance_entries || []).reduce((a, r) => a + Number(r.total || 0), 0)) - Number(k.freelance_paid || 0), 0) : 'Restricted', sub: canPayUsd12 ? 'Earned - Paid' : 'Payroll figures restricted' }
+            { label: 'Shifts', value: fmtNum(flScopeRows.length), sub: 'Logged freelance shifts' },
+            { label: 'Hours', value: fmtNum(flScopeRows.reduce((a, r) => a + Number(r.hours || 0), 0), 1), sub: 'Regular + extra hours' },
+            { label: 'Earned', value: canPayUsd12 ? fmtUSD(flEarnedUsd, 0) : 'Restricted', sub: canPayUsd12 ? 'From freelance work entries' : 'Payroll figures restricted' },
+            { label: 'Paid', value: canPayUsd12 ? fmtUSD(flPaidUsd, 0) : 'Restricted', sub: canPayUsd12 ? 'Freelance disbursements' : 'Payroll figures restricted' },
+            { label: 'Balance due', value: canPayUsd12 ? fmtUSD(Math.max(0, flEarnedUsd - flPaidUsd), 0) : 'Restricted', sub: canPayUsd12 ? 'Earned - Paid' : 'Payroll figures restricted' }
           ])}
         </div>
         <div class="pbi-grid-62-38">
@@ -8652,7 +8791,7 @@
             { label: 'Freelancer', key: 'staff', bold: true },
             { label: 'Hours', key: 'hours', r: true, fmt: v => fmtNum(v, 1) },
             { label: 'Extra hrs', key: 'extra_hours', r: true, fmt: v => fmtNum(v, 1) }
-          ], filterRecords(rec.freelance_entries, { ignoreSearch: true }).filter(matchCommon), { emptyMsg: 'No freelance shifts logged in this period — use + Post Transaction › Freelance Entry to record shift work', unitLabel: 'shifts' })}
+          ], flScopeRows, { emptyMsg: 'No freelance shifts logged in this period — use + Post Transaction › Freelance Entry to record shift work', unitLabel: 'shifts' })}
 
           ${pbiTable('Freelance & daily rate contracts', canPayUsd12 ? [
             { label: 'Freelancer / Staff', key: 'staff', bold: true },
@@ -10612,7 +10751,7 @@
 
   function _getHubTableChipCounts(SEED, STATE, ctx, tablePool) {
     const allowedKey = typeof ctx.allowedCompanyNames === 'function' ? ctx.allowedCompanyNames().join(',') : '';
-    const cKey = `${(SEED && SEED._customRev) || 0}|${STATE.company}|${STATE._officialScopeActive ? 1 : 0}|${allowedKey}|${_hubRelStamp}|${tablePool.length}`;
+    const cKey = `${(SEED && SEED._customRev) || 0}|${STATE.company}|${STATE._officialScopeActive ? 1 : 0}|${allowedKey}|${_hubRelStamp}|${tablePool.length}|${STATE.showUncontractedStaff ? 1 : 0}`;
     if (_hubChipCountsCacheKey === cKey && _hubChipCountsCacheVal) return _hubChipCountsCacheVal;
     const byKey = {};
     let rawPrCnt = 0;
@@ -10622,7 +10761,7 @@
       const tUniv = Boolean(t.universal);
       let tRows = ctx.filterRecords((SEED.records && SEED.records[t.key]) || [], { ignorePeriod: true, ignoreSearch: true, ignoreCompany: tUniv, ignoreRls: tUniv });
       if (t.key === 'staff_members') {
-        tRows = tRows.filter(r => isStaffAllowedPbi(r, SEED, ctx));
+        tRows = scopeStaffRegisterRowsPbi(tRows, SEED, ctx).list;
       }
       if (t.key === 'price_rules') {
         let salesCnt = 0;
@@ -10871,7 +11010,7 @@
     const canViewExpTbl = canViewExpensesPbi(ctx);
     const canViewProfitTbl = canViewProfitPbi(ctx);
     const scopedRawList = meta.key === 'staff_members'
-      ? (rawList || []).filter(r => isStaffAllowedPbi(r, SEED, ctx))
+      ? scopeStaffRegisterRowsPbi(rawList, SEED, ctx).list
       : (meta.key === 'price_rules' && mode === 'tbl'
         ? (rawList || []).filter(r => (canViewProfitTbl || !/^commission$/i.test(String((r && r.rule_type) || '').trim())) && (canViewExpTbl || !/^(?:Purchase Price \(Site\)|Transport Price \(Site\))$/i.test(String((r && r.rule_type) || '').trim())))
         : rawList);
@@ -10920,8 +11059,9 @@
     const canViewProfitTbl = canViewProfitPbi(_tblCtx);
     const canViewPartnerTbl = canViewPartnerSplitsPbi(_tblCtx);
     const canViewTaxTbl = canViewTaxPbi(_tblCtx);
+    const staffScopedTbl = meta.key === 'staff_members' ? scopeStaffRegisterRowsPbi(rawList, SEED, _tblCtx) : null;
     const scopedRawList = meta.key === 'staff_members'
-      ? (rawList || []).filter(r => isStaffAllowedPbi(r, SEED, _tblCtx))
+      ? staffScopedTbl.list
       : (meta.key === 'price_rules'
         ? (rawList || []).filter(r => (canViewProfitTbl || !/^commission$/i.test(String((r && r.rule_type) || '').trim())) && (canViewExpTbl || !/^(?:Purchase Price \(Site\)|Transport Price \(Site\))$/i.test(String((r && r.rule_type) || '').trim())))
         : rawList);
@@ -11142,6 +11282,7 @@
             </div>
           </div>
         </div>
+        ${staffScopedTbl ? staffHiddenNoteHtml(staffScopedTbl) : ''}
         ${typeof ctx.renderColFilterBar === 'function' ? ctx.renderColFilterBar('tbl_' + meta.key, activeCols) : ''}
         <div class="table-wrap">
           <table class="ledger-table">
@@ -11194,7 +11335,7 @@
                     const tblMonoTxt = (ci === 0 && !isMaskedPay && !isLookup && (meta.key === 'staff_members' || meta.key === 'drivers' || meta.key === 'customers' || meta.key === 'suppliers' || meta.key === 'employments') && (c === 'name' || c === 'staff' || c === 'driver' || c === 'customer' || c === 'supplier'))
                       ? regNameMonogram(cell)
                       : '';
-                    const tblPrimaryHtml = tblMonoTxt ? `<b class="reg-primary-name" data-monogram="${esc(tblMonoTxt)}">${innerHtml}</b>` : `<b>${innerHtml}</b>`;
+                    const tblPrimaryHtml = tblMonoTxt ? `<b class="reg-primary-name" data-monogram="${esc(tblMonoTxt)}"${regMonoToneAttrs(meta.key, c, r, cell, rel, _tblCtx, activeView.id)}>${innerHtml}</b>` : `<b>${innerHtml}</b>`;
                     return `<td class="${!isMaskedPay && (isMoney || isSignedUsd || isNum || isLbp || isSignedLbp) ? 'r' : ''}${/date|ticket|code|ext_ref|_no$|plate|version|_delta$|^ext_owes_|exchange_rate/.test(c) ? ' mono' : ''}">${ci === 0 ? `${tblPrimaryHtml}${appCell(r, meta.key)}` : innerHtml}</td>`;
                   }).join('')}
                 </tr>
@@ -11891,6 +12032,7 @@
     const isSitePr = meta.key === 'sites' && connKey === 'price_rules';
     const connIsUniv = Boolean(connMeta.universal);
     const connRawList = (SEED.records && SEED.records[connKey]) || [];
+    // Connected lists (a role's or a site's staff) keep every staff profile in scope, as their parent's counts do.
     const connBaseList = connKey === 'staff_members' ? connRawList.filter(r => isStaffAllowedPbi(r, SEED, ctx)) : connRawList;
     const rlsScoped = filterRecords(connBaseList, { ignorePeriod: true, ignoreSearch: true, ignoreCompany: connIsUniv, ignoreRls: connIsUniv, tableKey: connKey });
     const _connCtx = typeof ctx !== 'undefined' ? ctx : null;
@@ -12100,7 +12242,7 @@
                     const connMonoTxt = (ci === 0 && !isMaskedPay && !isLookup && (connKey === 'staff_members' || connKey === 'drivers' || connKey === 'customers' || connKey === 'suppliers' || connKey === 'employments') && (c === 'name' || c === 'staff' || c === 'driver' || c === 'customer' || c === 'supplier'))
                       ? regNameMonogram(cell)
                       : '';
-                    const connPrimaryHtml = connMonoTxt ? `<b class="reg-primary-name" data-monogram="${esc(connMonoTxt)}">${innerHtml}</b>` : `<b>${innerHtml}</b>`;
+                    const connPrimaryHtml = connMonoTxt ? `<b class="reg-primary-name" data-monogram="${esc(connMonoTxt)}"${regMonoToneAttrs(connKey, c, r, cell, rel, _connCtx, activeConnView.id)}>${innerHtml}</b>` : `<b>${innerHtml}</b>`;
                     return `<td class="${!isMaskedPay && (isMoney || isNum || isLbp || isSignedLbp) ? 'r' : ''}${/date|ticket|code|_no$|plate|version|_delta$|exchange_rate/.test(c) ? ' mono' : ''}">${ci === 0 ? `${connPrimaryHtml}${appCell(r, connKey)}` : innerHtml}</td>`;
                   }).join('')}
                 </tr>
@@ -12198,7 +12340,8 @@
     const canViewPartnerReg = canViewPartnerSplitsPbi(_regCtx);
     const canViewTaxReg = canViewTaxPbi(_regCtx);
     const canOpenHrPack = canAccessRdlPbi(_regCtx, '28');
-    const scopedRawList = meta.key === 'staff_members' ? (rawList || []).filter(r => isStaffAllowedPbi(r, SEED, _regCtx)) : rawList;
+    const staffScopedReg = meta.key === 'staff_members' ? scopeStaffRegisterRowsPbi(rawList, SEED, _regCtx) : null;
+    const scopedRawList = meta.key === 'staff_members' ? staffScopedReg.list : rawList;
     const views = (meta.views || [{ id: 'all', label: 'All ' + meta.label }]).filter(v => (isMfg || !v.mfgOnly) && !isMaskedHubViewPbi(meta.key, v.id, _regCtx));
     const activeViewId = (STATE.tableViews && STATE.tableViews[meta.key]) || 'all';
     const activeView = views.find(v => v.id === activeViewId) || views[0];
@@ -12346,6 +12489,7 @@
             </div>
           </div>
         </div>
+        ${staffScopedReg ? staffHiddenNoteHtml(staffScopedReg) : ''}
         ${typeof ctx.renderColFilterBar === 'function' ? ctx.renderColFilterBar('ureg_' + meta.key, activeCols) : ''}
         <div class="table-wrap">
           <table class="ledger-table">
@@ -12396,7 +12540,7 @@
                       ? `<button type="button" class="btn-xs staff-id-scan-inline-btn" data-open-staff-id-scan="${esc(r.id)}" data-ui-tip="Scan ID / Permit" aria-label="Scan ID / Permit">${pbiIcon('reg_staff_ids')}</button>`
                       : '';
                     const monoTxt = (ci === 0 && !isMaskedPay && (meta.key === 'staff_members' || meta.key === 'drivers' || meta.key === 'customers' || meta.key === 'suppliers')) ? regNameMonogram(cell) : '';
-                    const primaryCellHtml = monoTxt ? `<b class="reg-primary-name" data-monogram="${esc(monoTxt)}">${innerHtml}</b>` : `<b>${innerHtml}</b>`;
+                    const primaryCellHtml = monoTxt ? `<b class="reg-primary-name" data-monogram="${esc(monoTxt)}"${regMonoToneAttrs(meta.key, c, r, cell, rel, _regCtx, activeView.id)}>${innerHtml}</b>` : `<b>${innerHtml}</b>`;
                     return `<td class="${!isMaskedPay && (isMoney || isNum) ? 'r' : ''}${/^dob$|date|effective_to|ticket|code|_no$|plate|version|^rate$|vat_fx_rate|active_rate|vat_percent/.test(c) ? ' mono' : ''}">${ci === 0 ? `${primaryCellHtml}${appCell(r, meta.key)}${staffPackBtn}${staffScanBtn}` : innerHtml}</td>`;
                   }).join('')}
                 </tr>
@@ -15281,6 +15425,7 @@
     deriveExpenseCostClass,
     getHubTableDefaultSort,
     getHubRelIndex,
+    staffToneFacts: staffToneFactsPbi,
     clearHubRelKept: () => { _hubRelKept.clear(); _hubRelCache = null; _hubRelStamp = ''; },
     cellValue,
     renderChartPopHtml,
@@ -15291,6 +15436,7 @@
     getUnshrunkHubRegistryRows,
     renderTablesHub,
     renderUniversalRegistriesView,
+    scopeStaffRegisterRows: (rows, seedObj, ctx) => scopeStaffRegisterRowsPbi(rows, seedObj, ctx),
     renderCashFlowVisualsSection,
     renderSalesVisualsSection,
     buildMonthlyDeliveryTransportRows,
