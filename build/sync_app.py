@@ -8,11 +8,16 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 ISABI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _PARENT_DIR = os.path.dirname(ISABI_ROOT)
@@ -236,6 +241,11 @@ def _warning_block(stdout: str) -> list[str]:
 
 SYNC_JOBS_ENV = "ISABI_SYNC_JOBS"
 SYNC_JOBS_MAX = 8
+SYNC_TELEMETRY_ENV = "ISABI_SYNC_TELEMETRY_OUT"
+GATE_TIMINGS_CACHE_ENV = "ISABI_GATE_TIMINGS_PATH"
+GATE_TOP_N_ENV = "ISABI_GATE_TOP_N"
+DEFAULT_GATE_TOP_N = 10
+GATE_TIMINGS_MAX_KEYS = 500
 _LIGHT_BROWSER_MARKERS = (
     "makeTestProfileDir",
     "--headless",
@@ -243,6 +253,127 @@ _LIGHT_BROWSER_MARKERS = (
     "remote-debugging-port",
     "launchParityBrowser",
 )
+
+
+def gate_top_n() -> int:
+    """How many slowest gates to keep in gateSecsTop (default 10, clamped to [1, 50])."""
+    raw = (os.environ.get(GATE_TOP_N_ENV) or "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return min(int(raw), 50)
+    return DEFAULT_GATE_TOP_N
+
+
+def _gate_timings_cache_path() -> tuple[str, bool]:
+    raw = (os.environ.get(GATE_TIMINGS_CACHE_ENV) or "").strip()
+    if raw:
+        return raw, True
+    return os.path.join(os.path.expanduser("~"), ".theo", "isabi-sync-gate-secs.json"), False
+
+
+def load_gate_timing_hints() -> dict[str, float]:
+    """Load persisted per-gate durations for slowest-first (LPT) worker scheduling."""
+    path, explicit_env = _gate_timings_cache_path()
+    if not explicit_env and subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            if math.isfinite(fv) and fv >= 0.0:
+                out[k] = fv
+    return out
+
+
+def save_gate_timing_hints(observed: dict[str, float]) -> None:
+    """Persist observed passing gate durations atomically (best effort)."""
+    if not observed:
+        return
+    path, explicit_env = _gate_timings_cache_path()
+    if not explicit_env and subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return
+    merged: dict[str, float] = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            existing = json.load(fh)
+        if isinstance(existing, dict):
+            for k, v in existing.items():
+                if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    fv = float(v)
+                    if math.isfinite(fv) and fv >= 0.0:
+                        merged[k] = round(fv, 2)
+    except (OSError, ValueError, TypeError):
+        pass
+    for k, v in observed.items():
+        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            if math.isfinite(fv) and fv >= 0.0:
+                merged.pop(k, None)
+                merged[k] = round(fv, 2)
+    if not merged:
+        return
+    if len(merged) > GATE_TIMINGS_MAX_KEYS:
+        merged = dict(list(merged.items())[-GATE_TIMINGS_MAX_KEYS:])
+    parent = os.path.dirname(os.path.abspath(path))
+    tmp_path = ""
+    try:
+        os.makedirs(parent, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=parent, prefix=".sync-timings-", suffix=".tmp", delete=False
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(merged, fh, ensure_ascii=False, indent=1)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except OSError:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def top_gate_timings(gate_secs: dict[str, float], limit: int | None = None) -> dict[str, float]:
+    """Return the top N slowest gates sorted descending by rounded/raw seconds, then gate name."""
+    cap = gate_top_n() if limit is None else max(1, int(limit))
+    valid: list[tuple[str, float]] = []
+    for k, v in (gate_secs or {}).items():
+        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            if math.isfinite(fv) and fv >= 0.0:
+                valid.append((k, fv))
+    valid.sort(key=lambda item: (-round(item[1], 1), -item[1], item[0]))
+    return {k: round(v, 1) for k, v in valid[:cap]}
+
+
+def write_sync_telemetry(payload: dict) -> None:
+    """Write structured sync timing telemetry to ISABI_SYNC_TELEMETRY_OUT atomically (best effort)."""
+    out_path = (os.environ.get(SYNC_TELEMETRY_ENV) or "").strip()
+    if not out_path:
+        return
+    parent = os.path.dirname(os.path.abspath(out_path))
+    tmp_path = ""
+    try:
+        os.makedirs(parent, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=parent, prefix=".sync-telemetry-", suffix=".tmp", delete=False
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(payload, fh, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp_path, out_path)
+    except OSError:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def sync_gate_jobs() -> int:
@@ -274,10 +405,12 @@ def _gate_tier(repo: str, rel: str) -> str:
 
 
 def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None) -> dict:
+    gate_id = f"{repo}/{rel}"
     roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
     script = os.path.join(roots[repo], *rel.split("/"))
     if not os.path.isfile(script):
-        return {"ok": True, "rc": 0, "stdout_lines": [f"SKIP: release gate {repo}/{rel} is not in this tree"], "stderr_lines": []}
+        return {"ok": True, "rc": 0, "gate": gate_id, "secs": 0.0, "skipped": True,
+                "stdout_lines": [f"SKIP: release gate {repo}/{rel} is not in this tree"], "stderr_lines": []}
     env = dict(os.environ)
     if interp == "python":
         exe = sys.executable
@@ -287,6 +420,9 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
             return {
                 "ok": False,
                 "rc": 1,
+                "gate": gate_id,
+                "secs": 0.0,
+                "skipped": False,
                 "stdout_lines": [],
                 "stderr_lines": [
                     f"ERROR: release gate {repo}/{rel} needs Node.js, and none was found (PATH, ~/.local/node, "
@@ -300,30 +436,47 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
         env.update(extra_env)
     if rel == "build/verify_public_names.py":
         env["ISABI_NAMES_REQUIRE_REPO"] = "1"
+    t0 = time.monotonic()
     try:
         chk = subprocess.run([exe, script], capture_output=True, text=True, encoding="utf-8", errors="replace",
                              cwd=roots[repo], env=env, timeout=timeout_s, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
+        elapsed = round(max(0.0, time.monotonic() - t0), 2)
         errs = [f"ERROR: release gate {repo}/{rel} did not finish within {timeout_s} s; sync stopped."]
         if interp != "python":
             errs.append(
                 f"  A browser gate first waits for this PC's one browser slot, and that wait counts. Run sync_app.py again,\n"
                 f"  or allow longer for this run: set {GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does)."
             )
-        return {"ok": False, "rc": 1, "stdout_lines": [], "stderr_lines": errs}
+        return {"ok": False, "rc": 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
+    elapsed = round(max(0.0, time.monotonic() - t0), 2)
     tail = (chk.stdout.strip().splitlines() or ["(no output)"])[-1]
     if chk.returncode != 0:
-        errs = [f"ERROR: release gate {repo}/{rel} failed (exit {chk.returncode}) in sync_app.py!"]
+        errs = [f"ERROR: release gate {repo}/{rel} failed (exit {chk.returncode}, {elapsed:.1f}s) in sync_app.py!"]
         if chk.stdout:
             errs.append(chk.stdout[-6000:])
         if chk.stderr:
             errs.append(chk.stderr[-3000:])
-        return {"ok": False, "rc": chk.returncode or 1, "stdout_lines": [], "stderr_lines": errs}
-    out_lines = [f"OK: release gate {repo}/{rel}: {tail}"]
+        return {"ok": False, "rc": chk.returncode or 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
+    out_lines = [f"OK: release gate {repo}/{rel} ({elapsed:.1f}s): {tail}"]
     if show_warnings:
         for line in _warning_block(chk.stdout):
             out_lines.append(f"  {line}")
-    return {"ok": True, "rc": 0, "stdout_lines": out_lines, "stderr_lines": []}
+    return {"ok": True, "rc": 0, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": out_lines, "stderr_lines": []}
+
+
+def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str, float] | None = None) -> None:
+    if res.get("skipped"):
+        return
+    g = str(res.get("gate") or "")
+    s = float(res.get("secs") or 0.0)
+    if telemetry is not None and g:
+        gs = telemetry.setdefault("gateSecs", {})
+        gs[g] = round(float(gs.get(g, 0.0)) + s, 2)
+        if not res.get("ok"):
+            telemetry["failedGate"] = g
+    if observed_pass is not None and res.get("ok") and g:
+        observed_pass[g] = s
 
 
 def _emit_gate_result(res: dict) -> None:
@@ -335,59 +488,93 @@ def _emit_gate_result(res: dict) -> None:
         raise SystemExit(res.get("rc") or 1)
 
 
-def _run_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None) -> None:
-    _emit_gate_result(_exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env))
+def _run_gate(
+    repo: str,
+    rel: str,
+    interp: str,
+    timeout_s: int,
+    skip_hint: str,
+    show_warnings: bool = False,
+    extra_env: dict[str, str] | None = None,
+    telemetry: dict | None = None,
+    observed_pass: dict[str, float] | None = None,
+) -> dict:
+    res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+    _record_gate_res(telemetry, res, observed_pass)
+    _emit_gate_result(res)
+    return res
 
 
-def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False) -> None:
+def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False, telemetry: dict | None = None) -> None:
     if skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1":
         print("WARN: release gates skipped (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)")
         return
     gate_extra = {"ISABI_SYNC_IN_PROGRESS": "1"} if sync_in_progress else None
     timeout_s = gate_timeout_s()
     jobs = sync_gate_jobs()
+    hints = load_gate_timing_hints()
+    observed_pass: dict[str, float] = {}
     tiers: dict[str, list[tuple[str, str, str]]] = {"unit": [], "light_browser": [], "slot": []}
     for repo, rel, interp in RELEASE_GATES:
         tiers[_gate_tier(repo, rel)].append((repo, rel, interp))
 
-    def run_tier(items: list[tuple[str, str, str]], max_workers: int) -> None:
+    def run_tier(tier_name: str, items: list[tuple[str, str, str]], max_workers: int) -> None:
         if not items:
             return
-        if max_workers <= 1 or len(items) == 1:
-            for repo, rel, interp in items:
-                _run_gate(repo, rel, interp, timeout_s, "--skip-release-gates", extra_env=gate_extra)
-            return
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
-            fut_to_idx = {
-                pool.submit(_exec_gate, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra): idx
-                for idx, (repo, rel, interp) in enumerate(items)
-            }
-            results: list[dict | None] = [None] * len(items)
-            for fut in concurrent.futures.as_completed(fut_to_idx):
-                idx = fut_to_idx[fut]
-                res = fut.result()
-                if not res.get("ok"):
-                    for pending in fut_to_idx:
-                        pending.cancel()
-                    _emit_gate_result(res)
-                results[idx] = res
-            for res in results:
-                if res is not None:
-                    _emit_gate_result(res)
+        t_tier = time.monotonic()
+        try:
+            if max_workers <= 1 or len(items) == 1:
+                for repo, rel, interp in items:
+                    _run_gate(repo, rel, interp, timeout_s, "--skip-release-gates", extra_env=gate_extra,
+                              telemetry=telemetry, observed_pass=observed_pass)
+                return
+            ordered = sorted(enumerate(items), key=lambda p: (-hints.get(f"{p[1][0]}/{p[1][1]}", 0.0), p[0]))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+                fut_to_idx = {
+                    pool.submit(_exec_gate, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra): idx
+                    for idx, (repo, rel, interp) in ordered
+                }
+                results: list[dict | None] = [None] * len(items)
+                for fut in concurrent.futures.as_completed(fut_to_idx):
+                    idx = fut_to_idx[fut]
+                    res = fut.result()
+                    _record_gate_res(telemetry, res, observed_pass)
+                    if not res.get("ok"):
+                        for pending in fut_to_idx:
+                            pending.cancel()
+                        _emit_gate_result(res)
+                    results[idx] = res
+                for res in results:
+                    if res is not None:
+                        _emit_gate_result(res)
+        finally:
+            if telemetry is not None:
+                telemetry.setdefault("syncTiers", {})[tier_name] = round(max(0.0, time.monotonic() - t_tier), 1)
 
-    run_tier(tiers["unit"], jobs)
-    run_tier(tiers["light_browser"], min(2, jobs))
-    run_tier(tiers["slot"], 1)
+    try:
+        run_tier("unit", tiers["unit"], jobs)
+        run_tier("light_browser", tiers["light_browser"], min(2, jobs))
+        run_tier("slot", tiers["slot"], 1)
+    finally:
+        save_gate_timing_hints(observed_pass)
 
 
-def run_speed_gate(*, skip_reason: str = "") -> None:
+def run_speed_gate(*, skip_reason: str = "", telemetry: dict | None = None) -> None:
     repo, rel, interp = SPEED_GATE
     if skip_reason:
         print(f"WARN: screen speed gate {repo}/{rel} SKIPPED: {skip_reason}")
         return
     print(f"Screen speed gate {repo}/{rel} (returns at once when nothing on screen changed; a full run takes 10 to 20 min) ...",
           flush=True)
-    _run_gate(repo, rel, interp, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', show_warnings=True)
+    t_sp = time.monotonic()
+    observed_sp: dict[str, float] = {}
+    try:
+        _run_gate(repo, rel, interp, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', show_warnings=True,
+                  telemetry=telemetry, observed_pass=observed_sp)
+    finally:
+        if telemetry is not None:
+            telemetry.setdefault("syncTiers", {})["speed"] = round(max(0.0, time.monotonic() - t_sp), 1)
+        save_gate_timing_hints(observed_sp)
 
 
 _SEED_HEX10_RE = re.compile(r"^[0-9a-f]{10}$")
@@ -680,100 +867,125 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
     man = verify_seed_manifest_parity(APP_SRC_ROOT, ISABI_ROOT, check_git_origin=True)
     print(f"OK: Seed manifest parity verified (core={man['coreHash']} records={man['recordsHash']} industries={man['industriesHash']})")
 
-    audit_script = os.path.join(APP_SRC_ROOT, "build", "audit_i18n.py")
-    if os.path.isfile(audit_script) and not skip_i18n_audit and os.environ.get("ISABI_SKIP_I18N_AUDIT") != "1":
-        chk = subprocess.run([sys.executable, audit_script], capture_output=True, text=True, encoding="utf-8")
-        if chk.returncode != 0:
-            print("ERROR: Command Center i18n gate failed in sync_app.py!", file=sys.stderr)
-            if chk.stdout:
-                print(chk.stdout, file=sys.stderr)
-            if chk.stderr:
-                print(chk.stderr, file=sys.stderr)
-            raise SystemExit(chk.returncode)
-        if chk.stdout.strip():
-            print(chk.stdout.strip())
+    telemetry: dict = {"syncTiers": {}, "gateSecs": {}}
+    try:
+        audit_script = os.path.join(APP_SRC_ROOT, "build", "audit_i18n.py")
+        if os.path.isfile(audit_script) and not skip_i18n_audit and os.environ.get("ISABI_SKIP_I18N_AUDIT") != "1":
+            t_i18n = time.monotonic()
+            chk = subprocess.run([sys.executable, audit_script], capture_output=True, text=True, encoding="utf-8")
+            telemetry["syncTiers"]["i18n"] = round(max(0.0, time.monotonic() - t_i18n), 1)
+            if chk.returncode != 0:
+                telemetry["failedGate"] = "isabi-app/build/audit_i18n.py"
+                print("ERROR: Command Center i18n gate failed in sync_app.py!", file=sys.stderr)
+                if chk.stdout:
+                    print(chk.stdout, file=sys.stderr)
+                if chk.stderr:
+                    print(chk.stderr, file=sys.stderr)
+                raise SystemExit(chk.returncode)
+            if chk.stdout.strip():
+                print(chk.stdout.strip())
 
-    # deployed_shell.js is derived from app/sw.js: re-derive it from the shell this tree holds now, so a sync that
-    # stopped after copying sw.js (or a merged peer shell bump) never leaves the gates below failing for good.
-    cur_ver, cur_changed = rederive_deployed_shell_ver()
-    if cur_changed:
-        print(f"OK: functions/_lib/deployed_shell.js re-derived from the current app/sw.js (v{cur_ver})")
+        # deployed_shell.js is derived from app/sw.js: re-derive it from the shell this tree holds now, so a sync that
+        # stopped after copying sw.js (or a merged peer shell bump) never leaves the gates below failing for good.
+        cur_ver, cur_changed = rederive_deployed_shell_ver()
+        if cur_changed:
+            print(f"OK: functions/_lib/deployed_shell.js re-derived from the current app/sw.js (v{cur_ver})")
 
-    run_release_gates(skip_release_gates=skip_release_gates, sync_in_progress=True)
-    run_speed_gate(skip_reason=skip_speed_gate)
+        run_release_gates(skip_release_gates=skip_release_gates, sync_in_progress=True, telemetry=telemetry)
+        run_speed_gate(skip_reason=skip_speed_gate, telemetry=telemetry)
 
-    os.makedirs(APP_OUT, exist_ok=True)
-    copied = 0
+        os.makedirs(APP_OUT, exist_ok=True)
+        copied = 0
 
-    for fname in TOP_FILES:
-        src = os.path.join(APP_SRC_ROOT, fname)
-        if os.path.isfile(src):
-            shutil.copyfile(src, os.path.join(APP_OUT, fname))
-            copied += 1
-    # Straight after sw.js is copied, so nothing below can leave the two out of step.
-    changed = write_deployed_shell_ver(ver)
-    print(f"OK: functions/_lib/deployed_shell.js {'set to' if changed else 'already at'} v{ver} (minShellVer ceiling)")
-
-    for dname in SUB_DIRS:
-        src_dir = os.path.join(APP_SRC_ROOT, dname)
-        dst_dir = os.path.join(APP_OUT, dname)
-        if not os.path.isdir(src_dir):
-            continue
-        for root, _, files in os.walk(src_dir):
-            rel = os.path.relpath(root, src_dir)
-            target_root = dst_dir if rel == "." else os.path.join(dst_dir, rel)
-            os.makedirs(target_root, exist_ok=True)
-            for f in files:
-                if dname == "js" and rel == "." and f in EXCLUDED_JS_FILES:
-                    stale_dst = os.path.join(target_root, f)
-                    if os.path.exists(stale_dst):
-                        os.remove(stale_dst)
-                    continue
-                shutil.copyfile(os.path.join(root, f), os.path.join(target_root, f))
+        for fname in TOP_FILES:
+            src = os.path.join(APP_SRC_ROOT, fname)
+            if os.path.isfile(src):
+                shutil.copyfile(src, os.path.join(APP_OUT, fname))
                 copied += 1
+        # Straight after sw.js is copied, so nothing below can leave the two out of step.
+        changed = write_deployed_shell_ver(ver)
+        print(f"OK: functions/_lib/deployed_shell.js {'set to' if changed else 'already at'} v{ver} (minShellVer ceiling)")
 
-    # Overwrite local_dev_roster.js with an empty public stub so real staff seats/emails never ship in /app/js/
-    public_roster_stub = os.path.join(APP_OUT, "js", "local_dev_roster.js")
-    if os.path.isdir(os.path.dirname(public_roster_stub)):
-        with open(public_roster_stub, "w", encoding="utf-8", newline="\n") as f:
-            f.write(
-                "/* Public bundle stub: real dev seats live only in server D1 */\n"
-                "window.__ISABI_LOCAL_DEV_USERS = [];\n"
-                "window.__ISABI_LOCAL_MULTI_SEATS = [];\n"
-            )
+        for dname in SUB_DIRS:
+            src_dir = os.path.join(APP_SRC_ROOT, dname)
+            dst_dir = os.path.join(APP_OUT, dname)
+            if not os.path.isdir(src_dir):
+                continue
+            for root, _, files in os.walk(src_dir):
+                rel = os.path.relpath(root, src_dir)
+                target_root = dst_dir if rel == "." else os.path.join(dst_dir, rel)
+                os.makedirs(target_root, exist_ok=True)
+                for f in files:
+                    if dname == "js" and rel == "." and f in EXCLUDED_JS_FILES:
+                        stale_dst = os.path.join(target_root, f)
+                        if os.path.exists(stale_dst):
+                            os.remove(stale_dst)
+                        continue
+                    shutil.copyfile(os.path.join(root, f), os.path.join(target_root, f))
+                    copied += 1
 
-    # Remove retired/private files so they are never bundled into public /app/
-    for stale_path in (
-        os.path.join(APP_OUT, "js", "seed_data.js"),
-        os.path.join(APP_OUT, "js", "seed_core.json"),
-        os.path.join(APP_OUT, "js", "seed_records.json"),
-        os.path.join(APP_OUT, "js", "seed_industries.json"),
-        os.path.join(APP_OUT, "reset.html"),
-        os.path.join(APP_OUT, "server.py"),
-        os.path.join(ISABI_ROOT, "reset.html"),
-    ):
-        if os.path.exists(stale_path):
-            os.remove(stale_path)
+        # Overwrite local_dev_roster.js with an empty public stub so real staff seats/emails never ship in /app/js/
+        public_roster_stub = os.path.join(APP_OUT, "js", "local_dev_roster.js")
+        if os.path.isdir(os.path.dirname(public_roster_stub)):
+            with open(public_roster_stub, "w", encoding="utf-8", newline="\n") as f:
+                f.write(
+                    "/* Public bundle stub: real dev seats live only in server D1 */\n"
+                    "window.__ISABI_LOCAL_DEV_USERS = [];\n"
+                    "window.__ISABI_LOCAL_MULTI_SEATS = [];\n"
+                )
 
-    # Security gate: assert zero internal @bhfirms.com emails ship in public /app/js/
-    js_out_dir = os.path.join(APP_OUT, "js")
-    if os.path.isdir(js_out_dir):
-        for root, _, files in os.walk(js_out_dir):
-            for fname in files:
-                if not fname.endswith(".js"):
-                    continue
-                fpath = os.path.join(root, fname)
-                with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-                    content = f.read()
-                if "@bhfirms.com" in content.lower():
-                    raise SystemExit(f"ERROR: Internal @bhfirms.com address leaked into public bundle: {fpath}")
+        # Remove retired/private files so they are never bundled into public /app/
+        for stale_path in (
+            os.path.join(APP_OUT, "js", "seed_data.js"),
+            os.path.join(APP_OUT, "js", "seed_core.json"),
+            os.path.join(APP_OUT, "js", "seed_records.json"),
+            os.path.join(APP_OUT, "js", "seed_industries.json"),
+            os.path.join(APP_OUT, "reset.html"),
+            os.path.join(APP_OUT, "server.py"),
+            os.path.join(ISABI_ROOT, "reset.html"),
+        ):
+            if os.path.exists(stale_path):
+                os.remove(stale_path)
 
-    if not skip_release_gates and os.environ.get("ISABI_SKIP_RELEASE_GATES") != "1":
-        _run_gate("isabi", "build/verify_deployed_shell.py", "python", gate_timeout_s(), "--skip-release-gates", extra_env={"ISABI_SYNC_IN_PROGRESS": "0"})
-        _run_gate("isabi", "build/verify_min_shell_parity.py", "python", gate_timeout_s(), "--skip-release-gates", extra_env={"ISABI_SYNC_IN_PROGRESS": "0"})
+        # Security gate: assert zero internal @bhfirms.com emails ship in public /app/js/
+        js_out_dir = os.path.join(APP_OUT, "js")
+        if os.path.isdir(js_out_dir):
+            for root, _, files in os.walk(js_out_dir):
+                for fname in files:
+                    if not fname.endswith(".js"):
+                        continue
+                    fpath = os.path.join(root, fname)
+                    with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                        content = f.read()
+                    if "@bhfirms.com" in content.lower():
+                        raise SystemExit(f"ERROR: Internal @bhfirms.com address leaked into public bundle: {fpath}")
 
-    print(f"OK: Synced {copied} Command Center files from {APP_SRC_ROOT} -> {APP_OUT}")
-    return copied
+        if not skip_release_gates and os.environ.get("ISABI_SKIP_RELEASE_GATES") != "1":
+            t_post = time.monotonic()
+            try:
+                _run_gate("isabi", "build/verify_deployed_shell.py", "python", gate_timeout_s(), "--skip-release-gates",
+                          extra_env={"ISABI_SYNC_IN_PROGRESS": "0"}, telemetry=telemetry)
+                _run_gate("isabi", "build/verify_min_shell_parity.py", "python", gate_timeout_s(), "--skip-release-gates",
+                          extra_env={"ISABI_SYNC_IN_PROGRESS": "0"}, telemetry=telemetry)
+            finally:
+                telemetry["syncTiers"]["post_sync"] = round(max(0.0, time.monotonic() - t_post), 1)
+
+        if telemetry["syncTiers"] or telemetry["gateSecs"]:
+            tier_txt = " · ".join(f"{k} {v:.1f}s" for k, v in telemetry["syncTiers"].items())
+            top5 = top_gate_timings(telemetry["gateSecs"], limit=5)
+            top_txt = ", ".join(f"{k} {v:.1f}s" for k, v in top5.items())
+            print(f"TIMING: sync tiers ({tier_txt or 'none'}) | slowest gates: {top_txt or 'none'}")
+
+        print(f"OK: Synced {copied} Command Center files from {APP_SRC_ROOT} -> {APP_OUT}")
+        return copied
+    finally:
+        tel_payload: dict = {
+            "syncTiers": telemetry.get("syncTiers") or {},
+            "gateSecsTop": top_gate_timings(telemetry.get("gateSecs") or {}),
+        }
+        if telemetry.get("failedGate"):
+            tel_payload["failedGate"] = telemetry["failedGate"]
+        write_sync_telemetry(tel_payload)
 
 
 def _speed_skip_reason(text: str) -> str:

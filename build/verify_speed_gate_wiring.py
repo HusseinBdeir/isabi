@@ -18,12 +18,14 @@ Usage: python build/verify_speed_gate_wiring.py
 from __future__ import annotations
 
 import contextlib
-import inspect
 import io
+import inspect
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 
 BUILD = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BUILD)
@@ -313,6 +315,222 @@ finally:
         os.environ.pop(sa.SYNC_JOBS_ENV, None)
     else:
         os.environ[sa.SYNC_JOBS_ENV] = saved_jobs
+
+# 8. Per-gate timing output, ISABI_SYNC_TELEMETRY_OUT, LPT slowest-first scheduling, and host-cache isolation
+import release_batch as rb  # noqa: E402
+
+saved_tel = os.environ.get(sa.SYNC_TELEMETRY_ENV)
+saved_hints = os.environ.get(sa.GATE_TIMINGS_CACHE_ENV)
+saved_jobs_8 = os.environ.get(sa.SYNC_JOBS_ENV)
+saved_top_n = os.environ.get(sa.GATE_TOP_N_ENV)
+try:
+    os.environ.pop(sa.SYNC_TELEMETRY_ENV, None)
+    os.environ.pop(sa.GATE_TIMINGS_CACHE_ENV, None)
+    os.environ.pop(sa.GATE_TOP_N_ENV, None)
+    with tempfile.TemporaryDirectory() as td8:
+        os.makedirs(os.path.join(td8, "build"))
+        g1, g2, g3 = "build/verify_t_fast.py", "build/verify_t_mid.py", "build/verify_t_slow.py"
+        for rel_p in (g1, g2, g3, "build/verify_speed_budget.mjs"):
+            open(os.path.join(td8, *rel_p.split("/")), "w", encoding="utf-8").close()
+
+        orig_8 = {"run": sa.subprocess.run, "node": sa._node_runtime, "src": sa.APP_SRC_ROOT, "gates": list(sa.RELEASE_GATES)}
+        try:
+            sa.APP_SRC_ROOT = td8
+            sa._node_runtime = lambda: ("node", dict(os.environ))
+            sa.RELEASE_GATES[:] = [
+                ("isabi-app", g1, "python"),
+                ("isabi-app", g2, "python"),
+                ("isabi-app", g3, "python"),
+            ]
+            # 8a. Mocked subprocess.run without ISABI_GATE_TIMINGS_PATH stays isolated from ~/.theo
+            sa.subprocess.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+            check(sa.load_gate_timing_hints() == {}, "8a mocked subprocess.run without ISABI_GATE_TIMINGS_PATH ignores host cache")
+
+            # 8b. LPT slowest-first launch order + canonical stdout order + hints persistence
+            hints_path = os.path.join(td8, "hints.json")
+            with open(hints_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    f"isabi-app/{g1}": 1.0,
+                    f"isabi-app/{g2}": 40.0,
+                    f"isabi-app/{g3}": 95.0,
+                }, fh)
+            os.environ[sa.GATE_TIMINGS_CACHE_ENV] = hints_path
+            os.environ[sa.SYNC_JOBS_ENV] = "2"
+
+            start_order: list[str] = []
+            lock_8 = threading.Lock()
+            barrier_8 = threading.Barrier(2, timeout=5)
+
+            def lpt_run(cmd, **kw):
+                rel_name = os.path.basename(str(cmd[1]))
+                with lock_8:
+                    start_order.append(rel_name)
+                if rel_name in ("verify_t_slow.py", "verify_t_mid.py"):
+                    try:
+                        barrier_8.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                return subprocess.CompletedProcess(cmd, 0, f"done {rel_name}\n", "")
+
+            sa.subprocess.run = lpt_run
+            tel: dict = {"syncTiers": {}, "gateSecs": {}}
+            out_lpt = io.StringIO()
+            with contextlib.redirect_stdout(out_lpt):
+                sa.run_release_gates(telemetry=tel)
+            stdout_lines = [ln for ln in out_lpt.getvalue().splitlines() if ln.startswith("OK: release gate ")]
+            check(
+                set(start_order[:2]) == {"verify_t_slow.py", "verify_t_mid.py"}
+                and start_order[2] == "verify_t_fast.py",
+                "8b LPT scheduling launches slowest hinted gates first (95s and 40s before 1s)",
+                repr(start_order),
+            )
+            check(
+                len(stdout_lines) == 3
+                and g1 in stdout_lines[0] and "s):" in stdout_lines[0]
+                and g2 in stdout_lines[1] and "s):" in stdout_lines[1]
+                and g3 in stdout_lines[2] and "s):" in stdout_lines[2],
+                "8b stdout emits canonical RELEASE_GATES order with per-gate elapsed seconds",
+                repr(stdout_lines),
+            )
+            saved_hints_obj = json.loads(open(hints_path, "r", encoding="utf-8").read())
+            check(
+                set(saved_hints_obj.keys()) == {f"isabi-app/{g1}", f"isabi-app/{g2}", f"isabi-app/{g3}"}
+                and all(isinstance(v, (int, float)) and v >= 0.0 for v in saved_hints_obj.values()),
+                "8b hints file updates with passing gate durations",
+                repr(saved_hints_obj),
+            )
+
+            # 8c. Passing & failing ISABI_SYNC_TELEMETRY_OUT + _RE_SYNC_GATE_FAIL regex parity
+            tel_out_path = os.path.join(td8, "sync-telemetry.json")
+            os.environ[sa.SYNC_TELEMETRY_ENV] = tel_out_path
+            fake_tel_pass = {
+                "syncTiers": {"i18n": 1.2, "unit": 4.5, "speed": 12.0},
+                "gateSecsTop": sa.top_gate_timings({"isabi-app/build/a.py": 2.34, "isabi-app/build/b.py": 9.86, "isabi-app/build/c.py": 0.4}),
+            }
+            sa.write_sync_telemetry(fake_tel_pass)
+            loaded_tel = json.loads(open(tel_out_path, "r", encoding="utf-8").read())
+            check(
+                list(loaded_tel["gateSecsTop"].items()) == [
+                    ("isabi-app/build/b.py", 9.9),
+                    ("isabi-app/build/a.py", 2.3),
+                    ("isabi-app/build/c.py", 0.4),
+                ],
+                "8c write_sync_telemetry + top_gate_timings sort descending and round to 1 decimal",
+                repr(loaded_tel),
+            )
+
+            with open(hints_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    f"isabi-app/{g2}": 40.0,
+                    f"isabi-app/{g1}": 1.0,
+                }, fh)
+
+            def fail_mid_run(cmd, **kw):
+                rel_name = os.path.basename(str(cmd[1]))
+                if rel_name == "verify_t_mid.py":
+                    return subprocess.CompletedProcess(cmd, 1, "bad output\n", "bad stderr\n")
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+            sa.subprocess.run = fail_mid_run
+            fail_tel: dict = {"syncTiers": {}, "gateSecs": {}}
+            fail_err = io.StringIO()
+            failed_exit = False
+            with contextlib.redirect_stderr(fail_err), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    sa.run_release_gates(telemetry=fail_tel)
+                except SystemExit:
+                    failed_exit = True
+                finally:
+                    sa.write_sync_telemetry({
+                        "syncTiers": fail_tel.get("syncTiers") or {},
+                        "gateSecsTop": sa.top_gate_timings(fail_tel.get("gateSecs") or {}),
+                        **({"failedGate": fail_tel["failedGate"]} if fail_tel.get("failedGate") else {}),
+                    })
+            err_txt = fail_err.getvalue()
+            loaded_fail_tel = json.loads(open(tel_out_path, "r", encoding="utf-8").read())
+            hints_after_fail = json.loads(open(hints_path, "r", encoding="utf-8").read())
+            m_rb = rb._RE_SYNC_GATE_FAIL.findall(err_txt)
+            check(
+                failed_exit
+                and m_rb == [("isabi-app", g2)]
+                and loaded_fail_tel.get("failedGate") == f"isabi-app/{g2}"
+                and "unit" in (loaded_fail_tel.get("syncTiers") or {})
+                and hints_after_fail.get(f"isabi-app/{g2}") == 40.0,
+                "8c failing gate keeps release_batch._RE_SYNC_GATE_FAIL match, preserves failedGate telemetry, and does not overwrite hints.json",
+                f"regex={m_rb!r} tel={loaded_fail_tel!r} hints={hints_after_fail!r}",
+            )
+
+            # 8d. gate_top_n() boundary and invalid-input clamping
+            top_n_seen = {}
+            for raw_n in ("0", "-5", "1", "25", "99", "abc", ""):
+                os.environ[sa.GATE_TOP_N_ENV] = raw_n
+                top_n_seen[raw_n] = sa.gate_top_n()
+            os.environ.pop(sa.GATE_TOP_N_ENV, None)
+            check(
+                top_n_seen == {"0": 10, "-5": 10, "1": 1, "25": 25, "99": 50, "abc": 10, "": 10},
+                "8d gate_top_n clamps [1, 50] and falls back to 10 on invalid input",
+                repr(top_n_seen),
+            )
+
+            # 8e. top_gate_timings() hostile inputs, tie-break, and truncation
+            top_edge = sa.top_gate_timings(
+                {"nan": float("nan"), "inf": float("inf"), "neg": -1.0, "bool": True, "none": None, "e": 9.81, "f": 9.84, "g": 0.5},
+                limit=2,
+            )
+            check(
+                list(top_edge.items()) == [("f", 9.8), ("e", 9.8)],
+                "8e top_gate_timings filters non-finite/negative/bool/None, tie-breaks by raw secs, and truncates at limit",
+                repr(top_edge),
+            )
+
+            # 8f. load_gate_timing_hints / save_gate_timing_hints corrupt recovery and 500-key LRU eviction
+            with open(hints_path, "w", encoding="utf-8") as fh:
+                fh.write("{bad json")
+            bad_json_loaded = sa.load_gate_timing_hints()
+            with open(hints_path, "w", encoding="utf-8") as fh:
+                fh.write("[1, 2, 3]")
+            non_dict_loaded = sa.load_gate_timing_hints()
+            with open(hints_path, "w", encoding="utf-8") as fh:
+                json.dump({"valid": 3.25, "neg": -2.0, "flag": True, "str": "bad"}, fh)
+            filtered_loaded = sa.load_gate_timing_hints()
+            with open(hints_path, "w", encoding="utf-8") as fh:
+                json.dump({f"k{idx:03d}": float(idx) for idx in range(503)}, fh)
+            sa.save_gate_timing_hints({"k503": 1.1, "k504": 2.2, "k000": 9.9})
+            lru_loaded = sa.load_gate_timing_hints()
+            check(
+                bad_json_loaded == {}
+                and non_dict_loaded == {}
+                and filtered_loaded == {"valid": 3.25}
+                and len(lru_loaded) == sa.GATE_TIMINGS_MAX_KEYS == 500
+                and lru_loaded.get("k000") == 9.9
+                and lru_loaded.get("k503") == 1.1
+                and lru_loaded.get("k504") == 2.2
+                and all(f"k{idx:03d}" not in lru_loaded for idx in range(1, 6)),
+                "8f hints cache recovers cleanly from corrupt/non-dict/invalid entries and evicts oldest LRU above 500 keys",
+                f"len={len(lru_loaded)} bad={bad_json_loaded!r} non_dict={non_dict_loaded!r} filt={filtered_loaded!r}",
+            )
+        finally:
+            sa.RELEASE_GATES[:] = orig_8["gates"]
+            sa.subprocess.run = orig_8["run"]
+            sa._node_runtime = orig_8["node"]
+            sa.APP_SRC_ROOT = orig_8["src"]
+finally:
+    if saved_tel is None:
+        os.environ.pop(sa.SYNC_TELEMETRY_ENV, None)
+    else:
+        os.environ[sa.SYNC_TELEMETRY_ENV] = saved_tel
+    if saved_hints is None:
+        os.environ.pop(sa.GATE_TIMINGS_CACHE_ENV, None)
+    else:
+        os.environ[sa.GATE_TIMINGS_CACHE_ENV] = saved_hints
+    if saved_jobs_8 is None:
+        os.environ.pop(sa.SYNC_JOBS_ENV, None)
+    else:
+        os.environ[sa.SYNC_JOBS_ENV] = saved_jobs_8
+    if saved_top_n is None:
+        os.environ.pop(sa.GATE_TOP_N_ENV, None)
+    else:
+        os.environ[sa.GATE_TOP_N_ENV] = saved_top_n
 
 print(f"\nverify_speed_gate_wiring: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
