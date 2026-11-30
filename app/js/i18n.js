@@ -17585,7 +17585,33 @@
       "Freelance work": "عمل حر",
       "/ Freelance work": "/ عمل حر",
       "Guest Service": "خدمة الضيوف",
-      "No Role Set": "لم تُحدَّد الوظيفة"
+      "No Role Set": "لم تُحدَّد الوظيفة",
+      "Work Done": "عمل منجز",
+      "Ongoing Arrangement": "اتفاق مستمر",
+      "Days Worked": "أيام العمل",
+      "Day Rate ($) *": "الأجر اليومي ($) *",
+      "Amount ($) *": "المبلغ ($) *",
+      "Optional site...": "الموقع (اختياري)...",
+      "What was done...": "ما الذي تم إنجازه...",
+      "Freelance entry type": "نوع قيد العمل الحر",
+      "Enter the days worked above zero.": "أدخل عدد أيام عمل أكبر من صفر.",
+      "Enter the day rate above zero.": "أدخل أجراً يومياً أكبر من صفر.",
+      "Enter the amount above zero.": "أدخل مبلغاً أكبر من صفر.",
+      "Alert Window Start Day": "يوم بدء نافذة التنبيه",
+      "Probation Period Length": "مدة فترة التجربة",
+      "Critical Days Remaining": "الأيام المتبقية للحالة الحرجة",
+      "Hire Date": "تاريخ التعيين",
+      "Cliff Date": "نهاية التجربة",
+      "Scheduled Upcoming": "مجدول لاحقاً",
+      "Scheduled Role": "دور مجدول",
+      "First-Hire 90-Day Probation Cliff Watchdog": "مراقب نهاية فترة التجربة (90 يوماً) للتعيين الأول",
+      "FIRST-HIRE 90-DAY PROBATION CLIFF WATCHDOG": "مراقب نهاية فترة التجربة (90 يوماً) للتعيين الأول",
+      "Rule #35 · Payroll & Workforce": "القاعدة #35 · الرواتب والموظفون",
+      "AI Sentinels & Contracts": "المراقبون الذكيون والعقود",
+      "NONE IN WINDOW": "لا يوجد ضمن النافذة",
+      "DUE SOON": "قريب الاستحقاق",
+      "Role Assignment": "تعيين الدور",
+      "Site Clerk": "كاتب موقع"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -35152,7 +35178,33 @@
       "Freelance work": "Travail indépendant",
       "/ Freelance work": "/ travail indépendant",
       "Guest Service": "Accueil & Service",
-      "No Role Set": "Fonction Non Définie"
+      "No Role Set": "Fonction Non Définie",
+      "Work Done": "Travail effectué",
+      "Ongoing Arrangement": "Accord en cours",
+      "Days Worked": "Jours travaillés",
+      "Day Rate ($) *": "Tarif journalier ($) *",
+      "Amount ($) *": "Montant ($) *",
+      "Optional site...": "Chantier (facultatif)...",
+      "What was done...": "Travail réalisé...",
+      "Freelance entry type": "Type d'entrée de travail indépendant",
+      "Enter the days worked above zero.": "Saisissez un nombre de jours travaillés supérieur à zéro.",
+      "Enter the day rate above zero.": "Saisissez un tarif journalier supérieur à zéro.",
+      "Enter the amount above zero.": "Saisissez un montant supérieur à zéro.",
+      "Alert Window Start Day": "Jour d'ouverture de la fenêtre d'alerte",
+      "Probation Period Length": "Durée de la période d'essai",
+      "Critical Days Remaining": "Jours restants pour seuil critique",
+      "Hire Date": "Date d'embauche",
+      "Cliff Date": "Fin de période d'essai",
+      "Scheduled Upcoming": "Planifié à venir",
+      "Scheduled Role": "Poste planifié",
+      "First-Hire 90-Day Probation Cliff Watchdog": "Veille de fin de période d'essai (90 jours - 1re embauche)",
+      "FIRST-HIRE 90-DAY PROBATION CLIFF WATCHDOG": "VEILLE DE FIN DE PÉRIODE D'ESSAI (90 JOURS - 1RE EMBAUCHE)",
+      "Rule #35 · Payroll & Workforce": "Règle n°35 · Paie & Effectifs",
+      "AI Sentinels & Contracts": "Sentinelles IA & Contrats",
+      "NONE IN WINDOW": "AUCUN DANS LA FENÊTRE",
+      "DUE SOON": "ÉCHÉANCE PROCHE",
+      "Role Assignment": "Affectation de poste",
+      "Site Clerk": "Commis de chantier"
     }
   };
 
@@ -38437,6 +38489,11 @@
     if (m) return lang === 'ar' ? `تغييرات الراتب (${m[1]})` : `Révisions salariales (${m[1]})`;
     m = trimmed.match(/^Role Changes\s*\((\d+)\)$/i);
     if (m) return lang === 'ar' ? `تغييرات الدور (${m[1]})` : `Changements de poste (${m[1]})`;
+    m = trimmed.match(/^Probation\s+(\d+)-(\d+)d(?:\s*\(([\d,]+)\))?$/i);
+    if (m) {
+      const cnt = m[3] ? ` (${m[3]})` : '';
+      return lang === 'ar' ? `تجربة ${m[1]}-${m[2]}ي${cnt}` : `Essai ${m[1]}-${m[2]}j${cnt}`;
+    }
     m = trimmed.match(/^CAREER,\s*PAY\s*&\s*RETURN-TO-WORK LOG\s*\(([\d,]+)\s+MILESTONES?\)$/i);
     if (m) return lang === 'ar' ? `سجل المسار المهني والرواتب والعودة للعمل (${m[1]} محطة)` : `HISTORIQUE CARRIÈRE, SALAIRES & REPRISES (${m[1]} ÉTAPES)`;
     m = trimmed.match(/^([\d,]+)\s+Spells?\s*·\s*([\d,]+)\s+Returns?$/i);
@@ -38507,6 +38564,36 @@
     }
     m = trimmed.match(/^Role updated to\s+(.+?)\s+from\s+(\d{2}-\d{2}-\d{4})\.$/i);
     if (m) return lang === 'ar' ? `تم تحديث الدور إلى ${translateCore(m[1].trim(), lang, depth + 1)} اعتباراً من ${m[2]}.` : `Poste mis à jour vers ${translateCore(m[1].trim(), lang, depth + 1)} à compter du ${m[2]}.`;
+    m = trimmed.match(/^Role change(?:\s+to\s+(.+?))?\s+scheduled for\s+(\d{2}-\d{2}-\d{4})\.$/i);
+    if (m) {
+      const rTxt = m[1] ? translateCore(m[1].trim(), lang, depth + 1) : '';
+      return lang === 'ar'
+        ? (rTxt ? `تمت جدولة تغيير الدور إلى ${rTxt} لتاريخ ${m[2]}.` : `تمت جدولة تغيير الدور لتاريخ ${m[2]}.`)
+        : (rTxt ? `Changement de poste vers ${rTxt} planifié pour le ${m[2]}.` : `Changement de poste planifié pour le ${m[2]}.`);
+    }
+    m = trimmed.match(/^Starts\s+(\d{2}-\d{2}-\d{4})$/i);
+    if (m) return lang === 'ar' ? `يبدأ ${m[1]}` : `Débute le ${m[1]}`;
+    m = trimmed.match(/^(\d{2}-\d{2}-\d{4})\s*\(Scheduled\)$/i);
+    if (m) return lang === 'ar' ? `${m[1]} (مجدول)` : `${m[1]} (Planifié)`;
+    m = trimmed.match(/^Role Assignment:\s*(.+?)\s+from\s+(\d{2}-\d{2}-\d{4})$/i);
+    if (m) return lang === 'ar' ? `تعيين الدور: ${translateCore(m[1].trim(), lang, depth + 1)} اعتباراً من ${m[2]}` : `Affectation de poste : ${translateCore(m[1].trim(), lang, depth + 1)} à compter du ${m[2]}`;
+    m = trimmed.match(/^Scheduled from\s+(\d{2}-\d{2}-\d{4})$/i);
+    if (m) return lang === 'ar' ? `مجدول اعتباراً من ${m[1]}` : `Planifié dès le ${m[1]}`;
+    m = trimmed.match(/^Scheduled Role:\s*(.+?)\s+from\s+(\d{2}-\d{2}-\d{4})$/i);
+    if (m) return lang === 'ar' ? `الدور المجدول: ${translateCore(m[1].trim(), lang, depth + 1)} اعتباراً من ${m[2]}` : `Poste planifié : ${translateCore(m[1].trim(), lang, depth + 1)} à compter du ${m[2]}`;
+    m = trimmed.match(/^Active role remains\s+(.+?)\s+until that date$/i);
+    if (m) return lang === 'ar' ? `يبقى الدور الحالي ${translateCore(m[1].trim(), lang, depth + 1)} حتى ذلك التاريخ` : `Le poste actif reste ${translateCore(m[1].trim(), lang, depth + 1)} jusqu'à cette date`;
+    m = trimmed.match(/^Trims prior\s+(.+?)\s+end date to\s+(\d{2}-\d{2}-\d{4})$/i);
+    if (m) return lang === 'ar' ? `يُعدّل انتهاء ${translateCore(m[1].trim(), lang, depth + 1)} السابق إلى ${m[2]}` : `Ajuste la fin de ${translateCore(m[1].trim(), lang, depth + 1)} précédent au ${m[2]}`;
+    m = trimmed.match(/^Role Effective From \(([^)]+)\) overlaps prior role "([^"]+)" \(([^)]+)\)\. Choose a date after ([^,]+), or edit that log entry directly\.$/i);
+    if (m) return lang === 'ar' ? `تاريخ سريان الدور (${m[1]}) يتداخل مع الدور السابق "${m[2]}" (${m[3]}). اختر تاريخاً بعد ${m[4]} أو عدّل السجل مباشرة.` : `La date d'effet (${m[1]}) chevauche le poste précédent « ${m[2]} » (${m[3]}). Choisissez une date après le ${m[4]} ou modifiez cette ligne.`;
+    if (trimmed.indexOf(' · ') > 0 && /Scheduled:\s/i.test(trimmed)) {
+      return trimmed.split(' · ').map(part => {
+        const sm = part.trim().match(/^Scheduled:\s*(.+?)\s*\((\d{2}-\d{2}-\d{4})\)$/i);
+        if (sm) return lang === 'ar' ? `مجدول: ${translateCore(sm[1].trim(), lang, depth + 1)} (${sm[2]})` : `Planifié : ${translateCore(sm[1].trim(), lang, depth + 1)} (${sm[2]})`;
+        return translateCore(part.trim(), lang, depth + 1);
+      }).join(' · ');
+    }
     m = trimmed.match(/^Recorded work stoppage on\s+(\d{2}-\d{2}-\d{4})\.$/i);
     if (m) return lang === 'ar' ? `تم تسجيل التوقف عن العمل بتاريخ ${m[1]}.` : `Arrêt de travail enregistré le ${m[1]}.`;
     m = trimmed.match(/^Last Working Day cannot be before contract start date\s*\(([^)]+)\)\.$/i);
@@ -41891,6 +41978,35 @@
     if (m) {
       const nCnt = Number(String(m[1] || '0').replace(/,/g, ''));
       return lang === 'ar' ? `${m[1]} مستحق / مفقود` : `${m[1]} ÉCHU${nCnt === 1 ? '' : 'S'} / MANQUANT${nCnt === 1 ? '' : 'S'}`;
+    }
+
+    m = trimmed.match(/^([\d,]+)\s+IN\s+WINDOW$/i);
+    if (m) return lang === 'ar' ? `${m[1]} ضمن النافذة` : `${m[1]} DANS LA FENÊTRE`;
+
+    m = trimmed.match(/^Day\s+([\d,]+)\s*\/\s*([\d,]+)$/i);
+    if (m) return lang === 'ar' ? `اليوم ${m[1]} / ${m[2]}` : `Jour ${m[1]} / ${m[2]}`;
+
+    m = trimmed.match(/^([\d,]+)d\s+left$/i);
+    if (m) return lang === 'ar' ? `متبقٍ ${m[1]} ي` : `${m[1]} j restants`;
+
+    m = trimmed.match(/^First hire\s*·\s*Day\s+([\d,]+)\s+to\s+([\d,]+)\s*·\s*Crit\s*<=\s*([\d,]+)d\s+left$/i);
+    if (m) return lang === 'ar' ? `تعيين أول · اليوم ${m[1]} إلى ${m[2]} · حرج <= ${m[3]} ي` : `1re embauche · Jour ${m[1]} à ${m[2]} · Crit <= ${m[3]} j`;
+
+    m = trimmed.match(/^Scans active first-hire employment contracts \(initial Spell #1 only; excludes rehired returnees and past renewals beyond day ([\d,]+)\) and flags staff between day ([\d,]+) and day ([\d,]+) of service\. Turns critical once ([\d,]+) days or fewer remain\.$/i);
+    if (m) return lang === 'ar' ? `يفحص عقود التعيين الأول النشطة (الفترة الأولى فقط؛ يستبعد المعاد تعيينهم والتجديدات بعد اليوم ${m[1]}) وينبّه بين اليوم ${m[2]} واليوم ${m[3]} من الخدمة. يصبح حرجاً عند بقاء ${m[4]} يوم أو أقل.` : `Analyse les contrats initiaux actifs (1re période uniquement ; exclut réembauches et renouvellements après le jour ${m[1]}) entre le jour ${m[2]} et le jour ${m[3]}. Critique à <= ${m[4]} j restants.`;
+
+    m = trimmed.match(/^Live example: A new hire starting 86 days ago is flagged Critical with 5 days left in the 90-day probation window so HR and management can confirm retention before the cliff date\.$/i);
+    if (m) return lang === 'ar' ? 'مثال حي: موظف جديد بدأ قبل 86 يوماً يُصنّف حرجاً مع بقاء 5 أيام في مهلة الـ 90 يوماً ليتم تأكيد التثبيت قبل الموعد.' : 'Exemple : une nouvelle recrue embauchée il y a 86 jours est signalée Critique avec 5 jours restants avant le terme des 90 jours pour décision de confirmation.';
+
+    m = trimmed.match(/^([\d,]+)\s+active first-hire contracts? checked:\s+none currently inside the Day\s+([\d,]+)\s+to\s+([\d,]+)\s+probation review window\.$/i);
+    if (m) return lang === 'ar' ? `تم فحص ${m[1]} عقد تعيين أول نشط: لا يوجد موظفون حالياً ضمن نافذة اليوم ${m[2]} إلى ${m[3]}.` : `${m[1]} contrat(s) initial(aux) actif(s) vérifié(s) : aucun dans la fenêtre jour ${m[2]} à ${m[3]}.`;
+
+    m = trimmed.match(/^([\d,]+)\s+active first-hire contracts? in the Day\s+([\d,]+)\s+to\s+([\d,]+)\s+probation review window\s*\(([\d,]+)\s+critical\s*<=\s*([\d,]+)d left\)(?:\s*·\s*Monthly commitment\s+(\$[\d,]+))?\.\s+Next cliff:\s+(.+?)\s*\(Day\s+([\d,]+)\s*\/\s*([\d,]+),\s*([\d,]+)d left\)\.$/i);
+    if (m) {
+      const mAmt = m[6] ? (lang === 'ar' ? ` · الالتزام الشهري ${m[6]}` : ` · Engagement mensuel ${m[6]}`) : '';
+      return lang === 'ar'
+        ? `${m[1]} عقد تعيين أول نشط في نافذة اليوم ${m[2]} إلى ${m[3]} (${m[4]} حرج <= ${m[5]} ي)${mAmt}. الأقرب للانتهاء: ${m[7]} (اليوم ${m[8]} / ${m[9]}، متبقٍ ${m[10]} ي).`
+        : `${m[1]} contrat(s) initial(aux) actif(s) en fenêtre jour ${m[2]} à ${m[3]} (${m[4]} critique <= ${m[5]} j)${mAmt}. Prochaine échéance : ${m[7]} (Jour ${m[8]} / ${m[9]}, ${m[10]} j restants).`;
     }
 
     m = trimmed.match(/^Crit\s*<=\s*([\d,]+)d\s*·\s*Watch\s*<=\s*([\d,]+)d$/i);

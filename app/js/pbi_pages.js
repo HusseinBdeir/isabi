@@ -120,10 +120,19 @@
   function scopeStaffRegisterRowsPbi(rawList, seedObj, ctx) {
     const allowed = (rawList || []).filter(r => isStaffAllowedPbi(r, seedObj, ctx));
     const rel = _staffCheapCheckPbi() ? null : getHubRelIndex(seedObj);
+    // In a scope of several companies, a person with a profile in each company is listed through the profile of the
+    // company the contract is in (the shell decides, window.__mfgPickContractCompanyStaffProfiles).
+    const pick = rows => (typeof window !== 'undefined' && typeof window.__mfgPickContractCompanyStaffProfiles === 'function')
+      ? window.__mfgPickContractCompanyStaffProfiles(rows, seedObj)
+      : rows;
+    // The note counts staff profiles the list leaves out: profiles of people with no contract, and in a scope of
+    // several companies a person's profile in a company where they hold no contract (a profile without a contract
+    // of its own company). Show lists every profile, as the permit watchdog reads them, so Show adds exactly that
+    // number.
+    const list = pick(allowed.filter(r => hasStaffContractPbi(r, rel)));
     if (showUncontractedStaffPbi(ctx)) {
-      return { list: allowed, hidden: 0, shownUncontracted: allowed.filter(r => !hasStaffContractPbi(r, rel)).length };
+      return { list: allowed, hidden: 0, shownUncontracted: allowed.length - list.length };
     }
-    const list = allowed.filter(r => hasStaffContractPbi(r, rel));
     return { list, hidden: allowed.length - list.length, shownUncontracted: 0 };
   }
   function staffHiddenNoteHtml(scoped) {
@@ -1789,11 +1798,12 @@
       { id: 'active', label: 'Current Active', fn: r => !r.end_date || String(r.end_date).slice(0, 10) >= localTodayPbi() },
       { id: 'historical', label: 'Historical Windows', fn: r => Boolean(r.end_date && String(r.end_date).slice(0, 10) < localTodayPbi()) }
     ] },
-    { key: 'employments', group: '4 · Payroll, Attendance & Workforce', label: 'Employment & Freelance Contracts', dvn: 'bhf_mfgemployment', form: 'employment', cols: ['name', 'company', 'staff', 'role', 'type', 'status', 'salary_usd', 'reimbursement', 'package_usd', 'daily_rate', 'working_days', 'working_hours', 'vacation_days', 'overtime_multiplier', 'deduction', 'payments_count', 'total_paid', 'start_date', 'end_date'], relTables: ['staff_members', 'staff_roles', 'staff_assignments', 'salaries', 'attendance', 'logistics_allowances', 'freelance_entries', 'company_drivers'], views: [{ id: 'all', label: 'All Contracts' }, { id: 'active', label: 'Active Staff', fn: r => !/ended|inactive|terminated/i.test(r.status || '') && !r.end_date }, { id: 'pending_salary', label: 'Pending Salary ($0)', fn: r => canViewPayrollMoneyPbi(null) && Boolean(r && !r.voided && r.salary_pending) }, { id: 'freelance', label: 'Freelance & Daily', fn: r => /free|daily/i.test(r.type || '') }] },
+    { key: 'employments', group: '4 · Payroll, Attendance & Workforce', label: 'Employment & Freelance Contracts', dvn: 'bhf_mfgemployment', form: 'employment', cols: ['name', 'company', 'staff', 'role', 'type', 'status', 'salary_usd', 'reimbursement', 'package_usd', 'daily_rate', 'working_days', 'working_hours', 'vacation_days', 'overtime_multiplier', 'deduction', 'payments_count', 'total_paid', 'start_date', 'end_date'], relTables: ['staff_members', 'staff_roles', 'staff_assignments', 'salaries', 'attendance', 'logistics_allowances', 'freelance_entries', 'company_drivers'], views: [{ id: 'all', label: 'All Contracts' }, { id: 'active', label: 'Active Staff', fn: r => !/ended|inactive|terminated|scheduled/i.test(r.status || '') && (!r.start_date || String(r.start_date).slice(0, 10) <= localTodayPbi()) && (!r.end_date || String(r.end_date).slice(0, 10) >= localTodayPbi()) }, { id: 'pending_salary', label: 'Pending Salary ($0)', fn: r => canViewPayrollMoneyPbi(null) && Boolean(r && !r.voided && r.salary_pending) }, { id: 'freelance', label: 'Freelance & Daily', fn: r => /free|daily/i.test(r.type || '') }] },
     { key: 'staff_assignments', group: '4 · Payroll, Attendance & Workforce', navView: 'payroll_contracts', label: 'Staff Role & Equipment Log', singularLabel: 'Role & Equipment Assignment', dvn: 'bhf_staffassignment', form: 'staffassignment', chronoSeries: true, seriesKeys: ['staff'], cols: ['name', 'company', 'staff', 'role', 'role_category', 'equipment', 'status', 'start_date', 'end_date', 'notes'], relTables: ['staff_members', 'staff_roles', 'employments', 'equipment'], views: [
       { id: 'all', label: 'All Assignments' },
-      { id: 'active', label: 'Current Active', fn: r => !r.end_date || String(r.end_date).slice(0, 10) >= localTodayPbi() },
-      { id: 'historical', label: 'Historical Windows', fn: r => Boolean(r.end_date && String(r.end_date).slice(0, 10) < localTodayPbi()) },
+      { id: 'active', label: 'Current Active', fn: r => Boolean(r && !/^ended$/i.test(String(r.status || '')) && (!r.start_date || String(r.start_date).slice(0, 10) <= localTodayPbi()) && (!r.end_date || String(r.end_date).slice(0, 10) >= localTodayPbi())) },
+      { id: 'scheduled', label: 'Scheduled Upcoming', fn: r => Boolean(r && !/^ended$/i.test(String(r.status || '')) && r.start_date && String(r.start_date).slice(0, 10) > localTodayPbi() && (!r.end_date || String(r.end_date).slice(0, 10) >= String(r.start_date).slice(0, 10))) },
+      { id: 'historical', label: 'Historical Windows', fn: r => Boolean(r && (/^ended$/i.test(String(r.status || '')) || (r.end_date && String(r.end_date).slice(0, 10) < localTodayPbi()))) },
       { id: 'with_equipment', label: 'With Equipment', fn: r => Boolean(r && r.equipment) }
     ] },
     { key: 'freelance_entries', group: '4 · Payroll, Attendance & Workforce', label: 'Freelance Work Entries', dvn: 'bhf_mfgfreelance', form: 'freelance', cols: ['date', 'company', 'staff', 'hours', 'extra_hours', 'rate_usd', 'total', 'notes'], relTables: ['employments', 'salaries'], views: [{ id: 'all', label: 'All Freelance Entries' }] },
@@ -3493,8 +3503,12 @@
     }
     if (tableKey === 'staff_assignments') {
       if (c === 'status') {
+        const todayP = localTodayPbi();
+        const startIso = String(r.start_date || r.date || '').slice(0, 10);
         const endIso = String(r.end_date || '').slice(0, 10);
-        return (!endIso || endIso >= localTodayPbi()) ? 'Active' : 'Ended';
+        if (/^ended$/i.test(String(r.status || '')) || (endIso && endIso < todayP)) return 'Ended';
+        if (startIso && startIso > todayP) return 'Scheduled';
+        return 'Active';
       }
       if (c === 'role_category') {
         const re = rel && rel.roleByName && rel.roleByName[norm(r.role)];

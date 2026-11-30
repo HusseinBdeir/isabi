@@ -27515,6 +27515,10 @@ label.exp-inline-bar-lbl {
 .exp-price-mode-bar[hidden] {
   display: none !important;
 }
+/* Freelance Work: the Work Done / Ongoing Arrangement switch heads the form, one rhythm gap above the fields. */
+.exp-price-mode-bar.fl-mode-bar {
+  margin: 0 0 var(--modal-gap, 10px);
+}
 .exp-price-mode-bar .uom-qpill {
   flex: 1 1 auto;
   display: inline-flex;

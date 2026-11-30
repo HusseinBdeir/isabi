@@ -2550,9 +2550,45 @@
           </div>
         `;
       }
+      // Freelance Work records a dated piece of work (freelance_entries) by default. "Ongoing Arrangement" keeps the
+      // open-ended freelance row in employments. Editing a row, or pricing a pending one, keeps the kind it already is
+      // (owner 2026-11-30: the form used to save only the arrangement, so work done never reached the work ledger).
+      const flEditRec = ctx && ctx.STATE && ctx.STATE.editingRecord;
+      const flMode = (pendSalRow || (flEditRec && flEditRec.crKey === 'employments'))
+        ? 'arrangement'
+        : ((flEditRec && flEditRec.crKey === 'freelance_entries')
+          ? 'work'
+          : ((ctx && ctx.STATE && ctx.STATE.freelanceFormMode === 'arrangement') ? 'arrangement' : 'work'));
+      const flModeBarHtml = (pendSalRow || flEditRec)
+        ? ''
+        : `<div class="exp-price-mode-bar fl-mode-bar" id="flModeBar" role="group" aria-label="Freelance entry type"><button type="button" class="uom-qpill${flMode === 'work' ? ' active' : ''}" data-fl-mode="work" aria-pressed="${flMode === 'work' ? 'true' : 'false'}">Work Done</button><button type="button" class="uom-qpill${flMode === 'arrangement' ? ' active' : ''}" data-fl-mode="arrangement" aria-pressed="${flMode === 'arrangement' ? 'true' : 'false'}">Ongoing Arrangement</button></div>`;
+      if (flMode === 'work') {
+        return `
+        ${adminHeaderHtml}
+        ${flModeBarHtml}
+        <input type="hidden" id="f_fl_mode" value="work">
+        <div class="form-grid-3">
+          ${companyField}
+          ${fld('Work Date *', inp('f_date', 'date', today, dateAttrs), { id: 'wrap_f_date' })}
+          ${fld('Staff *', inp('f_staff', 'text', '', 'list="dl_staff" placeholder="Select or type staff..."') + dlMeta('dl_staff', staffMetaItems), { id: 'wrap_emp_staff', hintId: 'hint_emp_staff', hint: '' })}
+          ${fld('Site', inp('f_site', 'text', '', 'list="dl_sites" placeholder="Optional site..."') + dl('dl_sites', siteNames), { id: 'wrap_fl_site' })}
+          ${fld('Pay Basis *', sel('f_paytype', [['Daily', 'Daily'], ['Lump Sum', 'Lump Sum']], 'Daily'), { id: 'wrap_emp_paytype' })}
+          ${fld('Days Worked', inp('f_fl_days', 'number', '1', 'step="0.5" min="0.5" inputmode="decimal"'), { id: 'wrap_fl_days' })}
+          ${fld('<span id="lbl_emp_amount">Day Rate ($) *</span>', inp('f_amount', 'number', '', 'step="0.01" min="0" inputmode="decimal" placeholder="0.00"'), { id: 'wrap_emp_amount' })}
+          ${fld('Notes', inp('f_notes', 'text', '', 'placeholder="What was done..."'), { span: true })}
+        </div>
+        <div class="live-calc" id="empLiveCalc">
+          <div><small>Pay Basis</small><b id="calc_emp_basis">Daily</b></div>
+          <div><small>Days</small><b id="calc_fl_days">1</b></div>
+          <div><small>Total</small><b id="calc_emp_total">$0.00</b></div>
+        </div>
+      `;
+      }
       return `
         ${adminHeaderHtml}
         ${pendingBannerHtml}
+        ${flModeBarHtml}
+        <input type="hidden" id="f_fl_mode" value="arrangement">
         <input type="hidden" id="f_salary_pending" value="0">
         <div class="form-grid-3">
           ${empCompanyField}
