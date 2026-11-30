@@ -525,13 +525,15 @@ def _set_fields(cwd: Path, entry_id: str, changes: dict, *, only_if=None, tries:
 
 
 def _is_stale(entry: dict) -> bool:
+    """Pushed waiting entries no longer go STALE after 3 h (kept eligible up to DEAD_KEEP_DAYS = 7d)."""
+    if any((entry.get(k) or {}).get("sha") for k in ("app", "site")):
+        return False
     seen = RL._parse_iso(entry.get("seenAt") or entry.get("queuedAt") or "")
     return seen is None or seen + dt.timedelta(minutes=STALE_AFTER_MIN) <= RL._now()
 
 
 def _waiting(line: list[dict], keep: str = "") -> list[dict]:
-    """The entries a leader would ship, in line order: waiting, and their session seen recently (`keep` = an entry
-    counted even when stale: the one being asked about)."""
+    """The entries a leader would ship, in line order: all pushed waiting entries (`keep` = fallback)."""
     return [e for e in line if e.get("state") == "waiting" and (e["id"] == keep or not _is_stale(e))]
 
 
@@ -1007,13 +1009,14 @@ def _parts_text(entry: dict) -> str:
     return ", ".join(bits) or "nothing"
 
 
-def _parts_on_main(cwd: Path, entry: dict) -> bool:
+def _parts_on_main(cwd: Path, entry: dict, *, fetch: bool = True) -> bool:
     for kind in ("app", "site"):
         p = entry.get(kind) or {}
         if not p.get("sha"):
             continue
         repo = app_root(cwd) if kind == "app" else cwd
-        RL._fetch_main(repo)
+        if fetch:
+            RL._fetch_main(repo)
         if not RL._in(repo, p["sha"], f"{RL.REMOTE}/main"):
             return False
     return True
@@ -1342,84 +1345,20 @@ _LAST_SHIP_ENTRY_ID: list[str] = [""]
 
 def run_keepalive(cwd: Path, entry_id: str, *, interval_s: int = HEARTBEAT_S,
                   max_s: int = KEEPALIVE_MAX_S, max_ticks: int | None = None) -> int:
-    """Keep a waiting entry's heartbeat alive in the background until it is no longer waiting or max_s expires."""
-    canon_id = _resolve_keepalive_entry_id(cwd, entry_id)
-    if not canon_id:
-        return 0
-    pid_path = _keepalive_pid_file(cwd, canon_id)
-    my_pid = os.getpid()
-    if not _claim_keepalive_pid(pid_path, canon_id, my_pid):
-        return 0
-    deadline = _mono() + max(0, max_s)
-    ticks = 0
-    try:
-        while True:
-            if _mono() >= deadline or (max_ticks is not None and ticks >= max_ticks):
-                break
-            wait_chunk = min(max(0, interval_s), max(0.0, deadline - _mono()))
-            if wait_chunk > 0:
-                _sleep(wait_chunk)
-            if _mono() >= deadline or (max_ticks is not None and ticks >= max_ticks):
-                break
-            if _read_keepalive_pid(cwd, canon_id) != my_pid:
-                break
-            ticks += 1
-            try:
-                line = read_line(cwd)
-                e = _find(line, canon_id)
-                if e is None or e.get("state") != "waiting":
-                    break
-                _touch(cwd, e["id"])
-            except RL.LockError as exc:
-                if not _is_net_error(str(exc)):
-                    break
-        return 0
-    finally:
-        cur_pid = _read_keepalive_pid(cwd, canon_id)
-        if cur_pid == my_pid:
+    """Backwards-compatible no-op: 3h STALE skipping is retired so waiting entries no longer need background heartbeats."""
+    del interval_s, max_s, max_ticks
+    canon_id = _resolve_keepalive_entry_id(cwd, entry_id, allow_network=False)
+    if canon_id:
+        pid_path = _keepalive_pid_file(cwd, canon_id)
+        if pid_path.exists():
             _write_local_json(cwd, pid_path.name, None)
+    return 0
 
 
 def _spawn_keepalive(cwd: Path, entry_id: str) -> bool:
-    """Launch a detached keepalive worker outside the caller's process tree/Job Object."""
-    if not entry_id or os.environ.get(NO_KEEPALIVE_ENV) == "1":
-        return False
-    existing = _read_keepalive_pid(cwd, entry_id)
-    if existing and _pid_alive(existing):
-        return True
-    py = sys.executable
-    if os.name == "nt" and py.lower().endswith("python.exe"):
-        pyw = Path(py).with_name("pythonw.exe")
-        if pyw.exists():
-            py = str(pyw)
-    cmd = [py, str(Path(__file__).resolve()), "keepalive", "--id", entry_id]
-    if os.name == "nt":
-        flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-        )
-        try:
-            subprocess.Popen(cmd, cwd=str(cwd), creationflags=flags, close_fds=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return True
-        except OSError:
-            env = dict(os.environ, ISABI_KA_CMD=subprocess.list2cmdline(cmd), ISABI_KA_CWD=str(cwd))
-            ps = "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:ISABI_KA_CMD; CurrentDirectory = $env:ISABI_KA_CWD }; if ($r.ReturnValue -ne 0) { exit 1 }"
-            try:
-                res = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
-                                     cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, timeout=15, check=False)
-                return res.returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                return False
-    try:
-        subprocess.Popen(cmd, cwd=str(cwd), start_new_session=True, close_fds=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
-    except OSError:
-        return False
+    """Retired no-op: pushed waiting entries stay eligible for 7 days without detached heartbeat workers."""
+    del cwd, entry_id
+    return False
 
 
 # ------------------------------------------------------------------------------------------------- building a batch
@@ -2498,9 +2437,6 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         if max_changes is None and not os.environ.get(MAX_BATCH_ENV, "").strip() and cap == MAX_BATCH_LONG != MAX_BATCH:
             batch["notes"].append(f"the line is long ({len(fresh)} changes waiting, more than {LONG_LINE_OVER}): this batch "
                                   f"takes up to {cap}, not {MAX_BATCH}")
-        batch["notes"] += [f"{e['id']} ({e.get('summary')}; {e.get('holder')}) skipped: no sign of its session for "
-                           f"{STALE_AFTER_MIN // 60} h; it ships when that session joins again"
-                           for e in line if e.get("state") == "waiting" and _is_stale(e)]
         batch["cap"] = cap
     except BaseException:
         _give_up(cwd, lock["lockId"])
@@ -3507,14 +3443,14 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
 
 # ------------------------------------------------------------------------------------------------------ status, CLI
 
-def _already_live(cwd: Path, entry: dict, deployed: list) -> str | None:
-    """For a stale waiting entry: the shell version live had to reach ("" for an isabi-only change) when all its
+def _already_live(cwd: Path, entry: dict, deployed: list, *, fetch: bool = True) -> str | None:
+    """For a quiet waiting entry: the shell version live had to reach ("" for an isabi-only change) when all its
     commits are on origin/main and there is evidence live has them (the same test a leader uses to mark it shipped);
     None otherwise, or when that cannot be told. Read only: status never changes the line."""
     if not any((entry.get(k) or {}).get("sha") for k in ("app", "site")):
         return None
     try:
-        if not _parts_on_main(cwd, entry):
+        if not _parts_on_main(cwd, entry, fetch=fetch):
             return None
         ok, bar = _live_evidence(cwd, entry, deployed)
     except RL.LockError:  # offline, or the isabi-app checkout is missing: status still prints, unlabelled
@@ -3522,14 +3458,33 @@ def _already_live(cwd: Path, entry: dict, deployed: list) -> str | None:
     return bar if ok else None
 
 
+def _is_quiet_waiting(entry: dict, min_minutes: int = 30) -> bool:
+    seen = RL._parse_iso(entry.get("seenAt") or entry.get("queuedAt") or "")
+    return seen is None or seen + dt.timedelta(minutes=min_minutes) <= RL._now()
+
+
 def status(cwd: Path = ISABI_ROOT) -> dict:
     lock_sha, lock, line = read_state(cwd)
     deployed = (lock.get("deployed") or []) if lock_sha else []
+    quiet_waiting = [
+        e for e in line
+        if (e.get("state") == "waiting" and _is_quiet_waiting(e)
+            and not (lock_sha and (e.get("batch") or {}).get("lockId") == lock.get("lockId")))
+    ]
     already = {}
-    for e in line:
-        if (e.get("state") == "waiting" and _is_stale(e)
-                and not (lock_sha and (e.get("batch") or {}).get("lockId") == lock.get("lockId"))):
-            bar = _already_live(cwd, e, deployed)
+    if quiet_waiting:
+        fetched: set[str] = set()
+        for kind in ("site", "app"):
+            if any((e.get(kind) or {}).get("sha") for e in quiet_waiting):
+                try:
+                    repo = app_root(cwd) if kind == "app" else cwd
+                    if str(repo) not in fetched:
+                        RL._fetch_main(repo)
+                        fetched.add(str(repo))
+                except RL.LockError:
+                    pass
+        for e in quiet_waiting:
+            bar = _already_live(cwd, e, deployed, fetch=False)
             if bar is not None:
                 already[e["id"]] = bar
     return {"lock": lock if lock_sha else None, "held_here": bool(lock_sha) and RL.held_by_me(lock, cwd),
@@ -3557,7 +3512,7 @@ def _print_status(st: dict) -> None:
             where = f"in the batch being released as v{b.get('version') or '?'}"
         elif e["id"] in (st.get("alreadyLive") or {}):
             bar = st["alreadyLive"][e["id"]]
-            where = (f"STALE but ALREADY LIVE{(' (live serves v' + bar + ' or later)') if bar else ' (a recorded deploy has it)'}: "
+            where = (f"ALREADY LIVE{(' (live serves v' + bar + ' or later)') if bar else ' (a recorded deploy has it)'}: "
                      f"nothing left to ship; its session collects it with wait, or it clears itself after {DEAD_KEEP_DAYS} days")
         elif _is_stale(e):
             where = f"STALE: no sign of its session for {STALE_AFTER_MIN // 60} h; skipped until it joins again"
@@ -3591,17 +3546,17 @@ def main(argv: list[str] | None = None) -> int:
     sh.add_argument("--max", type=int, default=None, dest="max_changes", metavar="N",
                     help=f"if you lead: at most N changes in the batch (default {MAX_BATCH}, or {MAX_BATCH_ENV}; 0 = no limit)")
     sh.add_argument("--no-keepalive", action="store_true",
-                    help="do not spawn a background heartbeat worker when --wait expires in WAITING")
-    j = sub.add_parser("join", help="join the line without waiting (spawns background heartbeat; host driver ships)")
+                    help="legacy no-op (waiting entries stay eligible up to 7 days without heartbeats)")
+    j = sub.add_parser("join", help="join the line without waiting (host driver ships; stays eligible up to 7 days)")
     _add_ship_args(j)
     j.add_argument("--no-keepalive", action="store_true",
-                   help="do not spawn a background heartbeat worker after joining")
+                   help="legacy no-op (waiting entries stay eligible up to 7 days without heartbeats)")
     w = sub.add_parser("wait", help="wait for an entry: shipped, left out, or its turn to lead")
     w.add_argument("--id", required=True)
     w.add_argument("--wait", type=int, default=DEFAULT_WAIT_S)
     w.add_argument("--no-keepalive", action="store_true",
-                   help="do not spawn a background heartbeat worker when --wait expires in WAITING")
-    ka = sub.add_parser("keepalive", help="internal: refresh an entry's heartbeat until it leaves waiting state")
+                   help="legacy no-op (waiting entries stay eligible up to 7 days without heartbeats)")
+    ka = sub.add_parser("keepalive", help="retired no-op (cleans up any leftover PID file and exits 0)")
     ka.add_argument("--id", required=True)
     ka.add_argument("--interval", type=int, default=HEARTBEAT_S)
     t = sub.add_parser("take", help="lead a batch now: take the lock and merge the first changes waiting")

@@ -449,29 +449,24 @@ def main() -> int:  # noqa: PLR0915
         (state, msg), out = said(RB.drive, D, holder="driver", idle_s=50, poll_s=0)
         check(state == "EMPTY" and "watching it" in out, "drive --idle keeps watching an empty line for that long, then ends")
 
-        # 10. a change whose session went quiet: skipped, unless the owner tells the driver to ship for stopped sessions
+        # 10. a pushed waiting entry whose session went quiet (>4h) still ships in FIFO order without --stopped-sessions
         old = join(1, "old1", gates=(ga,))
         tick(4 * 3600)
         new = join(2, "new1")
         tick()
+        n9 = len(calls)
         (state, msg), out = said(RB.drive, D, holder="driver", poll_s=0)
         e_old = V.entry(S[0], old["id"])
-        check(state == "EMPTY" and e_old.get("state") == "waiting" and not e_old.get("drivenBy") and RB._is_stale(e_old)
+        check(state == "EMPTY" and e_old.get("state") == "shipped" and e_old.get("holder") == "session 1"
+              and e_old.get("app") == old.get("app") and f"gates:{ga}" in keys(n9)
               and V.entry(S[0], new["id"]).get("state") == "shipped",
-              "drive by itself never ships a change whose session has gone quiet")
-        tick()
-        n9 = len(calls)
-        (state, msg), out = said(RB.drive, D, holder="driver", stopped_sessions=True, poll_s=0)
-        e_old2 = V.entry(S[0], old["id"])
-        check(state == "EMPTY" and e_old2.get("state") == "shipped" and e_old2.get("holder") == "session 1"
-              and e_old2.get("app") == old.get("app") and "kept in line for its quiet session" in out and f"gates:{ga}" in keys(n9),
-              "drive --stopped-sessions ships it for its session: same entry, same commits, its own gates")
+              "drive ships quiet pushed waiting entries in FIFO order with their own gates without --stopped-sessions")
         old2 = join(1, "old2")
         tick(4 * 3600)
-        kept = quiet(RB._adopt_stopped, D, "driver")
-        _st, out = said(lambda: RB._print_status(RB.status(S[0])))
-        check([e["id"] for e in kept] == [old2["id"]] and kept[0].get("drivenBy") == "driver" and not RB._is_stale(V.entry(S[0], old2["id"]))
-              and "kept in line by driver" in out, "status says who keeps a quiet session's change in line")
+        (state2, _msg2), _out2 = said(RB.drive, D, holder="driver", stopped_sessions=True, poll_s=0)
+        check(state2 == "EMPTY" and V.entry(S[0], old2["id"]).get("state") == "shipped"
+              and not RB._is_stale(V.entry(S[0], old2["id"])),
+              "drive --stopped-sessions remains accepted as a backwards-compatible flag")
 
         # 10b. _lead_units skips RELEASE_GATES / main suites via AST without executing sync_app.py
         put(D / "build" / "sync_app.py", (

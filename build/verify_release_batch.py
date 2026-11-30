@@ -449,12 +449,13 @@ def main() -> int:  # noqa: PLR0915
               "the next leader marks the already-live change shipped and releases only what is new")
         quiet(RB.abort, B)
 
-        # 13c. an entry whose session has gone quiet is skipped, not shipped behind its back
+        # 13c. a pushed waiting entry whose session went quiet (>3h) stays eligible in line
         tick(4 * 3600)
-        nothing = quiet(RB.take, B, holder="session B")
-        check(nothing["entries"] == [] and RL.read_remote_lock(A) == ("", {}) and entry(A, eB2["id"]).get("state") == "waiting",
-              "an entry with no sign of life for 3 hours is not taken into a batch")
-        check(RB.poll_once(B, eB2["id"])[0] == "TURN", "its own session, back again, may still lead")
+        bB_quiet = quiet(RB.take, B, holder="session B")
+        check([e["id"] for e in bB_quiet["entries"]] == [eB2["id"]] and entry(A, eB2["id"]).get("state") == "waiting",
+              "a pushed waiting entry with no sign of life for 4 hours is still taken into a batch")
+        quiet(RB.abort, B)
+        check(RB.poll_once(B, eB2["id"])[0] == "TURN", "its own session, back again, may lead")
         tick()
         check(quiet(RB.join, B, holder="session B", summary="B2 change", app_branch="wt/b2")["id"] == eB2["id"]
               and [e["id"] for e in RB._waiting(RB.read_line(A))] == [eB2["id"]], "joining again refreshes the entry in place")
@@ -604,7 +605,7 @@ def main() -> int:  # noqa: PLR0915
         for sess, ent in ((E, eS5b), (E, eS4)):
             quiet(RB.leave, sess, ent["id"])
 
-        # 13e5. a change whose session has gone quiet does not ship through a change built on it either
+        # 13e5. a quiet pushed waiting entry stays eligible in line (and keeps its owner guard); only a left-out parent blocks children
         sha_t6 = feature(appD, "wt/t6", {"js/t6.js": "t6\n"})
         tick()
         eT6 = quiet(RB.join, D, holder="session D", summary="T6, session gone quiet", app_branch="wt/t6")
@@ -613,21 +614,22 @@ def main() -> int:  # noqa: PLR0915
         tick()
         eS6 = quiet(RB.join, E, holder="session E", summary="S6 on the quiet T6", app_branch="wt/s6")
         tick()
+        check(not RB._is_stale(entry(A, eT6["id"])) and line_ids(A, "waiting") == [eT6["id"], eS6["id"]],
+              "a pushed waiting entry past 3 h stays eligible in line")
+        check("did not join" in raises(RB.leave, E, eT6["id"])[1] and entry(A, eT6["id"]).get("state") == "waiting",
+              "another session still cannot clear a quiet waiting change's entry")
+        check("belongs to session D" in raises(RB.join, E, holder="session E", summary="x", app_branch="wt/t6")[1],
+              "nor join the quiet waiting change's branch itself to take its entry over")
+        RB._set_fields(A, eT6["id"], {"state": "left_out", "leftOutBy": "session X", "note": "left out conflict"})
         b6 = quiet(RB.take, E, holder="session E")
         s6_now = entry(A, eS6["id"])
         check(b6["entries"] == [] and s6_now.get("state") == "left_out" and "built on top of" in s6_now.get("note", "")
-              and "no sign of its session" in s6_now.get("note", "") and entry(A, eT6["id"]).get("state") == "waiting"
               and RL.read_remote_lock(A) == ("", {}) and not is_ancestor(appE, sha_t6),
-              "a quiet session's change is not carried live by a change built on top of it")
-        check("did not join" in raises(RB.leave, E, eT6["id"])[1] and entry(A, eT6["id"]).get("state") == "waiting",
-              "nor can another session clear the quiet change's entry to get its own through")
-        check("belongs to session D" in raises(RB.join, E, holder="session E", summary="x", app_branch="wt/t6")[1]
-              and RB._is_stale(entry(A, eT6["id"])) and line_ids(A, "waiting") == [eT6["id"]],
-              "or join the quiet change's branch itself to take its entry over")
+              "a left-out change still blocks a change built on top of it")
         quiet(RB.leave, E, eS6["id"])
         quiet(RB.leave, D, eT6["id"])
 
-        # 13e6. a member of the batch that goes quiet while the gates run is still a member: a drop keeps the rest
+        # 13e6. a member of the batch that goes quiet while the gates run stays eligible: a drop keeps the rest
         feature(appD, "wt/p7", {"js/p7.js": "p7\n"})
         tick()
         eP7 = quiet(RB.join, D, holder="session D", summary="P7 change", app_branch="wt/p7")
@@ -643,7 +645,7 @@ def main() -> int:  # noqa: PLR0915
         tick(20 * 60)  # the gates run; P7's session has now been quiet for over three hours
         b7b = quiet(RB.drop, E, eQ7["id"], reason="verify_q7 failed", reset=True)
         p7_now = entry(A, eP7["id"])
-        check([e["id"] for e in b7["entries"]] == [eP7["id"], eQ7["id"], eR7["id"]] and RB._is_stale(p7_now)
+        check([e["id"] for e in b7["entries"]] == [eP7["id"], eQ7["id"], eR7["id"]] and not RB._is_stale(p7_now)
               and [e["id"] for e in b7b["entries"]] == [eP7["id"], eR7["id"]] and p7_now.get("state") == "waiting"
               and RL.read_remote_lock(A)[1].get("holder") == "session E" and (appE / "js" / "p7.js").exists() and not (appE / "js" / "q7.js").exists(),
               "rule 2 holds when a member's session went quiet during the gates: the drop keeps the others and the lock")
@@ -705,9 +707,10 @@ def main() -> int:  # noqa: PLR0915
             RB._print_status(st_sl)
         rows = {ln.split("]")[0].split("[")[-1]: ln for ln in buf.getvalue().splitlines() if "[" in ln}
         check(eSL["id"] not in fresh["alreadyLive"] and list(st_sl["alreadyLive"]) == [eSL["id"]] and st_sl["alreadyLive"][eSL["id"]]
-              and "ALREADY LIVE" in rows.get(eSL["id"], "") and "STALE: no sign" in rows.get(eSQ["id"], "")
+              and "ALREADY LIVE" in rows.get(eSL["id"], "") and "STALE:" not in rows.get(eSQ["id"], "")
+              and ": waiting" in rows.get(eSQ["id"], "")
               and entry(A, eSL["id"]).get("state") == "waiting" and line_ids(A, "waiting") == [eSL["id"], eSQ["id"]],
-              "status labels a quiet entry already on main and live as ALREADY LIVE, leaves a quiet unshipped one STALE, changes nothing")
+              "status labels a quiet entry already on main and live as ALREADY LIVE, keeps unshipped one waiting (not STALE), changes nothing")
         live_was = os.environ[LIVE]
         os.environ[LIVE] = "19.6.100"
         behind = RB.status(A)["alreadyLive"]
@@ -1459,148 +1462,49 @@ def main() -> int:  # noqa: PLR0915
         )
         quiet(RB.leave, A, eDedup["id"])
 
-        # 21. Background keepalive: refreshes waiting heartbeat (incl. short ID), exits on shipped/left_out/gone/max_s, dedups live PID, spawn wiring, and drive stays owner-gated
+        # 21. Keepalive retirement & backwards compatibility: no background pythonw workers spawned; CLI flags stay accepted
         feature(appA, "wt/ka1", {"js/ka1.js": "ka1\n"})
         tick()
-        eKA = quiet(RB.join, A, holder="session A", summary="keepalive test", app_branch="wt/ka1")
-        before_hb = entry(A, eKA["id"]).get("seenAt") or entry(A, eKA["id"]).get("queuedAt")
-        short_ka = eKA["id"].rsplit("-", 1)[-1]
-        tick(700)
-        rc_ka = RB.run_keepalive(A, short_ka, interval_s=0, max_ticks=1)
-        after_hb = entry(A, eKA["id"]).get("seenAt")
-        check(rc_ka == 0 and after_hb and after_hb > before_hb
-              and not RB._keepalive_pid_file(A, eKA["id"]).exists(),
-              "run_keepalive resolves short ID, refreshes heartbeat on a waiting entry, and removes its pid file on exit")
-
-        # Live peer PID in pid file -> second keepalive exits cleanly without touching entry
+        eKA = quiet(RB.join, A, holder="session A", summary="keepalive retired test", app_branch="wt/ka1")
         pid_file = RB._keepalive_pid_file(A, eKA["id"])
-        RB._write_local_json(A, pid_file.name, {"pid": os.getppid(), "entry_id": eKA["id"], "startedAt": after_hb})
-        tick(100)
-        rc_dup = RB.run_keepalive(A, eKA["id"], interval_s=0, max_ticks=1)
-        check(rc_dup == 0 and entry(A, eKA["id"]).get("seenAt") == after_hb and pid_file.exists(),
-              "run_keepalive skips duplicate start when another live PID holds its lock")
-        RB._write_local_json(A, pid_file.name, None)
-
-        # Dead PID & corrupt/non-dict JSON in pid file -> reclaimed cleanly and removed on exit
-        tick(700)
         RB._write_local_json(A, pid_file.name, {"pid": 99999999, "entry_id": eKA["id"]})
-        rc_dead = RB.run_keepalive(A, eKA["id"], interval_s=0, max_ticks=1)
-        after_dead = entry(A, eKA["id"]).get("seenAt")
-        pid_file.write_text("[]", encoding="utf-8")
-        tick(700)
-        rc_nondict = RB.run_keepalive(A, eKA["id"], interval_s=0, max_ticks=1)
-        after_nondict = entry(A, eKA["id"]).get("seenAt")
-        check(rc_dead == 0 and rc_nondict == 0 and after_dead and after_dead > after_hb
-              and after_nondict and after_nondict > after_dead and not pid_file.exists(),
-              "_claim_keepalive_pid reclaims dead-PID and corrupt/non-dict pid files cleanly")
+        check(RB.run_keepalive(A, eKA["id"]) == 0 and not pid_file.exists(),
+              "run_keepalive is a clean no-op that removes any leftover pid file and exits 0")
 
-        # Transient read_line network outage -> recovers next tick; non-transient error -> exits cleanly; max_s=0 -> exits cleanly
-        old_read_line = RB.read_line
-        rl_calls = {"n": 0}
-        def _flaky_read_line(c):
-            rl_calls["n"] += 1
-            if rl_calls["n"] == 1:
-                raise RB.RL.LockError("Could not resolve host: release.isabi.test (timed out)")
-            return old_read_line(c)
-        RB.read_line = _flaky_read_line
-        try:
-            tick(700)
-            rc_flaky = RB.run_keepalive(A, eKA["id"], interval_s=0, max_ticks=2)
-        finally:
-            RB.read_line = old_read_line
-        after_flaky = entry(A, eKA["id"]).get("seenAt")
-        check(rc_flaky == 0 and rl_calls["n"] >= 2 and after_flaky and after_flaky > after_nondict
-              and not pid_file.exists(),
-              "run_keepalive survives a transient read_line network error and touches on the next tick")
-        auth_calls = {"n": 0}
-        def _auth_err_read_line(c):
-            auth_calls["n"] += 1
-            raise RB.RL.LockError("auth failed (HTTP 403)")
-        RB.read_line = _auth_err_read_line
-        try:
-            rc_auth = RB.run_keepalive(A, eKA["id"], interval_s=0, max_ticks=3)
-        finally:
-            RB.read_line = old_read_line
-        check(rc_auth == 0 and auth_calls["n"] == 1 and not pid_file.exists(),
-              "run_keepalive exits cleanly in 1 attempt on non-transient LockError")
-        check(RB.run_keepalive(A, eKA["id"], interval_s=0, max_s=0) == 0 and not pid_file.exists(),
-              "run_keepalive exits cleanly when max_s deadline expires")
-        # _resolve_keepalive_entry_id skips read_line for canonical IDs
-        canon_calls = {"n": 0}
-        RB.read_line = lambda c: (canon_calls.__setitem__("n", canon_calls["n"] + 1) or old_read_line(c))
-        try:
-            res_canon = RB._resolve_keepalive_entry_id(A, eKA["id"])
-        finally:
-            RB.read_line = old_read_line
-        check(res_canon == eKA["id"] and canon_calls["n"] == 0,
-              "_resolve_keepalive_entry_id returns canonical entry ID without network read_line")
-
-        # left_out state -> exits cleanly & removes pid file
-        RB._set_fields(A, eKA["id"], {"state": "left_out", "leftOutAt": RB.RL._iso(RB.RL._now()), "leftOutBy": "driver", "note": "test left out"})
-        check(RB.run_keepalive(A, eKA["id"], interval_s=0, max_ticks=1) == 0 and not pid_file.exists(),
-              "run_keepalive exits cleanly on left_out entry")
-
-        # shipped state -> exits cleanly & removes pid file; gone entry -> exits cleanly
-        feature(appA, "wt/ka_ship", {"js/ka_ship.js": "ka_ship\n"})
-        tick()
-        eKAShip = quiet(RB.join, A, holder="session A", summary="ka shipped", app_branch="wt/ka_ship")
-        RB._set_fields(A, eKAShip["id"], {"state": "shipped", "shippedVersion": "19.6.999", "shippedBy": "driver", "shippedAt": RB.RL._iso(RB.RL._now())})
-        check(RB.run_keepalive(A, eKAShip["id"], interval_s=0, max_ticks=1) == 0
-              and not RB._keepalive_pid_file(A, eKAShip["id"]).exists(),
-              "run_keepalive exits cleanly on shipped entry")
-        quiet(RB.leave, A, eKA["id"])
-        quiet(RB.leave, A, eKAShip["id"])
-        check(RB.run_keepalive(A, eKA["id"], interval_s=0, max_ticks=1) == 0,
-              "run_keepalive exits cleanly once the entry leaves the line")
-
-        # _spawn_keepalive gates on ISABI_NO_KEEPALIVE=1, spawns detached keepalive when enabled, and falls back to CIM on Popen OSError
-        check(RB._spawn_keepalive(A, "id-1") is False, "_spawn_keepalive respects ISABI_NO_KEEPALIVE=1")
         spawn_calls = []
-        run_calls = []
         old_popen = RB.subprocess.Popen
-        old_sub_run = RB.subprocess.run
         old_no_ka = os.environ.pop(RB.NO_KEEPALIVE_ENV, None)
         try:
             RB.subprocess.Popen = lambda cmd, **kw: spawn_calls.append((cmd, kw))
-            dup_pid_file = RB._keepalive_pid_file(A, "eid-dup")
-            RB._write_local_json(A, dup_pid_file.name, {"pid": os.getppid(), "entry_id": "eid-dup"})
-            ok_dup = RB._spawn_keepalive(A, "eid-dup")
-            RB._write_local_json(A, dup_pid_file.name, None)
-            check(ok_dup is True and len(spawn_calls) == 0,
-                  "_spawn_keepalive returns True without spawning when a live keepalive PID already runs")
-            ok_p = RB._spawn_keepalive(A, "eid-spawn")
-            check(ok_p is True and len(spawn_calls) == 1 and "keepalive" in spawn_calls[0][0] and "eid-spawn" in spawn_calls[0][0],
-                  "_spawn_keepalive builds detached keepalive worker command")
-            if os.name == "nt":
-                def _fail_popen(*a, **kw):
-                    raise OSError("breakaway denied")
-                RB.subprocess.Popen = _fail_popen
-                RB.subprocess.run = lambda cmd, **kw: (run_calls.append((cmd, kw)) or types.SimpleNamespace(returncode=0))
-                ok_cim = RB._spawn_keepalive(A, "eid-cim")
-                check(ok_cim is True and len(run_calls) == 1 and "eid-cim" in (run_calls[0][1].get("env") or {}).get("ISABI_KA_CMD", ""),
-                      "_spawn_keepalive falls back to Win32_Process CIM when Popen breakaway raises OSError")
+            check(RB._spawn_keepalive(A, eKA["id"]) is False and len(spawn_calls) == 0,
+                  "_spawn_keepalive is retired and spawns no background worker")
         finally:
             RB.subprocess.Popen = old_popen
-            RB.subprocess.run = old_sub_run
             os.environ[RB.NO_KEEPALIVE_ENV] = old_no_ka or "1"
 
-        # CLI main() honors --no-keepalive on ship and wait when returning WAITING
+        # CLI main() accepts --no-keepalive on ship/join/wait and keepalive subcommand without spawning
         feature(appA, "wt/noka", {"js/noka.js": "noka\n"})
         tick()
-        old_argv, old_ship, old_wait, old_spawn = sys.argv, RB.ship, RB.wait, RB._spawn_keepalive
+        old_argv, old_ship, old_wait, old_join, old_spawn = sys.argv, RB.ship, RB.wait, RB.join, RB._spawn_keepalive
         cli_spawns = []
         RB.ship = lambda *a, **kw: ("WAITING", "still waiting", None)
         RB.wait = lambda *a, **kw: ("WAITING", "still waiting")
-        RB._spawn_keepalive = lambda *a, **kw: (cli_spawns.append(a) or True)
+        RB.join = lambda *a, **kw: {"id": "20261127T120000Z-a1b2c3d4", "state": "waiting"}
+        RB._spawn_keepalive = lambda *a, **kw: (cli_spawns.append(a) or False)
         try:
             sys.argv = ["release_batch.py", "ship", "--holder", "session A", "--summary", "noka", "--app-branch", "wt/noka", "--wait", "0", "--no-keepalive"]
             rc_cli_ship = RB.main()
+            sys.argv = ["release_batch.py", "join", "--holder", "session A", "--summary", "noka", "--app-branch", "wt/noka", "--no-keepalive"]
+            rc_cli_join = RB.main()
             sys.argv = ["release_batch.py", "wait", "--id", "20261127T120000Z-a1b2c3d4", "--wait", "0", "--no-keepalive"]
             rc_cli_wait = RB.main()
+            sys.argv = ["release_batch.py", "keepalive", "--id", eKA["id"]]
+            rc_cli_ka = RB.main()
         finally:
-            sys.argv, RB.ship, RB.wait, RB._spawn_keepalive = old_argv, old_ship, old_wait, old_spawn
-        check(rc_cli_ship == 0 and rc_cli_wait == 0 and len(cli_spawns) == 0,
-              "main() honors --no-keepalive on ship and wait")
+            sys.argv, RB.ship, RB.wait, RB.join, RB._spawn_keepalive = old_argv, old_ship, old_wait, old_join, old_spawn
+        check(rc_cli_ship == 0 and rc_cli_join == 0 and rc_cli_wait == 0 and rc_cli_ka == 0,
+              "main() keeps --no-keepalive and keepalive subcommand backwards-compatible")
+        quiet(RB.leave, A, eKA["id"])
 
         # _joined_entry_id_for_ship resolves entry ID across stripped holder and two-branch join
         feature(appA, "wt/jres", {"js/jres.js": "jres\n"})
@@ -1788,14 +1692,24 @@ def main() -> int:  # noqa: PLR0915
         quiet(RB.leave, A, eSB1["id"])
         quiet(RB.leave, B, eSB2["id"])
 
-        # Stopped session (>3h without keepalive) stays skipped in drive unless --stopped-sessions is explicitly given
+        # Pushed quiet entry (>3h without keepalive) ships cleanly in drive without needing --stopped-sessions
         feature(appB, "wt/st_owner", {"js/st_owner.js": "st_owner\n"})
         tick()
-        eStOwner = quiet(RB.join, B, holder="session B", summary="stale owner gate", app_branch="wt/st_owner")
+        eStOwner = quiet(RB.join, B, holder="session B", summary="quiet pushed entry", app_branch="wt/st_owner")
         tick(RB.STALE_AFTER_MIN * 60 + 60)
-        st_no_opt = quiet(RB.drive, A, holder="driver A", batches=1, wait_s=0, stopped_sessions=False)
-        check(st_no_opt[0] == "EMPTY" and entry(A, eStOwner["id"]).get("state") == "waiting",
-              "drive keeps stopped sessions owner-gated (does not auto-adopt without --stopped-sessions)")
+        old_spawn_lead = RB._spawn_lead
+        lead_spawns = []
+        RB._spawn_lead = lambda c, **kw: (
+            lead_spawns.append((c, kw)),
+            RB._set_fields(c, eStOwner["id"], {"state": "shipped", "shippedVersion": "19.6.999", "shippedBy": kw.get("holder", "driver A"), "shippedAt": RB.RL._iso(RB.RL._now())}),
+            {"state": "SHIPPED", "version": "19.6.999", "entries": [eStOwner]},
+        )[-1]
+        try:
+            st_no_opt = quiet(RB.drive, A, holder="driver A", batches=1, wait_s=0, stopped_sessions=False)
+        finally:
+            RB._spawn_lead = old_spawn_lead
+        check(st_no_opt[0] == "DONE" and len(lead_spawns) == 1 and entry(A, eStOwner["id"]).get("state") == "shipped",
+              "drive ships quiet pushed entries past 3h without requiring --stopped-sessions")
         quiet(RB.leave, B, eStOwner["id"])
     finally:
         for k, v in saved.items():
