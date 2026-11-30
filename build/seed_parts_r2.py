@@ -15,6 +15,11 @@ ran for exactly that seed, and then reads the years; otherwise it reads the whol
     devices then download the whole file for that seed (what they did before year files existed);
   - the whole file (seeds/seed_records.<sha10>.json and seeds/seed_records.json) is not touched by this script.
 
+A head already in the vault for this seed is kept when it is sound (same seed, same format, every file it names
+in the vault with its size), even when this checkout would cut the seed another way (by year or by month): the
+first cut written for a seed stays, so PCs on different packers never take turns rewriting a head and deleting the
+other cut's files. A new cut starts with the next seed. A head that is not sound is written over, last, as before.
+
 Old files: a head is kept while a manifest that may still be served names its seed (the same list the whole-file
 retention protects: this checkout, origin/main, live, waiting branches), the five newest heads are kept besides,
 and so is any head younger than two days. A year file is kept while a head that stays names it. Anything else
@@ -112,6 +117,33 @@ def _present(D, env: dict, listing: dict | None, key: str, size: int, want_sha: 
     return st == "ok" and str(val)[:10] == want_sha
 
 
+def _sound_head_in_vault(D, env: dict, listing: dict | None, h_key: str, whole: str, parts_ver: int, tmp: pathlib.Path) -> list[str] | None:
+    """The year-file keys of the head already in the vault for this seed when it is sound, else None."""
+    if listing is not None and h_key not in listing:
+        return None
+    st, _val = D._try_get_remote_r2_seed_file(env, h_key, tmp / "existing_head.json")
+    if st != "ok":
+        return None
+    try:
+        hd = json.loads((tmp / "existing_head.json").read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(hd, dict) or hd.get("v") != parts_ver or hd.get("whole") != whole:
+        return None
+    names = hd.get("parts")
+    if not isinstance(names, list) or not names or len(names) > 64:
+        return None
+    keys = []
+    for pm in names:
+        if not isinstance(pm, dict) or not _HEX10_RE.fullmatch(str(pm.get("d") or "")) or type(pm.get("b")) is not int:
+            return None
+        key = part_key(pm["d"])
+        if not _present(D, env, listing, key, pm["b"], pm["d"], tmp):
+            return None
+        keys.append(key)
+    return keys
+
+
 def ensure_year_files(D, env: dict, records_path: pathlib.Path, *, app_dir: pathlib.Path | None = None, acct: str = "",
                       dry: bool = False, prune: bool = True, manifest: dict | None = None, repo_dir: pathlib.Path | None = None) -> dict:
     """Put the year files and the head for this whole records seed in the vault. Never raises for a vault or
@@ -135,6 +167,14 @@ def ensure_year_files(D, env: dict, records_path: pathlib.Path, *, app_dir: path
             missing = [it for it in items if not _present(D, env, listing, it[0], len(it[1]), it[2], tmp)]
             head_sha = packer.sha10(built["head"])
             head_there = _present(D, env, listing, h_key, len(built["head"]), head_sha, tmp)
+            if not (head_there and not missing):
+                other = _sound_head_in_vault(D, env, listing, h_key, built["whole"], getattr(packer, "PARTS_VER", 1), tmp)
+                if other is not None:
+                    out["kept"] = other + [h_key]
+                    out["status"] = "dry" if dry else "ok"
+                    print(f"Year files for records {built['whole']}: the vault already holds a sound head for this seed "
+                          f"({len(other)} file(s), cut another way than this checkout would); kept as it is, nothing uploaded.")
+                    return out
             out["kept"] = [it[0] for it in items if it not in missing] + ([h_key] if head_there and not missing else [])
             if dry:
                 out["status"] = "dry"

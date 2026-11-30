@@ -14,6 +14,9 @@ Runs the real script against a vault held in memory (no network, no wrangler). W
  10. clean-up deletes nothing when a kept head cannot be read or an object has no date;
  11. the whole seeds (seeds/seed_*.json) are never written or deleted here;
  12. a data release and a deploy call it after the whole seeds are in place, and a failure inside never escapes.
+ 14. the same seed cut another way (by-year and by-month packers): a sound head already in the vault is kept and
+     nothing is uploaded or deleted; a head that is not sound is written over with this cut's files first and the head
+     last, old files go only when older than two days, and cutting the first way again restores it the same way.
 
 Usage:  python build/verify_seed_parts_r2.py
 """
@@ -57,6 +60,21 @@ def build_records_parts(whole_bytes, verify=True):
     head = json.dumps({"v": 1, "whole": whole, "parts": [{x: p[x] for x in ("k", "d", "n", "b")} for p in parts]}).encode("utf-8")
     return {"whole": whole, "head": head, "parts": parts}
 '''
+
+
+# The same seeds cut another way (as by-year and by-month packers cut one whole file differently): the last year
+# is split in two halves, the other years are as above.
+FAKE_PACKER_OTHER_CUT = FAKE_PACKER.replace(
+    '    for k in sorted(doc["years"]):\n        data = json.dumps({"v": 1, "k": k, "rows": doc["years"][k]}).encode("utf-8")\n        parts.append({"k": k, "d": sha10(data), "n": len(doc["years"][k]), "b": len(data), "bytes": data})\n',
+    '    last = sorted(doc["years"])[-1]\n'
+    '    cuts = []\n'
+    '    for k in sorted(doc["years"]):\n'
+    '        rows = doc["years"][k]\n'
+    '        cuts += [(k + "-a", rows[: len(rows) // 2]), (k + "-b", rows[len(rows) // 2:])] if k == last else [(k, rows)]\n'
+    '    for k, rows in cuts:\n'
+    '        data = json.dumps({"v": 1, "k": k, "rows": rows}).encode("utf-8")\n'
+    '        parts.append({"k": k, "d": sha10(data), "n": len(rows), "b": len(data), "bytes": data})\n')
+assert FAKE_PACKER_OTHER_CUT != FAKE_PACKER
 
 
 def iso(ts: dt.datetime) -> str:
@@ -312,6 +330,70 @@ def main() -> int:
             check(False, "11b. a key is only ever built from ten hex characters")
         except ValueError:
             check(True, "11b. a key is only ever built from ten hex characters")
+
+        # 14. the same seed cut another way (a PC on the by-year packer and one on the by-month packer)
+        app_b = tmp / "isabi-app-other-cut"
+        (app_b / "build").mkdir(parents=True)
+        (app_b / "build" / "pack_seed_parts.py").write_text(FAKE_PACKER_OTHER_CUT, encoding="utf-8")
+        packer_b = Y.load_packer(app_b)
+        seed_c = {"2024": ["a", "b"], "2025": ["c"], "2026": ["d", "e", "f", "h"]}
+        rec.write_bytes(seed_bytes(seed_c))
+        cut_a = packer.build_records_parts(rec.read_bytes())
+        cut_b = packer_b.build_records_parts(rec.read_bytes())
+        pk_ca, hk_c = keys_of(cut_a)
+        pk_cb, _hk = keys_of(cut_b)
+        only_a = [k for k in pk_ca if k not in pk_cb]
+        only_b = [k for k in pk_cb if k not in pk_ca]
+        check(cut_a["whole"] == cut_b["whole"] and cut_a["head"] != cut_b["head"] and len(only_a) == 1 and len(only_b) == 2 and len(set(pk_ca) & set(pk_cb)) == 2,
+              "14a. the made-up seed: two cuts, one seed, one vault key for the head, two year files shared", (pk_ca, pk_cb))
+
+        def vault_with_cut_a(age: dt.timedelta) -> FakeD:
+            D = FakeD()
+            ts = iso(NOW - age)
+            for k, p in zip(pk_ca, cut_a["parts"]):
+                D.vault[k] = {"data": p["bytes"], "ts": ts}
+            D.vault[hk_c] = {"data": cut_a["head"], "ts": ts}
+            return D
+
+        D = vault_with_cut_a(dt.timedelta(days=3))
+        before = {k: dict(v) for k, v in D.vault.items()}
+        res = Y.ensure_year_files(D, {}, rec, app_dir=app_b, acct="acct")
+        check(res["status"] == "ok" and D.puts == [] and D.deletes == [] and D.vault == before and sorted(res["kept"]) == sorted(pk_ca + [hk_c]),
+              "14b. a sound head of the other cut is in the vault: it is kept, nothing uploaded, nothing deleted", (res, D.puts, D.deletes))
+        res = Y.ensure_year_files(D, {}, rec, app_dir=app_b, acct="acct", dry=True)
+        check(res["status"] == "dry" and D.puts == [], "14c. and a dry run says so")
+        D.list_ok = False
+        res = Y.ensure_year_files(D, {}, rec, app_dir=app_b, acct="acct")
+        check(res["status"] == "ok" and D.puts == [] and D.deletes == [], "14d. the same with a vault that cannot be listed (files read back one by one)", (res["status"], D.puts))
+
+        # the head of the other cut is not sound (one of its own year files is gone): written over, last; old files go
+        D = vault_with_cut_a(dt.timedelta(days=3))
+        del D.vault[pk_ca[pk_ca.index(only_a[0])]]
+        res = Y.ensure_year_files(D, {}, rec, app_dir=app_b, acct="acct")
+        check(res["status"] == "ok" and D.puts == only_b + [hk_c] and D.vault[hk_c]["data"] == cut_b["head"],
+              "14e. a head of the other cut that names a missing file: this cut's files go up first, the head last", D.puts)
+        check(all(k in D.vault for k in pk_cb), "14f. every file the new head names is in the vault", [k for k in pk_cb if k not in D.vault])
+
+        D = vault_with_cut_a(dt.timedelta(days=3))
+        D.vault[pk_ca[0]]["data"] = D.vault[pk_ca[0]]["data"] + b" "  # a shared year file of the wrong size: not sound
+        res = Y.ensure_year_files(D, {}, rec, app_dir=app_b, acct="acct")
+        check(res["status"] == "ok" and D.puts[-1] == hk_c and pk_ca[0] in D.puts and D.vault[hk_c]["data"] == cut_b["head"],
+              "14g. a head whose year file has the wrong size is not sound: the files go up again, the head last", D.puts)
+        check(only_a[0] in D.deletes and not any(k in D.deletes for k in pk_cb), "14h. the old cut's own file (3 days old) is removed, never a file the new head names", D.deletes)
+
+        D = vault_with_cut_a(dt.timedelta(hours=3))
+        D.vault[pk_ca[0]]["data"] = D.vault[pk_ca[0]]["data"] + b" "
+        res = Y.ensure_year_files(D, {}, rec, app_dir=app_b, acct="acct")
+        check(res["status"] == "ok" and D.deletes == [], "14i. the same with files 3 hours old: nothing is deleted", D.deletes)
+
+        # back to the first cut afterwards: its missing file goes up before the head
+        D.puts.clear()
+        del D.vault[pk_cb[-1]]  # the second cut's head is no longer sound either
+        del D.vault[only_a[0]]  # and the first cut's own file is gone too
+        res = Y.ensure_year_files(D, {}, rec, app_dir=app, acct="acct")
+        missing_then = [k for k in pk_ca if k in D.puts]
+        check(res["status"] == "ok" and D.puts[-1] == hk_c and D.vault[hk_c]["data"] == cut_a["head"] and all(k in D.vault for k in pk_ca) and missing_then == [only_a[0]] and D.puts == [only_a[0], hk_c],
+              "14j. cut the first way again: what is missing goes up before the head, and no head is left naming a missing file", D.puts)
 
         # 12. wiring
         rdo = (BUILD / "release_data_only.py").read_text(encoding="utf-8")
