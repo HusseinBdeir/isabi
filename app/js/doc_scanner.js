@@ -3149,6 +3149,27 @@
 
     let activeSide = 'front';
     const sideScans = { front: null, back: null };
+    let isRenewalLink = false;
+
+    const translateShellNode = (el) => {
+      if (el && window.MFG_I18N && typeof window.MFG_I18N.translateDom === 'function' && window.MFG_I18N.getLang() !== 'en') {
+        registerScannerI18n();
+        window.MFG_I18N.translateDom(el);
+      }
+    };
+
+    // A WhatsApp renewal link from HR (Staff IDs & Permits Vault): same capture, worded for the staff member.
+    const applyRenewalUi = () => {
+      isRenewalLink = true;
+      shell.classList.add('psc-renewal-shell');
+      const brand = shell.querySelector('.psc-brand');
+      if (brand) {
+        brand.innerHTML = '<small>ISABI SECURE RENEWAL LINK</small><strong>Send Your Renewed Document to HR</strong>';
+        translateShellNode(brand);
+      }
+      const badge = $('pscStatusBadge');
+      if (badge) { badge.textContent = 'Secure Link'; translateShellNode(badge); }
+    };
 
     const showConsumed = (reasonTxt) => {
       stopCameraTracks();
@@ -3161,9 +3182,11 @@
         conEl.hidden = false;
         const msgSpan = conEl.querySelector('span');
         if (msgSpan && reasonTxt) msgSpan.textContent = reasonTxt;
+        else if (msgSpan && isRenewalLink) msgSpan.textContent = 'This renewal link has expired or was already used. Ask HR to send you a new one.';
+        translateShellNode(conEl);
       }
       const badge = $('pscStatusBadge');
-      if (badge) { badge.textContent = 'Closed'; badge.className = 'badge badge-warn'; }
+      if (badge) { badge.textContent = 'Closed'; badge.className = 'badge badge-warn'; translateShellNode(badge); }
     };
 
     const setBusy = (busy) => {
@@ -3270,7 +3293,7 @@
         const compJ = await compRes.json().catch(() => null);
         if (!compRes.ok) {
           if (compRes.status === 403) {
-            showConsumed((compJ && compJ.error) || 'This single-use QR scan link has already been used or expired.');
+            showConsumed(isRenewalLink ? '' : ((compJ && compJ.error) || 'This single-use QR scan link has already been used or expired.'));
             return false;
           }
           if (activeSide === 'back' && sideScans.back) {
@@ -3296,7 +3319,19 @@
         const badge = $('pscStatusBadge');
         if (bodyEl) bodyEl.hidden = true;
         if (sentEl) sentEl.hidden = false;
-        if (badge) { badge.textContent = 'Sent'; badge.className = 'badge badge-ok'; }
+        if (badge) { badge.textContent = 'Sent'; badge.className = 'badge badge-ok'; translateShellNode(badge); }
+        if (isRenewalLink && sentEl) {
+          const sentTitle = sentEl.querySelector('strong');
+          const sentNote = $('pscIdSentNote');
+          if (sentTitle) sentTitle.textContent = 'Sent to HR';
+          if (sentNote) sentNote.textContent = 'Thank you. HR will check your photos. You can close this page.';
+          if (sumEl) {
+            const sidesTxt = pages.length >= 2 ? 'Front + Back' : 'Front Only';
+            sumEl.innerHTML = `<div><small>Sides Captured</small><br><strong>${esc(sidesTxt)}</strong></div>`;
+          }
+          translateShellNode(sentEl);
+          return true;
+        }
         if (sumEl) {
           const kvItems = [
             extracted.fullNameLatin ? ['Name', extracted.fullNameLatin] : null,
@@ -3348,8 +3383,8 @@
         });
         const j = await res.json().catch(() => null);
         if (!res.ok) {
-          if (res.status === 403 || (j && (j.code === 'already_consumed' || j.code === 'expired' || j.code === 'invalid_token'))) {
-            showConsumed((j && j.error) || 'This single-use QR scan link has already been used or expired.');
+          if (res.status === 403 || (j && (j.code === 'already_consumed' || j.code === 'already_submitted' || j.code === 'expired' || j.code === 'invalid_token'))) {
+            showConsumed(isRenewalLink ? '' : ((j && j.error) || 'This single-use QR scan link has already been used or expired.'));
             return;
           }
           if (errBanner) {
@@ -3550,6 +3585,11 @@
       try {
         const checkResp = await fetch(`./api/phone-scan?sid=${encodeURIComponent(cfg.sid)}&k=${encodeURIComponent(cfg.tok)}`);
         const checkJ = await checkResp.json().catch(() => null);
+        if (checkJ && checkJ.found && checkJ.session && checkJ.session.renewal) applyRenewalUi();
+        if (checkJ && checkJ.found && checkJ.session && checkJ.session.renewal && checkJ.session.submitted) {
+          showConsumed('Your photos were already sent to HR. You can close this page.');
+          return;
+        }
         if (!checkResp.ok || !checkJ || !checkJ.found || !checkJ.session || checkJ.session.consumed || checkJ.session.expired) {
           showConsumed();
           return;
@@ -4110,6 +4150,13 @@
     'Link closed or expired': 'انتهت صلاحية الرابط أو تم استخدامه',
     'This single-use QR scan link has already been used or expired. Generate a fresh QR code on your computer.': 'تم استخدام رابط QR ذي الاستخدام الواحد أو انتهت صلاحيته. أنشئ رمزاً جديداً من الكمبيوتر.',
     'Sent to computer': 'تم الإرسال إلى الكمبيوتر',
+    'ISABI SECURE RENEWAL LINK': 'رابط تجديد آمن من ISABI',
+    'Send Your Renewed Document to HR': 'أرسل مستندك المجدّد إلى الموارد البشرية',
+    'Secure Link': 'رابط آمن',
+    'Sent to HR': 'تم الإرسال إلى الموارد البشرية',
+    'Thank you. HR will check your photos. You can close this page.': 'شكراً لك. ستراجع الموارد البشرية صورك. يمكنك إغلاق هذه الصفحة.',
+    'Your photos were already sent to HR. You can close this page.': 'تم إرسال صورك إلى الموارد البشرية مسبقاً. يمكنك إغلاق هذه الصفحة.',
+    'This renewal link has expired or was already used. Ask HR to send you a new one.': 'انتهت صلاحية رابط التجديد هذا أو سبق استخدامه. اطلب من الموارد البشرية إرسال رابط جديد.',
     'Extracted identity fields streamed to desktop. This single-use link is now closed.': 'تم إرسال حقول الهوية المستخرجة إلى الكمبيوتر وأُغلق هذا الرابط نهائياً.',
     'ID · NSSF · Work Permit · Residency': 'هوية · ضمان · إجازة عمل · إقامة',
     'Align ID card or permit inside frame': 'ضع الهوية أو الإجازة داخل الإطار',
@@ -4283,6 +4330,13 @@
     'Link closed or expired': 'Lien fermé ou expiré',
     'This single-use QR scan link has already been used or expired. Generate a fresh QR code on your computer.': 'Ce lien QR à usage unique a déjà été utilisé ou a expiré. Générez un nouveau QR code sur l’ordinateur.',
     'Sent to computer': 'Envoyé à l’ordinateur',
+    'ISABI SECURE RENEWAL LINK': 'LIEN DE RENOUVELLEMENT SÉCURISÉ ISABI',
+    'Send Your Renewed Document to HR': 'Envoyez votre document renouvelé aux RH',
+    'Secure Link': 'Lien sécurisé',
+    'Sent to HR': 'Envoyé aux RH',
+    'Thank you. HR will check your photos. You can close this page.': 'Merci. Les RH vont vérifier vos photos. Vous pouvez fermer cette page.',
+    'Your photos were already sent to HR. You can close this page.': 'Vos photos ont déjà été envoyées aux RH. Vous pouvez fermer cette page.',
+    'This renewal link has expired or was already used. Ask HR to send you a new one.': 'Ce lien de renouvellement a expiré ou a déjà été utilisé. Demandez aux RH de vous en envoyer un nouveau.',
     'Extracted identity fields streamed to desktop. This single-use link is now closed.': 'Les champs d’identité extraits ont été transmis à l’ordinateur. Ce lien est désormais fermé.',
     'ID · NSSF · Work Permit · Residency': 'Identité · CNSS · Permis de travail · Séjour',
     'Align ID card or permit inside frame': 'Alignez la carte d’identité ou le permis dans le cadre',
