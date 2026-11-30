@@ -17574,7 +17574,18 @@
       "The photos did not reach the server. The request stays open: open Review Photos and save again.": "لم تصل الصور إلى الخادم. يبقى الطلب مفتوحاً: افتح مراجعة الصور واحفظ مجدداً.",
       "Still saving. Wait until it finishes.": "جارٍ الحفظ. انتظر حتى ينتهي.",
       "No readable photo came with this request, so it was closed. Send a new request.": "لم تصل أي صورة مقروءة مع هذا الطلب، لذا أُغلق. أرسل طلباً جديداً.",
-      "The photos for this request could not be read right now. The request stays open: try Review Photos again shortly.": "تعذّرت قراءة صور هذا الطلب حالياً. يبقى الطلب مفتوحاً: أعد المحاولة عبر مراجعة الصور بعد قليل."
+      "The photos for this request could not be read right now. The request stays open: try Review Photos again shortly.": "تعذّرت قراءة صور هذا الطلب حالياً. يبقى الطلب مفتوحاً: أعد المحاولة عبر مراجعة الصور بعد قليل.",
+      "Show": "إظهار",
+      "staff profile without a contract is hidden": "ملف موظف بلا عقد مخفي",
+      "staff profiles without a contract are hidden": "ملفات موظفين بلا عقد مخفية",
+      "staff profile without a contract is shown": "ملف موظف بلا عقد معروض",
+      "staff profiles without a contract are shown": "ملفات موظفين بلا عقد معروضة",
+      "Matched to freelance work": "مطابق لعمل حر",
+      "No employment contract needed": "لا حاجة لعقد عمل",
+      "Freelance work": "عمل حر",
+      "/ Freelance work": "/ عمل حر",
+      "Guest Service": "خدمة الضيوف",
+      "No Role Set": "لم تُحدَّد الوظيفة"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -35130,7 +35141,18 @@
       "The photos did not reach the server. The request stays open: open Review Photos and save again.": "Les photos n’ont pas atteint le serveur. La demande reste ouverte : ouvrez Vérifier les photos et enregistrez à nouveau.",
       "Still saving. Wait until it finishes.": "Enregistrement en cours. Attendez la fin.",
       "No readable photo came with this request, so it was closed. Send a new request.": "Aucune photo lisible n’accompagnait cette demande, elle a donc été fermée. Envoyez une nouvelle demande.",
-      "The photos for this request could not be read right now. The request stays open: try Review Photos again shortly.": "Les photos de cette demande ne peuvent pas être lues pour le moment. La demande reste ouverte : réessayez Vérifier les photos dans un instant."
+      "The photos for this request could not be read right now. The request stays open: try Review Photos again shortly.": "Les photos de cette demande ne peuvent pas être lues pour le moment. La demande reste ouverte : réessayez Vérifier les photos dans un instant.",
+      "Show": "Afficher",
+      "staff profile without a contract is hidden": "fiche d'employé sans contrat masquée",
+      "staff profiles without a contract are hidden": "fiches d'employés sans contrat masquées",
+      "staff profile without a contract is shown": "fiche d'employé sans contrat affichée",
+      "staff profiles without a contract are shown": "fiches d'employés sans contrat affichées",
+      "Matched to freelance work": "Rapproché d'un travail indépendant",
+      "No employment contract needed": "Aucun contrat de travail requis",
+      "Freelance work": "Travail indépendant",
+      "/ Freelance work": "/ travail indépendant",
+      "Guest Service": "Accueil & Service",
+      "No Role Set": "Fonction Non Définie"
     }
   };
 

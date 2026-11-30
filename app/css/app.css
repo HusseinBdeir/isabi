@@ -4456,6 +4456,9 @@ table.data-table tr.totals-row td {
 .badge-brass { background: var(--brass-tint); color: var(--brass-ink); border: 1px solid var(--brass-border); }
 .badge-muted { background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); }
 :root[data-theme="dark"] .badge-muted { background: rgba(148, 163, 184, 0.12); color: #94A3B8; border-color: rgba(148, 163, 184, 0.22); }
+/* Staff Members: one quiet line naming the staff profiles without a contract the list leaves out (Show / Hide). */
+.pa-staff-hidden-note { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 2px 0 8px; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.pa-staff-hidden-note .btn { min-height: 24px; padding: 2px 10px; font-size: 12px; }
 .badge-cost-prod { background: rgba(166, 115, 32, 0.085); color: #7A5219; border: 1px solid rgba(166, 115, 32, 0.25); }
 .badge-cost-opex { background: rgba(38, 86, 127, 0.085); color: #265985; border: 1px solid rgba(38, 86, 127, 0.25); }
 .badge-cost-capex, .badge-capex { background: rgba(31, 97, 84, 0.085); color: #1F6356; border: 1px solid rgba(31, 97, 84, 0.25); }
@@ -23941,6 +23944,79 @@ b.reg-primary-name[data-monogram]::before {
   background: rgba(217, 165, 74, 0.16);
   border-color: rgba(217, 165, 74, 0.34);
   color: #FDE68A;
+}
+
+/* Role-coloured staff monograms (owner 2026-11-30; js/app.js roleToneAttrs, window.MFG_ROLE_TONE).
+   Colour = role family, fill = status: solid = active, pale outline = inactive, soft tint = status
+   not shown to this seat, dashed grey = no role set. Green stays out of the palette: in ISABI green
+   means Active / on site now. Each fill keeps white text at 4.5:1 or better. */
+:is(b.reg-primary-name[data-mono-tone], [data-role-tone]) { --mono-tone: #6B7280; --mono-tone-lt: #CBD5E1; }
+:is(b.reg-primary-name[data-mono-tone="fleet"], [data-role-tone="fleet"]) { --mono-tone: #2D5B9C; --mono-tone-lt: #93B4E6; }
+:is(b.reg-primary-name[data-mono-tone="plant"], [data-role-tone="plant"]) { --mono-tone: #875C06; --mono-tone-lt: #E8C277; }
+:is(b.reg-primary-name[data-mono-tone="maint"], [data-role-tone="maint"]) { --mono-tone: #14707A; --mono-tone-lt: #7CCDD4; }
+:is(b.reg-primary-name[data-mono-tone="service"], [data-role-tone="service"]) { --mono-tone: #8C3B74; --mono-tone-lt: #E3A1CF; }
+:is(b.reg-primary-name[data-mono-tone="office"], [data-role-tone="office"]) { --mono-tone: #5B4C9E; --mono-tone-lt: #B9AEF0; }
+:is(b.reg-primary-name[data-mono-tone="site"], [data-role-tone="site"]) { --mono-tone: #A3442F; --mono-tone-lt: #EFA38F; }
+b.reg-primary-name[data-mono-tone]::before {
+  background: color-mix(in srgb, var(--mono-tone) 13%, var(--surface));
+  border-color: color-mix(in srgb, var(--mono-tone) 40%, var(--line));
+  color: var(--mono-tone);
+}
+b.reg-primary-name[data-mono-tone][data-mono-state="on"]::before {
+  background: var(--mono-tone);
+  border-color: var(--mono-tone);
+  color: #FFFFFF;
+}
+b.reg-primary-name[data-mono-tone][data-mono-state="off"]::before {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--mono-tone) 42%, var(--line));
+  color: color-mix(in srgb, var(--mono-tone) 82%, var(--muted));
+}
+b.reg-primary-name[data-mono-tone="none"]::before,
+b.reg-primary-name[data-mono-tone="none"][data-mono-state]::before {
+  background: transparent;
+  border: 1px dashed color-mix(in srgb, var(--muted) 70%, var(--line));
+  color: var(--muted);
+}
+b.reg-primary-name[data-mono-tone="none"][data-mono-state="on"]::before {
+  background: color-mix(in srgb, var(--muted) 12%, var(--surface));
+  color: var(--ink-2);
+}
+:root[data-theme="dark"] b.reg-primary-name[data-mono-tone]::before {
+  background: color-mix(in srgb, var(--mono-tone-lt) 15%, transparent);
+  border-color: color-mix(in srgb, var(--mono-tone-lt) 40%, transparent);
+  color: var(--mono-tone-lt);
+}
+:root[data-theme="dark"] b.reg-primary-name[data-mono-tone][data-mono-state="on"]::before {
+  background: var(--mono-tone);
+  border-color: color-mix(in srgb, var(--mono-tone-lt) 50%, var(--mono-tone));
+  color: #FFFFFF;
+}
+:root[data-theme="dark"] b.reg-primary-name[data-mono-tone][data-mono-state="off"]::before {
+  background: transparent;
+  border-color: color-mix(in srgb, var(--mono-tone-lt) 34%, transparent);
+  color: color-mix(in srgb, var(--mono-tone-lt) 78%, var(--muted));
+}
+:root[data-theme="dark"] b.reg-primary-name[data-mono-tone="none"]::before,
+:root[data-theme="dark"] b.reg-primary-name[data-mono-tone="none"][data-mono-state]::before {
+  background: transparent;
+  border: 1px dashed rgba(148, 163, 184, 0.5);
+  color: var(--muted);
+}
+:root[data-theme="dark"] b.reg-primary-name[data-mono-tone="none"][data-mono-state="on"]::before {
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--ink-2);
+}
+/* Kiosk, enrolment and Schedule Studio avatars: role tint, their own green states win. */
+:is(.kiosk-staff-avatar, .sfe-avatar)[data-role-tone]:not(.is-onsite):not(.is-done) {
+  background: color-mix(in srgb, var(--mono-tone) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--mono-tone) 42%, var(--line));
+  color: var(--mono-tone);
+}
+:root[data-theme="dark"] :is(.kiosk-staff-avatar, .sfe-avatar)[data-role-tone]:not(.is-onsite):not(.is-done) {
+  background: color-mix(in srgb, var(--mono-tone-lt) 15%, transparent);
+  border-color: color-mix(in srgb, var(--mono-tone-lt) 40%, transparent);
+  color: var(--mono-tone-lt);
 }
 .badge.is-quick-filterable {
   cursor: pointer;

@@ -15445,10 +15445,150 @@
     return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
   }
 
-  function wrapMonogramNameHtml(innerHtml, rawName) {
+  function wrapMonogramNameHtml(innerHtml, rawName, opts) {
     const mono = regNameMonogram(rawName);
     if (!mono) return `<strong>${innerHtml}</strong>`;
-    return `<b class="reg-primary-name" data-monogram="${esc(mono)}">${innerHtml}</b>`;
+    const toneAttrs = (opts && opts.staff) ? roleToneAttrs(staffRoleTone(rawName, opts)) : '';
+    return `<b class="reg-primary-name" data-monogram="${esc(mono)}"${toneAttrs}>${innerHtml}</b>`;
+  }
+
+  // Role-coloured staff monograms (owner 2026-11-30): the monogram's colour is the person's
+  // role family, its fill is their status (solid = active, pale outline = inactive, dashed grey =
+  // no role set). One resolver for every industry, so a person keeps one colour on every screen.
+  const ROLE_TONE_LABEL = {
+    fleet: 'Fleet & Drivers',
+    plant: 'Plant & Production',
+    maint: 'Maintenance & Workshop',
+    service: 'Guest Service',
+    office: 'Management & Admin',
+    site: 'Site & Operations'
+  };
+  const ROLE_TONE_BY_CATEGORY = {
+    'fleet & drivers': 'fleet',
+    'plant & production': 'plant',
+    'maintenance & workshop': 'maint',
+    'site & operations': 'site',
+    'management & admin': 'office'
+  };
+  const ROLE_TONE_RULES = [
+    ['fleet', /\b(driver|chauffeur|valet|courier|delivery|dispatch\w*|mixer|tipper|haul\w*)\b/i],
+    ['plant', /\b(\w+ )?operator\b|\b(crusher|loader|excavat\w*|bulldozer|grader|crane|forklift|plant|batching|weighbridge|quality|production|quarry)\b/i],
+    ['maint', /\b(mechanic\w*|electric\w*|welder|welding|workshop|lubric\w*|repair\w*|garage|technician|maintenance|plumber|carpenter|painter|hvac|engineer)\b/i],
+    ['office', /\b(manager|director|accountant|accounting|admin\w*|hr|human resources|controller|finance|treasur\w*|ceo|cfo|coo|owner|partner)\b/i],
+    ['service', /\b(chef|cook|kitchen|waiter|waitress|bartender|barista|barman|host|hostess|reception\w*|concierge|housekeep\w*|room attendant|lifeguard|steward|pastry|baker|spa|bellboy|butler|f&b|restaurant|guest)\b/i],
+    ['office', /\b(cashier|clerk|secretar\w*|officer|executive|coordinator|sales\w*|broker|underwrit\w*|claims|leasing|agent|legal|analyst|assistant|head|supervisor|purchas\w*|procure\w*|marketing|account)\b/i],
+    ['site', /\b(labou?r\w*|worker|helper|guard|security|watchman|cleaner|cleaning|gardener|porter|storekeeper|store|warehouse|yard|site|foreman|runner|messenger|janitor)\b/i]
+  ];
+  function roleToneFamily(roleRaw, categoryRaw) {
+    // No role = no family: a stored category alone is often the form's default
+    // ('Site & Operations'), so it never colours a person whose Role reads blank.
+    const role = String(roleRaw || '').trim();
+    if (!role || role === '—' || role === '-') return '';
+    for (const [fam, re] of ROLE_TONE_RULES) if (re.test(role)) return fam;
+    return ROLE_TONE_BY_CATEGORY[norm(categoryRaw || '')] || 'site';
+  }
+
+  // A seat that cannot read the register's Status column (salary_status, a masked payroll column)
+  // gets the role colour without the active / inactive fill or wording. Read once per render.
+  let _toneMaskTick = null;
+  function staffStatusMaskedForSeat() {
+    const key = `${(SEED && SEED._customRev) || 0}|${(STATE && STATE.company) || ''}|${STATE && STATE.activeUserIdx != null ? STATE.activeUserIdx : ''}`;
+    if (_toneMaskTick && _toneMaskTick.key === key) return _toneMaskTick.v;
+    let v = true;
+    try {
+      v = typeof isMaskedFieldAccessBlocked === 'function' && Boolean(isMaskedFieldAccessBlocked('staff_members', 'salary_status'));
+    } catch (_) {
+      v = true;
+    }
+    _toneMaskTick = { key, v };
+    const clear = () => { _toneMaskTick = null; };
+    if (typeof queueMicrotask === 'function') queueMicrotask(clear); else Promise.resolve().then(clear);
+    return v;
+  }
+
+  // Active = what the register's Status column says ('Ended' and 'No Contract' are not active).
+  function isActiveStaffStatus(st) {
+    const s = String(st || '').trim();
+    return Boolean(s) && !/^(ended|no contract)$/i.test(s);
+  }
+
+  // Facts come only from the Staff Members register's own index (window.MFG_PBI.staffToneFacts),
+  // scoped to the seat, its companies and the industry, so no screen shows a role or a status the
+  // seat could not see there. Without that index (not loaded yet, kiosk lite) a name stays plain.
+  // opts: { company, role, category, active (true/false/null), fallbackFamily, known }
+  function staffRoleTone(name, opts) {
+    const o = opts || {};
+    let facts = null;
+    try {
+      const pbi = typeof window !== 'undefined' ? window.MFG_PBI : null;
+      if (name && pbi && typeof pbi.staffToneFacts === 'function') facts = pbi.staffToneFacts(name, o.company || '');
+    } catch (_) {
+      facts = null;
+    }
+    // A name the register does not hold keeps the plain monogram, unless the caller knows the
+    // record (a register row) or the family (a driver list).
+    if (!facts && !o.known && !o.fallbackFamily && !(o.role != null && o.role !== '')) return null;
+    const role = String(o.role != null && o.role !== '' ? o.role : ((facts && facts.role) || '')).trim();
+    const category = o.category != null ? o.category : ((facts && facts.category) || '');
+    let fam = roleToneFamily(role, category);
+    if (!fam && o.fallbackFamily) fam = o.fallbackFamily;
+    let active = null;
+    if (o.active === true || o.active === false) active = o.active;
+    else if (o.active !== null && facts && facts.status && !staffStatusMaskedForSeat()) active = isActiveStaffStatus(facts.status);
+    return { fam, role: role === '—' || role === '-' ? '' : role, active };
+  }
+  function roleToneAttrs(tone) {
+    if (!tone) return '';
+    const fam = tone.fam || 'none';
+    const state = tone.active === true ? 'on' : (tone.active === false ? 'off' : '');
+    const tipParts = [];
+    if (tone.fam) {
+      if (tone.role && norm(tone.role) !== norm(ROLE_TONE_LABEL[tone.fam])) tipParts.push(tone.role);
+      tipParts.push(ROLE_TONE_LABEL[tone.fam]);
+    } else {
+      tipParts.push('No Role Set');
+    }
+    if (state === 'on') tipParts.push('Active');
+    else if (state === 'off') tipParts.push('Inactive');
+    return ` data-mono-tone="${esc(fam)}"${state ? ` data-mono-state="${state}"` : ''} data-ui-tip="${esc(tipParts.join(' · '))}"`;
+  }
+
+  // Kiosk, attendance desk, enrolment and Schedule Studio avatars: role colour only. Their own
+  // states (on site now, enrolled) keep their green, and a touch screen has no hover tip.
+  // Desktop: the register's scoped facts decide, so the avatar matches the Staff register (a person
+  // with no role stays plain). A locked station or a kiosk-lite tablet (no register index) uses
+  // the role it already prints, minus filler the kiosk directory puts in its place ('Staff',
+  // a contract type, a seat role), and never builds the register index.
+  const AVATAR_FILLER_ROLE_RE = /^(staff|active staff|management|inactive|monthly|daily|weekly|hourly|freelance|freelancer|custom|contract|contractor|employee|full[- ]?time|part[- ]?time|daily \/ freelance|owner|supervisor \+ entry|supervisor|entry|sales|full access \(owner\))$/i;
+  function avatarRoleToneAttr(name, shownRole, company) {
+    try {
+      const pbi = typeof window !== 'undefined' ? window.MFG_PBI : null;
+      if (!(STATE && STATE.kioskLocked) && pbi && typeof pbi.staffToneFacts === 'function') {
+        const facts = pbi.staffToneFacts(name, company || '');
+        if (facts) {
+          const fam = roleToneFamily(String(facts.role || '').trim() || '—', facts.category);
+          return fam ? ` data-role-tone="${esc(fam)}"` : '';
+        }
+      }
+      const r = String(shownRole || '').trim();
+      if (!r || AVATAR_FILLER_ROLE_RE.test(r)) return '';
+      const fam = roleToneFamily(r, '');
+      return fam ? ` data-role-tone="${esc(fam)}"` : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.MFG_ROLE_TONE = {
+      family: roleToneFamily,
+      forStaff: staffRoleTone,
+      avatarAttr: avatarRoleToneAttr,
+      isActiveStatus: isActiveStaffStatus,
+      attrs: roleToneAttrs,
+      label: fam => ROLE_TONE_LABEL[fam] || '',
+      families: () => Object.keys(ROLE_TONE_LABEL)
+    };
   }
 
   function searchBox(placeholder) {
@@ -17058,7 +17198,11 @@
     const univStaffRows = (typeof filterRecords === 'function'
       ? filterRecords(rawSm, { tableKey: 'staff_members', ignorePeriod: true, ignoreSearch: true, ignoreCompany: true })
       : rawSm).filter(r => isStaffInSelectedCompanyScope(r, SEED) && (typeof isStaffMemberAllowedForSeat !== 'function' || isStaffMemberAllowedForSeat(r, SEED)));
-    const wd = computeStaffComplianceWatchdog(univStaffRows, SEED, { critDays, warnDays });
+    // The badge opens Staff Members: count the people that list shows (contract and freelance staff, owner 2026-11-30).
+    const listedStaffRows = (window.MFG_PBI && typeof window.MFG_PBI.scopeStaffRegisterRows === 'function')
+      ? window.MFG_PBI.scopeStaffRegisterRows(univStaffRows, SEED, { STATE }).list
+      : univStaffRows;
+    const wd = computeStaffComplianceWatchdog(listedStaffRows, SEED, { critDays, warnDays });
     const c = (wd && wd.counts) || {};
     const critCnt = Number(c.expired || 0) + Number(c.critical_7 || 0);
     const actCnt = Number(c.actionable || 0);
@@ -36996,7 +37140,8 @@
       if (!(usd > 0) || !ym) return;
       const ek = `${norm(s.company)}|${norm(s.staff)}`;
       const wins = empWindows.get(ek) || [];
-      const covered = wins.some(w => w.startYm <= ym && ym <= w.endYm);
+      // Freelance work of the same staff, company and month covers a payment as a contract would (owner 2026-11-30).
+      const covered = wins.some(w => w.startYm <= ym && ym <= w.endYm) || Boolean(getFreelanceWorkForMonth(s.staff, s.company, ym));
       if (!covered) {
         let row = unmByStaff.get(ek);
         if (!row) {
@@ -51157,7 +51302,7 @@
             <tbody>
               ${shownDrv.map(d => `
                 <tr class="rrow" data-rkey="drivers" data-rid="${esc((driverInfo(d.driver) || {}).id || d.driver)}">
-                  <td>${wrapMonogramNameHtml(relLink('drivers', d.driver, d.driver, true), d.driver)}</td>
+                  <td>${wrapMonogramNameHtml(relLink('drivers', d.driver, d.driver, true), d.driver, { staff: true, company: d.company || '', fallbackFamily: 'fleet' })}</td>
                   <td><span class="badge ${d.is_company === 'Yes' ? 'badge-ok' : 'badge-info'}">${esc(d.is_company)}</span></td>
                   <td class="mono">${d.trucksStr ? esc(d.trucksStr) : '—'}</td>
                   <td class="r"><strong>${fmtNum(d.trips)}</strong></td>
@@ -51208,7 +51353,7 @@
               <tbody>
                 ${sliceShown('codrv', coDriversRows).map(cd => `
                   <tr class="rrow" data-rkey="company_drivers" data-rid="${esc(cd.id || cd.driver)}">
-                    <td>${wrapMonogramNameHtml(relLink('drivers', cd.driver, cd.driver, true), cd.driver)}${appCell(cd, 'company_drivers')}</td>
+                    <td>${wrapMonogramNameHtml(relLink('drivers', cd.driver, cd.driver, true), cd.driver, { staff: true, company: cd.company || '', fallbackFamily: 'fleet' })}${appCell(cd, 'company_drivers')}</td>
                     <td>${coBadge(cd.company)}</td>
                     <td>${cd.staff ? relLink('employments', cd.staff) : '—'}</td>
                     <td class="mono">${cd.start_date ? esc(fmtDateDMY(cd.start_date)) : '—'}</td>
@@ -58067,7 +58212,7 @@
   function _getPayrollIntelIndex() {
     ensureMultiIndustrySpineSeeded();
     const fxRate = getLbpFxRate();
-    const rev = `${SEED._customRev || 0}|${_GLOBAL_RATES_REV}|${fxRate}|${(SEED.records && SEED.records.salaries && SEED.records.salaries.length) || 0}|${(SEED.records && SEED.records.attendance && SEED.records.attendance.length) || 0}|${(SEED.records && SEED.records.employments && SEED.records.employments.length) || 0}|${(SEED.records && SEED.records.logistics_allowances && SEED.records.logistics_allowances.length) || 0}|${(SEED.records && SEED.records.fuel_intakes && SEED.records.fuel_intakes.length) || 0}|${(SEED.records && SEED.records.sales_tickets && SEED.records.sales_tickets.length) || 0}|${(SEED.records && SEED.records.raw_purchases && SEED.records.raw_purchases.length) || 0}|${(SEED.records && SEED.records.overtime_rates && SEED.records.overtime_rates.length) || 0}|${(SEED.records && SEED.records.sites && SEED.records.sites.length) || 0}|${(SEED.records && SEED.records.company_drivers && SEED.records.company_drivers.length) || 0}|${(SEED.records && SEED.records.loans && SEED.records.loans.length) || 0}|${(SEED.records && SEED.records.loan_settlements && SEED.records.loan_settlements.length) || 0}`;
+    const rev = `${SEED._customRev || 0}|${(STATE && STATE._partyHygieneRev) || 0}|${(SEED.records && SEED.records.freelance_entries && SEED.records.freelance_entries.length) || 0}|${_GLOBAL_RATES_REV}|${fxRate}|${(SEED.records && SEED.records.salaries && SEED.records.salaries.length) || 0}|${(SEED.records && SEED.records.attendance && SEED.records.attendance.length) || 0}|${(SEED.records && SEED.records.employments && SEED.records.employments.length) || 0}|${(SEED.records && SEED.records.logistics_allowances && SEED.records.logistics_allowances.length) || 0}|${(SEED.records && SEED.records.fuel_intakes && SEED.records.fuel_intakes.length) || 0}|${(SEED.records && SEED.records.sales_tickets && SEED.records.sales_tickets.length) || 0}|${(SEED.records && SEED.records.raw_purchases && SEED.records.raw_purchases.length) || 0}|${(SEED.records && SEED.records.overtime_rates && SEED.records.overtime_rates.length) || 0}|${(SEED.records && SEED.records.sites && SEED.records.sites.length) || 0}|${(SEED.records && SEED.records.company_drivers && SEED.records.company_drivers.length) || 0}|${(SEED.records && SEED.records.loans && SEED.records.loans.length) || 0}|${(SEED.records && SEED.records.loan_settlements && SEED.records.loan_settlements.length) || 0}`;
     if (_PAYROLL_INTEL_CACHE && _PAYROLL_INTEL_CACHE.rev === rev) return _PAYROLL_INTEL_CACHE;
     const salByStaffMonth = new Map();
     const salByStaff = new Map();
@@ -60454,7 +60599,7 @@
       s.rem_lbp = Math.round(s.earnings_lbp - s.paid_lbp);
       s.advances = round2(s.advances);
       s.net_att_impact = round2(s.ot_pay + s.extras - s.late_ded - (s.rec_absent_days * (s.work_days > 0 ? s.contract_monthly / s.work_days : 0)));
-      s.contract_status = s.hasContract ? s.status : 'No Contract';
+      s.contract_status = s.hasContract ? s.status : (hasFreelanceWorkInRange(s.staff, s.company, effStartYm, effEndYm) ? 'Freelance' : 'No Contract');
       s.sitesStr = Array.from(s.sites).join(', ') || 'Main Plant';
 
       const nonSaEarn = Math.max(0, s.earnings - s.site_allow);
@@ -61003,6 +61148,7 @@
     getKioskStaffDirectory: (opts) => getKioskStaffDirectory(opts),
     getStaffWorkRule: (s, co) => getStaffWorkRule(s, co),
     computeStaffMonthPayrollPosition: (s, co, ym, txD) => computeStaffMonthPayrollPosition(s, co, ym, txD),
+    bulkPayRoster: (co, payDate, payMonth) => _bpBuildRoster(co, payDate, payMonth),
     getPeriodCloseLock: (co, ind) => {
       const g = (typeof window !== 'undefined' && window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.getPeriodCloseLock === 'function')
         ? window.MFG_AI_EDGE.getPeriodCloseLock(co, ind)
@@ -61026,6 +61172,84 @@
     getScopedIndustryBuList: co => getAttendanceDefaultsCompanies(co)
   };
 
+  // Freelance work entries (freelance_entries, the Freelance & Daily Work Entries ledger) by company, staff and month.
+  // A salary payment that no contract of its own company covers, but that a freelance entry of the same staff, company
+  // and month explains, reads "Freelance" instead of "No Contract" (owner 2026-11-30). Names match as typed or through a
+  // confirmed Data Hygiene staff rule; voided entries and entries with no company or date never count.
+  let _FREELANCE_WORK_IDX = null;
+  function freelanceStaffKeys(name, company) {
+    const raw = String(name || '').trim();
+    const out = new Set();
+    if (!raw) return out;
+    // Canonical spelling first: an entry typed under an alias and a payment under the kept name meet on one key.
+    const canon = typeof canonicalizePartyByHygiene === 'function' ? canonicalizePartyByHygiene('staff', raw, company) : '';
+    if (canon) out.add(norm(canon).replace(/\s+/g, ' '));
+    out.add(norm(raw).replace(/\s+/g, ' '));
+    return out;
+  }
+  function freelanceCoKey(co) {
+    const s = String(co || '').trim();
+    return s ? norm(canonCompany(s)) : '';
+  }
+  function getFreelanceWorkIndex() {
+    const rows = (SEED && SEED.records && SEED.records.freelance_entries) || [];
+    const tr = (SEED && SEED._tableRev) || {};
+    const sig = `${(SEED && SEED._customRev) || 0}|${rows.length}|${tr.freelance_entries || 0}|${(STATE && STATE._partyHygieneRev) || 0}`;
+    if (_FREELANCE_WORK_IDX && _FREELANCE_WORK_IDX.sig === sig) return _FREELANCE_WORK_IDX;
+    const byKey = new Map();
+    const staffCo = new Map();
+    rows.forEach(f => {
+      if (!f || f.voided) return;
+      const ym = String(f.date || f.rep_date || '').slice(0, 7);
+      const ck = freelanceCoKey(f.company);
+      if (!/^\d{4}-\d{2}$/.test(ym) || !ck) return;
+      const tot = (f.total != null && f.total !== '') ? Number(f.total) : (Number(f.hours || 0) * Number(f.rate_usd || 0));
+      freelanceStaffKeys(f.staff, f.company).forEach(sk => {
+        const sck = `${ck}|${sk}`;
+        if (!staffCo.has(sck)) staffCo.set(sck, new Set());
+        staffCo.get(sck).add(ym);
+        const k = `${ck}|${sk}|${ym}`;
+        let e = byKey.get(k);
+        if (!e) { e = { count: 0, totalUsd: 0, ids: [] }; byKey.set(k, e); }
+        e.count++;
+        e.totalUsd = round2(e.totalUsd + (Number.isFinite(tot) ? tot : 0));
+        e.ids.push(String(f.id || ''));
+      });
+    });
+    _FREELANCE_WORK_IDX = { sig, byKey, staffCo };
+    return _FREELANCE_WORK_IDX;
+  }
+  // Freelance work of this staff and company in any month from fromYm to toYm (inclusive; blank = open).
+  function hasFreelanceWorkInRange(staffName, company, fromYm, toYm) {
+    const ck = freelanceCoKey(company);
+    if (!ck) return false;
+    const lo = String(fromYm || '').slice(0, 7);
+    const hi = String(toYm || '').slice(0, 7);
+    const idx = getFreelanceWorkIndex();
+    for (const sk of freelanceStaffKeys(staffName, company)) {
+      const months = idx.staffCo.get(`${ck}|${sk}`);
+      if (months) for (const m of months) if ((!lo || m >= lo) && (!hi || m <= hi)) return true;
+    }
+    return false;
+  }
+  function getFreelanceWorkForMonth(staffName, company, ym) {
+    const ck = freelanceCoKey(company);
+    const m = String(ym || '').slice(0, 7);
+    if (!ck || !/^\d{4}-\d{2}$/.test(m)) return null;
+    const idx = getFreelanceWorkIndex();
+    for (const sk of freelanceStaffKeys(staffName, company)) {
+      const hit = idx.byKey.get(`${ck}|${sk}|${m}`);
+      if (hit && hit.count > 0) return hit;
+    }
+    return null;
+  }
+  // Segments joined by " · " so the translation engine reads each part on its own (no person name inside).
+  function freelanceSalaryTip(staffName, company, ym, fw) {
+    return ['Matched to freelance work', String(company || '').trim(), formatPayrollMonthLabel(ym), fmtUSD(fw ? fw.totalUsd : 0, 2), 'No employment contract needed']
+      .filter(Boolean).join(' · ');
+  }
+  window.__mfgGetFreelanceWorkForMonth = getFreelanceWorkForMonth;
+
   function computeStaffMonthPayrollPosition(staffName, company, payrollMonth, txDate, excludeSalId = null, _skipPrev = false) {
     const sk = norm(staffName);
     if (!sk) return null;
@@ -61045,6 +61269,10 @@
       let profRefDate = monthMidDate;
       let hasMonthOverlap = true;
       let gapD = 0;
+      // A position asked for a company reads that company's attendance and payments only (one name can be a contract in
+      // one company and freelance work in another, owner 2026-11-30). Rows with no company still count.
+      const coScoped = Boolean(coKey);
+      let ownCoCovers = false;
       if (/^\d{4}-\d{2}$/.test(ym) && SEED.records && Array.isArray(SEED.records.employments)) {
         const { mStart, mEnd, daysInMonth } = getPayrollMonthBounds(ym);
         const staffEmps = idx.empByStaff ? (idx.empByStaff.get(sk) || []) : SEED.records.employments.filter(e => e && !e.voided && norm(e.staff) === sk);
@@ -61076,11 +61304,15 @@
           if (covCount === 0) {
             hasMonthOverlap = false;
           } else {
+            ownCoCovers = true;
             if (bestOvEnd) profRefDate = bestOvEnd;
             if (covCount < daysInMonth) gapD = daysInMonth - covCount;
           }
         }
       }
+      // No contract of this company covers the month and freelance work of this company does: the month is freelance,
+      // never another company's contract (the contract look-up would otherwise fall back to it).
+      if (coKey && !ownCoCovers && getFreelanceWorkForMonth(staffName, company, ym)) hasMonthOverlap = false;
       const rawProf = getStaffContractProfile(staffName, company, profRefDate);
       const prof = hasMonthOverlap ? rawProf : Object.assign({}, rawProf, { hasContract: false, salaryPending: false });
       const exactDaily = (prof.workingDays > 0 && prof.monthlySalary > 0) ? (prof.monthlySalary / prof.workingDays) : prof.dailyRate;
@@ -61091,7 +61323,8 @@
       const reimbursement = round2(prof.hasContract ? Math.max(0, prof.reimbursement - gapReimbDed) : 0);
       const contractNetBase = round2(baseSalary + reimbursement);
 
-      const attList = sk && ym ? (idx.attByStaffMonth.get(`${sk}|${ym}`) || []) : [];
+      const inPosCompany = r => !coScoped || !String((r && r.company) || '').trim() || norm(r.company) === coKey;
+      const attList = (sk && ym ? (idx.attByStaffMonth.get(`${sk}|${ym}`) || []) : []).filter(inPosCompany);
       let otHrs = 0, otPay = 0, lateHrs = 0, lateDed = 0, absDays = 0, absDed = 0, extraUsd = 0, workedDays = 0;
       attList.forEach(a => {
         const attType = String(a.type || a.status || 'Present');
@@ -61245,7 +61478,7 @@
         ? round2(Math.max(0, contractNetBase + netAttImpact))
         : round2(Math.max(0, histAvgMonthly + netAttImpact));
 
-      const rawVouchers = sk && ym ? (idx.salByStaffMonth.get(`${sk}|${ym}`) || []) : [];
+      const rawVouchers = (sk && ym ? (idx.salByStaffMonth.get(`${sk}|${ym}`) || []) : []).filter(inPosCompany);
       const vouchers = excludeSalId
         ? rawVouchers.filter(v => String(v.id) !== String(excludeSalId))
         : rawVouchers;
@@ -61301,6 +61534,8 @@
 
     const openLoan = sk ? (idx.openLoansByStem.get(normStaffStem(staffName)) || null) : null;
     const crossCompanyMismatch = Boolean(prof.hasContract && company && norm(prof.contractCompany) !== norm(company));
+    // No contract of this company covers the month: freelance work of the same staff, company and month explains it.
+    const freelanceWork = (!prof.hasContract || crossCompanyMismatch) ? getFreelanceWorkForMonth(staffName, company, ym) : null;
 
     const monthLbl = formatPayrollMonthLabel(ym);
     const nextYmVal = shiftYearMonth(ym, 1);
@@ -61313,6 +61548,8 @@
       contractCompany: prof.contractCompany || prof.company || 'WTC',
       crossCompanyMismatch,
       contractInOtherBu: crossCompanyMismatch,
+      freelanceWork,
+      isFreelanceMonth: Boolean(freelanceWork),
       hasContract: prof.hasContract,
       status: prof.status,
       role: prof.role,
@@ -62006,7 +62243,8 @@
     }).forEach(s => {
       const sk = norm(s.staff);
       const ym = String(s.payroll_month || (s.date || '').slice(0, 7)).slice(0, 7);
-      const mk = `${sk}|${ym}`;
+      // Running total per company, as the month position reads one company's payments.
+      const mk = `${norm(s.company)}|${sk}|${ym}`;
       const prevCum = salRunMap.get(mk) || 0;
       const amt = round2(salaryVoucherUsd895(s, fxRate));
       const cumPaid = round2(prevCum + amt);
@@ -62014,11 +62252,18 @@
       const pos = computeStaffMonthPayrollPosition(s.staff, s.company, ym, s.date ? s.date.slice(0, 7) + '-15' : today, null, true);
       const txYm = String(s.date || '').slice(0, 7);
       const isFut = Boolean(ym && txYm && ym > txYm);
+      const flWork = pos && pos.freelanceWork;
       s.month_cum_paid = cumPaid;
-      s.month_has_contract = Boolean(pos && pos.hasContract);
+      s.month_has_contract = Boolean(pos && pos.hasContract && !flWork);
       s.month_is_future = isFut;
-      s.month_earnings = (pos && pos.hasContract) ? round2(isFut ? pos.baseNet : pos.monthNetEarned) : 0;
-      if (!pos || !pos.hasContract) {
+      s.month_earnings = (pos && pos.hasContract && !flWork) ? round2(isFut ? pos.baseNet : pos.monthNetEarned) : 0;
+      s.is_freelance_sal = Boolean(flWork);
+      if (flWork) {
+        s.sal_status_lbl = 'Freelance';
+        s.sal_status_cls = 'badge-muted';
+        s.sal_status_tip = freelanceSalaryTip(s.staff, s.company, ym, flWork);
+        s.is_advance_sal = false;
+      } else if (!pos || !pos.hasContract) {
         s.sal_status_lbl = 'No Contract';
         s.sal_status_cls = 'badge-warn';
         s.sal_status_tip = `No active contract on file for ${s.staff || 'staff'} · Month total paid: ${fmtUSD(pos ? pos.paidSoFar : cumPaid, 2)}`;
@@ -62358,7 +62603,7 @@
           if (STATE.chipFilter === 'cash_sal') return /cash/i.test(String(s.method || 'Cash'));
           if (STATE.chipFilter === 'bank_sal') return !/cash/i.test(String(s.method || 'Cash'));
           if (STATE.chipFilter === 'advance_sal') return canShowAttDollars ? Boolean(s.is_advance_sal) : true;
-          if (STATE.chipFilter === 'unmatched_sal') return canShowAttDollars ? (!hasContractStaffSet.has(norm(s.staff)) || unmatchedStaffSet.has(norm(s.staff))) : true;
+          if (STATE.chipFilter === 'unmatched_sal') return canShowAttDollars ? (!s.is_freelance_sal && (!hasContractStaffSet.has(norm(s.staff)) || unmatchedStaffSet.has(norm(s.staff)))) : true;
           if (STATE.chipFilter === 'app') return isAppRecord(s);
           return true;
         }))
@@ -62989,7 +63234,7 @@
               <tbody>
                 ${shownAttStaff.map(r => `
                   <tr class="rrow${r.is_active ? '' : ' is-ended-row'}" data-rkey="employments" data-rid="${esc(r.staff)}">
-                    <td>${wrapMonogramNameHtml(relLink('employments', r.staff, r.staff, true), r.staff)}</td>
+                    <td>${wrapMonogramNameHtml(relLink('employments', r.staff, r.staff, true), r.staff, { staff: true, company: r.company || '' })}</td>
                     <td>${coBadge(r.company)}</td>
                     <td><span class="badge ${r.is_active ? 'badge-ok' : 'badge-muted'}">${esc(r.contract_status)}</span></td>
                     <td class="r">${fmtNum(r.logs_cnt, 0)}</td>
@@ -63116,7 +63361,7 @@
                   <tbody>
                     ${wrongShiftRows.map(r => `
                       <tr data-ws-wrong-staff="${esc(r.staff)}" data-ws-wrong-co="${esc(r.company)}" data-ws-wrong-shift="${esc(r.targetId)}">
-                        <td>${wrapMonogramNameHtml(esc(r.staff), r.staff)}</td>
+                        <td>${wrapMonogramNameHtml(esc(r.staff), r.staff, { staff: true, company: r.company || '' })}</td>
                         ${wrongShowCo ? `<td>${coBadge(r.company)}</td>` : ''}
                         <td>${r.onName ? esc(r.onName) : '<span class="mu">—</span>'}<div class="drv-sub">${r.onHow === 'default' ? '<span>Company Default</span>' : '<span>Assigned</span>'}</div></td>
                         <td><strong>${esc(r.targetName)}</strong> <span class="mono">${esc(r.targetWin)}</span></td>
@@ -63631,7 +63876,7 @@
                     const careerBtn = `<button type="button" class="btn-xs staff-hr-pack-inline-btn emp-career-inline-btn" data-open-staff-career="1" data-staff="${esc(e.staff || '')}" data-co="${esc(e.company || '')}" data-ui-tip="Career, Salary &amp; Return-to-Work History" aria-label="Career, Salary &amp; Return-to-Work History">${ic('history')}${empTl && empTl.summary && empTl.summary.spellsCount > 1 ? `<span>${empTl.summary.spellsCount}×</span>` : ''}</button>`;
                     return `
                   <tr class="rrow ${ended ? 'is-ended-row' : (isPend ? 'pbi-row-amber' : '')}" data-rkey="employments" data-rid="${esc(e.id)}">
-                    <td>${wrapMonogramNameHtml(esc(e.staff), e.staff)}${appCell(e, 'employments')}${packBtn}${careerBtn}</td>
+                    <td>${wrapMonogramNameHtml(esc(e.staff), e.staff, { staff: true, company: e.company || '' })}${appCell(e, 'employments')}${packBtn}${careerBtn}</td>
                     <td>${coBadge(e.company)}</td>
                     <td>${empRole ? relLink('staff_roles', empRole) : '<span class="mu">—</span>'}</td>
                     <td>${esc(e.type || 'Staff')}</td>
@@ -63741,7 +63986,7 @@
                     : `data-open-staff-career="1" data-staff="${esc(ev.staff || '')}" data-co="${esc(ev.company || '')}"`;
                   return `
                 <tr class="rrow ${ev.ended ? 'is-ended-row' : ''}" ${rowAttrs}>
-                  <td>${wrapMonogramNameHtml(esc(ev.staff), ev.staff)}</td>
+                  <td>${wrapMonogramNameHtml(esc(ev.staff), ev.staff, { staff: true, company: ev.company || '' })}</td>
                   <td>${ev.company ? coBadge(ev.company) : '<span class="mu cell-empty">—</span>'}</td>
                   <td class="mono">${esc(fmtDateDMY(ev.date))}</td>
                   <td><span class="badge ${evToneCls}">${esc(ev.badgeLabel)}</span></td>
@@ -63783,7 +64028,7 @@
                   const rCat = sa.role_category || resolveRoleCategory(sa.role, '');
                   return `
                   <tr class="rrow ${ended ? 'is-ended-row' : ''}" data-rkey="staff_assignments" data-rid="${esc(sa.id)}">
-                    <td>${wrapMonogramNameHtml(relLink('staff_members', sa.staff, sa.staff, true), sa.staff)}${appCell(sa, 'staff_assignments')}</td>
+                    <td>${wrapMonogramNameHtml(relLink('staff_members', sa.staff, sa.staff, true), sa.staff, { staff: true, company: sa.company || '' })}${appCell(sa, 'staff_assignments')}</td>
                     <td>${coBadge(sa.company || 'WTC')}</td>
                     <td>${sa.role ? relLink('staff_roles', sa.role) : '<span class="mu">—</span>'}</td>
                     <td>${rCat ? `<span class="badge badge-neutral">${esc(rCat)}</span>` : '<span class="mu">—</span>'}</td>
@@ -63855,7 +64100,7 @@
                     <td class="mono">${esc(recordDateDMY(f))}${repDateShiftBadge(f)}${appCell(f, 'freelance_entries')}</td>
                     <td class="mono"><strong>${esc(f.name || f.id || '—')}</strong></td>
                     <td>${coBadge(f.company || 'WTC')}</td>
-                    <td>${wrapMonogramNameHtml(relLink('employments', f.staff, f.staff, true), f.staff)}</td>
+                    <td>${wrapMonogramNameHtml(relLink('employments', f.staff, f.staff, true), f.staff, { staff: true, company: f.company || '' })}</td>
                     <td>${f.site ? relLink('sites', f.site) : '—'}</td>
                     <td class="r">${fmtNum(f.hours || 0, 1)}</td>
                     <td class="r">${Number(f.extra_hours || 0) > 0 ? fmtNum(f.extra_hours, 1) : '<span class="mu">—</span>'}</td>
@@ -63953,7 +64198,9 @@
               ${shownSal.map(s => {
                 const rowSalUsd = round2(salaryVoucherUsd895(s, fxRate));
                 const cumPaidVal = Number(s.month_cum_paid != null ? s.month_cum_paid : rowSalUsd);
-                const monthEarnHtml = !s.month_has_contract
+                const monthEarnHtml = s.is_freelance_sal
+                  ? `<span>${fmtUSD(cumPaidVal, 2)} <span class="mu">/ Freelance work</span></span>`
+                  : !s.month_has_contract
                   ? `<span>${fmtUSD(cumPaidVal, 2)} <span class="mu">/ No contract</span></span>`
                   : (s.month_is_future
                       ? `<strong>${fmtUSD(cumPaidVal, 2)}</strong> <span class="mu">/ ${fmtUSD(s.month_earnings, 2)} base</span>`
@@ -63967,7 +64214,7 @@
                   <td class="mono">${esc(recordDateDMY(s))}${repDateShiftBadge(s)}${appCell(s, 'salaries')}</td>
                   <td class="mono">${esc(s.payroll_month)}</td>
                   <td>${coBadge(s.company)}</td>
-                  <td>${wrapMonogramNameHtml(relLink('employments', s.staff, s.staff, true), s.staff)}</td>
+                  <td>${wrapMonogramNameHtml(relLink('employments', s.staff, s.staff, true), s.staff, { staff: true, company: s.company || '' })}</td>
                   <td>${esc(s.method || 'Cash')}</td>
                   ${canShowAttDollars ? `<td class="mono sal-paid-earned-cell"${safeSalTip}>${monthEarnHtml}</td>` : ''}
                   <td><div class="sal-status-cell-wrap"><span class="badge ${esc(s.sal_status_cls || 'badge-info')}"${safeSalTip}>${esc(safeSalLbl)}</span>${(!s.voided && canShowAttDollars) ? `<button type="button" class="hld-share-btn sal-receipt-inline-btn" data-sal-receipt-id="${esc(s.id)}" data-ui-tip="${esc(s.is_advance_sal ? 'Advance Receipt' : 'Payment Receipt')}" aria-label="${esc(s.is_advance_sal ? 'Advance Receipt' : 'Payment Receipt')}">${ic('receipt')}</button>` : ''}${(!s.voided && canShowAttDollars && bpBatchId) ? `<button type="button" class="hld-share-btn bp-signoff-inline-btn" data-bp-signoff-batch="${esc(bpBatchId)}" data-ui-tip="Batch Sign-Off Sheet" aria-label="Batch Sign-Off Sheet">${ic('printer')}</button>` : ''}</div></td>
@@ -64015,7 +64262,7 @@
                 const canSetRegPend = canShowAttDollars && (canModifyData() || canEnterForm('employment') || canEnterForm('freelance')) && Boolean(r.pending_emp_id);
                 return `
                 <tr class="rrow ${!r.is_active ? 'is-ended-row' : ((r.salary_pending || !r.hasContract) ? 'pbi-row-amber' : '')}" data-rkey="employments" data-rid="${esc(r.salary_pending && r.pending_emp_id ? r.pending_emp_id : r.staff)}">
-                  <td>${wrapMonogramNameHtml(relLink('employments', r.staff, r.staff, true), r.staff)} <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10px;margin-inline-start:4px" data-open-prepayday-card="${esc(r.staff)}" data-open-prepayday-co="${esc(r.company || '')}" data-ui-tip="Open Pre-Payday Attendance Card">Card</button>${!r.hasContract ? ' <span class="badge badge-warn" data-ui-tip="Salary payment without an employment contract">No contract</span>' : (r.salary_pending ? ` <span class="badge badge-warn" data-ui-tip="${canShowAttDollars ? 'Active contract awaiting final salary assignment ($0.00)' : 'Active contract awaiting final salary assignment'}">Pending Salary</span>${canSetRegPend ? ` <button type="button" class="btn btn-primary" style="padding:1px 7px;font-size:10.5px;margin-inline-start:4px" data-set-pending-salary-id="${esc(r.pending_emp_id)}">$ Enter Salary</button>` : ''}` : '')}</td>
+                  <td>${wrapMonogramNameHtml(relLink('employments', r.staff, r.staff, true), r.staff, { staff: true, company: r.company || '' })} <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10px;margin-inline-start:4px" data-open-prepayday-card="${esc(r.staff)}" data-open-prepayday-co="${esc(r.company || '')}" data-ui-tip="Open Pre-Payday Attendance Card">Card</button>${!r.hasContract ? ' <span class="badge badge-warn" data-ui-tip="Salary payment without an employment contract">No contract</span>' : (r.salary_pending ? ` <span class="badge badge-warn" data-ui-tip="${canShowAttDollars ? 'Active contract awaiting final salary assignment ($0.00)' : 'Active contract awaiting final salary assignment'}">Pending Salary</span>${canSetRegPend ? ` <button type="button" class="btn btn-primary" style="padding:1px 7px;font-size:10.5px;margin-inline-start:4px" data-set-pending-salary-id="${esc(r.pending_emp_id)}">$ Enter Salary</button>` : ''}` : '')}</td>
                   <td>${coBadge(r.company)}</td>
                   <td><span class="badge ${r.is_active ? 'badge-ok' : 'badge-muted'}">${esc(r.status)}</span></td>
                   ${canShowAttDollars ? `<td class="r"${r.active_months ? ` data-ui-tip="${esc(`${r.active_months} active contract months${r.reimb ? ` · Package Base + Reimb: ${fmtUSD(round2(r.base + r.reimb), 2)}` : ''}${r.vac_rem ? ` · Rem Vacation: ${fmtNum(r.vac_rem, 1)}d` : ''}${r.cap_days > 0 ? (r.cap_days_ahead
@@ -65888,7 +66135,7 @@
                   <tr class="rrow" data-rkey="employments" data-rid="${esc(r.staff)}">
                     <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                     <td>${coBadge(r.company)}</td>
-                    <td>${wrapMonogramNameHtml(relLink('employments', r.staff, r.staff, true), r.staff)}</td>
+                    <td>${wrapMonogramNameHtml(relLink('employments', r.staff, r.staff, true), r.staff, { staff: true, company: r.company || '' })}</td>
                     <td><span class="badge ${zCls}">${esc(r.zoneLabel)}</span></td>
                     <td style="white-space:normal;max-width:220px;font-size:11.5px">${esc(r.stationLabel)}</td>
                     <td style="white-space:normal;max-width:195px">${opM || asM || '<span class="mu">—</span>'}</td>
@@ -73646,8 +73893,10 @@
     const rows = [];
     byKey.forEach(item => {
       const pos = computeStaffMonthPayrollPosition(item.staff, company, payMonth, payDate, null, true);
-      const hasContract = Boolean(pos && pos.hasContract);
-      const salaryPending = Boolean(pos && pos.salaryPending);
+      // This sheet pays one company: a contract held in another company is not due here.
+      const freelanceWork = (pos && pos.freelanceWork) || null;
+      const hasContract = Boolean(pos && pos.hasContract && !pos.crossCompanyMismatch);
+      const salaryPending = hasContract && Boolean(pos && pos.salaryPending);
       const monthNetEarned = round2(Number((pos && pos.monthNetEarned) || 0));
       const paidSoFar = round2(Number((pos && pos.paidSoFar) || 0));
       const remainingNet = round2(Number((pos && pos.remainingNet) || 0));
@@ -73656,6 +73905,8 @@
       rows.push({
         ...item,
         hasContract,
+        freelanceWork,
+        freelanceCompany: freelanceWork ? company : '',
         salaryPending,
         monthNetEarned,
         paidSoFar,
@@ -73677,6 +73928,9 @@
     const paidAfter = round2((row.paidSoFar || 0) + (payTotalUsd || 0));
     const txYm = String(payDate || '').slice(0, 7);
     const isFut = Boolean(payMonth && txYm && payMonth > txYm);
+    if (!row.hasContract && row.freelanceWork) {
+      return { cls: 'badge-muted', label: 'Freelance', isAdvance: false, tip: freelanceSalaryTip(row.staff, row.freelanceCompany, payMonth, row.freelanceWork) };
+    }
     if (!row.hasContract) {
       return { cls: 'badge-warn', label: 'No Contract', isAdvance: false };
     }
@@ -73872,7 +74126,7 @@
         const afterCell = refs ? refs.afterCell : tr.querySelector('.bp-after-cell');
         const afterState = _bpComputeAfterState(row, edit.checked ? totalUsdEq : 0, st.payMonth, st.payDate);
         if (afterCell) {
-          const nextHtml = `<span class="badge ${esc(afterState.cls)}">${esc(afterState.label)}</span>`;
+          const nextHtml = `<span class="badge ${esc(afterState.cls)}"${afterState.tip ? ` data-ui-tip="${esc(afterState.tip)}"` : ''}>${esc(afterState.label)}</span>`;
           if (afterCell.dataset.bpHtml !== nextHtml) {
             afterCell.dataset.bpHtml = nextHtml;
             afterCell.innerHTML = nextHtml;
@@ -78679,7 +78933,7 @@
                     <td class="mono"><strong>${esc(r.id)}</strong></td>
                     <td class="mono">${esc(r.month)}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
-                    <td>${wrapMonogramNameHtml(esc(r.rep), r.rep)}</td>
+                    <td>${wrapMonogramNameHtml(esc(r.rep), r.rep, { staff: true, company: r.company || '' })}</td>
                     <td>${esc(r.segment)}</td>
                     <td class="mono">${esc(r.price_list)}</td>
                     <td class="r mono">${fmtUSD(r.list_floor_usd, 0)}</td>
@@ -132598,6 +132852,10 @@
                 : `<span class="badge badge-info">Bonus / Extra Pay · Adds to ${esc(pos.monthLabel)} Net Earned</span>`;
               statusCls = 'is-ok';
               statusFoot = effThisPay > 0 ? `Bonus +${fmtUSD(effThisPay, 2)}` : 'Bonus / Extra Pay';
+            } else if (pos.freelanceWork) {
+              statusTag = `<span class="badge badge-muted" data-ui-tip="${esc(freelanceSalaryTip(curStaff, curCo, payMonth, pos.freelanceWork))}">Freelance</span>`;
+              statusCls = '';
+              statusFoot = `Freelance work · ${fmtUSD(pos.freelanceWork.totalUsd || 0, 2)}`;
             } else if (!pos.hasContract) {
               statusTag = `<span class="badge badge-warn">No Active Contract on File</span>`;
               statusCls = 'is-warn';
@@ -132638,7 +132896,8 @@
               statusFoot = `${fmtUSD(pos.remainingNet, 2)} Remaining`;
             }
 
-            setHint('hint_sal_staff', pos.hasContract
+            if (pos.freelanceWork) setHint('hint_sal_staff', freelanceSalaryTip(curStaff, curCo, payMonth, pos.freelanceWork), 'ok');
+            else setHint('hint_sal_staff', pos.hasContract
               ? (pos.salaryPending
                 ? `${prof.role || 'Staff'} (${prof.company || curCo}) · Active contract with Salary Pending ($0.00 until assigned)`
                 : `${prof.role || 'Staff'} (${prof.company || curCo}${pos.contractInOtherBu ? ' — switch BU or cross-BU pay' : ''}) · Base ${fmtUSD(pos.baseNet, 2)}/mo`)
@@ -132688,7 +132947,15 @@
                 alertBanners.push(`<span class="badge badge-info" data-ui-tip="Prior month still has an unpaid net balance">${esc(pos.prevMonthUnpaid.monthLabel)} Still Unpaid: ${fmtUSD(pos.prevMonthUnpaid.remainingNet, 2)}</span>`);
               }
 
-              const metricsHtml = (pos.isFutureMonth && !isBonus)
+              // A freelance month: the freelance work entered is what was earned, never a contract or a past average.
+              const flUsd = pos.freelanceWork ? Number(pos.freelanceWork.totalUsd || 0) : 0;
+              const metricsHtml = (pos.freelanceWork && !isBonus)
+                ? `
+                    <span><small>Freelance Work</small><b data-ui-tip="${esc(freelanceSalaryTip(curStaff, curCo, payMonth, pos.freelanceWork))}">${fmtUSD(flUsd, 2)}</b></span>
+                    <span><small>Paid (${pos.paidCount})</small><b>${fmtUSD(pos.paidSoFar, 2)}</b></span>
+                    <span><small>Remaining Due</small><b class="${afterPaid >= flUsd - 0.01 ? 'emerald' : ''}">${fmtUSD(Math.max(0, flUsd - afterPaid), 2)}</b></span>
+                  `
+                : (pos.isFutureMonth && !isBonus)
                 ? `
                     <span><small>Contract Base</small><b data-ui-tip="${esc(baseBreakdown)}">${fmtUSD(pos.baseNet, 2)}</b></span>
                     <span><small>Earned So Far</small><b data-ui-tip="${esc(pos.monthLabel)} has not started yet as of ${esc(txDate)}">$0.00</b></span>
@@ -132828,7 +133095,7 @@
               if ($('lbl_sal_paid')) $('lbl_sal_paid').textContent = `Already Advanced (${pos.monthLabel})`;
               if ($('lbl_sal_rem')) $('lbl_sal_rem').textContent = `Projected ${pos.monthLabel} Base Left`;
               if ($('lbl_sal_status')) $('lbl_sal_status').textContent = 'Payment Classification';
-              setText('calc_sal_earned', pos.hasContract ? `$0.00 (Base ${fmtUSD(pos.baseNet, 2)})` : 'No Contract');
+              setText('calc_sal_earned', pos.freelanceWork ? `Freelance work · ${fmtUSD(pos.freelanceWork.totalUsd || 0, 2)}` : (pos.hasContract ? `$0.00 (Base ${fmtUSD(pos.baseNet, 2)})` : 'No Contract'));
               setText('calc_sal_paid', `${fmtUSD(pos.paidSoFar, 2)} (${pos.paidCount} voucher${pos.paidCount === 1 ? '' : 's'})`);
               setText('calc_sal_rem', !pos.hasContract ? '—' : (effThisPay === 0 && pos.paidSoFar === 0 ? '$0.00 Due Now (Future)' : (afterRemNet < -0.01 ? `Advance +${fmtUSD(Math.abs(afterRemNet), 2)} Over Base` : `${fmtUSD(Math.max(0, afterRemNet), 2)} of Base Left`)));
               setText('calc_sal_status', statusFoot);
@@ -132837,7 +133104,7 @@
               if ($('lbl_sal_paid')) $('lbl_sal_paid').textContent = 'Already Paid (Month)';
               if ($('lbl_sal_rem')) $('lbl_sal_rem').textContent = 'Remaining After Payment';
               if ($('lbl_sal_status')) $('lbl_sal_status').textContent = 'Payment Classification';
-              setText('calc_sal_earned', pos.hasContract ? `${fmtUSD(effMonthNet, 2)} (${pos.attNetImpact >= 0 ? '+' : '-'}${fmtUSD(Math.abs(pos.attNetImpact), 0)} OT/Adj)` : 'No Contract');
+              setText('calc_sal_earned', pos.freelanceWork ? `Freelance work · ${fmtUSD(pos.freelanceWork.totalUsd || 0, 2)}` : (pos.hasContract ? `${fmtUSD(effMonthNet, 2)} (${pos.attNetImpact >= 0 ? '+' : '-'}${fmtUSD(Math.abs(pos.attNetImpact), 0)} OT/Adj)` : 'No Contract'));
               setText('calc_sal_paid', `${fmtUSD(pos.paidSoFar, 2)} (${pos.paidCount} voucher${pos.paidCount === 1 ? '' : 's'})`);
               setText('calc_sal_rem', !pos.hasContract ? '—' : (afterRemNet < -0.01 ? `Advance +${fmtUSD(Math.abs(afterRemNet), 2)}` : `${fmtUSD(Math.max(0, afterRemNet), 2)} Left`));
               setText('calc_sal_status', statusFoot);
@@ -205727,8 +205994,63 @@
     return true;
   }
 
+  // Staff Members lists a person with an employment contract (employments, any status) or freelance work
+  // (freelance_entries) in the selected company scope (owner 2026-11-30). One cheap index of contract companies by name
+  // (as typed and through a confirmed Data Hygiene staff rule) serves the list, its chips, the permit strip and the
+  // sidebar badge alike; a contract with no company counts in every scope.
+  let _staffContractCosSig = '';
+  let _staffContractCosVal = null;
+  function getStaffContractCompanies(seedObj) {
+    const sd = seedObj || (typeof SEED !== 'undefined' ? SEED : null);
+    const rec = (sd && sd.records) || {};
+    const tr = (sd && sd._tableRev) || {};
+    const sig = `${sd && sd._recordsReady ? 1 : 0}|${(sd && sd._customRev) || 0}|${(rec.employments || []).length}:${tr.employments || 0}|${(rec.freelance_entries || []).length}:${tr.freelance_entries || 0}|${(STATE && STATE._partyHygieneRev) || 0}`;
+    if (_staffContractCosVal && _staffContractCosSig === sig) return _staffContractCosVal;
+    const map = new Map();
+    const add = (name, co, row) => {
+      if (!row || row.voided || row.archived) return;
+      const nm = String(name || '').trim();
+      if (!nm || isVoucherRefNotPersonName(nm)) return;
+      const ck = String(co || '').trim() ? norm(canonCompany(co)) : '*';
+      freelanceStaffKeys(nm, co).forEach(k => {
+        let set = map.get(k);
+        if (!set) { set = new Set(); map.set(k, set); }
+        set.add(ck);
+      });
+    };
+    (rec.employments || []).forEach(r => add(r && (r.staff || r.name), r && r.company, r));
+    (rec.freelance_entries || []).forEach(r => add(r && r.staff, r && r.company, r));
+    _staffContractCosSig = sig;
+    _staffContractCosVal = map;
+    return map;
+  }
+  function isStaffContractedInScope(staff, seedObj, scopeKeyOverride) {
+    const r = staff;
+    if (!r || r.voided) return false;
+    const nm = String(r.name || r.staff || '').trim();
+    if (!nm) return false;
+    const idx = getStaffContractCompanies(seedObj);
+    const cos = new Set();
+    freelanceStaffKeys(nm, r.company).forEach(k => { const s = idx.get(k); if (s) s.forEach(c => cos.add(c)); });
+    if (!cos.size) return false;
+    if (cos.has('*')) return true;
+    const hasOverride = scopeKeyOverride != null && String(scopeKeyOverride).trim() !== '';
+    const rawScope = String(hasOverride ? scopeKeyOverride : ((STATE && STATE.company) || 'manufacturing-group')).trim();
+    if (rawScope === 'ALL' || Boolean(STATE && STATE._explicitAllScope && (!hasOverride || rawScope === STATE.company))) return true;
+    const scopeKey = COMPANY_KEY_BY_NAME[rawScope] || rawScope;
+    const isDemoCo = scopeKey === DEMO_COMPANY_KEY;
+    const singleBu = (!isDemoCo && !scopeKey.startsWith('industry:') && COMPANY_BU_MATCH[scopeKey]) ? COMPANY_BU_MATCH[scopeKey] : '';
+    if (singleBu) return cos.has(norm(canonCompany(singleBu)));
+    const activeInd = getActiveIndustry(scopeKey);
+    const cat = typeof getCompanyCatalog === 'function' ? getCompanyCatalog() : [];
+    const indCos = cat.filter(c => (c.industry || 'Manufacturing') === activeInd).map(c => norm(canonCompany(c.name))).filter(Boolean);
+    if (!indCos.length) return true;
+    return indCos.some(c => cos.has(c));
+  }
+
   window.__mfgIsStaffMemberAllowedForSeat = isStaffMemberAllowedForSeat;
   window.__mfgIsStaffInSelectedCompanyScope = isStaffInSelectedCompanyScope;
+  window.__mfgIsStaffContractedInScope = isStaffContractedInScope;
   window.__mfgCanAccessRdlReport = canAccessRdlReport;
   window.__mfgEvaluateStaffComplianceRow = evaluateStaffComplianceRow;
   window.__mfgMatchesComplianceTier = matchesComplianceTier;
@@ -207357,7 +207679,7 @@
       const fnDisp = s.fatherName && !String(s.name || '').toLowerCase().includes('(' + String(s.fatherName).toLowerCase() + ')') ? ` · Father: ${s.fatherName}` : '';
       return `
         <button type="button" class="sfe-staff-card ${isDone ? 'is-enrolled' : ''} ${isPicked ? 'is-current' : ''} ${isProtAdmin ? 'is-protected-seat' : ''}" data-sfe-pick-staff="${esc(s.name)}" ${isProtAdmin ? 'data-sfe-protected-seat="1"' : ''}>
-          <span class="sfe-avatar ${isDone ? 'is-done' : ''}">${esc(getStaffInitialsMonogram(s.name))}</span>
+          <span class="sfe-avatar ${isDone ? 'is-done' : ''}"${avatarRoleToneAttr(s.name, s.role && norm(s.role) !== 'active staff' ? s.role : '', s.company)}>${esc(getStaffInitialsMonogram(s.name))}</span>
           <span class="sfe-card-main">
             <strong class="sfe-card-name">${esc(s.name)}</strong>
             <span class="sfe-card-sub">${esc(s.company)}${esc(fnDisp)} · ${esc(roleTxt)}${s.hasExplicitPin ? ' · PIN Set' : ''}</span>
@@ -209220,7 +209542,7 @@
         <div class="modal-card staff-sched-modal-card">
           <div class="modal-head ssm-studio-head">
             <div class="ssm-head-id">
-              <span class="kiosk-staff-avatar is-lg">${esc(initials)}</span>
+              <span class="kiosk-staff-avatar is-lg"${avatarRoleToneAttr(entry.name, entry.role || '', entry.company || '')}>${esc(initials)}</span>
               <div>
                 <div class="modal-title">
                   <span>${esc(entry.name)}</span>
@@ -220881,7 +221203,7 @@
     const stripPerMinSeg = txt => String(txt || '').replace(/^\$ \/ Min\s*·\s*/, '');
     const renderAttStaffIdCellHtml = (name, role, isEnded, endDate, onNow) => `
       <div class="kiosk-staff-id-cell">
-        <span class="kiosk-staff-avatar ${onNow ? 'is-onsite' : ''}">${esc(staffInitials(name))}${onNow ? '<span class="ksa-dot"></span>' : ''}</span>
+        <span class="kiosk-staff-avatar ${onNow ? 'is-onsite' : ''}"${avatarRoleToneAttr(name, role)}>${esc(staffInitials(name))}${onNow ? '<span class="ksa-dot"></span>' : ''}</span>
         <div class="kiosk-staff-id-txt">
           <div class="kiosk-staff-name-line">
             <strong>${esc(name)}</strong>
@@ -221898,7 +222220,7 @@
                           <tr class="kiosk-staff-row" data-staff-row="${esc(p.staff)}" data-staff-row-co="${esc(p.company || '')}" tabindex="0">
                             <td>
                               <div class="kiosk-staff-id-cell">
-                                <span class="kiosk-staff-avatar ${p.direction === 'IN' ? 'is-onsite' : ''}">${esc(staffInitials(p.staff))}</span>
+                                <span class="kiosk-staff-avatar ${p.direction === 'IN' ? 'is-onsite' : ''}"${avatarRoleToneAttr(p.staff, '', p.company || '')}>${esc(staffInitials(p.staff))}</span>
                                 <div class="kiosk-staff-id-txt">
                                   <div class="kiosk-staff-name-line">
                                     <strong>${esc(p.staff)}</strong>
@@ -225075,7 +225397,7 @@
       return `
         <tr class="rrow${isInactive ? ' is-ended-row' : ''}" data-rkey="staff_members" data-rid="${esc(r.id)}">
           <td>
-            <b class="reg-primary-name" data-monogram="${esc(monoTxt)}" data-no-i18n="1">${esc(r.name || r.staff || '')}</b>
+            <b class="reg-primary-name" data-monogram="${esc(monoTxt)}"${roleToneAttrs(staffRoleTone(r.name || r.staff, { known: true, company: r.company || '' }))}>${`<span data-no-i18n="1">${esc(r.name || r.staff || '')}</span>`}</b>
             ${r.full_name_ar ? `<span class="sidv-table-sub" dir="rtl" data-no-i18n="1">${esc(r.full_name_ar)}</span>` : ''}
           </td>
           <td>
@@ -226888,7 +227210,11 @@
           const canViewPayStaff = typeof canViewPayrollDollarAmounts === 'function' ? Boolean(canViewPayrollDollarAmounts()) : false;
           const wdStaffCols = ['name', 'father_name', 'nationality', 'dob', 'permit_status', 'role', 'default_equipment', 'companies_list', 'contracts_count', 'role_category', 'phone', 'reference', 'nssf_no', 'work_permit_no', 'residency_no']
             .concat(canViewPayStaff ? ['active_salary_usd', 'salary_status', 'total_earned', 'total_paid', 'rem_payment'] : []);
-          const wdStaffRows = filterRecords((SEED.records && SEED.records.staff_members) || [], { cols: wdStaffCols, tableKey: 'staff_members', ignorePeriod: true, ignoreCompany: true }).filter(r => isStaffInSelectedCompanyScope(r, SEED) && isStaffMemberAllowedForSeat(r, SEED));
+          const wdStaffBase = filterRecords((SEED.records && SEED.records.staff_members) || [], { cols: wdStaffCols, tableKey: 'staff_members', ignorePeriod: true, ignoreCompany: true }).filter(r => isStaffInSelectedCompanyScope(r, SEED) && isStaffMemberAllowedForSeat(r, SEED));
+          // The strip counts the people the Staff Members list shows (contract and freelance staff, owner 2026-11-30).
+          const wdStaffRows = (window.MFG_PBI && typeof window.MFG_PBI.scopeStaffRegisterRows === 'function')
+            ? window.MFG_PBI.scopeStaffRegisterRows(wdStaffBase, SEED, { STATE }).list
+            : wdStaffBase;
           const wdHtml = renderStaffPermitWatchdogStripHtml({ scope: 'reg_staff', staffRows: wdStaffRows });
           const fbHtml = canOpenFatherBackfill() ? renderFatherBackfillBannerHtml() : '';
           if (fbHtml || wdHtml) wsHtml = fbHtml + wdHtml + wsHtml;
@@ -230288,6 +230614,14 @@
         const tk = tblViewBtn.getAttribute('data-tbl-key') || STATE.activeTableKey || 'price_rules';
         if (STATE.view === 'tables' && tk) STATE.activeTableKey = tk;
         STATE.tableViews[tk] = tblViewBtn.getAttribute('data-tbl-view') || 'all';
+        STATE.shown = {};
+        renderApp();
+        return;
+      }
+
+      const uncontractedStaffBtn = t.closest('[data-toggle-uncontracted-staff]');
+      if (uncontractedStaffBtn && container.contains(uncontractedStaffBtn)) {
+        STATE.showUncontractedStaff = uncontractedStaffBtn.getAttribute('data-toggle-uncontracted-staff') === '1';
         STATE.shown = {};
         renderApp();
         return;

@@ -4450,6 +4450,10 @@
         return sum + Number(eq || 0);
       }, 0));
     }
+    if (pos && pos.freelanceWork) {
+      const tip = `${ym} · Paid ${fmtUSD(paidAsOf, 2)} · Matched to freelance work · ${fmtUSD(pos.freelanceWork.totalUsd || 0, 2)}`;
+      return `<span class="dops-sal-pos-pill" data-ui-tip="${esc(tip)}">Freelance</span>`;
+    }
     if (!pos || !pos.hasContract) {
       const tip = `${ym} · Paid ${fmtUSD(paidAsOf, 2)} · No active contract`;
       return `<span class="dops-sal-pos-pill is-warn" data-ui-tip="${esc(tip)}">No Contract</span>`;
