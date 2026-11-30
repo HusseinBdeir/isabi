@@ -128,14 +128,14 @@ def _sound_head_in_vault(D, env: dict, listing: dict | None, h_key: str, whole: 
         hd = json.loads((tmp / "existing_head.json").read_text(encoding="utf-8"))
     except Exception:
         return None
-    if not isinstance(hd, dict) or hd.get("v") != parts_ver or hd.get("whole") != whole:
-        return None
+    if not isinstance(hd, dict) or hd.get("v") != parts_ver or hd.get("whole") != whole or not isinstance(hd.get("tables"), list):
+        return None  # devices also need `tables` (js/app.js isSeedPartsHead): a head they would refuse is not kept
     names = hd.get("parts")
     if not isinstance(names, list) or not names or len(names) > 64:
         return None
     keys = []
     for pm in names:
-        if not isinstance(pm, dict) or not _HEX10_RE.fullmatch(str(pm.get("d") or "")) or type(pm.get("b")) is not int:
+        if not isinstance(pm, dict) or not isinstance(pm.get("k"), str) or not _HEX10_RE.fullmatch(str(pm.get("d") or "")) or type(pm.get("b")) is not int:
             return None
         key = part_key(pm["d"])
         if not _present(D, env, listing, key, pm["b"], pm["d"], tmp):

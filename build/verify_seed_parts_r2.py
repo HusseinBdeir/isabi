@@ -57,7 +57,7 @@ def build_records_parts(whole_bytes, verify=True):
         data = json.dumps({"v": 1, "k": k, "rows": doc["years"][k]}).encode("utf-8")
         parts.append({"k": k, "d": sha10(data), "n": len(doc["years"][k]), "b": len(data), "bytes": data})
     whole = sha10(whole_bytes)
-    head = json.dumps({"v": 1, "whole": whole, "parts": [{x: p[x] for x in ("k", "d", "n", "b")} for p in parts]}).encode("utf-8")
+    head = json.dumps({"v": 1, "whole": whole, "parts": [{x: p[x] for x in ("k", "d", "n", "b")} for p in parts], "tables": []}).encode("utf-8")
     return {"whole": whole, "head": head, "parts": parts}
 '''
 
@@ -365,6 +365,15 @@ def main() -> int:
         D.list_ok = False
         res = Y.ensure_year_files(D, {}, rec, app_dir=app_b, acct="acct")
         check(res["status"] == "ok" and D.puts == [] and D.deletes == [], "14d. the same with a vault that cannot be listed (files read back one by one)", (res["status"], D.puts))
+
+        for label, spoil in (("no table list", lambda h: h.pop("tables", None)), ("a file without its key", lambda h: h["parts"][0].pop("k", None))):
+            D = vault_with_cut_a(dt.timedelta(days=3))
+            bad_head = json.loads(cut_a["head"].decode("utf-8"))
+            spoil(bad_head)
+            D.vault[hk_c]["data"] = json.dumps(bad_head).encode("utf-8")
+            res = Y.ensure_year_files(D, {}, rec, app_dir=app_b, acct="acct")
+            check(res["status"] == "ok" and D.puts and D.puts[-1] == hk_c and D.vault[hk_c]["data"] == cut_b["head"],
+                  f"14k. a head with {label} (devices would refuse it) is not kept: written over, last", D.puts)
 
         # the head of the other cut is not sound (one of its own year files is gone): written over, last; old files go
         D = vault_with_cut_a(dt.timedelta(days=3))
