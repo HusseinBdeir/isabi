@@ -59,6 +59,19 @@ The two owner rules
   2. When the combined gates fail, the leader drops the change that broke them (`drop`) and the batch is rebuilt and
      gated again without it. The others still ship.
 
+Which change broke them (owner 2026-11-30): `drive --auto-drop` used to drop the last-merged change whenever a shared
+check failed and no change could be told apart, so a change was left out, told so, and sent to the back of the line
+for a failure it had no part in. Now nobody is left out on a guess (_auto_recover has the rules): a failure is seen
+twice first; part of the batch is then set aside quietly (_peel: still waiting, place kept, no notice) and the rest
+is tried again, the check that failed running first. A change is left out only when the check passes with that one
+change taken away, or when it is alone in the batch and the same check passes on main. A check that fails on main
+itself leaves nobody out: the batch goes back to the line and drive holds off. Neither does a failure that cannot be
+compared with main (it only shows inside sync_app.py, names no gate, or main could not be run): the change goes back
+and is led again beside another change, where the next batch can tell them apart. A change that comes back after being
+left out for a gate is the first one set aside next time (`suspect`); it does not get a batch of its own. `--solo` on
+ship / join does that, for a risky migration only (_solo_rule). What did not ship is in the batch log too, one line
+per failed step, retry, set-aside and left-out change (`event`), so how often this happens can be counted.
+
 Version stamps: every change used to bump the shell version itself (about 190 lines in sw.js, index.html and
 manifest.json), so any two branches clashed. Before merging, a branch's stamps are rewritten to the ones on main (a
 commit on top of the branch, made without touching any working tree), and the batch gets one new number at the end:
@@ -81,6 +94,7 @@ Commands
   python build/release_batch.py join  (zero-token session entry: join, spawn heartbeat keepalive, and exit; host driver ships)
   python build/release_batch.py ship --holder "<session>" --summary "<what ships>" [--app-branch wt/x]
                                      [--site-branch wt/y] [--gate "isabi-app: node build/verify_x.mjs"]... [--wait 540]
+                                     [--solo]
   python build/release_batch.py wait --id <entry> [--wait 540]
   python build/release_batch.py take --holder "<session>" [--version 19.6.N]
   python build/release_batch.py drop <entry> --reason "<which gate failed>" [--reset]
@@ -103,6 +117,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -147,6 +162,10 @@ SITE_GENERATED_FILE = "functions/_lib/deployed_shell.js"
 SYNC_APP_FILE = "build/sync_app.py"
 SYNC_GATE_TARGETS = ("RELEASE_GATES", "SEED_RELEASE_GATES")
 MAX_AUTO_DROPS_PER_BATCH = 6
+FLAKE_RERUNS_PER_BATCH = 1  # drive --auto-drop: a sync gate that fails in the step but passes alone is waited out this often
+MAIN_RED_FILE = "isabi-release-main-red.json"  # in this worktree's git dir: a shared check failed on main (_main_red_note)
+MAIN_RED_HOLD_MIN = 30      # a shared check failed on main itself: nothing is led for this long, unless a main moves
+ALONE_HOLD_MIN = 240        # a change that failed with nothing to compare it with is held this long at most (_hold_order)
 STATES = ("waiting", "left_out", "shipped")
 STALE_AFTER_MIN = 180   # a waiting entry whose session gave no sign of life for this long is skipped, not shipped
 HEARTBEAT_S = 600       # a session waiting in line refreshes its entry this often
@@ -906,8 +925,11 @@ def default_holder(slug: str = "") -> str:
 
 
 def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str = "", site_branch: str = "",
-         gates: tuple[str, ...] | list[str] = (), quiet: bool = False, force: bool = False) -> dict:
-    """Put a finished, pushed change in the line. Joining again with the same commits keeps its place."""
+         gates: tuple[str, ...] | list[str] = (), quiet: bool = False, force: bool = False, solo: bool = False) -> dict:
+    """Put a finished, pushed change in the line. Joining again with the same commits keeps its place.
+    `solo`: this change ships in a batch of its own (a risky migration: see _solo_rule). A change that joins again
+    after a leader left it out for a failed gate is marked `suspect`: it ships in a normal batch, but when that batch
+    fails a check nobody named, it is the first change set aside (see _pick_peel)."""
     holder, summary = holder.strip(), " ".join(summary.split())
     if not holder or not summary:
         raise BatchError("--holder and --summary are both needed (who is shipping, and one line on what ships)")
@@ -933,6 +955,7 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         raise BatchError("everything named is already on origin/main: nothing to release.")
     lock_sha, lock, line = read_state(cwd)
     joined_here = _local_json(cwd, JOINED_FILE)
+    suspect = False
     for old in line:
         same = [k for k in parts if (old.get(k) or {}).get("branch") == parts[k]["branch"]]
         if not same:
@@ -957,6 +980,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                     gates_skipped_live = True
                 else:
                     changes["gates"] = cleaned_gates
+            if solo and not old.get("solo") and not in_live_batch:
+                changes["solo"] = True
             old = _set_fields(cwd, old["id"], changes, only_if=lambda e: e.get("state") == "waiting") or old
             _remember(cwd, old)
             if not quiet:
@@ -968,6 +993,11 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
             raise BatchError(f"{old['id']} ({parts[same[0]]['branch']}) is in the batch being released now by "
                              f"{(old.get('batch') or {}).get('holder', '?')}; wait for it (wait --id {old['id']}), then join the "
                              "new commits.")
+        # Never for a merge clash (rule 1): only a failed gate (rule 2) makes the change that comes back a suspect.
+        # Carried only from an entry that has not shipped: a later change on the same branch starts clean.
+        suspect = suspect or (old.get("state") == "left_out" and old.get("gateFailed") is True) or (
+            old.get("state") == "waiting" and old.get("suspect") is True)
+        solo = solo or (old.get("state") in ("waiting", "left_out") and old.get("solo") is True)
         _delete_entry(cwd, old)  # an older entry for the same branch (left out, or other commits): replaced
     now = RL._now()
     entry = {
@@ -984,6 +1014,10 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     own = _session_for_holder(holder)
     if own:
         entry["session"] = own
+    if solo:
+        entry["solo"] = True
+    if suspect:
+        entry["suspect"] = True
     entry = _create_entry(cwd, entry)
     _remember(cwd, entry)
     if not quiet:
@@ -2336,6 +2370,99 @@ def _expand_unreleased_riders(cwd: Path, app: Path, all_pool: list[dict], riders
     return notes
 
 
+def _share_groups(cwd: Path, app: Path, entries: list[dict], *, fetch: bool = False) -> list[list[dict]]:
+    """`entries` (line order) as groups, in line order: changes that share unreleased commits are one group, because
+    they ship or wait together (see _pick_batch); every other change is a group of its own. `fetch`: the branches
+    may not be known here yet (the batch's own are: _merge_entry fetched them)."""
+    if len(entries) < 2:
+        return [[e] for e in entries]
+    repos = {"app": app, "site": cwd}
+    if fetch:
+        for kind, repo in repos.items():
+            _fetch_branches(repo, [(e.get(kind) or {}).get("branch", "") for e in entries if (e.get(kind) or {}).get("sha")])
+    none: frozenset[str] = frozenset()
+    own: dict[str, dict[str, frozenset[str]]] = {}
+    for e in entries:
+        own[e["id"]] = {}
+        for kind, repo in repos.items():
+            sha = (e.get(kind) or {}).get("sha")
+            if sha:
+                r = _run(["rev-list", sha, "--not", f"{RL.REMOTE}/main"], repo, check=False)
+                own[e["id"]][kind] = frozenset(r.stdout.decode("utf-8", errors="replace").split()) if r.returncode == 0 else none
+    groups: list[list[dict]] = []
+    for e in entries:
+        mine = own[e["id"]]
+        hit = [i for i, g in enumerate(groups) if any(mine.get(k, none) & own[o["id"]].get(k, none) for o in g for k in repos)]
+        if not hit:
+            groups.append([e])
+            continue
+        groups[hit[0]].append(e)
+        for i in reversed(hit[1:]):  # this change joins two groups: they are one
+            groups[hit[0]].extend(groups.pop(i))
+    pos = {e["id"]: i for i, e in enumerate(entries)}
+    for g in groups:
+        g.sort(key=lambda x: pos[x["id"]])
+    groups.sort(key=lambda g: pos[g[0]["id"]])
+    return groups
+
+
+def _held(e: dict) -> bool:
+    """Is this waiting change held right now (`hold`, written by _auto_recover; it ends by itself at `hold.until`)?"""
+    until = RL._parse_iso(str((e.get("hold") or {}).get("until") or ""))
+    return until is not None and until > RL._now()
+
+
+def _hold_order(waiting: list[dict], *, company: list[str] | tuple[str, ...] = ()) -> list[dict]:
+    """`waiting` (line order) as the next batch may take it when some changes are held. A change is held when it
+    failed a shared check twice alone in its batch and main could not be judged (_auto_recover): nobody was left out,
+    and led alone again it would only fail the same way.
+      - A held change never stands in the way: the changes that are not held come first, in line order.
+      - It rides along behind them when the batch has room, because beside another change a failure can be told
+        apart (it is set aside first: `probeHint`). Only beside a change it has not already failed with
+        (`hold.with`), and never when it is --solo, which shares no batch.
+      - It is never led alone: [] when nothing but held changes wait (`company`: changes already in the batch).
+    The hold is on the entry in the line, so every leader sees it; it ends at `hold.until`, and with the entry when
+    its session joins it again with other commits."""
+    free = [e for e in waiting if not _held(e)]
+    if not free and not company:
+        return []
+    beside = {e["id"] for e in free} | set(company)
+    return free + [e for e in waiting if _held(e) and not e.get("solo")
+                   and beside - set((e.get("hold") or {}).get("with") or [])]
+
+
+def _solo_group_ids(cwd: Path, app: Path, waiting: list[dict]) -> tuple[list[list[dict]], set[str]]:
+    """(the share groups of `waiting`, the ids in a group that holds a change joined with --solo). No git work at
+    all while no waiting change is solo."""
+    if not any(e.get("solo") for e in waiting):
+        return [], set()
+    groups = _share_groups(cwd, app, waiting, fetch=True)
+    return groups, {e["id"] for g in groups if any(x.get("solo") for x in g) for e in g}
+
+
+def _solo_rule(cwd: Path, app: Path, waiting: list[dict], own_ids: set[str]) -> tuple[list[dict], bool, list[str]]:
+    """A change joined with --solo ships in a batch of its own, so that what goes live with it, and what a rollback
+    takes back, is that change and nothing else (owner 2026-11-30). Returns (the changes this batch may take, is this
+    the batch of that one change?, notes).
+      - The leader's own solo change, or a solo change that is first in line: this batch is that change alone.
+      - Any other solo change is passed over by this batch, which fills up from the changes behind it; it leads the
+        next batch once it is first in line, so it waits one batch at most and nobody waits behind a half-empty one.
+      - Changes that share unreleased commits with it stay with it either way: they ship or wait together."""
+    groups, solo_ids = _solo_group_ids(cwd, app, waiting)
+    if not solo_ids:
+        return list(waiting), False, []
+    solo_groups = [g for g in groups if g[0]["id"] in solo_ids]
+    lead = next((g for g in solo_groups if any(e.get("solo") and e["id"] in own_ids for e in g)), None)
+    if lead is None and waiting[0]["id"] in solo_ids:
+        lead = groups[0]
+    if lead is not None:
+        names = "; ".join(f"{e['id']} ({e.get('summary')})" for e in lead if e.get("solo"))
+        return list(lead), True, [f"joined with --solo, so this batch is that change alone: {names}"]
+    names = "; ".join(f"{e['id']} ({e.get('summary')})" for e in waiting if e["id"] in solo_ids)
+    return ([e for e in waiting if e["id"] not in solo_ids], False,
+            [f"joined with --solo, so not in this batch (it leads a batch of its own once it is first in line): {names}"])
+
+
 def _pick_batch(cwd: Path, app: Path, waiting: list[dict], cap: int) -> tuple[list[dict], list[dict], list[str]]:
     """Owner rule 2026-11-25: release one or a few changes at a time. From the changes a leader could ship (`waiting`,
     in line order) pick this batch: the first `cap`. Returns (this batch, the changes that wait for the next one,
@@ -2363,6 +2490,8 @@ def _refill_after_drop(cwd: Path, app: Path, line: list[dict], kept_cands: list[
     """Refill a batch up to `cap` from fresh waiting entries after `drop` removes a failing change."""
     kept_ids = {e["id"] for e in kept_cands}
     fresh_rest = [e for e in _waiting(line) if e["id"] not in kept_ids]
+    solo_ids = _solo_group_ids(cwd, app, fresh_rest)[1]  # a --solo change never fills a place in another batch
+    fresh_rest = _hold_order([e for e in fresh_rest if e["id"] not in solo_ids], company=sorted(kept_ids))
     if not fresh_rest:
         return list(kept_cands), [], []
     picked_fresh = list(fresh_rest) if cap <= 0 else fresh_rest[:max(0, cap - len(kept_cands))]
@@ -2410,9 +2539,9 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         _write_local_json(cwd, BATCH_FILE, None)  # a batch whose lock is gone
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
-    if not _waiting(read_line(cwd)):
+    if not _hold_order(_waiting(read_line(cwd))):
         if not quiet:
-            print("Nothing is waiting in the line.")
+            print("Nothing is waiting in the line that can be led now (see status for changes that are held).")
         return {"entries": [], "left_out": [], "notes": [], "version": "", "shell": ""}
     lock = RL.acquire(cwd, holder=holder, purpose="batch release", ttl_min=ttl_min, quiet=True)
     # Written before anything can fail, so `abort` can always free a lock this command took. Created exclusively:
@@ -2430,12 +2559,16 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         line = read_line(cwd)  # the line as it is under the lock
         for repo in (cwd, app):
             RL._fetch_main(repo)
-        fresh = _waiting(line)
+        fresh = _hold_order(_waiting(line))  # a held change never stands in the way: it comes last, or not at all
         cap = batch_cap(max_changes, len(fresh))
         own_ids = set(_local_json(cwd, JOINED_FILE))
         ver = batch_version(cwd, app, version)
-        batch = _assemble(cwd, app, lock, holder, fresh, ver, cap=cap, own_ids=own_ids)
-        if max_changes is None and not os.environ.get(MAX_BATCH_ENV, "").strip() and cap == MAX_BATCH_LONG != MAX_BATCH:
+        pool, solo, solo_notes = _solo_rule(cwd, app, fresh, own_ids)
+        batch = _assemble(cwd, app, lock, holder, pool, ver, cap=0 if solo else cap, own_ids=own_ids)
+        batch["notes"] += solo_notes
+        if solo:
+            batch["solo"] = True
+        if not solo and max_changes is None and not os.environ.get(MAX_BATCH_ENV, "").strip() and cap == MAX_BATCH_LONG != MAX_BATCH:
             batch["notes"].append(f"the line is long ({len(fresh)} changes waiting, more than {LONG_LINE_OVER}): this batch "
                                   f"takes up to {cap}, not {MAX_BATCH}")
         batch["cap"] = cap
@@ -2528,12 +2661,20 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
             raise BatchError(f"{label} worktree {repo} has uncommitted changes (sync_app.py output?). The rebuild starts again "
                              "from origin/main: pass --reset to discard them and any commit made on the batch branch.")
     in_line = next((e for e in read_line(cwd) if e["id"] == hit["id"]), None)
+    # From just before the left-out mark until the new batch is written, the batch on record must not be gated or
+    # deployed: it still lists the dropped change, and soon the trees are not it. Say so first (_trees_off): a command
+    # cut off anywhere below, even one whose mark reached the line while its answer was lost, leaves that flag, which
+    # lead refuses and drive --auto-drop answers by giving the batch back.
+    _write_local_json(cwd, BATCH_FILE, dict(batch, rebuilding={"at": RL._iso(RL._now()), "why": f"drop {hit['id']}"}))
     if in_line and in_line.get("state") == "waiting":
         # Must be written before the rebuild: an entry still marked waiting would be led, or shipped, by its session.
+        # gateFailed: this was a gate, not a merge clash. When its session joins it again it is marked suspect (join).
         if _set_fields(cwd, hit["id"], {"state": "left_out", "note": f"gates failed in the batch: {reason}",
                                         "leftOutBy": batch["holder"], "leftOutLockId": batch["lockId"],
-                                        "leftOutAt": RL._iso(RL._now()), "batch": None},
+                                        "leftOutAt": RL._iso(RL._now()), "batch": None, "gateFailed": True,
+                                        "probeHint": None},
                        only_if=lambda x: x.get("state") == "waiting") is None:
+            _write_local_json(cwd, BATCH_FILE, batch)  # the line answered and nothing was written: the batch stands
             raise BatchError(f"could not mark {hit['id']} as left out (it kept changing on the remote). Nothing was rebuilt: "
                              "run status, then drop again.")
     keep = {e["id"] for e in batch["entries"] if e["id"] != hit["id"]}
@@ -2541,7 +2682,10 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
     kept_cands = [e for e in line if e["id"] in keep and e.get("state") == "waiting"]
     raw_cap = batch.get("cap")
     cap = batch_cap(None, len(_waiting(line))) if raw_cap is None else int(raw_cap)
-    cands, later, pick_notes = _refill_after_drop(cwd, app, line, kept_cands, cap)
+    if batch.get("solo"):  # the batch of one --solo change takes nothing else, also after a drop
+        cands, later, pick_notes = list(kept_cands), [], []
+    else:
+        cands, later, pick_notes = _refill_after_drop(cwd, app, line, kept_cands, cap)
     for repo in (cwd, app):
         _run(["merge", "--abort"], repo, check=False)
         _run(["reset", "--hard", "-q"], repo)
@@ -2557,6 +2701,8 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
     new["notes"] += pick_notes
     new["later"] = [{"id": e["id"], "holder": e.get("holder"), "summary": e.get("summary")} for e in later]
     new["cap"] = cap
+    if batch.get("solo"):
+        new["solo"] = True
     new["left_out"] = [*batch.get("left_out", []), {"id": hit["id"], "holder": hit.get("holder"), "summary": hit.get("summary"),
                                                       "why": f"gates failed in the batch: {reason}"}, *new["left_out"]]
     if not new["entries"]:
@@ -2565,12 +2711,133 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
             _print_batch(cwd, app, new)
             print("Nothing left in the batch: the release lock is free again.")
         return new
-    RL.renew(cwd, quiet=True, extra={"version": f"v{new['shell']}" if new["shell"] else "no shell change",
-                                     "purpose": f"batch release of {len(new['entries'])}", "batch": [e["id"] for e in new["entries"]]})
+    try:
+        RL.renew(cwd, quiet=True, extra={"version": f"v{new['shell']}" if new["shell"] else "no shell change",
+                                         "purpose": f"batch release of {len(new['entries'])}",
+                                         "batch": [e["id"] for e in new["entries"]]})
+    except BaseException:
+        _give_up(cwd, batch["lockId"])  # the lock could not be renewed for the rebuilt batch: back to the line
+        raise
     _write_local_json(cwd, BATCH_FILE, new)
     if not quiet:
         _print_batch(cwd, app, new)
     return new
+
+
+def _slim(e: dict) -> dict:
+    return {"id": e["id"], "holder": e.get("holder"), "summary": e.get("summary"),
+            **{k: e[k] for k in ("app", "site") if e.get(k)}}
+
+
+def _peel(cwd: Path, entry_ids: list[str], *, probe: dict, quiet: bool = False) -> dict:
+    """drive --auto-drop, a failed check that no single change answers for: set these changes aside and rebuild the
+    batch without them, to see whether it then passes. Nothing is decided yet, so nothing is said: they go back to
+    plain waiting (place in line kept, no left-out mark, no notice to their sessions), and no waiting change takes
+    their place, because a new change would blur the answer. `probe` goes into the batch file: which check failed and
+    what was set aside. lead settles it when that check passes (_probe_answered), drive when it fails again
+    (_auto_recover). A leader that stops here loses nothing: the changes set aside are simply waiting."""
+    batch, lock = _leading(cwd)
+    app = app_root(cwd)
+    if RL.last_deploy(lock):
+        raise BatchError("this batch is already live (a deploy is recorded in the lock): nothing can be set aside from it.")
+    gone = set(entry_ids)
+    keep = {e["id"] for e in batch["entries"] if e["id"] not in gone}
+    if not keep or len(keep) == len(batch["entries"]):
+        raise BatchError("setting changes aside takes at least one change out of the batch and leaves at least one in it")
+    kept = [e for e in read_line(cwd) if e["id"] in keep and e.get("state") == "waiting"]
+    # From here until the new batch is written the trees are not the batch on record: say so first (_trees_off), so a
+    # command cut off in between can never have these trees gated, deployed or blamed as that batch.
+    _write_local_json(cwd, BATCH_FILE, dict(batch, rebuilding={"at": RL._iso(RL._now()), "why": "set aside"}))
+    for repo in (cwd, app):
+        _run(["merge", "--abort"], repo, check=False)
+        _run(["reset", "--hard", "-q"], repo)
+    try:
+        new = _assemble(cwd, app, lock, batch["holder"], kept, batch["version"])  # no cap: exactly these, no refill
+        new["later"] = batch.get("later") or []
+        new["cap"] = batch.get("cap")
+        if batch.get("solo"):
+            new["solo"] = True
+        new["left_out"] = [*batch.get("left_out", []), *new["left_out"]]
+        if new.get("base") != batch.get("base"):
+            # A main moved while this batch was being judged: the smaller batch stands on other ground than the one
+            # that failed, so its passing may be main's doing. The changes set aside are marked, never left out.
+            probe = dict(probe, confirmed=False)
+        new["probe"] = probe
+        if new["entries"]:
+            RL.renew(cwd, quiet=True, extra={"version": f"v{new['shell']}" if new["shell"] else "no shell change",
+                                             "purpose": f"batch release of {len(new['entries'])}",
+                                             "batch": [e["id"] for e in new["entries"]]})
+    except BaseException:
+        _give_up(cwd, batch["lockId"])
+        raise
+    if not new["entries"]:
+        _give_up(cwd, batch["lockId"])
+        return new
+    _write_local_json(cwd, BATCH_FILE, new)
+    # Last, once the batch on record is the smaller one: a mark left behind by a command cut off here only makes the
+    # change read "in the batch" until the lock is given back; taken off first, a cut-off command would leave a batch
+    # on record that still ships the change with nothing in the line saying so.
+    for eid in sorted(gone):
+        _set_fields(cwd, eid, {"batch": None},
+                    only_if=lambda x: x.get("state") == "waiting" and (x.get("batch") or {}).get("lockId") == batch["lockId"])
+    if not quiet:
+        _print_batch(cwd, app, new)
+    return new
+
+
+def _probe_answered(cwd: Path, batch: dict, say) -> None:
+    """The check that failed has now passed without the changes set aside (_peel): the cause is among them.
+      - One change was set aside (or one stack of changes built on each other), after a failure seen twice with it in
+        the batch: it is left out with the reason, like any dropped change (of a stack, the last one: `drop`'s rule).
+      - Several were set aside, or the failure was seen once: nobody is blamed. They stay in line, marked
+        (`probeHint`) so that the next batch that fails a shared check sets them aside first.
+    Written under the batch's lock, before its deploy: the batch that goes on holds none of their commits."""
+    probe = batch.get("probe") or {}
+    peeled = list(probe.get("peeled") or [])
+    if not peeled:
+        return
+    label = str(probe.get("label") or probe.get("sig") or "a shared check")
+    now = RL._iso(RL._now())
+
+    def as_set_aside(e: dict):  # still the entry that was in the batch: waiting, the same commits
+        return lambda x: (x.get("state") == "waiting"
+                          and all((x.get(k) or {}).get("sha") == (e.get(k) or {}).get("sha") for k in ("app", "site")))
+
+    blamed = peeled[-1]["id"] if probe.get("confirmed") and probe.get("units") == 1 else ""
+    if blamed:
+        app = app_root(cwd)
+        sig = str(probe.get("sig") or "")
+        if sig.startswith("sync:"):
+            # The gate must still be part of this smaller batch: when it came with a change that was set aside,
+            # sync_app.py skips it and "passes", which says nothing about who broke it.
+            repo_k, _, rel_k = sig[5:].partition("/")
+            listed = {(r, s) for r, s, _i in _sync_gate_sets_for_lead(cwd)[1]}
+            if not ((app if repo_k == "isabi-app" else cwd) / rel_k).is_file() or (listed and (repo_k, rel_k) not in listed):
+                blamed = ""
+        for kind, repo in (("app", app), ("site", cwd)):
+            # ...and nothing of the change may be in the batch that goes on (it would ship as a left-out change).
+            sha = (peeled[-1].get(kind) or {}).get("sha")
+            if sha and _known_commit(repo, sha) and not RL._in(repo, sha, f"{RL.REMOTE}/main") and RL._in(repo, sha, "HEAD"):
+                blamed = ""
+    left: list[str] = []
+    for e in peeled:
+        if e["id"] == blamed:
+            why = f"gates failed in the batch: {label} failed with this change in the batch and passed without it"
+            if _set_fields(cwd, e["id"], {"state": "left_out", "note": why, "gateFailed": True, "leftOutBy": batch["holder"],
+                                          "leftOutLockId": batch["lockId"], "leftOutAt": now, "batch": None,
+                                          "probeHint": None}, only_if=as_set_aside(e)) is not None:
+                batch.setdefault("left_out", []).append({"id": e["id"], "holder": e.get("holder"),
+                                                         "summary": e.get("summary"), "why": why})
+                left.append(e["id"])
+                say(f"[lead] {label} passes without {e['id']} ({e.get('holder')}: {str(e.get('summary') or '')[:80]}): left out")
+        else:
+            _set_fields(cwd, e["id"], {"probeHint": {"sig": probe.get("sig"), "at": now}}, only_if=as_set_aside(e))
+    if not left:
+        say(f"[lead] {label} passes without {', '.join(e['id'] for e in peeled)}: the cause is among them; nobody is "
+            "left out, they stay in line and are checked first next time")
+    _log_event("left_out" if left else "undecided", batch, sig=probe.get("sig"), ids=[e["id"] for e in peeled], leftOut=left)
+    batch.pop("probe", None)
+    _write_local_json(cwd, BATCH_FILE, batch)
 
 
 def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
@@ -2656,7 +2923,8 @@ def abort(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> None:
 
 def ship(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), version: str = "", wait_s: int = DEFAULT_WAIT_S, poll_s: int | None = None,
-         quiet: bool = False, force: bool = False, max_changes: int | None = None) -> tuple[str, str, dict | None]:
+         quiet: bool = False, force: bool = False, max_changes: int | None = None,
+         solo: bool = False) -> tuple[str, str, dict | None]:
     """Join the line, then lead the batch when nothing is releasing, or wait for the batch this change goes out in.
     Returns (state, message, the batch when LEADER). States: LEADER (this worktree holds the lock: run the release
     steps), SHIPPED (live), LEFT_OUT, GONE, WAITING (run again), TURN (too little time left to form the batch here:
@@ -2673,7 +2941,7 @@ def ship(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
     entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, quiet=quiet,
-                 force=force)
+                 force=force, solo=solo)
     _LAST_SHIP_ENTRY_ID[0] = entry["id"]
     started = _mono()
     deadline = started + max(0, wait_s)
@@ -2701,7 +2969,10 @@ def ship(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
             continue
         if batch["entries"]:
             mine = any(e["id"] == entry["id"] for e in batch["entries"])
-            note = "" if mine else (" Your own change was left out (see above); the lock is yours, so ship the others, "
+            note = "" if mine else (" Your own change is not in it: the change first in line was joined with --solo and "
+                                    "ships alone. Yours still waits: ship this batch, then run ship again."
+                                    if batch.get("solo") else
+                                    " Your own change was left out (see above); the lock is yours, so ship the others, "
                                     "then fix yours and join again.")
             shell = batch.get("shell")
             return "LEADER", (f"you lead batch {('v' + shell) if shell else '(no shell change)'} with "
@@ -2770,7 +3041,7 @@ def _lead_units(cwd: Path, app: Path, batch: dict) -> list[dict]:
     post_sync_scripts, sync_covered = _sync_gate_sets_for_lead(cwd)
     main_covered = _MAIN_SUITE_GATES if batch.get("shell") else frozenset()
     units: list[dict] = []
-    seen: set[tuple[str, str, str, tuple[str, ...]] | str] = set()
+    seen: dict[tuple[str, str, str, tuple[str, ...]] | str, dict] = {}
     for e in batch["entries"]:
         for g in e.get("gates") or []:
             g = " ".join(str(g).split())
@@ -2786,8 +3057,12 @@ def _lead_units(cwd: Path, app: Path, batch: dict) -> list[dict]:
                     continue
             dedup_key: tuple[str, str, str, tuple[str, ...]] | str = spec if spec is not None else g
             if dedup_key not in seen:
-                seen.add(dedup_key)
-                units.append({"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "entry": e, "retry": True, "timeout": 3600})
+                # `named_by`: a gate two changes name runs once, and its failure is then neither one's own claim.
+                seen[dedup_key] = {"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "entry": e, "named_by": [e["id"]],
+                                   "retry": True, "timeout": 3600}
+                units.append(seen[dedup_key])
+            elif e["id"] not in seen[dedup_key]["named_by"]:
+                seen[dedup_key]["named_by"].append(e["id"])
     if batch.get("shell"):  # a Command Center change: the main regression suite, desktop then mobile, never in parallel
         units += [
             {"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": app,
@@ -2955,6 +3230,83 @@ def _read_sync_telemetry(path: Path) -> tuple[dict[str, float], dict[str, float]
     return tiers, {k: round(v, 1) for k, v in top_items[:50]}
 
 
+def _log_event(event: str, batch: dict, **more) -> None:
+    """One line in the batch log for what did not ship: a failed step, a retry, changes set aside, a change left out,
+    a check that fails on main. A line for a batch that went live has no `event` key. Best effort."""
+    # `of` / `inBatch`, not `version` / `changes`: a count of what shipped never has to tell these lines apart.
+    _log_batch({"at": RL._iso(RL._now()), "event": event, "of": batch.get("shell") or "", "lockId": batch.get("lockId"),
+                "holder": batch.get("holder"), "pc": socket.gethostname(), "inBatch": len(batch.get("entries") or []),
+                **{k: v for k, v in more.items() if v not in (None, "", [])}})
+
+
+def _trees_off(batch: dict) -> str:
+    """Why the worktrees here are not the batch on record ("" = they are): a command that rewrites them was cut off
+    before it wrote the batch it built. Nothing may run or deploy from such trees: lead refuses, and drive
+    --auto-drop gives the batch back to the line (abort), where every change of it still waits."""
+    if batch.get("baseline"):
+        return "a check of main alone was cut off in this worktree (the failed check was being run without any waiting change)"
+    if batch.get("rebuilding"):
+        return "a rebuild of the batch was cut off in this worktree (a change was being dropped or set aside)"
+    return ""
+
+
+SPEED_GATE_REL = "build/verify_speed_budget.mjs"
+# sync_app.py gates that cannot be run by themselves on a batch: the two checks of the synced bundle need sync_app.py's
+# output, and the main suite is lead's own step.
+_NOT_ALONE_GATES = frozenset({"build/verify_min_shell_parity.py", "build/verify_deployed_shell.py", "build/verify_mfg.mjs"})
+
+
+def _gate_alone(cwd: Path, app: Path, repo_k: str, rel_k: str, *, holder: str, tag: str) -> tuple[str, Path | None]:
+    """One gate of sync_app.py by itself on this worktree pair, run as the leader runs any step (its environment, the
+    lock kept alive, a time limit, a log). Returns (verdict, log): "pass", "fail", "missing" (the script is not in
+    these trees) or "skip" (not a check under build/, could not start, over its time limit: it says nothing)."""
+    # The name was read from a step's log, which also holds whatever the gates printed: only a check under build/.
+    if repo_k not in ("isabi", "isabi-app") or not _GATE_SCRIPT_RE.match(rel_k) or ".." in rel_k:
+        return "skip", None
+    target = app if repo_k == "isabi-app" else cwd
+    if not (target / rel_k).is_file():
+        return "missing", None
+    env = _lead_env(holder)
+    env.update(ISABI_ROOT=str(cwd), ISABI_APP_SRC=str(app), ISABI_SYNC_IN_PROGRESS="1")
+    if rel_k == "build/verify_public_names.py":
+        env["ISABI_NAMES_REQUIRE_REPO"] = "1"
+    logs = RL.git_dir(cwd) / LEAD_LOG_DIR
+    logs.mkdir(exist_ok=True)
+    log = logs / f"{tag}-alone-{re.sub(r'[^A-Za-z0-9]+', '-', rel_k)[:50].strip('-')}.log"
+    unit = {"key": f"alone:{repo_k}/{rel_k}", "cwd": target, "argv": [sys.executable if rel_k.endswith(".py") else "node", rel_k],
+            "timeout": 3600 if rel_k == SPEED_GATE_REL else LEAD_GATE_TIMEOUT_S}
+    rc = _lead_exec(unit, log, env, cwd)
+    return ("pass" if rc == 0 else "skip" if rc in (-2, -9) else "fail"), log
+
+
+def _lead_env(holder: str) -> dict:
+    """The environment of every command a release leader runs."""
+    # PYTHONUNBUFFERED: a step's stdout and stderr reach its log in the order they were written, so the ERROR line
+    # of a failing sync_app.py is at the end of the log (the part shown), not above sixty passing gates.
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
+               # The release leader's suites take this PC's browser slot next (isabi-app build/_browser_slot.mjs).
+               ISABI_BROWSER_SLOT_PRIORITY="leader", ISABI_RELEASE_HOLDER=str(holder or ""))
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault(LEAD_GATE_TIMEOUT_ENV, str(LEAD_GATE_TIMEOUT_S))
+    return env
+
+
+def _probe_first(units: list[dict], probe: dict) -> list[dict]:
+    """Changes were set aside to see whether a failed check then passes (_peel): that check runs first, so a batch
+    that still fails says so in minutes, not after every step ahead of it has run again. A check of the main suite
+    (or a gate several changes named) moves to the front. A sync_app.py gate is run alone ahead of everything, but
+    only one that was seen to fail when run alone on the batch (`aloneFails`): a gate that fails inside sync_app.py
+    and passes by itself would "pass" here whatever was set aside, so for that one only the sync step answers."""
+    sig = str(probe.get("sig") or "")
+    if sig.startswith("sync"):
+        repo_k, _, rel_k = sig[5:].partition("/")
+        if probe.get("aloneFails") and repo_k in ("isabi", "isabi-app") and rel_k and rel_k not in _NOT_ALONE_GATES:
+            return [{"step": "sync", "key": "probe", "label": f"{repo_k}/{rel_k} alone (the check that failed)",
+                     "probe_gate": (repo_k, rel_k)}, *units]
+        return units
+    return sorted(units, key=lambda u: u["key"] != sig)  # stable: everything else keeps its order
+
+
 def _step_minutes(secs: dict) -> str:
     by: dict[str, float] = {}
     for key, v in secs.items():
@@ -3055,11 +3407,17 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         if not batch["entries"]:
             return end("NOTHING", "no change to release; the release lock is free.", left_out=batch.get("left_out") or [])
     batch, lock = _leading(cwd)
+    if _trees_off(batch):
+        return end("FAILED", f"{_trees_off(batch)}, so the trees here are not the batch on record and nothing is run on them. "
+                             "Run drive --auto-drop again (it gives the batch back to the line), or: "
+                             "python build/release_batch.py abort.")
     shell = batch.get("shell") or ""
     name = f"v{shell}" if shell else "(no shell change)"
     ids = [e["id"] for e in batch["entries"]]
     heads = {"app": _head(app), "site": _head(cwd)}
     units = _lead_units(cwd, app, batch)
+    if (batch.get("probe") or {}).get("peeled"):
+        units = _probe_first(units, batch["probe"])
 
     # What an earlier run of lead already did for this very batch. Anything else (another lock, a drop, a commit made
     # by hand on the batch branch) starts again from the gates: a pass says nothing about a batch that changed.
@@ -3100,13 +3458,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         except OSError:
             pass
     tag = (shell or batch["lockId"][:8]).replace(".", "_")
-    # PYTHONUNBUFFERED: a step's stdout and stderr reach its log in the order they were written, so the ERROR line
-    # of a failing sync_app.py is at the end of the log (the part shown), not above sixty passing gates.
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
-               # The release leader's suites take this PC's browser slot next (isabi-app build/_browser_slot.mjs).
-               ISABI_BROWSER_SLOT_PRIORITY="leader", ISABI_RELEASE_HOLDER=str(batch.get("holder") or holder or ""))
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
-    env.setdefault(LEAD_GATE_TIMEOUT_ENV, str(LEAD_GATE_TIMEOUT_S))
+    env = _lead_env(str(batch.get("holder") or holder or ""))
     say(f"[lead] batch {name}: {len(ids)} change{'s' if len(ids) != 1 else ''}, {len(units)} steps"
         + (f" ({len(st['done'])} done earlier)" if st["done"] else "") + f"; logs in {logs}")
 
@@ -3119,8 +3471,24 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             RL.renew(cwd, quiet=True)
         t0 = time.monotonic()
         log = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', key)[:60].strip('-')}.log"
-        ok, note, tries = True, "", 1
-        if key == "commit":
+        ok, note, tries, no_start = True, "", 1, False
+        asked = str((batch.get("probe") or {}).get("sig") or "")  # the check changes were set aside for (_peel)
+        answers = bool(asked) and (key == asked or (key == "sync" and asked.startswith("sync")))
+        if unit.get("probe_gate"):
+            repo_k, rel_k = unit["probe_gate"]
+            verdict, alone_log = _gate_alone(cwd, app, repo_k, rel_k, holder=str(batch.get("holder") or ""), tag=f"{tag}-{i:02d}")
+            answers = verdict == "pass"
+            shown = _log_tail(str(alone_log), 6000)
+            if verdict == "fail":  # the line sync_app.py prints, so the failure reads the same wherever it is met
+                ok, note = False, "exit 1"
+                shown += f"\nERROR: release gate {repo_k}/{rel_k} failed (exit 1) in sync_app.py!\n"
+            elif verdict != "pass":
+                note = "it could not be run alone here; sync_app.py decides"
+            try:
+                log.write_text(f"$ {repo_k}/{rel_k} alone: {verdict}\n{shown}\n", encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+        elif key == "commit":
             ok, note = _lead_commit(cwd, app, batch)
             if ok:
                 st["siteAfterCommit"] = _head(cwd)
@@ -3159,7 +3527,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 st["syncTiers"] = s_tiers
                 st["gateSecsTop"] = s_top
             if ok and rc != 0:
-                ok, note = False, f"exit {rc}" + (" (over its time limit)" if rc == -9 else "")
+                ok, note, no_start = False, f"exit {rc}" + (" (over its time limit)" if rc == -9 else ""), rc == -2  # noqa: PLR2004
         secs = round(time.monotonic() - t0, 1)
         if not ok:
             st.get("secs", {}).pop(key, None)
@@ -3170,21 +3538,32 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             for ln in tail:
                 say("   | " + ln[:230])
             e = unit.get("entry") or {}
-            whose = f" It is the gate named by {e.get('id')} ({e.get('holder')}: {str(e.get('summary') or '')[:90]})." if e else ""
+            named_by = list(unit.get("named_by") or ([e["id"]] if e else []))
+            whose = ""
+            if len(named_by) == 1:
+                whose = f" It is the gate named by {e.get('id')} ({e.get('holder')}: {str(e.get('summary') or '')[:90]})."
+            elif named_by:  # nobody's own claim: any of them, or none, may have broken it
+                whose = f" {len(named_by)} changes named this gate ({', '.join(named_by)})."
+                e = {}
             st.setdefault("failed", []).append({"key": key, "note": note, "at": RL._iso(RL._now())})
             _write_local_json(cwd, LEAD_FILE, st)
+            _log_event("failed", batch, step=unit["step"], key=key, note=note, secs=round(secs, 1), ids=ids)
             left = RL.minutes_left(RL.read_remote_lock(cwd)[1])
             return end("FAILED", (f"batch {name} stopped at step {unit['step']}: {label} ({note}).{whose} The release lock is still "
                                   f"this worktree's ({left:.0f} min left). Fix it, or leave out the change that broke it "
                                   f'(python build/release_batch.py drop <entry> --reason "<gate>" --reset), then run lead again: '
                                   "it carries on from here. Giving up: python build/release_batch.py abort."),
                        step=unit["step"], key=key, log=str(log), version=shell, entries=ids,
-                       culprit_id=str(e.get("id") or ""))
+                       culprit_id=str(e.get("id") or ""), no_start=no_start)
         st["done"].append(key)
         st["secs"][key] = secs
         if key != "done":
             _write_local_json(cwd, LEAD_FILE, st)
             say(f"[lead] PASS {label} ({secs:.0f}s{', on try ' + str(tries) if tries > 1 else ''}{'; ' + note if note else ''})")
+            if answers and (batch.get("probe") or {}).get("peeled"):
+                if tries > 1:  # it failed here too before it passed: this pass singles nobody out
+                    batch["probe"]["confirmed"] = False
+                _probe_answered(cwd, batch, say)  # the check that failed passes without the changes set aside
 
     _write_local_json(cwd, LEAD_FILE, None)
     total = sum(float(v) for v in st["secs"].values())
@@ -3268,21 +3647,78 @@ _NON_ISOLATABLE_GATES = frozenset({
 })
 
 
-def _extract_failed_sync_gate(log_path_str: str) -> tuple[str, str] | None:
-    """Return (repo_key, rel_script) from the tail of a failed sync_app.py lead log, or None."""
+_RE_SYNC_GATE_SLOW = re.compile(r"ERROR:\s+release gate\s+(isabi|isabi-app)/(build/[^\s:]+)\s+did not finish within")
+
+
+def _log_tail(log_path_str: str, chars: int = 16000) -> str:
     if not log_path_str:
-        return None
+        return ""
     p = Path(log_path_str)
     if not p.is_file():
-        return None
+        return ""
     try:
-        txt = p.read_text(encoding="utf-8", errors="replace")[-16000:]
+        return p.read_text(encoding="utf-8", errors="replace")[-chars:]
     except OSError:
-        return None
-    hits = _RE_SYNC_GATE_FAIL.findall(txt)
+        return ""
+
+
+_RE_SPEED_SUMMARY = re.compile(r"FAILED: (\d+)/(\d+) correctness checks; .*?; (\d+) failed \(clearly slower than [^)]*\), "
+                               r".*?(\d+) not measured; (\d+) uncaught errors")
+
+
+def _speed_verdict(text: str) -> bool:
+    """Did the speed gate itself find a screen clearly slower than origin/main, with nothing else wrong in the run?
+    Read from its closing line. Anything else that makes it exit non-zero (the browser would not start, a check of
+    its own failed, an uncaught error, a screen it could not time, no baseline to compare with) is not that verdict."""
+    hits = _RE_SPEED_SUMMARY.findall(text or "")
+    if not hits:
+        return False
+    passed, total, slower, unmeasured, uncaught = (int(x) for x in hits[-1])
+    return passed == total and slower > 0 and unmeasured == 0 and uncaught == 0
+
+
+def _extract_failed_sync_gate(log_path_str: str) -> tuple[str, str] | None:
+    """Return (repo_key, rel_script) from the tail of a failed sync_app.py lead log, or None."""
+    hits = _RE_SYNC_GATE_FAIL.findall(_log_tail(log_path_str))
     if not hits:
         return None
     return hits[-1][0], hits[-1][1]
+
+
+def _run_sync_gate(site: Path, app: Path, repo_k: str, rel_k: str, *, timeout_s: int = 240) -> tuple[str, str]:
+    """One release gate of sync_app.py run by itself on the trees `site` / `app`, the way sync_app.py runs it.
+    Returns (verdict, the end of its output): "pass", "fail", "missing" (the script is not in this tree) or "skip"
+    (it could not be run: no Node.js, could not start, over its time limit)."""
+    # The name was read from a step's log, which also holds whatever the gates printed: only a check under build/.
+    if repo_k not in ("isabi", "isabi-app") or not _GATE_SCRIPT_RE.match(rel_k) or ".." in rel_k:
+        return "skip", f"{repo_k}/{rel_k} is not a check under build/"
+    target = app if repo_k == "isabi-app" else site
+    script = target / rel_k
+    if not script.is_file():
+        return "missing", f"{repo_k}/{rel_k} is not in this tree"
+    if rel_k.endswith(".py"):
+        interp, env = sys.executable, dict(os.environ)
+    else:
+        try:
+            import sync_app as _sa  # noqa: PLC0415
+            node_rt = _sa._node_runtime()
+        except Exception:
+            node_rt = None
+        if node_rt is None:
+            node_exe = shutil.which("node")
+            if not node_exe:
+                return "skip", "no Node.js on this PC"
+            node_rt = (node_exe, dict(os.environ))
+        interp, env = node_rt[0], dict(node_rt[1])
+    env.update(ISABI_ROOT=str(site), ISABI_APP_SRC=str(app), ISABI_SYNC_IN_PROGRESS="1", PYTHONDONTWRITEBYTECODE="1")
+    if rel_k == "build/verify_public_names.py":
+        env["ISABI_NAMES_REQUIRE_REPO"] = "1"
+    try:
+        chk = subprocess.run([interp, str(script)], cwd=str(target), env=env, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=timeout_s, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "skip", f"{repo_k}/{rel_k} could not be run alone ({type(exc).__name__})"
+    return ("pass" if chk.returncode == 0 else "fail"), ((chk.stdout or "") + (chk.stderr or ""))[-4000:]
 
 
 def _isolate_sync_gate_culprit(cwd: Path, app: Path, entries: list[dict], repo_k: str, rel_k: str) -> str:
@@ -3299,16 +3735,10 @@ def _isolate_sync_gate_culprit(cwd: Path, app: Path, entries: list[dict], repo_k
         _run(["-c", "core.autocrlf=false", "worktree", "add", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"], cwd, check=True, timeout=180)
         _run(["-c", "core.autocrlf=false", "worktree", "add", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"], app, check=True, timeout=180)
         base_ver = shell_ver_of(_blob(wt_app, "HEAD:sw.js")) or "19.6.1"
-        try:
-            import sync_app as _sa  # noqa: PLC0415
-            node_rt = _sa._node_runtime()
-        except Exception:
-            node_rt = None
-        if node_rt is None:
-            import shutil as _shutil  # noqa: PLC0415
-            node_exe = _shutil.which("node")
-            if node_exe:
-                node_rt = (node_exe, dict(os.environ))
+        # Plain main first. A gate that fails here with no change at all (a red main, something this bare worktree
+        # lacks) would "fail alone" for whichever change is tried first: then running it alone tells nothing.
+        if _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0] not in ("pass", "missing"):
+            return ""
         for cand in reversed(entries):
             _run(["merge", "--abort"], wt_site, check=False)
             _run(["merge", "--abort"], wt_app, check=False)
@@ -3316,69 +3746,301 @@ def _isolate_sync_gate_culprit(cwd: Path, app: Path, entries: list[dict], repo_k
             _run(["reset", "--hard", "-q", f"{RL.REMOTE}/main"], wt_app, check=True)
             ok, _why, _br, _am = _merge_entry(wt_site, wt_app, cand, base_ver, [])
             if not ok:
-                return cand["id"]
-            target_repo = wt_app if repo_k == "isabi-app" else wt_site
-            script_path = target_repo / rel_k
-            if not script_path.is_file():
-                continue
-            if rel_k.endswith(".py"):
-                interp = sys.executable
-                env = dict(os.environ)
-            else:
-                if node_rt is None:
-                    return ""
-                interp, base_node_env = node_rt
-                env = dict(base_node_env)
-            env["ISABI_ROOT"] = str(wt_site)
-            env["ISABI_APP_SRC"] = str(wt_app)
-            env["ISABI_SYNC_IN_PROGRESS"] = "1"
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
-            if rel_k == "build/verify_public_names.py":
-                env["ISABI_NAMES_REQUIRE_REPO"] = "1"
-            try:
-                chk = subprocess.run([interp, str(script_path)], cwd=str(target_repo), env=env,
-                                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                     timeout=240, stdin=subprocess.DEVNULL)
-            except (OSError, subprocess.SubprocessError):
+                return ""  # it does not merge alone here (another base version, a slow compile): the gate judged nothing
+            verdict = _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0]
+            if verdict == "skip":
                 return ""
-            if chk.returncode != 0:
-                return cand["id"]
+            if verdict == "fail":
+                # Twice, like every failure a change is left out for; once and not again tells nothing.
+                return cand["id"] if _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0] == "fail" else ""
     except (BatchError, OSError, subprocess.SubprocessError):
         return ""
     finally:
         for repo, wt in ((cwd, wt_site), (app, wt_app)):
             if wt.exists():
                 _run(["worktree", "remove", "--force", str(wt)], repo, check=False, timeout=120)
-        import shutil as _shutil  # noqa: PLC0415
-        _shutil.rmtree(tmp_root, ignore_errors=True)
+        shutil.rmtree(tmp_root, ignore_errors=True)
     return ""
 
 
-def _auto_drop_target(cwd: Path, app: Path, res: dict, batch: dict) -> tuple[str, str] | None:
-    """Pick (entry_id, reason) to auto-drop after a pre-deploy lead failure, or None if not safe."""
+def _pick_peel(units: list[list[dict]]) -> list[list[dict]]:
+    """Which groups of a failing batch are set aside first (`units`: _share_groups, two or more; at least one stays).
+      1. a change that a leader left out for a failed gate before and that came back (`suspect`, see join);
+      2. a change that was set aside with others when an earlier batch then passed (`probeHint`): the cause was
+         among them;
+      3. otherwise the batch itself, from the back: the last change, and the later half once there are four or more,
+         so a batch of six is settled in three rounds at most, not five.
+    Of the first kind found, the later half goes (one when there are fewer than four)."""
+    def rank(u: list[dict]) -> int:
+        return 2 if any(e.get("suspect") for e in u) else 1 if any(e.get("probeHint") for e in u) else 0
+
+    top = max(rank(u) for u in units)
+    pool = [u for u in units if rank(u) == top]
+    n = len(pool) // 2 if len(pool) >= 4 else 1  # noqa: PLR2004
+    return pool[len(pool) - n:]
+
+
+def _check_on_main(cwd: Path, app: Path, batch: dict, res: dict, alone_gate: tuple[str, str] | None) -> str:
+    """One change (or one stack) is left in the batch and a check it did not name still fails. Before it is blamed:
+    the same check on main alone, in these worktrees (same PC, same data, same browser), twice at most.
+    "pass" = main is sound, so the change answers for the failure; "fail" = main fails it too, both times: nobody
+    is blamed; "unknown" = the check cannot be run on main here, or did not start or finish there: that says
+    nothing, and the caller blames nobody on it.
+    `alone_gate`: a sync_app.py gate that was seen to fail when run by itself on the batch. A sync failure that only
+    shows inside sync_app.py has none: run alone it would pass on main whatever main is like, which proves nothing.
+    While this runs the batch file says so (`baseline`, see _trees_off): the trees are main, not the batch, until the
+    caller rebuilds the batch (drop) or gives it up (abort)."""
+    step, key = str(res.get("step") or ""), str(res.get("key") or "")
+    unit = None
+    if step in ("main", "gates"):
+        unit = next((dict(u) for u in _lead_units(cwd, app, batch) if u["key"] == key), None)
+        if unit is None:
+            return "unknown"
+    elif not alone_gate:
+        return "unknown"
+    base = batch.get("base") or {}
+    if not (base.get("app") and base.get("site") and batch.get("branch")):
+        return "unknown"
+    _write_local_json(cwd, BATCH_FILE, dict(batch, baseline={"key": key, "at": RL._iso(RL._now())}))
+    _run(["clean", "-fdq", "--", SITE_GENERATED_DIR], cwd, check=False)
+    for repo, sha in ((cwd, base["site"]), (app, base["app"])):
+        _run(["merge", "--abort"], repo, check=False)
+        _run(["reset", "--hard", "-q"], repo)
+        _run(["checkout", "-q", "--no-track", "-B", batch["branch"], sha], repo)
+    holder = str(batch.get("holder") or "")
+    if unit is not None and unit.get("gate"):
+        where, _sep, cmd = unit["gate"].partition(":")
+        script = (cmd.split() + ["", ""])[1].replace("\\", "/")
+        if script and not ((cwd if where.strip().lower() == "isabi" else app) / script).is_file():
+            return "pass"  # the gate is not on main: it came with this change, so main cannot fail it
+        try:
+            unit["cwd"], unit["argv"] = _gate_command(unit["gate"], cwd, app)
+        except BatchError:
+            return "unknown"
+    logs = RL.git_dir(cwd) / LEAD_LOG_DIR
+    logs.mkdir(exist_ok=True)
+    tag = (batch.get("shell") or batch["lockId"][:8]).replace(".", "_")
+    for attempt in (1, 2):
+        if unit is not None:
+            log = logs / f"{tag}-main-alone-{attempt}-{re.sub(r'[^A-Za-z0-9]+', '-', key)[:50].strip('-')}.log"
+            rc = _lead_exec(unit, log, _lead_env(holder), cwd)
+            if rc in (-2, -9):  # could not start, or ran out of time: main was not judged
+                return "unknown"
+            if rc == 0:
+                return "pass"
+        else:
+            verdict = _gate_alone(cwd, app, alone_gate[0], alone_gate[1], holder=holder, tag=f"{tag}-main-alone-{attempt}")[0]
+            if verdict == "missing":  # the gate came with this change: main cannot fail it
+                return "pass"
+            if verdict == "skip":
+                return "unknown"
+            if verdict == "pass":
+                return "pass"
+    return "fail"
+
+
+def _pc_offline(cwd: Path) -> bool:
+    """Can this PC not reach the repository right now? Asked of the network itself, never read from a step's output:
+    some gates switch their browser offline on purpose and print exactly that when they fail."""
+    try:
+        RL._fetch_main(cwd)
+    except RL.LockError as exc:
+        return _is_net_error(str(exc))
+    return False
+
+
+def _main_red_note(cwd: Path, app: Path) -> str:
+    """Why drive --auto-drop leads nothing right now ("" = nothing stands in the way): a check failed on main itself
+    (_auto_recover wrote MAIN_RED_FILE) less than MAIN_RED_HOLD_MIN minutes ago and neither main has moved since.
+    Every batch would stop at that same check. Cleared here when a main moves or the time is up."""
+    rec = _local_json(cwd, MAIN_RED_FILE)
+    if not rec:
+        return ""
+    at = RL._parse_iso(str(rec.get("at") or ""))
+    try:
+        for repo in (cwd, app):
+            RL._fetch_main(repo)
+        now = {"site": _out(["rev-parse", f"{RL.REMOTE}/main"], cwd), "app": _out(["rev-parse", f"{RL.REMOTE}/main"], app)}
+    except RL.LockError:
+        return ""
+    age_min = (RL._now() - at).total_seconds() / 60 if at else MAIN_RED_HOLD_MIN
+    if age_min >= MAIN_RED_HOLD_MIN or age_min < 0 or now != {"site": rec.get("site"), "app": rec.get("app")}:
+        _write_local_json(cwd, MAIN_RED_FILE, None)
+        return ""
+    return (f"{rec.get('label') or 'a shared check'} failed on main itself {age_min:.0f} min ago (no waiting change in the "
+            f"tree) and main has not moved since: fix main or this PC first. drive --auto-drop leads nothing for "
+            f"{MAIN_RED_HOLD_MIN - age_min:.0f} min more (to try at once, delete {RL.git_dir(cwd) / MAIN_RED_FILE}).")
+
+
+def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: bool) -> tuple[str, str] | None:
+    """drive --auto-drop, after a batch stopped before its deploy. Returns ("again", "") = something was done, lead
+    the batch again; ("stop", why) = stop driving; None = nothing safe to do here (drive reports what lead said).
+
+    Nobody is left out on a guess (owner 2026-11-30; before, the last-merged change of a failing batch was dropped).
+    A change is left out only on one of these: it alone named the gate that failed; the check fails with it alone on
+    main and passes on main without it; the check fails twice with it in the batch and passes with only it taken
+    away; or it is alone in the batch and the same check passes on main. Everything else leaves nobody out:
+      1. A command that could not be started, or a PC that cannot reach the repository: that is the PC. drive stops
+         with the batch intact (offline: after one more try).
+      2. Any other failure is first seen twice on the same batch. lead already runs a failed suite again. A
+         sync_app.py gate is run again by itself: it fails (`aloneFails`: from then on the gate alone is a fair test);
+         it passes: the step is run again, FLAKE_RERUNS_PER_BATCH times at most, after which it is a failure that only
+         shows inside sync_app.py and only the whole step is a fair test. The speed gate runs by itself in sync_app.py
+         and reads a slow screen three times: once is enough. Anything else is run again once.
+      3. A sync_app.py gate is tried on each change by itself on main (_isolate_sync_gate_culprit): the one that fails
+         it alone, while plain main passes it, is left out.
+      4. Otherwise part of the batch is set aside, quietly, and the rest is tried again (_pick_peel, _peel). It still
+         fails: the part set aside was not the cause and simply waits. It passes: lead settles it on the spot
+         (_probe_answered), leaving a change out only when it was the one thing taken away.
+      5. One change left: the check is run on main alone (_check_on_main; the speed gate times main beside the batch
+         itself). Main passes: the change is left out. Main fails too: nobody is, the batch goes back to the line and
+         drive holds off (_main_red_note). Main cannot be judged: nobody is, the batch goes back, and the change is
+         held (_hold_order): the line goes on past it, and it is taken again beside another change, where the batch
+         can tell them apart.
+    A failure that ran out of time, and a speed gate that failed without giving its verdict, never single a change out
+    by passing without it (`confirmed` False): a loaded PC, or a tree with no screen change, passes the same way."""
     step = str(res.get("step") or "")
     if step not in ("gates", "main", "sync"):
         return None
+    batch, lock = _leading(cwd)
     entries = list(batch.get("entries") or [])
-    if not entries:
+    if RL.last_deploy(lock) or not entries:
         return None
-    culprit = str(res.get("culprit_id") or "").strip()
+    ids = [e["id"] for e in entries]
     key = str(res.get("key") or step)
-    if culprit and any(e.get("id") == culprit for e in entries):
-        return culprit, f"{key} failed"
-    if len(entries) == 1:
-        sync_gate = _extract_failed_sync_gate(str(res.get("log") or "")) if step == "sync" else None
-        lbl = f"{sync_gate[0]}/{sync_gate[1]}" if sync_gate else key
-        return str(entries[0]["id"]), f"{lbl} failed"
-    if step == "sync":
-        sync_gate = _extract_failed_sync_gate(str(res.get("log") or ""))
-        if sync_gate:
-            repo_k, rel_k = sync_gate
-            iso_id = _isolate_sync_gate_culprit(cwd, app, entries, repo_k, rel_k)
-            if iso_id:
-                return iso_id, f"{repo_k}/{rel_k} failed (isolated)"
-            return str(entries[-1]["id"]), f"{repo_k}/{rel_k} failed in combined batch; dropped last-merged change"
-    return str(entries[-1]["id"]), f"{key} failed in combined batch; dropped last-merged change"
+
+    def leave_out(entry_id: str, reason: str) -> tuple[str, str]:
+        say(f"[drive] auto-drop {entry_id}: {reason}")
+        drop(cwd, entry_id, reason=reason, reset=True, quiet=quiet)
+        _log_event("left_out", batch, key=key, ids=[entry_id], leftOut=[entry_id], note=reason)
+        return "again", ""
+
+    # The PC first: a command that cannot start, or no way to the repository, is nobody's failure, not even the
+    # failure of the change that named the gate.
+    if res.get("no_start"):
+        return "stop", (f"batch stopped at {key}: its command could not be started on this PC (log: {res.get('log')}). That is "
+                        "the PC, not a change: nobody was left out and the batch is intact, with the lock held. Fix it, then "
+                        "run drive again.")
+    offline = _pc_offline(cwd)
+    culprit = str(res.get("culprit_id") or "").strip()
+    if culprit in ids and not offline:
+        return leave_out(culprit, f"{key} failed")
+
+    tail = _log_tail(str(res.get("log") or ""))
+    slow = _RE_SYNC_GATE_SLOW.findall(tail) if step == "sync" else []
+    failed = _RE_SYNC_GATE_FAIL.findall(tail) if step == "sync" else []
+    timed_out = bool(slow) or "(over its time limit)" in str(res.get("message") or "")
+    gate = tuple(slow[-1]) if slow else tuple(failed[-1]) if failed else None
+    label = f"{gate[0]}/{gate[1]}" if gate else key
+    sig = f"sync:{label}" if gate else key
+    # The speed gate's own verdict (not a crash of it, which prints the same ERROR line in sync_app.py): it ran by
+    # itself, timed origin/main beside the batch, and read each slow screen twice more before counting it.
+    speed = bool(gate) and gate[1] == SPEED_GATE_REL and not timed_out and _speed_verdict(tail)
+    # The speed gate passes at once on a tree with no screen change, so a run of it on main compares nothing.
+    runs_alone = bool(gate) and gate[1] not in _NOT_ALONE_GATES
+    main_fair = runs_alone and gate[1] != SPEED_GATE_REL
+    holder = str(batch.get("holder") or "")
+    tag = (batch.get("shell") or batch["lockId"][:8]).replace(".", "_")
+    probe = dict(batch.get("probe") or {})
+    seen = probe.get("seen") or {}
+    same = (seen.get("sig"), seen.get("ids")) == (sig, ids)
+    count = int(seen.get("count") or 0) if same else 0
+    flakes = int(seen.get("flakes") or 0) if same else 0
+    alone_fails = bool(seen.get("aloneFails")) if same else False
+    why_again = ""
+    if offline:
+        count += 1
+        if count >= 2:  # noqa: PLR2004
+            return "stop", (f"batch stopped at {label} twice while this PC could not reach the repository (offline): no "
+                            "change was left out and the batch is intact, with the lock held. Run drive again once the "
+                            "network is back.")
+        why_again = "this PC cannot reach the repository"
+    elif step != "sync" and retries >= 1:
+        count += 2  # lead ran it a second time before it stopped
+    elif speed:
+        count, alone_fails = 2, True
+    elif runs_alone and not timed_out:
+        verdict = _gate_alone(cwd, app, gate[0], gate[1], holder=holder, tag=f"{tag}-again")[0]
+        if verdict == "fail":
+            count, alone_fails = 2, True
+        elif verdict == "pass":
+            flakes += 1
+            count = 2 if flakes > FLAKE_RERUNS_PER_BATCH else 0  # noqa: PLR2004
+            why_again = "it passes when run alone on this same batch"
+        else:
+            count += 1
+            why_again = "it could not be run alone"
+    else:
+        count += 1
+        why_again = "it ran out of time" if timed_out else "seen once"
+    probe["seen"] = {"sig": sig, "ids": ids, "count": count, "flakes": flakes, "aloneFails": alone_fails}
+    if count < 2:  # noqa: PLR2004
+        if probe.get("peeled") and probe.get("sig") == sig:
+            # The check was now seen to fail WITHOUT the changes set aside as well. Should it pass on the next run,
+            # that pass no longer singles them out: they are marked to go first next time, nobody is left out.
+            probe["confirmed"] = False
+        _write_local_json(cwd, BATCH_FILE, dict(batch, probe=probe))
+        say(f"[drive] {label} failed ({why_again}): running the step again before anything is decided")
+        _log_event("retry", batch, key=key, sig=sig, note=why_again)
+        return "again", ""
+
+    was_aside = list(probe.get("peeled") or []) if probe.get("sig") == sig else []
+    cleared = list(probe.get("cleared") or []) if probe.get("sig") == sig else []
+    if was_aside:
+        for e in was_aside:  # not the cause: no longer first in turn to be set aside
+            _set_fields(cwd, e["id"], {"probeHint": None}, only_if=lambda x: x.get("state") == "waiting" and x.get("probeHint"))
+        cleared += [e["id"] for e in was_aside]
+        say(f"[drive] {label} still fails without {', '.join(e['id'] for e in was_aside)}: not the cause, still waiting")
+        _log_event("cleared", batch, sig=sig, ids=[e["id"] for e in was_aside])
+    hint_only = timed_out or (bool(gate) and gate[1] == SPEED_GATE_REL and not speed)
+    probe = {"sig": sig, "label": label, "confirmed": not hint_only, "aloneFails": alone_fails, "peeled": [], "units": 0,
+             "cleared": cleared, "seen": probe["seen"]}
+
+    # Only a gate seen to fail by itself on the batch: one that fails inside sync_app.py alone says nothing by itself.
+    if gate and alone_fails and gate[1] not in _NON_ISOLATABLE_GATES and len(entries) > 1:
+        iso_id = _isolate_sync_gate_culprit(cwd, app, entries, gate[0], gate[1])
+        if iso_id:
+            return leave_out(iso_id, f"{label} failed (isolated)")
+    units = _share_groups(cwd, app, entries)
+    if len(units) == 1:
+        if speed:
+            on_main, how = "pass", " (the speed gate times main beside it)"
+        else:
+            on_main, how = _check_on_main(cwd, app, batch, res, gate if (alone_fails and main_fair) else None), " (main passes it alone)"
+        if on_main == "pass":
+            return leave_out(units[0][-1]["id"], f"{label} failed{how}")
+        base = batch.get("base") or {}
+        mark = {"sig": sig, "label": label, "at": RL._iso(RL._now()), "site": base.get("site"), "app": base.get("app")}
+        if on_main == "fail":
+            _write_local_json(cwd, MAIN_RED_FILE, mark)
+            _log_event("main_red", batch, key=key, sig=sig, ids=ids)
+            abort(cwd, quiet=True)
+            return "stop", (f"{label} fails on main itself (run twice in this worktree with no waiting change in the tree), "
+                            f"so no change was left out: {', '.join(ids)} went back to the line and the release lock is "
+                            f"free. Fix main or this PC first; drive --auto-drop leads nothing for {MAIN_RED_HOLD_MIN} min "
+                            "unless a main moves.")
+        until = RL._iso(RL._now() + dt.timedelta(minutes=ALONE_HOLD_MIN))
+        for e in entries:
+            # Held (_hold_order): passed over, then taken beside a change it has not failed with yet, where it is set
+            # aside first (probeHint) and the batch can tell them apart.
+            failed_with = sorted(set((e.get("hold") or {}).get("with") or []) | set(cleared) | (set(ids) - {e["id"]}))
+            _set_fields(cwd, e["id"], {"probeHint": {"sig": sig, "at": mark["at"]},
+                                       "hold": {"until": until, "sig": sig, "label": label, "with": failed_with,
+                                                "by": holder, "at": mark["at"]}},
+                        only_if=lambda x: x.get("state") == "waiting")
+        say(f"[drive] {label} failed twice for {', '.join(ids)} alone and cannot be compared with main here: nobody is left "
+            f"out. Held: the line goes on past it, and it is led again beside another change (alone at {until} at the latest)")
+        _log_event("held", batch, key=key, sig=sig, ids=ids)
+        abort(cwd, quiet=True)
+        return "next", ""
+    picked = _pick_peel(units)
+    aside = [e for u in picked for e in u]
+    probe.update(peeled=[_slim(e) for e in aside], units=len(picked))
+    say(f"[drive] {label} failed for the batch as a whole: setting aside {', '.join(e['id'] for e in aside)} (still "
+        "waiting, nothing decided) and trying the rest")
+    _log_event("set_aside", batch, key=key, sig=sig, ids=[e["id"] for e in aside])
+    _peel(cwd, [e["id"] for e in aside], probe=probe, quiet=quiet)
+    return "again", ""
 
 
 def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None, batches: int = 0,
@@ -3386,7 +4048,8 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
           retries: int = 1, auto_drop: bool = False, quiet: bool = False) -> tuple[str, str]:
     """Lead batch after batch until the line is empty: the lock never sits free while changes wait. One driver session
     per line is enough; any other session still leads when its own turn comes (the lock decides). With `auto_drop=True`,
-    pre-deploy gate failures leave out only the offending (or last-merged) change and carry on. Returns:
+    a failure before the deploy leaves out only the change shown to cause it, and nobody when none is (_auto_recover),
+    and drive carries on. Returns:
     EMPTY    nothing is waiting any more
     DONE     --batches N reached
     WAITING  another session has been releasing for wait_s (run drive again)
@@ -3419,6 +4082,11 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
         try:
             lock_sha, lock = RL.read_remote_lock(cwd)
             own = _own_batch(cwd, lock_sha, lock)
+            if own and own[0] == "LEADER" and auto_drop and _trees_off(_local_json(cwd, BATCH_FILE) or {}):
+                # A command that rewrites the trees was cut off (_trees_off): they are not the batch on record.
+                say(f"[drive] {_trees_off(_local_json(cwd, BATCH_FILE) or {})}: giving the batch back to the line")
+                abort(cwd, quiet=quiet)
+                continue
             if own and own[0] != "LEADER":
                 if own[0] == "HALF_FORMED" and auto_drop:
                     say("[drive] clearing dead HALF_FORMED batch before continuing")
@@ -3448,6 +4116,14 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     say(f"[drive] {len(waiting)} waiting; another session is releasing: {RL.describe(lock)}")
                     _sleep(max(0, poll_s))
                     continue
+                if not _hold_order(waiting):
+                    until = min(str((e.get("hold") or {}).get("until") or "") for e in waiting)
+                    return "EMPTY", (f"{len(waiting)} waiting, none can be led now: each failed a shared check twice with "
+                                     "nothing to compare it with (nobody was left out; see status) and is held until another "
+                                     f"change waits beside it, or {until} at the latest. {tally()}.")
+                red = _main_red_note(cwd, app) if auto_drop else ""
+                if red:
+                    return "FAILED", f"{red} {len(waiting)} waiting; {tally()}."
                 say(f"[drive] {len(waiting)} waiting and nothing is releasing: leading the next batch "
                     f"(up to {batch_cap(max_changes, len(waiting)) or 'all'} changes)")
         except RL.LockError as exc:
@@ -3486,17 +4162,16 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
         else:
             if auto_drop and auto_drops < MAX_AUTO_DROPS_PER_BATCH:
                 try:
-                    batch_now, lock_now = _leading(cwd)
-                    if not RL.last_deploy(lock_now):
-                        target = _auto_drop_target(cwd, app, res, batch_now)
-                        if target:
-                            drop_id, drop_reason = target
-                            auto_drops += 1
-                            say(f"[drive] auto-drop {drop_id}: {drop_reason}")
-                            drop(cwd, drop_id, reason=drop_reason, reset=True, quiet=quiet)
-                            continue
+                    did = _auto_recover(cwd, app, res, retries=retries, say=say, quiet=quiet)
                 except RL.LockError:
-                    pass
+                    did = None
+                if did and did[0] in ("again", "next"):  # next: that batch went back to the line, on to another
+                    auto_drops = 0 if did[0] == "next" else auto_drops + 1
+                    continue
+                if did:
+                    capped = _cap_lock_ttl_on_predeploy_fail(cwd, step=str(res.get("step") or ""))
+                    note = f" (lock TTL capped to {capped} min)" if capped is not None else ""
+                    return "FAILED", f"{did[1]}{note} {tally()}."
             capped = _cap_lock_ttl_on_predeploy_fail(cwd, step=str(res.get("step") or ""))
             msg = str(res.get("message") or "lead failed")
             if capped is not None:
@@ -3581,7 +4256,11 @@ def _print_status(st: dict) -> None:
         elif _is_stale(e):
             where = f"STALE: no sign of its session for {STALE_AFTER_MIN // 60} h; skipped until it joins again"
         else:
-            where = "waiting" + (f" (its session is quiet: kept in line by {e['drivenBy']})" if e.get("drivenBy") else "")
+            where = ("waiting" + (f" (its session is quiet: kept in line by {e['drivenBy']})" if e.get("drivenBy") else "")
+                     + (" (--solo: ships in a batch of its own)" if e.get("solo") else "")
+                     + ((f" (HELD until {(e.get('hold') or {}).get('until')}: {(e.get('hold') or {}).get('label')} failed twice "
+                         "with nothing to compare it with; nobody was left out, and it is led again beside another change)")
+                        if _held(e) else ""))
         print(f"  {i}. [{e['id']}] {e.get('summary')} ({e.get('holder')}; {_parts_text(e)}): {where}")
 
 
@@ -3595,6 +4274,9 @@ def _add_ship_args(p: argparse.ArgumentParser) -> None:
                    help='a gate this change needs on the batch, e.g. "isabi-app: node build/verify_x.mjs" (repeatable)')
     p.add_argument("--force", action="store_true",
                    help="replace an entry for the same branch that another session joined (only when the owner says so)")
+    p.add_argument("--solo", action="store_true",
+                   help="ship this change in a batch of its own (a risky migration: what goes live, and what a rollback "
+                        "takes back, is this change alone); it costs the line one whole batch, so not for ordinary changes")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3661,7 +4343,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="also ship waiting changes whose session has gone quiet (STALE); only on the owner's word, each time")
     dv.add_argument("--retries", type=int, default=1)
     dv.add_argument("--auto-drop", action="store_true",
-                    help="automatically drop the offending (or last-merged) change on a pre-deploy gate failure and keep driving")
+                    help="on a failure before the deploy, find the change that causes it and leave only that one out, then "
+                         "keep driving: a failure is first seen twice, changes are set aside quietly to narrow it down, "
+                         "and a check that fails on main itself leaves nobody out")
     args = ap.parse_args(argv)
     if getattr(args, "wait", 0) < 0 or getattr(args, "wait", 0) > 3600:  # noqa: PLR2004
         ap.error("--wait must be 0 to 3600 seconds")
@@ -3681,7 +4365,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "ship":
             state, msg, _batch = ship(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                                       site_branch=args.site_branch, gates=args.gate, version=args.version, wait_s=args.wait,
-                                      force=args.force, max_changes=args.max_changes)
+                                      force=args.force, max_changes=args.max_changes, solo=args.solo)
             print(f"RESULT: {state}: {msg}")
             if state == "WAITING":
                 if not args.no_keepalive:
@@ -3696,7 +4380,7 @@ def main(argv: list[str] | None = None) -> int:
             return 3 if state in ("LEFT_OUT", "GONE", "HALF_FORMED") else 0
         elif args.cmd == "join":
             entry = join(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
-                         site_branch=args.site_branch, gates=args.gate, force=args.force)
+                         site_branch=args.site_branch, gates=args.gate, force=args.force, solo=args.solo)
             if not args.no_keepalive and entry.get("state") == "waiting" and _spawn_keepalive(cwd, entry["id"]):
                 print(f"Background heartbeat active for {entry['id']} (stays fresh past 3 h).")
         elif args.cmd == "wait":
