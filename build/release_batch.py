@@ -5020,16 +5020,29 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                 if lost:
                     led = _local_json(cwd, LEAD_FILE) or {}
                     lost_name = f"v{lost.get('shell')}" if lost.get("shell") else "(no shell change)"
-                    if led.get("lockId") == lost.get("lockId") and "deploy" in (led.get("done") or []):
-                        return "FAILED", (f"this worktree has batch {lost_name} on record, deployed from here, and its release "
-                                          "lock is gone: live may be ahead of main. Check live against main (release_lock.py "
-                                          f"status), push or deploy again as needed, then run abort here. {tally()}.")
-                    say(f"[drive] batch {lost_name} on record here lost its release lock before it deployed "
+                    if lock_sha and lock.get("lockId") == lost.get("lockId"):
+                        # The lock is still this batch's, but this worktree no longer reads as its holder (its token
+                        # file was lost): clearing the record would leave a lock nobody tracks.
+                        return "FAILED", (f"batch {lost_name} on record here still has its release lock ({RL.describe(lock)}), "
+                                          "but this worktree no longer holds the lock's token. Wait for the lock to run out, "
+                                          f"or release it by hand (release_lock.py release --force), then run abort here. {tally()}.")
+                    led_done = (led.get("done") or []) if led.get("lockId") == lost.get("lockId") else []
+                    if "deploy" in led_done and "push:site" not in led_done:
+                        # Deployed and not (all) pushed. Once push:site is done everything is on main and only `done`
+                        # was missing: that record is safe to clear.
+                        return "FAILED", (f"this worktree has batch {lost_name} on record, deployed from here and not pushed, "
+                                          "and its release lock is gone: live may be ahead of main. Check live against main "
+                                          f"(release_lock.py status), push or deploy again as needed, then run abort here. {tally()}.")
+                    how = "after it was pushed to main" if "push:site" in led_done else "before it deployed"
+                    say(f"[drive] batch {lost_name} on record here lost its release lock {how} "
                         f"({RL.describe(lock) if lock_sha else 'nobody holds it now'}): clearing the record; its changes "
                         "are in the line")
-                    _log_event("lost_lock", lost, ids=[e.get("id") for e in lost.get("entries") or []])
                     abort(cwd, quiet=True)
                     _write_local_json(cwd, LEAD_FILE, None)
+                    if _local_json(cwd, BATCH_FILE):   # the file could not be removed: never round and round on it
+                        return "FAILED", (f"the record of batch {lost_name}, whose release lock is gone, could not be removed "
+                                          f"({RL.git_dir(cwd) / BATCH_FILE}): delete that file, then run drive again. {tally()}.")
+                    _log_event("lost_lock", lost, ids=[e.get("id") for e in lost.get("entries") or []])
                     continue
             if not own:
                 if stopped_sessions:

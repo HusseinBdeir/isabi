@@ -1412,12 +1412,38 @@ def main() -> int:  # noqa: PLR0915
         check(st_ld == "FAILED" and "live may be ahead of main" in msg_ld and bf.exists()
               and V.entry(S[0], lz["id"]).get("state") == "waiting" and RL.read_remote_lock(S[0]) == ("", {}),
               "a batch on record that had deployed and lost its lock is never cleared by drive: it stops and says what to check")
+        # another session holds the line now (the case met in production): its lock and its marks are not touched
+        other_lk = quiet(RL.acquire, S[1], holder="session 2", purpose="releasing", ttl_min=60)
         lead_f.write_text(json.dumps({"lockId": "a-lock-that-is-gone", "done": ["sync"]}), encoding="utf-8")
         l_lost = log_len()
+        st_lo, _m, out_lo = driven(wait_s=0)
+        now_lk = RL.read_remote_lock(S[0])[1]
+        check(st_lo == "WAITING" and "lost its release lock before it deployed" in out_lo and "lost_lock" in events(l_lost)
+              and not bf.exists() and not lead_f.exists() and now_lk.get("lockId") == other_lk["lockId"]
+              and V.entry(S[0], lz["id"]).get("state") == "waiting",
+              "a batch on record that lost its lock before its deploy is cleared by drive --auto-drop; the session that "
+              "holds the line now keeps its lock")
+        quiet(RL.release, S[1])
+        # everything was pushed and only `done` was missing: safe to clear too
+        bf.write_text(json.dumps({"lockId": "a-lock-that-is-gone", "holder": "driver", "branch": "release/batch-gone",
+                                  "version": "19.6.990", "shell": "19.6.990", "base": {}, "entries": []}), encoding="utf-8")
+        lead_f.write_text(json.dumps({"lockId": "a-lock-that-is-gone", "done": ["sync", "commit", "deploy", "push:app", "push:site"]}),
+                          encoding="utf-8")
         st_lc, _m, out_lc = driven()
-        check(st_lc == "EMPTY" and "lost its release lock before it deployed" in out_lc and "lost_lock" in events(l_lost)
+        check(st_lc == "EMPTY" and "after it was pushed to main" in out_lc
               and V.entry(S[0], lz["id"]).get("state") == "shipped" and not bf.exists(),
-              "a batch on record that lost its lock before its deploy is cleared by drive --auto-drop, which then leads the line")
+              "a batch on record that was pushed to main before it lost its lock is cleared too, and drive then leads the line")
+        # the lock is still that batch's, but this worktree lost its token: nothing is cleared
+        tok_lk = quiet(RL.acquire, S[1], holder="session 2", purpose="releasing", ttl_min=60)
+        bf.write_text(json.dumps({"lockId": tok_lk["lockId"], "holder": "driver", "branch": "release/batch-gone",
+                                  "version": "19.6.990", "shell": "19.6.990", "base": {}, "entries": []}), encoding="utf-8")
+        st_tk, msg_tk, _o = driven(wait_s=0)
+        kept_tk = bf.exists()
+        quiet(RL.release, S[1])
+        bf.unlink()
+        check(st_tk == "FAILED" and "no longer holds the lock's token" in msg_tk and kept_tk
+              and RL.read_remote_lock(S[0]) == ("", {}),
+              "a batch on record whose lock still stands, in a worktree that lost the lock's token, is not cleared")
 
         # 12s-3. entry tickets and passes kept by content (owner 2026-12-01): a change joins only after it passed the main
         # suite by itself on current main (preflight: no lock, nothing joined, nothing deployed); a batch that is that
