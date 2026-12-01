@@ -18,6 +18,9 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gates_set_aside  # noqa: E402  (build/gates_set_aside.py: the few gates that may wait while main is red)
+
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 ISABI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -116,6 +119,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_release_data_only.py", "python"),        # data-only release runs desktop suite against candidate bundle before commit
     ("isabi", "build/verify_speed_gate_wiring.py", "python"),        # the screen speed gate (SPEED_GATE below) runs on every sync
     ("isabi", "build/verify_sync_gate_retry.py", "python"),          # a gate that fails is run once more before it stops the sync; the speed gate never is
+    ("isabi", "build/verify_gates_set_aside.py", "python"),          # only a short named list of screen-layout gates can be set aside while main is red
     ("isabi-app", "build/verify_speed_verdict.mjs", "node"),         # the speed gate's fail / warn rules and its "nothing on screen changed" skip
     ("isabi-app", "build/verify_public_names.py", "python"),         # no real person's name in public /app/ or isabi files
     ("isabi-app", "build/verify_browser_slot.mjs", "node"),          # per-PC single-slot mutex for heavy headless browser suites
@@ -420,6 +424,13 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     if not os.path.isfile(script):
         return {"ok": True, "rc": 0, "gate": gate_id, "secs": 0.0, "skipped": True,
                 "stdout_lines": [f"SKIP: release gate {repo}/{rel} is not in this tree"], "stderr_lines": []}
+    aside = gates_set_aside.load().get(gate_id)
+    if aside:
+        # Fails on unchanged main and is one of the few gates that may wait (build/gates_set_aside.py): not run, said so.
+        return {"ok": True, "rc": 0, "gate": gate_id, "secs": 0.0, "skipped": True, "set_aside": True,
+                "stdout_lines": [f"SET ASIDE: release gate {repo}/{rel} is not run: it fails on unchanged main since "
+                                 f"{aside['since']} ({aside['why'] or 'no note'}); it is run again by {aside['until']} at the latest"],
+                "stderr_lines": []}
     env = dict(os.environ)
     if interp == "python":
         exe = sys.executable
@@ -521,16 +532,31 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
     if res.get("ok") or res.get("skipped"):
         return res
     first_secs = float(res.get("secs") or 0.0)
-    if res.get("no_retry") or gate_retries() <= 0 or first_secs > GATE_RETRY_MAX_FIRST_S or (stop is not None and stop.is_set()):
+
+    def held_back() -> dict:
+        # Failed once and not run again because the tier is stopping: marked, so that run_tier names the gate that
+        # failed for good and not this one (it might have passed its second run).
+        res["stopped_early"] = True
+        res["stderr_lines"] = list(res.get("stderr_lines") or []) + [
+            f"  ({repo}/{rel} was not run a second time: another gate of this tier had failed for good)"
+        ]
+        return res
+
+    if res.get("no_retry") or gate_retries() <= 0 or first_secs > GATE_RETRY_MAX_FIRST_S:
         if stop is not None:
             stop.set()
         return res
+    if stop is not None and stop.is_set():
+        return held_back()
     first_lines = [str(x) for x in (res.get("stderr_lines") or []) if str(x).strip()]
     first_head, first_tail = _quote_first_run(first_lines)
-    second_timeout = int(min(timeout_s, max(GATE_RETRY_MIN_SECOND_S, 3 * first_secs)))
+    # A browser gate first queues for this PC's one browser slot and that wait counts, so its second run keeps the
+    # whole limit (a second run cut off at 600 s behind another session's suite would end as a timeout, which names
+    # no failed gate). A script gate gets 600 s, or three times its first run when that is longer.
+    second_timeout = timeout_s if interp != "python" else int(min(timeout_s, max(GATE_RETRY_MIN_SECOND_S, 3 * first_secs)))
     with _GATE_RETRY_LOCK:
         if stop is not None and stop.is_set():   # another gate failed for good while this one waited its turn
-            return res
+            return held_back()
         again = _exec_gate(repo, rel, interp, second_timeout, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
         if not again.get("ok") and stop is not None:
             stop.set()
@@ -551,6 +577,10 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
 
 
 def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str, float] | None = None) -> None:
+    if res.get("set_aside") and telemetry is not None:
+        aside = telemetry.setdefault("setAsideGates", [])
+        if str(res.get("gate") or "") not in aside:
+            aside.append(str(res.get("gate") or ""))
     if res.get("skipped"):
         return
     g = str(res.get("gate") or "")
@@ -631,7 +661,10 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                     for idx, (repo, rel, interp) in ordered
                 }
                 results: list[dict | None] = [None] * len(items)
+                failures: list[dict] = []
                 for fut in concurrent.futures.as_completed(fut_to_idx):
+                    if fut.cancelled():
+                        continue
                     idx = fut_to_idx[fut]
                     res = fut.result()
                     _record_gate_res(telemetry, res, observed_pass)
@@ -639,8 +672,16 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                         tier_stop.set()
                         for pending in fut_to_idx:
                             pending.cancel()
-                        _emit_gate_result(res)
+                        failures.append(res)
                     results[idx] = res
+                if failures:
+                    # The gates still running end quickly once the tier is stopping (they start no second run), so
+                    # every failure is in hand here. The one named is a gate that failed for good; a gate that was
+                    # only held back from its second run is named when nothing else failed.
+                    final = next((r for r in failures if not r.get("stopped_early")), failures[0])
+                    if telemetry is not None:
+                        telemetry["failedGate"] = str(final.get("gate") or "")
+                    _emit_gate_result(final)
                 for res in results:
                     if res is not None:
                         _emit_gate_result(res)
@@ -1085,6 +1126,8 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
             tel_payload["failedGate"] = telemetry["failedGate"]
         if telemetry.get("flakyGates"):
             tel_payload["flakyGates"] = list(telemetry["flakyGates"])[:20]
+        if telemetry.get("setAsideGates"):
+            tel_payload["setAsideGates"] = list(telemetry["setAsideGates"])[:20]
         write_sync_telemetry(tel_payload)
 
 

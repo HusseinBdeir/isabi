@@ -351,7 +351,8 @@ def main() -> int:
                 check(rc14e == 2 and "wt/fresh-361" in err14e, "case14e-own-lock-without-a-batch-still-refuses", err14e)
                 _lock("v19.6.361", mine=False)
                 rc14f, err14f = _expect_exit2(dc.check_shell_version_claims, my_isabi, env=git_env)
-                check(rc14f == 2 and "already claimed" in err14f, "case14f-another-sessions-lock-still-refuses", err14f)
+                check(rc14f == 2 and "already claimed" in err14f and "wt/fresh-361" in err14f,
+                      "case14f-another-sessions-lock-still-refuses-branch-claim-too", err14f)
             finally:
                 rl.read_remote_lock, rl.held_by_me, rl.is_expired = orig_read, orig_mine, orig_exp
         finally:

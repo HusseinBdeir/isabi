@@ -27,6 +27,9 @@ import os
 import re
 import subprocess
 import sys
+import time
+
+real_sleep = time.sleep
 
 BUILD = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BUILD)
@@ -55,6 +58,7 @@ calls: list[str] = []
 timeouts: list[object] = []
 plan: list[object] = []          # per call: an exit code, or "timeout"
 per_script: dict[str, list[int]] = {}   # the pool tests: outcomes by script name (the last one repeats)
+naps: dict[str, list[float]] = {}       # the pool tests: real seconds each run of a script takes (the last one repeats)
 clock = {"now": 1000.0, "step": 1.0}
 FAIL_OUT = "ok    1 first\nFAIL  3 something\nERROR: release gate isabi-app/build/verify_other.mjs failed (exit 1) quoted by a gate\nsummary: 4/5 passed, 1 failed\n"
 
@@ -64,6 +68,9 @@ def fake_run(cmd, **kw):
     calls.append(name)
     timeouts.append(kw.get("timeout"))
     clock["now"] += clock["step"]
+    if name in naps:
+        seq_n = naps[name]
+        real_sleep(seq_n.pop(0) if len(seq_n) > 1 else seq_n[0])
     if name in per_script:
         seq = per_script[name]
         nxt = seq.pop(0) if len(seq) > 1 else seq[0]
@@ -80,6 +87,7 @@ def run_one(codes: list[object], *, step: float = 1.0, env: dict | None = None, 
     calls.clear()
     timeouts.clear()
     per_script.clear()
+    naps.clear()
     plan[:] = list(codes)
     clock["step"] = step
     tel: dict = {"syncTiers": {}, "gateSecs": {}}
@@ -194,6 +202,16 @@ try:
     calls.clear(); timeouts.clear(); plan[:] = [1, 0]; clock["step"] = 250.0
     sa._exec_gate_retrying(*GATE, 700, "--skip-release-gates")
     check(timeouts[:2] == [700, 700], "9c never more than the gate's own limit", str(timeouts[:2]))
+    # A browser gate first queues for the PC's one browser slot, and that wait counts: its second run keeps the whole
+    # limit, or a second run cut short behind another session's suite would end as a timeout that names no failed gate.
+    real_node9 = sa._node_runtime
+    sa._node_runtime = lambda: (sys.executable, dict(os.environ))
+    try:
+        calls.clear(); timeouts.clear(); plan[:] = [1, 0]; clock["step"] = 30.0
+        sa._exec_gate_retrying("isabi", "build/verify_sync_gate_retry.py", "node", 1800, "--skip-release-gates")
+        check(timeouts[:2] == [1800, 1800], "9d a browser gate's second run keeps the whole limit", str(timeouts[:2]))
+    finally:
+        sa._node_runtime = real_node9
 
     # 10. through the pool, as a sync runs its "unit" tier
     POOL = [("isabi", "build/verify_sync_gate_retry.py", "python"), ("isabi", "build/verify_speed_gate_wiring.py", "python"),
@@ -232,6 +250,34 @@ try:
         stopped, out, err, tel = run_pool({names[0]: [1], names[1]: [0], names[2]: [0]})
         check(stopped and calls.count(names[0]) == 2 and tel.get("failedGate") == "isabi/" + POOL[0][1],
               "10f pool: one gate failing twice stops the sync and is the failed gate", f"calls={calls} tel={tel.get('failedGate')}")
+        # X fails twice (its second run takes a while); Y fails once meanwhile and is held back from its second run.
+        # The gate named, in the telemetry and in the line release_batch.py reads, is X: Y might have passed.
+        X, Y = names[0], names[1]
+        naps.clear()
+        per_script.clear()
+        calls.clear(); timeouts.clear(); plan[:] = []; clock["step"] = 1.0
+        per_script.update({X: [1], Y: [1], names[2]: [0]})
+        naps.update({X: [0.0, 0.6], Y: [0.2], names[2]: [0.0]})
+        tel_xy: dict = {"syncTiers": {}, "gateSecs": {}}
+        out_xy, err_xy = io.StringIO(), io.StringIO()
+        stopped_xy = False
+        with contextlib.redirect_stdout(out_xy), contextlib.redirect_stderr(err_xy):
+            try:
+                sa.run_release_gates(telemetry=tel_xy)
+            except SystemExit:
+                stopped_xy = True
+        naps.clear()
+        named = [f"{m[0]}/{m[1]}" for m in RE_BATCH_FAIL.findall(err_xy.getvalue())]
+        check(stopped_xy and calls.count(X) == 2 and calls.count(Y) == 1, "10g pool: the gate held back is not run again",
+              f"calls={calls}")
+        check(tel_xy.get("failedGate") == "isabi/" + POOL[0][1] and named == ["isabi/" + POOL[0][1]],
+              "10h and the gate named is the one that failed twice, alone in the log", f"tel={tel_xy.get('failedGate')} named={named}")
+        r_hb = None
+        ev = sa.threading.Event(); ev.set()
+        calls.clear(); plan[:] = [1]; per_script.clear()
+        r_hb = sa._exec_gate_retrying(*GATE, 600, "--skip-release-gates", False, None, ev)
+        check(r_hb.get("stopped_early") is True and len(calls) == 1 and any("was not run a second time" in x for x in r_hb.get("stderr_lines") or []),
+              "10i a gate held back says so in its output", str(r_hb.get("stderr_lines"))[-200:])
     finally:
         sa.RELEASE_GATES, sa._gate_tier, sa.sync_gate_jobs, sa.load_gate_timing_hints, sa.save_gate_timing_hints = saved
 finally:
