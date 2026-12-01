@@ -17617,7 +17617,62 @@
       "Void or delete this record": "إلغاء أو حذف هذا السجل",
       "Open General Ledger & SOA": "فتح دفتر الأستاذ العام وكشف الحساب",
       "Print Statement #25 · Invoice Books & Stock Valuation": "طباعة الكشف #25 · دفاتر الفواتير وتقييم المخزون",
-      "Truck Size Windows": "فترات أحجام الشاحنة"
+      "Truck Size Windows": "فترات أحجام الشاحنة",
+      "We Pay": "نحن ندفع",
+      "They Pay Us": "هم يدفعون لنا",
+      "Direction *": "الاتجاه *",
+      "Settlement cash direction": "اتجاه النقد للتسوية",
+      "Type the amount without a minus sign. It is saved as money they paid us.": "أدخل المبلغ بدون إشارة سالب. يُحفظ كمبلغ دفعوه لنا.",
+      "Due to us before": "المستحق لنا قبل",
+      "Due to us after": "المستحق لنا بعد",
+      "Amount received": "المبلغ المستلم",
+      "After Collection": "بعد التحصيل",
+      "Leg 1 Site Owes": "الطرف 1 مستحق على الموقع",
+      "MONEY RECEIVED FROM SITE": "مبلغ مستلم من الموقع",
+      "THEY PAY US": "هم يدفعون لنا",
+      "Received From Sites": "مستلم من المواقع",
+      "Payment Received": "دفعة مستلمة",
+      "Payments Received": "الدفعات المستلمة",
+      "Charges Due From Site": "المستحقات على الموقع",
+      "Balance Due to Us ($)": "الرصيد المستحق لنا ($)",
+      "+ Record Collection": "+ تسجيل تحصيل",
+      "Collected after statement period": "تم التحصيل بعد فترة الكشف",
+      "Due From Site ($)": "المستحق على الموقع ($)",
+      "Collected Now": "المحصّل الآن",
+      "COLLECTED": "محصّل",
+      "Leg 1 · Site Pays Us": "الطرف 1 · الموقع يدفع لنا",
+      "Leg 2 · Site Pays Us": "الطرف 2 · الموقع يدفع لنا",
+      "OPEN SITE-PAYS-US RECEIVABLES · LIVE FIFO COLLECTION PREVIEW (Oldest First)": "مستحقات «الموقع يدفع لنا» المفتوحة · معاينة التحصيل الأقدم أولاً",
+      "Site Pays Us ($ / Unit)": "الموقع يدفع لنا ($ / وحدة)",
+      "Site Pays Us ($)": "الموقع يدفع لنا ($)",
+      "Enter the amount received above zero": "أدخل المبلغ المستلم أكبر من صفر",
+      "Enter the amount received from the site or supplier, above zero.": "أدخل المبلغ المستلم من الموقع أو المورد، أكبر من صفر.",
+      "VAT and IVA settlements apply to payments we make (We Pay), not They Pay Us collections.": "تسويات الضريبة تنطبق على مدفوعاتنا، وليس على التحصيلات منهم.",
+      "Collects Full Balance Due (.00 Left)": "تحصيل كامل الرصيد المستحق (.00 متبقي)",
+      "Money received from this supplier or site. It settles money they owe us or posts a credit.": "مبلغ مستلم من هذا المورد أو الموقع. يسدّد ما علينا لهم أو يقيد رصيداً.",
+      "Who Pays": "من يدفع",
+      "(Unassigned Site)": "(موقع غير محدد)",
+      "(Unassigned Customer Site)": "(موقع عميل غير محدد)",
+      "No Site": "بلا موقع",
+      "Payments that name no site, applied to the oldest open site first": "دفعات لا تذكر موقعاً، تُحتسب على أقدم موقع مفتوح أولاً",
+      "Site Paid For": "الموقع المدفوع عنه",
+      "All sites, oldest loads first": "كل المواقع، الأقدم أولاً",
+      "Not one of this supplier's sites on this leg": "ليس من مواقع هذا المورّد في هذا البند",
+      "The payment goes to this site": "تُحتسب الدفعة على هذا الموقع",
+      "This site has no open balance on this leg": "لا رصيد مفتوح لهذا الموقع في هذا البند",
+      "Several sites are open: pick the site this payment is for": "عدة مواقع مفتوحة: اختر الموقع الذي تخصّه هذه الدفعة",
+      "Pick one of this supplier's sites, or leave the site empty": "اختر أحد مواقع هذا المورّد أو اترك الموقع فارغاً",
+      "SITES · CREDIT, PAYMENTS & REMAINING BY SITE": "المواقع · الذمم، المدفوعات والمتبقي حسب الموقع",
+      "Material and transport credit at each site against the payments made for that site": "ذمة المواد والنقل في كل موقع مقابل المدفوعات المسدّدة عن ذلك الموقع",
+      "No Site on Payment": "دفعة بلا موقع",
+      "Site Owner / Hauler": "مالك الموقع / الناقل",
+      "Mat. Paid ($)": "مدفوع المواد ($)",
+      "Mat. Remaining ($)": "متبقي المواد ($)",
+      "Trans. Credit ($)": "ذمة النقل ($)",
+      "Trans. Paid ($)": "مدفوع النقل ($)",
+      "Trans. Remaining ($)": "متبقي النقل ($)",
+      "Total Remaining ($)": "إجمالي المتبقي ($)",
+      "No site balances in this scope": "لا أرصدة مواقع في هذا النطاق"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -35216,7 +35271,62 @@
       "Void or delete this record": "Annuler ou supprimer cet enregistrement",
       "Open General Ledger & SOA": "Ouvrir le Grand Livre et relevé",
       "Print Statement #25 · Invoice Books & Stock Valuation": "Imprimer l'état #25 · Carnets de factures et valorisation du stock",
-      "Truck Size Windows": "Périodes de volume camion"
+      "Truck Size Windows": "Périodes de volume camion",
+      "We Pay": "Nous payons",
+      "They Pay Us": "Ils nous paient",
+      "Direction *": "Sens du flux *",
+      "Settlement cash direction": "Sens du règlement en trésorerie",
+      "Type the amount without a minus sign. It is saved as money they paid us.": "Saisissez le montant sans signe moins. Il est enregistré comme une somme reçue.",
+      "Due to us before": "Dû en notre faveur avant",
+      "Due to us after": "Dû en notre faveur après",
+      "Amount received": "Montant reçu",
+      "After Collection": "Après encaissement",
+      "Leg 1 Site Owes": "Branche 1 due par le site",
+      "MONEY RECEIVED FROM SITE": "SOMME REÇUE DU SITE",
+      "THEY PAY US": "ILS NOUS PAIENT",
+      "Received From Sites": "Reçu des sites",
+      "Payment Received": "Paiement reçu",
+      "Payments Received": "Paiements reçus",
+      "Charges Due From Site": "Frais dus par le site",
+      "Balance Due to Us ($)": "Solde dû en notre faveur ($)",
+      "+ Record Collection": "+ Enregistrer encaissement",
+      "Collected after statement period": "Encaissé après la période du relevé",
+      "Due From Site ($)": "Dû par le site ($)",
+      "Collected Now": "Encaissé maintenant",
+      "COLLECTED": "ENCAISSÉ",
+      "Leg 1 · Site Pays Us": "Volet 1 · Le site nous paie",
+      "Leg 2 · Site Pays Us": "Volet 2 · Le site nous paie",
+      "OPEN SITE-PAYS-US RECEIVABLES · LIVE FIFO COLLECTION PREVIEW (Oldest First)": "CRÉANCES « LE SITE NOUS PAIE » OUVERTES · APERÇU FIFO (PLUS ANCIEN D'ABORD)",
+      "Site Pays Us ($ / Unit)": "Le site nous paie ($ / unité)",
+      "Site Pays Us ($)": "Le site nous paie ($)",
+      "Enter the amount received above zero": "Saisissez le montant reçu supérieur à zéro",
+      "Enter the amount received from the site or supplier, above zero.": "Saisissez le montant reçu du site ou fournisseur, supérieur à zéro.",
+      "VAT and IVA settlements apply to payments we make (We Pay), not They Pay Us collections.": "Les règlements de TVA s'appliquent à nos paiements, pas aux encaissements reçus.",
+      "Collects Full Balance Due (.00 Left)": "Solde tout le montant dû (0,00 $ restant)",
+      "Money received from this supplier or site. It settles money they owe us or posts a credit.": "Somme reçue de ce fournisseur ou site. Elle règle ce qu'il nous doit ou inscrit un crédit.",
+      "Who Pays": "Qui paie",
+      "(Unassigned Site)": "(Site non attribué)",
+      "(Unassigned Customer Site)": "(Site client non attribué)",
+      "No Site": "Sans site",
+      "Payments that name no site, applied to the oldest open site first": "Paiements sans site, affectés d'abord au plus ancien site ouvert",
+      "Site Paid For": "Site Réglé",
+      "All sites, oldest loads first": "Tous les sites, les plus anciens d'abord",
+      "Not one of this supplier's sites on this leg": "Ce site n'appartient pas à ce fournisseur pour ce poste",
+      "The payment goes to this site": "Le paiement est affecté à ce site",
+      "This site has no open balance on this leg": "Ce site n'a aucun solde ouvert sur ce poste",
+      "Several sites are open: pick the site this payment is for": "Plusieurs sites sont ouverts : choisissez le site concerné par ce paiement",
+      "Pick one of this supplier's sites, or leave the site empty": "Choisissez un site de ce fournisseur ou laissez le site vide",
+      "SITES · CREDIT, PAYMENTS & REMAINING BY SITE": "SITES · CRÉDITS, PAIEMENTS & SOLDES PAR SITE",
+      "Material and transport credit at each site against the payments made for that site": "Crédit matières et transport de chaque site face aux paiements réglés pour ce site",
+      "No Site on Payment": "Paiement sans site",
+      "Site Owner / Hauler": "Propriétaire / Transporteur",
+      "Mat. Paid ($)": "Payé Mat. ($)",
+      "Mat. Remaining ($)": "Reste Dû Mat. ($)",
+      "Trans. Credit ($)": "Crédit Transp. ($)",
+      "Trans. Paid ($)": "Payé Transp. ($)",
+      "Trans. Remaining ($)": "Reste Dû Transp. ($)",
+      "Total Remaining ($)": "Reste Dû Total ($)",
+      "No site balances in this scope": "Aucun solde de site dans ce périmètre"
     }
   };
 
@@ -36285,6 +36395,33 @@
     }
     m = trimmed.match(/^Site Pays Us \(\$ \/ (.+)\) \*$/i);
     if (m) return `${translateCore('Site Pays Us', lang, depth + 1)} ($ / ${translateCore(m[1].trim(), lang, depth + 1)}) *`;
+
+    m = trimmed.match(/^Received\s*\(([\d,]+)\)$/i);
+    if (m) return `${translateCore('Received (money)', lang, depth + 1)} (${m[1]})`;
+
+    m = trimmed.match(/^Collect Full Due\s*\((\$[\d.,-]+)\)$/i);
+    if (m) return lang === 'ar' ? `تحصيل كامل المستحق (${m[1]})` : `Encaisser tout le dû (${m[1]})`;
+
+    m = trimmed.match(/^Partial Collection\s*·\s*(\$[\d.,-]+)\s+Still Due$/i);
+    if (m) return lang === 'ar' ? `تحصيل جزئي · المتبقي ${m[1]}` : `Encaissement partiel · ${m[1]} restant dû`;
+
+    m = trimmed.match(/^Exceeds Due to Us\s*\(\+(\$[\d.,-]+)\s+Credit\)$/i);
+    if (m) return lang === 'ar' ? `يتجاوز المستحق لنا (+${m[1]} رصيد)` : `Dépasse le dû en notre faveur (+${m[1]} crédit)`;
+
+    m = trimmed.match(/^Credit in favor\s*(\$[\d.,-]+)$/i);
+    if (m) return lang === 'ar' ? `رصيد لصالحهم ${m[1]}` : `Crédit en leur faveur ${m[1]}`;
+
+    m = trimmed.match(/^Exceeds open leg balance due from site by\s*(\$[\d.,-]+)\s*·\s*Explain in Notes\s*\(3\+ chars\)$/i);
+    if (m) return lang === 'ar' ? `يتجاوز الرصيد المستحق من الموقع في هذا الفرع بمقدار ${m[1]} · وضّح السبب في الملاحظات (3 أحرف+)` : `Dépasse le solde dû par le site sur cette branche de ${m[1]} · Précisez en Notes (3+ car.)`;
+
+    m = trimmed.match(/^Exceeds balance due to us by\s*(\$[\d.,-]+)\s*·\s*posts a payable credit in their favor$/i);
+    if (m) return lang === 'ar' ? `يتجاوز الرصيد المستحق لنا بمقدار ${m[1]} · يُسجّل رصيد دائن لصالحهم` : `Dépasse le solde dû en notre faveur de ${m[1]} · crée un crédit en leur faveur`;
+
+    m = trimmed.match(/^Collection exceeds open (Material|Transport|Expense) balance due from site by (\$[\d.,-]+)\. Enter a reason in Notes \(3\+ chars\) before posting\.$/i);
+    if (m) {
+      const legTr = translateCore(m[1], lang, depth + 1);
+      return lang === 'ar' ? `يتجاوز التحصيل رصيد ${legTr} المستحق من الموقع بمقدار ${m[2]}. أدخل السبب في الملاحظات (3 أحرف+) قبل الترحيل.` : `L'encaissement dépasse le solde ${legTr} dû par le site de ${m[2]}. Saisissez un motif en Notes (3+ car.) avant l'enregistrement.`;
+    }
 
     m = trimmed.match(/^(\d+)\s+Gaps?\s*\(([^)]+)\)$/i);
     if (m) return lang === 'ar' ? `${m[1]} فجوة (${m[2]})` : `${m[1]} ${Number(m[1]) > 1 ? 'Écarts' : 'Écart'} (${m[2]})`;
@@ -37760,6 +37897,12 @@
 
     m = trimmed.match(/^Overpaid Leg\s*\(\+?(\$[\d.,-]+)\)$/i);
     if (m) return lang === 'ar' ? `فرع مدفوع بالزيادة (+${m[1]})` : `Branche trop payée (+${m[1]})`;
+
+    m = trimmed.match(/^Over-collected Leg\s*\(\+?(\$[\d.,-]+)\)$/i);
+    if (m) return lang === 'ar' ? `تحصيل زائد عن الفرع (+${m[1]})` : `Sur-encaissement sur branche (+${m[1]})`;
+
+    m = trimmed.match(/^No open Site Pays Us rows in the current sample for\s*(.+?)\s*-\s*collection posts against prior book balance \/ supplier credit\.$/i);
+    if (m) return lang === 'ar' ? `لا توجد صفوف «الموقع يدفع لنا» مفتوحة في العيّنة الحالية لـ ${m[1]} - يُقيّد التحصيل على رصيد الدفاتر السابق / رصيد المورد.` : `Aucune ligne « Le site nous paie » ouverte dans l'échantillon actuel pour ${m[1]} - l'encaissement s'impute sur le solde comptable antérieur.`;
 
     m = trimmed.match(/^([\d,]+)\s+Unpriced Raw\s*\(\$0\.00\)$/i);
     if (m) return lang === 'ar' ? `${m[1]} مواد أولية غير مسعرة ($0.00)` : `${m[1]} matières brutes non chiffrées (0,00 $)`;

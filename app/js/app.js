@@ -718,6 +718,7 @@
     commLedgerMode: 'monthly',
     rawSupFilter: 'all',
     rawOwnerFilter: 'all',
+    rawSiteBalFilter: 'all',
     rawTransFilter: 'all',
     trdOemChipFilter: 'all',
     trdFrtChipFilter: 'all',
@@ -2046,6 +2047,7 @@
   const SITE_PAYS_TEXT = {
     rate: ['Site Pays Us', 'The site pays us this rate to take the material. It is money owed to us, not a cost.'],
     amount: ['Received', 'The site pays us for this load. It is money owed to us, not a cost.', 'Received (money)'],
+    settle_received: ['Received', 'Money received from this supplier or site. It settles money they owe us or posts a credit.', 'Received (money)'],
     net: ['Net Received', 'What the site pays us for this load is more than its haulage.'],
     balance: ['Owes Us', 'This party owes us under an agreement where it pays us. It is not an overpayment.'],
     total: ['Paid by Sites', 'Money sites pay us to take their material. It is already taken off the material cost.']
@@ -6542,6 +6544,207 @@
   const cleanSiteLabel = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
   function normSiteMatch(s) { return norm(cleanSiteLabel(s)); }
 
+  // The site a supplier payment was made for: the entry's own Site, else the site its workbook row named (the
+  // top-up keeps that in the note as "Category: Raw Material Settlements · Site: X"). '' = the payment names no site.
+  // An entry kept over its workbook row (dual entry) that names no site takes the site that row named.
+  // build/reconcile_cloud_store.py settlement_site reads the same fields in the same order.
+  function settlementSiteOf(sp) {
+    if (!sp) return '';
+    const own = cleanSiteLabel(sp.site);
+    if (own) return own;
+    // site_none: the site was emptied on the form, so the payment names none whatever its workbook row says
+    if (sp.site_none === true) return '';
+    const noted = settlementNoteSite(sp);
+    if (noted) return noted;
+    if (sp.voided || sp.id == null) return '';
+    return keptSettlementSiteIndex().get(String(sp.id)) || '';
+  }
+  // The site in a workbook payment's note. The loader writes a blank Site cell as the supplier's own name
+  // ("Site: <supplier>"): that names no site, unless a site of that very name has tickets.
+  function settlementNoteSite(sp) {
+    const notes = sp && sp.notes ? String(sp.notes) : '';
+    if (notes.indexOf('Raw Material Settlements') < 0) return '';
+    const m = notes.match(/Raw Material Settlements\s*·\s*Site:\s*([^·\n]+)/i);
+    const tag = m ? cleanSiteLabel(m[1]) : '';
+    if (!tag) return '';
+    const tagKey = normSiteMatch(tag);
+    const rawNm = String(sp.name || '').match(/^SETTLE \d{4}-\d{2}-\d{2} (.+?) #r?\d+$/);
+    const isSupName = tagKey === normSiteMatch(sp.supplier)
+      || (rawNm && tagKey === normSiteMatch(rawNm[1]))
+      || (sp.supplier && normSupPayable(tag) === normSupPayable(sp.supplier));
+    if (isSupName && !ticketSiteKeySet().has(tagKey)) return '';
+    return tag;
+  }
+  let _ticketSiteKeys = null;
+  let _ticketSiteKeysSig = '';
+  function ticketSiteKeySet() {
+    const list = (SEED && SEED.records && SEED.records.raw_purchases) || [];
+    const sales = (SEED && SEED.records && SEED.records.sales_tickets) || [];
+    const sig = `${(SEED && SEED._customRev) || 0}|${list.length}|${sales.length}`;
+    if (_ticketSiteKeys && _ticketSiteKeysSig === sig) return _ticketSiteKeys;
+    const seen = new Set();
+    for (let i = 0; i < list.length; i++) { const r = list[i]; if (r && !r.voided && r.site) seen.add(r.site); }
+    for (let i = 0; i < sales.length; i++) { const s = sales[i]; if (s && !s.voided && s.site && s.transport_by === 'Third-party truck') seen.add(s.site); }
+    const keys = new Set();
+    seen.forEach(s => { const k = normSiteMatch(s); if (k) keys.add(k); });
+    _ticketSiteKeys = keys;
+    _ticketSiteKeysSig = sig;
+    return keys;
+  }
+  let _keptSettleSiteIdx = null;
+  let _keptSettleSiteSig = '';
+  // Entry id -> the site its workbook row named, for entries kept over their workbook row. The workbook copy of
+  // such a pair lives in the synced store only (STATE.customRecords, voided by the reconciliation and naming the
+  // entry in kept_for); the seed row it replaced is in SEED_VOIDED_ARCHIVE. A copy whose entry is gone is skipped.
+  function keptSettlementSiteIndex() {
+    const arr = (typeof STATE !== 'undefined' && STATE && STATE.customRecords && STATE.customRecords.settlements) || [];
+    const sig = `${(SEED && SEED._customRev) || 0}|${arr.length}`;
+    if (_keptSettleSiteIdx && _keptSettleSiteSig === sig) return _keptSettleSiteIdx;
+    const idx = new Map();
+    const released = arr.length ? releasedKeptCopyIds('settlements') : null;
+    const arch = SEED_VOIDED_ARCHIVE.settlements;
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i];
+      if (!v || !v.voided || v.voided_by !== KEPT_APP_VOID_BY || !v.kept_for || v.id == null || released.has(String(v.id))) continue;
+      let s = cleanSiteLabel(v.site) || settlementNoteSite(v);
+      if (!s && arch && typeof arch.get === 'function') {
+        const seedRow = arch.get(String(v.id));
+        if (seedRow) s = cleanSiteLabel(seedRow.site) || settlementNoteSite(seedRow);
+      }
+      if (s && !idx.has(String(v.kept_for))) idx.set(String(v.kept_for), s);
+    }
+    _keptSettleSiteIdx = idx;
+    _keptSettleSiteSig = sig;
+    return idx;
+  }
+
+  // Payments that name no site, applied to that supplier's sites on the same leg: the site with the oldest ticket
+  // first, up to what is still open there. What no open site takes stays on the no-site line. Returns, per unit,
+  // the amount it takes (alloc) and, per no-site unit, what is left (left). Memoized on the breakdown.
+  function siteUnitAllocations(brk) {
+    if (brk._siteAlloc) return brk._siteAlloc;
+    const alloc = new Map();
+    const left = new Map();
+    const groups = new Map();
+    brk.siteUnits.forEach(u => {
+      const gk = u.sup_key + '\u0001' + u.leg;
+      let g = groups.get(gk);
+      if (!g) { g = { pool: null, sited: [] }; groups.set(gk, g); }
+      if (u.site_key) g.sited.push(u); else g.pool = u;
+    });
+    groups.forEach(g => {
+      if (!g.pool) return;
+      let pool = g.pool.pd;
+      if (pool > 0.005) {
+        g.sited.sort((a, b) => (a.first || '9999').localeCompare(b.first || '9999') || a.site_key.localeCompare(b.site_key));
+        for (let i = 0; i < g.sited.length && pool > 0.005; i++) {
+          const u = g.sited[i];
+          const open = u.cr - u.pd;
+          if (open <= 0.005) continue;
+          const take = Math.min(pool, open);
+          alloc.set(u, take);
+          pool -= take;
+        }
+      }
+      left.set(g.pool, pool);
+    });
+    brk._siteAlloc = { alloc, left };
+    return brk._siteAlloc;
+  }
+
+  // One row per site from a computeThreeLegPayablesBreakdown result: material and transport credit, the payments
+  // made for the site, and what remains, leg by leg.
+  //   - Paid = the payments that name the site, plus the share of the supplier's no-site payments it takes
+  //     (mat_alloc / trans_alloc, see siteUnitAllocations). A payment naming a site stays at that site even past its
+  //     credit, so the site reads overpaid, as the workbook shows it.
+  //   - Owed (open_usd) and overpaid (over_usd) are worked out supplier by supplier and then added up, so one
+  //     supplier's overpayment at a site never hides what another supplier is still owed there.
+  //   - What is left of the no-site payments comes as one row per supplier with no_site true.
+  // The rows add up to the breakdown's own material and transport totals (credit and paid).
+  function getSitePayablesRows(brk) {
+    if (!brk || !brk.siteUnits) return [];
+    if (brk._siteRows) return brk._siteRows;
+    const { alloc, left } = siteUnitAllocations(brk);
+    const bySite = new Map();
+    brk.siteUnits.forEach(u => {
+      const noSite = !u.site_key;
+      const rk = noSite ? '\u0000' + u.sup_key : u.site_key;
+      let r = bySite.get(rk);
+      if (!r) {
+        r = {
+          _rk: rk, no_site: noSite, site: noSite ? '' : (brk.siteLabelByKey.get(u.site_key) || u.site_key),
+          _owners: new Map(), _haulers: new Map(),
+          loads: 0, haul_loads: 0, qty: 0, pays: 0,
+          mat_cr: 0, mat_pd: 0, mat_alloc: 0, mat_open: 0, mat_over: 0, mat_owes_us: 0, mat_site_paid: 0,
+          trans_cr: 0, trans_cust_cr: 0, trans_pd: 0, trans_alloc: 0, trans_open: 0, trans_over: 0, trans_owes_us: 0
+        };
+        bySite.set(rk, r);
+      }
+      const took = alloc.get(u) || 0;
+      const pd = (noSite ? (left.has(u) ? left.get(u) : u.pd) : u.pd) + took;
+      const rem = u.cr - pd;
+      const owesUs = Math.min(Math.max(0, -rem), Math.max(0, u.site_paid));
+      const open = Math.max(0, rem);
+      const over = Math.max(0, -rem - owesUs);
+      const active = Math.abs(u.cr) > 0.005 || Math.abs(pd) > 0.005;
+      r.pays += u.pays || 0;
+      if (u.leg === 'quarry') {
+        r.mat_cr += u.cr; r.mat_pd += pd; r.mat_alloc += took; r.mat_open += open; r.mat_over += over; r.mat_owes_us += owesUs;
+        r.mat_site_paid += Math.max(0, u.site_paid);
+        r.loads += u.loads; r.qty += u.qty;
+        if (active || u.loads > 0) r._owners.set(u.sup_key, u.supplier);
+      } else {
+        r.trans_cr += u.cr; r.trans_cust_cr += u.cust_cr; r.trans_pd += pd; r.trans_alloc += took; r.trans_open += open; r.trans_over += over; r.trans_owes_us += owesUs;
+        r.haul_loads += u.loads;
+        if (active) r._haulers.set(u.sup_key, u.supplier);
+      }
+    });
+    const rows = [];
+    bySite.forEach(r => {
+      ['mat_cr', 'mat_pd', 'mat_alloc', 'mat_open', 'mat_over', 'mat_owes_us', 'mat_site_paid', 'trans_cr', 'trans_cust_cr', 'trans_pd', 'trans_alloc', 'trans_open', 'trans_over', 'trans_owes_us', 'qty'].forEach(k => { r[k] = round2(r[k]); });
+      // Nothing credited, paid, owed or owed to us at the site: no line. (Net zero is not enough to drop it: one
+      // supplier owed and another owing us the same amount is still a site with money open.)
+      if (Math.abs(r.mat_cr) < 0.005 && Math.abs(r.mat_pd) < 0.005 && Math.abs(r.trans_cr) < 0.005 && Math.abs(r.trans_pd) < 0.005
+        && r.mat_open < 0.005 && r.trans_open < 0.005 && r.mat_over < 0.005 && r.trans_over < 0.005 && r.mat_owes_us < 0.005 && r.trans_owes_us < 0.005) return;
+      // A site that only ever carried transport (a customer delivery site) counts its transport loads.
+      if (!r.loads) r.loads = r.haul_loads;
+      r.mat_rem = round2(r.mat_cr - r.mat_pd);
+      r.trans_rem = round2(r.trans_cr - r.trans_pd);
+      r.total_rem = round2(r.mat_rem + r.trans_rem);
+      const owners = Array.from(r._owners.values());
+      const haulers = [];
+      r._haulers.forEach((nm, k) => { if (!r._owners.has(k)) haulers.push(nm); });
+      r.owner = owners.join(', ');
+      r.haulers = haulers.join(', ');
+      r.parties = owners.concat(haulers).join(', ');
+      r.open_usd = round2(r.mat_open + r.trans_open);
+      r.over_usd = round2(r.mat_over + r.trans_over);
+      r.no_ticket = Boolean(!r.no_site && !r.loads && Math.abs(r.mat_cr) < 0.005 && Math.abs(r.trans_cr) < 0.005);
+      r.status = r.no_site ? 'No Site' : (r.open_usd > 0.005 ? 'Open' : (r.over_usd > 0.005 ? 'Overpaid' : 'Settled'));
+      delete r._owners; delete r._haulers;
+      rows.push(r);
+    });
+    brk._siteRows = rows;
+    return rows;
+  }
+
+  // The sites a supplier has tickets at on one payable leg (company scope, all dates): what is open at each after
+  // the payments made for it (and its share of the supplier's no-site payments), busiest site first.
+  function getSupplierLegSites(supplierName, companyName, leg) {
+    const info = getSupplierPayableLegsInfo(supplierName, companyName);
+    const out = [];
+    if (!info.row || !info.brk || !info.brk.siteUnits || (leg !== 'quarry' && leg !== 'transportation')) return out;
+    const { alloc } = siteUnitAllocations(info.brk);
+    info.brk.siteUnits.forEach(u => {
+      if (u.sup_key !== info.row.key || u.leg !== leg || !u.site_key || u.site_key.charAt(0) === '(') return;
+      if (!(u.loads > 0) && Math.abs(u.cr) < 0.005) return;
+      const pd = u.pd + (alloc.get(u) || 0);
+      out.push({ site: info.brk.siteLabelByKey.get(u.site_key) || u.site_key, site_key: u.site_key, loads: u.loads, cr: round2(u.cr), pd: round2(pd), rem: round2(u.cr - pd), first: u.first });
+    });
+    out.sort((a, b) => (b.loads - a.loads) || (b.cr - a.cr) || a.site.localeCompare(b.site));
+    return out;
+  }
+
   function getSupplierPayableLegsInfo(supplierName, companyName) {
     const sn = normSupPayable(supplierName);
     if (!sn) return { row: null, hasQ: false, hasT: false, hasE: false, activeLegs: [], quarryRem: 0, transRem: 0, expRem: 0 };
@@ -6568,6 +6771,7 @@
     if (hasE) activeLegs.push('expense');
     return {
       row,
+      brk,
       hasQ,
       hasT,
       hasE,
@@ -6760,6 +6964,39 @@
       return r;
     };
 
+    // Material and transport by site (read by getSitePayablesRows): what each supplier was credited at each site and
+    // the payments that name that site. Built from the same tickets and payments as the supplier rows above and
+    // adds nothing to them. A payment naming no site, or a site with no ticket in scope, sits under site key ''.
+    const siteUnits = new Map();
+    const siteKeyMemo = new Map();
+    const siteKeyOf = raw => {
+      let k = siteKeyMemo.get(raw);
+      if (k === undefined) { k = normSiteMatch(raw); siteKeyMemo.set(raw, k); }
+      return k;
+    };
+    const siteLabelByKey = new Map();
+    // This runs once per ticket on a hot path: a supplier row keeps its own two small maps (material, transport)
+    // from the site as spelled on the ticket to its unit, so a repeat ticket costs two lookups and no string work.
+    const unitsByRow = new Map();
+    const siteUnit = (rawSite, supRow, leg, fromTicket) => {
+      const raw = rawSite == null ? '' : rawSite;
+      let pair = unitsByRow.get(supRow);
+      if (!pair) { pair = [new Map(), new Map()]; unitsByRow.set(supRow, pair); }
+      const bySpelling = leg === 'quarry' ? pair[0] : pair[1];
+      const known = bySpelling.get(raw);
+      if (known) return known;
+      const sk = siteKeyOf(raw);
+      const uk = sk + '\u0001' + supRow.key + '\u0001' + leg;
+      let u = siteUnits.get(uk);
+      if (!u) {
+        if (fromTicket && sk && !siteLabelByKey.has(sk)) siteLabelByKey.set(sk, cleanSiteLabel(raw));
+        u = { site_key: sk, sup_key: supRow.key, supplier: supRow.supplier, leg, cr: 0, cust_cr: 0, pd: 0, loads: 0, qty: 0, site_paid: 0, first: '' };
+        siteUnits.set(uk, u);
+      }
+      bySpelling.set(raw, u);
+      return u;
+    };
+
     const raws = recs.raw_purchases || [];
     for (let i = 0; i < raws.length; i++) {
       const rp = raws[i];
@@ -6778,7 +7015,14 @@
           rSo.quarry_cr += sgn * Number(rp.cost || 0);
           if (Number(rp.cost || 0) < 0) rSo.quarry_site_paid -= sgn * Number(rp.cost || 0);
           if (sgn > 0) rSo.quarry_loads += 1;
-          rSo.quarry_qty += sgn * ticketProductQty(rp);
+          const qtySo = sgn * ticketProductQty(rp);
+          rSo.quarry_qty += qtySo;
+          const uSo = siteUnit(rp.site || '(Unassigned Site)', rSo, 'quarry', true);
+          uSo.cr += sgn * Number(rp.cost || 0);
+          if (Number(rp.cost || 0) < 0) uSo.site_paid -= sgn * Number(rp.cost || 0);
+          if (sgn > 0) uSo.loads += 1;
+          uSo.qty += qtySo;
+          if (!uSo.first || rpDate < uSo.first) uSo.first = rpDate;
           const stLbl = String(rp.site || '').trim();
           if (stLbl) rSo._sitesSet.add(stLbl);
           if (sgn > 0) {
@@ -6797,6 +7041,13 @@
           rTo.trans_sup_cr += sgn * tcVal;
           if (tcVal < 0) rTo.trans_paid_to_us -= sgn * tcVal;
           if (sgn > 0 && tcVal !== 0) rTo.trans_sup_loads += 1;
+          if (tcVal !== 0) {
+            const uTo = siteUnit(rp.site || '(Unassigned Site)', rTo, 'transportation', true);
+            uTo.cr += sgn * tcVal;
+            if (tcVal < 0) uTo.site_paid -= sgn * tcVal;
+            if (sgn > 0) uTo.loads += 1;
+            if (!uTo.first || rpDate < uTo.first) uTo.first = rpDate;
+          }
         }
       }
     }
@@ -6820,6 +7071,11 @@
           rTo.trans_cr += sgnSt * tpVal;
           rTo.trans_cust_cr += sgnSt * tpVal;
           if (sgnSt > 0) rTo.trans_cust_loads += 1;
+          const uCu = siteUnit(st.site || '(Unassigned Customer Site)', rTo, 'transportation', true);
+          uCu.cr += sgnSt * tpVal;
+          uCu.cust_cr += sgnSt * tpVal;
+          if (sgnSt > 0) uCu.loads += 1;
+          if (!uCu.first || stDate < uCu.first) uCu.first = stDate;
         }
       }
     }
@@ -6953,6 +7209,17 @@
       }
       const totV = Number(sp.amount || 0) + Number(sp.discount || 0);
       const isStdPayMth = mth === 'Payment' || mth === 'Barter' || mth === 'Config' || mth === 'Cash' || mth === 'Bank Transfer' || mth === 'Cheque' || mth === 'Credit Discount' || mth === 'Credit Return';
+      if ((leg === 'quarry' || leg === 'transportation') && isStdPayMth && totV) {
+        // The payment goes to the site it names (a site with no ticket in scope still gets its own line, named as
+        // the payment names it). A payment that names no site sits under site key '' until getSitePayablesRows
+        // applies it to the supplier's open sites.
+        const paySite = settlementSiteOf(sp);
+        const payKey = paySite ? siteKeyOf(paySite) : '';
+        if (payKey && !siteLabelByKey.has(payKey)) siteLabelByKey.set(payKey, paySite);
+        const uPd = siteUnit(payKey ? paySite : '', rSp, leg, false);
+        uPd.pd += totV;
+        uPd.pays = (uPd.pays || 0) + 1;
+      }
       if (leg === 'quarry') {
         if (isStdPayMth) rSp.quarry_pd += totV;
       } else if (leg === 'transportation') {
@@ -7050,6 +7317,8 @@
     const out = {
       byNorm,
       rows: Array.from(byNorm.values()),
+      siteUnits,
+      siteLabelByKey,
       withPartyResolver: Boolean(partyResolver),
       totals: {
         quarry_cr: round2(totQuarryCr),
@@ -7084,6 +7353,7 @@
     return out;
   }
   window.__mfgComputeThreeLegPayables = computeThreeLegPayablesBreakdown;
+  window.__mfgSitePayables = { rows: getSitePayablesRows, siteOf: settlementSiteOf, legSites: getSupplierLegSites };
 
   // Is a supplier's net balance in our favour fully money they owe us for loads we took (Site Pays Us)? Then a
   // screen reads "Owes Us $X" for it. Any part beyond that is an overpayment and keeps the existing wording.
@@ -8537,18 +8807,25 @@
     const rdl = window.MFG_RDL;
     if (!rdl || typeof rdl.buildRdlContext !== 'function' || typeof rdl.buildStmt16Model !== 'function') return false;
     const m = rdl.buildStmt16Model(rdl.buildRdlContext(SEED, STATE));
-    if (!m || !m.canSettleLeg || !m.payableLegCode || !(m.settlePrefillUsd > 0.005)) return false;
+    const canPay = Boolean(m && m.canSettleLeg && m.payableLegCode && m.settlePrefillUsd > 0.005);
+    const canCollect = Boolean(m && m.canCollectLeg && m.payableLegCode && m.collectPrefillUsd > 0.005);
+    if (!m || (!canPay && !canCollect)) return false;
+    const collectMode = Boolean(canCollect && !canPay);
     const allowedCos = allowedCompanyNames();
-    const targetCo = (m.settleTargetCo && (!allowedCos.length || allowedCos.includes(m.settleTargetCo)))
-      ? m.settleTargetCo
+    const prefCo = collectMode ? m.collectTargetCo : m.settleTargetCo;
+    const targetCo = (prefCo && (!allowedCos.length || allowedCos.includes(prefCo)))
+      ? prefCo
       : defaultEntryCompany();
-    const coAmt = (m.byCoOpen && Number(m.byCoOpen[targetCo] || 0) > 0.005)
-      ? Number(m.byCoOpen[targetCo])
-      : Number(m.settlePrefillUsd);
+    const coMap = collectMode ? m.byCoOwedToUs : m.byCoOpen;
+    const defPrefill = collectMode ? Number(m.collectPrefillUsd) : Number(m.settlePrefillUsd);
+    const coAmt = (coMap && Number(coMap[targetCo] || 0) > 0.005)
+      ? Number(coMap[targetCo])
+      : defPrefill;
     openEntryModal('settlement', {
       co: targetCo,
       supplier: m.supName,
       method: 'Payment',
+      payDir: collectMode ? 'they_pay' : 'we_pay',
       payable_leg: m.payableLegCode,
       amount: coAmt,
       lockPayableLeg: true,
@@ -8559,9 +8836,11 @@
         payableLeg: m.payableLegCode,
         closingBal: Number(m.closingBal || 0),
         allTimeLegBal: Number(m.allTimeLegBal || 0),
+        theyPay: collectMode,
         byCoOpen: m.byCoOpen || {},
-        multiCo: Boolean(m.settleMultiCo),
-        cappedByPostPeriod: Boolean(m.cappedByPostPeriod),
+        byCoOwedToUs: m.byCoOwedToUs || {},
+        multiCo: Boolean(collectMode ? m.collectMultiCo : m.settleMultiCo),
+        cappedByPostPeriod: Boolean(collectMode ? m.collectedAfterPeriod : m.cappedByPostPeriod),
         unpricedZeroCount: Number(m.unpricedZeroCount || 0)
       }
     }, { forceSwitch: true });
@@ -10858,6 +11137,8 @@
 
   const COL_FRIENDLY_LABELS = {
     name: 'Name',
+    salary_status: 'Status',
+    billing_status: 'Status',
     plate_no: 'Plate Number',
     type: 'Type',
     Type: 'Type',
@@ -11021,6 +11302,19 @@
       { key: 'quarry_cr', label: 'Mat. Credit ($)', kind: 'numeric' },
       { key: 'quarry_pd', label: 'Paid ($)', kind: 'numeric' },
       { key: 'quarry_rem', label: 'Remaining ($)', kind: 'numeric' }
+    ],
+    raw_site_bal: [
+      { key: 'site', label: 'Site' },
+      { key: 'parties', label: 'Site Owner / Hauler' },
+      { key: 'loads', label: 'Loads', kind: 'numeric' },
+      { key: 'qty', label: 'Qty (m³)', kind: 'numeric' },
+      { key: 'mat_cr', label: 'Mat. Credit ($)', kind: 'numeric' },
+      { key: 'mat_pd', label: 'Mat. Paid ($)', kind: 'numeric' },
+      { key: 'mat_rem', label: 'Mat. Remaining ($)', kind: 'numeric' },
+      { key: 'trans_cr', label: 'Trans. Credit ($)', kind: 'numeric' },
+      { key: 'trans_pd', label: 'Trans. Paid ($)', kind: 'numeric' },
+      { key: 'trans_rem', label: 'Trans. Remaining ($)', kind: 'numeric' },
+      { key: 'total_rem', label: 'Total Remaining ($)', kind: 'numeric' }
     ],
     raw_trans_pay: [
       { key: 'supplier', label: 'Transporter / Hauler' },
@@ -11462,6 +11756,7 @@
     if (!t || !c) return false;
     if (t === 'raw_site_owners') return /^(?:quarry_cr|quarry_pd|quarry_rem)$/i.test(c);
     if (t === 'raw_trans_pay') return /^(?:trans_sup_cr|trans_cust_cr|trans_cr|trans_pd|trans_rem)$/i.test(c);
+    if (t === 'raw_site_bal') return /^(?:mat_cr|mat_pd|mat_rem|trans_cr|trans_pd|trans_rem|total_rem)$/i.test(c);
     if (t === 'trd_oem_payables') return /^(?:billed_fob_usd|backorder_fob_usd)$/i.test(c);
     if (t === 'trd_freight_payables') return /^(?:freight_usd|customs_usd|clearance_usd|insurance_usd|total_uplift_usd)$/i.test(c);
     if (t === 'sites') return /^(?:mat_credit|quarry_haul|sales_haul|total_credit|paid|remaining)$/i.test(c);
@@ -12111,6 +12406,10 @@
       if (colKey === 'direction') return String(r.side || r.type || r.direction || 'Loan Given');
       if (colKey === 'principal') return loanPrinUsd(r);
     }
+    if (view === 'vatinv' && colKey === 'billing_status') {
+      const billed = Number(r.net_amount || 0) > 0 || Number(r.total_ttc || 0) > 0 || Number(r.tickets_count || 0) > 0;
+      return billed ? 'Billed' : 'Blank Serial';
+    }
     if (view === 'pay_emp') {
       if (colKey === 'status') {
         const todayIso = todayISO();
@@ -12231,7 +12530,44 @@
     const k = String(colKey || '');
     if (/^(cost_class|cost_bucket|working_days|assigned_trucks|trucksStr|companies_list|trucks_list|drivers_list|gps_status|lifecycle|last_load|supplier_role|payable_leg|in_time|out_time|check_in|check_out|shift_str|shift_basis_lbl|display_type|sal_status_lbl)$/i.test(k)) return false;
     if (isBooleanColKey(k)) return false;
+    // A key that names a label is never a number, whatever word it starts with
+    // (salary_status, cost_type, payment_method, paid_date...).
+    if (/(?:^|_)(?:status|lbl|label|type|mode|category|class|role|name|str|list|kind|method|date|at|id|no|code|ref|by|stage|state|source|direction|reason|notes?)$/i.test(k)) return false;
     return /(?:^|_)(?:cr|pd|rem)$|price|cost|amount|total|vat_amount|^vat$|limit|salary|balance|remaining|haul|adj|indiff|rate_usd|daily_usd|principal|^value$|previous_value|^change$|cash_in|cash_out|closing_till|in_usd|out_usd|net_usd|open_usd|close_usd|in_lbp|out_lbp|net_lbp|close_lbp|close_combined|rec_usd|gave_usd|owes_usd|owes_lbp|ext_received_usd|ext_gave_usd|ext_owes_usd|ext_owes_lbp|usd_delta|lbp_delta|^lbp$|entries_cnt|overtime_rate|ot_bonus|l_per_100km|flag_count|qty|litres|capacity|factor|pct|percentage|days|hours|_count$|odometer|interest_rate|exchange_rate|^lat|^long|loads|fills|rules|tickets|trips|km_run|debit|credit|earnings|paid|base|ot_hrs|ot_pay|late_hrs|late_ded|absent_days|abs_ded|site_allow|perk_allow|ar_current|ar_1_60|ar_60_plus|ap_material|ap_haulage|ap_expense|ap_settled|ap_on_credit|opening_ap|opening_ar|credit_sales_ttc|cash_sales_ttc|cash_expense|settlements_paid|sales_ttc|net_sum|tons_sold|qty_sold|trans_rev|tally|leave_days|extra_usd|payroll_impact_usd|unmatched_usd|vouchers|accrued|outstanding|paid_fifo|logs_cnt|ot_logs|late_logs|vac_days|sick_days|net_att_impact|reimbursement|deduction|overtime_multiplier/i.test(k);
+  }
+
+  // Column filters, every present and future table (owner 2026-12-01: a Status filter listed only
+  // "= 0 / None"): the key name is a guess, the cells are the truth. A column whose cells read as words
+  // is filtered by its values (Active, Ended, No Contract...), never by number ranges.
+  const _colTextValsMemo = new Map();
+  function colValuesReadAsText(pool, colKey, view) {
+    if (!Array.isArray(pool) || !pool.length || !colKey) return false;
+    const memoKey = `${view}|${colKey}|${pool.length}|${STATE.company}|${STATE.period}|${STATE.dateFrom || ''}|${STATE.dateTo || ''}|${(SEED && SEED._customRev) || 0}`;
+    const hit = _colTextValsMemo.get(memoKey);
+    if (hit && hit.pool === pool) return hit.v;
+    const v = withRelPass(() => {
+      let txt = 0, num = 0;
+      const step = Math.max(1, Math.floor(pool.length / 240));
+      for (let i = 0; i < pool.length && (txt + num) < 240; i += step) {
+        const raw = resolveColVal(pool[i], colKey, view);
+        if (raw == null || raw === '' || typeof raw === 'boolean') continue;
+        if (typeof raw === 'number') { if (Number.isFinite(raw)) num++; continue; }
+        if (typeof raw === 'object') { txt++; continue; }
+        const s = String(raw).trim();
+        if (!s || s === '—') continue;
+        const n = Number(s.replace(/L\.L\.|LL|USD|LBP|[$€£,%\s]/gi, ''));
+        if (/\d/.test(s) && Number.isFinite(n)) num++;
+        else txt++;
+      }
+      return txt > 0 && txt >= num;
+    });
+    if (_colTextValsMemo.size > 400) _colTextValsMemo.clear();
+    _colTextValsMemo.set(memoKey, { pool, v });
+    return v;
+  }
+  function isNumericFilterCol(pool, colKey, view, declaredNumeric) {
+    if (!(declaredNumeric || isNumericColKey(colKey))) return false;
+    return !colValuesReadAsText(pool, colKey, view);
   }
 
   function isDefaultDescSortKey(colKey) {
@@ -13034,11 +13370,10 @@
         <div class="cf-controls" hidden aria-hidden="true">
           ${defs.map(def => {
             const curVal = String(cf[def.key] || '');
-            const isNum = def.kind === 'numeric' || isNumericColKey(def.key);
             const eagerOpts = view === 'ureg_equipment' || Boolean(curVal);
             const opts = !eagerOpts
               ? (def.key === 'company' ? [{ v: 'WTC', l: 'WTC' }, { v: 'BBConstruction', l: 'BBConstruction' }, { v: 'Lions Transport', l: 'Lions Transport' }] : [])
-              : (isNum
+              : (isNumericFilterCol(pool, def.key, view, def.kind === 'numeric')
                 ? buildNumericFilterOptions(pool, def.key, view)
                 : buildCategoricalFilterOptions(pool, def.key, view, 75));
             const hasCurInOpts = !curVal || opts.some(o => o.v === curVal);
@@ -13146,7 +13481,7 @@
     const pool = _tablePoolCache[view] || [];
     const curFilter = ((STATE.colFilters && STATE.colFilters[view]) || {})[colKey] || '';
     const curSort = STATE.sortBy[view] || {};
-    const isNum = isNumericColKey(colKey) || getColFilterDefsForView(view).some(d => d.key === colKey && d.kind === 'numeric');
+    const isNum = isNumericFilterCol(pool, colKey, view, getColFilterDefsForView(view).some(d => d.key === colKey && d.kind === 'numeric'));
     const catOpts = buildCategoricalFilterOptions(pool, colKey, view, 200);
     const numOpts = isNum ? buildNumericFilterOptions(pool, colKey, view) : [];
     const allOpts = isNum ? numOpts : catOpts;
@@ -13188,8 +13523,10 @@
           const cntBadge = o.count !== undefined ? fmtNum(o.count) : ((o.l.match(/\(([\d,]+)\)\s*$/) || [])[1] || '');
           const cfPct = optCnt > 0 ? Math.max(2, Math.min(100, (optCnt / cfBarDenom) * 100)) : 0;
           const isOptActive = curFilter === o.v || (curFilter.startsWith('=') && curFilter.slice(1) === o.v);
+          // A listed word value applies as an exact match: "Active" must not also catch "Inactive".
+          const applyVal = (!isNum && o.rawVal !== undefined) ? '=' + o.v : o.v;
           return `
-            <button type="button" class="cf-pop-opt ${isOptActive ? 'active' : ''}" data-cf-pop-val="${esc(o.v)}" data-cf-pct="${Math.round(cfPct)}" style="--cf-pct:${cfPct.toFixed(1)}%">
+            <button type="button" class="cf-pop-opt ${isOptActive ? 'active' : ''}" data-cf-pop-val="${esc(o.v)}" data-cf-pop-apply="${esc(applyVal)}" data-cf-pct="${Math.round(cfPct)}" style="--cf-pct:${cfPct.toFixed(1)}%">
               <span class="cf-pop-opt-lbl">${esc(rawLabel)}</span>
               <span class="cf-pop-opt-meta">
                 ${cntBadge ? `<b class="cf-pop-opt-cnt">${esc(cntBadge)}</b>` : ''}
@@ -13301,7 +13638,7 @@
     }
 
     pop.querySelectorAll('[data-cf-pop-val]').forEach(b => {
-      b.addEventListener('click', () => applyFilterVal(b.getAttribute('data-cf-pop-val') || ''));
+      b.addEventListener('click', () => applyFilterVal(b.getAttribute('data-cf-pop-apply') || b.getAttribute('data-cf-pop-val') || ''));
     });
 
     if (targetTh) {
@@ -16685,9 +17022,9 @@
     return canEnterForm('equipment', u) || canEnterForm('companyequipment', u) || canEnterForm('driver', u) || canEnterForm('sales', u) || canEnterForm('raw', u) || canEnterForm('fuel', u);
   }
   const WORD_EDITABLE_ID_KEY_RE = /^(id|name|code|ticket_no|origin_ticket_no|invoice_no|invoice|external_invoice|vat_invoice|voucher|reference|phone|contact|mof_no|financial_no|plate_no|serial_no)$/i;
-  const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|no_material_charge|includes_transport|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending)$/i;
+  const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|no_material_charge|includes_transport|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending|pay_dir)$/i;
   const WORD_LOCK_MODAL_ID_SET = new Set([
-    'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_pr_paydir', 'f_transunitprice', 'f_discount', 'f_tip', 'f_standing_disc',
+    'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_pr_paydir', 'f_settle_dir', 'f_transunitprice', 'f_discount', 'f_tip', 'f_standing_disc',
     'f_mat_total', 'f_trans_total', 'f_total_usd', 'f_gross_amount', 'f_amount', 'f_vat', 'f_net', 'f_total',
     'f_usd', 'f_lbp', 'f_fxrate', 'f_rate', 'f_vatpct', 'f_vatfx',
     'f_days', 'f_hours', 'f_sched_hours', 'f_worked_hours', 'f_ot_hours', 'f_late_hours', 'f_leave_days',
@@ -16769,7 +17106,7 @@
         lbl.appendChild(pill);
       }
     });
-    host.querySelectorAll('#uomQuickPills button, #rawPriceModePills button, #expPriceModePills button, #discUnitPills button, #ideDiscUnitPills button, [data-apply-standing-disc], #salPendingModePills button, #addExpItemRowBtn, [data-del-exp-item], #addRepItemRowBtn, [data-del-rep-item], [data-form-quickfill], [data-sal-quick], [data-conv-usd-preset], [data-loan-settle-pct], [data-loan-usd-preset], #originEditKmBtn, [data-reg-zone-mode], #modalClearSitePinBtn, #modalSiteClearPinBtn, #modalRegClearZoneBtn').forEach(btn => {
+    host.querySelectorAll('#uomQuickPills button, #rawPriceModePills button, #expPriceModePills button, #discUnitPills button, #ideDiscUnitPills button, #prPayDirBar button, #settlePayDirBar button, [data-apply-standing-disc], #salPendingModePills button, #addExpItemRowBtn, [data-del-exp-item], #addRepItemRowBtn, [data-del-rep-item], [data-form-quickfill], [data-sal-quick], [data-conv-usd-preset], [data-loan-settle-pct], [data-loan-usd-preset], #originEditKmBtn, [data-reg-zone-mode], #modalClearSitePinBtn, #modalSiteClearPinBtn, #modalRegClearZoneBtn').forEach(btn => {
       btn.disabled = true;
     });
     return restoredAny;
@@ -23912,7 +24249,7 @@
   function signedLegAmount(gross, disc = 0) {
     const g = round2(gross);
     const d = Number(disc || 0);
-    if (g < 0) return round2(g - Math.max(0, d));
+    if (g < 0) return d < 0 ? round2(g - d) : Math.min(0, round2(g + d));
     const net = round2(g - d);
     return d < 0 ? net : Math.max(0, net);
   }
@@ -40758,6 +41095,46 @@
     const sumSoPd = isSoUnfiltered ? round2(legBrk.totals.quarry_pd) : round2(_sumSoPd);
     const sumSoRem = isSoUnfiltered ? round2(legBrk.totals.quarry_rem) : round2(_sumSoRem);
 
+    // ---- 1c) Site by site: material and transport credit, the payments that name the site, what remains ----
+    const siteBalAll = getSitePayablesRows(legBrk);
+    const activeSiteBalChip = (!canRawExp && STATE.rawSiteBalFilter && STATE.rawSiteBalFilter !== 'all') ? 'all' : (STATE.rawSiteBalFilter || 'all');
+    const siteBalChip = (key, label) => `<button type="button" class="filter-chip ${activeSiteBalChip === key ? 'active' : ''}" data-rawsitebal-chip="${esc(key)}">${label}</button>`;
+    let sbSiteCnt = 0, sbOpenCnt = 0, sbOverCnt = 0, sbSettledCnt = 0, sbNoSiteCnt = 0;
+    for (let i = 0; i < siteBalAll.length; i++) {
+      const r = siteBalAll[i];
+      if (r.no_site) { sbNoSiteCnt += 1; continue; }
+      sbSiteCnt += 1;
+      if (r.open_usd > 0.005) sbOpenCnt += 1;
+      if (r.over_usd > 0.005) sbOverCnt += 1;
+      if (r.status === 'Settled') sbSettledCnt += 1;
+    }
+    const siteBalPool = siteBalAll.filter(r => {
+      if (qRaw && !norm(r.site).includes(qRaw) && !norm(r.parties).includes(qRaw)) return false;
+      if (activeSiteBalChip === 'open') return !r.no_site && r.open_usd > 0.005;
+      if (activeSiteBalChip === 'overpaid') return !r.no_site && r.over_usd > 0.005;
+      if (activeSiteBalChip === 'settled') return r.status === 'Settled';
+      if (activeSiteBalChip === 'no_site') return r.no_site;
+      return true;
+    });
+    const siteBalRows = sortRows(siteBalPool, 'raw_site_bal', canRawExp ? 'total_rem' : 'loads', 'desc');
+    const shownSiteBal = siteBalRows.slice(0, shownCount('raw_site_bal'));
+    const isSbUnfiltered = !qRaw && activeSiteBalChip === 'all' && siteBalRows.length === siteBalAll.length && legBrk && legBrk.totals;
+    let sumSbLoads = 0, sumSbQty = 0, _sbMatCr = 0, _sbMatPd = 0, _sbTrCr = 0, _sbTrPd = 0;
+    for (let i = 0; i < siteBalRows.length; i++) {
+      const r = siteBalRows[i];
+      sumSbLoads += Number(r.loads || 0);
+      sumSbQty += Number(r.qty || 0);
+      _sbMatCr += r.mat_cr; _sbMatPd += r.mat_pd; _sbTrCr += r.trans_cr; _sbTrPd += r.trans_pd;
+    }
+    sumSbQty = round2(sumSbQty);
+    // Unfiltered, the totals are the supplier tables' own totals (the rows are the same money cut by site).
+    const sumSbMatCr = isSbUnfiltered ? round2(legBrk.totals.quarry_cr) : round2(_sbMatCr);
+    const sumSbMatPd = isSbUnfiltered ? round2(legBrk.totals.quarry_pd) : round2(_sbMatPd);
+    const sumSbTrCr = isSbUnfiltered ? round2(legBrk.totals.trans_cr) : round2(_sbTrCr);
+    const sumSbTrPd = isSbUnfiltered ? round2(legBrk.totals.trans_pd) : round2(_sbTrPd);
+    const sumSbMatRem = round2(sumSbMatCr - sumSbMatPd);
+    const sumSbTrRem = round2(sumSbTrCr - sumSbTrPd);
+
     let trOwedCnt = 0, trAdvCnt = 0, trSupCnt = 0, trCustCnt = 0, trBothCnt = 0;
     const trNoWaKeys = new Set();
     for (let i = 0; i < transPayAll.length; i++) {
@@ -41312,6 +41689,99 @@
                 <td class="r">${canRawExp ? `<b>${fmtUSD(sumTrCr, 2)}</b>` : '<b>Restricted</b>'}</td>
                 <td class="r">${canRawExp ? `<b>${fmtUSD(sumTrPd, 2)}</b>` : '<b>Restricted</b>'}</td>
                 <td class="r">${canRawExp ? `<b>${fmtUSD(sumTrRem, 2)}</b>` : '<b>Restricted</b>'}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-card" id="rawSiteBalPanel" style="margin-bottom:14px" data-keep-cols="1">
+        <div class="panel-head" style="flex-wrap:wrap;gap:8px">
+          <div>
+            <div class="panel-title"><span>SITES · CREDIT, PAYMENTS &amp; REMAINING BY SITE</span></div>
+            <span class="ph-sub">Material and transport credit at each site against the payments made for that site</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <div class="chip-bar">${siteBalChip('all', `All Sites (${sbSiteCnt})`)}${canRawExp ? `${siteBalChip('open', `Owed by Us (${sbOpenCnt})`)}${siteBalChip('overpaid', `Overpaid (${sbOverCnt})`)}${siteBalChip('settled', `Settled (${sbSettledCnt})`)}${sbNoSiteCnt > 0 || activeSiteBalChip === 'no_site' ? siteBalChip('no_site', `No Site on Payment (${sbNoSiteCnt})`) : ''}` : ''}</div>
+            <span class="panel-meta" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              ${(canRawExp && canEnterForm('settlement')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-open-modal="settlement" data-prefill-leg="quarry">+ Supplier Settlement</button>' : ''}
+              ${exportBtn('rawSiteBalPanel', 'Sites_Credit_Payments_Remaining')}
+            </span>
+          </div>
+        </div>
+        ${renderColFilterBar('raw_site_bal')}
+        <div class="table-wrap">
+          <table class="ledger-table">
+            <thead>
+              <tr>
+                ${th('raw_site_bal', 'Site', 'site')}${th('raw_site_bal', 'Site Owner / Hauler', 'parties')}
+                ${th('raw_site_bal', 'Loads', 'loads', 'r')}${th('raw_site_bal', 'Qty (m³)', 'qty', 'r')}
+                ${th('raw_site_bal', 'Mat. Credit ($)', 'mat_cr', 'r')}${th('raw_site_bal', 'Mat. Paid ($)', 'mat_pd', 'r')}${th('raw_site_bal', 'Mat. Remaining ($)', 'mat_rem', 'r')}
+                ${th('raw_site_bal', 'Trans. Credit ($)', 'trans_cr', 'r')}${th('raw_site_bal', 'Trans. Paid ($)', 'trans_pd', 'r')}${th('raw_site_bal', 'Trans. Remaining ($)', 'trans_rem', 'r')}
+                ${th('raw_site_bal', 'Total Remaining ($)', 'total_rem', 'r')}
+              </tr>
+            </thead>
+            <tbody>
+              ${shownSiteBal.map(r => {
+                const sbMoney = v => (canRawExp ? (Math.abs(v) >= 0.005 ? fmtUSD(v, 2) : '—') : '<span class="mu">Restricted</span>');
+                const sbParties = String(r.parties || '').split(', ').filter(Boolean);
+                const sbPartiesHtml = !sbParties.length
+                  ? '—'
+                  : (sbParties.length <= 2
+                    ? sbParties.map(pn => relLink('suppliers', pn, pn, true)).join(', ')
+                    : `${sbParties.slice(0, 2).map(pn => relLink('suppliers', pn, pn, true)).join(', ')} <span class="badge badge-neutral" data-ui-tip="${esc(r.parties)}">+${sbParties.length - 2}</span>`);
+                const sbMatCrHtml = !canRawExp
+                  ? '<span class="mu">Restricted</span>'
+                  : (Math.abs(r.mat_cr) < 0.005 ? '—' : (r.mat_cr < -0.005 && Number(r.mat_site_paid || 0) + r.mat_cr >= -0.005 ? sitePaysMoneyHtml(r.mat_cr, 'amount') : fmtUSD(r.mat_cr, 2)));
+                // What remains on a leg. When one supplier is still owed at the site and another is overpaid there, both
+                // parts show (the CSV keeps the net figure); a no-site line has no balance of its own.
+                const sbRem = (v, owes, open, over) => {
+                  if (r.no_site) return canRawExp ? '<span class="mu">—</span>' : '<span class="mu">Restricted</span>';
+                  if (canRawExp && open > 0.005 && (over > 0.005 || Number(owes || 0) > 0.005)) {
+                    const parts = [fmtRemCell(open, 0)];
+                    if (Number(owes || 0) > 0.005) parts.push(sitePaysMoneyHtml(-owes, 'balance'));
+                    if (over > 0.005) parts.push(fmtRemCell(-over, 0));
+                    return `<span class="site-pays-mixed" data-site-bal-mixed="1" data-csv="${esc(fmtUSD(v, 2))}">${parts.join(' <span class="mu" data-no-i18n="1">·</span> ')}</span>`;
+                  }
+                  return fmtRemCell(v, owes);
+                };
+                // Paid on a leg; the part that came from payments naming no site is marked beside it.
+                const sbPaid = (v, took) => {
+                  if (!canRawExp) return '<span class="mu">Restricted</span>';
+                  if (Math.abs(v) < 0.005) return '—';
+                  return took > 0.005
+                    ? `<span data-csv="${esc(fmtUSD(v, 2))}">${fmtUSD(v, 2)} <span class="badge badge-neutral" data-site-bal-alloc="1" data-ui-tip="Payments that name no site, applied to the oldest open site first"><span>No Site</span> <span data-no-i18n="1">${fmtUSD(took, 2)}</span></span></span>`
+                    : fmtUSD(v, 2);
+                };
+                return `
+                <tr${r.no_site ? ' class="is-ended-row" data-site-bal-nosite="1"' : (r.site.startsWith('(') ? '' : ` class="rrow" data-rkey="sites" data-rid="${esc((siteInfo(r.site, 'raw') || {}).id || r.site)}"`)}>
+                  <td>${r.no_site ? '<span class="mu">No Site on Payment</span>' : (r.site.startsWith('(') ? esc(r.site) : relLink('sites', r.site, r.site, true))}</td>
+                  <td>${sbPartiesHtml}</td>
+                  <td class="r">${r.loads ? fmtNum(r.loads) : '—'}</td>
+                  <td class="r">${Math.abs(r.qty) >= 0.05 ? `${fmtNum(r.qty, 0)} m³` : '—'}</td>
+                  <td class="r">${sbMatCrHtml}</td>
+                  <td class="r">${sbPaid(r.mat_pd, r.mat_alloc)}</td>
+                  <td class="r">${sbRem(r.mat_rem, r.mat_owes_us, r.mat_open, r.mat_over)}</td>
+                  <td class="r">${sbMoney(r.trans_cr)}</td>
+                  <td class="r">${sbPaid(r.trans_pd, r.trans_alloc)}</td>
+                  <td class="r">${sbRem(r.trans_rem, r.trans_owes_us, r.trans_open, r.trans_over)}</td>
+                  <td class="r">${sbRem(r.total_rem, round2(Number(r.mat_owes_us || 0) + Number(r.trans_owes_us || 0)), r.open_usd, r.over_usd)}</td>
+                </tr>`;
+              }).join('') || emptyRow(11, qRaw ? `No sites match "${STATE.search}".` : 'No site balances in this scope')}
+              ${showMoreRow('raw_site_bal', siteBalRows.length, 11)}
+            </tbody>
+            <tfoot>
+              <tr>
+                <td colspan="2"><b>TOTAL (${fmtNum(siteBalRows.filter(r => !r.no_site).length)} SITES)</b></td>
+                <td class="r"><b>${fmtNum(sumSbLoads)}</b></td>
+                <td class="r"><b>${fmtNum(sumSbQty, 0)} m³</b></td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbMatCr, 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbMatPd, 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbMatRem, 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTrCr, 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTrPd, 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTrRem, 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(round2(sumSbMatRem + sumSbTrRem), 2)}</b>` : '<b>Restricted</b>'}</td>
               </tr>
             </tfoot>
           </table>
@@ -53452,16 +53922,25 @@
       if (vatFilter === 'app') return isAppRecord(v);
       return true;
     });
+    // No sort picked: billed first, newest first. The column filters and chart drill apply either way.
     const vatRows = STATE.sortBy.vatinv
       ? sortRows(vatFiltered, 'vatinv', 'date', 'desc')
-      : vatFiltered.slice().sort((a, b) => {
-          const ba = isBilledVat(a) ? 1 : 0;
-          const bb = isBilledVat(b) ? 1 : 0;
-          if (bb !== ba) return bb - ba;
-          const da = String(a.date || '');
-          const db = String(b.date || '');
-          if (db !== da) return db.localeCompare(da);
-          return Number(b.invoice_no || 0) - Number(a.invoice_no || 0);
+      : withRelPass(() => {
+          _tablePoolCache.vatinv = vatFiltered;
+          let pool = hasActiveColFilters('vatinv') ? applyColFiltersForView(vatFiltered, 'vatinv') : vatFiltered;
+          const vatDrill = getRegDrill('vatinv');
+          if (vatDrill) pool = pool.filter(r => regDrillMatch(r, vatDrill, 'vatinv', 'vatinv'));
+          const out = pool.slice().sort((a, b) => {
+            const ba = isBilledVat(a) ? 1 : 0;
+            const bb = isBilledVat(b) ? 1 : 0;
+            if (bb !== ba) return bb - ba;
+            const da = String(a.date || '');
+            const db = String(b.date || '');
+            if (db !== da) return db.localeCompare(da);
+            return Number(b.invoice_no || 0) - Number(a.invoice_no || 0);
+          });
+          _tableShownRows.vatinv = out;
+          return out;
         });
     const shownVat = sliceShown('vatinv', vatRows);
     const vatChip = (kKey, lbl) => `<button type="button" class="filter-chip ${vatFilter === kKey ? 'active' : ''}" data-vatinv-chip="${esc(kKey)}">${lbl}</button>`;
@@ -53831,7 +54310,7 @@
           <table class="ledger-table">
             <thead>
               <tr>
-                ${th('vatinv', 'Invoice #', 'invoice_no')}${th('vatinv', 'Date', 'date')}${th('vatinv', 'Co.', 'company')}${th('vatinv', 'Customer', 'customer')}${th('vatinv', 'Status', 'net_amount')}
+                ${th('vatinv', 'Invoice #', 'invoice_no')}${th('vatinv', 'Date', 'date')}${th('vatinv', 'Co.', 'company')}${th('vatinv', 'Customer', 'customer')}${th('vatinv', 'Status', 'billing_status')}
                 ${th('vatinv', 'Tickets', 'tickets_count', 'r')}${th('vatinv', 'Net ($)', 'net_amount', 'r')}${th('vatinv', 'VAT 11% ($)', 'vat_amount', 'r')}${th('vatinv', 'Total ($)', 'total_ttc', 'r')}
               </tr>
             </thead>
@@ -54016,12 +54495,14 @@
     const cashSupSet = new Set(supAll.filter(s => Math.abs(Number(s.cash_expense || 0)) > 0.005).map(s => normSupPayable(s.Supplier)));
     const ivaSupSet = new Set(supAll.filter(s => s.IVA === 'Yes').map(s => normSupPayable(s.Supplier)));
     const base = filterRecords(SEED.records.settlements);
+    const receivedSupCount = base.filter(r => isSitePaysAmount(r.amount)).length;
     const settleShiftStats = countDateShiftedRows(base);
     const spays = sortRows(base.filter(r => {
       if (STATE.chipFilter === 'app') return isAppRecord(r);
       if (STATE.chipFilter === 'date_shifted') return isRowDateShifted(r);
       if (STATE.chipFilter === 'cross_month_shift') return isRowCrossMonthShifted(r);
       if (STATE.chipFilter === 'payments_only') return settlementKind(r) === 'Payment';
+      if (STATE.chipFilter === 'received_from_sup') return isSitePaysAmount(r.amount);
       if (STATE.chipFilter === 'vat_paid') return settlementKind(r) === 'VAT paid';
       if (STATE.chipFilter === 'open_ap') return openApSupSet.has(norm(r.supplier));
       if (STATE.chipFilter === 'no_whatsapp') return noWaSupSet.has(norm(r.supplier));
@@ -54036,10 +54517,10 @@
     const shown = spays.slice(0, shownCount('settle'));
     const methods = uniqSorted(SEED.records.settlements.map(r => r.method));
     const chip = (key, label) => `<button type="button" class="filter-chip ${STATE.chipFilter === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
-    let sumAmt = 0, sumDisc = 0, sumPay = 0, sumVatPaid = 0, sumIvaPaid = 0, sumCommPaid = 0;
+    let sumAmt = 0, sumDisc = 0, sumPay = 0, sumVatPaid = 0, sumIvaPaid = 0, sumCommPaid = 0, sumRecFromSup = 0;
     const byCoSettle = {
-      WTC: { n: 0, pay: 0, vat: 0, iva: 0, comm: 0 },
-      BBConstruction: { n: 0, pay: 0, vat: 0, iva: 0, comm: 0 }
+      WTC: { n: 0, pay: 0, vat: 0, iva: 0, comm: 0, rec: 0 },
+      BBConstruction: { n: 0, pay: 0, vat: 0, iva: 0, comm: 0, rec: 0 }
     };
     spays.forEach(s => {
       const a = Number(s.amount || 0);
@@ -54048,16 +54529,23 @@
       const kd = settlementKind(s);
       sumAmt += a;
       sumDisc += d;
-      if (kd === 'Payment') sumPay += tot;
-      else if (kd === 'VAT paid') sumVatPaid += tot;
-      else if (kd === 'Invoice paid') sumIvaPaid += tot;
-      else if (kd === 'Commission paid') sumCommPaid += tot;
+      const isRecFromSite = a < -0.005;
+      if (isRecFromSite) sumRecFromSup = round2(sumRecFromSup + Math.abs(a));
+      if (!isRecFromSite) {
+        if (kd === 'Payment') sumPay += tot;
+        else if (kd === 'VAT paid') sumVatPaid += tot;
+        else if (kd === 'Invoice paid') sumIvaPaid += tot;
+        else if (kd === 'Commission paid') sumCommPaid += tot;
+      }
       const b = byCoSettle[s.company];
       if (b) {
-        if (kd === 'Payment') { b.n += 1; b.pay += tot; }
-        else if (kd === 'VAT paid') b.vat += tot;
-        else if (kd === 'Invoice paid') b.iva += tot;
-        else if (kd === 'Commission paid') b.comm += tot;
+        if (isRecFromSite) b.rec = round2(b.rec + Math.abs(a));
+        else {
+          if (kd === 'Payment') { b.n += 1; b.pay += tot; }
+          else if (kd === 'VAT paid') b.vat += tot;
+          else if (kd === 'Invoice paid') b.iva += tot;
+          else if (kd === 'Commission paid') b.comm += tot;
+        }
       }
     });
     const wtcSp = byCoSettle.WTC;
@@ -54171,7 +54659,7 @@
         <div class="table-toolbar">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             ${searchBox('Search voucher #, supplier, hauler, vendor, method, reference...')}
-            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('payments_only', 'Payments Only')}${chip('vat_paid', 'VAT Paid')}${methods.map(mm => chip(mm, mm)).join('')}${chip('open_ap', 'Open AP')}${overpaidSupCnt > 0 ? chip('overpaid_ap', `Overpaid (${overpaidSupCnt})`) : ''}${chip('mat_leg', 'Material Leg')}${chip('haul_leg', 'Transport Leg')}${chip('exp_leg', 'Expense Leg')}${chip('cash_vendor', 'Cash Vendors')}${chip('iva_sup', 'IVA Suppliers')}${renderDateShiftChipsHtml(settleShiftStats)}${chip('app', 'App-entered')}</div>
+            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('payments_only', 'Payments Only')}${receivedSupCount > 0 ? chip('received_from_sup', `Received (${receivedSupCount})`) : ''}${chip('vat_paid', 'VAT Paid')}${methods.map(mm => chip(mm, mm)).join('')}${chip('open_ap', 'Open AP')}${overpaidSupCnt > 0 ? chip('overpaid_ap', `Overpaid (${overpaidSupCnt})`) : ''}${chip('mat_leg', 'Material Leg')}${chip('haul_leg', 'Transport Leg')}${chip('exp_leg', 'Expense Leg')}${chip('cash_vendor', 'Cash Vendors')}${chip('iva_sup', 'IVA Suppliers')}${renderDateShiftChipsHtml(settleShiftStats)}${chip('app', 'App-entered')}</div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn cf-liquidity-brief-btn cf-payables-btn" id="apPayablesOptimizerBtn" data-payables-optimizer-open="1" data-po-source="suppliers" aria-expanded="false" data-ui-tip="Open Supplier Payables, 3-Leg Cash-Outflow &amp; Early-Settlement Optimizer Studio">${ic('suppliers')} Payables Optimizer</button>
@@ -54188,6 +54676,7 @@
             <div class="sales-recon-head"><span class="badge badge-brass">WTC</span><b>${fmtNum(wtcSp.n)} Payments</b><span class="sales-recon-act">Filter WTC Only</span></div>
             <div class="sales-recon-metrics">
               <span><small>Settlements Paid</small><b class="brass">${fmtUSD(wtcSp.pay, 2)}</b></span>
+              ${wtcSp.rec > 0.005 ? `<span><small>Received From Sites</small><b class="good">${fmtUSD(wtcSp.rec, 2)}</b></span>` : ''}
               <span><small>VAT Paid</small><b>${fmtUSD(wtcSp.vat, 2)}</b></span>
               <span><small>IVA Invoices</small><b>${fmtUSD(wtcSp.iva, 2)}</b></span>
               <span><small>Commission</small><b>${fmtUSD(wtcSp.comm, 2)}</b></span>
@@ -54197,6 +54686,7 @@
             <div class="sales-recon-head"><span class="badge badge-info">BBConstruction</span><b>${fmtNum(bbcSp.n)} Payments</b><span class="sales-recon-act">Filter BBC Only</span></div>
             <div class="sales-recon-metrics">
               <span><small>Settlements Paid</small><b class="brass">${fmtUSD(bbcSp.pay, 2)}</b></span>
+              ${bbcSp.rec > 0.005 ? `<span><small>Received From Sites</small><b class="good">${fmtUSD(bbcSp.rec, 2)}</b></span>` : ''}
               <span><small>VAT Paid</small><b>${fmtUSD(bbcSp.vat, 2)}</b></span>
               <span><small>IVA Invoices</small><b>${fmtUSD(bbcSp.iva, 2)}</b></span>
               <span><small>Commission</small><b>${fmtUSD(bbcSp.comm, 2)}</b></span>
@@ -54213,6 +54703,7 @@
             </div>
             <div class="sales-recon-metrics">
               <span><small>Settlements Paid</small><b class="brass">${fmtUSD(sumPay, 2)}</b></span>
+              ${sumRecFromSup > 0.005 ? `<span><small>Received From Sites</small><b class="good">${fmtUSD(sumRecFromSup, 2)}</b></span>` : ''}
               <span><small>VAT Paid</small><b>${fmtUSD(sumVatPaid, 2)}</b></span>
               <span><small>IVA Invoices</small><b>${fmtUSD(sumIvaPaid, 2)}</b></span>
               <span><small>Commission</small><b>${fmtUSD(sumCommPaid, 2)}</b></span>
@@ -54234,9 +54725,9 @@
                   <td class="mono">${esc(recordDateDMY(sp))}${repDateShiftBadge(sp)}${appCell(sp, 'settlements')}</td>
                   <td class="mono">${esc(sp.name)}${sp.reference ? ` <span class="mu">· ${esc(sp.reference)}</span>` : ''}</td>
                   <td>${coBadge(sp.company)}</td>
-                  <td>${relLink('suppliers', sp.supplier, sp.supplier, true)}</td>
+                  <td>${relLink('suppliers', sp.supplier, sp.supplier, true)}${(() => { const stNm = (sp.payable_leg === 'quarry' || sp.payable_leg === 'transportation') ? settlementSiteOf(sp) : ''; return stNm ? ` <span class="mu" data-settle-site="1" data-no-i18n="1">· ${esc(stNm)}</span>` : ''; })()}</td>
                   <td>${esc(sp.method)} <span class="mu" style="font-size:10px">(${esc(settlementKind(sp))})</span></td>
-                  <td class="r"><strong>${fmtUSD(sp.amount, 2)}</strong></td>
+                  <td class="r">${isSitePaysAmount(sp.amount) ? sitePaysMoneyHtml(sp.amount, 'settle_received', 2) : `<strong>${fmtUSD(sp.amount, 2)}</strong>`}</td>
                   <td class="r">${sp.discount ? fmtUSD(sp.discount, 2) : '—'}</td>
                 </tr>
               `).join('') || emptyRow(7, periodEmptyMsg(SEED.records.settlements, 'supplier settlements'))}
@@ -121051,14 +121542,24 @@
         ${dateField}
         ${repDateField}
         ${fld('Supplier / Hauler *', inp('f_supplier', 'text', '', 'list="dl_suppliers" placeholder="Select or type supplier..."') + dl('dl_suppliers', supplierNames()), { hintId: 'hint_supplier', hint: '' })}
+        <div class="form-field" id="wrap_f_settle_dir">
+          <label><span class="pa-fld-lbl">Direction *</span></label>
+          <div class="exp-method-seg pr-paydir-bar" id="settlePayDirBar" role="group" aria-label="Settlement cash direction">
+            <button type="button" class="exp-mth-pill is-pr-we-pay active" data-settle-paydir="we_pay" aria-pressed="true">We Pay</button>
+            <button type="button" class="exp-mth-pill is-pr-site-pays" data-settle-paydir="they_pay" aria-pressed="false">They Pay Us</button>
+          </div>
+          <input type="hidden" id="f_settle_dir" value="we_pay">
+          <span class="hint" id="hint_settle_dir"></span>
+        </div>
         ${fld('Payment Method *', sel('f_method', [['Payment', 'Payment'], ['Barter', 'Barter'], ['VAT', 'VAT 11% only'], ['IVA', 'IVA invoice (net + VAT)']], 'Payment'))}
         ${fld('Payable Leg *', sel('f_payable_leg', [
           ['quarry', '1 · Material'],
           ['transportation', '2 · Transport'],
           ['expense', '3 · Expense (Bills & Overhead)']
         ], 'expense'), { id: 'wrap_f_payable_leg', hintId: 'hint_payable_leg', hint: '' })}
-        ${fld('Amount Paid ($) *', inp('f_amount', 'number', '', 'step="0.01" min="0" inputmode="decimal"'), { hintId: 'hint_amount', hint: '' })}
-        ${fld(`<span class="disc-unit-lbl-bar"><span>Difference / Discount</span>${renderDiscUnitPillsHtml(FORM_UI.discInputUnit, 'modal')}</span>`, inp('f_discount', 'number', '0.00', 'step="0.01" min="0" inputmode="decimal"'), { hintId: 'hint_disc', hint: '', afterHtml: '<div id="settleDiscNudge" class="disc-stand-nudge" hidden></div>' })}
+        ${fld('Site Paid For', inp('f_settle_site', 'text', '', 'list="dl_settle_sites" placeholder="All sites, oldest loads first"') + dl('dl_settle_sites', []), { id: 'wrap_f_settle_site', hintId: 'hint_settle_site', hint: '', hidden: true })}
+        ${fld('Amount Paid ($) *', inp('f_amount', 'number', '', 'step="0.01"'), { id: 'wrap_f_amount', hintId: 'hint_amount', hint: '' })}
+        ${fld(`<span class="disc-unit-lbl-bar"><span>Difference / Discount</span>${renderDiscUnitPillsHtml(FORM_UI.discInputUnit, 'modal')}</span>`, inp('f_discount', 'number', '0.00', 'step="0.01" min="0" inputmode="decimal"'), { id: 'wrap_f_discount', hintId: 'hint_disc', hint: '', afterHtml: '<div id="settleDiscNudge" class="disc-stand-nudge" hidden></div>' })}
         ${nearCopyAmtJumpHtml()}
         ${fld('Reference', inp('f_reference', 'text', '', 'placeholder="Cheque / transfer no."'))}
         ${notesField}
@@ -121068,9 +121569,9 @@
       <div id="settleQuickContextStrip" class="att-contract-strip" hidden style="margin-top:8px"></div>
       <div id="paSupSubgridWrap"></div>
       <div class="live-calc">
-        <div><small>Open AP before</small><b id="calc_before">—</b></div>
-        <div><small>Paid + discount</small><b id="calc_total">$0.00</b></div>
-        <div><small>Open AP after</small><b id="calc_after">—</b></div>
+        <div><small id="lbl_calc_settle_before">Open AP before</small><b id="calc_before">—</b></div>
+        <div><small id="lbl_calc_settle_total">Paid + discount</small><b id="calc_total">$0.00</b></div>
+        <div><small id="lbl_calc_settle_after">Open AP after</small><b id="calc_after">—</b></div>
         <div><small>Allocation</small><b id="calc_alloc">Oldest leg first</b></div>
       </div>
     `;
@@ -127887,12 +128388,7 @@
     const haulTier = (haulRule && !effHaulIsIndiff && !isPendOnlyEdit && effCap && window.MFG_FORMS) ? window.MFG_FORMS.matchTier(haulRule, Number(effCap)) : { tier: 0, adj: 0, transAdj: 0 };
     const tierAdj = (FORM_UI.priceManual || isFieldAdminUnlocked('f_unitprice') || useMatIndiff || isPendOnlyEdit) ? 0 : Number(matTier.adj || 0);
     const tierTrAdj = (FORM_UI.transManual || isFieldAdminUnlocked('f_transunitprice') || !is3PHauler || effHaulIsIndiff || isPendOnlyEdit) ? 0 : Number(haulTier.transAdj || haulTier.adj || 0);
-    const signedRawLeg = (gross, d) => {
-      const g = round2(gross);
-      if (g < 0) return round2(g - Math.max(0, d));
-      const net = round2(g - d);
-      return d < 0 ? net : Math.max(0, net);
-    };
+    const signedRawLeg = signedLegAmount;
     const mat = isPendOnlyEdit
       ? (useMatIndiff ? signedRawLeg(up, disc) : signedRawLeg(qty * up, disc))
       : (editRawCalc
@@ -129215,6 +129711,29 @@
   function recalcSettlement() {
     const supplier = val('f_supplier');
     const settleCo = val('f_company') || defaultEntryCompany();
+    const settleDirEl = $('f_settle_dir');
+    if (settleDirEl && $('f_amount') && Number($('f_amount').value) < 0) {
+      settleDirEl.value = 'they_pay';
+      $('f_amount').value = String(Math.abs(Number($('f_amount').value)));
+    }
+    const theyPay = Boolean(settleDirEl && settleDirEl.value === 'they_pay');
+    const settleDirBar = $('settlePayDirBar');
+    if (settleDirBar) {
+      settleDirBar.querySelectorAll('[data-settle-paydir]').forEach(b => {
+        const on = b.getAttribute('data-settle-paydir') === (theyPay ? 'they_pay' : 'we_pay');
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    }
+    setHint('hint_settle_dir', theyPay ? 'Type the amount without a minus sign. It is saved as money they paid us.' : '', theyPay ? 'ok' : '');
+    const amtLblEl = document.querySelector('#wrap_f_amount .pa-fld-lbl');
+    if (amtLblEl) amtLblEl.textContent = theyPay ? 'Amount Received ($) *' : 'Amount Paid ($) *';
+    const hasLegacyDisc = Boolean(STATE.editingRecord && STATE.editingRecord.crKey === 'settlements' && STATE.editingRecord.orig && Math.abs(Number(STATE.editingRecord.orig.discount || 0)) > 0.005);
+    setFieldVisible('wrap_f_discount', !theyPay || hasLegacyDisc);
+    if (theyPay && !hasLegacyDisc) {
+      FORM_UI.discInputUnit = 'usd';
+      FORM_UI.settleGrossBase = null;
+    }
     if (FORM_UI.settleLegLocked && FORM_UI.stmt16LegLockCtx && normSupPayable(supplier) !== normSupPayable(FORM_UI.stmt16LegLockCtx.supplier)) {
       FORM_UI.settleLegLocked = false;
       FORM_UI.stmt16LegLockCtx = null;
@@ -129231,7 +129750,7 @@
     }
     const methodEl = $('f_method');
     if (methodEl) {
-      const blockVatForLeg = Boolean(lockCtx && lockCtx.payableLeg !== 'expense');
+      const blockVatForLeg = Boolean((lockCtx && lockCtx.payableLeg !== 'expense') || theyPay);
       Array.from(methodEl.options || []).forEach(opt => {
         if (/^(VAT|VATConfig|IVA)$/i.test(String(opt.value || ''))) {
           opt.disabled = blockVatForLeg;
@@ -129271,9 +129790,13 @@
       : (isVatMethod ? 'expense' : (val('f_payable_leg') || prevSettleLeg || inferSettlementPayableLeg(supplier, method, settleCo)));
     const singleScopeBu = COMPANY_BU_MATCH[STATE.company] || '';
     const sameSingleCo = Boolean(!settleCo || (singleScopeBu && canonCompany(settleCo) === singleScopeBu));
-    const lockCoOpen = (lockCtx && lockCtx.byCoOpen && Object.prototype.hasOwnProperty.call(lockCtx.byCoOpen, settleCo))
-      ? Number(lockCtx.byCoOpen[settleCo] || 0)
-      : (lockCtx && (!lockCtx.byCoOpen || !Object.keys(lockCtx.byCoOpen).length) ? Number(lockCtx.allTimeLegBal || lockCtx.closingBal || 0) : 0);
+    const lockCoOpen = (lockCtx && lockCtx.theyPay)
+      ? (lockCtx.byCoOwedToUs && Object.prototype.hasOwnProperty.call(lockCtx.byCoOwedToUs, settleCo)
+          ? -Number(lockCtx.byCoOwedToUs[settleCo] || 0)
+          : Number(lockCtx.allTimeLegBal || lockCtx.closingBal || 0))
+      : ((lockCtx && lockCtx.byCoOpen && Object.prototype.hasOwnProperty.call(lockCtx.byCoOpen, settleCo))
+          ? Number(lockCtx.byCoOpen[settleCo] || 0)
+          : (lockCtx && (!lockCtx.byCoOpen || !Object.keys(lockCtx.byCoOpen).length) ? Number(lockCtx.allTimeLegBal || lockCtx.closingBal || 0) : 0));
     const isNonMfgSettleCo = Boolean(settleCo && getActiveIndustry(settleCo) !== 'Manufacturing');
     let before = sameSingleCo
       ? openApBalance(supplier)
@@ -129284,7 +129807,7 @@
         : round2(lockCoOpen);
     }
     syncDiscUnitPillsDom($('modalBody'), FORM_UI.discInputUnit, Boolean(canModifyTextOnly()), 'modal');
-    if (FORM_UI.discInputUnit === 'pct' && FORM_UI._lastModalInputId === 'f_amount') {
+    if (FORM_UI.discInputUnit === 'pct' && FORM_UI._lastModalInputId === 'f_amount' && !theyPay) {
       const typedNetAmt = Math.max(0, num('f_amount'));
       const baseSnap = FORM_UI.settleGrossBase > 0 ? FORM_UI.settleGrossBase : 0;
       if (baseSnap > 0 && typedNetAmt <= baseSnap + 0.005) {
@@ -129298,16 +129821,18 @@
       syncDiscUnitPillsDom($('modalBody'), 'usd', Boolean(canModifyTextOnly()), 'modal');
     }
     const rawAmtSt = num('f_amount');
+    const magAmt = round2(Math.abs(rawAmtSt));
     const baseStForPct = FORM_UI.settleGrossBase > 0 ? FORM_UI.settleGrossBase : Math.max(0, rawAmtSt);
     const discStSet = evalDiscInputState(num('f_discount'), baseStForPct, FORM_UI.discInputUnit);
     let amount = rawAmtSt;
-    let disc = discStSet.usd;
-    if (FORM_UI.discInputUnit === 'pct' && FORM_UI.settleGrossBase > 0) {
+    let disc = (theyPay && !hasLegacyDisc) ? 0 : discStSet.usd;
+    if (!theyPay && FORM_UI.discInputUnit === 'pct' && FORM_UI.settleGrossBase > 0) {
       disc = Math.min(FORM_UI.settleGrossBase, discStSet.usd);
       amount = Math.max(0, round2(FORM_UI.settleGrossBase - disc));
       if ($('f_amount') && FORM_UI._lastModalInputId !== 'f_amount') $('f_amount').value = amount.toFixed(2);
     }
-    const totRelief = round2(Math.max(0, amount) + Math.max(0, disc));
+    const signedAmt = theyPay ? (magAmt > 0 ? -magAmt : 0) : round2(amount);
+    const totRelief = theyPay ? round2(signedAmt + disc) : round2(Math.max(0, amount) + Math.max(0, disc));
     let legOpenRem = isVatMethod
       ? Number(legInfo.row ? (legInfo.row.exp_vat_rem_usd || legInfo.expRem || 0) : 0)
       : (payableLeg === 'quarry'
@@ -129335,9 +129860,17 @@
     const minOverWarnUsd = Math.max(0, Number(getAlertParam('S20', 'min_overpaid_usd', 100)) || 100);
     const editOrigRel = getEditSettlementOrigRelief(settleCo, supplier, payableLeg, method);
     const legOpenWithEdit = round2(Number(legOpenRem || 0) + editOrigRel);
+    const owedOnLegUsd = round2(Math.max(0, -legOpenWithEdit));
     const legExcessUsd = !isVatMethod && !/^(Config|VATConfig|VAT|IVA)$/i.test(method)
-      ? round2(totRelief - Math.max(0, legOpenWithEdit))
+      ? (theyPay ? round2(magAmt - disc - owedOnLegUsd) : round2(totRelief - Math.max(0, legOpenWithEdit)))
       : 0;
+    const settleCoKey = settleCo ? (COMPANY_KEY_BY_NAME[canonCompany(settleCo)] || norm(settleCo)) : '';
+    const beforeOwesUs = before != null && supplierOwesUsOnly(supplier, before, settleCoKey);
+    const lblBeforeEl = $('lbl_calc_settle_before');
+    const lblTotEl = $('lbl_calc_settle_total');
+    const lblAfterEl = $('lbl_calc_settle_after');
+    if (lblBeforeEl) lblBeforeEl.textContent = (beforeOwesUs || (before != null && before < -0.005)) ? 'Due to us before' : 'Open AP before';
+    if (lblTotEl) lblTotEl.textContent = theyPay ? 'Amount received' : 'Paid + discount';
     setHint('hint_supplier', supplier && before == null && !legInfo.row && !lockCtx ? 'Not in the AP book - check the spelling' : '', supplier && before == null && !legInfo.row && !lockCtx ? 'warn' : '');
     if (lockCtx) {
       setHint('hint_payable_leg', 'Locked to Statement 16 leg', 'ok');
@@ -129356,33 +129889,95 @@
     } else {
       setHint('hint_payable_leg', '', '');
     }
-    setText('calc_before', before == null ? '-' : fmtUSD(before, 2));
-    setText('calc_total', fmtUSD(totRelief, 2));
+    setText('calc_before', before == null ? '-' : (beforeOwesUs ? `Owes Us ${fmtUSD(Math.abs(before), 2)}` : fmtUSD(before, 2)));
+    setText('calc_total', theyPay ? fmtUSD(magAmt, 2) : fmtUSD(totRelief, 2));
     const afterBal = before == null ? null : round2(before - totRelief);
-    setText('calc_after', afterBal == null ? '-' : (afterBal < -0.005 ? `Prepayment +${fmtUSD(Math.abs(afterBal), 2)}` : fmtUSD(afterBal, 2)));
+    const afterOwesUs = afterBal != null && afterBal < -0.005 && (beforeOwesUs || supplierOwesUsOnly(supplier, afterBal, settleCoKey));
+    if (lblAfterEl) lblAfterEl.textContent = afterOwesUs ? 'Due to us after' : 'Open AP after';
+    setText('calc_after', afterBal == null ? '-' : (afterOwesUs ? `Owes Us ${fmtUSD(Math.abs(afterBal), 2)}` : (afterBal < -0.005 ? `Prepayment +${fmtUSD(Math.abs(afterBal), 2)}` : (theyPay && afterBal > 0.005 ? `Credit in favor ${fmtUSD(afterBal, 2)}` : fmtUSD(afterBal, 2)))));
     setText('calc_alloc', isVatMethod ? '3 · Expense VAT leg' : (payableLeg === 'quarry' ? '1 · Material leg' : (payableLeg === 'transportation' ? '2 · Transport leg' : '3 · Expense leg')));
+    // Site Paid For (Manufacturing, material and transport legs): the supplier's own sites on that leg, busiest
+    // first. Left empty the payment names no site; a supplier with one open site gets it filled in.
+    const siteLegOk = !isVatMethod && !isNonMfgSettleCo && (payableLeg === 'quarry' || payableLeg === 'transportation');
+    const legSites = (siteLegOk && supplier) ? getSupplierLegSites(supplier, settleCo, payableLeg) : [];
+    const siteEl = $('f_settle_site');
+    const siteWrap = $('wrap_f_settle_site');
+    let settleSiteHit = null;
+    if (siteEl && siteWrap) {
+      const sitePartyBase = `${normSupPayable(supplier)}|${settleCo}`;
+      const siteBase = `${sitePartyBase}|${payableLeg}`;
+      if (FORM_UI.settleSiteBase !== siteBase) {
+        // Another supplier or company: the site chosen for the first one goes, on an edit too. Only the leg
+        // changed: a new payment starts over, an edit keeps the site its payment names.
+        const partyChanged = FORM_UI.settleSitePartyBase != null && FORM_UI.settleSitePartyBase !== sitePartyBase;
+        if (FORM_UI.settleSiteBase != null && !FORM_UI.hydrating && !FORM_UI.settleSiteManual && (partyChanged || !STATE.editingRecord)) {
+          if (siteEl.value) FORM_UI.settleSiteAutoCleared = true;
+          siteEl.value = '';
+        }
+        FORM_UI.settleSiteBase = siteBase;
+        FORM_UI.settleSitePartyBase = sitePartyBase;
+      }
+      if (!siteLegOk && siteEl.value) { siteEl.value = ''; FORM_UI.settleSiteAutoCleared = true; }
+      const editedSettle = (STATE.editingRecord && STATE.editingRecord.crKey === 'settlements' && STATE.editingRecord.orig) || null;
+      if (editedSettle && siteLegOk && !siteEl.value && FORM_UI.settleSiteAutoCleared && !FORM_UI.settleSiteManual && !FORM_UI.hydrating
+        && normSupPayable(editedSettle.supplier) === normSupPayable(supplier) && canonCompany(editedSettle.company || '') === canonCompany(settleCo || '')) {
+        // back on the payment's own supplier and company after a detour (another supplier, the expense leg, a VAT
+        // method) that made the form empty the field: its site comes back. A field the user emptied stays empty.
+        const backSite = settlementSiteOf(editedSettle);
+        if (backSite) siteEl.value = backSite;
+      }
+      const showSite = siteLegOk && (legSites.length > 0 || Boolean(siteEl.value));
+      siteWrap.hidden = !showSite;
+      const dlSettleSites = $('dl_settle_sites');
+      const siteSig = legSites.map(s => `${s.site_key}:${s.rem}`).join('|');
+      if (dlSettleSites && FORM_UI.settleSiteSig !== `${siteBase}#${siteSig}`) {
+        FORM_UI.settleSiteSig = `${siteBase}#${siteSig}`;
+        dlSettleSites.innerHTML = legSites.map(s => `<option value="${esc(s.site)}" data-meta="${esc(fmtUSD(s.rem, 2))}">`).join('');
+      }
+      const openSites = legSites.filter(s => s.rem > 0.005);
+      if (showSite && !siteEl.value && !STATE.editingRecord && !FORM_UI.settleSiteManual && openSites.length === 1) {
+        siteEl.value = openSites[0].site;
+      }
+      const typedSiteKey = siteEl.value ? normSiteMatch(siteEl.value) : '';
+      settleSiteHit = typedSiteKey ? (legSites.find(s => s.site_key === typedSiteKey) || null) : null;
+      if (!showSite) {
+        setHint('hint_settle_site', '', '');
+      } else if (typedSiteKey && !settleSiteHit) {
+        setHint('hint_settle_site', 'Not one of this supplier\'s sites on this leg', 'warn');
+      } else if (settleSiteHit) {
+        setHint('hint_settle_site', settleSiteHit.rem > 0.005 ? 'The payment goes to this site' : 'This site has no open balance on this leg', settleSiteHit.rem > 0.005 ? 'ok' : 'warn');
+      } else if (openSites.length >= 2) {
+        setHint('hint_settle_site', 'Several sites are open: pick the site this payment is for', 'warn');
+      } else {
+        setHint('hint_settle_site', '', '');
+      }
+    }
     const sSub = $('paSupSubgridWrap');
     const subLegFilter = !supplier ? 'all' : (payableLeg === 'quarry' ? 'material' : (payableLeg === 'transportation' ? 'haulage' : 'expense'));
-    if (sSub && window.MFG_FORMS) sSub.innerHTML = window.MFG_FORMS.renderSupplierOpenLegsSubgrid({ SEED, STATE }, val('f_company'), supplier, totRelief, subLegFilter);
-    const zeroSetErr = (val('f_amount') !== '' || disc > 0) ? validateZeroCashSettlementWriteOff({ amount, disc, method, notes: val('f_notes') }) : null;
+    if (sSub && window.MFG_FORMS) sSub.innerHTML = window.MFG_FORMS.renderSupplierOpenLegsSubgrid({ SEED, STATE, siteOf: settlementSiteOf, siteKeyOf: normSiteMatch }, val('f_company'), supplier, theyPay ? magAmt : totRelief, subLegFilter, { theyPay, site: settleSiteHit ? settleSiteHit.site : '', siteOpen: settleSiteHit ? settleSiteHit.rem : null });
+    const zeroSetErr = !theyPay && (val('f_amount') !== '' || disc > 0) ? validateZeroCashSettlementWriteOff({ amount, disc, method, notes: val('f_notes') }) : null;
     const maxDiscWarnSetPct = getAlertParam('G_DISCOUNT_WARN', 'max_disc_pct', 20);
-    const highDiscSetWarn = isAlertRuleEnabled('G_DISCOUNT_WARN') && totRelief > 0 && disc > totRelief * (maxDiscWarnSetPct / 100);
-    if (discStSet.over100) {
-      setHint('hint_disc', 'Discount percentage cannot exceed 100%', 'crit');
-    } else if (discStSet.raw < 0) {
-      setHint('hint_disc', 'Discount cannot be negative', 'crit');
-    } else if (highDiscSetWarn) {
-      const pctTxt = totRelief > 0 ? fmtNum((disc / totRelief) * 100, 1) : '0';
-      const noNoteYet = String(val('f_notes') || '').trim().length < 3;
-      setHint('hint_disc', `${pctTxt}% of settled total (${fmtUSD(disc, 2)})${noNoteYet ? ' · Explain in Notes (3+ chars)' : ' · Note recorded'}`, noNoteYet ? 'warn' : 'ok');
-    } else if (disc > 0 && FORM_UI.discInputUnit === 'pct') {
-      setHint('hint_disc', `Resolved discount: ${fmtUSD(disc, 2)} (${fmtNum(totRelief > 0 ? (disc / totRelief) * 100 : 0, 1)}% of ${fmtUSD(totRelief, 2)})`, 'ok');
+    const highDiscSetWarn = !theyPay && isAlertRuleEnabled('G_DISCOUNT_WARN') && totRelief > 0 && disc > totRelief * (maxDiscWarnSetPct / 100);
+    if (!theyPay || hasLegacyDisc) {
+      if (discStSet.over100) {
+        setHint('hint_disc', 'Discount percentage cannot exceed 100%', 'crit');
+      } else if (discStSet.raw < 0) {
+        setHint('hint_disc', 'Discount cannot be negative', 'crit');
+      } else if (highDiscSetWarn) {
+        const pctTxt = totRelief > 0 ? fmtNum((disc / totRelief) * 100, 1) : '0';
+        const noNoteYet = String(val('f_notes') || '').trim().length < 3;
+        setHint('hint_disc', `${pctTxt}% of settled total (${fmtUSD(disc, 2)})${noNoteYet ? ' · Explain in Notes (3+ chars)' : ' · Note recorded'}`, noNoteYet ? 'warn' : 'ok');
+      } else if (disc > 0 && FORM_UI.discInputUnit === 'pct') {
+        setHint('hint_disc', `Resolved discount: ${fmtUSD(disc, 2)} (${fmtNum(totRelief > 0 ? (disc / totRelief) * 100 : 0, 1)}% of ${fmtUSD(totRelief, 2)})`, 'ok');
+      } else {
+        setHint('hint_disc', '', '');
+      }
     } else {
       setHint('hint_disc', '', '');
     }
     const stNudgeEl = $('settleDiscNudge');
     if (stNudgeEl) {
-      const sdIdxSt = (supplier && !isVatMethod && isAlertRuleEnabled('S22') && disc <= 0.005 && !hasExplicitNoDiscNote(val('f_notes')))
+      const sdIdxSt = (supplier && !theyPay && !isVatMethod && isAlertRuleEnabled('S22') && disc <= 0.005 && !hasExplicitNoDiscNote(val('f_notes')))
         ? getSupplierStandingDiscountIndex({ company: settleCo }).bySup.get(normSupPayable(supplier))
         : null;
       if (sdIdxSt && sdIdxSt.expectedPct > 0) {
@@ -129395,7 +129990,17 @@
         stNudgeEl.innerHTML = '';
       }
     }
-    if (supplier && isAlertRuleEnabled('S20') && legExcessUsd >= minOverWarnUsd && totRelief > 0) {
+    if (theyPay) {
+      if (magAmt === 0 && val('f_amount')) {
+        setHint('hint_amount', 'Enter the amount received above zero', 'crit');
+      } else if (supplier && isAlertRuleEnabled('S20') && legExcessUsd >= minOverWarnUsd && magAmt > 0) {
+        setHint('hint_amount', `Exceeds open leg balance due from site by ${fmtUSD(legExcessUsd, 2)} · Explain in Notes (3+ chars)`, 'warn');
+      } else if (before != null && afterBal != null && afterBal > 0.005 && magAmt > 0) {
+        setHint('hint_amount', `Exceeds balance due to us by ${fmtUSD(afterBal, 2)} · posts a payable credit in their favor`, 'warn');
+      } else {
+        setHint('hint_amount', '', '');
+      }
+    } else if (supplier && isAlertRuleEnabled('S20') && legExcessUsd >= minOverWarnUsd && totRelief > 0) {
       const trdSettleHint = getActiveIndustry(settleCo) === 'Automotive & Heavy Trading' ? ' · Add BL #, LC #, or Import File # for advances' : '';
       setHint('hint_amount', `Exceeds open leg credit by ${fmtUSD(legExcessUsd, 2)} · Explain in Notes (3+ chars)${effZeroCnt > 0 ? ` (${fmtNum(effZeroCnt)} raw loads at $0.00)` : ''}${trdSettleHint}`, 'warn');
     } else if (before != null && totRelief > before + 0.005) {
@@ -129418,40 +130023,57 @@
         const supPendLitres = supPendRows.reduce((a, x) => a + (isBulkDieselExpense(x) ? Number(x.qty || 0) : 0), 0);
         const canSetSupPending = canModifyData() || canEnterForm('expense') || canEnterForm('raw');
         const openVal = Math.max(0, Number(before || 0));
+        const owedVal = before != null && before < -0.005 ? round2(-before) : 0;
         const legMat = Math.max(0, legInfo.row ? Number(legInfo.quarryRem || 0) : (sameSingleCo ? Number(si.ap_material || 0) : 0));
         const legHaul = Math.max(0, legInfo.row ? Number(legInfo.transRem || 0) : (sameSingleCo ? Number(si.ap_haulage || 0) : 0));
         const legExp = Math.max(0, legInfo.row ? Number(legInfo.expRem || 0) : (sameSingleCo ? Number(si.ap_expense || 0) : 0));
-        const isAdv = before != null && totRelief > openVal + 0.005;
-        const isFull = before != null && openVal > 0 && Math.abs(totRelief - openVal) <= 0.01;
-        const stBadge = isAdv
-          ? `<span class="badge badge-warn">Supplier Advance (+${fmtUSD(totRelief - openVal, 2)} Prepayment)</span>`
-          : (isFull
-              ? `<span class="badge badge-ok">Settles Open AP in Full ($0.00 Left)</span>`
-              : (totRelief > 0 && before != null
-                  ? `<span class="badge badge-info">Partial Settlement · ${fmtUSD(Math.max(0, openVal - totRelief), 2)} Remaining</span>`
-                  : (openVal > 0 ? `<span class="badge badge-brass">Open AP: ${fmtUSD(openVal, 2)}</span>` : `<span class="badge badge-ok">AP Settled ($0.00)</span>`)));
+        const legMatOwed = legInfo.row && Number(legInfo.quarryRem || 0) < -0.005 && Number(legInfo.row.quarry_owes_us || 0) > 0.005 ? round2(Math.min(-legInfo.quarryRem, legInfo.row.quarry_owes_us)) : 0;
+        const isAdv = !theyPay && before != null && totRelief > openVal + 0.005;
+        const isFull = theyPay
+          ? (before != null && owedVal > 0 && Math.abs(magAmt - disc - owedVal) <= 0.01)
+          : (before != null && openVal > 0 && Math.abs(totRelief - openVal) <= 0.01);
+        const stBadge = theyPay
+          ? (before != null && afterBal != null && Math.abs(afterBal) <= 0.01 && magAmt > 0
+              ? `<span class="badge badge-ok">Collects Full Balance Due ($0.00 Left)</span>`
+              : (afterBal != null && afterBal < -0.005 && magAmt > 0
+                  ? `<span class="badge badge-info">Partial Collection · ${fmtUSD(Math.abs(afterBal), 2)} Still Due</span>`
+                  : (afterBal != null && afterBal > 0.005 && magAmt > 0
+                      ? `<span class="badge badge-warn">Exceeds Due to Us (+${fmtUSD(afterBal, 2)} Credit)</span>`
+                      : (owedVal > 0 ? `<span class="badge badge-ok">Owes Us ${fmtUSD(owedVal, 2)}</span>` : `<span class="badge badge-info">They Pay Us</span>`))))
+          : (isAdv
+              ? `<span class="badge badge-warn">Supplier Advance (+${fmtUSD(totRelief - openVal, 2)} Prepayment)</span>`
+              : (isFull
+                  ? `<span class="badge badge-ok">Settles Open AP in Full ($0.00 Left)</span>`
+                  : (totRelief > 0 && before != null
+                      ? `<span class="badge badge-info">Partial Settlement · ${fmtUSD(Math.max(0, openVal - totRelief), 2)} Remaining</span>`
+                      : (beforeOwesUs ? `<span class="badge badge-ok">Owes Us ${fmtUSD(owedVal, 2)}</span>` : (openVal > 0 ? `<span class="badge badge-brass">Open AP: ${fmtUSD(openVal, 2)}</span>` : `<span class="badge badge-ok">AP Settled ($0.00)</span>`)))));
         stStrip.hidden = false;
         stStrip.className = 'att-contract-strip' + ((isAdv || totalSupPendCnt > 0 || effZeroCnt > 0 || (isAlertRuleEnabled('S20') && legExcessUsd >= minOverWarnUsd)) ? ' is-warn' : (isFull ? ' is-ok' : ''));
+        const woQuickLock = Boolean(STATE.editingRecord && canModifyTextOnly() && !canModifyData());
+        const woQuickAttr = woQuickLock ? ' disabled' : '';
         stStrip.innerHTML = `
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <strong>${esc(supplier)}</strong> ${stBadge}
             ${lockCtx ? `<span class="badge badge-ok">Locked to Statement 16 leg</span>` : ''}
             ${lockCtx && lockCtx.cappedByPostPeriod ? `<span class="badge badge-info">Adjusted for settlements after statement period</span>` : ''}
             ${lockCtx && lockCtx.multiCo ? `<span class="badge badge-info">Multi-entity balance: prefilled for selected entity</span>` : ''}
-            ${isAlertRuleEnabled('S20') && legExcessUsd >= minOverWarnUsd && totRelief > 0 ? `<span class="badge badge-err">Overpaid Leg (+${fmtUSD(legExcessUsd, 2)})</span>` : ''}
+            ${!theyPay && isAlertRuleEnabled('S20') && legExcessUsd >= minOverWarnUsd && totRelief > 0 ? `<span class="badge badge-err">Overpaid Leg (+${fmtUSD(legExcessUsd, 2)})</span>` : ''}
+            ${theyPay && isAlertRuleEnabled('S20') && legExcessUsd >= minOverWarnUsd && magAmt > 0 ? `<span class="badge badge-err">Over-collected Leg (+${fmtUSD(legExcessUsd, 2)})</span>` : ''}
             ${effZeroCnt > 0 ? `<span class="badge badge-warn">${fmtNum(effZeroCnt)} Unpriced Raw ($0.00)</span>` : ''}
-            ${totalSupPendCnt > 0 ? `<span class="badge badge-warn">${fmtNum(totalSupPendCnt)} Pending Price${supPendLitres > 0 ? ' (' + fmtNum(supPendLitres, 0) + ' L)' : ''} at $0.00</span>${canSetSupPending ? (supPendRows.length > 0 ? `<button type="button" class="att-preset-pill" data-set-pending-price-id="${esc(supPendRows[0].id)}">Enter Invoice Price First</button>` : `<button type="button" class="att-preset-pill" data-set-pending-raw-price-id="${esc(supPendRawRows[0].id)}">Enter Invoice Price First</button>`) : ''}` : ''}
-            ${!lockCtx && openVal > 0 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-val="${openVal.toFixed(2)}">Pay Full Open AP (${fmtUSD(openVal, 2)})</button>` : ''}
-            ${!lockCtx && legMat > 0.01 && (legInfo.activeLegs.length >= 2 || Math.abs(legMat - openVal) > 1) ? `<button type="button" class="att-preset-pill${payableLeg === 'quarry' ? ' active' : ''}" data-form-quickfill="f_amount" data-settle-leg="quarry" data-val="${legMat.toFixed(2)}">Material Leg (${fmtUSD(legMat, 2)})</button>` : ''}
-            ${!lockCtx && legHaul > 0.01 && (legInfo.activeLegs.length >= 2 || Math.abs(legHaul - openVal) > 1) ? `<button type="button" class="att-preset-pill${payableLeg === 'transportation' ? ' active' : ''}" data-form-quickfill="f_amount" data-settle-leg="transportation" data-val="${legHaul.toFixed(2)}">Transport Leg (${fmtUSD(legHaul, 2)})</button>` : ''}
-            ${!lockCtx && legExp > 0.01 && (legInfo.activeLegs.length >= 2 || Math.abs(legExp - openVal) > 1) ? `<button type="button" class="att-preset-pill${payableLeg === 'expense' ? ' active' : ''}" data-form-quickfill="f_amount" data-settle-leg="expense" data-val="${legExp.toFixed(2)}">Expense Leg (${fmtUSD(legExp, 2)})</button>` : ''}
+            ${totalSupPendCnt > 0 ? `<span class="badge badge-warn">${fmtNum(totalSupPendCnt)} Pending Price${supPendLitres > 0 ? ' (' + fmtNum(supPendLitres, 0) + ' L)' : ''} at $0.00</span>${canSetSupPending ? (supPendRows.length > 0 ? `<button type="button" class="att-preset-pill" data-set-pending-price-id="${esc(supPendRows[0].id)}"${woQuickAttr}>Enter Invoice Price First</button>` : `<button type="button" class="att-preset-pill" data-set-pending-raw-price-id="${esc(supPendRawRows[0].id)}"${woQuickAttr}>Enter Invoice Price First</button>`) : ''}` : ''}
+            ${!lockCtx && owedVal > 0 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-settle-dir="they_pay" data-settle-leg="${legMatOwed > 0 ? 'quarry' : 'expense'}" data-val="${owedVal.toFixed(2)}"${woQuickAttr}>Collect Full Due (${fmtUSD(owedVal, 2)})</button>` : ''}
+            ${!lockCtx && !theyPay && openVal > 0 ? `<button type="button" class="att-preset-pill" data-form-quickfill="f_amount" data-settle-dir="we_pay" data-val="${openVal.toFixed(2)}"${woQuickAttr}>Pay Full Open AP (${fmtUSD(openVal, 2)})</button>` : ''}
+            ${!lockCtx && !theyPay && legMat > 0.01 && (legInfo.activeLegs.length >= 2 || Math.abs(legMat - openVal) > 1) ? `<button type="button" class="att-preset-pill${payableLeg === 'quarry' ? ' active' : ''}" data-form-quickfill="f_amount" data-settle-leg="quarry" data-val="${legMat.toFixed(2)}"${woQuickAttr}>Material Leg (${fmtUSD(legMat, 2)})</button>` : ''}
+            ${!lockCtx && !theyPay && legHaul > 0.01 && (legInfo.activeLegs.length >= 2 || Math.abs(legHaul - openVal) > 1) ? `<button type="button" class="att-preset-pill${payableLeg === 'transportation' ? ' active' : ''}" data-form-quickfill="f_amount" data-settle-leg="transportation" data-val="${legHaul.toFixed(2)}"${woQuickAttr}>Transport Leg (${fmtUSD(legHaul, 2)})</button>` : ''}
+            ${!lockCtx && !theyPay && legExp > 0.01 && (legInfo.activeLegs.length >= 2 || Math.abs(legExp - openVal) > 1) ? `<button type="button" class="att-preset-pill${payableLeg === 'expense' ? ' active' : ''}" data-form-quickfill="f_amount" data-settle-leg="expense" data-val="${legExp.toFixed(2)}"${woQuickAttr}>Expense Leg (${fmtUSD(legExp, 2)})</button>` : ''}
           </div>
           <div class="att-contract-metrics">
-            <span><small>Total Open AP</small><b>${before != null ? fmtUSD(before, 2) : '$0.00'}</b></span>
+            <span><small>${beforeOwesUs ? 'Owes Us' : 'Total Open AP'}</small><b>${before != null ? (beforeOwesUs ? fmtUSD(Math.abs(before), 2) : fmtUSD(before, 2)) : '$0.00'}</b></span>
             ${legMat > 0 ? `<span><small>Leg 1 Material</small><b>${fmtUSD(legMat, 2)}</b></span>` : ''}
+            ${legMatOwed > 0 ? `<span><small>Leg 1 Site Owes</small><b>${fmtUSD(legMatOwed, 2)}</b></span>` : ''}
             ${legHaul > 0 ? `<span><small>Leg 2 Transport</small><b>${fmtUSD(legHaul, 2)}</b></span>` : ''}
             ${legExp > 0 ? `<span><small>Leg 3 Expenses</small><b>${fmtUSD(legExp, 2)}</b></span>` : ''}
-            <span><small>After Payment</small><b>${afterBal == null ? '-' : (afterBal < -0.005 ? 'Advance +' + fmtUSD(Math.abs(afterBal), 2) : fmtUSD(afterBal, 2) + ' Left')}</b></span>
+            <span><small>${theyPay ? 'After Collection' : 'After Payment'}</small><b>${afterBal == null ? '-' : (afterOwesUs ? `Owes Us ${fmtUSD(Math.abs(afterBal), 2)}` : (afterBal < -0.005 ? 'Advance +' + fmtUSD(Math.abs(afterBal), 2) : fmtUSD(afterBal, 2) + ' Left'))}</b></span>
           </div>
         `;
       }
@@ -129462,13 +130084,18 @@
       supplier,
       method,
       payableLeg,
-      amount,
+      amount: signedAmt,
       discount: disc,
       reference: val('f_reference')
     });
     commonDateChecks([]);
     renderAdminLockBar();
-    return { supplier, before, amount, disc, discOver100: discStSet.over100, discNoBase: discStSet.noBase, payableLeg, dupHit, legOpenRem, legExcessUsd, supZeroRawCnt: effZeroCnt, legInfoHasRow: Boolean(legInfo.row) };
+    return {
+      supplier, before, amount: signedAmt, magAmt, theyPay, hasLegacyDisc,
+      disc, discOver100: discStSet.over100, discNoBase: discStSet.noBase,
+      payableLeg, dupHit, legOpenRem, legExcessUsd, supZeroRawCnt: effZeroCnt, legInfoHasRow: Boolean(legInfo.row),
+      site: settleSiteHit ? settleSiteHit.site : '', siteTyped: (siteEl && siteLegOk) ? cleanSiteLabel(siteEl.value) : '', siteLegOk: Boolean(siteEl && siteLegOk)
+    };
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -131482,7 +132109,7 @@
       const cat = cm ? cm[1].trim() : '';
       if (mth === 'Config' && !/Raw Material Settlements/i.test(cat)) return;
       const sm = notes.match(/Site:\s*([^·\n]+)/i);
-      const siteTag = sm ? cleanSiteLabel(sm[1]) : '';
+      const siteTag = cleanSiteLabel(sp.site) || (sp.site_none === true ? '' : (sm ? cleanSiteLabel(sm[1]) : ''));
       const legHint = String(sp.payable_leg || sp.leg || '').trim();
       const nk = normSupPayable(sp.supplier);
       const supEntry = nk && supScopeAgg ? supScopeAgg.get(nk) : null;
@@ -139933,6 +140560,7 @@
     FORM_UI.legacyRateReleased = {}; FORM_UI.truckRateNeedsSize = false; FORM_UI.truckRatePerLoadMat = false; FORM_UI.truckRatePerLoadTrans = false;
     FORM_UI.fuelBaseTouched = false; FORM_UI.fuelBaseAuto = false;
     FORM_UI.otManual = false; FORM_UI.ticketManual = false; FORM_UI.qtyManual = false; FORM_UI.repDateManual = false; FORM_UI.showRepDate = false; FORM_UI.afterHoursYesterday = false;
+    FORM_UI.settleSiteManual = false; FORM_UI.settleSiteAutoCleared = false; FORM_UI.settleSiteBase = null; FORM_UI.settleSitePartyBase = null; FORM_UI.settleSiteSig = null;
     FORM_UI.ownerManuallyPicked = false; FORM_UI.driverManual = false; FORM_UI.settleLegManual = false; FORM_UI.settleLegLocked = false; FORM_UI.settleAmtTouched = false; FORM_UI.stmt16LegLockCtx = null; FORM_UI.stmt16SettleSupplierLock = ''; FORM_UI.stmt16ExpenseSlipLock = null; FORM_UI.stmt16RawSlipLock = null; FORM_UI.postAttempted = false;
     FORM_UI.rawSupplyModeManual = false; FORM_UI.transportByManual = false;
     FORM_UI.stagedOwnerDrivers = [];
@@ -140695,6 +141323,10 @@
           const fid = qfBtn.getAttribute('data-form-quickfill');
           const valStr = qfBtn.getAttribute('data-val');
           const settleLeg = qfBtn.getAttribute('data-settle-leg');
+          const settleDir = qfBtn.getAttribute('data-settle-dir');
+          if (settleDir && $('f_settle_dir') && !($('f_amount') && ($('f_amount').readOnly || $('f_amount').disabled))) {
+            $('f_settle_dir').value = settleDir === 'they_pay' ? 'they_pay' : 'we_pay';
+          }
           if (settleLeg && $('f_payable_leg') && !FORM_UI.settleLegLocked) {
             $('f_payable_leg').value = settleLeg;
             FORM_UI.settleLegManual = true;
@@ -140704,6 +141336,7 @@
             FORM_UI.settleGrossBase = qv > 0 ? round2(qv) : null;
           }
           const targetEl = fid ? $(fid) : null;
+          if (targetEl && (targetEl.readOnly || targetEl.disabled)) return;
           if (targetEl && valStr != null) {
             if (fid === 'f_amount' && STATE.modalForm === 'settlement') FORM_UI.settleAmtTouched = true;
             targetEl.value = valStr;
@@ -141426,6 +142059,19 @@
         if (prUpEl && (prUpEl.readOnly || prUpEl.disabled)) return;
         if (STATE.editingRecord && canModifyTextOnly() && !canModifyData()) return;
         if ($('f_pr_paydir')) $('f_pr_paydir').value = btn.getAttribute('data-pr-paydir') === 'site_pays' ? 'site_pays' : 'we_pay';
+        FORM_UI.userInteracted = true;
+        recalcForm();
+      });
+    });
+
+    // Supplier settlement: Direction (We Pay | They Pay Us).
+    body.querySelectorAll('[data-settle-paydir]').forEach(btn => {
+      btn.addEventListener('click', ev => {
+        ev.preventDefault();
+        const amtEl = $('f_amount');
+        if (amtEl && (amtEl.readOnly || amtEl.disabled)) return;
+        if (STATE.editingRecord && canModifyTextOnly() && !canModifyData()) return;
+        if ($('f_settle_dir')) $('f_settle_dir').value = btn.getAttribute('data-settle-paydir') === 'they_pay' ? 'they_pay' : 'we_pay';
         FORM_UI.userInteracted = true;
         recalcForm();
       });
@@ -142244,11 +142890,14 @@
           $('f_vacdays').value = '0';
         }
         if (el.id === 'f_payable_leg' && !FORM_UI.settleLegLocked) { FORM_UI.settleLegManual = true; }
+        if (el.id === 'f_settle_site' && !FORM_UI.hydrating) { FORM_UI.settleSiteManual = true; FORM_UI.settleSiteAutoCleared = false; }
+        if (STATE.modalForm === 'settlement' && (el.id === 'f_supplier' || el.id === 'f_payable_leg' || el.id === 'f_company') && !FORM_UI.hydrating) { FORM_UI.settleSiteManual = false; }
         if (STATE.modalForm === 'settlement' && el.id === 'f_amount') { FORM_UI.settleAmtTouched = true; }
         if (STATE.modalForm === 'settlement' && el.id === 'f_company' && !STATE.editingRecord) {
           if (FORM_UI.settleLegLocked && FORM_UI.stmt16LegLockCtx) {
             if (!FORM_UI.settleAmtTouched && $('f_amount')) {
-              const coMap = FORM_UI.stmt16LegLockCtx.byCoOpen || {};
+              const ctxL = FORM_UI.stmt16LegLockCtx;
+              const coMap = ctxL.theyPay ? (ctxL.byCoOwedToUs || ctxL.byCoOpen || {}) : (ctxL.byCoOpen || {});
               if (Object.keys(coMap).length > 0) {
                 const nextCoOpen = round2(Math.max(0, Number(coMap[el.value] || 0)));
                 $('f_amount').value = nextCoOpen.toFixed(2);
@@ -144557,14 +145206,24 @@
       }
     } else if (f === 'settlement') {
       const settleMth = val('f_method');
+      const theyPaySave = Boolean(c.theyPay || val('f_settle_dir') === 'they_pay');
       if (!c.supplier) addErr('f_supplier', 'Supplier is required.');
       if (c.discOver100) addErr('f_discount', 'Discount percentage cannot exceed 100%.');
       else if (c.discNoBase) addErr('f_discount', 'Enter Amount Paid or Open AP first so % discount can calculate.');
-      const zeroSetSaveErr = validateZeroCashSettlementWriteOff({ amount: c.amount, disc: c.disc, method: settleMth, notes });
-      if (zeroSetSaveErr) addErr(zeroSetSaveErr.field, zeroSetSaveErr.msg);
+      if (theyPaySave) {
+        if (/^(VAT|VATConfig|VATRent|IVA)$/i.test(settleMth)) {
+          addErr('f_method', 'VAT and IVA settlements apply to payments we make (We Pay), not They Pay Us collections.');
+        }
+        if (!(c.magAmt > 0.005)) {
+          addErr('f_amount', 'Enter the amount received from the site or supplier, above zero.');
+        }
+      } else {
+        const zeroSetSaveErr = validateZeroCashSettlementWriteOff({ amount: c.amount, disc: c.disc, method: settleMth, notes });
+        if (zeroSetSaveErr) addErr(zeroSetSaveErr.field, zeroSetSaveErr.msg);
+      }
       const stTotSave = round2(Math.max(0, c.amount) + Math.max(0, c.disc));
       const maxDiscSetSavePct = getAlertParam('G_DISCOUNT_WARN', 'max_disc_pct', 20);
-      if (isAlertRuleEnabled('G_DISCOUNT_WARN') && stTotSave > 0 && c.disc > stTotSave * (maxDiscSetSavePct / 100) && String(notes || '').trim().length < 3) {
+      if (!theyPaySave && isAlertRuleEnabled('G_DISCOUNT_WARN') && stTotSave > 0 && c.disc > stTotSave * (maxDiscSetSavePct / 100) && String(notes || '').trim().length < 3) {
         addErr('f_notes', `Settlement Discount exceeds ${fmtNum(maxDiscSetSavePct, 0)}% (${fmtUSD(c.disc, 2)} of ${fmtUSD(stTotSave, 2)}). Enter a reason in Notes (3+ chars).`);
       }
       const prevSettleLeg = (STATE.editingRecord && STATE.editingRecord.crKey === 'settlements' && STATE.editingRecord.orig && STATE.editingRecord.orig.payable_leg) || '';
@@ -144580,14 +145239,22 @@
         : (val('f_payable_leg') || prevSettleLeg || inferSettlementPayableLeg(c.supplier, settleMth, company)));
       if (isAlertRuleEnabled('S20') && !/^(Config|VATConfig|VAT|IVA)$/i.test(settleMth)) {
         const minOverNoteUsd = Math.max(0, Number(getAlertParam('S20', 'min_overpaid_usd', 100)) || 100);
-        const stTotRelief = round2(c.amount + c.disc);
         const editOrigRel = getEditSettlementOrigRelief(company, c.supplier, effSettleLeg, settleMth);
         const baseLegOpen = c.legOpenRem != null ? Number(c.legOpenRem) : Number(c.before || 0);
         const stLegOpen = round2(baseLegOpen + editOrigRel);
-        const excessOverLeg = round2(stTotRelief - Math.max(0, stLegOpen));
         const noteStr = String(val('f_notes') || '').trim();
-        if (stTotRelief > 0 && excessOverLeg >= minOverNoteUsd && noteStr.length < 3) {
-          addErr('f_notes', `Settlement exceeds open ${effSettleLeg === 'quarry' ? 'Material' : (effSettleLeg === 'transportation' ? 'Transport' : 'Expense')} credit by ${fmtUSD(excessOverLeg, 2)}. Enter a reason in Notes (3+ chars) before posting.`);
+        if (theyPaySave) {
+          const owedOnLegSave = round2(Math.max(0, -stLegOpen));
+          const excessCollectSave = round2(c.magAmt - c.disc - owedOnLegSave);
+          if (c.magAmt > 0 && excessCollectSave >= minOverNoteUsd && noteStr.length < 3) {
+            addErr('f_notes', `Collection exceeds open ${effSettleLeg === 'quarry' ? 'Material' : (effSettleLeg === 'transportation' ? 'Transport' : 'Expense')} balance due from site by ${fmtUSD(excessCollectSave, 2)}. Enter a reason in Notes (3+ chars) before posting.`);
+          }
+        } else {
+          const stTotRelief = round2(c.amount + c.disc);
+          const excessOverLeg = round2(stTotRelief - Math.max(0, stLegOpen));
+          if (stTotRelief > 0 && excessOverLeg >= minOverNoteUsd && noteStr.length < 3) {
+            addErr('f_notes', `Settlement exceeds open ${effSettleLeg === 'quarry' ? 'Material' : (effSettleLeg === 'transportation' ? 'Transport' : 'Expense')} credit by ${fmtUSD(excessOverLeg, 2)}. Enter a reason in Notes (3+ chars) before posting.`);
+          }
         }
       }
       const settleDup = findSameDayVoucherDuplicate('settlement', {
@@ -144605,7 +145272,45 @@
           ? `Duplicate reference "${cleanVoucherRef(val('f_reference'))}" already logged on ${date} (${settleDup.summary}). Change the reference or tick the confirmation box.`
           : `Same-day duplicate settlement detected (${settleDup.summary}). Add a distinct Reference or tick the confirmation box if intentional.`);
       }
-      record = { ...base, name: `SETTLE ${date} ${c.supplier}`, rep_date: repDate, supplier: c.supplier, method: settleMth, payable_leg: effSettleLeg, amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ap_before: c.before, ...(settleDup ? { duplicate_confirmed: true } : {}) };
+      // Site Paid For. What the user wants (settleSiteWant): one of the supplier's own sites on that leg, the site
+      // the payment already named (kept as it is for the same supplier: a workbook row can name a site this
+      // supplier has no ticket at), or none (the field emptied, or a leg where a site means nothing).
+      const settleOrigRow = (STATE.editingRecord && STATE.editingRecord.crKey === 'settlements' && STATE.editingRecord.orig) || null;
+      const prevSettleSite = settleOrigRow ? settlementSiteOf(settleOrigRow) : '';
+      const sameSettleSup = Boolean(settleOrigRow && normSupPayable(settleOrigRow.supplier) === normSupPayable(c.supplier));
+      // A site emptied earlier may be typed back, but only while the payment still belongs to the supplier its
+      // workbook row names (a payment moved to another supplier must not get the first supplier's site back).
+      const seedSettleSup = (settleOrigRow && settleOrigRow._seed_orig && settleOrigRow._seed_orig.supplier) || '';
+      const prevNamedSite = prevSettleSite || ((settleOrigRow && settleOrigRow.site_none === true && seedSettleSup && normSupPayable(seedSettleSup) === normSupPayable(c.supplier))
+        ? settlementSiteOf(Object.assign({}, settleOrigRow, { site_none: false }))
+        : '');
+      const typedSettleSite = c.siteLegOk ? String(c.siteTyped || '') : '';
+      let settleSiteWant = '';
+      if (typedSettleSite) {
+        if (c.site) settleSiteWant = c.site;
+        else if (sameSettleSup && prevNamedSite && normSiteMatch(prevNamedSite) === normSiteMatch(typedSettleSite)) settleSiteWant = prevNamedSite;
+        else addErr('f_settle_site', 'Pick one of this supplier\'s sites, or leave the site empty');
+      }
+      // What to write so that the stored payment names exactly that. An edit keeps every field the save does not
+      // name, and rewrites the supplier, the name and the note, all of which the reading of a workbook note depends
+      // on: so the payment is judged as it will be stored, with no Site of its own (settleByItself).
+      let settleSitePatch = {};
+      if (!settleOrigRow) {
+        if (settleSiteWant) settleSitePatch.site = settleSiteWant;
+      } else {
+        const settleByItself = settlementSiteOf(Object.assign({}, settleOrigRow, { site: '', site_none: false, supplier: c.supplier, name: `SETTLE ${date} ${c.supplier}`, notes }));
+        const hadOwnSite = Boolean(cleanSiteLabel(settleOrigRow.site));
+        if (settleSiteWant) {
+          // its workbook row (or kept pair) still names that very site: no second copy; otherwise its own Site
+          if (!hadOwnSite && settleOrigRow.site_none !== true && settleByItself && normSiteMatch(settleByItself) === normSiteMatch(settleSiteWant)) settleSitePatch = {};
+          else settleSitePatch = { site: settleSiteWant, ...(settleOrigRow.site_none === true ? { site_none: false } : {}) };
+        } else {
+          if (hadOwnSite) settleSitePatch.site = '';
+          // it would still name a site through its workbook row: say outright that it names none
+          if (settleByItself) settleSitePatch.site_none = true;
+        }
+      }
+      record = { ...base, name: `SETTLE ${date} ${c.supplier}`, rep_date: repDate, supplier: c.supplier, method: settleMth, payable_leg: effSettleLeg, ...settleSitePatch, amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ap_before: c.before, ...(settleDup ? { duplicate_confirmed: true } : {}) };
     } else if (f === 'pricerule' || f === 'pricerule_raw' || f === 'pricerule_haul' || f === 'pricerule_comm') {
       const prod = val('f_product'), rt = val('f_ruletype') || 'Sales (Delivery)';
       const isTransOnly = rt === 'Transport Price (Site)' || rt === 'Haulage (Customer Site)';
@@ -146709,7 +147414,7 @@
           }
         });
         const priceDriverIds = [
-          'f_date', 'f_repdate', 'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_pr_paydir', 'f_transunitprice', 'f_mat_basis', 'f_trans_basis', 'f_discount', 'f_tip',
+          'f_date', 'f_repdate', 'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_pr_paydir', 'f_settle_dir', 'f_transunitprice', 'f_mat_basis', 'f_trans_basis', 'f_discount', 'f_tip',
           'f_saletype', 'f_transportby', 'f_raw_bundled', 'f_pr_incl_transport', 'f_pr_nomatcharge', 'f_customer', 'f_supplier', 'f_product', 'f_site', 'f_owner', 'f_truckowner',
           'f_amount', 'f_vat', 'f_usd', 'f_lbp', 'f_fxrate', 'f_direction', 'f_days', 'f_hours', 'f_sched_hours', 'f_worked_hours',
           'f_late_hours', 'f_leave_days', 'f_share', 'f_qty1', 'f_adj1', 'f_transadj1', 'f_qty2', 'f_adj2', 'f_transadj2',
@@ -155025,6 +155730,9 @@
       };
       // Partner Truck Monthly Settlement & Statement 16 Leg prefill: leg, amount, method & date/rep_date.
       if (form === 'settlement') {
+        const pfAmtNum = prefill.amount != null && prefill.amount !== '' && Number.isFinite(Number(prefill.amount)) ? Number(prefill.amount) : null;
+        const pfTheyPay = prefill.payDir === 'they_pay' || (pfAmtNum != null && pfAmtNum < 0);
+        if ($('f_settle_dir')) setModalControlVal('f_settle_dir', pfTheyPay ? 'they_pay' : 'we_pay');
         if (prefill.method && $('f_method')) {
           setModalControlVal('f_method', String(prefill.method));
         }
@@ -155044,8 +155752,8 @@
           FORM_UI.stmt16SettleSupplierLock = '';
           FORM_UI.settleAmtTouched = false;
         }
-        if (prefill.amount != null && prefill.amount !== '' && Number.isFinite(Number(prefill.amount)) && $('f_amount')) {
-          setModalControlVal('f_amount', Number(prefill.amount).toFixed(2));
+        if (pfAmtNum != null && $('f_amount')) {
+          setModalControlVal('f_amount', Math.abs(pfAmtNum).toFixed(2));
         }
         if (prefill.discount != null && prefill.discount !== '' && Number.isFinite(Number(prefill.discount)) && $('f_discount')) {
           setModalControlVal('f_discount', Number(prefill.discount).toFixed(2));
@@ -155737,13 +156445,18 @@
       FORM_UI.settleAmtTouched = false;
       const fxS = Number(row.fx_rate || row.exchange_rate || getLbpFxRate(row.date || todayISO())) || 89500;
       const legCashS = row.amount != null ? row.amount : ((row.usd_amount != null || row.lbp_amount != null) ? round2(Number(row.usd_amount || 0) + (Number(row.lbp_amount || 0) / fxS)) : '');
+      const legCashNumS = legCashS === '' ? null : Number(legCashS);
+      const isTheyPayS = legCashNumS != null && Number.isFinite(legCashNumS) && isSitePaysAmount(legCashNumS);
       const legDiscS = row.discount != null ? Number(row.discount) : Number(row.diff || 0);
       setModalControlVal('f_supplier', row.supplier || '');
+      if ($('f_settle_dir')) setModalControlVal('f_settle_dir', isTheyPayS ? 'they_pay' : 'we_pay');
       setModalControlVal('f_method', row.method || 'Payment');
       setModalControlVal('f_payable_leg', row.payable_leg || inferSettlementPayableLeg(row.supplier, row.method, row.company));
+      setModalControlVal('f_settle_site', settlementSiteOf(row));
+      FORM_UI.settleSiteManual = true;
       FORM_UI.settleLegManual = true;
       FORM_UI.lastSettleSupplier = row.supplier || '';
-      setModalControlVal('f_amount', legCashS);
+      setModalControlVal('f_amount', isTheyPayS ? Math.abs(legCashNumS).toFixed(2) : (legCashNumS != null && Number.isFinite(legCashNumS) ? legCashNumS.toFixed(2) : legCashS));
       setModalControlVal('f_discount', Number(legDiscS || 0).toFixed(2));
       setModalControlVal('f_reference', row.reference || '');
     } else if (form === 'fuel') {
@@ -160090,14 +160803,15 @@
     const isPendExp = genLens.expenses && ((key === 'expenses' && isPendingPriceExpense(row)) || (key === 'raw_purchases' && isPendingPriceRaw(row)));
     const isPendSal = key === 'employments' && isPendingSalaryEmployment(row);
     const isDieselExp = key === 'expenses' && isBulkDieselExpense(row);
+    const isSettleRecFromSite = !maskNonPayrollCockpit && key === 'settlements' && isSitePaysAmount(row.amount);
     return {
       bu,
       title,
-      pill: isPendExp ? 'PENDING PRICE ($0.00)' : (isPendSal ? (maskPayrollCockpit ? 'PENDING SALARY' : 'PENDING SALARY ($0.00)') : (maskNonPayrollCockpit ? 'Restricted' : (primaryMoney != null ? fmtUSD(primaryMoney, 2) : `${fmtNum(totalRel)} Linked Rows`))),
+      pill: isPendExp ? 'PENDING PRICE ($0.00)' : (isPendSal ? (maskPayrollCockpit ? 'PENDING SALARY' : 'PENDING SALARY ($0.00)') : (maskNonPayrollCockpit ? 'Restricted' : (isSettleRecFromSite ? sitePaysMoneyText(row.amount, 'settle_received', 2) : (primaryMoney != null ? fmtUSD(primaryMoney, 2) : `${fmtNum(totalRel)} Linked Rows`)))),
       cards: [
         maskNonPayrollCockpit
           ? { lbl: 'RECORD STATUS', tag: 'RESTRICTED', tone: 'info', val: 'Restricted', sub1: 'Restricted by seat permissions', sub2: `Company Scope: ${row.company || COMPANY_BU_MATCH[STATE.company] || 'Shared / Root BU'}`, pct: 0 }
-          : { lbl: maskPayrollCockpit ? 'RECORD STATUS' : (key === 'employments' ? 'MONTHLY COMPENSATION' : 'PRIMARY RECORD VALUE'), tag: isPendExp ? 'PENDING PRICE' : (isPendSal ? 'PENDING SALARY' : (INSPECT_LABELS[key] || key).toUpperCase().slice(0, 18)), tone: (isPendExp || isPendSal) ? 'warn' : 'good', val: isPendExp ? `${fmtNum(row.qty || 1, 0)}${isDieselExp ? ' L ($0.00)' : ' Qty ($0.00)'}` : (isPendSal ? (maskPayrollCockpit ? 'Pending Salary' : 'Pending ($0.00)') : (primaryMoney != null ? fmtUSD(primaryMoney, 2) : (maskPayrollCockpit ? (row.status || row.type || row.payroll_month || row.name || String(row.id || '').slice(0, 10) || 'Masked') : (row.name || row.ticket_no || String(row.id).slice(0, 10))))), sub1: isPendExp ? `Vendor: ${row.supplier || '—'} · Awaiting Invoice` : (isPendSal ? `Staff: ${row.staff || '—'} · Awaiting Salary` : (key === 'employments' && empReimbMoney > 0 ? `Base ${fmtUSD(empContractMonthlyUsd(row), 2)} + Transp./Reimb. ${fmtUSD(empReimbMoney, 2)}` : `Entity: ${INSPECT_LABELS[key] || key}${maskPayrollCockpit ? ' · Amounts masked' : ''}`)), sub2: `Company Scope: ${row.company || COMPANY_BU_MATCH[STATE.company] || 'Shared / Root BU'}`, pct: 82 },
+          : { lbl: maskPayrollCockpit ? 'RECORD STATUS' : (key === 'employments' ? 'MONTHLY COMPENSATION' : (isSettleRecFromSite ? 'MONEY RECEIVED FROM SITE' : 'PRIMARY RECORD VALUE')), tag: isPendExp ? 'PENDING PRICE' : (isPendSal ? 'PENDING SALARY' : (isSettleRecFromSite ? 'THEY PAY US' : (INSPECT_LABELS[key] || key).toUpperCase().slice(0, 18))), tone: (isPendExp || isPendSal) ? 'warn' : 'good', val: isPendExp ? `${fmtNum(row.qty || 1, 0)}${isDieselExp ? ' L ($0.00)' : ' Qty ($0.00)'}` : (isPendSal ? (maskPayrollCockpit ? 'Pending Salary' : 'Pending ($0.00)') : (isSettleRecFromSite ? sitePaysMoneyText(row.amount, 'settle_received', 2) : (primaryMoney != null ? fmtUSD(primaryMoney, 2) : (maskPayrollCockpit ? (row.status || row.type || row.payroll_month || row.name || String(row.id || '').slice(0, 10) || 'Masked') : (row.name || row.ticket_no || String(row.id).slice(0, 10)))))), sub1: isPendExp ? `Vendor: ${row.supplier || '—'} · Awaiting Invoice` : (isPendSal ? `Staff: ${row.staff || '—'} · Awaiting Salary` : (key === 'employments' && empReimbMoney > 0 ? `Base ${fmtUSD(empContractMonthlyUsd(row), 2)} + Transp./Reimb. ${fmtUSD(empReimbMoney, 2)}` : `Entity: ${INSPECT_LABELS[key] || key}${maskPayrollCockpit ? ' · Amounts masked' : ''}`)), sub2: `Company Scope: ${row.company || COMPANY_BU_MATCH[STATE.company] || 'Shared / Root BU'}`, pct: 82 },
         { lbl: 'CONNECTED SUBGRIDS', tag: `${subgrids.length} TABLES`, tone: 'info', val: `${fmtNum(totalRel)} Rows`, sub1: subgrids.slice(0, 2).map(s => `${s.shortLabel}: ${fmtNum(s.rows.length)}`).join(' · ') || 'Direct master record', sub2: subgrids.slice(2, 4).map(s => `${s.shortLabel}: ${fmtNum(s.rows.length)}`).join(' · ') || 'Click any row below to inspect', pct: Math.min(100, Math.max(25, totalRel * 5)) },
         { lbl: 'EFFECTIVE DATES & TIMELINE', tag: row.end_date ? 'DATED' : 'ACTIVE', tone: row.end_date && String(row.end_date) < SEED_DATE ? 'warn' : 'good', val: String(row.date || row.start_date || SEED_DATE).slice(0, 10), sub1: `Rep / Start: ${row.rep_date || row.start_date || row.date || '—'}`, sub2: `End Date: ${row.end_date || 'Open / Current'}`, pct: 75 },
         { lbl: 'AUDIT & LEDGER SOURCE', tag: isAppRecord(row) ? 'WEB APP' : 'SQL LEDGER', tone: 'info', val: isAppRecord(row) ? 'App Entry' : 'Synced Book', sub1: isAppRecord(row) ? `Posted by ${row.entered_by || 'User'}` : `Snapshot ${SEED_DATE}`, sub2: `Double-Entry SOA Verified`, pct: 100 }
@@ -160819,12 +161533,7 @@
     const haulRule = !isZeroSeparateHaul && (site || truckOwner) ? findRule({ company, supplier: truckOwner, site, product, date: effDate, types: ['Transport Price (Site)'] }) : null;
     const ovSet = new Set(Array.isArray(base.admin_overrides) ? base.admin_overrides : []);
 
-    const signedTicketLeg = (gross, d) => {
-      const g = round2(gross);
-      if (g < 0) return round2(g - Math.max(0, d));
-      const net = round2(g - d);
-      return d < 0 ? net : Math.max(0, net);
-    };
+    const signedTicketLeg = signedLegAmount;
     const origUom = String(base.uom || uom);
     const rawLpRule = (!matRule && product) ? listPriceRule(company, product, effDate) : null;
     const rawProd = product ? productInfo(product) : null;
@@ -161015,12 +161724,7 @@
       )
     );
 
-    const signedSaleLeg = (gross, d) => {
-      const g = round2(gross);
-      if (g < 0) return round2(g - Math.max(0, d));
-      const net = round2(g - d);
-      return d < 0 ? net : Math.max(0, net);
-    };
+    const signedSaleLeg = signedLegAmount;
     const ovSetS = new Set(Array.isArray(base.admin_overrides) ? base.admin_overrides : []);
     const origUomS = String(base.uom || uom);
     const salesLpRule = (!isUnreg && (!rule || !salesRuleHasMatPrice(rule)) && !isNoMatChargeRule(rule) && product) ? listPriceRule(company, product, effDate) : null;
@@ -161162,16 +161866,17 @@
     if (!tk || !fk) return false;
     if (isMaskedFieldAccessBlocked(tk, fk, usr)) return true;
     if (tk === 'employments' && fk === 'salary_pending' && !canViewPayrollDollarAmounts(usr)) return true;
+    if (!lens.books && tk === 'settlements' && fk === 'pay_dir') return true;
     if (!lens.expenses) {
       if (
         /^(?:raw_purchases|expenses|recurring_expenses|expense_items|settlements|repair_items|warehouse_movements|items|equipment_repairs|equipment_oil_logs|part_movements)$/i.test(tk)
-        && /^(?:unit_cost|cost|trans_unit_cost|trans_rate|trans_cost|gross_amount|discount|total|total_ttc|net_amount|vat_amount|vat|landed_cost|price|amount|usd_amount|lbp_amount|site_owner_ap|hauler_ap|rate|rate_usd|total_cost|total_cost_usd|cost_usd|line_total|warehouse_parts_usd|outside_parts_usd|external_labor_usd|warehouse_cost|outside_parts_cost|outside_labor_cost|new_part_cost|repair_cost|sale_proceeds|default_cost|avgunitcost|onhandvalue|price_pending)$/i.test(fk)
+        && /^(?:unit_cost|cost|trans_unit_cost|trans_rate|trans_cost|gross_amount|discount|total|total_ttc|net_amount|vat_amount|vat|landed_cost|price|amount|usd_amount|lbp_amount|site_owner_ap|hauler_ap|rate|rate_usd|total_cost|total_cost_usd|cost_usd|line_total|warehouse_parts_usd|outside_parts_usd|external_labor_usd|warehouse_cost|outside_parts_cost|outside_labor_cost|new_part_cost|repair_cost|sale_proceeds|default_cost|avgunitcost|onhandvalue|price_pending|pay_dir)$/i.test(fk)
       ) {
         return true;
       }
       if (tk === 'suppliers' && fk === 'standing_discount_pct') return true;
       if (tk === 'price_rules' && (!row || /^(?:Purchase Price \(Site\)|Transport Price \(Site\))$/i.test(String(row.rule_type || '').trim()))) {
-        if (/^(?:unit_price|trans_unit_price|adj1|adj2|trans_adj1|trans_adj2|total1|total2|price|trans_price|floor_price|indiff_price|trans_indiff_price|delivered_indiff_price)$/i.test(fk)) {
+        if (/^(?:unit_price|trans_unit_price|adj1|adj2|trans_adj1|trans_adj2|total1|total2|price|trans_price|floor_price|indiff_price|trans_indiff_price|delivered_indiff_price|pay_dir)$/i.test(fk)) {
           return true;
         }
       }
@@ -161399,7 +162104,8 @@
         { key: 'supplier', label: 'Supplier / Hauler *', type: 'combo', dl: 'dl_insp_suppliers', sec: 1 },
         { key: 'payable_leg', label: 'Payable Leg *', type: 'select', options: [['quarry', '1 · Material'], ['transportation', '2 · Transport'], ['expense', '3 · Expense (Bills & Overhead)']], sec: 1, getVal: r => r.payable_leg || inferSettlementPayableLeg(r.supplier, r.method, r.company) },
         { key: 'method', label: 'Settlement Method *', type: 'select', options: ['Payment', 'Cash', 'Check', 'Bank Transfer', 'Barter', 'VAT', 'IVA', 'Config', 'VATConfig'], sec: 3 },
-        { key: 'amount', label: 'Amount Paid ($) *', type: 'number', step: '0.01', min: '0', sec: 3 },
+        { key: 'pay_dir', label: 'Direction *', type: 'select', options: [['we_pay', 'We Pay'], ['they_pay', 'They Pay Us']], sec: 3, drawerOnly: true, getVal: r => isSitePaysAmount(r.amount) ? 'they_pay' : 'we_pay' },
+        { key: 'amount', label: isSitePaysAmount(row && row.amount) ? 'Amount Received ($) *' : 'Amount Paid ($) *', type: 'number', step: '0.01', sec: 3, getVal: r => (r.amount != null && Number.isFinite(Number(r.amount))) ? Math.abs(Number(r.amount)) : '' },
         { key: 'discount', label: 'Discount Received ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'raw_ticket', label: 'Linked Raw Ticket #', type: 'text', sec: 3 },
         { key: 'expense_record', label: 'Linked Expense Voucher', type: 'text', sec: 3 },
@@ -161433,7 +162139,8 @@
         { key: 'product', label: 'Raw Material / Grade', type: 'combo', dl: 'dl_insp_products', sec: 2 },
         { key: 'unit', label: 'Material Pricing Unit', type: 'select', options: prUnitOpts, sec: 3, getVal: r => isMatIndiffRule(r) ? 'Truck' : prNormUnit(r.unit || 'm³') },
         { key: 'rate_per', label: 'Transportation Pricing Unit', type: 'select', options: prUnitOpts, sec: 3, getVal: r => isTransIndiffRule(r) ? 'Truck' : prNormUnit(r.rate_per || r.unit || 'm³') },
-        { key: 'unit_price', label: prRowIsMatFlat ? 'Material Price ($)' : 'Material Unit Price ($)', type: 'number', step: '0.0001', sec: 3, getVal: r => isMatIndiffRule(r) ? (ruleIndiffPrice(r) ?? '') : (r.unit_price ?? r.price ?? '') },
+        { key: 'pay_dir', label: 'Who Pays *', type: 'select', options: [['we_pay', 'We Pay the Site'], ['site_pays', 'The Site Pays Us']], sec: 3, drawerOnly: true, getVal: r => isSitePaysRule(r) ? 'site_pays' : 'we_pay' },
+        { key: 'unit_price', label: prRowIsMatFlat ? 'Material Price ($)' : 'Material Unit Price ($)', type: 'number', step: '0.0001', sec: 3, getVal: r => { const rawUp = isMatIndiffRule(r) ? ruleIndiffPrice(r) : (r.unit_price ?? r.price ?? null); return (rawUp == null || rawUp === '' || !Number.isFinite(Number(rawUp))) ? '' : Math.abs(Number(rawUp)); } },
         { key: 'no_material_charge', label: 'No material charge', type: 'bool', sec: 3, getVal: r => isNoMatChargeRule(r) },
         { key: 'trans_unit_price', label: prRowIsTransFlat ? 'Transport Price ($)' : 'Transport Unit Price ($)', type: 'number', step: '0.0001', sec: 3, getVal: r => isTransIndiffRule(r) ? (ruleTransIndiffPrice(r) ?? '') : (r.trans_unit_price ?? r.trans_price ?? (/^(Transport Price \(Site\)|Haulage \(Customer Site\))$/i.test(r.rule_type || '') ? (r.unit_price ?? r.price ?? '') : '')) },
         { key: 'truck', label: 'Target Truck Plate (Optional)', type: 'combo', dl: 'dl_insp_equip', sec: 2 },
@@ -162590,9 +163297,11 @@
           const { v, txt, isMoney, isNum } = resolveSubgridCellFormatted(sg, r, c);
           const lk = (c === 'item' && sg.targetKey === 'recurring_expenses') || (c === 'category' && sg.targetKey === 'fuel_malfunctions') ? null : (c === 'item' && sg.targetKey === 'fuel_malfunctions' ? (resolveCatalogItem(v) ? 'items' : 'products') : ((c === 'linked_part_log' && /^REP-/i.test(String(v || ''))) ? 'equipment_repairs' : ((c === 'truck_owner' || (c === 'supplier' && (sg.targetKey === 'equipment' || sg.targetKey === 'company_equipment'))) ? resolveTruckOwnerTarget(v, r) : INSPECT_LOOKUP_FIELD_TARGET[c])));
           const sgOtHtml = (c === 'ticket_no' && (sg.targetKey === 'sales_tickets' || sg.targetKey === 'raw_purchases')) ? ` ${tktOtBadge(r)}` : '';
-          const cellHtml = (lk && lk !== sg.targetKey && v != null && v !== '' && txt !== '-')
-            ? `<span class="rel-link" data-rel-key="${esc(lk)}" data-rel-val="${esc(v)}">${esc(txt)}<span class="rel-arr">↗</span></span>`
-            : esc(txt);
+          const cellHtml = (sg.targetKey === 'settlements' && c === 'amount' && isSitePaysAmount(v))
+            ? sitePaysMoneyHtml(v, 'settle_received', 2)
+            : ((lk && lk !== sg.targetKey && v != null && v !== '' && txt !== '-')
+                ? `<span class="rel-link" data-rel-key="${esc(lk)}" data-rel-val="${esc(v)}">${esc(txt)}<span class="rel-arr">↗</span></span>`
+                : esc(txt));
           return `<td class="${isMoney || isNum ? 'r' : ''}${/date|ticket|invoice|plate/.test(c) ? ' mono' : ''}">${ci === 0 ? `<b>${cellHtml}</b>${sgOtHtml}${appCell(r, sg.targetKey)}` : `${cellHtml}${sgOtHtml}`}</td>`;
         }).join('')}
       </tr>
@@ -165289,7 +165998,8 @@
       treasuryLoansPanel: 'ledger_treasury',
       treasuryExtPanel: 'external_movements',
       rawSiteOwnersPanel: 'raw',
-      rawTransPayPanel: 'raw'
+      rawTransPayPanel: 'raw',
+      rawSiteBalPanel: 'raw'
     });
     _exportPanelCfMapCache = map;
     return map;
@@ -167794,6 +168504,85 @@
           ? `<b dir="auto" style="unicode-bidi:isolate" data-no-i18n="1">${esc(Number(modLatRaw).toFixed(5) + ', ' + Number(modLngRaw).toFixed(5))}</b>`
           : (wasPinCleared ? '<b>Pin Cleared</b>' : '<b>Pending coordinates</b>')}</span>`;
         html = `<span>${locLbl}: <b>${esc(locVal)}</b></span>${gpsSummaryPart}`;
+      } else if (key === 'price_rules') {
+        const rtMod = getModVal('rule_type') || row.rule_type || 'Sales (Delivery)';
+        const isPurchMod = /^Purchase Price \((Site|Supplier)\)$/i.test(rtMod);
+        const payDirModEl = $('insp_edit_pay_dir');
+        const payDirWrapMod = payDirModEl && payDirModEl.closest('.form-field');
+        if (payDirWrapMod) payDirWrapMod.hidden = !isPurchMod;
+        const upModEl = $('insp_edit_unit_price');
+        if (payDirModEl || upModEl) {
+          if (payDirModEl) {
+            if (!isPurchMod) {
+              if (payDirModEl.value !== 'we_pay') {
+                payDirModEl.value = 'we_pay';
+                payDirModEl.dataset.userEdited = '1';
+              }
+            } else if (upModEl && upModEl.value !== '' && Number(upModEl.value) < 0) {
+              const absUpStr = String(Math.abs(Number(upModEl.value)));
+              upModEl.value = absUpStr;
+              payDirModEl.value = 'site_pays';
+              payDirModEl.dataset.userEdited = '1';
+              upModEl.dataset.userEdited = '1';
+            }
+          }
+          const prSitePaysMod = Boolean(isPurchMod && payDirModEl && payDirModEl.value === 'site_pays');
+          const upModLbl = modDrawer.querySelector('label[for="insp_edit_unit_price"]');
+          const matUnitMod = getModVal('unit') || (isMatIndiffRule(row) ? 'Truck' : (row.unit || 'm³'));
+          const isMatFlatMod = /^truck$/i.test(matUnitMod);
+          if (upModLbl && !/^commission$/i.test(rtMod)) {
+            upModLbl.textContent = prSitePaysMod
+              ? (isMatFlatMod ? 'Site Pays Us ($)' : 'Site Pays Us ($ / Unit)')
+              : (isMatFlatMod ? 'Material Price ($)' : 'Material Unit Price ($)');
+          }
+          const magUpMod = Math.abs(getModNum('unit_price'));
+          const tpMod = getModNum('trans_unit_price');
+          if (isPurchMod && payDirModEl && upModEl) {
+            html = prSitePaysMod
+              ? `<span>Who Pays: <b style="color:var(--ok)">The Site Pays Us</b></span><span>Site Pays Us: <b>${fmtUSD(magUpMod, 2)} / ${esc(isMatFlatMod ? 'Truck Load' : matUnitMod)}</b></span>`
+              : `<span>Who Pays: <b>We Pay the Site</b></span><span>Material Rate: <b>${fmtUSD(magUpMod, 2)} / ${esc(isMatFlatMod ? 'Truck Load' : matUnitMod)}</b></span>${tpMod ? `<span>Transport: <b>${fmtUSD(tpMod, 2)}</b></span>` : ''}`;
+          }
+        }
+      } else if (key === 'settlements') {
+        const sDirModEl = $('insp_edit_pay_dir');
+        const sAmtModEl = $('insp_edit_amount');
+        if (sDirModEl || sAmtModEl) {
+          if (sDirModEl && sAmtModEl && sAmtModEl.value !== '' && Number(sAmtModEl.value) < 0) {
+            const absAmtStr = String(Math.abs(Number(sAmtModEl.value)));
+            sAmtModEl.value = absAmtStr;
+            sDirModEl.value = 'they_pay';
+            sDirModEl.dataset.userEdited = '1';
+            sAmtModEl.dataset.userEdited = '1';
+          }
+          const sTheyPayMod = Boolean(sDirModEl && sDirModEl.value === 'they_pay');
+          const sAmtLbl = modDrawer.querySelector('label[for="insp_edit_amount"]');
+          if (sAmtLbl) sAmtLbl.textContent = sTheyPayMod ? 'Amount Received ($) *' : 'Amount Paid ($) *';
+          const sMthModEl = $('insp_edit_method');
+          if (sMthModEl) {
+            Array.from(sMthModEl.options || []).forEach(opt => {
+              if (/^(VAT|VATConfig|IVA)$/i.test(String(opt.value || ''))) opt.disabled = sTheyPayMod;
+            });
+            if (sTheyPayMod && /^(VAT|VATConfig|IVA)$/i.test(String(sMthModEl.value || ''))) {
+              sMthModEl.value = 'Payment';
+              sMthModEl.dataset.userEdited = (sMthModEl.dataset.initVal !== 'Payment') ? '1' : '0';
+            }
+          }
+          const sDiscEl = $('insp_edit_discount');
+          const sDiscWrapMod = sDiscEl && sDiscEl.closest('.form-field');
+          const sHasLegacyDiscMod = Math.abs(Number((row && row.discount) || 0)) > 0.005;
+          if (sDiscWrapMod) {
+            sDiscWrapMod.hidden = sTheyPayMod && !sHasLegacyDiscMod;
+            if (sTheyPayMod && !sHasLegacyDiscMod && sDiscEl) {
+              if (Number(sDiscEl.value || 0) !== 0) sDiscEl.value = '0.00';
+              sDiscEl.dataset.userEdited = '';
+            }
+          }
+          const sMagMod = Math.abs(getModNum('amount'));
+          const sDiscMod = sTheyPayMod && !sHasLegacyDiscMod ? 0 : getModNum('discount');
+          if (sDirModEl && sAmtModEl) {
+            html = `<span>Direction: <b style="color:${sTheyPayMod ? 'var(--ok)' : 'inherit'}">${sTheyPayMod ? 'They Pay Us' : 'We Pay'}</b></span><span>${sTheyPayMod ? 'Received' : 'Cash Paid'}: <b>${fmtUSD(sMagMod, 2)}</b></span>${sDiscMod > 0 ? `<span>Discount: <b>${fmtUSD(sDiscMod, 2)}</b></span>` : ''}`;
+          }
+        }
       }
       if (modDrawer && isEffectiveSeriesTable(key, row)) {
         const modCand = Object.assign({}, row);
@@ -168201,7 +168990,8 @@
             validationError = 'Quantity must be above zero.';
             return;
           }
-          if (isUserEdited && fDef.type === 'number' && nextVal !== null && nextVal !== '' && fDef.min != null && Number(nextVal) < Number(fDef.min) && fk !== 'latitude' && fk !== 'longitude') {
+          const isHiddenModField = Boolean(inp.closest && inp.closest('.form-field') && inp.closest('.form-field').hidden);
+          if (isUserEdited && !isHiddenModField && fDef.type === 'number' && nextVal !== null && nextVal !== '' && fDef.min != null && Number(nextVal) < Number(fDef.min) && fk !== 'latitude' && fk !== 'longitude') {
             const lblClean = String(fDef.label || fk).replace(/\s*\*\s*$/, '');
             validationError = fk === 'unit_price'
               ? 'Material unit price cannot be negative.'
@@ -168247,6 +169037,62 @@
           toast(validationError, 'err');
           return;
         }
+        const modHasPayDir = 'pay_dir' in pendingUpdates;
+        if (modHasPayDir) delete pendingUpdates.pay_dir;
+        if (key === 'price_rules') {
+          const effRtMod = String('rule_type' in pendingUpdates ? pendingUpdates.rule_type : (row.rule_type || '')).trim();
+          const isPurchRtMod = /^Purchase Price \((Site|Supplier)\)$/i.test(effRtMod);
+          const dirElMod = $('insp_edit_pay_dir');
+          const effSitePaysMod = isPurchRtMod && (dirElMod ? dirElMod.value === 'site_pays' : isSitePaysRule(row));
+          if (modHasPayDir || 'unit_price' in pendingUpdates || ('rule_type' in pendingUpdates && !isPurchRtMod)) {
+            const curRawUpMod = ('unit_price' in pendingUpdates)
+              ? Number(pendingUpdates.unit_price || 0)
+              : Math.abs(Number((isMatIndiffRule(row) ? ruleIndiffPrice(row) : (row.unit_price ?? row.price)) || 0));
+            const magUpMod = Math.abs(curRawUpMod);
+            const effTypedNeg = ('unit_price' in pendingUpdates) && Number(pendingUpdates.unit_price || 0) < 0;
+            const wantSitePays = isPurchRtMod && (effSitePaysMod || effTypedNeg);
+            if (wantSitePays && !(magUpMod > 0)) {
+              toast('Enter the amount the site pays us, above zero.', 'err');
+              return;
+            }
+            if (!isPurchRtMod && !/^Transport Price \(Site\)$/i.test(effRtMod) && curRawUpMod < 0) {
+              toast('Material unit price cannot be negative.', 'err');
+              return;
+            }
+            const signedUpMod = wantSitePays
+              ? -magUpMod
+              : ((/^Transport Price \(Site\)$/i.test(effRtMod) && ('unit_price' in pendingUpdates))
+                  ? Number(pendingUpdates.unit_price || 0)
+                  : magUpMod);
+            const origUpSigned = Number((isMatIndiffRule(row) ? ruleIndiffPrice(row) : (row.unit_price ?? row.price)) || 0);
+            if (Math.abs(signedUpMod - origUpSigned) > 1e-6 || ('unit_price' in pendingUpdates)) {
+              pendingUpdates.unit_price = signedUpMod;
+            }
+          }
+        } else if (key === 'settlements') {
+          const dirElModS = $('insp_edit_pay_dir');
+          const effTheyPayMod = dirElModS ? dirElModS.value === 'they_pay' : isSitePaysAmount(row.amount);
+          if (modHasPayDir || 'amount' in pendingUpdates) {
+            const curAmtMod = ('amount' in pendingUpdates) ? Number(pendingUpdates.amount || 0) : Math.abs(Number(row.amount || 0));
+            const magAmtMod = round2(Math.abs(curAmtMod));
+            const wantTheyPayMod = effTheyPayMod || (('amount' in pendingUpdates) && curAmtMod < 0);
+            if (!wantTheyPayMod && curAmtMod < 0) {
+              toast('Amount cannot be negative.', 'err');
+              return;
+            }
+            if (wantTheyPayMod && !(magAmtMod > 0.005)) {
+              toast('Enter the amount received from the site or supplier, above zero.', 'err');
+              return;
+            }
+            const signedAmtMod = wantTheyPayMod ? (magAmtMod > 0 ? -magAmtMod : 0) : round2(curAmtMod);
+            if (Math.abs(signedAmtMod - Number(row.amount || 0)) > 1e-6 || ('amount' in pendingUpdates)) {
+              pendingUpdates.amount = signedAmtMod;
+            }
+            if (wantTheyPayMod && !(Math.abs(Number(row.discount || 0)) > 0.005)) {
+              pendingUpdates.discount = 0;
+            }
+          }
+        }
         // Ticket rates come only from the price agreement (2026-11-29) and are locked here: a change that puts the
         // ticket under another agreement (or list price) is made from the ticket form, where the price follows it
         if ((key === 'sales_tickets' || key === 'raw_purchases') && Object.keys(pendingUpdates).length) {
@@ -168275,18 +169121,30 @@
           const candDiscMod = 'discount' in pendingUpdates ? Number(pendingUpdates.discount || 0) : origDiscLegacyMod;
           const candMthMod = String('method' in pendingUpdates ? pendingUpdates.method : (row.method || 'Payment'));
           const candNtsMod = String('notes' in pendingUpdates ? pendingUpdates.notes : (row.notes || ''));
+          const isSettleTheyPayMod = key === 'settlements' && ($('insp_edit_pay_dir') ? $('insp_edit_pay_dir').value === 'they_pay' : isSitePaysAmount(candAmtMod));
           if (candDiscMod < 0) {
             toast('Settlement Discount cannot be negative.', 'err');
             return;
           }
-          const zModErr = validateZeroCashSettlementWriteOff({ amount: candAmtMod, disc: candDiscMod, method: candMthMod, notes: candNtsMod });
-          if (zModErr) {
-            toast(zModErr.msg, 'err');
-            return;
+          if (isSettleTheyPayMod) {
+            if (/^(VAT|VATConfig|VATRent|IVA)$/i.test(candMthMod)) {
+              toast('VAT and IVA settlements apply to payments we make (We Pay), not They Pay Us collections.', 'err');
+              return;
+            }
+            if (!(Math.abs(candAmtMod) > 0.005) || !isSitePaysAmount(candAmtMod)) {
+              toast('Enter the amount received from the site or supplier, above zero.', 'err');
+              return;
+            }
+          } else {
+            const zModErr = validateZeroCashSettlementWriteOff({ amount: candAmtMod, disc: candDiscMod, method: candMthMod, notes: candNtsMod });
+            if (zModErr) {
+              toast(zModErr.msg, 'err');
+              return;
+            }
           }
           const totRelMod = round2(Math.max(0, candAmtMod) + Math.max(0, candDiscMod));
           const maxDiscModPct = getAlertParam('G_DISCOUNT_WARN', 'max_disc_pct', 20);
-          if (isAlertRuleEnabled('G_DISCOUNT_WARN') && totRelMod > 0 && candDiscMod > totRelMod * (maxDiscModPct / 100) && candNtsMod.trim().length < 3) {
+          if (!isSettleTheyPayMod && isAlertRuleEnabled('G_DISCOUNT_WARN') && totRelMod > 0 && candDiscMod > totRelMod * (maxDiscModPct / 100) && candNtsMod.trim().length < 3) {
             toast(`Settlement Discount exceeds ${fmtNum(maxDiscModPct, 0)}% (${fmtUSD(candDiscMod, 2)} of ${fmtUSD(totRelMod, 2)}). Enter a reason in Notes (3+ chars).`, 'err');
             return;
           }
@@ -168630,6 +169488,11 @@
               const pNomU = (inspCandRow.product && productInfo(inspCandRow.product)?.uom) || 'm³';
               inspCandRow.unit = /^tons?$/i.test(pNomU) ? 'Ton' : 'm³';
             }
+          } else if ('unit_price' in pendingUpdates && isMatIndiffRule(inspCandRow)) {
+            const upCand = Number(inspCandRow.unit_price || 0);
+            inspCandRow.indiff_price = upCand || null;
+            inspCandRow.unit_price = 0;
+            inspCandRow.price = null;
           } else if ('unit_price' in pendingUpdates && !isMatIndiffRule(inspCandRow)) {
             const upCand = Number(inspCandRow.unit_price || 0);
             inspCandRow.price = (Number.isFinite(upCand) && Math.abs(upCand) > 1e-6) ? upCand : null;
@@ -176179,15 +177042,35 @@
   let _lastUserNavAt = 0;
   let _localPushSeq = 0;
   let _lastSyncedMfgEtag = '';
+  // The key the cloud issued with that etag (`unchangedKey`). Sent back beside it, it lets the cloud answer "nothing
+  // changed" from a few small reads instead of loading the whole store (isabi functions/_lib/d1_store.js,
+  // answerMfgUnchanged). Always the key of the answer the etag came from; empty when the cloud issued none.
+  let _lastSyncedMfgUnchangedKey = '';
   let _lastSyncedMfgScopeKey = '';
   let _lastVerifiedPushSeq = -1;
   let _savedLocalAfterSyncOnce = false;
   let _serverDeltaSyncCapable = false;
   function resetCloudSyncEtagCache() {
     _lastSyncedMfgEtag = '';
+    _lastSyncedMfgUnchangedKey = '';
     _lastSyncedMfgScopeKey = '';
     _lastVerifiedPushSeq = -1;
   }
+  // <unchanged-key-glue> (isabi build/verify_sync_unchanged_edge.mjs runs these two functions in node with
+  // _lastSyncedMfgEtag and _lastSyncedMfgUnchangedKey handed in. Use nothing else from outside.)
+  // Adds the etag, and the key issued with it, to a read.
+  function attachUnchangedKeyRequest(reqBody) {
+    if (!_lastSyncedMfgEtag) return;
+    reqBody.ifNoneMatchEtag = _lastSyncedMfgEtag;
+    if (_lastSyncedMfgUnchangedKey) reqBody.ifUnchangedKey = _lastSyncedMfgUnchangedKey;
+  }
+  // Keeps the key of the answer the held etag belongs to: `resp` is a "nothing changed" answer (the etag stands, the
+  // key may be a newer one) or the answer whose etag was just taken. An answer for another etag changes nothing.
+  function noteUnchangedKeyAnswer(resp) {
+    if (!resp || typeof resp !== 'object' || !_lastSyncedMfgEtag || String(resp.etag || '') !== _lastSyncedMfgEtag) return;
+    _lastSyncedMfgUnchangedKey = (typeof resp.unchangedKey === 'string' && resp.unchangedKey.length <= 80) ? resp.unchangedKey : '';
+  }
+  // </unchanged-key-glue>
 
   // Row sync (RowSyncClient above): the cloud store as this seat last read it, kept for the life of the page. With
   // it a read asks only for what changed; without it (a new page, another seat, a server that does not offer row
@@ -178403,7 +179286,7 @@
         const ctrlE = new AbortController();
         const timerE = setTimeout(() => ctrlE.abort(), 15000);
         const reqBody = { op: 'get_mfg', doc: CLOUD_DOC_KEY };
-        if (useEtag && _lastSyncedMfgEtag) reqBody.ifNoneMatchEtag = _lastSyncedMfgEtag;
+        if (useEtag) attachUnchangedKeyRequest(reqBody);
         const sentRowReport = attachRowSyncRequest(reqBody, curSyncScopeKey, { cursor: !wholeOnly, audit: !wholeOnly, report: true });
         try {
           const rE = await edgeApiFetch('./api/sync', {
@@ -178448,6 +179331,7 @@
       if (store && store.notModified === true) {
         if (canSendEtag && _localPushSeq === seqAtSyncStart && !STATE.pushAfterSync && !STATE.pendingCloudPush) {
           STATE.cloudStatus = '● Cloud Live';
+          noteUnchangedKeyAnswer(store);
           if (store.updatedAt) STATE.cloudUpdatedAt = store.updatedAt;
           noteCloudInSync();
           _perkPullOkAt = Date.now();
@@ -178848,6 +179732,7 @@
         noteCloudInSync();
         if (store && store.etag) {
           _lastSyncedMfgEtag = String(store.etag);
+          noteUnchangedKeyAnswer(store);
           _lastSyncedMfgScopeKey = curSyncScopeKey;
           _lastVerifiedPushSeq = seqAtSyncStart;
         }
@@ -183822,8 +184707,8 @@
           <em class="ep-ind-tab-cnt">${allowedNames.length}</em>
         </button>`
       ].concat(displayIndGroups.map(g => `
-        <button type="button" class="ep-ind-tab ${STATE.companySwitchIndFilter === g.id ? 'active' : ''}" data-ep-ind="${esc(g.id)}" data-ui-tip="${esc(g.label)} (${g.permittedCos.length} permitted${g.id === liveInd ? ' · Active' : ''})">
-          <span class="ep-ind-tab-name">${g.id === liveInd ? '<span class="ep-ind-live-dot" aria-hidden="true"></span>' : ''}<span class="ep-ind-tab-txt">${esc(g.label)}</span></span>
+        <button type="button" class="ep-ind-tab ${STATE.companySwitchIndFilter === g.id ? 'active' : ''}${g.id === liveInd ? ' is-live' : ''}" data-ep-ind="${esc(g.id)}"${g.id === liveInd ? ' aria-current="true"' : ''} data-ui-tip="${esc(g.label)} (${g.permittedCos.length} permitted${g.id === liveInd ? ' · Active' : ''})">
+          <span class="ep-ind-tab-name"><span class="ep-ind-tab-txt">${esc(g.label)}</span></span>
           <em class="ep-ind-tab-cnt">${g.permittedCos.length}</em>
         </button>
       `)).join('');
@@ -184143,7 +185028,12 @@
     const popW = Math.min(580, vw - 24);
     const fitsLeft = rect.left + popW <= vw - 12;
     const fitsRight = rect.right - popW >= 12;
-    if (!fitsLeft && fitsRight) {
+    // Anchor to the trigger's outer edge (right in LTR, left in RTL). That edge sits against the fixed-width
+    // Search button, so it stays put while the IND/CO labels change width between industries; anchoring to the
+    // inner edge made the panel flip sides whenever a label crossed the fit threshold by a few pixels.
+    const isRtl = getComputedStyle(switchEl).direction === 'rtl';
+    const anchorRight = isRtl ? (!fitsLeft && fitsRight) : fitsRight;
+    if (anchorRight) {
       popEl.classList.add('align-right');
     } else if (!fitsLeft && !fitsRight) {
       popEl.classList.remove('align-right');
@@ -233785,6 +234675,7 @@
     container.querySelectorAll('[data-vatinv-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.vatInvFilter = btn.getAttribute('data-vatinv-chip'); STATE.shown.vatinv = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
     container.querySelectorAll('[data-rawsite-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.rawSiteFilter = btn.getAttribute('data-rawsite-chip') || 'all'; STATE.shown.sites = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
     container.querySelectorAll('[data-rawowner-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.rawOwnerFilter = btn.getAttribute('data-rawowner-chip') || 'all'; STATE.shown.raw_site_owners = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
+    container.querySelectorAll('[data-rawsitebal-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.rawSiteBalFilter = btn.getAttribute('data-rawsitebal-chip') || 'all'; STATE.shown.raw_site_bal = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
     container.querySelectorAll('[data-rawtrans-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.rawTransFilter = btn.getAttribute('data-rawtrans-chip') || 'all'; STATE.shown.raw_trans_pay = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
     container.querySelectorAll('[data-rawmat-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.rawMatCompFilter = btn.getAttribute('data-rawmat-chip') || 'all'; STATE.shown.prawmat = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
     container.querySelectorAll('[data-raw-compare-grade]').forEach(btn => btn.addEventListener('click', () => { STATE.rawPricingCompareByGrade = !STATE.rawPricingCompareByGrade; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
@@ -241586,7 +242477,9 @@
       audited: Boolean(_rowMirror && _rowMirror.audited),
       strikes: _rowSyncStrikes,
       report: _rowAuditReport ? { ok: _rowAuditReport.ok, bad: _rowAuditReport.bad } : null,
-      trailsOnDemand: _cloudTrailsOnDemand
+      trailsOnDemand: _cloudTrailsOnDemand,
+      etagHeld: Boolean(_lastSyncedMfgEtag),
+      unchangedKeyHeld: Boolean(_lastSyncedMfgUnchangedKey)
     }),
     mergeCustomRecords: typeof mergeCustomRecords === 'function' ? mergeCustomRecords : null,
     applyCustomRecordsToSeed: typeof applyCustomRecordsToSeed === 'function' ? applyCustomRecordsToSeed : null,

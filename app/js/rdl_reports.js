@@ -6414,8 +6414,8 @@
 
   // ---- Statement 16 Leg-Scoped Vendor Statement Discrepancy Matcher (Hard Rule 15) ----
   const _STMT16_GENERIC_REFS = new Set(['', '-', 'rm', 'exp', 'setl', 'st', 'lc', 'na', 'n/a', 'none']);
-  const _STMT16_SUMMARY_LINE_RE = /(?:^|\b)(?:total|subtotal|sub-total|grand\s+total|opening\s+bal(?:ance)?|closing\s+bal(?:ance)?|balance\s+(?:forward|b\/f|c\/f)|brought\s+forward|carried\s+forward|net\s+payable(?:\s+balance)?|solde\s+(?:initial|final|antérieur|d['’]ouverture|à\s+payer)|total\s+g[eé]n[eé]ral)(?:\b|$)|المجموع|الإجمالي|إجمالي\s+الفترة|رصيد\s*(?:مدور|سابق|نهائي|افتتاحي|مستحق)/i;
-  const _STMT16_CLOSING_LINE_RE = /(?:closing\s+bal(?:ance)?|net\s+payable(?:\s+balance)?|solde\s+(?:final|net|à\s+payer)|الرصيد\s*(?:النهائي|المستحق))/i;
+  const _STMT16_SUMMARY_LINE_RE = /(?:^|\b)(?:total|subtotal|sub-total|grand\s+total|opening\s+bal(?:ance)?|closing\s+bal(?:ance)?|balance\s+(?:forward|b\/f|c\/f)|balance\s+due\s+to\s+us|charges\s+due\s+from\s+site|payments\s+received|brought\s+forward|carried\s+forward|net\s+payable(?:\s+balance)?|solde\s+(?:initial|final|antérieur|d['’]ouverture|à\s+payer|d[uû]\s+en\s+notre\s+faveur)|total\s+g[eé]n[eé]ral)(?:\b|$)|المجموع|الإجمالي|إجمالي\s+الفترة|رصيد\s*(?:مدور|سابق|نهائي|افتتاحي|مستحق)|الرصيد\s*(?:النهائي|المستحق\s*لنا)/i;
+  const _STMT16_CLOSING_LINE_RE = /(?:closing\s+bal(?:ance)?|balance\s+due\s+to\s+us|net\s+payable(?:\s+balance)?|solde\s+(?:final|net|à\s+payer|d[uû]\s+en\s+notre\s+faveur)|الرصيد\s*(?:النهائي|المستحق(?:\s*لنا)?))/i;
   const _STMT16_HEADER_LINE_RE = /^\s*(?:date|tx\s*date|voucher|ref|reference|description|amount|debit|credit|invoiced|paid)\b/i;
 
   const _STMT16_CMP_STORAGE_KEY = 'isabi_stmt16_cmp_v1';
@@ -6765,6 +6765,8 @@
     let skippedSummaryCount = 0;
     const unparsedLines = [];
     const PAY_KW = /\b(?:payment|paid|settlement|receipt|transfer|wire|cheque|check|settl)\b|دفعة|تسديد|سداد|تحويل|شيك|r[eè]glement|paiement|virement/i;
+    const RECV_PAY_KW = /\b(?:payment\s+received|received\s+from|they\s+pay(?:\s+us)?|collection|collected)\b|دفعة\s+مستلمة|مستلم\s+من|تحصيل|paiement\s+re[cç]u|re[cç]u\s+du|encaissement/i;
+    const SITE_PAYS_INV_KW = /\b(?:site\s+pays\s+us)\b|الموقع\s+يدفع\s+لنا|le\s+site\s+nous\s+paie/i;
     const INV_KW = /\b(?:invoice|bill|credit|claim|supply|freight|customs|clearing|charge|inv)\b|فاتورة|توريد|استحقاق|facture/i;
 
     lines.forEach((rawLine, idx) => {
@@ -6784,7 +6786,9 @@
           for (let k = numMatches.length - 1; k >= 0; k--) {
             const mv = _parseStmt16CmpMoney(numMatches[k]);
             if (Number.isFinite(mv)) {
-              statedClosingBalance = Math.round(mv * 100) / 100;
+              const rawClose = Math.round(mv * 100) / 100;
+              const isDueClose = /balance\s+due\s+to\s+us|solde\s+d[uû]\s+en\s+notre\s+faveur|الرصيد\s*المستحق\s*لنا/i.test(trimmed);
+              statedClosingBalance = (isDueClose && rawClose > 0.005) ? -rawClose : rawClose;
               break;
             }
           }
@@ -6809,7 +6813,7 @@
         }
       }
 
-      let date = '', ref = '', kind = '', amount = NaN, desc = '';
+      let date = '', ref = '', kind = '', amount = NaN, desc = '', colRecvHint = false, colSitePaysHint = false;
       if (cols && cols.length >= 2) {
         const numTokens = [];
         const textTokens = [];
@@ -6817,8 +6821,16 @@
           if (!c || c === '-') return;
           const dHit = !date ? _normStmt16CmpDate(c) : '';
           if (dHit) { date = dHit; return; }
-          if (/^(?:invoice|inv|bill|credit|claim|facture)$/i.test(c)) { kind = 'invoice'; return; }
-          if (/^(?:payment|paid|settlement|settl|receipt|paiement|règlement)$/i.test(c)) { kind = 'payment'; return; }
+          if (/^(?:invoice|inv|bill|credit|claim|facture)$/i.test(c) || SITE_PAYS_INV_KW.test(c)) {
+            kind = 'invoice';
+            if (SITE_PAYS_INV_KW.test(c)) colSitePaysHint = true;
+            return;
+          }
+          if (/^(?:payment(?:\s+received)?|paid|settlement|settl|receipt|collection|collected|paiement(?:\s+re[cç]u)?|règlement|encaissement|دفعة(?:\s+مستلمة)?|تحصيل)$/i.test(c) || RECV_PAY_KW.test(c)) {
+            kind = 'payment';
+            if (RECV_PAY_KW.test(c)) colRecvHint = true;
+            return;
+          }
           const mHit = _parseStmt16CmpMoney(c);
           if (Number.isFinite(mHit)) { numTokens.push(mHit); return; }
           textTokens.push(c);
@@ -6864,8 +6876,8 @@
         return;
       }
       if (!kind) {
-        if (PAY_KW.test(`${ref} ${desc}`)) kind = 'payment';
-        else if (INV_KW.test(`${ref} ${desc}`)) kind = 'invoice';
+        if (PAY_KW.test(`${ref} ${desc}`) || RECV_PAY_KW.test(`${ref} ${desc} ${trimmed}`)) kind = 'payment';
+        else if (INV_KW.test(`${ref} ${desc}`) || SITE_PAYS_INV_KW.test(`${ref} ${desc} ${trimmed}`)) kind = 'invoice';
         else kind = 'invoice';
       }
       const roundAmt = Math.round(Math.abs(amount) * 100) / 100;
@@ -6879,6 +6891,8 @@
         refNorm: _normStmt16CmpRef(ref),
         kind,
         amount: signedAmt,
+        recvHint: Boolean(colRecvHint || RECV_PAY_KW.test(`${ref} ${desc} ${trimmed}`)),
+        sitePaysHint: Boolean(colSitePaysHint || SITE_PAYS_INV_KW.test(`${ref} ${desc} ${trimmed}`)),
         desc: String(desc || ref || '-').trim()
       });
     });
@@ -6927,13 +6941,13 @@
         srcFromLanded: Boolean(t.srcFromLanded)
       };
       const payExtra = { kind: 'payment', amount: drVal, cashUsd, discountUsd };
-      if (Math.abs(crVal) > 0.005 && drVal > 0.005) {
+      if (Math.abs(crVal) > 0.005 && Math.abs(drVal) > 0.005) {
         return [
           Object.assign({}, base, { kind: 'invoice', amount: crVal }),
           Object.assign({}, base, payExtra)
         ];
       }
-      if (drVal > 0.005 && Math.abs(crVal) <= 0.005) {
+      if (Math.abs(drVal) > 0.005 && Math.abs(crVal) <= 0.005) {
         return [Object.assign({}, base, payExtra)];
       }
       return [Object.assign({}, base, { kind: 'invoice', amount: crVal })];
@@ -6953,7 +6967,28 @@
       });
 
     // Exclude payment lines when !canBooks or scoped to Invoices Only (never leak settlement counts/deltas)
-    const activeVendorRows = vendorRows.filter(r => (canBooks || r.kind !== 'payment') && matchScopeKind(r));
+    const isDueToUsCmp = Boolean(m && m.owedToUsOnly);
+    const allPeriodSitePaysCharges = Boolean(
+      m && Array.isArray(m.periodRows)
+      && m.periodRows.some(t => t && t.site_pays && Number(t.cr || 0) < -0.005)
+      && m.periodRows.every(t => !t || Math.abs(Number(t.cr || 0)) <= 0.005 || Boolean(t.site_pays))
+    );
+    const activeVendorRows = vendorRows
+      .filter(r => (canBooks || r.kind !== 'payment') && matchScopeKind(r))
+      .map(r => {
+        if (r.kind === 'payment' && r.amount > 0.005 && (r.recvHint || isDueToUsCmp)) {
+          return Object.assign({}, r, { amount: round2Local(-r.amount) });
+        }
+        if (r.kind === 'invoice') {
+          if (r.sitePaysHint) {
+            return Object.assign({}, r, { amount: round2Local(-Math.abs(r.amount)) });
+          }
+          if ((isDueToUsCmp || allPeriodSitePaysCharges) && Math.abs(r.amount) > 0.005) {
+            return Object.assign({}, r, { amount: round2Local(-r.amount) });
+          }
+        }
+        return r;
+      });
     const usedVendor = new Set();
     const usedIsabi = new Set();
     const pairs = [];
@@ -7610,6 +7645,8 @@
     }
     const byCoOpen = {};
     const coOpenPairs = [];
+    const byCoOwedToUs = {};
+    const coOwedPairs = [];
     coStats.forEach((st, cNm) => {
       const cClose = round2Local(st.closing);
       const cAll = round2Local(st.allTime);
@@ -7617,18 +7654,29 @@
         const safeUsd = round2Local(Math.min(cClose, cAll));
         byCoOpen[cNm] = safeUsd;
         coOpenPairs.push([cNm, safeUsd]);
+      } else if (owedToUsOnly && cClose < -0.005 && cAll < -0.005) {
+        const safeOwed = round2Local(Math.min(-cClose, -cAll));
+        byCoOwedToUs[cNm] = safeOwed;
+        coOwedPairs.push([cNm, safeOwed]);
       }
     });
     coOpenPairs.sort((a, b) => b[1] - a[1]);
+    coOwedPairs.sort((a, b) => b[1] - a[1]);
 
     const payableLegCode = _stmt16ToSettlementPayableLeg(leg);
     const settleMultiCo = coOpenPairs.length > 1;
     const settleTargetCo = coOpenPairs.length ? coOpenPairs[0][0] : fallbackCoName;
     const rawSafeBal = round2Local(Math.min(closingBal, allTimeLegBal));
     const settlePrefillUsd = coOpenPairs.length ? round2Local(coOpenPairs[0][1]) : (rawSafeBal > 0.005 ? rawSafeBal : 0);
+    const collectMultiCo = coOwedPairs.length > 1;
+    const collectTargetCo = coOwedPairs.length ? coOwedPairs[0][0] : fallbackCoName;
+    const rawSafeOwed = round2Local(Math.min(-closingBal, -allTimeLegBal));
+    const collectPrefillUsd = coOwedPairs.length ? round2Local(coOwedPairs[0][1]) : (rawSafeOwed > 0.005 ? rawSafeOwed : 0);
     const cappedByPostPeriod = Boolean(leg !== 'ALL' && lAp16.books && closingBal > 0.005 && allTimeLegBal > 0.005 && (allTimeLegBal + 0.005 < closingBal));
     const settledAfterPeriod = Boolean(leg !== 'ALL' && lAp16.books && closingBal > 0.005 && allTimeLegBal <= 0.005);
     const canSettleLeg = Boolean(leg !== 'ALL' && payableLegCode && lAp16.books && closingBal > 0.005 && allTimeLegBal > 0.005 && settlePrefillUsd > 0.005);
+    const collectedAfterPeriod = Boolean(leg !== 'ALL' && lAp16.books && owedToUsOnly && closingBal < -0.005 && allTimeLegBal >= -0.005);
+    const canCollectLeg = Boolean(leg !== 'ALL' && payableLegCode && lAp16.books && owedToUsOnly && closingBal < -0.005 && allTimeLegBal < -0.005 && collectPrefillUsd > 0.005);
 
     return {
       lAp16,
@@ -7658,22 +7706,47 @@
       owedToUsOnly,
       allTimeLegBal,
       byCoOpen,
+      byCoOwedToUs,
       settleTargetCo,
       settleMultiCo,
       settlePrefillUsd,
+      collectTargetCo,
+      collectMultiCo,
+      collectPrefillUsd,
       cappedByPostPeriod,
       settledAfterPeriod,
       canSettleLeg,
+      collectedAfterPeriod,
+      canCollectLeg,
       unpricedZeroCount
     };
   }
 
-  function _fmtStmt16MovementAmt(t, canBooks) {
-    if (Math.abs(Number(t.cr || 0)) >= 0.005) {
+  // Project negative Site Pays Us credits onto the Debit column and negative settlements
+  // (money received from a site) onto the Credit column so row Debit/Credit cells never carry "-$".
+  function _stmt16DisplayDrCr(t) {
+    const cr = Number((t && t.cr) || 0);
+    const dr = Number((t && t.dr) || 0);
+    let dispDr = dr > 0 ? dr : 0;
+    let dispCr = cr > 0 ? cr : 0;
+    if (cr < -0.005) dispDr += Math.abs(cr);
+    if (dr < -0.005) dispCr += Math.abs(dr);
+    const dispType = (t && t.type === 'Settlement' && dr < -0.005) ? 'Payment Received' : ((t && t.type) || '');
+    return { dispDr, dispCr, dispType };
+  }
+
+  function _fmtStmt16MovementAmt(t, canBooks, lang = 'en') {
+    if (t && t.site_pays && Number(t.cr || 0) < -0.005) {
+      const spTag = lang === 'ar' ? 'الموقع يدفع لنا' : (lang === 'fr' ? 'Le site nous paie' : 'Site Pays Us');
+      return `${fmtUsd(Math.abs(t.cr), 2)} (${spTag})`;
+    }
+    if (Math.abs(Number((t && t.cr) || 0)) >= 0.005) {
       return Number(t.cr) > 0 ? `+${fmtUsd(t.cr, 2)}` : fmtUsd(t.cr, 2);
     }
-    if (canBooks && Math.abs(Number(t.dr || 0)) >= 0.005) {
-      return Number(t.dr) > 0 ? `-${fmtUsd(t.dr, 2)}` : `+${fmtUsd(Math.abs(t.dr), 2)}`;
+    if (canBooks && Math.abs(Number((t && t.dr) || 0)) >= 0.005) {
+      if (Number(t.dr) > 0) return `-${fmtUsd(t.dr, 2)}`;
+      const prTag = lang === 'ar' ? 'دفعة مستلمة' : (lang === 'fr' ? 'Paiement reçu' : 'Payment Received');
+      return `${fmtUsd(Math.abs(t.dr), 2)} (${prTag})`;
     }
     return '';
   }
@@ -7682,25 +7755,41 @@
     const coInfo = CO_LEGAL[m.co] || CO_LEGAL.WTC;
     const canBooks = Boolean(m.lAp16 && m.lAp16.books);
     const latest = m.periodRows.slice(-5);
+    const round2C = v => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
+    let dispTotDr = 0, dispTotCr = 0;
+    (m.periodRows || []).forEach(t => {
+      const p = _stmt16DisplayDrCr(t);
+      dispTotDr += p.dispDr;
+      dispTotCr += p.dispCr;
+    });
+    dispTotDr = round2C(dispTotDr);
+    dispTotCr = round2C(dispTotCr);
+    const isDueToUs = Boolean(canBooks && m.owedToUsOnly);
     // In our favour because the party pays us for loads we took: the balance is due to us, not an advance we paid.
     const balWordEn = m.owedToUsOnly ? 'Balance Due to Us' : (m.closingBal < -0.005 ? 'Advance / Credit in Favor' : 'Net Balance Due');
     const balWordAr = m.owedToUsOnly ? 'الرصيد المستحق لنا' : (m.closingBal < -0.005 ? 'رصيد مدفوع مقدماً' : 'صافي الرصيد المستحق');
     const balWordFr = m.owedToUsOnly ? 'Solde dû en notre faveur' : (m.closingBal < -0.005 ? 'Avance en votre faveur' : 'Solde net à payer');
     const balAmtTxt = m.owedToUsOnly ? fmtUsd(-m.closingBal, 2) : fmtUsdSigned(m.closingBal, 2);
 
-    const showDiscBreakdown = Boolean(canBooks && m.hasPeriodDiscounts);
+    const showDiscBreakdown = Boolean(canBooks && m.hasPeriodDiscounts && !isDueToUs);
     const hasCarried = Boolean(showDiscBreakdown && Math.abs(Number(m.totCarried || 0)) >= 0.005);
+    const fmtOpenBalForConfirm = dueLabel => !isDueToUs
+      ? fmtUsdSigned(m.openBal, 2)
+      : (m.openBal <= -0.005
+          ? `${fmtUsd(Math.abs(m.openBal), 2)} (${dueLabel})`
+          : (m.openBal > 0.005 ? `-${fmtUsd(m.openBal, 2)}` : fmtUsd(0, 2)));
 
     if (lang === 'ar') {
+      const openTxtAr = fmtOpenBalForConfirm('مستحق لنا');
       const lines = [
         `${coInfo.ar || coInfo.short} - مصادقة كشف حساب مورد`,
         `السادة: ${m.supName}`,
         `النطاق: ${m.legLbl.ar}`,
         `الفترة: ${m.from} إلى ${m.to}`,
         `الحركات خلال الفترة: ${fmtNum(m.periodRows.length, 0)} سند`,
-        canBooks ? `الرصيد الافتتاحي المدور: ${fmtUsdSigned(m.openBal, 2)}` : '',
-        `إجمالي الاستحقاق / التوريدات في الفترة: ${fmtUsd(m.totCr, 2)}`,
-        canBooks ? `إجمالي الدفعات والتسويات: ${fmtUsd(m.totDr, 2)}` : '',
+        canBooks ? `الرصيد الافتتاحي المدور: ${openTxtAr}` : '',
+        isDueToUs ? `إجمالي مستحقات الموقع لصالحنا في الفترة: ${fmtUsd(dispTotDr, 2)}` : `إجمالي الاستحقاق / التوريدات في الفترة: ${fmtUsd(dispTotCr, 2)}`,
+        canBooks ? (isDueToUs ? `إجمالي الدفعات المستلمة من الموقع: ${fmtUsd(dispTotCr, 2)}` : `إجمالي الدفعات والتسويات: ${fmtUsd(dispTotDr, 2)}`) : '',
         showDiscBreakdown ? `  المدفوع نقداً أو مصرفياً: ${_fmtStmtUnsignedOrNeg(m.totCashPaid)}` : '',
         hasCarried ? `  رصيد منقول: ${_fmtStmtUnsignedOrNeg(m.totCarried)}` : '',
         showDiscBreakdown ? `  الحسومات المكتسبة: ${_fmtStmtUnsignedOrNeg(m.totDiscount)}` : '',
@@ -7709,7 +7798,7 @@
       if (latest.length) {
         lines.push('', 'آخر الحركات:');
         latest.forEach(t => {
-          const amtTxt = _fmtStmt16MovementAmt(t, canBooks);
+          const amtTxt = _fmtStmt16MovementAmt(t, canBooks, 'ar');
           lines.push(`- ${t.date} | ${t.ref} | ${_cleanOutwardCopy(t.desc)}${amtTxt ? ' | ' + amtTxt : ''}`);
         });
       }
@@ -7718,15 +7807,16 @@
     }
 
     if (lang === 'fr') {
+      const openTxtFr = fmtOpenBalForConfirm('dû en notre faveur');
       const lines = [
         `${coInfo.legal || coInfo.short} - Confirmation de solde fournisseur`,
         `Fournisseur / Partenaire : ${m.supName}`,
         `Volet : ${m.legLbl.fr}`,
         `Période : ${m.from} au ${m.to}`,
         `Écritures sur la période : ${fmtNum(m.periodRows.length, 0)}`,
-        canBooks ? `Solde d'ouverture : ${fmtUsdSigned(m.openBal, 2)}` : '',
-        `Total facturé / crédité : ${fmtUsd(m.totCr, 2)}`,
-        canBooks ? `Total réglé : ${fmtUsd(m.totDr, 2)}` : '',
+        canBooks ? `Solde d'ouverture : ${openTxtFr}` : '',
+        isDueToUs ? `Total dû par le site sur la période : ${fmtUsd(dispTotDr, 2)}` : `Total facturé / crédité : ${fmtUsd(dispTotCr, 2)}`,
+        canBooks ? (isDueToUs ? `Paiements reçus du site : ${fmtUsd(dispTotCr, 2)}` : `Total réglé : ${fmtUsd(dispTotDr, 2)}`) : '',
         showDiscBreakdown ? `  Payé (trésorerie) : ${_fmtStmtUnsignedOrNeg(m.totCashPaid)}` : '',
         hasCarried ? `  Solde reporté : ${_fmtStmtUnsignedOrNeg(m.totCarried)}` : '',
         showDiscBreakdown ? `  Remises obtenues : ${_fmtStmtUnsignedOrNeg(m.totDiscount)}` : '',
@@ -7735,7 +7825,7 @@
       if (latest.length) {
         lines.push('', 'Derniers mouvements :');
         latest.forEach(t => {
-          const amtTxt = _fmtStmt16MovementAmt(t, canBooks);
+          const amtTxt = _fmtStmt16MovementAmt(t, canBooks, 'fr');
           lines.push(`- ${t.date} | ${t.ref} | ${_cleanOutwardCopy(t.desc)}${amtTxt ? ' | ' + amtTxt : ''}`);
         });
       }
@@ -7743,15 +7833,16 @@
       return _cleanOutwardCopy(lines.join('\n'));
     }
 
+    const openTxtEn = fmtOpenBalForConfirm('Due to Us');
     const lines = [
       `${coInfo.legal || coInfo.short} - Supplier Balance Confirmation`,
       `Counterparty: ${m.supName}`,
       `Leg Scope: ${m.legLbl.en}`,
       `Statement Period: ${m.from} to ${m.to}`,
       `Period Vouchers: ${fmtNum(m.periodRows.length, 0)}`,
-      canBooks ? `Opening Balance: ${fmtUsdSigned(m.openBal, 2)}` : '',
-      `Period Accrued / Invoiced: ${fmtUsd(m.totCr, 2)}`,
-      canBooks ? `Period Settlements Applied: ${fmtUsd(m.totDr, 2)}` : '',
+      canBooks ? `Opening Balance: ${openTxtEn}` : '',
+      isDueToUs ? `Period Charges Due From Site: ${fmtUsd(dispTotDr, 2)}` : `Period Accrued / Invoiced: ${fmtUsd(dispTotCr, 2)}`,
+      canBooks ? (isDueToUs ? `Period Payments Received: ${fmtUsd(dispTotCr, 2)}` : `Period Settlements Applied: ${fmtUsd(dispTotDr, 2)}`) : '',
       showDiscBreakdown ? `  Cash Paid: ${_fmtStmtUnsignedOrNeg(m.totCashPaid)}` : '',
       hasCarried ? `  Carried Balance: ${_fmtStmtUnsignedOrNeg(m.totCarried)}` : '',
       showDiscBreakdown ? `  Settlement Discounts: ${_fmtStmtUnsignedOrNeg(m.totDiscount)}` : '',
@@ -7760,7 +7851,7 @@
     if (latest.length) {
       lines.push('', 'Latest Movements:');
       latest.forEach(t => {
-        const amtTxt = _fmtStmt16MovementAmt(t, canBooks);
+        const amtTxt = _fmtStmt16MovementAmt(t, canBooks, 'en');
         lines.push(`- ${t.date} | ${t.ref} | ${_cleanOutwardCopy(t.desc)}${amtTxt ? ' | ' + amtTxt : ''}`);
       });
     }
@@ -7960,6 +8051,18 @@
     const langBtn = (k, lbl) => `<button type="button" class="hld-share-lang-btn ${lang === k ? 'active' : ''}" data-stmt16-share-lang="${k}" aria-pressed="${lang === k ? 'true' : 'false'}" data-no-i18n="1">${lbl}</button>`;
     const modeBtn = (k, lbl, cnt) => `<button type="button" class="hld-share-lang-btn ${mode === k ? 'active' : ''}" data-stmt16-share-mode="${k}" aria-pressed="${mode === k ? 'true' : 'false'}"><span>${lbl}</span>${cnt != null ? ` <span data-no-i18n="1">(${cnt})</span>` : ''}</button>`;
 
+    const isShareDueToUs = Boolean(canBooks && m.owedToUsOnly);
+    let shareTotDr = 0, shareTotCr = 0;
+    (m.periodRows || []).forEach(t => {
+      const p = _stmt16DisplayDrCr(t);
+      shareTotDr += p.dispDr;
+      shareTotCr += p.dispCr;
+    });
+    shareTotDr = round2Local(shareTotDr);
+    shareTotCr = round2Local(shareTotCr);
+    const shareOpenTxt = isShareDueToUs
+      ? (m.openBal > 0.005 ? `-${fmtUsd(m.openBal, 2)}` : fmtUsd(Math.abs(m.openBal || 0), 2))
+      : fmtUsdSigned(m.openBal, 2);
     const kpiHtml = mode === 'discrepancy'
       ? `
           <div class="hld-share-kpi"><span>Leg Scope</span><b>${esc(m.legLbl.en)}</b></div>
@@ -7970,13 +8073,13 @@
         `
       : `
           <div class="hld-share-kpi"><span>Leg Scope</span><b>${esc(m.legLbl.en)}</b></div>
-          ${canBooks ? `<div class="hld-share-kpi"><span>Opening Balance</span><b class="mono" data-no-i18n="1">${esc(fmtUsdSigned(m.openBal, 2))}</b></div>` : ''}
-          <div class="hld-share-kpi"><span>Period Accrued</span><b class="mono" data-no-i18n="1">${esc(fmtUsd(m.totCr, 2))}</b></div>
-          ${canBooks ? `<div class="hld-share-kpi"><span>Settlements Paid</span><b class="mono" data-no-i18n="1">${esc(fmtUsd(m.totDr, 2))}</b></div>` : ''}
-          ${(canBooks && m.hasPeriodDiscounts) ? `<div class="hld-share-kpi"><span>Cash Paid</span><b class="mono" data-no-i18n="1">${esc(_fmtStmtUnsignedOrNeg(m.totCashPaid))}</b></div>` : ''}
-          ${(canBooks && m.hasPeriodDiscounts && Math.abs(Number(m.totCarried || 0)) >= 0.005) ? `<div class="hld-share-kpi"><span>Carried Balance</span><b class="mono" data-no-i18n="1">${esc(_fmtStmtUnsignedOrNeg(m.totCarried))}</b></div>` : ''}
-          ${(canBooks && m.hasPeriodDiscounts) ? `<div class="hld-share-kpi is-brass"><span>Discounts</span><b class="mono" data-no-i18n="1">${esc(_fmtStmtUnsignedOrNeg(m.totDiscount))}</b></div>` : ''}
-          ${canBooks ? `<div class="hld-share-kpi ${balCls}"><span>Closing Balance</span><b class="mono" data-no-i18n="1">${esc(fmtUsdSigned(m.closingBal, 2))}</b></div>` : ''}
+          ${canBooks ? `<div class="hld-share-kpi"><span>Opening Balance</span><b class="mono" data-no-i18n="1">${esc(shareOpenTxt)}</b></div>` : ''}
+          <div class="hld-share-kpi"><span>${isShareDueToUs ? 'Charges Due From Site' : 'Period Accrued'}</span><b class="mono" data-no-i18n="1">${esc(fmtUsd(isShareDueToUs ? shareTotDr : shareTotCr, 2))}</b></div>
+          ${canBooks ? `<div class="hld-share-kpi"><span>${isShareDueToUs ? 'Payments Received' : 'Settlements Paid'}</span><b class="mono" data-no-i18n="1">${esc(fmtUsd(isShareDueToUs ? shareTotCr : shareTotDr, 2))}</b></div>` : ''}
+          ${(canBooks && !isShareDueToUs && m.hasPeriodDiscounts) ? `<div class="hld-share-kpi"><span>Cash Paid</span><b class="mono" data-no-i18n="1">${esc(_fmtStmtUnsignedOrNeg(m.totCashPaid))}</b></div>` : ''}
+          ${(canBooks && !isShareDueToUs && m.hasPeriodDiscounts && Math.abs(Number(m.totCarried || 0)) >= 0.005) ? `<div class="hld-share-kpi"><span>Carried Balance</span><b class="mono" data-no-i18n="1">${esc(_fmtStmtUnsignedOrNeg(m.totCarried))}</b></div>` : ''}
+          ${(canBooks && !isShareDueToUs && m.hasPeriodDiscounts) ? `<div class="hld-share-kpi is-brass"><span>Discounts</span><b class="mono" data-no-i18n="1">${esc(_fmtStmtUnsignedOrNeg(m.totDiscount))}</b></div>` : ''}
+          ${canBooks ? `<div class="hld-share-kpi ${balCls}"><span>${isShareDueToUs ? 'Balance Due to Us' : 'Closing Balance'}</span><b class="mono" data-no-i18n="1">${esc(isShareDueToUs ? fmtUsd(-m.closingBal, 2) : fmtUsdSigned(m.closingBal, 2))}</b></div>` : ''}
         `;
 
     modal.innerHTML = `
@@ -8364,7 +8467,7 @@
       return renderRdlRestrictedSheet(meta, ctx.co, 'Supplier Statement', 'Restricted by seat permissions');
     }
     const m = buildStmt16Model(ctx);
-    const { supName, leg, legLbl, periodRows, openCr, openDr, openBal, totCr, totDr, totCashPaid, totDiscount, totCarried, hasPeriodDiscounts, closingBal, from, to, dt } = m;
+    const { supName, leg, legLbl, tx, periodRows, openCr, openDr, openBal, totCr, totDr, totCashPaid, totDiscount, totCarried, hasPeriodDiscounts, closingBal, from, to, dt } = m;
     const round2Local16 = v => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
     const dash = '-';
     const stObj = ctx.state || {};
@@ -8388,10 +8491,30 @@
     const canEnterSettle = Boolean(lAp16.books && !stObj.kioskLocked && ent && typeof ent.canEnterForm === 'function' && ent.canEnterForm('settlement'));
     const settleBtnHtml = (canEnterSettle && m.canSettleLeg)
       ? `<button type="button" class="rdl-tb-btn rdl-stmt16-settle-btn" id="stmt16SettleLegBtn" data-stmt16-settle="1">${ic('check_circle')} <span>+ Settle Matched Leg</span></button>`
-      : ((canEnterSettle && m.settledAfterPeriod)
-          ? `<span class="rdl-stmt16-settled-note" data-stmt16-settled-later="1">${ic('check_circle')} <span>Settled after statement period</span></span>`
-          : '');
+      : ((canEnterSettle && m.canCollectLeg)
+          ? `<button type="button" class="rdl-tb-btn rdl-stmt16-settle-btn" id="stmt16SettleLegBtn" data-stmt16-settle="1">${ic('check_circle')} <span>+ Record Collection</span></button>`
+          : ((canEnterSettle && m.settledAfterPeriod)
+              ? `<span class="rdl-stmt16-settled-note" data-stmt16-settled-later="1">${ic('check_circle')} <span>Settled after statement period</span></span>`
+              : ((canEnterSettle && m.collectedAfterPeriod)
+                  ? `<span class="rdl-stmt16-settled-note" data-stmt16-settled-later="1">${ic('check_circle')} <span>Collected after statement period</span></span>`
+                  : '')));
     const shareBtnHtml = `<button type="button" class="rdl-tb-btn rdl-stmt16-share-btn" id="stmt16ShareConfirmBtn">${ic('send_msg')} <span>Share Confirmation (WhatsApp / PDF)</span></button>`;
+
+    const isDueToUsView = Boolean(lAp16.books && m.owedToUsOnly);
+    const fmtStmt16Bal = bal => (isDueToUsView ? (Number(bal || 0) <= 0.005 ? fmtUsd(Math.abs(Number(bal || 0)), 2) : `-${fmtUsd(bal, 2)}`) : fmtUsdSigned(bal, 2));
+    let dispOpenDr = 0, dispOpenCr = 0, dispTotDr = 0, dispTotCr = 0;
+    tx.forEach(t => {
+      if (t.date < from) {
+        const p = _stmt16DisplayDrCr(t);
+        if (lAp16.books) dispOpenDr += p.dispDr;
+        dispOpenCr += p.dispCr;
+      }
+    });
+    periodRows.forEach(t => {
+      const p = _stmt16DisplayDrCr(t);
+      if (lAp16.books) dispTotDr += p.dispDr;
+      dispTotCr += p.dispCr;
+    });
 
     const maxShown = 140;
     const hasEarlier = periodRows.length > maxShown;
@@ -8399,6 +8522,12 @@
     const shownRows = hasEarlier ? periodRows.slice(-maxShown) : periodRows;
     const earlyCr = earlyRows.reduce((s, t) => s + t.cr, 0);
     const earlyDr = lAp16.books ? earlyRows.reduce((s, t) => s + t.dr, 0) : 0;
+    let dispEarlyDr = 0, dispEarlyCr = 0;
+    earlyRows.forEach(t => {
+      const p = _stmt16DisplayDrCr(t);
+      if (lAp16.books) dispEarlyDr += p.dispDr;
+      dispEarlyCr += p.dispCr;
+    });
     let runBal = lAp16.books ? (openBal + earlyCr - earlyDr) : 0;
 
     return `
@@ -8440,16 +8569,16 @@
             <th>Description / Material</th>
             <th class="num">Debit / Paid ($)</th>
             <th class="num">Credit / Invoiced ($)</th>
-            <th class="num">Payable Balance ($)</th>
+            <th class="num">${isDueToUsView ? 'Balance Due to Us ($)' : 'Payable Balance ($)'}</th>
           </tr>
         </thead>
         <tbody>
           <tr class="rdl-subtotal-row">
             <td class="mono">${esc(from)}</td>
             <td colspan="3">Opening Balance Brought Forward (رصيد مدور)</td>
-            <td class="num">${lAp16.books ? fmtUsd(openDr, 2) : 'Restricted'}</td>
-            <td class="num">${lAp16.books ? fmtUsd(openCr, 2) : 'Restricted'}</td>
-            <td class="num bold">${lAp16.books ? fmtUsdSigned(openBal, 2) : 'Restricted'}</td>
+            <td class="num">${lAp16.books ? fmtUsd(dispOpenDr, 2) : 'Restricted'}</td>
+            <td class="num">${lAp16.books ? fmtUsd(dispOpenCr, 2) : 'Restricted'}</td>
+            <td class="num bold">${lAp16.books ? fmtStmt16Bal(openBal) : 'Restricted'}</td>
           </tr>
           ${hasEarlier ? `
             <tr class="rdl-subtotal-row rdl-early-summary-row">
@@ -8457,13 +8586,14 @@
               <td class="mono">${dash}</td>
               <td>Earlier Summary</td>
               <td>Earlier Period Vouchers (${fmtNum(earlyRows.length)} entries)</td>
-              <td class="num">${lAp16.books ? fmtUsd(earlyDr, 2) : 'Restricted'}</td>
-              <td class="num">${fmtUsd(earlyCr, 2)}</td>
-              <td class="num bold">${lAp16.books ? fmtUsdSigned(runBal, 2) : 'Restricted'}</td>
+              <td class="num">${lAp16.books ? fmtUsd(dispEarlyDr, 2) : 'Restricted'}</td>
+              <td class="num">${fmtUsd(dispEarlyCr, 2)}</td>
+              <td class="num bold">${lAp16.books ? fmtStmt16Bal(runBal) : 'Restricted'}</td>
             </tr>
           ` : ''}
           ${shownRows.map(t => {
             runBal += (t.cr - (lAp16.books ? t.dr : 0));
+            const dcRow = _stmt16DisplayDrCr(t);
             const cmpHit = (cmpResult && cmpResult.isabiStatusByRow && t._stmtIdx != null) ? cmpResult.isabiStatusByRow.get(t._stmtIdx) : null;
             let cmpBadgeHtml = '';
             if (cmpHit) {
@@ -8479,11 +8609,11 @@
               <tr>
                 <td class="mono">${esc(t.date)}</td>
                 <td class="mono"><span data-no-i18n="1">${esc(t.ref)}</span>${cmpBadgeHtml}</td>
-                <td data-no-i18n="1">${esc(t.type)}</td>
+                ${(dcRow.dispType === 'Payment Received' || dcRow.dispType === 'Site Pays Us') ? `<td>${esc(dcRow.dispType)}</td>` : `<td data-no-i18n="1">${esc(dcRow.dispType)}</td>`}
                 <td data-no-i18n="1">${esc(t.desc)}</td>
-                <td class="num">${lAp16.books ? (t.dr !== 0 ? fmtUsdSigned(t.dr, 2) : dash) : 'Restricted'}</td>
-                <td class="num">${fmtUsdSigned(t.cr, 2)}</td>
-                <td class="num bold">${lAp16.books ? fmtUsdSigned(runBal, 2) : 'Restricted'}</td>
+                <td class="num">${lAp16.books ? (dcRow.dispDr > 0.005 ? fmtUsd(dcRow.dispDr, 2) : dash) : 'Restricted'}</td>
+                <td class="num">${dcRow.dispCr > 0.005 ? fmtUsd(dcRow.dispCr, 2) : dash}</td>
+                <td class="num bold">${lAp16.books ? fmtStmt16Bal(runBal) : 'Restricted'}</td>
               </tr>
             `;
           }).join('')}
@@ -8491,9 +8621,9 @@
         <tfoot>
           <tr class="rdl-total-row">
             <td colspan="4">CLOSING SUPPLIER BALANCE · ${esc(supName)} (${esc(legLbl.en)})</td>
-            <td class="num">${lAp16.books ? fmtUsd(openDr + totDr, 2) : 'Restricted'}</td>
-            <td class="num">${lAp16.books ? fmtUsd(openCr + totCr, 2) : fmtUsd(totCr, 2)}</td>
-            <td class="num">${lAp16.books ? fmtUsdSigned(closingBal, 2) : 'Restricted'}</td>
+            <td class="num">${lAp16.books ? fmtUsd(dispOpenDr + dispTotDr, 2) : 'Restricted'}</td>
+            <td class="num">${lAp16.books ? fmtUsd(dispOpenCr + dispTotCr, 2) : fmtUsd(dispTotCr, 2)}</td>
+            <td class="num">${lAp16.books ? fmtStmt16Bal(closingBal) : 'Restricted'}</td>
           </tr>
           ${(lAp16.books && m.owedToUsOnly) ? `
           <tr class="rdl-subtotal-row rdl-owed-to-us-row">
@@ -8502,7 +8632,7 @@
           </tr>` : ''}
         </tfoot>
       </table>
-      ${_renderStmtSettleTieoutHtml({
+      ${isDueToUsView ? '' : _renderStmtSettleTieoutHtml({
         id: 'stmt16SettleTieout',
         stmtCode: '16',
         hasPeriodDiscounts,
