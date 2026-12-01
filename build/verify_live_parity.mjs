@@ -1021,16 +1021,25 @@ async function main() {
         }
       });
 
-      // 31-32: 360 Inspectors (Manufacturing + Sibling Domain)
+      // 31-32: 360 Inspectors (Manufacturing + Sibling Domain; single-row More Actions popover since v19.6.500)
       await test('mfg-360-inspector', M, 'customers', () => Array.from(document.querySelectorAll('#workspace .rel-link')).find(vis), ['recordInspector', 'inspExplainBriefBtn', 'inspListenReviewBtn', 'inspAiDraftBtn'], {
         wait: 260,
-        afterClick: async () => {
+        afterClick: async (_row, captureExpected) => {
+          const moreBtn = $('inspMoreActionsBtn');
+          if (moreBtn && vis(moreBtn)) {
+            moreBtn.click();
+            await sleep(140);
+            captureExpected('mfg-360-more');
+          }
           const expBtn = $('inspExplainBriefBtn');
           if (expBtn && vis(expBtn)) {
             expBtn.click();
             await sleep(220);
             scanAllIds('mfg-360-brief');
             document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+            await sleep(80);
+          } else if (moreBtn && vis($('inspMoreActionsPopover'))) {
+            moreBtn.click();
             await sleep(80);
           }
           const modBtn = $('inspModifyRecordBtn');
@@ -1041,7 +1050,19 @@ async function main() {
           }
         }
       });
-      await test('domain-360-inspector', INS, 'ins_policies', () => Array.from(document.querySelectorAll('#workspace table tbody tr')).find(vis), ['recordInspector', 'indInspExplainBriefBtn', 'indInspListenReviewBtn', 'indInspAiDraftBtn', 'indInspAttachmentsBox', 'indInspSaveChangesBtn', 'indInspVoidRowBtn']);
+      await test('domain-360-inspector', INS, 'ins_policies', () => Array.from(document.querySelectorAll('#workspace table tbody tr')).find(vis), ['recordInspector', 'indInspExplainBriefBtn', 'indInspListenReviewBtn', 'indInspAiDraftBtn', 'indInspAttachmentsBox', 'indInspSaveChangesBtn', 'indInspVoidRowBtn'], {
+        wait: 260,
+        afterClick: async (_row, captureExpected) => {
+          const moreBtn = $('inspMoreActionsBtn');
+          if (moreBtn && vis(moreBtn)) {
+            moreBtn.click();
+            await sleep(140);
+            captureExpected('domain-360-more');
+            moreBtn.click();
+            await sleep(80);
+          }
+        }
+      });
 
       // 33: Users & Security Seat Permissions Matrix (#openSeatInspectorBtn -> #checkRolePermsBtn)
       await test('users-seat-permissions-matrix', M, 'users', 'openSeatInspectorBtn', ['rolePermissionsMatrixPanel', 'permSecHubsPages'], {
