@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -114,6 +115,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_kept_copy_local.py", "python"),      # the same three on the local server (server.py)
     ("isabi", "build/verify_release_data_only.py", "python"),        # data-only release runs desktop suite against candidate bundle before commit
     ("isabi", "build/verify_speed_gate_wiring.py", "python"),        # the screen speed gate (SPEED_GATE below) runs on every sync
+    ("isabi", "build/verify_sync_gate_retry.py", "python"),          # a gate that fails is run once more before it stops the sync; the speed gate never is
     ("isabi-app", "build/verify_speed_verdict.mjs", "node"),         # the speed gate's fail / warn rules and its "nothing on screen changed" skip
     ("isabi-app", "build/verify_public_names.py", "python"),         # no real person's name in public /app/ or isabi files
     ("isabi-app", "build/verify_browser_slot.mjs", "node"),          # per-PC single-slot mutex for heavy headless browser suites
@@ -431,6 +433,7 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
                 "secs": 0.0,
                 "skipped": False,
                 "stdout_lines": [],
+                "no_retry": True,
                 "stderr_lines": [
                     f"ERROR: release gate {repo}/{rel} needs Node.js, and none was found (PATH, ~/.local/node, "
                     f"Program Files, VS Code). Install Node 22.5+ or pass {skip_hint} for this run."
@@ -472,6 +475,56 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     return {"ok": True, "rc": 0, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": out_lines, "stderr_lines": []}
 
 
+# A release gate that fails is run once more, by itself, before it stops the sync (owner 2026-12-01). Measured on the
+# batches of 2026-12-01: verify_seat_preview_resume.mjs failed three sync runs in a row on three different checks (twice
+# with its local test server giving no answer), and each failure threw away the 60 gates that had passed before it and
+# 6 to 9 minutes of the release lock. A gate that passes the second time is reported (WARN line, "flakyGates" in the
+# telemetry) and never counted against a change; one that fails both times stops the sync as before.
+GATE_RETRY_ENV = "ISABI_GATE_RETRIES"   # second runs a failed gate gets: 1 by default, 0 switches it off
+GATE_RETRY_MAX_FIRST_S = 300            # a gate whose failed run took longer than this is not run again
+_GATE_RETRY_LOCK = threading.Lock()     # second runs go one at a time, also out of a parallel tier
+
+
+def gate_retries() -> int:
+    raw = (os.environ.get(GATE_RETRY_ENV) or "").strip()
+    try:
+        n = int(raw) if raw else 1
+    except ValueError:
+        n = 1
+    return 1 if n >= 1 else 0
+
+
+def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False,
+                        extra_env: dict[str, str] | None = None) -> dict:
+    """_exec_gate, and one more run of a gate that failed. The result is the second run's, marked "retried"."""
+    res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+    if res.get("ok") or res.get("skipped") or res.get("no_retry") or gate_retries() <= 0:
+        return res
+    first_secs = float(res.get("secs") or 0.0)
+    if first_secs > GATE_RETRY_MAX_FIRST_S:
+        return res
+    first_lines = [str(x) for x in (res.get("stderr_lines") or []) if str(x).strip()]
+    # Quoted without its "ERROR:" so that a reader of the log (release_batch.py _extract_failed_sync_gate) never takes
+    # the first run of a gate that went on to pass for the failure that stopped a later sync.
+    first_head = (first_lines[0].splitlines()[0] if first_lines else "no output").replace("ERROR: ", "", 1).strip()
+    with _GATE_RETRY_LOCK:
+        again = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+    again["retried"] = True
+    again["first_secs"] = first_secs
+    if again.get("ok"):
+        again["flaky"] = True
+        again["stdout_lines"] = [
+            f"WARN: release gate {repo}/{rel} failed once and passed when run again (an unsteady gate, "
+            "not a verdict on the change):",
+            f"  first run: {first_head}",
+        ] + list(again.get("stdout_lines") or [])
+    else:
+        again["stderr_lines"] = list(again.get("stderr_lines") or []) + [
+            f"  (second run of {repo}/{rel}; the first run: {first_head})"
+        ]
+    return again
+
+
 def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str, float] | None = None) -> None:
     if res.get("skipped"):
         return
@@ -479,7 +532,11 @@ def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str,
     s = float(res.get("secs") or 0.0)
     if telemetry is not None and g:
         gs = telemetry.setdefault("gateSecs", {})
-        gs[g] = round(float(gs.get(g, 0.0)) + s, 2)
+        gs[g] = round(float(gs.get(g, 0.0)) + s + float(res.get("first_secs") or 0.0), 2)
+        if res.get("flaky"):
+            flaky = telemetry.setdefault("flakyGates", [])
+            if g not in flaky:
+                flaky.append(g)
         if not res.get("ok"):
             telemetry["failedGate"] = g
     if observed_pass is not None and res.get("ok") and g:
@@ -506,8 +563,12 @@ def _run_gate(
     telemetry: dict | None = None,
     observed_pass: dict[str, float] | None = None,
     args: tuple[str, ...] = (),
+    retry: bool = True,
 ) -> dict:
-    res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env, args=args)
+    if retry and not args:
+        res = _exec_gate_retrying(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+    else:   # a gate run with arguments of its own (the speed gate) is never run a second time
+        res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env, args=args)
     _record_gate_res(telemetry, res, observed_pass)
     _emit_gate_result(res)
     return res
@@ -539,7 +600,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             ordered = sorted(enumerate(items), key=lambda p: (-hints.get(f"{p[1][0]}/{p[1][1]}", 0.0), p[0]))
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
                 fut_to_idx = {
-                    pool.submit(_exec_gate, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra): idx
+                    pool.submit(_exec_gate_retrying, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra): idx
                     for idx, (repo, rel, interp) in ordered
                 }
                 results: list[dict | None] = [None] * len(items)
@@ -577,8 +638,9 @@ def run_speed_gate(*, skip_reason: str = "", telemetry: dict | None = None) -> N
     t_sp = time.monotonic()
     observed_sp: dict[str, float] = {}
     try:
+        # The speed gate judges its own doubtful readings (it times a slow item again): it is never run a second time here.
         _run_gate(repo, rel, interp, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', show_warnings=True,
-                  telemetry=telemetry, observed_pass=observed_sp, args=SPEED_GATE_ARGS)
+                  telemetry=telemetry, observed_pass=observed_sp, args=SPEED_GATE_ARGS, retry=False)
     finally:
         if telemetry is not None:
             telemetry.setdefault("syncTiers", {})["speed"] = round(max(0.0, time.monotonic() - t_sp), 1)
@@ -993,6 +1055,8 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
         }
         if telemetry.get("failedGate"):
             tel_payload["failedGate"] = telemetry["failedGate"]
+        if telemetry.get("flakyGates"):
+            tel_payload["flakyGates"] = list(telemetry["flakyGates"])[:20]
         write_sync_telemetry(tel_payload)
 
 
