@@ -30,6 +30,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchHeadlessBrowser } from './_headless_browser.mjs';
 import { cmpVer, parseReleaseLog, syncReleaseLogStatusLines } from './_release_log.mjs';
+import { EXIT_SERVER_ERROR, isServerErrorStatus, probeWithRetry } from './_http_probe.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ISABI_ROOT = path.resolve(__dirname, '..');
@@ -171,19 +172,24 @@ function readWtFileVer(repoDir, relPath) {
   }
 }
 
+// A server error in the first seconds after an upload is the host still settling, not the release (2026-12-01,
+// v19.6.502: one HTTP 500 for /app/sw.js stopped a batch that was live and unpushed for 20 minutes). Each probe that
+// meets a 5xx answer or gets no answer is asked again by probeWithRetry (_http_probe.mjs); what was met is counted in
+// `serverErrors`, and a run that still fails after having met one ends with EXIT_SERVER_ERROR, which tells
+// deploy_cloudflare.py to wait and run the whole check once more. A failure with no server error in sight exits 1.
+const serverErrors = { count: 0, first: '' };
+function noteServerError(what) {
+  serverErrors.count += 1;
+  if (!serverErrors.first) serverErrors.first = String(what || '').slice(0, 200);
+}
+
 async function fetchHttpProbe(urlStr, method = 'GET') {
-  const res = await fetch(urlStr, {
-    method,
-    redirect: 'manual',
-    headers: {
-      'User-Agent': 'ISABI-Live-Parity-Gate/1.0',
-      'Cache-Control': 'no-cache'
+  return probeWithRetry(urlStr, method, {
+    onServerError: (what, attempt, more) => {
+      noteServerError(what);
+      info('server-error', `${what}${more ? `; asking again (${attempt} of ${attempt + more})` : '; no tries left'}`);
     }
   });
-  const buf = Buffer.from(await res.arrayBuffer());
-  const headers = {};
-  res.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
-  return { status: res.status, headers, bodyBytes: buf.length, text: buf.toString('utf8') };
 }
 
 async function createCdpClient(wsUrl, handlers = {}) {
@@ -491,6 +497,12 @@ async function main() {
           const d = msg.params && msg.params.exceptionDetails;
           const text = (d && ((d.exception && d.exception.description) || d.text)) || 'Unknown exception';
           runtimeExceptions.push(text.slice(0, 300));
+        } else if (msg.method === 'Network.responseReceived') {
+          // The page's own requests: a 5xx from this site during the walk is the same passing trouble.
+          const r = msg.params && msg.params.response;
+          if (r && isServerErrorStatus(r.status) && String(r.url || '').startsWith(ORIGIN)) {
+            noteServerError(`HTTP ${r.status} for ${String(r.url).split('?')[0]} (in the page)`);
+          }
         } else if (msg.method === 'Fetch.requestPaused') {
           const { requestId, request } = msg.params;
           try {
@@ -513,6 +525,7 @@ async function main() {
 
     await cdpSend('Runtime.enable');
     await cdpSend('Page.enable');
+    try { await cdpSend('Network.enable'); } catch (_) { /* only feeds the server-error count */ }
     await cdpSend('Page.addScriptToEvaluateOnNewDocument', {
       source: 'window.__MFG_HEADLESS_TEST = true;'
     });
@@ -1198,10 +1211,16 @@ async function main() {
   const passCount = checks.filter(c => c.ok).length;
   const failCount = checks.filter(c => !c.ok).length;
   console.log(`\nLive Parity Summary: ${passCount}/${checks.length} passed (${failCount} failed)`);
+  if (failCount > 0 && serverErrors.count > 0) {
+    console.log(`SERVER ERRORS MET: ${serverErrors.count} (first: ${serverErrors.first}). Exit ${EXIT_SERVER_ERROR}: `
+      + 'worth one more run after a wait.');
+    process.exit(EXIT_SERVER_ERROR);
+  }
   process.exit(failCount > 0 ? 1 : 0);
 }
 
 main().catch(err => {
   console.error('FATAL verify_live_parity error:', err && err.stack ? err.stack : err);
-  process.exit(1);
+  // A probe that got no answer at all after its retries lands here (fetch threw): the same passing trouble.
+  process.exit(serverErrors.count > 0 ? EXIT_SERVER_ERROR : 1);
 });

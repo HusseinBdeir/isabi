@@ -2153,6 +2153,20 @@ def warn_weak_seat_pins(env: dict):
         print("Seat PIN hash check: 100% of active seat PINs are PBKDF2-SHA256 hashed.")
 
 
+PARITY_EXIT_SERVER_ERROR = 75      # verify_live_parity.mjs (build/_http_probe.mjs EXIT_SERVER_ERROR): failed, a 5xx was met
+PARITY_RETRY_WAIT_ENV = "ISABI_PARITY_RETRY_WAIT_S"
+PARITY_RETRY_WAIT_S = 45
+
+
+def parity_retry_wait_s() -> int:
+    raw = (os.environ.get(PARITY_RETRY_WAIT_ENV) or "").strip()
+    try:
+        n = int(raw) if raw else PARITY_RETRY_WAIT_S
+    except ValueError:
+        n = PARITY_RETRY_WAIT_S
+    return max(0, min(n, 600))
+
+
 def run_live_parity_gate(sync_release_log: bool = True) -> bool:
     """Polls `/app/sw.js` propagation (up to 60s), then runs `build/verify_live_parity.mjs` against `isabisystems.com`."""
     script_path = ISABI_ROOT / "build" / "verify_live_parity.mjs"
@@ -2182,6 +2196,18 @@ def run_live_parity_gate(sync_release_log: bool = True) -> bool:
         cmd.append("--sync-release-log")
     print("\nRunning post-deploy live parity & security gate (`build/verify_live_parity.mjs`)...")
     r = subprocess.run(cmd, cwd=str(ISABI_ROOT), check=False)
+    if r.returncode == PARITY_EXIT_SERVER_ERROR:
+        # The check failed and met a server error (5xx, or no answer) on the way: the host settling after the upload,
+        # more often than the release (2026-12-01, v19.6.502: HTTP 500 for /app/sw.js seconds after the upload left a
+        # batch live and unpushed). One more run after a wait; that run's answer stands, whatever it met.
+        wait_s = parity_retry_wait_s()
+        print(f"WARN: the live parity gate failed after meeting a server error (exit {r.returncode}); "
+              f"running it once more in {wait_s} s.", flush=True)
+        time.sleep(wait_s)
+        r = subprocess.run(cmd, cwd=str(ISABI_ROOT), check=False)
+        if r.returncode == 0:
+            print("Post-deploy live parity gate PASSED on its second run (the first met a server error).")
+            return True
     if r.returncode != 0:
         print(f"ERROR: Post-deploy live parity gate FAILED (exit code {r.returncode}).")
         return False

@@ -150,6 +150,9 @@ MAX_MIN_SHELL_LAG = 15
 MIN_SHELL_TARGET_LAG = 10
 DRIVE_FAIL_TTL_MIN = 10
 PRE_DEPLOY_STEPS = ("gates", "main", "sync", "commit")
+POST_COMMIT_STEPS = ("deploy", "push")   # safe to repeat: the same committed bundle is uploaded, a push is a fast-forward
+POST_COMMIT_RERUNS_PER_BATCH = 1         # drive --auto-drop: a batch that stopped at one of them is run on once, after
+POST_COMMIT_RERUN_WAIT_S = 60            # ...this long
 _RE_D1_MIN_SHELL = re.compile(r"(export\s+const\s+MIN_SYNC_SHELL_VER\s*=\s*['\"])([^'\"]+)(['\"])")
 _RE_SRV_MIN_SHELL = re.compile(r"(^MIN_SYNC_SHELL_VER\s*=\s*['\"])([^'\"]+)(['\"])", re.M)
 I18N_DICT_FILE = "build/i18n_dict.json"
@@ -3304,6 +3307,73 @@ def _keep_pass(cwd: Path, app: Path, key: str, trees: dict, unit_key: str, *, se
     return True
 
 
+# Gate passes inside the sync step (sync_app.py GATE_PASSES_IN_ENV / GATE_PASSES_OUT_ENV, where the rules are): the
+# leader keeps, under the same trees key as its whole-step passes, each sync_app.py gate that passed on those trees. A
+# sync run again on the same trees (after a gate failed, after a PC stop, after a lock ran out) then runs only what
+# has not passed there yet. sync_app.py writes this run's passes to a file of its own; they are added to the store
+# here only once the trees have been read again and are still the same.
+GATE_PASSES_IN_ENV = "ISABI_SYNC_GATE_PASSES_IN"
+GATE_PASSES_OUT_ENV = "ISABI_SYNC_GATE_PASSES_OUT"
+GATE_PASSES_V = 1
+_GATE_PASS_KEY_RE = re.compile(r"^(isabi|isabi-app)/build/[A-Za-z0-9_./-]+( --[a-z-]+)*$")
+
+
+def _gate_passes_path(key: str) -> Path:
+    return _store_dir(PASS_DIR_ENV, "isabi-release-passes") / f"{key}.gates.json"
+
+
+def _fresh_gate_passes(doc: dict) -> dict[str, dict]:
+    gates = doc.get("gates") if doc.get("v") == GATE_PASSES_V and isinstance(doc.get("gates"), dict) else {}
+    out: dict[str, dict] = {}
+    for k, v in gates.items():
+        if not (isinstance(k, str) and _GATE_PASS_KEY_RE.match(k) and isinstance(v, dict)):
+            continue
+        at = RL._parse_iso(str(v.get("at") or ""))
+        if at is None:
+            continue
+        age_h = (RL._now() - at).total_seconds() / 3600
+        secs = v.get("secs")
+        if -(5 / 60) <= age_h <= PASS_MAX_AGE_H:
+            out[k] = {"at": str(v.get("at")), "secs": float(secs) if isinstance(secs, (int, float)) and not isinstance(secs, bool) else 0.0}
+    return out
+
+
+def _merge_gate_passes(cwd: Path, app: Path, key: str, trees: dict, new_file: Path) -> int:
+    """Add the gate passes a sync_app.py run wrote in `new_file` to what is kept for these trees; `new_file` is
+    removed either way. Nothing is added when the trees are no longer the ones the key names (a gate wrote into them,
+    or they hold changes): what ran after that ran on other contents. Returns how many were added. Never raises."""
+    try:
+        new = _fresh_gate_passes(_read_json_file(new_file))
+    finally:
+        try:
+            new_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if not key or not new:
+        return 0
+    try:
+        if _trees_key(cwd, app)[0] != key:
+            return 0
+        path = _gate_passes_path(key)
+        have = _fresh_gate_passes(_read_json_file(path))
+        have.update(new)
+        _write_json_atomic(path, {"v": GATE_PASSES_V, "key": key, "trees": trees, "gates": have})
+    except (OSError, BatchError):
+        return 0
+    return len(new)
+
+
+def _read_sync_kept(path: Path) -> int:
+    """How many gates sync_app.py did not run because they had passed on these same trees ("keptGates" in its
+    telemetry). Read before _read_sync_telemetry, which removes the file. Never raises."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        return 0
+    n = raw.get("keptGates") if isinstance(raw, dict) else None
+    return n if isinstance(n, int) and not isinstance(n, bool) and 0 < n < 10000 else 0  # noqa: PLR2004
+
+
 def _load_passes(key: str) -> dict[str, dict]:
     """unit key -> {at, secs, by, pc} for the steps that passed on these trees and are still fresh. Never raises."""
     if not key:
@@ -4264,7 +4334,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
 
     logs = RL.git_dir(cwd) / LEAD_LOG_DIR
     logs.mkdir(exist_ok=True)
-    for old in logs.glob("*.log"):
+    for old in [*logs.glob("*.log"), *logs.glob("sync-gate-passes-*.json")]:
         try:
             if time.time() - old.stat().st_mtime > DEAD_KEEP_DAYS * 86400:
                 old.unlink()
@@ -4316,6 +4386,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             except BatchError as exc:
                 ok, note = False, str(exc)
             sync_tel: Path | None = None
+            gate_passes_out: Path | None = None
             unit_env = env
             if key == "sync":
                 sync_tel = logs / f"{tag}-{i:02d}-sync-telemetry.json"
@@ -4324,6 +4395,16 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 except OSError:
                     pass
                 unit_env = {**env, SYNC_TELEMETRY_ENV: str(sync_tel)}
+                # The trees are read again here: a step since the start of this run may have written into them.
+                if tkey and not unit.get("gates_reused") and _trees_key(cwd, app)[0] == tkey:
+                    # Named after the trees, so a file left by a sync that was killed (a PC stop) is known to be
+                    # theirs: it is taken in first. Gates kept for these trees are not run again, except where the
+                    # leader asked for this very step (--from) or a failed check is being tried (changes set aside).
+                    gate_passes_out = logs / f"sync-gate-passes-{tkey[:16]}.json"
+                    _merge_gate_passes(cwd, app, tkey, trees, gate_passes_out)
+                    unit_env = {**unit_env, GATE_PASSES_OUT_ENV: str(gate_passes_out)}
+                    if not from_step and not (batch.get("probe") or {}).get("peeled"):
+                        unit_env[GATE_PASSES_IN_ENV] = str(_gate_passes_path(tkey))
             rc = 0
             while ok:
                 rc = _lead_exec(unit, log, unit_env, cwd)
@@ -4337,15 +4418,23 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 tries += 1
             if sync_tel is not None:
                 s_notes = _read_sync_notes(sync_tel)
+                s_kept = _read_sync_kept(sync_tel)
                 s_tiers, s_top = _read_sync_telemetry(sync_tel)
                 st["syncTiers"] = s_tiers
                 st["gateSecsTop"] = s_top
                 for note_key in ("flakyGates", "setAsideGates"):
                     st[note_key] = s_notes.get(note_key) or []
+                st["keptGates"] = s_kept
                 if st["flakyGates"]:
                     say(f"[lead] unsteady: {', '.join(st['flakyGates'])} failed once and passed when run again (see the sync log)")
                 if st["setAsideGates"]:
                     say(f"[lead] not run, set aside while they fail on main: {', '.join(st['setAsideGates'])}")
+                if s_kept:
+                    say(f"[lead] {s_kept} gate{'s' if s_kept != 1 else ''} of sync_app.py not run again: passed on these same "
+                        "trees earlier (KEPT in the sync log)")
+            if gate_passes_out is not None:
+                # Whether the step passed or stopped: what did pass is kept, if the trees are still the same.
+                _merge_gate_passes(cwd, app, tkey, trees, gate_passes_out)
             if ok and rc != 0:
                 ok, note, no_start = False, f"exit {rc}" + (" (over its time limit)" if rc == -9 else ""), rc == -2  # noqa: PLR2004
         secs = round(time.monotonic() - t0, 1)
@@ -4377,8 +4466,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                        culprit_id=str(e.get("id") or ""), no_start=no_start)
         st["done"].append(key)
         st["secs"][key] = secs
+        # A sync that left gates out is not kept as a pass of the whole step: a set-aside gate did not run at all,
+        # and a kept gate passed up to PASS_MAX_AGE_H ago (a whole-step pass dated now would stretch that).
         if (tkey and unit["step"] in PASS_STEPS and not unit.get("probe_gate") and not unit.get("gates_reused")
-                and not (key == "sync" and st.get("setAsideGates"))):
+                and not (key == "sync" and (st.get("setAsideGates") or st.get("keptGates")))):
             if not _keep_pass(cwd, app, tkey, trees, key, secs=secs, by=str(batch.get("holder") or holder or "")) and not pass_note:
                 pass_note = "said"
                 say(f"[lead] note: {label} is not kept as a pass (the trees are not as they were when the batch started, "
@@ -4399,7 +4490,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
            "secs": st["secs"], "totalSecs": round(total, 1),
            "syncTiers": st.get("syncTiers") or {}, "gateSecsTop": st.get("gateSecsTop") or {},
            "startedAt": st.get("startedAt"), "byHand": st.get("byHand", "")}
-    for note_key in ("flakyGates", "setAsideGates", "reused"):
+    for note_key in ("flakyGates", "setAsideGates", "reused", "keptGates"):
         if st.get(note_key):
             rec[note_key] = st[note_key]
     _log_batch(rec)
@@ -4975,7 +5066,7 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
     batch_cap(max_changes)
     app = app_root(cwd)
     shipped: list[dict] = []
-    nothing = busy = auto_drops = 0
+    nothing = busy = auto_drops = post_commit_reruns = 0
     wait_from: float | None = None
     idle_from: float | None = None
     shown = ""
@@ -5100,6 +5191,7 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
         if state == "SHIPPED":
             nothing = 0
             auto_drops = 0
+            post_commit_reruns = 0
             shipped.append(res)
             if batches and len(shipped) >= batches:
                 return "DONE", f"{tally()}; stopped after {batches} as asked."
@@ -5118,6 +5210,24 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             say(f"[drive] {res.get('message')}")
             _sleep(max(0, poll_s))
         else:
+            step = str(res.get("step") or "")
+            if state != "SHIPPED" and step not in POST_COMMIT_STEPS:
+                post_commit_reruns = 0
+            if (auto_drop and state == "FAILED" and step in POST_COMMIT_STEPS and not res.get("no_start")
+                    and post_commit_reruns < POST_COMMIT_RERUNS_PER_BATCH):
+                # The batch passed every check and stopped at the deploy or a push: a host that answered with an
+                # error, a network blip. Its bundle may already be live while main does not have it, so standing still
+                # is the worst place to be (2026-12-01, v19.6.502: live and unpushed for 20 minutes). The steps from
+                # here on are safe to repeat (the deploy uploads the same committed bundle, a push is a fast-forward),
+                # so the step is run again once after a wait; lead carries on from it. A second failure stops drive.
+                post_commit_reruns += 1
+                why_again = (f"batch stopped at {res.get('key') or step} after every check had passed: running that step "
+                             f"again in {POST_COMMIT_RERUN_WAIT_S} s ({post_commit_reruns} of {POST_COMMIT_RERUNS_PER_BATCH})")
+                say(f"[drive] {why_again}")
+                _log_event("retry", _local_json(cwd, BATCH_FILE) or {}, step=step, key=str(res.get("key") or step),
+                           note=why_again)
+                _sleep(POST_COMMIT_RERUN_WAIT_S)
+                continue
             if auto_drop and auto_drops < MAX_AUTO_DROPS_PER_BATCH:
                 try:
                     did = _auto_recover(cwd, app, res, retries=retries, say=say, quiet=quiet)

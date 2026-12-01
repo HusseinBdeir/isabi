@@ -7,6 +7,7 @@ Usage:
 """
 import argparse
 import concurrent.futures
+import datetime
 import hashlib
 import json
 import math
@@ -121,6 +122,8 @@ RELEASE_GATES = [
     ("isabi", "build/verify_speed_gate_wiring.py", "python"),        # the screen speed gate (SPEED_GATE below) runs on every sync
     ("isabi", "build/verify_sync_gate_retry.py", "python"),          # a gate that fails is run once more before it stops the sync; the speed gate never is
     ("isabi", "build/verify_gates_set_aside.py", "python"),          # only a short named list of screen-layout gates can be set aside while main is red
+    ("isabi", "build/verify_sync_gate_passes.py", "python"),         # gates that passed on these same trees are kept for the leader's next sync; the gates on the bundle always run
+    ("isabi", "build/verify_parity_retry.py", "python"),             # a server error right after a deploy: the live check asks again and runs once more after a wait
     ("isabi-app", "build/verify_speed_verdict.mjs", "node"),         # the speed gate's fail / warn rules and its "nothing on screen changed" skip
     ("isabi-app", "build/verify_public_names.py", "python"),         # no real person's name in public /app/ or isabi files
     ("isabi-app", "build/verify_browser_slot.mjs", "node"),          # per-PC single-slot mutex for heavy headless browser suites
@@ -420,8 +423,106 @@ def _gate_tier(repo: str, rel: str) -> str:
     return "unit"
 
 
+# Gate passes kept inside one sync (owner 2026-12-01, "build and ship all recommendations": the sync step was 29 of a
+# batch's 49 minutes, and a sync that stopped at its 61st gate ran the 60 that had passed all over again). The release
+# leader (release_batch.py lead, preflight) names two files:
+#   GATE_PASSES_IN_ENV   gates that already passed on exactly these two trees (kept by the leader under the trees'
+#                        key, the same key its whole-step passes use). A gate found there is not run: "KEPT".
+#   GATE_PASSES_OUT_ENV  where this run writes each gate as it passes (after every gate, so a sync that is killed
+#                        leaves what it had). The leader reads the trees again when the step ends and only then adds
+#                        these to what it keeps: a gate that rewrote a tracked file never vouches for the gates after it.
+# sync_app.py itself decides nothing about trees: with neither variable set (every run by hand) nothing is kept and
+# nothing is skipped. Only RELEASE_GATES and the speed gate take part (run with keep_pass); the i18n audit, the parity
+# checks and the two gates on the synced bundle always run. A gate that is set aside is neither kept nor skipped as
+# kept. A pass older than GATE_PASS_MAX_AGE_H is not reused (a few gates read the clock or the vault): the same age as
+# release_batch.py PASS_MAX_AGE_H (verify_sync_gate_passes.py checks the two agree).
+GATE_PASSES_IN_ENV = "ISABI_SYNC_GATE_PASSES_IN"
+GATE_PASSES_OUT_ENV = "ISABI_SYNC_GATE_PASSES_OUT"
+GATE_PASS_MAX_AGE_H = 6
+GATE_PASSES_V = 1
+_GATE_PASS_LOCK = threading.Lock()
+_GATE_PASSES_NEW: dict[str, dict] = {}        # this run's passes, as written to GATE_PASSES_OUT_ENV
+_GATE_PASSES_KEPT: dict[str, dict] | None = None   # read once per run from GATE_PASSES_IN_ENV
+
+
+def gate_pass_key(repo: str, rel: str, args: tuple[str, ...] = ()) -> str:
+    return f"{repo}/{rel}" + (" " + " ".join(args) if args else "")
+
+
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def read_gate_passes(path: str, now: datetime.datetime | None = None) -> dict[str, dict]:
+    """gate key -> {"at", "secs"} for the passes in `path` that are still fresh. Never raises: a file that is missing,
+    unreadable or of another shape keeps nothing."""
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    gates = doc.get("gates") if isinstance(doc, dict) and doc.get("v") == GATE_PASSES_V else None
+    if not isinstance(gates, dict):
+        return {}
+    now = now or _utc_now()
+    out: dict[str, dict] = {}
+    for key, rec in gates.items():
+        if not isinstance(key, str) or not isinstance(rec, dict):
+            continue
+        try:
+            at = datetime.datetime.fromisoformat(str(rec.get("at") or "").replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=datetime.timezone.utc)
+        age_h = (now - at).total_seconds() / 3600
+        if -(5 / 60) <= age_h <= GATE_PASS_MAX_AGE_H:
+            secs = rec.get("secs")
+            out[key] = {"at": str(rec.get("at")),
+                        "secs": float(secs) if isinstance(secs, (int, float)) and not isinstance(secs, bool) else 0.0}
+    return out
+
+
+def _kept_gate_passes() -> dict[str, dict]:
+    global _GATE_PASSES_KEPT
+    with _GATE_PASS_LOCK:
+        if _GATE_PASSES_KEPT is None:
+            _GATE_PASSES_KEPT = read_gate_passes((os.environ.get(GATE_PASSES_IN_ENV) or "").strip())
+        return _GATE_PASSES_KEPT
+
+
+def _note_gate_pass(key: str, secs: float) -> None:
+    """A gate passed in this run: written at once to GATE_PASSES_OUT_ENV (whole file, atomically). Best effort."""
+    out_path = (os.environ.get(GATE_PASSES_OUT_ENV) or "").strip()
+    if not out_path:
+        return
+    with _GATE_PASS_LOCK:
+        _GATE_PASSES_NEW[key] = {"at": _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"), "secs": round(float(secs), 1)}
+        tmp = f"{out_path}.tmp-{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump({"v": GATE_PASSES_V, "gates": _GATE_PASSES_NEW}, fh, ensure_ascii=False, indent=1, sort_keys=True)
+                fh.write("\n")
+            os.replace(tmp, out_path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _reset_gate_passes() -> None:
+    """Start of a sync (and the tests): what an earlier run in this process read or wrote is forgotten."""
+    global _GATE_PASSES_KEPT
+    with _GATE_PASS_LOCK:
+        _GATE_PASSES_KEPT = None
+        _GATE_PASSES_NEW.clear()
+
+
 def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None,
-               args: tuple[str, ...] = ()) -> dict:
+               args: tuple[str, ...] = (), *, keep_pass: bool = False) -> dict:
     gate_id = f"{repo}/{rel}"
     roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
     script = os.path.join(roots[repo], *rel.split("/"))
@@ -434,6 +535,13 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
         return {"ok": True, "rc": 0, "gate": gate_id, "secs": 0.0, "skipped": True, "set_aside": True,
                 "stdout_lines": [f"SET ASIDE: release gate {repo}/{rel} is not run: it fails on unchanged main since "
                                  f"{aside['since']} ({aside['why'] or 'no note'}); it is run again by {aside['until']} at the latest"],
+                "stderr_lines": []}
+    pass_key = gate_pass_key(repo, rel, args)
+    kept = _kept_gate_passes().get(pass_key) if keep_pass else None
+    if kept:
+        return {"ok": True, "rc": 0, "gate": gate_id, "secs": 0.0, "skipped": True, "kept": True,
+                "stdout_lines": [f"KEPT: release gate {pass_key} passed on these same trees at {kept['at']} "
+                                 f"({kept['secs']:.1f}s then): not run again"],
                 "stderr_lines": []}
     env = dict(os.environ)
     if interp == "python":
@@ -457,6 +565,10 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
         exe, env = rt
     env["ISABI_ROOT"] = ISABI_ROOT
     env["ISABI_APP_SRC"] = APP_SRC_ROOT
+    # The two files of kept gate passes are this run's alone: a gate that itself imports sync_app.py (the tooling's own
+    # checks run gates with stand-in names) must never read them, let alone write its stand-ins into them.
+    env.pop(GATE_PASSES_IN_ENV, None)
+    env.pop(GATE_PASSES_OUT_ENV, None)
     if extra_env:
         env.update(extra_env)
     if rel == "build/verify_public_names.py":
@@ -490,6 +602,8 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     if show_warnings:
         for line in _warning_block(chk.stdout):
             out_lines.append(f"  {line}")
+    if keep_pass:
+        _note_gate_pass(pass_key, elapsed)
     return {"ok": True, "rc": 0, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": out_lines, "stderr_lines": []}
 
 
@@ -528,11 +642,13 @@ def _quote_first_run(first_lines: list[str]) -> tuple[str, list[str]]:
 
 
 def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False,
-                        extra_env: dict[str, str] | None = None, stop: threading.Event | None = None) -> dict:
+                        extra_env: dict[str, str] | None = None, stop: threading.Event | None = None, *,
+                        keep_pass: bool = False) -> dict:
     """_exec_gate, and one more run of a gate that failed. The result is the second run's, marked "retried".
     `stop`: shared by the gates of one parallel tier. It is set as soon as one of them has failed for good, and a gate
     that finds it set gives its first result back: the sync is stopping, a second run could only hold the lock longer."""
-    res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+    res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
+                     keep_pass=keep_pass)
     if res.get("ok") or res.get("skipped"):
         return res
     first_secs = float(res.get("secs") or 0.0)
@@ -561,7 +677,8 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
     with _GATE_RETRY_LOCK:
         if stop is not None and stop.is_set():   # another gate failed for good while this one waited its turn
             return held_back()
-        again = _exec_gate(repo, rel, interp, second_timeout, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+        again = _exec_gate(repo, rel, interp, second_timeout, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
+                           keep_pass=keep_pass)
         if not again.get("ok") and stop is not None:
             stop.set()
     again["retried"] = True
@@ -585,6 +702,10 @@ def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str,
         aside = telemetry.setdefault("setAsideGates", [])
         if str(res.get("gate") or "") not in aside:
             aside.append(str(res.get("gate") or ""))
+    if res.get("kept") and telemetry is not None:
+        kept = telemetry.setdefault("keptGates", [])
+        if str(res.get("gate") or "") not in kept:
+            kept.append(str(res.get("gate") or ""))
     if res.get("skipped"):
         return
     g = str(res.get("gate") or "")
@@ -623,11 +744,14 @@ def _run_gate(
     observed_pass: dict[str, float] | None = None,
     args: tuple[str, ...] = (),
     retry: bool = True,
+    keep_pass: bool = False,
 ) -> dict:
     if retry and not args:
-        res = _exec_gate_retrying(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+        res = _exec_gate_retrying(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
+                                  keep_pass=keep_pass)
     else:   # a gate run with arguments of its own (the speed gate) is never run a second time
-        res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env, args=args)
+        res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env, args=args,
+                         keep_pass=keep_pass)
     _record_gate_res(telemetry, res, observed_pass)
     _emit_gate_result(res)
     return res
@@ -657,14 +781,14 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             if max_workers <= 1 or len(items) == 1:
                 for repo, rel, interp in items:
                     _run_gate(repo, rel, interp, timeout_s, "--skip-release-gates", extra_env=gate_extra,
-                              telemetry=telemetry, observed_pass=observed_pass)
+                              telemetry=telemetry, observed_pass=observed_pass, keep_pass=True)
                 return
             ordered = sorted(enumerate(items), key=lambda p: (-hints.get(f"{p[1][0]}/{p[1][1]}", 0.0), p[0]))
             tier_stop = threading.Event()   # one gate of the tier failed for good: the others skip their second run
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
                 fut_to_idx = {
                     pool.submit(_exec_gate_retrying, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra,
-                                tier_stop): idx
+                                tier_stop, keep_pass=True): idx
                     for idx, (repo, rel, interp) in ordered
                 }
                 results: list[dict | None] = [None] * len(items)
@@ -716,7 +840,7 @@ def run_speed_gate(*, skip_reason: str = "", telemetry: dict | None = None) -> N
     try:
         # The speed gate judges its own doubtful readings (it times a slow item again): it is never run a second time here.
         _run_gate(repo, rel, interp, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', show_warnings=True,
-                  telemetry=telemetry, observed_pass=observed_sp, args=SPEED_GATE_ARGS, retry=False)
+                  telemetry=telemetry, observed_pass=observed_sp, args=SPEED_GATE_ARGS, retry=False, keep_pass=True)
     finally:
         if telemetry is not None:
             telemetry.setdefault("syncTiers", {})["speed"] = round(max(0.0, time.monotonic() - t_sp), 1)
@@ -1019,6 +1143,7 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
     print(f"OK: Seed manifest parity verified (core={man['coreHash']} records={man['recordsHash']} industries={man['industriesHash']})")
 
     telemetry: dict = {"syncTiers": {}, "gateSecs": {}}
+    _reset_gate_passes()
     try:
         audit_script = os.path.join(APP_SRC_ROOT, "build", "audit_i18n.py")
         if os.path.isfile(audit_script) and not skip_i18n_audit and os.environ.get("ISABI_SKIP_I18N_AUDIT") != "1":
@@ -1143,6 +1268,8 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
             tel_payload["flakyGates"] = list(telemetry["flakyGates"])[:20]
         if telemetry.get("setAsideGates"):
             tel_payload["setAsideGates"] = list(telemetry["setAsideGates"])[:20]
+        if telemetry.get("keptGates"):
+            tel_payload["keptGates"] = len(telemetry["keptGates"])
         write_sync_telemetry(tel_payload)
 
 

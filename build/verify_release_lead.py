@@ -639,18 +639,38 @@ def main() -> int:  # noqa: PLR0915
             and V.entry(S[0], e_iso_ok["id"]).get("state") == "shipped",
             "drive --auto-drop isolates failing sync_app.py gate to entries[0] (not blind last-merged) and ships entries[1]",
         )
+        # A batch that stops at the deploy after every check passed (2026-12-01, v19.6.502: a server error seconds
+        # after the upload left it live and unpushed for 20 minutes): drive --auto-drop runs that step once more after
+        # a wait and carries on from it; a second failure stops it with the lock held, and nobody is ever dropped.
         e_dep = join(1, "ad_deploy")
         tick()
         fail["deploy"] = 1
-        (st_dep, msg_dep), _ = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True)
+        n_dep, l_dep = len(calls), len(batch_log.read_text(encoding="utf-8").splitlines())
+        (st_dep, _msg_dep), out_dep = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True)
+        fail.clear()
+        dep_events = [json.loads(ln).get("event") for ln in batch_log.read_text(encoding="utf-8").splitlines()[l_dep:] if ln.strip()]
+        check(
+            st_dep == "EMPTY" and V.entry(S[0], e_dep["id"]).get("state") == "shipped"
+            and keys(n_dep).count("deploy") == 2 and keys(n_dep).count("sync") == 1
+            and "running that step again" in out_dep and dep_events == ["failed", "retry", None],
+            "drive --auto-drop: a batch that stops at the deploy is run on once after a wait, from that step, and ships",
+        )
+        e_dep2 = join(1, "ad_deploy2")
+        tick()
+        fail["deploy"] = 2
+        n_dep2 = len(calls)
+        (st_dep2, msg_dep2), _ = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True)
         fail.clear()
         check(
-            st_dep == "FAILED" and "stopped at step deploy" in msg_dep
-            and V.entry(S[0], e_dep["id"]).get("state") == "waiting",
-            "drive --auto-drop refuses to drop when failure happens at deploy",
+            st_dep2 == "FAILED" and "stopped at step deploy" in msg_dep2 and keys(n_dep2).count("deploy") == 2
+            and V.entry(S[0], e_dep2["id"]).get("state") == "waiting" and RL.held_by_me(RL.read_remote_lock(S[0])[1], D),
+            "a deploy that fails a second time stops drive with the lock held; drive --auto-drop never drops a change for it",
         )
         quiet(RB.abort, D)
-        quiet(RB.leave, S[0], e_dep["id"])
+        quiet(RB.leave, S[0], e_dep2["id"])
+        check(RB.POST_COMMIT_STEPS == ("deploy", "push") and RB.POST_COMMIT_RERUNS_PER_BATCH == 1
+              and not set(RB.POST_COMMIT_STEPS) & set(RB.PRE_DEPLOY_STEPS),
+              "only the deploy and the pushes are run on by drive, once: no step that judges a change is among them")
 
         # 12. drive --auto-drop leaves nobody out on a guess (owner 2026-11-30). A shared check that fails for the batch
         # as a whole: part of the batch is set aside quietly, the rest is tried again with that check first, and a
@@ -1967,6 +1987,125 @@ def main() -> int:  # noqa: PLR0915
             tage = joined(1, "tk_age")
             st_age, _m, _o = driven()
             check(st_age == "EMPTY" and V.entry(S[0], tage["id"]).get("state") == "shipped", "and the change ships")
+
+            # Gate passes inside the sync step (owner 2026-12-01): a sync that stops keeps the gates that had passed,
+            # and the next sync on the same trees is told of them. sync_app.py is stood in for: it reads the two files
+            # lead names and writes the gates it "passed".
+            G1, G2 = "isabi-app/build/verify_one.mjs", "isabi/build/verify_two.py"
+            sync_seen: list[dict] = []
+            sync_plan: list[dict] = []
+
+            def sync_with_passes(unit, log, env, cwd):
+                if unit["key"] != "sync":
+                    return fake_exec(unit, log, env, cwd)
+                step = sync_plan.pop(0) if sync_plan else {}
+                in_p, out_p = env.get(RB.GATE_PASSES_IN_ENV), env.get(RB.GATE_PASSES_OUT_ENV)
+                kept_in = sorted(RB._fresh_gate_passes(RB._read_json_file(pathlib.Path(in_p)))) if in_p else []
+                sync_seen.append({"in": in_p, "out": out_p, "kept": kept_in})
+                if out_p and step.get("passes"):
+                    stamp = RL._iso(RL._now())
+                    pathlib.Path(out_p).write_text(json.dumps({"v": 1, "gates": {
+                        **{g: {"at": stamp, "secs": 12.5} for g in step["passes"]}, "not a gate": {"at": stamp, "secs": 1}}}), encoding="utf-8")
+                if step.get("edit"):   # a gate that writes into a tracked file
+                    put(cwd.parent / "isabi-app" / "js" / "app.js", V.APP_JS + "// written by a gate\n")
+                if step.get("fail"):
+                    log.write_text("ERROR: release gate isabi/build/verify_three.py failed (exit 1) in sync_app.py!\n", encoding="utf-8")
+                    return 1
+                rc = fake_exec(unit, log, env, cwd)
+                if step.get("kept") and env.get(RB.SYNC_TELEMETRY_ENV):
+                    pathlib.Path(env[RB.SYNC_TELEMETRY_ENV]).write_text(json.dumps({"syncTiers": {"unit": 1.0}, "keptGates": step["kept"]}), encoding="utf-8")
+                return rc
+
+            def gate_files() -> dict[str, list[str]]:
+                return {p.name: sorted((json.loads(p.read_text(encoding="utf-8")).get("gates") or {})) for p in pass_dir.glob("*.gates.json")}
+
+            def lead_with(runner, **kw) -> tuple[str, str]:
+                RB._lead_exec = runner
+                try:
+                    (st_l, _msg_l), out_l = said(RB.lead, D, **kw)
+                finally:
+                    RB._lead_exec = fake_exec
+                return st_l, out_l
+
+            change(1, "gp_a")
+            pre(1, "gp_a")
+            tgp = joined(1, "gp_a")
+            n_sp = sync_passes()
+            sync_plan[:] = [{"passes": [G1], "fail": True}, {"passes": [G2], "kept": 1}]
+            st_g1, _o = lead_with(sync_with_passes, holder="driver")
+            gp_key = RB._trees_key(D, D_app)[0]
+            store_gp = RB._gate_passes_path(gp_key)
+            check(st_g1 == "FAILED" and bool(gp_key) and gate_files().get(store_gp.name) == [G1]
+                  and sync_seen[0]["kept"] == [] and bool(sync_seen[0]["in"]) and bool(sync_seen[0]["out"])
+                  and not pathlib.Path(sync_seen[0]["out"]).exists(),
+                  "a sync that stops keeps the gates that had passed on these trees (only names of checks under build/), "
+                  "and the file sync_app.py wrote is gone")
+            # the leader died before it could take the file in (a PC stop): the next run finds it by the trees' name
+            left_gp = pathlib.Path(sync_seen[0]["out"])
+            left_gp.write_text(store_gp.read_text(encoding="utf-8"), encoding="utf-8")
+            store_gp.unlink()
+            st_g2, out_g2 = lead_with(sync_with_passes)
+            check(st_g2 == "SHIPPED" and V.entry(S[0], tgp["id"]).get("state") == "shipped" and sync_seen[1]["kept"] == [G1]
+                  and gate_files().get(store_gp.name) == sorted([G1, G2]) and "1 gate of sync_app.py not run again" in out_g2
+                  and last_ship().get("keptGates") == 1,
+                  "the next sync on the same trees is told of the gates kept (a file left by a run that was killed is taken "
+                  "in first), runs the rest, and the batch log says how many were not run again")
+            check(sync_passes() == n_sp,
+                  "a sync that left kept gates out is not itself kept as a pass of the whole step")
+
+            # a gate that wrote into the trees: nothing that passed in that run is kept
+            change(1, "gp_b")
+            pre(1, "gp_b")
+            tgb = joined(1, "gp_b")
+            files_before = gate_files()
+            sync_seen.clear()
+            sync_plan[:] = [{"passes": [G1], "edit": True, "fail": True}]
+            st_gb, _o = lead_with(sync_with_passes, holder="driver")
+            git(D_app, "checkout", "-q", "--", "js/app.js")
+            check(st_gb == "FAILED" and gate_files() == files_before and not pathlib.Path(sync_seen[0]["out"]).exists(),
+                  "when a tracked file changed during the sync, none of that run's gate passes is kept")
+            # lead --from sync: the leader asked for this very step, so no kept gate is left out of it
+            sync_plan[:] = [{"passes": [G1], "fail": True}, {"passes": [G2]}]
+            lead_with(sync_with_passes)
+            sync_seen.clear()
+            st_gf, _o = lead_with(sync_with_passes, from_step="sync")
+            check(st_gf == "SHIPPED" and V.entry(S[0], tgb["id"]).get("state") == "shipped"
+                  and sync_seen[0]["in"] is None and bool(sync_seen[0]["out"]),
+                  "lead --from sync runs every gate of the step again (nothing kept is left out), and still records what passes")
+
+            # an old pass is not reused, and passes are off with the rest
+            change(1, "gp_c")
+            pre(1, "gp_c")
+            tgc = joined(1, "gp_c")
+            sync_seen.clear()
+            sync_plan[:] = [{"passes": [G1], "fail": True}, {}]
+            lead_with(sync_with_passes, holder="driver")
+            store_gc = RB._gate_passes_path(RB._trees_key(D, D_app)[0])
+            doc_gc = json.loads(store_gc.read_text(encoding="utf-8"))
+            kept_gc = sorted(doc_gc["gates"])
+            for rec_gc in doc_gc["gates"].values():
+                rec_gc["at"] = RL._iso(RL._now() - dt.timedelta(hours=RB.PASS_MAX_AGE_H, minutes=5))
+            store_gc.write_text(json.dumps(doc_gc), encoding="utf-8")
+            st_gc, _o = lead_with(sync_with_passes)
+            check(st_gc == "SHIPPED" and V.entry(S[0], tgc["id"]).get("state") == "shipped" and kept_gc == [G1]
+                  and sync_seen[1]["kept"] == [],
+                  "a gate pass older than the limit is not reused")
+            os.environ[RB.PASSES_ENV] = "off"
+            try:
+                change(1, "gp_d")
+                tgd = joined(1, "gp_d", no_ticket="passes are off in this check")
+                sync_seen.clear()
+                sync_plan[:] = [{}]
+                st_gd, _o = lead_with(sync_with_passes, holder="driver")
+            finally:
+                os.environ[RB.PASSES_ENV] = "on"
+            check(st_gd == "SHIPPED" and V.entry(S[0], tgd["id"]).get("state") == "shipped"
+                  and sync_seen[0]["in"] is None and sync_seen[0]["out"] is None,
+                  "with ISABI_RELEASE_PASSES=off sync_app.py is given no file: nothing is kept and nothing is left out")
+            import sync_app as SA  # noqa: PLC0415
+            check(SA.GATE_PASSES_IN_ENV == RB.GATE_PASSES_IN_ENV and SA.GATE_PASSES_OUT_ENV == RB.GATE_PASSES_OUT_ENV
+                  and SA.GATE_PASS_MAX_AGE_H == RB.PASS_MAX_AGE_H and SA.GATE_PASSES_V == RB.GATE_PASSES_V,
+                  "sync_app.py and release_batch.py agree on the two files, their format and how long a gate pass counts")
         finally:
             os.environ[RB.TICKETS_ENV] = "off"
             os.environ[RB.PASSES_ENV] = "off"
