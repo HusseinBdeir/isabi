@@ -297,7 +297,9 @@ def _known_commit(repo: Path, sha: str) -> bool:
 
 
 def _dirty(repo: Path) -> list[str]:
-    return [ln for ln in _out(["status", "--porcelain", "--untracked-files=no"], repo).splitlines() if ln.strip()]
+    # Not _out: it trims the text, and the first line of a status may begin with a space (" M path").
+    raw = _run(["status", "--porcelain", "--untracked-files=no"], repo).stdout.decode("utf-8", errors="replace")
+    return [ln for ln in raw.splitlines() if ln.strip()]
 
 
 def _require_clean(repo: Path, label: str) -> None:
@@ -3149,10 +3151,18 @@ def _key_dirty(repo: Path, *, site: bool) -> list[str]:
     out = []
     # A file git does not know counts too: sync_app.py copies whatever is in the isabi-app folders, known or not, and
     # a preflight's clean trees never had it.
-    for ln in _out(["status", "--porcelain", "--untracked-files=all"], repo).splitlines():
-        if not ln.strip():
+    # -z: one entry per NUL, "XY path", paths as they are (no quoting); a rename or copy is followed by its old path.
+    raw = _run(["status", "--porcelain", "-z", "--untracked-files=all"], repo).stdout.decode("utf-8", errors="replace")
+    parts = raw.split("\0")
+    i = 0
+    while i < len(parts):
+        ent = parts[i]
+        i += 1
+        if len(ent) < 4:   # noqa: PLR2004
             continue
-        path = ln[3:].strip().strip('"').replace("\\", "/")
+        if ent[0] in "RC" or ent[1] in "RC":
+            i += 1
+        path = ent[3:].replace("\\", "/")
         if "__pycache__/" in path or path.endswith(".pyc"):
             continue
         if site and (path == SITE_GENERATED_FILE or path.startswith(SITE_GENERATED_DIR + "/")):
