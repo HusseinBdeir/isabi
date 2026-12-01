@@ -282,8 +282,7 @@ def main() -> int:  # noqa: PLR0915
               and a_now.get("state") == "shipped" and a_now.get("shippedVersion") == "19.6.101" and a_now.get("shippedBy") == "session A",
               "done marks the entry shipped with its version and frees the lock; the waiting ones stay in line")
         check(a_now.get("speedCheck") == {"state": "pending"},
-              "done marks a change shipped with a new shell for the stopwatch that runs after the deploy (speedCheck pending)",
-              repr(a_now.get("speedCheck")))
+              "done marks a change shipped with a new shell for the stopwatch that runs after the deploy (speedCheck pending)")
         os.environ[LIVE] = "19.6.100"
         st, msg, _free = RB.poll_once(A, eA["id"], known=eA)
         check(st == "WAITING" and "live serves v19.6.100" in msg, "a waiting session is not told SHIPPED while live serves an older version")
