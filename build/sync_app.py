@@ -487,6 +487,9 @@ def read_gate_passes(path: str, now: datetime.datetime | None = None) -> dict[st
 
 def _kept_gate_passes() -> dict[str, dict]:
     global _GATE_PASSES_KEPT
+    kept = _GATE_PASSES_KEPT
+    if kept is not None:      # read once per run; after that no gate waits for the lock to look a pass up
+        return kept
     with _GATE_PASS_LOCK:
         if _GATE_PASSES_KEPT is None:
             _GATE_PASSES_KEPT = read_gate_passes((os.environ.get(GATE_PASSES_IN_ENV) or "").strip())
@@ -538,8 +541,11 @@ def _note_gate_pass(key: str, secs: float) -> None:
     out_path = (os.environ.get(GATE_PASSES_OUT_ENV) or "").strip()
     if not out_path:
         return
+    # Asked outside the lock (two git calls, most of a second): the mark only ever goes to False, so a reading taken
+    # just before another pass is written is still a true one, and no gate waits on git to note its pass.
+    touched = _GATE_PASSES_CLEAN["clean"] and _trees_touched()
     with _GATE_PASS_LOCK:
-        if _GATE_PASSES_CLEAN["clean"] and _trees_touched():
+        if touched:
             _GATE_PASSES_CLEAN["clean"] = False
         _GATE_PASSES_NEW[key] = {"at": _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"), "secs": round(float(secs), 1)}
         tmp = f"{out_path}.tmp-{os.getpid()}"

@@ -692,9 +692,17 @@ def main() -> int:  # noqa: PLR0915
         check(st_dl1 == "FAILED" and st_dl2 == "FAILED" and "deployed from here and not pushed" in msg_dl2
               and bool(RB._local_json(D, RB.BATCH_FILE)),
               "a batch whose deploy step failed and whose lock is gone is not cleared as never deployed")
-        quiet(RB.abort, D)
-        RB._write_local_json(D, RB.LEAD_FILE, None)
-        quiet(RB.leave, S[0], e_dl["id"])
+        # ...but a deploy step that never ran (its command could not start) uploaded nothing: that record still
+        # clears by itself, as before.
+        led_dl = RB._local_json(D, RB.LEAD_FILE)
+        check([f.get("key") for f in led_dl.get("failed") or []] == ["deploy"] and "uploaded" not in led_dl["failed"][0],
+              "lead records the failed deploy step (one that ran carries no mark)")
+        led_dl["failed"][0]["uploaded"] = False
+        RB._write_local_json(D, RB.LEAD_FILE, led_dl)
+        (st_dl3, msg_dl3), out_dl3 = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True, wait_s=0, batches=1)
+        check("deployed from here and not pushed" not in msg_dl3 and "lost its release lock before it deployed" in out_dl3
+              and V.entry(S[0], e_dl["id"]).get("state") == "shipped",
+              "a deploy step that never ran does not stop drive for a person: the record is cleared and the change ships")
         check(RB.POST_COMMIT_STEPS == ("deploy", "push") and RB.POST_COMMIT_RERUNS_PER_BATCH == 1
               and not set(RB.POST_COMMIT_STEPS) & set(RB.PRE_DEPLOY_STEPS),
               "only the deploy and the pushes are run on by drive, once: no step that judges a change is among them")
@@ -1695,6 +1703,56 @@ def main() -> int:  # noqa: PLR0915
                   and bool(RB._trees_key(D, D_app)[0]),
                   "a renamed file counts under both names (a space and an accent included), and a file moved into app/ still "
                   "counts as gone from where it was")
+
+            # sync_app.py's own reading of the trees (the "clean" mark on a file of gate passes left by a killed
+            # sync) must answer as _key_dirty does, state by state, on real trees.
+            import sync_app as SA  # noqa: PLC0415
+            sa_roots = (SA.APP_SRC_ROOT, SA.ISABI_ROOT)
+            SA.APP_SRC_ROOT, SA.ISABI_ROOT = str(D_app), str(D)
+
+            def touched_and_dirty() -> tuple[bool, bool]:
+                return SA._trees_touched(), bool(RB._key_dirty(D_app, site=False) or RB._key_dirty(D, site=True))
+
+            try:
+                t_clean = touched_and_dirty()
+                put(D / "app" / "sw.js", "// what a sync writes\n")
+                put(D / "app" / "new_from_sync.js", "x\n")
+                put(D / "functions" / "_lib" / "deployed_shell.js", "export const DEPLOYED_SHELL_VER = '0';\n")
+                put(D / "build" / "__pycache__" / "x.cpython-312.pyc", "x")
+                put(D_app / "build" / "__pycache__" / "y.cpython-312.pyc", "y")
+                t_release_only = touched_and_dirty()
+                put(D_app / "js" / "stray_untracked.js", "x\n")
+                t_untracked = touched_and_dirty()
+                (D_app / "js" / "stray_untracked.js").unlink()
+                put(D_app / "js" / "app.js", V.APP_JS + "// an edit by a gate\n")
+                t_edit = touched_and_dirty()
+                git(D_app, "checkout", "-q", "--", "js/app.js")
+                put(D / "build" / "verify_y.py", "# rewritten by a gate\n")
+                t_site_edit = touched_and_dirty()
+                git(D, "checkout", "-q", "--", "build/verify_y.py")
+                t_back = touched_and_dirty()
+                git(D, "mv", "build/verify_iso.py", "app/moved_in.py")
+                t_moved = touched_and_dirty()
+                git(D, "reset", "-q", "--hard", "HEAD")
+                for junk in (D / "app" / "new_from_sync.js", D / "build" / "__pycache__" / "x.cpython-312.pyc",
+                             D_app / "build" / "__pycache__" / "y.cpython-312.pyc"):
+                    junk.unlink(missing_ok=True)
+                not_a_repo = tmp / "not-a-git-folder"
+                not_a_repo.mkdir(exist_ok=True)
+                SA.APP_SRC_ROOT = str(not_a_repo)
+                t_no_git = SA._trees_touched()
+                SA.APP_SRC_ROOT = str(tmp / "no-such-folder")
+                t_missing = SA._trees_touched()
+            finally:
+                SA.APP_SRC_ROOT, SA.ISABI_ROOT = sa_roots
+            check(t_clean == (False, False) and t_release_only == (False, False) and t_back == (False, False),
+                  "sync_app.py reads clean trees as untouched, also with only what a release itself writes there "
+                  "(app/, deployed_shell.js, compiled Python)", f"{t_clean} {t_release_only} {t_back}")
+            check(t_untracked == (True, True) and t_edit == (True, True) and t_site_edit == (True, True) and t_moved == (True, True),
+                  "and as touched for a file git does not know, an edit in either tree, and a file moved into app/: the same "
+                  "answer as release_batch.py in every state", f"{t_untracked} {t_edit} {t_site_edit} {t_moved}")
+            check(t_no_git is True and t_missing is True, "a tree git cannot read counts as touched")
+            check(bool(RB._trees_key(D, D_app)[0]), "(the trees are clean again after these checks)")
             st_ew, _m, _o = driven()
             check(st_ew == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tev, twr)), "and both ship")
 

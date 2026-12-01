@@ -4373,7 +4373,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             RL.renew(cwd, quiet=True)
         t0 = time.monotonic()
         log = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', key)[:60].strip('-')}.log"
-        ok, note, tries, no_start = True, "", 1, False
+        ok, note, tries, no_start, never_ran = True, "", 1, False, False
         asked = str((batch.get("probe") or {}).get("sig") or "")  # the check changes were set aside for (_peel)
         answers = bool(asked) and (key == asked or (key == "sync" and asked.startswith("sync")))
         if unit.get("probe_gate"):
@@ -4398,6 +4398,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             done(cwd, quiet=quiet)
         elif key == "deploy" and not _synced_shell(cwd, batch)[0]:
             ok, note = _synced_shell(cwd, batch)
+            never_ran = True   # refused before the deploy command was started: nothing was uploaded
         else:
             try:
                 if unit.get("gate"):
@@ -4477,7 +4478,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             elif named_by:  # nobody's own claim: any of them, or none, may have broken it
                 whose = f" {len(named_by)} changes named this gate ({', '.join(named_by)})."
                 e = {}
-            st.setdefault("failed", []).append({"key": key, "note": note, "at": RL._iso(RL._now())})
+            # `uploaded: False`: the step failed without its command having run (refused, or it could not start), so
+            # nothing can be live from it (drive reads this when the batch's lock is lost: `deploy_tried`).
+            st.setdefault("failed", []).append({"key": key, "note": note, "at": RL._iso(RL._now()),
+                                                **({"uploaded": False} if (never_ran or no_start) else {})})
             _write_local_json(cwd, LEAD_FILE, st)
             _log_event("failed", batch, step=unit["step"], key=key, note=note, secs=round(secs, 1), ids=ids)
             left = RL.minutes_left(RL.read_remote_lock(cwd)[1])
@@ -5144,7 +5148,9 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     led_done = (led.get("done") or []) if same_led else []
                     # A deploy step that failed may have failed after its upload (the live check runs last): the
                     # bundle can be live then, though the step is not among the done ones.
-                    deploy_tried = same_led and any(isinstance(f, dict) and f.get("key") == "deploy" for f in led.get("failed") or [])
+                    # (Not when it never ran: refused before its command started, or the command could not start.)
+                    deploy_tried = same_led and any(isinstance(f, dict) and f.get("key") == "deploy" and f.get("uploaded") is not False
+                                                    for f in led.get("failed") or [])
                     if ("deploy" in led_done or deploy_tried) and "push:site" not in led_done:
                         # Deployed and not (all) pushed. Once push:site is done everything is on main and only `done`
                         # was missing: that record is safe to clear.
