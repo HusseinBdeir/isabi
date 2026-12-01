@@ -322,6 +322,25 @@ with tempfile.TemporaryDirectory() as td:
     check("every planned statement fits one D1 statement", all(len((s + ";\n").encode("utf-8")) <= eds.MAX_STMT_BYTES for s in tr8_big.values()))
     tr8_small = eds.collect_target_rows(t7_db, schema_cols, dict(t7_remote, workSchedules={"staffRules": {"wtc|a": {"shift": "d"}}}), include_snapshot=False)
     check("small work_schedules still written, keep set cleared per run", ws_rk in tr8_small and not eds._KV_KEEP_LIVE_RKS)
+    mid_ws = {"staffRules": {f"wtc|p{i}": {"shift": "y" * 100} for i in range(300)}}  # > 28,000 chars, < 95 KB
+    tr8_mid = eds.collect_target_rows(t7_db, schema_cols, dict(t7_remote, workSchedules=mid_ws), include_snapshot=False)
+    mid_len = len(json.dumps(mid_ws))
+    check("past one Edge part but under the statement limit: left as live (the Edge holds parts)",
+          eds.KV_CHUNK_CHARS < mid_len < eds.MAX_STMT_BYTES and ws_rk not in tr8_mid and ws_rk in eds._KV_KEEP_LIVE_RKS, str(mid_len))
+
+    def run8_real(delta: bool, out: pathlib.Path) -> str:
+        manifest.write_text(json.dumps({"row_hashes": {ws_rk: "old"}}), encoding="utf-8")
+        eds.fetch_live_cloud_store = lambda offline=False: (setattr(eds, "_LIVE_EDGE_HEAD_TS", "T0"), setattr(eds, "_STORE_RUN_ID", eds.new_store_run_id()), dict(t7_remote, updatedAt="T0", workSchedules=big_ws))[2]
+        try:
+            fs, _m = eds.export_all(delta=delta, manifest_path=manifest, db_path=t7_db, out_dir=out)
+        finally:
+            eds.fetch_live_cloud_store = orig_fetch
+        return "".join(f.read_text(encoding="utf-8") for f in fs)
+
+    for dl in (True, False):
+        txt8 = run8_real(dl, tdp / f"b8r{int(dl)}")
+        check(f"real export ({'delta' if dl else 'full'}) with oversized work_schedules: no write or delete of it",
+              "doc_key = 'work_schedules'" not in txt8 and "VALUES ('work_schedules'," not in txt8)
 
     def plan8(keep: bool):
         def _c(*a, **k):

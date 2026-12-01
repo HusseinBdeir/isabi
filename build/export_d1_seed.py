@@ -2442,13 +2442,16 @@ def collect_target_rows(
                 f"INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) "
                 f"VALUES ('work_schedules', {sql_lit(remote['workSchedules'])}, {sql_lit(ws_ts)}, 'seed', 1)"
             )
-            if len((stmt + ";\n").encode("utf-8")) > MAX_STMT_BYTES:
-                # Too big for one row: the Edge keeps it as head + `work_schedules__part_NNNN` (d1_store.js
-                # writeKvDocAsDocument). One INSERT here would either break the size limit or, landing beside the
-                # live parts, join into unreadable text. The Edge owns this document, so the live rows stay as they are.
+            ws_stmt_bytes = len((stmt + ";\n").encode("utf-8"))
+            ws_chars = len(sql_lit(remote["workSchedules"])) - 2
+            if ws_stmt_bytes > MAX_STMT_BYTES or ws_chars > KV_CHUNK_CHARS:
+                # Past one Edge chunk the Edge keeps it as head + `work_schedules__part_NNNN` (d1_store.js
+                # writeKvDocAsDocument, KV_CHUNK_CHARS). One INSERT here would either break the statement limit or,
+                # landing beside the live parts, join into unreadable text. The Edge owns this document, so the live
+                # rows stay as they are.
                 _KV_KEEP_LIVE_RKS.add(encode_row_key("edge_kv_store", ("work_schedules",)))
                 print(
-                    f"WARN: work_schedules is {len(stmt.encode('utf-8')):,} B, over one D1 statement; "
+                    f"WARN: work_schedules is {ws_chars:,} chars / {ws_stmt_bytes:,} B, past one Edge part; "
                     "left as it is live (the Edge writes it in parts)"
                 )
             else:
