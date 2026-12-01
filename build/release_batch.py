@@ -1180,7 +1180,7 @@ def poll_once(cwd: Path, entry_id: str, *, known: dict | None = None, free_for_s
             return "SHIPPED", (f"{e['id']} is live: pushed and deployed by {by}"
                                f"{(' (live serves v' + bar + ' or later)') if bar else ' (no shell change)'}."), free
     try:  # what a take would build (held changes do not lead and are not waited for: _hold_order, _hold_pick)
-        order = _hold_pick(cwd, app_root(cwd), waiting)
+        order = _hold_pick(cwd, app_root(cwd), waiting, fetch=False)
     except RL.LockError:
         order = _hold_order(waiting)
     if not any(x["id"] == e["id"] for x in order):
@@ -2444,16 +2444,19 @@ def _hold_order(waiting: list[dict], *, company: list[str] | tuple[str, ...] = (
                    and beside - set((e.get("hold") or {}).get("with") or [])]
 
 
-def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] | tuple[str, ...] = ()) -> list[dict]:
+def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] | tuple[str, ...] = (),
+               fetch: bool = True) -> list[dict]:
     """_hold_order, and what it leaves behind stays behind whole: a change that shares unreleased commits with a held
     change that is not taken (it is --solo, or has no new company) waits with it, or that change's commits would go
-    live through it while its own entry is still held. No git work at all while no held change is left behind."""
+    live through it while its own entry is still held. No git work at all while no held change is left behind.
+    `fetch` False: only with the commits this worktree already knows (a session that polls every few seconds must not
+    fetch every time; the take that follows looks again with a fetch, before it takes the lock)."""
     order = _hold_order(waiting, company=company)
     taken = {e["id"] for e in order}
     behind = {e["id"] for e in waiting if _held(e) and e["id"] not in taken}
     if not behind or not order:
         return order
-    bound = {e["id"] for g in _share_groups(cwd, app, waiting, fetch=True) if any(x["id"] in behind for x in g) for e in g}
+    bound = {e["id"] for g in _share_groups(cwd, app, waiting, fetch=fetch) if any(x["id"] in behind for x in g) for e in g}
     return [e for e in order if e["id"] not in bound]
 
 

@@ -1416,6 +1416,22 @@ def main() -> int:  # noqa: PLR0915
               "a left-out mark that was not written leaves the batch as it was; one that did land keeps the batch flagged, "
               "so nothing is run on it and the other change ships without the left-out one")
         quiet(RB.leave, S[0], lh["id"])
+        # the same after a drop: the free change is dropped and only the held one that rode beside it is left
+        df, dh = join(1, "dr_free"), join(2, "dr_held")
+        tick()
+        quiet(RB._set_fields, S[0], dh["id"], {"hold": {"until": RL._iso(RL._now() + dt.timedelta(minutes=RB.ALONE_HOLD_MIN)),
+                                                        "label": "a test", "with": []}})
+        rode = quiet(RB.take, D, holder="driver")
+        after_drop = quiet(RB.drop, D, df["id"], reason="spy", reset=True)
+        e_dh = V.entry(S[0], dh["id"])
+        check(ids(rode) == [df["id"], dh["id"]] and after_drop["entries"] == [] and RL.read_remote_lock(S[0]) == ("", {})
+              and not bf.exists() and e_dh.get("state") == "waiting" and not e_dh.get("batch")
+              and V.entry(S[0], df["id"]).get("state") == "left_out",
+              "a held change rode beside a free one that was then dropped: the batch is given up, the held change is not led alone")
+        quiet(RB.leave, S[0], df["id"])
+        quiet(RB._set_fields, S[0], dh["id"], {"hold": None})
+        st_dh, _msg, _out = driven()
+        check(st_dh == "EMPTY" and V.entry(S[0], dh["id"]).get("state") == "shipped", "its hold over, it ships")
 
         # 12i. --solo: a batch of its own, and only when it is first in line
         s1 = join(1, "so_a")
