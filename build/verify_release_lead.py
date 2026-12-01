@@ -11,6 +11,7 @@ Run: python build/verify_release_lead.py      (exit 1 with every failed check na
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -618,7 +619,8 @@ def main() -> int:  # noqa: PLR0915
 
         def sync_iso_fail_exec(unit, log, env, cwd):
             rc = real_fake_exec(unit, log, env, cwd)
-            if unit["key"] == "sync" and (cwd.parent / "isabi-app" / "js" / "iso_bad.js").exists():
+            # the gate fails inside sync_app.py and when drive runs it again by itself on the batch
+            if unit["key"] in ("sync", "alone:isabi/build/verify_iso.py") and (cwd.parent / "isabi-app" / "js" / "iso_bad.js").exists():
                 log.write_text("ERROR: release gate isabi/build/verify_iso.py failed (exit 1) in sync_app.py!\n", encoding="utf-8")
                 return 1
             return rc
@@ -648,6 +650,811 @@ def main() -> int:  # noqa: PLR0915
         )
         quiet(RB.abort, D)
         quiet(RB.leave, S[0], e_dep["id"])
+
+        # 12. drive --auto-drop leaves nobody out on a guess (owner 2026-11-30). A shared check that fails for the batch
+        # as a whole: part of the batch is set aside quietly, the rest is tried again with that check first, and a
+        # change is left out only when the check passes with that one change taken away.
+        def fails_with(marker: str, key: str):
+            """A step runner whose `key` fails while js/<marker> is in the isabi-app tree (so it passes on main)."""
+            def run(unit, log, env, cwd):
+                rc = fake_exec(unit, log, env, cwd)
+                if unit["key"] == key and (cwd.parent / "isabi-app" / "js" / marker).exists():
+                    return 1
+                return rc
+            return run
+
+        def driven(runner=None, **kw) -> tuple[str, str, str]:
+            """drive --auto-drop with `runner` standing in for the steps: (state, message, everything printed)."""
+            RB._lead_exec = runner or fake_exec
+            try:
+                (state_d, msg_d), out_d = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True, **kw)
+            finally:
+                RB._lead_exec = fake_exec
+            return state_d, msg_d, out_d
+
+        def log_lines() -> list[str]:
+            return batch_log.read_text(encoding="utf-8").splitlines() if batch_log.exists() else []
+
+        def events(since: int) -> list[str]:
+            return [str(json.loads(ln).get("event") or "shipped") for ln in log_lines()[since:] if ln.strip()]
+
+        def log_len() -> int:
+            return len(log_lines())
+
+        check(V.entry(S[0], e_bad["id"]).get("gateFailed") is True and V.entry(S[0], e_iso_bad["id"]).get("gateFailed") is True,
+              "a change left out for a failed gate carries gateFailed (a merge clash never does)")
+
+        def unit_of(n: int, **kw) -> list[dict]:
+            return [{"id": f"e{n}", **kw}]
+
+        check([len(RB._pick_peel([unit_of(i) for i in range(n)])) for n in (2, 3, 4, 5, 6)] == [1, 1, 2, 2, 3]
+              and RB._pick_peel([unit_of(i) for i in range(3)])[0][0]["id"] == "e2"
+              and [u[0]["id"] for u in RB._pick_peel([unit_of(i) for i in range(6)])] == ["e3", "e4", "e5"],
+              "set aside from the back: the last change, and the later half of a batch of four or more")
+        check([u[0]["id"] for u in RB._pick_peel([unit_of(0, suspect=True), unit_of(1), unit_of(2, probeHint={"sig": "x"})])] == ["e0"]
+              and [u[0]["id"] for u in RB._pick_peel([unit_of(0), unit_of(1, probeHint={"sig": "x"}), unit_of(2)])] == ["e1"],
+              "a change that came back after a failed gate is set aside first, then one an earlier batch passed without")
+
+        # 12a. three changes, the middle one breaks a suite nobody named: the last is set aside (and cleared), then
+        # the middle one, and only that one is left out; the suite that failed runs first on each smaller batch
+        pa, pb, pc = join(1, "pl_a"), join(2, "pl_bad"), join(3, "pl_c")
+        tick()
+        n_pl, l_pl = len(calls), log_len()
+        st_pl, _msg, out_pl = driven(fails_with("pl_bad.js", "main:boot"))
+        e_pb, e_pc = V.entry(S[0], pb["id"]), V.entry(S[0], pc["id"])
+        check(st_pl == "EMPTY" and V.entry(S[0], pa["id"]).get("state") == "shipped" and e_pc.get("state") == "shipped"
+              and not e_pc.get("leftOutAt") and f"setting aside {pc['id']}" in out_pl
+              and f"still fails without {pc['id']}" in out_pl and "auto-drop" not in out_pl,
+              "a shared suite fails for a batch of three: the last change is set aside, the batch still fails without it, "
+              "so it is never left out and ships in the next batch")
+        check(e_pb.get("state") == "left_out" and e_pb.get("gateFailed") is True and "main:boot" in str(e_pb.get("note"))
+              and "passed without it" in str(e_pb.get("note")) and e_pb.get("leftOutBy") == "driver",
+              "the change the suite passes without is the one left out, and its entry says so")
+        check(keys(n_pl)[:8] == ["main:desktop", "main:mobile", "main:boot", "main:boot", "main:boot", "main:boot", "main:boot", "main:desktop"],
+              "after changes are set aside the check that failed runs first, so a batch that still fails says so at once")
+        ev_pl = events(l_pl)
+        check(ev_pl.count("set_aside") == 2 and ev_pl.count("cleared") == 1 and ev_pl.count("left_out") == 1
+              and ev_pl.count("failed") == 2 and ev_pl.count("shipped") == 2,
+              "the batch log has a line for every failed step, set-aside, cleared and left-out change, beside the shipped batches")
+
+        # 12b. the change comes back still failing: it is marked suspect and is the first one set aside, wherever it stands
+        V.feature(apps[1], "wt/pl_bad", {"js/pl_bad.js": "pl_bad, joined again\n"})
+        tick()
+        sb = quiet(RB.join, S[1], holder="session 2", summary="pl_bad change", app_branch="wt/pl_bad")
+        y1, y2 = join(1, "sp_y1"), join(3, "sp_y2")
+        tick()
+        st_sp, _msg, out_sp = driven(fails_with("pl_bad.js", "main:boot"))
+        check(sb.get("suspect") is True and st_sp == "EMPTY" and out_sp.count("setting aside") == 1
+              and f"setting aside {sb['id']} " in out_sp and V.entry(S[0], sb["id"]).get("state") == "left_out"
+              and all(V.entry(S[0], y["id"]).get("state") == "shipped" for y in (y1, y2)),
+              "a change that joins again after a failed gate is suspect: first in line, it is still the one set aside "
+              "first, and it shares its batch with the others instead of taking one alone")
+        m1 = join(1, "mc_one")
+        quiet(RB._set_fields, S[0], m1["id"], {"state": "left_out", "note": "it does not merge cleanly"})
+        V.feature(apps[0], "wt/mc_one", {"js/mc_one.js": "mc_one, rebased\n"})
+        tick()
+        m2 = quiet(RB.join, S[0], holder="session 1", summary="mc_one change", app_branch="wt/mc_one")
+        check(m2.get("state") == "waiting" and not m2.get("suspect"),
+              "a change left out for a merge clash joins again as an ordinary change")
+        quiet(RB.leave, S[0], m2["id"])
+        quiet(RB.leave, S[1], sb["id"])
+
+        # 12c. a batch of four: the later half is set aside; the rest passes, so the cause is among two and nobody is
+        # blamed yet. Next batch they go first; the one left alone is checked against main before it is left out.
+        h = [join(1 + i % 3, f"hv_{i}") for i in range(1, 5)]
+        tick()
+        l_hv = log_len()
+        st_h1, _msg, out_h1 = driven(fails_with("hv_3.js", "main:mobile"), max_changes=4, batches=1)
+        eh = [V.entry(S[0], x["id"]) for x in h]
+        check(st_h1 == "DONE" and [e.get("state") for e in eh] == ["shipped", "shipped", "waiting", "waiting"]
+              and f"setting aside {h[2]['id']}, {h[3]['id']}" in out_h1 and all(e.get("probeHint") for e in eh[2:])
+              and not any(e.get("leftOutAt") or e.get("batch") for e in eh[2:]) and "undecided" in events(l_hv),
+              "of four, the later two are set aside together; the first two ship; the two stay in line unblamed, marked "
+              "to be checked first")
+        n_hv = len(calls)
+        st_h2, _msg, out_h2 = driven(fails_with("hv_3.js", "main:mobile"), max_changes=4)
+        eh = [V.entry(S[0], x["id"]) for x in h]
+        check(st_h2 == "EMPTY" and eh[2].get("state") == "left_out" and "main passes it alone" in str(eh[2].get("note"))
+              and eh[3].get("state") == "shipped" and not eh[3].get("leftOutAt")
+              and f"setting aside {h[3]['id']} " in out_h2 and f"auto-drop {h[2]['id']}: main:mobile failed (main passes it alone)" in out_h2,
+              "next batch: one of the two is set aside and cleared; the other, alone in the batch, is left out once the "
+              "same suite has passed on main alone")
+        check(keys(n_hv).count("main:mobile") == 6,
+              "the suite ran twice on the two, twice on the one, once on main alone, and once on the batch that shipped")
+
+        # 12d. a suite that fails on main itself: nobody is left out, the batch goes back, and drive holds off
+        r1 = join(2, "red_one")
+        tick()
+        fail["main:desktop"] = 4  # twice in the batch, twice more on main alone
+        st_r1, msg_r1, _out = driven()
+        e_r1 = V.entry(S[0], r1["id"])
+        red_file = RL.git_dir(D) / RB.MAIN_RED_FILE
+        check(st_r1 == "FAILED" and "fails on main itself" in msg_r1 and e_r1.get("state") == "waiting" and not e_r1.get("batch")
+              and not e_r1.get("leftOutAt") and RL.read_remote_lock(S[0]) == ("", {}) and red_file.exists()
+              and not (RL.git_dir(D) / RB.BATCH_FILE).exists(),
+              "a suite that also fails on main alone leaves nobody out: the change is back in line and the lock is free")
+        n_red = spawned[0]
+        st_r2, msg_r2, _out = driven()
+        check(st_r2 == "FAILED" and "failed on main itself" in msg_r2 and spawned[0] == n_red,
+              "while main stays where it was, drive --auto-drop leads no batch into the same failure")
+        tick(RB.MAIN_RED_HOLD_MIN * 60 + 60)
+        st_r3, _msg, _out = driven()
+        check(st_r3 == "EMPTY" and V.entry(S[0], r1["id"]).get("state") == "shipped" and not red_file.exists(),
+              "after the hold drive leads again and the change ships")
+
+        # 12e. a sync_app.py gate that fails in the step but passes when run alone: the step is run again, nobody set aside
+        f1, f2 = join(1, "fl_a"), join(2, "fl_b")
+        tick()
+        flaked = [0]
+
+        def sync_fails_once(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            if unit["key"] == "sync" and not flaked[0]:
+                flaked[0] = 1
+                log.write_text("ERROR: release gate isabi/build/verify_iso.py failed (exit 1) in sync_app.py!\n", encoding="utf-8")
+                return 1
+            return rc
+
+        l_fl = log_len()
+        st_fl, _msg, out_fl = driven(sync_fails_once)
+        check(st_fl == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (f1, f2))
+              and "passes when run alone" in out_fl and "setting aside" not in out_fl and "auto-drop" not in out_fl
+              and "retry" in events(l_fl),
+              "a gate that fails once in sync_app.py and passes alone on the same batch is run again: nobody is set aside")
+
+        # 12f. this PC offline: one more try, then drive stops with the batch whole
+        o1 = join(3, "off_one")
+        tick()
+
+        def sync_offline(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            if unit["key"] == "sync" and extra.get("offline"):
+                log.write_text("fatal: unable to access 'https://example.invalid/': Could not resolve host: example.invalid\n",
+                               encoding="utf-8")
+                return 1
+            return rc
+
+        # Offline is asked of the network, never read from a gate's output (some gates go offline on purpose).
+        real_offline = RB._pc_offline
+        check(real_offline(D) is False, "a PC that can reach the repository is not offline, whatever a gate printed")
+        RB._pc_offline = lambda _cwd: bool(extra.get("offline"))
+        extra["offline"] = True
+        n_off = len(calls)
+        st_o1, msg_o1, out_o1 = driven(sync_offline)
+        e_o1 = V.entry(S[0], o1["id"])
+        check(st_o1 == "FAILED" and "offline" in msg_o1 and keys(n_off).count("sync") == 2 and e_o1.get("state") == "waiting"
+              and (e_o1.get("batch") or {}).get("lockId") and RL.held_by_me(RL.read_remote_lock(S[0])[1], D)
+              and "setting aside" not in out_o1 and "auto-drop" not in out_o1,
+              "a step that fails with this PC offline is tried once more, then drive stops: nobody left out, the batch intact")
+        extra.pop("offline")
+        st_o2, _msg, _out = driven(sync_offline)
+        RB._pc_offline = real_offline
+        check(st_o2 == "EMPTY" and V.entry(S[0], o1["id"]).get("state") == "shipped",
+              "back online, drive carries on with the same batch and ships it")
+
+        # 12g. changes built on each other are set aside together; of the stack, the last one is left out
+        g1 = join(1, "st_g")
+        V.feature(apps[1], "wt/st_base", {"js/st_base.js": "st_base\n"})
+        tick()
+        k1 = quiet(RB.join, S[1], holder="session 2", summary="st_base change", app_branch="wt/st_base")
+        V.stacked(apps[2], "wt/st_top", "wt/st_base", {"js/st_top.js": "st_top\n"})
+        tick()
+        k2 = quiet(RB.join, S[2], holder="session 3", summary="st_top change", app_branch="wt/st_top")
+        tick()
+        st_st, _msg, out_st = driven(fails_with("st_top.js", "main:boot"))
+        check(st_st == "EMPTY" and f"setting aside {k1['id']}, {k2['id']}" in out_st
+              and V.entry(S[0], g1["id"]).get("state") == "shipped" and V.entry(S[0], k1["id"]).get("state") == "shipped"
+              and not V.entry(S[0], k1["id"]).get("leftOutAt") and V.entry(S[0], k2["id"]).get("state") == "left_out"
+              and V.entry(S[0], k2["id"]).get("gateFailed") is True,
+              "a change and the one built on it are set aside together; the upper one is left out, the lower one ships")
+
+        # 12h. a command that rewrites the trees was cut off (a check of main alone, or a rebuild after a drop or a
+        # set-aside): the trees are not the batch on record, so lead refuses them and drive gives the batch back
+        bf = RL.git_dir(D) / RB.BATCH_FILE
+        for flag, name in (("baseline", "cut_main"), ("rebuilding", "cut_build")):
+            c1 = join(1, name)
+            tick()
+            quiet(RB.take, D, holder="driver")
+            doc = json.loads(bf.read_text(encoding="utf-8"))
+            doc[flag] = {"at": "2026-11-30T00:00:00Z"}
+            bf.write_text(json.dumps(doc), encoding="utf-8")
+            n_cut = len(calls)
+            (st_cut, msg_cut), _ = said(RB.lead, D)
+            ran_cut = keys(n_cut)
+            st_rec, _msg, out_rec = driven()
+            check(st_cut == "FAILED" and "cut off" in msg_cut and not ran_cut and st_rec == "EMPTY"
+                  and "giving the batch back" in out_rec and V.entry(S[0], c1["id"]).get("state") == "shipped",
+                  f"a cut-off {flag} never has the wrong trees gated or deployed: lead runs nothing, drive starts the batch afresh")
+        t1 = join(2, "cut_peel")
+        t2 = join(3, "cut_peel2")
+        tick()
+        quiet(RB.take, D, holder="driver")
+        seen_flag: list[bool] = []
+        real_assemble = RB._assemble
+
+        def spying_assemble(*a, **k):
+            seen_flag.append(bool(json.loads(bf.read_text(encoding="utf-8")).get("rebuilding")))
+            return real_assemble(*a, **k)
+
+        RB._assemble = spying_assemble
+        try:
+            quiet(RB._peel, D, [t2["id"]], probe={"sig": "main:boot", "peeled": [], "units": 0})
+            flag_after_peel = bool(json.loads(bf.read_text(encoding="utf-8")).get("rebuilding"))
+            t2_aside = V.entry(S[0], t2["id"])
+            quiet(RB.drop, D, t1["id"], reason="spy", reset=True)  # the batch refills with the change set aside
+            flag_after_drop = bool(json.loads(bf.read_text(encoding="utf-8")).get("rebuilding"))
+        finally:
+            RB._assemble = real_assemble
+        check(seen_flag == [True, True] and not flag_after_peel and not flag_after_drop
+              and t2_aside.get("state") == "waiting" and not t2_aside.get("batch") and not t2_aside.get("leftOutAt"),
+              "while a set-aside or a drop rebuilds the trees the batch file says so, and no longer once the new batch is "
+              "written; the change set aside is plain waiting")
+        quiet(RB.leave, S[1], t1["id"])
+        st_t2, _msg, _out = driven()
+        check(st_t2 == "EMPTY" and V.entry(S[0], t2["id"]).get("state") == "shipped", "the change that was set aside ships next")
+
+        # 12j. a sync_app.py gate that fails inside the step every time but passes by itself: running it alone proves
+        # nothing, so it is never used to blame. Only the whole step answers, and the last change left is not blamed
+        # on a check of main that cannot be made: it goes back to the line and waits for company.
+        iso_line = "ERROR: release gate isabi/build/verify_iso.py failed (exit 1) in sync_app.py!\n"
+        iso_alone = "alone:isabi/build/verify_iso.py"
+
+        def sync_fails_in_step(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            if unit["key"] == "sync" and extra.get("instep"):
+                log.write_text(iso_line, encoding="utf-8")
+                return 1
+            return rc
+
+        n1, n2 = join(1, "in_a"), join(2, "in_b")
+        tick()
+        extra["instep"] = True
+        n_in, l_in = len(calls), log_len()
+        real_isolate, isolated = RB._isolate_sync_gate_culprit, []
+
+        def spying_isolate(cwd, app, entries, repo_k, rel_k):  # would blame the newest change, were it asked
+            isolated.append(rel_k)
+            return entries[-1]["id"]
+
+        RB._isolate_sync_gate_culprit = spying_isolate
+        try:
+            st_in, msg_in, out_in = driven(sync_fails_in_step)
+        finally:
+            RB._isolate_sync_gate_culprit = real_isolate
+        check(not isolated, "a gate that passes by itself on the batch is never tried on each change by itself either")
+        en = [V.entry(S[0], x["id"]) for x in (n1, n2)]
+        check(st_in == "HELD" and "none can be led now" in msg_in and all(e.get("state") == "waiting" for e in en)
+              and not any(e.get("leftOutAt") or e.get("batch") for e in en) and RL.read_remote_lock(S[0]) == ("", {})
+              and "auto-drop" not in out_in and "left_out" not in events(l_in) and not red_file.exists(),
+              "a gate that only fails inside sync_app.py leaves nobody out: not the change set aside, not the last one left")
+        check(keys(n_in).count("sync") == 6 and keys(n_in).count(iso_alone) == 6 and f"setting aside {n2['id']}" in out_in
+              and f"still fails without {n2['id']}" in out_in and all(RB._held(e) for e in en)
+              and (en[0].get("hold") or {}).get("with") == [n2["id"]] and events(l_in).count("held") == 2,
+              "it is seen twice on each batch and the smaller batch is judged by the whole step, never by the gate alone; the "
+              "last one left is held, the one cleared is led by itself once (not again beside the one it failed with), then held too")
+        n_held = spawned[0]
+        st_in2, msg_in2, _out = driven(sync_fails_in_step)
+        check(st_in2 == "HELD" and "none can be led now" in msg_in2 and spawned[0] == n_held and RB.take(D, holder="driver", quiet=True)["entries"] == []
+              and RL.read_remote_lock(S[0]) == ("", {}),
+              "while nothing but held changes wait, nothing is led: not by drive, not by a take")
+        extra.pop("instep")
+        n3 = join(3, "in_c")
+        tick()
+        st_in3, _msg, _out = driven(sync_fails_in_step, batches=1)
+        check(st_in3 == "DONE" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (n1, n2, n3))
+              and V.entry(S[0], n3["id"]).get("shippedVersion") == V.entry(S[0], n1["id"]).get("shippedVersion"),
+              "another change joins: the held ones ride in its batch, where a failure could be told apart")
+
+        # 12k. a sync_app.py gate that fails by itself with one change in the batch: the gate alone runs first on the
+        # smaller batch, and the change it passes without is left out; a change alone in its batch is checked against main
+        def gate_fails_with(*markers: str):
+            def run(unit, log, env, cwd):
+                rc = fake_exec(unit, log, env, cwd)
+                if unit["key"] in ("sync", iso_alone) and any((cwd.parent / "isabi-app" / "js" / m).exists() for m in markers):
+                    if unit["key"] == "sync":
+                        log.write_text(iso_line, encoding="utf-8")
+                    return 1
+                return rc
+            return run
+
+        q1, q2 = join(1, "pr_ok"), join(2, "pr_bad")
+        tick()
+        n_pr = len(calls)
+        st_pr, _msg, out_pr = driven(gate_fails_with("pr_bad.js"))
+        e_q2 = V.entry(S[0], q2["id"])
+        k_pr = keys(n_pr)
+        check(st_pr == "EMPTY" and V.entry(S[0], q1["id"]).get("state") == "shipped" and e_q2.get("state") == "left_out"
+              and e_q2.get("gateFailed") is True and "isabi/build/verify_iso.py" in str(e_q2.get("note"))
+              and "passed without it" in str(e_q2.get("note")) and f"setting aside {q2['id']}" in out_pr,
+              "a gate that fails by itself with a change in the batch and passes by itself without it: that change is left out")
+        check(k_pr.count("sync") == 2 and k_pr.index(iso_alone, k_pr.index("sync") + 2) < k_pr.index("main:desktop", k_pr.index("sync")),
+              "on the smaller batch the gate that failed runs alone ahead of every other step")
+        q3 = join(3, "pr_bad2")
+        tick()
+        st_p3, _msg, out_p3 = driven(gate_fails_with("pr_bad2.js"))
+        check(st_p3 == "EMPTY" and V.entry(S[0], q3["id"]).get("state") == "left_out"
+              and f"auto-drop {q3['id']}: isabi/build/verify_iso.py failed (main passes it alone)" in out_p3,
+              "alone in its batch, a change is left out for a gate once the same gate has passed by itself on main")
+        quiet(RB.leave, S[1], q2["id"])
+        quiet(RB.leave, S[2], q3["id"])
+
+        # 12l. a command that cannot be started is the PC, not a change; a step that names no gate cannot be checked on main
+        x1 = join(1, "ns_one")
+        tick()
+
+        def no_start(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            return -2 if unit["key"] == "main:desktop" and extra.get("nostart") else rc
+
+        extra["nostart"] = True
+        st_ns, msg_ns, out_ns = driven(no_start)
+        e_x1 = V.entry(S[0], x1["id"])
+        check(st_ns == "FAILED" and "could not be started" in msg_ns and e_x1.get("state") == "waiting"
+              and not e_x1.get("leftOutAt") and (e_x1.get("batch") or {}).get("lockId") and "auto-drop" not in out_ns
+              and RL.held_by_me(RL.read_remote_lock(S[0])[1], D),
+              "a suite that cannot be started on this PC leaves nobody out: drive stops with the batch intact")
+        extra.pop("nostart")
+        fail["sync"] = 2  # twice, and the log names no gate
+        st_ng, msg_ng, out_ng = driven(no_start)
+        e_x1 = V.entry(S[0], x1["id"])
+        check(st_ng == "HELD" and "none can be led now" in msg_ng and "nobody is left out" in out_ng
+              and e_x1.get("state") == "waiting" and RB._held(e_x1)
+              and not e_x1.get("leftOutAt") and not e_x1.get("batch") and "auto-drop" not in out_ng
+              and RL.read_remote_lock(S[0]) == ("", {}),
+              "a step that fails twice without naming a gate, for a change alone in its batch, leaves nobody out")
+        tick(RB.ALONE_HOLD_MIN * 60 + 60)
+        st_ng2, _msg, _out = driven()
+        check(st_ng2 == "EMPTY" and V.entry(S[0], x1["id"]).get("state") == "shipped", "after the hold it is led again and ships")
+
+        # 12m. a gate two changes named is neither one's own claim: the one that breaks it is found like any shared check
+        w1, w2 = join(1, "tw_ok", gates=(ga,)), join(2, "tw_bad", gates=(ga,))
+        tick()
+        st_tw, _msg, out_tw = driven(fails_with("tw_bad.js", f"gates:{ga}"))
+        check(st_tw == "EMPTY" and V.entry(S[0], w1["id"]).get("state") == "shipped" and not V.entry(S[0], w1["id"]).get("leftOutAt")
+              and V.entry(S[0], w2["id"]).get("state") == "left_out" and f"auto-drop {w1['id']}" not in out_tw,
+              "two changes name the same gate and the second breaks it: the first is not blamed for naming it first")
+        w3, w4 = join(1, "tw2_bad", gates=(ga,)), join(3, "tw2_ok", gates=(ga,))
+        tick()
+        st_t2, _msg, out_t2 = driven(fails_with("tw2_bad.js", f"gates:{ga}"))
+        check(st_t2 == "EMPTY" and V.entry(S[0], w4["id"]).get("state") == "shipped" and not V.entry(S[0], w4["id"]).get("leftOutAt")
+              and V.entry(S[0], w3["id"]).get("state") == "left_out" and f"setting aside {w4['id']}" in out_t2
+              and f"auto-drop {w3['id']}: gates:{ga} failed" in out_t2,
+              "the first one breaks it: the second is set aside, and the first is left out when the gate fails with it "
+              "alone in the batch (then it is the only one naming it)")
+        quiet(RB.leave, S[1], w2["id"])
+        quiet(RB.leave, S[0], w3["id"])
+
+        # 12n. the smaller batch must stand on the same ground and pass cleanly, or its passing singles nobody out
+        # (a) the check fails once more without the change set aside, then passes on lead's own second run
+        v1, v2 = join(1, "fk_a"), join(2, "fk_b")
+        tick()
+        fail["main:boot"] = 3  # twice on the two, once more on the one; then it passes
+        st_fk, _msg, out_fk = driven()
+        e_v2 = V.entry(S[0], v2["id"])
+        check(st_fk == "EMPTY" and f"setting aside {v2['id']}" in out_fk and "auto-drop" not in out_fk
+              and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (v1, v2)) and not e_v2.get("leftOutAt"),
+              "the check fails again without the change set aside and passes only on a second run: nobody is left out")
+        fz1 = quiet(RB._set_fields, S[0], v1["id"], {"suspect": True, "solo": True})
+        V.feature(apps[0], "wt/fk_a", {"js/fk_a.js": "fk_a, a later change on the same branch\n"})
+        tick()
+        v1b = quiet(RB.join, S[0], holder="session 1", summary="fk_a change", app_branch="wt/fk_a")
+        check(fz1 is not None and v1b.get("state") == "waiting" and not v1b.get("suspect") and not v1b.get("solo"),
+              "a later change on a branch whose earlier entry shipped starts clean: neither suspect nor --solo is carried over")
+        quiet(RB.leave, S[0], v1b["id"])
+        # (a2) the same for the sync step, which lead does not run twice by itself
+        v5, v6 = join(1, "fs_a"), join(2, "fs_b")
+        tick()
+        fail["sync"] = 3  # twice on the two, once more on the one; then it passes
+        st_fs, _msg, out_fs = driven()
+        check(st_fs == "EMPTY" and f"setting aside {v6['id']}" in out_fs and "auto-drop" not in out_fs
+              and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (v5, v6)) and not V.entry(S[0], v6["id"]).get("leftOutAt"),
+              "the sync step fails once more without the change set aside, then passes: nobody is left out")
+        # (b) a main moves between the failure and the smaller batch (a fix landed): its passing may be main's doing
+        v3, v4 = join(1, "mv_a"), join(3, "mv_b")
+        tick()
+        real_peel = RB._peel
+
+        def peel_after_main_moved(cwd, entry_ids, **kw):
+            git(seed_app, "fetch", "-q", "origin")
+            git(seed_app, "checkout", "-q", "--detach", "origin/main")
+            git(seed_app, "commit", "-q", "--allow-empty", "-m", "a fix lands on main")
+            git(seed_app, "push", "-q", "origin", "HEAD:main")
+            return real_peel(cwd, entry_ids, **kw)
+
+        fail["main:boot"] = 2  # red on the old main; green once the fix is in
+        RB._peel = peel_after_main_moved
+        try:
+            st_mv, _msg, out_mv = driven(batches=1)
+        finally:
+            RB._peel = real_peel
+        e_v4 = V.entry(S[0], v4["id"])
+        check(st_mv == "DONE" and f"setting aside {v4['id']}" in out_mv and V.entry(S[0], v3["id"]).get("state") == "shipped"
+              and e_v4.get("state") == "waiting" and not e_v4.get("leftOutAt") and e_v4.get("probeHint"),
+              "main moved while the batch was being judged: the change set aside is marked, never left out")
+        st_mv2, _msg, _out = driven()
+        check(st_mv2 == "EMPTY" and V.entry(S[0], v4["id"]).get("state") == "shipped", "and it ships in the next batch")
+
+        # 12o. a change's own gate that cannot be started is still the PC, not the change
+        z1 = join(1, "ng_one", gates=(ga,))
+        tick()
+
+        def gate_no_start(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            return -2 if unit["key"] == f"gates:{ga}" and extra.get("nostart") else rc
+
+        extra["nostart"] = True
+        st_ng1, msg_ng1, out_ng1 = driven(gate_no_start)
+        e_z1 = V.entry(S[0], z1["id"])
+        check(st_ng1 == "FAILED" and "could not be started" in msg_ng1 and e_z1.get("state") == "waiting"
+              and not e_z1.get("leftOutAt") and "auto-drop" not in out_ng1 and RL.held_by_me(RL.read_remote_lock(S[0])[1], D),
+              "the gate a change named cannot be started on this PC: the change is not left out for it")
+        extra.pop("nostart")
+        st_ng3, _msg, _out = driven(gate_no_start)
+        check(st_ng3 == "EMPTY" and V.entry(S[0], z1["id"]).get("state") == "shipped", "once it starts, the same batch ships")
+
+        # 12p. the speed gate: only its own verdict (a screen clearly slower than main) is a verdict; a crash of it is not
+        slow_line = ("FAILED: 12/12 correctness checks; 40 screens and 3 company switches timed; 1 failed (clearly slower than "
+                     "origin/main, or a new screen over the line), 0 over the budget as warnings, 0 not measured; 0 uncaught errors")
+        check(RB._speed_verdict("x\n" + slow_line + "\n")
+              and not RB._speed_verdict("FAIL  speed budget gate did not complete - browser closed")
+              and not RB._speed_verdict(slow_line.replace("12/12", "11/12"))
+              and not RB._speed_verdict(slow_line.replace("0 uncaught", "1 uncaught"))
+              and not RB._speed_verdict(slow_line.replace("0 not measured", "2 not measured"))
+              and not RB._speed_verdict(slow_line.replace("1 failed (clearly slower than origin/main, or a new screen over the line)",
+                                                          "1 failed (fixed rule)")),
+              "the speed gate's verdict is read from its closing line: a crash, a failed check of its own, an uncaught "
+              "error, an untimed screen or a run with no baseline is not one")
+        speed_err = "ERROR: release gate isabi-app/build/verify_speed_budget.mjs failed (exit {rc}) in sync_app.py!\n"
+
+        def speed_fails(text: str):
+            def run(unit, log, env, cwd):
+                rc = fake_exec(unit, log, env, cwd)
+                if unit["key"] == "sync" and extra.get("speed"):
+                    log.write_text(text, encoding="utf-8")
+                    return 1
+                return rc
+            return run
+
+        sp1 = join(2, "spd_crash")
+        tick()
+        extra["speed"] = True
+        st_sc, msg_sc, out_sc = driven(speed_fails(speed_err.format(rc=2) + "FAIL  speed budget gate did not complete - browser closed\n"))
+        e_sp1 = V.entry(S[0], sp1["id"])
+        check(st_sc == "HELD" and "none can be led now" in msg_sc and e_sp1.get("state") == "waiting" and RB._held(e_sp1)
+              and not e_sp1.get("leftOutAt") and "auto-drop" not in out_sc,
+              "a speed gate that crashed, for a change alone in its batch, leaves nobody out")
+        tick(RB.ALONE_HOLD_MIN * 60 + 60)
+        st_sv, _msg, out_sv = driven(speed_fails(speed_err.format(rc=1) + slow_line + "\n"))
+        extra.pop("speed")
+        check(st_sv == "EMPTY" and V.entry(S[0], sp1["id"]).get("state") == "left_out"
+              and f"auto-drop {sp1['id']}: isabi-app/build/verify_speed_budget.mjs failed (the speed gate times main beside it)" in out_sv,
+              "a screen the speed gate itself found clearly slower than main: the change alone in the batch is left out")
+        quiet(RB.leave, S[1], sp1["id"])
+        # two changes, the speed gate crashes while the one with the screen change is in the tree: with it set aside the
+        # gate has nothing to time and passes at once, which proves nothing about the change
+        sc_b, sc_a = join(1, "sc_plain"), join(2, "sc_screen")
+        tick()
+
+        def speed_crashes_with_screen(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            if unit["key"] == "sync" and (cwd.parent / "isabi-app" / "js" / "sc_screen.js").exists():
+                log.write_text(speed_err.format(rc=2) + "FAIL  speed budget gate did not complete - browser closed\n", encoding="utf-8")
+                return 1
+            return rc
+
+        l_sc = log_len()
+        st_s2, _msg, out_s2 = driven(speed_crashes_with_screen)
+        e_sca = V.entry(S[0], sc_a["id"])
+        check(st_s2 == "HELD" and V.entry(S[0], sc_b["id"]).get("state") == "shipped" and e_sca.get("state") == "waiting"
+              and not e_sca.get("leftOutAt") and RB._held(e_sca) and f"setting aside {sc_a['id']}" in out_s2
+              and "auto-drop" not in out_s2 and "left_out" not in events(l_sc),
+              "a speed gate that crashed with two changes in the batch: the one set aside is not left out when the rest passes")
+        quiet(RB.leave, S[1], sc_a["id"])
+
+        # 12q. a held change does not stand in the way of a --solo change behind it, and is not led alone in a loop
+        hd = join(1, "hold_one")
+        tick()
+        fail["sync"] = 2
+        st_hd, _msg, _out = driven()
+        V.feature(apps[1], "wt/hold_solo", {"js/hold_solo.js": "hold_solo\n"})
+        tick()
+        hz = quiet(RB.join, S[1], holder="session 2", summary="hold_solo change", app_branch="wt/hold_solo", solo=True)
+        tick()
+        n_hq = len(calls)
+        st_hz, _msg, _out = driven(batches=1)
+        e_hd, e_hz = V.entry(S[0], hd["id"]), V.entry(S[0], hz["id"])
+        check(st_hd == "HELD" and st_hz == "DONE" and e_hz.get("state") == "shipped" and e_hd.get("state") == "waiting"
+              and not e_hd.get("leftOutAt") and keys(n_hq).count("sync") == 1,
+              "a --solo change behind a held change leads its own batch past it; the held change is not led alone again first")
+        n_hq2 = spawned[0]
+        st_poll, msg_poll, _free = RB.poll_once(S[0], hd["id"])
+        check(st_poll == "WAITING" and "is held until" in msg_poll and "nobody was left out" in msg_poll,
+              "the session of a held change is told it is held and why, not that it is its turn to lead")
+        st_hd2, _msg, _out = driven()
+        check(st_hd2 == "HELD" and spawned[0] == n_hq2 and V.entry(S[0], hd["id"]).get("state") == "waiting",
+              "a main that moved does not send the held change back alone")
+        tick(RB.ALONE_HOLD_MIN * 60 + 60)
+        st_hd3, _msg, _out = driven()
+        check(st_hd3 == "EMPTY" and V.entry(S[0], hd["id"]).get("state") == "shipped", "when the hold runs out it is led again and ships")
+        # the reverse: the held change is the --solo one. No company can share its batch, so the others go past it.
+        V.feature(apps[0], "wt/solo_held", {"js/solo_held.js": "solo_held\n"})
+        tick()
+        sh = quiet(RB.join, S[0], holder="session 1", summary="solo_held change", app_branch="wt/solo_held", solo=True)
+        tick()
+        fail["sync"] = 2
+        st_sh, _msg, _out = driven()
+        sc = join(2, "solo_company")
+        tick()
+        n_sh = len(calls)
+        st_sh2, _msg, _out = driven()
+        e_sh = V.entry(S[0], sh["id"])
+        check(st_sh == "HELD" and st_sh2 == "HELD" and V.entry(S[0], sc["id"]).get("state") == "shipped"
+              and e_sh.get("state") == "waiting" and not e_sh.get("leftOutAt") and keys(n_sh).count("sync") == 1,
+              "a held --solo change is not led alone again when another change joins: that change ships past it")
+        tick(RB.ALONE_HOLD_MIN * 60 + 60)
+        st_sh3, _msg, _out = driven()
+        check(st_sh3 == "EMPTY" and V.entry(S[0], sh["id"]).get("state") == "shipped", "its hold runs out: it leads its own batch and ships")
+
+        # 12r. a drop cut off after the left-out mark: the batch on record still lists the change, so nothing runs on it
+        u1, u2 = join(1, "dc_a"), join(2, "dc_b")
+        tick()
+        quiet(RB.take, D, holder="driver")
+        real_refill = RB._refill_after_drop
+
+        def refill_cut_off(*_a, **_k):
+            raise RL.LockError("fatal: unable to access the remote: Connection was reset")
+
+        RB._refill_after_drop = refill_cut_off
+        try:
+            cut_kind, _cut_msg = raises(RB.drop, D, u1["id"], reason="spy", reset=True)
+        finally:
+            RB._refill_after_drop = real_refill
+        doc = json.loads(bf.read_text(encoding="utf-8"))
+        n_dc = len(calls)
+        (st_dc, msg_dc), _ = said(RB.lead, D)
+        ran_dc = keys(n_dc)
+        st_dc2, _msg, out_dc2 = driven()
+        check(bool(cut_kind) and V.entry(S[0], u1["id"]).get("state") == "left_out" and doc.get("rebuilding")
+              and u1["id"] in [e["id"] for e in doc["entries"]] and st_dc == "FAILED" and "cut off" in msg_dc and not ran_dc
+              and st_dc2 == "EMPTY" and "giving the batch back" in out_dc2 and V.entry(S[0], u2["id"]).get("state") == "shipped",
+              "a drop cut off right after the left-out mark: lead runs nothing on the batch that still lists the change, "
+              "drive gives it back, and the other change ships without it")
+        git(seed_app, "fetch", "-q", "origin")
+        check(V.is_ancestor(seed_app, u2["app"]["sha"], "origin/main") and not V.is_ancestor(seed_app, u1["app"]["sha"], "origin/main"),
+              "nothing of the left-out change reached main")
+        quiet(RB.leave, S[0], u1["id"])
+        u3, u4 = join(1, "dl_a"), join(2, "dl_b")
+        tick()
+        quiet(RB.take, D, holder="driver")
+        real_set = RB._set_fields
+
+        def mark_then_lose_answer(cwd, entry_id, changes, **kw):
+            out_e = real_set(cwd, entry_id, changes, **kw)
+            if changes.get("state") == "left_out":
+                raise RL.LockError("git push did not finish (TimeoutExpired)")
+            return out_e
+
+        RB._set_fields = mark_then_lose_answer
+        try:
+            lost_kind, _lost = raises(RB.drop, D, u3["id"], reason="spy", reset=True)
+        finally:
+            RB._set_fields = real_set
+        doc = json.loads(bf.read_text(encoding="utf-8"))
+        st_dl, _msg, out_dl = driven()
+        check(bool(lost_kind) and doc.get("rebuilding") and st_dl == "EMPTY" and "giving the batch back" in out_dl
+              and V.entry(S[0], u3["id"]).get("state") == "left_out" and V.entry(S[0], u4["id"]).get("state") == "shipped",
+              "the left-out mark reached the line but its answer was lost: the batch file already says the batch is being "
+              "rebuilt, so nothing ships the left-out change")
+        quiet(RB.leave, S[0], u3["id"])
+
+        # 12s. the pieces that decide blame, each on its own
+        i1, i2 = join(1, "pc_a"), join(2, "pc_b")
+        tick()
+        real_merge, real_gate = RB._merge_entry, RB._run_sync_gate
+        RB._merge_entry = lambda *_a, **_k: (False, "does not merge here", [], False)
+        try:
+            iso_merge = RB._isolate_sync_gate_culprit(D, D_app, [i1, i2], "isabi", "build/verify_iso.py")
+        finally:
+            RB._merge_entry = real_merge
+        verdicts = iter(["pass", "fail", "pass"])  # main passes; the newest change fails once, then passes
+        RB._run_sync_gate = lambda *_a, **_k: (next(verdicts), "")
+        try:
+            iso_flaky = RB._isolate_sync_gate_culprit(D, D_app, [i1, i2], "isabi", "build/verify_iso.py")
+        finally:
+            RB._run_sync_gate = real_gate
+        check(iso_merge == "" and iso_flaky == "",
+              "tried by itself, a change that does not merge alone, or that fails the gate once and not again, is not blamed")
+        quiet(RB.take, D, holder="driver")
+        i3 = join(3, "pc_c")  # waits outside the batch, like a change that was set aside
+        lead_doc = json.loads(bf.read_text(encoding="utf-8"))
+        quiet(RB._probe_answered, D, dict(lead_doc, probe={"sig": "sync:isabi/build/verify_gone.py", "label": "isabi/build/verify_gone.py",
+                                                            "confirmed": True, "units": 1, "peeled": [RB._slim(i3)]}), print)
+        e_i3 = V.entry(S[0], i3["id"])
+        quiet(RB._probe_answered, D, dict(lead_doc, probe={"sig": "main:boot", "label": "main:boot", "confirmed": True, "units": 1,
+                                                            "peeled": [RB._slim(i2)]}), print)
+        e_i2 = V.entry(S[0], i2["id"])
+        check(e_i3.get("state") == "waiting" and e_i3.get("probeHint") and not e_i3.get("leftOutAt")
+              and e_i2.get("state") == "waiting" and e_i2.get("probeHint") and not e_i2.get("leftOutAt"),
+              "a change is not left out when the gate it would answer for is no longer in the smaller batch, nor when its "
+              "own commits are still in the batch that goes on")
+        st_pc, _msg, _out = driven()
+        check(st_pc == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (i1, i2, i3)),
+              "and the three ship")
+
+        # 12t. a check that ran out of time singles nobody out by passing later, on main or without a change: by then
+        # the PC's browser slot is free again
+        tm = join(1, "slow_one")
+        tick()
+
+        def boot_runs_out_of_time(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            return -9 if unit["key"] == "main:boot" and extra.get("slowpc") else rc
+
+        extra["slowpc"] = True
+        n_tm = len(calls)
+        st_tm, _msg, out_tm = driven(boot_runs_out_of_time)
+        e_tm = V.entry(S[0], tm["id"])
+        check(st_tm == "HELD" and e_tm.get("state") == "waiting" and not e_tm.get("leftOutAt") and RB._held(e_tm)
+              and "auto-drop" not in out_tm and keys(n_tm).count("main:boot") == 2,
+              "a suite that ran out of time twice for a change alone in its batch: nobody is left out, and main is not "
+              "asked, because main passing on a PC that is free again would prove nothing")
+        extra.pop("slowpc")
+        tick(RB.ALONE_HOLD_MIN * 60 + 60)
+        st_tm2, _msg, _out = driven(boot_runs_out_of_time)
+        check(st_tm2 == "EMPTY" and V.entry(S[0], tm["id"]).get("state") == "shipped", "once the PC is free it is led again and ships")
+        to_a, to_b = join(1, "to_a"), join(2, "to_b")
+        tick()
+
+        def gate_runs_out_of_time(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            if unit["key"] == "sync" and (cwd.parent / "isabi-app" / "js" / "to_b.js").exists():
+                log.write_text("ERROR: release gate isabi/build/verify_iso.py did not finish within 1800 s; sync stopped.\n", encoding="utf-8")
+                return 1
+            return rc
+
+        l_to = log_len()
+        st_to, _msg, out_to = driven(gate_runs_out_of_time)
+        e_tob = V.entry(S[0], to_b["id"])
+        check(st_to == "HELD" and V.entry(S[0], to_a["id"]).get("state") == "shipped" and e_tob.get("state") == "waiting"
+              and not e_tob.get("leftOutAt") and RB._held(e_tob) and f"setting aside {to_b['id']}" in out_to
+              and "auto-drop" not in out_to and "left_out" not in events(l_to),
+              "a sync_app.py gate that did not finish, twice, with two changes: the one set aside is not left out when the "
+              "rest passes, and alone it is held, not judged")
+        quiet(RB.leave, S[1], to_b["id"])
+
+        # 12u. a change built on a held --solo change waits with it: the held change's commits never ship through another
+        V.feature(apps[0], "wt/base_held", {"js/base_held.js": "base_held\n"})
+        tick()
+        bh = quiet(RB.join, S[0], holder="session 1", summary="base_held change", app_branch="wt/base_held", solo=True)
+        tick()
+        fail["sync"] = 2
+        st_bh, _msg, _out = driven()
+        V.stacked(apps[2], "wt/on_held", "wt/base_held", {"js/on_held.js": "on_held\n"})
+        tick()
+        oh = quiet(RB.join, S[2], holder="session 3", summary="on_held change", app_branch="wt/on_held")
+        tick()
+        n_bh = spawned[0]
+        st_bh2, _msg, _out = driven()
+        git(seed_app, "fetch", "-q", "origin")
+        check(st_bh == "HELD" and st_bh2 == "HELD" and spawned[0] == n_bh
+              and all(V.entry(S[0], x["id"]).get("state") == "waiting" for x in (bh, oh))
+              and not V.is_ancestor(seed_app, bh["app"]["sha"], "origin/main"),
+              "a change built on a held --solo change is not led without it: nothing of the held change reaches main")
+        real_acquire, acquired = RL.acquire, []
+
+        def counting_acquire(*a, **k):
+            acquired.append(1)
+            return real_acquire(*a, **k)
+
+        RL.acquire = counting_acquire
+        try:
+            built_on_poll = RB.poll_once(S[2], oh["id"])
+            built_on_take = quiet(RB.take, S[2], holder="session 3")
+        finally:
+            RL.acquire = real_acquire
+        check(built_on_poll[0] == "WAITING" and "held" in built_on_poll[1] and built_on_take["entries"] == [] and not acquired
+              and RL.read_remote_lock(S[0]) == ("", {}),
+              "its session is told it waits with the held change, and a take finds nothing without ever taking the lock")
+        tick(RB.ALONE_HOLD_MIN * 60 + 60)
+        st_bh3, _msg, _out = driven()
+        check(st_bh3 == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (bh, oh)),
+              "when the hold runs out the two ship together")
+
+        # 12v. a held change is never led alone when its company falls out while the batch forms; and a left-out mark
+        # that could not be written leaves the batch as it was, while one that did land keeps the batch flagged
+        lh, lf = join(1, "la_held"), join(2, "la_free")
+        tick()
+        until_far = RL._iso(RL._now() + dt.timedelta(minutes=RB.ALONE_HOLD_MIN))
+        quiet(RB._set_fields, S[0], lh["id"], {"hold": {"until": until_far, "label": "a test", "with": []}})
+        real_merge2 = RB._merge_entry
+
+        def free_one_clashes(cwd, app, entry, *a, **k):
+            if entry["id"] == lf["id"]:
+                return False, "it does not merge cleanly", [], False
+            return real_merge2(cwd, app, entry, *a, **k)
+
+        RB._merge_entry = free_one_clashes
+        try:
+            alone_batch = quiet(RB.take, D, holder="driver")
+        finally:
+            RB._merge_entry = real_merge2
+        e_lh = V.entry(S[0], lh["id"])
+        check(alone_batch["entries"] == [] and RL.read_remote_lock(S[0]) == ("", {}) and e_lh.get("state") == "waiting"
+              and not e_lh.get("batch") and V.entry(S[0], lf["id"]).get("state") == "left_out",
+              "the change a held one was to ride beside falls out while the batch forms: the held change is not led alone")
+        quiet(RB.leave, S[1], lf["id"])
+        quiet(RB._set_fields, S[0], lh["id"], {"hold": None})
+        lg = join(3, "la_other")
+        tick()
+        quiet(RB.take, D, holder="driver")
+        real_set2 = RB._set_fields
+        RB._set_fields = lambda cwd, entry_id, changes, **kw: (None if changes.get("state") == "left_out"
+                                                               else real_set2(cwd, entry_id, changes, **kw))
+        try:
+            none_kind, _m = raises(RB.drop, D, lh["id"], reason="spy", reset=True)
+        finally:
+            RB._set_fields = real_set2
+        doc_none = json.loads(bf.read_text(encoding="utf-8"))
+
+        def mark_lands_answer_none(cwd, entry_id, changes, **kw):
+            out_e = real_set2(cwd, entry_id, changes, **kw)
+            return None if changes.get("state") == "left_out" else out_e
+
+        RB._set_fields = mark_lands_answer_none
+        try:
+            landed_kind, _m = raises(RB.drop, D, lh["id"], reason="spy", reset=True)
+        finally:
+            RB._set_fields = real_set2
+        doc_landed = json.loads(bf.read_text(encoding="utf-8"))
+        n_lb = len(calls)
+        (st_lb, _msg_lb), _ = said(RB.lead, D)
+        ran_lb = keys(n_lb)
+        st_lb2, _msg, _out = driven()
+        check(bool(none_kind) and not doc_none.get("rebuilding") and bool(landed_kind) and doc_landed.get("rebuilding")
+              and st_lb == "FAILED" and not ran_lb and st_lb2 == "EMPTY"
+              and V.entry(S[0], lh["id"]).get("state") == "left_out" and V.entry(S[0], lg["id"]).get("state") == "shipped",
+              "a left-out mark that was not written leaves the batch as it was; one that did land keeps the batch flagged, "
+              "so nothing is run on it and the other change ships without the left-out one")
+        quiet(RB.leave, S[0], lh["id"])
+        # the same after a drop: the free change is dropped and only the held one that rode beside it is left
+        df, dh = join(1, "dr_free"), join(2, "dr_held")
+        tick()
+        quiet(RB._set_fields, S[0], dh["id"], {"hold": {"until": RL._iso(RL._now() + dt.timedelta(minutes=RB.ALONE_HOLD_MIN)),
+                                                        "label": "a test", "with": []}})
+        rode = quiet(RB.take, D, holder="driver")
+        after_drop = quiet(RB.drop, D, df["id"], reason="spy", reset=True)
+        e_dh = V.entry(S[0], dh["id"])
+        check(ids(rode) == [df["id"], dh["id"]] and after_drop["entries"] == [] and RL.read_remote_lock(S[0]) == ("", {})
+              and not bf.exists() and e_dh.get("state") == "waiting" and not e_dh.get("batch")
+              and V.entry(S[0], df["id"]).get("state") == "left_out",
+              "a held change rode beside a free one that was then dropped: the batch is given up, the held change is not led alone")
+        quiet(RB.leave, S[0], df["id"])
+        quiet(RB._set_fields, S[0], dh["id"], {"hold": None})
+        st_dh, _msg, _out = driven()
+        check(st_dh == "EMPTY" and V.entry(S[0], dh["id"]).get("state") == "shipped", "its hold over, it ships")
+
+        # 12i. --solo: a batch of its own, and only when it is first in line
+        s1 = join(1, "so_a")
+        V.feature(apps[1], "wt/so_mid", {"js/so_mid.js": "so_mid\n"})
+        tick()
+        s2 = quiet(RB.join, S[1], holder="session 2", summary="so_mid change", app_branch="wt/so_mid", solo=True)
+        s3 = join(3, "so_c")
+        tick()
+        (st_s1, _m), _o = said(RB.drive, D, holder="driver", poll_s=0, batches=1)
+        es = [V.entry(S[0], x["id"]) for x in (s1, s2, s3)]
+        check(s2.get("solo") is True and st_s1 == "DONE" and [e.get("state") for e in es] == ["shipped", "waiting", "shipped"]
+              and es[0].get("shippedVersion") == es[2].get("shippedVersion"),
+              "a --solo change that is not first is passed over: the changes around it ship together")
+        s4 = join(1, "so_d")
+        tick()
+        (st_s2, _m), _o = said(RB.drive, D, holder="driver", poll_s=0, batches=1)
+        es = [V.entry(S[0], x["id"]) for x in (s2, s4)]
+        check(st_s2 == "DONE" and [e.get("state") for e in es] == ["shipped", "waiting"]
+              and es[0].get("shippedVersion") != V.entry(S[0], s1["id"]).get("shippedVersion"),
+              "first in line, the --solo change ships in a batch of its own, with a change waiting behind it")
+        (st_s3, _m), _o = said(RB.drive, D, holder="driver", poll_s=0)
+        check(st_s3 == "EMPTY" and V.entry(S[0], s4["id"]).get("state") == "shipped",
+              "the change behind it ships in the next batch")
 
         # 11. wiring
         check(V.exits(RB.main, ["drive"]) == 2 and V.exits(RB.main, ["lead", "--max", "few"]) == 2,
