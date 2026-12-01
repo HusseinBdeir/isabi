@@ -3579,7 +3579,16 @@ def _print_status(st: dict) -> None:
             where = f"LEFT OUT by {e.get('leftOutBy', '?')}: {e.get('note', '')}"
         elif e.get("state") == "shipped":
             ver = e.get("shippedVersion")
-            where = f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}; not collected by its session yet"
+            speed = e.get("speedCheck") if isinstance(e.get("speedCheck"), dict) else {}
+            if e.get("stopwatchClaim"):
+                # Not a change: the THEO host service's own claim on a commit it times after a deploy (see done).
+                where = (f"SPEED CHECK of the live build{(' v' + ver) if ver else ''}: {speed.get('state') or '?'} "
+                         "(the stopwatch that runs after a deploy; clears itself after a day)")
+            elif speed.get("state") in ("pending", "running"):
+                where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}; kept until the "
+                         "speed check that runs after the deploy has timed it")
+            else:
+                where = f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}; not collected by its session yet"
         elif e.get("state") != "waiting":
             where = "UNREADABLE"
         elif lock and b.get("lockId") == lock.get("lockId"):
