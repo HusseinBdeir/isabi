@@ -994,6 +994,15 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                              "--force only when the owner says so.")
         in_live_batch = bool(lock_sha) and (old.get("batch") or {}).get("lockId") == lock.get("lockId")
         unchanged = all((old.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
+        void = old.get("ticketVoid") if isinstance(old.get("ticketVoid"), dict) else {}
+        if ticket and not ticket.get("waived") and void and unchanged and old.get("state") == "waiting" and not old.get("ticket"):
+            t_at, v_at = RL._parse_iso(str(ticket.get("at") or "")), RL._parse_iso(str(void.get("at") or ""))
+            if t_at is None or (v_at is not None and t_at < v_at):
+                ticket = None
+                no_ticket_err = BatchError(
+                    f"no entry ticket: a preflight of these same commits failed after the one on record here ({_void_text(void)}). "
+                    f"Run it again, in the background: {_preflight_hint(parts, cleaned_gates)} and then this same command; "
+                    f"{old['id']} keeps its place.")
         if no_ticket_err is not None and not (old.get("state") == "waiting" and unchanged and old.get("ticket")
                                               and not (gates and (old.get("gates") or []) != cleaned_gates)):
             raise no_ticket_err
@@ -1012,6 +1021,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                 changes["solo"] = True
             if ticket and old.get("ticket") != ticket and not in_live_batch:
                 changes["ticket"] = ticket  # an entry that waited without one (joined before the rule) keeps its place
+                if old.get("ticketVoid"):
+                    changes["ticketVoid"] = None
             old = _set_fields(cwd, old["id"], changes, only_if=lambda e: e.get("state") == "waiting") or old
             _remember(cwd, old)
             if not quiet:
@@ -1199,9 +1210,11 @@ def poll_once(cwd: Path, entry_id: str, *, known: dict | None = None, free_for_s
     if e.get("state") != "waiting":
         return "GONE", f"{e['id']} cannot be read on the remote; leave --id {e['id']} and join again.", free
     if not _has_ticket(e) and not _parts_on_main(cwd, e, fetch=False):
-        return "WAITING", (f"{e['id']} has no entry ticket, so no batch takes it (its place in line is kept). Run, in the "
-                           f"background: {_preflight_hint(e, e.get('gates') or [])} and then the same ship or join command "
-                           "again."), free
+        void = e.get("ticketVoid") if isinstance(e.get("ticketVoid"), dict) else {}
+        lost = f" Its earlier ticket is void: a preflight of these same commits failed ({_void_text(void)})." if void else ""
+        return "WAITING", (f"{e['id']} has no entry ticket, so no batch takes it (its place in line is kept).{lost} Run, in "
+                           f"the background: {_preflight_hint(e, e.get('gates') or [])} and then the same ship or join "
+                           "command again."), free
     waiting = _waiting(line, keep=e["id"])
     pos = next(i for i, x in enumerate(waiting) if x["id"] == e["id"])
     if not free:
@@ -1222,6 +1235,15 @@ def poll_once(cwd: Path, entry_id: str, *, known: dict | None = None, free_for_s
     except RL.LockError:
         order = _hold_order(waiting)
     if not any(x["id"] == e["id"] for x in order):
+        lower = [x for x in waiting if not _has_ticket(x)]
+        try:
+            on_lower = bool(lower) and e["id"] in _built_on(cwd, app_root(cwd), [e], lower, fetch=False)
+        except RL.LockError:
+            on_lower = False
+        if on_lower:
+            return "WAITING", (f"{e['id']} is built on a change that has no entry ticket yet ({', '.join(x['id'] for x in lower)}; "
+                               "see status), so it waits with it: that change's commits would go live through this one. It "
+                               "is led once that change has its ticket."), free
         if not _held(e):
             return "WAITING", (f"{e['id']} shares unreleased commits with a change that is held (see status), so it waits with "
                                "it: led together once that hold ends, or once that change is fixed and joined again."), free
@@ -2564,7 +2586,10 @@ def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] 
         bound |= {e["id"] for g in _share_groups(cwd, app, waiting, fetch=fetch) if any(x["id"] in behind for x in g) for e in g}
     if no_ticket:
         bound |= _built_on(cwd, app, order, no_ticket, fetch=fetch)
-    return [e for e in order if e["id"] not in bound]
+    if not bound:
+        return order
+    # Judged again: a held change is never led alone, and what it was to ride beside may be what just fell away.
+    return _hold_order([e for e in order if e["id"] not in bound], company=company)
 
 
 def _solo_group_ids(cwd: Path, app: Path, waiting: list[dict]) -> tuple[list[list[dict]], set[str]]:
@@ -3311,6 +3336,12 @@ def _ticket_path(parts: dict) -> Path:
     return _store_dir(TICKET_DIR_ENV, "isabi-release-tickets") / f"{name}.json"
 
 
+def _void_text(void: dict) -> str:
+    """Who found what, for an entry whose ticket a failed preflight took away."""
+    return (f"on {void.get('pc') or '?'} at {void.get('at') or '?'}, by {void.get('by') or '?'}: "
+            f"{str(void.get('why') or 'a step failed')[:200]}")
+
+
 def _has_ticket(e: dict) -> bool:
     return not _tickets_on() or bool(e.get("ticket"))
 
@@ -3384,6 +3415,7 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
 
 PREFLIGHT_CLAIM = "preflight.pid"
 PREFLIGHT_CLAIM_BLANK_S = 10     # a claim that cannot be read and is older than this was left by a preflight cut off
+PREFLIGHT_CLAIM_MAX_H = 8        # no preflight runs this long: an older claim is stale even if its process number is in use
 _PREFLIGHT_CLAIM_SETTLE_S = 0.3
 
 
@@ -3414,9 +3446,12 @@ def _preflight_claim(root: Path) -> None:
             host, pid = _claim_owner(other)
             if (host, pid) == me:
                 return
-            if host == me[0] and pid and _pid_alive(pid):
+            since = RL._parse_iso(str(other.get("at") or ""))
+            too_old = since is not None and (RL._now() - since).total_seconds() > PREFLIGHT_CLAIM_MAX_H * 3600
+            if host == me[0] and pid and _pid_alive(pid) and not too_old:
                 raise BatchError(f"a preflight of these same commits is already running here (process {pid}, since "
-                                 f"{other.get('at', '?')}): let it finish; its result and ticket are the same.") from None
+                                 f"{other.get('at', '?')}): let it finish; its result and ticket are the same. (Its claim "
+                                 f"is {claim}: delete that file if no preflight is running.)") from None
             if not other:   # being written this instant by another preflight, or left empty by one that was cut off
                 try:
                     young = time.time() - claim.stat().st_mtime < PREFLIGHT_CLAIM_BLANK_S
@@ -3426,9 +3461,19 @@ def _preflight_claim(root: Path) -> None:
                     time.sleep(0.5)
                     continue
             try:
-                claim.unlink(missing_ok=True)   # left by a preflight that is gone
+                if _read_json_file(claim) == other:   # still the claim that was judged, not one made since
+                    claim.unlink(missing_ok=True)     # left by a preflight that is gone
             except OSError:
                 time.sleep(0.5)
+            continue
+        except (FileNotFoundError, PermissionError):
+            # The folder was cleared this instant by the preflight that just ended, or Windows has not finished
+            # removing its claim: made again, and asked again.
+            time.sleep(0.2)
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
             continue
         # Two preflights that cleared the same dead claim at the same instant: the later one's file is the one that
         # stays. Look again after a moment, and give way when the claim is no longer this process's.
@@ -3481,30 +3526,39 @@ def _preflight_cleanup(cwd: Path, app: Path, root: Path, *, keep_claim: bool = F
         pass
 
 
-def _void_entry_tickets(cwd: Path, parts: dict) -> str:
-    """A preflight of these commits has just failed or clashed: a change that waits in line with these same commits
-    loses the ticket an earlier preflight gave it. It keeps its place and is not led until a preflight passes (never
-    one in the batch being released, never the owner's --no-ticket). Returns what to add to the message; never raises."""
+def _void_entry_tickets(cwd: Path, parts: dict, *, by: str, why: str) -> str:
+    """A preflight of these commits has just failed a step: a change that waits in line with these same commits (both
+    halves the same) loses the ticket an earlier preflight gave it, and its entry says who found what, where
+    (`ticketVoid`): a ticket file older than that, still on another PC, does not bring the ticket back (join). It
+    keeps its place and is not led until a preflight passes. Never one in the batch being released (the lock is read
+    again for each), never the owner's --no-ticket, never for a merge clash (the line finds that itself, at no cost).
+    Returns what to add to the message; never raises."""
     if not _tickets_on():
         return ""
     try:
-        lock_sha, lock, line = read_state(cwd)
+        line = read_line(cwd)
     except (RL.LockError, OSError):
         return ""
-    live = str(lock.get("lockId") or "") if lock_sha else ""
 
     def mine(e: dict) -> bool:
         t = e.get("ticket") or {}
-        return (e.get("state") == "waiting" and bool(t) and not t.get("waived")
-                and not (live and (e.get("batch") or {}).get("lockId") == live)
-                and all((e.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site")))
+        if not (e.get("state") == "waiting" and bool(t) and not t.get("waived")
+                and all((e.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))):
+            return False
+        stamp = str((e.get("batch") or {}).get("lockId") or "")
+        if not stamp:
+            return True
+        try:   # read now, not before: a batch may have taken it since
+            lock_sha, lock = RL.read_remote_lock(cwd)
+        except (RL.LockError, OSError):
+            return False
+        return not (lock_sha and str(lock.get("lockId") or "") == stamp)
 
+    mark = {"at": RL._iso(RL._now()), "by": str(by)[:80], "pc": socket.gethostname(), "why": " ".join(str(why).split())[:240]}
     voided = []
     for e in line:
-        if not mine(e):
-            continue
         try:
-            if _set_fields(cwd, e["id"], {"ticket": None}, only_if=mine) is not None:
+            if mine(e) and _set_fields(cwd, e["id"], {"ticket": None, "ticketVoid": mark}, only_if=mine) is not None:
                 voided.append(e["id"])
         except (RL.LockError, OSError):
             pass
@@ -3648,8 +3702,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     finally:
         if not keep:
             _preflight_cleanup(cwd, app, root)
-    if state in ("FAILED", "CLASH"):
-        msg += _void_entry_tickets(cwd, parts)
+    if state == "FAILED":
+        msg += _void_entry_tickets(cwd, parts, by=holder, why=msg)
     return state, msg
 
 
@@ -5107,8 +5161,10 @@ def _print_status(st: dict) -> None:
         elif _is_stale(e):
             where = f"STALE: no sign of its session for {STALE_AFTER_MIN // 60} h; skipped until it joins again"
         elif not _has_ticket(e):
+            void = e.get("ticketVoid") if isinstance(e.get("ticketVoid"), dict) else {}
             where = ("waiting, NO ENTRY TICKET: not led until its session has run preflight for it and joined again "
-                     "(place kept): " + _preflight_hint(e, e.get("gates") or []))
+                     "(place kept): " + _preflight_hint(e, e.get("gates") or [])
+                     + (f" [its earlier ticket is void: a preflight failed {_void_text(void)}]" if void else ""))
         else:
             where = ("waiting" + (f" (its session is quiet: kept in line by {e['drivenBy']})" if e.get("drivenBy") else "")
                      + (" (--solo: ships in a batch of its own)" if e.get("solo") else "")

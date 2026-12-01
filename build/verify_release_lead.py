@@ -1653,18 +1653,56 @@ def main() -> int:  # noqa: PLR0915
             # a later preflight of the same commits that fails voids the ticket: the file, and the one on the entry
             fail.clear()
             tick(RB.PASS_MAX_AGE_H * 3600 + 60)   # the passes are too old to reuse: the suites run again
+            change(2, "tk_other")
+            pre(2, "tk_other")
+            tother = joined(2, "tk_other")
+            tk_bad_file = next(p for p in tk_dir.glob("*.json") if tbad["app"]["sha"] in p.name)
+            tk_bad_was = tk_bad_file.read_text(encoding="utf-8")
+            # in the batch being released: its ticket is not touched (the batch is being checked as a whole right now)
+            quiet(RB.take, D, holder="driver")
+            in_batch = [x["id"] for x in RB.read_line(S[0]) if x.get("batch")]
+            fail["main:desktop"] = 2
+            st_live, msg_live = pre(1, "tk_bad")
+            fail.clear()
+            check(st_live == "FAILED" and tbad["id"] in in_batch and tbad["id"] not in msg_live
+                  and bool(V.entry(S[0], tbad["id"]).get("ticket")) and not V.entry(S[0], tbad["id"]).get("ticketVoid"),
+                  "a failed preflight of commits that are in the batch being released leaves that entry's ticket alone")
+            quiet(RB.abort, D)
+            tk_bad_file.write_text(tk_bad_was, encoding="utf-8")
+            # the same commits under another branch name, joined on the owner's word
+            git(apps[0], "push", "-q", "origin", f"{tbad['app']['sha']}:refs/heads/wt/tk_bad_twin")
+            ttwin = quiet(RB.join, S[1], holder="session 2", summary="tk_bad twin", app_branch="wt/tk_bad_twin",
+                          no_ticket="owner: checked by hand")
+            tick()
             fail["main:desktop"] = 2
             st_bad3, msg_bad3 = pre(1, "tk_bad")
             fail.clear()
             e_bad3 = V.entry(S[0], tbad["id"])
             kind_b3, msg_b3 = raises(joined, 1, "tk_bad")
-            check(st_bad3 == "FAILED" and tbad["id"] in msg_bad3 and not [p for p in tk_dir.glob("*.json") if tbad["app"]["sha"] in p.name]
+            check(st_bad3 == "FAILED" and tbad["id"] in msg_bad3 and not tk_bad_file.exists()
                   and e_bad3.get("state") == "waiting" and not e_bad3.get("ticket") and not e_bad3.get("leftOutAt")
+                  and (e_bad3.get("ticketVoid") or {}).get("by") == "session 1" and "verify_mfg" in str((e_bad3.get("ticketVoid") or {}).get("why"))
                   and kind_b3 == "BatchError" and "no entry ticket" in msg_b3 and V.entry(S[0], tbad["id"]).get("state") == "waiting",
                   "a preflight of the same commits that now fails voids the ticket, on this PC and on the change already in "
                   "line: it keeps its place, is not led, and cannot join again until a preflight passes")
+            check(V.entry(S[0], tother["id"]).get("ticket") == tother.get("ticket") and tother["id"] not in msg_bad3
+                  and (V.entry(S[0], ttwin["id"]).get("ticket") or {}).get("waived") == "owner: checked by hand"
+                  and ttwin["id"] not in msg_bad3,
+                  "it voids nothing else: not the ticket of a change with other commits, not the owner's word on the same commits")
+            quiet(RB.leave, S[1], ttwin["id"])
+            state_v, msg_v, _free = RB.poll_once(S[0], tbad["id"])
+            _st_v, out_v = said(RB._print_status, RB.status(S[0]))
+            tk_bad_file.write_text(tk_bad_was, encoding="utf-8")   # as on another PC, which still has the older ticket
+            kind_b4, msg_b4 = raises(joined, 1, "tk_bad")
+            tk_bad_file.unlink()
+            check(state_v == "WAITING" and "earlier ticket is void" in msg_v and "session 1" in msg_v and "earlier ticket is void" in out_v
+                  and kind_b4 == "BatchError" and "failed after the one on record here" in msg_b4
+                  and not V.entry(S[0], tbad["id"]).get("ticket"),
+                  "the entry says who found what; a ticket older than that failure, still on another PC, does not bring it back")
+            tick()
             st_bad4, _m = pre(1, "tk_bad")
             tbad_again = joined(1, "tk_bad")
+            check(not tbad_again.get("ticketVoid"), "a new preflight that passes clears the mark")
             next(p for p in tk_dir.glob("*.json") if tbad["app"]["sha"] in p.name).unlink()   # as on another PC, or a day later
             kind_b5, _m5 = raises(joined, 1, "tk_bad", gates=("isabi-app: node build/verify_a.mjs",))
             tbad_kept = joined(1, "tk_bad")
@@ -1785,6 +1823,17 @@ def main() -> int:  # noqa: PLR0915
             tfree = joined(3, "tk_free")
             st_st, msg_st, _o = driven()
             e_base, e_top = V.entry(S[0], tbase["id"]), V.entry(S[0], ttop["id"])
+            state_top, msg_top, _free = RB.poll_once(S[1], ttop["id"])
+            check(state_top == "WAITING" and "built on a change that has no entry ticket yet" in msg_top and tbase["id"] in msg_top,
+                  "the session of the change built on it is told why it waits")
+            soon = RL._iso(RL._now() + dt.timedelta(hours=1))
+            fx = {"id": "x", "state": "waiting", "app": {"branch": "wt/x", "sha": "a" * 40}}
+            fy = {"id": "y", "state": "waiting", "app": {"branch": "wt/y", "sha": "a" * 40}, "ticket": {"at": "t"}}
+            fh = {"id": "h", "state": "waiting", "app": {"branch": "wt/h", "sha": "b" * 40}, "ticket": {"at": "t"},
+                  "hold": {"until": soon, "with": []}}
+            check(RB._hold_pick(D, D_app, [fx, fy, fh], fetch=False) == []
+                  and [x["id"] for x in RB._hold_pick(D, D_app, [fy, fh], fetch=False)] == ["y", "h"],
+                  "a held change is not led alone when the change it would ride beside waits for a ticketless one")
             check(st_st == "HELD" and "without an entry ticket" in msg_st and "built on one of those" in msg_st
                   and V.entry(S[0], tfree["id"]).get("state") == "shipped"
                   and e_base.get("state") == "waiting" and e_top.get("state") == "waiting" and bool(e_top.get("ticket"))
