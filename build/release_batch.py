@@ -194,7 +194,8 @@ PASS_MAX_AGE_H = 6                             # a pass older than this is not r
 PASS_STEPS = ("gates", "main", "sync")
 TICKETS_ENV = "ISABI_TICKETS"                  # "off": no ticket is asked for (the checks of the line; an emergency)
 TICKET_DIR_ENV = "ISABI_RELEASE_TICKETS_DIR"   # where tickets are kept (default ~/.theo/isabi-release-tickets)
-TICKET_MAX_BEHIND = 5                          # releases main may be ahead of the main a ticket's preflight ran on
+TICKET_MAX_BEHIND = 5
+TICKET_MAX_AGE_H = 24       # at the moment a change joins; a change already in line with its ticket keeps both                          # releases main may be ahead of the main a ticket's preflight ran on
 PREFLIGHT_DIR_ENV = "ISABI_PREFLIGHT_DIR"      # where preflight builds its throwaway trees (default ~/.theo/isabi-preflight)
 PREFLIGHT_LOG_DIR = "isabi-preflight-logs"     # in this worktree's git dir: one log per step of `preflight`
 LEAD_LOG_DIR = "isabi-release-lead-logs"   # in this worktree's git dir: one log per step of `lead`
@@ -967,7 +968,11 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         parts[kind] = {"branch": branch.removeprefix("origin/").removeprefix("refs/heads/"), "sha": sha}
     if not parts:
         raise BatchError("everything named is already on origin/main: nothing to release.")
-    ticket = _ticket_for_join(cwd, parts, cleaned_gates, no_ticket)   # raises when the change has none
+    ticket, no_ticket_err = None, None
+    try:
+        ticket = _ticket_for_join(cwd, parts, cleaned_gates, no_ticket)   # raises when the change has none
+    except BatchError as exc:
+        no_ticket_err = exc   # raised below, unless this change already waits in line with the ticket it joined with
     lock_sha, lock, line = read_state(cwd)
     joined_here = _local_json(cwd, JOINED_FILE)
     suspect = False
@@ -984,6 +989,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                              "--force only when the owner says so.")
         in_live_batch = bool(lock_sha) and (old.get("batch") or {}).get("lockId") == lock.get("lockId")
         unchanged = all((old.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
+        if no_ticket_err is not None and not (old.get("state") == "waiting" and unchanged and old.get("ticket")
+                                              and not (gates and (old.get("gates") or []) != cleaned_gates)):
+            raise no_ticket_err
         if old.get("state") == "waiting" and unchanged:
             changes = {"seenAt": RL._iso(RL._now())}
             own = _session_for_holder(holder)
@@ -1016,6 +1024,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
             old.get("state") == "waiting" and old.get("suspect") is True)
         solo = solo or (old.get("state") in ("waiting", "left_out") and old.get("solo") is True)
         _delete_entry(cwd, old)  # an older entry for the same branch (left out, or other commits): replaced
+    if no_ticket_err is not None:
+        raise no_ticket_err
     now = RL._now()
     entry = {
         "id": f"{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}",
@@ -1183,7 +1193,7 @@ def poll_once(cwd: Path, entry_id: str, *, known: dict | None = None, free_for_s
                             "Fix it (rebase onto origin/main), push, and join again."), free
     if e.get("state") != "waiting":
         return "GONE", f"{e['id']} cannot be read on the remote; leave --id {e['id']} and join again.", free
-    if not _has_ticket(e):
+    if not _has_ticket(e) and not _parts_on_main(cwd, e, fetch=False):
         return "WAITING", (f"{e['id']} has no entry ticket, so no batch takes it (its place in line is kept). Run, in the "
                            f"background: {_preflight_hint(e, e.get('gates') or [])} and then the same ship or join command "
                            "again."), free
@@ -2411,6 +2421,11 @@ def _expand_unreleased_riders(cwd: Path, app: Path, all_pool: list[dict], riders
     return notes
 
 
+# (repository, commit, origin/main) -> the commits of that commit that are not on that main. Both are fixed by their
+# hashes, so the answer never changes; a session that polls the line asks git once per waiting change, not every time.
+_UNRELEASED_MEMO: dict[tuple[str, str, str], frozenset[str]] = {}
+
+
 def _share_groups(cwd: Path, app: Path, entries: list[dict], *, fetch: bool = False) -> list[list[dict]]:
     """`entries` (line order) as groups, in line order: changes that share unreleased commits are one group, because
     they ship or wait together (see _pick_batch); every other change is a group of its own. `fetch`: the branches
@@ -2423,13 +2438,23 @@ def _share_groups(cwd: Path, app: Path, entries: list[dict], *, fetch: bool = Fa
             _fetch_branches(repo, [(e.get(kind) or {}).get("branch", "") for e in entries if (e.get(kind) or {}).get("sha")])
     none: frozenset[str] = frozenset()
     own: dict[str, dict[str, frozenset[str]]] = {}
+    mains = {kind: _run(["rev-parse", f"{RL.REMOTE}/main"], repo, check=False).stdout.decode("utf-8", errors="replace").strip()
+             for kind, repo in repos.items()}
     for e in entries:
         own[e["id"]] = {}
         for kind, repo in repos.items():
             sha = (e.get(kind) or {}).get("sha")
             if sha:
-                r = _run(["rev-list", sha, "--not", f"{RL.REMOTE}/main"], repo, check=False)
-                own[e["id"]][kind] = frozenset(r.stdout.decode("utf-8", errors="replace").split()) if r.returncode == 0 else none
+                memo_key = (str(repo), str(sha), mains[kind])
+                if not mains[kind] or memo_key not in _UNRELEASED_MEMO:
+                    r = _run(["rev-list", sha, "--not", f"{RL.REMOTE}/main"], repo, check=False)
+                    if r.returncode != 0:   # a commit not known here yet: asked again next time
+                        own[e["id"]][kind] = none
+                        continue
+                    if len(_UNRELEASED_MEMO) > 4000:
+                        _UNRELEASED_MEMO.clear()
+                    _UNRELEASED_MEMO[memo_key] = frozenset(r.stdout.decode("utf-8", errors="replace").split())
+                own[e["id"]][kind] = _UNRELEASED_MEMO[memo_key]
     groups: list[list[dict]] = []
     for e in entries:
         mine = own[e["id"]]
@@ -2479,10 +2504,12 @@ def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] 
     live through it while its own entry is still held. No git work at all while no held change is left behind.
     `fetch` False: only with the commits this worktree already knows (a session that polls every few seconds must not
     fetch every time; the take that follows looks again with a fetch, before it takes the lock)."""
-    waiting = [e for e in waiting if _has_ticket(e)]  # no entry ticket: it waits where it is until its session has one
-    order = _hold_order(waiting, company=company)
+    # No entry ticket: it waits where it is until its session has one, and, like a held change left behind, so does
+    # every change that shares unreleased commits with it (its commits would go live through that one, unchecked).
+    no_ticket = {e["id"] for e in waiting if not _has_ticket(e)}
+    order = _hold_order([e for e in waiting if e["id"] not in no_ticket], company=company)
     taken = {e["id"] for e in order}
-    behind = {e["id"] for e in waiting if _held(e) and e["id"] not in taken}
+    behind = {e["id"] for e in waiting if (_held(e) and e["id"] not in taken) or e["id"] in no_ticket}
     if not behind or not order:
         return order
     bound = {e["id"] for g in _share_groups(cwd, app, waiting, fetch=fetch) if any(x["id"] in behind for x in g) for e in g}
@@ -3081,8 +3108,9 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
 # is the one test of how the changes behave together, which is all the line still has to find out.
 #
 # Rules to keep: (1) a pass is for two trees, never for a branch, an entry or a lock; nothing is kept for a dirty
-# tree; (2) sync_app.py is never skipped, only its gates (it builds app/); the post-sync gates and the deploy's own
-# checks always run; (3) a pass is reused for PASS_MAX_AGE_H hours, because a few gates read things outside the trees
+# tree, a tree with a file git does not know, or a run whose environment skips checks (_pass_env_clean); the trees
+# are read again when a step ends, and a pass is kept only if they are still the same; (2) sync_app.py is never
+# skipped, only its gates (it builds app/: --gates-passed); the post-sync gates and the deploy's own checks always run; (3) a pass is reused for PASS_MAX_AGE_H hours, because a few gates read things outside the trees
 # (the clock, the vault); (4) a ticket is for exact commits: a new push needs a new preflight; it is refused when main
 # has moved more than TICKET_MAX_BEHIND releases since; (5) a change with no ticket is never led, and never left out
 # for it either: it waits, its place kept, until its session joins it again with one; (6) --no-ticket "<reason>" is
@@ -3119,7 +3147,11 @@ def _key_dirty(repo: Path, *, site: bool) -> list[str]:
     """Tracked files changed in the tree, beyond what a release itself writes there: sync_app.py's output in isabi
     (app/ and deployed_shell.js) and compiled Python files a gate leaves behind."""
     out = []
-    for ln in _dirty(repo):
+    # A file git does not know counts too: sync_app.py copies whatever is in the isabi-app folders, known or not, and
+    # a preflight's clean trees never had it.
+    for ln in _out(["status", "--porcelain", "--untracked-files=all"], repo).splitlines():
+        if not ln.strip():
+            continue
         path = ln[3:].strip().strip('"').replace("\\", "/")
         if "__pycache__/" in path or path.endswith(".pyc"):
             continue
@@ -3141,6 +3173,37 @@ def _trees_key(cwd: Path, app: Path) -> tuple[str, dict]:
     if not (re.fullmatch(r"[0-9a-f]{40,64}", trees["app"]) and re.fullmatch(r"[0-9a-f]{40,64}", trees["site"])):
         return "", {}
     return hashlib.sha256(f"v1\napp {trees['app']}\nsite {trees['site']}\n".encode("utf-8")).hexdigest()[:40], trees
+
+
+_PASS_SKIP_ENVS = ("ISABI_SKIP_RELEASE_GATES", "ISABI_SKIP_I18N_AUDIT")
+
+
+def _pass_env_clean(app: Path) -> bool:
+    """May a step run from this shell be kept, or reused, as a pass? Not when the shell tells sync_app.py to skip
+    checks, nor when it points sync_app.py at another isabi-app folder than the batch's own: the step would exit 0
+    without having checked these trees."""
+    if any((os.environ.get(k) or "").strip() == "1" for k in _PASS_SKIP_ENVS):
+        return False
+    src = (os.environ.get("ISABI_APP_SRC") or "").strip()
+    if src:
+        try:
+            return Path(src).resolve() == Path(app).resolve()
+        except OSError:
+            return False
+    return True
+
+
+def _keep_pass(cwd: Path, app: Path, key: str, trees: dict, unit_key: str, *, secs: float, by: str) -> bool:
+    """_record_pass, once the two trees have been read again and are still the ones the step started on (a gate
+    that rewrote a file ran the steps after it on other contents), and never a sync while a gate is set aside."""
+    if not key:
+        return False
+    if unit_key == "sync" and GSA.load():
+        return False
+    if _trees_key(cwd, app)[0] != key:
+        return False
+    _record_pass(key, trees, unit_key, secs=secs, by=by)
+    return True
 
 
 def _load_passes(key: str) -> dict[str, dict]:
@@ -3237,10 +3300,15 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
         RL._fetch_main(repo)
         if not RL._in(repo, sha, f"{RL.REMOTE}/main"):
             raise refuse("its preflight ran on a main that is not part of main any more")
+    at = RL._parse_iso(str(t.get("at") or ""))
+    age_h = (RL._now() - at).total_seconds() / 3600 if at is not None else -1.0
+    if not 0 <= age_h <= TICKET_MAX_AGE_H:
+        raise refuse(f"its preflight is more than {TICKET_MAX_AGE_H} hours old" if age_h >= 0 else "its preflight has no date")
     now_shell = shell_ver_of(_blob(app, f"{RL.REMOTE}/main:sw.js")) if app is not None else ""
     then_shell = str(t.get("mainShell") or "")
-    if now_shell and then_shell and _RE_VERSION.match(now_shell) and _RE_VERSION.match(then_shell) \
-            and _vt(now_shell)[:-1] == _vt(then_shell)[:-1]:
+    if now_shell and then_shell and _RE_VERSION.match(now_shell) and _RE_VERSION.match(then_shell):
+        if _vt(now_shell)[:-1] != _vt(then_shell)[:-1]:
+            raise refuse(f"main is on another version line since its preflight (v{then_shell} to v{now_shell})")
         behind = _vt(now_shell)[-1] - _vt(then_shell)[-1]
         if behind > TICKET_MAX_BEHIND:
             raise refuse(f"main has moved {behind} releases since its preflight (v{then_shell} to v{now_shell}; more than "
@@ -3255,17 +3323,31 @@ def _preflight_sandbox(cwd: Path, app: Path, slug: str) -> tuple[Path, Path, Pat
     root = _store_dir(PREFLIGHT_DIR_ENV, "isabi-preflight") / slug
     wt_site, wt_app = root / "isabi", root / "isabi-app"
     claim = root / "preflight.pid"
-    other = _read_json_file(claim)
-    try:
-        other_pid = int(other.get("pid") or 0)
-    except (TypeError, ValueError):
-        other_pid = 0
-    if other.get("host") == socket.gethostname() and other_pid not in (0, os.getpid()) and _pid_alive(other_pid):
-        raise BatchError(f"a preflight of these same commits is already running here (process {other_pid}, since "
-                         f"{other.get('at', '?')}): let it finish; its result and ticket are the same.")
-    _preflight_cleanup(cwd, app, root)
     root.mkdir(parents=True, exist_ok=True)
-    _write_json_atomic(claim, {"pid": os.getpid(), "host": socket.gethostname(), "at": RL._iso(RL._now())})
+    mine = json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "at": RL._iso(RL._now())})
+    for attempt in (1, 2, 3):
+        try:   # made only if it is not there: of two preflights started together, one gets it
+            with open(claim, "x", encoding="utf-8") as fh:
+                fh.write(mine + "\n")
+            break
+        except FileExistsError:
+            other = _read_json_file(claim)
+            try:
+                other_pid = int(other.get("pid") or 0)
+            except (TypeError, ValueError):
+                other_pid = 0
+            if not other and attempt < 3:   # being written this instant by the other one
+                time.sleep(0.5)
+                continue
+            if other_pid == os.getpid():
+                break
+            if other.get("host") == socket.gethostname() and other_pid and _pid_alive(other_pid):
+                raise BatchError(f"a preflight of these same commits is already running here (process {other_pid}, since "
+                                 f"{other.get('at', '?')}): let it finish; its result and ticket are the same.") from None
+            if attempt == 3:
+                raise BatchError(f"cannot take the preflight folder {root} (its claim file {claim} is in the way)") from None
+            claim.unlink(missing_ok=True)   # left by a preflight that was cut off
+    _preflight_cleanup(cwd, app, root, keep_claim=True)
     for repo in (cwd, app):
         RL._fetch_main(repo)
     # --force: a pair left registered by a preflight that was cut off, whose folder is gone, may be made again.
@@ -3274,12 +3356,14 @@ def _preflight_sandbox(cwd: Path, app: Path, slug: str) -> tuple[Path, Path, Pat
     return root, wt_site, wt_app
 
 
-def _preflight_cleanup(cwd: Path, app: Path, root: Path) -> None:
+def _preflight_cleanup(cwd: Path, app: Path, root: Path, *, keep_claim: bool = False) -> None:
     """Remove a preflight's two worktrees. They hold no links to anything outside themselves, so removing them
     removes nothing else."""
     for repo, wt in ((cwd, root / "isabi"), (app, root / "isabi-app")):
         if wt.exists():
             _run(["worktree", "remove", "--force", str(wt)], repo, check=False, timeout=300)
+    if keep_claim:
+        return
     try:
         (root / "preflight.pid").unlink(missing_ok=True)
         if root.exists() and not any(root.iterdir()):
@@ -3322,6 +3406,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     slug = re.sub(r"[^A-Za-z0-9]+", "-", (parts.get("app") or parts.get("site"))["branch"]).strip("-")[:40] or "change"
     slug += "-" + hashlib.sha256("|".join(str((parts.get(k) or {}).get("sha")) for k in ("app", "site")).encode()).hexdigest()[:8]
     root, wt_site, wt_app = _preflight_sandbox(cwd, app, slug)
+    # The ticket these commits had is void from here: a preflight that now fails, or clashes with a main that has
+    # moved, must not leave the older pass standing. (After the claim: never under a preflight that is running.)
+    _ticket_path(parts).unlink(missing_ok=True)
     logs = RL.git_dir(cwd) / PREFLIGHT_LOG_DIR
     logs.mkdir(exist_ok=True)
     try:
@@ -3350,6 +3437,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         tkey, trees = _trees_key(wt_site, wt_app)
         have = _load_passes(tkey) if _passes_on() else {}
         env = _lead_env(holder)
+        for k in _PASS_SKIP_ENVS:                       # a preflight is a check: this shell's shortcuts do not apply to it
+            env.pop(k, None)
         env.pop("ISABI_BROWSER_SLOT_PRIORITY", None)   # a preflight is nobody's release: its suites wait their turn
         env["ISABI_APP_SRC"] = str(wt_app)              # sync_app.py reads this pair, whatever this shell's own setting says
         tag = slug[:48]
@@ -3400,8 +3489,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             if left_out:
                 say(f"[preflight] not run, set aside while they fail on main: {', '.join(left_out)} (so this pass of "
                     "sync_app.py is not kept for a batch to reuse)")
-            elif _passes_on():
-                _record_pass(tkey, trees, key, secs=secs, by=holder)
+            elif _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, key, secs=secs, by=holder):
+                say(f"[preflight] note: {label} passed, but the trees are not as they were when it started (a check "
+                    "wrote into them), so this pass is not kept for a batch to reuse")
         ticket = {"v": 1, "app": str((parts.get("app") or {}).get("sha") or ""), "site": str((parts.get("site") or {}).get("sha") or ""),
                   "main": main, "mainShell": base_ver, "key": tkey, "trees": trees, "units": ran, "level": level,
                   "gates": cleaned_gates, "at": RL._iso(RL._now()), "by": holder, "pc": socket.gethostname()}
@@ -3725,6 +3815,14 @@ def _gate_alone(cwd: Path, app: Path, repo_k: str, rel_k: str, *, holder: str, t
     return ("pass" if rc == 0 else "skip" if rc in (-2, -9) else "fail"), log
 
 
+def _sync_takes_gates_passed(cwd: Path) -> bool:
+    """Does the sync_app.py of this batch know --gates-passed? One that does not runs every gate again."""
+    try:
+        return '"--gates-passed"' in (cwd / "build" / "sync_app.py").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
 def _lead_env(holder: str) -> dict:
     """The environment of every command a release leader runs."""
     # PYTHONUNBUFFERED: a step's stdout and stderr reach its log in the order they were written, so the ERROR line
@@ -3896,7 +3994,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     # Passes kept by content (see "entry tickets"): a step that already passed on exactly these two trees, here or in
     # a preflight, is not run again. sync_app.py still runs, because it also builds app/: only its gates are left out.
     tkey, trees = ("", {})
-    if _passes_on() and "commit" not in st["done"]:
+    if _passes_on() and "commit" not in st["done"] and _pass_env_clean(app):
         tkey, trees = _trees_key(cwd, app)
     if tkey and not from_step and not (batch.get("probe") or {}).get("peeled"):
         have = _load_passes(tkey)
@@ -3908,10 +4006,11 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 st["done"].append(u["key"])
                 st["secs"][u["key"]] = 0.0
                 reused.append(u["key"])
-            elif u["key"] == "sync":
-                u["argv"] = [sys.executable, "build/sync_app.py", "--skip-release-gates", "--skip-speed-gate",
+            elif u["key"] == "sync" and _sync_takes_gates_passed(cwd):
+                # --gates-passed, not --skip-release-gates: the two gates on the bundle this run writes still run.
+                u["argv"] = [sys.executable, "build/sync_app.py", "--gates-passed",
                              f"every gate passed on these same trees at {have['sync'].get('at')}"]
-                u["label"] = "python build/sync_app.py (copy only: its gates passed on these same trees)"
+                u["label"] = "python build/sync_app.py (copy and the gates on the bundle: its other gates passed on these same trees)"
                 u["gates_reused"] = True
                 reused.append("sync")
         if reused:
@@ -4036,7 +4135,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         st["secs"][key] = secs
         if (tkey and unit["step"] in PASS_STEPS and not unit.get("probe_gate") and not unit.get("gates_reused")
                 and not (key == "sync" and st.get("setAsideGates"))):
-            _record_pass(tkey, trees, key, secs=secs, by=str(batch.get("holder") or holder or ""))
+            _keep_pass(cwd, app, tkey, trees, key, secs=secs, by=str(batch.get("holder") or holder or ""))
         if key != "done":
             _write_local_json(cwd, LEAD_FILE, st)
             say(f"[lead] PASS {label} ({secs:.0f}s{', on try ' + str(tries) if tries > 1 else ''}{'; ' + note if note else ''})")
@@ -4304,7 +4403,7 @@ def _recheck_gates_set_aside(cwd: Path, app: Path, say) -> None:
                 GSA.remove(gate_id)
                 say(f"[drive] {gate_id} passes on main again: no longer set aside, it runs in every sync from now on")
                 _log_event("gate_back", {"holder": "", "entries": []}, gate=gate_id)
-            elif verdict == "fail":
+            else:   # it fails still, or could not be run now (the browser slot was busy): next when main moves
                 GSA.add(gate_id, why=live[gate_id].get("why") or "", by=live[gate_id].get("by") or "", main=now)
     except (RL.LockError, OSError, ValueError, TypeError, subprocess.SubprocessError):
         return
@@ -4688,10 +4787,12 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                 if not _hold_pick(cwd, app, waiting):
                     until = min((str((e.get("hold") or {}).get("until") or "") for e in waiting if _held(e)), default="?")
                     unticketed = [e for e in waiting if not _has_ticket(e)]
-                    if unticketed and len(unticketed) == len(waiting):
-                        return "HELD", (f"{len(waiting)} waiting, none can be led now: none has its entry ticket yet (each "
-                                        "session runs python build/release_batch.py preflight for its change, then joins "
-                                        f"again; places are kept; see status). {tally()}.")
+                    if unticketed and not any(_held(e) for e in waiting):
+                        rest = ("" if len(unticketed) == len(waiting) else
+                                "; the others are built on one of those and wait with it")
+                        return "HELD", (f"{len(waiting)} waiting, none can be led now: {len(unticketed)} without an entry "
+                                        "ticket yet (each session runs python build/release_batch.py preflight for its "
+                                        f"change, then joins again; places are kept; see status){rest}. {tally()}.")
                     return "HELD", (f"{len(waiting)} waiting, none can be led now: held changes (each failed a shared check "
                                     "twice with nothing to compare it with; nobody was left out; see status) and any change "
                                     f"built on one wait until another change joins, or {until} at the latest. {tally()}.")

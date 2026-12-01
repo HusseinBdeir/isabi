@@ -576,5 +576,75 @@ if os.path.isfile(real_gate):
 else:
     print("skip 9 no isabi-app tree beside this one: the gate's own flags are not checked here")
 
+# 10. --gates-passed (release_batch.py lead, when every gate already passed on exactly these trees): RELEASE_GATES and
+# the speed gate are not run again, and the two gates on the bundle this run writes still are. --skip-release-gates
+# leaves those two out as well, which is why a lead never uses it for this.
+check(sa.parse_cli_args(["--gates-passed", " passed at 10:00 "]).gates_passed == "passed at 10:00"
+      and sa.parse_cli_args([]).gates_passed is None, "10 --gates-passed takes a reason")
+try:
+    with contextlib.redirect_stderr(io.StringIO()):
+        sa.parse_cli_args(["--gates-passed", "  "])
+    blank_refused = False
+except SystemExit:
+    blank_refused = True
+check(blank_refused, "10 --gates-passed without a reason is refused")
+check("gates_passed=args.gates_passed" in inspect.getsource(sa.main), "10 main passes --gates-passed through to sync_command_app")
+
+
+def _sync_run_10(env_skip: bool, **kw) -> dict:
+    """sync_command_app on a stand-in pair of folders: which gates it ran before the copy, and which after."""
+    seen = {"release": None, "speed": None, "post": [], "copied": -1}
+    names = ("APP_SRC_ROOT", "APP_OUT", "ISABI_ROOT", "verify_shell_version_parity", "verify_seed_manifest_parity",
+             "rederive_deployed_shell_ver", "write_deployed_shell_ver", "run_release_gates", "run_speed_gate", "_run_gate",
+             "write_sync_telemetry")
+    orig = {n: getattr(sa, n) for n in names}
+    saved_env = os.environ.get("ISABI_SKIP_RELEASE_GATES")
+    with tempfile.TemporaryDirectory() as td:
+        src, site = os.path.join(td, "isabi-app"), os.path.join(td, "isabi")
+        os.makedirs(os.path.join(src, "js"))
+        os.makedirs(site)
+        for rel in ("sw.js", "index.html", os.path.join("js", "app.js")):
+            with open(os.path.join(src, rel), "w", encoding="utf-8") as fh:
+                fh.write("// x\n")
+        try:
+            sa.APP_SRC_ROOT, sa.APP_OUT, sa.ISABI_ROOT = src, os.path.join(site, "app"), site
+            sa.verify_shell_version_parity = lambda: "1.2.3"
+            sa.verify_seed_manifest_parity = lambda *_a, **_k: {"coreHash": "c", "recordsHash": "r", "industriesHash": "i"}
+            sa.rederive_deployed_shell_ver = lambda: ("1.2.3", False)
+            sa.write_deployed_shell_ver = lambda _v: False
+            sa.run_release_gates = lambda **k: seen.__setitem__("release", bool(k.get("skip_release_gates")))
+            sa.run_speed_gate = lambda **k: seen.__setitem__("speed", k.get("skip_reason"))
+            sa._run_gate = lambda repo, rel, *_a, **_k: seen["post"].append(f"{repo}/{rel}")
+            sa.write_sync_telemetry = lambda _doc: None
+            if env_skip:
+                os.environ["ISABI_SKIP_RELEASE_GATES"] = "1"
+            else:
+                os.environ.pop("ISABI_SKIP_RELEASE_GATES", None)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                seen["copied"] = sa.sync_command_app(skip_i18n_audit=True, **kw)
+        finally:
+            for n, v in orig.items():
+                setattr(sa, n, v)
+            if saved_env is None:
+                os.environ.pop("ISABI_SKIP_RELEASE_GATES", None)
+            else:
+                os.environ["ISABI_SKIP_RELEASE_GATES"] = saved_env
+    return seen
+
+
+POST_10 = ["isabi/build/verify_deployed_shell.py", "isabi/build/verify_min_shell_parity.py"]
+plain_10 = _sync_run_10(False)
+check(plain_10["release"] is False and not plain_10["speed"] and plain_10["post"] == POST_10 and plain_10["copied"] >= 1,
+      "10 a plain sync runs RELEASE_GATES, the speed gate, the copy, then the two gates on the bundle", repr(plain_10))
+passed_10 = _sync_run_10(False, gates_passed="passed on these trees at 10:00")
+check(passed_10["release"] is True and passed_10["speed"] == "passed on these trees at 10:00" and passed_10["post"] == POST_10
+      and passed_10["copied"] >= 1,
+      "10 --gates-passed leaves RELEASE_GATES and the speed gate out and still runs the two gates on the bundle", repr(passed_10))
+passed_env_10 = _sync_run_10(True, gates_passed="passed on these trees at 10:00")
+check(passed_env_10["post"] == POST_10, "10 with --gates-passed the bundle is checked whatever ISABI_SKIP_RELEASE_GATES says", repr(passed_env_10))
+skipped_10 = _sync_run_10(False, skip_release_gates=True)
+check(skipped_10["release"] is True and skipped_10["post"] == [],
+      "10 --skip-release-gates still leaves the gates on the bundle out too (by hand only; a lead never passes it)", repr(skipped_10))
+
 print(f"\nverify_speed_gate_wiring: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

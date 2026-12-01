@@ -1359,6 +1359,45 @@ def main() -> int:  # noqa: PLR0915
         check(st_pc == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (i1, i2, i3)),
               "and the three ship")
 
+        # 12s-2b. the same through drive --auto-drop: a change alone in its batch, a sync gate that fails by itself on
+        # the batch and on main alone. Not on the short list: main is red, the driver stops, nobody is left out, nothing
+        # is set aside. On the short list: the gate is set aside, the batch is led again and ships.
+        ISO_G = "isabi/build/verify_iso.py"
+
+        def main_fails_gate(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            if unit["key"] == iso_alone:
+                return 1
+            if unit["key"] == "sync" and ISO_G not in GSA.load():   # sync_app.py leaves a gate that is set aside out
+                log.write_text(iso_line, encoding="utf-8")
+                return 1
+            return rc
+
+        real_may = GSA.MAY_SET_ASIDE
+        sa1 = join(1, "sa_one")
+        tick()
+        l_nv = log_len()
+        st_nv, msg_nv, out_nv = driven(main_fails_gate)
+        e_sa1 = V.entry(S[0], sa1["id"])
+        check(st_nv == "FAILED" and "fails on main itself" in msg_nv and red_file.exists() and GSA.load() == {}
+              and "gate_set_aside" not in events(l_nv) and "main_red" in events(l_nv) and "SET ASIDE" not in out_nv
+              and e_sa1.get("state") == "waiting" and not e_sa1.get("leftOutAt") and RL.read_remote_lock(S[0]) == ("", {}),
+              "driven: a gate that is not on the short list and fails on main stops the line as before; it is never set aside")
+        tick(RB.MAIN_RED_HOLD_MIN * 60 + 60)
+        GSA.MAY_SET_ASIDE = real_may | {ISO_G}
+        try:
+            l_ok, n_ok = log_len(), len(calls)
+            st_ok, _msg, out_ok = driven(main_fails_gate)
+            live_ok = GSA.load()
+            check(st_ok == "EMPTY" and V.entry(S[0], sa1["id"]).get("state") == "shipped" and set(live_ok) == {ISO_G}
+                  and "gate_set_aside" in events(l_ok) and "left_out" not in events(l_ok) and "SET ASIDE" in out_ok
+                  and keys(n_ok).count(iso_alone) == 3 and not red_file.exists(),
+                  "driven: a gate on the short list that fails on the batch and twice on main alone is set aside; the batch "
+                  "is led again without it and ships, and nobody is left out")
+        finally:
+            GSA.remove(ISO_G)
+            GSA.MAY_SET_ASIDE = real_may
+
         # 12s-3. entry tickets and passes kept by content (owner 2026-12-01): a change joins only after it passed the main
         # suite by itself on current main (preflight: no lock, nothing joined, nothing deployed); a batch that is that
         # same change on that same main does not run those steps again; a batch of several runs everything.
@@ -1366,6 +1405,14 @@ def main() -> int:  # noqa: PLR0915
         os.environ[RB.PASSES_ENV] = "on"
         pf_root = pathlib.Path(os.environ[RB.PREFLIGHT_DIR_ENV])
         tk_dir = pathlib.Path(os.environ[RB.TICKET_DIR_ENV])
+        pass_dir = pathlib.Path(os.environ[RB.PASS_DIR_ENV])
+        real_takes = RB._sync_takes_gates_passed
+        RB._sync_takes_gates_passed = lambda _cwd: True   # the stand-in trees hold no sync_app.py of their own
+
+        def sync_passes() -> int:
+            """How many pairs of trees have a pass of sync_app.py on record."""
+            return sum(1 for p in pass_dir.glob("*.json") if "sync" in (json.loads(p.read_text(encoding="utf-8")).get("units") or {}))
+
         try:
             def change(i: int, name: str) -> None:
                 V.feature(apps[i - 1], f"wt/{name}", {f"js/{name}.js": f"{name}\n"})
@@ -1437,21 +1484,172 @@ def main() -> int:  # noqa: PLR0915
             n_fl = len(calls)
             st_fl, _m, _o = driven(note_sync)
             check(st_fl == "EMPTY" and V.entry(S[0], tf["id"]).get("state") == "shipped" and not [k for k in keys(n_fl) if k.startswith("main:")]
-                  and len(seen_sync) == 1 and "--skip-release-gates" in seen_sync[0] and "--skip-speed-gate" in seen_sync[0]
-                  and "sync" in (last_ship().get("reused") or []),
-                  "after a full preflight the batch runs sync_app.py for its copy only: its gates passed on these same trees")
+                  and len(seen_sync) == 1 and seen_sync[0][2] == "--gates-passed" and len(seen_sync[0]) == 4
+                  and "--skip-release-gates" not in seen_sync[0] and "sync" in (last_ship().get("reused") or []),
+                  "after a full preflight the batch runs sync_app.py with --gates-passed (the copy and the gates on the bundle), "
+                  "never --skip-release-gates, which would leave the deployed bundle unchecked")
+            change(3, "tk_full2")
+            pre(3, "tk_full2", full=True)
+            tf2 = joined(3, "tk_full2")
+            seen_sync.clear()
+            RB._sync_takes_gates_passed = lambda _cwd: False
+            try:
+                st_f2, _m, _o = driven(note_sync)
+            finally:
+                RB._sync_takes_gates_passed = lambda _cwd: True
+            check(st_f2 == "EMPTY" and V.entry(S[0], tf2["id"]).get("state") == "shipped" and len(seen_sync) == 1
+                  and len(seen_sync[0]) == 2 and "sync" not in (last_ship().get("reused") or []),
+                  "a batch whose sync_app.py does not know --gates-passed runs every gate again")
+            src_rb = (BUILD / "release_batch.py").read_text(encoding="utf-8")
+            check(real_takes(BUILD.parent) is True and src_rb.count('"--skip-release-gates"') == 0,
+                  "this tree's sync_app.py knows --gates-passed, and release_batch.py never passes --skip-release-gates")
+
+            # a pass is never kept from a run that left checks out: a gate set aside, a shell that skips gates
+            def sync_notes_a_gate_aside(unit, log, env, cwd):
+                rc = fake_exec(unit, log, env, cwd)
+                if unit["key"] == "sync" and env.get(RB.SYNC_TELEMETRY_ENV):
+                    pathlib.Path(env[RB.SYNC_TELEMETRY_ENV]).write_text(json.dumps({"syncTiers": {"unit": 1.0}, "setAsideGates": [MAY_G]}), encoding="utf-8")
+                return rc
+
+            def led(name: str, runner=None) -> tuple[int, list[str]]:
+                """One change with its ticket, led alone: (passes of sync_app.py on record after, the steps that ran)."""
+                change(1, name)
+                pre(1, name)
+                t_led = joined(1, name)
+                n_led = len(calls)
+                st_led, _m_led, _o_led = driven(runner)
+                assert st_led == "EMPTY" and V.entry(S[0], t_led["id"]).get("state") == "shipped", (name, st_led)
+                return sync_passes(), keys(n_led)
+
+            p0 = sync_passes()
+            p1, k1 = led("tk_keep")
+            p2, _k = led("tk_aside", sync_notes_a_gate_aside)
+            GSA.add(MAY_G, why="test", main={"site": RB._out(["rev-parse", "origin/main"], D), "app": RB._out(["rev-parse", "origin/main"], D_app)})
+            try:
+                p3, _k = led("tk_aside2")
+            finally:
+                GSA.remove(MAY_G)
+            check(p1 == p0 + 1 and "main:desktop" not in k1,
+                  "a sync that ran every gate is kept as a pass for its trees (a lead cut off after it carries on from there)")
+            check(p2 == p1 and p3 == p1,
+                  "a sync that left a gate out is never kept as a pass: not when its notes say so, not while any gate is set aside")
+            os.environ["ISABI_SKIP_RELEASE_GATES"] = "1"
+            try:
+                clean_skip = RB._pass_env_clean(D_app)
+                p4, k4 = led("tk_skipenv")
+            finally:
+                os.environ.pop("ISABI_SKIP_RELEASE_GATES", None)
+            saved_src = os.environ.get("ISABI_APP_SRC")
+            try:
+                os.environ["ISABI_APP_SRC"] = str(apps[1])
+                clean_other = RB._pass_env_clean(D_app)
+                os.environ["ISABI_APP_SRC"] = str(D_app)
+                clean_same = RB._pass_env_clean(D_app)
+            finally:
+                os.environ.pop("ISABI_APP_SRC", None) if saved_src is None else os.environ.update(ISABI_APP_SRC=saved_src)
+            check(clean_skip is False and p4 == p1 and k4.count("main:desktop") == 1 and clean_other is False and clean_same is True,
+                  "a shell that tells sync_app.py to skip gates, or points it at another isabi-app, neither reuses a pass nor leaves one")
+            seen_env: list[str | None] = []
+
+            def env_spy(unit, log, env, cwd):
+                seen_env.append(env.get("ISABI_SKIP_RELEASE_GATES"))
+                return fake_exec(unit, log, env, cwd)
+
+            change(2, "tk_envpf")
+            os.environ["ISABI_SKIP_RELEASE_GATES"] = "1"
+            RB._lead_exec = env_spy
+            try:
+                st_ev, _m = pre(2, "tk_envpf", full=True)
+            finally:
+                RB._lead_exec = fake_exec
+                os.environ.pop("ISABI_SKIP_RELEASE_GATES", None)
+            check(st_ev == "PASSED" and len(seen_env) == 4 and set(seen_env) == {None},
+                  "a preflight never hands this shell's skip switches to the steps it runs")
+            tev = joined(2, "tk_envpf")
+
+            # a file a check wrote into the tree: the steps after it ran on other contents, so nothing is kept for them
+            def gate_writes_file(unit, log, env, cwd):
+                rc = fake_exec(unit, log, env, cwd)
+                if unit["key"] == "main:desktop":
+                    put(cwd.parent / "isabi-app" / "js" / "left_by_a_check.js", "x\n")
+                return rc
+
+            change(3, "tk_wrote")
+            RB._lead_exec = gate_writes_file
+            try:
+                st_wr, _m = pre(3, "tk_wrote")
+            finally:
+                RB._lead_exec = fake_exec
+            n_wr = len(calls)
+            st_wr2, _m = pre(3, "tk_wrote")
+            check(st_wr == "PASSED" and st_wr2 == "PASSED" and keys(n_wr) == ["main:desktop", "main:mobile", "main:boot"],
+                  "steps that ran after a check wrote a file into the tree are not kept as passes of the clean tree")
+            twr = joined(3, "tk_wrote")
+            put(D_app / "js" / "stray_untracked.js", "x\n")
+            key_untracked = RB._trees_key(D, D_app)
+            (D_app / "js" / "stray_untracked.js").unlink()
+            check(key_untracked == ("", {}), "a tree holding a file git does not know has no key: sync_app.py would ship that file")
+            st_ew, _m, _o = driven()
+            check(st_ew == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tev, twr)), "and both ship")
+
+            # lead --from, and a batch that is trying a failed check with changes set aside, run every step for real
+            change(1, "tk_from")
+            pre(1, "tk_from")
+            tfrom = joined(1, "tk_from")
+            quiet(RB.take, D, holder="driver")
+            n_from = len(calls)
+            (st_from, _m), _o = said(RB.lead, D, from_step="main")
+            check(st_from == "SHIPPED" and keys(n_from)[:3] == ["main:desktop", "main:mobile", "main:boot"] and not last_ship().get("reused")
+                  and V.entry(S[0], tfrom["id"]).get("state") == "shipped",
+                  "lead --from runs every step from there on, whatever passed before on the same trees")
+            change(1, "tk_peel")
+            change(2, "tk_peel2")
+            pre(1, "tk_peel")
+            pre(2, "tk_peel2")
+            tpe = joined(1, "tk_peel")
+            quiet(RB.take, D, holder="driver")
+            tpe2 = joined(2, "tk_peel2")   # waits outside the batch, like a change that was set aside
+            doc_pe = json.loads(bf.read_text(encoding="utf-8"))
+            bf.write_text(json.dumps(dict(doc_pe, probe={"sig": "main:boot", "label": "main:boot", "confirmed": False, "units": 1,
+                                                         "peeled": [RB._slim(tpe2)]})), encoding="utf-8")
+            n_pe = len(calls)
+            (st_pe, _m), _o = said(RB.lead, D)
+            k_pe = keys(n_pe)
+            check(st_pe == "SHIPPED" and k_pe.count("main:desktop") == 1 and k_pe.count("main:mobile") == 1 and k_pe.count("main:boot") == 1
+                  and not last_ship().get("reused") and V.entry(S[0], tpe["id"]).get("state") == "shipped",
+                  "a batch that is trying a failed check without the changes set aside runs it, and every other step, for real")
+            st_pe2, _m, _o = driven()
+            check(st_pe2 == "EMPTY" and V.entry(S[0], tpe2["id"]).get("state") == "shipped", "and the change that waited ships next")
 
             # a failed preflight gives no ticket
             change(1, "tk_bad")
             fail["main:mobile"] = 2
+            n_bad = len(calls)
             st_bad, msg_bad = pre(1, "tk_bad")
             kind_bad, _mb = raises(joined, 1, "tk_bad")
-            check(st_bad == "FAILED" and "main:mobile" not in fail or fail.get("main:mobile") == 0, "the failing suite was run twice before the preflight gave up")
+            check(st_bad == "FAILED" and keys(n_bad) == ["main:desktop", "main:mobile", "main:mobile"] and fail.get("main:mobile") == 0,
+                  "the failing suite was run twice before the preflight gave up, and nothing after it ran")
             check(st_bad == "FAILED" and "does not get its ticket" in msg_bad and kind_bad == "BatchError",
                   "a change that fails the suite by itself gets no ticket and cannot join")
+            n_bad2 = len(calls)
             st_bad2, _m = pre(1, "tk_bad")
             tbad = joined(1, "tk_bad")
-            check(st_bad2 == "PASSED" and tbad.get("state") == "waiting", "once it passes it gets its ticket and joins")
+            check(st_bad2 == "PASSED" and tbad.get("state") == "waiting" and keys(n_bad2) == ["main:mobile", "main:boot"],
+                  "run again, the suite that failed runs again (a failure is never kept as a pass), the one that passed does "
+                  "not; once it passes the change gets its ticket and joins")
+            # a ticket does not outlive a later preflight of the same commits that fails
+            fail.clear()
+            tick(RB.PASS_MAX_AGE_H * 3600 + 60)   # the passes are too old to reuse: the suites run again
+            fail["main:desktop"] = 2
+            st_bad3, _m = pre(1, "tk_bad")
+            fail.clear()
+            kind_b3, msg_b3 = raises(joined, 1, "tk_bad", gates=("isabi-app: node build/verify_a.mjs",))
+            tbad_again = joined(1, "tk_bad")
+            check(st_bad3 == "FAILED" and not [p for p in tk_dir.glob("*.json") if tbad["app"]["sha"] in p.name]
+                  and kind_b3 == "BatchError" and "no entry ticket" in msg_b3
+                  and tbad_again["id"] == tbad["id"] and bool(tbad_again.get("ticket")),
+                  "a preflight of the same commits that now fails takes the ticket file away; the change already in line "
+                  "keeps its place and the ticket it joined with, but cannot name a new gate on it")
 
             # a ticket is for exact commits, for the gates named, and for a main that has not moved far
             change(2, "tk_new")
@@ -1475,6 +1673,15 @@ def main() -> int:  # noqa: PLR0915
             kind_far, msg_far = raises(joined, 2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
             tk_file.write_text(json.dumps(doc_old), encoding="utf-8")
             check(kind_far == "BatchError" and "main has moved" in msg_far, "a ticket from more than five releases ago is refused")
+            line_then = ".".join([now_shell.split(".")[0], str(int(now_shell.split(".")[1]) - 1), "999"])
+            tk_file.write_text(json.dumps(dict(doc_old, mainShell=line_then)), encoding="utf-8")
+            kind_ln, msg_ln = raises(joined, 2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
+            old_at = RL._iso(RL._now() - dt.timedelta(hours=RB.TICKET_MAX_AGE_H, minutes=5))
+            tk_file.write_text(json.dumps(dict(doc_old, at=old_at)), encoding="utf-8")
+            kind_ag, msg_ag = raises(joined, 2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
+            tk_file.write_text(json.dumps(doc_old), encoding="utf-8")
+            check(kind_ln == "BatchError" and "another version line" in msg_ln and kind_ag == "BatchError" and "hours old" in msg_ag,
+                  "a ticket from another version line, or older than a day, is refused at the door")
             tnew = joined(2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
             check(tnew.get("state") == "waiting" and bool(tnew.get("ticket")), "with a ticket that still counts it joins")
 
@@ -1505,6 +1712,33 @@ def main() -> int:  # noqa: PLR0915
                   and V.entry(S[0], told["id"]).get("state") == "shipped",
                   "its session runs preflight and joins again: same entry, same place, and it ships")
 
+            # a change with its ticket, built on one that has none: it waits with it, or that one's commits would go
+            # live through it unchecked
+            os.environ[RB.TICKETS_ENV] = "off"
+            change(1, "tk_base")
+            tbase = joined(1, "tk_base")
+            os.environ[RB.TICKETS_ENV] = "on"
+            V.stacked(apps[1], "wt/tk_top", "wt/tk_base", {"js/tk_top.js": "tk_top\n"})
+            tick()
+            pre(2, "tk_top")
+            ttop = joined(2, "tk_top")
+            change(3, "tk_free")
+            pre(3, "tk_free")
+            tfree = joined(3, "tk_free")
+            st_st, msg_st, _o = driven()
+            e_base, e_top = V.entry(S[0], tbase["id"]), V.entry(S[0], ttop["id"])
+            check(st_st == "HELD" and "without an entry ticket" in msg_st and "built on one of those" in msg_st
+                  and V.entry(S[0], tfree["id"]).get("state") == "shipped"
+                  and e_base.get("state") == "waiting" and e_top.get("state") == "waiting" and bool(e_top.get("ticket"))
+                  and not e_top.get("batch") and not e_top.get("leftOutAt")
+                  and not RB._parts_on_main(S[0], e_base),
+                  "a change built on one without a ticket is not led: neither goes live, neither is left out; the others ship")
+            pre(1, "tk_base")
+            joined(1, "tk_base")
+            st_st2, _m, _o = driven()
+            check(st_st2 == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tbase, ttop)),
+                  "once the lower one has its ticket the two ship together")
+
             # a pass is kept for a few hours only, and never for a tree with changes of its own
             change(1, "tk_age")
             pre(1, "tk_age")
@@ -1522,6 +1756,7 @@ def main() -> int:  # noqa: PLR0915
         finally:
             os.environ[RB.TICKETS_ENV] = "off"
             os.environ[RB.PASSES_ENV] = "off"
+            RB._sync_takes_gates_passed = real_takes
 
         # 12t. a check that ran out of time singles nobody out by passing later, on main or without a change: by then
         # the PC's browser slot is free again

@@ -3,6 +3,7 @@ Ensures https://isabisystems.com/app/ serves the exact verified Command Center a
 
 Usage:
   python build/sync_app.py [--dry] [--skip-release-gates] [--skip-i18n-audit] [--skip-speed-gate "<reason>"]
+                           [--gates-passed "<reason>"]
 """
 import argparse
 import concurrent.futures
@@ -996,7 +997,12 @@ def rederive_deployed_shell_ver(app_out: str | None = None) -> tuple[str, bool]:
     return m.group(1), write_deployed_shell_ver(m.group(1))
 
 
-def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool = False, skip_speed_gate: str = "") -> int:
+def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool = False, skip_speed_gate: str = "",
+                     gates_passed: str = "") -> int:
+    """`gates_passed` (release_batch.py lead, never typed by hand): RELEASE_GATES and the speed gate already passed
+    on exactly these two trees, so they are not run again. Unlike --skip-release-gates it leaves the two gates that
+    read the bundle this run writes (verify_deployed_shell.py, verify_min_shell_parity.py) running after the copy,
+    whatever ISABI_SKIP_RELEASE_GATES says: what is deployed from this checkout is always checked here."""
     if not os.path.isdir(APP_SRC_ROOT):
         print(f"WARN: {APP_SRC_ROOT} not found, skipping app/ sync.")
         return 0
@@ -1030,8 +1036,11 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
         if cur_changed:
             print(f"OK: functions/_lib/deployed_shell.js re-derived from the current app/sw.js (v{cur_ver})")
 
-        run_release_gates(skip_release_gates=skip_release_gates, sync_in_progress=True, telemetry=telemetry)
-        run_speed_gate(skip_reason=skip_speed_gate, telemetry=telemetry)
+        if gates_passed:
+            print(f"NOTE: release gates and the speed gate are not run again ({gates_passed}); the gates on the synced "
+                  "bundle run after the copy.")
+        run_release_gates(skip_release_gates=skip_release_gates or bool(gates_passed), sync_in_progress=True, telemetry=telemetry)
+        run_speed_gate(skip_reason=skip_speed_gate or gates_passed, telemetry=telemetry)
 
         os.makedirs(APP_OUT, exist_ok=True)
         copied = 0
@@ -1099,7 +1108,7 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
                     if "@bhfirms.com" in content.lower():
                         raise SystemExit(f"ERROR: Internal @bhfirms.com address leaked into public bundle: {fpath}")
 
-        if not skip_release_gates and os.environ.get("ISABI_SKIP_RELEASE_GATES") != "1":
+        if gates_passed or (not skip_release_gates and os.environ.get("ISABI_SKIP_RELEASE_GATES") != "1"):
             t_post = time.monotonic()
             try:
                 _run_gate("isabi", "build/verify_deployed_shell.py", "python", gate_timeout_s(), "--skip-release-gates",
@@ -1168,6 +1177,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip isabi-app/build/audit_i18n.py before syncing.",
     )
+    parser.add_argument(
+        "--gates-passed",
+        metavar="REASON",
+        default=None,
+        type=_speed_skip_reason,
+        help="For release_batch.py lead only: RELEASE_GATES and the speed gate already passed on exactly these trees and "
+             "are not run again; the two gates on the synced bundle still run after the copy.",
+    )
     return parser
 
 
@@ -1215,7 +1232,7 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         ds_matches = False
 
     skip_i18n = args.skip_i18n_audit or os.environ.get("ISABI_SKIP_I18N_AUDIT") == "1"
-    skip_gates = args.skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1"
+    skip_gates = args.skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1" or bool(args.gates_passed)
     audit_script = os.path.join(APP_SRC_ROOT, "build", "audit_i18n.py")
     if skip_i18n:
         i18n_step = "Command Center i18n audit -> SKIP (--skip-i18n-audit / ISABI_SKIP_I18N_AUDIT=1)"
@@ -1231,8 +1248,8 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
     )
     ds_status = "unchanged" if ds_matches else f"UPDATE to v{ver}"
     speed_step = (
-        f"Screen speed gate -> SKIP ({args.skip_speed_gate})"
-        if args.skip_speed_gate
+        f"Screen speed gate -> SKIP ({args.skip_speed_gate or args.gates_passed})"
+        if (args.skip_speed_gate or args.gates_passed)
         else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(SPEED_GATE_ARGS)} (checks only, the stopwatch runs after the deploy; not skipped by --skip-release-gates)"
     )
 
@@ -1257,6 +1274,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_release_gates=args.skip_release_gates,
         skip_i18n_audit=args.skip_i18n_audit,
         skip_speed_gate=args.skip_speed_gate or "",
+        gates_passed=args.gates_passed or "",
     )
     return 0
 
