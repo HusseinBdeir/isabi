@@ -314,5 +314,36 @@ with tempfile.TemporaryDirectory() as td:
     )
     check("merge_mfg_web_stores keeps trusted bare purge price_rules:pr0 and rejects untimed hash TX token", m7_bare_ok, str(m7_bare))
 
+    print("8. work_schedules too big for one statement: left as it is live, never deleted (2026-12-01, 136 KB live)")
+    big_ws = {"staffRules": {f"wtc|person {i}": {"shift": "x" * 120, "updated_at": "2026-12-01T00:00:00Z"} for i in range(900)}}
+    eds._LIVE_EDGE_HEAD_TS = "2026-12-01T00:00:00Z"
+    tr8_big = eds.collect_target_rows(t7_db, schema_cols, dict(t7_remote, workSchedules=big_ws), include_snapshot=False)
+    check("oversized work_schedules: no single-row write", ws_rk not in tr8_big and ws_rk in eds._KV_KEEP_LIVE_RKS)
+    check("every planned statement fits one D1 statement", all(len((s + ";\n").encode("utf-8")) <= eds.MAX_STMT_BYTES for s in tr8_big.values()))
+    tr8_small = eds.collect_target_rows(t7_db, schema_cols, dict(t7_remote, workSchedules={"staffRules": {"wtc|a": {"shift": "d"}}}), include_snapshot=False)
+    check("small work_schedules still written, keep set cleared per run", ws_rk in tr8_small and not eds._KV_KEEP_LIVE_RKS)
+
+    def plan8(keep: bool):
+        def _c(*a, **k):
+            eds._KV_KEEP_LIVE_RKS.clear()
+            if keep:
+                eds._KV_KEEP_LIVE_RKS.add(ws_rk)
+            return {rk: s for rk, s in plan(big, "T0").items() if rk != ws_rk}
+        return _c
+
+    def run8(keep: bool, out: pathlib.Path) -> str:
+        manifest.write_text(json.dumps({"row_hashes": {rk: eds.stmt_hash(s) for rk, s in plan(big, "T0").items()}}), encoding="utf-8")
+        eds.fetch_live_cloud_store = lambda offline=False: (setattr(eds, "_LIVE_EDGE_HEAD_TS", "T0"), setattr(eds, "_STORE_RUN_ID", eds.new_store_run_id()), {"customRecords": {}})[2]
+        eds.collect_target_rows = plan8(keep)
+        try:
+            fs, _m = eds.export_all(delta=True, manifest_path=manifest, db_path=pathlib.Path(tempfile.gettempdir()) / "none.db", out_dir=out)
+        finally:
+            eds.fetch_live_cloud_store, eds.collect_target_rows = orig_fetch, orig_collect
+            eds._KV_KEEP_LIVE_RKS.clear()
+        return "".join(f.read_text(encoding="utf-8") for f in fs)
+
+    check("control: a work_schedules row that vanished from the plan is deleted", "doc_key = 'work_schedules'" in run8(False, tdp / "b8a"))
+    check("a work_schedules row left as live is never deleted", "work_schedules" not in run8(True, tdp / "b8b"))
+
 print(f"\n{PASSES} passed, {len(FAILS)} failed")
 sys.exit(1 if FAILS else 0)

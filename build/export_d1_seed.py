@@ -1891,6 +1891,7 @@ def build_delete_stmt(table: str, pk_vals: list[str], valid_tables: set[str]) ->
 # The swap only applies while the head row still carries the `updated_at` read at pull time (a browser write in
 # between wins whole). Without a pulled live head (Edge pull failed, or --offline from the cache) nothing is written.
 _LIVE_EDGE_HEAD_TS = ""
+_KV_KEEP_LIVE_RKS: set[str] = set()  # edge_kv_store row keys this run leaves exactly as they are live (collect_target_rows)
 _STORE_RUN_ID = ""  # set per export run (fetch_live_cloud_store / _store_run_id)
 _STORE_CONTENT_SHA = ""  # sha256 of the store document this run would write (delta skips the store when unchanged)
 STORE_KV_KEY = "mfg_web_store"
@@ -1999,6 +2000,7 @@ def collect_target_rows(
     global _STORE_CONTENT_SHA
     _STORE_CONTENT_SHA = ""
     target_rows: dict[str, str] = {}
+    _KV_KEEP_LIVE_RKS.clear()
     staged_dicts: dict[str, tuple[str, tuple[str, ...], dict]] = {}
 
     if include_snapshot is None:
@@ -2440,7 +2442,17 @@ def collect_target_rows(
                 f"INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) "
                 f"VALUES ('work_schedules', {sql_lit(remote['workSchedules'])}, {sql_lit(ws_ts)}, 'seed', 1)"
             )
-            _put("edge_kv_store", ("work_schedules",), stmt)
+            if len((stmt + ";\n").encode("utf-8")) > MAX_STMT_BYTES:
+                # Too big for one row: the Edge keeps it as head + `work_schedules__part_NNNN` (d1_store.js
+                # writeKvDocAsDocument). One INSERT here would either break the size limit or, landing beside the
+                # live parts, join into unreadable text. The Edge owns this document, so the live rows stay as they are.
+                _KV_KEEP_LIVE_RKS.add(encode_row_key("edge_kv_store", ("work_schedules",)))
+                print(
+                    f"WARN: work_schedules is {len(stmt.encode('utf-8')):,} B, over one D1 statement; "
+                    "left as it is live (the Edge writes it in parts)"
+                )
+            else:
+                _put("edge_kv_store", ("work_schedules",), stmt)
 
         # Store complete mfg_web_store snapshot in <= 28,000-char / <= 64 KB UTF-8 chunks (< 95 KB D1 SQL statement cap)
         kv_remote = dict(remote)
@@ -2597,6 +2609,7 @@ def export_all(
             if prev_key not in cur_hashes and not stale_store:
                 delete_candidate_keys.add(prev_key)
         delete_candidate_keys -= set(target_rows.keys())
+        delete_candidate_keys -= _KV_KEEP_LIVE_RKS  # left as live on purpose, never "vanished"
         for del_key in sorted(delete_candidate_keys):
             tbl, pk_vals = decode_row_key(del_key)
             if tbl not in valid_tables or tbl in EDGE_RUNTIME_TABLES:
