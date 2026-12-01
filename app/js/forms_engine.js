@@ -1102,7 +1102,7 @@
     );
     const roleMetaItems = roleNames.map(rn => [rn, resolveRoleCat(rn)]);
     const roleCatNames = uniqSorted(
-      ['Fleet & Drivers', 'Plant & Production', 'Maintenance & Workshop', 'Site & Operations', 'Management & Admin', 'Freelance & Subcontract']
+      ['Fleet & Drivers', 'Plant & Production', 'Maintenance & Workshop', 'Site & Operations', 'Management & Admin', 'Guest Service', 'Freelance & Subcontract']
         .concat((rec.staff_roles || []).filter(r => r && !r.voided).map(r => r.category)),
       (fIdx && fIdx.forCol ? fIdx.forCol('role_category') : undefined)
     );
@@ -2337,7 +2337,7 @@
         <div class="form-grid-3">
           ${secHdr('1. Staff Role & Linked Category (Universal Registry · All BUs)', 'Shared across all entities; selecting this Role automatically locks Role Category on staff profiles, logs, and contracts')}
           ${fld('Role Name *', inp('f_role_name', 'text', '', 'placeholder="e.g. Crusher Operator, Fleet Driver, Mechanic..."'), { id: 'wrap_role_name', hintId: 'hint_role_name', hint: '' })}
-          ${fld('Role Category *', inp('f_role_cat', 'text', 'Fleet & Drivers', 'list="dl_role_cats" placeholder="Select or type category..."') + dl('dl_role_cats', roleCatNames), { id: 'wrap_role_cat_master', hintId: 'hint_role_cat', hint: 'Automatically fills and locks Role Category whenever this Role is selected' })}
+          ${fld('Role Category *', inp('f_role_cat', 'text', '', 'list="dl_role_cats" placeholder="Select or type category..."') + dl('dl_role_cats', roleCatNames), { id: 'wrap_role_cat_master', hintId: 'hint_role_cat', hint: 'Automatically fills and locks Role Category whenever this Role is selected' })}
           ${fld('Default Pay Basis *', sel('f_role_pay_basis', [['Monthly', 'Monthly Salary'], ['Daily', 'Daily Rate']], 'Monthly'), { id: 'wrap_role_pay_basis' })}
           ${fld('Operates Equipment', sel('f_role_uses_equip', [['No', 'No'], ['Yes', 'Yes (Truck or Machine)']], 'No'), { id: 'wrap_role_uses_equip' })}
           ${fld('Notes', inp('f_notes', 'text', '', 'placeholder="Responsibilities, shift scope, or licensing notes..."'), { span2: true })}
@@ -2345,7 +2345,7 @@
         <div class="calc-strip" id="staffRoleUnivContextStrip" hidden></div>
         <div class="live-calc" id="staffRoleLiveCalc">
           <div><small>Registry Scope</small><b id="calc_srole_scope">All BUs (Universal)</b></div>
-          <div><small>Linked Category</small><b id="calc_srole_cat">Fleet &amp; Drivers</b></div>
+          <div><small>Linked Category</small><b id="calc_srole_cat">—</b></div>
           <div><small>Default Pay Basis</small><b id="calc_srole_pay">Monthly</b></div>
           <div><small>Operates Equipment</small><b id="calc_srole_eq">No</b></div>
         </div>

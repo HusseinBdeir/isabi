@@ -99,8 +99,8 @@
 
   // Staff Members lists the people with an employment contract (employments, any status) or freelance work
   // (freelance_entries) in the selected company scope, all 6 industries (owner 2026-11-30). A profile linked only
-  // through drivers, salaries, attendance, role logs or a bare staff profile stays out of the list unless the person
-  // asks to see those profiles (STATE.showUncontractedStaff, the note under the views). The shell's cheap contract
+  // through drivers, salaries, attendance, role logs or a bare staff profile never shows (owner 2026-12-01: "they
+  // shouldn't even be there"; the Show / Hide note of 2026-11-30 is gone). The shell's cheap contract
   // index decides (window.__mfgIsStaffContractedInScope, shared with the permit strip and the sidebar badge); the
   // register's relation index is only the fallback. The company scope helper used by the HR pack, forms and statements
   // (isStaffAllowedPbi) is unchanged.
@@ -112,11 +112,8 @@
     return Boolean(sr && (Number(sr.contracts_count || 0) > 0 || sr.has_daily_contract));
   }
   const _staffCheapCheckPbi = () => typeof window !== 'undefined' && typeof window.__mfgIsStaffContractedInScope === 'function';
-  function showUncontractedStaffPbi(ctx) {
-    const st = (ctx && ctx.STATE) || _activePbiState || (typeof window !== 'undefined' ? window.STATE : null);
-    return Boolean(st && st.showUncontractedStaff);
-  }
-  // { list, hidden }: the staff rows the register shows, and how many allowed profiles it leaves out.
+  // { list, hidden }: the staff rows the register shows, and how many allowed profiles it leaves out (a count for
+  // gates only; nothing on screen offers them).
   function scopeStaffRegisterRowsPbi(rawList, seedObj, ctx) {
     const allowed = (rawList || []).filter(r => isStaffAllowedPbi(r, seedObj, ctx));
     const rel = _staffCheapCheckPbi() ? null : getHubRelIndex(seedObj);
@@ -125,26 +122,10 @@
     const pick = rows => (typeof window !== 'undefined' && typeof window.__mfgPickContractCompanyStaffProfiles === 'function')
       ? window.__mfgPickContractCompanyStaffProfiles(rows, seedObj)
       : rows;
-    // The note counts staff profiles the list leaves out: profiles of people with no contract, and in a scope of
-    // several companies a person's profile in a company where they hold no contract (a profile without a contract
-    // of its own company). Show lists every profile, as the permit watchdog reads them, so Show adds exactly that
-    // number.
+    // hidden = profiles of people with no contract, plus in a scope of several companies a person's profile in a
+    // company where they hold no contract.
     const list = pick(allowed.filter(r => hasStaffContractPbi(r, rel)));
-    if (showUncontractedStaffPbi(ctx)) {
-      return { list: allowed, hidden: 0, shownUncontracted: allowed.length - list.length };
-    }
-    return { list, hidden: allowed.length - list.length, shownUncontracted: 0 };
-  }
-  function staffHiddenNoteHtml(scoped) {
-    if (!scoped) return '';
-    const line = (n, one, many, btnLbl, flag) => `<div class="pa-staff-hidden-note mu" data-staff-hidden-note="1"><span class="mono" data-no-i18n="1">${fmtNum(n)}</span><span>${n === 1 ? one : many}</span><button type="button" class="btn btn-ghost-bar btn-sm" data-toggle-uncontracted-staff="${flag}">${btnLbl}</button></div>`;
-    if (scoped.hidden > 0) {
-      return line(scoped.hidden, 'staff profile without a contract is hidden', 'staff profiles without a contract are hidden', 'Show', '1');
-    }
-    if (scoped.shownUncontracted > 0) {
-      return line(scoped.shownUncontracted, 'staff profile without a contract is shown', 'staff profiles without a contract are shown', 'Hide', '0');
-    }
-    return '';
+    return { list, hidden: allowed.length - list.length };
   }
 
   function isMaskedPayrollColPbi(tableKey, colName) {
@@ -1869,16 +1850,19 @@
       { id: 'pending_salary', label: 'Pending Salary ($0)', fn: (r, rel) => { if (!canViewPayrollMoneyPbi(null)) return false; const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.has_pending_salary); } },
       { id: 'drivers_ops', label: 'Drivers & Operators', fn: (r, rel) => { const sr = lookupRelStaffPbi(rel, r) || {}; return Boolean(sr.is_driver_op || isStaffDriverOrOperatorRole(r.role || sr.active_role || sr.role || '', r.role_category || r.worker_category || '')); } },
       { id: 'rehired_multispell', label: 'Returned / Multi-Spell', fn: r => { const tl = typeof window !== 'undefined' && typeof window.__mfgBuildStaffCareerTimeline === 'function' ? window.__mfgBuildStaffCareerTimeline(r) : null; return Boolean(tl && tl.summary && tl.summary.spellsCount > 1); } }
-      // 'Registry Only (No Contract)' was removed 2026-11-30: the list now holds contract and freelance staff only, and
-      // the note under the views shows the profiles without a contract on request (STATE.showUncontractedStaff).
+      // 'Registry Only (No Contract)' was removed 2026-11-30: the list holds contract and freelance staff only, and since
+      // 2026-12-01 nothing on screen offers a profile without a contract.
     ] },
     { key: 'staff_roles', group: '6 · Universal (All BUs)', universal: true, navView: 'reg_roles', label: 'Staff Roles', singularLabel: 'Staff Role', dvn: 'bhf_staffrole', form: 'staffrole', cols: ['name', 'role_category', 'pay_basis', 'operates_equipment', 'staff_count', 'active_assignments_count', 'contracts_count', 'notes'], relTables: ['staff_members', 'staff_assignments', 'employments'], views: [
       { id: 'all', label: 'All Staff Roles' },
-      { id: 'fleet_drivers', label: 'Fleet & Drivers', fn: r => /fleet|driver/i.test(r.role_category || r.category || '') },
-      { id: 'plant_prod', label: 'Plant & Production', fn: r => /plant|prod/i.test(r.role_category || r.category || '') },
-      { id: 'maint_workshop', label: 'Maintenance & Workshop', fn: r => /maint|workshop/i.test(r.role_category || r.category || '') },
-      { id: 'site_ops', label: 'Site & Operations', fn: r => /site|operat/i.test(r.role_category || r.category || '') },
-      { id: 'mgmt_admin', label: 'Management & Admin', fn: r => /manag|admin/i.test(r.role_category || r.category || '') }
+      { id: 'fleet_drivers', label: 'Fleet & Drivers', fn: r => /fleet|driver/i.test(roleCatShownPbi(r)) },
+      { id: 'plant_prod', label: 'Plant & Production', fn: r => /plant|prod/i.test(roleCatShownPbi(r)) },
+      { id: 'maint_workshop', label: 'Maintenance & Workshop', fn: r => /maint|workshop/i.test(roleCatShownPbi(r)) },
+      { id: 'site_ops', label: 'Site & Operations', fn: r => /site|operat/i.test(roleCatShownPbi(r)) },
+      { id: 'mgmt_admin', label: 'Management & Admin', fn: r => /manag|admin/i.test(roleCatShownPbi(r)) },
+      { id: 'guest_service', label: 'Guest Service', fn: r => /guest service/i.test(roleCatShownPbi(r)) },
+      // Roles no one has given a family yet: staff with them show a grey "?" monogram.
+      { id: 'needs_category', label: 'Needs a Category', fn: r => roleNeedsFamilyPbi(r) }
     ] },
     { key: 'fx_rates', group: '6 · Universal (All BUs)', universal: true, navView: 'reg_fx_rates', label: 'Currency Exchange Rates', singularLabel: 'FX Rate', dvn: 'bhf_fxrate', form: 'fxrate', cols: ['name', 'currency', 'rate', 'start_date', 'effective_to', 'status', 'notes'], relTables: ['currencies', 'conversions'], views: [{ id: 'all', label: 'All Exchange Rates' }, { id: 'current', label: 'Current Active Rates', fn: r => r.status === 'Current' }, { id: 'historical', label: 'Historical Windows', fn: r => r.status === 'Historical' }] },
     { key: 'vat_rates', group: '6 · Universal (All BUs)', universal: true, navView: 'reg_vat_rates', label: 'VAT Rates', singularLabel: 'VAT Rate', dvn: 'bhf_vatrate', form: 'vatrate', cols: ['name', 'start_date', 'effective_to', 'vat_percent', 'vat_fx_rate', 'status', 'notes'], relTables: ['vat_invoices', 'fx_rates'], views: [{ id: 'all', label: 'All Statutory VAT Windows' }, { id: 'current', label: 'Current Active Rate', fn: r => r.status === 'Current' }] },
@@ -2242,6 +2226,24 @@
     if (/manager|accountant|cashier|admin|hr|director|clerk\b.*office/i.test(s)) return 'Management & Admin';
     if (/freelance|subcontract/i.test(s)) return 'Freelance & Subcontract';
     return 'Site & Operations';
+  }
+
+  // A Staff Roles row's category as its forms show it (window.MFG_ROLE_TONE.categoryShown): the one a
+  // person chose, else what the role's words point to, else '' (the role still needs a category).
+  // The app's made-up rows carry an old guess, so it is never shown as if someone had picked it.
+  function roleCatShownPbi(r) {
+    const api = typeof window !== 'undefined' ? window.MFG_ROLE_TONE : null;
+    if (api && typeof api.categoryShown === 'function') return String(api.categoryShown(r) || '');
+    return String((r && (r.role_category || r.category)) || '');
+  }
+  // The roles whose staff show the grey "?" (same resolver as the monograms), so the chip lists
+  // exactly the roles to classify.
+  function roleNeedsFamilyPbi(r) {
+    const api = typeof window !== 'undefined' ? window.MFG_ROLE_TONE : null;
+    const nm = String((r && (r.name || r.role)) || '').trim();
+    if (!nm) return false;
+    if (api && typeof api.family === 'function') return api.family(nm, '') === 'unknown';
+    return !roleCatShownPbi(r);
   }
 
   function formatSiteCategoryHtml(catTxt) {
@@ -3538,7 +3540,7 @@
       }
     }
     if (tableKey === 'staff_roles') {
-      if (c === 'role_category') return r.role_category || r.category || inferRoleCatPbi(r.name || r.role);
+      if (c === 'role_category') return roleCatShownPbi(r);
       if (c === 'pay_basis') return r.pay_basis || 'Monthly';
       if (c === 'operates_equipment') return r.operates_equipment != null && r.operates_equipment !== '' ? r.operates_equipment : (/driver|operat|loader|excavat|bulldozer|crusher/i.test(String(r.name || r.role || '')) ? 'Yes' : 'No');
     }
@@ -10765,7 +10767,7 @@
 
   function _getHubTableChipCounts(SEED, STATE, ctx, tablePool) {
     const allowedKey = typeof ctx.allowedCompanyNames === 'function' ? ctx.allowedCompanyNames().join(',') : '';
-    const cKey = `${(SEED && SEED._customRev) || 0}|${STATE.company}|${STATE._officialScopeActive ? 1 : 0}|${allowedKey}|${_hubRelStamp}|${tablePool.length}|${STATE.showUncontractedStaff ? 1 : 0}`;
+    const cKey = `${(SEED && SEED._customRev) || 0}|${STATE.company}|${STATE._officialScopeActive ? 1 : 0}|${allowedKey}|${_hubRelStamp}|${tablePool.length}`;
     if (_hubChipCountsCacheKey === cKey && _hubChipCountsCacheVal) return _hubChipCountsCacheVal;
     const byKey = {};
     let rawPrCnt = 0;
@@ -11296,7 +11298,6 @@
             </div>
           </div>
         </div>
-        ${staffScopedTbl ? staffHiddenNoteHtml(staffScopedTbl) : ''}
         ${typeof ctx.renderColFilterBar === 'function' ? ctx.renderColFilterBar('tbl_' + meta.key, activeCols) : ''}
         <div class="table-wrap">
           <table class="ledger-table">
@@ -12503,7 +12504,6 @@
             </div>
           </div>
         </div>
-        ${staffScopedReg ? staffHiddenNoteHtml(staffScopedReg) : ''}
         ${typeof ctx.renderColFilterBar === 'function' ? ctx.renderColFilterBar('ureg_' + meta.key, activeCols) : ''}
         <div class="table-wrap">
           <table class="ledger-table">
@@ -12737,12 +12737,12 @@
           leftTitle = 'Staff Roles by Assigned Workforce Headcount';
           leftRows = rows.map(r => {
             const cnt = Number(cellValue(r, 'staff_count', 'staff_roles', rel) || 0);
-            const cat = cellValue(r, 'role_category', 'staff_roles', rel) || 'Site & Operations';
+            const cat = cellValue(r, 'role_category', 'staff_roles', rel) || 'Needs a Category';
             return { label: r.name || r.role, value: Math.max(1, cnt), sub: `${cat} · ${fmtNum(cnt)} staff` };
           }).sort((a, b) => b.value - a.value).slice(0, 10);
           rightTitle = 'Staff Headcount by Linked Role Category';
           rows.forEach(r => {
-            const cat = cellValue(r, 'role_category', 'staff_roles', rel) || 'Site & Operations';
+            const cat = cellValue(r, 'role_category', 'staff_roles', rel) || 'Needs a Category';
             const cnt = Math.max(1, Number(cellValue(r, 'staff_count', 'staff_roles', rel) || 0));
             addGrp(gMap, cat, cnt, 'roles');
           });

@@ -4456,9 +4456,6 @@ table.data-table tr.totals-row td {
 .badge-brass { background: var(--brass-tint); color: var(--brass-ink); border: 1px solid var(--brass-border); }
 .badge-muted { background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); }
 :root[data-theme="dark"] .badge-muted { background: rgba(148, 163, 184, 0.12); color: #94A3B8; border-color: rgba(148, 163, 184, 0.22); }
-/* Staff Members: one quiet line naming the staff profiles without a contract the list leaves out (Show / Hide). */
-.pa-staff-hidden-note { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 2px 0 8px; font-size: 12px; line-height: 1.4; color: var(--muted); }
-.pa-staff-hidden-note .btn { min-height: 24px; padding: 2px 10px; font-size: 12px; }
 .badge-cost-prod { background: rgba(166, 115, 32, 0.085); color: #7A5219; border: 1px solid rgba(166, 115, 32, 0.25); }
 .badge-cost-opex { background: rgba(38, 86, 127, 0.085); color: #265985; border: 1px solid rgba(38, 86, 127, 0.25); }
 .badge-cost-capex, .badge-capex { background: rgba(31, 97, 84, 0.085); color: #1F6356; border: 1px solid rgba(31, 97, 84, 0.25); }
@@ -24052,6 +24049,14 @@ b.reg-primary-name[data-monogram]::before {
 :is(b.reg-primary-name[data-mono-tone="service"], [data-role-tone="service"]) { --mono-tone: #8C3B74; --mono-tone-lt: #E3A1CF; }
 :is(b.reg-primary-name[data-mono-tone="office"], [data-role-tone="office"]) { --mono-tone: #5B4C9E; --mono-tone-lt: #B9AEF0; }
 :is(b.reg-primary-name[data-mono-tone="site"], [data-role-tone="site"]) { --mono-tone: #A3442F; --mono-tone-lt: #EFA38F; }
+/* Spare colours for categories people add in Staff Roles (x1, x2 in order of first use; x0 shared
+   past them), and the grey "?" of a role no one has given a family (owner 2026-11-30). */
+:is(b.reg-primary-name[data-mono-tone="x1"], [data-role-tone="x1"]) { --mono-tone: #B0244A; --mono-tone-lt: #F4A3B8; }
+:is(b.reg-primary-name[data-mono-tone="x2"], [data-role-tone="x2"]) { --mono-tone: #0A6688; --mono-tone-lt: #86CBE6; }
+:is(b.reg-primary-name[data-mono-tone="x0"], [data-role-tone="x0"]) { --mono-tone: #475569; --mono-tone-lt: #B6C2D1; }
+:is(b.reg-primary-name[data-mono-tone="unknown"], [data-role-tone="unknown"]) { --mono-tone: #5A6372; --mono-tone-lt: #CBD5E1; }
+b.reg-primary-name[data-mono-tone="unknown"]::before { content: "?"; font-size: 11px; }
+[dir="rtl"] b.reg-primary-name[data-mono-tone="unknown"]::before { content: "\061F"; }
 b.reg-primary-name[data-mono-tone]::before {
   background: color-mix(in srgb, var(--mono-tone) 13%, var(--surface));
   border-color: color-mix(in srgb, var(--mono-tone) 40%, var(--line));

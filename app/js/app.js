@@ -16097,8 +16097,16 @@
     'plant & production': 'plant',
     'maintenance & workshop': 'maint',
     'site & operations': 'site',
-    'management & admin': 'office'
+    'management & admin': 'office',
+    'guest service': 'service'
   };
+  // A category someone typed in Staff Roles that has no colour of its own takes one of the spare
+  // colours (css/app.css, checked at 4.5:1 in Light and Dark), in the order the categories first
+  // appeared. Past the spares a category shares the plain slate 'x0' and keeps its own name in the
+  // tip: beyond about eight colours the families stop being told apart.
+  const ROLE_TONE_SPARES = ['x1', 'x2'];
+  // 'Freelance & Subcontract' says how a person is paid, not what they do: its role words decide.
+  const ROLE_CATEGORY_NOT_A_FAMILY = new Set(['freelance & subcontract']);
   const ROLE_TONE_RULES = [
     ['fleet', /\b(driver|chauffeur|valet|courier|delivery|dispatch\w*|mixer|tipper|haul\w*)\b/i],
     ['plant', /\b(\w+ )?operator\b|\b(crusher|loader|excavat\w*|bulldozer|grader|crane|forklift|plant|batching|weighbridge|quality|production|quarry)\b/i],
@@ -16108,13 +16116,121 @@
     ['office', /\b(cashier|clerk|secretar\w*|officer|executive|coordinator|sales\w*|broker|underwrit\w*|claims|leasing|agent|legal|analyst|assistant|head|supervisor|purchas\w*|procure\w*|marketing|account)\b/i],
     ['site', /\b(labou?r\w*|worker|helper|guard|security|watchman|cleaner|cleaning|gardener|porter|storekeeper|store|warehouse|yard|site|foreman|runner|messenger|janitor)\b/i]
   ];
-  function roleToneFamily(roleRaw, categoryRaw) {
-    // No role = no family: a stored category alone is often the form's default
-    // ('Site & Operations'), so it never colours a person whose Role reads blank.
+  function roleKeywordFamily(roleRaw) {
     const role = String(roleRaw || '').trim();
-    if (!role || role === '—' || role === '-') return '';
+    if (!role) return '';
     for (const [fam, re] of ROLE_TONE_RULES) if (re.test(role)) return fam;
-    return ROLE_TONE_BY_CATEGORY[norm(categoryRaw || '')] || 'site';
+    return '';
+  }
+
+  // Staff Roles register, read as the role family table (owner 2026-11-30): a category a person
+  // saved for a role there (an app entry, or a register row that was not made up by
+  // ensureStaffRolesSeeded) or one of CANONICAL_SEED_ROLES is the role's family, whatever its role
+  // words say. Rows ensureStaffRolesSeeded made up ('srole_seed_*' outside the canonical list)
+  // only carry inferRoleCategory's guess, so they decide nothing. Read raw (no seeding), so a
+  // locked kiosk never builds anything; rebuilt when the store changes.
+  let _roleFamilyBook = null;
+  function roleFamilyBook() {
+    const recs = (SEED && SEED.records) || null;
+    const custom = (STATE && STATE.customRecords && Array.isArray(STATE.customRecords.staff_roles)) ? STATE.customRecords.staff_roles : [];
+    const seedRows = (recs && Array.isArray(recs.staff_roles)) ? recs.staff_roles : [];
+    const key = `${(SEED && SEED._customRev) || 0}|${seedRows.length}|${custom.length}`;
+    if (_roleFamilyBook && _roleFamilyBook.key === key) return _roleFamilyBook;
+    // CANONICAL_SEED_ROLES is declared further down this file; a paint before that line runs
+    // would meet it uninitialised, so read it guarded and do not keep a book built without it.
+    let canon = new Map();
+    let canonOk = true;
+    try { canon = new Map(CANONICAL_SEED_ROLES.map(r => [norm(r.name), r.role_category])); } catch (_) { canonOk = false; }
+    const chosen = new Map();
+    // A role voided in the app and never entered again hands its family back to its words; one
+    // entered again after a void keeps the new entry's category, whatever order the store lists them.
+    const liveApp = new Set(custom.filter(r => r && !r.voided).map(r => norm(r.name || r.role)).filter(Boolean));
+    // Which stored categories are a person's choice (red-team 2026-11-30): a row marked
+    // role_category_chosen (Staff Roles form, or the drawer when the person set the category).
+    // Never a row marked role_category_auto (registered by a staff, contract or log save) or one
+    // ensureStaffRolesSeeded made up ('srole_seed_*'). Older unmarked rows count, except
+    // 'Site & Operations': every guess and form default fell back to it, so on its own it says
+    // nothing (a person who wants it saves it again and the mark keeps it).
+    const isChoice = (r, cat) => {
+      if (r.role_category_chosen === true) return true;
+      if (r.role_category_auto === true || /^srole_seed_/.test(String(r.id || ''))) return false;
+      // An unmarked row holding exactly what inferRoleCategory would guess for its name (older
+      // auto-registered roles; 'Site & Operations' is that guess's fallback) is a guess too.
+      return norm(cat) !== 'site & operations' && norm(cat) !== norm(inferRoleCategory(r.name || r.role || '', ''));
+    };
+    const take = (r, fromApp) => {
+      if (!r) return;
+      const k = norm(r.name || r.role);
+      if (!k) return;
+      if (r.voided) { if (fromApp && !liveApp.has(k)) chosen.set(k, null); return; }
+      const cat = String(r.role_category || r.category || '').trim();
+      if (!cat || !isChoice(r, cat)) return;
+      chosen.set(k, cat);
+    };
+    seedRows.forEach(r => take(r, false));
+    custom.forEach(r => take(r, true));
+    canon.forEach((cat, k) => { if (!chosen.has(k)) chosen.set(k, cat); });
+    // Spare colours go to the categories in force, in order of the earliest row that carries the
+    // same role with that same category (a role's older, recategorised copies do not count).
+    const firstSeen = new Map();
+    seedRows.concat(custom).forEach(r => {
+      if (!r || r.voided) return;
+      const k = norm(r.name || r.role);
+      const cur = k ? chosen.get(k) : null;
+      if (!cur || norm(r.role_category || r.category || '') !== norm(cur)) return;
+      const ck = norm(cur);
+      if (ROLE_TONE_BY_CATEGORY[ck] || ROLE_CATEGORY_NOT_A_FAMILY.has(ck)) return;
+      const w = String(r.date || r.entered_at || r.created_at || '9999');
+      const prev = firstSeen.get(ck);
+      if (!prev || w < prev.when) firstSeen.set(ck, { name: String(cur).trim(), when: w });
+    });
+    const order = Array.from(firstSeen.entries()).sort((a, b) => (a[1].when < b[1].when ? -1 : a[1].when > b[1].when ? 1 : (a[0] < b[0] ? -1 : 1)));
+    const spareOf = new Map();
+    order.forEach(([ck], i) => spareOf.set(ck, ROLE_TONE_SPARES[i] || 'x0'));
+    const labelOf = new Map(order.map(([ck, v]) => [ck, v.name]));
+    const book = { key, chosen, spareOf, labelOf };
+    _roleFamilyBook = canonOk ? book : null;
+    return book;
+  }
+
+  // Family of a category name: '' when it names no family (blank, or a pay arrangement).
+  function categoryToneFamily(catRaw, book) {
+    const ck = norm(catRaw || '');
+    if (!ck || ROLE_CATEGORY_NOT_A_FAMILY.has(ck)) return null;
+    if (ROLE_TONE_BY_CATEGORY[ck]) return { fam: ROLE_TONE_BY_CATEGORY[ck], label: '' };
+    const b = book || roleFamilyBook();
+    return { fam: b.spareOf.get(ck) || 'x0', label: b.labelOf.get(ck) || String(catRaw).trim() };
+  }
+
+  // Order (owner 2026-11-30): the category chosen for the role in Staff Roles, then the role's
+  // words, then the person's own category unless it is the form's old default 'Site & Operations'
+  // (that default was filled in for everyone, so it says nothing). Nothing left = 'unknown', shown
+  // grey with a "?" instead of a colour that looks sorted. No role = '' (dashed, "No Role Set").
+  function roleToneResolve(roleRaw, categoryRaw) {
+    const role = String(roleRaw || '').trim();
+    if (!role || role === '—' || role === '-') return { fam: '', label: '' };
+    const book = roleFamilyBook();
+    const chosenCat = book.chosen.get(norm(role));
+    const byChoice = chosenCat ? categoryToneFamily(chosenCat, book) : null;
+    if (byChoice) return byChoice;
+    const kw = roleKeywordFamily(role);
+    if (kw) return { fam: kw, label: '' };
+    const ownCk = norm(categoryRaw || '');
+    if (ownCk && ownCk !== 'site & operations') {
+      const byOwn = categoryToneFamily(categoryRaw, book);
+      if (byOwn) return byOwn;
+    }
+    return { fam: 'unknown', label: '' };
+  }
+  function roleToneFamily(roleRaw, categoryRaw) {
+    return roleToneResolve(roleRaw, categoryRaw).fam;
+  }
+
+  // The category to offer for a role name in Staff Roles: the family its words point to, or ''
+  // (the person then picks one; the old fallback filled in 'Site & Operations' for anything).
+  const ROLE_FAMILY_CATEGORY = { fleet: 'Fleet & Drivers', plant: 'Plant & Production', maint: 'Maintenance & Workshop', service: 'Guest Service', office: 'Management & Admin', site: 'Site & Operations' };
+  function suggestRoleCategory(roleRaw) {
+    return ROLE_FAMILY_CATEGORY[roleKeywordFamily(roleRaw)] || '';
   }
 
   // A seat that cannot read the register's Status column (salary_status, a masked payroll column)
@@ -16159,12 +16275,19 @@
     if (!facts && !o.known && !o.fallbackFamily && !(o.role != null && o.role !== '')) return null;
     const role = String(o.role != null && o.role !== '' ? o.role : ((facts && facts.role) || '')).trim();
     const category = o.category != null ? o.category : ((facts && facts.category) || '');
-    let fam = roleToneFamily(role, category);
-    if (!fam && o.fallbackFamily) fam = o.fallbackFamily;
+    const resolved = roleToneResolve(role, category);
+    let fam = resolved.fam;
+    let label = resolved.label;
+    if (!fam && o.fallbackFamily) { fam = o.fallbackFamily; label = ''; }
     let active = null;
     if (o.active === true || o.active === false) active = o.active;
     else if (o.active !== null && facts && facts.status && !staffStatusMaskedForSeat()) active = isActiveStaffStatus(facts.status);
-    return { fam, role: role === '—' || role === '-' ? '' : role, active };
+    return { fam, label, role: role === '—' || role === '-' ? '' : role, active };
+  }
+  function roleToneLabel(fam, label) {
+    if (label) return label;
+    if (fam === 'unknown') return 'Family Not Known';
+    return ROLE_TONE_LABEL[fam] || '';
   }
   function roleToneAttrs(tone) {
     if (!tone) return '';
@@ -16172,8 +16295,10 @@
     const state = tone.active === true ? 'on' : (tone.active === false ? 'off' : '');
     const tipParts = [];
     if (tone.fam) {
-      if (tone.role && norm(tone.role) !== norm(ROLE_TONE_LABEL[tone.fam])) tipParts.push(tone.role);
-      tipParts.push(ROLE_TONE_LABEL[tone.fam]);
+      const famLabel = roleToneLabel(tone.fam, tone.label);
+      if (tone.role && norm(tone.role) !== norm(famLabel)) tipParts.push(tone.role);
+      tipParts.push(famLabel);
+      if (tone.fam === 'unknown') tipParts.push('Set Its Category in Staff Roles');
     } else {
       tipParts.push('No Role Set');
     }
@@ -16196,13 +16321,14 @@
         const facts = pbi.staffToneFacts(name, company || '');
         if (facts) {
           const fam = roleToneFamily(String(facts.role || '').trim() || '—', facts.category);
-          return fam ? ` data-role-tone="${esc(fam)}"` : '';
+          // An avatar has no room for the "?": a role no one has given a family stays plain.
+          return fam && fam !== 'unknown' ? ` data-role-tone="${esc(fam)}"` : '';
         }
       }
       const r = String(shownRole || '').trim();
       if (!r || AVATAR_FILLER_ROLE_RE.test(r)) return '';
       const fam = roleToneFamily(r, '');
-      return fam ? ` data-role-tone="${esc(fam)}"` : '';
+      return fam && fam !== 'unknown' ? ` data-role-tone="${esc(fam)}"` : '';
     } catch (_) {
       return '';
     }
@@ -16215,8 +16341,13 @@
       avatarAttr: avatarRoleToneAttr,
       isActiveStatus: isActiveStaffStatus,
       attrs: roleToneAttrs,
-      label: fam => ROLE_TONE_LABEL[fam] || '',
-      families: () => Object.keys(ROLE_TONE_LABEL)
+      resolve: roleToneResolve,
+      suggestCategory: suggestRoleCategory,
+      categoryShown: row => staffRoleCategoryShown(row),
+      label: (fam, label) => roleToneLabel(fam, label),
+      // Every colour a monogram can take (gate contrast sweep): the six families, the spares, the
+      // shared slate and the grey "?".
+      families: () => Object.keys(ROLE_TONE_LABEL).concat(ROLE_TONE_SPARES, ['x0', 'unknown'])
     };
   }
 
@@ -44396,8 +44527,27 @@
     'Maintenance & Workshop',
     'Site & Operations',
     'Management & Admin',
+    'Guest Service',
     'Freelance & Subcontract'
   ];
+
+  // A category typed in Staff Roles: the built-in of the same name (any case), else exactly as typed.
+  function canonRoleCategoryTyped(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    return ROLE_CATEGORIES.find(c => norm(c) === norm(s)) || s;
+  }
+
+  // The category a Staff Roles row should show in its forms: the one a person chose (roleFamilyBook),
+  // else, for a row the app made up, the category the role's words point to, or '' so the person picks.
+  function staffRoleCategoryShown(row) {
+    const r = row || {};
+    const nm = String(r.name || r.role || '').trim();
+    // Same trust rule as the colours (roleFamilyBook): a stored guess is never shown as a choice.
+    const chosen = nm ? roleFamilyBook().chosen.get(norm(nm)) : '';
+    if (chosen) return chosen;
+    return suggestRoleCategory(nm);
+  }
 
   function inferRoleCategory(roleRaw, hintCatRaw) {
     const hc = String(hintCatRaw || '').trim();
@@ -44520,7 +44670,7 @@
       if (!k) return;
       const rPol = (typeof window !== 'undefined' && window.MFG_CAP) ? window.MFG_CAP.polishRowCopy(r, 'staff_roles') : r;
       const rawCat = String(rPol.role_category || rPol.category || '').trim();
-      const cat = (rawCat ? (inferRoleCategory('', rawCat) || rawCat) : inferRoleCategory(nm, '')) || 'Site & Operations';
+      const cat = (rawCat ? canonRoleCategoryTyped(rawCat) : inferRoleCategory(nm, '')) || 'Site & Operations';
       const existing = byKey.get(k);
       if (existing) {
         Object.assign(existing, rPol, { name: nm, role: nm, role_category: cat, category: cat, id: existing.id || r.id, voided: false });
@@ -44577,6 +44727,9 @@
       role: nm,
       role_category: cat,
       category: cat,
+      // Registered by a staff, contract or log save, not by a person in Staff Roles: the category
+      // is inferRoleCategory's guess and decides no role colour (roleFamilyBook).
+      role_category_auto: true,
       pay_basis: cat === 'Freelance & Subcontract' ? 'Daily' : 'Monthly',
       operates_equipment: usesEq,
       notes: '',
@@ -49052,7 +49205,7 @@
     const customList = (STATE.customRecords && Array.isArray(STATE.customRecords.staff_members)) ? STATE.customRecords.staff_members : [];
     const customRolesLen = (STATE.customRecords && Array.isArray(STATE.customRecords.staff_roles)) ? STATE.customRecords.staff_roles.length : 0;
     const customAssignLen = (STATE.customRecords && Array.isArray(STATE.customRecords.staff_assignments)) ? STATE.customRecords.staff_assignments.length : 0;
-    const rev = `${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${(rec.employments || []).length}|${(rec.salaries || []).length}|${(rec.attendance || []).length}|${(rec.freelance_entries || []).length}|${(rec.logistics_allowances || []).length}|${(rec.company_drivers || []).length}|${customList.length}|${customRolesLen}|${customAssignLen}`;
+    const rev = `${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${(rec.employments || []).length}|${(rec.salaries || []).length}|${(rec.attendance || []).length}|${(rec.freelance_entries || []).length}|${(rec.logistics_allowances || []).length}|${(rec.company_drivers || []).length}|${customList.length}|${customRolesLen}|${customAssignLen}|${(STATE && STATE._partyHygieneRev) || 0}`;
     if (SEED._staffMembersSeededRev === rev && rec.staff_members.length > 0) return rec.staff_members;
 
     const skipName = v => {
@@ -49182,6 +49335,21 @@
     (rec.staff_assignments || []).forEach(sa => {
       if (sa && !sa.voided) touchName(sa.staff, { company: sa.company || '', role: sa.role || '', default_equipment: sa.equipment || '', multiIndustrySeed: Boolean(sa._multiIndustrySeed), industry: sa._industry || '' });
     });
+
+    // A staff profile is built only for a person with an employment contract or freelance work (any company, any
+    // status, through a confirmed Data Hygiene staff alias too; owner 2026-12-01: "they shouldn't even be there if
+    // they are not staff or freelance and don't have a contract"). A name seen only in the driver register, salaries,
+    // attendance, allowances or role logs gets no profile; a profile a person created or edited in the app
+    // (customRecords) is kept as it is.
+    const contractedAnywhere = typeof window !== 'undefined' && typeof window.__mfgIsStaffContractedInScope === 'function'
+      ? info => window.__mfgIsStaffContractedInScope({ name: info.name, company: info.company || '' }, SEED, 'ALL')
+      : null;
+    if (contractedAnywhere) {
+      Array.from(discovered.keys()).forEach(k => {
+        if (customKeepKeys.has(k)) return;
+        if (!contractedAnywhere(discovered.get(k))) discovered.delete(k);
+      });
+    }
 
     // Drop auto-seeded rows whose underlying operational records were removed/voided (unless explicitly kept in customRecords)
     for (let i = rec.staff_members.length - 1; i >= 0; i--) {
@@ -136345,12 +136513,11 @@
         const catEl = $('f_role_cat');
         if (catEl && rName !== FORM_UI.lastStaffRoleName) {
           FORM_UI.lastStaffRoleName = rName;
-          if (rName && catEl.dataset.userEdited !== '1' && !editId) {
-            const autoCat = inferRoleCategory(rName, '');
-            if (autoCat) catEl.value = autoCat;
-          }
+          // Offer the family the role's words point to; no match leaves the field empty for the
+          // person to choose (the old fallback filled 'Site & Operations' in for anything).
+          if (catEl.dataset.userEdited !== '1' && !editId) catEl.value = suggestRoleCategory(rName);
         }
-        const rCat = val('f_role_cat') || inferRoleCategory(rName, '') || 'Fleet & Drivers';
+        const rCat = val('f_role_cat') || '—';
         const rPay = val('f_role_pay_basis') || 'Monthly';
         const rEq = val('f_role_uses_equip') || 'No';
         setText('calc_srole_cat', rCat);
@@ -146332,7 +146499,9 @@
       ensureStaffRolesSeeded();
       const nm = val('f_role_name');
       const rawCat = val('f_role_cat');
-      const catVal = (rawCat ? (inferRoleCategory('', rawCat) || rawCat) : inferRoleCategory(nm, '')) || 'Site & Operations';
+      // A built-in category in any case reads as itself; anything else typed is a new family and is
+      // kept as typed (it takes a spare colour), never bent into the nearest built-in name.
+      const catVal = (rawCat ? canonRoleCategoryTyped(rawCat) : inferRoleCategory(nm, '')) || 'Site & Operations';
       const payBasis = val('f_role_pay_basis') || 'Monthly';
       const usesEq = val('f_role_uses_equip') || 'No';
       const exclId = (editCtx && editCtx.crKey === 'staff_roles') ? editCtx.id : '';
@@ -146348,6 +146517,9 @@
         role: nm,
         role_category: catVal,
         category: catVal,
+        // The person submitted this category (the field is required and starts empty unless the
+        // role's words point to one), so it is their choice: roleFamilyBook trusts it.
+        role_category_chosen: true,
         pay_basis: payBasis,
         operates_equipment: usesEq
       };
@@ -146618,6 +146790,12 @@
         ? backpayOwedFor(company, st, { ym: val('f_paymonth') || date.slice(0, 7), usd: Math.max(0, amt) })
         : [];
       if (!st) addErr('f_staff', 'Staff is required.');
+      // A new salary or bonus needs a contract or freelance work of the same person in this company first (owner
+      // 2026-12-01). Saved payments, workbook rows and edits are left as they are; Sentinel S7 still lists those.
+      else if (!STATE.editingRecord && company && typeof window.__mfgIsStaffContractedInScope === 'function'
+        && !window.__mfgIsStaffContractedInScope({ name: st, company }, SEED, company)) {
+        addErr('f_staff', 'This person has no contract or freelance work in this company. Add the contract or record the freelance work first.');
+      }
       if (!(amt > 0) && !salBpOwed.length) addErr('f_usd', (salType === 'bonus' ? 'Bonus' : 'Salary') + ' Amount > 0 is required.');
       if (amt < 0) addErr('f_usd', 'Salary Amount cannot be negative.');
       if (salType === 'bonus') {
@@ -148127,7 +148305,7 @@
       if (foot) body.insertBefore(box, foot); else body.appendChild(box);
     }
     box.hidden = false;
-    box.innerHTML = `<strong>Fix before posting (${uniqueErrors.length}):</strong><ul>${uniqueErrors.map(e => `<li${e.field ? ` data-err-field="${esc(e.field)}" class="err-jump-item"` : ''}>${esc(e.msg)}</li>`).join('')}</ul>`;
+    box.innerHTML = `<strong><span>Fix before posting</span> <span data-no-i18n="1">(${uniqueErrors.length}):</span></strong><ul>${uniqueErrors.map(e => `<li${e.field ? ` data-err-field="${esc(e.field)}" class="err-jump-item"` : ''}>${esc(e.msg)}</li>`).join('')}</ul>`;
     box.querySelectorAll('[data-err-field]').forEach(li => {
       li.addEventListener('click', () => {
         const fid = li.getAttribute('data-err-field');
@@ -149286,6 +149464,17 @@
         syncCatRows('employments', 'role');
       }
       if (crKey === 'staff_members') {
+        // Staff Members lists contract and freelance staff only (owner 2026-12-01): a new profile saved before its
+        // contract is kept but not listed, so say what makes it appear.
+        if (!isEditingExisting && typeof window.__mfgIsStaffContractedInScope === 'function'
+          && !window.__mfgIsStaffContractedInScope({ name: record.name, company: record.company || '' }, SEED, 'ALL')) {
+          const newStaffId = String(record.id || '');
+          // Only when the save stood: a server refusal rolls the row back and its own message must stay on screen.
+          setTimeout(() => {
+            const kept = (STATE.customRecords.staff_members || []).some(r => r && String(r.id) === newStaffId && !r.voided);
+            if (kept) toast('Staff profile saved. Add a contract or record freelance work for this person to appear in Staff Members.', 'warn');
+          }, 2500);
+        }
         const initAssignStart = String(record._init_assign_start || record.assign_start || record.date || todayISO()).slice(0, 10);
         delete record._init_assign_start;
         if (!isEditingExisting && (record.role || record.default_equipment)) {
@@ -157473,7 +157662,7 @@
     } else if (form === 'staffrole') {
       setModalControlVal('f_role_name', row.name || row.role || '');
       if ($('f_role_cat')) {
-        setModalControlVal('f_role_cat', row.role_category || row.category || inferRoleCategory(row.name || row.role || '', '') || 'Fleet & Drivers');
+        setModalControlVal('f_role_cat', staffRoleCategoryShown(row));
         $('f_role_cat').dataset.userEdited = '1';
       }
       setModalControlVal('f_role_pay_basis', row.pay_basis || 'Monthly');
@@ -162749,7 +162938,9 @@
       ],
       staff_roles: [
         { key: 'name', label: 'Role Name *', type: 'text', sec: 1, getVal: r => r.name || r.role || '' },
-        { key: 'role_category', label: 'Role Category *', type: 'select', options: ROLE_CATEGORIES, sec: 1, getVal: r => r.role_category || r.category || 'Site & Operations' },
+        // Categories people typed in Staff Roles stay choosable here. A row the app made up shows the
+        // category its words point to, or Not Specified, never the old 'Site & Operations' guess.
+        { key: 'role_category', label: 'Role Category *', type: 'select', options: ROLE_CATEGORIES.concat(Array.from(roleFamilyBook().labelOf.values())), sec: 1, getVal: r => staffRoleCategoryShown(r) },
         { key: 'pay_basis', label: 'Default Pay Basis *', type: 'select', options: ['Monthly', 'Daily'], sec: 2, getVal: r => r.pay_basis || 'Monthly' },
         { key: 'operates_equipment', label: 'Operates Equipment', type: 'select', options: ['No', 'Yes'], sec: 2, getVal: r => r.operates_equipment || 'No' },
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
@@ -170770,7 +170961,11 @@
         } else if (key === 'staff_roles') {
           row.role = row.name || row.role || '';
           const rawCat = String(('role_category' in pendingUpdates ? pendingUpdates.role_category : (row.role_category || row.category)) || '').trim();
-          const rCat = (rawCat ? (inferRoleCategory('', rawCat) || rawCat) : inferRoleCategory(row.name || '', '')) || 'Site & Operations';
+          const rCat = (rawCat ? canonRoleCategoryTyped(rawCat) : inferRoleCategory(row.name || '', '')) || 'Site & Operations';
+          // Only a category the person set in this drawer becomes their choice; a save that left
+          // it alone keeps the row's mark as it was (a made-up row's guess stays a guess).
+          const catChosenNow = 'role_category' in pendingUpdates && Boolean(String(pendingUpdates.role_category || '').trim());
+          if (catChosenNow) { row.role_category_chosen = true; delete row.role_category_auto; }
           row.role_category = rCat;
           row.category = rCat;
           if (SEED) SEED._staffRolesSeededRev = '';
@@ -170779,6 +170974,7 @@
             if (sr && !sr.voided && norm(sr.name || sr.role) === rk) {
               sr.role_category = rCat;
               sr.category = rCat;
+              if (catChosenNow) { sr.role_category_chosen = true; delete sr.role_category_auto; }
               if ('pay_basis' in pendingUpdates) sr.pay_basis = row.pay_basis;
               if ('operates_equipment' in pendingUpdates) sr.operates_equipment = row.operates_equipment;
               if ('notes' in pendingUpdates) sr.notes = row.notes;
@@ -173224,6 +173420,9 @@
     _applyingCustomRecords = true;
     try {
     SEED._customRev = (SEED._customRev || 0) + 1;
+    // A rejected save rewinds _customRev and bumps it back to the same number, with the same row
+    // counts: drop the role family book outright so it never outlives the data it was read from.
+    _roleFamilyBook = null;
     ensureGlobalFinanceTablesSeeded();
     ensureItemsCatalogSeeded();
     ensureStaffMembersSeeded();
@@ -173909,6 +174108,9 @@
         const incTl = Array.isArray(incObj.policy_timeline) ? incObj.policy_timeline : null;
         const curTlTs = String((curObj && curObj.policy_timeline_updated_at) || '');
         const incTlTs = String(incObj.policy_timeline_updated_at || '');
+        // Who uses the attendance machine (att_capture) keeps its own clock too.
+        const curCapTs = String((curObj && curObj.att_capture && curObj.att_capture.updated_at) || '');
+        const incCapTs = String((incObj.att_capture && incObj.att_capture.updated_at) || '');
         // Posted perk months merge month by month on their own rule (higher rev, then the earlier posting).
         const perkPm = opts.skipPerkPostings
           ? { map: (curObj && curObj.perk_postings) || {}, changed: false }
@@ -173932,6 +174134,11 @@
             const incMs = Date.parse(String(incObj.updated_at || ''));
             bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(incMs) ? incMs + 1000 : 0);
           }
+          if (curObj && curObj.att_capture && (!incObj.att_capture || curCapTs > incCapTs)) {
+            merged.att_capture = curObj.att_capture;
+            const incMs = Date.parse(String(incObj.updated_at || ''));
+            bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(incMs) ? incMs + 1000 : 0);
+          }
           if (bumpedMs > 0) merged.updated_at = new Date(bumpedMs).toISOString();
           _LEGACY_CO_TIMELINE_OVERRIDE_KEYS.forEach(k => { delete merged[k]; });
           delete merged.math_override_at;
@@ -173941,11 +174148,12 @@
           ws.companyPolicyDefaults[normKey] = merged;
           _holidayCfgRev = (_holidayCfgRev || 0) + 1;
           changed = true;
-        } else if (curObj && ((incObj.holidays && incHolTs > curHolTs) || (incTl && (!curTl || incTlTs > curTlTs)))) {
+        } else if (curObj && ((incObj.holidays && incHolTs > curHolTs) || (incTl && (!curTl || incTlTs > curTlTs)) || (incObj.att_capture && incCapTs > curCapTs))) {
           const curMs = Date.parse(String(curObj.updated_at || ''));
           const nextMs = Math.max(Date.now(), Number.isFinite(curMs) ? curMs + 1000 : 0);
           const patch = { updated_at: new Date(nextMs).toISOString() };
           if (incObj.holidays && incHolTs > curHolTs) patch.holidays = incObj.holidays;
+          if (incObj.att_capture && incCapTs > curCapTs) patch.att_capture = incObj.att_capture;
           if (incTl && (!curTl || incTlTs > curTlTs)) {
             patch.policy_timeline = incTl.map(w => _stripLegacyCoTimelineWinFields(Object.assign({}, w)));
             patch.policy_timeline_updated_at = incTlTs;
@@ -179421,6 +179629,7 @@
       else if (STATE.pendingCloudPush) { scheduleCloudPushRetry(6000); }
       pullDoorTabletPunches(false);
       scheduleDormantAgreementSweep();
+      try { settleAttCaptureAfterSync(); } catch (err) { console.warn('[att capture] settle after sync failed', err); }
     });
     syncInFlight = runPromise;
     return syncInFlight;
@@ -197983,7 +198192,7 @@
   }
 
   function _syncOverlayModalState(shouldRefreshAtt = false) {
-    const anyModalOpen = ['staffScheduleModal', 'policyGroupModal', 'punchDriftModal', 'shiftTypeModal', 'shiftShareModal', 'policySimDiffDrawer', 'shiftCalPresetModal', 'covStandInModal']
+    const anyModalOpen = ['staffScheduleModal', 'policyGroupModal', 'punchDriftModal', 'shiftTypeModal', 'shiftShareModal', 'policySimDiffDrawer', 'shiftCalPresetModal', 'covStandInModal', 'attCaptureModal']
       .some(id => { const el = $(id); return el && !el.hidden; });
     if (!anyModalOpen) {
       document.body.classList.remove('modal-open');
@@ -205132,6 +205341,12 @@
     const staffNorm = norm(punch.staff);
     const shiftDateStr = String(punch.shift_date || punch.date || todayISO()).slice(0, 10);
     const coName = punch.company || defaultEntryCompany();
+    // A person who keeps attendance by hand on that day (their business counts the machine for selected people
+    // only): the punch stays in the punch log and makes no attendance row, and never touches a row keyed by hand.
+    if (!staffOnMachineOn(punch.staff, coName, shiftDateStr)) {
+      opts.changed = false;
+      return null;
+    }
     const shiftObj = resolveStaffShiftForDate(punch.staff, coName, shiftDateStr);
     const schedH = shiftObj.isWorkday ? (shiftObj.hours || staffScheduledHours(punch.staff, coName, shiftDateStr)) : 0;
 
@@ -205942,11 +206157,13 @@
           ? ' · Half Day (0.5d until Clock OUT)'
           : (isSingleOutOnly ? ' · Only Clock-OUT (No IN) = Half Day (0.5d)' : ' · Half Day (0.5d Late Penalty)'))
         : (punch.late_hours > 0 ? ` · Late -${punch.late_hours}h` : ''));
-    const otSummaryTxt = pairedHours != null
+    // A person who keeps attendance by hand: the punch is greeted with the time only (no lateness, half day or
+    // overtime is counted from it).
+    const otSummaryTxt = !staffOnMachineOn(staffName, coName, shiftDate) ? '' : (pairedHours != null
       ? (overtimeHours > 0
         ? ` · ${pairedHours}h (+${overtimeHours}h OT)`
         : (unapprovedOtHours > 0 ? ` · ${pairedHours}h (0h OT, No OT rule)${penSuffix}` : ` · ${pairedHours}h${penSuffix}`))
-      : penSuffix;
+      : penSuffix);
     STATE.kioskAttPinMsg = STATE.kioskLocked
       ? `${staffName} clocked ${direction} at ${timeStr}`
       : `${staffName} clocked ${direction} at ${timeStr}${otSummaryTxt}`;
@@ -212161,8 +212378,11 @@
     const fullDir = getKioskStaffDirectory({ scopeBySelectedCompany: true });
     // A name employed in two companies opens the company the row belongs to (rules are kept per company).
     const wantCo = norm(opts.company || '');
+    // A named person who is not on the roster (no contract, so no staff profile) is never swapped for the first
+    // person on the list; only a call with no name opens the first entry.
+    const hasName = String(staffName || '').trim() !== '';
     const entry = (wantCo ? fullDir.find(s => norm(s.name) === norm(staffName) && norm(s.company || '') === wantCo) : null)
-      || fullDir.find(s => norm(s.name) === norm(staffName)) || fullDir[0] || null;
+      || fullDir.find(s => norm(s.name) === norm(staffName)) || (hasName ? null : fullDir[0]) || null;
     if (!entry) {
       toast('Staff member not found', 'warn');
       return null;
@@ -212199,6 +212419,13 @@
     // Public holidays are opt-in per person (default: does not receive them).
     const savedHolidaysOn = staffReceivesHolidays(entry.name, entry.company);
     let draftHolidaysOn = savedHolidaysOn;
+    // Attendance from the machine or by hand (a per-person choice only while the business counts the machine
+    // for selected people).
+    const ssmCaptureCfg = getCompanyAttCaptureConfig(entry.company);
+    const ssmCaptureSelectable = ssmCaptureCfg.mode === 'selected';
+    const savedOnMachine = !ssmCaptureSelectable || ssmCaptureCfg.staff.includes(norm(entry.name));
+    let draftOnMachine = savedOnMachine;
+    const ssmCanChangeCapture = ssmCaptureSelectable && canChangeAttCapture(entry.company);
     let draftLateHalfDayMin = Number(rule.late_half_day_after_min != null ? rule.late_half_day_after_min : 60);
     let draftNoClockOutRule = rule.no_clock_out_rule || 'half_day';
     const activeShiftObj = shiftTypes.find(t => t.id === draftShiftId);
@@ -213152,6 +213379,20 @@
                   </div>
                   <div class="muted" style="font-size:11px;margin-top:4px">Applies from today; past holidays keep their logged status. Configured under Holidays &amp; Seasons.</div>
                 </div>
+
+                <div class="ssm-comp-card" id="ssmAttCaptureCard">
+                  <div class="ssm-comp-head">
+                    <label>Attendance Source</label>
+                    <span class="badge ${draftOnMachine ? 'badge-brass' : ''}">${draftOnMachine ? 'On the Machine' : 'By Hand'}</span>
+                  </div>
+                  <div class="ssm-seg-pills">
+                    <button type="button" class="kiosk-qchip ${draftOnMachine ? 'active' : ''}" data-ssm-att-capture="1"${ssmCanChangeCapture ? '' : ' disabled'}>On the Machine</button>
+                    <button type="button" class="kiosk-qchip ${draftOnMachine ? '' : 'active'}" data-ssm-att-capture="0"${ssmCanChangeCapture ? '' : ' disabled'}>By Hand</button>
+                  </div>
+                  <div class="muted" style="font-size:11px;margin-top:4px">${ssmCaptureSelectable
+                    ? 'Applies from today. By hand: punches stay in the punch log and overtime, lateness and absence are keyed by hand.'
+                    : 'This business counts the machine for everyone. To choose people, open Who Uses the Machine on the Staff Roster.'}</div>
+                </div>
               </div>
 
               ${(() => {
@@ -213720,6 +213961,14 @@
         btn.addEventListener('click', () => {
           syncLiveInputs();
           draftHolidaysOn = btn.getAttribute('data-ssm-holidays') === '1';
+          renderModalInner();
+        });
+      });
+      modal.querySelectorAll('[data-ssm-att-capture]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          if (!ssmCanChangeCapture) return;
+          syncLiveInputs();
+          draftOnMachine = btn.getAttribute('data-ssm-att-capture') === '1';
           renderModalInner();
         });
       });
@@ -214814,6 +215063,10 @@
         if (draftHolidaysOn !== savedHolidaysOn) {
           const hr = setStaffReceivesHolidays(entry.name, entry.company, draftHolidaysOn);
           if (hr && hr.ok === false) toast(hr.error || 'Could not save the holiday setting', 'warn');
+        }
+        if (ssmCanChangeCapture && draftOnMachine !== savedOnMachine) {
+          const cr = setStaffOnMachine(entry.name, entry.company, draftOnMachine);
+          if (cr && cr.ok === false) toast(cr.error || 'Could not save who uses the machine', 'warn');
         }
         const bfCnt = saveRes && saveRes.attBackfill ? Number(saveRes.attBackfill.updatedRows || 0) : 0;
         const ssmRemLeg = detectLegacyTenthHourBackfill({ company: entry.company, staffNames: [entry.name], countOnly: true });
@@ -216869,6 +217122,679 @@
     postWorkScheduleMutation({ op: 'set_company_holidays', company: co });
     syncWithCloud(true);
     return { ok: true, changed: true, recalcRows: rc.attUpdated + rc.punchesUpdated, handKept: rc.handKept };
+  }
+
+  // ---- Who uses the attendance machine (owner 2026-12-01) ----
+  // Per business, the machine (wall kiosk, door tablet) makes attendance for everyone (mode 'all': the default,
+  // and what every business did before this setting) or only for the people ticked (mode 'selected'), each
+  // from a date. Everyone else keeps attendance by hand: their punches stay in the punch log and make no
+  // attendance row, so no lateness, half day or overtime comes from the machine for them.
+  // Stored on the business like the holiday selection, on its own clock:
+  //   workSchedules.companyPolicyDefaults[norm(co)].att_capture = { mode, people: { key: [{ from, to }] }, updated_at }
+  // `people` is dated the way holiday people are (normalizeHolidayPeople): ticking starts a period, unticking
+  // ends it yesterday, so days already counted from the machine stay as they were.
+  // A machine row for a person and day that is by hand is taken out of attendance as a void whose reason is
+  // ATT_CAPTURE_VOID_REASON (the server signs the seat that made the change); that reason is how the row is
+  // recognised and brought back when the person is on the machine for that day again.
+  // `var`: syncAttendanceRecordFromPunch can run before this line is reached at start-up.
+  var _attCaptureIdx = new Map();
+  var _attCaptureSettleTried = new Set();
+  const ATT_CAPTURE_VOID_REASON = 'Attendance kept by hand: machine punch not counted';
+
+  function normalizeAttCaptureMode(m) {
+    return m === 'selected' ? 'selected' : 'all';
+  }
+
+  // The business's stored choice (a normalized copy; never the live object). `staff` lists the people on the
+  // machine now (an open period); it only matters while mode is 'selected'.
+  function getCompanyAttCaptureConfig(company) {
+    const ws = ensureWorkSchedulesState();
+    const entry = ws.companyPolicyDefaults[norm(company)];
+    const raw = (entry && typeof entry === 'object' && entry.att_capture && typeof entry.att_capture === 'object') ? entry.att_capture : null;
+    const people = normalizeHolidayPeople(raw && raw.people);
+    const staff = Object.keys(people).filter(k => holidayPeopleOpen(people[k]));
+    return { mode: normalizeAttCaptureMode(raw && raw.mode), people, staff, updated_at: String((raw && raw.updated_at) || ''), exists: Boolean(raw) };
+  }
+
+  // Stores the choice on the business's entry and keeps whatever else that entry holds.
+  function saveCompanyAttCaptureConfig(company, cfg) {
+    const ws = ensureWorkSchedulesState();
+    const co = String(company || '').trim();
+    const coKey = norm(co);
+    if (!coKey) return null;
+    const prev = ws.companyPolicyDefaults[coKey];
+    const prevObj = (prev && typeof prev === 'object') ? prev : (prev ? { group_id: String(prev) } : {});
+    const prevTs = String((prevObj.att_capture && prevObj.att_capture.updated_at) || '');
+    const nowIso = _nextWsUpdatedIso(prevTs > String(prevObj.updated_at || '') ? prevTs : prevObj.updated_at);
+    ws.companyPolicyDefaults[coKey] = Object.assign({}, prevObj, {
+      company: prevObj.company || co,
+      att_capture: { mode: normalizeAttCaptureMode(cfg && cfg.mode), people: normalizeHolidayPeople(cfg && cfg.people), updated_at: nowIso },
+      updated_at: nowIso
+    });
+    _TIME24_WS_REV++;
+    return ws.companyPolicyDefaults[coKey];
+  }
+
+  // Null while the business counts the machine for everyone; else who is on it and from when. Kept per stored
+  // choice object, so a save or a sync that replaces the choice is seen at once.
+  function companyAttCaptureIndex(company) {
+    const ws = ensureWorkSchedulesState();
+    const coKey = norm(company);
+    const entry = coKey ? ws.companyPolicyDefaults[coKey] : null;
+    const raw = (entry && typeof entry === 'object') ? entry.att_capture : null;
+    if (!raw || typeof raw !== 'object' || raw.mode !== 'selected') return null;
+    let hit = _attCaptureIdx.get(coKey);
+    if (!hit || hit.raw !== raw) {
+      hit = { raw, people: normalizeHolidayPeople(raw.people) };
+      _attCaptureIdx.set(coKey, hit);
+    }
+    return hit;
+  }
+
+  // Does the machine make attendance for this person on this day? True for everyone unless their business
+  // counts the machine for selected people only and they are not ticked for that day.
+  function staffOnMachineOn(staffName, company, isoDate) {
+    const idx = companyAttCaptureIndex(company);
+    if (!idx) return true;
+    return holidayPeopleReceiveOn(idx.people[norm(staffName)], String(isoDate || todayISO()).slice(0, 10));
+  }
+
+  // A row the machine made: a door tablet row, or a wall kiosk row, known by the note the kiosk itself writes
+  // ("Kiosk Face ID (Only IN 07:54 ...", and before v19.6.152 the whole note "Kiosk PIN (IN @ 07:54)"). A note a
+  // person typed that merely starts with the word Kiosk is not one. Not covered: a pre-v19.6.152 row made by a
+  // lone clock-out and punched out again ("Kiosk PIN ( · OUT 16:05)"); hand rows were rewritten to that wording
+  // too, so it cannot be told apart and such a row is left as it is.
+  var KIOSK_MADE_NOTE_RE = /^Kiosk [^()]{1,24} \((?:(?:IN |Only IN |Only OUT )\d{1,2}:\d{2}|(?:IN|OUT) @ \d{1,2}:\d{2}(?::\d{2})?\)$)/;
+  var _attCaptureDialogGen = 0;
+  function isMachineMadeAttRow(a) {
+    return Boolean(a && (a.origin === 'door_tablet' || a.origin === 'wall_kiosk' || KIOSK_MADE_NOTE_RE.test(String(a.notes || ''))));
+  }
+
+  // The day newly ticked people are counted from when no day is chosen: today while the business already
+  // counts selected people; on the switch from Everyone, the day of its earliest machine row, so the days
+  // already counted for the people ticked stay as they are (only the people left unticked lose their rows).
+  function attCaptureDefaultFrom(company) {
+    const today = todayISO();
+    if (getCompanyAttCaptureConfig(company).mode === 'selected') return today;
+    const coNorm = norm(company);
+    let first = today;
+    (STATE.customRecords.attendance || []).forEach(a => {
+      if (!a || !a.staff || norm(a.company || '') !== coNorm || !isMachineMadeAttRow(a)) return;
+      if (a.voided && !isAttCaptureWithdrawnRow(a)) return;
+      const d = String(a.set_date || a.date || '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d < first) first = d;
+    });
+    return first;
+  }
+
+  // A machine row a person has since corrected is that person's row and is never taken out.
+  function isHandOwnedMachineAttRow(a) {
+    if (!a) return false;
+    if (a.origin === 'door_tablet') return isHandOwnedTabletRow(a);
+    if (a.manual_override === true) return true;
+    return Boolean(a.modified_by) && (!a.tab_sig || attendanceFigureSig(a) !== a.tab_sig);
+  }
+
+  function isAttCaptureWithdrawnRow(a) {
+    return Boolean(a && a.voided && String(a.void_reason || '').trim() === ATT_CAPTURE_VOID_REASON);
+  }
+
+  function canChangeAttCapture(company) {
+    return canEditShiftsAndRules(null, company) && canVoid();
+  }
+
+  // Machine rows of one business against who uses the machine. A live row for a person and day that is by hand
+  // is taken out. A row taken out that way comes back only in the Apply that switches its day on again
+  // (opts.prev = the choice before that Apply) and only while no other row stands for that person and day; it
+  // is never brought back by the pass after a cloud pull, so voiding a row keyed by hand later does not put a
+  // machine row back by itself. Left alone: rows a person corrected, rows in a closed month, Extra and
+  // Config rows. opts.dry counts without writing; opts.mode / opts.people judge a choice that is not stored
+  // yet (the preview); opts.onlyNew skips rows this page already tried (the pass after a cloud pull).
+  // Days worked out again from the punch log (`rebuilt`, counted without a dollar figure: their pay is worked
+  // out when they are written): a row coming back whose day has a later punch than the row shows is brought
+  // up to that punch; and with opts.prev (the choice before an Apply) a day the Apply switches on, punched
+  // while the person was by hand and so without any machine row, gets its row from the day's last punch. The
+  // punch log holds the most recent punches only, so older days are not rebuilt.
+  function settleAttCaptureRows(company, opts = {}) {
+    const co = String(company || '').trim();
+    const coNorm = norm(co);
+    const out = { withdrawn: 0, restored: 0, rebuilt: 0, handKept: 0, closedKept: 0, netUsd: 0, showDollars: false, people: [] };
+    if (!coNorm || !Array.isArray(STATE.customRecords.attendance)) return out;
+    const cfg = getCompanyAttCaptureConfig(co);
+    const mode = normalizeAttCaptureMode(opts.mode || cfg.mode);
+    const people = opts.people ? normalizeHolidayPeople(opts.people) : cfg.people;
+    const onMachine = (sk, d) => mode !== 'selected' || holidayPeopleReceiveOn(people[sk], d);
+    // The choice before an Apply: only the days that Apply switches on can get a row back or a row made.
+    const hasPrev = Boolean(opts.prev);
+    const prevMode = hasPrev ? normalizeAttCaptureMode(opts.prev.mode) : 'all';
+    const prevPeople = hasPrev ? normalizeHolidayPeople(opts.prev.people) : {};
+    const wasOn = (sk, d) => prevMode !== 'selected' || holidayPeopleReceiveOn(prevPeople[sk], d);
+    const rows = STATE.customRecords.attendance;
+    const dayOf = a => String(a.set_date || a.date || '').slice(0, 10);
+    const isDayRow = a => !/^(extra|config)/i.test(String(a.type || a.status || ''));
+    const showDollars = Boolean(opts.dry) && canViewPayrollDollarAmounts();
+    out.showDollars = showDollars;
+    const closed = (a, d) => {
+      const g = (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function')
+        ? window.MFG_AI_EDGE.checkPeriodCloseGuard(a.company || co, d, String(a.rep_date || d).slice(0, 10)) : null;
+      return Boolean(g && g.blocked);
+    };
+    const live = new Set();
+    const machineDays = new Set();   // every person and day that has a machine row, live or not
+    rows.forEach(a => {
+      if (!a || !a.staff || norm(a.company || '') !== coNorm || !isDayRow(a)) return;
+      const k = norm(a.staff) + '|' + dayOf(a);
+      if (!a.voided) live.add(k);
+      if (isMachineMadeAttRow(a)) machineDays.add(k);
+    });
+    // The last punch the punch log holds per person and shift day (wall kiosk list and door tablet feed).
+    const punchIn = p => fmtAttClockTime(p.direction === 'IN' ? p.time : (p.in_time || ''));
+    const punchOut = p => fmtAttClockTime(p.direction === 'OUT' ? p.time : (p.out_time || ''));
+    const lastPunch = new Map();
+    const scanPunches = (list, isTab) => (list || []).forEach(p => {
+      if (!p || p.voided || !p.staff || norm(p.company || '') !== coNorm) return;
+      const d = String(p.shift_date || p.date || '').slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return;
+      const k = norm(p.staff) + '|' + d;
+      const cur = lastPunch.get(k);
+      if (!cur || String(p.iso || '') > String(cur.p.iso || '')) lastPunch.set(k, { p, isTab, sk: norm(p.staff), d });
+    });
+    scanPunches(sanitizeKioskPunchesList(STATE.kioskPunches), false);
+    scanPunches(doorTabletPunchList(), true);
+    // Writes (or brings up to date) the day's row from its last punch, the way the kiosk and the tablet
+    // import do. Never called on a day that has a live row of another kind.
+    const writeFromPunch = lp => (lp.isTab
+      ? syncAttendanceRecordFromPunch(lp.p, {
+        rowId: doorTabletRowId(lp.p.staff, lp.p.company, lp.d), deferPersist: true, sourceLabel: 'Door tablet', enteredBy: DOOR_TABLET_SIGNATURE,
+        origin: 'door_tablet', onlyOrigin: 'door_tablet', matchCompany: true, keepStampIfSame: true, withdrawnBy: DOOR_TABLET_SIGNATURE
+      })
+      : syncAttendanceRecordFromPunch(lp.p, { deferPersist: true, matchCompany: true }));
+    const refreshList = [];
+    const byPerson = new Map();
+    const note = (a, field, usd) => {
+      const sk = norm(a.staff);
+      let p = byPerson.get(sk);
+      if (!p) { p = { key: sk, name: a.staff, withdrawn: 0, restored: 0, rebuilt: 0, usd: 0 }; byPerson.set(sk, p); }
+      p[field]++;
+      p.usd = round2(p.usd + usd);
+    };
+    const au = activeUser() || {};
+    const who = au.full_name || au.name || au.email || 'Supervisor';
+    const whoEmail = String(au.email || '').trim().toLowerCase();
+    for (let i = 0; i < rows.length; i++) {
+      const a = rows[i];
+      if (!a || !a.staff || norm(a.company || '') !== coNorm || !isMachineMadeAttRow(a) || !isDayRow(a)) continue;
+      const d = dayOf(a);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
+      const sk = norm(a.staff);
+      const on = onMachine(sk, d);
+      const takeOut = !a.voided && !on;
+      const bringBack = !takeOut && on && hasPrev && !wasOn(sk, d) && isAttCaptureWithdrawnRow(a);
+      if (!takeOut && !bringBack) continue;
+      if (closed(a, d)) { if (takeOut) out.closedKept++; continue; }
+      if (takeOut && isHandOwnedMachineAttRow(a)) { out.handKept++; continue; }
+      if (bringBack && live.has(sk + '|' + d)) continue;
+      // Once per row, direction and stored choice: a later change of the choice may move the same row again.
+      const tryKey = `${a.id}|${takeOut ? 'out' : 'back'}|${cfg.updated_at}`;
+      if (opts.onlyNew && _attCaptureSettleTried.has(tryKey)) continue;
+      // A row coming back whose day has a later punch than the row shows (the person punched again while by
+      // hand) is brought up to that punch, so it never returns as a half day for a clock-out that was made.
+      const lp = bringBack ? lastPunch.get(sk + '|' + d) : null;
+      const stale = Boolean(lp) && (lp.isTab === (a.origin === 'door_tablet'))
+        && (punchIn(lp.p) !== fmtAttClockTime(a.in_time || a.check_in || '') || punchOut(lp.p) !== fmtAttClockTime(a.out_time || a.check_out || ''));
+      // Pay moves by the row's own net figure: taking a row out removes it, bringing it back adds it.
+      let usd = 0;
+      if (showDollars && !stale) {
+        const probe = bringBack ? Object.assign({}, a, { voided: false }) : a;
+        const net = Number(computeAttendanceRowDollarImpact(probe).netImpactUsd || 0);
+        usd = takeOut ? -net : net;
+        out.netUsd = round2(out.netUsd + usd);
+      }
+      note(a, takeOut ? 'withdrawn' : (stale ? 'rebuilt' : 'restored'), usd);
+      if (takeOut) out.withdrawn++;
+      else {
+        if (stale) out.rebuilt++;
+        else out.restored++;
+        live.add(sk + '|' + d);
+      }
+      if (opts.dry) continue;
+      if (stale) refreshList.push(lp);
+      _attCaptureSettleTried.add(tryKey);
+      _ATT_PRE_RENDER_HYDRATED.delete(a);
+      if (takeOut) {
+        a.voided = true;
+        a.voided_by = who;
+        if (whoEmail) a.voided_by_email = whoEmail;
+        a.voided_at = nextMonotonicIsoForRecord(a);
+        a.void_reason = ATT_CAPTURE_VOID_REASON;
+        a.modified_at = a.voided_at;
+        delete a.restored_at;
+        delete a.restored_by;
+        live.delete(sk + '|' + d);
+      } else {
+        a.voided = false;
+        delete a.voided_by;
+        delete a.voided_by_email;
+        delete a.voided_at;
+        delete a.void_reason;
+        a.restored_at = nextMonotonicIsoForRecord(a);
+        a.restored_by = who;
+        a.modified_at = a.restored_at;
+      }
+    }
+    // Days this Apply switches on that were punched while the person was by hand: no machine row was ever
+    // made for them, so the row is made now from the day's last punch. Not for a day that has any row of its
+    // own (live, or a machine row someone voided), a day still ahead, or a closed month.
+    const makeList = [];
+    if (hasPrev) {
+      const today = todayISO();
+      lastPunch.forEach((lp, k) => {
+        if (lp.d > today || !onMachine(lp.sk, lp.d) || wasOn(lp.sk, lp.d)) return;
+        if (live.has(k) || machineDays.has(k)) return;
+        if (closed({ company: co }, lp.d)) return;
+        out.rebuilt++;
+        note({ staff: lp.p.staff }, 'rebuilt', 0);
+        live.add(k);
+        makeList.push(lp);
+      });
+    }
+    if (!opts.dry) {
+      // The stored choice already has these days on the machine, so the punch is counted like any other.
+      refreshList.concat(makeList).forEach(lp => {
+        try { writeFromPunch(lp); } catch (err) { console.warn('[att capture] day not rebuilt from its punch', err); }
+      });
+    }
+    out.people = Array.from(byPerson.values()).sort((x, y) => ((y.withdrawn + y.restored + y.rebuilt) - (x.withdrawn + x.restored + x.rebuilt)) || x.name.localeCompare(y.name));
+    if (!opts.dry && !opts.deferApply && (out.withdrawn || out.restored || out.rebuilt)) applyCustomRecordsToSeed();
+    return out;
+  }
+
+  // The choice an Apply would store: the business's mode and people after the ticks in spec.staffOn
+  // ({ '<staff>': bool }, only the people touched in the dialog). Newly ticked: on the machine from
+  // spec.staffFrom (today unless an earlier day is chosen on purpose); a person already on it who is ticked
+  // again with an earlier day is counted from that day. Unticked: by hand from today, earlier days stay.
+  function planCompanyAttCapture(spec) {
+    const co = String((spec && spec.company) || '').trim();
+    const cfg = getCompanyAttCaptureConfig(co);
+    const mode = normalizeAttCaptureMode((spec && spec.mode) || cfg.mode);
+    const today = todayISO();
+    const yday = shiftCalAddDays(today, -1);
+    const rawFrom = String((spec && spec.staffFrom) || '').slice(0, 10);
+    const from = (/^\d{4}-\d{2}-\d{2}$/.test(rawFrom) && rawFrom <= today) ? rawFrom : attCaptureDefaultFrom(co);
+    let people = cfg.people;
+    const staffOn = (spec && spec.staffOn) || {};
+    Object.keys(staffOn).forEach(k0 => {
+      const sk = norm(k0);
+      if (!sk) return;
+      const cur = people[sk] || [];
+      const openP = cur.find(p => !p.to) || null;
+      if (staffOn[k0]) {
+        if (!openP || from < openP.from) people = holidayPeopleStart(people, sk, from);
+      } else if (openP) {
+        people = holidayPeopleStop(people, sk, yday);
+      }
+    });
+    const changed = mode !== cfg.mode || JSON.stringify(people) !== JSON.stringify(cfg.people) || (!cfg.exists && mode === 'selected');
+    return { company: co, mode, people, prev: cfg, changed, staffNow: Object.keys(people).filter(k => holidayPeopleOpen(people[k])).length };
+  }
+
+  // Read-only: the rows an Apply of this spec would take out of attendance or bring back, per person, and what
+  // that does to pay (dollars only for a seat that may see payroll dollars), plus the days it would work out
+  // again from the punch log (a count: their pay is known once they are written).
+  function computeAttCaptureImpact(spec) {
+    const plan = planCompanyAttCapture(spec);
+    const rc = settleAttCaptureRows(plan.company, { dry: true, mode: plan.mode, people: plan.people, prev: plan.prev });
+    return Object.assign(rc, { company: plan.company, mode: plan.mode, changed: plan.changed, staffNow: plan.staffNow });
+  }
+
+  // Stores who uses the machine for one business and settles its machine rows.
+  function applyCompanyAttCapture(spec) {
+    const co = String((spec && spec.company) || '').trim();
+    if (!co) return { ok: false, error: 'Choose a business' };
+    if (!canChangeAttCapture(co)) return { ok: false, error: 'Changing who uses the machine needs a seat that can change attendance rules and void records for this business' };
+    const plan = planCompanyAttCapture(spec);
+    if (!plan.changed) return { ok: true, changed: false, withdrawn: 0, restored: 0, rebuilt: 0, handKept: 0, closedKept: 0, staffNow: plan.staffNow, mode: plan.mode };
+    saveCompanyAttCaptureConfig(co, { mode: plan.mode, people: plan.people });
+    const rc = settleAttCaptureRows(co, { prev: plan.prev });
+    saveLocalAuthAndRecords();
+    postWorkScheduleMutation({ op: 'set_company_att_capture', company: co });
+    syncWithCloud(true);
+    return { ok: true, changed: true, withdrawn: rc.withdrawn, restored: rc.restored, rebuilt: rc.rebuilt, handKept: rc.handKept, closedKept: rc.closedKept, staffNow: plan.staffNow, mode: plan.mode };
+  }
+
+  // One person's switch (staff schedule studio), in a business that counts the machine for selected people.
+  function setStaffOnMachine(staffName, company, on, fromIso) {
+    const co = String(company || '').trim();
+    const k = norm(staffName);
+    if (!k || !co) return { ok: false, error: 'Staff member and business are required' };
+    const cfg = getCompanyAttCaptureConfig(co);
+    if (cfg.mode !== 'selected') return { ok: false, error: 'This business counts the machine for everyone' };
+    if (cfg.staff.includes(k) === Boolean(on)) return { ok: true, changed: false };
+    return applyCompanyAttCapture({ company: co, mode: 'selected', staffOn: { [k]: Boolean(on) }, staffFrom: fromIso });
+  }
+
+  // After a cloud pull: a row an out-of-date tablet made for a person who is by hand is taken out, by a seat
+  // that may change the choice. Each row is tried once per stored choice (a row the server refuses is not
+  // sent again and again). Rows are never brought back here. Does nothing while no business has a selection.
+  function settleAttCaptureAfterSync() {
+    if (!STATE.authed || STATE.kioskLocked || isDemoScopeActive() || !canVoid()) return 0;
+    const ws = ensureWorkSchedulesState();
+    let n = 0;
+    Object.keys(ws.companyPolicyDefaults || {}).forEach(coKey => {
+      const entry = ws.companyPolicyDefaults[coKey];
+      if (!entry || typeof entry !== 'object' || !entry.att_capture) return;
+      const co = String(entry.company || coKey);
+      if (!canEditShiftsAndRules(null, co)) return;
+      const rc = settleAttCaptureRows(co, { onlyNew: true, deferApply: true });
+      n += rc.withdrawn + rc.restored + rc.rebuilt;
+    });
+    if (n) {
+      applyCustomRecordsToSeed();
+      saveLocalAuthAndRecords();
+      if (STATE.view === 'payroll_attendance') renderApp();
+      syncWithCloud(true);
+    }
+    return n;
+  }
+
+  // The button that opens the dialog (Staff Roster and the collapsed policy card), with what the business does now.
+  function renderAttCaptureOpenBtnHtml(company, opts = {}) {
+    const co = String(company || '').trim();
+    const cfg = co ? getCompanyAttCaptureConfig(co) : null;
+    const stateHtml = !cfg
+      ? ''
+      : (cfg.mode === 'selected'
+        ? `<span class="badge badge-brass"><b class="mono" data-no-i18n="1">${fmtNum(cfg.staff.length)}</b> <span>on the machine</span></span>`
+        : '<span class="badge">Everyone</span>');
+    return `<button type="button" class="btn ${opts.mini ? 'kiosk-mini-btn' : ''}" data-open-att-capture="${esc(co)}">${ic('clock_in')} <span>Who Uses the Machine</span> ${stateHtml}</button>`;
+  }
+
+  function closeAttCaptureModal() {
+    _attCaptureDialogGen++;   // anything a closed dialog still has in flight (a cloud read before saving) is dropped
+    const m = $('attCaptureModal');
+    if (m) m.hidden = true;
+    document.body.classList.remove('modal-open');
+    if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') renderApp();
+  }
+
+  // Who Uses the Machine: per business, everyone or only the people ticked. Before Apply the dialog shows the
+  // machine rows that would leave attendance (or come back) and, for a seat that sees payroll dollars, what
+  // that does to pay; an Apply that takes rows out asks for a second click.
+  function openAttCaptureModal(opts = {}) {
+    const buAll = getAttendanceDefaultsCompanies(STATE.company);
+    const buList = buAll.length ? buAll : [defaultEntryCompany() || 'WTC'];
+    const wantCo = norm(opts.company || '');
+    const scopedCo = COMPANY_BU_MATCH[STATE.company] || '';
+    const startCo = buList.find(c => norm(c) === wantCo) || buList.find(c => norm(c) === norm(scopedCo)) || buList[0];
+    const today = todayISO();
+    const gen = ++_attCaptureDialogGen;   // this opening of the dialog
+    const st = { company: startCo, mode: 'all', staffOn: {}, staffFrom: today, fromDefault: today, search: String(opts.focusStaff || '').slice(0, 40), armed: false, staffCache: null, touched: false, stamp: '', busy: false };
+    const loadCompany = co => {
+      const cfgCo = getCompanyAttCaptureConfig(co);
+      st.company = co;
+      st.mode = cfgCo.mode;
+      st.stamp = cfgCo.updated_at;
+      st.staffOn = {};
+      // On the switch from Everyone the people ticked keep the days already counted (see attCaptureDefaultFrom).
+      st.fromDefault = attCaptureDefaultFrom(co);
+      st.staffFrom = st.fromDefault;
+      st.armed = false;
+      st.staffCache = null;
+      st.touched = false;
+    };
+    loadCompany(startCo);
+    // The choice is one list per business: read the cloud's copy before showing it and again before saving, so
+    // a choice made on another device a moment ago is the one being changed.
+    const pullLatest = () => Promise.race([
+      Promise.resolve().then(() => syncWithCloud(false)).catch(() => false),
+      new Promise(resolve => setTimeout(resolve, 5000))
+    ]);
+
+    let modal = $('attCaptureModal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'attCaptureModal';
+      modal.className = 'modal-backdrop kiosk-submodal-backdrop';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      wireBackdropDismiss(modal, closeAttCaptureModal);
+      document.body.appendChild(modal);
+    }
+
+    // Active staff of the business, the people who punch most first (hard rule 11): punches of the last 30 days
+    // on the wall kiosk and the door tablets.
+    const staffNow = () => {
+      if (!st.staffCache) {
+        const coN = norm(st.company);
+        const since = shiftIsoDateByDays(today, -30);
+        const cnt = new Map();
+        sanitizeKioskPunchesList(STATE.kioskPunches).concat(doorTabletPunchList()).forEach(p => {
+          if (!p || p.voided || !p.staff || norm(p.company || '') !== coN) return;
+          if (String(p.shift_date || p.date || '') < since) return;
+          const k = norm(p.staff);
+          cnt.set(k, (cnt.get(k) || 0) + 1);
+        });
+        const saved = new Set(getCompanyAttCaptureConfig(st.company).staff);
+        const seen = new Set();
+        const list = [];
+        // statusFilter 'active' is the test for a contract in force today (activeOnly alone also returns people
+        // whose contract has ended).
+        getKioskStaffDirectory({ companyOverride: st.company, strictCompanyScope: true, statusFilter: 'active', biometricOnly: true }).forEach(s => {
+          if (!s || !s.name || s.isEndedContract || norm(s.company || '') !== coN) return;
+          const key = norm(s.name);
+          if (seen.has(key)) return;
+          seen.add(key);
+          list.push({ key, name: s.name, saved: saved.has(key), n: cnt.get(key) || 0 });
+        });
+        list.sort((a, b) => (b.n - a.n) || a.name.localeCompare(b.name));
+        st.staffCache = list;
+      }
+      return st.staffCache.map(s => Object.assign({}, s, { on: Object.prototype.hasOwnProperty.call(st.staffOn, s.key) ? Boolean(st.staffOn[s.key]) : s.saved }));
+    };
+    const specNow = () => ({ company: st.company, mode: st.mode, staffOn: Object.assign({}, st.staffOn), staffFrom: st.staffFrom });
+
+    const render = () => {
+      const canWrite = canChangeAttCapture(st.company);
+      const staff = st.mode === 'selected' ? staffNow() : [];
+      const onCnt = staff.filter(s => s.on).length;
+      const sq = norm(st.search);
+      let imp = null;
+      try { imp = computeAttCaptureImpact(specNow()); } catch (err) { console.warn('[att capture] preview not worked out', err); }
+      if (window.__MFG_HEADLESS_TEST) window.__lastAttCaptureImpact = imp;
+      const prevStaffBox = modal.querySelector('.scp-staff');
+      const keepStaffTop = prevStaffBox ? prevStaffBox.scrollTop : 0;
+      const pvPeople = imp ? imp.people.slice(0, 8) : [];
+      const pvMore = imp ? Math.max(0, imp.people.length - pvPeople.length) : 0;
+      modal.innerHTML = `
+        <div class="modal-card scp-card" style="width:min(720px,96vw);max-width:720px">
+          <div class="modal-head">
+            <div>
+              <div class="modal-title">${ic('clock_in')} <span>Who Uses the Machine</span></div>
+              <div class="modal-sub">Choose whose attendance comes from the attendance machine. Everyone else stays by hand: overtime, lateness and absence are keyed by hand for them.</div>
+            </div>
+            <button type="button" class="icon-btn" id="acmCloseBtn" aria-label="Close">✕</button>
+          </div>
+          <div class="modal-body scp-body">
+            ${buList.length > 1 ? `
+              <div class="scp-section-head">Business</div>
+              <div class="scp-cos" role="group" aria-label="Business">
+                ${buList.map(co => `<button type="button" class="kiosk-qchip ${norm(co) === norm(st.company) ? 'active' : ''}" data-acm-co="${esc(co)}" data-no-i18n="1">${esc(co)}</button>`).join('')}
+              </div>` : ''}
+            <div class="scp-presets" style="grid-template-columns:repeat(2,minmax(0,1fr))" role="group" aria-label="Who Uses the Machine">
+              <button type="button" class="scp-preset ${st.mode === 'all' ? 'active' : ''}" data-acm-mode="all"${canWrite ? '' : ' disabled'}>
+                <strong>Everyone</strong><small>Every punch on the machine makes attendance.</small>
+              </button>
+              <button type="button" class="scp-preset ${st.mode === 'selected' ? 'active' : ''}" data-acm-mode="selected"${canWrite ? '' : ' disabled'}>
+                <strong>Only the People I Tick</strong><small>Everyone else stays by hand. Their punches are kept in the punch log and count for nothing.</small>
+              </button>
+            </div>
+            ${st.mode === 'selected' ? `
+              <div class="scp-section-head scp-staff-head">
+                <span>People on the Machine</span>
+                <b class="mono" id="acmCount" data-no-i18n="1">${onCnt}/${staff.length}</b>
+                <input type="search" id="acmSearch" class="scp-staff-search" maxlength="40" placeholder="Search staff" value="${esc(st.search)}" aria-label="Search staff">
+              </div>
+              <div class="scp-staff-from">
+                <label for="acmFrom">People ticked now are counted from</label>
+                <input type="date" id="acmFrom" value="${esc(st.staffFrom)}" max="${esc(today)}"${canWrite ? '' : ' disabled'}>
+                <span class="muted">Unticking moves a person to by hand from today. Days already counted from the machine stay.</span>
+              </div>
+              <div class="scp-staff">
+                <div class="scp-staff-ghead">
+                  <span class="scp-shift-cnt">The people who punch most come first.</span>
+                  <button type="button" class="kiosk-qchip" id="acmAllBtn"${canWrite ? '' : ' disabled'}>All</button>
+                  <button type="button" class="kiosk-qchip" id="acmNoneBtn"${canWrite ? '' : ' disabled'}>None</button>
+                </div>
+                <div class="scp-staff-list">
+                  ${staff.length ? staff.map(s => `
+                    <label class="scp-staff-chip ${s.on ? 'on' : ''}" ${sq && !norm(s.name).includes(sq) ? 'hidden' : ''}>
+                      <input type="checkbox" data-acm-staff="${esc(s.key)}" ${s.on ? 'checked' : ''}${canWrite ? '' : ' disabled'}>
+                      <span data-no-i18n="1">${esc(s.name)}</span>${s.n ? ` <b class="mono" data-no-i18n="1" data-ui-tip="Punches in the last 30 days">${fmtNum(s.n)}</b>` : ''}
+                    </label>`).join('') : '<div class="muted">No active staff in this business.</div>'}
+                </div>
+              </div>` : ''}
+            ${imp ? `
+              <div class="scp-preview" id="acmPreview">
+                ${imp.changed ? '' : '<span class="scp-pv-item"><span>Nothing changes yet.</span></span>'}
+                ${imp.withdrawn ? `<span class="scp-pv-item is-warn"><b class="mono">${fmtNum(imp.withdrawn)}</b> <span>machine rows leave attendance</span></span>` : ''}
+                ${imp.restored ? `<span class="scp-pv-item"><b class="mono">${fmtNum(imp.restored)}</b> <span>machine rows come back into attendance</span></span>` : ''}
+                ${imp.rebuilt ? `<span class="scp-pv-item"><b class="mono">${fmtNum(imp.rebuilt)}</b> <span>days are worked out from the punch log when applied</span></span>` : ''}
+                ${imp.handKept ? `<span class="scp-pv-item"><b class="mono">${fmtNum(imp.handKept)}</b> <span>rows corrected by hand stay as they are</span></span>` : ''}
+                ${imp.closedKept ? `<span class="scp-pv-item"><b class="mono">${fmtNum(imp.closedKept)}</b> <span>rows in a closed month stay as they are</span></span>` : ''}
+                ${imp.showDollars && (imp.withdrawn || imp.restored) ? `<span class="scp-pv-item"><span>${imp.rebuilt ? 'Pay changes by (rows leaving and coming back)' : 'Pay changes by'}</span> <b class="mono" data-no-i18n="1">${imp.netUsd >= 0 ? '+' : '-'}${fmtUSD(Math.abs(imp.netUsd), 2)}</b></span>` : ''}
+              </div>
+              ${pvPeople.length ? `
+                <div class="scp-staff-list" id="acmImpactPeople">
+                  ${pvPeople.map(p => `<span class="scp-staff-chip"><span data-no-i18n="1">${esc(p.name)}</span> <b class="mono" data-no-i18n="1">${[p.withdrawn ? `-${fmtNum(p.withdrawn)}` : '', (p.restored + p.rebuilt) ? `+${fmtNum(p.restored + p.rebuilt)}` : ''].filter(Boolean).join(' ')}</b></span>`).join('')}
+                  ${pvMore ? `<span class="scp-staff-chip"><b class="mono" data-no-i18n="1">+${fmtNum(pvMore)}</b></span>` : ''}
+                </div>` : ''}` : ''}
+          </div>
+          <div class="modal-foot" style="justify-content:flex-end;gap:8px">
+            <button type="button" class="btn" id="acmCancelBtn">Cancel</button>
+            ${canWrite
+              ? `<button type="button" class="btn btn-primary" id="acmApplyBtn"${st.armed ? ' data-armed="1"' : ''}>${st.armed ? 'Confirm and Apply' : 'Apply'}</button>`
+              : '<span class="muted">View only: this needs a seat that can change attendance rules and void records</span>'}
+          </div>
+        </div>`;
+      modal.hidden = false;
+      document.body.classList.add('modal-open');
+      stripNativeTitles(modal);
+      wire();
+      const nextStaffBox = modal.querySelector('.scp-staff');
+      if (nextStaffBox && keepStaffTop) nextStaffBox.scrollTop = keepStaffTop;
+    };
+
+    const wire = () => {
+      $('acmCloseBtn')?.addEventListener('click', closeAttCaptureModal);
+      $('acmCancelBtn')?.addEventListener('click', closeAttCaptureModal);
+      modal.querySelectorAll('[data-acm-co]').forEach(btn => btn.addEventListener('click', () => {
+        loadCompany(btn.getAttribute('data-acm-co') || st.company);
+        render();
+      }));
+      modal.querySelectorAll('[data-acm-mode]').forEach(btn => btn.addEventListener('click', () => {
+        st.mode = normalizeAttCaptureMode(btn.getAttribute('data-acm-mode'));
+        st.armed = false;
+        st.touched = true;
+        render();
+      }));
+      modal.querySelectorAll('[data-acm-staff]').forEach(cb => cb.addEventListener('change', () => {
+        st.staffOn[cb.getAttribute('data-acm-staff')] = Boolean(cb.checked);
+        st.armed = false;
+        st.touched = true;
+        render();
+      }));
+      const setShown = on => {
+        const sq = norm(st.search);
+        staffNow().filter(s => !sq || norm(s.name).includes(sq)).forEach(s => { st.staffOn[s.key] = on; });
+        st.armed = false;
+        st.touched = true;
+        render();
+      };
+      $('acmAllBtn')?.addEventListener('click', () => setShown(true));
+      $('acmNoneBtn')?.addEventListener('click', () => setShown(false));
+      $('acmFrom')?.addEventListener('change', e => {
+        const v = String(e.target.value || '').slice(0, 10);
+        st.staffFrom = (/^\d{4}-\d{2}-\d{2}$/.test(v) && v <= today) ? v : today;
+        st.armed = false;
+        st.touched = true;
+        render();
+      });
+      // Search filters the names in place, so typing keeps the keyboard and the caret.
+      $('acmSearch')?.addEventListener('input', e => {
+        st.search = String(e.target.value || '').slice(0, 40);
+        const sq = norm(st.search);
+        modal.querySelectorAll('.scp-staff label.scp-staff-chip').forEach(chip => {
+          const nm = norm((chip.querySelector('span') || {}).textContent || '');
+          chip.hidden = Boolean(sq) && !nm.includes(sq);
+        });
+      });
+      $('acmApplyBtn')?.addEventListener('click', async () => {
+        if (st.busy) return;
+        if (!st.armed) {
+          let imp = null;
+          try { imp = computeAttCaptureImpact(specNow()); } catch (_) { imp = null; }
+          if (imp && !imp.changed) { toast('Nothing changed', 'warn'); return; }
+          // Rows leaving attendance change pay: the second click confirms the figures shown above the button.
+          if (imp && imp.withdrawn > 0) { st.armed = true; render(); return; }
+        }
+        // What is saved is exactly what was on screen at this click: the choice is frozen while the cloud's
+        // copy is read (every control but Cancel and Close is off), and a dialog closed or opened again
+        // meanwhile drops this save.
+        const spec = specNow();
+        st.busy = true;
+        modal.querySelectorAll('button, input').forEach(el => {
+          if (el.id !== 'acmCloseBtn' && el.id !== 'acmCancelBtn') el.disabled = true;
+        });
+        let closedHere = false;
+        try {
+          await pullLatest();
+          if (gen !== _attCaptureDialogGen || modal.hidden) return;
+          // The choice changed on another device while this dialog was open: the ticks made here are kept and
+          // shown on the new choice, and nothing is saved until its figures have been seen.
+          if (getCompanyAttCaptureConfig(st.company).updated_at !== st.stamp) {
+            st.stamp = getCompanyAttCaptureConfig(st.company).updated_at;
+            st.staffCache = null;
+            st.armed = false;
+            // A start day that was this dialog's own default follows the new choice (today once the business
+            // counts selected people).
+            const nextDefault = attCaptureDefaultFrom(st.company);
+            if (st.staffFrom === st.fromDefault) st.staffFrom = nextDefault;
+            st.fromDefault = nextDefault;
+            toast('This choice was changed on another device. Check it and apply again.', 'warn');
+            return;
+          }
+          const res = applyCompanyAttCapture(spec);
+          if (!res.ok) { toast(res.error || 'Could not save who uses the machine', 'err'); return; }
+          if (!res.changed) { toast('Nothing changed', 'warn'); return; }
+          window.__lastAttCaptureApply = res;
+          toast('Who uses the machine is saved', 'ok');
+          closedHere = true;
+          closeAttCaptureModal();
+        } finally {
+          st.busy = false;
+          if (!closedHere && gen === _attCaptureDialogGen && !modal.hidden) render();
+        }
+      });
+    };
+
+    render();
+    // Untouched yet: show the cloud's copy as soon as it is in.
+    pullLatest().then(() => {
+      if (gen !== _attCaptureDialogGen || modal.hidden || st.touched || st.busy) return;
+      if (getCompanyAttCaptureConfig(st.company).updated_at !== st.stamp) { loadCompany(st.company); render(); }
+    });
+    return modal;
+  }
+
+  // One listener for every "Who Uses the Machine" button (they sit inside rows that open the staff studio on a click).
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', e => {
+      const btn = e.target && e.target.closest ? e.target.closest('[data-open-att-capture]') : null;
+      if (!btn || btn.disabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openAttCaptureModal({ company: btn.getAttribute('data-open-att-capture') || '', focusStaff: btn.getAttribute('data-att-capture-staff') || '' });
+    }, true);
   }
 
   // Re-works attendance rows and kiosk punches already recorded for (person, date) pairs whose holiday status
@@ -223660,6 +224586,7 @@
             <button type="button" class="btn" data-open-pay-policy="lateness">${ic('warn')} Lateness &amp; OT Rules</button>
             <button type="button" class="btn" data-open-pay-policy="diagnostics">${ic('camera')} Station Signal${optWarnCritCount > 0 ? ` (${fmtNum(optWarnCritCount)})` : ''}</button>
             <button type="button" class="btn" data-enrol-staff-face="">${ic('camera')} Enrol Face ID</button>
+            ${renderAttCaptureOpenBtnHtml(scopedCo || '')}
             <button type="button" class="btn btn-primary" data-open-pay-policy="roster">${ic('sliders')} Open Roster &amp; PINs</button>
           </div>
         </div>
@@ -224026,8 +224953,17 @@
     const hasActiveLateFilter = latePenFilter !== 'all' || lateTolFilter !== 'all' || lateWhenFilter !== 'all' || lateOtFilter !== 'all' || lateTodayFilter !== 'all' || staffStatusFilter !== 'all' || policyGroupFilter !== 'all';
     const hasAnyAttFilter = hasActiveLateFilter || schedShiftFilter !== 'all';
     const canShowKioskDollars = canViewPayrollDollarAmounts();
+    // A person who keeps attendance by hand: the punch shows its time only. No lateness, half day, overtime or
+    // dollar figure is drawn from it, because none is counted.
+    const isByHandPunch = (pObj, staffName, company, dateStr) => Boolean(pObj)
+      && !staffOnMachineOn(staffName || pObj.staff, company || pObj.company || '', dateStr || pObj.shift_date || pObj.date || todayISO());
+    const renderByHandPunchCellHtml = pObj => {
+      const isOut = pObj.direction === 'OUT';
+      const times = isOut && pObj.in_time ? `${pObj.in_time} - ${pObj.time}` : String(pObj.time || '');
+      return `<span class="badge">${ic(isOut ? 'clock_out' : 'clock_in')} <span>${isOut ? 'Clock OUT' : 'Clock IN'}</span> <b class="mono" data-no-i18n="1">${esc(times)}</b></span><div class="drv-sub kiosk-nowrap-sub">By hand: not counted</div>`;
+    };
     const renderKioskMinChipsHtml = (pObj, opts = {}) => {
-      if (!pObj) return '';
+      if (!pObj || isByHandPunch(pObj)) return '';
       const isPm = pObj.math_mode === 'per_minute';
       const hasMinFields = pObj.approved_ot_min != null || pObj.billable_late_min != null || pObj.raw_late_min != null;
       const auditKind = opts.auditKind || 'all';
@@ -224048,6 +224984,7 @@
       if (!canShowKioskDollars || !pObj) return '';
       const dStr = String(dateStr || todayISO()).slice(0, 10);
       const coVal = company || pObj.company || '';
+      if (isByHandPunch(pObj, staffName, coVal, dStr)) return '';
       const profK = getStaffContractProfile(staffName, coVal, dStr);
       if (!profK) return '';
       const penLv = Number(pObj.penalty_leave_days || 0);
@@ -224949,7 +225886,7 @@
                             <td>
                               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
                                 <div>
-                                  ${onNow
+                                  ${(onNow || outToday) && isByHandPunch(lp, s.name, s.company, lpDate) ? renderByHandPunchCellHtml(lp) : onNow
                                     ? `<span class="badge ${lt.noOutRule === 'half_day' ? 'badge-warn' : (lt.noOutRule === 'full_absence' ? 'badge-err' : 'badge-ok')}">Only IN ${esc(lp.time)} (${lt.noOutRule === 'half_day' ? '0.5d' : (lt.noOutRule === 'full_absence' ? '1.0d' : 'Active')})</span><div class="drv-sub mono">${lp.raw_late_min > 0 ? `IN Late ${lp.raw_late_min}m (>${esc(lt.inCutoffTime)})` : 'On Time IN'}</div>${renderKioskMinChipsHtml(lp)}${renderKioskDollarPillsHtml(s.name, s.company, lp, lpDate)}`
                                     : (outToday
                                       ? (!lp.in_time
@@ -224971,6 +225908,7 @@
                 <div class="att-tab-util-bar">
                   <div class="att-tab-util-left">
                     <button type="button" class="btn kiosk-mini-btn" data-toggle-tab-policies="1" aria-expanded="${STATE.kioskTabPoliciesOpen ? 'true' : 'false'}">${ic('sliders')} ${STATE.kioskTabPoliciesOpen ? 'Hide Policies' : `Manage Policy Templates (${fmtNum(policyGroupsCatalog.length)})`}</button>
+                    ${renderAttCaptureOpenBtnHtml(effectiveScopedCo || '', { mini: true })}
                   </div>
                   ${canWritePolCat ? `<button type="button" class="btn kiosk-mini-btn" data-new-policy-group="1"${editCoAttr}>${ic('plus')} New Policy</button>` : ''}
                 </div>
@@ -225034,7 +225972,7 @@
                               ${otSubLbl ? `<div class="drv-sub kiosk-nowrap-sub">${esc(otSubLbl)}</div>` : ''}
                             </td>
                             <td>
-                              ${onNow
+                              ${(onNow || outToday) && isByHandPunch(lp, s.name, s.company, lpRDate) ? renderByHandPunchCellHtml(lp) : onNow
                                 ? `<span class="badge badge-ok">${ic('clock_in')} Only IN ${esc(lp.time)} · On Site</span><div class="drv-sub mono kiosk-nowrap-sub">${esc(lt.noOutShort)}${lp.raw_late_min > 0 ? ` · Late ${lp.raw_late_min}m` : (lp.late_hours > 0 ? ` · Late ${fmtNum(lp.late_hours, lpRDec)}h` : '')}</div>${renderKioskMinChipsHtml(lp)}${renderKioskDollarPillsHtml(s.name, s.company, lp, lpRDate)}`
                                 : (outToday
                                   ? (!lp.in_time
@@ -225057,6 +225995,7 @@
                                   <button type="button" class="kiosk-pin-pill ${s.hasExplicitPin ? 'is-set' : ''}" data-edit-staff-pin="${esc(s.name)}">
                                     ${ic('lock')} ${s.hasExplicitPin ? 'PIN · Change' : (IS_DEMO && s.pin ? `PIN ${esc(s.pin)}` : 'Set PIN')}
                                   </button>
+                                  ${companyAttCaptureIndex(s.company) ? `<button type="button" class="kiosk-pin-pill ${staffOnMachineOn(s.name, s.company, todayISO()) ? 'is-set' : ''}" data-open-att-capture="${esc(s.company || '')}" data-att-capture-staff="${esc(s.name)}">${ic('clock_in')} <span>${staffOnMachineOn(s.name, s.company, todayISO()) ? 'On the Machine' : 'By Hand'}</span></button>` : ''}
                                 </div>
                               `}
                             </td>
@@ -225118,10 +226057,11 @@
                             <td><span class="badge ${p.direction === 'IN' ? 'badge-ok' : (isOutWithoutIn ? 'badge-err' : 'badge-warn')}">${p.direction === 'IN' ? 'Only IN · On Site' : (isOutWithoutIn ? 'Only OUT · No IN' : 'IN & OUT · Completed')}</span></td>
                             <td class="mono">${p.direction === 'OUT' ? (p.in_time ? `IN ${esc(p.in_time)} · OUT ${esc(p.time)}` : `Only OUT ${esc(p.time)} (No IN)`) : `Only IN ${esc(p.time)}`} <small class="muted">${esc(fmtDateDMY(p.date))}</small></td>
                             <td>
+                              ${isByHandPunch(p, p.staff, p.company, pDate) ? '<span class="badge">By hand: not counted</span>' : `
                               <button type="button" class="kiosk-late-pill" data-tone="${p.penalty_leave_days >= 0.5 || ((p.direction === 'IN' || isOutWithoutIn) && ltP.noOutRule !== 'auto_shift_end') ? 'amber' : (p.late_hours > 0 ? 'rose' : 'emerald')}" data-open-staff-late="${esc(p.staff)}">
                                 ${esc(penSummary)}
                               </button>
-                              ${renderKioskMinChipsHtml(p, { auditKind: 'late' })}
+                              ${renderKioskMinChipsHtml(p, { auditKind: 'late' })}`}
                             </td>
                             <td>
                               <button type="button" class="kiosk-ot-pill" data-tone="${esc(otP.tone || 'muted')}" data-open-staff-ot="${esc(p.staff)}">
@@ -233505,14 +234445,6 @@
         return;
       }
 
-      const uncontractedStaffBtn = t.closest('[data-toggle-uncontracted-staff]');
-      if (uncontractedStaffBtn && container.contains(uncontractedStaffBtn)) {
-        STATE.showUncontractedStaff = uncontractedStaffBtn.getAttribute('data-toggle-uncontracted-staff') === '1';
-        STATE.shown = {};
-        renderApp();
-        return;
-      }
-
       const resetTblViewBtn = t.closest('[data-reset-tbl-view]');
       if (resetTblViewBtn && container.contains(resetTblViewBtn)) {
         if (!STATE.tableViews) STATE.tableViews = {};
@@ -240387,6 +241319,14 @@
       staffHolidayOn: (staff, co, dateStr) => staffHolidayOn(staff, co, dateStr),
       staffReceivesHolidays: (staff, co) => staffReceivesHolidays(staff, co),
       setStaffReceivesHolidays: (staff, co, on, fromIso) => setStaffReceivesHolidays(staff, co, on, fromIso),
+      getCompanyAttCaptureConfig: co => getCompanyAttCaptureConfig(co),
+      applyCompanyAttCapture: spec => applyCompanyAttCapture(spec),
+      computeAttCaptureImpact: spec => computeAttCaptureImpact(spec),
+      staffOnMachineOn: (staff, co, dateStr) => staffOnMachineOn(staff, co, dateStr),
+      setStaffOnMachine: (staff, co, on, fromIso) => setStaffOnMachine(staff, co, on, fromIso),
+      settleAttCaptureAfterSync: () => settleAttCaptureAfterSync(),
+      openAttCaptureModal: (opts = {}) => openAttCaptureModal(opts),
+      attCaptureVoidReason: () => ATT_CAPTURE_VOID_REASON,
       getCompanyDefaultPolicyGroupId: co => getCompanyDefaultPolicyGroupId(co),
       setCompanyDefaultPolicyGroup: (co, gid, opts = {}) => setCompanyDefaultPolicyGroup(co, gid, opts),
       setCompanyDefaultPolicyGroupForTest: (co, gid, opts = {}) => setCompanyDefaultPolicyGroup(co, gid, Object.assign({ backfill: false }, opts)),
@@ -241179,6 +242119,7 @@
   }
 
   function invalidateAllSeedCaches() {
+    _roleFamilyBook = null;
     _grainCatalogCache = null;
     _grainCatalogCacheDate = '';
     _kpiRangeCacheMap.clear();
