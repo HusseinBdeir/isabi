@@ -36,6 +36,10 @@ const SYNC_ENTRY_RE = /^- \*\*(v19\.\d+\.\d+)\b/;
 // `#id:conditional` = must be in the served code only: the element appears inside a modal or form,
 // for a signed-in seat or role, or only when data is in a given state, which the demo walk cannot reach.
 const ID_RE = /`#([A-Za-z][A-Za-z0-9_-]{2,})(:conditional)?`/g;
+// A colour written in an entry (`#B0244A`) is not an element: six or eight hex digits with at least one digit in
+// them. (2026-12-01: the v19.6.503 entry named two spare role colours; the one that starts with a letter was read as
+// an id nobody could reach on screen, which fails the live check of every deploy after it.)
+export const HEX_COLOUR_RE = /^(?=[0-9A-Fa-f]*\d)(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
 
 /** Splits text into lines and keeps each line's own ending ('\n', '\r\n' or '' for the last). */
 function splitKeepEol(raw) {
@@ -61,6 +65,7 @@ export function parseReleaseLogText(raw) {
     let im;
     ID_RE.lastIndex = 0;
     while ((im = ID_RE.exec(ln)) !== null) {
+      if (HEX_COLOUR_RE.test(im[1])) continue;
       if (!ids.includes(im[1])) ids.push(im[1]);
       if (im[2]) conditional.add(im[1]);
     }

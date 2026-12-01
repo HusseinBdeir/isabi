@@ -129,6 +129,14 @@ try {
     check('7b single asterisk inside bold header parsed and synced cleanly',
       starParsed.entries.length === 1 && starParsed.entries[0].ver === 'v19.6.417' && starSync.ok && starSync.updated === 0,
       `entries=${starParsed.entries.length} updated=${starSync.updated}`);
+
+    // 7c. A colour written in an entry is not an element (2026-12-01, v19.6.503: `#B0244A` failed the live check).
+    // Six or eight hex digits with a digit among them; an id that only looks like a word stays an id.
+    const hues = parseReleaseLogText(E('v19.6.503', ' spare colours `#B0244A`, `#0A6688`, `#b0244a80`, on `#reg_roles` and `#facade`, `#decade:conditional`, `#abc1`') + '\n').entries[0];
+    check('7c hex colours are not anchors', !hues.ids.includes('B0244A') && !hues.ids.includes('b0244a80') && !hues.ids.includes('0A6688'), hues.ids.join(','));
+    check('7c ids are still anchors, also ones spelt with hex letters only or of another length',
+      ['reg_roles', 'facade', 'decade', 'abc1'].every((id) => hues.ids.includes(id)) && hues.conditional.has('decade') && hues.ids.length === 4,
+      hues.ids.join(','));
   }
 
   // 8. CRLF and mixed endings are kept line by line; no line over 2,500 bytes.
