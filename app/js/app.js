@@ -4119,7 +4119,7 @@
   function passedOnNotReceived() {
     const tickets = SEED && SEED.records && SEED.records.sales_tickets;
     const expenses = SEED && SEED.records && SEED.records.expenses;
-    if (!Array.isArray(tickets) || !Array.isArray(expenses) || !tickets.length) return { rows: [], ids: new Set(), total: 0, issues: [] };
+    if (!Array.isArray(tickets) || !Array.isArray(expenses) || !tickets.length) return { rows: [], ids: new Set(), total: 0, issues: [], candIds: new Set(), matchedIds: new Set(), liveTransferIds: new Set(), firstExpDay: new Map() };
     const key = `${(SEED && SEED._customRev) || 0}|${tickets.length}|${expenses.length}|${_revClassBypass ? 1 : 0}`;
     if (_ponrCache.key === key && _ponrCache.val) return _ponrCache.val;
     // pools: the receiver's expenses whose supplier is another Manufacturing company, per "sender>receiver".
@@ -4335,7 +4335,12 @@
       ids.add(c.id);
       total += c.amt;
     });
-    const out = { rows, ids, total: round2(total), issues };
+    // For the Group Transfers register: every ticket checked against the receiver's books (candIds), the ones the
+    // receiver holds (matchedIds), and the Group Transfer pairs whose receiver expense is live (liveTransferIds).
+    const candIds = new Set(cands.map(c => c.id));
+    const matchedIds = new Set();
+    matched.forEach(c => matchedIds.add(c.id));
+    const out = { rows, ids, total: round2(total), issues, candIds, matchedIds, liveTransferIds, firstExpDay };
     _ponrCache = { key, val: out };
     return out;
   }
@@ -4387,6 +4392,7 @@
           <div class="panel-title"><span>${ic('clock')} ${scoped.rows.length ? `PASSED ON, NOT RECEIVED (${fmtNum(scoped.rows.length)} TICKETS · ${fmtUSD(scoped.total, 2)})` : 'PASSED ON, NOT RECEIVED'}</span></div>
           <span class="panel-meta" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
             <span class="mu" style="font-size:11.5px">Costs another company of the group passed on, with no matching expense in the receiver's books</span>
+            ${canViewView('group_transfers') ? `<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-grp-transfer-open="not_received">${ic('group_transfers')} Group Transfers</button>` : ''}
             ${exportBtn('ponrPanel', 'Passed_On_Not_Received')}
           </span>
         </div>
@@ -4427,6 +4433,284 @@
           </table>
         </div>` : ''}
       </div>
+    `;
+  }
+  // ══ Group Transfers register (owner 2026-12-01: "does group transfers not have a table? it is an important group") ═
+  // One row per cost a Manufacturing company passed to another company of the group: the sender's ticket, with what
+  // the receiver's books show for it. Listed are the tickets the revenue rule reads as a cost passed on to a company
+  // of the group, plus every ticket the Passed On, Not Received check reads, so both screens count the same tickets.
+  // Receiver status, deterministic:
+  //   received        the receiver holds the expense (the Group Transfer pair, or the Passed On, Not Received match);
+  //   not_received    the receiver is a Manufacturing company and holds no matching expense;
+  //   other_industry  the receiver is outside Manufacturing and keeps its own side;
+  //   pre_books       dated before the receiver's first expense on file (its books had not started): not compared;
+  //   not_checked     a return, a zero amount or a ticket with no customer name: not compared;
+  //   restricted      the seat is not allowed on the receiving company, so nothing read from its books is shown
+  //                   (set per seat in groupTransferRegisterInScope, never stored on the shared rows).
+  // The register only reads: figures, the ticket and both companies' books are untouched.
+  // "Booked by Receiver", not "Received": that word already carries another Arabic reading on money screens.
+  const GT_STATUS_LABEL = {
+    received: 'Booked by Receiver',
+    not_received: 'Not Received',
+    other_industry: 'Outside Manufacturing',
+    pre_books: 'Before Receiver\'s Books',
+    not_checked: 'Not Checked',
+    restricted: 'Not in Your Companies'
+  };
+  const GT_STATUS_TIP = {
+    received: 'The receiving company holds this cost in its expenses',
+    not_received: 'The receiving company holds no matching expense for this ticket',
+    other_industry: 'The receiving company is in another industry and records its own side',
+    pre_books: 'Dated before the receiving company\'s first expense on file, so it is not compared',
+    not_checked: 'Not compared with the receiver\'s books: a return, a zero amount or a ticket with no customer name',
+    restricted: 'Your seat does not cover the receiving company, so its books are not shown'
+  };
+  let _gtRegCache = { key: '', val: null };
+  function groupTransferRegisterAll() {
+    const tickets = SEED && SEED.records && SEED.records.sales_tickets;
+    const expenses = (SEED && SEED.records && SEED.records.expenses) || [];
+    if (!Array.isArray(tickets) || !tickets.length) return [];
+    const key = `${(SEED && SEED._customRev) || 0}|${tickets.length}|${expenses.length}|${_revClassBypass ? 1 : 0}`;
+    if (_gtRegCache.key === key && _gtRegCache.val) return _gtRegCache.val;
+    const ponr = passedOnNotReceived();
+    const rows = [];
+    for (let i = 0; i < tickets.length; i++) {
+      const s = tickets[i];
+      if (!_ponrLive(s) || s.id == null) continue;
+      const from = String(s.company || '').trim();
+      if (!_MFG_COMPANY_RE.test(from)) continue;
+      const id = String(s.id);
+      const checked = ponr.candIds.has(id);
+      if (!checked && saleRevenueClass(s) !== 'recharge') continue;
+      const to = String(groupTransferReceiverName(s) || '').trim();
+      if (!to || norm(to) === norm(from)) continue;
+      const sgn = ticketSign(s);
+      if (sgn === 0) continue;
+      const net = Number(s.total != null ? s.total : (Number(s.total_ttc || 0) - Number(s.vat || 0)));
+      let st;
+      if (ponr.ids.has(id)) st = 'not_received';
+      else if (ponr.matchedIds.has(id) || (s.group_transfer_id && ponr.liveTransferIds.has(String(s.group_transfer_id)))) st = 'received';
+      else if (!_MFG_COMPANY_RE.test(to)) st = 'other_industry';
+      else {
+        const day = _ponrDayNo(s.date);
+        const first = ponr.firstExpDay.get(norm(to));
+        st = (sgn > 0 && net > 0 && Number.isFinite(day) && (first == null || day < first)) ? 'pre_books' : 'not_checked';
+      }
+      const d10 = String(s.date || '').slice(0, 10);
+      const qv = Number(s.qty || 0);
+      rows.push({
+        id, ticket: s, sender: from, receiver: to,
+        date: d10, rep_date: String(s.rep_date || s.date || '').slice(0, 10) || d10,
+        ref: String(s.ticket_no || s.reference || '').trim(),
+        item: String(s.product || '').trim(),
+        qty: qv > 0 ? sgn * qv : 0, uom: String(s.uom || ''),
+        amount: round2(sgn * net),
+        method: isCashSaleTicket(s) ? 'Cash' : (isCreditSaleTicket(s) ? 'Credit' : ''),
+        status: GT_STATUS_LABEL[st], _st: st
+      });
+    }
+    // The ids, for the Sales register chip: the chip and the register list the same tickets.
+    rows._ids = new Set(rows.map(r => r.id));
+    _gtRegCache = { key, val: rows };
+    return rows;
+  }
+  function groupTransferRegisterIds() {
+    const all = groupTransferRegisterAll();
+    return all._ids || new Set();
+  }
+  // The transfers of the active company scope, period and search: sent by a company in scope, or received by one
+  // (then the seat must be allowed on the sender too, since the row shows the sender's ticket).
+  // Official Books: nothing is listed, as on the Passed On, Not Received card (the status is read from every book).
+  // A receiver the seat is not allowed on: the row is the seat's own ticket and stays, but what the receiver's books
+  // show does not (status restricted); a receiver in another industry carries no book fact and keeps its status.
+  function groupTransferRegisterInScope() {
+    if (getActiveIndustry() !== 'Manufacturing') return [];
+    if (isOfficialScopeActive()) return [];
+    const all = groupTransferRegisterAll();
+    if (!all.length) return [];
+    // The Demo Company holds sample rows only and has no seat company list (filterRecords skips it there too).
+    const demo = isDemoScopeActive();
+    const allowedList = allowedCompanyNames();
+    const mayRead = co => demo || allowedList.includes(co);
+    const keep = new Set();
+    filterRecords(all.map(r => r.ticket), { tableKey: 'sales_tickets' }).forEach(s => keep.add(String(s.id)));
+    const byReceiver = all.filter(r => !keep.has(r.id) && mayRead(r.sender)).map(r => Object.assign({}, r.ticket, { company: r.receiver }));
+    if (byReceiver.length) filterRecords(byReceiver, { tableKey: 'sales_tickets' }).forEach(s => keep.add(String(s.id)));
+    return all.filter(r => keep.has(r.id) && mayRead(r.sender)).map(r => (
+      (r._st !== 'other_industry' && !mayRead(r.receiver))
+        ? Object.assign({}, r, { _st: 'restricted', status: GT_STATUS_LABEL.restricted })
+        : r
+    ));
+  }
+  function renderGroupTransfers() {
+    const lens = seatLens(activeUser());
+    const scoped = groupTransferRegisterInScope();
+    const canPost = canEnterForm('grouptransfer');
+    const allowed = allowedCompanyNames();
+    const byStatus = { received: [], not_received: [], other_industry: [], pre_books: [], not_checked: [], restricted: [] };
+    scoped.forEach(r => { byStatus[r._st].push(r); });
+    const sumOf = list => round2(list.reduce((a, r) => a + r.amount, 0));
+    const nTransfers = n => `${fmtNum(n)} ${n === 1 ? 'Transfer' : 'Transfers'}`;
+    const totalAll = sumOf(scoped);
+    const totalReceived = sumOf(byStatus.received);
+    const totalNotReceived = sumOf(byStatus.not_received);
+    const chipKey = GT_STATUS_LABEL[STATE.grpTransferFilter] ? STATE.grpTransferFilter : 'all';
+    const gtChip = (key, label, n) => (key === 'all' || n > 0 || chipKey === key)
+      ? `<button type="button" class="filter-chip ${chipKey === key ? 'active' : ''}" data-grp-transfer-chip="${esc(key)}">${label} (${fmtNum(n)})</button>`
+      : '';
+    const filtered = sortRows(chipKey === 'all' ? scoped : byStatus[chipKey], 'grp_transfers', 'date', 'desc');
+    const shown = sliceShown('grp_transfers', filtered);
+    const filteredTotal = sumOf(filtered);
+    const recvAgg = new Map();
+    scoped.forEach(r => {
+      const cur = recvAgg.get(r.receiver) || { name: r.receiver, amount: 0, n: 0 };
+      cur.amount = round2(cur.amount + r.amount);
+      cur.n += 1;
+      recvAgg.set(r.receiver, cur);
+    });
+    const topRecv = Array.from(recvAgg.values()).sort((a, b) => b.amount - a.amount)[0] || null;
+    const checkedBase = round2(totalReceived + totalNotReceived);
+    const receivedPct = checkedBase > 0 ? Math.round((totalReceived / checkedBase) * 100) : 0;
+    const offScope = isOfficialScopeActive();
+    const emptyMsg = offScope
+      ? 'Group transfers are not part of the Official Books. Switch to All Books to list them.'
+      : 'No group transfers match the active company, period and filter.';
+    const statusCell = r => {
+      if (r._st === 'not_received') {
+        const mayPost = canPost && allowed.includes(r.sender) && allowed.includes(r.receiver);
+        return `<span class="badge badge-warn" data-ui-tip="${esc(GT_STATUS_TIP.not_received)}">${GT_STATUS_LABEL.not_received}</span>${mayPost ? ` <button type="button" class="btn btn-ghost-bar gt-row-act" style="padding:2px 8px;font-size:11px" data-csv-ignore="1" data-ponr-record="${esc(r.id)}" data-ui-tip="Record this cost in the receiving company's expenses">${ic('plus')} Record Expense</button>` : ''}`;
+      }
+      return `<span class="mu" data-ui-tip="${esc(GT_STATUS_TIP[r._st])}">${GT_STATUS_LABEL[r._st]}</span>`;
+    };
+    const chartsHtml = scoped.length ? `
+      ${renderSiblingHubChartsRow({
+        id: 'grpTransfersChartsRow',
+        view: 'grp_transfers',
+        sortView: 'grp_transfers',
+        left: { mode: 'group', groupKey: 'receiver', valKey: 'amount', fmt: 'usd', color: 'blue', sortAbs: true, title: 'Group Transfers by Receiving Company ($)', sub: 'Costs passed on to each company of the group' },
+        right: { mode: 'month', dateKey: 'date', valKey: 'amount', fmt: 'usd', color: 'gold', title: 'Group Transfers by Month ($)', sub: 'Costs passed on to group companies each month' }
+      })}
+      ${renderSiblingHubChartsRow({
+        id: 'grpTransfersMixChartsRow',
+        view: 'grp_transfers',
+        sortView: 'grp_transfers',
+        left: { mode: 'group', groupKey: 'item', valKey: 'amount', fmt: 'usd', color: 'steel', sortAbs: true, title: 'Group Transfers by Item ($)', sub: 'What was passed on: fuel, oil, parts and other costs' },
+        right: { mode: 'group', groupKey: 'status', valKey: 'amount', fmt: 'usd', color: 'green', sortAbs: true, title: 'Group Transfers by Receiver Status ($)', sub: 'Whether the receiving company holds the cost in its books' }
+      })}` : '';
+    return `
+      <div class="cockpit-banner has-insights">
+        <div class="cockpit-title-block sr-only">
+          <div class="cockpit-eyebrow">COSTS PASSED TO OTHER COMPANIES OF THE GROUP</div>
+          <div class="cockpit-title">Group Transfers</div>
+        </div>
+        <div class="cockpit-pills insight-grid">
+          ${insightCard({
+            label: 'Total Passed On',
+            badge: nTransfers(scoped.length),
+            badgeCls: 'brass',
+            val: fmtUSD(totalAll, 2),
+            valCls: 'brass',
+            pct: 100,
+            sub: `<b>${fmtNum(recvAgg.size)}</b> receiving ${recvAgg.size === 1 ? 'company' : 'companies'} in the active period`,
+            tone: 'brass'
+          })}
+          ${insightCard({
+            label: 'Booked by the Receiver',
+            badge: nTransfers(byStatus.received.length),
+            badgeCls: 'emerald',
+            val: fmtUSD(totalReceived, 2),
+            valCls: 'emerald',
+            pct: receivedPct,
+            sub: checkedBase > 0 ? `<b>${fmtNum(receivedPct)}%</b> of the amount checked` : 'Nothing to check in the active period',
+            tone: 'emerald'
+          })}
+          ${insightCard({
+            label: 'Not Received',
+            badge: `${fmtNum(byStatus.not_received.length)} Open`,
+            badgeCls: byStatus.not_received.length ? 'warn' : 'info',
+            val: fmtUSD(totalNotReceived, 2),
+            valCls: byStatus.not_received.length ? 'amber' : '',
+            pct: checkedBase > 0 ? Math.round((totalNotReceived / checkedBase) * 100) : 0,
+            sub: byStatus.not_received.length ? 'No matching expense at the receiver' : (checkedBase > 0 ? 'All checked transfers are booked' : 'Nothing to check in the active period'),
+            tone: 'amber'
+          })}
+          ${insightCard({
+            label: 'Top Receiving Company',
+            badge: nTransfers(topRecv ? topRecv.n : 0),
+            badgeCls: 'info',
+            val: topRecv ? esc(topRecv.name) : '-',
+            valCls: '',
+            sub: topRecv ? `<b>${fmtUSD(topRecv.amount, 2)}</b> passed on` : 'No transfers in the active period',
+            tone: 'steel'
+          })}
+        </div>
+      </div>
+
+      <div class="panel-card" id="grpTransfersPanel" style="margin-bottom:14px">
+        <div class="panel-head" style="flex-wrap:wrap;gap:8px">
+          <div>
+            <div class="panel-title"><span>GROUP TRANSFERS (${nTransfers(filtered.length).toUpperCase()} · ${fmtUSD(filteredTotal, 2)})</span></div>
+            <span class="ph-sub">Costs one company passed on to another company of the group, with what the receiver's books show</span>
+          </div>
+          <span class="panel-meta" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="sales">${ic('sales')} Sales &amp; Deliveries</button>
+            ${(lens && lens.expenses && canViewView('expenses')) ? `<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="expenses">${ic('expenses')} Expenses &amp; Overhead</button>` : ''}
+            ${exportBtn('grpTransfersPanel', 'Group_Transfers')}
+            ${canPost ? `<button type="button" class="btn btn-primary" style="padding:4px 10px;font-size:11.5px" data-open-modal="grouptransfer">${ic('plus')} New Group Transfer</button>` : ''}
+          </span>
+        </div>
+        <div class="table-toolbar" style="padding-top:6px;padding-bottom:6px">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            ${searchBox('Search ticket, company, item, reference...')}
+            <div class="chip-bar">
+              ${gtChip('all', 'All Transfers', scoped.length)}
+              ${gtChip('not_received', GT_STATUS_LABEL.not_received, byStatus.not_received.length)}
+              ${gtChip('received', GT_STATUS_LABEL.received, byStatus.received.length)}
+              ${gtChip('other_industry', GT_STATUS_LABEL.other_industry, byStatus.other_industry.length)}
+              ${gtChip('pre_books', GT_STATUS_LABEL.pre_books, byStatus.pre_books.length)}
+              ${gtChip('not_checked', GT_STATUS_LABEL.not_checked, byStatus.not_checked.length)}
+              ${gtChip('restricted', GT_STATUS_LABEL.restricted, byStatus.restricted.length)}
+            </div>
+          </div>
+        </div>
+        ${renderColFilterBar('grp_transfers')}
+        <div class="table-wrap">
+          <table class="ledger-table">
+            <thead>
+              <tr>
+                ${th('grp_transfers', 'Date', 'date')}${th('grp_transfers', 'Ticket', 'ref')}${th('grp_transfers', 'Sender', 'sender')}${th('grp_transfers', 'Receiver', 'receiver')}${th('grp_transfers', 'Item', 'item')}${th('grp_transfers', 'Quantity', 'qty', 'r')}${th('grp_transfers', 'Amount ($)', 'amount', 'r')}${th('grp_transfers', 'Settlement', 'method')}${th('grp_transfers', 'Receiver Status', 'status')}
+              </tr>
+            </thead>
+            <tbody>
+              ${shown.map(r => {
+                const qtyTxt = r.qty !== 0 ? `${fmtNum(r.qty, r.qty % 1 ? 2 : 0)}${r.uom ? ' ' + r.uom : ''}` : '';
+                return `
+                <tr class="rrow" data-rkey="sales_tickets" data-rid="${esc(r.id)}">
+                  <td class="mono">${esc(fmtDateDMY(r.date))}${appCell(r.ticket, 'sales_tickets')}</td>
+                  <td class="mono"><strong>${r.ref ? esc(r.ref) : '-'}</strong></td>
+                  <td>${coBadge(r.sender)}</td>
+                  <td>${coBadge(r.receiver)}</td>
+                  <td><strong>${esc(r.item || '-')}</strong></td>
+                  <td class="r mono">${esc(qtyTxt)}</td>
+                  <td class="r mono"><strong>${fmtUSD(r.amount, 2)}</strong></td>
+                  <td>${r.method ? methodBadge(r.method, r.amount < 0 ? -1 : 1) : ''}</td>
+                  <td>${statusCell(r)}</td>
+                </tr>`;
+              }).join('') || emptyRow(9, emptyMsg)}
+              ${showMoreRow('grp_transfers', filtered.length, 9)}
+            </tbody>
+            <tfoot>
+              <tr>
+                <td colspan="6"><b>TOTAL (${nTransfers(filtered.length).toUpperCase()})</b></td>
+                <td class="r mono"><b>${fmtUSD(filteredTotal, 2)}</b></td>
+                <td colspan="2"></td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+
+      ${chartsHtml}
     `;
   }
   // Opens the Group Transfer form on a ticket that already exists, to record only the receiver's expense.
@@ -11439,6 +11723,14 @@
       { key: 'unit_price', label: 'Material Price ($)', kind: 'numeric' },
       { key: 'trans_unit_price', label: 'Transportation Price ($)', kind: 'numeric' }
     ],
+    grp_transfers: [
+      { key: 'sender', label: 'Sender' },
+      { key: 'receiver', label: 'Receiver' },
+      { key: 'item', label: 'Item' },
+      { key: 'method', label: 'Settlement' },
+      { key: 'status', label: 'Receiver Status' },
+      { key: 'amount', label: 'Amount ($)', kind: 'numeric' }
+    ],
     raw_pricing: [
       { key: 'company', label: 'Company' },
       { key: 'rule_type', label: 'Rule Type' },
@@ -17794,7 +18086,10 @@
       tabs: [
         { view: 'sales', match: ['sales', 'sales_analytics'], label: 'Sales & Deliveries', icon: 'sales' },
         { view: 'customers', match: ['customers', 'ar', 'sales_vat'], label: 'Customers & Receivables', icon: 'customers' },
-        { view: 'pricing', label: 'Pricing & Commissions', icon: 'pricing' }
+        { view: 'pricing', label: 'Pricing & Commissions', icon: 'pricing' },
+        // Costs passed to other companies of the group, one row per transfer (owner 2026-12-01). Kept last: the
+        // other industries' hubs map their tabs onto this hub's tabs by position.
+        { view: 'group_transfers', label: 'Group Transfers', icon: 'group_transfers', mfgOnly: true }
       ]
     },
     {
@@ -18298,6 +18593,7 @@
     if (view === 'raw_analytics') return canViewViewBaseline('raw', u) && (canAccessPbiPage('p08_stock', u) || canAccessPbiPage('p07_ap', u));
     if (view === 'raw_jv' || view === 'jv') return canViewViewBaseline('raw', u) && (canAccessTable('jv_partnerships', u) || canAccessTable('jv_distributions', u) || canAccessPbiPage('p17_jv', u));
     if (view === 'recurring_expenses' || view === 'documents') return canViewViewBaseline('expenses', u) || canViewViewBaseline('sales', u);
+    if (view === 'group_transfers') return canViewGroupTransfers(u) && canViewViewBaseline('sales', u);
     if (view === 'fleet_equip' || view === 'fleet_maint' || view === 'fleet_drivers') return canViewViewBaseline('fleet', u);
     if (view === 'fleet_analytics') return canViewViewBaseline('fleet', u) && (canAccessPbiPage('p11_drivers', u) || canAccessPbiPage('p09_fuel', u) || canAccessPbiPage('p10_fleet', u));
     if (view === 'cashflow_analytics') return canViewViewBaseline('cashflow', u) && canAccessPbiPage('p14_cashflow', u);
@@ -18355,6 +18651,21 @@
     if (view === 'sentinels' || view === 'ledger' || view === 'gl') return (pbi === 'full' || isOwner(u)) && !/Sales/i.test(role);
     if (view === 'statements') return st !== 'none';
     return true;
+  }
+
+  // Group Transfers (Sales & Receivables): Manufacturing only. Each row is a sender's sales ticket set against the
+  // receiver's expenses, so the seat needs the sales tickets table and the Expenses hub, whatever its page list says.
+  // A Sales seat never has it, as it never has the Group Transfer entry, even when its page list was given Expenses.
+  function isGroupTransfersBarredRole(u) {
+    return Boolean(u && !isOwner(u) && /Sales/i.test(String(u.role || '')));
+  }
+  function canViewGroupTransfers(u) {
+    const usr = u === undefined ? activeUser() : u;
+    if (!usr || usr.status === 'Suspended' || usr.locked) return false;
+    if (isGroupTransfersBarredRole(usr)) return false;
+    if (effectiveIndustryForPerms() !== 'Manufacturing') return false;
+    if (!canAccessTable('sales_tickets', usr)) return false;
+    return Boolean(isOwner(usr) || canViewHub('expenses', usr));
   }
 
   function canViewVoidLog(u) {
@@ -18417,6 +18728,7 @@
     if (canonView === 'void_log' && !canViewVoidLog(u)) return false;
     // Rate Changes is the Owner's page, whatever a seat's page list says
     if (canonView === 'rate_changes') return canViewRateChanges(u);
+    if (canonView === 'group_transfers' && !canViewGroupTransfers(u)) return false;
     if (isSelfActiveAdminUsersCheck(canonView, u) || isSelfActiveAdminUsersCheck(parentHubId, u)) return true;
     const h = getHubDef(parentHubId);
     const effInd = effectiveIndustryForPerms();
@@ -18472,6 +18784,7 @@
     if (view === 'coa_classes' || view === 'gl_automation') view = 'ledger';
     if (view === 'void_log' && !canViewVoidLog(u)) return false;
     if (view === 'rate_changes') return canViewRateChanges(u);
+    if (view === 'group_transfers' && !canViewGroupTransfers(u)) return false;
     if (isSelfActiveAdminUsersCheck(view, u)) return true;
     const hp = getEffectiveHubPagePolicy(u);
     if (view === 'approvals') {
@@ -39949,6 +40262,8 @@
       base._dateShiftRevKey = salesShiftRevKey;
     }
     const salesShiftStats = base._dateShiftStats;
+    // Read only while the chip is on: the register's own ids, so the chip and the register list the same tickets.
+    const salesGtIds = STATE.chipFilter === 'group_transfers' ? groupTransferRegisterIds() : null;
     const chipPredicate = r => {
       if (STATE.chipFilter === 'delivery') return r.sale_type === 'Delivery';
       if (STATE.chipFilter === 'pickup') return r.sale_type === 'Pickup';
@@ -39961,6 +40276,8 @@
       if (STATE.chipFilter === 'date_shifted') return isRowDateShifted(r);
       if (STATE.chipFilter === 'cross_month_shift') return isRowCrossMonthShifted(r);
       if (STATE.chipFilter === 'app') return isAppRecord(r);
+      // Costs passed to another company of the group (the Group Transfers register lists the same tickets).
+      if (STATE.chipFilter === 'group_transfers') return salesGtIds.has(String(r.id));
       return true;
     };
     const filteredSales = _getChipFilteredRows(base, `sales:${STATE.chipFilter}`, chipPredicate);
@@ -40343,7 +40660,7 @@
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             ${searchBox('Search ticket #, customer, product, site, truck, driver...')}
             <div class="chip-bar">
-              ${chip('all', `All (${base.length})`)}${chip('delivery', 'Delivery')}${chip('pickup', 'Pickup')}${chip('credit', 'Credit')}${chip('cash', 'Cash')}${showTaxCols ? chip('vat', 'VAT') : ''}${chip('overtime', 'Overtime')}${chip('returned_wtc', 'Returned to WTC')}${chip('removed_slip', 'Removed (0 KM)')}${renderDateShiftChipsHtml(salesShiftStats)}${chip('app', 'App-entered')}<button type="button" class="filter-chip" data-open-ticket-books-table="1" title="Open Weighbridge 25-Ticket Books &amp; Pad Tally Table">${ic('tables')} 25-Ticket Books</button>
+              ${chip('all', `All (${base.length})`)}${chip('delivery', 'Delivery')}${chip('pickup', 'Pickup')}${chip('credit', 'Credit')}${chip('cash', 'Cash')}${showTaxCols ? chip('vat', 'VAT') : ''}${chip('overtime', 'Overtime')}${chip('returned_wtc', 'Returned to WTC')}${chip('removed_slip', 'Removed (0 KM)')}${renderDateShiftChipsHtml(salesShiftStats)}${chip('app', 'App-entered')}${chip('group_transfers', 'Group Transfers')}<button type="button" class="filter-chip" data-open-ticket-books-table="1" title="Open Weighbridge 25-Ticket Books &amp; Pad Tally Table">${ic('tables')} 25-Ticket Books</button>
             </div>
           </div>
           <div class="sales-toolbar-actions">
@@ -97469,13 +97786,123 @@
     ]
   };
 
-  function getPermittedModalDomainGroups(ind, activeSpecKey = '', isEditMode = false) {
+  // ---------- Frequency-first entry-form tabs (hard rule 11; owner 2026-12-01) ----------
+  // How many entries each form made in the last 12 months, from the records this device holds (already cut to the
+  // seat's companies by the server). Voided rows are left out; a row with no date counts. Only orders the tabs:
+  // MFG_FORMS.rankTabsByUsage keeps each module's main form first and the declared order on ties.
+  const FORM_USAGE_WINDOW_DAYS = 365;
+  const _formUsageMemo = new Map();
+  function _formUsageSince(today) {
+    const d = new Date(today + 'T00:00:00');
+    d.setDate(d.getDate() - FORM_USAGE_WINDOW_DAYS);
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+  function _formUsageRowDate(r) {
+    return String(r.rep_date || r.date || r.start_date || r.invoice_date || r.issue_date || r.created_at || '').slice(0, 10);
+  }
+  function _countFormUsageRows(rows, since, pred) {
+    let n = 0;
+    if (!Array.isArray(rows)) return 0;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r || typeof r !== 'object' || r.voided) continue;
+      const d = _formUsageRowDate(r);
+      if (d && d < since) continue;
+      if (pred && !pred(r)) continue;
+      n++;
+    }
+    return n;
+  }
+  const FORM_USAGE_RULES = {
+    sales: { crKey: 'sales_tickets', pred: r => saleRevenueClass(r) !== 'recharge' },
+    grouptransfer: { crKey: 'sales_tickets', pred: r => saleRevenueClass(r) === 'recharge' },
+    pricerule: { crKey: 'price_rules', pred: r => /^(sales|list price)/i.test(String(r.rule_type || '').trim()) },
+    pricerule_comm: { crKey: 'price_rules', pred: r => /^commission/i.test(String(r.rule_type || '').trim()) },
+    pricerule_raw: { crKey: 'price_rules', pred: r => /\(site\)/i.test(String(r.rule_type || '')) },
+    freelance: { crKey: 'freelance_entries' }
+  };
+  function getEntryFormUsage(formIds) {
+    const out = {};
+    if (!SEED || !SEED.records || !Array.isArray(formIds)) return out;
+    const today = todayISO();
+    const since = _formUsageSince(today);
+    const tr = SEED._tableRev || {};
+    const customRev = SEED._customRev || 0;
+    const formMap = (window.MFG_FORMS && window.MFG_FORMS.FORM_MAP) || {};
+    formIds.forEach(id => {
+      const rule = FORM_USAGE_RULES[id] || (formMap[id] && formMap[id].crKey ? { crKey: formMap[id].crKey } : null);
+      if (!rule) return;
+      const rows = SEED.records[rule.crKey];
+      const sig = `${today}|${Array.isArray(rows) ? rows.length : -1}|${tr[rule.crKey] || 0}|${customRev}`;
+      const memo = _formUsageMemo.get('f:' + id);
+      if (memo && memo.sig === sig) { out[id] = memo.n; return; }
+      let n = 0;
+      try { n = _countFormUsageRows(rows, since, rule.pred); } catch (_) { n = 0; }
+      _formUsageMemo.set('f:' + id, { sig, n });
+      out[id] = n;
+    });
+    return out;
+  }
+  // The other five industries: a domain form's entries live in SEED.industryLive.<industry>.<table> plus the rows
+  // entered in the app (getIndustryCustomRows); voided seeded rows are dropped through _rawVoidedDomainIds.
+  const DOMAIN_FORM_USAGE_SRC = {
+    hld_interactions: ['holding', 'sisterExternalLegs'], hld_partners: ['holding', 'partnerAgreements'], hld_loans: ['holding', 'facilitySchedules'],
+    hsp_revenue: ['hospitality', 'venueRows'], hsp_pos: ['hospitality', 'posRows'], hsp_memberships: ['hospitality', 'membershipRows'],
+    hsp_tariffs: ['hospitality', 'tariffRows'], hsp_stock: ['hospitality', 'stockRows'], hsp_energy: ['hospitality', 'energyRows'],
+    trd_sales: ['trading', 'salesRows'], trd_receipts: ['trading', 'receivableRows'], trd_targets: ['trading', 'targetRows'],
+    trd_purchases: ['trading', 'importRows'], trd_trucks: ['trading', 'serialUnits'], trd_stock: ['trading', 'stockRows'],
+    re_leases: ['realestate', 'leases'], re_invoicing: ['realestate', 'invoices'], re_receipts: ['realestate', 'receipts'],
+    re_sales: ['realestate', 'sales'], re_units: ['realestate', 'units'], re_workorders: ['realestate', 'workorders'],
+    ins_policies: ['insurance', 'policies'], ins_billing: ['insurance', 'billing'], ins_remittances: ['insurance', 'remittances'],
+    ins_claims: ['insurance', 'claims'], ins_agreements: ['insurance', 'agreements']
+  };
+  function getDomainFormUsage(formKeys) {
+    const out = {};
+    if (!Array.isArray(formKeys)) return out;
+    const today = todayISO();
+    const since = _formUsageSince(today);
+    const live = (SEED && SEED.industryLive) || {};
+    const customStore = (typeof getIndustryCustomRowsStore === 'function') ? (getIndustryCustomRowsStore() || {}) : {};
+    const revSig = `${(SEED && SEED._industryRev) || 0}|${(STATE && STATE._indCustomRev) || 0}`;
+    formKeys.forEach(key => {
+      const src = DOMAIN_FORM_USAGE_SRC[key];
+      const liveRows = (src && live[src[0]] && Array.isArray(live[src[0]][src[1]])) ? live[src[0]][src[1]] : [];
+      const rawCustom = Array.isArray(customStore[key]) ? customStore[key] : [];
+      const sig = `${today}|${liveRows.length}|${rawCustom.length}|${revSig}`;
+      const memo = _formUsageMemo.get('d:' + key);
+      if (memo && memo.sig === sig) { out[key] = memo.n; return; }
+      let n = 0;
+      try {
+        const voided = _rawVoidedDomainIds(key);
+        const liveIds = new Set();
+        const notVoided = r => {
+          const id = String(r.id || r.code || '').trim().toUpperCase();
+          return !(id && voided.has(id));
+        };
+        liveRows.forEach(r => { if (r && (r.id || r.code)) liveIds.add(String(r.id || r.code).trim().toUpperCase()); });
+        n = _countFormUsageRows(liveRows, since, notVoided)
+          + _countFormUsageRows(getIndustryCustomRows(key), since, r => notVoided(r) && !liveIds.has(String(r.id || r.code || '').trim().toUpperCase()));
+      } catch (_) { n = 0; }
+      _formUsageMemo.set('d:' + key, { sig, n });
+      out[key] = n;
+    });
+    return out;
+  }
+  if (typeof window !== 'undefined') window.MFG_FORM_USAGE = { entry: getEntryFormUsage, domain: getDomainFormUsage };
+
+  // rankByUsage: order each group's forms by usage (modal tab bars only; the view-switch callers just test .length).
+  function getPermittedModalDomainGroups(ind, activeSpecKey = '', isEditMode = false, rankByUsage = false) {
     const rawGroups = INDUSTRY_MODAL_DOMAIN_GROUPS[ind] || [];
     const list = INDUSTRY_DOMAIN_FORMS_BY_IND[ind] || [];
+    const rankFn = rankByUsage && window.MFG_FORMS && typeof window.MFG_FORMS.rankTabsByUsage === 'function' ? window.MFG_FORMS.rankTabsByUsage : null;
     return rawGroups.map(dg => {
-      const forms = dg.formKeys
+      const permitted = dg.formKeys
         .map(fk => list.find(x => x && x.key === fk))
-        .filter(f => f && (isEditMode ? (f.key === activeSpecKey || canEnterDomainForm(f.key)) : canEnterDomainForm(f.key)))
+        .filter(f => f && (isEditMode ? (f.key === activeSpecKey || canEnterDomainForm(f.key)) : canEnterDomainForm(f.key)));
+      const ordered = rankFn
+        ? rankFn(permitted.map(f => ({ id: f.key, f })), getDomainFormUsage(permitted.map(f => f.key)), dg.formKeys[0]).map(x => x.f)
+        : permitted;
+      const forms = ordered
         .map(f => ({
           key: f.key,
           label: f.label,
@@ -98915,7 +99342,7 @@
           <button type="button" class="btn btn-primary btn-sm" id="indEntryRunSampleScanBtn">Auto-Fill Sample</button>
         </div>
       </div>`;
-    const domGroups = getPermittedModalDomainGroups(ind, spec.key, isEditMode);
+    const domGroups = getPermittedModalDomainGroups(ind, spec.key, isEditMode, true);
     const activeDomGroup = domGroups.find(dg => dg.active) || domGroups[0] || { id: '', icon: '', label: 'Domain Register Forms', forms: [] };
     const sharedSpineGroupIds = ['expenses', 'payroll', 'treasury', 'universal'];
     const allFormGroups = (window.MFG_FORMS && Array.isArray(window.MFG_FORMS.FORM_GROUPS)) ? window.MFG_FORMS.FORM_GROUPS : [];
@@ -118509,7 +118936,7 @@
         const tabStates = (h.tabs || [])
           .filter(t => (!t.mfgOnly || activeHubMatrixInd === 'Manufacturing') && (t.view !== 'entities' || hasMultipleComparisonEntities(previewUser, activeHubMatrixInd)))
           .map(t => {
-            const lockedRole = t.view === 'void_log' && !canViewVoidLog(previewUser);
+            const lockedRole = (t.view === 'void_log' && !canViewVoidLog(previewUser)) || (t.view === 'group_transfers' && !canViewGroupTransfers(previewUser));
             return {
               view: t.view,
               label: t.label,
@@ -154848,7 +155275,7 @@
     if (tabsWrap) tabsWrap.hidden = Boolean(pendingTargetRow || (editTargetRow && (form === 'site' || form === 'region')));
     const isFleetIndForTabs = !isNonMfgModalScope || isFleetUniversalIndustry(curIndForModalScope);
     const modalDomGroups = (isNonMfgModalScope && !editTargetRow && !pendingTargetRow)
-      ? getPermittedModalDomainGroups(curIndForModalScope)
+      ? getPermittedModalDomainGroups(curIndForModalScope, '', false, true)
       : [];
     const tabPermCheck = fId => {
       if (editTargetRow && fId === form) return true;
@@ -154861,7 +155288,8 @@
       const prevModuleName = !wasClosed && tabsWrap.querySelector('.pa-mod-name') ? tabsWrap.querySelector('.pa-mod-name').textContent : '';
       tabsWrap.innerHTML = renderModalIndustryQuickBar(form, opts && opts.indQuickTpl) + window.MFG_FORMS.renderModalTabsHtml(form, tabPermCheck, modalGroupOverride, {
         domainGroups: modalDomGroups,
-        isFleetIndustry: isFleetIndForTabs || Boolean(editTargetRow && (form === 'equipment' || form === 'driver'))
+        isFleetIndustry: isFleetIndForTabs || Boolean(editTargetRow && (form === 'equipment' || form === 'driver')),
+        formUsage: getEntryFormUsage
       });
       const entryModSwitchBtn = $('entryModuleSwitchBtn');
       const entryModPop = $('entryModulePopover');
@@ -182299,7 +182727,7 @@
           targetHubs.forEach(h => {
             draft.hubs[h.id] = true;
             (h.tabs || []).forEach(t => {
-              draft.pages[t.view] = (t.view === 'void_log' && !allowVoidTab) ? false : true;
+              draft.pages[t.view] = ((t.view === 'void_log' && !allowVoidTab) || (t.view === 'group_transfers' && isGroupTransfersBarredRole(pUser))) ? false : true;
             });
             if (activeInd === 'Manufacturing') clearSiblingSlotOverridesForMfgHub(draft, h.id);
           });
@@ -182372,7 +182800,7 @@
             const isOpsHub = !['cashflow', 'ledger', 'sentinels', 'reports', 'users'].includes(h.id) || (h.id === 'users' && isSelfAdmin);
             draft.hubs[h.id] = isOpsHub;
             (h.tabs || []).forEach(t => {
-              draft.pages[t.view] = (t.view === 'void_log' && !allowVoidTab)
+              draft.pages[t.view] = ((t.view === 'void_log' && !allowVoidTab) || (t.view === 'group_transfers' && isGroupTransfersBarredRole(pUser)))
                 ? false
                 : (t.view === 'approvals' ? canViewViewBaseline('approvals', pUser) : isOpsHub);
             });
@@ -182404,7 +182832,7 @@
         draft.hubPagesSelectAll = false;
         draft.hubs[hubId] = Boolean(cb.checked);
         (hubDef ? hubDef.tabs || [] : []).forEach(t => {
-          draft.pages[t.view] = (t.view === 'void_log' && !allowVoidTab)
+          draft.pages[t.view] = ((t.view === 'void_log' && !allowVoidTab) || (t.view === 'group_transfers' && isGroupTransfersBarredRole(pUser)))
             ? false
             : (hubId === 'sentinels' && t.view === 'approvals' && !cb.checked ? Boolean(draft.pages.approvals) : Boolean(cb.checked));
         });
@@ -182430,7 +182858,7 @@
         draft.hubs[hubId] = true;
         if (cb.checked) {
           (hubDef.tabs || []).forEach(t => {
-            draft.pages[t.view] = (t.view === 'void_log' && !allowVoidTab) ? false : true;
+            draft.pages[t.view] = ((t.view === 'void_log' && !allowVoidTab) || (t.view === 'group_transfers' && isGroupTransfersBarredRole(pUser))) ? false : true;
           });
         } else {
           (hubDef.tabs || []).forEach((t, idx) => {
@@ -183645,6 +184073,7 @@
     fleet_drivers: 'Drivers & Overtime',
     fleet_analytics: 'Drivers & Overtime',
     pricing: 'Pricing & Commissions',
+    group_transfers: 'Group Transfers',
     cashflow: 'Cash Flow & Till',
     cashflow_analytics: 'Cash Flow Analytics',
     external: 'External Entries',
@@ -183773,6 +184202,7 @@
     fleet_drivers: 'Drivers & Overtime',
     fleet_analytics: 'Drivers & Overtime',
     pricing: 'Pricing & Commissions',
+    group_transfers: 'Group Transfers',
     cashflow: 'Cash Flow & Till',
     cashflow_analytics: 'Cash Flow Analytics',
     external: 'External Entries',
@@ -187855,7 +188285,7 @@
       sentinels: 'defect', alert_rules: 'defect', approvals: 'defect', void_log: 'defect', rate_changes: 'defect',
       raw: 'raw', raw_pricing: 'pricerule_raw', raw_analytics: 'raw', raw_jv: 'jv', jv: 'jv',
       fleet: 'fuel', fleet_equip: 'companyequipment', fleet_maint: 'defect', fleet_drivers: 'triprate', fleet_analytics: 'triprate',
-      pricing: 'pricerule',
+      pricing: 'pricerule', group_transfers: 'grouptransfer',
       cashflow: activeIndForForm !== 'Manufacturing' ? 'external' : 'receipt',
       cashflow_analytics: activeIndForForm !== 'Manufacturing' ? 'external' : 'receipt',
       external: 'external', conversions: 'conversion',
@@ -229615,6 +230045,7 @@
       case 'fleet_drivers':
       case 'fleet_analytics': wsHtml = renderFleetDrivers(); break;
       case 'pricing': wsHtml = renderPricing(); break;
+      case 'group_transfers': wsHtml = renderGroupTransfers(); break;
       case 'cashflow_analytics':
       case 'cashflow': wsHtml = renderCashFlowTill(); break;
       case 'external': wsHtml = renderExternalEntries(); break;
@@ -234739,6 +235170,27 @@
       renderApp();
       if (ws) ws.scrollTop = y;
     }));
+    container.querySelectorAll('[data-grp-transfer-chip]').forEach(btn => btn.addEventListener('click', () => {
+      STATE.grpTransferFilter = btn.getAttribute('data-grp-transfer-chip') || 'all';
+      STATE.shown.grp_transfers = PAGE;
+      const ws = $('workspace');
+      const y = ws ? ws.scrollTop : 0;
+      renderApp();
+      if (ws) ws.scrollTop = y;
+    }));
+    // Passed On, Not Received card: open the Group Transfers register on those rows.
+    container.querySelectorAll('[data-grp-transfer-open]').forEach(btn => btn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      STATE.grpTransferFilter = btn.getAttribute('data-grp-transfer-open') || 'all';
+      STATE.shown.grp_transfers = PAGE;
+      // The card lists every open ticket whatever the period or a filter left on the register, so the register
+      // opens on every date with its column filters and chart drill cleared.
+      if (STATE.colFilters) delete STATE.colFilters.grp_transfers;
+      if (STATE.regDrill) delete STATE.regDrill.grp_transfers;
+      STATE.dateGrain = 'all'; STATE.period = 'all'; STATE.dateFrom = ''; STATE.dateTo = '';
+      saveFilterState();
+      setView('group_transfers');
+    }));
     container.querySelectorAll('[data-recur-exp-chip]').forEach(btn => btn.addEventListener('click', () => {
       STATE.recurExpFilter = btn.getAttribute('data-recur-exp-chip') || 'all';
       STATE.shown.recur_exp = PAGE;
@@ -237891,6 +238343,7 @@
         chartPopEl.scrollTop = 0;
       }
       chartPopEl.hidden = false;
+      hideUiTooltipUnderChartPop(popHost);
       if (!isSheet) placeChartPopover(popHost, null, true);
       syncChartPinButtons();
       return true;
@@ -237963,6 +238416,7 @@
       }
       chartPopEl._popHost = popHost;
       chartPopEl.hidden = false;
+      hideUiTooltipUnderChartPop(popHost);
       if (pinToHost) ensureChartPinButton(popHost);
       placeChartPopover(popHost, e, pinToHost);
     };
@@ -240622,6 +241076,16 @@
     }
   }
 
+  function uiTipYieldsToChartPop(tipHost, target) {
+    if (!tipHost || !target || typeof target.closest !== 'function') return false;
+    const popHost = target.closest('[data-chart-pop]');
+    return Boolean(popHost && tipHost.contains(popHost));
+  }
+  // Called when the chart hover card opens: a tip still showing for its host (or a wrapper of it) goes away.
+  function hideUiTooltipUnderChartPop(popHost) {
+    if (_uiTipActiveEl && popHost && _uiTipActiveEl.contains(popHost)) hideUiTooltip();
+  }
+
   function hideUiTooltip() {
     const tipEl = $('mfgUiTooltip');
     if (tipEl && !tipEl.hidden) {
@@ -240688,6 +241152,12 @@
       if (titled) stripNativeTitles(titled);
       const tipHost = t.closest('[data-ui-tip]');
       if (!tipHost) {
+        if (_uiTipActiveEl) hideUiTooltip();
+        return;
+      }
+      // A chart mark or card with its own hover card (#mfgChartPopover) owns the hover: a tip on the mark
+      // or on anything around it would sit on top of that card. Controls inside the card (its pin) keep theirs.
+      if (uiTipYieldsToChartPop(tipHost, t)) {
         if (_uiTipActiveEl) hideUiTooltip();
         return;
       }
@@ -242197,6 +242667,9 @@
     passedOnNotReceived: typeof passedOnNotReceived === 'function' ? passedOnNotReceived : null,
     passedOnNotReceivedInScope: typeof passedOnNotReceivedInScope === 'function' ? passedOnNotReceivedInScope : null,
     openPassedOnReceive: typeof openPassedOnReceive === 'function' ? openPassedOnReceive : null,
+    groupTransferRegisterAll: typeof groupTransferRegisterAll === 'function' ? groupTransferRegisterAll : null,
+    groupTransferRegisterInScope: typeof groupTransferRegisterInScope === 'function' ? groupTransferRegisterInScope : null,
+    canViewGroupTransfers: typeof canViewGroupTransfers === 'function' ? canViewGroupTransfers : null,
     openEntryModal: typeof openEntryModal === 'function' ? openEntryModal : null,
     saveModalEntry: typeof saveModalEntry === 'function' ? saveModalEntry : null,
     openEntryModalForRecord: typeof openEntryModalForRecord === 'function' ? openEntryModalForRecord : null,

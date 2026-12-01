@@ -66,8 +66,10 @@
         { id: 'pricerule', label: 'Customer Price Agreement', badge: 'bhf_pricerule', crKey: 'price_rules', hubView: 'pricing', pbiPage: 'p03_pricing', title: 'New Price Agreement' },
         { id: 'creditterm', label: 'Credit Terms', badge: 'bhf_creditterm', crKey: 'credit_terms', hubView: 'customers', pbiPage: 'p06_ar', title: 'New Customer Credit Terms' },
         // One entry for a cost passed to another company of the group: posts the sender's recharge ticket (not a sale)
-        // and, when the receiver is a Manufacturing company, the receiver's expense. Table = Sales Tickets view "Group Transfers & Recharges".
-        { id: 'grouptransfer', label: 'Group Transfer', badge: 'bhf_grouptransfer', crKey: 'sales_tickets', hubView: 'sales', pbiPage: 'p16_financial', title: 'New Group Transfer (Cost Passed to Another Company)' }
+        // and, when the receiver is a Manufacturing company, the receiver's expense. Register = Sales & Receivables,
+        // Group Transfers (one row per transfer with the receiver's status); also the Sales Tickets catalog view
+        // "Group Transfers & Recharges".
+        { id: 'grouptransfer', label: 'Group Transfer', badge: 'bhf_grouptransfer', crKey: 'sales_tickets', hubView: 'group_transfers', pbiPage: 'p16_financial', title: 'New Group Transfer (Cost Passed to Another Company)' }
       ]
     },
     {
@@ -845,6 +847,26 @@
     `;
   }
 
+  // Frequency-first tab order (hard rule 11, owner 2026-12-01: "let the forms that show first be based on frequency &
+  // priority"). Priority: the module's main form (pinnedId) stays first. Frequency: the rest go by how many entries
+  // each form made in the last 12 months (usage[id], counted in js/app.js getEntryFormUsage), most first; equal or
+  // unknown counts keep the declared order, so a company with no entries yet sees the order as written.
+  function rankTabsByUsage(items, usage, pinnedId) {
+    const list = Array.isArray(items) ? items.slice() : [];
+    if (!usage || list.length < 2) return list;
+    const pinIdx = pinnedId ? list.findIndex(it => it && it.id === pinnedId) : -1;
+    const pinned = pinIdx >= 0 ? list.splice(pinIdx, 1) : [];
+    const cnt = it => {
+      const n = Number(usage[it && it.id]);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const ranked = list
+      .map((it, idx) => ({ it, idx, n: cnt(it) }))
+      .sort((a, b) => (b.n - a.n) || (a.idx - b.idx))
+      .map(x => x.it);
+    return pinned.concat(ranked);
+  }
+
   // ==================== MODAL GROUP & TAB BAR RENDERER ====================
   function renderModalTabsHtml(activeForm, canEnterFn, groupOverride, opts) {
     const info = FORM_MAP[activeForm] || FORM_MAP.sales;
@@ -916,30 +938,37 @@
             <span>Material &amp; Transport Rate</span>
           </button>` : '';
       const rawAnchorObj = showRawPr ? (['raw', 'jv'].map(id => vis.find(f => f.id === id)).find(Boolean) || null) : null;
-      let html = vis.map(f => {
-        const baseTab = `
+      // Each tab is one item; companion tabs (Commission Rule, Material & Transport Rate) are items of their own so
+      // they rank on their own usage. Extended Entry stays glued to External Cash (Holding only).
+      const items = [];
+      if (showRawPr && !rawAnchorObj) items.push({ id: 'pricerule_raw', html: rawPrTab });
+      vis.forEach(f => {
+        let baseTab = `
           <button type="button" class="modal-tab ${!groupOverride && f.id === activeForm ? 'active' : ''}" data-form="${esc(f.id)}">
             <span>${esc(f.label)}</span>${f.universal && !activeGroup.universalGroup ? '<span class="tbl-univ-tag">All Entities</span>' : ''}
           </button>`;
-        if (activeGroup.id === 'sales' && f.id === 'pricerule') {
-          return baseTab + `
-          <button type="button" class="modal-tab ${groupOverride === 'comm' && activeForm === 'pricerule' ? 'active' : ''}" data-form="pricerule_comm" data-ui-tip="Add or step a per-unit Sales Commission rule by Product, Date Window &amp; Unit (m³ / Ton)">
-            <span>Commission Rule</span>
-          </button>`;
-        }
         if (activeGroup.id === 'treasury' && f.id === 'external' && isHoldingScope && (!canEnterFn || canEnterFn('external'))) {
-          return baseTab + `
+          baseTab += `
           <button type="button" class="modal-tab ${groupOverride === 'extended' && activeForm === 'external' ? 'active' : ''}" data-form="extended" data-ui-tip="Record a Holding Extended Stakeholder Ledger cash inflow, outflow, or opening balance">
             <span>Extended Entry</span>
           </button>`;
         }
-        if (rawAnchorObj && f.id === rawAnchorObj.id) {
-          return baseTab + rawPrTab;
+        items.push({ id: f.id, html: baseTab });
+        if (activeGroup.id === 'sales' && f.id === 'pricerule') {
+          items.push({ id: 'pricerule_comm', html: `
+          <button type="button" class="modal-tab ${groupOverride === 'comm' && activeForm === 'pricerule' ? 'active' : ''}" data-form="pricerule_comm" data-ui-tip="Add or step a per-unit Sales Commission rule by Product, Date Window &amp; Unit (m³ / Ton)">
+            <span>Commission Rule</span>
+          </button>` });
         }
-        return baseTab;
-      }).join('');
-      if (showRawPr && !rawAnchorObj) html = rawPrTab + html;
-      return html;
+        if (rawAnchorObj && f.id === rawAnchorObj.id) items.push({ id: 'pricerule_raw', html: rawPrTab });
+      });
+      let usage = null;
+      try {
+        if (opts && typeof opts.formUsage === 'function') usage = opts.formUsage(items.map(it => it.id));
+        else if (opts && opts.formUsage && typeof opts.formUsage === 'object') usage = opts.formUsage;
+      } catch (_) { usage = null; }
+      const pinnedId = activeGroup.forms[0] ? activeGroup.forms[0].id : '';
+      return rankTabsByUsage(items, usage, pinnedId).map(it => it.html).join('');
     })();
 
     return `
@@ -3278,6 +3307,7 @@
     renderSupplierOpenLegsSubgrid,
     renderOpenLoansSubgrid,
     renderModalTabsHtml,
+    rankTabsByUsage,
     renderExtendedFormBody
   };
 })();
