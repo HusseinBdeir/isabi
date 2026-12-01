@@ -1399,6 +1399,26 @@ def main() -> int:  # noqa: PLR0915
             GSA.remove(ISO_G)
             GSA.MAY_SET_ASIDE = real_may
 
+        # 12s-2c. the record of a batch whose release lock is gone (the PC stopped mid-batch and another session took
+        # the line over; 2026-12-01: every start of the host driver ended on "run abort here"). Before its deploy:
+        # drive clears the record and leads on. After its deploy: a person looks, nothing is cleared.
+        lz = join(1, "lost_lock_one")
+        tick()
+        lead_f = RL.git_dir(D) / RB.LEAD_FILE
+        bf.write_text(json.dumps({"lockId": "a-lock-that-is-gone", "holder": "driver", "branch": "release/batch-gone",
+                                  "version": "19.6.990", "shell": "19.6.990", "base": {}, "entries": []}), encoding="utf-8")
+        lead_f.write_text(json.dumps({"lockId": "a-lock-that-is-gone", "done": ["sync", "commit", "deploy"]}), encoding="utf-8")
+        st_ld, msg_ld, _o = driven()
+        check(st_ld == "FAILED" and "live may be ahead of main" in msg_ld and bf.exists()
+              and V.entry(S[0], lz["id"]).get("state") == "waiting" and RL.read_remote_lock(S[0]) == ("", {}),
+              "a batch on record that had deployed and lost its lock is never cleared by drive: it stops and says what to check")
+        lead_f.write_text(json.dumps({"lockId": "a-lock-that-is-gone", "done": ["sync"]}), encoding="utf-8")
+        l_lost = log_len()
+        st_lc, _m, out_lc = driven()
+        check(st_lc == "EMPTY" and "lost its release lock before it deployed" in out_lc and "lost_lock" in events(l_lost)
+              and V.entry(S[0], lz["id"]).get("state") == "shipped" and not bf.exists(),
+              "a batch on record that lost its lock before its deploy is cleared by drive --auto-drop, which then leads the line")
+
         # 12s-3. entry tickets and passes kept by content (owner 2026-12-01): a change joins only after it passed the main
         # suite by itself on current main (preflight: no lock, nothing joined, nothing deployed); a batch that is that
         # same change on that same main does not run those steps again; a batch of several runs everything.

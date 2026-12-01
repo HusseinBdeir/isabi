@@ -5010,6 +5010,27 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                 capped = _cap_lock_ttl_on_predeploy_fail(cwd, step="half_formed") if own[0] == "HALF_FORMED" else None
                 note = f" (lock TTL capped to {capped} min)" if capped is not None else ""
                 return "FAILED", own[1] + note + " " + tally() + "."
+            if not own and auto_drop:
+                # A batch on record here whose lock is gone (this PC stopped mid-batch, the lock ran out, another
+                # session took the line over and shipped or re-led the changes): `lead` would refuse it for ever
+                # ("the release lock is no longer this batch's ... run abort here"; 2026-12-01, the host driver's
+                # first start after the line reopened). Its changes are in the line, so the record is cleared and
+                # drive carries on. Never when that batch had deployed: live may be ahead of main, a person looks.
+                lost = _local_json(cwd, BATCH_FILE)
+                if lost:
+                    led = _local_json(cwd, LEAD_FILE) or {}
+                    lost_name = f"v{lost.get('shell')}" if lost.get("shell") else "(no shell change)"
+                    if led.get("lockId") == lost.get("lockId") and "deploy" in (led.get("done") or []):
+                        return "FAILED", (f"this worktree has batch {lost_name} on record, deployed from here, and its release "
+                                          "lock is gone: live may be ahead of main. Check live against main (release_lock.py "
+                                          f"status), push or deploy again as needed, then run abort here. {tally()}.")
+                    say(f"[drive] batch {lost_name} on record here lost its release lock before it deployed "
+                        f"({RL.describe(lock) if lock_sha else 'nobody holds it now'}): clearing the record; its changes "
+                        "are in the line")
+                    _log_event("lost_lock", lost, ids=[e.get("id") for e in lost.get("entries") or []])
+                    abort(cwd, quiet=True)
+                    _write_local_json(cwd, LEAD_FILE, None)
+                    continue
             if not own:
                 if stopped_sessions:
                     for e in _adopt_stopped(cwd, holder):
