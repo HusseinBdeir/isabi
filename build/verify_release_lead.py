@@ -692,17 +692,34 @@ def main() -> int:  # noqa: PLR0915
         check(st_dl1 == "FAILED" and st_dl2 == "FAILED" and "deployed from here and not pushed" in msg_dl2
               and bool(RB._local_json(D, RB.BATCH_FILE)),
               "a batch whose deploy step failed and whose lock is gone is not cleared as never deployed")
-        # ...but a deploy step that never ran (its command could not start) uploaded nothing: that record still
-        # clears by itself, as before.
         led_dl = RB._local_json(D, RB.LEAD_FILE)
-        check([f.get("key") for f in led_dl.get("failed") or []] == ["deploy"] and "uploaded" not in led_dl["failed"][0],
-              "lead records the failed deploy step (one that ran carries no mark)")
-        led_dl["failed"][0]["uploaded"] = False
-        RB._write_local_json(D, RB.LEAD_FILE, led_dl)
-        (st_dl3, msg_dl3), out_dl3 = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True, wait_s=0, batches=1)
-        check("deployed from here and not pushed" not in msg_dl3 and "lost its release lock before it deployed" in out_dl3
+        check(bool(led_dl.get("deployStarted")) and [f.get("key") for f in led_dl.get("failed") or []] == ["deploy"],
+              "lead writes down that the deploy command was started, before it starts it")
+        quiet(RB.abort, D)
+        RB._write_local_json(D, RB.LEAD_FILE, None)
+        # ...but a deploy lead refused before starting its command (the committed bundle is not the batch's) uploaded
+        # nothing: that record still clears by itself, as before, and the change ships with the next batch.
+        real_synced = RB._synced_shell
+        synced_calls = [0]
+
+        def refused_at_the_deploy(cwd_s, batch_s):   # the commit step asks once and gets the real answer
+            synced_calls[0] += 1
+            return real_synced(cwd_s, batch_s) if synced_calls[0] == 1 else (False, "refused in this check: the bundle is not the batch's")
+
+        RB._synced_shell = refused_at_the_deploy
+        try:
+            (st_dl3, _m), _o = said(RB.lead, D, holder="driver")
+        finally:
+            RB._synced_shell = real_synced
+        led_dl3 = RB._local_json(D, RB.LEAD_FILE)
+        quiet(RL.release, D, force=True)
+        (st_dl4, msg_dl4), out_dl4 = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True, wait_s=0, batches=1)
+        check(st_dl3 == "FAILED" and "commit" in (led_dl3.get("done") or []) and not led_dl3.get("deployStarted")
+              and [f.get("key") for f in led_dl3.get("failed") or []] == ["deploy"]
+              and "deployed from here and not pushed" not in msg_dl4 and "lost its release lock before it deployed" in out_dl4
               and V.entry(S[0], e_dl["id"]).get("state") == "shipped",
-              "a deploy step that never ran does not stop drive for a person: the record is cleared and the change ships")
+              "a deploy that was refused before its command started does not stop drive for a person: the record is "
+              "cleared and the change ships")
         check(RB.POST_COMMIT_STEPS == ("deploy", "push") and RB.POST_COMMIT_RERUNS_PER_BATCH == 1
               and not set(RB.POST_COMMIT_STEPS) & set(RB.PRE_DEPLOY_STEPS),
               "only the deploy and the pushes are run on by drive, once: no step that judges a change is among them")
@@ -1720,7 +1737,12 @@ def main() -> int:  # noqa: PLR0915
                 put(D / "functions" / "_lib" / "deployed_shell.js", "export const DEPLOYED_SHELL_VER = '0';\n")
                 put(D / "build" / "__pycache__" / "x.cpython-312.pyc", "x")
                 put(D_app / "build" / "__pycache__" / "y.cpython-312.pyc", "y")
+                put(D / "build" / "loose.pyc", "x")                          # a .pyc outside any __pycache__
+                put(D_app / "build" / "__pycache__" / "note.txt", "y")       # in __pycache__, not a .pyc
                 t_release_only = touched_and_dirty()
+                put(D_app / "app" / "x.js", "x\n")                           # app/ is a release's own only in isabi
+                t_app_dir_in_app = touched_and_dirty()
+                shutil.rmtree(D_app / "app", ignore_errors=True)
                 put(D_app / "js" / "stray_untracked.js", "x\n")
                 t_untracked = touched_and_dirty()
                 (D_app / "js" / "stray_untracked.js").unlink()
@@ -1735,7 +1757,8 @@ def main() -> int:  # noqa: PLR0915
                 t_moved = touched_and_dirty()
                 git(D, "reset", "-q", "--hard", "HEAD")
                 for junk in (D / "app" / "new_from_sync.js", D / "build" / "__pycache__" / "x.cpython-312.pyc",
-                             D_app / "build" / "__pycache__" / "y.cpython-312.pyc"):
+                             D_app / "build" / "__pycache__" / "y.cpython-312.pyc", D / "build" / "loose.pyc",
+                             D_app / "build" / "__pycache__" / "note.txt"):
                     junk.unlink(missing_ok=True)
                 not_a_repo = tmp / "not-a-git-folder"
                 not_a_repo.mkdir(exist_ok=True)
@@ -1748,7 +1771,8 @@ def main() -> int:  # noqa: PLR0915
             check(t_clean == (False, False) and t_release_only == (False, False) and t_back == (False, False),
                   "sync_app.py reads clean trees as untouched, also with only what a release itself writes there "
                   "(app/, deployed_shell.js, compiled Python)", f"{t_clean} {t_release_only} {t_back}")
-            check(t_untracked == (True, True) and t_edit == (True, True) and t_site_edit == (True, True) and t_moved == (True, True),
+            check(t_untracked == (True, True) and t_edit == (True, True) and t_site_edit == (True, True) and t_moved == (True, True)
+                  and t_app_dir_in_app == (True, True),
                   "and as touched for a file git does not know, an edit in either tree, and a file moved into app/: the same "
                   "answer as release_batch.py in every state", f"{t_untracked} {t_edit} {t_site_edit} {t_moved}")
             check(t_no_git is True and t_missing is True, "a tree git cannot read counts as touched")
