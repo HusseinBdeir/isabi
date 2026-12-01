@@ -612,7 +612,7 @@ def _sync_run_10(env_skip: bool, **kw) -> dict:
             sa.verify_seed_manifest_parity = lambda *_a, **_k: {"coreHash": "c", "recordsHash": "r", "industriesHash": "i"}
             sa.rederive_deployed_shell_ver = lambda: ("1.2.3", False)
             sa.write_deployed_shell_ver = lambda _v: False
-            sa.run_release_gates = lambda **k: seen.__setitem__("release", bool(k.get("skip_release_gates")))
+            sa.run_release_gates = lambda **k: seen.__setitem__("release", bool(k.get("skip_release_gates") or k.get("passed")))
             sa.run_speed_gate = lambda **k: seen.__setitem__("speed", k.get("skip_reason"))
             sa._run_gate = lambda repo, rel, *_a, **_k: seen["post"].append(f"{repo}/{rel}")
             sa.write_sync_telemetry = lambda _doc: None
@@ -642,6 +642,32 @@ check(passed_10["release"] is True and passed_10["speed"] == "passed on these tr
       "10 --gates-passed leaves RELEASE_GATES and the speed gate out and still runs the two gates on the bundle", repr(passed_10))
 passed_env_10 = _sync_run_10(True, gates_passed="passed on these trees at 10:00")
 check(passed_env_10["post"] == POST_10, "10 with --gates-passed the bundle is checked whatever ISABI_SKIP_RELEASE_GATES says", repr(passed_env_10))
+gate_calls_10: list = []
+orig_exec_10 = sa._exec_gate_retrying
+sa._exec_gate_retrying = lambda *a, **k: gate_calls_10.append(a)
+try:
+    out_10 = io.StringIO()
+    with contextlib.redirect_stdout(out_10):
+        sa.run_release_gates(passed="passed on these trees at 10:00")
+finally:
+    sa._exec_gate_retrying = orig_exec_10
+check(not gate_calls_10 and "skip-release-gates" not in out_10.getvalue(),
+      "10 run_release_gates runs nothing when the gates already passed, and does not call it --skip-release-gates", out_10.getvalue())
+dry_10, dry_skip_10 = io.StringIO(), io.StringIO()
+orig_dry_10 = (sa.APP_SRC_ROOT, sa.verify_shell_version_parity)
+with tempfile.TemporaryDirectory() as td10:
+    try:
+        sa.APP_SRC_ROOT, sa.verify_shell_version_parity = td10, (lambda: "1.2.3")
+        with contextlib.redirect_stdout(dry_10):
+            sa.print_dry_run_plan(sa.parse_cli_args(["--dry", "--gates-passed", "passed at 10:00"]))
+        with contextlib.redirect_stdout(dry_skip_10):
+            sa.print_dry_run_plan(sa.parse_cli_args(["--dry", "--skip-release-gates"]))
+    finally:
+        sa.APP_SRC_ROOT, sa.verify_shell_version_parity = orig_dry_10
+check("NOT RUN AGAIN (--gates-passed: passed at 10:00)" in dry_10.getvalue()
+      and "Gates on the synced bundle -> RUN build/verify_min_shell_parity.py, build/verify_deployed_shell.py" in dry_10.getvalue()
+      and "Gates on the synced bundle -> SKIP" in dry_skip_10.getvalue(),
+      "10 the dry run says which of the two it is, and whether the gates on the bundle run", dry_10.getvalue()[-400:])
 skipped_10 = _sync_run_10(False, skip_release_gates=True)
 check(skipped_10["release"] is True and skipped_10["post"] == [],
       "10 --skip-release-gates still leaves the gates on the bundle out too (by hand only; a lead never passes it)", repr(skipped_10))

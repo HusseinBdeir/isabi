@@ -194,8 +194,11 @@ PASS_MAX_AGE_H = 6                             # a pass older than this is not r
 PASS_STEPS = ("gates", "main", "sync")
 TICKETS_ENV = "ISABI_TICKETS"                  # "off": no ticket is asked for (the checks of the line; an emergency)
 TICKET_DIR_ENV = "ISABI_RELEASE_TICKETS_DIR"   # where tickets are kept (default ~/.theo/isabi-release-tickets)
-TICKET_MAX_BEHIND = 5
-TICKET_MAX_AGE_H = 24       # at the moment a change joins; a change already in line with its ticket keeps both                          # releases main may be ahead of the main a ticket's preflight ran on
+TICKET_MAX_BEHIND = 5       # releases main may be ahead of the main a ticket's preflight ran on
+TICKET_MAX_AGE_H = 24       # at the moment a change joins; a change already in line with its ticket keeps both
+# Passes and tickets written by an earlier form of these rules are not read: 2 = the trees are read again when a step
+# ends, a file git does not know counts as a change, and a shell that skips checks leaves no pass.
+STORE_V = 2
 PREFLIGHT_DIR_ENV = "ISABI_PREFLIGHT_DIR"      # where preflight builds its throwaway trees (default ~/.theo/isabi-preflight)
 PREFLIGHT_LOG_DIR = "isabi-preflight-logs"     # in this worktree's git dir: one log per step of `preflight`
 LEAD_LOG_DIR = "isabi-release-lead-logs"   # in this worktree's git dir: one log per step of `lead`
@@ -2428,6 +2431,56 @@ def _expand_unreleased_riders(cwd: Path, app: Path, all_pool: list[dict], riders
 _UNRELEASED_MEMO: dict[tuple[str, str, str], frozenset[str]] = {}
 
 
+def _unreleased(repo: Path, sha: str, main_sha: str) -> frozenset[str] | None:
+    """The commits of `sha` that are not on the main `main_sha` names; None when the commit is not known here."""
+    memo_key = (str(repo), str(sha), str(main_sha))
+    if main_sha and memo_key in _UNRELEASED_MEMO:
+        return _UNRELEASED_MEMO[memo_key]
+    # Against the commit the key names, not the ref: a fetch by another session may move the ref in between.
+    r = _run(["rev-list", sha, "--not", main_sha or f"{RL.REMOTE}/main"], repo, check=False)
+    if r.returncode != 0:
+        return None
+    found = frozenset(r.stdout.decode("utf-8", errors="replace").split())
+    if main_sha:
+        if len(_UNRELEASED_MEMO) > 4000:   # noqa: PLR2004
+            _UNRELEASED_MEMO.clear()
+        _UNRELEASED_MEMO[memo_key] = found
+    return found
+
+
+def _main_shas(cwd: Path, app: Path) -> dict[str, str]:
+    return {kind: _run(["rev-parse", f"{RL.REMOTE}/main"], repo, check=False).stdout.decode("utf-8", errors="replace").strip()
+            for kind, repo in (("app", app), ("site", cwd))}
+
+
+def _built_on(cwd: Path, app: Path, order: list[dict], lower: list[dict], *, fetch: bool) -> set[str]:
+    """The ids in `order` whose commits contain the commit of one of `lower`: built on it, or the same commit under
+    another branch. Shipping such a change takes the lower one's commits live with it. The other way round is not
+    bound: the change a lower one is built ON ships none of its commits, and neither does a sibling."""
+    repos = {"app": app, "site": cwd}
+    heads = {kind: {str((x.get(kind) or {}).get("sha")) for x in lower if (x.get(kind) or {}).get("sha")} for kind in repos}
+    if not any(heads.values()):
+        return set()
+    mains = _main_shas(cwd, app)
+    out: set[str] = set()
+    for e in order:
+        for kind, repo in repos.items():
+            sha = str((e.get(kind) or {}).get("sha") or "")
+            if not sha or not heads[kind]:
+                continue
+            if sha in heads[kind]:
+                out.add(e["id"])
+                break
+            commits = _unreleased(repo, sha, mains[kind])
+            if commits is None and fetch:   # not known here yet: fetched only then, never on every look at the line
+                _fetch_branches(repo, [str((e.get(kind) or {}).get("branch") or "")])
+                commits = _unreleased(repo, sha, mains[kind])
+            if commits and commits & heads[kind]:
+                out.add(e["id"])
+                break
+    return out
+
+
 def _share_groups(cwd: Path, app: Path, entries: list[dict], *, fetch: bool = False) -> list[list[dict]]:
     """`entries` (line order) as groups, in line order: changes that share unreleased commits are one group, because
     they ship or wait together (see _pick_batch); every other change is a group of its own. `fetch`: the branches
@@ -2440,23 +2493,14 @@ def _share_groups(cwd: Path, app: Path, entries: list[dict], *, fetch: bool = Fa
             _fetch_branches(repo, [(e.get(kind) or {}).get("branch", "") for e in entries if (e.get(kind) or {}).get("sha")])
     none: frozenset[str] = frozenset()
     own: dict[str, dict[str, frozenset[str]]] = {}
-    mains = {kind: _run(["rev-parse", f"{RL.REMOTE}/main"], repo, check=False).stdout.decode("utf-8", errors="replace").strip()
-             for kind, repo in repos.items()}
+    mains = _main_shas(cwd, app)
     for e in entries:
         own[e["id"]] = {}
         for kind, repo in repos.items():
             sha = (e.get(kind) or {}).get("sha")
             if sha:
-                memo_key = (str(repo), str(sha), mains[kind])
-                if not mains[kind] or memo_key not in _UNRELEASED_MEMO:
-                    r = _run(["rev-list", sha, "--not", f"{RL.REMOTE}/main"], repo, check=False)
-                    if r.returncode != 0:   # a commit not known here yet: asked again next time
-                        own[e["id"]][kind] = none
-                        continue
-                    if len(_UNRELEASED_MEMO) > 4000:
-                        _UNRELEASED_MEMO.clear()
-                    _UNRELEASED_MEMO[memo_key] = frozenset(r.stdout.decode("utf-8", errors="replace").split())
-                own[e["id"]][kind] = _UNRELEASED_MEMO[memo_key]
+                found = _unreleased(repo, str(sha), mains[kind])
+                own[e["id"]][kind] = none if found is None else found   # None: not known here yet, asked again next time
     groups: list[list[dict]] = []
     for e in entries:
         mine = own[e["id"]]
@@ -2506,15 +2550,20 @@ def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] 
     live through it while its own entry is still held. No git work at all while no held change is left behind.
     `fetch` False: only with the commits this worktree already knows (a session that polls every few seconds must not
     fetch every time; the take that follows looks again with a fetch, before it takes the lock)."""
-    # No entry ticket: it waits where it is until its session has one, and, like a held change left behind, so does
-    # every change that shares unreleased commits with it (its commits would go live through that one, unchecked).
-    no_ticket = {e["id"] for e in waiting if not _has_ticket(e)}
-    order = _hold_order([e for e in waiting if e["id"] not in no_ticket], company=company)
-    taken = {e["id"] for e in order}
-    behind = {e["id"] for e in waiting if (_held(e) and e["id"] not in taken) or e["id"] in no_ticket}
-    if not behind or not order:
+    # No entry ticket: it waits where it is until its session has one, and so does a change built on it (its commits
+    # would go live through that one, its own gates never run). The change it is built on, and a sibling, do not wait.
+    no_ticket = [e for e in waiting if not _has_ticket(e)]
+    no_ids = {e["id"] for e in no_ticket}
+    order = _hold_order([e for e in waiting if e["id"] not in no_ids], company=company)
+    if not order:
         return order
-    bound = {e["id"] for g in _share_groups(cwd, app, waiting, fetch=fetch) if any(x["id"] in behind for x in g) for e in g}
+    taken = {e["id"] for e in order}
+    behind = {e["id"] for e in waiting if _held(e) and e["id"] not in taken}
+    bound: set[str] = set()
+    if behind:
+        bound |= {e["id"] for g in _share_groups(cwd, app, waiting, fetch=fetch) if any(x["id"] in behind for x in g) for e in g}
+    if no_ticket:
+        bound |= _built_on(cwd, app, order, no_ticket, fetch=fetch)
     return [e for e in order if e["id"] not in bound]
 
 
@@ -3160,14 +3209,18 @@ def _key_dirty(repo: Path, *, site: bool) -> list[str]:
         i += 1
         if len(ent) < 4:   # noqa: PLR2004
             continue
-        if ent[0] in "RC" or ent[1] in "RC":
+        paths = [ent[3:]]
+        if ent[0] in "RC" or ent[1] in "RC":   # the old path too: a file moved into app/ is a file gone from elsewhere
+            if i < len(parts) and parts[i]:
+                paths.append(parts[i])
             i += 1
-        path = ent[3:].replace("\\", "/")
-        if "__pycache__/" in path or path.endswith(".pyc"):
-            continue
-        if site and (path == SITE_GENERATED_FILE or path.startswith(SITE_GENERATED_DIR + "/")):
-            continue
-        out.append(path)
+        for path in paths:
+            path = path.replace("\\", "/")
+            if "__pycache__/" in path or path.endswith(".pyc"):
+                continue
+            if site and (path == SITE_GENERATED_FILE or path.startswith(SITE_GENERATED_DIR + "/")):
+                continue
+            out.append(path)
     return out
 
 
@@ -3182,7 +3235,7 @@ def _trees_key(cwd: Path, app: Path) -> tuple[str, dict]:
         return "", {}
     if not (re.fullmatch(r"[0-9a-f]{40,64}", trees["app"]) and re.fullmatch(r"[0-9a-f]{40,64}", trees["site"])):
         return "", {}
-    return hashlib.sha256(f"v1\napp {trees['app']}\nsite {trees['site']}\n".encode("utf-8")).hexdigest()[:40], trees
+    return hashlib.sha256(f"v{STORE_V}\napp {trees['app']}\nsite {trees['site']}\n".encode("utf-8")).hexdigest()[:40], trees
 
 
 _PASS_SKIP_ENVS = ("ISABI_SKIP_RELEASE_GATES", "ISABI_SKIP_I18N_AUDIT")
@@ -3241,7 +3294,7 @@ def _record_pass(key: str, trees: dict, unit_key: str, *, secs: float, by: str) 
         path = _store_dir(PASS_DIR_ENV, "isabi-release-passes") / f"{key}.json"
         doc = _read_json_file(path)
         if doc.get("trees") != trees:
-            doc = {"v": 1, "trees": trees, "units": {}}
+            doc = {"v": STORE_V, "trees": trees, "units": {}}
         doc["units"][unit_key] = {"at": RL._iso(RL._now()), "secs": round(float(secs), 1), "by": str(by)[:80],
                                   "pc": socket.gethostname()}
         _write_json_atomic(path, doc)
@@ -3292,6 +3345,8 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
     t = _read_json_file(_ticket_path(parts))
     if not t:
         raise refuse("these commits have no preflight on record on this PC")
+    if t.get("v") != STORE_V:
+        raise refuse("its preflight was made under earlier rules of the release tooling")
     for kind in ("app", "site"):
         if str(t.get(kind) or "") != str((parts.get(kind) or {}).get("sha") or ""):
             raise refuse("the preflight on record is for other commits")
@@ -3327,42 +3382,83 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
             "main": {k: str(main.get(k) or "") for k in ("app", "site")}, "level": str(t.get("level") or "")}
 
 
+PREFLIGHT_CLAIM = "preflight.pid"
+PREFLIGHT_CLAIM_BLANK_S = 10     # a claim that cannot be read and is older than this was left by a preflight cut off
+_PREFLIGHT_CLAIM_SETTLE_S = 0.3
+
+
+def _preflight_slug(parts: dict) -> str:
+    """The folder of a preflight: named by the commits alone, so that two preflights of the same commits meet at the
+    same claim whatever their branches are called (the ticket is named by the commits too)."""
+    return "pf-" + hashlib.sha256("|".join(str((parts.get(k) or {}).get("sha")) for k in ("app", "site")).encode()).hexdigest()[:16]
+
+
+def _claim_owner(doc: dict) -> tuple[str, int]:
+    try:
+        return str(doc.get("host") or ""), int(doc.get("pid") or 0)
+    except (TypeError, ValueError):
+        return str(doc.get("host") or ""), 0
+
+
+def _preflight_claim(root: Path) -> None:
+    """One preflight per set of commits on this PC. The claim file is made only if it is not there; one left by a
+    process that is gone is cleared and the claim made again. Raises BatchError when another preflight of the same
+    commits is running here."""
+    claim, me = root / PREFLIGHT_CLAIM, (socket.gethostname(), os.getpid())
+    for _attempt in range(5):
+        try:
+            with open(claim, "x", encoding="utf-8") as fh:
+                fh.write(json.dumps({"pid": me[1], "host": me[0], "at": RL._iso(RL._now())}) + "\n")
+        except FileExistsError:
+            other = _read_json_file(claim)
+            host, pid = _claim_owner(other)
+            if (host, pid) == me:
+                return
+            if host == me[0] and pid and _pid_alive(pid):
+                raise BatchError(f"a preflight of these same commits is already running here (process {pid}, since "
+                                 f"{other.get('at', '?')}): let it finish; its result and ticket are the same.") from None
+            if not other:   # being written this instant by another preflight, or left empty by one that was cut off
+                try:
+                    young = time.time() - claim.stat().st_mtime < PREFLIGHT_CLAIM_BLANK_S
+                except OSError:
+                    continue
+                if young:
+                    time.sleep(0.5)
+                    continue
+            try:
+                claim.unlink(missing_ok=True)   # left by a preflight that is gone
+            except OSError:
+                time.sleep(0.5)
+            continue
+        # Two preflights that cleared the same dead claim at the same instant: the later one's file is the one that
+        # stays. Look again after a moment, and give way when the claim is no longer this process's.
+        time.sleep(_PREFLIGHT_CLAIM_SETTLE_S)
+        host, pid = _claim_owner(_read_json_file(claim))
+        if (host, pid) == me:
+            return
+        raise BatchError(f"a preflight of these same commits started here at the same moment (process {pid or '?'}): let it "
+                         "finish; its result and ticket are the same.")
+    raise BatchError(f"cannot take the preflight folder {root}: its claim file {claim} cannot be read or cleared. Try again "
+                     "in a few seconds.")
+
+
 def _preflight_sandbox(cwd: Path, app: Path, slug: str) -> tuple[Path, Path, Path]:
     """A pair of throwaway worktrees at origin/main, side by side the way sync_app.py expects them. An earlier pair
     for the same branch is cleared first."""
     root = _store_dir(PREFLIGHT_DIR_ENV, "isabi-preflight") / slug
     wt_site, wt_app = root / "isabi", root / "isabi-app"
-    claim = root / "preflight.pid"
     root.mkdir(parents=True, exist_ok=True)
-    mine = json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "at": RL._iso(RL._now())})
-    for attempt in (1, 2, 3):
-        try:   # made only if it is not there: of two preflights started together, one gets it
-            with open(claim, "x", encoding="utf-8") as fh:
-                fh.write(mine + "\n")
-            break
-        except FileExistsError:
-            other = _read_json_file(claim)
-            try:
-                other_pid = int(other.get("pid") or 0)
-            except (TypeError, ValueError):
-                other_pid = 0
-            if not other and attempt < 3:   # being written this instant by the other one
-                time.sleep(0.5)
-                continue
-            if other_pid == os.getpid():
-                break
-            if other.get("host") == socket.gethostname() and other_pid and _pid_alive(other_pid):
-                raise BatchError(f"a preflight of these same commits is already running here (process {other_pid}, since "
-                                 f"{other.get('at', '?')}): let it finish; its result and ticket are the same.") from None
-            if attempt == 3:
-                raise BatchError(f"cannot take the preflight folder {root} (its claim file {claim} is in the way)") from None
-            claim.unlink(missing_ok=True)   # left by a preflight that was cut off
-    _preflight_cleanup(cwd, app, root, keep_claim=True)
-    for repo in (cwd, app):
-        RL._fetch_main(repo)
-    # --force: a pair left registered by a preflight that was cut off, whose folder is gone, may be made again.
-    _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"], cwd, timeout=600)
-    _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"], app, timeout=600)
+    _preflight_claim(root)
+    try:
+        _preflight_cleanup(cwd, app, root, keep_claim=True)
+        for repo in (cwd, app):
+            RL._fetch_main(repo)
+        # --force: a pair left registered by a preflight that was cut off, whose folder is gone, may be made again.
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"], cwd, timeout=600)
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"], app, timeout=600)
+    except BaseException:
+        _preflight_cleanup(cwd, app, root)   # the claim never outlives a preflight that could not start
+        raise
     return root, wt_site, wt_app
 
 
@@ -3375,11 +3471,47 @@ def _preflight_cleanup(cwd: Path, app: Path, root: Path, *, keep_claim: bool = F
     if keep_claim:
         return
     try:
-        (root / "preflight.pid").unlink(missing_ok=True)
+        claim = root / PREFLIGHT_CLAIM
+        doc = _read_json_file(claim)
+        if not doc or _claim_owner(doc) == (socket.gethostname(), os.getpid()):   # never another preflight's claim
+            claim.unlink(missing_ok=True)
         if root.exists() and not any(root.iterdir()):
             root.rmdir()
     except OSError:
         pass
+
+
+def _void_entry_tickets(cwd: Path, parts: dict) -> str:
+    """A preflight of these commits has just failed or clashed: a change that waits in line with these same commits
+    loses the ticket an earlier preflight gave it. It keeps its place and is not led until a preflight passes (never
+    one in the batch being released, never the owner's --no-ticket). Returns what to add to the message; never raises."""
+    if not _tickets_on():
+        return ""
+    try:
+        lock_sha, lock, line = read_state(cwd)
+    except (RL.LockError, OSError):
+        return ""
+    live = str(lock.get("lockId") or "") if lock_sha else ""
+
+    def mine(e: dict) -> bool:
+        t = e.get("ticket") or {}
+        return (e.get("state") == "waiting" and bool(t) and not t.get("waived")
+                and not (live and (e.get("batch") or {}).get("lockId") == live)
+                and all((e.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site")))
+
+    voided = []
+    for e in line:
+        if not mine(e):
+            continue
+        try:
+            if _set_fields(cwd, e["id"], {"ticket": None}, only_if=mine) is not None:
+                voided.append(e["id"])
+        except (RL.LockError, OSError):
+            pass
+    if not voided:
+        return ""
+    return (f" {', '.join(voided)} waits in line with these same commits: its earlier ticket is void, it keeps its place "
+            "and is not led until a preflight of it passes.")
 
 
 def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_branch: str = "", site_branch: str = "",
@@ -3413,15 +3545,16 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     if not parts:
         return "NOTHING", "everything named is already on origin/main: nothing to check or release."
     ver = batch_version(cwd, app)
-    slug = re.sub(r"[^A-Za-z0-9]+", "-", (parts.get("app") or parts.get("site"))["branch"]).strip("-")[:40] or "change"
-    slug += "-" + hashlib.sha256("|".join(str((parts.get(k) or {}).get("sha")) for k in ("app", "site")).encode()).hexdigest()[:8]
+    slug = _preflight_slug(parts)
+    name = re.sub(r"[^A-Za-z0-9]+", "-", (parts.get("app") or parts.get("site"))["branch"]).strip("-")[:40] or "change"
     root, wt_site, wt_app = _preflight_sandbox(cwd, app, slug)
-    # The ticket these commits had is void from here: a preflight that now fails, or clashes with a main that has
-    # moved, must not leave the older pass standing. (After the claim: never under a preflight that is running.)
-    _ticket_path(parts).unlink(missing_ok=True)
-    logs = RL.git_dir(cwd) / PREFLIGHT_LOG_DIR
-    logs.mkdir(exist_ok=True)
-    try:
+
+    def run() -> tuple[str, str]:
+        # The ticket these commits had is void from here: a preflight that now fails, or clashes with a main that has
+        # moved, must not leave the older pass standing. (After the claim: never under a preflight that is running.)
+        _ticket_path(parts).unlink(missing_ok=True)
+        logs = RL.git_dir(cwd) / PREFLIGHT_LOG_DIR
+        logs.mkdir(exist_ok=True)
         main = {"app": _head(wt_app), "site": _head(wt_site)}
         base_ver = shell_ver_of(_blob(wt_app, "HEAD:sw.js"))
         if not base_ver:
@@ -3451,7 +3584,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             env.pop(k, None)
         env.pop("ISABI_BROWSER_SLOT_PRIORITY", None)   # a preflight is nobody's release: its suites wait their turn
         env["ISABI_APP_SRC"] = str(wt_app)              # sync_app.py reads this pair, whatever this shell's own setting says
-        tag = slug[:48]
+        tag = f"{name}-{slug[3:11]}"[:48]
         say(f"[preflight] main ({main['site'][:7]} / {main['app'][:7]}) plus this change, as batch "
             f"{('v' + shell) if shell else '(no shell change)'}: {len(units)} steps ({level}); logs in {logs}")
         ran: list[str] = []
@@ -3500,18 +3633,24 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 say(f"[preflight] not run, set aside while they fail on main: {', '.join(left_out)} (so this pass of "
                     "sync_app.py is not kept for a batch to reuse)")
             elif _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, key, secs=secs, by=holder):
-                say(f"[preflight] note: {label} passed, but the trees are not as they were when it started (a check "
-                    "wrote into them), so this pass is not kept for a batch to reuse")
-        ticket = {"v": 1, "app": str((parts.get("app") or {}).get("sha") or ""), "site": str((parts.get("site") or {}).get("sha") or ""),
+                say(f"[preflight] note: {label} passed, but this pass is not kept for a batch to reuse (the trees are not "
+                    "as they were when it started: a check wrote into them; or a gate is set aside on this PC)")
+        ticket = {"v": STORE_V, "app": str((parts.get("app") or {}).get("sha") or ""), "site": str((parts.get("site") or {}).get("sha") or ""),
                   "main": main, "mainShell": base_ver, "key": tkey, "trees": trees, "units": ran, "level": level,
                   "gates": cleaned_gates, "at": RL._iso(RL._now()), "by": holder, "pc": socket.gethostname()}
         _write_json_atomic(_ticket_path(parts), ticket)
         return "PASSED", (f"main plus this change passed {len(ran)} step{'s' if len(ran) != 1 else ''} ({level}); the entry "
                           "ticket is written. Join the line now with your usual ship or join command (the same branches and "
                           "gates); a change already in line keeps its place.")
+
+    try:
+        state, msg = run()
     finally:
         if not keep:
             _preflight_cleanup(cwd, app, root)
+    if state in ("FAILED", "CLASH"):
+        msg += _void_entry_tickets(cwd, parts)
+    return state, msg
 
 
 # ---------------------------------------------------------------------------------------- lead: one batch, one command
@@ -4004,8 +4143,17 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     # Passes kept by content (see "entry tickets"): a step that already passed on exactly these two trees, here or in
     # a preflight, is not run again. sync_app.py still runs, because it also builds app/: only its gates are left out.
     tkey, trees = ("", {})
-    if _passes_on() and "commit" not in st["done"] and _pass_env_clean(app):
-        tkey, trees = _trees_key(cwd, app)
+    pass_note = ""
+    if _passes_on() and "commit" not in st["done"]:
+        if not _pass_env_clean(app):
+            pass_note = ("this shell tells sync_app.py to skip checks or to read another isabi-app (ISABI_SKIP_RELEASE_GATES, "
+                         "ISABI_SKIP_I18N_AUDIT, ISABI_APP_SRC)")
+        else:
+            tkey, trees = _trees_key(cwd, app)
+            if not tkey:
+                pass_note = "a tree here holds changes, or files git does not know"
+        if pass_note:
+            say(f"[lead] note: {pass_note}: no step is taken as passed already, and none is kept as a pass")
     if tkey and not from_step and not (batch.get("probe") or {}).get("peeled"):
         have = _load_passes(tkey)
         reused: list[str] = []
@@ -4145,7 +4293,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         st["secs"][key] = secs
         if (tkey and unit["step"] in PASS_STEPS and not unit.get("probe_gate") and not unit.get("gates_reused")
                 and not (key == "sync" and st.get("setAsideGates"))):
-            _keep_pass(cwd, app, tkey, trees, key, secs=secs, by=str(batch.get("holder") or holder or ""))
+            if not _keep_pass(cwd, app, tkey, trees, key, secs=secs, by=str(batch.get("holder") or holder or "")) and not pass_note:
+                pass_note = "said"
+                say(f"[lead] note: {label} is not kept as a pass (the trees are not as they were when the batch started, "
+                    "or a gate is set aside on this PC)")
         if key != "done":
             _write_local_json(cwd, LEAD_FILE, st)
             say(f"[lead] PASS {label} ({secs:.0f}s{', on try ' + str(tries) if tries > 1 else ''}{'; ' + note if note else ''})")
@@ -4387,8 +4538,8 @@ def _set_gate_aside(batch: dict, label: str, *, key: str, sig: str, ids: list[st
 def _recheck_gates_set_aside(cwd: Path, app: Path, say) -> None:
     """Before a batch is led: every gate that is set aside is tried on plain origin/main again once a main has moved
     since it was last tried there (a fix may have landed). It passes: it is taken out and runs in every sync again.
-    It still fails: it stays set aside, its 48 hours counted from the first time. Never raises: a recheck that cannot
-    run changes nothing."""
+    It still fails: it stays set aside, its 48 hours counted from the first time. It could not be run now (the browser
+    slot was busy): it stays set aside and is tried again when a main next moves. Never raises."""
     try:
         live = GSA.load()
         if not live:

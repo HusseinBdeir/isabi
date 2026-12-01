@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.stdout.reconfigure(encoding="utf-8")
 BUILD = pathlib.Path(__file__).resolve().parent
@@ -1589,6 +1590,18 @@ def main() -> int:  # noqa: PLR0915
             key_untracked = RB._trees_key(D, D_app)
             (D_app / "js" / "stray_untracked.js").unlink()
             check(key_untracked == ("", {}), "a tree holding a file git does not know has no key: sync_app.py would ship that file")
+            git(D, "mv", "build/verify_iso.py", "build/\u00e9 b.py")
+            dirty_mv = sorted(RB._key_dirty(D, site=True))
+            key_mv = RB._trees_key(D, D_app)
+            git(D, "reset", "-q", "--hard", "HEAD")
+            (D / "app").mkdir(exist_ok=True)
+            git(D, "mv", "build/verify_iso.py", "app/moved_in.py")
+            dirty_in = RB._key_dirty(D, site=True)
+            git(D, "reset", "-q", "--hard", "HEAD")
+            check(dirty_mv == ["build/verify_iso.py", "build/\u00e9 b.py"] and key_mv == ("", {}) and dirty_in == ["build/verify_iso.py"]
+                  and bool(RB._trees_key(D, D_app)[0]),
+                  "a renamed file counts under both names (a space and an accent included), and a file moved into app/ still "
+                  "counts as gone from where it was")
             st_ew, _m, _o = driven()
             check(st_ew == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tev, twr)), "and both ship")
 
@@ -1637,19 +1650,28 @@ def main() -> int:  # noqa: PLR0915
             check(st_bad2 == "PASSED" and tbad.get("state") == "waiting" and keys(n_bad2) == ["main:mobile", "main:boot"],
                   "run again, the suite that failed runs again (a failure is never kept as a pass), the one that passed does "
                   "not; once it passes the change gets its ticket and joins")
-            # a ticket does not outlive a later preflight of the same commits that fails
+            # a later preflight of the same commits that fails voids the ticket: the file, and the one on the entry
             fail.clear()
             tick(RB.PASS_MAX_AGE_H * 3600 + 60)   # the passes are too old to reuse: the suites run again
             fail["main:desktop"] = 2
-            st_bad3, _m = pre(1, "tk_bad")
+            st_bad3, msg_bad3 = pre(1, "tk_bad")
             fail.clear()
-            kind_b3, msg_b3 = raises(joined, 1, "tk_bad", gates=("isabi-app: node build/verify_a.mjs",))
+            e_bad3 = V.entry(S[0], tbad["id"])
+            kind_b3, msg_b3 = raises(joined, 1, "tk_bad")
+            check(st_bad3 == "FAILED" and tbad["id"] in msg_bad3 and not [p for p in tk_dir.glob("*.json") if tbad["app"]["sha"] in p.name]
+                  and e_bad3.get("state") == "waiting" and not e_bad3.get("ticket") and not e_bad3.get("leftOutAt")
+                  and kind_b3 == "BatchError" and "no entry ticket" in msg_b3 and V.entry(S[0], tbad["id"]).get("state") == "waiting",
+                  "a preflight of the same commits that now fails voids the ticket, on this PC and on the change already in "
+                  "line: it keeps its place, is not led, and cannot join again until a preflight passes")
+            st_bad4, _m = pre(1, "tk_bad")
             tbad_again = joined(1, "tk_bad")
-            check(st_bad3 == "FAILED" and not [p for p in tk_dir.glob("*.json") if tbad["app"]["sha"] in p.name]
-                  and kind_b3 == "BatchError" and "no entry ticket" in msg_b3
-                  and tbad_again["id"] == tbad["id"] and bool(tbad_again.get("ticket")),
-                  "a preflight of the same commits that now fails takes the ticket file away; the change already in line "
-                  "keeps its place and the ticket it joined with, but cannot name a new gate on it")
+            next(p for p in tk_dir.glob("*.json") if tbad["app"]["sha"] in p.name).unlink()   # as on another PC, or a day later
+            kind_b5, _m5 = raises(joined, 1, "tk_bad", gates=("isabi-app: node build/verify_a.mjs",))
+            tbad_kept = joined(1, "tk_bad")
+            check(st_bad4 == "PASSED" and tbad_again["id"] == tbad["id"] and bool(tbad_again.get("ticket"))
+                  and kind_b5 == "BatchError" and tbad_kept["id"] == tbad["id"] and tbad_kept.get("ticket") == tbad_again.get("ticket"),
+                  "a preflight that passes gives the ticket back, same place; joined again where no ticket is on record, the "
+                  "change keeps its place and its ticket, but cannot name a new gate on it")
 
             # a ticket is for exact commits, for the gates named, and for a main that has not moved far
             change(2, "tk_new")
@@ -1679,11 +1701,47 @@ def main() -> int:  # noqa: PLR0915
             old_at = RL._iso(RL._now() - dt.timedelta(hours=RB.TICKET_MAX_AGE_H, minutes=5))
             tk_file.write_text(json.dumps(dict(doc_old, at=old_at)), encoding="utf-8")
             kind_ag, msg_ag = raises(joined, 2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
+            tk_file.write_text(json.dumps(dict(doc_old, v=1)), encoding="utf-8")
+            kind_v1, msg_v1 = raises(joined, 2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
             tk_file.write_text(json.dumps(doc_old), encoding="utf-8")
-            check(kind_ln == "BatchError" and "another version line" in msg_ln and kind_ag == "BatchError" and "hours old" in msg_ag,
-                  "a ticket from another version line, or older than a day, is refused at the door")
+            check(kind_ln == "BatchError" and "another version line" in msg_ln and kind_ag == "BatchError" and "hours old" in msg_ag
+                  and kind_v1 == "BatchError" and "earlier rules" in msg_v1 and doc_old.get("v") == RB.STORE_V,
+                  "a ticket from another version line, older than a day, or written under earlier rules is refused at the door")
             tnew = joined(2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
             check(tnew.get("state") == "waiting" and bool(tnew.get("ticket")), "with a ticket that still counts it joins")
+
+            # one preflight per set of commits: a claim left by a process that is gone is cleared, a live one is
+            # respected, an empty one is waited out and cleared once it is old
+            change(3, "tk_claim")
+            sha_cl = git(apps[2], "rev-parse", "wt/tk_claim")
+            slot = pf_root / RB._preflight_slug({"app": {"sha": sha_cl}})
+            claim_f = slot / RB.PREFLIGHT_CLAIM
+            slot.mkdir(parents=True, exist_ok=True)
+            gone = subprocess.Popen([sys.executable, "-c", "pass"])
+            gone.wait()
+            claim_f.write_text(json.dumps({"pid": gone.pid, "host": socket.gethostname(), "at": "then"}), encoding="utf-8")
+            st_c1, _m = pre(3, "tk_claim")
+            tk_cl = tk_dir / f"{sha_cl}__none.json"
+            had_cl = tk_cl.read_text(encoding="utf-8") if tk_cl.exists() else ""
+            slot.mkdir(parents=True, exist_ok=True)
+            claim_f.write_text(json.dumps({"pid": os.getppid(), "host": socket.gethostname(), "at": "then"}), encoding="utf-8")
+            n_c2 = len(calls)
+            kind_c2, msg_c2 = raises(pre, 3, "tk_claim")
+            check(st_c1 == "PASSED" and bool(had_cl) and kind_c2 == "BatchError" and "already running here" in msg_c2
+                  and len(calls) == n_c2 and tk_cl.read_text(encoding="utf-8") == had_cl and claim_f.exists(),
+                  "a claim left by a process that is gone is cleared and the preflight runs; one held by a live process stops "
+                  "a second preflight of the same commits, which touches neither that claim nor the ticket")
+            claim_f.write_text("", encoding="utf-8")
+            kind_c3, msg_c3 = raises(pre, 3, "tk_claim")
+            long_ago = time.time() - RB.PREFLIGHT_CLAIM_BLANK_S - 60
+            os.utime(claim_f, (long_ago, long_ago))
+            st_c4, _m = pre(3, "tk_claim")
+            check(kind_c3 == "BatchError" and "cannot take the preflight folder" in msg_c3 and st_c4 == "PASSED" and not slot.exists(),
+                  "an empty claim is waited out while it is fresh (another preflight is writing it) and cleared once it is old")
+            other_name = RB._preflight_slug({"app": {"branch": "wt/another-name", "sha": sha_cl}})
+            check(other_name == slot.name and RB._preflight_slug({"app": {"sha": sha_cl}, "site": {"sha": "0" * 40}}) != slot.name,
+                  "the claim is named by the commits alone: the same commits under another branch name meet at the same claim")
+            tcl = joined(3, "tk_claim")
 
             # the owner's word
             change(3, "tk_word")
@@ -1702,7 +1760,7 @@ def main() -> int:  # noqa: PLR0915
                   "status and the session's own wait both say that a change waits for its ticket, and how to get it")
             st_mix, _m, _o = driven()
             e_old = V.entry(S[0], told["id"])
-            check(st_mix == "HELD" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tbad, tnew, tword))
+            check(st_mix == "HELD" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tbad, tnew, tword, tcl))
                   and e_old.get("state") == "waiting" and not e_old.get("leftOutAt") and not e_old.get("batch"),
                   "the changes with a ticket ship; the one without stays in line, not led and not left out")
             pre(1, "tk_old")
@@ -1738,6 +1796,25 @@ def main() -> int:  # noqa: PLR0915
             st_st2, _m, _o = driven()
             check(st_st2 == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tbase, ttop)),
                   "once the lower one has its ticket the two ship together")
+
+            # the other way round: the change a ticketless one is built on carries none of its commits, and does not wait
+            change(1, "tk_low")
+            pre(1, "tk_low")
+            tlow = joined(1, "tk_low")
+            V.stacked(apps[1], "wt/tk_up", "wt/tk_low", {"js/tk_up.js": "tk_up\n"})
+            tick()
+            os.environ[RB.TICKETS_ENV] = "off"
+            tup = joined(2, "tk_up")
+            os.environ[RB.TICKETS_ENV] = "on"
+            st_lo, msg_lo, _o = driven()
+            e_up = V.entry(S[0], tup["id"])
+            check(st_lo == "HELD" and "built on one of those" not in msg_lo and V.entry(S[0], tlow["id"]).get("state") == "shipped"
+                  and e_up.get("state") == "waiting" and not e_up.get("batch") and not e_up.get("leftOutAt"),
+                  "the change a ticketless one is built on ships without waiting for it; the ticketless one stays in line")
+            pre(2, "tk_up")
+            joined(2, "tk_up")
+            st_lo2, _m, _o = driven()
+            check(st_lo2 == "EMPTY" and V.entry(S[0], tup["id"]).get("state") == "shipped", "and ships once it has its ticket")
 
             # a pass is kept for a few hours only, and never for a tree with changes of its own
             change(1, "tk_age")

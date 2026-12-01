@@ -630,7 +630,10 @@ def _run_gate(
     return res
 
 
-def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False, telemetry: dict | None = None) -> None:
+def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False, telemetry: dict | None = None,
+                      passed: str = "") -> None:
+    if passed:   # --gates-passed: said once by sync_command_app, with the reason
+        return
     if skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1":
         print("WARN: release gates skipped (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)")
         return
@@ -1039,7 +1042,7 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
         if gates_passed:
             print(f"NOTE: release gates and the speed gate are not run again ({gates_passed}); the gates on the synced "
                   "bundle run after the copy.")
-        run_release_gates(skip_release_gates=skip_release_gates or bool(gates_passed), sync_in_progress=True, telemetry=telemetry)
+        run_release_gates(skip_release_gates=skip_release_gates, sync_in_progress=True, telemetry=telemetry, passed=gates_passed)
         run_speed_gate(skip_reason=skip_speed_gate or gates_passed, telemetry=telemetry)
 
         os.makedirs(APP_OUT, exist_ok=True)
@@ -1232,7 +1235,7 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         ds_matches = False
 
     skip_i18n = args.skip_i18n_audit or os.environ.get("ISABI_SKIP_I18N_AUDIT") == "1"
-    skip_gates = args.skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1" or bool(args.gates_passed)
+    skip_gates = args.skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1"
     audit_script = os.path.join(APP_SRC_ROOT, "build", "audit_i18n.py")
     if skip_i18n:
         i18n_step = "Command Center i18n audit -> SKIP (--skip-i18n-audit / ISABI_SKIP_I18N_AUDIT=1)"
@@ -1242,9 +1245,16 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         i18n_step = f"Command Center i18n audit -> RUN {audit_script}"
 
     gates_step = (
-        "Offline release gates -> SKIP (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)"
+        f"Offline release gates -> NOT RUN AGAIN (--gates-passed: {args.gates_passed})"
+        if args.gates_passed
+        else "Offline release gates -> SKIP (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)"
         if skip_gates
         else f"Offline release gates -> RUN {len(RELEASE_GATES)} RELEASE_GATES checks"
+    )
+    post_step = (
+        "Gates on the synced bundle -> SKIP (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)"
+        if (skip_gates and not args.gates_passed)
+        else "Gates on the synced bundle -> RUN " + ", ".join(rel for _repo, rel in POST_SYNC_ONLY_GATES)
     )
     ds_status = "unchanged" if ds_matches else f"UPDATE to v{ver}"
     speed_step = (
@@ -1263,6 +1273,7 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         f"    4. Copy {file_count} public files to {APP_OUT}, stamp deployed_shell.js ({ds_status}), "
         "write empty local_dev_roster.js stub, remove retired seeds, and verify zero @bhfirms.com leaks"
     )
+    print(f"    5. {post_step}")
     return 0
 
 
