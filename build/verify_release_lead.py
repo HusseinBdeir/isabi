@@ -922,7 +922,7 @@ def main() -> int:  # noqa: PLR0915
             RB._isolate_sync_gate_culprit = real_isolate
         check(not isolated, "a gate that passes by itself on the batch is never tried on each change by itself either")
         en = [V.entry(S[0], x["id"]) for x in (n1, n2)]
-        check(st_in == "EMPTY" and "none can be led now" in msg_in and all(e.get("state") == "waiting" for e in en)
+        check(st_in == "HELD" and "none can be led now" in msg_in and all(e.get("state") == "waiting" for e in en)
               and not any(e.get("leftOutAt") or e.get("batch") for e in en) and RL.read_remote_lock(S[0]) == ("", {})
               and "auto-drop" not in out_in and "left_out" not in events(l_in) and not red_file.exists(),
               "a gate that only fails inside sync_app.py leaves nobody out: not the change set aside, not the last one left")
@@ -933,7 +933,7 @@ def main() -> int:  # noqa: PLR0915
               "last one left is held, the one cleared is led by itself once (not again beside the one it failed with), then held too")
         n_held = spawned[0]
         st_in2, msg_in2, _out = driven(sync_fails_in_step)
-        check(st_in2 == "EMPTY" and "none can be led now" in msg_in2 and spawned[0] == n_held and RB.take(D, holder="driver", quiet=True)["entries"] == []
+        check(st_in2 == "HELD" and "none can be led now" in msg_in2 and spawned[0] == n_held and RB.take(D, holder="driver", quiet=True)["entries"] == []
               and RL.read_remote_lock(S[0]) == ("", {}),
               "while nothing but held changes wait, nothing is led: not by drive, not by a take")
         extra.pop("instep")
@@ -996,7 +996,7 @@ def main() -> int:  # noqa: PLR0915
         fail["sync"] = 2  # twice, and the log names no gate
         st_ng, msg_ng, out_ng = driven(no_start)
         e_x1 = V.entry(S[0], x1["id"])
-        check(st_ng == "EMPTY" and "none can be led now" in msg_ng and "nobody is left out" in out_ng
+        check(st_ng == "HELD" and "none can be led now" in msg_ng and "nobody is left out" in out_ng
               and e_x1.get("state") == "waiting" and RB._held(e_x1)
               and not e_x1.get("leftOutAt") and not e_x1.get("batch") and "auto-drop" not in out_ng
               and RL.read_remote_lock(S[0]) == ("", {}),
@@ -1119,7 +1119,7 @@ def main() -> int:  # noqa: PLR0915
         extra["speed"] = True
         st_sc, msg_sc, out_sc = driven(speed_fails(speed_err.format(rc=2) + "FAIL  speed budget gate did not complete - browser closed\n"))
         e_sp1 = V.entry(S[0], sp1["id"])
-        check(st_sc == "EMPTY" and "none can be led now" in msg_sc and e_sp1.get("state") == "waiting" and RB._held(e_sp1)
+        check(st_sc == "HELD" and "none can be led now" in msg_sc and e_sp1.get("state") == "waiting" and RB._held(e_sp1)
               and not e_sp1.get("leftOutAt") and "auto-drop" not in out_sc,
               "a speed gate that crashed, for a change alone in its batch, leaves nobody out")
         tick(RB.ALONE_HOLD_MIN * 60 + 60)
@@ -1144,7 +1144,7 @@ def main() -> int:  # noqa: PLR0915
         l_sc = log_len()
         st_s2, _msg, out_s2 = driven(speed_crashes_with_screen)
         e_sca = V.entry(S[0], sc_a["id"])
-        check(st_s2 == "EMPTY" and V.entry(S[0], sc_b["id"]).get("state") == "shipped" and e_sca.get("state") == "waiting"
+        check(st_s2 == "HELD" and V.entry(S[0], sc_b["id"]).get("state") == "shipped" and e_sca.get("state") == "waiting"
               and not e_sca.get("leftOutAt") and RB._held(e_sca) and f"setting aside {sc_a['id']}" in out_s2
               and "auto-drop" not in out_s2 and "left_out" not in events(l_sc),
               "a speed gate that crashed with two changes in the batch: the one set aside is not left out when the rest passes")
@@ -1162,12 +1162,15 @@ def main() -> int:  # noqa: PLR0915
         n_hq = len(calls)
         st_hz, _msg, _out = driven(batches=1)
         e_hd, e_hz = V.entry(S[0], hd["id"]), V.entry(S[0], hz["id"])
-        check(st_hd == "EMPTY" and st_hz == "DONE" and e_hz.get("state") == "shipped" and e_hd.get("state") == "waiting"
+        check(st_hd == "HELD" and st_hz == "DONE" and e_hz.get("state") == "shipped" and e_hd.get("state") == "waiting"
               and not e_hd.get("leftOutAt") and keys(n_hq).count("sync") == 1,
               "a --solo change behind a held change leads its own batch past it; the held change is not led alone again first")
         n_hq2 = spawned[0]
+        st_poll, msg_poll, _free = RB.poll_once(S[0], hd["id"])
+        check(st_poll == "WAITING" and "is held until" in msg_poll and "nobody was left out" in msg_poll,
+              "the session of a held change is told it is held and why, not that it is its turn to lead")
         st_hd2, _msg, _out = driven()
-        check(st_hd2 == "EMPTY" and spawned[0] == n_hq2 and V.entry(S[0], hd["id"]).get("state") == "waiting",
+        check(st_hd2 == "HELD" and spawned[0] == n_hq2 and V.entry(S[0], hd["id"]).get("state") == "waiting",
               "a main that moved does not send the held change back alone")
         tick(RB.ALONE_HOLD_MIN * 60 + 60)
         st_hd3, _msg, _out = driven()
@@ -1184,7 +1187,7 @@ def main() -> int:  # noqa: PLR0915
         n_sh = len(calls)
         st_sh2, _msg, _out = driven()
         e_sh = V.entry(S[0], sh["id"])
-        check(st_sh == "EMPTY" and st_sh2 == "EMPTY" and V.entry(S[0], sc["id"]).get("state") == "shipped"
+        check(st_sh == "HELD" and st_sh2 == "HELD" and V.entry(S[0], sc["id"]).get("state") == "shipped"
               and e_sh.get("state") == "waiting" and not e_sh.get("leftOutAt") and keys(n_sh).count("sync") == 1,
               "a held --solo change is not led alone again when another change joins: that change ships past it")
         tick(RB.ALONE_HOLD_MIN * 60 + 60)
@@ -1276,6 +1279,70 @@ def main() -> int:  # noqa: PLR0915
         st_pc, _msg, _out = driven()
         check(st_pc == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (i1, i2, i3)),
               "and the three ship")
+
+        # 12t. a check that ran out of time singles nobody out by passing later, on main or without a change: by then
+        # the PC's browser slot is free again
+        tm = join(1, "slow_one")
+        tick()
+
+        def boot_runs_out_of_time(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            return -9 if unit["key"] == "main:boot" and extra.get("slowpc") else rc
+
+        extra["slowpc"] = True
+        n_tm = len(calls)
+        st_tm, _msg, out_tm = driven(boot_runs_out_of_time)
+        e_tm = V.entry(S[0], tm["id"])
+        check(st_tm == "HELD" and e_tm.get("state") == "waiting" and not e_tm.get("leftOutAt") and RB._held(e_tm)
+              and "auto-drop" not in out_tm and keys(n_tm).count("main:boot") == 2,
+              "a suite that ran out of time twice for a change alone in its batch: nobody is left out, and main is not "
+              "asked, because main passing on a PC that is free again would prove nothing")
+        extra.pop("slowpc")
+        tick(RB.ALONE_HOLD_MIN * 60 + 60)
+        st_tm2, _msg, _out = driven(boot_runs_out_of_time)
+        check(st_tm2 == "EMPTY" and V.entry(S[0], tm["id"]).get("state") == "shipped", "once the PC is free it is led again and ships")
+        to_a, to_b = join(1, "to_a"), join(2, "to_b")
+        tick()
+
+        def gate_runs_out_of_time(unit, log, env, cwd):
+            rc = fake_exec(unit, log, env, cwd)
+            if unit["key"] == "sync" and (cwd.parent / "isabi-app" / "js" / "to_b.js").exists():
+                log.write_text("ERROR: release gate isabi/build/verify_iso.py did not finish within 1800 s; sync stopped.\n", encoding="utf-8")
+                return 1
+            return rc
+
+        l_to = log_len()
+        st_to, _msg, out_to = driven(gate_runs_out_of_time)
+        e_tob = V.entry(S[0], to_b["id"])
+        check(st_to == "HELD" and V.entry(S[0], to_a["id"]).get("state") == "shipped" and e_tob.get("state") == "waiting"
+              and not e_tob.get("leftOutAt") and RB._held(e_tob) and f"setting aside {to_b['id']}" in out_to
+              and "auto-drop" not in out_to and "left_out" not in events(l_to),
+              "a sync_app.py gate that did not finish, twice, with two changes: the one set aside is not left out when the "
+              "rest passes, and alone it is held, not judged")
+        quiet(RB.leave, S[1], to_b["id"])
+
+        # 12u. a change built on a held --solo change waits with it: the held change's commits never ship through another
+        V.feature(apps[0], "wt/base_held", {"js/base_held.js": "base_held\n"})
+        tick()
+        bh = quiet(RB.join, S[0], holder="session 1", summary="base_held change", app_branch="wt/base_held", solo=True)
+        tick()
+        fail["sync"] = 2
+        st_bh, _msg, _out = driven()
+        V.stacked(apps[2], "wt/on_held", "wt/base_held", {"js/on_held.js": "on_held\n"})
+        tick()
+        oh = quiet(RB.join, S[2], holder="session 3", summary="on_held change", app_branch="wt/on_held")
+        tick()
+        n_bh = spawned[0]
+        st_bh2, _msg, _out = driven()
+        git(seed_app, "fetch", "-q", "origin")
+        check(st_bh == "HELD" and st_bh2 == "HELD" and spawned[0] == n_bh
+              and all(V.entry(S[0], x["id"]).get("state") == "waiting" for x in (bh, oh))
+              and not V.is_ancestor(seed_app, bh["app"]["sha"], "origin/main"),
+              "a change built on a held --solo change is not led without it: nothing of the held change reaches main")
+        tick(RB.ALONE_HOLD_MIN * 60 + 60)
+        st_bh3, _msg, _out = driven()
+        check(st_bh3 == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (bh, oh)),
+              "when the hold runs out the two ship together")
 
         # 12i. --solo: a batch of its own, and only when it is first in line
         s1 = join(1, "so_a")

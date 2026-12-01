@@ -1179,10 +1179,17 @@ def poll_once(cwd: Path, entry_id: str, *, known: dict | None = None, free_for_s
             by = (e.get("batch") or {}).get("holder") or "another session"
             return "SHIPPED", (f"{e['id']} is live: pushed and deployed by {by}"
                                f"{(' (live serves v' + bar + ' or later)') if bar else ' (no shell change)'}."), free
+    order = _hold_order(waiting)  # held changes do not lead and are not waited for (see there)
+    if not any(x["id"] == e["id"] for x in order):
+        hold = e.get("hold") or {}
+        return "WAITING", (f"{e['id']} is held until {hold.get('until', '?')}: {hold.get('label') or 'a shared check'} failed twice "
+                           "with it alone in the batch and could not be compared with main, so nobody was left out. It is led "
+                           "again beside another change; fix it and join again, or leave it, if the failure is its own."), free
+    pos = next(i for i, x in enumerate(order) if x["id"] == e["id"])
     if pos == 0 or free_for_s >= pos * HEAD_START_S:
         return "TURN", f"nothing is releasing and {e['id']} is {'first' if pos == 0 else 'next'} in line: lead the batch.", free
-    return "WAITING", (f"nothing is releasing; {waiting[0].get('holder', '?')} is first in line and leads the batch "
-                       f"({e['id']} is {pos + 1} of {len(waiting)} in line; a batch takes {_cap_text(len(waiting))})."), free
+    return "WAITING", (f"nothing is releasing; {order[0].get('holder', '?')} is first in line and leads the batch "
+                       f"({e['id']} is {pos + 1} of {len(order)} in line; a batch takes {_cap_text(len(waiting))})."), free
 
 
 def _app_main_shell(cwd: Path) -> str:
@@ -2431,6 +2438,19 @@ def _hold_order(waiting: list[dict], *, company: list[str] | tuple[str, ...] = (
                    and beside - set((e.get("hold") or {}).get("with") or [])]
 
 
+def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] | tuple[str, ...] = ()) -> list[dict]:
+    """_hold_order, and what it leaves behind stays behind whole: a change that shares unreleased commits with a held
+    change that is not taken (it is --solo, or has no new company) waits with it, or that change's commits would go
+    live through it while its own entry is still held. No git work at all while no held change is left behind."""
+    order = _hold_order(waiting, company=company)
+    taken = {e["id"] for e in order}
+    behind = {e["id"] for e in waiting if _held(e) and e["id"] not in taken}
+    if not behind or not order:
+        return order
+    bound = {e["id"] for g in _share_groups(cwd, app, waiting, fetch=True) if any(x["id"] in behind for x in g) for e in g}
+    return [e for e in order if e["id"] not in bound]
+
+
 def _solo_group_ids(cwd: Path, app: Path, waiting: list[dict]) -> tuple[list[list[dict]], set[str]]:
     """(the share groups of `waiting`, the ids in a group that holds a change joined with --solo). No git work at
     all while no waiting change is solo."""
@@ -2491,7 +2511,7 @@ def _refill_after_drop(cwd: Path, app: Path, line: list[dict], kept_cands: list[
     kept_ids = {e["id"] for e in kept_cands}
     fresh_rest = [e for e in _waiting(line) if e["id"] not in kept_ids]
     solo_ids = _solo_group_ids(cwd, app, fresh_rest)[1]  # a --solo change never fills a place in another batch
-    fresh_rest = _hold_order([e for e in fresh_rest if e["id"] not in solo_ids], company=sorted(kept_ids))
+    fresh_rest = _hold_pick(cwd, app, [e for e in fresh_rest if e["id"] not in solo_ids], company=sorted(kept_ids))
     if not fresh_rest:
         return list(kept_cands), [], []
     picked_fresh = list(fresh_rest) if cap <= 0 else fresh_rest[:max(0, cap - len(kept_cands))]
@@ -2559,7 +2579,7 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         line = read_line(cwd)  # the line as it is under the lock
         for repo in (cwd, app):
             RL._fetch_main(repo)
-        fresh = _hold_order(_waiting(line))  # a held change never stands in the way: it comes last, or not at all
+        fresh = _hold_pick(cwd, app, _waiting(line))  # a held change never stands in the way: last, or not at all
         cap = batch_cap(max_changes, len(fresh))
         own_ids = set(_local_json(cwd, JOINED_FILE))
         ver = batch_version(cwd, app, version)
@@ -2575,6 +2595,10 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
     except BaseException:
         _give_up(cwd, lock["lockId"])
         raise
+    if batch["entries"] and all(_held(e) for e in batch["entries"]):
+        # The changes they were to ride beside all fell out while the batch formed (a merge clash, already live,
+        # withdrawn): a held change is never led alone, it would only fail the same way. Back to the line.
+        batch = dict(batch, entries=[], notes=[*batch["notes"], "only held changes were left in the batch: not led alone"])
     if not batch["entries"]:
         _give_up(cwd, lock["lockId"])
         if not quiet:
@@ -2674,7 +2698,9 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
                                         "leftOutAt": RL._iso(RL._now()), "batch": None, "gateFailed": True,
                                         "probeHint": None},
                        only_if=lambda x: x.get("state") == "waiting") is None:
-            _write_local_json(cwd, BATCH_FILE, batch)  # the line answered and nothing was written: the batch stands
+            now_e = next((x for x in read_line(cwd) if x["id"] == hit["id"]), None) or {}
+            if not (now_e.get("state") == "left_out" and now_e.get("leftOutLockId") == batch["lockId"]):
+                _write_local_json(cwd, BATCH_FILE, batch)  # the line answered and nothing was written: the batch stands
             raise BatchError(f"could not mark {hit['id']} as left out (it kept changing on the remote). Nothing was rebuilt: "
                              "run status, then drop again.")
     keep = {e["id"] for e in batch["entries"] if e["id"] != hit["id"]}
@@ -2985,6 +3011,7 @@ def ship(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                     raise
                 return "WAITING", _offline_hint(str(exc).splitlines()[0], str(exc), entry["id"]), None
             return ("WAITING" if state in ("TURN", "IN_BATCH") else state), msg, None
+        _sleep(max(0, _resolve_poll_s(cwd, poll_s)))  # nothing could be led this time: never ask again at once
 
 
 # ---------------------------------------------------------------------------------------- lead: one batch, one command
@@ -4005,6 +4032,10 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
     if len(units) == 1:
         if speed:
             on_main, how = "pass", " (the speed gate times main beside it)"
+        elif hint_only:
+            # Ran out of time, or the speed gate failed without its verdict: main passing later (the browser slot is
+            # free by then, or main has no screen change to time) would not be the same test. Nobody is judged on it.
+            on_main, how = "unknown", ""
         else:
             on_main, how = _check_on_main(cwd, app, batch, res, gate if (alone_fails and main_fair) else None), " (main passes it alone)"
         if on_main == "pass":
@@ -4051,6 +4082,9 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
     a failure before the deploy leaves out only the change shown to cause it, and nobody when none is (_auto_recover),
     and drive carries on. Returns:
     EMPTY    nothing is waiting any more
+    HELD     only held changes wait (_hold_order): nothing to lead until another change joins or a hold runs out.
+             Not a failure, but the command ends non-zero like one, so a host that restarts drive waits its usual
+             pause instead of starting it again at once, and still starts it as soon as the line changes.
     DONE     --batches N reached
     WAITING  another session has been releasing for wait_s (run drive again)
     FAILED   a batch stopped at a failing step with the lock held (see lead), or could not be led"""
@@ -4116,9 +4150,9 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     say(f"[drive] {len(waiting)} waiting; another session is releasing: {RL.describe(lock)}")
                     _sleep(max(0, poll_s))
                     continue
-                if not _hold_order(waiting):
-                    until = min(str((e.get("hold") or {}).get("until") or "") for e in waiting)
-                    return "EMPTY", (f"{len(waiting)} waiting, none can be led now: each failed a shared check twice with "
+                if not _hold_pick(cwd, app, waiting):
+                    until = min((str((e.get("hold") or {}).get("until") or "") for e in waiting if _held(e)), default="?")
+                    return "HELD", (f"{len(waiting)} waiting, none can be led now: each failed a shared check twice with "
                                      "nothing to compare it with (nobody was left out; see status) and is held until another "
                                      f"change waits beside it, or {until} at the latest. {tally()}.")
                 red = _main_red_note(cwd, app) if auto_drop else ""
