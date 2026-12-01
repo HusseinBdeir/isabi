@@ -3073,19 +3073,25 @@
     btn.className = isDomainInsp && !cmdBar.classList.contains('pa-cmd-actions')
       ? 'btn btn-outline-bar'
       : 'pa-cmd-btn insp-ai-act-btn';
+    btn.setAttribute('data-cmd-tier', '4');
     btn.setAttribute('data-ui-tip', tr('Draft human-prepared EN / AR / FR client or supplier follow-up grounded on this record'));
     btn.innerHTML = `${ic('send_msg')} <span>Draft Follow-Up</span>`;
     if (window.MFG_I18N && typeof window.MFG_I18N.translateDom === 'function') {
       window.MFG_I18N.translateDom(btn);
     }
-    const explainBtn = cmdBar.querySelector('#indInspExplainBriefBtn, #inspExplainBriefBtn');
-    const voidBtn = cmdBar.querySelector('#inspCmdVoidBtn');
-    if (explainBtn && explainBtn.parentNode === cmdBar) {
+    const explainBtn = inspectorRoot.querySelector('#indInspExplainBriefBtn, #inspExplainBriefBtn');
+    const voidBtn = cmdBar.querySelector('#inspCmdVoidBtn, #indInspVoidRowBtn');
+    if (explainBtn) {
+      const expOrd = parseFloat(explainBtn.getAttribute('data-cmd-order'));
+      if (Number.isFinite(expOrd)) btn.setAttribute('data-cmd-order', String(expOrd + 0.1));
       explainBtn.insertAdjacentElement('afterend', btn);
     } else if (voidBtn && voidBtn.parentNode === cmdBar) {
       cmdBar.insertBefore(btn, voidBtn);
     } else {
       cmdBar.appendChild(btn);
+    }
+    if (window.MFG_ENTERPRISE && typeof window.MFG_ENTERPRISE.syncInspectorCmdOverflow === 'function') {
+      window.MFG_ENTERPRISE.syncInspectorCmdOverflow(cmdBar.closest('.pa-cmd-bar'));
     }
 
     const renderDraftBox = () => {
