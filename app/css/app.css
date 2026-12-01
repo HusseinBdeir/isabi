@@ -13732,13 +13732,15 @@ header.top:has(.entity-picker-box.open) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.ep-ind-live-dot {
-  width: 5.5px;
-  height: 5.5px;
-  border-radius: 50%;
-  background: var(--brass);
-  flex-shrink: 0;
-  box-shadow: 0 0 0 2px var(--brass-tint);
+/* Live (currently operating) industry: a full-height brass inline-start edge, the same marker the live company row
+   uses, instead of a floating dot. Stays visible while another industry tab is being browsed. Padding drops by the
+   extra 2px of border so the label does not shift. */
+.ep-ind-tab.is-live {
+  border-inline-start: 3px solid var(--brass);
+  padding-inline-start: 5px;
+}
+.ep-ind-tab.is-live:not(.active) {
+  color: var(--ink);
 }
 .ep-ind-tab-cnt {
   font-style: normal;
@@ -31633,6 +31635,27 @@ label.exp-inline-bar-lbl {
   background: rgba(217, 165, 74, 0.16);
   border-color: rgba(217, 165, 74, 0.48);
   color: #FAF6EE;
+}
+.pr-paydir-bar .exp-mth-pill.is-pr-site-pays.active {
+  background: var(--good-bg);
+  border-color: color-mix(in srgb, var(--good) 45%, var(--line));
+  color: var(--good-ink);
+}
+:root[data-theme="dark"] .pr-paydir-bar .exp-mth-pill.is-pr-site-pays.active {
+  background: var(--good-bg);
+  border-color: color-mix(in srgb, var(--good) 50%, var(--line));
+  color: var(--good-ink);
+}
+.exp-mth-pill:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+@media (max-width: 768px) {
+  #settlePayDirBar .exp-mth-pill {
+    padding: 0 6px;
+    font-size: 11px;
+    min-width: 0;
+  }
 }
 
 .exp-items-cockpit {

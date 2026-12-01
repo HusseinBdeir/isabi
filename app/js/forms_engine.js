@@ -66,8 +66,10 @@
         { id: 'pricerule', label: 'Customer Price Agreement', badge: 'bhf_pricerule', crKey: 'price_rules', hubView: 'pricing', pbiPage: 'p03_pricing', title: 'New Price Agreement' },
         { id: 'creditterm', label: 'Credit Terms', badge: 'bhf_creditterm', crKey: 'credit_terms', hubView: 'customers', pbiPage: 'p06_ar', title: 'New Customer Credit Terms' },
         // One entry for a cost passed to another company of the group: posts the sender's recharge ticket (not a sale)
-        // and, when the receiver is a Manufacturing company, the receiver's expense. Table = Sales Tickets view "Group Transfers & Recharges".
-        { id: 'grouptransfer', label: 'Group Transfer', badge: 'bhf_grouptransfer', crKey: 'sales_tickets', hubView: 'sales', pbiPage: 'p16_financial', title: 'New Group Transfer (Cost Passed to Another Company)' }
+        // and, when the receiver is a Manufacturing company, the receiver's expense. Register = Sales & Receivables,
+        // Group Transfers (one row per transfer with the receiver's status); also the Sales Tickets catalog view
+        // "Group Transfers & Recharges".
+        { id: 'grouptransfer', label: 'Group Transfer', badge: 'bhf_grouptransfer', crKey: 'sales_tickets', hubView: 'group_transfers', pbiPage: 'p16_financial', title: 'New Group Transfer (Cost Passed to Another Company)' }
       ]
     },
     {
@@ -452,31 +454,52 @@
     `;
   }
 
-  function renderSupplierOpenLegsSubgrid(ctx, company, supplierName, payAmount, legFilter) {
+  function renderSupplierOpenLegsSubgrid(ctx, company, supplierName, payAmount, legFilter, opts) {
     const rec = getRecords(ctx);
     const sNorm = norm(supplierName);
+    const theyPay = Boolean(opts && opts.theyPay);
+    // A payment made for one site (opts.site): only that site's loads on the chosen leg. What is open there is the
+    // caller's own figure when given (opts.siteOpen: the Sites table's, returns and the site's share of no-site
+    // payments included), so the preview and the table never disagree.
+    const siteKeyFn = (ctx && typeof ctx.siteKeyOf === 'function') ? ctx.siteKeyOf : (s => norm(String(s == null ? '' : s).replace(/\s+/g, ' ').trim()));
+    const siteOfFn = (ctx && typeof ctx.siteOf === 'function') ? ctx.siteOf : (() => '');
+    const siteFilter = (opts && opts.site) ? String(opts.site) : '';
+    const siteKey = (!theyPay && siteFilter && (legFilter === 'material' || legFilter === 'haulage')) ? siteKeyFn(siteFilter) : '';
     if (!sNorm) {
       return `<div class="pa-subgrid-empty">Select a <b>Supplier / Hauler</b> to inspect open 3-Leg Payables (Material Leg · Transport Leg · Credit Expense Leg) &amp; live FIFO settlement allocation.</div>`;
     }
     const allLegs = [];
+    const sitePaysLegs = [];
+    const sitePaysReturns = [];
     let priorCreditReturns = 0;
     (rec.raw_purchases || []).forEach(r => {
-      if (!r || r.voided || (company && r.company && r.company !== company)) return;
+      if (!r || r.voided || r.removed_slip || norm(r.product) === 'remove' || (company && r.company && r.company !== company)) return;
+      const isRetR = Boolean(r.return_to_wtc || /return/i.test(String(r.method || '')));
       const matOwner = r.site_owner || r.truck_owner;
       if (norm(matOwner) === sNorm) {
         const c = Number(r.cost || 0);
         if (c > 0) {
-          allLegs.push({ date: r.date, ref: `RAW #${r.ticket_no || '—'}`, legType: 'material', leg: 'Leg 1 · Raw Material', detail: `${r.product || ''} @ ${r.site || ''}`, amount: c });
+          if (!isRetR) allLegs.push({ date: r.date, ref: `RAW #${r.ticket_no || '-'}`, legType: 'material', leg: 'Leg 1 · Raw Material', detail: `${r.product || ''} @ ${r.site || ''}`, amount: c, site: r.site });
         } else if (c < 0) {
-          priorCreditReturns += Math.abs(c);
+          if (isRetR && Number(r.unit_cost || 0) < 0) {
+            sitePaysReturns.push({ date: r.date, legType: 'material', amount: Math.abs(c) });
+          } else {
+            priorCreditReturns += Math.abs(c);
+            if (!isRetR) sitePaysLegs.push({ date: r.date, ref: `RAW #${r.ticket_no || '-'}`, legType: 'material', leg: 'Leg 1 · Site Pays Us', detail: `${r.product || ''} @ ${r.site || ''}`, amount: Math.abs(c) });
+          }
         }
       }
       if (norm(r.truck_owner) === sNorm) {
         const hc = Number(r.trans_cost || 0);
         if (hc > 0) {
-          allLegs.push({ date: r.date, ref: `RAW #${r.ticket_no || '-'}`, legType: 'haulage', leg: 'Leg 2 · Raw Transport', detail: `${r.truck || ''} · ${r.product || ''}`, amount: hc });
+          if (!isRetR) allLegs.push({ date: r.date, ref: `RAW #${r.ticket_no || '-'}`, legType: 'haulage', leg: 'Leg 2 · Raw Transport', detail: `${r.truck || ''} · ${r.product || ''}`, amount: hc, site: r.site });
         } else if (hc < 0) {
-          priorCreditReturns += Math.abs(hc);
+          if (isRetR && Number(r.trans_unit_cost || 0) < 0) {
+            sitePaysReturns.push({ date: r.date, legType: 'haulage', amount: Math.abs(hc) });
+          } else {
+            priorCreditReturns += Math.abs(hc);
+            if (!isRetR) sitePaysLegs.push({ date: r.date, ref: `RAW #${r.ticket_no || '-'}`, legType: 'haulage', leg: 'Leg 2 · Site Pays Us', detail: `${r.truck || ''} · ${r.product || ''}`, amount: Math.abs(hc) });
+          }
         }
       }
     });
@@ -487,7 +510,7 @@
       if (m !== 'Credit' && m !== 'CR Return' && m !== 'Credit Return') return;
       const hc = Number(st.trans_price || 0);
       if (m === 'Credit' && hc > 0) {
-        allLegs.push({ date: st.date, ref: `SALE #${st.ticket_no || '-'}`, legType: 'haulage', leg: 'Leg 2 · Sales Transport', detail: `${st.truck || ''} · ${st.customer || ''}`, amount: hc });
+        allLegs.push({ date: st.date, ref: `SALE #${st.ticket_no || '-'}`, legType: 'haulage', leg: 'Leg 2 · Sales Transport', detail: `${st.truck || ''} · ${st.customer || ''}`, amount: hc, site: st.site });
       } else if (hc !== 0) {
         priorCreditReturns += Math.abs(hc);
       }
@@ -507,20 +530,97 @@
       }
     });
 
+    if (theyPay) {
+      sitePaysLegs.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+      if (!sitePaysLegs.length) {
+        return `<div class="pa-subgrid-empty">No open Site Pays Us rows in the current sample for <b>${esc(supplierName)}</b> - collection posts against prior book balance / supplier credit.</div>`;
+      }
+      const targetLegCode = legFilter === 'material' ? 'quarry' : (legFilter === 'haulage' ? 'transportation' : (legFilter === 'expense' ? 'expense' : ''));
+      const scopedSitePaysLegs = (!legFilter || legFilter === 'all') ? sitePaysLegs : sitePaysLegs.filter(l => l.legType === legFilter);
+      if (!scopedSitePaysLegs.length) {
+        return `<div class="pa-subgrid-empty">No open Site Pays Us rows in the current sample for <b>${esc(supplierName)}</b> - collection posts against prior book balance / supplier credit.</div>`;
+      }
+      const spBase = scopedSitePaysLegs;
+      const retByType = (!legFilter || legFilter === 'all')
+        ? sitePaysReturns.reduce((s, rt) => s + Number(rt.amount || 0), 0)
+        : sitePaysReturns.filter(rt => rt.legType === legFilter).reduce((s, rt) => s + Number(rt.amount || 0), 0);
+      const priorCollected = (rec.settlements || []).reduce((sum, sp) => {
+        if (!sp || sp.voided || (company && sp.company && sp.company !== company) || norm(sp.supplier) !== sNorm) return sum;
+        const m = String(sp.method || '').trim();
+        if (m === 'JV Adjusted' || m === 'Remove' || m === 'Adjusted' || m === 'Free' || m === 'Cash Return' || m === 'Cash Discount' || m === 'Cash VAT Dis' || m === 'IVA' || m === 'Commission' || m === 'RentConfig' || m === 'Rent' || m === 'VATRent') return sum;
+        if (targetLegCode && sp.payable_leg && String(sp.payable_leg).trim() !== targetLegCode) return sum;
+        const netSp = Number(sp.amount || 0) + Number(sp.discount || 0);
+        return netSp < 0 ? sum + Math.abs(netSp) : sum;
+      }, 0);
+      let spPool = Math.max(0, round2(priorCollected + retByType));
+      const spScoped = spBase.map(l => {
+        const origDue = Number(l.amount || 0);
+        const priorUsed = Math.min(spPool, Math.max(0, origDue));
+        spPool = round2(spPool - priorUsed);
+        const openDue = round2(Math.max(0, origDue - priorUsed));
+        return { ...l, origDue, openDue };
+      });
+      const spOpen = spScoped.filter(l => l.openDue > 0.005);
+      const spDisp = spOpen.length ? spOpen.slice(0, 12) : spScoped.slice(-12);
+      let colPool = Math.max(0, Math.abs(Number(payAmount || 0)));
+      const spRowsHtml = spDisp.map(l => {
+        const due = l.openDue;
+        const alloc = Math.min(colPool, Math.max(0, due));
+        colPool = round2(colPool - alloc);
+        const rem = round2(Math.max(0, due - alloc));
+        const status = rem <= 0.005 ? 'COLLECTED' : (alloc > 0 ? 'PARTIAL' : 'OPEN');
+        const badgeCls = status === 'COLLECTED' ? 'badge-ok' : (status === 'PARTIAL' ? 'badge-warn' : 'badge-brass');
+        return `
+          <tr>
+            <td class="mono">${esc(String(l.date || '').slice(0, 10))}</td>
+            <td class="mono"><b>${esc(l.ref)}</b></td>
+            <td><span class="badge badge-ok">${esc(l.leg)}</span></td>
+            <td>${esc(l.detail)}</td>
+            <td class="r">${fmtUsd(due)}</td>
+            <td class="r"><b>${alloc > 0 ? fmtUsd(alloc) : '-'}</b></td>
+            <td class="r">${fmtUsd(rem)}</td>
+            <td><span class="badge ${badgeCls}">${status}</span></td>
+          </tr>
+        `;
+      }).join('');
+      return `
+        <div class="pa-subgrid">
+          <div class="pa-subgrid-hdr">
+            <span>OPEN SITE-PAYS-US RECEIVABLES · LIVE FIFO COLLECTION PREVIEW (Oldest First)</span>
+            <span>${spOpen.length} Open of ${spScoped.length} Rows${colPool > 0 ? ` · Excess Above Due: ${fmtUsd(colPool)}` : ''}</span>
+          </div>
+          <div class="table-wrap" style="max-height:190px;overflow:auto">
+            <table class="ledger-table">
+              <thead>
+                <tr><th>Date</th><th>Voucher</th><th>Leg</th><th>Description</th><th class="r">Due From Site ($)</th><th class="r">Collected Now</th><th class="r">Remaining</th><th>Status</th></tr>
+              </thead>
+              <tbody>${spRowsHtml}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    }
+
     allLegs.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
     if (!allLegs.length) {
       return `<div class="pa-subgrid-empty">No open payable rows in the current sample for <b>${esc(supplierName)}</b> — settlement posts against prior book AP balance / supplier advance.</div>`;
     }
 
+    const siteLegs = siteKey ? allLegs.filter(l => l.legType === legFilter && siteKeyFn(l.site) === siteKey) : [];
+    const bySite = siteLegs.length > 0;
     const priorSettled = (rec.settlements || []).reduce((sum, sp) => {
       if (!sp || sp.voided || (company && sp.company && sp.company !== company) || norm(sp.supplier) !== sNorm) return sum;
       const m = String(sp.method || '').trim();
       if (m === 'JV Adjusted' || m === 'Remove' || m === 'Adjusted' || m === 'Free' || m === 'Cash Return' || m === 'Cash Discount' || m === 'Cash VAT Dis' || m === 'IVA' || m === 'Commission' || m === 'RentConfig' || m === 'Rent' || m === 'VATRent') return sum;
+      if (bySite && (String(sp.payable_leg || '') !== (legFilter === 'material' ? 'quarry' : 'transportation') || siteKeyFn(siteOfFn(sp)) !== siteKey)) return sum;
       return sum + Number(sp.amount || 0) + Number(sp.discount || 0);
     }, 0);
 
-    let priorPool = Math.max(0, round2(priorSettled + priorCreditReturns));
-    const afterPriorAll = allLegs.map(l => {
+    const siteOpenCtx = (bySite && opts && typeof opts.siteOpen === 'number' && isFinite(opts.siteOpen)) ? Math.max(0, opts.siteOpen) : null;
+    let priorPool = siteOpenCtx != null
+      ? Math.max(0, round2(siteLegs.reduce((s, l) => s + Number(l.amount || 0), 0) - siteOpenCtx))
+      : Math.max(0, round2(priorSettled + (bySite ? 0 : priorCreditReturns)));
+    const afterPriorAll = (bySite ? siteLegs : allLegs).map(l => {
       const origDue = Number(l.amount || 0);
       const priorUsed = Math.min(priorPool, Math.max(0, origDue));
       priorPool = round2(priorPool - priorUsed);
@@ -560,7 +660,7 @@
     return `
       <div class="pa-subgrid">
         <div class="pa-subgrid-hdr">
-          <span>OPEN 3-LEG SUPPLIER PAYABLES · LIVE FIFO ALLOCATION PREVIEW (Oldest First)</span>
+          <span><span>OPEN 3-LEG SUPPLIER PAYABLES · LIVE FIFO ALLOCATION PREVIEW (Oldest First)</span>${bySite ? ` <span class="badge badge-brass" data-no-i18n="1" data-settle-preview-site="1">${esc(siteFilter)}</span>` : ''}</span>
           <span>${openLegs.length} Open of ${scopedAfterPrior.length} Payable Legs${pool > 0 ? ` · Prepayment / Balance Relief: ${fmtUsd(pool)}` : ''}</span>
         </div>
         <div class="table-wrap" style="max-height:190px;overflow:auto">
@@ -747,6 +847,26 @@
     `;
   }
 
+  // Frequency-first tab order (hard rule 11, owner 2026-12-01: "let the forms that show first be based on frequency &
+  // priority"). Priority: the module's main form (pinnedId) stays first. Frequency: the rest go by how many entries
+  // each form made in the last 12 months (usage[id], counted in js/app.js getEntryFormUsage), most first; equal or
+  // unknown counts keep the declared order, so a company with no entries yet sees the order as written.
+  function rankTabsByUsage(items, usage, pinnedId) {
+    const list = Array.isArray(items) ? items.slice() : [];
+    if (!usage || list.length < 2) return list;
+    const pinIdx = pinnedId ? list.findIndex(it => it && it.id === pinnedId) : -1;
+    const pinned = pinIdx >= 0 ? list.splice(pinIdx, 1) : [];
+    const cnt = it => {
+      const n = Number(usage[it && it.id]);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const ranked = list
+      .map((it, idx) => ({ it, idx, n: cnt(it) }))
+      .sort((a, b) => (b.n - a.n) || (a.idx - b.idx))
+      .map(x => x.it);
+    return pinned.concat(ranked);
+  }
+
   // ==================== MODAL GROUP & TAB BAR RENDERER ====================
   function renderModalTabsHtml(activeForm, canEnterFn, groupOverride, opts) {
     const info = FORM_MAP[activeForm] || FORM_MAP.sales;
@@ -818,30 +938,37 @@
             <span>Material &amp; Transport Rate</span>
           </button>` : '';
       const rawAnchorObj = showRawPr ? (['raw', 'jv'].map(id => vis.find(f => f.id === id)).find(Boolean) || null) : null;
-      let html = vis.map(f => {
-        const baseTab = `
+      // Each tab is one item; companion tabs (Commission Rule, Material & Transport Rate) are items of their own so
+      // they rank on their own usage. Extended Entry stays glued to External Cash (Holding only).
+      const items = [];
+      if (showRawPr && !rawAnchorObj) items.push({ id: 'pricerule_raw', html: rawPrTab });
+      vis.forEach(f => {
+        let baseTab = `
           <button type="button" class="modal-tab ${!groupOverride && f.id === activeForm ? 'active' : ''}" data-form="${esc(f.id)}">
             <span>${esc(f.label)}</span>${f.universal && !activeGroup.universalGroup ? '<span class="tbl-univ-tag">All Entities</span>' : ''}
           </button>`;
-        if (activeGroup.id === 'sales' && f.id === 'pricerule') {
-          return baseTab + `
-          <button type="button" class="modal-tab ${groupOverride === 'comm' && activeForm === 'pricerule' ? 'active' : ''}" data-form="pricerule_comm" data-ui-tip="Add or step a per-unit Sales Commission rule by Product, Date Window &amp; Unit (m³ / Ton)">
-            <span>Commission Rule</span>
-          </button>`;
-        }
         if (activeGroup.id === 'treasury' && f.id === 'external' && isHoldingScope && (!canEnterFn || canEnterFn('external'))) {
-          return baseTab + `
+          baseTab += `
           <button type="button" class="modal-tab ${groupOverride === 'extended' && activeForm === 'external' ? 'active' : ''}" data-form="extended" data-ui-tip="Record a Holding Extended Stakeholder Ledger cash inflow, outflow, or opening balance">
             <span>Extended Entry</span>
           </button>`;
         }
-        if (rawAnchorObj && f.id === rawAnchorObj.id) {
-          return baseTab + rawPrTab;
+        items.push({ id: f.id, html: baseTab });
+        if (activeGroup.id === 'sales' && f.id === 'pricerule') {
+          items.push({ id: 'pricerule_comm', html: `
+          <button type="button" class="modal-tab ${groupOverride === 'comm' && activeForm === 'pricerule' ? 'active' : ''}" data-form="pricerule_comm" data-ui-tip="Add or step a per-unit Sales Commission rule by Product, Date Window &amp; Unit (m³ / Ton)">
+            <span>Commission Rule</span>
+          </button>` });
         }
-        return baseTab;
-      }).join('');
-      if (showRawPr && !rawAnchorObj) html = rawPrTab + html;
-      return html;
+        if (rawAnchorObj && f.id === rawAnchorObj.id) items.push({ id: 'pricerule_raw', html: rawPrTab });
+      });
+      let usage = null;
+      try {
+        if (opts && typeof opts.formUsage === 'function') usage = opts.formUsage(items.map(it => it.id));
+        else if (opts && opts.formUsage && typeof opts.formUsage === 'object') usage = opts.formUsage;
+      } catch (_) { usage = null; }
+      const pinnedId = activeGroup.forms[0] ? activeGroup.forms[0].id : '';
+      return rankTabsByUsage(items, usage, pinnedId).map(it => it.html).join('');
     })();
 
     return `
@@ -3180,6 +3307,7 @@
     renderSupplierOpenLegsSubgrid,
     renderOpenLoansSubgrid,
     renderModalTabsHtml,
+    rankTabsByUsage,
     renderExtendedFormBody
   };
 })();

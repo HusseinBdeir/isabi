@@ -17617,7 +17617,104 @@
       "Void or delete this record": "إلغاء أو حذف هذا السجل",
       "Open General Ledger & SOA": "فتح دفتر الأستاذ العام وكشف الحساب",
       "Print Statement #25 · Invoice Books & Stock Valuation": "طباعة الكشف #25 · دفاتر الفواتير وتقييم المخزون",
-      "Truck Size Windows": "فترات أحجام الشاحنة"
+      "Truck Size Windows": "فترات أحجام الشاحنة",
+      "We Pay": "نحن ندفع",
+      "They Pay Us": "هم يدفعون لنا",
+      "Direction *": "الاتجاه *",
+      "Settlement cash direction": "اتجاه النقد للتسوية",
+      "Type the amount without a minus sign. It is saved as money they paid us.": "أدخل المبلغ بدون إشارة سالب. يُحفظ كمبلغ دفعوه لنا.",
+      "Due to us before": "المستحق لنا قبل",
+      "Due to us after": "المستحق لنا بعد",
+      "Amount received": "المبلغ المستلم",
+      "After Collection": "بعد التحصيل",
+      "Leg 1 Site Owes": "الطرف 1 مستحق على الموقع",
+      "MONEY RECEIVED FROM SITE": "مبلغ مستلم من الموقع",
+      "THEY PAY US": "هم يدفعون لنا",
+      "Received From Sites": "مستلم من المواقع",
+      "Payment Received": "دفعة مستلمة",
+      "Payments Received": "الدفعات المستلمة",
+      "Charges Due From Site": "المستحقات على الموقع",
+      "Balance Due to Us ($)": "الرصيد المستحق لنا ($)",
+      "+ Record Collection": "+ تسجيل تحصيل",
+      "Collected after statement period": "تم التحصيل بعد فترة الكشف",
+      "Due From Site ($)": "المستحق على الموقع ($)",
+      "Collected Now": "المحصّل الآن",
+      "COLLECTED": "محصّل",
+      "Leg 1 · Site Pays Us": "الطرف 1 · الموقع يدفع لنا",
+      "Leg 2 · Site Pays Us": "الطرف 2 · الموقع يدفع لنا",
+      "OPEN SITE-PAYS-US RECEIVABLES · LIVE FIFO COLLECTION PREVIEW (Oldest First)": "مستحقات «الموقع يدفع لنا» المفتوحة · معاينة التحصيل الأقدم أولاً",
+      "Site Pays Us ($ / Unit)": "الموقع يدفع لنا ($ / وحدة)",
+      "Site Pays Us ($)": "الموقع يدفع لنا ($)",
+      "Enter the amount received above zero": "أدخل المبلغ المستلم أكبر من صفر",
+      "Enter the amount received from the site or supplier, above zero.": "أدخل المبلغ المستلم من الموقع أو المورد، أكبر من صفر.",
+      "VAT and IVA settlements apply to payments we make (We Pay), not They Pay Us collections.": "تسويات الضريبة تنطبق على مدفوعاتنا، وليس على التحصيلات منهم.",
+      "Collects Full Balance Due (.00 Left)": "تحصيل كامل الرصيد المستحق (.00 متبقي)",
+      "Money received from this supplier or site. It settles money they owe us or posts a credit.": "مبلغ مستلم من هذا المورد أو الموقع. يسدّد ما علينا لهم أو يقيد رصيداً.",
+      "Who Pays": "من يدفع",
+      "(Unassigned Site)": "(موقع غير محدد)",
+      "(Unassigned Customer Site)": "(موقع عميل غير محدد)",
+      "No Site": "بلا موقع",
+      "Payments that name no site, applied to the oldest open site first": "دفعات لا تذكر موقعاً، تُحتسب على أقدم موقع مفتوح أولاً",
+      "Site Paid For": "الموقع المدفوع عنه",
+      "All sites, oldest loads first": "كل المواقع، الأقدم أولاً",
+      "Not one of this supplier's sites on this leg": "ليس من مواقع هذا المورّد في هذا البند",
+      "The payment goes to this site": "تُحتسب الدفعة على هذا الموقع",
+      "This site has no open balance on this leg": "لا رصيد مفتوح لهذا الموقع في هذا البند",
+      "Several sites are open: pick the site this payment is for": "عدة مواقع مفتوحة: اختر الموقع الذي تخصّه هذه الدفعة",
+      "Pick one of this supplier's sites, or leave the site empty": "اختر أحد مواقع هذا المورّد أو اترك الموقع فارغاً",
+      "SITES · CREDIT, PAYMENTS & REMAINING BY SITE": "المواقع · الذمم، المدفوعات والمتبقي حسب الموقع",
+      "Material and transport credit at each site against the payments made for that site": "ذمة المواد والنقل في كل موقع مقابل المدفوعات المسدّدة عن ذلك الموقع",
+      "No Site on Payment": "دفعة بلا موقع",
+      "Site Owner / Hauler": "مالك الموقع / الناقل",
+      "Mat. Paid ($)": "مدفوع المواد ($)",
+      "Mat. Remaining ($)": "متبقي المواد ($)",
+      "Trans. Credit ($)": "ذمة النقل ($)",
+      "Trans. Paid ($)": "مدفوع النقل ($)",
+      "Trans. Remaining ($)": "متبقي النقل ($)",
+      "Total Remaining ($)": "إجمالي المتبقي ($)",
+      "No site balances in this scope": "لا أرصدة مواقع في هذا النطاق",
+      "Group Transfers": "تحويلات بين شركات المجموعة",
+      "GROUP TRANSFERS": "تحويلات بين شركات المجموعة",
+      "New Group Transfer": "تحويل جديد بين شركات المجموعة",
+      "All Transfers": "كل التحويلات",
+      "Not Received": "غير مسجَّل لدى المستلم",
+      "Booked by Receiver": "مسجَّل لدى المستلم",
+      "Booked by the Receiver": "مسجَّل لدى الشركة المستلمة",
+      "Outside Manufacturing": "خارج قطاع الصناعة",
+      "Not Checked": "لم يُطابَق",
+      "Receiver Status": "حالة الشركة المستلمة",
+      "Total Passed On": "إجمالي الكلف المحمّلة",
+      "Top Receiving Company": "أكثر شركة مستلمة",
+      "COSTS PASSED TO OTHER COMPANIES OF THE GROUP": "كلف محمّلة على شركات أخرى من المجموعة",
+      "Costs one company passed on to another company of the group, with what the receiver's books show": "كلف حمّلتها شركة على شركة أخرى من المجموعة، مع ما تُظهره دفاتر الشركة المستلمة",
+      "Search ticket, company, item, reference...": "ابحث بالإيصال، الشركة، الصنف، المرجع...",
+      "The receiving company holds this cost in its expenses": "الشركة المستلمة سجّلت هذه الكلفة ضمن مصاريفها",
+      "The receiving company holds no matching expense for this ticket": "لا يوجد لدى الشركة المستلمة مصروف يقابل هذا الإيصال",
+      "The receiving company is in another industry and records its own side": "الشركة المستلمة تعمل في قطاع آخر وتسجّل طرفها بنفسها",
+      "Before Receiver's Books": "قبل بدء دفاتر الشركة المستلمة",
+      "Dated before the receiving company's first expense on file, so it is not compared": "تاريخه يسبق أول مصروف مسجَّل لدى الشركة المستلمة، لذلك لا يُطابَق",
+      "Not compared with the receiver's books: a return, a zero amount or a ticket with no customer name": "لم يُطابَق مع دفاتر الشركة المستلمة: مرتجع، أو مبلغ صفري، أو إيصال بلا اسم عميل",
+      "Not in Your Companies": "خارج شركاتك",
+      "Your seat does not cover the receiving company, so its books are not shown": "صلاحياتك لا تشمل الشركة المستلمة، لذلك لا تُعرض دفاترها",
+      "Nothing to check in the active period": "لا شيء للمطابقة في الفترة الحالية",
+      "Group transfers are not part of the Official Books. Switch to All Books to list them.": "التحويلات بين شركات المجموعة ليست ضمن الدفاتر الرسمية. انتقل إلى جميع الدفاتر لعرضها.",
+      "No group transfers match the active company, period and filter.": "لا توجد تحويلات بين شركات المجموعة تطابق الشركة والفترة والتصفية الحالية.",
+      "receiving company in the active period": "شركة مستلمة في الفترة الحالية",
+      "receiving companies in the active period": "شركات مستلمة في الفترة الحالية",
+      "of the amount checked": "من المبلغ الذي تمت مطابقته",
+      "No matching expense at the receiver": "لا مصروف مقابل لدى الشركة المستلمة",
+      "All checked transfers are booked": "كل التحويلات التي تمت مطابقتها مسجَّلة",
+      "Transfer": "تحويل",
+      "passed on": "محمّلة",
+      "No transfers in the active period": "لا تحويلات في الفترة الحالية",
+      "Group Transfers by Receiving Company ($)": "التحويلات بين شركات المجموعة حسب الشركة المستلمة ($)",
+      "Costs passed on to each company of the group": "الكلف المحمّلة على كل شركة من المجموعة",
+      "Group Transfers by Month ($)": "التحويلات بين شركات المجموعة حسب الشهر ($)",
+      "Costs passed on to group companies each month": "الكلف المحمّلة على شركات المجموعة كل شهر",
+      "Group Transfers by Item ($)": "التحويلات بين شركات المجموعة حسب الصنف ($)",
+      "What was passed on: fuel, oil, parts and other costs": "ما تم تحميله: وقود، زيوت، قطع غيار وكلف أخرى",
+      "Group Transfers by Receiver Status ($)": "التحويلات بين شركات المجموعة حسب حالة الشركة المستلمة ($)",
+      "Whether the receiving company holds the cost in its books": "هل سجّلت الشركة المستلمة الكلفة في دفاترها"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -35216,7 +35313,104 @@
       "Void or delete this record": "Annuler ou supprimer cet enregistrement",
       "Open General Ledger & SOA": "Ouvrir le Grand Livre et relevé",
       "Print Statement #25 · Invoice Books & Stock Valuation": "Imprimer l'état #25 · Carnets de factures et valorisation du stock",
-      "Truck Size Windows": "Périodes de volume camion"
+      "Truck Size Windows": "Périodes de volume camion",
+      "We Pay": "Nous payons",
+      "They Pay Us": "Ils nous paient",
+      "Direction *": "Sens du flux *",
+      "Settlement cash direction": "Sens du règlement en trésorerie",
+      "Type the amount without a minus sign. It is saved as money they paid us.": "Saisissez le montant sans signe moins. Il est enregistré comme une somme reçue.",
+      "Due to us before": "Dû en notre faveur avant",
+      "Due to us after": "Dû en notre faveur après",
+      "Amount received": "Montant reçu",
+      "After Collection": "Après encaissement",
+      "Leg 1 Site Owes": "Branche 1 due par le site",
+      "MONEY RECEIVED FROM SITE": "SOMME REÇUE DU SITE",
+      "THEY PAY US": "ILS NOUS PAIENT",
+      "Received From Sites": "Reçu des sites",
+      "Payment Received": "Paiement reçu",
+      "Payments Received": "Paiements reçus",
+      "Charges Due From Site": "Frais dus par le site",
+      "Balance Due to Us ($)": "Solde dû en notre faveur ($)",
+      "+ Record Collection": "+ Enregistrer encaissement",
+      "Collected after statement period": "Encaissé après la période du relevé",
+      "Due From Site ($)": "Dû par le site ($)",
+      "Collected Now": "Encaissé maintenant",
+      "COLLECTED": "ENCAISSÉ",
+      "Leg 1 · Site Pays Us": "Volet 1 · Le site nous paie",
+      "Leg 2 · Site Pays Us": "Volet 2 · Le site nous paie",
+      "OPEN SITE-PAYS-US RECEIVABLES · LIVE FIFO COLLECTION PREVIEW (Oldest First)": "CRÉANCES « LE SITE NOUS PAIE » OUVERTES · APERÇU FIFO (PLUS ANCIEN D'ABORD)",
+      "Site Pays Us ($ / Unit)": "Le site nous paie ($ / unité)",
+      "Site Pays Us ($)": "Le site nous paie ($)",
+      "Enter the amount received above zero": "Saisissez le montant reçu supérieur à zéro",
+      "Enter the amount received from the site or supplier, above zero.": "Saisissez le montant reçu du site ou fournisseur, supérieur à zéro.",
+      "VAT and IVA settlements apply to payments we make (We Pay), not They Pay Us collections.": "Les règlements de TVA s'appliquent à nos paiements, pas aux encaissements reçus.",
+      "Collects Full Balance Due (.00 Left)": "Solde tout le montant dû (0,00 $ restant)",
+      "Money received from this supplier or site. It settles money they owe us or posts a credit.": "Somme reçue de ce fournisseur ou site. Elle règle ce qu'il nous doit ou inscrit un crédit.",
+      "Who Pays": "Qui paie",
+      "(Unassigned Site)": "(Site non attribué)",
+      "(Unassigned Customer Site)": "(Site client non attribué)",
+      "No Site": "Sans site",
+      "Payments that name no site, applied to the oldest open site first": "Paiements sans site, affectés d'abord au plus ancien site ouvert",
+      "Site Paid For": "Site Réglé",
+      "All sites, oldest loads first": "Tous les sites, les plus anciens d'abord",
+      "Not one of this supplier's sites on this leg": "Ce site n'appartient pas à ce fournisseur pour ce poste",
+      "The payment goes to this site": "Le paiement est affecté à ce site",
+      "This site has no open balance on this leg": "Ce site n'a aucun solde ouvert sur ce poste",
+      "Several sites are open: pick the site this payment is for": "Plusieurs sites sont ouverts : choisissez le site concerné par ce paiement",
+      "Pick one of this supplier's sites, or leave the site empty": "Choisissez un site de ce fournisseur ou laissez le site vide",
+      "SITES · CREDIT, PAYMENTS & REMAINING BY SITE": "SITES · CRÉDITS, PAIEMENTS & SOLDES PAR SITE",
+      "Material and transport credit at each site against the payments made for that site": "Crédit matières et transport de chaque site face aux paiements réglés pour ce site",
+      "No Site on Payment": "Paiement sans site",
+      "Site Owner / Hauler": "Propriétaire / Transporteur",
+      "Mat. Paid ($)": "Payé Mat. ($)",
+      "Mat. Remaining ($)": "Reste Dû Mat. ($)",
+      "Trans. Credit ($)": "Crédit Transp. ($)",
+      "Trans. Paid ($)": "Payé Transp. ($)",
+      "Trans. Remaining ($)": "Reste Dû Transp. ($)",
+      "Total Remaining ($)": "Reste Dû Total ($)",
+      "No site balances in this scope": "Aucun solde de site dans ce périmètre",
+      "Group Transfers": "Transferts intra-groupe",
+      "GROUP TRANSFERS": "TRANSFERTS INTRA-GROUPE",
+      "New Group Transfer": "Nouveau transfert intra-groupe",
+      "All Transfers": "Tous les transferts",
+      "Not Received": "Non reçu",
+      "Booked by Receiver": "Comptabilisé par le destinataire",
+      "Booked by the Receiver": "Comptabilisé par le destinataire",
+      "Outside Manufacturing": "Hors industrie",
+      "Not Checked": "Non vérifié",
+      "Receiver Status": "Statut du destinataire",
+      "Total Passed On": "Total refacturé",
+      "Top Receiving Company": "Première société destinataire",
+      "COSTS PASSED TO OTHER COMPANIES OF THE GROUP": "COÛTS REFACTURÉS À D'AUTRES SOCIÉTÉS DU GROUPE",
+      "Costs one company passed on to another company of the group, with what the receiver's books show": "Coûts qu'une société a refacturés à une autre société du groupe, avec ce que montrent les livres du destinataire",
+      "Search ticket, company, item, reference...": "Rechercher bon, société, article, référence...",
+      "The receiving company holds this cost in its expenses": "La société destinataire a cette charge dans ses dépenses",
+      "The receiving company holds no matching expense for this ticket": "La société destinataire n'a aucune dépense correspondant à ce bon",
+      "The receiving company is in another industry and records its own side": "La société destinataire relève d'un autre secteur et enregistre elle-même son côté",
+      "Before Receiver's Books": "Avant les livres du destinataire",
+      "Dated before the receiving company's first expense on file, so it is not compared": "Daté avant la première dépense enregistrée du destinataire : non rapproché",
+      "Not compared with the receiver's books: a return, a zero amount or a ticket with no customer name": "Non rapproché des livres du destinataire : retour, montant nul ou bon sans nom de client",
+      "Not in Your Companies": "Hors de vos sociétés",
+      "Your seat does not cover the receiving company, so its books are not shown": "Votre poste ne couvre pas la société destinataire : ses livres ne sont pas affichés",
+      "Nothing to check in the active period": "Rien à vérifier sur la période active",
+      "Group transfers are not part of the Official Books. Switch to All Books to list them.": "Les transferts intra-groupe ne font pas partie des Livres Officiels. Passez à Tous les Livres pour les afficher.",
+      "No group transfers match the active company, period and filter.": "Aucun transfert intra-groupe ne correspond à la société, à la période et au filtre actifs.",
+      "receiving company in the active period": "société destinataire sur la période active",
+      "receiving companies in the active period": "sociétés destinataires sur la période active",
+      "of the amount checked": "du montant vérifié",
+      "No matching expense at the receiver": "Aucune dépense correspondante chez le destinataire",
+      "All checked transfers are booked": "Tous les transferts vérifiés sont comptabilisés",
+      "Transfer": "Transfert",
+      "passed on": "refacturé",
+      "No transfers in the active period": "Aucun transfert sur la période active",
+      "Group Transfers by Receiving Company ($)": "Transferts intra-groupe par société destinataire ($)",
+      "Costs passed on to each company of the group": "Coûts refacturés à chaque société du groupe",
+      "Group Transfers by Month ($)": "Transferts intra-groupe par mois ($)",
+      "Costs passed on to group companies each month": "Coûts refacturés aux sociétés du groupe chaque mois",
+      "Group Transfers by Item ($)": "Transferts intra-groupe par article ($)",
+      "What was passed on: fuel, oil, parts and other costs": "Ce qui a été refacturé : carburant, huile, pièces et autres coûts",
+      "Group Transfers by Receiver Status ($)": "Transferts intra-groupe par statut du destinataire ($)",
+      "Whether the receiving company holds the cost in its books": "Si la société destinataire a la charge dans ses livres"
     }
   };
 
@@ -36285,6 +36479,33 @@
     }
     m = trimmed.match(/^Site Pays Us \(\$ \/ (.+)\) \*$/i);
     if (m) return `${translateCore('Site Pays Us', lang, depth + 1)} ($ / ${translateCore(m[1].trim(), lang, depth + 1)}) *`;
+
+    m = trimmed.match(/^Received\s*\(([\d,]+)\)$/i);
+    if (m) return `${translateCore('Received (money)', lang, depth + 1)} (${m[1]})`;
+
+    m = trimmed.match(/^Collect Full Due\s*\((\$[\d.,-]+)\)$/i);
+    if (m) return lang === 'ar' ? `تحصيل كامل المستحق (${m[1]})` : `Encaisser tout le dû (${m[1]})`;
+
+    m = trimmed.match(/^Partial Collection\s*·\s*(\$[\d.,-]+)\s+Still Due$/i);
+    if (m) return lang === 'ar' ? `تحصيل جزئي · المتبقي ${m[1]}` : `Encaissement partiel · ${m[1]} restant dû`;
+
+    m = trimmed.match(/^Exceeds Due to Us\s*\(\+(\$[\d.,-]+)\s+Credit\)$/i);
+    if (m) return lang === 'ar' ? `يتجاوز المستحق لنا (+${m[1]} رصيد)` : `Dépasse le dû en notre faveur (+${m[1]} crédit)`;
+
+    m = trimmed.match(/^Credit in favor\s*(\$[\d.,-]+)$/i);
+    if (m) return lang === 'ar' ? `رصيد لصالحهم ${m[1]}` : `Crédit en leur faveur ${m[1]}`;
+
+    m = trimmed.match(/^Exceeds open leg balance due from site by\s*(\$[\d.,-]+)\s*·\s*Explain in Notes\s*\(3\+ chars\)$/i);
+    if (m) return lang === 'ar' ? `يتجاوز الرصيد المستحق من الموقع في هذا الفرع بمقدار ${m[1]} · وضّح السبب في الملاحظات (3 أحرف+)` : `Dépasse le solde dû par le site sur cette branche de ${m[1]} · Précisez en Notes (3+ car.)`;
+
+    m = trimmed.match(/^Exceeds balance due to us by\s*(\$[\d.,-]+)\s*·\s*posts a payable credit in their favor$/i);
+    if (m) return lang === 'ar' ? `يتجاوز الرصيد المستحق لنا بمقدار ${m[1]} · يُسجّل رصيد دائن لصالحهم` : `Dépasse le solde dû en notre faveur de ${m[1]} · crée un crédit en leur faveur`;
+
+    m = trimmed.match(/^Collection exceeds open (Material|Transport|Expense) balance due from site by (\$[\d.,-]+)\. Enter a reason in Notes \(3\+ chars\) before posting\.$/i);
+    if (m) {
+      const legTr = translateCore(m[1], lang, depth + 1);
+      return lang === 'ar' ? `يتجاوز التحصيل رصيد ${legTr} المستحق من الموقع بمقدار ${m[2]}. أدخل السبب في الملاحظات (3 أحرف+) قبل الترحيل.` : `L'encaissement dépasse le solde ${legTr} dû par le site de ${m[2]}. Saisissez un motif en Notes (3+ car.) avant l'enregistrement.`;
+    }
 
     m = trimmed.match(/^(\d+)\s+Gaps?\s*\(([^)]+)\)$/i);
     if (m) return lang === 'ar' ? `${m[1]} فجوة (${m[2]})` : `${m[1]} ${Number(m[1]) > 1 ? 'Écarts' : 'Écart'} (${m[2]})`;
@@ -37760,6 +37981,12 @@
 
     m = trimmed.match(/^Overpaid Leg\s*\(\+?(\$[\d.,-]+)\)$/i);
     if (m) return lang === 'ar' ? `فرع مدفوع بالزيادة (+${m[1]})` : `Branche trop payée (+${m[1]})`;
+
+    m = trimmed.match(/^Over-collected Leg\s*\(\+?(\$[\d.,-]+)\)$/i);
+    if (m) return lang === 'ar' ? `تحصيل زائد عن الفرع (+${m[1]})` : `Sur-encaissement sur branche (+${m[1]})`;
+
+    m = trimmed.match(/^No open Site Pays Us rows in the current sample for\s*(.+?)\s*-\s*collection posts against prior book balance \/ supplier credit\.$/i);
+    if (m) return lang === 'ar' ? `لا توجد صفوف «الموقع يدفع لنا» مفتوحة في العيّنة الحالية لـ ${m[1]} - يُقيّد التحصيل على رصيد الدفاتر السابق / رصيد المورد.` : `Aucune ligne « Le site nous paie » ouverte dans l'échantillon actuel pour ${m[1]} - l'encaissement s'impute sur le solde comptable antérieur.`;
 
     m = trimmed.match(/^([\d,]+)\s+Unpriced Raw\s*\(\$0\.00\)$/i);
     if (m) return lang === 'ar' ? `${m[1]} مواد أولية غير مسعرة ($0.00)` : `${m[1]} matières brutes non chiffrées (0,00 $)`;

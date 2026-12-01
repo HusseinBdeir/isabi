@@ -5233,6 +5233,7 @@
     sales: 'Sales & Receivables',
     customers: 'Customer Receivables',
     pricing: 'Commercial Pricing & Commissions',
+    group_transfers: 'Group Transfers',
     raw: 'Material, Transport & JVs',
     raw_pricing: 'Material & Transport Rates',
     raw_jv: 'JV & Partnerships',

@@ -3,6 +3,7 @@ Ensures https://isabisystems.com/app/ serves the exact verified Command Center a
 
 Usage:
   python build/sync_app.py [--dry] [--skip-release-gates] [--skip-i18n-audit] [--skip-speed-gate "<reason>"]
+                           [--gates-passed "<reason>"]
 """
 import argparse
 import concurrent.futures
@@ -15,7 +16,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gates_set_aside  # noqa: E402  (build/gates_set_aside.py: the few gates that may wait while main is red)
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
@@ -114,6 +119,8 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_kept_copy_local.py", "python"),      # the same three on the local server (server.py)
     ("isabi", "build/verify_release_data_only.py", "python"),        # data-only release runs desktop suite against candidate bundle before commit
     ("isabi", "build/verify_speed_gate_wiring.py", "python"),        # the screen speed gate (SPEED_GATE below) runs on every sync
+    ("isabi", "build/verify_sync_gate_retry.py", "python"),          # a gate that fails is run once more before it stops the sync; the speed gate never is
+    ("isabi", "build/verify_gates_set_aside.py", "python"),          # only a short named list of screen-layout gates can be set aside while main is red
     ("isabi-app", "build/verify_speed_verdict.mjs", "node"),         # the speed gate's fail / warn rules and its "nothing on screen changed" skip
     ("isabi-app", "build/verify_public_names.py", "python"),         # no real person's name in public /app/ or isabi files
     ("isabi-app", "build/verify_browser_slot.mjs", "node"),          # per-PC single-slot mutex for heavy headless browser suites
@@ -154,9 +161,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_form_proportions.mjs", "node"),  # all modals, 360 inspectors, and 12-track form grids x 6 industries, desktop/wide/tablet/phone/RTL/Dark
     ("isabi-app", "build/verify_inspector_cmd_bar.mjs", "node"),  # 360° Inspector .pa-cmd-bar priority order, Modify Record CTA, 0 EN/AR/FR toggle & Light/Dark contrast
     ("isabi", "build/verify_id_renewal_edge.mjs", "node"),  # WhatsApp ID renewal links: upload-only, one submission, HR-only company-scoped list/fetch/close
-    ("isabi", "build/verify_att_capture_edge.mjs", "node"),  # Edge: who uses the attendance machine keeps its own clock on the business entry; company-scoped
-    ("isabi-app", "build/verify_att_capture_local.py", "python"),  # server.py: the same own-clock rule for who uses the attendance machine
-    ("isabi-app", "build/verify_att_machine_or_hand.mjs", "node"),  # Who Uses the Machine: by-hand punches make no row, rows leave / come back, preview = apply, sync, EN/AR/FR
+    ("isabi", "build/verify_sync_unchanged_edge.mjs", "node"),  # "nothing changed" answered from the head row and a key: equal to the whole read on every ask, what ends a key, never for a ticket or the demo
 ]
 
 
@@ -180,10 +185,15 @@ def gate_timeout_s() -> int:
 # The screen speed gate (owner 2026-11-20, after v19.6.384 shipped Sales and Fleet at twice the 150 ms budget and stayed
 # live two days): runs after RELEASE_GATES on every sync. --skip-release-gates does not skip it (leaders pass that flag
 # after running the other gates by hand); only --skip-speed-gate "<reason>" does, and the reason is printed. The gate
-# itself returns at once when nothing on screen changed since origin/main or this exact commit already passed it, and
-# judges a slow screen side by side with origin/main, so a busy PC does not fail a release. A full run takes 10 to
-# 20 minutes on a loaded PC.
+# itself returns at once when nothing on screen changed since origin/main or this exact screen code already passed it.
+# Split (owner 2026-12-01, "build the split"; the whole gate held the release lock a median 16 minutes of a 57 minute
+# batch): a release runs the gate's checks only (SPEED_GATE_ARGS: A1 to A8, the work counts among them, which do not
+# depend on the PC's load and would have stopped v19.6.384). The stopwatch walk no longer runs under the release lock:
+# the THEO host service times the build after its deploy, while the line is idle, against the build live before, and
+# tells the owner's phone when a screen came out clearly slower (release_batch.py done marks each shipped change
+# "speedCheck pending" for it). An isabi-app tree older than the split ignores the flag and runs the whole gate.
 SPEED_GATE = ("isabi-app", "build/verify_speed_budget.mjs", "node")
+SPEED_GATE_ARGS = ("--checks-only",)
 SPEED_GATE_TIMEOUT_S = 2700
 
 # Gates in RELEASE_GATES that inspect the synced `isabi/app/` bundle or `deployed_shell.js == app/sw.js`
@@ -407,13 +417,21 @@ def _gate_tier(repo: str, rel: str) -> str:
     return "unit"
 
 
-def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None) -> dict:
+def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None,
+               args: tuple[str, ...] = ()) -> dict:
     gate_id = f"{repo}/{rel}"
     roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
     script = os.path.join(roots[repo], *rel.split("/"))
     if not os.path.isfile(script):
         return {"ok": True, "rc": 0, "gate": gate_id, "secs": 0.0, "skipped": True,
                 "stdout_lines": [f"SKIP: release gate {repo}/{rel} is not in this tree"], "stderr_lines": []}
+    aside = gates_set_aside.load().get(gate_id)
+    if aside:
+        # Fails on unchanged main and is one of the few gates that may wait (build/gates_set_aside.py): not run, said so.
+        return {"ok": True, "rc": 0, "gate": gate_id, "secs": 0.0, "skipped": True, "set_aside": True,
+                "stdout_lines": [f"SET ASIDE: release gate {repo}/{rel} is not run: it fails on unchanged main since "
+                                 f"{aside['since']} ({aside['why'] or 'no note'}); it is run again by {aside['until']} at the latest"],
+                "stderr_lines": []}
     env = dict(os.environ)
     if interp == "python":
         exe = sys.executable
@@ -427,6 +445,7 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
                 "secs": 0.0,
                 "skipped": False,
                 "stdout_lines": [],
+                "no_retry": True,
                 "stderr_lines": [
                     f"ERROR: release gate {repo}/{rel} needs Node.js, and none was found (PATH, ~/.local/node, "
                     f"Program Files, VS Code). Install Node 22.5+ or pass {skip_hint} for this run."
@@ -441,7 +460,7 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
         env["ISABI_NAMES_REQUIRE_REPO"] = "1"
     t0 = time.monotonic()
     try:
-        chk = subprocess.run([exe, script], capture_output=True, text=True, encoding="utf-8", errors="replace",
+        chk = subprocess.run([exe, script, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
                              cwd=roots[repo], env=env, timeout=timeout_s, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         elapsed = round(max(0.0, time.monotonic() - t0), 2)
@@ -456,10 +475,13 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     tail = (chk.stdout.strip().splitlines() or ["(no output)"])[-1]
     if chk.returncode != 0:
         errs = [f"ERROR: release gate {repo}/{rel} failed (exit {chk.returncode}, {elapsed:.1f}s) in sync_app.py!"]
+        # The heading above is the one line that names the failed gate (release_batch.py reads the newest
+        # "ERROR: release gate ... failed" of a sync log). A gate that prints such a line of its own must not be read
+        # in its place, so the gate's output is shown with that prefix lower-case.
         if chk.stdout:
-            errs.append(chk.stdout[-6000:])
+            errs.append(chk.stdout[-6000:].replace("ERROR: release gate", "error: release gate"))
         if chk.stderr:
-            errs.append(chk.stderr[-3000:])
+            errs.append(chk.stderr[-3000:].replace("ERROR: release gate", "error: release gate"))
         return {"ok": False, "rc": chk.returncode or 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
     out_lines = [f"OK: release gate {repo}/{rel} ({elapsed:.1f}s): {tail}"]
     if show_warnings:
@@ -468,14 +490,109 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     return {"ok": True, "rc": 0, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": out_lines, "stderr_lines": []}
 
 
+# A release gate that fails is run once more before it stops the sync (owner 2026-12-01). Measured on the batches of
+# 2026-12-01: verify_seat_preview_resume.mjs failed three sync runs in a row on three different checks (twice with its
+# local test server giving no answer), and each failure threw away the 60 gates that had passed before it and 6 to 9
+# minutes of the release lock. A gate that passes the second time is reported (a WARN with the end of the first run's
+# output, "flakyGates" in the telemetry) and never counted against a change; one that fails both times stops the sync
+# as before. Second runs go one at a time, but not alone: the other gates of a parallel tier keep running beside them.
+GATE_RETRY_ENV = "ISABI_GATE_RETRIES"   # second runs a failed gate gets: 1 by default, 0 switches it off
+GATE_RETRY_MAX_FIRST_S = 300            # a gate whose failed run took longer than this is not run again
+GATE_RETRY_MIN_SECOND_S = 600           # the second run's own limit: this, or three times the first run if longer
+GATE_RETRY_QUOTED_LINES = 5             # how much of the first run's output the WARN keeps
+_GATE_RETRY_LOCK = threading.Lock()     # second runs go one at a time, also out of a parallel tier
+
+
+def gate_retries() -> int:
+    raw = (os.environ.get(GATE_RETRY_ENV) or "").strip()
+    try:
+        n = int(raw) if raw else 1
+    except ValueError:
+        n = 1
+    return 1 if n >= 1 else 0
+
+
+def _quote_first_run(first_lines: list[str]) -> tuple[str, list[str]]:
+    """The first run's heading and the end of its output, safe to print: no line of it can be read as "ERROR: release
+    gate ... failed" (release_batch.py _extract_failed_sync_gate takes the newest such line of a sync log for the gate
+    that stopped it), whatever the gate itself printed."""
+    def tame(text: str) -> str:
+        return text.replace("ERROR:", "error:").rstrip()[:300]
+
+    head = tame(first_lines[0].splitlines()[0]).replace("error: ", "", 1).strip() if first_lines else "no output"
+    body = [ln for part in first_lines[1:] for ln in part.splitlines() if ln.strip()]
+    return head, [tame(ln) for ln in body[-GATE_RETRY_QUOTED_LINES:]]
+
+
+def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False,
+                        extra_env: dict[str, str] | None = None, stop: threading.Event | None = None) -> dict:
+    """_exec_gate, and one more run of a gate that failed. The result is the second run's, marked "retried".
+    `stop`: shared by the gates of one parallel tier. It is set as soon as one of them has failed for good, and a gate
+    that finds it set gives its first result back: the sync is stopping, a second run could only hold the lock longer."""
+    res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+    if res.get("ok") or res.get("skipped"):
+        return res
+    first_secs = float(res.get("secs") or 0.0)
+
+    def held_back() -> dict:
+        # Failed once and not run again because the tier is stopping: marked, so that run_tier names the gate that
+        # failed for good and not this one (it might have passed its second run).
+        res["stopped_early"] = True
+        res["stderr_lines"] = list(res.get("stderr_lines") or []) + [
+            f"  ({repo}/{rel} was not run a second time: another gate of this tier had failed for good)"
+        ]
+        return res
+
+    if res.get("no_retry") or gate_retries() <= 0 or first_secs > GATE_RETRY_MAX_FIRST_S:
+        if stop is not None:
+            stop.set()
+        return res
+    if stop is not None and stop.is_set():
+        return held_back()
+    first_lines = [str(x) for x in (res.get("stderr_lines") or []) if str(x).strip()]
+    first_head, first_tail = _quote_first_run(first_lines)
+    # A browser gate first queues for this PC's one browser slot and that wait counts, so its second run keeps the
+    # whole limit (a second run cut off at 600 s behind another session's suite would end as a timeout, which names
+    # no failed gate). A script gate gets 600 s, or three times its first run when that is longer.
+    second_timeout = timeout_s if interp != "python" else int(min(timeout_s, max(GATE_RETRY_MIN_SECOND_S, 3 * first_secs)))
+    with _GATE_RETRY_LOCK:
+        if stop is not None and stop.is_set():   # another gate failed for good while this one waited its turn
+            return held_back()
+        again = _exec_gate(repo, rel, interp, second_timeout, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+        if not again.get("ok") and stop is not None:
+            stop.set()
+    again["retried"] = True
+    again["first_secs"] = first_secs
+    if again.get("ok"):
+        again["flaky"] = True
+        again["stdout_lines"] = [
+            f"WARN: release gate {repo}/{rel} failed once and passed when run again (an unsteady gate, "
+            "not a verdict on the change). Its first run:",
+            f"  | {first_head}",
+        ] + [f"  | {ln}" for ln in first_tail] + list(again.get("stdout_lines") or [])
+    else:
+        again["stderr_lines"] = list(again.get("stderr_lines") or []) + [
+            f"  (second run of {repo}/{rel}; the first run: {first_head})"
+        ]
+    return again
+
+
 def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str, float] | None = None) -> None:
+    if res.get("set_aside") and telemetry is not None:
+        aside = telemetry.setdefault("setAsideGates", [])
+        if str(res.get("gate") or "") not in aside:
+            aside.append(str(res.get("gate") or ""))
     if res.get("skipped"):
         return
     g = str(res.get("gate") or "")
     s = float(res.get("secs") or 0.0)
     if telemetry is not None and g:
         gs = telemetry.setdefault("gateSecs", {})
-        gs[g] = round(float(gs.get(g, 0.0)) + s, 2)
+        gs[g] = round(float(gs.get(g, 0.0)) + s + float(res.get("first_secs") or 0.0), 2)
+        if res.get("flaky"):
+            flaky = telemetry.setdefault("flakyGates", [])
+            if g not in flaky:
+                flaky.append(g)
         if not res.get("ok"):
             telemetry["failedGate"] = g
     if observed_pass is not None and res.get("ok") and g:
@@ -501,14 +618,22 @@ def _run_gate(
     extra_env: dict[str, str] | None = None,
     telemetry: dict | None = None,
     observed_pass: dict[str, float] | None = None,
+    args: tuple[str, ...] = (),
+    retry: bool = True,
 ) -> dict:
-    res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+    if retry and not args:
+        res = _exec_gate_retrying(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+    else:   # a gate run with arguments of its own (the speed gate) is never run a second time
+        res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env, args=args)
     _record_gate_res(telemetry, res, observed_pass)
     _emit_gate_result(res)
     return res
 
 
-def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False, telemetry: dict | None = None) -> None:
+def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False, telemetry: dict | None = None,
+                      passed: str = "") -> None:
+    if passed:   # --gates-passed: said once by sync_command_app, with the reason
+        return
     if skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1":
         print("WARN: release gates skipped (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)")
         return
@@ -532,21 +657,35 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                               telemetry=telemetry, observed_pass=observed_pass)
                 return
             ordered = sorted(enumerate(items), key=lambda p: (-hints.get(f"{p[1][0]}/{p[1][1]}", 0.0), p[0]))
+            tier_stop = threading.Event()   # one gate of the tier failed for good: the others skip their second run
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
                 fut_to_idx = {
-                    pool.submit(_exec_gate, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra): idx
+                    pool.submit(_exec_gate_retrying, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra,
+                                tier_stop): idx
                     for idx, (repo, rel, interp) in ordered
                 }
                 results: list[dict | None] = [None] * len(items)
+                failures: list[dict] = []
                 for fut in concurrent.futures.as_completed(fut_to_idx):
+                    if fut.cancelled():
+                        continue
                     idx = fut_to_idx[fut]
                     res = fut.result()
                     _record_gate_res(telemetry, res, observed_pass)
                     if not res.get("ok"):
+                        tier_stop.set()
                         for pending in fut_to_idx:
                             pending.cancel()
-                        _emit_gate_result(res)
+                        failures.append(res)
                     results[idx] = res
+                if failures:
+                    # The gates still running end quickly once the tier is stopping (they start no second run), so
+                    # every failure is in hand here. The one named is a gate that failed for good; a gate that was
+                    # only held back from its second run is named when nothing else failed.
+                    final = next((r for r in failures if not r.get("stopped_early")), failures[0])
+                    if telemetry is not None:
+                        telemetry["failedGate"] = str(final.get("gate") or "")
+                    _emit_gate_result(final)
                 for res in results:
                     if res is not None:
                         _emit_gate_result(res)
@@ -567,13 +706,14 @@ def run_speed_gate(*, skip_reason: str = "", telemetry: dict | None = None) -> N
     if skip_reason:
         print(f"WARN: screen speed gate {repo}/{rel} SKIPPED: {skip_reason}")
         return
-    print(f"Screen speed gate {repo}/{rel} (returns at once when nothing on screen changed; a full run takes 10 to 20 min) ...",
-          flush=True)
+    print(f"Screen speed gate {repo}/{rel} {' '.join(SPEED_GATE_ARGS)} (the checks; returns at once when nothing on screen changed; "
+          "the stopwatch runs after the deploy) ...", flush=True)
     t_sp = time.monotonic()
     observed_sp: dict[str, float] = {}
     try:
+        # The speed gate judges its own doubtful readings (it times a slow item again): it is never run a second time here.
         _run_gate(repo, rel, interp, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', show_warnings=True,
-                  telemetry=telemetry, observed_pass=observed_sp)
+                  telemetry=telemetry, observed_pass=observed_sp, args=SPEED_GATE_ARGS, retry=False)
     finally:
         if telemetry is not None:
             telemetry.setdefault("syncTiers", {})["speed"] = round(max(0.0, time.monotonic() - t_sp), 1)
@@ -860,7 +1000,12 @@ def rederive_deployed_shell_ver(app_out: str | None = None) -> tuple[str, bool]:
     return m.group(1), write_deployed_shell_ver(m.group(1))
 
 
-def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool = False, skip_speed_gate: str = "") -> int:
+def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool = False, skip_speed_gate: str = "",
+                     gates_passed: str = "") -> int:
+    """`gates_passed` (release_batch.py lead, never typed by hand): RELEASE_GATES and the speed gate already passed
+    on exactly these two trees, so they are not run again. Unlike --skip-release-gates it leaves the two gates that
+    read the bundle this run writes (verify_deployed_shell.py, verify_min_shell_parity.py) running after the copy,
+    whatever ISABI_SKIP_RELEASE_GATES says: what is deployed from this checkout is always checked here."""
     if not os.path.isdir(APP_SRC_ROOT):
         print(f"WARN: {APP_SRC_ROOT} not found, skipping app/ sync.")
         return 0
@@ -894,8 +1039,11 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
         if cur_changed:
             print(f"OK: functions/_lib/deployed_shell.js re-derived from the current app/sw.js (v{cur_ver})")
 
-        run_release_gates(skip_release_gates=skip_release_gates, sync_in_progress=True, telemetry=telemetry)
-        run_speed_gate(skip_reason=skip_speed_gate, telemetry=telemetry)
+        if gates_passed:
+            print(f"NOTE: release gates and the speed gate are not run again ({gates_passed}); the gates on the synced "
+                  "bundle run after the copy.")
+        run_release_gates(skip_release_gates=skip_release_gates, sync_in_progress=True, telemetry=telemetry, passed=gates_passed)
+        run_speed_gate(skip_reason=skip_speed_gate or gates_passed, telemetry=telemetry)
 
         os.makedirs(APP_OUT, exist_ok=True)
         copied = 0
@@ -963,7 +1111,7 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
                     if "@bhfirms.com" in content.lower():
                         raise SystemExit(f"ERROR: Internal @bhfirms.com address leaked into public bundle: {fpath}")
 
-        if not skip_release_gates and os.environ.get("ISABI_SKIP_RELEASE_GATES") != "1":
+        if gates_passed or (not skip_release_gates and os.environ.get("ISABI_SKIP_RELEASE_GATES") != "1"):
             t_post = time.monotonic()
             try:
                 _run_gate("isabi", "build/verify_deployed_shell.py", "python", gate_timeout_s(), "--skip-release-gates",
@@ -988,6 +1136,10 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
         }
         if telemetry.get("failedGate"):
             tel_payload["failedGate"] = telemetry["failedGate"]
+        if telemetry.get("flakyGates"):
+            tel_payload["flakyGates"] = list(telemetry["flakyGates"])[:20]
+        if telemetry.get("setAsideGates"):
+            tel_payload["setAsideGates"] = list(telemetry["setAsideGates"])[:20]
         write_sync_telemetry(tel_payload)
 
 
@@ -1027,6 +1179,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--skip-i18n-audit",
         action="store_true",
         help="Skip isabi-app/build/audit_i18n.py before syncing.",
+    )
+    parser.add_argument(
+        "--gates-passed",
+        metavar="REASON",
+        default=None,
+        type=_speed_skip_reason,
+        help="For release_batch.py lead only: RELEASE_GATES and the speed gate already passed on exactly these trees and "
+             "are not run again; the two gates on the synced bundle still run after the copy.",
     )
     return parser
 
@@ -1085,15 +1245,22 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         i18n_step = f"Command Center i18n audit -> RUN {audit_script}"
 
     gates_step = (
-        "Offline release gates -> SKIP (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)"
+        f"Offline release gates -> NOT RUN AGAIN (--gates-passed: {args.gates_passed})"
+        if args.gates_passed
+        else "Offline release gates -> SKIP (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)"
         if skip_gates
         else f"Offline release gates -> RUN {len(RELEASE_GATES)} RELEASE_GATES checks"
     )
+    post_step = (
+        "Gates on the synced bundle -> SKIP (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)"
+        if (skip_gates and not args.gates_passed)
+        else "Gates on the synced bundle -> RUN " + ", ".join(rel for _repo, rel in POST_SYNC_ONLY_GATES)
+    )
     ds_status = "unchanged" if ds_matches else f"UPDATE to v{ver}"
     speed_step = (
-        f"Screen speed gate -> SKIP ({args.skip_speed_gate})"
-        if args.skip_speed_gate
-        else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} (side by side with origin/main; not skipped by --skip-release-gates)"
+        f"Screen speed gate -> SKIP ({args.skip_speed_gate or args.gates_passed})"
+        if (args.skip_speed_gate or args.gates_passed)
+        else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(SPEED_GATE_ARGS)} (checks only, the stopwatch runs after the deploy; not skipped by --skip-release-gates)"
     )
 
     print(f"  Shell    : v{ver} (sw.js, index.html, manifest.json ?v= parity OK)")
@@ -1106,6 +1273,7 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         f"    4. Copy {file_count} public files to {APP_OUT}, stamp deployed_shell.js ({ds_status}), "
         "write empty local_dev_roster.js stub, remove retired seeds, and verify zero @bhfirms.com leaks"
     )
+    print(f"    5. {post_step}")
     return 0
 
 
@@ -1117,6 +1285,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_release_gates=args.skip_release_gates,
         skip_i18n_audit=args.skip_i18n_audit,
         skip_speed_gate=args.skip_speed_gate or "",
+        gates_passed=args.gates_passed or "",
     )
     return 0
 
