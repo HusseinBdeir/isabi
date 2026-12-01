@@ -12,6 +12,8 @@ This gate keeps that wiring in place. Nothing is run: subprocess is replaced by 
   4b. a release gate has 600 s; ISABI_GATE_TIMEOUT_S (set by release_batch.py lead) allows longer, because a
       browser gate first queues for the PC's one browser slot
   5. sync_command_app runs it after the RELEASE_GATES and before any file is copied
+  9. the split (owner 2026-12-01): a release runs the gate's checks only (--checks-only, no stopwatch under the
+     release lock); the other gates get no extra argument; the isabi-app gate beside this tree knows the flag
 
 Usage: python build/verify_speed_gate_wiring.py
 """
@@ -531,6 +533,48 @@ finally:
         os.environ.pop(sa.GATE_TOP_N_ENV, None)
     else:
         os.environ[sa.GATE_TOP_N_ENV] = saved_top_n
+
+# 9. The split: a release runs the checks only; the stopwatch runs after the deploy, outside the release lock.
+check(getattr(sa, "SPEED_GATE_ARGS", None) == ("--checks-only",), "9 SPEED_GATE_ARGS is --checks-only and nothing else", repr(getattr(sa, "SPEED_GATE_ARGS", None)))
+orig_9 = {"run": sa.subprocess.run, "node": sa._node_runtime, "src": sa.APP_SRC_ROOT}
+with tempfile.TemporaryDirectory() as td9:
+    os.makedirs(os.path.join(td9, "build"))
+    open(os.path.join(td9, "build", "verify_speed_budget.mjs"), "w").close()
+    for g in sa.RELEASE_GATES:
+        if g[0] == "isabi-app":
+            os.makedirs(os.path.dirname(os.path.join(td9, *g[1].split("/"))), exist_ok=True)
+            open(os.path.join(td9, *g[1].split("/")), "w").close()
+    try:
+        sa.subprocess.run = fake_run
+        sa._node_runtime = lambda: ("node", dict(os.environ))
+        sa.APP_SRC_ROOT = td9
+        calls.clear()
+        out9 = io.StringIO()
+        with contextlib.redirect_stdout(out9):
+            sa.run_release_gates()
+            sa.run_speed_gate(skip_reason="")
+        sp9 = speed_calls()
+        cmd9 = sp9[0]["cmd"] if sp9 else []
+        check(len(sp9) == 1 and cmd9[-1:] == ["--checks-only"] and cmd9[-2].replace("\\", "/").endswith("build/verify_speed_budget.mjs"),
+              "9 the speed gate is run as verify_speed_budget.mjs --checks-only", repr(cmd9[-3:]))
+        check(bool(sp9) and not any(a.startswith(("--stopwatch", "--baseline", "--timings-only", "--force")) for a in cmd9),
+              "9 a release never times under the lock (no --stopwatch, --timings-only, --baseline or --force)", repr(cmd9))
+        others9 = [c for c in calls if c not in sp9]
+        check(len(others9) > 10 and all(len(c["cmd"]) == 2 for c in others9), "9 every other release gate runs with no extra argument",
+              repr(sorted({len(c["cmd"]) for c in others9})))
+        check("--checks-only" in out9.getvalue() and "after the deploy" in out9.getvalue(), "9 the sync says the stopwatch runs after the deploy", out9.getvalue().strip()[-200:])
+    finally:
+        sa.subprocess.run = orig_9["run"]
+        sa._node_runtime = orig_9["node"]
+        sa.APP_SRC_ROOT = orig_9["src"]
+real_gate = os.path.join(sa.APP_SRC_ROOT, "build", "verify_speed_budget.mjs")
+if os.path.isfile(real_gate):
+    with open(real_gate, "r", encoding="utf-8") as fh:
+        gate_src = fh.read()
+    check("arg('checks-only'" in gate_src and "arg('stopwatch'" in gate_src,
+          "9 the isabi-app speed gate beside this tree knows --checks-only and --stopwatch (an older one would time the whole walk under the lock)")
+else:
+    print("skip 9 no isabi-app tree beside this one: the gate's own flags are not checked here")
 
 print(f"\nverify_speed_gate_wiring: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

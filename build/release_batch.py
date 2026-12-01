@@ -1283,7 +1283,12 @@ def _wait(cwd: Path, entry_id: str, *, wait_s: int, poll_s: int | None, known: d
         if state == "SHIPPED":  # collected by its own session: the entry has done its job
             try:
                 done_entry = next((e for e in read_line(cwd) if e["id"] == entry_id and e.get("state") == "shipped"), None)
-                if done_entry:
+                # ...unless the stopwatch that runs after the deploy still has to time it (speedCheck pending or running,
+                # see done): the host service finds its work, and the sidebars their mark, in this entry. It is then
+                # cleared with the rest a day after the ship (_prune), or by this session's next wait once it is timed.
+                speed = done_entry.get("speedCheck") if done_entry else None
+                owed = isinstance(speed, dict) and speed.get("state") in ("pending", "running")
+                if done_entry and not owed:
                     _delete_entry(cwd, done_entry)
             except RL.LockError:  # the change is live either way; an uncollected entry is pruned after 24 hours
                 pass
@@ -2916,9 +2921,14 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
             raise BatchError(f"live serves shell v{live or '?'}, not v{shell}: the deploy has not gone live. Check the deploy "
                              "(release_lock.py status), then run done again. The lock stays held.")
     ids = [e["id"] for e in batch["entries"]]
+    # The stopwatch half of the speed gate runs after the deploy (owner 2026-12-01; sync_app.SPEED_GATE_ARGS): a change
+    # that shipped with a new shell is marked for it. The THEO host service times the live build once the line is
+    # idle and writes the outcome into this field (running, ok, slow); the sidebars show it beside "Live".
+    speed_check = {"state": "pending"} if shell else None
     for eid in ids:
         _set_fields(cwd, eid, {"state": "shipped", "shippedVersion": shell, "shippedAt": RL._iso(RL._now()),
-                               "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None},
+                               "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None,
+                               "speedCheck": speed_check},
                     only_if=lambda x: (x.get("batch") or {}).get("lockId") == batch["lockId"])
     _prune(cwd, batch["lockId"])
     RL.release(cwd, quiet=True)
@@ -4289,7 +4299,16 @@ def _print_status(st: dict) -> None:
             where = f"LEFT OUT by {e.get('leftOutBy', '?')}: {e.get('note', '')}"
         elif e.get("state") == "shipped":
             ver = e.get("shippedVersion")
-            where = f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}; not collected by its session yet"
+            speed = e.get("speedCheck") if isinstance(e.get("speedCheck"), dict) else {}
+            if e.get("stopwatchClaim"):
+                # Not a change: the THEO host service's own claim on a commit it times after a deploy (see done).
+                where = (f"SPEED CHECK of the live build{(' v' + ver) if ver else ''}: {speed.get('state') or '?'} "
+                         "(the stopwatch that runs after a deploy; clears itself after a day)")
+            elif speed.get("state") in ("pending", "running"):
+                where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}; kept until the "
+                         "speed check that runs after the deploy has timed it")
+            else:
+                where = f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}; not collected by its session yet"
         elif e.get("state") != "waiting":
             where = "UNREADABLE"
         elif lock and b.get("lockId") == lock.get("lockId"):

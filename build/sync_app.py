@@ -178,10 +178,15 @@ def gate_timeout_s() -> int:
 # The screen speed gate (owner 2026-11-20, after v19.6.384 shipped Sales and Fleet at twice the 150 ms budget and stayed
 # live two days): runs after RELEASE_GATES on every sync. --skip-release-gates does not skip it (leaders pass that flag
 # after running the other gates by hand); only --skip-speed-gate "<reason>" does, and the reason is printed. The gate
-# itself returns at once when nothing on screen changed since origin/main or this exact commit already passed it, and
-# judges a slow screen side by side with origin/main, so a busy PC does not fail a release. A full run takes 10 to
-# 20 minutes on a loaded PC.
+# itself returns at once when nothing on screen changed since origin/main or this exact screen code already passed it.
+# Split (owner 2026-12-01, "build the split"; the whole gate held the release lock a median 16 minutes of a 57 minute
+# batch): a release runs the gate's checks only (SPEED_GATE_ARGS: A1 to A8, the work counts among them, which do not
+# depend on the PC's load and would have stopped v19.6.384). The stopwatch walk no longer runs under the release lock:
+# the THEO host service times the build after its deploy, while the line is idle, against the build live before, and
+# tells the owner's phone when a screen came out clearly slower (release_batch.py done marks each shipped change
+# "speedCheck pending" for it). An isabi-app tree older than the split ignores the flag and runs the whole gate.
 SPEED_GATE = ("isabi-app", "build/verify_speed_budget.mjs", "node")
+SPEED_GATE_ARGS = ("--checks-only",)
 SPEED_GATE_TIMEOUT_S = 2700
 
 # Gates in RELEASE_GATES that inspect the synced `isabi/app/` bundle or `deployed_shell.js == app/sw.js`
@@ -405,7 +410,8 @@ def _gate_tier(repo: str, rel: str) -> str:
     return "unit"
 
 
-def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None) -> dict:
+def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None,
+               args: tuple[str, ...] = ()) -> dict:
     gate_id = f"{repo}/{rel}"
     roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
     script = os.path.join(roots[repo], *rel.split("/"))
@@ -439,7 +445,7 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
         env["ISABI_NAMES_REQUIRE_REPO"] = "1"
     t0 = time.monotonic()
     try:
-        chk = subprocess.run([exe, script], capture_output=True, text=True, encoding="utf-8", errors="replace",
+        chk = subprocess.run([exe, script, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
                              cwd=roots[repo], env=env, timeout=timeout_s, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         elapsed = round(max(0.0, time.monotonic() - t0), 2)
@@ -499,8 +505,9 @@ def _run_gate(
     extra_env: dict[str, str] | None = None,
     telemetry: dict | None = None,
     observed_pass: dict[str, float] | None = None,
+    args: tuple[str, ...] = (),
 ) -> dict:
-    res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+    res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env, args=args)
     _record_gate_res(telemetry, res, observed_pass)
     _emit_gate_result(res)
     return res
@@ -565,13 +572,13 @@ def run_speed_gate(*, skip_reason: str = "", telemetry: dict | None = None) -> N
     if skip_reason:
         print(f"WARN: screen speed gate {repo}/{rel} SKIPPED: {skip_reason}")
         return
-    print(f"Screen speed gate {repo}/{rel} (returns at once when nothing on screen changed; a full run takes 10 to 20 min) ...",
-          flush=True)
+    print(f"Screen speed gate {repo}/{rel} {' '.join(SPEED_GATE_ARGS)} (the checks; returns at once when nothing on screen changed; "
+          "the stopwatch runs after the deploy) ...", flush=True)
     t_sp = time.monotonic()
     observed_sp: dict[str, float] = {}
     try:
         _run_gate(repo, rel, interp, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', show_warnings=True,
-                  telemetry=telemetry, observed_pass=observed_sp)
+                  telemetry=telemetry, observed_pass=observed_sp, args=SPEED_GATE_ARGS)
     finally:
         if telemetry is not None:
             telemetry.setdefault("syncTiers", {})["speed"] = round(max(0.0, time.monotonic() - t_sp), 1)
@@ -1091,7 +1098,7 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
     speed_step = (
         f"Screen speed gate -> SKIP ({args.skip_speed_gate})"
         if args.skip_speed_gate
-        else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} (side by side with origin/main; not skipped by --skip-release-gates)"
+        else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(SPEED_GATE_ARGS)} (checks only, the stopwatch runs after the deploy; not skipped by --skip-release-gates)"
     )
 
     print(f"  Shell    : v{ver} (sw.js, index.html, manifest.json ?v= parity OK)")
