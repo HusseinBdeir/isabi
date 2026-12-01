@@ -11588,11 +11588,16 @@
     if (typeof document === 'undefined' || typeof window === 'undefined') return;
     const pop = document.getElementById('inspAccountBriefPopover');
     if (!pop) return;
-    const anchor = (_chatState.inspPopoverAnchor && _chatState.inspPopoverAnchor.isConnected ? _chatState.inspPopoverAnchor : null)
+    let anchor = (_chatState.inspPopoverAnchor && _chatState.inspPopoverAnchor.isConnected ? _chatState.inspPopoverAnchor : null)
       || document.getElementById('inspExplainBriefBtn')
       || document.getElementById('indInspExplainBriefBtn')
       || document.getElementById('inspListenReviewBtn')
       || document.getElementById('indInspListenReviewBtn');
+    if (anchor && anchor.offsetParent === null) {
+      anchor = document.getElementById('inspMoreActionsBtn')
+        || document.querySelector('#recordInspector .pa-cmd-bar')
+        || anchor;
+    }
     const vw = window.innerWidth || 1366;
     const vh = window.innerHeight || 768;
     if (vw <= 768 || !anchor || !anchor.getBoundingClientRect) {

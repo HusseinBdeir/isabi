@@ -17611,7 +17611,13 @@
       "NONE IN WINDOW": "لا يوجد ضمن النافذة",
       "DUE SOON": "قريب الاستحقاق",
       "Role Assignment": "تعيين الدور",
-      "Site Clerk": "كاتب موقع"
+      "Site Clerk": "كاتب موقع",
+      "More Actions": "إجراءات إضافية",
+      "More inspector actions": "إجراءات إضافية للسجل",
+      "Void or delete this record": "إلغاء أو حذف هذا السجل",
+      "Open General Ledger & SOA": "فتح دفتر الأستاذ العام وكشف الحساب",
+      "Print Statement #25 · Invoice Books & Stock Valuation": "طباعة الكشف #25 · دفاتر الفواتير وتقييم المخزون",
+      "Truck Size Windows": "فترات أحجام الشاحنة"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -35204,7 +35210,13 @@
       "NONE IN WINDOW": "AUCUN DANS LA FENÊTRE",
       "DUE SOON": "ÉCHÉANCE PROCHE",
       "Role Assignment": "Affectation de poste",
-      "Site Clerk": "Commis de chantier"
+      "Site Clerk": "Commis de chantier",
+      "More Actions": "Plus d'actions",
+      "More inspector actions": "Plus d'actions sur la fiche",
+      "Void or delete this record": "Annuler ou supprimer cet enregistrement",
+      "Open General Ledger & SOA": "Ouvrir le Grand Livre et relevé",
+      "Print Statement #25 · Invoice Books & Stock Valuation": "Imprimer l'état #25 · Carnets de factures et valorisation du stock",
+      "Truck Size Windows": "Périodes de volume camion"
     }
   };
 
