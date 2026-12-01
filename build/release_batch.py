@@ -1179,8 +1179,14 @@ def poll_once(cwd: Path, entry_id: str, *, known: dict | None = None, free_for_s
             by = (e.get("batch") or {}).get("holder") or "another session"
             return "SHIPPED", (f"{e['id']} is live: pushed and deployed by {by}"
                                f"{(' (live serves v' + bar + ' or later)') if bar else ' (no shell change)'}."), free
-    order = _hold_order(waiting)  # held changes do not lead and are not waited for (see there)
+    try:  # what a take would build (held changes do not lead and are not waited for: _hold_order, _hold_pick)
+        order = _hold_pick(cwd, app_root(cwd), waiting)
+    except RL.LockError:
+        order = _hold_order(waiting)
     if not any(x["id"] == e["id"] for x in order):
+        if not _held(e):
+            return "WAITING", (f"{e['id']} shares unreleased commits with a change that is held (see status), so it waits with "
+                               "it: led together once that hold ends, or once that change is fixed and joined again."), free
         hold = e.get("hold") or {}
         return "WAITING", (f"{e['id']} is held until {hold.get('until', '?')}: {hold.get('label') or 'a shared check'} failed twice "
                            "with it alone in the batch and could not be compared with main, so nobody was left out. It is led "
@@ -2559,7 +2565,7 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         _write_local_json(cwd, BATCH_FILE, None)  # a batch whose lock is gone
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
-    if not _hold_order(_waiting(read_line(cwd))):
+    if not _hold_pick(cwd, app, _waiting(read_line(cwd))):
         if not quiet:
             print("Nothing is waiting in the line that can be led now (see status for changes that are held).")
         return {"entries": [], "left_out": [], "notes": [], "version": "", "shell": ""}
@@ -2731,6 +2737,8 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
         new["solo"] = True
     new["left_out"] = [*batch.get("left_out", []), {"id": hit["id"], "holder": hit.get("holder"), "summary": hit.get("summary"),
                                                       "why": f"gates failed in the batch: {reason}"}, *new["left_out"]]
+    if new["entries"] and all(_held(e) for e in new["entries"]):
+        new["entries"] = []  # only held changes are left (their company fell out in the rebuild): never led alone
     if not new["entries"]:
         _give_up(cwd, batch["lockId"])
         if not quiet:
@@ -4152,9 +4160,9 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     continue
                 if not _hold_pick(cwd, app, waiting):
                     until = min((str((e.get("hold") or {}).get("until") or "") for e in waiting if _held(e)), default="?")
-                    return "HELD", (f"{len(waiting)} waiting, none can be led now: each failed a shared check twice with "
-                                     "nothing to compare it with (nobody was left out; see status) and is held until another "
-                                     f"change waits beside it, or {until} at the latest. {tally()}.")
+                    return "HELD", (f"{len(waiting)} waiting, none can be led now: held changes (each failed a shared check "
+                                    "twice with nothing to compare it with; nobody was left out; see status) and any change "
+                                    f"built on one wait until another change joins, or {until} at the latest. {tally()}.")
                 red = _main_red_note(cwd, app) if auto_drop else ""
                 if red:
                     return "FAILED", f"{red} {len(waiting)} waiting; {tally()}."

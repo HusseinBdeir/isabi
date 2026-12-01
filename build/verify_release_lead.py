@@ -11,6 +11,7 @@ Run: python build/verify_release_lead.py      (exit 1 with every failed check na
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -1339,10 +1340,82 @@ def main() -> int:  # noqa: PLR0915
               and all(V.entry(S[0], x["id"]).get("state") == "waiting" for x in (bh, oh))
               and not V.is_ancestor(seed_app, bh["app"]["sha"], "origin/main"),
               "a change built on a held --solo change is not led without it: nothing of the held change reaches main")
+        real_acquire, acquired = RL.acquire, []
+
+        def counting_acquire(*a, **k):
+            acquired.append(1)
+            return real_acquire(*a, **k)
+
+        RL.acquire = counting_acquire
+        try:
+            built_on_poll = RB.poll_once(S[2], oh["id"])
+            built_on_take = quiet(RB.take, S[2], holder="session 3")
+        finally:
+            RL.acquire = real_acquire
+        check(built_on_poll[0] == "WAITING" and "held" in built_on_poll[1] and built_on_take["entries"] == [] and not acquired
+              and RL.read_remote_lock(S[0]) == ("", {}),
+              "its session is told it waits with the held change, and a take finds nothing without ever taking the lock")
         tick(RB.ALONE_HOLD_MIN * 60 + 60)
         st_bh3, _msg, _out = driven()
         check(st_bh3 == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (bh, oh)),
               "when the hold runs out the two ship together")
+
+        # 12v. a held change is never led alone when its company falls out while the batch forms; and a left-out mark
+        # that could not be written leaves the batch as it was, while one that did land keeps the batch flagged
+        lh, lf = join(1, "la_held"), join(2, "la_free")
+        tick()
+        until_far = RL._iso(RL._now() + dt.timedelta(minutes=RB.ALONE_HOLD_MIN))
+        quiet(RB._set_fields, S[0], lh["id"], {"hold": {"until": until_far, "label": "a test", "with": []}})
+        real_merge2 = RB._merge_entry
+
+        def free_one_clashes(cwd, app, entry, *a, **k):
+            if entry["id"] == lf["id"]:
+                return False, "it does not merge cleanly", [], False
+            return real_merge2(cwd, app, entry, *a, **k)
+
+        RB._merge_entry = free_one_clashes
+        try:
+            alone_batch = quiet(RB.take, D, holder="driver")
+        finally:
+            RB._merge_entry = real_merge2
+        e_lh = V.entry(S[0], lh["id"])
+        check(alone_batch["entries"] == [] and RL.read_remote_lock(S[0]) == ("", {}) and e_lh.get("state") == "waiting"
+              and not e_lh.get("batch") and V.entry(S[0], lf["id"]).get("state") == "left_out",
+              "the change a held one was to ride beside falls out while the batch forms: the held change is not led alone")
+        quiet(RB.leave, S[1], lf["id"])
+        quiet(RB._set_fields, S[0], lh["id"], {"hold": None})
+        lg = join(3, "la_other")
+        tick()
+        quiet(RB.take, D, holder="driver")
+        real_set2 = RB._set_fields
+        RB._set_fields = lambda cwd, entry_id, changes, **kw: (None if changes.get("state") == "left_out"
+                                                               else real_set2(cwd, entry_id, changes, **kw))
+        try:
+            none_kind, _m = raises(RB.drop, D, lh["id"], reason="spy", reset=True)
+        finally:
+            RB._set_fields = real_set2
+        doc_none = json.loads(bf.read_text(encoding="utf-8"))
+
+        def mark_lands_answer_none(cwd, entry_id, changes, **kw):
+            out_e = real_set2(cwd, entry_id, changes, **kw)
+            return None if changes.get("state") == "left_out" else out_e
+
+        RB._set_fields = mark_lands_answer_none
+        try:
+            landed_kind, _m = raises(RB.drop, D, lh["id"], reason="spy", reset=True)
+        finally:
+            RB._set_fields = real_set2
+        doc_landed = json.loads(bf.read_text(encoding="utf-8"))
+        n_lb = len(calls)
+        (st_lb, _msg_lb), _ = said(RB.lead, D)
+        ran_lb = keys(n_lb)
+        st_lb2, _msg, _out = driven()
+        check(bool(none_kind) and not doc_none.get("rebuilding") and bool(landed_kind) and doc_landed.get("rebuilding")
+              and st_lb == "FAILED" and not ran_lb and st_lb2 == "EMPTY"
+              and V.entry(S[0], lh["id"]).get("state") == "left_out" and V.entry(S[0], lg["id"]).get("state") == "shipped",
+              "a left-out mark that was not written leaves the batch as it was; one that did land keeps the batch flagged, "
+              "so nothing is run on it and the other change ships without the left-out one")
+        quiet(RB.leave, S[0], lh["id"])
 
         # 12i. --solo: a batch of its own, and only when it is first in line
         s1 = join(1, "so_a")
