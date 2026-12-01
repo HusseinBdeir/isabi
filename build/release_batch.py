@@ -2612,9 +2612,14 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
             raise BatchError(f"live serves shell v{live or '?'}, not v{shell}: the deploy has not gone live. Check the deploy "
                              "(release_lock.py status), then run done again. The lock stays held.")
     ids = [e["id"] for e in batch["entries"]]
+    # The stopwatch half of the speed gate runs after the deploy (owner 2026-12-01; sync_app.SPEED_GATE_ARGS): a change
+    # that shipped with a new shell is marked for it. The THEO host service times the live build once the line is
+    # idle and writes the outcome into this field (running, ok, slow); the sidebars show it beside "Live".
+    speed_check = {"state": "pending"} if shell else None
     for eid in ids:
         _set_fields(cwd, eid, {"state": "shipped", "shippedVersion": shell, "shippedAt": RL._iso(RL._now()),
-                               "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None},
+                               "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None,
+                               "speedCheck": speed_check},
                     only_if=lambda x: (x.get("batch") or {}).get("lockId") == batch["lockId"])
     _prune(cwd, batch["lockId"])
     RL.release(cwd, quiet=True)
