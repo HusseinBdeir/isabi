@@ -912,7 +912,7 @@ def main() -> int:  # noqa: PLR0915
         n_in, l_in = len(calls), log_len()
         real_isolate, isolated = RB._isolate_sync_gate_culprit, []
 
-        def spying_isolate(cwd, app, entries, repo_k, rel_k):  # would blame the newest change, were it asked
+        def spying_isolate(cwd, app, entries, repo_k, rel_k, main_red=None):  # would blame the newest change, were it asked
             isolated.append(rel_k)
             return entries[-1]["id"]
 
@@ -1264,6 +1264,84 @@ def main() -> int:  # noqa: PLR0915
             RB._run_sync_gate = real_gate
         check(iso_merge == "" and iso_flaky == "",
               "tried by itself, a change that does not merge alone, or that fails the gate once and not again, is not blamed")
+
+        # 12s-2. a gate that fails on unchanged main (owner 2026-12-01): isolation says so when main fails it twice; a
+        # screen-layout gate on the short list is then set aside; any other gate never is; a gate set aside comes back
+        # when it passes on main again.
+        GSA = RB.GSA
+        aside_file = pathlib.Path(os.environ[GSA.SET_ASIDE_PATH_ENV])
+        aside_file.unlink(missing_ok=True)
+        MAY_G, NEVER_G = "isabi-app/build/verify_table_craft.mjs", "isabi-app/build/verify_perk_values.mjs"
+        red: list[str] = []
+        verdicts = iter(["fail", "fail"])
+        RB._run_sync_gate = lambda *_a, **_k: (next(verdicts), "")
+        try:
+            iso_red = RB._isolate_sync_gate_culprit(D, D_app, [i1, i2], "isabi", "build/verify_iso.py", main_red=red)
+        finally:
+            RB._run_sync_gate = real_gate
+        once: list[str] = []
+        verdicts = iter(["fail", "pass"])
+        RB._run_sync_gate = lambda *_a, **_k: (next(verdicts), "")
+        try:
+            iso_once = RB._isolate_sync_gate_culprit(D, D_app, [i1, i2], "isabi", "build/verify_iso.py", main_red=once)
+        finally:
+            RB._run_sync_gate = real_gate
+        check(iso_red == "" and red == ["isabi/build/verify_iso.py"] and iso_once == "" and once == [],
+              "isolation blames nobody when plain main fails the gate, and reports main as failing it only when it does twice")
+        fake_batch = {"holder": "driver", "shell": "19.6.999", "lockId": "lk-aside", "entries": [i1, i2],
+                      "base": {"app": "appsha0", "site": "sitesha0"}}
+        l_as = log_len()
+        said_as: list[str] = []
+        never = RB._set_gate_aside(fake_batch, NEVER_G, key="sync", sig="sync:" + NEVER_G, ids=[i1["id"]], how="test", say=said_as.append)
+        check(never is False and not aside_file.exists() and not said_as and "gate_set_aside" not in events(l_as),
+              "a gate that is not on the short list is never set aside: nothing is written, the line holds as before")
+        did_as = RB._set_gate_aside(fake_batch, MAY_G, key="sync", sig="sync:" + MAY_G, ids=[i1["id"]], how="test", say=said_as.append)
+        live_as = GSA.load()
+        check(did_as is True and set(live_as) == {MAY_G} and live_as[MAY_G]["main"] == {"app": "appsha0", "site": "sitesha0"}
+              and "SET ASIDE" in " ".join(said_as) and "gate_set_aside" in events(l_as),
+              "a screen-layout gate that fails on main is set aside, with the main it failed on, and the batch log says so")
+        _st_as, out_as = said(RB._print_status, RB.status(S[0]))
+        check("GATE SET ASIDE on this PC" in out_as and MAY_G in out_as, "status names a gate that is set aside")
+        ran: list[str] = []
+
+        def gate_spy(verdict):
+            def run(_site, _app, repo_k, rel_k, **_k):
+                ran.append(f"{repo_k}/{rel_k}")
+                return verdict, ""
+            return run
+
+        now_main = {"site": RB._out(["rev-parse", "origin/main"], D), "app": RB._out(["rev-parse", "origin/main"], D_app)}
+        RB._run_sync_gate = gate_spy("fail")
+        try:
+            quiet(RB._recheck_gates_set_aside, D, D_app, said_as.append)
+        finally:
+            RB._run_sync_gate = real_gate
+        still = GSA.load()
+        check(ran == [MAY_G] and set(still) == {MAY_G} and still[MAY_G]["main"] == now_main
+              and still[MAY_G]["since"] == live_as[MAY_G]["since"],
+              "main moved since it was set aside: the gate is tried on main again; it still fails, so it stays, its 48 hours unchanged")
+        ran.clear()
+        RB._run_sync_gate = gate_spy("pass")
+        try:
+            quiet(RB._recheck_gates_set_aside, D, D_app, said_as.append)
+            unmoved = list(ran)
+            GSA.add(MAY_G, why="again", main={"app": "older", "site": "older"})
+            l_bk = log_len()
+            quiet(RB._recheck_gates_set_aside, D, D_app, said_as.append)
+        finally:
+            RB._run_sync_gate = real_gate
+        check(unmoved == [] and ran == [MAY_G] and GSA.load() == {} and "gate_back" in events(l_bk)
+              and any("passes on main again" in x for x in said_as),
+              "main has not moved: nothing is run; once it has and the gate passes there, the gate is taken out and runs again")
+        notes_file = pathlib.Path(D) / "sync-notes-test.json"
+        notes_file.write_text(json.dumps({"syncTiers": {"unit": 1.5}, "gateSecsTop": {"isabi/build/a.py": 2},
+                                          "flakyGates": ["isabi-app/build/verify_x.mjs", "rm -rf /", 7],
+                                          "setAsideGates": [MAY_G]}), encoding="utf-8")
+        notes = RB._read_sync_notes(notes_file)
+        tiers_n, _top_n = RB._read_sync_telemetry(notes_file)
+        check(notes == {"flakyGates": ["isabi-app/build/verify_x.mjs"], "setAsideGates": [MAY_G]} and tiers_n == {"unit": 1.5}
+              and not notes_file.exists() and RB._read_sync_notes(notes_file) == {},
+              "the sync's notes (unsteady gates, gates set aside) are read before its timings; only names of checks are kept")
         quiet(RB.take, D, holder="driver")
         i3 = join(3, "pc_c")  # waits outside the batch, like a change that was set aside
         lead_doc = json.loads(bf.read_text(encoding="utf-8"))

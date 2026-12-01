@@ -129,6 +129,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import release_lock as RL  # noqa: E402
+import gates_set_aside as GSA  # noqa: E402  (the few gates that may wait while they fail on unchanged main)
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
@@ -3278,6 +3279,25 @@ def _read_sync_telemetry(path: Path) -> tuple[dict[str, float], dict[str, float]
     return tiers, {k: round(v, 1) for k, v in top_items[:50]}
 
 
+def _read_sync_notes(path: Path) -> dict[str, list[str]]:
+    """What sync_app.py noted beside its timings: gates that failed once and passed when run again ("flakyGates") and
+    gates not run because they are set aside ("setAsideGates"). Read before _read_sync_telemetry, which removes the
+    file. Never raises; only names of checks under build/ are kept."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    out: dict[str, list[str]] = {}
+    if isinstance(raw, dict):
+        for k in ("flakyGates", "setAsideGates"):
+            v = raw.get(k)
+            if isinstance(v, list):
+                names = [str(x) for x in v if isinstance(x, str) and re.match(r"^(isabi|isabi-app)/build/[A-Za-z0-9_./-]+$", x)]
+                if names:
+                    out[k] = names[:20]
+    return out
+
+
 def _log_event(event: str, batch: dict, **more) -> None:
     """One line in the batch log for what did not ship: a failed step, a retry, changes set aside, a change left out,
     a check that fails on main. A line for a batch that went live has no `event` key. Best effort."""
@@ -3571,9 +3591,16 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     pass
                 tries += 1
             if sync_tel is not None:
+                s_notes = _read_sync_notes(sync_tel)
                 s_tiers, s_top = _read_sync_telemetry(sync_tel)
                 st["syncTiers"] = s_tiers
                 st["gateSecsTop"] = s_top
+                for note_key in ("flakyGates", "setAsideGates"):
+                    st[note_key] = s_notes.get(note_key) or []
+                if st["flakyGates"]:
+                    say(f"[lead] unsteady: {', '.join(st['flakyGates'])} failed once and passed when run again (see the sync log)")
+                if st["setAsideGates"]:
+                    say(f"[lead] not run, set aside while they fail on main: {', '.join(st['setAsideGates'])}")
             if ok and rc != 0:
                 ok, note, no_start = False, f"exit {rc}" + (" (over its time limit)" if rc == -9 else ""), rc == -2  # noqa: PLR2004
         secs = round(time.monotonic() - t0, 1)
@@ -3621,6 +3648,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
            "secs": st["secs"], "totalSecs": round(total, 1),
            "syncTiers": st.get("syncTiers") or {}, "gateSecsTop": st.get("gateSecsTop") or {},
            "startedAt": st.get("startedAt"), "byHand": st.get("byHand", "")}
+    for note_key in ("flakyGates", "setAsideGates"):
+        if st.get(note_key):
+            rec[note_key] = st[note_key]
     _log_batch(rec)
     return end("SHIPPED", f"batch {name} with {len(ids)} change{'s' if len(ids) != 1 else ''} is live and on both mains; the "
                           f"release lock is free. Steps took {total / 60:.1f} min ({steps}).",
@@ -3769,9 +3799,12 @@ def _run_sync_gate(site: Path, app: Path, repo_k: str, rel_k: str, *, timeout_s:
     return ("pass" if chk.returncode == 0 else "fail"), ((chk.stdout or "") + (chk.stderr or ""))[-4000:]
 
 
-def _isolate_sync_gate_culprit(cwd: Path, app: Path, entries: list[dict], repo_k: str, rel_k: str) -> str:
+def _isolate_sync_gate_culprit(cwd: Path, app: Path, entries: list[dict], repo_k: str, rel_k: str,
+                               main_red: list[str] | None = None) -> str:
     """Test each batch entry solo on origin/main in a temporary detached worktree for `repo_k/rel_k`.
-    Returns the failing entry id (newest-first), or '' if isolation cannot run or every entry passes solo."""
+    Returns the failing entry id (newest-first), or '' if isolation cannot run or every entry passes solo.
+    `main_red`: gets the gate's name when plain origin/main fails it twice there (nobody is blamed on that; the caller
+    decides what a main that fails the gate means: see _set_gate_aside)."""
     if rel_k in _NON_ISOLATABLE_GATES or len(entries) <= 1:
         return ""
     if not (cwd / ".git").exists() or not (app / ".git").exists():
@@ -3785,7 +3818,10 @@ def _isolate_sync_gate_culprit(cwd: Path, app: Path, entries: list[dict], repo_k
         base_ver = shell_ver_of(_blob(wt_app, "HEAD:sw.js")) or "19.6.1"
         # Plain main first. A gate that fails here with no change at all (a red main, something this bare worktree
         # lacks) would "fail alone" for whichever change is tried first: then running it alone tells nothing.
-        if _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0] not in ("pass", "missing"):
+        on_plain_main = _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0]
+        if on_plain_main not in ("pass", "missing"):
+            if main_red is not None and on_plain_main == "fail" and _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0] == "fail":
+                main_red.append(f"{repo_k}/{rel_k}")
             return ""
         for cand in reversed(entries):
             _run(["merge", "--abort"], wt_site, check=False)
@@ -3809,6 +3845,69 @@ def _isolate_sync_gate_culprit(cwd: Path, app: Path, entries: list[dict], repo_k
                 _run(["worktree", "remove", "--force", str(wt)], repo, check=False, timeout=120)
         shutil.rmtree(tmp_root, ignore_errors=True)
     return ""
+
+
+def _set_gate_aside(batch: dict, label: str, *, key: str, sig: str, ids: list[str], how: str, say) -> bool:
+    """A sync_app.py gate failed twice on unchanged main, so it says nothing about the changes that wait. When it is
+    one of the few gates that may wait (build/gates_set_aside.py: screen layout only; money, data, sign-in, names,
+    translations and the release tooling's own checks never are) it is set aside: sync_app.py does not run it, for 48
+    hours at most or until it passes on main again (_recheck_gates_set_aside), and the line carries on. True = set
+    aside. False = this gate never waits, or the record could not be written: the caller holds the line as before."""
+    if not GSA.may_set_aside(label):
+        return False
+    base = batch.get("base") or {}
+    try:
+        entry = GSA.add(label, why=f"failed twice on unchanged main ({how})", by=str(batch.get("holder") or ""),
+                        main={"app": base.get("app"), "site": base.get("site")})
+    except (OSError, ValueError, TypeError):
+        return False
+    if not entry:
+        return False
+    say(f"[drive] {label} fails on main itself ({how}) and is a screen-layout gate that may wait: SET ASIDE, not run until "
+        f"it passes on main again ({entry['until']} at the latest). No change was left out. The owner should know: "
+        "status and the batch log name it.")
+    _log_event("gate_set_aside", batch, key=key, sig=sig, ids=ids, gate=label, until=entry["until"])
+    return True
+
+
+def _recheck_gates_set_aside(cwd: Path, app: Path, say) -> None:
+    """Before a batch is led: every gate that is set aside is tried on plain origin/main again once a main has moved
+    since it was last tried there (a fix may have landed). It passes: it is taken out and runs in every sync again.
+    It still fails: it stays set aside, its 48 hours counted from the first time. Never raises: a recheck that cannot
+    run changes nothing."""
+    try:
+        live = GSA.load()
+        if not live:
+            return
+        for repo in (cwd, app):
+            RL._fetch_main(repo)
+        now = {"site": _out(["rev-parse", f"{RL.REMOTE}/main"], cwd), "app": _out(["rev-parse", f"{RL.REMOTE}/main"], app)}
+        due = [g for g, e in live.items() if (e.get("main") or {}) != now]
+        if not due:
+            return
+    except (RL.LockError, OSError, ValueError, subprocess.SubprocessError):
+        return
+    tmp_root = Path(tempfile.mkdtemp(prefix="isabi-set-aside-"))
+    wt_site, wt_app = tmp_root / "isabi", tmp_root / "isabi-app"
+    try:
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"], cwd, check=True, timeout=180)
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"], app, check=True, timeout=180)
+        for gate_id in due:
+            repo_k, _sep, rel_k = gate_id.partition("/")
+            verdict = _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0]
+            if verdict in ("pass", "missing"):
+                GSA.remove(gate_id)
+                say(f"[drive] {gate_id} passes on main again: no longer set aside, it runs in every sync from now on")
+                _log_event("gate_back", {"holder": "", "entries": []}, gate=gate_id)
+            elif verdict == "fail":
+                GSA.add(gate_id, why=live[gate_id].get("why") or "", by=live[gate_id].get("by") or "", main=now)
+    except (RL.LockError, OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return
+    finally:
+        for repo, wt in ((cwd, wt_site), (app, wt_app)):
+            if wt.exists():
+                _run(["worktree", "remove", "--force", str(wt)], repo, check=False, timeout=120)
+        shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def _pick_peel(units: list[list[dict]]) -> list[list[dict]]:
@@ -4046,9 +4145,15 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
 
     # Only a gate seen to fail by itself on the batch: one that fails inside sync_app.py alone says nothing by itself.
     if gate and alone_fails and gate[1] not in _NON_ISOLATABLE_GATES and len(entries) > 1:
-        iso_id = _isolate_sync_gate_culprit(cwd, app, entries, gate[0], gate[1])
+        main_red: list[str] = []
+        iso_id = _isolate_sync_gate_culprit(cwd, app, entries, gate[0], gate[1], main_red=main_red)
         if iso_id:
             return leave_out(iso_id, f"{label} failed (isolated)")
+        if main_red and _set_gate_aside(batch, label, key=key, sig=sig, ids=ids, say=say,
+                                        how="run twice in a clean worktree at origin/main, no waiting change in it"):
+            # The batch is whole and its trees untouched: the step is run again, and sync_app.py leaves the gate out.
+            _write_local_json(cwd, BATCH_FILE, dict(batch, probe={}))
+            return "again", ""
     units = _share_groups(cwd, app, entries)
     if len(units) == 1:
         if speed:
@@ -4063,6 +4168,10 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
             return leave_out(units[0][-1]["id"], f"{label} failed{how}")
         base = batch.get("base") or {}
         mark = {"sig": sig, "label": label, "at": RL._iso(RL._now()), "site": base.get("site"), "app": base.get("app")}
+        if on_main == "fail" and gate and _set_gate_aside(batch, label, key=key, sig=sig, ids=ids, say=say,
+                                                          how="run twice in this worktree with no waiting change in the tree"):
+            abort(cwd, quiet=True)  # the trees are main, not the batch (_check_on_main): it goes back and is led again
+            return "next", ""
         if on_main == "fail":
             _write_local_json(cwd, MAIN_RED_FILE, mark)
             _log_event("main_red", batch, key=key, sig=sig, ids=ids)
@@ -4176,6 +4285,8 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     return "HELD", (f"{len(waiting)} waiting, none can be led now: held changes (each failed a shared check "
                                     "twice with nothing to compare it with; nobody was left out; see status) and any change "
                                     f"built on one wait until another change joins, or {until} at the latest. {tally()}.")
+                if auto_drop:
+                    _recheck_gates_set_aside(cwd, app, say)
                 red = _main_red_note(cwd, app) if auto_drop else ""
                 if red:
                     return "FAILED", f"{red} {len(waiting)} waiting; {tally()}."
@@ -4282,12 +4393,16 @@ def status(cwd: Path = ISABI_ROOT) -> dict:
             if bar is not None:
                 already[e["id"]] = bar
     return {"lock": lock if lock_sha else None, "held_here": bool(lock_sha) and RL.held_by_me(lock, cwd),
-            "line": [_pub(e) for e in line], "leading": _local_json(cwd, BATCH_FILE) or None, "alreadyLive": already}
+            "line": [_pub(e) for e in line], "leading": _local_json(cwd, BATCH_FILE) or None, "alreadyLive": already,
+            "gatesSetAside": GSA.load()}
 
 
 def _print_status(st: dict) -> None:
     lock = st["lock"]
     print(f"Release lock: {RL.describe(lock) if lock else 'free'}{' (this worktree)' if st['held_here'] else ''}")
+    for gate_id, e in sorted((st.get("gatesSetAside") or {}).items()):
+        print(f"GATE SET ASIDE on this PC (not run in a release): {gate_id}, since {e.get('since')}: {e.get('why') or 'no note'}. "
+              f"Back when it passes on main again, {e.get('until')} at the latest.")
     line = st["line"]
     if not line:
         print("Line: empty.")
