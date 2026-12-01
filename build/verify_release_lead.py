@@ -1770,11 +1770,11 @@ def main() -> int:  # noqa: PLR0915
                 SA.APP_SRC_ROOT, SA.ISABI_ROOT = sa_roots
             check(t_clean == (False, False) and t_release_only == (False, False) and t_back == (False, False),
                   "sync_app.py reads clean trees as untouched, also with only what a release itself writes there "
-                  "(app/, deployed_shell.js, compiled Python)", f"{t_clean} {t_release_only} {t_back}")
+                  f"(app/, deployed_shell.js, compiled Python) [{t_clean} {t_release_only} {t_back}]")
             check(t_untracked == (True, True) and t_edit == (True, True) and t_site_edit == (True, True) and t_moved == (True, True)
                   and t_app_dir_in_app == (True, True),
                   "and as touched for a file git does not know, an edit in either tree, and a file moved into app/: the same "
-                  "answer as release_batch.py in every state", f"{t_untracked} {t_edit} {t_site_edit} {t_moved}")
+                  f"answer as release_batch.py in every state [{t_untracked} {t_edit} {t_site_edit} {t_moved} {t_app_dir_in_app}]")
             check(t_no_git is True and t_missing is True, "a tree git cannot read counts as touched")
             check(bool(RB._trees_key(D, D_app)[0]), "(the trees are clean again after these checks)")
             st_ew, _m, _o = driven()
