@@ -187,8 +187,27 @@ def main() -> int:  # noqa: PLR0915
         check(post.count("_run_gate(") == 2 and "keep_pass" not in post and "verify_deployed_shell.py" in post
               and "verify_min_shell_parity.py" in post,
               "the two gates on the synced bundle are run without keep_pass: they read what this very run wrote")
-        check(src.count("keep_pass=True") == 3,
+        check(src.count("keep_pass=True") == 1 and src.count("keep_pass=keeps(repo, rel)") == 2,
               "keep_pass is asked for in three places only: the gates run one by one, the gates run in the pool, the speed gate")
+        # ...and the same two gates' earlier runs, among RELEASE_GATES before the copy, are never kept either
+        bundle = [(r, rel, "python") for r, rel in sa.POST_SYNC_ONLY_GATES]
+        check(len(bundle) == 2 and all(g in real_gates for g in bundle),
+              "the two gates on the bundle are also in RELEASE_GATES (they run before the copy too)")
+        sa.RELEASE_GATES = [G_B, *bundle]
+        with open(in_f, "w", encoding="utf-8") as fh:
+            json.dump({"v": 1, "gates": {f"{r}/{rel}": {"at": iso(NOW), "secs": 2.0} for r, rel, _i in [G_B, *bundle]}}, fh)
+        os.environ[sa.SYNC_JOBS_ENV] = "1"
+        tel = {"syncTiers": {}, "gateSecs": {}}
+        _r, stopped, _o, _e = run(sa.run_release_gates, sync_in_progress=True, telemetry=tel, in_file=in_f, out_file=out_f)
+        ran_serial = sorted(c.split()[0] for c in calls)
+        os.environ[sa.SYNC_JOBS_ENV] = "4"
+        _r, stopped4, _o, _e = run(sa.run_release_gates, sync_in_progress=True, telemetry=tel, in_file=in_f, out_file=out_f)
+        ran_pool = sorted(c.split()[0] for c in calls)
+        sa.RELEASE_GATES = real_gates
+        want_ran = sorted(os.path.basename(rel) for _r2, rel, _i in bundle)
+        check(not stopped and not stopped4 and ran_serial == want_ran and ran_pool == want_ran and tel.get("keptGates") == [ID_B]
+              and not os.path.exists(out_f),
+              "run before the copy, one by one or in the pool, they run whatever is kept for them and are not written")
 
         # 6. set aside wins over kept
         may = sorted(gsa.MAY_SET_ASIDE)[0]
@@ -260,6 +279,58 @@ def main() -> int:  # noqa: PLR0915
         check((ID_A in w) == (ID_A in (tel.get("flakyGates") or [])),
               "a gate that failed once is written only if its second run passed")
         outcomes.clear()
+        os.remove(out_f)
+        outcomes["verify_sync_gate_passes.py"] = [1, 0]
+        tel = {"syncTiers": {}, "gateSecs": {}}
+        res, stopped, out, _e = run(sa._run_gate, *G_A, 600, "--skip-release-gates", telemetry=tel, out_file=out_f, keep_pass=True)
+        check(res is not None and res.get("flaky") and not stopped and len(calls) == 2 and list(written(out_f)) == [ID_A]
+              and tel.get("flakyGates") == [ID_A],
+              "by itself: a gate that fails once and passes its second run is written once, as passed")
+        outcomes.clear()
+        os.remove(out_f)
+
+        # 11. the file says whether both trees were untouched at every pass (for a file left by a killed sync)
+        def doc_of(path: str) -> dict:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+
+        real_touched = sa._trees_touched
+        seen_touched: list[bool] = []
+        answers = [False, True, False]
+
+        def fake_touched() -> bool:
+            seen_touched.append(True)
+            return answers.pop(0)
+
+        sa._trees_touched = fake_touched
+        try:
+            sa.RELEASE_GATES = [G_A, G_B, G_C]
+            os.environ[sa.SYNC_JOBS_ENV] = "1"
+            marks: list[object] = []
+            real_note = sa._note_gate_pass
+
+            def noting(key: str, secs: float) -> None:
+                real_note(key, secs)
+                marks.append(doc_of(out_f).get("clean"))
+
+            sa._note_gate_pass = noting
+            try:
+                _r, stopped, _o, _e = run(sa.run_release_gates, sync_in_progress=True, telemetry={"syncTiers": {}, "gateSecs": {}}, out_file=out_f)
+            finally:
+                sa._note_gate_pass = real_note
+        finally:
+            sa._trees_touched = real_touched
+            sa.RELEASE_GATES = real_gates
+        check(not stopped and marks == [True, False, False] and len(seen_touched) == 2 and len(written(out_f)) == 3,
+              "the file is marked clean while both trees are untouched, and not clean from the first pass that finds one "
+              "touched (it is not asked again after that)")
+        os.remove(out_f)
+        src_t = src[src.index("def _trees_touched"):src.index("_GATE_PASSES_CLEAN = ")]
+        check('"--no-optional-locks"' in src_t and "_ORIG_SUBPROCESS_RUN(" in src_t and '"--untracked-files=all"' in src_t
+              and 'startswith("app/")' in src_t and "deployed_shell.js" in src_t and "__pycache__/" in src_t,
+              "the trees are read as release_batch.py reads them (unknown files count; app/, deployed_shell.js and compiled "
+              "Python do not), without taking git's lock")
+        check(real_touched() in (True, False), "and the real read answers on this checkout")
     finally:
         sa.subprocess.run = real_run
         sa.RELEASE_GATES = real_gates

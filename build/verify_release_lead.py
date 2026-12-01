@@ -668,6 +668,33 @@ def main() -> int:  # noqa: PLR0915
         )
         quiet(RB.abort, D)
         quiet(RB.leave, S[0], e_dep2["id"])
+        # The same for a push that fails once (a network blip): run on, and nothing before it runs again.
+        e_psh = join(1, "ad_push")
+        tick()
+        fail["push:site"] = 1
+        n_psh = len(calls)
+        (st_psh, _msg_psh), _out_psh = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True)
+        fail.clear()
+        check(
+            st_psh == "EMPTY" and V.entry(S[0], e_psh["id"]).get("state") == "shipped" and keys(n_psh).count("push:site") == 2
+            and keys(n_psh).count("push:app") == 1 and keys(n_psh).count("deploy") == 1 and keys(n_psh).count("sync") == 1,
+            "drive --auto-drop: a batch that stops at a push is run on once from that push: no second deploy, no second sync",
+        )
+        # A deploy step that failed may have uploaded before it failed: if the lock is then lost, the record is not
+        # cleared as "before it deployed" (live may be ahead of main; a person looks).
+        e_dl = join(1, "ad_deploy_lost")
+        tick()
+        fail["deploy"] = 1
+        (st_dl1, _m), _o = said(RB.lead, D, holder="driver")
+        fail.clear()
+        quiet(RL.release, D, force=True)
+        (st_dl2, msg_dl2), _o = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True, wait_s=0)
+        check(st_dl1 == "FAILED" and st_dl2 == "FAILED" and "deployed from here and not pushed" in msg_dl2
+              and bool(RB._local_json(D, RB.BATCH_FILE)),
+              "a batch whose deploy step failed and whose lock is gone is not cleared as never deployed")
+        quiet(RB.abort, D)
+        RB._write_local_json(D, RB.LEAD_FILE, None)
+        quiet(RB.leave, S[0], e_dl["id"])
         check(RB.POST_COMMIT_STEPS == ("deploy", "push") and RB.POST_COMMIT_RERUNS_PER_BATCH == 1
               and not set(RB.POST_COMMIT_STEPS) & set(RB.PRE_DEPLOY_STEPS),
               "only the deploy and the pushes are run on by drive, once: no step that judges a change is among them")
@@ -2041,9 +2068,21 @@ def main() -> int:  # noqa: PLR0915
                   "a sync that stops keeps the gates that had passed on these trees (only names of checks under build/), "
                   "and the file sync_app.py wrote is gone")
             # the leader died before it could take the file in (a PC stop): the next run finds it by the trees' name
+            # It is taken only when sync_app.py marked it "clean" (both trees untouched at every pass it wrote): nobody
+            # read the trees when that sync ended.
             left_gp = pathlib.Path(sync_seen[0]["out"])
-            left_gp.write_text(store_gp.read_text(encoding="utf-8"), encoding="utf-8")
+            left_doc = json.loads(store_gp.read_text(encoding="utf-8"))
             store_gp.unlink()
+            for mark in ({"clean": False}, {}):
+                left_gp.write_text(json.dumps({"v": 1, **mark, "gates": left_doc["gates"]}), encoding="utf-8")
+                n_left = RB._merge_gate_passes(D, D_app, gp_key, left_doc["trees"], left_gp, left_over=True)
+                check(n_left == 0 and not store_gp.exists() and not left_gp.exists(),
+                      f"a file left by a killed sync that is {'marked touched' if mark else 'not marked clean'} is thrown away, not kept")
+            left_gp.write_text(json.dumps({"v": 1, "clean": True, "gates": {**left_doc["gates"], G2: {"at": "2026-12-01T10:00:00", "secs": 1}}}),
+                               encoding="utf-8")
+            check(sorted(RB._fresh_gate_passes(json.loads(left_gp.read_text(encoding="utf-8")))) == [G1],
+                  "a pass dated without a zone is read as UTC (here: long ago), never an error")
+            left_gp.write_text(json.dumps({"v": 1, "clean": True, "gates": left_doc["gates"]}), encoding="utf-8")
             st_g2, out_g2 = lead_with(sync_with_passes)
             check(st_g2 == "SHIPPED" and V.entry(S[0], tgp["id"]).get("state") == "shipped" and sync_seen[1]["kept"] == [G1]
                   and gate_files().get(store_gp.name) == sorted([G1, G2]) and "1 gate of sync_app.py not run again" in out_g2
@@ -2072,6 +2111,54 @@ def main() -> int:  # noqa: PLR0915
             check(st_gf == "SHIPPED" and V.entry(S[0], tgb["id"]).get("state") == "shipped"
                   and sync_seen[0]["in"] is None and bool(sync_seen[0]["out"]),
                   "lead --from sync runs every gate of the step again (nothing kept is left out), and still records what passes")
+
+            # a step before the sync wrote into a tracked file: the trees are read again right before the sync, and it
+            # is given neither file (nothing is kept from it, and nothing kept for the trees as they were is left out)
+            change(1, "gp_e")
+            tge = joined(1, "gp_e", no_ticket="the main suite runs in the batch in this check")
+
+            def boot_writes_a_file(unit, log, env, cwd):
+                rc = sync_with_passes(unit, log, env, cwd)
+                if unit["key"] == "main:boot":
+                    put(cwd.parent / "isabi-app" / "js" / "app.js", V.APP_JS + "// written by the start-up suite\n")
+                return rc
+
+            sync_seen.clear()
+            sync_plan[:] = [{"passes": [G1]}]
+            st_ge, _o = lead_with(boot_writes_a_file, holder="driver")
+            git(D_app, "checkout", "-q", "--", "js/app.js")
+            check(st_ge == "FAILED" and len(sync_seen) == 1 and sync_seen[0]["in"] is None and sync_seen[0]["out"] is None,
+                  "when a step before the sync changed a tracked file, the sync is given neither file")
+            quiet(RB.abort, D)
+            quiet(RB.leave, S[0], tge["id"])
+
+            # a failed check is being tried without some changes (set aside): the sync runs every gate, kept or not
+            change(1, "gp_f")
+            pre(1, "gp_f")
+            tgf = joined(1, "gp_f")
+            sync_plan[:] = [{"passes": [G1], "fail": True}, {"passes": [G2], "fail": True}]
+            lead_with(sync_with_passes, holder="driver")
+            bf_gf = RL.git_dir(D) / RB.BATCH_FILE
+            doc_gf = json.loads(bf_gf.read_text(encoding="utf-8"))
+            doc_gf["probe"] = {"sig": "sync:isabi/build/verify_three.py", "label": "isabi/build/verify_three.py", "peeled": [{"id": "set-aside-in-this-check"}]}
+            bf_gf.write_text(json.dumps(doc_gf), encoding="utf-8")
+            sync_seen.clear()
+            st_gf2, _o = lead_with(sync_with_passes)
+            check(st_gf2 == "FAILED" and bool(RB._kept_gate_count(RB._trees_key(D, D_app)[0])) and len(sync_seen) == 1
+                  and sync_seen[0]["in"] is None and bool(sync_seen[0]["out"]),
+                  "while a failed check is tried with changes set aside, no kept gate is left out of the sync")
+            quiet(RB.abort, D)
+            quiet(RB.leave, S[0], tgf["id"])
+
+            # the shell's own environment never names the two files
+            os.environ[RB.GATE_PASSES_IN_ENV], os.environ[RB.GATE_PASSES_OUT_ENV] = str(tmp / "from-the-shell-in.json"), str(tmp / "from-the-shell-out.json")
+            try:
+                env_gp = RB._lead_env("driver")
+            finally:
+                os.environ.pop(RB.GATE_PASSES_IN_ENV, None)
+                os.environ.pop(RB.GATE_PASSES_OUT_ENV, None)
+            check(RB.GATE_PASSES_IN_ENV not in env_gp and RB.GATE_PASSES_OUT_ENV not in env_gp,
+                  "a file named in the shell that runs lead is not handed to its steps: only lead names them, per sync")
 
             # an old pass is not reused, and passes are off with the rest
             change(1, "gp_c")

@@ -3331,6 +3331,8 @@ def _fresh_gate_passes(doc: dict) -> dict[str, dict]:
         at = RL._parse_iso(str(v.get("at") or ""))
         if at is None:
             continue
+        if at.tzinfo is None:   # written without a zone: read as UTC, never an error (the file may be hand-edited)
+            at = at.replace(tzinfo=dt.timezone.utc)
         age_h = (RL._now() - at).total_seconds() / 3600
         secs = v.get("secs")
         if -(5 / 60) <= age_h <= PASS_MAX_AGE_H:
@@ -3338,12 +3340,18 @@ def _fresh_gate_passes(doc: dict) -> dict[str, dict]:
     return out
 
 
-def _merge_gate_passes(cwd: Path, app: Path, key: str, trees: dict, new_file: Path) -> int:
+def _merge_gate_passes(cwd: Path, app: Path, key: str, trees: dict, new_file: Path, *, left_over: bool = False) -> int:
     """Add the gate passes a sync_app.py run wrote in `new_file` to what is kept for these trees; `new_file` is
     removed either way. Nothing is added when the trees are no longer the ones the key names (a gate wrote into them,
-    or they hold changes): what ran after that ran on other contents. Returns how many were added. Never raises."""
+    or they hold changes): what ran after that ran on other contents. `left_over`: the file is from a sync that was
+    killed, so nobody read the trees when it ended; it is taken only if sync_app.py itself found both trees
+    untouched at every pass it wrote ("clean": true). Returns how many were added. Never raises."""
     try:
-        new = _fresh_gate_passes(_read_json_file(new_file))
+        try:
+            doc = _read_json_file(new_file)
+            new = _fresh_gate_passes(doc) if (not left_over or doc.get("clean") is True) else {}
+        except (TypeError, ValueError, OverflowError):
+            new = {}
     finally:
         try:
             new_file.unlink(missing_ok=True)
@@ -3358,9 +3366,17 @@ def _merge_gate_passes(cwd: Path, app: Path, key: str, trees: dict, new_file: Pa
         have = _fresh_gate_passes(_read_json_file(path))
         have.update(new)
         _write_json_atomic(path, {"v": GATE_PASSES_V, "key": key, "trees": trees, "gates": have})
-    except (OSError, BatchError):
+    except (OSError, BatchError, TypeError, ValueError, OverflowError):
         return 0
     return len(new)
+
+
+def _kept_gate_count(key: str) -> int:
+    """How many gate passes are kept, and still fresh, for these trees. Never raises."""
+    try:
+        return len(_fresh_gate_passes(_read_json_file(_gate_passes_path(key)))) if key else 0
+    except (OSError, TypeError, ValueError, OverflowError):
+        return 0
 
 
 def _read_sync_kept(path: Path) -> int:
@@ -4135,6 +4151,9 @@ def _lead_env(holder: str) -> dict:
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
                # The release leader's suites take this PC's browser slot next (isabi-app build/_browser_slot.mjs).
                ISABI_BROWSER_SLOT_PRIORITY="leader", ISABI_RELEASE_HOLDER=str(holder or ""))
+    # The two files of kept gate passes are named by lead for one sync step only, never taken from the shell.
+    env.pop(GATE_PASSES_IN_ENV, None)
+    env.pop(GATE_PASSES_OUT_ENV, None)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault(LEAD_GATE_TIMEOUT_ENV, str(LEAD_GATE_TIMEOUT_S))
     return env
@@ -4387,6 +4406,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 ok, note = False, str(exc)
             sync_tel: Path | None = None
             gate_passes_out: Path | None = None
+            gates_offered = 0   # kept gate passes sync_app.py was told of for this run
             unit_env = env
             if key == "sync":
                 sync_tel = logs / f"{tag}-{i:02d}-sync-telemetry.json"
@@ -4401,10 +4421,11 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     # theirs: it is taken in first. Gates kept for these trees are not run again, except where the
                     # leader asked for this very step (--from) or a failed check is being tried (changes set aside).
                     gate_passes_out = logs / f"sync-gate-passes-{tkey[:16]}.json"
-                    _merge_gate_passes(cwd, app, tkey, trees, gate_passes_out)
+                    _merge_gate_passes(cwd, app, tkey, trees, gate_passes_out, left_over=True)
                     unit_env = {**unit_env, GATE_PASSES_OUT_ENV: str(gate_passes_out)}
                     if not from_step and not (batch.get("probe") or {}).get("peeled"):
                         unit_env[GATE_PASSES_IN_ENV] = str(_gate_passes_path(tkey))
+                        gates_offered = _kept_gate_count(tkey)
             rc = 0
             while ok:
                 rc = _lead_exec(unit, log, unit_env, cwd)
@@ -4424,7 +4445,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 st["gateSecsTop"] = s_top
                 for note_key in ("flakyGates", "setAsideGates"):
                     st[note_key] = s_notes.get(note_key) or []
-                st["keptGates"] = s_kept
+                # What sync_app.py says it left out; if its note could not be read, what it was told of counts: a
+                # sync that may have left gates out is never kept as a pass of the whole step.
+                st["keptGates"] = s_kept or gates_offered
                 if st["flakyGates"]:
                     say(f"[lead] unsteady: {', '.join(st['flakyGates'])} failed once and passed when run again (see the sync log)")
                 if st["setAsideGates"]:
@@ -5117,8 +5140,12 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                         return "FAILED", (f"batch {lost_name} on record here still has its release lock ({RL.describe(lock)}), "
                                           "but this worktree no longer holds the lock's token. Wait for the lock to run out, "
                                           f"or release it by hand (release_lock.py release --force), then run abort here. {tally()}.")
-                    led_done = (led.get("done") or []) if led.get("lockId") == lost.get("lockId") else []
-                    if "deploy" in led_done and "push:site" not in led_done:
+                    same_led = led.get("lockId") == lost.get("lockId")
+                    led_done = (led.get("done") or []) if same_led else []
+                    # A deploy step that failed may have failed after its upload (the live check runs last): the
+                    # bundle can be live then, though the step is not among the done ones.
+                    deploy_tried = same_led and any(isinstance(f, dict) and f.get("key") == "deploy" for f in led.get("failed") or [])
+                    if ("deploy" in led_done or deploy_tried) and "push:site" not in led_done:
                         # Deployed and not (all) pushed. Once push:site is done everything is on main and only `done`
                         # was missing: that record is safe to clear.
                         return "FAILED", (f"this worktree has batch {lost_name} on record, deployed from here and not pushed, "

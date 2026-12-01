@@ -493,17 +493,60 @@ def _kept_gate_passes() -> dict[str, dict]:
         return _GATE_PASSES_KEPT
 
 
+def _trees_touched() -> bool:
+    """Does either tree hold a change, or a file git does not know, beyond what a release itself writes (the same
+    exclusions as release_batch.py _key_dirty: compiled Python files anywhere, app/ and deployed_shell.js in isabi)?
+    True too when git cannot say. Read with git's own lock left alone: gates run git in these trees meanwhile."""
+    for root, site in ((APP_SRC_ROOT, False), (ISABI_ROOT, True)):
+        try:
+            r = _ORIG_SUBPROCESS_RUN(["git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all"],
+                                     cwd=root, capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if r.returncode != 0:
+            return True
+        parts = r.stdout.decode("utf-8", errors="replace").split("\0")
+        i = 0
+        while i < len(parts):
+            ent = parts[i]
+            i += 1
+            if len(ent) < 4:   # noqa: PLR2004
+                continue
+            paths = [ent[3:]]
+            if ent[0] in "RC" or ent[1] in "RC":   # a rename or copy is followed by its old path
+                if i < len(parts) and parts[i]:
+                    paths.append(parts[i])
+                i += 1
+            for path in paths:
+                path = path.replace("\\", "/")
+                if "__pycache__/" in path or path.endswith(".pyc"):
+                    continue
+                if site and (path == "functions/_lib/deployed_shell.js" or path.startswith("app/")):
+                    continue
+                return True
+    return False
+
+
+_GATE_PASSES_CLEAN = {"clean": True}   # False from the first pass that found a tree touched, for the rest of the run
+
+
 def _note_gate_pass(key: str, secs: float) -> None:
-    """A gate passed in this run: written at once to GATE_PASSES_OUT_ENV (whole file, atomically). Best effort."""
+    """A gate passed in this run: written at once to GATE_PASSES_OUT_ENV (whole file, atomically). Best effort.
+    The file also says whether both trees were still untouched at every pass so far ("clean"): the leader reads the
+    trees itself when a sync ends, but a file left by a sync that was killed has only this to vouch for it, and a
+    gate that passed after another gate wrote into a tracked file passed on other contents."""
     out_path = (os.environ.get(GATE_PASSES_OUT_ENV) or "").strip()
     if not out_path:
         return
     with _GATE_PASS_LOCK:
+        if _GATE_PASSES_CLEAN["clean"] and _trees_touched():
+            _GATE_PASSES_CLEAN["clean"] = False
         _GATE_PASSES_NEW[key] = {"at": _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"), "secs": round(float(secs), 1)}
         tmp = f"{out_path}.tmp-{os.getpid()}"
         try:
             with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump({"v": GATE_PASSES_V, "gates": _GATE_PASSES_NEW}, fh, ensure_ascii=False, indent=1, sort_keys=True)
+                json.dump({"v": GATE_PASSES_V, "clean": _GATE_PASSES_CLEAN["clean"], "gates": _GATE_PASSES_NEW}, fh,
+                          ensure_ascii=False, indent=1, sort_keys=True)
                 fh.write("\n")
             os.replace(tmp, out_path)
         except OSError:
@@ -519,6 +562,7 @@ def _reset_gate_passes() -> None:
     with _GATE_PASS_LOCK:
         _GATE_PASSES_KEPT = None
         _GATE_PASSES_NEW.clear()
+        _GATE_PASSES_CLEAN["clean"] = True
 
 
 def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None,
@@ -773,6 +817,13 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
     for repo, rel, interp in RELEASE_GATES:
         tiers[_gate_tier(repo, rel)].append((repo, rel, interp))
 
+    # The two gates on the synced bundle also run here, before the copy, on the bundle as it stands: never kept, like
+    # their runs after the copy (they read app/, which the trees key leaves out).
+    bundle_gates = set(POST_SYNC_ONLY_GATES)
+
+    def keeps(repo: str, rel: str) -> bool:
+        return (repo, rel) not in bundle_gates
+
     def run_tier(tier_name: str, items: list[tuple[str, str, str]], max_workers: int) -> None:
         if not items:
             return
@@ -781,14 +832,14 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             if max_workers <= 1 or len(items) == 1:
                 for repo, rel, interp in items:
                     _run_gate(repo, rel, interp, timeout_s, "--skip-release-gates", extra_env=gate_extra,
-                              telemetry=telemetry, observed_pass=observed_pass, keep_pass=True)
+                              telemetry=telemetry, observed_pass=observed_pass, keep_pass=keeps(repo, rel))
                 return
             ordered = sorted(enumerate(items), key=lambda p: (-hints.get(f"{p[1][0]}/{p[1][1]}", 0.0), p[0]))
             tier_stop = threading.Event()   # one gate of the tier failed for good: the others skip their second run
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
                 fut_to_idx = {
                     pool.submit(_exec_gate_retrying, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra,
-                                tier_stop, keep_pass=True): idx
+                                tier_stop, keep_pass=keeps(repo, rel)): idx
                     for idx, (repo, rel, interp) in ordered
                 }
                 results: list[dict | None] = [None] * len(items)
