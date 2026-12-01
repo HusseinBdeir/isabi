@@ -456,10 +456,13 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     tail = (chk.stdout.strip().splitlines() or ["(no output)"])[-1]
     if chk.returncode != 0:
         errs = [f"ERROR: release gate {repo}/{rel} failed (exit {chk.returncode}, {elapsed:.1f}s) in sync_app.py!"]
+        # The heading above is the one line that names the failed gate (release_batch.py reads the newest
+        # "ERROR: release gate ... failed" of a sync log). A gate that prints such a line of its own must not be read
+        # in its place, so the gate's output is shown with that prefix lower-case.
         if chk.stdout:
-            errs.append(chk.stdout[-6000:])
+            errs.append(chk.stdout[-6000:].replace("ERROR: release gate", "error: release gate"))
         if chk.stderr:
-            errs.append(chk.stderr[-3000:])
+            errs.append(chk.stderr[-3000:].replace("ERROR: release gate", "error: release gate"))
         return {"ok": False, "rc": chk.returncode or 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
     out_lines = [f"OK: release gate {repo}/{rel} ({elapsed:.1f}s): {tail}"]
     if show_warnings:
@@ -468,13 +471,16 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     return {"ok": True, "rc": 0, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": out_lines, "stderr_lines": []}
 
 
-# A release gate that fails is run once more, by itself, before it stops the sync (owner 2026-12-01). Measured on the
-# batches of 2026-12-01: verify_seat_preview_resume.mjs failed three sync runs in a row on three different checks (twice
-# with its local test server giving no answer), and each failure threw away the 60 gates that had passed before it and
-# 6 to 9 minutes of the release lock. A gate that passes the second time is reported (WARN line, "flakyGates" in the
-# telemetry) and never counted against a change; one that fails both times stops the sync as before.
+# A release gate that fails is run once more before it stops the sync (owner 2026-12-01). Measured on the batches of
+# 2026-12-01: verify_seat_preview_resume.mjs failed three sync runs in a row on three different checks (twice with its
+# local test server giving no answer), and each failure threw away the 60 gates that had passed before it and 6 to 9
+# minutes of the release lock. A gate that passes the second time is reported (a WARN with the end of the first run's
+# output, "flakyGates" in the telemetry) and never counted against a change; one that fails both times stops the sync
+# as before. Second runs go one at a time, but not alone: the other gates of a parallel tier keep running beside them.
 GATE_RETRY_ENV = "ISABI_GATE_RETRIES"   # second runs a failed gate gets: 1 by default, 0 switches it off
 GATE_RETRY_MAX_FIRST_S = 300            # a gate whose failed run took longer than this is not run again
+GATE_RETRY_MIN_SECOND_S = 600           # the second run's own limit: this, or three times the first run if longer
+GATE_RETRY_QUOTED_LINES = 5             # how much of the first run's output the WARN keeps
 _GATE_RETRY_LOCK = threading.Lock()     # second runs go one at a time, also out of a parallel tier
 
 
@@ -487,30 +493,49 @@ def gate_retries() -> int:
     return 1 if n >= 1 else 0
 
 
+def _quote_first_run(first_lines: list[str]) -> tuple[str, list[str]]:
+    """The first run's heading and the end of its output, safe to print: no line of it can be read as "ERROR: release
+    gate ... failed" (release_batch.py _extract_failed_sync_gate takes the newest such line of a sync log for the gate
+    that stopped it), whatever the gate itself printed."""
+    def tame(text: str) -> str:
+        return text.replace("ERROR:", "error:").rstrip()[:300]
+
+    head = tame(first_lines[0].splitlines()[0]).replace("error: ", "", 1).strip() if first_lines else "no output"
+    body = [ln for part in first_lines[1:] for ln in part.splitlines() if ln.strip()]
+    return head, [tame(ln) for ln in body[-GATE_RETRY_QUOTED_LINES:]]
+
+
 def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False,
-                        extra_env: dict[str, str] | None = None) -> dict:
-    """_exec_gate, and one more run of a gate that failed. The result is the second run's, marked "retried"."""
+                        extra_env: dict[str, str] | None = None, stop: threading.Event | None = None) -> dict:
+    """_exec_gate, and one more run of a gate that failed. The result is the second run's, marked "retried".
+    `stop`: shared by the gates of one parallel tier. It is set as soon as one of them has failed for good, and a gate
+    that finds it set gives its first result back: the sync is stopping, a second run could only hold the lock longer."""
     res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
-    if res.get("ok") or res.get("skipped") or res.get("no_retry") or gate_retries() <= 0:
+    if res.get("ok") or res.get("skipped"):
         return res
     first_secs = float(res.get("secs") or 0.0)
-    if first_secs > GATE_RETRY_MAX_FIRST_S:
+    if res.get("no_retry") or gate_retries() <= 0 or first_secs > GATE_RETRY_MAX_FIRST_S or (stop is not None and stop.is_set()):
+        if stop is not None:
+            stop.set()
         return res
     first_lines = [str(x) for x in (res.get("stderr_lines") or []) if str(x).strip()]
-    # Quoted without its "ERROR:" so that a reader of the log (release_batch.py _extract_failed_sync_gate) never takes
-    # the first run of a gate that went on to pass for the failure that stopped a later sync.
-    first_head = (first_lines[0].splitlines()[0] if first_lines else "no output").replace("ERROR: ", "", 1).strip()
+    first_head, first_tail = _quote_first_run(first_lines)
+    second_timeout = int(min(timeout_s, max(GATE_RETRY_MIN_SECOND_S, 3 * first_secs)))
     with _GATE_RETRY_LOCK:
-        again = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+        if stop is not None and stop.is_set():   # another gate failed for good while this one waited its turn
+            return res
+        again = _exec_gate(repo, rel, interp, second_timeout, skip_hint, show_warnings=show_warnings, extra_env=extra_env)
+        if not again.get("ok") and stop is not None:
+            stop.set()
     again["retried"] = True
     again["first_secs"] = first_secs
     if again.get("ok"):
         again["flaky"] = True
         again["stdout_lines"] = [
             f"WARN: release gate {repo}/{rel} failed once and passed when run again (an unsteady gate, "
-            "not a verdict on the change):",
-            f"  first run: {first_head}",
-        ] + list(again.get("stdout_lines") or [])
+            "not a verdict on the change). Its first run:",
+            f"  | {first_head}",
+        ] + [f"  | {ln}" for ln in first_tail] + list(again.get("stdout_lines") or [])
     else:
         again["stderr_lines"] = list(again.get("stderr_lines") or []) + [
             f"  (second run of {repo}/{rel}; the first run: {first_head})"
@@ -588,9 +613,11 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                               telemetry=telemetry, observed_pass=observed_pass)
                 return
             ordered = sorted(enumerate(items), key=lambda p: (-hints.get(f"{p[1][0]}/{p[1][1]}", 0.0), p[0]))
+            tier_stop = threading.Event()   # one gate of the tier failed for good: the others skip their second run
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
                 fut_to_idx = {
-                    pool.submit(_exec_gate_retrying, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra): idx
+                    pool.submit(_exec_gate_retrying, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra,
+                                tier_stop): idx
                     for idx, (repo, rel, interp) in ordered
                 }
                 results: list[dict | None] = [None] * len(items)
@@ -599,6 +626,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                     res = fut.result()
                     _record_gate_res(telemetry, res, observed_pass)
                     if not res.get("ok"):
+                        tier_stop.set()
                         for pending in fut_to_idx:
                             pending.cancel()
                         _emit_gate_result(res)
