@@ -58,7 +58,31 @@ const wtcSeat = { sub: 'u-wtc', id: 'u-wtc', role: 'Supervisor', companies: ['WT
 const own = mergeWorkSchedulesDocs(prevWs, { companyPolicyDefaults: {
   wtc: { company: 'WTC', updated_at: '2026-12-08T00:00:00.000Z', att_capture: { mode: 'all', people: capNew.people, updated_at: '2026-12-08T00:00:00.000Z' } }
 } }, wtcSeat, true);
-check(own.companyPolicyDefaults.wtc.att_capture.mode === 'all', '8. A seat of the business changes it', JSON.stringify(own.companyPolicyDefaults.wtc));
+check(own.companyPolicyDefaults.wtc.att_capture.mode === 'all', '8. A seat of the business that may void changes it', JSON.stringify(own.companyPolicyDefaults.wtc));
+
+// 9. The change takes machine rows out of attendance (voids) on the next device that may void, so a seat of the
+// business without void rights never changes it, whatever its app sends; its other fields are still taken.
+const emptyChoice = { mode: 'selected', people: {}, updated_at: '2099-01-01T00:00:00.000Z' };
+const entrySeat = { sub: 'u-entry', id: 'u-entry', role: 'Entry', companies: ['WTC'] };
+const customNoVoid = { sub: 'u-cust', id: 'u-cust', role: 'Custom', companies: ['WTC'],
+  custom_perms: { rights: { modify_data: true, modify_text: true, enter_master: true, enter_payroll_jv: true, void_data: false } } };
+for (const [label, seat] of [['an Entry seat', entrySeat], ['a Custom seat with modify rights and no void right', customNoVoid]]) {
+  const r9 = mergeWorkSchedulesDocs(prevWs, { companyPolicyDefaults: {
+    wtc: { company: 'WTC', group_id: 'pkg_z', updated_at: '2099-01-01T00:00:00.000Z', att_capture: emptyChoice }
+  } }, seat, true);
+  const e9 = r9.companyPolicyDefaults.wtc;
+  check(JSON.stringify(e9.att_capture) === JSON.stringify(capNew) && e9.group_id === 'pkg_z', `9. ${label} cannot change who uses the machine (its other fields are taken)`, JSON.stringify(e9));
+}
+const first9 = mergeWorkSchedulesDocs({ shiftTypes: [], policyGroups: [], staffRules: {}, companyPolicyDefaults: { wtc: { company: 'WTC', group_id: 'pkg_a', updated_at: '2026-12-01T00:00:00.000Z' } } },
+  { companyPolicyDefaults: { wtc: { company: 'WTC', group_id: 'pkg_a', updated_at: '2026-12-02T00:00:00.000Z', att_capture: emptyChoice } } }, entrySeat, true);
+check(!first9.companyPolicyDefaults.wtc.att_capture, '10. A seat without void rights cannot store a first choice either', JSON.stringify(first9.companyPolicyDefaults.wtc));
+const customVoid = Object.assign({}, customNoVoid, { sub: 'u-cust2', id: 'u-cust2', custom_perms: { rights: Object.assign({}, customNoVoid.custom_perms.rights, { void_data: true }) } });
+const ok9 = mergeWorkSchedulesDocs(prevWs, { companyPolicyDefaults: {
+  wtc: { company: 'WTC', updated_at: '2099-01-01T00:00:00.000Z', att_capture: emptyChoice }
+} }, customVoid, true);
+check(ok9.companyPolicyDefaults.wtc.att_capture.updated_at === emptyChoice.updated_at, '11. The same Custom seat with the void right changes it', JSON.stringify(ok9.companyPolicyDefaults.wtc.att_capture));
+const sys9 = mergeWorkSchedulesDocs(prevWs, { companyPolicyDefaults: { wtc: { company: 'WTC', updated_at: '2099-01-01T00:00:00.000Z', att_capture: emptyChoice } } }, null, false);
+check(sys9.companyPolicyDefaults.wtc.att_capture.updated_at === emptyChoice.updated_at, '12. A system merge (no session) is not held back', JSON.stringify(sys9.companyPolicyDefaults.wtc.att_capture));
 
 const failed = results.filter(x => !x).length;
 console.log(`\n${failed ? 'FAIL' : 'PASS'}: ${results.length - failed}/${results.length} checks`);

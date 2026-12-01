@@ -5867,6 +5867,17 @@ export function sessionHasPayrollDollars(session) {
   }
 }
 
+// A seat may change who uses the attendance machine only with void rights (the change takes rows out of
+// attendance). No session = a system merge (stored copies), which is allowed.
+export function sessionCanVoid(session) {
+  if (!session) return true;
+  try {
+    return Boolean(getSessionWritePerms(session).voidData);
+  } catch (_) {
+    return false;
+  }
+}
+
 export function sessionIsOwner(session) {
   if (!session) return true;
   try {
@@ -6070,6 +6081,14 @@ export function mergeWorkSchedulesDocs(prevWsRaw, nextWsRaw, session, restrictRl
         const guarded = guardIncomingPerkPostings(storedPp || {}, nv.perk_postings, sessionIsOwner(session), session.__perkStampMs || Date.now(), String((session && (session.name || session.user_id || session.id)) || ''));
         if (guarded !== nv.perk_postings) nvIn = Object.assign({}, nv, { perk_postings: guarded });
       }
+    }
+    // Who uses the attendance machine takes machine rows out of attendance (voids) on the next device that may
+    // void: a seat without void rights never changes it, whatever its app sends (server.py does the same).
+    if (session && Object.prototype.hasOwnProperty.call(nvIn, 'att_capture') && !sessionCanVoid(session)) {
+      const pvCap = mergedDefs[targetKey];
+      nvIn = Object.assign({}, nvIn);
+      if (pvCap && typeof pvCap === 'object' && pvCap.att_capture && typeof pvCap.att_capture === 'object') nvIn.att_capture = pvCap.att_capture;
+      else delete nvIn.att_capture;
     }
     mergedDefs[targetKey] = mergeCompanyPolicyDefaultEntry(mergedDefs[targetKey], nvIn);
   }
