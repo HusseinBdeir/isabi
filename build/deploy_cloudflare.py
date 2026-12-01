@@ -2771,6 +2771,9 @@ def collect_unshipped_version_claims(
                 "is_mine": is_mine,
             })
 
+    # The version of the batch this worktree is releasing under the lock, when it is (release_batch.py take/lead):
+    # see check_shell_version_claims for what that changes.
+    own_batch_ver = None
     if include_lock and fetch:
         import release_lock  # noqa: PLC0415
 
@@ -2778,6 +2781,9 @@ def collect_unshipped_version_claims(
             lock_sha, lock_info = release_lock.read_remote_lock(repo_dir)
         except release_lock.LockError as ex:
             raise RuntimeError(f"Could not inspect release lock for version claims ({ex}).") from ex
+        if (lock_sha and lock_info and release_lock.held_by_me(lock_info, repo_dir)
+                and not release_lock.is_expired(lock_info, 0) and lock_info.get("batch")):
+            own_batch_ver = parse_shell_version(str(lock_info.get("version") or ""))
         if lock_sha and lock_info and not release_lock.held_by_me(lock_info, repo_dir) and not release_lock.is_expired(lock_info, 0):
             lock_ver = parse_shell_version(lock_info.get("version"))
             if lock_ver is not None and (main_ver is None or lock_ver > main_ver):
@@ -2805,6 +2811,7 @@ def collect_unshipped_version_claims(
         "claims": claims,
         "peer_claims": peer_claims,
         "own_claims": own_claims,
+        "own_batch_ver": own_batch_ver,
         "suggested_next": suggest_next_shell_version(main_ver or local_ver, claims),
     }
 
@@ -2880,6 +2887,21 @@ def check_shell_version_claims(
         raise SystemExit(2)
 
     conflicts = [c for c in peer_claims if c["version_tuple"] == local_ver]
+    # A release batch chooses its number under the lock and restamps every change it ships with it, so the number a
+    # waiting branch stamped on itself reserves nothing against the batch. Refusing here cost a batch that had passed
+    # every gate its deploy, and the line eight and a half hours (2026-11-30, v19.6.498 against origin/wt/form-craft).
+    # Only for the batch whose lock this worktree holds and whose number this is; a number another session's lock
+    # carries still refuses, and so does a deploy by hand outside a batch.
+    if conflicts and info.get("own_batch_ver") is not None and info["own_batch_ver"] == local_ver:
+        branch_claims = [c for c in conflicts if c["source"] == "wt"]
+        if branch_claims:
+            bdesc = ", ".join(f"{c['repo']}:{c['ref']} ({c['sha']})" for c in branch_claims)
+            print(
+                f"NOTE: shell version {local_str} is also stamped on unshipped branch(es): {bdesc}. This worktree holds the "
+                f"release lock for the batch released as {local_str}; a batch restamps what it ships, so a branch's own "
+                "number does not stop it."
+            )
+            conflicts = [c for c in conflicts if c["source"] != "wt"]
     if conflicts:
         desc = ", ".join(f"{c['repo']}:{c['ref']} ({c['sha']})" for c in conflicts)
         print(

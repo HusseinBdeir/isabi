@@ -320,6 +320,40 @@ def main() -> int:
                 "case13-stale-gt7d-wt-ignored-fresh-kept",
                 f"refs={refs13}",
             )
+
+            # Case 14 (2026-11-30, v19.6.498 against origin/wt/form-craft): the batch whose lock this worktree holds
+            # is not stopped by the number a waiting branch stamped on itself (a batch restamps what it ships). With
+            # no such lock, a lock with another number, a lock that carries no batch, or another session's lock, the
+            # branch's number still refuses.
+            _commit(my_isabi, {"app/sw.js": _sw("v19.6.361"), "app/js/app.js": "// batch 361\n"}, "batch 361", git_env)
+            rc14, err14 = _expect_exit2(dc.check_shell_version_claims, my_isabi, env=git_env)
+            check(rc14 == 2 and "wt/fresh-361" in err14, "case14-branch-claim-refuses-without-a-batch-lock", err14)
+            orig_read, orig_mine, orig_exp = rl.read_remote_lock, rl.held_by_me, rl.is_expired
+            try:
+                rl.is_expired = lambda info, grace_min=0: False
+
+                def _lock(ver: str, *, batch: bool = True, mine: bool = True) -> None:
+                    info = {"lockId": "lk-14", "holder": "host-driver (test)", "version": ver, "batch": ["e1", "e2"] if batch else []}
+                    rl.read_remote_lock = lambda cwd=None: ("0123456789abcdef", info)
+                    rl.held_by_me = lambda info_, cwd=None: mine
+
+                _lock("v19.6.361")
+                rc14b, out14b = _expect_ok(dc.check_shell_version_claims, my_isabi, env=git_env)
+                check(rc14b == 0 and "restamps" in out14b and "wt/fresh-361" in out14b, "case14b-own-batch-lock-ignores-branch-claim", out14b)
+                _lock("19.6.361")
+                rc14c, _ = _expect_ok(dc.check_shell_version_claims, my_isabi, env=git_env)
+                check(rc14c == 0, "case14c-lock-version-without-v")
+                _lock("v19.6.362")
+                rc14d, err14d = _expect_exit2(dc.check_shell_version_claims, my_isabi, env=git_env)
+                check(rc14d == 2 and "wt/fresh-361" in err14d, "case14d-own-lock-other-number-still-refuses", err14d)
+                _lock("v19.6.361", batch=False)
+                rc14e, err14e = _expect_exit2(dc.check_shell_version_claims, my_isabi, env=git_env)
+                check(rc14e == 2 and "wt/fresh-361" in err14e, "case14e-own-lock-without-a-batch-still-refuses", err14e)
+                _lock("v19.6.361", mine=False)
+                rc14f, err14f = _expect_exit2(dc.check_shell_version_claims, my_isabi, env=git_env)
+                check(rc14f == 2 and "already claimed" in err14f, "case14f-another-sessions-lock-still-refuses", err14f)
+            finally:
+                rl.read_remote_lock, rl.held_by_me, rl.is_expired = orig_read, orig_mine, orig_exp
         finally:
             os.environ.pop("ISABI_VERSION_CLAIMS_NOW_UNIX", None)
 
