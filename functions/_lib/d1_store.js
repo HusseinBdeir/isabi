@@ -5813,6 +5813,24 @@ export function mergeCompanyPolicyDefaultEntry(curRaw, incRaw) {
     bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(curMs) ? curMs + 1000 : 0);
   }
 
+  // Sub-clock 3: who uses the attendance machine (att_capture.updated_at). A device that saves another field
+  // of the entry from an older copy never puts back an older choice of people.
+  // (server.py _merge_company_policy_default_entry does the same.)
+  const curCap = (curObj.att_capture && typeof curObj.att_capture === 'object' && !Array.isArray(curObj.att_capture)) ? curObj.att_capture : null;
+  const incCap = (incObj.att_capture && typeof incObj.att_capture === 'object' && !Array.isArray(incObj.att_capture)) ? incObj.att_capture : null;
+  const curCapTs = String((curCap && curCap.updated_at) || '');
+  const incCapTs = String((incCap && incCap.updated_at) || '');
+  if (incWinsOverall) {
+    if (curCap && (!incCap || (curCapTs && (!incCapTs || tsCmp(curCapTs, incCapTs) > 0)))) {
+      merged.att_capture = curCap;
+      const incMs = Date.parse(nxtTs);
+      bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(incMs) ? incMs + 1000 : 0);
+    }
+  } else if (incCap && (!curCap || (incCapTs && (!curCapTs || tsCmp(incCapTs, curCapTs) > 0)))) {
+    merged.att_capture = incCap;
+    bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(curMs) ? curMs + 1000 : 0);
+  }
+
   // Posted perk months: their own month-by-month rule, whoever wins the entry.
   const pp = mergePerkPostings(curObj.perk_postings, incObj.perk_postings);
   if (Object.keys(pp).length) merged.perk_postings = pp;
