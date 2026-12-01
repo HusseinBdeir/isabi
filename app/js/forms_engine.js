@@ -43,6 +43,8 @@
   //   1. crKey   -> record table key registered in window.MFG_PBI.TABLE_CATALOG (#tables + hub subgrid)
   //   2. hubView -> operational hub or Universal Registry view hosting its record table, + New button & charts
   //   3. pbiPage -> native Dashboard page (p01..p20) or hub analytics row covering its metrics
+  //   4. (optional) inspectorActions -> declarative 360° Inspector Tier 1/2 actions [{ id, tier: 1|2, icon, label, tip, form, view, scrollSubgrid, when, onClick }]
+  //      also accepted on TABLE_CATALOG entries, INDUSTRY_DOMAIN_FORMS_BY_IND specs, or via MFG_ENTERPRISE.registerInspectorActions(tableKey, specs).
   // B. Universal Frequency-First Search & Comboboxes (7z-freq — ZERO alphabetical ordering):
   //   Every combobox (dl / .pa-suggest), filterable <select> (.pa-select-filter), catalog lookup, and search box
   //   for any present or future table MUST rank options by operational usage frequency descending via uniqSorted(..., fIdx.<domain>)

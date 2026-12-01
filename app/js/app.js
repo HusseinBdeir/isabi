@@ -114058,24 +114058,75 @@
     if (bodyEl) {
       clearStmt16DeltaContextBanner();
       bodyEl._activeTableContext = null;
+      const domActionCtx = {
+        isDomain: true,
+        key: domainTblKey,
+        ind,
+        primaryId,
+        secondaryLbl,
+        rowCompany,
+        tableTitle,
+        domainMeta,
+        domainGeoSpec,
+        meta,
+        domInspLens,
+        canEditAny,
+        textOnlyLock,
+        allowVoid,
+        headers,
+        cells,
+        editKey,
+        resolvedDomainChrono,
+        tier1PrimaryCls: canEditAny ? 'pa-cmd-btn-accent' : 'pa-cmd-btn-primary'
+      };
+      const declDomActs = resolveDeclarativeInspectorActions(domainTblKey, domActionCtx);
       const domAiActions = joinInspectorCmdTiers([
         [
-          canEditAny ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-primary" id="indInspModifyRecordBtn">${ic('edit')} <span>${textOnlyLock ? 'Modify Words' : 'Modify Record'}</span></button>` : ''
+          canEditAny ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-primary" id="indInspModifyRecordBtn">${ic('edit')} <span>${textOnlyLock ? 'Modify Words' : 'Modify Record'}</span></button>` : '',
+          (canEditAny && !textOnlyLock) ? `<button type="button" class="pa-cmd-btn" id="indInspEditInModalBtn">${ic('tables')} <span>Edit in Smart Form</span></button>` : '',
+          ...declDomActs.tier1Html
+        ],
+        [
+          ...declDomActs.tier2Html,
+          canEnterAny() ? `<button type="button" class="pa-cmd-btn" id="indInspNewEntryBtn">${ic('plus')} <span>+ New Domain Record</span></button>` : '',
+          `<button type="button" class="pa-cmd-btn" id="indInspThermalSlipBtn">${ic('printer')} <span>Thermal Voucher</span></button>`,
+          domainGeoSpec ? `<button type="button" class="pa-cmd-btn" id="indInspSuggestGatePinBtn">${ic('pin')} <span>Suggest Gate Pin</span></button>` : '',
+          (domainGeoSpec && window.MFG_GEO && typeof window.MFG_GEO.canMintDriverGateLink === 'function' && window.MFG_GEO.canMintDriverGateLink()) ? `<button type="button" class="pa-cmd-btn" id="indInspDriverGateLinkBtn">${ic('send_msg')} <span>Driver Gate Link</span></button>` : ''
         ],
         [
           domHasTopDate ? `<button type="button" class="pa-cmd-btn pa-cmd-scope-btn${_inspForceAllTime ? ' is-all-time' : ''}" id="inspScopePeriodToggle" data-insp-scope-toggle="1">${ic('calendar')} <span class="insp-scope-lbl">${esc(domScopeLbl)}</span></button>` : '',
           domHubTarget && canViewView(domHubTarget.view) ? `<button type="button" class="pa-cmd-btn" id="indInspOpenHubBtn">${ic('tables')} Open in Hub ↗</button>` : '',
+          (canViewView('statements') && (typeof canAccessRdlReport !== 'function' || canAccessRdlReport(meta.id))) ? `<button type="button" class="pa-cmd-btn" id="indInspPrintStmtBtn" data-rdl-jump="${esc(meta.id)}">${ic('statements')} <span>${esc(meta.label)}</span></button>` : '',
+          (domInspLens.books && canViewView('ledger')) ? `<button type="button" class="pa-cmd-btn" id="indInspOpenLedgerBtn" data-nav-jump="ledger">${ic('coa_classes')} <span>Open General Ledger &amp; SOA</span></button>` : '',
           `<button type="button" class="pa-cmd-btn insp-share-summary-btn" id="inspShareSummaryBtn" data-insp-share-summary="1" data-ui-tip="Share or copy summary">${ic('copy')} <span class="insp-share-lbl">${isMobPhoneViewport() ? 'Share Summary' : 'Copy Summary'}</span></button>`
         ],
         [
           `<button type="button" class="pa-cmd-btn insp-ai-act-btn insp-explain-btn" id="indInspExplainBriefBtn" data-insp-explain="1" aria-haspopup="dialog" aria-expanded="false" data-ui-tip="Explain 360° counterparty brief, aging, active rate rules &amp; WhatsApp follow-up">${ic('sparkles')} <span class="insp-exp-lbl">360° Brief</span></button>`,
           `<button type="button" class="pa-cmd-btn insp-ai-act-btn insp-listen-btn" id="indInspListenReviewBtn" data-insp-summary="1" aria-pressed="false" data-ui-tip="Listen to pre-meeting 360° account review">${ic('audio')} <span class="insp-lsn-lbl">Listen</span></button>`
         ]
-      ]);
+      ], allowVoid ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-danger btn-danger-outline" id="indInspVoidRowBtn" data-ui-tip="Void or delete this record">${ic('trash')} <span>Void / Delete Row</span></button>` : '');
+      const domVoidReasonRowHtml = allowVoid ? (() => {
+        const _indVoidReq = evaluateVoidReasonRequirement({
+          table: domainTblKey || tableTitle || ind,
+          row: Object.assign({}, resolvedDomainChrono && resolvedDomainChrono.prefill ? resolvedDomainChrono.prefill : {}, {
+            date: dateCell,
+            company: rowCompany || STATE.company || ind,
+            ...(numericAmt > 0 ? { amount_usd: numericAmt } : {}),
+            tableTitle
+          }),
+          date: dateCell,
+          amountUsd: numericAmt > 0 ? numericAmt : undefined
+        });
+        const _vrPh = _indVoidReq.required
+          ? 'Required void reason (min 3 chars)'
+          : 'Optional void reason';
+        return `<div class="pa-cmd-void-reason-row" id="indInspVoidReasonBar" hidden><label for="indInspVoidReasonInput" class="pa-cmd-void-reason-lbl">Void Reason</label><input type="text" id="indInspVoidReasonInput" class="insp-edit-inp${_indVoidReq.required ? ' is-required-hint' : ''}" data-init-val="" placeholder="${esc(_vrPh)}" aria-label="${esc(_vrPh)}" data-void-required="${_indVoidReq.required ? '1' : '0'}"></div>`;
+      })() : '';
       bodyEl.innerHTML = `
         <div id="industryDomainInspectorView" class="ind-domain-insp-view">
           <div class="pa-cmd-bar" style="margin-bottom:0">
             <div class="pa-cmd-actions">${domAiActions}</div>
+            ${domVoidReasonRowHtml}
           </div>
           <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px">
             <div class="kpi-card">
@@ -114238,31 +114289,6 @@
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px">
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               ${canEditAny ? '<button type="button" class="btn btn-primary" id="indInspSaveChangesBtn">Save Changes</button>' : ''}
-              ${(canEditAny && !textOnlyLock) ? '<button type="button" class="btn btn-outline-bar" id="indInspEditInModalBtn">Edit in Smart Form</button>' : ''}
-              ${canEnterAny() ? '<button type="button" class="btn btn-ghost-bar" id="indInspNewEntryBtn">+ New Domain Record</button>' : ''}
-              <button type="button" class="btn btn-outline-bar" id="indInspThermalSlipBtn">${ic('printer')} Thermal Voucher</button>
-              ${domainGeoSpec ? `<button type="button" class="btn btn-outline-bar" id="indInspSuggestGatePinBtn">${ic('pin')} Suggest Gate Pin</button>` : ''}
-              ${(domainGeoSpec && window.MFG_GEO && typeof window.MFG_GEO.canMintDriverGateLink === 'function' && window.MFG_GEO.canMintDriverGateLink()) ? `<button type="button" class="btn btn-outline-bar" id="indInspDriverGateLinkBtn">${ic('send')} Driver Gate Link</button>` : ''}
-              ${(canViewView('statements') && (typeof canAccessRdlReport !== 'function' || canAccessRdlReport(meta.id))) ? `<button type="button" class="btn btn-ghost-bar" id="indInspPrintStmtBtn" data-rdl-jump="${esc(meta.id)}">${esc(meta.label)}</button>` : ''}
-              ${(domInspLens.books && canViewView('ledger')) ? '<button type="button" class="btn btn-ghost-bar" id="indInspOpenLedgerBtn" data-nav-jump="ledger">Open General Ledger &amp; SOA</button>' : ''}
-          ${allowVoid ? (() => {
-            const _indVoidReq = evaluateVoidReasonRequirement({
-              table: domainTblKey || tableTitle || ind,
-              row: Object.assign({}, resolvedDomainChrono && resolvedDomainChrono.prefill ? resolvedDomainChrono.prefill : {}, {
-                date: dateCell,
-                company: rowCompany || STATE.company || ind,
-                ...(numericAmt > 0 ? { amount_usd: numericAmt } : {}),
-                tableTitle
-              }),
-              date: dateCell,
-              amountUsd: numericAmt > 0 ? numericAmt : undefined
-            });
-            const _vrPh = _indVoidReq.required
-              ? (window.MFG_I18N ? window.MFG_I18N.t('Required void reason (min 3 chars)') : 'Required void reason (min 3 chars)')
-              : (window.MFG_I18N ? window.MFG_I18N.t('Optional void reason') : 'Optional void reason');
-            return `<input type="text" id="indInspVoidReasonInput" class="insp-edit-inp${_indVoidReq.required ? ' is-required-hint' : ''}" data-init-val="" placeholder="${esc(_vrPh)}" aria-label="${esc(_vrPh)}" data-void-required="${_indVoidReq.required ? '1' : '0'}" style="max-width:230px;padding:6px 10px;font-size:12px">`;
-          })() : ''}
-              ${allowVoid ? `<button type="button" class="btn btn-danger-outline" id="indInspVoidRowBtn">${ic('trash')} <span>Void / Delete Row</span></button>` : ''}
             </div>
             <button type="button" class="btn btn-ghost-bar" id="indInspCloseFooterBtn">Close Inspector</button>
           </div>
@@ -115142,6 +115168,8 @@
           amountUsd: numericAmt > 0 ? numericAmt : undefined
         });
         if (_indVoidCheck.required && _curVoidReason.length < 3) {
+          const reasonBar = $('indInspVoidReasonBar');
+          if (reasonBar) reasonBar.hidden = false;
           if (_curVoidReasonEl) {
             _curVoidReasonEl.classList.add('is-invalid');
             _curVoidReasonEl.setAttribute('aria-invalid', 'true');
@@ -115667,6 +115695,16 @@
       if (window.MFG_ASK && typeof window.MFG_ASK.rebindInspectorSummaryButtons === 'function') {
         window.MFG_ASK.rebindInspectorSummaryButtons(indLsnBtn, indExpBtn);
       }
+      const domReasonInp = $('indInspVoidReasonInput');
+      if (domReasonInp && voidBtn) {
+        domReasonInp.addEventListener('keydown', ev => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            voidBtn.click();
+          }
+        });
+      }
+      declDomActs.wire(bodyEl, domActionCtx);
       syncRecordInspectorRowStepNav();
       if (window.MFG_I18N && window.MFG_I18N.getLang && window.MFG_I18N.getLang() !== 'en') {
         try { window.MFG_I18N.translateDom(panel); } catch (_) {}
@@ -115696,6 +115734,7 @@
     if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.syncAllSurfacesNow === 'function') {
       window.MFG_AI_EDGE.syncAllSurfacesNow();
     }
+    if (bodyEl) syncInspectorCmdOverflow(panel.querySelector('.pa-cmd-bar'));
     if (opts && opts.scrollSnap && bodyEl) {
       restoreScrollSnapshot(bodyEl, opts.scrollSnap);
       if (typeof requestAnimationFrame === 'function') {
@@ -162836,16 +162875,835 @@
     return panel;
   }
 
+  const _customInspectorActionsRegistry = new Map();
+
+  function registerInspectorActions(tableKey, specs) {
+    const tk = String(tableKey || '').trim() || '*';
+    const rawList = Array.isArray(specs) ? specs : (specs ? [specs] : []);
+    const list = rawList.filter(it => Boolean(it && typeof it === 'object' && !Array.isArray(it)));
+    if (!list.length) return 0;
+    const cur = _customInspectorActionsRegistry.get(tk) || [];
+    const byId = new Map();
+    cur.forEach((it, i) => byId.set(it.id ? `id:${it.id}` : `idx:${i}`, it));
+    list.forEach((it, i) => byId.set(it.id ? `id:${it.id}` : `new:${cur.length + i}`, it));
+    const next = Array.from(byId.values());
+    _customInspectorActionsRegistry.set(tk, next);
+    return next.length;
+  }
+
+  function unregisterInspectorActions(tableKey, actionId) {
+    const tk = String(tableKey || '').trim() || '*';
+    if (!actionId) {
+      return _customInspectorActionsRegistry.delete(tk);
+    }
+    const cur = _customInspectorActionsRegistry.get(tk);
+    if (!cur || !cur.length) return false;
+    const next = cur.filter(it => it && it.id !== actionId);
+    if (next.length) _customInspectorActionsRegistry.set(tk, next);
+    else _customInspectorActionsRegistry.delete(tk);
+    return next.length !== cur.length;
+  }
+
+  const INSPECTOR_ENTITY_ACTIONS = {
+    expenses: [
+      {
+        id: 'inspSetInvoicePriceBtn',
+        tier: 1,
+        icon: 'dollar',
+        label: 'Enter Final Price',
+        cls: ctx => ctx.tier1PrimaryCls || 'pa-cmd-btn-accent',
+        when: ctx => !ctx.row.voided && isPendingPriceExpense(ctx.row) && (canModifyData() || canEnterForm('expense')),
+        onClick: ctx => openPendingExpensePriceModal(ctx.row.id)
+      }
+    ],
+    raw_purchases: [
+      {
+        id: 'inspSetInvoicePriceBtn',
+        tier: 1,
+        icon: 'dollar',
+        label: 'Enter Final Price',
+        cls: ctx => ctx.tier1PrimaryCls || 'pa-cmd-btn-accent',
+        when: ctx => !ctx.row.voided && isPendingPriceRaw(ctx.row) && (canModifyData() || canEnterForm('raw')),
+        onClick: ctx => openPendingRawPriceModal(ctx.row.id)
+      }
+    ],
+    employments: [
+      {
+        id: 'inspSetInvoicePriceBtn',
+        tier: 1,
+        icon: 'dollar',
+        label: 'Enter Final Salary',
+        cls: ctx => ctx.tier1PrimaryCls || 'pa-cmd-btn-accent',
+        when: ctx => !ctx.row.voided && isPendingSalaryEmployment(ctx.row) && canViewPayrollDollarAmounts() && (canModifyData() || canEnterForm('employment') || canEnterForm('freelance')),
+        onClick: ctx => openPendingSalaryModal(ctx.row.id)
+      }
+    ],
+    staff_members: [
+      {
+        id: 'inspScanStaffIdBtn',
+        tier: 2,
+        icon: 'reg_staff_ids',
+        label: 'Scan ID / Permit',
+        when: ctx => !ctx.row.voided && canEnterForm('staff'),
+        onClick: ctx => openStaffIdSmartScanModal({
+          staffId: ctx.row.id || '',
+          company: ctx.row.company || '',
+          onSaved: () => {
+            if ($('recordInspector') && !$('recordInspector').hidden) {
+              showRecordInspector(ctx.key, ctx.row.id || ctx.idOrName, { preserveScroll: true });
+            }
+          }
+        })
+      },
+      {
+        id: 'inspNewStaffContractBtn',
+        tier: 2,
+        icon: 'payroll_contracts',
+        label: '+ New Contract',
+        when: () => canEnterForm('employment'),
+        onClick: ctx => {
+          const stName = ctx.row.staff || ctx.row.name || '';
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('employment', { staff: stName, role: ctx.row.role || '', co: ctx.row.company || '', samePerson: true });
+        }
+      },
+      {
+        id: 'inspLogStaffAssignBtn',
+        tier: 2,
+        icon: 'staffassignment',
+        label: '+ Log Role or Equipment',
+        when: () => canEnterForm('staffassignment'),
+        onClick: ctx => {
+          const stName = ctx.row.staff || ctx.row.name || '';
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('staffassignment', { staff: stName, role: ctx.row.role || '', eq: ctx.row.default_equipment || ctx.row.equipment || '', co: ctx.row.company || '' });
+        }
+      },
+      {
+        id: 'inspPrePaydayCardBtn',
+        tier: 2,
+        icon: 'receipt',
+        label: 'Pre-Payday Card',
+        when: ctx => Boolean(ctx.row && (ctx.row.staff || ctx.row.name) && (canViewView('payroll_attendance') || canViewView('payroll'))),
+        onClick: ctx => {
+          const sNm = ctx.row.staff || ctx.row.name || '';
+          const sCo = ctx.row.company || '';
+          const sYm = String(ctx.row.payroll_month || ctx.row.month || ctx.row.set_date || ctx.row.rep_date || ctx.row.date || '').slice(0, 7);
+          if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.openPrePaydaySummaryModal === 'function') {
+            window.MFG_AI_EDGE.openPrePaydaySummaryModal({ staff: sNm, company: sCo, month: /^\d{4}-\d{2}$/.test(sYm) ? sYm : '' });
+          }
+        }
+      },
+      {
+        id: 'inspHrPrintPackBtn',
+        tier: 2,
+        icon: 'printer',
+        label: 'HR Print Pack',
+        when: () => canAccessRdlReport('28'),
+        onClick: ctx => {
+          const stName = ctx.row.staff || ctx.row.name || '';
+          closeRecordInspector({ restoreFocus: false });
+          openHrPrintPack({ staff: stName, staffId: ctx.row.id || '', empId: ctx.row.enrolled_emp_id || '', company: ctx.row.company || '' });
+        }
+      }
+    ],
+    salaries: [
+      {
+        id: 'inspBatchSignOffBtn',
+        tier: 2,
+        icon: 'printer',
+        label: 'Batch Sign-Off Sheet',
+        attrs: ctx => ({ 'data-bp-signoff-batch': ctx.row.batch_id }),
+        when: ctx => Boolean(ctx.row && !ctx.row.voided && ctx.row.batch_id && canAccessTable('salaries') && canViewPayrollDollarAmounts()),
+        onClick: (ctx, ev, btn) => {
+          const bId = String((btn && btn.getAttribute('data-bp-signoff-batch')) || ctx.row.batch_id || '').trim();
+          if (bId) openBatchSignOffModal(bId, { returnFocus: btn });
+        }
+      }
+    ],
+    sites: [
+      {
+        id: 'inspNewSiteSalesRuleBtn',
+        tier: 2,
+        icon: 'pricing',
+        label: '+ Sales Agreement',
+        when: () => getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule'),
+        onClick: ctx => {
+          const sName = ctx.row.name || ctx.row.site || '';
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('pricerule', { site: sName, customer: ctx.row.customer || '' });
+        }
+      },
+      {
+        id: 'inspNewSiteRawRuleBtn',
+        tier: 2,
+        icon: 'pricing',
+        label: '+ Material Agreement',
+        when: () => getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule_raw'),
+        onClick: ctx => {
+          const sName = ctx.row.name || ctx.row.site || '';
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('pricerule_raw', { site: sName, supplier: ctx.row.supplier || '' });
+        }
+      }
+    ],
+    equipment_defects: [
+      {
+        id: 'inspResolveWithRepairBtn',
+        tier: 2,
+        icon: 'repair',
+        label: '+ Log Repair',
+        when: ctx => isDefectOpen(ctx.row) && canEnterForm('repair'),
+        onClick: ctx => {
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('repair', { eq: ctx.row.equipment || '', def: ctx.row.name || '', sub: ctx.row.subsystem || '', co: ctx.row.company || '' });
+        }
+      },
+      {
+        id: 'inspResolveWithPartBtn',
+        tier: 2,
+        icon: 'cog',
+        label: '+ Log Part Change',
+        when: ctx => isDefectOpen(ctx.row) && canEnterForm('partlog'),
+        onClick: ctx => {
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('partlog', { eq: ctx.row.equipment || '', def: ctx.row.name || '', part: ctx.row.part_name || '', sub: ctx.row.subsystem || '', co: ctx.row.company || '' });
+        }
+      }
+    ],
+    '*': [
+      {
+        id: 'inspPinSiteQuickBtn',
+        tier: 1,
+        icon: 'pin',
+        label: 'Pin Location',
+        cls: ctx => ctx.tier1PrimaryCls || 'pa-cmd-btn-accent',
+        when: ctx => !ctx.isDomain && Boolean(ctx.allowInspGeoPinEdit && !ctx.hasInspSitePin),
+        onClick: ctx => { if (typeof ctx.openModifyDrawerAndFocus === 'function') ctx.openModifyDrawerAndFocus('site_coord_paste'); }
+      },
+      {
+        id: 'inspScanStaffIdBtn',
+        tier: 2,
+        icon: 'reg_staff_ids',
+        label: 'Scan ID / Permit',
+        when: ctx => !ctx.isDomain && ctx.key === 'employments' && !ctx.row.voided && canEnterForm('staff'),
+        onClick: ctx => {
+          let targetStaffId = ctx.row.enrolled_staff_id || ctx.row.staff_id || '';
+          if (!targetStaffId) {
+            ensureStaffMembersSeeded();
+            const stName = norm(ctx.row.staff || ctx.row.name || '');
+            const stCo = ctx.row.company ? norm(canonCompany(ctx.row.company)) : '';
+            const smHit = ((SEED.records && SEED.records.staff_members) || []).find(s => s && !s.voided && norm(s.name || s.staff) === stName && (!stCo || !s.company || norm(canonCompany(s.company)) === stCo));
+            if (smHit) targetStaffId = smHit.id;
+          }
+          openStaffIdSmartScanModal({
+            staffId: targetStaffId,
+            company: ctx.row.company || '',
+            onSaved: () => {
+              if ($('recordInspector') && !$('recordInspector').hidden) {
+                showRecordInspector(ctx.key, ctx.row.id || ctx.idOrName, { preserveScroll: true });
+              }
+            }
+          });
+        }
+      },
+      {
+        id: 'inspLogStaffAssignBtn',
+        tier: 2,
+        icon: 'staffassignment',
+        label: '+ Log Role or Equipment',
+        when: ctx => !ctx.isDomain && (ctx.key === 'employments' || ctx.key === 'staff_assignments') && canEnterForm('staffassignment'),
+        onClick: ctx => {
+          const stName = ctx.row.staff || ctx.row.name || '';
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('staffassignment', { staff: stName, role: ctx.row.role || '', eq: ctx.row.default_equipment || ctx.row.equipment || '', co: ctx.row.company || '' });
+        }
+      },
+      {
+        id: 'inspPrePaydayCardBtn',
+        tier: 2,
+        icon: 'receipt',
+        label: 'Pre-Payday Card',
+        when: ctx => !ctx.isDomain && ['employments', 'employees', 'attendance', 'salaries', 'freelance_entries', 'staff_assignments', 'drivers'].includes(ctx.key) && Boolean(ctx.row && (ctx.row.staff || ctx.row.name) && (canViewView('payroll_attendance') || canViewView('payroll'))),
+        onClick: ctx => {
+          const sNm = ctx.row.staff || ctx.row.name || '';
+          const sCo = ctx.row.company || '';
+          const sYm = String(ctx.row.payroll_month || ctx.row.month || ctx.row.set_date || ctx.row.rep_date || ctx.row.date || '').slice(0, 7);
+          if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.openPrePaydaySummaryModal === 'function') {
+            window.MFG_AI_EDGE.openPrePaydaySummaryModal({ staff: sNm, company: sCo, month: /^\d{4}-\d{2}$/.test(sYm) ? sYm : '' });
+          }
+        }
+      },
+      {
+        id: 'inspHrPrintPackBtn',
+        tier: 2,
+        icon: 'printer',
+        label: 'HR Print Pack',
+        when: ctx => !ctx.isDomain && ctx.key === 'employments' && canAccessRdlReport('28'),
+        onClick: ctx => {
+          const stName = ctx.row.staff || ctx.row.name || '';
+          closeRecordInspector({ restoreFocus: false });
+          openHrPrintPack({ staff: stName, staffId: ctx.row.enrolled_staff_id || '', empId: ctx.row.id || '', company: ctx.row.company || '' });
+        }
+      },
+      {
+        id: 'inspViewOnMapBtn',
+        tier: 2,
+        icon: 'reg_sites',
+        label: 'View on Map',
+        when: ctx => !ctx.isDomain && (ctx.key === 'sites' || ctx.key === 'regions' || ((ctx.key === 'sales_tickets' || ctx.key === 'raw_purchases') && Boolean(ctx.row.site))),
+        onClick: ctx => {
+          if (!window.MFG_GEO) return;
+          if (ctx.key === 'regions') {
+            window.MFG_GEO.jumpToMapRegionOrSite({ region: ctx.row.name || ctx.row.region });
+            closeRecordInspector({ restoreFocus: false });
+            setView('reg_regions');
+          } else {
+            const siteNm = ctx.key === 'sites' ? (ctx.row.name || ctx.row.Site) : ctx.row.site;
+            window.MFG_GEO.jumpToMapRegionOrSite({ site: siteNm, region: ctx.row.region || '', bu: ctx.row.company || '' });
+            closeRecordInspector({ restoreFocus: false });
+            setView('reg_sites');
+          }
+        }
+      },
+      {
+        id: 'inspThermalPrintBtn',
+        tier: 2,
+        icon: 'printer',
+        label: 'Thermal Receipt (80/58mm)',
+        when: ctx => !ctx.isDomain && ['sales_tickets', 'raw_purchases', 'fuel_intakes'].includes(ctx.key),
+        onClick: ctx => {
+          if (!window.MFG_PRINT) return;
+          const docType = ctx.key === 'raw_purchases' ? 'raw' : (ctx.key === 'fuel_intakes' ? 'fuel' : 'sales');
+          window.MFG_PRINT.openThermalPreviewModal(ctx.row, { docType });
+        }
+      },
+      {
+        id: 'inspWhatsAppGatePinBtn',
+        tier: 2,
+        icon: 'send_msg',
+        label: 'WhatsApp Gate Pin',
+        href: ctx => (ctx.inspTicketGatePin && ctx.inspTicketGatePin.whatsappUrl) || '',
+        when: ctx => !ctx.isDomain && Boolean(ctx.inspTicketGatePin && ctx.inspTicketGatePin.whatsappUrl)
+      },
+      {
+        id: 'inspDriverGateLinkBtn',
+        tier: 2,
+        icon: 'send_msg',
+        label: 'Driver Gate Link',
+        when: ctx => !ctx.isDomain && (ctx.key === 'sites' || ((ctx.key === 'sales_tickets' || ctx.key === 'raw_purchases') && ctx.row.site)) && canAccessGeoCompany(ctx.row.company || COMPANY_BU_MATCH[STATE.company] || '') && Boolean(window.MFG_GEO && typeof window.MFG_GEO.canMintDriverGateLink === 'function' && window.MFG_GEO.canMintDriverGateLink()),
+        onClick: ctx => {
+          if (!window.MFG_GEO || typeof window.MFG_GEO.mintDriverGateLink !== 'function') return;
+          const tgtSiteName = ctx.key === 'sites' ? (ctx.row.name || ctx.row.Site || '') : (ctx.row.site || '');
+          const tgtSiteId = ctx.key === 'sites' ? String(ctx.row.id || '') : '';
+          const tgtCat = ctx.key === 'sites' ? resolveSiteCategory(ctx.row) : (ctx.key === 'raw_purchases' ? 'supplier' : 'customer');
+          window.MFG_GEO.mintDriverGateLink({
+            industry: ctx.row._industry || getActiveIndustry(),
+            company: ctx.row.company || COMPANY_BU_MATCH[STATE.company] || defaultEntryCompany() || 'WTC',
+            site_id: tgtSiteId,
+            site_name: tgtSiteName,
+            site_category: tgtCat
+          });
+        }
+      },
+      {
+        id: 'inspSuggestGatePinBtn',
+        tier: 2,
+        icon: 'pin',
+        label: 'Suggest Gate Pin',
+        when: ctx => !ctx.isDomain && (ctx.key === 'sites' || ((ctx.key === 'sales_tickets' || ctx.key === 'raw_purchases') && ctx.row.site)) && canAccessGeoCompany(ctx.row.company || COMPANY_BU_MATCH[STATE.company] || ''),
+        onClick: ctx => {
+          if (!window.MFG_GEO || typeof window.MFG_GEO.openSuggestGatePinModal !== 'function') return;
+          const tgtSiteName = ctx.key === 'sites' ? (ctx.row.name || ctx.row.Site || '') : (ctx.row.site || '');
+          const tgtSiteId = ctx.key === 'sites' ? String(ctx.row.id || '') : '';
+          const tgtCat = ctx.key === 'sites' ? resolveSiteCategory(ctx.row) : (ctx.key === 'raw_purchases' ? 'supplier' : 'customer');
+          window.MFG_GEO.openSuggestGatePinModal({
+            industry: ctx.row._industry || getActiveIndustry(),
+            company: ctx.row.company || COMPANY_BU_MATCH[STATE.company] || defaultEntryCompany() || 'WTC',
+            site_id: tgtSiteId,
+            site_name: tgtSiteName,
+            site_category: tgtCat,
+            existing_lat: ctx.row.latitude != null ? ctx.row.latitude : null,
+            existing_lng: ctx.row.longitude != null ? ctx.row.longitude : null
+          });
+        }
+      },
+      {
+        id: 'inspLogRepairBtn',
+        tier: 2,
+        icon: 'repair',
+        label: '+ Log Repair',
+        when: ctx => !ctx.isDomain && Boolean(ctx.isEquipInspect) && canEnterForm('repair'),
+        onClick: ctx => {
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('repair', { eq: ctx.row.equipment || ctx.row.name || '', co: ctx.row.company || '' });
+        }
+      },
+      {
+        id: 'inspLogPartBtn',
+        tier: 2,
+        icon: 'cog',
+        label: '+ Log Part',
+        when: ctx => !ctx.isDomain && Boolean(ctx.isEquipInspect) && canEnterForm('partlog'),
+        onClick: ctx => {
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('partlog', { eq: ctx.row.equipment || ctx.row.name || '', co: ctx.row.company || '' });
+        }
+      },
+      {
+        id: 'inspLogOilBtn',
+        tier: 2,
+        icon: 'oillog',
+        label: '+ Log Oil',
+        when: ctx => !ctx.isDomain && Boolean(ctx.isEquipInspect) && canEnterForm('oillog'),
+        onClick: ctx => {
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('oillog', { eq: ctx.row.equipment || ctx.row.name || '', co: ctx.row.company || '' });
+        }
+      },
+      {
+        id: 'inspReportDefectBtn',
+        tier: 2,
+        icon: 'warn',
+        label: '+ Report Warning',
+        when: ctx => !ctx.isDomain && Boolean(ctx.isEquipInspect) && canEnterForm('defect'),
+        onClick: ctx => {
+          closeRecordInspector({ restoreFocus: false });
+          openEntryModal('defect', { eq: ctx.row.equipment || ctx.row.name || '', co: ctx.row.company || '' });
+        }
+      },
+      {
+        id: '',
+        tier: 2,
+        icon: 'ruler',
+        scrollSubgrid: 'truck_windows',
+        labelHtml: ctx => `<span>Truck Size Windows</span> <span data-no-i18n="1">(${Array.isArray(ctx.eqWindows) ? ctx.eqWindows.length : 0})</span>`,
+        when: ctx => !ctx.isDomain && Boolean(ctx.isEquipInspect)
+      }
+    ]
+  };
+
+  function collectDeclarativeInspectorSpecs(tableKey) {
+    const tk = String(tableKey || '').trim();
+    const out = [];
+    if (tk && Array.isArray(INSPECTOR_ENTITY_ACTIONS[tk])) out.push(...INSPECTOR_ENTITY_ACTIONS[tk]);
+    if (Array.isArray(INSPECTOR_ENTITY_ACTIONS['*'])) out.push(...INSPECTOR_ENTITY_ACTIONS['*']);
+    const cat = (window.MFG_PBI && Array.isArray(window.MFG_PBI.TABLE_CATALOG)) ? window.MFG_PBI.TABLE_CATALOG : [];
+    const catHit = tk ? cat.find(t => t && (t.key === tk || t.crKey === tk)) : null;
+    if (catHit && Array.isArray(catHit.inspectorActions)) out.push(...catHit.inspectorActions);
+    const fGroups = (window.MFG_FORMS && Array.isArray(window.MFG_FORMS.FORM_GROUPS)) ? window.MFG_FORMS.FORM_GROUPS : [];
+    fGroups.forEach(g => {
+      (Array.isArray(g && g.forms) ? g.forms : []).forEach(f => {
+        if (f && (f.crKey === tk || f.id === tk) && Array.isArray(f.inspectorActions)) out.push(...f.inspectorActions);
+      });
+    });
+    Object.values(INDUSTRY_DOMAIN_FORMS_BY_IND || {}).forEach(list => {
+      (Array.isArray(list) ? list : []).forEach(spec => {
+        if (spec && (spec.key === tk || (Array.isArray(spec.matchViews) && spec.matchViews.includes(tk))) && Array.isArray(spec.inspectorActions)) {
+          out.push(...spec.inspectorActions);
+        }
+      });
+    });
+    if (tk && _customInspectorActionsRegistry.has(tk)) out.push(..._customInspectorActionsRegistry.get(tk));
+    if (_customInspectorActionsRegistry.has('*')) out.push(..._customInspectorActionsRegistry.get('*'));
+    return out;
+  }
+
+  const RESERVED_BUILTIN_INSP_CMD_IDS = new Set([
+    'inspModifyRecordBtn', 'indInspModifyRecordBtn',
+    'inspCmdVoidBtn', 'indInspVoidRowBtn',
+    'inspMoreActionsWrap', 'inspMoreActionsBtn', 'inspMoreActionsPopover', 'inspMoreActionsCnt',
+    'inspShareSummaryBtn', 'inspPrintBtn',
+    'inspExplainBriefBtn', 'indInspExplainBriefBtn',
+    'inspAiDraftBtn', 'indInspAiDraftBtn', 'inspListenReviewBtn', 'indInspListenReviewBtn',
+    'inspHubJumpBtn', 'indInspOpenHubBtn',
+    'inspTableFilterBtn', 'inspScopeToggleBtn', 'inspScopePeriodToggle',
+    'indInspEditInModalBtn', 'indInspNewEntryBtn',
+    'indInspThermalSlipBtn', 'indInspSuggestGatePinBtn', 'indInspDriverGateLinkBtn',
+    'indInspPrintStmtBtn', 'indInspOpenLedgerBtn',
+    'wbAuditPrintBtn', 'wbAuditCopyBtn'
+  ]);
+
+  function isDeclarativeSpecPermitted(spec, activeCtx) {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return false;
+    if (spec.form) {
+      const permOk = activeCtx && activeCtx.isDomain
+        ? (typeof canEnterDomainForm === 'function' ? canEnterDomainForm(spec.form) : canEnterAny())
+        : canEnterForm(spec.form);
+      if (!permOk) return false;
+    }
+    if (spec.view) {
+      if (!canViewView(spec.view)) return false;
+    }
+    if (typeof spec.when === 'function') {
+      let ok = false;
+      try { ok = Boolean(spec.when(activeCtx)); } catch (_) { ok = false; }
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+  function evalDeclSpecVal(fnOrVal, ctx, fallback) {
+    if (typeof fnOrVal !== 'function') return fnOrVal !== undefined ? fnOrVal : fallback;
+    try {
+      const res = fnOrVal(ctx);
+      return res !== undefined ? res : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function sanitizeDeclAttrKey(ak) {
+    const k = String(ak || '').trim();
+    if (!k || !/^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/.test(k)) return '';
+    if (/^(?:on|style$|id$|class$|href$|title$|type$)/i.test(k)) return '';
+    return k;
+  }
+
+  function sanitizeDeclHref(rawHref) {
+    const s = String(rawHref || '').trim();
+    if (!s) return '';
+    return /^(?:https?:|mailto:|tel:|#)/i.test(s) ? s : '';
+  }
+
+  function resolveDeclarativeInspectorActions(tableKey, ctx = {}) {
+    const specs = collectDeclarativeInspectorSpecs(tableKey);
+    const tier1Html = [];
+    const tier2Html = [];
+    const handlers = [];
+    const seenIds = new Set(RESERVED_BUILTIN_INSP_CMD_IDS);
+
+    specs.forEach((spec, idx) => {
+      if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return;
+      const specId = spec.id ? String(spec.id).trim() : '';
+      if (specId && seenIds.has(specId)) return;
+      if (!isDeclarativeSpecPermitted(spec, ctx)) return;
+      if (specId) seenIds.add(specId);
+
+      const tier = Number(spec.tier) === 1 ? 1 : 2;
+      const clsRaw = String(evalDeclSpecVal(spec.cls, ctx, tier === 1 ? (ctx.tier1PrimaryCls || 'pa-cmd-btn-accent') : '') || '').trim();
+      const clsStr = ['pa-cmd-btn', clsRaw].filter(Boolean).join(' ');
+      const lblText = String(evalDeclSpecVal(spec.label, ctx, '') || '');
+      const rawLblHtml = typeof spec.labelHtml === 'function' ? evalDeclSpecVal(spec.labelHtml, ctx, '') : (spec.labelHtml ? String(spec.labelHtml) : '');
+      const lblHtml = rawLblHtml || `<span>${esc(lblText)}</span>`;
+      const tipText = String(evalDeclSpecVal(spec.tip, ctx, '') || '');
+      const iconHtml = spec.icon ? `${ic(spec.icon)} ` : '';
+      const rawAttrsObj = evalDeclSpecVal(spec.attrs, ctx, null);
+      const extraAttrsObj = (rawAttrsObj && typeof rawAttrsObj === 'object' && !Array.isArray(rawAttrsObj)) ? rawAttrsObj : {};
+      const declKey = `decl-${idx}`;
+      const attrParts = [
+        `class="${esc(clsStr)}"`,
+        specId ? `id="${esc(specId)}"` : '',
+        `data-decl-insp-act="${esc(declKey)}"`,
+        spec.scrollSubgrid ? `data-insp-scroll-sg="${esc(spec.scrollSubgrid)}"` : '',
+        tipText ? `data-ui-tip="${esc(tipText)}"` : ''
+      ];
+      Object.entries(extraAttrsObj).forEach(([ak, av]) => {
+        const safeAk = sanitizeDeclAttrKey(ak);
+        if (!safeAk || av == null) return;
+        attrParts.push(`${safeAk}="${esc(String(av))}"`);
+      });
+
+      const hrefVal = sanitizeDeclHref(evalDeclSpecVal(spec.href, ctx, ''));
+      const hasInteractiveAction = Boolean(hrefVal || typeof spec.onClick === 'function' || spec.form || spec.view || spec.scrollSubgrid);
+      if (!hasInteractiveAction && !lblText && !rawLblHtml) return;
+      let html = '';
+      if (hrefVal) {
+        html = `<a ${attrParts.filter(Boolean).join(' ')} href="${esc(hrefVal)}" target="_blank" rel="noopener">${iconHtml}${lblHtml}</a>`;
+      } else {
+        html = `<button type="button" ${attrParts.filter(Boolean).join(' ')}>${iconHtml}${lblHtml}</button>`;
+      }
+      if (tier === 1) tier1Html.push(html);
+      else tier2Html.push(html);
+
+      if (!hrefVal && (typeof spec.onClick === 'function' || spec.form || spec.view)) {
+        handlers.push({ declKey, spec, specId });
+      }
+    });
+
+    const wire = (rootEl, wireCtx) => {
+      if (!rootEl) return;
+      const activeCtx = wireCtx || ctx;
+      handlers.forEach(({ declKey, spec, specId }) => {
+        const btn = rootEl.querySelector(`[data-decl-insp-act="${declKey}"]`) || (specId ? rootEl.querySelector(`#${specId}`) : null);
+        if (!btn) return;
+        btn.addEventListener('click', ev => {
+          if (!isDeclarativeSpecPermitted(spec, activeCtx)) return;
+          if (typeof spec.onClick === 'function') {
+            try { spec.onClick(activeCtx, ev, btn); } catch (_) {}
+            return;
+          }
+          if (spec.form) {
+            const rawPre = evalDeclSpecVal(spec.prefill, activeCtx, {});
+            const pre = (rawPre && typeof rawPre === 'object' && !Array.isArray(rawPre)) ? rawPre : {};
+            closeRecordInspector({ restoreFocus: false });
+            if (activeCtx.isDomain) openIndustryDomainEntryModal(spec.form, pre);
+            else openEntryModal(spec.form, pre);
+            return;
+          }
+          if (spec.view) {
+            closeRecordInspector({ restoreFocus: false });
+            setView(spec.view);
+          }
+        });
+      });
+    };
+
+    return { tier1Html, tier2Html, wire };
+  }
+
+  function stampCmdTierAttr(htmlStr, tierNum) {
+    const s = String(htmlStr || '').trim();
+    if (!s) return '';
+    if (/\bdata-cmd-tier=/.test(s)) return s;
+    return s.replace(/^<(button|a)\b/i, `<$1 data-cmd-tier="${tierNum}"`);
+  }
+
   function joinInspectorCmdTiers(tiers, tailHtml = '') {
     const parts = [];
-    (Array.isArray(tiers) ? tiers : []).forEach(group => {
-      const items = (Array.isArray(group) ? group : []).filter(Boolean);
+    (Array.isArray(tiers) ? tiers : []).forEach((group, tIdx) => {
+      const items = (Array.isArray(group) ? group : [])
+        .filter(Boolean)
+        .map(item => stampCmdTierAttr(item, tIdx + 1))
+        .filter(Boolean);
       if (!items.length) return;
       if (parts.length) parts.push('<span class="pa-cmd-sep" aria-hidden="true"></span>');
       parts.push(...items);
     });
+    const moreWrapHtml = `<div class="pa-cmd-more-wrap" id="inspMoreActionsWrap" hidden><button type="button" class="pa-cmd-btn pa-cmd-more-btn" id="inspMoreActionsBtn" aria-haspopup="true" aria-expanded="false" data-ui-tip="More inspector actions"><span class="pa-cmd-more-lbl">More Actions</span> <span class="pa-cmd-more-cnt" id="inspMoreActionsCnt" data-no-i18n="1"></span> ${ic('chevron_down')}</button><div class="pa-cmd-more-popover" id="inspMoreActionsPopover" hidden></div></div>`;
+    parts.push(moreWrapHtml);
     if (tailHtml) parts.push(tailHtml);
     return parts.join('');
+  }
+
+  function closeInspectorMoreActionsPopover(opts = {}) {
+    if (typeof document === 'undefined') return false;
+    const pop = document.getElementById('inspMoreActionsPopover');
+    const btn = document.getElementById('inspMoreActionsBtn');
+    const wasOpen = Boolean(pop && !pop.hidden);
+    if (pop) pop.hidden = true;
+    if (btn) {
+      btn.classList.remove('is-open');
+      btn.setAttribute('aria-expanded', 'false');
+      if (opts && opts.focusBtn && wasOpen) {
+        try { btn.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }
+    return wasOpen;
+  }
+
+  function positionInspectorMoreActionsPopover(btn, pop) {
+    if (!btn || !pop || typeof window === 'undefined') return;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth || 1366;
+    const vh = window.innerHeight || 768;
+    const isRtl = document.documentElement.getAttribute('dir') === 'rtl';
+    pop.style.left = '0px';
+    pop.style.top = '0px';
+    const popW = Math.min(Math.max(pop.offsetWidth || 220, 215), vw - 24);
+    const popH = Math.min(pop.offsetHeight || 240, vh - 28);
+    let left = isRtl ? rect.left : (rect.right - popW);
+    if (isRtl && left + popW > vw - 12) left = rect.right - popW;
+    if (!isRtl && left < 12) left = rect.left;
+    left = Math.max(12, Math.min(vw - popW - 12, left));
+    let top = rect.bottom + 6;
+    if (top + popH > vh - 12 && rect.top - popH - 6 >= 12) {
+      top = rect.top - popH - 6;
+    }
+    top = Math.max(12, Math.min(vh - popH - 12, top));
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  let _inspOverflowGlobalWired = false;
+  function ensureInspectorCmdOverflowGlobalsOnce() {
+    if (_inspOverflowGlobalWired || typeof document === 'undefined') return;
+    _inspOverflowGlobalWired = true;
+    document.addEventListener('pointerdown', ev => {
+      const pop = document.getElementById('inspMoreActionsPopover');
+      if (!pop || pop.hidden) return;
+      const wrap = document.getElementById('inspMoreActionsWrap');
+      if (wrap && wrap.contains(ev.target)) return;
+      closeInspectorMoreActionsPopover();
+    });
+    let resizeRaf = 0;
+    window.addEventListener('resize', () => {
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        const bar = document.querySelector('#recordInspector:not([hidden]) .pa-cmd-bar');
+        if (bar) syncInspectorCmdOverflow(bar);
+      });
+    }, { passive: true });
+    let langSyncedThisTurn = false;
+    window.addEventListener('mfg:lang-changed', () => {
+      langSyncedThisTurn = true;
+      queueMicrotask(() => { langSyncedThisTurn = false; });
+      const bar = document.querySelector('#recordInspector:not([hidden]) .pa-cmd-bar');
+      if (bar) syncInspectorCmdOverflow(bar);
+    });
+    if (typeof MutationObserver !== 'undefined') {
+      const langObs = new MutationObserver(() => {
+        if (langSyncedThisTurn) return;
+        const bar = document.querySelector('#recordInspector:not([hidden]) .pa-cmd-bar');
+        if (bar) syncInspectorCmdOverflow(bar);
+      });
+      langObs.observe(document.documentElement, { attributes: true, attributeFilter: ['lang', 'dir'] });
+    }
+  }
+
+  function syncInspectorCmdOverflow(cmdBarEl) {
+    if (typeof document === 'undefined') return;
+    ensureInspectorCmdOverflowGlobalsOnce();
+    const cmdBar = cmdBarEl || document.querySelector('#recordInspector:not([hidden]) .pa-cmd-bar');
+    if (!cmdBar) return;
+    const actionsEl = cmdBar.querySelector('.pa-cmd-actions');
+    const moreWrap = cmdBar.querySelector('#inspMoreActionsWrap');
+    const moreBtn = cmdBar.querySelector('#inspMoreActionsBtn');
+    const pop = cmdBar.querySelector('#inspMoreActionsPopover');
+    const cntEl = cmdBar.querySelector('#inspMoreActionsCnt');
+    if (!actionsEl || !moreWrap || !moreBtn || !pop) return;
+
+    closeInspectorMoreActionsPopover();
+
+    if (moreBtn.dataset.moreWired !== '1') {
+      moreBtn.dataset.moreWired = '1';
+      moreBtn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (pop.hidden) {
+          pop.hidden = false;
+          moreBtn.classList.add('is-open');
+          moreBtn.setAttribute('aria-expanded', 'true');
+          positionInspectorMoreActionsPopover(moreBtn, pop);
+        } else {
+          closeInspectorMoreActionsPopover();
+        }
+      });
+      pop.addEventListener('click', ev => {
+        const actBtn = ev.target && ev.target.closest ? ev.target.closest('button.pa-cmd-btn, a.pa-cmd-btn') : null;
+        if (actBtn && pop.contains(actBtn)) {
+          closeInspectorMoreActionsPopover();
+        }
+      }, true);
+    }
+
+    const bodyEl = document.getElementById('inspectorBody');
+    if (bodyEl && bodyEl.dataset.moreScrollWired !== '1') {
+      bodyEl.dataset.moreScrollWired = '1';
+      bodyEl.addEventListener('scroll', () => closeInspectorMoreActionsPopover(), { passive: true });
+    }
+
+    // Assign monotonic order indices once on first sync; newly mounted items (e.g. Draft Follow-Up) preserve insertion order.
+    const allBeforeRestore = Array.from(actionsEl.children)
+      .filter(el => el !== moreWrap && el.matches('button.pa-cmd-btn, a.pa-cmd-btn') && !el.classList.contains('pa-cmd-btn-danger'));
+    const popChildren = Array.from(pop.children).filter(el => el.matches('button.pa-cmd-btn, a.pa-cmd-btn'));
+    const combinedInitial = allBeforeRestore.concat(popChildren);
+    let nextOrd = 0;
+    combinedInitial.forEach(el => {
+      const parsed = parseFloat(el.getAttribute('data-cmd-order'));
+      if (Number.isFinite(parsed) && parsed >= nextOrd) nextOrd = Math.floor(parsed) + 1;
+    });
+    combinedInitial.forEach(el => {
+      if (!el.hasAttribute('data-cmd-order')) {
+        el.setAttribute('data-cmd-order', String(nextOrd++));
+      }
+    });
+
+    // Restore everything from popover back into .pa-cmd-actions in canonical order
+    const dangerEl = Array.from(actionsEl.children).find(el => el.classList && el.classList.contains('pa-cmd-btn-danger')) || null;
+    actionsEl.querySelectorAll(':scope > .pa-cmd-sep').forEach(sep => sep.remove());
+    pop.innerHTML = '';
+
+    const orderedActs = combinedInitial.slice().sort((a, b) => {
+      const oa = parseFloat(a.getAttribute('data-cmd-order') || '0') || 0;
+      const ob = parseFloat(b.getAttribute('data-cmd-order') || '0') || 0;
+      return oa - ob;
+    });
+    orderedActs.forEach(el => actionsEl.insertBefore(el, moreWrap));
+    if (dangerEl && dangerEl.parentNode === actionsEl) {
+      actionsEl.appendChild(dangerEl);
+    }
+    moreWrap.hidden = true;
+    if (cntEl) cntEl.textContent = '';
+
+    const rebuildInlineSeps = () => {
+      actionsEl.querySelectorAll(':scope > .pa-cmd-sep').forEach(sep => sep.remove());
+      const inlineVisible = Array.from(actionsEl.children).filter(el =>
+        el !== moreWrap && el.matches('button.pa-cmd-btn, a.pa-cmd-btn') && !el.classList.contains('pa-cmd-btn-danger') && el.offsetParent !== null
+      );
+      for (let i = 1; i < inlineVisible.length; i++) {
+        const prevTier = inlineVisible[i - 1].getAttribute('data-cmd-tier') || '';
+        const curTier = inlineVisible[i].getAttribute('data-cmd-tier') || '';
+        if (prevTier && curTier && prevTier !== curTier) {
+          const sep = document.createElement('span');
+          sep.className = 'pa-cmd-sep';
+          sep.setAttribute('aria-hidden', 'true');
+          actionsEl.insertBefore(sep, inlineVisible[i]);
+        }
+      }
+    };
+    rebuildInlineSeps();
+
+    if (!cmdBar.isConnected || cmdBar.offsetParent === null || (typeof window !== 'undefined' && (window.innerWidth || 1366) <= 680)) {
+      return;
+    }
+
+    const wrapsRow = () => {
+      const kids = Array.from(actionsEl.children).filter(el => {
+        if (el.classList && el.classList.contains('pa-cmd-sep')) return false;
+        if (el === moreWrap && moreWrap.hidden) return false;
+        return el.offsetParent !== null;
+      });
+      if (kids.length <= 1) return false;
+      let minTop = Infinity;
+      let maxTop = -Infinity;
+      for (let i = 0; i < kids.length; i++) {
+        const top = kids[i].getBoundingClientRect().top;
+        if (top < minTop) minTop = top;
+        if (top > maxTop) maxTop = top;
+      }
+      return (maxTop - minTop > 6) || (actionsEl.scrollWidth > actionsEl.clientWidth + 1);
+    };
+
+    if (!wrapsRow()) return;
+
+    moreWrap.hidden = false;
+    if (window.MFG_I18N && window.MFG_I18N.getLang && window.MFG_I18N.getLang() !== 'en') {
+      try { window.MFG_I18N.translateDom(moreWrap); } catch (_) {}
+    }
+
+    const candidates = orderedActs.filter(el => el.parentNode === actionsEl && el.offsetParent !== null).slice(1);
+    const moved = [];
+    while (candidates.length > 0 && wrapsRow()) {
+      const el = candidates.pop();
+      if (!el) break;
+      actionsEl.removeChild(el);
+      moved.push(el);
+      rebuildInlineSeps();
+      if (cntEl) cntEl.textContent = `(${moved.length})`;
+    }
+
+    if (!moved.length) {
+      moreWrap.hidden = true;
+      if (cntEl) cntEl.textContent = '';
+      return;
+    }
+
+    moved.reverse();
+    let prevTier = '';
+    moved.forEach(el => {
+      const t = el.getAttribute('data-cmd-tier') || '';
+      if (prevTier && t && prevTier !== t) {
+        const div = document.createElement('div');
+        div.className = 'pa-cmd-more-div';
+        div.setAttribute('aria-hidden', 'true');
+        pop.appendChild(div);
+      }
+      pop.appendChild(el);
+      prevTier = t;
+    });
+    if (cntEl) cntEl.textContent = `(${moved.length})`;
   }
 
   function canRemoveWeighbridgeTicket() {
@@ -163565,6 +164423,7 @@
     if (window.MFG_I18N && window.MFG_I18N.getLang && window.MFG_I18N.getLang() !== 'en') {
       try { window.MFG_I18N.translateDom(panel); } catch (_) {}
     }
+    syncInspectorCmdOverflow(panel.querySelector('.pa-cmd-bar'));
     if (typeof balanceAllFormGrids === 'function') balanceAllFormGrids(bodyEl);
     restoreInspStepFocus(opts);
   }
@@ -165638,36 +166497,29 @@
     })();
     const hasInspModifyBtn = Boolean(!row.voided && !isInspGlobalRateLocked && (canModifyRecord() || allowInspInitialSitePinFill || ((isEquipInspect || key === 'drivers') && canSwitchEquipmentDriver())));
     const inspTier1PrimaryCls = hasInspModifyBtn ? 'pa-cmd-btn-accent' : 'pa-cmd-btn-primary';
+    const inspActionCtx = {
+      isDomain: false,
+      key,
+      idOrName,
+      row,
+      activeTab,
+      tc,
+      isEquipInspect,
+      eqWindows,
+      allowInspGeoPinEdit,
+      hasInspSitePin,
+      inspTicketGatePin,
+      tier1PrimaryCls: inspTier1PrimaryCls,
+      openModifyDrawerAndFocus: null
+    };
+    const declInspActs = resolveDeclarativeInspectorActions(key, inspActionCtx);
     const inspCmdActionsHtml = joinInspectorCmdTiers([
       [
         hasInspModifyBtn ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-primary" id="inspModifyRecordBtn" aria-expanded="false">${ic('edit')} <span>${isInspWordOnly ? 'Modify Words' : 'Modify Record'}</span></button>` : '',
-        (!row.voided && ((key === 'expenses' && isPendingPriceExpense(row) && (canModifyData() || canEnterForm('expense'))) || (key === 'raw_purchases' && isPendingPriceRaw(row) && (canModifyData() || canEnterForm('raw'))))) ? `<button type="button" class="pa-cmd-btn ${inspTier1PrimaryCls}" id="inspSetInvoicePriceBtn">${ic('dollar')} Enter Final Price</button>` : '',
-        (!row.voided && (key === 'employments' && isPendingSalaryEmployment(row) && canViewPayrollDollarAmounts() && (canModifyData() || canEnterForm('employment') || canEnterForm('freelance')))) ? `<button type="button" class="pa-cmd-btn ${inspTier1PrimaryCls}" id="inspSetInvoicePriceBtn">${ic('dollar')} Enter Final Salary</button>` : '',
-        (allowInspGeoPinEdit && !hasInspSitePin) ? `<button type="button" class="pa-cmd-btn ${inspTier1PrimaryCls}" id="inspPinSiteQuickBtn">${ic('pin')} Pin Location</button>` : '',
+        ...declInspActs.tier1Html,
         tc ? `<button type="button" class="pa-cmd-btn ${inspTier1PrimaryCls}" id="inspOpenFull360Btn">Open Full 360° Profile ↗</button>` : ''
       ],
-      [
-        ((key === 'staff_members' || key === 'employments') && canEnterForm('staff') && !row.voided) ? `<button type="button" class="pa-cmd-btn" id="inspScanStaffIdBtn">${ic('reg_staff_ids')} Scan ID / Permit</button>` : '',
-        (key === 'staff_members' && canEnterForm('employment')) ? `<button type="button" class="pa-cmd-btn" id="inspNewStaffContractBtn">${ic('employment')} + New Contract</button>` : '',
-        ((key === 'staff_members' || key === 'employments' || key === 'staff_assignments') && canEnterForm('staffassignment')) ? `<button type="button" class="pa-cmd-btn" id="inspLogStaffAssignBtn">${ic('staffassignment')} + Log Role or Equipment</button>` : '',
-        (['employments', 'staff_members', 'employees', 'attendance', 'salaries', 'freelance_entries', 'staff_assignments', 'drivers'].includes(key) && row && (row.staff || row.name) && (canViewView('payroll_attendance') || canViewView('payroll'))) ? `<button type="button" class="pa-cmd-btn" id="inspPrePaydayCardBtn">${ic('receipt')} Pre-Payday Card</button>` : '',
-        ((key === 'staff_members' || key === 'employments') && canAccessRdlReport('28')) ? `<button type="button" class="pa-cmd-btn" id="inspHrPrintPackBtn">${ic('printer')} HR Print Pack</button>` : '',
-        (key === 'salaries' && row && !row.voided && row.batch_id && canAccessTable('salaries') && canViewPayrollDollarAmounts()) ? `<button type="button" class="pa-cmd-btn" id="inspBatchSignOffBtn" data-bp-signoff-batch="${esc(row.batch_id)}">${ic('printer')} Batch Sign-Off Sheet</button>` : '',
-        (key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule')) ? `<button type="button" class="pa-cmd-btn" id="inspNewSiteSalesRuleBtn">${ic('pricing')} + Sales Agreement</button>` : '',
-        (key === 'sites' && getActiveIndustry() === 'Manufacturing' && canEnterForm('pricerule_raw')) ? `<button type="button" class="pa-cmd-btn" id="inspNewSiteRawRuleBtn">${ic('pricing')} + Material Agreement</button>` : '',
-        (key === 'sites' || key === 'regions' || ((key === 'sales_tickets' || key === 'raw_purchases') && row.site)) ? `<button type="button" class="pa-cmd-btn" id="inspViewOnMapBtn">${ic('reg_sites')} View on Map</button>` : '',
-        ['sales_tickets', 'raw_purchases', 'fuel_intakes'].includes(key) ? `<button type="button" class="pa-cmd-btn" id="inspThermalPrintBtn">${ic('printer')} Thermal Receipt (80/58mm)</button>` : '',
-        (inspTicketGatePin && inspTicketGatePin.whatsappUrl) ? `<a class="pa-cmd-btn" id="inspWhatsAppGatePinBtn" href="${esc(inspTicketGatePin.whatsappUrl)}" target="_blank" rel="noopener">${ic('send')} WhatsApp Gate Pin</a>` : '',
-        ((key === 'sites' || ((key === 'sales_tickets' || key === 'raw_purchases') && row.site)) && canAccessGeoCompany(row.company || COMPANY_BU_MATCH[STATE.company] || '') && window.MFG_GEO && typeof window.MFG_GEO.canMintDriverGateLink === 'function' && window.MFG_GEO.canMintDriverGateLink()) ? `<button type="button" class="pa-cmd-btn" id="inspDriverGateLinkBtn">${ic('send')} Driver Gate Link</button>` : '',
-        ((key === 'sites' || ((key === 'sales_tickets' || key === 'raw_purchases') && row.site)) && canAccessGeoCompany(row.company || COMPANY_BU_MATCH[STATE.company] || '')) ? `<button type="button" class="pa-cmd-btn" id="inspSuggestGatePinBtn">${ic('pin')} Suggest Gate Pin</button>` : '',
-        (key === 'equipment_defects' && isDefectOpen(row) && canEnterForm('repair')) ? `<button type="button" class="pa-cmd-btn" id="inspResolveWithRepairBtn">${ic('repair')} + Log Repair</button>` : '',
-        (isEquipInspect && canEnterForm('repair')) ? `<button type="button" class="pa-cmd-btn" id="inspLogRepairBtn">${ic('repair')} + Log Repair</button>` : '',
-        (key === 'equipment_defects' && isDefectOpen(row) && canEnterForm('partlog')) ? `<button type="button" class="pa-cmd-btn" id="inspResolveWithPartBtn">${ic('cog')} + Log Part Change</button>` : '',
-        (isEquipInspect && canEnterForm('partlog')) ? `<button type="button" class="pa-cmd-btn" id="inspLogPartBtn">${ic('cog')} + Log Part</button>` : '',
-        (isEquipInspect && canEnterForm('oillog')) ? `<button type="button" class="pa-cmd-btn" id="inspLogOilBtn">${ic('oillog')} + Log Oil</button>` : '',
-        (isEquipInspect && canEnterForm('defect')) ? `<button type="button" class="pa-cmd-btn" id="inspReportDefectBtn">${ic('warn')} + Report Warning</button>` : '',
-        isEquipInspect ? `<button type="button" class="pa-cmd-btn" data-insp-scroll-sg="truck_windows">${ic('ruler')} Truck Size Windows (${eqWindows.length})</button>` : ''
-      ],
+      declInspActs.tier2Html,
       [
         hasTopbarDateFilterActive() ? `<button type="button" class="pa-cmd-btn pa-cmd-scope-btn${_inspForceAllTime ? ' is-all-time' : ''}" id="inspScopePeriodToggle" data-insp-scope-toggle="1">${ic('calendar')} <span class="insp-scope-lbl">${esc(_inspForceAllTime ? 'All-Time (Filter Paused)' : `Scoped: ${formatInspectorRangeShort(getActiveInspectorDateRange())}`)}</span></button>` : '',
         `<button type="button" class="pa-cmd-btn" data-insp-open-hub="${esc(key)}">${ic('tables')} Open in Hub ↗</button>`,
@@ -166334,90 +167186,6 @@
 
     const prBtn = $('inspPrintBtn');
     if (prBtn) prBtn.addEventListener('click', () => window.print());
-    const inspBatchSignOffBtn = $('inspBatchSignOffBtn');
-    if (inspBatchSignOffBtn) {
-      inspBatchSignOffBtn.addEventListener('click', () => {
-        const bId = String(inspBatchSignOffBtn.getAttribute('data-bp-signoff-batch') || row.batch_id || '').trim();
-        if (bId) openBatchSignOffModal(bId, { returnFocus: inspBatchSignOffBtn });
-      });
-    }
-    const inspPpdBtn = $('inspPrePaydayCardBtn');
-    if (inspPpdBtn) {
-      inspPpdBtn.addEventListener('click', () => {
-        const sNm = row.staff || row.name || '';
-        const sCo = row.company || '';
-        const sYm = String(row.payroll_month || row.month || row.set_date || row.rep_date || row.date || '').slice(0, 7);
-        if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.openPrePaydaySummaryModal === 'function') {
-          window.MFG_AI_EDGE.openPrePaydaySummaryModal({
-            staff: sNm,
-            company: sCo,
-            month: /^\d{4}-\d{2}$/.test(sYm) ? sYm : ''
-          });
-        }
-      });
-    }
-    const inspRepDefBtn = $('inspReportDefectBtn');
-    if (inspRepDefBtn) {
-      inspRepDefBtn.addEventListener('click', () => {
-        const eqName = row.equipment || row.name || '';
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('defect', { eq: eqName, co: row.company || '' });
-      });
-    }
-    const inspLogRepairBtn = $('inspLogRepairBtn');
-    if (inspLogRepairBtn) {
-      inspLogRepairBtn.addEventListener('click', () => {
-        const eqName = row.equipment || row.name || '';
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('repair', { eq: eqName, co: row.company || '' });
-      });
-    }
-    const inspLogOilBtn = $('inspLogOilBtn');
-    if (inspLogOilBtn) {
-      inspLogOilBtn.addEventListener('click', () => {
-        const eqName = row.equipment || row.name || '';
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('oillog', { eq: eqName, co: row.company || '' });
-      });
-    }
-    const inspLogStaffAssignBtn = $('inspLogStaffAssignBtn');
-    if (inspLogStaffAssignBtn) {
-      inspLogStaffAssignBtn.addEventListener('click', () => {
-        const stName = row.staff || row.name || '';
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('staffassignment', { staff: stName, role: row.role || '', eq: row.default_equipment || row.equipment || '', co: row.company || '' });
-      });
-    }
-    const inspNewStaffContractBtn = $('inspNewStaffContractBtn');
-    if (inspNewStaffContractBtn) {
-      inspNewStaffContractBtn.addEventListener('click', () => {
-        const stName = row.staff || row.name || '';
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('employment', { staff: stName, role: row.role || '', co: row.company || '', samePerson: true });
-      });
-    }
-    const inspScanStaffIdBtn = $('inspScanStaffIdBtn');
-    if (inspScanStaffIdBtn) {
-      inspScanStaffIdBtn.addEventListener('click', () => {
-        let targetStaffId = key === 'staff_members' ? (row.id || '') : (row.enrolled_staff_id || row.staff_id || '');
-        if (!targetStaffId && key === 'employments') {
-          ensureStaffMembersSeeded();
-          const stName = norm(row.staff || row.name || '');
-          const stCo = row.company ? norm(canonCompany(row.company)) : '';
-          const smHit = ((SEED.records && SEED.records.staff_members) || []).find(s => s && !s.voided && norm(s.name || s.staff) === stName && (!stCo || !s.company || norm(canonCompany(s.company)) === stCo));
-          if (smHit) targetStaffId = smHit.id;
-        }
-        openStaffIdSmartScanModal({
-          staffId: targetStaffId,
-          company: row.company || '',
-          onSaved: () => {
-            if ($('recordInspector') && !$('recordInspector').hidden) {
-              showRecordInspector(key, row.id || idOrName, { preserveScroll: true });
-            }
-          }
-        });
-      });
-    }
     const inspBodyEl = $('inspectorBody');
     if (inspBodyEl) {
       inspBodyEl.querySelectorAll('[data-open-staff-id-scan]').forEach(btn => {
@@ -166434,17 +167202,6 @@
             }
           });
         });
-      });
-    }
-    const inspHrPrintPackBtn = $('inspHrPrintPackBtn');
-    if (inspHrPrintPackBtn) {
-      inspHrPrintPackBtn.addEventListener('click', () => {
-        const stName = row.staff || row.name || '';
-        const staffId = key === 'staff_members' ? (row.id || '') : (row.enrolled_staff_id || '');
-        const empId = key === 'employments' ? (row.id || '') : (row.enrolled_emp_id || '');
-        const staffCo = row.company || '';
-        closeRecordInspector({ restoreFocus: false });
-        openHrPrintPack({ staff: stName, staffId, empId, company: staffCo });
       });
     }
     if (!tc && activeTab === 'general') {
@@ -166574,14 +167331,6 @@
     };
     if (inspMarkRenewalBtn) inspMarkRenewalBtn.addEventListener('click', () => { void applyQuickRenewal('submitted'); });
     if (inspClearRenewalBtn) inspClearRenewalBtn.addEventListener('click', () => { void applyQuickRenewal(''); });
-    const inspNewSiteRawRuleBtn = $('inspNewSiteRawRuleBtn');
-    if (inspNewSiteRawRuleBtn) {
-      inspNewSiteRawRuleBtn.addEventListener('click', () => {
-        const sName = row.name || row.site || '';
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('pricerule_raw', { site: sName, supplier: row.supplier || '' });
-      });
-    }
     const inspNbStrip = $('inspSiteNetBackStrip');
     if (inspNbStrip) {
       const openNbRule = rowEl => {
@@ -166641,43 +167390,6 @@
           ev.preventDefault();
           openNbRule(rowEl);
         }
-      });
-    }
-    const inspNewSiteSalesRuleBtn = $('inspNewSiteSalesRuleBtn');
-    if (inspNewSiteSalesRuleBtn) {
-      inspNewSiteSalesRuleBtn.addEventListener('click', () => {
-        const sName = row.name || row.site || '';
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('pricerule', { site: sName, customer: row.customer || '' });
-      });
-    }
-    const inspLogPartBtn = $('inspLogPartBtn');
-    if (inspLogPartBtn) {
-      inspLogPartBtn.addEventListener('click', () => {
-        const eqName = row.equipment || row.name || '';
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('partlog', { eq: eqName, co: row.company || '' });
-      });
-    }
-    const inspResRepBtn = $('inspResolveWithRepairBtn');
-    if (inspResRepBtn) {
-      inspResRepBtn.addEventListener('click', () => {
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('repair', { eq: row.equipment || '', def: row.name || '', sub: row.subsystem || '', co: row.company || '' });
-      });
-    }
-    const inspResPartBtn = $('inspResolveWithPartBtn');
-    if (inspResPartBtn) {
-      inspResPartBtn.addEventListener('click', () => {
-        closeRecordInspector({ restoreFocus: false });
-        openEntryModal('partlog', { eq: row.equipment || '', def: row.name || '', part: row.part_name || '', sub: row.subsystem || '', co: row.company || '' });
-      });
-    }
-    const thPrBtn = $('inspThermalPrintBtn');
-    if (thPrBtn && window.MFG_PRINT) {
-      thPrBtn.addEventListener('click', () => {
-        const docType = key === 'raw_purchases' ? 'raw' : (key === 'fuel_intakes' ? 'fuel' : 'sales');
-        window.MFG_PRINT.openThermalPreviewModal(row, { docType });
       });
     }
 
@@ -167252,57 +167964,14 @@
       }
     };
 
-    const quickPinBtn = $('inspPinSiteQuickBtn');
-    if (quickPinBtn && modDrawer) {
-      quickPinBtn.addEventListener('click', () => openModifyDrawerAndFocus('site_coord_paste'));
-    }
-
-    const inspSugBtn = $('inspSuggestGatePinBtn');
-    if (inspSugBtn && window.MFG_GEO && typeof window.MFG_GEO.openSuggestGatePinModal === 'function') {
-      inspSugBtn.addEventListener('click', () => {
-        const tgtSiteName = key === 'sites' ? (row.name || row.Site || '') : (row.site || '');
-        const tgtSiteId = key === 'sites' ? String(row.id || '') : '';
-        const tgtCat = key === 'sites' ? resolveSiteCategory(row) : (key === 'raw_purchases' ? 'supplier' : 'customer');
-        window.MFG_GEO.openSuggestGatePinModal({
-          industry: row._industry || getActiveIndustry(),
-          company: row.company || COMPANY_BU_MATCH[STATE.company] || defaultEntryCompany() || 'WTC',
-          site_id: tgtSiteId,
-          site_name: tgtSiteName,
-          site_category: tgtCat,
-          existing_lat: row.latitude != null ? row.latitude : null,
-          existing_lng: row.longitude != null ? row.longitude : null
-        });
-      });
-    }
-    const inspMintBtn = $('inspDriverGateLinkBtn');
-    if (inspMintBtn && window.MFG_GEO && typeof window.MFG_GEO.mintDriverGateLink === 'function') {
-      inspMintBtn.addEventListener('click', () => {
-        const tgtSiteName = key === 'sites' ? (row.name || row.Site || '') : (row.site || '');
-        const tgtSiteId = key === 'sites' ? String(row.id || '') : '';
-        const tgtCat = key === 'sites' ? resolveSiteCategory(row) : (key === 'raw_purchases' ? 'supplier' : 'customer');
-        window.MFG_GEO.mintDriverGateLink({
-          industry: row._industry || getActiveIndustry(),
-          company: row.company || COMPANY_BU_MATCH[STATE.company] || defaultEntryCompany() || 'WTC',
-          site_id: tgtSiteId,
-          site_name: tgtSiteName,
-          site_category: tgtCat
-        });
-      });
-    }
+    inspActionCtx.openModifyDrawerAndFocus = openModifyDrawerAndFocus;
+    declInspActs.wire(bodyEl, inspActionCtx);
 
     const openLinkedStaffBtn = $('inspOpenLinkedStaffProfileBtn');
     if (openLinkedStaffBtn) {
       openLinkedStaffBtn.addEventListener('click', () => {
         const targetStaffId = String(openLinkedStaffBtn.getAttribute('data-staff-id') || '').trim();
         if (targetStaffId) showRecordInspector('staff_members', targetStaffId, { openModify: true });
-      });
-    }
-    const setPriceBtn = $('inspSetInvoicePriceBtn');
-    if (setPriceBtn) {
-      setPriceBtn.addEventListener('click', () => {
-        if (key === 'employments') openPendingSalaryModal(row.id);
-        else if (key === 'raw_purchases') openPendingRawPriceModal(row.id);
-        else openPendingExpensePriceModal(row.id);
       });
     }
     if (opts && (opts.focusModifyField || opts.openModify) && modDrawer && canUseInspModify) {
@@ -169631,22 +170300,6 @@
       }
     }));
 
-    const viewMapBtn = $('inspViewOnMapBtn');
-    if (viewMapBtn && window.MFG_GEO) {
-      viewMapBtn.addEventListener('click', () => {
-        if (key === 'regions') {
-          window.MFG_GEO.jumpToMapRegionOrSite({ region: row.name || row.region });
-          closeRecordInspector({ restoreFocus: false });
-          setView('reg_regions');
-        } else {
-          const siteNm = key === 'sites' ? (row.name || row.Site) : row.site;
-          window.MFG_GEO.jumpToMapRegionOrSite({ site: siteNm, region: row.region || '', bu: row.company || '' });
-          closeRecordInspector({ restoreFocus: false });
-          setView('reg_sites');
-        }
-      });
-    }
-
     if (!bodyEl._inspDelegatedWired) {
       bodyEl._inspDelegatedWired = true;
       bodyEl.addEventListener('click', e => {
@@ -169817,11 +170470,13 @@
     if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') {
       window.MFG_I18N.translateDom(panel);
     }
+    syncInspectorCmdOverflow(panel.querySelector('.pa-cmd-bar'));
     if (typeof balanceAllFormGrids === 'function') balanceAllFormGrids(bodyEl);
     restoreInspStepFocus(opts);
   }
 
   function closeRecordInspector(opts) {
+    closeInspectorMoreActionsPopover();
     const plainOpts = (opts && typeof opts === 'object' && typeof opts.preventDefault !== 'function') ? opts : null;
     const isPurge = Boolean(plainOpts && plainOpts.purgeDom);
     const shouldRestoreFocus = !plainOpts || plainOpts.restoreFocus !== false;
@@ -237717,6 +238372,10 @@
         }
         const ins = $('recordInspector');
         if (ins && !ins.hidden) {
+          if (closeInspectorMoreActionsPopover({ focusBtn: true })) {
+            e.preventDefault();
+            return;
+          }
           if ($('inspAccountBriefPopover') && window.MFG_ASK && typeof window.MFG_ASK.closeInspectorBrief === 'function') {
             window.MFG_ASK.closeInspectorBrief();
             return;
@@ -240651,6 +241310,9 @@
     saveModalEntry: typeof saveModalEntry === 'function' ? saveModalEntry : null,
     openEntryModalForRecord: typeof openEntryModalForRecord === 'function' ? openEntryModalForRecord : null,
     closeEntryModal: typeof closeEntryModal === 'function' ? closeEntryModal : null,
+    registerInspectorActions: typeof registerInspectorActions === 'function' ? registerInspectorActions : null,
+    unregisterInspectorActions: typeof unregisterInspectorActions === 'function' ? unregisterInspectorActions : null,
+    syncInspectorCmdOverflow: typeof syncInspectorCmdOverflow === 'function' ? syncInspectorCmdOverflow : null,
     openBatchPaydayModal: typeof openBatchPaydayModal === 'function' ? openBatchPaydayModal : null,
     closeBatchPaydayModal: typeof closeBatchPaydayModal === 'function' ? closeBatchPaydayModal : null,
     buildBatchSignOffContext: typeof buildBatchSignOffContext === 'function' ? buildBatchSignOffContext : null,
