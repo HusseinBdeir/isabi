@@ -30,6 +30,16 @@ sys.path.insert(0, str(BUILD))
 import release_batch as RB  # noqa: E402
 import release_lock as RL  # noqa: E402
 
+# As in verify_release_batch.py: entry tickets and passes kept by content are checked in verify_release_lead.py. Here
+# changes join without a preflight, and no store of this PC is read or written.
+os.environ[RB.TICKETS_ENV] = "off"
+os.environ[RB.PASSES_ENV] = "off"
+os.environ[RB.GSA.SET_ASIDE_PATH_ENV] = os.path.join(tempfile.gettempdir(), f"isabi-gates-set-aside-test-{os.getpid()}.json")
+_STORES = tempfile.mkdtemp(prefix="isabi-release-stores-")
+os.environ[RB.PASS_DIR_ENV] = os.path.join(_STORES, "passes")
+os.environ[RB.TICKET_DIR_ENV] = os.path.join(_STORES, "tickets")
+os.environ[RB.PREFLIGHT_DIR_ENV] = os.path.join(_STORES, "preflight")
+
 RESULTS: list[tuple[bool, str]] = []
 IDENT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
 SW = ("const SHELL_CACHE = 'isabi-mfg-v19.6.100';\nconst DATA_CACHE = 'isabi-mfg-data-v3';\n"

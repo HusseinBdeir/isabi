@@ -30,6 +30,15 @@ import release_lock as RL  # noqa: E402
 # The record of gates set aside (build/gates_set_aside.py) lives in the home folder. The checks of the release line
 # (this file and the ones that import it) read and write a throwaway one, never this PC's own.
 os.environ[RB.GSA.SET_ASIDE_PATH_ENV] = os.path.join(tempfile.gettempdir(), f"isabi-gates-set-aside-test-{os.getpid()}.json")
+# Entry tickets and passes kept by content have their own section in verify_release_lead.py. Everywhere else the
+# checks of the line join changes without a preflight and count every step a batch runs, so both are off, and their
+# stores, like the preflight's throwaway trees, are under the temp folder, never this PC's own.
+os.environ[RB.TICKETS_ENV] = "off"
+os.environ[RB.PASSES_ENV] = "off"
+_STORES = tempfile.mkdtemp(prefix="isabi-release-stores-")
+os.environ[RB.PASS_DIR_ENV] = os.path.join(_STORES, "passes")
+os.environ[RB.TICKET_DIR_ENV] = os.path.join(_STORES, "tickets")
+os.environ[RB.PREFLIGHT_DIR_ENV] = os.path.join(_STORES, "preflight")
 
 # Offline means offline: an inherited backend choice must never point this gate at the live Cloudflare coordinator.
 for _k in ("ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", "ISABI_BATCH_MAX"):

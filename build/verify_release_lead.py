@@ -1359,6 +1359,170 @@ def main() -> int:  # noqa: PLR0915
         check(st_pc == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (i1, i2, i3)),
               "and the three ship")
 
+        # 12s-3. entry tickets and passes kept by content (owner 2026-12-01): a change joins only after it passed the main
+        # suite by itself on current main (preflight: no lock, nothing joined, nothing deployed); a batch that is that
+        # same change on that same main does not run those steps again; a batch of several runs everything.
+        os.environ[RB.TICKETS_ENV] = "on"
+        os.environ[RB.PASSES_ENV] = "on"
+        pf_root = pathlib.Path(os.environ[RB.PREFLIGHT_DIR_ENV])
+        tk_dir = pathlib.Path(os.environ[RB.TICKET_DIR_ENV])
+        try:
+            def change(i: int, name: str) -> None:
+                V.feature(apps[i - 1], f"wt/{name}", {f"js/{name}.js": f"{name}\n"})
+                tick()
+
+            def pre(i: int, name: str, **kw):
+                return quiet(RB.preflight, S[i - 1], holder=f"session {i}", summary=f"{name} change", app_branch=f"wt/{name}", **kw)
+
+            def joined(i: int, name: str, **kw):
+                return quiet(RB.join, S[i - 1], holder=f"session {i}", summary=f"{name} change", app_branch=f"wt/{name}", **kw)
+
+            def last_ship() -> dict:
+                return next(json.loads(ln) for ln in reversed(log_lines()) if ln.strip() and not json.loads(ln).get("event"))
+
+            change(1, "tk_a")
+            kind_no, msg_no = raises(joined, 1, "tk_a")
+            check(kind_no == "BatchError" and "no entry ticket" in msg_no and "preflight --app-branch wt/tk_a" in msg_no
+                  and not V.line_ids(S[0], "waiting"),
+                  "a change with no preflight on record is refused at the door, with the command to run")
+            n_pf = len(calls)
+            st_pf, msg_pf = pre(1, "tk_a")
+            pf_calls = calls[n_pf:]
+            check(st_pf == "PASSED" and [c[0] for c in pf_calls] == ["main:desktop", "main:mobile", "main:boot"]
+                  and all(c[1] == "" for c in pf_calls),
+                  "preflight runs the main suite on main plus the one change, without a leader's turn at the browser slot")
+            check(RL.read_remote_lock(S[0]) == ("", {}) and not V.line_ids(S[0], "waiting") and len(list(tk_dir.glob("*.json"))) == 1
+                  and not list(pf_root.glob("*/isabi")) and not list(pf_root.glob("*/isabi-app")),
+                  "it takes no lock and joins nothing; the ticket is written and its throwaway trees are gone")
+            n_again = len(calls)
+            st_pf2, _m = pre(1, "tk_a")
+            check(st_pf2 == "PASSED" and len(calls) == n_again, "run again on the same trees, nothing is run a second time")
+            tk = joined(1, "tk_a")
+            check(tk.get("state") == "waiting" and bool((tk.get("ticket") or {}).get("key")) and tk["ticket"].get("level") == "suites",
+                  "with its ticket the change joins the line")
+            n_ld = len(calls)
+            st_ld, _m, _o = driven()
+            ld_keys = keys(n_ld)
+            check(st_ld == "EMPTY" and V.entry(S[0], tk["id"]).get("state") == "shipped"
+                  and not [k for k in ld_keys if k.startswith("main:")] and ld_keys.count("sync") == 1 and "deploy" in ld_keys
+                  and sorted(last_ship().get("reused") or []) == ["main:boot", "main:desktop", "main:mobile"],
+                  "a batch that is that one change on that same main does not run the main suite again; sync and deploy do run")
+
+            change(1, "tk_b")
+            change(2, "tk_c")
+            pre(1, "tk_b")
+            pre(2, "tk_c")
+            tb, tc = joined(1, "tk_b"), joined(2, "tk_c")
+            n_two = len(calls)
+            st_two, _m, _o = driven()
+            two_keys = keys(n_two)
+            check(st_two == "EMPTY" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tb, tc))
+                  and two_keys.count("main:desktop") == 1 and two_keys.count("main:mobile") == 1 and not last_ship().get("reused"),
+                  "a batch of two has other trees: the suite runs on the two together, the one test the line still makes")
+
+            # a full preflight: the batch of that one change only copies, commits and deploys
+            change(3, "tk_full")
+            n_full = len(calls)
+            st_full, _m = pre(3, "tk_full", full=True)
+            check(st_full == "PASSED" and keys(n_full) == ["main:desktop", "main:mobile", "main:boot", "sync"],
+                  "preflight --full also runs sync_app.py with its gates")
+            tf = joined(3, "tk_full")
+            seen_sync: list[list[str]] = []
+
+            def note_sync(unit, log, env, cwd):
+                if unit["key"] == "sync":
+                    seen_sync.append(list(unit["argv"]))
+                return fake_exec(unit, log, env, cwd)
+
+            n_fl = len(calls)
+            st_fl, _m, _o = driven(note_sync)
+            check(st_fl == "EMPTY" and V.entry(S[0], tf["id"]).get("state") == "shipped" and not [k for k in keys(n_fl) if k.startswith("main:")]
+                  and len(seen_sync) == 1 and "--skip-release-gates" in seen_sync[0] and "--skip-speed-gate" in seen_sync[0]
+                  and "sync" in (last_ship().get("reused") or []),
+                  "after a full preflight the batch runs sync_app.py for its copy only: its gates passed on these same trees")
+
+            # a failed preflight gives no ticket
+            change(1, "tk_bad")
+            fail["main:mobile"] = 2
+            st_bad, msg_bad = pre(1, "tk_bad")
+            kind_bad, _mb = raises(joined, 1, "tk_bad")
+            check(st_bad == "FAILED" and "main:mobile" not in fail or fail.get("main:mobile") == 0, "the failing suite was run twice before the preflight gave up")
+            check(st_bad == "FAILED" and "does not get its ticket" in msg_bad and kind_bad == "BatchError",
+                  "a change that fails the suite by itself gets no ticket and cannot join")
+            st_bad2, _m = pre(1, "tk_bad")
+            tbad = joined(1, "tk_bad")
+            check(st_bad2 == "PASSED" and tbad.get("state") == "waiting", "once it passes it gets its ticket and joins")
+
+            # a ticket is for exact commits, for the gates named, and for a main that has not moved far
+            change(2, "tk_new")
+            pre(2, "tk_new")
+            V.feature(apps[1], "wt/tk_new", {"js/tk_new.js": "tk_new, pushed again\n"})
+            tick()
+            kind_new, msg_new = raises(joined, 2, "tk_new")
+            check(kind_new == "BatchError" and "no preflight on record" in msg_new, "a new push needs a new preflight")
+            pre(2, "tk_new")
+            kind_g, msg_g = raises(joined, 2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
+            check(kind_g == "BatchError" and "did not run the gate" in msg_g, "a gate named at the door must have been in the preflight")
+            n_g = len(calls)
+            st_g, _m = pre(2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
+            check(st_g == "PASSED" and keys(n_g) == ["gates:isabi-app: node build/verify_a.mjs"],
+                  "the preflight then runs that gate, and only it (the suite already passed on these trees)")
+            tk_file = next(p for p in tk_dir.glob("*.json") if json.loads(p.read_text(encoding="utf-8")).get("gates"))
+            doc_old = json.loads(tk_file.read_text(encoding="utf-8"))
+            now_shell = RB.shell_ver_of(RB._blob(apps[1], "origin/main:sw.js"))
+            far = ".".join(now_shell.split(".")[:-1] + [str(int(now_shell.split(".")[-1]) - RB.TICKET_MAX_BEHIND - 1)])
+            tk_file.write_text(json.dumps(dict(doc_old, mainShell=far)), encoding="utf-8")
+            kind_far, msg_far = raises(joined, 2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
+            tk_file.write_text(json.dumps(doc_old), encoding="utf-8")
+            check(kind_far == "BatchError" and "main has moved" in msg_far, "a ticket from more than five releases ago is refused")
+            tnew = joined(2, "tk_new", gates=("isabi-app: node build/verify_a.mjs",))
+            check(tnew.get("state") == "waiting" and bool(tnew.get("ticket")), "with a ticket that still counts it joins")
+
+            # the owner's word
+            change(3, "tk_word")
+            tword = joined(3, "tk_word", no_ticket="owner: hotfix, checked by hand")
+            check((tword.get("ticket") or {}).get("waived") == "owner: hotfix, checked by hand", "--no-ticket writes the owner's reason on the entry")
+
+            # a change that waits without a ticket (joined before the rule) is never led and never left out; it keeps its
+            # place and gets its ticket the usual way
+            os.environ[RB.TICKETS_ENV] = "off"
+            change(1, "tk_old")
+            told = joined(1, "tk_old")
+            os.environ[RB.TICKETS_ENV] = "on"
+            _st_s, out_s = said(RB._print_status, RB.status(S[0]))
+            state_w, msg_w, _free = RB.poll_once(S[0], told["id"])
+            check("NO ENTRY TICKET" in out_s and state_w == "WAITING" and "no entry ticket" in msg_w and "preflight" in msg_w,
+                  "status and the session's own wait both say that a change waits for its ticket, and how to get it")
+            st_mix, _m, _o = driven()
+            e_old = V.entry(S[0], told["id"])
+            check(st_mix == "HELD" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tbad, tnew, tword))
+                  and e_old.get("state") == "waiting" and not e_old.get("leftOutAt") and not e_old.get("batch"),
+                  "the changes with a ticket ship; the one without stays in line, not led and not left out")
+            pre(1, "tk_old")
+            told2 = joined(1, "tk_old")
+            st_old, _m, _o = driven()
+            check(told2["id"] == told["id"] and bool(told2.get("ticket")) and st_old == "EMPTY"
+                  and V.entry(S[0], told["id"]).get("state") == "shipped",
+                  "its session runs preflight and joins again: same entry, same place, and it ships")
+
+            # a pass is kept for a few hours only, and never for a tree with changes of its own
+            change(1, "tk_age")
+            pre(1, "tk_age")
+            tick(RB.PASS_MAX_AGE_H * 3600 + 60)
+            n_age = len(calls)
+            pre(1, "tk_age")
+            check(keys(n_age) == ["main:desktop", "main:mobile", "main:boot"], "a pass older than the limit is not reused")
+            put(apps[0] / "js" / "app.js", V.APP_JS + "// an edit that is not committed\n")
+            dirty_key = RB._trees_key(S[0], apps[0])
+            git(apps[0], "checkout", "-q", "--", "js/app.js")
+            check(dirty_key == ("", {}) and bool(RB._trees_key(S[0], apps[0])[0]), "a tree with uncommitted changes has no key: nothing is kept or reused for it")
+            tage = joined(1, "tk_age")
+            st_age, _m, _o = driven()
+            check(st_age == "EMPTY" and V.entry(S[0], tage["id"]).get("state") == "shipped", "and the change ships")
+        finally:
+            os.environ[RB.TICKETS_ENV] = "off"
+            os.environ[RB.PASSES_ENV] = "off"
+
         # 12t. a check that ran out of time singles nobody out by passing later, on main or without a change: by then
         # the PC's browser slot is free again
         tm = join(1, "slow_one")
