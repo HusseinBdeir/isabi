@@ -287,8 +287,15 @@ def main() -> int:  # noqa: PLR0915
         st, msg, _free = RB.poll_once(A, eA["id"], known=eA)
         check(st == "WAITING" and "live serves v19.6.100" in msg, "a waiting session is not told SHIPPED while live serves an older version")
         os.environ[LIVE] = "19.6.101"
+        check(RB.wait(A, eA["id"], wait_s=0, poll_s=0, known=eA, quiet=True)[0] == "SHIPPED"
+              and entry(B, eA["id"]).get("speedCheck") == {"state": "pending"},
+              "once live serves it the session is told SHIPPED; its entry stays while the stopwatch still has to time it")
+        quiet(RB._set_fields, A, eA["id"], {"speedCheck": {"state": "running", "by": "Theo"}})
+        check(RB.wait(A, eA["id"], wait_s=0, poll_s=0, known=eA, quiet=True)[0] == "SHIPPED" and eA["id"] in line_ids(B),
+              "an entry the stopwatch is timing is not cleared under it either")
+        quiet(RB._set_fields, A, eA["id"], {"speedCheck": {"state": "ok", "by": "Theo"}})
         check(RB.wait(A, eA["id"], wait_s=0, poll_s=0, known=eA, quiet=True)[0] == "SHIPPED" and eA["id"] not in line_ids(B),
-              "once live serves it the session is told SHIPPED and its entry is cleared")
+              "once it is timed, the session's next wait clears its entry")
         check(RB.poll_once(A, eA["id"], known=eA)[0] == "SHIPPED", "asking again after the entry is cleared still reads SHIPPED")
 
         # 6. whose turn

@@ -1236,7 +1236,12 @@ def _wait(cwd: Path, entry_id: str, *, wait_s: int, poll_s: int | None, known: d
         if state == "SHIPPED":  # collected by its own session: the entry has done its job
             try:
                 done_entry = next((e for e in read_line(cwd) if e["id"] == entry_id and e.get("state") == "shipped"), None)
-                if done_entry:
+                # ...unless the stopwatch that runs after the deploy still has to time it (speedCheck pending or running,
+                # see done): the host service finds its work, and the sidebars their mark, in this entry. It is then
+                # cleared with the rest a day after the ship (_prune), or by this session's next wait once it is timed.
+                speed = done_entry.get("speedCheck") if done_entry else None
+                owed = isinstance(speed, dict) and speed.get("state") in ("pending", "running")
+                if done_entry and not owed:
                     _delete_entry(cwd, done_entry)
             except RL.LockError:  # the change is live either way; an uncollected entry is pruned after 24 hours
                 pass
