@@ -5817,6 +5817,24 @@ export function mergeCompanyPolicyDefaultEntry(curRaw, incRaw) {
     bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(curMs) ? curMs + 1000 : 0);
   }
 
+  // Sub-clock 3: who uses the attendance machine (att_capture.updated_at). A device that saves another field
+  // of the entry from an older copy never puts back an older choice of people.
+  // (server.py _merge_company_policy_default_entry does the same.)
+  const curCap = (curObj.att_capture && typeof curObj.att_capture === 'object' && !Array.isArray(curObj.att_capture)) ? curObj.att_capture : null;
+  const incCap = (incObj.att_capture && typeof incObj.att_capture === 'object' && !Array.isArray(incObj.att_capture)) ? incObj.att_capture : null;
+  const curCapTs = String((curCap && curCap.updated_at) || '');
+  const incCapTs = String((incCap && incCap.updated_at) || '');
+  if (incWinsOverall) {
+    if (curCap && (!incCap || (curCapTs && (!incCapTs || tsCmp(curCapTs, incCapTs) > 0)))) {
+      merged.att_capture = curCap;
+      const incMs = Date.parse(nxtTs);
+      bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(incMs) ? incMs + 1000 : 0);
+    }
+  } else if (incCap && (!curCap || (incCapTs && (!curCapTs || tsCmp(incCapTs, curCapTs) > 0)))) {
+    merged.att_capture = incCap;
+    bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(curMs) ? curMs + 1000 : 0);
+  }
+
   // Posted perk months: their own month-by-month rule, whoever wins the entry.
   const pp = mergePerkPostings(curObj.perk_postings, incObj.perk_postings);
   if (Object.keys(pp).length) merged.perk_postings = pp;
@@ -5848,6 +5866,17 @@ export function sessionHasPayrollDollars(session) {
   if (!session) return true;
   try {
     return Boolean(getSessionSeatLens(session).payrollDollars);
+  } catch (_) {
+    return false;
+  }
+}
+
+// A seat may change who uses the attendance machine only with void rights (the change takes rows out of
+// attendance). No session = a system merge (stored copies), which is allowed.
+export function sessionCanVoid(session) {
+  if (!session) return true;
+  try {
+    return Boolean(getSessionWritePerms(session).voidData);
   } catch (_) {
     return false;
   }
@@ -6056,6 +6085,14 @@ export function mergeWorkSchedulesDocs(prevWsRaw, nextWsRaw, session, restrictRl
         const guarded = guardIncomingPerkPostings(storedPp || {}, nv.perk_postings, sessionIsOwner(session), session.__perkStampMs || Date.now(), String((session && (session.name || session.user_id || session.id)) || ''));
         if (guarded !== nv.perk_postings) nvIn = Object.assign({}, nv, { perk_postings: guarded });
       }
+    }
+    // Who uses the attendance machine takes machine rows out of attendance (voids) on the next device that may
+    // void: a seat without void rights never changes it, whatever its app sends (server.py does the same).
+    if (session && Object.prototype.hasOwnProperty.call(nvIn, 'att_capture') && !sessionCanVoid(session)) {
+      const pvCap = mergedDefs[targetKey];
+      nvIn = Object.assign({}, nvIn);
+      if (pvCap && typeof pvCap === 'object' && pvCap.att_capture && typeof pvCap.att_capture === 'object') nvIn.att_capture = pvCap.att_capture;
+      else delete nvIn.att_capture;
     }
     mergedDefs[targetKey] = mergeCompanyPolicyDefaultEntry(mergedDefs[targetKey], nvIn);
   }

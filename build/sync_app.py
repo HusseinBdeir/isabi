@@ -162,6 +162,9 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_inspector_cmd_bar.mjs", "node"),  # 360° Inspector .pa-cmd-bar priority order, Modify Record CTA, 0 EN/AR/FR toggle & Light/Dark contrast
     ("isabi", "build/verify_id_renewal_edge.mjs", "node"),  # WhatsApp ID renewal links: upload-only, one submission, HR-only company-scoped list/fetch/close
     ("isabi", "build/verify_sync_unchanged_edge.mjs", "node"),  # "nothing changed" answered from the head row and a key: equal to the whole read on every ask, what ends a key, never for a ticket or the demo
+    ("isabi", "build/verify_att_capture_edge.mjs", "node"),  # Edge: who uses the attendance machine keeps its own clock on the business entry; company-scoped
+    ("isabi-app", "build/verify_att_capture_local.py", "python"),  # server.py: the same own-clock rule for who uses the attendance machine
+    ("isabi-app", "build/verify_att_machine_or_hand.mjs", "node"),  # Who Uses the Machine: by-hand punches make no row, rows leave / come back, preview = apply, sync, EN/AR/FR
 ]
 
 
