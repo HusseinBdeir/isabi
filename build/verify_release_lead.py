@@ -1674,10 +1674,14 @@ def main() -> int:  # noqa: PLR0915
             ttwin = quiet(RB.join, S[1], holder="session 2", summary="tk_bad twin", app_branch="wt/tk_bad_twin",
                           no_ticket="owner: checked by hand")
             tick()
+            quiet(RB._set_fields, S[0], tbad["id"], {"batch": {"lockId": "a-batch-that-is-gone", "holder": "driver"}})
             fail["main:desktop"] = 2
             st_bad3, msg_bad3 = pre(1, "tk_bad")
             fail.clear()
             e_bad3 = V.entry(S[0], tbad["id"])
+            check((e_bad3.get("batch") or {}).get("lockId") == "a-batch-that-is-gone" and not e_bad3.get("ticket"),
+                  "the stamp of a batch that is no longer being released does not shield an entry from the void")
+            quiet(RB._set_fields, S[0], tbad["id"], {"batch": None})
             kind_b3, msg_b3 = raises(joined, 1, "tk_bad")
             check(st_bad3 == "FAILED" and tbad["id"] in msg_bad3 and not tk_bad_file.exists()
                   and e_bad3.get("state") == "waiting" and not e_bad3.get("ticket") and not e_bad3.get("leftOutAt")
@@ -1781,6 +1785,25 @@ def main() -> int:  # noqa: PLR0915
                   "the claim is named by the commits alone: the same commits under another branch name meet at the same claim")
             tcl = joined(3, "tk_claim")
 
+            # a preflight that failed on another PC is answered by running the steps again here, not by older passes
+            change(3, "tk_two_pcs")
+            pre(3, "tk_two_pcs")
+            ttwo = joined(3, "tk_two_pcs")
+            os.environ[RB.PASS_DIR_ENV] = str(pass_dir.parent / "passes-of-another-pc")
+            tick()
+            fail["main:boot"] = 2
+            st_pc2, _m = pre(3, "tk_two_pcs")
+            fail.clear()
+            os.environ[RB.PASS_DIR_ENV] = str(pass_dir)
+            tick()
+            n_pc1 = len(calls)
+            st_pc1, _m = pre(3, "tk_two_pcs")
+            ttwo_back = joined(3, "tk_two_pcs")
+            check(st_pc2 == "FAILED" and st_pc1 == "PASSED" and keys(n_pc1) == ["main:desktop", "main:mobile", "main:boot"]
+                  and ttwo_back["id"] == ttwo["id"] and bool(ttwo_back.get("ticket")) and not ttwo_back.get("ticketVoid"),
+                  "after a preflight of the same commits failed on another PC, this PC's older passes do not give the ticket "
+                  "back: every step runs again")
+
             # the owner's word
             change(3, "tk_word")
             tword = joined(3, "tk_word", no_ticket="owner: hotfix, checked by hand")
@@ -1798,7 +1821,7 @@ def main() -> int:  # noqa: PLR0915
                   "status and the session's own wait both say that a change waits for its ticket, and how to get it")
             st_mix, _m, _o = driven()
             e_old = V.entry(S[0], told["id"])
-            check(st_mix == "HELD" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tbad, tnew, tword, tcl))
+            check(st_mix == "HELD" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (tbad, tnew, tword, tcl, ttwo))
                   and e_old.get("state") == "waiting" and not e_old.get("leftOutAt") and not e_old.get("batch"),
                   "the changes with a ticket ship; the one without stays in line, not led and not left out")
             pre(1, "tk_old")
@@ -1834,6 +1857,25 @@ def main() -> int:  # noqa: PLR0915
             check(RB._hold_pick(D, D_app, [fx, fy, fh], fetch=False) == []
                   and [x["id"] for x in RB._hold_pick(D, D_app, [fy, fh], fetch=False)] == ["y", "h"],
                   "a held change is not led alone when the change it would ride beside waits for a ticketless one")
+            fg = {"id": "g", "state": "waiting", "app": {"branch": "wt/g", "sha": "c" * 40}, "ticket": {"at": "t"}}
+            fh2 = {"id": "h2", "state": "waiting", "app": {"branch": "wt/h2", "sha": "d" * 40}, "ticket": {"at": "t"},
+                   "hold": {"until": soon, "with": ["g"]}}
+            real_groups = RB._share_groups
+
+            def fake_groups(_cwd, _app, entries, *, fetch=False):   # g and h2 share unreleased commits
+                ids = [x["id"] for x in entries]
+                pair = [x for x in entries if x["id"] in ("g", "h2")]
+                return [[x] for x in entries if x["id"] not in ("g", "h2")] + ([pair] if pair and ids else [])
+
+            RB._share_groups = fake_groups
+            try:
+                pick_gh = [x["id"] for x in RB._hold_pick(D, D_app, [fx, fy, fg, fh2], fetch=False)]
+                pick_gh_free = [x["id"] for x in RB._hold_pick(D, D_app, [fy, fg, fh2], fetch=False)]
+            finally:
+                RB._share_groups = real_groups
+            check(pick_gh == [] and pick_gh_free == ["y", "g", "h2"],
+                  "a held change that loses its only new company to a ticketless one stays behind whole: the change that "
+                  "shares its commits is not led without it")
             check(st_st == "HELD" and "without an entry ticket" in msg_st and "built on one of those" in msg_st
                   and V.entry(S[0], tfree["id"]).get("state") == "shipped"
                   and e_base.get("state") == "waiting" and e_top.get("state") == "waiting" and bool(e_top.get("ticket"))

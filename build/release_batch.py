@@ -2588,8 +2588,18 @@ def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] 
         bound |= _built_on(cwd, app, order, no_ticket, fetch=fetch)
     if not bound:
         return order
-    # Judged again: a held change is never led alone, and what it was to ride beside may be what just fell away.
-    return _hold_order([e for e in order if e["id"] not in bound], company=company)
+    # Judged again: a held change is never led alone, and what it was to ride beside may be what just fell away. A
+    # held change that falls away now stays behind whole, like one left behind the first time.
+    rest = [e for e in order if e["id"] not in bound]
+    while True:
+        again = _hold_order(rest, company=company)
+        fell = {e["id"] for e in rest} - {e["id"] for e in again}
+        if not fell:
+            return again
+        tied = {e["id"] for g in _share_groups(cwd, app, waiting, fetch=fetch) if any(x["id"] in fell for x in g) for e in g}
+        rest = [e for e in again if e["id"] not in tied]
+        if len(rest) == len(again):
+            return again
 
 
 def _solo_group_ids(cwd: Path, app: Path, waiting: list[dict]) -> tuple[list[list[dict]], set[str]]:
@@ -3526,6 +3536,25 @@ def _preflight_cleanup(cwd: Path, app: Path, root: Path, *, keep_claim: bool = F
         pass
 
 
+def _void_at(cwd: Path, parts: dict) -> dt.datetime | None:
+    """When a preflight of these same commits last failed for a change that waits in line (its `ticketVoid`), on
+    whichever PC; None when none did, or the line cannot be read. Never raises."""
+    try:
+        line = read_line(cwd)
+    except (RL.LockError, OSError):
+        return None
+    found = None
+    for e in line:
+        void = e.get("ticketVoid")
+        if (e.get("state") != "waiting" or not isinstance(void, dict)
+                or not all((e.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))):
+            continue
+        at = RL._parse_iso(str(void.get("at") or ""))
+        if at is not None and (found is None or at > found):
+            found = at
+    return found
+
+
 def _void_entry_tickets(cwd: Path, parts: dict, *, by: str, why: str) -> str:
     """A preflight of these commits has just failed a step: a change that waits in line with these same commits (both
     halves the same) loses the ticket an earlier preflight gave it, and its entry says who found what, where
@@ -3633,6 +3662,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         units = [u for u in _lead_units(wt_site, wt_app, batch) if u["step"] in want]
         tkey, trees = _trees_key(wt_site, wt_app)
         have = _load_passes(tkey) if _passes_on() else {}
+        void_at = _void_at(cwd, parts) if have else None
+        if void_at is not None:   # passes from before that failure do not answer it: those steps run again
+            have = {k: v for k, v in have.items() if (RL._parse_iso(str(v.get("at") or "")) or void_at) > void_at}
         env = _lead_env(holder)
         for k in _PASS_SKIP_ENVS:                       # a preflight is a check: this shell's shortcuts do not apply to it
             env.pop(k, None)
