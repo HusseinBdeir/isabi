@@ -731,7 +731,6 @@
     draftIdleLockOverride: null,
     _officialScopeActive: false,
     _canSeeTaxBreakdown: false,
-    rawSiteFilter: 'expense',
     partDispFilter: 'all',
     unitHealthFilter: 'all',
     indAssetFilter: {},
@@ -6993,7 +6992,9 @@
       // A site that only ever carried transport (a customer delivery site) counts its transport loads.
       if (!r.loads) r.loads = r.haul_loads;
       r.mat_rem = round2(r.mat_cr - r.mat_pd);
+      r.trans_sup_cr = round2(r.trans_cr - r.trans_cust_cr);
       r.trans_rem = round2(r.trans_cr - r.trans_pd);
+      r.total_cr = round2(r.mat_cr + r.trans_cr);
       r.total_rem = round2(r.mat_rem + r.trans_rem);
       const owners = Array.from(r._owners.values());
       const haulers = [];
@@ -11595,9 +11596,12 @@
       { key: 'mat_cr', label: 'Mat. Credit ($)', kind: 'numeric' },
       { key: 'mat_pd', label: 'Mat. Paid ($)', kind: 'numeric' },
       { key: 'mat_rem', label: 'Mat. Remaining ($)', kind: 'numeric' },
+      { key: 'trans_sup_cr', label: 'Supplier Trans ($)', kind: 'numeric' },
+      { key: 'trans_cust_cr', label: 'Customer Trans ($)', kind: 'numeric' },
       { key: 'trans_cr', label: 'Trans. Credit ($)', kind: 'numeric' },
       { key: 'trans_pd', label: 'Trans. Paid ($)', kind: 'numeric' },
       { key: 'trans_rem', label: 'Trans. Remaining ($)', kind: 'numeric' },
+      { key: 'total_cr', label: 'Total Credit ($)', kind: 'numeric' },
       { key: 'total_rem', label: 'Total Remaining ($)', kind: 'numeric' }
     ],
     raw_trans_pay: [
@@ -11655,15 +11659,6 @@
       { key: 'product', label: 'Product' },
       { key: 'method', label: 'Method' },
       { key: 'trans_price', label: 'Transport ($)', kind: 'numeric' }
-    ],
-    sites: [
-      { key: 'site', label: 'Site Name' },
-      { key: 'site_kind', label: 'Type' },
-      { key: 'mat_qty', label: 'Qty (m³)', kind: 'numeric' },
-      { key: 'mat_credit', label: 'Mat. Credit ($)', kind: 'numeric' },
-      { key: 'quarry_haul', label: 'Supplier Trans ($)', kind: 'numeric' },
-      { key: 'sales_haul', label: 'Customer Trans ($)', kind: 'numeric' },
-      { key: 'total_credit', label: 'Total Credit ($)', kind: 'numeric' }
     ],
     equip: [
       { key: 'Type', label: 'Type' },
@@ -12048,7 +12043,7 @@
     if (!t || !c) return false;
     if (t === 'raw_site_owners') return /^(?:quarry_cr|quarry_pd|quarry_rem)$/i.test(c);
     if (t === 'raw_trans_pay') return /^(?:trans_sup_cr|trans_cust_cr|trans_cr|trans_pd|trans_rem)$/i.test(c);
-    if (t === 'raw_site_bal') return /^(?:mat_cr|mat_pd|mat_rem|trans_cr|trans_pd|trans_rem|total_rem)$/i.test(c);
+    if (t === 'raw_site_bal') return /^(?:mat_cr|mat_pd|mat_rem|trans_sup_cr|trans_cust_cr|trans_cr|trans_pd|trans_rem|total_cr|total_rem)$/i.test(c);
     if (t === 'trd_oem_payables') return /^(?:billed_fob_usd|backorder_fob_usd)$/i.test(c);
     if (t === 'trd_freight_payables') return /^(?:freight_usd|customs_usd|clearance_usd|insurance_usd|total_uplift_usd)$/i.test(c);
     if (t === 'sites') return /^(?:mat_credit|quarry_haul|sales_haul|total_credit|paid|remaining)$/i.test(c);
@@ -41124,7 +41119,6 @@
     const ownerChip = (key, label) => `<button type="button" class="filter-chip ${activeOwnerChip === key ? 'active' : ''}" data-rawowner-chip="${esc(key)}">${label}</button>`;
     const transChip = (key, label) => `<button type="button" class="filter-chip ${activeTransChip === key ? 'active' : ''}" data-rawtrans-chip="${esc(key)}">${label}</button>`;
     const shChip = (key, label) => `<button type="button" class="filter-chip ${STATE.salesHaulFilter === key ? 'active' : ''}" data-saleshaul-chip="${esc(key)}">${label}</button>`;
-    const siteChip = (key, label) => `<button type="button" class="filter-chip ${STATE.rawSiteFilter === key ? 'active' : ''}" data-rawsite-chip="${esc(key)}">${label}</button>`;
 
     // Same as Sales: with column filters or a chart drill on, the cards and TOTAL add up the rows listed.
     const rawFilt = !warmOnly && hasActiveColFilters('raw');
@@ -41253,6 +41247,10 @@
         const k = norm(name);
         return k ? window.MFG_NAMEBOOK.canonNorm(k) : k;
       };
+      const canonSupName = rawName => {
+        const nk = normSupKey(rawName);
+        return (nk && (supCanon.get(nk) || (window.MFG_NAMEBOOK && window.MFG_NAMEBOOK.display(nk)))) || String(rawName || '').trim();
+      };
       const siteCanon = new Map();
       const jvSiteKeys = new Set();
       (SEED.records.sites || []).forEach(st => {
@@ -41280,6 +41278,8 @@
           o = {
             site: disp,
             is_jv: jvSiteKeys.has(sk) || /\bjv\b/i.test(disp),
+            _owners: new Set(),
+            _haulers: new Set(),
             raw_loads: 0,
             bundled_loads: 0,
             separate_loads: 0,
@@ -41309,14 +41309,18 @@
         const mat = isCash ? 0 : sgn * Number(r.cost || 0);
         const haul = isCash ? 0 : sgn * Number(r.trans_cost || 0);
         if (r.truck_owner) {
-          const nkTo = normSupKey(r.truck_owner);
-          scopeHaulers.push((nkTo && (supCanon.get(nkTo) || window.MFG_NAMEBOOK.display(nkTo))) || String(r.truck_owner).trim());
+          scopeHaulers.push(canonSupName(r.truck_owner));
         }
         const st = ensureSite(r.site || '(Unassigned Site)');
         if (sgn > 0) st.raw_loads += 1;
         const soNorm = normSupPayable(r.site_owner);
         const coNorm = normSupPayable(r.company);
         const isOwnMat = !soNorm || soNorm === 'excluded' || soNorm === 'none' || soNorm === coNorm;
+        if (!isOwnMat) st._owners.add(canonSupName(r.site_owner));
+        const toNorm = normSupPayable(r.truck_owner);
+        if (toNorm && toNorm !== 'excluded' && toNorm !== 'none' && toNorm !== coNorm && r.transport_by !== 'Company fleet' && r.transport_by !== 'Supplier-delivered') {
+          st._haulers.add(canonSupName(r.truck_owner));
+        }
         if (isOwnMat && sgn > 0) st.own_mat_loads += 1;
         if (rm === 'Credit' && Number(r.cost || 0) === 0 && !isOwnMat) {
           st.unpriced_raw_loads += 1;
@@ -41349,10 +41353,13 @@
         const isCred = (mth === 'Credit' || mth === 'CR Return' || mth === 'Credit Return');
         if (isCred) {
           if (s.truck_owner) {
-            const nkSt = normSupKey(s.truck_owner);
-            scopeHaulers.push((nkSt && (supCanon.get(nkSt) || window.MFG_NAMEBOOK.display(nkSt))) || String(s.truck_owner).trim());
+            scopeHaulers.push(canonSupName(s.truck_owner));
           }
           const dst = ensureSite(s.site || '(Unassigned Customer Site)');
+          const toSt = normSupPayable(s.truck_owner);
+          if (toSt && toSt !== 'wtc' && toSt !== 'sibline' && toSt !== 'bbconstruction' && toSt !== 'excluded' && toSt !== 'none') {
+            dst._haulers.add(canonSupName(s.truck_owner));
+          }
           dst.sales_haul_loads += 1;
           dst.sales_haul += tp;
         }
@@ -41367,6 +41374,12 @@
         o.total_credit = round2(o.mat_credit + o.quarry_haul + o.sales_haul);
         o.has_expense = Boolean(o.mat_qty > 0 || o.total_credit !== 0 || o.raw_loads > 0 || o.sales_haul_loads > 0);
         if (!o.has_expense) return;
+        const owners = Array.from(o._owners);
+        const ownerKeys = new Set(owners.map(x => normSupKey(x)));
+        const haulers = Array.from(o._haulers).filter(h => !ownerKeys.has(normSupKey(h)));
+        o.parties = owners.concat(haulers).join(', ');
+        delete o._owners;
+        delete o._haulers;
         o.has_raw = Boolean(o.raw_loads > 0 || o.mat_credit !== 0 || o.quarry_haul !== 0 || o.mat_qty > 0);
         o.has_cust_haul = Boolean(o.sales_haul !== 0 || o.sales_haul_loads > 0);
         o.is_bundled_only = Boolean(!o.is_jv && o.bundled_loads > 0 && o.separate_loads === 0 && Math.abs(o.quarry_haul) < 0.005);
@@ -41543,45 +41556,148 @@
     const sumSoPd = isSoUnfiltered ? round2(legBrk.totals.quarry_pd) : round2(_sumSoPd);
     const sumSoRem = isSoUnfiltered ? round2(legBrk.totals.quarry_rem) : round2(_sumSoRem);
 
-    // ---- 1c) Site by site: material and transport credit, the payments that name the site, what remains ----
-    const siteBalAll = getSitePayablesRows(legBrk);
-    const activeSiteBalChip = (!canRawExp && STATE.rawSiteBalFilter && STATE.rawSiteBalFilter !== 'all') ? 'all' : (STATE.rawSiteBalFilter || 'all');
+    // ---- 1c) Unified Site by site: material & transport credit, site payments, remaining & unpriced loads ----
+    const siteAllList = rawRecon.siteAllList;
+    const siteMetaByKey = new Map();
+    for (let i = 0; i < siteAllList.length; i++) {
+      const s = siteAllList[i];
+      if (!s || !s.site) continue;
+      const sk = normSiteMatch(s.site);
+      if (sk && !siteMetaByKey.has(sk)) siteMetaByKey.set(sk, s);
+    }
+    const baseSiteBalRows = getSitePayablesRows(legBrk);
+    const seenSiteBalKeys = new Set();
+    const siteBalAll = [];
+    for (let i = 0; i < baseSiteBalRows.length; i++) {
+      const baseRow = baseSiteBalRows[i];
+      if (!baseRow) continue;
+      const r = Object.assign({}, baseRow);
+      r.trans_sup_cr = round2(Number(r.trans_cr || 0) - Number(r.trans_cust_cr || 0));
+      r.total_cr = round2(Number(r.mat_cr || 0) + Number(r.trans_cr || 0));
+      if (!r.no_site) {
+        const sk = normSiteMatch(r.site);
+        if (sk) seenSiteBalKeys.add(sk);
+        const meta = sk ? siteMetaByKey.get(sk) : null;
+        r.site_kind = meta
+          ? meta.site_kind
+          : (r.no_ticket
+              ? 'Settlement'
+              : (Math.abs(r.trans_cust_cr || 0) > 0.005 && Math.abs(r.mat_cr || 0) < 0.005 && Math.abs(r.trans_sup_cr || 0) < 0.005
+                  ? '3P Customer Trans'
+                  : 'Source Site'));
+        r.is_jv = Boolean(meta && meta.is_jv);
+        r.is_bundled_only = Boolean(meta && meta.is_bundled_only);
+        r.has_raw = Boolean(meta ? meta.has_raw : (Math.abs(r.mat_cr) > 0.005 || Math.abs(r.trans_sup_cr) > 0.005 || r.qty > 0));
+        r.has_cust_haul = Boolean((meta && meta.has_cust_haul) || Math.abs(r.trans_cust_cr || 0) > 0.005);
+        r.unpriced_raw_loads = Number((meta && meta.unpriced_raw_loads) || 0);
+        r.is_own_material = Boolean(meta && meta.is_own_material);
+        r.is_own_only = false;
+        r.is_unpriced_only = false;
+        if (!r.parties && meta && meta.parties) r.parties = meta.parties;
+      } else {
+        r.site_kind = 'No Site';
+        r.is_jv = false;
+        r.is_bundled_only = false;
+        r.has_raw = false;
+        r.has_cust_haul = false;
+        r.unpriced_raw_loads = 0;
+        r.is_own_material = false;
+        r.is_own_only = false;
+        r.is_unpriced_only = false;
+      }
+      siteBalAll.push(r);
+    }
+    for (let i = 0; i < siteAllList.length; i++) {
+      const s = siteAllList[i];
+      if (!s || !s.site || s.site === '(General / Multi-Site)') continue;
+      const sk = normSiteMatch(s.site);
+      if (!sk || seenSiteBalKeys.has(sk)) continue;
+      seenSiteBalKeys.add(sk);
+      const isOwnMat = Boolean(s.is_own_material);
+      const isUnpExt = Number(s.unpriced_raw_loads || 0) > 0 && !isOwnMat;
+      const isOwnOnly = isOwnMat && !isUnpExt;
+      siteBalAll.push({
+        _rk: sk,
+        no_site: false,
+        site: s.site,
+        parties: s.parties || (isOwnMat ? (COMPANY_BU_MATCH[STATE.company] || '') : ''),
+        loads: s.raw_loads || s.sales_haul_loads || 0,
+        qty: round2(s.mat_qty || 0),
+        pays: 0,
+        mat_cr: 0, mat_pd: 0, mat_alloc: 0, mat_open: 0, mat_over: 0, mat_owes_us: 0, mat_site_paid: 0, mat_rem: 0,
+        trans_sup_cr: 0, trans_cust_cr: 0, trans_cr: 0, trans_pd: 0, trans_alloc: 0, trans_open: 0, trans_over: 0, trans_owes_us: 0, trans_rem: 0,
+        total_cr: 0, total_rem: 0, open_usd: 0, over_usd: 0,
+        no_ticket: false,
+        status: isUnpExt ? 'Unpriced' : (isOwnMat ? 'Own Material' : 'Settled'),
+        site_kind: s.site_kind || 'Source Site',
+        is_jv: Boolean(s.is_jv),
+        is_bundled_only: Boolean(s.is_bundled_only),
+        has_raw: Boolean(s.has_raw),
+        has_cust_haul: Boolean(s.has_cust_haul),
+        unpriced_raw_loads: Number(s.unpriced_raw_loads || 0),
+        is_own_material: isOwnMat,
+        is_own_only: isOwnOnly,
+        is_unpriced_only: isUnpExt
+      });
+    }
+    const PAYABLE_SB_CHIPS = new Set(['open', 'overpaid', 'settled', 'no_site']);
+    const activeSiteBalChip = (!canRawExp && PAYABLE_SB_CHIPS.has(STATE.rawSiteBalFilter)) ? 'all' : (STATE.rawSiteBalFilter || 'all');
+    if (!canRawExp && PAYABLE_SB_CHIPS.has(STATE.rawSiteBalFilter)) STATE.rawSiteBalFilter = 'all';
     const siteBalChip = (key, label) => `<button type="button" class="filter-chip ${activeSiteBalChip === key ? 'active' : ''}" data-rawsitebal-chip="${esc(key)}">${label}</button>`;
     let sbSiteCnt = 0, sbOpenCnt = 0, sbOverCnt = 0, sbSettledCnt = 0, sbNoSiteCnt = 0;
+    let sbUnpCnt = 0, sbBundledCnt = 0, sbCustHaulCnt = 0, sbOwnCnt = 0;
     for (let i = 0; i < siteBalAll.length; i++) {
       const r = siteBalAll[i];
       if (r.no_site) { sbNoSiteCnt += 1; continue; }
+      if (r.unpriced_raw_loads > 0) sbUnpCnt += 1;
+      if (r.is_own_material) sbOwnCnt += 1;
+      if (r.is_own_only) continue;
       sbSiteCnt += 1;
       if (r.open_usd > 0.005) sbOpenCnt += 1;
       if (r.over_usd > 0.005) sbOverCnt += 1;
-      if (r.status === 'Settled') sbSettledCnt += 1;
+      if (!r.is_unpriced_only && r.status === 'Settled') sbSettledCnt += 1;
+      if (r.is_bundled_only) sbBundledCnt += 1;
+      if (r.has_cust_haul) sbCustHaulCnt += 1;
     }
+    const overpaidSiteCnt = sbUnpCnt;
     const siteBalPool = siteBalAll.filter(r => {
-      if (qRaw && !norm(r.site).includes(qRaw) && !norm(r.parties).includes(qRaw)) return false;
-      if (activeSiteBalChip === 'open') return !r.no_site && r.open_usd > 0.005;
-      if (activeSiteBalChip === 'overpaid') return !r.no_site && r.over_usd > 0.005;
-      if (activeSiteBalChip === 'settled') return r.status === 'Settled';
-      if (activeSiteBalChip === 'no_site') return r.no_site;
-      return true;
+      if (!canRawExp && r.no_site) return false;
+      if (qRaw && !norm(r.site).includes(qRaw) && !norm(r.parties).includes(qRaw) && !norm(r.site_kind).includes(qRaw)) return false;
+      if (activeSiteBalChip === 'open') return !r.no_site && !r.is_own_only && r.open_usd > 0.005;
+      if (activeSiteBalChip === 'overpaid') return !r.no_site && !r.is_own_only && r.over_usd > 0.005;
+      if (activeSiteBalChip === 'settled') return !r.no_site && !r.is_own_only && !r.is_unpriced_only && r.status === 'Settled';
+      if (activeSiteBalChip === 'no_site') return Boolean(r.no_site);
+      if (activeSiteBalChip === 'unpriced') return !r.no_site && r.unpriced_raw_loads > 0;
+      if (activeSiteBalChip === 'bundled') return !r.no_site && !r.is_own_only && Boolean(r.is_bundled_only);
+      if (activeSiteBalChip === 'custhaul') return !r.no_site && !r.is_own_only && Boolean(r.has_cust_haul);
+      if (activeSiteBalChip === 'own_material') return !r.no_site && Boolean(r.is_own_material);
+      return !r.is_own_only;
     });
     const siteBalRows = sortRows(siteBalPool, 'raw_site_bal', canRawExp ? 'total_rem' : 'loads', 'desc');
     const shownSiteBal = siteBalRows.slice(0, shownCount('raw_site_bal'));
-    const isSbUnfiltered = !qRaw && activeSiteBalChip === 'all' && siteBalRows.length === siteBalAll.length && legBrk && legBrk.totals;
-    let sumSbLoads = 0, sumSbQty = 0, _sbMatCr = 0, _sbMatPd = 0, _sbTrCr = 0, _sbTrPd = 0;
+    const sbHasColF = hasActiveColFilters('raw_site_bal') || Boolean(getRegDrill('raw_site_bal'));
+    const isSbUnfiltered = canRawExp && !qRaw && !sbHasColF && activeSiteBalChip === 'all' && legBrk && legBrk.totals;
+    let sumSbLoads = 0, sumSbQty = 0, _sbMatCr = 0, _sbMatPd = 0, _sbTrSupCr = 0, _sbTrCustCr = 0, _sbTrCr = 0, _sbTrPd = 0;
     for (let i = 0; i < siteBalRows.length; i++) {
       const r = siteBalRows[i];
       sumSbLoads += Number(r.loads || 0);
       sumSbQty += Number(r.qty || 0);
-      _sbMatCr += r.mat_cr; _sbMatPd += r.mat_pd; _sbTrCr += r.trans_cr; _sbTrPd += r.trans_pd;
+      _sbMatCr += r.mat_cr; _sbMatPd += r.mat_pd;
+      _sbTrSupCr += r.trans_sup_cr; _sbTrCustCr += r.trans_cust_cr;
+      _sbTrCr += r.trans_cr; _sbTrPd += r.trans_pd;
     }
     sumSbQty = round2(sumSbQty);
     // Unfiltered, the totals are the supplier tables' own totals (the rows are the same money cut by site).
     const sumSbMatCr = isSbUnfiltered ? round2(legBrk.totals.quarry_cr) : round2(_sbMatCr);
     const sumSbMatPd = isSbUnfiltered ? round2(legBrk.totals.quarry_pd) : round2(_sbMatPd);
+    const sumSbTrSupCr = isSbUnfiltered ? round2(legBrk.totals.trans_sup_cr) : round2(_sbTrSupCr);
+    const sumSbTrCustCr = isSbUnfiltered ? round2(legBrk.totals.trans_cust_cr) : round2(_sbTrCustCr);
     const sumSbTrCr = isSbUnfiltered ? round2(legBrk.totals.trans_cr) : round2(_sbTrCr);
     const sumSbTrPd = isSbUnfiltered ? round2(legBrk.totals.trans_pd) : round2(_sbTrPd);
     const sumSbMatRem = round2(sumSbMatCr - sumSbMatPd);
     const sumSbTrRem = round2(sumSbTrCr - sumSbTrPd);
+    const sumSbTotCr = round2(sumSbMatCr + sumSbTrCr);
+    const sumSbTotRem = round2(sumSbMatRem + sumSbTrRem);
 
     let trOwedCnt = 0, trAdvCnt = 0, trSupCnt = 0, trCustCnt = 0, trBothCnt = 0;
     const trNoWaKeys = new Set();
@@ -41664,41 +41780,6 @@
       });
       salesHaulRows._shTotals = { key: rawRevKey, shSumQty, shSumAmt, shSumCreditAmt };
     }
-
-    // ---- 3) Site-Level Material, Supplier-Site Transport & Customer-Site Transport Cost Breakdown ----
-    const siteAllList = rawRecon.siteAllList;
-    if (!siteAllList._counts || siteAllList._counts.overpaid == null) {
-      siteAllList._counts = {
-        src: siteAllList.filter(s => s.has_raw).length,
-        bundled: siteAllList.filter(s => s.is_bundled_only || s.is_mixed_bundled).length,
-        custHaul: siteAllList.filter(s => s.has_cust_haul).length,
-        overpaid: siteAllList.filter(s => s.is_overpaid_or_unbacked).length
-      };
-    }
-    const srcSiteCnt = siteAllList._counts.src;
-    const bundledSiteCnt = siteAllList._counts.bundled || 0;
-    const custHaulSiteCnt = siteAllList._counts.custHaul;
-    const overpaidSiteCnt = siteAllList._counts.overpaid || 0;
-    const rawSitePred = s => {
-      if (STATE.rawSiteFilter === 'source') return s.has_raw;
-      if (STATE.rawSiteFilter === 'bundled') return s.is_bundled_only || s.is_mixed_bundled;
-      if (STATE.rawSiteFilter === 'custhaul') return s.has_cust_haul;
-      if (STATE.rawSiteFilter === 'overpaid') return Boolean(s.is_overpaid_or_unbacked);
-      return true;
-    };
-    const sitePool = !qRaw
-      ? _getChipFilteredRows(siteAllList, 'rawsite', STATE.rawSiteFilter || 'all', rawSitePred)
-      : siteAllList.filter(s => (norm(s.site).includes(qRaw) || norm(s.site_kind).includes(qRaw)) && rawSitePred(s));
-    const siteRows = sortRows(sitePool, 'sites', canRawExp ? 'total_credit' : 'mat_qty', 'desc');
-    const shownSites = siteRows.slice(0, shownCount('sites'));
-    let stSumQty = 0, stSumMat = 0, stSumQHaul = 0, stSumSHaul = 0, stSumCred = 0;
-    siteRows.forEach(s => {
-      stSumQty += s.mat_qty;
-      stSumMat += s.mat_credit;
-      stSumQHaul += s.quarry_haul;
-      stSumSHaul += s.sales_haul;
-      stSumCred += s.total_credit;
-    });
 
     const isGroupScope = STATE.company === 'manufacturing-group';
     const grandHaul = sumHaul + sumSalesHaul;
@@ -42150,8 +42231,10 @@
             <span class="ph-sub">Material and transport credit at each site against the payments made for that site</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <div class="chip-bar">${siteBalChip('all', `All Sites (${sbSiteCnt})`)}${canRawExp ? `${siteBalChip('open', `Owed by Us (${sbOpenCnt})`)}${siteBalChip('overpaid', `Overpaid (${sbOverCnt})`)}${siteBalChip('settled', `Settled (${sbSettledCnt})`)}${sbNoSiteCnt > 0 || activeSiteBalChip === 'no_site' ? siteBalChip('no_site', `No Site on Payment (${sbNoSiteCnt})`) : ''}` : ''}</div>
+            <div class="chip-bar">${siteBalChip('all', `All Sites (${sbSiteCnt})`)}${canRawExp ? `${siteBalChip('open', `Owed by Us (${sbOpenCnt})`)}${siteBalChip('overpaid', `Overpaid (${sbOverCnt})`)}${siteBalChip('settled', `Settled (${sbSettledCnt})`)}${sbNoSiteCnt > 0 || activeSiteBalChip === 'no_site' ? siteBalChip('no_site', `No Site on Payment (${sbNoSiteCnt})`) : ''}` : ''}${sbUnpCnt > 0 || activeSiteBalChip === 'unpriced' ? siteBalChip('unpriced', `Unpriced Loads (${sbUnpCnt})`) : ''}${sbBundledCnt > 0 || activeSiteBalChip === 'bundled' ? siteBalChip('bundled', `Delivery Included (${sbBundledCnt})`) : ''}${sbCustHaulCnt > 0 || activeSiteBalChip === 'custhaul' ? siteBalChip('custhaul', `3P Customer Trans (${sbCustHaulCnt})`) : ''}${sbOwnCnt > 0 || activeSiteBalChip === 'own_material' ? siteBalChip('own_material', `Own Material (${sbOwnCnt})`) : ''}</div>
             <span class="panel-meta" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              ${(canRawExp && canViewView('suppliers')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="suppliers">Suppliers &amp; Payables</button>' : ''}
+              ${canViewView('raw_jv') ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="raw_jv">JV &amp; Partnerships</button>' : ''}
               ${(canRawExp && canEnterForm('settlement')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-open-modal="settlement" data-prefill-leg="quarry">+ Supplier Settlement</button>' : ''}
               ${exportBtn('rawSiteBalPanel', 'Sites_Credit_Payments_Remaining')}
             </span>
@@ -42165,8 +42248,9 @@
                 ${th('raw_site_bal', 'Site', 'site')}${th('raw_site_bal', 'Site Owner / Hauler', 'parties')}
                 ${th('raw_site_bal', 'Loads', 'loads', 'r')}${th('raw_site_bal', 'Qty (m³)', 'qty', 'r')}
                 ${th('raw_site_bal', 'Mat. Credit ($)', 'mat_cr', 'r')}${th('raw_site_bal', 'Mat. Paid ($)', 'mat_pd', 'r')}${th('raw_site_bal', 'Mat. Remaining ($)', 'mat_rem', 'r')}
+                ${th('raw_site_bal', 'Supplier Trans ($)', 'trans_sup_cr', 'r is-default-hidden')}${th('raw_site_bal', 'Customer Trans ($)', 'trans_cust_cr', 'r is-default-hidden')}
                 ${th('raw_site_bal', 'Trans. Credit ($)', 'trans_cr', 'r')}${th('raw_site_bal', 'Trans. Paid ($)', 'trans_pd', 'r')}${th('raw_site_bal', 'Trans. Remaining ($)', 'trans_rem', 'r')}
-                ${th('raw_site_bal', 'Total Remaining ($)', 'total_rem', 'r')}
+                ${th('raw_site_bal', 'Total Credit ($)', 'total_cr', 'r is-default-hidden')}${th('raw_site_bal', 'Total Remaining ($)', 'total_rem', 'r')}
               </tr>
             </thead>
             <tbody>
@@ -42178,13 +42262,35 @@
                   : (sbParties.length <= 2
                     ? sbParties.map(pn => relLink('suppliers', pn, pn, true)).join(', ')
                     : `${sbParties.slice(0, 2).map(pn => relLink('suppliers', pn, pn, true)).join(', ')} <span class="badge badge-neutral" data-ui-tip="${esc(r.parties)}">+${sbParties.length - 2}</span>`);
+                const sbBadges = [];
+                if (r.is_jv) sbBadges.push('<span class="badge badge-brass" data-ui-tip="Joint Venture 50/50 quarry or crusher site">JV 50/50</span>');
+                else if (r.site_kind === '3P Customer Trans') sbBadges.push('<span class="badge badge-info" data-ui-tip="Customer delivery site with 3rd-party haulage only">3P Customer Trans</span>');
+                if (r.is_own_material) sbBadges.push('<span class="badge badge-neutral" data-ui-tip="Company-owned quarry material ($0.00 external supplier credit expected)">Own Material</span>');
+                if (r.unpriced_raw_loads > 0) {
+                  sbBadges.push((!STATE.kioskLocked && canEnterForm('pricerule_raw') && !r.site.startsWith('('))
+                    ? `<button type="button" class="badge badge-warn btn-set-site-price" data-set-site-price="${esc(r.site)}" data-ui-tip="Set Material &amp; Transport Rate prefilled from earliest $0 delivery">Unpriced (${fmtNum(r.unpriced_raw_loads)})</button>`
+                    : `<span class="badge badge-warn" data-ui-tip="External supplier deliveries logged at $0.00 Credit">Unpriced (${fmtNum(r.unpriced_raw_loads)})</span>`);
+                }
+                const sbPartiesCellHtml = sbBadges.length
+                  ? `<span data-csv="${esc(r.parties || '')}">${sbPartiesHtml}${sbPartiesHtml === '—' ? '' : ' '}${sbBadges.join(' ')}</span>`
+                  : sbPartiesHtml;
                 const sbMatCrHtml = !canRawExp
                   ? '<span class="mu">Restricted</span>'
                   : (Math.abs(r.mat_cr) < 0.005 ? '—' : (r.mat_cr < -0.005 && Number(r.mat_site_paid || 0) + r.mat_cr >= -0.005 ? sitePaysMoneyHtml(r.mat_cr, 'amount') : fmtUSD(r.mat_cr, 2)));
+                const sbSupTrHtml = !canRawExp
+                  ? '<span class="mu">Restricted</span>'
+                  : (Math.abs(r.trans_sup_cr) >= 0.005
+                      ? fmtUSD(r.trans_sup_cr, 2)
+                      : (r.is_bundled_only ? '<span class="quarry-landed-pill is-bundled" data-csv="$0.00" data-ui-tip="Delivery is included in Material Credit ($0.00 separate transport charge)">Included</span>' : '—'));
+                const sbTrCrHtml = !canRawExp
+                  ? '<span class="mu">Restricted</span>'
+                  : (Math.abs(r.trans_cr) >= 0.005
+                      ? fmtUSD(r.trans_cr, 2)
+                      : (r.is_bundled_only && Math.abs(r.trans_cust_cr) < 0.005 ? '<span class="quarry-landed-pill is-bundled" data-csv="$0.00" data-ui-tip="Delivery is included in Material Credit ($0.00 separate transport charge)">Included</span>' : '—'));
                 // What remains on a leg. When one supplier is still owed at the site and another is overpaid there, both
-                // parts show (the CSV keeps the net figure); a no-site line has no balance of its own.
+                // parts show (the CSV keeps the net figure); a no-site or $0 unpriced/own-material line has no balance of its own.
                 const sbRem = (v, owes, open, over) => {
-                  if (r.no_site) return canRawExp ? '<span class="mu">—</span>' : '<span class="mu">Restricted</span>';
+                  if (r.no_site || r.is_own_only || r.is_unpriced_only) return canRawExp ? '<span class="mu">—</span>' : '<span class="mu">Restricted</span>';
                   if (canRawExp && open > 0.005 && (over > 0.005 || Number(owes || 0) > 0.005)) {
                     const parts = [fmtRemCell(open, 0)];
                     if (Number(owes || 0) > 0.005) parts.push(sitePaysMoneyHtml(-owes, 'balance'));
@@ -42201,22 +42307,26 @@
                     ? `<span data-csv="${esc(fmtUSD(v, 2))}">${fmtUSD(v, 2)} <span class="badge badge-neutral" data-site-bal-alloc="1" data-ui-tip="Payments that name no site, applied to the oldest open site first"><span>No Site</span> <span data-no-i18n="1">${fmtUSD(took, 2)}</span></span></span>`
                     : fmtUSD(v, 2);
                 };
+                const sbSiteLookupDir = r.site_kind === '3P Customer Trans' ? 'sales' : 'raw';
                 return `
-                <tr${r.no_site ? ' class="is-ended-row" data-site-bal-nosite="1"' : (r.site.startsWith('(') ? '' : ` class="rrow" data-rkey="sites" data-rid="${esc((siteInfo(r.site, 'raw') || {}).id || r.site)}"`)}>
+                <tr${r.no_site ? ' class="is-ended-row" data-reg-data-row="1" data-site-bal-nosite="1"' : (r.site.startsWith('(') ? ' data-reg-data-row="1"' : ` class="rrow" data-rkey="sites" data-rid="${esc((siteInfo(r.site, sbSiteLookupDir) || {}).id || r.site)}"`)}>
                   <td>${r.no_site ? '<span class="mu">No Site on Payment</span>' : (r.site.startsWith('(') ? esc(r.site) : relLink('sites', r.site, r.site, true))}</td>
-                  <td>${sbPartiesHtml}</td>
+                  <td>${sbPartiesCellHtml}</td>
                   <td class="r">${r.loads ? fmtNum(r.loads) : '—'}</td>
                   <td class="r">${Math.abs(r.qty) >= 0.05 ? `${fmtNum(r.qty, 0)} m³` : '—'}</td>
                   <td class="r">${sbMatCrHtml}</td>
                   <td class="r">${sbPaid(r.mat_pd, r.mat_alloc)}</td>
                   <td class="r">${sbRem(r.mat_rem, r.mat_owes_us, r.mat_open, r.mat_over)}</td>
-                  <td class="r">${sbMoney(r.trans_cr)}</td>
+                  <td class="r">${sbSupTrHtml}</td>
+                  <td class="r">${sbMoney(r.trans_cust_cr)}</td>
+                  <td class="r">${sbTrCrHtml}</td>
                   <td class="r">${sbPaid(r.trans_pd, r.trans_alloc)}</td>
                   <td class="r">${sbRem(r.trans_rem, r.trans_owes_us, r.trans_open, r.trans_over)}</td>
+                  <td class="r">${canRawExp ? (Math.abs(r.total_cr) >= 0.005 ? `<strong>${fmtUSD(r.total_cr, 2)}</strong>` : '—') : '<span class="mu">Restricted</span>'}</td>
                   <td class="r">${sbRem(r.total_rem, round2(Number(r.mat_owes_us || 0) + Number(r.trans_owes_us || 0)), r.open_usd, r.over_usd)}</td>
                 </tr>`;
-              }).join('') || emptyRow(11, qRaw ? `No sites match "${STATE.search}".` : 'No site balances in this scope')}
-              ${showMoreRow('raw_site_bal', siteBalRows.length, 11)}
+              }).join('') || emptyRow(14, qRaw ? `No sites match "${STATE.search}".` : 'No site balances in this scope')}
+              ${showMoreRow('raw_site_bal', siteBalRows.length, 14)}
             </tbody>
             <tfoot>
               <tr>
@@ -42226,67 +42336,20 @@
                 <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbMatCr, 2)}</b>` : '<b>Restricted</b>'}</td>
                 <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbMatPd, 2)}</b>` : '<b>Restricted</b>'}</td>
                 <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbMatRem, 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTrSupCr, 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTrCustCr, 2)}</b>` : '<b>Restricted</b>'}</td>
                 <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTrCr, 2)}</b>` : '<b>Restricted</b>'}</td>
                 <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTrPd, 2)}</b>` : '<b>Restricted</b>'}</td>
                 <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTrRem, 2)}</b>` : '<b>Restricted</b>'}</td>
-                <td class="r">${canRawExp ? `<b>${fmtUSD(round2(sumSbMatRem + sumSbTrRem), 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTotCr, 2)}</b>` : '<b>Restricted</b>'}</td>
+                <td class="r">${canRawExp ? `<b>${fmtUSD(sumSbTotRem, 2)}</b>` : '<b>Restricted</b>'}</td>
               </tr>
             </tfoot>
           </table>
         </div>
       </div>
 
-      <div class="split-grid-2">
-        <div class="panel-card" id="sitesPanel">
-          <div class="panel-head" style="flex-wrap:wrap;gap:8px">
-            <div class="panel-title"><span>SITE MATERIAL &amp; TRANSPORT COST BREAKDOWN</span></div>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <div class="chip-bar">${siteChip('expense', `All Active Sites (${siteAllList.length})`)}${siteChip('source', `Source Sites (${srcSiteCnt})`)}${siteChip('bundled', `Delivery Included (${bundledSiteCnt})`)}${siteChip('custhaul', `3P Customer Trans (${custHaulSiteCnt})`)}${overpaidSiteCnt > 0 || STATE.rawSiteFilter === 'overpaid' ? siteChip('overpaid', `Unpriced Loads (${overpaidSiteCnt})`) : ''}</div>
-              <span class="panel-meta" style="display:flex;gap:6px;align-items:center">
-                ${(canRawExp && canViewView('suppliers')) ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="suppliers">Suppliers &amp; Payables</button>' : ''}
-                ${canViewView('raw_jv') ? '<button type="button" class="btn btn-ghost-bar" style="padding:3px 9px;font-size:11px" data-nav-jump="raw_jv">JV &amp; Partnerships</button>' : ''}
-                ${exportBtn('sitesPanel', 'Sites_Material_Transport_Costs')}
-              </span>
-            </div>
-          </div>
-          ${renderColFilterBar('sites')}
-          <div class="table-wrap">
-            <table class="ledger-table">
-              <thead>
-                <tr>
-                  ${th('sites', 'Site Name', 'site')}${th('sites', 'Type', 'site_kind')}${th('sites', 'Qty (m³)', 'mat_qty', 'r')}${th('sites', 'Mat. Credit', 'mat_credit', 'r')}
-                  ${th('sites', 'Supplier Trans', 'quarry_haul', 'r')}${th('sites', 'Customer Trans', 'sales_haul', 'r')}${th('sites', 'Total Credit', 'total_credit', 'r')}
-                </tr>
-              </thead>
-              <tbody>
-                ${shownSites.map(s => `
-                  <tr class="rrow" data-rkey="sites" data-rid="${esc((siteInfo(s.site, s.site_kind === '3P Customer Trans' ? 'sales' : 'raw') || {}).id || s.site)}">
-                    <td>${s.site.startsWith('(') ? esc(s.site) : relLink('sites', s.site, s.site, true)}</td>
-                    <td><span class="badge ${(s.site_kind === 'JV 50/50' || s.is_bundled_only || s.is_mixed_bundled) ? 'badge-brass' : (s.site_kind === '3P Customer Trans' ? 'badge-info' : 'badge-neutral')}">${esc(s.site_kind)}</span>${s.unpriced_raw_loads > 0 ? (!STATE.kioskLocked && canEnterForm('pricerule_raw') && !s.site.startsWith('(') ? ` <button type="button" class="badge badge-warn btn-set-site-price" data-set-site-price="${esc(s.site)}" data-ui-tip="Set Material &amp; Transport Rate prefilled from earliest $0 delivery">Unpriced (${fmtNum(s.unpriced_raw_loads)})</button>` : ` <span class="badge badge-warn" data-ui-tip="External supplier deliveries logged at $0.00 Credit">Unpriced (${fmtNum(s.unpriced_raw_loads)})</span>`) : (s.is_own_material ? ` <span class="badge badge-neutral" data-ui-tip="Company-owned quarry material ($0.00 external supplier credit expected)">Own Material</span>` : '')}</td>
-                    <td class="r">${Math.abs(s.mat_qty) >= 0.05 ? `${fmtNum(s.mat_qty, 0)} m³` : '—'}</td>
-                    <td class="r">${canRawExp ? (s.mat_credit !== 0 ? (s.mat_credit < -0.005 && Number(s.site_paid || 0) + s.mat_credit >= -0.005 ? sitePaysMoneyHtml(s.mat_credit, 'amount') : fmtUSD(s.mat_credit, 2)) : '—') : '<span class="mu">Restricted</span>'}</td>
-                    <td class="r">${canRawExp ? (s.quarry_haul !== 0 ? fmtUSD(s.quarry_haul, 2) : (s.is_bundled_only ? '<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Credit ($0.00 separate transport charge)">Included</span>' : '—')) : '<span class="mu">Restricted</span>'}</td>
-                    <td class="r">${canRawExp ? (s.sales_haul !== 0 ? fmtUSD(s.sales_haul, 2) : '—') : '<span class="mu">Restricted</span>'}</td>
-                    <td class="r">${canRawExp ? `<strong>${s.total_credit !== 0 ? fmtUSD(s.total_credit, 2) : '—'}</strong>` : '<span class="mu">Restricted</span>'}</td>
-                  </tr>
-                `).join('') || emptyRow(7, qRaw ? `No sites match "${STATE.search}".` : 'No site expenses in this scope')}
-                ${showMoreRow('sites', siteRows.length, 7)}
-              </tbody>
-              <tfoot>
-                <tr>
-                  <td colspan="2"><b>TOTAL (${fmtNum(siteRows.length)} SITES)</b></td>
-                  <td class="r"><b>${fmtNum(stSumQty, 0)} m³</b></td>
-                  <td class="r">${canRawExp ? `<b>${fmtUSD(stSumMat, 2)}</b>` : '<b>Restricted</b>'}</td>
-                  <td class="r">${canRawExp ? `<b>${fmtUSD(stSumQHaul, 2)}</b>` : '<b>Restricted</b>'}</td>
-                  <td class="r">${canRawExp ? `<b>${fmtUSD(stSumSHaul, 2)}</b>` : '<b>Restricted</b>'}</td>
-                  <td class="r">${canRawExp ? `<b>${fmtUSD(stSumCred, 2)}</b>` : '<b>Restricted</b>'}</td>
-                </tr>
-              </tfoot>
-            </table>
-          </div>
-        </div>
-
-        <div class="panel-card" id="rawSalesHaulPanel">
+      <div class="panel-card" id="rawSalesHaulPanel">
           <div class="panel-head" style="flex-wrap:wrap;gap:8px">
             <div class="panel-title"><span>THIRD-PARTY CUSTOMER-SITE TRANSPORTATION REGISTER (SALES DELIVERIES BY HAULER)</span></div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -42346,7 +42409,6 @@
             </table>
           </div>
         </div>
-      </div>
     `;
   }
 
@@ -165879,7 +165941,7 @@
       allowedSgIds = ['sg_p_sales', 'sg_p_rules'];
     } else if (panelId === 'salesSitePanel') {
       allowedSgIds = ['sg_st_sales', 'sg_st_rules', 'sg_st_srules'];
-    } else if (panelId === 'sitesPanel') {
+    } else if (panelId === 'rawSiteBalPanel') {
       allowedSgIds = ['sg_st_raw', 'sg_st_rules', 'sg_st_srules', 'sg_st_jv', 'sg_st_jv_dist'];
     } else if (panelId === 'jvSitesEntPanel' || panelId === 'jvPartPanel') {
       allowedSgIds = ['sg_st_jv', 'sg_st_jv_dist', 'sg_st_raw', 'sg_jv_dist'];
@@ -175622,7 +175684,7 @@
     const all = tbody.rows;
     const rrows = [];
     for (let i = 0; i < all.length; i++) {
-      if (all[i].classList.contains('rrow')) rrows.push(all[i]);
+      if (all[i].classList.contains('rrow') || all[i].hasAttribute('data-reg-data-row')) rrows.push(all[i]);
     }
     if (rrows.length) return rrows;
     const out = [];
@@ -175681,6 +175743,8 @@
       if (key === 'trans_price') return sgn * Number(r.trans_price || 0);
     } else if (sortView === 'expenses') {
       if (key === 'amount') return isPendingPriceExpense(r) ? 0 : expenseSign(r) * Number(r.amount || 0);
+    } else if (sortView === 'raw_site_bal') {
+      if (key === 'site') return r.no_site ? 'No Site on Payment' : r.site;
     }
     return sortView ? resolveColVal(r, key, sortView) : r[key];
   }
@@ -175746,7 +175810,8 @@
         if (!td || v == null || v === '' || typeof v === 'boolean') continue;
         if (typeof v === 'string' && ISO_DATE_RX.test(v)) continue;
         if (typeof v === 'number') {
-          const tdTxt = englishTextOf(td);
+          const csvNode = td.hasAttribute('data-csv') ? td : td.querySelector('[data-csv]');
+          const tdTxt = csvNode ? (csvNode.getAttribute('data-csv') || '') : englishTextOf(td);
           const p = parseDisplayedNumber(tdTxt);
           if (p.bad || p.empty) continue;
           if (Math.abs(p.n - v) <= Math.max(0.011, Math.abs(v) * 1e-6) || Math.abs(p.n - round2(v)) <= (p.dp === 0 ? 0.501 : 0.011) || (/%/.test(tdTxt) && Math.abs(p.n - v * 100) <= 0.11)) agree += 1;
@@ -176231,11 +176296,12 @@
           if (rid && rowId != null && rowId !== '' && String(rowId) !== rid) { agree = false; break; }
           const td = rowTemplateTds(tr)[idx];
           if (!td) continue;
-          const tdTxt = englishTextOf(td);
+          const csvNode = td.hasAttribute('data-csv') ? td : td.querySelector('[data-csv]');
+          const tdTxt = csvNode ? (csvNode.getAttribute('data-csv') || '') : englishTextOf(td);
           const shown = parseDisplayedNumber(tdTxt);
           const v = Number(regColVal(r, key, view, sortView));
           if (shown.empty) { if (Number.isFinite(v) && Math.abs(v) > 0.005) agree = false; continue; }
-          if (shown.bad && Number.isFinite(v) && Math.abs(v) <= 0.005 && /^(pending price|incl\.\s*in\s*mat)/i.test(tdTxt)) { compared += 1; continue; }
+          if (shown.bad && Number.isFinite(v) && Math.abs(v) <= 0.005 && /^(pending price|included|incl\.\s*in\s*mat)/i.test(tdTxt)) { compared += 1; continue; }
           if (shown.bad || !Number.isFinite(v)) { agree = false; break; }
           if (shown.money) money = true;
           const tol = Math.max(0.011, Math.abs(v) * 1e-6, shown.dp === 0 ? 0.501 : 0);
@@ -176256,7 +176322,7 @@
             }
           }
         }
-      } else if (filled && strs / filled >= 0.8 && distinct.size >= 1 && distinct.size <= 60 && !REG_ID_KEY_RX.test(key) && !REG_NOTES_KEY_RX.test(key)) {
+      } else if (filled && strs / filled >= 0.8 && distinct.size >= 1 && (distinct.size <= 60 || sortView === 'raw_site_bal') && !REG_ID_KEY_RX.test(key) && !REG_NOTES_KEY_RX.test(key)) {
         col.kind = 'group';
       }
       if (col.kind) cols.push(col);
@@ -176328,7 +176394,7 @@
     if (!rows.length) {
       if (groups.length) {
         const g = groups.find(o => o.key === pref.group) || groups[0];
-        const defMeasure = measureOpts.find(o => o.money && o.nonZero) || measureOpts[measureOpts.length - 1];
+        const defMeasure = measureOpts.find(o => o.money && o.nonZero && !o.hiddenCol) || measureOpts.find(o => o.money && o.nonZero) || measureOpts[measureOpts.length - 1];
         const m = measures.find(o => o.key === pref.measure) || defMeasure;
         return `
           <div class="reg-chart-controls">
@@ -176344,7 +176410,7 @@
       return `<div class="reg-chart-empty">Nothing to chart for the rows shown</div>`;
     }
     const g = groups.find(o => o.key === pref.group) || groups[0];
-    const defMeasure = measureOpts.find(o => o.money && o.nonZero) || measureOpts[measureOpts.length - 1];
+    const defMeasure = measureOpts.find(o => o.money && o.nonZero && !o.hiddenCol) || measureOpts.find(o => o.money && o.nonZero) || measureOpts[measureOpts.length - 1];
     const m = measures.find(o => o.key === pref.measure) || defMeasure;
     const valOf = r => (m.key === '__count' ? 1 : Number(regColVal(r, m.key, view, meta.sortView)) || 0);
     const fmtVal = v => (m.key === '__count' ? fmtNum(v, 0) : (m.money ? fmtUSD(v, 2) : fmtNum(v, 2)));
@@ -236036,7 +236102,6 @@
       }
     }));
     container.querySelectorAll('[data-vatinv-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.vatInvFilter = btn.getAttribute('data-vatinv-chip'); STATE.shown.vatinv = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
-    container.querySelectorAll('[data-rawsite-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.rawSiteFilter = btn.getAttribute('data-rawsite-chip') || 'all'; STATE.shown.sites = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
     container.querySelectorAll('[data-rawowner-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.rawOwnerFilter = btn.getAttribute('data-rawowner-chip') || 'all'; STATE.shown.raw_site_owners = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
     container.querySelectorAll('[data-rawsitebal-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.rawSiteBalFilter = btn.getAttribute('data-rawsitebal-chip') || 'all'; STATE.shown.raw_site_bal = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
     container.querySelectorAll('[data-rawtrans-chip]').forEach(btn => btn.addEventListener('click', () => { STATE.rawTransFilter = btn.getAttribute('data-rawtrans-chip') || 'all'; STATE.shown.raw_trans_pay = PAGE; const ws = $('workspace'); const y = ws ? ws.scrollTop : 0; renderApp(); if (ws) ws.scrollTop = y; }));
@@ -236363,10 +236428,10 @@
     }));
     container.querySelectorAll('[data-raw-filter-overpaid]').forEach(btn => btn.addEventListener('click', ev => {
       ev.stopPropagation();
-      STATE.rawSiteFilter = 'overpaid';
-      STATE.shown.sites = PAGE;
+      STATE.rawSiteBalFilter = 'unpriced';
+      STATE.shown.raw_site_bal = PAGE;
       renderApp();
-      const sp = $('sitesPanel');
+      const sp = $('rawSiteBalPanel');
       if (sp) {
         scrollWorkspaceTo(sp, 8);
         sp.classList.remove('sn-panel-flash');
@@ -238109,7 +238174,8 @@
       STATE.expandedRegions = {};
       STATE.expandAllRegions = false;
       STATE.chipFilter = opts.chipFilter || 'all';
-      if (opts.rawSiteFilter) STATE.rawSiteFilter = opts.rawSiteFilter;
+      if (opts.rawSiteBalFilter) STATE.rawSiteBalFilter = opts.rawSiteBalFilter;
+      else if (opts.rawSiteFilter) STATE.rawSiteBalFilter = opts.rawSiteFilter === 'overpaid' ? 'unpriced' : (opts.rawSiteFilter === 'expense' ? 'all' : opts.rawSiteFilter);
       STATE.salesPadFilter = opts.salesPadFilter || 'all';
       STATE.vatInvFilter = 'all';
       STATE.siteAllowStaffFilter = '';

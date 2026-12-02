@@ -364,9 +364,30 @@
     return out;
   }
 
+  // Optional columns the renderer marked th.is-default-hidden: hidden initially, toggleable in Columns.
+  function getDefaultHiddenCols(table) {
+    const out = new Set();
+    if (!table) return out;
+    const headRow = table.querySelector('thead tr');
+    if (!headRow) return out;
+    const ths = Array.from(headRow.children).filter(el => el.tagName === 'TH' || el.tagName === 'TD');
+    if (ths.length < 2) return out;
+    ths.forEach((th, ci) => {
+      if ((th.classList.contains('is-default-hidden') || th.getAttribute('data-default-hidden') === '1')
+        && !th.classList.contains('on')
+        && !th.classList.contains('col-filtered')
+        && !th.classList.contains('th-filtered')) {
+        out.add(ci);
+      }
+    });
+    if (out.size >= ths.length) out.clear();
+    return out;
+  }
+
   function getAutoHiddenCols(table, labelsOpt) {
     const out = getCoAutoHiddenCols(table, labelsOpt);
     getZeroAutoHiddenCols(table).forEach(ci => out.add(ci));
+    getDefaultHiddenCols(table).forEach(ci => out.add(ci));
     const headRow = table && table.querySelector('thead tr');
     const n = headRow ? Array.from(headRow.children).filter(el => el.tagName === 'TH' || el.tagName === 'TD').length : 0;
     if (n && out.size >= n) out.clear();
@@ -1032,7 +1053,9 @@
     const widthMap = (st && st.colWidths) ? st.colWidths : new Map();
     const visibleCount = colCount - hiddenSet.size;
     const customized = isStateCustomized(st);
+    const coSet = getCoAutoHiddenCols(table, labels);
     const zeroSet = getZeroAutoHiddenCols(table);
+    const defSet = getDefaultHiddenCols(table);
 
     const headRow = table.querySelector('thead tr');
     const ths = headRow ? Array.from(headRow.children) : [];
@@ -1051,16 +1074,20 @@
         ${labels.map((lbl, ci) => {
           const isHidden = hiddenSet.has(ci);
           const isZero = zeroSet.has(ci);
-          const isAuto = autoSet.has(ci) && !isZero;
+          const isAuto = coSet.has(ci) && !isZero;
+          const isDefHidden = defSet.has(ci) && !isZero && !isAuto;
           const hasCustomW = widthMap.has(ci);
           const measuredW = ths[ci] && !isHidden ? Math.round(ths[ci].getBoundingClientRect().width || 0) : ((st && st.baseWidths && st.baseWidths[ci]) || 0);
           const dispW = hasCustomW ? `${widthMap.get(ci)}px` : (measuredW ? `${measuredW}px` : 'Auto');
           const disableHide = !isHidden && visibleCount <= 1;
+          const tipSuffix = isAuto
+            ? ' (Auto-hidden when 1 corporation is selected)'
+            : (isDefHidden ? ' (Optional column, hidden by default)' : '');
           return `
             <div class="tbl-col-pop-row ${isHidden ? 'is-hidden' : ''} ${hasCustomW ? 'is-resized' : ''}" data-col-idx="${ci}">
               <label class="tbl-col-pop-chk">
                 <input type="checkbox" data-col-toggle-idx="${ci}" ${isHidden ? '' : 'checked'} ${disableHide ? 'disabled' : ''}>
-                <span class="tbl-col-pop-name" data-ui-tip="${esc(lbl)}${isAuto ? ' (Auto-hidden when 1 corporation is selected)' : ''}">${esc(lbl)}${isAuto ? '<em class="tbl-col-auto-tag">(Single Co.)</em>' : ''}${isZero ? '<em class="tbl-col-auto-tag" data-ui-tip="Blank or zero on every row in this view">(Empty)</em>' : ''}</span>
+                <span class="tbl-col-pop-name" data-ui-tip="${esc(lbl)}${tipSuffix}">${esc(lbl)}${isAuto ? '<em class="tbl-col-auto-tag">(Single Co.)</em>' : ''}${isZero ? '<em class="tbl-col-auto-tag" data-ui-tip="Blank or zero on every row in this view">(Empty)</em>' : ''}${isDefHidden ? '<em class="tbl-col-auto-tag" data-ui-tip="Optional column, hidden by default">(Optional)</em>' : ''}</span>
               </label>
               <div class="tbl-col-pop-size">
                 <button type="button" class="tbl-col-sz-btn" data-col-narrow-idx="${ci}" ${isHidden ? 'disabled' : ''} data-ui-tip="Narrow ${esc(lbl)} (−${STEP_COL_W}px)" aria-label="Narrow ${esc(lbl)}">−</button>

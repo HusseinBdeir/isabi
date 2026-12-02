@@ -17755,7 +17755,11 @@
       "This business counts the machine for everyone. To choose people, open Who Uses the Machine on the Staff Roster.": "هذه الشركة تحتسب جهاز الحضور للجميع. لاختيار أشخاص، افتح «من يستخدم جهاز الحضور» في جدول الموظفين.",
       "Applies from today. By hand: punches stay in the punch log and overtime, lateness and absence are keyed by hand.": "يسري من اليوم. يدوي: تبقى البصمات في سجل البصمات وتُدخل الساعات الإضافية والتأخير والغياب يدوياً.",
       "By hand: not counted": "يدوي: غير محتسب",
-      "Attendance kept by hand: machine punch not counted": "الحضور يدوي: بصمة الجهاز غير محتسبة"
+      "Attendance kept by hand: machine punch not counted": "الحضور يدوي: بصمة الجهاز غير محتسبة",
+      "(Optional)": "(اختياري)",
+      "Optional column, hidden by default": "عمود اختياري، مخفي افتراضياً",
+      "Joint Venture 50/50 quarry or crusher site": "موقع مقلع أو كسارة شراكة 50/50",
+      "Customer delivery site with 3rd-party haulage only": "موقع تسليم للعميل بنقل خارجي فقط"
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -35492,7 +35496,11 @@
       "This business counts the machine for everyone. To choose people, open Who Uses the Machine on the Staff Roster.": "Cette société compte la pointeuse pour tout le monde. Pour choisir des personnes, ouvrez « Qui utilise la pointeuse » dans l'effectif du personnel.",
       "Applies from today. By hand: punches stay in the punch log and overtime, lateness and absence are keyed by hand.": "S'applique dès aujourd'hui. Manuel : les pointages restent dans le journal des pointages et les heures supplémentaires, retards et absences sont saisis à la main.",
       "By hand: not counted": "Manuel : non compté",
-      "Attendance kept by hand: machine punch not counted": "Pointage saisi à la main : passage à la pointeuse non compté"
+      "Attendance kept by hand: machine punch not counted": "Pointage saisi à la main : passage à la pointeuse non compté",
+      "(Optional)": "(Optionnel)",
+      "Optional column, hidden by default": "Colonne optionnelle, masquée par défaut",
+      "Joint Venture 50/50 quarry or crusher site": "Site de carrière ou concasseur en coentreprise 50/50",
+      "Customer delivery site with 3rd-party haulage only": "Site de livraison client avec transport tiers uniquement"
     }
   };
 
