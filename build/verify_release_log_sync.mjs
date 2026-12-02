@@ -182,6 +182,42 @@ try {
       console.log('skip 10 real memory log not on this machine (CI)');
     }
   }
+
+  // 11. Multi-change batch header + indented sub-bullets (`  - ...`) parse anchors across children
+  //     and sync `*Status ...*` below the last sub-bullet while preserving CRLF and 2,500 B line caps.
+  {
+    const hdr = E('v19.6.504', ' (`abc1234` / `isabi-app` `def5678`)');
+    const c1 = '  - **wt/one (claude-11111111):** added `#hubMainPanel` and `#entryModal:conditional`';
+    const c2 = '  - **wt/two (agy-22222222):** added `#missingSubId`';
+    const cleanText = [hdr, c1, c2, ''].join('\r\n');
+    const parsed = parseReleaseLogText(cleanText);
+    const e0 = parsed.entries[0];
+    check('11a batch entry parses parent + child #id anchors',
+      parsed.entries.length === 1 &&
+      e0.ids.includes('hubMainPanel') &&
+      e0.ids.includes('entryModal') &&
+      e0.conditional.has('entryModal') &&
+      !e0.conditional.has('hubMainPanel') &&
+      e0.ids.includes('missingSubId'));
+
+    const pClean = fixture('batch-clean.md', cleanText);
+    const rClean = syncReleaseLogStatusLines(pClean, 'v19.6.504', new Map([[hdr, []]]), TODAY);
+    check('11b clean batch entry stays untouched (0 updates, CRLF kept)',
+      rClean.updated === 0 && read(pClean) === cleanText);
+
+    const pPartial = fixture('batch-partial.md', cleanText);
+    const rPartial = syncReleaseLogStatusLines(pPartial, 'v19.6.504', new Map([[hdr, ['missingSubId']]]), TODAY);
+    const outPartial = read(pPartial);
+    const linesPartial = outPartial.split('\r\n');
+    check('11c partial status placed after last sub-bullet, CRLF and <=2500B kept',
+      rPartial.updated === 1 &&
+      linesPartial[0] === hdr &&
+      linesPartial[1] === c1 &&
+      linesPartial[2] === c2 &&
+      /^\s+\*Status 1999-01-01: partial on .*missing anchors: missingSubId\)\.\*$/.test(linesPartial[3] || '') &&
+      !/[^\r]\n/.test(outPartial) &&
+      linesPartial.every(l => Buffer.byteLength(l, 'utf8') <= 2500));
+  }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

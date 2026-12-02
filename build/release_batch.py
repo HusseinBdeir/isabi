@@ -189,6 +189,28 @@ MAX_BATCH_LONG = 6      # ...and this many while the line is long (owner 2026-11
 LONG_LINE_OVER = 6      # the line is long when more than this many changes wait
 MAX_BATCH_ENV = "ISABI_BATCH_MAX"   # fixes the limit for one command, long line or not (take/ship --max N does the same)
 LEAD_FILE = "isabi-release-lead.json"      # in this worktree's git dir: how far `lead` got with the batch led here
+RELEASE_LOG_ENV = "THEO_RELEASE_LOG"
+RELEASE_LOG_LOCK_NAME = ".theo-release-roll.lock"
+MAX_LOG_NOTE_BYTES = 1400
+MAX_RELEASE_LOG_LINE_BYTES = 2200
+_LOG_ID_RE = re.compile(r"`#([A-Za-z][A-Za-z0-9_-]{2,})(:conditional)?`")
+_HEX_COLOUR_RE = re.compile(r"^(?=[0-9A-Fa-f]*\d)(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$")
+_NON_DOM_PROSE_IDS = frozenset({"idx", "hsp_expenses", "NNN"})
+_CONDITIONAL_SAFE_IDS = frozenset({
+    "indEntryScanFileInput", "permSelectAllTabsPagesCb",
+    "authGate", "loginScreen", "loginCard", "loginForm", "quickSeatList",
+    "pinSetupOverlay", "stepUpAuthModal", "suaPinInput", "suaAiBriefBox", "nuRolePopover", "nu_auth_mode",
+    "tabletKeysModal", "kioskStationKeysOpenBtn",
+    "mobileSubnav", "mobileBottomNav", "mobileDrawer", "mobilePageGuideBtn", "mobileLangBtn", "mobileSearchBtn",
+    "thermalPrintModal", "docCamModal", "docCamCardSubBar", "docCamTopDeck", "docCamConfirmBtn",
+    "docCamGuide", "docCamPhoneQrBtn", "pscCardSubBar", "phoneScanCompanionShell",
+    "ssPageSwitcher", "ssSplitPreviewPane", "faceCamVideo", "faceEnrollModal",
+    "entryUnsavedPrompt", "indUnsavedPrompt", "telHistoryReconDrawer",
+    "hldReopenAllEntitiesBtn", "pgTourSpotlight", "pgTourCard", "pgInlineAnswerBox", "stmtPinnedCoverNote", "aieFuzzyPartyHint",
+    "cfAppOnlyStrip", "cfSalesPanel", "cfExpPanel", "cfBorPanel", "cfBorUnsplitRow",
+    "cfSalPanel", "cfExtPanel", "cfExtdConvPanel", "cfConvOnlyPanel",
+})
+_ALWAYS_REACHED_ROUTES = frozenset({"workspace", "sidebarNav", "railSystemBar", "hubSubtabBar", "companySwitch"})
 # Entry tickets and passes kept by content (owner 2026-12-01, "the line is where problems get discovered"): see the
 # section "entry tickets" below.
 PASSES_ENV = "ISABI_RELEASE_PASSES"            # "off": lead neither reuses nor records passes (the checks of the line)
@@ -946,14 +968,80 @@ def default_holder(slug: str = "") -> str:
     return f"{name} ({slug})" if slug else name
 
 
+def _normalize_log_text(raw: str) -> str:
+    return " ".join(str(raw or "").replace("\u2014", "-").replace("\u2192", " to ").split())
+
+
+def _web_bundle_tokens_and_routes(cwd: Path, app: Path | None, *, site_ref: str = "",
+                                  app_ref: str = "") -> tuple[set[str], set[str]]:
+    chunks: list[str] = []
+    index_chunks: list[str] = []
+    if app is not None and app_ref:
+        ls = _run(["ls-tree", "-r", "--name-only", app_ref, "--", "index.html", "js", "css"], app, check=False)
+        if ls.returncode == 0:
+            files = [p for p in ls.stdout.decode("utf-8", errors="replace").splitlines()
+                     if p and not re.search(r"seed_.*\.json$", p, re.I)]
+            if files:
+                batch_in = "".join(f"{app_ref}:{p}\n" for p in files).encode("utf-8")
+                cat = _run(["cat-file", "--batch"], app, data=batch_in, check=False)
+                if cat.returncode == 0:
+                    chunks.append(cat.stdout.decode("utf-8", errors="replace"))
+        app_idx = _blob(app, f"{app_ref}:index.html")
+        if app_idx:
+            index_chunks.append(app_idx.decode("utf-8", errors="replace"))
+    if site_ref:
+        for rel in ("index.html", f"{SITE_GENERATED_DIR}/index.html"):
+            blob = _blob(cwd, f"{site_ref}:{rel}")
+            if blob:
+                dec = blob.decode("utf-8", errors="replace")
+                chunks.append(dec)
+                index_chunks.append(dec)
+    text = "\n".join(chunks)
+    tokens = set(re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", text))
+    routes = (set(re.findall(r"""data-(?:view|hub-subtab)=["']([A-Za-z][A-Za-z0-9_-]{2,})["']""", "\n".join(index_chunks)))
+              | _ALWAYS_REACHED_ROUTES | _CONDITIONAL_SAFE_IDS)
+    return tokens, routes
+
+
+def _is_non_dom_log_token(id_name: str) -> bool:
+    return id_name in _NON_DOM_PROSE_IDS or bool(_HEX_COLOUR_RE.match(id_name))
+
+
+def _validate_entry_log_anchors(summary: str, log_note: str, *, cwd: Path, app: Path | None,
+                                parts: dict[str, dict]) -> str:
+    cleaned = _normalize_log_text(log_note)
+    if len(cleaned.encode("utf-8")) > MAX_LOG_NOTE_BYTES:
+        raise BatchError(f"--log-note exceeds {MAX_LOG_NOTE_BYTES} bytes ({len(cleaned.encode('utf-8'))} B); keep it concise.")
+    matches = [m for text in (summary, cleaned) if text for m in _LOG_ID_RE.finditer(text)
+               if not _is_non_dom_log_token(m.group(1))]
+    if not matches:
+        return cleaned
+    site_ref = (parts.get("site") or {}).get("sha") or f"{RL.REMOTE}/main"
+    app_ref = (parts.get("app") or {}).get("sha") or (f"{RL.REMOTE}/main" if app is not None else "")
+    tokens, routes = _web_bundle_tokens_and_routes(cwd, app, site_ref=site_ref, app_ref=app_ref)
+    for m in matches:
+        id_name, cond = m.group(1), m.group(2)
+        if id_name not in tokens:
+            raise BatchError(
+                f"release-log anchor `#{id_name}` is not in the web bundle (index.html, js/*, css/*); "
+                f"verify_live_parity.mjs Phase E would fail. Drop `#` if `{id_name}` is not a DOM id."
+            )
+        if not cond and id_name not in routes:
+            raise BatchError(
+                f"release-log anchor `#{id_name}` is not a static route view; write `#{id_name}:conditional` "
+                "so verify_live_parity.mjs Phase E does not require it visibly on screen during the demo walk."
+            )
+    return cleaned
+
+
 def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), quiet: bool = False, force: bool = False, solo: bool = False,
-         no_ticket: str = "") -> dict:
+         no_ticket: str = "", log_note: str = "") -> dict:
     """Put a finished, pushed change in the line. Joining again with the same commits keeps its place.
     `solo`: this change ships in a batch of its own (a risky migration: see _solo_rule). A change that joins again
     after a leader left it out for a failed gate is marked `suspect`: it ships in a normal batch, but when that batch
     fails a check nobody named, it is the first change set aside (see _pick_peel)."""
-    holder, summary = holder.strip(), " ".join(summary.split())
+    holder, summary = holder.strip(), _normalize_log_text(summary)
     if not holder or not summary:
         raise BatchError("--holder and --summary are both needed (who is shipping, and one line on what ships)")
     if not app_branch and not site_branch:
@@ -963,7 +1051,13 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     if skipped_gates and not quiet:
         print(f"NOTE: skipping redundant --gate already run during batch sync/main: {', '.join(skipped_gates)}")
     parts: dict[str, dict] = {}
-    for kind, branch, repo in (("app", app_branch, app_root(cwd) if app_branch else None), ("site", site_branch, cwd)):
+    try:
+        app: Path | None = app_root(cwd)
+    except RL.LockError:
+        if app_branch:
+            raise
+        app = None
+    for kind, branch, repo in (("app", app_branch, app if app_branch else None), ("site", site_branch, cwd)):
         if not branch:
             continue
         label = "isabi-app" if kind == "app" else "isabi"
@@ -976,6 +1070,7 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         parts[kind] = {"branch": branch.removeprefix("origin/").removeprefix("refs/heads/"), "sha": sha}
     if not parts:
         raise BatchError("everything named is already on origin/main: nothing to release.")
+    cleaned_note = _validate_entry_log_anchors(summary, log_note, cwd=cwd, app=app, parts=parts)
     ticket, no_ticket_err = None, None
     try:
         ticket = _ticket_for_join(cwd, parts, cleaned_gates, no_ticket)   # raises when the change has none
@@ -984,6 +1079,7 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     lock_sha, lock, line = read_state(cwd)
     joined_here = _local_json(cwd, JOINED_FILE)
     suspect = False
+    carried_note = ""
     for old in line:
         same = [k for k in parts if (old.get(k) or {}).get("branch") == parts[k]["branch"]]
         if not same:
@@ -1020,6 +1116,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                     gates_skipped_live = True
                 else:
                     changes["gates"] = cleaned_gates
+            if cleaned_note and old.get("logNote") != cleaned_note and not in_live_batch:
+                changes["logNote"] = cleaned_note
             if solo and not old.get("solo") and not in_live_batch:
                 changes["solo"] = True
             if ticket and old.get("ticket") != ticket and not in_live_batch:
@@ -1042,6 +1140,11 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         suspect = suspect or (old.get("state") == "left_out" and old.get("gateFailed") is True) or (
             old.get("state") == "waiting" and old.get("suspect") is True)
         solo = solo or (old.get("state") in ("waiting", "left_out") and old.get("solo") is True)
+        if not cleaned_note and not carried_note and old.get("logNote"):
+            try:
+                carried_note = _validate_entry_log_anchors(summary, str(old.get("logNote") or ""), cwd=cwd, app=app, parts=parts)
+            except BatchError:
+                carried_note = ""
         _delete_entry(cwd, old)  # an older entry for the same branch (left out, or other commits): replaced
     if no_ticket_err is not None:
         raise no_ticket_err
@@ -1057,6 +1160,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         "state": "waiting",
         **parts,
     }
+    effective_note = cleaned_note or carried_note
+    if effective_note:
+        entry["logNote"] = effective_note
     own = _session_for_holder(holder)
     if own:
         entry["session"] = own
@@ -3023,6 +3129,240 @@ def _probe_answered(cwd: Path, batch: dict, say) -> None:
     _write_local_json(cwd, BATCH_FILE, batch)
 
 
+def _resolve_release_log_path(cwd: Path) -> tuple[Path | None, bool]:
+    """Return (path, explicit) for ISABICommandReleasesReference.md, or (None, False) when disabled/offline test."""
+    raw = os.environ.get(RELEASE_LOG_ENV, "").strip()
+    if raw:
+        if raw.lower() in ("0", "off", "false", "none"):
+            return None, False
+        return Path(raw), True
+    origin = _out(["remote", "get-url", RL.REMOTE], cwd, check=False)
+    is_real_remote = RL._release_backend(cwd) == "cloudflare" or origin.startswith(("https://", "http://", "git@", "ssh://"))
+    if not is_real_remote:
+        return None, False
+    p = Path.home() / "bhfirms" / "memory" / "ISABICommandReleasesReference.md"
+    return (p if p.is_file() else None), False
+
+
+def _sanitize_anchors_for_done(text: str, tokens: set[str], routes: set[str]) -> str:
+    def repl(m: re.Match[str]) -> str:
+        id_name, cond = m.group(1), m.group(2)
+        if _is_non_dom_log_token(id_name):
+            return m.group(0)
+        if id_name not in tokens:
+            return f"`{id_name}`"
+        if not cond and id_name not in routes:
+            return f"`#{id_name}:conditional`"
+        return m.group(0)
+    return _LOG_ID_RE.sub(repl, text)
+
+
+def _truncate_utf8_clean(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    budget = max(16, max_bytes - 3)
+    cut = raw[:budget].decode("utf-8", errors="ignore").rstrip()
+    if cut.count("`") % 2 == 1:
+        tick = cut.rfind("`")
+        if tick > 0:
+            cut = cut[:tick].rstrip()
+    return cut + "..."
+
+
+def _clean_bold_text(text: str) -> str:
+    return _normalize_log_text(text).replace("**", "")
+
+
+def _entry_branch_label(e: dict) -> str:
+    ab = str((e.get("app") or {}).get("branch") or "").strip()
+    sb = str((e.get("site") or {}).get("branch") or "").strip()
+    if ab and sb and sb == f"{ab}-site":
+        return ab
+    return ", ".join(x for x in (ab, sb) if x) or str(e.get("id") or "?")
+
+
+def _entry_gate_suffix(e: dict, body: str) -> str:
+    extra: list[str] = []
+    for g in e.get("gates") or []:
+        spec = _canonical_gate_spec(str(g))
+        name = Path(spec[1]).name if spec else ""
+        if name and name not in body and name not in extra:
+            extra.append(name)
+    return f" (gates: {', '.join(f'`{g}`' for g in extra)})" if extra else ""
+
+
+def _format_batch_release_log_lines(cwd: Path, app: Path, batch: dict, entries: list[dict],
+                                    *, shell: str, site_tip: str, app_tip: str) -> list[str]:
+    date_str = RL._now().strftime("%Y-%m-%d")
+    site_sha = site_tip[:7]
+    app_sha = app_tip[:7] if shell else ""
+    repo_stamp = f"`HusseinBdeir/isabi` `{site_sha}` / `isabi-app` `{app_sha}`" if shell else f"`HusseinBdeir/isabi` `{site_sha}`"
+    has_anchors = any(_LOG_ID_RE.search(str(e.get(k) or "")) for e in entries for k in ("summary", "logNote"))
+    tokens, routes = (_web_bundle_tokens_and_routes(cwd, app, site_ref=site_tip, app_ref=app_tip)
+                      if has_anchors else (set(), set()))
+
+    def body_for(e: dict) -> tuple[str, str]:
+        raw_sum = _normalize_log_text(e.get("summary") or e["id"])
+        raw_note = _normalize_log_text(e.get("logNote") or "")
+        safe_sum = _sanitize_anchors_for_done(raw_sum, tokens, routes) if has_anchors else raw_sum
+        safe_note = _sanitize_anchors_for_done(raw_note, tokens, routes) if (has_anchors and raw_note) else raw_note
+        if safe_note:
+            if safe_note.lower().startswith(safe_sum.lower()[:40]):
+                combined = safe_note
+            else:
+                combined = f"{safe_sum} - {safe_note}"
+        else:
+            combined = safe_sum
+        combined += _entry_gate_suffix(e, combined)
+        return safe_sum, combined
+
+    prepared = [(e, *body_for(e)) for e in entries]
+    overview = _truncate_utf8_clean(
+        "; ".join(_truncate_utf8_clean(_clean_bold_text(safe_sum), 70) for _e, safe_sum, _body in prepared),
+        400,
+    )
+
+    if not shell:
+        live_ver = live_shell_version() or shell_ver_of(_blob(cwd, f"{RL.REMOTE}/main:{SITE_GENERATED_DIR}/sw.js")) or "?"
+        if len(prepared) == 1:
+            e, safe_sum, body = prepared[0]
+            title = _truncate_utf8_clean(_clean_bold_text(safe_sum).rstrip(".:;"), 100)
+            prov = _clean_bold_text(e.get("holder") or "?")
+            prefix = f"- **Site / release update, no shell change (live stays v{live_ver}): {title} ({repo_stamp}, {date_str}; {prov}, `{e['id']}`):** "
+            return [_truncate_utf8_clean(prefix + body, MAX_RELEASE_LOG_LINE_BYTES)]
+        leader = _clean_bold_text(batch.get("holder") or "?")
+        hdr = f"- **Site / release update, no shell change (live stays v{live_ver}), batch of {len(prepared)} ({repo_stamp}, {date_str}, led by {leader}):** {overview}"
+        lines = [_truncate_utf8_clean(hdr, MAX_RELEASE_LOG_LINE_BYTES)]
+        for e, _safe_sum, body in prepared:
+            lbl = _clean_bold_text(_entry_branch_label(e))
+            who = _clean_bold_text(e.get("holder") or "?")
+            lines.append(_truncate_utf8_clean(f"  - **{lbl} ({who}, `{e['id']}`):** {body}", MAX_RELEASE_LOG_LINE_BYTES))
+        return lines
+
+    if len(prepared) == 1:
+        e, safe_sum, body = prepared[0]
+        title = _truncate_utf8_clean(_clean_bold_text(safe_sum).rstrip(".:;"), 110)
+        prov = _clean_bold_text(e.get("holder") or "?")
+        prefix = f"- **v{shell} {title} ({repo_stamp}, {date_str}; {prov}, `{e['id']}`):** "
+        return [_truncate_utf8_clean(prefix + body, MAX_RELEASE_LOG_LINE_BYTES)]
+
+    leader = _clean_bold_text(batch.get("holder") or "?")
+    hdr = f"- **v{shell} Batch of {len(prepared)} ({repo_stamp}, {date_str}, led by {leader}):** {overview}"
+    lines = [_truncate_utf8_clean(hdr, MAX_RELEASE_LOG_LINE_BYTES)]
+    for e, _safe_sum, body in prepared:
+        lbl = _clean_bold_text(_entry_branch_label(e))
+        who = _clean_bold_text(e.get("holder") or "?")
+        lines.append(_truncate_utf8_clean(f"  - **{lbl} ({who}, `{e['id']}`):** {body}", MAX_RELEASE_LOG_LINE_BYTES))
+    return lines
+
+
+def _acquire_release_log_lock(lock_path: Path, timeout_s: float = 3.0) -> bool:
+    deadline = _mono() + timeout_s
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 120:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if _mono() >= deadline:
+                return False
+            _sleep(0.1)
+        except OSError:
+            return False
+
+
+def _write_batch_release_log(cwd: Path, app: Path, batch: dict, entries: list[dict],
+                             *, shell: str, site_tip: str, app_tip: str, quiet: bool = False) -> bool:
+    lock_path: Path | None = None
+    lock_acquired = False
+    log_path: Path | None = None
+    try:
+        log_path, explicit = _resolve_release_log_path(cwd)
+        if log_path is None:
+            return False
+        if not log_path.is_file():
+            if explicit and not quiet:
+                print(f"WARN: release log file not found at {log_path}; skipping auto-log.", file=sys.stderr)
+            return False
+        lock_path = log_path.parent / RELEASE_LOG_LOCK_NAME
+        if not _acquire_release_log_lock(lock_path):
+            if not quiet:
+                print(f"WARN: could not acquire {lock_path.name}; skipping auto-log.", file=sys.stderr)
+            return False
+        lock_acquired = True
+        raw = log_path.read_bytes()
+        nl = "\r\n" if b"\r\n" in raw else "\n"
+        text = raw.decode("utf-8")
+        lines = text.splitlines()
+        band_idx = next(
+            (i for i, ln in enumerate(lines) if ln.startswith("## ") and not ln.startswith("## Subsystem index")),
+            -1,
+        )
+        if band_idx < 0:
+            if not quiet:
+                print(f"WARN: no release band heading in {log_path}; skipping auto-log.", file=sys.stderr)
+            return False
+        next_band = next((i for i in range(band_idx + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+        site_tag = f"`{site_tip[:7]}`"
+        eids = [str(e.get("id") or "") for e in entries if e.get("id")]
+        shell_pfx = f"- **v{shell} " if shell else ""
+        for idx in range(band_idx + 1, next_band):
+            ln = lines[idx]
+            if not ln.startswith("- **"):
+                continue
+            if site_tag in ln:
+                return True
+            if shell_pfx and ln.startswith(shell_pfx) and eids:
+                end_blk = idx + 1
+                while end_blk < next_band and not lines[end_blk].startswith("- **"):
+                    end_blk += 1
+                blk = "\n".join(lines[idx:end_blk])
+                if all(eid in blk for eid in eids):
+                    return True
+
+        new_lines = _format_batch_release_log_lines(
+            cwd, app, batch, entries, shell=shell, site_tip=site_tip, app_tip=app_tip,
+        )
+        ins = band_idx + 1
+        while ins < len(lines) and lines[ins] == "":
+            ins += 1
+        insert_block = list(new_lines)
+        if ins < len(lines) and lines[ins] != "":
+            insert_block.append("")
+        out_lines = lines[:ins] + insert_block + lines[ins:]
+        out_text = nl.join(out_lines) + (nl if text.endswith(("\n", "\r\n")) or not out_lines else "")
+        fd, tmp_name = tempfile.mkstemp(prefix=".isabi-rellog-", dir=str(log_path.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(out_text.encode("utf-8"))
+            os.replace(tmp_name, log_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return True
+    except (OSError, UnicodeError, ValueError, RL.LockError, subprocess.SubprocessError) as exc:
+        if not quiet:
+            where = str(log_path) if log_path is not None else "release log"
+            print(f"WARN: could not update {where} ({exc}); skipping auto-log.", file=sys.stderr)
+        return False
+    finally:
+        if lock_acquired and lock_path is not None:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     """After deploy and push of both mains: remove the shipped entries from the line, then give the lock back."""
     batch, lock = _leading(cwd)
@@ -3048,6 +3388,7 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     # On main is not live. The sessions waiting on this batch are told "shipped" on the strength of these checks.
     last = RL.last_deploy(lock)
     site_tip = _out(["rev-parse", f"{RL.REMOTE}/main"], cwd)
+    app_tip = _out(["rev-parse", f"{RL.REMOTE}/main"], app)
     if not last:
         raise BatchError("the batch is on main but no deploy is recorded under this lock, so nothing says it went live "
                          "(GitHub Actions no longer deploys on a push to main). Deploy it from this PC "
@@ -3061,19 +3402,38 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
         if live != shell:
             raise BatchError(f"live serves shell v{live or '?'}, not v{shell}: the deploy has not gone live. Check the deploy "
                              "(release_lock.py status), then run done again. The lock stays held.")
+    live_by_id: dict[str, dict] = {}
+    try:
+        live_by_id = {e["id"]: e for e in read_line(cwd) if e.get("id")}
+    except RL.LockError:
+        live_by_id = {}
+    log_entries = []
+    for e in batch["entries"]:
+        cur = live_by_id.get(e["id"])
+        if cur and cur.get("logNote") and not e.get("logNote"):
+            merged_e = dict(e, logNote=cur["logNote"])
+        else:
+            merged_e = dict(e)
+        log_entries.append(merged_e)
+    log_written = _write_batch_release_log(
+        cwd, app, batch, log_entries, shell=shell, site_tip=site_tip, app_tip=app_tip, quiet=quiet,
+    )
     ids = [e["id"] for e in batch["entries"]]
     # The stopwatch half of the speed gate runs after the deploy (owner 2026-12-01; sync_app.SPEED_GATE_ARGS): a change
     # that shipped with a new shell is marked for it. The THEO host service times the live build once the line is
     # idle and writes the outcome into this field (running, ok, slow); the sidebars show it beside "Live".
     speed_check = {"state": "pending"} if shell else None
     for eid in ids:
-        _set_fields(cwd, eid, {"state": "shipped", "shippedVersion": shell, "shippedAt": RL._iso(RL._now()),
-                               "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None,
-                               "speedCheck": speed_check},
-                    only_if=lambda x: (x.get("batch") or {}).get("lockId") == batch["lockId"])
+        fields = {"state": "shipped", "shippedVersion": shell, "shippedAt": RL._iso(RL._now()),
+                  "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None,
+                  "speedCheck": speed_check}
+        if log_written:
+            fields["releaseLogWritten"] = True
+        _set_fields(cwd, eid, fields, only_if=lambda x: (x.get("batch") or {}).get("lockId") == batch["lockId"])
     _prune(cwd, batch["lockId"])
     RL.release(cwd, quiet=True)
     _write_local_json(cwd, BATCH_FILE, None)
+    batch["releaseLogWritten"] = bool(log_written)
     if not quiet:
         print(f"Batch {('v' + shell) if shell else '(no shell change)'} shipped: {len(ids)} change{'s' if len(ids) != 1 else ''}; "
               "the release lock is free.")
@@ -3081,7 +3441,10 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
             print(f"  - {e.get('summary')} ({e.get('holder')}; {_parts_text(e)})")
         for x in batch.get("left_out") or []:
             print(f"  left out, still to ship: {x.get('summary')} ({x.get('holder')}): {x['why']}")
-        print("Write ONE release log entry for this version, naming each change above.")
+        if log_written:
+            print("Recorded canonical batch entry in ISABICommandReleasesReference.md.")
+        else:
+            print("Write ONE release log entry for this version, naming each change above.")
     return batch
 
 
@@ -3112,7 +3475,7 @@ def abort(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> None:
 def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), version: str = "", wait_s: int = DEFAULT_WAIT_S, poll_s: int | None = None,
          quiet: bool = False, force: bool = False, max_changes: int | None = None,
-         solo: bool = False) -> tuple[str, str, dict | None]:
+         solo: bool = False, log_note: str = "") -> tuple[str, str, dict | None]:
     """Join the line, then lead the batch when nothing is releasing, or wait for the batch this change goes out in.
     Returns (state, message, the batch when LEADER). States: LEADER (this worktree holds the lock: run the release
     steps), SHIPPED (live), LEFT_OUT, GONE, WAITING (run again), TURN (too little time left to form the batch here:
@@ -3129,7 +3492,7 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
     entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, quiet=quiet,
-                 force=force, solo=solo, no_ticket=no_ticket)
+                 force=force, solo=solo, no_ticket=no_ticket, log_note=log_note)
     _LAST_SHIP_ENTRY_ID[0] = entry["id"]
     started = _mono()
     deadline = started + max(0, wait_s)
@@ -3685,7 +4048,7 @@ def _void_entry_tickets(cwd: Path, parts: dict, *, by: str, why: str) -> str:
 
 def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_branch: str = "", site_branch: str = "",
               gates: tuple[str, ...] | list[str] = (), full: bool = False, retries: int = 1, keep: bool = False,
-              quiet: bool = False) -> tuple[str, str]:
+              quiet: bool = False, log_note: str = "") -> tuple[str, str]:
     """The entry ticket of one change (see "entry tickets" above). Returns (state, message):
     PASSED  every step passed (or had already passed on these same trees); the ticket is written
     CLASH   the change does not merge with current main: rebase it, push, run again
@@ -3698,7 +4061,12 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     holder = holder.strip() or "preflight"
     if not app_branch and not site_branch:
         raise BatchError("name what to check: --app-branch (isabi-app) and/or --site-branch (isabi)")
-    app = app_root(cwd)
+    try:
+        app: Path | None = app_root(cwd)
+    except RL.LockError:
+        if app_branch:
+            raise
+        app = None
     cleaned_gates = _validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch), skipped_out=[])
     parts: dict[str, dict] = {}
     for kind, branch, repo in (("app", app_branch, app), ("site", site_branch, cwd)):
@@ -3713,6 +4081,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         parts[kind] = {"branch": branch.removeprefix("origin/").removeprefix("refs/heads/"), "sha": sha}
     if not parts:
         return "NOTHING", "everything named is already on origin/main: nothing to check or release."
+    _validate_entry_log_anchors(summary, log_note, cwd=cwd, app=app, parts=parts)
+    if app is None:
+        app = app_root(cwd)
     ver = batch_version(cwd, app)
     slug = _preflight_slug(parts)
     name = re.sub(r"[^A-Za-z0-9]+", "-", (parts.get("app") or parts.get("site"))["branch"]).strip("-")[:40] or "change"
@@ -5399,6 +5770,8 @@ def _add_ship_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--solo", action="store_true",
                    help="ship this change in a batch of its own (a risky migration: what goes live, and what a rollback "
                         "takes back, is this change alone); it costs the line one whole batch, so not for ordinary changes")
+    p.add_argument("--log-note", default="", metavar="TEXT",
+                   help="optional 1-line release-log detail (key functions, #id:conditional anchors, gates) written at done")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -5432,6 +5805,8 @@ def main(argv: list[str] | None = None) -> int:
                          "reuses all of it and only deploys")
     pf.add_argument("--keep", action="store_true", help="leave the throwaway trees in place afterwards (to look at a failure)")
     pf.add_argument("--retries", type=int, default=1)
+    pf.add_argument("--log-note", default="", metavar="TEXT",
+                    help="optional release-log detail to validate #id:conditional anchors before running suites")
     w = sub.add_parser("wait", help="wait for an entry: shipped, left out, or its turn to lead")
     w.add_argument("--id", required=True)
     w.add_argument("--wait", type=int, default=DEFAULT_WAIT_S)
@@ -5503,7 +5878,7 @@ def main(argv: list[str] | None = None) -> int:
             state, msg, _batch = ship(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                                       site_branch=args.site_branch, gates=args.gate, version=args.version, wait_s=args.wait,
                                       force=args.force, max_changes=args.max_changes, solo=args.solo,
-                                      no_ticket=args.no_ticket)
+                                      no_ticket=args.no_ticket, log_note=args.log_note)
             print(f"RESULT: {state}: {msg}")
             if state == "WAITING":
                 if not args.no_keepalive:
@@ -5519,13 +5894,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "join":
             entry = join(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                          site_branch=args.site_branch, gates=args.gate, force=args.force, solo=args.solo,
-                         no_ticket=args.no_ticket)
+                         no_ticket=args.no_ticket, log_note=args.log_note)
             if not args.no_keepalive and entry.get("state") == "waiting" and _spawn_keepalive(cwd, entry["id"]):
                 print(f"Background heartbeat active for {entry['id']} (stays fresh past 3 h).")
         elif args.cmd == "preflight":
             state, msg = preflight(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                                    site_branch=args.site_branch, gates=args.gate, full=args.full, keep=args.keep,
-                                   retries=args.retries)
+                                   retries=args.retries, log_note=args.log_note)
             print(f"RESULT: {state}: {msg}")
             return 0 if state in ("PASSED", "NOTHING") else 3
         elif args.cmd == "wait":

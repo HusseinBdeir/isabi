@@ -27,6 +27,7 @@ export function cmpVer(a, b) {
 }
 
 const STATUS_RE = /^\s+(?:-\s+)?\*Status\b/;
+const CHILD_BULLET_RE = /^  - (?!\*Status\b)/;
 // The only status lines the sync may rewrite: the text after the colon STARTS with one of these
 // phrases. A line that says the release is live and merely mentions "pending sync" later is kept.
 export const REWRITABLE_STATUS_RE = /^\s+(?:-\s+)?\*Status[^:]*:\s*(pending sync|not yet synced|partial on)\b/i;
@@ -53,6 +54,16 @@ function splitKeepEol(raw) {
   return { lines, eols };
 }
 
+function collectAnchorsFromLine(ln, ids, conditional) {
+  let im;
+  ID_RE.lastIndex = 0;
+  while ((im = ID_RE.exec(ln)) !== null) {
+    if (HEX_COLOUR_RE.test(im[1])) continue;
+    if (!ids.includes(im[1])) ids.push(im[1]);
+    if (im[2]) conditional.add(im[1]);
+  }
+}
+
 export function parseReleaseLogText(raw) {
   const { lines } = splitKeepEol(raw);
   const entries = [];
@@ -62,22 +73,22 @@ export function parseReleaseLogText(raw) {
     if (!m) continue;
     const ids = [];
     const conditional = new Set();
-    let im;
-    ID_RE.lastIndex = 0;
-    while ((im = ID_RE.exec(ln)) !== null) {
-      if (HEX_COLOUR_RE.test(im[1])) continue;
-      if (!ids.includes(im[1])) ids.push(im[1]);
-      if (im[2]) conditional.add(im[1]);
+    collectAnchorsFromLine(ln, ids, conditional);
+    let j = i + 1;
+    while (j < lines.length && CHILD_BULLET_RE.test(lines[j])) {
+      collectAnchorsFromLine(lines[j], ids, conditional);
+      j++;
     }
     let statusLineIdx = -1;
     let statusText = '';
-    if (i + 1 < lines.length && STATUS_RE.test(lines[i + 1])) {
-      statusLineIdx = i + 1;
-      statusText = lines[i + 1].trim();
+    if (j < lines.length && STATUS_RE.test(lines[j])) {
+      statusLineIdx = j;
+      statusText = lines[j].trim();
     }
     // headerLine (the entry line itself) is the key for per-entry results: several entries can
     // share a version number, so the version alone would mix their anchors up.
     entries.push({ ver: m[1], title: (m[1] + m[2]).trim(), ids, conditional, headerLine: ln, lineIdx: i, statusLineIdx, statusText });
+    i = j - 1;
   }
   return { exists: true, entries, lines };
 }
@@ -105,6 +116,7 @@ function withoutDate(statusLine) {
 export function syncReleaseLogStatusLines(logPath, liveVer, missingByHeader, today = new Date().toLocaleDateString('en-CA')) {
   if (!logPath || !fs.existsSync(logPath)) return { updated: 0 };
   const { lines, eols } = splitKeepEol(fs.readFileSync(logPath, 'utf8'));
+  const defaultEol = eols.find(Boolean) || '\n';
   const out = [];
   let updated = 0;
 
@@ -113,14 +125,19 @@ export function syncReleaseLogStatusLines(logPath, liveVer, missingByHeader, tod
     out.push([ln, eols[i]]);
     const m = ln.match(SYNC_ENTRY_RE);
     if (!m) continue;
+    const headerLn = ln;
     const ver = m[1];
+    while (i + 1 < lines.length && CHILD_BULLET_RE.test(lines[i + 1])) {
+      i++;
+      out.push([lines[i], eols[i]]);
+    }
     const hasExistingStatus = i + 1 < lines.length && STATUS_RE.test(lines[i + 1]);
     const existing = hasExistingStatus ? lines[i + 1] : '';
     if (!(cmpVer(ver, 'v19.6.240') >= 0 || cmpVer(ver, liveVer) > 0 || hasExistingStatus)) continue;
     // Kept status lines are copied by the next loop pass like any other line.
     if (hasExistingStatus && !REWRITABLE_STATUS_RE.test(existing)) continue;
 
-    const miss = (missingByHeader && missingByHeader.get(ln)) || [];
+    const miss = (missingByHeader && missingByHeader.get(headerLn)) || [];
     const isLive = cmpVer(ver, liveVer) <= 0;
     let desired = '';
     if (isLive && miss.length === 0) {
@@ -139,7 +156,7 @@ export function syncReleaseLogStatusLines(logPath, liveVer, missingByHeader, tod
       i++; // the old status line is replaced
     } else {
       const hdrEol = eols[i];
-      out[out.length - 1][1] = hdrEol || '\n';
+      out[out.length - 1][1] = hdrEol || defaultEol;
       out.push([desired, hdrEol]);
     }
     updated++;
