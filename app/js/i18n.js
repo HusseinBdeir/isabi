@@ -36339,6 +36339,26 @@
     m = trimmed.match(/^All-Time\s*\(([^)]+)\)$/i);
     if (m) return lang === 'ar' ? `كامل الفترة (${m[1]})` : `Toutes Périodes (${m[1]})`;
 
+    m = trimmed.match(/^Year to Date\s*\((\d{4})\s+YTD\)$/i);
+    if (m) {
+      return lang === 'ar' ? `منذ بداية ${m[1]} (${m[1]} YTD)` : `Cumul annuel (${m[1]} YTD)`;
+    }
+    m = trimmed.match(/^YTD\s+(\d{4})$/i);
+    if (m) {
+      return lang === 'ar' ? `منذ بداية ${m[1]}` : `Cumul ${m[1]}`;
+    }
+    m = trimmed.match(/^(\d{4})\s*\(FY\s+\d{4}\s+YTD\)$/i);
+    if (m) {
+      return lang === 'ar' ? `${m[1]} (السنة المالية ${m[1]} منذ بداية السنة)` : `${m[1]} (Exercice ${m[1]} YTD)`;
+    }
+    m = trimmed.match(/^(\d{4})\s*\(FY\s+\d{4}\s+Full Year\)$/i);
+    if (m) {
+      return lang === 'ar' ? `${m[1]} (كامل السنة المالية ${m[1]})` : `${m[1]} (Exercice ${m[1]} complet)`;
+    }
+    m = trimmed.match(/^(\d{4})\s*\(FY\s+\d{4}\)$/i);
+    if (m) {
+      return lang === 'ar' ? `${m[1]} (السنة المالية ${m[1]})` : `${m[1]} (Exercice ${m[1]})`;
+    }
     m = trimmed.match(/^FY\s+(\d{4})(?:\s*\(([^)]+)\))?$/i);
     if (m) {
       const inner = m[2] === 'YTD' ? (lang === 'ar' ? 'منذ بداية السنة' : 'YTD') : (m[2] || '');
@@ -36347,7 +36367,18 @@
     }
     m = trimmed.match(/^Q([1-4])\s+(\d{4})(?:\s*\(([^)]+)\))?$/i);
     if (m) {
-      const inner = m[3] === 'QTD' ? (lang === 'ar' ? 'الربع حتى تاريخه' : 'QTD') : (m[3] || '');
+      let inner = m[3] || '';
+      if (inner === 'QTD') {
+        inner = lang === 'ar' ? 'الربع حتى تاريخه' : 'QTD';
+      } else if (inner) {
+        const qm = inner.match(/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)([–-])(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\s+(QTD))?$/i);
+        if (qm) {
+          const m1 = (map && map[qm[1].charAt(0).toUpperCase() + qm[1].slice(1).toLowerCase()]) || qm[1];
+          const m2 = (map && map[qm[3].charAt(0).toUpperCase() + qm[3].slice(1).toLowerCase()]) || qm[3];
+          const qTag = qm[4] ? (lang === 'ar' ? ' الربع حتى تاريخه' : ' QTD') : '';
+          inner = `${m1}${qm[2]}${m2}${qTag}`;
+        }
+      }
       const suf = inner ? ` (${inner})` : '';
       return lang === 'ar' ? `الربع ${m[1]} ${m[2]}${suf}` : `T${m[1]} ${m[2]}${suf}`;
     }

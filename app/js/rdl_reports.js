@@ -273,6 +273,17 @@
     return _rdlFmtUsNum(n, dp);
   }
 
+  function _rdlHorizonEnd(ctx) {
+    if (typeof window !== 'undefined' && typeof window.__mfgGetReportingHorizonDate === 'function') {
+      const h = String(window.__mfgGetReportingHorizonDate() || '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(h)) return h;
+    }
+    const g = String((ctx && ctx.seed && ctx.seed.generated_at) || (typeof SEED !== 'undefined' && SEED && SEED.generated_at) || '').slice(0, 4);
+    const nowY = new Date().getFullYear();
+    const y = Math.max(2026, Number(g) || 0, Number.isFinite(nowY) ? nowY : 2026);
+    return `${y}-12-31`;
+  }
+
   function ensureRdlState(STATE, SEED) {
     const maxDate = String((SEED && SEED.generated_at) || '2026-10-21').slice(0, 10);
     if (!STATE.rdl) {
@@ -2669,7 +2680,7 @@
 
 
   function buildJournalEntries(ctx, upToDate) {
-    const capDate = upToDate || ctx.rdl.params.to || '2026-10-21';
+    const capDate = upToDate || (ctx && ctx.rdl && ctx.rdl.params && ctx.rdl.params.to) || _rdlHorizonEnd(ctx);
     if (_cachedCtxData && _cachedCtxData._allJes) {
       return _cachedCtxData._allJes.filter(j => j.date <= capDate);
     }
@@ -5479,7 +5490,7 @@
     const rawFilterCust = (p.customer && p.customer !== 'ALL') ? p.customer : (custList[0] || dt.custDefault);
     const custName = _rdlResolveFilterName(ctx, 'customer', rawFilterCust, custList);
     const from = String(p.from || '2024-01-01').slice(0, 10);
-    const to = String(p.to || '2026-12-31').slice(0, 10);
+    const to = String(p.to || _rdlHorizonEnd(ctx)).slice(0, 10);
     const allCustRows = (ctx.arLedgerAll || ctx.salesAll || [])
       .filter(r => r.customer === custName && ((lSoa14.books && r.is_receipt_row) || r.is_credit))
       .sort((a, b) => rowDate(a, ctx.basis).localeCompare(rowDate(b, ctx.basis)));
@@ -7630,7 +7641,7 @@
     }
 
     const fromD = String(p.from || '2024-01-01').slice(0, 10);
-    const toD = String(p.to || '2026-12-31').slice(0, 10);
+    const toD = String(p.to || _rdlHorizonEnd(ctx)).slice(0, 10);
     let openCr = 0, openDr = 0;
     const periodRows = [];
     tx.forEach(t => {

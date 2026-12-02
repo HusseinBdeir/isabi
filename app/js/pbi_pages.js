@@ -32,6 +32,14 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
+  function defaultPbiAsOfDate(seedObj) {
+    const tIso = localTodayPbi();
+    const sObj = seedObj || (typeof window !== 'undefined' && window.SEED) || (typeof SEED !== 'undefined' ? SEED : null);
+    const sGen = String((sObj && sObj.generated_at) || '').trim().slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(sGen) && sGen > tIso) return sGen;
+    return tIso;
+  }
+
   function canViewPayrollMoneyPbi(ctx) {
     if (ctx && typeof ctx.canViewPayrollDollarAmounts === 'function') return Boolean(ctx.canViewPayrollDollarAmounts());
     if (typeof window !== 'undefined' && typeof window.__mfgCanViewPayrollDollarAmounts === 'function') return Boolean(window.__mfgCanViewPayrollDollarAmounts());
@@ -629,7 +637,7 @@
     const colors = opts.colors || [C.navy, C.brass, C.steel, C.plum, C.good];
     const maxSeries = opts.maxSeries || 5;
     const maxMonths = opts.maxMonths || 20;
-    const todayYm = String(opts.today || '2026-10-26').slice(0, 7);
+    const todayYm = String(opts.today || defaultPbiAsOfDate()).slice(0, 7);
     const nonAggRe = /\b(truck|shacman|mixer|pump|excavator|excavation|loader|bulldozer|diesel|oil|grease|benzin|mazout|rent|transportation|commission|discount|vat|insurance|tire|wheel|battery|filter|hammer)\b/i;
     const roundFn = v => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
 
@@ -756,7 +764,7 @@
 
   // Build Customer Delivery Transportation Rate Comparison (Agreed vs. Last Delivered & Site Spread)
   function buildSalesDeliveryTransportComp(salesRows, priceRules, opts = {}) {
-    const asAtDate = String(opts.asAtDate || opts.today || '2026-10-26').slice(0, 10);
+    const asAtDate = String(opts.asAtDate || opts.today || defaultPbiAsOfDate()).slice(0, 10);
     const roundFn = v => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
     const rules = (Array.isArray(priceRules) ? priceRules : []).filter(r => r && !r.voided);
     const tickets = Array.isArray(salesRows) ? salesRows : [];
@@ -920,7 +928,7 @@
   // Build Live Sales Commission Accrual, Per-Product Corridor, Monthly Ledger & Payout Vouchers (m18a / m18b / m256 parity)
   const _salesCommCache = new Map();
   function buildSalesCommissionData(salesRows, receiptRows, settlementRows, priceRules, opts = {}) {
-    const today = String(opts.today || '2026-10-26').slice(0, 10);
+    const today = String(opts.today || defaultPbiAsOfDate()).slice(0, 10);
     const asAtDate = String(opts.asAtDate || today).slice(0, 10);
     const seedRev = (typeof window !== 'undefined' && window.SEED && window.SEED._customRev) || 0;
     const cKey = `${seedRev}|${asAtDate}|${opts.dateFrom || ''}|${opts.dateTo || ''}|${_pbiArrUid(salesRows)}:${(salesRows && salesRows.length) || 0}|${_pbiArrUid(receiptRows)}:${(receiptRows && receiptRows.length) || 0}|${_pbiArrUid(settlementRows)}:${(settlementRows && settlementRows.length) || 0}|${_pbiArrUid(priceRules)}:${(priceRules && priceRules.length) || 0}|${_pbiArrUid(opts.allGlobalRules)}:${(opts.allGlobalRules && opts.allGlobalRules.length) || 0}|${Array.isArray(opts.allowedCompanies) ? opts.allowedCompanies.join(',') : '*'}`;
@@ -1282,7 +1290,13 @@
     fullSettlements.forEach(s => addFullVoucher(s, 'settlements'));
 
     if (mMap.size === 0) {
-      ['2025-11', '2025-12', '2026-01', '2026-02', '2026-03', '2026-04', '2026-05', '2026-06', '2026-07', '2026-08', '2026-09', '2026-10'].forEach(ensureYm);
+      const endYm = String(opts.dateTo || asAtDate || defaultPbiAsOfDate()).slice(0, 7);
+      const ey = Number(endYm.slice(0, 4)) || 2026;
+      const em = Number(endYm.slice(5, 7)) || 12;
+      for (let off = 11; off >= 0; off--) {
+        const dt = new Date(ey, em - 1 - off, 1);
+        ensureYm(`${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`);
+      }
     }
 
     const sortedYms = Array.from(mMap.keys()).sort();
@@ -1350,7 +1364,7 @@
   // Build Quarry Raw Material Purchase (Site) & Site Transportation Rate Comparisons
   const _quarryCompCache = new Map();
   function buildQuarryPricingComp(rawRows, priceRules, opts = {}) {
-    const asAtDate = String(opts.asAtDate || opts.today || '2026-10-26').slice(0, 10);
+    const asAtDate = String(opts.asAtDate || opts.today || defaultPbiAsOfDate()).slice(0, 10);
     const seedRev = (typeof window !== 'undefined' && window.SEED && window.SEED._customRev) || 0;
     const sitesPoolArg = Array.isArray(opts.sites)
       ? opts.sites
@@ -1790,8 +1804,8 @@
     { key: 'freelance_entries', group: '4 · Payroll, Attendance & Workforce', label: 'Freelance Work Entries', dvn: 'bhf_mfgfreelance', form: 'freelance', cols: ['date', 'company', 'staff', 'hours', 'extra_hours', 'rate_usd', 'total', 'notes'], relTables: ['employments', 'salaries'], views: [{ id: 'all', label: 'All Freelance Entries' }] },
     { key: 'logistics_allowances', group: '4 · Payroll, Attendance & Workforce', navView: 'payroll_allowances', label: 'Site Transport', dvn: 'bhf_mfglogistics', form: 'logistics', cols: ['name', 'company', 'staff', 'site', 'equipment', 'daily_usd', 'lbp_amount', 'working_days', 'start_date', 'end_date'], relTables: ['employments', 'sites', 'equipment', 'attendance', 'salaries'], views: [
       { id: 'all', label: 'All Site Transport' },
-      { id: 'active', label: 'Current / Open', fn: r => !r.end_date || String(r.end_date) >= '2026-10-01' },
-      { id: 'ended', label: 'Ended Windows', fn: r => Boolean(r.end_date && String(r.end_date) < '2026-10-01') }
+      { id: 'active', label: 'Current / Open', fn: r => !r.end_date || String(r.end_date).slice(0, 10) >= localTodayPbi() },
+      { id: 'ended', label: 'Ended Windows', fn: r => Boolean(r.end_date && String(r.end_date).slice(0, 10) < localTodayPbi()) }
     ] },
 
     // 5 · Cash Flow, Treasury & FX (4 BU-scoped)
@@ -13256,16 +13270,17 @@
 
   function renderPricingVisualsSection(ctx) {
     const prodPriceComp = pickTopAggregateGrades((ctx && ctx.prodPriceComp) || [], 8, ctx && ctx.productsCatalog);
+    const dfltAsOf = defaultPbiAsOfDate();
     const lpHist = (ctx && ctx.lpHist) || buildListPriceHistoryData(
       (ctx && ctx.priceRules) || [],
       prodPriceComp,
       (ctx && ctx.months) || [],
-      { today: (ctx && ctx.today) || '2026-10-26', dateFrom: ctx && ctx.dateFrom, dateTo: ctx && ctx.dateTo }
+      { today: (ctx && ctx.today) || dfltAsOf, dateFrom: ctx && ctx.dateFrom, dateTo: ctx && ctx.dateTo }
     );
     const delTransComp = (ctx && ctx.delTransComp) || buildSalesDeliveryTransportComp(
       (ctx && ctx.salesRows) || [],
       (ctx && ctx.priceRules) || [],
-      { today: (ctx && ctx.today) || '2026-10-26', asAtDate: (ctx && ctx.asAtDate) || (ctx && ctx.today) || '2026-10-26' }
+      { today: (ctx && ctx.today) || dfltAsOf, asAtDate: (ctx && ctx.asAtDate) || (ctx && ctx.today) || dfltAsOf }
     );
     return `
       <div class="pbi-grid-2" id="pricingChartsRow" style="margin-bottom:14px">
@@ -13359,10 +13374,11 @@
   }
 
   function renderQuarryPricingVisualsSection(ctx) {
+    const dfltAsOf = defaultPbiAsOfDate();
     const quarryComp = (ctx && ctx.quarryComp) || buildQuarryPricingComp(
       (ctx && ctx.rawRows) || [],
       (ctx && ctx.priceRules) || [],
-      { today: (ctx && ctx.today) || '2026-10-26', asAtDate: (ctx && ctx.asAtDate) || (ctx && ctx.today) || '2026-10-26' }
+      { today: (ctx && ctx.today) || dfltAsOf, asAtDate: (ctx && ctx.asAtDate) || (ctx && ctx.today) || dfltAsOf }
     );
     const haulRows = quarryComp.haulFlatChartRows.length ? quarryComp.haulFlatChartRows : quarryComp.haulUnitChartRows;
     const haulBasis = quarryComp.haulFlatChartRows.length ? '$/Truck Load' : '$/m³';
@@ -14795,11 +14811,14 @@
     if (mDay) {
       return lang === 'ar' ? `يوم ${mDay[1]}` : `Jour ${mDay[1]}`;
     }
-    if (typeof window !== 'undefined' && window.MFG_I18N && typeof window.MFG_I18N.translateText === 'function') {
-      try {
-        const tr = window.MFG_I18N.translateText(clean, lang);
-        if (tr) return _pbiCleanText(tr);
-      } catch (_) {}
+    if (typeof window !== 'undefined' && window.MFG_I18N) {
+      const trFn = window.MFG_I18N.translateText || window.MFG_I18N.t;
+      if (typeof trFn === 'function') {
+        try {
+          const tr = trFn(clean, lang);
+          if (tr) return _pbiCleanText(tr);
+        } catch (_) {}
+      }
     }
     return clean;
   }
@@ -14813,11 +14832,14 @@
     }
     const enumMeta = MFG_PBI_ENUM_VAL_LOCALE[vClean];
     let vLoc = enumMeta ? (lang === 'ar' ? enumMeta.ar : enumMeta.fr) : '';
-    if (!vLoc && typeof window !== 'undefined' && window.MFG_I18N && typeof window.MFG_I18N.translateText === 'function') {
-      try {
-        const tr = window.MFG_I18N.translateText(vClean, lang);
-        if (tr) vLoc = _pbiCleanText(tr);
-      } catch (_) {}
+    if (!vLoc && typeof window !== 'undefined' && window.MFG_I18N) {
+      const trFn = window.MFG_I18N.translateText || window.MFG_I18N.t;
+      if (typeof trFn === 'function') {
+        try {
+          const tr = trFn(vClean, lang);
+          if (tr) vLoc = _pbiCleanText(tr);
+        } catch (_) {}
+      }
     }
     const finalV = vLoc || vClean;
     return lang === 'fr' ? `${kLoc} : ${finalV}` : `${kLoc}: ${finalV}`;

@@ -3050,10 +3050,83 @@
     return `${DOW_SHORT[dtObj.getDay()]} ${String(d).padStart(2, '0')} ${MONTH_SHORT[m - 1]} ${y}`;
   }
 
+  // Dynamic reporting horizon (2026-12-31 minimum, expanding automatically with real clock / seed / loaded transactions).
+  let _reportingHorizonSig = '';
+  let _reportingHorizonVal = '2026-12-31';
+  function getReportingHorizonDate() {
+    const tIso = (typeof todayISO === 'function') ? todayISO() : '';
+    const sObj = (typeof SEED !== 'undefined' && SEED) ? SEED : null;
+    const stObj = (typeof STATE !== 'undefined' && STATE) ? STATE : null;
+    const genIso = String((sObj && sObj.generated_at) || '').slice(0, 10);
+    const indUntil = String((sObj && sObj.industryLive && sObj.industryLive.until) || '').slice(0, 10);
+    const mArr = (sObj && sObj.models && (sObj.models['manufacturing-group'] || sObj.models.wtc) && (sObj.models['manufacturing-group'] || sObj.models.wtc).monthly) || [];
+    const lastYm = mArr.length ? Number((mArr[mArr.length - 1] && mArr[mArr.length - 1].YearMonthNo) || 0) : 0;
+    const mPeriods = (sObj && sObj.models && (sObj.models['manufacturing-group'] || sObj.models.wtc) && (sObj.models['manufacturing-group'] || sObj.models.wtc).periods) || null;
+    const periodKeysSig = (mPeriods && typeof mPeriods === 'object') ? Object.keys(mPeriods).sort().join(',') : '';
+    const rec = (sObj && sObj.records) || {};
+    const salesArr = Array.isArray(rec.sales_tickets) ? rec.sales_tickets : [];
+    const crRev = Number((sObj && sObj._customRev) || 0);
+    const stCrRev = Number((stObj && stObj._customRev) || 0);
+    const indRev = Number((stObj && stObj._indCustomRev) || 0);
+    const seedIndRev = Number((sObj && sObj._industryRev) || 0);
+    const sig = `${tIso}|${genIso}|${indUntil}|${lastYm}|${salesArr.length}|${crRev}|${stCrRev}|${indRev}|${seedIndRev}|${periodKeysSig}`;
+    if (_reportingHorizonSig === sig) return _reportingHorizonVal;
+
+    let maxY = 2026;
+    const considerIso = iso => {
+      const s = String(iso || '').trim().slice(0, 4);
+      if (/^20\d{2}$/.test(s)) {
+        const y = Number(s);
+        if (y > maxY && y <= 2099) maxY = y;
+      }
+    };
+    considerIso(tIso);
+    considerIso(genIso);
+    considerIso(indUntil);
+    if (lastYm >= 202401 && lastYm <= 209912) {
+      const my = Math.floor(lastYm / 100);
+      if (my > maxY) maxY = my;
+    }
+    if (mPeriods && typeof mPeriods === 'object') {
+      Object.keys(mPeriods).forEach(pk => {
+        const mFy = /^fy(20\d{2})$/.exec(pk);
+        if (mFy) {
+          const fy = Number(mFy[1]);
+          if (fy > maxY && fy <= 2099) maxY = fy;
+        }
+      });
+    }
+    if (salesArr.length && salesArr[0]) {
+      considerIso(salesArr[0].date);
+      considerIso(salesArr[salesArr.length - 1].date);
+    }
+    const crObj = (stObj && stObj.customRecords) || {};
+    for (const tk of ['sales_tickets', 'raw_purchases', 'expenses', 'receipts', 'settlements', 'salaries', 'external_movements', 'fuel_intakes', 'attendance']) {
+      const arr = crObj[tk];
+      if (!Array.isArray(arr)) continue;
+      for (let i = 0; i < arr.length; i++) {
+        const r = arr[i];
+        if (r && !r.voided && r.date) considerIso(r.date);
+      }
+    }
+    const indCr = (stObj && stObj.industryCustomRows) || {};
+    for (const tk of ['re_invoicing', 're_receipts', 're_sales', 're_workorders', 'hsp_revenue', 'hsp_pos', 'trd_sales', 'ins_billing', 'hld_interactions']) {
+      const arr = indCr[tk];
+      if (!Array.isArray(arr)) continue;
+      for (let i = 0; i < arr.length; i++) {
+        const r = arr[i];
+        if (r && !r.voided && r.date) considerIso(r.date);
+      }
+    }
+    _reportingHorizonSig = sig;
+    _reportingHorizonVal = `${maxY}-12-31`;
+    return _reportingHorizonVal;
+  }
+
   // Stored period totals (SEED.models.*.periods) and the fixed date window each key was computed for.
   // (Kept inside a function: daxKeyForWindow is reached during start-up, before constants here are initialised.)
   function storedPeriodKeyByWindow() {
-    return {
+    const out = {
       '2026-01-01..2026-12-31': 'ytd',
       '2026-10-01..2026-10-31': 'mtd',
       '2026-09-01..2026-09-30': 'sep2026',
@@ -3062,6 +3135,20 @@
       '2025-01-01..2025-12-31': 'fy2025',
       '2024-01-01..2024-12-31': 'fy2024'
     };
+    try {
+      const ms = (typeof SEED !== 'undefined' && SEED && SEED.models) ? SEED.models : null;
+      const m = ms && (ms['manufacturing-group'] || ms.wtc || ms.bbconstruction);
+      const ps = m && m.periods;
+      if (ps && typeof ps === 'object') {
+        Object.keys(ps).forEach(pk => {
+          const mFy = /^fy(20\d{2})$/.exec(pk);
+          if (mFy && Number(mFy[1]) >= 2027) {
+            out[`${mFy[1]}-01-01..${mFy[1]}-12-31`] = pk;
+          }
+        });
+      }
+    } catch (_) {}
+    return out;
   }
   function daxKeyForWindow(fromISO, toISO) {
     return storedPeriodKeyByWindow()[`${fromISO}..${toISO}`] || null;
@@ -5206,14 +5293,23 @@
     const offScope = isOfficialScopeActive();
     const crCount = Object.values(STATE.customRecords || {}).reduce((a, arr) => a + (Array.isArray(arr) ? arr.length : 0), 0);
     const hydSalesLen = (SEED.records && Array.isArray(SEED.records.sales_tickets)) ? SEED.records.sales_tickets.length : 0;
-    const rawCacheKey = `${effCoKey}|${allowedCompanyNames().join(',')}|${offScope ? 'OFF' : 'ALL'}|${range ? (range.from + '..' + range.to) : 'ALL'}|${basis}|${SEED._customRev || 0}|${crCount}|${hydSalesLen}`;
+    const periods = m.periods || {};
+    const dk = range ? (range.daxKey || daxKeyForWindow(range.from, range.to)) : 'all';
+    const exactBucket = dk && periods[dk] ? periods[dk] : null;
+    const rawCacheKey = `${effCoKey}|${allowedCompanyNames().join(',')}|${offScope ? 'OFF' : 'ALL'}|${range ? (range.from + '..' + range.to) : 'ALL'}|${basis}|${SEED._customRev || 0}|${crCount}|${hydSalesLen}|${exactBucket ? dk : ''}`;
     if (_localKpiRawCache.has(rawCacheKey)) {
       return Object.assign({}, _localKpiRawCache.get(rawCacheKey));
     }
-    const periods = m.periods || {};
-    const t = range ? range.to : SEED_DATE;
-    const baseKey = t >= '2026-01-01' ? 'ytd' : (t >= '2025-01-01' ? 'fy2025' : 'fy2024');
-    const baseKpi = Object.assign({}, periods.all || {}, periods[baseKey] || {});
+    const flowSrc = exactBucket || (!range ? periods.all : null) || {};
+    const balSrc = exactBucket || periods.all || periods.ytd || {};
+    const baseKpi = {};
+    if (exactBucket || !range) {
+      Object.assign(baseKpi, flowSrc);
+    } else {
+      ['ar_balance', 'ar_current', 'ar_1_10', 'ar_11_30', 'ar_31_60', 'ar_60_plus', 'ar_overdue', 'ar_advances', 'ap_balance', 'cash_till', 'diesel_in_tank'].forEach(kBal => {
+        if (balSrc[kBal] != null) baseKpi[kBal] = balSrc[kBal];
+      });
+    }
     const fo = { ignoreSearch: true, basis, company: effCoKey };
 
     const sales = filterRecords(SEED.records.sales_tickets, fo);
@@ -5315,10 +5411,10 @@
     });
 
     const gross_margin = round2(net_sales - raw_cost);
-    const freelance_paid = Number(baseKpi.freelance_paid || 0);
+    const freelance_paid = Number(flowSrc.freelance_paid || 0);
     const hasHydratedSales = Boolean(SEED.records && Array.isArray(SEED.records.sales_tickets) && SEED.records.sales_tickets.length > 0);
-    const commission_due = hasHydratedSales ? round2(commission_due_calc) : Number(baseKpi.commission_due || 0);
-    const overtime_bonus = Number(baseKpi.overtime_bonus || 0);
+    const commission_due = hasHydratedSales ? round2(commission_due_calc) : Number(flowSrc.commission_due || 0);
+    const overtime_bonus = Number(flowSrc.overtime_bonus || 0);
     const operating_profit = round2(gross_sales - (raw_cost + expenses_ex_vat + salaries_paid + freelance_paid + commission_due + overtime_bonus));
     const cash_inflow = round2(cash_sales + receipts + ext_in);
     const cash_outflow = round2(cash_expenses + settlements_paid + salaries_paid + freelance_paid + ext_out);
@@ -5328,11 +5424,11 @@
     sales.forEach(s => { if (s.truck) truckSet.add(s.truck); if (s.transport_by === 'Company fleet') own_fleet_loads += 1; });
     raws.forEach(r => { if (r.truck) truckSet.add(r.truck); if (r.transport_by === 'Company fleet') own_fleet_loads += 1; });
 
-    const apMatOut = (hasHydratedSales || range) ? round2(raw_mat_cost) : round2(Number(baseKpi.ap_material != null ? baseKpi.ap_material : raw_mat_cost));
-    const apHaulOut = (hasHydratedSales || range) ? round2(raw_haulage) : round2(Number(baseKpi.ap_haulage != null ? baseKpi.ap_haulage : raw_haulage));
-    const apExpOut = (hasHydratedSales || range) ? round2(credit_expenses) : round2(Number(baseKpi.ap_expense != null ? baseKpi.ap_expense : credit_expenses));
+    const apMatOut = (hasHydratedSales || range) ? round2(raw_mat_cost) : round2(Number(flowSrc.ap_material != null ? flowSrc.ap_material : raw_mat_cost));
+    const apHaulOut = (hasHydratedSales || range) ? round2(raw_haulage) : round2(Number(flowSrc.ap_haulage != null ? flowSrc.ap_haulage : raw_haulage));
+    const apExpOut = (hasHydratedSales || range) ? round2(credit_expenses) : round2(Number(flowSrc.ap_expense != null ? flowSrc.ap_expense : credit_expenses));
     const apOnCrOut = round2(apMatOut + apHaulOut + apExpOut);
-    const apSetOut = (hasHydratedSales || range) ? round2(ap_settled) : round2(Number(baseKpi.settlements_paid != null ? baseKpi.settlements_paid : ap_settled));
+    const apSetOut = (hasHydratedSales || range) ? round2(ap_settled) : round2(Number(flowSrc.settlements_paid != null ? flowSrc.settlements_paid : ap_settled));
 
     const resKpi = finishKpiRatios(Object.assign(baseKpi, {
       sales_ttc: round2(sales_ttc),
@@ -5369,6 +5465,8 @@
       ap_on_credit: apOnCrOut,
       ap_settled: apSetOut,
       salaries_paid: round2(salaries_paid),
+      freelance_paid: round2(freelance_paid),
+      overtime_bonus: round2(overtime_bonus),
       commission_due: round2(commission_due),
       gross_margin,
       operating_profit,
@@ -5377,10 +5475,10 @@
       cash_inflow,
       cash_outflow,
       net_cash_flow,
-      diesel_purchased: (baseKpi.diesel_purchased == null && diesel_purchased === 0 && diesel_litres === 0 && diesel_sold === 0) ? null : round2(hasHydratedSales ? diesel_purchased : (baseKpi.diesel_purchased || 0)),
-      diesel_litres: (baseKpi.diesel_litres == null && diesel_purchased === 0 && diesel_litres === 0 && diesel_sold === 0) ? null : round2(hasHydratedSales ? diesel_litres : (baseKpi.diesel_litres || 0)),
-      diesel_sold: (baseKpi.diesel_sold == null && diesel_purchased === 0 && diesel_litres === 0 && diesel_sold === 0) ? null : round2(hasHydratedSales ? diesel_sold : (baseKpi.diesel_sold || 0)),
-      trucks_used: truckSet.size || baseKpi.trucks_used || 0,
+      diesel_purchased: (flowSrc.diesel_purchased == null && diesel_purchased === 0 && diesel_litres === 0 && diesel_sold === 0) ? null : round2(hasHydratedSales ? diesel_purchased : (flowSrc.diesel_purchased || 0)),
+      diesel_litres: (flowSrc.diesel_litres == null && diesel_purchased === 0 && diesel_litres === 0 && diesel_sold === 0) ? null : round2(hasHydratedSales ? diesel_litres : (flowSrc.diesel_litres || 0)),
+      diesel_sold: (flowSrc.diesel_sold == null && diesel_purchased === 0 && diesel_litres === 0 && diesel_sold === 0) ? null : round2(hasHydratedSales ? diesel_sold : (flowSrc.diesel_sold || 0)),
+      trucks_used: truckSet.size || Number(flowSrc.trucks_used || 0),
       own_fleet_loads,
       sales_rep_date: round2(sales_ttc),
       raw_rep_date: round2(raw_cost),
@@ -17391,6 +17489,7 @@
   window.__mfgReapplyCustomRecordsToSeed = () => applyCustomRecordsToSeed();
   window.__mfgGetActiveUser = () => activeUser();
   window.__mfgGetState = () => STATE;
+  window.__mfgGetReportingHorizonDate = () => getReportingHorizonDate();
   window.__mfgActiveCompanyName = () => COMPANY_BU_MATCH[STATE.company] || defaultEntryCompany() || '';
   window.__mfgToast = (m, t) => toast(m, t);
   window.__mfgOpenGeoSiteFocus = (spec = {}) => {
@@ -20384,7 +20483,7 @@
     const latestRawRuleByNorm = new Map();
     const latestSalesRuleByNorm = new Map();
     const rawOwnerLoadsByNorm = new Map();
-    const refToday = (typeof SEED_DATE === 'string' && SEED_DATE) ? SEED_DATE : '2026-12-31';
+    const refToday = (typeof SEED_DATE === 'string' && SEED_DATE) ? SEED_DATE : getReportingHorizonDate();
 
     const addCust = (k, cust) => {
       const c = String(cust || '').trim();
@@ -22620,7 +22719,7 @@
     if (!siteName) return false;
     const sObj = siteInfo(siteName);
     if (!sObj) return false;
-    const effDate = String(dateStr || SEED_DATE || '2026-12-31').slice(0, 10);
+    const effDate = String(dateStr || SEED_DATE || getReportingHorizonDate()).slice(0, 10);
     const sEnd = sObj.end_date ? String(sObj.end_date).slice(0, 10) : '';
     if (sEnd && sEnd >= '1900-01-01' && sEnd < effDate) return true;
     if (!sEnd && /^closed$/i.test(String(sObj.status || '').trim())) return true;
@@ -22630,7 +22729,7 @@
   function resolveSuppliersForSite(siteName, company, dateStr, product) {
     const sk = normMfgSiteRuleMatch(siteName, company);
     if (!sk) return { activeSupplier: '', suppliers: [], hasActiveRule: false, multipleActive: false };
-    const effDate = String(dateStr || SEED_DATE || '2026-12-31').slice(0, 10);
+    const effDate = String(dateStr || SEED_DATE || getReportingHorizonDate()).slice(0, 10);
     const coKey = norm(company);
     const prodKey = norm(product);
     const hyOn = hasActiveHygieneOrFrozenLocks('Manufacturing');
@@ -22719,7 +22818,7 @@
   function resolveSitesForSupplier(supplierName, company, dateStr, product) {
     const supKey = normMfgPartyRuleMatch('supplier', supplierName, company);
     if (!supKey) return { activeSites: [], allSites: [], singleSite: '', metaBySite: new Map() };
-    const effDate = String(dateStr || SEED_DATE || '2026-12-31').slice(0, 10);
+    const effDate = String(dateStr || SEED_DATE || getReportingHorizonDate()).slice(0, 10);
     const coKey = norm(company);
     const prodKey = norm(product);
     const hyOn = hasActiveHygieneOrFrozenLocks('Manufacturing');
@@ -22787,7 +22886,7 @@
   function resolveSitesForCustomer(customerName, company, dateStr, product) {
     const custKey = normMfgPartyRuleMatch('customer', customerName, company);
     if (!custKey) return { activeSites: [], allSites: [], singleSite: '', metaBySite: new Map() };
-    const effDate = String(dateStr || SEED_DATE || '2026-12-31').slice(0, 10);
+    const effDate = String(dateStr || SEED_DATE || getReportingHorizonDate()).slice(0, 10);
     const coKey = norm(company);
     const prodKey = norm(product);
     const hyOn = typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Manufacturing');
@@ -22886,7 +22985,7 @@
   function resolveCustomersForSite(siteName, company, dateStr, product) {
     const sk = normMfgSiteRuleMatch(siteName, company);
     if (!sk) return { activeCustomer: '', customers: [], singleCustomer: '', hasActiveRule: false, multipleActive: false };
-    const effDate = String(dateStr || SEED_DATE || '2026-12-31').slice(0, 10);
+    const effDate = String(dateStr || SEED_DATE || getReportingHorizonDate()).slice(0, 10);
     const coKey = norm(company);
     const prodKey = norm(product);
     const hyOn = typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Manufacturing');
@@ -23071,7 +23170,7 @@
     return out;
   }
   function activeDeliverySiteMetaItems(company, dateStr, customer, product) {
-    const effDate = String(dateStr || SEED_DATE || '2026-12-31').slice(0, 10);
+    const effDate = String(dateStr || SEED_DATE || getReportingHorizonDate()).slice(0, 10);
     const coKey = norm(company);
     const custKey = norm(customer);
     const prodKey = norm(product);
@@ -77869,7 +77968,8 @@
       if (!/^\d{4}-\d{2}(-\d{2})?$/.test(s)) return false;
       const sFull = s.length === 7 ? `${s}-01` : s;
       const eRaw = String(endIso || '').trim();
-      const openCap = sFull > '2026-12-31' ? sFull : '2026-12-31';
+      const horizonEnd = getReportingHorizonDate();
+      const openCap = sFull > horizonEnd ? sFull : horizonEnd;
       const e = (!eRaw || /^open$/i.test(eRaw)) ? openCap : eRaw.slice(0, 10);
       const eFull = /^\d{4}-\d{2}-\d{2}$/.test(e) ? e : openCap;
       return sFull <= pr.to && eFull >= pr.from;
@@ -82419,7 +82519,7 @@
     const fUnits = byCo(units);
     const fInvoices = byCo(invoices).filter(r => rePm.matchDate(r.date));
     let fLeases = byCo(leases).filter(r => rePm.matchSpan(r.start_date, r.end_date));
-    if (rePm.pr && rePm.pr.from > '2026-12-31' && fInvoices.length === 0) {
+    if (rePm.pr && rePm.pr.from > getReportingHorizonDate() && fInvoices.length === 0) {
       fLeases = fLeases.filter(r => rePm.matchDate(r.start_date));
     }
     const fReceipts = byCo(receipts).filter(r => rePm.matchDate(r.date));
@@ -242459,6 +242559,7 @@
   }
 
   function invalidateAllSeedCaches() {
+    _reportingHorizonSig = '';
     _roleFamilyBook = null;
     _grainCatalogCache = null;
     _grainCatalogCacheDate = '';
@@ -243930,6 +244031,8 @@
     contextFormForView: typeof contextFormForView === 'function' ? contextFormForView : null,
     filterRecords: typeof filterRecords === 'function' ? filterRecords : null,
     periodRange: typeof periodRange === 'function' ? periodRange : null,
+    getReportingHorizonDate: typeof getReportingHorizonDate === 'function' ? getReportingHorizonDate : null,
+    daxKeyForWindow: typeof daxKeyForWindow === 'function' ? daxKeyForWindow : null,
     setDateFilter: typeof setDateFilter === 'function' ? setDateFilter : null,
     openDateFacilitator: typeof openDateFacilitator === 'function' ? openDateFacilitator : null,
     allowedCompanyNames: typeof allowedCompanyNames === 'function' ? allowedCompanyNames : null,
