@@ -84,8 +84,23 @@ def build_env() -> dict:
     env = os.environ.copy()
     env.pop("ELECTRON_RUN_AS_NODE", None)
     node_opts = env.get("NODE_OPTIONS", "").strip()
+    undici_js = (
+        'fetch("http://127.0.0.1:1",{signal:AbortSignal.abort()}).catch(()=>{});'
+        'const s1=Symbol.for("undici.globalDispatcher.1"),s2=Symbol.for("undici.globalDispatcher.2"),'
+        'A=globalThis[s1]&&globalThis[s1].constructor;'
+        'if(A){const a=new A({connect:{timeout:60000,autoSelectFamily:false},headersTimeout:60000,bodyTimeout:120000});'
+        'globalThis[s1]=a;globalThis[s2]=a;}'
+    )
+    undici_uri = "data:text/javascript," + urllib.parse.quote(undici_js, safe="")
+    extra_opts = []
     if "--dns-result-order" not in node_opts:
-        env["NODE_OPTIONS"] = f"--dns-result-order=ipv4first {node_opts}".strip()
+        extra_opts.append("--dns-result-order=ipv4first")
+    if "--no-network-family-autoselection" not in node_opts:
+        extra_opts.append("--no-network-family-autoselection")
+    if "undici.globalDispatcher" not in node_opts:
+        extra_opts.append(f"--import={undici_uri}")
+    if extra_opts:
+        env["NODE_OPTIONS"] = f"{' '.join(extra_opts)} {node_opts}".strip()
     extra_dirs = (
         r"C:\Users\hbdei\.local\node",
         r"C:\Users\hbdei\.local\python312",
