@@ -630,7 +630,7 @@
   function stmtNotes(ctx, extra) {
     const out = dieselBasisNote(ctx).slice();
     if (!stmtIsDemo(ctx)) out.push(STMT_RECORDED_ONLY_NOTE);
-    if (!stmtIsDemo(ctx) && (!ctx.ind || ctx.ind === 'Manufacturing') && !stmtFullFin()) out.push(STMT_SEAT_NOTE);
+    if (!stmtIsDemo(ctx) && (!ctx.ind || ctx.ind === 'Manufacturing' || ctx.ind === 'Automotive & Heavy Trading') && !stmtFullFin()) out.push(STMT_SEAT_NOTE);
     (extra || []).forEach(n => { if (n) out.push(n); });
     return out;
   }
@@ -947,6 +947,7 @@
     return [
       { code: '101', name: 'Subscribed Capital & Partner Equity / رأس المال المكتتب', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
       { code: '165', name: 'Shareholder & Partner Current Accounts / جاري الشركاء والمساهمين', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
+      { code: '181', name: 'Current Accounts with Group Companies / حسابات جارية مع شركات المجموعة', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
       { code: '215', name: 'Properties, Buildings, Fit-Out & Equipment / العقارات والأبنية والتجهيزات', cls: '2 - Fixed Assets', section: 'Fixed & Non-Current Assets', normal: 'D' },
       { code: '218', name: 'Operational Vehicles & Service Fleet / الآليات وأسطول الخدمة', cls: '2 - Fixed Assets', section: 'Fixed & Non-Current Assets', normal: 'D' },
       { code: '281', name: 'Accumulated Depreciation / الاستهلاكات المتراكمة', cls: '2 - Fixed Assets', section: 'Fixed & Non-Current Assets', normal: 'C' },
@@ -954,6 +955,7 @@
       { code: '401', name: 'Suppliers, Contractors & Carriers Payable / ذمم الموردين وشركات التأمين', cls: '4 - Third Party Accounts', section: 'Current Liabilities', normal: 'C' },
       { code: '411', name: 'Customers, Tenants & Policyholders Receivable / ذمم الزبائن والمستأجرين', cls: '4 - Third Party Accounts', section: 'Current Assets', normal: 'D' },
       { code: '421', name: 'Personnel · Salaries & Advances / ذمم الموظفين والسلف', cls: '4 - Third Party Accounts', section: 'Current Liabilities', normal: 'C' },
+      { code: '428', name: 'Loans & Advances Given and Received / قروض وسلف', cls: '4 - Third Party Accounts', section: 'Current Assets', normal: 'D' },
       { code: '442', name: 'State · VAT Collectible & Deductible / الضريبة على القيمة المضافة', cls: '4 - Third Party Accounts', section: 'Current Liabilities', normal: 'C' },
       { code: '467', name: 'Sister Entities, Escrow & Clearing Accounts / ذمم الشركات الشقيقة وحسابات التسوية', cls: '4 - Third Party Accounts', section: 'Current Assets', normal: 'D' },
       { code: '512', name: 'Banks & Financial Institutions (Fresh USD) / البنوك والمؤسسات المالية', cls: '5 - Financial Accounts', section: 'Cash & Treasury', normal: 'D' },
@@ -962,14 +964,16 @@
       { code: '615', name: 'Facility, Asset & Equipment Maintenance / الصيانة والإصلاحات', cls: '6 - Expenses', section: 'Operating Expenses', normal: 'D' },
       { code: '622', name: 'Contracted Services & General Operations / الخدمات الخارجية والمصاريف العامة', cls: '6 - Expenses', section: 'Operating Expenses', normal: 'D' },
       { code: '641', name: 'Staff Salaries, Wages & Benefits / الرواتب والأجور', cls: '6 - Expenses', section: 'Payroll & Personnel', normal: 'D' },
+      { code: '666', name: 'Foreign Exchange Losses / خسائر فروقات الصرف', cls: '6 - Expenses', section: 'Operating Expenses', normal: 'D' },
       { code: '701', name: rev701Map[ind] || 'Primary Operating Revenue / الإيرادات التشغيلية', cls: '7 - Revenue', section: 'Operating Revenue', normal: 'C' },
       { code: '706', name: 'Ancillary Services, Fees & Recoveries / إيرادات الخدمات والرسوم المساندة', cls: '7 - Revenue', section: 'Operating Revenue', normal: 'C' },
+      { code: '766', name: 'Foreign Exchange Gains / أرباح فروقات الصرف', cls: '7 - Revenue', section: 'Operating Revenue', normal: 'C' },
       { code: '709', name: 'Discounts Allowed & Settlement Concessions / الحسومات الممنوحة للزبائن', cls: '7 - Revenue', section: 'Operating Revenue', normal: 'D' },
       { code: '7733', name: 'Discounts Received on Supplier Settlements / الحسومات المكتسبة من الموردين', cls: '7 - Revenue', section: 'Operating Revenue', normal: 'C' }
     ];
   }
 
-  function hydrateNonMfgRdlStreams(ind, co, allowedCos, STATE, rawReceipts, rawSettlements) {
+  function hydrateNonMfgRdlStreams(ind, co, allowedCos, STATE, rawReceipts, rawSettlements, offScope = false, allRecs = null) {
     const E = (typeof window !== 'undefined' && window.MFG_ENTERPRISE) || {};
     const salesAll = [];
     const receiptLedgerAll = [];
@@ -1172,16 +1176,20 @@
           customer: r.customer, site: r.category || 'Showroom', product: r.item,
           truck: r.chassis || r.book || '', driver: r.company,
           qty: Math.max(1, Number(r.qty || 1)), vat_usd: r.vat_usd, total_usd: r.ttc_usd,
-          is_credit: true, paid_usd: 0, pay_method: 'Commercial Invoice'
+          is_credit: true, paid_usd: (r.source === 'app' && String(r.payment_term || '') === 'Cash') ? r.ttc_usd : 0, pay_method: 'Commercial Invoice'
         });
       });
-      (trd.receivableRows || []).filter(r => coMatch(r.company, co, allowedCos) && Number(r.settled_usd || 0) > 0).forEach(r => {
-        pushRcpt({
-          id: `RC-${r.id}`, ref: `RC-${r.id}`, date: (r.promise_date && r.promise_date <= '2026-11-06') ? r.promise_date : '2026-08-25',
-          co: r.company, customer: r.customer, site: `${r.company} Commercial AR`,
-          pay_method: 'Bank Transfer / Fresh USD', paid_usd: r.settled_usd
+      const recsPool = (allRecs && Array.isArray(allRecs.receipts)) ? allRecs.receipts : rawReceipts;
+      const hasSeededTrdReceipts = Boolean(offScope) || (recsPool || []).some(rc => rc && coMatch(rc.company || co, co, allowedCos));
+      if (!hasSeededTrdReceipts) {
+        (trd.receivableRows || []).filter(r => coMatch(r.company, co, allowedCos) && Number(r.settled_usd || 0) > 0).forEach(r => {
+          pushRcpt({
+            id: `RC-${r.id}`, ref: `RC-${r.id}`, date: (r.promise_date && r.promise_date <= '2026-11-06') ? r.promise_date : '2026-08-25',
+            co: r.company, customer: r.customer, site: `${r.company} Commercial AR`,
+            pay_method: 'Bank Transfer / Fresh USD', paid_usd: r.settled_usd
+          });
         });
-      });
+      }
       const coveredTrdImp = new Set();
       const emitTrdImpFob = (r) => {
         const statusStr = String((r && r.status) || '').trim();
@@ -1379,18 +1387,21 @@
     }
 
     (rawReceipts || []).forEach(rc => {
+      if (!rc || rc.voided) return;
+      const rcMth = String(rc.method || 'Cash USD').trim();
+      if (/^(?:remove|free|jv adjusted|adjusted|cash return|cash discount|iva|rentconfig|rent|vatrent)$/i.test(rcMth)) return;
       const cashUsd = r2(rc.amount != null ? Number(rc.amount || 0) : Number(rc.usd_amount || 0));
       const discUsd = r2(rc.discount || 0);
       pushRcpt({
         id: rc.id, ref: rc.name || rc.id, date: rc.date, co: rc.company || co,
         customer: rc.customer || 'Client Account', site: rc.notes || 'Receipt',
-        pay_method: rc.method || 'Cash USD', paid_usd: r2(cashUsd + discUsd), cash_usd: cashUsd, discount_usd: discUsd
+        pay_method: rcMth, paid_usd: r2(cashUsd + discUsd), cash_usd: cashUsd, discount_usd: discUsd
       });
     });
     (rawSettlements || []).forEach(s => {
       if (!s || s.voided) return;
       const mth = String(s.method || 'Payment').trim();
-      if (/^(?:remove|free|jv adjusted|adjusted|cash return|cash discount|commission|rent|rentconfig|vatrent)$/i.test(mth)) return;
+      if (/^(?:remove|free|jv adjusted|adjusted|cash return|cash discount|commission|rent|rentconfig|vatrent|vat|vatconfig|vat dis|cash vat dis)$/i.test(mth)) return;
       const cashUsd = r2(s.amount != null ? Number(s.amount || 0) : Number(s.usd_amount || 0));
       const discUsd = r2(s.discount != null ? Number(s.discount || 0) : Number(s.diff || 0));
       const amt = r2(cashUsd + discUsd);
@@ -1687,7 +1698,9 @@
       const offPred = (r, tk) => !offScope || typeof STATE.isOfficialRecord !== 'function' || STATE.isOfficialRecord(r, tk);
       const rawSales = (recs.sales_tickets || recs.sales || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'sales_tickets'));
       const rawExp = (recs.expenses || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'expenses'));
-      const rawPay = (recs.salaries || recs.payroll || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos));
+      const canPayRdl = stmtIsDemo({ state: STATE, seed: SEED })
+        || (stmtFullFin() && !((typeof window !== 'undefined' && window.MFG_ENTERPRISE && typeof window.MFG_ENTERPRISE.canViewPayrollDollarAmounts === 'function') && !window.MFG_ENTERPRISE.canViewPayrollDollarAmounts()));
+      const rawPay = (canPayRdl ? (recs.salaries || recs.payroll || []) : []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos));
       const rawAtt = (recs.attendance || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'attendance'));
       const rawRm = (recs.raw_purchases || recs.rm || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'raw_purchases'));
       const rawFuel = (recs.fuel_intakes || recs.fuel || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos));
@@ -1794,9 +1807,10 @@
         const isVatOnly = m === 'IVA' || m === 'VAT' || m === 'VAT Dis' || m === 'Cash VAT Dis';
         const isBarter = m === 'Barter';
         const isCash = ml === 'cash' || ml === 'c return' || m === 'Cash VAT Dis';
+        const isBank = ml === 'bank' || ml === 'bank transfer' || ml === 'cheque' || (ml === 'c return' && /^(bank|bank transfer|cheque)$/i.test(String(r.pay_channel || '').trim()));
         const isApCredit = m === 'Credit' || m === 'CR Return' || m === 'IVA' || m === 'VAT' || m === 'VAT Dis';
         const vat = isVatOnly ? amt : (sign * Number(r.vat !== undefined ? r.vat : (r.vat_usd || 0)));
-        const paid = isCash ? amt : 0;
+        const paid = (isCash || isBank) ? amt : 0;
         const isDieselBuy = isBulkDieselRaw(r);
         return {
           id: r.id,
@@ -1814,6 +1828,7 @@
           supplier: r.supplier || r.subcategory || 'General Vendor',
           description: `${r.subcategory || r.category || ''}${r.equipment ? ' · ' + r.equipment : ''}`.trim(),
           method: r.method || 'Cash',
+          pay_bank: isBank,
           vat_usd: vat,
           total_usd: amt,
           paid_usd: paid,
@@ -1828,6 +1843,7 @@
 
       const payAll = rawPay.map(r => {
         const amt = Number(r.usd_amount !== undefined ? r.usd_amount : (r.amount !== undefined ? r.amount : (r.net_usd || 0)));
+        const paidAmt = r.paid_usd !== undefined ? Number(r.paid_usd || 0) : amt;
         return {
           id: r.id,
           date: r.date,
@@ -1838,10 +1854,11 @@
           staff: r.staff || 'Employee',
           role: r.payroll_month ? `Payroll ${r.payroll_month}` : 'Plant & Site Staff',
           type: r.method || 'Cash',
+          pay_method: r.method || 'Cash',
           days: 1,
           base_usd: amt,
           net_usd: amt,
-          paid_usd: amt,
+          paid_usd: paidAmt,
           balance_usd: 0
         };
       });
@@ -2035,11 +2052,10 @@
         };
       });
 
-      // Money that moved outside sales and purchases (Manufacturing): partner and group-company accounts, loans,
-      // currency exchange, and the plant-owner commission. They were missing from the statements ledger, so its cash,
-      // partner accounts and loans could not be right.
-      let extAll = [], loanAll = [], loanSetAll = [], convAll = [], commPaidAll = [];
-      if (ind === 'Manufacturing') {
+      // Money that moved outside sales and purchases (Manufacturing & Automotive & Heavy Trading): partner and
+      // group-company accounts, loans, currency exchange, bank transfers, and the plant-owner commission.
+      let extAll = [], loanAll = [], loanSetAll = [], convAll = [], commPaidAll = [], trdBankXferAll = [];
+      if (ind === 'Manufacturing' || ind === 'Automotive & Heavy Trading') {
         const fullFinSeat = stmtFullFin();
         const treas = key => (fullFinSeat ? (recs[key] || []) : []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, key));
         // An LBP row is valued as the till values it: its USD leg plus its LBP at the till's rate (never the LBP figure
@@ -2060,48 +2076,60 @@
           return {
             id: r.id, date: r.date, rep_date: r.rep_date || r.date, co: r.company || co, name: r.name || '',
             party: String(r.counterparty || '').trim() || '(Unnamed)', is_config: isCfg,
-            is_out: isCfg ? cfgNet < 0 : /out|expense/i.test(String(r.direction || flow)),
+            pay_method: r.method || 'Cash',
+            is_out: isCfg ? (cfgNet < -0.004 || (String(r._industry || '') === 'Automotive & Heavy Trading' && /out|expense/i.test(String(r.direction || '')) && cfgNet > 0.004)) : /out|expense/i.test(String(r.direction || flow)),
             usd: Math.abs(raw)
           };
         }).filter(r => r.usd >= 0.005);
         loanAll = treas('loans').map(r => ({
           id: r.id, date: r.start_date || r.date, rep_date: r.rep_date || r.start_date || r.date, co: r.company || co, name: r.name || '',
           party: String(r.counterparty || r.lender || '').trim() || '(Unnamed)',
+          pay_method: r.method || 'Cash',
           borrows: /borrows/i.test(String(r.direction || '')), opening: Boolean(r.opening_balance), usd: Math.abs(usdOf(r))
         })).filter(r => r.usd >= 0.005);
         loanSetAll = treas('loan_settlements').map(r => ({
           id: r.id, date: r.date, rep_date: r.rep_date || r.date, co: r.company || co, name: r.name || '',
           party: String(r.counterparty || r.borrower || '').trim() || '(Unnamed)',
-          is_in: /inflow|drawdown/i.test(String(r.method || r.type || '')), usd: Math.abs(usdOf(r))
+          pay_method: r.method || 'Cash',
+          is_in: /inflow|drawdown/i.test(String(r.type || r.direction || r.method || '')), usd: Math.abs(usdOf(r))
         })).filter(r => r.usd >= 0.005);
         convAll = treas('conversions').map(r => {
           const u2l = /USD to LBP/i.test(String(r.type || ''));
           const usd = Math.abs(Number(r.usd_amount || 0));
           const lbpUsd = Math.abs(Number(r.lbp_amount || 0)) / STMT_LBP_RATE;
-          return { id: r.id, date: r.date, rep_date: r.rep_date || r.date, co: r.company || co, name: r.name || '', kind: u2l ? 'USD to LBP' : 'LBP to USD', out_usd: u2l ? usd : lbpUsd, in_usd: u2l ? lbpUsd : usd };
+          return { id: r.id, date: r.date, rep_date: r.rep_date || r.date, co: r.company || co, name: r.name || '', pay_method: r.method || 'Cash', kind: u2l ? 'USD to LBP' : 'LBP to USD', out_usd: u2l ? usd : lbpUsd, in_usd: u2l ? lbpUsd : usd };
         }).filter(r => r.out_usd >= 0.005 || r.in_usd >= 0.005);
-        // Commission paid to the plant owner is keyed on the receipts sheet (Rent, VATRent, RentConfig).
-        rawReceipts.forEach(rc => {
-          const m = String(rc.method || '').trim();
-          if (m !== 'Rent' && m !== 'VATRent' && m !== 'RentConfig') return;
-          const amt = Number(rc.usd_amount !== undefined ? rc.usd_amount : (rc.amount || 0)) + Number(rc.discount || 0);
-          if (Math.abs(amt) < 0.005) return;
-          commPaidAll.push({ id: rc.id, date: rc.date, rep_date: rc.rep_date || rc.date, co: rc.company || co, name: rc.name || `RCPT-${rc.id}`, party: 'Plant Owner', method: m, usd: amt });
-        });
-        const hk = stmtHooks();
-        if (hk && typeof hk.commissionOf === 'function') {
-          const rawById = new Map(rawSales.map(r => [r.id || r.ticket_no, r]));
-          salesAll.forEach(s => {
-            let c = 0;
-            try { c = Number(hk.commissionOf(rawById.get(s.id)) || 0); } catch (_) { c = 0; }
-            s.commission_usd = c > 0 ? c : 0;
+        if (ind === 'Automotive & Heavy Trading' && !stmtIsDemo({ state: STATE, seed: SEED }) && !offScope) {
+          const xfers = (SEED && SEED.industryLive && SEED.industryLive.trading && SEED.industryLive.trading.bankTransfers) || [];
+          trdBankXferAll = xfers.filter(x => x && coMatch(x.company || x.co, co, allowedCos)).map(x => ({
+            id: x.id, date: x.date, rep_date: x.date, co: x.company || co, name: x.name || x.id,
+            direction: x.direction || 'Cash to Bank', usd_amount: Number(x.usd_amount || 0), notes: x.notes || ''
+          }));
+        }
+        if (ind === 'Manufacturing') {
+          // Commission paid to the plant owner is keyed on the receipts sheet (Rent, VATRent, RentConfig).
+          rawReceipts.forEach(rc => {
+            const m = String(rc.method || '').trim();
+            if (m !== 'Rent' && m !== 'VATRent' && m !== 'RentConfig') return;
+            const amt = Number(rc.usd_amount !== undefined ? rc.usd_amount : (rc.amount || 0)) + Number(rc.discount || 0);
+            if (Math.abs(amt) < 0.005) return;
+            commPaidAll.push({ id: rc.id, date: rc.date, rep_date: rc.rep_date || rc.date, co: rc.company || co, name: rc.name || `RCPT-${rc.id}`, party: 'Plant Owner', method: m, usd: amt });
           });
+          const hk = stmtHooks();
+          if (hk && typeof hk.commissionOf === 'function') {
+            const rawById = new Map(rawSales.map(r => [r.id || r.ticket_no, r]));
+            salesAll.forEach(s => {
+              let c = 0;
+              try { c = Number(hk.commissionOf(rawById.get(s.id)) || 0); } catch (_) { c = 0; }
+              s.commission_usd = c > 0 ? c : 0;
+            });
+          }
         }
       }
 
       let rawReceiptsForDocs = rawReceipts;
       if (ind !== 'Manufacturing') {
-        const hyd = hydrateNonMfgRdlStreams(ind, co, allowedCos, STATE, rawReceipts, rawSettlements);
+        const hyd = hydrateNonMfgRdlStreams(ind, co, allowedCos, STATE, rawReceipts, rawSettlements, offScope, recs);
         salesAll = hyd.salesAll;
         receiptLedgerAll = hyd.receiptLedgerAll;
         arLedgerAll = hyd.arLedgerAll;
@@ -2530,7 +2558,7 @@
         domainTerms: getDomainRdlTerms(ind),
         salesAll, expAll, payAll, attAll, rmAll, apRmLegsAll, fuelAll, dieselAdjAll, dieselClosing, dieselStationAlloc, prodAll: [],
         receiptLedgerAll, arLedgerAll, settlementLedgerAll, apRmLedgerAll, vatPaidAll,
-        extAll, loanAll, loanSetAll, convAll, commPaidAll,
+        extAll, loanAll, loanSetAll, convAll, commPaidAll, trdBankXferAll,
         customers, products, sites, suppliers, categories, staff, equipTypes, equipments, drivers,
         invoiceList, invMap, ticketCandidates, ticketById, receiptCandidates, receiptById,
         hrStaffCandidates, hrStaffById
@@ -2660,6 +2688,7 @@
       : (RDL_GROUP_COMPANIES[ctx.co] ? 1.40 : 0.75);
     const openDate = '2020-01-01';
     const acctLookup = new Map(coaList.map(a => [a.code, a]));
+    const cashAcctOf = m => (/^(bank|bank transfer|cheque)(?:\s*\/|$)/i.test(String(m || '').trim()) ? '512' : '531');
     const pushJe = (date, ref, source, acctCode, subName, desc, dr, cr) => {
       const a = acctLookup.get(acctCode) || coaList[0];
       entries.push({
@@ -2734,11 +2763,11 @@
         pushJe(d, ref, 'Sales Return', recAcct, cust, desc, 0, Math.abs(tot));
       }
       if (!r.is_barter && paid > 0) {
-        const cashAcct = r.pay_method === 'Bank' || r.pay_method === 'Cheque' ? '512' : '531';
+        const cashAcct = cashAcctOf(r.pay_method);
         pushJe(d, `RC-${ref}`, 'Collection', cashAcct, cust, `Receipt against ${ref}`, paid, 0);
         pushJe(d, `RC-${ref}`, 'Collection', '411', cust, `Receipt against ${ref}`, 0, paid);
       } else if (!r.is_barter && paid < 0) {
-        const cashAcct = r.pay_method === 'Bank' || r.pay_method === 'Cheque' ? '512' : '531';
+        const cashAcct = cashAcctOf(r.pay_method);
         pushJe(d, `RC-${ref}`, 'Cash Refund', '411', cust, `Cash return refund ${ref}`, Math.abs(paid), 0);
         pushJe(d, `RC-${ref}`, 'Cash Refund', cashAcct, cust, `Cash return refund ${ref}`, 0, Math.abs(paid));
       }
@@ -2761,7 +2790,7 @@
       const cust = r.customer || 'Customer';
       const ref = String(r.invoice_no || r.ticket_no || 'RCPT');
       // Config and VATConfig are carried balances, not cash (owner 2026-11-18): clearing 467, never Cash 531.
-      const clearAcct = /^(VAT)?Config$/.test(String(r.pay_method || '')) ? '467' : (r.pay_method === 'Bank' || r.pay_method === 'Cheque' ? '512' : '531');
+      const clearAcct = /^(VAT)?Config$/.test(String(r.pay_method || '')) ? '467' : cashAcctOf(r.pay_method);
       if (clearAcct === '467') {
         if (tot > 0) {
           pushJe(d, ref, 'Collection', '467', cust, `Customer receipt (${r.pay_method || 'Config'})`, tot, 0);
@@ -2817,7 +2846,8 @@
       txOf(r, d);
       const sup = r.supplier || 'Supplier';
       const ref = String(r.voucher || r.name || 'SETL');
-      const clearAcct = /^(VAT)?Config$/.test(String(r.pay_method || '')) ? '467' : '531';
+      const clearAcct = /^(VAT)?Config$/.test(String(r.pay_method || '')) ? '467' : cashAcctOf(r.pay_method);
+      const apAcct = (r.payable_leg === 'capex' && clearAcct !== '467') ? '215' : '401';
       if (clearAcct === '467') {
         if (tot > 0) {
           pushJe(d, ref, 'Supplier Payment', '401', sup, r.material || 'Supplier Settlement', tot, 0);
@@ -2828,8 +2858,8 @@
         }
         return;
       }
-      if (tot > 0.004) pushJe(d, ref, 'Supplier Payment', '401', sup, r.material || 'Supplier Settlement', tot, 0);
-      else if (tot < -0.004) pushJe(d, ref, 'AP Adjustment', '401', sup, r.material || 'Supplier Balance Adjustment', 0, Math.abs(tot));
+      if (tot > 0.004) pushJe(d, ref, 'Supplier Payment', apAcct, sup, r.material || 'Supplier Settlement', tot, 0);
+      else if (tot < -0.004) pushJe(d, ref, 'AP Adjustment', apAcct, sup, r.material || 'Supplier Balance Adjustment', 0, Math.abs(tot));
       if (cash > 0.004) pushJe(d, ref, 'Supplier Payment', clearAcct, sup, r.material || 'Supplier Settlement', 0, cash);
       else if (cash < -0.004) pushJe(d, ref, 'AP Adjustment', clearAcct, sup, r.material || 'Supplier Balance Adjustment', Math.abs(cash), 0);
       if (disc > 0.004) pushJe(d, ref, 'Settlement Discount', '7733', sup, r.material || 'Supplier Settlement Discount', 0, disc);
@@ -2914,15 +2944,17 @@
         pushDieselOut(d, ref, 'Tank Revaluation', dieselTankOf(r.co), `Diesel drawn beyond the tank, re-priced at ${ref}`, Number(r.diesel_reval_usd));
       }
       if (!r.is_barter && paid > 0) {
+        const expCashAcct = r.pay_bank ? '512' : '531';
         pushJe(d, `PV-${ref}`, paySrc, liabAcct, sup, `Settlement ${ref}`, paid, 0);
-        pushJe(d, `PV-${ref}`, paySrc, '531', sup, `Settlement ${ref}`, 0, paid);
+        pushJe(d, `PV-${ref}`, paySrc, expCashAcct, sup, `Settlement ${ref}`, 0, paid);
       } else if (!r.is_barter && paid < 0) {
-        pushJe(d, `PV-${ref}`, 'Expense Refund', '531', sup, `Refund ${ref}`, Math.abs(paid), 0);
+        const expCashAcct = r.pay_bank ? '512' : '531';
+        pushJe(d, `PV-${ref}`, 'Expense Refund', expCashAcct, sup, `Refund ${ref}`, Math.abs(paid), 0);
         pushJe(d, `PV-${ref}`, 'Expense Refund', liabAcct, sup, `Refund ${ref}`, 0, Math.abs(paid));
       }
     });
 
-    // ── Money outside sales and purchases (Manufacturing) ────────────────────────────────────────────────
+    // ── Money outside sales and purchases (Manufacturing & Automotive & Heavy Trading) ────────────────────
     const r2j = v => Math.round(v * 100) / 100;
     const GROUP_CO_RE = /^(bdeir holding|wtc|bbconstruction|lions transport|blanca|la una|palms|voile|platinum|korri auto|shacman|properties|4235 company s\.a\.l|insurance company)$/i;
     // Partner and group-company accounts: cash paid out to them or received from them. A Config row is a balance
@@ -2934,7 +2966,7 @@
       const isGrp = GROUP_CO_RE.test(r.party);
       const acct = isGrp ? '181' : '165';
       const src = r.is_config ? 'Balance Carried In' : (isGrp ? 'Group Company Account' : 'Partner Account');
-      const other = r.is_config ? '467' : '531';
+      const other = r.is_config ? '467' : cashAcctOf(r.pay_method);
       const ref = String(r.name || 'EXT');
       const desc = r.is_out ? (isGrp ? 'Paid to group company' : 'Paid out to partner account') : (isGrp ? 'Received from group company' : 'Paid in by partner account');
       if (r.is_out) {
@@ -2951,7 +2983,7 @@
       if (!d) return;
       txOf(r, d);
       const ref = String(r.name || 'LOAN');
-      const other = r.opening ? '467' : '531';
+      const other = r.opening ? '467' : cashAcctOf(r.pay_method);
       const src = r.opening ? 'Balance Carried In' : (r.borrows ? 'Loan Received' : 'Loan Given');
       if (r.borrows) {
         pushJe(d, ref, src, other, r.party, 'Loan received', r2j(r.usd), 0);
@@ -2966,16 +2998,16 @@
       if (!d) return;
       txOf(r, d);
       const ref = String(r.name || 'BRW');
+      const lsCashAcct = cashAcctOf(r.pay_method);
       if (r.is_in) {
-        pushJe(d, ref, 'Loan Repayment', '531', r.party, 'Repayment received', r2j(r.usd), 0);
+        pushJe(d, ref, 'Loan Repayment', lsCashAcct, r.party, 'Repayment received', r2j(r.usd), 0);
         pushJe(d, ref, 'Loan Repayment', '428', r.party, 'Repayment received', 0, r2j(r.usd));
       } else {
         pushJe(d, ref, 'Loan Repayment', '428', r.party, 'Repayment paid', r2j(r.usd), 0);
-        pushJe(d, ref, 'Loan Repayment', '531', r.party, 'Repayment paid', 0, r2j(r.usd));
+        pushJe(d, ref, 'Loan Repayment', lsCashAcct, r.party, 'Repayment paid', 0, r2j(r.usd));
       }
     });
-    // Currency exchange between the USD and LBP drawers of the till: only the difference at the till's rate is a
-    // gain or a loss, the rest stays in cash.
+    // Currency exchange between drawers or FX differences: only the FX difference hits 766/666.
     (ctx.convAll || []).forEach(r => {
       const d = rowDate(r, basis);
       if (!d) return;
@@ -2983,13 +3015,24 @@
       const fx = r2j(r.in_usd - r.out_usd);
       if (Math.abs(fx) < 0.005) return;
       const ref = String(r.name || 'CONV');
+      const cvCashAcct = cashAcctOf(r.pay_method);
       if (fx > 0) {
-        pushJe(d, ref, 'Currency Exchange', '531', r.kind, 'Exchange difference, gain', fx, 0);
+        pushJe(d, ref, 'Currency Exchange', cvCashAcct, r.kind, 'Exchange difference, gain', fx, 0);
         pushJe(d, ref, 'Currency Exchange', '766', r.kind, 'Exchange difference, gain', 0, fx);
       } else {
         pushJe(d, ref, 'Currency Exchange', '666', r.kind, 'Exchange difference, loss', -fx, 0);
-        pushJe(d, ref, 'Currency Exchange', '531', r.kind, 'Exchange difference, loss', 0, -fx);
+        pushJe(d, ref, 'Currency Exchange', cvCashAcct, r.kind, 'Exchange difference, loss', 0, -fx);
       }
+    });
+    (ctx.trdBankXferAll || []).forEach(r => {
+      const d = rowDate(r, basis);
+      const usd = r2j(Number(r.usd_amount || 0));
+      if (!d || usd < 0.005) return;
+      txOf(r, d);
+      const ref = String(r.name || r.id || 'XFER');
+      const c2b = !/bank to cash/i.test(String(r.direction || ''));
+      pushJe(d, ref, 'Bank Deposit', c2b ? '512' : '531', r.co || 'Treasury', r.notes || r.direction || 'Cash / Bank transfer', usd, 0);
+      pushJe(d, ref, 'Bank Deposit', c2b ? '531' : '512', r.co || 'Treasury', r.notes || r.direction || 'Cash / Bank transfer', 0, usd);
     });
     // Commission paid to the plant owner (Rent in USD; VATRent is the VAT on it; RentConfig is a balance carried in).
     (ctx.commPaidAll || []).forEach(r => {
@@ -3020,21 +3063,23 @@
       const emp = r.staff || 'Employee';
       const ref = String(r.voucher || r.name || `PAY-${d.slice(0, 7)}`);
       const desc = `${r.type || 'Payroll'} · ${r.role || 'Staff'}`;
-      if (netPay < -0.004) {
+      const payCashAcct = cashAcctOf(r.pay_method || r.type);
+      if (Math.abs(netPay) < 0.005 && Math.abs(paid) < 0.005) return;
+      if (netPay > 0.004) {
+        pushJe(d, ref, 'Payroll', '641', emp, desc, netPay, 0);
+        pushJe(d, ref, 'Payroll', '421', emp, desc, 0, netPay);
+      } else if (netPay < -0.004) {
         const back = -netPay;
         pushJe(d, ref, 'Payroll', '421', emp, desc, back, 0);
         pushJe(d, ref, 'Payroll', '641', emp, desc, 0, back);
-        pushJe(d, `PY-${ref}`, 'Salary Payout', '531', emp, `Returned ${ref}`, back, 0);
-        pushJe(d, `PY-${ref}`, 'Salary Payout', '421', emp, `Returned ${ref}`, 0, back);
-        return;
       }
-      if (netPay <= 0 && paid <= 0) return;
-      const amt = netPay > 0 ? netPay : paid;
-      pushJe(d, ref, 'Payroll', '641', emp, desc, amt, 0);
-      pushJe(d, ref, 'Payroll', '421', emp, desc, 0, amt);
-      if (paid > 0) {
+      if (paid > 0.004) {
         pushJe(d, `PY-${ref}`, 'Salary Payout', '421', emp, `Disbursement ${ref}`, paid, 0);
-        pushJe(d, `PY-${ref}`, 'Salary Payout', '531', supOrEmp(emp), `Disbursement ${ref}`, 0, paid);
+        pushJe(d, `PY-${ref}`, 'Salary Payout', payCashAcct, supOrEmp(emp), `Disbursement ${ref}`, 0, paid);
+      } else if (paid < -0.004) {
+        const retCash = -paid;
+        pushJe(d, `PY-${ref}`, 'Salary Payout', payCashAcct, supOrEmp(emp), `Returned ${ref}`, retCash, 0);
+        pushJe(d, `PY-${ref}`, 'Salary Payout', '421', emp, `Returned ${ref}`, 0, retCash);
       }
     });
 
@@ -3728,7 +3773,7 @@
     const bucketsSet = new Set();
     let net531 = 0;
     buildJournalEntries(ctx, '9999-12-31').forEach(j => {
-      if (j.ref === 'OB-001' || !STMT_CASH_CODES.includes(j.acct_code)) return;
+      if (j.ref === 'OB-001' || j.source === 'Bank Deposit' || !STMT_CASH_CODES.includes(j.acct_code)) return;
       const d = String(j.tx || j.date).slice(0, 10);
       if (!inWindow(d, from, to)) return;
       const L = lines[STMT_CF_LINE_OF[j.source] || 'other'];
@@ -8964,7 +9009,7 @@
       + (ctx.dieselAdjAll || []).filter(inYm).reduce((s, r) => s + Number(r.cost_usd || 0), 0)
       + exps.reduce((s, r) => s + (r.diesel_stock ? Number(r.diesel_reval_usd || 0) : 0), 0);
     const subExp = exps.reduce((s, r) => s + (r.diesel_stock ? 0 : (Number(r.total_usd || 0) - Number(r.vat_usd || 0))), 0) - subRecharge;
-    const subPay = pays.reduce((s, r) => s + Number(r.net_usd || r.paid_usd || 0), 0);
+    const subPay = pays.reduce((s, r) => s + Number(r.net_usd != null ? r.net_usd : (r.paid_usd || 0)), 0);
     const commSales = sales.filter(r => Number(r.commission_usd || 0) > 0);
     const subComm = commSales.reduce((s, r) => s + Math.round(Number(r.commission_usd || 0) * 100) / 100, 0);
     const subFx = convs.reduce((s, r) => s + Math.round((r.in_usd - r.out_usd) * 100) / 100, 0);
