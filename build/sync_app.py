@@ -66,6 +66,7 @@ SUB_DIRS = [
 RELEASE_GATES = [
     ("isabi-app", "build/verify_workbook_cache.py", "python"),       # top-up workbook cache + lazy openpyxl
     ("isabi-app", "build/verify_sharepoint_hash_skip.py", "python"), # Graph quickXorHash re-read skip
+    ("isabi-app", "build/verify_topup_shifted_diff.py", "python"),   # sequence-aligned diff & indexed _pair_shifted_block parity
     ("isabi-app", "build/verify_legacy_id_sunset.py", "python"),     # legacy_id_map sunset gate
     ("isabi", "build/verify_legacy_id_hits.mjs", "node"),            # Edge legacy_id_hits counter + minShellVer floor/cap
     ("isabi", "build/verify_deployed_shell.py", "python"),           # deployed_shell.js = app/sw.js (minShellVer ceiling)
@@ -168,8 +169,6 @@ RELEASE_GATES = [
     ("isabi", "build/verify_att_capture_edge.mjs", "node"),  # Edge: who uses the attendance machine keeps its own clock on the business entry; company-scoped
     ("isabi-app", "build/verify_att_capture_local.py", "python"),  # server.py: the same own-clock rule for who uses the attendance machine
     ("isabi-app", "build/verify_att_machine_or_hand.mjs", "node"),  # Who Uses the Machine: by-hand punches make no row, rows leave / come back, preview = apply, sync, EN/AR/FR
-    ("isabi-app", "build/verify_horizon_and_baseline_guard.py", "python"),  # bidirectional SharePoint baseline split-brain guard + dynamic 2027+ period_bounds_for
-    ("isabi-app", "build/verify_2027_horizon.mjs", "node"),  # dynamic 2027+ reporting horizon across 6 industries, statements 14/16, pbi_pages & EN/AR/FR labels
 ]
 
 

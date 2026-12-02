@@ -953,7 +953,7 @@
   _stateRef = STATE;
   if (typeof window !== 'undefined') window.STATE = STATE;
 
-  const LEGACY_OR_TIMED_PURGED_RE = /^[a-z_]+:(?:(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)\d+|wbmalf-wtc-\d+|wbrecur-(?:wtc|bbc)-\d+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-\d+)(?:-i\d+)?(?:@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)?|(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)_[0-9a-f]{10,16}|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-[0-9a-f]{8,16})(?:-i\d+)?@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)$/;
+  const LEGACY_OR_TIMED_PURGED_RE = /^[a-z_]+:(?:(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)\d+|wbmalf-wtc-\d+|wbrecur-(?:wtc|bbc)-\d+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-\d+)(?:-i\d+)?(?:@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)?|(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)_[0-9a-f]{10,16}|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|sal|set|rec|rcp|ln|ls|ext|cv)-[0-9a-f]{8,16})(?:-i\d+)?@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)$/;
   function normalizePurgedOverrideList(rawList) {
     if (!Array.isArray(rawList) || !rawList.length) return [];
     const bareSeen = new Set();
@@ -5774,7 +5774,8 @@
     }
     if (key === 'salaries') {
       const lbp = Math.round(Number(r.lbp_amount || 0));
-      const usd = r.lbp_amount ? Number(r.usd_amount || 0) : Number(r.usd_amount != null ? r.usd_amount : r.amount || 0);
+      const usd = r.lbp_amount ? Number(r.usd_amount || 0) : Number(r.paid_usd != null ? r.paid_usd : (r.usd_amount != null ? r.usd_amount : r.amount || 0));
+      if (Math.abs(usd) < 0.004 && Math.abs(lbp) <= 1) return null;
       return { date: r.date, iu: usd < 0 ? -usd : 0, ou: usd >= 0 ? usd : 0, il: lbp < 0 ? -lbp : 0, ol: lbp >= 0 ? lbp : 0 };
     }
     if (key === 'attendance') {
@@ -5802,6 +5803,7 @@
       return { date: r.date, iu: isOut ? 0 : usdMag, ou: isOut ? usdMag : 0, il: isOut ? 0 : lbpMag, ol: isOut ? lbpMag : 0 };
     }
     if (key === 'loans') {
+      if (isCarriedBalanceMethod(r) || (r.opening_balance && r._industry === 'Automotive & Heavy Trading')) return null;
       const dt = String(r.date || r.start_date || '').slice(0, 10);
       if (!dt) return null;
       const isBorrowIn = /borrows/i.test(String(r.direction || ''));
@@ -5812,7 +5814,7 @@
     if (key === 'loan_settlements') {
       const lbp = Number(r.lbp_amount || 0);
       const usd = lbp ? Number(r.usd_amount || 0) : Number(r.usd_amount != null ? r.usd_amount : r.amount || 0);
-      const isIn = /inflow|drawdown/i.test(String(r.method || r.type || ''));
+      const isIn = /inflow|drawdown/i.test(String(r.type || r.direction || r.method || ''));
       return { date: r.date, iu: isIn ? usd : 0, ou: isIn ? 0 : usd, il: isIn ? lbp : 0, ol: isIn ? 0 : lbp };
     }
     if (key === 'conversions') {
@@ -14017,7 +14019,7 @@
   // the saved workbook row is still the workbook row (owner incident 2026-11-18, WTC ticket #11485). The pattern is
   // built on first use, so a call made while the page is still starting up can never find it missing.
   function isWorkbookRowId(id) {
-    const re = isWorkbookRowId._re || (isWorkbookRowId._re = /^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)(?:\d+|_[0-9a-f]{10,16})|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-(?:\d+|[0-9a-f]{8,16}))(?:-i\d+)?$/);
+    const re = isWorkbookRowId._re || (isWorkbookRowId._re = /^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)(?:\d+|_[0-9a-f]{10,16})|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|sal|set|rec|rcp|ln|ls|ext|cv)-(?:\d+|[0-9a-f]{8,16}))(?:-i\d+)?$/);
     return re.test(String(id == null ? '' : id));
   }
   // A workbook row's own id: the pattern without a line suffix. A line id under a workbook expense ("ex_<hex>-i1") is
@@ -29852,7 +29854,13 @@
       const netSalesUsd = round2(s.totalSalesNet || revUsd);
       const directCostUsd = round2(s.totalSalesCost);
       const grossMarginUsd = round2(s.totalSalesMargin);
-      const opExUsd = round2(s.totalLandedAddUsd * 0.35);
+      const trdExps = filterRecords(SEED.records.expenses || [], { company: coKey, ignorePeriod: true, ignoreSearch: true });
+      const trdExpSum = round2(trdExps.reduce((a, r) => a + expenseSign(r) * Number(r.total != null ? r.total : (r.amount || 0)), 0));
+      const canTrdSalCeo = typeof isCashFlowFullFin === 'function' && isCashFlowFullFin() && canAccessTable('salaries') && (typeof canViewPayrollDollarAmounts !== 'function' || canViewPayrollDollarAmounts());
+      const trdSals = canTrdSalCeo ? filterRecords(SEED.records.salaries || [], { company: coKey, ignorePeriod: true, ignoreSearch: true }) : [];
+      const trdSalSum = round2(trdSals.reduce((a, r) => a + Number(r.amount || 0), 0));
+      const trdDemoFbCeo = isDemoScopeActive() && !trdExps.length;
+      const opExUsd = trdDemoFbCeo ? round2(s.totalLandedAddUsd * 0.35) : round2(trdExpSum + trdSalSum);
       const opProfitUsd = round2(grossMarginUsd - opExUsd);
       const revBase = revUsd || netSalesUsd;
       const den = Math.max(1, revBase);
@@ -29868,7 +29876,12 @@
         hasActivity: true
       };
       (trd.salesRows || []).filter(r => !r.is_gap).forEach(r => addEv(r.date, r.ttc_usd, r.net_usd || r.ttc_usd, r.cost_usd, 0, 1));
-      (trd.importRows || []).forEach(r => addEv(r.date, 0, 0, 0, Number(r.landed_add_usd || 0) * 0.35, 0));
+      if (trdDemoFbCeo) {
+        (trd.importRows || []).forEach(r => addEv(r.date, 0, 0, 0, Number(r.landed_add_usd || 0) * 0.35, 0));
+      } else {
+        trdExps.forEach(r => addEv(r.date, 0, 0, 0, expenseSign(r) * Number(r.total != null ? r.total : (r.amount || 0)), 0));
+        trdSals.forEach(r => addEv(r.date, 0, 0, 0, Number(r.amount || 0), 0));
+      }
       const topBuyer = (trd.receivableRows || []).slice().sort((a, b) => Number(b.gross_ar_usd || 0) - Number(a.gross_ar_usd || 0))[0];
       topDriver = topBuyer ? { kind: 'buyer', name: cleanCeoText(topBuyer.customer), usd: round2(Number(topBuyer.gross_ar_usd || 0)), secondary: cleanCeoText(topBuyer.company || '') } : null;
     } else if (ind === 'Real Estate & Property') {
@@ -32471,8 +32484,17 @@
     } else if (activeInd === 'Automotive & Heavy Trading') {
       const trd = computeTradingOperations({ ignoreSearch: true });
       const s = trd.summary;
-      const opEx = round2(s.totalLandedAddUsd * 0.35);
-      const opProf = round2(s.totalSalesMargin - opEx);
+      const expRange = typeof periodRange === 'function' ? periodRange() : null;
+      const trdExps = filterRecords((SEED.records && SEED.records.expenses) || [], { company: STATE.company, ignoreSearch: true });
+      const trdExpLive = round2(trdExps.reduce((a, x) => a + expenseSign(x) * Number(x.total != null ? x.total : (x.amount || 0)), 0));
+      const canTrdSalExp = Boolean(lens.profit && lens.payrollDollars && typeof isCashFlowFullFin === 'function' && isCashFlowFullFin() && canAccessTable('salaries'));
+      const trdSals = canTrdSalExp ? filterRecords((SEED.records && SEED.records.salaries) || [], { company: STATE.company, ignoreSearch: true }) : [];
+      const trdSalLive = round2(trdSals.reduce((a, x) => a + Number(x.amount || 0), 0));
+      const trdDemoFbExp = isDemoScopeActive() && !expRange && !trdExpLive;
+      const opEx = trdDemoFbExp ? round2(s.totalLandedAddUsd * 0.35) : trdExpLive;
+      const sal = trdDemoFbExp ? 0 : trdSalLive;
+      const totOpEx = round2(opEx + sal);
+      const opProf = round2(s.totalSalesMargin - totOpEx);
       const stockTot = round2(s.totalStockValUsd + s.totalUnitsLandedUsd);
       const trdInvCount = trd.salesRows.filter(r => !r.is_gap).length;
       const canSeeStock = lens.expenses && (lens.books || lens.profit);
@@ -32531,9 +32553,14 @@
             { op: '+', label: 'Net Trading Revenue', source: lens.tax ? 'Invoiced truck and parts revenue net of VAT' : 'Commercial truck and parts operating revenue', signedAmount: s.totalSalesNet, jump: 'trd_sales', jumpLabel: 'Sales' },
             { op: '-', label: 'Capitalized Landed Cost', sourcePrefix: fmtUSDk(s.totalLandedAddUsd), source: 'Factory FOB plus customs, clearance and freight', absAmount: s.totalSalesCost, signedAmount: -s.totalSalesCost, jump: 'trd_landed', jumpLabel: 'Landed Cost' },
             { op: '=', label: 'Gross Trading Margin', sourcePrefix: `${s.avgMarginPct.toFixed(1)}%`, source: 'Weighted chassis and parts spread', signedAmount: s.totalSalesMargin, isSubtotal: true },
-            { op: '-', label: 'Showroom & PDI Overhead Allocation', source: 'Showroom carry, PDI & warranty prep share (35% of landed add-ons)', absAmount: opEx, signedAmount: -opEx, jump: 'trd_warranty', jumpLabel: 'Warranty & PDI' }
+            ...(trdDemoFbExp ? [
+              { op: '-', label: 'Showroom & PDI Overhead Allocation', source: 'Showroom carry, PDI & warranty prep share (35% of landed add-ons)', absAmount: opEx, signedAmount: -opEx, jump: 'trd_warranty', jumpLabel: 'Warranty & PDI' }
+            ] : [
+              { op: '-', label: 'Class 6 Operating Overhead', source: 'Recorded showroom, workshop, fuel, rent & bank expenses', absAmount: opEx, signedAmount: -opEx, jump: 'expenses', jumpLabel: 'Expenses' },
+              ...(sal > 0 ? [{ op: '-', label: 'Payroll & Workforce', source: 'Recorded monthly payroll disbursements', absAmount: sal, signedAmount: -sal, jump: 'payroll', jumpLabel: 'Payroll' }] : [])
+            ])
           ];
-          pushOverviewWaterfallResidual(wfRows, 'Cost Alignment', 'Rounding adjustment', opProf, round2(s.totalSalesMargin - opEx));
+          pushOverviewWaterfallResidual(wfRows, 'Cost Alignment', 'Rounding adjustment', opProf, round2(s.totalSalesMargin - totOpEx));
           wfRows.push({ op: '=', label: 'Trading Profit', source: 'Net operating spread after landed and showroom costs', signedAmount: opProf, amountText: fmtUSD(opProf, 2), isFinal: true, jump: 'statements', jumpLabel: 'Statements' });
           return {
             summaryDesc: 'Measures net trading profit using capitalized landed unit cost (FOB + ocean freight + customs) minus showroom and PDI overhead.',
@@ -71528,7 +71555,16 @@
     const trdCoStats = key => {
       const tData = computeTradingOperations({ company: key, ignoreSearch: true });
       const ts = tData.summary;
-      const opEx = round2(ts.totalLandedAddUsd * 0.35);
+      const trdExps = filterRecords(SEED.records.expenses || [], { company: key, strictBu: true, ignoreSearch: true });
+      const trdExpLive = round2(trdExps.reduce((s, x) => s + expenseSign(x) * Number(x.total != null ? x.total : (x.amount || 0)), 0));
+      const canTrdSal = (typeof isCashFlowFullFin === 'function' ? isCashFlowFullFin() : false)
+        && canAccessTable('salaries')
+        && (typeof canViewPayrollDollarAmounts !== 'function' || canViewPayrollDollarAmounts());
+      const trdSals = canTrdSal ? filterRecords(SEED.records.salaries || [], { company: key, strictBu: true, ignoreSearch: true }) : [];
+      const trdSalLive = round2(trdSals.reduce((s, x) => s + Number(x.amount || 0), 0));
+      const demoFallback = isDemoScopeActive() && !periodRange() && !trdExpLive;
+      const opEx = demoFallback ? round2(ts.totalLandedAddUsd * 0.35) : trdExpLive;
+      const sal = demoFallback ? 0 : trdSalLive;
       return {
         loads: tData.salesRows.filter(r => !r.is_gap).length + tData.importRows.length,
         sales_ttc: ts.totalSalesTtc,
@@ -71536,8 +71572,8 @@
         raw_cost: ts.totalSalesCost,
         gross_margin: ts.totalSalesMargin,
         expenses: opEx,
-        salaries: 0,
-        operating_profit: round2(ts.totalSalesMargin - opEx),
+        salaries: sal,
+        operating_profit: round2(ts.totalSalesMargin - opEx - sal),
         ar_balance: ts.grossArUsd,
         ap_balance: ts.unallocatedLandedUsd,
         cash_till: siblingTillForRollup('Automotive & Heavy Trading', key)
@@ -88613,8 +88649,17 @@
     } else if (ind === 'Automotive & Heavy Trading') {
       const trd = computeTradingOperations({ ignoreSearch: true });
       const s = trd.summary;
-      const opEx = round2(s.totalLandedAddUsd * 0.35);
-      const opProf = round2(s.totalSalesMargin - opEx);
+      const ovRange = typeof periodRange === 'function' ? periodRange() : null;
+      const trdExps = filterRecords((SEED.records && SEED.records.expenses) || [], { company: STATE.company, ignoreSearch: true });
+      const trdExpLive = round2(trdExps.reduce((acc, x) => acc + expenseSign(x) * Number(x.total != null ? x.total : (x.amount || 0)), 0));
+      const canTrdSalOv = Boolean(lens.profit && lens.payrollDollars && typeof isCashFlowFullFin === 'function' && isCashFlowFullFin() && canAccessTable('salaries'));
+      const trdSals = canTrdSalOv ? filterRecords((SEED.records && SEED.records.salaries) || [], { company: STATE.company, ignoreSearch: true }) : [];
+      const trdSalLive = round2(trdSals.reduce((acc, x) => acc + Number(x.amount || 0), 0));
+      const trdDemoFallback = isDemoScopeActive() && !ovRange && !trdExpLive;
+      const opEx = trdDemoFallback ? round2(s.totalLandedAddUsd * 0.35) : trdExpLive;
+      const sal = trdDemoFallback ? 0 : trdSalLive;
+      const totOpEx = round2(opEx + sal);
+      const opProf = round2(s.totalSalesMargin - totOpEx);
       const revDen = Math.max(1, s.totalSalesTtc || 1);
       const stockTot = round2(s.totalStockValUsd + s.totalUnitsLandedUsd);
       const unitsShare = stockTot > 0 ? Math.round((s.totalUnitsLandedUsd / stockTot) * 100) : 0;
@@ -88641,8 +88686,12 @@
           jump: 'overview_profit', icon: 'ledger', k: 'Trading Profit',
           badge: `${s.avgMarginPct.toFixed(1)}% GM`, badgeTone: 'good',
           v: fmtUSD(opProf, 0), subVal: `GM ${fmtUSDk(s.totalSalesMargin)}`,
-          segs: s.totalSalesTtc > 0 ? [{ pct: (s.totalSalesCost / revDen) * 100, tone: 'amber' }, { pct: (opEx / revDen) * 100, tone: 'brass' }, { pct: Math.max(4, (opProf / revDen) * 100), tone: 'emerald' }] : [{ pct: 0, tone: 'emerald' }],
-          d: `Landed COGS ${fmtUSDk(s.totalSalesCost)} · Freight & Customs ${fmtUSDk(s.totalLandedAddUsd)}`,
+          segs: s.totalSalesTtc > 0 ? [{ pct: (s.totalSalesCost / revDen) * 100, tone: 'amber' }, { pct: (totOpEx / revDen) * 100, tone: 'brass' }, { pct: Math.max(4, (opProf / revDen) * 100), tone: 'emerald' }] : [{ pct: 0, tone: 'emerald' }],
+          d: trdDemoFallback
+            ? `Landed COGS ${fmtUSDk(s.totalSalesCost)} · Freight & Customs ${fmtUSDk(s.totalLandedAddUsd)}`
+            : (canTrdSalOv
+              ? `Landed COGS ${fmtUSDk(s.totalSalesCost)} · OpEx ${fmtUSDk(opEx)} · Payroll ${fmtUSDk(sal)}`
+              : `Landed COGS ${fmtUSDk(s.totalSalesCost)} · OpEx ${fmtUSDk(opEx)}`),
           cls: 'good', tip: 'Explain Trading Profit'
         } : {
           jump: 'overview_profit', icon: 'ledger', k: 'Trading Profit',
@@ -88701,7 +88750,7 @@
           { label: 'Sales', pctTxt: s.totalSalesTtc > 0 ? '100%' : '0%', valHtml: fmtUSDk(s.totalSalesTtc), barPct: s.totalSalesTtc > 0 ? 100 : 0, barTone: 'cobalt', sub: lens.tax ? `Ex-VAT ${fmtUSDk(s.totalSalesNet)}` : `${trdInvCount} invoices`, jump: 'trd_sales' },
           { op: '-', label: 'Landed', pctTxt: s.totalSalesTtc > 0 ? `${((s.totalSalesCost / revDen) * 100).toFixed(1)}%` : '0.0%', valHtml: `-${fmtUSDk(s.totalSalesCost)}`, barPct: s.totalSalesTtc > 0 ? (s.totalSalesCost / revDen) * 100 : 0, barTone: 'amber', sub: 'FOB + CIF duty', jump: 'trd_landed' },
           { op: '=', label: 'Gross GM', pctTxt: s.totalSalesTtc > 0 ? `${s.avgMarginPct.toFixed(1)}%` : '0.0%', pctTone: 'good', valHtml: fmtUSDk(s.totalSalesMargin), barPct: s.totalSalesTtc > 0 ? Math.max(0, s.avgMarginPct) : 0, barTone: 'cerulean', sub: 'Realized spread', jump: 'trd_sales' },
-          { op: '-', label: 'Showroom', pctTxt: s.totalSalesTtc > 0 ? `${((opEx / revDen) * 100).toFixed(1)}%` : '0.0%', valHtml: `-${fmtUSDk(opEx)}`, barPct: s.totalSalesTtc > 0 ? (opEx / revDen) * 100 : 0, barTone: 'brass', sub: `${s.openWarrantyCount} open PDI/war`, jump: 'trd_warranty' },
+          { op: '-', label: 'Showroom', pctTxt: s.totalSalesTtc > 0 ? `${((totOpEx / revDen) * 100).toFixed(1)}%` : '0.0%', valHtml: `-${fmtUSDk(totOpEx)}`, barPct: s.totalSalesTtc > 0 ? (totOpEx / revDen) * 100 : 0, barTone: 'brass', sub: trdDemoFallback ? `${s.openWarrantyCount} open PDI/war` : (canTrdSalOv ? `OpEx ${fmtUSDk(opEx)} · Payroll ${fmtUSDk(sal)}` : `OpEx ${fmtUSDk(opEx)}`), jump: trdDemoFallback ? 'trd_warranty' : 'expenses' },
           { op: '=', label: 'Profit', pctTxt: s.totalSalesTtc > 0 ? `${((opProf / revDen) * 100).toFixed(1)}%` : '0.0%', pctTone: 'good', valHtml: fmtUSDk(opProf), barPct: s.totalSalesTtc > 0 ? Math.max(6, (opProf / revDen) * 100) : 0, barTone: 'emerald', sub: 'Net operating cash', jump: 'statements', isFinal: true }
         ]
       } : {
@@ -92600,7 +92649,7 @@
       'Holding & Treasury': { tracked: false, missing: [] },
       // Venue rows are taken whole ("Cash & Card", POS); the card share must be split out before the till can be tracked.
       'Hospitality & Resorts': { tracked: false, missing: ['Salaries', 'Supplier Payments', 'Partner Payouts', 'Most Expenses', 'Cash vs Card Split'] },
-      'Automotive & Heavy Trading': { tracked: false, missing: ['Customer Receipts', 'Supplier Payments', 'Salaries'] },
+      'Automotive & Heavy Trading': { tracked: true, missing: [] },
       // Some receipts and works are bank wires (the overseas remittance ledger): split bank from cash before tracking.
       'Real Estate & Property': { tracked: false, missing: ['Expenses', 'Salaries', 'Bank vs Cash Split'] },
       'Insurance & Brokerage': { tracked: false, missing: ['Insurer Remittance Dates'] }
@@ -92864,17 +92913,20 @@
       });
     } else if (ind === 'Automotive & Heavy Trading') {
       const trd = computeTradingOperations({ ignoreSearch: true, ignorePeriod: true, company: effRawKey });
-      // Invoices on credit are not cash; only a cash invoice is.
+      // Seeded Trading collections live on dated spine.receipts; only demo or in-app Cash sales move cash directly.
       (trd.salesRows || []).forEach(r => {
         if (!r || r.is_gap || String(r.payment_term || '') !== 'Cash') return;
+        if (!isDemoScopeActive() && r.source !== 'app') return;
         addMv(r.id, r.date, r.company, 'sales', `Invoice Book ${r.book}`, r.customer, `${r.item} (Qty ${r.qty})`, r.id, 'Cash', Number(r.ttc_usd || 0), 0, 'trd_sales', r);
       });
-      (trd.importRows || []).forEach(im => {
-        if (!im) return;
-        const add = Number(im.landed_add_usd != null && Number(im.landed_add_usd) ? im.landed_add_usd : (Number(im.customs_usd || 0) + Number(im.freight_usd || 0) + Number(im.clearance_usd || 0)));
-        if (!(add > 0)) return;
-        addMv(im.id, im.date, im.company, 'exp', 'Import Customs & Freight', im.supplier, `${im.container_bl || im.container_ref || im.id} · ${im.origin || im.origin_port || 'Port'}`, im.id, 'Cash', -round2(add), 0, 'trd_purchases', im);
-      });
+      if (isDemoScopeActive()) {
+        (trd.importRows || []).forEach(im => {
+          if (!im) return;
+          const add = Number(im.landed_add_usd != null && Number(im.landed_add_usd) ? im.landed_add_usd : (Number(im.customs_usd || 0) + Number(im.freight_usd || 0) + Number(im.clearance_usd || 0)));
+          if (!(add > 0)) return;
+          addMv(im.id, im.date, im.company, 'exp', 'Import Customs & Freight', im.supplier, `${im.container_bl || im.container_ref || im.id} · ${im.origin || im.origin_port || 'Port'}`, im.id, 'Cash', -round2(add), 0, 'trd_purchases', im);
+        });
+      }
     } else if (ind === 'Real Estate & Property') {
       const re = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true, company: effRawKey });
       (re.receipts || []).forEach(rc => {
@@ -92936,11 +92988,13 @@
     });
     if (canSalInd) effectiveRows('salaries', scopedSeed('salaries'), null).forEach(sa => {
       const lRaw = Math.round(Number(sa.lbp_amount || 0));
-      const uRaw = Number(sa.lbp_amount ? Number(sa.usd_amount || 0) : (sa.usd_amount != null ? sa.usd_amount : sa.amount || 0));
+      const uRaw = Number(sa.lbp_amount ? Number(sa.usd_amount || 0) : (sa.paid_usd != null ? sa.paid_usd : (sa.usd_amount != null ? sa.usd_amount : sa.amount || 0)));
+      if (Math.abs(uRaw) < 0.004 && Math.abs(lRaw) <= 1) return;
       const det = [sa.payroll_month ? `Payroll ${sa.payroll_month}` : '', cleanLedgerNote(sa.notes)].filter(Boolean).join(' · ');
       addMv(sa.id, sa.date, sa.company, 'sal', (-uRaw > 0.004 || -lRaw > 1) ? 'Salary Refund' : 'Salary Paid', sa.staff || '—', det || 'Staff wage disbursement', shortVoucherRef(sa.reference || sa.name || sa.id), sa.method || 'Cash', -uRaw, -lRaw, 'salaries', sa);
     });
     if (canLoanInd) effectiveRows('loans', scopedSeed('loans'), null).forEach(ln => {
+      if (isCarriedBalanceMethod(ln) || (ln.opening_balance && ln._industry === 'Automotive & Heavy Trading')) return;
       const isBorrowIn = /borrows/i.test(String(ln.direction || ''));
       const lbpMag = Math.round(Math.abs(Number(ln.lbp_amount || 0)));
       const usdMag = Math.abs(ln.lbp_amount ? Number(ln.usd_amount || 0) : Number(ln.usd_amount != null ? ln.usd_amount : ln.principal || 0));
@@ -92948,10 +93002,10 @@
       addMv(ln.id, ln.date || ln.start_date, ln.company, 'loan', lbl.cat, ln.lender || ln.counterparty || ln.borrower || '—', lbl.detail || 'Borrowing principal', shortVoucherRef(ln.name || ln.id), lbl.method, isBorrowIn ? usdMag : -usdMag, isBorrowIn ? lbpMag : -lbpMag, 'loans', ln);
     });
     if (canLoanSetInd) effectiveRows('loan_settlements', scopedSeed('loan_settlements'), null).forEach(ls => {
-      const isIn = /inflow|drawdown/i.test(String(ls.method || ls.type || ''));
+      const isIn = /inflow|drawdown/i.test(String(ls.type || ls.direction || ls.method || ''));
       const lbpMag = Math.round(Math.abs(Number(ls.lbp_amount || 0)));
       const usdMag = Math.abs(ls.lbp_amount ? Number(ls.usd_amount || 0) : Number(ls.usd_amount != null ? ls.usd_amount : ls.amount || 0));
-      addMv(ls.id, ls.date, ls.company, 'loan', isIn ? 'Borrowing Repayment In' : 'Borrowing Repayment Out', ls.borrower || ls.loan || ls.counterparty || '—', [ls.type || '', cleanLedgerNote(ls.notes)].filter(Boolean).join(' · ') || 'Borrowing settlement', shortVoucherRef(ls.name || ls.id), isIn ? 'Inflow' : 'Outflow', isIn ? usdMag : -usdMag, isIn ? lbpMag : -lbpMag, 'loan_settlements', ls);
+      addMv(ls.id, ls.date, ls.company, 'loan', isIn ? 'Borrowing Repayment In' : 'Borrowing Repayment Out', ls.borrower || ls.loan || ls.counterparty || '—', [ls.type || '', cleanLedgerNote(ls.notes)].filter(Boolean).join(' · ') || 'Borrowing settlement', shortVoucherRef(ls.name || ls.id), ls.method || (isIn ? 'Inflow' : 'Outflow'), isIn ? usdMag : -usdMag, isIn ? lbpMag : -lbpMag, 'loan_settlements', ls);
     });
     // External and Extended movements: the shared table, then the sister companies' own External legs (resorts),
     // which the top-up keeps beside it. An id is posted once.
@@ -94450,6 +94504,11 @@
       const settledAr = round2(Math.max(0, Number(s.totalSalesTtc || 0) - Number(s.grossArUsd || 0)));
       const trdDiscUsd = Math.min(settledAr, round2(Math.max(0, Number(s.totalReceiptDiscountUsd || 0))));
       const cashSettledAr = round2(Math.max(0, settledAr - trdDiscUsd));
+      const trdScopeCo = rawKey === 'korriauto' ? 'korriauto' : (rawKey === 'shacman' ? 'shacman' : 'industry:Automotive & Heavy Trading');
+      const canTrdSalGl = typeof isCashFlowFullFin === 'function' && isCashFlowFullFin() && canAccessTable('salaries') && (typeof canViewPayrollDollarAmounts !== 'function' || canViewPayrollDollarAmounts());
+      const trdExpLive = demoGl ? 0 : round2(filterRecords((SEED.records && SEED.records.expenses) || [], { company: trdScopeCo, ignorePeriod: true, ignoreSearch: true }).reduce((acc, x) => acc + expenseSign(x) * Number(x.total != null ? x.total : (x.amount || 0)), 0));
+      const trdSalLive = (demoGl || !canTrdSalGl) ? 0 : round2(filterRecords((SEED.records && SEED.records.salaries) || [], { company: trdScopeCo, ignorePeriod: true, ignoreSearch: true }).reduce((acc, x) => acc + Number(x.amount || 0), 0));
+      const cashPaidTot = round2(dFloor(148000, s.totalLandedAddUsd) + trdExpLive + trdSalLive);
       rawTb = [
         { code: '101', name: 'Trading Share Capital & Statutory Reserves', cls: '1', debit: 0, credit: dConst(580000), source_module: 'Trading Equity', debit_rule: 'Dividend payouts', credit_rule: 'Korri Auto & Shacman capital & retained reserves' },
         { code: '218', name: 'Showroom, Heavy Workshop & PDI Bays', cls: '2', debit: dConst(265000), credit: 0, source_module: 'Showroom & Workshop Assets', debit_rule: 'Diagnostic bays, cranes & showroom fixtures', credit_rule: 'Accumulated depreciation' },
@@ -94459,8 +94518,10 @@
         { code: '4111', name: 'Customer Trade Receivables — Gross AR', cls: '4', debit: dFloor(442000, s.totalSalesTtc), credit: demoGl ? round2((s.totalSalesTtc || 442000) - (s.grossArUsd || 118000)) : settledAr, source_module: 'Trading AR & Ageing', debit_rule: 'Pre-printed book sales invoices', credit_rule: 'Customer cash, cheque & wire settlements' },
         { code: '4191', name: 'Customer Advances & Unapplied Deposits', cls: '4', debit: 0, credit: dFloor(34500, s.customerAdvancesUsd), source_module: 'Customer Advances', debit_rule: 'Applied against final vehicle delivery invoice', credit_rule: 'Down-payments & truck reservation deposits (never netted into 4111)' },
         { code: '4427', name: '11% Output VAT on Pre-Printed Invoice Books', cls: '4', debit: 0, credit: salesVat, source_module: 'Sales Invoicing', debit_rule: 'VAT returns filed', credit_rule: '11% output VAT on Korri Auto & Shacman tax invoices' },
-        { code: '5121', name: 'Showroom Cash Till & Trade Bank Accounts', cls: '5', debit: dFloor(395000, cashSettledAr + Number(s.customerAdvancesUsd || 0)), credit: dFloor(148000, s.totalLandedAddUsd), source_module: 'Trading Treasury', debit_rule: 'Customer collections & advance deposits', credit_rule: 'Import LC wires, customs duties & showroom payroll' },
+        { code: '5121', name: 'Showroom Cash Till & Trade Bank Accounts', cls: '5', debit: dFloor(395000, cashSettledAr + Number(s.customerAdvancesUsd || 0)), credit: cashPaidTot, source_module: 'Trading Treasury', debit_rule: 'Customer collections & advance deposits', credit_rule: 'Import LC wires, customs duties, opex & showroom payroll' },
         { code: '607', name: 'Cost of Goods Sold — Landed Vehicles & Parts', cls: '6', debit: cogs, credit: 0, source_module: 'Sales & Landed Cost', debit_rule: 'Landed WAC cost of trucks & spare parts sold', credit_rule: 'Sales return restocking' },
+        ...(trdExpLive > 0 ? [{ code: '622', name: 'Showroom, Workshop & Operating Overhead', cls: '6', debit: trdExpLive, credit: 0, source_module: 'Trading Expenses', debit_rule: 'Class 6 rent, repairs, fuel, bank fees & admin', credit_rule: 'Expense rebates & returns' }] : []),
+        ...(trdSalLive > 0 ? [{ code: '641', name: 'Showroom & Workshop Payroll', cls: '6', debit: trdSalLive, credit: 0, source_module: 'Trading Payroll', debit_rule: 'Monthly payroll & overtime vouchers', credit_rule: 'Payroll adjustments' }] : []),
         ...(trdDiscUsd > 0 ? [{ code: '709', name: 'Discounts Allowed on Commercial Invoices', cls: '7', debit: trdDiscUsd, credit: 0, source_module: 'Trading AR & Ageing', debit_rule: 'Settlement discounts & rebates granted on customer collections', credit_rule: 'Discount reversals' }] : []),
         { code: '707', name: 'Commercial Vehicles & OEM Spare Parts Sales', cls: '7', debit: 0, credit: salesNet, source_module: 'Sales Invoicing', debit_rule: 'Credit notes & returns', credit_rule: 'Net HT sales across Korri Auto & Shacman invoice books' }
       ];
@@ -94468,6 +94529,8 @@
         makeVoucherPair('2026-10-30', coLbl, 'INV-SH-2401', '4111', 'Customer Trade Receivables — Gross AR', '707', 'Commercial Vehicles & OEM Spare Parts Sales', 'Trading Commercial Invoices', 'Commercial vehicles & spare parts net invoiced sales', demoGl ? 98500 : salesNet),
         makeVoucherPair('2026-10-30', coLbl, 'COGS-SH-2401', '607', 'Cost of Goods Sold — Landed Vehicles & Parts', '3701', 'Heavy Truck & Commercial Serial Stock (VINs)', 'Showroom & Warehouses', 'Landed WAC cost of trucks & spare parts sold', demoGl ? 76200 : cogs),
         makeVoucherPair('2026-10-28', coLbl, 'IMP-LC-109', '3702', '5-Warehouse OEM Spare Parts Inventory (WAC)', '4011', 'Foreign OEMs, Letters of Credit & Customs AP', 'OEM Export + Beirut Port', 'Capitalized FOB + customs + freight landed cost allocation', demoGl ? 64500 : round2(s.totalFobUsd + s.totalLandedAddUsd)),
+        ...(trdExpLive > 0 ? makeVoucherPair('2026-08-31', coLbl, 'OPEX-TRD-622', '622', 'Showroom, Workshop & Operating Overhead', '5121', 'Showroom Cash Till & Trade Bank Accounts', 'Trading Operating Overhead', 'Class 6 showroom, maintenance, rent & finance charges', trdExpLive) : []),
+        ...(trdSalLive > 0 ? makeVoucherPair('2026-08-31', coLbl, 'PAY-TRD-641', '641', 'Showroom & Workshop Payroll', '5121', 'Showroom Cash Till & Trade Bank Accounts', 'Trading Payroll Vouchers', 'Monthly payroll & overtime disbursements', trdSalLive) : []),
         makeVoucherPair('2026-10-27', coLbl, 'ADV-DEP-18', '5121', 'Showroom Cash Till & Trade Bank Accounts', '4191', 'Customer Advances & Unapplied Deposits', 'Customer Advance Deposits', 'Unapplied customer advances tracked separately in GL 4191', dFloor(34500, s.customerAdvancesUsd)),
         ...(trdDiscUsd > 0 ? makeVoucherPair('2026-10-27', coLbl, 'DISC-TRD-709', '709', 'Discounts Allowed on Commercial Invoices', '4111', 'Customer Trade Receivables — Gross AR', 'Trading Commercial Invoices', 'Settlement discounts granted on customer trade receipts', trdDiscUsd) : []),
         makeVoucherPair('2026-10-26', coLbl, 'VAT-INV-10', '4111', 'Customer Trade Receivables — Gross AR', '4427', '11% Output VAT on Pre-Printed Invoice Books', '11% Statutory VAT', 'Output VAT posted from pre-printed invoice books', salesVat)
@@ -172658,9 +172721,9 @@
     });
     STATE._purgedOverrideIds = normalizePurgedOverrideList(STATE._purgedOverrideIds);
     if (SEED._recordsReady) {
-      const posRe = /^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)(?:\d+|_[0-9a-f]{10,16})|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-(?:\d+|[0-9a-f]{8,16}))(?:-i\d+)?$/;
+      const posRe = /^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)(?:\d+|_[0-9a-f]{10,16})|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|sal|set|rec|rcp|ln|ls|ext|cv)-(?:\d+|[0-9a-f]{8,16}))(?:-i\d+)?$/;
       const legacyPosRe = /^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)\d+|wbmalf-wtc-\d+|wbrecur-(?:wtc|bbc)-\d+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-\d+)(?:-i\d+)?$/;
-      const stableExpChildRe = /^(?:ex_[0-9a-f]{10,16}|dv-(?:hld|ins)-(?:exp|rec)-[0-9a-f]{8,16}|wbrecur-(?:wtc|bbc)-[0-9a-f]{8,16})-i\d+$/;
+      const stableExpChildRe = /^(?:ex_[0-9a-f]{10,16}|dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|rec)-[0-9a-f]{8,16}|wbrecur-(?:wtc|bbc)-[0-9a-f]{8,16})-i\d+$/;
       const legacyFallbackNameRe = /^(?:(?:ST|RP|FI|AT)-\d+|(?:EXP|SET|REC)-(?:INS|HLD)-\d+)$/;
       const upgradedSeedIds = new Map();
       const orderedKeys = CR_KEYS.slice();
@@ -172709,7 +172772,7 @@
             }
             if (stableExpChildRe.test(rid)) {
               const pEid = String(r.expense_id || rid.replace(/-i\d+$/, ''));
-              if (/^dv-(?:hld|ins)-(?:exp|rec)-/.test(pEid) && !SEED._industryLiveSpineMergedRev) {
+              if (/^dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|rec)-/.test(pEid) && !SEED._industryLiveSpineMergedRev) {
                 if (!r.expense_id) r.expense_id = pEid;
                 return true;
               }
@@ -172719,19 +172782,19 @@
             }
           }
           if (!posRe.test(rid)) return true;
-          if (/^dv-(?:hld|ins)-/.test(rid) && !SEED._industryLiveSpineMergedRev) return true;
+          if (/^dv-(?:hld|ins|trd-(?:ka|sh))-/.test(rid) && !SEED._industryLiveSpineMergedRev) return true;
           const origArch = SEED_ORIG_ARCHIVE[k] || null;
           let sRow = (origArch && origArch.get(rid)) || (voidArch && voidArch.get(rid)) || null;
           if (!sRow) {
             const liveSeedRow = seedById.get(rid);
-            const allowSpine = /^dv-(?:hld|ins)-/.test(rid);
+            const allowSpine = /^dv-(?:hld|ins|trd-(?:ka|sh))-/.test(rid);
             if (liveSeedRow && !isAppRecord(liveSeedRow) && (allowSpine || !liveSeedRow._multiIndustrySeed) && !liveSeedRow._demoSample) {
               sRow = captureSeedOrigSnapshot(k, liveSeedRow) || liveSeedRow;
             }
           }
           if (!sRow && legacyPosRe.test(rid) && r._seed_orig && typeof r._seed_orig === 'object') {
             const orig = r._seed_orig;
-            const allowSpine = /^dv-(?:hld|ins)-/.test(rid);
+            const allowSpine = /^dv-(?:hld|ins|trd-(?:ka|sh))-/.test(rid);
             const cands = seedArr.filter(sr => {
               if (!sr || isAppRecord(sr) || (!allowSpine && sr._multiIndustrySeed) || sr._demoSample) return false;
               if (orig.company && sr.company && String(orig.company) !== String(sr.company)) return false;
@@ -242822,6 +242885,10 @@
         if (!row.payable_leg) row.payable_leg = 'expense';
         if (!row.kind) row.kind = 'Payment';
         if (row.discount == null) row.discount = 0;
+      } else if (tbl === 'receipts' || tbl === 'loans' || tbl === 'loan_settlements' || tbl === 'external_movements' || tbl === 'conversions') {
+        if (!row.rep_date) row.rep_date = row.date || row.start_date;
+        if (row.usd_amount == null && row.amount != null) row.usd_amount = row.amount;
+        if (row.lbp_amount == null) row.lbp_amount = 0;
       }
       if (typeof window !== 'undefined' && window.MFG_CAP) window.MFG_CAP.polishRowInPlace(row, tbl);
       arr.push(row);
@@ -243608,11 +243675,18 @@
         : (isBounded
             ? validSales.filter(r => r.chassis && !/^PARTS|^WH-|^GAP/i.test(String(r.chassis)))
             : ((Array.isArray(trd.serialUnits) && trd.serialUnits.length) ? trd.serialUnits : (isDemoScopeActive() ? validSales.slice(0, 8) : [])));
+      const trdExpsAi = filterRecords((SEED.records && SEED.records.expenses) || [], { company: trdCo, ignorePeriod: effIgnorePeriod, ignoreSearch: true });
+      const trdExpAi = round2(trdExpsAi.reduce((a, x) => a + expenseSign(x) * Number(x.total != null ? x.total : (x.amount || 0)), 0));
+      const canTrdSalAi = typeof isCashFlowFullFin === 'function' && isCashFlowFullFin() && canAccessTable('salaries') && (typeof canViewPayrollDollarAmounts !== 'function' || canViewPayrollDollarAmounts());
+      const trdSalsAi = canTrdSalAi ? filterRecords((SEED.records && SEED.records.salaries) || [], { company: trdCo, ignorePeriod: effIgnorePeriod, ignoreSearch: true }) : [];
+      const trdSalAi = round2(trdSalsAi.reduce((a, x) => a + Number(x.amount || 0), 0));
+      const trdDemoFbAi = isDemoScopeActive() && !isBounded && !trdExpAi;
+      const trdTotOpExAi = trdDemoFbAi ? round2(s.totalLandedAddUsd * 0.35) : round2(trdExpAi + trdSalAi);
       return {
         kpis: {
           salesTotal: s.totalSalesTtc,
           grossMargin: s.totalSalesMargin,
-          operatingProfit: round2(s.totalSalesMargin - s.totalLandedAddUsd * 0.35),
+          operatingProfit: round2(s.totalSalesMargin - trdTotOpExAi),
           deliveredUnits: isBounded ? rawUnits.length : s.soldUnitsCount,
           inStockUnits: isEmptyBounded ? 0 : s.showroomUnitsCount,
           totalUnits: isEmptyBounded ? 0 : (isBounded ? rawUnits.length : (s.soldUnitsCount + s.showroomUnitsCount)),
