@@ -55,6 +55,7 @@ import tarfile
 import tempfile
 import time
 import types
+import urllib.error
 import urllib.request
 from collections import Counter
 from pathlib import Path
@@ -192,9 +193,27 @@ def live_updated_at() -> str:
 
 
 def live_manifest() -> dict:
-    req = urllib.request.Request(f"{LIVE_MANIFEST_URL}?t={int(time.time())}", headers={"User-Agent": "ISABI-Release/1.0", "Cache-Control": "no-cache"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return parse_manifest(resp.read().decode("utf-8"))
+    opener = urllib.request.urlopen
+    real_opener = (
+        getattr(opener, "__module__", "") == "urllib.request"
+        and getattr(opener, "__name__", "") == "urlopen"
+        and not hasattr(opener, "__wrapped__")
+        and getattr(opener, "__globals__", None) is vars(urllib.request)
+    )
+    attempts = 3 if real_opener else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(f"{LIVE_MANIFEST_URL}?t={int(time.time())}", headers={"User-Agent": "ISABI-Release/1.0", "Cache-Control": "no-cache"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return parse_manifest(resp.read().decode("utf-8"))
+        except Exception as exc:
+            transient = (
+                isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 500, 502, 503, 504)
+            ) or (not isinstance(exc, urllib.error.HTTPError) and isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)))
+            if attempt + 1 < attempts and transient:
+                _sleep(2.0 if attempt == 0 else 5.0)
+                continue
+            raise
 
 
 # ----------------------------------------------------------------------------------------------------- stages
@@ -831,16 +850,23 @@ def stage_pages(message: str = "", keep: bool = False) -> None:
         lock_mod().claim_deploy_or_exit(ISABI, head, "data-only pages", bypass=NO_RELEASE_LOCK)
         msg = message or f"Manufacturing top-up to {str(hm.get('generated_at') or '')[:10]} (data only)"
         print(f"Deploying Cloudflare Pages from {bundle} (functions from {wt}) at {head[:7]}...", flush=True)
-        r = subprocess.run(
-            [D.wrangler_bin(env), "pages", "deploy", str(bundle), "--project-name=isabi-systems", "--branch=main", "--commit-dirty=true", f"--commit-hash={head}", f"--commit-message={msg}"],
-            cwd=str(wt),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        pages_delays = D.wrangler_retry_delays()
+        r = None
+        for p_att in range(1 + len(pages_delays)):
+            r = subprocess.run(
+                [D.wrangler_bin(env), "pages", "deploy", str(bundle), "--project-name=isabi-systems", "--branch=main", "--commit-dirty=true", f"--commit-hash={head}", f"--commit-message={msg}"],
+                cwd=str(wt),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if r.returncode == 0 or p_att >= len(pages_delays) or not D.wrangler_failure_is_transient(r):
+                break
+            print(f"WARN: pages deploy transient failure ({D.wrangler_failure_reason(r)}); retry {p_att + 1}/{len(pages_delays)} in {pages_delays[p_att]:.0f}s...", flush=True)
+            _sleep(pages_delays[p_att])
         print(r.stdout)
         if r.stderr:
             print(r.stderr)

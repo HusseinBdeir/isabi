@@ -953,6 +953,39 @@ BUILD_TICKET_PROGRAMS = frozenset({
 })
 _BUILD_TICKET: dict = {"tok": "", "exp": 0.0, "off": "", "digest": ""}
 
+_WRANGLER_TRANSIENT_RE = re.compile(
+    r"\[code:\s*(?:5\d\d|429|8000000)\]|\bstatus(?:\s*code)?\s*[:=]?\s*(?:5\d\d|429)\b|\bHTTP(?:/[\d.]+)?\s+(?:5\d\d|429)\b"
+    r"|no healthy upstream|unknown internal error|internal server error|service unavailable|bad gateway"
+    r"|gateway time-?out|temporarily unavailable|too many requests|rate limit"
+    r"|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|UND_ERR_\w+|socket hang up|fetch failed|getaddrinfo|network error"
+    r"|network connection lost|request timed out|timed out",
+    re.I,
+)
+
+
+def _is_transient_wrangler_err(text: str) -> bool:
+    if re.search(r"\b(?:not authenticated|authentication error|10000|unauthori[sz]ed|forbidden|not found)\b", text, re.I) \
+            and not re.search(r"no healthy upstream|internal error|\[code:\s*5\d\d\]", text, re.I):
+        return False
+    return bool(_WRANGLER_TRANSIENT_RE.search(text))
+
+
+def _is_transient_http_exc(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (429, 500, 502, 503, 504)
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def _is_real_urlopen() -> bool:
+    opener = urllib.request.urlopen
+    return (
+        opener is _ORIG_URLOPEN
+        and getattr(opener, "__module__", "") == "urllib.request"
+        and getattr(opener, "__name__", "") == "urlopen"
+        and not hasattr(opener, "__wrapped__")
+        and getattr(opener, "__globals__", None) is vars(urllib.request)
+    )
+
 
 def _build_ticket_allowed() -> bool:
     """Real runs only. All of these must hold: the main program is one of BUILD_TICKET_PROGRAMS (or the run asked for
@@ -1013,7 +1046,7 @@ def mint_build_ticket() -> str:
         _wrangler_d1_query(
             "CREATE TABLE IF NOT EXISTS build_tickets (ticket_hash TEXT PRIMARY KEY, expires_at TEXT NOT NULL, created_at TEXT NOT NULL); "
             f"DELETE FROM build_tickets WHERE expires_at < '{iso(now_dt - dt.timedelta(minutes=15))}'; "
-            f"INSERT INTO build_tickets (ticket_hash, expires_at, created_at) VALUES ('{digest}', '{iso(now_dt + dt.timedelta(seconds=BUILD_TICKET_TTL_SEC))}', '{iso(now_dt)}');",
+            f"INSERT OR REPLACE INTO build_tickets (ticket_hash, expires_at, created_at) VALUES ('{digest}', '{iso(now_dt + dt.timedelta(seconds=BUILD_TICKET_TTL_SEC))}', '{iso(now_dt)}');",
             timeout=60,
         )
         _BUILD_TICKET["digest"] = digest
@@ -1021,9 +1054,19 @@ def mint_build_ticket() -> str:
             import atexit  # noqa: PLC0415
             atexit.register(_drop_build_ticket)
             _BUILD_TICKET["atexit"] = True
-        req = urllib.request.Request(BUILD_TICKET_PROBE_URL, headers={"User-Agent": "ISABI-D1-Seed/1.0", "X-ISABI-Session": tok}, method="GET")
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            ok = resp.status == 200 and bool(json.loads(resp.read().decode("utf-8")).get("ok"))
+        ok = False
+        probe_attempts = 3 if _is_real_urlopen() else 1
+        for attempt in range(probe_attempts):
+            req = urllib.request.Request(BUILD_TICKET_PROBE_URL, headers={"User-Agent": "ISABI-D1-Seed/1.0", "X-ISABI-Session": tok}, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    ok = resp.status == 200 and bool(json.loads(resp.read().decode("utf-8")).get("ok"))
+                break
+            except Exception as p_exc:
+                if attempt + 1 < probe_attempts and _is_transient_http_exc(p_exc):
+                    time.sleep(2.0 if attempt == 0 else 5.0)
+                    continue
+                raise
         if not ok:
             raise RuntimeError("the Edge did not accept it")
     except Exception as exc:  # noqa: BLE001
@@ -1159,6 +1202,9 @@ def _wrangler_d1_query(sql: str, timeout: int = 60) -> list[dict]:
     env.pop("ELECTRON_RUN_AS_NODE", None)
     env["CI"] = "1"
     env["WRANGLER_SEND_METRICS"] = "false"
+    node_opts = env.get("NODE_OPTIONS", "").strip()
+    if "--dns-result-order" not in node_opts:
+        env["NODE_OPTIONS"] = f"--dns-result-order=ipv4first {node_opts}".strip()
     extra_dirs = [
         d for d in (
             r"C:\Users\hbdei\.local\node",
@@ -1175,22 +1221,40 @@ def _wrangler_d1_query(sql: str, timeout: int = 60) -> list[dict]:
         or shutil.which("wrangler", path=env.get("PATH"))
         or r"C:\Users\hbdei\.local\node\wrangler.cmd"
     )
-    proc = subprocess.run(
-        [wbin, "d1", "execute", "isabi-ledger", "--remote", "--json", "--command", sql],
-        cwd=str(ISABI_ROOT),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
-    if proc.returncode != 0:
-        msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1][:200]
-        raise RuntimeError(f"wrangler d1 execute failed: {msg}")
-    return _parse_wrangler_json_rows(proc.stdout or "")
+    sql_s = sql.strip().lower()
+    may_retry = (sql_s.startswith(("select", "pragma")) and ";" not in sql_s.rstrip(";")) or "build_tickets" in sql_s
+    delays = (2.0, 5.0, 10.0) if may_retry else ()
+    last_err = ""
+    for attempt in range(1 + len(delays)):
+        try:
+            proc = subprocess.run(
+                [wbin, "d1", "execute", "isabi-ledger", "--remote", "--json", "--command", sql],
+                cwd=str(ISABI_ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            last_err = f"timeout after {timeout}s"
+            if attempt < len(delays):
+                time.sleep(delays[attempt])
+                continue
+            raise RuntimeError(f"wrangler d1 execute failed: {last_err}") from exc
+        if proc.returncode == 0:
+            return _parse_wrangler_json_rows(proc.stdout or "")
+        raw_out = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+        collapsed = " ".join(raw_out.split())
+        last_err = collapsed[-240:] if collapsed else f"exit {proc.returncode}"
+        if attempt < len(delays) and _is_transient_wrangler_err(raw_out):
+            time.sleep(delays[attempt])
+            continue
+        raise RuntimeError(f"wrangler d1 execute failed: {last_err}")
+    raise RuntimeError(f"wrangler d1 execute failed: {last_err or 'unknown error'}")
 
 
 _ORIG_WRANGLER_D1_QUERY = _wrangler_d1_query
@@ -1526,73 +1590,93 @@ def _fetch_edge_store() -> dict:
         _edge_pull_failed("no Edge sign-in secret on this PC (ISABI_JWT_SECRET / exports/cloudflare_edge_meta.json jwt_secret)")
         return {}
     saw_auth_401 = False
+    max_attempts = 3 if _is_real_urlopen() else 1
     for edge_url in EDGE_SYNC_URLS:
-        try:
-            req = urllib.request.Request(
-                edge_url,
-                data=json.dumps({"op": "get_mfg", "doc": "mfg_web_store"}).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "ISABI-D1-Seed/1.0",
-                    "X-ISABI-Session": cli_tok,
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                if "json" not in (resp.headers.get("Content-Type") or "").lower():
-                    _edge_pull_failed(f"{edge_url} answered without JSON ({resp.headers.get('Content-Type')})")
+        for attempt in range(max_attempts):
+            try:
+                req = urllib.request.Request(
+                    edge_url,
+                    data=json.dumps({"op": "get_mfg", "doc": "mfg_web_store"}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": "ISABI-D1-Seed/1.0",
+                        "X-ISABI-Session": cli_tok,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    if "json" not in (resp.headers.get("Content-Type") or "").lower():
+                        _edge_pull_failed(f"{edge_url} answered without JSON ({resp.headers.get('Content-Type')})")
+                        break
+                    data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict) and data.get("storeUnreadable"):
+                    # The Edge serves an unreadable store as `{}` plus this flag (incident 2026-11-13). Every Edge URL reads
+                    # the same database, so this is a failed pull, never an empty store to seed from.
+                    _edge_pull_failed(f"the live store is unreadable ({edge_url}); repair it first (Users, Sync Cloud Now from an Owner browser)")
+                    return {}
+                docs = data.get("docs") if isinstance(data, dict) else None
+                remote = (docs.get("mfg_web_store") if isinstance(docs, dict) else None) or (
+                    data if isinstance(data, dict) and "customRecords" in data else {}
+                )
+                if isinstance(remote, dict) and remote:
+                    users_url = edge_url.rsplit("/sync", 1)[0] + "/users"
+                    try:
+                        u_data = None
+                        for u_att in range(max_attempts):
+                            u_req = urllib.request.Request(
+                                users_url,
+                                headers={"User-Agent": "ISABI-D1-Seed/1.0", "X-ISABI-Session": cli_tok},
+                                method="GET",
+                            )
+                            try:
+                                with urllib.request.urlopen(u_req, timeout=10) as u_resp:
+                                    u_data = json.loads(u_resp.read().decode("utf-8"))
+                                break
+                            except Exception as u_ex:
+                                if u_att + 1 < max_attempts and _is_transient_http_exc(u_ex):
+                                    time.sleep(2.0 if u_att == 0 else 5.0)
+                                    continue
+                                raise
+                        if isinstance(u_data, dict) and isinstance(u_data.get("users"), list) and u_data["users"]:
+                            d1_users = []
+                            for du in u_data["users"]:
+                                if isinstance(du, dict):
+                                    du_c = copy.deepcopy(du)
+                                    du_c["_d1_authoritative_id"] = True
+                                    d1_users.append(du_c)
+                            merged_u: dict[str, dict] = {}
+                            order_u: list[str] = []
+                            for src_u in (d1_users, remote.get("users") or []):
+                                for u_item in src_u:
+                                    if isinstance(u_item, dict) and u_item.get("email"):
+                                        ek = str(u_item["email"]).strip().lower()
+                                        if ek not in merged_u:
+                                            merged_u[ek] = copy.deepcopy(u_item)
+                                            order_u.append(ek)
+                                        else:
+                                            merged_u[ek] = _merge_user_rows(merged_u[ek], u_item)
+                            remote["users"] = [merged_u[k] for k in order_u]
+                    except Exception:
+                        pass
+                    print(f"Pulled live Edge D1 mfg_web_store from {edge_url} (updatedAt={remote.get('updatedAt')})")
+                    return remote
+                _edge_pull_failed(f"{edge_url} answered without a store document")
+                break
+            except urllib.error.HTTPError as ex:
+                if ex.code == 401:
+                    saw_auth_401 = True
+                if attempt + 1 < max_attempts and ex.code in (429, 500, 502, 503, 504):
+                    time.sleep(2.0 if attempt == 0 else 5.0)
                     continue
-                data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, dict) and data.get("storeUnreadable"):
-                # The Edge serves an unreadable store as `{}` plus this flag (incident 2026-11-13). Every Edge URL reads
-                # the same database, so this is a failed pull, never an empty store to seed from.
-                _edge_pull_failed(f"the live store is unreadable ({edge_url}); repair it first (Users, Sync Cloud Now from an Owner browser)")
-                return {}
-            docs = data.get("docs") if isinstance(data, dict) else None
-            remote = (docs.get("mfg_web_store") if isinstance(docs, dict) else None) or (
-                data if isinstance(data, dict) and "customRecords" in data else {}
-            )
-            if isinstance(remote, dict) and remote:
-                users_url = edge_url.rsplit("/sync", 1)[0] + "/users"
-                try:
-                    u_req = urllib.request.Request(
-                        users_url,
-                        headers={"User-Agent": "ISABI-D1-Seed/1.0", "X-ISABI-Session": cli_tok},
-                        method="GET",
-                    )
-                    with urllib.request.urlopen(u_req, timeout=10) as u_resp:
-                        u_data = json.loads(u_resp.read().decode("utf-8"))
-                    if isinstance(u_data, dict) and isinstance(u_data.get("users"), list) and u_data["users"]:
-                        d1_users = []
-                        for du in u_data["users"]:
-                            if isinstance(du, dict):
-                                du_c = copy.deepcopy(du)
-                                du_c["_d1_authoritative_id"] = True
-                                d1_users.append(du_c)
-                        merged_u: dict[str, dict] = {}
-                        order_u: list[str] = []
-                        for src_u in (d1_users, remote.get("users") or []):
-                            for u_item in src_u:
-                                if isinstance(u_item, dict) and u_item.get("email"):
-                                    ek = str(u_item["email"]).strip().lower()
-                                    if ek not in merged_u:
-                                        merged_u[ek] = copy.deepcopy(u_item)
-                                        order_u.append(ek)
-                                    else:
-                                        merged_u[ek] = _merge_user_rows(merged_u[ek], u_item)
-                        remote["users"] = [merged_u[k] for k in order_u]
-                except Exception:
-                    pass
-                print(f"Pulled live Edge D1 mfg_web_store from {edge_url} (updatedAt={remote.get('updatedAt')})")
-                return remote
-            _edge_pull_failed(f"{edge_url} answered without a store document")
-        except urllib.error.HTTPError as ex:
-            if ex.code == 401:
-                saw_auth_401 = True
-            hint = " (this PC's jwt_secret is not the live one: copy it from the PC that last deployed)" if ex.code == 401 else ""
-            _edge_pull_failed(f"{edge_url} failed (HTTP {ex.code}){hint}")
-        except Exception as ex:
-            _edge_pull_failed(f"{edge_url} failed ({type(ex).__name__}: {ex})")
+                hint = " (this PC's jwt_secret is not the live one: copy it from the PC that last deployed)" if ex.code == 401 else ""
+                _edge_pull_failed(f"{edge_url} failed (HTTP {ex.code}){hint}")
+                break
+            except Exception as ex:
+                if attempt + 1 < max_attempts and _is_transient_http_exc(ex):
+                    time.sleep(2.0 if attempt == 0 else 5.0)
+                    continue
+                _edge_pull_failed(f"{edge_url} failed ({type(ex).__name__}: {ex})")
+                break
     if saw_auth_401 and _wrangler_fallback_allowed():
         wr_doc = _fetch_d1_store_via_wrangler()
         if wr_doc:

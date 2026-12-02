@@ -83,6 +83,9 @@ def save_edge_meta(meta: dict) -> None:
 def build_env() -> dict:
     env = os.environ.copy()
     env.pop("ELECTRON_RUN_AS_NODE", None)
+    node_opts = env.get("NODE_OPTIONS", "").strip()
+    if "--dns-result-order" not in node_opts:
+        env["NODE_OPTIONS"] = f"--dns-result-order=ipv4first {node_opts}".strip()
     extra_dirs = (
         r"C:\Users\hbdei\.local\node",
         r"C:\Users\hbdei\.local\python312",
@@ -145,7 +148,7 @@ WRANGLER_TRANSIENT_RE = re.compile(
     r"\[code:\s*(?:5\d\d|429|8000000)\]|\bstatus(?:\s*code)?\s*[:=]?\s*(?:5\d\d|429)\b|\bHTTP(?:/[\d.]+)?\s+(?:5\d\d|429)\b"
     r"|no healthy upstream|unknown internal error|internal server error|service unavailable|bad gateway"
     r"|gateway time-?out|temporarily unavailable|too many requests|rate limit"
-    r"|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|UND_ERR_\w+|socket hang up|fetch failed|network error"
+    r"|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|UND_ERR_\w+|socket hang up|fetch failed|getaddrinfo|network error"
     r"|network connection lost|request timed out|timed out",
     re.I,
 )
@@ -179,9 +182,17 @@ def wrangler_is_idempotent(args: list[str]) -> bool:
     if any(a[:len(h)] == h for h in safe_heads):
         return True
     if a[:2] == ["d1", "execute"]:
-        cmd_args = [x for x in a if x.startswith("--command=")]
-        if cmd_args and not any(x.startswith("--file") for x in a):
-            sql = cmd_args[0][len("--command="):].strip().lower()
+        if any(x == "--file" or x.startswith("--file=") for x in a):
+            return False
+        sql = ""
+        for idx, tok in enumerate(a):
+            if tok.startswith("--command="):
+                sql = tok[len("--command="):].strip().lower()
+                break
+            if tok == "--command" and idx + 1 < len(a):
+                sql = a[idx + 1].strip().lower()
+                break
+        if sql:
             return sql.startswith(("select", "pragma")) and ";" not in sql.rstrip(";")
     return False
 
@@ -202,6 +213,8 @@ def wrangler_failure_reason(r, limit: int = 160) -> str:
             if ln.strip() and not re.match(r"^(?:\W\s*)?Logs were written to", ln.strip(), re.I)
         ]
         if lines:
+            if lines[-1] in ("}", "]", "},", "],") or len(lines[-1]) <= 3:
+                return " ".join(lines)[-limit:]
             return lines[-1][:limit]
     return f"exit {getattr(r, 'returncode', '?')}"
 

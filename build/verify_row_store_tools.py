@@ -426,6 +426,188 @@ finally:
     rsa.urllib.request.urlopen = _real_urlopen
 check("6. a timeout is an answer of its own, not a traceback", st == 0 and body.get("noAnswer") is True and body.get("ok") is False, (st, body))
 
+# 7. transport retry, CAS safety, idempotency, and error narrowing
+import functools  # noqa: E402
+import socket  # noqa: E402
+import urllib.error  # noqa: E402
+
+check(
+    "7. deploy: two-arg and equals --command SELECT are idempotent; --file and mutations are not",
+    dc.wrangler_is_idempotent(["d1", "execute", "isabi-ledger", "--remote", "--command", "SELECT 1"])
+    and dc.wrangler_is_idempotent(["d1", "execute", "isabi-ledger", "--remote", "--command=PRAGMA table_info(x)"])
+    and not dc.wrangler_is_idempotent(["d1", "execute", "isabi-ledger", "--remote", "--file=batch_001.sql"])
+    and not dc.wrangler_is_idempotent(["d1", "execute", "isabi-ledger", "--remote", "--command", "DELETE FROM x"])
+    and not dc.wrangler_is_idempotent(["d1", "execute", "isabi-ledger", "--remote", "--command", "SELECT 1; DELETE FROM x"]),
+)
+
+_json_err = type("R", (), {
+    "returncode": 1,
+    "stdout": "",
+    "stderr": 'X [ERROR] A request to the Cloudflare API failed.\n{\n  "error": {\n    "text": "fetch failed"\n  }\n}\n',
+})()
+check(
+    "7. deploy: wrangler_failure_reason extracts message from multi-line JSON error instead of bare '}'",
+    "fetch failed" in dc.wrangler_failure_reason(_json_err) and dc.wrangler_failure_reason(_json_err).strip() != "}",
+    dc.wrangler_failure_reason(_json_err),
+)
+_saved_wr_env = os.environ.get("ISABI_WRANGLER_RETRIES")
+try:
+    os.environ["ISABI_WRANGLER_RETRIES"] = "0"
+    check("7. deploy: ISABI_WRANGLER_RETRIES=0 disables retries", dc.wrangler_retry_delays() == (), dc.wrangler_retry_delays())
+finally:
+    if _saved_wr_env is None:
+        os.environ.pop("ISABI_WRANGLER_RETRIES", None)
+    else:
+        os.environ["ISABI_WRANGLER_RETRIES"] = _saved_wr_env
+
+_real_eds_orig_open = eds._ORIG_URLOPEN
+_real_eds_open = eds.urllib.request.urlopen
+
+
+def _preimport_like_mock(*_a, **_k):
+    raise AssertionError("mocked urlopen must not be treated as real")
+
+
+try:
+    eds._ORIG_URLOPEN = _preimport_like_mock
+    eds.urllib.request.urlopen = _preimport_like_mock
+    check("7. export_d1_seed: _is_real_urlopen rejects pre-import/wrapped mocks", not eds._is_real_urlopen())
+    wrapped_open = functools.wraps(_real_eds_open)(_preimport_like_mock)
+    eds._ORIG_URLOPEN = wrapped_open
+    eds.urllib.request.urlopen = wrapped_open
+    check("7. export_d1_seed: _is_real_urlopen rejects functools.wraps mocks", not eds._is_real_urlopen())
+finally:
+    eds._ORIG_URLOPEN = _real_eds_orig_open
+    eds.urllib.request.urlopen = _real_eds_open
+
+if APP_BUILD:
+    _saved_rcs_exec = rcs._wrangler_d1_exec
+    _saved_rcs_open = rcs.urllib.request.urlopen
+    _saved_rcs_orig_open = rcs._ORIG_URLOPEN
+    _saved_rcs_real_open = rcs._is_real_urlopen
+    _saved_rcs_mint = rcs._mint_cli_edge_jwt
+    _saved_rcs_sleep = rcs.time.sleep
+    try:
+        # 7a. _wrangler_d1_store_get propagates RuntimeError from Wrangler CLI (does NOT mask as storeUnreadable=True)
+        db_err = make_db(True)
+
+        def failing_rows_exec(sql: str = "", **k):
+            if "FROM store_rows" in sql:
+                raise RuntimeError("wrangler d1 execute failed: fetch failed")
+            return q(db_err)(sql)
+
+        rcs._wrangler_d1_exec = failing_rows_exec
+        try:
+            rcs._wrangler_d1_store_get()
+            check("7. reconcile_cloud_store: Wrangler transport error on rows-master store raises RuntimeError", False)
+        except RuntimeError as exc:
+            check("7. reconcile_cloud_store: Wrangler transport error on rows-master store raises RuntimeError", "fetch failed" in str(exc), str(exc))
+
+        # 7b. _is_real_urlopen zero-retry check (including functools.wraps + pre-import binding)
+        wrapped_rcs_open = functools.wraps(_saved_rcs_open)(_preimport_like_mock)
+        rcs._ORIG_URLOPEN = wrapped_rcs_open
+        rcs.urllib.request.urlopen = wrapped_rcs_open
+        check("7. reconcile_cloud_store: _is_real_urlopen rejects pre-import functools.wraps mocks", not rcs._is_real_urlopen())
+
+        # 7c. edge_sync_call retry matrix under simulated real opener
+        _sleeps: list[float] = []
+        _attempts: list[str] = []
+        rcs._mint_cli_edge_jwt = lambda: "tok"
+        rcs._is_real_urlopen = lambda: True
+        rcs.time.sleep = lambda sec: _sleeps.append(sec)
+
+        class _OkResp:
+            def __init__(self, body: bytes):
+                self.status = 200
+                self.headers = {"Content-Type": "application/json"}
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def _make_url_handler(outcomes):
+            def _open(req, timeout=0):
+                _attempts.append(f"{req.get_method()}:{req.full_url}")
+                action = outcomes.pop(0)
+                if isinstance(action, Exception):
+                    raise action
+                return _OkResp(action)
+
+            return _open
+
+        # Patch TimeoutError -> 1 attempt per URL, 0 sleeps
+        _sleeps.clear()
+        _attempts.clear()
+        rcs.urllib.request.urlopen = _make_url_handler([TimeoutError("timed out"), TimeoutError("timed out")])
+        res_to, _ = rcs.edge_sync_call("patch", data={"users": [], "customRecords": {}}, if_match_updated_at="t1", raise_on_error=False)
+        check("7. patch TimeoutError does not retry (1 attempt/URL, 0 sleeps)", (res_to, len(_attempts), _sleeps) == (None, 2, []), (res_to, len(_attempts), _sleeps))
+
+        # Patch HTTP 500 -> 1 attempt per URL, 0 sleeps
+        _sleeps.clear()
+        _attempts.clear()
+        rcs.urllib.request.urlopen = _make_url_handler([
+            urllib.error.HTTPError("https://isabisystems.com/app/api/sync", 500, "Err", None, io.BytesIO(b"fail")),
+            urllib.error.HTTPError("https://isabi-systems.pages.dev/app/api/sync", 500, "Err", None, io.BytesIO(b"fail")),
+        ])
+        res_500, _ = rcs.edge_sync_call("patch", data={"users": [], "customRecords": {}}, if_match_updated_at="t1", raise_on_error=False)
+        check("7. patch HTTP 500 does not retry (1 attempt/URL, 0 sleeps)", (res_500, len(_attempts), _sleeps) == (None, 2, []), (res_500, len(_attempts), _sleeps))
+
+        # Patch HTTP 409 Conflict -> returns conflict=True on 1st attempt with 0 sleeps
+        _sleeps.clear()
+        _attempts.clear()
+        rcs.urllib.request.urlopen = _make_url_handler([
+            urllib.error.HTTPError("https://isabisystems.com/app/api/sync", 409, "Conflict", None, io.BytesIO(b'{"ok":false,"conflict":true,"updatedAt":"t2"}')),
+        ])
+        res_409, _ = rcs.edge_sync_call("patch", data={"users": [], "customRecords": {}}, if_match_updated_at="t1", raise_on_error=False)
+        got_409 = (isinstance(res_409, dict) and res_409.get("conflict") is True, len(_attempts), _sleeps)
+        check("7. patch 409 conflict returns immediately with 0 retries", got_409 == (True, 1, []), got_409)
+
+        # Patch HTTP 503 WITHOUT if_match_updated_at -> does NOT retry
+        _sleeps.clear()
+        _attempts.clear()
+        rcs.urllib.request.urlopen = _make_url_handler([
+            urllib.error.HTTPError("https://isabisystems.com/app/api/sync", 503, "Busy", None, io.BytesIO(b"busy")),
+            urllib.error.HTTPError("https://isabi-systems.pages.dev/app/api/sync", 503, "Busy", None, io.BytesIO(b"busy")),
+        ])
+        res_503_no_cas, _ = rcs.edge_sync_call("patch", data={"users": [], "customRecords": {}}, if_match_updated_at="", raise_on_error=False)
+        check("7. patch without if_match_updated_at does not retry HTTP 503", (res_503_no_cas, len(_attempts), _sleeps) == (None, 2, []), (res_503_no_cas, len(_attempts), _sleeps))
+
+        # Patch WITH if_match_updated_at retries HTTP 503 and socket.gaierror; GET retries HTTP 500 and TimeoutError
+        _sleeps.clear()
+        _attempts.clear()
+        rcs.urllib.request.urlopen = _make_url_handler([
+            urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed")),
+            urllib.error.HTTPError("https://isabisystems.com/app/api/sync", 503, "Busy", None, io.BytesIO(b"busy")),
+            b'{"ok":true,"updatedAt":"t2"}',
+        ])
+        res_cas_ok, _ = rcs.edge_sync_call("patch", data={"users": [], "customRecords": {}}, if_match_updated_at="t1", raise_on_error=False)
+        got_cas_ok = (isinstance(res_cas_ok, dict) and res_cas_ok.get("ok") is True, len(_attempts), len(_sleeps))
+        check("7. CAS-guarded patch retries gaierror + 503 and succeeds on 3rd try", got_cas_ok == (True, 3, 2), got_cas_ok)
+
+        _sleeps.clear()
+        _attempts.clear()
+        rcs.urllib.request.urlopen = _make_url_handler([
+            TimeoutError("timed out"),
+            urllib.error.HTTPError("https://isabisystems.com/app/api/sync", 500, "Err", None, io.BytesIO(b"err")),
+            b'{"ok":true,"docs":{}}',
+        ])
+        res_get_ok, _ = rcs.edge_sync_call("get", raise_on_error=False)
+        got_get_ok = (isinstance(res_get_ok, dict) and res_get_ok.get("ok") is True, len(_attempts), len(_sleeps))
+        check("7. get retries TimeoutError + HTTP 500 and succeeds on 3rd try", got_get_ok == (True, 3, 2), got_get_ok)
+    finally:
+        rcs._wrangler_d1_exec = _saved_rcs_exec
+        rcs.urllib.request.urlopen = _saved_rcs_open
+        rcs._ORIG_URLOPEN = _saved_rcs_orig_open
+        rcs._is_real_urlopen = _saved_rcs_real_open
+        rcs._mint_cli_edge_jwt = _saved_rcs_mint
+        rcs.time.sleep = _saved_rcs_sleep
+
 if FAILED:
     print(f"verify_row_store_tools: {len(FAILED)} of {COUNT} checks FAILED")
     for f in FAILED:
