@@ -121436,6 +121436,17 @@
           })
         : ''}
 
+      ${(window.ISABI_TOTP && typeof window.ISABI_TOTP.renderTotpPanelHtml === 'function')
+        ? window.ISABI_TOTP.renderTotpPanelHtml({
+            activeUser: me,
+            users: STATE.users,
+            isOwner: owner,
+            isDemo: isDemoScopeActive(),
+            hasServerApi: hasServerApi(),
+            seatAuthMode: effectiveSeatAuthMode(me)
+          })
+        : ''}
+
       <div class="panel-card" style="margin-bottom:14px">
         <div class="panel-head">
           <div class="panel-title"><span>${hideRoleAndRlsCols ? 'MY ACCOUNT &amp; SIGN-IN SECURITY' : (tier === 'supervisor' ? 'BUSINESS-UNIT TEAM LOGIN DIRECTORY' : 'TEAM LOGIN DIRECTORY &amp; ROW-LEVEL SECURITY (RLS) SCOPES')}</span></div>
@@ -125152,6 +125163,7 @@
     // Remote approval (js/approvals.js): a signed-in workspace with a live connection, never the demo.
     const canAskApproval = Boolean(!canUnlockTarget && window.MFG_APPROVALS && hasServerApi() && !isDemoScopeActive());
     const canPasskeyOverride = Boolean(!canUnlockTarget && window.ISABI_PASSKEYS && window.ISABI_PASSKEYS.isSupported() && hasServerApi() && !isDemoScopeActive());
+    const canTotpOverride = Boolean(!canUnlockTarget && window.ISABI_TOTP && hasServerApi() && !isDemoScopeActive());
     const targetElForBox = $(target.id);
     const targetWrapForBox = targetElForBox ? targetElForBox.closest('.form-field') : null;
     if (targetWrapForBox && targetWrapForBox.parentNode) {
@@ -125161,21 +125173,27 @@
     box.innerHTML = `
       <div class="pa-admin-unlock-hdr">
         <strong>${ic('shield')} ${target.id === 'f_fxrate' ? 'Supervisor / Admin FX Corridor Unlock' : 'Admin Privilege Unlock Process'} · <span id="paUnlockTargetLabel">${esc(target.label)}</span></strong>
-        <span class="pa-admin-badge">${canUnlockTarget ? (isAdmin ? 'SUPERVISOR / ADMIN VERIFIED · ' + esc(who.full_name) : 'ROLE UNLOCK AUTHORIZED · ' + esc(who.full_name)) : 'SUPERVISOR PIN OR PASSKEY REQUIRED'}</span>
+        <span class="pa-admin-badge">${canUnlockTarget ? (isAdmin ? 'SUPERVISOR / ADMIN VERIFIED · ' + esc(who.full_name) : 'ROLE UNLOCK AUTHORIZED · ' + esc(who.full_name)) : 'SUPERVISOR PIN, PASSKEY OR AUTHENTICATOR REQUIRED'}</span>
       </div>
       <div class="pa-admin-unlock-desc">
         <div><b>Why this field is locked:</b> <span id="paUnlockTargetReason">${esc(target.reason)}</span></div>
         <div style="margin-top:3px"><b>Override Posture:</b> ${canUnlockTarget
           ? `Your role (<b>${esc(who.role)}</b>) is authorized to unlock <b>${esc(target.label)}</b> directly without an external PIN.`
-          : `Your role (<b>${esc(who.role)}</b>) does not have direct unlock rights for <b>${esc(target.label)}</b> · authorize with a Supervisor passkey or work email and Access PIN.`} Overrides are logged on the posted record.</div>
+          : `Your role (<b>${esc(who.role)}</b>) does not have direct unlock rights for <b>${esc(target.label)}</b> · authorize with a Supervisor passkey, Authenticator code, or work email and Access PIN.`} Overrides are logged on the posted record.</div>
         ${canAskApproval ? '<div style="margin-top:3px">Or ask a Supervisor to approve from their own screen. They see your request at once while their workspace is open.</div>' : ''}
       </div>
-      ${(canAskApproval || canPasskeyOverride) ? `
+      ${(canAskApproval || canPasskeyOverride || canTotpOverride) ? `
       <div class="pa-admin-unlock-ask">
         ${canPasskeyOverride ? `<button type="button" class="pa-admin-btn pa-passkey-unlock-btn" id="paPasskeyUnlockBtn">${ic('shield')} Authorize with Passkey</button>` : ''}
+        ${canTotpOverride ? `<button type="button" class="pa-admin-btn pa-totp-unlock-btn" id="paTotpUnlockToggleBtn" aria-expanded="false">${ic('shield')} Use Authenticator Code</button>` : ''}
         ${canAskApproval ? `<button type="button" class="pa-admin-btn pa-ask-approval-btn" id="paRequestApprovalBtn">${ic('approvals')} Ask a Supervisor to Approve</button>
         <span class="apv-wait-status" id="paApprovalWaitStatus" role="status" aria-live="polite" hidden></span>` : ''}
-      </div>` : ''}
+      </div>
+      ${canTotpOverride ? `
+      <div class="pa-totp-row" id="paAdminTotpRow" hidden>
+        <input type="text" id="paAdminTotpInput" class="pa-totp-code-input mono" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" dir="ltr" placeholder="6-digit code" aria-label="Supervisor 6-digit Authenticator code">
+        <button type="button" class="pa-admin-btn" id="paTotpUnlockSubmitBtn">${ic('unlock')} Verify Code &amp; Unlock "${esc(target.label)}"</button>
+      </div>` : ''}` : ''}
       <div class="pa-admin-unlock-controls">
         <select id="paUnlockFieldSelect" style="max-width:230px;padding:5px 8px;border-radius:5px;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);font-size:12px">
           ${fields.map(f => `<option value="${esc(f.id)}" ${f.id === target.id ? 'selected' : ''}>${esc(f.label)} (${f.adminOpen ? 'Unlocked' : (f.canUnlock ? 'Role Unlockable' : (f.lockedNow ? 'PIN Req' : 'Auto-Open'))})</option>`).join('')}
@@ -125430,6 +125448,107 @@
         } finally {
           overrideBusy = false;
           if (btnPasskeyUnlock.isConnected) btnPasskeyUnlock.disabled = false;
+        }
+      });
+    }
+
+    const btnTotpToggle = $('paTotpUnlockToggleBtn');
+    const totpRow = $('paAdminTotpRow');
+    const totpInp = $('paAdminTotpInput');
+    const btnTotpSubmit = $('paTotpUnlockSubmitBtn');
+    if (btnTotpToggle && totpRow) {
+      btnTotpToggle.addEventListener('click', () => {
+        const nextOpen = totpRow.hidden;
+        totpRow.hidden = !nextOpen;
+        btnTotpToggle.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+        if (nextOpen && totpInp) {
+          setTimeout(() => { try { totpInp.focus({ preventScroll: true }); } catch (_) {} }, 30);
+        }
+      });
+    }
+    const submitTotpOverride = async () => {
+      if (overrideBusy || !window.ISABI_TOTP) return;
+      if (target.id === 'f_fxrate') {
+        const fxG = evaluateCurrentModalFxConversionGuard();
+        if (fxG && fxG.frozen) {
+          box.hidden = true;
+          toast(fxG.reason, 'err');
+          return;
+        }
+      }
+      const emInp = $('paAdminEmailInput');
+      const supEmail = norm((emInp && emInp.value) || '');
+      const code = window.ISABI_TOTP.normalizeTotpCode(totpInp && totpInp.value);
+      if (!supEmail) {
+        toast('Enter Supervisor work email first.', 'err');
+        if (emInp) { try { emInp.focus(); } catch (_) {} }
+        return;
+      }
+      if (code.length !== 6) {
+        toast('Enter the 6-digit Supervisor Authenticator code.', 'err');
+        if (totpInp) { try { totpInp.focus(); } catch (_) {} }
+        return;
+      }
+      overrideBusy = true;
+      if (btnTotpSubmit) btnTotpSubmit.disabled = true;
+      try {
+        const company = resolveOverrideCompany();
+        const formKey = String(STATE.modalForm || STATE.activeKiosk || '');
+        const recId = String((STATE.editingRecord && STATE.editingRecord.id) || '');
+        const res = await edgeApiFetch('./api/auth/verify-override', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: supEmail,
+            totp_code: code,
+            company,
+            form_key: formKey,
+            field_id: target.id,
+            field_label: target.label,
+            unlock_all: false,
+            record_id: recId
+          })
+        });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok || !j || !j.ok) {
+          throw new Error((j && j.error) || `Authenticator override failed (HTTP ${res.status})`);
+        }
+        const authEmail = (j.authorized_by && j.authorized_by.email) || supEmail;
+        const authName = (j.authorized_by && (j.authorized_by.full_name || j.authorized_by.email)) || authEmail || 'Supervisor';
+        if (authEmail) FORM_UI.lastSupervisorEmail = authEmail;
+        FORM_UI.lastOverrideAudit = {
+          audit_id: j.audit_id || '',
+          created_at: j.created_at || new Date().toISOString(),
+          authorized_by: j.authorized_by || { email: authEmail, full_name: authName }
+        };
+        saveNote({ directRole: false, authorizerName: `${authName} (Authenticator)`, auditId: j.audit_id || '' });
+        FORM_UI.adminUnlockCompany = company;
+        FORM_UI.adminUnlocked[target.id] = true;
+        box.hidden = true;
+        recalcForm();
+        const el = $(target.id);
+        if (el) {
+          try { el.focus(); if (el.select) el.select(); } catch (_) {}
+        }
+        toast(`Supervisor Authenticator Override: "${target.label}" unlocked for manual editing`, 'ok');
+      } catch (err) {
+        toast((err && err.message) || 'Authenticator override authorization failed', 'err');
+      } finally {
+        overrideBusy = false;
+        if (btnTotpSubmit && btnTotpSubmit.isConnected) btnTotpSubmit.disabled = false;
+      }
+    };
+    if (btnTotpSubmit) btnTotpSubmit.addEventListener('click', submitTotpOverride);
+    if (totpInp) {
+      totpInp.addEventListener('input', () => {
+        const clean = window.ISABI_TOTP ? window.ISABI_TOTP.normalizeTotpCode(totpInp.value) : String(totpInp.value || '').replace(/\D+/g, '').slice(0, 6);
+        if (totpInp.value !== clean) totpInp.value = clean;
+      });
+      totpInp.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          submitTotpOverride();
         }
       });
     }
@@ -174043,6 +174162,19 @@
       out.passkey_count = existing.passkeys.length;
       out.passkeys_enrolled = existing.passkeys.length > 0;
     }
+    if (incoming.totp_enrolled != null) {
+      out.totp_enrolled = Boolean(incoming.totp_enrolled);
+    } else if (existing.totp_enrolled != null) {
+      out.totp_enrolled = Boolean(existing.totp_enrolled);
+    }
+    if (incoming.totp_created_at != null) out.totp_created_at = String(incoming.totp_created_at || '');
+    else if (existing.totp_created_at != null && out.totp_enrolled) out.totp_created_at = String(existing.totp_created_at || '');
+    if (incoming.totp_last_used_at != null) out.totp_last_used_at = String(incoming.totp_last_used_at || '');
+    else if (existing.totp_last_used_at != null && out.totp_enrolled) out.totp_last_used_at = String(existing.totp_last_used_at || '');
+    if (!out.totp_enrolled) {
+      delete out.totp_created_at;
+      delete out.totp_last_used_at;
+    }
     return ensureCanonicalMultiIndustrySeat(out);
   }
 
@@ -187650,19 +187782,47 @@
 
     const isKioskOrDemo = Boolean(isAnyKioskOrScanSurface() || STATE.kioskLocked || isDemoScopeActive());
     const pkWrap = $('authPasskeyWrap');
+    const totpWrap = $('authTotpWrap');
     const syncAuthPasskeyUi = seatOpt => {
-      if (!pkWrap) return;
-      const wsModePk = getWorkspaceAuthMode();
-      const canPk = Boolean(
-        !isKioskOrDemo &&
-        !waitingCam2FA &&
-        wsModePk !== 'pin_only' &&
-        hasServerApi() &&
-        window.ISABI_PASSKEYS &&
-        window.ISABI_PASSKEYS.isSupported() &&
-        (!seatOpt || (window.ISABI_PASSKEYS.isEligibleSeat(seatOpt) && effectiveSeatAuthMode(seatOpt) !== 'pin_only'))
-      );
-      pkWrap.hidden = !canPk;
+      if (pkWrap) {
+        const wsModePk = getWorkspaceAuthMode();
+        const canPk = Boolean(
+          !isKioskOrDemo &&
+          !waitingCam2FA &&
+          wsModePk !== 'pin_only' &&
+          hasServerApi() &&
+          window.ISABI_PASSKEYS &&
+          window.ISABI_PASSKEYS.isSupported() &&
+          (!seatOpt || (window.ISABI_PASSKEYS.isEligibleSeat(seatOpt) && effectiveSeatAuthMode(seatOpt) !== 'pin_only'))
+        );
+        pkWrap.hidden = !canPk;
+      }
+      if (totpWrap) {
+        const wsModeTotp = getWorkspaceAuthMode();
+        const seatModeTotp = seatOpt ? effectiveSeatAuthMode(seatOpt) : wsModeTotp;
+        const canTotp = Boolean(
+          !isKioskOrDemo &&
+          !waitingCam2FA &&
+          wsModeTotp !== 'pin_only' &&
+          hasServerApi() &&
+          window.ISABI_TOTP &&
+          (!seatOpt || (
+            window.ISABI_TOTP.isEligibleSeat(seatOpt) &&
+            seatModeTotp !== 'pin_only' &&
+            !(seatModeTotp === 'face_only' && userHasFaceId(seatOpt)) &&
+            seatOpt.totp_enrolled !== false
+          ))
+        );
+        totpWrap.hidden = !canTotp;
+        if (!canTotp) {
+          const pn = $('authTotpPane');
+          const tgl = $('authTotpToggleBtn');
+          const inp = $('authTotpInput');
+          if (pn) pn.hidden = true;
+          if (tgl) tgl.setAttribute('aria-expanded', 'false');
+          if (inp) inp.value = '';
+        }
+      }
     };
 
     if (serverHeld) {
@@ -188028,6 +188188,17 @@
     if (window.MFG_CMD_PALETTE && typeof window.MFG_CMD_PALETTE.close === 'function') {
       window.MFG_CMD_PALETTE.close({ clearCache: true });
     }
+    if (window.ISABI_TOTP && typeof window.ISABI_TOTP.clearSensitiveState === 'function') {
+      window.ISABI_TOTP.clearSensitiveState();
+    }
+    try {
+      const tp = $('authTotpPane');
+      const tt = $('authTotpToggleBtn');
+      const ti = $('authTotpInput');
+      if (tp) tp.hidden = true;
+      if (tt) tt.setAttribute('aria-expanded', 'false');
+      if (ti) ti.value = '';
+    } catch (_) {}
     const ws = $('workspace');
     if (ws) ws.querySelectorAll('tr.rrow.is-row-selected').forEach(tr => tr.classList.remove('is-row-selected'));
     if (typeof updateLiveSelectionBar === 'function') updateLiveSelectionBar(null);
@@ -188421,6 +188592,17 @@
     if (window.MFG_STEP_UP && typeof window.MFG_STEP_UP.clearLease === 'function') {
       window.MFG_STEP_UP.clearLease();
     }
+    if (window.ISABI_TOTP && typeof window.ISABI_TOTP.clearSensitiveState === 'function') {
+      window.ISABI_TOTP.clearSensitiveState();
+    }
+    try {
+      const tp = $('authTotpPane');
+      const tt = $('authTotpToggleBtn');
+      const ti = $('authTotpInput');
+      if (tp) tp.hidden = true;
+      if (tt) tt.setAttribute('aria-expanded', 'false');
+      if (ti) ti.value = '';
+    } catch (_) {}
     if (window.MFG_TELEMATICS && typeof window.MFG_TELEMATICS.clearSessionCache === 'function') {
       window.MFG_TELEMATICS.clearSessionCache();
     }
@@ -188687,6 +188869,17 @@
     if (window.MFG_CMD_PALETTE && typeof window.MFG_CMD_PALETTE.close === 'function') {
       window.MFG_CMD_PALETTE.close({ clearCache: true });
     }
+    if (window.ISABI_TOTP && typeof window.ISABI_TOTP.clearSensitiveState === 'function') {
+      window.ISABI_TOTP.clearSensitiveState();
+    }
+    try {
+      const tp = $('authTotpPane');
+      const tt = $('authTotpToggleBtn');
+      const ti = $('authTotpInput');
+      if (tp) tp.hidden = true;
+      if (tt) tt.setAttribute('aria-expanded', 'false');
+      if (ti) ti.value = '';
+    } catch (_) {}
     closeTabletKeysModal();
     closeChangedEntriesModal();
     resetQuoteDrafts();
@@ -188957,6 +189150,17 @@
     if (window.MFG_STEP_UP && typeof window.MFG_STEP_UP.clearLease === 'function') {
       window.MFG_STEP_UP.clearLease();
     }
+    if (window.ISABI_TOTP && typeof window.ISABI_TOTP.clearSensitiveState === 'function') {
+      window.ISABI_TOTP.clearSensitiveState();
+    }
+    try {
+      const tp = $('authTotpPane');
+      const tt = $('authTotpToggleBtn');
+      const ti = $('authTotpInput');
+      if (tp) tp.hidden = true;
+      if (tt) tt.setAttribute('aria-expanded', 'false');
+      if (ti) ti.value = '';
+    } catch (_) {}
     if (window.MFG_TELEMATICS && typeof window.MFG_TELEMATICS.clearSessionCache === 'function') {
       window.MFG_TELEMATICS.clearSessionCache();
     }
@@ -239677,6 +239881,18 @@
           }
         });
       }
+      if (window.ISABI_TOTP && typeof window.ISABI_TOTP.wireTotpPanel === 'function') {
+        window.ISABI_TOTP.wireTotpPanel(container, {
+          activeUser: activeUser(),
+          toast,
+          onMutated: async () => {
+            window.__ISABI_EARLY_USERS_PROMISE = null;
+            _usersHydrateInFlight = null;
+            await hydrateServerUsersOnce();
+            renderApp();
+          }
+        });
+      }
     }
 
     if (window.MFG_TABLE_COLS && typeof window.MFG_TABLE_COLS.enhanceAllTables === 'function') {
@@ -240587,6 +240803,124 @@
         } finally {
           authUiLoginBusy = false;
           if (authPasskeyBtn.isConnected) authPasskeyBtn.disabled = false;
+        }
+      });
+    }
+
+    const authTotpToggleBtn = $('authTotpToggleBtn');
+    const authTotpPane = $('authTotpPane');
+    const authTotpInput = $('authTotpInput');
+    const authTotpPasteBtn = $('authTotpPasteBtn');
+    const authTotpSubmitBtn = $('authTotpSubmitBtn');
+    const submitAuthTotpLogin = async () => {
+      if (authUiLoginBusy || STATE.authed || !window.ISABI_TOTP) return;
+      const errEl = $('authErrorBox');
+      if (errEl) errEl.hidden = true;
+      const seatEmailHint = resolveUiSubmitEmail();
+      const code = window.ISABI_TOTP.normalizeTotpCode(authTotpInput && authTotpInput.value);
+      if (!seatEmailHint) {
+        authError('Enter your work email and 6-digit Authenticator code.', { noShake: true, keepPin: true });
+        const emInpFocus = $('authEmailInput');
+        if (emInpFocus) { try { emInpFocus.focus({ preventScroll: true }); } catch (_) {} }
+        return;
+      }
+      if (code.length !== 6) {
+        authError('Enter the 6-digit code from your Authenticator app.', { noShake: true, keepPin: true });
+        if (authTotpInput) { try { authTotpInput.focus({ preventScroll: true }); } catch (_) {} }
+        return;
+      }
+      authUiLoginBusy = true;
+      if (authTotpSubmitBtn) authTotpSubmitBtn.disabled = true;
+      try {
+        await flushPendingSignOutBeforeLogin();
+        const recentLiveFace = (
+          Array.isArray(FACE_STATE.lastLiveGateDescriptor) &&
+          FACE_STATE.lastLiveGateDescriptor.length === 128 &&
+          (Date.now() - Number(FACE_STATE.lastLiveGateAt || 0)) < 120000
+        ) ? FACE_STATE.lastLiveGateDescriptor : undefined;
+        const j = await window.ISABI_TOTP.loginWithTotp({
+          email: seatEmailHint,
+          code,
+          device: 'Web Browser (Authenticator)',
+          face_descriptor: recentLiveFace
+        });
+        if (!j || !j.ok || !j.user || !j.user.email) {
+          authError((j && j.error) || 'Authenticator sign-in failed.', { keepPin: true });
+          return;
+        }
+        window.ISABI_TOTP.clearSensitiveState();
+        if (authTotpPane) authTotpPane.hidden = true;
+        if (authTotpToggleBtn) authTotpToggleBtn.setAttribute('aria-expanded', 'false');
+        if (authTotpInput) authTotpInput.value = '';
+        _edgeCookieAuthed = true;
+        if (j.token) setEdgeSessionToken(j.token);
+        else setEdgeSessionToken('');
+        const cleanUser = Object.assign({}, j.user, { pin_redacted: true });
+        delete cleanUser.pin_code;
+        delete cleanUser._verifiedPin;
+        const existIdx = STATE.users.findIndex(u => norm(u.email) === norm(cleanUser.email));
+        const mergedSeat = existIdx >= 0 ? mergeUserRow(STATE.users[existIdx], cleanUser) : ensureCanonicalMultiIndustrySeat(cleanUser);
+        delete mergedSeat.pin_code;
+        mergedSeat.pin_redacted = true;
+        if (existIdx >= 0) STATE.users[existIdx] = mergedSeat;
+        else STATE.users.push(mergedSeat);
+        await performLogin(mergedSeat.email, '', {
+          bypass2FA: true,
+          serverToken: j.token || '1',
+          method: j.method || 'Authenticator (TOTP)',
+          confidence: 100
+        });
+      } catch (err) {
+        if (err && err.twoFactorFaceRequired) {
+          authError((err && err.error) || 'Two-factor Face ID biometric verification is required before Authenticator sign-in.', { keepPin: true });
+        } else {
+          authError((err && err.message) || 'Authenticator sign-in failed.', { keepPin: true });
+        }
+      } finally {
+        authUiLoginBusy = false;
+        if (authTotpSubmitBtn && authTotpSubmitBtn.isConnected) authTotpSubmitBtn.disabled = false;
+      }
+    };
+    if (authTotpToggleBtn && authTotpPane) {
+      authTotpToggleBtn.addEventListener('click', () => {
+        const nextOpen = authTotpPane.hidden;
+        authTotpPane.hidden = !nextOpen;
+        authTotpToggleBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+        if (nextOpen && authTotpInput) {
+          setTimeout(() => { try { authTotpInput.focus({ preventScroll: true }); } catch (_) {} }, 30);
+        }
+      });
+    }
+    if (authTotpPasteBtn && authTotpInput) {
+      authTotpPasteBtn.addEventListener('click', async () => {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+            const pasted = await navigator.clipboard.readText();
+            const clean = window.ISABI_TOTP ? window.ISABI_TOTP.normalizeTotpCode(pasted) : String(pasted || '').replace(/\D+/g, '').slice(0, 6);
+            authTotpInput.value = clean;
+            if (clean.length === 6) {
+              await submitAuthTotpLogin();
+              return;
+            }
+          }
+          authTotpInput.focus();
+        } catch (_) {
+          authTotpInput.focus();
+        }
+      });
+    }
+    if (authTotpSubmitBtn) {
+      authTotpSubmitBtn.addEventListener('click', submitAuthTotpLogin);
+    }
+    if (authTotpInput) {
+      authTotpInput.addEventListener('input', () => {
+        const clean = window.ISABI_TOTP ? window.ISABI_TOTP.normalizeTotpCode(authTotpInput.value) : String(authTotpInput.value || '').replace(/\D+/g, '').slice(0, 6);
+        if (authTotpInput.value !== clean) authTotpInput.value = clean;
+      });
+      authTotpInput.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          submitAuthTotpLogin();
         }
       });
     }

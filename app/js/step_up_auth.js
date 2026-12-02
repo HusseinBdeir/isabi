@@ -342,7 +342,7 @@
       return false;
     }
     const isPasskeyLease = /Passkey/i.test(String(_lease.method || ''));
-    if (effMode === 'pin_only' && /Passkey|Face/i.test(String(_lease.method || ''))) return false;
+    if (effMode === 'pin_only' && /Passkey|Face|Authenticator/i.test(String(_lease.method || ''))) return false;
     if (!isPasskeyLease && effMode === 'both' && hasFace && !/2FA/i.test(String(_lease.method || ''))) return false;
     if (!isPasskeyLease && effMode === 'face_only' && hasFace && !/Face/i.test(String(_lease.method || ''))) return false;
     return true;
@@ -993,6 +993,14 @@
       ((Array.isArray(user.passkeys) && user.passkeys.length > 0) || user.passkeys_enrolled) &&
       effMode !== 'pin_only'
     );
+    const showTotp = Boolean(
+      useServer &&
+      window.ISABI_TOTP &&
+      window.ISABI_TOTP.isEligibleSeat(user) &&
+      user.totp_enrolled &&
+      effMode !== 'pin_only' &&
+      !(effMode === 'face_only' && hasFace)
+    );
     const offHours = isOffHoursNow();
     const companyRaw = String(spec.company || st.company || 'WTC');
     const companyLabel = (C && C.COMPANY_LABELS && C.COMPANY_LABELS[companyRaw]) || companyRaw;
@@ -1071,6 +1079,19 @@
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4.5"/><path d="M11.3 11.7 19 4"/><path d="M16 7l3 3"/><path d="M13.5 9.5l2 2"/></svg>
               <span>${esc(tr('Verify with Passkey'))}</span>
             </button>
+          </div>
+        ` : ''}
+
+        ${showTotp ? `
+          <div class="sua-totp-wrap" id="suaTotpWrap">
+            <button type="button" class="sua-totp-toggle-btn" id="suaTotpToggleBtn" aria-expanded="false">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
+              <span>${esc(tr('Verify with Authenticator'))}</span>
+            </button>
+            <div class="sua-totp-pane" id="suaTotpPane" hidden>
+              <input type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" dir="ltr" class="sua-totp-input" id="suaTotpInput" placeholder="000000" aria-label="${esc(tr('6-digit Authenticator code'))}">
+              <button type="button" class="sua-btn sua-btn-primary sua-totp-submit-btn" id="suaTotpSubmitBtn">${esc(tr('Verify Code'))}</button>
+            </div>
           </div>
         ` : ''}
 
@@ -1162,6 +1183,108 @@
         }
       };
     }
+
+    const totpToggleBtn = $('suaTotpToggleBtn');
+    const totpPane = $('suaTotpPane');
+    const totpInp = $('suaTotpInput');
+    const totpSubBtn = $('suaTotpSubmitBtn');
+    const submitTotpStepUp = async rawCode => {
+      if (!_activeChallenge || _activeChallenge.submitting || !window.ISABI_TOTP) return { ok: false };
+      const nowMs = Date.now();
+      if (nowMs < _lockedUntil) {
+        const waitSec = Math.max(1, Math.ceil((_lockedUntil - nowMs) / 1000));
+        showModalError(`${tr('Too many failed step-up attempts. Wait')} ${waitSec}s.`);
+        return { ok: false, reason: 'locked' };
+      }
+      const liveSeat = C && C.activeUser ? C.activeUser() : null;
+      const boundSeat = _activeChallenge.seat;
+      if (!liveSeat || String(liveSeat.id) !== String(boundSeat.id)) {
+        cancelActiveChallenge();
+        return { ok: false, reason: 'seat_changed' };
+      }
+      if (_activeChallenge.reqMode === 'both' && _activeChallenge.hasFace && !Array.isArray(_verifiedFaceVec)) {
+        showModalError(tr('Look at the camera to verify Face ID before submitting Authenticator code.'));
+        return { ok: false, reason: 'face_required' };
+      }
+      const code = window.ISABI_TOTP.normalizeTotpCode(rawCode != null ? rawCode : (totpInp ? totpInp.value : ''));
+      if (code.length !== 6) {
+        showModalError(tr('Enter the 6-digit code shown in your Authenticator app.'));
+        return { ok: false, reason: 'code_format' };
+      }
+      _activeChallenge.submitting = true;
+      if (totpSubBtn) totpSubBtn.disabled = true;
+      if (confBtn) confBtn.disabled = true;
+      try {
+        showModalError('');
+        const res = await window.ISABI_TOTP.verifyStepUp({
+          code,
+          face_descriptor: Array.isArray(_verifiedFaceVec) ? _verifiedFaceVec : undefined
+        });
+        if (res && res.ok) {
+          _fails = 0;
+          _lockedUntil = 0;
+          const usedMethod = res.method || 'Authenticator (TOTP)';
+          _lease = {
+            userId: String(boundSeat.id),
+            email: String(boundSeat.email || '').trim().toLowerCase(),
+            until: Date.now() + LEASE_TTL_MS,
+            method: usedMethod
+          };
+          recordStepUpAudit(boundSeat, _activeChallenge.spec, usedMethod);
+          stopStepUpCamera();
+          if (modal) modal.hidden = true;
+          const resolveFn = _activeChallenge.resolve;
+          _activeChallenge = null;
+          resolveFn(true);
+          return { ok: true, method: usedMethod };
+        }
+        showModalError(tr('Authenticator verification failed.'));
+        return { ok: false };
+      } catch (err) {
+        if (err && err.status === 429) {
+          _lockedUntil = Date.now() + 30000;
+          _fails = 0;
+        } else if (err && err.status && err.status >= 400 && err.status < 500) {
+          _fails += 1;
+          if (_fails >= 5) {
+            _lockedUntil = Date.now() + 30000;
+            _fails = 0;
+          }
+        }
+        showModalError((err && err.message) || tr('Authenticator verification failed.'));
+        return { ok: false };
+      } finally {
+        if (_activeChallenge) _activeChallenge.submitting = false;
+        if (totpSubBtn && totpSubBtn.isConnected) totpSubBtn.disabled = false;
+        if (confBtn && confBtn.isConnected) confBtn.disabled = false;
+      }
+    };
+    if (totpToggleBtn && totpPane) {
+      totpToggleBtn.onclick = () => {
+        const nextOpen = totpPane.hidden;
+        totpPane.hidden = !nextOpen;
+        totpToggleBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+        if (nextOpen && totpInp) {
+          setTimeout(() => { try { totpInp.focus({ preventScroll: true }); } catch (_) {} }, 30);
+        }
+      };
+    }
+    if (totpSubBtn) {
+      totpSubBtn.onclick = () => { submitTotpStepUp(); };
+    }
+    if (totpInp) {
+      totpInp.addEventListener('input', () => {
+        const clean = window.ISABI_TOTP ? window.ISABI_TOTP.normalizeTotpCode(totpInp.value) : String(totpInp.value || '').replace(/\D+/g, '').slice(0, 6);
+        if (totpInp.value !== clean) totpInp.value = clean;
+      });
+      totpInp.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          submitTotpStepUp();
+        }
+      });
+    }
+    _activeChallenge.submitTotp = submitTotpStepUp;
 
     const pinInp = $('suaPinInput');
     if (pinInp) {
@@ -1512,6 +1635,17 @@
         const inp = $('suaPinInput');
         if (inp) inp.value = String(pin || '');
         return submitStepUpVerification();
+      },
+      submitTotp: async code => {
+        const tgl = $('suaTotpToggleBtn');
+        const pn = $('suaTotpPane');
+        if (tgl && pn && pn.hidden) tgl.click();
+        const inp = $('suaTotpInput');
+        if (inp) inp.value = String(code || '');
+        if (_activeChallenge && typeof _activeChallenge.submitTotp === 'function') {
+          return _activeChallenge.submitTotp(code);
+        }
+        return { ok: false };
       },
       isCameraAlive: () => Boolean(_camStream && _camStream.getVideoTracks().some(t => t.readyState === 'live'))
     };

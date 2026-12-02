@@ -410,6 +410,64 @@
   padding-inline-start: 18px;
 }
 
+.sua-totp-wrap {
+  margin-top: 10px;
+}
+.sua-totp-wrap[hidden] {
+  display: none !important;
+}
+.sua-totp-toggle-btn {
+  width: 100%;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-radius: 9px;
+  border: 1px solid #D7CFC2;
+  background: #FAF8F5;
+  color: #1C1917;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.sua-totp-toggle-btn:hover:not(:disabled) {
+  border-color: #B8883B;
+  background: #F5EFE2;
+}
+.sua-totp-toggle-btn svg {
+  color: #B8883B;
+  flex: 0 0 auto;
+}
+.sua-totp-pane {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.sua-totp-pane[hidden] {
+  display: none !important;
+}
+.sua-totp-input {
+  flex: 1 1 140px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #D7CFC2;
+  background: #FFFFFF;
+  color: #1C1917;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 16px;
+  letter-spacing: 0.16em;
+  text-align: center;
+}
+.sua-totp-submit-btn {
+  min-height: 44px;
+}
+
 @media (max-width: 520px) {
   .sua-card {
     padding: 16px;
