@@ -92,6 +92,7 @@ jobs:
           # A deploy never replaces the live signing secret unless asked (--rotate-secrets).
           python3 build/verify_jwt_secret_keep.py
           python3 build/verify_version_claims.py
+          python3 build/verify_wsl_fast.py
           python3 build/verify_release_lock.py
           python3 build/verify_release_cloudflare.py
           python3 build/verify_r2_seed_parity.py

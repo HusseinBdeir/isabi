@@ -24,6 +24,10 @@ sys.stdout.reconfigure(encoding="utf-8")
 BUILD = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BUILD))
 
+from _wsl_fast import maybe_reexec_in_wsl  # noqa: E402
+
+maybe_reexec_in_wsl(__file__, __name__)
+
 import release_batch as RB  # noqa: E402
 import release_lock as RL  # noqa: E402
 
@@ -1508,8 +1512,11 @@ def main() -> int:  # noqa: PLR0915
         # CLI main() accepts --no-keepalive on ship/join/wait and keepalive subcommand without spawning
         feature(appA, "wt/noka", {"js/noka.js": "noka\n"})
         tick()
-        old_argv, old_ship, old_wait, old_join, old_spawn = sys.argv, RB.ship, RB.wait, RB.join, RB._spawn_keepalive
+        old_argv, old_ship, old_wait, old_join, old_spawn, old_root = (
+            sys.argv, RB.ship, RB.wait, RB.join, RB._spawn_keepalive, RB.ISABI_ROOT
+        )
         cli_spawns = []
+        RB.ISABI_ROOT = A
         RB.ship = lambda *a, **kw: ("WAITING", "still waiting", None)
         RB.wait = lambda *a, **kw: ("WAITING", "still waiting")
         RB.join = lambda *a, **kw: {"id": "20261127T120000Z-a1b2c3d4", "state": "waiting"}
@@ -1524,7 +1531,9 @@ def main() -> int:  # noqa: PLR0915
             sys.argv = ["release_batch.py", "keepalive", "--id", eKA["id"]]
             rc_cli_ka = RB.main()
         finally:
-            sys.argv, RB.ship, RB.wait, RB.join, RB._spawn_keepalive = old_argv, old_ship, old_wait, old_join, old_spawn
+            sys.argv, RB.ship, RB.wait, RB.join, RB._spawn_keepalive, RB.ISABI_ROOT = (
+                old_argv, old_ship, old_wait, old_join, old_spawn, old_root
+            )
         check(rc_cli_ship == 0 and rc_cli_join == 0 and rc_cli_wait == 0 and rc_cli_ka == 0,
               "main() keeps --no-keepalive and keepalive subcommand backwards-compatible")
         quiet(RB.leave, A, eKA["id"])

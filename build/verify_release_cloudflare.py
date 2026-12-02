@@ -27,6 +27,10 @@ sys.stdout.reconfigure(encoding="utf-8")
 BUILD = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BUILD))
 
+from _wsl_fast import maybe_reexec_in_wsl  # noqa: E402
+
+maybe_reexec_in_wsl(__file__, __name__)
+
 import release_batch as RB  # noqa: E402
 import release_lock as RL  # noqa: E402
 
