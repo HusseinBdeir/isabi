@@ -112,6 +112,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import concurrent.futures
 import datetime as dt
 import hashlib
 import json
@@ -124,12 +125,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import _browser_lanes as BL  # noqa: E402
 import release_lock as RL  # noqa: E402
 import gates_set_aside as GSA  # noqa: E402  (the few gates that may wait while they fail on unchanged main)
 import _wsl_fast as WF  # noqa: E402  (THEO-Linux WSL2 runner for merge/normalise loops)
@@ -4492,12 +4495,59 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         tag = f"{name}-{slug[3:11]}"[:48]
         say(f"[preflight] main ({main['site'][:7]} / {main['app'][:7]}) plus this change, as batch "
             f"{('v' + shell) if shell else '(no shell change)'}: {len(units)} steps ({level}); logs in {logs}")
+        idx = 0
         ran: list[str] = []
-        for i, unit in enumerate(units, 1):
+        while idx < len(units):
+            i = idx + 1
+            unit = units[idx]
             key, label = unit["key"], unit["label"]
             if key in have:
                 say(f"[preflight] PASS {label} (already passed on these same trees at {have[key].get('at')})")
                 ran.append(key)
+                idx += 1
+                continue
+            if (
+                key == "main:desktop"
+                and idx + 1 < len(units)
+                and units[idx + 1]["key"] == "main:mobile"
+                and units[idx + 1]["key"] not in have
+                and _parallel_main_lanes() >= 2
+            ):
+                u_d, u_m = unit, units[idx + 1]
+                u_d["no_renew"] = True
+                u_m["no_renew"] = True
+                log_d = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u_d['key'])[:60].strip('-')}.log"
+                log_m = logs / f"{tag}-{i + 1:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u_m['key'])[:60].strip('-')}.log"
+                res_list, _pair_wall = _run_main_pair_lanes(
+                    [u_d, u_m], [log_d, log_m], env, wt_site, wt_app,
+                    retries=retries, label_prefix=f"preflight {name}", tag_prefix="preflight", say=say, renew_cb=None,
+                )
+                for res in res_list:
+                    if res["rc"] != 0:
+                        continue
+                    ru, rsecs, rtries = res["unit"], res["secs"], res["tries"]
+                    rk, rlabel = ru["key"], ru["label"]
+                    say(f"[preflight] PASS {rlabel} ({rsecs:.0f}s{', on try ' + str(rtries) if rtries > 1 else ''})")
+                    ran.append(rk)
+                    if _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, rk, secs=rsecs, by=holder):
+                        say(f"[preflight] note: {rlabel} passed, but this pass is not kept for a batch to reuse (the trees are not "
+                            "as they were when it started: a check wrote into them; or a gate is set aside on this PC)")
+                bad = next(
+                    (r for r in res_list if r["rc"] != 0 and not r["stopped_early"]),
+                    next((r for r in res_list if r["rc"] != 0), None),
+                )
+                if bad is not None:
+                    bu, blog, brc, bsecs = bad["unit"], bad["log"], bad["rc"], bad["secs"]
+                    tail = []
+                    if blog.is_file():
+                        tail = [ln for ln in blog.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()][-25:]
+                    say(f"[preflight] FAIL {bu['label']} (exit {brc}; {bsecs:.0f}s)  log: {blog}")
+                    for ln in tail:
+                        say("   | " + ln[:230])
+                    return "FAILED", (f"{bu['label']} failed (exit {brc}) on main plus this change alone: the change does not get its "
+                                      f"ticket. Log: {blog}. If the same check fails on plain main too, that is main's to fix "
+                                      "first; say so to the owner rather than joining with --no-ticket.")
+                idx += 2
                 continue
             unit["no_renew"] = True   # there is no lock here
             log = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', key)[:60].strip('-')}.log"
@@ -4540,6 +4590,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             elif _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, key, secs=secs, by=holder):
                 say(f"[preflight] note: {label} passed, but this pass is not kept for a batch to reuse (the trees are not "
                     "as they were when it started: a check wrote into them; or a gate is set aside on this PC)")
+            idx += 1
         ticket = {"v": STORE_V, "app": str((parts.get("app") or {}).get("sha") or ""), "site": str((parts.get("site") or {}).get("sha") or ""),
                   "main": main, "mainShell": base_ver, "key": tkey, "trees": trees, "units": ran, "level": level,
                   "gates": cleaned_gates, "at": RL._iso(RL._now()), "by": holder, "pc": socket.gethostname()}
@@ -4702,6 +4753,97 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
         except OSError:
             pass
         return -2
+
+
+_ORIG_LEAD_EXEC = _lead_exec
+
+
+def _parallel_main_lanes() -> int:
+    if _lead_exec is not _ORIG_LEAD_EXEC and os.environ.get(BL.BROWSER_LANES_FORCE_ENV) != "1":
+        return 1
+    return BL.browser_lanes()
+
+
+def _run_main_pair_lanes(
+    pair_units: list[dict],
+    logs_pair: list[Path],
+    env: dict,
+    cwd: Path,
+    app: Path,
+    *,
+    retries: int,
+    label_prefix: str,
+    tag_prefix: str,
+    say,
+    renew_cb=None,
+    rename_on_retry: bool = False,
+) -> tuple[list[dict], float]:
+    """Run main:desktop and main:mobile concurrently across 2 browser lanes under one held PC browser slot."""
+    t_pair = time.monotonic()
+    pair_stop = threading.Event()
+    pair_retry_lock = threading.Lock()
+    say_lock = threading.Lock()
+    try:
+        with BL.hold_browser_lanes(
+            app,
+            lanes=2,
+            label=f"{label_prefix}: verify_mfg.mjs desktop + mobile (2 lanes)",
+            base_env=env,
+            on_wait_tick=renew_cb,
+            log_fn=lambda msg: say(msg),
+        ) as lane_pool:
+            def run_one(u: dict, u_log: Path) -> dict:
+                u_copy = {**u, "no_renew": True}
+                with lane_pool.checkout() as lane_env:
+                    u_env = {**env, **lane_env} if lane_env else env
+                    t0 = time.monotonic()
+                    tries = 1
+                    stopped_early = False
+                    rc = _lead_exec(u_copy, u_log, u_env, cwd)
+                    while rc != 0 and u_copy.get("retry") and tries <= retries:
+                        if pair_stop.is_set():
+                            stopped_early = True
+                            break
+                        with pair_retry_lock:
+                            if pair_stop.is_set():
+                                stopped_early = True
+                                break
+                            with say_lock:
+                                say(f"[{tag_prefix}] {u_copy['label']}: failed (exit {rc}); running it again ({tries} of {retries})")
+                            if rename_on_retry:
+                                try:
+                                    u_log.replace(u_log.with_name(u_log.stem + f".try{tries}.log"))
+                                except OSError:
+                                    pass
+                            tries += 1
+                            rc = _lead_exec(u_copy, u_log, u_env, cwd)
+                            if rc != 0 and tries > retries:
+                                pair_stop.set()
+                    if rc != 0 and not stopped_early:
+                        pair_stop.set()
+                    return {
+                        "unit": u,
+                        "log": u_log,
+                        "rc": rc,
+                        "secs": round(time.monotonic() - t0, 1),
+                        "tries": tries,
+                        "stopped_early": stopped_early,
+                    }
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(run_one, u, lg) for u, lg in zip(pair_units, logs_pair)]
+                pending = set(futs)
+                while pending:
+                    _done, pending = concurrent.futures.wait(pending, timeout=0.5)
+                    if renew_cb is not None:
+                        renew_cb()
+            return [f.result() for f in futs], round(max(0.0, time.monotonic() - t_pair), 1)
+    except BL.BrowserSlotError as exc:
+        try:
+            logs_pair[0].write_text(f"browser slot failed: {exc}\n", encoding="utf-8")
+        except OSError:
+            pass
+        return [{"unit": pair_units[0], "log": logs_pair[0], "rc": 1, "secs": 0.0, "tries": 1, "stopped_early": False}], 0.0
 
 
 def _lead_commit(cwd: Path, app: Path, batch: dict) -> tuple[bool, str]:
@@ -4908,10 +5050,24 @@ def _probe_first(units: list[dict], probe: dict) -> list[dict]:
     return sorted(units, key=lambda u: u["key"] != sig)  # stable: everything else keeps its order
 
 
-def _step_minutes(secs: dict) -> str:
+def _main_pair_saved(secs: dict, main_pair_wall_secs: float | None) -> float:
+    if (
+        isinstance(main_pair_wall_secs, (int, float))
+        and not isinstance(main_pair_wall_secs, bool)
+        and "main:desktop" in secs
+        and "main:mobile" in secs
+    ):
+        return max(0.0, float(secs["main:desktop"]) + float(secs["main:mobile"]) - float(main_pair_wall_secs))
+    return 0.0
+
+
+def _step_minutes(secs: dict, main_pair_wall_secs: float | None = None) -> str:
     by: dict[str, float] = {}
     for key, v in secs.items():
         by[key.split(":")[0]] = by.get(key.split(":")[0], 0.0) + float(v)
+    saved = _main_pair_saved(secs, main_pair_wall_secs)
+    if saved > 0 and "main" in by:
+        by["main"] = max(0.0, by["main"] - saved)
     return ", ".join(f"{step} {by[step] / 60:.1f}" for step in LEAD_STEPS if step in by)
 
 
@@ -5042,6 +5198,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         for u in units:
             if LEAD_STEPS.index(u["step"]) >= first:
                 secs_map.pop(u["key"], None)
+        if first <= LEAD_STEPS.index("main"):
+            st.pop("mainPairWallSecs", None)
         if first <= LEAD_STEPS.index("sync") or "sync" not in prev_done:
             st["syncTiers"] = {}
             st["gateSecsTop"] = {}
@@ -5097,13 +5255,93 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     say(f"[lead] batch {name}: {len(ids)} change{'s' if len(ids) != 1 else ''}, {len(units)} steps"
         + (f" ({len(st['done'])} done earlier)" if st["done"] else "") + f"; logs in {logs}")
 
-    for i, unit in enumerate(units, 1):
+    idx = 0
+    while idx < len(units):
+        i = idx + 1
+        unit = units[idx]
         key, label = unit["key"], unit["label"]
         if key in st["done"]:
+            idx += 1
             continue
         batch, lock = _leading(cwd)  # still this batch's lock? (raises when it was lost or taken over)
         if key not in ("done", "push:app", "push:site") and RL.minutes_left(lock) < RL.DEFAULT_TTL_MIN - 10:
             RL.renew(cwd, quiet=True)
+        if (
+            key == "main:desktop"
+            and not unit.get("probe_gate")
+            and idx + 1 < len(units)
+            and units[idx + 1]["key"] == "main:mobile"
+            and units[idx + 1]["key"] not in st["done"]
+            and not units[idx + 1].get("probe_gate")
+            and _parallel_main_lanes() >= 2
+        ):
+            u_d, u_m = unit, units[idx + 1]
+            log_d = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u_d['key'])[:60].strip('-')}.log"
+            log_m = logs / f"{tag}-{i + 1:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u_m['key'])[:60].strip('-')}.log"
+            last_renew = [time.monotonic()]
+
+            def _renew_pair_lock() -> None:
+                if time.monotonic() - last_renew[0] >= LEAD_RENEW_S:
+                    last_renew[0] = time.monotonic()
+                    try:
+                        RL.renew(cwd, quiet=True)
+                    except RL.LockError as exc:
+                        say(f"[lead] WARN: the release lock was not renewed: {str(exc).splitlines()[0]}")
+
+            res_list, pair_wall_secs = _run_main_pair_lanes(
+                [u_d, u_m], [log_d, log_m], env, cwd, app,
+                retries=retries, label_prefix=f"batch {name}", tag_prefix="lead",
+                say=say, renew_cb=_renew_pair_lock, rename_on_retry=True,
+            )
+            asked = str((batch.get("probe") or {}).get("sig") or "")
+            for res in res_list:
+                if res["rc"] != 0:
+                    continue
+                ru, rsecs, rtries = res["unit"], res["secs"], res["tries"]
+                rk, rlabel = ru["key"], ru["label"]
+                st["done"].append(rk)
+                st["secs"][rk] = rsecs
+                if tkey and ru["step"] in PASS_STEPS and not ru.get("probe_gate") and not ru.get("gates_reused"):
+                    if not _keep_pass(cwd, app, tkey, trees, rk, secs=rsecs, by=str(batch.get("holder") or holder or "")) and not pass_note:
+                        pass_note = "said"
+                        say(f"[lead] note: {rlabel} is not kept as a pass (the trees are not as they were when the batch started, "
+                            "or a gate is set aside on this PC)")
+                _write_local_json(cwd, LEAD_FILE, st)
+                say(f"[lead] PASS {rlabel} ({rsecs:.0f}s{', on try ' + str(rtries) if rtries > 1 else ''})")
+                if bool(asked) and rk == asked and (batch.get("probe") or {}).get("peeled"):
+                    if rtries > 1:
+                        batch["probe"]["confirmed"] = False
+                    _probe_answered(cwd, batch, say)
+            bad = next(
+                (r for r in res_list if r["rc"] != 0 and not r["stopped_early"]),
+                next((r for r in res_list if r["rc"] != 0), None),
+            )
+            if bad is not None:
+                bu, blog, brc, bsecs = bad["unit"], bad["log"], bad["rc"], bad["secs"]
+                bk, blabel = bu["key"], bu["label"]
+                bnote = f"exit {brc}" + (" (over its time limit)" if brc == -9 else "")
+                bno_start = brc == -2  # noqa: PLR2004
+                st.get("secs", {}).pop(bk, None)
+                tail = []
+                if blog.is_file():
+                    tail = [ln for ln in blog.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()][-30:]
+                say(f"[lead] FAIL {blabel} ({bnote}; {bsecs:.0f}s)" + (f"  log: {blog}" if tail else ""))
+                for ln in tail:
+                    say("   | " + ln[:230])
+                st.setdefault("failed", []).append({"key": bk, "note": bnote, "at": RL._iso(RL._now())})
+                _write_local_json(cwd, LEAD_FILE, st)
+                _log_event("failed", batch, step=bu["step"], key=bk, note=bnote, secs=round(bsecs, 1), ids=ids)
+                left = RL.minutes_left(RL.read_remote_lock(cwd)[1])
+                return end("FAILED", (f"batch {name} stopped at step {bu['step']}: {blabel} ({bnote}). The release lock is still "
+                                      f"this worktree's ({left:.0f} min left). Fix it, or leave out the change that broke it "
+                                      f'(python build/release_batch.py drop <entry> --reason "<gate>" --reset), then run lead again: '
+                                      "it carries on from here. Giving up: python build/release_batch.py abort."),
+                           step=bu["step"], key=bk, log=str(blog), version=shell, entries=ids,
+                           culprit_id="", no_start=bno_start)
+            st["mainPairWallSecs"] = pair_wall_secs
+            _write_local_json(cwd, LEAD_FILE, st)
+            idx += 2
+            continue
         t0 = time.monotonic()
         log = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', key)[:60].strip('-')}.log"
         ok, note, tries, no_start = True, "", 1, False
@@ -5243,15 +5481,20 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 if tries > 1:  # it failed here too before it passed: this pass singles nobody out
                     batch["probe"]["confirmed"] = False
                 _probe_answered(cwd, batch, say)  # the check that failed passes without the changes set aside
+        idx += 1
 
     _write_local_json(cwd, LEAD_FILE, None)
-    total = sum(float(v) for v in st["secs"].values())
-    steps = _step_minutes(st["secs"])
+    pair_wall = st.get("mainPairWallSecs")
+    pair_saved = _main_pair_saved(st["secs"], pair_wall)
+    total = max(0.0, sum(float(v) for v in st["secs"].values()) - pair_saved)
+    steps = _step_minutes(st["secs"], pair_wall)
     rec = {"at": RL._iso(RL._now()), "version": shell, "holder": batch.get("holder"), "pc": socket.gethostname(),
            "changes": len(ids), "cap": batch.get("cap"), "leftOut": len(batch.get("left_out") or []),
            "secs": st["secs"], "totalSecs": round(total, 1),
            "syncTiers": st.get("syncTiers") or {}, "gateSecsTop": st.get("gateSecsTop") or {},
            "startedAt": st.get("startedAt"), "byHand": st.get("byHand", "")}
+    if isinstance(pair_wall, (int, float)) and not isinstance(pair_wall, bool):
+        rec["mainPairWallSecs"] = round(float(pair_wall), 1)
     for note_key in ("flakyGates", "setAsideGates", "reused", "keptGates"):
         if st.get(note_key):
             rec[note_key] = st[note_key]

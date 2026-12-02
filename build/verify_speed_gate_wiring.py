@@ -276,7 +276,7 @@ try:
                 p_err.getvalue().strip()[-160:],
             )
 
-            # Tier concurrency caps: light_browser <= min(2, jobs) and slot == 1
+            # Tier concurrency caps: light_browser <= min(2, jobs) and slot <= browser_lanes(jobs)
             seen_workers = []
             real_tpe = sa.concurrent.futures.ThreadPoolExecutor
 
@@ -286,6 +286,7 @@ try:
                     super().__init__(max_workers=max_workers, *a, **kw)
 
             os.environ[sa.SYNC_JOBS_ENV] = "6"
+            saved_lanes = os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
             sa.RELEASE_GATES[:] = [
                 ("isabi-app", "build/t_unit.py", "python"),
                 ("isabi-app", "build/t_unit.py", "python"),
@@ -300,12 +301,21 @@ try:
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
                     sa.run_release_gates()
+                os.environ[sa.BL.BROWSER_LANES_ENV] = "1"
+                seen_serial = list(seen_workers)
+                seen_workers.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sa.run_release_gates()
             finally:
                 sa.concurrent.futures.ThreadPoolExecutor = real_tpe
+                if saved_lanes is None:
+                    os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
+                else:
+                    os.environ[sa.BL.BROWSER_LANES_ENV] = saved_lanes
             check(
-                seen_workers == [2, 2],
-                "7 ThreadPoolExecutor caps unit=min(6,2) and light_browser=min(2,3)=2 while slot runs serial",
-                repr(seen_workers),
+                seen_serial == [2, 2, 2] and seen_workers == [2, 2],
+                "7 ThreadPoolExecutor caps unit=2, light_browser=2, and slot=2 by default while ISABI_BROWSER_LANES=1 runs slot serial",
+                repr({"default": seen_serial, "lanes_1": seen_workers}),
             )
         finally:
             sa.RELEASE_GATES[:] = orig_gates

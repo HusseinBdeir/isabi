@@ -1,0 +1,751 @@
+"""verify_browser_lanes.py - 2-lane browser-slot pool for sync_app.py and release_batch.py.
+
+Verifies:
+  1. _browser_lanes.browser_lanes() env parsing, clamping, and max_jobs cap.
+  2. Real Node + _browser_slot.mjs (and self-contained CI fallback fixture) concurrency:
+     - 2 child gates run concurrently on isolated lane-0.lock / lane-1.lock
+     - a 3rd child gate queues on a free lane (max_active == 2)
+     - an outside contender on the outer PC lock waits until the entire lane pool exits
+     - leader priority / .leader mark works on the outer lock
+     - on_wait_tick fires while queued behind an external outer-lock holder
+     - mid-pool holder exit degrades safely to {} (no unserialized child run)
+     - stale isabi-browser-lanes-* temp dirs with dead owner PIDs are pruned cleanly
+  3. sync_app.py overlaps slot gates + verify_speed_budget.mjs --checks-only in one 2-worker pool,
+     LPT-schedules SPEED_GATE first, never retries SPEED_GATE while retrying isolatable slot gates,
+     prefers isolatable slot failures over SPEED_GATE in failedGate, records syncTiers["slot"] and
+     syncTiers["speed"], and respects ISABI_BROWSER_LANES=1, --skip-speed-gate, --skip-release-gates,
+     and --gates-passed.
+  4. release_batch.py runs main:desktop + main:mobile concurrently across 2 browser lanes in both
+     lead and preflight, keeps lock renewal single-threaded on the main thread (no_renew=True),
+     deducts overlap in totalSecs / _step_minutes via mainPairWallSecs, preserves passing halves on
+     partial failure across resumes, and rejects clean passes for both parallel suites if either
+     writes into the working trees.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+BUILD = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(BUILD))
+
+import _browser_lanes as BL  # noqa: E402
+import gates_set_aside as gsa  # noqa: E402
+import release_batch as RB  # noqa: E402
+import release_lock as RL  # noqa: E402
+import sync_app as sa  # noqa: E402
+import verify_release_batch as V  # noqa: E402
+
+passed = 0
+failed = 0
+
+
+def check(ok: bool, name: str, detail: str = "") -> None:
+    global passed, failed
+    if ok:
+        passed += 1
+        print(f"ok   {name}")
+    else:
+        failed += 1
+        print(f"FAIL {name}{' - ' + detail if detail else ''}")
+
+
+_FALLBACK_SLOT_MJS = """import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+export async function acquireBrowserSlot(opts = {}) {
+  const bypassed = ['off', '0', 'false'].includes(String(process.env.ISABI_BROWSER_SLOT || '').trim().toLowerCase());
+  const lockFile = path.resolve(opts.lockFile || process.env.ISABI_BROWSER_SLOT_FILE || path.join(os.homedir(), '.theo', 'isabi-browser-suite.lock'));
+  if (bypassed) return { acquired: false, bypassed: true, waitedMs: 0, token: '', lockFile, releaseSync() {} };
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  const waitMs = Number(opts.waitMs ?? process.env.ISABI_BROWSER_SLOT_WAIT_MS ?? 10000);
+  const pollMs = Number(opts.pollMs ?? 25);
+  const label = String(opts.label || 'slot');
+  const start = Date.now();
+  const token = crypto.randomUUID();
+  const isLeader = String(process.env.ISABI_BROWSER_SLOT_PRIORITY || '').toLowerCase() === 'leader';
+  const leaderMark = `${lockFile}.leader`;
+  let logged = false;
+  while (true) {
+    let defer = false;
+    try {
+      const m = JSON.parse(fs.readFileSync(leaderMark, 'utf8'));
+      if (m && m.token && m.kind === 'waiting' && !isLeader) defer = true;
+    } catch (_) {}
+    if (!defer) {
+      try {
+        const fd = fs.openSync(lockFile, 'wx');
+        fs.writeFileSync(fd, JSON.stringify({ token, pid: process.pid, label, leader: isLeader }), 'utf8');
+        fs.closeSync(fd);
+        try {
+          const m = JSON.parse(fs.readFileSync(leaderMark, 'utf8'));
+          if (m && m.pid === process.pid) fs.unlinkSync(leaderMark);
+        } catch (_) {}
+        let released = false;
+        const releaseSync = () => {
+          if (released) return;
+          released = true;
+          try {
+            const cur = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+            if (cur && cur.token === token) fs.unlinkSync(lockFile);
+          } catch (_) {}
+        };
+        process.once('exit', releaseSync);
+        return { acquired: true, bypassed: false, waitedMs: Date.now() - start, token, lockFile, releaseSync };
+      } catch (err) {
+        if (!err || err.code !== 'EEXIST') throw err;
+      }
+    }
+    if (isLeader) {
+      try { fs.writeFileSync(leaderMark, JSON.stringify({ kind: 'waiting', token, pid: process.pid, label }), 'utf8'); } catch (_) {}
+    }
+    if (!logged && opts.log) {
+      logged = true;
+      opts.log(`[browser-slot] Waiting for active browser suite (${lockFile})`);
+    }
+    if (Date.now() - start >= waitMs) {
+      try {
+        const m = JSON.parse(fs.readFileSync(leaderMark, 'utf8'));
+        if (m && m.token === token) fs.unlinkSync(leaderMark);
+      } catch (_) {}
+      throw new Error(`Timed out waiting for browser-suite slot ${lockFile}`);
+    }
+    await new Promise(r => setTimeout(r, pollMs));
+  }
+}
+"""
+
+
+def _run_node_slot_tests(tmp: pathlib.Path, node_exe: str, node_env: dict[str, str], slot_mjs: pathlib.Path, tag: str) -> None:
+    """Exercise hold_browser_lanes + checkout() against a real _browser_slot.mjs module."""
+    outer_lock = tmp / f"outer-{tag}.lock"
+    events_log = tmp / f"events-{tag}.log"
+    child_code = (
+        f"import {{ acquireBrowserSlot }} from {json.dumps(slot_mjs.resolve().as_uri())};\n"
+        f"import fs from 'node:fs';\n"
+        f"const id = process.env.TEST_CHILD_ID;\n"
+        f"const hold = Number(process.env.TEST_HOLD_MS || 220);\n"
+        f"const slot = await acquireBrowserSlot({{ label: 'child-' + id, pollMs: 20, waitMs: 15000 }});\n"
+        f"fs.appendFileSync({json.dumps(str(events_log))}, JSON.stringify({{ id, ev: 'start', t: Date.now(), lock: slot.lockFile }}) + '\\n');\n"
+        f"await new Promise(r => setTimeout(r, hold));\n"
+        f"fs.appendFileSync({json.dumps(str(events_log))}, JSON.stringify({{ id, ev: 'end', t: Date.now(), lock: slot.lockFile }}) + '\\n');\n"
+        f"slot.releaseSync();\n"
+    )
+    base = {
+        **node_env,
+        "ISABI_BROWSER_SLOT_FILE": str(outer_lock),
+        "ISABI_BROWSER_SLOT_WAIT_MS": "15000",
+        "ISABI_BROWSER_SLOT_PRIORITY": "off",
+    }
+    base.pop("ISABI_BROWSER_SLOT", None)
+
+    def spawn_child(cid: str, env_over: dict[str, str], hold_ms: int = 220) -> subprocess.CompletedProcess:
+        cenv = {**base, **env_over, "TEST_CHILD_ID": cid, "TEST_HOLD_MS": str(hold_ms)}
+        return subprocess.run(
+            [node_exe, "--input-type=module", "-e", child_code],
+            cwd=str(tmp),
+            env=cenv,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+
+    # 2a. 2 concurrent children overlap, 3rd child waits for a free lane, outside contender waits for pool end
+    with BL.hold_browser_lanes(
+        tmp, lanes=2, label=f"pool-{tag}", base_env=base,
+        slot_mjs_override=slot_mjs, log_fn=None, node_runtime_fn=lambda: (node_exe, node_env),
+    ) as pool:
+        check(pool.active and outer_lock.is_file(), f"2a-{tag} outer lock acquired while pool is active")
+        lane_dir = pathlib.Path(os.path.dirname(pool._queue.queue[0]))
+        check((lane_dir / "owner.json").is_file(), f"2a-{tag} lane dir records owner.json")
+
+        out_res: list[subprocess.CompletedProcess] = []
+
+        def run_pooled(cid: str) -> None:
+            with pool.checkout() as lane_env:
+                out_res.append(spawn_child(cid, lane_env, hold_ms=260))
+
+        def run_outside() -> None:
+            out_res.append(spawn_child("outside", {}, hold_ms=40))
+
+        threads = [
+            threading.Thread(target=run_pooled, args=("c1",)),
+            threading.Thread(target=run_pooled, args=("c2",)),
+            threading.Thread(target=run_pooled, args=("c3",)),
+        ]
+        for th in threads:
+            th.start()
+        time.sleep(0.12)
+        t_out = threading.Thread(target=run_outside)
+        t_out.start()
+        for th in threads:
+            th.join(timeout=30)
+
+    t_out.join(timeout=30)
+    check(not outer_lock.exists(), f"2a-{tag} outer lock is released when pool exits")
+    check(not lane_dir.exists(), f"2a-{tag} lane temp dir is cleaned up on pool exit")
+    check(len(out_res) == 4 and all(r.returncode == 0 for r in out_res), f"2a-{tag} all 4 Node children exited 0", repr([r.returncode for r in out_res]))
+
+    evs = [json.loads(ln) for ln in events_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    starts = {e["id"]: e["t"] for e in evs if e["ev"] == "start"}
+    ends = {e["id"]: e["t"] for e in evs if e["ev"] == "end"}
+    locks = {e["id"]: e["lock"] for e in evs if e["ev"] == "start"}
+    active = 0
+    max_active_pooled = 0
+    for e in sorted(evs, key=lambda x: (x["t"], 0 if x["ev"] == "end" else 1)):
+        if e["id"] == "outside":
+            continue
+        active += 1 if e["ev"] == "start" else -1
+        max_active_pooled = max(max_active_pooled, active)
+    pooled_max_end = max(ends[k] for k in ("c1", "c2", "c3"))
+    check(max_active_pooled == 2, f"2a-{tag} 2 children overlap and 3rd waits (max_active == 2)", f"max_active={max_active_pooled} locks={locks}")
+    check(starts["outside"] >= pooled_max_end - 25, f"2a-{tag} outside contender waits until entire pool releases", repr({"outside_start": starts["outside"], "pooled_end": pooled_max_end}))
+
+    # 2b. on_wait_tick + leader priority when outer lock is held by a non-leader
+    ext_ready = tmp / f"ext-ready-{tag}"
+    ext_code = (
+        f"import {{ acquireBrowserSlot }} from {json.dumps(slot_mjs.resolve().as_uri())};\n"
+        f"import fs from 'node:fs';\n"
+        f"const slot = await acquireBrowserSlot({{ label: 'blocker', pollMs: 20, waitMs: 10000 }});\n"
+        f"fs.writeFileSync({json.dumps(str(ext_ready))}, '1');\n"
+        f"await new Promise(r => setTimeout(r, 900));\n"
+        f"slot.releaseSync();\n"
+    )
+    ext_proc = subprocess.Popen(
+        [node_exe, "--input-type=module", "-e", ext_code],
+        cwd=str(tmp), env=base, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+    )
+    try:
+        for _ in range(100):
+            if ext_ready.is_file():
+                break
+            time.sleep(0.03)
+        ticks = [0]
+        logs_seen: list[str] = []
+        leader_env = {**base, "ISABI_BROWSER_SLOT_PRIORITY": "leader", "ISABI_RELEASE_HOLDER": "driver"}
+        with BL.hold_browser_lanes(
+            tmp, lanes=2, label=f"leader-pool-{tag}", base_env=leader_env,
+            on_wait_tick=lambda: ticks.__setitem__(0, ticks[0] + 1),
+            log_fn=logs_seen.append, slot_mjs_override=slot_mjs, node_runtime_fn=lambda: (node_exe, node_env),
+        ) as pool2:
+            check(pool2.active and ticks[0] >= 1, f"2b-{tag} on_wait_tick fired while waiting for outer lock", f"ticks={ticks[0]}")
+            check(any("Waiting for active browser suite" in ln for ln in logs_seen), f"2b-{tag} waiting log forwarded from holder", repr(logs_seen))
+    finally:
+        ext_proc.wait(timeout=15)
+
+    # 2c. Holder crash mid-pool falls back cleanly to {} (outer lock) rather than leaving child unserialized
+    crash_env = {**base, "ISABI_BROWSER_SLOT_FILE": str(tmp / f"outer-crash-{tag}.lock")}
+    with BL.hold_browser_lanes(
+        tmp, lanes=2, label=f"crash-{tag}", base_env=crash_env,
+        slot_mjs_override=slot_mjs, log_fn=None, node_runtime_fn=lambda: (node_exe, node_env),
+    ) as pool3:
+        assert pool3._holder_proc is not None
+        pool3._holder_proc.kill()
+        pool3._holder_proc.wait(timeout=5)
+        with pool3.checkout() as fallen_back:
+            check(fallen_back == {}, f"2c-{tag} dead holder mid-pool returns empty env so child queues on outer lock", repr(fallen_back))
+
+
+def _test_sync_app_overlap(tmp: pathlib.Path) -> None:
+    td = tmp / "sync-overlap"
+    app_td = td / "isabi-app"
+    (app_td / "build").mkdir(parents=True)
+    (app_td / "js").mkdir(parents=True)
+    for fname in ("sw.js", "index.html", "manifest.json", "js/app.js"):
+        (app_td / fname).write_text("// x\n", encoding="utf-8")
+    g_slot1 = "build/verify_t_slot1.mjs"
+    g_slot2 = "build/verify_t_slot2.mjs"
+    for rel in (g_slot1, g_slot2, "build/verify_speed_budget.mjs"):
+        (app_td / rel).write_text("await acquireBrowserSlot();\n", encoding="utf-8")
+
+    hints_path = td / "hints.json"
+    hints_path.write_text(json.dumps({
+        f"isabi-app/{g_slot1}": 40.0,
+        f"isabi-app/{g_slot2}": 15.0,
+    }), encoding="utf-8")
+    tel_out = td / "sync-tel.json"
+    aside_f = td / "aside.json"
+
+    orig = {
+        "APP_SRC_ROOT": sa.APP_SRC_ROOT,
+        "APP_OUT": sa.APP_OUT,
+        "ISABI_ROOT": sa.ISABI_ROOT,
+        "RELEASE_GATES": list(sa.RELEASE_GATES),
+        "sub_run": sa.subprocess.run,
+        "node_rt": sa._node_runtime,
+        "verify_shell": sa.verify_shell_version_parity,
+        "verify_seed": sa.verify_seed_manifest_parity,
+        "rederive": sa.rederive_deployed_shell_ver,
+        "write_ver": sa.write_deployed_shell_ver,
+        "hold": BL.hold_browser_lanes,
+    }
+    env_keys = (
+        sa.GATE_TIMINGS_CACHE_ENV, sa.SYNC_TELEMETRY_ENV, sa.SYNC_JOBS_ENV,
+        BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, gsa.SET_ASIDE_PATH_ENV, sa.GATE_RETRY_ENV,
+    )
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        os.environ[sa.GATE_TIMINGS_CACHE_ENV] = str(hints_path)
+        os.environ[sa.SYNC_TELEMETRY_ENV] = str(tel_out)
+        os.environ[sa.SYNC_JOBS_ENV] = "4"
+        os.environ[BL.BROWSER_LANES_FORCE_ENV] = "1"
+        os.environ[gsa.SET_ASIDE_PATH_ENV] = str(aside_f)
+        os.environ.pop(BL.BROWSER_LANES_ENV, None)
+        os.environ.pop(sa.GATE_RETRY_ENV, None)
+
+        sa.APP_SRC_ROOT = str(app_td)
+        sa.APP_OUT = str(td / "isabi" / "app")
+        sa.ISABI_ROOT = str(td / "isabi")
+        (td / "isabi" / "js").mkdir(parents=True, exist_ok=True)
+        sa.verify_shell_version_parity = lambda: "19.6.999"
+        sa.verify_seed_manifest_parity = lambda *_a, **_k: {"coreHash": "c", "recordsHash": "r", "industriesHash": "i"}
+        sa.rederive_deployed_shell_ver = lambda: ("19.6.999", False)
+        sa.write_deployed_shell_ver = lambda _v: False
+        sa._node_runtime = lambda: (sys.executable, dict(os.environ))
+        sa.RELEASE_GATES[:] = [("isabi-app", g_slot1, "node"), ("isabi-app", g_slot2, "node")]
+
+        # Fake holder_proc with poll() == None so checkout() issues isolated lane files cleanly
+        class _AliveProc:
+            def poll(self):
+                return None
+
+        @contextlib.contextmanager
+        def fake_hold_alive(*_a, lanes=2, **_kw):
+            yield BL.BrowserLanePool(active=True, lane_files=[str(td / f"lane-{i}.lock") for i in range(lanes)], holder_proc=_AliveProc())
+
+        BL.hold_browser_lanes = fake_hold_alive
+
+        # 3a. Concurrent overlap, LPT order (SPEED_GATE first even when cached hint is tiny), distinct lane files
+        hints_path.write_text(json.dumps({
+            "isabi-app/build/verify_speed_budget.mjs": 1.2,
+            f"isabi-app/{g_slot1}": 40.0,
+            f"isabi-app/{g_slot2}": 15.0,
+        }), encoding="utf-8")
+        start_order: list[str] = []
+        seen_lanes: list[str] = []
+        call_counts: dict[str, int] = {}
+        lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=5)
+
+        def concurrent_run(cmd, **kw):
+            name = os.path.basename(str(cmd[1]))
+            lane = (kw.get("env") or {}).get("ISABI_BROWSER_SLOT_FILE", "")
+            with lock:
+                start_order.append(name)
+                seen_lanes.append(lane)
+                call_counts[name] = call_counts.get(name, 0) + 1
+            if name in ("verify_speed_budget.mjs", "verify_t_slot1.mjs"):
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+            return subprocess.CompletedProcess(cmd, 0, "PASSED: ok\n", "")
+
+        sa.subprocess.run = concurrent_run
+        out_3a = io.StringIO()
+        with contextlib.redirect_stdout(out_3a):
+            sa.sync_command_app(skip_i18n_audit=True)
+        tel_3a = json.loads(tel_out.read_text(encoding="utf-8"))
+        check(
+            set(start_order[:2]) == {"verify_speed_budget.mjs", "verify_t_slot1.mjs"}
+            and start_order[2] == "verify_t_slot2.mjs"
+            and call_counts.get("verify_speed_budget.mjs") == 1,
+            "3a sync_command_app overlaps SPEED_GATE + slowest slot gate via LPT and runs SPEED_GATE once",
+            repr({"order": start_order, "counts": call_counts}),
+        )
+        check(
+            len({os.path.basename(x) for x in seen_lanes if x}) == 2
+            and "slot" in (tel_3a.get("syncTiers") or {}) and "speed" in (tel_3a.get("syncTiers") or {}),
+            "3a workers receive 2 distinct lane lockfiles and telemetry records both slot and speed tiers",
+            repr({"lanes": seen_lanes, "tiers": tel_3a.get("syncTiers")}),
+        )
+
+        # 3b. SPEED_GATE is never retried, slot gate retries once; isolatable slot gate wins failedGate
+        call_counts.clear()
+        tel_out.unlink(missing_ok=True)
+        sa._reset_gate_passes()
+        hints_path.write_text(json.dumps({
+            "isabi-app/build/verify_speed_budget.mjs": 540.0,
+            f"isabi-app/{g_slot1}": 350.0,
+            f"isabi-app/{g_slot2}": 50.0,
+        }), encoding="utf-8")
+        barrier_3b = threading.Barrier(2, timeout=5)
+
+        def both_fail(cmd, **kw):
+            name = os.path.basename(str(cmd[1]))
+            with lock:
+                n = call_counts.get(name, 0) + 1
+                call_counts[name] = n
+            if name in ("verify_speed_budget.mjs", "verify_t_slot1.mjs"):
+                if n == 1:
+                    try:
+                        barrier_3b.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                    if name == "verify_speed_budget.mjs":
+                        time.sleep(0.15)
+                return subprocess.CompletedProcess(cmd, 1, "FAIL in " + name + "\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "PASSED: ok\n", "")
+
+        sa.subprocess.run = both_fail
+        tel_3b: dict = {"syncTiers": {}, "gateSecs": {}}
+        stopped_3b = False
+        err_3b = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_3b):
+            try:
+                sa.run_release_gates(sync_in_progress=True, telemetry=tel_3b, overlap_speed_gate=True)
+            except SystemExit:
+                stopped_3b = True
+        check(
+            stopped_3b
+            and call_counts.get("verify_speed_budget.mjs") == 1
+            and call_counts.get("verify_t_slot1.mjs") == 2
+            and tel_3b.get("failedGate") == f"isabi-app/{g_slot1}",
+            "3b SPEED_GATE runs once (never retried), slot gate retries once, and isolatable slot gate wins failedGate",
+            repr({"counts": call_counts, "failedGate": tel_3b.get("failedGate")}),
+        )
+
+        # 3c. ISABI_BROWSER_LANES=1 runs slot gates and SPEED_GATE serially without opening hold_browser_lanes
+        os.environ[BL.BROWSER_LANES_ENV] = "1"
+        hold_called = [0]
+
+        @contextlib.contextmanager
+        def spy_hold(*_a, **_kw):
+            hold_called[0] += 1
+            yield BL.BrowserLanePool(active=False)
+
+        BL.hold_browser_lanes = spy_hold
+        seen_lanes.clear()
+        sa.subprocess.run = lambda cmd, **kw: (seen_lanes.append((kw.get("env") or {}).get("ISABI_BROWSER_SLOT_FILE", "")), subprocess.CompletedProcess(cmd, 0, "PASSED: ok\n", ""))[1]
+        with contextlib.redirect_stdout(io.StringIO()):
+            sa.sync_command_app(skip_i18n_audit=True)
+        check(
+            hold_called[0] == 0 and all(x == "" for x in seen_lanes),
+            "3c ISABI_BROWSER_LANES=1 skips lane holder and runs browser gates serially",
+            repr({"hold_called": hold_called[0], "lanes": seen_lanes}),
+        )
+
+        # 3d. --skip-speed-gate and --gates-passed skip SPEED_GATE inside slot
+        os.environ.pop(BL.BROWSER_LANES_ENV, None)
+        BL.hold_browser_lanes = fake_hold_alive
+        ran_names: list[str] = []
+        sa.subprocess.run = lambda cmd, **kw: (ran_names.append(os.path.basename(str(cmd[1]))), subprocess.CompletedProcess(cmd, 0, "PASSED: ok\n", ""))[1]
+        out_skip = io.StringIO()
+        with contextlib.redirect_stdout(out_skip):
+            sa.sync_command_app(skip_i18n_audit=True, skip_speed_gate="checked by hand")
+        check(
+            "verify_speed_budget.mjs" not in ran_names and "SKIPPED: checked by hand" in out_skip.getvalue(),
+            "3d --skip-speed-gate keeps SPEED_GATE out of overlapped slot tier and prints skip reason",
+            repr(ran_names),
+        )
+        ran_names.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            sa.sync_command_app(skip_i18n_audit=True, gates_passed="passed on these trees")
+        check("verify_speed_budget.mjs" not in ran_names and g_slot1.split("/")[-1] not in ran_names,
+              "3d --gates-passed runs neither RELEASE_GATES nor SPEED_GATE", repr(ran_names))
+    finally:
+        BL.hold_browser_lanes = orig["hold"]
+        sa.APP_SRC_ROOT = orig["APP_SRC_ROOT"]
+        sa.APP_OUT = orig["APP_OUT"]
+        sa.ISABI_ROOT = orig["ISABI_ROOT"]
+        sa.RELEASE_GATES[:] = orig["RELEASE_GATES"]
+        sa.subprocess.run = orig["sub_run"]
+        sa._node_runtime = orig["node_rt"]
+        sa.verify_shell_version_parity = orig["verify_shell"]
+        sa.verify_seed_manifest_parity = orig["verify_seed"]
+        sa.rederive_deployed_shell_ver = orig["rederive"]
+        sa.write_deployed_shell_ver = orig["write_ver"]
+        sa._reset_gate_passes()
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
+    """Test 2-lane main:desktop + main:mobile in release_batch.py lead and preflight."""
+    bt = tmp / "rb-lanes"
+    bt.mkdir()
+    saved_env = {k: os.environ.get(k) for k in (
+        "ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.BATCH_LOG_ENV,
+        RB.LEAD_RESULT_ENV, RB.SYNC_TELEMETRY_ENV, RB.RELEASE_LOG_ENV, RB.PASSES_ENV, RB.TICKETS_ENV, RB.PASS_DIR_ENV,
+        RB.TICKET_DIR_ENV, RB.PREFLIGHT_DIR_ENV, BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, V.NOW, V.LIVE, *V.IDENT,
+    )}
+    real_exec, real_sleep, real_mono = RB._lead_exec, RB._sleep, RB._mono
+    real_hold = BL.hold_browser_lanes
+    try:
+        for k in ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.LEAD_RESULT_ENV, BL.BROWSER_LANES_ENV):
+            os.environ.pop(k, None)
+        os.environ.update(V.IDENT)
+        os.environ[V.LIVE] = "19.6.100"
+        os.environ[RB.RELEASE_LOG_ENV] = "off"
+        os.environ[RB.PASSES_ENV] = "on"
+        os.environ[RB.TICKETS_ENV] = "off"
+        batch_log = bt / "batches.log"
+        os.environ[RB.BATCH_LOG_ENV] = str(batch_log)
+        os.environ[RB.PASS_DIR_ENV] = str(bt / "passes")
+        os.environ[RB.TICKET_DIR_ENV] = str(bt / "tickets")
+        os.environ[RB.PREFLIGHT_DIR_ENV] = str(bt / "preflight")
+        os.environ[BL.BROWSER_LANES_FORCE_ENV] = "1"
+        V.tick()
+
+        for name in ("isabi.git", "isabi-app.git"):
+            V.git(bt, "init", "-q", "--bare", "-b", "main", str(bt / name))
+        seed = V.session(bt, "seed")
+        seed_app = seed.parent / "isabi-app"
+        for rel, body in (("sw.js", V.SW), ("index.html", V.INDEX), ("manifest.json", V.MANIFEST), ("js/app.js", V.APP_JS)):
+            V.put(seed_app / rel, body)
+        for rel, body in (("app/sw.js", V.SW), ("functions/_lib/deployed_shell.js", "export const DEPLOYED_SHELL_VER = '19.6.100';\n"),
+                          ("functions/api.js", V.API_JS)):
+            V.put(seed / rel, body)
+        for repo in (seed_app, seed):
+            V.git(repo, "add", "-A")
+            V.git(repo, "commit", "-q", "-m", "seed")
+            V.git(repo, "push", "-q", "origin", "HEAD:main")
+        s1 = V.session(bt, "S1")
+        s1_app = s1.parent / "isabi-app"
+        (bt / "driver").mkdir()
+        d_site, d_app = bt / "driver" / "isabi", bt / "driver" / "isabi-app"
+        V.git(bt, "clone", "-q", "-c", "core.autocrlf=false", str(bt / "isabi.git"), str(d_site))
+        V.git(bt, "clone", "-q", "-c", "core.autocrlf=false", str(bt / "isabi-app.git"), str(d_app))
+
+        class _AliveProc:
+            def poll(self):
+                return None
+
+        @contextlib.contextmanager
+        def fake_hold(*_a, lanes=2, **_kw):
+            yield BL.BrowserLanePool(active=True, lane_files=[str(bt / f"lane-{i}.lock") for i in range(lanes)], holder_proc=_AliveProc())
+
+        BL.hold_browser_lanes = fake_hold
+        exec_lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=5)
+        fail_next: dict[str, int] = {}
+        dirty_mobile = [False]
+        seen_no_renew: list[tuple[str, bool]] = []
+        seen_lanes: dict[str, str] = {}
+
+        def parallel_exec(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+            key = unit["key"]
+            with exec_lock:
+                seen_no_renew.append((key, bool(unit.get("no_renew"))))
+                if key in ("main:desktop", "main:mobile"):
+                    seen_lanes[key] = env.get("ISABI_BROWSER_SLOT_FILE", "")
+            log.write_text(f"$ {' '.join(unit['argv'])}\nok {key}\n", encoding="utf-8")
+            if key in ("main:desktop", "main:mobile"):
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                time.sleep(0.15)
+            with exec_lock:
+                if fail_next.get(key, 0) > 0:
+                    fail_next[key] -= 1
+                    return 1
+            if key == "main:mobile" and dirty_mobile[0]:
+                # Simulate a check writing an untracked file into the app tree
+                (unit["cwd"] / "js" / "dirty_from_mobile.js").write_text("// dirty\n", encoding="utf-8")
+            if key == "sync":
+                app_dir = cwd.parent / "isabi-app"
+                ver = RB.shell_ver_of((app_dir / "sw.js").read_bytes())
+                (cwd / "app").mkdir(exist_ok=True)
+                (cwd / "app" / "sw.js").write_bytes(V.text(app_dir / "sw.js").encode("utf-8"))
+                V.put(cwd / "functions" / "_lib" / "deployed_shell.js", f"export const DEPLOYED_SHELL_VER = '{ver}';\n")
+            elif key == "deploy":
+                V.quiet(RL.claim_deploy, cwd, V.git(cwd, "rev-parse", "HEAD"), "pages-only deploy")
+                os.environ[V.LIVE] = RB.shell_ver_of((cwd / "app" / "sw.js").read_bytes())
+            elif key.startswith("push:"):
+                return real_exec(unit, log, env, cwd)
+            return 0
+
+        RB._lead_exec = parallel_exec
+        RB._sleep = lambda _s: V.tick(20)
+        RB._mono = lambda: float(V.CLOCK[0])
+
+        # 4a. preflight runs main:desktop + main:mobile concurrently and caches passes only when trees stay clean
+        V.feature(s1_app, "wt/lane_pf", {"js/lane_pf.js": "pf\n"})
+        V.tick()
+        st_pf, msg_pf = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_pf")
+        check(
+            st_pf == "PASSED"
+            and len({os.path.basename(seen_lanes.get(k, "")) for k in ("main:desktop", "main:mobile") if seen_lanes.get(k)}) == 2,
+            "4a preflight runs main:desktop and main:mobile concurrently across 2 distinct lane files",
+            repr({"st": st_pf, "lanes": seen_lanes, "msg": msg_pf}),
+        )
+        seen_no_renew.clear()
+        st_pf_cached, _ = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_pf")
+        ran_clean_recheck = [k for k, _nr in seen_no_renew]
+        check(
+            st_pf_cached == "PASSED"
+            and "main:desktop" not in ran_clean_recheck and "main:mobile" not in ran_clean_recheck,
+            "4a clean parallel preflight caches both main:desktop and main:mobile for immediate reuse",
+            repr(ran_clean_recheck),
+        )
+        # Verify dirty tree from mobile rejects pass caching for BOTH parallel suites
+        V.feature(s1_app, "wt/lane_dirty", {"js/lane_dirty.js": "d\n"})
+        V.tick()
+        dirty_mobile[0] = True
+        st_d1, _ = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_dirty")
+        dirty_mobile[0] = False
+        shutil.rmtree(bt / "preflight", ignore_errors=True)
+        # Re-run preflight with clean execution: neither suite may have been cached from the dirty run
+        seen_no_renew.clear()
+        st_d2, _ = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_dirty")
+        ran_after_dirty = [k for k, _nr in seen_no_renew]
+        check(
+            st_d1 == "PASSED" and st_d2 == "PASSED"
+            and "main:desktop" in ran_after_dirty and "main:mobile" in ran_after_dirty,
+            "4a dirty tree from main:mobile prevents caching clean pass for both parallel suites",
+            repr(ran_after_dirty),
+        )
+
+        # 4b. lead runs main:desktop + main:mobile concurrently with no_renew=True and deducts overlap from totalSecs
+        entry = V.quiet(RB.join, s1, holder="session 1", summary="lane lead test", app_branch="wt/lane_dirty")
+        V.tick()
+        seen_no_renew.clear()
+        seen_lanes.clear()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            # Run on a fresh feature whose trees aren't cached yet so lead actually executes main:desktop + main:mobile
+            V.feature(s1_app, "wt/lane_lead", {"js/lane_lead.js": "lead\n"})
+        V.tick()
+        V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_lead")
+        # Clear pass store so lead runs all steps itself
+        shutil.rmtree(bt / "passes", ignore_errors=True)
+        e_lead = V.quiet(RB.join, s1, holder="session 1", summary="lane lead fresh", app_branch="wt/lane_lead")
+        # Drop earlier entry from line so batch has only e_lead
+        V.quiet(RB.leave, s1, entry["id"], force=True)
+        seen_no_renew.clear()
+        seen_lanes.clear()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            st_ld, msg_ld = RB.lead(d_site, holder="driver")
+        recs = [json.loads(ln) for ln in batch_log.read_text(encoding="utf-8").splitlines() if ln.strip() and not json.loads(ln).get("event")]
+        last_rec = recs[-1]
+        pair_saved = float(last_rec["secs"]["main:desktop"]) + float(last_rec["secs"]["main:mobile"]) - float(last_rec["mainPairWallSecs"])
+        expected_total = round(sum(float(v) for v in last_rec["secs"].values()) - max(0.0, pair_saved), 1)
+        check(
+            st_ld == "SHIPPED"
+            and e_lead["id"]
+            and ("main:desktop", True) in seen_no_renew and ("main:mobile", True) in seen_no_renew
+            and isinstance(last_rec.get("mainPairWallSecs"), (int, float))
+            and abs(float(last_rec["totalSecs"]) - expected_total) < 0.2,
+            "4b lead runs main pair with no_renew=True, records mainPairWallSecs, and deducts overlap in totalSecs",
+            repr({"state": st_ld, "no_renew": seen_no_renew, "rec": last_rec, "expected_total": expected_total, "msg": msg_ld}),
+        )
+        check(
+            RB._step_minutes({"main:desktop": 120.0, "main:mobile": 120.0, "main:boot": 60.0}, 120.0) == "main 3.0",
+            "4b _step_minutes deducts parallel pair overlap from main step minutes",
+            RB._step_minutes({"main:desktop": 120.0, "main:mobile": 120.0, "main:boot": 60.0}, 120.0),
+        )
+
+        # 4c. Partial failure saves passing main:desktop; resumed lead runs only main:mobile + remaining steps
+        shutil.rmtree(bt / "passes", ignore_errors=True)
+        V.feature(s1_app, "wt/lane_partial", {"js/lane_partial.js": "partial\n"})
+        V.tick()
+        V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_partial")
+        shutil.rmtree(bt / "passes", ignore_errors=True)
+        V.quiet(RB.join, s1, holder="session 1", summary="lane partial", app_branch="wt/lane_partial")
+        fail_next["main:mobile"] = 2
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            st_f, _msg_f = RB.lead(d_site, holder="driver")
+        seen_no_renew.clear()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            st_r, _msg_r = RB.lead(d_site)
+        resumed_keys = [k for k, _nr in seen_no_renew]
+        check(
+            st_f == "FAILED" and st_r == "SHIPPED"
+            and "main:desktop" not in resumed_keys and "main:mobile" in resumed_keys and "main:boot" in resumed_keys,
+            "4c partial failure saves main:desktop; resumed lead skips main:desktop and finishes with main:mobile",
+            repr({"fail": st_f, "resume": st_r, "resumed_keys": resumed_keys}),
+        )
+
+        # 4d. When both parallel main suites fail on try 1, only one retry runs across the pair
+        V.feature(s1_app, "wt/lane_both_fail", {"js/lane_both_fail.js": "bf\n"})
+        V.tick()
+        fail_next["main:desktop"] = 2
+        fail_next["main:mobile"] = 2
+        seen_no_renew.clear()
+        st_bf, _msg_bf = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_both_fail")
+        fail_next.clear()
+        both_fail_calls = [k for k, _nr in seen_no_renew]
+        check(
+            st_bf == "FAILED" and len(both_fail_calls) == 3,
+            "4d when both main suites fail permanently, only one retry runs across the pair (3 runs total)",
+            repr({"st": st_bf, "calls": both_fail_calls}),
+        )
+    finally:
+        BL.hold_browser_lanes = real_hold
+        RB._lead_exec, RB._sleep, RB._mono = real_exec, real_sleep, real_mono
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def main() -> int:
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-verify-browser-lanes-"))
+    saved_env = {k: os.environ.get(k) for k in (BL.BROWSER_LANES_ENV, "ISABI_BROWSER_SLOT", "ISABI_BROWSER_SLOT_FILE")}
+    try:
+        # 1. browser_lanes() parsing & clamping
+        check(
+            BL.browser_lanes(env={}) == 2
+            and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "1"}) == 1
+            and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "0"}) == 1
+            and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "off"}) == 1
+            and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "9"}) == 2
+            and BL.browser_lanes(max_jobs=1, env={}) == 1,
+            "1 browser_lanes() honors ISABI_BROWSER_LANES, clamps to [1, 2], and respects max_jobs",
+        )
+
+        # 2. Real Node + _browser_slot.mjs concurrency & stale dir pruning
+        rt = BL.find_node_runtime()
+        if rt is None:
+            check(False, "2 Node runtime found for browser-lane holder tests")
+        else:
+            node_exe, node_env = rt
+            ci_fixture = tmp / "fallback_browser_slot.mjs"
+            ci_fixture.write_text(_FALLBACK_SLOT_MJS, encoding="utf-8")
+            _run_node_slot_tests(tmp, node_exe, node_env, ci_fixture, "ci")
+            real_slot_mjs = BUILD.parent.parent / "isabi-app" / "build" / "_browser_slot.mjs"
+            if real_slot_mjs.is_file():
+                _run_node_slot_tests(tmp, node_exe, node_env, real_slot_mjs, "real")
+
+        # Stale lane dir pruning (dead PID)
+        stale_dir = pathlib.Path(tempfile.gettempdir()) / f"isabi-browser-lanes-dead-{os.getpid()}"
+        stale_dir.mkdir(exist_ok=True)
+        (stale_dir / "owner.json").write_text(json.dumps({"pid": 99999999, "at": 0}), encoding="utf-8")
+        pruned = BL.prune_stale_lane_dirs()
+        check(pruned >= 1 and not stale_dir.exists(), "2d prune_stale_lane_dirs removes dead-PID temp directories", f"pruned={pruned}")
+
+        # 3. sync_app.py 2-lane overlap tests
+        _test_sync_app_overlap(tmp)
+
+        # 4. release_batch.py 2-lane main:desktop + main:mobile bonus tests
+        _test_release_batch_main_lanes(tmp)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print(f"\nverify_browser_lanes: {passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

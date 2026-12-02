@@ -7,6 +7,7 @@ Usage:
 """
 import argparse
 import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import json
@@ -21,6 +22,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _browser_lanes as BL  # noqa: E402
 import gates_set_aside  # noqa: E402  (build/gates_set_aside.py: the few gates that may wait while main is red)
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -124,6 +126,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_sync_gate_retry.py", "python"),          # a gate that fails is run once more before it stops the sync; the speed gate never is
     ("isabi", "build/verify_gates_set_aside.py", "python"),          # only a short named list of screen-layout gates can be set aside while main is red
     ("isabi", "build/verify_sync_gate_passes.py", "python"),         # gates that passed on these same trees are kept for the leader's next sync; the gates on the bundle always run
+    ("isabi", "build/verify_browser_lanes.py", "python"),           # 2-lane browser-slot pool for slot + speed --checks-only and desktop + mobile main suites
     ("isabi", "build/verify_parity_retry.py", "python"),             # a server error right after a deploy: the live check asks again and runs once more after a wait
     ("isabi-app", "build/verify_speed_verdict.mjs", "node"),         # the speed gate's fail / warn rules and its "nothing on screen changed" skip
     ("isabi-app", "build/verify_public_names.py", "python"),         # no real person's name in public /app/ or isabi files
@@ -412,7 +415,7 @@ def _gate_tier(repo: str, rel: str) -> str:
     script = os.path.join(roots[repo], *rel.split("/"))
     if not os.path.isfile(script):
         return "unit"
-    if rel == "build/verify_browser_slot.mjs":
+    if rel in ("build/verify_browser_slot.mjs", "build/verify_browser_lanes.py"):
         return "unit"
     try:
         with open(script, "r", encoding="utf-8", errors="replace") as fh:
@@ -575,7 +578,7 @@ def _reset_gate_passes() -> None:
 
 
 def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None,
-               args: tuple[str, ...] = (), *, keep_pass: bool = False) -> dict:
+               args: tuple[str, ...] = (), *, keep_pass: bool = False, lane_pool: BL.BrowserLanePool | None = None) -> dict:
     gate_id = f"{repo}/{rel}"
     roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
     script = os.path.join(roots[repo], *rel.split("/"))
@@ -627,18 +630,21 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     if rel == "build/verify_public_names.py":
         env["ISABI_NAMES_REQUIRE_REPO"] = "1"
     t0 = time.monotonic()
-    try:
-        chk = subprocess.run([exe, script, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             cwd=roots[repo], env=env, timeout=timeout_s, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        elapsed = round(max(0.0, time.monotonic() - t0), 2)
-        errs = [f"ERROR: release gate {repo}/{rel} did not finish within {timeout_s} s; sync stopped."]
-        if interp != "python":
-            errs.append(
-                f"  A browser gate first waits for this PC's one browser slot, and that wait counts. Run sync_app.py again,\n"
-                f"  or allow longer for this run: set {GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does)."
-            )
-        return {"ok": False, "rc": 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
+    lane_cm = lane_pool.checkout() if (lane_pool is not None and interp != "python") else contextlib.nullcontext({})
+    with lane_cm as lane_env:
+        run_env = {**env, **lane_env} if lane_env else env
+        try:
+            chk = subprocess.run([exe, script, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                 cwd=roots[repo], env=run_env, timeout=timeout_s, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            elapsed = round(max(0.0, time.monotonic() - t0), 2)
+            errs = [f"ERROR: release gate {repo}/{rel} did not finish within {timeout_s} s; sync stopped."]
+            if interp != "python":
+                errs.append(
+                    f"  A browser gate first waits for this PC's one browser slot, and that wait counts. Run sync_app.py again,\n"
+                    f"  or allow longer for this run: set {GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does)."
+                )
+            return {"ok": False, "rc": 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
     elapsed = round(max(0.0, time.monotonic() - t0), 2)
     tail = (chk.stdout.strip().splitlines() or ["(no output)"])[-1]
     if chk.returncode != 0:
@@ -696,12 +702,13 @@ def _quote_first_run(first_lines: list[str]) -> tuple[str, list[str]]:
 
 def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False,
                         extra_env: dict[str, str] | None = None, stop: threading.Event | None = None, *,
-                        keep_pass: bool = False) -> dict:
+                        args: tuple[str, ...] = (), retry: bool = True, keep_pass: bool = False,
+                        lane_pool: BL.BrowserLanePool | None = None) -> dict:
     """_exec_gate, and one more run of a gate that failed. The result is the second run's, marked "retried".
     `stop`: shared by the gates of one parallel tier. It is set as soon as one of them has failed for good, and a gate
     that finds it set gives its first result back: the sync is stopping, a second run could only hold the lock longer."""
     res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
-                     keep_pass=keep_pass)
+                     args=args, keep_pass=keep_pass, lane_pool=lane_pool)
     if res.get("ok") or res.get("skipped"):
         return res
     first_secs = float(res.get("secs") or 0.0)
@@ -715,7 +722,7 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
         ]
         return res
 
-    if res.get("no_retry") or gate_retries() <= 0 or first_secs > GATE_RETRY_MAX_FIRST_S:
+    if not retry or args or res.get("no_retry") or gate_retries() <= 0 or first_secs > GATE_RETRY_MAX_FIRST_S:
         if stop is not None:
             stop.set()
         return res
@@ -731,7 +738,7 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
         if stop is not None and stop.is_set():   # another gate failed for good while this one waited its turn
             return held_back()
         again = _exec_gate(repo, rel, interp, second_timeout, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
-                           keep_pass=keep_pass)
+                           args=args, keep_pass=keep_pass, lane_pool=lane_pool)
         if not again.get("ok") and stop is not None:
             stop.set()
     again["retried"] = True
@@ -811,7 +818,7 @@ def _run_gate(
 
 
 def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False, telemetry: dict | None = None,
-                      passed: str = "") -> None:
+                      passed: str = "", overlap_speed_gate: bool = False, _speed_done: list[bool] | None = None) -> None:
     if passed:   # --gates-passed: said once by sync_command_app, with the reason
         return
     if skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1":
@@ -822,9 +829,21 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
     jobs = sync_gate_jobs()
     hints = load_gate_timing_hints()
     observed_pass: dict[str, float] = {}
-    tiers: dict[str, list[tuple[str, str, str]]] = {"unit": [], "light_browser": [], "slot": []}
+    tiers: dict[str, list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]]] = {
+        "unit": [],
+        "light_browser": [],
+        "slot": [],
+    }
     for repo, rel, interp in RELEASE_GATES:
-        tiers[_gate_tier(repo, rel)].append((repo, rel, interp))
+        tiers[_gate_tier(repo, rel)].append((repo, rel, interp, (), timeout_s, "--skip-release-gates", False, True))
+
+    speed_id = f"{SPEED_GATE[0]}/{SPEED_GATE[1]}"
+    if overlap_speed_gate:
+        print(f"Screen speed gate {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(SPEED_GATE_ARGS)} (the checks; returns at once when nothing on screen changed; "
+              "the stopwatch runs after the deploy) ...", flush=True)
+        tiers["slot"].append((*SPEED_GATE, SPEED_GATE_ARGS, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', True, False))
+        if _speed_done is not None:
+            _speed_done.append(True)
 
     # The two gates on the synced bundle also run here, before the copy, on the bundle as it stands: never kept, like
     # their runs after the copy (they read app/, which the trees key leaves out).
@@ -833,57 +852,113 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
     def keeps(repo: str, rel: str) -> bool:
         return (repo, rel) not in bundle_gates
 
-    def run_tier(tier_name: str, items: list[tuple[str, str, str]], max_workers: int) -> None:
+    def count_runnable_browsers(items: list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]]) -> int:
+        roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
+        aside_map = gates_set_aside.load()
+        kept_map = _kept_gate_passes()
+        count = 0
+        for repo, rel, interp, item_args, _to, _hint, _warn, _retry in items:
+            if interp == "python":
+                continue
+            script = os.path.join(roots[repo], *rel.split("/"))
+            if not os.path.isfile(script):
+                continue
+            if f"{repo}/{rel}" in aside_map:
+                continue
+            if keeps(repo, rel) and gate_pass_key(repo, rel, item_args) in kept_map:
+                continue
+            count += 1
+        return count
+
+    def run_tier(tier_name: str, items: list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]],
+                 max_workers: int, *, use_browser_lanes: bool = False) -> None:
         if not items:
             return
         t_tier = time.monotonic()
+        speed_res: dict | None = None
         try:
             if max_workers <= 1 or len(items) == 1:
-                for repo, rel, interp in items:
-                    _run_gate(repo, rel, interp, timeout_s, "--skip-release-gates", extra_env=gate_extra,
-                              telemetry=telemetry, observed_pass=observed_pass, keep_pass=keeps(repo, rel))
+                for repo, rel, interp, item_args, item_timeout, item_hint, item_warn, item_retry in items:
+                    res = _run_gate(repo, rel, interp, item_timeout, item_hint, show_warnings=item_warn,
+                                    extra_env=gate_extra, telemetry=telemetry, observed_pass=observed_pass,
+                                    args=item_args, retry=item_retry, keep_pass=keeps(repo, rel))
+                    if f"{repo}/{rel}" == speed_id and item_args == SPEED_GATE_ARGS:
+                        speed_res = res
                 return
-            ordered = sorted(enumerate(items), key=lambda p: (-hints.get(f"{p[1][0]}/{p[1][1]}", 0.0), p[0]))
+            ordered = sorted(
+                enumerate(items),
+                key=lambda p: (0 if p[1][3] else 1, -hints.get(f"{p[1][0]}/{p[1][1]}", 0.0), p[0]),
+            )
             tier_stop = threading.Event()   # one gate of the tier failed for good: the others skip their second run
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
-                fut_to_idx = {
-                    pool.submit(_exec_gate_retrying, repo, rel, interp, timeout_s, "--skip-release-gates", False, gate_extra,
-                                tier_stop, keep_pass=keeps(repo, rel)): idx
-                    for idx, (repo, rel, interp) in ordered
-                }
-                results: list[dict | None] = [None] * len(items)
-                failures: list[dict] = []
-                for fut in concurrent.futures.as_completed(fut_to_idx):
-                    if fut.cancelled():
-                        continue
-                    idx = fut_to_idx[fut]
-                    res = fut.result()
-                    _record_gate_res(telemetry, res, observed_pass)
-                    if not res.get("ok"):
-                        tier_stop.set()
-                        for pending in fut_to_idx:
-                            pending.cancel()
-                        failures.append(res)
-                    results[idx] = res
-                if failures:
-                    # The gates still running end quickly once the tier is stopping (they start no second run), so
-                    # every failure is in hand here. The one named is a gate that failed for good; a gate that was
-                    # only held back from its second run is named when nothing else failed.
-                    final = next((r for r in failures if not r.get("stopped_early")), failures[0])
-                    if telemetry is not None:
-                        telemetry["failedGate"] = str(final.get("gate") or "")
-                    _emit_gate_result(final)
-                for res in results:
-                    if res is not None:
-                        _emit_gate_result(res)
+            can_lanes = (
+                use_browser_lanes
+                and max_workers >= 2
+                and count_runnable_browsers(items) >= 2
+                and (subprocess.run is _ORIG_SUBPROCESS_RUN or os.environ.get(BL.BROWSER_LANES_FORCE_ENV) == "1")
+            )
+            lanes_cm = (
+                BL.hold_browser_lanes(
+                    APP_SRC_ROOT,
+                    lanes=min(max_workers, 2),
+                    label="sync_app.py (2 browser lanes)",
+                    base_env={**os.environ, **(gate_extra or {})},
+                    wait_ms=max(timeout_s, SPEED_GATE_TIMEOUT_S) * 1000,
+                    node_runtime_fn=_node_runtime,
+                )
+                if can_lanes
+                else contextlib.nullcontext(BL.BrowserLanePool(active=False))
+            )
+            try:
+                with lanes_cm as lane_pool:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+                        fut_to_idx = {
+                            pool.submit(_exec_gate_retrying, repo, rel, interp, item_timeout, item_hint, item_warn, gate_extra,
+                                        tier_stop, args=item_args, retry=item_retry, keep_pass=keeps(repo, rel), lane_pool=lane_pool): idx
+                            for idx, (repo, rel, interp, item_args, item_timeout, item_hint, item_warn, item_retry) in ordered
+                        }
+                        results: list[dict | None] = [None] * len(items)
+                        failures: list[dict] = []
+                        for fut in concurrent.futures.as_completed(fut_to_idx):
+                            if fut.cancelled():
+                                continue
+                            idx = fut_to_idx[fut]
+                            res = fut.result()
+                            _record_gate_res(telemetry, res, observed_pass)
+                            if items[idx][3] == SPEED_GATE_ARGS and f"{items[idx][0]}/{items[idx][1]}" == speed_id:
+                                speed_res = res
+                            if not res.get("ok"):
+                                tier_stop.set()
+                                for pending in fut_to_idx:
+                                    pending.cancel()
+                                failures.append(res)
+                            results[idx] = res
+                        if failures:
+                            # The gates still running end quickly once the tier is stopping (they start no second run), so
+                            # every failure is in hand here. Prefer an isolatable slot gate over SPEED_GATE when both fail,
+                            # and prefer a gate that failed for good over one held back from its second run.
+                            final = next(
+                                (r for r in failures if not r.get("stopped_early") and r.get("gate") != speed_id),
+                                next((r for r in failures if not r.get("stopped_early")), failures[0]),
+                            )
+                            if telemetry is not None:
+                                telemetry["failedGate"] = str(final.get("gate") or "")
+                            _emit_gate_result(final)
+                        for res in results:
+                            if res is not None:
+                                _emit_gate_result(res)
+            except BL.BrowserSlotError as exc:
+                print(f"ERROR: browser slot failed in sync_app.py: {exc}", file=sys.stderr)
+                raise SystemExit(1) from exc
         finally:
             if telemetry is not None:
                 telemetry.setdefault("syncTiers", {})[tier_name] = round(max(0.0, time.monotonic() - t_tier), 1)
+                if tier_name == "slot" and overlap_speed_gate and speed_res is not None:
+                    telemetry["syncTiers"]["speed"] = round(float(speed_res.get("secs") or 0.0), 1)
 
     try:
         run_tier("unit", tiers["unit"], jobs)
         run_tier("light_browser", tiers["light_browser"], min(2, jobs))
-        run_tier("slot", tiers["slot"], 1)
+        run_tier("slot", tiers["slot"], BL.browser_lanes(jobs), use_browser_lanes=True)
     finally:
         save_gate_timing_hints(observed_pass)
 
@@ -1230,8 +1305,17 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
         if gates_passed:
             print(f"NOTE: release gates and the speed gate are not run again ({gates_passed}); the gates on the synced "
                   "bundle run after the copy.")
-        run_release_gates(skip_release_gates=skip_release_gates, sync_in_progress=True, telemetry=telemetry, passed=gates_passed)
-        run_speed_gate(skip_reason=skip_speed_gate or gates_passed, telemetry=telemetry)
+        speed_done: list[bool] = []
+        run_release_gates(
+            skip_release_gates=skip_release_gates,
+            sync_in_progress=True,
+            telemetry=telemetry,
+            passed=gates_passed,
+            overlap_speed_gate=not (skip_speed_gate or gates_passed),
+            _speed_done=speed_done,
+        )
+        if not speed_done:
+            run_speed_gate(skip_reason=skip_speed_gate or gates_passed, telemetry=telemetry)
 
         os.makedirs(APP_OUT, exist_ok=True)
         copied = 0
