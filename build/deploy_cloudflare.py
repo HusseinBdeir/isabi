@@ -1405,6 +1405,60 @@ def stage_r2_private_seeds(
     return manifest
 
 
+def _cat_file_batch_blobs(
+    repo: pathlib.Path,
+    specs: list[str],
+    *,
+    git_bin: str,
+    git_env: dict,
+    timeout: int = 20,
+) -> list[bytes | None]:
+    """Read multiple `<rev>:<path>` blobs in a single `git cat-file --batch` call."""
+    if not specs:
+        return []
+    queries = "".join(f"{spec}\n" for spec in specs).encode("utf-8")
+    try:
+        r_batch = subprocess.run(
+            [git_bin, "cat-file", "--batch"],
+            cwd=str(repo),
+            env=git_env,
+            input=queries,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [None] * len(specs)
+    if r_batch.returncode != 0 or not r_batch.stdout:
+        return [None] * len(specs)
+    raw = r_batch.stdout
+    pos = 0
+    total = len(raw)
+    out: list[bytes | None] = []
+    while pos < total and len(out) < len(specs):
+        nl = raw.find(b"\n", pos)
+        if nl < 0:
+            break
+        hdr = raw[pos:nl].decode("utf-8", errors="replace").strip()
+        pos = nl + 1
+        parts = hdr.split()
+        if len(parts) >= 2 and parts[1] == "missing":
+            out.append(None)
+            continue
+        if len(parts) >= 3 and parts[2].isdigit():
+            sz = int(parts[2])
+            blob = raw[pos : pos + sz]
+            pos += sz
+            if pos < total and raw[pos : pos + 1] == b"\n":
+                pos += 1
+            out.append(blob if parts[1] == "blob" else None)
+            continue
+        out.append(None)
+    while len(out) < len(specs):
+        out.append(None)
+    return out
+
+
 def _scan_wt_seed_manifests(
     repo: pathlib.Path,
     rel_path: str,
@@ -1413,8 +1467,22 @@ def _scan_wt_seed_manifests(
 ) -> list[dict]:
     if not (repo / ".git").exists():
         return []
+    has_main = (
+        _run_git_cmd(
+            ["rev-parse", "-q", "--verify", "refs/remotes/origin/main"],
+            repo,
+            git_bin=git_bin,
+            git_env=git_env,
+            timeout=10,
+        ).returncode
+        == 0
+    )
+    ref_cmd = ["for-each-ref"]
+    if has_main:
+        ref_cmd.append("--no-merged=refs/remotes/origin/main")
+    ref_cmd.extend(["--format=%(refname)", "refs/remotes/origin/wt/"])
     r_refs = _run_git_cmd(
-        ["for-each-ref", "--format=%(refname)", "refs/remotes/origin/wt/"],
+        ref_cmd,
         repo,
         git_bin=git_bin,
         git_env=git_env,
@@ -1425,46 +1493,20 @@ def _scan_wt_seed_manifests(
     refs = [ln.strip() for ln in (r_refs.stdout or "").splitlines() if ln.strip()]
     if not refs:
         return []
-    queries = "".join(f"{ref}:{rel_path}\n" for ref in refs).encode("utf-8")
-    try:
-        r_batch = subprocess.run(
-            [git_bin, "cat-file", "--batch"],
-            cwd=str(repo),
-            env=git_env,
-            input=queries,
-            capture_output=True,
-            timeout=20,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if r_batch.returncode != 0 or not r_batch.stdout:
-        return []
-    raw = r_batch.stdout
-    pos = 0
-    total = len(raw)
+    blobs = _cat_file_batch_blobs(
+        repo,
+        [f"{ref}:{rel_path}" for ref in refs],
+        git_bin=git_bin,
+        git_env=git_env,
+        timeout=20,
+    )
     manifests: list[dict] = []
-    while pos < total:
-        nl = raw.find(b"\n", pos)
-        if nl < 0:
-            break
-        hdr = raw[pos:nl].decode("utf-8", errors="replace").strip()
-        pos = nl + 1
-        parts = hdr.split()
-        if len(parts) >= 2 and parts[1] == "missing":
+    for blob in blobs:
+        if blob is None:
             continue
-        if len(parts) >= 3 and parts[1] == "blob":
-            try:
-                sz = int(parts[2])
-            except ValueError:
-                break
-            blob = raw[pos:pos + sz]
-            pos += sz
-            if pos < total and raw[pos:pos + 1] == b"\n":
-                pos += 1
-            parsed = _parse_seed_manifest_quiet(blob.decode("utf-8", errors="replace"))
-            if parsed is not None:
-                manifests.append(parsed)
+        parsed = _parse_seed_manifest_quiet(blob.decode("utf-8", errors="replace"))
+        if parsed is not None:
+            manifests.append(parsed)
     return manifests
 
 
@@ -2774,8 +2816,12 @@ def collect_unshipped_version_claims(
         has_main_ref = r_main_ref.returncode == 0
         r_head_ref = _run_git_cmd(["rev-parse", "-q", "--verify", "HEAD"], rdir, git_bin=git_bin, git_env=git_env)
         has_head = r_head_ref.returncode == 0
+        ref_cmd = ["for-each-ref"]
+        if has_main_ref:
+            ref_cmd.append("--no-merged=refs/remotes/origin/main")
+        ref_cmd.extend(["--format=%(refname) %(objectname) %(committerdate:unix)", "refs/remotes/origin/wt/"])
         r_refs = _run_git_cmd(
-            ["for-each-ref", "--format=%(refname) %(objectname) %(committerdate:unix)", "refs/remotes/origin/wt/"],
+            ref_cmd,
             rdir,
             git_bin=git_bin,
             git_env=git_env,
@@ -2794,6 +2840,7 @@ def collect_unshipped_version_claims(
             now_ts = _time.time()
         max_age_s = WT_CLAIM_MAX_AGE_DAYS * 86400.0
 
+        candidates: list[tuple[str, str]] = []
         for line in (r_refs.stdout or "").splitlines():
             parts = line.strip().split()
             if len(parts) < 2:
@@ -2805,7 +2852,17 @@ def collect_unshipped_version_claims(
                         continue
                 except ValueError:
                     pass
-            wt_txt = _git_blob_text(rdir, f"{sha}:{sw_rel}", git_bin=git_bin, git_env=git_env)
+            candidates.append((refname, sha))
+
+        blobs = _cat_file_batch_blobs(
+            rdir,
+            [f"{sha}:{sw_rel}" for _refname, sha in candidates],
+            git_bin=git_bin,
+            git_env=git_env,
+            timeout=20,
+        )
+        for (refname, sha), blob in zip(candidates, blobs):
+            wt_txt = blob.decode("utf-8", errors="replace") if blob is not None else None
             wt_ver = parse_shell_version(wt_txt)
             if wt_ver is None:
                 continue

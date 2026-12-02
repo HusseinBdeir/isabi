@@ -294,8 +294,8 @@ def main() -> int:
         check("--pages-only" in (BUILD / "release_batch.py").read_text(encoding="utf-8").split("def _print_batch", 1)[1].split("\ndef ", 1)[0],
               "release_batch.py tells a leader to deploy from its PC (deploy_cloudflare.py --pages-only)")
 
-        # 16. prune (--days < 1 rejected; --dry deletes nothing; deletes >=7d merged/patch-equiv/shipped, keeps <7d, waiting/left_out/locked, and >=7d unmerged)
-        check(exits(RL.main, ["prune", "--days", "0"]) == 2, "prune --days 0 exits 2")
+        # 16. prune (--days < 0 rejected; --dry deletes nothing; deletes >=7d merged/patch-equiv/shipped, keeps <7d, waiting/left_out/locked, and >=7d unmerged)
+        check(exits(RL.main, ["prune", "--days", "-1"]) == 2, "prune --days -1 exits 2")
         p_tmp = tmp / "prune-suite"
         p_tmp.mkdir()
         p_orig = p_tmp / "isabi-origin.git"
@@ -401,6 +401,26 @@ def main() -> int:
               and "wt/old-shipped" not in rem_app
               and "wt/recent-merged" in rem_app,
               "prune --days 7 deletes old merged/cherry/shipped branches across both repos and leaves unmerged/queued/recent")
+        rep_zero = RL.prune_stale_wt(p_isabi, days=0, dry=False)
+        del_zero_app = [x["branch"] for x in rep_zero["repos"][1]["deleted"]]
+        rem_app_zero = git(p_app, "ls-remote", "--heads", "origin", "wt/*")
+        rem_isabi_zero = git(p_isabi, "ls-remote", "--heads", "origin", "wt/*")
+        check(
+            del_zero_app == ["wt/recent-merged"]
+            and "wt/recent-merged" not in rem_app_zero
+            and "wt/old-unmerged" in rem_isabi_zero
+            and "wt/old-waiting" in rem_isabi_zero,
+            "prune --days 0 deletes <24h merged wt/recent-merged while protecting unmerged and queued branches",
+        )
+        check(
+            exits(RL.main, ["prune", "--days", "0", "--include-abandoned"]) == 2,
+            "CLI: prune --days 0 --include-abandoned exits 2",
+        )
+        check(
+            "at least 1" in raises_lock(RL.prune_stale_wt, p_isabi, days=0, include_abandoned=True)
+            and ">= 0" in raises_lock(RL.prune_stale_wt, p_isabi, days=-1),
+            "API: prune_stale_wt enforces days>=0 and days>=1 for include_abandoned",
+        )
         os.environ.pop(NOW, None)
     finally:
         for k in ("ISABI_RELEASE_LOCK", NOW):
@@ -694,6 +714,75 @@ def main() -> int:
         RL._mono, RL._sleep = orig_mono, orig_sleep
         os.environ.pop(NOW, None)
         shutil.rmtree(tmp3, ignore_errors=True)
+
+    # 19. Batched lease-guarded remote wt/* deletion (`delete_remote_wt_branches`) + github mirror
+    tmp4 = pathlib.Path(tempfile.mkdtemp(prefix="isabi-wt-batch-del-"))
+    try:
+        orig4 = tmp4 / "origin.git"
+        gh4 = tmp4 / "github.git"
+        git(tmp4, "init", "-q", "--bare", "-b", "main", str(orig4))
+        git(tmp4, "init", "-q", "--bare", "-b", "main", str(gh4))
+        wk4 = tmp4 / "wk"
+        git(tmp4, "clone", "-q", str(orig4), str(wk4))
+        git(wk4, "remote", "add", "github", str(gh4))
+        sha_m1 = commit_file(wk4, "m1.txt")
+        git(wk4, "push", "-q", "origin", "HEAD:main")
+        git(wk4, "push", "-q", "github", "HEAD:main")
+
+        git(wk4, "checkout", "-q", "-b", "wt/ok", sha_m1)
+        sha_ok = commit_file(wk4, "ok.txt")
+        git(wk4, "push", "-q", "origin", "wt/ok")
+        git(wk4, "push", "-q", "github", "wt/ok")
+
+        git(wk4, "checkout", "-q", "-b", "wt/moved", sha_m1)
+        sha_moved_old = commit_file(wk4, "mv1.txt")
+        git(wk4, "push", "-q", "origin", "wt/moved")
+        git(wk4, "push", "-q", "github", "wt/moved")
+        sha_moved_new = commit_file(wk4, "mv2.txt")
+        git(wk4, "push", "-q", "origin", "wt/moved")
+
+        git(wk4, "checkout", "-q", "-b", "wt/gh-merged-old", sha_m1)
+        sha_gh_old = commit_file(wk4, "gh1.txt")
+        git(wk4, "push", "-q", "github", "wt/gh-merged-old")
+        sha_gh_new = commit_file(wk4, "gh2.txt")
+        git(wk4, "push", "-q", "origin", "wt/gh-merged-old")
+        git(wk4, "checkout", "-q", "main")
+        git(wk4, "merge", "-q", "--no-ff", "wt/gh-merged-old", "-m", "merge gh-merged-old")
+        git(wk4, "push", "-q", "origin", "HEAD:main")
+        git(wk4, "push", "-q", "github", "HEAD:main")
+        git(wk4, "fetch", "-q", "--prune", "origin")
+
+        res4 = quiet(
+            RL.delete_remote_wt_branches,
+            wk4,
+            [
+                ("wt/ok", sha_ok),
+                ("wt/moved", sha_moved_old),
+                ("wt/gone", sha_m1),
+                ("wt/gh-merged-old", sha_gh_new),
+                ("main", sha_m1),
+                ("wt/../main", sha_m1),
+                ("release/batch-1", sha_m1),
+            ],
+        )
+        rem_orig4 = git(wk4, "ls-remote", "--heads", "origin")
+        rem_gh4 = git(wk4, "ls-remote", "--heads", "github")
+        check(
+            set(res4["deleted"]) == {"wt/ok", "wt/gone", "wt/gh-merged-old"}
+            and res4["skipped_moved"] == ["wt/moved"]
+            and "refs/heads/wt/ok" not in rem_orig4
+            and "refs/heads/wt/gh-merged-old" not in rem_orig4
+            and "refs/heads/wt/moved" in rem_orig4
+            and sha_moved_new in rem_orig4
+            and "refs/heads/main" in rem_orig4
+            and "refs/heads/wt/ok" not in rem_gh4
+            and "refs/heads/wt/gh-merged-old" not in rem_gh4
+            and "refs/heads/wt/moved" in rem_gh4
+            and sha_gh_old not in rem_gh4,
+            "delete_remote_wt_branches deletes matching refs on origin + github, preserves moved branches via lease, and rejects non-wt refs",
+        )
+    finally:
+        shutil.rmtree(tmp4, ignore_errors=True)
 
     failed = [n for ok, n in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")

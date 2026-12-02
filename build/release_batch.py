@@ -180,6 +180,7 @@ KEEPALIVE_MAX_S = 48 * 3600  # background ship/wait keepalive hard lifetime cap 
 KEEPALIVE_PREFIX = "isabi-release-keepalive-"
 NO_KEEPALIVE_ENV = "ISABI_NO_KEEPALIVE"
 SHIPPED_KEEP_H = 24     # a shipped entry its session never collected is cleared after this long
+PRUNE_SHIPPED_WT_ENV = "ISABI_PRUNE_SHIPPED_WT"  # "off"/"0"/"false": skip auto-deleting shipped origin/wt/* in done()
 DEAD_KEEP_DAYS = 7      # left-out, unreadable and abandoned waiting entries are cleared after this long
 HEAD_START_S = 60       # a waiter that is Nth in line leads only after the lock has been free N * this long
 DEFAULT_WAIT_S = 540    # under the 10 minute limit of a foreground command; run again to keep waiting
@@ -675,11 +676,15 @@ def _remote_branch(repo: Path, branch: str, label: str) -> str:
     branch = branch.removeprefix("origin/").removeprefix("refs/heads/")
     out = _out(["ls-remote", RL.REMOTE, f"refs/heads/{branch}"], repo, check=False, timeout=90)
     sha = out.split()[0] if out.split() else ""
+    local = _out(["rev-parse", "-q", "--verify", f"refs/heads/{branch}"], repo, check=False)
     if not sha:
+        if local:
+            RL._fetch_main(repo)
+            if RL._in(repo, local, f"{RL.REMOTE}/main"):
+                return local
         raise BatchError(f"{label} branch {branch!r} is not on {RL.REMOTE}: push it first (git push origin {branch}).")
     _run(["fetch", "--no-tags", "--quiet", RL.REMOTE, f"+refs/heads/{branch}:refs/remotes/{RL.REMOTE}/{branch}"], repo,
          timeout=180)
-    local = _out(["rev-parse", "-q", "--verify", f"refs/heads/{branch}"], repo, check=False)
     if local and local != sha:
         raise BatchError(f"{label} branch {branch!r} is {local[:7]} here but {sha[:7]} on {RL.REMOTE}: push it first, so the "
                          "line ships what you tested.")
@@ -3629,6 +3634,64 @@ def _write_batch_release_log(cwd: Path, app: Path, batch: dict, entries: list[di
                 pass
 
 
+def _cleanup_shipped_wt_branches(
+    cwd: Path,
+    app: Path,
+    batch: dict,
+    live_by_id: dict[str, dict],
+    *,
+    quiet: bool = False,
+) -> dict[str, list[str]]:
+    """Best-effort batched lease-guarded deletion of shipped `wt/*` refs on `origin` and `github`."""
+    if os.environ.get(PRUNE_SHIPPED_WT_ENV, "").strip().lower() in ("off", "0", "false", "no"):
+        return {}
+    entries = [e for e in (batch.get("entries") or []) if isinstance(e, dict)]
+    if not entries:
+        return {}
+    if not live_by_id:
+        try:
+            live_by_id = {e["id"]: e for e in read_line(cwd) if e.get("id")}
+        except RL.LockError as exc:
+            if not quiet:
+                print(f"WARN: could not read release line before pruning shipped wt/* ({exc})", file=sys.stderr)
+            return {}
+    shipped_ids = {str(e.get("id") or "") for e in entries if e.get("id")}
+    active_other: set[tuple[str, str]] = set()
+    for ent in live_by_id.values():
+        if not isinstance(ent, dict) or str(ent.get("id") or "") in shipped_ids:
+            continue
+        if ent.get("state") not in ("waiting", "left_out"):
+            continue
+        for kind, rlbl in (("app", "isabi-app"), ("site", "isabi")):
+            b = RL._normalize_wt_branch((ent.get(kind) or {}).get("branch") or "")
+            if b:
+                active_other.add((rlbl, b))
+
+    pruned: dict[str, list[str]] = {}
+    for kind, repo, rlbl in (("app", app, "isabi-app"), ("site", cwd, "isabi")):
+        raw_targets: list[tuple[str, str]] = []
+        for e in entries:
+            part = e.get(kind) or {}
+            b = RL._normalize_wt_branch(part.get("branch") or "")
+            sha = str(part.get("sha") or "").strip()
+            if b and sha and (rlbl, b) not in active_other:
+                raw_targets.append((b, sha))
+        if not raw_targets:
+            continue
+        try:
+            dirty_or_ahead = RL._protected_worktree_branches(repo)
+            targets = [(b, sha) for b, sha in raw_targets if b not in dirty_or_ahead]
+            if not targets:
+                continue
+            res = RL.delete_remote_wt_branches(repo, targets, remote=RL.REMOTE, mirror_github=True)
+            if res.get("deleted"):
+                pruned[rlbl] = res["deleted"]
+        except Exception as exc:
+            if not quiet:
+                print(f"WARN: could not prune shipped origin/wt/* in {rlbl} ({exc})", file=sys.stderr)
+    return pruned
+
+
 def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     """After deploy and push of both mains: remove the shipped entries from the line, then give the lock back."""
     batch, lock = _leading(cwd)
@@ -3699,6 +3762,9 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     _prune(cwd, batch["lockId"])
     RL.release(cwd, quiet=True)
     _write_local_json(cwd, BATCH_FILE, None)
+    pruned_wt = _cleanup_shipped_wt_branches(cwd, app, batch, live_by_id, quiet=quiet)
+    if pruned_wt:
+        batch["prunedBranches"] = pruned_wt
     batch["releaseLogWritten"] = bool(log_written)
     if not quiet:
         print(f"Batch {('v' + shell) if shell else '(no shell change)'} shipped: {len(ids)} change{'s' if len(ids) != 1 else ''}; "
@@ -3707,6 +3773,9 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
             print(f"  - {e.get('summary')} ({e.get('holder')}; {_parts_text(e)})")
         for x in batch.get("left_out") or []:
             print(f"  left out, still to ship: {x.get('summary')} ({x.get('holder')}): {x['why']}")
+        if pruned_wt:
+            parts_txt = ", ".join(f"{k}: {', '.join(v)}" for k, v in pruned_wt.items())
+            print(f"Pruned shipped remote branch(es): {parts_txt}")
         if log_written:
             print("Recorded canonical batch entry in ISABICommandReleasesReference.md.")
         else:

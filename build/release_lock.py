@@ -1171,9 +1171,10 @@ def _branch_shipped_reason(
     main_text: str,
     main_subjects: set[str] = frozenset(),
     check_stalled_heuristics: bool = False,
+    merged_shas: set[str] | None = None,
 ) -> str:
     """Return non-empty reason if `branch` (`sha`) has already landed on `main_ref`."""
-    if _contains(repo, sha, main_ref):
+    if (sha in merged_shas) if merged_shas is not None else _contains(repo, sha, main_ref):
         return "merged"
     if (repo_label, branch, sha) in shipped_queue:
         return "shipped_queue"
@@ -1191,7 +1192,254 @@ def _branch_shipped_reason(
     return ""
 
 
+_WT_BRANCH_RE = re.compile(r"^wt/[A-Za-z0-9._/-]+$")
+_FULL_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHORT_HEX_RE = re.compile(r"^[0-9a-f]{4,39}$")
+
+
+def _normalize_wt_branch(branch: str, remote: str = REMOTE) -> str:
+    """Normalize a `wt/*` branch name and reject unsafe, empty, or non-`wt/` refs."""
+    b = str(branch or "").strip()
+    for pfx in (f"refs/remotes/{remote}/", f"{remote}/", "refs/remotes/origin/", "origin/", "refs/heads/"):
+        if b.startswith(pfx):
+            b = b[len(pfx):]
+    if (
+        not b
+        or not _WT_BRANCH_RE.match(b)
+        or ".." in b
+        or "//" in b
+        or "@{" in b
+        or b.startswith(("/", "."))
+        or b.endswith(("/", ".", ".lock"))
+        or any(seg.startswith(".") or seg.endswith(".lock") for seg in b.split("/"))
+    ):
+        return ""
+    return b
+
+
+def _resolve_commit_oid(repo: Path, sha: str) -> str:
+    """Return lowercase 40-hex commit OID for `sha`, resolving short hashes via git if needed."""
+    s = str(sha or "").strip().lower()
+    if _FULL_HEX40_RE.fullmatch(s):
+        return s
+    if _SHORT_HEX_RE.fullmatch(s):
+        r = _git(["rev-parse", "-q", "--verify", f"{s}^{{commit}}"], repo, check=False, timeout=15)
+        full = (r.stdout or "").strip().lower()
+        if r.returncode == 0 and _FULL_HEX40_RE.fullmatch(full):
+            return full
+    return ""
+
+
+def _merged_wt_shas(repo: Path, main_ref: str) -> set[str] | None:
+    """Return all `origin/wt/*` commit OIDs merged into `main_ref` in a single git call."""
+    r = _git(
+        ["for-each-ref", f"--merged={main_ref}", "--format=%(objectname)", f"refs/remotes/{REMOTE}/wt/"],
+        repo,
+        check=False,
+        timeout=30,
+    )
+    if r.returncode != 0:
+        return None
+    return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+
+
+def delete_remote_wt_branches(
+    repo: Path,
+    targets: list[tuple[str, str]],
+    *,
+    remote: str = REMOTE,
+    mirror_github: bool = True,
+    chunk_size: int = 40,
+) -> dict[str, list[str]]:
+    """Batch-delete `wt/*` branches on `remote` with `--force-with-lease` and mirror to `github`."""
+    dedup: dict[str, str] = {}
+    for raw_b, raw_sha in targets:
+        b = _normalize_wt_branch(raw_b, remote)
+        if not b:
+            continue
+        oid = _resolve_commit_oid(repo, raw_sha)
+        if oid:
+            dedup[b] = oid
+    if not dedup:
+        return {"deleted": [], "skipped_moved": []}
+
+    ordered = sorted(dedup.items())
+    step = max(1, int(chunk_size))
+    push_env = {
+        **os.environ,
+        "THEO_GIT_MIRROR_ACTIVE": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+    }
+
+    def _delete_tracking_refs(rem: str, branches: list[str]) -> None:
+        if not branches:
+            return
+        cmds = "".join(f"delete refs/remotes/{rem}/{b}\n" for b in branches)
+        _git(["update-ref", "--stdin"], repo, input_text=cmds, check=False, timeout=30)
+
+    def _push_delete_chunk(
+        rem: str,
+        chunk: list[tuple[str, str]],
+        *,
+        strict: bool,
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str]], str]:
+        args = [
+            "git",
+            "push",
+            "--no-verify",
+            rem,
+            *[f"--force-with-lease=refs/heads/{b}:{sha}" for b, sha in chunk],
+            *[f":refs/heads/{b}" for b, _ in chunk],
+        ]
+        try:
+            dp = subprocess.run(
+                args,
+                cwd=str(repo),
+                env=push_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=90,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            err = f"{type(exc).__name__}: {exc}"[:240]
+            if strict:
+                raise LockError(f"failed to delete wt/* on {rem}: {err}") from None
+            return [], [], err
+
+        if dp.returncode == 0:
+            _delete_tracking_refs(rem, [b for b, _ in chunk])
+            return list(chunk), [], ""
+
+        try:
+            ls = subprocess.run(
+                ["git", "ls-remote", "--heads", rem, *[f"refs/heads/{b}" for b, _ in chunk]],
+                cwd=str(repo),
+                env=push_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            err = (dp.stderr or dp.stdout or f"{type(exc).__name__}: {exc}").strip()[:240]
+            if strict:
+                raise LockError(f"failed to verify wt/* delete on {rem}: {err}") from None
+            return [], [], err
+
+        if ls.returncode != 0:
+            err = (dp.stderr or dp.stdout or ls.stderr or f"exit {dp.returncode}").strip()[:240]
+            if strict:
+                raise LockError(f"failed to delete wt/* on {rem}: {err}")
+            return [], [], err
+
+        live_heads: dict[str, str] = {}
+        for ln in (ls.stdout or "").splitlines():
+            parts = ln.split()
+            if len(parts) >= 2 and parts[1].startswith("refs/heads/"):
+                live_heads[parts[1][len("refs/heads/"):]] = parts[0].lower()
+
+        chunk_deleted: list[tuple[str, str]] = []
+        chunk_moved: list[tuple[str, str]] = []
+        still_same: list[str] = []
+        for b, sha in chunk:
+            live_sha = live_heads.get(b, "")
+            if not live_sha:
+                chunk_deleted.append((b, sha))
+            elif live_sha != sha:
+                chunk_moved.append((b, live_sha))
+            else:
+                still_same.append(b)
+        _delete_tracking_refs(rem, [b for b, _ in chunk_deleted])
+        if still_same:
+            err = (dp.stderr or dp.stdout or f"exit {dp.returncode}").strip()[:240]
+            if strict:
+                raise LockError(f"failed to delete {still_same[0]} on {rem}: {err}")
+            return chunk_deleted, chunk_moved, err
+        return chunk_deleted, chunk_moved, ""
+
+    deleted_pairs: list[tuple[str, str]] = []
+    skipped_moved: list[str] = []
+    try:
+        for i in range(0, len(ordered), step):
+            c_del, c_moved, _err = _push_delete_chunk(remote, ordered[i : i + step], strict=True)
+            deleted_pairs.extend(c_del)
+            skipped_moved.extend(b for b, _ in c_moved)
+    finally:
+        if mirror_github and deleted_pairs and remote == "origin":
+            gh_r = _git(["remote", "get-url", "github"], repo, check=False, timeout=15)
+            or_r = _git(["remote", "get-url", "origin"], repo, check=False, timeout=15)
+            gh_url = (gh_r.stdout or "").strip() if gh_r.returncode == 0 else ""
+            or_url = (or_r.stdout or "").strip() if or_r.returncode == 0 else ""
+            if gh_url and gh_url.rstrip("/") != or_url.rstrip("/"):
+                gh_deleted_names: set[str] = set()
+                gh_moved_retry: list[tuple[str, str]] = []
+                gh_skipped_names: set[str] = set()
+                gh_errors: list[str] = []
+                main_ref = f"refs/remotes/{remote}/main"
+                for i in range(0, len(deleted_pairs), step):
+                    g_del, g_moved, g_err = _push_delete_chunk("github", deleted_pairs[i : i + step], strict=False)
+                    gh_deleted_names.update(b for b, _ in g_del)
+                    for b, live_sha in g_moved:
+                        if _in(repo, live_sha, main_ref):
+                            gh_moved_retry.append((b, live_sha))
+                        else:
+                            gh_skipped_names.add(b)
+                    if g_err:
+                        gh_errors.append(g_err)
+                for i in range(0, len(gh_moved_retry), step):
+                    g_del, g_moved2, g_err = _push_delete_chunk("github", gh_moved_retry[i : i + step], strict=False)
+                    gh_deleted_names.update(b for b, _ in g_del)
+                    gh_skipped_names.update(b for b, _ in g_moved2)
+                    if g_err:
+                        gh_errors.append(g_err)
+                unmirrored = [(b, sha) for b, sha in deleted_pairs if b not in gh_deleted_names and b not in gh_skipped_names]
+                if unmirrored:
+                    err_msg = gh_errors[0] if gh_errors else "mirror delete incomplete"
+                    hook_py = Path.home() / ".theo" / "git-hooks" / "theo-artifacts-git.py"
+                    if hook_py.is_file() and or_url:
+                        hook_in = "".join(f"(delete) {'0' * 40} refs/heads/{b} {sha}\n" for b, sha in unmirrored)
+                        try:
+                            subprocess.run(
+                                [sys.executable, str(hook_py), "pre-push", "origin", or_url],
+                                cwd=str(repo),
+                                input=hook_in,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=10,
+                                check=False,
+                            )
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    print(f"WARN: github mirror wt/* delete deferred ({err_msg})", file=sys.stderr)
+
+    return {"deleted": [b for b, _ in deleted_pairs], "skipped_moved": skipped_moved}
+
+
 def _fetch_repo_main_and_wt(rdir: Path, repo_label: str) -> None:
+    r_both = _git(
+        [
+            "fetch",
+            "--no-tags",
+            "--quiet",
+            "--prune",
+            REMOTE,
+            f"+refs/heads/main:refs/remotes/{REMOTE}/main",
+            f"+refs/heads/wt/*:refs/remotes/{REMOTE}/wt/*",
+        ],
+        rdir,
+        check=False,
+        timeout=120,
+    )
+    if r_both.returncode == 0:
+        return
     r_main = _git(["fetch", "--no-tags", "--quiet", REMOTE, "main"], rdir, check=False, timeout=120)
     if r_main.returncode != 0:
         raise LockError(f"cannot fetch main in {repo_label} ({(r_main.stderr or r_main.stdout).strip()[:240]})")
@@ -1211,6 +1459,10 @@ def prune_stale_wt(
     include_abandoned: bool = False,
 ) -> dict:
     """Safely prune merged, patch-equivalent, or batch-shipped `origin/wt/*` branches older than `days`."""
+    if days < 0:
+        raise LockError("--days must be >= 0")
+    if include_abandoned and days < 1:
+        raise LockError("--days must be at least 1 when --include-abandoned is set")
     lock_sha, lock_info = read_remote_lock(cwd)
     locked_batch_ids = (
         {str(x) for x in (lock_info.get("batch") or []) if x}
@@ -1226,7 +1478,7 @@ def prune_stale_wt(
         repos.append(("isabi-app", app_repo))
 
     now_ts = _now().timestamp()
-    cutoff_s = float(days) * 86400.0
+    cutoff_s = max(0.0, float(days)) * 86400.0
     report: dict = {"days": days, "dry": dry, "include_abandoned": include_abandoned, "repos": []}
 
     for repo_label, rdir in repos:
@@ -1234,6 +1486,7 @@ def prune_stale_wt(
         main_ref = f"refs/remotes/{REMOTE}/main"
         main_text, main_subjects = _main_history_index(rdir, main_ref)
         dirty_local = _protected_worktree_branches(rdir)
+        merged_shas = _merged_wt_shas(rdir, main_ref)
         out = _git(["for-each-ref", "--format=%(refname)|%(objectname)|%(committerdate:unix)",
                     f"refs/remotes/{REMOTE}/wt/"], rdir).stdout
 
@@ -1242,6 +1495,7 @@ def prune_stale_wt(
         kept_recent: list[str] = []
         kept_protected: list[str] = []
         kept_unmerged: list[str] = []
+        candidates: list[tuple[str, str, dict]] = []
 
         for ln in out.splitlines():
             if not ln.strip():
@@ -1256,7 +1510,7 @@ def prune_stale_wt(
             except ValueError:
                 kept_recent.append(branch)
                 continue
-            if (now_ts - int(ts_str)) < cutoff_s:
+            if cutoff_s > 0 and (now_ts - int(ts_str)) < cutoff_s:
                 kept_recent.append(branch)
                 continue
             if (branch in dirty_local
@@ -1275,6 +1529,7 @@ def prune_stale_wt(
                 main_text=main_text,
                 main_subjects=main_subjects,
                 check_stalled_heuristics=False,
+                merged_shas=merged_shas,
             ) or ("abandoned" if include_abandoned else "")
 
             if not reason:
@@ -1282,16 +1537,20 @@ def prune_stale_wt(
                 continue
 
             item = {"branch": branch, "sha": sha[:10], "age_days": round(age_days, 1), "reason": reason}
-            if dry:
-                would_delete.append(item)
-            else:
-                dp = _git(["push", "--no-verify", REMOTE, f":refs/heads/{branch}"], rdir, check=False, timeout=90)
-                derr = (dp.stderr or dp.stdout or "").lower()
-                if dp.returncode == 0 or "remote ref does not exist" in derr:
-                    _git(["update-ref", "-d", refname], rdir, check=False)
-                    deleted.append(item)
-                else:
-                    raise LockError(f"failed to delete {repo_label} {branch}: {(dp.stderr or dp.stdout).strip()[:240]}")
+            candidates.append((branch, sha, item))
+
+        if dry:
+            would_delete = [item for _b, _s, item in candidates]
+        elif candidates:
+            del_res = delete_remote_wt_branches(
+                rdir,
+                [(b, s) for b, s, _item in candidates],
+                remote=REMOTE,
+                mirror_github=True,
+            )
+            del_set = set(del_res["deleted"])
+            deleted = [item for b, _s, item in candidates if b in del_set]
+            kept_unmerged.extend(del_res["skipped_moved"])
 
         report["repos"].append({
             "repo": repo_label,
@@ -1336,6 +1595,7 @@ def stalled_wt_branches(
         _fetch_repo_main_and_wt(rdir, repo_label)
         main_ref = f"refs/remotes/{REMOTE}/main"
         main_text, main_subjects = _main_history_index(rdir, main_ref)
+        merged_shas = _merged_wt_shas(rdir, main_ref)
         out = _git(
             ["for-each-ref", "--format=%(refname)|%(objectname)|%(committerdate:unix)|%(committerdate:iso-strict)|%(subject)",
              f"refs/remotes/{REMOTE}/wt/"],
@@ -1379,6 +1639,7 @@ def stalled_wt_branches(
                 main_text=main_text,
                 main_subjects=main_subjects,
                 check_stalled_heuristics=True,
+                merged_shas=merged_shas,
             )
             if reason:
                 skipped_shipped += 1
@@ -1470,7 +1731,7 @@ def main(argv: list[str] | None = None) -> int:
     rl = sub.add_parser("release", help="give the lock back after pushing main")
     rl.add_argument("--force", action="store_true", help="release even if a deployed commit is not on origin/main")
     pr = sub.add_parser("prune", help="delete merged, patch-equivalent or batch-shipped origin/wt/* branches older than N days")
-    pr.add_argument("--days", type=int, default=DEFAULT_PRUNE_DAYS, help=f"minimum age in days (default {DEFAULT_PRUNE_DAYS})")
+    pr.add_argument("--days", type=int, default=DEFAULT_PRUNE_DAYS, help=f"minimum age in days (default {DEFAULT_PRUNE_DAYS}; 0 = any age for merged/shipped)")
     pr.add_argument("--dry", action="store_true", help="show what would be deleted without deleting any branch")
     pr.add_argument("--json", action="store_true")
     pr.add_argument("--include-abandoned", action="store_true", help="also delete unmerged origin/wt/* branches older than --days")
@@ -1500,8 +1761,11 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--wait must be 0 to 3600 seconds")
         if args.poll is not None and (args.poll < 1 or args.poll > 300):  # noqa: PLR2004
             ap.error("--poll must be 1 to 300 seconds")
-    if args.cmd == "prune" and args.days < 1:
-        ap.error("--days must be at least 1")
+    if args.cmd == "prune":
+        if args.days < 0:
+            ap.error("--days must be >= 0")
+        if args.include_abandoned and args.days < 1:
+            ap.error("--days must be at least 1 when --include-abandoned is set")
     if args.cmd == "stalled" and args.hours < 0:
         ap.error("--hours must be >= 0")
     cwd = ISABI_ROOT

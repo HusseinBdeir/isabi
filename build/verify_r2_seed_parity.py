@@ -1134,6 +1134,56 @@ def _run_suite() -> int:
                 isolated_2n.mkdir(parents=True, exist_ok=True)
                 check(dc.resolve_app_repo_dir(isolated_2n) is None, "resolve-app-ignores-isabi-app-src-leak")
 
+                # Case 2o: _scan_wt_seed_manifests ignores origin/wt/* merged into origin/main, protects unmerged
+                app_2o = rt_base / "app_merged_filter"
+                (app_2o / "js").mkdir(parents=True)
+                h_old_merged = "eeeeeeeeee"
+                h_unmerged = "dddddddddd"
+                (app_2o / "js" / "seed_manifest.js").write_text(
+                    "window.__MFG_SEED_MANIFEST="
+                    + json.dumps({"generated_at": "2026-11-28T00:00:00Z", "coreHash": h_old_merged, "recordsHash": h_r1, "industriesHash": h_i1})
+                    + ";\n",
+                    encoding="utf-8",
+                )
+                _rt_git(app_2o, "init")
+                _rt_git(app_2o, "config", "user.email", "rt@example.com")
+                _rt_git(app_2o, "config", "user.name", "rt")
+                _rt_git(app_2o, "config", "core.autocrlf", "false")
+                _rt_git(app_2o, "add", "-A")
+                _rt_git(app_2o, "commit", "-m", "old merged wt")
+                _rt_git(app_2o, "update-ref", "refs/remotes/origin/wt/merged-old", "HEAD")
+                (app_2o / "js" / "seed_manifest.js").write_text(
+                    "window.__MFG_SEED_MANIFEST="
+                    + json.dumps({"generated_at": "2026-11-29T00:00:00Z", "coreHash": h_c3, "recordsHash": h_r1, "industriesHash": h_i1})
+                    + ";\n",
+                    encoding="utf-8",
+                )
+                _rt_git(app_2o, "add", "-A")
+                _rt_git(app_2o, "commit", "-m", "main advanced")
+                _rt_git(app_2o, "update-ref", "refs/remotes/origin/main", "HEAD")
+                (app_2o / "js" / "seed_manifest.js").write_text(
+                    "window.__MFG_SEED_MANIFEST="
+                    + json.dumps({"generated_at": "2026-11-30T00:00:00Z", "coreHash": h_unmerged, "recordsHash": h_r1, "industriesHash": h_i1})
+                    + ";\n",
+                    encoding="utf-8",
+                )
+                _rt_git(app_2o, "add", "-A")
+                _rt_git(app_2o, "commit", "-m", "unmerged wt")
+                _rt_git(app_2o, "update-ref", "refs/remotes/origin/wt/unmerged-new", "HEAD")
+                os.environ["ISABI_APP_SRC"] = str(app_2o)
+                prot_2o = dc.collect_protected_r2_seed_hashes(
+                    {"coreHash": h_c3, "recordsHash": h_r1, "industriesHash": h_i1},
+                    repo_dir=repo_2m,
+                    env=env,
+                    include_live=False,
+                )
+                check(
+                    h_old_merged not in (prot_2o.get("core") or set())
+                    and h_unmerged in (prot_2o.get("core") or set()),
+                    "r2-prune-skips-merged-wt-keeps-unmerged-wt",
+                    f"protected_core={prot_2o.get('core')}",
+                )
+
         finally:
             if old_app_src_env is not None:
                 os.environ["ISABI_APP_SRC"] = old_app_src_env

@@ -1937,6 +1937,57 @@ def main() -> int:  # noqa: PLR0915
         )
         quiet(RB.leave, A, ege["id"])
         os.environ[RB.RELEASE_LOG_ENV] = "off"
+
+        # Auto-delete shipped origin/wt/* branches in done() while keeping waiting/left_out/moved branches
+        sha_pw = feature(appB, "wt/prune_wait", {"js/pw.js": "pw\n"})
+        sha_pa = feature(appA, "wt/prune_app", {"js/pa.js": "pa\n", "js/app.js": APP_JS.replace("line9\n", "line9 PA\n")})
+        sha_ps = feature(A, "wt/prune_site", {"functions/ps.js": "ps\n"})
+        sha_pl = feature(appC, "wt/prune_leftout", {"js/app.js": APP_JS.replace("line9\n", "line9 PL\n")})
+        sha_pm = feature(appD, "wt/prune_moved", {"js/pm.js": "pm1\n"})
+        tick()
+        e_pa = quiet(RB.join, A, holder="session PA", summary="prune app+site", app_branch="wt/prune_app", site_branch="wt/prune_site")
+        tick()
+        e_pm = quiet(RB.join, D, holder="session PM", summary="prune moved", app_branch="wt/prune_moved")
+        tick()
+        e_pl = quiet(RB.join, C, holder="session PL", summary="prune leftout", app_branch="wt/prune_leftout")
+        tick()
+        b_pr = quiet(RB.take, A, holder="session PA")
+        # Now join a new waiting branch and push a new commit onto wt/prune_moved before done() runs
+        e_pw = quiet(RB.join, B, holder="session PW", summary="prune wait", app_branch="wt/prune_wait")
+        git(appD, "checkout", "-q", "wt/prune_moved")
+        put(appD / "js" / "pm.js", "pm2\n")
+        git(appD, "commit", "-q", "-am", "new unshipped commit on moved branch")
+        git(appD, "push", "-q", "origin", "wt/prune_moved")
+        sha_pm_new = git(appD, "rev-parse", "HEAD")
+        release_as_leader(A)
+        tick()
+        b_done_pr = quiet(RB.done, A)
+        rem_app_pr = git(appA, "ls-remote", "--heads", "origin", "wt/*")
+        rem_site_pr = git(A, "ls-remote", "--heads", "origin", "wt/*")
+        check(
+            "wt/prune_app" not in rem_app_pr
+            and "wt/prune_site" not in rem_site_pr
+            and "wt/prune_wait" in rem_app_pr
+            and "wt/prune_leftout" in rem_app_pr
+            and entry(A, e_pl["id"]).get("state") == "left_out"
+            and "wt/prune_moved" in rem_app_pr
+            and sha_pm_new in rem_app_pr
+            and not RL.read_remote_lock(A)[0]
+            and "wt/prune_app" in (b_done_pr.get("prunedBranches") or {}).get("isabi-app", [])
+            and "wt/prune_site" in (b_done_pr.get("prunedBranches") or {}).get("isabi", []),
+            "done() auto-deletes shipped origin/wt/* branches and preserves waiting, left_out, and moved branches via lease",
+        )
+        # Re-joining an already-shipped local branch whose origin/wt/* was pruned reports already on main
+        _, err_rejoin_pruned = raises(RB.join, A, holder="session PA", summary="rejoin pruned", app_branch="wt/prune_app")
+        check(
+            "already on origin/main" in err_rejoin_pruned,
+            "join on already-shipped local branch whose origin/wt/* was pruned still reports already on origin/main",
+        )
+        quiet(RB.leave, B, e_pw["id"])
+        quiet(RB.leave, C, e_pl["id"])
+        for eid_done in (e_pa["id"], e_pm["id"]):
+            if eid_done in line_ids(A):
+                quiet(RB.leave, A, eid_done)
     finally:
         for k, v in saved.items():
             if v is None:
