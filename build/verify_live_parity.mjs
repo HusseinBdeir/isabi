@@ -548,12 +548,13 @@ async function main() {
       info('llm-quota-guard', 'Stubbing /api/ai-edge and /api/ask via CDP Fetch ($0 Gemini quota burn)');
     }
 
-    await cdpSend('Page.navigate', { url: OPTS.url });
+    await cdpSend('Page.navigate', { url: OPTS.url }, 90000);
 
     // Wait for Command Center boot + seed records ready + #authGate sign-in
     // Note: when window.__MFG_HEADLESS_TEST is true, app.js intentionally pauses on #authGate
     // even with autologin=1 until a quick-seat or demo sandbox button is clicked.
-    const bootDeadline = Date.now() + 45000;
+    const bootTimeoutMs = Number(process.env.ISABI_PARITY_BOOT_TIMEOUT_MS) || (IS_LOCAL_TARGET ? 45000 : 240000);
+    const bootDeadline = Date.now() + bootTimeoutMs;
     let booted = false;
     while (Date.now() < bootDeadline) {
       try {
@@ -569,7 +570,7 @@ async function main() {
           }
           const wsEl = document.getElementById('workspace');
           return { ready: Boolean(wsEl && wsEl.offsetParent !== null && wsEl.children.length > 0) };
-        })()`, 5000);
+        })()`, 15000);
         if (state && state.ready) {
           booted = true;
           break;
