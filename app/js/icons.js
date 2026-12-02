@@ -381,6 +381,7 @@
     if (colKey === 'unit' && /^(?:hsp_|re_|hospitality|realestate|membershipRows|leases|re_sales|units|workorders)/i.test(String(tableKey || ''))) return true;
     if (NON_ENTITY_COLS.has(colKey)) return false;
     if (colKey === 'name' && tableKey === 'uoms') return false;
+    if (colKey === 'origin' && tableKey === 'attendance') return false;
     return ENTITY_NAME_COLS.has(colKey);
   }
 

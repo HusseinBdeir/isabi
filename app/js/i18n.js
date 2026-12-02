@@ -17759,7 +17759,19 @@
       "(Optional)": "(اختياري)",
       "Optional column, hidden by default": "عمود اختياري، مخفي افتراضياً",
       "Joint Venture 50/50 quarry or crusher site": "موقع مقلع أو كسارة شراكة 50/50",
-      "Customer delivery site with 3rd-party haulage only": "موقع تسليم للعميل بنقل خارجي فقط"
+      "Customer delivery site with 3rd-party haulage only": "موقع تسليم للعميل بنقل خارجي فقط",
+      "From the Beginning": "من البداية",
+      "Count people ticked now": "احتساب الأشخاص المحددين حالياً",
+      "Count everyone on the machine": "احتساب الجميع على جهاز الحضور",
+      "Count on the machine": "الاحتساب من جهاز الحضور",
+      "Count on the machine from date": "تاريخ بدء الاحتساب من جهاز الحضور",
+      "Default: everyone stays By Hand until ticked. Unticked punches stay in the punch log only.": "الافتراضي: يبقى الجميع يدوياً حتى يتم تحديدهم. تبقى بصمات غير المحددين في سجل البصمات فقط.",
+      "Everyone defaults to By Hand until switched to On the Machine. Punches for By Hand staff stay in the punch log and count no overtime, lateness or absence.": "يكون الجميع يدوياً افتراضياً حتى يتم تحويلهم إلى على جهاز الحضور. تبقى بصمات الموظفين اليدويين في سجل البصمات ولا تحتسب أي عمل إضافي أو تأخير أو غياب.",
+      "Counts every recorded punch from the beginning and brings back any earlier machine rows.": "يحتسب كل بصمة مسجلة منذ البداية ويعيد أي صفوف سابقة من الجهاز.",
+      "Punches before this date stay By Hand. Unticking moves a person to By Hand from today and keeps earlier days.": "تبقى البصمات قبل هذا التاريخ يدوية. إلغاء التحديد ينقل الموظف إلى يدوي من اليوم مع الإبقاء على الأيام السابقة.",
+      "Default: punches stay in the punch log and overtime, lateness and absence are keyed by hand.": "الافتراضي: تبقى البصمات في سجل البصمات ويتم إدخال العمل الإضافي والتأخير والغياب يدوياً.",
+      "Counts every recorded machine punch from the beginning and brings back earlier machine rows.": "يحتسب كل بصمة مسجلة على الجهاز منذ البداية ويعيد صفوف الجهاز السابقة.",
+      "Counts machine punches from this date onward; earlier punches stay By Hand.": "يحتسب بصمات الجهاز من هذا التاريخ فصاعداً؛ وتبقى البصمات السابقة يدوية."
     },
     fr: {
       "Check this pattern with the staff below, or pay overtime by the exact minute instead of rounding up.": "Vérifiez ce schéma avec le personnel ci-dessous, ou payez les heures sup à la minute exacte au lieu d'arrondir.",
@@ -35500,7 +35512,19 @@
       "(Optional)": "(Optionnel)",
       "Optional column, hidden by default": "Colonne optionnelle, masquée par défaut",
       "Joint Venture 50/50 quarry or crusher site": "Site de carrière ou concasseur en coentreprise 50/50",
-      "Customer delivery site with 3rd-party haulage only": "Site de livraison client avec transport tiers uniquement"
+      "Customer delivery site with 3rd-party haulage only": "Site de livraison client avec transport tiers uniquement",
+      "From the Beginning": "Depuis le début",
+      "Count people ticked now": "Compter les personnes cochées maintenant",
+      "Count everyone on the machine": "Compter tout le monde sur la pointeuse",
+      "Count on the machine": "Comptage sur la pointeuse",
+      "Count on the machine from date": "Date de début sur la pointeuse",
+      "Default: everyone stays By Hand until ticked. Unticked punches stay in the punch log only.": "Par défaut : tout le monde reste en Manuel jusqu’à sélection. Les pointages non cochés restent uniquement dans le journal.",
+      "Everyone defaults to By Hand until switched to On the Machine. Punches for By Hand staff stay in the punch log and count no overtime, lateness or absence.": "Chacun est en Manuel par défaut jusqu’au passage Sur la pointeuse. Les pointages en Manuel restent dans le journal sans compter d’heures supplémentaires, retard ou absence.",
+      "Counts every recorded punch from the beginning and brings back any earlier machine rows.": "Compte chaque pointage enregistré depuis le début et restaure les lignes de pointeuse précédentes.",
+      "Punches before this date stay By Hand. Unticking moves a person to By Hand from today and keeps earlier days.": "Les pointages avant cette date restent en Manuel. Décocher repasse la personne en Manuel dès aujourd’hui en conservant les jours précédents.",
+      "Default: punches stay in the punch log and overtime, lateness and absence are keyed by hand.": "Par défaut : les pointages restent dans le journal et les heures supplémentaires, retards et absences sont saisis manuellement.",
+      "Counts every recorded machine punch from the beginning and brings back earlier machine rows.": "Compte chaque pointage enregistré sur la pointeuse depuis le début et restaure les lignes précédentes.",
+      "Counts machine punches from this date onward; earlier punches stay By Hand.": "Compte les pointages à partir de cette date ; les pointages antérieurs restent en Manuel."
     }
   };
 

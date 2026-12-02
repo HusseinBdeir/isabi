@@ -212485,12 +212485,16 @@
     // Public holidays are opt-in per person (default: does not receive them).
     const savedHolidaysOn = staffReceivesHolidays(entry.name, entry.company);
     let draftHolidaysOn = savedHolidaysOn;
-    // Attendance from the machine or by hand (a per-person choice only while the business counts the machine
-    // for selected people).
+    // Attendance from the machine or by hand (defaults to By Hand for everyone until switched to On the Machine).
     const ssmCaptureCfg = getCompanyAttCaptureConfig(entry.company);
     const ssmCaptureSelectable = ssmCaptureCfg.mode === 'selected';
-    const savedOnMachine = !ssmCaptureSelectable || ssmCaptureCfg.staff.includes(norm(entry.name));
+    const savedOnMachineOpenFrom = ssmCaptureSelectable ? getStaffOpenMachineFrom(ssmCaptureCfg, entry.name) : '';
+    const savedOnMachine = Boolean(savedOnMachineOpenFrom)
+      || (!ssmCaptureSelectable && isStaffOnMachineAt(ssmCaptureCfg.mode, ssmCaptureCfg.all_from, ssmCaptureCfg.people, norm(entry.name), today));
     let draftOnMachine = savedOnMachine;
+    let draftOnMachineFromMode = savedOnMachineOpenFrom === ATT_CAPTURE_FROM_BEGINNING ? 'start' : 'date';
+    let draftOnMachineFromDate = (savedOnMachineOpenFrom && savedOnMachineOpenFrom !== ATT_CAPTURE_FROM_BEGINNING) ? savedOnMachineOpenFrom : today;
+    let ssmAttCaptureArmed = false;
     const ssmCanChangeCapture = ssmCaptureSelectable && canChangeAttCapture(entry.company);
     let draftLateHalfDayMin = Number(rule.late_half_day_after_min != null ? rule.late_half_day_after_min : 60);
     let draftNoClockOutRule = rule.no_clock_out_rule || 'half_day';
@@ -213452,12 +213456,45 @@
                     <span class="badge ${draftOnMachine ? 'badge-brass' : ''}">${draftOnMachine ? 'On the Machine' : 'By Hand'}</span>
                   </div>
                   <div class="ssm-seg-pills">
-                    <button type="button" class="kiosk-qchip ${draftOnMachine ? 'active' : ''}" data-ssm-att-capture="1"${ssmCanChangeCapture ? '' : ' disabled'}>On the Machine</button>
                     <button type="button" class="kiosk-qchip ${draftOnMachine ? '' : 'active'}" data-ssm-att-capture="0"${ssmCanChangeCapture ? '' : ' disabled'}>By Hand</button>
+                    <button type="button" class="kiosk-qchip ${draftOnMachine ? 'active' : ''}" data-ssm-att-capture="1"${ssmCanChangeCapture ? '' : ' disabled'}>On the Machine</button>
                   </div>
-                  <div class="muted" style="font-size:11px;margin-top:4px">${ssmCaptureSelectable
-                    ? 'Applies from today. By hand: punches stay in the punch log and overtime, lateness and absence are keyed by hand.'
-                    : 'This business counts the machine for everyone. To choose people, open Who Uses the Machine on the Staff Roster.'}</div>
+                  ${ssmCaptureSelectable && draftOnMachine ? `
+                    <div class="ssm-att-from-row">
+                      <div class="ssm-seg-pills" role="group" aria-label="Count on the machine">
+                        <button type="button" class="kiosk-qchip ${draftOnMachineFromMode === 'start' ? 'active' : ''}" data-ssm-att-from-mode="start" aria-pressed="${draftOnMachineFromMode === 'start' ? 'true' : 'false'}"${ssmCanChangeCapture ? '' : ' disabled'}>From the Beginning</button>
+                        <button type="button" class="kiosk-qchip ${draftOnMachineFromMode === 'date' ? 'active' : ''}" data-ssm-att-from-mode="date" aria-pressed="${draftOnMachineFromMode === 'date' ? 'true' : 'false'}"${ssmCanChangeCapture ? '' : ' disabled'}>From a Date</button>
+                      </div>
+                      ${draftOnMachineFromMode === 'date' ? `<input type="date" id="ssmAttCaptureFrom" class="ssm-inline-date-inp" value="${esc(draftOnMachineFromDate)}" aria-label="Count on the machine from date"${ssmCanChangeCapture ? '' : ' disabled'}>` : ''}
+                    </div>
+                  ` : ''}
+                  ${(() => {
+                    if (!ssmCanChangeCapture) return '';
+                    const draftFromIso = draftOnMachineFromMode === 'start'
+                      ? ATT_CAPTURE_FROM_BEGINNING
+                      : (isValidStrictIsoCalendarDate(draftOnMachineFromDate) ? draftOnMachineFromDate : today);
+                    if (draftOnMachine === savedOnMachine && (!draftOnMachine || draftFromIso === savedOnMachineOpenFrom)) return '';
+                    let ssmImp = null;
+                    try {
+                      ssmImp = computeAttCaptureImpact({
+                        company: entry.company,
+                        mode: 'selected',
+                        fromMode: draftOnMachineFromMode,
+                        staffFrom: draftFromIso,
+                        staffOn: { [norm(entry.name)]: Boolean(draftOnMachine) },
+                        replaceFromKeys: [norm(entry.name)]
+                      });
+                    } catch (_) { ssmImp = null; }
+                    if (!ssmImp || !ssmImp.withdrawn) return '';
+                    return `<div class="scp-preview" style="margin-top:6px"><span class="scp-pv-item is-warn"><b class="mono">${fmtNum(ssmImp.withdrawn)}</b> <span>machine rows leave attendance</span></span></div>`;
+                  })()}
+                  <div class="muted" style="font-size:11px;margin-top:4px">${!ssmCaptureSelectable
+                    ? 'This business counts the machine for everyone. To choose people, open Who Uses the Machine on the Staff Roster.'
+                    : (!draftOnMachine
+                      ? 'Default: punches stay in the punch log and overtime, lateness and absence are keyed by hand.'
+                      : (draftOnMachineFromMode === 'start'
+                        ? 'Counts every recorded machine punch from the beginning and brings back earlier machine rows.'
+                        : 'Counts machine punches from this date onward; earlier punches stay By Hand.'))}</div>
                 </div>
               </div>
 
@@ -213646,7 +213683,7 @@
             </div>
             <div style="display:flex;gap:8px">
               <button type="button" class="btn" id="ssmCancelBtn">Cancel</button>
-              <button type="button" class="btn btn-primary" id="ssmSaveBtn"${canEditStaffRule ? '' : ' disabled'}>${ic('check_circle')} Save Shift &amp; Policy</button>
+              <button type="button" class="btn btn-primary" id="ssmSaveBtn"${ssmAttCaptureArmed ? ' data-armed="1"' : ''}${canEditStaffRule ? '' : ' disabled'}>${ic('check_circle')} <span>${ssmAttCaptureArmed ? 'Confirm and Apply' : 'Save Shift &amp; Policy'}</span></button>
             </div>
           </div>
         </div>
@@ -213710,6 +213747,10 @@
         if ($('ssmPolEffNote')) draftPolEffNote = String($('ssmPolEffNote').value || '');
         if ($('ssmPolBackfillChk')) draftPolBackfill = Boolean($('ssmPolBackfillChk').checked);
         if ($('ssmCustomPerkInp')) draftCustomPerkInp = String($('ssmCustomPerkInp').value || '');
+        if ($('ssmAttCaptureFrom')) {
+          const capVal = String($('ssmAttCaptureFrom').value || '').trim().slice(0, 10);
+          if (isValidStrictIsoCalendarDate(capVal)) draftOnMachineFromDate = capVal;
+        }
         if ($('ssmDiffExcChk') && $('ssmDiffExcChk').checked) {
           const dayInputs = modal.querySelectorAll('[data-ssm-day-in]');
           if (dayInputs.length) {
@@ -214035,8 +214076,24 @@
           if (!ssmCanChangeCapture) return;
           syncLiveInputs();
           draftOnMachine = btn.getAttribute('data-ssm-att-capture') === '1';
+          ssmAttCaptureArmed = false;
           renderModalInner();
         });
+      });
+      modal.querySelectorAll('[data-ssm-att-from-mode]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          if (!ssmCanChangeCapture) return;
+          syncLiveInputs();
+          draftOnMachineFromMode = btn.getAttribute('data-ssm-att-from-mode') === 'start' ? 'start' : 'date';
+          ssmAttCaptureArmed = false;
+          renderModalInner();
+        });
+      });
+      $('ssmAttCaptureFrom')?.addEventListener('change', e => {
+        const capVal = String(e.target.value || '').trim().slice(0, 10);
+        draftOnMachineFromDate = isValidStrictIsoCalendarDate(capVal) ? capVal : today;
+        ssmAttCaptureArmed = false;
+        renderModalInner();
       });
       $('ssmDiffExcChk')?.addEventListener('change', e => {
         draftHasTimingExc = Boolean(e.target.checked);
@@ -215022,6 +215079,33 @@
       $('ssmSaveBtn')?.addEventListener('click', () => {
         if (!canEditShiftsAndRules(null, entry.company)) return;
         syncLiveInputs();
+        if ($('ssmAttCaptureFrom')) {
+          const capValPre = String($('ssmAttCaptureFrom').value || '').trim().slice(0, 10);
+          if (isValidStrictIsoCalendarDate(capValPre)) draftOnMachineFromDate = capValPre;
+        }
+        const targetOnFrom = draftOnMachineFromMode === 'start'
+          ? ATT_CAPTURE_FROM_BEGINNING
+          : (isValidStrictIsoCalendarDate(draftOnMachineFromDate) ? draftOnMachineFromDate : today);
+        const ssmCapChanged = ssmCanChangeCapture && (draftOnMachine !== savedOnMachine || (draftOnMachine && targetOnFrom !== savedOnMachineOpenFrom));
+        if (ssmCapChanged && !ssmAttCaptureArmed) {
+          let capImp = null;
+          try {
+            capImp = computeAttCaptureImpact({
+              company: entry.company,
+              mode: 'selected',
+              fromMode: draftOnMachineFromMode,
+              staffFrom: targetOnFrom,
+              staffOn: { [norm(entry.name)]: Boolean(draftOnMachine) },
+              replaceFromKeys: [norm(entry.name)]
+            });
+          } catch (_) { capImp = null; }
+          if (capImp && capImp.withdrawn > 0) {
+            ssmAttCaptureArmed = true;
+            draftStudioSection = 'policy';
+            renderModalInner();
+            return;
+          }
+        }
         if (draftHasTimingExc) {
           const halfEntry = Object.entries(draftRawDayInputs || {}).find(([, p]) => p && (Boolean(p.inVal) !== Boolean(p.outVal)));
           if (halfEntry) {
@@ -215130,8 +215214,15 @@
           const hr = setStaffReceivesHolidays(entry.name, entry.company, draftHolidaysOn);
           if (hr && hr.ok === false) toast(hr.error || 'Could not save the holiday setting', 'warn');
         }
-        if (ssmCanChangeCapture && draftOnMachine !== savedOnMachine) {
-          const cr = setStaffOnMachine(entry.name, entry.company, draftOnMachine);
+        if ($('ssmAttCaptureFrom')) {
+          const capVal = String($('ssmAttCaptureFrom').value || '').trim().slice(0, 10);
+          if (isValidStrictIsoCalendarDate(capVal)) draftOnMachineFromDate = capVal;
+        }
+        const targetOnFromSave = draftOnMachineFromMode === 'start'
+          ? ATT_CAPTURE_FROM_BEGINNING
+          : (isValidStrictIsoCalendarDate(draftOnMachineFromDate) ? draftOnMachineFromDate : today);
+        if (ssmCanChangeCapture && (draftOnMachine !== savedOnMachine || (draftOnMachine && targetOnFromSave !== savedOnMachineOpenFrom))) {
+          const cr = setStaffOnMachine(entry.name, entry.company, draftOnMachine, targetOnFromSave, { replaceOpenFrom: true });
           if (cr && cr.ok === false) toast(cr.error || 'Could not save who uses the machine', 'warn');
         }
         const bfCnt = saveRes && saveRes.attBackfill ? Number(saveRes.attBackfill.updatedRows || 0) : 0;
@@ -217190,25 +217281,44 @@
     return { ok: true, changed: true, recalcRows: rc.attUpdated + rc.punchesUpdated, handKept: rc.handKept };
   }
 
-  // ---- Who uses the attendance machine (owner 2026-12-01) ----
-  // Per business, the machine (wall kiosk, door tablet) makes attendance for everyone (mode 'all': the default,
-  // and what every business did before this setting) or only for the people ticked (mode 'selected'), each
-  // from a date. Everyone else keeps attendance by hand: their punches stay in the punch log and make no
-  // attendance row, so no lateness, half day or overtime comes from the machine for them.
+  // ---- Who uses the attendance machine (owner 2026-12-01, updated 2026-12-02) ----
+  // Per business, every person defaults to By Hand (mode 'selected', people {}) until switched to On the Machine
+  // (individual staff ticked, or mode 'all' for Everyone), either From the Beginning ('1970-01-01') or From a Date.
+  // For anyone By Hand on a given day, punches stay in the punch log and make no attendance row, so no lateness,
+  // half day or overtime comes from the machine for them.
   // Stored on the business like the holiday selection, on its own clock:
-  //   workSchedules.companyPolicyDefaults[norm(co)].att_capture = { mode, people: { key: [{ from, to }] }, updated_at }
-  // `people` is dated the way holiday people are (normalizeHolidayPeople): ticking starts a period, unticking
-  // ends it yesterday, so days already counted from the machine stay as they were.
+  //   workSchedules.companyPolicyDefaults[norm(co)].att_capture = { mode, all_from?, people: { key: [{ from, to }] }, updated_at }
+  // `people` is dated the way holiday people are (normalizeHolidayPeople): ticking starts a period (from the
+  // beginning or from the chosen date), unticking ends it yesterday, so days already counted from the machine stay.
   // A machine row for a person and day that is by hand is taken out of attendance as a void whose reason is
   // ATT_CAPTURE_VOID_REASON (the server signs the seat that made the change); that reason is how the row is
   // recognised and brought back when the person is on the machine for that day again.
   // `var`: syncAttendanceRecordFromPunch can run before this line is reached at start-up.
   var _attCaptureIdx = new Map();
   var _attCaptureSettleTried = new Set();
+  var ATT_CAPTURE_FROM_BEGINNING = '1970-01-01';
   const ATT_CAPTURE_VOID_REASON = 'Attendance kept by hand: machine punch not counted';
 
   function normalizeAttCaptureMode(m) {
-    return m === 'selected' ? 'selected' : 'all';
+    return m === 'all' ? 'all' : 'selected';
+  }
+
+  function normalizeAttCaptureAllFrom(v) {
+    const d = String(v || '').slice(0, 10);
+    return (/^\d{4}-\d{2}-\d{2}$/.test(d) && d > ATT_CAPTURE_FROM_BEGINNING && isValidStrictIsoCalendarDate(d)) ? d : '';
+  }
+
+  function isStaffOnMachineAt(mode, allFrom, people, staffKey, isoDate) {
+    const d = String(isoDate || todayISO()).slice(0, 10);
+    if (mode === 'all') return !allFrom || d >= allFrom;
+    return holidayPeopleReceiveOn(people && people[staffKey], d);
+  }
+
+  function getStaffOpenMachineFrom(cfg, staffName) {
+    const sk = norm(staffName);
+    const periods = (cfg && cfg.people && sk && Array.isArray(cfg.people[sk])) ? cfg.people[sk] : [];
+    const openP = periods.find(p => p && !p.to) || null;
+    return openP ? openP.from : '';
   }
 
   // The business's stored choice (a normalized copy; never the live object). `staff` lists the people on the
@@ -217217,9 +217327,11 @@
     const ws = ensureWorkSchedulesState();
     const entry = ws.companyPolicyDefaults[norm(company)];
     const raw = (entry && typeof entry === 'object' && entry.att_capture && typeof entry.att_capture === 'object') ? entry.att_capture : null;
+    const mode = normalizeAttCaptureMode(raw && raw.mode);
+    const all_from = mode === 'all' ? normalizeAttCaptureAllFrom(raw && raw.all_from) : '';
     const people = normalizeHolidayPeople(raw && raw.people);
     const staff = Object.keys(people).filter(k => holidayPeopleOpen(people[k]));
-    return { mode: normalizeAttCaptureMode(raw && raw.mode), people, staff, updated_at: String((raw && raw.updated_at) || ''), exists: Boolean(raw) };
+    return { mode, all_from, people, staff, updated_at: String((raw && raw.updated_at) || ''), exists: Boolean(raw) };
   }
 
   // Stores the choice on the business's entry and keeps whatever else that entry holds.
@@ -217232,37 +217344,45 @@
     const prevObj = (prev && typeof prev === 'object') ? prev : (prev ? { group_id: String(prev) } : {});
     const prevTs = String((prevObj.att_capture && prevObj.att_capture.updated_at) || '');
     const nowIso = _nextWsUpdatedIso(prevTs > String(prevObj.updated_at || '') ? prevTs : prevObj.updated_at);
+    const nextMode = normalizeAttCaptureMode(cfg && cfg.mode);
+    const nextAllFrom = nextMode === 'all' ? normalizeAttCaptureAllFrom(cfg && cfg.all_from) : '';
+    const capObj = { mode: nextMode, people: normalizeHolidayPeople(cfg && cfg.people), updated_at: nowIso };
+    if (nextAllFrom) capObj.all_from = nextAllFrom;
     ws.companyPolicyDefaults[coKey] = Object.assign({}, prevObj, {
       company: prevObj.company || co,
-      att_capture: { mode: normalizeAttCaptureMode(cfg && cfg.mode), people: normalizeHolidayPeople(cfg && cfg.people), updated_at: nowIso },
+      att_capture: capObj,
       updated_at: nowIso
     });
     _TIME24_WS_REV++;
     return ws.companyPolicyDefaults[coKey];
   }
 
-  // Null while the business counts the machine for everyone; else who is on it and from when. Kept per stored
-  // choice object, so a save or a sync that replaces the choice is seen at once.
+  // Cached per-company attendance capture state. Defaults to selected / {} (By Hand) when nothing is stored yet.
   function companyAttCaptureIndex(company) {
     const ws = ensureWorkSchedulesState();
     const coKey = norm(company);
     const entry = coKey ? ws.companyPolicyDefaults[coKey] : null;
-    const raw = (entry && typeof entry === 'object') ? entry.att_capture : null;
-    if (!raw || typeof raw !== 'object' || raw.mode !== 'selected') return null;
+    const raw = (entry && typeof entry === 'object' && entry.att_capture && typeof entry.att_capture === 'object') ? entry.att_capture : null;
+    if (!raw) return { raw: null, mode: 'selected', allFrom: '', people: {} };
     let hit = _attCaptureIdx.get(coKey);
     if (!hit || hit.raw !== raw) {
-      hit = { raw, people: normalizeHolidayPeople(raw.people) };
+      const mode = normalizeAttCaptureMode(raw.mode);
+      hit = { raw, mode, allFrom: mode === 'all' ? normalizeAttCaptureAllFrom(raw.all_from) : '', people: normalizeHolidayPeople(raw.people) };
       _attCaptureIdx.set(coKey, hit);
     }
     return hit;
   }
 
-  // Does the machine make attendance for this person on this day? True for everyone unless their business
-  // counts the machine for selected people only and they are not ticked for that day.
+  // True whenever staff can differ (selected mode or Everyone starting after today).
+  function companyShowsPerStaffAttCapture(company) {
+    const idx = companyAttCaptureIndex(company);
+    return !(idx.mode === 'all' && (!idx.allFrom || idx.allFrom <= todayISO()));
+  }
+
+  // Does the machine make attendance for this person on this day? False by default until switched to On the Machine.
   function staffOnMachineOn(staffName, company, isoDate) {
     const idx = companyAttCaptureIndex(company);
-    if (!idx) return true;
-    return holidayPeopleReceiveOn(idx.people[norm(staffName)], String(isoDate || todayISO()).slice(0, 10));
+    return isStaffOnMachineAt(idx.mode, idx.allFrom, idx.people, norm(staffName), isoDate);
   }
 
   // A row the machine made: a door tablet row, or a wall kiosk row, known by the note the kiosk itself writes
@@ -217276,21 +217396,9 @@
     return Boolean(a && (a.origin === 'door_tablet' || a.origin === 'wall_kiosk' || KIOSK_MADE_NOTE_RE.test(String(a.notes || ''))));
   }
 
-  // The day newly ticked people are counted from when no day is chosen: today while the business already
-  // counts selected people; on the switch from Everyone, the day of its earliest machine row, so the days
-  // already counted for the people ticked stay as they are (only the people left unticked lose their rows).
-  function attCaptureDefaultFrom(company) {
-    const today = todayISO();
-    if (getCompanyAttCaptureConfig(company).mode === 'selected') return today;
-    const coNorm = norm(company);
-    let first = today;
-    (STATE.customRecords.attendance || []).forEach(a => {
-      if (!a || !a.staff || norm(a.company || '') !== coNorm || !isMachineMadeAttRow(a)) return;
-      if (a.voided && !isAttCaptureWithdrawnRow(a)) return;
-      const d = String(a.set_date || a.date || '').slice(0, 10);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d < first) first = d;
-    });
-    return first;
+  // Default date picker value when "From a Date" is chosen.
+  function attCaptureDefaultFrom() {
+    return todayISO();
   }
 
   // A machine row a person has since corrected is that person's row and is never taken out.
@@ -217314,8 +217422,8 @@
   // (opts.prev = the choice before that Apply) and only while no other row stands for that person and day; it
   // is never brought back by the pass after a cloud pull, so voiding a row keyed by hand later does not put a
   // machine row back by itself. Left alone: rows a person corrected, rows in a closed month, Extra and
-  // Config rows. opts.dry counts without writing; opts.mode / opts.people judge a choice that is not stored
-  // yet (the preview); opts.onlyNew skips rows this page already tried (the pass after a cloud pull).
+  // Config rows. opts.dry counts without writing; opts.mode / opts.allFrom / opts.people judge a choice that
+  // is not stored yet (the preview); opts.onlyNew skips rows this page already tried (the pass after a cloud pull).
   // Days worked out again from the punch log (`rebuilt`, counted without a dollar figure: their pay is worked
   // out when they are written): a row coming back whose day has a later punch than the row shows is brought
   // up to that punch; and with opts.prev (the choice before an Apply) a day the Apply switches on, punched
@@ -217328,13 +217436,15 @@
     if (!coNorm || !Array.isArray(STATE.customRecords.attendance)) return out;
     const cfg = getCompanyAttCaptureConfig(co);
     const mode = normalizeAttCaptureMode(opts.mode || cfg.mode);
+    const allFrom = opts.mode ? normalizeAttCaptureAllFrom(opts.allFrom) : cfg.all_from;
     const people = opts.people ? normalizeHolidayPeople(opts.people) : cfg.people;
-    const onMachine = (sk, d) => mode !== 'selected' || holidayPeopleReceiveOn(people[sk], d);
+    const onMachine = (sk, d) => isStaffOnMachineAt(mode, allFrom, people, sk, d);
     // The choice before an Apply: only the days that Apply switches on can get a row back or a row made.
     const hasPrev = Boolean(opts.prev);
-    const prevMode = hasPrev ? normalizeAttCaptureMode(opts.prev.mode) : 'all';
+    const prevMode = hasPrev ? normalizeAttCaptureMode(opts.prev.mode) : 'selected';
+    const prevAllFrom = hasPrev ? normalizeAttCaptureAllFrom(opts.prev.all_from) : '';
     const prevPeople = hasPrev ? normalizeHolidayPeople(opts.prev.people) : {};
-    const wasOn = (sk, d) => prevMode !== 'selected' || holidayPeopleReceiveOn(prevPeople[sk], d);
+    const wasOn = (sk, d) => isStaffOnMachineAt(prevMode, prevAllFrom, prevPeople, sk, d);
     const rows = STATE.customRecords.attendance;
     const dayOf = a => String(a.set_date || a.date || '').slice(0, 10);
     const isDayRow = a => !/^(extra|config)/i.test(String(a.type || a.status || ''));
@@ -217475,10 +217585,11 @@
     return out;
   }
 
-  // The choice an Apply would store: the business's mode and people after the ticks in spec.staffOn
+  // The choice an Apply would store: the business's mode, all_from and people after the ticks in spec.staffOn
   // ({ '<staff>': bool }, only the people touched in the dialog). Newly ticked: on the machine from
-  // spec.staffFrom (today unless an earlier day is chosen on purpose); a person already on it who is ticked
-  // again with an earlier day is counted from that day. Unticked: by hand from today, earlier days stay.
+  // spec.fromMode === 'start' ('1970-01-01') or spec.staffFrom (today unless another date is chosen); a person
+  // already on it who is ticked with an earlier day (or in replaceFromKeys) moves to that day. Unticked: by
+  // hand from today, earlier days stay.
   function planCompanyAttCapture(spec) {
     const co = String((spec && spec.company) || '').trim();
     const cfg = getCompanyAttCaptureConfig(co);
@@ -217486,22 +217597,40 @@
     const today = todayISO();
     const yday = shiftCalAddDays(today, -1);
     const rawFrom = String((spec && spec.staffFrom) || '').slice(0, 10);
-    const from = (/^\d{4}-\d{2}-\d{2}$/.test(rawFrom) && rawFrom <= today) ? rawFrom : attCaptureDefaultFrom(co);
+    const fromStartRequested = Boolean(spec && (spec.fromMode === 'start' || spec.staffFrom === 'start' || rawFrom === ATT_CAPTURE_FROM_BEGINNING));
+    const from = fromStartRequested
+      ? ATT_CAPTURE_FROM_BEGINNING
+      : ((/^\d{4}-\d{2}-\d{2}$/.test(rawFrom) && isValidStrictIsoCalendarDate(rawFrom)) ? rawFrom : attCaptureDefaultFrom(co));
+    let allFrom = '';
+    if (mode === 'all') {
+      if (spec && spec.fromMode === 'date') allFrom = normalizeAttCaptureAllFrom(spec.allFrom || rawFrom || today);
+      else if (spec && spec.fromMode === 'start') allFrom = '';
+      else if (spec && spec.allFrom != null) allFrom = normalizeAttCaptureAllFrom(spec.allFrom);
+      else if (!fromStartRequested && rawFrom) allFrom = normalizeAttCaptureAllFrom(rawFrom);
+    }
+    const replaceSet = new Set(((spec && spec.replaceFromKeys) || []).map(norm).filter(Boolean));
     let people = cfg.people;
-    const staffOn = (spec && spec.staffOn) || {};
+    const staffOn = mode === 'selected' ? ((spec && spec.staffOn) || {}) : {};
     Object.keys(staffOn).forEach(k0 => {
       const sk = norm(k0);
       if (!sk) return;
       const cur = people[sk] || [];
       const openP = cur.find(p => !p.to) || null;
       if (staffOn[k0]) {
-        if (!openP || from < openP.from) people = holidayPeopleStart(people, sk, from);
+        if (!openP || from < openP.from) {
+          people = holidayPeopleStart(people, sk, from);
+        } else if (replaceSet.has(sk) && from > openP.from) {
+          const closedBefore = cur.filter(p => p.to && p.to < from);
+          const next = Object.assign({}, people);
+          next[sk] = closedBefore.concat([{ from, to: '' }]);
+          people = normalizeHolidayPeople(next);
+        }
       } else if (openP) {
         people = holidayPeopleStop(people, sk, yday);
       }
     });
-    const changed = mode !== cfg.mode || JSON.stringify(people) !== JSON.stringify(cfg.people) || (!cfg.exists && mode === 'selected');
-    return { company: co, mode, people, prev: cfg, changed, staffNow: Object.keys(people).filter(k => holidayPeopleOpen(people[k])).length };
+    const changed = mode !== cfg.mode || (mode === 'all' && allFrom !== cfg.all_from) || JSON.stringify(people) !== JSON.stringify(cfg.people);
+    return { company: co, mode, allFrom, people, prev: cfg, changed, staffNow: Object.keys(people).filter(k => holidayPeopleOpen(people[k])).length };
   }
 
   // Read-only: the rows an Apply of this spec would take out of attendance or bring back, per person, and what
@@ -217509,8 +217638,9 @@
   // again from the punch log (a count: their pay is known once they are written).
   function computeAttCaptureImpact(spec) {
     const plan = planCompanyAttCapture(spec);
-    const rc = settleAttCaptureRows(plan.company, { dry: true, mode: plan.mode, people: plan.people, prev: plan.prev });
-    return Object.assign(rc, { company: plan.company, mode: plan.mode, changed: plan.changed, staffNow: plan.staffNow });
+    const rc = settleAttCaptureRows(plan.company, { dry: true, mode: plan.mode, allFrom: plan.allFrom, people: plan.people, prev: plan.prev });
+    const changed = plan.changed || (!plan.prev.exists && rc.withdrawn > 0);
+    return Object.assign(rc, { company: plan.company, mode: plan.mode, allFrom: plan.allFrom, changed, staffNow: plan.staffNow });
   }
 
   // Stores who uses the machine for one business and settles its machine rows.
@@ -217519,8 +217649,16 @@
     if (!co) return { ok: false, error: 'Choose a business' };
     if (!canChangeAttCapture(co)) return { ok: false, error: 'Changing who uses the machine needs a seat that can change attendance rules and void records for this business' };
     const plan = planCompanyAttCapture(spec);
-    if (!plan.changed) return { ok: true, changed: false, withdrawn: 0, restored: 0, rebuilt: 0, handKept: 0, closedKept: 0, staffNow: plan.staffNow, mode: plan.mode };
-    saveCompanyAttCaptureConfig(co, { mode: plan.mode, people: plan.people });
+    if (!plan.changed) {
+      if (plan.prev.exists) {
+        return { ok: true, changed: false, withdrawn: 0, restored: 0, rebuilt: 0, handKept: 0, closedKept: 0, staffNow: plan.staffNow, mode: plan.mode };
+      }
+      const probe = settleAttCaptureRows(co, { dry: true, mode: plan.mode, allFrom: plan.allFrom, people: plan.people, prev: plan.prev });
+      if (!probe.withdrawn) {
+        return { ok: true, changed: false, withdrawn: 0, restored: 0, rebuilt: 0, handKept: 0, closedKept: 0, staffNow: plan.staffNow, mode: plan.mode };
+      }
+    }
+    saveCompanyAttCaptureConfig(co, { mode: plan.mode, all_from: plan.allFrom, people: plan.people });
     const rc = settleAttCaptureRows(co, { prev: plan.prev });
     saveLocalAuthAndRecords();
     postWorkScheduleMutation({ op: 'set_company_att_capture', company: co });
@@ -217529,27 +217667,48 @@
   }
 
   // One person's switch (staff schedule studio), in a business that counts the machine for selected people.
-  function setStaffOnMachine(staffName, company, on, fromIso) {
+  function setStaffOnMachine(staffName, company, on, fromIso, opts = {}) {
     const co = String(company || '').trim();
     const k = norm(staffName);
     if (!k || !co) return { ok: false, error: 'Staff member and business are required' };
     const cfg = getCompanyAttCaptureConfig(co);
     if (cfg.mode !== 'selected') return { ok: false, error: 'This business counts the machine for everyone' };
-    if (cfg.staff.includes(k) === Boolean(on)) return { ok: true, changed: false };
-    return applyCompanyAttCapture({ company: co, mode: 'selected', staffOn: { [k]: Boolean(on) }, staffFrom: fromIso });
+    const rawFrom = String(fromIso || '').slice(0, 10);
+    const targetFrom = (fromIso === 'start' || rawFrom === ATT_CAPTURE_FROM_BEGINNING)
+      ? ATT_CAPTURE_FROM_BEGINNING
+      : ((/^\d{4}-\d{2}-\d{2}$/.test(rawFrom) && isValidStrictIsoCalendarDate(rawFrom)) ? rawFrom : todayISO());
+    const curOpenFrom = getStaffOpenMachineFrom(cfg, k);
+    if (!on && !curOpenFrom) return { ok: true, changed: false };
+    if (Boolean(on) && curOpenFrom === targetFrom) return { ok: true, changed: false };
+    return applyCompanyAttCapture({
+      company: co,
+      mode: 'selected',
+      staffOn: { [k]: Boolean(on) },
+      staffFrom: targetFrom,
+      replaceFromKeys: opts.replaceOpenFrom === false ? [] : [k]
+    });
   }
 
   // After a cloud pull: a row an out-of-date tablet made for a person who is by hand is taken out, by a seat
   // that may change the choice. Each row is tried once per stored choice (a row the server refuses is not
-  // sent again and again). Rows are never brought back here. Does nothing while no business has a selection.
+  // sent again and again). Rows are never brought back here. Covers unconfigured businesses too (default By Hand).
   function settleAttCaptureAfterSync() {
     if (!STATE.authed || STATE.kioskLocked || isDemoScopeActive() || !canVoid()) return 0;
     const ws = ensureWorkSchedulesState();
-    let n = 0;
+    const coMap = new Map();
     Object.keys(ws.companyPolicyDefaults || {}).forEach(coKey => {
       const entry = ws.companyPolicyDefaults[coKey];
-      if (!entry || typeof entry !== 'object' || !entry.att_capture) return;
-      const co = String(entry.company || coKey);
+      if (!entry || typeof entry !== 'object') return;
+      const co = String(entry.company || coKey).trim();
+      if (co && !coMap.has(norm(co))) coMap.set(norm(co), co);
+    });
+    (Array.isArray(STATE.customRecords && STATE.customRecords.attendance) ? STATE.customRecords.attendance : []).forEach(a => {
+      if (!a || a.voided || !a.company || !isMachineMadeAttRow(a)) return;
+      const co = String(a.company || '').trim();
+      if (co && !coMap.has(norm(co))) coMap.set(norm(co), co);
+    });
+    let n = 0;
+    coMap.forEach(co => {
       if (!canEditShiftsAndRules(null, co)) return;
       const rc = settleAttCaptureRows(co, { onlyNew: true, deferApply: true });
       n += rc.withdrawn + rc.restored + rc.rebuilt;
@@ -217569,10 +217728,20 @@
     const cfg = co ? getCompanyAttCaptureConfig(co) : null;
     const stateHtml = !cfg
       ? ''
-      : (cfg.mode === 'selected'
-        ? `<span class="badge badge-brass"><b class="mono" data-no-i18n="1">${fmtNum(cfg.staff.length)}</b> <span>on the machine</span></span>`
-        : '<span class="badge">Everyone</span>');
+      : (cfg.mode === 'all'
+        ? (cfg.all_from && cfg.all_from > todayISO()
+          ? `<span class="badge"><span>Everyone</span> · <b class="mono" data-no-i18n="1">${esc(fmtDateDMY(cfg.all_from))}</b></span>`
+          : '<span class="badge">Everyone</span>')
+        : (cfg.staff.length > 0
+          ? `<span class="badge badge-brass"><b class="mono" data-no-i18n="1">${fmtNum(cfg.staff.length)}</b> <span>on the machine</span></span>`
+          : '<span class="badge">By Hand</span>'));
     return `<button type="button" class="btn ${opts.mini ? 'kiosk-mini-btn' : ''}" data-open-att-capture="${esc(co)}">${ic('clock_in')} <span>Who Uses the Machine</span> ${stateHtml}</button>`;
+  }
+
+  function renderStaffAttCapturePillHtml(staffName, company) {
+    if (!companyShowsPerStaffAttCapture(company)) return '';
+    const onToday = staffOnMachineOn(staffName, company, todayISO());
+    return `<button type="button" class="kiosk-pin-pill ${onToday ? 'is-set' : ''}" data-open-att-capture="${esc(company || '')}" data-att-capture-staff="${esc(staffName)}">${ic('clock_in')} <span>${onToday ? 'On the Machine' : 'By Hand'}</span></button>`;
   }
 
   function closeAttCaptureModal() {
@@ -217583,9 +217752,10 @@
     if (STATE.view === 'kiosks' || STATE.view === 'payroll_attendance') renderApp();
   }
 
-  // Who Uses the Machine: per business, everyone or only the people ticked. Before Apply the dialog shows the
-  // machine rows that would leave attendance (or come back) and, for a seat that sees payroll dollars, what
-  // that does to pay; an Apply that takes rows out asks for a second click.
+  // Who Uses the Machine: per business, everyone defaults to By Hand until switched to On the Machine
+  // (selected people or Everyone), either From the Beginning or From a Date. Before Apply the dialog shows
+  // the machine rows that would leave attendance (or come back) and, for a seat that sees payroll dollars,
+  // what that does to pay; an Apply that takes rows out asks for a second click.
   function openAttCaptureModal(opts = {}) {
     const buAll = getAttendanceDefaultsCompanies(STATE.company);
     const buList = buAll.length ? buAll : [defaultEntryCompany() || 'WTC'];
@@ -217594,16 +217764,17 @@
     const startCo = buList.find(c => norm(c) === wantCo) || buList.find(c => norm(c) === norm(scopedCo)) || buList[0];
     const today = todayISO();
     const gen = ++_attCaptureDialogGen;   // this opening of the dialog
-    const st = { company: startCo, mode: 'all', staffOn: {}, staffFrom: today, fromDefault: today, search: String(opts.focusStaff || '').slice(0, 40), armed: false, staffCache: null, touched: false, stamp: '', busy: false };
+    const st = { company: startCo, mode: 'selected', fromMode: 'date', staffFromDate: today, touchedFromMode: false, staffOn: {}, explicitKeys: new Set(), search: String(opts.focusStaff || '').slice(0, 40), armed: false, staffCache: null, touched: false, stamp: '', busy: false };
     const loadCompany = co => {
       const cfgCo = getCompanyAttCaptureConfig(co);
       st.company = co;
       st.mode = cfgCo.mode;
       st.stamp = cfgCo.updated_at;
       st.staffOn = {};
-      // On the switch from Everyone the people ticked keep the days already counted (see attCaptureDefaultFrom).
-      st.fromDefault = attCaptureDefaultFrom(co);
-      st.staffFrom = st.fromDefault;
+      st.explicitKeys = new Set();
+      st.fromMode = (cfgCo.mode === 'all' && !cfgCo.all_from) ? 'start' : 'date';
+      st.staffFromDate = (cfgCo.mode === 'all' && cfgCo.all_from) ? cfgCo.all_from : today;
+      st.touchedFromMode = false;
       st.armed = false;
       st.staffCache = null;
       st.touched = false;
@@ -217640,7 +217811,8 @@
           const k = norm(p.staff);
           cnt.set(k, (cnt.get(k) || 0) + 1);
         });
-        const saved = new Set(getCompanyAttCaptureConfig(st.company).staff);
+        const cfgNow = getCompanyAttCaptureConfig(st.company);
+        const saved = new Set(cfgNow.staff);
         const seen = new Set();
         const list = [];
         // statusFilter 'active' is the test for a contract in force today (activeOnly alone also returns people
@@ -217650,14 +217822,25 @@
           const key = norm(s.name);
           if (seen.has(key)) return;
           seen.add(key);
-          list.push({ key, name: s.name, saved: saved.has(key), n: cnt.get(key) || 0 });
+          list.push({ key, name: s.name, saved: saved.has(key), savedFrom: getStaffOpenMachineFrom(cfgNow, s.name), n: cnt.get(key) || 0 });
         });
         list.sort((a, b) => (b.n - a.n) || a.name.localeCompare(b.name));
         st.staffCache = list;
       }
       return st.staffCache.map(s => Object.assign({}, s, { on: Object.prototype.hasOwnProperty.call(st.staffOn, s.key) ? Boolean(st.staffOn[s.key]) : s.saved }));
     };
-    const specNow = () => ({ company: st.company, mode: st.mode, staffOn: Object.assign({}, st.staffOn), staffFrom: st.staffFrom });
+    const specNow = () => {
+      const effFrom = st.fromMode === 'start' ? ATT_CAPTURE_FROM_BEGINNING : (st.staffFromDate || today);
+      return {
+        company: st.company,
+        mode: st.mode,
+        fromMode: st.fromMode,
+        staffFrom: effFrom,
+        allFrom: st.fromMode === 'start' ? '' : (st.staffFromDate || today),
+        staffOn: Object.assign({}, st.staffOn),
+        replaceFromKeys: Array.from(st.explicitKeys)
+      };
+    };
 
     const render = () => {
       const canWrite = canChangeAttCapture(st.company);
@@ -217676,7 +217859,7 @@
           <div class="modal-head">
             <div>
               <div class="modal-title">${ic('clock_in')} <span>Who Uses the Machine</span></div>
-              <div class="modal-sub">Choose whose attendance comes from the attendance machine. Everyone else stays by hand: overtime, lateness and absence are keyed by hand for them.</div>
+              <div class="modal-sub">Everyone defaults to By Hand until switched to On the Machine. Punches for By Hand staff stay in the punch log and count no overtime, lateness or absence.</div>
             </div>
             <button type="button" class="icon-btn" id="acmCloseBtn" aria-label="Close">✕</button>
           </div>
@@ -217687,23 +217870,29 @@
                 ${buList.map(co => `<button type="button" class="kiosk-qchip ${norm(co) === norm(st.company) ? 'active' : ''}" data-acm-co="${esc(co)}" data-no-i18n="1">${esc(co)}</button>`).join('')}
               </div>` : ''}
             <div class="scp-presets" style="grid-template-columns:repeat(2,minmax(0,1fr))" role="group" aria-label="Who Uses the Machine">
+              <button type="button" class="scp-preset ${st.mode === 'selected' ? 'active' : ''}" data-acm-mode="selected"${canWrite ? '' : ' disabled'}>
+                <strong>Only the People I Tick</strong><small>Default: everyone stays By Hand until ticked. Unticked punches stay in the punch log only.</small>
+              </button>
               <button type="button" class="scp-preset ${st.mode === 'all' ? 'active' : ''}" data-acm-mode="all"${canWrite ? '' : ' disabled'}>
                 <strong>Everyone</strong><small>Every punch on the machine makes attendance.</small>
               </button>
-              <button type="button" class="scp-preset ${st.mode === 'selected' ? 'active' : ''}" data-acm-mode="selected"${canWrite ? '' : ' disabled'}>
-                <strong>Only the People I Tick</strong><small>Everyone else stays by hand. Their punches are kept in the punch log and count for nothing.</small>
-              </button>
+            </div>
+            <div class="scp-staff-from" id="acmFromRow">
+              <label for="acmFrom">${st.mode === 'all' ? 'Count everyone on the machine' : 'Count people ticked now'}</label>
+              <div class="ssm-seg-pills" id="acmFromModeBar" role="group" aria-label="Count on the machine">
+                <button type="button" class="kiosk-qchip ${st.fromMode === 'start' ? 'active' : ''}" data-acm-from-mode="start" aria-pressed="${st.fromMode === 'start' ? 'true' : 'false'}"${canWrite ? '' : ' disabled'}>From the Beginning</button>
+                <button type="button" class="kiosk-qchip ${st.fromMode === 'date' ? 'active' : ''}" data-acm-from-mode="date" aria-pressed="${st.fromMode === 'date' ? 'true' : 'false'}"${canWrite ? '' : ' disabled'}>From a Date</button>
+              </div>
+              <input type="date" id="acmFrom" value="${esc(st.staffFromDate)}" aria-label="Count on the machine from date"${st.fromMode === 'date' ? '' : ' hidden'}${canWrite ? '' : ' disabled'}>
+              <span class="muted">${st.fromMode === 'start'
+                ? 'Counts every recorded punch from the beginning and brings back any earlier machine rows.'
+                : 'Punches before this date stay By Hand. Unticking moves a person to By Hand from today and keeps earlier days.'}</span>
             </div>
             ${st.mode === 'selected' ? `
               <div class="scp-section-head scp-staff-head">
                 <span>People on the Machine</span>
                 <b class="mono" id="acmCount" data-no-i18n="1">${onCnt}/${staff.length}</b>
                 <input type="search" id="acmSearch" class="scp-staff-search" maxlength="40" placeholder="Search staff" value="${esc(st.search)}" aria-label="Search staff">
-              </div>
-              <div class="scp-staff-from">
-                <label for="acmFrom">People ticked now are counted from</label>
-                <input type="date" id="acmFrom" value="${esc(st.staffFrom)}" max="${esc(today)}"${canWrite ? '' : ' disabled'}>
-                <span class="muted">Unticking moves a person to by hand from today. Days already counted from the machine stay.</span>
               </div>
               <div class="scp-staff">
                 <div class="scp-staff-ghead">
@@ -217715,7 +217904,7 @@
                   ${staff.length ? staff.map(s => `
                     <label class="scp-staff-chip ${s.on ? 'on' : ''}" ${sq && !norm(s.name).includes(sq) ? 'hidden' : ''}>
                       <input type="checkbox" data-acm-staff="${esc(s.key)}" ${s.on ? 'checked' : ''}${canWrite ? '' : ' disabled'}>
-                      <span data-no-i18n="1">${esc(s.name)}</span>${s.n ? ` <b class="mono" data-no-i18n="1" data-ui-tip="Punches in the last 30 days">${fmtNum(s.n)}</b>` : ''}
+                      <span data-acm-name="1" data-no-i18n="1">${esc(s.name)}</span>${s.n ? ` <b class="mono" data-no-i18n="1" data-ui-tip="Punches in the last 30 days">${fmtNum(s.n)}</b>` : ''}${(s.on && s.savedFrom && s.savedFrom > ATT_CAPTURE_FROM_BEGINNING && !st.explicitKeys.has(s.key)) ? ` <small class="muted" data-no-i18n="1">${esc(fmtDateDMY(s.savedFrom))}</small>` : ''}
                     </label>`).join('') : '<div class="muted">No active staff in this business.</div>'}
                 </div>
               </div>` : ''}
@@ -217763,15 +217952,28 @@
         st.touched = true;
         render();
       }));
+      modal.querySelectorAll('[data-acm-from-mode]').forEach(btn => btn.addEventListener('click', () => {
+        st.fromMode = btn.getAttribute('data-acm-from-mode') === 'start' ? 'start' : 'date';
+        st.touchedFromMode = true;
+        st.armed = false;
+        st.touched = true;
+        render();
+      }));
       modal.querySelectorAll('[data-acm-staff]').forEach(cb => cb.addEventListener('change', () => {
-        st.staffOn[cb.getAttribute('data-acm-staff')] = Boolean(cb.checked);
+        const key = cb.getAttribute('data-acm-staff');
+        st.staffOn[key] = Boolean(cb.checked);
+        if (key) st.explicitKeys.add(key);
         st.armed = false;
         st.touched = true;
         render();
       }));
       const setShown = on => {
         const sq = norm(st.search);
-        staffNow().filter(s => !sq || norm(s.name).includes(sq)).forEach(s => { st.staffOn[s.key] = on; });
+        staffNow().filter(s => !sq || norm(s.name).includes(sq)).forEach(s => {
+          st.staffOn[s.key] = on;
+          if (!on || !s.saved) st.explicitKeys.add(s.key);
+          else st.explicitKeys.delete(s.key);
+        });
         st.armed = false;
         st.touched = true;
         render();
@@ -217780,7 +217982,8 @@
       $('acmNoneBtn')?.addEventListener('click', () => setShown(false));
       $('acmFrom')?.addEventListener('change', e => {
         const v = String(e.target.value || '').slice(0, 10);
-        st.staffFrom = (/^\d{4}-\d{2}-\d{2}$/.test(v) && v <= today) ? v : today;
+        st.staffFromDate = (/^\d{4}-\d{2}-\d{2}$/.test(v) && isValidStrictIsoCalendarDate(v)) ? v : today;
+        st.touchedFromMode = true;
         st.armed = false;
         st.touched = true;
         render();
@@ -217790,7 +217993,7 @@
         st.search = String(e.target.value || '').slice(0, 40);
         const sq = norm(st.search);
         modal.querySelectorAll('.scp-staff label.scp-staff-chip').forEach(chip => {
-          const nm = norm((chip.querySelector('span') || {}).textContent || '');
+          const nm = norm((chip.querySelector('[data-acm-name]') || chip.querySelector('span') || {}).textContent || '');
           chip.hidden = Boolean(sq) && !nm.includes(sq);
         });
       });
@@ -217817,15 +218020,15 @@
           if (gen !== _attCaptureDialogGen || modal.hidden) return;
           // The choice changed on another device while this dialog was open: the ticks made here are kept and
           // shown on the new choice, and nothing is saved until its figures have been seen.
-          if (getCompanyAttCaptureConfig(st.company).updated_at !== st.stamp) {
-            st.stamp = getCompanyAttCaptureConfig(st.company).updated_at;
+          const nextCfg = getCompanyAttCaptureConfig(st.company);
+          if (nextCfg.updated_at !== st.stamp) {
+            st.stamp = nextCfg.updated_at;
             st.staffCache = null;
             st.armed = false;
-            // A start day that was this dialog's own default follows the new choice (today once the business
-            // counts selected people).
-            const nextDefault = attCaptureDefaultFrom(st.company);
-            if (st.staffFrom === st.fromDefault) st.staffFrom = nextDefault;
-            st.fromDefault = nextDefault;
+            if (!st.touchedFromMode) {
+              st.fromMode = (nextCfg.mode === 'all' && !nextCfg.all_from) ? 'start' : 'date';
+              st.staffFromDate = (nextCfg.mode === 'all' && nextCfg.all_from) ? nextCfg.all_from : today;
+            }
             toast('This choice was changed on another device. Check it and apply again.', 'warn');
             return;
           }
@@ -224744,12 +224947,13 @@
         const onNow = isPunchActiveOnSite(lp, nowMs);
         const outToday = !onNow && lp && lp.direction === 'OUT' && (lp.date === today || lp.shift_date === today);
         const hasTodayPunch = onNow || outToday;
-        const isSinglePunchToday = onNow || (outToday && !lp.in_time);
-        const isLateToday = hasTodayPunch && ((Number(lp.late_hours || 0) > 0) || (Number(lp.raw_late_min || 0) > 0) || (Number(lp.early_out_min || 0) > 0) || (outToday && Number(lp.penalty_leave_days || 0) >= 0.5));
+        const onMachineToday = staffOnMachineOn(s.name, s.company, today);
+        const isSinglePunchToday = onMachineToday && (onNow || (outToday && !lp.in_time));
+        const isLateToday = onMachineToday && hasTodayPunch && ((Number(lp.late_hours || 0) > 0) || (Number(lp.raw_late_min || 0) > 0) || (Number(lp.early_out_min || 0) > 0) || (outToday && Number(lp.penalty_leave_days || 0) >= 0.5));
         const isMissingOutHalfDay = isSinglePunchToday && (lt.noOutRule === 'half_day' || Number(lp.penalty_leave_days || 0) >= 0.5);
         if (todayF === 'missing_out_half_day' && !isMissingOutHalfDay) return false;
         if (todayF === 'late_today' && !isLateToday) return false;
-        if (todayF === 'on_time_today' && (!hasTodayPunch || isLateToday || isSinglePunchToday)) return false;
+        if (todayF === 'on_time_today' && (!onMachineToday || !hasTodayPunch || isLateToday || isSinglePunchToday)) return false;
         if (todayF === 'off_site' && hasTodayPunch) return false;
       }
       return true;
@@ -224965,14 +225169,18 @@
       if (rosterQuery && !(norm(p.staff).includes(rosterQuery) || norm(p.site).includes(rosterQuery) || norm(p.company).includes(rosterQuery) || norm(p.penalty_summary).includes(rosterQuery))) {
         return false;
       }
+      const pOnMachine = staffOnMachineOn(p.staff, p.company || '', p.shift_date || p.date || todayISO());
       if (lateTodayFilter === 'missing_out_half_day') {
+        if (!pOnMachine) return false;
         const isSingleP = p.direction === 'IN' || (p.direction === 'OUT' && !p.in_time);
         return isSingleP && (p.no_out_rule === 'half_day' || Number(p.penalty_leave_days || 0) >= 0.5 || !p.no_out_rule);
       }
       if (lateTodayFilter === 'late_today') {
+        if (!pOnMachine) return false;
         return Number(p.late_hours || 0) > 0 || Number(p.raw_late_min || 0) > 0 || Number(p.early_out_min || 0) > 0 || (p.direction === 'OUT' && Number(p.penalty_leave_days || 0) >= 0.5);
       }
       if (lateTodayFilter === 'on_time_today') {
+        if (!pOnMachine) return false;
         const isSingleP = p.direction === 'IN' || (p.direction === 'OUT' && !p.in_time);
         return !isSingleP && Number(p.late_hours || 0) === 0 && Number(p.raw_late_min || 0) === 0 && Number(p.early_out_min || 0) === 0;
       }
@@ -226061,7 +226269,7 @@
                                   <button type="button" class="kiosk-pin-pill ${s.hasExplicitPin ? 'is-set' : ''}" data-edit-staff-pin="${esc(s.name)}">
                                     ${ic('lock')} ${s.hasExplicitPin ? 'PIN · Change' : (IS_DEMO && s.pin ? `PIN ${esc(s.pin)}` : 'Set PIN')}
                                   </button>
-                                  ${companyAttCaptureIndex(s.company) ? `<button type="button" class="kiosk-pin-pill ${staffOnMachineOn(s.name, s.company, todayISO()) ? 'is-set' : ''}" data-open-att-capture="${esc(s.company || '')}" data-att-capture-staff="${esc(s.name)}">${ic('clock_in')} <span>${staffOnMachineOn(s.name, s.company, todayISO()) ? 'On the Machine' : 'By Hand'}</span></button>` : ''}
+                                  ${renderStaffAttCapturePillHtml(s.name, s.company)}
                                 </div>
                               `}
                             </td>
@@ -226133,10 +226341,12 @@
                               <button type="button" class="kiosk-ot-pill" data-tone="${esc(otP.tone || 'muted')}" data-open-staff-ot="${esc(p.staff)}">
                                 ${esc(otP.badgeText)}
                               </button>
-                              <div class="drv-sub mono kiosk-nowrap-sub">OT &gt;=${pOtThresh}m</div>${renderRuleAuditPillsHtml(p, { kind: 'ot' })}
+                              <div class="drv-sub mono kiosk-nowrap-sub">OT &gt;=${pOtThresh}m</div>${isByHandPunch(p, p.staff, p.company, pDate) ? '' : renderRuleAuditPillsHtml(p, { kind: 'ot' })}
                             </td>
                             <td>${esc(p.method)}</td>
-                            <td class="r mono">${p.paired_hours != null ? `${fmtNum(p.paired_hours, pDec)}h${p.overtime_hours > 0 ? ` (+${fmtNum(p.overtime_hours, pDec)}h OT)` : (p.unapproved_ot_hours > 0 ? ' (0h OT)' : '')}` : `${p.penalty_leave_days >= 0.5 ? '0.5d Half Day' : (p.late_hours > 0 ? `Late -${fmtNum(p.late_hours, pDec)}h` : 'Active')}${p.overtime_hours > 0 ? ` (+${fmtNum(p.overtime_hours, pDec)}h OT)` : ''}`}${renderKioskDollarPillsHtml(p.staff, p.company, p, pDate)}</td>
+                            <td class="r mono">${isByHandPunch(p, p.staff, p.company, pDate)
+                              ? (p.paired_hours != null ? `${fmtNum(p.paired_hours, pDec)}h` : '—')
+                              : `${p.paired_hours != null ? `${fmtNum(p.paired_hours, pDec)}h${p.overtime_hours > 0 ? ` (+${fmtNum(p.overtime_hours, pDec)}h OT)` : (p.unapproved_ot_hours > 0 ? ' (0h OT)' : '')}` : `${p.penalty_leave_days >= 0.5 ? '0.5d Half Day' : (p.late_hours > 0 ? `Late -${fmtNum(p.late_hours, pDec)}h` : 'Active')}${p.overtime_hours > 0 ? ` (+${fmtNum(p.overtime_hours, pDec)}h OT)` : ''}`}${renderKioskDollarPillsHtml(p.staff, p.company, p, pDate)}`}</td>
                             <td>${p.source === 'door_tablet' ? '' : `<button type="button" class="tkt-print-mini" data-flip-punch="${esc(p.id)}" aria-label="Switch IN / OUT direction">${ic('swap')}</button>`}</td>
                           </tr>
                         `;
@@ -241389,10 +241599,11 @@
       applyCompanyAttCapture: spec => applyCompanyAttCapture(spec),
       computeAttCaptureImpact: spec => computeAttCaptureImpact(spec),
       staffOnMachineOn: (staff, co, dateStr) => staffOnMachineOn(staff, co, dateStr),
-      setStaffOnMachine: (staff, co, on, fromIso) => setStaffOnMachine(staff, co, on, fromIso),
+      setStaffOnMachine: (staff, co, on, fromIso, opts) => setStaffOnMachine(staff, co, on, fromIso, opts),
       settleAttCaptureAfterSync: () => settleAttCaptureAfterSync(),
       openAttCaptureModal: (opts = {}) => openAttCaptureModal(opts),
       attCaptureVoidReason: () => ATT_CAPTURE_VOID_REASON,
+      attCaptureFromBeginning: () => ATT_CAPTURE_FROM_BEGINNING,
       getCompanyDefaultPolicyGroupId: co => getCompanyDefaultPolicyGroupId(co),
       setCompanyDefaultPolicyGroup: (co, gid, opts = {}) => setCompanyDefaultPolicyGroup(co, gid, opts),
       setCompanyDefaultPolicyGroupForTest: (co, gid, opts = {}) => setCompanyDefaultPolicyGroup(co, gid, Object.assign({ backfill: false }, opts)),
