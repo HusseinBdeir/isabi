@@ -83,6 +83,7 @@ EDGE_RUNTIME_TABLES = {
     "push_subscriptions",
     "user_passkeys",
     "passkey_challenges",
+    "user_totp",
 }
 
 MULTI_INDUSTRY_COMPANIES = (

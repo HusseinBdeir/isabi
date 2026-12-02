@@ -44,6 +44,7 @@ import { collectLegacyCandidates, scheduleLegacyIdHits, takeMfgLegacySignals } f
 import { DEPLOYED_SHELL_VER } from './deployed_shell.js';
 import { isWebPushConfigured, sendOverrideRequestPush } from './approval_push.js';
 import { attachUserPasskeysMeta, clearStepUpReceipt, verifyPasskeyOverrideAssertion, writeStepUpReceipt } from './webauthn.js';
+import { attachUserTotpMeta, clearPendingTotpSetup, verifyTotpOverrideCode } from './totp.js';
 import { validateBase64MediaDataUrl } from './gemini.js';
 import { recordStoreSave } from './save_log.js';
 import { invalidateMapsUsageMemCache, MAPS_QUOTA_RULE_IDS } from './google_maps.js';
@@ -1038,7 +1039,7 @@ function hydrateRowJson(row) {
   return merged;
 }
 
-function isValidFaceVec(v) {
+export function isValidFaceVec(v) {
   return Array.isArray(v) && v.length === 128 && v.every(x => typeof x === 'number' && Number.isFinite(x));
 }
 
@@ -1051,7 +1052,7 @@ function faceL2Dist(a, b) {
   return Math.sqrt(sum);
 }
 
-function bestRowFaceDist(descriptor, rawSamples) {
+export function bestRowFaceDist(descriptor, rawSamples) {
   const samples = safeJsonParse(rawSamples, []);
   if (!Array.isArray(samples) || !samples.length) return Infinity;
   let best = Infinity;
@@ -1683,13 +1684,16 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
       await writeStepUpReceipt(env.DB, callerSess.sid, row.id, method || 'Step-Up');
     }
     const redactDist = isStepUp || Boolean(body && body.redact_dist === true) || !(callerSess && canManageUsersSeat(callerSess));
+    const verifyUser = hydrateUserRow(row, true, true);
+    await attachUserPasskeysMeta(env.DB, [verifyUser], callerSess || { sub: row.id, role: row.role, companies: row.companies });
+    await attachUserTotpMeta(env.DB, [verifyUser], callerSess || { sub: row.id, role: row.role, companies: row.companies });
     const verifyOut = {
       ok: true,
       edge: true,
       verify_only: true,
       verified_only: true,
       step_up: isStepUp,
-      user: hydrateUserRow(row, true, true)
+      user: verifyUser
     };
     if (!redactDist) verifyOut.face_dist = verifiedFaceDist;
     return jsonResponse(verifyOut);
@@ -1750,6 +1754,7 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
   const isHttps = new URL(request.url).protocol === 'https:';
   const userOut = hydrateUserRow(Object.assign({}, row, { last_login_at: nowIso }), true, false);
   await attachUserPasskeysMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
+  await attachUserTotpMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
   // Real browsers send `Sec-Fetch-Site` and rely exclusively on the HttpOnly session cookie (zero JS-accessible JWT in localStorage).
   // Non-browser CLI / verification clients omit `Sec-Fetch-Site` and receive `token` for header-based API calls.
   const isBrowserFetch = Boolean(request.headers.get('Sec-Fetch-Site'));
@@ -1769,6 +1774,9 @@ export async function handleAuthLogout(request, env, session) {
       await env.DB.prepare('DELETE FROM auth_sessions WHERE id = ?1').bind(String(session.sid)).run();
     } catch (_) {}
     await clearStepUpReceipt(env.DB, session.sid);
+  }
+  if (env && env.DB && session && session.sub) {
+    await clearPendingTotpSetup(env.DB, session.sub);
   }
   const isHttps = new URL(request.url).protocol === 'https:';
   return jsonResponse(
@@ -1906,6 +1914,9 @@ export async function handleVerifyOverride(request, env, session, body, url) {
 
   if (body && body.passkey_assertion) {
     return verifyPasskeyOverrideAssertion(request, env, session, body, url);
+  }
+  if (body && body.totp_code !== undefined && String(body.totp_code || '').trim() !== '') {
+    return verifyTotpOverrideCode(request, env, session, body);
   }
 
   const email = String((body && body.email) || '').trim().toLowerCase();
@@ -2676,6 +2687,7 @@ export async function handleUsersGet(request, env, session) {
     sessions = rawSess.filter(s => sessEmail && String((s && s.email) || '').trim().toLowerCase() === sessEmail);
   }
   await attachUserPasskeysMeta(env.DB, users, session);
+  await attachUserTotpMeta(env.DB, users, session);
   return jsonResponse({ ok: true, edge: true, users, sessions, faceSettings: wsFaceSettings });
 }
 
@@ -2877,6 +2889,10 @@ export async function handleUsersPost(request, env, session, body) {
     authModeVal,
     JSON.stringify(cleanPayload)
   ).run();
+
+  if (String(effStatus || '').trim().toLowerCase() === 'suspended' || String(authModeVal || '').trim().toLowerCase() === 'pin_only' || Boolean(cleanPayload && (cleanPayload.locked || cleanPayload.kioskLocked))) {
+    await clearPendingTotpSetup(env.DB, uid);
+  }
 
   return jsonResponse({ ok: true, id: uid });
 }
@@ -10883,7 +10899,10 @@ export async function handleAuthMe(env, session, url = null) {
       return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null });
     }
     userOut = hydrateUserRow(row, true, false);
-    if (userOut) await attachUserPasskeysMeta(env.DB, [userOut], session);
+    if (userOut) {
+      await attachUserPasskeysMeta(env.DB, [userOut], session);
+      await attachUserTotpMeta(env.DB, [userOut], session);
+    }
   } catch (_) {}
   return jsonResponse({ ok: true, edge: true, authenticated: true, impersonated, session, user: userOut });
 }

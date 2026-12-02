@@ -32,6 +32,7 @@ import {
   resolveServerSeatAuthMode,
   shareAnyAllowedCompany
 } from './d1_store.js';
+import { attachUserTotpMeta } from './totp.js';
 
 const ENC = new TextEncoder();
 const DEC = new TextDecoder('utf-8', { fatal: true });
@@ -1308,6 +1309,7 @@ export async function handlePasskeysApi(request, env, session, body, url) {
       await writeStepUpReceipt(env.DB, session.sid, vr.userRow.id, 'Passkey (FIDO2)');
       const stepUpUser = hydrateUserRow(vr.userRow, true, true);
       await attachUserPasskeysMeta(env.DB, [stepUpUser], session);
+      await attachUserTotpMeta(env.DB, [stepUpUser], session);
       return jsonResponse({
         ok: true,
         step_up: true,
@@ -1395,6 +1397,7 @@ export async function handlePasskeysApi(request, env, session, body, url) {
 
       const userOut = hydrateUserRow(Object.assign({}, row, { last_login_at: nowIso }), true, false);
       await attachUserPasskeysMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
+      await attachUserTotpMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
       const isHttps = rp.expectedOrigin.startsWith('https://');
       const headers = { 'Set-Cookie': buildSessionCookie(edgeToken, 60 * 60 * 24 * 14, isHttps) };
       const isBrowser = Boolean(request.headers.get('Sec-Fetch-Site'));

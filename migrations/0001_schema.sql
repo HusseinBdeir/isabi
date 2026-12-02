@@ -646,6 +646,17 @@ CREATE TABLE IF NOT EXISTS passkey_challenges (
 );
 CREATE INDEX IF NOT EXISTS idx_passkey_challenges_exp ON passkey_challenges (expires_at_ms);
 
+CREATE TABLE IF NOT EXISTS user_totp (
+  user_id TEXT PRIMARY KEY,
+  secret_enc TEXT NOT NULL,
+  algorithm TEXT NOT NULL DEFAULT 'SHA-1',
+  digits INTEGER NOT NULL DEFAULT 6,
+  period INTEGER NOT NULL DEFAULT 30,
+  last_used_step INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT '',
+  last_used_at TEXT NOT NULL DEFAULT ''
+);
+
 -- Who saved the Manufacturing store, and when (owner 2026-11-28; functions/_lib/save_log.js): one line per save
 -- through /api/sync with the seat, device, shell, the stamp written and replaced, the row index revision and the
 -- entries the save took out. A stamp no line wrote is a write made outside /api/sync. Pruned after 30 days.
