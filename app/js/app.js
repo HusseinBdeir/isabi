@@ -15904,6 +15904,18 @@
     loan_settlements: 'Loan Repayment',
     conversions: 'FX Conversion'
   };
+  const CHANGED_ENTRY_TABLE_PLURAL = {
+    sales_tickets: 'Sales Tickets',
+    raw_purchases: 'Raw Material Tickets',
+    expenses: 'Expenses',
+    receipts: 'Customer Receipts',
+    settlements: 'Supplier Settlements',
+    salaries: 'Salaries',
+    external_movements: 'External Movements',
+    loans: 'Loans',
+    loan_settlements: 'Loan Repayments',
+    conversions: 'FX Conversions'
+  };
   const CHANGED_ENTRIES_SHOWN = 4;
 
   // Which companies' entries the signed-in seat may see in the current scope: null when the notice is hidden,
@@ -15954,8 +15966,10 @@
     const usd = v => `<b class="cf-behind-num" data-no-i18n="1">${esc(fmtUSD(Number(v) || 0, 2))}</b>`;
     const name = v => `<span class="cf-behind-party" data-no-i18n="1">${esc(String(v || '').trim() || '-')}</span>`;
     const kind = String(x.kind || '');
-    if (kind === 'removed' && _isFiniteNum(x.old_usd)) return `${usd(x.old_usd)} <span>removed from the workbook</span>`;
-    if (kind === 'added_late' && _isFiniteNum(x.new_usd)) return `${usd(x.new_usd)} <span>added with an earlier date</span>`;
+    const batchN = _posFiniteInt(x.batch_count);
+    const batchPrefix = batchN >= 3 ? `<b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(batchN))}</b> <span>entries</span><span data-no-i18n="1">:</span> ` : '';
+    if (kind === 'removed' && _isFiniteNum(x.old_usd)) return `${batchPrefix}${usd(x.old_usd)} <span>removed from the workbook</span>`;
+    if (kind === 'added_late' && _isFiniteNum(x.new_usd)) return `${batchPrefix}${usd(x.new_usd)} <span>added with an earlier date</span>`;
     if (kind === 'party_rename') {
       const n = _posFiniteInt(x.count);
       return `<span>Party renamed on</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(n))}</b> <span>entries</span><span data-no-i18n="1">:</span> ${name(x.party)} <span>changed to</span> ${name(x.new_party)}`;
@@ -15970,13 +15984,16 @@
     if (fields.includes('date') && /^\d{4}-\d{2}-\d{2}$/.test(String(x.new_date || ''))) {
       parts.push(`<span>date changed to</span> <span class="cf-behind-num" data-no-i18n="1">${esc(fmtDateDMY(x.new_date))}</span>`);
     }
+    if (fields.includes('set_date') && /^\d{4}-\d{2}-\d{2}$/.test(String(x.new_set_date || ''))) {
+      parts.push(`<span>reporting date changed to</span> <span class="cf-behind-num" data-no-i18n="1">${esc(fmtDateDMY(x.new_set_date))}</span>`);
+    }
     if (fields.includes('party') && String(x.new_party || '').trim()) {
       parts.push(`<span>party changed to</span> ${name(x.new_party)}`);
     }
     if (!parts.length) {
       parts.push(`${_isFiniteNum(x.new_usd) ? usd(x.new_usd) + ' ' : ''}<span>details changed</span>`);
     }
-    return parts.join('<span data-no-i18n="1">, </span>');
+    return batchPrefix + parts.join('<span data-no-i18n="1">, </span>');
   }
 
   function renderChangedEntriesNoteHtml(items) {
@@ -15996,10 +16013,10 @@
     }).filter(Boolean);
     if (!segs.length) return '';
     const extra = Math.max(0, changedEntriesTotalInView(items.length) - segs.length);
-    const moreHtml = extra > 0 ? ` <span class="cf-behind-more"><b class="cf-behind-num" data-no-i18n="1">+${extra}</b> <span>more</span></span>` : '';
+    const moreHtml = extra > 0 ? ` <button type="button" class="cf-behind-more cf-behind-more-btn" data-open-changed-entries="1"><b class="cf-behind-num" data-no-i18n="1">+${extra}</b> <span>more</span></button>` : '';
     const untilRaw = String(b.until || '').slice(0, 10);
     const leadHtml = `<span class="cf-behind-lead"><span>Loaded entries changed in the workbooks</span>${/^\d{4}-\d{2}-\d{2}$/.test(untilRaw) ? ` <span class="cf-behind-cut cf-behind-num" data-no-i18n="1">(${esc(fmtDateDMY(untilRaw))})</span>` : ''}<span data-no-i18n="1">:</span></span> `;
-    return `<div class="cf-behind-note mfg-changed-entries-note" id="mfgChangedEntriesNote" role="status"><span class="badge badge-warn cf-behind-badge"><span>Edited in Workbook</span></span> <span class="cf-behind-items">${leadHtml}${segs.join('<span class="cf-behind-sep" aria-hidden="true" data-no-i18n="1"> · </span>')}${moreHtml}</span> <span class="cf-behind-tail"><span>Included in the last update</span></span></div>`;
+    return `<div class="cf-behind-note mfg-changed-entries-note" id="mfgChangedEntriesNote" role="status"><button type="button" class="badge badge-warn cf-behind-badge cf-behind-badge-btn" data-open-changed-entries="1"><span>Edited in Workbook</span></button> <span class="cf-behind-items">${leadHtml}${segs.join('<span class="cf-behind-sep" aria-hidden="true" data-no-i18n="1"> · </span>')}${moreHtml}</span> <span class="cf-behind-tail"><span>Included in the last update</span></span></div>`;
   }
 
   // Sync health (Owner): the lighter sync switched itself off, device copies keep failing to follow the cloud, the
@@ -16158,6 +16175,336 @@
 
   function exportBtn(panelId, name) {
     return `<button type="button" class="btn" data-export-csv="${esc(panelId)}" data-export-name="${esc(name)}" data-ui-tip="Download the rows shown as CSV (Excel, UTF-8)">${ic('download')} CSV</button>`;
+  }
+
+  // Breakdown modal for #mfgChangedEntriesNote ("Edited in Workbook" / "+N more")
+  const _ceModalState = { table: 'all', search: '' };
+
+  function _changedEntryItemCount(x) {
+    if (!x || typeof x !== 'object') return 1;
+    const bn = _posFiniteInt(x.batch_count);
+    if (bn >= 3) return bn;
+    if (String(x.kind || '') === 'party_rename') return 1;
+    return 1;
+  }
+
+  function _resolveLiveChangedEntryRecord(tableKey, recId) {
+    const tk = String(tableKey || '').trim();
+    const id = String(recId || '').trim();
+    if (!tk || !id) return null;
+    const sources = [];
+    if (typeof SEED !== 'undefined' && SEED && SEED.records && Array.isArray(SEED.records[tk])) {
+      sources.push(SEED.records[tk]);
+    }
+    if (typeof customRecords === 'function') {
+      const cr = customRecords();
+      if (cr && Array.isArray(cr[tk])) sources.push(cr[tk]);
+    }
+    for (let s = 0; s < sources.length; s++) {
+      const arr = sources[s];
+      for (let i = 0; i < arr.length; i++) {
+        const r = arr[i];
+        if (r && !r.voided && String(r.id || '') === id) return r;
+      }
+    }
+    return null;
+  }
+
+  function _getScopedChangedByTable(inView) {
+    const raw = STATE.changedEntries && Array.isArray(STATE.changedEntries.by_table) ? STATE.changedEntries.by_table : [];
+    const byTbl = new Map();
+    raw.forEach(row => {
+      if (!row || typeof row !== 'object') return;
+      const tk = String(row.table || '');
+      if (!CHANGED_ENTRY_TABLE_LABEL[tk] || !inView(row.company)) return;
+      const cur = byTbl.get(tk) || { table: tk, entries: 0, old_usd: 0, new_usd: 0, diff_usd: 0 };
+      cur.entries += _posFiniteInt(row.entries);
+      cur.old_usd = Math.round((cur.old_usd + (Number(row.old_usd) || 0)) * 100) / 100;
+      cur.new_usd = Math.round((cur.new_usd + (Number(row.new_usd) || 0)) * 100) / 100;
+      cur.diff_usd = Math.round((cur.diff_usd + (Number(row.diff_usd) || 0)) * 100) / 100;
+      byTbl.set(tk, cur);
+    });
+    return Array.from(byTbl.values()).sort((a, b) => (b.entries - a.entries) || (Math.abs(b.diff_usd) - Math.abs(a.diff_usd)));
+  }
+
+  function closeChangedEntriesModal() {
+    const modal = $('changedEntriesModal');
+    if (modal && !modal.hidden) modal.hidden = true;
+    const wrap = $('ceModalResultsWrap');
+    if (wrap) wrap.innerHTML = '';
+    const sumWrap = $('ceModalSummaryWrap');
+    if (sumWrap) sumWrap.innerHTML = '';
+  }
+
+  function refreshOpenChangedEntriesModal() {
+    const modal = $('changedEntriesModal');
+    if (!modal || modal.hidden) return;
+    renderChangedEntriesModal({ preserveInput: true });
+  }
+
+  function renderChangedEntriesModalResults() {
+    const inView = changedEntriesCompanyTest();
+    const items = inView ? getActiveChangedEntries() : [];
+    const wrap = $('ceModalResultsWrap');
+    const footEl = $('ceModalFootMeta');
+    const clrBtn = $('ceModalSearchClearBtn');
+    if (clrBtn) clrBtn.hidden = !String(_ceModalState.search || '').trim();
+    if (!wrap) return;
+    if (!inView || !items.length) {
+      closeChangedEntriesModal();
+      return;
+    }
+    const scope = String(STATE.company || '').toLowerCase();
+    const singleCo = !(scope === 'manufacturing-group' || scope === 'all' || scope === 'industry:manufacturing');
+    const tblFilter = String(_ceModalState.table || 'all');
+    const q = String(_ceModalState.search || '').trim().toLowerCase();
+
+    const filtered = items.filter(x => {
+      if (tblFilter !== 'all' && String(x.table || '') !== tblFilter) return false;
+      if (!q) return true;
+      const docsTxt = Array.isArray(x.docs) ? x.docs.join(' ') : '';
+      const hay = [
+        x.company, x.date, x.date_to, fmtDateDMY(x.date), x.date_to ? fmtDateDMY(x.date_to) : '',
+        CHANGED_ENTRY_TABLE_LABEL[x.table] || '', CHANGED_ENTRY_TABLE_PLURAL[x.table] || '',
+        x.party, x.new_party, x.doc, docsTxt, x.detail
+      ].join(' ').toLowerCase();
+      return hay.includes(q);
+    });
+
+    const loadedUnits = items.reduce((s, x) => s + _changedEntryItemCount(x), 0);
+    const totalCount = Math.max(changedEntriesTotalInView(loadedUnits), loadedUnits);
+    const isTruncated = loadedUnits < totalCount;
+    const filteredUnits = filtered.reduce((s, x) => s + _changedEntryItemCount(x), 0);
+
+    if (!filtered.length) {
+      const hasOmittedSum = tblFilter !== 'all' && !q && _getScopedChangedByTable(inView).some(r => r.table === tblFilter);
+      wrap.innerHTML = hasOmittedSum
+        ? `<div class="ce-modal-empty"><span>Entries for this table were omitted under the 28 KB notice cap</span></div>`
+        : `<div class="ce-modal-empty"><span>No matching workbook changes found</span></div>`;
+    } else {
+      const rowsHtml = filtered.map(x => {
+        const changeHtml = renderChangedEntryChangeHtml(x);
+        if (!changeHtml) return '';
+        const tblLabel = CHANGED_ENTRY_TABLE_LABEL[String(x.table)] || String(x.table);
+        const dayHtml = x.date_to && x.date_to !== x.date
+          ? `${renderBehindDayPill(x.date)} <span class="ce-date-to" data-i18n-audit="1">to</span> <span class="cf-behind-num" data-no-i18n="1">${esc(fmtDateDMY(x.date_to))}</span>`
+          : renderBehindDayPill(x.date);
+        const partyTxt = String(x.party || '').trim();
+        const docStr = String(x.doc || '').trim();
+        const docsArr = Array.isArray(x.docs) ? x.docs.filter(Boolean) : [];
+        let refHtml = '';
+        if (docStr) {
+          refHtml = ` <span class="cf-behind-num ce-doc-tag" data-no-i18n="1">#${esc(docStr)}</span>`;
+        } else if (docsArr.length) {
+          const shownDocs = docsArr.slice(0, 3).map(d => `#${esc(d)}`).join(', ');
+          const extraDocs = _posFiniteInt(x.batch_count) > docsArr.slice(0, 3).length ? ` (+${_posFiniteInt(x.batch_count) - docsArr.slice(0, 3).length})` : '';
+          refHtml = ` <span class="cf-behind-num ce-doc-tag" data-no-i18n="1">${shownDocs}${esc(extraDocs)}</span>`;
+        }
+        const detailTxt = String(x.detail || '').trim();
+        const detailHtml = detailTxt ? `<div class="ce-row-detail" data-no-i18n="1">${esc(detailTxt)}</div>` : '';
+        const partyCell = `<div class="ce-row-party">${partyTxt ? `<span class="cf-behind-party" data-no-i18n="1">${esc(partyTxt)}</span>` : `<span data-no-i18n="1">-</span>`}${refHtml}</div>${detailHtml}`;
+        const liveRec = x.id ? _resolveLiveChangedEntryRecord(x.table, x.id) : null;
+        const rowAttrs = liveRec
+          ? ` class="ce-modal-row is-inspectable" data-ce-open-table="${esc(String(x.table))}" data-ce-open-id="${esc(String(x.id))}" tabindex="0"`
+          : ' class="ce-modal-row"';
+        const coCell = singleCo ? '' : `<td class="ce-col-co" data-no-i18n="1">${esc(String(x.company || ''))}</td>`;
+        return `<tr${rowAttrs}><td class="ce-col-date">${dayHtml}</td>${coCell}<td class="ce-col-type"><span data-i18n-audit="1">${esc(tblLabel)}</span></td><td class="ce-col-party">${partyCell}</td><td class="ce-col-change"><span data-i18n-audit="1">${changeHtml}</span></td></tr>`;
+      }).filter(Boolean).join('');
+
+      const coHead = singleCo ? '' : `<th><span>Company</span></th>`;
+      wrap.innerHTML = `<div class="table-wrap ce-modal-table-wrap"><table class="ce-modal-table" id="ceModalTable"><thead><tr><th><span>Date</span></th>${coHead}<th><span>Type</span></th><th><span>Party &amp; Reference</span></th><th><span>Workbook Change</span></th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+    }
+
+    if (footEl) {
+      if (q || tblFilter !== 'all') {
+        footEl.innerHTML = isTruncated
+          ? `<span>Showing</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(filteredUnits))}</b> <span>of</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(loadedUnits))}</b> <span>loaded entries</span> <span data-no-i18n="1">·</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(loadedUnits))}</b> <span>loaded of</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(totalCount))}</b> <span>entries</span>`
+          : `<span>Showing</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(filteredUnits))}</b> <span>of</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(totalCount))}</b> <span>entries</span>`;
+      } else if (isTruncated) {
+        footEl.innerHTML = `<b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(loadedUnits))}</b> <span>loaded of</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(totalCount))}</b> <span>entries</span> <span class="ce-cap-note">(remaining omitted under 28 KB cap)</span>`;
+      } else {
+        footEl.innerHTML = `<b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(totalCount))}</b> <span>entries</span>`;
+      }
+    }
+    const curLang = (window.MFG_I18N && typeof window.MFG_I18N.getLang === 'function') ? window.MFG_I18N.getLang() : 'en';
+    if (curLang !== 'en' && window.MFG_I18N && typeof window.MFG_I18N.translateDom === 'function') {
+      try {
+        window.MFG_I18N.translateDom(wrap);
+        if (footEl) window.MFG_I18N.translateDom(footEl);
+      } catch (_) {}
+    }
+  }
+
+  function renderChangedEntriesModal(opts) {
+    const modal = $('changedEntriesModal');
+    if (!modal) return;
+    const inView = changedEntriesCompanyTest();
+    const items = inView ? getActiveChangedEntries() : [];
+    if (!inView || !items.length) {
+      closeChangedEntriesModal();
+      return;
+    }
+    const b = STATE.changedEntries || {};
+    const untilRaw = String(b.until || '').slice(0, 10);
+    const loadedUnits = items.reduce((s, x) => s + _changedEntryItemCount(x), 0);
+    const totalCount = Math.max(changedEntriesTotalInView(loadedUnits), loadedUnits);
+    const isTruncated = loadedUnits < totalCount;
+    const subEl = $('ceModalSub');
+    if (subEl) {
+      const scope = String(STATE.company || '').toLowerCase();
+      const scopeLbl = scope === 'wtc' ? 'WTC' : (scope === 'bbconstruction' ? 'BBConstruction' : 'Manufacturing Group');
+      const cutPart = /^\d{4}-\d{2}-\d{2}$/.test(untilRaw) ? ` <span class="cf-behind-num" data-no-i18n="1">(${esc(fmtDateDMY(untilRaw))})</span>` : '';
+      subEl.innerHTML = isTruncated
+        ? `<span data-no-i18n="1">${esc(scopeLbl)}</span>${cutPart} <span data-no-i18n="1">·</span> <span>Loaded</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(loadedUnits))}</b> <span>of</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(totalCount))}</b> <span>entries</span>`
+        : `<span data-no-i18n="1">${esc(scopeLbl)}</span>${cutPart} <span data-no-i18n="1">·</span> <b class="cf-behind-num" data-no-i18n="1">${esc(fmtNum(totalCount))}</b> <span>entries</span>`;
+    }
+
+    const countsByTbl = new Map();
+    items.forEach(x => {
+      const tk = String(x.table || '');
+      countsByTbl.set(tk, (countsByTbl.get(tk) || 0) + _changedEntryItemCount(x));
+    });
+    const byTblRows = _getScopedChangedByTable(inView);
+    // Frequency-first: sort table chips by entry count descending (Hard Rule 11)
+    const rankedTables = Array.from(countsByTbl.keys()).sort((a, bKey) => {
+      const ca = countsByTbl.get(a) || 0;
+      const cb = countsByTbl.get(bKey) || 0;
+      return (cb - ca) || String(a).localeCompare(String(bKey));
+    });
+    if (_ceModalState.table !== 'all' && !countsByTbl.has(_ceModalState.table) && !byTblRows.some(r => r.table === _ceModalState.table)) {
+      _ceModalState.table = 'all';
+    }
+
+    const chipsEl = $('ceModalTableChips');
+    if (chipsEl) {
+      const allActive = _ceModalState.table === 'all';
+      const allChip = `<button type="button" class="ce-chip${allActive ? ' is-active' : ''}" data-ce-filter-table="all" aria-pressed="${allActive ? 'true' : 'false'}"><span>All</span> <span class="ce-chip-cnt cf-behind-num" data-no-i18n="1">${esc(fmtNum(loadedUnits))}</span></button>`;
+      const tblChips = rankedTables.map(tk => {
+        const isAct = _ceModalState.table === tk;
+        const lbl = CHANGED_ENTRY_TABLE_PLURAL[tk] || CHANGED_ENTRY_TABLE_LABEL[tk] || tk;
+        const cnt = countsByTbl.get(tk) || 0;
+        return `<button type="button" class="ce-chip${isAct ? ' is-active' : ''}" data-ce-filter-table="${esc(tk)}" aria-pressed="${isAct ? 'true' : 'false'}"><span>${esc(lbl)}</span> <span class="ce-chip-cnt cf-behind-num" data-no-i18n="1">${esc(fmtNum(cnt))}</span></button>`;
+      }).join('');
+      chipsEl.innerHTML = allChip + tblChips;
+    }
+
+    const sumWrap = $('ceModalSummaryWrap');
+    if (sumWrap) {
+      if (byTblRows.length) {
+        const cards = byTblRows.map(r => {
+          const lbl = CHANGED_ENTRY_TABLE_PLURAL[r.table] || CHANGED_ENTRY_TABLE_LABEL[r.table] || r.table;
+          const diffCls = r.diff_usd > 0.005 ? 'good' : (r.diff_usd < -0.005 ? 'crit' : '');
+          const isAct = _ceModalState.table === r.table;
+          const isOmitted = !countsByTbl.has(r.table);
+          return `<button type="button" class="ce-sum-card${isAct ? ' is-active' : ''}${isOmitted ? ' is-omitted' : ''}" data-ce-filter-table="${esc(r.table)}"><span class="ce-sum-lbl"><span>${esc(lbl)}</span> <b class="cf-behind-num" data-no-i18n="1">(${esc(fmtNum(r.entries))})</b></span><span class="ce-sum-nums"><span class="cf-behind-num" data-no-i18n="1">${esc(fmtUSD(r.old_usd, 2))}</span> <span class="ce-sum-to">to</span> <b class="cf-behind-num ${diffCls}" data-no-i18n="1">${esc(fmtUSD(r.new_usd, 2))}</b></span></button>`;
+        }).join('');
+        sumWrap.innerHTML = `<div class="ce-summary-strip">${cards}</div>`;
+      } else {
+        sumWrap.innerHTML = '';
+      }
+    }
+
+    const searchInp = $('ceModalSearchInput');
+    if (searchInp && !(opts && opts.preserveInput)) {
+      searchInp.value = _ceModalState.search || '';
+    }
+    const curLang = (window.MFG_I18N && typeof window.MFG_I18N.getLang === 'function') ? window.MFG_I18N.getLang() : 'en';
+    if (curLang !== 'en' && window.MFG_I18N && typeof window.MFG_I18N.translateDom === 'function') {
+      try { window.MFG_I18N.translateDom(modal); } catch (_) {}
+    }
+    renderChangedEntriesModalResults();
+  }
+
+  let _ceModalWired = false;
+  function wireChangedEntriesModalOnce() {
+    const modal = $('changedEntriesModal');
+    if (!modal || _ceModalWired) return;
+    _ceModalWired = true;
+    $('closeChangedEntriesModalBtn')?.addEventListener('click', () => closeChangedEntriesModal());
+    $('ceModalCloseBtn')?.addEventListener('click', () => closeChangedEntriesModal());
+    if (typeof wireBackdropDismiss === 'function') wireBackdropDismiss(modal, closeChangedEntriesModal);
+    modal.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+        closeChangedEntriesModal();
+        return;
+      }
+      if (ev.key === 'Enter' && ev.target && ev.target.closest) {
+        const rowEl = ev.target.closest('tr[data-ce-open-table][data-ce-open-id]');
+        if (rowEl && !ev.target.closest('button')) {
+          ev.preventDefault();
+          const tbl = rowEl.getAttribute('data-ce-open-table') || '';
+          const rid = rowEl.getAttribute('data-ce-open-id') || '';
+          closeChangedEntriesModal();
+          showRecordInspector(tbl, rid);
+        }
+      }
+    });
+    const searchInp = $('ceModalSearchInput');
+    if (searchInp) {
+      searchInp.addEventListener('input', () => {
+        _ceModalState.search = searchInp.value || '';
+        renderChangedEntriesModalResults();
+      });
+    }
+    $('ceModalSearchClearBtn')?.addEventListener('click', () => {
+      _ceModalState.search = '';
+      if (searchInp) {
+        searchInp.value = '';
+        if (!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches)) {
+          searchInp.focus({ preventScroll: true });
+        }
+      }
+      renderChangedEntriesModalResults();
+    });
+    modal.addEventListener('click', ev => {
+      const t = ev.target;
+      if (!t || !t.closest) return;
+      const dayBtn = t.closest('[data-behind-day]');
+      if (dayBtn && modal.contains(dayBtn)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const dayIso = dayBtn.getAttribute('data-behind-day') || '';
+        closeChangedEntriesModal();
+        jumpToBehindDay(dayIso, 'mfgChangedEntriesNote');
+        return;
+      }
+      const tblBtn = t.closest('[data-ce-filter-table]');
+      if (tblBtn && modal.contains(tblBtn)) {
+        ev.preventDefault();
+        const nextTbl = tblBtn.getAttribute('data-ce-filter-table') || 'all';
+        _ceModalState.table = (_ceModalState.table === nextTbl && nextTbl !== 'all') ? 'all' : nextTbl;
+        renderChangedEntriesModal({ preserveInput: true });
+        return;
+      }
+      const rowEl = t.closest('tr[data-ce-open-table][data-ce-open-id]');
+      if (rowEl && modal.contains(rowEl) && !t.closest('button')) {
+        ev.preventDefault();
+        const tbl = rowEl.getAttribute('data-ce-open-table') || '';
+        const rid = rowEl.getAttribute('data-ce-open-id') || '';
+        closeChangedEntriesModal();
+        showRecordInspector(tbl, rid);
+      }
+    });
+  }
+
+  function openChangedEntriesModal() {
+    const inView = changedEntriesCompanyTest();
+    const items = inView ? getActiveChangedEntries() : [];
+    const modal = $('changedEntriesModal');
+    if (!modal || !inView || !items.length) return;
+    if (typeof closeRecordInspector === 'function' && $('recordInspector') && !$('recordInspector').hidden) {
+      closeRecordInspector({ restoreFocus: false });
+    }
+    wireChangedEntriesModalOnce();
+    _ceModalState.table = 'all';
+    _ceModalState.search = '';
+    modal.hidden = false;
+    renderChangedEntriesModal();
+    if (!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches)) {
+      const searchInp = $('ceModalSearchInput');
+      if (searchInp) setTimeout(() => { try { searchInp.focus({ preventScroll: true }); } catch (_) {} }, 20);
+    }
   }
 
   function regNameMonogram(rawName) {
@@ -186570,6 +186917,10 @@
     setEdgeSessionToken('');
     _edgeCookieAuthed = false;
     _authSessionEpoch++;
+    STATE.sourceBehind = null;
+    STATE.changedEntries = null;
+    STATE.rowStoreHealth = null;
+    if (typeof closeChangedEntriesModal === 'function') closeChangedEntriesModal();
     // Keep email-scoped 426 & Geo pending queues across automatic 401 expiry so the same seat can replay after re-auth.
     STATE._shellOutdated426 = false;
     STATE._shellOutdatedToasted = false;
@@ -186600,6 +186951,7 @@
 
   function purgeOverlaysOnSessionOrKioskLock() {
     if (typeof closeHoldingNetSettlementModal === 'function') closeHoldingNetSettlementModal();
+    if (typeof closeChangedEntriesModal === 'function') closeChangedEntriesModal();
     if (typeof closeRawMissingRatesModal === 'function') closeRawMissingRatesModal();
     if (typeof closeHoldingExtendedShareCard === 'function') closeHoldingExtendedShareCard();
     if (typeof closeBatchPaydayModal === 'function') closeBatchPaydayModal({ force: true });
@@ -187284,6 +187636,7 @@
       window.MFG_CMD_PALETTE.close({ clearCache: true });
     }
     closeTabletKeysModal();
+    closeChangedEntriesModal();
     resetQuoteDrafts();
     clearCatchUpBatchRepDate();
     if (window.MFG_SMART_SCAN && typeof window.MFG_SMART_SCAN.clearSlipQueue === 'function') {
@@ -231529,6 +231882,7 @@
     ensureItemsCatalogSeeded();
     ensureMultiIndustrySpineSeeded();
     if (typeof refreshOpenBatchSignOffModal === 'function') refreshOpenBatchSignOffModal();
+    if (typeof refreshOpenChangedEntriesModal === 'function') refreshOpenChangedEntriesModal();
     const user = activeUser();
     const k = getKPI();
 
@@ -233650,6 +234004,14 @@
         } else {
           e.stopPropagation();
         }
+        return;
+      }
+
+      const openCeBtn = t.closest('[data-open-changed-entries]');
+      if (openCeBtn && container.contains(openCeBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        openChangedEntriesModal();
         return;
       }
 

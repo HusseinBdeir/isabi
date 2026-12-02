@@ -5133,6 +5133,55 @@ html[dir="rtl"] .cf-behind-note .cf-behind-num { direction: ltr; unicode-bidi: i
 .ind-source-behind-note { margin: 0 0 12px; border: 1px solid var(--line); border-radius: 10px; }
 @media (max-width: 860px), (pointer: coarse) { .cf-behind-note .cf-behind-day { min-height: 30px; padding: 2px 11px; } }
 @media (max-width: 860px) { .cf-behind-note .cf-behind-tail { border-inline-start: 0; padding-inline-start: 0; } }
+/* Clickable Edited in Workbook breakdown modal (#changedEntriesModal) */
+.cf-behind-note button.cf-behind-badge-btn { font-family: inherit; cursor: pointer; background: var(--surface); color: var(--ink); }
+.cf-behind-note button.cf-behind-badge-btn:hover { border-color: var(--brass); background: color-mix(in srgb, var(--brass) 12%, var(--surface)); }
+.cf-behind-note button.cf-behind-badge-btn:focus-visible,
+.cf-behind-note button.cf-behind-more-btn:focus-visible { outline: 2px solid var(--brass); outline-offset: 1px; }
+.cf-behind-note button.cf-behind-more-btn { display: inline-flex; align-items: center; gap: 3px; min-height: 22px; padding: 1px 8px; border: 1px solid var(--warn); border-radius: 999px; background: var(--surface); color: var(--ink); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; vertical-align: middle; }
+.cf-behind-note button.cf-behind-more-btn:hover { border-color: var(--brass); background: color-mix(in srgb, var(--brass) 12%, var(--surface)); }
+.ce-modal-card { width: min(920px, 100%); }
+.ce-modal-sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+.ce-modal-body { display: flex; flex-direction: column; gap: 10px; overflow-x: hidden; }
+.ce-modal-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px; }
+.ce-modal-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; flex: 1 1 340px; }
+.ce-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--surface); color: var(--ink); font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.ce-chip:hover { border-color: var(--brass); }
+.ce-chip.is-active { background: color-mix(in srgb, var(--brass) 16%, var(--surface)); border-color: var(--brass); color: var(--ink); }
+.ce-chip-cnt { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ce-chip.is-active .ce-chip-cnt { color: var(--ink); }
+.ce-modal-search-wrap { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; max-width: 340px; min-width: 0; }
+.ce-modal-search { width: 100%; min-width: 0; min-height: 34px; padding: 6px 10px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--ink); font-family: inherit; font-size: 12.5px; box-sizing: border-box; }
+.ce-modal-clear-btn { flex: 0 0 auto; min-height: 32px; padding: 4px 10px; }
+.ce-summary-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+.ce-sum-card { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-2); color: var(--ink); font-family: inherit; font-size: 11.5px; cursor: pointer; text-align: start; }
+.ce-sum-card:hover, .ce-sum-card.is-active { border-color: var(--brass); background: color-mix(in srgb, var(--brass) 12%, var(--surface)); }
+.ce-sum-card.is-omitted { border-style: dashed; }
+.ce-sum-nums { font-variant-numeric: tabular-nums; color: var(--muted); }
+.ce-sum-nums b.good { color: var(--good); }
+.ce-sum-nums b.crit { color: var(--crit); }
+.ce-modal-table-wrap { max-height: min(42vh, 350px); overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.ce-col-date .cf-behind-num, .ce-date-to { white-space: nowrap; }
+.ce-cap-note { font-size: 11px; color: var(--muted); }
+.ce-modal-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ce-modal-table th, .ce-modal-table td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: start; vertical-align: top; }
+.ce-modal-table thead th { position: sticky; top: 0; z-index: 2; background: var(--surface-2); font-size: 11px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.ce-modal-row.is-inspectable { cursor: pointer; }
+.ce-modal-row.is-inspectable:hover { background: var(--hover-surface-tint, color-mix(in srgb, var(--brass) 7%, var(--surface))); }
+.ce-row-detail { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.ce-modal-table .cf-behind-day { display: inline-flex; align-items: center; min-height: 22px; padding: 1px 8px; border: 1px solid var(--warn); border-radius: 999px; background: var(--surface); color: var(--ink); font: inherit; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; }
+.ce-modal-empty { padding: 18px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 8px; font-size: 12.5px; }
+.ce-modal-foot { margin-top: 2px; }
+html[dir="rtl"] #changedEntriesModal .cf-behind-day { direction: ltr; unicode-bidi: isolate; }
+html[dir="rtl"] #changedEntriesModal .cf-behind-num { direction: ltr; unicode-bidi: isolate; display: inline-block; }
+@media (max-width: 768px) {
+  .ce-modal-search { font-size: 16px !important; }
+  .ce-modal-search-wrap { max-width: 100%; flex-basis: 100%; }
+}
+@media (max-width: 860px), (pointer: coarse) {
+  .cf-behind-note button.cf-behind-more-btn { min-height: 30px; padding: 2px 11px; }
+  .ce-modal-table .cf-behind-day { min-height: 30px; padding: 2px 11px; }
+}
 /* Till cards follow the date selector; the start date cannot apply to a running balance (owner 2026-11-13) */
 .cf-till-badges { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .cockpit-pill-tag.cf-till-warn-ic { display: inline-flex; align-items: center; padding: 1px 4px; cursor: help; }
