@@ -143,9 +143,9 @@
     const t = String(tableKey || '').trim().toLowerCase();
     const c = String(colName || '').trim().toLowerCase();
     if (!c) return false;
-    if (t === 'staff_members') return /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|perk_allow|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status)$/.test(c);
-    if (t === 'employments') return /^(?:monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|package_usd|daily_rate|deduction|total_paid|total_earned|rem_payment|lbp_amount|usd_amount)$/.test(c);
-    if (t === 'salaries') return /^(?:amount|lbp_amount|usd_amount|monthly_salary_usd|monthly_salary|salary_usd|salary|reimbursement|deduction|month_earnings|month_cum_paid|cash_usd|bank_usd|unmatched_usd)$/.test(c);
+    if (t === 'staff_members') return /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary|declared_salary_usd|reimbursement|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|perk_allow|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status)$/.test(c);
+    if (t === 'employments') return /^(?:monthly_salary_usd|monthly_salary|salary_usd|salary|declared_salary_usd|reimbursement|package_usd|daily_rate|deduction|total_paid|total_earned|rem_payment|lbp_amount|usd_amount)$/.test(c);
+    if (t === 'salaries') return /^(?:amount|lbp_amount|usd_amount|monthly_salary_usd|monthly_salary|salary_usd|salary|declared_salary_usd|reimbursement|deduction|month_earnings|month_cum_paid|cash_usd|bank_usd|unmatched_usd)$/.test(c);
     if (t === 'attendance') return /^(?:extra_usd|overtime_usd|deduction_usd|net_usd|wage_usd|amount|usd_amount|sales_ot_usd|raw_ot_usd|total_ot_usd|in_payroll_usd|total|diff)$/.test(c);
     if (t === 'freelance_entries') return /^(?:rate_usd|total|amount|usd_amount|reimbursement|deduction)$/.test(c);
     if (t === 'logistics_allowances') return /^(?:daily_usd|lbp_amount|amount|total|usd_amount|earned_usd|earned_win_usd|accrued|paid_fifo|outstanding|daily_rate_eff)$/.test(c);
@@ -385,12 +385,15 @@
       if (!r || r.voided) continue;
       const ym = String((basis === 'tx' ? r.date : (r.rep_date || r.date)) || '').slice(0, 7);
       if (!ymSet.has(ym)) continue;
-      const matLeg = Number(r.cost || 0);
-      const haulLeg = Number(r.trans_cost || 0);
+      const rLeg = (STATE._officialScopeActive && STATE.officialRawLegAmounts)
+        ? STATE.officialRawLegAmounts(r, true)
+        : { cost: Number(r.cost || 0), trans_cost: Number(r.trans_cost || 0), total: Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0))) };
+      const matLeg = rLeg.cost;
+      const haulLeg = rLeg.trans_cost;
       const rq = ticketMetersFn
         ? ticketMetersFn(r)
         : (/truck/i.test(String(r.uom || '')) ? Number(r.qty || 0) * 27 : Number(r.qty || 0));
-      const rc = Number(r.total != null ? r.total : (matLeg + haulLeg));
+      const rc = rLeg.total;
       let b = rawByYm.get(ym);
       if (!b) {
         b = { m3: 0, cost: 0, mat: 0, haul: 0 };
@@ -1400,7 +1403,10 @@
       const uom = r.uom || 'm³';
       const dStr = String(r.date || '').slice(0, 10);
 
-      const mc = Number(r.cost || 0);
+      const rLeg = (STATE._officialScopeActive && STATE.officialRawLegAmounts)
+        ? STATE.officialRawLegAmounts(r, true)
+        : { cost: Number(r.cost || 0), trans_cost: Number(r.trans_cost || 0), matOfficial: true, haulOfficial: true };
+      const mc = rLeg.matOfficial ? rLeg.cost : 0;
       if (Number.isFinite(mc) && Math.abs(mc) > 1e-6) {
         const mk = `${normKey(co)}|${normKey(site)}|${normKey(prod)}|${normKey(sOwner)}`;
         let mCur = matMap.get(mk);
@@ -1421,7 +1427,7 @@
         }
       }
 
-      const tc = Number(r.trans_cost || 0);
+      const tc = rLeg.haulOfficial ? rLeg.trans_cost : 0;
       if (Number.isFinite(tc) && Math.abs(tc) > 1e-6 && r.transport_by !== 'Company fleet') {
         const hauler = tOwner || '(3rd-Party Hauler)';
         const hk = `${normKey(co)}|${normKey(hauler)}|${normKey(site)}`;
@@ -2543,6 +2549,7 @@
     });
 
     // Seed from Manufacturing Group consolidated model + fallback semantic_model summaries, then overlay canonical hydrated AR/AP
+    const offPbi = Boolean(STATE._officialScopeActive);
     const mgModel = isMfg ? (((SEED && SEED.models) || {})['manufacturing-group'] || {}) : {};
     if (isMfg) {
       (mgModel.customers || (((SEED && SEED.semantic_model) || {}).customer_ar_summary) || []).forEach(c => {
@@ -2576,6 +2583,7 @@
       };
       (rec.sales_tickets || []).forEach(s => {
         if (!s || s.voided || !s.customer || s._multiIndustrySeed) return;
+        if (offPbi && STATE.isOfficialRecord && !STATE.isOfficialRecord(s, 'sales_tickets')) return;
         if (singleBu && s.company && s.company !== singleBu) return;
         const sgn = saleTicketSign(s);
         if (sgn === 0) return;
@@ -2589,9 +2597,14 @@
       });
       (rec.receipts || []).forEach(r => {
         if (!r || r.voided || !r.customer || r._multiIndustrySeed || !isArSettlingRecpt(r)) return;
+        if (offPbi && STATE.isOfficialRecord && !STATE.isOfficialRecord(r, 'receipts')) return;
         if (singleBu && r.company && r.company !== singleBu) return;
+        const rTot = (offPbi && STATE.officialReceiptAmounts)
+          ? Number(STATE.officialReceiptAmounts(r, true).total || 0)
+          : (Number(r.amount || 0) + Number(r.discount || 0));
+        if (offPbi && Math.abs(rTot) <= 0.0001) return;
         const cur = ensureCC(r.customer);
-        if (cur) cur.settled += Number(r.amount || 0) + Number(r.discount || 0);
+        if (cur) cur.settled += rTot;
       });
       Object.values(rel.custByName).forEach(ce => { ce.sales_loads = 0; ce.total_sales = 0; ce.ar_balance = 0; });
       cCanon.forEach((st, nk) => {
@@ -2620,24 +2633,29 @@
         if (!sCanon.has(nk)) sCanon.set(nk, { rawLoads: 0, rawCost: 0, onCr: 0, settled: 0 });
         return sCanon.get(nk);
       };
+      const offPbiSup = Boolean(STATE._officialScopeActive);
       if (isMfg) {
         (rec.raw_purchases || []).forEach(r => {
           if (!r || r.voided || r._multiIndustrySeed) return;
+          if (offPbiSup && STATE.isOfficialRecord && !STATE.isOfficialRecord(r, 'raw_purchases')) return;
           if (singleBu && r.company && r.company !== singleBu) return;
+          const leg = (offPbiSup && STATE.officialRawLegAmounts)
+            ? STATE.officialRawLegAmounts(r, true)
+            : { cost: Number(r.cost || 0), trans_cost: Number(r.trans_cost || 0), matOfficial: true, haulOfficial: true };
           const matOwner = r.site_owner || r.truck_owner;
-          if (matOwner) {
+          if (leg.matOfficial && matOwner) {
             const cur = ensureSC(matOwner);
             if (cur) {
               cur.rawLoads += 1;
-              const c = Number(r.cost || 0);
+              const c = leg.cost;
               cur.rawCost += c;
               cur.onCr += c;
             }
           }
-          if (Number(r.trans_cost || 0) !== 0) {
+          if (leg.haulOfficial && leg.trans_cost !== 0) {
             const curH = ensureSC(r.truck_owner || '(Unassigned Supplier)');
             if (curH) {
-              const hc = Number(r.trans_cost || 0);
+              const hc = leg.trans_cost;
               curH.rawCost += hc;
               curH.onCr += hc;
             }
@@ -2646,6 +2664,7 @@
       }
       (rec.expenses || []).forEach(x => {
         if (!inInd(x) || !x.supplier) return;
+        if (offPbiSup && STATE.isOfficialRecord && !STATE.isOfficialRecord(x, 'expenses')) return;
         const mth = String(x.method || '').trim();
         if (mth === 'Credit' || mth === 'CR Return' || mth === 'IVA' || mth === 'VAT' || mth === 'VAT Dis') {
           const sgn = mth === 'CR Return' ? -1 : 1;
@@ -2655,10 +2674,15 @@
       });
       (rec.settlements || []).forEach(sp => {
         if (!inInd(sp) || !sp.supplier) return;
+        if (offPbiSup && STATE.isOfficialRecord && !STATE.isOfficialRecord(sp, 'settlements')) return;
         const mth = String(sp.method || '').trim();
         if (mth === 'JV Adjusted' || mth === 'Remove' || mth === 'Adjusted' || mth === 'Free' || mth === 'Cash Return' || mth === 'Cash Discount' || mth === 'Cash VAT Dis' || mth === 'IVA' || mth === 'Commission' || mth === 'RentConfig' || mth === 'Rent' || mth === 'VATRent') return;
+        const sTot = (offPbiSup && STATE.officialSettlementAmounts)
+          ? Number(STATE.officialSettlementAmounts(sp, true).total || 0)
+          : (Number(sp.amount || 0) + Number(sp.discount || 0));
+        if (offPbiSup && Math.abs(sTot) <= 0.0001) return;
         const cur = ensureSC(sp.supplier);
-        if (cur) cur.settled += Number(sp.amount || 0) + Number(sp.discount || 0);
+        if (cur) cur.settled += sTot;
       });
       Object.values(rel.suppByName).forEach(se => { se.ap_balance = 0; });
       sCanon.forEach((st, nk) => {
@@ -2905,6 +2929,7 @@
     if (isMfg) {
       (rec.sales_tickets || []).forEach(t => {
         if (!t || t._multiIndustrySeed) return;
+        if (offPbi && STATE.isOfficialRecord && !STATE.isOfficialRecord(t, 'sales_tickets')) return;
         if (t.customer) {
           const ce = ensure(rel.custByName, t.customer, initCust);
           if (ce) {
@@ -2956,6 +2981,10 @@
 
       (rec.raw_purchases || []).forEach(t => {
         if (!t || t._multiIndustrySeed) return;
+        if (offPbi && STATE.isOfficialRecord && !STATE.isOfficialRecord(t, 'raw_purchases')) return;
+        const rLeg = (offPbi && STATE.officialRawLegAmounts)
+          ? STATE.officialRawLegAmounts(t, true)
+          : { cost: Number(t.cost || 0), trans_cost: Number(t.trans_cost || 0), matOfficial: true, haulOfficial: true };
         const ue = ensure(rel.uomByName, t.uom, initUom);
         if (ue) ue.tickets_count++;
         const sNorm = t.site ? norm(t.site) : '';
@@ -2975,23 +3004,23 @@
         if (ee) { ee.loads_hauled++; if (t.company) ee.companies.add(t.company); }
         const de = ensure(rel.drvByName, t.driver, initDrv);
         if (de) { de.loads_hauled++; if (t.truck) de.trucks.add(fmtTruckRef(t.truck)); if (t.company) de.companies.add(t.company); }
-        if (t.site_owner) {
+        if (rLeg.matOfficial && t.site_owner) {
           const qe = ensure(rel.suppByName, t.site_owner, initSupp);
           if (qe) {
             qe.is_quarry = true;
             qe.raw_loads_cnt++;
-            qe.raw_cost_sample += Number(t.cost || 0);
+            qe.raw_cost_sample += rLeg.cost;
             if (qe.raw_loads_cnt > qe.raw_loads) qe.raw_loads = qe.raw_loads_cnt;
             if (t.site) qe.sites.add(t.site);
           }
         }
-        if (t.truck_owner) {
+        if (rLeg.haulOfficial && t.truck_owner) {
           const isCustHaul = resolveTruckOwnerTargetPbi(t.truck_owner, null, SEED) === 'customers';
           const he = isCustHaul ? ensure(rel.custByName, t.truck_owner, initCust) : ensure(rel.suppByName, t.truck_owner, initSupp);
           if (he) {
             he.is_hauler = true;
             he.haul_loads++;
-            he.raw_cost_sample += Number(t.trans_cost || 0);
+            he.raw_cost_sample += Number(rLeg.trans_cost || 0);
             if (t.truck) he.trucks.add(fmtTruckRef(t.truck));
             if (t.driver) he.drivers.add(t.driver);
           }
@@ -3141,18 +3170,23 @@
         }
       }
     });
+    const offPayPbi = Boolean(STATE._officialScopeActive);
+    const inIndOff = (row, tk) => inInd(row) && (!offPayPbi || !STATE.isOfficialRecord || STATE.isOfficialRecord(row, tk));
     (rec.employments || []).forEach(emp => {
-      if (!inInd(emp)) return;
+      if (!inIndOff(emp, 'employments')) return;
       const sName = emp.staff || emp.name;
       const targets = ensureStaffTargets(sName, emp.company || singleBu);
       if (!targets.length) return;
       const ended = emp.status === 'Ended' || Boolean(emp.end_date && String(emp.end_date).slice(0, 10) < seedDateIso);
-      const mBaseUsd = !ended
+      const rawBaseUsd = !ended
         ? ((window.MFG_FX && typeof window.MFG_FX.contractMonthlyUsd === 'function')
           ? Number(window.MFG_FX.contractMonthlyUsd(emp) || 0)
           : Number(emp.salary_usd || emp.daily_rate || emp.amount || 0))
         : 0;
-      const mReimbUsd = !ended
+      const mBaseUsd = (!ended && offPayPbi && STATE.officialEmploymentDeclaredSalary)
+        ? Number(STATE.officialEmploymentDeclaredSalary(emp, rawBaseUsd) || 0)
+        : rawBaseUsd;
+      const mReimbUsd = (!ended && !offPayPbi)
         ? ((window.MFG_FX && typeof window.MFG_FX.contractReimbUsd === 'function')
           ? Number(window.MFG_FX.contractReimbUsd(emp) || 0)
           : Number(emp.reimbursement || 0))
@@ -3181,10 +3215,12 @@
       }
     });
     (rec.salaries || []).forEach(sal => {
-      if (!inInd(sal) || !sal.staff || isVoucherStaffNamePbi(sal.staff)) return;
-      const vUsd = (window.MFG_FX && typeof window.MFG_FX.voucherUsd === 'function')
-        ? Number(window.MFG_FX.voucherUsd(sal) || 0)
-        : Number(sal.amount || sal.usd_amount || 0);
+      if (!inIndOff(sal, 'salaries') || !sal.staff || isVoucherStaffNamePbi(sal.staff)) return;
+      const vUsd = (offPayPbi && STATE.officialSalaryAmounts)
+        ? Number(STATE.officialSalaryAmounts(sal, true).amountUsd || 0)
+        : ((window.MFG_FX && typeof window.MFG_FX.voucherUsd === 'function')
+          ? Number(window.MFG_FX.voucherUsd(sal) || 0)
+          : Number(sal.amount || sal.usd_amount || 0));
       ensureStaffTargets(sal.staff, sal.company || singleBu).forEach(st => {
         st.payments_count++;
         if (sal.company) st.companies.add(sal.company);
@@ -3192,21 +3228,21 @@
       });
     });
     (rec.attendance || []).forEach(att => {
-      if (!inInd(att) || /^config/i.test(String(att.type || att.status || ''))) return;
+      if (!inIndOff(att, 'attendance') || /^config/i.test(String(att.type || att.status || ''))) return;
       ensureStaffTargets(att.staff, att.company || singleBu).forEach(st => {
         st.attendance_days++;
         if (att.company) st.companies.add(att.company);
       });
     });
     (rec.freelance_entries || []).forEach(fl => {
-      if (!inInd(fl)) return;
+      if (!inIndOff(fl, 'freelance_entries')) return;
       ensureStaffTargets(fl.staff, fl.company || singleBu).forEach(st => {
         if (fl.company) st.companies.add(fl.company);
         st.has_daily_contract = true;
       });
     });
     (rec.logistics_allowances || []).forEach(lg => {
-      if (!inInd(lg)) return;
+      if (!inIndOff(lg, 'logistics_allowances')) return;
       ensureStaffTargets(lg.staff, lg.company || singleBu).forEach(st => {
         if (lg.company) st.companies.add(lg.company);
         if (lg.equipment && !st.default_equipment) st.default_equipment = lg.equipment;
@@ -5017,8 +5053,11 @@
           const pk = norm(r.product);
           if (!pk) return;
           const cur = pMap.get(pk) || { displayName: r.product || pk, uom: r.uom || 'm³', loads: 0, qty_sold: 0, native_qty_sold: 0, tons_sold: 0, sales_ttc: 0, net_sales: 0, trans_rev: 0, raw_qty: 0, raw_cost: 0 };
+          const rLeg = (STATE._officialScopeActive && STATE.officialRawLegAmounts)
+            ? STATE.officialRawLegAmounts(r, true)
+            : { total: Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0))) };
           cur.raw_qty += ticketMeters ? ticketMeters(r) : Number(r.qty || 0);
-          cur.raw_cost += Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0)));
+          cur.raw_cost += rLeg.total;
           pMap.set(pk, cur);
         });
         const seenProdNorm = new Set();
@@ -5154,7 +5193,10 @@
         recPool.forEach(r => {
           if (!r.customer || !isArSettlingRecpt(r)) return;
           const cur = ensureCust(r.customer);
-          const amt = Number(r.amount || 0) + Number(r.discount || 0);
+          const amt = (STATE._officialScopeActive && STATE.officialReceiptAmounts)
+            ? Number(STATE.officialReceiptAmounts(r, true).total || 0)
+            : (Number(r.amount || 0) + Number(r.discount || 0));
+          if (STATE._officialScopeActive && Math.abs(amt) <= 0.0001) return;
           cur.ar_settled += amt;
           if (isValidRecpt(r)) cur.receipts += amt;
         });
@@ -5162,7 +5204,7 @@
         if (!activeRange && !forceScope) {
           const seenCustNorm = new Set();
           const baseModelCusts = STATE._officialScopeActive
-            ? (m.customers || []).filter(c => cMap.has(norm(c.Customer)) || c['VAT Registered'] === 'Yes')
+            ? (m.customers || []).filter(c => cMap.has(norm(c.Customer)) || (STATE.isOfficialRecord && STATE.isOfficialRecord({ name: c.Customer }, 'customers')))
             : (m.customers || []);
           const out = baseModelCusts.map(c => {
             const ck = norm(c.Customer);
@@ -5285,7 +5327,10 @@
           allRecCo.forEach(r => {
             if (!r.customer || !isArSettlingRecpt(r)) return;
             const ck = norm(r.customer);
-            const amt = Number(r.amount || 0) + Number(r.discount || 0);
+            const amt = (STATE._officialScopeActive && STATE.officialReceiptAmounts)
+              ? Number(STATE.officialReceiptAmounts(r, true).total || 0)
+              : (Number(r.amount || 0) + Number(r.discount || 0));
+            if (STATE._officialScopeActive && Math.abs(amt) <= 0.0001) return;
             allTimeCustMap.set(ck, (allTimeCustMap.get(ck) || 0) - amt);
             if (activeRange && activeRange.to && recDateForBasis(r) > activeRange.to) {
               const p = postCustMap.get(ck) || { crTtc: 0, rcpt: 0 };
@@ -5307,9 +5352,13 @@
           });
           allRecCo.forEach(r => {
             if (!r.customer || !isArSettlingRecpt(r) || recDateForBasis(r) <= activeRange.to) return;
+            const amt = (STATE._officialScopeActive && STATE.officialReceiptAmounts)
+              ? Number(STATE.officialReceiptAmounts(r, true).total || 0)
+              : (Number(r.amount || 0) + Number(r.discount || 0));
+            if (STATE._officialScopeActive && Math.abs(amt) <= 0.0001) return;
             const ck = norm(r.customer);
             const p = postCustMap.get(ck) || { crTtc: 0, rcpt: 0 };
-            p.rcpt += Number(r.amount || 0) + Number(r.discount || 0);
+            p.rcpt += amt;
             postCustMap.set(ck, p);
           });
         }
@@ -5416,11 +5465,14 @@
           return sMap.get(sk);
         };
         rawPool.forEach(r => {
-          const costVal = Number(r.cost || 0);
-          const haulVal = Number(r.trans_cost || 0);
-          const hasMat = Boolean(r.site_owner) || costVal !== 0;
+          const leg = (STATE._officialScopeActive && STATE.officialRawLegAmounts)
+            ? STATE.officialRawLegAmounts(r, true)
+            : { cost: Number(r.cost || 0), trans_cost: Number(r.trans_cost || 0), matOfficial: true, haulOfficial: true };
+          const costVal = leg.cost;
+          const haulVal = leg.trans_cost;
+          const hasMat = leg.matOfficial && (Boolean(r.site_owner) || costVal !== 0);
           const matOwner = r.site_owner || r.truck_owner || '(Unassigned Supplier)';
-          const hasHaul = haulVal !== 0 || (Boolean(r.truck_owner) && r.transport_by !== 'Company fleet');
+          const hasHaul = leg.haulOfficial && (haulVal !== 0 || (Boolean(r.truck_owner) && r.transport_by !== 'Company fleet'));
           const haulOwner = r.truck_owner || '(Unassigned Supplier)';
           if (hasMat) {
             const st = ensureSup(matOwner);
@@ -5447,8 +5499,11 @@
           const settlesAp = isApSettlingSettle(sp);
           const isPay = isValidSettle(sp);
           if (!settlesAp && !isPay) return;
+          const tot = (STATE._officialScopeActive && STATE.officialSettlementAmounts)
+            ? Number(STATE.officialSettlementAmounts(sp, true).total || 0)
+            : (Number(sp.amount || 0) + Number(sp.discount || 0));
+          if (STATE._officialScopeActive && Math.abs(tot) <= 0.0001) return;
           const st = ensureSup(sp.supplier);
-          const tot = Number(sp.amount || 0) + Number(sp.discount || 0);
           if (isPay) st.settlements_paid += tot;
           if (settlesAp) st.ap_settled += tot;
         });
@@ -5573,16 +5628,19 @@
           const allExpCo = filterRecords(rec.expenses, { ignorePeriod: true, ignoreSearch: true });
           const allSetCo = filterRecords(rec.settlements, { ignorePeriod: true, ignoreSearch: true });
           allRawCo.forEach(r => {
-            const costVal = Number(r.cost || 0);
-            const haulVal = Number(r.trans_cost || 0);
+            const leg = (STATE._officialScopeActive && STATE.officialRawLegAmounts)
+              ? STATE.officialRawLegAmounts(r, true)
+              : { cost: Number(r.cost || 0), trans_cost: Number(r.trans_cost || 0), matOfficial: true, haulOfficial: true };
+            const costVal = leg.cost;
+            const haulVal = leg.trans_cost;
             const isAfter = Boolean(activeRange && activeRange.to && recDateForBasis(r) > activeRange.to);
-            if (r.site_owner || costVal !== 0) {
+            if (leg.matOfficial && (r.site_owner || costVal !== 0)) {
               const mkOwner = r.site_owner || r.truck_owner || '(Unassigned Supplier)';
               const msk = norm(String(mkOwner).trim() || '(Unassigned Supplier)');
               allTimeSupMap.set(msk, (allTimeSupMap.get(msk) || 0) + costVal);
               if (isAfter) ensurePost(mkOwner).cr += costVal;
             }
-            if (haulVal !== 0 || (r.truck_owner && r.transport_by !== 'Company fleet')) {
+            if (leg.haulOfficial && (haulVal !== 0 || (r.truck_owner && r.transport_by !== 'Company fleet'))) {
               const hkOwner = r.truck_owner || '(Unassigned Supplier)';
               const hsk = norm(String(hkOwner).trim() || '(Unassigned Supplier)');
               allTimeSupMap.set(hsk, (allTimeSupMap.get(hsk) || 0) + haulVal);
@@ -5599,8 +5657,11 @@
           });
           allSetCo.forEach(sp => {
             if (!sp.supplier || !isApSettlingSettle(sp)) return;
+            const tot = (STATE._officialScopeActive && STATE.officialSettlementAmounts)
+              ? Number(STATE.officialSettlementAmounts(sp, true).total || 0)
+              : (Number(sp.amount || 0) + Number(sp.discount || 0));
+            if (STATE._officialScopeActive && Math.abs(tot) <= 0.0001) return;
             const ssk = norm(String(sp.supplier).trim());
-            const tot = Number(sp.amount || 0) + Number(sp.discount || 0);
             allTimeSupMap.set(ssk, (allTimeSupMap.get(ssk) || 0) - tot);
             if (activeRange && activeRange.to && recDateForBasis(sp) > activeRange.to) ensurePost(sp.supplier).set += tot;
           });
@@ -5610,10 +5671,13 @@
           const allSetCo = filterRecords(rec.settlements, { ignorePeriod: true, ignoreSearch: true });
           allRawCo.forEach(r => {
             if (recDateForBasis(r) <= activeRange.to) return;
-            const costVal = Number(r.cost || 0);
-            const haulVal = Number(r.trans_cost || 0);
-            if (r.site_owner || costVal !== 0) ensurePost(r.site_owner || r.truck_owner || '(Unassigned Supplier)').cr += costVal;
-            if (haulVal !== 0 || (r.truck_owner && r.transport_by !== 'Company fleet')) ensurePost(r.truck_owner || '(Unassigned Supplier)').cr += haulVal;
+            const leg = (STATE._officialScopeActive && STATE.officialRawLegAmounts)
+              ? STATE.officialRawLegAmounts(r, true)
+              : { cost: Number(r.cost || 0), trans_cost: Number(r.trans_cost || 0), matOfficial: true, haulOfficial: true };
+            const costVal = leg.cost;
+            const haulVal = leg.trans_cost;
+            if (leg.matOfficial && (r.site_owner || costVal !== 0)) ensurePost(r.site_owner || r.truck_owner || '(Unassigned Supplier)').cr += costVal;
+            if (leg.haulOfficial && (haulVal !== 0 || (r.truck_owner && r.transport_by !== 'Company fleet'))) ensurePost(r.truck_owner || '(Unassigned Supplier)').cr += haulVal;
           });
           allExpCo.forEach(x => {
             if (recDateForBasis(x) <= activeRange.to) return;
@@ -5622,7 +5686,11 @@
           });
           allSetCo.forEach(sp => {
             if (!sp.supplier || !isApSettlingSettle(sp) || recDateForBasis(sp) <= activeRange.to) return;
-            ensurePost(sp.supplier).set += Number(sp.amount || 0) + Number(sp.discount || 0);
+            const tot = (STATE._officialScopeActive && STATE.officialSettlementAmounts)
+              ? Number(STATE.officialSettlementAmounts(sp, true).total || 0)
+              : (Number(sp.amount || 0) + Number(sp.discount || 0));
+            if (STATE._officialScopeActive && Math.abs(tot) <= 0.0001) return;
+            ensurePost(sp.supplier).set += tot;
           });
         }
 
@@ -5720,14 +5788,17 @@
         rawPool.forEach(r => {
           if (!r.site && Number(r.total || r.cost || 0) === 0) return;
           const cur = ensureSite(r.site || '(Unassigned Site)');
-          const mat = Number(r.cost || 0);
-          const haul = Number(r.trans_cost || 0);
+          const leg = (STATE._officialScopeActive && STATE.officialRawLegAmounts)
+            ? STATE.officialRawLegAmounts(r, true)
+            : { cost: Number(r.cost || 0), trans_cost: Number(r.trans_cost || 0), total: Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0))) };
+          const mat = leg.cost;
+          const haul = leg.trans_cost;
           cur.raw_loads += 1;
           cur.raw_tons += ticketTons ? ticketTons(r) : Number(r.qty || 0);
           cur.raw_qty += ticketMeters ? ticketMeters(r) : Number(r.qty || 0);
           cur.raw_mat_cost += mat;
           cur.raw_haulage += haul;
-          cur.raw_cost += Number(r.total != null ? r.total : (mat + haul));
+          cur.raw_cost += leg.total;
         });
         const seenSiteNorm = new Set();
         const mappedSites = (m.sites || []).map(st => {
@@ -7216,7 +7287,11 @@
       });
       recRows.forEach(r => {
         if (!isArSettlingRecpt(r)) return;
-        const amt = round2(Number(r.amount || 0) + Number(r.discount || 0));
+        const _rAmt = (STATE.officialReceiptAmounts && typeof STATE.officialReceiptAmounts === 'function')
+          ? STATE.officialReceiptAmounts(r, STATE._officialScopeActive)
+          : { total: Number(r.amount || 0) + Number(r.discount || 0) };
+        const amt = round2(_rAmt.total);
+        if (Math.abs(amt) <= 0.0001) return;
         stmtItems.push({ id: r.id, rkey: 'receipts', date: r.date, type: 'Receipt (' + (r.method || 'Cash') + ')', doc: r.reference || r.name || 'RCPT', customer: r.customer, detail: r.kind || 'Payment', debit: 0, credit: amt });
       });
       stmtItems.sort((a, b) => {
@@ -8476,7 +8551,9 @@
           if (!sv || sv.voided || !sv.staff) return;
           const hit = flMatch(sv.staff, sv.company, String(sv.payroll_month || sv.date || '').slice(0, 7));
           if (!hit || !flEarnedByMonth.has(hit)) return;
-          const usd = (typeof window !== 'undefined' && window.MFG_FX && typeof window.MFG_FX.voucherUsd === 'function') ? Number(window.MFG_FX.voucherUsd(sv) || 0) : Number(sv.amount || sv.usd_amount || 0);
+          const usd = (STATE.officialSalaryAmounts && typeof STATE.officialSalaryAmounts === 'function')
+            ? Number(STATE.officialSalaryAmounts(sv, STATE._officialScopeActive).amountUsd || 0)
+            : ((typeof window !== 'undefined' && window.MFG_FX && typeof window.MFG_FX.voucherUsd === 'function') ? Number(window.MFG_FX.voucherUsd(sv) || 0) : Number(sv.amount || sv.usd_amount || 0));
           flPaidByMonth.set(hit, (flPaidByMonth.get(hit) || 0) + usd);
         });
       }
@@ -8569,7 +8646,7 @@
           ${kpiBand(canPayUsd12 ? '3 · All-Time Salary Disbursements & Workforce Ratios' : '3 · Voucher Sample & Workforce Ratios', [
             { label: 'Salaries paid (all payments)', value: canPayUsd12 ? fmtUSD(prSn.salaries_paid_all_usd || k.salaries_paid, 0) : 'Restricted', sub: canPayUsd12 ? 'Book Class 641 / 421 total' : 'Payroll figures restricted', tone: canPayUsd12 ? 'brass' : undefined },
             { label: 'Staff paid', value: fmtNum(staffPayrollRows.filter(s => s.paid > 0).length), sub: fmtNum(salRows.length) + ' vouchers in sample' },
-            { label: 'Avg salary payment', value: canPayUsd12 ? fmtUSD(salRows.length ? salRows.reduce((a, r) => a + (window.MFG_FX && typeof window.MFG_FX.voucherUsd === 'function' ? window.MFG_FX.voucherUsd(r) : Number(r.amount || 0)), 0) / salRows.length : 0, 2) : 'Restricted', sub: canPayUsd12 ? 'Per disbursement voucher' : 'Payroll figures restricted' },
+            { label: 'Avg salary payment', value: canPayUsd12 ? fmtUSD(salRows.length ? salRows.reduce((a, r) => a + ((STATE._officialScopeActive && STATE.officialSalaryAmounts) ? Number(STATE.officialSalaryAmounts(r, true).amountUsd || 0) : (window.MFG_FX && typeof window.MFG_FX.voucherUsd === 'function' ? window.MFG_FX.voucherUsd(r) : Number(r.amount || 0))), 0) / salRows.length : 0, 2) : 'Restricted', sub: canPayUsd12 ? 'Per disbursement voucher' : 'Payroll figures restricted' },
             { label: 'Staff cost % of sales', value: canPayUsd12 ? fmtPct(staffCostPct) : 'Restricted', sub: canPayUsd12 ? 'Salaries ÷ Net sales' : 'Payroll figures restricted' },
             { label: 'Avg earnings per staff', value: canPayUsd12 ? fmtUSD(staffPayrollRows.length ? totEarn / staffPayrollRows.length : 0, 0) : 'Restricted', sub: canPayUsd12 ? 'Across selected roster' : 'Payroll figures restricted' },
             { label: 'Overtime % of earnings', value: canPayUsd12 ? fmtPct(totEarn > 0 ? totOtPay / totEarn : 0) : 'Restricted', sub: canPayUsd12 ? 'Overtime share of pay' : 'Payroll figures restricted' }
@@ -8864,7 +8941,13 @@
       const vatRecs = recRows.filter(r => isVatMethod(String(r.method || '').trim()) || /VAT/i.test(String(r.kind || '')) || r.vat_invoice);
       const vatCollected = Math.max(0, Number(k.sales_vat || 0) - Number(k.vat_receivable || 0));
       const inputVat = round2(
-        setRows.reduce((a, s) => isVatMethod(String(s.method || '').trim()) ? a + Number(s.amount || 0) + Number(s.discount || 0) : a, 0)
+        setRows.reduce((a, s) => {
+          if (!isVatMethod(String(s.method || '').trim())) return a;
+          const sTot = (STATE.officialSettlementAmounts && typeof STATE.officialSettlementAmounts === 'function')
+            ? Number(STATE.officialSettlementAmounts(s, STATE._officialScopeActive).total || 0)
+            : (Number(s.amount || 0) + Number(s.discount || 0));
+          return a + sTot;
+        }, 0)
         + expRows.reduce((a, x) => isExpVatMethod(String(x.method || '').trim()) ? a + Number(x.amount || 0) : a, 0)
       );
 
@@ -8873,7 +8956,10 @@
       filterRecords(rec.settlements, { ignorePeriod: true, ignoreSearch: true }).filter(matchCommon).forEach(s => {
         if (!isVatMethod(String(s.method || '').trim())) return;
         const ymKey = recDateForBasis(s).slice(0, 7).replace('-', '');
-        if (ymKey.length === 6) inVatByYm.set(ymKey, round2((inVatByYm.get(ymKey) || 0) + Number(s.amount || 0) + Number(s.discount || 0)));
+        const sTot = (STATE.officialSettlementAmounts && typeof STATE.officialSettlementAmounts === 'function')
+          ? Number(STATE.officialSettlementAmounts(s, STATE._officialScopeActive).total || 0)
+          : (Number(s.amount || 0) + Number(s.discount || 0));
+        if (ymKey.length === 6 && Math.abs(sTot) > 0.0001) inVatByYm.set(ymKey, round2((inVatByYm.get(ymKey) || 0) + sTot));
       });
       filterRecords(rec.expenses, { ignorePeriod: true, ignoreSearch: true }).filter(matchCommon).forEach(x => {
         if (!isExpVatMethod(String(x.method || '').trim())) return;
@@ -8885,7 +8971,10 @@
         const mth = String(r.method || '').trim();
         if (!isVatMethod(mth) && mth !== 'VATRent') return;
         const ymKey = recDateForBasis(r).slice(0, 7).replace('-', '');
-        if (ymKey.length === 6) collVatByYm.set(ymKey, round2((collVatByYm.get(ymKey) || 0) + Number(r.amount || 0) + Number(r.discount || 0)));
+        const rTot = (STATE.officialReceiptAmounts && typeof STATE.officialReceiptAmounts === 'function')
+          ? Number(STATE.officialReceiptAmounts(r, STATE._officialScopeActive).total || 0)
+          : (Number(r.amount || 0) + Number(r.discount || 0));
+        if (ymKey.length === 6 && Math.abs(rTot) > 0.0001) collVatByYm.set(ymKey, round2((collVatByYm.get(ymKey) || 0) + rTot));
       });
       const vatMonths = months.map(mRow => {
         const ym = String(mRow.YearMonthNo || '');
@@ -15023,7 +15112,19 @@
     const filtTransRevUsd = round2(salesRows.reduce((a, r) => a + saleTicketSign(r) * Number(r.trans_price || 0), 0));
     const filtMeters = round2(salesRows.reduce((a, r) => a + saleTicketSign(r) * ticketMetersFn(r), 0));
     const filtTons = round2(salesRows.reduce((a, r) => a + saleTicketSign(r) * ticketTonsFn(r), 0));
-    const filtRawCostUsd = round2(rawRows.reduce((a, r) => a + Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0))), 0));
+    const rawLegTotPbi = r => (STATE.officialRawLegAmounts && typeof STATE.officialRawLegAmounts === 'function')
+      ? Number(STATE.officialRawLegAmounts(r, STATE._officialScopeActive).total || 0)
+      : Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0)));
+    const rcptAmtPbi = r => (STATE.officialReceiptAmounts && typeof STATE.officialReceiptAmounts === 'function')
+      ? Number(STATE.officialReceiptAmounts(r, STATE._officialScopeActive).amount || 0)
+      : Number(r.amount || 0);
+    const setlAmtPbi = r => (STATE.officialSettlementAmounts && typeof STATE.officialSettlementAmounts === 'function')
+      ? Number(STATE.officialSettlementAmounts(r, STATE._officialScopeActive).amount || 0)
+      : Number(r.amount || 0);
+    const salUsdPbi = r => (STATE.officialSalaryAmounts && typeof STATE.officialSalaryAmounts === 'function')
+      ? Number(STATE.officialSalaryAmounts(r, STATE._officialScopeActive).amountUsd || 0)
+      : Number(r.amount || r.paid || 0);
+    const filtRawCostUsd = round2(rawRows.reduce((a, r) => a + rawLegTotPbi(r), 0));
     const filtRawMeters = round2(rawRows.reduce((a, r) => a + ticketMetersFn(r), 0));
     const filtExpUsd = round2(expRows.reduce((a, r) => a + Number(r.total_ttc != null ? r.total_ttc : r.amount || 0), 0));
 
@@ -15218,7 +15319,7 @@
       const arOver = canViewBooks ? round2(openCusts.reduce((s, c) => s + Number(c.ar_overdue || c.ar_60_plus || 0), 0) || Number(k.ar_overdue || 0)) : 0;
       const ar60 = canViewBooks ? Number(k.ar_60_plus || 0) : 0;
       const dsoDays = canViewBooks ? Number(k.dso_days || 0) : 0;
-      const rcptUsd = canViewBooks ? round2(recRows.reduce((s, r) => s + (isArSettlingRecpt(r) ? Number(r.amount || 0) : 0), 0) || Number(k.receipts || 0)) : 0;
+      const rcptUsd = canViewBooks ? round2(recRows.reduce((s, r) => s + (isArSettlingRecpt(r) ? rcptAmtPbi(r) : 0), 0) || Number(k.receipts || 0)) : 0;
       tieCheck = canViewBooks ? { balanced: true, varianceUsd: 0, labelEn: 'FIFO Customer Sub-Ledger Tie', labelAr: 'مطابقة أعمار ذمم الزبائن FIFO', labelFr: 'Cadrage auxiliaire clients FIFO' } : null;
       kpis = canViewBooks ? [
         mkKpi('ar_open', 'Open Receivables', 'الذمم المدينة القائمة', 'Créances ouvertes', fmtUSD(arBal, 0), `${fmtNum(openCusts.length)} active debtors`, `${fmtNum(openCusts.length)} حساب مدين`, `${fmtNum(openCusts.length)} comptes débiteurs`, 'neutral'),
@@ -15244,7 +15345,7 @@
       const apHaul = canViewBooks ? Number(k.ap_haulage || 0) : 0;
       const matHaul = canViewBooks ? round2(apMat + apHaul) : 0;
       const expLeg = canViewBooks ? round2(Number(k.ap_expense || 0)) : 0;
-      const setPaid = canViewBooks ? round2(setRows.reduce((s, r) => s + Number(r.amount || 0), 0) || Number(k.settlements_paid || 0)) : 0;
+      const setPaid = canViewBooks ? round2(setRows.reduce((s, r) => s + setlAmtPbi(r), 0) || Number(k.settlements_paid || 0)) : 0;
       tieCheck = canViewBooks ? { balanced: true, varianceUsd: 0, labelEn: '3-Leg Supplier AP Sub-Ledger Tie', labelAr: 'مطابقة ذمم الموردين (3 مسارات)', labelFr: 'Cadrage auxiliaire fournisseurs 3 volets' } : null;
       kpis = canViewBooks ? [
         mkKpi('ap_open', '3-Leg Open AP', 'ذمم الموردين القائمة', 'Dettes fournisseurs', fmtUSD(apBal, 0), `${fmtNum(openSups.length)} open vendors`, `${fmtNum(openSups.length)} مورد قائم`, `${fmtNum(openSups.length)} fournisseurs ouverts`, 'neutral'),
@@ -15266,7 +15367,7 @@
       const avgRaw = rawM3 > 0 ? round2(rawUsd / rawM3) : round2(Number(k.avg_raw_cost || 0));
       const avgSale = round2(Number(k.avg_price_ttc || 0));
       const spread = round2(avgSale - avgRaw);
-      const qTop = _pbiComputeTop3(rawRows, r => r.site || r.site_owner, r => Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0))));
+      const qTop = _pbiComputeTop3(rawRows, r => r.site || r.site_owner, r => rawLegTotPbi(r));
       topConcentration = Object.assign({ dimEn: 'material sites', dimAr: 'مواقع المصادر', dimFr: 'sites sources' }, qTop);
       kpis = [
         mkKpi('raw_cost', 'Raw Intake Cost', 'كلفة المواد الخام', 'Coût matières brutes', fmtUSD(rawUsd, 0), `${fmtNum(rawRows.length)} material loads`, `${fmtNum(rawRows.length)} نقلة مواد`, `${fmtNum(rawRows.length)} chargements matières`, 'neutral'),
@@ -15329,7 +15430,7 @@
       const attRows = filterRecordsFn(rec.attendance || [], { ignoreSearch: true }).filter(matchCommon);
       const empRows = filterRecordsFn(rec.employments || [], { ignorePeriod: true, ignoreSearch: true }).filter(matchCommon);
       const wTop = canViewPayrollDollars
-        ? _pbiComputeTop3(salRows, r => r.staff, r => Number(r.amount || r.paid || 0))
+        ? _pbiComputeTop3(salRows, r => r.staff, r => salUsdPbi(r))
         : { count: 0, totalVal: 0, top1Name: '', top1Val: 0, top1Pct: 0, top3Names: [], top3Val: 0, top3Pct: 0 };
       topConcentration = Object.assign({ dimEn: 'staff members', dimAr: 'الموظفين', dimFr: 'collaborateurs' }, wTop);
       const salPaid = canViewPayrollDollars ? round2(wTop.totalVal || (hasAnySlicer ? 0 : Number(k.salaries_paid || 0))) : 0;
@@ -15356,9 +15457,9 @@
         if (mth !== 'Cash' && mth !== 'C Return' && mth !== 'Cash Return') return s;
         return s + saleTicketSign(r) * Number(r.total_ttc != null ? r.total_ttc : r.total || 0);
       }, 0));
-      const rcptUsd = round2(recRows.reduce((s, r) => s + (isArSettlingRecpt(r) ? Number(r.amount || 0) : 0), 0));
+      const rcptUsd = round2(recRows.reduce((s, r) => s + (isArSettlingRecpt(r) ? rcptAmtPbi(r) : 0), 0));
       const inflows = canViewBooks ? round2((cashSalesUsd + rcptUsd) || (hasAnySlicer ? 0 : (Number(k.cash_sales_ttc || k.cash_sales || 0) + Number(k.receipts || 0)))) : 0;
-      const setOut = round2(setRows.reduce((s, r) => s + Number(r.amount || 0), 0));
+      const setOut = round2(setRows.reduce((s, r) => s + setlAmtPbi(r), 0));
       const outflows = canViewBooks ? round2((setOut + filtExpUsd + Number(k.salaries_paid || 0)) || (hasAnySlicer ? 0 : Math.max(0, inflows - Number(k.net_cash_flow || 0)))) : 0;
       const netFlow = canViewBooks ? round2(hasAnySlicer ? (inflows - outflows) : Number(k.net_cash_flow != null ? k.net_cash_flow : (inflows - outflows))) : 0;
       const tillBal = canViewBooks ? round2(Number(k.cash_till || 0)) : 0;

@@ -731,6 +731,7 @@
     draftIdleLockOverride: null,
     _officialScopeActive: false,
     _canSeeTaxBreakdown: false,
+    _canViewPayrollDollars: false,
     partDispFilter: 'all',
     unitHealthFilter: 'all',
     indAssetFilter: {},
@@ -3006,6 +3007,68 @@
     return 'manufacturing-group';
   }
 
+  const _officialMfgGlCache = new Map();
+  const _officialMfgGlInFlight = new Set();
+  function getOfficialManufacturingGlModel(effKey, rawKey, baseModel) {
+    const rdl = typeof window !== 'undefined' && window.MFG_RDL;
+    const tbFn = rdl && (typeof rdl.computeTrialBalanceModel === 'function' ? rdl.computeTrialBalanceModel : (rdl._stmtModels && rdl._stmtModels.tb));
+    if (!rdl || typeof rdl.buildRdlContext !== 'function' || typeof tbFn !== 'function') return baseModel;
+    const allowedSig = typeof allowedCompanyNames === 'function' ? allowedCompanyNames().join(',') : '';
+    const finSig = typeof activeSeatFullFinKey === 'function' ? activeSeatFullFinKey() : 'F1';
+    const permSig = typeof activeSeatCashPermSig === 'function' ? activeSeatCashPermSig() : 'P0';
+    const cacheKey = `${effKey}|${rawKey}|${SEED._customRev || 0}|${(STATE && STATE._customRev) || 0}|${allowedSig}|${STATE.basis}|${STATE.period}|${STATE.dateFrom || ''}|${STATE.dateTo || ''}|${finSig}|${permSig}`;
+    if (_officialMfgGlCache.has(cacheKey)) return _officialMfgGlCache.get(cacheKey);
+    if (_officialMfgGlInFlight.has(cacheKey)) return baseModel;
+    _officialMfgGlInFlight.add(cacheKey);
+    try {
+      const ctxState = Object.assign({}, STATE, { company: rawKey || effKey });
+      const ctx = rdl.buildRdlContext(SEED, ctxState);
+      const coaList = (ctx && ctx.coaAccounts) || [];
+      const coaNameMap = new Map(coaList.map(a => [String(a.code), String(a.name || a.code)]));
+      const tbModel = tbFn(ctx, '2020-01-01', '9999-12-31');
+      const glTb = (tbModel && Array.isArray(tbModel.rows) ? tbModel.rows : []).map(row => {
+        const cDr = round2(Number(row.cDr || 0));
+        const cCr = round2(Number(row.cCr || 0));
+        return {
+          Code: String(row.acct.code),
+          Account: String(row.acct.name || row.acct.code),
+          Class: String(row.acct.cls || ''),
+          debit: cDr,
+          credit: cCr,
+          balance: round2(cDr - cCr),
+          source_module: 'Official Books Ledger',
+          debit_rule: 'Lebanese General Accounting Plan Official Books Posting',
+          credit_rule: 'Lebanese General Accounting Plan Official Books Posting'
+        };
+      });
+      const jes = typeof rdl.buildJournalEntries === 'function' ? rdl.buildJournalEntries(ctx, '9999-12-31') : [];
+      const soaStream = jes.map(j => ({
+        date: j.date,
+        company: j.co || '',
+        doc: j.ref || '',
+        code: String(j.acct_code || ''),
+        account: coaNameMap.get(String(j.acct_code || '')) || String(j.acct_code || ''),
+        detail: j.source || '',
+        desc: j.desc || '',
+        debit: round2(Number(j.debit || 0)),
+        credit: round2(Number(j.credit || 0))
+      }));
+      const derived = Object.assign({}, baseModel, {
+        gl_tb: glTb,
+        gl_trial_balance: glTb,
+        glTied: Math.abs(Number((tbModel && tbModel.varianceUsd) || 0)) < 0.02,
+        glVariance: Number((tbModel && tbModel.varianceUsd) || 0),
+        soa_stream: soaStream,
+        _officialDerived: true
+      });
+      if (_officialMfgGlCache.size >= 16) _officialMfgGlCache.clear();
+      _officialMfgGlCache.set(cacheKey, derived);
+      return derived;
+    } finally {
+      _officialMfgGlInFlight.delete(cacheKey);
+    }
+  }
+
   function getModel(coOverride) {
     // Not before the script has finished initialising: the spine seeder reads let/const caches declared far
     // below. Today it returns at once then (the seed is not loaded yet), so skipping it changes nothing.
@@ -3024,6 +3087,9 @@
     // for the industry the next time a ledger or table view asks for it. Gate: build/verify_boot_saved_scope.mjs.
     if (ind && ind !== 'Manufacturing' && _iifeBooted && typeof getIndustryGlModel === 'function') {
       return getIndustryGlModel(ind, rawKey, base);
+    }
+    if (ind === 'Manufacturing' && _iifeBooted && SEED._recordsReady && isOfficialScopeActive()) {
+      return getOfficialManufacturingGlModel(effKey, rawKey, base);
     }
     return base;
   }
@@ -5077,7 +5143,9 @@
       const r = rcpts[i];
       if (!r || r.voided || r._multiIndustrySeed || !r.customer || !isCoAllowed(r.company)) continue;
       if (offScope && !isOfficialRecord(r, 'receipts')) continue;
-      const amt = Number(r.amount || 0) + Number(r.discount || 0);
+      const rcptAmt = officialReceiptAmounts(r, offScope);
+      const amt = rcptAmt.total;
+      if (offScope && Math.abs(amt) <= 0.0001) continue;
       const settlesAr = isArSettlingReceipt(r);
       const kd = receiptKind(r);
       const isCashR = kd !== 'Excluded' && kd !== 'VAT received';
@@ -5103,13 +5171,14 @@
       const rSgn = rawSign(r);
       if (rSgn === 0) continue;
       const mk = coToMk(r.company);
-      const costVal = rSgn * Number(r.cost || 0);
-      const haulVal = rSgn * Number(r.trans_cost || 0);
-      const hasMat = Boolean(r.site_owner) || costVal !== 0;
+      const leg = officialRawLegAmounts(r, offScope);
+      const costVal = rSgn * leg.cost;
+      const haulVal = rSgn * leg.trans_cost;
+      const hasMat = leg.matOfficial && (Boolean(r.site_owner) || costVal !== 0);
       const rDate = String(r.rep_date || r.date || '').slice(0, 10);
       const rawMatOwner = r.site_owner || r.truck_owner || '(Unassigned Supplier)';
       const matOwner = rawMatOwner === '(Unassigned Supplier)' ? rawMatOwner : (effCp('supplier', rawMatOwner, r.company, rDate) || rawMatOwner);
-      const hasHaul = haulVal !== 0 || (Boolean(r.truck_owner) && r.transport_by !== 'Company fleet');
+      const hasHaul = leg.haulOfficial && (haulVal !== 0 || (Boolean(r.truck_owner) && r.transport_by !== 'Company fleet'));
       const haulOwner = r.truck_owner ? (effCp('supplier', r.truck_owner, r.company, rDate) || r.truck_owner) : '(Unassigned Supplier)';
       for (const tMk of [mk, 'manufacturing-group']) {
         if (hasMat) {
@@ -5367,9 +5436,10 @@
     let raw_loads = 0, raw_mat_cost = 0, raw_haulage = 0, raw_cost = 0, raw_qty = 0, raw_tons = 0;
     raws.forEach(r => {
       raw_loads += 1;
-      const mat = Number(r.cost || 0);
-      const haul = Number(r.trans_cost || 0);
-      const tot = Number(r.total != null ? r.total : (mat + haul));
+      const leg = officialRawLegAmounts(r, offScope);
+      const mat = leg.cost;
+      const haul = leg.trans_cost;
+      const tot = leg.total;
       const q = ticketProductQty(r);
       raw_mat_cost += mat;
       raw_haulage += haul;
@@ -5391,10 +5461,11 @@
       if (isBulkDieselExpense(x)) diesel_purchased += Number(x.qty || 0) * sgn;
     });
 
-    const salaries_paid = sals.reduce((a, r) => a + Number(r.amount || 0), 0);
-    const receipts = rcpts.reduce((a, r) => receiptKind(r) === 'Settlement' ? a + Number(r.amount || 0) + Number(r.discount || 0) : a, 0);
-    const settlements_paid = spays.reduce((a, r) => settlementKind(r) === 'Payment' ? a + Number(r.amount || 0) + Number(r.discount || 0) : a, 0);
-    const ap_settled = spays.reduce((a, r) => isApSettlingSettlement(r) ? a + Number(r.amount || 0) + Number(r.discount || 0) : a, 0);
+    const salaries_paid = sals.reduce((a, r) => a + (offScope ? officialSalaryAmounts(r, true).amountUsd : Number(r.amount || 0)), 0);
+    const receipts = rcpts.reduce((a, r) => receiptKind(r) === 'Settlement' ? a + officialReceiptAmounts(r, offScope).total : a, 0);
+    const ar_settled = rcpts.reduce((a, r) => isArSettlingReceipt(r) ? a + officialReceiptAmounts(r, offScope).total : a, 0);
+    const settlements_paid = spays.reduce((a, r) => settlementKind(r) === 'Payment' ? a + officialSettlementAmounts(r, offScope).total : a, 0);
+    const ap_settled = spays.reduce((a, r) => isApSettlingSettlement(r) ? a + officialSettlementAmounts(r, offScope).total : a, 0);
     let diesel_litres = 0;
     fuels.forEach(fl => {
       if (isDieselTankRefillIntake(fl)) {
@@ -5411,10 +5482,13 @@
     });
 
     const gross_margin = round2(net_sales - raw_cost);
-    const freelance_paid = Number(flowSrc.freelance_paid || 0);
+    const flPays = offScope ? filterRecords(SEED.records.freelance_payments || [], fo) : [];
+    const freelance_paid = offScope
+      ? round2(flPays.reduce((a, p) => a + Number(p.amount || p.usd_amount || 0), 0))
+      : Number(flowSrc.freelance_paid || 0);
     const hasHydratedSales = Boolean(SEED.records && Array.isArray(SEED.records.sales_tickets) && SEED.records.sales_tickets.length > 0);
     const commission_due = hasHydratedSales ? round2(commission_due_calc) : Number(flowSrc.commission_due || 0);
-    const overtime_bonus = Number(flowSrc.overtime_bonus || 0);
+    const overtime_bonus = offScope ? 0 : Number(flowSrc.overtime_bonus || 0);
     const operating_profit = round2(gross_sales - (raw_cost + expenses_ex_vat + salaries_paid + freelance_paid + commission_due + overtime_bonus));
     const cash_inflow = round2(cash_sales + receipts + ext_in);
     const cash_outflow = round2(cash_expenses + settlements_paid + salaries_paid + freelance_paid + ext_out);
@@ -5471,6 +5545,7 @@
       gross_margin,
       operating_profit,
       receipts: round2(receipts),
+      ar_settled: round2(ar_settled),
       settlements_paid: round2(settlements_paid),
       cash_inflow,
       cash_outflow,
@@ -5970,6 +6045,64 @@
     const cf = m && m.cash_flow_sheet;
     if (!cf || !cf.live_till) return k;
     const rate = Number(cf.rate_lbp || 89500);
+    if (isOfficialScopeActive() && SEED._recordsReady) {
+      const f = range ? (range.from || MIN_DATE) : MIN_DATE;
+      const t = range ? (range.to || MAX_DATE) : MAX_DATE;
+      const allMoves = buildCashTillMoves({ company: coKey, ignorePeriod: true, forceFullFin: true });
+      let liveInU = 0, liveOutU = 0, liveInL = 0, liveOutL = 0;
+      let iu = 0, ou = 0, il = 0, ol = 0, endU = 0, endL = 0;
+      for (let i = 0; i < allMoves.length; i++) {
+        const mv = allMoves[i];
+        const d = mv.date;
+        const mIu = Number(mv.in_usd || 0);
+        const mOu = Number(mv.out_usd || 0);
+        const mIl = mv.lbp > 0 ? Number(mv.lbp) : 0;
+        const mOl = mv.lbp < 0 ? Number(-mv.lbp) : 0;
+        liveInU += mIu; liveOutU += mOu; liveInL += mIl; liveOutL += mOl;
+        if (!d) continue;
+        if (d <= t) {
+          endU += Number(mv.usd || 0);
+          endL += Number(mv.lbp || 0);
+          if (d >= f) {
+            iu += mIu; ou += mOu; il += mIl; ol += mOl;
+          }
+        }
+      }
+      let liveU = round2(liveInU - liveOutU);
+      let liveL = Math.round(liveInL - liveOutL);
+      if (Math.abs(liveU) < 0.005) liveU = 0;
+      if (Math.abs(liveL) <= CF_LBP_DUST) liveL = 0;
+      iu = round2(iu); ou = round2(ou); il = Math.round(il); ol = Math.round(ol);
+      let perTillU = round2(endU);
+      let perTillL = Math.round(endL);
+      if (Math.abs(perTillU) < 0.005) perTillU = 0;
+      if (Math.abs(perTillL) <= CF_LBP_DUST) perTillL = 0;
+      let nu = round2(iu - ou);
+      let nl = Math.round(il - ol);
+      if (Math.abs(nu) < 0.005) nu = 0;
+      if (Math.abs(nl) <= 1) nl = 0;
+      k.rate_lbp = rate;
+      k.cash_till_usd = liveU;
+      k.cash_till_lbp = liveL;
+      k.cash_till = round2(liveU + liveL / rate);
+      k.live_in_usd = round2(liveInU);
+      k.live_out_usd = round2(liveOutU);
+      k.live_in_lbp = Math.round(liveInL);
+      k.live_out_lbp = Math.round(liveOutL);
+      k.period_till_usd = perTillU;
+      k.period_till_lbp = perTillL;
+      k.period_till = round2(perTillU + perTillL / rate);
+      k.cash_in_usd = iu;
+      k.cash_out_usd = ou;
+      k.net_cash_usd = nu;
+      k.cash_in_lbp = il;
+      k.cash_out_lbp = ol;
+      k.net_cash_lbp = nl;
+      k.cash_inflow = round2(iu + il / rate);
+      k.cash_outflow = round2(ou + ol / rate);
+      k.net_cash_flow = round2(nu + nl / rate);
+      return k;
+    }
     const lt = cf.live_till;
     const daily = cf.daily || [];
     const cd = computeCustomCashDeltas(coKey, range);
@@ -6293,7 +6426,11 @@
       ? bridgeKpiToBasis(txFinal, txRaw, computeLocalKPI(m, range, 'rep', coKey))
       : txFinal;
     if (offScope) {
-      const offAr = round2(Number(computed.credit_sales_ttc || 0) - Number(computed.receipts || 0));
+      const cumEnd = (range && range.to && range.to < MAX_DATE)
+        ? computeLocalKPI(m, { from: MIN_DATE, to: range.to }, STATE.basis || 'tx', coKey)
+        : computed;
+      const effArSettled = cumEnd.ar_settled != null ? Number(cumEnd.ar_settled) : Number(cumEnd.receipts || 0);
+      const offAr = round2(Number(cumEnd.credit_sales_ttc || 0) - effArSettled);
       computed.ar_balance = offAr;
       computed.ar_current = offAr > 0 ? offAr : 0;
       computed.ar_1_10 = 0;
@@ -6302,8 +6439,9 @@
       computed.ar_60_plus = 0;
       computed.ar_overdue = 0;
       computed.ar_advances = offAr < 0 ? Math.abs(offAr) : 0;
-      computed.ap_balance = round2(Number(computed.ap_on_credit || 0) - Number(computed.ap_settled || 0));
+      computed.ap_balance = round2(Number(cumEnd.ap_on_credit || 0) - Number(cumEnd.ap_settled || 0));
       computed.tb_check = 0;
+      applyCashFlowParityToKpi(computed, m, range, coKey);
     } else {
       applyCashFlowParityToKpi(computed, m, range, coKey);
     }
@@ -6382,8 +6520,9 @@
       const pk = norm(r.product);
       if (!pk) return;
       const cur = pMap.get(pk) || { displayName: r.product || pk, uom: r.uom || 'm³', loads: 0, qty_sold: 0, native_qty_sold: 0, tons_sold: 0, sales_ttc: 0, net_sales: 0, trans_rev: 0, commission_due: 0, raw_qty: 0, raw_cost: 0 };
+      const leg = officialRawLegAmounts(r, isOfficialScopeActive());
       cur.raw_qty += ticketMeters(r);
-      cur.raw_cost += Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0)));
+      cur.raw_cost += leg.total;
       pMap.set(pk, cur);
     });
     const seenProdNorm = new Set();
@@ -6702,7 +6841,9 @@
       const effRcName = effPeriodCust(r.customer, r.company, rDt);
       if (!norm(effRcName)) return;
       const cur = ensureCustPeriod(effRcName);
-      const amt = Number(r.amount || 0) + Number(r.discount || 0);
+      const rcptAmt = officialReceiptAmounts(r, offScope);
+      const amt = rcptAmt.total;
+      if (offScope && Math.abs(amt) <= 0.0001) return;
       const kd = receiptKind(r);
       cur.ar_settled += amt;
       if (kd === 'VAT received') cur.ar_vat_settled += amt;
@@ -6740,7 +6881,9 @@
           if (!r.customer || !isArSettlingReceipt(r) || recDate(r) <= range.to) return;
           const ck = norm(effPeriodCust(r.customer, r.company, recDate(r)));
           const p = postCustMap.get(ck) || { crTtc: 0, crEx: 0, crVat: 0, rcpt: 0, rcptEx: 0, rcptVat: 0 };
-          const amt = Number(r.amount || 0) + Number(r.discount || 0);
+          const rcptAmt = officialReceiptAmounts(r, offScope);
+          const amt = rcptAmt.total;
+          if (offScope && Math.abs(amt) <= 0.0001) return;
           p.rcpt += amt;
           if (receiptKind(r) === 'VAT received') p.rcptVat += amt;
           else p.rcptEx += amt;
@@ -7392,19 +7535,20 @@
       if (mth !== 'Credit' && mth !== 'CR Return' && mth !== 'Credit Return') continue;
       const sgn = rawSign(rp);
       if (!sgn) continue;
+      const legAmt = officialRawLegAmounts(rp, offScope);
       const rpDate = String((basis === 'rep' ? (rp.rep_date || rp.date) : rp.date) || '').slice(0, 10);
       const so = normSupPayable(rp.site_owner);
-      if (so && so !== 'excluded' && so !== 'none' && !(rp.company === 'WTC' && so === 'wtc')) {
+      if (legAmt.matOfficial && so && so !== 'excluded' && so !== 'none' && !(rp.company === 'WTC' && so === 'wtc')) {
         const rSo = ensureRow(effSup(rp.site_owner, rp.company, rpDate));
         if (rSo) {
-          rSo.quarry_cr += sgn * Number(rp.cost || 0);
-          if (Number(rp.cost || 0) < 0) rSo.quarry_site_paid -= sgn * Number(rp.cost || 0);
+          rSo.quarry_cr += sgn * legAmt.cost;
+          if (legAmt.cost < 0) rSo.quarry_site_paid -= sgn * legAmt.cost;
           if (sgn > 0) rSo.quarry_loads += 1;
           const qtySo = sgn * ticketProductQty(rp);
           rSo.quarry_qty += qtySo;
           const uSo = siteUnit(rp.site || '(Unassigned Site)', rSo, 'quarry', true);
-          uSo.cr += sgn * Number(rp.cost || 0);
-          if (Number(rp.cost || 0) < 0) uSo.site_paid -= sgn * Number(rp.cost || 0);
+          uSo.cr += sgn * legAmt.cost;
+          if (legAmt.cost < 0) uSo.site_paid -= sgn * legAmt.cost;
           if (sgn > 0) uSo.loads += 1;
           uSo.qty += qtySo;
           if (!uSo.first || rpDate < uSo.first) uSo.first = rpDate;
@@ -7418,10 +7562,10 @@
       }
       const rawTo = rp.truck_owner || ((rp.company === 'WTC' && Number(rp.trans_cost || 0) !== 0) ? 'WTC' : '');
       const to = normSupPayable(rawTo);
-      if (to && to !== 'excluded' && to !== 'none' && (rp.transport_by !== 'Company fleet' || Number(rp.trans_cost || 0) !== 0) && !(rp.company === 'BBConstruction' && to === 'bbconstruction')) {
+      if (legAmt.haulOfficial && to && to !== 'excluded' && to !== 'none' && (rp.transport_by !== 'Company fleet' || legAmt.trans_cost !== 0) && !(rp.company === 'BBConstruction' && to === 'bbconstruction')) {
         const rTo = ensureRow(effSup(rawTo, rp.company, rpDate));
         if (rTo) {
-          const tcVal = Number(rp.trans_cost || 0);
+          const tcVal = legAmt.trans_cost;
           rTo.trans_cr += sgn * tcVal;
           rTo.trans_sup_cr += sgn * tcVal;
           if (tcVal < 0) rTo.trans_paid_to_us -= sgn * tcVal;
@@ -7450,7 +7594,7 @@
       if (!sgnSt || tpVal === 0) continue;
       const stDate = String((basis === 'rep' ? (st.rep_date || st.date) : st.date) || '').slice(0, 10);
       const to = normSupPayable(st.truck_owner);
-      if (to && to !== 'wtc' && to !== 'sibline' && to !== 'bbconstruction' && to !== 'excluded' && to !== 'none') {
+      if ((!offScope || st.official === true || isOfficialSupplierName(st.truck_owner)) && to && to !== 'wtc' && to !== 'sibline' && to !== 'bbconstruction' && to !== 'excluded' && to !== 'none') {
         const rTo = ensureRow(effSup(st.truck_owner, st.company, stDate));
         if (rTo) {
           rTo.trans_cr += sgnSt * tpVal;
@@ -7592,7 +7736,7 @@
         if (leg === 'expense' && (mth === 'Payment' || mth === 'Config')) rSp.exp_pd_lbp += Number(sp.wb_lbp_paid || 0);
         continue;
       }
-      const totV = Number(sp.amount || 0) + Number(sp.discount || 0);
+      const totV = officialSettlementAmounts(sp, offScope).total;
       const isStdPayMth = mth === 'Payment' || mth === 'Barter' || mth === 'Config' || mth === 'Cash' || mth === 'Bank Transfer' || mth === 'Cheque' || mth === 'Credit Discount' || mth === 'Credit Return';
       if ((leg === 'quarry' || leg === 'transportation') && isStdPayMth && totV) {
         // The payment goes to the site it names (a site with no ticket in scope still gets its own line, named as
@@ -7874,11 +8018,12 @@
       const refNo = String(rp.ticket_no || rp.name || rp.id || 'RM');
       const matName = String(rp.material || rp.product || 'Raw Material').trim();
 
+      const legAmt16 = officialRawLegAmounts(rp, offScope);
       const so = normSupPayable(rp.site_owner);
-      if (so && so !== 'excluded' && so !== 'none' && !(rp.company === 'WTC' && so === 'wtc')) {
+      if (legAmt16.matOfficial && so && so !== 'excluded' && so !== 'none' && !(rp.company === 'WTC' && so === 'wtc')) {
         const eSo = ensureSup(effSup(rp.site_owner, rp.company, rpDate));
         if (eSo) {
-          const matCr = sgn * Number(rp.cost || 0);
+          const matCr = sgn * legAmt16.cost;
           eSo.quarry_cr += matCr;
           eSo.freq += 1;
           if (Math.abs(matCr) > 0.0001) {
@@ -7893,8 +8038,8 @@
               srcLeg: 'material',
               // A load the site pays us to take (cost below zero) is named so on the statement, and marked so a
               // closing balance in our favour can read "Balance Due to Us" (a return of such a load takes it back).
-              type: sgn < 0 ? 'Material Return' : (isSitePaysAmount(rp.cost) ? 'Site Pays Us' : 'Raw Material'),
-              site_pays: isSitePaysAmount(rp.cost),
+              type: sgn < 0 ? 'Material Return' : (isSitePaysAmount(legAmt16.cost) ? 'Site Pays Us' : 'Raw Material'),
+              site_pays: isSitePaysAmount(legAmt16.cost),
               desc: `${matName} (${fmtQ(qtyVal)} ${rp.uom || 't'})`,
               cr: matCr,
               dr: 0,
@@ -7908,12 +8053,12 @@
 
       const rawTo = rp.truck_owner || ((rp.company === 'WTC' && Number(rp.trans_cost || 0) !== 0) ? 'WTC' : '');
       const to = normSupPayable(rawTo);
-      if (to && to !== 'excluded' && to !== 'none' && (rp.transport_by !== 'Company fleet' || Number(rp.trans_cost || 0) !== 0) && !(rp.company === 'BBConstruction' && to === 'bbconstruction')) {
+      if (legAmt16.haulOfficial && to && to !== 'excluded' && to !== 'none' && (rp.transport_by !== 'Company fleet' || legAmt16.trans_cost !== 0) && !(rp.company === 'BBConstruction' && to === 'bbconstruction')) {
         const eTo = ensureSup(effSup(rawTo, rp.company, rpDate));
         if (eTo) {
-          const trCr = sgn * Number(rp.trans_cost || 0);
+          const trCr = sgn * legAmt16.trans_cost;
           eTo.trans_cr += trCr;
-          if (Number(rp.trans_cost || 0) !== 0) eTo.freq += 1;
+          if (legAmt16.trans_cost !== 0) eTo.freq += 1;
           if (Math.abs(trCr) > 0.0001) {
             eTo.vouchers.push({
               date: rpDate,
@@ -7925,7 +8070,7 @@
               srcLeg: 'transport',
               type: sgn < 0 ? 'Supplier Trans Return' : 'Supplier Transport',
               // A transport leg below zero (the hauler pays us) carries the same mark as a load the site pays for.
-              site_pays: isSitePaysAmount(rp.trans_cost),
+              site_pays: isSitePaysAmount(legAmt16.trans_cost),
               desc: `Inbound Transport - ${matName}${rp.truck ? ' (' + rp.truck + ')' : ''}`,
               cr: trCr,
               dr: 0,
@@ -7951,7 +8096,7 @@
       const stDate = String((basis === 'rep' ? (st.rep_date || st.date) : st.date) || '').slice(0, 10);
       if (!stDate) continue;
       const to = normSupPayable(st.truck_owner);
-      if (to && to !== 'wtc' && to !== 'sibline' && to !== 'bbconstruction' && to !== 'excluded' && to !== 'none') {
+      if ((!offScope || st.official === true || isOfficialSupplierName(st.truck_owner)) && to && to !== 'wtc' && to !== 'sibline' && to !== 'bbconstruction' && to !== 'excluded' && to !== 'none') {
         const eTo = ensureSup(effSup(st.truck_owner, st.company, stDate));
         if (eTo) {
           const custCr = sgnSt * tpVal;
@@ -8113,8 +8258,9 @@
         else if (Math.abs(eSp.trans_cr) > 0.005 && Math.abs(eSp.quarry_cr) <= 0.005 && Math.abs(eSp.exp_cr_usd) <= 0.005) rawLeg = 'transportation';
         else rawLeg = 'expense';
       }
-      const cashV = round2(sp.amount != null ? Number(sp.amount || 0) : Number(sp.usd_amount || 0));
-      const discV = round2(sp.discount != null ? Number(sp.discount || 0) : Number(sp.diff || 0));
+      const spAmt = officialSettlementAmounts(sp, offScope);
+      const cashV = round2(spAmt.amount);
+      const discV = round2(spAmt.discount);
       const totV = round2(cashV + discV);
       const isCfgPay = /^(?:VAT)?Config$/i.test(mth);
       const isStdPayMth = mth === 'Payment' || mth === 'Barter' || mth === 'Config' || mth === 'Cash' || mth === 'Bank Transfer' || mth === 'Cheque' || mth === 'Credit Discount' || mth === 'Credit Return';
@@ -12062,9 +12208,9 @@
   }
 
   const _PAYROLL_MASKED_COL_RE = {
-    staff_members: /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|reimbursement|reimbursement_lbp|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|perk_allow|perk_usd|perk_lbp|perk_lines|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status|amount|usd_amount|lbp_amount|total|total_ttc)$/i,
-    employments: /^(?:monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|salary_pending|reimbursement|reimbursement_lbp|package_usd|daily_rate|deduction|total_paid|total_earned|rem_payment|lbp_amount|usd_amount|base_salary|salary_status|amount|total|total_ttc)$/i,
-    salaries: /^(?:amount|lbp_amount|usd_amount|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|reimbursement|reimbursement_lbp|deduction|month_earnings|month_cum_paid|cash_usd|bank_usd|unmatched_usd)$/i,
+    staff_members: /^(?:active_salary_usd|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|declared_salary_usd|reimbursement|reimbursement_lbp|package_usd|daily_rate|total_earned|total_paid|rem_payment|deduction|base|reimb|att_ot_pay|trip_ot_pay|ot_pay|extras|site_allow|perk_allow|perk_usd|perk_lbp|perk_lines|late_ded|abs_ded|ded|earnings|paid|balance|advances|base_salary|salary_status|amount|usd_amount|lbp_amount|total|total_ttc)$/i,
+    employments: /^(?:monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|declared_salary_usd|salary_pending|reimbursement|reimbursement_lbp|package_usd|daily_rate|deduction|total_paid|total_earned|rem_payment|lbp_amount|usd_amount|base_salary|salary_status|amount|total|total_ttc)$/i,
+    salaries: /^(?:amount|lbp_amount|usd_amount|monthly_salary_usd|monthly_salary|salary_usd|salary_lbp|salary|declared_salary_usd|reimbursement|reimbursement_lbp|deduction|month_earnings|month_cum_paid|cash_usd|bank_usd|unmatched_usd)$/i,
     attendance: /^(?:extra_usd|overtime_usd|deduction_usd|net_usd|wage_usd|amount|usd_amount|sales_ot_usd|raw_ot_usd|total_ot_usd|in_payroll_usd|total|diff|ot_pay_usd|late_ded_usd|abs_ded_usd|earned_usd|lost_usd|payroll_impact_usd|extra_lbp)$/i,
     freelance_entries: /^(?:rate_usd|total|amount|usd_amount|reimbursement|reimbursement_lbp|deduction)$/i,
     logistics_allowances: /^(?:daily_usd|lbp_amount|amount|total|usd_amount|earned_usd|earned_win_usd|accrued|paid_fifo|outstanding|daily_rate_eff|reimbursement_lbp)$/i,
@@ -13119,7 +13265,7 @@
     const showNotes = Array.isArray(opts.cols) && opts.cols.includes('notes');
     const rel = (qTokens.length && window.MFG_PBI && window.MFG_PBI.getHubRelIndex) ? window.MFG_PBI.getHubRelIndex(SEED) : null;
     const tk = opts.tableKey || '';
-    const effTk = offScope ? inferRecordTableKey(list[0], list, tk) : tk;
+    const effTk = offScope ? inferRecordTableKey(list.find(Boolean), list, tk) : tk;
     const payMaskTk = qTokens.length && !canViewPay ? (tk || effTk || inferRecordTableKey(list[0], list, '')) : '';
     const isBlockedPayField = (row, k) => !canViewPay && isMaskedPayrollField(payMaskTk || inferRecordTableKey(row, null, ''), k);
 
@@ -16842,57 +16988,560 @@
   function salesShowTaxCols(u) {
     return Boolean(canSeeTaxBreakdown(u) && (STATE.showSalesTaxBreakdown || isOfficialScopeActive(u)));
   }
+  function isSameCustomerOnVatInvoice(vatInvLabel, custName) {
+    const lbl = String(vatInvLabel || '').trim();
+    const ck = norm(custName);
+    if (!lbl || !ck) return false;
+    const sepIdx = lbl.includes('·') ? lbl.lastIndexOf('·') : (lbl.includes('•') ? lbl.lastIndexOf('•') : -1);
+    if (sepIdx >= 0) {
+      const invCust = norm(lbl.slice(sepIdx + 1));
+      return Boolean(invCust && invCust === ck);
+    }
+    return true;
+  }
+  function isSalesTicketInOfficialBooks(t) {
+    if (!t || t.official === false) return false;
+    if (t.official === true) return true;
+    return Boolean(t.iva || Math.abs(Number(t.vat || 0)) > 0 || (t.vat_invoice && isSameCustomerOnVatInvoice(t.vat_invoice, t.customer)));
+  }
   let _officialLookupSig = '';
   let _officialCustSet = new Set();
   let _officialSuppSet = new Set();
+  let _pureVatCreditSuppSet = new Set();
+  let _mixedCustSet = new Set();
+  let _mixedSuppSet = new Set();
+  let _officialStaffSet = new Set();
+  let _explicitNonNssfStaffSet = new Set();
+  let _officialEmpDeclMap = new Map();
+  let _officialLoanSet = new Set();
+  let _nonBorrowLoanSet = new Set();
+  let _officialReceiptAllocWeak = new WeakMap();
+  let _officialReceiptAllocById = new Map();
+  let _officialSettlementAllocWeak = new WeakMap();
+  let _officialSettlementAllocById = new Map();
+  let _officialSalaryAllocWeak = new WeakMap();
+  let _officialSalaryAllocById = new Map();
   let _recordArrayKeyWeak = new WeakMap();
   function ensureOfficialLookups() {
     const rec = (SEED && SEED.records) || {};
-    const sig = `${SEED._customRev || 0}|${(rec.sales_tickets || []).length}|${(rec.customers || []).length}|${(rec.suppliers || []).length}|${(rec.expenses || []).length}`;
+    const fxRate = typeof getLbpFxRate === 'function' ? getLbpFxRate() : 89500;
+    const sig = [
+      SEED._customRev || 0,
+      (STATE && STATE._customRev) || 0,
+      (STATE && STATE._partyHygieneRev) || 0,
+      fxRate,
+      (rec.sales_tickets || []).length,
+      (rec.vat_invoices || []).length,
+      (rec.customers || []).length,
+      (rec.suppliers || []).length,
+      (rec.expenses || []).length,
+      (rec.settlements || []).length,
+      (rec.receipts || []).length,
+      (rec.raw_purchases || []).length,
+      (rec.staff_members || []).length,
+      (rec.employments || []).length,
+      (rec.salaries || []).length,
+      (rec.loans || []).length
+    ].join('|');
     if (_officialLookupSig === sig) return;
     _officialLookupSig = sig;
     const cSet = new Set();
     const sSet = new Set();
+    const pureVatSupps = new Set();
+    const mixedCusts = new Set();
+    const mixedSupps = new Set();
+    const staffSet = new Set();
+    const nonNssfSet = new Set();
+    const empDeclMap = new Map();
+    const loanSet = new Set();
+    const rcptWeak = new WeakMap();
+    const rcptById = new Map();
+    const setlWeak = new WeakMap();
+    const setlById = new Map();
+    const salWeak = new WeakMap();
+    const salById = new Map();
+
+    // 1. Official customers (never promote a $0-VAT customer just because a ticket carries another customer's vat_invoice)
     (rec.customers || []).forEach(c => {
-      if (c && (c.vat_registered === true || c.vat_registered === 'Yes' || c['VAT Registered'] === 'Yes')) {
+      if (c && !c.voided && c.official !== false && (c.vat_registered === true || c.vat_registered === 'Yes' || c['VAT Registered'] === 'Yes' || c.iva === true || c.iva === 'Yes')) {
         const nk = norm(c.name || c.Customer);
         if (nk) cSet.add(nk);
       }
     });
-    Object.values((SEED && SEED.models) || {}).forEach(m => {
-      ((m && m.customers) || []).forEach(c => {
-        if (c && (c['VAT Registered'] === 'Yes' || Number(c.sales_vat || 0) > 0)) {
-          const nk = norm(c.Customer);
-          if (nk) cSet.add(nk);
-        }
-      });
-      ((m && m.suppliers) || []).forEach(s => {
-        if (s && s.IVA === 'Yes') {
-          const nk = norm(s.Supplier);
-          if (nk) sSet.add(nk);
-        }
-      });
+    (rec.vat_invoices || []).forEach(vi => {
+      if (!vi || vi.voided || vi.official === false) return;
+      if (Math.abs(Number(vi.vat_amount || 0)) > 0 || Math.abs(Number(vi.total_ttc || 0)) > 0 || Math.abs(Number(vi.net_amount || 0)) > 0) {
+        const nk = norm(vi.customer);
+        if (nk) cSet.add(nk);
+      }
     });
     (rec.sales_tickets || []).forEach(t => {
-      if (t && !t.voided && (t.iva || Math.abs(Number(t.vat || 0)) > 0 || t.vat_invoice)) {
+      if (t && !t.voided && isSalesTicketInOfficialBooks(t)) {
         const nk = norm(t.customer);
         if (nk) cSet.add(nk);
       }
     });
+    if (!(rec.customers || []).length && !(rec.sales_tickets || []).length) {
+      Object.values((SEED && SEED.models) || {}).forEach(m => {
+        ((m && m.customers) || []).forEach(c => {
+          if (c && (c['VAT Registered'] === 'Yes' || Number(c.sales_vat || 0) > 0)) {
+            const nk = norm(c.Customer);
+            if (nk) cSet.add(nk);
+          }
+        });
+      });
+    }
+
+    // 2. Official suppliers + pure-VAT credit suppliers (invoice === '-' and VAT/IVA settlements match 11/111 of credit expenses)
+    const creditExpBySupp = new Map();
+    const vatSettledBySupp = new Map();
     (rec.suppliers || []).forEach(s => {
-      if (s && (s.iva === true || s.iva === 'Yes' || s.IVA === 'Yes')) {
+      if (s && !s.voided && s.official !== false && (s.iva === true || s.iva === 'Yes' || s.IVA === 'Yes')) {
         const nk = norm(s.name || s.Supplier);
         if (nk) sSet.add(nk);
       }
     });
+    if (!(rec.suppliers || []).length && !(rec.expenses || []).length) {
+      Object.values((SEED && SEED.models) || {}).forEach(m => {
+        ((m && m.suppliers) || []).forEach(s => {
+          if (s && s.IVA === 'Yes') {
+            const nk = norm(s.Supplier);
+            if (nk) sSet.add(nk);
+          }
+        });
+      });
+    }
     (rec.expenses || []).forEach(x => {
-      if (x && !x.voided && (Math.abs(Number(x.vat || 0)) > 0 || /^(IVA|VAT|VAT Dis|Cash VAT Dis)$/i.test(String(x.method || '').trim()))) {
-        const nk = norm(x.supplier);
-        if (nk) sSet.add(nk);
+      if (!x || x.voided || x.official === false) return;
+      const nk = norm(x.supplier);
+      if (!nk) return;
+      const mth = String(x.method || '').trim();
+      if (Math.abs(Number(x.vat || 0)) > 0 || /^(IVA|VAT|VAT Dis|Cash VAT Dis)$/i.test(mth)) sSet.add(nk);
+      if (/^Credit$/i.test(mth)) {
+        const xAmt = Math.abs(Number(x.total_ttc != null ? x.total_ttc : x.amount || 0));
+        creditExpBySupp.set(nk, (creditExpBySupp.get(nk) || 0) + xAmt);
       }
     });
+    (rec.settlements || []).forEach(sp => {
+      if (!sp || sp.voided || sp.official === false) return;
+      const nk = norm(sp.supplier);
+      if (!nk) return;
+      const mth = String(sp.method || '').trim();
+      if (/^(?:VAT|VATConfig|IVA)$/i.test(mth)) {
+        sSet.add(nk);
+        const tot = Number(sp.amount != null ? sp.amount : sp.usd_amount || 0) + Number(sp.discount != null ? sp.discount : sp.diff || 0);
+        vatSettledBySupp.set(nk, (vatSettledBySupp.get(nk) || 0) + tot);
+      }
+    });
+    (rec.raw_purchases || []).forEach(r => {
+      if (!r || r.voided || r.official === false) return;
+      if (r.official === true || r.iva === true || r.iva === 'Yes') {
+        if (r.site_owner) sSet.add(norm(r.site_owner));
+        if (r.truck_owner && !/^(WTC|BBConstruction|Lions Transport|Lions|Own Fleet)$/i.test(String(r.truck_owner).trim())) {
+          sSet.add(norm(r.truck_owner));
+        }
+      }
+    });
+    creditExpBySupp.forEach((crTot, sk) => {
+      const vatTot = vatSettledBySupp.get(sk) || 0;
+      if (crTot > 0.01 && vatTot > 0.01 && Math.abs(vatTot * (111 / 11) - crTot) <= Math.max(2.5, crTot * 0.005)) {
+        pureVatSupps.add(sk);
+        sSet.add(sk);
+      }
+    });
+
+    // 3. Mixed-customer FIFO receipt allocations (per company + customer)
+    const offCustCr = new Map();
+    const nonOffCustCr = new Map();
+    const officialSalesIdSet = new Set();
+    const officialSalesTicketSet = new Set();
+    (rec.sales_tickets || []).forEach(t => {
+      if (!t || t.voided) return;
+      const isOff = isSalesTicketInOfficialBooks(t);
+      if (isOff) {
+        if (t.id) officialSalesIdSet.add(String(t.id));
+        if (t.ticket_no) officialSalesTicketSet.add(`${norm(t.company || '')}|${String(t.ticket_no).trim()}`);
+      }
+      const mth = String(t.method || '').trim();
+      if (!(mth === 'Credit' || mth === 'CR Return' || mth === 'Credit Return')) return;
+      const ck = norm(t.customer);
+      if (!ck) return;
+      const ccKey = `${norm(t.company || '')}|${ck}`;
+      const sgn = typeof ticketSign === 'function' ? ticketSign(t) : 1;
+      const val = sgn * Number(t.total_ttc != null ? t.total_ttc : t.total || 0);
+      if (isOff) offCustCr.set(ccKey, (offCustCr.get(ccKey) || 0) + val);
+      else nonOffCustCr.set(ccKey, (nonOffCustCr.get(ccKey) || 0) + val);
+    });
+    const rcptNegCfg = new Map();
+    const rcptInhOffAr = new Map();
+    const rcptPlainByCust = new Map();
+    (rec.receipts || []).forEach(r => {
+      if (!r || r.voided) return;
+      const ck = norm(r.customer);
+      const coK = norm(r.company || '');
+      const ccKey = `${coK}|${ck}`;
+      const amt = Number(r.amount != null ? r.amount : r.usd_amount || 0);
+      const disc = Number(r.discount != null ? r.discount : r.diff || 0);
+      const tot = round2(amt + disc);
+      const mth = String(r.method || '').trim();
+      const isVatOnlyRcpt = /^(?:IVA|VAT|VATRent)$/i.test(mth) || Boolean(r.vat_invoice);
+      const linkedOffTkt = Boolean((r.sales_ticket_id && officialSalesIdSet.has(String(r.sales_ticket_id))) || (r.raw_ticket && officialSalesTicketSet.has(`${coK}|${String(r.raw_ticket).trim()}`)));
+      const arSettle = typeof isArSettlingReceipt === 'function' ? isArSettlingReceipt(r) : !/^(?:IVA|VAT|Tax)$/i.test(mth);
+      if (r.official === false || !ck) {
+        const res = { amount: 0, discount: 0, total: 0, included: false };
+        rcptWeak.set(r, res);
+        if (r.id) rcptById.set(String(r.id), res);
+        return;
+      }
+      const isCustOff = cSet.has(ck);
+      const nonOffCr = nonOffCustCr.get(ccKey) || 0;
+      const isMixedCust = isCustOff && nonOffCr > 0.005;
+      if (isMixedCust) {
+        mixedCusts.add(ccKey);
+        mixedCusts.add(ck);
+      }
+      if (r.official === true || isVatOnlyRcpt || linkedOffTkt) {
+        const res = { amount: round2(amt), discount: round2(disc), total: tot, included: true };
+        rcptWeak.set(r, res);
+        if (r.id) rcptById.set(String(r.id), res);
+        if (isMixedCust && arSettle && tot > 0) rcptInhOffAr.set(ccKey, (rcptInhOffAr.get(ccKey) || 0) + tot);
+        return;
+      }
+      if (!isCustOff) {
+        const res = { amount: 0, discount: 0, total: 0, included: false };
+        rcptWeak.set(r, res);
+        if (r.id) rcptById.set(String(r.id), res);
+        return;
+      }
+      if (!isMixedCust) {
+        const res = { amount: round2(amt), discount: round2(disc), total: tot, included: true };
+        rcptWeak.set(r, res);
+        if (r.id) rcptById.set(String(r.id), res);
+        return;
+      }
+      // Mixed customer plain receipt
+      if (arSettle && tot < -0.0001) {
+        rcptNegCfg.set(ccKey, (rcptNegCfg.get(ccKey) || 0) + Math.abs(tot));
+        const res = { amount: round2(amt), discount: round2(disc), total: tot, included: true };
+        rcptWeak.set(r, res);
+        if (r.id) rcptById.set(String(r.id), res);
+      } else if (arSettle && tot > 0.0001) {
+        if (!rcptPlainByCust.has(ccKey)) rcptPlainByCust.set(ccKey, []);
+        rcptPlainByCust.get(ccKey).push(r);
+      } else {
+        const res = { amount: 0, discount: 0, total: 0, included: false };
+        rcptWeak.set(r, res);
+        if (r.id) rcptById.set(String(r.id), res);
+      }
+    });
+    rcptPlainByCust.forEach((rows, ccKey) => {
+      rows.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+      let rem = Math.max(0, round2((offCustCr.get(ccKey) || 0) + (rcptNegCfg.get(ccKey) || 0) - (rcptInhOffAr.get(ccKey) || 0)));
+      rows.forEach(r => {
+        const amt = Number(r.amount != null ? r.amount : r.usd_amount || 0);
+        const disc = Number(r.discount != null ? r.discount : r.diff || 0);
+        const tot = round2(amt + disc);
+        if (rem <= 0.0001 || tot <= 0.0001) {
+          const res = { amount: 0, discount: 0, total: 0, included: false };
+          rcptWeak.set(r, res);
+          if (r.id) rcptById.set(String(r.id), res);
+          return;
+        }
+        const alloc = round2(Math.min(tot, rem));
+        rem = round2(Math.max(0, rem - alloc));
+        const ratio = tot > 0 ? alloc / tot : 0;
+        const aAmt = round2(amt * ratio);
+        const aDisc = round2(alloc - aAmt);
+        const res = { amount: aAmt, discount: aDisc, total: alloc, included: alloc > 0.0001 };
+        rcptWeak.set(r, res);
+        if (r.id) rcptById.set(String(r.id), res);
+      });
+    });
+
+    // 4. Mixed-supplier FIFO settlement allocations (per company + supplier)
+    const offSuppCr = new Map();
+    const nonOffSuppCr = new Map();
+    const officialExpIdSet = new Set();
+    const isExpOfficialRow = x => {
+      if (!x || x.voided || x.official === false) return false;
+      if (x.official === true) return true;
+      const mth = String(x.method || '').trim();
+      if (Math.abs(Number(x.vat || 0)) > 0 || /^(IVA|VAT|VAT Dis|Cash VAT Dis)$/i.test(mth)) return true;
+      const nk = norm(x.supplier);
+      if (nk && pureVatSupps.has(nk) && /^Credit$/i.test(mth)) return true;
+      const inv = String(x.invoice || x.reference || '').trim();
+      return Boolean(inv && inv !== '-' && nk && sSet.has(nk));
+    };
+    (rec.expenses || []).forEach(x => {
+      if (!x || x.voided) return;
+      const isOff = isExpOfficialRow(x);
+      if (isOff && x.id) officialExpIdSet.add(String(x.id));
+      const mth = String(x.method || '').trim();
+      if (!(mth === 'Credit' || mth === 'CR Return' || mth === 'Credit Return')) return;
+      const sk = norm(x.supplier);
+      if (!sk) return;
+      const csKey = `${norm(x.company || '')}|${sk}`;
+      const sgn = typeof expenseSign === 'function' ? expenseSign(x) : (mth === 'Credit Return' || mth === 'CR Return' ? -1 : 1);
+      const val = sgn * Math.abs(Number(x.total_ttc != null ? x.total_ttc : x.amount || 0));
+      if (isOff) offSuppCr.set(csKey, (offSuppCr.get(csKey) || 0) + val);
+      else nonOffSuppCr.set(csKey, (nonOffSuppCr.get(csKey) || 0) + val);
+    });
+    (rec.raw_purchases || []).forEach(r => {
+      if (!r || r.voided) return;
+      const mth = String(r.method || 'Credit').trim();
+      if (/^Cash$/i.test(mth)) return;
+      const coK = norm(r.company || '');
+      const sgn = typeof rawSign === 'function' ? rawSign(r) : 1;
+      const forceOff = r.official === true;
+      const forceNonOff = r.official === false;
+      const matSk = norm(r.site_owner);
+      const matVal = round2(sgn * Number(r.cost || 0));
+      if (matSk && Math.abs(matVal) > 0.0001) {
+        const matKey = `${coK}|${matSk}`;
+        const matOff = !forceNonOff && (forceOff || sSet.has(matSk));
+        if (matOff) offSuppCr.set(matKey, (offSuppCr.get(matKey) || 0) + matVal);
+        else nonOffSuppCr.set(matKey, (nonOffSuppCr.get(matKey) || 0) + matVal);
+      }
+      const trBy = String(r.transport_by || '').trim();
+      const ownFl = /^(Company Fleet|Own Fleet|WTC|BBConstruction|Lions Transport|Lions)$/i.test(trBy) || /^(WTC|BBConstruction|Lions Transport|Lions|Own Fleet)$/i.test(String(r.truck_owner || '').trim());
+      const trSk = !ownFl ? norm(r.truck_owner) : '';
+      const trVal = round2(sgn * Number(r.trans_cost || 0));
+      if (trSk && Math.abs(trVal) > 0.0001) {
+        const trKey = `${coK}|${trSk}`;
+        const trOff = !forceNonOff && (forceOff || sSet.has(trSk));
+        if (trOff) offSuppCr.set(trKey, (offSuppCr.get(trKey) || 0) + trVal);
+        else nonOffSuppCr.set(trKey, (nonOffSuppCr.get(trKey) || 0) + trVal);
+      }
+    });
+    (rec.sales_tickets || []).forEach(t => {
+      if (!t || t.voided) return;
+      const trBy = String(t.transport_by || '').trim();
+      const ownFl = /^(Company Fleet|Own Fleet|Customer Self-Pickup|Self-Pickup)$/i.test(trBy) || /^(WTC|BBConstruction|Lions Transport|Lions|Own Fleet)$/i.test(String(t.truck_owner || '').trim());
+      if (ownFl) return;
+      const trSk = norm(t.truck_owner);
+      const trCost = Number(t.trans_cost || t.trans_price || 0);
+      if (!trSk || Math.abs(trCost) <= 0.0001) return;
+      const csKey = `${norm(t.company || '')}|${trSk}`;
+      const sgn = typeof ticketSign === 'function' ? ticketSign(t) : 1;
+      const val = round2(sgn * trCost);
+      const trOff = t.official !== false && (t.official === true || sSet.has(trSk));
+      if (trOff) offSuppCr.set(csKey, (offSuppCr.get(csKey) || 0) + val);
+      else nonOffSuppCr.set(csKey, (nonOffSuppCr.get(csKey) || 0) + val);
+    });
+    const setlNegCfg = new Map();
+    const setlInhOffAp = new Map();
+    const setlPlainBySupp = new Map();
+    (rec.settlements || []).forEach(sp => {
+      if (!sp || sp.voided) return;
+      const sk = norm(sp.supplier);
+      const coK = norm(sp.company || '');
+      const csKey = `${coK}|${sk}`;
+      const amt = round2(sp.amount != null ? Number(sp.amount || 0) : Number(sp.usd_amount || 0));
+      const disc = round2(sp.discount != null ? Number(sp.discount || 0) : Number(sp.diff || 0));
+      const tot = round2(amt + disc);
+      const mth = String(sp.method || '').trim();
+      const isVatMth = /^(?:VAT|VATConfig|IVA)$/i.test(mth) || Boolean(sp.vat_invoice);
+      const linkedOffExp = Boolean(sp.expense_record && officialExpIdSet.has(String(sp.expense_record)));
+      const apSettle = typeof isApSettlingSettlement === 'function' ? isApSettlingSettlement(sp) : true;
+      if (sp.official === false || !sk) {
+        const res = { amount: 0, discount: 0, total: 0, included: false };
+        setlWeak.set(sp, res);
+        if (sp.id) setlById.set(String(sp.id), res);
+        return;
+      }
+      const isSuppOff = sSet.has(sk);
+      const nonOffCr = nonOffSuppCr.get(csKey) || 0;
+      const isMixedSupp = isSuppOff && nonOffCr > 0.005;
+      if (isMixedSupp) {
+        mixedSupps.add(csKey);
+        mixedSupps.add(sk);
+      }
+      if (sp.official === true || isVatMth || linkedOffExp) {
+        const res = { amount: amt, discount: disc, total: tot, included: true };
+        setlWeak.set(sp, res);
+        if (sp.id) setlById.set(String(sp.id), res);
+        if (isMixedSupp && apSettle && sp.wb_lbp_paid == null && tot > 0) setlInhOffAp.set(csKey, (setlInhOffAp.get(csKey) || 0) + tot);
+        return;
+      }
+      if (!isSuppOff) {
+        const res = { amount: 0, discount: 0, total: 0, included: false };
+        setlWeak.set(sp, res);
+        if (sp.id) setlById.set(String(sp.id), res);
+        return;
+      }
+      if (!isMixedSupp || sp.wb_lbp_paid != null) {
+        const res = { amount: amt, discount: disc, total: tot, included: true };
+        setlWeak.set(sp, res);
+        if (sp.id) setlById.set(String(sp.id), res);
+        return;
+      }
+      if (apSettle && tot < -0.0001) {
+        setlNegCfg.set(csKey, (setlNegCfg.get(csKey) || 0) + Math.abs(tot));
+        const res = { amount: amt, discount: disc, total: tot, included: true };
+        setlWeak.set(sp, res);
+        if (sp.id) setlById.set(String(sp.id), res);
+      } else if (apSettle && tot > 0.0001) {
+        if (!setlPlainBySupp.has(csKey)) setlPlainBySupp.set(csKey, []);
+        setlPlainBySupp.get(csKey).push(sp);
+      } else {
+        const res = { amount: 0, discount: 0, total: 0, included: false };
+        setlWeak.set(sp, res);
+        if (sp.id) setlById.set(String(sp.id), res);
+      }
+    });
+    setlPlainBySupp.forEach((rows, csKey) => {
+      rows.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+      let rem = Math.max(0, round2((offSuppCr.get(csKey) || 0) + (setlNegCfg.get(csKey) || 0) - (setlInhOffAp.get(csKey) || 0)));
+      rows.forEach(sp => {
+        const amt = round2(sp.amount != null ? Number(sp.amount || 0) : Number(sp.usd_amount || 0));
+        const disc = round2(sp.discount != null ? Number(sp.discount || 0) : Number(sp.diff || 0));
+        const tot = round2(amt + disc);
+        if (rem <= 0.0001 || tot <= 0.0001) {
+          const res = { amount: 0, discount: 0, total: 0, included: false };
+          setlWeak.set(sp, res);
+          if (sp.id) setlById.set(String(sp.id), res);
+          return;
+        }
+        const alloc = round2(Math.min(tot, rem));
+        rem = round2(Math.max(0, rem - alloc));
+        const ratio = tot > 0 ? alloc / tot : 0;
+        const aAmt = round2(amt * ratio);
+        const aDisc = round2(alloc - aAmt);
+        const res = { amount: aAmt, discount: aDisc, total: alloc, included: alloc > 0.0001 };
+        setlWeak.set(sp, res);
+        if (sp.id) setlById.set(String(sp.id), res);
+      });
+    });
+
+    // 5. Payroll (NSSF / Official Books + Declared Official Salary) & Internal Treasury Facilities
+    (rec.staff_members || []).forEach(st => {
+      if (!st || st.voided) return;
+      const sk = norm(st.name || st.staff);
+      const co = norm(st.company || '');
+      if (!sk) return;
+      if (st.official === false) {
+        nonNssfSet.add(sk);
+        if (co) nonNssfSet.add(`${sk}|${co}`);
+        return;
+      }
+      const nssf = String(st.nssf_no || st.nssf || '').trim();
+      if (st.official === true || (nssf && nssf !== '-')) {
+        if (co) staffSet.add(`${sk}|${co}`);
+        else staffSet.add(sk);
+      }
+    });
+    const sortedEmps = (rec.employments || []).filter(e => e && !e.voided).slice()
+      .sort((a, b) => String(a.start_date || '').localeCompare(String(b.start_date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+    sortedEmps.forEach(emp => {
+      const sk = norm(emp.staff || emp.name);
+      const co = norm(emp.company || '');
+      if (!sk) return;
+      const hasDecl = emp.declared_salary_usd != null && emp.declared_salary_usd !== '' && Number.isFinite(Number(emp.declared_salary_usd));
+      const declVal = hasDecl ? round2(Math.max(0, Number(emp.declared_salary_usd))) : null;
+      if (emp.official === false || (emp.official_nssf === false && !(declVal > 0))) {
+        if (co) {
+          nonNssfSet.add(`${sk}|${co}`);
+          staffSet.delete(`${sk}|${co}`);
+          empDeclMap.delete(`${sk}|${co}`);
+        } else {
+          nonNssfSet.add(sk);
+          staffSet.delete(sk);
+          empDeclMap.delete(sk);
+        }
+        return;
+      }
+      if (emp.official === true || emp.official_nssf === true || (declVal != null && declVal > 0)) {
+        if (co) {
+          staffSet.add(`${sk}|${co}`);
+          nonNssfSet.delete(`${sk}|${co}`);
+        } else {
+          staffSet.add(sk);
+          nonNssfSet.delete(sk);
+        }
+      }
+      if (hasDecl) {
+        if (co) empDeclMap.set(`${sk}|${co}`, declVal);
+        else empDeclMap.set(sk, declVal);
+      } else if (emp.official === true || emp.official_nssf === true) {
+        if (co) empDeclMap.delete(`${sk}|${co}`);
+        else empDeclMap.delete(sk);
+      }
+    });
+    const salSorted = (rec.salaries || []).filter(s => s && !s.voided).slice()
+      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+    const cumSalMonth = new Map();
+    salSorted.forEach(s => {
+      const rawUsd = typeof salaryVoucherUsd895 === 'function' ? round2(salaryVoucherUsd895(s)) : round2(Number(s.amount || s.usd_amount || 0));
+      const lbpRaw = Number(s.lbp_amount || 0);
+      if (s.official === false) {
+        const res = { amountUsd: 0, lbpAmount: 0, included: false };
+        salWeak.set(s, res);
+        if (s.id) salById.set(String(s.id), res);
+        return;
+      }
+      const sk = norm(s.staff);
+      const co = norm(s.company || '');
+      const hasExplicitDecl = s.declared_salary_usd != null && s.declared_salary_usd !== '' && Number.isFinite(Number(s.declared_salary_usd));
+      const blockedCo = Boolean((co && nonNssfSet.has(`${sk}|${co}`)) || (!co && nonNssfSet.has(sk)));
+      const hasStaffHit = co ? (staffSet.has(`${sk}|${co}`) || staffSet.has(sk)) : staffSet.has(sk);
+      const isOffStaff = s.official === true || (!blockedCo && hasStaffHit);
+      if (!isOffStaff && !(hasExplicitDecl && Number(s.declared_salary_usd) > 0 && !blockedCo)) {
+        const res = { amountUsd: 0, lbpAmount: 0, included: false };
+        salWeak.set(s, res);
+        if (s.id) salById.set(String(s.id), res);
+        return;
+      }
+      let declCap = hasExplicitDecl ? round2(Math.max(0, Number(s.declared_salary_usd))) : null;
+      if (declCap == null) {
+        if (co && empDeclMap.has(`${sk}|${co}`)) declCap = empDeclMap.get(`${sk}|${co}`);
+        else if (!co && empDeclMap.has(sk)) declCap = empDeclMap.get(sk);
+      }
+      if (declCap != null) {
+        const ym = String(s.payroll_month || (s.date || '').slice(0, 7)).slice(0, 7);
+        const mk = `${sk}|${co}|${ym}`;
+        const prev = cumSalMonth.get(mk) || 0;
+        const allocUsd = round2(Math.max(0, Math.min(rawUsd, round2(declCap - prev))));
+        cumSalMonth.set(mk, round2(prev + allocUsd));
+        const ratio = rawUsd > 0 ? allocUsd / rawUsd : 0;
+        const res = { amountUsd: allocUsd, lbpAmount: Math.round(lbpRaw * ratio), included: allocUsd > 0.0001 || (s.official === true) };
+        salWeak.set(s, res);
+        if (s.id) salById.set(String(s.id), res);
+      } else {
+        const res = { amountUsd: rawUsd, lbpAmount: lbpRaw, included: true };
+        salWeak.set(s, res);
+        if (s.id) salById.set(String(s.id), res);
+      }
+    });
+
+    const lendLoanSet = new Set();
+    (rec.loans || []).forEach(l => {
+      if (!l || l.voided || l.official === false) return;
+      const borrows = /borrows/i.test(String(l.direction || ''));
+      if (l.official === true || (borrows && l.official_facility === true)) {
+        if (l.id) loanSet.add(String(l.id));
+        if (l.name) loanSet.add(String(l.name));
+      } else if (!borrows) {
+        if (l.id) lendLoanSet.add(String(l.id));
+        if (l.name) lendLoanSet.add(String(l.name));
+      }
+    });
+
     _officialCustSet = cSet;
     _officialSuppSet = sSet;
+    _pureVatCreditSuppSet = pureVatSupps;
+    _mixedCustSet = mixedCusts;
+    _mixedSuppSet = mixedSupps;
+    _officialStaffSet = staffSet;
+    _explicitNonNssfStaffSet = nonNssfSet;
+    _officialEmpDeclMap = empDeclMap;
+    _officialLoanSet = loanSet;
+    _nonBorrowLoanSet = lendLoanSet;
+    _officialReceiptAllocWeak = rcptWeak;
+    _officialReceiptAllocById = rcptById;
+    _officialSettlementAllocWeak = setlWeak;
+    _officialSettlementAllocById = setlById;
+    _officialSalaryAllocWeak = salWeak;
+    _officialSalaryAllocById = salById;
     _recordArrayKeyWeak = new WeakMap();
     Object.keys(rec).forEach(k => {
       if (Array.isArray(rec[k])) _recordArrayKeyWeak.set(rec[k], k);
@@ -16909,6 +17558,123 @@
     if (!nk) return false;
     ensureOfficialLookups();
     return _officialSuppSet.has(nk);
+  }
+  function isOfficialStaffMember(staffOrRow, coOverride) {
+    if (!staffOrRow) return false;
+    ensureOfficialLookups();
+    if (typeof staffOrRow === 'object') {
+      if (staffOrRow.official === false) return false;
+      if (staffOrRow.official === true) return true;
+      const sk = norm(staffOrRow.name || staffOrRow.staff);
+      const co = norm(coOverride || staffOrRow.company || '');
+      if (co && _explicitNonNssfStaffSet.has(`${sk}|${co}`)) return false;
+      if (!co && sk && _explicitNonNssfStaffSet.has(sk)) return false;
+      const nssf = String(staffOrRow.nssf_no || staffOrRow.nssf || '').trim();
+      if (nssf && nssf !== '-') return true;
+      if (!sk) return false;
+      return Boolean((co && _officialStaffSet.has(`${sk}|${co}`)) || _officialStaffSet.has(sk));
+    }
+    const sk = norm(staffOrRow);
+    const co = norm(coOverride || '');
+    if (!sk) return false;
+    if (co && _explicitNonNssfStaffSet.has(`${sk}|${co}`)) return false;
+    if (!co && _explicitNonNssfStaffSet.has(sk)) return false;
+    return Boolean((co && _officialStaffSet.has(`${sk}|${co}`)) || _officialStaffSet.has(sk));
+  }
+  function isOfficialEmploymentContract(emp) {
+    if (!emp || emp.official === false) return false;
+    const hasDecl = emp.declared_salary_usd != null && emp.declared_salary_usd !== '' && Number.isFinite(Number(emp.declared_salary_usd));
+    const declVal = hasDecl ? Number(emp.declared_salary_usd) : 0;
+    if (emp.official === true || emp.official_nssf === true || declVal > 0) return true;
+    if (emp.official_nssf === false) return false;
+    return isOfficialStaffMember({ name: emp.staff || emp.name, company: emp.company }, emp.company);
+  }
+  function officialEmploymentDeclaredSalary(emp, fallbackUsd) {
+    if (!emp) return 0;
+    if (!isOfficialEmploymentContract(emp)) return 0;
+    if (emp.declared_salary_usd != null && emp.declared_salary_usd !== '' && Number.isFinite(Number(emp.declared_salary_usd))) {
+      return round2(Math.max(0, Number(emp.declared_salary_usd)));
+    }
+    return round2(Math.max(0, Number(fallbackUsd != null ? fallbackUsd : (emp.salary_usd || emp.daily_rate || emp.amount || 0))));
+  }
+  function officialReceiptAmounts(r, offScopeOpt) {
+    if (!r) return { amount: 0, discount: 0, total: 0, included: false };
+    const offScope = offScopeOpt !== undefined ? Boolean(offScopeOpt) : isOfficialScopeActive();
+    const amt = round2(Number(r.amount != null ? r.amount : r.usd_amount || 0));
+    const disc = round2(Number(r.discount != null ? r.discount : r.diff || 0));
+    const tot = round2(amt + disc);
+    if (!offScope) return { amount: amt, discount: disc, total: tot, included: true };
+    if (r.official === false) return { amount: 0, discount: 0, total: 0, included: false };
+    if (r.official === true) return { amount: amt, discount: disc, total: tot, included: true };
+    ensureOfficialLookups();
+    const hit = _officialReceiptAllocWeak.get(r) || (r.id ? _officialReceiptAllocById.get(String(r.id)) : null);
+    if (hit) return hit;
+    const mth = String(r.method || '').trim();
+    if (/^(?:IVA|VAT|VATRent)$/i.test(mth) || Boolean(r.vat_invoice)) return { amount: amt, discount: disc, total: tot, included: true };
+    const ck = norm(r.customer);
+    const ccKey = `${norm(r.company || '')}|${ck}`;
+    if (ck && _officialCustSet.has(ck) && !_mixedCustSet.has(ccKey) && !_mixedCustSet.has(ck)) return { amount: amt, discount: disc, total: tot, included: true };
+    return { amount: 0, discount: 0, total: 0, included: false };
+  }
+  function officialSettlementAmounts(sp, offScopeOpt) {
+    if (!sp) return { amount: 0, discount: 0, total: 0, included: false };
+    const offScope = offScopeOpt !== undefined ? Boolean(offScopeOpt) : isOfficialScopeActive();
+    const amt = round2(sp.amount != null ? Number(sp.amount || 0) : Number(sp.usd_amount || 0));
+    const disc = round2(sp.discount != null ? Number(sp.discount || 0) : Number(sp.diff || 0));
+    const tot = round2(amt + disc);
+    if (!offScope) return { amount: amt, discount: disc, total: tot, included: true };
+    if (sp.official === false) return { amount: 0, discount: 0, total: 0, included: false };
+    if (sp.official === true) return { amount: amt, discount: disc, total: tot, included: true };
+    ensureOfficialLookups();
+    const hit = _officialSettlementAllocWeak.get(sp) || (sp.id ? _officialSettlementAllocById.get(String(sp.id)) : null);
+    if (hit) return hit;
+    const mth = String(sp.method || '').trim();
+    if (/^(?:VAT|VATConfig|IVA)$/i.test(mth) || Boolean(sp.vat_invoice)) return { amount: amt, discount: disc, total: tot, included: true };
+    const sk = norm(sp.supplier);
+    const csKey = `${norm(sp.company || '')}|${sk}`;
+    if (sk && _officialSuppSet.has(sk) && !_mixedSuppSet.has(csKey) && !_mixedSuppSet.has(sk)) return { amount: amt, discount: disc, total: tot, included: true };
+    return { amount: 0, discount: 0, total: 0, included: false };
+  }
+  function officialRawLegAmounts(r, offScopeOpt) {
+    if (!r) return { cost: 0, trans_cost: 0, total: 0, matOfficial: false, haulOfficial: false, anyOfficial: false };
+    const offScope = offScopeOpt !== undefined ? Boolean(offScopeOpt) : isOfficialScopeActive();
+    const rawCost = Number(r.cost || 0);
+    const rawTrans = Number(r.trans_cost || 0);
+    const rawTotal = r.total != null ? Number(r.total || 0) : round2(rawCost + rawTrans);
+    if (!offScope) return { cost: rawCost, trans_cost: rawTrans, total: rawTotal, matOfficial: true, haulOfficial: true, anyOfficial: true };
+    if (r.official === false) return { cost: 0, trans_cost: 0, total: 0, matOfficial: false, haulOfficial: false, anyOfficial: false };
+    if (r.official === true) return { cost: rawCost, trans_cost: rawTrans, total: rawTotal, matOfficial: true, haulOfficial: true, anyOfficial: true };
+    const matOff = Boolean(r.site_owner && isOfficialSupplierName(r.site_owner));
+    const trBy = String(r.transport_by || '').trim();
+    const ownFl = /^(Company Fleet|Own Fleet|WTC|BBConstruction|Lions Transport|Lions)$/i.test(trBy) || /^(WTC|BBConstruction|Lions Transport|Lions|Own Fleet)$/i.test(String(r.truck_owner || '').trim());
+    const haulOff = Boolean(!ownFl && r.truck_owner && isOfficialSupplierName(r.truck_owner));
+    const oCost = matOff ? rawCost : 0;
+    const oTrans = haulOff ? rawTrans : 0;
+    return { cost: oCost, trans_cost: oTrans, total: round2(oCost + oTrans), matOfficial: matOff, haulOfficial: haulOff, anyOfficial: Boolean(matOff || haulOff) };
+  }
+  function officialSalaryAmounts(s, offScopeOpt) {
+    if (!s) return { amountUsd: 0, lbpAmount: 0, included: false };
+    const offScope = offScopeOpt !== undefined ? Boolean(offScopeOpt) : isOfficialScopeActive();
+    const rawUsd = typeof salaryVoucherUsd895 === 'function' ? round2(salaryVoucherUsd895(s)) : round2(Number(s.amount || s.usd_amount || 0));
+    const rawLbp = Number(s.lbp_amount || 0);
+    if (!offScope) return { amountUsd: rawUsd, lbpAmount: rawLbp, included: true };
+    if (s.official === false) return { amountUsd: 0, lbpAmount: 0, included: false };
+    ensureOfficialLookups();
+    const hit = _officialSalaryAllocWeak.get(s) || (s.id ? _officialSalaryAllocById.get(String(s.id)) : null);
+    if (hit) return hit;
+    if (s.official === true || isOfficialStaffMember({ name: s.staff, company: s.company }, s.company)) {
+      return { amountUsd: rawUsd, lbpAmount: rawLbp, included: true };
+    }
+    return { amountUsd: 0, lbpAmount: 0, included: false };
+  }
+  function isOfficialLoanSettlement(r) {
+    if (!r || r.official === false) return false;
+    if (r.official === true) return true;
+    ensureOfficialLookups();
+    if (r.loan_id && _officialLoanSet.has(String(r.loan_id))) return true;
+    if (r.loan_name && _officialLoanSet.has(String(r.loan_name))) return true;
+    if ((r.loan_id && _nonBorrowLoanSet.has(String(r.loan_id))) || (r.loan_name && _nonBorrowLoanSet.has(String(r.loan_name)))) return false;
+    return Boolean(r.official_facility === true && /outflow|repayment/i.test(String(r.direction || r.method || r.type || '')));
   }
   function inferRecordTableKey(r, list, explicitTk) {
     if (explicitTk) return explicitTk;
@@ -16929,21 +17695,55 @@
     if ('rate_usd' in r && ('staff' in r || 'worker' in r)) return 'freelance_entries';
     if ('extra_usd' in r && ('staff' in r || 'worker' in r)) return 'attendance';
     if ('staff' in r && ('amount' in r || 'usd_amount' in r || 'lbp_amount' in r) && !('sale_type' in r)) return 'salaries';
+    if ('loan_id' in r || ('lender' in r && 'loan_name' in r)) return 'loan_settlements';
+    if ('principal_usd' in r || 'official_facility' in r || ('counterparty' in r && 'side' in r && 'loan_type' in r)) return 'loans';
+    if ('from_curr' in r && 'to_curr' in r) return 'conversions';
+    if ('movement_type' in r && 'direction' in r && ('usd_amount' in r || 'lbp_amount' in r)) return 'external_movements';
+    if ('rule_type' in r && ('unit_price' in r || 'indiff_price' in r)) return 'price_rules';
+    if ('discrepancy_type' in r && 'litres' in r) return 'fuel_malfunctions';
+    if ('litres' in r && 'equipment' in r && !('discrepancy_type' in r)) return 'fuel_intakes';
+    if ('vat_registered' in r || 'credit_limit' in r) return 'customers';
+    if ('iva' in r && ('Supplier' in r || 'name' in r)) return 'suppliers';
     return '';
   }
+  const _OFFICIAL_ALLOWED_MASTER_TABLES = new Set([
+    'companies', 'products', 'uoms', 'sites', 'regions', 'equipment', 'drivers',
+    'price_rules', 'company_drivers', 'staff_roles', 'staff_assignments', 'work_shifts',
+    'fuel_intakes', 'fuel_malfunctions', 'expense_items', 'warehouse_movements',
+    'equipment_repairs', 'repair_items', 'equipment_oil_logs', 'fixed_assets', 'ledger'
+  ]);
   function isOfficialRecord(r, tk) {
     if (!r) return false;
     if (r.official === false) return false;
-    if (tk === 'sales_tickets') return Boolean(r.iva || Math.abs(Number(r.vat || 0)) > 0 || r.vat_invoice);
+    if (r.official === true) return true;
+    if (tk === 'sales_tickets') return isSalesTicketInOfficialBooks(r);
     if (tk === 'vat_invoices') return Number(r.net_amount || 0) > 0 || Number(r.vat_amount || 0) > 0 || Number(r.total_ttc || 0) > 0 || Number(r.tickets_count || 0) > 0;
-    if (tk === 'receipts') return Boolean(r.vat_invoice || /^(VAT|VATRent)$/i.test(String(r.method || '').trim()) || isOfficialCustomerName(r.customer));
-    if (tk === 'expenses') return Boolean(Math.abs(Number(r.vat || 0)) > 0 || /^(IVA|VAT|VAT Dis|Cash VAT Dis)$/i.test(String(r.method || '').trim()) || (r.invoice && r.invoice !== '-' && isOfficialSupplierName(r.supplier)));
+    if (tk === 'receipts') return officialReceiptAmounts(r, true).included;
+    if (tk === 'expenses') {
+      if (Math.abs(Number(r.vat || 0)) > 0 || /^(IVA|VAT|VAT Dis|Cash VAT Dis)$/i.test(String(r.method || '').trim())) return true;
+      const nk = norm(r.supplier);
+      if (nk && (ensureOfficialLookups(), _pureVatCreditSuppSet.has(nk)) && /^Credit$/i.test(String(r.method || '').trim())) return true;
+      const inv = String(r.invoice || r.reference || '').trim();
+      return Boolean(inv && inv !== '-' && isOfficialSupplierName(r.supplier));
+    }
     if (tk === 'recurring_expenses') return Boolean(!r.supplier || isOfficialSupplierName(r.supplier));
     if (tk === 'raw_purchases') return Boolean(isOfficialSupplierName(r.site_owner) || isOfficialSupplierName(r.truck_owner));
-    if (tk === 'settlements') return Boolean(isOfficialSupplierName(r.supplier));
-    if (tk === 'customers') return Boolean(r.vat_registered === true || r.vat_registered === 'Yes' || isOfficialCustomerName(r.name || r.Customer));
-    if (tk === 'suppliers') return Boolean(r.iva === true || r.iva === 'Yes' || isOfficialSupplierName(r.name || r.Supplier));
-    return true;
+    if (tk === 'settlements') return officialSettlementAmounts(r, true).included;
+    if (tk === 'customers') return Boolean(r.vat_registered === true || r.vat_registered === 'Yes' || r.iva === true || r.iva === 'Yes' || isOfficialCustomerName(r.name || r.Customer));
+    if (tk === 'suppliers') return Boolean(r.iva === true || r.iva === 'Yes' || r.IVA === 'Yes' || isOfficialSupplierName(r.name || r.Supplier));
+    if (tk === 'staff_members') return isOfficialStaffMember(r, r.company);
+    if (tk === 'employments') return isOfficialEmploymentContract(r);
+    if (tk === 'salaries') return officialSalaryAmounts(r, true).included;
+    if (tk === 'attendance') {
+      if (/extra\s*(usd|lbp)/i.test(String(r.type || r.status || ''))) return false;
+      return isOfficialStaffMember({ name: r.staff || r.worker, company: r.company }, r.company);
+    }
+    if (tk === 'freelance_entries' || tk === 'freelance_payments' || tk === 'logistics_allowances') return false;
+    if (tk === 'external_movements' || tk === 'jv_distributions' || tk === 'jv_partnerships' || tk === 'conversions') return false;
+    if (tk === 'loans') return Boolean(r.official_facility === true && /borrows/i.test(String(r.direction || '')));
+    if (tk === 'loan_settlements') return isOfficialLoanSettlement(r);
+    if (_OFFICIAL_ALLOWED_MASTER_TABLES.has(tk)) return true;
+    return false;
   }
   function userFaceSamples(u) {
     if (!u) return [];
@@ -17888,7 +18688,7 @@
     return canEnterForm('equipment', u) || canEnterForm('companyequipment', u) || canEnterForm('driver', u) || canEnterForm('sales', u) || canEnterForm('raw', u) || canEnterForm('fuel', u);
   }
   const WORD_EDITABLE_ID_KEY_RE = /^(id|name|code|ticket_no|origin_ticket_no|invoice_no|invoice|external_invoice|vat_invoice|voucher|reference|phone|contact|mof_no|financial_no|plate_no|serial_no)$/i;
-  const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|no_material_charge|includes_transport|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending|pay_dir)$/i;
+  const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|no_material_charge|includes_transport|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|declared_salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending|pay_dir)$/i;
   const WORD_LOCK_MODAL_ID_SET = new Set([
     'f_qty', 'f_extqty', 'f_uom', 'f_rateper', 'f_unitprice', 'f_pr_paydir', 'f_settle_dir', 'f_transunitprice', 'f_discount', 'f_tip', 'f_standing_disc',
     'f_mat_total', 'f_trans_total', 'f_total_usd', 'f_gross_amount', 'f_amount', 'f_vat', 'f_net', 'f_total',
@@ -17899,7 +18699,7 @@
     'f_pr_nomatcharge', 'f_pr_incltrans',
     'f_trucksize', 'f_capacity', 'f_tonfactor', 'f_minstock', 'f_listprice', 'f_defaultcost',
     'f_wh_cost', 'f_new_part_cost', 'f_repair_cost', 'f_sale_proceeds', 'f_out_parts', 'f_out_labor', 'f_new_cost',
-    'f_salary', 'f_dailyrate', 'f_reimb', 'f_deduction', 'f_workdays', 'f_workhours', 'f_vacdays', 'f_otmult',
+    'f_salary', 'f_declared_salary', 'f_dailyrate', 'f_reimb', 'f_deduction', 'f_workdays', 'f_workhours', 'f_vacdays', 'f_otmult',
     'f_principal', 'f_interest', 'f_creditdays', 'f_creditlimit',
     'f_litres', 'f_odometer', 'f_meter', 'f_interval_hrs', 'f_interval_km', 'f_interval_days',
     'f_lat', 'f_lng', 'f_radius', 'f_radius_km', 'f_distance_km', 'f_return_rt_km', 'f_center_lat', 'f_center_lng', 'f_zone_type', 'f_zone_geojson', 'f_map_region_search', 'f_site_coord_paste', 'f_decimals',
@@ -36884,6 +37684,8 @@
     _icInteractionsCache = null;
     _icInteractionsSig = '';
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
+    _officialLookupSig = '';
     try {
       const fIdx = typeof getFreqIndex === 'function' ? getFreqIndex() : null;
       if (fIdx && fIdx._partyTypoPools) fIdx._partyTypoPools.clear();
@@ -38874,7 +39676,8 @@
       if (!roleLbl) roleLbl = String(activeEmp.role || (smRec && smRec.role) || 'Staff').trim();
 
       const isPendSal = typeof isPendingSalaryEmployment === 'function' ? Boolean(isPendingSalaryEmployment(activeEmp)) : false;
-      const pkgUsd = canSeeDollars ? (isPendSal ? 0 : round2(empContractPackageUsd(activeEmp, fxRate))) : null;
+      const officialPkgFallback = round2(empContractMonthlyUsd(activeEmp, fxRate) || Number(activeEmp.amount || 0));
+      const pkgUsd = canSeeDollars ? (isPendSal ? 0 : round2(offScope ? officialEmploymentDeclaredSalary(activeEmp, officialPkgFallback) : empContractPackageUsd(activeEmp, fxRate))) : null;
 
       rows.push({
         rkey: 'employments',
@@ -41554,7 +42357,7 @@
     const m = getModel();
     const qRaw = warmOnly ? '' : STATE.search.trim().toLowerCase();
     const base = filterRecords(SEED.records.raw_purchases, warmOnly ? { ignoreSearch: true } : undefined);
-    const rawRevKey = `${SEED._customRev || 0}|${_WIN_REV}`;
+    const rawRevKey = `${SEED._customRev || 0}|${_WIN_REV}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}`;
     if (!warmOnly && base._pendingRawKey !== rawRevKey) {
       base._pendingRawCnt = base.filter(isPendingPriceRaw).length;
       base._otRawCnt = base.filter(r => !!(r && r.overtime)).length;
@@ -41620,9 +42423,10 @@
         if (rSgn === 0) continue;
         const q = rSgn * ticketProductQty(r);
         const t = rSgn * ticketTons(r);
-        const mat = rSgn * Number(r.cost || 0);
-        const haul = rSgn * Number(r.trans_cost || 0);
-        const tot = rSgn * Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0)));
+        const legR = officialRawLegAmounts(r, isOfficialScopeActive());
+        const mat = rSgn * legR.cost;
+        const haul = rSgn * legR.trans_cost;
+        const tot = rSgn * legR.total;
         _sumQty += q;
         _sumTons += t;
         _sumMat += mat;
@@ -41778,9 +42582,10 @@
         if (!sgn || norm(r.product) === 'remove') continue;
         const rm = String(r.method || 'Credit').trim();
         const isCash = rm === 'Cash' || rm === 'C Return' || rm === 'Cash Return';
+        const legRs = officialRawLegAmounts(r, isOfficialScopeActive());
         const q = sgn * ticketProductQty(r);
-        const mat = isCash ? 0 : sgn * Number(r.cost || 0);
-        const haul = isCash ? 0 : sgn * Number(r.trans_cost || 0);
+        const mat = isCash ? 0 : sgn * legRs.cost;
+        const haul = isCash ? 0 : sgn * legRs.trans_cost;
         if (r.truck_owner) {
           scopeHaulers.push(canonSupName(r.truck_owner));
         }
@@ -42497,7 +43302,10 @@
                 // Site Pays Us: the material leg reads "Received $87.00", and the Total is the net cost of the
                 // load (haulage less what the site pays), or "Net Received" when the site pays more than the haulage.
                 const spRow = !isPendingPriceRaw(r) && isSitePaysRawTicket(r);
-                const rowTotV = rSgn * Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0)));
+                const legRow = officialRawLegAmounts(r, isOfficialScopeActive());
+                const rowMatV = rSgn * legRow.cost;
+                const rowHaulV = rSgn * legRow.trans_cost;
+                const rowTotV = rSgn * legRow.total;
                 const totCellHtml = spRow
                   ? (rowTotV < -0.005
                       ? sitePaysMoneyHtml(rowTotV, 'net')
@@ -42513,8 +43321,8 @@
                   <td>${r.truck_owner ? relLink('suppliers', r.truck_owner) : esc(r.transport_by === 'Company fleet' ? 'Company fleet' : (isBundledRow ? 'Supplier-delivered' : (r.transport_by || '—')))}</td>
                   <td>${relLink('products', r.product)}</td>
                   <td class="r">${fmtTicketQtyCell(r, rSgn, false)}</td>
-                  <td class="r">${isPendingPriceRaw(r) ? `<span class="badge badge-warn" style="display:inline-flex;align-items:center;gap:3px">${ic('clock')} Pending Price</span>${(canModifyData() || canEnterForm('raw')) ? ` <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10.5px;margin-left:4px" data-set-pending-raw-price-id="${esc(r.id)}">Enter Price</button>` : ''}` : (spRow ? sitePaysMoneyHtml(rSgn * Number(r.cost || 0), 'amount') : fmtUSD(rSgn * Number(r.cost || 0), 2))}</td>
-                  <td class="r">${isBundledRow && Math.abs(Number(r.trans_cost || 0)) < 0.005 ? '<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Cost ($0.00 separate transport charge)">Included</span>' : fmtUSD(rSgn * Number(r.trans_cost || 0), 2)}</td>
+                  <td class="r">${isPendingPriceRaw(r) ? `<span class="badge badge-warn" style="display:inline-flex;align-items:center;gap:3px">${ic('clock')} Pending Price</span>${(canModifyData() || canEnterForm('raw')) ? ` <button type="button" class="btn btn-ghost-bar" style="padding:1px 6px;font-size:10.5px;margin-left:4px" data-set-pending-raw-price-id="${esc(r.id)}">Enter Price</button>` : ''}` : (spRow ? sitePaysMoneyHtml(rowMatV, 'amount') : fmtUSD(rowMatV, 2))}</td>
+                  <td class="r">${isBundledRow && Math.abs(rowHaulV) < 0.005 ? '<span class="quarry-landed-pill is-bundled" data-ui-tip="Delivery is included in Material Cost ($0.00 separate transport charge)">Included</span>' : fmtUSD(rowHaulV, 2)}</td>
                   <td class="r">${totCellHtml}</td>
                 </tr>
               `;
@@ -60139,10 +60947,11 @@
     };
     if (!k || !SEED.records || !Array.isArray(SEED.records.employments)) return def;
     const co = norm(company);
+    const offScope = isOfficialScopeActive();
     const refDateKey = String(onDate || SEED_DATE || '').slice(0, 10);
     const hasExpKey = onDate ? 1 : 0;
     const payIdx = _getPayrollIntelIndex();
-    const profKey = `${k}${co}${refDateKey}${hasExpKey}`;
+    const profKey = `${k}${co}${refDateKey}${hasExpKey}${offScope ? 'OFF' : 'ALL'}`;
     if (payIdx.profCache && payIdx.profCache.has(profKey)) {
       const hit = payIdx.profCache.get(profKey);
       return hit || def;
@@ -60172,9 +60981,10 @@
     const fxRate = getLbpFxRate();
     const wDays = Number(best.working_days || 0) > 0 ? Number(best.working_days) : 30;
     const wHrs = Number(best.working_hours || best.shift_hours || 0) > 0 ? Number(best.working_hours || best.shift_hours) : 8;
-    const dRateIn = isPendSal ? 0 : Number(best.daily_rate || 0);
-    const mSalRaw = isPendSal ? 0 : ((Number(best.salary_usd || best.base_salary || 0) + (Number(best.salary_lbp || 0) / fxRate)) || (dRateIn > 0 ? round2(dRateIn * wDays) : 0));
-    const extDays = Number(best.extended || 0);
+    const dRateIn = isPendSal ? 0 : (offScope && best.declared_salary_usd != null && best.declared_salary_usd !== '' ? 0 : Number(best.daily_rate || 0));
+    const fullSalRaw = isPendSal ? 0 : ((Number(best.salary_usd || best.base_salary || 0) + (Number(best.salary_lbp || 0) / fxRate)) || (dRateIn > 0 ? round2(dRateIn * wDays) : 0));
+    const mSalRaw = isPendSal ? 0 : (offScope ? officialEmploymentDeclaredSalary(best, fullSalRaw) : fullSalRaw);
+    const extDays = offScope ? 0 : Number(best.extended || 0);
     const mSal = isPendSal ? 0 : (mSalRaw + (extDays && wDays > 0 ? (extDays * (mSalRaw / wDays)) : 0));
     const otMult = Number(best.overtime_multiplier || 0) > 0 ? Number(best.overtime_multiplier) : 1.0;
     const ltMult = Number(best.lateness_multiplier || 0) > 0 ? Number(best.lateness_multiplier) : 1.0;
@@ -60200,7 +61010,7 @@
       vacationDays: best.vacation_days != null ? Number(best.vacation_days) : 0,
       otMultiplier: otMult,
       lateMultiplier: ltMult,
-      reimbursement: isPendSal ? 0 : (Number(best.reimbursement || 0) + (Number(best.reimbursement_lbp || 0) / fxRate)),
+      reimbursement: (isPendSal || offScope) ? 0 : (Number(best.reimbursement || 0) + (Number(best.reimbursement_lbp || 0) / fxRate)),
       deduction: isPendSal ? 0 : (Number(best.deduction || 0) + (Number(best.deduction_lbp || 0) / fxRate)),
       dailyRate,
       hourlyRate,
@@ -61875,14 +62685,18 @@
           const wHrs = Number(ce.working_hours || 8) || 8;
           const otMult = Number(ce.overtime_multiplier != null ? ce.overtime_multiplier : 1) || 1;
           const ltMult = Number(ce.lateness_multiplier != null ? ce.lateness_multiplier : 1) || 1;
-          const extDays = Number(ce.extended || 0);
-          const uSal = cePend ? 0 : (Number(ce.salary_usd || 0) || ((!ce.salary_lbp && Number(ce.daily_rate || 0)) ? (Number(ce.daily_rate || 0) * (Number(ce.working_days || 26) || 26)) : 0));
-          const lSal = cePend ? 0 : Number(ce.salary_lbp || 0);
+          const offReg = isOfficialScopeActive();
+          const extDays = offReg ? 0 : Number(ce.extended || 0);
+          const uSalFull = cePend ? 0 : (Number(ce.salary_usd || 0) || ((!ce.salary_lbp && Number(ce.daily_rate || 0)) ? (Number(ce.daily_rate || 0) * (Number(ce.working_days || 26) || 26)) : 0));
+          const lSalFull = cePend ? 0 : Number(ce.salary_lbp || 0);
+          const hasDeclReg = ce.declared_salary_usd != null && ce.declared_salary_usd !== '' && Number.isFinite(Number(ce.declared_salary_usd));
+          const uSal = (offReg && hasDeclReg) ? officialEmploymentDeclaredSalary(ce, uSalFull) : uSalFull;
+          const lSal = (offReg && hasDeclReg) ? 0 : lSalFull;
           const salUsdExt = uSal + (extDays && wDays > 0 ? extDays * (uSal / wDays) : 0);
           const salLbpExt = lSal + (extDays && wDays > 0 ? extDays * (lSal / wDays) : 0);
           const mBase = salUsdExt + (salLbpExt / mFx);
-          const reimbU = cePend ? 0 : Number(ce.reimbursement || 0);
-          const reimbL = cePend ? 0 : Number(ce.reimbursement_lbp || 0);
+          const reimbU = (cePend || offReg) ? 0 : Number(ce.reimbursement || 0);
+          const reimbL = (cePend || offReg) ? 0 : Number(ce.reimbursement_lbp || 0);
           const mReimb = reimbU + (reimbL / mFx);
           const dedRateU = cePend ? 0 : Number(ce.deduction || 0);
           const dedRateL = cePend ? 0 : Number(ce.deduction_lbp || 0);
@@ -62064,14 +62878,18 @@
         s.earnings_lbp -= dedL;
         if (mb) mb.earnings_m -= dedRow;
       } else if (/^extra\s*usd$/i.test(attType)) {
-        s.extras += tally;
-        s.earnings_usd += tally;
-        if (mb) mb.earnings_m += tally;
+        if (!isOfficialScopeActive() || a.official === true) {
+          s.extras += tally;
+          s.earnings_usd += tally;
+          if (mb) mb.earnings_m += tally;
+        }
       } else if (/^extra\s*lbp$/i.test(attType)) {
-        const extUsd = tally / getLbpFxRate(a.date || `${ym}-15`, 'LBP');
-        s.extras += extUsd;
-        s.earnings_lbp += tally;
-        if (mb) mb.earnings_m += extUsd;
+        if (!isOfficialScopeActive() || a.official === true) {
+          const extUsd = tally / getLbpFxRate(a.date || `${ym}-15`, 'LBP');
+          s.extras += extUsd;
+          s.earnings_lbp += tally;
+          if (mb) mb.earnings_m += extUsd;
+        }
       }
     });
 
@@ -62163,6 +62981,7 @@
     );
     sortedLogAll.forEach(l => {
       if (!l || l.voided) return;
+      if (isOfficialScopeActive() && l.official !== true) return;
       const s = ensureStaff(l.staff, l.company);
       if (l.site) s.sites.add(l.site);
       const coName = l.company || s.company || 'WTC';
@@ -62597,7 +63416,8 @@
     // 4b. Perk amounts set on Policy & Perks Groups (per day worked or per month; computeStaffPerkPay). Paid only
     // inside the person's contracts that are not salary-pending, per-day perks only up to the data date, and a
     // Site Transport day already paid by step 4 is not paid again.
-    if (_getPerkPayIndex().active) {
+    const offPayReg = isOfficialScopeActive();
+    if (!offPayReg && _getPerkPayIndex().active) {
       const perkPeople = new Map();
       empAll.forEach(e => {
         if (!e || e.voided || isPendingSalaryEmployment(e) || !norm(e.staff || '')) return;
@@ -62634,12 +63454,16 @@
     const salByStaffMap = new Map();
     salAll.forEach(p => {
       if (!p || p.voided) return;
+      const pOff = offPayReg ? officialSalaryAmounts(p, true) : null;
+      if (offPayReg && (!pOff.included || Math.abs(pOff.amountUsd) <= 0.0001)) return;
       const s = ensureStaff(p.staff, p.company);
-      const amt = salaryVoucherUsd895(p);
+      const rawAmt = salaryVoucherUsd895(p);
+      const amt = offPayReg ? pOff.amountUsd : rawAmt;
+      const pRatio = (offPayReg && rawAmt > 0) ? (amt / rawAmt) : 1;
       const isLbp = String(p.currency || 'USD').toUpperCase() === 'LBP';
-      if (isLbp && !p.usd_amount && p.lbp_amount) s.paid_lbp += Number(p.lbp_amount || 0);
-      else if (p.usd_amount != null && p.lbp_amount) { s.paid_usd += Number(p.usd_amount || 0); s.paid_lbp += Number(p.lbp_amount || 0); }
-      else s.paid_usd += Number(p.amount || 0);
+      if (isLbp && !p.usd_amount && p.lbp_amount) s.paid_lbp += Math.round(offPayReg ? pOff.lbpAmount : Number(p.lbp_amount || 0));
+      else if (p.usd_amount != null && p.lbp_amount) { s.paid_usd += round2(Number(p.usd_amount || 0) * pRatio); s.paid_lbp += Math.round(Number(p.lbp_amount || 0) * pRatio); }
+      else s.paid_usd += round2((Number(p.amount || 0)) * pRatio);
 
       s.vouchers_paid += amt;
       s.payments += 1;
@@ -62664,8 +63488,10 @@
 
     salAdvanceRows.forEach(p => {
       if (!p || p.voided) return;
+      const pOff = offPayReg ? officialSalaryAmounts(p, true) : null;
+      if (offPayReg && (!pOff.included || Math.abs(pOff.amountUsd) <= 0.0001)) return;
       const s = ensureStaff(p.staff, p.company);
-      const amt = salaryVoucherUsd895(p);
+      const amt = offPayReg ? pOff.amountUsd : salaryVoucherUsd895(p);
       s.advances += amt;
       s.advance_cnt += 1;
     });
@@ -63378,11 +64204,12 @@
     const monthMidDate = /^\d{4}-\d{2}$/.test(ym) ? `${ym}-15` : refTxDate;
     const fxRate = getLbpFxRate(monthMidDate, 'LBP');
     const coKey = norm(company);
+    const offPos = isOfficialScopeActive();
     const perkSig = _getPerkPayIndex().sig;
-    const cacheKey = `${sk}|${coKey}|${ym}|${refTxDate}|${excludeSalId || ''}|${_skipPrev ? 1 : 0}|${_GLOBAL_RATES_REV}|${fxRate}|${perkSig}`;
+    const cacheKey = `${sk}|${coKey}|${ym}|${refTxDate}|${excludeSalId || ''}|${_skipPrev ? 1 : 0}|${_GLOBAL_RATES_REV}|${fxRate}|${perkSig}|${offPos ? 'OFF' : 'ALL'}`;
     if (idx.posCache.has(cacheKey)) return idx.posCache.get(cacheKey);
 
-    const baseCacheKey = `${sk}|${coKey}|${ym}|${excludeSalId || ''}|${_GLOBAL_RATES_REV}|${fxRate}|${perkSig}`;
+    const baseCacheKey = `${sk}|${coKey}|${ym}|${excludeSalId || ''}|${_GLOBAL_RATES_REV}|${fxRate}|${perkSig}|${offPos ? 'OFF' : 'ALL'}`;
     let baseData = idx.monthPosBaseCache && idx.monthPosBaseCache.get(baseCacheKey);
     if (!baseData) {
       let profRefDate = monthMidDate;
@@ -63394,7 +64221,8 @@
       let ownCoCovers = false;
       if (/^\d{4}-\d{2}$/.test(ym) && SEED.records && Array.isArray(SEED.records.employments)) {
         const { mStart, mEnd, daysInMonth } = getPayrollMonthBounds(ym);
-        const staffEmps = idx.empByStaff ? (idx.empByStaff.get(sk) || []) : SEED.records.employments.filter(e => e && !e.voided && norm(e.staff) === sk);
+        const rawStaffEmps = idx.empByStaff ? (idx.empByStaff.get(sk) || []) : SEED.records.employments.filter(e => e && !e.voided && norm(e.staff) === sk);
+        const staffEmps = offPos ? rawStaffEmps.filter(e => isOfficialEmploymentContract(e)) : rawStaffEmps;
         const coInit = norm(company);
         const empRows = coInit ? staffEmps.filter(e => norm(e.company) === coInit) : staffEmps;
         if (empRows.length) {
@@ -63470,9 +64298,9 @@
         } else if (lvD > 0 && contractDed > 0) {
           absDed = round2(absDed + round2(lvD * contractDed));
         } else if (/^extra\s*usd$/i.test(attType)) {
-          extraUsd = round2(extraUsd + tally);
+          if (!offPos || a.official === true) extraUsd = round2(extraUsd + tally);
         } else if (/^extra\s*lbp$/i.test(attType)) {
-          extraUsd = round2(extraUsd + (tally / fxRate));
+          if (!offPos || a.official === true) extraUsd = round2(extraUsd + (tally / fxRate));
         }
         if (!/^absence$|^absent$|unpaid/i.test(attType)) workedDays += 1;
       });
@@ -63486,6 +64314,7 @@
         const effCoNorm = norm(company || prof.contractCompany || prof.company || 'WTC');
         const claimedYmDates = new Set();
         logArr.slice().sort((a, b) => String((b && b.start_date) || '').localeCompare(String((a && a.start_date) || ''))).forEach(l => {
+          if (offPos && l.official !== true) return;
           if (!primarySite && l.site) primarySite = l.site;
           const s = String(l.start_date || '2026-01-01').slice(0, 10);
           const e = String(l.end_date || '2099-12-31').slice(0, 10);
@@ -63537,7 +64366,7 @@
       let perkAllowUsd = 0;
       let perkLines = [];
       // Contracts decide the days (pending contracts are left out per contract below), as in the register.
-      if (/^\d{4}-\d{2}$/.test(ym) && _getPerkPayIndex().active) {
+      if (!offPos && /^\d{4}-\d{2}$/.test(ym) && _getPerkPayIndex().active) {
         const { mStart, mEnd } = getPayrollMonthBounds(ym);
         const perkCo = String(company || prof.contractCompany || prof.company || '').trim();
         const perkCoN = norm(perkCo);
@@ -63583,7 +64412,8 @@
         allStaffSals.forEach(s => {
           if (excludeSalId && String(s.id) === String(excludeSalId)) return;
           const m = String(s.payroll_month || (s.date || '').slice(0, 7)).slice(0, 7);
-          if (m) byM.set(m, round2((byM.get(m) || 0) + salaryVoucherUsd895(s)));
+          const svUsd = offPos ? officialSalaryAmounts(s, true).amountUsd : salaryVoucherUsd895(s);
+          if (m && svUsd !== 0) byM.set(m, round2((byM.get(m) || 0) + svUsd));
         });
         if (byM.size > 0) {
           let sumM = 0;
@@ -63601,7 +64431,7 @@
       const vouchers = excludeSalId
         ? rawVouchers.filter(v => String(v.id) !== String(excludeSalId))
         : rawVouchers;
-      const paidSoFar = round2(vouchers.reduce((sum, v) => sum + salaryVoucherUsd895(v), 0));
+      const paidSoFar = round2(vouchers.reduce((sum, v) => sum + (offPos ? officialSalaryAmounts(v, true).amountUsd : salaryVoucherUsd895(v)), 0));
       const remainingNet = round2(monthNetEarned - paidSoFar);
       const remainingBase = round2(contractNetBase - paidSoFar);
 
@@ -64349,7 +65179,8 @@
     const payIdx = payIdxArg || _getPayrollIntelIndex();
     const today = SEED_DATE;
     const fxRate = getLbpFxRate();
-    const salRunCacheKey = `${payIdx.rev}|${STATE.company}|${allowedCompanyNames().join(',')}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${fxRate}`;
+    const offScope = isOfficialScopeActive();
+    const salRunCacheKey = `${payIdx.rev}|${STATE.company}|${allowedCompanyNames().join(',')}|${offScope ? 'OFF' : 'ALL'}|${fxRate}`;
     if (payIdx._salRunKey === salRunCacheKey) return;
     payIdx._salRunKey = salRunCacheKey;
     const salRunMap = new Map();
@@ -64365,7 +65196,9 @@
       // Running total per company, as the month position reads one company's payments.
       const mk = `${norm(s.company)}|${sk}|${ym}`;
       const prevCum = salRunMap.get(mk) || 0;
-      const amt = round2(salaryVoucherUsd895(s, fxRate));
+      const amt = offScope
+        ? round2(officialSalaryAmounts(s, true).amountUsd)
+        : round2(salaryVoucherUsd895(s, fxRate));
       const cumPaid = round2(prevCum + amt);
       salRunMap.set(mk, cumPaid);
       const pos = computeStaffMonthPayrollPosition(s.staff, s.company, ym, s.date ? s.date.slice(0, 7) + '-15' : today, null, true);
@@ -68445,17 +69278,28 @@
       if (isCarriedBalanceMethod(r)) return;
       let lbp = 0, usd = 0, cat = 'AR Receipt';
       if (mth === 'VATRent') {
-        lbp = -Math.round(Number(r.lbp_amount || ((Number(r.amount || 0) + Number(r.discount || 0)) * rate)));
+        const rOff = offScope ? officialReceiptAmounts(r, true) : null;
+        lbp = -Math.round(offScope ? (rOff.total * rate) : Number(r.lbp_amount || ((Number(r.amount || 0) + Number(r.discount || 0)) * rate)));
         usd = 0;
         cat = 'Commission VAT (LL)';
       } else if (mth === 'Rent') {
+        const rOff = offScope ? officialReceiptAmounts(r, true) : null;
         lbp = 0;
-        usd = -Number(r.usd_amount != null ? r.usd_amount : r.amount || 0);
+        usd = -(offScope ? rOff.amount : Number(r.usd_amount != null ? r.usd_amount : r.amount || 0));
         cat = 'Sales Commission';
       } else if (knd === 'VAT received') {
-        lbp = Math.round(Number(r.lbp_amount || (Number(r.amount || 0) * rate)));
+        const rOff = offScope ? officialReceiptAmounts(r, true) : null;
+        lbp = Math.round(offScope ? (rOff.amount * rate) : Number(r.lbp_amount || (Number(r.amount || 0) * rate)));
         usd = 0;
         cat = 'Sales VAT (LL)';
+      } else if (offScope) {
+        const rOff = officialReceiptAmounts(r, true);
+        if (!rOff.included || Math.abs(rOff.amount) <= 0.0001) return;
+        const rawAmtUsd = Number(r.amount || 0);
+        const ratio = rawAmtUsd !== 0 ? (rOff.amount / rawAmtUsd) : 1;
+        lbp = Math.round(Number(r.lbp_amount || 0) * ratio);
+        usd = r.lbp_amount ? round2(Number(r.usd_amount || 0) * ratio) : rOff.amount;
+        cat = 'AR Receipt';
       } else {
         lbp = Math.round(Number(r.lbp_amount || 0));
         usd = r.lbp_amount ? Number(r.usd_amount || 0) : Number(r.usd_amount != null ? r.usd_amount : r.amount || 0);
@@ -68494,8 +69338,12 @@
       const knd = settlementKind(s);
       if (knd !== 'Payment' && knd !== 'VAT paid') return;
       if (isCarriedBalanceMethod(s)) return;
-      const lbp = -Math.round(Number(s.lbp_amount || (knd === 'VAT paid' ? Number(s.amount || 0) * rate : 0)));
-      const usd = knd === 'VAT paid' ? 0 : -(s.lbp_amount ? Number(s.usd_amount || 0) : Number(s.usd_amount != null ? s.usd_amount : s.amount || 0));
+      const sOff = offScope ? officialSettlementAmounts(s, true) : null;
+      if (offScope && (!sOff.included || Math.abs(sOff.amount) <= 0.0001)) return;
+      const rawSetAmt = Number(s.amount || 0);
+      const sRatio = (offScope && rawSetAmt !== 0) ? (sOff.amount / rawSetAmt) : 1;
+      const lbp = -Math.round(Number(s.lbp_amount || (knd === 'VAT paid' ? (offScope ? sOff.amount : Number(s.amount || 0)) * rate : 0)) * (s.lbp_amount ? sRatio : 1));
+      const usd = knd === 'VAT paid' ? 0 : -(offScope ? (s.lbp_amount ? round2(Number(s.usd_amount || 0) * sRatio) : sOff.amount) : (s.lbp_amount ? Number(s.usd_amount || 0) : Number(s.usd_amount != null ? s.usd_amount : s.amount || 0)));
       pushMove({
         id: s.id, rkey: 'settlements', date: s.date, company: s.company,
         stream: 'exp', cat: knd === 'VAT paid' ? 'Expense VAT (LL)' : 'AP Settlement',
@@ -68544,8 +69392,13 @@
       });
 
       if (opts.forceFullFin || canAccessTable('salaries', u)) filterRecords(SEED.records.salaries, baseFilterOpts).forEach(sa => {
-        const lbpRaw = Math.round(Number(sa.lbp_amount || 0));
-        const usdRaw = Number(sa.lbp_amount ? Number(sa.usd_amount || 0) : (sa.usd_amount != null ? sa.usd_amount : sa.amount || 0));
+        const sOff = offScope ? officialSalaryAmounts(sa, true) : null;
+        if (offScope && !sOff.included) return;
+        const lbpRaw = Math.round(offScope ? sOff.lbpAmount : Number(sa.lbp_amount || 0));
+        const usdRaw = offScope
+          ? (lbpRaw ? round2(Number(sa.usd_amount || 0) * (salaryVoucherUsd895(sa) > 0 ? sOff.amountUsd / salaryVoucherUsd895(sa) : 0)) : sOff.amountUsd)
+          : Number(sa.lbp_amount ? Number(sa.usd_amount || 0) : (sa.usd_amount != null ? sa.usd_amount : sa.amount || 0));
+        if (offScope && Math.abs(usdRaw) <= 0.0001 && Math.abs(lbpRaw) <= 1) return;
         const usd = round2(-usdRaw);
         const lbp = -lbpRaw;
         const isRefund = usd > 0.004 || lbp > 1;
@@ -68744,7 +69597,7 @@
     const hydSalesLen = (SEED.records && Array.isArray(SEED.records.sales_tickets)) ? SEED.records.sales_tickets.length : 0;
     const jvRights = canAccessTable('jv_distributions', u);
     const allTblSig = CASH_TILL_DELTA_KEYS.map(tk => canAccessTable(tk, u) ? '1' : '0').join('');
-    const allCashPermitted = Boolean(fullFin && jvRights && !allTblSig.includes('0'));
+    const allCashPermitted = Boolean(!isOfficialScopeActive(u) && fullFin && jvRights && !allTblSig.includes('0'));
     const dailyCacheKey = `${effCo}|${allowedCompanyNames(u).join(',')}|${isOfficialScopeActive(u) ? 'OFF' : 'ALL'}|${range ? (range.from + '..' + range.to) : 'ALL'}|${fullFin ? 1 : 0}|${allTblSig}|${jvRights ? 1 : 0}|${String((u && (u.id || u.email || u.role)) || '')}|${rate}|${SEED._customRev || 0}|${crCount}|${hydSalesLen}|${dailySrc.length}|${SEED._recordsReady ? 1 : 0}`;
     if (_dailyTillCacheMap.has(dailyCacheKey)) {
       return _dailyTillCacheMap.get(dailyCacheKey);
@@ -68961,10 +69814,90 @@
         }
       }
     }
-    if (!STATE.customRecords || coKey === 'lionstransport') return out;
     // Other industries build these tables from their full entry list (app edits, voids and app rows already in):
     // applying the app deltas again would count every edit twice.
     if (cf && cf._fromAllEntries) return out;
+    if (isOfficialScopeActive(u)) {
+      const offOut = {
+        sales: { rows: [], totals: { usd: 0, lbp: 0 } },
+        expenses: { rows: [], totals: { usd: 0, lbp: 0 } },
+        borrowing: { rows: [], totals: { rec_usd: 0, rec_lbp: 0, paid_usd: 0, paid_lbp: 0 } },
+        salary: { rows: [], totals: { usd: 0, lbp: 0 } },
+        external: { rows: [], totals: { exp_usd: 0, exp_lbp: 0, rev_usd: 0, rev_lbp: 0 } },
+        extended: { rows: [], totals: { usd: 0, lbp: 0 } },
+        conversion: { rows: [], totals: { from_amt: 0, to_amt: 0 } }
+      };
+      const offUpsert = (tbl, rawName, applyFn) => {
+        const nm = String(rawName || 'Unspecified').trim() || 'Unspecified';
+        const nk = norm(nm);
+        let row = tbl.rows.find(x => x && norm(x.name) === nk);
+        if (!row) {
+          row = { name: nm, usd: 0, lbp: 0, rec_usd: 0, rec_lbp: 0, paid_usd: 0, paid_lbp: 0, exp_usd: 0, exp_lbp: 0, rev_usd: 0, rev_lbp: 0 };
+          tbl.rows.push(row);
+        }
+        applyFn(row);
+      };
+      const offMoves = buildCashTillMoves({ user: u, company: coKey, ignorePeriod: true });
+      for (let i = 0; i < offMoves.length; i++) {
+        const mv = offMoves[i];
+        if (!mv) continue;
+        if (mv.stream === 'sales') {
+          offUpsert(offOut.sales, mv.party || 'Customer', row => { row.usd = round2(row.usd + mv.usd); row.lbp = Math.round(row.lbp + mv.lbp); });
+          offOut.sales.totals.usd = round2(offOut.sales.totals.usd + mv.usd);
+          offOut.sales.totals.lbp = Math.round(offOut.sales.totals.lbp + mv.lbp);
+        } else if (mv.stream === 'exp') {
+          const eu = round2(-mv.usd), el = Math.round(-mv.lbp);
+          offUpsert(offOut.expenses, mv.party || 'Supplier', row => { row.usd = round2(row.usd + eu); row.lbp = Math.round(row.lbp + el); });
+          offOut.expenses.totals.usd = round2(offOut.expenses.totals.usd + eu);
+          offOut.expenses.totals.lbp = Math.round(offOut.expenses.totals.lbp + el);
+        } else if (mv.stream === 'loan') {
+          const isPaid = mv.usd > 0.004 || mv.lbp > 1;
+          const pu = isPaid ? mv.in_usd : 0, pl = isPaid ? Math.max(0, mv.lbp) : 0;
+          const ru = isPaid ? 0 : mv.out_usd, rl = isPaid ? 0 : Math.max(0, -mv.lbp);
+          offUpsert(offOut.borrowing, mv.party || 'Borrower', row => {
+            row.paid_usd = round2(row.paid_usd + pu); row.paid_lbp = Math.round(row.paid_lbp + pl);
+            row.rec_usd = round2(row.rec_usd + ru); row.rec_lbp = Math.round(row.rec_lbp + rl);
+          });
+          offOut.borrowing.totals.paid_usd = round2(offOut.borrowing.totals.paid_usd + pu);
+          offOut.borrowing.totals.paid_lbp = Math.round(offOut.borrowing.totals.paid_lbp + pl);
+          offOut.borrowing.totals.rec_usd = round2(offOut.borrowing.totals.rec_usd + ru);
+          offOut.borrowing.totals.rec_lbp = Math.round(offOut.borrowing.totals.rec_lbp + rl);
+        } else if (mv.stream === 'sal') {
+          const su = round2(-mv.usd), slp = Math.round(-mv.lbp);
+          offUpsert(offOut.salary, mv.party || 'Staff', row => { row.usd = round2(row.usd + su); row.lbp = Math.round(row.lbp + slp); });
+          offOut.salary.totals.usd = round2(offOut.salary.totals.usd + su);
+          offOut.salary.totals.lbp = Math.round(offOut.salary.totals.lbp + slp);
+        } else if (mv.stream === 'ext') {
+          const isIn = mv.usd > 0.004 || mv.lbp > 1;
+          const revU = isIn ? mv.in_usd : 0, revL = isIn ? Math.max(0, mv.lbp) : 0;
+          const expU = isIn ? 0 : mv.out_usd, expL = isIn ? 0 : Math.max(0, -mv.lbp);
+          offUpsert(offOut.external, mv.party || 'External', row => {
+            row.rev_usd = round2(row.rev_usd + revU); row.rev_lbp = Math.round(row.rev_lbp + revL);
+            row.exp_usd = round2(row.exp_usd + expU); row.exp_lbp = Math.round(row.exp_lbp + expL);
+          });
+          offOut.external.totals.rev_usd = round2(offOut.external.totals.rev_usd + revU);
+          offOut.external.totals.rev_lbp = Math.round(offOut.external.totals.rev_lbp + revL);
+          offOut.external.totals.exp_usd = round2(offOut.external.totals.exp_usd + expU);
+          offOut.external.totals.exp_lbp = Math.round(offOut.external.totals.exp_lbp + expL);
+        }
+      }
+      const allowedOff = allowedCompanyNames();
+      const matchCoOff = r => matchesCashScopeCompany(r, coKey, allowedOff, { excludeLions: coKey !== 'lionstransport' });
+      if (canConvTbl) {
+        filterRecords(SEED.records.conversions || [], { company: coKey, ignorePeriod: true, ignoreSearch: true }).filter(matchCoOff).forEach(cv => {
+          const isU2L = /USD to LBP/i.test(String(cv.type || ''));
+          const uAmt = Math.abs(Number(cv.usd_amount || 0));
+          const lAmt = Math.abs(Number(cv.lbp_amount || 0));
+          const lbl = isU2L ? 'USD to LBP' : 'LBP to USD';
+          let rConv = offOut.conversion.rows.find(x => x.type === lbl);
+          if (!rConv) { rConv = { type: lbl, from_amt: 0, to_amt: 0 }; offOut.conversion.rows.push(rConv); }
+          if (isU2L) { rConv.from_amt = round2(rConv.from_amt + uAmt); rConv.to_amt = Math.round(rConv.to_amt + lAmt); }
+          else { rConv.from_amt = Math.round(rConv.from_amt + lAmt); rConv.to_amt = round2(rConv.to_amt + uAmt); }
+        });
+      }
+      return offOut;
+    }
+    if (!STATE.customRecords || coKey === 'lionstransport') return out;
     const allowed = allowedCompanyNames();
     const matchCo = r => matchesCashScopeCompany(r, coKey, allowed, { excludeLions: true });
     const upsertNamed = (tbl, rawName, applyFn) => {
@@ -69570,7 +70503,7 @@
     const cfCanBorPair = fullFin && canAccessTable('loans', u) && canAccessTable('loan_settlements', u);
     const cfCanSalesOnly = canAccessTable('sales_tickets', u);
     const cfCanReceiptsOnly = canAccessTable('receipts', u);
-    const cfAllCashPermitted = Boolean(fullFin && !cfAnyTblHidden);
+    const cfAllCashPermitted = Boolean(fullFin && !cfAnyTblHidden && !isOfficialScopeActive(u));
 
     const allowedNames = allowedCompanyNames(u);
     const activeIndCf = typeof getActiveIndustry === 'function' ? getActiveIndustry(STATE.company) : 'Manufacturing';
@@ -69683,7 +70616,7 @@
     // the Selected Period card: the sheet carries old-history offsets the entries cannot (build/cf_anchor.json). Only a
     // Manufacturing scope has that sheet; elsewhere getKPI's cash figures are not dated, so a typed range sums the entries.
     const cfStripFromSheet = !hasDrill && !q && !hasActiveColFilters('cf_moves') && STATE.company !== 'lionstransport';
-    const cfHasTillSheet = activeIndCf === 'Manufacturing' && Array.isArray(cf.daily) && cf.daily.length > 0;
+    const cfHasTillSheet = !isOfficialScopeActive(u) && activeIndCf === 'Manufacturing' && Array.isArray(cf.daily) && cf.daily.length > 0;
     // A seat without JV rights does not see the JV rows the sheet counts: its line sums what it is shown.
     const cfJvHidden = cfHasTillSheet && !canAccessTable('jv_distributions', u)
       && (SEED.records.jv_distributions || []).some(r => r && !r.voided && matchesCashScopeCompany(r, STATE.company, allowedNames));
@@ -93642,6 +94575,8 @@
         _canonCpCacheKey = '';
         _filterRecordsWeakCache = new WeakMap();
         if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
+    _officialLookupSig = '';
       }
       return;
     }
@@ -94669,6 +95604,8 @@
     _canonCpCacheKey = '';
     _filterRecordsWeakCache = new WeakMap();
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
+    _officialLookupSig = '';
   }
 
   // Month rows of a Hospitality, Holding, Trading, Real Estate or Insurance scope. Those scopes take the Manufacturing
@@ -95911,6 +96848,8 @@
     _reOpsSig = '';
     if (typeof _hspOpsCache !== 'undefined' && _hspOpsCache) _hspOpsCache.clear();
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
+    _officialLookupSig = '';
     if (typeof _customAlertEvalCache !== 'undefined' && _customAlertEvalCache instanceof Map) _customAlertEvalCache.clear();
     if (typeof _sentinelRawItemsCache !== 'undefined' && _sentinelRawItemsCache instanceof Map) _sentinelRawItemsCache.clear();
     _liveSentinelCache = null;
@@ -122430,6 +123369,7 @@
           ${fld(`<span class="disc-unit-lbl-bar"><span>Settlement Discount</span>${renderDiscUnitPillsHtml(FORM_UI.discInputUnit, 'modal')}</span>`, inp('f_discount', 'number', '0.00', 'step="0.01" min="0" inputmode="decimal"'), { hintId: 'hint_disc', hint: 'Written off against the oldest ticket' })}
           ${nearCopyAmtJumpHtml()}
           ${fld('Reference', inp('f_reference', 'text', '', 'placeholder="Cheque / transfer / receipt no."'))}
+          ${seatLens().tax ? fld('Book Scope', sel('f_book_scope', [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], 'auto'), { id: 'wrap_f_book_scope' }) : ''}
           ${notesField}
           <div class="form-field check-field span-3" id="wrap_dupok" hidden><input type="checkbox" id="f_dupok"><label for="f_dupok" id="lbl_dupok">Confirm intentional second entry on the same date</label></div>
           ${nearCopyBoxHtml()}
@@ -122729,6 +123669,7 @@
         ${fld(`<span class="disc-unit-lbl-bar"><span>Difference / Discount</span>${renderDiscUnitPillsHtml(FORM_UI.discInputUnit, 'modal')}</span>`, inp('f_discount', 'number', '0.00', 'step="0.01" min="0" inputmode="decimal"'), { id: 'wrap_f_discount', hintId: 'hint_disc', hint: '', afterHtml: '<div id="settleDiscNudge" class="disc-stand-nudge" hidden></div>' })}
         ${nearCopyAmtJumpHtml()}
         ${fld('Reference', inp('f_reference', 'text', '', 'placeholder="Cheque / transfer no."'))}
+        ${seatLens().tax ? fld('Book Scope', sel('f_book_scope', [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], 'auto'), { id: 'wrap_f_book_scope' }) : ''}
         ${notesField}
         <div class="form-field check-field span-3" id="wrap_dupok" hidden><input type="checkbox" id="f_dupok"><label for="f_dupok" id="lbl_dupok">Confirm intentional second entry on the same date</label></div>
         ${nearCopyBoxHtml()}
@@ -135905,6 +136846,11 @@
             if (sideDeck) {
               sideDeck.hidden = (trType === 'loan_settlement');
             }
+            const facWrap = $('wrap_f_official_facility');
+            if (facWrap) {
+              facWrap.hidden = (trType === 'loan_settlement' || !isBorrowSide);
+              if (facWrap.hidden && $('f_official_facility')) $('f_official_facility').checked = false;
+            }
             const flowLends = $('loanSideFlowLends');
             if (flowLends) {
               flowLends.textContent = 'Cash Out (-$)';
@@ -146040,7 +146986,17 @@
           ? `Duplicate reference "${cleanVoucherRef(val('f_reference'))}" already logged on ${date} (${rcptDup.summary}). Change the reference or tick the confirmation box.`
           : `Same-day duplicate receipt detected (${rcptDup.summary}). Add a distinct Reference or tick the confirmation box if intentional.`);
       }
-      record = { ...base, name: `RCPT ${date} ${c.customer}`, rep_date: repDate, customer: c.customer, method: val('f_method'), amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ar_before: c.before, ...(rcptDup ? { duplicate_confirmed: true } : {}) };
+      const hasRcptScopeEl = Boolean($('f_book_scope'));
+      const rcptScope = hasRcptScopeEl ? val('f_book_scope') : '';
+      const origRcptOff = (editCtx && editCtx.crKey === 'receipts' && editCtx.orig) ? editCtx.orig.official : undefined;
+      const rcptScopePatch = !hasRcptScopeEl
+        ? (origRcptOff !== undefined ? { official: origRcptOff } : {})
+        : (rcptScope === 'official'
+            ? { official: true }
+            : (rcptScope === 'operational'
+                ? { official: false }
+                : (origRcptOff != null ? { official: null } : {})));
+      record = { ...base, name: `RCPT ${date} ${c.customer}`, rep_date: repDate, customer: c.customer, method: val('f_method'), amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ar_before: c.before, ...rcptScopePatch, ...(rcptDup ? { duplicate_confirmed: true } : {}) };
     } else if (f === 'fuel') {
       if (!c.equipment) addErr('f_truck', 'Equipment is required.');
       else if (c.type !== 'none' && !val('f_driver')) addErr('f_driver', 'Active driver is required (assign in Equipment Log).');
@@ -146476,7 +147432,17 @@
           if (settleByItself) settleSitePatch.site_none = true;
         }
       }
-      record = { ...base, name: `SETTLE ${date} ${c.supplier}`, rep_date: repDate, supplier: c.supplier, method: settleMth, payable_leg: effSettleLeg, ...settleSitePatch, amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ap_before: c.before, ...(settleDup ? { duplicate_confirmed: true } : {}) };
+      const hasSetlScopeEl = Boolean($('f_book_scope'));
+      const setlScope = hasSetlScopeEl ? val('f_book_scope') : '';
+      const origSetlOff = settleOrigRow ? settleOrigRow.official : undefined;
+      const setlScopePatch = !hasSetlScopeEl
+        ? (origSetlOff !== undefined ? { official: origSetlOff } : {})
+        : (setlScope === 'official'
+            ? { official: true }
+            : (setlScope === 'operational'
+                ? { official: false }
+                : (origSetlOff != null ? { official: null } : {})));
+      record = { ...base, name: `SETTLE ${date} ${c.supplier}`, rep_date: repDate, supplier: c.supplier, method: settleMth, payable_leg: effSettleLeg, ...settleSitePatch, amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ap_before: c.before, ...setlScopePatch, ...(settleDup ? { duplicate_confirmed: true } : {}) };
     } else if (f === 'pricerule' || f === 'pricerule_raw' || f === 'pricerule_haul' || f === 'pricerule_comm') {
       const prod = val('f_product'), rt = val('f_ruletype') || 'Sales (Delivery)';
       const isTransOnly = rt === 'Transport Price (Site)' || rt === 'Haulage (Customer Site)';
@@ -147690,9 +148656,20 @@
         const vacDays = vacRaw !== '' ? Math.max(0, round2(num('f_vacdays'))) : 0;
         const reimbVal = salaryPending ? 0 : Math.max(0, round2(num('f_reimb')));
         const dedVal = salaryPending ? 0 : Math.max(0, round2(num('f_ded')));
+        const hasDeclSalEl = Boolean($('f_declared_salary'));
+        const declSalRaw = hasDeclSalEl ? val('f_declared_salary') : '';
+        const declSalVal = declSalRaw !== '' && Number.isFinite(Number(declSalRaw)) ? round2(Math.max(0, Number(declSalRaw))) : null;
+        const hasNssfEl = Boolean($('f_official_nssf'));
+        const nssfMode = hasNssfEl ? val('f_official_nssf') : 'auto';
         const todayIsoEmp = todayISO();
         const effStatus = (endDate && endDate < todayIsoEmp) ? 'Ended' : (date > todayIsoEmp ? 'Scheduled' : 'Current');
         if (pendSalEditRow) {
+          const declPatchP = !hasDeclSalEl
+            ? (pendSalEditRow.declared_salary_usd != null ? { declared_salary_usd: pendSalEditRow.declared_salary_usd } : {})
+            : (declSalVal !== null ? { declared_salary_usd: declSalVal } : (pendSalEditRow.declared_salary_usd != null ? { declared_salary_usd: null } : {}));
+          const nssfPatchP = !hasNssfEl
+            ? (pendSalEditRow.official_nssf != null ? { official_nssf: pendSalEditRow.official_nssf } : {})
+            : (nssfMode === 'yes' ? { official_nssf: true } : (nssfMode === 'no' ? { official_nssf: false } : (pendSalEditRow.official_nssf != null ? { official_nssf: null } : {})));
           record = Object.assign({}, pendSalEditRow, {
             company,
             date,
@@ -147719,12 +148696,20 @@
             notes,
             modified_by: who.email,
             modified_at: new Date().toISOString(),
+            ...declPatchP,
+            ...nssfPatchP,
             ...(adminOverrides.length ? { admin_overrides: adminOverrides } : {})
           });
         } else {
           const origEmp = (editCtx && editCtx.crKey === 'employments' && editCtx.orig) ? editCtx.orig : null;
           const empSlug = String(st || 'STAFF').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 14) || 'STAFF';
           const empSeq = String((((SEED.records && SEED.records.employments) || []).filter(e => e && norm(e.staff) === norm(st)).length) + 1).padStart(3, '0');
+          const declPatchE = !hasDeclSalEl
+            ? (origEmp && origEmp.declared_salary_usd != null ? { declared_salary_usd: origEmp.declared_salary_usd } : {})
+            : (declSalVal !== null ? { declared_salary_usd: declSalVal } : (origEmp && origEmp.declared_salary_usd != null ? { declared_salary_usd: null } : {}));
+          const nssfPatchE = !hasNssfEl
+            ? (origEmp && origEmp.official_nssf != null ? { official_nssf: origEmp.official_nssf } : {})
+            : (nssfMode === 'yes' ? { official_nssf: true } : (nssfMode === 'no' ? { official_nssf: false } : (origEmp && origEmp.official_nssf != null ? { official_nssf: null } : {})));
           record = {
             ...base,
             name: (origEmp && origEmp.name) ? origEmp.name : `EMPL-${date.replace(/-/g, '')}-${empSlug}-${empSeq}`,
@@ -147749,6 +148734,8 @@
             start_date: date,
             end_date: endDate || '',
             status: effStatus,
+            ...declPatchE,
+            ...nssfPatchE,
             ...(samePersonConfirmed ? { same_person_confirmed: true } : {})
           };
         }
@@ -147985,6 +148972,14 @@
         const extKind = trt === 'external' ? (isHldCoExt ? (val('f_ext_kind') || (STATE.modalGroupOverride === 'extended' ? 'Extended' : 'External')) : 'External') : '';
         const activeRefFx = getLbpFxRate(date);
         const targetLoanRef = val('f_target_loan') || cp;
+        const allLoansList = ((STATE.customRecords && STATE.customRecords.loans) || []).concat((SEED.records && SEED.records.loans) || []);
+        const targetLoanRow = trt === 'loan_settlement'
+          ? allLoansList.find(lr => lr && !lr.voided && (norm(lr.name || '') === norm(targetLoanRef) || (targetLoanRef && String(lr.id || '') === String(targetLoanRef))))
+          : null;
+        const origTrRow = (editCtx && editCtx.orig) ? editCtx.orig : null;
+        const hasLoanFacEl = Boolean($('f_official_facility'));
+        const loanFacChecked = trt === 'loan' && isBorrow && (hasLoanFacEl ? Boolean($('f_official_facility').checked) : Boolean(origTrRow && origTrRow.official_facility));
+        const setlFacAuto = trt === 'loan_settlement' && Boolean(targetLoanRow && /^company\s+borrows$/i.test(String(targetLoanRow.direction || '')) && (targetLoanRow.official_facility || targetLoanRow.official === true));
         record = {
           ...base,
           name: `${trt.toUpperCase()} ${date} ${cp}`,
@@ -147992,6 +148987,11 @@
           ...(extKind ? { kind: extKind } : {}),
           ...(extKind === 'Extended' ? { _industry: 'Holding & Treasury' } : {}),
           ...(trt === 'external' ? { flow: dirn } : {}),
+          ...(trt === 'loan' ? { official_facility: loanFacChecked } : {}),
+          ...(trt === 'loan_settlement' && targetLoanRow ? { loan_id: targetLoanRow.id || '', loan_name: targetLoanRow.name || targetLoanRef } : {}),
+          ...(trt !== 'loan_settlement' && origTrRow && origTrRow.official != null ? { official: origTrRow.official } : {}),
+          ...(trt === 'loan_settlement' ? { official_facility: setlFacAuto } : {}),
+          ...(setlFacAuto && targetLoanRow.official === true ? { official: true } : (trt === 'loan_settlement' && origTrRow && origTrRow.official != null && !setlFacAuto ? { official: null } : {})),
           counterparty: cp,
           lender: (trt === 'loan' || trt === 'loan_settlement') ? (isBorrow ? cp : company) : cp,
           borrower: (trt === 'loan' || trt === 'loan_settlement') ? (isBorrow ? company : cp) : company,
@@ -157628,6 +158628,7 @@
       setModalControlVal('f_amount', legCashR);
       setModalControlVal('f_discount', Number(legDiscR || 0).toFixed(2));
       setModalControlVal('f_reference', row.reference || '');
+      if ($('f_book_scope')) setModalControlVal('f_book_scope', row.official === true ? 'official' : (row.official === false ? 'operational' : 'auto'));
     } else if (form === 'settlement') {
       FORM_UI.settleLegLocked = false;
       FORM_UI.stmt16LegLockCtx = null;
@@ -157648,6 +158649,7 @@
       setModalControlVal('f_amount', isTheyPayS ? Math.abs(legCashNumS).toFixed(2) : (legCashNumS != null && Number.isFinite(legCashNumS) ? legCashNumS.toFixed(2) : legCashS));
       setModalControlVal('f_discount', Number(legDiscS || 0).toFixed(2));
       setModalControlVal('f_reference', row.reference || '');
+      if ($('f_book_scope')) setModalControlVal('f_book_scope', row.official === true ? 'official' : (row.official === false ? 'operational' : 'auto'));
     } else if (form === 'fuel') {
       const rawItem = String(row.item || row.fuel_type || 'Diesel').trim();
       const fTypeVal = /petrol|gasoline|benz/i.test(rawItem)
@@ -157934,6 +158936,13 @@
           setModalControlVal('f_vacdays', row.vacation_days != null ? row.vacation_days : 0);
           $('f_vacdays').dataset.userEdited = '1';
         }
+        if ($('f_declared_salary')) {
+          setModalControlVal('f_declared_salary', (row.declared_salary_usd != null && row.declared_salary_usd !== '') ? row.declared_salary_usd : '');
+          $('f_declared_salary').dataset.userEdited = '1';
+        }
+        if ($('f_official_nssf')) {
+          setModalControlVal('f_official_nssf', row.official_nssf === true ? 'yes' : (row.official_nssf === false ? 'no' : 'auto'));
+        }
       }
     } else if (form === 'logistics') {
       setModalControlVal('f_staff', row.staff || '');
@@ -157999,6 +159008,7 @@
         setModalControlVal('f_lbp', (isCfgRow ? Math.abs(lbpV) > 0 : lbpV > 0) ? lbpV : '');
         setModalControlVal('f_amount', row.amount != null ? (isCfgRow ? Number(row.amount) : Math.abs(Number(row.amount))) : (row.principal != null ? Math.abs(Number(row.principal)) : usdV));
         setModalControlVal('f_reference', row.reference || '');
+        if ($('f_official_facility')) $('f_official_facility').checked = Boolean(row.official_facility || row.official === true);
       }
     } else if (form === 'jv') {
       setModalControlVal('f_jvtype', crKey === 'jv_partnerships' ? 'partnership' : 'distribution');
@@ -163285,6 +164295,7 @@
         { key: 'discount', label: 'Settlement Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'vat_invoice', label: 'Linked VAT Invoice #', type: 'text', sec: 3 },
         { key: 'reference', label: 'Check / Wire Reference', type: 'text', sec: 3 },
+        ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], sec: 3, drawerOnly: true, getVal: r => (r.official === true ? 'official' : (r.official === false ? 'operational' : 'auto')) }] : []),
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
       ],
       settlements: [
@@ -163299,6 +164310,7 @@
         { key: 'raw_ticket', label: 'Linked Raw Ticket #', type: 'text', sec: 3 },
         { key: 'expense_record', label: 'Linked Expense Voucher', type: 'text', sec: 3 },
         { key: 'reference', label: 'Payment Reference', type: 'text', sec: 3 },
+        ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], sec: 3, drawerOnly: true, getVal: r => (r.official === true ? 'official' : (r.official === false ? 'operational' : 'auto')) }] : []),
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
       ],
       salaries: [
@@ -163560,6 +164572,10 @@
         { key: 'overtime_multiplier', label: 'Overtime Multiplier (×)', type: 'number', step: '0.1', min: '0', sec: 3 },
         { key: 'reimbursement', label: 'Transp. / Reimbursement ($/mo)', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'deduction', label: 'Absent Reimb. Deduction ($/day)', type: 'number', step: '0.01', min: '0', sec: 3 },
+        ...(canSeeTaxBreakdown() ? [
+          ...(canViewPayrollDollarAmounts() ? [{ key: 'declared_salary_usd', label: 'Declared Official Salary ($)', type: 'number', step: '0.01', min: '0', sec: 3, getVal: r => (r.declared_salary_usd != null && r.declared_salary_usd !== '') ? r.declared_salary_usd : '' }] : []),
+          { key: 'official_nssf_mode', label: 'NSSF / Official Books Status', type: 'select', options: [['auto', 'Auto (From Staff NSSF #)'], ['yes', 'Registered (Official Books)'], ['no', 'Not Registered (Operational Only)']], sec: 3, drawerOnly: true, getVal: r => (r.official_nssf === true ? 'yes' : (r.official_nssf === false ? 'no' : 'auto')) }
+        ] : []),
         { key: 'start_date', label: 'Start Date *', type: 'date', sec: 2 },
         { key: 'end_date', label: 'End Date (Blank = Current)', type: 'date', sec: 2 },
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
@@ -163626,6 +164642,7 @@
           { key: 'lbp_amount', label: 'LBP Amount (LL)', type: 'number', step: '1000', ...(isExtCfg ? {} : { min: '0' }), sec: 3 },
           { key: 'amount', label: 'Total USD Equivalent ($)', type: 'number', step: '0.01', ...(isExtCfg ? {} : { min: '0' }), sec: 3 },
           { key: 'reference', label: 'Reference', type: 'text', sec: 3 },
+          ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Operational Only (Default)'], ['official', 'Official Books'], ['operational', 'Force Operational Only']], sec: 3, drawerOnly: true, getVal: r => (r.official === true ? 'official' : (r.official === false ? 'operational' : 'auto')) }] : []),
           { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
         ];
       })(),
@@ -163636,6 +164653,7 @@
         { key: 'principal', label: 'Principal Amount ($) *', type: 'number', step: '100', min: '0', sec: 3 },
         { key: 'interest_rate', label: 'Interest Rate (%)', type: 'number', step: '0.1', min: '0', sec: 3 },
         { key: 'start_date', label: 'Start Date *', type: 'date', sec: 2 },
+        ...(canSeeTaxBreakdown() && (!row || /borrows/i.test(String(row.direction || ''))) ? [{ key: 'official_facility', label: 'Official / Bank Facility (CoA 164)', type: 'bool', sec: 3, getVal: r => Boolean(r.official_facility || r.official === true) }] : []),
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
       ],
       loan_settlements: [
@@ -170781,6 +171799,29 @@
           if (key === 'employments' && fk === 'staff') { row.staff = nextVal; }
           changedCount++;
         });
+        if ('book_scope' in pendingUpdates) {
+          const bs = String(pendingUpdates.book_scope || 'auto');
+          delete pendingUpdates.book_scope;
+          delete row.book_scope;
+          editedKeySet.delete('book_scope');
+          editedKeySet.add('official');
+          if (bs === 'official') { row.official = true; pendingUpdates.official = true; }
+          else if (bs === 'operational') { row.official = false; pendingUpdates.official = false; }
+          else { delete row.official; pendingUpdates.official = null; }
+        }
+        if ('official_nssf_mode' in pendingUpdates) {
+          const nm = String(pendingUpdates.official_nssf_mode || 'auto');
+          delete pendingUpdates.official_nssf_mode;
+          delete row.official_nssf_mode;
+          editedKeySet.delete('official_nssf_mode');
+          editedKeySet.add('official_nssf');
+          if (nm === 'yes') { row.official_nssf = true; pendingUpdates.official_nssf = true; }
+          else if (nm === 'no') { row.official_nssf = false; pendingUpdates.official_nssf = false; }
+          else { delete row.official_nssf; pendingUpdates.official_nssf = null; }
+        }
+        if ('declared_salary_usd' in pendingUpdates && (pendingUpdates.declared_salary_usd === null || pendingUpdates.declared_salary_usd === '')) {
+          delete row.declared_salary_usd;
+        }
 
         // Synchronize aliases & linked master/transactional calculations
         if (key === 'drivers') {
@@ -185358,6 +186399,8 @@
     if (_hspOpsCache) _hspOpsCache.clear();
     _reOpsSig = '';
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
+    _officialLookupSig = '';
     if (typeof invalidateAllSeedCaches === 'function') invalidateAllSeedCaches();
   }
 
@@ -186194,7 +187237,7 @@
       const offOn = isOfficialScopeActive(user);
       offBtn.hidden = !showOffToggle;
       offBtn.classList.toggle('active', offOn);
-      offBtn.innerHTML = offOn ? `${ic('shield')} Official Books (11% VAT)` : `${ic('shield')} All Books`;
+      offBtn.innerHTML = offOn ? `${ic('shield')} Official Books` : `${ic('shield')} All Books`;
     }
   }
 
@@ -186482,8 +187525,17 @@
     STATE.allowedCompanyNames = allowedNames;
     STATE._officialScopeActive = isOfficialScopeActive(user);
     STATE._canSeeTaxBreakdown = canSeeTaxBreakdown(user);
+    STATE._canViewPayrollDollars = canViewPayrollDollarAmounts(user);
     if (STATE.authed) syncDesktopIdleLockWatchdog();
     STATE.isOfficialRecord = isOfficialRecord;
+    STATE.officialReceiptAmounts = officialReceiptAmounts;
+    STATE.officialSettlementAmounts = officialSettlementAmounts;
+    STATE.officialRawLegAmounts = officialRawLegAmounts;
+    STATE.officialSalaryAmounts = officialSalaryAmounts;
+    STATE.isOfficialStaffMember = isOfficialStaffMember;
+    STATE.isOfficialEmploymentContract = isOfficialEmploymentContract;
+    STATE.officialEmploymentDeclaredSalary = officialEmploymentDeclaredSalary;
+    STATE.isOfficialLoanSettlement = isOfficialLoanSettlement;
     STATE.canAccessRdlReport = (r, uOpt) => canAccessRdlReport(r, uOpt !== undefined ? uOpt : activeUser());
 
     if (!STATE.kioskLocked && !isCompanyScopeAllowedForUser(user, STATE.company)) {
@@ -242988,6 +244040,8 @@
     _icInteractionsCache = null;
     _icInteractionsSig = '';
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
+    _officialLookupSig = '';
     if (typeof _ovkPriorCacheMap !== 'undefined' && _ovkPriorCacheMap) _ovkPriorCacheMap.clear();
     if (typeof _ovkAiBriefCache !== 'undefined' && _ovkAiBriefCache) _ovkAiBriefCache.clear();
     if (typeof FORM_UI !== 'undefined' && FORM_UI) FORM_UI.catCache = null;
@@ -244403,6 +245457,15 @@
     expenseSign: typeof expenseSign === 'function' ? expenseSign : null,
     getModel: typeof getModel === 'function' ? getModel : null,
     getKPI: typeof getKPI === 'function' ? getKPI : null,
+    officialReceiptAmounts: typeof officialReceiptAmounts === 'function' ? officialReceiptAmounts : null,
+    officialSettlementAmounts: typeof officialSettlementAmounts === 'function' ? officialSettlementAmounts : null,
+    officialRawLegAmounts: typeof officialRawLegAmounts === 'function' ? officialRawLegAmounts : null,
+    officialSalaryAmounts: typeof officialSalaryAmounts === 'function' ? officialSalaryAmounts : null,
+    isOfficialStaffMember: typeof isOfficialStaffMember === 'function' ? isOfficialStaffMember : null,
+    isOfficialEmploymentContract: typeof isOfficialEmploymentContract === 'function' ? isOfficialEmploymentContract : null,
+    officialEmploymentDeclaredSalary: typeof officialEmploymentDeclaredSalary === 'function' ? officialEmploymentDeclaredSalary : null,
+    isOfficialLoanSettlement: typeof isOfficialLoanSettlement === 'function' ? isOfficialLoanSettlement : null,
+    isOfficialRecord: typeof isOfficialRecord === 'function' ? isOfficialRecord : null,
     computeTillAtDate: typeof computeTillAtDate === 'function' ? computeTillAtDate : null,
     getScopedMonthly: typeof getScopedMonthly === 'function' ? getScopedMonthly : null,
     revenueClass: window.__mfgRevenueClass || null,
@@ -244568,6 +245631,15 @@
     buildLiveCashFlowTables: typeof buildLiveCashFlowTables === 'function' ? buildLiveCashFlowTables : null,
     getModel: typeof getModel === 'function' ? getModel : null,
     getKPI: typeof getKPI === 'function' ? getKPI : null,
+    officialReceiptAmounts: typeof officialReceiptAmounts === 'function' ? officialReceiptAmounts : null,
+    officialSettlementAmounts: typeof officialSettlementAmounts === 'function' ? officialSettlementAmounts : null,
+    officialRawLegAmounts: typeof officialRawLegAmounts === 'function' ? officialRawLegAmounts : null,
+    officialSalaryAmounts: typeof officialSalaryAmounts === 'function' ? officialSalaryAmounts : null,
+    isOfficialStaffMember: typeof isOfficialStaffMember === 'function' ? isOfficialStaffMember : null,
+    isOfficialEmploymentContract: typeof isOfficialEmploymentContract === 'function' ? isOfficialEmploymentContract : null,
+    officialEmploymentDeclaredSalary: typeof officialEmploymentDeclaredSalary === 'function' ? officialEmploymentDeclaredSalary : null,
+    isOfficialLoanSettlement: typeof isOfficialLoanSettlement === 'function' ? isOfficialLoanSettlement : null,
+    isOfficialRecord: typeof isOfficialRecord === 'function' ? isOfficialRecord : null,
     INDUSTRY_SIDEBAR_SPEC: typeof INDUSTRY_SIDEBAR_SPEC !== 'undefined' ? INDUSTRY_SIDEBAR_SPEC : null,
     STATE,
     state: STATE,

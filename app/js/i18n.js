@@ -17797,7 +17797,24 @@
       "loaded of": "مُحمّل من أصل",
       "loaded entries": "قيود مُحمّلة",
       "(remaining omitted under 28 KB cap)": "(البقية أُغفلت ضمن حد 28 كيلوبايت)",
-      "Loaded": "مُحمّل"
+      "Loaded": "مُحمّل",
+      "Book Scope": "نطاق الدفاتر",
+      "Auto (Follow Counterparty & VAT Rule)": "تلقائي (حسب الطرف وقاعدة الـ TVA)",
+      "Operational Only (Default)": "تشغيلي فقط (افتراضي)",
+      "Force Operational Only": "فرض تشغيلي فقط",
+      "Declared Official Salary ($)": "الراتب الرسمي المصرّح ($)",
+      "Follows NSSF / base salary": "يتبع الضمان / الراتب الأساسي",
+      "NSSF / Official Books Status": "حالة الضمان والدفاتر الرسمية",
+      "Auto (From Staff NSSF #)": "تلقائي (من رقم الضمان للموظف)",
+      "Registered (Official Books)": "مسجّل (الدفاتر الرسمية)",
+      "Not Registered (Operational Only)": "غير مسجّل (تشغيلي فقط)",
+      "Official / Bank Facility (CoA 164)": "تسهيل مصرفي رسمي (حساب 164)",
+      "Official / Bank Facility (Include in Official Books · CoA 164)": "تسهيل مصرفي رسمي (ضمن الدفاتر الرسمية · حساب 164)",
+      "Borrowings & Bank Credit Facilities": "القروض والتسهيلات المصرفية",
+      "Bank Credit Facility": "تسهيل ائتماني مصرفي",
+      "Bank Facility Repayment": "سداد تسهيل مصرفي",
+      "Facility drawdown": "سحب تسهيل مصرفي",
+      "Official Books Ledger": "دفتر الأستاذ الرسمي"
     },
     fr: {
       "#1 Cheapest": "#1 Moins cher",
@@ -35576,7 +35593,24 @@
       "loaded of": "chargées sur",
       "loaded entries": "écritures chargées",
       "(remaining omitted under 28 KB cap)": "(le reste est omis sous la limite de 28 Ko)",
-      "Loaded": "Chargées"
+      "Loaded": "Chargées",
+      "Book Scope": "Portée des livres",
+      "Auto (Follow Counterparty & VAT Rule)": "Auto (selon tiers et règle TVA)",
+      "Operational Only (Default)": "Opérationnel uniquement (par défaut)",
+      "Force Operational Only": "Forcer opérationnel uniquement",
+      "Declared Official Salary ($)": "Salaire officiel déclaré ($)",
+      "Follows NSSF / base salary": "Suit CNSS / salaire de base",
+      "NSSF / Official Books Status": "Statut CNSS / livres officiels",
+      "Auto (From Staff NSSF #)": "Auto (selon N° CNSS de l'employé)",
+      "Registered (Official Books)": "Déclaré (livres officiels)",
+      "Not Registered (Operational Only)": "Non déclaré (opérationnel uniquement)",
+      "Official / Bank Facility (CoA 164)": "Facilité bancaire officielle (compte 164)",
+      "Official / Bank Facility (Include in Official Books · CoA 164)": "Facilité bancaire officielle (inclure aux livres officiels · compte 164)",
+      "Borrowings & Bank Credit Facilities": "Emprunts et facilités de crédit bancaires",
+      "Bank Credit Facility": "Facilité de crédit bancaire",
+      "Bank Facility Repayment": "Remboursement de facilité bancaire",
+      "Facility drawdown": "Tirage sur facilité bancaire",
+      "Official Books Ledger": "Grand livre officiel"
     }
   };
 

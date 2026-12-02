@@ -2666,6 +2666,8 @@
             ${fld(amtLbl, amtInputHtml, { id: 'wrap_emp_amount', hintId: 'hint_emp_salary', hint: '', afterHtml: salaryModePillsHtml })}
             ${fld('Transp. / Reimb. ($/mo)', inp('f_reimb', 'number', empReimbVal, 'step="0.01" min="0" inputmode="decimal" placeholder="0.00"'), { id: 'wrap_emp_reimb' })}
             ${fld('Absent Reimb. Ded. ($/day)', inp('f_ded', 'number', empDedVal, 'step="0.01" min="0" inputmode="decimal" placeholder="0.00"'), { id: 'wrap_emp_ded' })}
+            ${(ctx && ctx.STATE && ctx.STATE._canSeeTaxBreakdown && ctx.STATE._canViewPayrollDollars) ? fld('Declared Official Salary ($)', inp('f_declared_salary', 'number', (pendSalRow && pendSalRow.declared_salary_usd != null) ? pendSalRow.declared_salary_usd : '', 'step="0.01" min="0" inputmode="decimal" placeholder="Follows NSSF / base salary"'), { id: 'wrap_emp_declared_salary' }) : ''}
+            ${(ctx && ctx.STATE && ctx.STATE._canSeeTaxBreakdown) ? fld('NSSF / Official Books Status', sel('f_official_nssf', [['auto', 'Auto (From Staff NSSF #)'], ['yes', 'Registered (Official Books)'], ['no', 'Not Registered (Operational Only)']], (pendSalRow && pendSalRow.official_nssf === true) ? 'yes' : ((pendSalRow && pendSalRow.official_nssf === false) ? 'no' : 'auto')), { id: 'wrap_emp_official_nssf' }) : ''}
             ${fld('Work Days per Month', inp('f_workdays', 'number', empWorkDaysVal, `step="1" min="1" max="31"${pendSalRow ? ' readonly' : ''}`), pendSalRow ? { id: 'wrap_emp_workdays', lockField: 'f_workdays', lockReason: 'Locked to the contracted schedule recorded on onboarding' } : { id: 'wrap_emp_workdays' })}
             ${fld('Hours per Day', inp('f_workhours', 'number', empWorkHoursVal, `step="0.5" min="1" max="24"${pendSalRow ? ' readonly' : ''}`), pendSalRow ? { id: 'wrap_emp_workhours', lockField: 'f_workhours', lockReason: 'Locked to the contracted daily hours recorded on onboarding' } : { id: 'wrap_emp_workhours' })}
             ${fld('Vacation Days per Year', inp('f_vacdays', 'number', empVacDaysVal, `step="0.5" min="0" max="60"${pendSalRow ? ' readonly' : ''}`), pendSalRow ? { id: 'wrap_emp_vacdays', lockField: 'f_vacdays', lockReason: 'Locked to the annual vacation allowance recorded on onboarding' } : { id: 'wrap_emp_vacdays' })}
@@ -2928,6 +2930,7 @@
           ${fld('LBP Amount (L.L.)', inp('f_lbp', 'number', '', 'step="1000" min="0" placeholder="0"'), { id: 'wrap_tr_lbp' })}
           ${fld(`Total USD Value (${fmtFxRateLbl(getActiveFxRate())} LL/$) *`, inp('f_amount', 'number', '', 'step="0.01" readonly class="pa-locked-input"'), { id: 'wrap_f_amount', lockField: 'f_amount', lockReason: `Locked to Dual-Currency FX formula (USD + LBP ÷ ${fmtFxRateLbl(getActiveFxRate())} LL/$)` })}
           ${fld('Reference', inp('f_reference', 'text', '', 'placeholder="Optional voucher or loan ref..."'))}
+          ${(ctx && ctx.STATE && ctx.STATE._canSeeTaxBreakdown) ? '<div class="form-field check-field" id="wrap_f_official_facility"><input type="checkbox" id="f_official_facility"><label for="f_official_facility">Official / Bank Facility (Include in Official Books · CoA 164)</label></div>' : ''}
           ${fld('Notes', inp('f_notes', 'text', '', 'placeholder="Optional settlement or loan remarks..."'), { span: true })}
         </div>
         <div class="live-calc" id="trLiveCalc">

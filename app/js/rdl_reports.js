@@ -557,6 +557,7 @@
   // sand, haulage), never a sample business. An account with no posting is not printed for a real company.
   const COA_ACCOUNTS = [
     { code: '101', name: 'Capital & Partner Equity / رأس المال', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
+    { code: '164', name: 'Borrowings & Bank Credit Facilities / القروض والتسهيلات المصرفية', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
     { code: '165', name: 'Partner Current Accounts (Paid In Less Withdrawn) / جاري الشركاء', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
     { code: '181', name: 'Current Accounts with Group Companies / حسابات جارية مع شركات المجموعة', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
     { code: '215', name: 'Plant, Machinery & Equipment / الآلات والمعدات', cls: '2 - Fixed Assets', section: 'Fixed & Non-Current Assets', normal: 'D' },
@@ -1711,7 +1712,7 @@
       const rawExp = (recs.expenses || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'expenses'));
       const canPayRdl = stmtIsDemo({ state: STATE, seed: SEED })
         || (stmtFullFin() && !((typeof window !== 'undefined' && window.MFG_ENTERPRISE && typeof window.MFG_ENTERPRISE.canViewPayrollDollarAmounts === 'function') && !window.MFG_ENTERPRISE.canViewPayrollDollarAmounts()));
-      const rawPay = (canPayRdl ? (recs.salaries || recs.payroll || []) : []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos));
+      const rawPay = (canPayRdl ? (recs.salaries || recs.payroll || []) : []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'salaries'));
       const rawAtt = (recs.attendance || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'attendance'));
       const rawRm = (recs.raw_purchases || recs.rm || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'raw_purchases'));
       const rawFuel = (recs.fuel_intakes || recs.fuel || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos));
@@ -1779,8 +1780,11 @@
       rawReceipts.forEach(rc => {
         const m = String(rc.method || '').trim();
         if (m === 'JV Adjusted' || m === 'Remove' || m === 'Adjusted' || m === 'Free' || m === 'Cash Return' || m === 'Cash Discount' || m === 'IVA' || m === 'RentConfig' || m === 'Rent' || m === 'VATRent') return;
-        const cashPaid = r2(rc.amount != null ? Number(rc.amount || 0) : Number(rc.usd_amount || 0));
-        const discUsd = r2(rc.discount != null ? Number(rc.discount || 0) : 0);
+        const rOff = (offScope && STATE && typeof STATE.officialReceiptAmounts === 'function')
+          ? STATE.officialReceiptAmounts(rc, true)
+          : null;
+        const cashPaid = r2(rOff ? rOff.amount : (rc.amount != null ? Number(rc.amount || 0) : Number(rc.usd_amount || 0)));
+        const discUsd = r2(rOff ? rOff.discount : (rc.discount != null ? Number(rc.discount || 0) : 0));
         const amt = r2(cashPaid + discUsd);
         if (Math.abs(amt) < 0.005) return;
         receiptLedgerAll.push({
@@ -1853,8 +1857,12 @@
       });
 
       const payAll = rawPay.map(r => {
-        const amt = Number(r.usd_amount !== undefined ? r.usd_amount : (r.amount !== undefined ? r.amount : (r.net_usd || 0)));
-        const paidAmt = r.paid_usd !== undefined ? Number(r.paid_usd || 0) : amt;
+        const amt = (offScope && STATE && typeof STATE.officialSalaryAmounts === 'function')
+          ? r2(STATE.officialSalaryAmounts(r, true).amountUsd)
+          : Number(r.usd_amount !== undefined ? r.usd_amount : (r.amount !== undefined ? r.amount : (r.net_usd || 0)));
+        const paidAmt = r.paid_usd !== undefined
+          ? (offScope ? Math.min(amt, Math.max(0, Number(r.paid_usd || 0))) : Number(r.paid_usd || 0))
+          : amt;
         return {
           id: r.id,
           date: r.date,
@@ -1875,9 +1883,13 @@
       });
 
       let rmAll = rawRm.map(r => {
-        const tot = Number(r.total !== undefined ? r.total : (r.total_usd || 0));
+        const rLeg = (offScope && STATE && typeof STATE.officialRawLegAmounts === 'function')
+          ? STATE.officialRawLegAmounts(r, true)
+          : { total: Number(r.total !== undefined ? r.total : (r.total_usd || 0)), cost: Number(r.cost !== undefined ? r.cost : (Number(r.total || r.total_usd || 0) - Number(r.trans_cost || 0))), trans_cost: Number(r.trans_cost || 0), matOfficial: true, haulOfficial: true };
+        const tot = rLeg.total;
         const isCash = String(r.method || '').toLowerCase() === 'cash';
         const paid = isCash ? tot : 0;
+        const matOwnerLbl = rLeg.matOfficial ? (r.site_owner || r.supplier || r.truck_owner || 'Material Supplier') : (r.truck_owner || r.site_owner || 'Supplier');
         return {
           id: r.id,
           date: r.date,
@@ -1886,7 +1898,7 @@
           voucher: r.ticket_no || r.name || r.id,
           name: r.name || '',
           material: r.product || r.material || 'Raw Material',
-          supplier: r.site_owner || r.supplier || r.truck_owner || 'Material Supplier',
+          supplier: matOwnerLbl,
           driver: r.driver || r.truck_owner || '',
           plate: r.truck || '',
           qty: Number(r.qty || 0),
@@ -1895,14 +1907,17 @@
           total_usd: tot,
           paid_usd: paid
         };
-      });
+      }).filter(r => !offScope || Math.abs(Number(r.total_usd || 0)) >= 0.005);
 
       // Split raw_purchases into explicit Leg 1 (Material -> site_owner || truck_owner) & Leg 2 (Haulage -> truck_owner) for Account 401 AP
       let apRmLegsAll = [];
       rawRm.forEach(r => {
         const isCash = String(r.method || '').toLowerCase() === 'cash';
-        const matCost = Number(r.cost !== undefined ? r.cost : (Number(r.total || r.total_usd || 0) - Number(r.trans_cost || 0)));
-        const haulCost = Number(r.trans_cost || 0);
+        const rLeg = (offScope && STATE && typeof STATE.officialRawLegAmounts === 'function')
+          ? STATE.officialRawLegAmounts(r, true)
+          : { cost: Number(r.cost !== undefined ? r.cost : (Number(r.total || r.total_usd || 0) - Number(r.trans_cost || 0))), trans_cost: Number(r.trans_cost || 0), matOfficial: true, haulOfficial: true };
+        const matCost = rLeg.matOfficial ? rLeg.cost : 0;
+        const haulCost = rLeg.haulOfficial ? rLeg.trans_cost : 0;
         const matSup = r.site_owner || r.supplier || r.truck_owner || '(Unassigned Supplier)';
         if (Math.abs(matCost) >= 0.005) {
           apRmLegsAll.push({
@@ -1970,8 +1985,11 @@
       });
       rawSettlements.forEach(s => {
         const m = String(s.method || '').trim();
-        const usd = r2(s.amount != null ? Number(s.amount || 0) : Number(s.usd_amount || 0));
-        const diff = r2(s.discount != null ? Number(s.discount || 0) : Number(s.diff || 0));
+        const sOff = (offScope && STATE && typeof STATE.officialSettlementAmounts === 'function')
+          ? STATE.officialSettlementAmounts(s, true)
+          : null;
+        const usd = r2(sOff ? sOff.amount : (s.amount != null ? Number(s.amount || 0) : Number(s.usd_amount || 0)));
+        const diff = r2(sOff ? sOff.discount : (s.discount != null ? Number(s.discount || 0) : Number(s.diff || 0)));
         const amt = r2(usd + diff);
         if (m === 'VAT' || m === 'VATConfig' || m === 'VAT Dis' || m === 'Cash VAT Dis' || m.toLowerCase() === 'vat paid') {
           if (Math.abs(amt) >= 0.005) {
@@ -2092,18 +2110,41 @@
             usd: Math.abs(raw)
           };
         }).filter(r => r.usd >= 0.005);
-        loanAll = treas('loans').map(r => ({
-          id: r.id, date: r.start_date || r.date, rep_date: r.rep_date || r.start_date || r.date, co: r.company || co, name: r.name || '',
-          party: String(r.counterparty || r.lender || '').trim() || '(Unnamed)',
-          pay_method: r.method || 'Cash',
-          borrows: /borrows/i.test(String(r.direction || '')), opening: Boolean(r.opening_balance), usd: Math.abs(usdOf(r))
-        })).filter(r => r.usd >= 0.005);
-        loanSetAll = treas('loan_settlements').map(r => ({
-          id: r.id, date: r.date, rep_date: r.rep_date || r.date, co: r.company || co, name: r.name || '',
-          party: String(r.counterparty || r.borrower || '').trim() || '(Unnamed)',
-          pay_method: r.method || 'Cash',
-          is_in: /inflow|drawdown/i.test(String(r.type || r.direction || r.method || '')), usd: Math.abs(usdOf(r))
-        })).filter(r => r.usd >= 0.005);
+        const facilityBorrowLoanSet = new Set();
+        const nonBorrowLoanSet = new Set();
+        loanAll = treas('loans').map(r => {
+          const borrows = /borrows/i.test(String(r.direction || ''));
+          const fac = Boolean(borrows && (r.official_facility || r.official === true));
+          if (fac) {
+            if (r.id) facilityBorrowLoanSet.add(String(r.id));
+            if (r.name) facilityBorrowLoanSet.add(String(r.name));
+          } else if (!borrows) {
+            if (r.id) nonBorrowLoanSet.add(String(r.id));
+            if (r.name) nonBorrowLoanSet.add(String(r.name));
+          }
+          return {
+            id: r.id, date: r.start_date || r.date, rep_date: r.rep_date || r.start_date || r.date, co: r.company || co, name: r.name || '',
+            party: String(r.counterparty || r.lender || '').trim() || '(Unnamed)',
+            pay_method: r.method || 'Cash',
+            borrows, opening: Boolean(r.opening_balance), official_facility: Boolean(fac),
+            facility_borrows: fac, usd: Math.abs(usdOf(r))
+          };
+        }).filter(r => r.usd >= 0.005);
+        loanSetAll = treas('loan_settlements').map(r => {
+          const idHit = r.loan_id ? String(r.loan_id) : '';
+          const nmHit = r.loan_name ? String(r.loan_name) : '';
+          const matchedBorrow = (idHit && facilityBorrowLoanSet.has(idHit)) || (nmHit && facilityBorrowLoanSet.has(nmHit));
+          const matchedLend = (idHit && nonBorrowLoanSet.has(idHit)) || (nmHit && nonBorrowLoanSet.has(nmHit));
+          const dirStr = `${r.type || ''} ${r.direction || ''} ${r.method || ''}`;
+          const isInDir = !/outflow/i.test(String(r.direction || r.method || '')) && /inflow|drawdown/i.test(dirStr);
+          const fac = Boolean(matchedBorrow || (!matchedLend && !isInDir && r.official_facility));
+          return {
+            id: r.id, date: r.date, rep_date: r.rep_date || r.date, co: r.company || co, name: r.name || '',
+            party: String(r.counterparty || r.borrower || '').trim() || '(Unnamed)',
+            pay_method: r.method || 'Cash',
+            is_in: isInDir, facility_borrows: fac, usd: Math.abs(usdOf(r))
+          };
+        }).filter(r => r.usd >= 0.005);
         convAll = treas('conversions').map(r => {
           const u2l = /USD to LBP/i.test(String(r.type || ''));
           const usd = Math.abs(Number(r.usd_amount || 0));
@@ -2122,7 +2163,9 @@
           rawReceipts.forEach(rc => {
             const m = String(rc.method || '').trim();
             if (m !== 'Rent' && m !== 'VATRent' && m !== 'RentConfig') return;
-            const amt = Number(rc.usd_amount !== undefined ? rc.usd_amount : (rc.amount || 0)) + Number(rc.discount || 0);
+            const amt = (offScope && STATE && typeof STATE.officialReceiptAmounts === 'function')
+              ? Number(STATE.officialReceiptAmounts(rc, true).total || 0)
+              : (Number(rc.usd_amount !== undefined ? rc.usd_amount : (rc.amount || 0)) + Number(rc.discount || 0));
             if (Math.abs(amt) < 0.005) return;
             commPaidAll.push({ id: rc.id, date: rc.date, rep_date: rc.rep_date || rc.date, co: rc.company || co, name: rc.name || `RCPT-${rc.id}`, party: 'Plant Owner', method: m, usd: amt });
           });
@@ -2447,7 +2490,7 @@
       const todayIsoHr = new Date().toISOString().slice(0, 10);
       const normHr = v => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
       const fIdxHr = typeof window !== 'undefined' && typeof window.MFG_FREQ === 'function' ? window.MFG_FREQ() : null;
-      const allEmpForHr = (recs.employments || []).filter(e => e && !e.voided && !e.archived && seedGuard(e) && coMatch(e.company || e.co, co, allowedCos));
+      const allEmpForHr = (recs.employments || []).filter(e => e && !e.voided && !e.archived && seedGuard(e) && coMatch(e.company || e.co, co, allowedCos) && offPred(e, 'employments'));
       const empsByStaffId = new Map();
       const empsByStaffName = new Map();
       allEmpForHr.forEach(e => {
@@ -2464,7 +2507,7 @@
       });
       const payCntByStaff = new Map();
       (recs.salaries || recs.payroll || []).forEach(pr => {
-        if (!pr || pr.voided || !seedGuard(pr) || !coMatch(pr.company || pr.co, co, allowedCos)) return;
+        if (!pr || pr.voided || !seedGuard(pr) || !coMatch(pr.company || pr.co, co, allowedCos) || !offPred(pr, 'salaries')) return;
         const pn = normHr(pr.staff);
         if (pn) payCntByStaff.set(pn, (payCntByStaff.get(pn) || 0) + 1);
       });
@@ -2484,7 +2527,7 @@
         : null;
       const allMfgCosInAllowed = (!co || co === 'ALL') && (!allowedCos || RDL_GROUP_COMPANIES.ALL.every(m => allowedCos.includes(m)));
       (recs.staff_members || []).forEach((s, idx) => {
-        if (!s || s.voided || s.archived || !seedGuard(s)) return;
+        if (!s || s.voided || s.archived || !seedGuard(s) || !offPred(s, 'staff_members')) return;
         if (seatAllowsStaffFn && !seatAllowsStaffFn(s, SEED)) return;
         const sid = String(s.id || '').trim();
         const sName = String(s.name || '').trim();
@@ -2995,12 +3038,13 @@
       txOf(r, d);
       const ref = String(r.name || 'LOAN');
       const other = r.opening ? '467' : cashAcctOf(r.pay_method);
-      const src = r.opening ? 'Balance Carried In' : (r.borrows ? 'Loan Received' : 'Loan Given');
+      const loanAcct = r.facility_borrows ? '164' : '428';
+      const src = r.opening ? 'Balance Carried In' : (r.facility_borrows ? 'Bank Credit Facility' : (r.borrows ? 'Loan Received' : 'Loan Given'));
       if (r.borrows) {
-        pushJe(d, ref, src, other, r.party, 'Loan received', r2j(r.usd), 0);
-        pushJe(d, ref, src, '428', r.party, 'Loan received', 0, r2j(r.usd));
+        pushJe(d, ref, src, other, r.party, r.facility_borrows ? 'Facility drawdown' : 'Loan received', r2j(r.usd), 0);
+        pushJe(d, ref, src, loanAcct, r.party, r.facility_borrows ? 'Facility drawdown' : 'Loan received', 0, r2j(r.usd));
       } else {
-        pushJe(d, ref, src, '428', r.party, r.opening ? 'Loan balance carried in' : 'Loan or advance given', r2j(r.usd), 0);
+        pushJe(d, ref, src, loanAcct, r.party, r.opening ? 'Loan balance carried in' : 'Loan or advance given', r2j(r.usd), 0);
         pushJe(d, ref, src, other, r.party, r.opening ? 'Loan balance carried in' : 'Loan or advance given', 0, r2j(r.usd));
       }
     });
@@ -3010,12 +3054,14 @@
       txOf(r, d);
       const ref = String(r.name || 'BRW');
       const lsCashAcct = cashAcctOf(r.pay_method);
+      const loanAcct = r.facility_borrows ? '164' : '428';
+      const src = r.facility_borrows ? 'Bank Facility Repayment' : 'Loan Repayment';
       if (r.is_in) {
-        pushJe(d, ref, 'Loan Repayment', lsCashAcct, r.party, 'Repayment received', r2j(r.usd), 0);
-        pushJe(d, ref, 'Loan Repayment', '428', r.party, 'Repayment received', 0, r2j(r.usd));
+        pushJe(d, ref, src, lsCashAcct, r.party, 'Repayment received', r2j(r.usd), 0);
+        pushJe(d, ref, src, loanAcct, r.party, 'Repayment received', 0, r2j(r.usd));
       } else {
-        pushJe(d, ref, 'Loan Repayment', '428', r.party, 'Repayment paid', r2j(r.usd), 0);
-        pushJe(d, ref, 'Loan Repayment', lsCashAcct, r.party, 'Repayment paid', 0, r2j(r.usd));
+        pushJe(d, ref, src, loanAcct, r.party, 'Repayment paid', r2j(r.usd), 0);
+        pushJe(d, ref, src, lsCashAcct, r.party, 'Repayment paid', 0, r2j(r.usd));
       }
     });
     // Currency exchange between drawers or FX differences: only the FX difference hits 766/666.
@@ -3659,7 +3705,7 @@
       { key: 'current', ttl: 'INVENTORIES & RECEIVABLES (Classes 3 & 4)', side: 'ASSETS', codes: demo ? ['311', '411', '428', '467'] : ['311', '411'].concat(swing.filter(owedToUs)), sign: 'D' },
       { key: 'cash', ttl: 'CASH, BANK & TREASURY (Class 5)', side: 'ASSETS', codes: STMT_CASH_CODES, sign: 'D' },
       { key: 'liab', ttl: 'PAYABLES & TAX OBLIGATIONS (Class 4)', side: 'LIABILITIES', codes: ['401', '421', '442', '4619'].concat(swing.filter(c => !owedToUs(c))), sign: 'C' },
-      { key: 'equity', ttl: 'EQUITY & PARTNER ACCOUNTS (Class 1 + Period Result)', side: '', codes: demo ? ['101', '165', '181'] : ['101', '165'], sign: 'C' }
+      { key: 'equity', ttl: 'EQUITY & PARTNER ACCOUNTS (Class 1 + Period Result)', side: '', codes: demo ? ['101', '164', '165', '181'] : ['101', '164', '165'], sign: 'C' }
     ];
     const till = stmtTillUsd(ctx, asof);
     // The till is counted on transaction dates. On Reporting Date basis the cash of these books is dated otherwise, so
@@ -3677,7 +3723,7 @@
       const rows = [];
       def.codes.forEach(code => {
         const b = balMap.get(code);
-        if (!b || !(stmtTouched(b) || (demo && !['181', '428', '4619'].includes(code)))) return;
+        if (!b || !(stmtTouched(b) || (demo && !['164', '181', '428', '4619'].includes(code)))) return;
         const val = def.sign === 'D' ? (b.dr - b.cr) : (b.cr - b.dr);
         secTot += val;
         if (code === '531' && till != null) {
@@ -3762,6 +3808,7 @@
     'Salary Payout': 'payOut', 'Commission Paid': 'commOut',
     'Partner Account': 'partner', 'Group Company Account': 'group',
     'Loan Given': 'loans', 'Loan Received': 'loans', 'Loan Repayment': 'loans',
+    'Bank Credit Facility': 'loans', 'Bank Facility Repayment': 'loans',
     'Currency Exchange': 'fx'
   };
   function computeCashFlowModel(ctx, from, to, pMode) {
@@ -3838,7 +3885,7 @@
       if (j.date < from) { m.openDr += j.debit; m.openCr += j.credit; }
       else if (j.date <= to) { m.perDr += j.debit; m.perCr += j.credit; }
     });
-    const DEMO_HIDDEN = ['181', '428', '4619', '6222', '666', '766', '709', '7733'];
+    const DEMO_HIDDEN = ['164', '181', '428', '4619', '6222', '666', '766', '709', '7733'];
     const t = { openDr: 0, openCr: 0, perDr: 0, perCr: 0, closeDr: 0, closeCr: 0 };
     const rows = [];
     coaList.forEach(a => {
