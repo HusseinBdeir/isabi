@@ -17782,7 +17782,22 @@
       "✓ SAVED": "✓ محفوظ",
       "✕ Show All Extended Entries": "✕ عرض جميع القيود الموسّعة",
       "🔒 Price Agreement": "🔒 اتفاقية السعر",
-      "🔒 Supervisor Only": "🔒 للمشرف فقط"
+      "🔒 Supervisor Only": "🔒 للمشرف فقط",
+      "Workbook Changes": "تعديلات الدفاتر",
+      "Workbook Changes Breakdown": "تفصيل تعديلات الدفاتر",
+      "Search party, ticket, invoice, or detail...": "ابحث بالطرف أو الإيصال أو الفاتورة أو التفاصيل...",
+      "Filter by table": "تصفية حسب الجدول",
+      "Party & Reference": "الطرف والمرجع",
+      "Workbook Change": "تعديل الدفتر",
+      "reporting date changed to": "تغيّر تاريخ التقرير إلى",
+      "No matching workbook changes found": "لا توجد تعديلات مطابقة في الدفاتر",
+      "Raw Material Tickets": "إيصالات المواد الأولية",
+      "Loan Repayments": "تسديدات القروض",
+      "Entries for this table were omitted under the 28 KB notice cap": "تم إغفال قيود هذا الجدول بسبب حد 28 كيلوبايت للإشعار",
+      "loaded of": "مُحمّل من أصل",
+      "loaded entries": "قيود مُحمّلة",
+      "(remaining omitted under 28 KB cap)": "(البقية أُغفلت ضمن حد 28 كيلوبايت)",
+      "Loaded": "مُحمّل"
     },
     fr: {
       "#1 Cheapest": "#1 Moins cher",
@@ -35546,7 +35561,22 @@
       "✓ SAVED": "✓ ENREGISTRÉ",
       "✕ Show All Extended Entries": "✕ Afficher toutes les écritures étendues",
       "🔒 Price Agreement": "🔒 Accord tarifaire",
-      "🔒 Supervisor Only": "🔒 Superviseur uniquement"
+      "🔒 Supervisor Only": "🔒 Superviseur uniquement",
+      "Workbook Changes": "Modifications du classeur",
+      "Workbook Changes Breakdown": "Détail des modifications du classeur",
+      "Search party, ticket, invoice, or detail...": "Rechercher un tiers, bon, facture ou détail...",
+      "Filter by table": "Filtrer par tableau",
+      "Party & Reference": "Tiers et référence",
+      "Workbook Change": "Modification du classeur",
+      "reporting date changed to": "date comptable changée en",
+      "No matching workbook changes found": "Aucune modification correspondante trouvée",
+      "Raw Material Tickets": "Bons Matières Premières",
+      "Loan Repayments": "Remboursements de prêts",
+      "Entries for this table were omitted under the 28 KB notice cap": "Les écritures de cette table ont été omises sous la limite de 28 Ko",
+      "loaded of": "chargées sur",
+      "loaded entries": "écritures chargées",
+      "(remaining omitted under 28 KB cap)": "(le reste est omis sous la limite de 28 Ko)",
+      "Loaded": "Chargées"
     }
   };
 
