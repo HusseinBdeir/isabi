@@ -207,7 +207,298 @@ def main() -> int:
                     break
                 time.sleep(0.25)
             check(cleaned and proc_gone, "abrupt Windows kill reaps Linux child and /tmp dir within 3s")
+
+            # 5. run_python_json_in_wsl roundtrip, fallback, require, and timeout cleanup
+            json_worker = probe_dir / "json_worker.py"
+            json_worker.write_text(
+                "import json, os, pathlib, sys, time\n"
+                "inp = pathlib.Path(sys.argv[2])\n"
+                "outp = pathlib.Path(sys.argv[3])\n"
+                "doc = json.loads(inp.read_text(encoding='utf-8'))\n"
+                "if doc.get('sleep'):\n"
+                "    print(os.environ.get('TMPDIR', ''), file=sys.stderr, flush=True)\n"
+                "    time.sleep(float(doc['sleep']))\n"
+                "outp.write_text(json.dumps({'echo': doc.get('val'), 'platform': sys.platform, 'tmpdir': os.environ.get('TMPDIR', '')}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            os.environ["THEO_WSL_FAST"] = "off"
+            check(
+                WF.run_python_json_in_wsl(json_worker, "--worker", {"val": 1}) is None,
+                "run_python_json_in_wsl returns None when THEO_WSL_FAST=off",
+            )
+            os.environ["THEO_WSL_FAST"] = "require"
+            os.environ.pop("THEO_WSL_INNER", None)
+            jres = WF.run_python_json_in_wsl(json_worker, "--worker", {"val": "ok-42"}, timeout_s=30)
+            check(
+                isinstance(jres, dict) and jres.get("echo") == "ok-42" and jres.get("platform") == "linux",
+                "run_python_json_in_wsl round-trips JSON payload on Linux",
+            )
+            jtmp = str((jres or {}).get("tmpdir") or "")
+            jclean = subprocess.run(
+                ["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "test", "!", "-e", jtmp],
+                capture_output=True,
+                timeout=15,
+            )
+            check(jtmp.startswith("/tmp/theo-wsl-merge.") and jclean.returncode == 0, "run_python_json_in_wsl removes /tmp/theo-wsl-merge.* on normal exit")
+
+            # Timeout fallback (non-require returns None; require raises SystemExit) and cleans up /tmp
+            os.environ.pop("THEO_WSL_FAST", None)
+            t_res = WF.run_python_json_in_wsl(json_worker, "--worker", {"sleep": 30}, timeout_s=1)
+            check(t_res is None, "run_python_json_in_wsl timeout returns None when not require")
+            os.environ["THEO_WSL_FAST"] = "require"
+            t_req_raised = False
+            try:
+                WF.run_python_json_in_wsl(json_worker, "--worker", {"sleep": 30}, timeout_s=1)
+            except SystemExit:
+                t_req_raised = True
+            check(t_req_raised, "run_python_json_in_wsl timeout raises SystemExit under THEO_WSL_FAST=require")
+            os.environ.pop("THEO_WSL_FAST", None)
+
+            # 6. release_batch WSL2 merge parity (linked worktree, i18n + sync_app + shell stamp, CLASH, culprit isolation)
+            import release_batch as RB  # noqa: E402
+            import release_lock as RL  # noqa: E402
+
+            with tempfile.TemporaryDirectory(prefix="wsl-rb-parity-") as rtd:
+                rtmp = pathlib.Path(rtd)
+                for bname in ("isabi.git", "isabi-app.git"):
+                    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(rtmp / bname)], check=True)
+
+                def _git(repo_dir: pathlib.Path, *args: str) -> str:
+                    out = subprocess.run(
+                        ["git", "-c", "core.autocrlf=false", *args],
+                        cwd=str(repo_dir),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=True,
+                    )
+                    return out.stdout.strip()
+
+                def _put(path: pathlib.Path, content: str) -> None:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(content.encode("utf-8"))
+
+                seed_site = rtmp / "seed" / "isabi"
+                seed_app = rtmp / "seed" / "isabi-app"
+                subprocess.run(["git", "clone", "-q", str(rtmp / "isabi.git"), str(seed_site)], check=True)
+                subprocess.run(["git", "clone", "-q", str(rtmp / "isabi-app.git"), str(seed_app)], check=True)
+                for r in (seed_site, seed_app):
+                    _git(r, "config", "user.name", "WSL Gate")
+                    _git(r, "config", "user.email", "wsl-gate@example.invalid")
+
+                i_comp = (
+                    "import json, pathlib\n"
+                    "root = pathlib.Path(__file__).resolve().parent.parent\n"
+                    "d = json.loads((root / 'build' / 'i18n_dict.json').read_text(encoding='utf-8'))\n"
+                    "(root / 'js' / 'i18n.js').write_text('const D=' + json.dumps(d, sort_keys=True) + ';\\n', encoding='utf-8', newline='\\n')\n"
+                )
+                i_aud = (
+                    "import json, pathlib, sys\n"
+                    "d = json.loads((pathlib.Path(__file__).resolve().parent / 'i18n_dict.json').read_text(encoding='utf-8'))\n"
+                    "if set(d['ar']) != set(d['fr']): sys.exit(1)\n"
+                )
+                base_dict = {"ar": {"Save": "حفظ"}, "fr": {"Save": "Enregistrer"}, "noun_plurals": {}, "search_terms": {}}
+                _put(seed_app / "sw.js", "const SHELL_CACHE = 'isabi-mfg-v19.6.100';\n")
+                _put(seed_app / "index.html", "<script>window.__MFG_SHELL_VER = '19.6.100';</script><script src='js/app.js?v=19.6.100'></script>\n")
+                _put(seed_app / "manifest.json", '{"name":"ISABI","start_url":"./?v=19.6.100"}\n')
+                _put(seed_app / "js/app.js", "console.log('base');\n")
+                _put(seed_app / "server.py", "MIN_SYNC_SHELL_VER = '19.6.95'\n")
+                _put(seed_app / "build/build_i18n.py", i_comp)
+                _put(seed_app / "build/audit_i18n.py", i_aud)
+                _put(seed_app / "build/i18n_engine.js", "const ENGINE = 1;\n")
+                _put(seed_app / "build/i18n_dict.json", json.dumps(base_dict, ensure_ascii=False, indent=2) + "\n")
+                subprocess.run([sys.executable, str(seed_app / "build/build_i18n.py")], cwd=str(seed_app), check=True)
+
+                _put(seed_site / "build/sync_app.py", "RELEASE_GATES = [\n    ('isabi-app', 'build/verify_a.py', 'python'),\n]\n")
+                _put(seed_site / "functions/_lib/d1_store.js", "export const MIN_SYNC_SHELL_VER = '19.6.95';\n")
+                _put(seed_site / "functions/_lib/deployed_shell.js", "export const DEPLOYED_SHELL_VER = '19.6.100';\n")
+                _put(seed_site / "app/sw.js", "const SHELL_CACHE = 'isabi-mfg-v19.6.100';\n")
+                _put(seed_site / "build/verify_iso.py", "import sys\nsys.exit(0)\n")
+                for r in (seed_site, seed_app):
+                    _git(r, "add", "-A")
+                    _git(r, "commit", "-q", "-m", "base")
+                    _git(r, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+                # Feature branch wt/feat1 (touches app + i18n + site sync_app.py)
+                _git(seed_app, "checkout", "-q", "-B", "wt/feat1", "origin/main")
+                _put(seed_app / "js/feature.js", "export const ok = 1;\n")
+                d1 = dict(base_dict, ar={**base_dict["ar"], "Hello": "مرحبا"}, fr={**base_dict["fr"], "Hello": "Bonjour"})
+                _put(seed_app / "build/i18n_dict.json", json.dumps(d1, ensure_ascii=False, indent=2) + "\n")
+                subprocess.run([sys.executable, str(seed_app / "build/build_i18n.py")], cwd=str(seed_app), check=True)
+                _git(seed_app, "add", "-A")
+                _git(seed_app, "commit", "-q", "-m", "feat1 app")
+                sha_app1 = _git(seed_app, "rev-parse", "HEAD")
+                _git(seed_app, "push", "-q", "origin", "HEAD:refs/heads/wt/feat1")
+
+                _git(seed_site, "checkout", "-q", "-B", "wt/feat1-site", "origin/main")
+                _put(seed_site / "build/sync_app.py", "RELEASE_GATES = [\n    ('isabi-app', 'build/verify_a.py', 'python'),\n    ('isabi', 'build/verify_iso.py', 'python'),\n]\n")
+                _git(seed_site, "add", "-A")
+                _git(seed_site, "commit", "-q", "-m", "feat1 site")
+                sha_site1 = _git(seed_site, "rev-parse", "HEAD")
+                _git(seed_site, "push", "-q", "origin", "HEAD:refs/heads/wt/feat1-site")
+
+                # Advance main on app + site with non-conflicting i18n + sync_app edits so auto-merge triggers
+                _git(seed_app, "checkout", "-q", "-B", "main_adv", "origin/main")
+                d_main = dict(base_dict, ar={**base_dict["ar"], "MainKey": "مفتاح"}, fr={**base_dict["fr"], "MainKey": "Clé"})
+                _put(seed_app / "build/i18n_dict.json", json.dumps(d_main, ensure_ascii=False, indent=2) + "\n")
+                subprocess.run([sys.executable, str(seed_app / "build/build_i18n.py")], cwd=str(seed_app), check=True)
+                _git(seed_app, "add", "-A")
+                _git(seed_app, "commit", "-q", "-m", "main i18n")
+                _git(seed_app, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+                _git(seed_site, "checkout", "-q", "-B", "main_adv", "origin/main")
+                _put(seed_site / "build/sync_app.py", "RELEASE_GATES = [\n    ('isabi-app', 'build/verify_a.py', 'python'),\n    ('isabi', 'build/verify_other.py', 'python'),\n]\n")
+                _git(seed_site, "add", "-A")
+                _git(seed_site, "commit", "-q", "-m", "main sync_app")
+                _git(seed_site, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+                # Linked worktree caller (mirrors ~/.theo/release-driver/*)
+                drv_site = rtmp / "driver" / "isabi"
+                drv_app = rtmp / "driver" / "isabi-app"
+                _git(seed_site, "worktree", "add", "--detach", "-q", str(drv_site), "origin/main")
+                _git(seed_app, "worktree", "add", "--detach", "-q", str(drv_app), "origin/main")
+                for r in (drv_site, drv_app):
+                    _git(r, "fetch", "--no-tags", "--quiet", "origin", "main")
+
+                entry1 = {
+                    "id": "e-feat1",
+                    "holder": "wsl-test",
+                    "summary": "feat1",
+                    "app": {"branch": "wt/feat1", "sha": sha_app1},
+                    "site": {"branch": "wt/feat1-site", "sha": sha_site1},
+                }
+
+                # Parity check: WSL2 _wsl_prepare_solo_merges vs Windows _merge_entry + _bump
+                os.environ["THEO_WSL_FAST"] = "require"
+                wsl_res = RB._wsl_prepare_solo_merges(drv_site, drv_app, [entry1], ver="19.6.101", preflight_finalize=True)
+                r0 = wsl_res["results"][0]
+                check(
+                    isinstance(wsl_res, dict) and len(wsl_res.get("results") or []) == 1 and r0["ok"],
+                    f"WSL2 merge worker merges linked worktrees with i18n + sync_app auto-merge ({r0.get('why', '')})",
+                )
+                if not r0["ok"]:
+                    raise RuntimeError(f"wsl merge failed: {r0}")
+                wsl_site_tree = _git(drv_site, "rev-parse", f"{r0['site_sha']}^{{tree}}")
+                wsl_app_tree = _git(drv_app, "rev-parse", f"{r0['app_sha']}^{{tree}}")
+
+                # Windows reference merge on fresh detached worktrees
+                ref_site = rtmp / "win_ref" / "isabi"
+                ref_app = rtmp / "win_ref" / "isabi-app"
+                _git(seed_site, "worktree", "add", "--detach", "-q", str(ref_site), "origin/main")
+                _git(seed_app, "worktree", "add", "--detach", "-q", str(ref_app), "origin/main")
+                win_notes: list[str] = []
+                win_ok, _why, _br, _am = RB._merge_entry(ref_site, ref_app, entry1, "19.6.100", win_notes, target_ver="19.6.101")
+                RB._bump(ref_app, "19.6.101", 1)
+                RB._ensure_min_sync_shell_window(ref_site, ref_app, "19.6.101", win_notes)
+                win_site_tree = _git(ref_site, "rev-parse", "HEAD^{tree}")
+                win_app_tree = _git(ref_app, "rev-parse", "HEAD^{tree}")
+                check(
+                    win_ok and wsl_site_tree == win_site_tree and wsl_app_tree == win_app_tree,
+                    "WSL2 unpacked merge trees match Windows core.autocrlf=false byte-for-byte",
+                )
+
+                # preflight CLASH in WSL2 creates zero NTFS worktrees and cleans preflight.pid
+                _git(seed_app, "checkout", "-q", "-B", "wt/clash", "origin/main")
+                _put(seed_app / "js/app.js", "console.log('clash-branch');\n")
+                _git(seed_app, "add", "js/app.js")
+                _git(seed_app, "commit", "-q", "-m", "clash branch")
+                sha_clash = _git(seed_app, "rev-parse", "HEAD")
+                _git(seed_app, "push", "-q", "origin", "HEAD:refs/heads/wt/clash")
+
+                _git(seed_app, "checkout", "-q", "-B", "main_clash", "origin/main")
+                _put(seed_app / "js/app.js", "console.log('clash-main');\n")
+                _git(seed_app, "add", "js/app.js")
+                _git(seed_app, "commit", "-q", "-m", "clash main")
+                _git(seed_app, "push", "-q", "origin", "HEAD:refs/heads/main")
+                _git(drv_app, "fetch", "--no-tags", "--quiet", "origin", "main")
+
+                pf_store = rtmp / "pf_store"
+                env_keys_save = (
+                    RB.PREFLIGHT_DIR_ENV,
+                    RB.TICKET_DIR_ENV,
+                    RB.PASS_DIR_ENV,
+                    "ISABI_RELEASE_LIVE_SHELL",
+                    "ISABI_RELEASE_BACKEND",
+                    "ISABI_RELEASE_API_URL",
+                )
+                saved_rb_env = {k: os.environ.get(k) for k in env_keys_save}
+                os.environ[RB.PREFLIGHT_DIR_ENV] = str(pf_store)
+                os.environ[RB.TICKET_DIR_ENV] = str(rtmp / "tk_store")
+                os.environ[RB.PASS_DIR_ENV] = str(rtmp / "ps_store")
+                os.environ["ISABI_RELEASE_LIVE_SHELL"] = "19.6.100"
+                os.environ.pop("ISABI_RELEASE_BACKEND", None)
+                os.environ.pop("ISABI_RELEASE_API_URL", None)
+                try:
+                    wt_before = _git(seed_app, "worktree", "list")
+                    refs_before_site = _git(seed_site, "show-ref")
+                    refs_before_app = _git(seed_app, "show-ref")
+                    st_cl, msg_cl = RB.preflight(drv_site, holder="wsl-clash", summary="clash", app_branch="wt/clash", quiet=True)
+                    wt_after = _git(seed_app, "worktree", "list")
+                    refs_after_site = _git(seed_site, "show-ref")
+                    refs_after_app = _git(seed_app, "show-ref")
+                    check(
+                        st_cl == "CLASH"
+                        and wt_before == wt_after
+                        and refs_before_site == refs_after_site
+                        and refs_before_app == refs_after_app
+                        and (not pf_store.exists() or not any(pf_store.iterdir())),
+                        f"preflight CLASH via WSL2 creates 0 NTFS worktrees, 0 stray refs, and cleans claim ({st_cl}: {msg_cl[:60]})",
+                    )
+
+                    # _isolate_sync_gate_culprit parity (3 entries: clean, clean2, culprit failx2; plus conflict entry)
+                    _git(seed_site, "checkout", "-q", "-B", "wt/culprit_clean", "origin/main")
+                    _put(seed_site / "notes.txt", "clean\n")
+                    _git(seed_site, "add", "notes.txt")
+                    _git(seed_site, "commit", "-q", "-m", "clean")
+                    sha_clean = _git(seed_site, "rev-parse", "HEAD")
+                    _git(seed_site, "push", "-q", "origin", "HEAD:refs/heads/wt/culprit_clean")
+
+                    _git(seed_site, "checkout", "-q", "-B", "wt/culprit_clean2", "origin/main")
+                    _put(seed_site / "notes2.txt", "clean2\n")
+                    _git(seed_site, "add", "notes2.txt")
+                    _git(seed_site, "commit", "-q", "-m", "clean2")
+                    sha_clean2 = _git(seed_site, "rev-parse", "HEAD")
+                    _git(seed_site, "push", "-q", "origin", "HEAD:refs/heads/wt/culprit_clean2")
+
+                    _git(seed_site, "checkout", "-q", "-B", "wt/culprit_bad", "origin/main")
+                    _put(seed_site / "build/verify_iso.py", "import sys\nsys.exit(1)\n")
+                    _git(seed_site, "add", "build/verify_iso.py")
+                    _git(seed_site, "commit", "-q", "-m", "bad gate")
+                    sha_bad = _git(seed_site, "rev-parse", "HEAD")
+                    _git(seed_site, "push", "-q", "origin", "HEAD:refs/heads/wt/culprit_bad")
+
+                    cands_iso = [
+                        {"id": "e-clean2", "holder": "a", "summary": "clean2", "site": {"branch": "wt/culprit_clean2", "sha": sha_clean2}},
+                        {"id": "e-bad", "holder": "b", "summary": "bad", "site": {"branch": "wt/culprit_bad", "sha": sha_bad}},
+                        {"id": "e-clean", "holder": "c", "summary": "clean", "site": {"branch": "wt/culprit_clean", "sha": sha_clean}},
+                    ]
+                    os.environ["THEO_WSL_FAST"] = "require"
+                    iso_wsl = RB._isolate_sync_gate_culprit(drv_site, drv_app, cands_iso, "isabi", "build/verify_iso.py")
+                    os.environ["THEO_WSL_FAST"] = "off"
+                    iso_win = RB._isolate_sync_gate_culprit(drv_site, drv_app, cands_iso, "isabi", "build/verify_iso.py")
+                    check(iso_wsl == "e-bad" and iso_win == "e-bad", f"_isolate_sync_gate_culprit 3-entry parity matches ({iso_wsl!r} == {iso_win!r})")
+
+                    cands_conf = [
+                        cands_iso[2],
+                        {"id": "e-clash", "holder": "x", "summary": "clash", "app": {"branch": "wt/clash", "sha": sha_clash}},
+                    ]
+                    os.environ["THEO_WSL_FAST"] = "require"
+                    conf_wsl = RB._isolate_sync_gate_culprit(drv_site, drv_app, cands_conf, "isabi", "build/verify_iso.py")
+                    os.environ["THEO_WSL_FAST"] = "off"
+                    conf_win = RB._isolate_sync_gate_culprit(drv_site, drv_app, cands_conf, "isabi", "build/verify_iso.py")
+                    check(conf_wsl == "" and conf_win == "", f"_isolate_sync_gate_culprit conflict returns '' in both ({conf_wsl!r} == {conf_win!r})")
+                finally:
+                    os.environ.pop("THEO_WSL_FAST", None)
+                    for k, v in saved_rb_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+                    for repo, wt in ((seed_site, drv_site), (seed_app, drv_app), (seed_site, ref_site), (seed_app, ref_app)):
+                        subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=str(repo), capture_output=True)
         finally:
+            os.environ.pop("THEO_WSL_FAST", None)
             shutil.rmtree(probe_dir, ignore_errors=True)
 
     failed = [n for ok, n in RESULTS if not ok]

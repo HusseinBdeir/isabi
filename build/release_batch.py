@@ -111,6 +111,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import datetime as dt
 import hashlib
 import json
@@ -131,6 +132,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import release_lock as RL  # noqa: E402
 import gates_set_aside as GSA  # noqa: E402  (the few gates that may wait while they fail on unchanged main)
+import _wsl_fast as WF  # noqa: E402  (THEO-Linux WSL2 runner for merge/normalise loops)
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
@@ -2215,6 +2217,270 @@ def _bump(app: Path, ver: str, count: int) -> None:
     _run(["commit", "-q", "-m", f"v{ver}: shell version (batch of {count})"], app, env_extra=_ident_env(app))
 
 
+_ORIG_MERGE_ENTRY = _merge_entry
+_ORIG_BUMP = _bump
+_ORIG_ENSURE_MIN_SHELL = _ensure_min_sync_shell_window
+
+
+def _can_wsl_merge(cwd: Path, app: Path | None) -> bool:
+    if app is None or sys.platform != "win32" or os.environ.get("THEO_WSL_INNER") == "1":
+        return False
+    if (_merge_entry is not _ORIG_MERGE_ENTRY
+            or _bump is not _ORIG_BUMP
+            or _ensure_min_sync_shell_window is not _ORIG_ENSURE_MIN_SHELL):
+        return False
+    mode = (os.environ.get("THEO_WSL_FAST") or "").strip().lower()
+    if mode in ("0", "false", "off", "no"):
+        return False
+    if mode == "require":
+        return True
+    return WF.wsl_fast_enabled()
+
+
+def _resolve_wsl_repo_spec(repo: Path) -> dict | None:
+    try:
+        raw_common = _out(["rev-parse", "--git-common-dir"], repo)
+    except BatchError:
+        return None
+    common_git = Path(raw_common)
+    if not common_git.is_absolute():
+        common_git = (repo / common_git).resolve()
+    else:
+        common_git = common_git.resolve()
+    objs_dir = common_git / "objects"
+    if not objs_dir.is_dir():
+        return None
+    wsl_objects = WF.win_to_wsl_path(objs_dir)
+    if not wsl_objects:
+        return None
+    extra_alternates: list[str] = []
+    alt_file = objs_dir / "info" / "alternates"
+    if alt_file.is_file():
+        try:
+            lines = alt_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return None
+        for ln in lines:
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            p = Path(s)
+            p = p.resolve() if p.is_absolute() else (objs_dir / p).resolve()
+            wp = WF.win_to_wsl_path(p)
+            if not wp:
+                return None
+            extra_alternates.append(wp)
+    ident = _ident_env(repo)
+    author_name = (os.environ.get("GIT_AUTHOR_NAME") or os.environ.get("GIT_COMMITTER_NAME")
+                   or ident.get("GIT_AUTHOR_NAME") or _out(["config", "user.name"], repo, check=False)
+                   or _IDENT["GIT_AUTHOR_NAME"])
+    author_email = (os.environ.get("GIT_AUTHOR_EMAIL") or os.environ.get("GIT_COMMITTER_EMAIL")
+                    or ident.get("GIT_AUTHOR_EMAIL") or _out(["config", "user.email"], repo, check=False)
+                    or _IDENT["GIT_AUTHOR_EMAIL"])
+    return {
+        "wsl_objects": wsl_objects,
+        "extra_alternates": extra_alternates,
+        "author_name": author_name,
+        "author_email": author_email,
+    }
+
+
+def _wsl_prepare_solo_merges(cwd: Path, app: Path, entries: list[dict], *, ver: str = "",
+                             preflight_finalize: bool = False, fallback_base_ver: str = "") -> dict | None:
+    """Delegate solo entry merge/normalise/i18n/stamp steps into THEO-Linux /tmp, returning unpacked SHAs."""
+    if not entries or not _can_wsl_merge(cwd, app):
+        return None
+    site_spec = _resolve_wsl_repo_spec(cwd)
+    app_spec = _resolve_wsl_repo_spec(app)
+    if not site_spec or not app_spec:
+        return None
+    repos = {"site": cwd, "app": app}
+    specs = {"site": site_spec, "app": app_spec}
+    for kind, repo in repos.items():
+        missing_branches: list[str] = []
+        for e in entries:
+            part = e.get(kind) or {}
+            sha = str(part.get("sha") or "")
+            branch = str(part.get("branch") or "")
+            if sha and branch and not _known_commit(repo, sha):
+                missing_branches.append(branch)
+        if missing_branches:
+            _fetch_branches(repo, missing_branches)
+        try:
+            main_sha = _out(["rev-parse", f"{RL.REMOTE}/main"], repo)
+        except BatchError:
+            return None
+        known_shas = [main_sha]
+        branch_tips: dict[str, str] = {}
+        for e in entries:
+            part = e.get(kind) or {}
+            sha = str(part.get("sha") or "")
+            branch = str(part.get("branch") or "")
+            if sha and _known_commit(repo, sha):
+                known_shas.append(sha)
+                if branch:
+                    branch_tips[branch] = sha
+        specs[kind]["main_sha"] = main_sha
+        specs[kind]["known_shas"] = list(dict.fromkeys(known_shas))
+        specs[kind]["branch_tips"] = branch_tips
+
+    payload = {
+        "remote": RL.REMOTE,
+        "ver": ver,
+        "preflight_finalize": bool(preflight_finalize),
+        "fallback_base_ver": fallback_base_ver,
+        "site": specs["site"],
+        "app": specs["app"],
+        "entries": entries,
+    }
+    res = WF.run_python_json_in_wsl(__file__, "--wsl-merge-worker", payload, timeout_s=300)
+    if not isinstance(res, dict):
+        return None
+    if res.get("abort_batch_error"):
+        return res
+    results = res.get("results")
+    if not isinstance(results, list) or len(results) != len(entries):
+        return None
+    for repo, pack_b64 in ((cwd, res.get("site_pack_b64")), (app, res.get("app_pack_b64"))):
+        if pack_b64:
+            try:
+                pack_bytes = base64.b64decode(pack_b64)
+            except (ValueError, TypeError):
+                return None
+            if pack_bytes:
+                r = _run(["unpack-objects", "-q"], repo, data=pack_bytes, check=False, timeout=180)
+                if r.returncode != 0:
+                    return None
+    for r_item in results:
+        if not isinstance(r_item, dict):
+            return None
+        if r_item.get("ok"):
+            s_sha = str(r_item.get("site_sha") or "")
+            a_sha = str(r_item.get("app_sha") or "")
+            if not (s_sha and a_sha and _known_commit(cwd, s_sha) and _known_commit(app, a_sha)):
+                return None
+    return res
+
+
+def _init_wsl_repo(repo_dir: Path, spec: dict, remote_name: str) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _run(["init", "-q"], repo_dir)
+    _run(["config", "core.autocrlf", "false"], repo_dir)
+    _run(["config", "core.filemode", "false"], repo_dir)
+    _run(["config", "user.name", str(spec.get("author_name") or _IDENT["GIT_AUTHOR_NAME"])], repo_dir)
+    _run(["config", "user.email", str(spec.get("author_email") or _IDENT["GIT_AUTHOR_EMAIL"])], repo_dir)
+    _run(["remote", "add", remote_name, "/nonexistent-wsl-offline"], repo_dir)
+    alt_lines = [str(spec["wsl_objects"])] + [str(x) for x in (spec.get("extra_alternates") or []) if x]
+    alt_path = repo_dir / ".git" / "objects" / "info" / "alternates"
+    alt_path.parent.mkdir(parents=True, exist_ok=True)
+    alt_path.write_text("\n".join(alt_lines) + "\n", encoding="utf-8")
+    main_sha = str(spec["main_sha"])
+    _run(["update-ref", f"refs/remotes/{remote_name}/main", main_sha], repo_dir)
+    for branch, sha in (spec.get("branch_tips") or {}).items():
+        clean_b = str(branch).removeprefix(f"{remote_name}/").removeprefix("refs/heads/")
+        if clean_b and sha:
+            _run(["update-ref", f"refs/remotes/{remote_name}/{clean_b}", str(sha)], repo_dir)
+    _run(["checkout", "-q", "--detach", main_sha], repo_dir)
+
+
+def _wsl_merge_worker_main(in_path_str: str, out_path_str: str) -> int:
+    """Run solo entry merges inside THEO-Linux /tmp using read-only alternates to Windows objects."""
+    in_path = Path(in_path_str)
+    out_path = Path(out_path_str)
+    payload = json.loads(in_path.read_text(encoding="utf-8"))
+    remote_name = str(payload.get("remote") or "origin")
+    RL.REMOTE = remote_name
+    ver = str(payload.get("ver") or "")
+    preflight_finalize = bool(payload.get("preflight_finalize"))
+    fallback_base_ver = str(payload.get("fallback_base_ver") or "")
+    site_spec = payload["site"]
+    app_spec = payload["app"]
+    entries = list(payload.get("entries") or [])
+
+    work_dir = in_path.parent / "work"
+    wt_site = work_dir / "isabi"
+    wt_app = work_dir / "isabi-app"
+    _init_wsl_repo(wt_site, site_spec, remote_name)
+    _init_wsl_repo(wt_app, app_spec, remote_name)
+
+    fetched_branches: set[tuple[str, str]] = set()
+    for wt, spec in ((wt_site, site_spec), (wt_app, app_spec)):
+        known_set = set(spec.get("known_shas") or ())
+        kind = "site" if wt == wt_site else "app"
+        for e in entries:
+            part = e.get(kind) or {}
+            sha = str(part.get("sha") or "")
+            branch = str(part.get("branch") or "")
+            if sha and branch and sha in known_set:
+                fetched_branches.add((str(wt), branch))
+
+    base_ver = shell_ver_of(_blob(wt_app, "HEAD:sw.js")) or fallback_base_ver
+    if preflight_finalize and not base_ver:
+        out_path.write_text(
+            json.dumps({"abort_batch_error": "cannot read the shell version of isabi-app origin/main (sw.js)"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return 0
+
+    results: list[dict] = []
+    for idx, entry in enumerate(entries):
+        if idx > 0:
+            for wt, msha in ((wt_site, str(site_spec["main_sha"])), (wt_app, str(app_spec["main_sha"]))):
+                _run(["merge", "--abort"], wt, check=False)
+                _run(["reset", "--hard", "-q", msha], wt)
+                _run(["clean", "-fdq"], wt)
+        notes: list[str] = []
+        has_app = bool((entry.get("app") or {}).get("sha"))
+        target_ver = (ver if has_app else base_ver) if preflight_finalize else ""
+        ok, why, brought, all_on_main = _merge_entry(
+            wt_site, wt_app, entry, base_ver, notes,
+            fetched_branches=fetched_branches, target_ver=target_ver,
+        )
+        shell = ""
+        if ok and preflight_finalize:
+            if has_app or "app" in brought:
+                _bump(wt_app, ver, 1)
+                shell = ver
+            _ensure_min_sync_shell_window(wt_site, wt_app, shell or base_ver, notes)
+        results.append({
+            "id": str(entry.get("id") or ""),
+            "ok": bool(ok),
+            "why": str(why or ""),
+            "brought": list(brought),
+            "all_on_main": bool(all_on_main),
+            "shell": shell,
+            "notes": notes,
+            "site_sha": _head(wt_site) if ok else "",
+            "app_sha": _head(wt_app) if ok else "",
+        })
+
+    packs: dict[str, str] = {}
+    for kind, wt, spec in (("site", wt_site, site_spec), ("app", wt_app, app_spec)):
+        known_list = [str(s) for s in (spec.get("known_shas") or []) if s]
+        known_set = set(known_list)
+        new_heads = list(dict.fromkeys(
+            r[f"{kind}_sha"] for r in results if r["ok"] and r[f"{kind}_sha"] and r[f"{kind}_sha"] not in known_set
+        ))
+        pack_b64 = ""
+        if new_heads:
+            rev_stdin = ("\n".join([*new_heads, *(f"^{s}" for s in known_list)]) + "\n").encode("ascii")
+            objs = _run(["rev-list", "--objects", "--stdin"], wt, data=rev_stdin).stdout
+            if objs.strip():
+                pack_bytes = _run(["pack-objects", "-q", "--stdout"], wt, data=objs).stdout
+                if pack_bytes:
+                    pack_b64 = base64.b64encode(pack_bytes).decode("ascii")
+        packs[f"{kind}_pack_b64"] = pack_b64
+
+    out_doc = {
+        "main": {"app": str(app_spec["main_sha"]), "site": str(site_spec["main_sha"])},
+        "base_ver": base_ver,
+        "results": results,
+        **packs,
+    }
+    out_path.write_text(json.dumps(out_doc, ensure_ascii=False), encoding="utf-8")
+    return 0
+
+
 def _batch_branch(lock: dict) -> str:
     return f"release/batch-{lock['lockId'][:8]}"
 
@@ -4087,32 +4353,59 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     ver = batch_version(cwd, app)
     slug = _preflight_slug(parts)
     name = re.sub(r"[^A-Za-z0-9]+", "-", (parts.get("app") or parts.get("site"))["branch"]).strip("-")[:40] or "change"
-    root, wt_site, wt_app = _preflight_sandbox(cwd, app, slug)
+    root = _store_dir(PREFLIGHT_DIR_ENV, "isabi-preflight") / slug
+    wt_site, wt_app = root / "isabi", root / "isabi-app"
+    root.mkdir(parents=True, exist_ok=True)
+    _preflight_claim(root)
 
     def run() -> tuple[str, str]:
+        _preflight_cleanup(cwd, app, root, keep_claim=True)
         # The ticket these commits had is void from here: a preflight that now fails, or clashes with a main that has
         # moved, must not leave the older pass standing. (After the claim: never under a preflight that is running.)
         _ticket_path(parts).unlink(missing_ok=True)
         logs = RL.git_dir(cwd) / PREFLIGHT_LOG_DIR
         logs.mkdir(exist_ok=True)
-        main = {"app": _head(wt_app), "site": _head(wt_site)}
-        base_ver = shell_ver_of(_blob(wt_app, "HEAD:sw.js"))
-        if not base_ver:
-            raise BatchError(f"cannot read the shell version of isabi-app origin/main ({wt_app}/sw.js)")
         entry = {"id": f"preflight-{slug}", "holder": holder, "summary": " ".join(summary.split()) or "preflight",
                  "gates": cleaned_gates, **parts}
-        has_app = bool((parts.get("app") or {}).get("sha"))
         notes: list[str] = []
-        ok, why, brought, _on_main = _merge_entry(wt_site, wt_app, entry, base_ver, notes,
-                                                  target_ver=ver if has_app else base_ver)
-        if not ok:
-            return "CLASH", (f"{why}. Rebase the branch onto origin/main, push it, and run preflight again (nothing was "
-                             "tested: the line would have left this change out for the same reason).")
-        shell = ""
-        if has_app or "app" in brought:   # the batch's own rule (_assemble): a Command Center change gets the number
-            _bump(wt_app, ver, 1)
-            shell = ver
-        _ensure_min_sync_shell_window(wt_site, wt_app, shell or base_ver, notes)
+        wsl_res = None
+        if not keep and _can_wsl_merge(cwd, app):
+            for repo in (cwd, app):
+                RL._fetch_main(repo)
+            wsl_res = _wsl_prepare_solo_merges(cwd, app, [entry], ver=ver, preflight_finalize=True)
+        if wsl_res is not None:
+            if wsl_res.get("abort_batch_error"):
+                raise BatchError(str(wsl_res["abort_batch_error"]))
+            r0 = wsl_res["results"][0]
+            if not r0["ok"]:
+                return "CLASH", (f"{r0['why']}. Rebase the branch onto origin/main, push it, and run preflight again (nothing was "
+                                 "tested: the line would have left this change out for the same reason).")
+            _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_site), r0["site_sha"]], cwd, timeout=600)
+            _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_app), r0["app_sha"]], app, timeout=600)
+            main = wsl_res["main"]
+            base_ver = wsl_res["base_ver"]
+            shell = r0["shell"]
+            notes.extend(r0["notes"])
+        else:
+            for repo in (cwd, app):
+                RL._fetch_main(repo)
+            _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"], cwd, timeout=600)
+            _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"], app, timeout=600)
+            main = {"app": _head(wt_app), "site": _head(wt_site)}
+            base_ver = shell_ver_of(_blob(wt_app, "HEAD:sw.js"))
+            if not base_ver:
+                raise BatchError(f"cannot read the shell version of isabi-app origin/main ({wt_app}/sw.js)")
+            has_app = bool((parts.get("app") or {}).get("sha"))
+            ok, why, brought, _on_main = _merge_entry(wt_site, wt_app, entry, base_ver, notes,
+                                                      target_ver=ver if has_app else base_ver)
+            if not ok:
+                return "CLASH", (f"{why}. Rebase the branch onto origin/main, push it, and run preflight again (nothing was "
+                                 "tested: the line would have left this change out for the same reason).")
+            shell = ""
+            if has_app or "app" in brought:   # the batch's own rule (_assemble): a Command Center change gets the number
+                _bump(wt_app, ver, 1)
+                shell = ver
+            _ensure_min_sync_shell_window(wt_site, wt_app, shell or base_ver, notes)
         batch = {"lockId": f"preflight-{slug}", "holder": holder, "shell": shell, "entries": [entry]}
         level = "full" if (full or not shell) else "suites"
         want = ("gates", "main", "sync") if level == "full" else ("gates", "main")
@@ -5065,11 +5358,30 @@ def _isolate_sync_gate_culprit(cwd: Path, app: Path, entries: list[dict], repo_k
             if main_red is not None and on_plain_main == "fail" and _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0] == "fail":
                 main_red.append(f"{repo_k}/{rel_k}")
             return ""
-        for cand in reversed(entries):
+        rev_entries = list(reversed(entries))
+        wsl_res = _wsl_prepare_solo_merges(
+            cwd, app, rev_entries, preflight_finalize=False, fallback_base_ver=base_ver,
+        )
+        if wsl_res is not None:
+            for cand, r_cand in zip(rev_entries, wsl_res["results"]):
+                if not r_cand["ok"]:
+                    return ""  # it does not merge alone here (another base version, a slow compile): the gate judged nothing
+                _run(["-c", "core.autocrlf=false", "checkout", "--detach", "-f", "-q", r_cand["site_sha"]], wt_site, check=True)
+                _run(["clean", "-fdq"], wt_site, check=False)
+                _run(["-c", "core.autocrlf=false", "checkout", "--detach", "-f", "-q", r_cand["app_sha"]], wt_app, check=True)
+                _run(["clean", "-fdq"], wt_app, check=False)
+                verdict = _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0]
+                if verdict == "skip":
+                    return ""
+                if verdict == "fail":
+                    # Twice, like every failure a change is left out for; once and not again tells nothing.
+                    return cand["id"] if _run_sync_gate(wt_site, wt_app, repo_k, rel_k)[0] == "fail" else ""
+            return ""
+        for cand in rev_entries:
             _run(["merge", "--abort"], wt_site, check=False)
             _run(["merge", "--abort"], wt_app, check=False)
-            _run(["reset", "--hard", "-q", f"{RL.REMOTE}/main"], wt_site, check=True)
-            _run(["reset", "--hard", "-q", f"{RL.REMOTE}/main"], wt_app, check=True)
+            _run(["-c", "core.autocrlf=false", "reset", "--hard", "-q", f"{RL.REMOTE}/main"], wt_site, check=True)
+            _run(["-c", "core.autocrlf=false", "reset", "--hard", "-q", f"{RL.REMOTE}/main"], wt_app, check=True)
             ok, _why, _br, _am = _merge_entry(wt_site, wt_app, cand, base_ver, [])
             if not ok:
                 return ""  # it does not merge alone here (another base version, a slow compile): the gate judged nothing
@@ -5948,4 +6260,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--wsl-merge-worker":
+        sys.exit(_wsl_merge_worker_main(sys.argv[2], sys.argv[3]))
     sys.exit(main())

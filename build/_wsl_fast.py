@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 
 DISTRO_NAME = "THEO-Linux"
 MIN_SCHEMA_VERSION = 2
@@ -62,6 +63,47 @@ _WRAPPER_SH = (
 
 
 _WRAPPER_B64 = base64.b64encode(_WRAPPER_SH.encode("utf-8")).decode("ascii")
+
+_JSON_WRAPPER_SH = (
+    'SCRIPT="$1"\n'
+    'WORKER_FLAG="$2"\n'
+    'if [ ! -f "$SCRIPT" ] || ! command -v node >/dev/null 2>&1; then exit 194; fi\n'
+    'RUN_TMP="$(mktemp -d /tmp/theo-wsl-merge.XXXXXX)"\n'
+    'CHILD_PID=""\n'
+    'WATCH_PID=""\n'
+    "exec 3<&0\n"
+    "cleanup() {\n"
+    '  if [ -n "$WATCH_PID" ]; then kill "$WATCH_PID" 2>/dev/null || true; fi\n'
+    '  if [ -n "$CHILD_PID" ]; then\n'
+    '    kill -TERM "$CHILD_PID" 2>/dev/null || true\n'
+    "    sleep 0.2\n"
+    '    kill -KILL "$CHILD_PID" 2>/dev/null || true\n'
+    "  fi\n"
+    '  exec 3<&- 2>/dev/null || true\n'
+    '  rm -rf "$RUN_TMP"\n'
+    "}\n"
+    "trap cleanup EXIT INT TERM HUP\n"
+    "IFS= read -r PAYLOAD_B64 <&3 || exit 194\n"
+    'printf "%s" "$PAYLOAD_B64" | base64 -d > "$RUN_TMP/in.json" || exit 194\n'
+    'TMPDIR="$RUN_TMP" TEMP="$RUN_TMP" TMP="$RUN_TMP" '
+    'PYTHONDONTWRITEBYTECODE=1 PYTHONIOENCODING=utf-8 THEO_WSL_INNER=1 '
+    'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" '
+    'python3 -u "$SCRIPT" "$WORKER_FLAG" "$RUN_TMP/in.json" "$RUN_TMP/out.json" </dev/null >&2 &\n'
+    "CHILD_PID=$!\n"
+    '( cat <&3 >/dev/null 2>&1 || true; kill -TERM "$CHILD_PID" 2>/dev/null || true ) &\n'
+    "WATCH_PID=$!\n"
+    "set +e\n"
+    'wait "$CHILD_PID"\n'
+    "RC=$?\n"
+    'CHILD_PID=""\n'
+    "set -e\n"
+    'if [ "$RC" -eq 0 ] && [ -f "$RUN_TMP/out.json" ]; then\n'
+    '  cat "$RUN_TMP/out.json"\n'
+    "fi\n"
+    'exit "$RC"\n'
+)
+
+_JSON_WRAPPER_B64 = base64.b64encode(_JSON_WRAPPER_SH.encode("utf-8")).decode("ascii")
 
 
 def win_to_wsl_path(raw: str | os.PathLike[str]) -> str | None:
@@ -192,3 +234,152 @@ def maybe_reexec_in_wsl(
             raise SystemExit("THEO-Linux WSL2 runner unavailable (script unreachable inside WSL2)")
         return
     raise SystemExit(rc)
+
+
+def wsl_fast_enabled(home_dir: pathlib.Path | None = None) -> bool:
+    """True when on Windows outside WSL2, THEO_WSL_FAST is not off, and THEO-Linux + wsl.exe are ready."""
+    if sys.platform != "win32" or os.environ.get("THEO_WSL_INNER") == "1":
+        return False
+    mode = (os.environ.get("THEO_WSL_FAST") or "").strip().lower()
+    if mode in ("0", "false", "off", "no"):
+        return False
+    wsl_exe = shutil.which("wsl.exe") or shutil.which("wsl")
+    return bool(wsl_exe and is_theo_linux_ready(home_dir))
+
+
+def run_python_json_in_wsl(
+    script_file: str | os.PathLike[str],
+    worker_flag: str,
+    payload: dict,
+    *,
+    timeout_s: int = 300,
+    home_dir: pathlib.Path | None = None,
+) -> dict | None:
+    """Invoke a Python JSON worker inside THEO-Linux /tmp, returning parsed dict or None on fallback."""
+    if sys.platform != "win32" or os.environ.get("THEO_WSL_INNER") == "1":
+        return None
+    mode = (os.environ.get("THEO_WSL_FAST") or "").strip().lower()
+    if mode in ("0", "false", "off", "no"):
+        return None
+    require = mode == "require"
+
+    wsl_exe = shutil.which("wsl.exe") or shutil.which("wsl")
+    wsl_script = win_to_wsl_path(script_file)
+    if not is_theo_linux_ready(home_dir) or not wsl_exe or not wsl_script:
+        if require:
+            raise SystemExit("THEO-Linux WSL2 runner unavailable")
+        return None
+
+    env = dict(os.environ)
+    env["WSL_UTF8"] = "1"
+    env.pop("WSLENV", None)
+    payload_b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")) + b"\n"
+
+    proc = subprocess.Popen(
+        [
+            wsl_exe,
+            "-d",
+            DISTRO_NAME,
+            "-u",
+            "theo",
+            "--",
+            "bash",
+            "-c",
+            f"source <(printf %s {_JSON_WRAPPER_B64} | base64 -d)",
+            "_",
+            wsl_script,
+            worker_flag,
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _drain(stream, bucket: list[bytes]) -> None:
+        try:
+            data = stream.read()
+            if data:
+                bucket.append(data)
+        except OSError:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    rc: int | None = None
+    timed_out = False
+    try:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(payload_b64)
+                proc.stdin.flush()
+            except OSError:
+                pass
+        rc = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    except KeyboardInterrupt:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        raise SystemExit(130)
+    finally:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        for st in (proc.stdout, proc.stderr):
+            try:
+                if st:
+                    st.close()
+            except OSError:
+                pass
+
+    if timed_out:
+        if require:
+            raise SystemExit(f"THEO-Linux WSL2 JSON worker timed out after {timeout_s}s")
+        return None
+    if rc != 0:
+        if require:
+            err_tail = b"".join(err_chunks).decode("utf-8", errors="replace").strip()[-300:]
+            raise SystemExit(f"THEO-Linux WSL2 JSON worker failed (rc={rc}): {err_tail}")
+        return None
+
+    raw_out = b"".join(out_chunks).decode("utf-8", errors="replace").strip()
+    if not raw_out:
+        if require:
+            raise SystemExit("THEO-Linux WSL2 JSON worker returned empty output")
+        return None
+    try:
+        doc = json.loads(raw_out)
+    except ValueError as exc:
+        if require:
+            raise SystemExit(f"THEO-Linux WSL2 JSON worker returned invalid JSON: {exc}") from None
+        return None
+    return doc if isinstance(doc, dict) else None
