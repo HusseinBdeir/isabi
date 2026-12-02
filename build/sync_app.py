@@ -169,6 +169,8 @@ RELEASE_GATES = [
     ("isabi", "build/verify_att_capture_edge.mjs", "node"),  # Edge: who uses the attendance machine keeps its own clock on the business entry; company-scoped
     ("isabi-app", "build/verify_att_capture_local.py", "python"),  # server.py: the same own-clock rule for who uses the attendance machine
     ("isabi-app", "build/verify_att_machine_or_hand.mjs", "node"),  # Who Uses the Machine: by-hand punches make no row, rows leave / come back, preview = apply, sync, EN/AR/FR
+    ("isabi-app", "build/verify_horizon_and_baseline_guard.py", "python"),  # bidirectional SharePoint baseline split-brain guard + dynamic 2027+ period_bounds_for
+    ("isabi-app", "build/verify_2027_horizon.mjs", "node"),  # dynamic 2027+ reporting horizon across 6 industries, statements 14/16, pbi_pages & EN/AR/FR labels
 ]
 
 
