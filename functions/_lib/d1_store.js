@@ -401,7 +401,7 @@ export function capMinShellVerForRead(doc, ceiling = DEPLOYED_SHELL_VER) {
   return doc;
 }
 
-const LEGACY_PURGED_ENTRY_RE = /^[a-z_]+:(?:(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)\d+|wbmalf-wtc-\d+|wbrecur-(?:wtc|bbc)-\d+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-\d+)(?:-i\d+)?(?:@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)?|(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)_[0-9a-f]{10,16}|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-[0-9a-f]{8,16})(?:-i\d+)?@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)$/;
+const LEGACY_PURGED_ENTRY_RE = /^[a-z_]+:(?:(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)\d+|wbmalf-wtc-\d+|wbrecur-(?:wtc|bbc)-\d+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-\d+)(?:-i\d+)?(?:@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)?|(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)_[0-9a-f]{10,16}|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|sal|set|rec|rcp|ln|ls|ext|cv)-[0-9a-f]{8,16})(?:-i\d+)?@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)$/;
 
 function _purgeStampMs(s) {
   const v = String(s || '').trim();
@@ -514,7 +514,7 @@ const CANON_COMPANY_MAP = {
   'bdeir insurance brokerage': 'Insurance Company'
 };
 
-const POS_SEED_ID_RE = /^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)(?:\d+|_[0-9a-f]{10,16})|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-(?:\d+|[0-9a-f]{8,16}))(?:-i\d+)?$/;
+const POS_SEED_ID_RE = /^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)(?:\d+|_[0-9a-f]{10,16})|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+|dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|sal|set|rec|rcp|ln|ls|ext|cv)-(?:\d+|[0-9a-f]{8,16}))(?:-i\d+)?$/;
 const LEGACY_POS_SEED_ID_RE = /^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)\d+|wbmalf-wtc-\d+|wbrecur-(?:wtc|bbc)-\d+|dv-(?:hld|ins)-(?:exp|sal|set|rec)-\d+)(?:-i\d+)?$/;
 
 export function canonicalizeCompanyName(raw) {
@@ -10830,6 +10830,9 @@ function scopeStoreDocForSession(docObj, session) {
       const rid = base.slice(base.indexOf(':') + 1);
       if (rid.startsWith('dv-hld-')) return canAccessCompany(session, 'Bdeir Holding');
       if (rid.startsWith('dv-ins-')) return canAccessCompany(session, 'Insurance Company');
+      if (rid.startsWith('dv-trd-ka-')) return canAccessCompany(session, 'Korri Auto');
+      if (rid.startsWith('dv-trd-sh-')) return canAccessCompany(session, 'Shacman');
+      if (rid.startsWith('dv-trd-')) return canAccessCompany(session, 'Korri Auto') || canAccessCompany(session, 'Shacman');
       if (rid.startsWith('wbmalf-wtc-') || rid.startsWith('wbrecur-wtc-')) return canAccessCompany(session, 'WTC');
       if (rid.startsWith('wbrecur-bbc-')) return canAccessCompany(session, 'BBConstruction');
       return canMfg;

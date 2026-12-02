@@ -307,7 +307,7 @@ _LEGACY_POS_D1_RE = re.compile(
 _SEED_TX_D1_RE = re.compile(
     r"^(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)(?:\d+|_[0-9a-f]{10,16})"
     r"|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+"
-    r"|dv-(?:hld|ins)-(?:exp|sal|set|rec)-(?:\d+|[0-9a-f]{8,16}))(?:-i\d+)?$"
+    r"|dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|sal|set|rec|rcp|ln|ls|ext|cv)-(?:\d+|[0-9a-f]{8,16}))(?:-i\d+)?$"
 )
 _LEGACY_PURGED_ENTRY_D1_RE = re.compile(
     r"^[a-z_]+:(?:(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)\d+"
@@ -316,7 +316,7 @@ _LEGACY_PURGED_ENTRY_D1_RE = re.compile(
     r"(?:@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)?"
     r"|(?:(?:st|rp|fi|ex|exi|oil|rc|sp|sa|at|em|ls|cv|dt)_[0-9a-f]{10,16}"
     r"|wbmalf-[a-z0-9-]+|wbrecur-[a-z0-9-]+"
-    r"|dv-(?:hld|ins)-(?:exp|sal|set|rec)-[0-9a-f]{8,16})(?:-i\d+)?"
+    r"|dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|sal|set|rec|rcp|ln|ls|ext|cv)-[0-9a-f]{8,16})(?:-i\d+)?"
     r"@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)$"
 )
 _TRUSTED_BARE_PURGE_D1_RE = re.compile(r"^[a-z_]+:[A-Za-z0-9_.:-]+$")
@@ -2138,7 +2138,7 @@ def collect_target_rows(
             _legacy_pos_re = _LEGACY_POS_D1_RE
             _seed_tx_re = _SEED_TX_D1_RE
             _stable_exp_child_re = re.compile(
-                r"^(?:ex_[0-9a-f]{10,16}|dv-(?:hld|ins)-(?:exp|rec)-[0-9a-f]{8,16}|wbrecur-(?:wtc|bbc)-[0-9a-f]{8,16})-i\d+$"
+                r"^(?:ex_[0-9a-f]{10,16}|dv-(?:hld|ins|trd-(?:ka|sh))-(?:exp|rec)-[0-9a-f]{8,16}|wbrecur-(?:wtc|bbc)-[0-9a-f]{8,16})-i\d+$"
             )
             _fallback_nm_re = re.compile(r"^(?:(?:ST|RP|FI|AT)-\d+|(?:EXP|SET|REC)-(?:INS|HLD)-\d+)$")
 
