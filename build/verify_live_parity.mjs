@@ -98,7 +98,9 @@ const RETIRED_RELEASE_ANCHORS = new Set([
   // v19.6.485 Attendance & OT Policy streamline: retired policy-level & legacy Tab 3 grace inputs (Work Shifts own baseline grace)
   'ssmEarlyGraceInput', 'pgmGrace', 'pgmEarlyGrace',
   // v19.6.489 Policy & Perks Studio: retired shift-owned grace controls (IN/OUT grace is exclusively Policy-owned)
-  'ssmResetShiftGraceBtn', 'stmExcGrace', 'stmExcEarlyGrace'
+  'ssmResetShiftGraceBtn', 'stmExcGrace', 'stmExcEarlyGrace',
+  // Unified Sites table on #raw: retired duplicate #sitesPanel into #rawSiteBalPanel
+  'sitesPanel'
 ]);
 
 const NON_VISUAL_DOM_IDS = new Set([
