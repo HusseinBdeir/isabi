@@ -35,6 +35,7 @@ os.environ[RB.GSA.SET_ASIDE_PATH_ENV] = os.path.join(tempfile.gettempdir(), f"is
 # stores, like the preflight's throwaway trees, are under the temp folder, never this PC's own.
 os.environ[RB.TICKETS_ENV] = "off"
 os.environ[RB.PASSES_ENV] = "off"
+os.environ[RB.RELEASE_LOG_ENV] = "off"
 _STORES = tempfile.mkdtemp(prefix="isabi-release-stores-")
 os.environ[RB.PASS_DIR_ENV] = os.path.join(_STORES, "passes")
 os.environ[RB.TICKET_DIR_ENV] = os.path.join(_STORES, "tickets")
@@ -185,7 +186,7 @@ def is_ancestor(repo: pathlib.Path, sha: str, ref: str = "HEAD") -> bool:
 
 def main() -> int:  # noqa: PLR0915
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-release-batch-"))
-    saved = {k: os.environ.get(k) for k in ("ISABI_RELEASE_LOCK", NOW, LIVE, RB.NO_KEEPALIVE_ENV, *IDENT)}
+    saved = {k: os.environ.get(k) for k in ("ISABI_RELEASE_LOCK", NOW, LIVE, RB.NO_KEEPALIVE_ENV, RB.RELEASE_LOG_ENV, *IDENT)}
     os.environ.pop("ISABI_RELEASE_LOCK", None)
     os.environ[RB.NO_KEEPALIVE_ENV] = "1"
     os.environ.update(IDENT)
@@ -1733,6 +1734,200 @@ def main() -> int:  # noqa: PLR0915
         check(st_no_opt[0] == "DONE" and len(lead_spawns) == 1 and entry(A, eStOwner["id"]).get("state") == "shipped",
               "drive ships quiet pushed entries past 3h without requiring --stopped-sessions")
         quiet(RB.leave, B, eStOwner["id"])
+
+        # Canonical batch release-log writing at done(), --log-note validation, and _release_log.mjs parity
+        log_tmp = tmp / "rellog"
+        log_tmp.mkdir()
+        rel_log_lf = log_tmp / "ISABICommandReleasesReference.md"
+        base_rel_header = "# ISABI Releases\n\n## v19.6.484 onward\n\n- **v19.6.100 Base (`0000000`, 2026-11-12):** seed.\n"
+        rel_log_lf.write_bytes(base_rel_header.encode("utf-8"))
+        os.environ[RB.RELEASE_LOG_ENV] = str(rel_log_lf)
+
+        # Validation rejects missing #id, non-route unconditional #id, and oversized --log-note across join, preflight, and ship
+        feature(appA, "wt/log_bad_id", {"index.html": INDEX + '<div id="realModal"></div>\n', "js/app.js": APP_JS})
+        _, err_missing = raises(RB.join, A, holder="session LA", summary="bad id", app_branch="wt/log_bad_id",
+                                log_note="uses `#ghostMissingId:conditional`")
+        _, err_uncond = raises(RB.join, A, holder="session LA", summary="uncond modal", app_branch="wt/log_bad_id",
+                               log_note="uses `#realModal`")
+        _, err_big = raises(RB.join, A, holder="session LA", summary="too big", app_branch="wt/log_bad_id",
+                            log_note="x" * (RB.MAX_LOG_NOTE_BYTES + 10))
+        _, err_pf = raises(RB.preflight, A, holder="session LA", summary="pf bad id", app_branch="wt/log_bad_id",
+                           log_note="uses `#ghostMissingId:conditional`")
+        _, err_ship = raises(RB.ship, A, holder="session LA", summary="ship uncond", app_branch="wt/log_bad_id",
+                             log_note="uses `#realModal`", wait_s=0)
+        check("unknown id" in err_missing.lower() or "not in the web bundle" in err_missing,
+              "join --log-note rejects #id absent from the branch web bundle")
+        check(":conditional" in err_uncond,
+              "join --log-note rejects unconditional non-route #id")
+        check("exceeds" in err_big.lower(),
+              "join --log-note rejects notes above MAX_LOG_NOTE_BYTES")
+        check("not in the web bundle" in err_pf and ":conditional" in err_ship and not RL.read_remote_lock(A)[0],
+              "preflight and ship reject bad/unconditional --log-note anchors before running suites or taking the lock")
+
+        # Idempotent re-join updates logNote; 1-change shell batch writes single canonical line (<=2200 B)
+        eL1 = quiet(RB.join, A, holder="session LA", summary="modal feature", app_branch="wt/log_bad_id",
+                    log_note="initial `#realModal:conditional`")
+        tick()
+        eL1b = quiet(RB.join, A, holder="session LA", summary="modal feature", app_branch="wt/log_bad_id",
+                     log_note="updated `#realModal:conditional` with colour `#B0244A` — arrow → note")
+        check(eL1b["id"] == eL1["id"] and eL1b.get("logNote") == "updated `#realModal:conditional` with colour `#B0244A` - arrow to note",
+              "idempotent re-join normalizes punctuation, skips hex colours, and updates logNote")
+        quiet(RB.take, A, holder="session LA")
+        vL1 = release_as_leader(A)
+        bL1 = quiet(RB.done, A)
+        txtL1 = rel_log_lf.read_bytes().decode("utf-8")
+        first_entry_L1 = next((l for l in txtL1.splitlines() if l.startswith(f"- **v{vL1} ")), "")
+        check(
+            bL1.get("releaseLogWritten") is True
+            and entry(A, eL1["id"]).get("releaseLogWritten") is True
+            and bool(first_entry_L1)
+            and "`#realModal:conditional`" in first_entry_L1
+            and len(first_entry_L1.encode("utf-8")) <= RB.MAX_RELEASE_LOG_LINE_BYTES
+            and "\u2014" not in first_entry_L1
+            and "\u2192" not in first_entry_L1,
+            "done writes 1-line canonical release-log entry and stamps releaseLogWritten on entry",
+        )
+        # Idempotency check if _write_batch_release_log runs twice for same site_tip
+        before_idem = rel_log_lf.read_bytes()
+        site_tip_L1 = git(A, "rev-parse", "origin/main")
+        app_tip_L1 = git(appA, "rev-parse", "origin/main")
+        check(
+            RB._write_batch_release_log(A, appA, bL1, bL1["entries"], shell=vL1, site_tip=site_tip_L1, app_tip=app_tip_L1, quiet=True) is True
+            and rel_log_lf.read_bytes() == before_idem,
+            "_write_batch_release_log is idempotent for the same commit/version",
+        )
+        quiet(RB.leave, A, eL1["id"])
+
+        # 3-change shell batch writes header + 3 indented sub-bullets, demotes legacy bad #id, preserves CRLF, passes verify_release_log_sync.mjs
+        rel_log_crlf = log_tmp / "ISABICommandReleasesReference_crlf.md"
+        rel_log_crlf.write_bytes(base_rel_header.replace("\n", "\r\n").encode("utf-8"))
+        os.environ[RB.RELEASE_LOG_ENV] = str(rel_log_crlf)
+        feature(appA, "wt/log_m1", {"index.html": INDEX + '<div data-view="m1View"></div><div id="m1Modal"></div>\n', "js/m1.js": "m1\n"})
+        feature(appB, "wt/log_m2", {"js/m2.js": "const legacyModal = 'legacyModal';\n"})
+        feature(A, "wt/log_m3", {"functions/m3.js": "m3\n"})
+        tick()
+        em1 = quiet(RB.join, A, holder="claude-11111111", summary="first `#m1View` change", app_branch="wt/log_m1",
+                    log_note="opens `#m1Modal:conditional`")
+        tick()
+        em2 = quiet(RB.join, B, holder="agy-22222222", summary="second legacy summary", app_branch="wt/log_m2",
+                    gates=["isabi-app: node build/verify_b.mjs"] if (appB / "build" / "verify_b.mjs").exists() else [])
+        RB._set_fields(B, em2["id"], {"summary": "legacy `#staleBadId` and `#legacyModal`"})
+        tick()
+        em3 = quiet(RB.join, A, holder="claude-33333333", summary="third site helper", site_branch="wt/log_m3")
+        quiet(RB.take, A, holder="claude-11111111")
+        vM3 = release_as_leader(A)
+        bM3 = quiet(RB.done, A)
+        rawM3 = rel_log_crlf.read_bytes()
+        txtM3 = rawM3.decode("utf-8")
+        linesM3 = txtM3.split("\r\n")
+        sync_gate_res = subprocess.run(
+            ["node", str(BUILD / "verify_release_log_sync.mjs")],
+            cwd=str(BUILD.parent),
+            env={**os.environ, "THEO_RELEASE_LOG": str(rel_log_crlf)},
+            capture_output=True,
+            text=True,
+        )
+        hdrM3 = next((l for l in linesM3 if l.startswith(f"- **v{vM3} Batch of 3 ")), "")
+        check(
+            bM3.get("releaseLogWritten") is True
+            and all(entry(A, eid).get("releaseLogWritten") is True for eid in (em1["id"], em2["id"], em3["id"]))
+            and b"\n" not in rawM3.replace(b"\r\n", b"")
+            and bool(hdrM3)
+            and sum(1 for l in linesM3 if l.startswith("  - **")) == 3
+            and "`#m1View`" in txtM3
+            and "`#m1Modal:conditional`" in txtM3
+            and "`#staleBadId`" not in txtM3
+            and "`staleBadId`" in hdrM3
+            and "`staleBadId`" in txtM3
+            and "`#legacyModal`" not in hdrM3
+            and "`#legacyModal:conditional`" in hdrM3
+            and "`#legacyModal:conditional`" in txtM3
+            and all(len(l.encode("utf-8")) <= RB.MAX_RELEASE_LOG_LINE_BYTES for l in linesM3)
+            and sync_gate_res.returncode == 0,
+            "3-change batch writes header + 3 sub-bullets, sanitizes legacy #id and unconditional #id in header+child, preserves CRLF, and passes verify_release_log_sync.mjs",
+        )
+        quiet(RB.leave, A, em1["id"])
+        quiet(RB.leave, B, em2["id"])
+        quiet(RB.leave, A, em3["id"])
+
+        # Site-only batch + missing log path fallback leaves releaseLogWritten unset and releases lock
+        feature(A, "wt/log_site_only", {"functions/rlog_so.js": "rlog_so\n"})
+        tick()
+        es1 = quiet(RB.join, A, holder="session SO", summary="site-only helper", site_branch="wt/log_site_only")
+        quiet(RB.take, A, holder="session SO")
+        git(A, "commit", "--allow-empty", "-q", "-m", "site-only deploy")
+        quiet(RL.claim_deploy, A, git(A, "rev-parse", "HEAD"), "site-only")
+        git(A, "push", "-q", "origin", "HEAD:main")
+        bs1 = quiet(RB.done, A)
+        check(
+            bs1.get("releaseLogWritten") is True
+            and "Site / release update, no shell change" in rel_log_crlf.read_text(encoding="utf-8"),
+            "site-only batch writes no-shell-change canonical release-log entry",
+        )
+        quiet(RB.leave, A, es1["id"])
+
+        os.environ[RB.RELEASE_LOG_ENV] = str(log_tmp / "does-not-exist.md")
+        feature(A, "wt/log_missing_file", {"functions/rlog_mf.js": "rlog_mf\n"})
+        tick()
+        emiss = quiet(RB.join, A, holder="session MF", summary="missing log file", site_branch="wt/log_missing_file")
+        quiet(RB.take, A, holder="session MF")
+        git(A, "commit", "--allow-empty", "-q", "-m", "missing log deploy")
+        quiet(RL.claim_deploy, A, git(A, "rev-parse", "HEAD"), "missing log")
+        git(A, "push", "-q", "origin", "HEAD:main")
+        bmiss = quiet(RB.done, A)
+        check(
+            bmiss.get("releaseLogWritten") is False
+            and entry(A, emiss["id"]).get("releaseLogWritten") is None
+            and not RL.read_remote_lock(A)[0],
+            "missing release-log file falls back gracefully (releaseLogWritten False, lock released)",
+        )
+        quiet(RB.leave, A, emiss["id"])
+
+        # Bad UTF-8 bytes in release log and git/bundle inspection BatchError in done() both fall back non-throwing and free lock
+        bad_utf8_log = log_tmp / "bad_utf8.md"
+        bad_utf8_log.write_bytes(b"# Releases\n\xff\xfe\n")
+        os.environ[RB.RELEASE_LOG_ENV] = str(bad_utf8_log)
+        feature(A, "wt/log_bad_utf8", {"functions/rlog_bu.js": "rlog_bu\n"})
+        tick()
+        ebu = quiet(RB.join, A, holder="session BU", summary="bad utf8 fallback", site_branch="wt/log_bad_utf8")
+        quiet(RB.take, A, holder="session BU")
+        git(A, "commit", "--allow-empty", "-q", "-m", "bad utf8 deploy")
+        quiet(RL.claim_deploy, A, git(A, "rev-parse", "HEAD"), "bad utf8")
+        git(A, "push", "-q", "origin", "HEAD:main")
+        bbu = quiet(RB.done, A)
+        check(
+            bbu.get("releaseLogWritten") is False
+            and entry(A, ebu["id"]).get("state") == "shipped"
+            and entry(A, ebu["id"]).get("releaseLogWritten") is None
+            and not RL.read_remote_lock(A)[0],
+            "bad UTF-8 bytes in release log fall back non-throwing at done() and release lock",
+        )
+        quiet(RB.leave, A, ebu["id"])
+
+        os.environ[RB.RELEASE_LOG_ENV] = str(rel_log_lf)
+        feature(A, "wt/log_git_err", {"functions/rlog_ge.js": "rlog_ge\n"})
+        tick()
+        ege = quiet(RB.join, A, holder="session GE", summary="git err fallback", site_branch="wt/log_git_err")
+        RB._set_fields(A, ege["id"], {"summary": "legacy `#someId` with git err"})
+        quiet(RB.take, A, holder="session GE")
+        git(A, "commit", "--allow-empty", "-q", "-m", "git err deploy")
+        quiet(RL.claim_deploy, A, git(A, "rev-parse", "HEAD"), "git err")
+        git(A, "push", "-q", "origin", "HEAD:main")
+        orig_tokens_fn = RB._web_bundle_tokens_and_routes
+        RB._web_bundle_tokens_and_routes = lambda *a, **k: (_ for _ in ()).throw(RB.BatchError("simulated git failure"))
+        try:
+            bge = quiet(RB.done, A)
+        finally:
+            RB._web_bundle_tokens_and_routes = orig_tokens_fn
+        check(
+            bge.get("releaseLogWritten") is False
+            and entry(A, ege["id"]).get("state") == "shipped"
+            and entry(A, ege["id"]).get("releaseLogWritten") is None
+            and not RL.read_remote_lock(A)[0],
+            "BatchError during bundle inspection in done() falls back non-throwing and releases lock",
+        )
+        quiet(RB.leave, A, ege["id"])
+        os.environ[RB.RELEASE_LOG_ENV] = "off"
     finally:
         for k, v in saved.items():
             if v is None:

@@ -33,7 +33,7 @@ import verify_release_batch as V  # noqa: E402
 
 check, git, tick, quiet, raises, put, text = V.check, V.git, V.tick, V.quiet, V.raises, V.put, V.text
 ENV_KEYS = ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.BATCH_LOG_ENV,
-            RB.LEAD_RESULT_ENV, RB.SYNC_TELEMETRY_ENV, V.NOW, V.LIVE, *V.IDENT)
+            RB.LEAD_RESULT_ENV, RB.SYNC_TELEMETRY_ENV, RB.RELEASE_LOG_ENV, V.NOW, V.LIVE, *V.IDENT)
 
 
 def ids(batch: dict, key: str = "entries") -> list[str]:
@@ -55,6 +55,7 @@ def main() -> int:  # noqa: PLR0915
         os.environ.pop(k, None)
     os.environ.update(V.IDENT)
     os.environ[V.LIVE] = "19.6.100"
+    os.environ[RB.RELEASE_LOG_ENV] = "off"
     batch_log = tmp / "batches.log"
     os.environ[RB.BATCH_LOG_ENV] = str(batch_log)
     real_exec, real_spawn, real_sleep, real_mono = RB._lead_exec, RB._spawn_lead, RB._sleep, RB._mono
