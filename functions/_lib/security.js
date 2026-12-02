@@ -24,7 +24,7 @@ function b64UrlDecode(str) {
   return out;
 }
 
-function resolveEdgeJwtSecret(env) {
+export function resolveEdgeJwtSecret(env) {
   const configured = env && typeof env.ISABI_JWT_SECRET === 'string' ? env.ISABI_JWT_SECRET.trim() : '';
   if (configured.length >= 16) return configured;
   if (env && String(env.ISABI_ALLOW_DEV_SECRET || '') === '1') {

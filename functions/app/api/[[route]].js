@@ -54,6 +54,7 @@ import { handleResolveMapLink } from '../../_lib/map_link.js';
 import { handleDayClosePush } from '../../_lib/web_push.js';
 import { handlePushApi } from '../../_lib/approval_push.js';
 import { handlePasskeysApi } from '../../_lib/webauthn.js';
+import { handleTotpApi } from '../../_lib/totp.js';
 import {
   applyEdgeCors,
   canAccessCompany,
@@ -186,7 +187,7 @@ async function routeAppApi(context) {
 
   const bodyLimit = (subPath === '/map-places' || subPath === '/map-route' || subPath === '/map-usage' || subPath === '/resolve-map-link')
     ? 4096
-    : (subPath === '/geo/gate-suggestions'
+    : (subPath === '/geo/gate-suggestions' || subPath === '/auth/totp'
       ? 16384
       : (subPath === '/auth/passkeys'
         ? 65536
@@ -218,6 +219,23 @@ async function routeAppApi(context) {
       return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
     }
     return handlePasskeysApi(request, env, session, body, url);
+  }
+  if (subPath === '/auth/totp') {
+    if (request.method !== 'POST') {
+      return jsonResponse({ ok: false, error: 'POST required.' }, 405);
+    }
+    if (parseError) {
+      return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+    }
+    const act = String((body && body.action) || '').trim().toLowerCase();
+    if (act !== 'login' && !session) {
+      return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
+    }
+    const totpRes = await handleTotpApi(request, env, session, body, url);
+    if (act === 'login' && totpRes.status === 200 && session) {
+      evictCachedMapSession(session);
+    }
+    return totpRes;
   }
   if (subPath === '/auth/logout' && request.method === 'POST') {
     evictCachedMapSession(session || rawSession);
