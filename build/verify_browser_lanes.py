@@ -215,12 +215,16 @@ def _run_node_slot_tests(tmp: pathlib.Path, node_exe: str, node_env: dict[str, s
 
     # 2b. on_wait_tick + leader priority when outer lock is held by a non-leader
     ext_ready = tmp / f"ext-ready-{tag}"
+    ext_release = tmp / f"ext-release-{tag}"
     ext_code = (
         f"import {{ acquireBrowserSlot }} from {json.dumps(slot_mjs.resolve().as_uri())};\n"
         f"import fs from 'node:fs';\n"
-        f"const slot = await acquireBrowserSlot({{ label: 'blocker', pollMs: 20, waitMs: 10000 }});\n"
+        f"const slot = await acquireBrowserSlot({{ label: 'blocker', pollMs: 20, waitMs: 15000 }});\n"
         f"fs.writeFileSync({json.dumps(str(ext_ready))}, '1');\n"
-        f"await new Promise(r => setTimeout(r, 900));\n"
+        f"const releaseDeadline = Date.now() + 12000;\n"
+        f"while (!fs.existsSync({json.dumps(str(ext_release))}) && Date.now() < releaseDeadline) {{\n"
+        f"  await new Promise(r => setTimeout(r, 25));\n"
+        f"}}\n"
         f"slot.releaseSync();\n"
     )
     ext_proc = subprocess.Popen(
@@ -228,21 +232,37 @@ def _run_node_slot_tests(tmp: pathlib.Path, node_exe: str, node_env: dict[str, s
         cwd=str(tmp), env=base, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
     )
     try:
-        for _ in range(100):
+        for _ in range(400):
             if ext_ready.is_file():
                 break
-            time.sleep(0.03)
+            time.sleep(0.025)
+        check(ext_ready.is_file(), f"2b-{tag} external blocker acquired outer lock")
         ticks = [0]
         logs_seen: list[str] = []
+
+        def _on_holder_log(ln: str) -> None:
+            logs_seen.append(ln)
+            if "Waiting for active browser suite" in ln and not ext_release.exists():
+                try:
+                    ext_release.write_text("1", encoding="utf-8")
+                except OSError:
+                    pass
+
         leader_env = {**base, "ISABI_BROWSER_SLOT_PRIORITY": "leader", "ISABI_RELEASE_HOLDER": "driver"}
         with BL.hold_browser_lanes(
             tmp, lanes=2, label=f"leader-pool-{tag}", base_env=leader_env,
             on_wait_tick=lambda: ticks.__setitem__(0, ticks[0] + 1),
-            log_fn=logs_seen.append, slot_mjs_override=slot_mjs, node_runtime_fn=lambda: (node_exe, node_env),
+            log_fn=_on_holder_log, slot_mjs_override=slot_mjs, node_runtime_fn=lambda: (node_exe, node_env),
         ) as pool2:
+            check(ext_release.is_file(), f"2b-{tag} deterministic blocker release signal triggered")
             check(pool2.active and ticks[0] >= 1, f"2b-{tag} on_wait_tick fired while waiting for outer lock", f"ticks={ticks[0]}")
             check(any("Waiting for active browser suite" in ln for ln in logs_seen), f"2b-{tag} waiting log forwarded from holder", repr(logs_seen))
     finally:
+        try:
+            if not ext_release.exists():
+                ext_release.write_text("1", encoding="utf-8")
+        except OSError:
+            pass
         ext_proc.wait(timeout=15)
 
     # 2c. Holder crash mid-pool falls back cleanly to {} (outer lock) rather than leaving child unserialized
@@ -796,7 +816,8 @@ def main() -> int:
             ci_fixture = tmp / "fallback_browser_slot.mjs"
             ci_fixture.write_text(_FALLBACK_SLOT_MJS, encoding="utf-8")
             _run_node_slot_tests(tmp, node_exe, node_env, ci_fixture, "ci")
-            real_slot_mjs = BUILD.parent.parent / "isabi-app" / "build" / "_browser_slot.mjs"
+            app_src = os.environ.get("ISABI_APP_SRC", "").strip()
+            real_slot_mjs = (pathlib.Path(app_src) / "build" / "_browser_slot.mjs") if app_src else (BUILD.parent.parent / "isabi-app" / "build" / "_browser_slot.mjs")
             if real_slot_mjs.is_file():
                 _run_node_slot_tests(tmp, node_exe, node_env, real_slot_mjs, "real")
 

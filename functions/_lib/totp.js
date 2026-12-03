@@ -78,7 +78,10 @@ const CROSS_ORIGIN_PUSH_ACTIONS = new Set([
   'push_vapid',
   'push_register',
   'push_pending',
-  'push_respond'
+  'push_respond',
+  'push_device_status',
+  'push_device_test',
+  'push_device_clear'
 ]);
 const DUMMY_TOTP_SECRET = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
 
@@ -285,6 +288,7 @@ export async function ensureTotpSchema(db) {
          auth TEXT NOT NULL,
          label TEXT NOT NULL DEFAULT '',
          updated_at TEXT NOT NULL DEFAULT '',
+         last_push_at TEXT NOT NULL DEFAULT '',
          PRIMARY KEY (user_id, device_id)
        )`
     ),
@@ -311,6 +315,9 @@ export async function ensureTotpSchema(db) {
        )`
     )
   ]);
+  try {
+    await db.prepare("ALTER TABLE user_totp_push ADD COLUMN last_push_at TEXT NOT NULL DEFAULT ''").run();
+  } catch (_) {}
   _totpSchemaDbs.add(db);
 }
 
@@ -352,23 +359,38 @@ export async function attachUserTotpMeta(db, hydratedRows, callerSession) {
   if (!db || !Array.isArray(hydratedRows) || !hydratedRows.length) return hydratedRows;
   try {
     await ensureTotpSchema(db);
-    const res = await db.prepare('SELECT user_id, created_at, last_used_at FROM user_totp').all();
+    const [res, pushRes] = await Promise.all([
+      db.prepare('SELECT user_id, created_at, last_used_at FROM user_totp').all(),
+      db.prepare(
+        "SELECT user_id, COUNT(*) AS cnt, MAX(CASE WHEN last_push_at != '' THEN last_push_at ELSE NULL END) AS last_push_at FROM user_totp_push GROUP BY user_id"
+      ).all()
+    ]);
     const byUser = new Map();
     for (const r of (res.results || [])) {
       if (r && r.user_id) byUser.set(String(r.user_id), r);
+    }
+    const pushByUser = new Map();
+    for (const pr of (pushRes.results || [])) {
+      if (pr && pr.user_id) pushByUser.set(String(pr.user_id), pr);
     }
     const callerIsOwner = isOwnerOrFullGroupSession(callerSession);
     const callerSub = String((callerSession && callerSession.sub) || '');
     for (const u of hydratedRows) {
       if (!u || typeof u !== 'object') continue;
-      const meta = byUser.get(String(u.id || '')) || null;
+      const uid = String(u.id || '');
+      const meta = byUser.get(uid) || null;
+      const pMeta = pushByUser.get(uid) || null;
       u.totp_enrolled = Boolean(meta);
-      if (meta && (callerIsOwner || String(u.id || '') === callerSub)) {
+      if (meta && (callerIsOwner || uid === callerSub)) {
         u.totp_created_at = String(meta.created_at || '');
         u.totp_last_used_at = String(meta.last_used_at || '');
+        u.totp_push_count = pMeta ? Number(pMeta.cnt || 0) : 0;
+        u.totp_last_push_at = pMeta ? String(pMeta.last_push_at || '') : '';
       } else {
         delete u.totp_created_at;
         delete u.totp_last_used_at;
+        delete u.totp_push_count;
+        delete u.totp_last_push_at;
       }
     }
   } catch (_) {}
@@ -703,6 +725,128 @@ async function loadIsabiAuthPushVapid(db) {
   return null;
 }
 
+async function verifyIsabiCrossOriginPushDevice(env, body, msgBuilder) {
+  const accountIdent = String((body && (body.accountEmail || body.email || body.userId)) || '').trim().toLowerCase();
+  const deviceId = String((body && body.deviceId) || '').trim();
+  const ts = Number((body && body.ts) || 0);
+  const nonce = String((body && body.nonce) || '').trim();
+  const sig = String((body && body.sig) || '').trim().toLowerCase();
+  const nowMs = Date.now();
+  if (!accountIdent || !/^[A-Za-z0-9_.:-]{6,80}$/.test(deviceId) || !/^[a-f0-9]{64}$/.test(sig)) {
+    return { errStatus: 400, errMsg: 'Invalid push device request.' };
+  }
+  if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > TOTP_PUSH_CLOCK_WINDOW_MS) {
+    return { errStatus: 401, errMsg: 'Signature timestamp expired.' };
+  }
+  const row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 OR lower(id) = ?1 LIMIT 1')
+    .bind(accountIdent).first();
+  const totpRow = row
+    ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
+    : null;
+  const secB32 = row && isTotpEligibleSeat(row) && totpRow && totpRow.secret_enc
+    ? await decryptSeatTotpSecret(env, row.id, totpRow.secret_enc)
+    : '';
+  const secBytes = secB32 ? decodeBase32(secB32) : null;
+  if (!secBytes) {
+    return { errStatus: 401, errMsg: 'Unauthorized device.' };
+  }
+  const expected = await signIsabiHmacHex(secBytes, msgBuilder({ accountIdent, deviceId, ts, nonce }));
+  if (!(await constantTimeEqual(sig, expected)) || !(await consumeIsabiPushNonce(env.DB, nonce, nowMs))) {
+    return { errStatus: 401, errMsg: 'Unauthorized device signature.' };
+  }
+  return { row, accountIdent, deviceId, nowMs };
+}
+
+async function sendTestPushToSeatDevices(env, row, nowMs) {
+  const uid = String(row.id);
+  const cdKey = `rl:totp_push_test:${uid}`;
+  const cdRow = await env.DB.prepare('SELECT payload_json FROM edge_kv_store WHERE doc_key = ?1 LIMIT 1')
+    .bind(cdKey).first();
+  if (cdRow && cdRow.payload_json) {
+    try {
+      const cdObj = JSON.parse(String(cdRow.payload_json));
+      const lastMs = Number(cdObj && cdObj.lastMs);
+      if (Number.isFinite(lastMs) && lastMs > 0 && nowMs - lastMs < TOTP_PUSH_COOLDOWN_MS) {
+        return { errStatus: 429, errMsg: 'Wait a moment before sending another test notification.', retryAfter: '3' };
+      }
+    } catch (_) {}
+  }
+  const devices = (await env.DB.prepare(
+    'SELECT device_id, endpoint, p256dh, auth, last_push_at FROM user_totp_push WHERE user_id = ?1'
+  ).bind(uid).all()).results || [];
+  if (devices.length === 0) {
+    return { errStatus: 404, noPushDevice: true, errMsg: 'No push-enabled Authenticator registered for this account.' };
+  }
+  const vapid = await loadIsabiAuthPushVapid(env.DB);
+  if (!vapid) {
+    return { errStatus: 503, errMsg: 'Authenticator Push VAPID key is not configured.' };
+  }
+  const nowIso = new Date(nowMs).toISOString();
+  await env.DB.prepare(
+    `INSERT INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev)
+     VALUES (?1, ?2, ?3, ?4, 1)
+     ON CONFLICT(doc_key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at, rev = edge_kv_store.rev + 1`
+  ).bind(cdKey, JSON.stringify({ lastMs: nowMs }), nowIso, uid).run();
+
+  const pushPayload = {
+    type: 'bhf_auth_test',
+    backend: 'isabi',
+    app: 'isabi',
+    appLabel: 'ISABI Systems',
+    accountEmail: String(row.email || row.id).toLowerCase(),
+    title: 'Authenticator Push Verified',
+    body: 'Test notification from ISABI Systems delivered to this paired phone.',
+    tag: 'bhf-auth-test-isabi',
+    sentAt: nowMs,
+    url: './'
+  };
+  let delivered = 0;
+  let pruned = 0;
+  let prevLastPushIso = '';
+  let prevLastPushMs = 0;
+  for (const dev of devices) {
+    const prevIso = String(dev.last_push_at || '');
+    const prevMs = prevIso ? Date.parse(prevIso) : 0;
+    let wasPruned = false;
+    try {
+      const res = await sendEncryptedPush(
+        { endpoint: dev.endpoint, keys: { p256dh: dev.p256dh, auth: dev.auth } },
+        pushPayload,
+        vapid,
+        { ttl: 60, urgency: 'high' }
+      );
+      if (res && res.ok) {
+        delivered += 1;
+        await env.DB.prepare('UPDATE user_totp_push SET last_push_at = ?1 WHERE user_id = ?2 AND device_id = ?3')
+          .bind(nowIso, uid, String(dev.device_id)).run();
+      } else if (res && res.expired) {
+        pruned += 1;
+        wasPruned = true;
+        await env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1 AND device_id = ?2')
+          .bind(uid, String(dev.device_id)).run();
+      }
+    } catch (_) {}
+    if (!wasPruned && Number.isFinite(prevMs) && prevMs > prevLastPushMs) {
+      prevLastPushMs = prevMs;
+      prevLastPushIso = prevIso;
+    }
+  }
+  const remRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM user_totp_push WHERE user_id = ?1')
+    .bind(uid).first();
+  const remaining = remRow ? Number(remRow.cnt || 0) : 0;
+  const lastPushAt = delivered > 0 ? nowIso : prevLastPushIso;
+  const lastPushAtMs = delivered > 0 ? nowMs : prevLastPushMs;
+  return {
+    ok: true,
+    attempted: devices.length,
+    delivered,
+    pruned,
+    push_device_count: remaining,
+    last_push_at: lastPushAt,
+    last_push_at_ms: lastPushAtMs
+  };
+}
+
 async function completeTotpSessionLogin(env, request, url, session, row, usedMethod, confidenceVal, device, ipHash, extraClearKeys, nowMs, extraFields = {}) {
   const nowIsoFull = new Date(nowMs).toISOString();
   const nowIso = nowIsoFull.replace('T', ' ').slice(0, 19);
@@ -810,6 +954,9 @@ export async function handleTotpApi(request, env, session, body, url) {
     if (!targetRow) return jsonResponse({ ok: false, error: 'Seat not found.' }, 404);
     const tRow = await env.DB.prepare('SELECT algorithm, digits, period, created_at, last_used_at FROM user_totp WHERE user_id = ?1 LIMIT 1')
       .bind(reqUid).first();
+    const pushAgg = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt, MAX(CASE WHEN last_push_at != '' THEN last_push_at ELSE NULL END) AS last_push_at FROM user_totp_push WHERE user_id = ?1"
+    ).bind(reqUid).first();
     const authMode = await getSeatAuthMode(env.DB, targetRow);
     return jsonResponse({
       ok: true,
@@ -820,7 +967,9 @@ export async function handleTotpApi(request, env, session, body, url) {
       digits: tRow ? Number(tRow.digits || 6) : 6,
       period: tRow ? Number(tRow.period || 30) : 30,
       created_at: tRow ? String(tRow.created_at || '') : '',
-      last_used_at: tRow ? String(tRow.last_used_at || '') : ''
+      last_used_at: tRow ? String(tRow.last_used_at || '') : '',
+      push_device_count: pushAgg ? Number(pushAgg.cnt || 0) : 0,
+      last_push_at: pushAgg ? String(pushAgg.last_push_at || '') : ''
     });
   }
 
@@ -1311,8 +1460,15 @@ export async function handleTotpApi(request, env, session, body, url) {
     }
     const label = String((body && body.label) || '').replace(/[\u0000-\u001f\u007f<>`]/g, '').trim().slice(0, 80);
     await env.DB.prepare(
-      `INSERT OR REPLACE INTO user_totp_push (user_id, device_id, endpoint, p256dh, auth, label, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+      `INSERT INTO user_totp_push (user_id, device_id, endpoint, p256dh, auth, label, updated_at, last_push_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '')
+       ON CONFLICT(user_id, device_id) DO UPDATE SET
+         last_push_at = CASE WHEN user_totp_push.endpoint = excluded.endpoint THEN user_totp_push.last_push_at ELSE '' END,
+         endpoint = excluded.endpoint,
+         p256dh = excluded.p256dh,
+         auth = excluded.auth,
+         label = excluded.label,
+         updated_at = excluded.updated_at`
     ).bind(String(row.id), deviceId, epChk.url, p256dh, authSec, label, new Date(nowMs).toISOString()).run();
     return replyJson({ ok: true, enabled: true, deviceId });
   }
@@ -1435,6 +1591,7 @@ export async function handleTotpApi(request, env, session, body, url) {
       expiresAt
     };
     let pushedDevices = 0;
+    const sentIso = new Date(nowMs).toISOString();
     for (const dev of devices) {
       try {
         const res = await sendEncryptedPush(
@@ -1443,8 +1600,11 @@ export async function handleTotpApi(request, env, session, body, url) {
           vapid,
           { ttl: 60, urgency: 'high' }
         );
-        if (res && res.ok) pushedDevices += 1;
-        else if (res && res.expired) {
+        if (res && res.ok) {
+          pushedDevices += 1;
+          await env.DB.prepare('UPDATE user_totp_push SET last_push_at = ?1 WHERE user_id = ?2 AND device_id = ?3')
+            .bind(sentIso, String(row.id), String(dev.device_id)).run();
+        } else if (res && res.expired) {
           await env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1 AND device_id = ?2')
             .bind(String(row.id), String(dev.device_id)).run();
         }
@@ -1710,6 +1870,163 @@ export async function handleTotpApi(request, env, session, body, url) {
       });
     }
     return jsonResponse({ ok: true, status: 'approved', seat_unlocked: true });
+  }
+
+  if (action === 'push_test') {
+    if (!session) return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
+    const reqUid = String((body && body.user_id) || '').trim();
+    if (reqUid && reqUid !== String(session.sub || '')) {
+      return jsonResponse({ ok: false, error: 'Test push notifications may only be sent for your own seat.' }, 403);
+    }
+    if (!(await hasFreshStepUpReceipt(env.DB, session.sid, String(session.sub || '')))) {
+      return jsonResponse({
+        ok: false,
+        step_up_required: true,
+        error: 'Complete fresh Step-Up verification before sending a test push.'
+      }, 403);
+    }
+    const callerRow = await env.DB.prepare('SELECT * FROM users WHERE id = ?1 LIMIT 1').bind(String(session.sub || '')).first();
+    const totpRow = callerRow
+      ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(callerRow.id)).first()
+      : null;
+    if (!callerRow || !isTotpEligibleSeat(callerRow) || !totpRow || !totpRow.secret_enc) {
+      return jsonResponse({ ok: false, error: 'Authenticator is not enrolled for this seat.' }, 403);
+    }
+    const testRes = await sendTestPushToSeatDevices(env, callerRow, Date.now());
+    if (testRes.errStatus) {
+      const errObj = { ok: false, error: testRes.errMsg };
+      if (testRes.noPushDevice) errObj.noPushDevice = true;
+      return jsonResponse(errObj, testRes.errStatus, testRes.retryAfter ? { 'Retry-After': testRes.retryAfter } : {});
+    }
+    const userOut = hydrateUserRow(callerRow, true, false);
+    await attachUserPasskeysMeta(env.DB, [userOut], session);
+    await attachUserTotpMeta(env.DB, [userOut], session);
+    return jsonResponse({
+      ok: true,
+      attempted: testRes.attempted,
+      delivered: testRes.delivered,
+      pruned: testRes.pruned,
+      push_device_count: testRes.push_device_count,
+      last_push_at: testRes.last_push_at,
+      user: userOut
+    });
+  }
+
+  if (action === 'push_clear') {
+    if (!session) return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
+    const targetUid = String((body && body.user_id) || session.sub || '').trim();
+    if (!targetUid) return jsonResponse({ ok: false, error: 'Seat user_id is required.' }, 400);
+    if (targetUid !== String(session.sub || '') && !isOwnerOrFullGroupSession(session)) {
+      return jsonResponse({ ok: false, error: 'Not authorized to clear paired phones for another user seat.' }, 403);
+    }
+    if (!(await hasFreshStepUpReceipt(env.DB, session.sid, String(session.sub || '')))) {
+      return jsonResponse({
+        ok: false,
+        step_up_required: true,
+        error: 'Complete fresh Step-Up verification before clearing paired phones.'
+      }, 403);
+    }
+    const delRes = await env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1').bind(targetUid).run();
+    await env.DB.prepare("DELETE FROM user_totp_challenges WHERE user_id = ?1 AND status = 'pending'").bind(targetUid).run();
+    const cleared = Number((delRes && delRes.meta && delRes.meta.changes) || 0);
+    let userOut = null;
+    if (targetUid === String(session.sub || '')) {
+      const selfRow = await env.DB.prepare('SELECT * FROM users WHERE id = ?1 LIMIT 1').bind(targetUid).first();
+      if (selfRow) {
+        userOut = hydrateUserRow(selfRow, true, false);
+        await attachUserPasskeysMeta(env.DB, [userOut], session);
+        await attachUserTotpMeta(env.DB, [userOut], session);
+      }
+    }
+    return jsonResponse({
+      ok: true,
+      cleared,
+      revoked_push_user_id: targetUid,
+      push_device_count: 0,
+      last_push_at: '',
+      user: userOut
+    });
+  }
+
+  if (action === 'push_device_status') {
+    const auth = await verifyIsabiCrossOriginPushDevice(
+      env,
+      body,
+      ({ accountIdent, deviceId, ts, nonce }) => `bhf-push-stat-v1|isabi|${accountIdent}|${deviceId}|${ts}|${nonce}`
+    );
+    if (auth.errStatus) return replyJson({ ok: false, error: auth.errMsg }, auth.errStatus);
+    const rows = (await env.DB.prepare(
+      'SELECT device_id, updated_at, last_push_at FROM user_totp_push WHERE user_id = ?1'
+    ).bind(String(auth.row.id)).all()).results || [];
+    const deviceTags = await Promise.all(
+      rows.map(r => sha256HexIsabi(`bhf-dev:${String(r.device_id)}`).then(h => h.slice(0, 16)))
+    );
+    let lastPushAtMs = 0;
+    let lastUpdatedAtMs = 0;
+    for (const r of rows) {
+      const lp = r.last_push_at ? Date.parse(String(r.last_push_at)) : 0;
+      const lu = r.updated_at ? Date.parse(String(r.updated_at)) : 0;
+      if (Number.isFinite(lp) && lp > lastPushAtMs) lastPushAtMs = lp;
+      if (Number.isFinite(lu) && lu > lastUpdatedAtMs) lastUpdatedAtMs = lu;
+    }
+    return replyJson({
+      ok: true,
+      deviceCount: rows.length,
+      deviceTags,
+      currentRegistered: rows.some(r => String(r.device_id) === auth.deviceId),
+      lastPushAtMs,
+      lastUpdatedAtMs
+    });
+  }
+
+  if (action === 'push_device_test') {
+    const auth = await verifyIsabiCrossOriginPushDevice(
+      env,
+      body,
+      ({ accountIdent, deviceId, ts, nonce }) => `bhf-push-test-v1|isabi|${accountIdent}|${deviceId}|${ts}|${nonce}`
+    );
+    if (auth.errStatus) return replyJson({ ok: false, error: auth.errMsg }, auth.errStatus);
+    const testRes = await sendTestPushToSeatDevices(env, auth.row, auth.nowMs);
+    if (testRes.errStatus) {
+      const errObj = { ok: false, error: testRes.errMsg };
+      if (testRes.noPushDevice) errObj.noPushDevice = true;
+      return replyJson(errObj, testRes.errStatus, testRes.retryAfter ? { 'Retry-After': testRes.retryAfter } : {});
+    }
+    return replyJson({
+      ok: true,
+      attempted: testRes.attempted,
+      delivered: testRes.delivered,
+      pruned: testRes.pruned,
+      deviceCount: testRes.push_device_count,
+      lastPushAtMs: testRes.last_push_at_ms
+    });
+  }
+
+  if (action === 'push_device_clear') {
+    const mode = String((body && body.mode) || 'all').trim().toLowerCase();
+    if (mode !== 'all' && mode !== 'others') {
+      return replyJson({ ok: false, error: 'Invalid clear mode.' }, 400);
+    }
+    const auth = await verifyIsabiCrossOriginPushDevice(
+      env,
+      body,
+      ({ accountIdent, deviceId, ts, nonce }) => `bhf-push-clr-v1|isabi|${accountIdent}|${deviceId}|${mode}|${ts}|${nonce}`
+    );
+    if (auth.errStatus) return replyJson({ ok: false, error: auth.errMsg }, auth.errStatus);
+    const uid = String(auth.row.id);
+    const delRes = mode === 'all'
+      ? await env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1').bind(uid).run()
+      : await env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1 AND device_id != ?2').bind(uid, auth.deviceId).run();
+    if (mode === 'all') {
+      await env.DB.prepare("DELETE FROM user_totp_challenges WHERE user_id = ?1 AND status = 'pending'").bind(uid).run();
+    }
+    const remRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM user_totp_push WHERE user_id = ?1').bind(uid).first();
+    return replyJson({
+      ok: true,
+      mode,
+      cleared: Number((delRes && delRes.meta && delRes.meta.changes) || 0),
+      deviceCount: remRow ? Number(remRow.cnt || 0) : 0
+    });
   }
 
   return jsonResponse({ ok: false, error: 'Unknown Authenticator action.' }, 400);

@@ -596,6 +596,155 @@ async function runPartAEdge() {
     !d1.db.prepare('SELECT 1 FROM user_totp_push WHERE user_id = ?').get('u10') &&
     !d1.db.prepare('SELECT 1 FROM user_totp_challenges WHERE user_id = ?').get('u10')
   );
+
+  // Push Device Health: status, /users RBAC scoping, ON CONFLICT last_push_at preservation, push_test, push_clear, & HMAC device endpoints
+  const ownerSt = await api('auth/totp', { body: { action: 'status' }, headers: { 'X-ISABI-Session': freshOwnerTok } });
+  const ownerUsersRes = await api('users', { method: 'GET', headers: { 'X-ISABI-Session': freshOwnerTok } });
+  const u3SelfUsersRes = await api('users', { method: 'GET', headers: { 'X-ISABI-Session': tokens.u3 } });
+  const ownerRowAsOwner = (ownerUsersRes.json && ownerUsersRes.json.users || []).find(r => r.id === 'u1');
+  const u3RowAsOwner = (ownerUsersRes.json && ownerUsersRes.json.users || []).find(r => r.id === 'u3');
+  const ownerRowAsU3 = (u3SelfUsersRes.json && u3SelfUsersRes.json.users || []).find(r => r.id === 'u1');
+  const u3RowAsU3 = (u3SelfUsersRes.json && u3SelfUsersRes.json.users || []).find(r => r.id === 'u3');
+  check('Edge status & /api/users expose totp_push_count/totp_last_push_at to Owner & self and strip on cross-seat views',
+    ownerSt.status === 200 && ownerSt.json.push_device_count === 1 && Boolean(ownerSt.json.last_push_at) &&
+    Boolean(ownerRowAsOwner && ownerRowAsOwner.totp_push_count === 1 && ownerRowAsOwner.totp_last_push_at) &&
+    Boolean(u3RowAsOwner && u3RowAsOwner.totp_push_count === 1) &&
+    Boolean(u3RowAsU3 && u3RowAsU3.totp_push_count === 1) &&
+    (!ownerRowAsU3 || (ownerRowAsU3.totp_push_count === undefined && ownerRowAsU3.totp_last_push_at === undefined))
+  );
+
+  const prevU1LastPush = d1.db.prepare('SELECT last_push_at FROM user_totp_push WHERE user_id = ? AND device_id = ?').get('u1', devU1)?.last_push_at;
+  const tsSameEp = Date.now();
+  const nSameEp = 'reg_same_' + crypto.randomBytes(6).toString('hex');
+  await api('auth/totp', {
+    body: {
+      action: 'push_register', accountEmail: 'owner@isabi.test', deviceId: devU1, enabled: true, subscription: subU1,
+      ts: tsSameEp, nonce: nSameEp, sig: nodeHmacHex(secU1, `bhf-push-reg-v1|isabi|owner@isabi.test|${devU1}|${tsSameEp}|${nSameEp}|${subU1.endpoint}`)
+    }
+  });
+  const afterSameEp = d1.db.prepare('SELECT last_push_at FROM user_totp_push WHERE user_id = ? AND device_id = ?').get('u1', devU1)?.last_push_at;
+  const subU1Rotated = makeTestPushKeys();
+  const tsRotEp = Date.now();
+  const nRotEp = 'reg_rot_' + crypto.randomBytes(6).toString('hex');
+  await api('auth/totp', {
+    body: {
+      action: 'push_register', accountEmail: 'owner@isabi.test', deviceId: devU1, enabled: true, subscription: subU1Rotated,
+      ts: tsRotEp, nonce: nRotEp, sig: nodeHmacHex(secU1, `bhf-push-reg-v1|isabi|owner@isabi.test|${devU1}|${tsRotEp}|${nRotEp}|${subU1Rotated.endpoint}`)
+    }
+  });
+  const afterRotEp = d1.db.prepare('SELECT last_push_at FROM user_totp_push WHERE user_id = ? AND device_id = ?').get('u1', devU1)?.last_push_at;
+  check('Edge push_register preserves last_push_at on matching endpoint and clears it on endpoint rotation',
+    Boolean(prevU1LastPush && afterSameEp === prevU1LastPush && afterRotEp === '')
+  );
+
+  const freshNoStepOwner = (await api('auth/login', { body: { email: 'owner@isabi.test', pin: '4321', method: 'PIN' } })).json.token;
+  const ptNoStep = await api('auth/totp', { body: { action: 'push_test' }, headers: { 'X-ISABI-Session': freshNoStepOwner } });
+  const ptOtherSeat = await api('auth/totp', { body: { action: 'push_test', user_id: 'u3' }, headers: { 'X-ISABI-Session': freshOwnerTok } });
+  const beforeTestCount = mockPushCount;
+  const ptOk = await api('auth/totp', { body: { action: 'push_test' }, headers: { 'X-ISABI-Session': freshOwnerTok } });
+  const ptCooldown = await api('auth/totp', { body: { action: 'push_test' }, headers: { 'X-ISABI-Session': freshOwnerTok } });
+  check('Edge push_test enforces Step-Up 403, self-only 403, sends test push & stamps last_push_at (200), and throttles inside 3s (429)',
+    ptNoStep.status === 403 && ptNoStep.json.step_up_required === true &&
+    ptOtherSeat.status === 403 &&
+    ptOk.status === 200 && ptOk.json.delivered === 1 && ptOk.json.push_device_count === 1 && Boolean(ptOk.json.last_push_at) && mockPushCount > beforeTestCount &&
+    ptCooldown.status === 429
+  );
+
+  // Cross-origin device HMAC push_device_status / push_device_test / push_device_clear
+  const tsDs = Date.now();
+  const nDs = 'ds_u3_' + crypto.randomBytes(6).toString('hex');
+  const sigDs = nodeHmacHex(begU3PushSecret, `bhf-push-stat-v1|isabi|wtc.sup@isabi.test|dev_u3_phone|${tsDs}|${nDs}`);
+  const dsRes = await api('auth/totp', {
+    body: { action: 'push_device_status', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_phone', ts: tsDs, nonce: nDs, sig: sigDs }
+  });
+  const dsReplay = await api('auth/totp', {
+    body: { action: 'push_device_status', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_phone', ts: tsDs, nonce: nDs, sig: sigDs }
+  });
+  const tsDt = Date.now();
+  const nDt = 'dt_u3_' + crypto.randomBytes(6).toString('hex');
+  const dtRes = await api('auth/totp', {
+    body: {
+      action: 'push_device_test', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_phone', ts: tsDt, nonce: nDt,
+      sig: nodeHmacHex(begU3PushSecret, `bhf-push-test-v1|isabi|wtc.sup@isabi.test|dev_u3_phone|${tsDt}|${nDt}`)
+    }
+  });
+  // Register 2nd phone on u3, verify mode='others' keeps dev_u3_phone and mode='all' clears remaining
+  const subU3Second = makeTestPushKeys();
+  const tsU3b = Date.now();
+  const nU3b = 'reg_u3b_' + crypto.randomBytes(6).toString('hex');
+  await api('auth/totp', {
+    body: {
+      action: 'push_register', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_second', enabled: true, subscription: subU3Second,
+      ts: tsU3b, nonce: nU3b, sig: nodeHmacHex(begU3PushSecret, `bhf-push-reg-v1|isabi|wtc.sup@isabi.test|dev_u3_second|${tsU3b}|${nU3b}|${subU3Second.endpoint}`)
+    }
+  });
+  const tsBadClr = Date.now();
+  const nBadClr = 'clr_bad_' + crypto.randomBytes(6).toString('hex');
+  const clrBadMode = await api('auth/totp', {
+    body: {
+      action: 'push_device_clear', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_phone', mode: 'bogus', ts: tsBadClr, nonce: nBadClr,
+      sig: nodeHmacHex(begU3PushSecret, `bhf-push-clr-v1|isabi|wtc.sup@isabi.test|dev_u3_phone|bogus|${tsBadClr}|${nBadClr}`)
+    }
+  });
+  const tsClrOth = Date.now();
+  const nClrOth = 'clr_oth_' + crypto.randomBytes(6).toString('hex');
+  const clrOthers = await api('auth/totp', {
+    body: {
+      action: 'push_device_clear', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_phone', mode: 'others', ts: tsClrOth, nonce: nClrOth,
+      sig: nodeHmacHex(begU3PushSecret, `bhf-push-clr-v1|isabi|wtc.sup@isabi.test|dev_u3_phone|others|${tsClrOth}|${nClrOth}`)
+    }
+  });
+  const tsClrAll = Date.now();
+  const nClrAll = 'clr_all_' + crypto.randomBytes(6).toString('hex');
+  const clrAll = await api('auth/totp', {
+    body: {
+      action: 'push_device_clear', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_phone', mode: 'all', ts: tsClrAll, nonce: nClrAll,
+      sig: nodeHmacHex(begU3PushSecret, `bhf-push-clr-v1|isabi|wtc.sup@isabi.test|dev_u3_phone|all|${tsClrAll}|${nClrAll}`)
+    }
+  });
+  check('Edge cross-origin push_device_status / push_device_test / push_device_clear enforce HMAC, nonce replay 401, mode bounds & clear scoping',
+    dsRes.status === 200 && dsRes.json.deviceCount === 1 && Array.isArray(dsRes.json.deviceTags) && dsRes.json.deviceTags.length === 1 && dsRes.json.currentRegistered === true && Number(dsRes.json.lastPushAtMs) > 0 &&
+    dsReplay.status === 401 &&
+    dtRes.status === 200 && dtRes.json.delivered === 1 && Number(dtRes.json.lastPushAtMs) > 0 &&
+    clrBadMode.status === 400 &&
+    clrOthers.status === 200 && clrOthers.json.cleared === 1 && clrOthers.json.deviceCount === 1 &&
+    clrAll.status === 200 && clrAll.json.cleared === 1 && clrAll.json.deviceCount === 0,
+    JSON.stringify({ ds: dsRes, dsReplay: dsReplay.status, dt: dtRes, clrBadMode: clrBadMode.status, clrOthers, clrAll })
+  );
+
+  // push_clear & 410 auto-prune on push_test
+  const pcNoStep = await api('auth/totp', { body: { action: 'push_clear' }, headers: { 'X-ISABI-Session': freshNoStepOwner } });
+  const pcNonOwner = await api('auth/totp', { body: { action: 'push_clear', user_id: 'u1' }, headers: { 'X-ISABI-Session': tokens.u3 } });
+  const subGone = makeTestPushKeys();
+  const tsGone = Date.now();
+  const nGone = 'reg_gone_' + crypto.randomBytes(6).toString('hex');
+  await api('auth/totp', {
+    body: {
+      action: 'push_register', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_gone', enabled: true, subscription: subGone,
+      ts: tsGone, nonce: nGone, sig: nodeHmacHex(begU3PushSecret, `bhf-push-reg-v1|isabi|wtc.sup@isabi.test|dev_u3_gone|${tsGone}|${nGone}|${subGone.endpoint}`)
+    }
+  });
+  await new Promise(r => setTimeout(r, 3100));
+  mockPushStatus = 410;
+  const tsDtGone = Date.now();
+  const nDtGone = 'dt_gone_' + crypto.randomBytes(6).toString('hex');
+  const dtGoneRes = await api('auth/totp', {
+    body: {
+      action: 'push_device_test', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_gone', ts: tsDtGone, nonce: nDtGone,
+      sig: nodeHmacHex(begU3PushSecret, `bhf-push-test-v1|isabi|wtc.sup@isabi.test|dev_u3_gone|${tsDtGone}|${nDtGone}`)
+    }
+  });
+  mockPushStatus = 201;
+  const pcOkOwner = await api('auth/totp', { body: { action: 'push_clear', user_id: 'u1' }, headers: { 'X-ISABI-Session': freshOwnerTok } });
+  const ownerStAfterClear = await api('auth/totp', { body: { action: 'status' }, headers: { 'X-ISABI-Session': freshOwnerTok } });
+  check('Edge push_clear enforces Step-Up/RBAC 403, clears seat phones (200), and push_test auto-prunes 410 Gone endpoints',
+    pcNoStep.status === 403 && pcNoStep.json.step_up_required === true &&
+    pcNonOwner.status === 403 &&
+    dtGoneRes.status === 200 && dtGoneRes.json.pruned === 1 && dtGoneRes.json.deviceCount === 0 &&
+    pcOkOwner.status === 200 && pcOkOwner.json.cleared === 1 && pcOkOwner.json.push_device_count === 0 &&
+    ownerStAfterClear.status === 200 && ownerStAfterClear.json.push_device_count === 0 && ownerStAfterClear.json.last_push_at === '',
+    JSON.stringify({ pcNoStep, pcNonOwner, dtGoneRes, pcOkOwner, ownerStAfterClear })
+  );
   } finally {
     globalThis.fetch = origFetchA;
   }
@@ -860,6 +1009,127 @@ async function runPartBLocalServer() {
       if (rTmp.status === 429) { locPush429 = true; break; }
     }
     check('local push_respond wrong decoy rejects 401 & 5 strikes trigger 429', locPush401 && locPush429);
+
+    // local server.py Push Device Health 1:1 parity checks (register fresh devices after earlier live-FCM auto-prune)
+    const subLocH1 = makeTestPushKeys();
+    const tsLH1 = Date.now();
+    const nLH1 = 'loc_h1_' + crypto.randomBytes(6).toString('hex');
+    await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_register', accountEmail: 'owner@isabi.local', deviceId: 'loc_dev_1', enabled: true, subscription: subLocH1,
+      ts: tsLH1, nonce: nLH1, sig: nodeHmacHex(bU1.json.secret, `bhf-push-reg-v1|isabi|owner@isabi.local|loc_dev_1|${tsLH1}|${nLH1}|${subLocH1.endpoint}`)
+    }, originHdr);
+    const subLocH3 = makeTestPushKeys();
+    const tsLH3 = Date.now();
+    const nLH3 = 'loc_h3_' + crypto.randomBytes(6).toString('hex');
+    await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_register', accountEmail: 'wtc.sup@isabi.local', deviceId: 'loc_dev_3', enabled: true, subscription: subLocH3,
+      ts: tsLH3, nonce: nLH3, sig: nodeHmacHex(bU3.json.secret, `bhf-push-reg-v1|isabi|wtc.sup@isabi.local|loc_dev_3|${tsLH3}|${nLH3}|${subLocH3.endpoint}`)
+    }, originHdr);
+
+    const locStatusU1 = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'status' }, Object.assign({ 'X-ISABI-Session': tokOwner }, originHdr));
+    const locUsersAsOwner = await httpReq(`${base}/api/users`, 'GET', null, Object.assign({ 'X-ISABI-Session': tokOwner }, originHdr));
+    const locUsersAsSup = await httpReq(`${base}/api/users`, 'GET', null, Object.assign({ 'X-ISABI-Session': tokSup }, originHdr));
+    const locU1AsOwner = (locUsersAsOwner.json && locUsersAsOwner.json.users || []).find(r => r.id === 'u1');
+    const locU1AsSup = (locUsersAsSup.json && locUsersAsSup.json.users || []).find(r => r.id === 'u1');
+    const locU3AsSup = (locUsersAsSup.json && locUsersAsSup.json.users || []).find(r => r.id === 'u3');
+    check('local status & /api/users expose totp_push_count to Owner & self and strip on cross-seat views',
+      locStatusU1.status === 200 && locStatusU1.json.push_device_count === 1 &&
+      Boolean(locU1AsOwner && locU1AsOwner.totp_push_count === 1) &&
+      Boolean(locU3AsSup && locU3AsSup.totp_push_count === 1) &&
+      (!locU1AsSup || (locU1AsSup.totp_push_count === undefined && locU1AsSup.totp_last_push_at === undefined)),
+      JSON.stringify({ locStatusU1, locU1AsOwner, locU3AsSup, locU1AsSup, uOwnerSt: locUsersAsOwner.status, uSupSt: locUsersAsSup.status })
+    );
+
+    const locPushDb = new DatabaseSync(dbPath);
+    locPushDb.prepare("UPDATE user_totp_push SET last_push_at = '2026-12-03T12:00:00Z' WHERE user_id = 'u1' AND device_id = 'loc_dev_1'").run();
+    locPushDb.close();
+    const tsLSame = Date.now();
+    const nLSame = 'loc_same_' + crypto.randomBytes(6).toString('hex');
+    await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_register', accountEmail: 'owner@isabi.local', deviceId: 'loc_dev_1', enabled: true, subscription: subLocH1,
+      ts: tsLSame, nonce: nLSame, sig: nodeHmacHex(bU1.json.secret, `bhf-push-reg-v1|isabi|owner@isabi.local|loc_dev_1|${tsLSame}|${nLSame}|${subLocH1.endpoint}`)
+    }, originHdr);
+    const locDbAfterSame = new DatabaseSync(dbPath);
+    const samePushIso = locDbAfterSame.prepare("SELECT last_push_at FROM user_totp_push WHERE user_id = 'u1' AND device_id = 'loc_dev_1'").get()?.last_push_at;
+    locDbAfterSame.close();
+    const subLoc1Rot = makeTestPushKeys();
+    const tsLRot = Date.now();
+    const nLRot = 'loc_rot_' + crypto.randomBytes(6).toString('hex');
+    await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_register', accountEmail: 'owner@isabi.local', deviceId: 'loc_dev_1', enabled: true, subscription: subLoc1Rot,
+      ts: tsLRot, nonce: nLRot, sig: nodeHmacHex(bU1.json.secret, `bhf-push-reg-v1|isabi|owner@isabi.local|loc_dev_1|${tsLRot}|${nLRot}|${subLoc1Rot.endpoint}`)
+    }, originHdr);
+    const locDbAfterRot = new DatabaseSync(dbPath);
+    const rotPushIso = locDbAfterRot.prepare("SELECT last_push_at FROM user_totp_push WHERE user_id = 'u1' AND device_id = 'loc_dev_1'").get()?.last_push_at;
+    locDbAfterRot.close();
+    check('local push_register preserves last_push_at on matching endpoint and clears it on rotation',
+      samePushIso === '2026-12-03T12:00:00Z' && rotPushIso === '',
+      JSON.stringify({ samePushIso, rotPushIso })
+    );
+
+    const locOwnerHealth = (await httpReq(`${base}/api/auth/login`, 'POST', { email: 'owner@isabi.local', pin: '4321', method: 'PIN' })).json.token;
+    const locPtNoStep = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_test' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
+    const locPcNoStep = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_clear' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
+    const locPcNonOwner = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_clear', user_id: 'u1' }, Object.assign({ 'X-ISABI-Session': tokSup }, originHdr));
+    await httpReq(`${base}/api/auth/login`, 'POST', { email: 'owner@isabi.local', pin: '4321', method: 'PIN', step_up: true, verify_only: true }, { 'X-ISABI-Session': locOwnerHealth });
+    const locPtOther = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_test', user_id: 'u3' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
+    const locPtOk = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_test' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
+    const locPtCd = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_test' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
+    // Re-register a live row if push_test auto-pruned dummy FCM 404 so push_clear exercises real deletion
+    const subLocH1b = makeTestPushKeys();
+    const tsLH1b = Date.now();
+    const nLH1b = 'loc_h1b_' + crypto.randomBytes(6).toString('hex');
+    await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_register', accountEmail: 'owner@isabi.local', deviceId: 'loc_dev_1b', enabled: true, subscription: subLocH1b,
+      ts: tsLH1b, nonce: nLH1b, sig: nodeHmacHex(bU1.json.secret, `bhf-push-reg-v1|isabi|owner@isabi.local|loc_dev_1b|${tsLH1b}|${nLH1b}|${subLocH1b.endpoint}`)
+    }, originHdr);
+    const locPcOk = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_clear', user_id: 'u1' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
+    check('local push_test & push_clear enforce Step-Up/RBAC 403, 3s cooldown 429, and clear seat devices',
+      locPtNoStep.status === 403 && locPtNoStep.json.step_up_required === true &&
+      locPcNoStep.status === 403 && locPcNoStep.json.step_up_required === true &&
+      locPcNonOwner.status === 403 &&
+      locPtOther.status === 403 &&
+      (locPtOk.status === 200 || locPtOk.status === 503) &&
+      (locPtOk.status === 503 || locPtCd.status === 429) &&
+      locPcOk.status === 200 && locPcOk.json.cleared === 1 && locPcOk.json.push_device_count === 0,
+      JSON.stringify({ locPtNoStep, locPcNoStep, locPcNonOwner, locPtOther, locPtOk, locPtCd, locPcOk })
+    );
+
+    const tsLDs = Date.now();
+    const nLDs = 'loc_ds_' + crypto.randomBytes(6).toString('hex');
+    const sigLDs = nodeHmacHex(bU3.json.secret, `bhf-push-stat-v1|isabi|wtc.sup@isabi.local|loc_dev_3|${tsLDs}|${nLDs}`);
+    const locDsOk = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_device_status', accountEmail: 'wtc.sup@isabi.local', deviceId: 'loc_dev_3', ts: tsLDs, nonce: nLDs, sig: sigLDs
+    }, originHdr);
+    const locDsReplay = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_device_status', accountEmail: 'wtc.sup@isabi.local', deviceId: 'loc_dev_3', ts: tsLDs, nonce: nLDs, sig: sigLDs
+    }, originHdr);
+    const subLoc3b = makeTestPushKeys();
+    const tsL3b = Date.now();
+    const nL3b = 'loc_r3b_' + crypto.randomBytes(6).toString('hex');
+    await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_register', accountEmail: 'wtc.sup@isabi.local', deviceId: 'loc_dev_3b', enabled: true, subscription: subLoc3b,
+      ts: tsL3b, nonce: nL3b, sig: nodeHmacHex(bU3.json.secret, `bhf-push-reg-v1|isabi|wtc.sup@isabi.local|loc_dev_3b|${tsL3b}|${nL3b}|${subLoc3b.endpoint}`)
+    }, originHdr);
+    const tsLClrOth = Date.now();
+    const nLClrOth = 'loc_clroth_' + crypto.randomBytes(6).toString('hex');
+    const locClrOthers = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_device_clear', accountEmail: 'wtc.sup@isabi.local', deviceId: 'loc_dev_3', mode: 'others', ts: tsLClrOth, nonce: nLClrOth,
+      sig: nodeHmacHex(bU3.json.secret, `bhf-push-clr-v1|isabi|wtc.sup@isabi.local|loc_dev_3|others|${tsLClrOth}|${nLClrOth}`)
+    }, originHdr);
+    const tsLClrAll = Date.now();
+    const nLClrAll = 'loc_clrall_' + crypto.randomBytes(6).toString('hex');
+    const locClrAll = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_device_clear', accountEmail: 'wtc.sup@isabi.local', deviceId: 'loc_dev_3', mode: 'all', ts: tsLClrAll, nonce: nLClrAll,
+      sig: nodeHmacHex(bU3.json.secret, `bhf-push-clr-v1|isabi|wtc.sup@isabi.local|loc_dev_3|all|${tsLClrAll}|${nLClrAll}`)
+    }, originHdr);
+    check('local push_device_status & push_device_clear match Edge 1:1 parity',
+      locDsOk.status === 200 && locDsOk.json.deviceCount === 1 && locDsOk.json.currentRegistered === true &&
+      locDsReplay.status === 401 &&
+      locClrOthers.status === 200 && locClrOthers.json.cleared === 1 && locClrOthers.json.deviceCount === 1 &&
+      locClrAll.status === 200 && locClrAll.json.cleared === 1 && locClrAll.json.deviceCount === 0,
+      JSON.stringify({ locDsOk, locDsReplay: locDsReplay.status, locClrOthers, locClrAll })
+    );
 
     // local server.py list_kiosk_totp & revoke_kiosk_totp (permission, 400/404, monotonic rev bump + remote_owner audit)
     const locKioskDb = new DatabaseSync(dbPath);
