@@ -153,10 +153,12 @@ export function isServerOwnedRowEditKey(editKey) {
 // _guarded_workflow_mark_error in isabi-app/server.py. Checked only when a write changes the mark.
 const STMT_SENT_MARK_RE = /^WF::statement_watermark::/i;
 const RATE_CHANGE_OWNER_MARK_RE = /^WF::rate_change_(?:review|settings)::/i;
+const NIGHT_CASH_HANDOVER_MARK_PREFIX_RE = /^WF::night_cash_handover::/i;
+const NIGHT_CASH_HANDOVER_MARK_RE = /^WF::night_cash_handover::([a-z0-9_-]+)::([^:]+)::(\d{4}-\d{2}-\d{2})$/i;
 
 export function isGuardedWorkflowMarkKey(editKey) {
   const k = String(editKey || '');
-  return STMT_SENT_MARK_RE.test(k) || RATE_CHANGE_OWNER_MARK_RE.test(k);
+  return STMT_SENT_MARK_RE.test(k) || RATE_CHANGE_OWNER_MARK_RE.test(k) || NIGHT_CASH_HANDOVER_MARK_PREFIX_RE.test(k);
 }
 
 // The app reads `cleared` and `voided` as JavaScript truthy values (statementLockIndex): so does this check
@@ -220,6 +222,36 @@ function stmtMarkAliasThroughLowered(prevObj, nextObj, prevThrough, nextThrough)
 }
 
 // '' when the seat may make this change to the mark, else the refusal text. nextObj null = removed.
+function nightCashMarkActive(obj) {
+  return Boolean(obj && typeof obj === 'object' && !obj.voided && !obj.cleared && Boolean(obj.verified));
+}
+function _isConcreteSingleCompanyToken(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return false;
+  if (s === 'all' || s === 'group' || s === 'all companies' || s === 'consolidated' || s === 'manufacturing-group' || s.endsWith('group')) return false;
+  return true;
+}
+function nightCashMarkValid(editKey, obj) {
+  const m = NIGHT_CASH_HANDOVER_MARK_RE.exec(String(editKey || ''));
+  if (!m) return false;
+  if (!obj || typeof obj !== 'object') return false;
+  const keyCo = canonicalizeCompanyName(String(m[2] || '').trim());
+  const rawCo = String(obj.company || obj.fromCo || obj.resort || obj.entity || '').trim();
+  const objCo = canonicalizeCompanyName(rawCo);
+  if (!_isConcreteSingleCompanyToken(keyCo) || !_isConcreteSingleCompanyToken(rawCo)) return false;
+  if (objCo.toLowerCase() !== keyCo.toLowerCase()) return false;
+  const dt = String(obj.date_iso || obj.date || '').slice(0, 10);
+  return dt === m[3];
+}
+function nightCashMarkIdentity(editKey, obj) {
+  const o = (obj && typeof obj === 'object') ? obj : {};
+  const m = NIGHT_CASH_HANDOVER_MARK_RE.exec(String(editKey || ''));
+  const ind = String(o.industry || (m ? m[1] : 'manufacturing')).trim().toLowerCase() || 'manufacturing';
+  const co = canonicalizeCompanyName(String(o.company || (m ? m[2] : '')).trim()).toLowerCase();
+  const dt = String(o.date_iso || o.date || (m ? m[3] : '')).slice(0, 10);
+  return `${ind}|${co}|${dt}`;
+}
+
 export function guardedWorkflowMarkError(editKey, prevObj, nextObj, perms) {
   const k = String(editKey || '');
   const p = perms || {};
@@ -238,6 +270,35 @@ export function guardedWorkflowMarkError(editKey, prevObj, nextObj, perms) {
     }
     if (stmtMarkAliasesDropped(prevObj, nextObj) || stmtMarkAliasThroughLowered(prevObj, nextObj, was, now)) {
       return 'Only a supervisor can remove an included alias from a sent mark.';
+    }
+  }
+  if (NIGHT_CASH_HANDOVER_MARK_PREFIX_RE.test(k)) {
+    const canReadFin = p.readFin !== undefined
+      ? Boolean(p.readFin)
+      : (p.rights && p.rights.read_fin !== undefined
+        ? Boolean(p.rights.read_fin)
+        : (p.roleKey === 'Full Access (Owner)' || p.roleKey === 'Supervisor + Entry' || p.roleKey === 'Supervisor'));
+    if ((!p.modifyData && !p.voidData) || !canReadFin) {
+      return 'Only a supervisor or finance seat can mark night cash as handed over.';
+    }
+    if (nextObj !== null && !nightCashMarkValid(k, nextObj)) {
+      return 'Night cash handover mark requires a single company and valid date.';
+    }
+    const wasActive = nightCashMarkActive(prevObj);
+    if (!wasActive) return '';
+    if (p.voidData) return '';
+    const nowActive = nextObj ? nightCashMarkActive(nextObj) : false;
+    const prevUsd = Number((prevObj && (prevObj.cash_usd != null ? prevObj.cash_usd : prevObj.amount_usd)) || 0) || 0;
+    const nextUsd = Number((nextObj && (nextObj.cash_usd != null ? nextObj.cash_usd : nextObj.amount_usd)) || 0) || 0;
+    const prevLbp = Number((prevObj && (prevObj.cash_lbp != null ? prevObj.cash_lbp : prevObj.amount_lbp)) || 0) || 0;
+    const nextLbp = Number((nextObj && (nextObj.cash_lbp != null ? nextObj.cash_lbp : nextObj.amount_lbp)) || 0) || 0;
+    if (
+      !nowActive
+      || nightCashMarkIdentity(k, prevObj) !== nightCashMarkIdentity(k, nextObj)
+      || nextUsd < prevUsd - 0.005
+      || nextLbp < prevLbp - 1
+    ) {
+      return 'Only a supervisor can undo or alter a verified night cash handover mark.';
     }
   }
   return '';
@@ -283,7 +344,7 @@ export async function enforceGuardedWorkflowMarksOnSyncDb(db, incomingDoc, prevD
   const d1Map = new Map();
   if (db && incomingDoc && typeof incomingDoc === 'object') {
     try {
-      const res = await db.prepare("SELECT edit_key, voided, payload_json FROM industry_row_edits WHERE edit_key LIKE 'WF::statement_watermark::%' OR edit_key LIKE 'WF::rate_change_%'").all();
+      const res = await db.prepare("SELECT edit_key, voided, payload_json FROM industry_row_edits WHERE edit_key LIKE 'WF::statement_watermark::%' OR edit_key LIKE 'WF::rate_change_%' OR edit_key LIKE 'WF::night_cash_handover::%'").all();
       for (const r of (res && res.results) || []) {
         const ek = String(r.edit_key || '');
         if (!isGuardedWorkflowMarkKey(ek)) continue;
@@ -8575,6 +8636,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     }
     const isGuardedMark = isGuardedWorkflowMarkKey(ek);
     const isStmtMark = STMT_SENT_MARK_RE.test(ek);
+    const isNightCashMark = NIGHT_CASH_HANDOVER_MARK_PREFIX_RE.test(ek);
     const gpsValidE = validateRecordGpsCoords(rawEv);
     const ev = gpsValidE ? normalizeIncomingSiteCoordAliases(rawEv) : Object.assign({}, rawEv);
     const edCo = canonicalizeCompanyName(ev.company || ev.fromCo || ev.resort || ev.entity || '');
@@ -8629,7 +8691,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       }
       if (!perms.modifyText && !perms.modifyData) {
         const allowVoidOnly = Boolean(perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged) && !gpsChanged && !hasNonVoidFieldChange(exObj, editToWrite));
-        const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark) && perms.voidData && !gpsChanged);
+        const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !gpsChanged);
         if (!allowVoidOnly && !allowPeriodClose) {
           return jsonResponse({ ok: false, error: 'Role permission: read-only seat cannot modify existing domain records.' }, 403);
         }
@@ -8646,7 +8708,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!deferredNon403) deferredNon403 = { body: { ok: false, error: 'Invalid GPS coordinates.' }, status: 400 };
         continue;
       }
-      if (perms.modifyText && !perms.modifyData && !isSparsePureVoid && !(isPeriodLockWf || isStmtMark)) {
+      if (perms.modifyText && !perms.modifyData && !isSparsePureVoid && !(isPeriodLockWf || isStmtMark || isNightCashMark)) {
         enforceStrictNumericLockOnDomainEdit(exObj, editToWrite);
       }
       sanitizeIncomingTwinKeys(editToWrite, exObj, session, perms);
@@ -8675,7 +8737,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       }
       if (!perms.modifyText && !perms.modifyData) {
         const allowVoidOnly = Boolean(perms.voidData && incVoid && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
-        const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark) && perms.voidData && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
+        const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
         if (!allowVoidOnly && !allowPeriodClose) {
           return jsonResponse({ ok: false, error: 'Role permission: read-only seat cannot edit domain records.' }, 403);
         }
@@ -8684,7 +8746,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!deferredNon403) deferredNon403 = { body: { ok: false, error: 'Invalid GPS coordinates.' }, status: 400 };
         continue;
       }
-      if (perms.modifyText && !perms.modifyData && !(isPeriodLockWf || isStmtMark)) {
+      if (perms.modifyText && !perms.modifyData && !(isPeriodLockWf || isStmtMark || isNightCashMark)) {
         enforceStrictNumericLockOnDomainEdit(null, editToWrite);
       }
       sanitizeIncomingTwinKeys(editToWrite, null, session, perms);
