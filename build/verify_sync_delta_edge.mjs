@@ -807,7 +807,7 @@ console.log('\n[4. staff_biometrics Entry-seat enrolment, Admin protection & mul
     && tsGetAfter.json?.staff_biometrics?.['ts race worker']?.pin_code === '2222',
     tsGetAfter.json?.staff_biometrics?.['ts race worker']);
 
-  // 4k. Single-BU Supervisor blocked (403) when targeting protected Owner seat in staff_biometrics
+  // 4k. Single-BU Supervisor blocked (403) when targeting Owner seat in staff_biometrics
   const supOverwriteOwner = await api('staff_biometrics', {
     token: WTC_SUP_TOK,
     body: { key: 'owner seat', entry: { name: 'Owner Seat', company: 'WTC', pin_code: '9999', updated_at: '2026-11-27T10:06:00Z' } }
@@ -815,6 +815,102 @@ console.log('\n[4. staff_biometrics Entry-seat enrolment, Admin protection & mul
   ok('4k. Single-BU Supervisor POST /api/staff_biometrics blocked (403) when targeting Owner seat',
     supOverwriteOwner.status === 403 && supOverwriteOwner.json?.ok === false,
     supOverwriteOwner);
+}
+
+console.log('\n[5. Official Books / Official Only RBAC & null-clear parity]');
+{
+  const seedWordsTax = await (async () => {
+    d1.db.prepare('INSERT INTO users (id, full_name, email, role, companies, pbi_access, statements_access, custom_perms) VALUES (?,?,?,?,?,?,?,?)')
+      .run('u12', 'WTC Words Tax', 'wtc.wordstax@example.test', 'Custom', 'WTC', 'full', 'full',
+        JSON.stringify({ rights: { enter_dispatch: true, modify_text: true, modify_data: false, read_fin: true } }));
+    d1.db.prepare('INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies) VALUES (?,?,?,?,?,?)')
+      .run('sess-u12', 'u12', 'wtc.wordstax@example.test', 'WTC Words Tax', 'Custom', 'WTC');
+    return signEdgeSession({
+      sid: 'sess-u12', sub: 'u12', email: 'wtc.wordstax@example.test', name: 'WTC Words Tax', role: 'Custom', companies: 'WTC',
+      pbi_access: 'full', statements_access: 'full',
+      custom_perms: { rights: { enter_dispatch: true, modify_text: true, modify_data: false, read_fin: true } }
+    }, env);
+  })();
+  const seedCustOps = await (async () => {
+    d1.db.prepare('INSERT INTO users (id, full_name, email, role, companies, pbi_access, statements_access, custom_perms) VALUES (?,?,?,?,?,?,?,?)')
+      .run('u13', 'WTC Cust Ops', 'wtc.custops@example.test', 'Custom', 'WTC', 'partial', 'partial',
+        JSON.stringify({ rights: { enter_dispatch: true, modify_text: true, modify_data: true, void_data: true, read_ops: true, read_fin: false } }));
+    d1.db.prepare('INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies) VALUES (?,?,?,?,?,?)')
+      .run('sess-u13', 'u13', 'wtc.custops@example.test', 'WTC Cust Ops', 'Custom', 'WTC');
+    return signEdgeSession({
+      sid: 'sess-u13', sub: 'u13', email: 'wtc.custops@example.test', name: 'WTC Cust Ops', role: 'Custom', companies: 'WTC',
+      pbi_access: 'partial', statements_access: 'partial',
+      custom_perms: { rights: { enter_dispatch: true, modify_text: true, modify_data: true, void_data: true, read_ops: true, read_fin: false } }
+    }, env);
+  })();
+  const recBase = { id: 'sl-bs-1', date: '2026-12-01', company: 'WTC', customer: 'ZZ BS', product: 'B25', qty: 1, unit_price: 100, total: 100, method: 'Cash' };
+  const ownerCreate = await api('records', { token: OWNER_TOK, body: { table: 'sales_tickets', record: recBase } });
+  const wordsCreateOff = await api('records', { token: seedWordsTax, body: { table: 'sales_tickets', record: { ...recBase, id: 'sl-bs-2', official: true, notes: 'x' } } });
+  const opsCreateOffFalse = await api('records', { token: seedCustOps, body: { table: 'sales_tickets', record: { ...recBase, id: 'sl-bs-3', official: false, notes: 'x' } } });
+  const ownerSet = await api('records', { token: OWNER_TOK, body: { table: 'sales_tickets', record: { ...recBase, official: true, official_only: true } } });
+  const wordsUpdOff = await api('records', { token: seedWordsTax, body: { table: 'sales_tickets', record: { ...recBase, official: false, notes: 'y' } } });
+  const opsUpdNull = await api('records', { token: seedCustOps, body: { table: 'sales_tickets', record: { ...recBase, official: null, notes: 'y' } } });
+  const demoCreateOff = await api('records', { token: OWNER_TOK, headers: { 'X-ISABI-Demo': '1' }, body: { table: 'sales_tickets', record: { ...recBase, id: 'sl-bs-4', official: true } } });
+  ok('5a. /api/records blocks Words-Only+tax, untaxed Custom & Demo Visitor on official/official_only writes including paired notes (403)',
+    ownerCreate.status === 200 && ownerSet.status === 200
+    && wordsCreateOff.status === 403 && opsCreateOffFalse.status === 403
+    && wordsUpdOff.status === 403 && opsUpdNull.status === 403 && demoCreateOff.status === 403,
+    { ownerCreate: ownerCreate.status, wordsCreateOff: wordsCreateOff.status, opsCreateOffFalse: opsCreateOffFalse.status, wordsUpdOff: wordsUpdOff.status, opsUpdNull: opsUpdNull.status, demoCreateOff: demoCreateOff.status });
+
+  const ownerClearRec = await api('records', { token: OWNER_TOK, body: { table: 'sales_tickets', record: { ...recBase, official: null, official_only: null } } });
+  const recRowCleared = d1.db.prepare('SELECT payload_json FROM sales_tickets WHERE id = ?').get('sl-bs-1');
+  const recPayloadCleared = recRowCleared && recRowCleared.payload_json ? JSON.parse(recRowCleared.payload_json) : {};
+  ok('5b. Owner null clear via /api/records deletes both official and official_only keys from D1 payload_json',
+    ownerClearRec.status === 200
+    && !Object.prototype.hasOwnProperty.call(recPayloadCleared, 'official')
+    && !Object.prototype.hasOwnProperty.call(recPayloadCleared, 'official_only'),
+    recPayloadCleared);
+
+  const curSync = await api('sync', { token: OWNER_TOK, body: { op: 'get_mfg', doc: 'mfg_web_store' } });
+  const syncTs0 = curSync.json?.updatedAt || curSync.json?.docs?.mfg_web_store?.updatedAt;
+  await api('sync', {
+    token: OWNER_TOK,
+    body: {
+      op: 'patch', key: '', ifMatchUpdatedAt: syncTs0, _deltaPatch: 1,
+      patch: { mfg_web_store: { minShellVer: SHELL, customRecords: { sales: [{ ...recBase, id: 'sl-bs-sync-1', official: true, official_only: true }] } } }
+    }
+  });
+  const s1 = await api('sync', { token: OWNER_TOK, body: { op: 'get_mfg', doc: 'mfg_web_store' } });
+  await api('sync', {
+    token: seedWordsTax,
+    body: {
+      op: 'patch', key: '', ifMatchUpdatedAt: s1.json?.updatedAt || s1.json?.docs?.mfg_web_store?.updatedAt, _deltaPatch: 1,
+      patch: {
+        mfg_web_store: {
+          minShellVer: SHELL,
+          customRecords: {
+            sales: [
+              { ...recBase, id: 'sl-bs-sync-1', official: false, official_only: false },
+              { ...recBase, id: 'sl-bs-sync-2', official: true, official_only: true }
+            ]
+          }
+        }
+      }
+    }
+  });
+  const s2 = await api('sync', { token: OWNER_TOK, body: { op: 'get_mfg', doc: 'mfg_web_store' } });
+  const syncRows2 = s2.json?.docs?.mfg_web_store?.customRecords?.sales || [];
+  const rSync1 = syncRows2.find(x => x && x.id === 'sl-bs-sync-1');
+  const rSync2 = syncRows2.find(x => x && x.id === 'sl-bs-sync-2');
+  await api('sync', {
+    token: OWNER_TOK,
+    body: {
+      op: 'patch', key: '', ifMatchUpdatedAt: s2.json?.updatedAt || s2.json?.docs?.mfg_web_store?.updatedAt, _deltaPatch: 1,
+      patch: { mfg_web_store: { minShellVer: SHELL, customRecords: { sales: [{ ...recBase, id: 'sl-bs-sync-1', official: null, official_only: null }] } } }
+    }
+  });
+  const s3 = await api('sync', { token: OWNER_TOK, body: { op: 'get_mfg', doc: 'mfg_web_store' } });
+  const rSync1Clr = (s3.json?.docs?.mfg_web_store?.customRecords?.sales || []).find(x => x && x.id === 'sl-bs-sync-1');
+  ok('5c. /api/sync strips & preserves both official/official_only on Words-Only+tax and deletes null-cleared keys for Owner',
+    rSync1?.official === true && rSync1?.official_only === true
+    && rSync2?.official === undefined && rSync2?.official_only === undefined
+    && rSync1Clr && !Object.prototype.hasOwnProperty.call(rSync1Clr, 'official') && !Object.prototype.hasOwnProperty.call(rSync1Clr, 'official_only'),
+    { rSync1, rSync2, rSync1Clr });
 }
 
 console.log(`\nSummary: ${pass} passed, ${fail} failed`);

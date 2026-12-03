@@ -185,6 +185,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_dops_filter_totals.mjs", "node"),  # #daily_ops parent summary rows & tfoot totals reconcile across all active spotlight filters & quick search
     ("isabi-app", "build/verify_trading_phase3.mjs", "node"),  # Trading Phase 3 + #1: 1-Click 4515 Settlement & SOA Printout, 3 new forms + trd_promises RLS, multi-line sales/purchases + Stage B Twin-Matching
     ("isabi-app", "build/verify_daily_ops_off_hours.mjs", "node"),  # Option A Shift Scope (All/Day/Off-Hours), combined/split Material & Transport cards, EN/AR/FR zero clipping
+    ("isabi-app", "build/verify_official_only_phase1.mjs", "node"),  # Phase 1 Official Only Row Exclusion & IVA UI retirement across all 8 Mfg tables, RBAC, Undo, Linked Guard
 ]
 
 
