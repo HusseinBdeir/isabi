@@ -3405,6 +3405,9 @@ table.m-grid tfoot tr td {
 .totp-panel-card .totp-seat-bar {
   margin-top: 10px;
 }
+.totp-push-health-bar {
+  background: var(--surface, #FFFFFF);
+}
 .totp-enrolled-meta {
   display: flex;
   align-items: center;
