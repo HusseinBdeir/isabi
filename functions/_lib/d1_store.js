@@ -12355,8 +12355,10 @@ export function isPushOwnedDoc(docKey) {
   const k = String(docKey || '');
   return k === 'vapid_keypair_v1'
     || k === 'day_close_push_subs_v1'
+    || k === 'auth_push_vapid_v1'
     || k.startsWith('vapid_keypair_v1__part_')
-    || k.startsWith('day_close_push_subs_v1__part_');
+    || k.startsWith('day_close_push_subs_v1__part_')
+    || k.startsWith('auth_push_vapid_v1__part_');
 }
 
 async function computeSyncDocEtag(docObj) {

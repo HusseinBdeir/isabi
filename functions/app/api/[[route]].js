@@ -163,6 +163,30 @@ async function routeAppApi(context) {
 
   if (request.method === 'OPTIONS') {
     if (subPath === '/kiosk/verify') return handleKioskOptions();
+    if (subPath === '/auth/totp') {
+      const reqOrg = String(request.headers.get('Origin') || '').trim();
+      const allowedAuth = new Set([
+        'https://auth.husseinbdeir.workers.dev',
+        'http://127.0.0.1:4318',
+        'http://localhost:4318',
+        'http://127.0.0.1:8080',
+        'http://localhost:8080',
+        'http://127.0.0.1:8788',
+        'http://localhost:8788'
+      ]);
+      if (allowedAuth.has(reqOrg)) {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': reqOrg,
+            Vary: 'Origin',
+            'Access-Control-Allow-Methods': 'POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type',
+            'Access-Control-Max-Age': '86400'
+          }
+        });
+      }
+    }
     return jsonResponse({ ok: true }, 204);
   }
 
@@ -228,11 +252,20 @@ async function routeAppApi(context) {
       return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
     }
     const act = String((body && body.action) || '').trim().toLowerCase();
-    if (act !== 'login' && !session) {
+    const publicOrSignedActs = new Set([
+      'login',
+      'push_vapid',
+      'push_register',
+      'push_pending',
+      'push_respond',
+      'push_start',
+      'push_poll'
+    ]);
+    if (!publicOrSignedActs.has(act) && !session) {
       return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
     }
     const totpRes = await handleTotpApi(request, env, session, body, url);
-    if (act === 'login' && totpRes.status === 200 && session) {
+    if ((act === 'login' || act === 'push_poll') && totpRes.status === 200 && session) {
       evictCachedMapSession(session);
     }
     return totpRes;

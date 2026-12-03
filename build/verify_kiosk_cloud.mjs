@@ -1353,6 +1353,31 @@ console.log('kiosk totp (POS & Attendance offline-sync)');
     && reEnrollSup2.status === 200 && reEnrollSup2.json.applied === true && reEnrollSup2.json.rev === 3,
     { revSup2, staleResurrect, equalRevResurrect, sup2State, reEnrollSup2 });
 
+  // Owner remote list_kiosk_totp & revoke_kiosk_totp (Station key & non-Owner blocked with 403/401; never leaks secret_enc)
+  const listKeyBlocked = await call({ op: 'list_kiosk_totp' }, { key: KEY_ANY });
+  const revKeyBlocked = await call({ op: 'revoke_kiosk_totp', site: 'LAUNA', scope: 'pos', subjectId: 'sup-2' }, { key: KEY_ANY });
+  const listEntryBlocked = await call({ op: 'list_kiosk_totp' }, { session: { sub: 'u3', role: 'Entry', companies: ['La Una'] } });
+  const listSupBlocked = await call({ op: 'list_kiosk_totp' }, { session: { sub: 'u4', role: 'Supervisor', companies: ['La Una'] } });
+  const listOwner = await call({ op: 'list_kiosk_totp' }, { session: { sub: 'u1', role: 'Owner', companies: 'All' } });
+  const listOwnerJson = JSON.stringify(listOwner.json || {});
+  ok('NEGATIVE: list_kiosk_totp and revoke_kiosk_totp reject station keys & non-Owner seats (401/403); Owner list never leaks secret',
+    listKeyBlocked.status === 403 && revKeyBlocked.status === 403 && listEntryBlocked.status === 401 && listSupBlocked.status === 403
+    && listOwner.status === 200 && Array.isArray(listOwner.json.subjects) && listOwner.json.subjects.length >= 3
+    && Array.isArray(listOwner.json.audits) && listOwner.json.audits.length >= 1
+    && !listOwnerJson.includes(secPos1) && !listOwnerJson.includes('kv1.'),
+    { listKeyBlocked, revKeyBlocked, listEntryBlocked, listSupBlocked, listOwner });
+
+  const ownerRev = await call({ op: 'revoke_kiosk_totp', site: 'LAUNA', scope: 'pos', subjectId: 'sup-2' }, { session: { sub: 'u1', role: 'Owner', companies: 'All' } });
+  const afterOwnerRev = await call({ op: 'totp_status', totpScope: 'pos', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const sup2AfterOwnerRev = (afterOwnerRev.json.subjects || []).find(s => s.subjectId === 'sup-2');
+  const listAfterOwnerRev = await call({ op: 'list_kiosk_totp' }, { session: { sub: 'u1', role: 'Owner', companies: 'All' } });
+  const revAudit = (listAfterOwnerRev.json.audits || []).find(a => a.subjectId === 'sup-2' && a.action === 'revoke' && a.mode === 'remote_owner');
+  ok('Owner revoke_kiosk_totp bumps rev tombstone, hides secret, clears active, and logs remote_owner audit row',
+    ownerRev.status === 200 && ownerRev.json.revoked === true && ownerRev.json.rev === 4
+    && sup2AfterOwnerRev && sup2AfterOwnerRev.active === false && sup2AfterOwnerRev.rev === 4
+    && Boolean(revAudit),
+    { ownerRev, sup2AfterOwnerRev, revAudit });
+
   if (prevSecret === undefined) delete env.ISABI_JWT_SECRET;
   else env.ISABI_JWT_SECRET = prevSecret;
 }

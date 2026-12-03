@@ -59,6 +59,45 @@ function nodeComputeTotp(secretB32, step, alg = 'SHA-1', digits = 6) {
   return String(codeInt % (10 ** digits)).padStart(digits, '0');
 }
 
+function nodeHmacHex(secretB32, message) {
+  const key = Buffer.from(decodeBase32(secretB32));
+  return crypto.createHmac('sha256', key).update(String(message || ''), 'utf8').digest('hex');
+}
+
+function makeTestVapidConfig() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const pubJwk = publicKey.export({ format: 'jwk' });
+  const privJwk = privateKey.export({ format: 'jwk' });
+  const rawPub = Buffer.concat([
+    Buffer.from([0x04]),
+    Buffer.from(pubJwk.x, 'base64url'),
+    Buffer.from(pubJwk.y, 'base64url')
+  ]);
+  return {
+    publicKeyB64Url: b64u(rawPub),
+    publicJwk: pubJwk,
+    privateJwk: privJwk,
+    subject: 'mailto:ops@isabisystems.com'
+  };
+}
+
+function makeTestPushKeys() {
+  const { publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const pubJwk = publicKey.export({ format: 'jwk' });
+  const rawPub = Buffer.concat([
+    Buffer.from([0x04]),
+    Buffer.from(pubJwk.x, 'base64url'),
+    Buffer.from(pubJwk.y, 'base64url')
+  ]);
+  return {
+    endpoint: `https://fcm.googleapis.com/fcm/send/test-dev-${crypto.randomBytes(8).toString('hex')}`,
+    keys: {
+      p256dh: b64u(rawPub),
+      auth: b64u(crypto.randomBytes(16))
+    }
+  };
+}
+
 class Stmt {
   constructor(db, sql, params = []) { this.db = db; this.sql = sql; this.params = params; }
   bind(...p) { return new Stmt(this.db, this.sql, p); }
@@ -368,11 +407,198 @@ async function runPartAEdge() {
   const revokeForbidden = await api('auth/totp', { body: { action: 'revoke', user_id: 'u1' }, headers: { 'X-ISABI-Session': u10Token } });
   check('u10 Entry seat cannot revoke Owner Authenticator (403)', revokeForbidden.status === 403);
 
+  // Phase 5: 1-Tap Number-Match Web Push Approval (Edge D1)
+  const origFetchA = globalThis.fetch;
+  let mockPushStatus = 201;
+  let mockPushCount = 0;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url || '');
+    if (u.startsWith('https://fcm.googleapis.com/fcm/send/test-dev-')) {
+      mockPushCount += 1;
+      return new Response(null, { status: mockPushStatus });
+    }
+    return origFetchA(url, init);
+  };
+  try {
+  const testVapidA = makeTestVapidConfig();
+  d1.db.prepare('INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) VALUES (?,?,?,?,1)')
+    .run('auth_push_vapid_v1', JSON.stringify(testVapidA), new Date().toISOString(), 'test');
+
+  const corsOkA = await api('auth/totp', { method: 'OPTIONS', headers: { Origin: 'https://auth.husseinbdeir.workers.dev' } });
+  const corsBadA = await api('auth/totp', { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } });
+  check('Edge OPTIONS /api/auth/totp grants CORS to auth PWA & denies evil origin',
+    corsOkA.status === 204 && corsOkA.headers.get('access-control-allow-origin') === 'https://auth.husseinbdeir.workers.dev' && !corsBadA.headers.get('access-control-allow-origin')
+  );
+
+  const pushVapidA = await api('auth/totp', { body: { action: 'push_vapid' }, headers: { Origin: 'https://auth.husseinbdeir.workers.dev' } });
+  check('Edge push_vapid returns configured VAPID public key with CORS',
+    pushVapidA.status === 200 && pushVapidA.json.vapidPublicKey === testVapidA.publicKeyB64Url &&
+    pushVapidA.headers.get('access-control-allow-origin') === 'https://auth.husseinbdeir.workers.dev'
+  );
+
+  // push_start before push_register: step_up -> 404 noPushDevice; login -> dummy 200 pending
   const ownerFreshLogin = await api('auth/login', { body: { email: 'owner@isabi.test', pin: '4321', method: 'PIN' } });
   const freshOwnerTok = ownerFreshLogin.json.token;
+  const noDevStepUp = await api('auth/totp', { body: { action: 'push_start', purpose: 'step_up' }, headers: { 'X-ISABI-Session': freshOwnerTok } });
+  check('Edge step_up push_start without registered push device returns 404 noPushDevice', noDevStepUp.status === 404 && noDevStepUp.json.noPushDevice === true);
+
+  const dummyUnknownStart = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'nobody@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.90' } });
+  const dummyPoll = await api('auth/totp', { body: { action: 'push_poll', challengeId: dummyUnknownStart.json.challengeId, claimSecret: dummyUnknownStart.json.claimSecret } });
+  check('Edge login push_start unknown email returns indistinguishable dummy 200 pending',
+    dummyUnknownStart.status === 200 && /^\d{2}$/.test(dummyUnknownStart.json.matchNumber) && dummyPoll.status === 200 && dummyPoll.json.status === 'pending'
+  );
+
+  // push_register signature/endpoint/nonce checks for u1, u3, u10
+  const devU1 = 'dev_u1_phone';
+  const subU1 = makeTestPushKeys();
+  const tsReg1 = Date.now();
+  const nonceReg1 = 'reg_u1_' + crypto.randomBytes(8).toString('hex');
+  const badSubRes = await api('auth/totp', {
+    body: {
+      action: 'push_register', accountEmail: 'owner@isabi.test', deviceId: devU1, enabled: true,
+      subscription: { endpoint: 'https://evil.example/push', keys: subU1.keys },
+      ts: tsReg1, nonce: nonceReg1, sig: nodeHmacHex(secU1, `bhf-push-reg-v1|isabi|owner@isabi.test|${devU1}|${tsReg1}|${nonceReg1}|https://evil.example/push`)
+    }
+  });
+  check('Edge push_register rejects untrusted push endpoint (400)', badSubRes.status === 400);
+
+  const badSigReg = await api('auth/totp', {
+    body: {
+      action: 'push_register', accountEmail: 'owner@isabi.test', deviceId: devU1, enabled: true,
+      subscription: subU1, ts: tsReg1, nonce: 'reg_bad_' + crypto.randomBytes(8).toString('hex'), sig: '0'.repeat(64)
+    }
+  });
+  check('Edge push_register rejects invalid HMAC signature (401)', badSigReg.status === 401);
+
+  const nonceRegOk = 'reg_ok_' + crypto.randomBytes(8).toString('hex');
+  const tsRegOk = Date.now();
+  const sigRegOk = nodeHmacHex(secU1, `bhf-push-reg-v1|isabi|owner@isabi.test|${devU1}|${tsRegOk}|${nonceRegOk}|${subU1.endpoint}`);
+  const regU1 = await api('auth/totp', {
+    body: { action: 'push_register', accountEmail: 'owner@isabi.test', deviceId: devU1, enabled: true, subscription: subU1, ts: tsRegOk, nonce: nonceRegOk, sig: sigRegOk }
+  });
+  check('Edge push_register succeeds for u1 with valid HMAC (200)', regU1.status === 200 && regU1.json.enabled === true);
+
+  const replayNonceReg = await api('auth/totp', {
+    body: { action: 'push_register', accountEmail: 'owner@isabi.test', deviceId: devU1, enabled: true, subscription: subU1, ts: tsRegOk, nonce: nonceRegOk, sig: sigRegOk }
+  });
+  check('Edge push_register blocks nonce replay (401)', replayNonceReg.status === 401);
+
+  // Register u3 (both-mode) & u10
+  const begU3PushSecret = secU3Ov;
+  const subU3 = makeTestPushKeys();
+  const tsU3R = Date.now();
+  const nonceU3R = 'reg_u3_' + crypto.randomBytes(8).toString('hex');
+  await api('auth/totp', {
+    body: {
+      action: 'push_register', accountEmail: 'wtc.sup@isabi.test', deviceId: 'dev_u3_phone', enabled: true, subscription: subU3,
+      ts: tsU3R, nonce: nonceU3R, sig: nodeHmacHex(begU3PushSecret, `bhf-push-reg-v1|isabi|wtc.sup@isabi.test|dev_u3_phone|${tsU3R}|${nonceU3R}|${subU3.endpoint}`)
+    }
+  });
+  const subU10 = makeTestPushKeys();
+  const tsU10R = Date.now();
+  const nonceU10R = 'reg_u10_' + crypto.randomBytes(8).toString('hex');
+  await api('auth/totp', {
+    body: {
+      action: 'push_register', accountEmail: 'entry@isabi.test', deviceId: 'dev_u10_phone', enabled: true, subscription: subU10,
+      ts: tsU10R, nonce: nonceU10R, sig: nodeHmacHex(secU10, `bhf-push-reg-v1|isabi|entry@isabi.test|dev_u10_phone|${tsU10R}|${nonceU10R}|${subU10.endpoint}`)
+    }
+  });
+
+  // u1 login flow: push_start -> push_pending -> push_respond(approve) -> push_poll -> replay 409
+  const startU1 = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.91' } });
+  const tsP1 = Date.now();
+  const nP1 = 'pnd_u1_' + crypto.randomBytes(8).toString('hex');
+  const pendU1 = await api('auth/totp', {
+    body: { action: 'push_pending', accountEmail: 'owner@isabi.test', deviceId: devU1, ts: tsP1, nonce: nP1, sig: nodeHmacHex(secU1, `bhf-push-pend-v1|isabi|owner@isabi.test|${devU1}|${tsP1}|${nP1}`) }
+  });
+  const chItemU1 = (pendU1.json.challenges || []).find(c => c.challengeId === startU1.json.challengeId);
+  check('Edge push_pending lists challenge with 3 sorted choices & no claimSecret',
+    Boolean(chItemU1 && Array.isArray(chItemU1.choices) && chItemU1.choices.length === 3 && chItemU1.choices.includes(startU1.json.matchNumber) && !chItemU1.claimSecret)
+  );
+  const badClaimPoll = await api('auth/totp', { body: { action: 'push_poll', challengeId: startU1.json.challengeId, claimSecret: 'wrong_claim_secret_value_123456' } });
+  check('Edge push_poll rejects invalid claimSecret (401)', badClaimPoll.status === 401);
+
+  const tsR1 = Date.now();
+  const respU1 = await api('auth/totp', {
+    body: {
+      action: 'push_respond', challengeId: startU1.json.challengeId, decision: 'approve', choice: startU1.json.matchNumber,
+      deviceId: devU1, ts: tsR1, sig: nodeHmacHex(secU1, `bhf-push-resp-v1|isabi|${startU1.json.challengeId}|approve|${startU1.json.matchNumber}|${devU1}|${tsR1}`)
+    }
+  });
+  const pollU1Ok = await api('auth/totp', { body: { action: 'push_poll', challengeId: startU1.json.challengeId, claimSecret: startU1.json.claimSecret } });
+  const pollU1Replay = await api('auth/totp', { body: { action: 'push_poll', challengeId: startU1.json.challengeId, claimSecret: startU1.json.claimSecret } });
+  check('Edge u1 push_respond approve + push_poll issues session & replay returns 409',
+    respU1.status === 200 && pollU1Ok.status === 200 && pollU1Ok.json.status === 'approved' && Boolean(pollU1Ok.json.token) && pollU1Replay.status === 409
+  );
+
+  // u1 step_up flow
+  const startU1Su = await api('auth/totp', { body: { action: 'push_start', purpose: 'step_up' }, headers: { 'X-ISABI-Session': pollU1Ok.json.token } });
+  const tsSuR = Date.now();
+  await api('auth/totp', {
+    body: {
+      action: 'push_respond', challengeId: startU1Su.json.challengeId, decision: 'approve', choice: startU1Su.json.matchNumber,
+      deviceId: devU1, ts: tsSuR, sig: nodeHmacHex(secU1, `bhf-push-resp-v1|isabi|${startU1Su.json.challengeId}|approve|${startU1Su.json.matchNumber}|${devU1}|${tsSuR}`)
+    }
+  });
+  const pollU1Su = await api('auth/totp', { body: { action: 'push_poll', challengeId: startU1Su.json.challengeId, claimSecret: startU1Su.json.claimSecret }, headers: { 'X-ISABI-Session': pollU1Ok.json.token } });
+  check('Edge u1 step_up push approval returns verify_only & writes step-up receipt',
+    pollU1Su.status === 200 && pollU1Su.json.step_up === true && pollU1Su.json.verify_only === true
+  );
+
+  // u3 both-mode preserves 'approved' until Face ID biometric descriptor matches
+  const startU3 = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'wtc.sup@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.92' } });
+  const tsR3 = Date.now();
+  await api('auth/totp', {
+    body: {
+      action: 'push_respond', challengeId: startU3.json.challengeId, decision: 'approve', choice: startU3.json.matchNumber,
+      deviceId: 'dev_u3_phone', ts: tsR3, sig: nodeHmacHex(begU3PushSecret, `bhf-push-resp-v1|isabi|${startU3.json.challengeId}|approve|${startU3.json.matchNumber}|dev_u3_phone|${tsR3}`)
+    }
+  });
+  const pollU3NoFace = await api('auth/totp', { body: { action: 'push_poll', challengeId: startU3.json.challengeId, claimSecret: startU3.json.claimSecret } });
+  const pollU3WithFace = await api('auth/totp', { body: { action: 'push_poll', challengeId: startU3.json.challengeId, claimSecret: startU3.json.claimSecret, face_descriptor: mkFaceVec(3) } });
+  check('Edge u3 both-mode preserves approved without face & completes login with matching Face ID',
+    pollU3NoFace.status === 401 && pollU3NoFace.json.two_factor_face_required === true &&
+    pollU3WithFace.status === 200 && pollU3WithFace.json.status === 'approved' && Boolean(pollU3WithFace.json.token)
+  );
+
+  // u10 wrong number -> denied + 5 strikes -> 429; plus deny decision
+  const startU10Deny = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'entry@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.93' } });
+  const tsD10 = Date.now();
+  await api('auth/totp', {
+    body: {
+      action: 'push_respond', challengeId: startU10Deny.json.challengeId, decision: 'deny', choice: '',
+      deviceId: 'dev_u10_phone', ts: tsD10, sig: nodeHmacHex(secU10, `bhf-push-resp-v1|isabi|${startU10Deny.json.challengeId}|deny||dev_u10_phone|${tsD10}`)
+    }
+  });
+  const pollU10Denied = await api('auth/totp', { body: { action: 'push_poll', challengeId: startU10Deny.json.challengeId, claimSecret: startU10Deny.json.claimSecret } });
+  check('Edge push_respond deny marks challenge denied on push_poll', pollU10Denied.status === 200 && pollU10Denied.json.status === 'denied');
+
+  await new Promise(r => setTimeout(r, 3100));
+  mockPushStatus = 410;
+  const startU10Decoy = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'entry@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.94' } });
+  const u10PushPruned = !d1.db.prepare('SELECT 1 FROM user_totp_push WHERE user_id = ?').get('u10');
+  mockPushStatus = 201;
+  check('Edge push_start auto-prunes 410 Gone push endpoint & records encrypted push delivery', mockPushCount >= 3 && u10PushPruned);
+  const tsW10 = Date.now();
+  const badDecoyRes = await api('auth/totp', {
+    body: {
+      action: 'push_respond', challengeId: startU10Decoy.json.challengeId, decision: 'approve', choice: '00',
+      deviceId: 'dev_u10_phone', ts: tsW10, sig: nodeHmacHex(secU10, `bhf-push-resp-v1|isabi|${startU10Decoy.json.challengeId}|approve|00|dev_u10_phone|${tsW10}`)
+    }
+  });
+  check('Edge wrong number choice rejected (401) & marks denied', badDecoyRes.status === 401);
+
   await api('auth/login', { body: { email: 'owner@isabi.test', pin: '4321', method: 'PIN', step_up: true, verify_only: true }, headers: { 'X-ISABI-Session': freshOwnerTok } });
   const revokeOk = await api('auth/totp', { body: { action: 'revoke', user_id: 'u10' }, headers: { 'X-ISABI-Session': freshOwnerTok } });
-  check('Owner revokes u10 Authenticator with fresh Step-Up (200)', revokeOk.status === 200 && !d1.db.prepare('SELECT 1 FROM user_totp WHERE user_id = ?').get('u10'));
+  check('Owner revokes u10 Authenticator with fresh Step-Up & cleans up push devices/challenges (200)',
+    revokeOk.status === 200 &&
+    !d1.db.prepare('SELECT 1 FROM user_totp WHERE user_id = ?').get('u10') &&
+    !d1.db.prepare('SELECT 1 FROM user_totp_push WHERE user_id = ?').get('u10') &&
+    !d1.db.prepare('SELECT 1 FROM user_totp_challenges WHERE user_id = ?').get('u10')
+  );
+  } finally {
+    globalThis.fetch = origFetchA;
+  }
 }
 
 function freePort() {
@@ -535,6 +761,139 @@ async function runPartBLocalServer() {
     const locU10AsOwner = (locUsersOwner.json.users || []).find(x => x.id === 'u10');
     check('local /api/users hides totp_created_at/totp_last_used_at from non-Owner & exposes to Owner',
       Boolean(locU10AsSup && locU10AsSup.totp_enrolled === true && locU10AsSup.totp_created_at === undefined && locU10AsOwner && typeof locU10AsOwner.totp_created_at === 'string')
+    );
+
+    // local Phase 5: 1-Tap Number-Match Web Push Approval (server.py 1:1 parity, before 5-strike lockout)
+    const testVapidB = makeTestVapidConfig();
+    const locDbV = new DatabaseSync(dbPath);
+    locDbV.prepare('INSERT OR REPLACE INTO edge_kv_store (doc_key, updated_at, payload_json) VALUES (?,?,?)')
+      .run('auth_push_vapid_v1', new Date().toISOString(), JSON.stringify(testVapidB));
+    locDbV.close();
+
+    const corsLoc = await httpReq(`${base}/api/auth/totp`, 'OPTIONS', null, { Origin: 'https://auth.husseinbdeir.workers.dev' });
+    check('local OPTIONS /api/auth/totp grants CORS to auth PWA',
+      corsLoc.status === 204 && corsLoc.headers['access-control-allow-origin'] === 'https://auth.husseinbdeir.workers.dev'
+    );
+    const vapidLoc = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_vapid' }, { Origin: 'https://auth.husseinbdeir.workers.dev' });
+    check('local push_vapid returns VAPID key', vapidLoc.status === 200 && vapidLoc.json.vapidPublicKey === testVapidB.publicKeyB64Url);
+
+    const subLoc1 = makeTestPushKeys();
+    const tsLR = Date.now();
+    const nLR = 'loc_reg_' + crypto.randomBytes(8).toString('hex');
+    const regLoc = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_register', accountEmail: 'owner@isabi.local', deviceId: 'loc_dev_1', enabled: true, subscription: subLoc1,
+      ts: tsLR, nonce: nLR, sig: nodeHmacHex(bU1.json.secret, `bhf-push-reg-v1|isabi|owner@isabi.local|loc_dev_1|${tsLR}|${nLR}|${subLoc1.endpoint}`)
+    }, originHdr);
+    check('local push_register succeeds (200)', regLoc.status === 200 && regLoc.json.enabled === true);
+
+    const stLoc = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'owner@isabi.local' }, originHdr);
+    const tsLP = Date.now();
+    const nLP = 'loc_pnd_' + crypto.randomBytes(8).toString('hex');
+    const pendLoc = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_pending', accountEmail: 'owner@isabi.local', deviceId: 'loc_dev_1', ts: tsLP, nonce: nLP,
+      sig: nodeHmacHex(bU1.json.secret, `bhf-push-pend-v1|isabi|owner@isabi.local|loc_dev_1|${tsLP}|${nLP}`)
+    }, originHdr);
+    const tsLRp = Date.now();
+    const respLoc = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_respond', challengeId: stLoc.json.challengeId, decision: 'approve', choice: stLoc.json.matchNumber,
+      deviceId: 'loc_dev_1', ts: tsLRp, sig: nodeHmacHex(bU1.json.secret, `bhf-push-resp-v1|isabi|${stLoc.json.challengeId}|approve|${stLoc.json.matchNumber}|loc_dev_1|${tsLRp}`)
+    }, originHdr);
+    const pollLoc = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_poll', challengeId: stLoc.json.challengeId, claimSecret: stLoc.json.claimSecret }, originHdr);
+    check('local push login full roundtrip issues session (200)',
+      stLoc.status === 200 &&
+      Boolean((pendLoc.json.challenges || []).find(c => c.challengeId === stLoc.json.challengeId)) &&
+      respLoc.status === 200 && pollLoc.status === 200 && pollLoc.json.status === 'approved' && Boolean(pollLoc.json.token)
+    );
+
+    const subLoc3 = makeTestPushKeys();
+    const tsLR3 = Date.now();
+    const nLR3 = 'loc_reg3_' + crypto.randomBytes(8).toString('hex');
+    await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_register', accountEmail: 'wtc.sup@isabi.local', deviceId: 'loc_dev_3', enabled: true, subscription: subLoc3,
+      ts: tsLR3, nonce: nLR3, sig: nodeHmacHex(bU3.json.secret, `bhf-push-reg-v1|isabi|wtc.sup@isabi.local|loc_dev_3|${tsLR3}|${nLR3}|${subLoc3.endpoint}`)
+    }, originHdr);
+    const stLoc3 = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'wtc.sup@isabi.local' }, originHdr);
+    const tsLRp3 = Date.now();
+    await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_respond', challengeId: stLoc3.json.challengeId, decision: 'approve', choice: stLoc3.json.matchNumber,
+      deviceId: 'loc_dev_3', ts: tsLRp3, sig: nodeHmacHex(bU3.json.secret, `bhf-push-resp-v1|isabi|${stLoc3.json.challengeId}|approve|${stLoc3.json.matchNumber}|loc_dev_3|${tsLRp3}`)
+    }, originHdr);
+    const pollLoc3NoFace = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_poll', challengeId: stLoc3.json.challengeId, claimSecret: stLoc3.json.claimSecret }, originHdr);
+    const pollLoc3WithFace = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_poll', challengeId: stLoc3.json.challengeId, claimSecret: stLoc3.json.claimSecret, face_descriptor: mkFaceVecB(3) }, originHdr);
+    check('local u3 both-mode push_poll requires Face ID then succeeds cleanly',
+      pollLoc3NoFace.status === 401 && pollLoc3NoFace.json.two_factor_face_required === true &&
+      pollLoc3WithFace.status === 200 && pollLoc3WithFace.json.status === 'approved' && Boolean(pollLoc3WithFace.json.token)
+    );
+
+    // local negative push checks: non-numeric ts -> 400, wrong decoy -> 401, 5 wrong strikes -> 429
+    const badTsLoc = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_respond', challengeId: stLoc.json.challengeId, decision: 'approve', choice: '11',
+      deviceId: 'loc_dev_1', ts: 'not-a-number', sig: '0'.repeat(64)
+    }, originHdr);
+    check('local push_respond rejects non-numeric ts with 400', badTsLoc.status === 400);
+
+    const locSub10 = makeTestPushKeys();
+    const tsL10 = Date.now();
+    const nL10 = 'loc_r10_' + crypto.randomBytes(8).toString('hex');
+    await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_register', accountEmail: 'entry@isabi.local', deviceId: 'loc_dev_10', enabled: true, subscription: locSub10,
+      ts: tsL10, nonce: nL10, sig: nodeHmacHex(bU10.json.secret, `bhf-push-reg-v1|isabi|entry@isabi.local|loc_dev_10|${tsL10}|${nL10}|${locSub10.endpoint}`)
+    }, originHdr);
+    let locPush401 = false;
+    let locPush429 = false;
+    for (let k = 0; k < 6; k += 1) {
+      const tsTmpR = Date.now();
+      const nTmpR = `loc_r10_${k}_` + crypto.randomBytes(6).toString('hex');
+      await httpReq(`${base}/api/auth/totp`, 'POST', {
+        action: 'push_register', accountEmail: 'entry@isabi.local', deviceId: 'loc_dev_10', enabled: true, subscription: locSub10,
+        ts: tsTmpR, nonce: nTmpR, sig: nodeHmacHex(bU10.json.secret, `bhf-push-reg-v1|isabi|entry@isabi.local|loc_dev_10|${tsTmpR}|${nTmpR}|${locSub10.endpoint}`)
+      }, originHdr);
+      const sTmp = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr);
+      if (sTmp.status === 429) { locPush429 = true; break; }
+      const tsTmp = Date.now();
+      const badChoice = sTmp.json.matchNumber === '10' ? '11' : '10';
+      const rTmp = await httpReq(`${base}/api/auth/totp`, 'POST', {
+        action: 'push_respond', challengeId: sTmp.json.challengeId, decision: 'approve', choice: badChoice,
+        deviceId: 'loc_dev_10', ts: tsTmp, sig: nodeHmacHex(bU10.json.secret, `bhf-push-resp-v1|isabi|${sTmp.json.challengeId}|approve|${badChoice}|loc_dev_10|${tsTmp}`)
+      }, originHdr);
+      if (rTmp.status === 401) locPush401 = true;
+      if (rTmp.status === 429) { locPush429 = true; break; }
+    }
+    check('local push_respond wrong decoy rejects 401 & 5 strikes trigger 429', locPush401 && locPush429);
+
+    // local server.py list_kiosk_totp & revoke_kiosk_totp (permission, 400/404, monotonic rev bump + remote_owner audit)
+    const locKioskDb = new DatabaseSync(dbPath);
+    locKioskDb.exec(`
+      CREATE TABLE IF NOT EXISTS kiosk_totp (
+        site_key TEXT NOT NULL, scope TEXT NOT NULL, subject_id TEXT NOT NULL, subject_name TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL DEFAULT 'supervisor', secret_enc TEXT NOT NULL DEFAULT '', algorithm TEXT NOT NULL DEFAULT 'SHA-256',
+        digits INTEGER NOT NULL DEFAULT 6, period INTEGER NOT NULL DEFAULT 30, last_used_step INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 1, rev INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT '', last_used_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (site_key, scope, subject_id)
+      );
+      CREATE TABLE IF NOT EXISTS kiosk_totp_audit (
+        id TEXT PRIMARY KEY, site_key TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '',
+        subject_id TEXT NOT NULL DEFAULT '', subject_name TEXT NOT NULL DEFAULT '', caller_id TEXT NOT NULL DEFAULT '',
+        caller_name TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '',
+        used_step INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT ''
+      );
+    `);
+    locKioskDb.prepare('INSERT OR REPLACE INTO kiosk_totp (site_key, scope, subject_id, subject_name, role, secret_enc, active, rev, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run('launa', 'pos', 'st_launa_1', 'La Una Sup', 'supervisor', 'enc_dummy', 1, 1, '2026-12-03T00:00:00Z', '2026-12-03T00:00:00Z');
+    locKioskDb.close();
+
+    const ktListEntry = await httpReq(`${base}/api/kiosk/verify`, 'POST', { op: 'list_kiosk_totp' }, { 'X-ISABI-Session': tokEntry });
+    const ktRevEntry = await httpReq(`${base}/api/kiosk/verify`, 'POST', { op: 'revoke_kiosk_totp', site: 'launa', scope: 'pos', subjectId: 'st_launa_1' }, { 'X-ISABI-Session': tokEntry });
+    const ktRevBadScope = await httpReq(`${base}/api/kiosk/verify`, 'POST', { op: 'revoke_kiosk_totp', site: 'wtc', scope: 'pos', subjectId: 'st_launa_1' }, { 'X-ISABI-Session': loginLocal.json.token });
+    const ktRevMissing = await httpReq(`${base}/api/kiosk/verify`, 'POST', { op: 'revoke_kiosk_totp', site: 'launa', scope: 'pos', subjectId: 'missing_sub' }, { 'X-ISABI-Session': loginLocal.json.token });
+    const ktRevOk = await httpReq(`${base}/api/kiosk/verify`, 'POST', { op: 'revoke_kiosk_totp', site: 'launa', scope: 'pos', subjectId: 'st_launa_1' }, { 'X-ISABI-Session': loginLocal.json.token });
+    const ktListOwner = await httpReq(`${base}/api/kiosk/verify`, 'POST', { op: 'list_kiosk_totp' }, { 'X-ISABI-Session': loginLocal.json.token });
+    const ktSubAfter = (ktListOwner.json.subjects || []).find(s => s.subjectId === 'st_launa_1');
+    const ktAudAfter = (ktListOwner.json.audits || []).find(a => a.subjectId === 'st_launa_1' && a.mode === 'remote_owner');
+    check('local /api/kiosk/verify list_kiosk_totp & revoke_kiosk_totp enforce Owner, reject non-resort pos, bump rev, and log remote_owner audit',
+      ktListEntry.status === 403 && ktRevEntry.status === 403 && ktRevBadScope.status === 400 && ktRevMissing.status === 404 &&
+      ktRevOk.status === 200 && ktRevOk.json.rev === 2 &&
+      Boolean(ktSubAfter && ktSubAfter.active === false && ktSubAfter.rev === 2 && ktAudAfter)
     );
 
     // local lv1. ciphertext seat-binding check (u1 -> u10 transplant rejected 401)

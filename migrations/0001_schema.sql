@@ -657,6 +657,38 @@ CREATE TABLE IF NOT EXISTS user_totp (
   last_used_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS user_totp_push (
+  user_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (user_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_totp_challenges (
+  challenge_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT '',
+  purpose TEXT NOT NULL DEFAULT 'login',
+  match_number TEXT NOT NULL DEFAULT '',
+  choices_json TEXT NOT NULL DEFAULT '[]',
+  claim_hash TEXT NOT NULL DEFAULT '',
+  origin_url TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  is_dummy INTEGER NOT NULL DEFAULT 0,
+  approved_by_device TEXT NOT NULL DEFAULT '',
+  expires_at_ms INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_user_totp_challenges_user ON user_totp_challenges (user_id, status, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS user_totp_push_nonces (
+  nonce TEXT PRIMARY KEY,
+  expires_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS kiosk_totp (
   site_key TEXT NOT NULL,
   scope TEXT NOT NULL,

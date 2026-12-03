@@ -192,7 +192,9 @@ async function ensureVapidKeypair(db, env) {
   return rec;
 }
 
-async function buildVapidAuthHeader(endpointOrigin, vapid) {
+export const AUTH_PUSH_VAPID_KV_KEY = 'auth_push_vapid_v1';
+
+export async function buildVapidAuthHeader(endpointOrigin, vapid) {
   const header = b64UrlEncode(UTF8_ENC.encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
   const exp = Math.floor(Date.now() / 1000) + 43200;
   const payload = b64UrlEncode(UTF8_ENC.encode(JSON.stringify({
@@ -260,19 +262,21 @@ export async function encryptWebPushPayload(subscription, payloadStr) {
   return concatBytes(header, cipher);
 }
 
-async function sendEncryptedPush(sub, payloadObj, vapid) {
+export async function sendEncryptedPush(sub, payloadObj, vapid, opts = {}) {
   const chk = validatePushEndpoint(sub && sub.endpoint);
   if (!chk.ok) return { ok: false, status: 400, expired: false, error: chk.error };
   const bodyBytes = await encryptWebPushPayload(sub, JSON.stringify(payloadObj));
   const authHdr = await buildVapidAuthHeader(chk.origin, vapid);
+  const ttlSec = Math.max(0, Math.min(2419200, Math.floor(Number(opts.ttl !== undefined ? opts.ttl : 86400))));
+  const urgency = opts.urgency === 'high' ? 'high' : 'normal';
   const reqInit = {
     method: 'POST',
     redirect: 'error',
     headers: {
       'Content-Type': 'application/octet-stream',
       'Content-Encoding': 'aes128gcm',
-      'TTL': '86400',
-      'Urgency': 'normal',
+      'TTL': String(ttlSec),
+      'Urgency': urgency,
       'Authorization': authHdr
     },
     body: bodyBytes
