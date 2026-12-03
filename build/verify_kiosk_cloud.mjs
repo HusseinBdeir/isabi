@@ -7,6 +7,7 @@
 
 import { DatabaseSync } from 'node:sqlite';
 import { handleKioskPosVoidFeed, handleKioskPunchFeed, handleKioskVerify } from '../functions/_lib/kiosk_verify.js';
+import { computeTotpAtStep, encodeBase32 } from '../functions/_lib/totp.js';
 import {
   handleIndustryDomainStore, handleRecordsPost, handleSync, isServerOwnedCustomRow, isServerOwnedRowEditKey,
   mirrorStoreDeltaToD1Tables, stripServerOwnedCustomRows
@@ -1235,6 +1236,125 @@ console.log('supervisor domain void snapshots & note clearing without resurrecti
   ok('handleSync (Supervisor & Owner) clears void_reason across customRecords, industryCustomRows & industryRowEdits without resurrection',
     supSyncClr.status === 200 && sExp && !('void_reason' in sExp) && sIcr && !('void_reason' in sIcr) && sIre && !('void_reason' in sIre),
     { supSyncClr, sExp, sIcr, sIre });
+}
+
+console.log('kiosk totp (POS & Attendance offline-sync)');
+{
+  const prevSecret = env.ISABI_JWT_SECRET;
+  const secPos1 = encodeBase32(new Uint8Array([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]));
+  const secPos2 = encodeBase32(new Uint8Array([21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40]));
+  const secAttMgr = encodeBase32(new Uint8Array([41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60]));
+  const nowStep = Math.floor(Date.now() / 30000);
+
+  delete env.ISABI_JWT_SECRET;
+  const noSec = await call({
+    op: 'totp_enroll', totpScope: 'pos', site: 'LAUNA', subjectId: 'sup-1', secret: secPos1, rev: 1
+  }, { key: KEY_TILL_ONLY });
+  ok('NEGATIVE: totp_enroll returns 503 when ISABI_JWT_SECRET is missing', noSec.status === 503, noSec);
+
+  env.ISABI_JWT_SECRET = 'kiosk-totp-test-secret-phase3b-32bytes!!';
+
+  const attKeyOnPos = await call({
+    op: 'totp_enroll', totpScope: 'pos', site: 'LAUNA', subjectId: 'sup-1', secret: secPos1, rev: 1
+  }, { key: KEY_ATT_ONLY });
+  ok('NEGATIVE: attendance station key is rejected (403) on POS TOTP ops', attKeyOnPos.status === 403, attKeyOnPos);
+
+  const posKeyOnAtt = await call({
+    op: 'totp_enroll', totpScope: 'attendance', site: 'LAUNA', subjectId: 'mgr', secret: secAttMgr, rev: 1
+  }, { key: KEY_TILL_ONLY });
+  ok('NEGATIVE: pos station key is rejected (403) on Attendance TOTP ops', posKeyOnAtt.status === 403, posKeyOnAtt);
+
+  const posOnWtc = await call({
+    op: 'totp_enroll', totpScope: 'pos', site: 'WTC', subjectId: 'sup-1', secret: secPos1, rev: 1
+  }, { key: KEY_ANY });
+  ok('NEGATIVE: pos TOTP rejects non-resort site WTC (400)', posOnWtc.status === 400, posOnWtc);
+
+  const enrPos1 = await call({
+    op: 'totp_enroll', totpScope: 'pos', site: 'LAUNA', subjectId: 'sup-1', subjectName: 'Supervisor Alpha', role: 'supervisor',
+    secret: secPos1, algorithm: 'SHA-256', rev: 1, initialStep: nowStep - 2
+  }, { key: KEY_TILL_ONLY });
+  const enrPos2 = await call({
+    op: 'totp_enroll', totpScope: 'pos', site: 'LAUNA', subjectId: 'sup-2', subjectName: 'Supervisor Beta', role: 'supervisor',
+    secret: secPos2, algorithm: 'SHA-256', rev: 1
+  }, { key: KEY_TILL_ONLY });
+  const enrAtt = await call({
+    op: 'totp_enroll', totpScope: 'attendance', site: 'WTC', subjectId: 'mgr', subjectName: 'WTC Manager', role: 'manager',
+    secret: secAttMgr, algorithm: 'SHA-256', rev: 1
+  }, { key: KEY_ANY });
+  ok('totp_enroll succeeds for POS (La Una) and Attendance (WTC) without leaking secret',
+    enrPos1.status === 200 && enrPos1.json.ok && enrPos2.json.ok && enrAtt.json.ok
+    && !JSON.stringify(enrPos1.json).includes(secPos1) && !JSON.stringify(enrPos1.json).includes('kv1.'),
+    [enrPos1, enrPos2, enrAtt]);
+
+  const stRes = await call({ op: 'totp_status', totpScope: 'pos', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const stJson = JSON.stringify(stRes.json);
+  ok('totp_status returns metadata only and never leaks ciphertext or Base32 secret',
+    stRes.status === 200 && stRes.json.subjects.length === 2 && !stJson.includes(secPos1) && !stJson.includes('kv1.'),
+    stRes);
+
+  // Transplant test: copy secret_enc encrypted for (launa, pos, sup-1) into (blanca, pos, sup-1) -> AAD decrypt fails
+  const origEnc = d1.rows("SELECT secret_enc FROM kiosk_totp WHERE site_key='launa' AND scope='pos' AND subject_id='sup-1'")[0].secret_enc;
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO kiosk_totp (site_key, scope, subject_id, subject_name, role, secret_enc, algorithm, digits, period, last_used_step, active, rev) VALUES ('blanca','pos','sup-1','Transplant','supervisor',?,'SHA-256',6,30,0,1,1)"
+  ).run(origEnc);
+  const codeNow1 = await computeTotpAtStep(secPos1, nowStep, { algorithm: 'SHA-256', digits: 6 });
+  const transRes = await call({ op: 'totp_verify', totpScope: 'pos', site: 'BLANCA', subjectId: 'sup-1', code: codeNow1 }, { key: KEY_ANY });
+  ok('NEGATIVE: AAD blocks ciphertext transplanted from La Una to Blanca', transRes.status === 200 && transRes.json.matched === false, transRes);
+
+  // 1:N POS supervisor verify omitting subjectId matches sup-2, burns step, then blocks immediate replay
+  const code2Now = await computeTotpAtStep(secPos2, nowStep, { algorithm: 'SHA-256', digits: 6 });
+  const ver2 = await call({
+    op: 'totp_verify', totpScope: 'pos', site: 'LAUNA', code: code2Now, callerId: 'c-1', callerName: 'Maya', action: 'void_sale', targetId: 'sale-99'
+  }, { key: KEY_TILL_ONLY });
+  const replay2 = await call({
+    op: 'totp_verify', totpScope: 'pos', site: 'LAUNA', code: code2Now, callerId: 'c-1', callerName: 'Maya', action: 'void_sale', targetId: 'sale-99'
+  }, { key: KEY_TILL_ONLY });
+  ok('POS 1:N totp_verify matches sup-2, burns step, and blocks replay of same code',
+    ver2.status === 200 && ver2.json.matched === true && ver2.json.subjectId === 'sup-2'
+    && replay2.status === 200 && replay2.json.matched === false && replay2.json.replayed === true,
+    [ver2, replay2]);
+
+  const code2Next = await computeTotpAtStep(secPos2, nowStep + 1, { algorithm: 'SHA-256', digits: 6 });
+  const ver2Next = await call({ op: 'totp_verify', totpScope: 'pos', site: 'LAUNA', code: code2Next }, { key: KEY_TILL_ONLY });
+  ok('next step (+1) still succeeds after previous step was burned', ver2Next.status === 200 && ver2Next.json.matched === true && ver2Next.json.subjectId === 'sup-2', ver2Next);
+
+  // 5-strike rate-limit lockout on fixed IP/subject
+  let lockHit = null;
+  for (let i = 0; i < 6; i++) {
+    const res = await call({ op: 'totp_verify', totpScope: 'attendance', site: 'WTC', subjectId: 'mgr', code: '000000' }, { key: KEY_ANY, ip: '10.99.99.99' });
+    if (res.status === 429) { lockHit = res; break; }
+  }
+  ok('5 wrong TOTP codes trigger 429 rate-limit lockout on Attendance', Boolean(lockHit && lockHit.status === 429 && lockHit.json.rate_limited), lockHit);
+
+  // totp_burn monotonic step sync + future-step cap (+2 max)
+  const burnOk = await call({
+    op: 'totp_burn', totpScope: 'pos', site: 'LAUNA',
+    burns: [
+      { id: 'burn-1', subjectId: 'sup-1', subjectName: 'Supervisor Alpha', callerId: 'c-1', callerName: 'Maya', action: 'void_sale', targetId: 'sale-100', usedStep: nowStep, ts: new Date().toISOString() },
+      { id: 'burn-poison', subjectId: 'sup-1', subjectName: 'Supervisor Alpha', callerId: 'c-1', callerName: 'Maya', action: 'void_sale', targetId: 'sale-101', usedStep: nowStep + 50000, ts: new Date().toISOString() }
+    ]
+  }, { key: KEY_TILL_ONLY });
+  const sup1StepAfter = d1.rows("SELECT last_used_step FROM kiosk_totp WHERE site_key='launa' AND scope='pos' AND subject_id='sup-1'")[0].last_used_step;
+  ok('totp_burn advances normal step and caps future-skewed poison step without bricking supervisor',
+    burnOk.status === 200 && burnOk.json.syncedIds.length === 2 && burnOk.json.clampedIds.includes('burn-poison') && sup1StepAfter === nowStep,
+    { burnOk, sup1StepAfter });
+
+  // Revoke tombstone + stale offline enroll block (including equal-rev tombstone tie) + higher-rev re-enroll
+  const revSup2 = await call({ op: 'totp_revoke', totpScope: 'pos', site: 'LAUNA', subjectId: 'sup-2', rev: 2 }, { key: KEY_TILL_ONLY });
+  const staleResurrect = await call({ op: 'totp_enroll', totpScope: 'pos', site: 'LAUNA', subjectId: 'sup-2', secret: secPos2, rev: 1 }, { key: KEY_TILL_ONLY });
+  const equalRevResurrect = await call({ op: 'totp_enroll', totpScope: 'pos', site: 'LAUNA', subjectId: 'sup-2', secret: secPos2, rev: 2 }, { key: KEY_TILL_ONLY });
+  const stAfterRev = await call({ op: 'totp_status', totpScope: 'pos', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const sup2State = (stAfterRev.json.subjects || []).find(s => s.subjectId === 'sup-2');
+  const reEnrollSup2 = await call({ op: 'totp_enroll', totpScope: 'pos', site: 'LAUNA', subjectId: 'sup-2', secret: secPos2, rev: 3 }, { key: KEY_TILL_ONLY });
+  ok('totp_revoke writes active=0 tombstone; lower/equal-rev enroll cannot resurrect it; higher-rev re-enroll succeeds',
+    revSup2.status === 200 && staleResurrect.json.applied === false && staleResurrect.json.stale_rev === true
+    && equalRevResurrect.json.applied === false && equalRevResurrect.json.stale_rev === true
+    && sup2State && sup2State.active === false && sup2State.rev >= 2
+    && reEnrollSup2.status === 200 && reEnrollSup2.json.applied === true && reEnrollSup2.json.rev === 3,
+    { revSup2, staleResurrect, equalRevResurrect, sup2State, reEnrollSup2 });
+
+  if (prevSecret === undefined) delete env.ISABI_JWT_SECRET;
+  else env.ISABI_JWT_SECRET = prevSecret;
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

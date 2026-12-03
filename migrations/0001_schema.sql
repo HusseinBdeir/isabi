@@ -657,6 +657,41 @@ CREATE TABLE IF NOT EXISTS user_totp (
   last_used_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS kiosk_totp (
+  site_key TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  subject_name TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'supervisor',
+  secret_enc TEXT NOT NULL DEFAULT '',
+  algorithm TEXT NOT NULL DEFAULT 'SHA-256',
+  digits INTEGER NOT NULL DEFAULT 6,
+  period INTEGER NOT NULL DEFAULT 30,
+  last_used_step INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1,
+  rev INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  last_used_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (site_key, scope, subject_id)
+);
+
+CREATE TABLE IF NOT EXISTS kiosk_totp_audit (
+  id TEXT PRIMARY KEY,
+  site_key TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL DEFAULT '',
+  subject_id TEXT NOT NULL DEFAULT '',
+  subject_name TEXT NOT NULL DEFAULT '',
+  caller_id TEXT NOT NULL DEFAULT '',
+  caller_name TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT '',
+  target_id TEXT NOT NULL DEFAULT '',
+  used_step INTEGER NOT NULL DEFAULT 0,
+  mode TEXT NOT NULL DEFAULT 'online',
+  created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_kiosk_totp_audit_site ON kiosk_totp_audit (site_key, scope, created_at DESC);
+
 -- Who saved the Manufacturing store, and when (owner 2026-11-28; functions/_lib/save_log.js): one line per save
 -- through /api/sync with the seat, device, shell, the stamp written and replaced, the row index revision and the
 -- entries the save took out. A stamp no line wrote is a write made outside /api/sync. Pruned after 30 days.
