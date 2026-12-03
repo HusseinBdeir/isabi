@@ -17868,7 +17868,37 @@
       "✓ SAVED": "✓ محفوظ",
       "✕ Show All Extended Entries": "✕ عرض جميع القيود الموسّعة",
       "🔒 Price Agreement": "🔒 اتفاقية السعر",
-      "🔒 Supervisor Only": "🔒 للمشرف فقط"
+      "🔒 Supervisor Only": "🔒 للمشرف فقط",
+      "Night dispatch": "نقلة ليلية",
+      "Night operation (outside active Daytime Hours shift)": "عملية ليلية (خارج وردية ساعات النهار النشطة)",
+      "Night trip": "رحلة ليلية",
+      "Daytime Hours": "ساعات النهار",
+      "Daytime (Some)": "نهار (بعض الشركات)",
+      "Set Daytime": "تعيين كنهار",
+      "Daytime": "نهار",
+      "Use for Daytime Hours": "اعتماد لساعات النهار",
+      "Active Daytime Shift": "وردية النهار النشطة",
+      "DAYTIME HOURS": "ساعات النهار",
+      "DAYTIME VS NIGHT CUTOFF": "حد النهار مقابل الليل",
+      "ACTIVE DAYTIME": "النهار النشط",
+      "Daytime Hours linked to": "تم ربط ساعات النهار بـ",
+      "Already set as the active Daytime Hours shift": "محددة مسبقا كوردية ساعات النهار النشطة",
+      "Already set as Daytime Hours for this company": "محددة مسبقا كساعات النهار لهذه الشركة",
+      "Supervisor or Owner permissions required to update shifts": "مطلوب صلاحيات مشرف أو مالك لتحديث الورديات",
+      "Could not update Daytime Hours": "تعذر تحديث ساعات النهار",
+      "New Daytime Hours shift": "وردية ساعات النهار الجديدة",
+      "Selected work shift is not active in the target company": "الوردية المحددة غير نشطة في الشركة المستهدفة",
+      "Daytime Hours active for this company (times outside this shift count as Night)": "ساعات النهار نشطة لهذه الشركة (الأوقات خارج هذه الوردية تحسب كليل)",
+      "Use this work shift as Daytime Hours (switches off the current Daytime shift)": "اعتماد هذه الوردية كساعات النهار (يوقف وردية النهار الحالية)",
+      "Daytime Hours active for all companies (outside hours count as Night)": "ساعات النهار نشطة لجميع الشركات (الساعات خارجها تحسب كليل)",
+      "Use this work shift as Daytime Hours for all companies": "اعتماد هذه الوردية كساعات النهار لجميع الشركات",
+      "Overtime Registered": "تم تسجيل إضافي",
+      "Register Overtime?": "تسجيل إضافي؟",
+      "Overtime?": "إضافي؟",
+      "Daytime Hours active for selected companies (click to apply to all)": "ساعات النهار نشطة للشركات المحددة (انقر للتطبيق على الجميع)",
+      "Active Daytime Hours shift for this company; select another shift to switch": "وردية ساعات النهار النشطة لهذه الشركة؛ اختر وردية أخرى للتبديل",
+      "Company-fleet loads outside": "نقلات أسطول الشركة خارج",
+      "Unattributed pay:": "أجر غير موزّع:"
     },
     fr: {
       "#1 Cheapest": "#1 Moins cher",
@@ -35718,7 +35748,37 @@
       "✓ SAVED": "✓ ENREGISTRÉ",
       "✕ Show All Extended Entries": "✕ Afficher toutes les écritures étendues",
       "🔒 Price Agreement": "🔒 Accord tarifaire",
-      "🔒 Supervisor Only": "🔒 Superviseur uniquement"
+      "🔒 Supervisor Only": "🔒 Superviseur uniquement",
+      "Night dispatch": "Livraison de nuit",
+      "Night operation (outside active Daytime Hours shift)": "Opération de nuit (hors poste heures de jour actif)",
+      "Night trip": "Trajet de nuit",
+      "Daytime Hours": "Heures de jour",
+      "Daytime (Some)": "Heures de jour (Partiel)",
+      "Set Daytime": "Définir jour",
+      "Daytime": "Jour",
+      "Use for Daytime Hours": "Utiliser pour les heures de jour",
+      "Active Daytime Shift": "Poste de jour actif",
+      "DAYTIME HOURS": "HEURES DE JOUR",
+      "DAYTIME VS NIGHT CUTOFF": "SEUIL JOUR VS NUIT",
+      "ACTIVE DAYTIME": "JOUR ACTIF",
+      "Daytime Hours linked to": "Heures de jour liées à",
+      "Already set as the active Daytime Hours shift": "Déjà définie comme poste actif des heures de jour",
+      "Already set as Daytime Hours for this company": "Déjà définie comme heures de jour pour cette société",
+      "Supervisor or Owner permissions required to update shifts": "Droits de superviseur ou propriétaire requis pour modifier les postes",
+      "Could not update Daytime Hours": "Impossible de mettre à jour les heures de jour",
+      "New Daytime Hours shift": "Nouveau poste heures de jour",
+      "Selected work shift is not active in the target company": "Le poste sélectionné n’est pas actif dans la société cible",
+      "Daytime Hours active for this company (times outside this shift count as Night)": "Heures de jour actives pour cette société (les heures hors poste comptent en nuit)",
+      "Use this work shift as Daytime Hours (switches off the current Daytime shift)": "Utiliser ce poste comme heures de jour (remplace le poste de jour actuel)",
+      "Daytime Hours active for all companies (outside hours count as Night)": "Heures de jour actives pour toutes les sociétés (hors poste = nuit)",
+      "Use this work shift as Daytime Hours for all companies": "Utiliser ce poste comme heures de jour pour toutes les sociétés",
+      "Overtime Registered": "Heures Sup. Enregistrées",
+      "Register Overtime?": "Enregistrer Heures Sup. ?",
+      "Overtime?": "Heures Sup. ?",
+      "Daytime Hours active for selected companies (click to apply to all)": "Heures de jour actives pour les sociétés sélectionnées (cliquer pour tout appliquer)",
+      "Active Daytime Hours shift for this company; select another shift to switch": "Poste heures de jour actif pour cette société ; sélectionnez un autre poste pour changer",
+      "Company-fleet loads outside": "Voyages flotte propre hors",
+      "Unattributed pay:": "Paie non imputée :"
     }
   };
 
@@ -36892,6 +36952,28 @@
 
     m = trimmed.match(/^Filter all\s+(\d+)\s+panels to actionable exceptions\s*\((.+)\)$/i);
     if (m) return lang === 'ar' ? `تصفية جميع اللوحات الـ ${m[1]} لإظهار الاستثناءات القابلة للمعالجة` : `Filtrer les ${m[1]} panneaux sur les exceptions à traiter`;
+
+    m = trimmed.match(/^Filter all\s+(\d+)\s+panels to night operations outside\s+(.+?)\s*\(([^,]+),\s*Night\s+([^)]+)\)$/i);
+    if (m) {
+      const shNm = translateCore(m[2], lang, depth + 1);
+      return lang === 'ar'
+        ? `تصفية اللوحات الـ ${m[1]} للعمليات الليلية خارج ${shNm} (${m[3]}، الليل ${m[4]})`
+        : `Filtrer les ${m[1]} panneaux sur les opérations de nuit hors ${shNm} (${m[3]}, nuit ${m[4]})`;
+    }
+
+    m = trimmed.match(/^(\d+)\s+(night|overtime)\s+(dispatch|haul)s?$/i);
+    if (m) {
+      const isNightK = /^night$/i.test(m[2]);
+      const isHaulK = /^haul$/i.test(m[3]);
+      if (lang === 'ar') {
+        const nounAr = isHaulK ? (isNightK ? 'نقلة ليلية' : 'نقلة إضافية') : (isNightK ? 'شحنة ليلية' : 'شحنة إضافية');
+        return `${m[1]} ${nounAr}`;
+      }
+      const nVal = Number(m[1]);
+      const baseFr = isHaulK ? (nVal > 1 ? 'trajets' : 'trajet') : (nVal > 1 ? 'livraisons' : 'livraison');
+      const adjFr = isNightK ? 'de nuit' : (nVal > 1 ? 'supplémentaires' : 'supplémentaire');
+      return `${m[1]} ${baseFr} ${adjFr}`;
+    }
 
     m = trimmed.match(/^Includes Sales & Raw tickets from\s+(.+?)\s+logged via Yesterday's After-Hours\s*\((.+)\)$/i);
     if (m) return lang === 'ar' ? `يشمل إيصالات المبيعات والمواد من ${translateMonthTokens(m[1], lang)} المسجلة بعد الدوام` : `Inclut les bons ventes et matières du ${translateMonthTokens(m[1], lang)} saisis hors horaires`;
