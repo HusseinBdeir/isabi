@@ -665,6 +665,7 @@ CREATE TABLE IF NOT EXISTS user_totp_push (
   auth TEXT NOT NULL,
   label TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT '',
+  last_push_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (user_id, device_id)
 );
 
