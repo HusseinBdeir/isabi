@@ -5851,6 +5851,34 @@ export function mergeCompanyPolicyDefaultEntry(curRaw, incRaw) {
     bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(curMs) ? curMs + 1000 : 0);
   }
 
+  // Sub-clock 4: which shift defines Daytime Hours (daytime_shift = { shift_id, updated_at }).
+  // An older whole-entry save never reverts a newer Daytime Hours selection.
+  const validDaytime = v => (v && typeof v === 'object' && !Array.isArray(v) && typeof v.shift_id === 'string' && v.shift_id.trim())
+    ? { shift_id: v.shift_id.trim(), updated_at: String(v.updated_at || '') }
+    : null;
+  const curDay = validDaytime(curObj.daytime_shift);
+  const incDay = validDaytime(incObj.daytime_shift);
+  const curDayTs = String((curDay && curDay.updated_at) || '');
+  const incDayTs = String((incDay && incDay.updated_at) || '');
+  if (incWinsOverall) {
+    if (curDay && (!incDay || (curDayTs && (!incDayTs || tsCmp(curDayTs, incDayTs) > 0)))) {
+      merged.daytime_shift = curDay;
+      const incMs = Date.parse(nxtTs);
+      bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(incMs) ? incMs + 1000 : 0);
+    } else if (incDay) {
+      merged.daytime_shift = incDay;
+    } else {
+      delete merged.daytime_shift;
+    }
+  } else if (incDay && (!curDay || (incDayTs && (!curDayTs || tsCmp(incDayTs, curDayTs) > 0)))) {
+    merged.daytime_shift = incDay;
+    bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(curMs) ? curMs + 1000 : 0);
+  } else if (curDay) {
+    merged.daytime_shift = curDay;
+  } else {
+    delete merged.daytime_shift;
+  }
+
   // Posted perk months: their own month-by-month rule, whoever wins the entry.
   const pp = mergePerkPostings(curObj.perk_postings, incObj.perk_postings);
   if (Object.keys(pp).length) merged.perk_postings = pp;
@@ -7012,6 +7040,21 @@ export async function handleKvDoc(request, env, session, docKey, responseProp, b
     if (isDelOp && !String((body && body.id) || '').trim()) {
       return jsonResponse({ ok: false, error: 'Record id is required.' }, 400);
     }
+    let reqDaytimeShiftId = '';
+    let reqDaytimeCos = [];
+    if (reqOp === 'set_company_daytime_shift') {
+      reqDaytimeShiftId = String((body && body.shift_id) || '').trim();
+      if (!reqDaytimeShiftId) {
+        return jsonResponse({ ok: false, error: 'Shift selection is required.' }, 400);
+      }
+      const rawDtCos = Array.isArray(body && body.companies)
+        ? body.companies
+        : ((body && body.company) ? [body.company] : []);
+      reqDaytimeCos = rawDtCos.map(c => String(c || '').trim()).filter(Boolean);
+      if (!reqDaytimeCos.length) {
+        return jsonResponse({ ok: false, error: 'Company scope is required.' }, 400);
+      }
+    }
     if (restrictKvRls) {
       if (reqOp === 'upsert_policy_group' || reqOp === 'delete_policy_group' || reqOp === 'reorder_policy_groups') {
         return jsonResponse({ ok: false, error: 'Row-level security: Owner required to modify global policy groups.' }, 403);
@@ -7197,6 +7240,20 @@ export async function handleKvDoc(request, env, session, docKey, responseProp, b
     const floorErr = checkWorkScheduleMinFloors(toStore, String((body && body.company) || (body && body.item && body.item.company) || ''));
     if (floorErr) {
       return jsonResponse({ ok: false, error: floorErr }, 400);
+    }
+    if (reqOp === 'set_company_daytime_shift') {
+      const reqShLower = reqDaytimeShiftId.toLowerCase();
+      for (const sx of (toStore.shiftTypes || [])) {
+        if (!sx || !sx.voided) continue;
+        const sxId = String(sx.id || sx.shift_code || '').trim().toLowerCase();
+        if (sxId !== reqShLower) continue;
+        const sxCo = String(sx.company || '').trim();
+        for (const rc of reqDaytimeCos) {
+          if (!sxCo || /^all(\s+(bus|companies))?$/i.test(sxCo) || canonEntityKey(sxCo) === canonEntityKey(rc)) {
+            return jsonResponse({ ok: false, error: 'Selected work shift is inactive or deleted.' }, 400);
+          }
+        }
+      }
     }
   }
   if (docKey === 'geo_config') {
