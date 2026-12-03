@@ -414,8 +414,14 @@
       ? new Set((ctx.getCompanyCatalog() || []).filter(c => (c.industry || 'Manufacturing') === indName).map(c => c.name))
       : null;
     const bu = isInd ? null : (ctx.COMPANY_BU_MATCH ? ctx.COMPANY_BU_MATCH[scopeKey] : null);
+    const stObj = ctx && ctx.STATE;
+    const offActive = Boolean(stObj && (stObj._officialScopeActive || stObj.officialBookScope));
+    const isExclFn = (stObj && typeof stObj.isExcludedFromAllBooks === 'function')
+      ? stObj.isExcludedFromAllBooks
+      : (typeof window !== 'undefined' && window.MFG_ENTERPRISE && typeof window.MFG_ENTERPRISE.isExcludedFromAllBooks === 'function' ? window.MFG_ENTERPRISE.isExcludedFromAllBooks : null);
     return function matchCo(r) {
       if (!r || r.voided) return false;
+      if (!offActive && isExclFn && isExclFn(r)) return false;
       const co = String(r.company || '');
       if (bu && co && co !== bu) return false;
       if (indSet && co && !indSet.has(co)) return false;
@@ -451,7 +457,7 @@
     const extLen = Array.isArray(rec.external_movements) ? rec.external_movements.length : 0;
     const convLen = Array.isArray(rec.conversions) ? rec.conversions.length : 0;
     const punchLen = Array.isArray(STATE.kioskPunches) ? STATE.kioskPunches.length : 0;
-    const key = `${scopeKey}|${allowed}|${SEED._customRev || 0}|${STATE._customRev || 0}|${crCount}:${crHash}|${salesLen}|${rawLen}|${expLen}|${prLen}|${extLen}|${convLen}|${punchLen}`;
+    const key = `${scopeKey}|${allowed}|${STATE._officialScopeActive ? 1 : 0}|${STATE._bookScopeRev || 0}|${SEED._customRev || 0}|${STATE._customRev || 0}|${crCount}:${crHash}|${salesLen}|${rawLen}|${expLen}|${prLen}|${extLen}|${convLen}|${punchLen}`;
     if (_txIndexCacheVal && _txIndexCacheKey === key) return _txIndexCacheVal;
 
     const matchCo = buildCompanyMatcher(ctx, scopeKey);

@@ -299,7 +299,8 @@
     const scopeCo = opts.company || (typeof window !== 'undefined' && window.STATE && window.STATE.company ? window.STATE.company : 'ALL');
     const payUsdAuth = (_otSnapE && typeof _otSnapE.canViewPayrollDollarAmounts === 'function' && _otSnapE.canViewPayrollDollarAmounts()) ? '1' : '0';
     const actUserIdx = (typeof window !== 'undefined' && window.STATE && window.STATE.activeUserIdx != null) ? window.STATE.activeUserIdx : '';
-    const eKey = `${seedRev}|${otSnapSig}|${payUsdAuth}|${actUserIdx}|${scopeCo}|${opts.basis === 'tx' ? 'tx' : 'rep'}|${opts.hasSalesTicketSource}|${opts.hasRawTicketSource}|${typeof opts.ticketSign === 'function' ? '1' : '0'}|${_monthsSig(mList)}|${_pbiArrUid(salesRows)}:${(salesRows && salesRows.length) || 0}|${_pbiArrUid(rawRows)}:${(rawRows && rawRows.length) || 0}`;
+    const offRev = (typeof window !== 'undefined' && window.STATE && window.STATE._bookScopeRev) || 0;
+    const eKey = `${seedRev}|${offRev}|${otSnapSig}|${payUsdAuth}|${actUserIdx}|${scopeCo}|${opts.basis === 'tx' ? 'tx' : 'rep'}|${opts.hasSalesTicketSource}|${opts.hasRawTicketSource}|${typeof opts.ticketSign === 'function' ? '1' : '0'}|${_monthsSig(mList)}|${_pbiArrUid(salesRows)}:${(salesRows && salesRows.length) || 0}|${_pbiArrUid(rawRows)}:${(rawRows && rawRows.length) || 0}`;
     if (_enrichMonthsCache.has(eKey)) return _enrichMonthsCache.get(eKey);
     const otSnapAlloc = (_otSnapE && typeof _otSnapE.computeJobOtSnapAllocation === 'function')
       ? _otSnapE.computeJobOtSnapAllocation({ industry: 'Manufacturing', company: scopeCo, basis: opts.basis || 'rep', ignorePeriod: true })
@@ -383,6 +384,7 @@
     for (let i = 0; i < rList.length; i++) {
       const r = rList[i];
       if (!r || r.voided) continue;
+      if (typeof STATE !== 'undefined' && STATE && !STATE._officialScopeActive && typeof STATE.isExcludedFromAllBooks === 'function' && STATE.isExcludedFromAllBooks(r)) continue;
       const ym = String((basis === 'tx' ? r.date : (r.rep_date || r.date)) || '').slice(0, 7);
       if (!ymSet.has(ym)) continue;
       const rLeg = (STATE._officialScopeActive && STATE.officialRawLegAmounts)
@@ -536,6 +538,7 @@
       for (let i = 0; i < tickets.length; i++) {
         const r = tickets[i];
         if (!r || r.voided) continue;
+      if (typeof STATE !== 'undefined' && STATE && !STATE._officialScopeActive && typeof STATE.isExcludedFromAllBooks === 'function' && STATE.isExcludedFromAllBooks(r)) continue;
         const pk = normKey(r.product);
         if (!prodSet.has(pk)) continue;
         const sgn = ticketSignFn(r);
@@ -1373,7 +1376,7 @@
       ? opts.sites
       : ((typeof window !== 'undefined' && window.SEED && window.SEED.records && window.SEED.records.sites) || []);
     const siteRev = (typeof window !== 'undefined' && window.SEED && window.SEED._tableRev && window.SEED.records && sitesPoolArg === window.SEED.records.sites) ? (window.SEED._tableRev.sites || 0) : 0;
-    const qKey = `${seedRev}|${siteRev}:${sitesPoolArg.length}|${asAtDate}|${_pbiArrUid(rawRows)}:${(rawRows && rawRows.length) || 0}|${_pbiArrUid(priceRules)}:${(priceRules && priceRules.length) || 0}`;
+    const qKey = `${seedRev}|${(typeof STATE !== 'undefined' && STATE && STATE._bookScopeRev) || 0}|${siteRev}:${sitesPoolArg.length}|${asAtDate}|${_pbiArrUid(rawRows)}:${(rawRows && rawRows.length) || 0}|${_pbiArrUid(priceRules)}:${(priceRules && priceRules.length) || 0}`;
     if (_quarryCompCache.has(qKey)) return _quarryCompCache.get(qKey);
     const roundFn = v => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
     const rules = (Array.isArray(priceRules) ? priceRules : []).filter(r => r && !r.voided);
@@ -1392,6 +1395,7 @@
     for (let i = 0; i < receipts.length; i++) {
       const r = receipts[i];
       if (!r || r.voided) continue;
+      if (typeof STATE !== 'undefined' && STATE && !STATE._officialScopeActive && typeof STATE.isExcludedFromAllBooks === 'function' && STATE.isExcludedFromAllBooks(r)) continue;
       const rm = String(r.method || 'Credit').trim();
       if (rm === 'Remove' || rm === 'Free' || rm === 'Config' || rm === 'VATConfig') continue;
       const co = String(r.company || '').trim();
@@ -1688,7 +1692,7 @@
   // All 49 Relational Tables organized into 5 BU-Scoped Operational Domains + Dedicated 6 · Universal (All BUs) Shared Master Group
   const TABLE_CATALOG = [
     // 1 · Sales, Pricing & Receivables (5 BU-scoped)
-    { key: 'sales_tickets', group: '1 · Sales, Pricing & Receivables', label: 'Sales Tickets', dvn: 'bhf_salesticket', form: 'sales', cols: ['date', 'rep_date', 'ticket_no', 'company', 'sale_type', 'customer', 'product', 'site', 'truck', 'driver', 'overtime', 'qty', 'uom', 'unit_price', 'price', 'trans_price', 'vat', 'total_ttc', 'method'], relTables: ['customers', 'price_rules', 'products', 'sites', 'equipment', 'drivers', 'receipts', 'vat_invoices'], views: [{ id: 'all', label: 'All Sales Tickets' }, { id: 'delivery', label: 'Delivery Loads', fn: r => /deliv/i.test(r.sale_type) }, { id: 'pickup', label: 'Pick-up (Material Only)', fn: r => /pick/i.test(r.sale_type) }, { id: 'overtime', label: 'Overtime Loads', fn: r => Boolean(r.overtime) }, { id: 'credit', label: 'Credit / Account', fn: r => !/cash/i.test(r.method) }, { id: 'iva', label: 'IVA / VAT 11%', fn: r => r.iva || Number(r.vat || 0) > 0 }, { id: 'recharges', label: 'Group Transfers & Recharges', fn: r => Boolean(window.__mfgRevenueClass) && window.__mfgRevenueClass.classOf(r) === 'recharge' }, { id: 'not_received', label: 'Passed On, Not Received', mfgOnly: true, fn: r => Boolean(window.__mfgRevenueClass && window.__mfgRevenueClass.notReceived) && window.__mfgRevenueClass.notReceived(r) },{ id: 'other_income', label: 'Scrap & Other Income', fn: r => Boolean(window.__mfgRevenueClass) && window.__mfgRevenueClass.classOf(r) === 'other_income' }] },
+    { key: 'sales_tickets', group: '1 · Sales, Pricing & Receivables', label: 'Sales Tickets', dvn: 'bhf_salesticket', form: 'sales', cols: ['date', 'rep_date', 'ticket_no', 'company', 'sale_type', 'customer', 'product', 'site', 'truck', 'driver', 'overtime', 'qty', 'uom', 'unit_price', 'price', 'trans_price', 'vat', 'total_ttc', 'method'], relTables: ['customers', 'price_rules', 'products', 'sites', 'equipment', 'drivers', 'receipts', 'vat_invoices'], views: [{ id: 'all', label: 'All Sales Tickets' }, { id: 'delivery', label: 'Delivery Loads', fn: r => /deliv/i.test(r.sale_type) }, { id: 'pickup', label: 'Pick-up (Material Only)', fn: r => /pick/i.test(r.sale_type) }, { id: 'overtime', label: 'Overtime Loads', fn: r => Boolean(r.overtime) }, { id: 'credit', label: 'Credit / Account', fn: r => !/cash/i.test(r.method) }, { id: 'iva', label: 'VAT 11%', fn: r => r.iva || Number(r.vat || 0) > 0 }, { id: 'recharges', label: 'Group Transfers & Recharges', fn: r => Boolean(window.__mfgRevenueClass) && window.__mfgRevenueClass.classOf(r) === 'recharge' }, { id: 'not_received', label: 'Passed On, Not Received', mfgOnly: true, fn: r => Boolean(window.__mfgRevenueClass && window.__mfgRevenueClass.notReceived) && window.__mfgRevenueClass.notReceived(r) },{ id: 'other_income', label: 'Scrap & Other Income', fn: r => Boolean(window.__mfgRevenueClass) && window.__mfgRevenueClass.classOf(r) === 'other_income' }] },
     { key: 'receipts', group: '1 · Sales, Pricing & Receivables', label: 'Customer Receipts (AR)', dvn: 'bhf_mfgcustomerreceipt', form: 'receipt', cols: ['date', 'rep_date', 'name', 'company', 'customer', 'method', 'kind', 'amount', 'discount', 'vat_invoice', 'record_ticket', 'reference', 'notes'], relTables: ['customers', 'sales_tickets', 'vat_invoices', 'credit_terms'], views: [{ id: 'all', label: 'All Customer Receipts' }, { id: 'cash', label: 'Cash / Check', fn: r => /cash|check|cheque/i.test(r.method || '') }, { id: 'disc', label: 'With Discount / Rebate', fn: r => Number(r.discount || 0) > 0 }] },
     { key: 'vat_invoices', group: '1 · Sales, Pricing & Receivables', label: 'VAT 11% Tax Invoices', dvn: 'bhf_vatinvoice', form: 'vatinvoice', cols: ['invoice_no', 'date', 'company', 'customer', 'start_date', 'end_date', 'net_amount', 'vat_amount', 'total_ttc', 'tickets_count', 'notes'], relTables: ['customers', 'sales_tickets', 'receipts'], views: [{ id: 'all', label: 'All VAT Invoices' }] },
     { key: 'price_rules', group: '1 · Sales, Pricing & Receivables', label: 'Price & Commission Agreements', dvn: 'bhf_pricerule', form: 'pricerule', cols: ['company', 'rule_type', 'customer', 'supplier', 'product', 'site', 'unit', 'unit_price', 'trans_unit_price', 'qty1', 'adj1', 'total1', 'qty2', 'adj2', 'total2', 'start_date', 'end_date', 'matched_tickets'], relTables: ['customers', 'suppliers', 'products', 'sites', 'sales_tickets', 'raw_purchases'], views: [{ id: 'all', label: 'Sales & Commission Agreements', fn: r => !/^(Purchase Price \(Site\)|Transport Price \(Site\))$/i.test(r.rule_type || '') }, { id: 'active', label: 'Active Sales Agreements', fn: r => !r.end_date && !/^(Purchase Price \(Site\)|Transport Price \(Site\)|Commission)$/i.test(r.rule_type || ''), cols: ['company', 'rule_type', 'customer', 'product', 'site', 'unit', 'unit_price', 'trans_unit_price', 'start_date', 'end_date', 'matched_tickets'] }, { id: 'sales', label: 'Customer Delivery & Pickup', fn: r => /sale|pickup|deliv/i.test(r.rule_type || '') && !/^commission$/i.test(r.rule_type || ''), cols: ['company', 'rule_type', 'customer', 'product', 'site', 'unit', 'unit_price', 'trans_unit_price', 'start_date', 'end_date', 'matched_tickets'] }, { id: 'list', label: 'List Prices', fn: r => /list/i.test(r.rule_type || ''), cols: ['company', 'rule_type', 'product', 'unit', 'unit_price', 'start_date', 'end_date', 'matched_tickets'] }, { id: 'commission', label: 'Commission Rules', fn: r => /^commission$/i.test(r.rule_type || ''), cols: ['company', 'supplier', 'product', 'unit', 'unit_price', 'start_date', 'end_date', 'matched_tickets'] }, { id: 'raw_all', label: 'Material & Transport Agreements', fn: r => /^(Purchase Price \(Site\)|Transport Price \(Site\))$/i.test(r.rule_type || ''), cols: ['company', 'rule_type', 'supplier', 'site', 'product', 'unit', 'unit_price', 'trans_unit_price', 'start_date', 'end_date', 'matched_tickets'] }, { id: 'raw_active', label: 'Active Material & Transport', fn: r => !r.end_date && /^(Purchase Price \(Site\)|Transport Price \(Site\))$/i.test(r.rule_type || ''), cols: ['company', 'rule_type', 'supplier', 'site', 'product', 'unit', 'unit_price', 'trans_unit_price', 'start_date', 'end_date', 'matched_tickets'] }, { id: 'raw_purch', label: 'Site Material Cost Rules', fn: r => r.rule_type === 'Purchase Price (Site)', cols: ['company', 'rule_type', 'supplier', 'site', 'product', 'unit', 'unit_price', 'start_date', 'end_date', 'matched_tickets'] }, { id: 'raw_haul', label: 'Site Transport Rate Rules', fn: r => r.rule_type === 'Transport Price (Site)', cols: ['company', 'rule_type', 'supplier', 'site', 'product', 'unit', 'trans_unit_price', 'start_date', 'end_date', 'matched_tickets'] }] },
@@ -1836,7 +1840,7 @@
       { id: 'quarries', label: 'Material & Site Suppliers', fn: (r, rel) => { const se = rel && rel.suppByName[norm(r.name)]; return Boolean((se && (se.is_quarry || se.raw_loads > 0 || se.sites.size > 0)) || /Quarry|Site|Raw Material/i.test(r.category || r.category1 || '')); } },
       { id: 'vendors', label: 'Expense & Parts Vendors', fn: (r, rel) => { const se = rel && rel.suppByName[norm(r.name)]; const isH = Boolean(r.is_truck_owner || Number(r.trucks_count || 0) > 0 || (se && (se.is_hauler || se.trucks.size > 0 || se.haul_loads > 0))); const isQ = Boolean((se && (se.is_quarry || se.raw_loads > 0 || se.sites.size > 0)) || /Quarry|Site|Raw Material/i.test(r.category || r.category1 || '')); return Boolean((se && (se.is_expense || se.expenses_count > 0)) || (!isH && !isQ)); } },
       { id: 'open_ap', label: 'Open AP Balance > $0', fn: (r, rel) => ((rel.suppByName[norm(r.name)] || {}).ap_balance || 0) > 1 },
-      { id: 'iva', label: 'IVA & VAT Registered', fn: r => Boolean(r.iva || r.financial_no || r.mof_no) }
+      { id: 'iva', label: 'VAT Registered', fn: r => Boolean(r.iva || r.financial_no || r.mof_no) }
     ] },
     { key: 'products', group: '6 · Universal (All BUs)', universal: true, navView: 'reg_products', label: 'Products & Grades', singularLabel: 'Product', dvn: 'bhf_product', form: 'product', cols: ['name', 'type', 'uom', 'ton_factor', 'list_price', 'ticket_product', 'fuel_item', 'input_product', 'active_rules', 'sales_loads'], relTables: ['sales_tickets', 'raw_purchases', 'price_rules', 'fuel_intakes', 'product_types', 'uoms'], views: [{ id: 'all', label: 'All Products & Grades' }, { id: 'agg', label: 'Aggregate Grades', fn: r => Boolean(r.ticket_product) }, { id: 'fuel', label: 'Fuel & Lube Items', fn: r => Boolean(r.fuel_item) }] },
     { key: 'items', group: '6 · Universal (All BUs)', universal: true, navView: 'reg_items', label: 'Items & Spare Parts', singularLabel: 'Item', dvn: 'bhf_item', form: 'item', cols: ['name', 'category', 'subcategory', 'uom', 'default_cost', 'tickets_count', 'total_spent', 'min_stock', 'status'], relTables: ['expense_items', 'warehouse_movements', 'repair_items', 'equipment_oil_logs', 'expense_subcategories', 'uoms'], views: [{ id: 'all', label: 'All Items & Spare Parts' }, { id: 'parts', label: 'Spare Parts', fn: r => /spare|part/i.test(r.category || '') }, { id: 'oils', label: 'Oils & Lubricants', fn: r => /oil|lub/i.test(r.category || '') }, { id: 'tools', label: 'Tools & Consumables', fn: r => /tool|consum/i.test(r.category || '') }] },
@@ -4760,13 +4764,13 @@
     switch (pageId) {
       case 'p02_companies':
         return [
-          { key: 'iva', label: 'Customer IVA (VAT)', opts: yn },
+          { key: 'iva', label: 'Customer VAT', opts: yn },
           { key: 'product', label: 'Material / Grade', opts: data.prodOpts },
           { key: 'customer', label: 'Customer', opts: data.custOpts }
         ];
       case 'p03_exceptions':
         return [
-          { key: 'severity', label: 'Exception Queue', opts: ['Overdue AR', 'Uninvoiced IVA', 'Pricing & Lapsed', 'Fleet & Telemetry', 'Payroll & Recon'] },
+          { key: 'severity', label: 'Exception Queue', opts: ['Overdue AR', 'Uninvoiced VAT', 'Pricing & Lapsed', 'Fleet & Telemetry', 'Payroll & Recon'] },
           { key: 'customer', label: 'Customer', opts: data.custOpts },
           { key: 'equipment', label: 'Equipment Unit', opts: data.equipOpts },
           { key: 'supplier', label: 'Supplier / Hauler', opts: data.suppOpts }
@@ -4778,7 +4782,7 @@
           { key: 'site', label: 'Destination Site', opts: data.siteOpts },
           { key: 'saleType', label: 'Sale Type', opts: ['Delivery', 'Pickup'] },
           { key: 'method', label: 'Method', opts: ['Cash', 'Credit'] },
-          { key: 'iva', label: 'Customer IVA', opts: yn },
+          { key: 'iva', label: 'Customer VAT', opts: yn },
           { key: 'driver', label: 'Driver', opts: data.driverOpts }
         ];
       case 'p05_pricing':
@@ -4793,7 +4797,7 @@
       case 'p06_ar':
         return [
           { key: 'customer', label: 'Customer', opts: data.custOpts },
-          { key: 'iva', label: 'VAT Registered (IVA)', opts: yn },
+          { key: 'iva', label: 'VAT Registered', opts: yn },
           { key: 'creditOnly', label: 'Credit Filter', opts: ['Credit Customers', 'Has Open Balance', 'Overdue (>30d)', 'On Account (<$0)'] },
           { key: 'agingBucket', label: 'Aging Bucket', opts: ['Current', '1-10 Days', '11-30 Days', '31-60 Days', '60+ Days', 'On Account'] }
         ];
@@ -4803,7 +4807,7 @@
           { key: 'category', label: 'Expense Category', opts: data.catOpts },
           { key: 'costClass', label: 'Cost Class', opts: ['Production Cost', 'Operating Expense', 'Capital Expenditure'] },
           { key: 'method', label: 'Method', opts: ['Cash', 'Credit'] },
-          { key: 'iva', label: 'Supplier IVA', opts: yn },
+          { key: 'iva', label: 'Supplier VAT', opts: yn },
           { key: 'payableLeg', label: 'Owed For (AP Leg)', opts: ['Material', 'Transport', 'Supplies & services'] },
           { key: 'equipment', label: 'Equipment Unit', opts: data.equipOpts }
         ];
@@ -4848,8 +4852,8 @@
         return [
           { key: 'customer', label: 'Customer', opts: data.custOpts },
           { key: 'supplier', label: 'Supplier', opts: data.suppOpts },
-          { key: 'iva', label: 'Customer IVA', opts: yn },
-          { key: 'supplierIva', label: 'Supplier IVA', opts: yn }
+          { key: 'iva', label: 'Customer VAT', opts: yn },
+          { key: 'supplierIva', label: 'Supplier VAT', opts: yn }
         ];
       case 'p14_cashflow':
         return [
@@ -4907,7 +4911,7 @@
           { key: 'customer', label: 'Customer', opts: data.custOpts },
           { key: 'product', label: 'Material / Grade', opts: data.prodOpts },
           { key: 'site', label: 'Site', opts: data.siteOpts },
-          { key: 'iva', label: 'Customer IVA (VAT)', opts: yn },
+          { key: 'iva', label: 'Customer VAT', opts: yn },
           { key: 'method', label: 'Payment Method', opts: ['Cash', 'Credit'] }
         ];
     }
@@ -4990,7 +4994,7 @@
     const paritySn = sentinels.sharepoint_parity_sentinel || {};
 
     const allowedCosKey = typeof ctx.allowedCompanyNames === 'function' ? ctx.allowedCompanyNames().join(',') : '';
-    const baseCacheKey = `${STATE.company}|${STATE.period}|${STATE.dateFrom || ''}|${STATE.dateTo || ''}|${STATE.basis}|${allowedCosKey}|${STATE._officialScopeActive ? 'OFF' : 'ALL'}|${SEED._customRev || 0}|${(rec.sales_tickets || []).length}|${(rec.raw_purchases || []).length}`;
+    const baseCacheKey = `${STATE.company}|${STATE.period}|${STATE.dateFrom || ''}|${STATE.dateTo || ''}|${STATE.basis}|${allowedCosKey}|${STATE._officialScopeActive ? 'OFF' : 'ALL'}|${STATE._bookScopeRev || 0}|${SEED._customRev || 0}|${(rec.sales_tickets || []).length}|${(rec.raw_purchases || []).length}`;
     if (_pbiBaseCacheKey !== baseCacheKey || !_pbiBaseCacheVal) {
       const mfgMasterPool = list => filterRecords(list || [], { ignorePeriod: true, ignoreSearch: true, excludeMultiIndustrySeed: true });
       const custIvaMap = new Map();
@@ -5841,8 +5845,9 @@
         return mappedSites.sort((a, b) => Number(b.sales_ttc || 0) - Number(a.sales_ttc || 0) || Number(b.raw_cost || 0) - Number(a.raw_cost || 0));
       };
 
+      const hasMfgOffOnlyPbi = Boolean(typeof STATE.hasMfgOfficialOnlyRows === 'function' && STATE.hasMfgOfficialOnlyRows());
       const buildScopedEquip = (salesPool, rawPool, expPool, fuelPool, forceScope = false) => {
-        if (!activeRange && !forceScope && !STATE._officialScopeActive) return m.equipment || [];
+        if (!activeRange && !forceScope && !STATE._officialScopeActive && !hasMfgOffOnlyPbi) return m.equipment || [];
         const eqMap = new Map();
         const ensureEq = name => {
           const ek = norm(name);
@@ -5901,7 +5906,7 @@
         });
       };
 
-      if (activeRange || STATE._officialScopeActive) {
+      if (activeRange || STATE._officialScopeActive || hasMfgOffOnlyPbi) {
         baseProds = buildScopedProds(baseSalesRows, baseRawRows);
       }
       let baseCusts = buildScopedCusts(baseSalesRows, baseRecRows);
@@ -6169,10 +6174,9 @@
         const s = String(lbl || '').trim();
         if (!s) return 'Items';
         const exact = {
-          'Customer IVA (VAT)': 'IVA / VAT Statuses',
-          'Customer IVA': 'IVA / VAT Statuses',
-          'Supplier IVA': 'Supplier IVA Statuses',
-          'VAT Registered (IVA)': 'VAT Statuses',
+          'Customer VAT': 'VAT Statuses',
+          'Supplier VAT': 'Supplier VAT Statuses',
+          'VAT Registered': 'VAT Statuses',
           'Owed For (AP Leg)': 'AP Legs',
           'Transported By': 'Transport Modes',
           'Material / Grade': 'Materials & Grades',
@@ -6679,14 +6683,14 @@
             { label: 'Last Sale', key: 'last_sale', mono: true, fmt: v => esc(String(v || '—').slice(0, 10)) }
           ], overdueCusts, { subtitle: 'Customers with past-due open tickets as at the period end, ranked by overdue amount', unitLabel: 'customers' }) : pbiPanel('Overdue customer balances & credit exposure', '<div class="pbi-empty">Restricted by seat permissions</div>')}
 
-          ${(pbiLens.books && pbiLens.tax) ? pbiTable('IVA customers — VAT receivable & uninvoiced exposure', [
+          ${(pbiLens.books && pbiLens.tax) ? pbiTable('VAT customers — VAT receivable & uninvoiced exposure', [
             { label: 'Customer', key: 'Customer', bold: true },
-            { label: 'IVA', key: 'VAT Registered' },
+            { label: 'VAT', key: 'VAT Registered' },
             { label: 'Loads', key: 'loads', r: true, fmt: v => fmtNum(v) },
             { label: 'Sales ($)', key: 'sales_ttc', r: true, fmt: v => fmtUSD(v, 0) },
             { label: 'Output VAT ($)', key: 'sales_vat', r: true, fmt: v => fmtUSD(v, 0) },
             { label: 'VAT Due ($)', key: 'vat_receivable', r: true, bar: 'brass', fmt: v => `<b>${fmtUSD(v, 0)}</b>` }
-          ], ivaUninvoiced, { subtitle: 'VAT-registered customers carrying unpaid 11% output VAT in their open balance', unitLabel: 'IVA customers' }) : pbiPanel('IVA customers — VAT receivable & uninvoiced exposure', '<div class="pbi-empty">Restricted by seat permissions</div>')}
+          ], ivaUninvoiced, { subtitle: 'VAT-registered customers carrying unpaid 11% output VAT in their open balance', unitLabel: 'VAT customers' }) : pbiPanel('VAT customers — VAT receivable & uninvoiced exposure', '<div class="pbi-empty">Restricted by seat permissions</div>')}
         </div>
 
         ${pbiHeading('3 · Pricing & agreement governance', 'Customer sales on ended agreements (amber) or priced below the agreed / list price (red)')}
@@ -7359,7 +7363,7 @@
           ${pbiTable('Customer balances & aging', [
             { label: 'Rank', raw: (r, idx) => idx + 1, r: true, mono: true },
             { label: 'Customer', key: 'Customer', bold: true },
-            { label: 'IVA', key: 'VAT Registered' },
+            { label: 'VAT', key: 'VAT Registered' },
             { label: 'Balance', key: 'ar_balance', r: true, bar: true, negRed: true, fmt: v => `<b>${fmtUSD(v, 0)}</b>` },
             { label: 'Share', raw: r => Number(r.ar_balance || 0) > 0 ? (Number(r.ar_balance) / totalPosBal) : 0, r: true, fmt: v => v > 0 ? fmtPct(v) : '—' },
             { label: 'Current', key: 'ar_current', r: true, fmt: v => v ? fmtUSD(v, 0) : '—' },
@@ -7502,7 +7506,7 @@
         <div class="pbi-grid-1">
           ${pbiTable('Supplier 3-leg payables & settlements schedule', [
             { label: 'Supplier / Hauler', key: 'Supplier', bold: true },
-            { label: 'IVA', key: 'IVA' },
+            { label: 'VAT', key: 'IVA' },
             { label: 'Raw Loads', key: 'raw_loads', r: true, fmt: v => fmtNum(v) },
             ...(activeRange ? [{ label: 'Opening AP ($)', key: 'opening_ap', r: true, negRed: true, fmt: v => fmtUSD(v, 0) }] : []),
             { label: 'Leg 1 · Material ($)', key: 'ap_material', r: true, fmt: v => fmtUSD(v, 0) },
@@ -8227,7 +8231,7 @@
         <div class="pbi-grid-1">
           ${pbiTable('Supplier 3-leg payables & settlements schedule', [
             { label: 'Supplier / Hauler', key: 'Supplier', bold: true },
-            { label: 'IVA', key: 'IVA' },
+            { label: 'VAT', key: 'IVA' },
             { label: 'Raw Loads', key: 'raw_loads', r: true, fmt: v => fmtNum(v) },
             ...(activeRange ? [{ label: 'Opening AP ($)', key: 'opening_ap', r: true, negRed: true, fmt: v => fmtUSD(v, 0) }] : []),
             { label: 'Leg 1 · Material ($)', key: 'ap_material', r: true, fmt: v => fmtUSD(v, 0) },
@@ -9019,8 +9023,8 @@
           ])}
           ${kpiBand('2 · VAT Invoice Headers & Ticket Linkage Hygiene', [
             { label: 'VAT invoices in register', value: fmtNum(vatInvRows.length), sub: 'Official MOF tax headers' },
-            { label: 'IVA registered customers', value: fmtNum(vatCusts.length), sub: 'Carrying MOF tax numbers' },
-            { label: 'IVA registered suppliers', value: fmtNum(vatSupps.length), sub: 'Input VAT suppliers' },
+            { label: 'VAT registered customers', value: fmtNum(vatCusts.length), sub: 'Carrying MOF tax numbers' },
+            { label: 'VAT registered suppliers', value: fmtNum(vatSupps.length), sub: 'Input VAT suppliers' },
             { label: 'Unlinked VAT invoices', value: fmtNum(paritySn.unlinked_vat_invoices_count || 0), sub: 'Headers without ticket links', tone: 'warn' },
             { label: 'Header vs ticket mismatch', value: fmtNum(paritySn.header_vs_tickets_mismatch_count || 0), sub: 'Typed vs ticketed delta' },
             { label: 'Receipts tagged VAT', value: fmtNum(vatRecs.length), sub: 'Explicit VAT settlement rows' }
@@ -9046,14 +9050,14 @@
         </div>
 
         <div class="pbi-grid-2">
-          ${pbiPanel('Output VAT by customer', buildHorizontalBarChart(vatCusts, 'Customer', 'sales_vat', v => fmtUSD(v, 0), { color: C.navy, maxItems: 8 }), { subtitle: 'Top IVA customers by 11% output VAT' })}
+          ${pbiPanel('Output VAT by customer', buildHorizontalBarChart(vatCusts, 'Customer', 'sales_vat', v => fmtUSD(v, 0), { color: C.navy, maxItems: 8 }), { subtitle: 'Top VAT customers by 11% output VAT' })}
           ${pbiPanel('VAT receivable (due) by customer', buildHorizontalBarChart([...vatCusts].sort((a, b) => Number(b.vat_receivable || 0) - Number(a.vat_receivable || 0)), 'Customer', 'vat_receivable', v => fmtUSD(v, 0), { color: C.brass, maxItems: 8 }), { subtitle: 'Uncollected 11% VAT inside open AR' })}
         </div>
 
         <div class="pbi-grid-1">
           ${pbiTable('Customers — VAT invoiced, collected and due', [
             { label: 'Customer', key: 'Customer', bold: true },
-            { label: 'IVA', key: 'VAT Registered' },
+            { label: 'VAT', key: 'VAT Registered' },
             { label: 'Loads', key: 'loads', r: true, fmt: v => fmtNum(v) },
             { label: 'Net Sales ($)', key: 'net_sales', r: true, fmt: v => fmtUSD(v, 0) },
             { label: 'Output VAT ($)', key: 'sales_vat', r: true, bar: true, fmt: v => `<b>${fmtUSD(v, 2)}</b>` },
@@ -9062,7 +9066,7 @@
             { label: 'Open AR ($)', key: 'ar_balance', r: true, fmt: v => fmtUSD(v, 0) }
           ], vatCusts, {
             subtitle: 'VAT due = 11% on the customer\'s credit sales not yet received, capped at its open balance (any receipt settles net first, VAT last)',
-            unitLabel: 'IVA customers'
+            unitLabel: 'VAT customers'
           })}
         </div>
 
@@ -11202,10 +11206,18 @@
     const rawViews = (meta.key === 'external_movements' && !isHoldingTbl)
       ? [{ id: 'all', label: 'All External Movements' }]
       : (meta.views || [{ id: 'all', label: 'All ' + meta.label }]);
-    const views = ((meta.key === 'sales_tickets' && !STATE._canSeeTaxBreakdown)
+    const baseViews = ((meta.key === 'sales_tickets' && !STATE._canSeeTaxBreakdown)
       ? rawViews.filter(v => v.id !== 'iva')
       : rawViews).filter(v => (isMfgTbl || !v.mfgOnly) && !isMaskedHubViewPbi(meta.key, v.id, _tblCtx));
     const activeViewId = (STATE.tableViews && STATE.tableViews[meta.key]) || 'all';
+    const isMfgOffTbl = isMfgTbl && Boolean(STATE._canSeeTaxBreakdown) && !STATE._officialScopeActive && ['sales_tickets', 'raw_purchases', 'expenses', 'receipts', 'settlements', 'external_movements', 'salaries', 'vat_invoices'].includes(meta.key);
+    const ignorePeriodTbl = isUniv || !['sales_tickets', 'raw_purchases', 'receipts', 'settlements', 'fuel_intakes', 'fuel_malfunctions', 'expenses', 'expense_items', 'salaries', 'attendance', 'external_movements', 'loan_settlements', 'conversions', 'jv_distributions', 'daily_totals'].includes(meta.key);
+    const offOnlyHubRows = isMfgOffTbl
+      ? filterRecords(scopedRawList, { onlyOfficialOnly: true, ignoreSearch: true, tableKey: meta.key, ignoreCompany: isUniv, ignoreRls: isUniv, ignorePeriod: ignorePeriodTbl })
+      : [];
+    const views = (isMfgOffTbl && (offOnlyHubRows.length > 0 || activeViewId === 'official_only'))
+      ? baseViews.concat([{ id: 'official_only', label: 'Official Only', fn: r => Boolean(r && r.official_only === true) }])
+      : baseViews;
     const activeView = views.find(v => v.id === activeViewId) || views[0] || { id: 'all', label: 'All ' + meta.label };
     const rawSearchCols = meta.key === 'sites'
       ? Array.from(new Set(meta.cols.concat(['supplier', 'customer', 'site_category', 'linked_party'])))
@@ -11216,7 +11228,8 @@
       tableKey: meta.key,
       ignoreCompany: isUniv,
       ignoreRls: isUniv,
-      ignorePeriod: isUniv || !['sales_tickets', 'raw_purchases', 'receipts', 'settlements', 'fuel_intakes', 'fuel_malfunctions', 'expenses', 'expense_items', 'salaries', 'attendance', 'external_movements', 'loan_settlements', 'conversions', 'jv_distributions', 'daily_totals'].includes(meta.key)
+      onlyOfficialOnly: isMfgOffTbl && activeView.id === 'official_only',
+      ignorePeriod: ignorePeriodTbl
     });
     const isRawPrMode = meta.key === 'price_rules' && /^raw_/i.test(activeView.id);
     const isExtdTblMode = meta.key === 'external_movements' && isHoldingTbl && activeView.id === 'extended';
@@ -11382,8 +11395,10 @@
               </span>
               <div class="pa-views-segmented-track" role="tablist" aria-label="Table filter views">
                 ${visibleViews.map(vw => {
-                  const vCnt = vw.fn ? baseFiltered.filter(r => vw.fn(r, rel)).length : baseFiltered.length;
-                  return `<button type="button" class="filter-chip view-seg-btn ${vw.id === activeView.id ? 'active' : ''}" data-tbl-view="${esc(vw.id)}" data-tbl-key="${esc(meta.key)}">${esc(vw.label)} <span class="view-seg-cnt mono">(${fmtNum(vCnt)})</span></button>`;
+                  const vCnt = vw.id === 'official_only'
+                    ? (activeView.id === 'official_only' ? baseFiltered.length : offOnlyHubRows.length)
+                    : (vw.fn ? baseFiltered.filter(r => vw.fn(r, rel)).length : baseFiltered.length);
+                  return `<button type="button" class="filter-chip view-seg-btn ${vw.id === activeView.id ? 'active' : ''}${vw.id === 'official_only' ? ' official-only-audit-chip' : ''}" data-tbl-view="${esc(vw.id)}" data-tbl-key="${esc(meta.key)}">${esc(vw.label)} <span class="view-seg-cnt mono">(${fmtNum(vCnt)})</span></button>`;
                 }).join('')}
               </div>
               ${activeView.id !== 'all' && activeView.id !== 'raw_all' ? `
@@ -11602,7 +11617,7 @@
     raw_loads: 'Raw Loads',
     expenses_count: 'Expense Bills',
     active_rules: 'Price Rules',
-    iva: 'IVA (VAT)',
+    iva: 'VAT (11%)',
     ap_balance: 'AP Balance',
     ar_balance: 'AR Balance',
     vat_registered: 'VAT (11%)',
@@ -13330,7 +13345,7 @@
           { key: 'sales_vat', label: 'Output VAT Invoiced (11%)', color: C.navy },
           { key: 'vat_collected', label: 'VAT Collected (Receipts)', color: C.steel }
         ]), {
-          subtitle: '11% Output VAT billed on IVA customers (Account 4427) vs actual VAT receipts collected from customers',
+          subtitle: '11% Output VAT billed on VAT-registered customers (Account 4427) vs actual VAT receipts collected from customers',
           headerRight: modeSwitchHtml,
           legend: [
             { label: 'VAT Invoiced', color: C.navy },

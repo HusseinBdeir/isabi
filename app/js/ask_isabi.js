@@ -659,6 +659,7 @@
       for (let i = 0; i < arr.length; i++) {
         const r = arr[i];
         if (!r || r.voided) continue;
+        if (_ctx.STATE && !_ctx.STATE._officialScopeActive && typeof _ctx.STATE.isExcludedFromAllBooks === 'function' && _ctx.STATE.isExcludedFromAllBooks(r)) continue;
         if (set.size && r.company && !set.has(norm(r.company))) continue;
         if (String(r.date || '').slice(0, 10) === iso) {
           n++;

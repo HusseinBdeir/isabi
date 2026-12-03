@@ -555,7 +555,7 @@
     var spdOff = window.__MFG_SPEED_CACHES_OFF ? '1' : '0';
     return [
       st.company || '', st.period || '', st.dateGrain || '', st.dateFrom || '', st.dateTo || '',
-      st.basis || st.dateBasis || 'rep', st.officialBookScope || '', st._officialScopeActive ? '1' : '0',
+      st.basis || st.dateBasis || 'rep', st.officialBookScope || '', st._officialScopeActive ? '1' : '0', st._bookScopeRev || 0,
       st.activeUserId || st.userId || '', st.activeUserIdx != null ? st.activeUserIdx : '',
       perm.canPay ? '1' : '0', perm.canExp ? '1' : '0', perm.canProfit ? '1' : '0', perm.canBooks ? '1' : '0',
       perm.canBurn ? '1' : '0', perm.canPriceRuleSales ? '1' : '0', perm.canPriceRuleHaul ? '1' : '0',

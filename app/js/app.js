@@ -2434,12 +2434,12 @@
     { code: '2243', name: 'Industrial equipment', cls: '2', automation_mode: 'Category Auto-Map', is_automated: true, source_module: 'Expense Categories (Capital Expenditures)', debit_rule: 'Machinery, crusher, and heavy plant Capex vouchers (ex-VAT)', credit_rule: 'Equipment disposal or asset reclassification', mapped_categories: ['Capital Expenditures'] },
     { code: '2262', name: 'Office and computer equipment', cls: '2', automation_mode: 'Category Auto-Map', is_automated: true, source_module: 'Expense Categories (Minor & IT Capex)', debit_rule: 'Office hardware, weighbridge IT, and minor equipment Capex', credit_rule: 'Asset retirement or reclassification', mapped_categories: ['Minor Equipment', 'Capital Expenditures'] },
     { code: '401', name: 'Suppliers', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: '3-Leg AP & Supplier Settlements', debit_rule: 'Supplier settlement vouchers paid plus rebates received', credit_rule: 'Raw Material Leg 1, Third-Party Transport Leg 2, and Credit Expenses Leg 3' },
-    { code: '4011', name: 'Trade suppliers - goods', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'Material & Transport Receipts', debit_rule: 'Trade supplier payments and purchase returns', credit_rule: 'Billed trade material purchases (TTC when IVA registered)' },
+    { code: '4011', name: 'Trade suppliers - goods', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'Material & Transport Receipts', debit_rule: 'Trade supplier payments and purchase returns', credit_rule: 'Billed trade material purchases (TTC when VAT registered)' },
     { code: '4111', name: 'Trade customers', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'Sales Tickets, VAT Invoices & Receipts', debit_rule: 'Credit sales tickets and VAT tax invoices at full TTC', credit_rule: 'Customer receipt vouchers collected plus discounts and sales returns' },
     { code: '421', name: 'Amounts due to staff', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'Payroll, Freelance & Site Transport', debit_rule: 'Salary and freelance settlement vouchers paid out', credit_rule: 'Earned freelance shifts, site transport, and unpaid staff balances' },
     { code: '4281', name: 'Loans and advances to staff', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'Payroll Post-Cutoff Advances', debit_rule: 'Post-cutoff and future-month salary advances disbursed to staff', credit_rule: 'Applied against subsequent closed-month payroll earnings' },
-    { code: '4425', name: 'VAT on expenses (deductible)', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'VAT Rates & IVA Expense Vouchers', debit_rule: 'Deductible input VAT calculated automatically from active MoF VAT window on IVA expenses and VATRent commissions', credit_rule: 'Quarterly MoF VAT declaration offset or expense reversal' },
-    { code: '4426', name: 'VAT on purchases (deductible)', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'VAT Rates & IVA Material / AP Receipts', debit_rule: 'Deductible input VAT calculated automatically from active MoF VAT window on IVA supplier purchases and settlements', credit_rule: 'Quarterly MoF VAT declaration offset or purchase return' },
+    { code: '4425', name: 'VAT on expenses (deductible)', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'VAT Rates & VAT Expense Vouchers', debit_rule: 'Deductible input VAT calculated automatically from active MoF VAT window on VAT expenses and VATRent commissions', credit_rule: 'Quarterly MoF VAT declaration offset or expense reversal' },
+    { code: '4426', name: 'VAT on purchases (deductible)', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'VAT Rates & VAT Material / AP Receipts', debit_rule: 'Deductible input VAT calculated automatically from active MoF VAT window on VAT supplier purchases and settlements', credit_rule: 'Quarterly MoF VAT declaration offset or purchase return' },
     { code: '4427', name: 'VAT on sales (collected)', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'VAT Rates, Sales Tickets & VAT Invoices', debit_rule: 'VAT on sales returns or quarterly MoF VAT settlement', credit_rule: 'Output VAT collected automatically using active MoF VAT % on taxable sales tickets and VAT invoices' },
     { code: '455', name: 'Other amounts due to partners', cls: '4', automation_mode: 'Direct Formula', is_automated: true, source_module: 'Partner Loans & JV Distributions', debit_rule: 'Loan repayments and JV profit payouts disbursed to partners', credit_rule: 'Partner loan drawdowns, funding inflows, and 50/50 JV site shares' },
     { code: '512', name: 'Banks', cls: '5', automation_mode: 'Direct Formula', is_automated: true, source_module: 'Bank & Cheque Receipts / Settlements', debit_rule: 'Bank transfer and cheque customer receipts or treasury inflows', credit_rule: 'Bank transfer and cheque supplier settlements, salaries, and expenses' },
@@ -3020,7 +3020,8 @@
     const allowedSig = typeof allowedCompanyNames === 'function' ? allowedCompanyNames().join(',') : '';
     const finSig = typeof activeSeatFullFinKey === 'function' ? activeSeatFullFinKey() : 'F1';
     const permSig = typeof activeSeatCashPermSig === 'function' ? activeSeatCashPermSig() : 'P0';
-    const cacheKey = `${effKey}|${rawKey}|${SEED._customRev || 0}|${(STATE && STATE._customRev) || 0}|${allowedSig}|${STATE.basis}|${STATE.period}|${STATE.dateFrom || ''}|${STATE.dateTo || ''}|${finSig}|${permSig}`;
+    const offScope = isOfficialScopeActive();
+    const cacheKey = `${effKey}|${rawKey}|${offScope ? 'OFF' : 'ALL'}|${STATE._bookScopeRev || 0}|${SEED._customRev || 0}|${(STATE && STATE._customRev) || 0}|${allowedSig}|${STATE.basis}|${STATE.period}|${STATE.dateFrom || ''}|${STATE.dateTo || ''}|${finSig}|${permSig}`;
     if (_officialMfgGlCache.has(cacheKey)) return _officialMfgGlCache.get(cacheKey);
     if (_officialMfgGlInFlight.has(cacheKey)) return baseModel;
     _officialMfgGlInFlight.add(cacheKey);
@@ -3030,6 +3031,8 @@
       const coaList = (ctx && ctx.coaAccounts) || [];
       const coaNameMap = new Map(coaList.map(a => [String(a.code), String(a.name || a.code)]));
       const tbModel = tbFn(ctx, '2020-01-01', '9999-12-31');
+      const srcModLbl = offScope ? 'Official Books Ledger' : 'All Books Ledger';
+      const postRuleLbl = offScope ? 'Lebanese General Accounting Plan Official Books Posting' : 'Lebanese General Accounting Plan Posting';
       const glTb = (tbModel && Array.isArray(tbModel.rows) ? tbModel.rows : []).map(row => {
         const cDr = round2(Number(row.cDr || 0));
         const cCr = round2(Number(row.cCr || 0));
@@ -3040,9 +3043,9 @@
           debit: cDr,
           credit: cCr,
           balance: round2(cDr - cCr),
-          source_module: 'Official Books Ledger',
-          debit_rule: 'Lebanese General Accounting Plan Official Books Posting',
-          credit_rule: 'Lebanese General Accounting Plan Official Books Posting'
+          source_module: srcModLbl,
+          debit_rule: postRuleLbl,
+          credit_rule: postRuleLbl
         };
       });
       const jes = typeof rdl.buildJournalEntries === 'function' ? rdl.buildJournalEntries(ctx, '9999-12-31') : [];
@@ -3092,7 +3095,7 @@
     if (ind && ind !== 'Manufacturing' && _iifeBooted && typeof getIndustryGlModel === 'function') {
       return getIndustryGlModel(ind, rawKey, base);
     }
-    if (ind === 'Manufacturing' && _iifeBooted && SEED._recordsReady && isOfficialScopeActive()) {
+    if (ind === 'Manufacturing' && _iifeBooted && SEED._recordsReady && (isOfficialScopeActive() || hasMfgOfficialOnlyRows())) {
       return getOfficialManufacturingGlModel(effKey, rawKey, base);
     }
     return base;
@@ -5220,7 +5223,7 @@
     const hygieneOn = typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Manufacturing');
     const hSig = hygieneOn && typeof computePartyHygieneSig === 'function' ? computePartyHygieneSig('Manufacturing') : '0';
     const wSig = hygieneOn && typeof computeWatermarkSig === 'function' ? computeWatermarkSig('Manufacturing') : '0';
-    const cacheKey = `${allowed.join(',')}|${offScope ? 'OFF' : 'ALL'}|${SEED._customRev || 0}|${sales.length}|${rcpts.length}|${raws.length}|${exps.length}|${spays.length}|h:${hSig}|w:${wSig}`;
+    const cacheKey = `${allowed.join(',')}|${offScope ? 'OFF' : 'ALL'}|${STATE._bookScopeRev || 0}|${SEED._customRev || 0}|${sales.length}|${rcpts.length}|${raws.length}|${exps.length}|${spays.length}|h:${hSig}|w:${wSig}`;
     if (_canonCpCacheVal && _canonCpCacheKey === cacheKey) return _canonCpCacheVal;
     const effCp = (pt, rawNm, rowCo, dIso) => (hygieneOn ? resolveMfgPartyAtRead(pt, rawNm, rowCo, dIso) : String(rawNm || '').trim());
 
@@ -5276,6 +5279,7 @@
     for (let i = 0; i < sales.length; i++) {
       const s = sales[i];
       if (!s || s.voided || s._multiIndustrySeed || !isCoAllowed(s.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(s)) continue;
       if (offScope && !isOfficialRecord(s, 'sales_tickets')) continue;
       const sgn = ticketSign(s);
       if (sgn === 0) continue;
@@ -5308,6 +5312,7 @@
     for (let i = 0; i < rcpts.length; i++) {
       const r = rcpts[i];
       if (!r || r.voided || r._multiIndustrySeed || !r.customer || !isCoAllowed(r.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(r)) continue;
       if (offScope && !isOfficialRecord(r, 'receipts')) continue;
       const rcptAmt = officialReceiptAmounts(r, offScope);
       const amt = rcptAmt.total;
@@ -5333,6 +5338,7 @@
     for (let i = 0; i < raws.length; i++) {
       const r = raws[i];
       if (!r || r.voided || r._multiIndustrySeed || isRemovedTicket(r) || !isCoAllowed(r.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(r)) continue;
       if (offScope && !isOfficialRecord(r, 'raw_purchases')) continue;
       const rSgn = rawSign(r);
       if (rSgn === 0) continue;
@@ -5363,6 +5369,7 @@
     for (let i = 0; i < exps.length; i++) {
       const x = exps[i];
       if (!x || x.voided || x._multiIndustrySeed || !isCoAllowed(x.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(x)) continue;
       if (offScope && !isOfficialRecord(x, 'expenses')) continue;
       const sgn = expenseSign(x);
       if (sgn === 0) continue;
@@ -5531,7 +5538,7 @@
     const periods = m.periods || {};
     const dk = range ? (range.daxKey || daxKeyForWindow(range.from, range.to)) : 'all';
     const exactBucket = dk && periods[dk] ? periods[dk] : null;
-    const rawCacheKey = `${effCoKey}|${allowedCompanyNames().join(',')}|${offScope ? 'OFF' : 'ALL'}|${range ? (range.from + '..' + range.to) : 'ALL'}|${basis}|${SEED._customRev || 0}|${crCount}|${hydSalesLen}|${exactBucket ? dk : ''}`;
+    const rawCacheKey = `${effCoKey}|${allowedCompanyNames().join(',')}|${offScope ? 'OFF' : 'ALL'}|${STATE._bookScopeRev || 0}|${range ? (range.from + '..' + range.to) : 'ALL'}|${basis}|${SEED._customRev || 0}|${crCount}|${hydSalesLen}|${exactBucket ? dk : ''}`;
     if (_localKpiRawCache.has(rawCacheKey)) {
       return Object.assign({}, _localKpiRawCache.get(rawCacheKey));
     }
@@ -5753,19 +5760,20 @@
   function forEachCashCustomDelta(key, matchCoFn, applyRowFn) {
     const arr = (STATE.customRecords && STATE.customRecords[key]) || [];
     const released = releasedKeptCopyIds(key);
+    const offScope = isOfficialScopeActive();
     for (let i = 0; i < arr.length; i++) {
       const r = arr[i];
       if (!r) continue;
       if (r.voided && released.size && r.id != null && released.has(String(r.id))) continue; // read as not there
       if (isAppRecord(r)) {
-        if (!r.voided && !r._absorbedSeedTwin && matchCoFn(r)) applyRowFn(r, 1);
+        if (!r.voided && !r._absorbedSeedTwin && (offScope || !isExcludedFromAllBooks(r)) && matchCoFn(r)) applyRowFn(r, 1);
       } else {
         const orig = resolveSeedOrigRow(key, r);
         if (r.voided) {
           if (orig && matchCoFn(orig)) applyRowFn(orig, -1);
         } else {
           if (orig && matchCoFn(orig)) applyRowFn(orig, -1);
-          if (matchCoFn(r)) applyRowFn(r, 1);
+          if ((offScope || !isExcludedFromAllBooks(r)) && matchCoFn(r)) applyRowFn(r, 1);
         }
       }
     }
@@ -6381,7 +6389,9 @@
     const crCount = Object.values(STATE.customRecords || {}).reduce((a, arr) => a + (Array.isArray(arr) ? arr.length : 0), 0);
     const indEditSig = effInd === 'Manufacturing' ? '' : `${indCashStrHash(JSON.stringify(STATE.industryRowEdits || {}))}:${indCashStrHash(JSON.stringify(STATE.industryCustomRows || {}))}`;
     const allowedKey = typeof allowedCompanyNames === 'function' ? allowedCompanyNames().join(',') : '';
-    const cacheKey = `${rawKey}|${coKey}|${effInd}|${endIso}|${isAllMode ? 'all' : winDays}|${demoOn ? 1 : 0}|${SEED._customRev || 0}|${SEED._industryRev || 0}|${STATE._indCustomRev || 0}|${crCount}|${SEED._recordsReady ? 1 : 0}|${seatKey}|${allowedKey}|${indEditSig}`;
+    const offScopeKey = isOfficialScopeActive() ? 1 : 0;
+    const bookRevKey = STATE._bookScopeRev || 0;
+    const cacheKey = `${rawKey}|${coKey}|${effInd}|${endIso}|${isAllMode ? 'all' : winDays}|${demoOn ? 1 : 0}|${offScopeKey}|${bookRevKey}|${SEED._customRev || 0}|${SEED._industryRev || 0}|${STATE._indCustomRev || 0}|${crCount}|${SEED._recordsReady ? 1 : 0}|${seatKey}|${allowedKey}|${indEditSig}`;
     const cached = _tillSeriesCache.get(cacheKey);
     if (cached) return { rate: cached.rate, days: cached.days.slice() };
 
@@ -6540,7 +6550,7 @@
     const t = range ? range.to : MAX_DATE;
     const crCount = Object.values(STATE.customRecords || {}).reduce((a, arr) => a + (Array.isArray(arr) ? arr.length : 0), 0);
     const hydSalesLen = (SEED.records && Array.isArray(SEED.records.sales_tickets)) ? SEED.records.sales_tickets.length : 0;
-    const cacheKey = `${rawKey}|${coKey}|${allowedCompanyNames().join(',')}|${offScope ? 'OFF' : 'ALL'}|${STATE.basis}|${STATE.period}|${f}|${t}|${SEED._customRev || 0}|${crCount}|${hydSalesLen}|${SEED._recordsReady ? 1 : 0}|${activeSeatFullFinKey()}|${activeSeatCashPermSig()}|${STATE._indCustomRev || 0}|${SEED._industryRev || 0}`;
+    const cacheKey = `${rawKey}|${coKey}|${allowedCompanyNames().join(',')}|${offScope ? 'OFF' : 'ALL'}|${STATE._bookScopeRev || 0}|${STATE.basis}|${STATE.period}|${f}|${t}|${SEED._customRev || 0}|${crCount}|${hydSalesLen}|${SEED._recordsReady ? 1 : 0}|${activeSeatFullFinKey()}|${activeSeatCashPermSig()}|${STATE._indCustomRev || 0}|${SEED._industryRev || 0}`;
     if (_kpiRangeCacheMap.has(cacheKey)) return _kpiRangeCacheMap.get(cacheKey);
 
     const txRaw = computeLocalKPI(m, range, 'tx', coKey);
@@ -6643,7 +6653,7 @@
     const m = mOverride || getModel();
     const mdlProds = m.products || [];
     const range = periodRange(STATE.period);
-    if (!range && !isOfficialScopeActive()) {
+    if (!range && !isOfficialScopeActive() && !hasMfgOfficialOnlyRows()) {
       return mdlProds.map(p => {
         const m3 = productMeters(p.Product, p.qty_sold, p.UoM);
         const rawM3 = productMeters(p.Product, p.raw_qty, p.UoM);
@@ -7565,7 +7575,7 @@
     const partySig = (opts && opts.partySig != null && opts.partySig !== '')
       ? String(opts.partySig)
       : (autoHygiene ? `h:${typeof computePartyHygieneSig === 'function' ? computePartyHygieneSig('Manufacturing') : '0'}|w:${typeof computeWatermarkSig === 'function' ? computeWatermarkSig('Manufacturing') : '0'}` : '');
-    const cacheKey = `${SEED._customRev || 0}|${_GLOBAL_RATES_REV}|${(recs.sales_tickets || []).length}|${(recs.raw_purchases || []).length}|${(recs.expenses || []).length}|${(recs.recurring_expenses || []).length}|${(recs.settlements || []).length}|${(recs.suppliers || []).length}|${targetCo}|${allowed.join(',')}|${offScope ? 1 : 0}|${basis}|${rangeKey}|ps:${partySig}|pr:${partyResolver ? 1 : 0}|${String((effUser && (effUser.id || effUser.email)) || '')}|${String((effUser && effUser.role) || '')}|${String((effUser && effUser.book_scope) || '')}`;
+    const cacheKey = `${SEED._customRev || 0}|${STATE._bookScopeRev || 0}|${_GLOBAL_RATES_REV}|${(recs.sales_tickets || []).length}|${(recs.raw_purchases || []).length}|${(recs.expenses || []).length}|${(recs.recurring_expenses || []).length}|${(recs.settlements || []).length}|${(recs.suppliers || []).length}|${targetCo}|${allowed.join(',')}|${offScope ? 1 : 0}|${basis}|${rangeKey}|ps:${partySig}|pr:${partyResolver ? 1 : 0}|${String((effUser && (effUser.id || effUser.email)) || '')}|${String((effUser && effUser.role) || '')}|${String((effUser && effUser.book_scope) || '')}`;
     if (!opts._noMemo && !window.__MFG_SPEED_CACHES_OFF && _threeLegApCache.has(cacheKey)) return _threeLegApCache.get(cacheKey);
     const effSup = (rawName, rowCo, dIso) => {
       if (!partyResolver) return rawName;
@@ -7695,6 +7705,7 @@
     for (let i = 0; i < raws.length; i++) {
       const rp = raws[i];
       if (!rp || rp.voided || !isCoInScope(rp.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(rp)) continue;
       if (offScope && !isOfficialRecord(rp, 'raw_purchases')) continue;
       if (!inRange(rp.date, rp.rep_date)) continue;
       const mth = String(rp.method || 'Credit').trim();
@@ -7751,6 +7762,7 @@
     for (let i = 0; i < sales.length; i++) {
       const st = sales[i];
       if (!st || st.voided || st.is_internal_sale || !isCoInScope(st.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(st)) continue;
       if (offScope && !isOfficialRecord(st, 'sales_tickets')) continue;
       if (!inRange(st.date, st.rep_date)) continue;
       const mth = String(st.method || 'Credit').trim();
@@ -7781,6 +7793,7 @@
     for (let i = 0; i < exps.length; i++) {
       const x = exps[i];
       if (!x || x.voided || !isCoInScope(x.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(x)) continue;
       if (x.date) {
         const d10 = String(x.date).slice(0, 10);
         if (!maxExpDateByCo[x.company] || d10 > maxExpDateByCo[x.company]) maxExpDateByCo[x.company] = d10;
@@ -7883,6 +7896,7 @@
     for (let i = 0; i < spays.length; i++) {
       const sp = spays[i];
       if (!sp || sp.voided || !isCoInScope(sp.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(sp)) continue;
       if (offScope && !isOfficialRecord(sp, 'settlements')) continue;
       if (!inRange(sp.date, sp.rep_date)) continue;
       const spDate = String((basis === 'rep' ? (sp.rep_date || sp.date) : sp.date) || '').slice(0, 10);
@@ -8106,7 +8120,7 @@
     const partySig = (opts && opts.partySig != null && opts.partySig !== '')
       ? String(opts.partySig)
       : (autoHygiene ? `h:${typeof computePartyHygieneSig === 'function' ? computePartyHygieneSig('Manufacturing') : '0'}|w:${typeof computeWatermarkSig === 'function' ? computeWatermarkSig('Manufacturing') : '0'}` : '');
-    const cacheKey = `${SEED._customRev || 0}|${_GLOBAL_RATES_REV}|${(recs.sales_tickets || []).length}|${(recs.raw_purchases || []).length}|${(recs.expenses || []).length}|${(recs.recurring_expenses || []).length}|${(recs.settlements || []).length}|${(recs.suppliers || []).length}|${targetCo}|${allowed.join(',')}|${offScope ? 1 : 0}|${basis}|ps:${partySig}|pr:${partyResolver ? 1 : 0}|${String((effUser && (effUser.id || effUser.email)) || '')}|${String((effUser && effUser.role) || '')}|${String((effUser && effUser.book_scope) || '')}`;
+    const cacheKey = `${SEED._customRev || 0}|${STATE._bookScopeRev || 0}|${_GLOBAL_RATES_REV}|${(recs.sales_tickets || []).length}|${(recs.raw_purchases || []).length}|${(recs.expenses || []).length}|${(recs.recurring_expenses || []).length}|${(recs.settlements || []).length}|${(recs.suppliers || []).length}|${targetCo}|${allowed.join(',')}|${offScope ? 1 : 0}|${basis}|ps:${partySig}|pr:${partyResolver ? 1 : 0}|${String((effUser && (effUser.id || effUser.email)) || '')}|${String((effUser && effUser.role) || '')}|${String((effUser && effUser.book_scope) || '')}`;
     const effSup = (rawName, rowCo, dIso) => {
       if (!partyResolver) return rawName;
       const resolved = partyResolver(rawName, rowCo, dIso);
@@ -8174,6 +8188,7 @@
     for (let i = 0; i < raws.length; i++) {
       const rp = raws[i];
       if (!rp || rp.voided || !isCoInScope(rp.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(rp)) continue;
       if (offScope && !isOfficialRecord(rp, 'raw_purchases')) continue;
       const mth = String(rp.method || 'Credit').trim();
       if (mth !== 'Credit' && mth !== 'CR Return' && mth !== 'Credit Return') continue;
@@ -8253,6 +8268,7 @@
     for (let i = 0; i < sales.length; i++) {
       const st = sales[i];
       if (!st || st.voided || st.is_internal_sale || !isCoInScope(st.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(st)) continue;
       if (offScope && !isOfficialRecord(st, 'sales_tickets')) continue;
       const mth = String(st.method || 'Credit').trim();
       if ((mth !== 'Credit' && mth !== 'CR Return' && mth !== 'Credit Return') || st.transport_by !== 'Third-party truck') continue;
@@ -8292,6 +8308,7 @@
     for (let i = 0; i < exps.length; i++) {
       const x = exps[i];
       if (!x || x.voided || !isCoInScope(x.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(x)) continue;
       if (x.date) {
         const d10 = String(x.date).slice(0, 10);
         if (!maxExpDateByCo[x.company] || d10 > maxExpDateByCo[x.company]) maxExpDateByCo[x.company] = d10;
@@ -8410,6 +8427,7 @@
     for (let i = 0; i < spays.length; i++) {
       const sp = spays[i];
       if (!sp || sp.voided || !isCoInScope(sp.company)) continue;
+      if (!offScope && isExcludedFromAllBooks(sp)) continue;
       if (offScope && !isOfficialRecord(sp, 'settlements')) continue;
       const spDate = String((basis === 'rep' ? (sp.rep_date || sp.date) : sp.date) || '').slice(0, 10);
       if (!spDate) continue;
@@ -10685,14 +10703,95 @@
         });
       }).map(reclassRow);
     }
+    const offOnlySubByYm = new Map();
+    if (isMfgMonthly && !offMonthly && hasMfgOfficialOnlyRows()) {
+      const coOpt = mk === 'manufacturing-group' ? 'manufacturing-group' : mk;
+      const getSubBk = ds => {
+        const ymNo = ds && ds.length >= 7 ? (ds.slice(0, 4) + ds.slice(5, 7)) : '';
+        if (!/^\d{6}$/.test(ymNo)) return null;
+        let sb = offOnlySubByYm.get(ymNo);
+        if (!sb) {
+          sb = { loads: 0, tons: 0, sales_ttc: 0, sales_rep: 0, net_sales: 0, gross_sales: 0, sales_vat: 0, cash_sales: 0, credit_sales: 0, raw_cost: 0, expenses: 0, exp_rep: 0, receipts: 0 };
+          offOnlySubByYm.set(ymNo, sb);
+        }
+        return sb;
+      };
+      filterRecords(SEED.records.sales_tickets, { ignorePeriod: true, ignoreSearch: true, company: coOpt, onlyOfficialOnly: true }).forEach(s => {
+        if (!s || isAppRecord(s)) return;
+        const sgn = ticketSign(s);
+        if (sgn === 0) return;
+        const ttc = sgn * Number(s.total_ttc != null ? s.total_ttc : s.total || 0);
+        const net = sgn * Number(s.total != null ? s.total : (Number(s.total_ttc || 0) - Number(s.vat || 0)));
+        const vat = sgn * Number(s.vat || 0);
+        const bkTx = getSubBk(String(s.date || '').slice(0, 10));
+        if (bkTx) {
+          if (sgn === 1) bkTx.loads += 1;
+          bkTx.tons += sgn * ticketTons(s);
+          bkTx.sales_ttc += ttc;
+          bkTx.net_sales += net;
+          bkTx.gross_sales += net;
+          bkTx.sales_vat += vat;
+          if (isCashSaleTicket(s)) bkTx.cash_sales += net;
+          else if (isCreditSaleTicket(s)) bkTx.credit_sales += net;
+        }
+        const bkRep = getSubBk(String(s.rep_date || s.date || '').slice(0, 10));
+        if (bkRep) bkRep.sales_rep += ttc;
+      });
+      filterRecords(SEED.records.raw_purchases, { ignorePeriod: true, ignoreSearch: true, company: coOpt, onlyOfficialOnly: true }).forEach(rw => {
+        if (!rw || isAppRecord(rw)) return;
+        const bk = getSubBk(String(rw.date || '').slice(0, 10));
+        if (bk) bk.raw_cost += Number(rw.total != null ? rw.total : (Number(rw.cost || 0) + Number(rw.trans_cost || 0)));
+      });
+      filterRecords(SEED.records.expenses, { ignorePeriod: true, ignoreSearch: true, company: coOpt, onlyOfficialOnly: true }).forEach(ex => {
+        if (!ex || isAppRecord(ex)) return;
+        const sgn = expenseSign(ex);
+        if (sgn === 0 || expenseKind(ex) === 'VAT') return;
+        const amt = sgn * Number(ex.amount || 0);
+        const bk = getSubBk(String(ex.date || '').slice(0, 10));
+        if (bk) bk.expenses += amt;
+        const bkRep = getSubBk(String(ex.rep_date || ex.date || '').slice(0, 10));
+        if (bkRep) bkRep.exp_rep += amt;
+      });
+      filterRecords(SEED.records.receipts, { ignorePeriod: true, ignoreSearch: true, company: coOpt, onlyOfficialOnly: true }).forEach(rc => {
+        if (!rc || isAppRecord(rc) || receiptKind(rc) !== 'Settlement') return;
+        const bk = getSubBk(String(rc.date || '').slice(0, 10));
+        if (bk) bk.receipts += Number(rc.amount || 0) + Number(rc.discount || 0);
+      });
+    }
     return sliced.map(r => {
       const ymNo = String(r.YearMonthNo || monthLabelToYm(r['Year Month']).replace('-', ''));
       const mt = mMap && ymNo ? mMap.get(ymNo) : null;
       const cashTtc = mt ? round2(mt.cash_sales_ttc) : round2(Number(r.cash_sales_ttc != null ? r.cash_sales_ttc : (r.cash_sales || 0)));
       const credTtc = mt ? round2(mt.credit_sales_ttc) : round2(Number(r.credit_sales_ttc != null ? r.credit_sales_ttc : (Number(r.sales_ttc || 0) - Number(r.cash_sales || 0))));
+      const sb = offOnlySubByYm.size && ymNo ? offOnlySubByYm.get(ymNo) : null;
+      if (!sb) {
+        return Object.assign({}, r, {
+          cash_sales_ttc: cashTtc,
+          credit_sales_ttc: credTtc
+        });
+      }
+      const nextNetSales = round2(Number(r.net_sales || 0) - sb.net_sales);
+      const nextGrossSales = round2(Number(r.gross_sales != null ? r.gross_sales : r.net_sales || 0) - sb.gross_sales);
+      const nextRawCost = round2(Number(r.raw_cost || 0) - sb.raw_cost);
+      const nextExp = round2(Number(r.expenses || 0) - sb.expenses);
       return Object.assign({}, r, {
+        loads: Math.max(0, Number(r.loads || 0) - sb.loads),
+        tons: round2(Number(r.tons || 0) - sb.tons),
+        sales_ttc: round2(Number(r.sales_ttc || 0) - sb.sales_ttc),
+        sales_rep: r.sales_rep != null ? round2(Number(r.sales_rep) - sb.sales_rep) : r.sales_rep,
+        net_sales: nextNetSales,
+        gross_sales: nextGrossSales,
+        sales_vat: round2(Number(r.sales_vat || 0) - sb.sales_vat),
+        cash_sales: round2(Number(r.cash_sales || 0) - sb.cash_sales),
+        credit_sales: round2(Number(r.credit_sales || 0) - sb.credit_sales),
         cash_sales_ttc: cashTtc,
-        credit_sales_ttc: credTtc
+        credit_sales_ttc: credTtc,
+        raw_cost: nextRawCost,
+        expenses: nextExp,
+        exp_rep: r.exp_rep != null ? round2(Number(r.exp_rep) - sb.exp_rep) : r.exp_rep,
+        receipts: round2(Number(r.receipts || 0) - sb.receipts),
+        gross_margin: round2(nextNetSales - nextRawCost),
+        operating_profit: round2(nextGrossSales - nextRawCost - nextExp)
       });
     }).map(reclassRow);
   }
@@ -11901,7 +12000,7 @@
     haul_loads: 'Haul Loads',
     expenses_count: 'Expense Bills',
     standing_discount_pct: 'Standing Disc %',
-    iva: 'IVA (VAT)',
+    iva: 'VAT (11%)',
     mof_no: 'MOF Tax #',
     gps_status: 'GPS Pin',
     lifecycle: 'Status',
@@ -12239,7 +12338,7 @@
     sups: [
       { key: 'Supplier', label: 'Supplier' },
       { key: 'role', label: 'Role' },
-      { key: 'IVA', label: 'IVA' },
+      { key: 'IVA', label: 'VAT' },
       { key: 'raw_loads', label: 'Raw Loads', kind: 'numeric' },
       { key: 'ap_material', label: 'Mat. Leg ($)', kind: 'numeric' },
       { key: 'ap_haulage', label: 'Haul Leg ($)', kind: 'numeric' },
@@ -13466,6 +13565,7 @@
     const range = opts.ignorePeriod ? null : periodRange(STATE.period);
     const basis = opts.basis || STATE.basis;
     const offScope = !opts.ignoreBookScope && isOfficialScopeActive(opts.user);
+    const onlyOffOnly = Boolean(opts.onlyOfficialOnly);
     const exclMultiInd = Boolean(opts.excludeMultiIndustrySeed || activeInd === 'Manufacturing');
     const hasMultiSeed = Boolean(list._hasMultiIndustrySeed);
     const canViewPay = typeof canViewPayrollDollarAmounts === 'function' ? Boolean(canViewPayrollDollarAmounts(opts.user)) : false;
@@ -13474,7 +13574,7 @@
     let fastKey = '';
     if (!qTokens.length) {
       const trdTwinSig = activeInd === 'Automotive & Heavy Trading' ? (computeTradingDomainTwinState().absorbedTwinCount || 0) : 0;
-      fastKey = `${scopeKey}|${activeInd}|${demoActive ? 1 : 0}|${exclMultiInd ? 1 : 0}|${Boolean(opts.ignoreCompany)}|${Boolean(opts.includeGroupMfg)}|${Boolean(opts.includeAllIndustries)}|${Boolean(opts.ignoreRls)}|${offScope ? 'OFF' : 'ALL'}|pay:${canViewPay ? 1 : 0}|${allowedCos ? allowedCos.join(',') : ''}|${range ? (range.from + '..' + range.to) : 'ALL'}|${basis}|${list.length}|${SEED._customRev || 0}|tw:${trdTwinSig}`;
+      fastKey = `${scopeKey}|${activeInd}|${demoActive ? 1 : 0}|${exclMultiInd ? 1 : 0}|${Boolean(opts.ignoreCompany)}|${Boolean(opts.includeGroupMfg)}|${Boolean(opts.includeAllIndustries)}|${Boolean(opts.ignoreRls)}|${offScope ? 'OFF' : 'ALL'}|${onlyOffOnly ? 'OO1' : 'OO0'}|${STATE._bookScopeRev || 0}|pay:${canViewPay ? 1 : 0}|${allowedCos ? allowedCos.join(',') : ''}|${range ? (range.from + '..' + range.to) : 'ALL'}|${basis}|${list.length}|${SEED._customRev || 0}|tw:${trdTwinSig}`;
       listCache = _filterRecordsWeakCache.get(list);
       if (listCache && listCache.has(fastKey)) return listCache.get(fastKey);
     }
@@ -13512,6 +13612,11 @@
       if (excludeNonMfgInMfgGroup && r.company && !/^(wtc|bbconstruction|lions\s*transport)$/i.test(r.company)) return false;
       if (indCoSet && r.company && !indCoSet.has(r.company)) return false;
       if (allowedCos && r.company && !allowedCos.includes(r.company)) return false;
+      if (onlyOffOnly) {
+        if (!isOfficialOnlyRecord(r)) return false;
+      } else if (!opts.ignoreBookScope && !offScope && isExcludedFromAllBooks(r)) {
+        return false;
+      }
       if (offScope && !isOfficialRecord(r, effTk)) return false;
       if (range) {
         if (tk === 'recurring_expenses' || effTk === 'recurring_expenses' || (r.start_date && r.frequency !== undefined)) {
@@ -13947,7 +14052,7 @@
         { key: 'drivers_list', label: 'Linked Drivers' },
         { key: 'haul_loads', label: 'Haul Loads', kind: 'numeric' },
         { key: 'raw_loads', label: 'Raw Loads', kind: 'numeric' },
-        { key: 'iva', label: 'IVA (VAT)' },
+        { key: 'iva', label: 'VAT (11%)' },
         { key: 'ap_balance', label: 'AP Balance ($)', kind: 'numeric' }
       ];
     }
@@ -14682,14 +14787,24 @@
         attHtml = ` <button type="button" class="att-inline-badge" data-preview-rec-att="${esc(crKey)}" data-preview-rec-id="${esc(rid)}" data-ui-tip="Preview ${attCnt} attached receipt${attCnt === 1 ? '' : 's'} / document${attCnt === 1 ? '' : 's'}">${ic('receipt')}<span>${attCnt}</span></button>`;
       }
     }
+    const showOffBadge = Boolean(isOfficialOnlyRecord(r) && isMfgEntityRowForBookScope(r) && canSeeTaxBreakdown());
+    const offBadgeHtml = showOffBadge
+      ? ` <span class="badge official-only-badge" data-ui-tip="Official Only (excluded from All Books)">OFFICIAL ONLY</span>`
+      : '';
+    const canRowOffToggle = Boolean(rid && crKey && MFG_BOOK_SCOPE_TABLES.has(crKey) && canToggleOfficialOnly(undefined, r));
+    const isOffOnlyNow = isOfficialOnlyRecord(r);
+    const offBtnHtml = canRowOffToggle
+      ? `<button type="button" class="row-official-only-btn${isOffOnlyNow ? ' is-active' : ''}" data-toggle-official-only="${esc(crKey)}" data-rid="${esc(rid)}" aria-pressed="${isOffOnlyNow ? 'true' : 'false'}" data-ui-tip="${isOffOnlyNow ? 'Official Only (click to restore to All Books)' : 'Mark Official Only (exclude from All Books)'}" aria-label="${isOffOnlyNow ? 'Restore to All Books' : 'Mark Official Only'}">${ic('shield')}</button>`
+      : '';
     if (!isAppRecord(r)) {
-      return attHtml + ((canVoid() && rid)
+      return attHtml + offBadgeHtml + offBtnHtml + ((canVoid() && rid)
         ? `<button type="button" class="void-btn row-void-hover" data-void="${esc(crKey)}" data-void-id="${esc(rid)}" data-ui-tip="Void / Delete this record (click once to arm, click again to confirm)" aria-label="Void or delete record">${ic('trash')}</button>`
         : '');
     }
     const who = r.entered_by ? ' by ' + r.entered_by : '';
     const when = r.entered_at ? ' · ' + r.entered_at : '';
-    return attHtml + ` <span class="badge badge-app" data-ui-tip="Entered in this web app${esc(who + when)}">APP</span>` +
+    return attHtml + offBadgeHtml + ` <span class="badge badge-app" data-ui-tip="Entered in this web app${esc(who + when)}">APP</span>` +
+      offBtnHtml +
       (canVoid() ? `<button type="button" class="void-btn" data-void="${esc(crKey)}" data-void-id="${esc(rid)}" data-ui-tip="Void / Delete this app entry (keeps a tombstone so other devices drop it too)" aria-label="Void or delete record">${ic('trash')}</button>` : '');
   }
 
@@ -14962,6 +15077,25 @@
       html += `<button type="button" class="filter-chip chip-date-shift ${STATE.chipFilter === 'cross_month_shift' ? 'active' : ''}" data-chip="cross_month_shift" data-ui-tip="Reporting Date is in a different month than Transaction Date">Cross-Month (${fmtNum(cm)})</button>`;
     }
     return html;
+  }
+
+  function countScopedOfficialOnlyRows(crKey, opts = {}) {
+    if (!crKey || !SEED || !SEED.records || !Array.isArray(SEED.records[crKey])) return 0;
+    if (isOfficialScopeActive() || !canSeeTaxBreakdown()) return 0;
+    if (typeof getActiveIndustry === 'function' && getActiveIndustry() !== 'Manufacturing') return 0;
+    const fOpts = Object.assign({ onlyOfficialOnly: true, ignoreSearch: true, tableKey: crKey }, (opts && opts.filterOpts) || {});
+    let list = filterRecords(SEED.records[crKey], fOpts);
+    if (opts && typeof opts.extraPred === 'function') list = list.filter(opts.extraPred);
+    return list.length;
+  }
+
+  function renderOfficialOnlyAuditChipHtml(crKey, isActive, opts = {}) {
+    if (isOfficialScopeActive() || !canSeeTaxBreakdown()) return '';
+    if (typeof getActiveIndustry === 'function' && getActiveIndustry() !== 'Manufacturing') return '';
+    const cnt = countScopedOfficialOnlyRows(crKey, opts);
+    if (cnt === 0 && !isActive) return '';
+    const attrName = (opts && opts.attr) || 'data-chip';
+    return `<button type="button" class="filter-chip official-only-audit-chip ${isActive ? 'active' : ''}" ${attrName}="official_only" data-ui-tip="Inspect Official Only entries excluded from All Books">${ic('shield')} Official Only (${fmtNum(cnt)})</button>`;
   }
 
   function repDateShiftBadge(r) {
@@ -15890,7 +16024,8 @@
   let _appOnlyCashIdx = null;
   function getAppOnlyCashIndex() {
     const cut = isDemoScopeActive() ? null : getWorkbookUpdateCutoff();
-    const sig = `${SEED._customRev || 0}|${STATE._customRev || 0}|${SEED._recordsReady ? 1 : 0}|${cut ? cut.cutoff + '|' + cut.genMs : 'none'}`;
+    const offScope = isOfficialScopeActive();
+    const sig = `${SEED._customRev || 0}|${STATE._customRev || 0}|${offScope ? 'OFF' : 'ALL'}|${STATE._bookScopeRev || 0}|${SEED._recordsReady ? 1 : 0}|${cut ? cut.cutoff + '|' + cut.genMs : 'none'}`;
     if (_appOnlyCashIdx && _appOnlyCashIdx.sig === sig) return _appOnlyCashIdx;
     const rows = [];
     if (cut) {
@@ -15900,6 +16035,7 @@
         for (let i = 0; i < arr.length; i++) {
           const r = arr[i];
           if (!r || r.voided || r._absorbedSeedTwin || !isAppRecord(r) || isKeptOverWorkbook(r, keptIds)) continue;
+          if (!offScope && isExcludedFromAllBooks(r)) continue;
           if (!WORKBOOK_COMPANY_NAMES.includes(String(r.company || 'WTC').trim() || 'WTC')) continue;
           const day = String(r.date || r.start_date || '').slice(0, 10);
           if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day > cut.cutoff) continue;
@@ -16469,7 +16605,7 @@
       if (cur.style && cur.style.display === 'none') return;
       // A cell that words a figure (Site Pays Us $3.00) exports the signed figure itself.
       if (cur.hasAttribute && cur.hasAttribute('data-csv')) { out += cur.getAttribute('data-csv') || ''; return; }
-      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('ar-stmt-sent-sub') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('emp-career-inline-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-csv-ignore') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id') || cur.hasAttribute('data-open-staff-career'))) return;
+      if (cur.classList && (cur.classList.contains('ind-agr-pill') || cur.classList.contains('cf-cand-pill') || cur.classList.contains('void-btn') || cur.classList.contains('row-official-only-btn') || cur.classList.contains('official-only-badge') || cur.classList.contains('row-sel-dot') || cur.classList.contains('raw-fleet-deduct-pill') || cur.classList.contains('raw-leg-stmt-actions') || cur.classList.contains('reg-wa-inline-box') || cur.classList.contains('ar-stmt-sent-sub') || cur.classList.contains('staff-hr-pack-inline-btn') || cur.classList.contains('emp-hr-pack-btn') || cur.classList.contains('emp-career-inline-btn') || cur.classList.contains('tkt-print-mini') || cur.classList.contains('tbl-th-tools') || cur.classList.contains('th-filter-btn') || cur.classList.contains('tbl-col-resizer') || cur.classList.contains('btn-ind-wf') || cur.hasAttribute('data-csv-ignore') || cur.hasAttribute('data-open-prepayday-card') || cur.hasAttribute('data-set-pending-salary-id') || cur.hasAttribute('data-open-staff-career'))) return;
       if (tag === 'BR') { out += ' '; return; }
       const isBlock = tag === 'DIV' || tag === 'P' || tag === 'LI' || tag === 'SMALL' || tag === 'TR' || tag === 'SECTION' || tag === 'BLOCKQUOTE' || /^H[1-6]$/.test(tag);
       if (isBlock) out += ' ';
@@ -17206,6 +17342,10 @@
     const p = getEffectivePermissions(u);
     return Boolean(p && p.rights && p.rights.read_fin);
   }
+  const MFG_BOOK_SCOPE_TABLES = new Set([
+    'sales_tickets', 'raw_purchases', 'expenses', 'receipts',
+    'settlements', 'external_movements', 'salaries', 'vat_invoices'
+  ]);
   function getUserBookScope(u) {
     u = u || activeUser();
     return String((u && u.book_scope) || '').toLowerCase() === 'official' ? 'official' : 'all';
@@ -17217,6 +17357,32 @@
   }
   function salesShowTaxCols(u) {
     return Boolean(canSeeTaxBreakdown(u) && (STATE.showSalesTaxBreakdown || isOfficialScopeActive(u)));
+  }
+  function isOfficialOnlyRecord(r) {
+    return Boolean(r && r.official_only === true);
+  }
+  function isExcludedFromAllBooks(r, offScopeOpt) {
+    if (!r || r.official_only !== true) return false;
+    const offScope = offScopeOpt !== undefined ? Boolean(offScopeOpt) : isOfficialScopeActive();
+    return !offScope;
+  }
+  function isMfgEntityRowForBookScope(r) {
+    if (!r || typeof r !== 'object') return getActiveIndustry(STATE && STATE.company) === 'Manufacturing';
+    if (r._industry && r._industry !== 'Manufacturing') return false;
+    const co = String(r.company || '').trim();
+    if (!co) return getActiveIndustry(STATE && STATE.company) === 'Manufacturing';
+    const cCo = typeof canonCompany === 'function' ? canonCompany(co) : co;
+    return /^(WTC|BBConstruction|Lions Transport)$/i.test(cCo);
+  }
+  function canToggleOfficialOnly(u, rowOpt) {
+    u = u || activeUser();
+    if (!canSeeTaxBreakdown(u)) return false;
+    if (rowOpt !== undefined && !isMfgEntityRowForBookScope(rowOpt)) return false;
+    if (!isOwner(u)) {
+      const p = getEffectivePermissions(u);
+      if (!(p && p.rights && p.rights.modify_data)) return false;
+    }
+    return true;
   }
   function isSameCustomerOnVatInvoice(vatInvLabel, custName) {
     const lbl = String(vatInvLabel || '').trim();
@@ -17230,11 +17396,18 @@
     return true;
   }
   function isSalesTicketInOfficialBooks(t) {
-    if (!t || t.official === false) return false;
+    if (!t) return false;
+    if (t.official_only === true) return true;
+    if (t.official === false) return false;
     if (t.official === true) return true;
     return Boolean(t.iva || Math.abs(Number(t.vat || 0)) > 0 || (t.vat_invoice && isSameCustomerOnVatInvoice(t.vat_invoice, t.customer)));
   }
   let _officialLookupSig = '';
+  let _hasMfgOfficialOnlyRows = false;
+  function hasMfgOfficialOnlyRows() {
+    ensureOfficialLookups();
+    return Boolean(_hasMfgOfficialOnlyRows);
+  }
   let _officialCustSet = new Set();
   let _officialSuppSet = new Set();
   let _pureVatCreditSuppSet = new Set();
@@ -17423,16 +17596,37 @@
     const trdHySig = (typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Automotive & Heavy Trading') && typeof computePartyHygieneSig === 'function')
       ? computePartyHygieneSig('Automotive & Heavy Trading')
       : '0';
+    let custOffHash = 0;
+    const custStore = (STATE && STATE.customRecords && typeof STATE.customRecords === 'object') ? STATE.customRecords : null;
+    if (custStore) {
+      let bi = 1;
+      for (const tkName of MFG_BOOK_SCOPE_TABLES) {
+        const arr = custStore[tkName];
+        if (Array.isArray(arr)) {
+          custOffHash = (custOffHash * 31 + arr.length + bi) | 0;
+          for (let ri = 0; ri < arr.length; ri++) {
+            const cr = arr[ri];
+            if (!cr) continue;
+            if (cr.official_only === true) custOffHash = (custOffHash * 31 + bi * 37 + ri + 1) | 0;
+            if (typeof cr.official === 'boolean') custOffHash = (custOffHash * 31 + bi * (cr.official ? 41 : 43) + ri + 1) | 0;
+            if (cr.voided) custOffHash = (custOffHash * 31 + bi * 47 + ri + 1) | 0;
+          }
+        }
+        bi++;
+      }
+    }
     const sig = [
       SEED._customRev || 0,
       (SEED && SEED._industryRev) || 0,
       (STATE && STATE._customRev) || 0,
+      (STATE && STATE._bookScopeRev) || 0,
       (STATE && STATE._indCustomRev) || 0,
       (STATE && STATE._partyHygieneRev) || 0,
       trdHySig,
       (STATE && STATE.demoMode) ? 1 : 0,
       indOffHash,
       indCustCount,
+      custOffHash,
       fxRate,
       (rec.sales_tickets || []).length,
       (rec.vat_invoices || []).length,
@@ -17445,10 +17639,31 @@
       (rec.staff_members || []).length,
       (rec.employments || []).length,
       (rec.salaries || []).length,
-      (rec.loans || []).length
+      (rec.loans || []).length,
+      (rec.external_movements || []).length
     ].join('|');
     if (_officialLookupSig === sig) return;
     _officialLookupSig = sig;
+    let anyMfgOfficialOnly = false;
+    for (const tkName of MFG_BOOK_SCOPE_TABLES) {
+      const arr = rec[tkName];
+      if (Array.isArray(arr)) {
+        for (let i = 0; i < arr.length; i++) {
+          const rr = arr[i];
+          if (rr && !rr.voided && rr.official_only === true) { anyMfgOfficialOnly = true; break; }
+        }
+        if (anyMfgOfficialOnly) break;
+      }
+      const cArr = custStore && custStore[tkName];
+      if (Array.isArray(cArr)) {
+        for (let i = 0; i < cArr.length; i++) {
+          const cr = cArr[i];
+          if (cr && !cr.voided && cr.official_only === true) { anyMfgOfficialOnly = true; break; }
+        }
+        if (anyMfgOfficialOnly) break;
+      }
+    }
+    _hasMfgOfficialOnlyRows = anyMfgOfficialOnly;
     const cSet = new Set();
     const sSet = new Set();
     const pureVatSupps = new Set();
@@ -18388,6 +18603,7 @@
     const disc = round2(Number(r.discount != null ? r.discount : r.diff || 0));
     const tot = round2(amt + disc);
     if (!offScope) return { amount: amt, discount: disc, total: tot, included: true };
+    if (r.official_only === true) return { amount: amt, discount: disc, total: tot, included: true };
     const ov = resolveDomainRowOfficialOverride(r, 'receipts');
     if (ov === false) return { amount: 0, discount: 0, total: 0, included: false };
     if (ov === true) return { amount: amt, discount: disc, total: tot, included: true };
@@ -18418,6 +18634,7 @@
     const disc = round2(sp.discount != null ? Number(sp.discount || 0) : Number(sp.diff || 0));
     const tot = round2(amt + disc);
     if (!offScope) return { amount: amt, discount: disc, total: tot, included: true };
+    if (sp.official_only === true) return { amount: amt, discount: disc, total: tot, included: true };
     const ov = resolveDomainRowOfficialOverride(sp, 'settlements');
     if (ov === false) return { amount: 0, discount: 0, total: 0, included: false };
     if (ov === true) return { amount: amt, discount: disc, total: tot, included: true };
@@ -18443,6 +18660,7 @@
     const rawTrans = Number(r.trans_cost || 0);
     const rawTotal = r.total != null ? Number(r.total || 0) : round2(rawCost + rawTrans);
     if (!offScope) return { cost: rawCost, trans_cost: rawTrans, total: rawTotal, matOfficial: true, haulOfficial: true, anyOfficial: true };
+    if (r.official_only === true) return { cost: rawCost, trans_cost: rawTrans, total: rawTotal, matOfficial: true, haulOfficial: true, anyOfficial: true };
     if (r.official === false) return { cost: 0, trans_cost: 0, total: 0, matOfficial: false, haulOfficial: false, anyOfficial: false };
     if (r.official === true) return { cost: rawCost, trans_cost: rawTrans, total: rawTotal, matOfficial: true, haulOfficial: true, anyOfficial: true };
     const matOff = Boolean(r.site_owner && isOfficialSupplierName(r.site_owner));
@@ -18459,17 +18677,21 @@
     const rawUsd = typeof salaryVoucherUsd895 === 'function' ? round2(salaryVoucherUsd895(s)) : round2(Number(s.amount || s.usd_amount || 0));
     const rawLbp = Number(s.lbp_amount || 0);
     if (!offScope) return { amountUsd: rawUsd, lbpAmount: rawLbp, included: true };
+    if (s.official_only === true) return { amountUsd: rawUsd, lbpAmount: rawLbp, included: true };
     if (s.official === false) return { amountUsd: 0, lbpAmount: 0, included: false };
+    if (s.official === true) return { amountUsd: rawUsd, lbpAmount: rawLbp, included: true };
     ensureOfficialLookups();
     const hit = _officialSalaryAllocWeak.get(s) || (s.id ? _officialSalaryAllocById.get(String(s.id)) : null);
     if (hit) return hit;
-    if (s.official === true || isOfficialStaffMember({ name: s.staff, company: s.company }, s.company)) {
+    if (isOfficialStaffMember({ name: s.staff, company: s.company }, s.company)) {
       return { amountUsd: rawUsd, lbpAmount: rawLbp, included: true };
     }
     return { amountUsd: 0, lbpAmount: 0, included: false };
   }
   function isOfficialLoanSettlement(r) {
-    if (!r || r.official === false) return false;
+    if (!r) return false;
+    if (r.official_only === true) return true;
+    if (r.official === false) return false;
     if (r.official === true) return true;
     ensureOfficialLookups();
     if (r.loan_id && _officialLoanSet.has(String(r.loan_id))) return true;
@@ -18526,6 +18748,7 @@
   ]);
   function isOfficialRecord(r, tk) {
     if (!r) return false;
+    if (r.official_only === true) return true;
     const effTk = String(tk || '').trim().toLowerCase();
     const domOv = resolveDomainRowOfficialOverride(r, effTk);
     if (typeof domOv === 'boolean') return domOv;
@@ -41626,11 +41849,13 @@
 
   let _ticketAuditCache = null;
   function buildTicketSerialAudit() {
-    const rev = `${SEED._customRev || 0}|${STATE._customRev || 0}|${(SEED.records.sales_tickets || []).length}|${(SEED.records.raw_purchases || []).length}|${(SEED.records.fuel_intakes || []).length}`;
+    const offAudit = isOfficialScopeActive();
+    const rev = `${offAudit ? 1 : 0}|${STATE._bookScopeRev || 0}|${SEED._customRev || 0}|${STATE._customRev || 0}|${(SEED.records.sales_tickets || []).length}|${(SEED.records.raw_purchases || []).length}|${(SEED.records.fuel_intakes || []).length}`;
     if (!_ticketAuditCache || _ticketAuditCache.rev !== rev) {
       const all = [];
       const pushRec = (docType, rkey, list) => (list || []).forEach(r => {
         if (!r || r.voided) return;
+        if (!offAudit && isExcludedFromAllBooks(r)) return;
         const rawNo = typeof r.ticket_no === 'string' ? r.ticket_no.trim() : String(r.ticket_no == null ? '' : r.ticket_no).trim();
         let dStart = rawNo.length;
         while (dStart > 0) {
@@ -42832,7 +43057,9 @@
     const showTaxCols = salesShowTaxCols();
     if (!showTaxCols && STATE.chipFilter === 'vat') STATE.chipFilter = 'all';
     const base = filterRecords(SEED.records.sales_tickets);
-    const salesShiftRevKey = `${SEED._customRev || 0}|${_WIN_REV}`;
+    const salesOffOnlyActive = Boolean(STATE.chipFilter === 'official_only' && !offScopeOn && canTax);
+    const salesListSrc = salesOffOnlyActive ? filterRecords(SEED.records.sales_tickets, { onlyOfficialOnly: true }) : base;
+    const salesShiftRevKey = `${SEED._customRev || 0}|${_WIN_REV}|${salesOffOnlyActive ? 'OO1' : 'OO0'}`;
     if (base._dateShiftRevKey !== salesShiftRevKey) {
       base._dateShiftStats = countDateShiftedRows(base);
       base._dateShiftRevKey = salesShiftRevKey;
@@ -42841,6 +43068,7 @@
     // Read only while the chip is on: the register's own ids, so the chip and the register list the same tickets.
     const salesGtIds = STATE.chipFilter === 'group_transfers' ? groupTransferRegisterIds() : null;
     const chipPredicate = r => {
+      if (STATE.chipFilter === 'official_only') return isOfficialOnlyRecord(r);
       if (STATE.chipFilter === 'delivery') return r.sale_type === 'Delivery';
       if (STATE.chipFilter === 'pickup') return r.sale_type === 'Pickup';
       if (STATE.chipFilter === 'credit') return isCreditSaleTicket(r);
@@ -42856,7 +43084,7 @@
       if (STATE.chipFilter === 'group_transfers') return salesGtIds.has(String(r.id));
       return true;
     };
-    const filteredSales = _getChipFilteredRows(base, `sales:${STATE.chipFilter}`, chipPredicate);
+    const filteredSales = _getChipFilteredRows(salesListSrc, `sales:${STATE.chipFilter}:${STATE._bookScopeRev || 0}`, chipPredicate);
     const rows = sortRows(filteredSales, 'sales', 'date', 'desc');
     const shown = rows.slice(0, shownCount('sales'));
     // With column filters or a chart drill on, the register's figures (TOTAL, loads, mix) add up the rows it
@@ -43236,7 +43464,7 @@
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             ${searchBox('Search ticket #, customer, product, site, truck, driver...')}
             <div class="chip-bar">
-              ${chip('all', `All (${base.length})`)}${chip('delivery', 'Delivery')}${chip('pickup', 'Pickup')}${chip('credit', 'Credit')}${chip('cash', 'Cash')}${showTaxCols ? chip('vat', 'VAT') : ''}${chip('overtime', 'Overtime')}${chip('returned_wtc', 'Returned to WTC')}${chip('removed_slip', 'Removed (0 KM)')}${renderDateShiftChipsHtml(salesShiftStats)}${chip('app', 'App-entered')}${chip('group_transfers', 'Group Transfers')}<button type="button" class="filter-chip" data-open-ticket-books-table="1" title="Open Weighbridge 25-Ticket Books &amp; Pad Tally Table">${ic('tables')} 25-Ticket Books</button>
+              ${chip('all', `All (${base.length})`)}${chip('delivery', 'Delivery')}${chip('pickup', 'Pickup')}${chip('credit', 'Credit')}${chip('cash', 'Cash')}${showTaxCols ? chip('vat', 'VAT') : ''}${chip('overtime', 'Overtime')}${chip('returned_wtc', 'Returned to WTC')}${chip('removed_slip', 'Removed (0 KM)')}${renderDateShiftChipsHtml(salesShiftStats)}${chip('app', 'App-entered')}${chip('group_transfers', 'Group Transfers')}${renderOfficialOnlyAuditChipHtml('sales_tickets', STATE.chipFilter === 'official_only')}<button type="button" class="filter-chip" data-open-ticket-books-table="1" title="Open Weighbridge 25-Ticket Books &amp; Pad Tally Table">${ic('tables')} 25-Ticket Books</button>
             </div>
           </div>
           <div class="sales-toolbar-actions">
@@ -43531,7 +43759,9 @@
     const m = getModel();
     const qRaw = warmOnly ? '' : STATE.search.trim().toLowerCase();
     const base = filterRecords(SEED.records.raw_purchases, warmOnly ? { ignoreSearch: true } : undefined);
-    const rawRevKey = `${SEED._customRev || 0}|${_WIN_REV}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}`;
+    const rawOffOnlyActive = Boolean(!warmOnly && STATE.chipFilter === 'official_only' && !isOfficialScopeActive() && canSeeTaxBreakdown());
+    const rawListSrc = rawOffOnlyActive ? filterRecords(SEED.records.raw_purchases, { onlyOfficialOnly: true }) : base;
+    const rawRevKey = `${SEED._customRev || 0}|${_WIN_REV}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${STATE._bookScopeRev || 0}`;
     if (!warmOnly && base._pendingRawKey !== rawRevKey) {
       base._pendingRawCnt = base.filter(isPendingPriceRaw).length;
       base._otRawCnt = base.filter(r => !!(r && r.overtime)).length;
@@ -43544,6 +43774,7 @@
     const bundledRawBaseCnt = base._bundledRawCnt || 0;
     const rawShiftStats = base._dateShiftStats;
     const rawChipPred = r => {
+      if (STATE.chipFilter === 'official_only') return isOfficialOnlyRecord(r);
       if (STATE.chipFilter === 'fleet') return r.transport_by === 'Company fleet';
       if (STATE.chipFilter === 'third') return r.transport_by === 'Third-party truck';
       if (STATE.chipFilter === 'bundled') return isBundledRawTicket(r);
@@ -43556,8 +43787,8 @@
       if (STATE.chipFilter === 'app') return isAppRecord(r);
       return true;
     };
-    const rawChipKey = warmOnly ? 'all' : STATE.chipFilter;
-    const filteredRaw = _getChipFilteredRows(base, `raw:${rawChipKey}`, rawChipPred);
+    const rawChipKey = warmOnly ? 'all' : `${STATE.chipFilter}:${STATE._bookScopeRev || 0}`;
+    const filteredRaw = _getChipFilteredRows(rawListSrc, `raw:${rawChipKey}`, rawChipPred);
     const rows = warmOnly ? filteredRaw : sortRows(filteredRaw, 'raw', 'date', 'desc');
     const shown = warmOnly ? [] : rows.slice(0, shownCount('raw'));
     const canRawExp = Boolean(seatLens().expenses);
@@ -44397,7 +44628,7 @@
         <div class="table-toolbar">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             ${searchBox('Search ticket #, supplier, hauler, site, product...')}
-            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('fleet', 'Company fleet')}${chip('third', 'Third-party')}${chip('bundled', bundledRawBaseCnt > 0 ? `Delivery Included (${bundledRawBaseCnt})` : 'Delivery Included')}${chip('overtime', otRawBaseCnt > 0 ? `Overtime (${otRawBaseCnt})` : 'Overtime')}${pendingRawCnt > 0 || STATE.chipFilter === 'pending_price' ? chip('pending_price', `Pending Price (${pendingRawCnt})`) : ''}${chip('returned_wtc', 'Returned Load')}${chip('removed_slip', 'Removed (0 KM)')}${renderDateShiftChipsHtml(rawShiftStats)}${chip('app', 'App-entered')}<button type="button" class="filter-chip" data-open-ticket-books-table="1" title="Open Weighbridge 25-Ticket Books &amp; Pad Tally Table">${ic('tables')} 25-Ticket Books</button></div>
+            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('fleet', 'Company fleet')}${chip('third', 'Third-party')}${chip('bundled', bundledRawBaseCnt > 0 ? `Delivery Included (${bundledRawBaseCnt})` : 'Delivery Included')}${chip('overtime', otRawBaseCnt > 0 ? `Overtime (${otRawBaseCnt})` : 'Overtime')}${pendingRawCnt > 0 || STATE.chipFilter === 'pending_price' ? chip('pending_price', `Pending Price (${pendingRawCnt})`) : ''}${chip('returned_wtc', 'Returned Load')}${chip('removed_slip', 'Removed (0 KM)')}${renderDateShiftChipsHtml(rawShiftStats)}${chip('app', 'App-entered')}${renderOfficialOnlyAuditChipHtml('raw_purchases', STATE.chipFilter === 'official_only')}<button type="button" class="filter-chip" data-open-ticket-books-table="1" title="Open Weighbridge 25-Ticket Books &amp; Pad Tally Table">${ic('tables')} 25-Ticket Books</button></div>
           </div>
           <div style="display:flex;gap:5px;flex-wrap:nowrap">
             <button type="button" class="btn btn-ghost-bar" data-nav-jump="suppliers">${ic('suppliers')} AP</button>
@@ -56866,9 +57097,12 @@
     const over60CustSet = new Set(custAll.filter(c => Number(c.ar_60_plus || 0) > 0).map(c => norm(c.Customer)));
     const vatRegCustSet = new Set(custAll.filter(c => c['VAT Registered'] === 'Yes' || Number(c.sales_vat || 0) > 0).map(c => norm(c.Customer)));
     const base = filterRecords(SEED.records.receipts);
+    const rcptOffOnlyActive = Boolean(STATE.chipFilter === 'official_only' && canTax && !isOfficialScopeActive());
+    const rcptSrc = rcptOffOnlyActive ? filterRecords(SEED.records.receipts, { onlyOfficialOnly: true }) : base;
     const rcptShiftStats = countDateShiftedRows(base);
     const rcptCustNorm = r => norm(hyArOn ? resolveMfgPartyAtRead('customer', r.customer, r.company, r.rep_date || r.date) : r.customer);
-    const rcpts = sortRows(base.filter(r => {
+    const rcpts = sortRows(rcptSrc.filter(r => {
+      if (STATE.chipFilter === 'official_only') return isOfficialOnlyRecord(r);
       if (STATE.chipFilter === 'app') return isAppRecord(r);
       if (STATE.chipFilter === 'date_shifted') return isRowDateShifted(r);
       if (STATE.chipFilter === 'cross_month_shift') return isRowCrossMonthShifted(r);
@@ -56882,10 +57116,11 @@
       if (STATE.chipFilter === 'overdue_ar') return overdueArCustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'overdue60') return over60CustSet.has(rcptCustNorm(r));
       if (STATE.chipFilter === 'vat_reg') return vatRegCustSet.has(rcptCustNorm(r));
+      if (STATE.chipFilter === 'VAT') return r.method === 'VAT' || r.method === 'IVA';
       return STATE.chipFilter === 'all' || r.method === STATE.chipFilter;
     }), 'receipts', 'date', 'desc');
     const shown = rcpts.slice(0, shownCount('receipts'));
-    const methods = uniqSorted(SEED.records.receipts.map(r => r.method)).filter(mm => canTax || !/^vat/i.test(String(mm || '')));
+    const methods = uniqSorted(SEED.records.receipts.map(r => (r && r.method === 'IVA' ? 'VAT' : (r && r.method)))).filter(mm => canTax || !/^vat/i.test(String(mm || '')));
     const chip = (key, label) => `<button type="button" class="filter-chip ${STATE.chipFilter === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
     let sumAmt = 0, sumDisc = 0, sumSettle = 0, sumVatRec = 0, sumIvaInv = 0;
     const byCoRcpt = {
@@ -56915,11 +57150,14 @@
 
     // 11% Output VAT Tax Invoices & MOF Register (merged from sales_vat)
     const vatBase = filterRecords(SEED.records.vat_invoices);
+    const vatFilter = STATE.vatInvFilter || 'billed';
+    const vatOffOnlyActive = Boolean(vatFilter === 'official_only' && canTax && !isOfficialScopeActive());
+    const vatSrc = vatOffOnlyActive ? filterRecords(SEED.records.vat_invoices, { onlyOfficialOnly: true }) : vatBase;
     const isBilledVat = v => Number(v.net_amount || 0) > 0 || Number(v.total_ttc || 0) > 0 || Number(v.tickets_count || 0) > 0;
     const billedVatCount = vatBase.filter(isBilledVat).length;
     const unlinkedVatCount = vatBase.length - billedVatCount;
-    const vatFilter = STATE.vatInvFilter || 'billed';
-    const vatFiltered = vatBase.filter(v => {
+    const vatFiltered = vatSrc.filter(v => {
+      if (vatFilter === 'official_only') return isOfficialOnlyRecord(v);
       if (vatFilter === 'billed') return isBilledVat(v);
       if (vatFilter === 'unlinked') return !isBilledVat(v);
       if (vatFilter === 'wtc') return v.company === 'WTC';
@@ -57106,7 +57344,7 @@
         <div class="table-toolbar">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             ${searchBox('Search voucher #, customer, invoice #, method, reference...')}
-            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('settlement_only', 'Settlements Only')}${canTax ? chip('vat_rec', 'VAT Received') : ''}${methods.map(mm => chip(mm, mm)).join('')}${canArBooks ? `${chip('open_ar', 'Open AR')}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}` : ''}${canTax ? chip('vat_reg', '11% VAT') : ''}${renderDateShiftChipsHtml(rcptShiftStats)}${chip('app', 'App-entered')}</div>
+            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('settlement_only', 'Settlements Only')}${canTax ? chip('vat_rec', 'VAT Received') : ''}${methods.map(mm => chip(mm, mm)).join('')}${canArBooks ? `${chip('open_ar', 'Open AR')}${chip('current_ar', 'Current AR')}${chip('overdue_ar', 'Overdue AR')}${chip('overdue60', 'Overdue 60+')}` : ''}${canTax ? chip('vat_reg', '11% VAT') : ''}${renderDateShiftChipsHtml(rcptShiftStats)}${chip('app', 'App-entered')}${renderOfficialOnlyAuditChipHtml('receipts', STATE.chipFilter === 'official_only')}</div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn cf-liquidity-brief-btn cf-collection-btn" id="arCollectionForecastBtn" data-collection-forecast-open="1" data-cf-source="customers" aria-expanded="false" data-ui-tip="Open Counterparty Payment-Behavior, FIFO Aging &amp; Cash-Collection Forecast Studio">${ic('customers')} Collection Forecast</button>
@@ -57125,7 +57363,7 @@
               <span><small>Receipts (Cash + Disc)</small><b class="brass">${canArBooks ? fmtUSD(wtcRc.settle, 2) : 'Restricted'}</b></span>
               ${canTax ? `
               <span><small>VAT Received</small><b>${fmtUSD(wtcRc.vat, 2)}</b></span>
-              <span><small>IVA Invoices</small><b>${fmtUSD(wtcRc.iva, 2)}</b></span>
+              <span><small>VAT Invoices</small><b>${fmtUSD(wtcRc.iva, 2)}</b></span>
               ` : `
               <span><small>Cash Collected</small><b>${canArBooks ? fmtUSD(wtcRc.cash, 2) : 'Restricted'}</b></span>
               <span><small>Discounts</small><b>${canArBooks ? fmtUSD(wtcRc.disc, 2) : 'Restricted'}</b></span>
@@ -57138,7 +57376,7 @@
               <span><small>Receipts (Cash + Disc)</small><b class="brass">${canArBooks ? fmtUSD(bbcRc.settle, 2) : 'Restricted'}</b></span>
               ${canTax ? `
               <span><small>VAT Received</small><b>${fmtUSD(bbcRc.vat, 2)}</b></span>
-              <span><small>IVA Invoices</small><b>${fmtUSD(bbcRc.iva, 2)}</b></span>
+              <span><small>VAT Invoices</small><b>${fmtUSD(bbcRc.iva, 2)}</b></span>
               ` : `
               <span><small>Cash Collected</small><b>${canArBooks ? fmtUSD(bbcRc.cash, 2) : 'Restricted'}</b></span>
               <span><small>Discounts</small><b>${canArBooks ? fmtUSD(bbcRc.disc, 2) : 'Restricted'}</b></span>
@@ -57158,7 +57396,7 @@
               <span><small>Receipts (Cash + Disc)</small><b class="brass">${canArBooks ? fmtUSD(sumSettle, 2) : 'Restricted'}</b></span>
               ${canTax ? `
               <span><small>VAT Received</small><b>${fmtUSD(sumVatRec, 2)}</b></span>
-              <span><small>IVA Invoices</small><b>${fmtUSD(sumIvaInv, 2)}</b></span>
+              <span><small>VAT Invoices</small><b>${fmtUSD(sumIvaInv, 2)}</b></span>
               ` : `
               <span><small>Cash Collected</small><b>${canArBooks ? fmtUSD(sumAmt, 2) : 'Restricted'}</b></span>
               <span><small>Discounts</small><b>${canArBooks ? fmtUSD(sumDisc, 2) : 'Restricted'}</b></span>
@@ -57182,7 +57420,7 @@
                   <td class="mono">${esc(r.name)}${r.reference ? ` <span class="mu">· ${esc(r.reference)}</span>` : ''}</td>
                   <td>${coBadge(r.company)}</td>
                   <td>${relLink('customers', r.customer, r.customer, true)}</td>
-                  <td>${esc(r.method)} <span class="mu" style="font-size:10px">(${esc(receiptKind(r))})</span></td>
+                  <td>${esc(r.method === 'IVA' ? 'VAT' : r.method)} <span class="mu" style="font-size:10px">(${esc(receiptKind(r))})</span></td>
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? `<strong>${fmtUSD(r.amount, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
                   <td class="${canArBooks ? 'r' : ''}">${canArBooks ? (r.discount ? fmtUSD(r.discount, 2) : '—') : '<span class="muted">Restricted</span>'}</td>
                 </tr>
@@ -57223,7 +57461,7 @@
           <table class="ledger-table">
             <thead>
               <tr>
-                ${th('custs', 'Customer', 'Customer')}${showTaxCols ? th('custs', 'IVA & Term', 'VAT Registered') : th('custs', 'Credit Terms', 'credit_days')}${th('custs', 'Loads', 'loads', 'r')}${th('custs', showTaxCols ? 'Sales TTC' : 'Credit Sales', 'credit_sales_ttc', 'r')}${showTaxCols ? th('custs', 'Output VAT', 'sales_vat', 'r') : ''}
+                ${th('custs', 'Customer', 'Customer')}${showTaxCols ? th('custs', 'VAT & Term', 'VAT Registered') : th('custs', 'Credit Terms', 'credit_days')}${th('custs', 'Loads', 'loads', 'r')}${th('custs', showTaxCols ? 'Sales TTC' : 'Credit Sales', 'credit_sales_ttc', 'r')}${showTaxCols ? th('custs', 'Output VAT', 'sales_vat', 'r') : ''}
                 ${th('custs', 'Receipts', 'ar_settled', 'r')}${showTaxCols ? th('custs', 'VAT Due', 'vat_receivable', 'r') : ''}${th('custs', 'Current', 'ar_current', 'r')}${th('custs', '1–60d', 'ar_1_60', 'r')}${th('custs', 'Overdue 60+', 'ar_60_plus', 'r')}${th('custs', 'Open AR ($)', 'ar_balance', 'r')}${th('custs', 'Last Sale', 'last_sale')}
               </tr>
             </thead>
@@ -57308,6 +57546,7 @@
             ${vatChip('wtc', 'WTC')}
             ${vatChip('bbc', 'BBConstruction')}
             ${vatChip('app', 'App-entered')}
+            ${renderOfficialOnlyAuditChipHtml('vat_invoices', vatFilter === 'official_only', { attr: 'data-vatinv-chip' })}
           </div>
         </div>
         ${renderColFilterBar('vatinv')}
@@ -57500,9 +57739,12 @@
     const cashSupSet = new Set(supAll.filter(s => Math.abs(Number(s.cash_expense || 0)) > 0.005).map(s => normSupPayable(s.Supplier)));
     const ivaSupSet = new Set(supAll.filter(s => s.IVA === 'Yes').map(s => normSupPayable(s.Supplier)));
     const base = filterRecords(SEED.records.settlements);
+    const settleOffOnlyActive = Boolean(STATE.chipFilter === 'official_only' && canSeeTaxBreakdown() && !isOfficialScopeActive());
+    const settleSrc = settleOffOnlyActive ? filterRecords(SEED.records.settlements, { onlyOfficialOnly: true }) : base;
     const receivedSupCount = base.filter(r => isSitePaysAmount(r.amount)).length;
     const settleShiftStats = countDateShiftedRows(base);
-    const spays = sortRows(base.filter(r => {
+    const spays = sortRows(settleSrc.filter(r => {
+      if (STATE.chipFilter === 'official_only') return isOfficialOnlyRecord(r);
       if (STATE.chipFilter === 'app') return isAppRecord(r);
       if (STATE.chipFilter === 'date_shifted') return isRowDateShifted(r);
       if (STATE.chipFilter === 'cross_month_shift') return isRowCrossMonthShifted(r);
@@ -57517,10 +57759,11 @@
       if (STATE.chipFilter === 'exp_leg') return expLegSupSet.has(norm(r.supplier));
       if (STATE.chipFilter === 'cash_vendor') return cashSupSet.has(norm(r.supplier));
       if (STATE.chipFilter === 'iva_sup') return ivaSupSet.has(norm(r.supplier));
+      if (STATE.chipFilter === 'VAT') return r.method === 'VAT' || r.method === 'IVA';
       return STATE.chipFilter === 'all' || r.method === STATE.chipFilter;
     }), 'settle', 'date', 'desc');
     const shown = spays.slice(0, shownCount('settle'));
-    const methods = uniqSorted(SEED.records.settlements.map(r => r.method));
+    const methods = uniqSorted(SEED.records.settlements.map(r => (r && r.method === 'IVA' ? 'VAT' : (r && r.method))));
     const chip = (key, label) => `<button type="button" class="filter-chip ${STATE.chipFilter === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
     let sumAmt = 0, sumDisc = 0, sumPay = 0, sumVatPaid = 0, sumIvaPaid = 0, sumCommPaid = 0, sumRecFromSup = 0;
     const byCoSettle = {
@@ -57616,12 +57859,12 @@
             label: 'Avg Supplier Payment',
             badge: `VAT Paid: ${fmtUSD(sumVatPaid, 0)}`,
             val: `${fmtUSD(avgPay, 0)} <small>/ pay</small>`,
-            sub: `IVA settled <b>${fmtUSD(sumIvaPaid, 0)}</b> · Commissions <b>${fmtUSD(sumCommPaid, 0)}</b>`,
+            sub: `VAT settled <b>${fmtUSD(sumIvaPaid, 0)}</b> · Commissions <b>${fmtUSD(sumCommPaid, 0)}</b>`,
             tone: 'steel'
           })}
           ${insightCard({
             label: 'Active Counterparty Reach',
-            badge: `${fmtNum(ivaSupCount)} IVA · ${fmtNum(cashSupSet.size)} Cash`,
+            badge: `${fmtNum(ivaSupCount)} VAT · ${fmtNum(cashSupSet.size)} Cash`,
             badgeCls: 'amber',
             val: `${fmtNum(openSupCount)} <small>Open Payees</small>`,
             valCls: 'amber',
@@ -57664,7 +57907,7 @@
         <div class="table-toolbar">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             ${searchBox('Search voucher #, supplier, hauler, vendor, method, reference...')}
-            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('payments_only', 'Payments Only')}${receivedSupCount > 0 ? chip('received_from_sup', `Received (${receivedSupCount})`) : ''}${chip('vat_paid', 'VAT Paid')}${methods.map(mm => chip(mm, mm)).join('')}${chip('open_ap', 'Open AP')}${overpaidSupCnt > 0 ? chip('overpaid_ap', `Overpaid (${overpaidSupCnt})`) : ''}${chip('mat_leg', 'Material Leg')}${chip('haul_leg', 'Transport Leg')}${chip('exp_leg', 'Expense Leg')}${chip('cash_vendor', 'Cash Vendors')}${chip('iva_sup', 'IVA Suppliers')}${renderDateShiftChipsHtml(settleShiftStats)}${chip('app', 'App-entered')}</div>
+            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('payments_only', 'Payments Only')}${receivedSupCount > 0 ? chip('received_from_sup', `Received (${receivedSupCount})`) : ''}${chip('vat_paid', 'VAT Paid')}${methods.map(mm => chip(mm, mm)).join('')}${chip('open_ap', 'Open AP')}${overpaidSupCnt > 0 ? chip('overpaid_ap', `Overpaid (${overpaidSupCnt})`) : ''}${chip('mat_leg', 'Material Leg')}${chip('haul_leg', 'Transport Leg')}${chip('exp_leg', 'Expense Leg')}${chip('cash_vendor', 'Cash Vendors')}${chip('iva_sup', 'VAT Suppliers')}${renderDateShiftChipsHtml(settleShiftStats)}${chip('app', 'App-entered')}${renderOfficialOnlyAuditChipHtml('settlements', STATE.chipFilter === 'official_only')}</div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn cf-liquidity-brief-btn cf-payables-btn" id="apPayablesOptimizerBtn" data-payables-optimizer-open="1" data-po-source="suppliers" aria-expanded="false" data-ui-tip="Open Supplier Payables, 3-Leg Cash-Outflow &amp; Early-Settlement Optimizer Studio">${ic('suppliers')} Payables Optimizer</button>
@@ -57683,7 +57926,7 @@
               <span><small>Settlements Paid</small><b class="brass">${fmtUSD(wtcSp.pay, 2)}</b></span>
               ${wtcSp.rec > 0.005 ? `<span><small>Received From Sites</small><b class="good">${fmtUSD(wtcSp.rec, 2)}</b></span>` : ''}
               <span><small>VAT Paid</small><b>${fmtUSD(wtcSp.vat, 2)}</b></span>
-              <span><small>IVA Invoices</small><b>${fmtUSD(wtcSp.iva, 2)}</b></span>
+              <span><small>VAT Invoices</small><b>${fmtUSD(wtcSp.iva, 2)}</b></span>
               <span><small>Commission</small><b>${fmtUSD(wtcSp.comm, 2)}</b></span>
             </div>
           </div>
@@ -57693,7 +57936,7 @@
               <span><small>Settlements Paid</small><b class="brass">${fmtUSD(bbcSp.pay, 2)}</b></span>
               ${bbcSp.rec > 0.005 ? `<span><small>Received From Sites</small><b class="good">${fmtUSD(bbcSp.rec, 2)}</b></span>` : ''}
               <span><small>VAT Paid</small><b>${fmtUSD(bbcSp.vat, 2)}</b></span>
-              <span><small>IVA Invoices</small><b>${fmtUSD(bbcSp.iva, 2)}</b></span>
+              <span><small>VAT Invoices</small><b>${fmtUSD(bbcSp.iva, 2)}</b></span>
               <span><small>Commission</small><b>${fmtUSD(bbcSp.comm, 2)}</b></span>
             </div>
           </div>
@@ -57710,7 +57953,7 @@
               <span><small>Settlements Paid</small><b class="brass">${fmtUSD(sumPay, 2)}</b></span>
               ${sumRecFromSup > 0.005 ? `<span><small>Received From Sites</small><b class="good">${fmtUSD(sumRecFromSup, 2)}</b></span>` : ''}
               <span><small>VAT Paid</small><b>${fmtUSD(sumVatPaid, 2)}</b></span>
-              <span><small>IVA Invoices</small><b>${fmtUSD(sumIvaPaid, 2)}</b></span>
+              <span><small>VAT Invoices</small><b>${fmtUSD(sumIvaPaid, 2)}</b></span>
               <span><small>Commission</small><b>${fmtUSD(sumCommPaid, 2)}</b></span>
             </div>
           </div>
@@ -57731,7 +57974,7 @@
                   <td class="mono">${esc(sp.name)}${sp.reference ? ` <span class="mu">· ${esc(sp.reference)}</span>` : ''}</td>
                   <td>${coBadge(sp.company)}</td>
                   <td>${relLink('suppliers', sp.supplier, sp.supplier, true)}${(() => { const stNm = (sp.payable_leg === 'quarry' || sp.payable_leg === 'transportation') ? settlementSiteOf(sp) : ''; return stNm ? ` <span class="mu" data-settle-site="1" data-no-i18n="1">· ${esc(stNm)}</span>` : ''; })()}</td>
-                  <td>${esc(sp.method)} <span class="mu" style="font-size:10px">(${esc(settlementKind(sp))})</span></td>
+                  <td>${esc(sp.method === 'IVA' ? 'VAT' : sp.method)} <span class="mu" style="font-size:10px">(${esc(settlementKind(sp))})</span></td>
                   <td class="r">${isSitePaysAmount(sp.amount) ? sitePaysMoneyHtml(sp.amount, 'settle_received', 2) : `<strong>${fmtUSD(sp.amount, 2)}</strong>`}</td>
                   <td class="r">${sp.discount ? fmtUSD(sp.discount, 2) : '—'}</td>
                 </tr>
@@ -57758,7 +58001,7 @@
           <div class="panel-head" style="flex-wrap:wrap;gap:8px">
             <div class="panel-title"><span>UNIFIED SUPPLIER, HAULER &amp; VENDOR 3-LEG AP + CASH SPEND SUB-LEDGER (${fmtNum(sups.length)} COUNTERPARTIES)</span></div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <div class="chip-bar">${chip('all', `All (${supAll.length})`)}${chip('open_ap', `Open AP (${openSupCount})`)}${canSupApWa ? chip('no_whatsapp', `No WhatsApp # (${noWaSupCount})`) : ''}${overpaidSupCnt > 0 ? chip('overpaid_ap', `Overpaid (${overpaidSupCnt})`) : ''}${chip('mat_leg', `Leg 1 Material (${matLegSupSet.size})`)}${chip('haul_leg', `Leg 2 Transport (${haulLegSupSet.size})`)}${chip('exp_leg', `Leg 3 Credit Exp. (${expLegSupSet.size})`)}${chip('cash_vendor', `Cash Vendors (${cashSupSet.size})`)}${chip('iva_sup', `IVA (${ivaSupCount})`)}</div>
+              <div class="chip-bar">${chip('all', `All (${supAll.length})`)}${chip('open_ap', `Open AP (${openSupCount})`)}${canSupApWa ? chip('no_whatsapp', `No WhatsApp # (${noWaSupCount})`) : ''}${overpaidSupCnt > 0 ? chip('overpaid_ap', `Overpaid (${overpaidSupCnt})`) : ''}${chip('mat_leg', `Leg 1 Material (${matLegSupSet.size})`)}${chip('haul_leg', `Leg 2 Transport (${haulLegSupSet.size})`)}${chip('exp_leg', `Leg 3 Credit Exp. (${expLegSupSet.size})`)}${chip('cash_vendor', `Cash Vendors (${cashSupSet.size})`)}${chip('iva_sup', `VAT (${ivaSupCount})`)}</div>
               <span class="panel-meta" style="display:flex;gap:6px;align-items:center">${exportBtn('supPanel', 'Unified_Supplier_3Leg_AP_And_Cash')}</span>
             </div>
           </div>
@@ -57767,7 +58010,7 @@
             <table class="ledger-table">
               <thead>
                 <tr>
-                  ${th('sups', 'Supplier', 'Supplier')}${th('sups', 'Role', 'role')}${th('sups', 'IVA', 'IVA')}${th('sups', 'Raw Loads', 'raw_loads', 'r')}${hasApRange ? th('sups', 'Opening AP', 'opening_ap', 'r') : ''}${th('sups', 'Mat. Leg', 'ap_material', 'r')}${th('sups', 'Trans Leg', 'ap_haulage', 'r')}
+                  ${th('sups', 'Supplier', 'Supplier')}${th('sups', 'Role', 'role')}${th('sups', 'VAT', 'IVA')}${th('sups', 'Raw Loads', 'raw_loads', 'r')}${hasApRange ? th('sups', 'Opening AP', 'opening_ap', 'r') : ''}${th('sups', 'Mat. Leg', 'ap_material', 'r')}${th('sups', 'Trans Leg', 'ap_haulage', 'r')}
                   ${th('sups', 'Exp. Leg', 'ap_expense', 'r')}${th('sups', 'Cash Spend', 'cash_expense', 'r')}${th('sups', 'Total Credit', 'ap_on_credit', 'r')}${th('sups', 'Settled ($)', 'ap_settled', 'r')}${th('sups', 'Net AP ($)', 'ap_balance', 'r')}
                 </tr>
               </thead>
@@ -57793,7 +58036,7 @@
                   <tr class="${isUnassigned ? '' : 'rrow'}" ${isUnassigned ? '' : `data-rkey="suppliers" data-rid="${esc((supObj || {}).id || s.Supplier)}"`}>
                     <td${isUnassigned ? '' : ' class="td-raw-leg-party"'}>${isUnassigned ? `<span class="mu">${esc(s.Supplier)}</span>` : `${wrapMonogramNameHtml(relLink('suppliers', s.Supplier, s.Supplier, true), s.Supplier)}${appCell(supObj || { id: s.Supplier, name: s.Supplier }, 'suppliers')}${supStmtActsHtml}${STATE.chipFilter === 'no_whatsapp' ? renderInlineRegWhatsappSaveHtml({ partyKind: 'supplier', partyName: s.Supplier, ind: supInd, panelId: 'supPanel', landlineRaw: supWaDir ? supWaDir.landline(s.Supplier) : '' }) : ''}`}</td>
                     <td><span class="badge ${roleCls}">${esc(s.role || 'Supplier')}</span></td>
-                    <td>${s.IVA === 'Yes' ? '<span class="badge badge-info">IVA</span>' : '—'}</td>
+                    <td>${s.IVA === 'Yes' ? '<span class="badge badge-info">VAT</span>' : '—'}</td>
                     <td class="r">${fmtNum(s.raw_loads)}</td>
                     ${hasApRange ? `<td class="r">${fmtUSD(s.opening_ap, 0)}</td>` : ''}
                     <td class="r">${fmtUSD(s.ap_material, 0)}</td>
@@ -57802,7 +58045,7 @@
                     <td class="r">${s.cash_expense ? fmtUSD(s.cash_expense, 0) : '—'}</td>
                     <td class="r"><strong>${fmtUSD(s.ap_on_credit, 0)}</strong></td>
                     <td class="r">${fmtUSD(s.ap_settled != null ? s.ap_settled : s.settlements_paid, 0)}</td>
-                    <td class="r" data-ui-tip="${esc(`Material Rem: ${fmtUSD(s.quarry_rem || 0, 2)} · Transport Rem: ${fmtUSD(s.trans_rem || 0, 2)} · Expense Ex-VAT: ${fmtUSD(s.exp_rem_usd || 0, 2)} · IVA LBP: ${fmtNum(s.exp_rem_lbp || 0, 0)} LL · Expense Incl. VAT: ${fmtUSD(s.exp_rem_ttc || 0, 2)}`)}">${isSupOwesUsOnly(s) ? sitePaysMoneyHtml(s.ap_balance, 'balance') : ((Number(s.ap_balance || 0) < -0.005 || supInOpAlert(s)) ? `<strong style="color:${Number(s.ap_balance || 0) < -0.005 ? 'var(--crit)' : 'var(--warn)'}">${fmtUSD(s.ap_balance, 2)}</strong> <span class="badge badge-warn">Overpaid</span>` : `<strong>${fmtUSD(s.ap_balance, 2)}</strong>`)}</td>
+                    <td class="r" data-ui-tip="${esc(`Material Rem: ${fmtUSD(s.quarry_rem || 0, 2)} · Transport Rem: ${fmtUSD(s.trans_rem || 0, 2)} · Expense Ex-VAT: ${fmtUSD(s.exp_rem_usd || 0, 2)} · VAT LBP: ${fmtNum(s.exp_rem_lbp || 0, 0)} LL · Expense Incl. VAT: ${fmtUSD(s.exp_rem_ttc || 0, 2)}`)}">${isSupOwesUsOnly(s) ? sitePaysMoneyHtml(s.ap_balance, 'balance') : ((Number(s.ap_balance || 0) < -0.005 || supInOpAlert(s)) ? `<strong style="color:${Number(s.ap_balance || 0) < -0.005 ? 'var(--crit)' : 'var(--warn)'}">${fmtUSD(s.ap_balance, 2)}</strong> <span class="badge badge-warn">Overpaid</span>` : `<strong>${fmtUSD(s.ap_balance, 2)}</strong>`)}</td>
                   </tr>`;
                 }).join('');
                 })() || emptyRow(supColCount, q ? `No counterparties match "${STATE.search}".` : 'No supplier or vendor balances for this entity')}
@@ -57864,7 +58107,7 @@
                   <td class="r">${fmtNum(legApBrk.totals.exp_payees || expLegSupSet.size)}</td>
                   <td class="r">${fmtUSD(supAll.length ? supExpSum : k.ap_expense, 2)}</td>
                   <td class="r">${fmtUSD(legApBrk.totals.exp_pd_ttc, 2)}</td>
-                  <td class="r" data-ui-tip="${esc(`Ex-VAT USD: ${fmtUSD(legApBrk.totals.exp_rem_usd, 2)} · IVA LBP: ${fmtNum(legApBrk.totals.exp_rem_lbp, 0)} LL · Incl. VAT: ${fmtUSD(legApBrk.totals.exp_rem_ttc, 2)}`)}"><strong>${fmtUSD(legApBrk.totals.exp_rem_ttc, 2)}</strong></td>
+                  <td class="r" data-ui-tip="${esc(`Ex-VAT USD: ${fmtUSD(legApBrk.totals.exp_rem_usd, 2)} · VAT LBP: ${fmtNum(legApBrk.totals.exp_rem_lbp, 0)} LL · Incl. VAT: ${fmtUSD(legApBrk.totals.exp_rem_ttc, 2)}`)}"><strong>${fmtUSD(legApBrk.totals.exp_rem_ttc, 2)}</strong></td>
                 </tr>
               </tbody>
               <tfoot>
@@ -57891,10 +58134,12 @@
     ensureItemsCatalogSeeded();
     const k = getKPI();
     const base = filterRecords(SEED.records.expenses);
+    const expOffOnlyActive = Boolean(STATE.chipFilter === 'official_only' && canSeeTaxBreakdown() && !isOfficialScopeActive());
+    const expListSrc = expOffOnlyActive ? filterRecords(SEED.records.expenses, { onlyOfficialOnly: true }) : base;
     const hasExpColFilters = Boolean((STATE.colFilters && STATE.colFilters.expenses && Object.keys(STATE.colFilters.expenses).length) || getRegDrill('expenses'));
     const isDefaultExpAgg = !String(STATE.search || '').trim() && (STATE.chipFilter || 'all') === 'all' && !hasExpColFilters;
     const expCacheKey = isDefaultExpAgg
-      ? `${(SEED && SEED._customRev) || 0}|${(SEED && SEED._tableRev && SEED._tableRev.expenses) || 0}|${STATE.company}|${STATE.period}|${STATE.dateFrom}|${STATE.dateTo}|${STATE.basis}|${STATE.dateMode}|${STATE.officialBookScope ? 1 : 0}|${base.length}|${base[0] ? (base[0].id + ':' + base[0].amount + ':' + base[0].pending_price) : ''}|${base[base.length - 1] ? (base[base.length - 1].id + ':' + base[base.length - 1].amount + ':' + base[base.length - 1].pending_price) : ''}|${(SEED.records.expenses || []).length}|${(SEED.records.expense_items || []).length}|${(SEED.records.items || []).length}`
+      ? `${(SEED && SEED._customRev) || 0}|${(SEED && SEED._tableRev && SEED._tableRev.expenses) || 0}|${STATE._bookScopeRev || 0}|${STATE.company}|${STATE.period}|${STATE.dateFrom}|${STATE.dateTo}|${STATE.basis}|${STATE.dateMode}|${STATE.officialBookScope ? 1 : 0}|${base.length}|${base[0] ? (base[0].id + ':' + base[0].amount + ':' + base[0].pending_price) : ''}|${base[base.length - 1] ? (base[base.length - 1].id + ':' + base[base.length - 1].amount + ':' + base[base.length - 1].pending_price) : ''}|${(SEED.records.expenses || []).length}|${(SEED.records.expense_items || []).length}|${(SEED.records.items || []).length}`
       : '';
     const cachedExpAgg = (expCacheKey && _expViewAggCache.key === expCacheKey) ? _expViewAggCache.val : null;
 
@@ -57902,7 +58147,8 @@
     const storedWhCnt = cachedExpAgg ? cachedExpAgg.storedWhCnt : base.filter(x => Boolean(x.stored_in_warehouse) && expenseSign(x) !== 0).length;
     const withItemsCnt = cachedExpAgg ? cachedExpAgg.withItemsCnt : base.filter(x => Boolean(x.item_summary) && expenseSign(x) !== 0).length;
     const expShiftStats = (cachedExpAgg && cachedExpAgg.expShiftStats) ? cachedExpAgg.expShiftStats : countDateShiftedRows(base);
-    const expRows = sortRows(STATE.chipFilter === 'all' ? base : base.filter(x => {
+    const expRows = sortRows(STATE.chipFilter === 'all' ? expListSrc : expListSrc.filter(x => {
+      if (STATE.chipFilter === 'official_only') return isOfficialOnlyRecord(x);
       if (STATE.chipFilter === 'cash') return isCashExpense(x) && expenseSign(x) !== 0;
       if (STATE.chipFilter === 'credit') return isApCreditExpense(x) && expenseSign(x) !== 0;
       if (STATE.chipFilter === 'pending_price') return isPendingPriceExpense(x);
@@ -58254,7 +58500,7 @@
               val: `${cashExpPct.toFixed(1)}% <small>Cash</small>`,
               valCls: 'emerald',
               pct: cashExpPct,
-              sub: `Rem Ex-VAT <b>${fmtUSD(expLegBrk.totals.exp_rem_usd, 2)}</b> · IVA <b>${fmtNum(expLegBrk.totals.exp_rem_lbp, 0)} LL</b> · <span class="insight-drill ${STATE.chipFilter === 'pending_price' ? 'is-active' : ''}" data-chip="pending_price">Pending: <b>${fmtNum(pendingPriceCnt)}</b></span>`,
+              sub: `Rem Ex-VAT <b>${fmtUSD(expLegBrk.totals.exp_rem_usd, 2)}</b> · VAT <b>${fmtNum(expLegBrk.totals.exp_rem_lbp, 0)} LL</b> · <span class="insight-drill ${STATE.chipFilter === 'pending_price' ? 'is-active' : ''}" data-chip="pending_price">Pending: <b>${fmtNum(pendingPriceCnt)}</b></span>`,
               tone: 'emerald'
             });
           })()}
@@ -58316,7 +58562,7 @@
         <div class="table-toolbar">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             ${searchBox('Search category, subcategory, item, supplier, equipment, reference...')}
-            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('cash', 'Cash')}${chip('credit', 'Credit')}${chip('with_items', `With Items (${withItemsCnt})`)}${chip('pending_price', `Pending Price (${pendingPriceCnt})`)}${chip('fleet_exp', `Direct Fleet (${base.filter(x => Boolean(x.equipment)).length})`)}${chip('stored_wh', `Stored in Warehouse (${storedWhCnt})`)}${chip('overhead_exp', 'Plant & Admin Overhead')}${renderDateShiftChipsHtml(expShiftStats)}${chip('app', 'App-entered')}</div>
+            <div class="chip-bar">${chip('all', `All (${base.length})`)}${chip('cash', 'Cash')}${chip('credit', 'Credit')}${chip('with_items', `With Items (${withItemsCnt})`)}${chip('pending_price', `Pending Price (${pendingPriceCnt})`)}${chip('fleet_exp', `Direct Fleet (${base.filter(x => Boolean(x.equipment)).length})`)}${chip('stored_wh', `Stored in Warehouse (${storedWhCnt})`)}${chip('overhead_exp', 'Plant & Admin Overhead')}${renderDateShiftChipsHtml(expShiftStats)}${chip('app', 'App-entered')}${renderOfficialOnlyAuditChipHtml('expenses', STATE.chipFilter === 'official_only')}</div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn btn-ghost-bar" data-nav-jump="documents">${ic('receipt')} Document Vault</button>
@@ -60587,7 +60833,7 @@
     return out.replace(/\s+/g, ' ').trim();
   }
 
-  const CLEAN_DOMAIN_CELL_REJECT_SELECTOR = '.att-inline-badge, .sr-only, .ind-agr-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .rep-shift-ico, .re-area-missing-badge, .re-mof-missing-pill, button, .void-btn, .tkt-print-mini, .btn-ind-wf, input, select, .row-sel-dot, [data-row-sel]';
+  const CLEAN_DOMAIN_CELL_REJECT_SELECTOR = '.att-inline-badge, .official-only-badge, .row-official-only-btn, .sr-only, .ind-agr-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .rep-shift-ico, .re-area-missing-badge, .re-mof-missing-pill, button, .void-btn, .tkt-print-mini, .btn-ind-wf, input, select, .row-sel-dot, [data-row-sel]';
 
   function cleanDomainCellText(tdEl) {
     return walkBlockSeparatedCellText(tdEl, CLEAN_DOMAIN_CELL_REJECT_SELECTOR, false);
@@ -66365,7 +66611,7 @@
     const today = SEED_DATE;
     const fxRate = getLbpFxRate();
     const offScope = isOfficialScopeActive();
-    const salRunCacheKey = `${payIdx.rev}|${STATE.company}|${allowedCompanyNames().join(',')}|${offScope ? 'OFF' : 'ALL'}|${fxRate}`;
+    const salRunCacheKey = `${payIdx.rev}|${STATE._bookScopeRev || 0}|${STATE.company}|${allowedCompanyNames().join(',')}|${offScope ? 'OFF' : 'ALL'}|${fxRate}`;
     if (payIdx._salRunKey === salRunCacheKey) return;
     payIdx._salRunKey = salRunCacheKey;
     const salRunMap = new Map();
@@ -66735,8 +66981,11 @@
     if (subMode === 'main') ensurePaySalRowsEnriched(payIdx);
     const advanceSalCount = subMode === 'main' ? salAll.filter(s => Boolean(s.is_advance_sal)).length : 0;
 
+    const salOffOnlyActive = Boolean(subMode === 'main' && STATE.chipFilter === 'official_only' && canSeeTaxBreakdown() && !isOfficialScopeActive());
+    const salListSrc = salOffOnlyActive ? filterRecords(SEED.records.salaries, { onlyOfficialOnly: true }) : salAll;
     const salFilteredBase = subMode === 'main'
-      ? (STATE.chipFilter === 'all' ? salAll : salAll.filter(s => {
+      ? (STATE.chipFilter === 'all' ? salAll : salListSrc.filter(s => {
+          if (STATE.chipFilter === 'official_only') return isOfficialOnlyRecord(s);
           if (STATE.chipFilter === 'cash_sal') return /cash/i.test(String(s.method || 'Cash'));
           if (STATE.chipFilter === 'bank_sal') return !/cash/i.test(String(s.method || 'Cash'));
           if (STATE.chipFilter === 'advance_sal') return canShowAttDollars ? Boolean(s.is_advance_sal) : true;
@@ -68296,6 +68545,7 @@
               ${(canShowAttDollars && advanceSalCount) ? chip('advance_sal', `Advances (${advanceSalCount})`) : ''}
               ${canShowAttDollars ? chip('unmatched_sal', `No Contract (${unmatchedRowsDetailed.length})`) : ''}
               ${chip('app', 'App-entered')}
+              ${renderOfficialOnlyAuditChipHtml('salaries', STATE.chipFilter === 'official_only')}
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -70381,6 +70631,7 @@
     const crCount = Object.values(STATE.customRecords || {}).reduce((a, arr) => a + (Array.isArray(arr) ? arr.length : 0), 0);
     const hydSalesLen = (SEED.records && Array.isArray(SEED.records.sales_tickets)) ? SEED.records.sales_tickets.length : 0;
     const offScope = isOfficialScopeActive(u);
+    const onlyOffOnly = Boolean(opts.onlyOfficialOnly);
     if (!_cashMovesCacheKey) {
       _cashMovesCacheMap.clear();
       _dailyTillCacheMap.clear();
@@ -70388,7 +70639,7 @@
     }
     const jvRights = Boolean(opts.forceFullFin || canAccessTable('jv_distributions', u));
     const allTblSig = opts.forceFullFin ? '1'.repeat(CASH_TILL_DELTA_KEYS.length) : CASH_TILL_DELTA_KEYS.map(tk => canAccessTable(tk, u) ? '1' : '0').join('');
-    const baseScopeKey = `${effCo}|${allowedCompanyNames(u).join(',')}|${offScope ? 'OFF' : 'ALL'}|${fullFin ? 1 : 0}|${allTblSig}|${jvRights ? 1 : 0}|${rate}|${SEED._customRev || 0}|${crCount}|${hydSalesLen}|${SEED._recordsReady ? 1 : 0}`;
+    const baseScopeKey = `${effCo}|${allowedCompanyNames(u).join(',')}|${offScope ? 'OFF' : 'ALL'}|${onlyOffOnly ? 'OO1' : 'OO0'}|${STATE._bookScopeRev || 0}|${fullFin ? 1 : 0}|${allTblSig}|${jvRights ? 1 : 0}|${rate}|${SEED._customRev || 0}|${crCount}|${hydSalesLen}|${SEED._recordsReady ? 1 : 0}`;
     const cacheKey = `${baseScopeKey}|${range ? (range.from + '..' + range.to) : 'ALL'}`;
     if (_cashMovesCacheMap.has(cacheKey)) return _cashMovesCacheMap.get(cacheKey);
     if (range && _cashMovesCacheMap.has(baseScopeKey + '|ALL')) {
@@ -70434,7 +70685,7 @@
       });
     };
 
-    const baseFilterOpts = { company: effCo, ignoreSearch: true, ignorePeriod: true, basis: 'tx', user: u };
+    const baseFilterOpts = { company: effCo, ignoreSearch: true, ignorePeriod: true, basis: 'tx', user: u, onlyOfficialOnly: onlyOffOnly };
     // 1. Cash Sales & Cash Sale Returns
     if (opts.forceFullFin || canAccessTable('sales_tickets', u)) filterRecords(SEED.records.sales_tickets, baseFilterOpts).forEach(s => {
       if (s.method === 'Cash' || s.method === 'C Return' || s.method === 'Cash Return') {
@@ -70662,7 +70913,7 @@
       // leaves the till, a JV stock payment received comes in. USD only. The till takes JV cash from the workbook rows
       // as loaded (computeCustomCashDeltas has no JV leg), so the register lists the workbook original of a row edited
       // or voided in the app, and leaves out rows keyed in the app (jvTillUsd = 0).
-      if (jvRights) {
+      if (jvRights && !onlyOffOnly) {
         const jvAllowed = allowedCompanyNames(u);
         const jvRows = filterRecords(SEED.records.jv_distributions || [], baseFilterOpts)
           .map(jd => (jd && !isAppRecord(jd) ? (resolveSeedOrigRow('jv_distributions', jd) || jd) : jd));
@@ -70699,7 +70950,7 @@
       // loaded records, so app edits never move it) and the register shows it as one line, so register and till
       // agree from day one. Whole-register seats only, and never in the official-books scope (it trims the register,
       // so a difference taken against the full register would not hold there).
-      if (!offScope && (opts.forceFullFin || (!CASH_TILL_DELTA_KEYS.some(tk => !canAccessTable(tk, u)) && jvRights))) {
+      if (!offScope && !onlyOffOnly && (opts.forceFullFin || (!CASH_TILL_DELTA_KEYS.some(tk => !canAccessTable(tk, u)) && jvRights))) {
         const otAllowed = allowedCompanyNames(u);
         ['WTC', 'BBConstruction'].forEach(coName => {
           if (!matchesCashScopeCompany({ company: coName }, effCo, otAllowed)) return;
@@ -71749,8 +72000,11 @@
       ? appOnlyMoves.reduce((n, mv) => n + (appOnlyCandMap.has(`${mv.rkey}:${mv.id}`) ? 1 : 0), 0)
       : 0;
 
-    const cfChip = ((!isHoldingCf && STATE.chipFilter === 'cf_extd') || (STATE.chipFilter === 'cf_jv' && (!fullFin || !streamCounts.jv)) || (STATE.chipFilter === 'cf_app_only' && (!appOnlyMoves.length || isDailyMode))) ? 'all' : (STATE.chipFilter || 'all');
-    const chipBaseMoves = cfChip === 'cf_app_only' ? appOnlyMoves : drillScopedMoves;
+    const offOnlyMoves = (!isOfficialScopeActive() && canSeeTaxBreakdown() && !isHoldingCf && !isDailyMode && typeof getActiveIndustry === 'function' && getActiveIndustry() === 'Manufacturing')
+      ? buildCashTillMoves({ user: u, onlyOfficialOnly: true })
+      : [];
+    const cfChip = ((!isHoldingCf && STATE.chipFilter === 'cf_extd') || (STATE.chipFilter === 'cf_jv' && (!fullFin || !streamCounts.jv)) || (STATE.chipFilter === 'cf_app_only' && (!appOnlyMoves.length || isDailyMode)) || (STATE.chipFilter === 'official_only' && (!offOnlyMoves.length || isDailyMode || isOfficialScopeActive() || !canSeeTaxBreakdown()))) ? 'all' : (STATE.chipFilter || 'all');
+    const chipBaseMoves = cfChip === 'cf_app_only' ? appOnlyMoves : (cfChip === 'official_only' ? offOnlyMoves : drillScopedMoves);
     const matchCfChip = mRow => {
       if (cfChip === 'cf_in' && mRow.dir !== 'IN') return false;
       if (cfChip === 'cf_out' && mRow.dir !== 'OUT') return false;
@@ -72102,6 +72356,7 @@
                 ${cfCanConv ? chip('cf_fx', 'FX') : ''}
                 ${chip('cf_lbp', 'LBP (LL)')}
                 ${appOnlyMoves.length ? chip('cf_app_only', `Not in Workbooks (${fmtNum(appOnlyMoves.length)})`, 'warn') : ''}
+                ${(offOnlyMoves.length || cfChip === 'official_only') ? chip('official_only', `${ic('shield')} Official Only (${fmtNum(offOnlyMoves.length)})`, 'official-only-audit-chip') : ''}
               ` : `
                 ${chip('all', 'All Days')}
                 ${chip('cf_day_nonzero', 'Drawer ≠ $0')}
@@ -99022,7 +99277,7 @@
     if (!tdEl) return;
     const v = String(newVal ?? '');
     const trailingNodes = tdEl.querySelectorAll
-      ? Array.from(tdEl.querySelectorAll('.att-inline-badge, .ind-agr-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, button.void-btn, u.row-sel-dot'))
+      ? Array.from(tdEl.querySelectorAll('.att-inline-badge, .official-only-badge, button.row-official-only-btn, .ind-agr-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, button.void-btn, u.row-sel-dot'))
       : [];
     const strong = tdEl.querySelector ? tdEl.querySelector('strong, b, .badge:not(.att-inline-badge)') : null;
     const mutedEl = tdEl.querySelector ? tdEl.querySelector('.muted') : null;
@@ -99064,7 +99319,7 @@
           tdEl.textContent = v;
         }
         clones.forEach(cl => {
-          if (!cl.classList || (!cl.classList.contains('void-btn') && !cl.classList.contains('row-sel-dot'))) {
+          if (!cl.classList || (!cl.classList.contains('void-btn') && !cl.classList.contains('row-official-only-btn') && !cl.classList.contains('official-only-badge') && !cl.classList.contains('row-sel-dot'))) {
             tdEl.appendChild(document.createTextNode(' '));
           }
           tdEl.appendChild(cl);
@@ -121899,6 +122154,8 @@
     const rawExtAll = filterRecords(SEED.records.external_movements || [], { basis: 'tx' });
     const extAll = isHoldingExt ? rawExtAll : rawExtAll.filter(r => !isExtended(r));
     const effChip = (!isHoldingExt && (STATE.chipFilter === 'ext_external' || STATE.chipFilter === 'ext_extended')) ? 'all' : (STATE.chipFilter || 'all');
+    const extOffOnlyActive = Boolean(!isHoldingExt && effChip === 'official_only' && canSeeTaxBreakdown() && !isOfficialScopeActive());
+    const extListRaw = extOffOnlyActive ? filterRecords(SEED.records.external_movements || [], { basis: 'tx', onlyOfficialOnly: true }).filter(r => !isExtended(r)) : extAll;
     const chip = (key, label) => `<button type="button" class="filter-chip ${effChip === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
     const focusParty = STATE.cfFocusParty || '';
 
@@ -121911,8 +122168,12 @@
     const partyScoped = focusParty
       ? extAll.filter(r => norm(r.counterparty || 'Partner / Bank') === norm(focusParty))
       : extAll;
+    const partyScopedFiltered = focusParty
+      ? extListRaw.filter(r => norm(r.counterparty || 'Partner / Bank') === norm(focusParty))
+      : extListRaw;
 
-    const extRows = sortRows(partyScoped.filter(r => {
+    const extRows = sortRows(partyScopedFiltered.filter(r => {
+      if (effChip === 'official_only') return isOfficialOnlyRecord(r);
       if (effChip === 'ext_in') return isExtIn(r);
       if (effChip === 'ext_out') return !isExtIn(r);
       if (effChip === 'ext_external') return !isExtended(r);
@@ -122040,6 +122301,7 @@
               ${cfgCnt ? chip('ext_config', `Opening Config (${fmtNum(cfgCnt)})`) : ''}
               ${chip('ext_lbp', `LBP (${fmtNum(lbpCnt)})`)}
               ${chip('app', 'App-entered')}
+              ${!isHoldingExt ? renderOfficialOnlyAuditChipHtml('external_movements', effChip === 'official_only', { filterOpts: { basis: 'tx' }, extraPred: r => !isExtended(r) && (!focusParty || norm(r.counterparty || 'Partner / Bank') === norm(focusParty)) }) : ''}
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -122761,7 +123023,7 @@
     } else if (code === '10' || code === '12') {
       const rows = getScopedModelSuppliers(m);
       bodyHtml = stTable([
-        { label: 'Supplier / Hauler', key: 'Supplier', fmt: v => `<strong>${esc(v)}</strong>` }, { label: 'IVA', key: 'IVA' }, { label: 'Raw Loads', key: 'raw_loads', r: true, fmt: C.num0 }, { label: 'Material Leg', key: 'ap_material', r: true, fmt: C.usd2 }, { label: 'Transport Leg', key: 'ap_haulage', r: true, fmt: C.usd2 }, { label: 'Expense Leg', key: 'ap_expense', r: true, fmt: C.usd2 }, { label: 'Settled ($)', key: 'ap_settled', r: true, fmt: C.usd2 }, { label: 'Closing AP ($)', key: 'ap_balance', r: true, fmt: v => `<strong>${fmtUSD(v, 2)}</strong>` }
+        { label: 'Supplier / Hauler', key: 'Supplier', fmt: v => `<strong>${esc(v)}</strong>` }, { label: 'VAT', key: 'IVA' }, { label: 'Raw Loads', key: 'raw_loads', r: true, fmt: C.num0 }, { label: 'Material Leg', key: 'ap_material', r: true, fmt: C.usd2 }, { label: 'Transport Leg', key: 'ap_haulage', r: true, fmt: C.usd2 }, { label: 'Expense Leg', key: 'ap_expense', r: true, fmt: C.usd2 }, { label: 'Settled ($)', key: 'ap_settled', r: true, fmt: C.usd2 }, { label: 'Closing AP ($)', key: 'ap_balance', r: true, fmt: v => `<strong>${fmtUSD(v, 2)}</strong>` }
       ], rows, [{ v: `${rows.length} SUPPLIERS · BOOK AP ${fmtUSD(k.ap_balance, 2)}`, span: 3 }, { v: fmtUSD(sum(rows, 'ap_material'), 2), r: true }, { v: fmtUSD(sum(rows, 'ap_haulage'), 2), r: true }, { v: fmtUSD(sum(rows, 'ap_expense'), 2), r: true }, { v: fmtUSD(sum(rows, 'ap_settled'), 2), r: true }, { v: fmtUSD(sum(rows, 'ap_balance'), 2), r: true }]);
     } else if (code === '13') {
       const rows = (m.equipment || []);
@@ -126520,6 +126782,587 @@
     };
   }
 
+  const _clearBookScopeOnSaveWeak = new WeakMap();
+
+  function bookScopeValueFromRow(r) {
+    if (!r || typeof r !== 'object') return 'auto';
+    if (r.official_only === true) return 'official_only';
+    if (r.official === true) return 'official';
+    if (r.official === false) return 'operational';
+    return 'auto';
+  }
+
+  function renderBookScopeFieldHtml(opts) {
+    if (!canSeeTaxBreakdown()) return '';
+    const o = opts || {};
+    if (o.isMfg === false) {
+      return fld('Book Scope', sel('f_book_scope', [
+        ['auto', 'Auto (Follow Counterparty & VAT Rule)'],
+        ['official', 'Official Books'],
+        ['operational', 'Operational Only']
+      ], o.defaultValue || 'auto'), { id: 'wrap_f_book_scope' });
+    }
+    const defVal = o.defaultValue || 'auto';
+    const isOnly = defVal === 'official_only';
+    const canToggle = canToggleOfficialOnly();
+    const disAttr = canToggle ? '' : ' disabled';
+    return `
+      <div class="form-field" id="wrap_f_book_scope">
+        <label for="f_book_scope"><span class="pa-fld-lbl">Book Scope</span></label>
+        <div class="exp-method-seg book-scope-seg" id="bookScopeBar" role="group" aria-label="Book scope">
+          <button type="button" class="exp-mth-pill${!isOnly ? ' active' : ''}" data-book-scope-pill="auto" aria-pressed="${!isOnly ? 'true' : 'false'}"${disAttr}>All &amp; Official</button>
+          <button type="button" class="exp-mth-pill is-official-only-pill${isOnly ? ' active' : ''}" data-book-scope-pill="official_only" aria-pressed="${isOnly ? 'true' : 'false'}"${disAttr}>Official Only</button>
+        </div>
+        <select id="f_book_scope" class="sr-only" data-native-select="1" data-select-wired="1"${disAttr}>
+          <option value="auto"${defVal === 'auto' ? ' selected' : ''}>Auto (Follow Counterparty &amp; VAT Rule)</option>
+          <option value="official"${defVal === 'official' ? ' selected' : ''}>Official Books</option>
+          <option value="operational"${defVal === 'operational' ? ' selected' : ''}>Operational Only</option>
+          <option value="official_only"${isOnly ? ' selected' : ''}>Official Only (Excluded from All Books)</option>
+        </select>
+        <span class="hint" id="hint_book_scope">${isOnly ? 'Excluded from All Books; included 100% in Official Books.' : ''}</span>
+      </div>
+    `;
+  }
+
+  function syncBookScopeBarUI(root) {
+    const scope = (root && root.nodeType === 1) ? root : document;
+    const selEl = scope.querySelector('#f_book_scope');
+    const bar = scope.querySelector('#bookScopeBar');
+    if (!selEl || !bar) return;
+    const curVal = String(selEl.value || 'auto');
+    const isOnly = curVal === 'official_only';
+    bar.querySelectorAll('[data-book-scope-pill]').forEach(btn => {
+      const pv = btn.getAttribute('data-book-scope-pill');
+      const on = pv === 'official_only' ? isOnly : !isOnly;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      if (pv !== 'official_only') {
+        const baseLbl = curVal === 'official' ? 'Official Books' : (curVal === 'operational' ? 'Operational Only' : 'All & Official');
+        if (btn.textContent !== baseLbl) btn.textContent = baseLbl;
+      }
+    });
+    const hEl = scope.querySelector('#hint_book_scope');
+    if (hEl) {
+      hEl.textContent = isOnly ? 'Excluded from All Books; included 100% in Official Books.' : '';
+      hEl.className = isOnly ? 'hint ok' : 'hint';
+    }
+  }
+
+  function wireBookScopeBar(body) {
+    if (!body || body.nodeType !== 1) return;
+    const selEl = body.querySelector('#f_book_scope');
+    const bar = body.querySelector('#bookScopeBar');
+    if (!selEl || !bar) return;
+    if (!bar.dataset.bookScopeWired) {
+      bar.dataset.bookScopeWired = '1';
+      bar.querySelectorAll('[data-book-scope-pill]').forEach(btn => {
+        btn.addEventListener('click', ev => {
+          ev.preventDefault();
+          if (selEl.disabled || !canToggleOfficialOnly()) return;
+          const pv = btn.getAttribute('data-book-scope-pill') || 'auto';
+          const wantVal = pv === 'official_only' ? 'official_only' : (selEl.value === 'official_only' ? 'auto' : (selEl.value || 'auto'));
+          selEl.value = wantVal;
+          syncBookScopeBarUI(body);
+          selEl.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+      });
+      selEl.addEventListener('change', () => syncBookScopeBarUI(body));
+    }
+    syncBookScopeBarUI(body);
+  }
+
+  function resolveFormBookScopePatch(origRow) {
+    const el = $('f_book_scope');
+    const canTouch = Boolean(el && canToggleOfficialOnly());
+    if (!canTouch) {
+      return {
+        ...(origRow && origRow.official !== undefined ? { official: origRow.official } : {}),
+        ...(origRow && origRow.official_only === true ? { official_only: true } : {})
+      };
+    }
+    const sc = String(val('f_book_scope') || 'auto');
+    if (sc === 'official_only') {
+      return { official: true, official_only: true };
+    }
+    if (sc === 'official') {
+      return {
+        official: true,
+        ...(origRow && origRow.official_only != null ? { official_only: null } : {})
+      };
+    }
+    if (sc === 'operational') {
+      return {
+        official: false,
+        ...(origRow && origRow.official_only != null ? { official_only: null } : {})
+      };
+    }
+    return {
+      ...(origRow && origRow.official != null ? { official: null } : {}),
+      ...(origRow && origRow.official_only != null ? { official_only: null } : {})
+    };
+  }
+
+  function applyBookScopeClearsToRow(targetRow, clearFlags) {
+    if (!targetRow || !clearFlags) return;
+    if (clearFlags.official) delete targetRow.official;
+    if (clearFlags.official_only) delete targetRow.official_only;
+  }
+
+  function formatApiPayloadWithBookScopeClears(rec, clearFlags) {
+    if (!rec || !clearFlags || (!clearFlags.official && !clearFlags.official_only)) return rec;
+    return Object.assign(
+      {},
+      rec,
+      clearFlags.official ? { official: null } : {},
+      clearFlags.official_only ? { official_only: null } : {}
+    );
+  }
+
+  function _cleanDealRefKey(v) {
+    const s = String(v == null ? '' : v).trim().toLowerCase().replace(/\s+/g, '');
+    if (!s || s === '-' || s === '—' || s === 'none' || s === 'nonumber' || s === 'n/a') return '';
+    return s;
+  }
+
+  function _collectLiveMfgTableRows(tblKey) {
+    const out = new Map();
+    const sList = (SEED && SEED.records && Array.isArray(SEED.records[tblKey])) ? SEED.records[tblKey] : [];
+    const cList = (STATE && STATE.customRecords && Array.isArray(STATE.customRecords[tblKey])) ? STATE.customRecords[tblKey] : [];
+    for (let i = 0; i < sList.length; i++) {
+      const r = sList[i];
+      if (!r || r.voided || r.id == null) continue;
+      out.set(String(r.id), r);
+    }
+    for (let i = 0; i < cList.length; i++) {
+      const r = cList[i];
+      if (!r || r.voided || r.id == null) continue;
+      out.set(String(r.id), r);
+    }
+    return Array.from(out.values());
+  }
+
+  function findLinkedOfficialDealRows(row, crKey) {
+    if (!row || !MFG_BOOK_SCOPE_TABLES.has(crKey) || row.voided) return [];
+    const rowCo = norm(canonCompany(row.company || ''));
+    if (!rowCo || !isMfgEntityRowForBookScope(row)) return [];
+    const selfId = String(row.id || '');
+    const results = [];
+    const seen = new Set();
+    const pushHit = (candKey, candRow, reason) => {
+      if (!candRow || candRow.voided || candRow.id == null) return;
+      const cid = String(candRow.id);
+      if (candKey === crKey && cid === selfId) return;
+      if (norm(canonCompany(candRow.company || '')) !== rowCo) return;
+      if (!isMfgEntityRowForBookScope(candRow)) return;
+      const uid = `${candKey}::${cid}`;
+      if (seen.has(uid)) return;
+      seen.add(uid);
+      results.push({ crKey: candKey, row: candRow, reason });
+    };
+
+    if (crKey === 'expenses') {
+      const allExp = _collectLiveMfgTableRows('expenses');
+      const pid = row.parent_expense_id ? String(row.parent_expense_id) : '';
+      for (let i = 0; i < allExp.length; i++) {
+        const ex = allExp[i];
+        if (selfId && String(ex.parent_expense_id || '') === selfId) pushHit('expenses', ex, 'Linked VAT / sub-leg expense');
+        else if (pid && (String(ex.id) === pid || String(ex.parent_expense_id || '') === pid)) pushHit('expenses', ex, 'Parent / sibling expense leg');
+      }
+      if (row.passed_on_ticket_id) {
+        const tid = String(row.passed_on_ticket_id);
+        const allSales = _collectLiveMfgTableRows('sales_tickets');
+        for (let i = 0; i < allSales.length; i++) {
+          if (String(allSales[i].id) === tid) pushHit('sales_tickets', allSales[i], 'Linked internal ticket');
+        }
+      }
+    }
+
+    if (crKey === 'sales_tickets') {
+      const vatRef = _cleanDealRefKey(row.vat_invoice);
+      if (vatRef) {
+        const allVats = _collectLiveMfgTableRows('vat_invoices');
+        for (let i = 0; i < allVats.length; i++) {
+          const v = allVats[i];
+          if (_cleanDealRefKey(v.name) === vatRef || _cleanDealRefKey(v.invoice_no) === vatRef) {
+            pushHit('vat_invoices', v, 'Linked VAT invoice');
+          }
+        }
+        const allSales = _collectLiveMfgTableRows('sales_tickets');
+        for (let i = 0; i < allSales.length; i++) {
+          if (_cleanDealRefKey(allSales[i].vat_invoice) === vatRef) {
+            pushHit('sales_tickets', allSales[i], 'Ticket on same VAT invoice');
+          }
+        }
+      }
+      if (selfId) {
+        const allExp = _collectLiveMfgTableRows('expenses');
+        for (let i = 0; i < allExp.length; i++) {
+          if (String(allExp[i].passed_on_ticket_id || '') === selfId) {
+            pushHit('expenses', allExp[i], 'Linked internal charge');
+          }
+        }
+      }
+    }
+
+    if (crKey === 'vat_invoices') {
+      const refA = _cleanDealRefKey(row.name);
+      const refB = _cleanDealRefKey(row.invoice_no);
+      if (refA || refB) {
+        const allSales = _collectLiveMfgTableRows('sales_tickets');
+        for (let i = 0; i < allSales.length; i++) {
+          const s = allSales[i];
+          const sr = _cleanDealRefKey(s.vat_invoice);
+          if (sr && ((refA && sr === refA) || (refB && sr === refB))) {
+            pushHit('sales_tickets', s, 'Linked sales ticket');
+          }
+        }
+      }
+    }
+
+    if (crKey === 'salaries' && row.backpay_voucher) {
+      const vid = String(row.backpay_voucher);
+      const allSal = _collectLiveMfgTableRows('salaries');
+      for (let i = 0; i < allSal.length; i++) {
+        if (String(allSal[i].backpay_voucher || '') === vid) {
+          pushHit('salaries', allSal[i], 'Same back-pay voucher');
+        }
+      }
+    }
+
+    if (crKey === 'raw_purchases') {
+      const tNo = _cleanDealRefKey(row.ticket_no);
+      const supN = norm(row.supplier || '');
+      const dtIso = String(row.date || '').slice(0, 10);
+      if (tNo && tNo.length >= 2 && dtIso && supN) {
+        const allRaw = _collectLiveMfgTableRows('raw_purchases');
+        for (let i = 0; i < allRaw.length; i++) {
+          const rw = allRaw[i];
+          if (_cleanDealRefKey(rw.ticket_no) === tNo && norm(rw.supplier || '') === supN && String(rw.date || '').slice(0, 10) === dtIso) {
+            pushHit('raw_purchases', rw, 'Same delivery ticket leg');
+          }
+        }
+      }
+    }
+
+    return results;
+  }
+
+  function _resolveOfficialOnlyTargetRow(rowOrId, crKey) {
+    if (rowOrId && typeof rowOrId === 'object') return rowOrId;
+    const rid = String(rowOrId == null ? '' : rowOrId).trim();
+    if (!rid || !crKey) return null;
+    const cList = (STATE && STATE.customRecords && Array.isArray(STATE.customRecords[crKey])) ? STATE.customRecords[crKey] : [];
+    const cHit = cList.find(x => x && !x.voided && String(x.id) === rid);
+    if (cHit) return cHit;
+    const sList = (SEED && SEED.records && Array.isArray(SEED.records[crKey])) ? SEED.records[crKey] : [];
+    return sList.find(x => x && !x.voided && String(x.id) === rid) || null;
+  }
+
+  function _describeOfficialOnlyRowLabel(row, crKey) {
+    const tbl = CR_LABEL[crKey] || crKey;
+    const party = row.customer || row.supplier || row.staff || row.category || row.counterparty || row.type || '';
+    const ref = row.ticket_no || row.invoice_no || row.name || row.reference || row.id || '';
+    const amt = Number(row.total_ttc != null ? row.total_ttc : (row.total != null ? row.total : (row.amount != null ? row.amount : (row.usd_amount != null ? row.usd_amount : 0))));
+    const amtTxt = amt ? ` · $${fmtNum(round2(Math.abs(amt)), 2)}` : '';
+    return `${tbl}${ref ? ' · ' + ref : ''}${party ? ' (' + party + ')' : ''}${amtTxt}`;
+  }
+
+  let _offOnlyModalResolver = null;
+  function ensureOfficialOnlyLinkedModal() {
+    let backdrop = $('officialOnlyLinkedModal');
+    if (backdrop) return backdrop;
+    backdrop = document.createElement('div');
+    backdrop.id = 'officialOnlyLinkedModal';
+    backdrop.className = 'modal-backdrop off-only-linked-backdrop';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.setAttribute('aria-labelledby', 'offOnlyLinkedTitle');
+    backdrop.hidden = true;
+    backdrop.innerHTML = `
+      <div class="modal-card off-only-linked-modal">
+        <div class="modal-header">
+          <div class="off-only-linked-title-wrap">
+            <span class="off-only-linked-ico" aria-hidden="true">${ic('shield')}</span>
+            <div>
+              <h3 id="offOnlyLinkedTitle">Linked Entries Found</h3>
+              <p class="off-only-linked-sub" id="offOnlyLinkedSub"></p>
+            </div>
+          </div>
+          <button type="button" class="modal-close-btn off-only-linked-close" id="offOnlyLinkedCloseBtn" aria-label="Close">×</button>
+        </div>
+        <div class="modal-body off-only-linked-body">
+          <div class="off-only-linked-primary" id="offOnlyLinkedPrimary"></div>
+          <ul class="off-only-linked-list" id="offOnlyLinkedList"></ul>
+        </div>
+        <div class="modal-footer off-only-linked-foot">
+          <button type="button" class="btn btn-ghost" id="offOnlyLinkedCancelBtn">Cancel</button>
+          <button type="button" class="btn btn-ghost" id="offOnlyLinkedOneBtn">This Row Only</button>
+          <button type="button" class="btn btn-primary" id="offOnlyLinkedAllBtn">Include Linked Entries</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+    const finish = choice => {
+      backdrop.hidden = true;
+      backdrop.classList.remove('open');
+      const res = _offOnlyModalResolver;
+      _offOnlyModalResolver = null;
+      if (typeof res === 'function') res(choice);
+    };
+    const closeBtn = $('offOnlyLinkedCloseBtn');
+    const cancelBtn = $('offOnlyLinkedCancelBtn');
+    const oneBtn = $('offOnlyLinkedOneBtn');
+    const allBtn = $('offOnlyLinkedAllBtn');
+    if (closeBtn) closeBtn.addEventListener('click', () => finish('cancel'));
+    if (cancelBtn) cancelBtn.addEventListener('click', () => finish('cancel'));
+    if (oneBtn) oneBtn.addEventListener('click', () => finish('one'));
+    if (allBtn) allBtn.addEventListener('click', () => finish('all'));
+    backdrop.addEventListener('click', ev => {
+      if (ev.target === backdrop) finish('cancel');
+    });
+    document.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape' && backdrop && !backdrop.hidden && backdrop.classList.contains('open')) {
+        ev.stopPropagation();
+        finish('cancel');
+      }
+    });
+    return backdrop;
+  }
+
+  function _openOfficialOnlyLinkedPrompt(primaryItem, linkedItems, targetVal) {
+    const backdrop = ensureOfficialOnlyLinkedModal();
+    const trTxt = s => (window.MFG_I18N && typeof window.MFG_I18N.t === 'function') ? window.MFG_I18N.t(s) : s;
+    const titleEl = $('offOnlyLinkedTitle');
+    const subEl = $('offOnlyLinkedSub');
+    const primEl = $('offOnlyLinkedPrimary');
+    const listEl = $('offOnlyLinkedList');
+    const allBtn = $('offOnlyLinkedAllBtn');
+    const targetName = targetVal ? trTxt('Official Only') : trTxt('All Books');
+    if (titleEl) titleEl.textContent = trTxt('Linked Entries Found');
+    if (subEl) subEl.textContent = `${trTxt('Move to')} ${targetName} (${primaryItem.row.company || 'WTC'})`;
+    if (primEl) primEl.innerHTML = `<span class="off-only-linked-kicker">${esc(trTxt('Selected entry'))}:</span> <strong>${esc(_describeOfficialOnlyRowLabel(primaryItem.row, primaryItem.crKey))}</strong>`;
+    if (listEl) {
+      listEl.innerHTML = linkedItems.map(it =>
+        `<li><span class="off-only-linked-reason">${esc(trTxt(it.reason || 'Linked entry'))}</span><span>${esc(_describeOfficialOnlyRowLabel(it.row, it.crKey))}</span></li>`
+      ).join('');
+    }
+    if (allBtn) allBtn.textContent = `${trTxt('Include Linked Entries')} (1 + ${linkedItems.length})`;
+    backdrop.hidden = false;
+    backdrop.classList.add('open');
+    if (window.MFG_I18N && typeof window.MFG_I18N.translateElement === 'function') {
+      window.MFG_I18N.translateElement(backdrop);
+    }
+    if (allBtn) {
+      setTimeout(() => { try { allBtn.focus(); } catch (_) {} }, 10);
+    }
+    return new Promise(resolve => {
+      _offOnlyModalResolver = resolve;
+    });
+  }
+
+  function _syncBookScopeMutatedRow(rec, targetVal, au, nowIso) {
+    if (!rec) return;
+    if (targetVal) {
+      rec.official_only = true;
+      rec.official = true;
+    } else {
+      delete rec.official_only;
+      delete rec.official;
+    }
+    rec.modified_at = nowIso;
+    if (au && (au.email || au.name)) rec.modified_by = au.email || au.name;
+  }
+
+  function _restoreBookScopeSnapItem(snap) {
+    const { crKey, rid, hadCustomRow, prevCustomClone, prevSeedState } = snap;
+    if (!Array.isArray(STATE.customRecords[crKey])) STATE.customRecords[crKey] = [];
+    const cList = STATE.customRecords[crKey];
+    const cIdx = cList.findIndex(x => x && String(x.id) === rid);
+    if (hadCustomRow && prevCustomClone) {
+      if (cIdx >= 0) cList[cIdx] = Object.assign({}, prevCustomClone);
+      else cList.unshift(Object.assign({}, prevCustomClone));
+    } else if (!hadCustomRow && cIdx >= 0) {
+      cList.splice(cIdx, 1);
+    }
+    const sList = (SEED.records && Array.isArray(SEED.records[crKey])) ? SEED.records[crKey] : [];
+    const sRow = sList.find(x => x && String(x.id) === rid);
+    if (sRow && prevSeedState) {
+      if (prevSeedState.hasOfficial) sRow.official = prevSeedState.official;
+      else delete sRow.official;
+      if (prevSeedState.hasOfficialOnly) sRow.official_only = prevSeedState.official_only;
+      else delete sRow.official_only;
+      if (prevSeedState.hasModAt) sRow.modified_at = prevSeedState.modified_at;
+      else delete sRow.modified_at;
+      if (prevSeedState.hasModBy) sRow.modified_by = prevSeedState.modified_by;
+      else delete sRow.modified_by;
+    }
+    const apiBase = (hadCustomRow && prevCustomClone) ? Object.assign({}, prevCustomClone) : (sRow ? Object.assign({}, sRow) : null);
+    if (!apiBase) return null;
+    const clearFlags = {
+      official: apiBase.official === undefined,
+      official_only: apiBase.official_only === undefined
+    };
+    return [crKey, formatApiPayloadWithBookScopeClears(apiBase, clearFlags)];
+  }
+
+  async function applyOfficialOnlyBatch(items, targetVal, opts = {}) {
+    const nextVal = Boolean(targetVal);
+    const dedup = [];
+    const seen = new Set();
+    (Array.isArray(items) ? items : []).forEach(it => {
+      if (!it || !it.crKey || !it.row) return;
+      const resolved = _resolveOfficialOnlyTargetRow(it.row, it.crKey);
+      if (!resolved || resolved.voided || !MFG_BOOK_SCOPE_TABLES.has(it.crKey)) return;
+      if (!canToggleOfficialOnly(undefined, resolved)) return;
+      const rid = String(resolved.id || '');
+      if (!rid) return;
+      const uq = `${it.crKey}::${rid}`;
+      if (seen.has(uq)) return;
+      seen.add(uq);
+      dedup.push({ crKey: it.crKey, row: resolved, rid });
+    });
+    if (!dedup.length) return false;
+
+    const au = activeUser() || {};
+    const nowIso = nextMonotonicIso();
+    const rollbackSnaps = [];
+    const apiPosts = [];
+
+    for (let i = 0; i < dedup.length; i++) {
+      const { crKey, row, rid } = dedup[i];
+      if (!Array.isArray(STATE.customRecords[crKey])) STATE.customRecords[crKey] = [];
+      const cList = STATE.customRecords[crKey];
+      const sList = (SEED.records && Array.isArray(SEED.records[crKey])) ? SEED.records[crKey] : [];
+      const sRow = sList.find(x => x && !x.voided && String(x.id) === rid) || null;
+      let cRow = cList.find(x => x && !x.voided && String(x.id) === rid) || null;
+      const hadCustomRow = Boolean(cRow);
+      const prevCustomClone = cRow ? Object.assign({}, cRow) : null;
+      const prevSeedState = sRow ? {
+        hasOfficial: Object.prototype.hasOwnProperty.call(sRow, 'official'),
+        official: sRow.official,
+        hasOfficialOnly: Object.prototype.hasOwnProperty.call(sRow, 'official_only'),
+        official_only: sRow.official_only,
+        hasModAt: Object.prototype.hasOwnProperty.call(sRow, 'modified_at'),
+        modified_at: sRow.modified_at,
+        hasModBy: Object.prototype.hasOwnProperty.call(sRow, 'modified_by'),
+        modified_by: sRow.modified_by
+      } : null;
+      rollbackSnaps.push({ crKey, rid, hadCustomRow, prevCustomClone, prevSeedState });
+
+      if (!cRow) {
+        const baseSnap = captureSeedOrigSnapshot(crKey, sRow || row) || (sRow || row);
+        cRow = Object.assign({}, baseSnap);
+        clearSavedWorkbookRowMark(cRow);
+        cList.unshift(cRow);
+      }
+      _syncBookScopeMutatedRow(cRow, nextVal, au, nowIso);
+      if (sRow && sRow !== cRow) _syncBookScopeMutatedRow(sRow, nextVal, au, nowIso);
+
+      const postRec = nextVal
+        ? Object.assign({}, cRow)
+        : formatApiPayloadWithBookScopeClears(cRow, { official: true, official_only: true });
+      apiPosts.push([crKey, postRec]);
+    }
+
+    STATE._bookScopeRev = (STATE._bookScopeRev || 0) + 1;
+    invalidateAllSeedCaches();
+    applyCustomRecordsToSeed();
+    saveLocalAuthAndRecords();
+    renderApp();
+    if (typeof opts.onDone === 'function') opts.onDone(dedup, nextVal);
+
+    if (hasServerApi() && !isDemoScopeActive()) {
+      const committedIndices = [];
+      for (let i = 0; i < apiPosts.length; i++) {
+        const [pk, pRec] = apiPosts[i];
+        const res = await postRecordToLocalApi(pk, pRec, { deferRender: true });
+        if (isServerRejectRes(res)) {
+          const restorePosts = [];
+          for (let j = 0; j < rollbackSnaps.length; j++) {
+            const rp = _restoreBookScopeSnapItem(rollbackSnaps[j]);
+            restorePosts.push(rp || null);
+          }
+          STATE._bookScopeRev = (STATE._bookScopeRev || 0) + 1;
+          invalidateAllSeedCaches();
+          applyCustomRecordsToSeed();
+          saveLocalAuthAndRecords();
+          renderApp();
+          if (typeof opts.onDone === 'function') opts.onDone(dedup, !nextVal);
+          let rollbackSyncFailed = false;
+          for (let c = committedIndices.length - 1; c >= 0; c--) {
+            const ci = committedIndices[c];
+            const rp = restorePosts[ci];
+            if (!rp) continue;
+            const rbRes = await postRecordToLocalApi(rp[0], rp[1], { deferRender: true }).catch(() => null);
+            if (!rbRes || isServerRejectRes(rbRes)) rollbackSyncFailed = true;
+          }
+          const errMsg = rollbackSyncFailed
+            ? 'Official Only toggle partially failed and compensating rollback failed; please reload.'
+            : await extractServerRejectMsg(res, 'Official Only toggle was rejected by the server.');
+          toast(errMsg, 'err');
+          return false;
+        }
+        committedIndices.push(i);
+      }
+    }
+
+    if (!opts.silentToast) {
+      const trTxt = s => (window.MFG_I18N && typeof window.MFG_I18N.t === 'function') ? window.MFG_I18N.t(s) : s;
+      const msg = dedup.length === 1
+        ? (nextVal ? trTxt('Marked Official Only (hidden from All Books)') : trTxt('Restored to All Books'))
+        : (nextVal
+            ? `${dedup.length} ${trTxt('entries marked Official Only (hidden from All Books)')}`
+            : `${dedup.length} ${trTxt('entries restored to All Books')}`);
+      toast(msg, 'ok', {
+        duration: 6000,
+        onUndo: async () => {
+          const undoPosts = [];
+          for (let i = 0; i < rollbackSnaps.length; i++) {
+            const rp = _restoreBookScopeSnapItem(rollbackSnaps[i]);
+            if (rp) undoPosts.push(rp);
+          }
+          STATE._bookScopeRev = (STATE._bookScopeRev || 0) + 1;
+          invalidateAllSeedCaches();
+          applyCustomRecordsToSeed();
+          saveLocalAuthAndRecords();
+          renderApp();
+          if (typeof opts.onDone === 'function') opts.onDone(dedup, !nextVal);
+          if (hasServerApi() && !isDemoScopeActive()) {
+            for (let i = 0; i < undoPosts.length; i++) {
+              const [uk, uRec] = undoPosts[i];
+              await postRecordToLocalApi(uk, uRec, { deferRender: true }).catch(() => null);
+            }
+          }
+          toast(trTxt('Book scope change undone'), 'ok');
+        }
+      });
+    }
+    return true;
+  }
+
+  async function requestToggleOfficialOnly(rowOrId, crKey, opts = {}) {
+    const row = _resolveOfficialOnlyTargetRow(rowOrId, crKey);
+    if (!row || !MFG_BOOK_SCOPE_TABLES.has(crKey) || row.voided) return false;
+    if (!canToggleOfficialOnly(undefined, row)) {
+      toast('Restricted: only Tax / Admin / Owner seats can change book scope.', 'err');
+      return false;
+    }
+    const nextVal = opts.forceTarget != null ? Boolean(opts.forceTarget) : !isOfficialOnlyRecord(row);
+    const linkedAll = opts.bypassLinkedGuard ? [] : findLinkedOfficialDealRows(row, crKey);
+    const actionableLinked = linkedAll.filter(it => Boolean(isOfficialOnlyRecord(it.row)) !== nextVal && canToggleOfficialOnly(undefined, it.row));
+    if (!actionableLinked.length) {
+      return applyOfficialOnlyBatch([{ crKey, row }], nextVal, opts);
+    }
+    const choice = await _openOfficialOnlyLinkedPrompt({ crKey, row }, actionableLinked, nextVal);
+    if (choice === 'all') {
+      return applyOfficialOnlyBatch([{ crKey, row }, ...actionableLinked], nextVal, opts);
+    }
+    if (choice === 'one') {
+      return applyOfficialOnlyBatch([{ crKey, row }], nextVal, opts);
+    }
+    return false;
+  }
+
   function renderEntryModalBody() {
     const fType = STATE.modalForm;
     const kioskStationCo = (STATE.kioskLocked && STATE.view === 'kiosks')
@@ -126564,7 +127407,7 @@
 
     if (window.MFG_FORMS && !['sales', 'raw', 'receipt', 'fuel', 'expense', 'settlement'].includes(fType)) {
       return cockpitHtml + window.MFG_FORMS.renderExtendedFormBody(fType, { SEED, STATE }, {
-        allowedCompanyNames, defaultEntryCompany, customerNames, supplierNames, siteNames, equipmentNames, driverNames, getFreqIndex, uniqSorted, domainProductMetaItems, resolveStaffShiftForDate, getFrequentFxConversionPresets, malfunctionItemMeta, getMalfunctionQuickItems, groupTransferOptions, isFleetIndustry: isFleetUniversalIndustry(), isMfgIndustry: getActiveIndustry(STATE.company) === 'Manufacturing'
+        allowedCompanyNames, defaultEntryCompany, customerNames, supplierNames, siteNames, equipmentNames, driverNames, getFreqIndex, uniqSorted, domainProductMetaItems, resolveStaffShiftForDate, getFrequentFxConversionPresets, malfunctionItemMeta, getMalfunctionQuickItems, groupTransferOptions, renderBookScopeFieldHtml, isFleetIndustry: isFleetUniversalIndustry(), isMfgIndustry: getActiveIndustry(STATE.company) === 'Manufacturing'
       });
     }
 
@@ -126616,6 +127459,7 @@
           ${fld('VAT Invoice No.', inp('f_vatinvoice', 'text', '', 'placeholder="Auto-linked VAT invoice" readonly'), { id: 'wrap_vatinvoice', hidden: true, lockField: 'f_vatinvoice', lockReason: 'Linked by statutory VAT invoicing batch', hint: '11% VAT applies to this customer' })}
           ${fld('External Invoice No.', inp('f_extinvoice', 'text', '', 'placeholder="Customer external ref"'), { id: 'wrap_f_extinvoice', hidden: true })}
           ${fld('Reference', inp('f_reference', 'text', '', 'placeholder="Optional PO / dispatch ref"'), { id: 'wrap_f_reference' })}
+          ${renderBookScopeFieldHtml()}
           <div class="form-field check-field" id="wrap_dupok" hidden><input type="checkbox" id="f_dupok"><label for="f_dupok">Post anyway — duplicate ticket number confirmed</label></div>
           ${nearCopyBoxHtml()}
           ${notesField}
@@ -126720,6 +127564,7 @@
           ${secHdr('3. References & Notes')}
           ${fld('Supplier Invoice No.', inp('f_extinvoice', 'text', pendRawEditRow ? (pendRawEditRow.external_invoice || '') : '', 'placeholder="Supplier / hauler invoice #"'), { id: 'wrap_f_extinvoice' })}
           ${fld('Reference', inp('f_reference', 'text', pendRawEditRow ? (pendRawEditRow.reference || '') : '', 'placeholder="Weighbridge / voucher ref"'), { id: 'wrap_f_reference' })}
+          ${pendRawEditRow ? '' : renderBookScopeFieldHtml()}
           <div class="form-field check-field" id="wrap_dupok" hidden><input type="checkbox" id="f_dupok"><label for="f_dupok">Post anyway - duplicate ticket number confirmed</label></div>
           ${pendRawEditRow ? '' : nearCopyBoxHtml()}
           ${rawNotesField}
@@ -126747,7 +127592,7 @@
           ${fld(`<span class="disc-unit-lbl-bar"><span>Settlement Discount</span>${renderDiscUnitPillsHtml(FORM_UI.discInputUnit, 'modal')}</span>`, inp('f_discount', 'number', '0.00', 'step="0.01" min="0" inputmode="decimal"'), { hintId: 'hint_disc', hint: 'Written off against the oldest ticket' })}
           ${nearCopyAmtJumpHtml()}
           ${fld('Reference', inp('f_reference', 'text', '', 'placeholder="Cheque / transfer / receipt no."'))}
-          ${seatLens().tax ? fld('Book Scope', sel('f_book_scope', [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], 'auto'), { id: 'wrap_f_book_scope' }) : ''}
+          ${renderBookScopeFieldHtml()}
           ${notesField}
           <div class="form-field check-field span-3" id="wrap_dupok" hidden><input type="checkbox" id="f_dupok"><label for="f_dupok" id="lbl_dupok">Confirm intentional second entry on the same date</label></div>
           ${nearCopyBoxHtml()}
@@ -127006,6 +127851,7 @@
             ${expNotesField}
           </div>
           ${pendEditRow ? '' : nearCopyAmtJumpHtml()}
+          ${pendEditRow ? '' : renderBookScopeFieldHtml()}
           <div class="form-field check-field span-3" id="wrap_dupok" hidden><input type="checkbox" id="f_dupok"><label for="f_dupok" id="lbl_dupok">Confirm intentional second entry on the same date</label></div>
           ${nearCopyBoxHtml()}
         </div>
@@ -127036,7 +127882,7 @@
           <input type="hidden" id="f_settle_dir" value="we_pay">
           <span class="hint" id="hint_settle_dir"></span>
         </div>
-        ${fld('Payment Method *', sel('f_method', [['Payment', 'Payment'], ['Barter', 'Barter'], ['VAT', 'VAT 11% only'], ['IVA', 'IVA invoice (net + VAT)']], 'Payment'))}
+        ${fld('Payment Method *', sel('f_method', [['Payment', 'Payment'], ['Barter', 'Barter'], ['VAT', 'VAT 11% only']], 'Payment'))}
         ${fld('Payable Leg *', sel('f_payable_leg', [
           ['quarry', '1 · Material'],
           ['transportation', '2 · Transport'],
@@ -127047,7 +127893,7 @@
         ${fld(`<span class="disc-unit-lbl-bar"><span>Difference / Discount</span>${renderDiscUnitPillsHtml(FORM_UI.discInputUnit, 'modal')}</span>`, inp('f_discount', 'number', '0.00', 'step="0.01" min="0" inputmode="decimal"'), { id: 'wrap_f_discount', hintId: 'hint_disc', hint: '', afterHtml: '<div id="settleDiscNudge" class="disc-stand-nudge" hidden></div>' })}
         ${nearCopyAmtJumpHtml()}
         ${fld('Reference', inp('f_reference', 'text', '', 'placeholder="Cheque / transfer no."'))}
-        ${seatLens().tax ? fld('Book Scope', sel('f_book_scope', [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], 'auto'), { id: 'wrap_f_book_scope' }) : ''}
+        ${renderBookScopeFieldHtml()}
         ${notesField}
         <div class="form-field check-field span-3" id="wrap_dupok" hidden><input type="checkbox" id="f_dupok"><label for="f_dupok" id="lbl_dupok">Confirm intentional second entry on the same date</label></div>
         ${nearCopyBoxHtml()}
@@ -127127,7 +127973,7 @@
     if (d < 0) return { field: 'f_discount', msg: 'Discount cannot be negative.' };
     if (amt <= 0.005) {
       if (/^(VAT|VATConfig|VATRent|IVA)$/i.test(String(method || ''))) {
-        return { field: 'f_amount', msg: 'Cash amount must be above zero for VAT/IVA vouchers.' };
+        return { field: 'f_amount', msg: 'Cash amount must be above zero for VAT vouchers.' };
       }
       if (!(d > 0.005)) {
         return { field: 'f_amount', msg: 'Enter a cash amount or settlement discount above zero.' };
@@ -135112,7 +135958,7 @@
       'hint_supplier',
       !supplier
         ? (pricePending ? 'Required when Price is Pending' : (method === 'Credit' ? 'Required for Credit' : (FORM_UI.postAttempted ? 'Required' : '')))
-        : (isSupIva ? 'IVA = Yes · Unit Price is Pre-VAT, Total includes +11% VAT' : ''),
+        : (isSupIva ? 'VAT Registered = Yes · Unit Price is Pre-VAT, Total includes +11% VAT' : ''),
       (FORM_UI.postAttempted && !supplier) ? 'crit' : (supplier && isSupIva ? 'ok' : '')
     );
     if (pendEditRow) {
@@ -135477,7 +136323,7 @@
     if (lockCtx) {
       setHint('hint_payable_leg', 'Locked to Statement 16 leg', 'ok');
     } else if (isVatMethod) {
-      setHint('hint_payable_leg', 'VAT and IVA settlements apply to Leg 3 (Expense VAT)', '');
+      setHint('hint_payable_leg', 'VAT settlements apply to Leg 3 (Expense VAT)', '');
     } else if (supplier && legInfo.activeLegs.length >= 2) {
       const parts = [];
       if (legInfo.hasQ) parts.push(`Material ${fmtUSD(legInfo.quarryRem, 0)}`);
@@ -148563,6 +149409,7 @@
       });
     });
     recalcForm();
+    wireBookScopeBar(body);
     wireModalSuggestions(body);
     if (typeof wirePartyTypoHost === 'function') {
       wirePartyTypoHost(body, {
@@ -150241,6 +151088,7 @@
           price_rule: isRetS ? '' : (c.rule ? c.rule.name : (c.up ? ((FORM_UI.priceManual && (c.saleType === 'Unregistered' || isFieldAdminUnlocked('f_unitprice'))) ? 'Manual' : 'List Price') : '')),
           notes: isRetS && !notes ? `Customer rejected load · returned to ${company} (${dispS.roundTripKm.toFixed(1)} km RT)` : notes,
           duplicate_confirmed: Boolean(isRetS || (dup && dup.warn)),
+          ...resolveFormBookScopePatch(editCtx && editCtx.crKey === 'sales_tickets' ? editCtx.orig : null),
           ...(isPairedPostS ? { _post_as_paired_return: true, _pair_ow_km: dispS.oneWayKm, _pair_rt_km: dispS.roundTripKm } : {})
         };
       }
@@ -150457,6 +151305,7 @@
             price_rule: isRetR ? '' : (c.rule ? c.rule.name : ''),
             notes: isRetR && !notes ? `Rejected load returned (${dispR.roundTripKm.toFixed(1)} km RT)` : notes,
             duplicate_confirmed: Boolean(isRetR || (dup && dup.warn)),
+            ...resolveFormBookScopePatch(editCtx && editCtx.crKey === 'raw_purchases' ? editCtx.orig : null),
             ...(!isRetR && !isSuppDeliv && !siteAlreadyHasReg && c.site && effSiteRegR ? { _assign_site_region: { site: c.site, region: effSiteRegR, supplier: c.owner || '' } } : {}),
             ...(isPairedPostR ? { _post_as_paired_return: true, _pair_ow_km: dispR.oneWayKm, _pair_rt_km: dispR.roundTripKm } : {})
           };
@@ -150480,17 +151329,8 @@
           ? `Duplicate reference "${cleanVoucherRef(val('f_reference'))}" already logged on ${date} (${rcptDup.summary}). Change the reference or tick the confirmation box.`
           : `Same-day duplicate receipt detected (${rcptDup.summary}). Add a distinct Reference or tick the confirmation box if intentional.`);
       }
-      const hasRcptScopeEl = Boolean($('f_book_scope'));
-      const rcptScope = hasRcptScopeEl ? val('f_book_scope') : '';
-      const origRcptOff = (editCtx && editCtx.crKey === 'receipts' && editCtx.orig) ? editCtx.orig.official : undefined;
-      const rcptScopePatch = !hasRcptScopeEl
-        ? (origRcptOff !== undefined ? { official: origRcptOff } : {})
-        : (rcptScope === 'official'
-            ? { official: true }
-            : (rcptScope === 'operational'
-                ? { official: false }
-                : (origRcptOff != null ? { official: null } : {})));
-      record = { ...base, name: `RCPT ${date} ${c.customer}`, rep_date: repDate, customer: c.customer, method: val('f_method'), amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ar_before: c.before, ...rcptScopePatch, ...(rcptDup ? { duplicate_confirmed: true } : {}) };
+      const origRcptRow = (editCtx && editCtx.crKey === 'receipts' && editCtx.orig) ? editCtx.orig : null;
+      record = { ...base, name: `RCPT ${date} ${c.customer}`, rep_date: repDate, customer: c.customer, method: val('f_method'), amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ar_before: c.before, ...resolveFormBookScopePatch(origRcptRow), ...(rcptDup ? { duplicate_confirmed: true } : {}) };
     } else if (f === 'fuel') {
       if (!c.equipment) addErr('f_truck', 'Equipment is required.');
       else if (c.type !== 'none' && !val('f_driver')) addErr('f_driver', 'Active driver is required (assign in Equipment Log).');
@@ -150797,6 +151637,7 @@
             : {}),
           price_pending: Boolean(c.pricePending),
           reference: val('f_reference'),
+          ...resolveFormBookScopePatch(editCtx && editCtx.crKey === 'expenses' ? editCtx.orig : null),
           _staged_expense_items: stagedItems
         };
       }
@@ -150828,7 +151669,7 @@
       else if (c.discNoBase) addErr('f_discount', 'Enter Amount Paid or Open AP first so % discount can calculate.');
       if (theyPaySave) {
         if (/^(VAT|VATConfig|VATRent|IVA)$/i.test(settleMth)) {
-          addErr('f_method', 'VAT and IVA settlements apply to payments we make (We Pay), not They Pay Us collections.');
+          addErr('f_method', 'VAT settlements apply to payments we make (We Pay), not They Pay Us collections.');
         }
         if (!(c.magAmt > 0.005)) {
           addErr('f_amount', 'Enter the amount received from the site or supplier, above zero.');
@@ -150848,7 +151689,7 @@
         ? String(FORM_UI.stmt16LegLockCtx.payableLeg)
         : '';
       if (lockedSettleLeg && lockedSettleLeg !== 'expense' && /^(VAT|VATConfig|IVA)$/i.test(settleMth)) {
-        addErr('f_method', 'VAT and IVA settlements apply to Leg 3 (Expense VAT)');
+        addErr('f_method', 'VAT settlements apply to Leg 3 (Expense VAT)');
       }
       const effSettleLeg = lockedSettleLeg || (/^(VAT|VATConfig|IVA)$/i.test(settleMth)
         ? 'expense'
@@ -150926,17 +151767,7 @@
           if (settleByItself) settleSitePatch.site_none = true;
         }
       }
-      const hasSetlScopeEl = Boolean($('f_book_scope'));
-      const setlScope = hasSetlScopeEl ? val('f_book_scope') : '';
-      const origSetlOff = settleOrigRow ? settleOrigRow.official : undefined;
-      const setlScopePatch = !hasSetlScopeEl
-        ? (origSetlOff !== undefined ? { official: origSetlOff } : {})
-        : (setlScope === 'official'
-            ? { official: true }
-            : (setlScope === 'operational'
-                ? { official: false }
-                : (origSetlOff != null ? { official: null } : {})));
-      record = { ...base, name: `SETTLE ${date} ${c.supplier}`, rep_date: repDate, supplier: c.supplier, method: settleMth, payable_leg: effSettleLeg, ...settleSitePatch, amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ap_before: c.before, ...setlScopePatch, ...(settleDup ? { duplicate_confirmed: true } : {}) };
+      record = { ...base, name: `SETTLE ${date} ${c.supplier}`, rep_date: repDate, supplier: c.supplier, method: settleMth, payable_leg: effSettleLeg, ...settleSitePatch, amount: round2(c.amount), discount: round2(c.disc), reference: val('f_reference'), ap_before: c.before, ...resolveFormBookScopePatch(settleOrigRow), ...(settleDup ? { duplicate_confirmed: true } : {}) };
     } else if (f === 'pricerule' || f === 'pricerule_raw' || f === 'pricerule_haul' || f === 'pricerule_comm') {
       const prod = val('f_product'), rt = val('f_ruletype') || 'Sales (Delivery)';
       const isTransOnly = rt === 'Transport Price (Site)' || rt === 'Haulage (Customer Site)';
@@ -151083,7 +151914,8 @@
         net_amount: net,
         vat_amount: vat,
         total_ttc: round2(net + vat),
-        status: statusUnchanged ? (vatOrig.status ?? '') : (val('f_status') || 'Open')
+        status: statusUnchanged ? (vatOrig.status ?? '') : (val('f_status') || 'Open'),
+        ...resolveFormBookScopePatch(vatOrig)
       };
     } else if (f === 'creditterm') {
       const cust = val('f_customer'), days = num('f_days');
@@ -151877,7 +152709,7 @@
         if (salDup && !($('f_dupok') && $('f_dupok').checked)) {
           addErr('f_dupok', `Same-day duplicate salary payment detected (${salDup.summary}). Tick the confirmation box if this second voucher is intentional.`);
         }
-        record = { ...base, name: `SAL ${payMoVal} ${st}`, rep_date: repDate, payroll_month: payMoVal, staff: st, method: salMthVal, usd_amount: round2(num('f_usd')), lbp_amount: round2(num('f_lbp')), amount: amt, ...(salDup ? { duplicate_confirmed: true } : {}) };
+        record = { ...base, name: `SAL ${payMoVal} ${st}`, rep_date: repDate, payroll_month: payMoVal, staff: st, method: salMthVal, usd_amount: round2(num('f_usd')), lbp_amount: round2(num('f_lbp')), amount: amt, ...resolveFormBookScopePatch(editCtx && editCtx.crKey === 'salaries' ? editCtx.orig : null), ...(salDup ? { duplicate_confirmed: true } : {}) };
         if (salBpOwed.length) {
           const bpLines = buildBackpayVoucherLines(salBpOwed, Object.assign({}, base, { rep_date: repDate }), st, salMthVal, record.id, date);
           if (amt > 0) {
@@ -152471,11 +153303,10 @@
           ? allLoansList.find(lr => lr && !lr.voided && (norm(lr.name || '') === norm(targetLoanRef) || (targetLoanRef && String(lr.id || '') === String(targetLoanRef))))
           : null;
         const origTrRow = (editCtx && editCtx.orig) ? editCtx.orig : null;
-        const hasBookScopeEl = Boolean($('f_book_scope'));
-        const rawBookScope = hasBookScopeEl ? val('f_book_scope') : '';
-        const trOfficialVal = trt === 'external' && hasBookScopeEl
-          ? (rawBookScope === 'official' ? true : (rawBookScope === 'operational' ? false : null))
-          : (origTrRow && origTrRow.official != null ? origTrRow.official : undefined);
+        const trOrigScope = origTrRow ? origTrRow : null;
+        const trExtPatch = trt === 'external'
+          ? resolveFormBookScopePatch(trOrigScope)
+          : (trt !== 'loan_settlement' && origTrRow && origTrRow.official != null ? { official: origTrRow.official } : {});
         const hasLoanFacEl = Boolean($('f_official_facility'));
         const loanFacChecked = trt === 'loan' && isBorrow && (hasLoanFacEl ? Boolean($('f_official_facility').checked) : Boolean(origTrRow && origTrRow.official_facility));
         const setlFacAuto = trt === 'loan_settlement' && Boolean(targetLoanRow && /^company\s+borrows$/i.test(String(targetLoanRow.direction || '')) && (targetLoanRow.official_facility || targetLoanRow.official === true));
@@ -152488,9 +153319,9 @@
           ...(trt === 'external' ? { flow: dirn } : {}),
           ...(trt === 'loan' ? { official_facility: loanFacChecked } : {}),
           ...(trt === 'loan_settlement' && targetLoanRow ? { loan_id: targetLoanRow.id || '', loan_name: targetLoanRow.name || targetLoanRef } : {}),
-          ...(trt === 'external' ? (typeof trOfficialVal === 'boolean' ? { official: trOfficialVal } : (trOfficialVal === null ? { official: null } : {})) : (trt !== 'loan_settlement' && origTrRow && origTrRow.official != null ? { official: origTrRow.official } : {})),
+          ...trExtPatch,
           ...(trt === 'loan_settlement' ? { official_facility: setlFacAuto } : {}),
-          ...(setlFacAuto && targetLoanRow.official === true ? { official: true } : (trt === 'loan_settlement' && origTrRow && origTrRow.official != null && !setlFacAuto ? { official: null } : {})),
+          ...(canToggleOfficialOnly() && setlFacAuto && targetLoanRow.official === true ? { official: true } : (canToggleOfficialOnly() && trt === 'loan_settlement' && origTrRow && origTrRow.official != null && !setlFacAuto ? { official: null } : {})),
           counterparty: cp,
           lender: (trt === 'loan' || trt === 'loan_settlement') ? (isBorrow ? cp : company) : cp,
           borrower: (trt === 'loan' || trt === 'loan_settlement') ? (isBorrow ? company : cp) : company,
@@ -153204,7 +154035,13 @@
         }
       }
     }
-    if (record && record.official === null) delete record.official;
+    if (record) {
+      const _clrOff = record.official === null;
+      const _clrOnly = record.official_only === null;
+      if (_clrOff || _clrOnly) _clearBookScopeOnSaveWeak.set(record, { official: _clrOff, official_only: _clrOnly });
+      if (_clrOff) delete record.official;
+      if (_clrOnly) delete record.official_only;
+    }
     if (record && (crKey === 'sites' || crKey === 'regions' || crKey === 'customers' || crKey === 'suppliers')) {
       const origInd = editCtx && editCtx.crKey === crKey && editCtx.orig && (editCtx.orig._industry || editCtx.orig.industry);
       const curInd = origInd || getActiveIndustry();
@@ -154353,10 +155190,12 @@
           if (!Array.isArray(STATE.customRecords[crKey])) STATE.customRecords[crKey] = [];
           STATE.customRecords[crKey].unshift(record);
         } else {
+          const _bscFlags = _clearBookScopeOnSaveWeak.get(record);
           const sArr = (SEED.records && Array.isArray(SEED.records[crKey])) ? SEED.records[crKey] : [];
           sArr.forEach(r => {
             if (r && String(r.id) === String(record.id)) {
               Object.assign(r, record);
+              applyBookScopeClearsToRow(r, _bscFlags);
               syncTurnaroundKeysAfterAssign(r);
             }
           });
@@ -154364,6 +155203,7 @@
           const cIdx = STATE.customRecords[crKey].findIndex(r => r && String(r.id) === String(record.id));
           if (cIdx >= 0) {
             Object.assign(STATE.customRecords[crKey][cIdx], record);
+            applyBookScopeClearsToRow(STATE.customRecords[crKey][cIdx], _bscFlags);
             syncTurnaroundKeysAfterAssign(STATE.customRecords[crKey][cIdx]);
           } else STATE.customRecords[crKey].unshift(Object.assign({}, record));
         }
@@ -155146,7 +155986,7 @@
       let sameNameMainPostRes = null;
       let sameNameExtraPostRes = null;
       if (sameNameSaveSnap) {
-        const mainPostRes = await postRecordToLocalApi(crKey, record, { deferRender: true });
+        const mainPostRes = await postRecordToLocalApi(crKey, formatApiPayloadWithBookScopeClears(record, _clearBookScopeOnSaveWeak.get(record)), { deferRender: true });
         sameNameMainPostRes = mainPostRes;
         if (mainPostRes && mainPostRes.shellOutdated) {
           enqueuePending426Pairs(extraApiPosts);
@@ -155406,7 +156246,7 @@
             }
           }
         };
-        const mainPostRes = await postRecordToLocalApi(crKey, record, { deferRender: true });
+        const mainPostRes = await postRecordToLocalApi(crKey, formatApiPayloadWithBookScopeClears(record, _clearBookScopeOnSaveWeak.get(record)), { deferRender: true });
         if (mainPostRes && mainPostRes.blockedSameName) {
           rollbackSaveOnSameName(mainPostRes.table || CR_TABLE[crKey] || crKey, mainPostRes.id || record.id, mainPostRes.err);
           restoreOpenUnpricedBtnsOnFail();
@@ -160894,7 +161734,7 @@
           if (t.classList && (t.classList.contains('pa-select-filter') || t.classList.contains('co-multi-search') || t.classList.contains('pr-area-inp') || t.id === 'openLoansSearchInput' || t.id === 'siteRulesSearchInput')) return;
           if (ev.type === 'click') {
             if (t.closest('#pinBatchRepDateBtn, #nearCopyAmtJump, #ideNearCopyAmtJump, .party-typo-keep-btn, .near-copy-peek-chip, #ncPeekCloseBtn, #nearCopyPeekPopover, #ideFifoSplitBtn, #fifoSplitPeekCloseBtn, #fifoSplitPeekPopover, #btnEntryAttUpload, #btnEntryAttCamera, [data-entry-att-preview], [data-site-rule-tab], [data-site-rules-all-cos], [data-open-site-rule], [data-site-new-rule], [data-site-open-rules-hub], [data-site-quote-draft], [data-verify-road-co], .pr-area-strip, #prReqMissingRatesBtn, [data-rate-diff-step-key], #prSkipRateDiffBtn')) return;
-            const actBtn = t.closest('button, .pa-suggest-item, .pa-select-opt, .pa-suggest-clear, [data-form-quickfill], [data-grease-preset], [data-set-uom], [data-origin-mode], [data-pick-origin-site], [data-site-cat], [data-quarry-bundled], [data-raw-supply-mode], [data-log-mode], [data-log-win], [data-log-dow-preset], [data-att-mode], [data-att-preset], [data-att-leave], [data-exp-price-mode], [data-exp-mth], [data-raw-price-mode], [data-emp-salary-mode], [data-wh-dir], [data-loan-action], [data-loan-side], [data-open-loan-tab], [data-clear-loan-cp], [data-clear-target-loan], [data-loan-settle-pct], [data-loan-usd-preset], [data-pick-open-loan], [data-conv-usd-preset], [data-malf-cat], [data-malf-quick-item], [data-exi-del], [data-rpi-del], [data-del-sup-drv], #toggleAfterHoursBtn, #toggleOvertimeBtn, #toggleRepDateBtn, #resetRepDateBtn, #addExpItemLineBtn, #addRepairItemLineBtn, #btnAddSupDriver');
+            const actBtn = t.closest('button, .pa-suggest-item, .pa-select-opt, .pa-suggest-clear, [data-form-quickfill], [data-grease-preset], [data-set-uom], [data-origin-mode], [data-pick-origin-site], [data-site-cat], [data-quarry-bundled], [data-raw-supply-mode], [data-log-mode], [data-log-win], [data-log-dow-preset], [data-att-mode], [data-att-preset], [data-att-leave], [data-exp-price-mode], [data-exp-mth], [data-book-scope-pill], [data-raw-price-mode], [data-emp-salary-mode], [data-wh-dir], [data-loan-action], [data-loan-side], [data-open-loan-tab], [data-clear-loan-cp], [data-clear-target-loan], [data-loan-settle-pct], [data-loan-usd-preset], [data-pick-open-loan], [data-conv-usd-preset], [data-malf-cat], [data-malf-quick-item], [data-exi-del], [data-rpi-del], [data-del-sup-drv], #toggleAfterHoursBtn, #toggleOvertimeBtn, #toggleRepDateBtn, #resetRepDateBtn, #addExpItemLineBtn, #addRepairItemLineBtn, #btnAddSupDriver');
             if (!actBtn) return;
             if (actBtn.classList && (actBtn.classList.contains('pa-suggest-caret') || actBtn.classList.contains('pa-select-trigger') || actBtn.classList.contains('pa-lock-pill'))) return;
           }
@@ -162183,6 +163023,12 @@
       const legCashR = row.amount != null ? row.amount : ((row.usd_amount != null || row.lbp_amount != null) ? round2(Number(row.usd_amount || 0) + (Number(row.lbp_amount || 0) / fxR)) : '');
       const legDiscR = row.discount != null ? Number(row.discount) : Number(row.diff || 0);
       setModalControlVal('f_customer', row.customer || '');
+      if (row.method === 'IVA' && $('f_method') && !Array.from($('f_method').options || []).some(o => o.value === 'IVA')) {
+        const legOpt = document.createElement('option');
+        legOpt.value = 'IVA';
+        legOpt.textContent = 'IVA (Legacy)';
+        $('f_method').appendChild(legOpt);
+      }
       setModalControlVal('f_method', row.method || 'Payment');
       setModalControlVal('f_amount', legCashR);
       setModalControlVal('f_discount', Number(legDiscR || 0).toFixed(2));
@@ -162199,6 +163045,12 @@
       const legDiscS = row.discount != null ? Number(row.discount) : Number(row.diff || 0);
       setModalControlVal('f_supplier', row.supplier || '');
       if ($('f_settle_dir')) setModalControlVal('f_settle_dir', isTheyPayS ? 'they_pay' : 'we_pay');
+      if (row.method === 'IVA' && $('f_method') && !Array.from($('f_method').options || []).some(o => o.value === 'IVA')) {
+        const legOpt = document.createElement('option');
+        legOpt.value = 'IVA';
+        legOpt.textContent = 'IVA (Legacy)';
+        $('f_method').appendChild(legOpt);
+      }
       setModalControlVal('f_method', row.method || 'Payment');
       setModalControlVal('f_payable_leg', row.payable_leg || inferSettlementPayableLeg(row.supplier, row.method, row.company));
       setModalControlVal('f_settle_site', settlementSiteOf(row));
@@ -162233,6 +163085,12 @@
       FORM_UI.ticketManual = true;
       FORM_UI.greaseAutoPreset = false;
     } else if (form === 'expense') {
+      if (row.method === 'IVA' && $('f_method') && !Array.from($('f_method').options || []).some(o => o.value === 'IVA')) {
+        const legOpt = document.createElement('option');
+        legOpt.value = 'IVA';
+        legOpt.textContent = 'IVA (Legacy)';
+        $('f_method').appendChild(legOpt);
+      }
       setModalControlVal('f_method', row.method || 'Cash');
       setModalControlVal('f_category', row.category || '');
       setModalControlVal('f_subcategory', row.subcategory || '');
@@ -162954,6 +163812,10 @@
     FORM_UI.lastAttDate = val('f_repdate') || val('f_date');
     FORM_UI.lastWhItem = val('f_item_name');
     const modalForm = $('modalBody') || $('entryModal');
+    if (modalForm && $('f_book_scope')) {
+      setModalControlVal('f_book_scope', bookScopeValueFromRow(row));
+      syncBookScopeBarUI(modalForm);
+    }
     if (modalForm) {
       modalForm.querySelectorAll('input[id], select[id], textarea[id]').forEach(el => {
         el.dataset.initVal = el.type === 'checkbox' ? (el.checked ? '1' : '0') : String(el.value ?? '');
@@ -163826,7 +164688,7 @@
   }
 
   function extractTdCellCleanText(td) {
-    return walkBlockSeparatedCellText(td, 'button, .void-btn, .tkt-print-mini, .btn-ind-wf, .sr-only, input, select, .att-inline-badge, .ind-agr-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .rep-shift-ico');
+    return walkBlockSeparatedCellText(td, 'button, .void-btn, .row-official-only-btn, .official-only-badge, .tkt-print-mini, .btn-ind-wf, .sr-only, input, select, .att-inline-badge, .ind-agr-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .rep-shift-ico');
   }
 
   function canMobPeekEditRrow(checkKey, row) {
@@ -166191,7 +167053,7 @@
       const expRemSub = Math.abs(Number(si.exp_vat_rem_usd || 0)) > 0.005
         ? `Exp Rem: ${fmtUSD(si.exp_rem_usd || 0, 2)} Ex-VAT + ${fmtUSD(si.exp_vat_rem_usd || 0, 2)} VAT = ${fmtUSD(si.exp_rem_ttc || 0, 2)}`
         : `Expense Leg: ${fmtUSD(si.ap_expense || 0, 0)} (Rem ${fmtUSD(si.exp_rem_ttc || 0, 2)})`;
-      const taxSubSup = supCkLens.tax ? `IVA Registered: ${row.iva || si.iva ? 'Yes' : 'No'}` : `Method: ${row.method || si.method || 'Credit'}`;
+      const taxSubSup = supCkLens.tax ? `VAT Registered: ${row.iva || si.iva ? 'Yes' : 'No'}` : `Method: ${row.method || si.method || 'Credit'}`;
       const netRawLoads = matLoads.reduce((a, r) => a + rawSign(r), 0) + haulLoads.reduce((a, r) => a + rawSign(r), 0);
       const totRawLoads = inspRange ? (si.raw_loads != null ? si.raw_loads : netRawLoads) : (si.raw_loads || netRawLoads);
       const liveSettledVal = spays.reduce((a, s) => a + Number(s.amount || 0), 0);
@@ -166624,7 +167486,7 @@
         ['Registered Trucks', fmtNum(si.trucks_count || (si.trucks || []).length || 0)]
       ];
       if (qvLensS.tax) {
-        qvKvsS.push(['IVA Status', si.iva ? 'IVA Registered' : 'Standard']);
+        qvKvsS.push(['VAT Status', si.iva ? 'VAT Registered' : 'Standard']);
       }
       cards.push({
         tag: `QUICK VIEW · ${roleLbl || 'SUPPLIER'}`,
@@ -167735,7 +168597,7 @@
         { key: 'location', label: 'Region / Location', type: 'combo', dl: 'dl_insp_regions', sec: 1, placeholder: 'Select or type region / location...', getVal: r => r.location || r.region || (supplierInfo(r.name || r.Supplier) || {}).location || '' },
         { key: 'latitude', label: 'Latitude (GPS)', type: 'number', step: '0.00001', min: '33.0', max: '34.8', sec: 1, placeholder: '33.xxxxx (optional)', getVal: r => { if (r._pinCleared) return ''; if (r.latitude != null && r.latitude !== '') return r.latitude; const si = supplierInfo(r.name || r.Supplier); return (si && !si._pinCleared && si.latitude != null && si.latitude !== '') ? si.latitude : ''; } },
         { key: 'longitude', label: 'Longitude (GPS)', type: 'number', step: '0.00001', min: '35.0', max: '36.8', sec: 1, placeholder: '35.xxxxx (optional)', getVal: r => { if (r._pinCleared) return ''; if (r.longitude != null && r.longitude !== '') return r.longitude; const si = supplierInfo(r.name || r.Supplier); return (si && !si._pinCleared && si.longitude != null && si.longitude !== '') ? si.longitude : ''; } },
-        { key: 'iva', label: 'VAT / IVA Registered', type: 'bool', sec: 1, getVal: r => Boolean(r.iva || (supplierInfo(r.name || r.Supplier) || {}).iva) },
+        { key: 'iva', label: 'VAT Registered (11%)', type: 'bool', sec: 1, getVal: r => Boolean(r.iva || (supplierInfo(r.name || r.Supplier) || {}).iva) },
         { key: 'mof_no', label: 'MOF / Financial Number', type: 'text', sec: 1, placeholder: 'Ministry of Finance #...', getVal: r => r.mof_no || r.financial_no || (supplierInfo(r.name || r.Supplier) || {}).mof_no || '' },
         { key: 'shared_mof_ok', label: 'Authorized Shared MoF Branch', type: 'bool', sec: 1, getVal: r => Boolean(r.shared_mof_ok) },
         { key: 'is_truck_owner', label: 'Registered Hauler / Truck Owner', type: 'bool', sec: 2, getVal: r => Boolean(r.is_truck_owner || (supplierInfo(r.name || r.Supplier) || {}).is_truck_owner) },
@@ -167769,6 +168631,7 @@
           { key: 'vat_invoice', label: 'VAT Invoice Serial', type: 'text', sec: 3 },
           { key: 'external_invoice', label: 'External Invoice #', type: 'text', sec: 3 },
           { key: 'reference', label: 'Reference', type: 'text', sec: 3 },
+          ...(canToggleOfficialOnly() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
           { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
         ];
       })(),
@@ -167796,6 +168659,7 @@
           { key: 'method', label: 'Settlement Method *', type: 'select', options: [['Credit', 'Credit (AP)'], ['Cash', 'Cash']], sec: 3, getVal: r => r.method || 'Credit' },
           { key: 'external_invoice', label: 'Supplier Invoice #', type: 'text', sec: 3 },
           { key: 'reference', label: 'Reference', type: 'text', sec: 3 },
+          ...(canToggleOfficialOnly() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
           { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
         ];
       })(),
@@ -167838,6 +168702,7 @@
         { key: 'amount', label: 'Amount ($) *', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'reference', label: 'Reference', type: 'text', sec: 3 },
         { key: 'price_pending', label: 'Awaiting Invoice Price ($0 Pending)', type: 'bool', sec: 3, getVal: r => Boolean(isPendingPriceExpense(r)) },
+        ...(canToggleOfficialOnly() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
       ],
       recurring_expenses: [
@@ -167856,12 +168721,14 @@
         { key: 'date', label: 'Receipt Date *', type: 'date', sec: 1 },
         { key: 'rep_date', label: 'Reporting Date', type: 'date', sec: 1, getVal: r => r.rep_date || r.date || '' },
         { key: 'customer', label: 'Customer *', type: 'combo', dl: 'dl_insp_customers', sec: 1 },
-        { key: 'method', label: 'Receipt Method *', type: 'select', options: ['Payment', 'Cash', 'Check', 'Bank Transfer', 'Barter', 'VAT', 'VATRent', 'Rent', 'IVA', 'JV Adjusted', 'Config', 'VATConfig', 'RentConfig'], sec: 3 },
+        { key: 'method', label: 'Receipt Method *', type: 'select', options: (row && String(row.method || '') === 'IVA')
+          ? ['Payment', 'Cash', 'Check', 'Bank Transfer', 'Barter', 'VAT', 'VATRent', 'Rent', ['IVA', 'IVA (Legacy)'], 'JV Adjusted', 'Config', 'VATConfig', 'RentConfig']
+          : ['Payment', 'Cash', 'Check', 'Bank Transfer', 'Barter', 'VAT', 'VATRent', 'Rent', 'JV Adjusted', 'Config', 'VATConfig', 'RentConfig'], sec: 3 },
         { key: 'amount', label: 'Amount Received ($) *', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'discount', label: 'Settlement Discount ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'vat_invoice', label: 'Linked VAT Invoice #', type: 'text', sec: 3 },
         { key: 'reference', label: 'Check / Wire Reference', type: 'text', sec: 3 },
-        ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], sec: 3, drawerOnly: true, getVal: r => (r.official === true ? 'official' : (r.official === false ? 'operational' : 'auto')) }] : []),
+        ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
       ],
       settlements: [
@@ -167869,14 +168736,16 @@
         { key: 'rep_date', label: 'Reporting Date', type: 'date', sec: 1, getVal: r => r.rep_date || r.date || '' },
         { key: 'supplier', label: 'Supplier / Hauler *', type: 'combo', dl: 'dl_insp_suppliers', sec: 1 },
         { key: 'payable_leg', label: 'Payable Leg *', type: 'select', options: [['quarry', '1 · Material'], ['transportation', '2 · Transport'], ['expense', '3 · Expense (Bills & Overhead)']], sec: 1, getVal: r => r.payable_leg || inferSettlementPayableLeg(r.supplier, r.method, r.company) },
-        { key: 'method', label: 'Settlement Method *', type: 'select', options: ['Payment', 'Cash', 'Check', 'Bank Transfer', 'Barter', 'VAT', 'IVA', 'Config', 'VATConfig'], sec: 3 },
+        { key: 'method', label: 'Settlement Method *', type: 'select', options: (row && String(row.method || '') === 'IVA')
+          ? ['Payment', 'Cash', 'Check', 'Bank Transfer', 'Barter', 'VAT', ['IVA', 'IVA (Legacy)'], 'Config', 'VATConfig']
+          : ['Payment', 'Cash', 'Check', 'Bank Transfer', 'Barter', 'VAT', 'Config', 'VATConfig'], sec: 3 },
         { key: 'pay_dir', label: 'Direction *', type: 'select', options: [['we_pay', 'We Pay'], ['they_pay', 'They Pay Us']], sec: 3, drawerOnly: true, getVal: r => isSitePaysAmount(r.amount) ? 'they_pay' : 'we_pay' },
         { key: 'amount', label: isSitePaysAmount(row && row.amount) ? 'Amount Received ($) *' : 'Amount Paid ($) *', type: 'number', step: '0.01', sec: 3, getVal: r => (r.amount != null && Number.isFinite(Number(r.amount))) ? Math.abs(Number(r.amount)) : '' },
         { key: 'discount', label: 'Discount Received ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'raw_ticket', label: 'Linked Raw Ticket #', type: 'text', sec: 3 },
         { key: 'expense_record', label: 'Linked Expense Voucher', type: 'text', sec: 3 },
         { key: 'reference', label: 'Payment Reference', type: 'text', sec: 3 },
-        ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], sec: 3, drawerOnly: true, getVal: r => (r.official === true ? 'official' : (r.official === false ? 'operational' : 'auto')) }] : []),
+        ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
       ],
       salaries: [
@@ -167888,6 +168757,7 @@
         { key: 'usd_amount', label: 'USD Paid ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'lbp_amount', label: 'LBP Paid (LL)', type: 'number', step: '1000', min: '0', sec: 3 },
         { key: 'amount', label: 'Total USD Equivalent ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
+        ...(canToggleOfficialOnly() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
       ],
       price_rules: /^commission$/i.test(String((row && row.rule_type) || '').trim()) ? [
@@ -167961,6 +168831,7 @@
         { key: 'vat_amount', label: 'Statutory 11% VAT ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'total_ttc', label: 'Total TTC ($)', type: 'number', step: '0.01', min: '0', sec: 3 },
         { key: 'status', label: 'Invoice Status *', type: 'select', options: ['Open', 'Issued', 'Paid', 'Partial', 'Voided'], sec: 1 },
+        ...(canToggleOfficialOnly() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
         { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
       ],
       products: [
@@ -168208,7 +169079,7 @@
           { key: 'lbp_amount', label: 'LBP Amount (LL)', type: 'number', step: '1000', ...(isExtCfg ? {} : { min: '0' }), sec: 3 },
           { key: 'amount', label: 'Total USD Equivalent ($)', type: 'number', step: '0.01', ...(isExtCfg ? {} : { min: '0' }), sec: 3 },
           { key: 'reference', label: 'Reference', type: 'text', sec: 3 },
-          ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Operational Only (Default)'], ['official', 'Official Books'], ['operational', 'Force Operational Only']], sec: 3, drawerOnly: true, getVal: r => (r.official === true ? 'official' : (r.official === false ? 'operational' : 'auto')) }] : []),
+          ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: isMfgEntityRowForBookScope(row) ? [['auto', 'Operational Only (Default)'], ['official', 'Official Books'], ['operational', 'Force Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']] : [['auto', 'Operational Only (Default)'], ['official', 'Official Books'], ['operational', 'Force Operational Only']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
           { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
         ];
       })(),
@@ -169831,6 +170702,7 @@
   const RESERVED_BUILTIN_INSP_CMD_IDS = new Set([
     'inspModifyRecordBtn', 'indInspModifyRecordBtn',
     'inspCmdVoidBtn', 'indInspVoidRowBtn',
+    'inspOfficialOnlyBtn',
     'inspMoreActionsWrap', 'inspMoreActionsBtn', 'inspMoreActionsPopover', 'inspMoreActionsCnt',
     'inspShareSummaryBtn', 'inspPrintBtn',
     'inspExplainBriefBtn', 'indInspExplainBriefBtn',
@@ -173033,13 +173905,18 @@
       openModifyDrawerAndFocus: null
     };
     const declInspActs = resolveDeclarativeInspectorActions(key, inspActionCtx);
+    const canInspOffToggle = Boolean(MFG_BOOK_SCOPE_TABLES.has(key) && !row.voided && canToggleOfficialOnly(undefined, row));
+    const isInspOffOnly = canInspOffToggle && isOfficialOnlyRecord(row);
+    const inspOffBtnHtml = canInspOffToggle
+      ? `<button type="button" class="pa-cmd-btn${isInspOffOnly ? ' is-official-only-active' : ''}" id="inspOfficialOnlyBtn" aria-pressed="${isInspOffOnly ? 'true' : 'false'}" data-ui-tip="${isInspOffOnly ? 'Hidden from All Books · Click to restore to All Books' : 'Exclude from All Books (keep 100% in Official Books)'}">${ic('shield')} <span>${isInspOffOnly ? 'Official Only ✓' : 'Official Only'}</span></button>`
+      : '';
     const inspCmdActionsHtml = joinInspectorCmdTiers([
       [
         hasInspModifyBtn ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-primary" id="inspModifyRecordBtn" aria-expanded="false">${ic('edit')} <span>${isInspWordOnly ? 'Modify Words' : 'Modify Record'}</span></button>` : '',
         ...declInspActs.tier1Html,
         tc ? `<button type="button" class="pa-cmd-btn ${inspTier1PrimaryCls}" id="inspOpenFull360Btn">Open Full 360° Profile ↗</button>` : ''
       ],
-      declInspActs.tier2Html,
+      inspOffBtnHtml ? [...declInspActs.tier2Html, inspOffBtnHtml] : declInspActs.tier2Html,
       [
         hasTopbarDateFilterActive() ? `<button type="button" class="pa-cmd-btn pa-cmd-scope-btn${_inspForceAllTime ? ' is-all-time' : ''}" id="inspScopePeriodToggle" data-insp-scope-toggle="1">${ic('calendar')} <span class="insp-scope-lbl">${esc(_inspForceAllTime ? 'All-Time (Filter Paused)' : `Scoped: ${formatInspectorRangeShort(getActiveInspectorDateRange())}`)}</span></button>` : '',
         `<button type="button" class="pa-cmd-btn" data-insp-open-hub="${esc(key)}">${ic('tables')} Open in Hub ↗</button>`,
@@ -173657,6 +174534,25 @@
     };
     wireInspectorVoidBtn($('inspectorVoidBtn'), `${ic('trash')} <span>Void / Delete Record</span>`);
     wireInspectorVoidBtn($('inspCmdVoidBtn'), `${ic('trash')} <span>Void / Delete</span>`);
+    const inspOffOnlyBtn = $('inspOfficialOnlyBtn');
+    if (inspOffOnlyBtn) {
+      inspOffOnlyBtn.addEventListener('click', () => {
+        requestToggleOfficialOnly(row, key, {
+          onDone: () => {
+            const p = $('recordInspector');
+            if (p && !p.hidden) {
+              const actTabBtn = bodyEl.querySelector('.pa-rec-tab[data-insp-tab].active');
+              showRecordInspector(key, row.id || idOrName, {
+                fromCrumbIdx: Math.max(0, (STATE.inspectorHistory || []).length - 1),
+                tab: actTabBtn ? actTabBtn.getAttribute('data-insp-tab') : activeTab,
+                preserveScroll: true,
+                preserveScopeMode: true
+              });
+            }
+          }
+        });
+      });
+    }
 
     const backBtn = $('inspBackBtn');
     if (backBtn) backBtn.addEventListener('click', () => {
@@ -174077,7 +174973,7 @@
         const c1 = getModVal('category1');
         const c2 = getModVal('category2');
         const iva = getModVal('iva') === 'Yes';
-        html = `<span>Default Method: <b>${esc(m)}</b></span><span>Category: <b>${esc([c1, c2].filter(Boolean).join(', ') || 'General')}</b></span><span>IVA: <b>${iva ? 'Yes' : 'No'}</b></span>`;
+        html = `<span>Default Method: <b>${esc(m)}</b></span><span>Category: <b>${esc([c1, c2].filter(Boolean).join(', ') || 'General')}</b></span><span>VAT: <b>${iva ? 'Yes' : 'No'}</b></span>`;
       } else if (key === 'attendance') {
         const sd = getModVal('set_date') || row.set_date || row.rep_date || row.date || todayISO();
         const td = getModVal('date') || row.date || sd;
@@ -174938,7 +175834,7 @@
           }
           if (isSettleTheyPayMod) {
             if (/^(VAT|VATConfig|VATRent|IVA)$/i.test(candMthMod)) {
-              toast('VAT and IVA settlements apply to payments we make (We Pay), not They Pay Us collections.', 'err');
+              toast('VAT settlements apply to payments we make (We Pay), not They Pay Us collections.', 'err');
               return;
             }
             if (!(Math.abs(candAmtMod) > 0.005) || !isSitePaysAmount(candAmtMod)) {
@@ -175406,9 +176302,29 @@
           delete row.book_scope;
           editedKeySet.delete('book_scope');
           editedKeySet.add('official');
-          if (bs === 'official') { row.official = true; pendingUpdates.official = true; }
-          else if (bs === 'operational') { row.official = false; pendingUpdates.official = false; }
-          else { delete row.official; pendingUpdates.official = null; }
+          editedKeySet.add('official_only');
+          if (bs === 'official_only') {
+            row.official = true;
+            row.official_only = true;
+            pendingUpdates.official = true;
+            pendingUpdates.official_only = true;
+          } else if (bs === 'official') {
+            row.official = true;
+            delete row.official_only;
+            pendingUpdates.official = true;
+            pendingUpdates.official_only = null;
+          } else if (bs === 'operational') {
+            row.official = false;
+            delete row.official_only;
+            pendingUpdates.official = false;
+            pendingUpdates.official_only = null;
+          } else {
+            delete row.official;
+            delete row.official_only;
+            pendingUpdates.official = null;
+            pendingUpdates.official_only = null;
+          }
+          STATE._bookScopeRev = (STATE._bookScopeRev || 0) + 1;
         }
         if ('official_nssf_mode' in pendingUpdates) {
           const nm = String(pendingUpdates.official_nssf_mode || 'auto');
@@ -177060,6 +177976,33 @@
           return;
         }
 
+        const offToggleBtn = e.target.closest('[data-toggle-official-only]');
+        if (offToggleBtn && bodyEl.contains(offToggleBtn)) {
+          e.preventDefault();
+          e.stopPropagation();
+          const clickCtx = Object.assign({}, STATE.activeInspectorCtx || {});
+          const clickTabBtn = bodyEl.querySelector('.pa-rec-tab[data-insp-tab].active');
+          const clickTab = clickTabBtn ? clickTabBtn.getAttribute('data-insp-tab') : 'general';
+          const clickTableCtx = bodyEl._activeTableContext || clickCtx.tableContext || null;
+          requestToggleOfficialOnly(offToggleBtn.getAttribute('data-rid'), offToggleBtn.getAttribute('data-toggle-official-only'), {
+            onDone: () => {
+              const panelOpen = $('recordInspector');
+              const liveCtx = (STATE.activeInspectorCtx && STATE.activeInspectorCtx.key) ? STATE.activeInspectorCtx : clickCtx;
+              if (panelOpen && !panelOpen.hidden && liveCtx.key) {
+                const actTabBtn = bodyEl.querySelector('.pa-rec-tab[data-insp-tab].active');
+                showRecordInspector(liveCtx.key, liveCtx.id, {
+                  fromCrumbIdx: Math.max(0, (STATE.inspectorHistory || []).length - 1),
+                  tab: actTabBtn ? actTabBtn.getAttribute('data-insp-tab') : clickTab,
+                  tableContext: bodyEl._activeTableContext || liveCtx.tableContext || clickTableCtx || null,
+                  preserveScroll: true,
+                  preserveScopeMode: true
+                });
+              }
+            }
+          });
+          return;
+        }
+
         const voidBtn = e.target.closest('[data-void]');
         if (voidBtn && bodyEl.contains(voidBtn)) {
           e.stopPropagation();
@@ -178491,6 +179434,12 @@
           cur.voided = false;
           cur.restored_at = r.restored_at;
           if (r.modified_at) cur.modified_at = r.modified_at;
+          if (!r.official_only && cur.official_only !== undefined) delete cur.official_only;
+          if (r.official == null && cur.official !== undefined) {
+            const seedBase = (SEED_ORIG_ARCHIVE[k] && r.id != null) ? SEED_ORIG_ARCHIVE[k].get(String(r.id)) : null;
+            if (seedBase && seedBase.official !== undefined) cur.official = seedBase.official;
+            else delete cur.official;
+          }
           _mergePreVoidAuditMeta(cur, preMergeCur, r);
           delete cur.voided_by;
           delete cur.voided_at;
@@ -178519,6 +179468,12 @@
             if (prevSeedOrig && !cur._seed_orig) cur._seed_orig = prevSeedOrig;
             _mergePreVoidAuditMeta(cur, preMergeCur, r);
             if (!r.admin_overrides && cur.admin_overrides) delete cur.admin_overrides;
+            if (!r.official_only && cur.official_only !== undefined) delete cur.official_only;
+            if (r.official == null && cur.official !== undefined) {
+              const seedBase = (SEED_ORIG_ARCHIVE[k] && r.id != null) ? SEED_ORIG_ARCHIVE[k].get(String(r.id)) : null;
+              if (seedBase && seedBase.official !== undefined) cur.official = seedBase.official;
+              else delete cur.official;
+            }
             changed = true;
           }
         }
@@ -178573,6 +179528,7 @@
     });
     if (Array.isArray(STATE.customRecords.attendance) && healBackfillDamagedAttendanceRows(STATE.customRecords.attendance) > 0) changed = true;
     if (sanitizeUniversalCustomRecords()) changed = true;
+    if (changed) STATE._bookScopeRev = (STATE._bookScopeRev || 0) + 1;
     return changed;
   }
 
@@ -178811,6 +179767,12 @@
           _preserveClosedEffectiveDates(existingById, r);
           if (k === 'attendance') _syncAssignAttendanceRecord(existingById, r);
           else Object.assign(existingById, r);
+          if (!r.official_only && existingById.official_only) delete existingById.official_only;
+          if (r.official == null && existingById.official !== undefined) {
+            const seedBase = (SEED_ORIG_ARCHIVE[k] && rid) ? SEED_ORIG_ARCHIVE[k].get(rid) : null;
+            if (seedBase && seedBase.official !== undefined) existingById.official = seedBase.official;
+            else delete existingById.official;
+          }
           if (typeof window !== 'undefined' && window.MFG_CAP && k !== 'uoms') window.MFG_CAP.polishRowInPlace(existingById, k);
           if (!r.admin_overrides && existingById.admin_overrides) delete existingById.admin_overrides;
           touched = true;
@@ -191165,6 +192127,10 @@
     STATE._canViewPayrollDollars = canViewPayrollDollarAmounts(user);
     if (STATE.authed) syncDesktopIdleLockWatchdog();
     STATE.isOfficialRecord = isOfficialRecord;
+    STATE.isOfficialOnlyRecord = isOfficialOnlyRecord;
+    STATE.isExcludedFromAllBooks = isExcludedFromAllBooks;
+    STATE.hasMfgOfficialOnlyRows = hasMfgOfficialOnlyRows;
+    STATE.canToggleOfficialOnly = canToggleOfficialOnly;
     STATE.officialReceiptAmounts = officialReceiptAmounts;
     STATE.officialSettlementAmounts = officialSettlementAmounts;
     STATE.officialRawLegAmounts = officialRawLegAmounts;
@@ -237644,7 +238610,7 @@
     return true;
   }
 
-  const _LSB_STRIP_SEL = '.ind-agr-pill, .cf-cand-pill, .void-btn, .row-sel-dot, [data-row-sel], .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .staff-hr-pack-inline-btn, .emp-hr-pack-btn, .emp-career-inline-btn, .tkt-print-mini, .tbl-th-tools, .th-filter-btn, .tbl-col-resizer, .btn-ind-wf, [data-open-prepayday-card], [data-set-pending-salary-id], [data-open-hr-pack], [data-open-staff-career]';
+  const _LSB_STRIP_SEL = '.ind-agr-pill, .cf-cand-pill, .void-btn, .row-official-only-btn, .official-only-badge, .row-sel-dot, [data-row-sel], .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .staff-hr-pack-inline-btn, .emp-hr-pack-btn, .emp-career-inline-btn, .tkt-print-mini, .tbl-th-tools, .th-filter-btn, .tbl-col-resizer, .btn-ind-wf, [data-open-prepayday-card], [data-set-pending-salary-id], [data-open-hr-pack], [data-open-staff-career]';
 
   function _filterLiveSelectedRows(selRows) {
     return (Array.isArray(selRows) ? selRows : []).filter(tr =>
@@ -238408,7 +239374,7 @@
             firstTd.classList.add('td-has-sel-dot');
             firstTd.classList.toggle('td-has-void-hover', Boolean(firstTd.querySelector('.void-btn.row-void-hover')));
             firstTd.classList.toggle('td-has-rep-shift', Boolean(firstTd.querySelector('.rep-shift-ico')));
-            if (firstTd.querySelector('.badge-app, .att-inline-badge, .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .void-btn:not(.row-void-hover)')) {
+            if (firstTd.querySelector('.badge-app, .official-only-badge, .row-official-only-btn.is-active, .att-inline-badge, .raw-fleet-deduct-pill, .raw-leg-stmt-actions, .reg-wa-inline-box, .void-btn:not(.row-void-hover)')) {
               firstTd.classList.add('td-has-inline-act');
             }
             const dotClone = protoDot.cloneNode(true);
@@ -239223,6 +240189,14 @@
         if (targetKey && window.MFG_FLEET_PNL && typeof window.MFG_FLEET_PNL.openPartnerSettlementModal === 'function') {
           window.MFG_FLEET_PNL.openPartnerSettlementModal(targetKey);
         }
+        return;
+      }
+
+      const offToggleBtn = t.closest('[data-toggle-official-only]');
+      if (offToggleBtn && container.contains(offToggleBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        requestToggleOfficialOnly(offToggleBtn.getAttribute('data-rid'), offToggleBtn.getAttribute('data-toggle-official-only'));
         return;
       }
 
@@ -249699,6 +250673,16 @@
     officialEmploymentDeclaredSalary: typeof officialEmploymentDeclaredSalary === 'function' ? officialEmploymentDeclaredSalary : null,
     isOfficialLoanSettlement: typeof isOfficialLoanSettlement === 'function' ? isOfficialLoanSettlement : null,
     isOfficialRecord: typeof isOfficialRecord === 'function' ? isOfficialRecord : null,
+    isOfficialOnlyRecord: typeof isOfficialOnlyRecord === 'function' ? isOfficialOnlyRecord : null,
+    isExcludedFromAllBooks: typeof isExcludedFromAllBooks === 'function' ? isExcludedFromAllBooks : null,
+    hasMfgOfficialOnlyRows: typeof hasMfgOfficialOnlyRows === 'function' ? hasMfgOfficialOnlyRows : null,
+    canToggleOfficialOnly: typeof canToggleOfficialOnly === 'function' ? canToggleOfficialOnly : null,
+    findLinkedOfficialDealRows: typeof findLinkedOfficialDealRows === 'function' ? findLinkedOfficialDealRows : null,
+    applyOfficialOnlyBatch: typeof applyOfficialOnlyBatch === 'function' ? applyOfficialOnlyBatch : null,
+    requestToggleOfficialOnly: typeof requestToggleOfficialOnly === 'function' ? requestToggleOfficialOnly : null,
+    computeTillDaySeries: typeof computeTillDaySeries === 'function' ? computeTillDaySeries : null,
+    buildTicketSerialAudit: typeof buildTicketSerialAudit === 'function' ? buildTicketSerialAudit : null,
+    getOfficialManufacturingGlModel: typeof getOfficialManufacturingGlModel === 'function' ? getOfficialManufacturingGlModel : null,
     isDomainRowVisibleInOfficialBooks: typeof isDomainRowVisibleInOfficialBooks === 'function' ? isDomainRowVisibleInOfficialBooks : null,
     resolveDomainRowOfficialOverride: typeof resolveDomainRowOfficialOverride === 'function' ? resolveDomainRowOfficialOverride : null,
     officialReReceiptAdjusted: typeof officialReReceiptAdjusted === 'function' ? officialReReceiptAdjusted : null,
@@ -249706,6 +250690,7 @@
     buildGuideMutationSignature: typeof buildGuideMutationSignature === 'function' ? buildGuideMutationSignature : null,
     computeTillAtDate: typeof computeTillAtDate === 'function' ? computeTillAtDate : null,
     getScopedMonthly: typeof getScopedMonthly === 'function' ? getScopedMonthly : null,
+    mergeCustomRecords: typeof mergeCustomRecords === 'function' ? mergeCustomRecords : null,
     revenueClass: window.__mfgRevenueClass || null,
     renderStatementSheet: typeof renderStatementSheet === 'function' ? renderStatementSheet : null,
     renderStaffIdsVaultView: typeof renderStaffIdsVaultView === 'function' ? renderStaffIdsVaultView : null,
@@ -249878,6 +250863,16 @@
     officialEmploymentDeclaredSalary: typeof officialEmploymentDeclaredSalary === 'function' ? officialEmploymentDeclaredSalary : null,
     isOfficialLoanSettlement: typeof isOfficialLoanSettlement === 'function' ? isOfficialLoanSettlement : null,
     isOfficialRecord: typeof isOfficialRecord === 'function' ? isOfficialRecord : null,
+    isOfficialOnlyRecord: typeof isOfficialOnlyRecord === 'function' ? isOfficialOnlyRecord : null,
+    isExcludedFromAllBooks: typeof isExcludedFromAllBooks === 'function' ? isExcludedFromAllBooks : null,
+    hasMfgOfficialOnlyRows: typeof hasMfgOfficialOnlyRows === 'function' ? hasMfgOfficialOnlyRows : null,
+    canToggleOfficialOnly: typeof canToggleOfficialOnly === 'function' ? canToggleOfficialOnly : null,
+    findLinkedOfficialDealRows: typeof findLinkedOfficialDealRows === 'function' ? findLinkedOfficialDealRows : null,
+    applyOfficialOnlyBatch: typeof applyOfficialOnlyBatch === 'function' ? applyOfficialOnlyBatch : null,
+    requestToggleOfficialOnly: typeof requestToggleOfficialOnly === 'function' ? requestToggleOfficialOnly : null,
+    computeTillDaySeries: typeof computeTillDaySeries === 'function' ? computeTillDaySeries : null,
+    buildTicketSerialAudit: typeof buildTicketSerialAudit === 'function' ? buildTicketSerialAudit : null,
+    getOfficialManufacturingGlModel: typeof getOfficialManufacturingGlModel === 'function' ? getOfficialManufacturingGlModel : null,
     isDomainRowVisibleInOfficialBooks: typeof isDomainRowVisibleInOfficialBooks === 'function' ? isDomainRowVisibleInOfficialBooks : null,
     resolveDomainRowOfficialOverride: typeof resolveDomainRowOfficialOverride === 'function' ? resolveDomainRowOfficialOverride : null,
     officialReReceiptAdjusted: typeof officialReReceiptAdjusted === 'function' ? officialReReceiptAdjusted : null,
