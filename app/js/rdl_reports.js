@@ -37,7 +37,7 @@
     { id: '22', code: '22', slug: 'rcpt_voucher',  cat: 'Documents',      name: 'Receipt Voucher',       title: 'Receipt Voucher',       ar: 'سند قبض',              landscape: false, params: ['receiptId'] },
     { id: '23', code: '23', slug: 'hld_intercompany_reg', cat: 'Registers', name: 'Intercompany & Partner Split', title: 'Intercompany & Partner Split Register', ar: 'سجل الذمم المشتركة وتوزيع حصص الشركاء', landscape: true, params: ['from', 'to'] },
     { id: '24', code: '24', slug: 'hsp_venue_till_reg',   cat: 'Registers', name: 'Venue Revenue & POS Till',     title: 'Venue Revenue, POS Till & Membership Register', ar: 'سجل إيرادات المنتجعات وصندوق الكاشير والاشتراكات', landscape: true, params: ['from', 'to'] },
-    { id: '25', code: '25', slug: 'trd_books_stock_reg',  cat: 'Registers', name: 'Invoice Books & Stock Valuation', title: 'Invoice Books, Serial VIN & Stock Valuation', ar: 'سجل دفاتر الفواتير والشاحنات وتقييم المخزون', landscape: true, params: ['from', 'to'] },
+    { id: '25', code: '25', slug: 'trd_books_stock_reg',  cat: 'Registers', name: 'Invoice Books & Stock Valuation', title: 'Invoice Books, Serial VIN & Stock Valuation', ar: 'سجل دفاتر الفواتير والشاحنات وتقييم المخزون', landscape: true, params: ['trdShareholder', 'from', 'to'] },
     { id: '26', code: '26', slug: 're_rent_roll_stmt',    cat: 'Statements', name: '4235 Official Rent Roll',    title: 'Official 4235 VAT Rent Roll & Lease Expiry', ar: 'جدول عقود الإيجار والفواتير الضريبية 4235', landscape: true, params: ['from', 'to'] },
     { id: '27', code: '27', slug: 'ins_policy_recon_stmt', cat: 'Statements', name: 'Policy Schedule & Carrier Recon', title: 'Policy Schedule, Renewal Queue & Carrier Recon', ar: 'جدول البوالص والتجديدات ومطابقة شركات التأمين', landscape: true, params: ['from', 'to'] },
     { id: '28', code: '28', slug: 'hr_contract_nssf_pack', cat: 'Documents', name: 'HR Contract & NSSF Pack', title: 'Bilingual HR Contract & NSSF Declaration Pack', ar: 'ملف عقد العمل والتصريح للضمان الاجتماعي', landscape: false, params: ['hrStaff'] }
@@ -316,6 +316,7 @@
           ticketId: '',
           receiptId: '',
           hrStaff: '',
+          trdShareholder: 'ALL',
           hrPackMode: 'both',
           hrPackLang: 'bi',
           hrBordereauCo: '',
@@ -3350,6 +3351,55 @@
         });
       }
       return { label: 'Employee', wide: true, steppable: true, placeholder: 'Search staff, NSSF #, ID or permit…', badge: `${fmtNum(ctx._hrStaffComboOpts.length)} staff`, options: ctx._hrStaffComboOpts };
+    }
+    if (k === 'trdShareholder') {
+      const lSh = _rdlSeatLens(ctx);
+      if (!(lSh && lSh.books && lSh.partnerSplits)) return null;
+      const coKey25 = (ctx.co && ['Korri Auto', 'Shacman', 'Trading Group'].includes(ctx.co)) ? ctx.co : 'Trading Group';
+      const trd25Scope = coKey25 === 'Korri Auto' ? 'korriauto' : (coKey25 === 'Shacman' ? 'shacman' : 'industry:Automotive & Heavy Trading');
+      const trdOp = (typeof window !== 'undefined' && window.MFG_TRADING && typeof window.MFG_TRADING.computeTradingOperations === 'function')
+        ? window.MFG_TRADING.computeTradingOperations({ ignoreSearch: true, ignorePeriod: true, company: trd25Scope })
+        : null;
+      const pRows = (trdOp && Array.isArray(trdOp.partnerRows)) ? trdOp.partnerRows : [];
+      const shMap = new Map();
+      pRows.forEach(r => {
+        if (!r || !r.shareholder) return;
+        const sh = String(r.shareholder).trim();
+        if (!sh) return;
+        const kLow = sh.toLowerCase();
+        const cur = shMap.get(kLow) || { name: sh, lines: 0, entities: [], netBal: 0 };
+        cur.lines += Number(r.soa_lines || 0);
+        cur.netBal = Math.round((cur.netBal + Number(r.settlement_balance_usd || 0)) * 100) / 100;
+        if (r.company && !cur.entities.includes(r.company)) cur.entities.push(r.company);
+        shMap.set(kLow, cur);
+      });
+      const rankedSh = Array.from(shMap.values()).sort((a, b) => (b.lines - a.lines) || (Math.abs(b.netBal) - Math.abs(a.netBal)));
+      const opts = [{
+        value: 'ALL',
+        code: 'ALL',
+        main: `All Shareholders (${rankedSh.length})`,
+        meta: 'Full Statement 25',
+        label: 'All Shareholders (Register)',
+        q: 'all shareholders register full statement 25'
+      }];
+      rankedSh.forEach(item => {
+        const netTag = `${item.netBal >= 0 ? '+' : '-'}${fmtUsd(Math.abs(item.netBal), 2)}`;
+        opts.push({
+          value: item.name,
+          code: '4515',
+          main: item.name,
+          meta: `${item.entities.join(' + ')} · ${fmtNum(item.lines, 0)} lines · ${netTag}`,
+          label: `${item.name} (${netTag})`,
+          q: `${item.name} ${item.entities.join(' ')} 4515 ${item.lines} ${netTag}`.toLowerCase()
+        });
+      });
+      return {
+        label: 'Shareholder (GL 4515)',
+        wide: true,
+        placeholder: 'Filter single shareholder settlement & SOA...',
+        badge: `${fmtNum(rankedSh.length, 0)} shareholders`,
+        options: opts
+      };
     }
     return null;
   }
@@ -10035,19 +10085,233 @@
   function render25TradingRegister(meta, ctx) {
     const l25 = _rdlSeatLens(ctx);
     const stmtRange = stmtActiveRange(ctx);
+    const canPrt25 = Boolean(l25 && l25.books && l25.partnerSplits);
+    const p25 = (ctx.rdl && ctx.rdl.params) || {};
+    const shParam = canPrt25 ? String(p25.trdShareholder || 'ALL').trim() : 'ALL';
+    const isSingleSh = Boolean(canPrt25 && shParam && shParam !== 'ALL');
+    const coKey = (ctx.co && ['Korri Auto', 'Shacman', 'Trading Group'].includes(ctx.co)) ? ctx.co : 'Trading Group';
+    const trd25Scope = coKey === 'Korri Auto' ? 'korriauto' : (coKey === 'Shacman' ? 'shacman' : 'industry:Automotive & Heavy Trading');
+    const stObj25 = (ctx && ctx.state) || (typeof window !== 'undefined' && window.MFG_ENTERPRISE && window.MFG_ENTERPRISE.STATE) || {};
+    const retCtx25 = stObj25.stmt25ReturnCtx
+      && String(stObj25.stmt25ReturnCtx.company || '') === String(stObj25.company || '')
+      && (stObj25.stmt25ReturnCtx.userIdx === undefined || stObj25.stmt25ReturnCtx.userIdx === stObj25.activeUserIdx)
+      ? stObj25.stmt25ReturnCtx
+      : null;
+    const retBtn25Html = retCtx25
+      ? `<button type="button" class="rdl-tb-btn" data-stmt25-return="1"><span>Back to</span> <span>${esc(retCtx25.label || 'Partners & Cap Table')}</span></button>`
+      : '';
+
+    if (isSingleSh) {
+      const trdAll = (window.MFG_TRADING && typeof window.MFG_TRADING.computeTradingOperations === 'function')
+        ? window.MFG_TRADING.computeTradingOperations({ ignoreSearch: true, ignorePeriod: true, company: trd25Scope })
+        : null;
+      const shLow = shParam.toLowerCase();
+      const prtRows = ((trdAll && trdAll.partnerRows) || []).filter(r => r && String(r.shareholder || '').trim().toLowerCase() === shLow);
+      const soaAll = ((trdAll && trdAll.partnerSoaRows) || [])
+        .filter(r => r && String(r.shareholder || '').trim().toLowerCase() === shLow)
+        .slice()
+        .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+      const fromD = (stmtRange && stmtRange.from) ? String(stmtRange.from).slice(0, 10) : '';
+      const toD = (stmtRange && stmtRange.to) ? String(stmtRange.to).slice(0, 10) : '';
+      let openBal4515 = 0;
+      const periodSoa = [];
+      soaAll.forEach(r => {
+        const dt = String(r.date || '').slice(0, 10);
+        const dr = Number(r.debit_usd || 0);
+        const cr = Number(r.credit_usd || 0);
+        const net = Math.round((cr - dr) * 100) / 100;
+        if (fromD && dt && dt < fromD) {
+          openBal4515 = Math.round((openBal4515 + net) * 100) / 100;
+          return;
+        }
+        if (toD && dt && dt > toD) return;
+        periodSoa.push(Object.assign({}, r, { _dr: dr, _cr: cr, _net: net }));
+      });
+      let runPaid4515 = openBal4515;
+      const soaDisplay = periodSoa.map(r => {
+        runPaid4515 = Math.round((runPaid4515 + r._net) * 100) / 100;
+        return Object.assign({}, r, { _runPaid: runPaid4515 });
+      });
+      const totShould = Math.round(prtRows.reduce((a, r) => a + Number(r.should_pay_usd || 0), 0) * 100) / 100;
+      const totInvested = Math.round(prtRows.reduce((a, r) => a + Number(r.invested_usd || 0), 0) * 100) / 100;
+      const totCap1013 = Math.round(prtRows.reduce((a, r) => a + Number(r.share_capital_usd || 0), 0) * 100) / 100;
+      const rowSetBal = r => Number(r && r.settlement_balance_usd != null ? r.settlement_balance_usd : (Number((r && r.invested_usd) || 0) - Number((r && r.should_pay_usd) || 0)));
+      const netClearing = Math.round(prtRows.reduce((a, r) => a + rowSetBal(r), 0) * 100) / 100;
+      const posLbl = netClearing > 0.005
+        ? 'Over-Contributed (Due TO Shareholder)'
+        : (netClearing < -0.005 ? 'Under-Contributed (Due FROM Shareholder)' : 'Balanced (Settled)');
+      const totDr = Math.round(soaDisplay.reduce((a, r) => a + r._dr, 0) * 100) / 100;
+      const totCr = Math.round(soaDisplay.reduce((a, r) => a + r._cr, 0) * 100) / 100;
+      const shLoans = ((trdAll && trdAll.loanSummaryRows) || []).filter(ln => {
+        const cp = String((ln && ln.counterparty) || '').trim().toLowerCase();
+        return Boolean(cp && cp === shLow);
+      });
+      const winText = (fromD || toD) ? `${fromD || 'Inception'} to ${toD || 'Current'}` : formatStmtWindowHeader(ctx, soaAll, 'date');
+      const entNames = Array.from(new Set(prtRows.map(r => r.company).filter(Boolean))).join(' & ') || coKey;
+      const acctsList = Array.from(new Set(prtRows.map(r => r.account_code).filter(Boolean))).join(', ') || '4515';
+      const signSigned = v => `${Number(v || 0) >= 0 ? '+' : '-'}${fmtUsd(Math.abs(Number(v || 0)), 2)}`;
+      const actionsHtml = `<div class="rdl-stmt16-actions no-print" style="margin-bottom:10px"><div class="rdl-stmt16-btn-group">${retBtn25Html}<button type="button" class="rdl-tb-btn" data-stmt25-all-sh="1"><span>Full Statement 25 Register</span></button></div><div class="rdl-stmt16-btn-group"><button type="button" class="rdl-tb-btn" onclick="window.print()">${ic('printer')} <span>Print Shareholder SOA</span></button></div></div>`;
+
+      return `
+        ${sheetHeaderHtml(meta, coKey, 'Confidential Shareholder GL 4515 Settlement & SOA')}
+        ${actionsHtml}
+        <div class="rdl-doc-top">
+          ${companyBlockHtml(coKey)}
+          ${metaRowsHtml([
+            ['Statement Scope', 'Confidential GL 4515 Shareholder Settlement'],
+            ['Shareholder Name', shParam],
+            ['Entities Included', entNames],
+            ['GL Accounts', `1013 / ${acctsList}`],
+            ['Reporting Window', winText],
+            ['Net Clearing Position', posLbl]
+          ])}
+        </div>
+        <div class="rdl-kpi-strip">
+          <div class="rdl-kpi-box"><div class="rdl-kpi-lbl">Should Invest (Parity)</div><div class="rdl-kpi-val">${fmtUsd(totShould, 2)}</div><div class="rdl-kpi-sub">Pro-rata equity funding share</div></div>
+          <div class="rdl-kpi-box"><div class="rdl-kpi-lbl">Paid-In GL 4515</div><div class="rdl-kpi-val">${fmtUsd(totInvested, 2)}</div><div class="rdl-kpi-sub">Verified ledger contributions</div></div>
+          <div class="rdl-kpi-box"><div class="rdl-kpi-lbl">Net Clearing Balance</div><div class="rdl-kpi-val">${signSigned(netClearing)}</div><div class="rdl-kpi-sub">${esc(posLbl)}</div></div>
+          <div class="rdl-kpi-box"><div class="rdl-kpi-lbl">GL 4515 Voucher Lines</div><div class="rdl-kpi-val">${fmtNum(soaDisplay.length, 0)}</div><div class="rdl-kpi-sub"><span>Closing 4515:</span> <span data-no-i18n="1">${fmtUsd(runPaid4515, 2)}</span></div></div>
+        </div>
+        <div class="rdl-section-hdr" style="margin-top:12px;"><span>1. Cross-Entity Cap Table &amp; Capital Parity</span> <span data-no-i18n="1">(GL 1013 / GL 4515)</span></div>
+        <table class="rdl-table">
+          <thead>
+            <tr>
+              <th>Entity</th>
+              <th>GL Code</th>
+              <th class="num">Equity Share</th>
+              <th class="num">Share Capital 1013 ($)</th>
+              <th class="num">Should Invest ($)</th>
+              <th class="num">Paid-In 4515 ($)</th>
+              <th class="num">Settlement Balance ($)</th>
+              <th>Position</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${prtRows.length ? prtRows.map(r => {
+              const sb = rowSetBal(r);
+              const rPos = sb > 0.005 ? 'Over-Contributed' : (sb < -0.005 ? 'Under-Contributed' : 'Balanced');
+              return `
+              <tr>
+                <td>${esc(r.company)}</td>
+                <td class="mono bold">${esc(r.account_code || '4515')}</td>
+                <td class="num">${Number(r.share_pct || 0).toFixed(1)}%</td>
+                <td class="num">${fmtUsd(r.share_capital_usd || 0, 2)}</td>
+                <td class="num">${fmtUsd(r.should_pay_usd || 0, 2)}</td>
+                <td class="num bold">${fmtUsd(r.invested_usd || 0, 2)}</td>
+                <td class="num bold">${signSigned(sb)}</td>
+                <td>${esc(rPos)}</td>
+              </tr>`;
+            }).join('') : `<tr><td colspan="8">No shareholder cap-table commitments match active entity filter.</td></tr>`}
+          </tbody>
+          <tfoot>
+            <tr class="rdl-total-row">
+              <td colspan="3"><span>Net Cross-Entity Capital Settlement</span> <span data-no-i18n="1">(${esc(shParam)})</span></td>
+              <td class="num">${fmtUsd(totCap1013, 2)}</td>
+              <td class="num">${fmtUsd(totShould, 2)}</td>
+              <td class="num">${fmtUsd(totInvested, 2)}</td>
+              <td class="num">${signSigned(netClearing)}</td>
+              <td>${esc(posLbl)}</td>
+            </tr>
+          </tfoot>
+        </table>
+        ${shLoans.length ? `
+        <div class="rdl-section-hdr" style="margin-top:14px;"><span>2. Separate Partner Loan Facilities</span> <span data-no-i18n="1">(GL 1689 ·</span> <span>Tracked Independently from GL 4515 Capital Parity</span><span data-no-i18n="1">)</span></div>
+        <table class="rdl-table">
+          <thead>
+            <tr>
+              <th>Facility Ref</th>
+              <th>Entity</th>
+              <th>Direction</th>
+              <th>Voucher Trail</th>
+              <th class="num">Principal ($)</th>
+              <th class="num">Repaid ($)</th>
+              <th class="num">Open Balance ($)</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${shLoans.map(ln => `
+              <tr>
+                <td class="mono bold">${esc(ln.id)}</td>
+                <td>${esc(ln.company)}</td>
+                <td>${esc(ln.direction)}</td>
+                <td class="mono">${esc(ln.vouchers_str || '-')}</td>
+                <td class="num">${fmtUsd(ln.principal_usd || 0, 2)}</td>
+                <td class="num">${fmtUsd(ln.repaid_usd || 0, 2)}</td>
+                <td class="num bold">${fmtUsd(ln.remaining_usd || 0, 2)}</td>
+                <td>${esc(ln.status || '')}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>` : ''}
+        <div class="rdl-section-hdr" style="margin-top:14px;"><span data-no-i18n="1">${shLoans.length ? '3' : '2'}.</span> <span>Chronological GL 4515 Voucher Statement of Account · SOA</span> <span data-no-i18n="1">(${fmtNum(soaDisplay.length, 0)}</span> <span>Entries</span><span data-no-i18n="1">)</span></div>
+        <table class="rdl-table">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Entity</th>
+              <th>GL Code</th>
+              <th>Voucher Ref</th>
+              <th>Description / Particulars</th>
+              <th class="num">Debit / Withdrawal ($)</th>
+              <th class="num">Credit / Injection ($)</th>
+              <th class="num">Running 4515 ($)</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${fromD && Math.abs(openBal4515) >= 0.005 ? `
+              <tr>
+                <td class="mono">${esc(fromD)}</td>
+                <td>${esc(entNames)}</td>
+                <td class="mono">4515</td>
+                <td class="mono">OPENING</td>
+                <td><span>Opening Balance Brought Forward</span> <span data-no-i18n="1">(${esc(fromD)})</span></td>
+                <td class="num">$0.00</td>
+                <td class="num">$0.00</td>
+                <td class="num bold">${fmtUsd(openBal4515, 2)}</td>
+              </tr>` : ''}
+            ${soaDisplay.length ? soaDisplay.map(r => `
+              <tr>
+                <td class="mono">${esc(r.date || '')}</td>
+                <td>${esc(r.company || '')}</td>
+                <td class="mono">${esc(r.account_code || '4515')}</td>
+                <td class="mono bold">${esc(r.voucher_ref || r.id || '-')}</td>
+                <td>${esc(r.notes || 'GL 4515 Entry')}</td>
+                <td class="num">${r._dr > 0.004 ? fmtUsd(r._dr, 2) : '$0.00'}</td>
+                <td class="num">${r._cr > 0.004 ? fmtUsd(r._cr, 2) : '$0.00'}</td>
+                <td class="num bold">${fmtUsd(r._runPaid, 2)}</td>
+              </tr>`).join('') : `<tr><td colspan="8">No GL 4515 vouchers recorded in the selected date window.</td></tr>`}
+          </tbody>
+          <tfoot>
+            <tr class="rdl-total-row">
+              <td colspan="5"><span>Total GL 4515 Vouchers</span> <span data-no-i18n="1">(${fmtNum(soaDisplay.length, 0)}</span> <span>Lines</span> · <span>Opening</span> <span data-no-i18n="1">${fmtUsd(openBal4515, 2)}</span> + <span>Credits</span> - <span>Debits</span>)</td>
+              <td class="num">${fmtUsd(totDr, 2)}</td>
+              <td class="num">${fmtUsd(totCr, 2)}</td>
+              <td class="num">${fmtUsd(runPaid4515, 2)}</td>
+            </tr>
+          </tfoot>
+        </table>
+        <div class="rdl-sig-row">
+          <div class="rdl-sig-line"><span>Shareholder Acknowledgment</span>: <span data-no-i18n="1">${esc(shParam)}</span></div>
+          <div class="rdl-sig-line"><span>Authorized Finance &amp; Managing Partner Sign-Off</span></div>
+        </div>
+        ${sheetFooterHtml(coKey, 1, 1)}
+      `;
+    }
+
     const d = (window.MFG_TRADING && typeof window.MFG_TRADING.compute === 'function')
       ? window.MFG_TRADING.compute({ company: 'industry:Automotive & Heavy Trading', range: stmtRange, ignorePeriod: !stmtRange })
       : { kpis: {}, salesRows: [], vehicleRows: [], stockRows: [] };
     const k = d.kpis || {};
-    const coKey = (ctx.co && ['Korri Auto', 'Shacman', 'Trading Group'].includes(ctx.co)) ? ctx.co : 'Trading Group';
     const allSales = (d.salesRows || []).filter(r => coKey === 'Trading Group' || r.company === coKey);
     const allVehicles = (d.vehicleRows || []).filter(v => coKey === 'Trading Group' || !v.company || v.company === coKey);
     const sRows = allSales.slice(0, 14);
     const vRows = allVehicles.slice(0, 10);
     const revTotal = coKey === 'Trading Group' ? Number(k.salesTotal || 0) : allSales.reduce((s, r) => s + Number(r.totalTtc || 0), 0);
     const winHdr = formatStmtWindowHeader(ctx, allSales, 'date');
+    const actions25Html = retBtn25Html ? `<div class="rdl-stmt16-actions no-print" style="margin-bottom:10px"><div class="rdl-stmt16-btn-group">${retBtn25Html}</div><div class="rdl-stmt16-btn-group"><button type="button" class="rdl-tb-btn" onclick="window.print()">${ic('printer')} <span>Print Statement</span></button></div></div>` : '';
     return `
       ${sheetHeaderHtml(meta, coKey, `Multi-Book Commercial Sales (N/S/IS/IN), Shacman VIN Fleet & FIFO Stock · ${winHdr}`)}
+      ${actions25Html}
       <div class="rdl-doc-top">
         ${companyBlockHtml(coKey)}
         ${metaRowsHtml([
@@ -12555,30 +12819,58 @@
         mkKpi('mem', 'Active Memberships', 'الاشتراكات الفعالة', 'Abonnements actifs', `${fmtNum(allMembers.length, 0)}`, `${fmtUsd(memPkg, 0)} contracted`, `عقود ${fmtUsd(memPkg, 0)}`, `${fmtUsd(memPkg, 0)} souscrits`)
       ];
     } else if (stmtId === '25') {
-      const d = (typeof window !== 'undefined' && window.MFG_TRADING && typeof window.MFG_TRADING.compute === 'function')
-        ? window.MFG_TRADING.compute({ company: 'industry:Automotive & Heavy Trading', range: snapStmtRange, ignorePeriod: !snapStmtRange })
-        : { kpis: {}, salesRows: [], vehicleRows: [] };
-      const k = d.kpis || {};
-      const allSales = (d.salesRows || []).filter(r => effCoKey === 'Trading Group' || r.company === effCoKey);
-      const allVehicles = (d.vehicleRows || []).filter(v => effCoKey === 'Trading Group' || !v.company || v.company === effCoKey);
-      const revTotal = effCoKey === 'Trading Group' ? Number(k.salesTotal || 0) : allSales.reduce((s, r) => s + Number(r.totalTtc || 0), 0);
-      const arBal = allSales.reduce((s, r) => s + Number(r.balanceUsd || 0), 0);
-      const vinMargin = allVehicles.reduce((s, v) => s + Number(v.marginUsd || 0), 0);
-      facts = {
-        commercialRevenueUsd: Math.round(revTotal),
-        invoiceCount: allSales.length,
-        deliveredVinUnits: Number(k.deliveredUnits || 0),
-        totalVinUnits: Number(k.totalUnits || allVehicles.length),
-        fifoStockValuationUsd: canViewProfit ? Math.round(Number(k.stockValuation || 0)) : undefined,
-        openCommercialArUsd: canViewBooks ? Math.round(arBal) : undefined,
-        vinGrossMarginUsd: canViewProfit ? Math.round(vinMargin) : undefined
-      };
-      kpis = [
-        mkKpi('rev', 'Commercial Revenue', 'الإيرادات التجارية', 'Chiffre d’affaires', fmtUsd(revTotal, 0), 'Books N / S / IS / IN', 'دفاتر N / S / IS / IN', 'Carnets N / S / IS / IN', 'pos'),
-        mkKpi('vin', 'Heavy VIN Fleet', 'شاحنات VIN المسلمة', 'Unités VIN livrées', `${fmtNum(k.deliveredUnits || 0, 0)} / ${fmtNum(k.totalUnits || allVehicles.length, 0)}`, canViewProfit ? `Margin ${fmtUsd(vinMargin, 0)}` : 'Delivered units', canViewProfit ? `هامش ${fmtUsd(vinMargin, 0)}` : 'الشاحنات المسلمة', canViewProfit ? `Marge ${fmtUsd(vinMargin, 0)}` : 'Unités livrées'),
-        mkKpi('stk', 'FIFO Stock Value', 'تقييم المخزون FIFO', 'Stock valorisé FIFO', canViewProfit ? fmtUsd(k.stockValuation || 0, 0) : 'Restricted', 'Vehicles & OEM parts', 'شاحنات وقطع غيار', 'Camions et pièces OEM'),
-        mkKpi('ar', 'Commercial AR', 'ذمم الفواتير التجارية', 'Créances commerciales', canViewBooks ? fmtUsd(arBal, 0) : 'Restricted', `${allSales.length} invoices`, `${allSales.length} فاتورة`, `${allSales.length} factures`)
-      ];
+      const canPrt25 = Boolean(rdlLens && rdlLens.books && rdlLens.partnerSplits);
+      const snapSh = canPrt25 ? String((ctx.rdl && ctx.rdl.params && ctx.rdl.params.trdShareholder) || 'ALL').trim() : 'ALL';
+      if (canPrt25 && snapSh && snapSh !== 'ALL') {
+        const trd25Scope = effCoKey === 'Korri Auto' ? 'korriauto' : (effCoKey === 'Shacman' ? 'shacman' : 'industry:Automotive & Heavy Trading');
+        const trdAll = (typeof window !== 'undefined' && window.MFG_TRADING && typeof window.MFG_TRADING.computeTradingOperations === 'function')
+          ? window.MFG_TRADING.computeTradingOperations({ ignoreSearch: true, ignorePeriod: true, company: trd25Scope })
+          : null;
+        const shLow = snapSh.toLowerCase();
+        const prtRows = ((trdAll && trdAll.partnerRows) || []).filter(r => r && String(r.shareholder || '').trim().toLowerCase() === shLow);
+        const soaRows = ((trdAll && trdAll.partnerSoaRows) || []).filter(r => r && String(r.shareholder || '').trim().toLowerCase() === shLow);
+        const totShould = Math.round(prtRows.reduce((a, r) => a + Number(r.should_pay_usd || 0), 0) * 100) / 100;
+        const totInv = Math.round(prtRows.reduce((a, r) => a + Number(r.invested_usd || 0), 0) * 100) / 100;
+        const netSet = Math.round(prtRows.reduce((a, r) => a + Number(r.settlement_balance_usd != null ? r.settlement_balance_usd : (Number(r.invested_usd || 0) - Number(r.should_pay_usd || 0))), 0) * 100) / 100;
+        facts = {
+          shareholder: snapSh,
+          shouldInvestUsd: Math.round(totShould),
+          invested4515Usd: Math.round(totInv),
+          netClearingUsd: Math.round(netSet),
+          soaLines: soaRows.length
+        };
+        kpis = [
+          mkKpi('sh_should', 'Should Invest', 'الحصة المستحقة للدفع', 'Part exigible', fmtUsd(totShould, 2), snapSh, snapSh, snapSh, 'pos'),
+          mkKpi('sh_inv', 'Paid-In GL 4515', 'المدفوع حساب 4515', 'Versé compte 4515', fmtUsd(totInv, 2), `${prtRows.length} entity lines`, `${prtRows.length} سطر كيان`, `${prtRows.length} lignes entité`),
+          mkKpi('sh_net', 'Net Settlement', 'صافي التسوية', 'Solde de règlement', `${netSet >= 0 ? '+' : '-'}${fmtUsd(Math.abs(netSet), 2)}`, netSet >= 0 ? 'Over-contributed' : 'Under-contributed', netSet >= 0 ? 'فائض مساهمة' : 'عجز مساهمة', netSet >= 0 ? 'Excédent apport' : 'Insuffisance apport'),
+          mkKpi('sh_soa', '4515 SOA Vouchers', 'قيود حساب الشريك 4515', 'Écritures 4515', `${fmtNum(soaRows.length, 0)}`, 'GL 4515 journal lines', 'قيود يومية 4515', 'Écritures journaux 4515')
+        ];
+      } else {
+        const d = (typeof window !== 'undefined' && window.MFG_TRADING && typeof window.MFG_TRADING.compute === 'function')
+          ? window.MFG_TRADING.compute({ company: 'industry:Automotive & Heavy Trading', range: snapStmtRange, ignorePeriod: !snapStmtRange })
+          : { kpis: {}, salesRows: [], vehicleRows: [] };
+        const k = d.kpis || {};
+        const allSales = (d.salesRows || []).filter(r => effCoKey === 'Trading Group' || r.company === effCoKey);
+        const allVehicles = (d.vehicleRows || []).filter(v => effCoKey === 'Trading Group' || !v.company || v.company === effCoKey);
+        const revTotal = effCoKey === 'Trading Group' ? Number(k.salesTotal || 0) : allSales.reduce((s, r) => s + Number(r.totalTtc || 0), 0);
+        const arBal = allSales.reduce((s, r) => s + Number(r.balanceUsd || 0), 0);
+        const vinMargin = allVehicles.reduce((s, v) => s + Number(v.marginUsd || 0), 0);
+        facts = {
+          commercialRevenueUsd: Math.round(revTotal),
+          invoiceCount: allSales.length,
+          deliveredVinUnits: Number(k.deliveredUnits || 0),
+          totalVinUnits: Number(k.totalUnits || allVehicles.length),
+          fifoStockValuationUsd: canViewProfit ? Math.round(Number(k.stockValuation || 0)) : undefined,
+          openCommercialArUsd: canViewBooks ? Math.round(arBal) : undefined,
+          vinGrossMarginUsd: canViewProfit ? Math.round(vinMargin) : undefined
+        };
+        kpis = [
+          mkKpi('rev', 'Commercial Revenue', 'الإيرادات التجارية', 'Chiffre d’affaires', fmtUsd(revTotal, 0), 'Books N / S / IS / IN', 'دفاتر N / S / IS / IN', 'Carnets N / S / IS / IN', 'pos'),
+          mkKpi('vin', 'Heavy VIN Fleet', 'شاحنات VIN المسلمة', 'Unités VIN livrées', `${fmtNum(k.deliveredUnits || 0, 0)} / ${fmtNum(k.totalUnits || allVehicles.length, 0)}`, canViewProfit ? `Margin ${fmtUsd(vinMargin, 0)}` : 'Delivered units', canViewProfit ? `هامش ${fmtUsd(vinMargin, 0)}` : 'الشاحنات المسلمة', canViewProfit ? `Marge ${fmtUsd(vinMargin, 0)}` : 'Unités livrées'),
+          mkKpi('stk', 'FIFO Stock Value', 'تقييم المخزون FIFO', 'Stock valorisé FIFO', canViewProfit ? fmtUsd(k.stockValuation || 0, 0) : 'Restricted', 'Vehicles & OEM parts', 'شاحنات وقطع غيار', 'Camions et pièces OEM'),
+          mkKpi('ar', 'Commercial AR', 'ذمم الفواتير التجارية', 'Créances commerciales', canViewBooks ? fmtUsd(arBal, 0) : 'Restricted', `${allSales.length} invoices`, `${allSales.length} فاتورة`, `${allSales.length} factures`)
+        ];
+      }
     } else if (stmtId === '26') {
       const d = (typeof window !== 'undefined' && window.MFG_REALESTATE && typeof window.MFG_REALESTATE.compute === 'function')
         ? window.MFG_REALESTATE.compute({ company: 'industry:Real Estate & Property', range: snapStmtRange, ignorePeriod: !snapStmtRange })
@@ -13446,6 +13738,40 @@
               row: rowObj
             });
           }
+          return;
+        }
+        const retBtn25 = ev.target && ev.target.closest ? ev.target.closest('[data-stmt25-return]') : null;
+        if (retBtn25 && root.contains(retBtn25)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const ent = window.MFG_ENTERPRISE;
+          const stObj = (ent && ent.STATE) || window.STATE;
+          const ret = stObj && stObj.stmt25ReturnCtx;
+          if (ret && ret.view && (ret.userIdx === undefined || ret.userIdx === stObj.activeUserIdx) && ent && typeof ent.setView === 'function') {
+            stObj.stmt25ReturnCtx = null;
+            if (ret.chipFilter != null) stObj.chipFilter = ret.chipFilter;
+            if (ret.search != null) stObj.search = ret.search;
+            if (ret.colFilters && typeof ret.colFilters === 'object') stObj.colFilters = ret.colFilters;
+            if (ret.trdSoaParty !== undefined) stObj.trdSoaParty = ret.trdSoaParty || '';
+            ent.setView(ret.view, { reset: false });
+            setTimeout(() => {
+              const wsEl = document.getElementById('workspace');
+              if (ret.scrollTop > 0 && wsEl) wsEl.scrollTop = ret.scrollTop;
+              else if (ret.panelId) {
+                const pnl = document.getElementById(ret.panelId);
+                if (pnl && typeof pnl.scrollIntoView === 'function') pnl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }
+            }, 60);
+          }
+          return;
+        }
+        const allShBtn25 = ev.target && ev.target.closest ? ev.target.closest('[data-stmt25-all-sh]') : null;
+        if (allShBtn25 && root.contains(allShBtn25)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          ensureRdlState(STATE, SEED);
+          STATE.rdl.params.trdShareholder = 'ALL';
+          refreshSheetAndParams();
           return;
         }
         const retBtn20 = ev.target && ev.target.closest ? ev.target.closest('[data-stmt20-return]') : null;
