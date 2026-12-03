@@ -989,6 +989,7 @@
 
   function hydrateNonMfgRdlStreams(ind, co, allowedCos, STATE, rawReceipts, rawSettlements, offScope = false, allRecs = null) {
     const E = (typeof window !== 'undefined' && window.MFG_ENTERPRISE) || {};
+    const offPred = (r, tk) => !offScope || !STATE || typeof STATE.isOfficialRecord !== 'function' || STATE.isOfficialRecord(r, tk);
     const salesAll = [];
     const receiptLedgerAll = [];
     const rmAll = [];
@@ -1117,7 +1118,7 @@
 
     if (ind === 'Hospitality & Resorts' && typeof E.computeHospitalityOperations === 'function') {
       const hsp = E.computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true, company: effIndStateCo });
-      (hsp.venueRows || []).filter(r => coMatch(r.company, co, allowedCos)).forEach(r => {
+      (hsp.venueRows || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 'hsp_revenue')).forEach(r => {
         const isCr = /credit|account|receivable/i.test(String(r.method || ''));
         pushSale({
           id: r.id, date: r.date, co: r.company, ticket_no: r.id,
@@ -1132,7 +1133,7 @@
           pay_method: r.method || 'Cash & Card'
         });
       });
-      (hsp.membershipRows || []).filter(r => coMatch(r.company, co, allowedCos)).forEach(r => {
+      (hsp.membershipRows || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 'hsp_memberships')).forEach(r => {
         const cont = Number(r.contract_usd || 0);
         const vat = r2(cont - cont / 1.11);
         pushSale({
@@ -1153,7 +1154,7 @@
           });
         }
       });
-      (hsp.stockRows || []).filter(r => coMatch(r.company, co, allowedCos)).forEach(r => {
+      (hsp.stockRows || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 'hsp_stock')).forEach(r => {
         pushRm({
           id: r.id, voucher: r.id, date: r.date, co: r.company,
           supplier: `${r.store || 'Commissary'} Suppliers (${r.company})`,
@@ -1162,7 +1163,7 @@
           srcDomainTbl: 'hsp_stock', srcDomainId: String(r.id || '')
         });
       });
-      (hsp.energyRows || []).filter(r => coMatch(r.company, co, allowedCos)).forEach(r => {
+      (hsp.energyRows || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 'hsp_energy')).forEach(r => {
         const lit = Number(r.diesel_used_l || 0);
         if (lit > 0) {
           // Two values per row. price_per_l / total_usd = the purchase cost of the diesel drawn (moving average of the
@@ -1182,7 +1183,7 @@
       });
     } else if (ind === 'Automotive & Heavy Trading' && typeof E.computeTradingOperations === 'function') {
       const trd = E.computeTradingOperations({ ignoreSearch: true, ignorePeriod: true, company: effIndStateCo });
-      (trd.salesRows || []).filter(r => !r.is_gap && coMatch(r.company, co, allowedCos)).forEach(r => {
+      (trd.salesRows || []).filter(r => !r.is_gap && coMatch(r.company, co, allowedCos) && offPred(r, 'trd_sales')).forEach(r => {
         const vInv = `${r.book || 'INV'}-${r.seq || r.id}`;
         pushSale({
           id: r.id, date: r.date, co: r.company, ticket_no: r.id, invoice_no: vInv,
@@ -1194,9 +1195,9 @@
         });
       });
       const recsPool = (allRecs && Array.isArray(allRecs.receipts)) ? allRecs.receipts : rawReceipts;
-      const hasSeededTrdReceipts = Boolean(offScope) || (recsPool || []).some(rc => rc && coMatch(rc.company || co, co, allowedCos));
+      const hasSeededTrdReceipts = (recsPool || []).some(rc => rc && coMatch(rc.company || co, co, allowedCos));
       if (!hasSeededTrdReceipts) {
-        (trd.receivableRows || []).filter(r => coMatch(r.company, co, allowedCos) && Number(r.settled_usd || 0) > 0).forEach(r => {
+        (trd.receivableRows || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 'trd_receivables') && Number(r.settled_usd || 0) > 0).forEach(r => {
           pushRcpt({
             id: `RC-${r.id}`, ref: `RC-${r.id}`, date: (r.promise_date && r.promise_date <= '2026-11-06') ? r.promise_date : '2026-08-25',
             co: r.company, customer: r.customer, site: `${r.company} Commercial AR`,
@@ -1220,9 +1221,9 @@
           srcDomainTbl: 'trd_purchases', srcDomainId: String(r.id || '')
         });
       };
-      (trd.importRows || []).filter(r => coMatch(r.company, co, allowedCos)).forEach(emitTrdImpFob);
+      (trd.importRows || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 'trd_imports')).forEach(emitTrdImpFob);
       if (Array.isArray(trd.frtUpliftDocs) && trd.frtUpliftDocs.length) {
-        trd.frtUpliftDocs.filter(d => coMatch(d.company, co, allowedCos)).forEach((d, dIdx) => {
+        trd.frtUpliftDocs.filter(d => coMatch(d.company, co, allowedCos) && offPred(d, 'trd_landed')).forEach((d, dIdx) => {
           if (d.import_file) coveredTrdImp.add(String(d.import_file).trim().toUpperCase());
           const pushHaul = (payee, lbl, amt) => {
             const v = r2(amt);
@@ -1247,6 +1248,7 @@
       }
       (trd.importRows || []).filter(r =>
         coMatch(r.company, co, allowedCos)
+        && offPred(r, 'trd_imports')
         && !/cancelled/i.test(String(r.status || ''))
         && r.incoterm !== 'DDP'
         && !coveredTrdImp.has(String(r.id || '').trim().toUpperCase())
@@ -1263,12 +1265,11 @@
     } else if (ind === 'Real Estate & Property' && typeof E.computeRealEstateOperations === 'function') {
       const re = E.computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true, company: effIndStateCo });
       const leaseByCoTenant = new Map();
-      (re.leases || []).forEach(l => {
-        if (!l) return;
+      (re.leases || []).filter(l => l && offPred(l, 're_leases')).forEach(l => {
         const lk = `${String(l.company || '').trim().toLowerCase()}|${String(l.tenant || '').trim().toLowerCase()}`;
         if (!leaseByCoTenant.has(lk)) leaseByCoTenant.set(lk, l);
       });
-      (re.invoices || []).filter(r => coMatch(r.company, co, allowedCos)).forEach(r => {
+      (re.invoices || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 're_invoicing')).forEach(r => {
         const hasVat = Number(r.vat_usd || 0) > 0;
         const taxSeq = (r.tax_seq && !/N\/A/i.test(r.tax_seq)) ? String(r.tax_seq).trim() : '';
         const lk = `${String(r.company || '').trim().toLowerCase()}|${String(r.tenant || '').trim().toLowerCase()}`;
@@ -1292,7 +1293,7 @@
           is_credit: true, paid_usd: r.collected_usd || 0, pay_method: 'Lease Invoice'
         });
       });
-      (re.sales || []).filter(r => coMatch(r.company, co, allowedCos)).forEach(r => {
+      (re.sales || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 're_sales')).forEach(r => {
         pushSale({
           id: r.id, date: r.date, co: r.company, ticket_no: r.id, invoice_no: r.id,
           vat_inv: '', customer: r.buyer, site: `${r.property} · ${r.unit || ''}`,
@@ -1309,7 +1310,7 @@
           });
         }
       });
-      (re.receipts || []).filter(r => coMatch(r.company, co, allowedCos) && !/^Security Deposit$/i.test(String(r.type || '').trim())).forEach(r => {
+      (re.receipts || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 're_receipts') && !/^Security Deposit$/i.test(String(r.type || '').trim())).forEach(r => {
         const cashUsd = r2(Math.max(0, Number(r.gross_usd || 0) - Number(r.deposit_gl4196_usd || 0)));
         const rawDisc = r2(Math.max(0, Number(r.discount_usd || 0)));
         const discUsd = r.allocated_inv_usd != null ? r2(Math.min(rawDisc, Math.max(0, Number(r.allocated_inv_usd || 0)))) : rawDisc;
@@ -1321,7 +1322,7 @@
           paid_usd: effPaid, cash_usd: cashUsd, discount_usd: discUsd
         });
       });
-      (re.workorders || []).filter(r => coMatch(r.company, co, allowedCos)).forEach(r => {
+      (re.workorders || []).filter(r => coMatch(r.company, co, allowedCos) && offPred(r, 're_workorders')).forEach(r => {
         pushRm({
           id: r.id, voucher: r.id, date: r.date, co: r.company,
           supplier: r.contractor, material: `${r.property} · ${r.unit} (${r.category})`,
@@ -1332,7 +1333,7 @@
       });
     } else if (ind === 'Insurance & Brokerage' && typeof E.computeInsuranceOperations === 'function') {
       const ins = E.computeInsuranceOperations({ ignorePeriod: true });
-      (ins.policies || []).forEach(r => {
+      (ins.policies || []).filter(r => offPred(r, 'ins_policies')).forEach(r => {
         const billTot = r2(Number(r.gross_prem_usd || 0) + Number(r.policy_fee_usd || 0) - Number(r.discount_usd || 0));
         pushSale({
           id: r.id, date: r.date, co: r.company || 'Insurance Company', ticket_no: r.id, invoice_no: r.id,
@@ -1343,7 +1344,7 @@
           is_credit: true, paid_usd: 0, pay_method: 'Policy Billing'
         });
       });
-      (ins.billing || []).forEach(r => {
+      (ins.billing || []).filter(r => offPred(r, 'ins_billing')).forEach(r => {
         const col = Number(r.collected_usd != null ? r.collected_usd : (r.paid_usd != null ? r.paid_usd : (r.status === 'Paid' ? r.amount_usd : 0)));
         if (col > 0) {
           pushRcpt({
@@ -1354,7 +1355,7 @@
           });
         }
       });
-      (ins.remittances || []).forEach(r => {
+      (ins.remittances || []).filter(r => offPred(r, 'ins_remittances')).forEach(r => {
         pushRm({
           id: r.id, voucher: r.id, date: r.date || '2026-09-28',
           co: r.company || 'Insurance Company', supplier: r.carrier,
@@ -1367,7 +1368,7 @@
       });
     } else if (ind === 'Holding & Treasury' && typeof E.computeIntercompanyInteractions === 'function') {
       const icRes = E.computeIntercompanyInteractions({ ignoreSearch: true });
-      (icRes.rows || []).forEach((r, idx) => {
+      (icRes.rows || []).filter(r => offPred(r, 'hld_interactions')).forEach((r, idx) => {
         const amt = Number(r.usd || r.amount_usd || 0);
         if (amt <= 0) return;
         const fCo = r.fromCo || r.initiatorCo || 'Bdeir Holding';
@@ -1400,24 +1401,26 @@
       });
     }
 
-    (rawReceipts || []).forEach(rc => {
+    (rawReceipts || []).filter(rc => offPred(rc, 'receipts')).forEach(rc => {
       if (!rc || rc.voided) return;
       const rcMth = String(rc.method || 'Cash USD').trim();
       if (/^(?:remove|free|jv adjusted|adjusted|cash return|cash discount|iva|rentconfig|rent|vatrent)$/i.test(rcMth)) return;
-      const cashUsd = r2(rc.amount != null ? Number(rc.amount || 0) : Number(rc.usd_amount || 0));
-      const discUsd = r2(rc.discount || 0);
+      const rcOff = (offScope && STATE && typeof STATE.officialReceiptAmounts === 'function') ? STATE.officialReceiptAmounts(rc, true) : null;
+      const cashUsd = r2(rcOff ? Number(rcOff.amount || 0) : (rc.amount != null ? Number(rc.amount || 0) : Number(rc.usd_amount || 0)));
+      const discUsd = r2(rcOff ? Number(rcOff.discount || 0) : (rc.discount || 0));
       pushRcpt({
         id: rc.id, ref: rc.name || rc.id, date: rc.date, co: rc.company || co,
         customer: rc.customer || 'Client Account', site: rc.notes || 'Receipt',
         pay_method: rcMth, paid_usd: r2(cashUsd + discUsd), cash_usd: cashUsd, discount_usd: discUsd
       });
     });
-    (rawSettlements || []).forEach(s => {
+    (rawSettlements || []).filter(s => offPred(s, 'settlements')).forEach(s => {
       if (!s || s.voided) return;
       const mth = String(s.method || 'Payment').trim();
       if (/^(?:remove|free|jv adjusted|adjusted|cash return|cash discount|commission|rent|rentconfig|vatrent|vat|vatconfig|vat dis|cash vat dis)$/i.test(mth)) return;
-      const cashUsd = r2(s.amount != null ? Number(s.amount || 0) : Number(s.usd_amount || 0));
-      const discUsd = r2(s.discount != null ? Number(s.discount || 0) : Number(s.diff || 0));
+      const spOff = (offScope && STATE && typeof STATE.officialSettlementAmounts === 'function') ? STATE.officialSettlementAmounts(s, true) : null;
+      const cashUsd = r2(spOff ? Number(spOff.amount || 0) : (s.amount != null ? Number(s.amount || 0) : Number(s.usd_amount || 0)));
+      const discUsd = r2(spOff ? Number(spOff.discount || 0) : (s.discount != null ? Number(s.discount || 0) : Number(s.diff || 0)));
       const amt = r2(cashUsd + discUsd);
       if (Math.abs(amt) > 0.005) {
         settlementLedgerAll.push({
@@ -1691,9 +1694,9 @@
     const hasEmptyAllowedCos = Boolean(STATE && Array.isArray(STATE.allowedCompanyNames) && STATE.allowedCompanyNames.length === 0);
     const allowedCos = Array.isArray(STATE.allowedCompanyNames) && STATE.allowedCompanyNames.length ? STATE.allowedCompanyNames : null;
     const allowedSig = hasEmptyAllowedCos ? 'NONE' : (allowedCos ? allowedCos.join(',') : 'ALL');
-    const offScope = Boolean(STATE._officialScopeActive);
+    const offScope = Boolean(STATE && (STATE._officialScopeActive || STATE.officialBookScope));
     const indRev = `${(STATE && STATE._indCustomRev) || 0}:${(SEED && (SEED._indCustomRev || SEED._industryRev)) || 0}`;
-    const editRev = STATE && STATE.industryRowEdits ? Object.keys(STATE.industryRowEdits).length : 0;
+    const editRev = STATE && STATE.industryRowEdits ? JSON.stringify(STATE.industryRowEdits) : '0';
     const demoSig = (STATE && STATE.company === 'democompany') ? `${STATE.demoCompanyIndustry || ''}|1` : (Boolean(STATE && STATE.demoVisitor) ? '1' : '0');
     // The reading seat's diesel-price rights decide how its ledger books diesel (stock at purchase cost, or the
     // purchases expensed as before), so they are part of the key: a context is never shared across those seats.
@@ -2153,9 +2156,9 @@
           const lbpUsd = Math.abs(Number(r.lbp_amount || 0)) / STMT_LBP_RATE;
           return { id: r.id, date: r.date, rep_date: r.rep_date || r.date, co: r.company || co, name: r.name || '', pay_method: r.method || 'Cash', kind: u2l ? 'USD to LBP' : 'LBP to USD', out_usd: u2l ? usd : lbpUsd, in_usd: u2l ? lbpUsd : usd };
         }).filter(r => r.out_usd >= 0.005 || r.in_usd >= 0.005);
-        if (ind === 'Automotive & Heavy Trading' && !stmtIsDemo({ state: STATE, seed: SEED }) && !offScope) {
+        if (ind === 'Automotive & Heavy Trading' && !stmtIsDemo({ state: STATE, seed: SEED })) {
           const xfers = (SEED && SEED.industryLive && SEED.industryLive.trading && SEED.industryLive.trading.bankTransfers) || [];
-          trdBankXferAll = xfers.filter(x => x && coMatch(x.company || x.co, co, allowedCos)).map(x => ({
+          trdBankXferAll = xfers.filter(x => x && coMatch(x.company || x.co, co, allowedCos) && offPred(x, 'trd_transfers')).map(x => ({
             id: x.id, date: x.date, rep_date: x.date, co: x.company || co, name: x.name || x.id,
             direction: x.direction || 'Cash to Bank', usd_amount: Number(x.usd_amount || 0), notes: x.notes || ''
           }));
@@ -10123,7 +10126,127 @@
           `; }).join('')}
         </tbody>
       </table>
-      ${renderDomainFieldPackGatePinsHtml('Automotive & Heavy Trading', 'rdlTradingGatePinsSection', '3. Showroom, Customs & Bonded Yard Gate-Approach Pins', coKey, ctx)}
+      ${(() => {
+        const canOrd25 = Boolean(l25 && (l25.expenses || l25.books));
+        const canPrt25 = Boolean(l25 && l25.books && l25.partnerSplits);
+        const trd25Scope = coKey === 'Korri Auto' ? 'korriauto' : (coKey === 'Shacman' ? 'shacman' : 'industry:Automotive & Heavy Trading');
+        const trd25 = (window.MFG_TRADING && typeof window.MFG_TRADING.computeTradingOperations === 'function')
+          ? window.MFG_TRADING.computeTradingOperations({ ignoreSearch: true, ignorePeriod: !stmtRange, range: stmtRange, company: trd25Scope })
+          : null;
+        const ord25 = (trd25 && trd25.confirmedOrderRows) || [];
+        const prt25 = canPrt25 ? ((trd25 && trd25.partnerRows) || []) : [];
+        const ln25 = canPrt25 ? ((trd25 && trd25.loanSummaryRows) || []) : ((trd25 && trd25.loanSummaryRows) || []).filter(r => !r.is_partner);
+        const s25 = (trd25 && trd25.summary) || {};
+        const gatePinNo = 3 + (canOrd25 && ord25.length ? 1 : 0) + (canPrt25 && (prt25.length || ln25.length) ? 1 : 0);
+        const secOrdHtml = canOrd25 && ord25.length ? `
+      <div class="rdl-section-hdr" style="margin-top:14px;">3. Confirmed Unpaid Supplier Orders, Bills & GL 4659 Notes (الطلبات المؤكدة وسندات الموردين)</div>
+      <table class="rdl-table">
+        <thead>
+          <tr>
+            <th>Order ID</th>
+            <th>Entity</th>
+            <th>Obligation Type</th>
+            <th>Supplier / Vendor</th>
+            <th>GL Account</th>
+            <th class="num">Contract ($)</th>
+            <th class="num">Paid ($)</th>
+            <th class="num">Remaining ($)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${ord25.map(o => `
+            <tr>
+              <td class="mono bold">${esc(o.id)}</td>
+              <td>${esc(o.company)}</td>
+              <td>${esc(o.counted_external === false ? `${o.obligation_type} (IC Ref)` : o.obligation_type)}</td>
+              <td>${esc(o.counted_external === false && (o.supplier === 'Korri Auto' || o.supplier === 'Shacman') ? `${o.supplier} SAL (Sister)` : o.supplier)}</td>
+              <td class="mono">${esc(o.account_code || '4011')}</td>
+              <td class="num">${fmtUsd(o.invoiced_usd != null ? o.invoiced_usd : (o.total_usd || 0), 2)}</td>
+              <td class="num">${fmtUsd(o.paid_usd || 0, 2)}</td>
+              <td class="num bold">${fmtUsd(o.remaining_usd || 0, 2)}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+        <tfoot>
+          <tr>
+            <td colspan="5" class="bold">Total External Orders, Bills & 4659 Notes (Excl. IC Ref${l25.books ? ` · Incl. Borrowed Loans = ${fmtUsd(s25.totalObligationsUsd || 0, 2)}` : ''})</td>
+            <td class="num bold">${fmtUsd(ord25.filter(o => o.counted_external !== false).reduce((a, o) => a + Number(o.invoiced_usd != null ? o.invoiced_usd : (o.total_usd || 0)), 0), 2)}</td>
+            <td class="num bold">${fmtUsd(ord25.filter(o => o.counted_external !== false).reduce((a, o) => a + Number(o.paid_usd || 0), 0), 2)}</td>
+            <td class="num bold">${fmtUsd(Math.round(((s25.confirmedOrdersRemUsd || 0) + (s25.outstandingBillsUsd || 0) + (s25.billNotesUsd || 0)) * 100) / 100, 2)}</td>
+          </tr>
+        </tfoot>
+      </table>` : '';
+        const secPrtNo = (canOrd25 && ord25.length) ? 4 : 3;
+        const secPrtHtml = canPrt25 && (prt25.length || ln25.length) ? `
+      <div class="rdl-section-hdr" style="margin-top:14px;">${secPrtNo}. Shareholders Cap Table (GL 4515 / 1013) &amp; Partner / Sister Loans (حسابات الشركاء والقروض)</div>
+      ${prt25.length ? `
+      <table class="rdl-table">
+        <thead>
+          <tr>
+            <th>GL Account</th>
+            <th>Entity</th>
+            <th>Shareholder</th>
+            <th class="num">Share %</th>
+            <th class="num">Should Invest ($)</th>
+            <th class="num">Invested 4515 ($)</th>
+            <th class="num">Share Capital 1013 ($)</th>
+            <th class="num">Settlement ($)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${prt25.map(p => `
+            <tr>
+              <td class="mono bold">${esc(p.account_code || '4515')}</td>
+              <td>${esc(p.company)}</td>
+              <td>${esc(p.shareholder)}</td>
+              <td class="num">${Number(p.share_pct || 0).toFixed(1)}%</td>
+              <td class="num">${fmtUsd(p.should_pay_usd || 0, 2)}</td>
+              <td class="num">${fmtUsd(p.invested_usd || 0, 2)}</td>
+              <td class="num">${fmtUsd(p.share_capital_usd || 0, 2)}</td>
+              <td class="num bold">${Number(p.settlement_balance_usd || 0) >= 0 ? '+' : '-'}${fmtUsd(Math.abs(Number(p.settlement_balance_usd || 0)), 2)}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+        <tfoot>
+          <tr>
+            <td colspan="4" class="bold">Total Shareholders Capital Invested (GL 4515 Tied $0.00 Diff)</td>
+            <td class="num bold">${fmtUsd(prt25.reduce((a, p) => a + Number(p.should_pay_usd || 0), 0), 2)}</td>
+            <td class="num bold">${fmtUsd(s25.partnerInvestedUsd || 0, 2)}</td>
+            <td class="num bold">${fmtUsd(s25.partnerShareCapUsd || 0, 2)}</td>
+            <td class="num bold">${fmtUsd(s25.partnerSettlementAbsUsd || 0, 2)}</td>
+          </tr>
+        </tfoot>
+      </table>` : ''}
+      ${ln25.length ? `
+      <table class="rdl-table" style="margin-top:8px;">
+        <thead>
+          <tr>
+            <th>Entity</th>
+            <th>Direction</th>
+            <th>Counterparty</th>
+            <th class="num">Principal ($)</th>
+            <th class="num">Repaid ($)</th>
+            <th class="num">Open Balance ($)</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${ln25.map(ln => `
+            <tr>
+              <td>${esc(ln.company)}</td>
+              <td>${esc(ln.direction)}</td>
+              <td>${esc(ln.is_sister && (ln.counterparty === 'Shacman' || ln.counterparty === 'Korri Auto') ? `${ln.counterparty} SAL (Sister)` : ln.counterparty)}</td>
+              <td class="num">${fmtUsd(ln.principal_usd || 0, 2)}</td>
+              <td class="num">${fmtUsd(ln.repaid_usd || 0, 2)}</td>
+              <td class="num bold">${fmtUsd(ln.remaining_usd || 0, 2)}</td>
+              <td>${esc(ln.status || '')}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>` : ''}` : '';
+        return `${secOrdHtml}${secPrtHtml}
+      ${renderDomainFieldPackGatePinsHtml('Automotive & Heavy Trading', 'rdlTradingGatePinsSection', `${gatePinNo}. Showroom, Customs & Bonded Yard Gate-Approach Pins`, coKey, ctx)}`;
+      })()}
       ${signatureRowHtml('Commercial Director / المدير التجاري', 'Parts & Customs Controller / مراقب المخزون والجمارك')}
       ${sheetFooterHtml(coKey, 1, 1)}
     `;
@@ -11269,12 +11392,25 @@
       const coRaw = opts.company !== undefined ? opts.company : (opts.co !== undefined ? opts.co : 'ALL');
       const maxD = String((seedObj && seedObj.generated_at) || '2026-12-31').slice(0, 10);
       const hasExplicitBounds = Boolean(opts.from || opts.to || opts.asof);
+      const liveEnt = (typeof window !== 'undefined' && window.MFG_ENTERPRISE) ? window.MFG_ENTERPRISE : null;
+      const liveMfgState = (liveEnt && liveEnt.STATE) || (typeof window !== 'undefined' && window.STATE) || null;
+      const effOffActive = opts.officialBookScope !== undefined
+        ? Boolean(opts.officialBookScope)
+        : (opts._officialScopeActive !== undefined ? Boolean(opts._officialScopeActive) : Boolean(liveMfgState && (liveMfgState._officialScopeActive || liveMfgState.officialBookScope)));
       const mockState = {
         company: coRaw,
         period: opts.periodSpec || 'all',
         dateFilter: opts.dateFilter || 'all',
         dateFrom: hasExplicitBounds ? (opts.from || '2024-01-01') : '',
         dateTo: hasExplicitBounds ? (opts.to || maxD) : '',
+        _officialScopeActive: effOffActive,
+        officialBookScope: effOffActive,
+        isOfficialRecord: (opts && typeof opts.isOfficialRecord === 'function') ? opts.isOfficialRecord : ((liveMfgState && liveMfgState.isOfficialRecord) || (liveEnt && liveEnt.isOfficialRecord)),
+        officialReceiptAmounts: (opts && typeof opts.officialReceiptAmounts === 'function') ? opts.officialReceiptAmounts : ((liveMfgState && liveMfgState.officialReceiptAmounts) || (liveEnt && liveEnt.officialReceiptAmounts)),
+        officialSettlementAmounts: (opts && typeof opts.officialSettlementAmounts === 'function') ? opts.officialSettlementAmounts : ((liveMfgState && liveMfgState.officialSettlementAmounts) || (liveEnt && liveEnt.officialSettlementAmounts)),
+        officialRawLegAmounts: (opts && typeof opts.officialRawLegAmounts === 'function') ? opts.officialRawLegAmounts : ((liveMfgState && liveMfgState.officialRawLegAmounts) || (liveEnt && liveEnt.officialRawLegAmounts)),
+        officialSalaryAmounts: (opts && typeof opts.officialSalaryAmounts === 'function') ? opts.officialSalaryAmounts : ((liveMfgState && liveMfgState.officialSalaryAmounts) || (liveEnt && liveEnt.officialSalaryAmounts)),
+        industryRowEdits: (opts && opts.industryRowEdits) || (liveMfgState && liveMfgState.industryRowEdits),
         rdl: {
           _dateTouched: hasExplicitBounds,
           params: {

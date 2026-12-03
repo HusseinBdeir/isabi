@@ -898,12 +898,12 @@
       const domHit = window.MFG_ENTERPRISE.lookupIndustryDomainRecord(cleanQ);
       if (domHit && domHit.id) {
         const bkt = String(domHit.bucket || '').toLowerCase();
-        const isPartnerBkt = /partner|split|\bjv\b|dist/i.test(bkt);
+        const isPartnerBkt = /partner|split|\bjv\b|dist|shareholder/i.test(bkt);
         const isBooksBkt = /(?:^|_)(?:ic|intercomp|remit|bordereau|cash|treas|bank|ledger|deposit|rct)(?:_|$)/i.test(bkt);
         const isProfitBkt = /margin|comm|pnl|valuation|landed/i.test(bkt);
-        const isExpBkt = /(?:^|_)(?:exp|maint|purch|ap|cost|import|vendor|repair)(?:_|$)/i.test(bkt);
+        const isExpBkt = /(?:^|_)(?:exp|maint|purch|ap|cost|import|vendor|repair|order)(?:_|$)/i.test(bkt);
         const canOpenDomView = canView(domHit.parentView || 'overview', scope && scope.user);
-        const bucketAllowed = (!isPartnerBkt || sLens.partnerSplits)
+        const bucketAllowed = (!isPartnerBkt || (sLens.partnerSplits && sLens.books))
           && (!isBooksBkt || sLens.books)
           && (!isProfitBkt || sLens.profit)
           && (!isExpBkt || sLens.expenses);
@@ -2746,13 +2746,14 @@
       else destView = 're_leases';
       cfView = destView;
       explicitModuleMatched = true;
-    } else if (useSiblingRouting && (trdCueRe.test(low) || (activeNavInd === 'Automotive & Heavy Trading' && !hspCueRe.test(low) && !hldCueRe.test(low) && !insCueRe.test(low) && (reInvCueRe.test(low) || /\b(trucks?|yard|warrant(?:y|ies)|pdi|stock|parts?|spares?|fifo|warehouses?|imports?|landed|grn|customs|purchases?|receivables?|targets?|price\s+lists?|sales|mabi3at)\b/i.test(low))))) {
+    } else if (useSiblingRouting && (trdCueRe.test(low) || (activeNavInd === 'Automotive & Heavy Trading' && !hspCueRe.test(low) && !hldCueRe.test(low) && !insCueRe.test(low) && (reInvCueRe.test(low) || /\b(trucks?|yard|warrant(?:y|ies)|pdi|stock|parts?|spares?|fifo|warehouses?|imports?|landed|grn|customs|purchases?|confirmed\s+orders?|outstanding\s+bills?|4659|4515|1689|cap\s*table|shareholders?|partners?|receivables?|targets?|price\s+lists?|sales|mabi3at)\b/i.test(low))))) {
       targetInd = 'Automotive & Heavy Trading';
       col = ''; val = ''; panelId = ''; search = (!isMfgEnt && entName) ? entName : '';
-      if (/\b(vin\b|chassis|trucks?|yard)\b/i.test(low)) destView = 'trd_trucks';
+      if (/\b(partners?|shareholders?|cap\s*table|4515|1689|partner\s+loans?|shoraka)\b|الشركاء/i.test(low)) destView = 'trd_partners';
+      else if (/\b(vin\b|chassis|trucks?|yard)\b/i.test(low)) destView = 'trd_trucks';
       else if (/\b(warrant(?:y|ies)|pdi|service)\b/i.test(low)) destView = 'trd_warranty';
       else if (/\b(stock|parts?|spares?|fifo|warehouses?)\b/i.test(low)) destView = 'trd_stock';
-      else if (/\b(imports?|landed|grn|customs|purchases?)\b/i.test(low)) destView = 'trd_purchases';
+      else if (/\b(imports?|landed|grn|customs|purchases?|confirmed\s+orders?|outstanding\s+bills?|4659)\b/i.test(low)) destView = 'trd_purchases';
       else if (/\b(receivables?|ar\b|collections?)\b/i.test(low)) destView = 'trd_receivables';
       else if (/\b(targets?|tariffs?|price\s+lists?)\b/i.test(low)) destView = 'trd_targets';
       else destView = 'trd_sales';
@@ -3448,6 +3449,72 @@
               indLens.profit ? 'Show Shacman heavy truck VIN registry and unit margins' : 'Show Shacman heavy truck VIN registry',
               'Give me an Automotive & Heavy Trading executive briefing',
               indLens.books ? 'Verify the double-entry trial balance' : 'Show today\'s daily operations'
+            ]
+          };
+        }
+        if (/\b(partner|shareholder|cap\s*table|4515|1689|partner\s+loan|shoraka)\b|الشركاء/i.test(low)) {
+          if (!(indLens.books && indLens.partnerSplits)) {
+            return buildRestrictedReply(cleanQ, lang, 'Trading Shareholders Cap Table & Loans');
+          }
+          const tpRows = d.partnerRows || [];
+          const tpSum = d.summary || {};
+          return {
+            q: cleanQ,
+            lang,
+            instantLocal: fastTopic,
+            topic: 'trading_partners',
+            title: `Trading Shareholders Cap Table & Loans · ${scope.scopeCoLabel}`,
+            answer: `Across <b>${esc(scope.scopeCoLabel)}</b>, verified GL 4515 shareholder investments total <b>${fmtMoney(tpSum.partnerInvestedUsd || 0, 2)}</b> alongside <b>${fmtMoney(tpSum.partnerShareCapUsd || 0, 2)}</b> in Korri Auto GL 1013 share capital, with <b>${fmtMoney(tpSum.partnerLoansPayableUsd || 0, 2)}</b> in open partner loans and <b>${fmtMoney(tpSum.sisterLoanPayableUsd || 0, 2)}</b> in Shacman/Korri Auto sister loans.`,
+            bullets: tpRows.slice(0, 6).map(p => `<b>${esc(p.company)} · ${esc(p.shareholder)}</b> (GL ${esc(p.account_code)} · ${Number(p.share_pct || 0).toFixed(1)}%): Should <b>${fmtMoney(p.should_pay_usd || 0, 2)}</b> · Invested <b>${fmtMoney(p.invested_usd || 0, 2)}</b> · Settlement <b>${Number(p.settlement_balance_usd || 0) >= 0 ? '+' : '-'}${fmtMoney(Math.abs(p.settlement_balance_usd || 0), 2)}</b>`),
+            headers: tpRows.length ? ['Entity', 'Shareholder', 'Share %', 'Invested 4515 ($)', 'Settlement ($)'] : undefined,
+            rows: tpRows.length ? tpRows.slice(0, 8).map(p => [
+              cleanOut(p.company || '-'),
+              cleanOut(p.shareholder || '-'),
+              `${Number(p.share_pct || 0).toFixed(1)}%`,
+              fmtMoney(p.invested_usd || 0, 2),
+              `${Number(p.settlement_balance_usd || 0) >= 0 ? '+' : '-'}${fmtMoney(Math.abs(p.settlement_balance_usd || 0), 2)}`
+            ]) : undefined,
+            total: tpRows.length ? [`Total Invested (${tpRows.length} Positions)`, fmtMoney(tpSum.partnerInvestedUsd || 0, 2)] : undefined,
+            promptText: 'Open Trading Partners, Loans & Commitments or Statement 25:',
+            actions: filterIndActions([
+              { type: 'view', view: 'trd_partners', label: 'Partners, Loans & Commitments' },
+              { type: 'view', view: 'trd_purchases', label: 'Confirmed Orders & Imports' },
+              { type: 'view', view: 'statements', label: 'Statement 25' }
+            ]),
+            followUps: [
+              'Show confirmed supplier orders and GL 4659 obligations',
+              'Give me an Automotive & Heavy Trading executive briefing',
+              'Verify the double-entry trial balance'
+            ]
+          };
+        }
+        if (/\b(confirmed\s+orders?|outstanding\s+bills?|4659|obligations?)\b/i.test(low)) {
+          if (!(indLens.expenses || indLens.books)) {
+            return buildRestrictedReply(cleanQ, lang, 'Confirmed Orders & Supplier Obligations');
+          }
+          const ordRows = d.confirmedOrderRows || [];
+          const ordSum = d.summary || {};
+          const extOrd = ordRows.filter(o => o.counted_external !== false);
+          return {
+            q: cleanQ,
+            lang,
+            instantLocal: fastTopic,
+            topic: 'trading_orders',
+            title: `Confirmed Unpaid Orders, Bills & GL 4659 Notes · ${scope.scopeCoLabel}`,
+            answer: `Across <b>${esc(scope.scopeCoLabel)}</b>, confirmed unpaid factory orders stand at <b>${fmtMoney(ordSum.confirmedOrdersRemUsd || 0, 2)}</b>, outstanding bills at <b>${fmtMoney(ordSum.outstandingBillsUsd || 0, 2)}</b>, and GL 4659 long-term bill notes at <b>${fmtMoney(ordSum.billNotesUsd || 0, 2)}</b>${indLens.books ? ` (Group Obligations Total: <b>${fmtMoney(ordSum.totalObligationsUsd || 0, 2)}</b>)` : ''}.`,
+            bullets: extOrd.slice(0, 6).map(o => `<b>${esc(o.company)} · ${esc(o.supplier)}</b> (${esc(o.obligation_type)} · GL ${esc(o.account_code)}): Contract <b>${fmtMoney(o.invoiced_usd != null ? o.invoiced_usd : (o.total_usd || 0), 2)}</b> · Paid <b>${fmtMoney(o.paid_usd || 0, 2)}</b> · Remaining <b>${fmtMoney(o.remaining_usd || 0, 2)}</b>`),
+            headers: extOrd.length ? ['Entity', 'Supplier', 'GL', 'Remaining ($)'] : undefined,
+            rows: extOrd.length ? extOrd.slice(0, 8).map(o => [cleanOut(o.company), cleanOut(o.supplier), cleanOut(o.account_code || '4011'), fmtMoney(o.remaining_usd || 0, 2)]) : undefined,
+            total: extOrd.length ? [`External AP + Notes (${extOrd.length})`, fmtMoney(round2((ordSum.confirmedOrdersRemUsd || 0) + (ordSum.outstandingBillsUsd || 0) + (ordSum.billNotesUsd || 0)), 2)] : undefined,
+            promptText: 'Open Imports & Confirmed Orders or Statement 25:',
+            actions: filterIndActions([
+              { type: 'view', view: 'trd_purchases', label: 'Confirmed Orders & Imports' },
+              { type: 'view', view: 'statements', label: 'Statement 25' }
+            ]),
+            followUps: [
+              ...(indLens.partnerSplits && indLens.books ? ['Show Trading shareholders cap table and partner loans'] : []),
+              'Show Shacman heavy truck VIN registry',
+              'Give me an Automotive & Heavy Trading executive briefing'
             ]
           };
         }

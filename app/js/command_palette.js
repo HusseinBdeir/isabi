@@ -60,7 +60,7 @@
 
   const DOMAIN_TABLES_BY_IND = {
     'Holding & Treasury': [
-      { key: 'hld_entities_tbl', domKey: 'hld_interactions', label: '14-Entity Group Scorecard', view: 'hld_entities', panelId: 'hldEntitiesScorecardPanel', noFilter: true },
+      { key: 'hld_entities_tbl', domKey: 'hld_entities', label: '14-Entity Group Scorecard', view: 'hld_entities', panelId: 'hldEntitiesScorecardPanel', noFilter: true },
       { key: 'hld_open_ic_tbl', domKey: 'hld_interactions', label: 'Intercompany Repayment Ledger', view: 'hld_open_recon', panelId: 'hldOpenReconPanel' },
       { key: 'hld_pairs_tbl', domKey: 'hld_interactions', label: 'Sister Pair Matrix', view: 'hld_due_matrix', panelId: 'hldDueMatrixPanel', noFilter: true },
       { key: 'hld_partners_tbl', domKey: 'hld_partners', label: 'Partner Splits & Agreements', view: 'hld_partners', panelId: 'hldPartnerChronoPanel' },
@@ -83,13 +83,13 @@
     ],
     'Real Estate & Property': [
       { key: 're_leases_tbl', domKey: 're_leases', label: 'Active Leases & Rent Roll', view: 're_leases' },
-      { key: 're_prop_tbl', domKey: 're_units', label: 'Properties & /2400 Mulk Shares', view: 're_properties' },
-      { key: 're_sales_tbl', domKey: 're_leases', label: 'Property Sales & Instalments', view: 're_sales' },
+      { key: 're_prop_tbl', domKey: 're_properties', label: 'Properties & /2400 Mulk Shares', view: 're_properties' },
+      { key: 're_sales_tbl', domKey: 're_sales', label: 'Property Sales & Instalments', view: 're_sales' },
       { key: 're_wo_tbl', domKey: 're_maintenance', label: 'Fit-Out Work Orders & Recharges', view: 're_workorders' }
     ],
     'Insurance & Brokerage': [
       { key: 'ins_pol_tbl', domKey: 'ins_policies', label: 'Live Policies & Discounts', view: 'ins_policies' },
-      { key: 'ins_ren_tbl', domKey: 'ins_policies', label: '30/60/90-Day Renewal Queue', view: 'ins_renewals' },
+      { key: 'ins_ren_tbl', domKey: 'ins_renewals', label: '30/60/90-Day Renewal Queue', view: 'ins_renewals' },
       { key: 'ins_stm_tbl', domKey: 'ins_statements', label: 'Carrier Statement Recon', view: 'ins_statements' },
       { key: 'ins_clm_tbl', domKey: 'ins_claims', label: 'Claims & Recovery Register', view: 'ins_claims' }
     ]
@@ -1704,7 +1704,7 @@
             if (normRowCo && !pctx.demoActive && pctx.catalogByNormName.has(normRowCo) && !pctx.allowedCosNormSet.has(normRowCo)) {
               return;
             }
-            if (pctx.offScope && normRowCo === 'properties') {
+            if (pctx.offScope && (typeof _ctx.isDomainRowVisibleInOfficialBooks === 'function' ? !_ctx.isDomainRowVisibleInOfficialBooks(ind, tab.domKey, rawCells, rowId, rowCo) : normRowCo === 'properties')) {
               return;
             }
             validRowCnt++;

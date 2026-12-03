@@ -720,6 +720,8 @@
     rawTransFilter: 'all',
     trdOemChipFilter: 'all',
     trdFrtChipFilter: 'all',
+    trdOrdChipFilter: 'all',
+    trdSoaParty: '',
     salesHaulFilter: 'all',
     salesPadFilter: 'all',
     vatInvFilter: 'billed',
@@ -1165,6 +1167,7 @@
     currencies: 'currency', fx_rates: 'FX rate', vat_rates: 'VAT rate', gl_accounts: 'GL account',
     hsp_memberships: 'membership contract', hsp_stock: 'commissary stock intake',
     trd_imports: 'import file', trd_landed: 'landed cost voucher', trd_grn: 'goods receipt note',
+    trd_orders: 'confirmed supplier order', trd_partners: 'partner capital commitment', trd_partner_soa: 'partner current account line',
     trd_trucks: 'serial chassis unit', trd_warranty: 'PDI & warranty job',
     re_leases: 'lease contract', re_invoicing: 'rent invoice', re_receipts: 'tenant receipt',
     ins_remittances: 'carrier bordereau', ins_statements: 'commission statement', ins_claims: 'insurance claim',
@@ -4146,7 +4149,7 @@
     const cKey = `${STATE.company}|${ind}|${offScope ? 1 : 0}|${demoScope ? 1 : 0}|${pr.from}|${pr.to}|${STATE.basis}|${SEED._customRev || 0}|${STATE._customRev || 0}|${STATE._indCustomRev || 0}|${SEED._industryRev || 0}|${allowedCompanyNames().join(',')}|${finSig}|${permSig}|${seatSig}|${dslSig}|${phSig}|${wmSig}|${indEditSig}`;
     if (_scopedGlViewCache.has(cKey)) return _scopedGlViewCache.get(cKey);
 
-    const ctxState = Object.assign({}, STATE, { _officialScopeActive: offScope, isOfficialRecord });
+    const ctxState = Object.assign({}, STATE, { _officialScopeActive: offScope, isOfficialRecord, officialReceiptAmounts, officialSettlementAmounts, officialRawLegAmounts, officialSalaryAmounts });
     const ctx = rdl.buildRdlContext(SEED, ctxState);
     const kept = Boolean(rdl._stmtModels && typeof rdl._stmtModels.booksKept === 'function' && rdl._stmtModels.booksKept(ctx));
     let result;
@@ -8624,6 +8627,9 @@
     addPartnersFromRows(domSeed.re_ownership, ['partner', 'owner', 'shareholder']);
     addPartnersFromRows(domCustom.re_ownership, ['partner', 'owner', 'shareholder']);
     addPartnersFromRows(indLive.realestate && indLive.realestate.ownership, ['partner', 'owner', 'shareholder']);
+    addPartnersFromRows(domSeed.trd_partners, ['shareholder', 'partner']);
+    addPartnersFromRows(domCustom.trd_partners, ['shareholder', 'partner']);
+    addPartnersFromRows(indLive.trading && indLive.trading.partnerRows, ['shareholder', 'partner']);
 
     return (partyName, rowMeta) => {
       const clean = String(partyName || '').trim();
@@ -12434,6 +12440,12 @@
     if (t === 'sites') return /^(?:is_jv|jv_partner|jv_share)$/i.test(c);
     if (t === 'hsp_partners') return /^(?:partners_summary|gross_pool_usd|open_payable_usd)$/i.test(c);
     if (t === 'hld_partners') return /^(?:partner|netUsd|inUsd|outUsd)$/i.test(c);
+    if (t === 'trd_partners' || t === 'trd_partner_soa') {
+      return /^(?:shareholder|partner|account_code|share_pct|should_pay_usd|invested_usd|share_variance_usd|settlement_balance_usd|share_capital_usd|debit_usd|credit_usd|net_invested_usd|running_balance_usd)$/i.test(c);
+    }
+    if (t === 'trd_partner_loans') {
+      return /^(?:counterparty|lender|borrower|principal_usd|repaid_usd|remaining_usd)$/i.test(c);
+    }
     return false;
   }
 
@@ -17182,13 +17194,187 @@
   let _officialSalaryAllocWeak = new WeakMap();
   let _officialSalaryAllocById = new Map();
   let _recordArrayKeyWeak = new WeakMap();
+  // Sibling-vertical Official Books lookups (Phase B: Hospitality, Trading, Real Estate, Insurance, Holding)
+  let _domainRowEditOfficialMap = new Map();
+  let _domainRowOfficialMap = new Map();
+  let _officialTrdBooks = new Set();
+  let _officialTrdCustByCoSet = new Set();
+  let _pureNonOffTrdCustByCoSet = new Set();
+  let _mixedTrdCustByCoSet = new Set();
+  let _offTrdSalesTtcByCoCust = new Map();
+  let _nonOffTrdSalesTtcByCoCust = new Map();
+  let _trdInhOffRctByCoCust = new Map();
+  let _trdReceiptAllocWeak = new WeakMap();
+  let _trdReceiptAllocById = new Map();
+  let _officialTrdSuppByCoSet = new Set();
+  let _officialReTenantsByCoSet = new Set();
+  let _nonOfficialReUnitCodesByCoSet = new Set();
+  let _reMinVatInvDateByCo = new Map();
+  let _reReceiptOfficialById = new Map();
+  const _TRD_COMPANIES_NORM = new Set(['korri auto', 'shacman']);
+  const _RE_STATUTORY_EXP_SUP_RX = /(?:\bbank\b|\bministry\s+of\s+finance\b|\bmof\b|\bcnss\b|\bnssf\b|\bsocial\s+security\b|\bcustoms\b|\bport\s+of\s+beirut\b)/i;
+  const _TRD_STATUTORY_SETL_SUP_RX = /(?:customs|clearing|clearance|freight|shipping|cargo|\bdhl\b|\bfedex\b|ministry\s+of\s+finance|\bcnss\b|\bnssf\b|\bsocial\s+security\b|\bbank\b|imp\s*&\s*exp|\blimited\b|\blimted\b|\bgmbh\b|\bdis\s*tic\b|\bs\.?a\.?r\.?l\b|\bs\.?a\.?l\b)/i;
+
+  function _canonTrdCoNorm(rawCo) {
+    const c = (typeof canonCompany === 'function' ? canonCompany(rawCo) : String(rawCo || '').trim()) || String(rawCo || '').trim();
+    return norm(c);
+  }
+  function isRePropertiesEntity(co) {
+    const low = norm(typeof canonCompany === 'function' ? (canonCompany(co) || co) : co);
+    return low === 'properties';
+  }
+  function _domOverrideCandidateIds(r) {
+    if (!r || typeof r !== 'object') return [];
+    const raw = [
+      r.id, r._rid, r.code, r.unit_code, r.invoice_no, r.receipt_no, r.lease_id,
+      r.prop_id, r.val_id, r.own_id, r.wo_id, r.rcg_id, r.sale_id, r.inst_id,
+      r.import_id, r.lc_id, r.grn_no, r.vin, r.chassis_vin, r.sku, r.mov_id,
+      r.job_no, r.z_id, r.contract_id, r.policy_no, r.bill_no, r.remit_no,
+      r.stmt_no, r.claim_no, r.loan_id, r.ref
+    ];
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < raw.length; i++) {
+      const s = raw[i] == null ? '' : String(raw[i]).trim();
+      if (!s) continue;
+      const up = s.toUpperCase();
+      if (!seen.has(up)) {
+        seen.add(up);
+        out.push(up);
+      }
+    }
+    return out;
+  }
+  function resolveDomainRowOfficialOverride(r, tk, indHint) {
+    if (!r || typeof r !== 'object') return null;
+    ensureOfficialLookups();
+    const ids = _domOverrideCandidateIds(r);
+    const bucket = String(tk || r._customBucket || '').trim().toLowerCase();
+    const ind = String(indHint || r._industry || '').trim().toLowerCase();
+    if (_domainRowEditOfficialMap.size && ids.length) {
+      for (let i = 0; i < ids.length; i++) {
+        const idUp = ids[i];
+        if (bucket) {
+          const wfEditHit = _domainRowEditOfficialMap.get(`wf:${bucket}:${idUp}`);
+          if (typeof wfEditHit === 'boolean') return wfEditHit;
+        }
+        if (ind) {
+          const indEditHit = _domainRowEditOfficialMap.get(`ind:${ind}:${idUp}`);
+          if (typeof indEditHit === 'boolean') return indEditHit;
+        }
+        const anyEditHit = _domainRowEditOfficialMap.get(`id:${idUp}`);
+        if (typeof anyEditHit === 'boolean') return anyEditHit;
+      }
+    }
+    if (typeof r.official === 'boolean') return r.official;
+    if (!_domainRowOfficialMap.size || !ids.length) return null;
+    for (let i = 0; i < ids.length; i++) {
+      const idUp = ids[i];
+      if (bucket) {
+        const wfHit = _domainRowOfficialMap.get(`wf:${bucket}:${idUp}`);
+        if (typeof wfHit === 'boolean') return wfHit;
+      }
+      if (ind) {
+        const indHit = _domainRowOfficialMap.get(`ind:${ind}:${idUp}`);
+        if (typeof indHit === 'boolean') return indHit;
+      }
+      const anyHit = _domainRowOfficialMap.get(`id:${idUp}`);
+      if (typeof anyHit === 'boolean') return anyHit;
+    }
+    return null;
+  }
+  function isOfficialTrdSaleRow(r) {
+    if (!r || r.voided || r.voided_at) return false;
+    const ov = resolveDomainRowOfficialOverride(r, 'trd_sales', 'Automotive & Heavy Trading');
+    if (typeof ov === 'boolean') return ov;
+    ensureOfficialLookups();
+    if (r.is_gap || /^PH-KA-2026-D/i.test(String(r.id || '').trim())) {
+      const bKey = `${_canonTrdCoNorm(r.company)}|${String(r.book || '').trim().toUpperCase()}`;
+      return _officialTrdBooks.has(bKey);
+    }
+    return Math.abs(Number(r.vat_usd || 0)) > 0 || /11%|official\s*vat/i.test(String(r.vat_flag || ''));
+  }
+  function _pickDomainRawForOfficial(liveArr, customBucket, extraEdits) {
+    const base = Array.isArray(liveArr) ? liveArr.slice() : [];
+    const customStore = (STATE && STATE.industryCustomRows) || {};
+    const cust = Array.isArray(customStore[customBucket]) ? customStore[customBucket] : [];
+    const byUp = new Map();
+    const out = [];
+    base.forEach(r => {
+      if (!r || r.voided || r.voided_at) return;
+      const copy = Object.assign({}, r);
+      const idUp = String(copy.id || copy.code || '').trim().toUpperCase();
+      if (idUp) byUp.set(idUp, copy);
+      out.push(copy);
+    });
+    cust.slice().reverse().forEach(cr => {
+      if (!cr) return;
+      const idUp = String(cr.id || cr.code || '').trim().toUpperCase();
+      if (cr.voided || cr._scheduleVoided) {
+        if (idUp && byUp.has(idUp)) byUp.get(idUp)._voidedByCustom = true;
+        return;
+      }
+      if (idUp && byUp.has(idUp)) {
+        Object.assign(byUp.get(idUp), cr);
+        if (cr.official === null) delete byUp.get(idUp).official;
+      } else {
+        const copy = Object.assign({}, cr);
+        if (copy.official === null) delete copy.official;
+        if (idUp) byUp.set(idUp, copy);
+        out.unshift(copy);
+      }
+    });
+    return out.filter(r => {
+      if (!r || r._voidedByCustom || r.voided || r.voided_at) return false;
+      const idUp = String(r.id || r.code || '').trim().toUpperCase();
+      const wf = idUp && extraEdits ? extraEdits[`WF::${String(customBucket).toUpperCase()}::${idUp}`] : null;
+      if (wf && (wf.voided || wf.voided_at)) return false;
+      if (wf && typeof wf.official === 'boolean') r.official = wf.official;
+      return true;
+    });
+  }
+
   function ensureOfficialLookups() {
     const rec = (SEED && SEED.records) || {};
     const fxRate = typeof getLbpFxRate === 'function' ? getLbpFxRate() : 89500;
+    const indEditsObj = (STATE && STATE.industryRowEdits) || {};
+    const indCustomObj = (STATE && STATE.industryCustomRows) || {};
+    const indEditKeys = Object.keys(indEditsObj);
+    let indOffHash = indEditKeys.length;
+    for (let i = 0; i < indEditKeys.length; i++) {
+      const ev = indEditsObj[indEditKeys[i]];
+      if (ev && typeof ev === 'object') {
+        if (ev.official === true) indOffHash = (indOffHash * 31 + (i + 3)) | 0;
+        else if (ev.official === false) indOffHash = (indOffHash * 31 + (i + 7) * 13) | 0;
+        if (ev.voided) indOffHash = (indOffHash * 31 + (i + 11) * 19) | 0;
+      }
+    }
+    const indCustKeys = Object.keys(indCustomObj);
+    let indCustCount = 0;
+    for (let bi = 0; bi < indCustKeys.length; bi++) {
+      const arr = indCustomObj[indCustKeys[bi]];
+      if (!Array.isArray(arr)) continue;
+      indCustCount += arr.length;
+      for (let ri = 0; ri < arr.length; ri++) {
+        const cr = arr[ri];
+        if (cr && typeof cr.official === 'boolean') {
+          indOffHash = (indOffHash * 31 + (bi + 5) * (cr.official ? 23 : 29) + ri) | 0;
+        }
+      }
+    }
+    const trdHySig = (typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Automotive & Heavy Trading') && typeof computePartyHygieneSig === 'function')
+      ? computePartyHygieneSig('Automotive & Heavy Trading')
+      : '0';
     const sig = [
       SEED._customRev || 0,
+      (SEED && SEED._industryRev) || 0,
       (STATE && STATE._customRev) || 0,
+      (STATE && STATE._indCustomRev) || 0,
       (STATE && STATE._partyHygieneRev) || 0,
+      trdHySig,
+      (STATE && STATE.demoMode) ? 1 : 0,
+      indOffHash,
+      indCustCount,
       fxRate,
       (rec.sales_tickets || []).length,
       (rec.vat_invoices || []).length,
@@ -17221,9 +17407,82 @@
     const salWeak = new WeakMap();
     const salById = new Map();
 
+    // 0. Domain row official overrides map (industryCustomRows base + WF::<bucket>::<id> / <ind>::<table>::<id> edits)
+    const domEditOffMap = new Map();
+    const domOffMap = new Map();
+    const wfEditsUpper = {};
+    Object.keys(indCustomObj).forEach(bkKey => {
+      const arr = indCustomObj[bkKey];
+      if (!Array.isArray(arr)) return;
+      const bkLow = String(bkKey || '').trim().toLowerCase();
+      arr.forEach(cr => {
+        if (!cr || cr.voided || cr._scheduleVoided || typeof cr.official !== 'boolean') return;
+        const cidUp = String(cr.id || cr.code || '').trim().toUpperCase();
+        if (!cidUp) return;
+        if (bkLow) domOffMap.set(`wf:${bkLow}:${cidUp}`, cr.official);
+        if (cr._industry) domOffMap.set(`ind:${String(cr._industry).trim().toLowerCase()}:${cidUp}`, cr.official);
+        domOffMap.set(`id:${cidUp}`, cr.official);
+      });
+    });
+    indEditKeys.forEach(ek => {
+      const ev = indEditsObj[ek];
+      if (!ev || typeof ev !== 'object') return;
+      const parts = ek.split('::');
+      if (parts.length < 3) return;
+      const p0 = String(parts[0] || '').trim();
+      const tailIdUp = String(parts.slice(2).join('::') || '').trim().toUpperCase();
+      if (!tailIdUp) return;
+      if (p0 === 'WF') {
+        const bkUp = String(parts[1] || '').trim().toUpperCase();
+        wfEditsUpper[`WF::${bkUp}::${tailIdUp}`] = ev;
+        if (typeof ev.official === 'boolean') {
+          domEditOffMap.set(`wf:${bkUp.toLowerCase()}:${tailIdUp}`, ev.official);
+          domEditOffMap.set(`id:${tailIdUp}`, ev.official);
+          domOffMap.set(`wf:${bkUp.toLowerCase()}:${tailIdUp}`, ev.official);
+          domOffMap.set(`id:${tailIdUp}`, ev.official);
+        }
+      } else if (typeof ev.official === 'boolean') {
+        const indLow = p0.toLowerCase();
+        const pidUp = String(ev.primaryId || tailIdUp).trim().toUpperCase();
+        domEditOffMap.set(`ind:${indLow}:${pidUp}`, ev.official);
+        domEditOffMap.set(`id:${pidUp}`, ev.official);
+        domOffMap.set(`ind:${indLow}:${pidUp}`, ev.official);
+        domOffMap.set(`id:${pidUp}`, ev.official);
+        const snapTbl = String(ev.domainTblKey || (ev.void_snapshot && ev.void_snapshot.domainTblKey) || '').trim().toLowerCase();
+        if (snapTbl) {
+          domEditOffMap.set(`wf:${snapTbl}:${pidUp}`, ev.official);
+          domOffMap.set(`wf:${snapTbl}:${pidUp}`, ev.official);
+        }
+      }
+    });
+    _domainRowEditOfficialMap = domEditOffMap;
+    _domainRowOfficialMap = domOffMap;
+    const rawDomOv = (r, tk, indHint) => {
+      const ids = _domOverrideCandidateIds(r);
+      const bk = String(tk || '').trim().toLowerCase();
+      const indLow = String(indHint || '').trim().toLowerCase();
+      if (domEditOffMap.size && ids.length) {
+        for (let i = 0; i < ids.length; i++) {
+          const idUp = ids[i];
+          if (bk && domEditOffMap.has(`wf:${bk}:${idUp}`)) return domEditOffMap.get(`wf:${bk}:${idUp}`);
+          if (indLow && domEditOffMap.has(`ind:${indLow}:${idUp}`)) return domEditOffMap.get(`ind:${indLow}:${idUp}`);
+          if (domEditOffMap.has(`id:${idUp}`)) return domEditOffMap.get(`id:${idUp}`);
+        }
+      }
+      if (r && typeof r.official === 'boolean') return r.official;
+      if (!domOffMap.size) return null;
+      for (let i = 0; i < ids.length; i++) {
+        const idUp = ids[i];
+        if (bk && domOffMap.has(`wf:${bk}:${idUp}`)) return domOffMap.get(`wf:${bk}:${idUp}`);
+        if (indLow && domOffMap.has(`ind:${indLow}:${idUp}`)) return domOffMap.get(`ind:${indLow}:${idUp}`);
+        if (domOffMap.has(`id:${idUp}`)) return domOffMap.get(`id:${idUp}`);
+      }
+      return null;
+    };
+
     // 1. Official customers (never promote a $0-VAT customer just because a ticket carries another customer's vat_invoice)
     (rec.customers || []).forEach(c => {
-      if (c && !c.voided && c.official !== false && (c.vat_registered === true || c.vat_registered === 'Yes' || c['VAT Registered'] === 'Yes' || c.iva === true || c.iva === 'Yes')) {
+      if (c && !c.voided && c.official !== false && !_TRD_COMPANIES_NORM.has(_canonTrdCoNorm(c.company)) && (c.vat_registered === true || c.vat_registered === 'Yes' || c['VAT Registered'] === 'Yes' || c.iva === true || c.iva === 'Yes')) {
         const nk = norm(c.name || c.Customer);
         if (nk) cSet.add(nk);
       }
@@ -17277,7 +17536,7 @@
       if (!nk) return;
       const mth = String(x.method || '').trim();
       if (Math.abs(Number(x.vat || 0)) > 0 || /^(IVA|VAT|VAT Dis|Cash VAT Dis)$/i.test(mth)) sSet.add(nk);
-      if (/^Credit$/i.test(mth)) {
+      if (/^Credit$/i.test(mth) && !_TRD_COMPANIES_NORM.has(_canonTrdCoNorm(x.company))) {
         const xAmt = Math.abs(Number(x.total_ttc != null ? x.total_ttc : x.amount || 0));
         creditExpBySupp.set(nk, (creditExpBySupp.get(nk) || 0) + xAmt);
       }
@@ -17310,6 +17569,298 @@
       }
     });
 
+    // 2B. Sibling Trading lookups (company-scoped customers + mixed FIFO + official books + OEM/customs suppliers)
+    const trdLive = (SEED && SEED.industryLive && SEED.industryLive.trading) || {};
+    const trdSalesAll = _pickDomainRawForOfficial(trdLive.salesRows, 'trd_sales', wfEditsUpper);
+    const trdBooksSet = new Set();
+    const trdOffSalesCnt = new Map();
+    const trdNonOffSalesCnt = new Map();
+    const trdOffSalesTtc = new Map();
+    const trdNonOffSalesTtc = new Map();
+    const _rawIsTrdSaleOff = s => {
+      if (!s || s.voided || s.voided_at) return false;
+      const ov = rawDomOv(s, 'trd_sales', 'Automotive & Heavy Trading');
+      if (typeof ov === 'boolean') return ov;
+      return Math.abs(Number(s.vat_usd || 0)) > 0 || /11%|official\s*vat/i.test(String(s.vat_flag || ''));
+    };
+    const _trdHyActive = typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Automotive & Heavy Trading');
+    const _trdCustNorm = (rawCust, coRaw, dIso) => {
+      const raw = String(rawCust || '').trim();
+      if (!raw) return '';
+      const coHint = (typeof canonCompany === 'function' ? canonCompany(coRaw) : '') || String(coRaw || '').trim() || 'Korri Auto';
+      const eff = (_trdHyActive && typeof resolvePartyAtReadForInd === 'function')
+        ? (resolvePartyAtReadForInd('Automotive & Heavy Trading', 'customer', raw, coHint, String(dIso || '').slice(0, 10)) || raw)
+        : raw;
+      return norm(eff);
+    };
+    trdSalesAll.forEach(s => {
+      if (!s || s.is_gap || /^PH-KA-2026-D/i.test(String(s.id || '').trim())) return;
+      const coK = _canonTrdCoNorm(s.company);
+      const bk = String(s.book || '').trim().toUpperCase();
+      const isOff = _rawIsTrdSaleOff(s);
+      if (isOff && coK && bk) trdBooksSet.add(`${coK}|${bk}`);
+      const ck = _trdCustNorm(s.customer, s.company, s.date);
+      if (!coK || !ck) return;
+      const ccK = `${coK}|${ck}`;
+      const ttc = Math.max(0, round2(Number(s.ttc_usd || 0)));
+      if (isOff) {
+        trdOffSalesCnt.set(ccK, (trdOffSalesCnt.get(ccK) || 0) + 1);
+        if (!/^cash$/i.test(String(s.payment_term || ''))) {
+          trdOffSalesTtc.set(ccK, round2((trdOffSalesTtc.get(ccK) || 0) + ttc));
+        }
+      } else {
+        trdNonOffSalesCnt.set(ccK, (trdNonOffSalesCnt.get(ccK) || 0) + 1);
+        if (!/^cash$/i.test(String(s.payment_term || ''))) {
+          trdNonOffSalesTtc.set(ccK, round2((trdNonOffSalesTtc.get(ccK) || 0) + ttc));
+        }
+      }
+    });
+    const trdOffCustSet = new Set();
+    const trdPureNonOffCustSet = new Set();
+    const trdMixedCustSet = new Set();
+    trdOffSalesCnt.forEach((cnt, ccK) => {
+      if (cnt > 0) trdOffCustSet.add(ccK);
+      if ((trdNonOffSalesCnt.get(ccK) || 0) > 0) trdMixedCustSet.add(ccK);
+    });
+    trdNonOffSalesCnt.forEach((cnt, ccK) => {
+      if (cnt > 0 && !(trdOffSalesCnt.get(ccK) > 0)) trdPureNonOffCustSet.add(ccK);
+    });
+    _officialTrdBooks = trdBooksSet;
+    _officialTrdCustByCoSet = trdOffCustSet;
+    _pureNonOffTrdCustByCoSet = trdPureNonOffCustSet;
+    _mixedTrdCustByCoSet = trdMixedCustSet;
+    _offTrdSalesTtcByCoCust = trdOffSalesTtc;
+    _nonOffTrdSalesTtcByCoCust = trdNonOffSalesTtc;
+
+    const trdRcptWeak = new WeakMap();
+    const trdRcptById = new Map();
+    const trdPlainByCoCust = new Map();
+    const trdInhOffByCoCust = new Map();
+    (rec.receipts || []).forEach(r => {
+      if (!r || r.voided) return;
+      const coK = _canonTrdCoNorm(r.company);
+      if (!_TRD_COMPANIES_NORM.has(coK)) return;
+      const ck = _trdCustNorm(r.customer, r.company, r.date);
+      const ccK = `${coK}|${ck}`;
+      const amt = round2(Number(r.amount != null ? r.amount : r.usd_amount || 0));
+      const disc = round2(Number(r.discount != null ? r.discount : r.diff || 0));
+      const tot = round2(amt + disc);
+      const ov = rawDomOv(r, 'receipts', 'Automotive & Heavy Trading');
+      if (ov === false || !ck) {
+        const res = { amount: 0, discount: 0, total: 0, included: false };
+        trdRcptWeak.set(r, res);
+        if (r.id) trdRcptById.set(String(r.id), res);
+        return;
+      }
+      const mth = String(r.method || '').trim();
+      const isVatMth = /^(?:IVA|VAT|VATRent)$/i.test(mth) || Boolean(r.vat_invoice);
+      if (ov === true || isVatMth) {
+        const res = { amount: amt, discount: disc, total: tot, included: true };
+        trdRcptWeak.set(r, res);
+        if (r.id) trdRcptById.set(String(r.id), res);
+        if (trdMixedCustSet.has(ccK) && tot > 0) {
+          trdInhOffByCoCust.set(ccK, round2((trdInhOffByCoCust.get(ccK) || 0) + tot));
+        }
+        return;
+      }
+      if (!trdOffCustSet.has(ccK)) {
+        const res = { amount: 0, discount: 0, total: 0, included: false };
+        trdRcptWeak.set(r, res);
+        if (r.id) trdRcptById.set(String(r.id), res);
+        return;
+      }
+      if (!trdMixedCustSet.has(ccK)) {
+        const res = { amount: amt, discount: disc, total: tot, included: true };
+        trdRcptWeak.set(r, res);
+        if (r.id) trdRcptById.set(String(r.id), res);
+        return;
+      }
+      if (tot > 0.0001) {
+        if (!trdPlainByCoCust.has(ccK)) trdPlainByCoCust.set(ccK, []);
+        trdPlainByCoCust.get(ccK).push(r);
+      } else {
+        const res = { amount: amt, discount: disc, total: tot, included: Math.abs(tot) > 0.0001 };
+        trdRcptWeak.set(r, res);
+        if (r.id) trdRcptById.set(String(r.id), res);
+      }
+    });
+    trdPlainByCoCust.forEach((rows, ccK) => {
+      rows.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+      let rem = Math.max(0, round2((trdOffSalesTtc.get(ccK) || 0) - (trdInhOffByCoCust.get(ccK) || 0)));
+      rows.forEach(r => {
+        const amt = round2(Number(r.amount != null ? r.amount : r.usd_amount || 0));
+        const disc = round2(Number(r.discount != null ? r.discount : r.diff || 0));
+        const tot = round2(amt + disc);
+        if (rem <= 0.0001 || tot <= 0.0001) {
+          const res = { amount: 0, discount: 0, total: 0, included: false };
+          trdRcptWeak.set(r, res);
+          if (r.id) trdRcptById.set(String(r.id), res);
+          return;
+        }
+        const alloc = round2(Math.min(tot, rem));
+        rem = round2(Math.max(0, rem - alloc));
+        const ratio = tot > 0 ? alloc / tot : 0;
+        const aAmt = round2(amt * ratio);
+        const aDisc = round2(alloc - aAmt);
+        const res = { amount: aAmt, discount: aDisc, total: alloc, included: alloc > 0.0001 };
+        trdRcptWeak.set(r, res);
+        if (r.id) trdRcptById.set(String(r.id), res);
+      });
+    });
+    _trdReceiptAllocWeak = trdRcptWeak;
+    _trdReceiptAllocById = trdRcptById;
+    _trdInhOffRctByCoCust = trdInhOffByCoCust;
+
+    const trdOffSuppSet = new Set();
+    _pickDomainRawForOfficial(trdLive.importRows, 'trd_purchases', wfEditsUpper).forEach(im => {
+      const coK = _canonTrdCoNorm(im.company);
+      if (!coK) return;
+      [im.supplier, im.exporter, im.vendor, im.freight_vendor].forEach(spNm => {
+        const sk = norm(spNm);
+        if (sk) trdOffSuppSet.add(`${coK}|${sk}`);
+      });
+    });
+    _pickDomainRawForOfficial(trdLive.landedRows, 'trd_landed', wfEditsUpper).forEach(lc => {
+      const coK = _canonTrdCoNorm(lc.company);
+      if (!coK) return;
+      [lc.customs_broker, lc.clearing_agent, lc.freight_vendor, lc.supplier].forEach(spNm => {
+        const sk = norm(spNm);
+        if (sk) trdOffSuppSet.add(`${coK}|${sk}`);
+      });
+    });
+    (rec.expenses || []).forEach(ex => {
+      if (!ex || ex.voided || ex.official === false) return;
+      const coK = _canonTrdCoNorm(ex.company);
+      if (!_TRD_COMPANIES_NORM.has(coK)) return;
+      const sk = norm(ex.supplier);
+      if (!sk) return;
+      if (ex.official === true || Math.abs(Number(ex.vat || 0)) > 0 || _RE_STATUTORY_EXP_SUP_RX.test(String(ex.supplier || '').trim())) {
+        trdOffSuppSet.add(`${coK}|${sk}`);
+      }
+    });
+    _officialTrdSuppByCoSet = trdOffSuppSet;
+
+    // 2C. Sibling Real Estate lookups (Properties excluded; 4235 11% VAT leases/invoices & post-VAT receipts)
+    const reLive = (SEED && SEED.industryLive && SEED.industryLive.realestate) || {};
+    const reTenantsSet = new Set();
+    const reNonOffUnitCodes = new Set();
+    const reMinVatInvDate = new Map();
+    const reOffInvTtcByCoTen = new Map();
+    const reNonOffPostInvSet = new Set();
+    const reRctOfficialMap = new Map();
+    _pickDomainRawForOfficial(reLive.leases, 're_leases', wfEditsUpper).forEach(l => {
+      const ov = rawDomOv(l, 're_leases', 'Real Estate & Property');
+      const coRaw = l.company || '';
+      const coK = norm(coRaw);
+      const tK = norm(l.tenant);
+      const uK = norm(l.unit_code || l.code || l.unit);
+      if (ov === false || isRePropertiesEntity(coRaw)) {
+        if (coK && uK) reNonOffUnitCodes.add(`${coK}|${uK}`);
+        return;
+      }
+      const isOffLease = ov === true || Number(l.vat_rate || 0) > 0;
+      if (isOffLease) {
+        if (coK && tK) reTenantsSet.add(`${coK}|${tK}`);
+      } else if (coK && uK) {
+        reNonOffUnitCodes.add(`${coK}|${uK}`);
+      }
+    });
+    const reInvoicesAll = _pickDomainRawForOfficial(reLive.invoices, 're_invoicing', wfEditsUpper);
+    reInvoicesAll.forEach(inv => {
+      const ov = rawDomOv(inv, 're_invoicing', 'Real Estate & Property');
+      const coRaw = inv.company || '';
+      const coK = norm(coRaw);
+      if (ov === false || isRePropertiesEntity(coRaw)) return;
+      const dt = String(inv.date || '').slice(0, 10);
+      const isOffInv = ov === true || Math.abs(Number(inv.vat_usd || 0)) > 0 || Number(inv.vat_seq_no || 0) > 0;
+      const tK = norm(inv.tenant);
+      if (isOffInv) {
+        if (coK && tK) reTenantsSet.add(`${coK}|${tK}`);
+        if (coK && /^\d{4}-\d{2}-\d{2}$/.test(dt)) {
+          const prev = reMinVatInvDate.get(coK);
+          if (!prev || dt < prev) reMinVatInvDate.set(coK, dt);
+        }
+        if (coK && tK) {
+          const ttc = Math.max(0, round2(Number(inv.amount_ttc_usd != null ? inv.amount_ttc_usd : inv.ttc_usd || 0)));
+          reOffInvTtcByCoTen.set(`${coK}|${tK}`, round2((reOffInvTtcByCoTen.get(`${coK}|${tK}`) || 0) + ttc));
+        }
+      }
+    });
+    reInvoicesAll.forEach(inv => {
+      const ov = rawDomOv(inv, 're_invoicing', 'Real Estate & Property');
+      const coK = norm(inv.company || '');
+      const tK = norm(inv.tenant);
+      if (!coK || !tK || isRePropertiesEntity(inv.company)) return;
+      const isOffInv = ov === true || (ov !== false && (Math.abs(Number(inv.vat_usd || 0)) > 0 || Number(inv.vat_seq_no || 0) > 0));
+      const dt = String(inv.date || '').slice(0, 10);
+      const minD = reMinVatInvDate.get(coK) || '';
+      if (!isOffInv && minD && dt >= minD) reNonOffPostInvSet.add(`${coK}|${tK}`);
+    });
+    const reReceiptsAll = _pickDomainRawForOfficial(reLive.receipts, 're_receipts', wfEditsUpper);
+    const rePlainByCoTen = new Map();
+    const reDirectOffByCoTen = new Map();
+    reReceiptsAll.forEach(rc => {
+      const idStr = String(rc.receipt_no || rc.id || '').trim();
+      const ov = rawDomOv(rc, 're_receipts', 'Real Estate & Property');
+      const gross = round2(Number(rc.gross_usd != null ? rc.gross_usd : (rc.amount_usd || 0)));
+      const alloc = round2(Number(rc.allocated_inv_usd || 0));
+      if (ov === true) {
+        reRctOfficialMap.set(idStr, { include: true, gross_usd: gross, allocated_inv_usd: alloc });
+        const ct = `${norm(rc.company || '')}|${norm(rc.tenant)}`;
+        reDirectOffByCoTen.set(ct, round2((reDirectOffByCoTen.get(ct) || 0) + alloc));
+        return;
+      }
+      if (ov === false || isRePropertiesEntity(rc.company)) {
+        reRctOfficialMap.set(idStr, { include: false, gross_usd: 0, allocated_inv_usd: 0 });
+        return;
+      }
+      const coK = norm(rc.company || '');
+      const tK = norm(rc.tenant);
+      const ct = `${coK}|${tK}`;
+      if (!tK || !reTenantsSet.has(ct)) {
+        reRctOfficialMap.set(idStr, { include: false, gross_usd: 0, allocated_inv_usd: 0 });
+        return;
+      }
+      const minD = reMinVatInvDate.get(coK) || '';
+      const dt = String(rc.date || '').slice(0, 10);
+      if (minD && dt && dt < minD) {
+        reRctOfficialMap.set(idStr, { include: false, gross_usd: 0, allocated_inv_usd: 0 });
+        return;
+      }
+      if (!reNonOffPostInvSet.has(ct)) {
+        reRctOfficialMap.set(idStr, { include: true, gross_usd: gross, allocated_inv_usd: alloc });
+        return;
+      }
+      if (!rePlainByCoTen.has(ct)) rePlainByCoTen.set(ct, []);
+      rePlainByCoTen.get(ct).push(rc);
+    });
+    rePlainByCoTen.forEach((rows, ct) => {
+      rows.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.id || '').localeCompare(String(b.id || '')));
+      let rem = Math.max(0, round2((reOffInvTtcByCoTen.get(ct) || 0) - (reDirectOffByCoTen.get(ct) || 0)));
+      rows.forEach(rc => {
+        const idStr = String(rc.receipt_no || rc.id || '').trim();
+        const gross = round2(Number(rc.gross_usd != null ? rc.gross_usd : (rc.amount_usd || 0)));
+        const alloc = round2(Number(rc.allocated_inv_usd || 0));
+        const baseAmt = alloc > 0 ? alloc : gross;
+        if (rem <= 0.005 || baseAmt <= 0.005) {
+          reRctOfficialMap.set(idStr, { include: false, gross_usd: 0, allocated_inv_usd: 0 });
+          return;
+        }
+        const take = round2(Math.min(baseAmt, rem));
+        rem = round2(Math.max(0, rem - take));
+        const ratio = baseAmt > 0 ? take / baseAmt : 0;
+        reRctOfficialMap.set(idStr, {
+          include: take > 0.005,
+          gross_usd: round2(gross * ratio),
+          allocated_inv_usd: round2(alloc * ratio)
+        });
+      });
+    });
+    _officialReTenantsByCoSet = reTenantsSet;
+    _nonOfficialReUnitCodesByCoSet = reNonOffUnitCodes;
+    _reMinVatInvDateByCo = reMinVatInvDate;
+    _reReceiptOfficialById = reRctOfficialMap;
+
     // 3. Mixed-customer FIFO receipt allocations (per company + customer)
     const offCustCr = new Map();
     const nonOffCustCr = new Map();
@@ -17337,8 +17888,9 @@
     const rcptPlainByCust = new Map();
     (rec.receipts || []).forEach(r => {
       if (!r || r.voided) return;
-      const ck = norm(r.customer);
       const coK = norm(r.company || '');
+      if (_TRD_COMPANIES_NORM.has(coK)) return;
+      const ck = norm(r.customer);
       const ccKey = `${coK}|${ck}`;
       const amt = Number(r.amount != null ? r.amount : r.usd_amount || 0);
       const disc = Number(r.discount != null ? r.discount : r.diff || 0);
@@ -17425,6 +17977,10 @@
     const isExpOfficialRow = x => {
       if (!x || x.voided || x.official === false) return false;
       if (x.official === true) return true;
+      const coK = _canonTrdCoNorm(x.company);
+      if (_TRD_COMPANIES_NORM.has(coK)) {
+        return Math.abs(Number(x.vat || 0)) > 0 || _RE_STATUTORY_EXP_SUP_RX.test(String(x.supplier || '').trim());
+      }
       const mth = String(x.method || '').trim();
       if (Math.abs(Number(x.vat || 0)) > 0 || /^(IVA|VAT|VAT Dis|Cash VAT Dis)$/i.test(mth)) return true;
       const nk = norm(x.supplier);
@@ -17505,6 +18061,16 @@
       const apSettle = typeof isApSettlingSettlement === 'function' ? isApSettlingSettlement(sp) : true;
       if (sp.official === false || !sk) {
         const res = { amount: 0, discount: 0, total: 0, included: false };
+        setlWeak.set(sp, res);
+        if (sp.id) setlById.set(String(sp.id), res);
+        return;
+      }
+      if (_TRD_COMPANIES_NORM.has(_canonTrdCoNorm(sp.company))) {
+        const trdKey = `${_canonTrdCoNorm(sp.company)}|${sk}`;
+        const incTrdSetl = sp.official === true || isVatMth || linkedOffExp || trdOffSuppSet.has(trdKey) || _TRD_STATUTORY_SETL_SUP_RX.test(String(sp.supplier || '').trim());
+        const res = incTrdSetl
+          ? { amount: amt, discount: disc, total: tot, included: true }
+          : { amount: 0, discount: 0, total: 0, included: false };
         setlWeak.set(sp, res);
         if (sp.id) setlById.set(String(sp.id), res);
         return;
@@ -17764,9 +18330,20 @@
     const disc = round2(Number(r.discount != null ? r.discount : r.diff || 0));
     const tot = round2(amt + disc);
     if (!offScope) return { amount: amt, discount: disc, total: tot, included: true };
-    if (r.official === false) return { amount: 0, discount: 0, total: 0, included: false };
-    if (r.official === true) return { amount: amt, discount: disc, total: tot, included: true };
+    const ov = resolveDomainRowOfficialOverride(r, 'receipts');
+    if (ov === false) return { amount: 0, discount: 0, total: 0, included: false };
+    if (ov === true) return { amount: amt, discount: disc, total: tot, included: true };
     ensureOfficialLookups();
+    const trdCoK = _canonTrdCoNorm(r.company);
+    if (_TRD_COMPANIES_NORM.has(trdCoK)) {
+      const trdHit = _trdReceiptAllocWeak.get(r) || (r.id ? _trdReceiptAllocById.get(String(r.id)) : null);
+      if (trdHit) return trdHit;
+      const mthT = String(r.method || '').trim();
+      if (/^(?:IVA|VAT|VATRent)$/i.test(mthT) || Boolean(r.vat_invoice)) return { amount: amt, discount: disc, total: tot, included: true };
+      const ccK = `${trdCoK}|${norm(r.customer)}`;
+      if (_officialTrdCustByCoSet.has(ccK) && !_mixedTrdCustByCoSet.has(ccK)) return { amount: amt, discount: disc, total: tot, included: true };
+      return { amount: 0, discount: 0, total: 0, included: false };
+    }
     const hit = _officialReceiptAllocWeak.get(r) || (r.id ? _officialReceiptAllocById.get(String(r.id)) : null);
     if (hit) return hit;
     const mth = String(r.method || '').trim();
@@ -17783,14 +18360,20 @@
     const disc = round2(sp.discount != null ? Number(sp.discount || 0) : Number(sp.diff || 0));
     const tot = round2(amt + disc);
     if (!offScope) return { amount: amt, discount: disc, total: tot, included: true };
-    if (sp.official === false) return { amount: 0, discount: 0, total: 0, included: false };
-    if (sp.official === true) return { amount: amt, discount: disc, total: tot, included: true };
+    const ov = resolveDomainRowOfficialOverride(sp, 'settlements');
+    if (ov === false) return { amount: 0, discount: 0, total: 0, included: false };
+    if (ov === true) return { amount: amt, discount: disc, total: tot, included: true };
     ensureOfficialLookups();
     const hit = _officialSettlementAllocWeak.get(sp) || (sp.id ? _officialSettlementAllocById.get(String(sp.id)) : null);
     if (hit) return hit;
     const mth = String(sp.method || '').trim();
     if (/^(?:VAT|VATConfig|IVA)$/i.test(mth) || Boolean(sp.vat_invoice)) return { amount: amt, discount: disc, total: tot, included: true };
+    const trdCoK = _canonTrdCoNorm(sp.company);
     const sk = norm(sp.supplier);
+    if (_TRD_COMPANIES_NORM.has(trdCoK)) {
+      const inc = Boolean(sk && (_officialTrdSuppByCoSet.has(`${trdCoK}|${sk}`) || _TRD_STATUTORY_SETL_SUP_RX.test(String(sp.supplier || '').trim())));
+      return inc ? { amount: amt, discount: disc, total: tot, included: true } : { amount: 0, discount: 0, total: 0, included: false };
+    }
     const csKey = `${norm(sp.company || '')}|${sk}`;
     if (sk && _officialSuppSet.has(sk) && !_mixedSuppSet.has(csKey) && !_mixedSuppSet.has(sk)) return { amount: amt, discount: disc, total: tot, included: true };
     return { amount: 0, discount: 0, total: 0, included: false };
@@ -17842,12 +18425,13 @@
     const wk = list ? _recordArrayKeyWeak.get(list) : '';
     if (wk) return wk;
     if (!r || typeof r !== 'object') return '';
+    if (r._customBucket) return String(r._customBucket);
     if ('sale_type' in r && ('total_ttc' in r || 'trans_price' in r)) return 'sales_tickets';
     if ('invoice_no' in r && 'vat_amount' in r) return 'vat_invoices';
     if ('customer' in r && ('record_ticket' in r || 'vat_invoice' in r || ('amount' in r && !('sale_type' in r)))) return 'receipts';
     if ('site_owner' in r || 'trans_cost' in r) return 'raw_purchases';
     if ('payable_leg' in r || 'raw_ticket' in r || 'expense_record' in r) return 'settlements';
-    if ('frequency' in r && 'start_date' in r) return 'recurring_expenses';
+    if ('frequency' in r && 'start_date' in r && !('tenant' in r)) return 'recurring_expenses';
     if ('category' in r && 'subcategory' in r) return 'expenses';
     if ('salary_usd' in r && ('staff' in r || 'daily_rate' in r || 'reimbursement' in r)) return 'employments';
     if ('nssf_no' in r || 'work_permit_no' in r || 'residency_no' in r || ('id_doc_kind' in r && 'name' in r) || ('default_equipment' in r && 'name' in r && !('plate_no' in r))) return 'staff_members';
@@ -17870,40 +18454,202 @@
     'companies', 'products', 'uoms', 'sites', 'regions', 'equipment', 'drivers',
     'price_rules', 'company_drivers', 'staff_roles', 'staff_assignments', 'work_shifts',
     'fuel_intakes', 'fuel_malfunctions', 'expense_items', 'warehouse_movements',
-    'equipment_repairs', 'repair_items', 'equipment_oil_logs', 'fixed_assets', 'ledger'
+    'equipment_repairs', 'repair_items', 'equipment_oil_logs', 'fixed_assets', 'ledger',
+    'hsp_pos', 'hsp_memberships', 'hsp_stock', 'hsp_menu', 'hsp_energy', 'hsp_tariffs',
+    'trd_purchases', 'trd_imports', 'trd_landed', 'trd_grn', 'trd_trucks', 'trd_stock',
+    'trd_parts', 'trd_movements', 'trd_targets', 'trd_warranty', 'trd_recon',
+    'ins_billing', 'ins_remittances', 'ins_statements', 'ins_claims', 'ins_items',
+    'ins_renewals', 'ins_catalogue', 'ins_agreements',
+    'hld_entities', 'hld_consolidation', 'hld_assets'
+  ]);
+  const _OFFICIAL_EXCLUDED_SIBLING_TABLES = new Set([
+    'hsp_partners', 'trd_transfers', 'hld_interactions', 'hld_extended',
+    'hld_partners', 'hld_distributions'
   ]);
   function isOfficialRecord(r, tk) {
     if (!r) return false;
-    if (r.official === false) return false;
-    if (r.official === true) return true;
-    if (tk === 'sales_tickets') return isSalesTicketInOfficialBooks(r);
-    if (tk === 'vat_invoices') return Number(r.net_amount || 0) > 0 || Number(r.vat_amount || 0) > 0 || Number(r.total_ttc || 0) > 0 || Number(r.tickets_count || 0) > 0;
-    if (tk === 'receipts') return officialReceiptAmounts(r, true).included;
-    if (tk === 'expenses') {
+    const effTk = String(tk || '').trim().toLowerCase();
+    const domOv = resolveDomainRowOfficialOverride(r, effTk);
+    if (typeof domOv === 'boolean') return domOv;
+    if (effTk === 'sales_tickets') return isSalesTicketInOfficialBooks(r);
+    if (effTk === 'vat_invoices') return Number(r.net_amount || 0) > 0 || Number(r.vat_amount || 0) > 0 || Number(r.total_ttc || 0) > 0 || Number(r.tickets_count || 0) > 0;
+    if (effTk === 'receipts') return officialReceiptAmounts(r, true).included;
+    if (effTk === 'expenses') {
+      const trdCoK = _canonTrdCoNorm(r.company);
+      if (_TRD_COMPANIES_NORM.has(trdCoK)) {
+        return Math.abs(Number(r.vat || 0)) > 0 || _RE_STATUTORY_EXP_SUP_RX.test(String(r.supplier || '').trim());
+      }
       if (Math.abs(Number(r.vat || 0)) > 0 || /^(IVA|VAT|VAT Dis|Cash VAT Dis)$/i.test(String(r.method || '').trim())) return true;
       const nk = norm(r.supplier);
       if (nk && (ensureOfficialLookups(), _pureVatCreditSuppSet.has(nk)) && /^Credit$/i.test(String(r.method || '').trim())) return true;
       const inv = String(r.invoice || r.reference || '').trim();
       return Boolean(inv && inv !== '-' && isOfficialSupplierName(r.supplier));
     }
-    if (tk === 'recurring_expenses') return Boolean(!r.supplier || isOfficialSupplierName(r.supplier));
-    if (tk === 'raw_purchases') return Boolean(isOfficialSupplierName(r.site_owner) || isOfficialSupplierName(r.truck_owner));
-    if (tk === 'settlements') return officialSettlementAmounts(r, true).included;
-    if (tk === 'customers') return Boolean(r.vat_registered === true || r.vat_registered === 'Yes' || r.iva === true || r.iva === 'Yes' || isOfficialCustomerName(r.name || r.Customer));
-    if (tk === 'suppliers') return Boolean(r.iva === true || r.iva === 'Yes' || r.IVA === 'Yes' || isOfficialSupplierName(r.name || r.Supplier));
-    if (tk === 'staff_members') return isOfficialStaffMember(r, r.company);
-    if (tk === 'employments') return isOfficialEmploymentContract(r);
-    if (tk === 'salaries') return officialSalaryAmounts(r, true).included;
-    if (tk === 'attendance') {
+    if (effTk === 'recurring_expenses') return Boolean(!r.supplier || isOfficialSupplierName(r.supplier));
+    if (effTk === 'raw_purchases') return Boolean(isOfficialSupplierName(r.site_owner) || isOfficialSupplierName(r.truck_owner));
+    if (effTk === 'settlements') return officialSettlementAmounts(r, true).included;
+    if (effTk === 'customers') return Boolean(r.vat_registered === true || r.vat_registered === 'Yes' || r.iva === true || r.iva === 'Yes' || isOfficialCustomerName(r.name || r.Customer));
+    if (effTk === 'suppliers') return Boolean(r.iva === true || r.iva === 'Yes' || r.IVA === 'Yes' || isOfficialSupplierName(r.name || r.Supplier));
+    if (effTk === 'staff_members') return isOfficialStaffMember(r, r.company);
+    if (effTk === 'employments') return isOfficialEmploymentContract(r);
+    if (effTk === 'salaries') return officialSalaryAmounts(r, true).included;
+    if (effTk === 'attendance') {
       if (/extra\s*(usd|lbp)/i.test(String(r.type || r.status || ''))) return false;
       return isOfficialStaffMember({ name: r.staff || r.worker, company: r.company }, r.company);
     }
-    if (tk === 'freelance_entries' || tk === 'freelance_payments' || tk === 'logistics_allowances') return false;
-    if (tk === 'external_movements' || tk === 'jv_distributions' || tk === 'jv_partnerships' || tk === 'conversions') return false;
-    if (tk === 'loans') return Boolean(r.official_facility === true && /borrows/i.test(String(r.direction || '')));
-    if (tk === 'loan_settlements') return isOfficialLoanSettlement(r);
-    if (_OFFICIAL_ALLOWED_MASTER_TABLES.has(tk)) return true;
+    if (effTk === 'freelance_entries' || effTk === 'freelance_payments' || effTk === 'logistics_allowances') return false;
+    if (effTk === 'external_movements' || effTk === 'jv_distributions' || effTk === 'jv_partnerships' || effTk === 'conversions') return false;
+    if (effTk === 'loans') return Boolean(r.official_facility === true && /borrows/i.test(String(r.direction || '')));
+    if (effTk === 'loan_settlements') return isOfficialLoanSettlement(r);
+    // Sibling Hospitality domain rules
+    if (effTk === 'hsp_revenue') return Math.abs(Number(r.vat_usd ?? r.vat ?? 0)) > 0;
+    if (effTk === 'hsp_vat') return Math.abs(Number(r.vat_usd ?? r.vat ?? 0)) > 0 || /^(Output VAT|Input VAT)$/i.test(String(r.direction || '').trim());
+    if (effTk === 'hsp_maint' || effTk === 'hsp_maintenance') return Boolean(r.vendor && isOfficialSupplierName(r.vendor));
+    // Sibling Trading domain rules
+    if (effTk === 'trd_sales') return isOfficialTrdSaleRow(r);
+    if (effTk === 'trd_receivables' || effTk === 'trd_receipts') {
+      ensureOfficialLookups();
+      const ccK = `${_canonTrdCoNorm(r.company)}|${norm(r.customer)}`;
+      return _officialTrdCustByCoSet.has(ccK);
+    }
+    // Sibling Real Estate domain rules (Properties excluded; 4235 11% VAT only)
+    if (effTk.startsWith('re_')) {
+      if (isRePropertiesEntity(r.company)) return false;
+      if (effTk === 're_properties' || effTk === 're_valuations' || effTk === 're_ownership') return true;
+      if (effTk === 're_leases') return Number(r.vat_rate || 0) > 0;
+      if (effTk === 're_invoicing') return Math.abs(Number(r.vat_usd || 0)) > 0 || Number(r.vat_seq_no || 0) > 0;
+      if (effTk === 're_receipts') {
+        ensureOfficialLookups();
+        const idStr = String(r.receipt_no || r.id || '').trim();
+        const hit = idStr ? _reReceiptOfficialById.get(idStr) : null;
+        if (hit) return Boolean(hit.include);
+        const coK = norm(r.company || '');
+        const tK = norm(r.tenant);
+        if (!tK || !_officialReTenantsByCoSet.has(`${coK}|${tK}`)) return false;
+        const minD = _reMinVatInvDateByCo.get(coK) || '';
+        const dt = String(r.date || '').slice(0, 10);
+        return !(minD && dt && dt < minD);
+      }
+      if (effTk === 're_units') {
+        ensureOfficialLookups();
+        const coK = norm(r.company || '');
+        const uK = norm(r.unit_code || r.code || r.unit);
+        if (coK && uK && _nonOfficialReUnitCodesByCoSet.has(`${coK}|${uK}`)) return false;
+        const tRaw = String(r.tenant || '').trim();
+        if (tRaw && !/vacant|available/i.test(tRaw)) return _officialReTenantsByCoSet.has(`${coK}|${norm(tRaw)}`);
+        return true;
+      }
+      if (effTk === 're_workorders') return Math.abs(Number(r.vat_usd || 0)) > 0 || Boolean(r.contractor && isOfficialSupplierName(r.contractor));
+      if (effTk === 're_recharges') {
+        ensureOfficialLookups();
+        const coK = norm(r.company || '');
+        const tK = norm(r.tenant);
+        return Boolean(tK && _officialReTenantsByCoSet.has(`${coK}|${tK}`) && Math.abs(Number(r.vat_usd || 0)) > 0);
+      }
+      if (effTk === 're_sales' || effTk === 're_instalments') return Math.abs(Number(r.vat_usd || 0)) > 0 || Boolean(r.deed_no || r.official_deed);
+      return false;
+    }
+    // Sibling Insurance domain rules
+    if (effTk === 'ins_policies') return !/^quote$/i.test(String(r.status || '').trim());
+    // Sibling Holding domain rules
+    if (effTk === 'hld_loans' || effTk === 'hld_loan_accruals') return Boolean(r.official_facility === true);
+    if (_OFFICIAL_EXCLUDED_SIBLING_TABLES.has(effTk)) return false;
+    if (_OFFICIAL_ALLOWED_MASTER_TABLES.has(effTk)) return true;
     return false;
+  }
+  function officialReReceiptAdjusted(rc) {
+    if (!rc) return rc;
+    const ov = resolveDomainRowOfficialOverride(rc, 're_receipts', 'Real Estate & Property');
+    if (ov === true) return rc;
+    ensureOfficialLookups();
+    const idStr = String(rc.receipt_no || rc.id || '').trim();
+    const hit = idStr ? _reReceiptOfficialById.get(idStr) : null;
+    if (!hit) return rc;
+    const origGross = round2(Number(rc.gross_usd != null ? rc.gross_usd : (rc.amount_usd || 0)));
+    const origAlloc = round2(Number(rc.allocated_inv_usd || 0));
+    if (Math.abs(hit.gross_usd - origGross) <= 0.005 && Math.abs(hit.allocated_inv_usd - origAlloc) <= 0.005) return rc;
+    return Object.assign({}, rc, {
+      gross_usd: hit.gross_usd,
+      amount_usd: hit.gross_usd,
+      allocated_inv_usd: hit.allocated_inv_usd,
+      unallocated_adv_usd: Math.max(0, round2(hit.gross_usd - hit.allocated_inv_usd - Number(rc.deposit_gl4196_usd || 0)))
+    });
+  }
+  function isDomainRowVisibleInOfficialBooks(ind, domTblKey, rawCells, rowId, rowCo) {
+    if (!isOfficialScopeActive()) return true;
+    const idUp = String(rowId || '').trim().toUpperCase();
+    const ov = resolveDomainRowOfficialOverride({ id: rowId, _customBucket: domTblKey, _industry: ind, company: rowCo }, domTblKey, ind);
+    if (typeof ov === 'boolean') return ov;
+    const normCo = _canonTrdCoNorm(rowCo);
+    if (normCo === 'properties') return false;
+    const key = String(domTblKey || '').trim().toLowerCase();
+    if (ind === 'Holding & Treasury') {
+      if (key === 'external_movements' || key === 'hld_extended') {
+        const extPool = ((SEED && SEED.records && SEED.records.external_movements) || [])
+          .concat((STATE && STATE.customRecords && STATE.customRecords.external_movements) || []);
+        const hit = idUp ? extPool.find(r => r && !r.voided && String(r.id || r.name || '').trim().toUpperCase() === idUp) : null;
+        return hit ? isOfficialRecord(hit, 'external_movements') : false;
+      }
+      if (key === 'hld_interactions' && typeof computeIntercompanyInteractions === 'function') {
+        const ic = computeIntercompanyInteractions({ ignoreSearch: true, ignorePeriod: true });
+        if (idUp && Array.isArray(ic && ic.legs) && ic.legs.length) {
+          return ic.legs.some(l => l && String(l.id || '').trim().toUpperCase() === idUp);
+        }
+        return false;
+      }
+      if ((key === 'hld_loans' || key === 'hld_loan_accruals') && typeof computeHoldingSchedules === 'function') {
+        const hs = computeHoldingSchedules({ ignorePeriod: true });
+        const pool = key === 'hld_loans' ? hs.facilitySchedules : hs.loanAccruals;
+        if (Array.isArray(pool)) return pool.some(r => r && String(r.id || '').trim().toUpperCase() === idUp);
+      }
+      if (key === 'hld_entities' || key === 'hld_consolidation') return true;
+      return false;
+    }
+    if (_OFFICIAL_EXCLUDED_SIBLING_TABLES.has(key)) return false;
+    if (ind === 'Hospitality & Resorts' && typeof computeHospitalityOperations === 'function') {
+      const hsp = computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true, company: 'industry:Hospitality & Resorts' });
+      const pool = key === 'hsp_revenue' ? hsp.venueRows
+        : (key === 'hsp_memberships' ? hsp.membershipRows
+        : (key === 'hsp_tariffs' ? hsp.tariffRows
+        : (key === 'hsp_stock' ? hsp.stockRows
+        : (key === 'hsp_energy' ? hsp.energyRows : (key === 'hsp_pos' ? hsp.posRows : (key === 'hsp_maint' || key === 'hsp_maintenance' ? hsp.maintRows : null))))));
+      if (Array.isArray(pool)) return pool.some(r => r && String(r.id || '').trim().toUpperCase() === idUp);
+    } else if (ind === 'Automotive & Heavy Trading' && typeof computeTradingOperations === 'function') {
+      const trd = computeTradingOperations({ ignoreSearch: true, ignorePeriod: true, company: 'industry:Automotive & Heavy Trading' });
+      const pool = key === 'trd_sales' ? (trd.allSalesRows || trd.salesRows)
+        : (key === 'trd_receivables' ? trd.receivableRows
+        : (key === 'trd_targets' ? trd.targetRows
+        : (key === 'trd_purchases' || key === 'trd_imports' ? trd.importRows
+        : (key === 'trd_landed' ? trd.landedRows
+        : (key === 'trd_grn' ? trd.grnRows
+        : (key === 'trd_trucks' || key === 'trd_showroom' ? trd.serialUnits
+        : (key === 'trd_stock' || key === 'trd_parts' ? trd.stockRows
+        : (key === 'trd_warranty' ? trd.warrantyRows : null))))))));
+      if (Array.isArray(pool)) return pool.some(r => r && String(r.id || r.code || '').trim().toUpperCase() === idUp);
+    } else if (ind === 'Real Estate & Property' && typeof computeRealEstateOperations === 'function') {
+      const re = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true, company: 'industry:Real Estate & Property' });
+      const pool = key === 're_properties' ? re.properties
+        : (key === 're_units' ? re.units
+        : (key === 're_leases' ? re.leases
+        : (key === 're_invoicing' ? re.invoices
+        : (key === 're_receipts' ? re.receipts
+        : (key === 're_sales' ? re.sales
+        : (key === 're_instalments' ? re.instalments
+        : (key === 're_workorders' || key === 're_maintenance' ? re.workorders
+        : (key === 're_recharges' ? re.recharges : null))))))));
+      if (Array.isArray(pool)) return pool.some(r => r && String(r.id || r.code || '').trim().toUpperCase() === idUp);
+    } else if (ind === 'Insurance & Brokerage' && typeof computeInsuranceOperations === 'function') {
+      const ins = computeInsuranceOperations({ ignoreSearch: true, ignorePeriod: true });
+      const pool = key === 'ins_policies' ? ins.policies
+        : (key === 'ins_renewals' ? ins.renewals
+        : (key === 'ins_billing' ? ins.billing
+        : (key === 'ins_remittances' ? ins.remittances
+        : (key === 'ins_statements' ? ins.statements
+        : (key === 'ins_claims' ? ins.claims
+        : (key === 'ins_agreements' ? ins.agreements : null))))));
+      if (Array.isArray(pool)) return pool.some(r => r && String(r.id || r.policy_no || '').trim().toUpperCase() === idUp);
+    }
+    return true;
   }
   function userFaceSamples(u) {
     if (!u) return [];
@@ -19769,7 +20515,8 @@
       tabs: [
         { view: 'trd_purchases', label: 'Import Files & Backorders', icon: 'trd_purchases' },
         { view: 'trd_landed', label: 'Landed Cost Allocations', icon: 'trd_landed', badgeFn: u => getTradingImportsExceptionBadge(u) },
-        { view: 'trd_grn', label: 'Goods Receipts & Lines', icon: 'trd_grn' }
+        { view: 'trd_grn', label: 'Goods Receipts & Lines', icon: 'trd_grn' },
+        { view: 'trd_partners', label: 'Partners, Loans & Commitments', icon: 'hld_partners' }
       ]
     },
     {
@@ -20110,6 +20857,10 @@
     if (view === 'hsp_energy' || view === 'hsp_maint') return canViewViewBaseline('fleet', u) || canViewViewBaseline('expenses', u);
     if (view === 'trd_sales' || view === 'trd_receivables' || view === 'trd_targets') return canViewViewBaseline('sales', u) || canViewViewBaseline('overview', u);
     if (view === 'trd_purchases' || view === 'trd_landed' || view === 'trd_grn') return canViewViewBaseline('raw', u) || canViewViewBaseline('expenses', u);
+    if (view === 'trd_partners') {
+      const lTrd = seatLens(u);
+      return Boolean(lTrd.books && lTrd.partnerSplits) && (canViewViewBaseline('raw', u) || canViewViewBaseline('expenses', u) || canViewViewBaseline('cashflow', u) || canViewViewBaseline('ledger', u));
+    }
     if (view === 'trd_trucks' || view === 'trd_warranty') return canViewViewBaseline('fleet', u) || canViewViewBaseline('sales', u);
     if (view === 'trd_stock' || view === 'trd_movements' || view === 'trd_recon') return canViewViewBaseline('warehouse', u) || canViewViewBaseline('raw', u) || canViewViewBaseline('expenses', u);
     if (view === 're_leases' || view === 're_invoicing' || view === 're_receipts') return canViewViewBaseline('sales', u) || canViewViewBaseline('overview', u);
@@ -20319,6 +21070,12 @@
     if (view === 'void_log' && !canViewVoidLog(u)) return false;
     if (view === 'rate_changes') return canViewRateChanges(u);
     if (view === 'group_transfers' && !canViewGroupTransfers(u)) return false;
+    if (view === 'trd_partner_soa') view = 'trd_partners';
+    if (view === 'trd_orders') view = 'trd_purchases';
+    if (view === 'trd_partners') {
+      const lTrdV = seatLens(u);
+      if (!(lTrdV.books && lTrdV.partnerSplits)) return false;
+    }
     if (isSelfActiveAdminUsersCheck(view, u)) return true;
     const hp = getEffectiveHubPagePolicy(u);
     if (view === 'approvals') {
@@ -38042,6 +38799,7 @@
     _icInteractionsCache = null;
     _icInteractionsSig = '';
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _scopedGlViewCache !== 'undefined' && _scopedGlViewCache) _scopedGlViewCache.clear();
     if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
     _officialLookupSig = '';
     try {
@@ -59662,6 +60420,7 @@
   }
 
   const DOMAIN_PARENT_VIEW_MAP = {
+    hld_entities: { view: 'hld_entities', ind: 'Holding & Treasury', label: '14-Entity Group Scorecard' },
     hld_interactions: { view: 'hld_consolidation', ind: 'Holding & Treasury', label: 'Intercompany Treasury Voucher' },
     hld_partners: { view: 'hld_partners', ind: 'Holding & Treasury', label: 'Partner Equity & Distribution' },
     hld_distributions: { view: 'hld_distributions', ind: 'Holding & Treasury', label: 'Partner Profit-Share Payout' },
@@ -59682,11 +60441,14 @@
     trd_trucks: { view: 'trd_trucks', ind: 'Automotive & Heavy Trading', label: 'Serial Chassis Unit' },
     trd_warranty: { view: 'trd_warranty', ind: 'Automotive & Heavy Trading', label: 'PDI & Warranty Job' },
     re_leases: { view: 're_leases', ind: 'Real Estate & Property', label: 'Registered Lease Contract' },
+    re_properties: { view: 're_properties', ind: 'Real Estate & Property', label: 'Deeded Property Portfolio' },
     re_units: { view: 're_units', ind: 'Real Estate & Property', label: 'Property Unit Register' },
     re_invoicing: { view: 're_invoicing', ind: 'Real Estate & Property', label: 'Official Rent Invoice' },
     re_receipts: { view: 're_receipts', ind: 'Real Estate & Property', label: 'Tenant Settlement Receipt' },
+    re_sales: { view: 're_sales', ind: 'Real Estate & Property', label: 'Property Sale Contract' },
     re_maintenance: { view: 're_workorders', ind: 'Real Estate & Property', label: 'Property CAPEX & Work Order' },
     ins_policies: { view: 'ins_policies', ind: 'Insurance & Brokerage', label: 'Insurance Policy & Endorsement' },
+    ins_renewals: { view: 'ins_renewals', ind: 'Insurance & Brokerage', label: 'Policy Renewal Queue' },
     ins_billing: { view: 'ins_billing', ind: 'Insurance & Brokerage', label: 'Client Premium Billing & Receipt' },
     ins_agreements: { view: 'ins_agreements', ind: 'Insurance & Brokerage', label: 'Carrier Commission Agreement' },
     ins_remittances: { view: 'ins_remittances', ind: 'Insurance & Brokerage', label: 'Carrier Bordereau' },
@@ -72509,13 +73271,15 @@
     const ignorePeriod = Boolean(opts.ignorePeriod);
     const effBasis = opts.basis || (((ignorePeriod || expRange) && !opts.preserveBasis) ? 'tx_date' : STATE.basis);
     const hSig = (typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Holding & Treasury') && typeof computePartyHygieneSig === 'function') ? computePartyHygieneSig('Holding & Treasury') : '0';
-    const sig = `${(SEED && SEED._customRev) || 0}|${(SEED && SEED._industryRev) || 0}|${STATE._indCustomRev || 0}|${extList.length}|${expRange ? (expRange.from + '..' + expRange.to) : (ignorePeriod ? 'all' : STATE.period)}|${expRange ? '' : (ignorePeriod ? '' : STATE.dateFrom)}|${expRange ? '' : (ignorePeriod ? '' : STATE.dateTo)}|${effBasis}|${ignorePeriod ? 1 : 0}|${isOfficialScopeActive() ? 1 : 0}|${ignoreSearch ? '' : STATE.search}|${allowedCompanyNames().join(',')}|h:${hSig}`;
+    const offScopeIc = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
+    const sig = `${(SEED && SEED._customRev) || 0}|${(SEED && SEED._industryRev) || 0}|${STATE._indCustomRev || 0}|${extList.length}|${expRange ? (expRange.from + '..' + expRange.to) : (ignorePeriod ? 'all' : STATE.period)}|${expRange ? '' : (ignorePeriod ? '' : STATE.dateFrom)}|${expRange ? '' : (ignorePeriod ? '' : STATE.dateTo)}|${effBasis}|${ignorePeriod ? 1 : 0}|${offScopeIc ? 1 : 0}|${ignoreSearch ? '' : STATE.search}|${allowedCompanyNames().join(',')}|h:${hSig}`;
     if (_icInteractionsCache && _icInteractionsSig === sig) return _icInteractionsCache;
 
     const baseScoped = filterRecords(extList, {
       ignoreCompany: true,
       includeGroupMfg: true,
       excludeMultiIndustrySeed: true,
+      ignoreBookScope: !offScopeIc,
       ignoreSearch,
       ignorePeriod: ignorePeriod || Boolean(expRange),
       basis: effBasis
@@ -72578,6 +73342,7 @@
     const hasActiveIcRange = Boolean(activeIcRange && activeIcRange.from && activeIcRange.to);
 
     getIndustryCustomRows('hld_interactions').forEach(cr => {
+      if (offScopeIc && !isOfficialRecord(cr, 'hld_interactions')) return;
       const crIdUp = String(cr.id || '').trim().toUpperCase();
       if (crIdUp) {
         for (let li = legs.length - 1; li >= 0; li--) {
@@ -73304,7 +74069,8 @@
         && canAccessTable('salaries')
         && (typeof canViewPayrollDollarAmounts !== 'function' || canViewPayrollDollarAmounts());
       const trdSals = canTrdSal ? filterRecords(SEED.records.salaries || [], { company: key, strictBu: true, ignoreSearch: true }) : [];
-      const trdSalLive = round2(trdSals.reduce((s, x) => s + Number(x.amount || 0), 0));
+      const offRollup = isOfficialScopeActive();
+      const trdSalLive = round2(trdSals.reduce((s, x) => s + officialSalaryAmounts(x, offRollup).amountUsd, 0));
       const demoFallback = isDemoScopeActive() && !periodRange() && !trdExpLive;
       const opEx = demoFallback ? round2(ts.totalLandedAddUsd * 0.35) : trdExpLive;
       const sal = demoFallback ? 0 : trdSalLive;
@@ -75254,6 +76020,7 @@
   }
 
   function computeHoldingSchedules(opts = {}) {
+    const offScope = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
     const liveHld = (SEED && SEED.industryLive && SEED.industryLive.holding) || null;
     const pickHld = (key, fallback) => (liveHld && Array.isArray(liveHld[key]) && liveHld[key].length)
       ? liveHld[key].slice()
@@ -75365,10 +76132,10 @@
         const d = isoOr(r.date || r.rep_date, '');
         return !d || (d >= rFrom && d <= rTo);
       };
-      const scopedPartners = partnerAgreements.filter(r => inWin(r, false));
-      const scopedDistributions = partnerDistributions.filter(inDt);
-      const scopedFacilities = facilitySchedules.filter(r => inWin(r, true));
-      const scopedAccruals = loanAccruals.filter(inDt);
+      const scopedPartners = partnerAgreements.filter(r => inWin(r, false) && (!offScope || isOfficialRecord(r, 'hld_partners')));
+      const scopedDistributions = partnerDistributions.filter(r => inDt(r) && (!offScope || isOfficialRecord(r, 'hld_distributions')));
+      const scopedFacilities = facilitySchedules.filter(r => inWin(r, true) && (!offScope || isOfficialRecord(r, 'hld_loans')));
+      const scopedAccruals = loanAccruals.filter(r => inDt(r) && (!offScope || isOfficialRecord(r, 'hld_loan_accruals')));
       flagKept(scopedPartners);
       flagKept(scopedFacilities);
       return {
@@ -75378,7 +76145,21 @@
         loanAccruals: scopedAccruals
       };
     }
-    return { partnerAgreements, partnerDistributions, facilitySchedules, loanAccruals };
+    if (!offScope) {
+      return { partnerAgreements, partnerDistributions, facilitySchedules, loanAccruals };
+    }
+    const visPartners = partnerAgreements.filter(r => isOfficialRecord(r, 'hld_partners'));
+    const visDistributions = partnerDistributions.filter(r => isOfficialRecord(r, 'hld_distributions'));
+    const visFacilities = facilitySchedules.filter(r => isOfficialRecord(r, 'hld_loans'));
+    const visAccruals = loanAccruals.filter(r => isOfficialRecord(r, 'hld_loan_accruals'));
+    flagKept(visPartners);
+    flagKept(visFacilities);
+    return {
+      partnerAgreements: visPartners,
+      partnerDistributions: visDistributions,
+      facilitySchedules: visFacilities,
+      loanAccruals: visAccruals
+    };
   }
 
   function holdingInForceRows(rows) {
@@ -79628,8 +80409,9 @@
     const q = (opts && opts.ignoreSearch) ? '' : norm(STATE.search);
     const demoActive = isDemoScopeActive();
     const hspPm = industryPeriodMatcher(opts);
+    const offScope = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
     const hspHSig = (typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Hospitality & Resorts') && typeof computePartyHygieneSig === 'function') ? computePartyHygieneSig('Hospitality & Resorts') : '0';
-    const _hspCacheKey = `${scopeCo}|${demoActive ? 1 : 0}|${(opts && opts.ignoreRls) ? 1 : 0}|${hspPm.sig}|${Array.from(activeNames).join(',')}|${q}|${(SEED && SEED._industryRev) || 0}|${(SEED && SEED._customRev) || 0}|${((SEED && SEED.records && SEED.records.sales_tickets) || []).length}|${JSON.stringify(STATE.industryRowEdits || {})}|${JSON.stringify(STATE.industryCustomRows || {})}|h:${hspHSig}`;
+    const _hspCacheKey = `${scopeCo}|${demoActive ? 1 : 0}|${(opts && opts.ignoreRls) ? 1 : 0}|${offScope ? 'off1' : 'off0'}|${hspPm.sig}|${Array.from(activeNames).join(',')}|${q}|${(SEED && SEED._industryRev) || 0}|${(SEED && SEED._customRev) || 0}|${((SEED && SEED.records && SEED.records.sales_tickets) || []).length}|${JSON.stringify(STATE.industryRowEdits || {})}|${JSON.stringify(STATE.industryCustomRows || {})}|h:${hspHSig}`;
     if (_hspOpsCache.has(_hspCacheKey)) return _hspOpsCache.get(_hspCacheKey);
     const liveHsp = (SEED && SEED.industryLive && SEED.industryLive.hospitality) || null;
     const pickHsp = (key, fallback) => {
@@ -79659,7 +80441,7 @@
     ]);
 
     // Also include any custom sales_tickets entered for Hospitality resorts
-    const customSales = ((SEED && SEED.records && SEED.records.sales_tickets) || []).filter(t => t && !t.voided && activeNames.has(String(t.company || '').trim()));
+    const customSales = ((SEED && SEED.records && SEED.records.sales_tickets) || []).filter(t => t && !t.voided && activeNames.has(String(t.company || '').trim()) && (!offScope || isOfficialRecord(t, 'sales_tickets')));
     customSales.forEach((t, idx) => {
       const ttc = Number(t.total_ttc != null ? t.total_ttc : t.total || 0);
       const vat = Number(t.vat || 0);
@@ -79808,6 +80590,23 @@
     ]);
     const maintRows = _filterVoidedDomainRows('hsp_maintenance', mergeCustomOverSeededRows(baseMaintRows, getIndustryCustomRows('hsp_maintenance'), 'hsp_maintenance'))
       .filter(r => activeNames.has(r.company) && hspPm.matchDate(r.date));
+
+    const _filterHspBook = (arr, tk) => {
+      if (!offScope || !Array.isArray(arr) || !arr.length) return;
+      const kept = arr.filter(r => isOfficialRecord(r, tk));
+      arr.length = 0;
+      arr.push(...kept);
+    };
+    _filterHspBook(venueRows, 'hsp_revenue');
+    _filterHspBook(posRows, 'hsp_pos');
+    _filterHspBook(vatRows, 'hsp_vat');
+    _filterHspBook(membershipRows, 'hsp_memberships');
+    _filterHspBook(tariffRows, 'hsp_tariffs');
+    _filterHspBook(partnerSplitRows, 'hsp_partners');
+    _filterHspBook(stockRows, 'hsp_stock');
+    _filterHspBook(menuRows, 'hsp_menu');
+    _filterHspBook(energyRows, 'hsp_energy');
+    _filterHspBook(maintRows, 'hsp_maintenance');
 
     const matchSearch = row => {
       if (!q) return true;
@@ -81106,6 +81905,7 @@
 
   function computeTradingOperations(opts = {}) {
     const TRADING_ENTITIES = ['Korri Auto', 'Shacman'];
+    const offScope = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
     const coKey = String(opts.company || STATE.company || '');
     const activeMatch = COMPANY_BU_MATCH[coKey];
     const trdUser = activeUser();
@@ -81402,14 +82202,16 @@
         if (rid && seenTrdRcptIds.has(rid)) return;
         if (rid) seenTrdRcptIds.add(rid);
         if (rr.voided || rr.voided_at || rr._absorbedSeedTwin || String(rr.source || '').toLowerCase() !== 'app') return;
+        if (offScope && !isOfficialRecord(rr, 'receipts')) return;
         const rCo = canonCompany(rr.company) || String(rr.company || '').trim();
         if (rCo !== 'Shacman' && rCo !== 'Korri Auto') return;
         if (!isArSettlingReceipt(rr)) return;
         const rKind = receiptKind(rr);
         if (rKind === 'Excluded' || rKind === 'Customer invoice' || rKind === 'Rent & Barter') return;
         const custName = trdEffCust(rr.customer, rCo, String(rr.date || '').slice(0, 10));
-        const cashPart = round2(Number(rr.amount || 0) || 0);
-        const discPart = Math.max(0, round2(Number(rr.discount || 0)));
+        const rrOff = offScope ? officialReceiptAmounts(rr, true) : null;
+        const cashPart = round2(rrOff ? rrOff.amount : (Number(rr.amount || 0) || 0));
+        const discPart = Math.max(0, round2(rrOff ? rrOff.discount : Number(rr.discount || 0)));
         if (!custName || !(Math.abs(cashPart) > 0.005 || discPart > 0.005)) return;
         const hitIdx = rawReceivableRows.findIndex(x => x && canonCompany(x.company) === rCo && norm(x.customer) === norm(custName));
         if (hitIdx >= 0) {
@@ -81672,6 +82474,60 @@
       { id: 'REC-TRD-07', company: 'Shacman', domain: 'Monthly P&L & Landed COGS Parity', period: '2025–2026 (268 Rows)', rows_checked: 268, live_app_usd: 468452.97, parallel_book_usd: 468452.97, variance_usd: 0, status: 'Tied $0.00 (268 P&L Rows)' }
     ]);
 
+    if (offScope) {
+      ensureOfficialLookups();
+      const filterInPlace = (arr, tk) => {
+        if (!Array.isArray(arr) || !arr.length) return;
+        const kept = arr.filter(r => isOfficialRecord(r, tk));
+        arr.length = 0;
+        arr.push(...kept);
+      };
+      filterInPlace(rawSalesRows, 'trd_sales');
+      filterInPlace(rawTargetRows, 'trd_targets');
+      filterInPlace(rawLandedRows, 'trd_landed');
+      filterInPlace(rawImportRows, 'trd_imports');
+      filterInPlace(rawGrnRows, 'trd_grn');
+      filterInPlace(rawSerialUnits, 'trd_showroom');
+      filterInPlace(rawWarrantyRows, 'trd_warranty');
+      filterInPlace(rawStockRows, 'trd_stock');
+      filterInPlace(rawMovementRows, 'trd_movements');
+      filterInPlace(rawReconRows, 'trd_recon');
+      const keptAr = [];
+      rawReceivableRows.forEach(r => {
+        if (!r) return;
+        const ov = resolveDomainRowOfficialOverride(r, 'trd_receivables', 'Automotive & Heavy Trading');
+        if (ov === false) return;
+        const coN = _canonTrdCoNorm(r.company);
+        const cuEff = trdEffCust(r.customer || '', r.company || '', '');
+        const cuN = norm(cuEff);
+        const ccK = `${coN}|${cuN}`;
+        if (ov !== true && !_officialTrdCustByCoSet.has(ccK)) return;
+        if (_mixedTrdCustByCoSet.has(ccK)) {
+          const nonOffTtc = _nonOffTrdSalesTtcByCoCust.get(ccK) || 0;
+          const invoiced_ttc = Math.max(0, round2(Number(r.invoiced_ttc || 0) - nonOffTtc));
+          const inhOff = _trdInhOffRctByCoCust.get(ccK) || 0;
+          const offCap = Math.max(invoiced_ttc, inhOff);
+          const settled_usd = Math.min(offCap, round2(Number(r.settled_usd || 0)));
+          const gross_ar_usd = Math.max(0, round2(invoiced_ttc - settled_usd));
+          const advance_usd = Math.max(0, round2(settled_usd - invoiced_ttc));
+          const net_ar_usd = round2(gross_ar_usd - advance_usd);
+          keptAr.push(Object.assign({}, r, {
+            invoiced_ttc,
+            settled_usd,
+            gross_ar_usd,
+            advance_usd,
+            net_ar_usd,
+            dso_days: gross_ar_usd <= 0.005 ? 0 : (r.dso_days || 0),
+            status: advance_usd > 0.005 ? 'Customer Advance (Credit)' : (gross_ar_usd <= 0.005 ? 'Settled' : (r.status || 'Open'))
+          }));
+          return;
+        }
+        keptAr.push(r);
+      });
+      rawReceivableRows.length = 0;
+      rawReceivableRows.push(...keptAr);
+    }
+
     const trdPm = industryPeriodMatcher(opts);
     const salesRows = rawSalesRows.filter(r => scopeSet.has(r.company) && trdPm.matchDate(r.date) && matchQ(r.id, r.book, r.company, r.customer, r.category, r.item, r.chassis, r.vat_flag));
     const receivableRows = rawReceivableRows.filter(r => scopeSet.has(r.company) && matchQ(r.id, r.company, r.customer, r.status, r.promise_date));
@@ -81899,7 +82755,7 @@
       if (!ex || ex.voided) return;
       const sc = String(ex.company || '').trim();
       if (!scopeSet.has(sc)) return;
-      if (isOfficialScopeActive() && !isOfficialRecord(ex, 'expenses')) return;
+      if (offScope && !isOfficialRecord(ex, 'expenses')) return;
       const em = String(ex.method || '').trim();
       if (/^(?:credit|cr return|iva|vat|vat dis)$/i.test(em) && ex.supplier) {
         const effExSup = trdEffSup(ex.supplier, sc, ex.rep_date || ex.date) || ex.supplier;
@@ -81910,7 +82766,7 @@
       if (!sp || sp.voided) return false;
       const sc = String(sp.company || '').trim();
       if (!scopeSet.has(sc)) return false;
-      if (isOfficialScopeActive() && !isOfficialRecord(sp, 'settlements')) return false;
+      if (offScope && !isOfficialRecord(sp, 'settlements')) return false;
       if (!trdPm.matchDate(sp.date)) return false;
       const mth = String(sp.method || 'Payment').trim();
       return !/^(?:remove|free|jv adjusted|adjusted|cash return|cash discount|iva|vat|vatconfig|commission|rent|rentconfig|vatrent)$/i.test(mth);
@@ -81918,7 +82774,8 @@
     const oemPaidByKey = new Map();
     const frtPaidByKey = new Map();
     trdSettles.forEach(sp => {
-      const amt = round2(Number(sp.usd_amount != null ? sp.usd_amount : (sp.amount || 0)) + Number(sp.discount || 0));
+      const spOff = offScope ? officialSettlementAmounts(sp, true) : { amount: Number(sp.usd_amount != null ? sp.usd_amount : (sp.amount || 0)), discount: Number(sp.discount || 0) };
+      const amt = round2(Number(spOff.amount || 0) + Number(spOff.discount || 0));
       if (Math.abs(amt) < 0.005) return;
       const coKey = String(sp.company || '').trim();
       const supNm = trdEffSup(String(sp.supplier || '').trim(), coKey, sp.rep_date || sp.date) || String(sp.supplier || '').trim();
@@ -82014,6 +82871,124 @@
     const trdFreightUpliftUsd = round2(freightPayableRows.reduce((a, r) => a + r.total_uplift_usd, 0));
     const trdFreightRemainingUsd = round2(freightPayableRows.reduce((a, r) => a + r.remaining_usd, 0));
 
+    // 13. Trading Phase 2: Partner Commitments (GL 4515), Shareholder SOA, Partner/Sister Loans (GL 1689) & Confirmed Orders / Bill Notes (GL 4659)
+    const trdLensObj = typeof seatLens === 'function' ? seatLens(trdUser) : { books: true, expenses: true, partnerSplits: true };
+    const canTrdPartnerSplits = Boolean(opts.ignoreRls || (trdLensObj.books && trdLensObj.partnerSplits));
+    const canTrdBooks = Boolean(opts.ignoreRls || trdLensObj.books);
+    const canTrdOrders = Boolean(opts.ignoreRls || trdLensObj.books || trdLensObj.expenses);
+    const rawPartnerRows = _filterVoidedDomainRows('trd_partners', mergeCustomOverSeededRows(pickTrd('partnerRows', [
+      { id: 'PRT-TRD-SH-01', company: 'Shacman', account_code: '45150005', shareholder: 'Demo Shareholder A', share_pct: 23, should_pay_usd: 115000, invested_usd: 145000, share_variance_usd: 30000, settlement_balance_usd: 30000, share_capital_usd: 0, soa_lines: 3, notes: 'Demo equity split' },
+      { id: 'PRT-TRD-SH-02', company: 'Shacman', account_code: '45150004', shareholder: 'Demo Shareholder B', share_pct: 25, should_pay_usd: 125000, invested_usd: 115000, share_variance_usd: -10000, settlement_balance_usd: -10000, share_capital_usd: 0, soa_lines: 2, notes: 'Demo equity split' },
+      { id: 'PRT-TRD-KA-01', company: 'Korri Auto', account_code: '45150005', shareholder: 'Demo Shareholder A', share_pct: 17, should_pay_usd: 42500, invested_usd: 62500, share_variance_usd: 20000, settlement_balance_usd: -20000, share_capital_usd: 9554, soa_lines: 2, notes: 'Share Capital GL 1013 ($56,200 pro-rata)' }
+    ]), getIndustryCustomRows('trd_partners'), 'trd_partners'));
+    const rawPartnerSoaRows = _filterVoidedDomainRows('trd_partner_soa', mergeCustomOverSeededRows(pickTrd('partnerSoaRows', [
+      { id: 'SOA-TRD-SH-01', date: '2026-06-15', company: 'Shacman', voucher_ref: 'RV-DEMO-01', account_code: '45150005', shareholder: 'Demo Shareholder A', debit_usd: 0, credit_usd: 95000, net_invested_usd: 95000, running_balance_usd: -95000, notes: 'Shareholder capital injection' },
+      { id: 'SOA-TRD-SH-02', date: '2026-07-03', company: 'Shacman', voucher_ref: 'RV-DEMO-02', account_code: '45150005', shareholder: 'Demo Shareholder A', debit_usd: 0, credit_usd: 50000, net_invested_usd: 50000, running_balance_usd: -145000, notes: 'Showroom capital tranche' },
+      { id: 'SOA-TRD-KA-01', date: '2026-05-12', company: 'Korri Auto', voucher_ref: 'RV-DEMO-03', account_code: '45150005', shareholder: 'Demo Shareholder A', debit_usd: 0, credit_usd: 62500, net_invested_usd: 62500, running_balance_usd: -62500, notes: 'Spare parts import advance' }
+    ]), getIndustryCustomRows('trd_partner_soa'), 'trd_partner_soa'));
+    const rawConfirmedOrders = _filterVoidedDomainRows('trd_orders', mergeCustomOverSeededRows(pickTrd('confirmedOrderRows', [
+      { id: 'ORD-TRD-SH-01', company: 'Shacman', obligation_type: 'Confirmed Supplier Order', account_code: '4011', supplier: 'Demo OEM Vendor', description: 'Heavy Concrete Mixer Units (5 pcs)', voucher_ref: 'ORD-DEMO-01', invoiced_usd: 320000, paid_usd: 45000, remaining_usd: 275000, counted_external: true, status: 'Partial Payment', notes: 'Confirmed factory order' },
+      { id: 'ORD-TRD-SH-02', company: 'Shacman', obligation_type: 'Long-Term Bill Note', account_code: '46590001', supplier: 'Warehouse & Land Lease', description: 'Rented Land Lease Note', voucher_ref: '46590001', invoiced_usd: 100000, paid_usd: 0, remaining_usd: 100000, counted_external: true, status: 'Long-Term Note Payable', notes: 'Long-term land lease note' },
+      { id: 'ORD-TRD-KA-01', company: 'Korri Auto', obligation_type: 'Confirmed Supplier Order', account_code: '4011', supplier: 'Demo OEM Parts Vendor', description: 'OEM Engine Filters & Lubricants Lot', voucher_ref: 'ORD-DEMO-02', invoiced_usd: 48500, paid_usd: 0, remaining_usd: 48500, counted_external: true, status: 'Confirmed Unpaid', notes: 'Ready stock order' }
+    ]), getIndustryCustomRows('trd_orders'), 'trd_orders'));
+
+    const confirmedOrderRows = canTrdOrders
+      ? rawConfirmedOrders.filter(r => scopeSet.has(r.company) && matchQ(r.id, r.company, r.obligation_type, r.account_code, r.supplier, r.description, r.voucher_ref, r.status))
+      : [];
+    const partnerRows = canTrdPartnerSplits
+      ? rawPartnerRows.filter(r => scopeSet.has(r.company) && matchQ(r.id, r.company, r.account_code, r.shareholder, r.notes))
+      : [];
+    const partnerSoaRows = canTrdPartnerSplits
+      ? rawPartnerSoaRows.filter(r => scopeSet.has(r.company) && trdPm.matchDate(r.date) && matchQ(r.id, r.company, r.voucher_ref, r.account_code, r.shareholder, r.notes))
+      : [];
+
+    const loanAggMap = new Map();
+    const trdSeedLoans = ((SEED.records && SEED.records.loans) || []).filter(ln => ln && !ln.voided && !ln.opening_balance && scopeSet.has(ln.company) && (!isOfficialScopeActive() || isOfficialRecord(ln, 'loans')));
+    const trdSeedLoanSets = ((SEED.records && SEED.records.loan_settlements) || []).filter(ls => ls && !ls.voided && scopeSet.has(ls.company) && (!isOfficialScopeActive() || isOfficialRecord(ls, 'loan_settlements')));
+    trdSeedLoans.forEach(ln => {
+      const dirRaw = String(ln.direction || '').trim();
+      const isLend = /lend/i.test(dirRaw);
+      const cp = String(ln.counterparty || ln.lender || ln.borrower || 'Related Party').trim();
+      const isSisterCp = TRADING_ENTITIES.includes(cp) || cp === 'Korri Auto' || cp === 'Shacman';
+      const isPartnerCp = !isSisterCp && !/staff advance/i.test(cp);
+      const k = `${ln.company}||${isLend ? 'Lends' : 'Borrows'}||${cp}`;
+      if (!loanAggMap.has(k)) {
+        loanAggMap.set(k, {
+          id: `LN-TRD-${loanAggMap.size + 1}`,
+          company: ln.company,
+          direction: isLend ? 'Company Lends' : 'Company Borrows',
+          counterparty: cp,
+          is_partner: isPartnerCp,
+          is_sister: isSisterCp,
+          principal_usd: 0,
+          repaid_usd: 0,
+          remaining_usd: 0,
+          vouchers: []
+        });
+      }
+      const g = loanAggMap.get(k);
+      g.principal_usd = round2(g.principal_usd + Number(ln.usd_amount != null ? ln.usd_amount : (ln.principal || 0)));
+      if (ln.name && !g.vouchers.includes(ln.name)) g.vouchers.push(ln.name);
+    });
+    trdSeedLoanSets.forEach(ls => {
+      const cp = String(ls.counterparty || ls.borrower || '').trim();
+      const amt = Number(ls.usd_amount != null ? ls.usd_amount : (ls.amount || 0));
+      const lsDir = String(ls.direction || '').trim();
+      for (const g of loanAggMap.values()) {
+        const dirMatch = !lsDir || (g.direction === 'Company Lends'
+          ? (/inflow|lend/i.test(lsDir))
+          : (/outflow|borrow/i.test(lsDir)));
+        const idMatch = !ls.loan_id || String(ls.loan_id) === String(g.id);
+        if (g.company === ls.company && g.counterparty === cp && dirMatch && idMatch) {
+          g.repaid_usd = round2(g.repaid_usd + amt);
+          if (ls.name && !g.vouchers.includes(ls.name)) g.vouchers.push(ls.name);
+        }
+      }
+    });
+    const loanSummaryRows = canTrdBooks
+      ? Array.from(loanAggMap.values()).map(g => {
+          const rem = round2(Math.max(0, g.principal_usd - g.repaid_usd));
+          const maskCp = Boolean(g.is_partner && !canTrdPartnerSplits);
+          return Object.assign({}, g, {
+            counterparty: maskCp ? 'Restricted Shareholder' : g.counterparty,
+            remaining_usd: rem,
+            vouchers_str: g.vouchers.join(', '),
+            status: rem <= 0.01 ? 'Settled' : (g.direction === 'Company Lends' ? 'Receivable Asset' : 'Open Loan Liability')
+          });
+        }).filter(r => !r.is_partner || canTrdPartnerSplits)
+      : [];
+
+    const reconRowsSafe = canTrdPartnerSplits
+      ? reconRows
+      : reconRows.filter(r => r && r.id !== 'REC-TRD-09' && r.id !== 'REC-TRD-10');
+
+    const scopedAllPartners = canTrdPartnerSplits ? rawPartnerRows.filter(r => scopeSet.has(r.company)) : [];
+    const partnerInvestedUsd = round2(scopedAllPartners.reduce((a, r) => a + Number(r.invested_usd || 0), 0));
+    const partnerShareCapUsd = round2(scopedAllPartners.reduce((a, r) => a + Number(r.share_capital_usd || 0), 0));
+    const partnerSettlementAbsUsd = round2(scopedAllPartners.reduce((a, r) => a + Math.max(0, Number(r.settlement_balance_usd || 0)), 0));
+
+    const scopedAllOrders = canTrdOrders ? rawConfirmedOrders.filter(r => scopeSet.has(r.company) && r.counted_external !== false) : [];
+    const confirmedOrdersRemUsd = canTrdOrders ? round2(scopedAllOrders.filter(r => r.obligation_type === 'Confirmed Supplier Order').reduce((a, r) => a + Number(r.remaining_usd || 0), 0)) : 0;
+    const outstandingBillsUsd = canTrdOrders ? round2(scopedAllOrders.filter(r => r.obligation_type === 'Outstanding Bill').reduce((a, r) => a + Number(r.remaining_usd || 0), 0)) : 0;
+    const billNotesUsd = canTrdOrders ? round2(scopedAllOrders.filter(r => r.obligation_type === 'Long-Term Bill Note').reduce((a, r) => a + Number(r.remaining_usd || 0), 0)) : 0;
+    const allLoanBorrows = Array.from(loanAggMap.values()).map(g => Object.assign({}, g, { remaining_usd: round2(Math.max(0, g.principal_usd - g.repaid_usd)) }));
+    const partnerLoansPayableUsd = canTrdPartnerSplits
+      ? round2(allLoanBorrows.filter(g => g.direction === 'Company Borrows' && g.is_partner).reduce((a, g) => a + g.remaining_usd, 0))
+      : 0;
+    const sisterLoanPayableUsd = canTrdBooks
+      ? round2(allLoanBorrows.filter(g => g.direction === 'Company Borrows' && g.is_sister).reduce((a, g) => a + g.remaining_usd, 0))
+      : 0;
+    const sisterLoanReceivableUsd = canTrdBooks
+      ? round2(allLoanBorrows.filter(g => g.direction === 'Company Lends' && g.is_sister).reduce((a, g) => a + g.remaining_usd, 0))
+      : 0;
+    const totalObligationsUsd = round2(
+      confirmedOrdersRemUsd
+      + outstandingBillsUsd
+      + billNotesUsd
+      + partnerLoansPayableUsd
+      + sisterLoanPayableUsd
+    );
+
     return {
       scopedCompanies,
       salesRows,
@@ -82027,7 +83002,11 @@
       warrantyRows,
       stockRows,
       movementRows,
-      reconRows,
+      partnerRows,
+      partnerSoaRows,
+      confirmedOrderRows,
+      loanSummaryRows,
+      reconRows: reconRowsSafe,
       oemPayableRows,
       freightPayableRows,
       frtUpliftDocs,
@@ -82060,6 +83039,16 @@
         trdOemRemainingUsd,
         trdFreightUpliftUsd,
         trdFreightRemainingUsd,
+        partnerInvestedUsd,
+        partnerShareCapUsd,
+        partnerSettlementAbsUsd,
+        confirmedOrdersRemUsd,
+        outstandingBillsUsd,
+        billNotesUsd,
+        partnerLoansPayableUsd,
+        sisterLoanPayableUsd,
+        sisterLoanReceivableUsd,
+        totalObligationsUsd,
         showroomUnitsCount,
         soldUnitsCount,
         totalUnitsLandedUsd,
@@ -82514,6 +83503,275 @@
     const trdPurLens = seatLens(u);
     const canTrdPurExp = Boolean(trdPurLens.expenses);
     const canTrdPurBooks = Boolean(canTrdPurExp && trdPurLens.books);
+    const canTrdPrt = Boolean(trdPurLens.books && trdPurLens.partnerSplits);
+    if (submode === 'partners') {
+      if (!canTrdPrt) {
+        return `
+          <div class="panel-card" id="trdPartnersRestrictedCard">
+            <div class="panel-head"><div class="panel-title"><span>${ic('lock')} Restricted Shareholder Equity &amp; Loans Scope</span></div></div>
+            <div class="muted" style="font-size:12.5px">Partner capital commitments, shareholder GL 4515 statements, and related-party loans require Full Books &amp; Partner Splits permissions.</div>
+          </div>
+        `;
+      }
+      const trdP = computeTradingOperations();
+      const sP = trdP.summary;
+      const hideCoP = trdP.scopedCompanies.length === 1;
+      const coStyleP = hideCoP ? ' style="display:none"' : '';
+      const fP = (hideCoP && ['shacman', 'korri'].includes(STATE.chipFilter)) ? 'all' : (STATE.chipFilter || 'all');
+      const chipP = (key, label) => `<button type="button" class="filter-chip ${fP === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
+      let prtList = (trdP.partnerRows || []).filter(r => {
+        if (fP === 'shacman') return r.company === 'Shacman';
+        if (fP === 'korri') return r.company === 'Korri Auto';
+        if (fP === 'settle') return Math.abs(Number(r.settlement_balance_usd || 0)) >= 0.01;
+        return true;
+      });
+      prtList = regPanelRows('trdPartnersPanel', prtList, 'trd_partners');
+      prtList = sortRows(prtList, 'trd_partners', 'invested_usd', 'desc');
+      const sumShould = round2(prtList.reduce((a, r) => a + Number(r.should_pay_usd || 0), 0));
+      const sumInv = round2(prtList.reduce((a, r) => a + Number(r.invested_usd || 0), 0));
+      const sumVar = round2(prtList.reduce((a, r) => a + Number(r.share_variance_usd || 0), 0));
+      const sumSetBal = round2(prtList.reduce((a, r) => a + Number(r.settlement_balance_usd || 0), 0));
+      const sumSoaLines = prtList.reduce((a, r) => a + Number(r.soa_lines || 0), 0);
+      const activeSoaParty = String(STATE.trdSoaParty || '').trim();
+      const shFreqCounts = new Map();
+      (trdP.partnerRows || []).forEach(r => {
+        if (!r || !r.shareholder) return;
+        shFreqCounts.set(r.shareholder, (shFreqCounts.get(r.shareholder) || 0) + Number(r.soa_lines || 0));
+      });
+      const rankedShareholders = Array.from(shFreqCounts.entries()).sort((a, b) => b[1] - a[1]).map(x => x[0]);
+      let soaList = (trdP.partnerSoaRows || []).filter(r => {
+        if (fP === 'shacman' && r.company !== 'Shacman') return false;
+        if (fP === 'korri' && r.company !== 'Korri Auto') return false;
+        if (activeSoaParty && norm(r.shareholder) !== norm(activeSoaParty)) return false;
+        return true;
+      });
+      soaList = regPanelRows('trdPartnerSoaPanel', soaList, 'trd_partner_soa');
+      const shownSoa = soaList.slice(0, shownCount('trd_partner_soa'));
+      const sumSoaDr = round2(soaList.reduce((a, r) => a + Number(r.debit_usd || 0), 0));
+      const sumSoaCr = round2(soaList.reduce((a, r) => a + Number(r.credit_usd || 0), 0));
+      const sumSoaNet = round2(sumSoaCr - sumSoaDr);
+      const loanList = (trdP.loanSummaryRows || []).filter(r => {
+        if (fP === 'shacman' && r.company !== 'Shacman') return false;
+        if (fP === 'korri' && r.company !== 'Korri Auto') return false;
+        return true;
+      });
+      const sumLnPrin = round2(loanList.reduce((a, r) => a + Number(r.principal_usd || 0), 0));
+      const sumLnRep = round2(loanList.reduce((a, r) => a + Number(r.repaid_usd || 0), 0));
+      const sumLnRem = round2(loanList.reduce((a, r) => a + Number(r.remaining_usd || 0), 0));
+      const prtCols = hideCoP ? 9 : 10;
+      const soaCols = hideCoP ? 8 : 9;
+
+      return `
+        <div class="kpi-grid" style="margin-bottom:14px">
+          <div class="kpi-card">
+            <div class="kpi-lbl">Shareholder Capital (GL 4515)</div>
+            <div class="kpi-val good">${fmtUSD(sP.partnerInvestedUsd, 2)}</div>
+            <div class="kpi-sub">Korri Auto GL 1013 Paid-In ${fmtUSD(sP.partnerShareCapUsd, 0)}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-lbl">Cross-Entity Settlement Pool</div>
+            <div class="kpi-val brass">${fmtUSD(sP.partnerSettlementAbsUsd, 2)}</div>
+            <div class="kpi-sub">Net over-funded shareholder clearing balances</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-lbl">Partner Loans Payable (GL 1689)</div>
+            <div class="kpi-val warn">${fmtUSD(sP.partnerLoansPayableUsd, 2)}</div>
+            <div class="kpi-sub">Net remaining after cash repayments</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-lbl">Intercompany Sister Loan</div>
+            <div class="kpi-val">${fmtUSD(Math.max(sP.sisterLoanReceivableUsd || 0, sP.sisterLoanPayableUsd || 0), 2)}</div>
+            <div class="kpi-sub">Shacman lending to Korri Auto (1689 paired)</div>
+          </div>
+        </div>
+
+        <div class="panel-card" id="trdPartnersPanel">
+          <div class="panel-head" style="flex-wrap:wrap;gap:8px">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <div class="panel-title"><span>${ic('hld_partners')} SHAREHOLDER CAP TABLE, INVESTMENT PARITY &amp; SETTLEMENTS (${fmtNum(prtList.length)})</span></div>
+              <div class="chip-bar">
+                ${chipP('all', `All Shareholders (${fmtNum((trdP.partnerRows || []).length)})`)}
+                ${!hideCoP ? chipP('shacman', 'Shacman (8)') : ''}
+                ${!hideCoP ? chipP('korri', 'Korri Auto (8)') : ''}
+                ${chipP('settle', 'Settlement Balance')}
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              ${searchBox('Search shareholder, GL 4515, entity...')}
+              ${exportBtn('trdPartnersPanel', 'Trading_Partner_Cap_Table')}
+            </div>
+          </div>
+          ${renderColFilterBar('trd_partners')}
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  ${th('trd_partners', 'GL Account', 'account_code')}
+                  <th${coStyleP}>Entity</th>
+                  ${th('trd_partners', 'Shareholder', 'shareholder')}
+                  ${th('trd_partners', 'Share %', 'share_pct', 'r')}
+                  ${th('trd_partners', 'Should Pay ($)', 'should_pay_usd', 'r')}
+                  ${th('trd_partners', 'Invested GL 4515 ($)', 'invested_usd', 'r')}
+                  ${th('trd_partners', 'Share Variance ($)', 'share_variance_usd', 'r')}
+                  ${th('trd_partners', 'Settlement Bal ($)', 'settlement_balance_usd', 'r')}
+                  ${th('trd_partners', 'SOA Lines', 'soa_lines', 'r')}
+                  <th>Role &amp; Capital Note</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${prtList.length ? prtList.map(r => {
+                  const isSelSh = activeSoaParty && norm(r.shareholder) === norm(activeSoaParty);
+                  const varNum = Number(r.share_variance_usd || 0);
+                  const setNum = Number(r.settlement_balance_usd || 0);
+                  return `
+                  <tr class="rrow${isSelSh ? ' is-selected' : ''}" data-trd-soa-party="${esc(r.shareholder)}" data-no-ind-inspect="1" style="cursor:pointer" data-ui-tip="Click to filter Shareholder SOA below to ${esc(r.shareholder)}">
+                    <td class="mono"><strong>${esc(r.account_code)}</strong></td>
+                    <td${coStyleP}>${coBadge(r.company)}</td>
+                    <td data-no-i18n="1"><strong>${esc(r.shareholder)}</strong></td>
+                    <td class="r mono">${Number(r.share_pct || 0).toFixed(1)}%</td>
+                    <td class="r mono">${fmtUSD(r.should_pay_usd, 2)}</td>
+                    <td class="r mono good"><strong>${fmtUSD(r.invested_usd, 2)}</strong></td>
+                    <td class="r mono ${varNum > 0.01 ? 'good' : (varNum < -0.01 ? 'warn' : '')}">${fmtSignedUSD(varNum, 2)}</td>
+                    <td class="r mono ${Math.abs(setNum) >= 0.01 ? (setNum > 0 ? 'good' : 'warn') : 'cell-zero'}">${Math.abs(setNum) >= 0.01 ? `<strong>${fmtSignedUSD(setNum, 2)}</strong>` : '$0.00'}</td>
+                    <td class="r mono">${fmtNum(r.soa_lines)}</td>
+                    <td><span class="badge ${Math.abs(setNum) >= 0.01 ? 'badge-warn' : 'badge-muted'}">${esc(r.notes)}</span></td>
+                  </tr>`;
+                }).join('') : emptyRow(prtCols, 'No shareholder commitments match current filter')}
+              </tbody>
+              <tfoot>
+                <tr class="totals-row">
+                  <td colspan="${hideCoP ? 2 : 3}"><strong>TOTAL SHAREHOLDER CAPITAL (${fmtNum(prtList.length)} ROWS)</strong></td>
+                  <td class="r mono"><strong>${new Set(prtList.map(r => r.company)).size > 1 ? '<span data-no-i18n="1">--</span>' : `${Number(prtList.reduce((a, r) => a + Number(r.share_pct || 0), 0)).toFixed(1)}%`}</strong></td>
+                  <td class="r mono"><strong>${fmtUSD(sumShould, 2)}</strong></td>
+                  <td class="r mono"><strong>${fmtUSD(sumInv, 2)}</strong></td>
+                  <td class="r mono"><strong>${fmtSignedUSD(sumVar, 2)}</strong></td>
+                  <td class="r mono"><strong>${fmtSignedUSD(sumSetBal, 2)}</strong></td>
+                  <td class="r mono"><strong>${fmtNum(sumSoaLines)}</strong></td>
+                  <td></td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel-card" id="trdPartnerLoansPanel" style="margin-top:14px">
+          <div class="panel-head" style="flex-wrap:wrap;gap:8px">
+            <div>
+              <div class="panel-title"><span>${ic('loans')} PARTNER &amp; INTERCOMPANY SISTER LOANS · GL 1689 (${fmtNum(loanList.length)})</span></div>
+              <span class="ph-sub">Cleanly separated into Company Borrows vs. Company Lends (zero shareholder surname misrouting)</span>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center">
+              ${exportBtn('trdPartnerLoansPanel', 'Trading_Partner_Sister_Loans')}
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>Facility Ref</th>
+                  <th${coStyleP}>Entity</th>
+                  <th>Direction</th>
+                  <th>Counterparty</th>
+                  <th>Voucher Trail</th>
+                  <th class="r">Principal ($)</th>
+                  <th class="r">Repaid ($)</th>
+                  <th class="r">Remaining ($)</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${loanList.length ? loanList.map(r => `
+                  <tr class="rrow">
+                    <td class="mono"><strong>${esc(r.id)}</strong></td>
+                    <td${coStyleP}>${coBadge(r.company)}</td>
+                    <td><span class="badge ${r.direction === 'Company Lends' ? 'badge-good' : 'badge-warn'}">${esc(r.direction)}</span></td>
+                    <td data-no-i18n="1"><strong>${esc(r.counterparty)}</strong></td>
+                    <td class="mono${r.vouchers_str ? '' : ' cell-empty'}" style="font-size:11.5px">${r.vouchers_str ? esc(r.vouchers_str) : '<span class="muted">None</span>'}</td>
+                    <td class="r mono">${fmtUSD(r.principal_usd, 2)}</td>
+                    <td class="r mono${r.repaid_usd > 0 ? '' : ' cell-zero'}">${r.repaid_usd > 0 ? fmtUSD(r.repaid_usd, 2) : '$0.00'}</td>
+                    <td class="r mono ${r.remaining_usd > 0.01 ? 'warn' : 'good'}"><strong>${fmtUSD(r.remaining_usd, 2)}</strong></td>
+                    <td><span class="badge ${r.remaining_usd <= 0.01 ? 'badge-muted' : (r.direction === 'Company Lends' ? 'badge-good' : 'badge-warn')}">${esc(r.status)}</span></td>
+                  </tr>
+                `).join('') : emptyRow(hideCoP ? 8 : 9, 'No partner or intercompany loan facilities in scope')}
+              </tbody>
+              <tfoot>
+                <tr class="totals-row">
+                  <td colspan="${hideCoP ? 4 : 5}"><strong>TOTAL LOAN FACILITIES (${fmtNum(loanList.length)} FACILITIES)</strong></td>
+                  <td class="r mono"><strong>${fmtUSD(sumLnPrin, 2)}</strong></td>
+                  <td class="r mono"><strong>${fmtUSD(sumLnRep, 2)}</strong></td>
+                  <td class="r mono"><strong>${fmtUSD(sumLnRem, 2)}</strong></td>
+                  <td></td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel-card" id="trdPartnerSoaPanel" style="margin-top:14px">
+          <div class="panel-head" style="flex-wrap:wrap;gap:8px">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <div class="panel-title"><span>${ic('ledger')} SHAREHOLDER CURRENT ACCOUNT SOA · GL 4515 (${fmtNum(soaList.length)} LINES)</span></div>
+              <div class="chip-bar">
+                <button type="button" class="filter-chip ${!activeSoaParty ? 'active' : ''}" data-trd-soa-party="">All Shareholders (${fmtNum(rankedShareholders.length)})</button>
+                ${rankedShareholders.slice(0, 6).map(sh => `<button type="button" class="filter-chip ${norm(sh) === norm(activeSoaParty) ? 'active' : ''}" data-trd-soa-party="${esc(sh)}" data-no-i18n="1">${esc(sh)} (${fmtNum(shFreqCounts.get(sh) || 0)})</button>`).join('')}
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center">
+              ${exportBtn('trdPartnerSoaPanel', 'Trading_Partner_4515_SOA')}
+            </div>
+          </div>
+          ${renderColFilterBar('trd_partner_soa')}
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  ${th('trd_partner_soa', 'Date', 'date')}
+                  ${th('trd_partner_soa', 'Voucher', 'voucher_ref')}
+                  <th${coStyleP}>Entity</th>
+                  ${th('trd_partner_soa', 'GL Account', 'account_code')}
+                  ${th('trd_partner_soa', 'Shareholder', 'shareholder')}
+                  <th>Description</th>
+                  ${th('trd_partner_soa', 'Debit ($)', 'debit_usd', 'r')}
+                  ${th('trd_partner_soa', 'Credit ($)', 'credit_usd', 'r')}
+                  ${th('trd_partner_soa', 'Running Bal ($)', 'running_balance_usd', 'r')}
+                </tr>
+              </thead>
+              <tbody>
+                ${shownSoa.length ? shownSoa.map(r => `
+                  <tr class="rrow" data-ind-row-tbl="trd_partner_soa" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
+                    <td class="mono">${esc(fmtDateDMY(r.date))}</td>
+                    <td class="mono"><strong>${esc(r.voucher_ref)}</strong></td>
+                    <td${coStyleP}>${coBadge(r.company)}</td>
+                    <td class="mono">${esc(r.account_code)}</td>
+                    <td data-no-i18n="1">${esc(r.shareholder)}</td>
+                    <td>${esc(r.notes)}</td>
+                    <td class="r mono${Number(r.debit_usd || 0) > 0.004 ? '' : ' cell-zero'}">${Number(r.debit_usd || 0) > 0.004 ? fmtUSD(r.debit_usd, 2) : '$0.00'}</td>
+                    <td class="r mono ${Number(r.credit_usd || 0) > 0.004 ? 'good' : 'cell-zero'}">${Number(r.credit_usd || 0) > 0.004 ? fmtUSD(r.credit_usd, 2) : '$0.00'}</td>
+                    <td class="r mono"><strong>${fmtSignedUSD(r.running_balance_usd, 2)}</strong></td>
+                  </tr>
+                `).join('') : emptyRow(soaCols, 'No GL 4515 shareholder journal entries match current filter')}
+                ${showMoreRow('trd_partner_soa', soaList.length, soaCols)}
+              </tbody>
+              <tfoot>
+                <tr class="totals-row">
+                  <td colspan="${hideCoP ? 5 : 6}"><strong>TOTAL GL 4515 CURRENT ACCOUNT SOA (${fmtNum(soaList.length)} ENTRIES)</strong></td>
+                  <td class="r mono"><strong>${fmtUSD(sumSoaDr, 2)}</strong></td>
+                  <td class="r mono"><strong>${fmtUSD(sumSoaCr, 2)}</strong></td>
+                  <td class="r mono"><strong>${fmtSignedUSD(-sumSoaNet, 2)}</strong></td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+
+        ${renderSiblingHubChartsRow({
+          id: 'trdPartnerChartsRow',
+          panelId: 'trdPartnersPanel',
+          left: { mode: 'group', groupKey: 'shareholder', valKey: 'invested_usd', fmt: 'usd', color: 'green', title: 'Invested Capital by Shareholder (GL 4515, $)', sub: 'Net cumulative funding across Shacman & Korri Auto' },
+          right: { mode: 'group', groupKey: 'company', valKey: 'invested_usd', fmt: 'usd', color: 'blue', title: 'Shareholder Capital by Entity ($)', sub: 'Shacman SAL vs. Korri Auto SAL' }
+        })}
+      `;
+    }
     const trd = computeTradingOperations();
     const s = trd.summary;
     const hideCo = trd.scopedCompanies.length === 1;
@@ -82955,7 +84213,96 @@
             <button type="button" class="raw-leg-act-btn raw-leg-act-wa" data-open-sup-stmt="${esc(party)}" data-stmt-leg="${esc(legKey)}" data-stmt-share="1" data-stmt-panel="${esc(pId)}" data-ui-tip="Share Leg Confirmation (WhatsApp / PDF)" aria-label="Share Leg Confirmation (WhatsApp / PDF)">${ic('send_msg')}</button>
           </span>` : '';
 
+        const ordChipF = STATE.trdOrdChipFilter || 'all';
+        const ordChip = (key, label) => `<button type="button" class="filter-chip ${ordChipF === key ? 'active' : ''}" data-trd-ord-chip="${esc(key)}">${label}</button>`;
+        const ordBaseRows = (trd.confirmedOrderRows || []).filter(r => {
+          if (f === 'shacman' && r.company !== 'Shacman') return false;
+          if (f === 'korri' && r.company !== 'Korri Auto') return false;
+          return matchPayQ(r.supplier, r.company, r.description, r.obligation_type, r.voucher_ref, r.account_code);
+        });
+        let ordList = ordBaseRows.filter(r => {
+          if (ordChipF === 'orders') return r.obligation_type === 'Confirmed Supplier Order';
+          if (ordChipF === 'bills_notes') return r.obligation_type === 'Outstanding Bill' || r.obligation_type === 'Long-Term Bill Note';
+          if (ordChipF === 'open_only') return r.counted_external !== false && Number(r.remaining_usd || 0) > 0.005;
+          return true;
+        });
+        ordList = regPanelRows('trdConfirmedOrdersPanel', ordList, 'trd_orders');
+        const shownOrd = ordList.slice(0, shownCount('trd_orders'));
+        const ordCounted = ordList.filter(r => r.counted_external !== false);
+        const sumOrdInv = round2(ordCounted.reduce((a, r) => a + Number(r.invoiced_usd || 0), 0));
+        const sumOrdPaid = round2(ordCounted.reduce((a, r) => a + Number(r.paid_usd || 0), 0));
+        const sumOrdRem = round2(ordCounted.reduce((a, r) => a + Number(r.remaining_usd || 0), 0));
+        const ordCols = hideCo ? 9 : 10;
+        const canTrdOrdUi = Boolean(canTrdPurExp || trdPurLens.books);
+
         return `
+          <div class="panel-card" id="trdConfirmedOrdersPanel" style="margin-top:14px">
+            <div class="panel-head" style="flex-wrap:wrap;gap:8px">
+              <div>
+                <div class="panel-title"><span>${ic('trd_purchases')} CONFIRMED UNPAID ORDERS, OUTSTANDING BILLS &amp; LONG-TERM BILL NOTES (${fmtNum(ordList.length)})</span></div>
+                <span class="ph-sub">${canTrdOrdUi ? 'Open factory supply contracts, local workshop bills &amp; GL 4659 property lease notes (IC parts ref PU0000012 shown separately without double-counting)' : 'Restricted by seat permissions'}</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                ${exportBtn('trdConfirmedOrdersPanel', 'Trading_Confirmed_Orders_Bill_Notes')}
+              </div>
+            </div>
+            <div class="table-toolbar" style="padding-top:6px;padding-bottom:6px">
+              <div class="chip-bar">
+                ${ordChip('all', `All Commitments (${fmtNum(ordBaseRows.length)})`)}
+                ${ordChip('orders', 'Factory Orders')}
+                ${ordChip('bills_notes', 'Bills &amp; GL 4659 Notes')}
+                ${ordChip('open_only', 'Open Balance > $0')}
+              </div>
+            </div>
+            ${renderColFilterBar('trd_orders')}
+            <div class="table-wrap">
+              <table class="ledger-table">
+                <thead>
+                  <tr>
+                    ${th('trd_orders', 'Ref', 'voucher_ref')}
+                    <th${coStyle}>Entity</th>
+                    ${th('trd_orders', 'Obligation Type', 'obligation_type')}
+                    ${th('trd_orders', 'GL', 'account_code')}
+                    ${th('trd_orders', 'Supplier / Counterparty', 'supplier')}
+                    <th>Item / Lease Scope</th>
+                    ${th('trd_orders', 'Invoiced ($)', 'invoiced_usd', 'r')}
+                    ${th('trd_orders', 'Paid ($)', 'paid_usd', 'r')}
+                    ${th('trd_orders', 'Remaining ($)', 'remaining_usd', 'r')}
+                    ${th('trd_orders', 'Status', 'status')}
+                  </tr>
+                </thead>
+                <tbody>
+                  ${shownOrd.length ? shownOrd.map(r => {
+                    const isMutedOrd = r.counted_external === false || Number(r.remaining_usd || 0) <= 0.005;
+                    return `
+                    <tr class="rrow" data-ind-row-tbl="trd_orders" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
+                      <td class="mono"><strong>${esc(r.voucher_ref || r.id)}</strong></td>
+                      <td${coStyle}>${coBadge(r.company)}</td>
+                      <td>${esc(r.obligation_type)}</td>
+                      <td class="mono">${esc(r.account_code)}</td>
+                      <td><strong>${esc(r.supplier)}</strong></td>
+                      <td>${esc(r.description)}</td>
+                      <td class="r mono">${canTrdOrdUi ? fmtUSD(r.invoiced_usd, 2) : '<span class="muted">Restricted</span>'}</td>
+                      <td class="r mono${canTrdOrdUi && Number(r.paid_usd || 0) < 0.005 ? ' cell-zero' : ''}">${canTrdOrdUi ? fmtUSD(Number(r.paid_usd || 0) >= 0.005 ? r.paid_usd : 0, 2) : '<span class="muted">Restricted</span>'}</td>
+                      <td class="r mono ${canTrdOrdUi ? (isMutedOrd ? 'muted' : 'warn') : ''}">${canTrdOrdUi ? `<strong>${fmtUSD(r.remaining_usd, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                      <td>${canTrdOrdUi ? `<span class="badge ${isMutedOrd ? 'badge-muted' : (r.paid_usd > 0 ? 'badge-brass' : 'badge-warn')}">${esc(r.status)}</span>` : '<span class="muted">Restricted</span>'}</td>
+                    </tr>`;
+                  }).join('') : emptyRow(ordCols, 'No confirmed orders or bill notes match current filter')}
+                  ${showMoreRow('trd_orders', ordList.length, ordCols)}
+                </tbody>
+                <tfoot>
+                  <tr class="totals-row">
+                    <td colspan="${hideCo ? 5 : 6}"><strong>TOTAL EXTERNAL ORDERS, BILLS &amp; GL 4659 NOTES (${fmtNum(ordCounted.length)} LINES)</strong></td>
+                    <td class="r mono">${canTrdOrdUi ? `<strong>${fmtUSD(sumOrdInv, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                    <td class="r mono">${canTrdOrdUi ? `<strong>${fmtUSD(sumOrdPaid, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                    <td class="r mono">${canTrdOrdUi ? `<strong>${fmtUSD(sumOrdRem, 2)}</strong>` : '<span class="muted">Restricted</span>'}</td>
+                    <td>${Boolean(trdPurLens.books) && ordChipF === 'all' ? `Incl. 1689 Loans: <strong>${fmtUSD(s.totalObligationsUsd, 2)}</strong>` : ''}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+
           <div class="panel-card" id="trdOemPayablesPanel" style="margin-top:14px">
             <div class="panel-head" style="flex-wrap:wrap;gap:8px">
               <div>
@@ -83722,14 +85069,15 @@
   function computeRealEstateOperations(opts = {}) {
     const ignoreSearch = Boolean(opts.ignoreSearch);
     const ignoreRls = Boolean(opts.ignoreRls);
+    const offScope = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
     const activeCo = opts.company || STATE.company || 'manufacturing-group';
     const selectedEntityName = RE_ENTITY_KEYS.includes(activeCo) ? COMPANY_BU_MATCH[activeCo] : null;
     const demoActive = isDemoScopeActive();
     const rePm = industryPeriodMatcher(opts);
     const reHSig = (typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Real Estate & Property') && typeof computePartyHygieneSig === 'function') ? computePartyHygieneSig('Real Estate & Property') : '0';
     const reWSig = (typeof computeWatermarkSig === 'function') ? computeWatermarkSig('Real Estate & Property') : '0';
-    const sig = `${activeCo}|${demoActive ? 1 : 0}|${ignoreRls ? 1 : 0}|${rePm.sig}|${(SEED && SEED._industryRev) || 0}|${STATE._indCustomRev || 0}|${JSON.stringify(STATE.industryRowEdits || {})}|${ignoreSearch ? '' : (STATE.search || '')}|${allowedCompanyNames().join(',')}|h:${reHSig}|w:${reWSig}`;
-    if (!ignoreSearch && !ignoreRls && !opts.excludeReceiptId && _reOpsCache && _reOpsSig === sig) return _reOpsCache;
+    const sig = `${activeCo}|${demoActive ? 1 : 0}|${ignoreRls ? 1 : 0}|${offScope ? 'off1' : 'off0'}|${rePm.sig}|${(SEED && SEED._industryRev) || 0}|${STATE._indCustomRev || 0}|${JSON.stringify(STATE.industryRowEdits || {})}|${ignoreSearch ? '' : (STATE.search || '')}|${allowedCompanyNames().join(',')}|h:${reHSig}|w:${reWSig}`;
+    if (!ignoreSearch && !ignoreRls && !opts.ignoreBookScope && !opts.excludeReceiptId && _reOpsCache && _reOpsSig === sig) return _reOpsCache;
     const liveRe = (SEED && SEED.industryLive && SEED.industryLive.realestate) || null;
     const pickRe = (key, fallback) => {
       if (!liveRe || !Array.isArray(liveRe[key]) || !liveRe[key].length) return industryDemoRows(fallback);
@@ -83875,8 +85223,9 @@
     const seededReAllocById = new Map();
     receipts.forEach(r => {
       if (!r || !r.id) return;
+      const effR = offScope ? officialReReceiptAdjusted(r) : r;
       seededReAllocById.set(String(r.id).trim().toUpperCase(), {
-        alloc: Number(r.allocated_inv_usd || 0),
+        alloc: Number(effR.allocated_inv_usd || 0),
         company: r.company || '',
         tenant: r.tenant || '',
         date: String(r.date || '').slice(0, 10)
@@ -83924,11 +85273,42 @@
       if (cur.voided || cur.voided_at) return;
       activeReRct.push(cur);
     });
+    const offExcludedReRctIds = new Set();
+    if (offScope) {
+      ensureOfficialLookups();
+      const filterReArr = (arr, tk) => {
+        if (!Array.isArray(arr) || !arr.length) return;
+        const kept = arr.filter(r => isOfficialRecord(r, tk));
+        arr.length = 0;
+        arr.push(...kept);
+      };
+      filterReArr(properties, 're_properties');
+      filterReArr(units, 're_units');
+      filterReArr(leases, 're_leases');
+      filterReArr(activeReInv, 're_invoicing');
+      filterReArr(sales, 're_sales');
+      filterReArr(instalments, 're_instalments');
+      filterReArr(valuations, 're_valuations');
+      filterReArr(ownership, 're_ownership');
+      filterReArr(workorders, 're_workorders');
+      filterReArr(recharges, 're_recharges');
+      invoices.length = 0; invoices.push(...activeReInv);
+      const visReRcts = [];
+      activeReRct.forEach(r => {
+        const ridUp = String((r && r.id) || '').trim().toUpperCase();
+        if (!isOfficialRecord(r, 're_receipts')) {
+          if (ridUp) offExcludedReRctIds.add(ridUp);
+          return;
+        }
+        visReRcts.push(officialReReceiptAdjusted(r));
+      });
+      activeReRct.length = 0; activeReRct.push(...visReRcts);
+    }
     receipts.length = 0; receipts.push(...activeReRct);
     const seenActiveReRctIds = new Set(activeReRct.map(r => String((r && r.id) || '').trim().toUpperCase()).filter(Boolean));
     const reAllocEvents = activeReRct.slice();
     seededReAllocById.forEach((meta, ridUp) => {
-      if (meta && meta.alloc > 0.005 && !seenActiveReRctIds.has(ridUp)) {
+      if (meta && meta.alloc > 0.005 && !seenActiveReRctIds.has(ridUp) && !offExcludedReRctIds.has(ridUp)) {
         reAllocEvents.push({ id: ridUp, date: meta.date, company: meta.company, tenant: meta.tenant, allocated_inv_usd: 0, _voidedSeeded: true });
       }
     });
@@ -84323,7 +85703,7 @@
         unrechargedUsd
       }
     };
-    if (!ignoreSearch && !ignoreRls) {
+    if (!ignoreSearch && !ignoreRls && !opts.ignoreBookScope && !opts.excludeReceiptId) {
       _reOpsCache = res;
       _reOpsSig = sig;
     }
@@ -86701,7 +88081,7 @@
     if (_rePhase3BillInFlight.has(lidKey)) {
       return { ok: false, code: 'in_flight' };
     }
-    const allRe = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true });
+    const allRe = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true, ignoreBookScope: true });
     const lease = (allRe.leases || []).find(l => l && String(l.id || '').trim().toUpperCase() === lidKey);
     if (!lease) {
       toast('Lease contract not found in current scope', 'err');
@@ -87513,6 +88893,7 @@
   // PHASE 5 — INSURANCE & BROKERAGE OPERATIONAL HUBS (INS · Bdeir Insurance Brokerage)
   // ============================================================================
   function computeInsuranceOperations(opts = {}) {
+    const offScope = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
     const co = 'Insurance Company';
     const insUser = activeUser();
     const isInsSusp = !insUser || String(insUser.status || '') === 'Suspended' || Boolean(insUser.locked || STATE.kioskLocked);
@@ -87901,13 +89282,15 @@
     renewals.length = 0; renewals.push(...activeInsRenewals);
     statements.forEach((r, i) => { const p = getIndustryWorkflowPatch('ins_statements', r.id); if (p) statements[i] = Object.assign({}, r, p); });
 
-    const rlsPols = rlsInsAllowed ? policies : [];
-    const rlsRen = rlsInsAllowed ? renewals : [];
-    const rlsItems = rlsInsAllowed ? items : [];
-    const rlsBill = rlsInsAllowed ? billing : [];
-    const rlsRem = rlsInsAllowed ? remittances : [];
-    const rlsStmt = rlsInsAllowed ? statements : [];
-    const rlsClaims = rlsInsAllowed ? claims : [];
+    const rlsPols = rlsInsAllowed ? (offScope ? policies.filter(r => isOfficialRecord(r, 'ins_policies')) : policies) : [];
+    const rlsRen = rlsInsAllowed ? (offScope ? renewals.filter(r => isOfficialRecord(r, 'ins_renewals')) : renewals) : [];
+    const rlsItems = rlsInsAllowed ? (offScope ? items.filter(r => isOfficialRecord(r, 'ins_items')) : items) : [];
+    const rlsBill = rlsInsAllowed ? (offScope ? billing.filter(r => isOfficialRecord(r, 'ins_billing')) : billing) : [];
+    const rlsRem = rlsInsAllowed ? (offScope ? remittances.filter(r => isOfficialRecord(r, 'ins_remittances')) : remittances) : [];
+    const rlsStmt = rlsInsAllowed ? (offScope ? statements.filter(r => isOfficialRecord(r, 'ins_statements')) : statements) : [];
+    const rlsClaims = rlsInsAllowed ? (offScope ? claims.filter(r => isOfficialRecord(r, 'ins_claims')) : claims) : [];
+    const visCatalogue = offScope ? catalogue.filter(r => isOfficialRecord(r, 'ins_catalogue')) : catalogue;
+    const visAgreements = offScope ? agreements.filter(r => isOfficialRecord(r, 'ins_agreements')) : agreements;
 
     const fPolicies = insPm.pr ? rlsPols.filter(r => insPm.matchDate(r.date)) : rlsPols;
     const fBilling = insPm.pr ? rlsBill.filter(r => insPm.matchDate(r.date)) : rlsBill;
@@ -87966,15 +89349,15 @@
       remittances: fRemittances,
       statements: fStatements,
       claims: fClaims,
-      catalogue,
-      agreements,
+      catalogue: visCatalogue,
+      agreements: visAgreements,
       summary: {
-        totalPolicyCount: (!rlsInsAllowed || liveIns || insPm.pr ? fPolicies.filter(p => !/endorsement/i.test(String(p.type || ''))).length : (38 + customPolOnlyCount)),
-        endorsementCount: (!rlsInsAllowed || liveIns || insPm.pr ? fPolicies.filter(p => /endorsement/i.test(String(p.type || ''))).length : (4 + customEndOnlyCount)),
-        carriersCount: isDemoScopeActive() ? 6 : (new Set([].concat(fPolicies.map(p => p.carrier), agreements.map(a => a.carrier)).filter(Boolean)).size || 0),
-        linesCount: isDemoScopeActive() ? 12 : (new Set([].concat(catalogue.map(c => c.line), fPolicies.map(p => p.line)).filter(Boolean)).size || 0),
-        productsCount: isDemoScopeActive() ? (catalogue.length >= 52 ? catalogue.length : 52) : catalogue.length,
-        agreementsCount: liveIns ? agreements.length : (21 + customInsAgr.length),
+        totalPolicyCount: (!rlsInsAllowed || offScope || liveIns || insPm.pr ? fPolicies.filter(p => !/endorsement/i.test(String(p.type || ''))).length : (38 + customPolOnlyCount)),
+        endorsementCount: (!rlsInsAllowed || offScope || liveIns || insPm.pr ? fPolicies.filter(p => /endorsement/i.test(String(p.type || ''))).length : (4 + customEndOnlyCount)),
+        carriersCount: isDemoScopeActive() ? 6 : (new Set([].concat(fPolicies.map(p => p.carrier), visAgreements.map(a => a.carrier)).filter(Boolean)).size || 0),
+        linesCount: isDemoScopeActive() ? 12 : (new Set([].concat(visCatalogue.map(c => c.line), fPolicies.map(p => p.line)).filter(Boolean)).size || 0),
+        productsCount: isDemoScopeActive() ? (visCatalogue.length >= 52 ? visCatalogue.length : 52) : visCatalogue.length,
+        agreementsCount: (liveIns || offScope) ? visAgreements.length : (21 + customInsAgr.length),
         gwpUsd,
         grossComm7063Usd,
         discount7065Usd,
@@ -92247,7 +93630,7 @@
         slicerSummaryEn: '',
         slicerSummaryAr: '',
         slicerSummaryFr: '',
-        scopeKey: `pbi|${ind}|${coKey}|restricted|b0|p0`,
+        scopeKey: `pbi|${ind}|${coKey}|restricted|b0|p0|${isOfficialScopeActive() ? 'off1' : 'off0'}`,
         canViewBooks: false,
         canViewProfit: false,
         canViewSentinels: Boolean(lens.sentinels),
@@ -92618,7 +94001,7 @@
     }
 
     const indRevTok = `r${(SEED && SEED._customRev) || 0}:${(SEED && SEED._industryRev) || 0}:${(STATE && STATE._indCustomRev) || 0}:${(STATE && STATE._customRev) || 0}:${filteredRows.length}:${kpis.map(x => x.valStr).join('~')}`;
-    const scopeKey = `pbi|${ind}|${coKey}|${activePage.id}|${fState.period || 'all'}|${fState.dim || ''}|${searchNorm}|${canViewBooks ? 'b1' : 'b0'}|${canViewProfit ? 'p1' : 'p0'}|${pbiLensFlags.canViewExpenses ? 'e1' : 'e0'}|${pbiLensFlags.canViewTax ? 't1' : 't0'}|${pbiLensFlags.canViewPartners ? 'j1' : 'j0'}|${indRevTok}`;
+    const scopeKey = `pbi|${ind}|${coKey}|${activePage.id}|${fState.period || 'all'}|${fState.dim || ''}|${searchNorm}|${isOfficialScopeActive() ? 'off1' : 'off0'}|${canViewBooks ? 'b1' : 'b0'}|${canViewProfit ? 'p1' : 'p0'}|${pbiLensFlags.canViewExpenses ? 'e1' : 'e0'}|${pbiLensFlags.canViewTax ? 't1' : 't0'}|${pbiLensFlags.canViewPartners ? 'j1' : 'j0'}|${indRevTok}`;
     const facts = {
       industry: ind,
       pageId: activePage.id,
@@ -94091,8 +95474,10 @@
       'trd_inv_tbl': 0,
       'trd_tgt_tbl': 'trd_tgt_custom',
       'trd_imp_tbl': 2,
+      'trd_orders_tbl': 'trd_orders_custom',
       'trd_vin_tbl': 3,
       'trd_wh_tbl': 4,
+      'trd_partners_tbl': 'trd_partners_custom',
       're_leases_tbl': 1,
       're_prop_tbl': 0,
       're_sales_tbl': 2,
@@ -94125,6 +95510,93 @@
         headers: ['Schedule ID', 'Entity', 'Category / Segment', 'Effective From', 'Effective To', 'Unit Net ($)', 'Target ($)', 'Actual Sales ($)'],
         rows: tgts.map(r => [r.id, r.company, r.category || r.segment, r.start_date || `${r.month}-01`, r.end_date || 'Open', fmtUSD(r.unit_net_usd || r.list_floor_usd || 0, 0), fmtUSD(r.target_ttc, 0), fmtUSD(r.actual_ttc, 0)]),
         totals: [`${tgts.length} Schedules`, 'Shacman + Korri Auto', 'All Categories', 'Chronological', '0 Overlaps', 'Active List', fmtUSD(sumTgt, 0), fmtUSD(sumAct, 0)]
+      };
+    }
+    if (mapped === 'trd_orders_custom') {
+      const uOrd = typeof activeUser === 'function' ? activeUser() : null;
+      const lensOrd = seatLens(uOrd);
+      if (!(lensOrd.books || lensOrd.expenses)) {
+        return {
+          tableTitle: 'Restricted Confirmed Orders & Bills',
+          headers: ['Status', 'Requirement'],
+          rows: [['Restricted', 'Requires Expenses or Cash Flow & General Ledger permissions']],
+          totals: ['Restricted', 'Seat Lens Enforced']
+        };
+      }
+      const trd = computeTradingOperations({ ignoreSearch: true });
+      let ords = trd.confirmedOrderRows || [];
+      if (!ords.length && isDemoScopeActive()) {
+        ords = [
+          { id: 'ORD-TRD-DEMO-01', company: 'Shacman', obligation_type: 'Confirmed Supplier Order', supplier: 'Demo Heavy OEM Supplier', account_code: '4011', invoiced_usd: 185000, paid_usd: 45000, remaining_usd: 140000, counted_external: true },
+          { id: 'ORD-TRD-DEMO-02', company: 'Korri Auto', obligation_type: 'Long-Term Bill Note', supplier: 'Demo Trailer & Parts Vendor', account_code: '4659', invoiced_usd: 41250, paid_usd: 0, remaining_usd: 41250, counted_external: true }
+        ];
+      }
+      const sumTot = round2(ords.filter(r => r.counted_external !== false).reduce((a, r) => a + Number(r.invoiced_usd != null ? r.invoiced_usd : (r.total_usd || 0)), 0));
+      const sumPaid = round2(ords.filter(r => r.counted_external !== false).reduce((a, r) => a + Number(r.paid_usd || 0), 0));
+      const sumRem = round2(ords.filter(r => r.counted_external !== false).reduce((a, r) => a + Number(r.remaining_usd || 0), 0));
+      return {
+        tableTitle: 'Confirmed Unpaid Supplier Orders, Outstanding Bills & GL 4659 Notes',
+        headers: ['Order ID', 'Entity', 'Obligation Type', 'Supplier / Vendor', 'GL Account', 'Contract ($)', 'Paid ($)', 'Remaining ($)'],
+        rows: ords.map(r => {
+          const rowArr = [
+            r.id,
+            r.company,
+            r.counted_external === false ? `${r.obligation_type} (IC Ref)` : r.obligation_type,
+            r.supplier,
+            r.account_code || '4011',
+            fmtUSD(r.invoiced_usd != null ? r.invoiced_usd : (r.total_usd || 0), 2),
+            fmtUSD(r.paid_usd || 0, 2),
+            fmtUSD(r.remaining_usd || 0, 2)
+          ];
+          rowArr._rid = String(r.id || '');
+          rowArr._co = String(r.company || '');
+          return rowArr;
+        }),
+        totals: [`${ords.length} Lines`, 'Shacman + Korri Auto', 'External AP + 4659', 'Confirmed Balances', '4011 / 4659', fmtUSD(sumTot, 2), fmtUSD(sumPaid, 2), fmtUSD(sumRem, 2)]
+      };
+    }
+    if (mapped === 'trd_partners_custom') {
+      const uTbl = typeof activeUser === 'function' ? activeUser() : null;
+      const lensTbl = seatLens(uTbl);
+      if (!(lensTbl.books && lensTbl.partnerSplits)) {
+        return {
+          tableTitle: 'Restricted Trading Shareholders Cap Table',
+          headers: ['Status', 'Requirement'],
+          rows: [['Restricted', 'Requires Cash Flow, General Ledger & Partner Splits permissions']],
+          totals: ['Restricted', 'Seat Lens Enforced']
+        };
+      }
+      const trd = computeTradingOperations({ ignoreSearch: true });
+      let prts = trd.partnerRows || [];
+      if (!prts.length && isDemoScopeActive()) {
+        prts = [
+          { id: 'PRT-TRD-DEMO-01', account_code: '45150001', company: 'Shacman', shareholder: 'Demo Shareholder A', share_pct: 60, should_pay_usd: 180000, invested_usd: 205000, share_capital_usd: 0, settlement_balance_usd: 25000 },
+          { id: 'PRT-TRD-DEMO-02', account_code: '45150002', company: 'Korri Auto', shareholder: 'Demo Shareholder B', share_pct: 40, should_pay_usd: 120000, invested_usd: 95000, share_capital_usd: 50000, settlement_balance_usd: -25000 }
+        ];
+      }
+      const sumShould = round2(prts.reduce((a, r) => a + Number(r.should_pay_usd || 0), 0));
+      const sumInv = round2(prts.reduce((a, r) => a + Number(r.invested_usd || 0), 0));
+      const sumCap = round2(prts.reduce((a, r) => a + Number(r.share_capital_usd || 0), 0));
+      const sumSet = round2(prts.reduce((a, r) => a + Number(r.settlement_balance_usd || 0), 0));
+      return {
+        tableTitle: 'Trading Shareholders Cap Table & GL 4515 Investment Ledger',
+        headers: ['Record ID', 'Entity', 'Shareholder', 'GL Code', 'Share %', 'Should Invest ($)', 'Invested 4515 ($)', 'Settlement / 1013 ($)'],
+        rows: prts.map(r => {
+          const rowArr = [
+            r.id,
+            r.company,
+            r.shareholder,
+            r.account_code || '4515',
+            `${Number(r.share_pct || 0).toFixed(1)}%`,
+            fmtUSD(r.should_pay_usd || 0, 2),
+            fmtUSD(r.invested_usd || 0, 2),
+            fmtSignedUSD(r.settlement_balance_usd || 0, 2)
+          ];
+          rowArr._rid = String(r.id || '');
+          rowArr._co = String(r.company || '');
+          return rowArr;
+        }),
+        totals: [`${prts.length} Positions`, 'Shacman + Korri Auto', 'Cap Table', '4515* / 1013', '100.0%', fmtUSD(sumShould, 2), fmtUSD(sumInv, 2), `${fmtSignedUSD(sumSet, 2)} (Cap ${fmtUSD(sumCap, 0)})`]
       };
     }
     if (mapped === 'hld_pairs_custom') {
@@ -94245,8 +95717,10 @@
         { key: 'trd_inv_tbl', label: 'Sales Invoices & Books', view: 'trd_sales', newView: 'trd_sales' },
         { key: 'trd_tgt_tbl', label: 'Price Lists & Tariffs', view: 'trd_targets', newView: 'trd_targets' },
         { key: 'trd_imp_tbl', label: 'Imports & Landed Cost', view: 'trd_purchases', newView: 'trd_purchases' },
+        { key: 'trd_orders_tbl', label: 'Confirmed Orders & GL 4659', view: 'trd_purchases', newView: 'trd_purchases' },
         { key: 'trd_vin_tbl', label: 'Showroom Serial Units (VINs)', view: 'trd_trucks', newView: 'trd_trucks' },
-        { key: 'trd_wh_tbl', label: '5-Warehouse Spare Parts', view: 'trd_stock', newView: 'trd_stock' }
+        { key: 'trd_wh_tbl', label: '5-Warehouse Spare Parts', view: 'trd_stock', newView: 'trd_stock' },
+        { key: 'trd_partners_tbl', label: 'Shareholders Cap Table (4515)', view: 'trd_partners', newView: 'trd_partners' }
       ],
       'Real Estate & Property': [
         { key: 're_leases_tbl', label: 'Active Leases & Rent Roll', view: 're_leases', newView: 're_leases' },
@@ -94267,9 +95741,10 @@
       ? allTabs
       : allTabs.filter(t => {
           if (t.view && typeof canViewView === 'function' && !canViewView(t.view, u)) return false;
-          if (t.key === 'hld_partners_tbl' && !(lens.books && lens.partnerSplits)) return false;
+          if ((t.key === 'hld_partners_tbl' || t.key === 'trd_partners_tbl') && !(lens.books && lens.partnerSplits)) return false;
           if (restrictedIndTables.has(t.key) && !lens.books) return false;
           if (t.key === 'trd_imp_tbl' && !lens.expenses && !lens.profit) return false;
+          if (t.key === 'trd_orders_tbl' && !lens.expenses && !lens.books) return false;
           return true;
         });
     if (!tabs.length) {
@@ -94542,7 +96017,7 @@
     const salaryFin = Boolean(seatFullFin || (fullFin && opts.forceSalaries !== false));
     const tblSig = opts.forceFullFin ? 'FORCE' : CASH_TILL_DELTA_KEYS.map(tk => canAccessTable(tk, u) ? '1' : '0').join('');
     const crCount = Object.values(STATE.customRecords || {}).reduce((a, arr) => a + (Array.isArray(arr) ? arr.length : 0), 0);
-    const cacheKey = `${ind}|${effScopeKey}|${(allowed || []).join(',')}|${fullFin ? 1 : 0}${salaryFin ? 1 : 0}|${tblSig}|${isDemoScopeActive() ? 1 : 0}|${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${SEED._industryRev || 0}|${STATE._indCustomRev || 0}|${crCount}|${indCashStrHash(JSON.stringify(STATE.industryRowEdits || {}))}|${indCashStrHash(JSON.stringify(STATE.industryCustomRows || {}))}|${((SEED.records && SEED.records.sales_tickets) || []).length}`;
+    const cacheKey = `${ind}|${effScopeKey}|${(allowed || []).join(',')}|${fullFin ? 1 : 0}${salaryFin ? 1 : 0}|${isOfficialScopeActive(u) ? 'off1' : 'off0'}|${tblSig}|${isDemoScopeActive() ? 1 : 0}|${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${SEED._industryRev || 0}|${STATE._indCustomRev || 0}|${crCount}|${indCashStrHash(JSON.stringify(STATE.industryRowEdits || {}))}|${indCashStrHash(JSON.stringify(STATE.industryCustomRows || {}))}|${((SEED.records && SEED.records.sales_tickets) || []).length}`;
     const _indCashMovesCache = buildIndustryCashMoves._cache || (buildIndustryCashMoves._cache = new Map());
     let all = _indCashMovesCache.get(cacheKey);
     if (!all) {
@@ -94559,6 +96034,7 @@
   }
 
   function buildIndustryCashMovesAll(ind, effRawKey, effScopeKey, allowed, fullFin, salaryFin = fullFin, tblUser = null) {
+    const offScope = isOfficialScopeActive(tblUser || activeUser());
     const indCanTbl = tk => !tblUser || canAccessTable(tk, tblUser);
     const canSalInd = salaryFin && indCanTbl('salaries');
     const canLoanInd = fullFin && indCanTbl('loans');
@@ -94632,7 +96108,7 @@
         if (seen) { if (seen.has(String(r.id))) return; seen.add(String(r.id)); }
         out.push(r);
       });
-      return out;
+      return offScope ? out.filter(r => isOfficialRecord(r, key)) : out;
     };
     const scopedSeed = key => ((SEED.records && SEED.records[key]) || []).filter(r => r && matchCo(r));
 
@@ -94645,7 +96121,7 @@
       ((STATE.customRecords && STATE.customRecords.sales_tickets) || []).forEach(t => { if (t) ticketIds.add(String(t.id)); });
       // Resort expenses reach ISABI only as repair work orders and diesel intakes (both from Expenses_Data) until the
       // top-up loads the expense sheet itself; a resort with loaded expense rows takes those and not these.
-      const resortsWithExpenses = new Set(scopedSeed('expenses').map(e => String(e.company || '')));
+      const resortsWithExpenses = new Set(scopedSeed('expenses').filter(e => !isAppRecord(e)).map(e => String(e.company || '')));
       const isDieselTxt = s => /diesel|mazout|generator fuel/i.test(String(s || ''));
       (hsp.venueRows || []).forEach(r => {
         if (!r || ticketIds.has(String(r.id))) return;
@@ -94694,7 +96170,7 @@
         addMv(b.id, b.date, b.company || 'Insurance Company', 'sales', 'Premium Collection', b.client, `Policy ${b.policy_no || b.policy_id || b.id} · ${b.carrier || ''}`, b.receipt_ref && !/pending/i.test(b.receipt_ref) ? b.receipt_ref : b.id, 'Cash', got, 0, 'ins_billing', b);
       });
       // Remittances to insurers carry no payment date yet (see the missing sheets): not on a till day.
-    } else if (ind === 'Holding & Treasury' && isDemoScopeActive()) {
+    } else if (ind === 'Holding & Treasury' && isDemoScopeActive() && !offScope) {
       if (fullFin) addMv('hld-mv-9', '2026-10-30', 'Bdeir Holding', 'loan', 'Partner Distribution Pool', 'Shareholder Pool (10 Slots)', 'Monthly group treasury settlement', 'HLD-4515-10', 'Bank Transfer', 42500, 0, 'loans');
       addMv('hld-mv-10', '2026-10-29', 'Bdeir Holding', 'exp', 'Corporate Shared Services', 'Bdeir Holding HQ', 'Group audit, legal & cloud infrastructure', 'HLD-EXP-22', 'Cash', -14200, 0, 'expenses');
     }
@@ -94711,11 +96187,17 @@
       const knd = receiptKind(rc);
       if (knd !== 'Settlement' && knd !== 'VAT received' && mth !== 'Rent' && mth !== 'VATRent') return;
       if (isCarriedBalanceMethod(rc)) return;
-      const lRaw = Number(rc.lbp_amount || 0);
-      const u = mth === 'Rent' ? -round2(Number(rc.usd_amount != null ? rc.usd_amount : rc.amount || 0))
-        : (knd === 'Settlement' ? round2(lRaw ? Number(rc.usd_amount || 0) : Number(rc.usd_amount != null ? rc.usd_amount : rc.amount || 0)) : 0);
-      const l = mth === 'VATRent' ? -Math.round(lRaw || ((Number(rc.amount || 0) + Number(rc.discount || 0)) * 89500))
-        : (knd === 'VAT received' ? Math.round(lRaw || (Number(rc.amount || 0) * 89500)) : Math.round(lRaw));
+      const rcOff = offScope ? officialReceiptAmounts(rc, true) : null;
+      const origRcUsd = Number(rc.usd_amount != null ? rc.usd_amount : rc.amount || 0);
+      const rcRatio = (rcOff && Math.abs(origRcUsd) > 0.0001) ? (rcOff.amount / origRcUsd) : 1;
+      const lRaw = Math.round(Number(rc.lbp_amount || 0) * rcRatio);
+      const effRcAmt = rcOff ? rcOff.amount : Number(rc.amount || 0);
+      const effRcDisc = rcOff ? rcOff.discount : Number(rc.discount || 0);
+      const effRcUsd = rcOff ? rcOff.amount : origRcUsd;
+      const u = mth === 'Rent' ? -round2(effRcUsd)
+        : (knd === 'Settlement' ? round2(lRaw ? effRcAmt : effRcUsd) : 0);
+      const l = mth === 'VATRent' ? -Math.round(lRaw || ((effRcAmt + effRcDisc) * 89500))
+        : (knd === 'VAT received' ? Math.round(lRaw || (effRcAmt * 89500)) : Math.round(lRaw));
       addMv(rc.id, rc.date, rc.company, 'sales', 'Customer Receipt', rc.customer || 'Customer', cleanLedgerNote(rc.notes) || 'Customer settlement', shortVoucherRef(rc.reference || rc.name || rc.id), mth || 'Cash', u, l, 'receipts', rc);
     });
     if (indCanTbl('expenses')) effectiveRows('expenses', scopedSeed('expenses'), null).forEach(e => {
@@ -94730,14 +96212,18 @@
       const knd = settlementKind(sp);
       if (knd !== 'Payment' && knd !== 'VAT paid') return;
       if (isCarriedBalanceMethod(sp)) return;
-      const lRaw = Number(sp.lbp_amount || 0);
-      const u = knd === 'Payment' ? -round2(lRaw ? Number(sp.usd_amount || 0) : Number(sp.usd_amount != null ? sp.usd_amount : sp.amount || 0)) : 0;
-      const l = knd === 'Payment' ? -Math.round(lRaw) : -Math.round(lRaw || Math.round(Number(sp.amount || 0) * 89500));
+      const spOff = offScope ? officialSettlementAmounts(sp, true) : null;
+      const origSpUsd = Number(sp.usd_amount != null ? sp.usd_amount : sp.amount || 0);
+      const spRatio = (spOff && Math.abs(origSpUsd) > 0.0001) ? (spOff.amount / origSpUsd) : 1;
+      const lRaw = Math.round(Number(sp.lbp_amount || 0) * spRatio);
+      const u = knd === 'Payment' ? -round2(spOff ? spOff.amount : (lRaw ? Number(sp.usd_amount || 0) : origSpUsd)) : 0;
+      const l = knd === 'Payment' ? -Math.round(lRaw) : -Math.round(lRaw || Math.round((spOff ? spOff.amount : Number(sp.amount || 0)) * 89500));
       addMv(sp.id, sp.date, sp.company, 'exp', 'Supplier Settlement', sp.supplier || 'Supplier', cleanLedgerNote(sp.notes) || 'Supplier payment', shortVoucherRef(sp.reference || sp.name || sp.id), sp.method || 'Payment', u, l, 'settlements', sp);
     });
     if (canSalInd) effectiveRows('salaries', scopedSeed('salaries'), null).forEach(sa => {
-      const lRaw = Math.round(Number(sa.lbp_amount || 0));
-      const uRaw = Number(sa.lbp_amount ? Number(sa.usd_amount || 0) : (sa.paid_usd != null ? sa.paid_usd : (sa.usd_amount != null ? sa.usd_amount : sa.amount || 0)));
+      const saOff = offScope ? officialSalaryAmounts(sa, true) : null;
+      const lRaw = saOff ? Math.round(saOff.lbpAmount || 0) : Math.round(Number(sa.lbp_amount || 0));
+      const uRaw = saOff ? saOff.amountUsd : Number(sa.lbp_amount ? Number(sa.usd_amount || 0) : (sa.paid_usd != null ? sa.paid_usd : (sa.usd_amount != null ? sa.usd_amount : sa.amount || 0)));
       if (Math.abs(uRaw) < 0.004 && Math.abs(lRaw) <= 1) return;
       const det = [sa.payroll_month ? `Payroll ${sa.payroll_month}` : '', cleanLedgerNote(sa.notes)].filter(Boolean).join(' · ');
       addMv(sa.id, sa.date, sa.company, 'sal', (-uRaw > 0.004 || -lRaw > 1) ? 'Salary Refund' : 'Salary Paid', sa.staff || '—', det || 'Staff wage disbursement', shortVoucherRef(sa.reference || sa.name || sa.id), sa.method || 'Cash', -uRaw, -lRaw, 'salaries', sa);
@@ -94790,7 +96276,7 @@
       addMv(cv.id, cv.date, cv.company, 'fx', d.dirLabel || 'FX Conversion', 'FX Desk', cleanLedgerNote(cv.notes) || d.dirLabel || 'Currency exchange', shortVoucherRef(cv.reference || cv.name || cv.id), d.dirLabel || 'FX', d.usd, d.lbp, 'conversions', cv);
     });
 
-    if (isDemoScopeActive() && !rows.length) {
+    if (isDemoScopeActive() && !rows.length && !(offScope && ind === 'Holding & Treasury')) {
       const fallbackCo = COMPANY_BU_MATCH[effScopeKey] || (ind === 'Holding & Treasury' ? 'Bdeir Holding' : ind);
       if (!Array.isArray(allowed) || !allowed.length || allowed.includes(fallbackCo)) {
         forceRow = true;
@@ -94944,6 +96430,7 @@
         _canonCpCacheKey = '';
         _filterRecordsWeakCache = new WeakMap();
         if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _scopedGlViewCache !== 'undefined' && _scopedGlViewCache) _scopedGlViewCache.clear();
     if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
     _officialLookupSig = '';
       }
@@ -95973,6 +97460,7 @@
     _canonCpCacheKey = '';
     _filterRecordsWeakCache = new WeakMap();
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _scopedGlViewCache !== 'undefined' && _scopedGlViewCache) _scopedGlViewCache.clear();
     if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
     _officialLookupSig = '';
   }
@@ -96043,7 +97531,7 @@
     if (canAccessTable('settlements')) filterRecords((SEED.records && SEED.records.settlements) || [], recOpts).forEach(sp => {
       if (!sp || sp.voided || settlementKind(sp) !== 'Payment') return;
       const b = bucket(sp.date);
-      if (b) b.settlements_paid += Number(sp.amount || 0);
+      if (b) b.settlements_paid += officialSettlementAmounts(sp, isOfficialScopeActive()).amount;
     });
 
     const keys = Array.from(byYm.keys()).sort();
@@ -96124,7 +97612,11 @@
 
     const makeBalancedTb = rawAccounts => {
       let sumDr = 0, sumCr = 0;
-      const list = rawAccounts.map(a => {
+      const offGl = isOfficialScopeActive();
+      const sourceAccounts = offGl
+        ? (rawAccounts || []).filter(a => a && (String(a.code) === '101' || round2(Math.max(0, Number(a.debit || 0))) >= 0.005 || round2(Math.max(0, Number(a.credit || 0))) >= 0.005))
+        : (rawAccounts || []);
+      const list = sourceAccounts.map(a => {
         const dr = round2(Math.max(0, Number(a.debit || 0)));
         const cr = round2(Math.max(0, Number(a.credit || 0)));
         sumDr = round2(sumDr + dr);
@@ -96264,10 +97756,17 @@
       const trdScopeCo = rawKey === 'korriauto' ? 'korriauto' : (rawKey === 'shacman' ? 'shacman' : 'industry:Automotive & Heavy Trading');
       const canTrdSalGl = typeof isCashFlowFullFin === 'function' && isCashFlowFullFin() && canAccessTable('salaries') && (typeof canViewPayrollDollarAmounts !== 'function' || canViewPayrollDollarAmounts());
       const trdExpLive = demoGl ? 0 : round2(filterRecords((SEED.records && SEED.records.expenses) || [], { company: trdScopeCo, ignorePeriod: !scopePeriod, ignoreSearch: true }).reduce((acc, x) => acc + expenseSign(x) * Number(x.total != null ? x.total : (x.amount || 0)), 0));
-      const trdSalLive = (demoGl || !canTrdSalGl) ? 0 : round2(filterRecords((SEED.records && SEED.records.salaries) || [], { company: trdScopeCo, ignorePeriod: !scopePeriod, ignoreSearch: true }).reduce((acc, x) => acc + Number(x.amount || 0), 0));
+      const offTrdGl = isOfficialScopeActive();
+      const trdSalLive = (demoGl || !canTrdSalGl) ? 0 : round2(filterRecords((SEED.records && SEED.records.salaries) || [], { company: trdScopeCo, ignorePeriod: !scopePeriod, ignoreSearch: true }).reduce((acc, x) => acc + officialSalaryAmounts(x, offTrdGl).amountUsd, 0));
       const cashPaidTot = round2(dFloor(148000, s.totalLandedAddUsd) + trdExpLive + trdSalLive);
+      const canTrdPtnGl = typeof seatLens === 'function' && Boolean(seatLens().books && seatLens().partnerSplits);
+      const billNotesGl = demoGl ? 0 : round2(s.billNotesUsd || 0);
+      const icLoanRecGl = demoGl ? 0 : round2(s.sisterLoanReceivableUsd || 0);
+      const loanPayGl = demoGl ? 0 : round2((canTrdPtnGl ? (s.partnerLoansPayableUsd || 0) : 0) + (s.sisterLoanPayableUsd || 0));
+      const partnerInvGl = (demoGl || !canTrdPtnGl) ? 0 : round2(s.partnerInvestedUsd || 0);
       rawTb = [
         { code: '101', name: 'Trading Share Capital & Statutory Reserves', cls: '1', debit: 0, credit: dConst(580000), source_module: 'Trading Equity', debit_rule: 'Dividend payouts', credit_rule: 'Korri Auto & Shacman capital & retained reserves' },
+        ...(icLoanRecGl > 0 || loanPayGl > 0 ? [{ code: '1689', name: 'Partner & Intercompany Loans (Due To / Due From)', cls: '1', debit: icLoanRecGl, credit: loanPayGl, source_module: 'Trading Partner & Sister Loans', debit_rule: 'Loans lent to Trading sister entity', credit_rule: 'Loans borrowed from shareholders & sister entity' }] : []),
         { code: '218', name: 'Showroom, Heavy Workshop & PDI Bays', cls: '2', debit: dConst(265000), credit: 0, source_module: 'Showroom & Workshop Assets', debit_rule: 'Diagnostic bays, cranes & showroom fixtures', credit_rule: 'Accumulated depreciation' },
         { code: '3701', name: 'Heavy Truck & Commercial Serial Stock (VINs)', cls: '3', debit: dFloor(490000, s.totalUnitsLandedUsd), credit: dConst(175000), source_module: 'Showroom Serial Units (VINs)', debit_rule: 'Landed Shacman & commercial truck arrivals (FOB + Landed)', credit_rule: 'Serial VIN cost released on delivery' },
         { code: '3702', name: '5-Warehouse OEM Spare Parts Inventory (WAC)', cls: '3', debit: round2(whVal + dConst(120000)), credit: dConst(120000), source_module: '5-Warehouse Stock', debit_rule: 'Import container capitalization across 5 warehouses', credit_rule: 'Weighted-average cost (WAC) issued on parts invoices' },
@@ -96275,6 +97774,8 @@
         { code: '4111', name: 'Customer Trade Receivables — Gross AR', cls: '4', debit: dFloor(442000, s.totalSalesTtc), credit: demoGl ? round2((s.totalSalesTtc || 442000) - (s.grossArUsd || 118000)) : settledAr, source_module: 'Trading AR & Ageing', debit_rule: 'Pre-printed book sales invoices', credit_rule: 'Customer cash, cheque & wire settlements' },
         { code: '4191', name: 'Customer Advances & Unapplied Deposits', cls: '4', debit: 0, credit: dFloor(34500, s.customerAdvancesUsd), source_module: 'Customer Advances', debit_rule: 'Applied against final vehicle delivery invoice', credit_rule: 'Down-payments & truck reservation deposits (never netted into 4111)' },
         { code: '4427', name: '11% Output VAT on Pre-Printed Invoice Books', cls: '4', debit: 0, credit: salesVat, source_module: 'Sales Invoicing', debit_rule: 'VAT returns filed', credit_rule: '11% output VAT on Korri Auto & Shacman tax invoices' },
+        ...(partnerInvGl > 0 ? [{ code: '4515', name: 'Shareholder Current Accounts & Cap Table Pool (4515)', cls: '4', debit: 0, credit: partnerInvGl, source_module: 'Trading Shareholders Cap Table', debit_rule: 'Shareholder draws & settlements', credit_rule: 'Verified shareholder capital contributions (GL 4515*)' }] : []),
+        ...(billNotesGl > 0 ? [{ code: '4659', name: 'Long-Term Supplier Bill Notes Payable (GL 4659)', cls: '4', debit: 0, credit: billNotesGl, source_module: 'Confirmed Orders & Bill Notes', debit_rule: 'Settled supplier promissory notes', credit_rule: 'Deferred supplier & trailer bill notes payable' }] : []),
         { code: '5121', name: 'Showroom Cash Till & Trade Bank Accounts', cls: '5', debit: dFloor(395000, cashSettledAr + Number(s.customerAdvancesUsd || 0)), credit: cashPaidTot, source_module: 'Trading Treasury', debit_rule: 'Customer collections & advance deposits', credit_rule: 'Import LC wires, customs duties, opex & showroom payroll' },
         { code: '607', name: 'Cost of Goods Sold — Landed Vehicles & Parts', cls: '6', debit: cogs, credit: 0, source_module: 'Sales & Landed Cost', debit_rule: 'Landed WAC cost of trucks & spare parts sold', credit_rule: 'Sales return restocking' },
         ...(trdExpLive > 0 ? [{ code: '622', name: 'Showroom, Workshop & Operating Overhead', cls: '6', debit: trdExpLive, credit: 0, source_module: 'Trading Expenses', debit_rule: 'Class 6 rent, repairs, fuel, bank fees & admin', credit_rule: 'Expense rebates & returns' }] : []),
@@ -96286,6 +97787,8 @@
         makeVoucherPair('2026-10-30', coLbl, 'INV-SH-2401', '4111', 'Customer Trade Receivables — Gross AR', '707', 'Commercial Vehicles & OEM Spare Parts Sales', 'Trading Commercial Invoices', 'Commercial vehicles & spare parts net invoiced sales', demoGl ? 98500 : salesNet),
         makeVoucherPair('2026-10-30', coLbl, 'COGS-SH-2401', '607', 'Cost of Goods Sold — Landed Vehicles & Parts', '3701', 'Heavy Truck & Commercial Serial Stock (VINs)', 'Showroom & Warehouses', 'Landed WAC cost of trucks & spare parts sold', demoGl ? 76200 : cogs),
         makeVoucherPair('2026-10-28', coLbl, 'IMP-LC-109', '3702', '5-Warehouse OEM Spare Parts Inventory (WAC)', '4011', 'Foreign OEMs, Letters of Credit & Customs AP', 'OEM Export + Beirut Port', 'Capitalized FOB + customs + freight landed cost allocation', demoGl ? 64500 : round2(s.totalFobUsd + s.totalLandedAddUsd)),
+        ...(billNotesGl > 0 ? makeVoucherPair('2026-10-28', coLbl, 'NOTE-4659-01', '3701', 'Heavy Truck & Commercial Serial Stock (VINs)', '4659', 'Long-Term Supplier Bill Notes Payable (GL 4659)', 'Trailer & OEM Long-Term Notes', 'Long-term supplier promissory bill notes payable (GL 4659)', billNotesGl) : []),
+        ...(partnerInvGl > 0 ? makeVoucherPair('2026-10-28', coLbl, 'PRT-4515-01', '5121', 'Showroom Cash Till & Trade Bank Accounts', '4515', 'Shareholder Current Accounts & Cap Table Pool (4515)', 'Trading Shareholders (4515)', 'Shareholder capital & current account contributions (GL 4515)', partnerInvGl) : []),
         ...(trdExpLive > 0 ? makeVoucherPair('2026-08-31', coLbl, 'OPEX-TRD-622', '622', 'Showroom, Workshop & Operating Overhead', '5121', 'Showroom Cash Till & Trade Bank Accounts', 'Trading Operating Overhead', 'Class 6 showroom, maintenance, rent & finance charges', trdExpLive) : []),
         ...(trdSalLive > 0 ? makeVoucherPair('2026-08-31', coLbl, 'PAY-TRD-641', '641', 'Showroom & Workshop Payroll', '5121', 'Showroom Cash Till & Trade Bank Accounts', 'Trading Payroll Vouchers', 'Monthly payroll & overtime disbursements', trdSalLive) : []),
         makeVoucherPair('2026-10-27', coLbl, 'ADV-DEP-18', '5121', 'Showroom Cash Till & Trade Bank Accounts', '4191', 'Customer Advances & Unapplied Deposits', 'Customer Advance Deposits', 'Unapplied customer advances tracked separately in GL 4191', dFloor(34500, s.customerAdvancesUsd)),
@@ -96755,20 +98258,26 @@
       ].map(String).filter(Boolean)));
       let customPayload = withoutTillOwnedRows(getIndustryCustomRowsStore());
       let editsPayload = withoutTillOwnedEdits(getIndustryRowEditStore());
-      if (!isOwner()) {
+      const _syncLens = typeof seatLens === 'function' ? seatLens() : { books: false, partnerSplits: false };
+      const _canSyncPartnerBuckets = Boolean(_syncLens.books && _syncLens.partnerSplits);
+      const _PARTNER_SYNC_BKTS = new Set(['hld_partners', 'hld_partners_dir', 'trd_partners', 'trd_partner_soa']);
+      if (!isOwner() || !_canSyncPartnerBuckets) {
         const nextCustom = {};
         Object.keys(customPayload || {}).forEach(bucket => {
           const arr = customPayload[bucket];
           if (!Array.isArray(arr)) return;
           const bLow = String(bucket || '').trim().toLowerCase();
+          if (!_canSyncPartnerBuckets && _PARTNER_SYNC_BKTS.has(bLow)) return;
           const kept = arr.filter(r => {
             if (!r || typeof r !== 'object') return false;
             const pid = String(r.id || r.code || '').trim();
             if (forceRowSet.has(`${bucket}::${pid}`)) return true;
-            const indNm = _inferIndBucketName(bucket, r);
-            if (indNm && !canAccessGeoIndustry(indNm)) return false;
-            const coRaw = String(r.company || r.fromCo || r.resort || (bLow === 'hld_partners' ? r.entity : '') || '').trim();
-            if (coRaw && !canAccessGeoCompany(coRaw)) return false;
+            if (!isOwner()) {
+              const indNm = _inferIndBucketName(bucket, r);
+              if (indNm && !canAccessGeoIndustry(indNm)) return false;
+              const coRaw = String(r.company || r.fromCo || r.resort || (bLow === 'hld_partners' ? r.entity : '') || '').trim();
+              if (coRaw && !canAccessGeoCompany(coRaw)) return false;
+            }
             return true;
           });
           if (kept.length) nextCustom[bucket] = kept;
@@ -96778,32 +98287,42 @@
         const nextEdits = {};
         Object.keys(editsPayload || {}).forEach(ek => {
           const entry = editsPayload[ek];
+          if (!_canSyncPartnerBuckets && /::(?:PRT-TRD-|SOA-TRD-)|trd_partners|trd_partner_soa|hld_partners|Shareholders Cap Table|Partner SOA/i.test(String(ek))) return;
           if (forceEditSet.has(ek)) {
             nextEdits[ek] = entry;
             return;
           }
-          const indNm = _inferEditKeyIndustry(ek, entry);
-          if (indNm && !canAccessGeoIndustry(indNm)) return;
-          const coRaw = String((entry && (entry.company || entry.fromCo || entry.resort || entry.entity)) || '').trim();
-          if (coRaw && !canAccessGeoCompany(coRaw)) return;
+          if (!isOwner()) {
+            const indNm = _inferEditKeyIndustry(ek, entry);
+            if (indNm && !canAccessGeoIndustry(indNm)) return;
+            const coRaw = String((entry && (entry.company || entry.fromCo || entry.resort || entry.entity)) || '').trim();
+            if (coRaw && !canAccessGeoCompany(coRaw)) return;
+          }
           nextEdits[ek] = entry;
         });
         editsPayload = nextEdits;
 
         sentRows = sentRows.filter(x => {
           if (!x) return false;
-          if (forceRowSet.has(`${x.bucket}::${x.row_id}`)) return true;
-          const indNm = _inferIndBucketName(x.bucket, x);
-          if (indNm && !canAccessGeoIndustry(indNm)) return false;
           const bLow = String(x.bucket || '').trim().toLowerCase();
-          const coRaw = String(x.company || x.fromCo || x.resort || (bLow === 'hld_partners' ? x.entity : '') || '').trim();
-          if (coRaw && !canAccessGeoCompany(coRaw)) return false;
+          if (!_canSyncPartnerBuckets && _PARTNER_SYNC_BKTS.has(bLow)) return false;
+          if (forceRowSet.has(`${x.bucket}::${x.row_id}`)) return true;
+          if (!isOwner()) {
+            const indNm = _inferIndBucketName(x.bucket, x);
+            if (indNm && !canAccessGeoIndustry(indNm)) return false;
+            const coRaw = String(x.company || x.fromCo || x.resort || (bLow === 'hld_partners' ? x.entity : '') || '').trim();
+            if (coRaw && !canAccessGeoCompany(coRaw)) return false;
+          }
           return true;
         });
         sentEdits = sentEdits.filter(k => {
+          if (!_canSyncPartnerBuckets && /::(?:PRT-TRD-|SOA-TRD-)|trd_partners|trd_partner_soa|hld_partners|Shareholders Cap Table|Partner SOA/i.test(String(k))) return false;
           if (forceEditSet.has(k)) return true;
-          const indNm = _inferEditKeyIndustry(k, null);
-          return !indNm || canAccessGeoIndustry(indNm);
+          if (!isOwner()) {
+            const indNm = _inferEditKeyIndustry(k, null);
+            return !indNm || canAccessGeoIndustry(indNm);
+          }
+          return true;
         });
       }
       return edgeApiFetch('./api/industry_domain_store', {
@@ -97221,6 +98740,7 @@
     _reOpsSig = '';
     if (typeof _hspOpsCache !== 'undefined' && _hspOpsCache) _hspOpsCache.clear();
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _scopedGlViewCache !== 'undefined' && _scopedGlViewCache) _scopedGlViewCache.clear();
     if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
     _officialLookupSig = '';
     if (typeof _customAlertEvalCache !== 'undefined' && _customAlertEvalCache instanceof Map) _customAlertEvalCache.clear();
@@ -97460,6 +98980,7 @@
       rowObjPol,
       { _customBucket: bucket, rev: nextRev, updated_at: tsIso, updatedAt: tsIso }
     );
+    if (rowObjPol && rowObjPol.official === null) delete rec.official;
     if (!prevRow && capRowIn) capRowIn.polishRowInPlace(rec, bucket);
     if (prevRow) {
       _mergePreVoidAuditMeta(rec, prevRow, rowObj);
@@ -98485,26 +100006,26 @@
     if (!origSched) return peers;
     const pidUp = String(primaryId || origSched.id || '').trim().toUpperCase();
     if (fk === 'ins_agreements') {
-      const curOps = computeInsuranceOperations();
+      const curOps = computeInsuranceOperations({ ignoreBookScope: true });
       peers = (curOps.agreements || []).filter(a => a && norm(a.carrier) === norm(origSched.carrier) && normInsLineKey(a.line) === normInsLineKey(origSched.line) && String(a.id || '').toUpperCase() !== pidUp);
     } else if (fk === 're_leases') {
-      const curRe = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true });
+      const curRe = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true, ignoreBookScope: true });
       peers = (curRe.leases || []).filter(l => matchReChronoPeer(l, origSched.property, origSched.unit, origSched.tenant, pidUp));
     } else if (fk === 'trd_targets') {
-      const curTrd = computeTradingOperations({ ignoreSearch: true, ignorePeriod: true });
+      const curTrd = computeTradingOperations({ ignoreSearch: true, ignorePeriod: true, ignoreBookScope: true });
       peers = (curTrd.targetRows || []).filter(t => t && t.company === origSched.company && normTradingTariffCat(t.category) === normTradingTariffCat(origSched.category) && String(t.id || '').toUpperCase() !== pidUp);
     } else if (fk === 'hsp_tariffs') {
-      const curHsp = computeHospitalityOperations({ ignoreSearch: true });
+      const curHsp = computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true, ignoreBookScope: true });
       peers = (curHsp.tariffRows || []).filter(t => t && t.company === origSched.company && t.tier === origSched.tier && String(t.id || '').toUpperCase() !== pidUp);
     } else if (fk === 'hld_partners') {
-      const curHld = computeHoldingSchedules();
+      const curHld = computeHoldingSchedules({ ignoreBookScope: true });
       const pKey = norm(String(origSched.partner || '').split('(')[0]);
       const eKey = norm(String(origSched.entity || '').split('·')[0]);
       const entPeers = (curHld.partnerAgreements || []).filter(p => p && norm(String(p.entity || '').split('·')[0]) === eKey && String(p.id || '').toUpperCase() !== pidUp);
       const exactPrtPeers = pKey ? entPeers.filter(p => norm(String(p.partner || '').split('(')[0]) === pKey || norm(p.partner).includes(pKey)) : [];
       peers = exactPrtPeers.length ? exactPrtPeers : entPeers;
     } else if (fk === 'hld_loans') {
-      const curHld = computeHoldingSchedules();
+      const curHld = computeHoldingSchedules({ ignoreBookScope: true });
       const lKey = String(origSched.lender || '').trim().toUpperCase();
       peers = (curHld.facilitySchedules || []).filter(f => f && f.company === origSched.company && (!lKey || String(f.lender || '').trim().toUpperCase().includes(lKey) || lKey.includes(String(f.lender || '').trim().toUpperCase())) && String(f.id || '').toUpperCase() !== pidUp);
     }
@@ -101329,6 +102850,17 @@
         ${fldWrap('Treasury Purpose / Notes', `<input type="text" id="ide_notes" style="${inpStyle}" value="${esc(prefill.notes || 'Working capital intercompany advance')}">`)}
       `;
     }
+    const showIdeBookScope = canSeeTaxBreakdown(activeUser()) && !(prefill && prefill._workflowTargetId);
+    if (showIdeBookScope) {
+      const initDomOff = (isEditMode || (prefill && typeof prefill.official === 'boolean'))
+        ? (typeof prefill.official === 'boolean' ? prefill.official : resolveDomainRowOfficialOverride(prefill, spec.key, ind))
+        : null;
+      const defBookScope = initDomOff === true ? 'official' : (initDomOff === false ? 'operational' : 'auto');
+      fieldsHtml += fldWrap(
+        'Book Scope',
+        `<select id="ide_book_scope" data-plain-options="1" style="${inpStyle}"><option value="auto"${defBookScope === 'auto' ? ' selected' : ''}>Auto (Follow Tax &amp; Statutory Rule)</option><option value="official"${defBookScope === 'official' ? ' selected' : ''}>Official Books</option><option value="operational"${defBookScope === 'operational' ? ' selected' : ''}>Operational Only</option></select>`
+      );
+    }
 
     let pendingDomainFiles = Array.isArray(prefill._pendingFiles) ? prefill._pendingFiles.slice() : [];
     FORM_UI.ideDiscUnit = 'usd';
@@ -102263,7 +103795,7 @@
         const propVal = strVal('ide_property');
         const unitVal = strVal('ide_unit');
         const tenantVal = strVal('ide_tenant');
-        const re = typeof computeRealEstateOperations === 'function' ? computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true }) : { leases: [] };
+        const re = typeof computeRealEstateOperations === 'function' ? computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true, ignoreBookScope: true }) : { leases: [] };
         const peers = (re.leases || []).filter(l => matchReChronoPeer(l, propVal, unitVal, tenantVal, String(strVal('ide_id') || '').toUpperCase()));
         let minBound = '2025-01-02';
         peers.forEach(p => {
@@ -102341,7 +103873,7 @@
         if (!sdInp) return;
         const coStr = strVal('ide_company');
         const catKey = normTradingTariffCat(strVal('ide_category'));
-        const trd = typeof computeTradingOperations === 'function' ? computeTradingOperations({ ignoreSearch: true }) : { targetRows: [] };
+        const trd = typeof computeTradingOperations === 'function' ? computeTradingOperations({ ignoreSearch: true, ignoreBookScope: true }) : { targetRows: [] };
         const peers = (trd.targetRows || []).filter(t => t && t.company === coStr && normTradingTariffCat(t.category) === catKey && String(t.id || '') !== strVal('ide_id'));
         let minBound = '2025-01-02';
         peers.forEach(p => {
@@ -102441,7 +103973,7 @@
         if (!sdInp) return;
         const coStr = strVal('ide_company');
         const tierStr = strVal('ide_tier');
-        const hsp = typeof computeHospitalityOperations === 'function' ? computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true }) : { tariffRows: [] };
+        const hsp = typeof computeHospitalityOperations === 'function' ? computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true, ignoreBookScope: true }) : { tariffRows: [] };
         const peers = (hsp.tariffRows || []).filter(t => t && t.company === coStr && t.tier === tierStr && String(t.id || '') !== strVal('ide_id'));
         let minBound = '2025-01-02';
         peers.forEach(p => {
@@ -102757,6 +104289,7 @@
       });
     }
     recalcLive();
+    const _outerAddIndustryCustomRow = addIndustryCustomRow;
 
     formEl.onsubmit = async ev => {
       ev.preventDefault();
@@ -102823,6 +104356,16 @@
         return { split };
       };
       // What this save re-priced and what it left as typed (schedule forms): shown before anything is sent
+      const ideBookScopeEl = $('ide_book_scope');
+      const ideOfficialVal = ideBookScopeEl
+        ? (ideBookScopeEl.value === 'official' ? true : (ideBookScopeEl.value === 'operational' ? false : null))
+        : (isEditMode && prefill && typeof prefill.official === 'boolean' ? prefill.official : undefined);
+      const _addDomainRowWithScope = (bk, rObj, addOpts) => _outerAddIndustryCustomRow(
+        bk,
+        (rObj && ideOfficialVal !== undefined) ? Object.assign({}, rObj, { official: ideOfficialVal }) : rObj,
+        addOpts
+      );
+      const addIndustryCustomRow = _addDomainRowWithScope;
       let domImpact = null;
       // Shared by the six schedule forms. The baseline is read before the schedule changes; then the schedule is
       // saved, the one before it closed, and only the records that stood at the baseline are re-priced.
@@ -103010,7 +104553,7 @@
         const line = strVal('ide_line');
         const sd = strVal('ide_start_date');
         const rawEd = strVal('ide_end_date') || 'Open';
-        const curOps = computeInsuranceOperations();
+        const curOps = computeInsuranceOperations({ ignoreBookScope: true });
         const peers = (curOps.agreements || []).filter(a => a && norm(a.carrier) === norm(carrier) && normInsLineKey(a.line) === normInsLineKey(line) && String(a.id || '').toUpperCase() !== String(recId || '').toUpperCase());
         const existingSelf = (curOps.agreements || []).find(a => a && String(a.id || '').toUpperCase() === String(recId || '').toUpperCase()) || null;
         let cState = resolveDomainChronoSaveState(peers, existingSelf, sd, siblingChronoEditEnd(isEditMode, existingSelf, sd, rawEd), isEditMode, 'Chronological Rate Guard');
@@ -103106,7 +104649,7 @@
         const unitVal = strVal('ide_unit') || 'Commercial Unit';
         const sd = strVal('ide_start_date');
         const rawEd = strVal('ide_end_date') || 'Open';
-        const curRe = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true });
+        const curRe = computeRealEstateOperations({ ignoreSearch: true, ignorePeriod: true, ignoreBookScope: true });
         const peers = (curRe.leases || []).filter(l => matchReChronoPeer(l, propVal, unitVal, tenant, String(recId || '').toUpperCase()));
         const existingSelf = (curRe.leases || []).find(l => l && String(l.id || '').toUpperCase() === String(recId || '').toUpperCase()) || null;
         let cState = resolveDomainChronoSaveState(peers, existingSelf, sd, siblingChronoEditEnd(isEditMode, existingSelf, sd, rawEd), isEditMode, 'Chronological Lease Guard');
@@ -103373,7 +104916,7 @@
         const sup = strVal('ide_supplier') || 'Shaanxi Heavy Duty Automobile Imp & Exp Co.';
         const sd = strVal('ide_start_date');
         const rawEd = strVal('ide_end_date') || 'Open';
-        const curTrd = computeTradingOperations({ ignoreSearch: true, ignorePeriod: true });
+        const curTrd = computeTradingOperations({ ignoreSearch: true, ignorePeriod: true, ignoreBookScope: true });
         const peers = (curTrd.targetRows || []).filter(t => t && t.company === co && normTradingTariffCat(t.category) === cat && String(t.id || '').toUpperCase() !== String(recId || '').toUpperCase());
         const existingSelf = (curTrd.targetRows || []).find(t => t && String(t.id || '').toUpperCase() === String(recId || '').toUpperCase()) || null;
         let cState = resolveDomainChronoSaveState(peers, existingSelf, sd, siblingChronoEditEnd(isEditMode, existingSelf, sd, rawEd), isEditMode, 'Chronological Price List Guard');
@@ -103516,6 +105059,7 @@
           ...(isEditMode ? { modified_by: curSeat.full_name || curSeat.name || curSeat.email || 'Owner', rev: Math.max(2, Number((prefill && prefill.rev) || 1) + 1) } : {}),
           ...domNearCopyLink
         };
+        if (typeof ideOfficialVal === 'boolean') rcptRec.official = ideOfficialVal;
         if (typeof window !== 'undefined' && window.MFG_CAP) window.MFG_CAP.polishRowInPlace(rcptRec, 'receipts');
         if (!STATE.customRecords.receipts) STATE.customRecords.receipts = [];
         const crArr = STATE.customRecords.receipts;
@@ -103523,12 +105067,16 @@
         const sArrRct = (SEED.records && Array.isArray(SEED.records.receipts)) ? SEED.records.receipts : null;
         const prevRctSeedSnap = sArrRct ? JSON.parse(JSON.stringify(sArrRct)) : null;
         const cIdx = crArr.findIndex(x => x && String(x.id) === String(recId));
-        if (cIdx >= 0) crArr[cIdx] = Object.assign({}, crArr[cIdx], rcptRec);
-        else crArr.unshift(rcptRec);
+        if (cIdx >= 0) {
+          if (ideOfficialVal === null) delete crArr[cIdx].official;
+          crArr[cIdx] = Object.assign({}, crArr[cIdx], rcptRec);
+        } else crArr.unshift(rcptRec);
         if (sArrRct) {
           const sIdx = sArrRct.findIndex(x => x && String(x.id) === String(recId));
-          if (sIdx >= 0) sArrRct[sIdx] = Object.assign({}, sArrRct[sIdx], rcptRec);
-          else sArrRct.unshift(rcptRec);
+          if (sIdx >= 0) {
+            if (ideOfficialVal === null) delete sArrRct[sIdx].official;
+            sArrRct[sIdx] = Object.assign({}, sArrRct[sIdx], rcptRec);
+          } else sArrRct.unshift(rcptRec);
         }
         applyCustomRecordsToSeed();
         invalidateIndustryDomainCaches();
@@ -103637,7 +105185,7 @@
         const season = strVal('ide_season') || 'Summer Peak 2026';
         const sd = strVal('ide_start_date');
         const rawEd = strVal('ide_end_date') || 'Open';
-        const curHsp = computeHospitalityOperations({ ignoreSearch: true });
+        const curHsp = computeHospitalityOperations({ ignoreSearch: true, ignorePeriod: true, ignoreBookScope: true });
         const peers = (curHsp.tariffRows || []).filter(t => t && t.company === co && t.tier === tier && String(t.id || '').toUpperCase() !== String(recId || '').toUpperCase());
         const existingSelf = (curHsp.tariffRows || []).find(t => t && String(t.id || '').toUpperCase() === String(recId || '').toUpperCase()) || null;
         let cState = resolveDomainChronoSaveState(peers, existingSelf, sd, siblingChronoEditEnd(isEditMode, existingSelf, sd, rawEd), isEditMode, 'Chronological Tariff Guard');
@@ -103829,7 +105377,7 @@
         const prtStr = strVal('ide_partner') || 'Partner Slot';
         const sd = strVal('ide_start_date');
         const rawEd = strVal('ide_end_date') || 'Open';
-        const curHld = computeHoldingSchedules();
+        const curHld = computeHoldingSchedules({ ignoreBookScope: true });
         const pKey = norm(String(prtStr || '').split('(')[0]);
         const eKey = norm(String(entStr || '').split('·')[0]);
         const entPeers = (curHld.partnerAgreements || []).filter(p => p && norm(String(p.entity || '').split('·')[0]) === eKey && String(p.id || '').toUpperCase() !== String(recId || '').toUpperCase());
@@ -103869,7 +105417,7 @@
         const lender = strVal('ide_lender') || 'Central Shareholder Treasury Line';
         const sd = strVal('ide_start_date');
         const rawEd = strVal('ide_end_date') || 'Open';
-        const curHld = computeHoldingSchedules();
+        const curHld = computeHoldingSchedules({ ignoreBookScope: true });
         const lKey = lender.trim().toUpperCase();
         const peers = (curHld.facilitySchedules || []).filter(f => f && f.company === co && (!lKey || String(f.lender || '').trim().toUpperCase().includes(lKey) || lKey.includes(String(f.lender || '').trim().toUpperCase())) && String(f.id || '').toUpperCase() !== String(recId || '').toUpperCase());
         const existingSelf = (curHld.facilitySchedules || []).find(f => f && String(f.id || '').toUpperCase() === String(recId || '').toUpperCase()) || null;
@@ -103957,6 +105505,7 @@
           _custom: true,
           ...domNearCopyLink
         };
+        if (typeof ideOfficialVal === 'boolean') extRec.official = ideOfficialVal;
         if (typeof window !== 'undefined' && window.MFG_CAP) window.MFG_CAP.polishRowInPlace(extRec, 'external_movements');
         if (!STATE.customRecords.external_movements) STATE.customRecords.external_movements = [];
         const crArr = STATE.customRecords.external_movements;
@@ -103964,12 +105513,16 @@
         const sArrExt = (SEED.records && Array.isArray(SEED.records.external_movements)) ? SEED.records.external_movements : null;
         const prevExtSeedSnap = sArrExt ? JSON.parse(JSON.stringify(sArrExt)) : null;
         const cIdx = crArr.findIndex(x => x && String(x.id) === String(recId));
-        if (cIdx >= 0) crArr[cIdx] = Object.assign({}, crArr[cIdx], extRec);
-        else crArr.unshift(extRec);
+        if (cIdx >= 0) {
+          if (ideOfficialVal === null) delete crArr[cIdx].official;
+          crArr[cIdx] = Object.assign({}, crArr[cIdx], extRec);
+        } else crArr.unshift(extRec);
         if (sArrExt) {
           const sIdx = sArrExt.findIndex(x => x && String(x.id) === String(recId));
-          if (sIdx >= 0) sArrExt[sIdx] = Object.assign({}, sArrExt[sIdx], extRec);
-          else sArrExt.unshift(extRec);
+          if (sIdx >= 0) {
+            if (ideOfficialVal === null) delete sArrExt[sIdx].official;
+            sArrExt[sIdx] = Object.assign({}, sArrExt[sIdx], extRec);
+          } else sArrExt.unshift(extRec);
         }
         applyCustomRecordsToSeed();
         invalidateIndustryDomainCaches();
@@ -104061,6 +105614,7 @@
             if (Array.isArray(prevCellOverride.removedDocIds) && prevCellOverride.removedDocIds.length) {
               delete prevCellOverride.cells;
               delete prevCellOverride.headers;
+              delete prevCellOverride.official;
             } else {
               delete eStore[prefill._editKey];
             }
@@ -104410,20 +105964,24 @@
     const lkLens = seatLens(activeUser());
     const lkFlags = lensFlagsFromSeat(activeUser());
     const qUpper = q.toUpperCase();
-    const tokenMatch = qUpper.match(/\b((?:POL|END|ALZ|MGF|BNK|AXA|LBS|ARP|CLM|REM|STM|AGR|LSE|LEASE|RENT|UNT|INV-4235|INV-PROP|INV-RE|RCT-4235|RCT-PROP|RCT-RE|WO|IMP|LC|GRN|SU|TGT|PL|PDI|WAR|SVC|TRF|MEM|STK|POS|REV|ENG|IC|JV|LN|FAC|HLD|DIST|ACC)-[A-Z0-9-]+|LZG[A-Z0-9]{8,17}|WDB[A-Z0-9]{8,17})\b/);
+    const tokenMatch = qUpper.match(/\b((?:POL|END|ALZ|MGF|BNK|AXA|LBS|ARP|CLM|REM|STM|AGR|LSE|LEASE|RENT|UNT|INV-4235|INV-PROP|INV-RE|RCT-4235|RCT-PROP|RCT-RE|WO|IMP|LC|GRN|SU|TGT|PL|PDI|WAR|SVC|TRF|MEM|STK|POS|REV|ENG|IC|JV|LN|FAC|HLD|DIST|ACC|ORD|PRT|SOA)-[A-Z0-9-]+|LZG[A-Z0-9]{8,17}|WDB[A-Z0-9]{8,17})\b/);
     const needle = tokenMatch ? tokenMatch[1] : qUpper;
     if (typeof ensureMultiIndustrySpineSeeded === 'function') ensureMultiIndustrySpineSeeded();
 
     // 1. Check custom domain rows first
+    const offLookup = isOfficialScopeActive();
     const customStore = getIndustryCustomRowsStore();
     for (const [bucket, arr] of Object.entries(customStore || {})) {
       if (!Array.isArray(arr)) continue;
+      if ((bucket === 'trd_partners' || bucket === 'trd_partner_soa') && !(lkLens.books && lkLens.partnerSplits)) continue;
+      if (bucket === 'trd_orders' && !(lkLens.books || lkLens.expenses)) continue;
       // An exact id first: a schedule kept apart by a save is a prefix of the new one's id (A, A-20260801), and the
       // newer row comes first in the list
-      const hit = arr.find(r => r && !r.voided && (
+      const _lkOffOk = r => !offLookup || isOfficialRecord(r, inferDomainTblKey('', bucket, String((r && (r.id || r.code)) || '')));
+      const hit = arr.find(r => r && !r.voided && _lkOffOk(r) && (
         String(r.id || r.code || '').toUpperCase() === needle ||
         String(r.vin || r.chassis_vin || '').toUpperCase() === needle
-      )) || arr.find(r => r && !r.voided && needle.length >= 5 && String(r.id || r.code || '').toUpperCase().includes(needle));
+      )) || arr.find(r => r && !r.voided && _lkOffOk(r) && needle.length >= 5 && String(r.id || r.code || '').toUpperCase().includes(needle));
       if (hit) {
         const pid = String(hit.id || hit.code || needle);
         const domKey = inferDomainTblKey('', bucket, pid);
@@ -104580,10 +106138,10 @@
         };
       }
       const trdRcts = [].concat((STATE.customRecords && STATE.customRecords.receipts) || [], (SEED.records && SEED.records.receipts) || [])
-        .filter(r => r && !r.voided && !r.voided_at && (/shacman|korri/i.test(String(r.company || '')) || /trading/i.test(String(r._industry || ''))));
+        .filter(r => r && !r.voided && !r.voided_at && (/shacman|korri/i.test(String(r.company || '')) || /trading/i.test(String(r._industry || ''))) && (!offLookup || isOfficialRecord(r, 'receipts')));
       const trdRct = trdRcts.find(r => String(r.id || '').toUpperCase() === needle || String(r.reference || '').toUpperCase() === needle);
       if (trdRct) {
-        const uTot = Number(trdRct.amount != null ? trdRct.amount : (trdRct.usd_amount || 0)) || 0;
+        const uTot = offLookup ? officialReceiptAmounts(trdRct, true).amount : (Number(trdRct.amount != null ? trdRct.amount : (trdRct.usd_amount || 0)) || 0);
         return {
           id: trdRct.id, bucket: 'trd_receipts', view: 'trd_receivables', parentView: 'trd_receivables', ind: 'Automotive & Heavy Trading', industry: 'Automotive & Heavy Trading', label: 'Invoice Receipt', title: 'Invoice Receipt',
           company: trdRct.company, counterparty: trdRct.customer, party: trdRct.customer, summary: `${trdRct.method || 'Payment'} · ${trdRct.reference || trdRct.id}`, amount: lkLens.books ? uTot : 0, status: trdRct.method || 'Payment', date: trdRct.date,
@@ -104591,6 +106149,39 @@
           cells: [trdRct.id, trdRct.date, trdRct.company, trdRct.customer, trdRct.method || 'Payment', lkLens.books ? fmtUSD(uTot, 2) : 'Restricted', lkLens.books ? fmtUSD(Number(trdRct.discount || 0), 2) : 'Restricted', trdRct.reference || ''],
           raw: trdRct
         };
+      }
+      const trdOrd = (trd.confirmedOrderRows || []).find(o => String(o.id || '').toUpperCase() === needle || String(o.voucher_ref || o.reference || '').toUpperCase() === needle);
+      if (trdOrd) {
+        const canOrdAmt = Boolean(lkLens.expenses || lkLens.books);
+        return {
+          id: trdOrd.id, bucket: 'trd_orders', view: 'trd_purchases', parentView: 'trd_purchases', ind: 'Automotive & Heavy Trading', industry: 'Automotive & Heavy Trading', label: trdOrd.obligation_type || 'Confirmed Supplier Order', title: trdOrd.obligation_type || 'Confirmed Supplier Order',
+          company: trdOrd.company, counterparty: trdOrd.supplier, party: trdOrd.supplier, summary: `${trdOrd.account_code || '4011'} · ${trdOrd.voucher_ref || trdOrd.reference || trdOrd.id}`, amount: canOrdAmt ? Number(trdOrd.remaining_usd || 0) : 0, status: trdOrd.obligation_type, date: trdOrd.date || '2026-11-06',
+          headers: ['Order ID', 'Entity', 'Type', 'Supplier', 'GL Account', 'Contract ($)', 'Paid ($)', 'Remaining ($)'],
+          cells: [trdOrd.id, trdOrd.company, trdOrd.obligation_type, trdOrd.supplier, trdOrd.account_code || '4011', canOrdAmt ? fmtUSD(trdOrd.invoiced_usd != null ? trdOrd.invoiced_usd : (trdOrd.total_usd || 0), 2) : 'Restricted', canOrdAmt ? fmtUSD(trdOrd.paid_usd || 0, 2) : 'Restricted', canOrdAmt ? fmtUSD(trdOrd.remaining_usd || 0, 2) : 'Restricted'],
+          raw: trdOrd
+        };
+      }
+      if (lkLens.books && lkLens.partnerSplits) {
+        const trdPrt = (trd.partnerRows || []).find(p => String(p.id || '').toUpperCase() === needle || String(p.account_code || '').toUpperCase() === needle);
+        if (trdPrt) {
+          return {
+            id: trdPrt.id, bucket: 'trd_partners', view: 'trd_partners', parentView: 'trd_partners', ind: 'Automotive & Heavy Trading', industry: 'Automotive & Heavy Trading', label: 'Trading Shareholder Cap Table', title: 'Trading Shareholder Cap Table',
+            company: trdPrt.company, counterparty: trdPrt.shareholder, party: trdPrt.shareholder, summary: `GL ${trdPrt.account_code} · ${Number(trdPrt.share_pct || 0).toFixed(1)}% share`, amount: Number(trdPrt.invested_usd || 0), status: Number(trdPrt.settlement_balance_usd || 0) >= 0 ? 'Over-Contributed' : 'Under-Contributed', date: '2026-11-06',
+            headers: ['ID', 'Entity', 'Shareholder', 'GL Code', 'Share %', 'Should Invest ($)', 'Invested 4515 ($)', 'Settlement ($)'],
+            cells: [trdPrt.id, trdPrt.company, trdPrt.shareholder, trdPrt.account_code, `${Number(trdPrt.share_pct || 0).toFixed(1)}%`, fmtUSD(trdPrt.should_pay_usd || 0, 2), fmtUSD(trdPrt.invested_usd || 0, 2), fmtSignedUSD(trdPrt.settlement_balance_usd || 0, 2)],
+            raw: trdPrt
+          };
+        }
+        const trdSoa = (trd.partnerSoaRows || []).find(r => String(r.id || '').toUpperCase() === needle);
+        if (trdSoa) {
+          return {
+            id: trdSoa.id, bucket: 'trd_partner_soa', view: 'trd_partners', parentView: 'trd_partners', ind: 'Automotive & Heavy Trading', industry: 'Automotive & Heavy Trading', label: 'Shareholder 4515 Journal Line', title: 'Shareholder 4515 Journal Line',
+            company: trdSoa.company, counterparty: trdSoa.shareholder, party: trdSoa.shareholder, summary: `GL ${trdSoa.account_code} · ${trdSoa.voucher_ref || trdSoa.voucher_no || trdSoa.id}`, amount: Number(trdSoa.net_invested_usd || 0), status: Number(trdSoa.net_invested_usd || 0) >= 0 ? 'Contribution (Cr)' : 'Withdrawal (Dr)', date: trdSoa.date,
+            headers: ['SOA ID', 'Date', 'Entity', 'Shareholder', 'Voucher', 'Debit ($)', 'Credit ($)', 'Running 4515 ($)'],
+            cells: [trdSoa.id, trdSoa.date, trdSoa.company, trdSoa.shareholder, trdSoa.voucher_ref || trdSoa.voucher_no || '', fmtUSD(trdSoa.debit_usd || 0, 2), fmtUSD(trdSoa.credit_usd || 0, 2), fmtSignedUSD(trdSoa.running_balance_usd || 0, 2)],
+            raw: trdSoa
+          };
+        }
       }
     }
 
@@ -108014,7 +109605,11 @@
       ? STATE.alertRules.custom
       : (Array.isArray(STATE && STATE.customAlertRules) ? STATE.customAlertRules : []);
     const alertSig = alertCustom.map(r => r && `${r.id}:${r.enabled ? 1 : 0}:${Math.round(safeNum(r.threshold))}`).filter(Boolean).join(',');
-    return `${crSig}|ic:${indCustomSig}|ie:${indEditSig}|wf:${wfSig}|rv:${revCnt}|al:${alertSig}|fx:${Math.round(safeNum(getLbpFxRate()))}`;
+    const indOffHash = Object.entries((STATE && STATE.industryRowEdits) || {})
+      .filter(([, v]) => v && typeof v.official === 'boolean')
+      .map(([k, v]) => `${k}:${v.official ? 1 : 0}`)
+      .join(',');
+    return `${crSig}|ic:${indCustomSig}|ie:${indEditSig}|wf:${wfSig}|rv:${revCnt}|al:${alertSig}|fx:${Math.round(safeNum(getLbpFxRate()))}|off:${isOfficialScopeActive() ? 1 : 0}|oh:${indOffHash}`;
   }
 
   function computeCashflowLiquiditySnapshot(opts = {}) {
@@ -114277,8 +115872,8 @@
         return buildRlsClampedSnapshot(ind, options.id || dm.primaryId || 'DOM-01');
       }
       const domTblKey = String(options.domainTblKey || dm.crKey || (liveCtx && liveCtx.domainTblKey) || '').trim();
-      const restrictedDomViews = ['hld_interactions', 'hld_open_recon', 'hld_due_matrix', 'hld_partners', 'hld_extended', 'hld_distributions', 'hld_loans', 'hld_assets'];
-      if ((domTblKey && typeof canViewView === 'function' && !canViewView(domTblKey, u)) || (!canViewBooks && (ind === 'Holding & Treasury' || restrictedDomViews.includes(domTblKey)))) {
+      const restrictedDomViews = ['hld_interactions', 'hld_open_recon', 'hld_due_matrix', 'hld_partners', 'hld_extended', 'hld_distributions', 'hld_loans', 'hld_assets', 'trd_partners', 'trd_partner_soa'];
+      if ((domTblKey && typeof canViewView === 'function' && !canViewView(domTblKey, u)) || (!canViewBooks && (ind === 'Holding & Treasury' || restrictedDomViews.includes(domTblKey))) || ((domTblKey === 'trd_partners' || domTblKey === 'trd_partner_soa') && !Boolean(canViewBooks && seatLens(u).partnerSplits)) || (domTblKey === 'trd_orders' && !Boolean(canViewBooks || domLens.expenses))) {
         return buildRlsClampedSnapshot(ind, options.id || dm.primaryId || domTblKey);
       }
 
@@ -114529,6 +116124,103 @@
         const trd = computeTradingOperations(sibComputeOpts);
         const nEnt = norm(entityName);
         const nId = norm(primaryId);
+        const canInspPrt = Boolean(canViewBooks && domLens.partnerSplits);
+        const canInspOrd = Boolean(canViewBooks || domLens.expenses);
+        const isPrtRef = domTblKey === 'trd_partners' || domTblKey === 'trd_partner_soa' || /^PRT-TRD-|^SOA-TRD-|^4515\d+/i.test(primaryId);
+        const isOrdRef = domTblKey === 'trd_orders' || /^ORD-TRD-|^PU\d+/i.test(primaryId);
+        const prtHit = (isPrtRef && canInspPrt)
+          ? (trd.partnerRows || []).find(p => norm(p.id) === nId || norm(p.account_code || '') === nId || (domTblKey === 'trd_partners' && nEnt && norm(p.shareholder) === nEnt))
+          : null;
+        const soaHit = (isPrtRef && canInspPrt && !prtHit)
+          ? (trd.partnerSoaRows || []).find(s => norm(s.id) === nId || norm(s.voucher_ref || '') === nId || (domTblKey === 'trd_partner_soa' && nEnt && norm(s.shareholder) === nEnt))
+          : null;
+        const ordHit = (isOrdRef && canInspOrd && !isPrtRef)
+          ? (trd.confirmedOrderRows || []).find(o => norm(o.id) === nId || norm(o.voucher_ref || '') === nId || (domTblKey === 'trd_orders' && nEnt && norm(o.supplier) === nEnt))
+          : null;
+
+        if (isPrtRef && !canInspPrt) {
+          return buildRlsClampedSnapshot(ind, primaryId);
+        }
+        if (isOrdRef && !isPrtRef && !canInspOrd) {
+          return buildRlsClampedSnapshot(ind, primaryId);
+        }
+        if (prtHit || soaHit) {
+          const shObj = prtHit || (trd.partnerRows || []).find(p => p.company === soaHit.company && norm(p.account_code || '') === norm(soaHit.account_code || '')) || {};
+          const shCo = sanitizePlain((prtHit && prtHit.company) || (soaHit && soaHit.company) || (/korri/i.test(rowCo) ? 'Korri Auto' : 'Shacman'));
+          const shName = sanitizePlain((prtHit && prtHit.shareholder) || (soaHit && soaHit.shareholder) || entityName);
+          const acctCode = sanitizePlain((prtHit && prtHit.account_code) || (soaHit && soaHit.account_code) || '4515');
+          const sharePct = safeNum(shObj.share_pct);
+          const shouldPayUsd = safeNum(shObj.should_pay_usd);
+          const investedUsd = safeNum(shObj.invested_usd);
+          const setBalUsd = safeNum(shObj.settlement_balance_usd);
+          const soaLines = safeNum(shObj.soa_lines);
+          entityName = shName;
+          roleEn = 'Trading Shareholder & Capital Account (GL 4515)';
+          roleAr = 'مساهم وحساب جاري الشركاء (4515)';
+          roleFr = 'Actionnaire & Compte courant (4515)';
+          ruleEn = `GL ${acctCode} · ${sharePct.toFixed(1)}% Cap Table Parity`;
+          ruleAr = `حساب ${acctCode} · نسبة مساهمة ${sharePct.toFixed(1)}%`;
+          ruleFr = `Compte ${acctCode} · Quote-part ${sharePct.toFixed(1)}%`;
+          targetView = 'trd_partners';
+          kpis = [
+            { labelEn: 'Invested GL 4515', labelAr: 'المستثمر في 4515', labelFr: 'Investi compte 4515', valStr: fmtUSD(investedUsd, 2), subEn: soaHit ? `Line ${fmtSignedUSD(safeNum(soaHit.net_invested_usd), 2)}` : `GL ${acctCode}`, subAr: soaHit ? `حركة ${fmtSignedUSD(safeNum(soaHit.net_invested_usd), 2)}` : `حساب ${acctCode}`, subFr: soaHit ? `Mouvement ${fmtSignedUSD(safeNum(soaHit.net_invested_usd), 2)}` : `Compte ${acctCode}`, tone: 'ok' },
+            { labelEn: `Should Pay (${sharePct.toFixed(1)}%)`, labelAr: `الحصة الواجبة (${sharePct.toFixed(1)}%)`, labelFr: `Part due (${sharePct.toFixed(1)}%)`, valStr: fmtUSD(shouldPayUsd, 2), subEn: locCo(shCo, 'en'), subAr: locCo(shCo, 'ar'), subFr: locCo(shCo, 'fr'), tone: 'neutral' },
+            { labelEn: 'Settlement Balance', labelAr: 'رصيد التسوية', labelFr: 'Solde de compensation', valStr: fmtSignedUSD(setBalUsd, 2), subEn: setBalUsd >= 0 ? 'Net over-contributed' : 'Net under-contributed', subAr: setBalUsd >= 0 ? 'فائض مساهمة' : 'عجز مساهمة', subFr: setBalUsd >= 0 ? 'Sur-contribution nette' : 'Sous-contribution nette', tone: setBalUsd >= 0 ? 'pos' : 'neg' },
+            { labelEn: 'SOA Journal Lines', labelAr: 'قيود كشف الحساب', labelFr: 'Écritures extrait 4515', valStr: fmtNum(soaLines), subEn: soaHit ? `Closing ${fmtSignedUSD(safeNum(soaHit.running_balance_usd), 2)}` : 'GL 4515 verified', subAr: soaHit ? `الإقفال ${fmtSignedUSD(safeNum(soaHit.running_balance_usd), 2)}` : 'مطابق للأستاذ العام', subFr: soaHit ? `Clôture ${fmtSignedUSD(safeNum(soaHit.running_balance_usd), 2)}` : 'Cadré au Grand Livre', tone: 'pos' }
+          ];
+          bulletsEn = [
+            `${shName} holds ${sharePct.toFixed(1)}% in ${shCo} (GL ${acctCode}) with ${fmtUSD(investedUsd, 2)} net invested against ${fmtUSD(shouldPayUsd, 2)} pro-rata share.`,
+            `Cumulative shareholder clearing balance stands at ${fmtSignedUSD(setBalUsd, 2)} across ${fmtNum(soaLines)} GL 4515 ledger movements.`
+          ];
+          bulletsAr = [
+            `يمتلك ${shName} حصة ${sharePct.toFixed(1)}% في ${locCo(shCo, 'ar')} (حساب ${acctCode}) بإجمالي مساهمة ${fmtUSD(investedUsd, 2)} مقابل حصة مستحقة ${fmtUSD(shouldPayUsd, 2)}.`,
+            `يبلغ رصيد تسوية الشريك ${fmtSignedUSD(setBalUsd, 2)} عبر ${fmtNum(soaLines)} حركة مسجلة في حساب 4515.`
+          ];
+          bulletsFr = [
+            `${shName} détient ${sharePct.toFixed(1)}% dans ${locCo(shCo, 'fr')} (compte ${acctCode}) avec ${fmtUSD(investedUsd, 2)} investi pour une part due de ${fmtUSD(shouldPayUsd, 2)}.`,
+            `Le solde de compensation s établit à ${fmtSignedUSD(setBalUsd, 2)} sur ${fmtNum(soaLines)} écritures du compte 4515.`
+          ];
+          drafts = null;
+          facts = Object.assign(facts, { company: shCo, accountCode: acctCode, sharePct, shouldPayUsd, investedUsd, settlementBalanceUsd: setBalUsd });
+        } else if (ordHit) {
+          const ordCo = sanitizePlain(ordHit.company || (/korri/i.test(rowCo) ? 'Korri Auto' : 'Shacman'));
+          const supName = sanitizePlain(ordHit.supplier || entityName);
+          const acctCode = sanitizePlain(ordHit.account_code || '4011');
+          const obType = sanitizePlain(ordHit.obligation_type || 'Confirmed Supplier Order');
+          const invUsd = safeNum(ordHit.invoiced_usd != null ? ordHit.invoiced_usd : ordHit.total_usd);
+          const paidUsd = safeNum(ordHit.paid_usd);
+          const remUsd = safeNum(ordHit.remaining_usd);
+          const vRef = sanitizePlain(ordHit.voucher_ref || primaryId);
+          const isExternalCounted = ordHit.counted_external !== false;
+          entityName = supName;
+          roleEn = 'Confirmed Supplier Order / Obligation';
+          roleAr = 'طلبية مورد مؤكدة / التزام مالي';
+          roleFr = 'Commande fournisseur confirmée / Engagement';
+          ruleEn = `${obType} · GL ${acctCode} · ${vRef}`;
+          ruleAr = `${obType} · حساب ${acctCode} · ${vRef}`;
+          ruleFr = `${obType} · Compte ${acctCode} · ${vRef}`;
+          targetView = 'trd_purchases';
+          kpis = [
+            { labelEn: 'Remaining Balance', labelAr: 'الرصيد المتبقي', labelFr: 'Solde restant', valStr: fmtUSD(remUsd, 2), subEn: isExternalCounted ? 'Counted in group obligations' : 'Intercompany ref (excluded from external)', subAr: isExternalCounted ? 'محتسب ضمن الالتزامات' : 'مرجع شقيق غير محتسب خارجياً', subFr: isExternalCounted ? 'Inclus dans les engagements' : 'Réf intragroupe exclue du total externe', tone: remUsd > 0.005 ? (isExternalCounted ? 'neg' : 'neutral') : 'pos' },
+            { labelEn: 'Contract / Invoiced', labelAr: 'قيمة العقد / الفاتورة', labelFr: 'Montant contrat / facturé', valStr: fmtUSD(invUsd, 2), subEn: obType, subAr: obType, subFr: obType, tone: 'neutral' },
+            { labelEn: 'Paid to Date', labelAr: 'المدفوع حتى تاريخه', labelFr: 'Réglé à ce jour', valStr: fmtUSD(paidUsd, 2), subEn: invUsd > 0 ? `${Math.min(100, Math.round((paidUsd / invUsd) * 100))}% settled` : 'Open', subAr: invUsd > 0 ? `مسدد ${Math.min(100, Math.round((paidUsd / invUsd) * 100))}%` : 'مفتوح', subFr: invUsd > 0 ? `Réglé à ${Math.min(100, Math.round((paidUsd / invUsd) * 100))}%` : 'Ouvert', tone: 'ok' },
+            { labelEn: `GL Account (${acctCode})`, labelAr: `الحساب (${acctCode})`, labelFr: `Compte GL (${acctCode})`, valStr: acctCode, subEn: ordHit.status || obType, subAr: ordHit.status || obType, subFr: ordHit.status || obType, tone: 'ok' }
+          ];
+          bulletsEn = [
+            `${supName} (${ordCo}) carries ${fmtUSD(remUsd, 2)} remaining on ${fmtUSD(invUsd, 2)} ${obType.toLowerCase()} (${fmtUSD(paidUsd, 2)} paid, ref ${vRef}).`,
+            isExternalCounted ? `Tracked under GL ${acctCode} and included in Shacman/Korri Auto total obligations at $0.00 variance.` : `Intercompany reference (${vRef}) displayed for audit visibility and excluded from external obligations to prevent double-counting.`
+          ];
+          bulletsAr = [
+            `يسجل حساب ${supName} لدى ${locCo(ordCo, 'ar')} رصيداً متبقياً بقيمة ${fmtUSD(remUsd, 2)} من أصل ${fmtUSD(invUsd, 2)} (مسدد ${fmtUSD(paidUsd, 2)}، مرجع ${vRef}).`,
+            isExternalCounted ? `مدرج ضمن حساب ${acctCode} وإجمالي التزامات المجموعة بفارق $0.00.` : `مرجع داخلي (${vRef}) معروض للتدقيق ومستبعد من الالتزامات الخارجية منعاً للازدواج.`
+          ];
+          bulletsFr = [
+            `${supName} (${locCo(ordCo, 'fr')}) présente ${fmtUSD(remUsd, 2)} restant dû sur ${fmtUSD(invUsd, 2)} (${fmtUSD(paidUsd, 2)} réglés, réf ${vRef}).`,
+            isExternalCounted ? `Suivi au compte GL ${acctCode} et intégré aux engagements consolidés à écart $0.00.` : `Référence intragroupe (${vRef}) affichée pour traçabilité sans double comptabilisation externe.`
+          ];
+          drafts = null;
+          facts = Object.assign(facts, { company: ordCo, accountCode: acctCode, voucherRef: vRef, invoicedUsd: invUsd, paidUsd, remainingUsd: remUsd, countedExternal: isExternalCounted });
+        } else {
         const arHit = (trd.receivableRows || []).find(r => norm(r.id) === nId || (nEnt && norm(r.customer) === nEnt));
         const saleHit = (trd.salesRows || []).find(s => norm(s.id) === nId || (nEnt && norm(s.customer || '') === nEnt));
         const vinHit = (trd.serialUnits || []).find(v => norm(v.id) === nId || norm(v.vin || '') === nId || (nEnt && norm(v.customer || v.buyer || '') === nEnt));
@@ -114597,6 +116289,7 @@
         };
         facts = Object.assign(facts, { company: trdCo, invoicedUsd, dsoDays, promiseDate, scheduleId: trf.scheduleId });
         if (canViewBooks) Object.assign(facts, { settledUsd, grossArUsd: grossAr, advanceUsd: advUsd });
+        }
       } else if (ind === 'Real Estate & Property') {
         const re = computeRealEstateOperations(sibComputeOpts);
         const nEnt = norm(entityName);
@@ -117133,6 +118826,47 @@
               ${inspDatalistsHtml}
               ${editableFieldsHtml}
             </div>
+            ${(canSeeTaxBreakdown(domInspUser) && canEditAny && !tillOwned && !textOnlyLock) ? (() => {
+              const idUpInsp = String(primaryId || '').trim().toUpperCase();
+              let srcBookRow = null;
+              if (idUpInsp) {
+                const indCustMap = getIndustryCustomRowsStore();
+                const tryIndBks = domainTblKey ? [domainTblKey, ...Object.keys(indCustMap || {})] : Object.keys(indCustMap || {});
+                for (let bi = 0; bi < tryIndBks.length && !srcBookRow; bi++) {
+                  const arr = indCustMap && indCustMap[tryIndBks[bi]];
+                  if (Array.isArray(arr)) srcBookRow = arr.find(x => x && String(x.id || x.code || '').trim().toUpperCase() === idUpInsp) || null;
+                }
+                const crBookKeys = ['sales_tickets', 'receipts', 'expenses', 'settlements', 'external_movements'];
+                for (let bi = 0; bi < crBookKeys.length && !srcBookRow; bi++) {
+                  const bk = crBookKeys[bi];
+                  const cArr = STATE && STATE.customRecords && STATE.customRecords[bk];
+                  if (Array.isArray(cArr)) srcBookRow = cArr.find(x => x && String(x.id || x.name || '').trim().toUpperCase() === idUpInsp) || null;
+                  if (!srcBookRow) {
+                    const sArr = SEED && SEED.records && SEED.records[bk];
+                    if (Array.isArray(sArr)) srcBookRow = sArr.find(x => x && String(x.id || x.name || '').trim().toUpperCase() === idUpInsp) || null;
+                  }
+                }
+              }
+              const initInspOff = resolveDomainRowOfficialOverride(
+                Object.assign(
+                  { id: primaryId, _customBucket: domainTblKey || '', _industry: ind, company: rowCompany },
+                  srcBookRow && typeof srcBookRow.official === 'boolean' ? { official: srcBookRow.official } : {}
+                ),
+                domainTblKey || '',
+                ind
+              );
+              const defInspBook = initInspOff === true ? 'official' : (initInspOff === false ? 'operational' : 'auto');
+              return `
+                <div id="indInspBookScopeWrap" class="form-field" style="margin-top:10px;max-width:340px">
+                  <label for="indInspBookScopeSelect" style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted)">Book Scope</label>
+                  <select id="indInspBookScopeSelect" data-plain-options="1" style="width:100%;padding:6px 10px;border:1px solid var(--line,#CBD5E1);border-radius:6px;background:var(--card,#fff);color:var(--ink);font-size:12.5px;font-weight:600">
+                    <option value="auto"${defInspBook === 'auto' ? ' selected' : ''}>Auto (Follow Tax &amp; Statutory Rule)</option>
+                    <option value="official"${defInspBook === 'official' ? ' selected' : ''}>Official Books</option>
+                    <option value="operational"${defInspBook === 'operational' ? ' selected' : ''}>Operational Only</option>
+                  </select>
+                </div>
+              `;
+            })() : ''}
             ${isChronoDomainRow ? siblingPeriodsStripHtml(resolvedDomainChrono.formKey, resolvedDomainChrono.prefill, primaryId, canVoid() && canManageSiblingChronoSchedule(resolvedDomainChrono.formKey)) : ''}
             ${domainGeoSpec ? (() => {
               const lockGeo = !allowDomainGeoEdit;
@@ -117514,6 +119248,10 @@
       };
 
       inputs.forEach(inp => inp.addEventListener('input', wireDomainRules));
+      const inspBookSelWire = $('indInspBookScopeSelect');
+      if (inspBookSelWire) {
+        inspBookSelWire.addEventListener('change', () => { _auxModalDirty = true; });
+      }
 
       const saveBtn = $('indInspSaveChangesBtn');
       // The impact the person confirmed for this drawer's schedule save (see the chrono branch below)
@@ -117523,6 +119261,10 @@
           toast('Permission denied: Read-only seat', 'err');
           return;
         }
+        const inspBookSelEl = $('indInspBookScopeSelect');
+        const nextInspOfficial = inspBookSelEl
+          ? (inspBookSelEl.value === 'official' ? true : (inspBookSelEl.value === 'operational' ? false : null))
+          : undefined;
         if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function') {
           const chronoStartGuardEl = $('indInspChronoStartInp');
           const dtInp = findInp(/^(effective start|effective from|start date|operating date|close date|log date|invoice date|contract date|transfer date|transaction date|effective date|date)$/i) || findInp(/date/);
@@ -117808,6 +119550,7 @@
             autoCloseDate: cState.closeDate,
             status: cState.ed === 'Open' ? 'Active (Open)' : 'Scheduled Window'
           });
+          if (nextInspOfficial !== undefined) upd.official = nextInspOfficial;
           if (typeof window !== 'undefined' && window.MFG_CAP) window.MFG_CAP.polishRowInPlace(upd, fk);
           const prevDeferDomChrono = _deferIndustryDomainServerPost;
           let syncedCnt = 0;
@@ -117999,6 +119742,7 @@
         const nextStoreEntry = {
           ind,
           tableTitle,
+          domainTblKey: domainTblKey || prevEntry.domainTblKey || '',
           primaryId,
           company: rowCompany || prevEntry.company || '',
           headers,
@@ -118010,6 +119754,64 @@
           updatedAt: nowIso,
           _revBumped: true
         };
+        if (typeof nextInspOfficial === 'boolean') nextStoreEntry.official = nextInspOfficial;
+        else if (nextInspOfficial === undefined && typeof prevEntry.official === 'boolean') nextStoreEntry.official = prevEntry.official;
+        const _syncCustomBookScope = () => {
+          if (nextInspOfficial === undefined) return;
+          const custStore = getIndustryCustomRowsStore();
+          const pidTarget = String(primaryId || '').trim().toUpperCase();
+          if (!pidTarget) return;
+          if (custStore && typeof custStore === 'object') {
+            const tryBuckets = domainTblKey ? [domainTblKey] : Object.keys(custStore);
+            let custDirty = false;
+            tryBuckets.forEach(bk => {
+              const arr = custStore[bk];
+              if (!Array.isArray(arr)) return;
+              arr.forEach(cr => {
+                if (!cr) return;
+                const cid = String(cr.id || cr.code || '').trim().toUpperCase();
+                if (cid !== pidTarget) return;
+                if (nextInspOfficial === null) delete cr.official;
+                else cr.official = nextInspOfficial;
+                custDirty = true;
+              });
+            });
+            if (custDirty) saveIndustryCustomRowsStore({ skipServerPost: true });
+          }
+          const crBuckets = ['sales_tickets', 'receipts', 'expenses', 'settlements', 'external_movements'];
+          let coreCustomDirty = false;
+          crBuckets.forEach(bk => {
+            const crArr = STATE && STATE.customRecords && STATE.customRecords[bk];
+            if (Array.isArray(crArr)) {
+              crArr.forEach(cr => {
+                if (!cr) return;
+                const cid = String(cr.id || cr.name || '').trim().toUpperCase();
+                if (cid !== pidTarget) return;
+                if (nextInspOfficial === null) delete cr.official;
+                else cr.official = nextInspOfficial;
+                coreCustomDirty = true;
+                if (hasServerApi() && !isDemoScopeActive() && typeof postRecordToLocalApi === 'function') {
+                  postRecordToLocalApi(bk, cr);
+                }
+              });
+            }
+            const sdArr = SEED && SEED.records && SEED.records[bk];
+            if (Array.isArray(sdArr)) {
+              sdArr.forEach(sr => {
+                if (!sr) return;
+                const sid = String(sr.id || sr.name || '').trim().toUpperCase();
+                if (sid !== pidTarget) return;
+                if (nextInspOfficial === null) delete sr.official;
+                else sr.official = nextInspOfficial;
+              });
+            }
+          });
+          if (coreCustomDirty) {
+            if (typeof applyCustomRecordsToSeed === 'function') applyCustomRecordsToSeed();
+            if (typeof saveLocalAuthAndRecords === 'function') saveLocalAuthAndRecords();
+          }
+        };
+        _syncCustomBookScope();
         if (prevEntry._pinCleared) nextStoreEntry._pinCleared = true;
         else if (prevEntry.latitude != null && prevEntry.longitude != null) {
           nextStoreEntry.latitude = prevEntry.latitude;
@@ -118038,6 +119840,14 @@
             cellChangeCnt += 1;
           }
         });
+        if (typeof prevEntry.official === 'boolean' || typeof nextStoreEntry.official === 'boolean') {
+          const prevScopeLbl = prevEntry.official === true ? 'Official Books' : (prevEntry.official === false ? 'Operational Only' : 'Auto');
+          const nextScopeLbl = nextStoreEntry.official === true ? 'Official Books' : (nextStoreEntry.official === false ? 'Operational Only' : 'Auto');
+          if (prevScopeLbl !== nextScopeLbl && cellChangeCnt < 24) {
+            cellChanges.official = { label: 'Book Scope', from: prevScopeLbl, to: nextScopeLbl };
+            cellChangeCnt += 1;
+          }
+        }
         if (cellChangeCnt > 0) {
           if (!nextStoreEntry._pre_void_orig) nextStoreEntry._pre_void_orig = origCellSnap;
           const auCell = (typeof activeUser === 'function' && activeUser()) || {};
@@ -149481,6 +151291,11 @@
           ? allLoansList.find(lr => lr && !lr.voided && (norm(lr.name || '') === norm(targetLoanRef) || (targetLoanRef && String(lr.id || '') === String(targetLoanRef))))
           : null;
         const origTrRow = (editCtx && editCtx.orig) ? editCtx.orig : null;
+        const hasBookScopeEl = Boolean($('f_book_scope'));
+        const rawBookScope = hasBookScopeEl ? val('f_book_scope') : '';
+        const trOfficialVal = trt === 'external' && hasBookScopeEl
+          ? (rawBookScope === 'official' ? true : (rawBookScope === 'operational' ? false : null))
+          : (origTrRow && origTrRow.official != null ? origTrRow.official : undefined);
         const hasLoanFacEl = Boolean($('f_official_facility'));
         const loanFacChecked = trt === 'loan' && isBorrow && (hasLoanFacEl ? Boolean($('f_official_facility').checked) : Boolean(origTrRow && origTrRow.official_facility));
         const setlFacAuto = trt === 'loan_settlement' && Boolean(targetLoanRow && /^company\s+borrows$/i.test(String(targetLoanRow.direction || '')) && (targetLoanRow.official_facility || targetLoanRow.official === true));
@@ -149493,7 +151308,7 @@
           ...(trt === 'external' ? { flow: dirn } : {}),
           ...(trt === 'loan' ? { official_facility: loanFacChecked } : {}),
           ...(trt === 'loan_settlement' && targetLoanRow ? { loan_id: targetLoanRow.id || '', loan_name: targetLoanRow.name || targetLoanRef } : {}),
-          ...(trt !== 'loan_settlement' && origTrRow && origTrRow.official != null ? { official: origTrRow.official } : {}),
+          ...(trt === 'external' ? (typeof trOfficialVal === 'boolean' ? { official: trOfficialVal } : (trOfficialVal === null ? { official: null } : {})) : (trt !== 'loan_settlement' && origTrRow && origTrRow.official != null ? { official: origTrRow.official } : {})),
           ...(trt === 'loan_settlement' ? { official_facility: setlFacAuto } : {}),
           ...(setlFacAuto && targetLoanRow.official === true ? { official: true } : (trt === 'loan_settlement' && origTrRow && origTrRow.official != null && !setlFacAuto ? { official: null } : {})),
           counterparty: cp,
@@ -150209,6 +152024,7 @@
         }
       }
     }
+    if (record && record.official === null) delete record.official;
     if (record && (crKey === 'sites' || crKey === 'regions' || crKey === 'customers' || crKey === 'suppliers')) {
       const origInd = editCtx && editCtx.crKey === crKey && editCtx.orig && (editCtx.orig._industry || editCtx.orig.industry);
       const curInd = origInd || getActiveIndustry();
@@ -151072,6 +152888,26 @@
     FORM_UI.postAttempted = false;
     syncFormValidationUI([], false);
     hideEntryUnsavedPrompt();
+    if (record && record.id && $('f_book_scope') && typeof getIndustryRowEditStore === 'function') {
+      const pidUp = String(record.id).trim().toUpperCase();
+      const eStore = getIndustryRowEditStore();
+      const dirtyKeys = [];
+      Object.keys(eStore).forEach(ek => {
+        const ev = eStore[ek];
+        if (!ev || typeof ev !== 'object' || typeof ev.official !== 'boolean') return;
+        const tail = String(ev.primaryId || ek.split('::').slice(2).join('::') || '').trim().toUpperCase();
+        if (tail === pidUp) {
+          delete ev.official;
+          dirtyKeys.push(ek);
+        }
+      });
+      if (dirtyKeys.length && typeof saveIndustryRowEditStore === 'function') {
+        saveIndustryRowEditStore(eStore, { skipServerPost: true });
+        if (hasServerApi() && !isDemoScopeActive() && typeof postIndustryDomainStoreToLocalApi === 'function') {
+          postIndustryDomainStoreToLocalApi({ forceEditKeys: dirtyKeys });
+        }
+      }
+    }
     if (typeof window !== 'undefined' && window.MFG_CAP && record) {
       window.MFG_CAP.polishRowInPlace(record, crKey === 'uom' ? 'uoms' : crKey);
       if (isEditingExisting || isUpdatingPending || record._updatingExistingId) {
@@ -154292,8 +156128,10 @@
     trd_inv_tbl: 'trd_sales',
     trd_tgt_tbl: 'trd_targets',
     trd_imp_tbl: 'trd_imports',
+    trd_orders_tbl: 'trd_orders',
     trd_vin_tbl: 'trd_trucks',
     trd_wh_tbl: 'trd_stock',
+    trd_partners_tbl: 'trd_partners',
     re_leases_tbl: 're_leases',
     re_prop_tbl: 're_properties',
     re_sales_tbl: 're_sales',
@@ -159513,6 +161351,7 @@
         setModalControlVal('f_amount', row.amount != null ? (isCfgRow ? Number(row.amount) : Math.abs(Number(row.amount))) : (row.principal != null ? Math.abs(Number(row.principal)) : usdV));
         setModalControlVal('f_reference', row.reference || '');
         if ($('f_official_facility')) $('f_official_facility').checked = Boolean(row.official_facility || row.official === true);
+        if ($('f_book_scope')) setModalControlVal('f_book_scope', row.official === true ? 'official' : (row.official === false ? 'operational' : 'auto'));
       }
     } else if (form === 'jv') {
       setModalControlVal('f_jvtype', crKey === 'jv_partnerships' ? 'partnership' : 'distribution');
@@ -168523,13 +170362,13 @@
     'trd_receivables', 'trd_oem_payables', 'trd_freight_payables', 'trd_targets', 'hsp_memberships', 'hsp_tariffs', 'hsp_menu', 'hsp_vat',
     'ins_policies', 'ins_renewals', 'ins_items', 'ins_billing', 'ins_remittances', 'ins_statements', 'ins_catalogue', 'ins_agreements',
     'hld_consolidation', 'hld_interactions', 'hld_open_recon', 'hld_loans', 'hld_facility_schedules',
-    'hld_extended', 'hld_extd_entries', 'hld_extd_parties',
+    'hld_extended', 'hld_extd_entries', 'hld_extd_parties', 'trd_partners', 'trd_partner_soa',
     'cashflow', 'ledger', 'external', 'external_movements', 'ledger_treasury', 'conversions'
   ]);
-  const ASK_SLICE_PARTNER_VIEWS = new Set(['hld_partners', 'hld_partner_chrono', 'hld_distributions', 'hsp_partners', 'jv_partnerships', 'jv_distributions', 're_ownership']);
+  const ASK_SLICE_PARTNER_VIEWS = new Set(['hld_partners', 'hld_partner_chrono', 'hld_distributions', 'hsp_partners', 'jv_partnerships', 'jv_distributions', 're_ownership', 'trd_partners', 'trd_partner_soa']);
   const ASK_SLICE_PAYROLL_VIEWS = new Set(['payroll', 'pay_emp', 'pay_sal', 'pay_staff', 'pay_site_daily', 'pay_site_staff', 'pay_log', 'pay_freelance', 'pay_driver_ot', 'payroll_contracts', 'payroll_allowances', 'reg_staff', 'reg_staff_ids', 'ureg_staff_members', 'ureg_employments', 'tbl_staff_members', 'tbl_employments', 'tbl_salaries', 'tbl_attendance', 'tbl_freelance_entries', 'tbl_logistics_allowances', 'tbl_overtime_rates']);
   const ASK_SLICE_EXPENSE_VIEWS = new Set([
-    'expenses', 'expense_items', 'raw', 'raw_purchases', 'raw_pricing', 'trd_purchases', 'trd_landed', 'trd_grn', 'trd_movements',
+    'expenses', 'expense_items', 'raw', 'raw_purchases', 'raw_pricing', 'trd_purchases', 'trd_landed', 'trd_grn', 'trd_movements', 'trd_orders',
     're_workorders', 're_recharges', 'hsp_stock', 'hsp_energy', 'hsp_maint',
     'ins_claims', 'fleet', 'fuel', 'fuel_intakes', 'hld_assets'
   ]);
@@ -186546,6 +188385,7 @@
     trd_purchases: 'Import Files & Supplier Backorders',
     trd_landed: 'Landed Cost Allocations',
     trd_grn: 'Warehouse Goods Receipts (GRN)',
+    trd_partners: 'Partner Cap Table, Loans & GL 4515 SOA',
     trd_trucks: 'Showroom & Serial Units (Chassis / VIN)',
     trd_warranty: 'Workshop, PDI & OEM Warranty',
     trd_stock: 'Spare Parts & Warehouse Valuation',
@@ -186672,6 +188512,7 @@
     trd_purchases: 'Import Files & POs',
     trd_landed: 'Landed Cost',
     trd_grn: 'Goods Receipts (GRN)',
+    trd_partners: 'Partners & Loans',
     trd_trucks: 'Serial Units & VIN',
     trd_warranty: 'PDI & Warranty',
     trd_stock: 'Spare Parts & Stock',
@@ -186977,6 +188818,7 @@
     if (_hspOpsCache) _hspOpsCache.clear();
     _reOpsSig = '';
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _scopedGlViewCache !== 'undefined' && _scopedGlViewCache) _scopedGlViewCache.clear();
     if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
     _officialLookupSig = '';
     if (typeof invalidateAllSeedCaches === 'function') invalidateAllSeedCaches();
@@ -188029,7 +189871,7 @@
         applyUserRlsAndPermissions();
         renderApp();
         toast(STATE.officialBookScope
-          ? 'Official Books active: scoped strictly to 11% VAT-invoiced activity'
+          ? 'Official Books active: showing statutory & tax-declared records'
           : 'All Books active: showing complete operational ledger');
       });
     }
@@ -190794,7 +192636,7 @@
       hsp_stock: 'warehousestock', hsp_menu: 'pricerule',
       hsp_energy: 'fuel', hsp_maint: 'repair',
       trd_sales: 'sales', trd_receivables: 'receipt', trd_targets: 'pricerule',
-      trd_purchases: 'raw', trd_landed: 'expense', trd_grn: 'warehousestock',
+      trd_purchases: 'raw', trd_landed: 'expense', trd_grn: 'warehousestock', trd_partners: 'jv',
       trd_trucks: 'equipment', trd_warranty: 'repair',
       trd_stock: 'item', trd_movements: 'warehousestock', trd_recon: 'warehousestock',
       re_leases: 'pricerule', re_invoicing: 'sales', re_receipts: 'receipt',
@@ -233565,6 +235407,7 @@
       case 'trd_purchases': wsHtml = renderTradingPurchases('main'); break;
       case 'trd_landed': wsHtml = renderTradingPurchases('landed'); break;
       case 'trd_grn': wsHtml = renderTradingPurchases('grn'); break;
+      case 'trd_partners': wsHtml = renderTradingPurchases('partners'); break;
       case 'trd_trucks': wsHtml = renderTradingTrucks('main'); break;
       case 'trd_warranty': wsHtml = renderTradingTrucks('warranty'); break;
       case 'trd_parts':
@@ -235472,6 +237315,7 @@
           trd_warranty: ['trd_warranty', 'trdWarrantyPanel', 'trd_trucks', 'trdTrucksPanel'],
           trd_stock: ['trd_stock', 'trdStockPanel'],
           trd_landed: ['trd_landed', 'trdLandedPanel'],
+          trd_partners: ['trd_partners', 'trdPartnersPanel', 'trdPartnerSoaPanel', 'trdPartnerLoansPanel'],
           re_leases: ['re_leases', 'reLeasesPanel'],
           re_invoicing: ['re_invoicing', 'reInvoicingPanel'],
           re_receipts: ['re_receipts'],
@@ -235870,6 +237714,31 @@
       if (trdFrtChipBtn && container.contains(trdFrtChipBtn)) {
         e.stopPropagation();
         STATE.trdFrtChipFilter = trdFrtChipBtn.getAttribute('data-trd-frt-chip') || 'all';
+        STATE.shown = {};
+        const ws = $('workspace');
+        const y = ws ? ws.scrollTop : 0;
+        renderApp();
+        if (ws) ws.scrollTop = y;
+        return;
+      }
+
+      const trdOrdChipBtn = t.closest('[data-trd-ord-chip]');
+      if (trdOrdChipBtn && container.contains(trdOrdChipBtn)) {
+        e.stopPropagation();
+        STATE.trdOrdChipFilter = trdOrdChipBtn.getAttribute('data-trd-ord-chip') || 'all';
+        STATE.shown = {};
+        const ws = $('workspace');
+        const y = ws ? ws.scrollTop : 0;
+        renderApp();
+        if (ws) ws.scrollTop = y;
+        return;
+      }
+
+      const trdSoaPartyBtn = t.closest('[data-trd-soa-party]');
+      if (trdSoaPartyBtn && container.contains(trdSoaPartyBtn)) {
+        e.stopPropagation();
+        const clickedParty = String(trdSoaPartyBtn.getAttribute('data-trd-soa-party') || '').trim();
+        STATE.trdSoaParty = (clickedParty && norm(STATE.trdSoaParty) === norm(clickedParty)) ? '' : clickedParty;
         STATE.shown = {};
         const ws = $('workspace');
         const y = ws ? ws.scrollTop : 0;
@@ -239917,7 +241786,7 @@
         applyUserRlsAndPermissions();
         renderApp();
         toast(STATE.officialBookScope
-          ? 'Official Books active: scoped strictly to 11% VAT-invoiced activity'
+          ? 'Official Books active: showing statutory & tax-declared records'
           : 'All Books active: showing complete operational ledger');
       });
     }
@@ -240767,6 +242636,8 @@
       STATE.siteAllowStaffFilter = '';
       STATE.trdOemChipFilter = 'all';
       STATE.trdFrtChipFilter = 'all';
+      STATE.trdOrdChipFilter = 'all';
+      STATE.trdSoaParty = '';
       STATE.shown = {};
       if (opts.salesPadFilter) STATE.shown.spad = PAGE;
       STATE.cfEntryMode = 'entries';
@@ -242942,6 +244813,7 @@
         isDemoScopeActive,
         isOfficialScopeActive,
         isOfficialRecord,
+        isDomainRowVisibleInOfficialBooks,
         canAccessTable,
         canViewView,
         canViewHub,
@@ -244957,6 +246829,7 @@
     _icInteractionsCache = null;
     _icInteractionsSig = '';
     if (typeof _indGlModelCache !== 'undefined' && _indGlModelCache) _indGlModelCache.clear();
+    if (typeof _scopedGlViewCache !== 'undefined' && _scopedGlViewCache) _scopedGlViewCache.clear();
     if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
     _officialLookupSig = '';
     if (typeof _ovkPriorCacheMap !== 'undefined' && _ovkPriorCacheMap) _ovkPriorCacheMap.clear();
@@ -246155,7 +248028,12 @@
             status: v.status || 'In Showroom'
           };
         }),
-        stockRows: isEmptyBounded ? [] : (trd.stockRows || [])
+        stockRows: isEmptyBounded ? [] : (trd.stockRows || []),
+        confirmedOrderRows: trd.confirmedOrderRows || [],
+        partnerRows: trd.partnerRows || [],
+        partnerSoaRows: trd.partnerSoaRows || [],
+        loanSummaryRows: trd.loanSummaryRows || [],
+        summary: trd.summary
       };
     },
     computeTradingOperations: typeof computeTradingOperations === 'function' ? computeTradingOperations : null,
@@ -246383,6 +248261,11 @@
     officialEmploymentDeclaredSalary: typeof officialEmploymentDeclaredSalary === 'function' ? officialEmploymentDeclaredSalary : null,
     isOfficialLoanSettlement: typeof isOfficialLoanSettlement === 'function' ? isOfficialLoanSettlement : null,
     isOfficialRecord: typeof isOfficialRecord === 'function' ? isOfficialRecord : null,
+    isDomainRowVisibleInOfficialBooks: typeof isDomainRowVisibleInOfficialBooks === 'function' ? isDomainRowVisibleInOfficialBooks : null,
+    resolveDomainRowOfficialOverride: typeof resolveDomainRowOfficialOverride === 'function' ? resolveDomainRowOfficialOverride : null,
+    officialReReceiptAdjusted: typeof officialReReceiptAdjusted === 'function' ? officialReReceiptAdjusted : null,
+    computeHoldingExtendedSummary: typeof computeHoldingExtendedSummary === 'function' ? computeHoldingExtendedSummary : null,
+    buildGuideMutationSignature: typeof buildGuideMutationSignature === 'function' ? buildGuideMutationSignature : null,
     computeTillAtDate: typeof computeTillAtDate === 'function' ? computeTillAtDate : null,
     getScopedMonthly: typeof getScopedMonthly === 'function' ? getScopedMonthly : null,
     revenueClass: window.__mfgRevenueClass || null,
@@ -246557,6 +248440,11 @@
     officialEmploymentDeclaredSalary: typeof officialEmploymentDeclaredSalary === 'function' ? officialEmploymentDeclaredSalary : null,
     isOfficialLoanSettlement: typeof isOfficialLoanSettlement === 'function' ? isOfficialLoanSettlement : null,
     isOfficialRecord: typeof isOfficialRecord === 'function' ? isOfficialRecord : null,
+    isDomainRowVisibleInOfficialBooks: typeof isDomainRowVisibleInOfficialBooks === 'function' ? isDomainRowVisibleInOfficialBooks : null,
+    resolveDomainRowOfficialOverride: typeof resolveDomainRowOfficialOverride === 'function' ? resolveDomainRowOfficialOverride : null,
+    officialReReceiptAdjusted: typeof officialReReceiptAdjusted === 'function' ? officialReReceiptAdjusted : null,
+    computeHoldingExtendedSummary: typeof computeHoldingExtendedSummary === 'function' ? computeHoldingExtendedSummary : null,
+    buildGuideMutationSignature: typeof buildGuideMutationSignature === 'function' ? buildGuideMutationSignature : null,
     INDUSTRY_SIDEBAR_SPEC: typeof INDUSTRY_SIDEBAR_SPEC !== 'undefined' ? INDUSTRY_SIDEBAR_SPEC : null,
     STATE,
     state: STATE,
