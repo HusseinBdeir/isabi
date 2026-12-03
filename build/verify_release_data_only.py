@@ -562,6 +562,29 @@ def run_tests(*, wait_only: bool = False) -> None:
                     rdo.stage_r2()
                 assert r2_puts == [], f"second stage_r2 should be idempotent, got {r2_puts}"
                 print("ok   release_data_only stage_r2 uploads both content-addressed and latest R2 keys idempotently")
+
+                # 8. append_release_status_note sanitizes bare #ids, em-dashes, arrows, preserves CRLF, and dedupes
+                ref_md = base / "ISABICommandReleasesReference.md"
+                ref_md.write_bytes(
+                    b"# Log\r\n\r\n## v19.6.504 onward\r\n\r\n- **v19.6.510 Test (`abc` / `def`, 2026-12-02):** Body\r\n"
+                )
+                assert rdo.append_release_status_note(
+                    "Top-up \u2014 pushed #bareId \u2192 #keptModal:conditional",
+                    log_path=ref_md,
+                    date_str="2026-12-03",
+                )
+                assert rdo.append_release_status_note(
+                    "Top-up \u2014 pushed #bareId \u2192 #keptModal:conditional",
+                    log_path=ref_md,
+                    date_str="2026-12-03",
+                )
+                raw_ref = ref_md.read_bytes()
+                assert b"\r\n" in raw_ref and raw_ref.count(b"\n") == raw_ref.count(b"\r\n")
+                txt_ref = raw_ref.decode("utf-8")
+                assert txt_ref.count("*Status 2026-12-03:") == 1
+                assert "#bareId" not in txt_ref and "bareId" in txt_ref and "#keptModal:conditional" in txt_ref
+                assert "\u2014" not in txt_ref and "\u2192" not in txt_ref
+                print("ok   release_data_only --log-note sanitizes, preserves CRLF, and deduplicates")
         finally:
             rdo.ISABI = orig_isabi
             rdo.ISABI_APP = orig_app

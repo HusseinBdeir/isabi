@@ -931,6 +931,109 @@ def stage_pages(message: str = "", keep: bool = False) -> None:
         print(f"Live manifest not readable yet ({exc})")
 
 
+def _sanitize_status_note(note: str) -> str:
+    cleaned = " ".join(str(note or "").replace("\u2014", "-").replace("\u2192", " to ").split())
+    # Neutralize bare #id tokens (preserving explicit #id:conditional) so live-parity Phase E never breaks
+    cleaned = re.sub(
+        r"#([A-Za-z][A-Za-z0-9_-]{2,})(:conditional\b)?",
+        lambda m: m.group(0) if m.group(2) else m.group(1),
+        cleaned,
+    )
+    cleaned = cleaned.replace("*", "")
+    raw = cleaned.encode("utf-8")
+    if len(raw) > 2000:
+        cleaned = raw[:1997].decode("utf-8", errors="ignore").rstrip() + "..."
+    return cleaned
+
+
+def append_release_status_note(note: str, log_path: Path | None = None, *, date_str: str = "") -> bool:
+    """Append an indented `*Status YYYY-MM-DD: ...*` line under the top release entry in ISABICommandReleasesReference.md."""
+    clean_note = _sanitize_status_note(note)
+    if not clean_note:
+        return False
+    if log_path is None:
+        env_raw = str(os.environ.get("ISABI_RELEASE_LOG_PATH") or "").strip()
+        if env_raw.lower() in ("0", "off", "false", "none"):
+            return False
+        log_path = Path(env_raw) if env_raw else (Path.home() / "bhfirms" / "memory" / "ISABICommandReleasesReference.md")
+    if not log_path.is_file():
+        return False
+
+    eff_date = date_str or dt.datetime.now(dt.timezone(dt.timedelta(hours=2))).strftime("%Y-%m-%d")
+    status_line = f"  *Status {eff_date}: {clean_note}*"
+    if len(status_line.encode("utf-8")) > 3900:
+        status_line = status_line.encode("utf-8")[:3896].decode("utf-8", errors="ignore").rstrip() + "*"
+
+    lock_path = log_path.parent / ".theo-release-roll.lock"
+    deadline = _mono() + 3.0
+    locked = False
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            locked = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 120:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if _mono() >= deadline:
+                return False
+            _sleep(0.1)
+        except OSError:
+            return False
+
+    try:
+        raw = log_path.read_bytes()
+        nl = "\r\n" if b"\r\n" in raw else "\n"
+        text = raw.decode("utf-8")
+        lines = text.splitlines()
+        band_idx = next(
+            (i for i, ln in enumerate(lines) if ln.startswith("## ") and not ln.startswith("## Subsystem index")),
+            -1,
+        )
+        if band_idx < 0:
+            return False
+        next_band = next((i for i in range(band_idx + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+        first_entry = next((i for i in range(band_idx + 1, next_band) if lines[i].startswith("- **")), -1)
+        if first_entry < 0:
+            return False
+        end_blk = first_entry + 1
+        while end_blk < next_band and lines[end_blk].strip() != "" and not lines[end_blk].startswith("- **"):
+            if lines[end_blk] == status_line:
+                return True
+            end_blk += 1
+        out_lines = lines[:end_blk] + [status_line] + lines[end_blk:]
+        out_text = nl.join(out_lines) + (nl if text.endswith(("\n", "\r\n")) or not out_lines else "")
+        fd, tmp_name = tempfile.mkstemp(prefix=".isabi-rellog-note-", dir=str(log_path.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(out_text.encode("utf-8"))
+            os.replace(tmp_name, log_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return True
+    finally:
+        if locked:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def stage_pages_with_log(message: str = "", keep: bool = False, log_note: str = "") -> None:
+    stage_pages(message, keep)
+    if log_note:
+        append_release_status_note(log_note)
+
+
 def _require_or_wait_release_lock(*, purpose: str, bypass: bool, wait_s: int, poll_s: int, holder: str = "") -> dict | None:
     L = lock_mod()
     if "wait_s" in inspect.signature(L.require_release_lock).parameters:
@@ -997,8 +1100,9 @@ def _require_or_wait_release_lock(*, purpose: str, bypass: bool, wait_s: int, po
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Publish a Manufacturing data top-up without shipping the shell.", allow_abbrev=False)
-    ap.add_argument("stage", choices=["status", "check", "commit", "export", "upload", "r2", "pages", "wait-lock"])
+    ap.add_argument("stage", choices=["status", "check", "commit", "export", "upload", "r2", "pages", "wait-lock", "log-note"])
     ap.add_argument("--message", default="", help="Commit / deployment message (default: derived from the seed date)")
+    ap.add_argument("--log-note", default="", help="pages / log-note: append sanitized *Status YYYY-MM-DD: ...* note under top release entry")
     ap.add_argument("--keep", action="store_true", help="pages: keep the release worktree and bundle for inspection")
     ap.add_argument("--no-release-lock", action="store_true", help="upload / r2 / pages without the release lock (owner only)")
     ap.add_argument("--skip-suite", action="store_true", help="check / commit: emergency bypass of the desktop suite gate")
@@ -1027,6 +1131,10 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     a = ap.parse_args(argv)
     if a.wait_lock is not None and a.stage not in ("upload", "r2", "pages", "wait-lock"):
         ap.error("--wait-lock is only valid with upload, r2, pages or wait-lock")
+    if a.log_note and a.stage not in ("pages", "log-note"):
+        ap.error("--log-note is only valid with pages or log-note")
+    if a.stage == "log-note" and not str(a.log_note or "").strip():
+        ap.error("log-note requires --log-note")
     if a.no_release_lock and (a.stage == "wait-lock" or a.wait_lock is not None):
         ap.error("--no-release-lock cannot be combined with wait-lock / --wait-lock")
     eff_wait = (DEFAULT_WAIT_LOCK_S if a.wait_lock is None else a.wait_lock) if a.stage == "wait-lock" else (0 if a.wait_lock is None else a.wait_lock)
@@ -1072,8 +1180,11 @@ def main(argv: list[str] | None = None) -> int:
         stage_upload()
     elif a.stage == "r2":
         stage_r2()
+    elif a.stage == "log-note":
+        if not append_release_status_note(a.log_note):
+            raise SystemExit("ABORT: could not append status note to ISABICommandReleasesReference.md")
     else:
-        stage_pages(a.message, a.keep)
+        stage_pages_with_log(a.message, a.keep, log_note=a.log_note)
     return 0
 
 
