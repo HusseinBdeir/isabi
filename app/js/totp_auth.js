@@ -458,6 +458,14 @@
     return apiPost({ action: 'revoke', user_id: userId || '' });
   }
 
+  async function sendTestPush() {
+    return apiPost({ action: 'push_test' });
+  }
+
+  async function clearPushPhones(userId) {
+    return apiPost({ action: 'push_clear', user_id: userId || '' });
+  }
+
   async function verifyStepUp(opts = {}) {
     const body = {
       action: 'step_up',
@@ -755,6 +763,8 @@
     const enrolled = Boolean(active.totp_enrolled);
     const createdStr = formatShortDate(active.totp_created_at);
     const lastUsedStr = formatShortDate(active.totp_last_used_at);
+    const pushCount = Math.max(0, Number(active.totp_push_count || 0));
+    const lastPushStr = formatShortDate(active.totp_last_push_at);
     const showActiveSetup = Boolean(_setupState && String(_setupState.userId || '') === String(active.id || '') && !isPinOnly);
 
     const statusBadgeCls = isPinOnly ? 'badge-muted' : (enrolled ? 'badge-ok' : 'badge-warn');
@@ -794,6 +804,20 @@
                 <button type="button" class="btn pk-del-btn totp-revoke-btn" id="totpSelfRevokeBtn" title="${esc(tr('Revoke Authenticator'))}">${totpTrashSvg()}<span>${esc(tr('Revoke'))}</span></button>
               </div>
             </div>
+            <div class="totp-enrolled-meta totp-push-health-bar" id="totpPushHealthBar" style="margin-top:8px">
+              <div>
+                <strong>${esc(tr('Push Approval Phones'))}</strong>
+                <div class="pk-row-meta" id="totpPushMetaText" data-no-i18n="1" dir="ltr">
+                  ${pushCount > 0
+                    ? `${pushCount} ${esc(pushCount === 1 ? tr('paired phone') : tr('paired phones'))} · ${lastPushStr ? `${esc(tr('Last push'))} ${esc(lastPushStr)}` : esc(tr('No push sent yet'))}`
+                    : `${esc(tr('0 paired phones'))} · ${esc(tr('Enable Sign-In Push in Authenticator Settings to approve in 1 tap'))}`}
+                </div>
+              </div>
+              <div class="totp-btn-group">
+                <button type="button" class="btn totp-setup-btn" id="totpTestPushBtn" ${pushCount > 0 ? '' : 'disabled'}>${esc(tr('Send Test Push'))}</button>
+                <button type="button" class="btn pk-del-btn totp-revoke-btn" id="totpClearPushBtn" ${pushCount > 0 ? '' : 'disabled'}>${totpTrashSvg()}<span>${esc(tr('Clear Paired Phones'))}</span></button>
+              </div>
+            </div>
           ` : `
             <div class="totp-enrolled-meta">
               <div class="pk-empty-note">${esc(tr('No Authenticator app configured yet. Link Apple Passwords, 1Password, or Google Authenticator to generate 6-digit codes offline.'))}</div>
@@ -811,15 +835,20 @@
               ${otherEnrolled.map(u => {
                 const cAt = formatShortDate(u.totp_created_at);
                 const lAt = formatShortDate(u.totp_last_used_at);
+                const uPushCount = Math.max(0, Number(u.totp_push_count || 0));
+                const uLastPush = formatShortDate(u.totp_last_push_at);
                 return `
                   <div class="pk-row" data-totp-user-id="${esc(u.id)}">
                     <div class="pk-row-main">
                       <div class="pk-row-title" data-no-i18n="1">${esc(u.full_name)} (${esc(u.role)})</div>
                       <div class="pk-row-meta" data-no-i18n="1" dir="ltr">
-                        ${esc(u.email)}${cAt ? ` · ${esc(tr('Added'))} ${esc(cAt)}` : ''}${lAt ? ` · ${esc(tr('Last used'))} ${esc(lAt)}` : ''}
+                        ${esc(u.email)}${cAt ? ` · ${esc(tr('Added'))} ${esc(cAt)}` : ''}${lAt ? ` · ${esc(tr('Last used'))} ${esc(lAt)}` : ''}${uPushCount > 0 ? ` · ${uPushCount} ${esc(uPushCount === 1 ? tr('paired phone') : tr('paired phones'))}${uLastPush ? ` · ${esc(tr('Last push'))} ${esc(uLastPush)}` : ''}` : ''}
                       </div>
                     </div>
-                    <button type="button" class="btn pk-del-btn totp-revoke-btn" data-totp-revoke="${esc(u.id)}" title="${esc(tr('Revoke Authenticator'))}">${totpTrashSvg()}<span>${esc(tr('Revoke'))}</span></button>
+                    <div class="totp-btn-group">
+                      ${uPushCount > 0 ? `<button type="button" class="btn totp-setup-btn" data-totp-clear-push="${esc(u.id)}">${esc(tr('Clear Paired Phones'))}</button>` : ''}
+                      <button type="button" class="btn pk-del-btn totp-revoke-btn" data-totp-revoke="${esc(u.id)}" title="${esc(tr('Revoke Authenticator'))}">${totpTrashSvg()}<span>${esc(tr('Revoke'))}</span></button>
+                    </div>
                   </div>
                 `;
               }).join('')}
@@ -1044,6 +1073,100 @@
       bindRevokeBtn(btn, btn.getAttribute('data-totp-revoke') || '', false);
     });
 
+    const formatPushHealthMetaHtml = (count, lastAtIso) => {
+      const n = Math.max(0, Number(count || 0));
+      const lp = formatShortDate(lastAtIso);
+      if (n > 0) {
+        return `${n} ${esc(n === 1 ? tr('paired phone') : tr('paired phones'))} · ${lp ? `${esc(tr('Last push'))} ${esc(lp)}` : esc(tr('No push sent yet'))}`;
+      }
+      return `${esc(tr('0 paired phones'))} · ${esc(tr('Enable Sign-In Push in Authenticator Settings to approve in 1 tap'))}`;
+    };
+
+    const testPushBtn = panel.querySelector('#totpTestPushBtn');
+    if (testPushBtn && active) {
+      testPushBtn.onclick = async () => {
+        if (busy) return;
+        busy = true;
+        testPushBtn.disabled = true;
+        try {
+          const res = await runWithStepUp('totp_push_test', tr('Send Test Push Notification'), () => sendTestPush());
+          if (!res) return;
+          if (Number(res.delivered || 0) > 0) {
+            toast(tr('Test push delivered.'), 'ok');
+          } else if (Number(res.pruned || 0) > 0) {
+            toast(tr('No paired phones accepted the push; stale subscriptions were cleared.'), 'err');
+          } else {
+            toast(tr('Could not send test push.'), 'err');
+          }
+          await onMutated(res.user || null);
+        } catch (err) {
+          toast((err && err.message) || tr('Could not send test push.'), 'err');
+        } finally {
+          busy = false;
+          if (testPushBtn.isConnected) {
+            testPushBtn.disabled = Math.max(0, Number((active && active.totp_push_count) || 0)) === 0;
+          }
+        }
+      };
+    }
+
+    const bindClearPushBtn = (btn, targetUid) => {
+      if (!btn || !targetUid) return;
+      btn.onclick = async () => {
+        if (busy) return;
+        busy = true;
+        btn.disabled = true;
+        try {
+          const res = await runWithStepUp(
+            'totp_push_clear',
+            tr('Clear Paired Push Phones'),
+            () => clearPushPhones(targetUid)
+          );
+          if (!res) return;
+          toast(tr('Cleared paired push phones.'), 'ok');
+          await onMutated(res.user || null);
+        } catch (err) {
+          toast((err && err.message) || tr('Could not clear paired phones.'), 'err');
+        } finally {
+          busy = false;
+          if (btn.isConnected && active && String(targetUid) === String(active.id || '')) {
+            btn.disabled = Math.max(0, Number(active.totp_push_count || 0)) === 0;
+          } else if (btn.isConnected) {
+            btn.disabled = false;
+          }
+        }
+      };
+    };
+
+    if (active) {
+      bindClearPushBtn(panel.querySelector('#totpClearPushBtn'), active.id);
+    }
+    panel.querySelectorAll('[data-totp-clear-push]').forEach(btn => {
+      bindClearPushBtn(btn, btn.getAttribute('data-totp-clear-push') || '');
+    });
+
+    if (active && Boolean(active.totp_enrolled) && opts.seatAuthMode !== 'pin_only' && panel.querySelector('#totpPushHealthBar')) {
+      fetchStatus().then(st => {
+        if (!panel.isConnected || !st || !st.ok) return;
+        const nextCount = Math.max(0, Number(st.push_device_count || 0));
+        const nextLast = String(st.last_push_at || '');
+        const prevCount = Math.max(0, Number(active.totp_push_count || 0));
+        const prevLast = String(active.totp_last_push_at || '');
+        if (nextCount !== prevCount || nextLast !== prevLast) {
+          active.totp_push_count = nextCount;
+          active.totp_last_push_at = nextLast;
+          const metaEl = panel.querySelector('#totpPushMetaText');
+          if (metaEl) metaEl.innerHTML = formatPushHealthMetaHtml(nextCount, nextLast);
+          if (!busy) {
+            const tpBtn = panel.querySelector('#totpTestPushBtn');
+            const cpBtn = panel.querySelector('#totpClearPushBtn');
+            if (tpBtn) tpBtn.disabled = nextCount === 0;
+            if (cpBtn) cpBtn.disabled = nextCount === 0;
+          }
+        }
+      }).catch(() => {});
+    }
+
     if (_setupState && active && String(_setupState.userId || '') === String(active.id || '')) {
       const card = panel.querySelector('#totpSetupCard');
       if (card && !card.hidden) bindSetupCardEvents();
@@ -1059,6 +1182,8 @@
     beginEnroll,
     confirmEnroll,
     revokeTotp,
+    sendTestPush,
+    clearPushPhones,
     verifyStepUp,
     loginWithTotp,
     startPushApproval,

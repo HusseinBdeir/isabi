@@ -178596,9 +178596,15 @@
     else if (existing.totp_created_at != null && out.totp_enrolled) out.totp_created_at = String(existing.totp_created_at || '');
     if (incoming.totp_last_used_at != null) out.totp_last_used_at = String(incoming.totp_last_used_at || '');
     else if (existing.totp_last_used_at != null && out.totp_enrolled) out.totp_last_used_at = String(existing.totp_last_used_at || '');
+    if (incoming.totp_push_count != null) out.totp_push_count = Math.max(0, Number(incoming.totp_push_count) || 0);
+    else if (existing.totp_push_count != null && out.totp_enrolled) out.totp_push_count = Math.max(0, Number(existing.totp_push_count) || 0);
+    if (incoming.totp_last_push_at != null) out.totp_last_push_at = String(incoming.totp_last_push_at || '');
+    else if (existing.totp_last_push_at != null && out.totp_enrolled) out.totp_last_push_at = String(existing.totp_last_push_at || '');
     if (!out.totp_enrolled) {
       delete out.totp_created_at;
       delete out.totp_last_used_at;
+      delete out.totp_push_count;
+      delete out.totp_last_push_at;
     }
     return ensureCanonicalMultiIndustrySeat(out);
   }
