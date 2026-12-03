@@ -4249,7 +4249,93 @@ const CUSTOM_JV_TABLES = new Set(['jv_partnerships', 'jv_distributions']);
 
 const WORD_EDITABLE_ID_KEY_RE = /^(id|name|code|ticket_no|origin_ticket_no|invoice_no|invoice|external_invoice|vat_invoice|voucher|reference|phone|contact|mof_no|financial_no|plate_no|serial_no)$/i;
 const WORD_LOCK_META_SKIP_RE = /^(rev|attachment_count|_indCustomRev|version|seq|order|sort_order)$/i;
-const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending)$/i;
+const WORD_LOCK_NUMERIC_KEY_RE = /^(mat_basis|trans_basis|floor_price|fuel_base_price|fuel_step|fuel_surcharge|fuel_surcharge_unit|fuel_steps|fuel_price_ref|qty|external_qty|capacity|truck_size|ton_factor|min_stock|qty1|qty2|hours|extra_hours|worked_hours|regular_hours|overtime_hours|late_hours|leave_days|tally|days_count|working_days|working_hours|vacation_days|overtime_multiplier|unit_price|trans_unit_price|price|trans_price|indiff_price|trans_indiff_price|unit_cost|net_unit_cost|trans_unit_cost|cost|trans_cost|amount|gross_amount|usd_amount|lbp_amount|usd_delta|lbp_delta|gross_usd|discount_usd|deposit_gl4196_usd|allocated_inv_usd|unallocated_adv_usd|paid_usd|total_usd|gross_prem_usd|policy_fee_usd|net_usd|ttc_usd|vat_usd|contract_usd|fob_usd|actual_usd|budget_usd|open_ar_usd|usd|lbp|diff|total|total_ttc|total1|total2|vat|net_amount|vat_amount|discount|line_discount|gross_line_total|tip|list_price|default_cost|adj1|trans_adj1|adj2|trans_adj2|salary_usd|daily_rate|base_salary|reimbursement|deduction|extra_usd|rate_usd|daily_usd|principal|interest_rate|exchange_rate|fx_rate|rate|vat_percent|vat_fx_rate|percentage|standing_discount_pct|jv_share|difference|warehouse_parts_usd|outside_parts_usd|external_labor_usd|total_cost_usd|line_total|total_cost|new_part_cost|repair_cost|sale_proceeds|cost_usd|credit_days|credit_limit|litres|liters|odometer|meter_reading|hours_reading|odometer_km|interval_hours|interval_km|interval_days|latitude|longitude|radius_km|distance_km|est_km|est_round_trip_km|center_lat|center_lng|zone_type|zone_geojson|decimals|price_pending|salary_pending|official|official_only)$/i;
+
+const BOOK_SCOPE_LOCKED_KEYS = ['official', 'official_only'];
+const BOOK_SCOPE_META_KEYS = new Set(['id', 'rev', 'table', '_rev', '_updated_at', 'entered_by', 'entered_at', 'modified_by', 'modified_at', '_seed_orig', 'source']);
+
+function canTouchBookScope(session) {
+  if (!session || typeof session !== 'object') return false;
+  if (session.demoVisitor || session.locked || String(session.status || '') === 'Suspended') return false;
+  const perms = getSessionWritePerms(session);
+  if (!perms || !perms.modifyData) return false;
+  const lens = getSessionSeatLens(session);
+  return Boolean(lens && lens.tax);
+}
+
+function preserveBookScopeForUntaxedSeat(row, orig, session) {
+  if (!row || typeof row !== 'object') return row;
+  if (canTouchBookScope(session)) {
+    for (const bk of BOOK_SCOPE_LOCKED_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(row, bk) && row[bk] === null) {
+        delete row[bk];
+      }
+    }
+    return row;
+  }
+  if (orig && typeof orig === 'object') {
+    for (const bk of BOOK_SCOPE_LOCKED_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(orig, bk) && orig[bk] !== undefined && orig[bk] !== null) {
+        row[bk] = orig[bk];
+      } else {
+        delete row[bk];
+      }
+    }
+  } else {
+    for (const bk of BOOK_SCOPE_LOCKED_KEYS) {
+      delete row[bk];
+    }
+  }
+  return row;
+}
+
+function bookScopeSameVal(a, b) {
+  if (a === b) return true;
+  const na = (a === undefined || a === null) ? '' : a;
+  const nb = (b === undefined || b === null) ? '' : b;
+  if (na === nb) return true;
+  if (typeof a === 'boolean' || typeof b === 'boolean') return Boolean(a) === Boolean(b);
+  if (typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 1e-9) return true;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function hasBookScopeMutationOnly(record, orig) {
+  if (!record || typeof record !== 'object') return false;
+  const touched = BOOK_SCOPE_LOCKED_KEYS.filter(k => Object.prototype.hasOwnProperty.call(record, k));
+  if (!touched.length) return false;
+  if (orig && typeof orig === 'object') {
+    if (!touched.some(k => Boolean(record[k]) !== Boolean(orig[k]) || (record[k] === null && Object.prototype.hasOwnProperty.call(orig, k) && orig[k] != null))) return false;
+    for (const [k, v] of Object.entries(record)) {
+      if (BOOK_SCOPE_META_KEYS.has(k) || BOOK_SCOPE_LOCKED_KEYS.includes(k)) continue;
+      if (!bookScopeSameVal(orig[k], v)) return false;
+    }
+    return true;
+  }
+  for (const k of Object.keys(record)) {
+    if (!BOOK_SCOPE_META_KEYS.has(k) && !BOOK_SCOPE_LOCKED_KEYS.includes(k)) return false;
+  }
+  return touched.some(k => record[k] !== undefined && record[k] !== null);
+}
+
+function hasExplicitOfficialOnlyWrite(record, orig = null) {
+  if (!record || typeof record !== 'object') return false;
+  for (const bk of BOOK_SCOPE_LOCKED_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(record, bk)) continue;
+    if (orig && typeof orig === 'object') {
+      const incNull = record[bk] === null || record[bk] === undefined;
+      const hadOrig = Object.prototype.hasOwnProperty.call(orig, bk) && orig[bk] !== undefined && orig[bk] !== null;
+      if (incNull) {
+        if (hadOrig || !Object.prototype.hasOwnProperty.call(orig, bk)) return true;
+        continue;
+      }
+      if (!hadOrig) return true;
+      if (Boolean(record[bk]) !== Boolean(orig[bk])) return true;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
 
 // Sales and Raw Material ticket rates come only from the price agreement or list price (owner 2026-11-29). A save may
 // hand a typed rate back to the agreement but never freeze one the stored row did not already freeze: no new
@@ -4622,6 +4708,9 @@ export async function handleRecordsPost(request, env, session, body) {
       if (canonTable === 'sites' || canonTable === 'regions') return await rejectRecGeo403('Role permission: seat cannot create records in this table.');
       return jsonResponse({ ok: false, error: 'Role permission: seat cannot create records in this table.' }, 403);
     }
+    if ((hasExplicitOfficialOnlyWrite(record) || hasBookScopeMutationOnly(record, null)) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
+      return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
+    }
     if (!perms.voidData && Boolean(record.voided)) {
       return jsonResponse({ ok: false, error: 'Role permission: seat cannot create voided records.' }, 403);
     }
@@ -4640,6 +4729,7 @@ export async function handleRecordsPost(request, env, session, body) {
       recordToWrite.entered_at = new Date().toISOString();
     }
     sanitizeIncomingTwinKeys(recordToWrite, null, session, perms);
+    preserveBookScopeForUntaxedSeat(recordToWrite, null, session);
     keepTicketRateOverridesAsStored(canonTable, null, recordToWrite);
     sanitizeIncomingKeptKeys(recordToWrite, null, session);
     if (Boolean(recordToWrite.voided) && !deferred400) {
@@ -4650,6 +4740,9 @@ export async function handleRecordsPost(request, env, session, body) {
     enforceServerVoidActorFields(recordToWrite, null, session, new Date().toISOString());
   } else {
     const exHydrated = exHydratedRls || hydrateRowJson(exRow);
+    if ((hasExplicitOfficialOnlyWrite(record, exHydrated) || hasBookScopeMutationOnly(record, exHydrated)) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
+      return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
+    }
     const wasVoid = Boolean(exHydrated.voided);
     const nowVoid = Boolean(record.voided);
     const voidNoteChanged = wasVoid && nowVoid && hasVoidReasonChange(exHydrated, record);
@@ -4762,6 +4855,7 @@ export async function handleRecordsPost(request, env, session, body) {
       }
     }
     sanitizeIncomingTwinKeys(recordToWrite, exHydrated, session, perms);
+    preserveBookScopeForUntaxedSeat(recordToWrite, exHydrated, session);
     keepTicketRateOverridesAsStored(canonTable, exHydrated, recordToWrite);
     sanitizeIncomingKeptKeys(recordToWrite, exHydrated, session);
     if (!wasVoid && nowVoid && !deferred400) {
@@ -11061,8 +11155,33 @@ function isStaleDbVoidPayload(d1r, kvPr, sanIr) {
 
 async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, auditOut = null) {
   if (!incomingDoc || typeof incomingDoc !== 'object' || !session) return;
+  if (canTouchBookScope(session)) {
+    const _cleanNullBookScopeMap = (bucketMap) => {
+      if (!bucketMap || typeof bucketMap !== 'object') return;
+      for (const rows of Object.values(bucketMap)) {
+        if (!Array.isArray(rows)) continue;
+        for (const row of rows) {
+          if (!row || typeof row !== 'object') continue;
+          for (const bk of BOOK_SCOPE_LOCKED_KEYS) {
+            if (Object.prototype.hasOwnProperty.call(row, bk) && row[bk] === null) delete row[bk];
+          }
+        }
+      }
+    };
+    _cleanNullBookScopeMap(incomingDoc.customRecords);
+    _cleanNullBookScopeMap(incomingDoc.industryCustomRows);
+    if (incomingDoc.industryRowEdits && typeof incomingDoc.industryRowEdits === 'object') {
+      for (const ed of Object.values(incomingDoc.industryRowEdits)) {
+        if (!ed || typeof ed !== 'object') continue;
+        for (const bk of BOOK_SCOPE_LOCKED_KEYS) {
+          if (Object.prototype.hasOwnProperty.call(ed, bk) && ed[bk] === null) delete ed[bk];
+        }
+      }
+    }
+  }
   const perms = getSessionWritePerms(session);
-  const isFullSyncWriteSeat = (perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry')
+  const isFullSyncWriteSeat = canTouchBookScope(session)
+    && (perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry')
     && perms.modifyData && perms.modifyText && perms.canEnterAny && perms.voidData && perms.canWriteGeoConfig;
   if (isFullSyncWriteSeat) return;
   const prev = (prevDoc && typeof prevDoc === 'object') ? prevDoc : {};
@@ -11117,6 +11236,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           if (!canCreateTableRecord(perms, canonTable)) continue;
           let cleanedNew = Object.assign({}, ir);
           sanitizeIncomingTwinKeys(cleanedNew, null, session, perms);
+          preserveBookScopeForUntaxedSeat(cleanedNew, null, session);
           if (!validateRecordGpsCoords(cleanedNew)) {
             stripGpsFields(cleanedNew);
             stripRegionZoneFields(cleanedNew);
@@ -11137,6 +11257,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         const voidNoteChanged = wasVoid && nowVoid && hasVoidReasonChange(pr, ir);
         let sanIr = Object.assign({}, ir);
         sanitizeIncomingTwinKeys(sanIr, pr, session, perms);
+        preserveBookScopeForUntaxedSeat(sanIr, pr, session);
         if (!validateRecordGpsCoords(sanIr)) {
           restoreGpsFieldsFromBase(sanIr, pr);
           restoreRegionZoneFieldsFromBase(sanIr, pr);
@@ -11366,7 +11487,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       const iList = Array.isArray(incIcr[bk]) ? incIcr[bk] : [];
       const pMap = new Map(pList.filter(x => x && (x.id || x.code)).map(x => [String(x.id || x.code).trim(), x]));
       const d1IcrMap = new Map();
-      if (db && (isReadOnly || !perms.modifyData || !perms.canWriteGeoConfig || !perms.voidData)) {
+      if (db && (isReadOnly || !perms.modifyData || !perms.canWriteGeoConfig || !perms.voidData || !canTouchBookScope(session))) {
         const icrProbeIds = [];
         for (const ir of iList) {
           if (!ir || typeof ir !== 'object') continue;
@@ -11401,6 +11522,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           if (!perms.canEnterAny) continue;
           let cleanedNew = Object.assign({}, ir);
           sanitizeIncomingTwinKeys(cleanedNew, null, session, perms);
+          preserveBookScopeForUntaxedSeat(cleanedNew, null, session);
           if (!perms.canWriteGeoConfig || !validateRecordGpsCoords(cleanedNew)) stripGpsFields(cleanedNew);
           else cleanedNew = normalizeIncomingSiteCoordAliases(cleanedNew);
           if (!perms.voidData && Boolean(cleanedNew.voided)) stripVoidFields(cleanedNew);
@@ -11413,6 +11535,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         const voidNoteChanged = wasVoid && nowVoid && hasVoidReasonChange(pr, ir);
         let sanIr = Object.assign({}, ir);
         sanitizeIncomingTwinKeys(sanIr, pr, session, perms);
+        preserveBookScopeForUntaxedSeat(sanIr, pr, session);
         if (!validateRecordGpsCoords(sanIr)) restoreGpsFieldsFromBase(sanIr, pr);
         else sanIr = normalizeIncomingSiteCoordAliases(sanIr);
         if (!perms.voidData && (nowVoid !== wasVoid || voidNoteChanged)) {
@@ -11507,7 +11630,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
     const prevIre = (prev.industryRowEdits && typeof prev.industryRowEdits === 'object') ? prev.industryRowEdits : {};
     const incIre = incomingDoc.industryRowEdits;
     const d1IreMap = new Map();
-    if (db && (isReadOnly || !perms.modifyData || !perms.canWriteGeoConfig || !perms.voidData)) {
+    if (db && (isReadOnly || !perms.modifyData || !perms.canWriteGeoConfig || !perms.voidData || !canTouchBookScope(session))) {
       const ireProbeEks = [];
       for (const [ek, iv] of Object.entries(incIre)) {
         if (ek && iv && typeof iv === 'object') ireProbeEks.push(ek);
@@ -11539,6 +11662,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         const voidNoteChanged = wasVoid && nowVoid && hasVoidReasonChange(pv, iv);
         let sanIv = Object.assign({}, iv);
         sanitizeIncomingTwinKeys(sanIv, pv, session, perms);
+        preserveBookScopeForUntaxedSeat(sanIv, pv, session);
         if (!validateRecordGpsCoords(sanIv)) restoreGpsFieldsFromBase(sanIv, pv);
         else sanIv = normalizeIncomingSiteCoordAliases(sanIv);
         if (!perms.voidData && (nowVoid !== wasVoid || voidNoteChanged)) {
@@ -11652,11 +11776,13 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           if (perms.voidData && Boolean(iv.voided) && validateRecordGpsCoords(iv) && !hasAnyGpsField(iv) && !hasExplicitGpsKeyInPayload(iv)) {
             const cleanedRo = Object.assign({}, iv);
             sanitizeIncomingTwinKeys(cleanedRo, null, session, perms);
+            preserveBookScopeForUntaxedSeat(cleanedRo, null, session);
             safeIre[ek] = cleanedRo;
           }
         } else {
           let cleanedNew = Object.assign({}, iv);
           sanitizeIncomingTwinKeys(cleanedNew, null, session, perms);
+          preserveBookScopeForUntaxedSeat(cleanedNew, null, session);
           if (!perms.canWriteGeoConfig && (hasAnyGpsField(iv) || hasExplicitGpsKeyInPayload(iv)) && Array.isArray(auditOut)) {
             const nc = extractEffectivePinCoords(iv);
             auditOut.push({
