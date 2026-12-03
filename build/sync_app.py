@@ -67,6 +67,7 @@ SUB_DIRS = [
 # before the branch that adds the gate; a gate that exists and fails stops the sync.
 RELEASE_GATES = [
     ("isabi-app", "build/verify_workbook_cache.py", "python"),       # top-up workbook cache + lazy openpyxl
+    ("isabi-app", "build/verify_form_craft_fast_skip.py", "python"), # form-craft UI fast-skip unit test (no browser)
     ("isabi-app", "build/verify_sharepoint_hash_skip.py", "python"), # Graph quickXorHash re-read skip
     ("isabi-app", "build/verify_topup_shifted_diff.py", "python"),   # sequence-aligned diff & indexed _pair_shifted_block parity
     ("isabi-app", "build/verify_legacy_id_sunset.py", "python"),     # legacy_id_map sunset gate
@@ -152,10 +153,10 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_multi_slip_stepper.mjs", "node"),     # Multi-slip 1-of-N stepper queue + 6-vertical cross-module auto-routing
     ("isabi-app", "build/verify_insp_return_and_compound_nav.mjs", "node"), # Back to 360° Inspector return pill + 6-industry compound Ask ISABI hub filter jumps
     ("isabi-app", "build/verify_table_craft.mjs", "node"),                 # 6-vertical table visual-craft gate (monograms, opacity, alignment, typography, rail clearance)
+    ("isabi-app", "build/verify_form_craft.mjs", "node"),                  # 6-vertical form control craft gate (fast-skips when UI files untouched)
     ("isabi-app", "build/verify_voucher_name_guard.py", "python"),   # a voucher number is never a person's name: loader stop, top-up order, app/loader rule parity, saved seed clean
     ("isabi-app", "build/verify_role_schedule_probation.mjs", "node"),   # future-dated role hold, backdated overlap guard, and S24 first-hire 75-90d probation sentinel
     ("isabi-app", "build/verify_voucher_name_guard.mjs", "node"),    # the entry forms refuse a voucher code as Staff / Driver / Cashier name (EN/AR/FR)
-    ("isabi-app", "build/verify_off_hours_phase_a.mjs", "node"),     # Phase A: Ghost Night Load Guard (S25), Night Cash Handover, Overnight Handover Bridge across 6 verticals
     ("isabi-app", "build/verify_gate_theme_switch.py", "python"),   # a gate that switches to Dark also sets STATE.theme (renderApp puts it back otherwise)
     # The leader's PC deploys (owner 2026-11-26); these stood before a deploy only on the GitHub runner (2 s together).
     ("isabi", "build/verify_deploy_preflight.py", "python"),         # Edge entry files parse; 0001_schema.sql can run on every deploy

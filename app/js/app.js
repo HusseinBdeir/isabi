@@ -40108,7 +40108,7 @@
         <div class="alert-rules-toolbar">
           <div class="alert-rules-toolbar-left">
             <input type="search" id="alertRulesSearchInput" class="search-input" value="${esc(STATE.alertRulesSearch || '')}" placeholder="Search alert, form, threshold, or why...">
-            <select id="alertRulesDomainSelect" class="col-filter-sel" data-native-select="1" aria-label="Filter by domain" style="height:34px;border-radius:7px;padding:0 10px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:12px;font-weight:600">
+            <select id="alertRulesDomainSelect" class="col-filter-sel" data-native-select="1" aria-label="Filter by domain" style="height:34px;border-radius:7px;padding-inline:10px 28px;border:1px solid var(--line);background-color:var(--card);color:var(--ink);font-size:12px;font-weight:600">
               <option value="all" ${dom === 'all' ? 'selected' : ''}>All Domains (${totalCnt})</option>
               ${domains.map(d => `<option value="${esc(d)}" ${dom === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}
             </select>
@@ -127550,8 +127550,8 @@
           ${fld(`Quantity (<span id="lbl_uom">${initRawUom}</span>) *`, inp('f_qty', 'number', pendRawEditRow ? String(pendRawEditRow.qty || '') : '', 'step="0.01" min="0.01" inputmode="decimal"'), { id: 'wrap_f_qty', lockField: 'f_qty', lockReason: 'Locked to Truck Capacity (m³) when measured in m³; unlocked & blank when Unit = Ton so you can enter weighed tons', hintId: 'hint_qty', hint: '' })}
           ${fld(`Unit (UoM) * <span class="uom-quick-pills" id="uomQuickPills"><button type="button" class="uom-qpill${initRawUom === 'm³' ? ' active' : ''}" data-set-uom="m³">m³</button><button type="button" class="uom-qpill${initRawUom === 'Ton' ? ' active' : ''}" data-set-uom="Ton">Ton</button><button type="button" class="uom-qpill${initRawUom === 'Truck' ? ' active' : ''}" data-set-uom="Truck">Truck</button></span>`, sel('f_uom', uoms, initRawUom), { id: 'wrap_f_uom', lockField: 'f_uom', lockReason: pendRawEditRow ? 'Locked while entering final supplier invoice price' : 'Locked to the unit of the price agreement', hintId: 'hint_uom', hint: '' })}
           ${fld(
-            `<span style="display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;flex-wrap:wrap"><span id="lbl_unitprice">Material Unit Cost ($ / ${initRawUom}) *</span> <span id="lbl_pricelock" hidden>-</span>${pendRawEditRow ? `<span class="badge badge-ok">Enter Final Price</span>` : `<span class="uom-quick-pills" id="rawPriceModePills"><button type="button" class="uom-qpill active" data-raw-price-mode="priced">Agreed / Priced</button><button type="button" class="uom-qpill" data-raw-price-mode="pending">Price Pending ($0)</button></span>`}</span>`,
-            `<div id="rawPriceInputWrap">${inp('f_unitprice', 'number', '', `step="0.01" placeholder="${pendRawEditRow ? 'Enter final supplier unit cost ($) *' : 'Auto from Site Rule...'}" ${pendRawEditRow ? '' : 'readonly'}`)}</div><button type="button" class="exp-pending-banner" id="rawSwitchToPricedBtn" data-raw-price-mode="priced" hidden><strong>⏳ Supplier Invoice Price Pending ($0.00 Material Leg)</strong><small>Logs receipt quantity into Material &amp; Site ledger now · click to enter a unit price</small></button>`,
+            `<span id="lbl_unitprice">Material Unit Cost ($ / ${initRawUom}) *</span> <span id="lbl_pricelock" hidden>-</span>${pendRawEditRow ? ` <span class="badge badge-ok">Enter Final Price</span>` : ''}`,
+            `<div id="rawPriceInputWrap">${inp('f_unitprice', 'number', '', `step="0.01" placeholder="${pendRawEditRow ? 'Enter final supplier unit cost ($) *' : 'Auto from Site Rule...'}" ${pendRawEditRow ? '' : 'readonly'}`)}</div>${pendRawEditRow ? '' : `<span class="exp-price-mode-bar raw-price-mode-bar" id="rawPriceModePills" role="group" aria-label="Invoice price availability"><button type="button" class="uom-qpill active" data-raw-price-mode="priced">Agreed / Priced</button><button type="button" class="uom-qpill" data-raw-price-mode="pending">Price Pending ($0)</button></span>`}`,
             { id: 'wrap_f_unitprice', lockField: 'f_unitprice', lockReason: 'Locked to Purchase Price (Site) or List Price', hintId: 'hint_price', hint: '' }
           )}
           ${fld('Material Cost (USD) *', inp('f_mat_total', 'number', '0.00', 'step="0.01" readonly'), { id: 'wrap_f_mat_total', lockField: 'f_mat_total', lockReason: 'Computed as Quantity × Material Unit Cost − Discount' })}
@@ -134662,11 +134662,7 @@
       });
     }
     const rawPriceWrap = $('rawPriceInputWrap');
-    const rawPendBanner = $('rawSwitchToPricedBtn');
-    if (rawPriceWrap && rawPendBanner) {
-      rawPriceWrap.hidden = rawPricePending;
-      rawPendBanner.hidden = !rawPricePending;
-    }
+    if (rawPriceWrap) rawPriceWrap.classList.toggle('is-raw-pending', rawPricePending);
     if (pendRawEditRow) {
       ['f_company', 'f_date', 'f_repdate', 'f_ticketno', 'f_transportby', 'f_product', 'f_site', 'f_siteowner', 'f_truck', 'f_truckowner', 'f_driver', 'f_qty', 'f_uom'].forEach(fid => {
         applyFieldLockState(fid, true, 'Locked while entering final supplier invoice price');
@@ -219529,7 +219525,7 @@
                             ${SSM_OT_MULT_PRESETS.map(m => `<button type="button" class="kiosk-qchip mono ${!ssmShowOtCustom && Math.abs(Number(draftOtMultiplier) - m) < 0.01 ? 'active' : ''}" data-ssm-ot-mult-chip="${m}">${m === 1 ? '1.0x' : `${m}x`}</button>`).join('')}
                             <button type="button" class="kiosk-qchip ${ssmShowOtCustom ? 'active' : ''}" id="ssmOtMultCustomChip">Custom</button>
                             ${ssmShowOtCustom
-                              ? `<input type="number" id="ssmOtMultInput" class="mono" min="1" max="5" step="0.25" value="${draftOtMultiplier}" style="width:68px" aria-label="Custom Overtime Multiplier">`
+                              ? `<span class="fc-num is-custom"><input type="number" id="ssmOtMultInput" min="1" max="5" step="0.25" inputmode="decimal" value="${draftOtMultiplier}" aria-label="Custom Overtime Multiplier"><span class="fc-num-unit" aria-hidden="true" data-no-i18n="1">x</span></span>`
                               : `<input type="hidden" id="ssmOtMultInput" value="${draftOtMultiplier}">`}
                           </div>
                         </div>
@@ -219539,9 +219535,9 @@
                       <div class="ssm-ot-cap-row" style="margin-top:8px">
                         <div class="ssm-field" style="margin:0">
                           <label for="ssmOtMaxHours">Max Paid Overtime / Day (Hours)</label>
-                          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-                            <input type="number" id="ssmOtMaxHours" min="0.5" max="12" step="0.5" value="${draftOtMaxHours || 2}" style="width:82px">
+                          <div class="ssm-seg-pills">
                             ${[1, 1.5, 2, 3, 4].map(h => `<button type="button" class="kiosk-qchip ${Number(draftOtMaxHours) === h ? 'active' : ''}" data-ssm-cap-chip="${h}">${h}h</button>`).join('')}
+                            <span class="fc-num ${Number(draftOtMaxHours) > 0 && ![1, 1.5, 2, 3, 4].includes(Number(draftOtMaxHours)) ? 'is-custom' : ''}"><input type="number" id="ssmOtMaxHours" min="0.5" max="12" step="0.5" inputmode="decimal" value="${draftOtMaxHours || 2}" aria-label="Max Paid Overtime / Day (Hours)"><span class="fc-num-unit" aria-hidden="true" data-no-i18n="1">h</span></span>
                           </div>
                         </div>
                         <div class="ssm-field" style="margin:0">
@@ -229957,8 +229953,8 @@
                     <button type="button" class="kiosk-qchip ${draftOtMode === 'always' ? 'active' : ''}" data-pgm-ot-mode="always">Whenever</button>
                     <button type="button" class="kiosk-qchip ${draftOtMode === 'date_range' ? 'active' : ''}" data-pgm-ot-mode="date_range">Date Pass</button>
                     <button type="button" class="kiosk-qchip ${draftOtMode === 'max_hours' ? 'active' : ''}" data-pgm-ot-mode="max_hours">Max Hrs</button>
+                    ${draftOtMode === 'max_hours' ? `<span class="fc-num is-custom"><input type="number" id="pgmOtMaxHrs" min="0" max="24" step="0.5" inputmode="decimal" value="${draftOtMaxHrs}" aria-label="Max Overtime Hours per Day"><span class="fc-num-unit" aria-hidden="true" data-no-i18n="1">h</span></span>` : ''}
                     <button type="button" class="kiosk-qchip ${draftOtMode === 'none' ? 'active' : ''}" data-pgm-ot-mode="none">No OT</button>
-                    ${draftOtMode === 'max_hours' ? `<input type="number" id="pgmOtMaxHrs" class="mono" min="0" max="24" step="0.5" value="${draftOtMaxHrs}" aria-label="Max Overtime Hours per Day" style="width:66px">` : ''}
                   </div>
                 </div>
                 ${otActive ? `
@@ -229968,7 +229964,7 @@
                       ${OT_MULT_PRESETS.map(m => `<button type="button" class="kiosk-qchip mono ${!showOtMultCustomInput && Math.abs(draftOtMult - m) < 0.01 ? 'active' : ''}" data-pgm-ot-mult="${m}">${m === 1 ? '1.0x' : `${m}x`}</button>`).join('')}
                       <button type="button" class="kiosk-qchip ${showOtMultCustomInput ? 'active' : ''}" id="pgmOtMultCustomChip">Custom</button>
                       ${showOtMultCustomInput
-                        ? `<input type="number" id="pgmOtMult" class="mono" min="1" max="5" step="0.25" value="${draftOtMult}" style="width:68px" aria-label="Custom Overtime Multiplier">`
+                        ? `<span class="fc-num is-custom"><input type="number" id="pgmOtMult" min="1" max="5" step="0.25" inputmode="decimal" value="${draftOtMult}" aria-label="Custom Overtime Multiplier"><span class="fc-num-unit" aria-hidden="true" data-no-i18n="1">x</span></span>`
                         : `<input type="hidden" id="pgmOtMult" value="${draftOtMult}">`}
                     </div>
                   </div>
@@ -232599,7 +232595,7 @@
                                   <button type="button" class="kiosk-bio-btn ${s.hasFace ? 'is-enrolled' : ''}" data-enrol-staff-face="${esc(s.name)}">
                                     ${ic('camera')} ${s.hasFace ? `Face (${s.faceCount}/3)` : 'Enrol Face'}
                                   </button>
-                                  <button type="button" class="kiosk-pin-pill ${s.hasExplicitPin ? 'is-set' : ''}" data-edit-staff-pin="${esc(s.name)}">
+                                  <button type="button" class="kiosk-pin-pill ${s.hasExplicitPin ? 'is-set' : 'is-unset'}" data-edit-staff-pin="${esc(s.name)}">
                                     ${ic('lock')} ${s.hasExplicitPin ? 'PIN · Change' : (IS_DEMO && s.pin ? `PIN ${esc(s.pin)}` : 'Set PIN')}
                                   </button>
                                   ${renderStaffAttCapturePillHtml(s.name, s.company)}
@@ -233341,7 +233337,7 @@
                 <div class="kiosk-thermal-meta" id="kioskEscPosByteMeta">
                   Ready · ${pCfg.paperWidth}mm (${pCfg.paperWidth === 58 ? '32 cols' : '48 cols'})
                 </div>
-                <div class="kiosk-thermal-stage" id="kioskLiveThermalPreview"></div>
+                <div class="kiosk-thermal-stage" id="kioskLiveThermalPreview" data-mono-ok="1"></div>
               </div>
 
               <div class="panel-card kiosk-recent-card">
@@ -234784,7 +234780,7 @@
           <div class="tk-qr" id="tkQrBox" data-no-i18n></div>
           <div class="tk-made-side">
             <div class="tk-made-name"><strong data-no-i18n>${esc(S.made.label)}</strong> <span class="badge badge-neutral" data-no-i18n>${esc(S.made.company)}</span> <span class="badge badge-info">${esc(tabletKeyTypeLabel(S.made.scope))}</span></div>
-            <div class="tk-key mono" id="tkKeyText" data-no-i18n>${esc(S.made.key)}</div>
+            <div class="tk-key mono" id="tkKeyText" data-no-i18n data-mono-ok="1">${esc(S.made.key)}</div>
             <div class="tk-actions">
               <button type="button" class="btn btn-outline-bar" id="tkCopyBtn">Copy Key</button>
               <button type="button" class="btn btn-primary" id="tkDoneBtn">Done</button>
@@ -236116,12 +236112,10 @@
             ${canEdit ? `<button type="button" class="btn btn-brass" id="staffIdsVaultOpenScanBtn" data-open-staff-id-scan="">${ic('camera')} + Smart Scan ID / Permit</button>` : ''}
           </div>
         </div>
-        <div class="table-toolbar" style="flex-wrap:wrap;gap:8px">
-          <div class="search-box" style="min-width:240px;flex:1">
-            ${ic('search')}
-            <input type="text" id="staffIdsVaultSearchInp" value="${esc(searchVal)}" placeholder="Search staff name, Arabic name, ID #, NSSF, permit, civil registry..." autocomplete="off">
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <div class="table-toolbar">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <input type="text" id="staffIdsVaultSearchInp" class="search-input" value="${esc(searchVal)}" placeholder="Search staff name, Arabic name, ID #, NSSF, permit, civil registry..." autocomplete="off">
+            <div class="chip-bar">
             ${chipBtn('all', 'All Staff', baseRows.length)}
             ${chipBtn('stored', 'ID Stored', storedCnt)}
             ${chipBtn('missing', 'Missing ID Scan', missingScanCount)}
@@ -236129,6 +236123,7 @@
             ${chipBtn('expiring', 'Expiring / Expired', expiringOrExpiredCount)}
             ${(renewalReceivedCnt > 0 || chipKey === 'renewal') ? chipBtn('renewal', 'Photos Received', renewalReceivedCnt) : ''}
             ${chipBtn('foreign', 'Foreign National', foreignCnt)}
+            </div>
           </div>
         </div>
         <div id="staffIdsVaultTableWrap">
@@ -242811,6 +242806,15 @@
         if (wrapEl) {
           wrapEl.innerHTML = _renderStaffIdsVaultTableBodyHtml(filteredRows);
           if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') window.MFG_I18N.translateDom(wrapEl);
+        }
+        // the toolbar Reset follows the search as it is typed or cleared (only the table is redrawn here)
+        const vaultPanel = $('staffIdsVaultPanel');
+        if (vaultPanel && window.MFG_TABLE_COLS && typeof window.MFG_TABLE_COLS.enhanceToolbarStructure === 'function') {
+          window.MFG_TABLE_COLS.enhanceToolbarStructure(vaultPanel);
+          if (window.MFG_I18N && window.MFG_I18N.getLang() !== 'en') {
+            const rb = vaultPanel.querySelector('.tb-chip-reset-btn');
+            if (rb) window.MFG_I18N.translateDom(rb);
+          }
         }
       });
     }

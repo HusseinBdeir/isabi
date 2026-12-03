@@ -1599,7 +1599,8 @@
     '.filter-chip[data-part-chip="all"]',
     '.filter-chip[data-uhealth-chip="all"]',
     '.filter-chip[data-vat-chip="all"]',
-    '.filter-chip[data-wf-audit-chip="all"]'
+    '.filter-chip[data-wf-audit-chip="all"]',
+    '.filter-chip[data-staff-id-vault-chip="all"]'
   ].join(', ');
 
   function enhanceToolbarStructure(root) {
@@ -1740,6 +1741,7 @@
 
   window.MFG_TABLE_COLS = {
     enhanceAllTables,
+    enhanceToolbarStructure,
     toggleColumnVisible,
     setColumnWidth,
     nudgeColumnWidth,

@@ -18137,7 +18137,8 @@
       "✓ SAVED": "✓ محفوظ",
       "✕ Show All Extended Entries": "✕ عرض جميع القيود الموسّعة",
       "🔒 Price Agreement": "🔒 اتفاقية السعر",
-      "🔒 Supervisor Only": "🔒 للمشرف فقط"
+      "🔒 Supervisor Only": "🔒 للمشرف فقط",
+      "Agreed / Priced": "متفق عليه / مسعّر"
     },
     fr: {
       "#1 Cheapest": "#1 Moins cher",
@@ -36256,7 +36257,8 @@
       "✓ SAVED": "✓ ENREGISTRÉ",
       "✕ Show All Extended Entries": "✕ Afficher toutes les écritures étendues",
       "🔒 Price Agreement": "🔒 Accord tarifaire",
-      "🔒 Supervisor Only": "🔒 Superviseur uniquement"
+      "🔒 Supervisor Only": "🔒 Superviseur uniquement",
+      "Agreed / Priced": "Convenu / Valorisé"
     }
   };
 
