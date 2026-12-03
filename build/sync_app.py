@@ -180,6 +180,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_official_books_phase_a.mjs", "node"),  # Official Books Phase A: mixed AR/AP FIFO, split raw legs, NSSF payroll & CoA 164
     ("isabi", "build/verify_daytime_shift_edge.mjs", "node"),  # Edge: companyPolicyDefaults[co].daytime_shift Sub-clock 4 LWW merge & RLS parity
     ("isabi-app", "build/verify_daytime_shift_link.mjs", "node"),  # Daytime Hours shift selector, Saturday/weekday cutoff, Night tracking in Daily Ops & EN/AR/FR
+    ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),  # Official Books Phase B across all 5 sibling verticals, per-row Book Scope controls, #pbi, #ledger, #statements, Ctrl+K
 ]
 
 
