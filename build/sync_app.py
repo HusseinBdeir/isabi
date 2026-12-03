@@ -188,6 +188,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_trading_phase3.mjs", "node"),  # Trading Phase 3 + #1: 1-Click 4515 Settlement & SOA Printout, 3 new forms + trd_promises RLS, multi-line sales/purchases + Stage B Twin-Matching
     ("isabi-app", "build/verify_daily_ops_off_hours.mjs", "node"),  # Option A Shift Scope (All/Day/Off-Hours), combined/split Material & Transport cards, EN/AR/FR zero clipping
     ("isabi-app", "build/verify_official_only_phase1.mjs", "node"),  # Phase 1 Official Only Row Exclusion & IVA UI retirement across all 8 Mfg tables, RBAC, Undo, Linked Guard
+    ("isabi-app", "build/verify_off_hours_phase_a.mjs", "node"),  # Phase A: Ghost Night Load Guard (S25), Night Cash Handover, Overnight Handover Bridge across 6 verticals
 ]
 
 

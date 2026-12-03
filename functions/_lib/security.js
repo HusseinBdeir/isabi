@@ -771,13 +771,13 @@ export async function redeemBuildTicket(request, env, subPath) {
 }
 
 const ROLE_WRITE_PRESETS = Object.freeze({
-  'Full Access (Owner)': { modifyText: true, modifyData: true, voidData: true, enterDispatch: true, enterAccounting: true, enterMaster: true, enterPayrollJv: true },
-  'Supervisor + Entry': { modifyText: true, modifyData: true, voidData: true, enterDispatch: true, enterAccounting: true, enterMaster: true, enterPayrollJv: true },
-  'Supervisor': { modifyText: false, modifyData: false, voidData: true, enterDispatch: false, enterAccounting: false, enterMaster: false, enterPayrollJv: false },
-  'Entry': { modifyText: true, modifyData: false, voidData: false, enterDispatch: true, enterAccounting: true, enterMaster: true, enterPayrollJv: false },
-  'Sales': { modifyText: false, modifyData: false, voidData: false, enterDispatch: false, enterAccounting: true, enterMaster: false, enterPayrollJv: false },
-  'Viewer': { modifyText: false, modifyData: false, voidData: false, enterDispatch: false, enterAccounting: false, enterMaster: false, enterPayrollJv: false },
-  'Custom': { modifyText: true, modifyData: true, voidData: true, enterDispatch: true, enterAccounting: true, enterMaster: true, enterPayrollJv: false }
+  'Full Access (Owner)': { modifyText: true, modifyData: true, voidData: true, readFin: true, enterDispatch: true, enterAccounting: true, enterMaster: true, enterPayrollJv: true },
+  'Supervisor + Entry': { modifyText: true, modifyData: true, voidData: true, readFin: true, enterDispatch: true, enterAccounting: true, enterMaster: true, enterPayrollJv: true },
+  'Supervisor': { modifyText: false, modifyData: false, voidData: true, readFin: true, enterDispatch: false, enterAccounting: false, enterMaster: false, enterPayrollJv: false },
+  'Entry': { modifyText: true, modifyData: false, voidData: false, readFin: false, enterDispatch: true, enterAccounting: true, enterMaster: true, enterPayrollJv: false },
+  'Sales': { modifyText: false, modifyData: false, voidData: false, readFin: false, enterDispatch: false, enterAccounting: true, enterMaster: false, enterPayrollJv: false },
+  'Viewer': { modifyText: false, modifyData: false, voidData: false, readFin: false, enterDispatch: false, enterAccounting: false, enterMaster: false, enterPayrollJv: false },
+  'Custom': { modifyText: true, modifyData: true, voidData: true, readFin: false, enterDispatch: true, enterAccounting: true, enterMaster: true, enterPayrollJv: false }
 });
 
 export function canEnterSite(permsOrSession) {
@@ -799,7 +799,7 @@ export function canEnterSite(permsOrSession) {
  */
 export function getSessionWritePerms(session) {
   if (!session) {
-    return { roleKey: 'None', modifyText: false, modifyData: false, voidData: false, enterDispatch: false, enterAccounting: false, enterMaster: false, enterPayrollJv: false, canEnterAny: false, canEnterSite: false, canWriteGeoConfig: false };
+    return { roleKey: 'None', modifyText: false, modifyData: false, voidData: false, readFin: false, enterDispatch: false, enterAccounting: false, enterMaster: false, enterPayrollJv: false, canEnterAny: false, canEnterSite: false, canWriteGeoConfig: false };
   }
   if (session.sub === 'u1' || session.sub === 'u2') {
     return Object.assign({ roleKey: 'Full Access (Owner)', canEnterAny: true, canEnterSite: true, canWriteGeoConfig: true }, ROLE_WRITE_PRESETS['Full Access (Owner)']);
@@ -825,6 +825,7 @@ export function getSessionWritePerms(session) {
     out.modifyText = Boolean(customRights.modify_text);
     out.modifyData = Boolean(customRights.modify_data);
     out.voidData = Boolean(customRights.void_data);
+    out.readFin = Boolean(customRights.read_fin);
     out.enterDispatch = Boolean(customRights.enter_dispatch);
     out.enterAccounting = Boolean(customRights.enter_accounting);
     out.enterMaster = Boolean(customRights.enter_master);
