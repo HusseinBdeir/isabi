@@ -106,7 +106,15 @@ def sha10(data: bytes) -> str:
 
 
 def git(args: list[str], cwd: Path = ISABI, text: bool = True, input_bytes: bytes | None = None, check: bool = True):
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=text if input_bytes is None else False, input=input_bytes, check=check)
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=text if input_bytes is None else False,
+        encoding="utf-8" if (text and input_bytes is None) else None,
+        input=input_bytes,
+        check=check,
+    )
 
 
 def head_blob(path: str) -> bytes:
@@ -177,6 +185,28 @@ def year_files_mod():
         except subprocess.CalledProcessError:
             _MODS["Y"] = None
     return _MODS["Y"]
+
+
+def baseline_r2_mod():
+    """isabi-app build/baseline_r2_sync.py as committed at HEAD; None if absent."""
+    if "B" not in _MODS:
+        src_p = ISABI_APP / "build" / "baseline_r2_sync.py"
+        code = None
+        if (ISABI_APP / ".git").exists():
+            r = git(["cat-file", "blob", "HEAD:build/baseline_r2_sync.py"], cwd=ISABI_APP, text=False, check=False)
+            if r.returncode == 0 and r.stdout:
+                code = r.stdout.decode("utf-8")
+        elif src_p.is_file():
+            code = src_p.read_text(encoding="utf-8")
+        if code is None:
+            _MODS["B"] = None
+        else:
+            mod = types.ModuleType("baseline_r2_sync")
+            mod.__file__ = str(src_p)
+            sys.modules["baseline_r2_sync"] = mod
+            exec(compile(code, mod.__file__, "exec"), mod.__dict__)
+            _MODS["B"] = mod
+    return _MODS["B"]
 
 
 def live_updated_at() -> str:
@@ -799,6 +829,22 @@ def stage_r2() -> None:
     Y = year_files_mod()
     if Y is not None:
         Y.ensure_year_files(D, env, _seed_file("records"), app_dir=ISABI_APP, acct=_acct or "", manifest=hm, repo_dir=ISABI)
+    # Encrypted Equal-Hosts SharePoint baseline mirror (best effort; never stops a data release).
+    try:
+        B = baseline_r2_mod()
+        exp_dir = ISABI_APP.parent / "manufacturing-operations" / "exports"
+        if B is not None and exp_dir.is_dir():
+            snap_raw = ""
+            if (ISABI_APP / ".git").exists():
+                r_snap = git(["cat-file", "blob", "HEAD:data/mfg_snapshot.json"], cwd=ISABI_APP, text=False, check=False)
+                if r_snap.returncode == 0 and r_snap.stdout:
+                    snap_raw = r_snap.stdout.decode("utf-8")
+            elif (ISABI_APP / "data" / "mfg_snapshot.json").is_file():
+                snap_raw = (ISABI_APP / "data" / "mfg_snapshot.json").read_text(encoding="utf-8")
+            if snap_raw:
+                B.ensure_baseline_uploaded(json.loads(snap_raw), exp_dir, prune=True, app_dir=ISABI_APP, site_dir=ISABI)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        print(f"WARN: R2 baseline mirror skipped ({exc})", flush=True)
 
 
 def stage_pages(message: str = "", keep: bool = False) -> None:
