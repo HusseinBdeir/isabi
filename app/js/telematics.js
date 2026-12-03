@@ -19,6 +19,7 @@
 
   let _ctx = null;
   let _lastScopeSig = '';
+  const _ghostNightCache = new Map();
   let _snapStore = { scopeBase: '', fetchedAt: '', units: [], geofences: [], demo: false, fallback: false, stale: false, receivedAtMs: 0, skewMs: 0, loading: false, error: '', errorKind: '' };
   let _inflightSnapPromise = null;
   let _inflightSnapScope = '';
@@ -230,6 +231,7 @@
       _inflightHistPromise = null;
       _snapStore = { scopeBase: baseSig, fetchedAt: '', units: [], geofences: [], demo: isDemoActive(), fallback: false, stale: false, receivedAtMs: 0, skewMs: 0, loading: false, error: '', errorKind: '' };
       _histCache.clear();
+      _ghostNightCache.clear();
       _fetchedTurnaroundDates.clear();
       _inflightTurnaroundDates.clear();
       _clearInMemoryTicketStamps();
@@ -887,6 +889,35 @@
       : 0;
     const totalBilledTrips = salesMatches.length + rawMatches.length;
 
+    const isOffHrsClock = (hhmm, dtStr) => {
+      const t = String(hhmm || '').trim().slice(0, 5);
+      if (!t) return false;
+      if (typeof window !== 'undefined' && window.MFG_DAYTIME && typeof window.MFG_DAYTIME.isNight === 'function') {
+        try { return Boolean(window.MFG_DAYTIME.isNight(t, unit.company || 'WTC', dtStr || dStr)); } catch (_) {}
+      }
+      const mm = /^(\d{1,2}):(\d{2})/.exec(t);
+      if (!mm) return false;
+      const mVal = Number(mm[1]) * 60 + Number(mm[2]);
+      return mVal < 480 || mVal >= 960;
+    };
+    const isOffHrsTicket = r => Boolean(
+      r && !r.voided && !r.removed_slip && (
+        r.overtime === true || r.overtime === 1 ||
+        r.after_hours === true || r.after_hours === 1 ||
+        isOffHrsClock(r.time, recDateOf(r))
+      )
+    );
+    const offHoursBilledTrips = salesMatches.filter(isOffHrsTicket).length + rawMatches.filter(isOffHrsTicket).length;
+    const offHoursStops = (hist && Array.isArray(hist.stops))
+      ? hist.stops.filter(s => {
+          if (!s || /choueifat|main yard|sibline plant/i.test(String(s.zone_name || ''))) return false;
+          const stParts = _parseStampComponents(s.start_ts != null ? s.start_ts : (s.start_time || s.start), dStr);
+          const enParts = _parseStampComponents(s.end_ts != null ? s.end_ts : (s.end_time || s.end), dStr);
+          return Boolean((stParts && isOffHrsClock(stParts.hhmm, stParts.dateIso)) || (enParts && isOffHrsClock(enParts.hhmm, enParts.dateIso)));
+        }).length
+      : 0;
+    const offHoursGhostGap = Math.max(0, offHoursStops - offHoursBilledTrips);
+
     return {
       date: dStr,
       pumpLitres,
@@ -896,6 +927,10 @@
       totalBilledTrips,
       quarryOrSiteStops,
       unbilledStopGap: Math.max(0, quarryOrSiteStops - totalBilledTrips),
+      offHoursStops,
+      offHoursBilledTrips,
+      offHoursGhostExits: offHoursStops,
+      offHoursGhostGap,
       expectedClosingL,
       tankVarianceL
     };
@@ -1854,8 +1889,8 @@
 
   function _parseStopTiming(st, fallbackDateIso) {
     const dHint = String(st.date || '').slice(0, 10) || fallbackDateIso || todayIso();
-    const rawDur = _parseStopMinutes(st.duration_min != null ? st.duration_min : st.dwell_min, st.stop_duration);
-    const startRaw = st.start_ts != null ? st.start_ts : (st.start_time != null ? st.start_time : (st.start || st.arrival_time || st.arrived_at || ''));
+    const rawDur = _parseStopMinutes(st.duration_min != null ? st.duration_min : (st.durationMin != null ? st.durationMin : st.dwell_min), st.stop_duration);
+    const startRaw = st.start_ts != null ? st.start_ts : (st.start_time != null ? st.start_time : (st.start != null ? st.start : (st.exitTime != null ? st.exitTime : (st.exit_time != null ? st.exit_time : (st.exitMs != null ? st.exitMs : (st.exit_ts != null ? st.exit_ts : (st.arrival_time || st.arrived_at || '')))))));
     const endRaw = st.end_ts != null ? st.end_ts : (st.end_time != null ? st.end_time : (st.end || st.departure_time || st.departed_at || ''));
     let sParts = _parseStampComponents(startRaw, dHint);
     let eParts = _parseStampComponents(endRaw, dHint);
@@ -2594,6 +2629,440 @@
         </div>
         <div class="tel-dwell-list">${rows}</div>
       </div>`;
+  }
+
+  // ==================== #3 GHOST NIGHT LOAD GUARD (OFF-HOURS GPS VS. TICKETS) ====================
+  function _isGhostOffHoursClock(hhmm, companyOpt, dateIso) {
+    const raw = String(hhmm || '').trim().slice(0, 5);
+    if (!raw) return false;
+    if (typeof window !== 'undefined' && window.MFG_DAYTIME && typeof window.MFG_DAYTIME.isNight === 'function') {
+      try {
+        return Boolean(window.MFG_DAYTIME.isNight(raw, companyOpt || 'WTC', String(dateIso || '').slice(0, 10)));
+      } catch (_) {}
+    }
+    const m = /^(\d{1,2}):(\d{2})/.exec(raw);
+    if (!m) return false;
+    const mins = Number(m[1]) * 60 + Number(m[2]);
+    return mins < 480 || mins >= 960;
+  }
+
+  function _resolveGhostDaytimeWindow(companyOpt, dateIso) {
+    if (typeof window !== 'undefined' && window.MFG_DAYTIME && typeof window.MFG_DAYTIME.resolveWindow === 'function') {
+      try {
+        const w = window.MFG_DAYTIME.resolveWindow(companyOpt || 'WTC', String(dateIso || '').slice(0, 10));
+        if (w && Number.isFinite(Number(w.startMin)) && Number.isFinite(Number(w.endMin))) return w;
+      } catch (_) {}
+    }
+    return { startMin: 480, endMin: 960, shiftName: 'Day Shift', rangeLabel: '08:00-16:00', nightLabel: '16:00+' };
+  }
+
+  function computeOffHoursGhostLoadDigest(opts = {}) {
+    ensureSeatScopeFresh();
+    const o = opts || {};
+    const filterInd = o.industry && o.industry !== 'all' ? _canonDwellInd(o.industry) : '';
+    const filterCo = String(o.companyScope || '').trim();
+    const dateIso = String(o.dateIso || todayIso()).slice(0, 10);
+    const lookbackDays = Math.max(1, Math.min(14, Math.round(Number(o.lookbackDays || 1))));
+    const graceCutoffHour = Math.max(6, Math.min(16, Math.round(_resolveDwellThreshold('S25', 'grace_cutoff_hour', o.graceCutoffHour, 11))));
+    const matchWindowHours = Math.max(2, Math.min(6, Math.round(_resolveDwellThreshold('S25', 'match_window_hours', o.matchWindowHours, 4))));
+    const minTripMin = Math.max(10, Math.min(90, Math.round(_resolveDwellThreshold('S25', 'min_trip_min', o.minTripMin, 20))));
+    const nowMs = o.nowMs != null
+      ? Number(o.nowMs)
+      : (typeof window !== 'undefined' && window.__ISABI_TEST_NOW_MS != null ? Number(window.__ISABI_TEST_NOW_MS) : Date.now());
+    const beirutNow = _getBeirutParts(Number.isFinite(nowMs) ? nowMs : Date.now());
+
+    const seed = _ctx && typeof _ctx.getSeed === 'function' ? _ctx.getSeed() : window.MFG_SEED;
+    const stNow = _ctx && typeof _ctx.getState === 'function' ? _ctx.getState() : (typeof window !== 'undefined' ? window.STATE : null);
+    const rec = (seed && seed.records) || {};
+    const custRec = (stNow && stNow.customRecords) || {};
+    const customRev = (seed && seed._customRev) || 0;
+    const stCustomRev = (stNow && stNow._customRev) || 0;
+    const salesSig = `${Array.isArray(rec.sales_tickets) ? rec.sales_tickets.length : 0}:${Array.isArray(custRec.sales_tickets) ? custRec.sales_tickets.length : 0}`;
+    const extTestRaw = Array.isArray(o.testStops)
+      ? o.testStops
+      : (typeof window !== 'undefined' && Array.isArray(window.__ISABI_TEST_GHOST_EXITS) ? window.__ISABI_TEST_GHOST_EXITS : null);
+    const extTestSig = extTestRaw ? `${extTestRaw.length}:${extTestRaw.map(x => `${x && (x.equipment || x.unit || x.truck)}|${x && (x.start_time || x.start_ts || x.exitTime || x.exitMs || '')}|${x && (x.date || '')}`).join(',')}` : '0';
+    const hasCustomClock = (o.nowMs != null) || (typeof window !== 'undefined' && window.__ISABI_TEST_NOW_MS != null);
+    const timeBucket = hasCustomClock ? beirutNow.epochMin : Math.floor(beirutNow.epochMin / 5);
+    const memoKey = `${getSeatIdentitySig()}|${filterInd}|${filterCo}|${dateIso}|${lookbackDays}|${_histCache.size}|${customRev}:${stCustomRev}:${salesSig}|${timeBucket}|${graceCutoffHour}|${matchWindowHours}|${minTripMin}|${extTestSig}`;
+    const graceHourStr = graceCutoffHour === 12 ? '12:00 PM' : (graceCutoffHour > 12 ? `${graceCutoffHour - 12}:00 PM` : `${graceCutoffHour}:00 AM`);
+    if (!o.noCache && _ghostNightCache.has(memoKey)) {
+      return _ghostNightCache.get(memoKey);
+    }
+
+    const trackedUnits = getScopedUnits('all').filter(u => u && (u.device_id != null || u.equipment));
+    const trackedScopedCount = trackedUnits.filter(u => !filterCo || companyMatchesScope(u.company || 'WTC', filterCo)).length;
+    const makeEmptyGhostRes = () => ({
+      dateIso,
+      lookbackDays,
+      trackedUnitCount: trackedScopedCount,
+      trackedUnitsCount: trackedScopedCount,
+      totalOffHoursExits: 0,
+      totalOffHoursExcursions: 0,
+      matchedCount: 0,
+      pendingGraceCount: 0,
+      flaggedCount: 0,
+      flaggedDatesCount: 0,
+      graceCutoffHour,
+      graceHourStr,
+      matchWindowHours,
+      minTripMin,
+      flaggedExits: [],
+      pendingGraceExits: []
+    });
+    if (_histCache.size === 0 && (!Array.isArray(extTestRaw) || !extTestRaw.length)) {
+      const emptyFast = makeEmptyGhostRes();
+      if (!o.noCache) {
+        if (_ghostNightCache.size > 32) _ghostNightCache.clear();
+        _ghostNightCache.set(memoKey, emptyFast);
+      }
+      return emptyFast;
+    }
+    const findTrackedUnit = (co, equipStr) => {
+      const eqTrim = String(equipStr || '').trim();
+      if (!eqTrim) return null;
+      const coNorm = normAlnum(co || '');
+      for (let i = 0; i < trackedUnits.length; i++) {
+        const u = trackedUnits[i];
+        if (coNorm && u.company && normAlnum(u.company) !== coNorm) continue;
+        if (unitMatchesRecordEquip(u, eqTrim)) return u;
+      }
+      return null;
+    };
+
+    const dateSet = new Set();
+    let minDateIso = dateIso;
+    let maxDateIso = dateIso;
+    for (let d = 0; d < lookbackDays; d++) {
+      const dStr = _addCalendarDaysIso(dateIso, -d);
+      dateSet.add(dStr);
+      if (dStr < minDateIso) minDateIso = dStr;
+      if (dStr > maxDateIso) maxDateIso = dStr;
+    }
+
+    const geoCfg = (window.MFG_GEO && typeof window.MFG_GEO.exportGeoConfig === 'function')
+      ? window.MFG_GEO.exportGeoConfig()
+      : { companyHubs: {}, sites: {}, verifiedRoutes: {} };
+    const hubs = _getCompanyHubs(geoCfg, seed);
+    const { gates: gatePool } = _buildVerifiedGatePinPool(seed, geoCfg, stNow);
+    const isHubStop = (lat, lng, zoneName) => {
+      const zn = String(zoneName || '');
+      if (/choueifat\s+main\s+yard|sibline\s+plant|main\s+yard|plant\s+gate/i.test(zn)) return true;
+      return hubs.some(h => {
+        const d = _haversineMeters(lat, lng, h.lat, h.lng);
+        return d != null && d <= 220;
+      });
+    };
+
+    const unitStopsMap = new Map();
+    const pushUnitStop = (unit, st, fallbackDate, histKm) => {
+      if (!unit || !st) return;
+      const pt = _validCoordPair(st.lat, st.lng);
+      const lat = pt ? pt.lat : Number(unit.lat || 33.81);
+      const lng = pt ? pt.lng : Number(unit.lng || 35.49);
+      const timing = _parseStopTiming(st, fallbackDate || dateIso);
+      if (!timing) return;
+      const co = String(st.company || unit.company || 'WTC').trim();
+      const ind = _canonDwellInd(st.industry || unit.industry || _companyDefaultInd(co));
+      if (filterInd && ind !== filterInd) return;
+      if (filterCo && !companyMatchesScope(co, filterCo)) return;
+      if (!_canSeatAccessDwellStop(co, ind)) return;
+      const uKey = `${normAlnum(unit.company || co)}|${unit.device_id != null ? unit.device_id : normAlnum(unit.equipment)}`;
+      if (!unitStopsMap.has(uKey)) unitStopsMap.set(uKey, { unit, uKey, co, ind, stops: [] });
+      unitStopsMap.get(uKey).stops.push({
+        lat,
+        lng,
+        zoneName: String(st.zone_name || ''),
+        isHub: st.forceNonHub ? false : isHubStop(lat, lng, st.zone_name),
+        timing,
+        histKm: histKm != null ? Number(histKm) : null
+      });
+    };
+
+    const curSeatPrefix = getSeatIdentitySig() + '|';
+    for (const [hk, hist] of _histCache.entries()) {
+      if (!String(hk || '').startsWith(curSeatPrefix)) continue;
+      if (!hist || !Array.isArray(hist.stops)) continue;
+      if (hist._fallback || (hist.demo && !isDemoActive())) continue;
+      const tail = String(hk).slice(curSeatPrefix.length);
+      const [hkDev, hkFrom, hkTo] = tail.split('|');
+      const devId = String(hist.device_id || hkDev || '').trim();
+      const unit = trackedUnits.find(u => (devId && u.device_id != null && String(u.device_id) === devId) || (hist.equipment && unitMatchesRecordEquip(u, hist.equipment)));
+      if (!unit) continue;
+      const fallbackDt = String(hist.to_date || hkTo || hist.from_date || hkFrom || '').slice(0, 10) || dateIso;
+      for (const st of hist.stops) pushUnitStop(unit, st, fallbackDt, hist.km_gps);
+    }
+
+    if (Array.isArray(extTestRaw)) {
+      for (const st of extTestRaw) {
+        if (!st) continue;
+        const unit = findTrackedUnit(st.company || '', st.equipment || st.unit || st.truck || st.plate_no || '');
+        if (!unit) continue; // Untracked units (e.g. tb2) excluded cleanly
+        const siteLabel = String(st.zone_name || st.site || '').trim();
+        pushUnitStop(unit, Object.assign({ forceNonHub: st.forceNonHub !== false && !isHubStop(st.lat, st.lng, siteLabel), zone_name: siteLabel }, st), String(st.date || dateIso).slice(0, 10), st.km_gps != null ? st.km_gps : 25);
+      }
+    }
+
+    const excursions = [];
+    let exSeq = 0;
+    for (const grp of unitStopsMap.values()) {
+      const sorted = grp.stops.slice().sort((a, b) => a.timing.startEpochMin - b.timing.startEpochMin);
+      const unitExcursions = [];
+      for (const s of sorted) {
+        if (s.isHub || s.timing.durationMin < minTripMin) continue;
+        const exDate = s.timing.arrivalDate;
+        if (!dateSet.has(exDate)) continue;
+        const arrOff = _isGhostOffHoursClock(s.timing.arrivalHHMM, grp.co, s.timing.arrivalDate);
+        const depOff = _isGhostOffHoursClock(s.timing.departureHHMM || s.timing.arrivalHHMM, grp.co, s.timing.departureDate || s.timing.arrivalDate);
+        if (!arrOff && !depOff) continue;
+        const gateHit = _matchStopToGatePin({ lat: s.lat, lng: s.lng, industry: grp.ind, company: grp.co }, gatePool, 200);
+        exSeq += 1;
+        const resolvedSite = (gateHit && gateHit.gate && gateHit.gate.name) || s.zoneName || 'Off-Plant Location';
+        unitExcursions.push({
+          id: `gn_${grp.unit.device_id || normAlnum(grp.unit.equipment)}_${exSeq}`,
+          unitKey: grp.uKey,
+          device_id: grp.unit.device_id || null,
+          unit: grp.unit.equipment,
+          equipment: grp.unit.equipment,
+          plate_no: grp.unit.plate_no || '',
+          driver: grp.unit.driver || '',
+          company: grp.co,
+          industry: grp.ind,
+          sourceKind: 'non_hub_stop',
+          date: exDate,
+          exDate,
+          exitTime: s.timing.arrivalHHMM,
+          exitHHMM: s.timing.arrivalHHMM,
+          returnHHMM: s.timing.departureHHMM || '',
+          startMinOfDay: s.timing.arrivalMinOfDay,
+          startEpochMin: s.timing.startEpochMin,
+          endEpochMin: s.timing.endEpochMin,
+          durationMin: s.timing.durationMin,
+          lat: s.lat,
+          lng: s.lng,
+          site: resolvedSite,
+          zoneName: resolvedSite,
+          gateSiteName: gateHit && gateHit.gate ? gateHit.gate.name : '',
+          gateSiteNKey: gateHit && gateHit.gate ? gateHit.gate.nKey : ''
+        });
+      }
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const a = sorted[i];
+        const b = sorted[i + 1];
+        if (!a.isHub || !b.isHub) continue;
+        const gapMin = b.timing.startEpochMin - a.timing.endEpochMin;
+        if (gapMin < minTripMin) continue;
+        if (a.histKm != null && a.histKm < 3) continue;
+        const exDate = a.timing.departureDate || a.timing.arrivalDate;
+        if (!dateSet.has(exDate)) continue;
+        const depHHMM = a.timing.departureHHMM || a.timing.arrivalHHMM;
+        const arrHHMM = b.timing.arrivalHHMM;
+        if (!_isGhostOffHoursClock(depHHMM, grp.co, exDate) && !_isGhostOffHoursClock(arrHHMM, grp.co, b.timing.arrivalDate)) continue;
+        const coveredByStop = unitExcursions.some(uex =>
+          uex.startEpochMin <= (b.timing.startEpochMin + 10) && uex.endEpochMin >= (a.timing.endEpochMin - 10)
+        );
+        if (coveredByStop) continue;
+        exSeq += 1;
+        const depParts = _formatEpochMin(a.timing.endEpochMin);
+        unitExcursions.push({
+          id: `gn_${grp.unit.device_id || normAlnum(grp.unit.equipment)}_${exSeq}`,
+          unitKey: grp.uKey,
+          device_id: grp.unit.device_id || null,
+          unit: grp.unit.equipment,
+          equipment: grp.unit.equipment,
+          plate_no: grp.unit.plate_no || '',
+          driver: grp.unit.driver || '',
+          company: grp.co,
+          industry: grp.ind,
+          sourceKind: 'hub_gap',
+          date: depParts.dateIso,
+          exDate: depParts.dateIso,
+          exitTime: depParts.hhmm,
+          exitHHMM: depParts.hhmm,
+          returnHHMM: arrHHMM,
+          startMinOfDay: depParts.minOfDay,
+          startEpochMin: a.timing.endEpochMin,
+          endEpochMin: b.timing.startEpochMin,
+          durationMin: Math.round(gapMin),
+          lat: a.lat,
+          lng: a.lng,
+          site: 'Off-Plant Excursion',
+          zoneName: 'Off-Plant Excursion',
+          gateSiteName: '',
+          gateSiteNKey: ''
+        });
+      }
+      for (const uex of unitExcursions) excursions.push(uex);
+    }
+
+    if (!excursions.length) {
+      const emptyRes = makeEmptyGhostRes();
+      if (!o.noCache) {
+        if (_ghostNightCache.size > 32) _ghostNightCache.clear();
+        _ghostNightCache.set(memoKey, emptyRes);
+      }
+      return emptyRes;
+    }
+
+    const candMinDate = _addCalendarDaysIso(minDateIso, -1);
+    const candMaxDate = _addCalendarDaysIso(maxDateIso, 1);
+    const mergeNonVoided = tbl => {
+      const byId = new Map();
+      const baseArr = Array.isArray(rec[tbl]) ? rec[tbl] : [];
+      const custArr = Array.isArray(custRec[tbl]) ? custRec[tbl] : [];
+      for (let i = 0; i < baseArr.length; i++) {
+        const r = baseArr[i];
+        if (!r || !r.id) continue;
+        const dStr = String(r.date || '').slice(0, 10);
+        if (!dStr || dStr < candMinDate || dStr > candMaxDate) continue;
+        byId.set(String(r.id), r);
+      }
+      for (let i = 0; i < custArr.length; i++) {
+        const r = custArr[i];
+        if (!r || !r.id) continue;
+        const key = String(r.id);
+        const dStr = String(r.date || '').slice(0, 10);
+        if (!dStr || dStr < candMinDate || dStr > candMaxDate) {
+          byId.delete(key);
+          continue;
+        }
+        byId.set(key, r);
+      }
+      return Array.from(byId.values()).filter(r => r && !r.voided && !r.removed && !r.removed_slip);
+    };
+
+    const candidates = [];
+    const collectTable = (tbl, eqGetter) => {
+      const rows = mergeNonVoided(tbl);
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const dStr = String(r.date || '').slice(0, 10);
+        if (!dStr || dStr < candMinDate || dStr > candMaxDate) continue;
+        const eq = String(eqGetter(r) || '').trim();
+        if (!eq) continue;
+        const co = String(r.company || 'WTC').trim();
+        const unit = findTrackedUnit(co, eq);
+        if (!unit) continue;
+        const rawT = String(r.time || '').trim().slice(0, 5);
+        const hasClock = /^\d{1,2}:\d{2}$/.test(rawT);
+        const tParts = _parseStampComponents(hasClock ? rawT : '12:00', dStr);
+        if (!tParts) continue;
+        const isExplicitOff = Boolean(r.overtime === true || r.overtime === 1 || r.after_hours === true || r.after_hours === 1);
+        const isOff = Boolean(isExplicitOff || (hasClock && _isGhostOffHoursClock(tParts.hhmm, co, dStr)));
+        candidates.push({
+          tbl,
+          id: String(r.id || ''),
+          unitKey: `${normAlnum(unit.company || co)}|${unit.device_id != null ? unit.device_id : normAlnum(unit.equipment)}`,
+          company: co,
+          date: dStr,
+          hasClock,
+          hhmm: tParts.hhmm,
+          minOfDay: tParts.minOfDay,
+          epochMin: tParts.epochMin,
+          isOff,
+          isExplicitOff,
+          siteNKey: _normSiteKey(r.site || r.warehouse_location || '')
+        });
+      }
+    };
+    collectTable('sales_tickets', r => r.truck);
+    collectTable('raw_purchases', r => r.truck);
+    collectTable('expenses', r => r.equipment);
+    collectTable('warehouse_movements', r => r.target_equipment || r.equipment);
+    collectTable('equipment_repairs', r => r.equipment);
+
+    const directMaxMin = matchWindowHours * 60;
+    const bucketMaxMin = Math.max(directMaxMin, 300);
+    const pairs = [];
+    for (let ei = 0; ei < excursions.length; ei++) {
+      const ex = excursions[ei];
+      const dtWin = _resolveGhostDaytimeWindow(ex.company, ex.exDate);
+      const exIsPm = ex.startMinOfDay >= dtWin.endMin;
+      const exIsAm = ex.startMinOfDay < dtWin.startMin;
+      const nextDate = _addCalendarDaysIso(ex.exDate, 1);
+      const prevDate = _addCalendarDaysIso(ex.exDate, -1);
+
+      for (let ci = 0; ci < candidates.length; ci++) {
+        const c = candidates[ci];
+        if (c.unitKey !== ex.unitKey) continue;
+        const rawDiff = Math.abs(ex.startEpochMin - c.epochMin);
+        let effDiff = null;
+        if (rawDiff <= directMaxMin) {
+          effDiff = rawDiff;
+        } else if (c.isOff) {
+          const candWin = _resolveGhostDaytimeWindow(c.company, c.date);
+          const candIsPm = c.minOfDay >= candWin.endMin;
+          const candIsAm = c.minOfDay < candWin.startMin;
+          const sameHalf = (c.date === ex.exDate && ((exIsPm && candIsPm) || (exIsAm && candIsAm)))
+            || (exIsPm && c.date === nextDate && candIsAm)
+            || (exIsAm && c.date === prevDate && candIsPm);
+          if (sameHalf && rawDiff <= bucketMaxMin) {
+            effDiff = Math.min(rawDiff, 240);
+          } else if (c.date === ex.exDate && !c.hasClock && c.isExplicitOff) {
+            effDiff = 180;
+          }
+        }
+        if (effDiff == null) continue;
+        const gateBonus = (ex.gateSiteNKey && c.siteNKey && ex.gateSiteNKey === c.siteNKey) ? 15 : 0;
+        pairs.push({ ei, ci, score: effDiff - gateBonus });
+      }
+    }
+
+    pairs.sort((a, b) => (a.score - b.score) || (a.ei - b.ei) || (a.ci - b.ci));
+    const usedEx = new Set();
+    const usedCand = new Set();
+    for (let i = 0; i < pairs.length; i++) {
+      const p = pairs[i];
+      if (usedEx.has(p.ei) || usedCand.has(p.ci)) continue;
+      usedEx.add(p.ei);
+      usedCand.add(p.ci);
+    }
+
+    const flaggedExits = [];
+    const pendingGraceExits = [];
+    const graceMinOfDay = graceCutoffHour * 60;
+    for (let ei = 0; ei < excursions.length; ei++) {
+      if (usedEx.has(ei)) continue;
+      const ex = excursions[ei];
+      const dtWin = _resolveGhostDaytimeWindow(ex.company, ex.exDate);
+      const isPostPm = ex.startMinOfDay >= dtWin.endMin;
+      const graceDate = isPostPm ? _addCalendarDaysIso(ex.exDate, 1) : ex.exDate;
+      const inGrace = (beirutNow.dateIso < graceDate) || (beirutNow.dateIso === graceDate && beirutNow.minOfDay < graceMinOfDay);
+      const enriched = Object.assign({}, ex, {
+        graceDate,
+        graceCutoffHour,
+        inGrace
+      });
+      if (inGrace) pendingGraceExits.push(enriched);
+      else flaggedExits.push(enriched);
+    }
+
+    flaggedExits.sort((a, b) => (b.exDate.localeCompare(a.exDate)) || b.durationMin - a.durationMin || a.exitHHMM.localeCompare(b.exitHHMM));
+    pendingGraceExits.sort((a, b) => (b.exDate.localeCompare(a.exDate)) || b.durationMin - a.durationMin || a.exitHHMM.localeCompare(b.exitHHMM));
+
+    const resObj = {
+      dateIso,
+      lookbackDays,
+      trackedUnitCount: trackedScopedCount,
+      trackedUnitsCount: trackedScopedCount,
+      totalOffHoursExits: excursions.length,
+      totalOffHoursExcursions: excursions.length,
+      matchedCount: usedEx.size,
+      pendingGraceCount: pendingGraceExits.length,
+      flaggedCount: flaggedExits.length,
+      flaggedDatesCount: new Set(flaggedExits.map(x => x.date || x.exDate)).size,
+      graceCutoffHour,
+      graceHourStr,
+      matchWindowHours,
+      minTripMin,
+      flaggedExits,
+      pendingGraceExits
+    };
+    if (!o.noCache) {
+      if (_ghostNightCache.size > 32) _ghostNightCache.clear();
+      _ghostNightCache.set(memoKey, resObj);
+    }
+    return resObj;
   }
 
   function startOrSyncAutoPoll() {
@@ -3600,6 +4069,52 @@
         if (_ctx && typeof _ctx.jumpView === 'function') {
           _ctx.jumpView('daily_ops');
         }
+        return;
+      }
+
+      const btnGhostMap = t.closest('[data-ghost-night-map]');
+      if (btnGhostMap) {
+        ev.preventDefault();
+        const devId = Number(btnGhostMap.getAttribute('data-ghost-device') || 0);
+        const unitName = btnGhostMap.getAttribute('data-ghost-unit') || btnGhostMap.getAttribute('data-ghost-eq') || '';
+        const lat = Number(btnGhostMap.getAttribute('data-ghost-lat'));
+        const lng = Number(btnGhostMap.getAttribute('data-ghost-lng'));
+        const unit = devId
+          ? getScopedUnits('all').find(x => x.device_id === devId)
+          : (unitName ? findUnitByEquipment(unitName) : null);
+        if (window.MFG_GEO && window.MFG_GEO.STUDIO) {
+          window.MFG_GEO.STUDIO.collapsed = false;
+          window.MFG_GEO.STUDIO.pinFilter = 'trucks';
+          window.MFG_GEO.STUDIO.selectedRegion = (unit && unit.isabi_region) ? unit.isabi_region : '';
+          window.MFG_GEO.STUDIO._focusTruckLatLng = (Number.isFinite(lat) && Number.isFinite(lng))
+            ? [lat, lng]
+            : ((unit && unit.lat != null && unit.lng != null) ? [Number(unit.lat), Number(unit.lng)] : null);
+          window.MFG_GEO.STUDIO._userPanned = false;
+        }
+        if (_ctx && typeof _ctx.jumpView === 'function') _ctx.jumpView('reg_sites');
+        return;
+      }
+
+      const btnGhostLog = t.closest('[data-ghost-night-log]');
+      if (btnGhostLog) {
+        ev.preventDefault();
+        if (_ctx && typeof _ctx.canEnterForm === 'function' && !_ctx.canEnterForm('sales')) return;
+        const co = btnGhostLog.getAttribute('data-ghost-co') || 'WTC';
+        const eq = btnGhostLog.getAttribute('data-ghost-unit') || btnGhostLog.getAttribute('data-ghost-eq') || '';
+        const dt = btnGhostLog.getAttribute('data-ghost-date') || todayIso();
+        const tm = btnGhostLog.getAttribute('data-ghost-time') || '';
+        const site = btnGhostLog.getAttribute('data-ghost-site') || '';
+        if (_ctx && typeof _ctx.openEntryModal === 'function') {
+          _ctx.openEntryModal('sales', {
+            company: co,
+            eq,
+            truck: eq,
+            date: dt,
+            time: tm,
+            site: /off-plant|unpinned|unknown/i.test(site) ? '' : site
+          });
+        }
+        return;
       }
     });
 
@@ -3652,6 +4167,7 @@
     _lastScopeSig = '';
     _snapStore = { scopeBase: '', fetchedAt: '', units: [], geofences: [], demo: false, fallback: false, stale: false, receivedAtMs: 0, skewMs: 0, loading: false, error: '', errorKind: '' };
     _histCache.clear();
+    _ghostNightCache.clear();
     _fetchedTurnaroundDates.clear();
     _inflightTurnaroundDates.clear();
     _clearInMemoryTicketStamps();
@@ -3675,6 +4191,7 @@
     getLiveMeterHintForForm,
     evaluateSettledFuelPhysics,
     computeLedgerReconForUnitDate,
+    computeOffHoursGhostLoadDigest,
     getCanFuelCalibrationSummary,
     getWatchdogAlertsForSentinels,
     computeGpsDwellDriftDigest,

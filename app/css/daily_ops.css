@@ -3426,7 +3426,203 @@ body.is-daily-ops-view .period-basis-row {
   #dopsAgreementsCard .dops-seg-btn { padding: 2px 3.6px; font-size: 9.2px; }
 }
 
+/* ---- Off-Hours Phase A: Risk Strip, Ghost Drawer, Cash Check-Off & Overnight Bridge ---- */
+.dops-risk-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  width: 100%;
+  margin: 0;
+  padding: 8px 12px;
+  box-sizing: border-box;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+[data-theme="dark"] .dops-risk-strip {
+  background: rgba(24, 31, 44, 0.92);
+  border-color: rgba(148, 163, 184, 0.22);
+}
+.dops-risk-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.dops-risk-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+.dops-risk-pill,
+.dops-risk-bridge-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dops-risk-pill:disabled {
+  cursor: default;
+  opacity: 0.85;
+}
+.dops-risk-pill.crit {
+  border-color: rgba(200, 51, 59, 0.45);
+  background: rgba(200, 51, 59, 0.10);
+  color: #A61D26;
+}
+[data-theme="dark"] .dops-risk-pill.crit {
+  color: #FCA5A5;
+  background: rgba(200, 51, 59, 0.20);
+}
+.dops-risk-pill.warn {
+  border-color: rgba(192, 137, 47, 0.48);
+  background: rgba(192, 137, 47, 0.12);
+  color: #8A5A10;
+}
+[data-theme="dark"] .dops-risk-pill.warn {
+  color: #FCD34D;
+  background: rgba(192, 137, 47, 0.20);
+}
+.dops-risk-pill.good {
+  border-color: rgba(31, 122, 76, 0.35);
+  background: rgba(31, 122, 76, 0.10);
+  color: #166534;
+}
+[data-theme="dark"] .dops-risk-pill.good {
+  color: #86EFAC;
+  background: rgba(31, 122, 76, 0.20);
+}
+.dops-risk-pill.is-active,
+.dops-risk-bridge-btn.active {
+  border-color: var(--navy, #2356A8);
+  background: rgba(35, 86, 168, 0.14);
+  color: var(--navy, #1D4ED8);
+  box-shadow: inset 0 0 0 1px var(--navy, #2356A8);
+}
+[data-theme="dark"] .dops-risk-pill.is-active,
+[data-theme="dark"] .dops-risk-bridge-btn.active {
+  color: #93C5FD;
+  background: rgba(35, 86, 168, 0.28);
+}
+.dops-ghost-drawer {
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  box-sizing: border-box;
+  border: 1px solid rgba(200, 51, 59, 0.32);
+  border-radius: 10px;
+  background: var(--surface);
+}
+[data-theme="dark"] .dops-ghost-drawer {
+  background: rgba(24, 31, 44, 0.96);
+  border-color: rgba(248, 113, 113, 0.35);
+}
+.dops-ghost-drawer-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.dops-ghost-drawer-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dops-ghost-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  min-height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.dops-cash-ho-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
+.dops-cash-ho-btn,
+.dops-cash-ho-undo {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--brass, #C0892F);
+  background: rgba(192, 137, 47, 0.14);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.dops-cash-ho-undo {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.dops-cash-ho-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.dops-cash-ho-badge.is-ok {
+  background: rgba(31, 122, 76, 0.14);
+  color: #166534;
+}
+[data-theme="dark"] .dops-cash-ho-badge.is-ok {
+  color: #86EFAC;
+}
+.dops-cash-ho-badge.is-warn,
+.dops-cash-ho-badge.is-pending {
+  background: rgba(192, 137, 47, 0.14);
+  color: #8A5A10;
+}
+[data-theme="dark"] .dops-cash-ho-badge.is-warn,
+[data-theme="dark"] .dops-cash-ho-badge.is-pending {
+  color: #FCD34D;
+}
+
 @media (max-width: 768px) {
   .dops-shift-scope-wrap { width: 100%; flex-wrap: wrap; justify-content: flex-start; }
   .dops-shift-scope-bar { flex: 1 1 auto; overflow-x: auto; }
+  .dops-risk-strip { padding: 8px 10px; }
+  .dops-risk-actions { margin-inline-start: 0; width: 100%; }
+  .dops-risk-bridge-btn { width: 100%; justify-content: center; }
 }

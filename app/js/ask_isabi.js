@@ -8259,11 +8259,14 @@
       const ahAr = afterHoursCount > 0
         ? `، مع ${afterHoursCount} حركات مسائية ${includeAfterHours ? 'محتسبة' : 'مستثناة'}`
         : '';
+      const ovbAr = (hoSnap && hoSnap.overnightBridge && hoSnap.overnightWindowLabel)
+        ? ` ضمن نافذة المناوبة الليلية المتصلة (${hoSnap.overnightWindowLabel})`
+        : '';
       if (roundedRev > 0) {
         const txPart = dayTxCount > 0 ? ` عبر ${dayTxCount.toLocaleString('en-US')} ${dayTxCount === 1 ? domSpec.sing : domSpec.plur}` : '';
-        sentences.push(`الموجز اليومي لـ ${scopeName} ليوم ${dateStr}: بلغت ${domSpec.rev} ${revMoney}${txPart}${deltaAr}${ahAr}.`);
+        sentences.push(`الموجز اليومي لـ ${scopeName} ليوم ${dateStr}${ovbAr}: بلغت ${domSpec.rev} ${revMoney}${txPart}${deltaAr}${ahAr}.`);
       } else {
-        sentences.push(`الموجز اليومي لـ ${scopeName} ليوم ${dateStr}: سجلت ${domSpec.rev} ${revMoney} دون ${domSpec.plur} مسجلة${deltaAr}${ahAr}.`);
+        sentences.push(`الموجز اليومي لـ ${scopeName} ليوم ${dateStr}${ovbAr}: سجلت ${domSpec.rev} ${revMoney} دون ${domSpec.plur} مسجلة${deltaAr}${ahAr}.`);
       }
       if (canViewBooks) {
         const netClause = roundedNet > 0
@@ -8292,11 +8295,14 @@
       const ahFr = afterHoursCount > 0
         ? `, avec ${afterHoursCount} écriture${afterHoursCount > 1 ? 's' : ''} hors horaires ${includeAfterHours ? 'incluse' : 'exclue'}${afterHoursCount > 1 ? 's' : ''}`
         : '';
+      const ovbFr = (hoSnap && hoSnap.overnightBridge && hoSnap.overnightWindowLabel)
+        ? ` sur la passerelle de nuit (${hoSnap.overnightWindowLabel})`
+        : '';
       if (roundedRev > 0) {
         const txPart = dayTxCount > 0 ? ` sur ${dayTxCount.toLocaleString('en-US')} ${dayTxCount === 1 ? domSpec.sing : domSpec.plur}` : '';
-        sentences.push(`Briefing quotidien pour ${scopeName} du ${dateStr} : ${domSpec.rev} ${domSpec.verbPos} ${revMoney}${txPart}${deltaFr}${ahFr}.`);
+        sentences.push(`Briefing quotidien pour ${scopeName} du ${dateStr}${ovbFr} : ${domSpec.rev} ${domSpec.verbPos} ${revMoney}${txPart}${deltaFr}${ahFr}.`);
       } else {
-        sentences.push(`Briefing quotidien pour ${scopeName} du ${dateStr} : ${domSpec.rev} ${domSpec.verbZero} ${revMoney} sans ${domSpec.plur} enregistrées${deltaFr}${ahFr}.`);
+        sentences.push(`Briefing quotidien pour ${scopeName} du ${dateStr}${ovbFr} : ${domSpec.rev} ${domSpec.verbZero} ${revMoney} sans ${domSpec.plur} enregistrées${deltaFr}${ahFr}.`);
       }
       if (canViewBooks) {
         const netClause = roundedNet > 0
@@ -8325,11 +8331,14 @@
       const ahEn = afterHoursCount > 0
         ? `, with ${afterHoursCount} overnight after-hours ${afterHoursCount === 1 ? 'entry' : 'entries'} ${includeAfterHours ? 'included' : 'excluded'}`
         : '';
+      const ovbEn = (hoSnap && hoSnap.overnightBridge && hoSnap.overnightWindowLabel)
+        ? ` covering the continuous overnight handover window (${hoSnap.overnightWindowLabel})`
+        : '';
       if (roundedRev > 0) {
         const txPart = dayTxCount > 0 ? ` across ${dayTxCount.toLocaleString('en-US')} ${dayTxCount === 1 ? domSpec.sing : domSpec.plur}` : '';
-        sentences.push(`Daily briefing for ${scopeName} on ${dateStr}: ${domSpec.rev} reached ${revMoney}${txPart}${deltaEn}${ahEn}.`);
+        sentences.push(`Daily briefing for ${scopeName} on ${dateStr}${ovbEn}: ${domSpec.rev} reached ${revMoney}${txPart}${deltaEn}${ahEn}.`);
       } else {
-        sentences.push(`Daily briefing for ${scopeName} on ${dateStr}: ${domSpec.rev} stood at ${revMoney} with no recorded ${domSpec.plur}${deltaEn}${ahEn}.`);
+        sentences.push(`Daily briefing for ${scopeName} on ${dateStr}${ovbEn}: ${domSpec.rev} stood at ${revMoney} with no recorded ${domSpec.plur}${deltaEn}${ahEn}.`);
       }
       if (canViewBooks) {
         const netClause = roundedNet > 0
@@ -11380,6 +11389,11 @@
       lang: safeLang,
       mode: snap.mode,
       rlsClamped: Boolean(snap.rlsClamped),
+      shiftScope: snap.shiftScope || 'all',
+      overnightBridge: Boolean(snap.overnightBridge),
+      overnightWindowLabel: snap.overnightWindowLabel || '',
+      ghostNightFlaggedCount: Number(snap.ghostNightFlaggedCount || 0),
+      nightCashNeedsAttention: Boolean(snap.nightCashNeedsAttention),
       canViewBooks: Boolean(snap.canViewBooks),
       canSeeSalesAr: Boolean(snap.canSeeSalesAr),
       scopeKey: snap.scopeKey,
@@ -12191,6 +12205,11 @@
       ruleId: snap.ruleId,
       isPortfolio: Boolean(snap.isPortfolio),
       rlsClamped: Boolean(snap.rlsClamped),
+      shiftScope: snap.shiftScope || 'all',
+      overnightBridge: Boolean(snap.overnightBridge),
+      overnightWindowLabel: snap.overnightWindowLabel || '',
+      ghostNightFlaggedCount: Number(snap.ghostNightFlaggedCount || 0),
+      nightCashNeedsAttention: Boolean(snap.nightCashNeedsAttention),
       canViewBooks: Boolean(snap.canViewBooks),
       canSignOff: Boolean(snap.canSignOff),
       reviewState: snap.reviewState,
@@ -13076,7 +13095,8 @@
 
     const coLoc = safeLang === 'ar' ? snap.companyAr : (safeLang === 'fr' ? snap.companyFr : snap.companyEn);
     const badgeLoc = safeLang === 'ar' ? snap.statusBadgeAr : (safeLang === 'fr' ? snap.statusBadgeFr : snap.statusBadgeEn);
-    const windowSubtitle = sanitizeDailyHandoverText(`${coLoc} · ${snap.targetDate} · ${badgeLoc}`);
+    const ovbSub = snap.overnightBridge && snap.overnightWindowLabel ? ` · ${snap.overnightWindowLabel}` : '';
+    const windowSubtitle = sanitizeDailyHandoverText(`${coLoc} · ${snap.targetDate}${ovbSub} · ${badgeLoc}`);
 
     const rawDetBullets = safeLang === 'ar'
       ? (snap.bulletsAr || snap.bulletsEn || [])
@@ -13105,6 +13125,11 @@
     return {
       lang: safeLang,
       rlsClamped: Boolean(snap.rlsClamped),
+      shiftScope: snap.shiftScope || 'all',
+      overnightBridge: Boolean(snap.overnightBridge),
+      overnightWindowLabel: snap.overnightWindowLabel || '',
+      ghostNightFlaggedCount: Number(snap.ghostNightFlaggedCount || 0),
+      nightCashNeedsAttention: Boolean(snap.nightCashNeedsAttention),
       canViewBooks: Boolean(snap.canViewBooks),
       canViewExp: Boolean(snap.canViewExp != null ? snap.canViewExp : snap.canViewBooks),
       canViewProfit: Boolean(snap.canViewProfit != null ? snap.canViewProfit : snap.canViewBooks),
@@ -13411,6 +13436,8 @@
         e.target.closest('#dopsAfterHoursBtn') ||
         e.target.closest('#dopsShiftScopeBar') ||
         e.target.closest('[data-dops-shift-scope]') ||
+        e.target.closest('#dopsOpenOvernightBridgeBtn') ||
+        e.target.closest('[data-ho-toggle-overnight]') ||
         e.target.closest('.dops-bu-strip') ||
         e.target.closest('#langSwitch') ||
         e.target.closest('#mobileLangBtn')
@@ -13541,6 +13568,10 @@
     const hoAhLabel = sum.lang === 'ar'
       ? (hoAhCount > 0 ? `ما بعد الدوام (+${hoAhCount})` : 'ما بعد الدوام')
       : (sum.lang === 'fr' ? (hoAhCount > 0 ? `Hors horaires (+${hoAhCount})` : 'Hors horaires') : (hoAhCount > 0 ? `After-Hours (+${hoAhCount})` : 'After-Hours'));
+    const hoOvernightOn = Boolean(sum.overnightBridge);
+    const hoOvernightLabel = sum.lang === 'ar'
+      ? 'الليلي (مساء + صباح)'
+      : (sum.lang === 'fr' ? 'Nuit (Soir + Matin)' : 'Overnight (PM + AM)');
 
     pop.innerHTML = `
       <div class="ceo-pv-hdr">
@@ -13550,6 +13581,7 @@
             <strong class="ceo-pv-title">Shift Handover Brief</strong>
             <span class="ceo-pv-badge${isAiSource ? ' is-ai' : ''}">${isAiSource ? 'AI Shift Priorities' : 'Deterministic Handover'}</span>
             ${isMfgHo ? `<button type="button" class="ceo-pv-badge dops-ho-ah-toggle${sum.includeAfterHours ? ' is-active' : ''}" data-ho-toggle-ah="1" data-no-i18n="1" aria-pressed="${sum.includeAfterHours ? 'true' : 'false'}">${esc(hoAhLabel)}</button>` : ''}
+            <button type="button" class="ceo-pv-badge dops-ho-ah-toggle dops-ho-ovb-toggle${hoOvernightOn ? ' is-active' : ''}" id="dopsHoOvernightBtn" data-ho-toggle-overnight="1" data-no-i18n="1" aria-pressed="${hoOvernightOn ? 'true' : 'false'}" data-ui-tip="Switch to Yesterday Post-Shift Evening + Today Pre-Shift Morning Overnight Bridge">${esc(hoOvernightLabel)}</button>
           </div>
           <div class="ceo-pv-sub" data-no-i18n="1">${esc(sum.windowSubtitle)}</div>
         </div>
@@ -13613,6 +13645,22 @@
         e.preventDefault();
         const st = (_ctx && _ctx.STATE) || (typeof window !== 'undefined' && window.MFG_ENTERPRISE && window.MFG_ENTERPRISE.STATE) || null;
         if (st) st.dailyOpsIncludeAfterHours = st.dailyOpsIncludeAfterHours === false;
+        if (_ctx && typeof _ctx.renderApp === 'function') _ctx.renderApp();
+        else if (typeof window !== 'undefined' && window.MFG_ENTERPRISE && typeof window.MFG_ENTERPRISE.safeRender === 'function') window.MFG_ENTERPRISE.safeRender();
+        else openDailyHandoverPopover(_chatState.handoverPopoverAnchor);
+      });
+    }
+
+    const hoOvbBtn = pop.querySelector('[data-ho-toggle-overnight]');
+    if (hoOvbBtn) {
+      hoOvbBtn.addEventListener('click', e => {
+        e.preventDefault();
+        const st = (_ctx && _ctx.STATE) || (typeof window !== 'undefined' && window.MFG_ENTERPRISE && window.MFG_ENTERPRISE.STATE) || null;
+        if (st) {
+          const nextOn = !st.dailyOpsOvernightBridge;
+          st.dailyOpsOvernightBridge = nextOn;
+          if (nextOn) st.dailyOpsShiftScope = 'off_hours';
+        }
         if (_ctx && typeof _ctx.renderApp === 'function') _ctx.renderApp();
         else if (typeof window !== 'undefined' && window.MFG_ENTERPRISE && typeof window.MFG_ENTERPRISE.safeRender === 'function') window.MFG_ENTERPRISE.safeRender();
         else openDailyHandoverPopover(_chatState.handoverPopoverAnchor);
@@ -13910,6 +13958,7 @@
         company: (opts && (opts.company || opts.scopeKey)) || curState.company || '',
         targetDate: (opts && (opts.targetDate || opts.date)) || curState.dailyOpsDate || '',
         shiftScope: (opts && opts.shiftScope) || 'all',
+        overnightBridge: false,
         includeAfterHours: opts.includeAfterHours != null ? opts.includeAfterHours : curState.dailyOpsIncludeAfterHours
       })
       : null;
@@ -14762,6 +14811,11 @@
       periodLabel: sanitizePageGuideText(snap.periodLabel),
       asOfDate: snap.asOfDate,
       rlsClamped: Boolean(snap.rlsClamped),
+      shiftScope: snap.shiftScope || 'all',
+      overnightBridge: Boolean(snap.overnightBridge),
+      overnightWindowLabel: snap.overnightWindowLabel || '',
+      ghostNightFlaggedCount: Number(snap.ghostNightFlaggedCount || 0),
+      nightCashNeedsAttention: Boolean(snap.nightCashNeedsAttention),
       restricted: Boolean(snap.restricted),
       canViewBooks: Boolean(snap.canViewBooks),
       canExp: Boolean(snap.canExp),
@@ -16505,6 +16559,11 @@
       draftLang: dLang,
       restricted: Boolean(snap.restricted),
       rlsClamped: Boolean(snap.rlsClamped),
+      shiftScope: snap.shiftScope || 'all',
+      overnightBridge: Boolean(snap.overnightBridge),
+      overnightWindowLabel: snap.overnightWindowLabel || '',
+      ghostNightFlaggedCount: Number(snap.ghostNightFlaggedCount || 0),
+      nightCashNeedsAttention: Boolean(snap.nightCashNeedsAttention),
       canViewBooks: Boolean(snap.canViewBooks),
       canEditAlerts: Boolean(snap.canEditAlerts),
       hasActiveGuardrail: Boolean(snap.hasActiveGuardrail),
@@ -17735,6 +17794,11 @@
       periodLabel: pickLoc(snap.periodEn || snap.periodLabel, snap.periodAr, snap.periodFr),
       asOfDate: snap.asOfDate,
       rlsClamped: Boolean(snap.rlsClamped),
+      shiftScope: snap.shiftScope || 'all',
+      overnightBridge: Boolean(snap.overnightBridge),
+      overnightWindowLabel: snap.overnightWindowLabel || '',
+      ghostNightFlaggedCount: Number(snap.ghostNightFlaggedCount || 0),
+      nightCashNeedsAttention: Boolean(snap.nightCashNeedsAttention),
       restricted: Boolean(snap.restricted),
       booksRedacted: Boolean(snap.booksRedacted),
       canViewBooks: Boolean(snap.canViewBooks),
@@ -20402,6 +20466,11 @@
       periodLabel: sanitizeTreasuryForecastText(snap.periodLabel),
       asOfDate: snap.asOfDate,
       rlsClamped: Boolean(snap.rlsClamped),
+      shiftScope: snap.shiftScope || 'all',
+      overnightBridge: Boolean(snap.overnightBridge),
+      overnightWindowLabel: snap.overnightWindowLabel || '',
+      ghostNightFlaggedCount: Number(snap.ghostNightFlaggedCount || 0),
+      nightCashNeedsAttention: Boolean(snap.nightCashNeedsAttention),
       restricted: Boolean(snap.restricted),
       booksRedacted: Boolean(snap.booksRedacted),
       canViewBooks: Boolean(snap.canViewBooks),
@@ -22004,6 +22073,11 @@
       periodLabel: sanitizeInventoryOptimizerText(snap.periodLabel),
       asOfDate: snap.asOfDate,
       rlsClamped: Boolean(snap.rlsClamped),
+      shiftScope: snap.shiftScope || 'all',
+      overnightBridge: Boolean(snap.overnightBridge),
+      overnightWindowLabel: snap.overnightWindowLabel || '',
+      ghostNightFlaggedCount: Number(snap.ghostNightFlaggedCount || 0),
+      nightCashNeedsAttention: Boolean(snap.nightCashNeedsAttention),
       restricted: Boolean(snap.restricted),
       booksRedacted: Boolean(snap.booksRedacted),
       canViewBooks: Boolean(snap.canViewBooks),

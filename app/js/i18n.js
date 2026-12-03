@@ -18138,7 +18138,46 @@
       "✕ Show All Extended Entries": "✕ عرض جميع القيود الموسّعة",
       "🔒 Price Agreement": "🔒 اتفاقية السعر",
       "🔒 Supervisor Only": "🔒 للمشرف فقط",
-      "Agreed / Priced": "متفق عليه / مسعّر"
+      "Agreed / Priced": "متفق عليه / مسعّر",
+      "+ Log Load": "+ تسجيل نقلة",
+      "Below Rate:": "دون السعر المتفق عليه:",
+      "Cash Handed Over": "تم تسليم النقد",
+      "Combine Yesterday Post-Shift Evening with Today Pre-Shift Morning into one continuous overnight handover view": "دمج مناوبة مساء الأمس بعد الدوام مع صباح اليوم قبل الدوام في عرض تسليم ليلي متصل",
+      "Crushed Gravel": "حصى مكسر",
+      "Daily Ops Off-Hours & AI Sentinels": "العمليات اليومية خارج الدوام والمراقبة الذكية",
+      "Duration": "المدة",
+      "Ghost Night": "ليلي بلا قسيمة",
+      "Ghost Night Exits:": "رحلات ليلية بلا قسيمة:",
+      "Handed Over": "تم التسليم",
+      "Location · Status": "الموقع · الحالة",
+      "Minimum Off-Hours Excursion Duration": "الحد الأدنى لمدة الرحلة خارج الدوام",
+      "Morning Batch-Entry Grace Cutoff Hour (Beirut)": "ساعة مهلة الإدخال الصباحي بتوقيت بيروت",
+      "Morning Grace": "مهلة صباحية",
+      "Nearest Pin": "أقرب موقع",
+      "Night Cash Pending": "نقد ليلي بانتظار التأكيد",
+      "Night Cash:": "النقد الليلي:",
+      "Night cash handover mark requires a single company and valid date.": "يتطلب تأكيد تسليم النقد الليلي شركة واحدة وتاريخاً صالحاً.",
+      "OFF-HOURS UNBILLED TRUCK EXITS (PAST 11:00 AM CUTOFF)": "رحلات الشاحنات خارج الدوام غير المفوترة (بعد 11:00 صباحاً)",
+      "Off-Hours Risk and Control Strip": "شريط مخاطر وضوابط خارج الدوام",
+      "Off-Hours Unbilled GPS Exits": "رحلات GPS خارج الدوام غير المفوترة",
+      "Off-Hours Unbilled Truck Exit Watchdog": "مراقب رحلات الشاحنات الليلية غير المفوترة (GPS)",
+      "Off-hours cash at gate remains unverified after 10:00 AM Beirut. Click to review and mark handed over.": "النقد الليلي عند البوابة بانتظار التأكيد بعد 10:00 صباحاً بتوقيت بيروت. انقر للمراجعة وتأكيد التسليم.",
+      "Only a supervisor can undo or alter a verified night cash handover mark.": "فقط المشرف يمكنه إلغاء أو تعديل تأكيد تسليم النقد الليلي.",
+      "Only a supervisor or finance seat can mark night cash as handed over.": "فقط المشرف أو المحاسب يمكنه تأكيد تسليم النقد الليلي.",
+      "Open Daily Ops": "فتح العمليات اليومية",
+      "Overnight Bridge (PM + AM)": "جسر المناوبة الليلية (مساء + صباح)",
+      "Past 11:00 AM": "بعد 11:00 صباحاً",
+      "Prior Night Cash": "نقد الليلة السابقة",
+      "Quarries": "المقالع",
+      "Raw Haul": "نقل المواد الأولية",
+      "Re-verify Cash": "إعادة تأكيد النقد",
+      "Switch to Yesterday Post-Shift Evening + Today Pre-Shift Morning Overnight Bridge": "التبديل إلى جسر المناوبة الليلية (مساء الأمس بعد الدوام + صباح اليوم قبل الدوام)",
+      "Ticket Match Tolerance Window (+/-)": "نافذة مطابقة القسائم (+/- ساعة)",
+      "Unit · Date & Time": "الآلية · التاريخ والوقت",
+      "Unpinned Corridor": "مسار غير مثبت",
+      "Unpriced Night:": "ليلي غير مسعّر:",
+      "Zero-Staff Loads:": "نقلات بلا دوام مسجل:",
+      "hr": "س"
     },
     fr: {
       "#1 Cheapest": "#1 Moins cher",
@@ -32215,7 +32254,7 @@
       "Send Order via WhatsApp": "Envoyer via WhatsApp",
       "Send Remittance via WhatsApp": "Envoyer l'avis via WhatsApp",
       "Send Sweep via WhatsApp": "Envoyer via WhatsApp",
-      "Send Test Push": "Envoyer un push test",
+      "Send Test Push": "Tester l'alerte",
       "Send Test Push Notification": "Envoyer une notification push test",
       "Send WhatsApp Notice": "Envoyer un avis WhatsApp",
       "Send a WhatsApp message with a secure link for the renewed document photos": "Envoyer un message WhatsApp avec un lien sécurisé pour les photos du document renouvelé",
@@ -36258,7 +36297,46 @@
       "✕ Show All Extended Entries": "✕ Afficher toutes les écritures étendues",
       "🔒 Price Agreement": "🔒 Accord tarifaire",
       "🔒 Supervisor Only": "🔒 Superviseur uniquement",
-      "Agreed / Priced": "Convenu / Valorisé"
+      "Agreed / Priced": "Convenu / Valorisé",
+      "+ Log Load": "+ Saisir bon",
+      "Below Rate:": "Sous tarif :",
+      "Cash Handed Over": "Espèces remises",
+      "Combine Yesterday Post-Shift Evening with Today Pre-Shift Morning into one continuous overnight handover view": "Combiner soirée d hier post-équipe et matin d aujourd hui pré-équipe en une vue de passation continue",
+      "Crushed Gravel": "Gravier concassé",
+      "Daily Ops Off-Hours & AI Sentinels": "Opérations hors horaires & Sentinelles IA",
+      "Duration": "Durée",
+      "Ghost Night": "Sorties nocturnes sans bon",
+      "Ghost Night Exits:": "Sorties nuit sans bon :",
+      "Handed Over": "Remises",
+      "Location · Status": "Lieu · Statut",
+      "Minimum Off-Hours Excursion Duration": "Durée minimale de sortie hors horaires",
+      "Morning Batch-Entry Grace Cutoff Hour (Beirut)": "Heure limite de grâce saisie matin (Beyrouth)",
+      "Morning Grace": "Grâce matin",
+      "Nearest Pin": "Point proche",
+      "Night Cash Pending": "Espèces nuit en attente",
+      "Night Cash:": "Espèces nuit :",
+      "Night cash handover mark requires a single company and valid date.": "La validation des espèces nuit exige une seule société et une date valide.",
+      "OFF-HOURS UNBILLED TRUCK EXITS (PAST 11:00 AM CUTOFF)": "SORTIES CAMIONS HORS HORAIRES NON FACTURÉES (APRÈS 11H00)",
+      "Off-Hours Risk and Control Strip": "Bandeau risques et contrôles hors horaires",
+      "Off-Hours Unbilled GPS Exits": "Sorties GPS hors horaires non facturées",
+      "Off-Hours Unbilled Truck Exit Watchdog": "Veille sorties GPS nocturnes non facturées",
+      "Off-hours cash at gate remains unverified after 10:00 AM Beirut. Click to review and mark handed over.": "Les espèces de nuit au portail restent non vérifiées après 10h00 Beyrouth. Cliquer pour vérifier et valider.",
+      "Only a supervisor can undo or alter a verified night cash handover mark.": "Seul un superviseur peut annuler ou modifier une remise d espèces vérifiée.",
+      "Only a supervisor or finance seat can mark night cash as handed over.": "Seul un superviseur ou comptable peut valider la remise des espèces nuit.",
+      "Open Daily Ops": "Ouvrir Opérations du jour",
+      "Overnight Bridge (PM + AM)": "Passerelle nuit (Soir + Matin)",
+      "Past 11:00 AM": "Après 11h00",
+      "Prior Night Cash": "Espèces nuit précédente",
+      "Quarries": "Carrières",
+      "Raw Haul": "Transport matières",
+      "Re-verify Cash": "Re-vérifier espèces",
+      "Switch to Yesterday Post-Shift Evening + Today Pre-Shift Morning Overnight Bridge": "Basculer vers la passerelle nuit (soirée d hier + matinée d aujourd hui)",
+      "Ticket Match Tolerance Window (+/-)": "Fenêtre de rapprochement des bons (+/- h)",
+      "Unit · Date & Time": "Unité · Date & heure",
+      "Unpinned Corridor": "Corridor non géolocalisé",
+      "Unpriced Night:": "Nuit non chiffrée :",
+      "Zero-Staff Loads:": "Chargements sans présence :",
+      "hr": "h"
     }
   };
 
@@ -39537,6 +39615,114 @@
       return lang === 'ar'
         ? `${m[1]} زيارة · متوسط ${m[2]} د`
         : `${m[1]} visites · moy. ${m[2]} min`;
+    }
+    m = trimmed.match(/^Mark Cash Handed Over \(([^)]+)\)$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `تأكيد تسليم النقد (${m[1]})`
+        : `Marquer espèces remises (${m[1]})`;
+    }
+    m = trimmed.match(/^Handover Unverified \(([^)]+)\)$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `التسليم غير مؤكد (${m[1]})`
+        : `Remise non vérifiée (${m[1]})`;
+    }
+    m = trimmed.match(/^Pending (\$[\d,.]+|[\d,.]+\s*LL)$/i);
+    if (m) {
+      return lang === 'ar' ? `معلق ${m[1]}` : `En attente ${m[1]}`;
+    }
+    m = trimmed.match(/^(\+?(?:\$[\d,.]+|[\d,.]+\s*LL)) Added Since Check$/i);
+    if (m) {
+      return lang === 'ar' ? `${m[1]} إضافي منذ التحقق` : `${m[1]} ajoutés depuis contrôle`;
+    }
+    m = trimmed.match(/^(\+?(?:\$[\d,.]+|[\d,.]+\s*LL)) Added$/i);
+    if (m) {
+      return lang === 'ar' ? `${m[1]} إضافي` : `${m[1]} ajoutés`;
+    }
+    m = trimmed.match(/^Overnight Bridge:\s*(.+?)\s+PM\s*\+\s*(.+?)\s+AM$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `جسر المناوبة الليلية: ${m[1]} مساءً + ${m[2]} صباحاً`
+        : `Passerelle nuit : ${m[1]} soir + ${m[2]} matin`;
+    }
+    m = trimmed.match(/^Off-Hours GPS Exits Without Matched Ticket \((.+)\)$/i);
+    if (m) {
+      const inner = translateCore(m[1].trim(), lang, depth + 1);
+      return lang === 'ar'
+        ? `رحلات GPS خارج الدوام دون قسيمة مطابقة (${inner || m[1]})`
+        : `Sorties GPS hors horaires sans bon apparié (${inner || m[1]})`;
+    }
+    m = trimmed.match(/^([\d,]+) flagged(?:\s*·\s*([\d,]+) awaiting (.+?) cutoff)?$/i);
+    if (m) {
+      if (m[2]) {
+        return lang === 'ar'
+          ? `${m[1]} مرصودة · ${m[2]} بانتظار مهلة ${m[3]}`
+          : `${m[1]} signalée(s) · ${m[2]} en attente du seuil ${m[3]}`;
+      }
+      return lang === 'ar' ? `${m[1]} مرصودة` : `${m[1]} signalée(s)`;
+    }
+    m = trimmed.match(/^\(\+([\d,]+) grace\)$/i);
+    if (m) {
+      return lang === 'ar' ? `(+${m[1]} ضمن المهلة)` : `(+${m[1]} en grâce)`;
+    }
+    m = trimmed.match(/^([\d,]+) UNBILLED$/i);
+    if (m) {
+      return lang === 'ar' ? `${m[1]} غير مفوترة` : `${m[1]} NON FACTURÉES`;
+    }
+    m = trimmed.match(/^([\d,]+) IN GRACE$/i);
+    if (m) {
+      return lang === 'ar' ? `${m[1]} ضمن المهلة` : `${m[1]} EN GRÂCE`;
+    }
+    m = trimmed.match(/^Verified by (.+)$/i);
+    if (m) {
+      return lang === 'ar' ? `تم التأكيد بواسطة ${m[1]}` : `Vérifié par ${m[1]}`;
+    }
+    m = trimmed.match(/^·\s*Raw Haul$/i);
+    if (m) {
+      return lang === 'ar' ? '· نقل المواد الأولية' : '· Transport matières';
+    }
+    m = trimmed.match(/^Includes\s+([\d,]+)\s+Sales\s+&\s+([\d,]+)\s+Raw\s+tickets?\s+from\s+(.+?)\s+logged via Yesterday's After-Hours after accountants left$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `يشمل ${m[1]} مبيعات و ${m[2]} مشتريات مواد من ${m[3]} المسجلة بعد دوام المحاسبين`
+        : `Inclut ${m[1]} ventes et ${m[2]} achats matières du ${m[3]} saisis après heures`;
+    }
+    m = trimmed.match(/^Prior night off-hours cash remains unverified after 10:00 AM Beirut\. Click to open (.+?) Off-Hours\.$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `النقد الليلي لليوم السابق ما زال غير مؤكد بعد 10:00 صباحاً بتوقيت بيروت. انقر لفتح خارج دوام ${m[1]}.`
+        : `Espèces de la nuit précédente non vérifiées après 10h00 Beyrouth. Cliquer pour ouvrir hors horaires ${m[1]}.`;
+    }
+    m = trimmed.match(/^([\d,]+)\s+tracked fleet units? inspected \(([\d,]+)\s+off-hours exits?\):\s*0 unbilled off-hours exits\.$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `تم فحص ${m[1]} وحدة أسطول متتبعة (${m[2]} رحلة خارج الدوام): 0 رحلات غير مفوترة خارج الدوام.`
+        : `${m[1]} unité(s) suivie(s) inspectée(s) (${m[2]} sortie(s) hors horaires) : 0 sortie hors horaires non facturée.`;
+    }
+    m = trimmed.match(/^([\d,]+)\s+morning-grace off-hours exits? awaiting (.+?) batch entry \(([\d,]+)\s+total off-hours exits? across ([\d,]+)\s+tracked units?\)\.$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `${m[1]} رحلة خارج الدوام ضمن مهلة الصباح بانتظار الإدخال حتى ${m[2]} (${m[3]} إجمالي الرحلات خارج الدوام عبر ${m[4]} وحدة متتبعة).`
+        : `${m[1]} sortie(s) hors horaires en grâce matinale avant saisie groupée de ${m[2]} (${m[3]} sortie(s) hors horaires sur ${m[4]} unité(s) suivie(s)).`;
+    }
+    m = trimmed.match(/^([\d,]+)\s+unmatched off-hours GPS exits? past (.+?) Beirut cutoff \(([\d,]+)\s+tracked units?\)\.\s*Lead unit:\s*(.+)\.$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `${m[1]} رحلة GPS خارج الدوام دون مطابقة بعد مهلة ${m[2]} بتوقيت بيروت (${m[3]} وحدة متتبعة). الوحدة المتصدرة: ${m[4]}.`
+        : `${m[1]} sortie(s) GPS hors horaires sans bon après le seuil de ${m[2]} Beyrouth (${m[3]} unité(s) suivie(s)). Unité principale : ${m[4]}.`;
+    }
+    m = trimmed.match(/^Tracked GPS fleet exits during Off-Hours past (.+?) cutoff with no paired load ticket$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `رحلات أسطول GPS خارج الدوام بعد مهلة ${m[1]} دون قسيمة نقلة مقترنة`
+        : `Sorties flotte GPS hors horaires après ${m[1]} sans bon de chargement apparié`;
+    }
+    m = trimmed.match(/^Min trip >=\s*([\d,]+)m\s*·\s*Match \+\/-\s*([\d,]+)h\s*·\s*Cutoff\s*(.+)$/i);
+    if (m) {
+      return lang === 'ar'
+        ? `أدنى رحلة >= ${m[1]} د · مطابقة +/-${m[2]} س · مهلة ${m[3]}`
+        : `Trajet min >= ${m[1]}m · Rapprochement +/-${m[2]}h · Seuil ${m[3]}`;
     }
     m = trimmed.match(/^(Decrease|Increase)\s+(.+)$/i);
     if (m && depth < 3) {

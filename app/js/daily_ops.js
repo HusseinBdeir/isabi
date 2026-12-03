@@ -1098,7 +1098,57 @@
     const yestDate = shiftIsoDays(targetDate, -1);
     const includeAh = STATE.dailyOpsIncludeAfterHours !== false;
     const shiftScope = normalizeShiftScope(STATE.dailyOpsShiftScope);
+    const overnightBridge = Boolean(shiftScope === 'off_hours' && STATE.dailyOpsOvernightBridge);
     const fxRate = Number((ctx.getLbpFxRate ? ctx.getLbpFxRate(targetDate) : 89500) || 89500);
+
+    const extractRecClockMin = r => {
+      if (!r || typeof r !== 'object') return null;
+      const raw = String(r.time || r.shift_time || r.in_time || r.out_time || r.created_time || '').trim();
+      let hm = /^([01]?\d|2[0-3]):([0-5]\d)/.exec(raw);
+      if (!hm) {
+        const ts = String(r.timestamp || r.created_at || '');
+        const mTs = /T([01]?\d|2[0-3]):([0-5]\d)/.exec(ts);
+        if (mTs) hm = mTs;
+      }
+      return hm ? (Number(hm[1]) * 60 + Number(hm[2])) : null;
+    };
+    const isBridgePmRec = (r, legDate) => {
+      if (!r) return false;
+      if (isAfterHoursTicket(r)) return true;
+      const min = extractRecClockMin(r);
+      if (min == null) return false;
+      const win = resolveDopsDaytimeWindow(ctx, r.company || 'WTC', legDate);
+      return min >= win.endMin;
+    };
+    const isBridgeAmRec = (r, legDate) => {
+      if (!r) return false;
+      const min = extractRecClockMin(r);
+      if (min == null) return false;
+      const win = resolveDopsDaytimeWindow(ctx, r.company || 'WTC', legDate);
+      return min < win.startMin;
+    };
+    const dedupeByRecId = (arr, tag = 'r') => {
+      const seen = new Set();
+      const out = [];
+      for (let i = 0; i < (arr || []).length; i++) {
+        const r = arr[i];
+        if (!r) continue;
+        const k = r.id ? `${tag}:${r.id}` : `${tag}:i:${i}:${txDateOf(r) || ''}:${r.time || ''}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(r);
+      }
+      return out;
+    };
+    const pickScopedBucket = (byDateMap, tag, filterFn) => {
+      if (overnightBridge) {
+        const pm = (byDateMap.get(yestDate) || []).filter(r => isBridgePmRec(r, yestDate));
+        const am = (byDateMap.get(targetDate) || []).filter(r => isBridgeAmRec(r, targetDate));
+        return dedupeByRecId(pm.concat(am), tag);
+      }
+      const list = byDateMap.get(targetDate) || [];
+      return filterFn ? list.filter(filterFn) : list;
+    };
 
     const daySales = idx.salesByDate.get(targetDate) || [];
     const ahSalesAll = (idx.salesByDate.get(yestDate) || []).filter(isAfterHoursTicket);
@@ -1129,12 +1179,32 @@
       return shiftScope === 'off_hours' ? off : !off;
     };
 
-    const effSales = effSalesAll.filter(keepDispatch);
-    const effRaw = effRawAll.filter(keepDispatch);
-    const daySalesScoped = daySales.filter(r => shiftScope === 'all' ? true : (shiftScope === 'off_hours' ? isNightDispatchRow(r, targetDate) : !isNightDispatchRow(r, targetDate)));
-    const dayRawScoped = dayRaw.filter(r => shiftScope === 'all' ? true : (shiftScope === 'off_hours' ? isNightDispatchRow(r, targetDate) : !isNightDispatchRow(r, targetDate)));
-    const ahSalesScoped = effSales.filter(s => ahIdSet.has(s.id));
-    const ahRawScoped = effRaw.filter(r => ahIdSet.has(r.id));
+    const effSales = overnightBridge
+      ? dedupeByRecId(
+          (idx.salesByDate.get(yestDate) || []).filter(r => isBridgePmRec(r, yestDate))
+            .concat((idx.salesByDate.get(targetDate) || []).filter(r => isBridgeAmRec(r, targetDate))),
+          'sales'
+        )
+      : effSalesAll.filter(keepDispatch);
+    const effRaw = overnightBridge
+      ? dedupeByRecId(
+          (idx.rawByDate.get(yestDate) || []).filter(r => isBridgePmRec(r, yestDate))
+            .concat((idx.rawByDate.get(targetDate) || []).filter(r => isBridgeAmRec(r, targetDate))),
+          'raw'
+        )
+      : effRawAll.filter(keepDispatch);
+    const daySalesScoped = overnightBridge
+      ? (idx.salesByDate.get(targetDate) || []).filter(r => isBridgeAmRec(r, targetDate))
+      : daySales.filter(r => shiftScope === 'all' ? true : (shiftScope === 'off_hours' ? isNightDispatchRow(r, targetDate) : !isNightDispatchRow(r, targetDate)));
+    const dayRawScoped = overnightBridge
+      ? (idx.rawByDate.get(targetDate) || []).filter(r => isBridgeAmRec(r, targetDate))
+      : dayRaw.filter(r => shiftScope === 'all' ? true : (shiftScope === 'off_hours' ? isNightDispatchRow(r, targetDate) : !isNightDispatchRow(r, targetDate)));
+    const ahSalesScoped = overnightBridge
+      ? (idx.salesByDate.get(yestDate) || []).filter(s => isBridgePmRec(s, yestDate) && ahIdSet.has(s.id))
+      : effSales.filter(s => ahIdSet.has(s.id));
+    const ahRawScoped = overnightBridge
+      ? (idx.rawByDate.get(yestDate) || []).filter(r => isBridgePmRec(r, yestDate) && ahIdSet.has(r.id))
+      : effRaw.filter(r => ahIdSet.has(r.id));
 
     const salesSum = summarizeSalesList(ctx, effSales, targetDate);
     const salesTodayOnly = summarizeSalesList(ctx, daySalesScoped, targetDate);
@@ -1158,7 +1228,7 @@
     const dayPriceRules = shiftScope === 'off_hours' ? [] : (idx.priceRulesByDate.get(targetDate) || []);
     const dayCreditTerms = shiftScope === 'off_hours' ? [] : (idx.creditTermsByDate.get(targetDate) || []);
     const dayOtRates = shiftScope === 'off_hours' ? [] : (idx.otRatesByDate.get(targetDate) || []);
-    const dayVatInvoices = (idx.vatInvByDate.get(targetDate) || []).filter(keepScopedRec);
+    const dayVatInvoices = pickScopedBucket(idx.vatInvByDate, 'vat_inv', keepScopedRec);
     const dayJvDists = shiftScope === 'off_hours' ? [] : (idx.jvDistByDate.get(targetDate) || []);
     const dayFxRates = shiftScope === 'off_hours' ? [] : (idx.fxRateByDate.get(targetDate) || []);
     const dayVatRates = shiftScope === 'off_hours' ? [] : (idx.vatRateByDate.get(targetDate) || []);
@@ -1337,12 +1407,13 @@
     const newPoliciesCount = dayPriceRules.length + dayCreditTerms.length + dayOtRates.length;
 
     // ---- 2. EXPENSES, SPARE PARTS & WAREHOUSE MOVEMENTS ----
-    const dayExpsAll = idx.expByDate.get(targetDate) || [];
-    const dayExps = dayExpsAll.filter(keepScopedRec);
+    const dayExps = pickScopedBucket(idx.expByDate, 'expenses', keepScopedRec);
     const keptExpIdSet = new Set(dayExps.map(x => String(x.id || '')));
-    const dayExpItemsAll = idx.expItemsByDate.get(targetDate) || [];
-    const dayExpItems = shiftScope === 'all' ? dayExpItemsAll : dayExpItemsAll.filter(it => keptExpIdSet.has(String(it.expense_id || '')));
-    const dayWhMoves = (idx.whByDate.get(targetDate) || []).filter(keepScopedRec);
+    const dayExpItemsAll = overnightBridge
+      ? dedupeByRecId((idx.expItemsByDate.get(yestDate) || []).concat(idx.expItemsByDate.get(targetDate) || []), 'exp_it')
+      : (idx.expItemsByDate.get(targetDate) || []);
+    const dayExpItems = (shiftScope === 'all' && !overnightBridge) ? dayExpItemsAll : dayExpItemsAll.filter(it => keptExpIdSet.has(String(it.expense_id || '')));
+    const dayWhMoves = pickScopedBucket(idx.whByDate, 'wh_moves', keepScopedRec);
     const expItemsByBill = new Map();
     for (let i = 0; i < dayExpItems.length; i++) {
       const it = dayExpItems[i];
@@ -1448,8 +1519,7 @@
     });
 
     // ---- 3. TREASURY: AR, AP, SALARIES, EXTERNAL TRANSACTIONS, FX CONVERSIONS & LOANS ----
-    const dayRcptsAll = idx.rcptByDate.get(targetDate) || [];
-    const dayRcpts = dayRcptsAll.filter(keepScopedRec);
+    const dayRcpts = pickScopedBucket(idx.rcptByDate, 'receipts', keepScopedRec);
     let arCollected = 0, arDiscUsd = 0, arRcptCount = 0;
     for (let i = 0; i < dayRcpts.length; i++) {
       const r = dayRcpts[i];
@@ -1462,8 +1532,7 @@
     arCollected = round2(arCollected);
     arDiscUsd = round2(arDiscUsd);
 
-    const daySetsAll = idx.setByDate.get(targetDate) || [];
-    const daySets = daySetsAll.filter(keepScopedRec);
+    const daySets = pickScopedBucket(idx.setByDate, 'settlements', keepScopedRec);
     let apPaid = 0, apDiscUsd = 0, apSetCount = 0;
     for (let i = 0; i < daySets.length; i++) {
       const sp = daySets[i];
@@ -1476,8 +1545,7 @@
     apPaid = round2(apPaid);
     apDiscUsd = round2(apDiscUsd);
 
-    const daySalsAll = idx.salByDate.get(targetDate) || [];
-    const daySals = daySalsAll.filter(keepScopedRec);
+    const daySals = pickScopedBucket(idx.salByDate, 'salaries', keepScopedRec);
     let salariesPaid = 0, salariesLbp = 0;
     for (let i = 0; i < daySals.length; i++) {
       const s = daySals[i];
@@ -1488,8 +1556,7 @@
     salariesPaid = round2(salariesPaid);
 
     // External Movements (Inflow vs Outflow, USD + LBP, Counterparties & Notes)
-    const dayExtsAll = idx.extByDate.get(targetDate) || [];
-    const dayExts = dayExtsAll.filter(keepScopedRec);
+    const dayExts = pickScopedBucket(idx.extByDate, 'ext_moves', keepScopedRec);
     let extInUsd = 0, extInLbp = 0, extInEq = 0, extInCount = 0;
     let extOutUsd = 0, extOutLbp = 0, extOutEq = 0, extOutCount = 0;
     const extItems = [];
@@ -1534,8 +1601,7 @@
     extItems.sort((a, b) => b.eqAmt - a.eqAmt);
 
     // FX Conversions (USD to LBP & LBP to USD)
-    const dayConvsAll = idx.convByDate.get(targetDate) || [];
-    const dayConvs = dayConvsAll.filter(keepScopedRec);
+    const dayConvs = pickScopedBucket(idx.convByDate, 'conversions', keepScopedRec);
     let u2lCount = 0, u2lUsd = 0, u2lLbp = 0;
     let l2uCount = 0, l2uUsd = 0, l2uLbp = 0;
     const convItems = [];
@@ -1569,10 +1635,8 @@
     const avgConvRate = totConvUsd > 0 && totConvLbp > 0 ? Math.round(totConvLbp / totConvUsd) : Math.round(fxRate);
 
     // Loans Opened Today & Loan Settlements Today
-    const dayLoansAll = idx.loanByDate.get(targetDate) || [];
-    const dayLoanSetsAll = idx.loanSetByDate.get(targetDate) || [];
-    const dayLoans = dayLoansAll.filter(keepScopedRec);
-    const dayLoanSets = dayLoanSetsAll.filter(keepScopedRec);
+    const dayLoans = pickScopedBucket(idx.loanByDate, 'loans', keepScopedRec);
+    const dayLoanSets = pickScopedBucket(idx.loanSetByDate, 'loan_sets', keepScopedRec);
     let loanInEq = 0, loanOutEq = 0;
     const loanEvents = [];
     dayLoans.forEach(ln => {
@@ -1641,29 +1705,29 @@
     const tillIsDated = Boolean(datedTill ? datedTill.isDated : (targetDate && ctx.todayISO && targetDate < ctx.todayISO()));
 
     // ---- 4. PLANT, DIESEL, MAINTENANCE, ONBOARDING & WORKFORCE ----
-    const dayFuelsAll = idx.fuelByDate.get(targetDate) || [];
-    const dayFuels = dayFuelsAll.filter(keepScopedRec);
-    const dayMalfs = (idx.malfByDate.get(targetDate) || []).filter(keepScopedRec);
-    const dayDefects = (idx.defByDate.get(targetDate) || []).filter(keepScopedRec);
-    const dayRepairs = (idx.repByDate.get(targetDate) || []).filter(keepScopedRec);
-    const dayOilLogs = (idx.oilByDate.get(targetDate) || []).filter(keepScopedRec);
-    const dayPartMoves = (idx.partByDate.get(targetDate) || []).filter(keepScopedRec);
-    const dayCoEquip = shiftScope === 'off_hours' ? [] : (idx.coEqByDate.get(targetDate) || []);
-    const dayAdjWins = shiftScope === 'off_hours' ? [] : (idx.adjWinByDate.get(targetDate) || []);
-    const dayEmps = shiftScope === 'off_hours' ? [] : (idx.empByDate.get(targetDate) || []);
-    const dayLogAllows = shiftScope === 'off_hours' ? [] : (idx.logAllowByDate.get(targetDate) || []);
-    const dayFlEntries = shiftScope === 'off_hours' ? [] : (idx.flEntryByDate.get(targetDate) || []);
-    const dayFlPays = (idx.flPayByDate.get(targetDate) || []).filter(keepScopedRec);
-    const untimedHiddenCount = shiftScope === 'off_hours'
-      ? (dayExpsAll.length - dayExps.length)
-        + (dayRcptsAll.length - dayRcpts.length)
-        + (daySetsAll.length - daySets.length)
-        + (daySalsAll.length - daySals.length)
-        + (dayExtsAll.length - dayExts.length)
-        + (dayConvsAll.length - dayConvs.length)
-        + (dayLoansAll.length - dayLoans.length)
-        + (dayLoanSetsAll.length - dayLoanSets.length)
-        + (dayFuelsAll.length - dayFuels.length)
+    const dayFuels = pickScopedBucket(idx.fuelByDate, 'fuel', keepScopedRec);
+    const dayMalfs = pickScopedBucket(idx.malfByDate, 'malf', keepScopedRec);
+    const dayDefects = pickScopedBucket(idx.defByDate, 'defects', keepScopedRec);
+    const dayRepairs = pickScopedBucket(idx.repByDate, 'repairs', keepScopedRec);
+    const dayOilLogs = pickScopedBucket(idx.oilByDate, 'oil_logs', keepScopedRec);
+    const dayPartMoves = pickScopedBucket(idx.partByDate, 'part_moves', keepScopedRec);
+    const dayCoEquip = (shiftScope === 'off_hours' || overnightBridge) ? [] : (idx.coEqByDate.get(targetDate) || []);
+    const dayAdjWins = (shiftScope === 'off_hours' || overnightBridge) ? [] : (idx.adjWinByDate.get(targetDate) || []);
+    const dayEmps = (shiftScope === 'off_hours' || overnightBridge) ? [] : (idx.empByDate.get(targetDate) || []);
+    const dayLogAllows = (shiftScope === 'off_hours' || overnightBridge) ? [] : (idx.logAllowByDate.get(targetDate) || []);
+    const dayFlEntries = (shiftScope === 'off_hours' || overnightBridge) ? [] : (idx.flEntryByDate.get(targetDate) || []);
+    const dayFlPays = pickScopedBucket(idx.flPayByDate, 'fl_pays', keepScopedRec);
+    const untimedHiddenCount = (shiftScope === 'off_hours' && !overnightBridge)
+      ? Math.max(0,
+        ((idx.expByDate.get(targetDate) || []).length - dayExps.length)
+        + ((idx.rcptByDate.get(targetDate) || []).length - dayRcpts.length)
+        + ((idx.setByDate.get(targetDate) || []).length - daySets.length)
+        + ((idx.salByDate.get(targetDate) || []).length - daySals.length)
+        + ((idx.extByDate.get(targetDate) || []).length - dayExts.length)
+        + ((idx.convByDate.get(targetDate) || []).length - dayConvs.length)
+        + ((idx.loanByDate.get(targetDate) || []).length - dayLoans.length)
+        + ((idx.loanSetByDate.get(targetDate) || []).length - dayLoanSets.length)
+        + ((idx.fuelByDate.get(targetDate) || []).length - dayFuels.length))
       : 0;
     const rawRegAdds = shiftScope === 'off_hours' ? [] : (idx.regAdditionsByDate.get(targetDate) || []);
     const seenStaffOnboard = new Map();
@@ -1746,7 +1810,18 @@
     dayMalfs.forEach(m => { malfNetL += Number(m.litres || 0); });
     malfNetL = round2(malfNetL);
 
-    const dayAtt = (idx.attByDate.get(targetDate) || []).filter(keepScopedAtt);
+    const dayAtt = overnightBridge
+      ? dedupeByRecId(
+          (idx.attByDate.get(yestDate) || []).filter(a => {
+            const isAbs = /absent|leave|off|sick/i.test(String((a && (a.status || a.type)) || '')) || Number((a && a.leave_days) || 0) > 0;
+            return !isAbs && isBridgePmRec(a, yestDate);
+          }).concat((idx.attByDate.get(targetDate) || []).filter(a => {
+            const isAbs = /absent|leave|off|sick/i.test(String((a && (a.status || a.type)) || '')) || Number((a && a.leave_days) || 0) > 0;
+            return !isAbs && isBridgeAmRec(a, targetDate);
+          })),
+          'att'
+        )
+      : (idx.attByDate.get(targetDate) || []).filter(keepScopedAtt);
     let attOtHours = 0, attOtPayUsd = 0, attOtStaffCount = 0, absentCount = 0, presentAttCount = 0;
     dayAtt.forEach(a => {
       const st = String(a.status || a.type || '').toLowerCase();
@@ -2757,6 +2832,108 @@
     const prevCalendarDate = shiftIsoDays(targetDate, -1);
     const nextCalendarDate = shiftIsoDays(targetDate, 1);
 
+    const s25Enabled = typeof ctx.isAlertRuleEnabled === 'function' ? ctx.isAlertRuleEnabled('S25') : true;
+    const ghostNightDigest = (s25Enabled && typeof window !== 'undefined' && window.MFG_TELEMATICS && typeof window.MFG_TELEMATICS.computeOffHoursGhostLoadDigest === 'function')
+      ? window.MFG_TELEMATICS.computeOffHoursGhostLoadDigest({
+          industry: 'Manufacturing',
+          companyScope: STATE.company,
+          dateIso: targetDate,
+          lookbackDays: 7
+        })
+      : { trackedUnitCount: 0, flaggedExits: [], flaggedCount: 0, pendingGraceExits: [], pendingGraceCount: 0, flaggedDatesCount: 0, graceHourStr: '11:00 AM', totalOffHoursExits: 0 };
+
+    const offHoursAttPool = overnightBridge
+      ? dayAtt
+      : (idx.attByDate.get(targetDate) || []).filter(a => {
+          const isAbs = /absent|leave|off|sick/i.test(String((a && (a.status || a.type)) || '')) || Number((a && a.leave_days) || 0) > 0;
+          return !isAbs && (Number((a && a.overtime_hours) || 0) > 0 || isRecordOffHours(ctx, a, targetDate));
+        });
+    const offHoursAttCoSet = new Set(offHoursAttPool.map(a => norm((a && a.company) || '')).filter(Boolean));
+    const zeroStaffTktIdSet = new Set();
+    let offHoursZeroStaffLoads = 0;
+    const offSalesPool = overnightBridge ? effSales : offHoursSalesList;
+    const offRawPool = overnightBridge ? effRaw : offHoursRawList;
+    offSalesPool.forEach(t => {
+      if (!t || ctx.ticketSign(t) !== 1) return;
+      const coK = norm(t.company || 'WTC');
+      if (!offHoursAttCoSet.has(coK)) {
+        offHoursZeroStaffLoads += 1;
+        if (t.id) zeroStaffTktIdSet.add(t.id);
+      }
+    });
+    offRawPool.forEach(r => {
+      if (!r) return;
+      const coK = norm(r.company || 'WTC');
+      if (!offHoursAttCoSet.has(coK)) {
+        offHoursZeroStaffLoads += 1;
+        if (r.id) zeroStaffTktIdSet.add(r.id);
+      }
+    });
+
+    const offHoursUnpricedSalesCount = offSalesPool.filter(t => t && ctx.ticketSign(t) === 1 && Number(t.unit_price || 0) <= 0 && Number(t.total_ttc != null ? t.total_ttc : (t.total || 0)) <= 0).length;
+    const offHoursUnpricedRawCount = offRawPool.filter(r => r && Number(r.total != null ? r.total : (Number(r.cost || 0) + Number(r.trans_cost || 0))) <= 0).length;
+    const offHoursPendingExpCount = (shiftScope === 'off_hours')
+      ? pendingExps.length
+      : (idx.expByDate.get(targetDate) || []).filter(x => x && ctx.isPendingPriceExpense(x) && isRecordOffHours(ctx, x, targetDate, ahIdSet)).length;
+    const offHoursUnpricedCount = offHoursUnpricedSalesCount + offHoursUnpricedRawCount + offHoursPendingExpCount;
+
+    const evalNightCashForDate = dtIso => {
+      const cashByCo = new Map();
+      const bump = (coRaw, usdAmt, lbpAmt) => {
+        const coKey = String(coRaw || 'WTC').trim() || 'WTC';
+        const cur = cashByCo.get(coKey) || { usd: 0, lbp: 0 };
+        cashByCo.set(coKey, {
+          usd: round2(cur.usd + Math.max(0, Number(usdAmt || 0))),
+          lbp: Math.round(cur.lbp + Math.max(0, Number(lbpAmt || 0)))
+        });
+      };
+      const dtPrev = shiftIsoDays(dtIso, -1);
+      // Attribute each Yesterday After-Hours ticket strictly to its rolled-forward morning date (dtIso),
+      // so a yestDate after_hours ticket never double-fires in both today's nightCashHandover and priorNightCashHandover.
+      const dtSales = (idx.salesByDate.get(dtIso) || []).filter(t => isNightDispatchRow(t, dtIso) && !isAfterHoursTicket(t))
+        .concat((idx.salesByDate.get(dtPrev) || []).filter(t => isAfterHoursTicket(t)));
+      dtSales.forEach(t => {
+        if (!t || ctx.ticketSign(t) !== 1 || !ctx.isCashSaleTicket(t)) return;
+        const tot = Number(t.total_ttc != null ? t.total_ttc : (t.total || 0));
+        const lbp = Number(t.lbp_amount || 0);
+        if (tot > 0 || lbp > 0) bump(t.company || 'WTC', tot, lbp);
+      });
+      (idx.rcptByDate.get(dtIso) || []).filter(r => isRecordOffHours(ctx, r, dtIso)).forEach(r => {
+        if (!r || ctx.receiptKind(r) !== 'Settlement' || isCarried(r)) return;
+        if (/bank|transfer|check|cheque|wire|card/i.test(String(r.method || ''))) return;
+        const lbp = Number(r.lbp_amount || 0);
+        const usd = lbp ? Number(r.usd_amount || 0) : (Number(r.amount || 0) + Number(r.discount || 0));
+        if (usd > 0 || lbp > 0) bump(r.company || 'WTC', usd, lbp);
+      });
+      if (ctx.nightCashApi && typeof ctx.nightCashApi.evaluateNightCashScope === 'function') {
+        return ctx.nightCashApi.evaluateNightCashScope({
+          industry: 'Manufacturing',
+          companyScope: STATE.company,
+          dateIso: dtIso,
+          nightCashByCompany: cashByCo
+        });
+      }
+      let totalUsd = 0, totalLbp = 0;
+      for (const v of cashByCo.values()) { totalUsd = round2(totalUsd + v.usd); totalLbp += v.lbp; }
+      return {
+        industry: 'Manufacturing',
+        dateIso: dtIso,
+        hasCash: totalUsd > 0.005 || totalLbp > 0,
+        totalUsd,
+        totalLbp,
+        verifiedUsd: 0,
+        verifiedLbp: 0,
+        deltaUsd: totalUsd,
+        deltaLbp: totalLbp,
+        anyDeltaAfterCheck: false,
+        allVerified: false,
+        needsAttention: false,
+        items: []
+      };
+    };
+    const nightCashHandover = evalNightCashForDate(targetDate);
+    const priorNightCashHandover = yestDate ? evalNightCashForDate(yestDate) : { hasCash: false, needsAttention: false, totalUsd: 0, deltaUsd: 0 };
+
     return {
       idx,
       targetDate,
@@ -2898,6 +3075,13 @@
       driverTripsByNorm,
       daytimeWin,
       shiftScope,
+      overnightBridge,
+      ghostNightDigest,
+      offHoursZeroStaffLoads,
+      zeroStaffTktIdSet,
+      offHoursUnpricedCount,
+      nightCashHandover,
+      priorNightCashHandover,
       salesSumAll,
       rawSumAll,
       offHoursSalesSum,
@@ -3260,6 +3444,8 @@
     // Default ('pulse' or 'customers'): Compact 7d Spark + Grades Mix Strip + Expandable Client Dispatch Accordion Table
     const belowCustSet = new Set((dm.belowTicketEvents || []).map(ev => norm(ev.ticket && ev.ticket.customer)));
     const belowTktIds = new Set((dm.belowTicketEvents || []).map(ev => ev.ticket && ev.ticket.id).filter(Boolean));
+    const ghostUnitSet = new Set(((dm.ghostNightDigest && dm.ghostNightDigest.flaggedExits) || []).map(x => norm(x && x.unit)).filter(Boolean));
+    const zeroStaffIds = dm.zeroStaffTktIdSet instanceof Set ? dm.zeroStaffTktIdSet : new Set();
     const allRows = dm.customerRows;
     let rows = allRows;
     if (isFiltered) {
@@ -3280,9 +3466,11 @@
         }
         const matchTkts = (r.tickets || []).filter(t => {
           if (qFilter === 'rep_shifted' && !hasRepShift(t)) return false;
-          if ((qFilter === 'overtime' || qFilter === 'night') && ctx.ticketSign(t) !== 1) return false;
+          if ((qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night') && ctx.ticketSign(t) !== 1) return false;
           if (qFilter === 'overtime' && !t.overtime) return false;
           if (qFilter === 'night' && !isNightDispatchRow(t, dm.targetDate)) return false;
+          if (qFilter === 'ghost_night' && (!ghostUnitSet.has(norm(t.truck || '')) || !(isNightDispatchRow(t, dm.targetDate) || (dm.ahIdSet && dm.ahIdSet.has(t.id))))) return false;
+          if (qFilter === 'zero_staff_night' && !zeroStaffIds.has(t.id)) return false;
           if (qFilter === 'exceptions' && !belowTktIds.has(t.id) && !(!belowTktIds.size && belowCustSet.has(r.key))) return false;
           if (qFilter === 'turnaround') {
             if (hasPairedTa) {
@@ -3651,13 +3839,19 @@
           const r = dm.rateAuditRows[i];
           if (qFilter === 'exceptions' && r.status !== 'Below Rate') continue;
           if (!matchesQuickSearch(qNorm, [r.customer, r.product, r.status])) continue;
-          if (qFilter === 'night' || qFilter === 'overtime' || qFilter === 'rep_shifted' || qFilter === 'turnaround') {
+          if (qFilter === 'night' || qFilter === 'overtime' || qFilter === 'rep_shifted' || qFilter === 'turnaround' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night') {
+            const ghostU2 = qFilter === 'ghost_night'
+              ? new Set(((dm.ghostNightDigest && dm.ghostNightDigest.flaggedExits) || []).map(x => norm(x && x.unit)).filter(Boolean))
+              : null;
+            const zIds2 = dm.zeroStaffTktIdSet instanceof Set ? dm.zeroStaffTktIdSet : new Set();
             const matchItems = (r.items || []).filter(it => {
               const t = it && it.ticket;
               if (!t) return false;
               if (qFilter === 'rep_shifted') return hasRepShift(t);
               if (qFilter === 'overtime') return Boolean(t.overtime);
               if (qFilter === 'night') return isNightDispatchRow(t, dm.targetDate);
+              if (qFilter === 'ghost_night') return Boolean(ghostU2 && ghostU2.has(norm(t.truck || '')) && isNightDispatchRow(t, dm.targetDate));
+              if (qFilter === 'zero_staff_night') return zIds2.has(t.id);
               const st = resolveTaStamp(dm, 'sales_tickets', t);
               return Boolean(st && st.turnaround_flagged);
             });
@@ -3805,10 +3999,16 @@
             allowUnpairedTa = !hasPairedTa && q.waitFlagged > 0 && Boolean(qAgg && qAgg.flagged > 0);
             if (!hasPairedTa && !allowUnpairedTa) continue;
           }
+          const ghostU3 = qFilter === 'ghost_night'
+            ? new Set(((dm.ghostNightDigest && dm.ghostNightDigest.flaggedExits) || []).map(x => norm(x && x.unit)).filter(Boolean))
+            : null;
+          const zIds3 = dm.zeroStaffTktIdSet instanceof Set ? dm.zeroStaffTktIdSet : new Set();
           const matchTkts = (q.tickets || []).filter(t => {
             if (qFilter === 'rep_shifted' && !hasRepShift(t)) return false;
             if (qFilter === 'overtime' && !t.overtime) return false;
             if (qFilter === 'night' && !isNightDispatchRow(t, dm.targetDate)) return false;
+            if (qFilter === 'ghost_night' && !(ghostU3 && ghostU3.has(norm(t.truck || '')) && isNightDispatchRow(t, dm.targetDate))) return false;
+            if (qFilter === 'zero_staff_night' && !zIds3.has(t.id)) return false;
             if (qFilter === 'turnaround' && hasPairedTa) {
               const st = resolveTaStamp(dm, 'raw_purchases', t);
               if (!st || !st.turnaround_flagged) return false;
@@ -4095,7 +4295,7 @@
     const round2 = ctx.round2;
 
     if (lens === 'stock' || lens === 'items') {
-      const noItemFilter = qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions' || qFilter === 'turnaround';
+      const noItemFilter = qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'exceptions' || qFilter === 'turnaround';
       const repExpIds = qFilter === 'rep_shifted'
         ? new Set((dm.expenseBillRows || []).filter(b => b.isRepShifted).map(b => String(b.id || '')))
         : null;
@@ -4155,7 +4355,7 @@
       const bills = (dm.expenseBillRows || []).filter(b => {
         if (qFilter === 'rep_shifted' && !b.isRepShifted) return false;
         if (qFilter === 'exceptions' && !b.isPending) return false;
-        if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'turnaround') return false;
+        if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'turnaround') return false;
         if (qNorm && !matchesQuickSearch(qNorm, [b.supplier, b.category, b.subcategory, b.equipment, b.notes, b.invoice, (b.itemNames || []).join(' ')])) return false;
         return true;
       });
@@ -4285,7 +4485,7 @@
     let catRows = dm.expCategoryRows || [];
     if (filtersOff) {
       if (full) catRows = catRows.filter(r => r.costCount > 0);
-    } else if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'turnaround') {
+    } else if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'turnaround') {
       catRows = [];
     } else {
       const projected = [];
@@ -4914,12 +5114,12 @@
       </div>
     `;
 
-    const malfFiltered = (qFilter === 'turnaround' ? [] : dm.dayMalfs).filter(mf => {
+    const malfFiltered = (qFilter === 'turnaround' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' ? [] : dm.dayMalfs).filter(mf => {
       if (qFilter === 'rep_shifted' && !hasRepShift(mf)) return false;
       if (qFilter === 'overtime' || qFilter === 'night') return false;
       return matchesQuickSearch(qNorm, [mf.item, mf.notes, mf.discrepancy_type, mf.company]);
     });
-    const repFiltered = (qFilter === 'turnaround' ? [] : dm.dayRepairs).filter(rp => {
+    const repFiltered = (qFilter === 'turnaround' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' ? [] : dm.dayRepairs).filter(rp => {
       if (qFilter === 'rep_shifted' && !hasRepShift(rp)) return false;
       if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions') return false;
       return matchesQuickSearch(qNorm, [rp.equipment, rp.notes, rp.repair_source, rp.company]);
@@ -4950,13 +5150,13 @@
     `).join('');
 
     if (lens === 'maint' || lens === 'maint_only') {
-      const oilFiltered = (qFilter === 'rep_shifted' || qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions' || qFilter === 'turnaround')
+      const oilFiltered = (qFilter === 'rep_shifted' || qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'exceptions' || qFilter === 'turnaround')
         ? []
         : dm.dayOilLogs.filter(ol => matchesQuickSearch(qNorm, [ol.equipment, ol.oil_type, ol.service_action]));
       const defAll = dm.dayDefects.concat(dm.openCritDefects.filter(d => !dm.dayDefects.includes(d)));
       const defFiltered = defAll.filter(df => {
         if (qFilter === 'rep_shifted' && !hasRepShift(df)) return false;
-        if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'turnaround') return false;
+        if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'turnaround') return false;
         return matchesQuickSearch(qNorm, [df.equipment, df.severity, df.part_name, df.description, df.notes]);
       });
       const hasMaint = malfFiltered.length || oilFiltered.length || repFiltered.length || defFiltered.length || taVisFiltered.length;
@@ -5030,7 +5230,7 @@
       const allUnits = dm.fuelUnitRows || [];
       let unitRows = allUnits;
       if (isFiltered) {
-        if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions') {
+        if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'exceptions') {
           unitRows = [];
         } else {
           const projected = [];
@@ -5171,7 +5371,7 @@
     // Individual Fills ('fuel_maint'): 3-Stat Tank/Fleet Strip + All Equipment Fuel Intakes, Odometer Deltas & Maintenance Table
     const fuels = (dm.fuelSortedRows || []).filter(fl => {
       if (qFilter === 'rep_shifted' && !hasRepShift(fl)) return false;
-      if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions') return false;
+      if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'exceptions') return false;
       if (qFilter === 'turnaround' && !hasFlaggedTaEquip(fl.equipment)) return false;
       return matchesQuickSearch(qNorm, [fl.equipment, fl.driver, fl.item, fl.ticket_no, fl.equipment_category, fl.notes, fl.company]);
     });
@@ -5343,7 +5543,7 @@
 
     if (lens === 'master' || lens === 'master_gov') {
       const adds = (dm.dayRegAdds || []).filter(ad => {
-        if (qFilter === 'rep_shifted' || qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions' || qFilter === 'turnaround') return false;
+        if (qFilter === 'rep_shifted' || qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'exceptions' || qFilter === 'turnaround') return false;
         return matchesQuickSearch(qNorm, [ad.cleanName, ad.cleanSub, ad.cleanLabel]);
       });
       const addCnt = isFiltered ? adds.length : (dm.dayRegAdds || []).length;
@@ -5424,12 +5624,12 @@
 
     const empRows = perms.canPayroll ? dm.dayEmps.filter(em => {
       if (qFilter === 'rep_shifted' && !hasRepShift(em)) return false;
-      if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions' || qFilter === 'turnaround') return false;
+      if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'exceptions' || qFilter === 'turnaround') return false;
       return matchesQuickSearch(qNorm, [em.staff, em.type, em.company]);
     }) : [];
     const salRows = perms.canPayroll ? dm.daySals.filter(sa => {
       if (qFilter === 'rep_shifted' && !hasRepShift(sa)) return false;
-      if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions' || qFilter === 'turnaround') return false;
+      if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night' || qFilter === 'exceptions' || qFilter === 'turnaround') return false;
       return matchesQuickSearch(qNorm, [sa.staff, sa.payroll_month, sa.method, sa.notes, sa.company]);
     }) : [];
     const attRows = (dm.attSortedRows || []).filter(at => {
@@ -5439,7 +5639,7 @@
       if (qFilter === 'overtime' && !(oth > 0)) return false;
       if (qFilter === 'night' && (isAbs || !(oth > 0 || isNightClockTime(at.in_time, at.company || 'WTC', txDateOf(at) || dm.targetDate)))) return false;
       if (qFilter === 'exceptions' && !isAbs) return false;
-      if (qFilter === 'turnaround') return false;
+      if (qFilter === 'turnaround' || qFilter === 'ghost_night' || qFilter === 'zero_staff_night') return false;
       return matchesQuickSearch(qNorm, [at.staff, at.status, at.type, at.in_time, at.out_time, at.notes, at.company]);
     });
 
@@ -6042,7 +6242,18 @@
     const excLabel = excKinds.length === 1 ? excKinds[0][1] : 'Exceptions';
     const turnaroundCount = Number(dm.bottleneckCount || 0);
     const turnaroundThresh = Number(dm.bottleneckThresholdMin || 45);
-    const hasAttention = attChips.length > 0 || dm.exceptionCount > 0 || turnaroundCount > 0;
+    const ghostDigest = dm.ghostNightDigest || { flaggedCount: 0, pendingGraceCount: 0, flaggedExits: [], pendingGraceExits: [], graceHourStr: '11:00 AM' };
+    const ghostFlagCount = Number(ghostDigest.flaggedCount || 0);
+    const ghostGraceCount = Number(ghostDigest.pendingGraceCount || 0);
+    const nightCash = dm.nightCashHandover || { hasCash: false, needsAttention: false, allVerified: false, totalUsd: 0, deltaUsd: 0 };
+    const priorNightCash = dm.priorNightCashHandover || { hasCash: false, needsAttention: false, totalUsd: 0, deltaUsd: 0 };
+    const canMarkNightCash = Boolean(ctx.nightCashApi && typeof ctx.nightCashApi.canMarkNightCashHandover === 'function' && ctx.nightCashApi.canMarkNightCashHandover());
+    const canUndoNightCash = Boolean(ctx.nightCashApi && typeof ctx.nightCashApi.canUndoNightCashHandover === 'function' && ctx.nightCashApi.canUndoNightCashHandover());
+    const canSeeNightCashAudit = Boolean(perms.canBooks && (canMarkNightCash || (ctx.nightCashApi && typeof ctx.nightCashApi.canViewNightCashAudit === 'function' && ctx.nightCashApi.canViewNightCashAudit())));
+    const fmtNightMoney = (usd, lbp) => (Number(usd || 0) > 0.005 ? fmtUSD(usd, 0) : (Number(lbp || 0) > 0 && typeof ctx.fmtLBP === 'function' ? ctx.fmtLBP(lbp) : fmtUSD(0, 0)));
+    const showNightCashAtt = Boolean(canSeeNightCashAudit && nightCash.needsAttention);
+    const showPriorCashAtt = Boolean(canSeeNightCashAudit && !showNightCashAtt && priorNightCash.needsAttention);
+    const hasAttention = attChips.length > 0 || dm.exceptionCount > 0 || turnaroundCount > 0 || ghostFlagCount > 0 || showNightCashAtt || showPriorCashAtt;
 
     // KPI 3: Expenses & Bills
     const topExpBill = dm.expenseBillRows[0] || null;
@@ -6219,7 +6430,7 @@
     const rawMatUnitPrice = dm.rawSum.m3 > 0 ? `${fmtUSD(ctx.round2(rawMatBought / dm.rawSum.m3), 1)}/m³` : '$0';
 
     return `
-      <div class="dops-stage" id="dailyOpsStage" data-target-date="${esc(dm.targetDate)}" data-include-ah="${dm.includeAh ? '1' : '0'}" data-shift-scope="${esc(dm.shiftScope)}">
+      <div class="dops-stage" id="dailyOpsStage" data-dops-industry="Manufacturing" data-target-date="${esc(dm.targetDate)}" data-include-ah="${dm.includeAh ? '1' : '0'}" data-shift-scope="${esc(dm.shiftScope)}">
         <!-- BAND 1: EXECUTIVE DAY, BU ATTRIBUTION, SPOTLIGHT FILTER, REP-DATE SHIFT & DISCRETE RECORDS BAR -->
         <div class="dops-bar" id="dopsHeaderBar">
           <div class="dops-bar-left">
@@ -6257,6 +6468,27 @@
                   ${ic('clock')}
                   <span class="dops-att-lbl">Site Wait &gt; ${fmtNum(turnaroundThresh, 0)}m</span>
                   <span class="dops-fp-cnt">${fmtNum(turnaroundCount)}</span>
+                </button>
+              ` : ''}
+              ${ghostFlagCount > 0 || qFilter === 'ghost_night' ? `
+                <button type="button" class="dops-att-chip crit dops-filter-pill${qFilter === 'ghost_night' ? ' active' : ''}" id="dopsGhostNightBtn" data-night-cash-jump="ghost" aria-pressed="${qFilter === 'ghost_night' ? 'true' : 'false'}" data-ui-tip="Tracked GPS fleet exits during Off-Hours past ${esc(ghostDigest.graceHourStr || '11:00 AM')} cutoff with no paired load ticket">
+                  ${ic('truck')}
+                  <span class="dops-att-lbl">Ghost Night</span>
+                  <span class="dops-fp-cnt">${fmtNum(ghostFlagCount)}</span>
+                </button>
+              ` : ''}
+              ${showNightCashAtt ? `
+                <button type="button" class="dops-att-chip warn dops-filter-pill" id="dopsCashHandoverAttBtn" data-night-cash-jump="cash" data-ui-tip="Off-hours cash at gate remains unverified after 10:00 AM Beirut. Click to review and mark handed over.">
+                  ${ic('cashflow')}
+                  <span class="dops-att-lbl">Night Cash Pending</span>
+                  <span class="dops-fp-cnt">${nightCash.anyDeltaAfterCheck ? fmtNightMoney(nightCash.deltaUsd, nightCash.deltaLbp) : fmtNightMoney(nightCash.totalUsd, nightCash.totalLbp)}</span>
+                </button>
+              ` : ''}
+              ${showPriorCashAtt ? `
+                <button type="button" class="dops-att-chip warn dops-filter-pill" id="dopsPriorNightCashAttBtn" data-night-cash-jump="prior_cash" data-night-date="${esc(dm.yestDate || '')}" data-ui-tip="Prior night off-hours cash remains unverified after 10:00 AM Beirut. Click to open ${esc(fmtShortDay(dm.yestDate || ''))} Off-Hours.">
+                  ${ic('cashflow')}
+                  <span class="dops-att-lbl">Prior Night Cash</span>
+                  <span class="dops-fp-cnt">${priorNightCash.anyDeltaAfterCheck ? fmtNightMoney(priorNightCash.deltaUsd, priorNightCash.deltaLbp) : fmtNightMoney(priorNightCash.totalUsd, priorNightCash.totalLbp)}</span>
                 </button>
               ` : ''}
               ${dm.repShiftedCount > 0 || qFilter === 'rep_shifted' ? `
@@ -6392,6 +6624,17 @@
             <div class="dops-kpi-sub">
               ${perms.canBooks ? `Net Cash <b>${cashKpiMoney(dm.netCashFlow)}</b> · Bills <b>${kMoney(dm.cashExp)}</b>` : 'Books Restricted'}
             </div>
+            ${(canSeeNightCashAudit && nightCash.hasCash) ? `
+              <div class="dops-cash-ho-row" id="dopsCashHoRow">
+                ${nightCash.allVerified
+                  ? `<span class="dops-cash-ho-badge is-ok" id="dopsCashHandedBadge" data-ui-tip="${esc(nightCash.lastVerifiedBy ? `Verified by ${nightCash.lastVerifiedBy}` : 'Verified night cash handed over')}">${ic('check_circle')} <span>Cash Handed Over</span></span>${canUndoNightCash ? `<button type="button" class="dops-cash-ho-undo" id="dopsUndoCashHandedBtn" data-night-cash-undo="1" data-night-ind="Manufacturing" data-night-co="${esc(STATE.company)}" data-night-date="${esc(dm.targetDate)}">Undo</button>` : ''}`
+                  : (nightCash.anyDeltaAfterCheck
+                    ? `<span class="dops-cash-ho-badge is-warn"><span>+${fmtNightMoney(nightCash.deltaUsd, nightCash.deltaLbp)} Added Since Check</span></span>${canMarkNightCash ? `<button type="button" class="dops-cash-ho-btn" id="dopsMarkCashHandedBtn" data-night-cash-mark="1" data-night-ind="Manufacturing" data-night-co="${esc(STATE.company)}" data-night-date="${esc(dm.targetDate)}">Re-verify Cash</button>` : ''}`
+                    : (canMarkNightCash
+                      ? `<button type="button" class="dops-cash-ho-btn" id="dopsMarkCashHandedBtn" data-night-cash-mark="1" data-night-ind="Manufacturing" data-night-co="${esc(STATE.company)}" data-night-date="${esc(dm.targetDate)}">${ic('check_circle')} <span>Mark Cash Handed Over (${fmtNightMoney(nightCash.totalUsd, nightCash.totalLbp)})</span></button>`
+                      : `<span class="dops-cash-ho-badge is-pending"><span>Handover Unverified (${fmtNightMoney(nightCash.totalUsd, nightCash.totalLbp)})</span></span>`))}
+              </div>
+            ` : ''}
           </div>
 
           <div class="dops-kpi accent-plant" data-dops-lens="fuel:units" data-chart-pop="${esc(plantPop)}" role="button" tabindex="0">
@@ -6489,6 +6732,79 @@
           </div>
           `}
         </section>
+
+        ${isOffScope ? (() => {
+          const ghostExpanded = Boolean(STATE._dopsGhostDrawerOpen && (ghostFlagCount > 0 || ghostGraceCount > 0));
+          const allGhostRows = (ghostDigest.flaggedExits || []).concat((ghostDigest.pendingGraceExits || []).map(x => Object.assign({ _isGrace: true }, x)));
+          const canLogSale = !STATE.kioskLocked && (perms.canEnterSales || perms.modifyData || (typeof ctx.activeUser === 'function' && ctx.activeUser() && /Owner|Supervisor|Entry|Sales/i.test(String(ctx.activeUser().role || ''))));
+          return `
+            <section class="dops-risk-strip" id="dopsOffHoursRiskStrip" aria-label="Off-Hours Risk and Control Strip">
+              <div class="dops-risk-pills">
+                <button type="button" class="dops-risk-pill ${ghostFlagCount > 0 ? 'crit' : (ghostGraceCount > 0 ? 'warn' : 'good')}${ghostExpanded ? ' is-active' : ''}" id="dopsRiskGhostPill" data-dops-toggle-ghost-drawer="1" aria-expanded="${ghostExpanded ? 'true' : 'false'}" ${(ghostFlagCount + ghostGraceCount) === 0 ? 'disabled' : ''}>
+                  ${ic('truck')}
+                  <span>Ghost Night Exits:</span>
+                  <b>${fmtNum(ghostFlagCount)}</b>
+                  ${ghostGraceCount > 0 ? `<small>(+${fmtNum(ghostGraceCount)} grace)</small>` : ''}
+                </button>
+                <button type="button" class="dops-risk-pill ${dm.offHoursZeroStaffLoads > 0 ? 'warn' : 'good'}${qFilter === 'zero_staff_night' ? ' is-active' : ''}" id="dopsRiskZeroStaffPill" ${dm.offHoursZeroStaffLoads > 0 ? 'data-dops-qfilter="zero_staff_night"' : 'disabled'} aria-pressed="${qFilter === 'zero_staff_night' ? 'true' : 'false'}">
+                  ${ic('payroll')}
+                  <span>Zero-Staff Loads:</span>
+                  <b>${fmtNum(dm.offHoursZeroStaffLoads || 0)}</b>
+                </button>
+                ${dm.belowAgreedLoads > 0 ? `
+                  <button type="button" class="dops-risk-pill warn${qFilter === 'exceptions' ? ' is-active' : ''}" id="dopsRiskBelowRatePill" data-dops-qfilter="exceptions" aria-pressed="${qFilter === 'exceptions' ? 'true' : 'false'}">
+                    ${ic('pricing')}
+                    <span>Below Rate:</span>
+                    <b>${fmtNum(dm.belowAgreedLoads)}</b>
+                  </button>` : ''}
+                ${dm.offHoursUnpricedCount > 0 ? `
+                  <button type="button" class="dops-risk-pill warn" id="dopsRiskUnpricedPill" data-dops-open-drawer="costs">
+                    ${ic('warn')}
+                    <span>Unpriced Night:</span>
+                    <b>${fmtNum(dm.offHoursUnpricedCount)}</b>
+                  </button>` : ''}
+                ${(canSeeNightCashAudit && nightCash.hasCash) ? `
+                  <span class="dops-risk-pill ${nightCash.allVerified ? 'good' : (nightCash.needsAttention ? 'crit' : 'warn')}" id="dopsRiskCashPill">
+                    ${ic('cashflow')}
+                    <span>Night Cash:</span>
+                    <b>${nightCash.allVerified ? 'Handed Over' : (nightCash.anyDeltaAfterCheck ? `+${fmtNightMoney(nightCash.deltaUsd, nightCash.deltaLbp)} Added` : `Pending ${fmtNightMoney(nightCash.totalUsd, nightCash.totalLbp)}`)}</b>
+                  </span>` : ''}
+              </div>
+              <div class="dops-risk-actions">
+                <button type="button" class="dops-risk-bridge-btn${dm.overnightBridge ? ' active' : ''}" id="dopsOpenOvernightBridgeBtn" data-dops-overnight-bridge="1" aria-pressed="${dm.overnightBridge ? 'true' : 'false'}" data-ui-tip="Combine Yesterday Post-Shift Evening with Today Pre-Shift Morning into one continuous overnight handover view">
+                  ${ic('moon')}
+                  <span>${dm.overnightBridge ? `Overnight Bridge: ${fmtShortDay(dm.yestDate)} PM + ${fmtShortDay(dm.targetDate)} AM` : 'Overnight Bridge (PM + AM)'}</span>
+                </button>
+              </div>
+            </section>
+            ${ghostExpanded ? `
+              <section class="dops-ghost-drawer" id="dopsGhostNightDetailDrawer" aria-label="Off-Hours Unbilled GPS Exits">
+                <div class="dops-ghost-drawer-hd">
+                  <span>Off-Hours GPS Exits Without Matched Ticket (${fmtNum(ghostFlagCount)} flagged${ghostGraceCount > 0 ? ` · ${fmtNum(ghostGraceCount)} awaiting ${esc(ghostDigest.graceHourStr || '11:00 AM')} cutoff` : ''})</span>
+                  <button type="button" class="dops-ghost-act-btn" data-dops-toggle-ghost-drawer="1">&times; Hide</button>
+                </div>
+                <div class="dops-tbl-scroll">
+                  <table class="dops-table dops-fixed-3">
+                    <colgroup><col style="width:32%"><col style="width:40%"><col style="width:28%"></colgroup>
+                    <thead><tr><th>Unit · Date &amp; Time</th><th>Location · Status</th><th class="r">Action</th></tr></thead>
+                    <tbody>
+                      ${allGhostRows.slice(0, 12).map(gx => `
+                        <tr>
+                          <td><strong data-no-i18n="1">${esc(gx.unit || '-')}</strong> <small data-no-i18n="1">${esc(gx.date || '')} ${esc(gx.exitTime || '')}</small></td>
+                          <td class="dops-trunc">${gx.site ? `<span data-no-i18n="1">${esc(gx.site)}</span>` : '<span>Unpinned Corridor</span>'} <span data-no-i18n="1">· ${fmtNum(gx.durationMin || 0, 0)}m · </span><span class="dops-kind ${gx._isGrace ? 'loan' : 'crit'}">${gx._isGrace ? 'Morning Grace' : 'Past 11:00 AM'}</span></td>
+                          <td class="r"><div class="dops-ghost-drawer-acts" style="justify-content:flex-end">
+                            <button type="button" class="dops-ghost-act-btn" data-ghost-night-map="1" data-ghost-unit="${esc(gx.unit || '')}" data-ghost-date="${esc(gx.date || '')}" data-ghost-time="${esc(gx.exitTime || '')}">${ic('pin')} <span>Map</span></button>
+                            ${canLogSale ? `<button type="button" class="dops-ghost-act-btn" data-ghost-night-log="1" data-ghost-unit="${esc(gx.unit || '')}" data-ghost-date="${esc(gx.date || '')}" data-ghost-time="${esc(gx.exitTime || '')}" data-ghost-co="${esc(gx.company || '')}" data-ghost-site="${esc(gx.site || '')}"><span>+ Log Load</span></button>` : ''}
+                          </div></td>
+                        </tr>
+                      `).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            ` : ''}
+          `;
+        })() : ''}
 
         <!-- BAND 3: 6-PANEL CEO INSIGHT BOARD (3x2 ON DESKTOP, FULL ITEMIZED BREAKDOWN) -->
         <div class="dops-bento-grid" id="dopsBentoGrid">
@@ -6597,6 +6913,21 @@
         taBtn.classList.toggle('active', qf === 'turnaround');
         taBtn.setAttribute('aria-pressed', qf === 'turnaround' ? 'true' : 'false');
       }
+      const zeroStaffPill = stage.querySelector('#dopsRiskZeroStaffPill');
+      if (zeroStaffPill) {
+        zeroStaffPill.classList.toggle('is-active', qf === 'zero_staff_night');
+        zeroStaffPill.setAttribute('aria-pressed', qf === 'zero_staff_night' ? 'true' : 'false');
+      }
+      const belowRatePill = stage.querySelector('#dopsRiskBelowRatePill');
+      if (belowRatePill) {
+        belowRatePill.classList.toggle('is-active', qf === 'exceptions');
+        belowRatePill.setAttribute('aria-pressed', qf === 'exceptions' ? 'true' : 'false');
+      }
+      const ghostBtn = stage.querySelector('#dopsGhostNightBtn');
+      if (ghostBtn) {
+        ghostBtn.classList.toggle('active', qf === 'ghost_night');
+        ghostBtn.setAttribute('aria-pressed', qf === 'ghost_night' ? 'true' : 'false');
+      }
       const nightBtn = stage.querySelector('#dopsNightOpsBtn');
       const curScope = normalizeShiftScope(STATE.dailyOpsShiftScope);
       if (nightBtn) {
@@ -6626,7 +6957,81 @@
       if (!t || typeof t.closest !== 'function') return;
 
       // Let global workspace delegation handle lookup links, thermal print slips, reporting-date badges, + modals, and BU jumps
-      if (t.closest('[data-rel-key], [data-print-ticket], [data-open-modal], [data-jump-co], [data-rep-shift-btn], .dops-rep-badge, a')) return;
+      if (t.closest('[data-rel-key], [data-print-ticket], [data-open-modal], [data-jump-co], [data-rep-shift-btn], .dops-rep-badge, [data-ghost-night-map], [data-ghost-night-log], a')) return;
+
+      const isMfgStage = (stage.getAttribute('data-dops-industry') || 'Manufacturing') === 'Manufacturing';
+      if (!isMfgStage && t.closest('[data-dops-overnight-bridge], [data-dops-toggle-ghost-drawer], [data-night-cash-mark], [data-night-cash-undo], [data-night-cash-jump]')) return;
+
+      const dopsOvernightBtn = t.closest('[data-dops-overnight-bridge]');
+      if (dopsOvernightBtn && stage.contains(dopsOvernightBtn)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const nextOn = !STATE.dailyOpsOvernightBridge;
+        STATE.dailyOpsOvernightBridge = nextOn;
+        if (nextOn) STATE.dailyOpsShiftScope = 'off_hours';
+        renderApp();
+        return;
+      }
+
+      const dopsGhostDrawerBtn = t.closest('[data-dops-toggle-ghost-drawer]');
+      if (dopsGhostDrawerBtn && stage.contains(dopsGhostDrawerBtn)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        STATE._dopsGhostDrawerOpen = !STATE._dopsGhostDrawerOpen;
+        renderApp();
+        return;
+      }
+
+      const nightCashMarkBtn = t.closest('[data-night-cash-mark]');
+      if (nightCashMarkBtn && stage.contains(nightCashMarkBtn)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const lCtx = (_lastDayModel && _lastDayModel.ctx) || ctx;
+        const cashByCo = new Map();
+        const dmItems = (_lastDayModel && _lastDayModel.dm && _lastDayModel.dm.nightCashHandover && _lastDayModel.dm.nightCashHandover.items) || [];
+        dmItems.forEach(it => { cashByCo.set(it.company, { usd: it.cashUsd, lbp: it.cashLbp }); });
+        if (lCtx.nightCashApi && lCtx.nightCashApi.markNightCashHandedOver({
+          industry: 'Manufacturing',
+          companyScope: nightCashMarkBtn.getAttribute('data-night-co') || STATE.company,
+          dateIso: nightCashMarkBtn.getAttribute('data-night-date') || (_lastDayModel && _lastDayModel.dm && _lastDayModel.dm.targetDate) || '',
+          nightCashByCompany: cashByCo
+        })) {
+          renderApp();
+        }
+        return;
+      }
+
+      const nightCashUndoBtn = t.closest('[data-night-cash-undo]');
+      if (nightCashUndoBtn && stage.contains(nightCashUndoBtn)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const lCtx = (_lastDayModel && _lastDayModel.ctx) || ctx;
+        if (lCtx.nightCashApi && lCtx.nightCashApi.undoNightCashHandedOver({
+          industry: 'Manufacturing',
+          companyScope: nightCashUndoBtn.getAttribute('data-night-co') || STATE.company,
+          dateIso: nightCashUndoBtn.getAttribute('data-night-date') || (_lastDayModel && _lastDayModel.dm && _lastDayModel.dm.targetDate) || ''
+        })) {
+          renderApp();
+        }
+        return;
+      }
+
+      const nightCashJumpBtn = t.closest('[data-night-cash-jump]');
+      if (nightCashJumpBtn && stage.contains(nightCashJumpBtn)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const mode = nightCashJumpBtn.getAttribute('data-night-cash-jump') || '';
+        STATE.dailyOpsShiftScope = 'off_hours';
+        if (mode === 'prior_cash') {
+          const dt = nightCashJumpBtn.getAttribute('data-night-date');
+          if (dt && /^\d{4}-\d{2}-\d{2}$/.test(dt)) STATE.dailyOpsDate = dt;
+        } else if (mode === 'ghost') {
+          STATE._dopsGhostDrawerOpen = true;
+          STATE.dailyOpsQuickFilter = (STATE.dailyOpsQuickFilter === 'ghost_night') ? 'all' : 'ghost_night';
+        }
+        renderApp();
+        return;
+      }
 
       // 0a. 1-Tap Shift Handover Brief & Anomaly Digest Popover ([data-dops-handover])
       const handoverBtn = t.closest('[data-dops-handover]');
