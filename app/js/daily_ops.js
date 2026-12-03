@@ -1033,7 +1033,8 @@
           status,
           shortfall: 0,
           sampleTicketId: t.id,
-          ruleId: matchedRule ? matchedRule.id : ''
+          ruleId: matchedRule ? matchedRule.id : '',
+          items: []
         };
         auditPairMap.set(pairKey, ap);
       }
@@ -1042,6 +1043,7 @@
       ap.billedSum += up * (qty || 1);
       ap.billedAvg = ap.qty > 0 ? round2(ap.billedSum / ap.qty) : up;
       ap.shortfall = round2(ap.shortfall + shortfall);
+      ap.items.push({ ticket: t, qty, up, shortfall });
     }
 
     // Track Quarry rate agreements used today as well
@@ -2622,6 +2624,7 @@
       repShiftedCount,
       exceptionCount,
       turnaroundDigest,
+      ahIdSet,
       bottleneckCount: turnaroundDigest.flaggedCount || 0,
       bottleneckThresholdMin: turnaroundDigest.maxSiteWaitMin || 45,
       avg7Sales,
@@ -2833,11 +2836,23 @@
     return '';
   }
 
+  function resolveTaStamp(dm, tbl, r) {
+    if (!r) return null;
+    const k = r.id != null ? `${tbl}:${r.id}` : '';
+    const paired = dm && dm.turnaroundDigest && dm.turnaroundDigest.pairedTickets;
+    if (k && paired && paired.has(k)) return paired.get(k);
+    return (typeof window !== 'undefined' && window.MFG_TELEMATICS && typeof window.MFG_TELEMATICS.getTicketTurnaroundStamp === 'function')
+      ? window.MFG_TELEMATICS.getTicketTurnaroundStamp(tbl, r)
+      : null;
+  }
+
   function renderPanel1Sales(ctx, dm, lens, isSingleCo) {
     const { esc, ic, fmtUSD, fmtUSDk, fmtNum, coBadge, relLink, norm } = ctx;
     const perms = resolveDopsPerms(ctx);
     const qFilter = String(ctx.STATE.dailyOpsQuickFilter || 'all');
     const qNorm = String(ctx.STATE.dailyOpsQuickSearch || '').trim().toLowerCase();
+    const isFiltered = qFilter !== 'all' || Boolean(qNorm);
+    const round2 = ctx.round2;
     const expMap = ctx.STATE.dailyOpsExpanded || {};
 
     if (lens === 'chart') {
@@ -2950,22 +2965,123 @@
 
     // Default ('pulse' or 'customers'): Compact 7d Spark + Grades Mix Strip + Expandable Client Dispatch Accordion Table
     const belowCustSet = new Set((dm.belowTicketEvents || []).map(ev => norm(ev.ticket && ev.ticket.customer)));
+    const belowTktIds = new Set((dm.belowTicketEvents || []).map(ev => ev.ticket && ev.ticket.id).filter(Boolean));
     const allRows = dm.customerRows;
-    const rows = allRows.filter(r => {
-      if (qFilter === 'rep_shifted' && !(r.repShiftCount > 0)) return false;
-      if (qFilter === 'overtime' && !(r.otLoads > 0)) return false;
-      if (qFilter === 'night' && !(r.nightLoads > 0)) return false;
-      if (qFilter === 'exceptions' && !belowCustSet.has(r.key)) return false;
-      if (qFilter === 'turnaround' && !(r.waitFlagged > 0)) return false;
-      if (qNorm) {
-        const groupHit = matchesQuickSearch(qNorm, [r.name, r.company, (r.sites || []).join(' '), (r.products || []).join(' ')]);
-        const tktHit = (r.tickets || []).some(t => matchesQuickSearch(qNorm, [t.ticket_no, t.truck, t.driver, t.site, t.product, t.notes]));
-        if (!groupHit && !tktHit) return false;
+    let rows = allRows;
+    if (isFiltered) {
+      const unpairedSiteMap = dm.turnaroundDigest && dm.turnaroundDigest.byUnpairedCustomerSite;
+      const normTaSite = sn => String(sn || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      rows = [];
+      for (let i = 0; i < allRows.length; i++) {
+        const r = allRows[i];
+        if (qFilter === 'exceptions' && !belowCustSet.has(r.key)) continue;
+        const custHeaderHit = !qNorm || matchesQuickSearch(qNorm, [r.name, r.company]);
+        let hasPairedTa = false;
+        if (qFilter === 'turnaround') {
+          hasPairedTa = (r.tickets || []).some(t => {
+            const st = resolveTaStamp(dm, 'sales_tickets', t);
+            return Boolean(st && st.turnaround_flagged);
+          });
+          if (!hasPairedTa && !(r.waitFlagged > 0)) continue;
+        }
+        const matchTkts = (r.tickets || []).filter(t => {
+          if (qFilter === 'rep_shifted' && !hasRepShift(t)) return false;
+          if ((qFilter === 'overtime' || qFilter === 'night') && ctx.ticketSign(t) !== 1) return false;
+          if (qFilter === 'overtime' && !t.overtime) return false;
+          if (qFilter === 'night' && !isNightDispatchRow(t, dm.targetDate)) return false;
+          if (qFilter === 'exceptions' && !belowTktIds.has(t.id) && !(!belowTktIds.size && belowCustSet.has(r.key))) return false;
+          if (qFilter === 'turnaround') {
+            if (hasPairedTa) {
+              const st = resolveTaStamp(dm, 'sales_tickets', t);
+              if (!st || !st.turnaround_flagged) return false;
+            } else {
+              const agg = unpairedSiteMap && t.site ? unpairedSiteMap.get(normTaSite(t.site)) : null;
+              if (!agg || !(agg.flagged > 0)) return false;
+            }
+          }
+          if (qNorm && !custHeaderHit && !matchesQuickSearch(qNorm, [t.ticket_no, t.truck, t.driver, t.site, t.product, t.notes])) return false;
+          return true;
+        });
+        const matchRcpts = (r.rcpts || []).filter(rc => {
+          if (qFilter === 'rep_shifted' && !hasRepShift(rc)) return false;
+          if (qFilter !== 'all' && qFilter !== 'rep_shifted') return false;
+          if (qNorm && !custHeaderHit && !matchesQuickSearch(qNorm, [rc.method, rc.reference, rc.notes])) return false;
+          return true;
+        });
+        if (!matchTkts.length && !matchRcpts.length) continue;
+        let loads = 0, ahLoads = 0, delivLoads = 0, pickupLoads = 0, otLoads = 0, nightLoads = 0;
+        let repShiftCount = 0, m3 = 0, ttc = 0, cashTtc = 0, creditTtc = 0, collected = 0;
+        let waitCount = 0, waitFlagged = 0, waitMaxMin = 0, waitOnSite = false;
+        const repShiftDates = [], sites = [], products = [], unitPrices = [];
+        for (let k = 0; k < matchTkts.length; k++) {
+          const t = matchTkts[k];
+          const sgn = ctx.ticketSign(t);
+          if (!sgn) continue;
+          const st = resolveTaStamp(dm, 'sales_tickets', t);
+          if (st && st.unload_dwell_min != null) {
+            waitCount += 1;
+            waitMaxMin = Math.max(waitMaxMin, Number(st.unload_dwell_min || 0));
+            if (st.turnaround_flagged) waitFlagged += 1;
+            if (st.on_site_now) waitOnSite = true;
+          }
+          if (hasRepShift(t)) {
+            const rpD = repDateOf(t);
+            repShiftCount += 1;
+            if (rpD && !repShiftDates.includes(rpD)) repShiftDates.push(rpD);
+          }
+          if (sgn === 1) {
+            loads += 1;
+            if (dm.ahIdSet && dm.ahIdSet.has(t.id)) ahLoads += 1;
+            if (t.sale_type === 'Delivery') delivLoads += 1;
+            else if (t.sale_type === 'Pickup') pickupLoads += 1;
+            if (t.overtime) otLoads += 1;
+            if (isNightDispatchRow(t, dm.targetDate)) nightLoads += 1;
+          }
+          if (t.site && !sites.includes(t.site)) sites.push(t.site);
+          if (t.product && !products.includes(t.product)) products.push(t.product);
+          const up = Number(t.unit_price || 0);
+          if (up > 0 && !unitPrices.includes(up)) unitPrices.push(up);
+          const rowTtc = Number(t.total_ttc != null ? t.total_ttc : t.total || 0) * sgn;
+          m3 = round2(m3 + Number(ctx.ticketMeters(t) || 0) * sgn);
+          ttc = round2(ttc + rowTtc);
+          if (ctx.isCashSaleTicket(t)) cashTtc = round2(cashTtc + rowTtc);
+          else creditTtc = round2(creditTtc + rowTtc);
+        }
+        if (waitCount === 0 && r.waitFlagged > 0 && unpairedSiteMap) {
+          sites.forEach(sn => {
+            const agg = unpairedSiteMap.get(normTaSite(sn));
+            if (agg) {
+              waitCount = Math.max(waitCount, agg.count);
+              waitFlagged = Math.max(waitFlagged, agg.flagged);
+              waitMaxMin = Math.max(waitMaxMin, agg.maxMin);
+              if (agg.onSite > 0) waitOnSite = true;
+            }
+          });
+        }
+        for (let k = 0; k < matchRcpts.length; k++) {
+          const rc = matchRcpts[k];
+          if (hasRepShift(rc)) {
+            const rpD = repDateOf(rc);
+            repShiftCount += 1;
+            if (rpD && !repShiftDates.includes(rpD)) repShiftDates.push(rpD);
+          }
+          collected = round2(collected + Number(rc.amount || 0) + Number(rc.discount || 0));
+        }
+        rows.push(Object.assign({}, r, {
+          loads, ahLoads, delivLoads, pickupLoads, otLoads, nightLoads,
+          repShiftCount, repShiftDates, m3, ttc, cashTtc, creditTtc, collected,
+          sites, products, unitPrices, waitCount, waitFlagged, waitMaxMin, waitOnSite,
+          tickets: matchTkts, rcpts: matchRcpts
+        }));
       }
-      return true;
-    });
-    const maxTtc = allRows.length ? Math.max(1, ...allRows.map(r => Math.abs(r.ttc))) : 1;
+      rows.sort((a, b) => (b.ttc - a.ttc) || (b.collected - a.collected));
+    }
+    const maxTtc = rows.length ? Math.max(1, ...rows.map(r => Math.abs(r.ttc))) : 1;
     const soldGrades = dm.productRows.filter(p => p.salesLoads > 0 || p.salesM3 > 0);
+    const footSales = isFiltered
+      ? summarizeSalesList(ctx, rows.reduce((acc, r) => acc.concat(r.tickets || []), []), dm.targetDate)
+      : dm.salesSum;
+    const footCollected = isFiltered ? ctx.round2(rows.reduce((s, r) => s + Number(r.collected || 0), 0)) : 0;
 
     return `
       <div class="dops-card-body no-pad dops-flex-col">
@@ -2996,22 +3112,12 @@
                   const isCash = r.cashTtc > 0 && r.creditTtc === 0;
                   const rateTxt = r.unitPrices && r.unitPrices.length ? `@${fmtUSD(r.unitPrices[0], 1)}` : '';
                   const expKey = `cust:${r.key}`;
-                  const innerTktHit = Boolean(qNorm && !matchesQuickSearch(qNorm, [r.name]) && (r.tickets || []).some(t => matchesQuickSearch(qNorm, [t.ticket_no, t.truck, t.driver])));
+                  const innerTktHit = Boolean(isFiltered && qNorm && !matchesQuickSearch(qNorm, [r.name, r.company]));
                   const isExp = Boolean(expMap[expKey] || innerTktHit);
                   const totalEntries = (r.tickets ? r.tickets.length : 0) + (r.rcpts ? r.rcpts.length : 0);
                   const repBadge = renderGroupRepBadge(ctx, r.repShiftCount, totalEntries, r.repShiftDates, dm.targetDate);
-                  const subTkts = isExp ? (r.tickets || []).filter(t => {
-                    if (qFilter === 'rep_shifted' && !hasRepShift(t)) return false;
-                    if (qFilter === 'overtime' && !t.overtime) return false;
-                    if (qFilter === 'night' && !isNightDispatchRow(t, dm.targetDate)) return false;
-                    if (qFilter === 'turnaround') {
-                      const st = window.MFG_TELEMATICS && typeof window.MFG_TELEMATICS.getTicketTurnaroundStamp === 'function' ? window.MFG_TELEMATICS.getTicketTurnaroundStamp('sales_tickets', t) : null;
-                      if (!st || !st.turnaround_flagged) return false;
-                    }
-                    if (innerTktHit && !matchesQuickSearch(qNorm, [t.ticket_no, t.truck, t.driver, t.site, t.product])) return false;
-                    return true;
-                  }) : [];
-                  const subRcpts = isExp ? (r.rcpts || []).filter(rc => (qFilter === 'rep_shifted' && hasRepShift(rc)) || (qFilter !== 'rep_shifted' && qFilter !== 'turnaround' && qFilter !== 'night' && qFilter !== 'overtime')) : [];
+                  const subTkts = isExp ? (r.tickets || []) : [];
+                  const subRcpts = isExp ? (r.rcpts || []) : [];
                   return `
                     <tr class="dops-group-row${isExp ? ' is-expanded' : ''}" data-dops-expand="${esc(expKey)}" tabindex="0" data-ui-tip="Click to ${isExp ? 'collapse' : 'expand'} ${fmtNum(totalEntries)} individual ${totalEntries === 1 ? 'entry' : 'entries'} for ${esc(r.name)}">
                       <td class="dops-trunc">
@@ -3032,7 +3138,7 @@
                         ${r.loads ? `<small class="dops-cell-sub"><b>${fmtNum(r.loads)}</b> ${r.loads === 1 ? 'load' : 'loads'} · <b>${fmtNum(r.m3, 0)} m³</b></small>` : ''}
                       </td>
                       <td class="r">
-                        ${r.ttc > 0 ? `
+                        ${r.ttc !== 0 ? `
                           <div class="dops-bar-inline" style="justify-content:flex-end">
                             <div class="dops-bar-track"><div class="dops-bar-fill" style="width:${pct}%"></div></div>
                             <strong>${fmtUSD(r.ttc, 0)}</strong>
@@ -3076,9 +3182,9 @@
               </tbody>
               <tfoot>
                 <tr>
-                  <td>${fmtNum(rows.length)} ${rows.length === 1 ? 'Client' : 'Clients'} (${fmtNum(dm.salesSum.loads)} loads · ${fmtNum(dm.salesSum.m3, 0)} m³)</td>
-                  <td>Cash ${fmtUSD(dm.salesSum.cashTtc, 0)} · Credit ${fmtUSD(dm.salesSum.creditTtc, 0)}</td>
-                  <td class="r">${fmtUSD(dm.salesSum.ttc, 0)}</td>
+                  <td>${fmtNum(rows.length)} ${rows.length === 1 ? 'Client' : 'Clients'} (${fmtNum(footSales.loads)} loads · ${fmtNum(footSales.m3, 0)} m³)</td>
+                  <td>Cash ${fmtUSD(footSales.cashTtc, 0)} · Credit ${fmtUSD(footSales.creditTtc, 0)}</td>
+                  <td class="r">${isFiltered && footSales.loads === 0 && footSales.ttc === 0 && footCollected > 0 ? `+${fmtUSD(footCollected, 0)}` : fmtUSD(footSales.ttc, 0)}</td>
                 </tr>
               </tfoot>
             </table>
@@ -3092,6 +3198,8 @@
     const { esc, ic, fmtUSD, fmtNum, coBadge, relLink } = ctx;
     const qFilter = String(ctx.STATE.dailyOpsQuickFilter || 'all');
     const qNorm = String(ctx.STATE.dailyOpsQuickSearch || '').trim().toLowerCase();
+    const isFiltered = qFilter !== 'all' || Boolean(qNorm);
+    const round2 = ctx.round2;
     const expMap = ctx.STATE.dailyOpsExpanded || {};
     const totalDispatched = Math.max(0, dm.salesSum.loads);
     const agreedPct = totalDispatched > 0 ? Math.round((dm.agreedSalesLoads / totalDispatched) * 100) : 100;
@@ -3177,9 +3285,54 @@
     }
 
     if (lens === 'audit') {
-      const rows = dm.rateAuditRows.filter(r => matchesQuickSearch(qNorm, [r.customer, r.product, r.status]));
+      let rows = dm.rateAuditRows;
+      if (isFiltered) {
+        rows = [];
+        for (let i = 0; i < dm.rateAuditRows.length; i++) {
+          const r = dm.rateAuditRows[i];
+          if (qFilter === 'exceptions' && r.status !== 'Below Rate') continue;
+          if (!matchesQuickSearch(qNorm, [r.customer, r.product, r.status])) continue;
+          if (qFilter === 'night' || qFilter === 'overtime' || qFilter === 'rep_shifted' || qFilter === 'turnaround') {
+            const matchItems = (r.items || []).filter(it => {
+              const t = it && it.ticket;
+              if (!t) return false;
+              if (qFilter === 'rep_shifted') return hasRepShift(t);
+              if (qFilter === 'overtime') return Boolean(t.overtime);
+              if (qFilter === 'night') return isNightDispatchRow(t, dm.targetDate);
+              const st = resolveTaStamp(dm, 'sales_tickets', t);
+              return Boolean(st && st.turnaround_flagged);
+            });
+            if (!matchItems.length) continue;
+            let loads = 0, qty = 0, billedSum = 0, shortfall = 0;
+            for (let k = 0; k < matchItems.length; k++) {
+              const it = matchItems[k];
+              loads += 1;
+              qty = round2(qty + Number(it.qty || 0));
+              billedSum += Number(it.up || 0) * (Number(it.qty || 0) || 1);
+              shortfall = round2(shortfall + Number(it.shortfall || 0));
+            }
+            const billedAvg = qty > 0 ? round2(billedSum / qty) : (matchItems[0] ? Number(matchItems[0].up || 0) : r.billedAvg);
+            rows.push(Object.assign({}, r, { loads, qty, billedSum, billedAvg, shortfall, sampleTicketId: matchItems[0].ticket.id }));
+          } else {
+            rows.push(r);
+          }
+        }
+      }
       if (!rows.length) {
         return `<div class="dops-card-body no-pad dops-flex-col">${topStripHtml}<div class="dops-empty">No customer sales dispatches to audit on ${esc(fmtShortDay(dm.targetDate))}.</div></div>`;
+      }
+      let agreedLoads = dm.agreedSalesLoads, spotLoads = dm.spotSalesLoads, belowLoads = dm.belowAgreedLoads, shortUsd = dm.belowShortfallUsd;
+      if (isFiltered) {
+        agreedLoads = 0; spotLoads = 0; belowLoads = 0; shortUsd = 0;
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i];
+          if (r.status === 'Agreed') agreedLoads += Number(r.loads || 0);
+          else if (r.status === 'Spot') spotLoads += Number(r.loads || 0);
+          else if (r.status === 'Below Rate') {
+            belowLoads += Number(r.loads || 0);
+            shortUsd = ctx.round2(shortUsd + Number(r.shortfall || 0));
+          }
+        }
       }
       return `
         <div class="dops-card-body no-pad dops-flex-col">
@@ -3208,8 +3361,8 @@
               </tbody>
               <tfoot>
                 <tr>
-                  <td colspan="2">Agreed ${fmtNum(dm.agreedSalesLoads)} · Spot ${fmtNum(dm.spotSalesLoads)}</td>
-                  <td class="r">${dm.belowAgreedLoads > 0 ? `Short: -${fmtUSD(dm.belowShortfallUsd, 0)}` : '100% On Rate'}</td>
+                  <td colspan="2">Agreed ${fmtNum(agreedLoads)} · Spot ${fmtNum(spotLoads)}</td>
+                  <td class="r">${belowLoads > 0 ? `Short: -${fmtUSD(shortUsd, 0)}` : '100% On Rate'}</td>
                 </tr>
               </tfoot>
             </table>
@@ -3271,26 +3424,123 @@
     }
 
     // Default ('highlights'): 3-Stat Quarry/Haulage/Compliance Strip + Expandable Quarry Sites & Active Agreements
-    const qRows = (dm.quarryGroupRows || []).filter(q => {
-      if (qFilter === 'rep_shifted' && !(q.repShiftCount > 0)) return false;
-      if (qFilter === 'overtime' && !(q.otLoads > 0)) return false;
-      if (qFilter === 'night' && !(q.nightLoads > 0)) return false;
-      if (qFilter === 'exceptions') return false;
-      if (qFilter === 'turnaround' && !(q.waitFlagged > 0)) return false;
-      if (qNorm) {
-        const gHit = matchesQuickSearch(qNorm, [q.site, q.supplier, q.product, q.haulersTxt, q.company]);
-        const tHit = (q.tickets || []).some(t => matchesQuickSearch(qNorm, [t.ticket_no, t.truck, t.driver, t.truck_owner]));
-        if (!gHit && !tHit) return false;
+    let qRows = dm.quarryGroupRows || [];
+    if (isFiltered) {
+      const unpairedQMap = dm.turnaroundDigest && dm.turnaroundDigest.byUnpairedQuarrySite;
+      const normTaSite = sn => String(sn || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (qFilter === 'exceptions') {
+        qRows = [];
+      } else {
+        const projected = [];
+        for (let i = 0; i < qRows.length; i++) {
+          const q = qRows[i];
+          const qHeaderHit = !qNorm || matchesQuickSearch(qNorm, [q.site, q.supplier, q.product, q.company]);
+          let hasPairedTa = false;
+          let allowUnpairedTa = false;
+          if (qFilter === 'turnaround') {
+            hasPairedTa = (q.tickets || []).some(t => {
+              const st = resolveTaStamp(dm, 'raw_purchases', t);
+              return Boolean(st && st.turnaround_flagged);
+            });
+            const qAgg = unpairedQMap ? unpairedQMap.get(normTaSite(q.site)) : null;
+            allowUnpairedTa = !hasPairedTa && q.waitFlagged > 0 && Boolean(qAgg && qAgg.flagged > 0);
+            if (!hasPairedTa && !allowUnpairedTa) continue;
+          }
+          const matchTkts = (q.tickets || []).filter(t => {
+            if (qFilter === 'rep_shifted' && !hasRepShift(t)) return false;
+            if (qFilter === 'overtime' && !t.overtime) return false;
+            if (qFilter === 'night' && !isNightDispatchRow(t, dm.targetDate)) return false;
+            if (qFilter === 'turnaround' && hasPairedTa) {
+              const st = resolveTaStamp(dm, 'raw_purchases', t);
+              if (!st || !st.turnaround_flagged) return false;
+            }
+            if (qNorm && !qHeaderHit && !matchesQuickSearch(qNorm, [t.ticket_no, t.truck, t.driver, t.truck_owner])) return false;
+            return true;
+          });
+          if (!matchTkts.length) continue;
+          let loads = 0, ahLoads = 0, otLoads = 0, nightLoads = 0, repShiftCount = 0;
+          let ownLoads = 0, haulerLoads = 0, m3 = 0, tons = 0, matCost = 0, haulCost = 0, totalCost = 0;
+          let waitCount = 0, waitFlagged = 0, waitMaxMin = 0, waitOnSite = false;
+          const repShiftDates = [], haulersMap = new Map();
+          for (let k = 0; k < matchTkts.length; k++) {
+            const t = matchTkts[k];
+            loads += 1;
+            if (dm.ahIdSet && dm.ahIdSet.has(t.id)) ahLoads += 1;
+            if (t.overtime) otLoads += 1;
+            if (isNightDispatchRow(t, dm.targetDate)) nightLoads += 1;
+            if (hasRepShift(t)) {
+              const rpD = repDateOf(t);
+              repShiftCount += 1;
+              if (rpD && !repShiftDates.includes(rpD)) repShiftDates.push(rpD);
+            }
+            if (t.transport_by === 'Company fleet') {
+              ownLoads += 1;
+            } else {
+              haulerLoads += 1;
+              const hName = t.truck_owner || t.driver || 'External Hauler';
+              haulersMap.set(hName, (haulersMap.get(hName) || 0) + 1);
+            }
+            const st = resolveTaStamp(dm, 'raw_purchases', t);
+            if (st && st.unload_dwell_min != null) {
+              waitCount += 1;
+              waitMaxMin = Math.max(waitMaxMin, Number(st.unload_dwell_min || 0));
+              if (st.turnaround_flagged) waitFlagged += 1;
+              if (st.on_site_now) waitOnSite = true;
+            }
+            const mat = Number(t.cost || 0);
+            const haul = Number(t.trans_cost || 0);
+            const tot = Number(t.total != null ? t.total : (mat + haul));
+            m3 = round2(m3 + Number(ctx.ticketMeters(t) || 0));
+            tons = round2(tons + Number(ctx.ticketTons(t) || 0));
+            matCost = round2(matCost + mat);
+            haulCost = round2(haulCost + haul);
+            totalCost = round2(totalCost + tot);
+          }
+          if (waitCount === 0 && allowUnpairedTa) {
+            waitCount = q.waitCount;
+            waitFlagged = q.waitFlagged;
+            waitMaxMin = q.waitMaxMin;
+            waitOnSite = q.waitOnSite;
+          }
+          const hList = Array.from(haulersMap.entries()).sort((a, b) => b[1] - a[1]).map(([nm, cnt]) => cnt > 1 ? `${nm} (${cnt})` : nm);
+          projected.push(Object.assign({}, q, {
+            loads, ahLoads, otLoads, nightLoads, repShiftCount, repShiftDates,
+            ownLoads, haulerLoads, haulersTxt: hList.join(', '),
+            m3, tons, matCost, haulCost, totalCost,
+            waitCount, waitFlagged, waitMaxMin, waitOnSite,
+            tickets: matchTkts
+          }));
+        }
+        qRows = projected.sort((a, b) => (b.totalCost - a.totalCost) || (b.loads - a.loads));
       }
-      return true;
-    });
-    const showBelow = qFilter === 'all' || qFilter === 'exceptions' || (qFilter === 'night' ? dm.belowTicketEvents.filter(ev => isNightDispatchRow(ev.ticket, dm.targetDate)) : (qFilter === 'rep_shifted' ? dm.belowTicketEvents.filter(ev => hasRepShift(ev.ticket)) : []));
-    const effBelow = Array.isArray(showBelow) ? showBelow : (showBelow ? dm.belowTicketEvents : []);
+    }
+    const showBelow = qFilter === 'all' || qFilter === 'exceptions'
+      ? dm.belowTicketEvents
+      : dm.belowTicketEvents.filter(ev => {
+          const t = ev && ev.ticket;
+          if (!t) return false;
+          if (qFilter === 'night') return isNightDispatchRow(t, dm.targetDate);
+          if (qFilter === 'overtime') return Boolean(t.overtime);
+          if (qFilter === 'rep_shifted') return hasRepShift(t);
+          if (qFilter === 'turnaround') {
+            const st = resolveTaStamp(dm, 'sales_tickets', t);
+            return Boolean(st && st.turnaround_flagged);
+          }
+          return false;
+        });
+    const effBelow = showBelow;
+    const shownBelow = effBelow.filter(ev => matchesQuickSearch(qNorm, [ev.ticket && ev.ticket.customer, ev.ticket && ev.ticket.product]));
     const showRulesUsed = (qFilter === 'all' ? dm.activeRulesUsed.slice(0, 5) : []).filter(ru => {
       if (!qNorm) return true;
       const info = describePriceRule(ctx, ru.rule);
       return matchesQuickSearch(qNorm, [info.party, info.sub, info.primaryRate]);
     });
+    const footRaw = isFiltered
+      ? summarizeRawList(ctx, qRows.reduce((acc, q) => acc.concat(q.tickets || []), []), dm.targetDate)
+      : dm.rawSum;
+    const belowShortSum = isFiltered && !qRows.length && shownBelow.length
+      ? ctx.round2(shownBelow.reduce((s, ev) => s + Number(ev.shortfall || 0), 0))
+      : 0;
 
     return `
       <div class="dops-card-body no-pad dops-flex-col">
@@ -3306,7 +3556,7 @@
               </tr>
             </thead>
             <tbody>
-              ${effBelow.filter(ev => matchesQuickSearch(qNorm, [ev.ticket && ev.ticket.customer, ev.ticket && ev.ticket.product])).map(ev => `
+              ${shownBelow.map(ev => `
                 <tr class="rrow" data-rkey="sales_tickets" data-rid="${esc(String(ev.ticket.id || ''))}">
                   <td class="dops-trunc"><div class="dops-grp-head"><span class="dops-kind crit">Below Rate</span><strong>${esc(capField('customer', ev.ticket.customer || '-', 'sales_tickets'))}</strong>${renderRepBadge(ctx, txDateOf(ev.ticket), repDateOf(ev.ticket))}</div></td>
                   <td class="dops-trunc">${esc(capField('product', ev.ticket.product || '', 'sales_tickets'))} · ${fmtUSD(ev.soldPrice, 1)} vs ${fmtUSD(ev.agreedPrice, 1)}</td>
@@ -3315,20 +3565,10 @@
               `).join('')}
               ${qRows.map(q => {
                 const expKey = `quarry:${q.key}`;
-                const innerHit = Boolean(qNorm && !matchesQuickSearch(qNorm, [q.site, q.supplier, q.product]) && (q.tickets || []).some(t => matchesQuickSearch(qNorm, [t.ticket_no, t.truck, t.driver, t.truck_owner])));
+                const innerHit = Boolean(isFiltered && qNorm && !matchesQuickSearch(qNorm, [q.site, q.supplier, q.product, q.company]));
                 const isExp = Boolean(expMap[expKey] || innerHit);
                 const repBadge = renderGroupRepBadge(ctx, q.repShiftCount, q.loads, q.repShiftDates, dm.targetDate);
-                const subTkts = isExp ? (q.tickets || []).filter(t => {
-                  if (qFilter === 'rep_shifted' && !hasRepShift(t)) return false;
-                  if (qFilter === 'overtime' && !t.overtime) return false;
-                  if (qFilter === 'night' && !isNightDispatchRow(t, dm.targetDate)) return false;
-                  if (qFilter === 'turnaround') {
-                    const st = window.MFG_TELEMATICS && typeof window.MFG_TELEMATICS.getTicketTurnaroundStamp === 'function' ? window.MFG_TELEMATICS.getTicketTurnaroundStamp('raw_purchases', t) : null;
-                    if (!st || !st.turnaround_flagged) return false;
-                  }
-                  if (innerHit && !matchesQuickSearch(qNorm, [t.ticket_no, t.truck, t.driver, t.truck_owner])) return false;
-                  return true;
-                }) : [];
+                const subTkts = isExp ? (q.tickets || []) : [];
                 return `
                   <tr class="dops-group-row${isExp ? ' is-expanded' : ''}" data-dops-expand="${esc(expKey)}" tabindex="0" data-ui-tip="Click to ${isExp ? 'collapse' : 'expand'} ${fmtNum(q.loads)} material ${q.loads === 1 ? 'ticket' : 'tickets'} from ${esc(q.site)}">
                     <td class="dops-trunc">
@@ -3401,13 +3641,13 @@
                   </tr>
                 `;
               }).join('')}
-              ${!qRows.length && !showRulesUsed.length && !effBelow.length ? `<tr><td colspan="3" class="dops-empty">${qFilter !== 'all' || qNorm ? `No material entries match the active spotlight filter on ${esc(fmtShortDay(dm.targetDate))}.` : `No material purchases or rate agreements active on ${esc(fmtShortDay(dm.targetDate))}.`}</td></tr>` : ''}
+              ${!qRows.length && !showRulesUsed.length && !shownBelow.length ? `<tr><td colspan="3" class="dops-empty">${qFilter !== 'all' || qNorm ? `No material entries match the active spotlight filter on ${esc(fmtShortDay(dm.targetDate))}.` : `No material purchases or rate agreements active on ${esc(fmtShortDay(dm.targetDate))}.`}</td></tr>` : ''}
             </tbody>
             <tfoot>
               <tr>
-                <td>${fmtNum(qRows.length)} Source ${qRows.length === 1 ? 'Site' : 'Sites'} (${fmtNum(dm.rawSum.loads)} loads · ${fmtNum(dm.rawSum.m3, 0)} m³)</td>
-                <td>${fmtNum(dm.activeRulesUsed.length)} Active Rules Used</td>
-                <td class="r">${fmtUSD(dm.rawSum.totalCost, 0)}</td>
+                <td>${fmtNum(qRows.length)} Source ${qRows.length === 1 ? 'Site' : 'Sites'} (${fmtNum(footRaw.loads)} loads · ${fmtNum(footRaw.m3, 0)} m³)</td>
+                <td>${fmtNum(isFiltered ? showRulesUsed.length : dm.activeRulesUsed.length)} Active Rules Used</td>
+                <td class="r">${isFiltered && !qRows.length && belowShortSum > 0 ? `-${fmtUSD(belowShortSum, 0)}` : fmtUSD(footRaw.totalCost, 0)}</td>
               </tr>
             </tfoot>
           </table>
@@ -3492,12 +3732,24 @@
     }
     const qFilter = String(ctx.STATE.dailyOpsQuickFilter || 'all');
     const qNorm = String(ctx.STATE.dailyOpsQuickSearch || '').trim().toLowerCase();
+    const isFiltered = qFilter !== 'all' || Boolean(qNorm);
     const expMap = ctx.STATE.dailyOpsExpanded || {};
     const round2 = ctx.round2;
 
     if (lens === 'stock' || lens === 'items') {
-      const items = qFilter === 'turnaround' ? [] : dm.dayExpItems.filter(it => matchesQuickSearch(qNorm, [it.item_name, it.subcategory, it.category, it.target_equipment, it.warehouse_location]));
-      const wh = qFilter === 'turnaround' ? [] : dm.dayWhMoves.filter(wm => matchesQuickSearch(qNorm, [wm.item_name, wm.warehouse_location, wm.target_equipment]));
+      const noItemFilter = qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions' || qFilter === 'turnaround';
+      const repExpIds = qFilter === 'rep_shifted'
+        ? new Set((dm.expenseBillRows || []).filter(b => b.isRepShifted).map(b => String(b.id || '')))
+        : null;
+      const items = noItemFilter ? [] : dm.dayExpItems.filter(it => {
+        if (repExpIds && !repExpIds.has(String(it.expense_id || ''))) return false;
+        return matchesQuickSearch(qNorm, [it.item_name, it.subcategory, it.category, it.target_equipment, it.warehouse_location]);
+      });
+      const wh = noItemFilter ? [] : dm.dayWhMoves.filter(wm => {
+        if (qFilter === 'rep_shifted' && !hasRepShift(wm)) return false;
+        return matchesQuickSearch(qNorm, [wm.item_name, wm.warehouse_location, wm.target_equipment]);
+      });
+      const itemsTotal = isFiltered ? round2(items.reduce((s, it) => s + Number(it.line_total || 0), 0)) : dm.expTotal;
       return `
         <div class="dops-card-body no-pad dops-flex-col">
           <div class="dops-tbl-scroll">
@@ -3530,7 +3782,7 @@
               <tfoot>
                 <tr>
                   <td colspan="2">${fmtNum(items.length)} Line Items · ${fmtNum(wh.length)} Stock Moves</td>
-                  <td class="r">${fmtUSD(dm.expTotal, 0)}</td>
+                  <td class="r">${fmtUSD(itemsTotal, 0)}</td>
                 </tr>
               </tfoot>
             </table>
@@ -3576,6 +3828,21 @@
       const billBadgeCls = b => (b.isPending ? 'maint' : (b.isCredit ? 'rule' : 'exp'));
       const billAmt = b => (b.isPending && b.amount === 0 ? 'Pending' : fmtUSD(b.amount, 0));
       const billNote = b => b.notes || (b.itemNames && b.itemNames.length ? b.itemNames.join(', ') : '');
+      let fBillCnt = dm.expCount, fItemCnt = dm.dayExpItems.length, fCashExp = dm.cashExp, fCredExp = dm.creditExp, fTotExp = dm.expTotal;
+      if (isFiltered) {
+        fBillCnt = bills.length;
+        fItemCnt = bills.reduce((a, b) => a + (b.itemNames ? b.itemNames.length : 0), 0);
+        fCashExp = 0; fCredExp = 0; fTotExp = 0;
+        for (let i = 0; i < bills.length; i++) {
+          const b = bills[i];
+          fTotExp += Number(b.amount || 0);
+          if (b.isCash) fCashExp += Number(b.amount || 0);
+          else if (b.isCredit) fCredExp += Number(b.amount || 0);
+        }
+        fCashExp = round2(fCashExp);
+        fCredExp = round2(fCredExp);
+        fTotExp = round2(fTotExp);
+      }
       return `
       <div class="dops-card-body no-pad dops-flex-col">
         <div class="dops-tbl-scroll">
@@ -3640,9 +3907,9 @@
             </tbody>
             <tfoot>
               <tr>
-                <td>${fmtNum(dm.expCount)} ${dm.expCount === 1 ? 'Bill' : 'Bills'} · ${fmtNum(dm.dayExpItems.length)} ${dm.dayExpItems.length === 1 ? 'Item' : 'Items'}</td>
-                <td>Cash ${fmtUSD(dm.cashExp, 0)} · Credit ${fmtUSD(dm.creditExp, 0)}</td>
-                <td class="r">${fmtUSD(dm.expTotal, 0)}</td>
+                <td>${fmtNum(fBillCnt)} ${fBillCnt === 1 ? 'Bill' : 'Bills'} · ${fmtNum(fItemCnt)} ${fItemCnt === 1 ? 'Item' : 'Items'}</td>
+                <td>Cash ${fmtUSD(fCashExp, 0)} · Credit ${fmtUSD(fCredExp, 0)}</td>
+                <td class="r">${fmtUSD(fTotExp, 0)}</td>
               </tr>
             </tfoot>
           </table>
@@ -3657,20 +3924,42 @@
     const full = Boolean(perms.canFullPnl);
     const filtersOff = qFilter === 'all' && !qNorm;
     const tie = full && filtersOff;
-    const catRows = (dm.expCategoryRows || []).filter(r => {
-      if (qFilter === 'rep_shifted' && !(r.repShiftCount > 0)) return false;
-      if (qFilter === 'exceptions' && !(r.pending > 0)) return false;
-      if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'turnaround') return false;
-      // VAT lines are not a cost of the day: a seat that sees the profit never has them in this table,
-      // with or without a search on.
-      if (full && !(r.costCount > 0)) return false;
-      if (qNorm) {
-        const cHit = matchesQuickSearch(qNorm, [r.label, r.category, r.method]);
-        const bHit = (r.bills || []).some(b => matchesQuickSearch(qNorm, [b.supplier, b.equipment, b.notes, b.invoice]));
-        if (!cHit && !bHit) return false;
+    let catRows = dm.expCategoryRows || [];
+    if (filtersOff) {
+      if (full) catRows = catRows.filter(r => r.costCount > 0);
+    } else if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'turnaround') {
+      catRows = [];
+    } else {
+      const projected = [];
+      for (let i = 0; i < catRows.length; i++) {
+        const r = catRows[i];
+        const cHit = !qNorm || matchesQuickSearch(qNorm, [r.label, r.category, r.method]);
+        const matchBills = (r.bills || []).filter(b => {
+          if (full && b.isVat) return false;
+          if (qFilter === 'rep_shifted' && !b.isRepShifted) return false;
+          if (qFilter === 'exceptions' && !b.isPending) return false;
+          if (qNorm && !cHit && !matchesQuickSearch(qNorm, [b.supplier, b.equipment, b.notes, b.invoice])) return false;
+          return true;
+        });
+        if (!matchBills.length) continue;
+        let amount = 0, exVat = 0, costCount = 0, pending = 0, repShiftCount = 0;
+        const repShiftDates = [];
+        for (let k = 0; k < matchBills.length; k++) {
+          const b = matchBills[k];
+          amount = round2(amount + b.amount);
+          if (!b.isVat) { exVat = round2(exVat + b.amount); costCount += 1; }
+          if (b.isPending) pending += 1;
+          if (b.isRepShifted) {
+            repShiftCount += 1;
+            if (b.repDate && !repShiftDates.includes(b.repDate)) repShiftDates.push(b.repDate);
+          }
+        }
+        projected.push(Object.assign({}, r, {
+          bills: matchBills, amount, exVat, count: matchBills.length, costCount, pending, repShiftCount, repShiftDates
+        }));
       }
-      return true;
-    });
+      catRows = projected;
+    }
     const costRows = catRows.map(r => ({
       kind: 'exp',
       tone: 'e',
@@ -3706,6 +3995,24 @@
     const costsTotal = tie ? round2(Number(dm.rawSum.totalCost || 0) + Number(dm.expExVat || 0) + Number(dm.salariesPaid || 0) + Number(dm.salesSum.commUsd || 0)) : 0;
     const vatOnBills = tie ? round2(Number(dm.expTotal || 0) - Number(dm.expExVat || 0)) : 0;
     const opProfit = Number(dm.operatingProfit || 0);
+    let footCashExp = dm.cashExp, footCredExp = dm.creditExp, footTotExp = dm.expTotal;
+    if (!tie && !filtersOff) {
+      footCashExp = 0; footCredExp = 0; footTotExp = 0;
+      for (let i = 0; i < costRows.length; i++) {
+        const cr = costRows[i];
+        if (cr.kind !== 'exp' || !cr.cat) continue;
+        const bs = cr.cat.bills || [];
+        for (let k = 0; k < bs.length; k++) {
+          const b = bs[k];
+          footTotExp += Number(b.amount || 0);
+          if (b.isCash) footCashExp += Number(b.amount || 0);
+          else if (b.isCredit) footCredExp += Number(b.amount || 0);
+        }
+      }
+      footCashExp = round2(footCashExp);
+      footCredExp = round2(footCredExp);
+      footTotExp = round2(footTotExp);
+    }
     return `
         <div class="dops-card-body no-pad dops-flex-col">
           <div class="dops-tbl-scroll">
@@ -3731,10 +4038,11 @@
                   }
                   const r = row.cat;
                   const expKey = `expcat:${r.key}`;
-                  const isExp = Boolean(expMap[expKey]);
+                  const innerHit = Boolean(!filtersOff && qNorm && !matchesQuickSearch(qNorm, [r.label, r.category, r.method]));
+                  const isExp = Boolean(expMap[expKey] || innerHit);
                   // The reporting-day chip stays on the bills (opened rows); on a filtered view it marks the category too.
                   const repBadge = qFilter === 'rep_shifted' ? renderGroupRepBadge(ctx, r.repShiftCount, r.count, r.repShiftDates, dm.targetDate) : '';
-                  const subBills = isExp ? (r.bills || []).filter(b => (qFilter !== 'rep_shifted' || b.isRepShifted) && !(full && b.isVat)) : [];
+                  const subBills = isExp ? (filtersOff ? (r.bills || []).filter(b => !(full && b.isVat)) : (r.bills || [])) : [];
                   const cntHtml = r.pending
                     ? `<span class="dops-kind maint">Pending</span>`
                     : `<span class="dops-cost-cnt">· ${fmtNum(row.count)} ${row.count === 1 ? 'bill' : 'bills'}</span>`;
@@ -3772,8 +4080,8 @@
                   <td class="r ${opProfit < 0 ? 'crit' : 'good'}" data-ui-tip="Operating profit: sales before VAT less every cost of the day"><span class="dops-cost-res">${opProfit < 0 ? 'Loss' : 'Profit'}</span> <b>${fmtUSD(opProfit, 0)}</b></td>
                 </tr>` : `
                 <tr>
-                  <td colspan="2">Cash ${fmtUSD(dm.cashExp, 0)} · Credit ${fmtUSD(dm.creditExp, 0)}</td>
-                  <td class="r">${fmtUSD(dm.expTotal, 0)}</td>
+                  <td colspan="2">Cash ${fmtUSD(footCashExp, 0)} · Credit ${fmtUSD(footCredExp, 0)}</td>
+                  <td class="r">${fmtUSD(footTotExp, 0)}</td>
                 </tr>`}
               </tfoot>
             </table>
@@ -3939,6 +4247,8 @@
     }
     const qFilter = String(ctx.STATE.dailyOpsQuickFilter || 'all');
     const qNorm = String(ctx.STATE.dailyOpsQuickSearch || '').trim().toLowerCase();
+    const isFiltered = qFilter !== 'all' || Boolean(qNorm);
+    const round2 = ctx.round2;
     // In, Out, Net and the closing till are on the Treasury & Cash card above the panels (one place, with the
     // 7-day comparison behind it); the panel is the list of movements. Only a Lebanese pound till balance, which
     // the card has no room for, keeps a line here.
@@ -3977,6 +4287,15 @@
       if (!extRows.length) {
         return `<div class="dops-card-body no-pad dops-flex-col">${cashTopBarHtml}<div class="dops-empty">No matching external treasury movements on ${esc(fmtShortDay(dm.targetDate))}.</div></div>`;
       }
+      let fExtInEq = dm.extInEq, fExtInCnt = dm.extInCount, fExtOutEq = dm.extOutEq, fExtOutCnt = dm.extOutCount;
+      if (isFiltered) {
+        fExtInEq = 0; fExtInCnt = 0; fExtOutEq = 0; fExtOutCnt = 0;
+        for (let i = 0; i < extRows.length; i++) {
+          const ex = extRows[i];
+          if (ex.isOut) { fExtOutEq = round2(fExtOutEq + ex.eqAmt); fExtOutCnt += 1; }
+          else { fExtInEq = round2(fExtInEq + ex.eqAmt); fExtInCnt += 1; }
+        }
+      }
       return `
         <div class="dops-card-body no-pad dops-flex-col">
           ${cashTopBarHtml}
@@ -3995,8 +4314,8 @@
               </tbody>
               <tfoot>
                 <tr>
-                  <td colspan="2">In +${fmtUSD(dm.extInEq, 0)} (${dm.extInCount}) · Out -${fmtUSD(dm.extOutEq, 0)} (${dm.extOutCount})</td>
-                  <td class="r">Net: ${dm.extInEq - dm.extOutEq >= 0 ? '+' : ''}${fmtUSD(dm.extInEq - dm.extOutEq, 0)}</td>
+                  <td colspan="2">In +${fmtUSD(fExtInEq, 0)} (${fExtInCnt}) · Out -${fmtUSD(fExtOutEq, 0)} (${fExtOutCnt})</td>
+                  <td class="r">Net: ${fExtInEq - fExtOutEq >= 0 ? '+' : ''}${fmtUSD(fExtInEq - fExtOutEq, 0)}</td>
                 </tr>
               </tfoot>
             </table>
@@ -4015,6 +4334,9 @@
       if (!convRows.length && !lnRows.length && (!dm.dayFxRates.length || qFilter !== 'all')) {
         return `<div class="dops-card-body no-pad dops-flex-col">${cashTopBarHtml}<div class="dops-empty">No matching FX currency conversions or loan movements on ${esc(fmtShortDay(dm.targetDate))} · Active FX ${fmtNum(dm.fxRate, 0)} LBP/$.</div></div>`;
       }
+      const fConvUsd = isFiltered ? round2(convRows.reduce((s, cv) => s + Number(cv.usdMag || 0), 0)) : dm.totConvUsd;
+      const fConvCnt = isFiltered ? convRows.length : dm.convItems.length;
+      const fLoansNet = isFiltered ? round2(lnRows.reduce((s, ln) => s + (ln.isInflow ? Number(ln.eqAmt || 0) : -Number(ln.eqAmt || 0)), 0)) : round2(dm.loanInEq - dm.loanOutEq);
       return `
         <div class="dops-card-body no-pad dops-flex-col">
           ${cashTopBarHtml}
@@ -4046,8 +4368,8 @@
               </tbody>
               <tfoot>
                 <tr>
-                  <td colspan="2">FX Converted: ${fmtUSD(dm.totConvUsd, 0)} (${dm.convItems.length})</td>
-                  <td class="r">Loans: ${dm.loanInEq - dm.loanOutEq >= 0 ? '+' : ''}${fmtUSD(dm.loanInEq - dm.loanOutEq, 0)}</td>
+                  <td colspan="2">FX Converted: ${fmtUSD(fConvUsd, 0)} (${fConvCnt})</td>
+                  <td class="r">Loans: ${fLoansNet >= 0 ? '+' : ''}${fmtUSD(fLoansNet, 0)}</td>
                 </tr>
               </tfoot>
             </table>
@@ -4094,6 +4416,9 @@
       };
       const arapGroups = groupCashMoves(rcptRows.map(r => arapMove(r, true)), { splitByCompany: !isSingleCo })
         .concat(groupCashMoves(setRows.map(s => arapMove(s, false)), { splitByCompany: !isSingleCo }));
+      const fArUsd = isFiltered ? round2(rcptRows.reduce((s, r) => s + Number(r.amount || 0) + Number(r.discount || 0), 0)) : dm.arCollected;
+      const fArCnt = isFiltered ? rcptRows.length : dm.arRcptCount;
+      const fApUsd = isFiltered ? round2(setRows.reduce((s, sp) => s + Number(sp.amount || 0) + Number(sp.discount || 0), 0)) : dm.apPaid;
       return `
         <div class="dops-card-body no-pad dops-flex-col">
           ${cashTopBarHtml}
@@ -4112,8 +4437,8 @@
               </tbody>
               <tfoot>
                 <tr>
-                  <td colspan="2">Receipts +${fmtUSD(dm.arCollected, 0)} (${dm.arRcptCount})</td>
-                  <td class="r">Payments -${fmtUSD(dm.apPaid, 0)}</td>
+                  <td colspan="2">Receipts +${fmtUSD(fArUsd, 0)} (${fArCnt})</td>
+                  <td class="r">Payments -${fmtUSD(fApUsd, 0)}</td>
                 </tr>
               </tfoot>
             </table>
@@ -4128,6 +4453,23 @@
       if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions' || qFilter === 'turnaround') return false;
       return matchesQuickSearch(qNorm, [m.party, m.badgeTxt, m.detail, m.company]);
     });
+    let fRcpts = dm.arCollected, fCashSales = dm.salesSum.cashNet;
+    let fExtLoans = dm.extInEq + dm.loanInEq - dm.extOutEq - dm.loanOutEq, fNetCash = dm.netCashFlow;
+    if (isFiltered) {
+      fRcpts = 0; fCashSales = 0; fExtLoans = 0; fNetCash = 0;
+      for (let i = 0; i < moves.length; i++) {
+        const m = moves[i];
+        const a = Number(m.amount || 0);
+        if (m.rkey === 'receipts') fRcpts += a;
+        else if (m.rkey === 'sales_tickets') fCashSales += a;
+        else if (m.rkey === 'external_movements' || m.rkey === 'loans' || m.rkey === 'loan_settlements') fExtLoans += a;
+        if (!m.isFx) fNetCash += a;
+      }
+      fRcpts = round2(fRcpts);
+      fCashSales = round2(fCashSales);
+      fExtLoans = round2(fExtLoans);
+      fNetCash = round2(fNetCash);
+    }
     return `
       <div class="dops-card-body no-pad dops-flex-col">
         ${cashTopBarHtml}
@@ -4146,9 +4488,9 @@
             </tbody>
             <tfoot>
               <tr>
-                <td>Receipts +${fmtUSD(dm.arCollected, 0)} · Cash Sales +${fmtUSD(dm.salesSum.cashNet, 0)}</td>
-                <td>External &amp; Loans ${dm.extInEq + dm.loanInEq - dm.extOutEq - dm.loanOutEq >= 0 ? '+' : ''}${fmtUSD(dm.extInEq + dm.loanInEq - dm.extOutEq - dm.loanOutEq, 0)} · Rate ${fmtNum(dm.fxRate, 0)}</td>
-                <td class="r">${dm.netCashFlow > 0 ? '+' : ''}${fmtUSD(dm.netCashFlow, 0)}</td>
+                <td>Receipts +${fmtUSD(fRcpts, 0)} · Cash Sales +${fmtUSD(fCashSales, 0)}</td>
+                <td>External &amp; Loans ${fExtLoans >= 0 ? '+' : ''}${fmtUSD(fExtLoans, 0)} · Rate ${fmtNum(dm.fxRate, 0)}</td>
+                <td class="r">${fNetCash > 0 ? '+' : ''}${fmtUSD(fNetCash, 0)}</td>
               </tr>
             </tfoot>
           </table>
@@ -4162,6 +4504,8 @@
     const { esc, ic, fmtUSD, fmtNum, coBadge, relLink } = ctx;
     const qFilter = String(ctx.STATE.dailyOpsQuickFilter || 'all');
     const qNorm = String(ctx.STATE.dailyOpsQuickSearch || '').trim().toLowerCase();
+    const isFiltered = qFilter !== 'all' || Boolean(qNorm);
+    const round2 = ctx.round2;
     const expMap = ctx.STATE.dailyOpsExpanded || {};
     const maintCount = dm.dayOilLogs.length + dm.dayRepairs.length + dm.dayDefects.length + dm.dayPartMoves.length;
 
@@ -4215,6 +4559,17 @@
     const taVisFiltered = qFilter === 'turnaround'
       ? taFlaggedVisits.filter(v => matchesQuickSearch(qNorm, [v.equipment, v.siteName, v.company, v.pairedParty]))
       : [];
+    const sumFuelRows = list => {
+      let boughtL = 0, issuedL = 0;
+      for (let i = 0; i < list.length; i++) {
+        const fl = list[i];
+        const itemStr = String(fl.item || fl.fuel_type || 'Diesel');
+        const q = Number(fl.litres || 0);
+        if (ctx.isDieselTankRefillIntake && ctx.isDieselTankRefillIntake(fl)) boughtL += q;
+        else if (!/grease/i.test(itemStr) && /diesel|mazout/i.test(itemStr)) issuedL += q;
+      }
+      return { boughtL: round2(boughtL), issuedL: round2(issuedL) };
+    };
     const onSitePanelLbl = (typeof window !== 'undefined' && window.MFG_I18N && typeof window.MFG_I18N.t === 'function' && ctx.STATE && ctx.STATE.lang && ctx.STATE.lang !== 'en')
       ? window.MFG_I18N.t('On site now')
       : 'On site now';
@@ -4237,6 +4592,10 @@
         return matchesQuickSearch(qNorm, [df.equipment, df.severity, df.part_name, df.description, df.notes]);
       });
       const hasMaint = malfFiltered.length || oilFiltered.length || repFiltered.length || defFiltered.length || taVisFiltered.length;
+      const fOilCnt = isFiltered ? oilFiltered.length : dm.dayOilLogs.length;
+      const fRepCnt = isFiltered ? repFiltered.length : dm.dayRepairs.length;
+      const fDefCnt = isFiltered ? defFiltered.length : dm.dayDefects.length;
+      const fMalfL = isFiltered ? round2(malfFiltered.reduce((s, m) => s + Number(m.litres || 0), 0)) : dm.malfNetL;
       return `
         <div class="dops-card-body no-pad dops-flex-col">
           ${topStripHtml}
@@ -4289,8 +4648,8 @@
               </tbody>
               <tfoot>
                 <tr>
-                  <td colspan="2">Oil ${fmtNum(dm.dayOilLogs.length)} · Repairs ${fmtNum(dm.dayRepairs.length)} · Defects ${fmtNum(dm.dayDefects.length)}</td>
-                  <td class="r">Variance: ${fmtNum(dm.malfNetL, 0)} L</td>
+                  <td colspan="2">Oil ${fmtNum(fOilCnt)} · Repairs ${fmtNum(fRepCnt)} · Defects ${fmtNum(fDefCnt)}</td>
+                  <td class="r">Variance: ${fmtNum(fMalfL, 0)} L</td>
                 </tr>
               </tfoot>
             </table>
@@ -4301,18 +4660,51 @@
 
     if (lens === 'units') {
       const allUnits = dm.fuelUnitRows || [];
-      const unitRows = allUnits.filter(fu => {
-        if (qFilter === 'rep_shifted' && !(fu.repShiftCount > 0)) return false;
-        if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions') return false;
-        if (qFilter === 'turnaround' && !hasFlaggedTaEquip(fu.equipment)) return false;
-        if (qNorm) {
-          const uHit = matchesQuickSearch(qNorm, [fu.equipment, fu.category, fu.drivers.join(' '), fu.company]);
-          const fHit = (fu.fills || []).some(fl => matchesQuickSearch(qNorm, [fl.ticket_no, fl.driver, fl.item, fl.notes]));
-          if (!uHit && !fHit) return false;
+      let unitRows = allUnits;
+      if (isFiltered) {
+        if (qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions') {
+          unitRows = [];
+        } else {
+          const projected = [];
+          for (let i = 0; i < allUnits.length; i++) {
+            const fu = allUnits[i];
+            if (qFilter === 'turnaround' && !hasFlaggedTaEquip(fu.equipment)) continue;
+            const uHeaderHit = !qNorm || matchesQuickSearch(qNorm, [fu.equipment, fu.category, fu.company]);
+            const matchFills = (fu.fills || []).filter(fl => {
+              if (qFilter === 'rep_shifted' && !hasRepShift(fl)) return false;
+              if (qNorm && !uHeaderHit && !matchesQuickSearch(qNorm, [fl.driver, fl.ticket_no, fl.item, fl.notes])) return false;
+              return true;
+            });
+            if (!matchFills.length) continue;
+            let fillsCount = 0, litres = 0, maxOdo = 0, odoDelta = 0, repShiftCount = 0;
+            const drivers = [], repShiftDates = [];
+            for (let k = 0; k < matchFills.length; k++) {
+              const fl = matchFills[k];
+              fillsCount += 1;
+              litres = round2(litres + Number(fl.litres || 0));
+              if (fl.driver && !drivers.includes(fl.driver)) drivers.push(fl.driver);
+              const prevOdo = Number(fl.prev_odometer || 0);
+              const curOdo = Number(fl.odometer || 0);
+              if (curOdo > maxOdo) maxOdo = curOdo;
+              if (curOdo > prevOdo && prevOdo > 0) odoDelta += (curOdo - prevOdo);
+              if (hasRepShift(fl)) {
+                const rpD = repDateOf(fl);
+                repShiftCount += 1;
+                if (rpD && !repShiftDates.includes(rpD)) repShiftDates.push(rpD);
+              }
+            }
+            projected.push(Object.assign({}, fu, {
+              fillsCount, litres, drivers, maxOdo, odoDelta, repShiftCount, repShiftDates, fills: matchFills
+            }));
+          }
+          unitRows = projected.sort((a, b) => b.litres - a.litres);
         }
-        return true;
-      });
-      const maxL = allUnits.length ? Math.max(1, ...allUnits.map(u => Math.abs(u.litres))) : 1;
+      }
+      const maxL = unitRows.length ? Math.max(1, ...unitRows.map(u => Math.abs(u.litres))) : 1;
+      const allMatchFills = isFiltered ? unitRows.reduce((acc, fu) => acc.concat(fu.fills || []), []) : [];
+      const fFuel = isFiltered ? sumFuelRows(allMatchFills) : { boughtL: dm.dieselBoughtL, issuedL: dm.dieselIssuedL };
+      const fUnitsCnt = unitRows.length;
+      const fFillsCnt = isFiltered ? allMatchFills.length : dm.fuelFillsCount;
       return `
         <div class="dops-card-body no-pad dops-flex-col">
           ${topStripHtml}
@@ -4343,11 +4735,11 @@
                 ${unitRows.map(fu => {
                   const pct = Math.min(100, Math.max(4, Math.round((Math.abs(fu.litres) / maxL) * 100)));
                   const expKey = `fuel:${fu.key}`;
-                  const innerHit = Boolean(qNorm && !matchesQuickSearch(qNorm, [fu.equipment, fu.drivers.join(' ')]) && (fu.fills || []).some(fl => matchesQuickSearch(qNorm, [fl.ticket_no, fl.notes])));
+                  const innerHit = Boolean(isFiltered && qNorm && !matchesQuickSearch(qNorm, [fu.equipment, fu.category, fu.company]));
                   const isExp = Boolean(expMap[expKey] || innerHit);
                   const repBadge = renderGroupRepBadge(ctx, fu.repShiftCount, fu.fillsCount, fu.repShiftDates, dm.targetDate);
                   const odoTag = fu.odoDelta > 0 ? ` <span class="dops-odo-tag">+${fmtNum(fu.odoDelta, 0)} km</span>` : (fu.maxOdo > 0 ? ` <span class="dops-odo-tag">${fmtNum(fu.maxOdo, 0)}</span>` : '');
-                  const subFills = isExp ? (fu.fills || []).filter(fl => qFilter !== 'rep_shifted' || hasRepShift(fl)) : [];
+                  const subFills = isExp ? (fu.fills || []) : [];
                   return `
                     <tr class="dops-group-row${isExp ? ' is-expanded' : ''}" data-dops-expand="${esc(expKey)}" tabindex="0" data-ui-tip="Click to ${isExp ? 'collapse' : 'expand'} ${fmtNum(fu.fillsCount)} fuel ${fu.fillsCount === 1 ? 'entry' : 'entries'} for ${esc(capField('equipment', fu.equipment, 'fuel_intakes'))}">
                       <td class="dops-trunc">
@@ -4397,8 +4789,8 @@
               </tbody>
               <tfoot>
                 <tr>
-                  <td>${fmtNum(allUnits.length)} Units · ${fmtNum(dm.fuelFillsCount)} Fills</td>
-                  <td>Issued ${fmtNum(dm.dieselIssuedL, 0)} L · Bought ${fmtNum(dm.dieselBoughtL, 0)} L</td>
+                  <td>${fmtNum(fUnitsCnt)} Units · ${fmtNum(fFillsCnt)} Fills</td>
+                  <td>Issued ${fmtNum(fFuel.issuedL, 0)} L · Bought ${fmtNum(fFuel.boughtL, 0)} L</td>
                   <td class="r">${dm.closingTankL != null ? `Tank ${fmtNum(dm.closingTankL, 0)} L` : ''}</td>
                 </tr>
               </tfoot>
@@ -4415,6 +4807,8 @@
       if (qFilter === 'turnaround' && !hasFlaggedTaEquip(fl.equipment)) return false;
       return matchesQuickSearch(qNorm, [fl.equipment, fl.driver, fl.item, fl.ticket_no, fl.equipment_category, fl.notes, fl.company]);
     });
+    const fFuelMain = isFiltered ? sumFuelRows(fuels) : { boughtL: dm.dieselBoughtL, issuedL: dm.dieselIssuedL };
+    const fMainCnt = isFiltered ? fuels.length : dm.fuelFillsCount;
     return `
       <div class="dops-card-body no-pad dops-flex-col">
         ${topStripHtml}
@@ -4477,8 +4871,8 @@
             </tbody>
             <tfoot>
               <tr>
-                <td>${fmtNum(dm.fuelFillsCount)} Fills · Bought ${fmtNum(dm.dieselBoughtL, 0)} L</td>
-                <td>Issued ${fmtNum(dm.dieselIssuedL, 0)} L</td>
+                <td>${fmtNum(fMainCnt)} Fills · Bought ${fmtNum(fFuelMain.boughtL, 0)} L</td>
+                <td>Issued ${fmtNum(fFuelMain.issuedL, 0)} L</td>
                 <td class="r">${dm.closingTankL != null ? `Tank ${fmtNum(dm.closingTankL, 0)} L` : ''}</td>
               </tr>
             </tfoot>
@@ -4571,6 +4965,8 @@
     const perms = resolveDopsPerms(ctx);
     const qFilter = String(ctx.STATE.dailyOpsQuickFilter || 'all');
     const qNorm = String(ctx.STATE.dailyOpsQuickSearch || '').trim().toLowerCase();
+    const isFiltered = qFilter !== 'all' || Boolean(qNorm);
+    const round2 = ctx.round2;
     const expMap = ctx.STATE.dailyOpsExpanded || {};
 
     if (lens === 'trend') {
@@ -4582,8 +4978,10 @@
         if (qFilter === 'rep_shifted' || qFilter === 'overtime' || qFilter === 'night' || qFilter === 'exceptions' || qFilter === 'turnaround') return false;
         return matchesQuickSearch(qNorm, [ad.cleanName, ad.cleanSub, ad.cleanLabel]);
       });
-      const addCnt = (dm.dayRegAdds || []).length;
-      const polCnt = Number(dm.newPoliciesCount || 0);
+      const addCnt = isFiltered ? adds.length : (dm.dayRegAdds || []).length;
+      const polCnt = isFiltered
+        ? (qFilter !== 'all' ? 0 : dm.dayPriceRules.concat(dm.dayCreditTerms, dm.dayOtRates).filter(p => matchesQuickSearch(qNorm, [p.customer, p.supplier, p.product, p.site, p.region])).length)
+        : Number(dm.newPoliciesCount || 0);
       return `
         <div class="dops-card-body no-pad dops-flex-col">
           <div class="dops-tbl-scroll">

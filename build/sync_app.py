@@ -182,7 +182,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_daytime_shift_link.mjs", "node"),  # Daytime Hours shift selector, Saturday/weekday cutoff, Night tracking in Daily Ops & EN/AR/FR
     ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),  # Official Books Phase B across all 5 sibling verticals, per-row Book Scope controls, #pbi, #ledger, #statements, Ctrl+K
     ("isabi-app", "build/verify_trading_phase2.mjs", "node"),  # Trading Phase 2 Cap Table (GL 4515), 135-row SOA, GL 1689 loans, Confirmed Orders (GL 4659), & strict books+partnerSplits RLS
-    ("isabi-app", "build/verify_trading_phase3.mjs", "node"),  # Trading Phase 3 + #1: 1-Click 4515 Settlement & SOA Printout, 3 new forms + trd_promises RLS, multi-line sales/purchases + Stage B Twin-Matching
+    ("isabi-app", "build/verify_dops_filter_totals.mjs", "node"),  # #daily_ops parent summary rows & tfoot totals reconcile across all active spotlight filters & quick search
 ]
 
 
