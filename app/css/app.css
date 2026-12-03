@@ -3321,11 +3321,85 @@ table.m-grid tfoot tr td {
   text-align: center;
 }
 .auth-totp-paste-btn,
-.auth-totp-submit-btn {
+.auth-totp-submit-btn,
+.auth-push-btn {
   min-height: 44px;
   padding: 9px 14px;
   font-weight: 700;
   white-space: nowrap;
+}
+.auth-push-btn {
+  flex: 1 0 100%;
+  background: var(--surface-2, #FAFAF8);
+  border: 1px solid var(--line-strong, #D8D3C8);
+  color: var(--ink, #1F242D);
+}
+.auth-push-btn:hover:not(:disabled) {
+  border-color: var(--brass, #B8883B);
+  background: #F7F4EE;
+}
+.auth-push-box {
+  flex: 1 0 100%;
+  margin-top: 4px;
+}
+.auth-push-box[hidden] {
+  display: none !important;
+}
+.auth-push-card,
+.auth-push-wait {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(184, 136, 59, 0.45);
+  background: linear-gradient(180deg, #FFFDF8 0%, #F7F2E6 100%);
+}
+.auth-push-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.auth-push-num {
+  min-width: 56px;
+  height: 48px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--ink, #1F242D);
+  color: #F6DC9D;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+.auth-push-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.auth-push-hint {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink, #1F242D);
+}
+.auth-push-sub {
+  font-size: 12px;
+  color: var(--muted, #5E6673);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.auth-push-cancel-btn {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 700;
 }
 
 .totp-panel-card .totp-seat-bar {
@@ -42608,8 +42682,9 @@ video::-webkit-media-controls-start-playback-button {
 .tk-made-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
 .tk-key { margin-top: 10px; padding: 10px 12px; border: 1px dashed var(--brass-border, var(--brass)); border-radius: 8px; background: var(--surface-2); font-size: 18px; font-weight: 700; letter-spacing: 0.06em; overflow-wrap: anywhere; user-select: all; direction: ltr; text-align: left; }
 .tk-table-wrap { max-height: 300px; overflow: auto; }
-.tk-table td, .tk-table th { white-space: nowrap; }
-.tk-table tr.tk-row-off td { color: var(--muted); }
+.tk-table td, .tk-table th, .tk-totp-table td, .tk-totp-table th, .tk-totp-audit-table td, .tk-totp-audit-table th { white-space: nowrap; }
+.tk-table tr.tk-row-off td, .tk-totp-table tr.tk-row-off td { color: var(--muted); }
+.tk-subhdr { margin: 14px 0 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; color: var(--muted); text-transform: uppercase; }
 .tk-post-grid { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .tk-post-row { display: grid; grid-template-columns: 110px 170px auto minmax(0, 1fr); gap: 10px; align-items: center; }
 .till-owned-badge { margin-left: 6px; white-space: nowrap; }

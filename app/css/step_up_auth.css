@@ -467,6 +467,28 @@
 .sua-totp-submit-btn {
   min-height: 44px;
 }
+.sua-push-btn {
+  min-height: 44px;
+  flex: 1 0 100%;
+  border-radius: 9px;
+  font-size: 13.5px;
+  font-weight: 700;
+  background: #FAFAF8;
+  border: 1px solid #D7CFC2;
+  color: #1C1917;
+  cursor: pointer;
+}
+.sua-push-btn:hover:not(:disabled) {
+  border-color: #B8883B;
+  background: #F5EFE2;
+}
+.sua-push-box {
+  flex: 1 0 100%;
+  margin-top: 4px;
+}
+.sua-push-box[hidden] {
+  display: none !important;
+}
 
 @media (max-width: 520px) {
   .sua-card {

@@ -18022,7 +18022,63 @@
       "Debits": "المدين",
       "Shareholder Acknowledgment": "إقرار وتوقيع الشريك",
       "Authorized Finance & Managing Partner Sign-Off": "اعتماد الإدارة المالية والشريك المفوض",
-      "Partners & Cap Table": "الشركاء وجدول الحصص"
+      "Partners & Cap Table": "الشركاء وجدول الحصص",
+      "Approval request expired. Try again or enter your 6-digit code.": "انتهت صلاحية طلب الموافقة. حاول مرة أخرى أو أدخل الرمز المكون من 6 أرقام.",
+      "Approval request timed out. Try again or enter your 6-digit code.": "انتهت مهلة طلب الموافقة. حاول مرة أخرى أو أدخل الرمز المكون من 6 أرقام.",
+      "Approval request was denied on your phone.": "تم رفض طلب الموافقة على هاتفك.",
+      "Approve on Phone": "الموافقة عبر الهاتف",
+      "Approved on phone. Complete Face ID verification to finish.": "تمت الموافقة عبر الهاتف. أكمل التحقق ببصمة الوجه للمتابعة.",
+      "Cashier / Ref": "أمين الصندوق / المرجع",
+      "Confirm Revoke": "تأكيد الإلغاء",
+      "Enrolled POS Supervisor and Attendance Manager 6-digit Authenticators sync offline with each tablet. Revoking a key removes it on the tablet at the next sync without needing physical tablet access.": "تتزامن رموز المصادقة السداسية لمشرفي نقاط البيع ومديري الحضور دون إنترنت مع كل جهاز لوحي. إلغاء المفتاح يزيله من الجهاز عند المزامنة التالية دون الحاجة للوصول الفعلي.",
+      "Enter your work email first.": "أدخل بريدك الإلكتروني للعمل أولاً.",
+      "KIOSK AUTHENTICATOR KEYS & OVERRIDE AUDIT": "مفاتيح مصادقة الأكشاك وسجل التجاوزات",
+      "Kiosk Authenticator revoked": "تم إلغاء مفتاح مصادقة الكشك",
+      "Last Used": "آخر استخدام",
+      "Manager Unlock": "فتح قفل المدير",
+      "No kiosk Authenticators enrolled yet.": "لا توجد مفاتيح مصادقة مسجلة للأكشاك بعد.",
+      "No push-enabled phone is linked yet. Enter your 6-digit code or open Authenticator on your phone to enable 1-tap approvals.": "لا يوجد هاتف مرتبط ومفعل لإشعارات الموافقة حتى الآن. أدخل الرمز المكون من 6 أرقام أو افتح تطبيق المصادقة على هاتفك لتفعيل الموافقة بنقرة واحدة.",
+      "Online": "متصل",
+      "Open Authenticator on your phone and tap": "افتح تطبيق المصادقة على هاتفك واضغط على",
+      "RECENT OVERRIDE & UNLOCK AUDIT": "سجل التجاوزات وفتح القفل الأخير",
+      "Receipt Reprint": "إعادة طباعة إيصال",
+      "Remote Owner": "إلغاء المالك عن بُعد",
+      "Revoked": "ملغى",
+      "Sale Void": "إلغاء فاتورة",
+      "Supervisor / Manager": "المشرف / المدير",
+      "Time": "الوقت",
+      "Waiting for approval on phone": "بانتظار الموافقة على الهاتف",
+      "After Shift": "بعد الدوام",
+      "All Hours": "كل الساعات",
+      "Billed / Haul $": "المفوتر / تكلفة النقل $",
+      "Cash at Gate": "النقد على البوابة",
+      "Click to open Transportation lens in Panel 2": "انقر لفتح تفصيل النقل في اللوحة 2",
+      "Delivery Billed": "توصيل مفوتر",
+      "Delivery Billed to Clients": "توصيل مفوتر للعملاء",
+      "Evening & Bar": "المساء والبار",
+      "Fleet Split": "توزيع الأسطول",
+      "Fleet Split & Trip OT": "الأسطول وإضافي الرحلات",
+      "Haulage & Freight Bills": "فواتير النقل والشحن",
+      "Haulage Bill": "فاتورة نقل",
+      "Haulage Outlay": "إجمالي تكلفة النقل",
+      "Haulage Outlay (3rd-Party + Bills)": "تكلفة النقل (متعهدون + فواتير)",
+      "Leg & Trips": "المسار والرحلات",
+      "Mixed Company Shifts": "نوبات شركات مختلفة",
+      "N/A": "غير متاح",
+      "Night Crew & Fuel": "الطاقم الليلي والوقود",
+      "Off-Hours": "خارج الدوام",
+      "Off-Hours Margin": "هامش خارج الدوام",
+      "Off-Hours Sales": "مبيعات خارج الدوام",
+      "Open Transportation breakdown in Panel 2": "فتح تفصيل النقل في اللوحة 2",
+      "Own-Fleet Night Driver OT": "إضافي سائقي الأسطول الليلي",
+      "Pre-Shift": "ما قبل الدوام",
+      "Quarry Haul": "نقل محجر",
+      "Quarry Haulage": "نقل محجر",
+      "Quarry Haulage Cost": "تكلفة نقل المحاجر",
+      "Shift Scope": "نطاق المناوبة",
+      "Show all 24h day and off-hours entries": "عرض جميع قيود اليوم على مدار 24 ساعة",
+      "Transportation & Haulage": "النقل والترحيل",
+      "Truck / Carrier": "الشاحنة / الناقل"
     },
     fr: {
       "#1 Cheapest": "#1 Moins cher",
@@ -36026,7 +36082,63 @@
       "Debits": "Débits",
       "Shareholder Acknowledgment": "Approbation de l'associé",
       "Authorized Finance & Managing Partner Sign-Off": "Visa Direction Financière & Gérance",
-      "Partners & Cap Table": "Associés & Table de capitalisation"
+      "Partners & Cap Table": "Associés & Table de capitalisation",
+      "Approval request expired. Try again or enter your 6-digit code.": "La demande d'approbation a expiré. Réessayez ou saisissez votre code à 6 chiffres.",
+      "Approval request timed out. Try again or enter your 6-digit code.": "Délai d'attente dépassé pour la demande d'approbation. Réessayez ou saisissez votre code à 6 chiffres.",
+      "Approval request was denied on your phone.": "La demande d'approbation a été refusée sur votre téléphone.",
+      "Approve on Phone": "Approuver sur le téléphone",
+      "Approved on phone. Complete Face ID verification to finish.": "Approuvé sur le téléphone. Terminez la vérification Face ID pour continuer.",
+      "Cashier / Ref": "Caissier / Réf.",
+      "Confirm Revoke": "Confirmer la révocation",
+      "Enrolled POS Supervisor and Attendance Manager 6-digit Authenticators sync offline with each tablet. Revoking a key removes it on the tablet at the next sync without needing physical tablet access.": "Les authentificateurs à 6 chiffres des superviseurs PDV et responsables de présence se synchronisent hors ligne avec chaque tablette. Révoquer une clé la supprime sur la tablette lors de la prochaine synchronisation sans accès physique.",
+      "Enter your work email first.": "Saisissez d'abord votre e-mail professionnel.",
+      "KIOSK AUTHENTICATOR KEYS & OVERRIDE AUDIT": "CLÉS D'AUTHENTIFICATEUR KIOSQUE ET AUDIT DES DÉROGATIONS",
+      "Kiosk Authenticator revoked": "Authentificateur kiosque révoqué",
+      "Last Used": "Dernière utilisation",
+      "Manager Unlock": "Déverrouillage responsable",
+      "No kiosk Authenticators enrolled yet.": "Aucun authentificateur kiosque enregistré pour le moment.",
+      "No push-enabled phone is linked yet. Enter your 6-digit code or open Authenticator on your phone to enable 1-tap approvals.": "Aucun téléphone compatible avec les notifications n'est encore lié. Saisissez votre code à 6 chiffres ou ouvrez l'authentificateur sur votre téléphone pour activer l'approbation en un geste.",
+      "Online": "En ligne",
+      "Open Authenticator on your phone and tap": "Ouvrez l'authentificateur sur votre téléphone et appuyez sur",
+      "RECENT OVERRIDE & UNLOCK AUDIT": "AUDIT RÉCENT DES DÉROGATIONS ET DÉVERROUILLAGES",
+      "Receipt Reprint": "Réimpression reçu",
+      "Remote Owner": "Révocation propriétaire à distance",
+      "Revoked": "Révoqué",
+      "Sale Void": "Annulation vente",
+      "Supervisor / Manager": "Superviseur / Responsable",
+      "Time": "Heure",
+      "Waiting for approval on phone": "En attente d'approbation sur le téléphone",
+      "After Shift": "Après poste",
+      "All Hours": "Toutes les heures",
+      "Billed / Haul $": "Facturé / Coût $",
+      "Cash at Gate": "Espèces au portail",
+      "Click to open Transportation lens in Panel 2": "Cliquer pour ouvrir la vue Transport dans le panneau 2",
+      "Delivery Billed": "Livraison facturée",
+      "Delivery Billed to Clients": "Livraison facturée clients",
+      "Evening & Bar": "Soirée & Bar",
+      "Fleet Split": "Répartition flotte",
+      "Fleet Split & Trip OT": "Flotte & primes trajet",
+      "Haulage & Freight Bills": "Factures transport & fret",
+      "Haulage Bill": "Facture transport",
+      "Haulage Outlay": "Dépenses transport",
+      "Haulage Outlay (3rd-Party + Bills)": "Coût transport (tiers + factures)",
+      "Leg & Trips": "Trajet & rotations",
+      "Mixed Company Shifts": "Horaires mixtes par société",
+      "N/A": "N/D",
+      "Night Crew & Fuel": "Équipe nuit & gasoil",
+      "Off-Hours": "Hors horaires",
+      "Off-Hours Margin": "Marge hors horaires",
+      "Off-Hours Sales": "Ventes hors horaires",
+      "Open Transportation breakdown in Panel 2": "Ouvrir le détail transport dans le panneau 2",
+      "Own-Fleet Night Driver OT": "Heures sup. chauffeurs nuit",
+      "Pre-Shift": "Avant-poste",
+      "Quarry Haul": "Transport carrière",
+      "Quarry Haulage": "Transport carrière",
+      "Quarry Haulage Cost": "Coût transport carrière",
+      "Shift Scope": "Périmètre horaire",
+      "Show all 24h day and off-hours entries": "Afficher toutes les écritures sur 24h",
+      "Transportation & Haulage": "Transport & acheminement",
+      "Truck / Carrier": "Camion / Transporteur"
     }
   };
 
@@ -37208,6 +37320,53 @@
         ? `تصفية اللوحات الـ ${m[1]} للعمليات الليلية خارج ${shNm} (${m[3]}، الليل ${m[4]})`
         : `Filtrer les ${m[1]} panneaux sur les opérations de nuit hors ${shNm} (${m[3]}, nuit ${m[4]})`;
     }
+
+    m = trimmed.match(/^Filter all panels to off-hours operations outside\s+(.+?)\s*\(([^,]+),\s*Night\s+([^)]+)\)$/i);
+    if (m) {
+      const shNm = translateCore(m[1], lang, depth + 1);
+      return lang === 'ar'
+        ? `تصفية اللوحات لعمليات خارج الدوام خارج ${shNm} (${m[2]}، الليل ${m[3]})`
+        : `Filtrer les panneaux sur le hors-horaires hors ${shNm} (${m[2]}, nuit ${m[3]})`;
+    }
+
+    m = trimmed.match(/^Filter all panels to\s+(.+?)\s*\(([^)]+)\)$/i);
+    if (m) {
+      const shNm = translateCore(m[1], lang, depth + 1);
+      return lang === 'ar' ? `تصفية جميع اللوحات حسب ${shNm} (${m[2]})` : `Filtrer tous les panneaux sur ${shNm} (${m[2]})`;
+    }
+
+    m = trimmed.match(/^Filter to Daytime Hours\s*\(([^)]+)\)$/i);
+    if (m) return lang === 'ar' ? `تصفية حسب ساعات الدوام النهاري (${m[1]})` : `Filtrer sur les heures de jour (${m[1]})`;
+
+    m = trimmed.match(/^Filter to\s+(.+?)\s+outside\s+(.+)$/i);
+    if (m) {
+      const lbl = translateCore(m[1], lang, depth + 1);
+      return lang === 'ar' ? `تصفية حسب ${lbl} خارج ${m[2]}` : `Filtrer sur ${lbl} hors ${m[2]}`;
+    }
+
+    m = trimmed.match(/^Pre-Shift\s*\(Before\s+(.+)\)$/i);
+    if (m) {
+      const shNm = translateCore(m[1], lang, depth + 1);
+      return lang === 'ar' ? `ما قبل الدوام (قبل ${shNm})` : `Avant-poste (avant ${shNm})`;
+    }
+
+    m = trimmed.match(/^Transportation & Haulage\s*·\s*(.+)$/i);
+    if (m) return lang === 'ar' ? `النقل والترحيل · ${translateCore(m[1], lang, depth + 1)}` : `Transport & acheminement · ${translateCore(m[1], lang, depth + 1)}`;
+
+    m = trimmed.match(/^Delivery Billed\s*\(([\d,]+)\s*loads?\)$/i);
+    if (m) return lang === 'ar' ? `توصيل مفوتر (${m[1]} نقلة)` : `Livraison facturée (${m[1]} rotations)`;
+
+    m = trimmed.match(/^No matching delivery or haulage records on\s+(.+)\.$/i);
+    if (m) return lang === 'ar' ? `لا توجد قيود توصيل أو نقل مطابقة في ${m[1]}.` : `Aucune opération de livraison ou de transport correspondante le ${m[1]}.`;
+
+    m = trimmed.match(/^Note:\s*([\d,]+)\s*untimed\s+bills\s*&\s*treasury vouchers stay in Day Shift\s*&\s*All Hours\.$/i);
+    if (m) return lang === 'ar' ? `ملاحظة: ${m[1]} فواتير وسندات خزينة بلا توقيت تبقى ضمن دوام النهار وكل الساعات.` : `Note : ${m[1]} factures et pièces de trésorerie sans heure restent en poste de jour et toutes heures.`;
+
+    m = trimmed.match(/^Note:\s*([\d,]+)\s*untimed\s+expenses\s*&\s*treasury entries are kept in Day Shift\s*&\s*All Hours\.$/i);
+    if (m) return lang === 'ar' ? `ملاحظة: ${m[1]} مصاريف وقيود خزينة بلا توقيت تبقى ضمن دوام النهار وكل الساعات.` : `Note : ${m[1]} dépenses et écritures de trésorerie sans heure restent en poste de jour et toutes heures.`;
+
+    m = trimmed.match(/^Spread\s+([+-]?\$[\d.,kKmM]+)$/i);
+    if (m) return lang === 'ar' ? `الصافي ${m[1]}` : `Écart ${m[1]}`;
 
     m = trimmed.match(/^(\d+)\s+(night|overtime)\s+(dispatch|haul)s?$/i);
     if (m) {

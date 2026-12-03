@@ -191,11 +191,194 @@
 
   function isNightDispatchRow(r, defaultDateIso = '') {
     if (!r || r.voided) return false;
-    if (r.overtime) return true;
+    if (r.overtime || r.after_hours === true || r.after_hours === 1) return true;
     const t = String(r.time || '').trim();
     if (!t) return false;
     const dt = String(r.date || defaultDateIso || '').slice(0, 10);
     return isNightClockTime(t, r.company || 'WTC', dt);
+  }
+
+  function normalizeShiftScope(raw) {
+    const v = String(raw || 'all').trim().toLowerCase();
+    return (v === 'day' || v === 'off_hours') ? v : 'all';
+  }
+
+  function rowClockTime(r) {
+    if (!r) return '';
+    const t = r.time || r.in_time || r.shift_time || r.created_time || '';
+    if (t) return String(t).trim().slice(0, 5);
+    const ts = String(r.timestamp || r.entered_at || '');
+    if (ts.length >= 16 && (ts[10] === 'T' || ts[10] === ' ')) return ts.slice(11, 16);
+    return '';
+  }
+
+  function isRecordOffHours(ctx, r, defaultDateIso = '', ahSet = null) {
+    if (!r || r.voided) return false;
+    if (ahSet && r.id && ahSet.has(r.id)) return true;
+    if (r.overtime === true || r.overtime === 1 || r.after_hours === true || r.after_hours === 1) return true;
+    const tm = rowClockTime(r);
+    if (!tm) return false;
+    const dt = txDateOf(r) || String(r.date || defaultDateIso || '').slice(0, 10);
+    return isNightClockTime(tm, r.company || 'WTC', dt);
+  }
+
+  // Deterministic 3-leg Transportation Economics (Customer Delivery Billed, Raw Haulage Cost, 3rd-Party vs Own Fleet & RLS Driver Trip OT)
+  function summarizeTransport(ctx, salesList, rawList, expList, defaultDateIso, perms) {
+    const { round2, norm } = ctx;
+    const canPayroll = Boolean(perms && perms.canPayroll);
+    const canExp = Boolean(!perms || perms.canExp);
+    const listS = Array.isArray(salesList) ? salesList : [];
+    const listR = Array.isArray(rawList) ? rawList : [];
+    const listE = canExp && Array.isArray(expList) ? expList : [];
+    let billedRev = 0, deliveryLoads = 0, pickupLoads = 0;
+    let rawHaulCost = 0, rawOwnHaul = 0, rawThirdPartyHaul = 0, ownFleetTrips = 0, thirdPartyTrips = 0;
+    let ownFleetOffHoursTrips = 0, expTransportCost = 0, driverTripOtPay = 0;
+    const unitMap = new Map();
+    const legRows = [];
+    const upsertUnit = (truckName, company, isOwn, leg, trips, m3, tons, costUsd, billedUsd) => {
+      const lbl = String(truckName || (isOwn ? 'Company Fleet' : 'Third-Party Hauler')).trim() || 'Truck';
+      const uk = `${norm(company || 'WTC')}|${norm(lbl)}|${isOwn ? 1 : 0}`;
+      let u = unitMap.get(uk);
+      if (!u) {
+        u = { key: uk, truck: lbl, company: company || 'WTC', isOwn, trips: 0, m3: 0, tons: 0, billedUsd: 0, costUsd: 0, legs: new Set(), sampleRkey: '', sampleRid: '' };
+        unitMap.set(uk, u);
+      }
+      u.trips += trips;
+      u.m3 = round2(u.m3 + m3);
+      u.tons = round2(u.tons + tons);
+      u.costUsd = round2(u.costUsd + costUsd);
+      u.billedUsd = round2(u.billedUsd + billedUsd);
+      if (leg) u.legs.add(leg);
+      if (!u.subs) u.subs = new Set();
+      return u;
+    };
+    const appendUnitSub = (u, parts) => {
+      if (!u || !parts) return;
+      for (let idx = 0; idx < parts.length; idx++) {
+        const p = String(parts[idx] || '').trim();
+        if (p) u.subs.add(p);
+      }
+    };
+
+    for (let i = 0; i < listS.length; i++) {
+      const s = listS[i];
+      if (!s || s.voided) continue;
+      const sgn = ctx.ticketSign ? ctx.ticketSign(s) : 1;
+      if (!sgn) continue;
+      const m3 = Number((ctx.ticketMeters ? ctx.ticketMeters(s) : 0) || 0) * sgn;
+      const tons = Number((ctx.ticketTons ? ctx.ticketTons(s) : 0) || 0) * sgn;
+      const isPickup = /pickup/i.test(String(s.sale_type || ''));
+      if (sgn === 1) {
+        if (isPickup) pickupLoads += 1;
+        else deliveryLoads += 1;
+      }
+      const trRev = round2(Number(s.trans_price || 0) * sgn);
+      billedRev += trRev;
+      const isOwn = s.transport_by === 'Company fleet';
+      if (!isPickup || s.truck) {
+        if (isOwn) ownFleetTrips += 1;
+        else if (s.truck || !isPickup) thirdPartyTrips += 1;
+        const u = upsertUnit(s.truck || s.transport_by, s.company, isOwn, 'Delivery', 1, m3, tons, 0, trRev);
+        appendUnitSub(u, [s.customer, s.site]);
+        if (!u.sampleRid) { u.sampleRkey = 'sales_tickets'; u.sampleRid = s.id; }
+      }
+      if (isOwn && isNightDispatchRow(s, defaultDateIso)) {
+        ownFleetOffHoursTrips += 1;
+        if (canPayroll && typeof ctx.resolveSiteTripRate === 'function') {
+          try {
+            const tr = ctx.resolveSiteTripRate(s.company || 'WTC', s.site || '', s.region || '', txDateOf(s) || defaultDateIso, s.customer || '');
+            if (tr && Number(tr.rate || 0) > 0) driverTripOtPay = round2(driverTripOtPay + Number(tr.rate));
+          } catch (_) {}
+        }
+      }
+      if (trRev !== 0) {
+        legRows.push({
+          rkey: 'sales_tickets', rid: s.id, company: s.company || 'WTC',
+          leg: 'Delivery Billed', party: s.truck || s.customer || 'Delivery',
+          sub: [s.customer, s.site].filter(Boolean).join(' · '),
+          isOwn, amount: trRev, sign: 1, m3, isNight: isNightDispatchRow(s, defaultDateIso)
+        });
+      }
+    }
+
+    for (let i = 0; i < listR.length; i++) {
+      const r = listR[i];
+      if (!r || r.voided) continue;
+      const m3 = Number((ctx.ticketMeters ? ctx.ticketMeters(r) : 0) || 0);
+      const tons = Number((ctx.ticketTons ? ctx.ticketTons(r) : 0) || 0);
+      const hc = Number(r.trans_cost || 0);
+      rawHaulCost += hc;
+      const isOwn = r.transport_by === 'Company fleet';
+      if (isOwn) {
+        ownFleetTrips += 1;
+        rawOwnHaul += hc;
+        if (isNightDispatchRow(r, defaultDateIso)) {
+          ownFleetOffHoursTrips += 1;
+          if (canPayroll && typeof ctx.resolveSiteTripRate === 'function') {
+            try {
+              const tr = ctx.resolveSiteTripRate(r.company || 'WTC', r.site || '', r.region || '', txDateOf(r) || defaultDateIso, '');
+              if (tr && Number(tr.rate || 0) > 0) driverTripOtPay = round2(driverTripOtPay + Number(tr.rate));
+            } catch (_) {}
+          }
+        }
+      } else if (r.truck || hc !== 0) {
+        thirdPartyTrips += 1;
+        rawThirdPartyHaul += hc;
+      }
+      const u = upsertUnit(r.truck || r.transport_by, r.company, isOwn, 'Quarry Haul', 1, m3, tons, hc, 0);
+      appendUnitSub(u, [r.site, r.product, r.site_owner]);
+      if (!u.sampleRid) { u.sampleRkey = 'raw_purchases'; u.sampleRid = r.id; }
+      if (hc !== 0 || r.truck) {
+        legRows.push({
+          rkey: 'raw_purchases', rid: r.id, company: r.company || 'WTC',
+          leg: 'Quarry Haulage', party: r.truck || r.site_owner || r.site || 'Hauler',
+          sub: [r.site, r.product].filter(Boolean).join(' · '),
+          isOwn, amount: round2(hc), sign: -1, m3, isNight: isNightDispatchRow(r, defaultDateIso)
+        });
+      }
+    }
+
+    for (let i = 0; i < listE.length; i++) {
+      const x = listE[i];
+      if (!x || x.voided) continue;
+      const sgn = ctx.expenseSign ? ctx.expenseSign(x) : 1;
+      if (!sgn || (ctx.expenseKind && ctx.expenseKind(x) === 'VAT')) continue;
+      const catBlob = `${x.category || ''} ${x.subcategory || ''} ${x.notes || ''}`;
+      if (!/transport|hauler|haulage|freight|trucking|delivery/i.test(catBlob)) continue;
+      const a = round2(Number(x.amount || 0) * sgn);
+      expTransportCost = round2(expTransportCost + a);
+      const u = upsertUnit(x.equipment || x.supplier || x.category || 'Haulage Bill', x.company, false, 'Haulage Bill', 1, 0, 0, a, 0);
+      appendUnitSub(u, [x.supplier, x.category, x.equipment || x.subcategory]);
+      if (!u.sampleRid) { u.sampleRkey = 'expenses'; u.sampleRid = x.id; }
+      legRows.push({
+        rkey: 'expenses', rid: x.id, company: x.company || 'WTC',
+        leg: 'Haulage Bill', party: x.supplier || x.category || 'Hauler',
+        sub: [x.category, x.equipment || x.subcategory].filter(Boolean).join(' · '),
+        isOwn: false, amount: a, sign: -1, m3: 0, isNight: isRecordOffHours(ctx, x, defaultDateIso)
+      });
+    }
+
+    billedRev = round2(billedRev);
+    rawHaulCost = round2(rawHaulCost);
+    rawOwnHaul = round2(rawOwnHaul);
+    rawThirdPartyHaul = round2(rawThirdPartyHaul);
+    const totalOutlay = round2(rawHaulCost + expTransportCost);
+    const netSpread = round2(billedRev - totalOutlay);
+    const byUnit = Array.from(unitMap.values()).map(u => ({
+      truck: u.truck, company: u.company, isOwn: u.isOwn, trips: u.trips, m3: u.m3, tons: u.tons,
+      costUsd: u.costUsd, billedUsd: u.billedUsd, legLabel: Array.from(u.legs).join(' + '),
+      searchText: Array.from(u.subs || []).join(' '),
+      sampleRkey: u.sampleRkey, sampleRid: u.sampleRid
+    })).sort((a, b) => (Math.abs(b.costUsd) + Math.abs(b.billedUsd)) - (Math.abs(a.costUsd) + Math.abs(a.billedUsd)) || b.trips - a.trips);
+    return {
+      billedRev, deliveryLoads, pickupLoads,
+      rawHaulCost, rawOwnHaul, rawThirdPartyHaul,
+      expTransportCost,
+      driverTripOtPay: canPayroll ? round2(driverTripOtPay) : null,
+      ownFleetTrips, thirdPartyTrips, ownFleetOffHoursTrips,
+      totalOutlay, netSpread,
+      byUnit, legRows
+    };
   }
 
   function _minsToHHMM(mins) {
@@ -679,15 +862,23 @@
     };
   }
 
-  function computeQuickDayTotals(ctx, idx, d, includeAh) {
+  function computeQuickDayTotals(ctx, idx, d, includeAh, shiftScope = 'all') {
+    const scope = normalizeShiftScope(shiftScope);
     const yest = shiftIsoDays(d, -1);
-    const daySales = idx.salesByDate.get(d) || [];
+    const daySalesAll = idx.salesByDate.get(d) || [];
     const ahSales = includeAh ? (idx.salesByDate.get(yest) || []).filter(isAfterHoursTicket) : [];
-    const dayRaw = idx.rawByDate.get(d) || [];
+    const dayRawAll = idx.rawByDate.get(d) || [];
     const ahRaw = includeAh ? (idx.rawByDate.get(yest) || []).filter(isAfterHoursTicket) : [];
-    const sSum = summarizeSalesList(ctx, ahSales.length ? daySales.concat(ahSales) : daySales);
-    const rSum = summarizeRawList(ctx, ahRaw.length ? dayRaw.concat(ahRaw) : dayRaw);
-    const exps = idx.expByDate.get(d) || [];
+    const ahSet = new Set();
+    ahSales.forEach(s => { if (s.id) ahSet.add(s.id); });
+    ahRaw.forEach(r => { if (r.id) ahSet.add(r.id); });
+    const keepDisp = r => scope === 'all' ? true : (scope === 'off_hours' ? (ahSet.has(r.id) || isNightDispatchRow(r, d)) : (!ahSet.has(r.id) && !isNightDispatchRow(r, d)));
+    const keepRec = r => scope === 'all' ? true : (scope === 'off_hours' ? isRecordOffHours(ctx, r, d) : !isRecordOffHours(ctx, r, d));
+    const effSales = (ahSales.length ? daySalesAll.concat(ahSales) : daySalesAll).filter(keepDisp);
+    const effRaw = (ahRaw.length ? dayRawAll.concat(ahRaw) : dayRawAll).filter(keepDisp);
+    const sSum = summarizeSalesList(ctx, effSales, d);
+    const rSum = summarizeRawList(ctx, effRaw, d);
+    const exps = (idx.expByDate.get(d) || []).filter(keepRec);
     let expTotal = 0, expExVat = 0;
     for (let i = 0; i < exps.length; i++) {
       const x = exps[i];
@@ -698,7 +889,7 @@
       if (ctx.expenseKind(x) !== 'VAT') expExVat += a;
     }
     const fxRate = Number((ctx.getLbpFxRate ? ctx.getLbpFxRate(d) : 89500) || 89500);
-    const sals = idx.salByDate.get(d) || [];
+    const sals = (idx.salByDate.get(d) || []).filter(keepRec);
     let salPaid = 0;
     for (let i = 0; i < sals.length; i++) salPaid += salaryRowUsd(sals[i], fxRate);
     const opProfit = ctx.round2(sSum.grossExVat - (rSum.totalCost + expExVat + salPaid + sSum.commUsd));
@@ -725,21 +916,34 @@
   // The figures the six KPI popovers show for one day, read from the same rows with the same rules as
   // buildDayModel. The popovers' "7-Day Avg" column averages them over the prior active sales days;
   // build/verify_popover_touch_normal.mjs checks they equal the day model on the selected day.
-  function computeDayFigures(ctx, idx, d, includeAh) {
+  function computeDayFigures(ctx, idx, d, includeAh, shiftScope = 'all') {
     const { round2, norm } = ctx;
+    const scope = normalizeShiftScope(shiftScope);
     const yest = shiftIsoDays(d, -1);
     const daySales = idx.salesByDate.get(d) || [];
     const ahSales = includeAh ? (idx.salesByDate.get(yest) || []).filter(isAfterHoursTicket) : [];
     const dayRaw = idx.rawByDate.get(d) || [];
     const ahRaw = includeAh ? (idx.rawByDate.get(yest) || []).filter(isAfterHoursTicket) : [];
-    const effSales = ahSales.length ? ahSales.concat(daySales) : daySales;
-    const effRaw = ahRaw.length ? ahRaw.concat(dayRaw) : dayRaw;
-    const s = summarizeSalesList(ctx, effSales);
-    const r = summarizeRawList(ctx, effRaw);
+    const ahSet = new Set();
+    ahSales.forEach(s => { if (s.id) ahSet.add(s.id); });
+    ahRaw.forEach(r => { if (r.id) ahSet.add(r.id); });
+    const keepDisp = r => scope === 'all' ? true : (scope === 'off_hours' ? (ahSet.has(r.id) || isNightDispatchRow(r, d)) : (!ahSet.has(r.id) && !isNightDispatchRow(r, d)));
+    const keepRec = r => scope === 'all' ? true : (scope === 'off_hours' ? isRecordOffHours(ctx, r, d) : !isRecordOffHours(ctx, r, d));
+    const keepAtt = a => {
+      if (scope === 'all') return true;
+      const isAbs = /absent|leave|off|sick/i.test(String((a && (a.status || a.type)) || '')) || Number((a && a.leave_days) || 0) > 0;
+      const off = !isAbs && (Number((a && a.overtime_hours) || 0) > 0 || isRecordOffHours(ctx, a, d));
+      return scope === 'off_hours' ? off : !off;
+    };
+    const effSales = (ahSales.length ? ahSales.concat(daySales) : daySales).filter(keepDisp);
+    const effRaw = (ahRaw.length ? ahRaw.concat(dayRaw) : dayRaw).filter(keepDisp);
+    const s = summarizeSalesList(ctx, effSales, d);
+    const r = summarizeRawList(ctx, effRaw, d);
     const fxRate = Number((ctx.getLbpFxRate ? ctx.getLbpFxRate(d) : 89500) || 89500);
 
     let expTotal = 0, expExVat = 0, cashExp = 0, creditExp = 0, expCount = 0;
-    const exps = idx.expByDate.get(d) || [];
+    const exps = (idx.expByDate.get(d) || []).filter(keepRec);
+    const keptExpIds = new Set(exps.map(x => String(x.id || '')));
     for (let i = 0; i < exps.length; i++) {
       const x = exps[i];
       const isPend = Boolean(ctx.isPendingPriceExpense(x));
@@ -758,20 +962,20 @@
     const custSet = new Set();
     effSales.forEach(t => { if (t.customer && ctx.ticketSign(t)) custSet.add(norm(t.customer)); });
     let arCollected = 0;
-    (idx.rcptByDate.get(d) || []).forEach(rc => {
+    (idx.rcptByDate.get(d) || []).filter(keepRec).forEach(rc => {
       if (ctx.receiptKind(rc) !== 'Settlement') return;
       arCollected += Number(rc.amount || 0) + Number(rc.discount || 0);
       if (rc.customer) custSet.add(norm(rc.customer));
     });
     arCollected = round2(arCollected);
     let apPaid = 0;
-    (idx.setByDate.get(d) || []).forEach(sp => { if (ctx.settlementKind(sp) === 'Payment') apPaid += Number(sp.amount || 0) + Number(sp.discount || 0); });
+    (idx.setByDate.get(d) || []).filter(keepRec).forEach(sp => { if (ctx.settlementKind(sp) === 'Payment') apPaid += Number(sp.amount || 0) + Number(sp.discount || 0); });
     apPaid = round2(apPaid);
     let salariesPaid = 0;
-    (idx.salByDate.get(d) || []).forEach(sl => { salariesPaid += salaryRowUsd(sl, fxRate); });
+    (idx.salByDate.get(d) || []).filter(keepRec).forEach(sl => { salariesPaid += salaryRowUsd(sl, fxRate); });
     salariesPaid = round2(salariesPaid);
     let extInEq = 0, extOutEq = 0;
-    (idx.extByDate.get(d) || []).forEach(ex => {
+    (idx.extByDate.get(d) || []).filter(keepRec).forEach(ex => {
       const isOut = /out|expense/i.test(String(ex.direction || ex.flow || ''));
       const lbp = Number(ex.lbp_amount || 0);
       const usd = lbp ? Number(ex.usd_amount || 0) : Number(ex.usd_amount != null ? ex.usd_amount : ex.amount || 0);
@@ -780,14 +984,14 @@
     });
     extInEq = round2(extInEq); extOutEq = round2(extOutEq);
     let loanInEq = 0, loanOutEq = 0;
-    (idx.loanByDate.get(d) || []).forEach(ln => {
+    (idx.loanByDate.get(d) || []).filter(keepRec).forEach(ln => {
       const lbp = Number(ln.lbp_amount || 0);
       const usd = Number(ln.usd_amount != null ? ln.usd_amount : (lbp ? 0 : ln.principal || 0));
       const eq = round2(usd + (lbp ? lbp / fxRate : (usd ? 0 : Number(ln.principal || 0))));
       if (/borrow/i.test(String(ln.direction || ''))) loanInEq = round2(loanInEq + eq);
       else loanOutEq = round2(loanOutEq + eq);
     });
-    (idx.loanSetByDate.get(d) || []).forEach(ls => {
+    (idx.loanSetByDate.get(d) || []).filter(keepRec).forEach(ls => {
       const lbp = Number(ls.lbp_amount || 0);
       const usd = lbp ? Number(ls.usd_amount || 0) : Number(ls.amount || 0);
       const eq = round2(usd + (lbp ? lbp / fxRate : 0));
@@ -798,7 +1002,7 @@
     const netCashFlow = round2(round2(s.cashNet + arCollected + extInEq + loanInEq) - round2(cashExp + apPaid + salariesPaid + extOutEq + loanOutEq));
 
     let dieselIssuedL = 0, ownTrips = 0, haulerTrips = 0, otHours = 0, otStaff = 0;
-    const fuels = idx.fuelByDate.get(d) || [];
+    const fuels = (idx.fuelByDate.get(d) || []).filter(keepRec);
     fuels.forEach(fl => {
       const itemStr = String(fl.item || fl.fuel_type || 'Diesel');
       if (ctx.isDieselTankRefillIntake(fl) || /grease/i.test(itemStr)) return;
@@ -808,10 +1012,12 @@
       if (t.transport_by === 'Company fleet') ownTrips += 1;
       else if (t.truck) haulerTrips += 1;
     });
-    (idx.attByDate.get(d) || []).forEach(a => {
+    (idx.attByDate.get(d) || []).filter(keepAtt).forEach(a => {
       const oth = Number(a.overtime_hours || 0);
       if (oth > 0) { otHours += oth; otStaff += 1; }
     });
+    const expItemsAll = idx.expItemsByDate.get(d) || [];
+    const expItemLines = scope === 'all' ? expItemsAll.length : expItemsAll.filter(it => keptExpIds.has(String(it.expense_id || ''))).length;
 
     return {
       salesTtc: s.ttc,
@@ -834,7 +1040,7 @@
       expCash: cashExp,
       expCredit: creditExp,
       expCount,
-      expItemLines: (idx.expItemsByDate.get(d) || []).length,
+      expItemLines,
       costsBelowRaw: round2(expExVat + salariesPaid + s.commUsd),
       operatingProfit,
       cashSalesReceipts: round2(s.cashNet + arCollected),
@@ -854,9 +1060,9 @@
 
   // Average of computeDayFigures over prior days (no after-hours borrowing, as for the 7-day sales benchmark).
   // Days that sold no measured volume do not pull the average price down. Null with fewer than 2 days.
-  function averageDayFigures(ctx, idx, dates) {
+  function averageDayFigures(ctx, idx, dates, shiftScope = 'all') {
     if (!Array.isArray(dates) || dates.length < 2) return null;
-    const rows = dates.map(d => computeDayFigures(ctx, idx, d, false));
+    const rows = dates.map(d => computeDayFigures(ctx, idx, d, false, shiftScope));
     const avg = {};
     Object.keys(rows[0]).forEach(k => {
       avg[k] = ctx.round2(rows.reduce((a, x) => a + Number(x[k] || 0), 0) / rows.length);
@@ -885,6 +1091,7 @@
     const targetDate = resolveTargetDate(ctx, idx);
     const yestDate = shiftIsoDays(targetDate, -1);
     const includeAh = STATE.dailyOpsIncludeAfterHours !== false;
+    const shiftScope = normalizeShiftScope(STATE.dailyOpsShiftScope);
     const fxRate = Number((ctx.getLbpFxRate ? ctx.getLbpFxRate(targetDate) : 89500) || 89500);
 
     const daySales = idx.salesByDate.get(targetDate) || [];
@@ -892,32 +1099,63 @@
     const dayRaw = idx.rawByDate.get(targetDate) || [];
     const ahRawAll = (idx.rawByDate.get(yestDate) || []).filter(isAfterHoursTicket);
 
-    const effSales = includeAh && ahSalesAll.length ? ahSalesAll.concat(daySales) : daySales;
-    const effRaw = includeAh && ahRawAll.length ? ahRawAll.concat(dayRaw) : dayRaw;
+    const effSalesAll = includeAh && ahSalesAll.length ? ahSalesAll.concat(daySales) : daySales;
+    const effRawAll = includeAh && ahRawAll.length ? ahRawAll.concat(dayRaw) : dayRaw;
 
     const ahIdSet = new Set();
     ahSalesAll.forEach(s => { if (s.id) ahIdSet.add(s.id); });
     ahRawAll.forEach(r => { if (r.id) ahIdSet.add(r.id); });
 
+    const keepDispatch = r => {
+      if (shiftScope === 'all') return true;
+      const off = (r && r.id && ahIdSet.has(r.id)) || isNightDispatchRow(r, targetDate);
+      return shiftScope === 'off_hours' ? off : !off;
+    };
+    const keepScopedRec = r => {
+      if (shiftScope === 'all') return true;
+      const off = isRecordOffHours(ctx, r, targetDate, ahIdSet);
+      return shiftScope === 'off_hours' ? off : !off;
+    };
+    const keepScopedAtt = a => {
+      if (shiftScope === 'all') return true;
+      const isAbs = /absent|leave|off|sick/i.test(String((a && (a.status || a.type)) || '')) || Number((a && a.leave_days) || 0) > 0;
+      const off = !isAbs && (Number((a && a.overtime_hours) || 0) > 0 || isRecordOffHours(ctx, a, targetDate));
+      return shiftScope === 'off_hours' ? off : !off;
+    };
+
+    const effSales = effSalesAll.filter(keepDispatch);
+    const effRaw = effRawAll.filter(keepDispatch);
+    const daySalesScoped = daySales.filter(r => shiftScope === 'all' ? true : (shiftScope === 'off_hours' ? isNightDispatchRow(r, targetDate) : !isNightDispatchRow(r, targetDate)));
+    const dayRawScoped = dayRaw.filter(r => shiftScope === 'all' ? true : (shiftScope === 'off_hours' ? isNightDispatchRow(r, targetDate) : !isNightDispatchRow(r, targetDate)));
+    const ahSalesScoped = effSales.filter(s => ahIdSet.has(s.id));
+    const ahRawScoped = effRaw.filter(r => ahIdSet.has(r.id));
+
     const salesSum = summarizeSalesList(ctx, effSales, targetDate);
-    const salesTodayOnly = summarizeSalesList(ctx, daySales, targetDate);
-    const salesAhSum = summarizeSalesList(ctx, ahSalesAll, yestDate);
+    const salesTodayOnly = summarizeSalesList(ctx, daySalesScoped, targetDate);
+    const salesAhSum = summarizeSalesList(ctx, ahSalesScoped, yestDate);
+    const salesSumAll = summarizeSalesList(ctx, effSalesAll, targetDate);
+    const offHoursSalesList = effSalesAll.filter(r => (r && r.id && ahIdSet.has(r.id)) || isNightDispatchRow(r, targetDate));
+    const offHoursSalesSum = summarizeSalesList(ctx, offHoursSalesList, targetDate);
 
     const rawSum = summarizeRawList(ctx, effRaw, targetDate);
-    const rawTodayOnly = summarizeRawList(ctx, dayRaw, targetDate);
-    const rawAhSum = summarizeRawList(ctx, ahRawAll, yestDate);
+    const rawTodayOnly = summarizeRawList(ctx, dayRawScoped, targetDate);
+    const rawAhSum = summarizeRawList(ctx, ahRawScoped, yestDate);
+    const rawSumAll = summarizeRawList(ctx, effRawAll, targetDate);
+    const offHoursRawList = effRawAll.filter(r => (r && r.id && ahIdSet.has(r.id)) || isNightDispatchRow(r, targetDate));
+    const offHoursRawSum = summarizeRawList(ctx, offHoursRawList, targetDate);
 
+    const fullNightOpsCount = salesSumAll.nightLoads + rawSumAll.nightLoads;
     const ahAvailableCount = ahSalesAll.length + ahRawAll.length;
-    const ahAvailableUsd = round2(salesAhSum.ttc + rawAhSum.totalCost);
+    const ahAvailableUsd = round2(summarizeSalesList(ctx, ahSalesAll, yestDate).ttc + summarizeRawList(ctx, ahRawAll, yestDate).totalCost);
 
     // ---- 1. PRICE AGREEMENTS, RATE COMPLIANCE, VAT INVOICES, CREDIT TERMS & JV ----
-    const dayPriceRules = idx.priceRulesByDate.get(targetDate) || [];
-    const dayCreditTerms = idx.creditTermsByDate.get(targetDate) || [];
-    const dayOtRates = idx.otRatesByDate.get(targetDate) || [];
-    const dayVatInvoices = idx.vatInvByDate.get(targetDate) || [];
-    const dayJvDists = idx.jvDistByDate.get(targetDate) || [];
-    const dayFxRates = idx.fxRateByDate.get(targetDate) || [];
-    const dayVatRates = idx.vatRateByDate.get(targetDate) || [];
+    const dayPriceRules = shiftScope === 'off_hours' ? [] : (idx.priceRulesByDate.get(targetDate) || []);
+    const dayCreditTerms = shiftScope === 'off_hours' ? [] : (idx.creditTermsByDate.get(targetDate) || []);
+    const dayOtRates = shiftScope === 'off_hours' ? [] : (idx.otRatesByDate.get(targetDate) || []);
+    const dayVatInvoices = (idx.vatInvByDate.get(targetDate) || []).filter(keepScopedRec);
+    const dayJvDists = shiftScope === 'off_hours' ? [] : (idx.jvDistByDate.get(targetDate) || []);
+    const dayFxRates = shiftScope === 'off_hours' ? [] : (idx.fxRateByDate.get(targetDate) || []);
+    const dayVatRates = shiftScope === 'off_hours' ? [] : (idx.vatRateByDate.get(targetDate) || []);
 
     // Trailing 7-day agreements (for context when 0 new rules today)
     const weekAgoIso = shiftIsoDays(targetDate, -7);
@@ -1093,9 +1331,12 @@
     const newPoliciesCount = dayPriceRules.length + dayCreditTerms.length + dayOtRates.length;
 
     // ---- 2. EXPENSES, SPARE PARTS & WAREHOUSE MOVEMENTS ----
-    const dayExps = idx.expByDate.get(targetDate) || [];
-    const dayExpItems = idx.expItemsByDate.get(targetDate) || [];
-    const dayWhMoves = idx.whByDate.get(targetDate) || [];
+    const dayExpsAll = idx.expByDate.get(targetDate) || [];
+    const dayExps = dayExpsAll.filter(keepScopedRec);
+    const keptExpIdSet = new Set(dayExps.map(x => String(x.id || '')));
+    const dayExpItemsAll = idx.expItemsByDate.get(targetDate) || [];
+    const dayExpItems = shiftScope === 'all' ? dayExpItemsAll : dayExpItemsAll.filter(it => keptExpIdSet.has(String(it.expense_id || '')));
+    const dayWhMoves = (idx.whByDate.get(targetDate) || []).filter(keepScopedRec);
     const expItemsByBill = new Map();
     for (let i = 0; i < dayExpItems.length; i++) {
       const it = dayExpItems[i];
@@ -1201,7 +1442,8 @@
     });
 
     // ---- 3. TREASURY: AR, AP, SALARIES, EXTERNAL TRANSACTIONS, FX CONVERSIONS & LOANS ----
-    const dayRcpts = idx.rcptByDate.get(targetDate) || [];
+    const dayRcptsAll = idx.rcptByDate.get(targetDate) || [];
+    const dayRcpts = dayRcptsAll.filter(keepScopedRec);
     let arCollected = 0, arDiscUsd = 0, arRcptCount = 0;
     for (let i = 0; i < dayRcpts.length; i++) {
       const r = dayRcpts[i];
@@ -1214,7 +1456,8 @@
     arCollected = round2(arCollected);
     arDiscUsd = round2(arDiscUsd);
 
-    const daySets = idx.setByDate.get(targetDate) || [];
+    const daySetsAll = idx.setByDate.get(targetDate) || [];
+    const daySets = daySetsAll.filter(keepScopedRec);
     let apPaid = 0, apDiscUsd = 0, apSetCount = 0;
     for (let i = 0; i < daySets.length; i++) {
       const sp = daySets[i];
@@ -1227,7 +1470,8 @@
     apPaid = round2(apPaid);
     apDiscUsd = round2(apDiscUsd);
 
-    const daySals = idx.salByDate.get(targetDate) || [];
+    const daySalsAll = idx.salByDate.get(targetDate) || [];
+    const daySals = daySalsAll.filter(keepScopedRec);
     let salariesPaid = 0, salariesLbp = 0;
     for (let i = 0; i < daySals.length; i++) {
       const s = daySals[i];
@@ -1238,7 +1482,8 @@
     salariesPaid = round2(salariesPaid);
 
     // External Movements (Inflow vs Outflow, USD + LBP, Counterparties & Notes)
-    const dayExts = idx.extByDate.get(targetDate) || [];
+    const dayExtsAll = idx.extByDate.get(targetDate) || [];
+    const dayExts = dayExtsAll.filter(keepScopedRec);
     let extInUsd = 0, extInLbp = 0, extInEq = 0, extInCount = 0;
     let extOutUsd = 0, extOutLbp = 0, extOutEq = 0, extOutCount = 0;
     const extItems = [];
@@ -1283,7 +1528,8 @@
     extItems.sort((a, b) => b.eqAmt - a.eqAmt);
 
     // FX Conversions (USD to LBP & LBP to USD)
-    const dayConvs = idx.convByDate.get(targetDate) || [];
+    const dayConvsAll = idx.convByDate.get(targetDate) || [];
+    const dayConvs = dayConvsAll.filter(keepScopedRec);
     let u2lCount = 0, u2lUsd = 0, u2lLbp = 0;
     let l2uCount = 0, l2uUsd = 0, l2uLbp = 0;
     const convItems = [];
@@ -1317,8 +1563,10 @@
     const avgConvRate = totConvUsd > 0 && totConvLbp > 0 ? Math.round(totConvLbp / totConvUsd) : Math.round(fxRate);
 
     // Loans Opened Today & Loan Settlements Today
-    const dayLoans = idx.loanByDate.get(targetDate) || [];
-    const dayLoanSets = idx.loanSetByDate.get(targetDate) || [];
+    const dayLoansAll = idx.loanByDate.get(targetDate) || [];
+    const dayLoanSetsAll = idx.loanSetByDate.get(targetDate) || [];
+    const dayLoans = dayLoansAll.filter(keepScopedRec);
+    const dayLoanSets = dayLoanSetsAll.filter(keepScopedRec);
     let loanInEq = 0, loanOutEq = 0;
     const loanEvents = [];
     dayLoans.forEach(ln => {
@@ -1387,19 +1635,31 @@
     const tillIsDated = Boolean(datedTill ? datedTill.isDated : (targetDate && ctx.todayISO && targetDate < ctx.todayISO()));
 
     // ---- 4. PLANT, DIESEL, MAINTENANCE, ONBOARDING & WORKFORCE ----
-    const dayFuels = idx.fuelByDate.get(targetDate) || [];
-    const dayMalfs = idx.malfByDate.get(targetDate) || [];
-    const dayDefects = idx.defByDate.get(targetDate) || [];
-    const dayRepairs = idx.repByDate.get(targetDate) || [];
-    const dayOilLogs = idx.oilByDate.get(targetDate) || [];
-    const dayPartMoves = idx.partByDate.get(targetDate) || [];
-    const dayCoEquip = idx.coEqByDate.get(targetDate) || [];
-    const dayAdjWins = idx.adjWinByDate.get(targetDate) || [];
-    const dayEmps = idx.empByDate.get(targetDate) || [];
-    const dayLogAllows = idx.logAllowByDate.get(targetDate) || [];
-    const dayFlEntries = idx.flEntryByDate.get(targetDate) || [];
-    const dayFlPays = idx.flPayByDate.get(targetDate) || [];
-    const rawRegAdds = idx.regAdditionsByDate.get(targetDate) || [];
+    const dayFuelsAll = idx.fuelByDate.get(targetDate) || [];
+    const dayFuels = dayFuelsAll.filter(keepScopedRec);
+    const dayMalfs = (idx.malfByDate.get(targetDate) || []).filter(keepScopedRec);
+    const dayDefects = (idx.defByDate.get(targetDate) || []).filter(keepScopedRec);
+    const dayRepairs = (idx.repByDate.get(targetDate) || []).filter(keepScopedRec);
+    const dayOilLogs = (idx.oilByDate.get(targetDate) || []).filter(keepScopedRec);
+    const dayPartMoves = (idx.partByDate.get(targetDate) || []).filter(keepScopedRec);
+    const dayCoEquip = shiftScope === 'off_hours' ? [] : (idx.coEqByDate.get(targetDate) || []);
+    const dayAdjWins = shiftScope === 'off_hours' ? [] : (idx.adjWinByDate.get(targetDate) || []);
+    const dayEmps = shiftScope === 'off_hours' ? [] : (idx.empByDate.get(targetDate) || []);
+    const dayLogAllows = shiftScope === 'off_hours' ? [] : (idx.logAllowByDate.get(targetDate) || []);
+    const dayFlEntries = shiftScope === 'off_hours' ? [] : (idx.flEntryByDate.get(targetDate) || []);
+    const dayFlPays = (idx.flPayByDate.get(targetDate) || []).filter(keepScopedRec);
+    const untimedHiddenCount = shiftScope === 'off_hours'
+      ? (dayExpsAll.length - dayExps.length)
+        + (dayRcptsAll.length - dayRcpts.length)
+        + (daySetsAll.length - daySets.length)
+        + (daySalsAll.length - daySals.length)
+        + (dayExtsAll.length - dayExts.length)
+        + (dayConvsAll.length - dayConvs.length)
+        + (dayLoansAll.length - dayLoans.length)
+        + (dayLoanSetsAll.length - dayLoanSets.length)
+        + (dayFuelsAll.length - dayFuels.length)
+      : 0;
+    const rawRegAdds = shiftScope === 'off_hours' ? [] : (idx.regAdditionsByDate.get(targetDate) || []);
     const seenStaffOnboard = new Map();
     const dayRegAdds = [];
     for (let i = 0; i < rawRegAdds.length; i++) {
@@ -1480,7 +1740,7 @@
     dayMalfs.forEach(m => { malfNetL += Number(m.litres || 0); });
     malfNetL = round2(malfNetL);
 
-    const dayAtt = idx.attByDate.get(targetDate) || [];
+    const dayAtt = (idx.attByDate.get(targetDate) || []).filter(keepScopedAtt);
     let attOtHours = 0, attOtPayUsd = 0, attOtStaffCount = 0, absentCount = 0, presentAttCount = 0;
     dayAtt.forEach(a => {
       const st = String(a.status || a.type || '').toLowerCase();
@@ -1546,7 +1806,7 @@
     const fuelUnitRows = Array.from(fuelUnitMap.values()).sort((a, b) => b.litres - a.litres);
     let kioskPunchTodayCount = 0;
     (STATE.kioskPunches || []).forEach(p => {
-      if (p && !p.voided && String(p.date || p.timestamp || '').slice(0, 10) === targetDate) {
+      if (p && !p.voided && String(p.date || p.timestamp || '').slice(0, 10) === targetDate && keepScopedRec(p)) {
         kioskPunchTodayCount += 1;
         if (p.staff) activeStaffSet.add(norm(p.staff));
       }
@@ -1605,21 +1865,37 @@
         : null;
     };
 
+    const permsSnap = resolveDopsPerms(ctx);
+    const transportSummary = summarizeTransport(ctx, effSales, effRaw, dayExps, targetDate, permsSnap);
+
     // 7-Day Transaction Pulse & Benchmark
     const priorActive = idx.sortedOpDates.filter(d => d < targetDate).slice(-6);
     const pulseDates = priorActive.concat([targetDate]);
-    const pulseRows = pulseDates.map(d => computeQuickDayTotals(ctx, idx, d, d === targetDate ? includeAh : false));
+    const pulseRows = pulseDates.map(d => computeQuickDayTotals(ctx, idx, d, d === targetDate ? includeAh : false, shiftScope));
     const priorSales7 = idx.sortedOpDates
       .filter(d => d < targetDate && (idx.salesByDate.get(d) || []).some(s => ctx.ticketSign(s) !== 0))
       .slice(-7);
-    const benchRows = priorSales7.map(d => computeQuickDayTotals(ctx, idx, d, false));
+    const benchRows = priorSales7.map(d => computeQuickDayTotals(ctx, idx, d, false, shiftScope));
     const avg7Sales = benchRows.length ? round2(benchRows.reduce((a, r) => a + r.salesTtc, 0) / benchRows.length) : 0;
     const avg7Profit = benchRows.length ? round2(benchRows.reduce((a, r) => a + r.opProfit, 0) / benchRows.length) : 0;
-    const norm7 = averageDayFigures(ctx, idx, priorSales7);
+    const norm7 = averageDayFigures(ctx, idx, priorSales7, shiftScope);
 
     // Shift / Hourly Rhythm Buckets (aligned to company's active Daytime Hours work shift)
+    const allowedNames = ctx.allowedCompanyNames() || [];
+    const buDefs = [
+      { key: 'wtc', name: 'WTC' },
+      { key: 'bbconstruction', name: 'BBConstruction' },
+      { key: 'lionstransport', name: 'Lions Transport' }
+    ].filter(b => !allowedNames.length || allowedNames.includes(b.name));
     const scopeCo = (ctx.COMPANY_BU_MATCH && ctx.COMPANY_BU_MATCH[STATE.company]) || '';
-    const daytimeWin = resolveDopsDaytimeWindow(ctx, scopeCo, targetDate);
+    let daytimeWin = resolveDopsDaytimeWindow(ctx, scopeCo || (buDefs[0] && buDefs[0].name) || 'WTC', targetDate);
+    if (!scopeCo && buDefs.length > 1) {
+      const wins = buDefs.map(b => resolveDopsDaytimeWindow(ctx, b.name, targetDate));
+      const distinctLabels = Array.from(new Set(wins.map(w => w.nightLabel || '')));
+      if (distinctLabels.length > 1) {
+        daytimeWin = Object.assign({}, daytimeWin, { mixed: true, shiftName: 'Mixed Company Shifts', nightLabel: 'After Shift' });
+      }
+    }
     const dtStartMin = Number.isFinite(daytimeWin.startMin) ? daytimeWin.startMin : 8 * 60;
     const dtEndMin = Number.isFinite(daytimeWin.endMin) ? daytimeWin.endMin : 16 * 60;
     const isStdDaySpan = dtEndMin > dtStartMin;
@@ -1629,23 +1905,28 @@
     const cut2 = isStdDaySpan ? Math.min(dtEndMin - 30, Math.max(cut1 + 30, snap30(dtStartMin + (2 * spanMin) / 3))) : (14 * 60);
     const hourBuckets = [
       { key: 'ah', label: 'Last Night', sub: `After-Hours (${fmtShortDay(yestDate)})`, salesLoads: 0, rawLoads: 0, salesTtc: 0, rawCost: 0 },
+      { key: 'pre', label: isStdDaySpan ? `00:00-${_minsToHHMM(dtStartMin)}` : 'Pre-Shift', sub: `Pre-Shift (Before ${daytimeWin.shiftName})`, salesLoads: 0, rawLoads: 0, salesTtc: 0, rawCost: 0 },
       { key: 'am', label: isStdDaySpan ? `${_minsToHHMM(dtStartMin)}-${_minsToHHMM(cut1)}` : 'Morning', sub: 'Morning Dispatch', salesLoads: 0, rawLoads: 0, salesTtc: 0, rawCost: 0 },
       { key: 'mid', label: isStdDaySpan ? `${_minsToHHMM(cut1)}-${_minsToHHMM(cut2)}` : 'Midday', sub: 'Midday Peak', salesLoads: 0, rawLoads: 0, salesTtc: 0, rawCost: 0 },
       { key: 'pm', label: isStdDaySpan ? `${_minsToHHMM(cut2)}-${_minsToHHMM(dtEndMin)}` : 'Late Day', sub: `${daytimeWin.shiftName} Closing`, salesLoads: 0, rawLoads: 0, salesTtc: 0, rawCost: 0 },
       { key: 'eve', label: daytimeWin.nightLabel || `${_minsToHHMM(dtEndMin)}+`, sub: `Night Shift (Outside ${daytimeWin.shiftName})`, salesLoads: 0, rawLoads: 0, salesTtc: 0, rawCost: 0 }
     ];
     const bucketIdxForRow = row => {
-      if (isNightDispatchRow(row, targetDate)) return 4;
       const m = String((row && row.time) || '12:00').match(/^(\d{1,2}):(\d{2})/);
       const mins = m ? (Number(m[1]) * 60 + Number(m[2])) : 12 * 60;
-      if (!isStdDaySpan) {
-        if (mins < 11 * 60) return 1;
-        if (mins < 14 * 60) return 2;
-        return 3;
+      const rWin = (!scopeCo && row && row.company) ? resolveDopsDaytimeWindow(ctx, row.company, targetDate) : daytimeWin;
+      const rStart = Number.isFinite(rWin.startMin) ? rWin.startMin : dtStartMin;
+      if (isNightDispatchRow(row, targetDate)) {
+        return mins < rStart ? 1 : 5;
       }
-      if (mins < cut1) return 1;
-      if (mins < cut2) return 2;
-      return 3;
+      if (!isStdDaySpan) {
+        if (mins < 11 * 60) return 2;
+        if (mins < 14 * 60) return 3;
+        return 4;
+      }
+      if (mins < cut1) return 2;
+      if (mins < cut2) return 3;
+      return 4;
     };
     effSales.forEach(s => {
       if (ctx.ticketSign(s) <= 0) return;
@@ -1660,12 +1941,6 @@
     });
 
     // Breakdowns: Entities, Customers, Products
-    const allowedNames = ctx.allowedCompanyNames() || [];
-    const buDefs = [
-      { key: 'wtc', name: 'WTC' },
-      { key: 'bbconstruction', name: 'BBConstruction' },
-      { key: 'lionstransport', name: 'Lions Transport' }
-    ].filter(b => !allowedNames.length || allowedNames.includes(b.name));
 
     const entityRows = buDefs.map(b => {
       const bSales = effSales.filter(r => r.company === b.name);
@@ -2616,8 +2891,15 @@
       dayRegAdds,
       driverTripsByNorm,
       daytimeWin,
+      shiftScope,
+      salesSumAll,
+      rawSumAll,
+      offHoursSalesSum,
+      offHoursRawSum,
+      untimedHiddenCount,
+      transportSummary,
       otTotalLoads: salesSum.otLoads + rawSum.otLoads,
-      nightOpsCount: salesSum.nightLoads + rawSum.nightLoads,
+      nightOpsCount: fullNightOpsCount,
       attOtHours: round2(attOtHours),
       attOtStaffCount,
       attOtPayUsd,
@@ -2647,7 +2929,13 @@
     const plotH = H - padT - padB;
 
     if (chartMode === 'hours') {
-      const buckets = dm.includeAh ? dm.hourBuckets : dm.hourBuckets.slice(1);
+      const buckets = (dm.hourBuckets || []).filter(b => {
+        if (b.key === 'ah') return Boolean(dm.includeAh) && dm.shiftScope !== 'day';
+        if (dm.shiftScope === 'off_hours') return b.key === 'pre' || b.key === 'eve';
+        if (dm.shiftScope === 'day') return b.key === 'am' || b.key === 'mid' || b.key === 'pm';
+        if (b.key === 'pre') return b.salesLoads > 0 || b.rawLoads > 0;
+        return true;
+      });
       let maxLoads = 2;
       buckets.forEach(b => {
         if (b.salesLoads > maxLoads) maxLoads = b.salesLoads;
@@ -3214,7 +3502,7 @@
           <small>Raw Material (${fmtNum(dm.rawSum.loads)} loads)</small>
           <b>${fmtUSD(dm.rawSum.matCost, 0)} <span class="dops-stat-muted">· ${fmtNum(dm.rawSum.m3, 0)} m³ (${fmtNum(dm.rawSum.tons, 0)} t)</span>${Number(dm.rawSum.sitePaid || 0) > 0.5 ? ` <span class="dops-stat-muted dops-site-paid" data-ui-tip="Money sites pay us to take their material. It is already taken off the material cost.">· <span>Sites Paid Us</span> <span data-no-i18n="1">${fmtUSD(dm.rawSum.sitePaid, 0)}</span></span>` : ''}</b>
         </div>
-        <div class="dops-stat-box" data-dops-open-drawer="raw">
+        <div class="dops-stat-box${lens === 'transport' ? ' is-active' : ''}" data-dops-lens="deals:transport">
           <small>Transport (Own vs Haulers)</small>
           <b>${fmtUSD(dm.rawSum.haulCost, 0)} <span class="dops-stat-muted">· Own ${fmtNum(dm.rawSum.ownLoads)} / Haulers ${fmtNum(dm.rawSum.haulerLoads)}</span></b>
         </div>
@@ -3224,6 +3512,71 @@
         </div>
       </div>
     `;
+
+    if (lens === 'transport') {
+      const tr = dm.transportSummary || { billedRev: 0, deliveryLoads: 0, pickupLoads: 0, rawHaulCost: 0, expTransportCost: 0, driverTripOtPay: null, ownFleetTrips: 0, thirdPartyTrips: 0, totalOutlay: 0, netSpread: 0, byUnit: [], legRows: [] };
+      const unitRows = (tr.byUnit || []).filter(u => matchesQuickSearch(qNorm, [u.truck, u.company, u.legLabel, u.searchText]));
+      const footBilled = qNorm ? ctx.round2(unitRows.reduce((a, u) => a + Number(u.billedUsd || 0), 0)) : tr.billedRev;
+      const footOutlay = qNorm ? ctx.round2(unitRows.reduce((a, u) => a + Number(u.costUsd || 0), 0)) : tr.totalOutlay;
+      const footSpread = ctx.round2(footBilled - footOutlay);
+      const fmtSignedFlow = (usd, isCost) => {
+        const val = Number(usd || 0);
+        if (!val) return '';
+        const eff = isCost ? -val : val;
+        return `${eff >= 0 ? '+' : '-'}${fmtUSD(Math.abs(val), 0)}`;
+      };
+      const trSubStrip = `
+        <div class="dops-stat-strip-3 dops-substrip">
+          <div class="dops-stat-box" data-dops-open-drawer="sales">
+            <small>Delivery Billed (${fmtNum(tr.deliveryLoads)} loads)</small>
+            <b>${fmtUSD(tr.billedRev, 0)} <span class="dops-stat-muted">· Pickup ${fmtNum(tr.pickupLoads)}</span></b>
+          </div>
+          <div class="dops-stat-box" data-dops-open-drawer="raw">
+            <small>Haulage Outlay (3rd-Party + Bills)</small>
+            <b>${fmtUSD(ctx.round2(tr.rawHaulCost + tr.expTransportCost), 0)} <span class="dops-stat-muted">· Raw ${fmtUSD(tr.rawHaulCost, 0)}${tr.expTransportCost > 0 ? ` + Bills ${fmtUSD(tr.expTransportCost, 0)}` : ''}</span></b>
+          </div>
+          <div class="dops-stat-box" data-dops-lens="fuel:units">
+            <small>Fleet Split${p2Perms.canPayroll && tr.driverTripOtPay != null ? ' &amp; Trip OT' : ''}</small>
+            <b>Own ${fmtNum(tr.ownFleetTrips)} / Haulers ${fmtNum(tr.thirdPartyTrips)}${p2Perms.canPayroll && tr.driverTripOtPay != null ? ` <span class="dops-stat-muted">· OT ${fmtUSD(tr.driverTripOtPay, 0)}</span>` : ''}</b>
+          </div>
+        </div>
+      `;
+      if (!unitRows.length) {
+        return `<div class="dops-card-body no-pad dops-flex-col">${trSubStrip}<div class="dops-empty">No matching delivery or haulage records on ${esc(fmtShortDay(dm.targetDate))}.</div></div>`;
+      }
+      return `
+        <div class="dops-card-body no-pad dops-flex-col">
+          ${trSubStrip}
+          <div class="dops-tbl-scroll">
+            <table class="dops-table dops-fixed-3">
+              <colgroup><col style="width:44%"><col style="width:32%"><col style="width:24%"></colgroup>
+              <thead>
+                <tr>
+                  <th>Truck / Carrier</th>
+                  <th>Leg &amp; Trips</th>
+                  <th class="r">Billed / Haul $</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${unitRows.map(u => `
+                  <tr class="rrow" ${u.sampleRkey && u.sampleRid ? `data-rkey="${esc(u.sampleRkey)}" data-rid="${esc(String(u.sampleRid))}"` : ''}>
+                    <td class="dops-trunc"><span class="dops-kind ${u.isOwn ? 'fuel' : 'raw'}">${u.isOwn ? 'Own Fleet' : 'Hauler'}</span>${!isSingleCo ? `${coBadge(u.company)}` : ''}<strong>${esc(u.truck)}</strong></td>
+                    <td class="dops-trunc">${esc(u.legLabel || 'Dispatch')} · <strong>${fmtNum(u.trips)}</strong> ${u.trips === 1 ? 'trip' : 'trips'}</td>
+                    <td class="r">${u.costUsd !== 0 ? `<strong>${fmtSignedFlow(u.costUsd, true)}</strong>` : ''}${u.billedUsd !== 0 ? `${u.costUsd !== 0 ? ' · ' : ''}<strong style="color:var(--good)">${fmtSignedFlow(u.billedUsd, false)}</strong>` : (!u.costUsd ? '$0' : '')}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <td colspan="2">Delivery Billed +${fmtUSD(footBilled, 0)} · Outlay ${footOutlay >= 0 ? `-${fmtUSD(footOutlay, 0)}` : `+${fmtUSD(Math.abs(footOutlay), 0)}`}</td>
+                  <td class="r">Spread ${footSpread >= 0 ? '+' : '-'}${fmtUSD(Math.abs(footSpread), 0)}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      `;
+    }
 
     if (lens === 'rules') {
       const todayRules = dm.dayPriceRules;
@@ -3663,9 +4016,8 @@
     // The page lens (Entry seats see the whole day, owner 2026-11-25) when the caller passes none.
     const entLens = ent ? (typeof ent.dailyOpsSeatLens === 'function' ? ent.dailyOpsSeatLens : (typeof ent.seatLens === 'function' ? ent.seatLens : null)) : null;
     const lensFn = (ctx && typeof ctx.seatLens === 'function') ? ctx.seatLens : entLens;
-    const hasExplicitSeatLens = Boolean(ctx && typeof ctx.seatLens === 'function');
     const hasCustomMockHooks = Boolean(
-      !hasExplicitSeatLens && ctx && (
+      ctx && (
         (typeof ctx.isOwner === 'function' && ent && typeof ent.isOwner === 'function' && ctx.isOwner !== ent.isOwner) ||
         (typeof ctx.canViewHub === 'function' && ent && typeof ent.canViewHub === 'function' && ctx.canViewHub !== ent.canViewHub)
       )
@@ -4013,8 +4365,17 @@
       footCredExp = round2(footCredExp);
       footTotExp = round2(footTotExp);
     }
+    const offTransHtml = (dm.shiftScope === 'off_hours' && dm.transportSummary) ? (() => {
+      const tr = dm.transportSummary;
+      return `<div class="dops-cash-bar-box dops-substrip" id="dopsOffHoursTransStrip">
+        <div class="dops-cash-bar-top">
+          <span><strong>Transportation &amp; Haulage</strong> · Raw Haul <strong>${fmtUSD(tr.rawHaulCost, 0)}</strong>${tr.expTransportCost > 0 ? ` + Bills <strong>${fmtUSD(tr.expTransportCost, 0)}</strong>` : ''} · Delivery Billed <strong>${fmtUSD(tr.billedRev, 0)}</strong>${perms.canPayroll && tr.driverTripOtPay != null ? ` · Driver OT <strong>${fmtUSD(tr.driverTripOtPay, 0)}</strong>` : ''}</span>
+        </div>
+      </div>`;
+    })() : '';
     return `
         <div class="dops-card-body no-pad dops-flex-col">
+          ${offTransHtml}
           <div class="dops-tbl-scroll">
             <table class="dops-table dops-fixed-3 dops-cost-table">
               <colgroup><col style="width:52%"><col style="width:26%"><col style="width:22%"></colgroup>
@@ -4252,10 +4613,11 @@
     // In, Out, Net and the closing till are on the Treasury & Cash card above the panels (one place, with the
     // 7-day comparison behind it); the panel is the list of movements. Only a Lebanese pound till balance, which
     // the card has no room for, keeps a line here.
-    const cashTopBarHtml = (dm.tillUsd !== null && dm.tillLbp) ? `
-      <div class="dops-cash-bar-box dops-substrip">
+    const cashTopBarHtml = ((dm.tillUsd !== null && dm.tillLbp) || (dm.shiftScope === 'off_hours' && dm.untimedHiddenCount > 0)) ? `
+      <div class="dops-cash-bar-box dops-substrip"${dm.shiftScope === 'off_hours' && dm.untimedHiddenCount > 0 ? ' id="dopsUntimedNote"' : ''}>
         <div class="dops-cash-bar-top">
-          <span>Till${dm.tillIsDated ? ` (${esc(fmtShortDay(dm.targetDate))})` : ''}: <strong style="${Math.round(dm.tillUsd) < 0 ? 'color:var(--crit)' : ''}">${fmtUSD(dm.tillUsd, 0)}</strong> + <strong>${fmtCompactLbp(dm.tillLbp)}</strong></span>
+          ${dm.tillUsd !== null && dm.tillLbp ? `<span>Till${dm.tillIsDated ? ` (${esc(fmtShortDay(dm.targetDate))})` : ''}: <strong style="${Math.round(dm.tillUsd) < 0 ? 'color:var(--crit)' : ''}">${fmtUSD(dm.tillUsd, 0)}</strong> + <strong>${fmtCompactLbp(dm.tillLbp)}</strong></span>` : ''}
+          ${dm.shiftScope === 'off_hours' && dm.untimedHiddenCount > 0 ? `<span class="dops-untimed-note">Note: <strong>${fmtNum(dm.untimedHiddenCount)}</strong> untimed bills &amp; treasury vouchers stay in Day Shift &amp; All Hours.</span>` : ''}
         </div>
       </div>
     ` : '';
@@ -5512,6 +5874,7 @@
           <div class="dops-card-actions">
             <div class="dops-seg" role="tablist" aria-label="Material & Pricing Lens">
               <button type="button" class="dops-seg-btn${dealsLens === 'highlights' ? ' active' : ''}" data-dops-lens="deals:highlights">Material</button>
+              <button type="button" class="dops-seg-btn${zc(dm.rawSum.haulCost + dm.salesSum.transRev + (dm.transportSummary ? dm.transportSummary.expTransportCost : 0))}${dealsLens === 'transport' ? ' active' : ''}" data-dops-lens="deals:transport">Transport</button>
               <button type="button" class="dops-seg-btn${dm.newPoliciesCount > 0 ? ' has-alert' : ''}${dealsLens === 'rules' ? ' active' : ''}" data-dops-lens="deals:rules">Rules</button>
               <button type="button" class="dops-seg-btn${dm.belowAgreedLoads > 0 ? ' has-alert' : ''}${dealsLens === 'audit' ? ' active' : ''}" data-dops-lens="deals:audit">Audit</button>
               ${(perms.canTax || perms.canJv) ? `<button type="button" class="dops-seg-btn${dealsLens === 'vat_jv' ? ' active' : ''}" data-dops-lens="deals:vat_jv">Tax</button>` : ''}
@@ -5727,6 +6090,21 @@
       footer: 'Click to inspect material & transport receipts'
     });
 
+    const trSum = dm.transportSummary || { billedRev: 0, rawHaulCost: 0, expTransportCost: 0, ownFleetTrips: 0, thirdPartyTrips: 0, totalOutlay: 0, netSpread: 0, driverTripOtPay: null };
+    const transOutlayDisplay = perms.canExp ? trSum.totalOutlay : trSum.rawHaulCost;
+    const transPop = JSON.stringify({
+      title: `Transportation & Haulage · ${fmtHumanDay(dm.targetDate)}`,
+      badge: `${fmtNum(dm.companyFleetTrips + dm.haulerTrips)} trips`,
+      rows: [
+        { label: 'Haulage Outlay', value: fmtUSD(transOutlayDisplay, 0), color: '#0F766E', isTotal: true, go: 'drawer:raw' },
+        { label: 'Quarry Haulage Cost', value: fmtUSD(trSum.rawHaulCost, 0), color: '#C0892F', go: 'drawer:raw' },
+        perms.canExp ? { label: 'Haulage & Freight Bills', value: fmtUSD(trSum.expTransportCost, 0), color: '#C96A22', go: 'drawer:expenses' } : null,
+        { label: 'Delivery Billed to Clients', value: fmtUSD(trSum.billedRev, 0), color: '#2356A8', go: 'drawer:sales' },
+        (perms.canPayroll && trSum.driverTripOtPay != null) ? { label: 'Own-Fleet Night Driver OT', value: fmtUSD(trSum.driverTripOtPay, 0), color: '#7A889B', go: 'drawer:team' } : null
+      ].filter(Boolean),
+      footer: 'Click to open Transportation lens in Panel 2'
+    });
+
     const expPop = JSON.stringify(perms.canExp ? {
       title: `Expenses & Stock Bills · ${fmtHumanDay(dm.targetDate)}`,
       badge: `${fmtNum(dm.expCount)} bills`,
@@ -5829,8 +6207,13 @@
         </div>`
       : '';
 
+    const nightBtnTip = `Filter all panels to off-hours operations outside ${dm.daytimeWin.shiftName} (${dm.daytimeWin.rangeLabel}, Night ${dm.daytimeWin.nightLabel})`;
+    const isOffScope = dm.shiftScope === 'off_hours';
+    const rawMatBought = ctx.round2(dm.rawSum.totalCost - dm.rawSum.haulCost);
+    const rawMatUnitPrice = dm.rawSum.m3 > 0 ? `${fmtUSD(ctx.round2(rawMatBought / dm.rawSum.m3), 1)}/m³` : '$0';
+
     return `
-      <div class="dops-stage" id="dailyOpsStage" data-target-date="${esc(dm.targetDate)}" data-include-ah="${dm.includeAh ? '1' : '0'}">
+      <div class="dops-stage" id="dailyOpsStage" data-target-date="${esc(dm.targetDate)}" data-include-ah="${dm.includeAh ? '1' : '0'}" data-shift-scope="${esc(dm.shiftScope)}">
         <!-- BAND 1: EXECUTIVE DAY, BU ATTRIBUTION, SPOTLIGHT FILTER, REP-DATE SHIFT & DISCRETE RECORDS BAR -->
         <div class="dops-bar" id="dopsHeaderBar">
           <div class="dops-bar-left">
@@ -5885,17 +6268,22 @@
               <button type="button" class="dops-qsearch-clear" id="dopsQuickSearchClear" aria-label="Clear filter"${qSearch ? '' : ' hidden'}>&times;</button>
             </div>
 
-            <button type="button" class="dops-nightops-btn${qFilter === 'night' ? ' active' : ''}${dm.nightOpsCount > 0 ? ' has-items' : ' is-zero'}" id="dopsNightOpsBtn" data-dops-qfilter="night" aria-pressed="${qFilter === 'night' ? 'true' : 'false'}" data-ui-tip="Filter all 6 panels to night operations outside ${esc(dm.daytimeWin.shiftName)} (${esc(dm.daytimeWin.rangeLabel)}, Night ${esc(dm.daytimeWin.nightLabel)})">
-              ${ic('moon')}
-              <span class="dops-nightops-lbl"><span>Night</span> (<span class="mono" data-no-i18n="1">${esc(dm.daytimeWin.nightLabel)}</span>)</span>
-              <span class="dops-ah-count${dm.nightOpsCount > 0 ? ' has-items' : ''}" id="dopsNightOpsCount">${fmtNum(dm.nightOpsCount)}</span>
-            </button>
-
-            <button type="button" class="dops-afterhours-btn${dm.includeAh ? ' active' : ''}${dm.ahAvailableCount > 0 ? '' : ' is-zero'}" id="dopsAfterHoursBtn" aria-pressed="${dm.includeAh ? 'true' : 'false'}" data-ui-tip="${esc(ahBtnTip)}">
-              ${ic('moon')}
-              <span class="dops-ah-lbl"><span class="dops-ah-prefix">Yesterday's </span>After-Hours</span>
-              <span class="dops-ah-count${dm.ahAvailableCount > 0 ? ' has-items' : ''}" id="dopsAfterHoursCount">${dm.ahAvailableCount > 0 ? `+${fmtNum(dm.ahAvailableCount)} · ${fmtUSDk(dm.ahAvailableUsd)}` : '0'}</span>
-            </button>
+            <div class="dops-shift-scope-wrap" role="group" aria-label="Shift Scope">
+              <div class="dops-shift-scope-bar" id="dopsShiftScopeBar">
+                <button type="button" class="dops-shift-btn${dm.shiftScope === 'all' ? ' active' : ''}" id="dopsShiftAllBtn" data-dops-shift-scope="all" aria-pressed="${dm.shiftScope === 'all' ? 'true' : 'false'}" data-ui-tip="Show all 24h day and off-hours entries">All Hours</button>
+                <button type="button" class="dops-shift-btn${dm.shiftScope === 'day' ? ' active' : ''}" id="dopsShiftDayBtn" data-dops-shift-scope="day" aria-pressed="${dm.shiftScope === 'day' ? 'true' : 'false'}" data-ui-tip="Filter all panels to ${esc(dm.daytimeWin.shiftName)} (${esc(dm.daytimeWin.rangeLabel)})">Day Shift</button>
+                <button type="button" class="dops-nightops-btn dops-shift-btn${dm.shiftScope === 'off_hours' ? ' active' : ''}${dm.nightOpsCount > 0 ? ' has-items' : ' is-zero'}" id="dopsNightOpsBtn" data-dops-shift-scope="off_hours" aria-pressed="${dm.shiftScope === 'off_hours' ? 'true' : 'false'}" data-ui-tip="${esc(nightBtnTip)}">
+                  ${ic('moon')}
+                  <span class="dops-nightops-lbl"><span>Off-Hours</span> (<span class="mono" data-no-i18n="1">${esc(dm.daytimeWin.nightLabel)}</span>)</span>
+                  <span class="dops-ah-count${dm.nightOpsCount > 0 ? ' has-items' : ''}" id="dopsNightOpsCount">${fmtNum(dm.nightOpsCount)}</span>
+                </button>
+              </div>
+              <button type="button" class="dops-afterhours-btn is-compact${dm.includeAh ? ' active' : ''}${dm.ahAvailableCount > 0 ? '' : ' is-zero'}" id="dopsAfterHoursBtn" aria-pressed="${dm.includeAh ? 'true' : 'false'}" data-ui-tip="${esc(ahBtnTip)}">
+                ${ic('moon')}
+                <span class="dops-ah-lbl">After-Hours</span>
+                <span class="dops-ah-count${dm.ahAvailableCount > 0 ? ' has-items' : ''}" id="dopsAfterHoursCount">${dm.ahAvailableCount > 0 ? `+${fmtNum(dm.ahAvailableCount)} · ${fmtUSDk(dm.ahAvailableUsd)}` : '0'}</span>
+              </button>
+            </div>
 
             <button type="button" class="dops-handover-btn" id="dopsHandoverBriefBtn" data-dops-handover="1" aria-expanded="false" aria-label="Shift Handover" data-ui-tip="Open Shift Handover Brief: yesterday-vs-today variance, cash and credit intake, Day P&L bridge, shift priorities, and manager WhatsApp summary">
               ${ic('sparkles')}
@@ -5924,7 +6312,7 @@
         <section class="dops-kpis" id="dopsKpiGrid" aria-label="Daily Shareholder Scorecard">
           <div class="dops-kpi accent-sales" data-dops-open-drawer="sales" data-chart-pop="${esc(salesPop)}" role="button" tabindex="0">
             <div class="dops-kpi-top">
-              <span class="dops-kpi-lbl">Sales</span>
+              <span class="dops-kpi-lbl">${isOffScope ? 'Off-Hours Sales' : 'Sales'}</span>
               ${salesDeltaBadge}
             </div>
             <div class="dops-kpi-val-row">
@@ -5938,6 +6326,82 @@
             </div>
           </div>
 
+          ${isOffScope ? `
+          <div class="dops-kpi accent-raw" data-dops-open-drawer="raw" data-chart-pop="${esc(rawPop)}" role="button" tabindex="0">
+            <div class="dops-kpi-top">
+              <span class="dops-kpi-lbl">Raw Bought</span>
+              <span class="dops-kpi-delta neutral">${fmtNum(dm.rawSum.tons, 0)} t</span>
+            </div>
+            <div class="dops-kpi-val-row">
+              <span class="dops-kpi-val" id="dopsKpiRawVal">${fmtUSD(rawMatBought, 0)}</span>
+              <span class="dops-kpi-unit">${fmtNum(dm.rawSum.loads)} loads · ${fmtNum(dm.rawSum.m3, 0)} m³</span>
+            </div>
+            <div class="dops-kpi-sub">
+              Quarries <b>${fmtNum(dm.quarryGroupRows.length)}</b> · Avg <b>${esc(rawMatUnitPrice)}</b>
+            </div>
+          </div>
+
+          <div class="dops-kpi accent-trans" data-dops-lens="deals:transport" data-chart-pop="${esc(transPop)}" role="button" tabindex="0">
+            <div class="dops-kpi-top">
+              <span class="dops-kpi-lbl">Transportation</span>
+              <span class="dops-kpi-delta ${trSum.billedRev > 0 ? 'good' : 'neutral'}">Billed <b>${kMoney(trSum.billedRev)}</b></span>
+            </div>
+            <div class="dops-kpi-val-row">
+              <span class="dops-kpi-val" id="dopsKpiTransVal">${fmtUSD(transOutlayDisplay, 0)}</span>
+              <span class="dops-kpi-unit">Own <b>${fmtNum(trSum.ownFleetTrips)}</b> · Haulers <b>${fmtNum(trSum.thirdPartyTrips)}</b></span>
+              <span id="dopsKpiExpVal" hidden>${perms.canExp ? fmtUSD(dm.expTotal, 0) : 'Restricted'}</span>
+              <span id="dopsKpiDealsVal" hidden>${esc(dealsValTxt)}</span>
+            </div>
+            <div class="dops-kpi-sub">
+              Quarry Haul <b>${kMoney(dm.rawSum.haulCost)}</b>${perms.canExp && trSum.expTransportCost > 0 ? ` · Bills <b>${kMoney(trSum.expTransportCost)}</b>` : (perms.canPayroll && trSum.driverTripOtPay != null ? ` · Driver OT <b>${kMoney(trSum.driverTripOtPay)}</b>` : '')}
+            </div>
+          </div>
+
+          <div class="dops-kpi accent-profit${perms.canFullPnl && dm.operatingProfit < 0 ? ' is-neg' : ''}${pnlBarHtml ? ' has-pnl-bar' : ''}" data-dops-lens="exp:costs" data-chart-pop="${esc(profPop)}" role="button" tabindex="0">
+            ${pnlBarHtml}
+            <div class="dops-kpi-top">
+              <span class="dops-kpi-lbl">Off-Hours Margin</span>
+              ${perms.canFullPnl
+                ? `<span class="dops-kpi-delta ${profDeltaCls}" data-ui-tip="Operating profit as a share of the day's sales before VAT"><span>Margin</span> ${esc(profPctTxt)}</span>`
+                : '<span class="dops-kpi-delta neutral">Books Restricted</span>'}
+            </div>
+            <div class="dops-kpi-val-row">
+              <span class="dops-kpi-val ${perms.canFullPnl && dm.operatingProfit < 0 ? 'crit' : ''}" id="dopsKpiProfitVal">${perms.canFullPnl ? fmtUSD(dm.operatingProfit, 0) : 'Restricted'}</span>
+              <span class="dops-kpi-unit">${perms.canFullPnl ? `<span>After All Costs</span>` : 'Books Restricted'}</span>
+            </div>
+            <div class="dops-kpi-sub">
+              ${perms.canFullPnl ? `Gross <b>${kMoney(dm.grossMargin)}</b> · Bills <b>${kMoney(dm.expExVat)}</b>` : 'Books Restricted'}
+            </div>
+          </div>
+
+          <div class="dops-kpi accent-cash" data-dops-lens="treasury:bridge" data-chart-pop="${esc(cashPop)}" role="button" tabindex="0">
+            <div class="dops-kpi-top">
+              <span class="dops-kpi-lbl">Cash at Gate</span>
+              <span class="dops-kpi-delta ${perms.canBooks ? (dm.netCashFlow > 0 ? 'good' : (dm.netCashFlow < 0 ? 'warn' : 'neutral')) : 'neutral'}">${perms.canBooks ? `${fmtNum(dm.salesSum.loads)} loads` : 'Books Restricted'}</span>
+            </div>
+            <div class="dops-kpi-val-row">
+              <span class="dops-kpi-val" id="dopsKpiCashVal">${perms.canBooks ? fmtUSD(dm.salesSum.cashTtc, 0) : 'Restricted'}</span>
+              <span class="dops-kpi-unit">${perms.canBooks ? `Credit <b>${kMoney(dm.salesSum.creditTtc)}</b>` : 'Books Restricted'}</span>
+            </div>
+            <div class="dops-kpi-sub">
+              ${perms.canBooks ? `Net Cash <b>${cashKpiMoney(dm.netCashFlow)}</b> · Bills <b>${kMoney(dm.cashExp)}</b>` : 'Books Restricted'}
+            </div>
+          </div>
+
+          <div class="dops-kpi accent-plant" data-dops-lens="fuel:units" data-chart-pop="${esc(plantPop)}" role="button" tabindex="0">
+            <div class="dops-kpi-top">
+              <span class="dops-kpi-lbl">Night Crew &amp; Fuel</span>
+              <span class="dops-kpi-delta ${dm.openCritDefects.length > 0 ? 'crit' : (dm.absentCount > 0 ? 'warn' : 'neutral')}">${dm.openCritDefects.length > 0 ? `${dm.openCritDefects.length} Critical` : `${fmtNum(dm.activeStaffCount)} Staff`}</span>
+            </div>
+            <div class="dops-kpi-val-row">
+              <span class="dops-kpi-val" id="dopsKpiPlantVal">${fmtNum(dm.activeTrucksCount)} Units</span>
+              <span class="dops-kpi-unit"><span>Diesel</span> ${fmtNum(dm.dieselIssuedL, 0)} L</span>
+            </div>
+            <div class="dops-kpi-sub">
+              Own <b>${fmtNum(dm.companyFleetTrips)}</b> · Haulers <b>${fmtNum(dm.haulerTrips)}</b>${dm.attOtHours > 0 ? ` · Overtime <b>+${dm.attOtHours.toFixed(0)}h</b>` : ''}
+            </div>
+          </div>
+          ` : `
           <div class="dops-kpi accent-raw" data-dops-open-drawer="raw" data-chart-pop="${esc(rawPop)}" role="button" tabindex="0">
             <div class="dops-kpi-top">
               <span class="dops-kpi-lbl">Material &amp; Trans</span>
@@ -5952,7 +6416,7 @@
               <span class="dops-kpi-unit">${fmtNum(dm.rawSum.loads)} loads · ${fmtNum(dm.rawSum.m3, 0)} m³</span>
             </div>
             <div class="dops-kpi-sub">
-              Material <b>${kMoney(dm.rawSum.matCost)}</b> · Transport <b>${kMoney(dm.rawSum.haulCost)}</b>
+              Material <b>${kMoney(dm.rawSum.matCost)}</b> · <button type="button" class="dops-kpi-sub-link" data-dops-lens="deals:transport" data-ui-tip="Open Transportation breakdown in Panel 2"><span>Transport</span> <b>${kMoney(dm.rawSum.haulCost)}</b></button>
             </div>
           </div>
 
@@ -6017,6 +6481,7 @@
               Own <b>${fmtNum(dm.companyFleetTrips)}</b> · Haulers <b>${fmtNum(dm.haulerTrips)}</b>${dm.attOtHours > 0 ? ` · Overtime <b>+${dm.attOtHours.toFixed(0)}h</b>` : ''}
             </div>
           </div>
+          `}
         </section>
 
         <!-- BAND 3: 6-PANEL CEO INSIGHT BOARD (3x2 ON DESKTOP, FULL ITEMIZED BREAKDOWN) -->
@@ -6127,9 +6592,20 @@
         taBtn.setAttribute('aria-pressed', qf === 'turnaround' ? 'true' : 'false');
       }
       const nightBtn = stage.querySelector('#dopsNightOpsBtn');
+      const curScope = normalizeShiftScope(STATE.dailyOpsShiftScope);
       if (nightBtn) {
-        nightBtn.classList.toggle('active', qf === 'night');
-        nightBtn.setAttribute('aria-pressed', qf === 'night' ? 'true' : 'false');
+        nightBtn.classList.toggle('active', curScope === 'off_hours');
+        nightBtn.setAttribute('aria-pressed', curScope === 'off_hours' ? 'true' : 'false');
+      }
+      const allShiftBtn = stage.querySelector('#dopsShiftAllBtn');
+      if (allShiftBtn) {
+        allShiftBtn.classList.toggle('active', curScope === 'all');
+        allShiftBtn.setAttribute('aria-pressed', curScope === 'all' ? 'true' : 'false');
+      }
+      const dayShiftBtn = stage.querySelector('#dopsShiftDayBtn');
+      if (dayShiftBtn) {
+        dayShiftBtn.classList.toggle('active', curScope === 'day');
+        dayShiftBtn.setAttribute('aria-pressed', curScope === 'day' ? 'true' : 'false');
       }
     };
 
@@ -6211,7 +6687,18 @@
         return;
       }
 
-      // 4. Yesterday's After-Hours toggle
+      // 4. Shift Scope Bar (All Hours | Day Shift | Off-Hours) & Yesterday's After-Hours toggle
+      const shiftScopeBtn = t.closest('[data-dops-shift-scope]');
+      if (shiftScopeBtn && stage.contains(shiftScopeBtn)) {
+        ev.preventDefault();
+        const reqScope = normalizeShiftScope(shiftScopeBtn.getAttribute('data-dops-shift-scope'));
+        const curScope = normalizeShiftScope(STATE.dailyOpsShiftScope);
+        STATE.dailyOpsShiftScope = (reqScope === 'off_hours' && curScope === 'off_hours') ? 'all' : reqScope;
+        if (STATE.dailyOpsQuickFilter === 'night') STATE.dailyOpsQuickFilter = 'all';
+        renderApp();
+        return;
+      }
+
       if (t.closest('#dopsAfterHoursBtn, [data-dops-toggle-ah]')) {
         ev.preventDefault();
         toggleAh();
@@ -6407,7 +6894,7 @@
     isAfterHoursTicket,
     fmtHumanDay,
     computeQuickDayTotals,
-    computeDayFigures: (ctx, d, includeAh) => computeDayFigures(ctx, getDailyTxIndex(ctx), d, includeAh),
+    computeDayFigures: (ctx, d, includeAh, shiftScope) => computeDayFigures(ctx, getDailyTxIndex(ctx), d, includeAh, shiftScope),
     normGapPct,
     normAvgLabel,
     opDates: ctx => getDailyTxIndex(ctx).sortedOpDates.slice(),

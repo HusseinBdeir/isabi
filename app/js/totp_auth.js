@@ -9,6 +9,7 @@
   let _expiryTimer = null;
   let _clipboardTimer = null;
   let _lastCopiedSecret = '';
+  const _activePushCancelFns = new Set();
 
   function tr(str) {
     try {
@@ -432,6 +433,7 @@
       err.code = (j && j.code) || '';
       err.stepUpRequired = Boolean(j && j.step_up_required);
       err.twoFactorFaceRequired = Boolean(j && j.two_factor_face_required);
+      err.noPushDevice = Boolean(j && j.noPushDevice);
       err.rateLimited = Boolean(j && j.rate_limited);
       err.retryAfterSec = Number((j && j.retry_after_sec) || 0);
       err.email = (j && j.email) || '';
@@ -480,6 +482,203 @@
     return apiPost(body);
   }
 
+  async function startPushApproval(opts = {}) {
+    const body = {
+      action: 'push_start',
+      purpose: String(opts.purpose || 'login').trim().toLowerCase()
+    };
+    if (opts.email) {
+      body.email = String(opts.email).trim().toLowerCase();
+    }
+    return apiPost(body);
+  }
+
+  async function pollPushApproval(opts = {}) {
+    const body = {
+      action: 'push_poll',
+      challengeId: String(opts.challengeId || '').trim(),
+      claimSecret: String(opts.claimSecret || '').trim(),
+      device: String(opts.device || 'Authenticator Push Sign-In').slice(0, 60)
+    };
+    if (Array.isArray(opts.face_descriptor) && opts.face_descriptor.length === 128) {
+      body.face_descriptor = opts.face_descriptor;
+    }
+    return apiPost(body);
+  }
+
+  function runPushApprovalFlow(opts = {}) {
+    const containerEl = opts.containerEl;
+    const triggerBtn = opts.triggerBtn || null;
+    const purpose = String(opts.purpose || 'login').trim().toLowerCase();
+    const device = String(opts.device || (purpose === 'step_up' ? 'Web Browser (Push Step-Up)' : 'Web Browser (Push Approval)')).slice(0, 60);
+    let aborted = false;
+    let pollTimer = null;
+    let tickTimer = null;
+
+    const cleanup = () => {
+      aborted = true;
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+      _activePushCancelFns.delete(cancel);
+      if (triggerBtn && triggerBtn.isConnected) triggerBtn.disabled = false;
+    };
+
+    const cancel = () => {
+      cleanup();
+      if (containerEl) {
+        containerEl.hidden = true;
+        containerEl.innerHTML = '';
+      }
+      if (typeof opts.onCancel === 'function') {
+        try { opts.onCancel(); } catch (_) {}
+      }
+    };
+
+    _activePushCancelFns.add(cancel);
+
+    const start = async () => {
+      const email = typeof opts.getEmail === 'function' ? String(opts.getEmail() || '').trim().toLowerCase() : '';
+      if (purpose === 'login' && !email) {
+        cleanup();
+        if (typeof opts.onError === 'function') {
+          opts.onError(new Error(tr('Enter your work email first.')));
+        }
+        return;
+      }
+      if (triggerBtn) triggerBtn.disabled = true;
+      if (containerEl) {
+        containerEl.hidden = false;
+        containerEl.innerHTML = `<div class="auth-push-wait"><span class="auth-push-hint">${esc(tr('Waiting for approval on phone'))}...</span></div>`;
+      }
+      try {
+        if (typeof opts.onBeforeStart === 'function') {
+          await opts.onBeforeStart();
+        }
+        const started = await startPushApproval({ purpose, email });
+        if (aborted) return;
+        const challengeId = String((started && started.challengeId) || '').trim();
+        const claimSecret = String((started && started.claimSecret) || '').trim();
+        const matchNumber = String((started && started.matchNumber) || '').trim();
+        const expiresAt = Number((started && started.expiresAt) || (Date.now() + 60000));
+        if (!challengeId || !claimSecret || !matchNumber) {
+          throw new Error(tr('Approval request expired. Try again or enter your 6-digit code.'));
+        }
+        if (containerEl) {
+          containerEl.hidden = false;
+          containerEl.innerHTML = `
+            <div class="auth-push-card">
+              <div class="auth-push-top">
+                <div class="auth-push-num" data-no-i18n="1" dir="ltr">${esc(matchNumber)}</div>
+                <div class="auth-push-meta">
+                  <div class="auth-push-hint">${esc(tr('Open Authenticator on your phone and tap'))} <strong data-no-i18n="1" dir="ltr">${esc(matchNumber)}</strong></div>
+                  <div class="auth-push-sub" id="${esc(containerEl.id || 'push')}Sub">${esc(tr('Waiting for approval on phone'))} (<span data-no-i18n="1" dir="ltr" class="auth-push-ttl">${formatCountdown(expiresAt - Date.now())}</span>)</div>
+                </div>
+              </div>
+              <button type="button" class="btn auth-push-cancel-btn">${esc(tr('Cancel'))}</button>
+            </div>
+          `;
+          const cancelBtn = containerEl.querySelector('.auth-push-cancel-btn');
+          if (cancelBtn) cancelBtn.addEventListener('click', cancel);
+        }
+        const ttlEl = containerEl ? containerEl.querySelector('.auth-push-ttl') : null;
+        const subEl = containerEl ? containerEl.querySelector('.auth-push-sub') : null;
+        tickTimer = setInterval(() => {
+          if (aborted) return;
+          if (ttlEl && ttlEl.isConnected) ttlEl.textContent = formatCountdown(expiresAt - Date.now());
+        }, 500);
+
+        let waitingFaceBio = false;
+        const scheduleNext = ms => {
+          if (aborted) return;
+          pollTimer = setTimeout(doPoll, ms);
+        };
+        const doPoll = async () => {
+          if (aborted) return;
+          if (Date.now() > expiresAt + 1500) {
+            cleanup();
+            if (containerEl) { containerEl.hidden = true; containerEl.innerHTML = ''; }
+            if (typeof opts.onError === 'function') {
+              opts.onError(new Error(tr('Approval request timed out. Try again or enter your 6-digit code.')));
+            }
+            return;
+          }
+          const faceVec = typeof opts.getFaceDescriptor === 'function' ? opts.getFaceDescriptor() : undefined;
+          if (waitingFaceBio && (!Array.isArray(faceVec) || faceVec.length !== 128)) {
+            scheduleNext(1000);
+            return;
+          }
+          try {
+            const pollRes = await pollPushApproval({
+              challengeId,
+              claimSecret,
+              face_descriptor: faceVec,
+              device
+            });
+            if (aborted) return;
+            const st = String((pollRes && pollRes.status) || '').toLowerCase();
+            if (st === 'approved') {
+              cleanup();
+              if (containerEl) { containerEl.hidden = true; containerEl.innerHTML = ''; }
+              if (typeof opts.onApproved === 'function') await opts.onApproved(pollRes);
+              return;
+            }
+            if (st === 'denied') {
+              cleanup();
+              if (containerEl) { containerEl.hidden = true; containerEl.innerHTML = ''; }
+              if (typeof opts.onError === 'function') {
+                opts.onError(new Error(tr('Approval request was denied on your phone.')));
+              }
+              return;
+            }
+            if (st === 'expired') {
+              cleanup();
+              if (containerEl) { containerEl.hidden = true; containerEl.innerHTML = ''; }
+              if (typeof opts.onError === 'function') {
+                opts.onError(new Error(tr('Approval request expired. Try again or enter your 6-digit code.')));
+              }
+              return;
+            }
+            scheduleNext(1500);
+          } catch (pollErr) {
+            if (aborted) return;
+            if (pollErr && pollErr.twoFactorFaceRequired) {
+              waitingFaceBio = true;
+              if (subEl && subEl.isConnected) {
+                subEl.textContent = tr('Approved on phone. Complete Face ID verification to finish.');
+              }
+              if (typeof opts.onError === 'function') {
+                opts.onError(pollErr);
+              }
+              scheduleNext(1000);
+              return;
+            }
+            cleanup();
+            if (containerEl) { containerEl.hidden = true; containerEl.innerHTML = ''; }
+            if (typeof opts.onError === 'function') {
+              opts.onError(pollErr);
+            }
+          }
+        };
+        scheduleNext(1200);
+      } catch (err) {
+        if (aborted) return;
+        cleanup();
+        if (containerEl) { containerEl.hidden = true; containerEl.innerHTML = ''; }
+        if (err && (err.status === 404 || err.noPushDevice || err.code === 'no_push_device')) {
+          if (triggerBtn) triggerBtn.hidden = true;
+          const noDevErr = new Error(tr('No push-enabled phone is linked yet. Enter your 6-digit code or open Authenticator on your phone to enable 1-tap approvals.'));
+          noDevErr.status = 404;
+          if (typeof opts.onError === 'function') opts.onError(noDevErr);
+          return;
+        }
+        if (typeof opts.onError === 'function') opts.onError(err);
+      }
+    };
+
+    start();
+    return cancel;
+  }
+
   function clearSetupTimers() {
     if (_expiryTimer) {
       clearInterval(_expiryTimer);
@@ -489,6 +688,10 @@
 
   function clearSensitiveState() {
     clearSetupTimers();
+    Array.from(_activePushCancelFns).forEach(fn => {
+      try { fn(); } catch (_) {}
+    });
+    _activePushCancelFns.clear();
     _setupState = null;
     try {
       const card = document.getElementById('totpSetupCard');
@@ -858,6 +1061,9 @@
     revokeTotp,
     verifyStepUp,
     loginWithTotp,
+    startPushApproval,
+    pollPushApproval,
+    runPushApprovalFlow,
     renderTotpPanelHtml,
     wireTotpPanel,
     clearSensitiveState
