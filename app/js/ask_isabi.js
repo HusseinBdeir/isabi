@@ -8207,7 +8207,8 @@
         }
       } else {
         let snap = st._lastIndDailyBriefingSnap;
-        if (!snap || snap.ind !== ind || snap.company !== coKey || (st.dailyOpsDate && snap.targetDate !== st.dailyOpsDate)) {
+        const curShiftScope = st.dailyOpsShiftScope || 'all';
+        if (!snap || snap.ind !== ind || snap.company !== coKey || (st.dailyOpsDate && snap.targetDate !== st.dailyOpsDate) || (snap.shiftScope && snap.shiftScope !== curShiftScope)) {
           if (_ctx && typeof _ctx.renderIndustryDailyOps === 'function') {
             try { _ctx.renderIndustryDailyOps(ind); } catch (_) {}
             snap = st._lastIndDailyBriefingSnap;
@@ -13407,6 +13408,8 @@
         e.target.closest('[data-dops-pick-date]') ||
         e.target.closest('#dopsDateInput') ||
         e.target.closest('#dopsAfterHoursBtn') ||
+        e.target.closest('#dopsShiftScopeBar') ||
+        e.target.closest('[data-dops-shift-scope]') ||
         e.target.closest('.dops-bu-strip') ||
         e.target.closest('#langSwitch') ||
         e.target.closest('#mobileLangBtn')
@@ -13532,6 +13535,12 @@
     const showDayRecordsBtn = Boolean(!sum.rlsClamped && sum.canOpenRecordsDrawer);
     const canOpenHub = Boolean(!sum.rlsClamped && !sum.canOpenRecordsDrawer && sum.targetView && (!_ctx || typeof _ctx.canViewView !== 'function' || _ctx.canViewView(sum.targetView)));
 
+    const isMfgHo = sum.industry === 'Manufacturing';
+    const hoAhCount = Number(sum.afterHoursCount || 0);
+    const hoAhLabel = sum.lang === 'ar'
+      ? (hoAhCount > 0 ? `ما بعد الدوام (+${hoAhCount})` : 'ما بعد الدوام')
+      : (sum.lang === 'fr' ? (hoAhCount > 0 ? `Hors horaires (+${hoAhCount})` : 'Hors horaires') : (hoAhCount > 0 ? `After-Hours (+${hoAhCount})` : 'After-Hours'));
+
     pop.innerHTML = `
       <div class="ceo-pv-hdr">
         <div class="ceo-pv-title-wrap">
@@ -13539,6 +13548,7 @@
             <span class="ceo-pv-ico">${sparkIco}</span>
             <strong class="ceo-pv-title">Shift Handover Brief</strong>
             <span class="ceo-pv-badge${isAiSource ? ' is-ai' : ''}">${isAiSource ? 'AI Shift Priorities' : 'Deterministic Handover'}</span>
+            ${isMfgHo ? `<button type="button" class="ceo-pv-badge dops-ho-ah-toggle${sum.includeAfterHours ? ' is-active' : ''}" data-ho-toggle-ah="1" data-no-i18n="1" aria-pressed="${sum.includeAfterHours ? 'true' : 'false'}">${esc(hoAhLabel)}</button>` : ''}
           </div>
           <div class="ceo-pv-sub" data-no-i18n="1">${esc(sum.windowSubtitle)}</div>
         </div>
@@ -13593,6 +13603,18 @@
       closeBtn.addEventListener('click', e => {
         e.preventDefault();
         closeDailyHandoverPopover();
+      });
+    }
+
+    const hoAhBtn = pop.querySelector('[data-ho-toggle-ah]');
+    if (hoAhBtn) {
+      hoAhBtn.addEventListener('click', e => {
+        e.preventDefault();
+        const st = (_ctx && _ctx.STATE) || (typeof window !== 'undefined' && window.MFG_ENTERPRISE && window.MFG_ENTERPRISE.STATE) || null;
+        if (st) st.dailyOpsIncludeAfterHours = st.dailyOpsIncludeAfterHours === false;
+        if (_ctx && typeof _ctx.renderApp === 'function') _ctx.renderApp();
+        else if (typeof window !== 'undefined' && window.MFG_ENTERPRISE && typeof window.MFG_ENTERPRISE.safeRender === 'function') window.MFG_ENTERPRISE.safeRender();
+        else openDailyHandoverPopover(_chatState.handoverPopoverAnchor);
       });
     }
 
@@ -13886,6 +13908,7 @@
       ? ent.computeDailyHandoverSnapshot({
         company: (opts && (opts.company || opts.scopeKey)) || curState.company || '',
         targetDate: (opts && (opts.targetDate || opts.date)) || curState.dailyOpsDate || '',
+        shiftScope: (opts && opts.shiftScope) || 'all',
         includeAfterHours: opts.includeAfterHours != null ? opts.includeAfterHours : curState.dailyOpsIncludeAfterHours
       })
       : null;

@@ -475,6 +475,9 @@
 
   function cancelActiveChallenge() {
     stopStepUpCamera();
+    if (_activeChallenge && typeof _activeChallenge.cancelPush === 'function') {
+      try { _activeChallenge.cancelPush(); } catch (_) {}
+    }
     const modal = $('stepUpAuthModal');
     if (modal) modal.hidden = true;
     if (_activeChallenge) {
@@ -1091,6 +1094,8 @@
             <div class="sua-totp-pane" id="suaTotpPane" hidden>
               <input type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" dir="ltr" class="sua-totp-input" id="suaTotpInput" placeholder="000000" aria-label="${esc(tr('6-digit Authenticator code'))}">
               <button type="button" class="sua-btn sua-btn-primary sua-totp-submit-btn" id="suaTotpSubmitBtn">${esc(tr('Verify Code'))}</button>
+              <button type="button" class="sua-btn sua-push-btn" id="suaTotpPushBtn">${esc(tr('Approve on Phone'))}</button>
+              <div class="sua-push-box" id="suaTotpPushBox" hidden></div>
             </div>
           </div>
         ` : ''}
@@ -1188,6 +1193,32 @@
     const totpPane = $('suaTotpPane');
     const totpInp = $('suaTotpInput');
     const totpSubBtn = $('suaTotpSubmitBtn');
+    const totpPushBtn = $('suaTotpPushBtn');
+    const totpPushBox = $('suaTotpPushBox');
+    const completeTotpStepUpSuccess = (res, defaultMethod) => {
+      if (!_activeChallenge) return { ok: false };
+      const boundSeat = _activeChallenge.seat;
+      if (_activeChallenge.cancelPush) {
+        try { _activeChallenge.cancelPush(); } catch (_) {}
+        _activeChallenge.cancelPush = null;
+      }
+      _fails = 0;
+      _lockedUntil = 0;
+      const usedMethod = (res && res.method) || defaultMethod || 'Authenticator (TOTP)';
+      _lease = {
+        userId: String(boundSeat.id),
+        email: String(boundSeat.email || '').trim().toLowerCase(),
+        until: Date.now() + LEASE_TTL_MS,
+        method: usedMethod
+      };
+      recordStepUpAudit(boundSeat, _activeChallenge.spec, usedMethod);
+      stopStepUpCamera();
+      if (modal) modal.hidden = true;
+      const resolveFn = _activeChallenge.resolve;
+      _activeChallenge = null;
+      resolveFn(true);
+      return { ok: true, method: usedMethod };
+    };
     const submitTotpStepUp = async rawCode => {
       if (!_activeChallenge || _activeChallenge.submitting || !window.ISABI_TOTP) return { ok: false };
       const nowMs = Date.now();
@@ -1221,22 +1252,7 @@
           face_descriptor: Array.isArray(_verifiedFaceVec) ? _verifiedFaceVec : undefined
         });
         if (res && res.ok) {
-          _fails = 0;
-          _lockedUntil = 0;
-          const usedMethod = res.method || 'Authenticator (TOTP)';
-          _lease = {
-            userId: String(boundSeat.id),
-            email: String(boundSeat.email || '').trim().toLowerCase(),
-            until: Date.now() + LEASE_TTL_MS,
-            method: usedMethod
-          };
-          recordStepUpAudit(boundSeat, _activeChallenge.spec, usedMethod);
-          stopStepUpCamera();
-          if (modal) modal.hidden = true;
-          const resolveFn = _activeChallenge.resolve;
-          _activeChallenge = null;
-          resolveFn(true);
-          return { ok: true, method: usedMethod };
+          return completeTotpStepUpSuccess(res, 'Authenticator (TOTP)');
         }
         showModalError(tr('Authenticator verification failed.'));
         return { ok: false };
@@ -1259,6 +1275,50 @@
         if (confBtn && confBtn.isConnected) confBtn.disabled = false;
       }
     };
+    if (totpPushBtn && totpPushBox) {
+      totpPushBtn.onclick = () => {
+        if (!_activeChallenge || _activeChallenge.submitting || !window.ISABI_TOTP || typeof window.ISABI_TOTP.runPushApprovalFlow !== 'function') return;
+        const nowMs = Date.now();
+        if (nowMs < _lockedUntil) {
+          const waitSec = Math.max(1, Math.ceil((_lockedUntil - nowMs) / 1000));
+          showModalError(`${tr('Too many failed step-up attempts. Wait')} ${waitSec}s.`);
+          return;
+        }
+        const liveSeat = C && C.activeUser ? C.activeUser() : null;
+        if (!liveSeat || String(liveSeat.id) !== String(_activeChallenge.seat.id)) {
+          cancelActiveChallenge();
+          return;
+        }
+        showModalError('');
+        if (_activeChallenge.cancelPush) {
+          try { _activeChallenge.cancelPush(); } catch (_) {}
+          _activeChallenge.cancelPush = null;
+        }
+        _activeChallenge.cancelPush = window.ISABI_TOTP.runPushApprovalFlow({
+          containerEl: totpPushBox,
+          triggerBtn: totpPushBtn,
+          purpose: 'step_up',
+          device: 'Web Browser (Push Step-Up)',
+          getFaceDescriptor: () => (Array.isArray(_verifiedFaceVec) ? _verifiedFaceVec : undefined),
+          onApproved: async res => {
+            if (_activeChallenge) _activeChallenge.cancelPush = null;
+            completeTotpStepUpSuccess(res, 'Authenticator Push (Number Match)');
+          },
+          onError: err => {
+            if (!_activeChallenge) return;
+            if (err && err.twoFactorFaceRequired) {
+              showModalError((err && err.message) || tr('Look at the camera to verify Face ID before submitting Authenticator code.'));
+              return;
+            }
+            _activeChallenge.cancelPush = null;
+            showModalError((err && err.message) || tr('Authenticator verification failed.'));
+          },
+          onCancel: () => {
+            if (_activeChallenge) _activeChallenge.cancelPush = null;
+          }
+        });
+      };
+    }
     if (totpToggleBtn && totpPane) {
       totpToggleBtn.onclick = () => {
         const nextOpen = totpPane.hidden;
@@ -1266,6 +1326,9 @@
         totpToggleBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
         if (nextOpen && totpInp) {
           setTimeout(() => { try { totpInp.focus({ preventScroll: true }); } catch (_) {} }, 30);
+        } else if (!nextOpen && _activeChallenge && _activeChallenge.cancelPush) {
+          try { _activeChallenge.cancelPush(); } catch (_) {}
+          _activeChallenge.cancelPush = null;
         }
       };
     }

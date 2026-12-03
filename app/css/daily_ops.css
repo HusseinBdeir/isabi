@@ -640,6 +640,7 @@ body.is-daily-ops-view .period-basis-row {
 
 .dops-kpi.accent-sales  { border-top-color: var(--chart-navy, #2356A8); }
 .dops-kpi.accent-raw    { border-top-color: var(--chart-brass, #C0892F); }
+.dops-kpi.accent-trans  { border-top-color: #0F766E; }
 .dops-kpi.accent-exp    { border-top-color: var(--chart-amber, #C96A22); }
 .dops-kpi.accent-profit { border-top-color: var(--chart-good, #1F7A4C); }
 .dops-kpi.accent-profit.is-neg { border-top-color: var(--chart-crit, #C8333B); }
@@ -3282,9 +3283,150 @@ body.is-daily-ops-view .period-basis-row {
   font-weight: 600;
 }
 
+/* Option A: 3-Way Shift Scope Segmented Bar + Compact After-Hours Toggle */
+.dops-shift-scope-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.dops-shift-scope-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+}
+.dops-shift-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2, var(--muted));
+  font-size: 10.7px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.dops-shift-btn:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+.dops-shift-btn.active {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  font-weight: 700;
+  box-shadow: var(--shadow-sm);
+}
+.dops-shift-scope-bar .dops-nightops-btn.dops-shift-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 10.7px;
+  border: 1px solid transparent;
+  background: transparent;
+}
+.dops-shift-scope-bar .dops-nightops-btn.dops-shift-btn.active {
+  background: color-mix(in srgb, #2356A8 14%, var(--surface));
+  border-color: #2356A8;
+  color: #163E7A;
+}
+:root[data-theme="dark"] .dops-shift-btn.active {
+  background: #1C273D;
+  border-color: rgba(148, 163, 184, 0.36);
+  color: #F8FAFC;
+}
+:root[data-theme="dark"] .dops-shift-scope-bar .dops-nightops-btn.dops-shift-btn.active {
+  background: rgba(59, 130, 246, 0.24);
+  border-color: rgba(96, 165, 250, 0.6);
+  color: #DBEAFE;
+}
+.dops-afterhours-btn.is-compact {
+  height: 28px;
+  padding: 0 7.5px;
+  font-size: 10.5px;
+  gap: 4px;
+}
+.dops-afterhours-btn.is-compact.is-zero {
+  padding: 0 6.5px;
+}
+.dops-kpi-sub-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  padding: 0 4px;
+  margin: -1px -3px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.dops-kpi-sub-link:hover,
+.dops-kpi-sub-link:focus-visible {
+  background: color-mix(in srgb, #0F766E 12%, var(--surface));
+  border-color: color-mix(in srgb, #0F766E 45%, transparent);
+  color: #0F766E;
+  outline: none;
+}
+:root[data-theme="dark"] .dops-kpi-sub-link:hover,
+:root[data-theme="dark"] .dops-kpi-sub-link:focus-visible {
+  background: rgba(45, 212, 191, 0.16);
+  border-color: rgba(94, 234, 212, 0.5);
+  color: #5EEAD4;
+}
+.dops-stat-box.is-active {
+  background: color-mix(in srgb, #0F766E 10%, var(--surface));
+  border-color: #0F766E;
+}
+.dops-untimed-note {
+  color: var(--muted);
+  font-size: 10.3px;
+}
 /* Payroll & Attendance: a stat box that is filtering the table under it. */
 .dops-stat-box.is-on {
   background: var(--brass-tint);
   border-color: var(--brass);
   box-shadow: inset 0 0 0 1px var(--brass);
+}
+.dops-ho-ah-toggle {
+  cursor: pointer;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 10px;
+}
+.dops-ho-ah-toggle.is-active {
+  background: var(--brass-tint);
+  border-color: var(--brass);
+  color: var(--ink);
+  font-weight: 700;
+}
+
+@media (max-width: 1480px) and (min-width: 1024px) {
+  .dops-shift-btn { padding: 0 6.5px; font-size: 10.1px; }
+  .dops-afterhours-btn.is-compact { padding: 0 6.5px; font-size: 10px; }
+  #dopsAgreementsCard .dops-card-hd { gap: 4px; padding-inline: 7px; }
+  #dopsAgreementsCard .dops-card-title { flex: 1 1 auto; min-width: 0; font-size: 10.8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #dopsAgreementsCard .dops-card-actions { gap: 3px; flex-shrink: 0; }
+  #dopsAgreementsCard .dops-seg { gap: 1px; }
+  #dopsAgreementsCard .dops-seg-btn { padding: 2px 3.6px; font-size: 9.2px; }
+}
+
+@media (max-width: 768px) {
+  .dops-shift-scope-wrap { width: 100%; flex-wrap: wrap; justify-content: flex-start; }
+  .dops-shift-scope-bar { flex: 1 1 auto; overflow-x: auto; }
 }

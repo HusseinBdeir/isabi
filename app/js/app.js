@@ -757,6 +757,8 @@
     reUnitsChip: 'all',
     dailyOpsDate: '',
     dailyOpsIncludeAfterHours: true,
+    dailyOpsShiftScope: 'all',
+    dailyOpsOffHoursExpLens: '',
     dailyOpsCommLens: 'pulse',
     dailyOpsDealsLens: 'highlights',
     dailyOpsExpLens: 'costs',
@@ -92973,6 +92975,14 @@
   function buildIndustryDomainDataset(ind, pageIdx) {
     const pIdx = Number(pageIdx || 0);
     const entRollup = computeEnterpriseRollup();
+    const tagRowMeta = (arr, rec, fbCo) => {
+      if (!rec) return arr;
+      arr._co = String(rec.company || fbCo || '');
+      arr._date = String(rec.date || rec.loss_date || '').slice(0, 10);
+      const tm = rec.time || rec.shift_time || rec.created_time || '';
+      if (tm) arr._time = String(tm).trim();
+      return arr;
+    };
 
     if (ind === 'Holding & Treasury') {
       const icData = computeIntercompanyInteractions({ ignoreSearch: true });
@@ -93002,7 +93012,7 @@
           secondBars: (icData.byPair || []).slice(0, 7).map(p => ({ label: String(p.pairKey || '').replace(/[↔→]/g, ' to '), val: Number(p.outUsd || p.inUsd || 0), sub: `${fmtNum(p.count || 0)} transfers · Matched ${fmtUSD(p.matchedUsd || 0, 0)}` })),
           tableTitle: 'Intercompany Sister Repayment & Bilateral Transfer Ledger',
           headers: ['Date', 'From Sister', 'To Sister', 'Repayment Flow', 'Given ($)', 'Paid Back ($)', 'Running Debt ($)'],
-          rows: icRows.slice(0, 20).map(r => [r.date, r.fromCo, r.toCo, r.repayRole === 'repaid' ? 'Paid Back (-Debt)' : 'Given (+Debt)', r.repayRole === 'given' ? fmtUSD(r.givenUsd, 2) : '$0.00', r.repayRole === 'repaid' ? fmtUSD(r.paidBackUsd, 2) : '$0.00', fmtUSD(r.runningBalanceUsd, 2)]),
+          rows: icRows.slice(0, 20).map(r => tagRowMeta([r.date, r.fromCo, r.toCo, r.repayRole === 'repaid' ? 'Paid Back (-Debt)' : 'Given (+Debt)', r.repayRole === 'given' ? fmtUSD(r.givenUsd, 2) : '$0.00', r.repayRole === 'repaid' ? fmtUSD(r.paidBackUsd, 2) : '$0.00', fmtUSD(r.runningBalanceUsd, 2)], r, r.fromCo || 'Bdeir Holding')),
           totals: ['Total Sister Repayment', `${fmtNum(icData.totalCount)} transfers`, `${(icData.overallRepayPct || 0).toFixed(1)}% repaid`, 'Net Unpaid', fmtUSD(icData.totalGivenUsd, 2), fmtUSD(icData.totalPaidBackUsd, 2), fmtUSD(icData.totalNetUnpaidUsd, 2)]
         };
       }
@@ -93231,7 +93241,7 @@
           secondBars: vatRows.map(v => ({ label: `${v.company} · ${v.category}`, val: v.ttc_usd, sub: `${v.tax_rule} · VAT ${fmtUSD(v.vat_usd, 0)}` })),
           tableTitle: 'Resort POS Till Shift Closes, Cashier Counts & Drawer Variance Register',
           headers: ['Close ID', 'Date', 'Resort', 'POS Terminal', 'Cashier & Shift', 'Billed ($)', 'Cash ($)', 'Card / Whish ($)', 'Variance ($)'],
-          rows: posRows.map(r => [r.id, r.date, r.company, r.terminal, `${r.cashier} (${r.shift})`, fmtUSD(r.pos_billed_ttc, 0), fmtUSD(r.cash_usd, 0), fmtUSD(r.card_whish_usd, 0), fmtUSD(r.variance_usd, 0)]),
+          rows: posRows.map(r => tagRowMeta([r.id, r.date, r.company, r.terminal, `${r.cashier} (${r.shift})`, fmtUSD(r.pos_billed_ttc, 0), fmtUSD(r.cash_usd, 0), fmtUSD(r.card_whish_usd, 0), fmtUSD(r.variance_usd, 0)], r)),
           totals: ['Total POS Closes', `${posRows.length} Shifts`, `${hsp.activeResorts.length} Resorts`, 'All POS Terminals', 'All Cashiers', fmtUSD(totPos, 0), fmtUSD(totCash, 0), fmtUSD(totCard, 0), fmtUSD(totVar, 0)]
         };
       }
@@ -93341,7 +93351,7 @@
         secondBars: vRows.slice(0, 6).map(r => ({ label: `${r.company} · ${r.outlet}`, val: r.ttc_usd, sub: `${r.category} · ${fmtNum(r.covers)} covers · ${r.method}` })),
         tableTitle: 'Multi-Resort Venue Revenue, POS Till Close & Chalet Occupancy Register',
         headers: ['Close ID', 'Date', 'Resort', 'Revenue Stream', 'Outlet / Chalet', 'Covers', 'Amount ($)'],
-        rows: vRows.slice(0, 18).map(r => [r.id, r.date, r.company, r.category, r.outlet, fmtNum(r.covers || 0), fmtUSD(r.ttc_usd, 0)]),
+        rows: vRows.slice(0, 18).map(r => tagRowMeta([r.id, r.date, r.company, r.category, r.outlet, fmtNum(r.covers || 0), fmtUSD(r.ttc_usd, 0)], r)),
         totals: ['Total Resort Revenue', 'Active Period', `${hsp.activeResorts.length} Resorts`, `${vRows.length} Closes`, 'All Venue Outlets', fmtNum(vRows.reduce((a, r) => a + Number(r.covers || 0), 0)), fmtUSD(s.totalRevenueTtc, 0)]
       };
     }
@@ -93488,8 +93498,7 @@
         rows: validSales.slice(0, 18).map(r => {
           const rowArr = [`${r.id} (${r.book})`, r.date, r.company, r.customer, r.item, fmtNum(r.qty), fmtUSD(r.ttc_usd, 0), fmtUSD(r.margin_usd, 0)];
           rowArr._rid = String(r.id || '');
-          rowArr._co = String(r.company || '');
-          return rowArr;
+          return tagRowMeta(rowArr, r);
         }),
         totals: [`${validSales.length} Invoices`, 'Active Period', 'Korri Auto + Shacman', 'All Trading Clients', 'Trucks + Spare Parts', fmtNum(validSales.reduce((a, r) => a + Number(r.qty || 0), 0)), fmtUSD(s.totalSalesTtc, 0), fmtUSD(s.totalSalesMargin, 0)]
       };
@@ -93674,7 +93683,7 @@
         secondBars: pols.filter(p => p.discount_usd > 0 || p.policy_fee_usd > 0).slice(0, 8).map(p => ({ label: p.client, val: isDemoScopeActive() ? Math.max(25, p.discount_usd + p.policy_fee_usd) : Number(p.discount_usd + p.policy_fee_usd), sub: `Discount ${fmtUSD(p.discount_usd, 0)} · Fee ${fmtUSD(p.policy_fee_usd, 0)}` })),
         tableTitle: 'Policy Issuance, Endorsements, Commission Rates & Client Rebate Audit Register',
         headers: ['Policy / Endorsement', 'Producer', 'Client', 'Carrier & Line', 'Type', 'GWP ($)', 'Rate %', 'Client Disc ($)', 'Net Comm ($)'],
-        rows: pols.map(p => [p.id, p.producer || 'Direct Desk', p.client, `${p.carrier} · ${p.line}`, p.type, fmtUSD(p.gross_prem_usd, 0), `${p.comm_rate_pct}%`, fmtUSD(p.discount_usd, 0), fmtUSD(p.net_comm_usd, 0)]),
+        rows: pols.map(p => tagRowMeta([p.id, p.producer || 'Direct Desk', p.client, `${p.carrier} · ${p.line}`, p.type, fmtUSD(p.gross_prem_usd, 0), `${p.comm_rate_pct}%`, fmtUSD(p.discount_usd, 0), fmtUSD(p.net_comm_usd, 0)], p, 'Bdeir Insurance')),
         totals: [`${pols.length} Entries`, 'All Producers', 'All Policyholders', '6 Carriers', 'Policies + End.', fmtUSD(s.gwpUsd, 0), `${((s.grossComm7063Usd / Math.max(1, s.gwpUsd)) * 100).toFixed(1)}% Avg`, fmtUSD(s.discount7065Usd, 0), fmtUSD(s.netCommUsd, 0)]
       };
     }
@@ -93792,7 +93801,7 @@
       secondBars: (ins.catalogue || []).slice(0, 6).map(l => ({ label: `${l.line_code} · ${l.line_name}`, val: l.gwp_usd, sub: `${fmtNum(l.active_policies)} policies · Base Comm ${l.base_comm_pct}%` })),
       tableTitle: 'Brokerage Policy Production, Client Discounts & Carrier Net Payable Register',
       headers: ['Policy #', 'Client', 'Insurer', 'Line / Product', 'Expiry', 'GWP ($)', 'Gross Comm ($)', 'Client Disc ($)', 'Net Comm ($)'],
-      rows: (ins.policies || []).map(p => [p.id, p.client || p.insured, p.carrier, `${p.line} · ${p.product}`, p.expiry || p.end_date, fmtUSD(p.gross_prem_usd != null ? p.gross_prem_usd : p.gwp_usd, 0), fmtUSD(p.gross_comm_usd, 0), fmtUSD(p.discount_usd != null ? p.discount_usd : p.discount_7065_usd, 0), fmtUSD(p.net_comm_usd, 0)]),
+      rows: (ins.policies || []).map(p => tagRowMeta([p.id, p.client || p.insured, p.carrier, `${p.line} · ${p.product}`, p.expiry || p.end_date, fmtUSD(p.gross_prem_usd != null ? p.gross_prem_usd : p.gwp_usd, 0), fmtUSD(p.gross_comm_usd, 0), fmtUSD(p.discount_usd != null ? p.discount_usd : p.discount_7065_usd, 0), fmtUSD(p.net_comm_usd, 0)], p, 'Bdeir Insurance')),
       totals: [`Total Portfolio (${(ins.policies || []).length} Policies)`, 'All Brokerage Clients', `${s.carriersCount} Carriers`, `${s.linesCount} Insurance Lines`, 'Active Book', fmtUSD(s.gwpUsd, 0), fmtUSD(s.grossComm7063Usd, 0), fmtUSD(s.discount7065Usd, 0), fmtUSD(s.netCommUsd, 0)]
     };
   }
@@ -94058,7 +94067,14 @@
     if (!maskedIdxs.length) return ds;
     const maskedSet = new Set(maskedIdxs);
     const valIdx = pickUnrestrictedValColIdx(ds.headers, lensFlags);
-    const cleanRow = r => Array.isArray(r) ? r.map((c, i) => (maskedSet.has(i) ? 'Restricted' : c)) : r;
+    const cleanRow = r => {
+      if (!Array.isArray(r)) return r;
+      const mapped = r.map((c, i) => (maskedSet.has(i) ? 'Restricted' : c));
+      ['_rkey', '_rid', '_co', '_time', '_date'].forEach(k => {
+        if (r[k] !== undefined) mapped[k] = r[k];
+      });
+      return mapped;
+    };
     return Object.assign({}, ds, {
       valColIdx: valIdx,
       rows: Array.isArray(ds.rows) ? ds.rows.map(cleanRow) : []
@@ -94877,8 +94893,33 @@
       ? { ignorePeriod: true, forceFullFin: true, forceSalaries: canViewPayroll }
       : { ignorePeriod: true });
 
-    const revEvents = [];
-    const directEvents = [];
+    const sibTimeOf = r => {
+      if (!r) return '';
+      const raw = r.time || r.shift_time || r.created_time || r.in_time || r.out_time || '';
+      if (raw) return String(raw).trim();
+      const ts = String(r.timestamp || r.created_at || '');
+      return ts.length >= 16 && ts[10] === 'T' ? ts.slice(11, 16) : '';
+    };
+    const sibIndFirstCo = ((getCompanyCatalog().find(c => (c.industry || 'Manufacturing') === ind) || {}).name) || '';
+    const sibDtCo = COMPANY_BU_MATCH[STATE.company] || sibIndFirstCo;
+    const sibShiftScope = ['all', 'day', 'off_hours'].includes(String(STATE.dailyOpsShiftScope || 'all'))
+      ? String(STATE.dailyOpsShiftScope || 'all')
+      : 'all';
+    const isSibRowOffHours = (r, fallbackCo, fallbackDate) => {
+      const tm = sibTimeOf(r);
+      if (!tm) return false;
+      const co = (r && r.company) || fallbackCo || sibDtCo || '';
+      const dt = (r && (r.date || r.rep_date)) ? String(r.date || r.rep_date).slice(0, 10) : (fallbackDate || '');
+      return isNightTimeForCompany(tm, co, dt);
+    };
+    const sibShiftKeep = (r, fallbackCo, fallbackDate) => {
+      if (sibShiftScope === 'all') return true;
+      const off = isSibRowOffHours(r, fallbackCo, fallbackDate);
+      return sibShiftScope === 'off_hours' ? off : !off;
+    };
+
+    const revEventsAll = [];
+    const directEventsAll = [];
     const extraDates = [];
     if (ind === 'Holding & Treasury') {
       const ic = computeIntercompanyInteractions({ ignoreSearch: true, ignorePeriod: true });
@@ -94886,18 +94927,19 @@
         if (!ev || !ev.date) return;
         const d = String(ev.date).slice(0, 10);
         const amt = Number(ev.usd || 0);
-        if (ev.side === 'In') revEvents.push({ date: d, usd: amt, netUsd: amt });
-        else directEvents.push({ date: d, usd: amt });
+        const evObj = { date: d, usd: amt, netUsd: amt, time: sibTimeOf(ev), company: ev.company || sibDtCo };
+        if (ev.side === 'In') revEventsAll.push(evObj);
+        else directEventsAll.push(evObj);
       });
     } else if (ind === 'Hospitality & Resorts') {
       const hsp = computeHospitalityOperations({ ignoreSearch: true });
       (hsp.venueRows || []).forEach(r => {
         const ttc = Number(r.ttc_usd || 0);
         const net = Number(r.ht_usd != null ? r.ht_usd : ttc / 1.11);
-        revEvents.push({ date: String(r.date || '').slice(0, 10), usd: ttc, netUsd: net });
+        revEventsAll.push({ date: String(r.date || '').slice(0, 10), usd: ttc, netUsd: net, time: sibTimeOf(r), company: r.company || sibDtCo });
       });
-      (hsp.stockRows || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: Number(r.recipe_usage_usd || 0) }));
-      (hsp.maintRows || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: Number(r.cost_usd || 0) }));
+      (hsp.stockRows || []).forEach(r => directEventsAll.push({ date: String(r.date || '').slice(0, 10), usd: Number(r.recipe_usage_usd || 0), time: sibTimeOf(r), company: r.company || sibDtCo }));
+      (hsp.maintRows || []).forEach(r => directEventsAll.push({ date: String(r.date || '').slice(0, 10), usd: Number(r.cost_usd || 0), time: sibTimeOf(r), company: r.company || sibDtCo }));
       (hsp.posRows || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
       (hsp.energyRows || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
     } else if (ind === 'Automotive & Heavy Trading') {
@@ -94906,10 +94948,12 @@
         const d = String(r.date || '').slice(0, 10);
         const ttc = Number(r.ttc_usd != null ? r.ttc_usd : (r.net_usd || 0));
         const net = Number(r.net_usd != null ? r.net_usd : ttc / 1.11);
-        revEvents.push({ date: d, usd: ttc, netUsd: net });
-        directEvents.push({ date: d, usd: Number(r.cost_usd || 0) });
+        const tm = sibTimeOf(r);
+        const co = r.company || sibDtCo;
+        revEventsAll.push({ date: d, usd: ttc, netUsd: net, time: tm, company: co });
+        directEventsAll.push({ date: d, usd: Number(r.cost_usd || 0), time: tm, company: co });
       });
-      (trd.importRows || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: Number(r.landed_add_usd || 0) }));
+      (trd.importRows || []).forEach(r => directEventsAll.push({ date: String(r.date || '').slice(0, 10), usd: Number(r.landed_add_usd || 0), time: sibTimeOf(r), company: r.company || sibDtCo }));
       (trd.grnRows || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
       (trd.warrantyRows || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
     } else if (ind === 'Real Estate & Property') {
@@ -94918,13 +94962,13 @@
         const ttc = Number(r.amount_ttc_usd != null ? r.amount_ttc_usd : (r.ttc_usd || 0));
         const isEx = /properties/i.test(String(r.company || ''));
         const net = Number(r.net_usd != null ? r.net_usd : (isEx ? ttc : ttc / 1.11));
-        revEvents.push({ date: String(r.date || '').slice(0, 10), usd: ttc, netUsd: net });
+        revEventsAll.push({ date: String(r.date || '').slice(0, 10), usd: ttc, netUsd: net, time: sibTimeOf(r), company: r.company || sibDtCo });
       });
       (re.sales || []).forEach(r => {
         const amt = Number(r.paid_usd || r.contract_usd || 0);
-        revEvents.push({ date: String(r.date || '').slice(0, 10), usd: amt, netUsd: amt });
+        revEventsAll.push({ date: String(r.date || '').slice(0, 10), usd: amt, netUsd: amt, time: sibTimeOf(r), company: r.company || sibDtCo });
       });
-      (re.workorders || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: Number(r.actual_usd || 0) }));
+      (re.workorders || []).forEach(r => directEventsAll.push({ date: String(r.date || '').slice(0, 10), usd: Number(r.actual_usd || 0), time: sibTimeOf(r), company: r.company || sibDtCo }));
       (re.receipts || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
       (re.recharges || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
     } else if (ind === 'Insurance & Brokerage') {
@@ -94932,18 +94976,20 @@
       (ins.policies || []).forEach(r => {
         const d = String(r.date || '').slice(0, 10);
         const prem = Number(r.gross_prem_usd || 0);
-        revEvents.push({ date: d, usd: prem, netUsd: prem });
-        directEvents.push({ date: d, usd: Math.max(0, Number(r.net_payable_4017_usd || 0)) });
+        const tm = sibTimeOf(r);
+        const co = r.company || sibDtCo;
+        revEventsAll.push({ date: d, usd: prem, netUsd: prem, time: tm, company: co });
+        directEventsAll.push({ date: d, usd: Math.max(0, Number(r.net_payable_4017_usd || 0)), time: tm, company: co });
       });
       (ins.billing || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
-      (ins.claims || []).forEach(r => directEvents.push({ date: String(r.loss_date || '').slice(0, 10), usd: Number(r.paid_by_insurer_usd || r.approved_usd || 0) }));
+      (ins.claims || []).forEach(r => directEventsAll.push({ date: String(r.loss_date || '').slice(0, 10), usd: Number(r.paid_by_insurer_usd || r.approved_usd || 0), time: sibTimeOf(r), company: r.company || sibDtCo }));
     }
 
     const isValidOpIso = d => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= MIN_DATE && d <= MAX_DATE;
-    const revOpDates = Array.from(new Set(revEvents.filter(e => Number(e.usd || 0) > 0 && isValidOpIso(e.date)).map(e => e.date))).sort();
+    const revOpDatesAll = Array.from(new Set(revEventsAll.filter(e => Number(e.usd || 0) > 0 && isValidOpIso(e.date)).map(e => e.date))).sort();
     const allOpDates = Array.from(new Set([
-      ...revEvents.map(e => e.date),
-      ...directEvents.map(e => e.date),
+      ...revEventsAll.map(e => e.date),
+      ...directEventsAll.map(e => e.date),
       ...extraDates,
       ...expRows.map(r => String(r.date || r.rep_date || '').slice(0, 10)),
       ...docRows.map(r => String(r.date || '').slice(0, 10)),
@@ -94953,12 +94999,33 @@
       ...cashMoves.map(m => String(m.date || '').slice(0, 10))
     ].filter(isValidOpIso))).sort();
 
-    const latestOpDate = revOpDates[revOpDates.length - 1]
+    const latestOpDate = revOpDatesAll[revOpDatesAll.length - 1]
       || allOpDates[allOpDates.length - 1]
       || (ind === 'Automotive & Heavy Trading' ? '2026-08-31' : '2026-11-06');
     const targetDate = (STATE.dailyOpsDate && /^\d{4}-\d{2}-\d{2}$/.test(STATE.dailyOpsDate)) ? STATE.dailyOpsDate : latestOpDate;
     const prevDate = allOpDates.filter(d => d < targetDate).pop() || (targetDate > MIN_DATE ? stepDay(targetDate, -1) : '');
     const nextDate = allOpDates.find(d => d > targetDate) || (targetDate < MAX_DATE ? stepDay(targetDate, 1) : '');
+
+    // Partition events & vouchers by selected shift scope so Day Shift + Off-Hours reconciles 100% to All Hours.
+    const revEvents = revEventsAll.filter(e => sibShiftKeep(e, sibDtCo, targetDate));
+    const directEvents = directEventsAll.filter(e => sibShiftKeep(e, sibDtCo, targetDate));
+    const expRowsScoped = expRows.filter(r => sibShiftKeep(r, sibDtCo, targetDate));
+    const docRowsScoped = docRows.filter(r => sibShiftKeep(r, sibDtCo, targetDate));
+    const extRowsScoped = extRows.filter(r => sibShiftKeep(r, sibDtCo, targetDate));
+    const loanRowsScoped = loanRows.filter(r => sibShiftKeep(r, sibDtCo, targetDate));
+    const salRowsScoped = salRows.filter(r => sibShiftKeep(r, sibDtCo, targetDate));
+    const attRowsScoped = attRows.filter(r => sibShiftKeep(r, sibDtCo, targetDate));
+    const cashMovesScoped = cashMoves.filter(m => sibShiftKeep(m, sibDtCo, targetDate));
+    const revOpDates = Array.from(new Set(revEvents.filter(e => Number(e.usd || 0) > 0 && isValidOpIso(e.date)).map(e => e.date))).sort();
+    const sibOffHoursCount =
+      revEventsAll.filter(e => e.date === targetDate && isSibRowOffHours(e, sibDtCo, targetDate)).length
+      + directEventsAll.filter(e => e.date === targetDate && isSibRowOffHours(e, sibDtCo, targetDate)).length
+      + expRows.filter(r => String(r.date || r.rep_date || '').slice(0, 10) === targetDate && isSibRowOffHours(r, sibDtCo, targetDate)).length
+      + attRows.filter(a => String(a.date || '').slice(0, 10) === targetDate && isSibRowOffHours(a, sibDtCo, targetDate)).length;
+    const sibUntimedHiddenCount = sibShiftScope === 'off_hours'
+      ? (expRows.filter(r => String(r.date || r.rep_date || '').slice(0, 10) === targetDate && !sibTimeOf(r)).length
+        + extRows.filter(r => String(r.date || '').slice(0, 10) === targetDate && !sibTimeOf(r)).length)
+      : 0;
 
     const buCurUser = activeUser();
     const buAllowedNames = allowedCompanyNames(buCurUser);
@@ -95013,11 +95080,11 @@
 
     const dayRevRows = revEvents.filter(e => e.date === targetDate);
     const dayDirectRows = directEvents.filter(e => e.date === targetDate);
-    const dayExpList = expRows.filter(r => String(r.date || r.rep_date || '').slice(0, 10) === targetDate);
-    const dayDocList = docRows.filter(r => String(r.date || '').slice(0, 10) === targetDate);
-    const dayCashList = cashMoves.filter(m => String(m.date || '').slice(0, 10) === targetDate);
-    const dayAttList = attRows.filter(a => String(a.date || '').slice(0, 10) === targetDate);
-    const daySalList = salRows.filter(s => String(s.date || '').slice(0, 10) === targetDate);
+    const dayExpList = expRowsScoped.filter(r => String(r.date || r.rep_date || '').slice(0, 10) === targetDate);
+    const dayDocList = docRowsScoped.filter(r => String(r.date || '').slice(0, 10) === targetDate);
+    const dayCashList = cashMovesScoped.filter(m => String(m.date || '').slice(0, 10) === targetDate);
+    const dayAttList = attRowsScoped.filter(a => String(a.date || '').slice(0, 10) === targetDate);
+    const daySalList = salRowsScoped.filter(s => String(s.date || '').slice(0, 10) === targetDate);
     const sibFxRate = Number((typeof getLbpFxRate === 'function' ? getLbpFxRate(targetDate) : 89500) || 89500);
     const sibSalRowUsd = s => {
       if (!s) return 0;
@@ -95050,7 +95117,7 @@
 
     const sumArrUsdOn = (arr, dt) => round2(arr.filter(e => e.date === dt).reduce((s, e) => s + Number(e.usd || 0), 0));
     const sumArrNetOn = (arr, dt) => round2(arr.filter(e => e.date === dt).reduce((s, e) => s + Number(e.netUsd != null ? e.netUsd : e.usd || 0), 0));
-    const sumExpUsdOn = dt => round2(expRows.filter(r => String(r.date || r.rep_date || '').slice(0, 10) === dt).reduce((s, r) => s + sibExpAmt(r), 0));
+    const sumExpUsdOn = dt => round2(expRowsScoped.filter(r => String(r.date || r.rep_date || '').slice(0, 10) === dt).reduce((s, r) => s + sibExpAmt(r), 0));
     const priorRevOp7 = revOpDates.filter(d => d < targetDate).slice(-7);
     const avg7SibRev = priorRevOp7.length ? round2(priorRevOp7.reduce((s, d) => s + sumArrUsdOn(revEvents, d), 0) / priorRevOp7.length) : 0;
     const avg7SibProfit = priorRevOp7.length ? round2(priorRevOp7.reduce((s, d) => s + (sumArrNetOn(revEvents, d) - sumArrUsdOn(directEvents, d) - sumExpUsdOn(d)), 0) / priorRevOp7.length) : null;
@@ -95062,14 +95129,14 @@
       const netRev = sumArrNetOn(revEvents, dt);
       const direct = sumArrUsdOn(directEvents, dt);
       const exp = sumExpUsdOn(dt);
-      const moves = cashMoves.filter(m => String(m.date || '').slice(0, 10) === dt);
+      const moves = cashMovesScoped.filter(m => String(m.date || '').slice(0, 10) === dt);
       const cIn = round2(moves.reduce((s, m) => s + Number(m.in_usd || 0), 0));
       const cOut = round2(moves.reduce((s, m) => s + Number(m.out_usd || 0), 0));
       return {
         rev: sumArrUsdOn(revEvents, dt), netRev, direct, exp, profit: round2(netRev - direct - exp),
         cashIn: cIn, cashOut: cOut, netCash: round2(cIn - cOut),
-        docs: docRows.filter(r => String(r.date || '').slice(0, 10) === dt).length,
-        attLogs: attRows.filter(a => String(a.date || '').slice(0, 10) === dt).length
+        docs: docRowsScoped.filter(r => String(r.date || '').slice(0, 10) === dt).length,
+        attLogs: attRowsScoped.filter(a => String(a.date || '').slice(0, 10) === dt).length
       };
     };
     const sibN7 = priorRevOp7.length >= 2 ? (() => {
@@ -95122,12 +95189,27 @@
       return dayHits.length ? dayHits.concat(qFiltered.filter(r => !rowMatchesDayText(textFn(r)))) : qFiltered;
     };
 
-    const p1Rows = scopeBentoRows(ds0.rows, r => r.join(' '), true);
-    const p2Rows = scopeBentoRows(ds1.rows, r => r.join(' '), true);
-    const p3ExpRows = scopeBentoRows(expRows, r => `${r.date || ''} ${r.rep_date || ''} ${r.supplier || ''} ${r.name || ''} ${r.category || ''} ${r.method || ''} ${r.notes || ''}`, true);
-    const p3DocRows = scopeBentoRows(docRows, r => `${r.date || ''} ${r.name || ''} ${r.title || ''} ${r.doc_type || ''} ${r.counterparty || ''} ${r.company || ''}`, true);
-    const p4ExtRows = scopeBentoRows(extRows, r => `${r.date || ''} ${r.party || ''} ${r.counterparty || ''} ${r.company || ''} ${r.direction || ''} ${r.kind || ''}`, true);
-    const p4LoanRows = scopeBentoRows(loanRows, r => `${r.date || ''} ${r.name || ''} ${r.counterparty || ''} ${r.direction || ''}`, true);
+    const sibOffDatasetRows = rows => {
+      if (sibShiftScope === 'all') return rows;
+      return rows.filter(r => {
+        const txt = Array.isArray(r) ? r.join(' ') : '';
+        const tm = (r && r._time) || (() => {
+          const m = /\b([01]?\d|2[0-3]):([0-5]\d)\b/.exec(txt);
+          return m ? `${m[1].padStart(2, '0')}:${m[2]}` : '';
+        })();
+        const dm = /\b(20\d{2}-\d{2}-\d{2})\b/.exec(txt);
+        const dt = (r && r._date) || (dm ? dm[1] : targetDate);
+        const co = (r && r._co) || sibDtCo || '';
+        const off = Boolean(tm && isNightTimeForCompany(tm, co, dt));
+        return sibShiftScope === 'off_hours' ? off : !off;
+      });
+    };
+    const p1Rows = sibOffDatasetRows(scopeBentoRows(ds0.rows, r => r.join(' '), true));
+    const p2Rows = sibOffDatasetRows(scopeBentoRows(ds1.rows, r => r.join(' '), true));
+    const p3ExpRows = scopeBentoRows(expRowsScoped, r => `${r.date || ''} ${r.rep_date || ''} ${r.supplier || ''} ${r.name || ''} ${r.category || ''} ${r.method || ''} ${r.notes || ''}`, true);
+    const p3DocRows = scopeBentoRows(docRowsScoped, r => `${r.date || ''} ${r.name || ''} ${r.title || ''} ${r.doc_type || ''} ${r.counterparty || ''} ${r.company || ''}`, true);
+    const p4ExtRows = scopeBentoRows(extRowsScoped, r => `${r.date || ''} ${r.party || ''} ${r.counterparty || ''} ${r.company || ''} ${r.direction || ''} ${r.kind || ''}`, true);
+    const p4LoanRows = scopeBentoRows(loanRowsScoped, r => `${r.date || ''} ${r.name || ''} ${r.counterparty || ''} ${r.direction || ''}`, true);
     const p5EqRows = scopeBentoRows(eqRows, r => `${r.equipment || ''} ${r.name || ''} ${r.site || ''} ${r.company || ''} ${r.default_driver || ''} ${r.status || ''}`, false);
     const p5DomRows = scopeBentoRows(ds2.rows, r => r.join(' '), true);
     const p6EmpRows = scopeBentoRows(empRows, r => `${r.staff || ''} ${r.name || ''} ${r.role || ''} ${r.company || ''}`, false);
@@ -95307,11 +95389,12 @@
     const sibTrendSvg = `<svg viewBox="0 0 ${sibSvgW} ${sibSvgH}" preserveAspectRatio="none" role="img" aria-label="${canViewProfit ? '7-Day Sales and Profit Trend' : '7-Day Sales Trend'}">${sibGridSvg}${sibBarsSvg}</svg>`;
 
     STATE._lastIndDailyBriefingSnap = {
-      scopeSig: `${ind}|${STATE.company}|${targetDate}`,
+      scopeSig: `${ind}|${STATE.company}|${targetDate}|${sibShiftScope}`,
       ind,
       company: STATE.company,
       coLbl,
       targetDate,
+      shiftScope: sibShiftScope,
       revLabel: domainLabels.rev,
       canViewBooks,
       canViewExp,
@@ -95332,12 +95415,21 @@
       sibSalesVs7
     };
 
-    const sibDtCo = COMPANY_BU_MATCH[STATE.company] || (indCos[0] && indCos[0].name) || '';
+    const sibShiftLabel = ind === 'Hospitality & Resorts' ? 'Evening & Bar' : 'Off-Hours';
     const sibDtWin = resolveCompanyDaytimeWindow(sibDtCo, targetDate);
     const sibDaytimeBadgeHtml = `<span class="dops-basis-tag is-quiet" id="dopsIndDaytimeBadge" data-ui-tip="Active Daytime Hours work shift (${esc(sibDtWin.shiftName)}: ${esc(sibDtWin.rangeLabel)}). Operations outside these hours count as Night (${esc(sibDtWin.nightLabel)}).">${ic('sun')} <span>Daytime</span> <span class="mono" data-no-i18n="1">${esc(sibDtWin.rangeLabel)}</span> · <span>Night</span> <span class="mono" data-no-i18n="1">${esc(sibDtWin.nightLabel)}</span></span>`;
+    const sibShiftScopeHtml = `
+      <div class="dops-shift-scope-wrap" role="group" aria-label="Shift Scope">
+        <div class="dops-shift-scope-bar" id="dopsShiftScopeBar">
+          <button type="button" class="dops-shift-btn${sibShiftScope === 'all' ? ' active' : ''}" id="dopsShiftAllBtn" data-dops-shift-scope="all" aria-pressed="${sibShiftScope === 'all' ? 'true' : 'false'}" data-ui-tip="Show all 24h day and off-hours entries">All Hours</button>
+          <button type="button" class="dops-shift-btn${sibShiftScope === 'day' ? ' active' : ''}" id="dopsShiftDayBtn" data-dops-shift-scope="day" aria-pressed="${sibShiftScope === 'day' ? 'true' : 'false'}" data-ui-tip="Filter to Daytime Hours (${esc(sibDtWin.rangeLabel)})">Day Shift</button>
+          <button type="button" class="dops-nightops-btn dops-shift-btn${sibShiftScope === 'off_hours' ? ' active' : ''}${sibOffHoursCount > 0 ? ' has-items' : ' is-zero'}" id="dopsNightOpsBtn" data-dops-shift-scope="off_hours" aria-pressed="${sibShiftScope === 'off_hours' ? 'true' : 'false'}" data-ui-tip="Filter to ${esc(sibShiftLabel)} outside ${esc(sibDtWin.rangeLabel)}">${ic('moon')} <span class="dops-nightops-lbl"><span>${esc(sibShiftLabel)}</span></span><span class="dops-ah-count${sibOffHoursCount > 0 ? ' has-items' : ''}" id="dopsNightOpsCount">${fmtNum(sibOffHoursCount)}</span></button>
+        </div>
+      </div>
+    `;
 
     return `
-      <div class="dops-stage" id="dailyOpsStage" data-target-date="${esc(targetDate)}">
+      <div class="dops-stage" id="dailyOpsStage" data-target-date="${esc(targetDate)}" data-shift-scope="${esc(sibShiftScope)}">
         <div class="dops-bar" id="dopsHeaderBar">
           <div class="dops-bar-left">
             <div class="dops-title-group">
@@ -95368,6 +95460,7 @@
               ${sibTurnDigest.flaggedCount > 0 ? `<button type="button" class="dops-att-chip warn" id="dopsTurnaroundBtn"${sibAssetJumpView ? ` data-nav-jump="${esc(sibAssetJumpView)}"` : ''} data-ui-tip="Geofenced site stops exceeding ${fmtNum(sibTurnDigest.maxSiteWaitMin, 0)} minutes">${ic('clock')}<span class="dops-att-lbl">Site Wait &gt; ${fmtNum(sibTurnDigest.maxSiteWaitMin, 0)}m</span><bdi class="dops-att-val">${fmtNum(sibTurnDigest.flaggedCount)}</bdi></button>` : ''}
             </div>
             <input type="search" id="dopsQuickSearchInput" class="dops-search-inp" value="${esc(rawDopsSearch)}" placeholder="Filter day streams..." aria-label="Filter Daily Operations">
+            ${sibShiftScopeHtml}
             <button type="button" class="dops-handover-btn" id="dopsHandoverBriefBtn" data-dops-handover="1" aria-expanded="false" aria-label="Shift Handover" data-ui-tip="Open Shift Handover Brief: yesterday-vs-today variance, cash and credit intake, Day P&L bridge, shift priorities, and manager WhatsApp summary">
               ${ic('sparkles')}
               <span class="dops-handover-lbl">Shift Handover</span>
@@ -95574,6 +95667,7 @@
               </div>
             </div>
             <div class="dops-card-body no-pad dops-flex-col">
+              ${sibUntimedHiddenCount > 0 ? `<div class="dops-cash-bar-box dops-substrip" id="dopsUntimedNote"><div class="dops-cash-bar-top"><span>Note: <strong>${fmtNum(sibUntimedHiddenCount)}</strong> untimed expenses &amp; treasury entries are kept in Day Shift &amp; All Hours.</span></div></div>` : ''}
               <div class="dops-tbl-scroll">
                 <table class="dops-table dops-fixed-3">
                   <colgroup><col style="width:40%"><col style="width:36%"><col style="width:24%"></colgroup>
@@ -109839,6 +109933,9 @@
     const incAh = options.includeAfterHours !== undefined
       ? Boolean(options.includeAfterHours)
       : (STATE.dailyOpsIncludeAfterHours !== false);
+    const shiftScope = ['all', 'day', 'off_hours'].includes(String(options.shiftScope || STATE.dailyOpsShiftScope || 'all'))
+      ? String(options.shiftScope || STATE.dailyOpsShiftScope || 'all')
+      : 'all';
 
     const stepDayIso = (iso, delta) => {
       const dt = new Date(`${iso}T12:00:00Z`);
@@ -109906,7 +110003,8 @@
         const tempState = Object.assign({}, STATE, {
           company: evalCoKey,
           dailyOpsDate: targetDate,
-          dailyOpsIncludeAfterHours: incAh
+          dailyOpsIncludeAfterHours: incAh,
+          dailyOpsShiftScope: shiftScope
         });
         const dopsCtx = {
           STATE: tempState, SEED, COMPANY_LABELS, COMPANY_BU_MATCH, MIN_DATE, MAX_DATE, SEED_DATE,
@@ -109915,14 +110013,17 @@
           ticketTons, isAggregateMaterialProduct, isCashSaleTicket, isCreditSaleTicket, ticketCommissionUsd,
           expenseKind, expenseSign, isApCreditExpense, isCashExpense, isPendingPriceExpense,
           isBulkDieselExpense, receiptKind, settlementKind, isCarriedBalanceMethod, isDieselTankRefillIntake,
+          resolveSiteTripRate,
           activeUser, isOwner, canViewHub,
           coBadge, relLink, ic, esc, fmtUSD, fmtUSDk, fmtLBP, fmtNum, norm, round2
         };
         const dm = window.MFG_DAILY_OPS.buildDayModel(dopsCtx);
         targetDate = dm.targetDate;
         includeAfterHours = Boolean(dm.includeAh);
-        afterHoursCount = safeNum(dm.ahAvailableCount);
-        afterHoursUsd = round2(safeNum(dm.ahAvailableUsd));
+        afterHoursCount = shiftScope === 'day' ? 0 : safeNum(dm.ahAvailableCount);
+        afterHoursUsd = shiftScope === 'day' ? 0 : round2(safeNum(dm.ahAvailableUsd));
+        var hoNightOpsCount = safeNum(dm.nightOpsCount);
+        var hoNightOpsSalesUsd = round2(safeNum(dm.offHoursSalesSum && dm.offHoursSalesSum.ttc));
         repShiftedCount = safeNum(dm.repShiftedCount);
         dayRevUsd = round2(safeNum(dm.salesSum && dm.salesSum.ttc));
         dayRevExVat = round2(safeNum(dm.salesSum && dm.salesSum.grossExVat));
@@ -109942,7 +110043,7 @@
         avg7RevUsd = round2(safeNum(dm.avg7Sales));
 
         const yestTot = typeof window.MFG_DAILY_OPS.computeQuickDayTotals === 'function'
-          ? window.MFG_DAILY_OPS.computeQuickDayTotals(dopsCtx, dm.idx, dm.yestDate, false)
+          ? window.MFG_DAILY_OPS.computeQuickDayTotals(dopsCtx, dm.idx, dm.yestDate, false, shiftScope)
           : null;
         const priorOpRow = Array.isArray(dm.pulseRows) && dm.pulseRows.length >= 2 ? dm.pulseRows[dm.pulseRows.length - 2] : null;
         if (yestTot && (yestTot.salesTtc > 0 || yestTot.salesLoads > 0 || yestTot.rawCost > 0 || yestTot.expTotal > 0)) {
@@ -110019,6 +110120,14 @@
         const revEvents = [];
         const directEvents = [];
         const extraDates = [];
+        const hoDtCo = COMPANY_BU_MATCH[evalCoKey] || (IND_COMPANIES[targetInd] && IND_COMPANIES[targetInd][0]) || '';
+        const hoTimeOf = r => {
+          if (!r) return '';
+          const raw = r.time || r.shift_time || r.created_time || r.in_time || r.out_time || '';
+          if (raw) return String(raw).trim();
+          const ts = String(r.timestamp || r.created_at || '');
+          return ts.length >= 16 && ts[10] === 'T' ? ts.slice(11, 16) : '';
+        };
 
         if (targetInd === 'Holding & Treasury') {
           const ic = computeIntercompanyInteractions({ ignoreSearch: true, ignorePeriod: true });
@@ -110027,8 +110136,10 @@
             if (!ev || !ev.date) return;
             const d = String(ev.date).slice(0, 10);
             const amt = safeNum(ev.usd);
-            if (ev.side === 'In') revEvents.push({ date: d, usd: amt, netUsd: amt, cashUsd: amt, creditUsd: 0 });
-            else directEvents.push({ date: d, usd: amt });
+            const evCo = ev.company || hoDtCo;
+            const evTm = hoTimeOf(ev);
+            if (ev.side === 'In') revEvents.push({ date: d, usd: amt, netUsd: amt, cashUsd: amt, creditUsd: 0, time: evTm, company: evCo });
+            else directEvents.push({ date: d, usd: amt, time: evTm, company: evCo });
           });
           if ((ic.openCount || 0) > 0) {
             anomalies.push({
@@ -110057,10 +110168,10 @@
             const net = safeNum(r.ht_usd != null ? r.ht_usd : amt / 1.11);
             const isCr = /credit|member|account|invoice/i.test(String(r.method || ''));
             const isAh = /^\d{2}:\d{2}/.test(String(r.time || '')) && Number(String(r.time).slice(0, 2)) >= 22;
-            revEvents.push({ date: d, usd: amt, netUsd: net, cashUsd: isCr ? 0 : amt, creditUsd: isCr ? amt : 0, isAh });
+            revEvents.push({ date: d, usd: amt, netUsd: net, cashUsd: isCr ? 0 : amt, creditUsd: isCr ? amt : 0, isAh, time: hoTimeOf(r), company: r.company || hoDtCo });
           });
-          (hsp.stockRows || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: safeNum(r.recipe_usage_usd) }));
-          (hsp.maintRows || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: safeNum(r.cost_usd) }));
+          (hsp.stockRows || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: safeNum(r.recipe_usage_usd), time: hoTimeOf(r), company: r.company || hoDtCo }));
+          (hsp.maintRows || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: safeNum(r.cost_usd), time: hoTimeOf(r), company: r.company || hoDtCo }));
           (hsp.posRows || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
           (hsp.energyRows || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
           const posVar = (hsp.posRows || []).filter(p => Math.abs(safeNum(p.variance_usd)) > 1);
@@ -110090,10 +110201,12 @@
             const amt = safeNum(r.ttc_usd != null ? r.ttc_usd : r.net_usd);
             const net = safeNum(r.net_usd != null ? r.net_usd : amt / 1.11);
             const paid = Math.min(amt, Math.max(0, safeNum(r.paid_usd != null ? r.paid_usd : (r.method === 'Cash' ? amt : amt * 0.65))));
-            revEvents.push({ date: d, usd: amt, netUsd: net, cashUsd: paid, creditUsd: round2(Math.max(0, amt - paid)) });
-            directEvents.push({ date: d, usd: safeNum(r.cost_usd) });
+            const tm = hoTimeOf(r);
+            const co = r.company || hoDtCo;
+            revEvents.push({ date: d, usd: amt, netUsd: net, cashUsd: paid, creditUsd: round2(Math.max(0, amt - paid)), time: tm, company: co });
+            directEvents.push({ date: d, usd: safeNum(r.cost_usd), time: tm, company: co });
           });
-          (trd.importRows || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: safeNum(r.landed_add_usd) }));
+          (trd.importRows || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: safeNum(r.landed_add_usd), time: hoTimeOf(r), company: r.company || hoDtCo }));
           (trd.grnRows || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
           (trd.warrantyRows || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
           const gaps = (trd.salesRows || []).filter(r => r && r.is_gap);
@@ -110124,14 +110237,14 @@
             const net = safeNum(r.net_usd != null ? r.net_usd : (isEx ? amt : amt / 1.11));
             const bal = Math.max(0, safeNum(r.balance_usd));
             const paid = round2(Math.max(0, amt - bal));
-            revEvents.push({ date: d, usd: amt, netUsd: net, cashUsd: paid, creditUsd: round2(Math.max(0, amt - paid)) });
+            revEvents.push({ date: d, usd: amt, netUsd: net, cashUsd: paid, creditUsd: round2(Math.max(0, amt - paid)), time: hoTimeOf(r), company: r.company || hoDtCo });
           });
           (re.sales || []).forEach(r => {
             const d = String(r.date || '').slice(0, 10);
             const amt = safeNum(r.paid_usd || r.contract_usd);
-            revEvents.push({ date: d, usd: amt, netUsd: amt, cashUsd: safeNum(r.paid_usd), creditUsd: round2(Math.max(0, amt - safeNum(r.paid_usd))) });
+            revEvents.push({ date: d, usd: amt, netUsd: amt, cashUsd: safeNum(r.paid_usd), creditUsd: round2(Math.max(0, amt - safeNum(r.paid_usd))), time: hoTimeOf(r), company: r.company || hoDtCo });
           });
-          (re.workorders || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: safeNum(r.actual_usd) }));
+          (re.workorders || []).forEach(r => directEvents.push({ date: String(r.date || '').slice(0, 10), usd: safeNum(r.actual_usd), time: hoTimeOf(r), company: r.company || hoDtCo }));
           (re.receipts || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
           (re.recharges || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
           if (safeNum(re.expiringLeaseCount) > 0) {
@@ -110171,11 +110284,13 @@
             const amt = safeNum(r.gross_prem_usd);
             const openAr = Math.max(0, safeNum(r.open_ar_usd));
             const paid = round2(Math.max(0, amt - openAr));
-            revEvents.push({ date: d, usd: amt, netUsd: amt, cashUsd: paid, creditUsd: round2(Math.max(0, amt - paid)) });
-            directEvents.push({ date: d, usd: Math.max(0, safeNum(r.net_payable_4017_usd)) });
+            const tm = hoTimeOf(r);
+            const co = r.company || hoDtCo;
+            revEvents.push({ date: d, usd: amt, netUsd: amt, cashUsd: paid, creditUsd: round2(Math.max(0, amt - paid)), time: tm, company: co });
+            directEvents.push({ date: d, usd: Math.max(0, safeNum(r.net_payable_4017_usd)), time: tm, company: co });
           });
           (ins.billing || []).forEach(r => extraDates.push(String(r.date || '').slice(0, 10)));
-          (ins.claims || []).forEach(r => directEvents.push({ date: String(r.loss_date || '').slice(0, 10), usd: safeNum(r.paid_by_insurer_usd || r.approved_usd) }));
+          (ins.claims || []).forEach(r => directEvents.push({ date: String(r.loss_date || '').slice(0, 10), usd: safeNum(r.paid_by_insurer_usd || r.approved_usd), time: hoTimeOf(r), company: r.company || hoDtCo }));
           if (safeNum(ins.summary && ins.summary.dueRenewals90dCount) > 0) {
             anomalies.push({
               en: `${ins.summary.dueRenewals90dCount} policy renewal(s) due within 90 days`,
@@ -110217,20 +110332,28 @@
         priorDate = allOpDates.filter(d => d < targetDate).pop() || yestCalendar;
         isCalendarYesterday = priorDate === yestCalendar;
 
-        const sumRevOn = dt => round2(revEvents.filter(e => e.date === dt).reduce((s, e) => s + safeNum(e.usd), 0));
-        const dayRevRows = revEvents.filter(e => e.date === targetDate);
-        const dayDirectRows = directEvents.filter(e => e.date === targetDate);
-        const dayExpList = expRows.filter(r => String(r.date || r.rep_date || '').slice(0, 10) === targetDate);
-        const dayCashList = cashMoves.filter(m => String(m.date || '').slice(0, 10) === targetDate);
+        const hoKeep = (r, dt) => {
+          if (shiftScope === 'all') return true;
+          const tm = hoTimeOf(r);
+          const off = Boolean(tm && isNightTimeForCompany(tm, (r && r.company) || hoDtCo || '', dt || targetDate));
+          return shiftScope === 'off_hours' ? off : !off;
+        };
+        const sumRevOn = dt => round2(revEvents.filter(e => e.date === dt && hoKeep(e, dt)).reduce((s, e) => s + safeNum(e.usd), 0));
+        const dayRevRows = revEvents.filter(e => e.date === targetDate && hoKeep(e, targetDate));
+        const dayDirectRows = directEvents.filter(e => e.date === targetDate && hoKeep(e, targetDate));
+        const dayExpList = expRows.filter(r => String(r.date || r.rep_date || '').slice(0, 10) === targetDate && hoKeep(r, targetDate));
+        const dayCashList = cashMoves.filter(m => String(m.date || '').slice(0, 10) === targetDate && hoKeep(m, targetDate));
 
         dayRevUsd = round2(dayRevRows.reduce((s, e) => s + safeNum(e.usd), 0));
         dayRevExVat = round2(dayRevRows.reduce((s, e) => s + safeNum(e.netUsd != null ? e.netUsd : e.usd), 0));
         dayVatUsd = round2(Math.max(0, dayRevUsd - dayRevExVat));
         dayTxCount = dayRevRows.length;
         priorRevUsd = sumRevOn(priorDate);
-        priorTxCount = revEvents.filter(e => e.date === priorDate).length;
+        const priorRevOn = priorRevUsd;
+        priorTxCount = revEvents.filter(e => e.date === priorDate && hoKeep(e, priorDate)).length;
 
-        const prior7Dates = revOpDates.filter(d => d < targetDate).slice(-7);
+        const revOpDatesScoped = Array.from(new Set(revEvents.filter(e => safeNum(e.usd) > 0 && isValidOpIso(e.date) && hoKeep(e, e.date)).map(e => e.date))).sort();
+        const prior7Dates = revOpDatesScoped.filter(d => d < targetDate).slice(-7);
         avg7RevUsd = prior7Dates.length
           ? round2(prior7Dates.reduce((s, d) => s + sumRevOn(d), 0) / prior7Dates.length)
           : priorRevUsd;
@@ -110501,10 +110624,11 @@
     const statusBadgeAr = anomalyCount > 0 ? `${anomalyCount} أولويات مناوبة` : (openSentinels.length > 0 ? `${openSentinels.length} تنبيهات` : (hoCanSn ? 'مناوبة سليمة' : 'بلا استثناءات'));
     const statusBadgeFr = anomalyCount > 0 ? `${anomalyCount} priorité(s)` : (openSentinels.length > 0 ? `${openSentinels.length} alerte(s)` : (hoCanSn ? 'Poste conforme' : 'Aucune exception'));
 
-    const scopeKey = `dops_ho|${u ? u.id : 'anon'}|${canViewBooks ? 1 : 0}|${canViewExp ? 1 : 0}|${evalCoKey}|${targetInd}|${targetDate}|ah:${includeAfterHours ? 1 : 0}|rev:${Math.round(dayRevUsd * 100)}|prof:${canViewProfit ? Math.round(dayOpProfitRaw * 100) : 'np'}|till:${canViewBooks ? Math.round(closingTillRaw * 100) : 'nb'}|anom:${anomalyCount}|sn:${openSentinels.length}|${SEED._customRev || 0}:${STATE._customRev || 0}|${customRecSig}|${indCustomSig}|${indEditSig}|${wfSig}|${punchSig}`;
+    const scopeKey = `dops_ho|${u ? u.id : 'anon'}|${canViewBooks ? 1 : 0}|${canViewExp ? 1 : 0}|${evalCoKey}|${targetInd}|${targetDate}|ah:${includeAfterHours ? 1 : 0}${shiftScope !== 'all' ? '|sc:' + shiftScope : ''}|rev:${Math.round(dayRevUsd * 100)}|prof:${canViewProfit ? Math.round(dayOpProfitRaw * 100) : 'np'}|till:${canViewBooks ? Math.round(closingTillRaw * 100) : 'nb'}|anom:${anomalyCount}|sn:${openSentinels.length}|${SEED._customRev || 0}:${STATE._customRev || 0}|${customRecSig}|${indCustomSig}|${indEditSig}|${wfSig}|${punchSig}`;
 
     return {
       rlsClamped: false,
+      shiftScope,
       canViewBooks,
       canViewExp,
       canViewProfit,
@@ -110522,6 +110646,8 @@
       includeAfterHours,
       afterHoursCount,
       afterHoursUsd,
+      nightOpsCount: typeof hoNightOpsCount === 'number' ? hoNightOpsCount : 0,
+      nightOpsSalesUsd: typeof hoNightOpsSalesUsd === 'number' ? hoNightOpsSalesUsd : 0,
       repShiftedCount,
       dayRevUsd,
       dayRevNetUsd: canViewBooks ? dayRevExVat : null,
@@ -233585,7 +233711,49 @@
   // the tablet. The Owner makes a key here, sees it once as text and as a QR code, and can switch any key
   // off. The list never holds a key. The same window sets, per resort, the date from which gate till
   // sales also count as venue revenue (empty by default, so nothing is counted twice).
-  const TABLET_KEYS_STATE = { keys: [], sites: [], posting: [], loading: false, error: '', made: null, busy: false, confirmRevokeId: '', confirmPostSite: '' };
+  const TABLET_KEYS_STATE = {
+    keys: [],
+    sites: [],
+    posting: [],
+    totpSubjects: [],
+    totpAudits: [],
+    loading: false,
+    error: '',
+    made: null,
+    busy: false,
+    confirmRevokeId: '',
+    confirmTotpRevokeKey: '',
+    confirmPostSite: ''
+  };
+
+  function kioskTotpCompositeKey(row) {
+    if (!row) return '';
+    return `${String(row.site || '').toUpperCase()}|${String(row.scope || '').toLowerCase()}|${String(row.subjectId || '')}`;
+  }
+
+  function kioskTotpActionLabel(action) {
+    const k = String(action || '').trim().toLowerCase();
+    if (k === 'void_sale' || k === 'sale_void') return 'Sale Void';
+    if (k === 'reprint_sale' || k === 'reprint') return 'Receipt Reprint';
+    if (k === 'unlock' || k === 'manager_unlock' || k === 'kiosk_unlock') return 'Manager Unlock';
+    if (k === 'enroll') return 'Enrolled';
+    if (k === 'revoke') return 'Revoked';
+    if (k === 'override') return 'Override';
+    return cleanTextOrTitle(action);
+  }
+
+  function cleanTextOrTitle(val) {
+    const s = String(val || '').replace(/[_-]+/g, ' ').trim();
+    if (!s) return 'Override';
+    return s.replace(/\b\w/g, ch => ch.toUpperCase());
+  }
+
+  function kioskTotpModeLabel(mode) {
+    const m = String(mode || '').trim().toLowerCase();
+    if (m === 'offline') return 'Offline';
+    if (m === 'remote_owner') return 'Remote Owner';
+    return 'Online';
+  }
 
   function canManageTabletKeys() {
     if (typeof isDemoScopeActive === 'function' && isDemoScopeActive()) return false;
@@ -233717,12 +233885,63 @@
               ${S.confirmPostSite === p.code
                 ? `<button type="button" class="btn btn-sm btn-primary" data-tk-post-yes="${esc(p.code)}">Confirm</button> <button type="button" class="btn btn-sm btn-ghost-bar" data-tk-post-no="1">Cancel</button>`
                 : `<button type="button" class="btn btn-sm btn-outline-bar" data-tk-post-save="${esc(p.code)}">Save</button>`}
-              <small class="mu">${p.from ? `Counting from <span class="mono" data-no-i18n>${esc(fmtDateDMY(p.from))}</span>` : 'Not counted in venue revenue'}</small>
+              <small class="mu">${p.from ? `Counting from <span class="tabular" data-no-i18n>${esc(fmtDateDMY(p.from))}</span>` : 'Not counted in venue revenue'}</small>
             </div>`).join('')}
         </div>
       </div>` : '';
 
-    body.innerHTML = madeHtml + keysHtml + postingHtml;
+    const totpSubjects = Array.isArray(S.totpSubjects) ? S.totpSubjects : [];
+    const totpAudits = Array.isArray(S.totpAudits) ? S.totpAudits : [];
+    const kioskTotpHtml = `
+      <div class="panel-card tk-card" id="kioskTotpPanel">
+        <div class="panel-title"><span>${ic('shield')} KIOSK AUTHENTICATOR KEYS &amp; OVERRIDE AUDIT</span></div>
+        <p class="tk-hint">Enrolled POS Supervisor and Attendance Manager 6-digit Authenticators sync offline with each tablet. Revoking a key removes it on the tablet at the next sync without needing physical tablet access.</p>
+        <div class="table-wrap tk-table-wrap">
+          <table class="ledger-table tk-totp-table">
+            <thead><tr><th>Supervisor / Manager</th><th>Site</th><th>Tablet Type</th><th>Last Used</th><th>Rev</th><th>Status</th><th></th></tr></thead>
+            <tbody>
+              ${totpSubjects.length ? totpSubjects.map(row => {
+                const ck = kioskTotpCompositeKey(row);
+                const lastStr = row.lastUsedAt ? tabletKeyStamp(row.lastUsedAt) : '';
+                const confirming = S.confirmTotpRevokeKey === ck;
+                return `
+                  <tr class="${row.active ? '' : 'tk-row-off'}" data-tk-totp-row="${esc(ck)}">
+                    <td data-no-i18n><strong>${esc(row.subjectName || row.subjectId)}</strong></td>
+                    <td><span data-no-i18n>${esc(row.company || row.site)}</span></td>
+                    <td>${esc(tabletKeyTypeLabel(row.scope))}</td>
+                    <td class="tabular">${lastStr ? `<span data-no-i18n>${esc(lastStr)}</span>` : '<span class="mu">Never</span>'}</td>
+                    <td class="tabular" data-no-i18n>v${esc(String(row.rev || 1))}</td>
+                    <td><span class="badge ${row.active ? 'badge-good' : 'badge-neutral'}">${row.active ? 'Active' : 'Revoked'}</span></td>
+                    <td class="r">${row.active ? (confirming
+                      ? `<button type="button" class="btn btn-sm btn-primary" data-tk-totp-revoke-yes="${esc(ck)}">Confirm Revoke</button> <button type="button" class="btn btn-sm btn-ghost-bar" data-tk-totp-revoke-no="1">Keep</button>`
+                      : `<button type="button" class="btn btn-sm btn-outline-bar" data-tk-totp-revoke="${esc(ck)}">Revoke</button>`) : ''}</td>
+                  </tr>`;
+              }).join('') : '<tr><td colspan="7" class="mu">No kiosk Authenticators enrolled yet.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+        ${totpAudits.length ? `
+          <div class="tk-subhdr">RECENT OVERRIDE &amp; UNLOCK AUDIT</div>
+          <div class="table-wrap tk-table-wrap">
+            <table class="ledger-table tk-totp-audit-table">
+              <thead><tr><th>Time</th><th>Site</th><th>Tablet Type</th><th>Supervisor / Manager</th><th>Action</th><th>Cashier / Ref</th><th>Mode</th></tr></thead>
+              <tbody>
+                ${totpAudits.map(a => `
+                  <tr>
+                    <td class="tabular" data-no-i18n>${esc(tabletKeyStamp(a.createdAt))}</td>
+                    <td><span data-no-i18n>${esc(a.company || a.site)}</span></td>
+                    <td>${esc(tabletKeyTypeLabel(a.scope))}</td>
+                    <td data-no-i18n>${esc(a.subjectName || a.subjectId)}</td>
+                    <td>${esc(kioskTotpActionLabel(a.action))}</td>
+                    <td data-no-i18n>${esc([a.callerName, a.targetId].filter(Boolean).join(' · ') || '-')}</td>
+                    <td><span class="badge badge-neutral">${esc(kioskTotpModeLabel(a.mode))}</span></td>
+                  </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>` : ''}
+      </div>`;
+
+    body.innerHTML = madeHtml + keysHtml + kioskTotpHtml + postingHtml;
     if (S.made && $('tkQrBox') && window.MFG_DOC_SCANNER && typeof window.MFG_DOC_SCANNER.encodeQrSvg === 'function') {
       try { $('tkQrBox').innerHTML = window.MFG_DOC_SCANNER.encodeQrSvg(S.made.qr); } catch (_) { $('tkQrBox').textContent = ''; }
     }
@@ -233734,13 +233953,16 @@
     S.error = '';
     renderTabletKeysModalBody();
     try {
-      const [list, posting] = await Promise.all([
+      const [list, posting, totpData] = await Promise.all([
         tabletKeysApi({ op: 'list_station_keys' }),
-        tabletKeysApi({ op: 'get_pos_revenue_posting' })
+        tabletKeysApi({ op: 'get_pos_revenue_posting' }),
+        tabletKeysApi({ op: 'list_kiosk_totp' }).catch(() => ({ subjects: [], audits: [] }))
       ]);
       S.keys = Array.isArray(list.keys) ? list.keys : [];
       S.sites = Array.isArray(list.sites) ? list.sites : [];
       S.posting = Array.isArray(posting.sites) ? posting.sites : [];
+      S.totpSubjects = Array.isArray(totpData && totpData.subjects) ? totpData.subjects : [];
+      S.totpAudits = Array.isArray(totpData && totpData.audits) ? totpData.audits : [];
     } catch (e) {
       S.error = String((e && e.message) || e);
       if (S.sites.length) toast(S.error, 'err');
@@ -233755,6 +233977,7 @@
     // The key just made is not kept anywhere once the window closes.
     TABLET_KEYS_STATE.made = null;
     TABLET_KEYS_STATE.confirmRevokeId = '';
+    TABLET_KEYS_STATE.confirmTotpRevokeKey = '';
     TABLET_KEYS_STATE.confirmPostSite = '';
     const body = $('tabletKeysBody');
     if (body) body.innerHTML = '';
@@ -233845,6 +234068,26 @@
           }
           return;
         }
+        if (t.hasAttribute('data-tk-totp-revoke')) { S.confirmTotpRevokeKey = t.getAttribute('data-tk-totp-revoke'); renderTabletKeysModalBody(); return; }
+        if (t.hasAttribute('data-tk-totp-revoke-no')) { S.confirmTotpRevokeKey = ''; renderTabletKeysModalBody(); return; }
+        if (t.hasAttribute('data-tk-totp-revoke-yes')) {
+          const ck = String(t.getAttribute('data-tk-totp-revoke-yes') || '');
+          const parts = ck.split('|');
+          const site = parts[0] || '';
+          const scope = parts[1] || '';
+          const subjectId = parts.slice(2).join('|');
+          t.disabled = true;
+          try {
+            await tabletKeysApi({ op: 'revoke_kiosk_totp', site, scope, subjectId });
+            S.confirmTotpRevokeKey = '';
+            toast('Kiosk Authenticator revoked', 'ok');
+            await loadTabletKeys();
+          } catch (err) {
+            t.disabled = false;
+            toast(String((err && err.message) || err), 'err');
+          }
+          return;
+        }
         if (t.hasAttribute('data-tk-post-no')) { S.confirmPostSite = ''; renderTabletKeysModalBody(); return; }
         const saveCode = t.getAttribute('data-tk-post-save');
         const yesCode = t.getAttribute('data-tk-post-yes');
@@ -233896,6 +234139,7 @@
     }
     TABLET_KEYS_STATE.made = null;
     TABLET_KEYS_STATE.confirmRevokeId = '';
+    TABLET_KEYS_STATE.confirmTotpRevokeKey = '';
     TABLET_KEYS_STATE.confirmPostSite = '';
     modal.hidden = false;
     loadTabletKeys();
@@ -236472,7 +236716,7 @@
       case 'overview_profit':
       case 'overview_cash':
       case 'overview_wc': wsHtml = renderOverviewKpiBreakdown(STATE.view); break;
-      case 'daily_ops': wsHtml = (activeInd && activeInd !== 'Manufacturing') ? renderIndustryDailyOps(activeInd) : (window.MFG_DAILY_OPS ? window.MFG_DAILY_OPS.render({ STATE, SEED, COMPANY_LABELS, COMPANY_BU_MATCH, MIN_DATE, MAX_DATE, SEED_DATE, todayISO, yesterdayISO, allowedCompanyNames, getCompanyCatalog, getKPI, getDieselTankLedger, computeTillAtDate, getLbpFxRate, convSignedDeltas, isMatIndiffRule, cleanNotesText, ticketSign, ticketMeters, ticketTons, isAggregateMaterialProduct, isCashSaleTicket, isCreditSaleTicket, ticketCommissionUsd, expenseKind, expenseSign, isApCreditExpense, isCashExpense, isPendingPriceExpense, isBulkDieselExpense, receiptKind, settlementKind, isCarriedBalanceMethod, isDieselTankRefillIntake, activeUser, isOwner, seatLens: dailyOpsSeatLens, canViewHub, canSeeTaxBreakdown, canAccessTable, computeStaffMonthPayrollPosition, salaryVoucherUsd895, coBadge, relLink, ic, esc, fmtUSD, fmtUSDk, fmtLBP, fmtNum, norm, round2 }) : renderOverview()); break;
+      case 'daily_ops': wsHtml = (activeInd && activeInd !== 'Manufacturing') ? renderIndustryDailyOps(activeInd) : (window.MFG_DAILY_OPS ? window.MFG_DAILY_OPS.render({ STATE, SEED, COMPANY_LABELS, COMPANY_BU_MATCH, MIN_DATE, MAX_DATE, SEED_DATE, todayISO, yesterdayISO, allowedCompanyNames, getCompanyCatalog, getKPI, getDieselTankLedger, computeTillAtDate, getLbpFxRate, convSignedDeltas, isMatIndiffRule, cleanNotesText, ticketSign, ticketMeters, ticketTons, isAggregateMaterialProduct, isCashSaleTicket, isCreditSaleTicket, ticketCommissionUsd, expenseKind, expenseSign, isApCreditExpense, isCashExpense, isPendingPriceExpense, isBulkDieselExpense, receiptKind, settlementKind, isCarriedBalanceMethod, isDieselTankRefillIntake, resolveSiteTripRate, activeUser, isOwner, seatLens: dailyOpsSeatLens, canViewHub, canSeeTaxBreakdown, canAccessTable, computeStaffMonthPayrollPosition, salaryVoucherUsd895, coBadge, relLink, ic, esc, fmtUSD, fmtUSDk, fmtLBP, fmtNum, norm, round2 }) : renderOverview()); break;
       case 'entities': wsHtml = renderEntitiesComparison(); break;
       case 'hld_consolidation': wsHtml = renderHoldingConsolidation('main'); break;
       case 'hld_entities': wsHtml = renderHoldingConsolidation('entities'); break;
@@ -238779,6 +239023,21 @@
         } else {
           e.stopPropagation();
         }
+        return;
+      }
+
+      const dopsShiftScopeBtn = STATE.view === 'daily_ops' && getActiveIndustry(STATE.company) !== 'Manufacturing'
+        ? t.closest('[data-dops-shift-scope]')
+        : null;
+      if (dopsShiftScopeBtn && container.contains(dopsShiftScopeBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextScope = String(dopsShiftScopeBtn.getAttribute('data-dops-shift-scope') || 'all');
+        const curScope = String(STATE.dailyOpsShiftScope || 'all');
+        STATE.dailyOpsShiftScope = (nextScope === 'off_hours' && curScope === 'off_hours')
+          ? 'all'
+          : (['all', 'day', 'off_hours'].includes(nextScope) ? nextScope : 'all');
+        renderApp();
         return;
       }
 
@@ -244378,6 +244637,42 @@
     const authTotpInput = $('authTotpInput');
     const authTotpPasteBtn = $('authTotpPasteBtn');
     const authTotpSubmitBtn = $('authTotpSubmitBtn');
+    const authTotpPushBtn = $('authTotpPushBtn');
+    const authTotpPushBox = $('authTotpPushBox');
+    let cancelAuthPush = null;
+    const completeAuthTotpSession = async j => {
+      if (!j || !j.ok || !j.user || !j.user.email) {
+        authError((j && j.error) || 'Authenticator sign-in failed.', { keepPin: true });
+        return;
+      }
+      window.ISABI_TOTP.clearSensitiveState();
+      if (authTotpPushBtn) authTotpPushBtn.hidden = false;
+      if (authTotpPushBox) {
+        authTotpPushBox.hidden = true;
+        authTotpPushBox.innerHTML = '';
+      }
+      if (authTotpPane) authTotpPane.hidden = true;
+      if (authTotpToggleBtn) authTotpToggleBtn.setAttribute('aria-expanded', 'false');
+      if (authTotpInput) authTotpInput.value = '';
+      _edgeCookieAuthed = true;
+      if (j.token) setEdgeSessionToken(j.token);
+      else setEdgeSessionToken('');
+      const cleanUser = Object.assign({}, j.user, { pin_redacted: true });
+      delete cleanUser.pin_code;
+      delete cleanUser._verifiedPin;
+      const existIdx = STATE.users.findIndex(u => norm(u.email) === norm(cleanUser.email));
+      const mergedSeat = existIdx >= 0 ? mergeUserRow(STATE.users[existIdx], cleanUser) : ensureCanonicalMultiIndustrySeat(cleanUser);
+      delete mergedSeat.pin_code;
+      mergedSeat.pin_redacted = true;
+      if (existIdx >= 0) STATE.users[existIdx] = mergedSeat;
+      else STATE.users.push(mergedSeat);
+      await performLogin(mergedSeat.email, '', {
+        bypass2FA: true,
+        serverToken: j.token || '1',
+        method: j.method || 'Authenticator (TOTP)',
+        confidence: 100
+      });
+    };
     const submitAuthTotpLogin = async () => {
       if (authUiLoginBusy || STATE.authed || !window.ISABI_TOTP) return;
       const errEl = $('authErrorBox');
@@ -244410,32 +244705,7 @@
           device: 'Web Browser (Authenticator)',
           face_descriptor: recentLiveFace
         });
-        if (!j || !j.ok || !j.user || !j.user.email) {
-          authError((j && j.error) || 'Authenticator sign-in failed.', { keepPin: true });
-          return;
-        }
-        window.ISABI_TOTP.clearSensitiveState();
-        if (authTotpPane) authTotpPane.hidden = true;
-        if (authTotpToggleBtn) authTotpToggleBtn.setAttribute('aria-expanded', 'false');
-        if (authTotpInput) authTotpInput.value = '';
-        _edgeCookieAuthed = true;
-        if (j.token) setEdgeSessionToken(j.token);
-        else setEdgeSessionToken('');
-        const cleanUser = Object.assign({}, j.user, { pin_redacted: true });
-        delete cleanUser.pin_code;
-        delete cleanUser._verifiedPin;
-        const existIdx = STATE.users.findIndex(u => norm(u.email) === norm(cleanUser.email));
-        const mergedSeat = existIdx >= 0 ? mergeUserRow(STATE.users[existIdx], cleanUser) : ensureCanonicalMultiIndustrySeat(cleanUser);
-        delete mergedSeat.pin_code;
-        mergedSeat.pin_redacted = true;
-        if (existIdx >= 0) STATE.users[existIdx] = mergedSeat;
-        else STATE.users.push(mergedSeat);
-        await performLogin(mergedSeat.email, '', {
-          bypass2FA: true,
-          serverToken: j.token || '1',
-          method: j.method || 'Authenticator (TOTP)',
-          confidence: 100
-        });
+        await completeAuthTotpSession(j);
       } catch (err) {
         if (err && err.twoFactorFaceRequired) {
           authError((err && err.error) || 'Two-factor Face ID biometric verification is required before Authenticator sign-in.', { keepPin: true });
@@ -244447,13 +244717,63 @@
         if (authTotpSubmitBtn && authTotpSubmitBtn.isConnected) authTotpSubmitBtn.disabled = false;
       }
     };
+    if (authTotpPushBtn && authTotpPushBox) {
+      authTotpPushBtn.addEventListener('click', () => {
+        if (authUiLoginBusy || STATE.authed || !window.ISABI_TOTP || typeof window.ISABI_TOTP.runPushApprovalFlow !== 'function') return;
+        const errEl = $('authErrorBox');
+        if (errEl) errEl.hidden = true;
+        if (cancelAuthPush) {
+          try { cancelAuthPush(); } catch (_) {}
+          cancelAuthPush = null;
+        }
+        cancelAuthPush = window.ISABI_TOTP.runPushApprovalFlow({
+          containerEl: authTotpPushBox,
+          triggerBtn: authTotpPushBtn,
+          purpose: 'login',
+          device: 'Web Browser (Push Approval)',
+          getEmail: () => resolveUiSubmitEmail(),
+          getFaceDescriptor: () => (
+            Array.isArray(FACE_STATE.lastLiveGateDescriptor) &&
+            FACE_STATE.lastLiveGateDescriptor.length === 128 &&
+            (Date.now() - Number(FACE_STATE.lastLiveGateAt || 0)) < 120000
+          ) ? FACE_STATE.lastLiveGateDescriptor : undefined,
+          onBeforeStart: () => flushPendingSignOutBeforeLogin(),
+          onApproved: async j => {
+            cancelAuthPush = null;
+            authUiLoginBusy = true;
+            try {
+              await completeAuthTotpSession(j);
+            } finally {
+              authUiLoginBusy = false;
+            }
+          },
+          onError: err => {
+            cancelAuthPush = null;
+            if (err && err.twoFactorFaceRequired) {
+              authError((err && err.error) || 'Two-factor Face ID biometric verification is required before Authenticator sign-in.', { keepPin: true });
+              return;
+            }
+            authError((err && err.message) || 'Authenticator sign-in failed.', { noShake: true, keepPin: true });
+          },
+          onCancel: () => {
+            cancelAuthPush = null;
+          }
+        });
+      });
+    }
     if (authTotpToggleBtn && authTotpPane) {
       authTotpToggleBtn.addEventListener('click', () => {
         const nextOpen = authTotpPane.hidden;
         authTotpPane.hidden = !nextOpen;
         authTotpToggleBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
-        if (nextOpen && authTotpInput) {
-          setTimeout(() => { try { authTotpInput.focus({ preventScroll: true }); } catch (_) {} }, 30);
+        if (nextOpen) {
+          if (authTotpPushBtn) authTotpPushBtn.hidden = false;
+          if (authTotpInput) {
+            setTimeout(() => { try { authTotpInput.focus({ preventScroll: true }); } catch (_) {} }, 30);
+          }
+        } else if (cancelAuthPush) {
+          try { cancelAuthPush(); } catch (_) {}
+          cancelAuthPush = null;
         }
       });
     }
