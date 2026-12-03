@@ -1190,7 +1190,7 @@
     }
 
     return `
-      <div class="thermal-paper-roll ${is58 ? 'paper-58mm' : 'paper-80mm'}" data-paper-width="${escHtml(d.paperWidth)}" data-price-mode="${escHtml(d.priceMode)}" data-doc-type="${escHtml(d.docType)}">
+      <div class="thermal-paper-roll ${is58 ? 'paper-58mm' : 'paper-80mm'}" data-mono-ok="1" data-paper-width="${escHtml(d.paperWidth)}" data-price-mode="${escHtml(d.priceMode)}" data-doc-type="${escHtml(d.docType)}">
         <div class="th-brand-crest">
           <svg viewBox="-9.5 -78.8 74.66 109.7" width="28" height="34" aria-hidden="true">
             <g fill="#000">
