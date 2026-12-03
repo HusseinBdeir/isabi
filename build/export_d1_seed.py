@@ -84,6 +84,8 @@ EDGE_RUNTIME_TABLES = {
     "user_passkeys",
     "passkey_challenges",
     "user_totp",
+    "kiosk_totp",
+    "kiosk_totp_audit",
 }
 
 MULTI_INDUSTRY_COMPANIES = (
