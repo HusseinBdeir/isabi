@@ -859,11 +859,13 @@ export function applyEdgeCors(response, request, env = null) {
     if (!headers.has(k)) headers.set(k, v);
   }
   const origin = String(request.headers.get('Origin') || '').trim();
-  if (!origin || !isAllowedCorsOrigin(origin, request, env)) {
-    headers.delete('Access-Control-Allow-Origin');
-  } else {
-    headers.set('Access-Control-Allow-Origin', origin);
-    headers.set('Vary', 'Origin');
+  if (!headers.has('Access-Control-Allow-Origin')) {
+    if (!origin || !isAllowedCorsOrigin(origin, request, env)) {
+      headers.delete('Access-Control-Allow-Origin');
+    } else {
+      headers.set('Access-Control-Allow-Origin', origin);
+      headers.set('Vary', 'Origin');
+    }
   }
   const isNullBody = response.status === 204 || response.status === 304;
   return new Response(isNullBody ? null : response.body, {

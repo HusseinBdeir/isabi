@@ -39,6 +39,11 @@ import {
   hasFreshStepUpReceipt,
   writeStepUpReceipt
 } from './webauthn.js';
+import {
+  AUTH_PUSH_VAPID_KV_KEY,
+  sendEncryptedPush,
+  validatePushEndpoint
+} from './web_push.js';
 
 const ENC = new TextEncoder();
 const DEC = new TextDecoder('utf-8', { fatal: true });
@@ -55,6 +60,26 @@ const BASE32_LOOKUP = (() => {
 const TOTP_SETUP_TTL_MS = 10 * 60 * 1000;
 const TOTP_LOCKOUT_MS = 15 * 60 * 1000;
 const TOTP_LOCKOUT_STRIKES = 5;
+const TOTP_PUSH_TTL_MS = 60 * 1000;
+const TOTP_PUSH_CLOCK_WINDOW_MS = 60 * 1000;
+const TOTP_PUSH_MAX_DEVICES = 5;
+const TOTP_PUSH_MAX_ACTIVE = 3;
+const TOTP_PUSH_COOLDOWN_MS = 3000;
+const AUTH_PUSH_ORIGINS = new Set([
+  'https://auth.husseinbdeir.workers.dev',
+  'http://127.0.0.1:4318',
+  'http://localhost:4318',
+  'http://127.0.0.1:8080',
+  'http://localhost:8080',
+  'http://127.0.0.1:8788',
+  'http://localhost:8788'
+]);
+const CROSS_ORIGIN_PUSH_ACTIONS = new Set([
+  'push_vapid',
+  'push_register',
+  'push_pending',
+  'push_respond'
+]);
 const DUMMY_TOTP_SECRET = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
 
 const _totpSchemaDbs = new WeakSet();
@@ -238,18 +263,54 @@ async function decryptSeatTotpSecret(env, userId, secretEnc) {
 export async function ensureTotpSchema(db) {
   if (!db) return;
   if (_totpSchemaDbs.has(db)) return;
-  await db.prepare(
-    `CREATE TABLE IF NOT EXISTS user_totp (
-       user_id TEXT PRIMARY KEY,
-       secret_enc TEXT NOT NULL,
-       algorithm TEXT NOT NULL DEFAULT 'SHA-1',
-       digits INTEGER NOT NULL DEFAULT 6,
-       period INTEGER NOT NULL DEFAULT 30,
-       last_used_step INTEGER NOT NULL DEFAULT 0,
-       created_at TEXT NOT NULL DEFAULT '',
-       last_used_at TEXT NOT NULL DEFAULT ''
-     )`
-  ).run();
+  await db.batch([
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS user_totp (
+         user_id TEXT PRIMARY KEY,
+         secret_enc TEXT NOT NULL,
+         algorithm TEXT NOT NULL DEFAULT 'SHA-1',
+         digits INTEGER NOT NULL DEFAULT 6,
+         period INTEGER NOT NULL DEFAULT 30,
+         last_used_step INTEGER NOT NULL DEFAULT 0,
+         created_at TEXT NOT NULL DEFAULT '',
+         last_used_at TEXT NOT NULL DEFAULT ''
+       )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS user_totp_push (
+         user_id TEXT NOT NULL,
+         device_id TEXT NOT NULL,
+         endpoint TEXT NOT NULL,
+         p256dh TEXT NOT NULL,
+         auth TEXT NOT NULL,
+         label TEXT NOT NULL DEFAULT '',
+         updated_at TEXT NOT NULL DEFAULT '',
+         PRIMARY KEY (user_id, device_id)
+       )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS user_totp_challenges (
+         challenge_id TEXT PRIMARY KEY,
+         user_id TEXT NOT NULL DEFAULT '',
+         purpose TEXT NOT NULL DEFAULT 'login',
+         match_number TEXT NOT NULL DEFAULT '',
+         choices_json TEXT NOT NULL DEFAULT '[]',
+         claim_hash TEXT NOT NULL DEFAULT '',
+         origin_url TEXT NOT NULL DEFAULT '',
+         status TEXT NOT NULL DEFAULT 'pending',
+         is_dummy INTEGER NOT NULL DEFAULT 0,
+         approved_by_device TEXT NOT NULL DEFAULT '',
+         expires_at_ms INTEGER NOT NULL DEFAULT 0,
+         created_at_ms INTEGER NOT NULL DEFAULT 0
+       )`
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS user_totp_push_nonces (
+         nonce TEXT PRIMARY KEY,
+         expires_at_ms INTEGER NOT NULL DEFAULT 0
+       )`
+    )
+  ]);
   _totpSchemaDbs.add(db);
 }
 
@@ -590,6 +651,129 @@ export async function verifyTotpOverrideCode(request, env, session, body) {
   });
 }
 
+async function signIsabiHmacHex(secretBytes, msg) {
+  const k = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', k, ENC.encode(String(msg || ''))));
+  return Array.from(sig, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sha256HexIsabi(text) {
+  const dig = new Uint8Array(await crypto.subtle.digest('SHA-256', ENC.encode(String(text || ''))));
+  return Array.from(dig, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function generateIsabiMatchChoices() {
+  const span = 90;
+  const limit = Math.floor(0x100000000 / span) * span;
+  const buf = new Uint32Array(1);
+  const picked = new Set();
+  while (picked.size < 3) {
+    let val = 0;
+    do {
+      crypto.getRandomValues(buf);
+      val = buf[0];
+    } while (val >= limit);
+    picked.add(String(10 + (val % span)));
+  }
+  const nums = Array.from(picked);
+  return {
+    matchNumber: nums[0],
+    choices: [...nums].sort((a, b) => Number(a) - Number(b))
+  };
+}
+
+async function consumeIsabiPushNonce(db, nonce, nowMs) {
+  const clean = String(nonce || '').trim();
+  if (!/^[A-Za-z0-9_.:-]{12,80}$/.test(clean)) return false;
+  await db.prepare('DELETE FROM user_totp_push_nonces WHERE expires_at_ms <= ?1').bind(nowMs).run();
+  const ins = await db.prepare(
+    'INSERT OR IGNORE INTO user_totp_push_nonces (nonce, expires_at_ms) VALUES (?1, ?2)'
+  ).bind(clean, nowMs + TOTP_PUSH_CLOCK_WINDOW_MS * 2).run();
+  return Boolean(ins && ins.meta && ins.meta.changes === 1);
+}
+
+async function loadIsabiAuthPushVapid(db) {
+  const r = await db.prepare('SELECT payload_json FROM edge_kv_store WHERE doc_key = ?1 LIMIT 1')
+    .bind(AUTH_PUSH_VAPID_KV_KEY).first();
+  if (!r || !r.payload_json) return null;
+  try {
+    const p = JSON.parse(String(r.payload_json));
+    if (p && p.publicKeyB64Url && p.privateJwk && p.privateJwk.d) return p;
+  } catch (_) {}
+  return null;
+}
+
+async function completeTotpSessionLogin(env, request, url, session, row, usedMethod, confidenceVal, device, ipHash, extraClearKeys, nowMs, extraFields = {}) {
+  const nowIsoFull = new Date(nowMs).toISOString();
+  const nowIso = nowIsoFull.replace('T', ' ').slice(0, 19);
+  const randSess = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('');
+  const sessId = `sess-${nowMs}-${randSess}`;
+
+  let cpParsed = row.custom_perms;
+  if (typeof cpParsed === 'string' && cpParsed.trim()) {
+    try { cpParsed = JSON.parse(cpParsed); } catch (_) { cpParsed = null; }
+  }
+  let edgeToken = '';
+  try {
+    edgeToken = await signEdgeSession({
+      sid: sessId,
+      sub: row.id,
+      email: row.email,
+      name: row.full_name,
+      role: row.role,
+      companies: row.companies,
+      pbi: row.pbi_access || 'full',
+      stmts: row.statements_access || 'full',
+      ws_write: canWriteWorkSchedulesSession({
+        sub: row.id,
+        id: row.id,
+        role: row.role,
+        companies: row.companies,
+        custom_perms: cpParsed
+      })
+    }, env);
+  } catch (_) {
+    return jsonResponse({ ok: false, error: 'Edge authentication secret is not configured.' }, 503);
+  }
+
+  const cleanupOps = [];
+  if (session && session.sid && String(session.sid) !== sessId) {
+    cleanupOps.push(
+      env.DB.prepare('DELETE FROM auth_sessions WHERE id = ?1').bind(String(session.sid)).run(),
+      env.DB.prepare('DELETE FROM edge_kv_store WHERE doc_key = ?1').bind(`stepup_ok:${String(session.sid)}`).run()
+    );
+  }
+
+  await Promise.all([
+    env.DB.prepare('UPDATE users SET last_login_at = ?1 WHERE id = ?2').bind(nowIso, row.id).run(),
+    env.DB.prepare(
+      `INSERT OR REPLACE INTO auth_sessions (id, user_id, email, full_name, role, companies, device, logged_in_at, method, confidence, ip_hash)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+    ).bind(sessId, row.id, row.email, row.full_name, row.role, row.companies, device, nowIso, usedMethod, confidenceVal, ipHash).run(),
+    clearAuthFailure(env.DB, ipHash, row.email, {}),
+    clearKeys(env.DB, extraClearKeys || []),
+    ...cleanupOps
+  ]);
+
+  const userOut = hydrateUserRow(Object.assign({}, row, { last_login_at: nowIso }), true, false);
+  await attachUserPasskeysMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
+  await attachUserTotpMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
+
+  const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
+  const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
+  const headers = { 'Set-Cookie': buildSessionCookie(edgeToken, 60 * 60 * 24 * 14, isHttps) };
+  const isBrowser = Boolean(request.headers.get('Sec-Fetch-Site'));
+  const respObj = Object.assign({
+    ok: true,
+    edge: true,
+    user: userOut,
+    session_id: sessId,
+    method: usedMethod
+  }, extraFields || {});
+  if (!isBrowser) respObj.token = edgeToken;
+  return jsonResponse(respObj, 200, headers);
+}
+
 export async function handleTotpApi(request, env, session, body, url) {
   if (isDemoHeader(request)) {
     return jsonResponse({ ok: false, error: 'Authenticator API is disabled in demo mode.' }, 403);
@@ -599,12 +783,21 @@ export async function handleTotpApi(request, env, session, body, url) {
 
   const reqOrigin = String(request.headers.get('Origin') || '').trim();
   const selfOrigin = url ? url.origin : (() => { try { return new URL(request.url).origin; } catch (_) { return ''; } })();
-  if (reqOrigin && reqOrigin !== selfOrigin && !isAllowedCorsOrigin(reqOrigin, request, env)) {
-    return jsonResponse({ ok: false, error: 'Cross-origin Authenticator request rejected.' }, 403);
+  const action = String((body && body.action) || '').trim().toLowerCase();
+  const isCrossOriginPushAct = CROSS_ORIGIN_PUSH_ACTIONS.has(action);
+  const corsExtraHeaders = {};
+  if (reqOrigin && reqOrigin !== selfOrigin) {
+    if (isCrossOriginPushAct && AUTH_PUSH_ORIGINS.has(reqOrigin)) {
+      corsExtraHeaders['Access-Control-Allow-Origin'] = reqOrigin;
+      corsExtraHeaders.Vary = 'Origin';
+    } else if (!isAllowedCorsOrigin(reqOrigin, request, env)) {
+      return jsonResponse({ ok: false, error: 'Cross-origin Authenticator request rejected.' }, 403);
+    }
   }
+  const replyJson = (data, status = 200, extraHeaders = {}) =>
+    jsonResponse(data, status, Object.assign({}, corsExtraHeaders, extraHeaders));
 
   await ensureTotpSchema(env.DB);
-  const action = String((body && body.action) || '').trim().toLowerCase();
   const ipHash = await hashClientIp(request);
 
   if (action === 'status') {
@@ -765,7 +958,9 @@ export async function handleTotpApi(request, env, session, body, url) {
         nowIso
       ).run(),
       clearPendingTotpSetup(env.DB, callerRow.id),
-      clearKeys(env.DB, [enrollLockKey])
+      clearKeys(env.DB, [enrollLockKey]),
+      env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1').bind(String(callerRow.id)).run(),
+      env.DB.prepare('DELETE FROM user_totp_challenges WHERE user_id = ?1').bind(String(callerRow.id)).run()
     ]);
 
     const userOut = hydrateUserRow(callerRow, true, false);
@@ -795,6 +990,8 @@ export async function handleTotpApi(request, env, session, body, url) {
     }
     await Promise.all([
       env.DB.prepare('DELETE FROM user_totp WHERE user_id = ?1').bind(targetUid).run(),
+      env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1').bind(targetUid).run(),
+      env.DB.prepare('DELETE FROM user_totp_challenges WHERE user_id = ?1').bind(targetUid).run(),
       clearPendingTotpSetup(env.DB, targetUid),
       clearKeys(env.DB, [`rl:totp_stepup:${targetUid}`, `rl:totp_enroll:${targetUid}`])
     ]);
@@ -1032,74 +1229,487 @@ export async function handleTotpApi(request, env, session, body, url) {
     if (!burned) {
       return failLogin('Invalid email or Authenticator code.', 401);
     }
+    return completeTotpSessionLogin(
+      env,
+      request,
+      url,
+      session,
+      row,
+      usedMethod,
+      confidenceVal,
+      device,
+      ipHash,
+      [totpIpKey, totpEmIpKey],
+      nowMs
+    );
+  }
 
-    const nowIso = nowIsoFull.replace('T', ' ').slice(0, 19);
-    const randSess = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('');
-    const sessId = `sess-${nowMs}-${randSess}`;
-
-    let cpParsed = row.custom_perms;
-    if (typeof cpParsed === 'string' && cpParsed.trim()) {
-      try { cpParsed = JSON.parse(cpParsed); } catch (_) { cpParsed = null; }
+  if (action === 'push_vapid') {
+    const vapid = await loadIsabiAuthPushVapid(env.DB);
+    if (!vapid) {
+      return replyJson({ ok: false, error: 'Authenticator Push VAPID key is not configured.' }, 503);
     }
-    let edgeToken = '';
-    try {
-      edgeToken = await signEdgeSession({
-        sid: sessId,
-        sub: row.id,
-        email: row.email,
-        name: row.full_name,
-        role: row.role,
-        companies: row.companies,
-        pbi: row.pbi_access || 'full',
-        stmts: row.statements_access || 'full',
-        ws_write: canWriteWorkSchedulesSession({
-          sub: row.id,
-          id: row.id,
-          role: row.role,
-          companies: row.companies,
-          custom_perms: cpParsed
-        })
-      }, env);
-    } catch (_) {
-      return jsonResponse({ ok: false, error: 'Edge authentication secret is not configured.' }, 503);
+    return replyJson({ ok: true, vapidPublicKey: String(vapid.publicKeyB64Url) });
+  }
+
+  if (action === 'push_register') {
+    const accountIdent = String((body && (body.accountEmail || body.email || body.userId)) || '').trim().toLowerCase();
+    const deviceId = String((body && body.deviceId) || '').trim();
+    const enabled = !(body && body.enabled === false);
+    const ts = Number((body && body.ts) || 0);
+    const nonce = String((body && body.nonce) || '').trim();
+    const sig = String((body && body.sig) || '').trim().toLowerCase();
+    const sub = body && body.subscription && typeof body.subscription === 'object' ? body.subscription : {};
+    const endpoint = String(sub.endpoint || (body && body.endpoint) || '').trim();
+    const nowMs = Date.now();
+    if (!accountIdent || !/^[A-Za-z0-9_.:-]{6,80}$/.test(deviceId) || !/^[a-f0-9]{64}$/.test(sig)) {
+      return replyJson({ ok: false, error: 'Invalid push registration payload.' }, 400);
+    }
+    if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > TOTP_PUSH_CLOCK_WINDOW_MS) {
+      return replyJson({ ok: false, error: 'Registration signature expired.' }, 401);
+    }
+    const row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 OR lower(id) = ?1 LIMIT 1')
+      .bind(accountIdent).first();
+    const totpRow = row
+      ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
+      : null;
+    if (!row || !isTotpEligibleSeat(row) || !totpRow || !totpRow.secret_enc) {
+      return replyJson({ ok: false, error: 'Unauthorized device registration.' }, 401);
+    }
+    const secB32 = await decryptSeatTotpSecret(env, row.id, totpRow.secret_enc);
+    const secBytes = secB32 ? decodeBase32(secB32) : null;
+    if (!secBytes) {
+      return replyJson({ ok: false, error: 'Unauthorized device registration.' }, 401);
+    }
+    const expected = await signIsabiHmacHex(
+      secBytes,
+      `bhf-push-reg-v1|isabi|${accountIdent}|${deviceId}|${ts}|${nonce}|${endpoint}`
+    );
+    if (!(await constantTimeEqual(sig, expected)) || !(await consumeIsabiPushNonce(env.DB, nonce, nowMs))) {
+      return replyJson({ ok: false, error: 'Unauthorized device signature.' }, 401);
+    }
+    if (!enabled) {
+      await env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1 AND device_id = ?2')
+        .bind(String(row.id), deviceId).run();
+      return replyJson({ ok: true, enabled: false, deviceId });
+    }
+    const epChk = validatePushEndpoint(endpoint);
+    const p256dh = String((sub.keys && sub.keys.p256dh) || '').trim();
+    const authSec = String((sub.keys && sub.keys.auth) || '').trim();
+    if (!epChk.ok || p256dh.length < 40 || authSec.length < 12) {
+      return replyJson({ ok: false, error: 'Invalid Web Push subscription.' }, 400);
+    }
+    const existing = (await env.DB.prepare(
+      'SELECT device_id, updated_at FROM user_totp_push WHERE user_id = ?1 ORDER BY updated_at ASC'
+    ).bind(String(row.id)).all()).results || [];
+    if (!existing.some(d => d.device_id === deviceId) && existing.length >= TOTP_PUSH_MAX_DEVICES) {
+      const dropN = existing.length - TOTP_PUSH_MAX_DEVICES + 1;
+      for (let i = 0; i < dropN; i += 1) {
+        await env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1 AND device_id = ?2')
+          .bind(String(row.id), String(existing[i].device_id)).run();
+      }
+    }
+    const label = String((body && body.label) || '').replace(/[\u0000-\u001f\u007f<>`]/g, '').trim().slice(0, 80);
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO user_totp_push (user_id, device_id, endpoint, p256dh, auth, label, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+    ).bind(String(row.id), deviceId, epChk.url, p256dh, authSec, label, new Date(nowMs).toISOString()).run();
+    return replyJson({ ok: true, enabled: true, deviceId });
+  }
+
+  if (action === 'push_start') {
+    const purpose = String((body && body.purpose) || 'login').trim().toLowerCase();
+    if (purpose !== 'login' && purpose !== 'step_up' && purpose !== 'seat_unlock') {
+      return replyJson({ ok: false, error: 'Invalid challenge purpose.' }, 400);
+    }
+    const nowMs = Date.now();
+    await env.DB.prepare('DELETE FROM user_totp_challenges WHERE expires_at_ms <= ?1').bind(nowMs - 300000).run();
+    let row = null;
+    if (purpose === 'login') {
+      const email = String((body && body.email) || '').trim().toLowerCase();
+      if (!email) {
+        return replyJson({ ok: false, error: 'Work email is required.' }, 400);
+      }
+      const totpIpKey = `rl:totp_ip:${ipHash}`;
+      const totpEmIpKey = `rl:totp_em_ip:${ipHash}:${email}`;
+      const [totpLock, authLock] = await Promise.all([
+        checkTotpLocks(env.DB, [totpIpKey, totpEmIpKey], nowMs),
+        checkAuthLockout(env.DB, ipHash, email, false)
+      ]);
+      if (totpLock.locked || authLock.locked) {
+        const waitSec = Math.max(totpLock.retryAfterSec || 0, authLock.retryAfterSec || 0, 1);
+        return replyJson({
+          ok: false,
+          rate_limited: true,
+          retry_after_sec: waitSec,
+          error: `Too many failed sign-in attempts. Please wait ${Math.max(1, Math.ceil(waitSec / 60))} minute(s).`
+        }, 429, { 'Retry-After': String(waitSec) });
+      }
+      row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
+    } else {
+      if (!session || !session.sub) {
+        return replyJson({ ok: false, error: 'Authentication required.' }, 401);
+      }
+      row = await env.DB.prepare('SELECT * FROM users WHERE id = ?1 LIMIT 1').bind(String(session.sub)).first();
     }
 
-    const cleanupOps = [];
-    if (session && session.sid && String(session.sid) !== sessId) {
-      cleanupOps.push(
-        env.DB.prepare('DELETE FROM auth_sessions WHERE id = ?1').bind(String(session.sid)).run(),
-        env.DB.prepare('DELETE FROM edge_kv_store WHERE doc_key = ?1').bind(`stepup_ok:${String(session.sid)}`).run()
+    const totpRow = row
+      ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
+      : null;
+    let eligibleReal = Boolean(row && isTotpEligibleSeat(row) && totpRow && totpRow.secret_enc);
+    if (eligibleReal) {
+      const hasBio = rowHasEnrolledFaceBio(row);
+      const authMode = await getSeatAuthMode(env.DB, row);
+      if (authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) {
+        eligibleReal = false;
+      }
+    }
+    const devices = eligibleReal
+      ? ((await env.DB.prepare('SELECT device_id, endpoint, p256dh, auth FROM user_totp_push WHERE user_id = ?1')
+          .bind(String(row.id)).all()).results || [])
+      : [];
+    const vapid = devices.length > 0 ? await loadIsabiAuthPushVapid(env.DB) : null;
+
+    if (!eligibleReal || devices.length === 0 || !vapid) {
+      if (purpose !== 'login') {
+        if (!vapid && devices.length > 0) {
+          return replyJson({ ok: false, error: 'Authenticator Push VAPID key is not configured.' }, 503);
+        }
+        return replyJson({ ok: false, noPushDevice: true, error: 'No push-enabled Authenticator registered for this account.' }, 404);
+      }
+      await runDummyTotpWork('000000');
+      const challengeId = `ich_${crypto.randomUUID()}`;
+      const claimSecret = u8ToB64Url(crypto.getRandomValues(new Uint8Array(32)));
+      const claimHash = await sha256HexIsabi(claimSecret);
+      const { matchNumber, choices } = generateIsabiMatchChoices();
+      const expiresAt = nowMs + TOTP_PUSH_TTL_MS;
+      await env.DB.prepare(
+        `INSERT INTO user_totp_challenges
+         (challenge_id, user_id, purpose, match_number, choices_json, claim_hash, origin_url, status, is_dummy, approved_by_device, expires_at_ms, created_at_ms)
+         VALUES (?1, '', 'login', ?2, ?3, ?4, ?5, 'pending', 1, '', ?6, ?7)`
+      ).bind(challengeId, matchNumber, JSON.stringify(choices), claimHash, selfOrigin, expiresAt, nowMs).run();
+      return replyJson({ ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices: 1 });
+    }
+
+    const subLock = await checkTotpLocks(env.DB, [`rl:totp_sub:${String(row.id)}`, `rl:totp_stepup:${String(row.id)}`], nowMs);
+    if (subLock.locked) {
+      return replyJson({
+        ok: false,
+        rate_limited: true,
+        retry_after_sec: subLock.retryAfterSec,
+        error: `Too many wrong attempts. Please wait ${Math.max(1, Math.ceil(subLock.retryAfterSec / 60))} minute(s).`
+      }, 429, { 'Retry-After': String(subLock.retryAfterSec) });
+    }
+
+    const activeRows = (await env.DB.prepare(
+      "SELECT created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
+    ).bind(String(row.id), nowMs).all()).results || [];
+    if (activeRows.length > 0 && nowMs - Number(activeRows[0].created_at_ms || 0) < TOTP_PUSH_COOLDOWN_MS) {
+      return replyJson({ ok: false, error: 'Wait a moment before sending another phone approval request.' }, 429, { 'Retry-After': '3' });
+    }
+    if (activeRows.length >= TOTP_PUSH_MAX_ACTIVE) {
+      return replyJson({ ok: false, error: 'Too many open approval requests. Respond to an open prompt first.' }, 429, { 'Retry-After': '10' });
+    }
+
+    const challengeId = `ich_${crypto.randomUUID()}`;
+    const claimSecret = u8ToB64Url(crypto.getRandomValues(new Uint8Array(32)));
+    const claimHash = await sha256HexIsabi(claimSecret);
+    const { matchNumber, choices } = generateIsabiMatchChoices();
+    const expiresAt = nowMs + TOTP_PUSH_TTL_MS;
+    await env.DB.prepare(
+      `INSERT INTO user_totp_challenges
+       (challenge_id, user_id, purpose, match_number, choices_json, claim_hash, origin_url, status, is_dummy, approved_by_device, expires_at_ms, created_at_ms)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, '', ?8, ?9)`
+    ).bind(challengeId, String(row.id), purpose, matchNumber, JSON.stringify(choices), claimHash, selfOrigin, expiresAt, nowMs).run();
+
+    const pushPayload = {
+      type: 'bhf_auth_challenge',
+      challengeId,
+      backend: 'isabi',
+      app: 'isabi',
+      appLabel: 'ISABI Systems',
+      accountEmail: String(row.email || row.id).toLowerCase(),
+      purpose,
+      originUrl: selfOrigin,
+      choices,
+      expiresAt
+    };
+    let pushedDevices = 0;
+    for (const dev of devices) {
+      try {
+        const res = await sendEncryptedPush(
+          { endpoint: dev.endpoint, keys: { p256dh: dev.p256dh, auth: dev.auth } },
+          pushPayload,
+          vapid,
+          { ttl: 60, urgency: 'high' }
+        );
+        if (res && res.ok) pushedDevices += 1;
+        else if (res && res.expired) {
+          await env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1 AND device_id = ?2')
+            .bind(String(row.id), String(dev.device_id)).run();
+        }
+      } catch (_) {}
+    }
+    return replyJson({ ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices });
+  }
+
+  if (action === 'push_pending') {
+    const accountIdent = String((body && (body.accountEmail || body.email || body.userId)) || '').trim().toLowerCase();
+    const deviceId = String((body && body.deviceId) || '').trim();
+    const ts = Number((body && body.ts) || 0);
+    const nonce = String((body && body.nonce) || '').trim();
+    const sig = String((body && body.sig) || '').trim().toLowerCase();
+    const nowMs = Date.now();
+    if (!accountIdent || !/^[A-Za-z0-9_.:-]{6,80}$/.test(deviceId) || !/^[a-f0-9]{64}$/.test(sig)) {
+      return replyJson({ ok: false, error: 'Invalid pending request.' }, 400);
+    }
+    if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > TOTP_PUSH_CLOCK_WINDOW_MS) {
+      return replyJson({ ok: false, error: 'Signature timestamp expired.' }, 401);
+    }
+    const row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 OR lower(id) = ?1 LIMIT 1')
+      .bind(accountIdent).first();
+    const totpRow = row
+      ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
+      : null;
+    const secB32 = row && totpRow ? await decryptSeatTotpSecret(env, row.id, totpRow.secret_enc) : '';
+    const secBytes = secB32 ? decodeBase32(secB32) : null;
+    if (!secBytes) {
+      return replyJson({ ok: false, error: 'Unauthorized device.' }, 401);
+    }
+    const expected = await signIsabiHmacHex(
+      secBytes,
+      `bhf-push-pend-v1|isabi|${accountIdent}|${deviceId}|${ts}|${nonce}`
+    );
+    if (!(await constantTimeEqual(sig, expected)) || !(await consumeIsabiPushNonce(env.DB, nonce, nowMs))) {
+      return replyJson({ ok: false, error: 'Unauthorized device signature.' }, 401);
+    }
+    const rows = (await env.DB.prepare(
+      `SELECT challenge_id, purpose, choices_json, origin_url, expires_at_ms, created_at_ms
+       FROM user_totp_challenges
+       WHERE user_id = ?1 AND is_dummy = 0 AND status = 'pending' AND expires_at_ms > ?2
+       ORDER BY created_at_ms DESC LIMIT 10`
+    ).bind(String(row.id), nowMs).all()).results || [];
+    const challenges = rows.map(r => {
+      let choices = [];
+      try { choices = JSON.parse(String(r.choices_json || '[]')); } catch (_) {}
+      return {
+        challengeId: String(r.challenge_id),
+        backend: 'isabi',
+        app: 'isabi',
+        appLabel: 'ISABI Systems',
+        accountEmail: String(row.email || row.id).toLowerCase(),
+        purpose: String(r.purpose || 'login'),
+        originUrl: String(r.origin_url || selfOrigin),
+        choices,
+        expiresAt: Number(r.expires_at_ms),
+        createdAt: Number(r.created_at_ms)
+      };
+    });
+    return replyJson({ ok: true, challenges });
+  }
+
+  if (action === 'push_respond') {
+    const challengeId = String((body && body.challengeId) || '').trim();
+    const decision = String((body && (body.decision || body.action)) || '').trim().toLowerCase();
+    const choice = body && body.choice !== undefined && body.choice !== null ? String(body.choice).trim() : '';
+    const deviceId = String((body && body.deviceId) || '').trim();
+    const ts = Number((body && body.ts) || 0);
+    const sig = String((body && body.sig) || '').trim().toLowerCase();
+    const nowMs = Date.now();
+    if (!challengeId || (decision !== 'approve' && decision !== 'deny') || !/^[A-Za-z0-9_.:-]{6,80}$/.test(deviceId) || !/^[a-f0-9]{64}$/.test(sig)) {
+      return replyJson({ ok: false, error: 'Invalid approval response.' }, 400);
+    }
+    if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > TOTP_PUSH_CLOCK_WINDOW_MS) {
+      return replyJson({ ok: false, error: 'Signature timestamp expired.' }, 401);
+    }
+    const cRow = await env.DB.prepare('SELECT * FROM user_totp_challenges WHERE challenge_id = ?1 LIMIT 1')
+      .bind(challengeId).first();
+    if (!cRow || Number(cRow.is_dummy) === 1 || !cRow.user_id) {
+      return replyJson({ ok: false, error: 'Approval request not found.' }, 404);
+    }
+    const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?1 LIMIT 1').bind(String(cRow.user_id)).first();
+    const totpRow = row
+      ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
+      : null;
+    const secB32 = row && totpRow ? await decryptSeatTotpSecret(env, row.id, totpRow.secret_enc) : '';
+    const secBytes = secB32 ? decodeBase32(secB32) : null;
+    if (!secBytes) {
+      return replyJson({ ok: false, error: 'Unauthorized device.' }, 401);
+    }
+    const expected = await signIsabiHmacHex(
+      secBytes,
+      `bhf-push-resp-v1|isabi|${challengeId}|${decision}|${choice}|${deviceId}|${ts}`
+    );
+    if (!(await constantTimeEqual(sig, expected))) {
+      return replyJson({ ok: false, error: 'Unauthorized device signature.' }, 401);
+    }
+    if (Number(cRow.expires_at_ms || 0) <= nowMs) {
+      return replyJson({ ok: false, status: 'expired', error: 'Approval request expired.' }, 410);
+    }
+    if (cRow.status !== 'pending') {
+      return replyJson({ ok: false, status: String(cRow.status), error: 'Approval request already completed.' }, 409);
+    }
+    const subLockKey = `rl:totp_sub:${String(row.id)}`;
+    const lockSt = await checkTotpLocks(env.DB, [subLockKey], nowMs);
+    if (lockSt.locked) {
+      return replyJson({ ok: false, rate_limited: true, retry_after_sec: lockSt.retryAfterSec, error: 'Locked due to wrong attempts.' }, 429);
+    }
+    if (decision === 'deny') {
+      await env.DB.prepare(
+        "UPDATE user_totp_challenges SET status = 'denied', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending'"
+      ).bind(deviceId, challengeId).run();
+      return replyJson({ ok: true, status: 'denied' });
+    }
+    const matched = await constantTimeEqual(choice, String(cRow.match_number || ''));
+    if (!matched) {
+      await env.DB.prepare(
+        "UPDATE user_totp_challenges SET status = 'denied', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending'"
+      ).bind(deviceId, challengeId).run();
+      const lState = await bumpTotpLockCounter(env.DB, subLockKey, nowMs, new Date(nowMs).toISOString());
+      if (Number(lState.lockedUntilMs || 0) > nowMs) {
+        const w = Math.max(1, Math.ceil((Number(lState.lockedUntilMs) - nowMs) / 1000));
+        return replyJson({ ok: false, rate_limited: true, retry_after_sec: w, error: 'Too many wrong attempts.' }, 429);
+      }
+      return replyJson({ ok: false, error: 'Wrong number selected, approval denied.' }, 401);
+    }
+    const upd = await env.DB.prepare(
+      "UPDATE user_totp_challenges SET status = 'approved', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending'"
+    ).bind(deviceId, challengeId).run();
+    if (!upd || !upd.meta || upd.meta.changes !== 1) {
+      return replyJson({ ok: false, error: 'Approval request already completed.' }, 409);
+    }
+    await Promise.all([
+      env.DB.prepare('UPDATE user_totp SET last_used_at = ?1 WHERE user_id = ?2')
+        .bind(new Date(nowMs).toISOString(), String(row.id)).run(),
+      clearKeys(env.DB, [subLockKey])
+    ]);
+    return replyJson({ ok: true, status: 'approved' });
+  }
+
+  if (action === 'push_poll') {
+    const challengeId = String((body && body.challengeId) || '').trim();
+    const claimSecret = String((body && body.claimSecret) || '').trim();
+    if (!challengeId || claimSecret.length < 16) {
+      return jsonResponse({ ok: false, error: 'Invalid poll request.' }, 400);
+    }
+    const cRow = await env.DB.prepare('SELECT * FROM user_totp_challenges WHERE challenge_id = ?1 LIMIT 1')
+      .bind(challengeId).first();
+    if (!cRow) {
+      return jsonResponse({ ok: false, status: 'expired', error: 'Challenge not found.' }, 404);
+    }
+    const candHash = await sha256HexIsabi(claimSecret);
+    if (!(await constantTimeEqual(candHash, String(cRow.claim_hash || '')))) {
+      return jsonResponse({ ok: false, error: 'Invalid claim secret.' }, 401);
+    }
+    const nowMs = Date.now();
+    if (Number(cRow.is_dummy) === 1) {
+      return jsonResponse({ ok: true, status: Number(cRow.expires_at_ms || 0) <= nowMs ? 'expired' : 'pending' });
+    }
+    const purpose = String(cRow.purpose || 'login');
+    if (purpose !== 'login' && (!session || String(session.sub || '') !== String(cRow.user_id || ''))) {
+      return jsonResponse({ ok: false, error: 'Authentication required for this approval.' }, 401);
+    }
+    if (cRow.status === 'claimed') {
+      return jsonResponse({ ok: false, status: 'claimed', error: 'Challenge already claimed.' }, 409);
+    }
+    if (cRow.status === 'denied') {
+      return jsonResponse({ ok: true, status: 'denied' });
+    }
+    if (Number(cRow.expires_at_ms || 0) <= nowMs) {
+      return jsonResponse({ ok: true, status: 'expired' });
+    }
+    if (cRow.status === 'pending') {
+      return jsonResponse({ ok: true, status: 'pending' });
+    }
+    const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?1 LIMIT 1').bind(String(cRow.user_id)).first();
+    if (!row || !isTotpEligibleSeat(row)) {
+      return jsonResponse({ ok: true, status: 'denied' });
+    }
+    const hasBio = rowHasEnrolledFaceBio(row);
+    const authMode = await getSeatAuthMode(env.DB, row);
+    if (authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) {
+      await env.DB.prepare(
+        "UPDATE user_totp_challenges SET status = 'denied' WHERE challenge_id = ?1 AND status = 'approved'"
+      ).bind(challengeId).run();
+      return jsonResponse({ ok: true, status: 'denied' });
+    }
+    let usedMethod = 'Authenticator Push (Number Match)';
+    let confidenceVal = 100;
+    if (authMode === 'both' && hasBio && (purpose === 'login' || purpose === 'step_up')) {
+      const faceDesc = body && body.face_descriptor;
+      if (!isValidFaceVec(faceDesc)) {
+        return jsonResponse({
+          ok: false,
+          two_factor_face_required: true,
+          email: row.email,
+          error: 'Two-factor Face ID biometric verification is required.'
+        }, purpose === 'login' ? 401 : 403);
+      }
+      const targetDist = bestRowFaceDist(faceDesc, row.face_samples);
+      if (!(targetDist <= 0.50)) {
+        await env.DB.prepare(
+          "UPDATE user_totp_challenges SET status = 'denied' WHERE challenge_id = ?1 AND status = 'approved'"
+        ).bind(challengeId).run();
+        const em = String(row.email || '').trim().toLowerCase();
+        if (em) await recordAuthFailure(env.DB, ipHash, em);
+        return jsonResponse({ ok: false, error: 'Face ID biometric verification failed.' }, 401);
+      }
+      const allActive = (await env.DB.prepare("SELECT id, face_samples FROM users WHERE COALESCE(status, 'Active') != 'Suspended'").all()).results || [];
+      for (const cand of allActive) {
+        if (String(cand.id) === String(row.id)) continue;
+        const otherDist = bestRowFaceDist(faceDesc, cand.face_samples);
+        if (otherDist + (purpose === 'login' ? 1e-6 : 0.08) < targetDist) {
+          await env.DB.prepare(
+            "UPDATE user_totp_challenges SET status = 'denied' WHERE challenge_id = ?1 AND status = 'approved'"
+          ).bind(challengeId).run();
+          return jsonResponse({
+            ok: false,
+            error: purpose === 'login' ? 'Face ID matched a different enrolled seat.' : 'Step-up verification must match the currently signed-in account.'
+          }, purpose === 'login' ? 401 : 403);
+        }
+      }
+      usedMethod = 'Face ID + Authenticator Push 2FA';
+      confidenceVal = Math.max(55, Math.min(99.8, Math.round((1 - Number(targetDist) * 0.85) * 1000) / 10));
+    }
+    const claimed = await env.DB.prepare(
+      "UPDATE user_totp_challenges SET status = 'claimed' WHERE challenge_id = ?1 AND status = 'approved'"
+    ).bind(challengeId).run();
+    if (!claimed || !claimed.meta || claimed.meta.changes !== 1) {
+      return jsonResponse({ ok: false, status: 'claimed', error: 'Challenge already claimed.' }, 409);
+    }
+    if (purpose === 'login') {
+      const device = String((body && body.device) || 'Authenticator Push Sign-In').replace(/[\u0000-\u001f\u007f<>`]/g, ' ').trim().slice(0, 60) || 'Authenticator Push Sign-In';
+      const email = String(row.email || '').trim().toLowerCase();
+      return completeTotpSessionLogin(
+        env,
+        request,
+        url,
+        session,
+        row,
+        usedMethod,
+        confidenceVal,
+        device,
+        ipHash,
+        [`rl:totp_ip:${ipHash}`, `rl:totp_em_ip:${ipHash}:${email}`],
+        nowMs,
+        { status: 'approved' }
       );
     }
-
-    await Promise.all([
-      env.DB.prepare('UPDATE users SET last_login_at = ?1 WHERE id = ?2').bind(nowIso, row.id).run(),
-      env.DB.prepare(
-        `INSERT OR REPLACE INTO auth_sessions (id, user_id, email, full_name, role, companies, device, logged_in_at, method, confidence, ip_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
-      ).bind(sessId, row.id, row.email, row.full_name, row.role, row.companies, device, nowIso, usedMethod, confidenceVal, ipHash).run(),
-      clearAuthFailure(env.DB, ipHash, row.email, {}),
-      clearKeys(env.DB, [totpIpKey, totpEmIpKey]),
-      ...cleanupOps
-    ]);
-
-    const userOut = hydrateUserRow(Object.assign({}, row, { last_login_at: nowIso }), true, false);
-    await attachUserPasskeysMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
-    await attachUserTotpMeta(env.DB, [userOut], { sub: row.id, role: row.role, companies: row.companies });
-
-    const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
-    const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
-    const headers = { 'Set-Cookie': buildSessionCookie(edgeToken, 60 * 60 * 24 * 14, isHttps) };
-    const isBrowser = Boolean(request.headers.get('Sec-Fetch-Site'));
-    const respObj = {
-      ok: true,
-      edge: true,
-      user: userOut,
-      session_id: sessId,
-      method: usedMethod
-    };
-    if (!isBrowser) respObj.token = edgeToken;
-    return jsonResponse(respObj, 200, headers);
+    if (purpose === 'step_up') {
+      await writeStepUpReceipt(env.DB, session.sid, row.id, usedMethod);
+      const stepUpUser = hydrateUserRow(row, true, true);
+      await attachUserPasskeysMeta(env.DB, [stepUpUser], session);
+      await attachUserTotpMeta(env.DB, [stepUpUser], session);
+      return jsonResponse({
+        ok: true,
+        status: 'approved',
+        step_up: true,
+        verify_only: true,
+        method: usedMethod,
+        user: stepUpUser
+      });
+    }
+    return jsonResponse({ ok: true, status: 'approved', seat_unlocked: true });
   }
 
   return jsonResponse({ ok: false, error: 'Unknown Authenticator action.' }, 400);

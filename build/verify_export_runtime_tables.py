@@ -79,9 +79,12 @@ try:
     ok("user_passkeys is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "user_passkeys" in schema_cols and "user_passkeys" in RUNTIME)
     ok("passkey_challenges is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "passkey_challenges" in schema_cols and "passkey_challenges" in RUNTIME)
     ok("user_totp is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "user_totp" in schema_cols and "user_totp" in RUNTIME)
+    ok("user_totp_push is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "user_totp_push" in schema_cols and "user_totp_push" in RUNTIME)
+    ok("user_totp_challenges is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "user_totp_challenges" in schema_cols and "user_totp_challenges" in RUNTIME)
+    ok("user_totp_push_nonces is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "user_totp_push_nonces" in schema_cols and "user_totp_push_nonces" in RUNTIME)
     ok("kiosk_totp is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp" in schema_cols and "kiosk_totp" in RUNTIME)
     ok("kiosk_totp_audit is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp_audit" in schema_cols and "kiosk_totp_audit" in RUNTIME)
-    ok("release_data_only.EDGE_OWNED covers all EDGE_RUNTIME_TABLES incl. geo, passkey & totp tables", set(rdo.EDGE_OWNED) >= set(eds.EDGE_RUNTIME_TABLES) and {"geo_audit_log", "geo_gate_suggestions", "user_passkeys", "passkey_challenges", "user_totp", "kiosk_totp", "kiosk_totp_audit"} <= set(rdo.EDGE_OWNED))
+    ok("release_data_only.EDGE_OWNED covers all EDGE_RUNTIME_TABLES incl. geo, passkey & totp tables", set(rdo.EDGE_OWNED) >= set(eds.EDGE_RUNTIME_TABLES) and {"geo_audit_log", "geo_gate_suggestions", "user_passkeys", "passkey_challenges", "user_totp", "user_totp_push", "user_totp_challenges", "user_totp_push_nonces", "kiosk_totp", "kiosk_totp_audit"} <= set(rdo.EDGE_OWNED))
     dbp = tmp / "local.db"
     conn = sqlite3.connect(str(dbp))
     conn.execute("CREATE TABLE customers (id TEXT PRIMARY KEY, name TEXT)")
