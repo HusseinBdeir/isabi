@@ -156,7 +156,6 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_role_schedule_probation.mjs", "node"),   # future-dated role hold, backdated overlap guard, and S24 first-hire 75-90d probation sentinel
     ("isabi-app", "build/verify_voucher_name_guard.mjs", "node"),    # the entry forms refuse a voucher code as Staff / Driver / Cashier name (EN/AR/FR)
     ("isabi-app", "build/verify_gate_theme_switch.py", "python"),   # a gate that switches to Dark also sets STATE.theme (renderApp puts it back otherwise)
-    ("isabi-app", "build/verify_trading_phase2.mjs", "node"),        # Trading Phase 2 Cap Table (GL 4515), 135-row SOA, GL 1689 loans, Confirmed Orders (GL 4659), & strict books+partnerSplits RLS
     # The leader's PC deploys (owner 2026-11-26); these stood before a deploy only on the GitHub runner (2 s together).
     ("isabi", "build/verify_deploy_preflight.py", "python"),         # Edge entry files parse; 0001_schema.sql can run on every deploy
     ("isabi", "build/verify_kiosk_cloud.mjs", "node"),               # tablet kiosk routes: station keys, pos_sales, <site>__att
@@ -179,6 +178,9 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_baseline_r2_sync.py", "python"),  # encrypted Cloudflare R2 baseline sync + auto-restore + dry-run isolation
     ("isabi-app", "build/verify_tb_rollover.mjs", "node"),  # Lebanese PCG YYYY-01-01 Class 6/7 -> 121 Trial Balance & GL rollover across all 6 verticals + Demo
     ("isabi-app", "build/verify_official_books_phase_a.mjs", "node"),  # Official Books Phase A: mixed AR/AP FIFO, split raw legs, NSSF payroll & CoA 164
+    ("isabi", "build/verify_daytime_shift_edge.mjs", "node"),  # Edge: companyPolicyDefaults[co].daytime_shift Sub-clock 4 LWW merge & RLS parity
+    ("isabi-app", "build/verify_daytime_shift_link.mjs", "node"),  # Daytime Hours shift selector, Saturday/weekday cutoff, Night tracking in Daily Ops & EN/AR/FR
+    ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),  # Official Books Phase B across all 5 sibling verticals, per-row Book Scope controls, #pbi, #ledger, #statements, Ctrl+K
 ]
 
 

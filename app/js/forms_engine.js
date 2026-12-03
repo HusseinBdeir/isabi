@@ -219,12 +219,15 @@
     return (h < 10 ? '0' : '') + h + ':' + (mi < 10 ? '0' : '') + mi;
   }
 
-  function isOvertimeTime(hhmm) {
+  function isOvertimeTime(hhmm, companyOpt = '', isoDateOpt = '') {
+    if (typeof window !== 'undefined' && window.MFG_DAYTIME && typeof window.MFG_DAYTIME.isNight === 'function') {
+      return window.MFG_DAYTIME.isNight(hhmm, companyOpt, isoDateOpt);
+    }
     const p = parseTime(hhmm) || hhmm;
     const m = /^(\d{1,2}):(\d{2})/.exec(String(p || ''));
     if (!m) return false;
     const mins = Number(m[1]) * 60 + Number(m[2]);
-    return mins < 6 * 60 || mins > 17 * 60 + 59;
+    return mins < 8 * 60 || mins >= 16 * 60;
   }
 
   function getRecords(ctx) {

@@ -348,6 +348,78 @@ body.is-daily-ops-view .period-basis-row {
   border-color: transparent;
 }
 
+.dops-nightops-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 11.1px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.dops-nightops-btn .ic {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.dops-nightops-btn:hover {
+  border-color: #2356A8;
+  color: var(--ink);
+}
+.dops-nightops-btn.has-items {
+  border-color: color-mix(in srgb, #2356A8 35%, var(--line));
+}
+.dops-nightops-btn.active {
+  background: color-mix(in srgb, #2356A8 12%, var(--surface));
+  border-color: #2356A8;
+  color: #163E7A;
+  font-weight: 700;
+}
+.dops-nightops-btn.active .ic {
+  color: #2356A8;
+}
+.dops-nightops-btn.active .dops-ah-count.has-items {
+  background: #2356A8;
+  color: #FFFFFF;
+  border-color: transparent;
+}
+:root[data-theme="dark"] .dops-nightops-btn.active {
+  background: rgba(91, 156, 240, 0.18);
+  border-color: rgba(91, 156, 240, 0.56);
+  color: #93C5FD;
+}
+:root[data-theme="dark"] .dops-nightops-btn.active .ic {
+  color: #93C5FD;
+}
+.dops-night-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5.5px;
+  border-radius: 999px;
+  font-size: 9.8px;
+  font-weight: 700;
+  background: rgba(35, 86, 168, 0.10);
+  border: 1px solid rgba(35, 86, 168, 0.28);
+  color: #1E40AF;
+  white-space: nowrap;
+}
+.dops-night-badge .ic {
+  width: 10px;
+  height: 10px;
+}
+:root[data-theme="dark"] .dops-night-badge {
+  background: rgba(91, 156, 240, 0.16);
+  border-color: rgba(91, 156, 240, 0.36);
+  color: #93C5FD;
+}
+
 /* Discrete Slide-Over Day Records Trigger Button */
 .dops-records-trigger {
   display: inline-flex;
