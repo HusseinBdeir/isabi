@@ -8,6 +8,7 @@ ISABI_BROWSER_SLOT_FILE.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import os
 import queue
@@ -22,9 +23,77 @@ from typing import Callable, Iterator, Mapping
 
 BROWSER_LANES_ENV = "ISABI_BROWSER_LANES"
 BROWSER_LANES_FORCE_ENV = "ISABI_BROWSER_LANES_FORCE"
+BATTERY_ENV = "ISABI_ON_BATTERY"
 DEFAULT_BROWSER_LANES = 2
 MAX_BROWSER_LANES = 2
 DEFAULT_HOLDER_WAIT_MS = 45 * 60 * 1000
+BATTERY_CACHE_TTL_S = 10.0
+
+_battery_cache: dict[str, object] = {"at": 0.0, "val": False}
+
+
+class _SystemPowerStatus(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
+        ("BatteryLifeTime", ctypes.c_ulong),
+        ("BatteryFullLifeTime", ctypes.c_ulong),
+    ]
+
+
+def _probe_os_on_battery() -> bool:
+    """Return True when the OS reports running on battery power (AC disconnected)."""
+    try:
+        if sys.platform == "win32":
+            status = _SystemPowerStatus()
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+                # ACLineStatus: 0 = offline (battery), 1 = online (AC), 255 = unknown.
+                # BatteryFlag: 128 = no system battery, 255 = unknown.
+                return bool(status.ACLineStatus == 0 and (status.BatteryFlag & 128) == 0 and status.BatteryFlag != 255)
+            return False
+        ps_dir = Path("/sys/class/power_supply")
+        if ps_dir.is_dir():
+            for entry in ps_dir.iterdir():
+                try:
+                    if (entry / "type").read_text(encoding="utf-8").strip().lower() == "battery":
+                        if (entry / "status").read_text(encoding="utf-8").strip().lower() == "discharging":
+                            return True
+                except OSError:
+                    continue
+    except Exception:
+        return False
+    return False
+
+
+def is_on_battery_power(env: Mapping[str, str] | None = None, *, probe_os: bool | None = None) -> bool:
+    """True when ISABI_ON_BATTERY is truthy, or (when env is None / probe_os=True) OS is on battery."""
+    src = env if env is not None else os.environ
+    raw = str(src.get(BATTERY_ENV) or "").strip().lower()
+    if raw in ("1", "true", "yes", "on", "battery"):
+        return True
+    if raw in ("0", "false", "no", "off", "ac"):
+        return False
+    if env is not None and probe_os is None:
+        return False
+    now = time.monotonic()
+    cached_at = float(_battery_cache.get("at") or 0.0)
+    if cached_at > 0.0 and now - cached_at < BATTERY_CACHE_TTL_S:
+        return bool(_battery_cache.get("val"))
+    val = _probe_os_on_battery()
+    _battery_cache["at"] = now
+    _battery_cache["val"] = val
+    return val
+
+
+def with_battery_env(base_env: Mapping[str, str] | None = None, *, on_battery: bool | None = None) -> dict[str, str]:
+    """Return an env copy carrying ISABI_ON_BATTERY=1|0 unless already explicitly set."""
+    out = dict(base_env if base_env is not None else os.environ)
+    if not str(out.get(BATTERY_ENV) or "").strip():
+        bat = is_on_battery_power() if on_battery is None else bool(on_battery)
+        out[BATTERY_ENV] = "1" if bat else "0"
+    return out
 
 _HOLDER_SCRIPT = (
     "const { acquireBrowserSlot } = await import(process.env.ISABI_LANE_HOLDER_MOD);\n"
@@ -73,8 +142,13 @@ def is_slot_bypassed(env: Mapping[str, str] | None = None) -> bool:
     return raw in ("off", "0", "false")
 
 
-def browser_lanes(max_jobs: int | None = None, env: Mapping[str, str] | None = None) -> int:
-    """Effective browser-lane count (default 2, capped at MAX_BROWSER_LANES=2; 1 disables overlap)."""
+def browser_lanes(
+    max_jobs: int | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    on_battery: bool | None = None,
+) -> int:
+    """Effective browser-lane count (2 on AC, 1 on battery; explicit ISABI_BROWSER_LANES overrides)."""
     src = env if env is not None else os.environ
     raw = str(src.get(BROWSER_LANES_ENV) or "").strip().lower()
     if raw in ("1", "0", "off", "false", "no", "serial"):
@@ -82,7 +156,8 @@ def browser_lanes(max_jobs: int | None = None, env: Mapping[str, str] | None = N
     elif raw.isdigit() and int(raw) >= 1:
         lanes = min(int(raw), MAX_BROWSER_LANES)
     else:
-        lanes = DEFAULT_BROWSER_LANES
+        bat = is_on_battery_power(env) if on_battery is None else bool(on_battery)
+        lanes = 1 if bat else DEFAULT_BROWSER_LANES
     if max_jobs is not None:
         lanes = min(lanes, max(1, int(max_jobs)))
     return lanes

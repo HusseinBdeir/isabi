@@ -287,6 +287,8 @@ try:
 
             os.environ[sa.SYNC_JOBS_ENV] = "6"
             saved_lanes = os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
+            saved_bat = os.environ.get(sa.BL.BATTERY_ENV)
+            os.environ[sa.BL.BATTERY_ENV] = "0"
             sa.RELEASE_GATES[:] = [
                 ("isabi-app", "build/t_unit.py", "python"),
                 ("isabi-app", "build/t_unit.py", "python"),
@@ -312,6 +314,10 @@ try:
                     os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
                 else:
                     os.environ[sa.BL.BROWSER_LANES_ENV] = saved_lanes
+                if saved_bat is None:
+                    os.environ.pop(sa.BL.BATTERY_ENV, None)
+                else:
+                    os.environ[sa.BL.BATTERY_ENV] = saved_bat
             check(
                 seen_serial == [2, 2, 2] and seen_workers == [2, 2],
                 "7 ThreadPoolExecutor caps unit=2, light_browser=2, and slot=2 by default while ISABI_BROWSER_LANES=1 runs slot serial",
