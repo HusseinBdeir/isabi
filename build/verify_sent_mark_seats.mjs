@@ -65,6 +65,8 @@ d1.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, full_name TEXT NOT NULL, email
 const env = { DB: d1, ISABI_JWT_SECRET: 'sent-mark-offline-test-secret-' + Math.random().toString(36).slice(2) };
 const FIN_PERMS = JSON.stringify({ rights: { read_ops: true, read_fin: true, enter_dispatch: false, enter_accounting: true, enter_master: false,
   enter_payroll_jv: false, modify_text: true, modify_data: true, void_data: false, manage_users: false } });
+const OPS_MOD_PERMS = JSON.stringify({ rights: { read_ops: true, read_fin: false, enter_dispatch: true, enter_accounting: false, enter_master: true,
+  enter_payroll_jv: false, modify_text: true, modify_data: true, void_data: false, manage_users: false } });
 const seat = (id, name, email, role, cos, cp = '{}') => {
   d1.db.prepare('INSERT INTO users (id, full_name, email, role, companies, custom_perms) VALUES (?,?,?,?,?,?)').run(id, name, email, role, cos, cp);
   d1.db.prepare('INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies) VALUES (?,?,?,?,?,?)').run('sess-' + id, id, email, name, role, cos);
@@ -75,6 +77,7 @@ const SE = await seat('u4', 'Sup Entry All', 'se.seat@example.test', 'Supervisor
 const SUP = await seat('u3', 'Supervisor Seat', 'sup.seat@example.test', 'Supervisor', 'WTC');
 const ENTRY = await seat('u7', 'Entry Seat', 'entry.seat@example.test', 'Entry', 'WTC');
 const FIN = await seat('u9', 'Finance Seat', 'fin.seat@example.test', 'Custom', 'WTC', FIN_PERMS);
+const OPS_MOD = await seat('u10', 'Ops Mod Seat', 'opsmod.seat@example.test', 'Custom', 'WTC', OPS_MOD_PERMS);
 
 async function api(path, { method = 'GET', body, headers = {} } = {}) {
   const h = Object.assign({ 'Content-Type': 'application/json', 'CF-Connecting-IP': '10.9.0.3', 'X-ISABI-Shell': MIN_SYNC_SHELL_VER }, headers);
@@ -225,6 +228,37 @@ console.log('\n[Rate Changes marks: Owner only]');
   ok('a Supervisor + Entry seat cannot purge a review (403, kept)', r.status === 403 && Boolean(stored(REV)), r);
 }
 
+console.log('\n[Night cash handover mark: Finance/Supervisor set, only Supervisor/Owner undo]');
+const NC_MARK = 'WF::night_cash_handover::manufacturing::WTC::2026-11-06';
+const nc = (usd = 400, rev = 1, cleared = false, co = 'WTC', dt = '2026-11-06') => ({
+  industry: 'Manufacturing', company: co, date_iso: dt, date: dt,
+  verified: !cleared, cleared, voided: false,
+  cash_usd: usd, cash_lbp: 0, rev, updated_at: `2026-11-07T08:00:0${rev}Z`
+});
+{
+  let r = await post(ENTRY, { [NC_MARK]: nc(400, 1) });
+  ok('an Entry seat cannot mark night cash handed over (403, nothing stored)', r.status === 403 && !stored(NC_MARK), r);
+  r = await post(OPS_MOD, { [NC_MARK]: nc(400, 1) });
+  ok('a Custom ops seat without read_fin cannot mark night cash handed over (403)', r.status === 403 && !stored(NC_MARK), r);
+  r = await post(FIN, { 'WF::night_cash_handover::manufacturing::all::2026-11-06': nc(400, 1, false, 'all') });
+  ok('rejects multi-company/group night cash mark (403)', r.status === 403, r);
+  r = await post(FIN, { [NC_MARK]: nc(400, 1) });
+  ok('a finance seat marks night cash handed over ($400)', r.status === 200 && stored(NC_MARK)?.verified === true && stored(NC_MARK)?.cash_usd === 400, r);
+  r = await post(FIN, { [NC_MARK]: nc(550, 2) });
+  ok('a finance seat may re-verify higher night cash ($550)', r.status === 200 && stored(NC_MARK)?.cash_usd === 550, r);
+  r = await post(FIN, { [NC_MARK]: nc(200, 3) });
+  ok('a finance seat cannot lower verified night cash (403, kept at $550)', r.status === 403 && stored(NC_MARK)?.cash_usd === 550, r);
+  r = await post(FIN, { [NC_MARK]: nc(0, 3, true) });
+  ok('a finance seat cannot clear a verified night cash mark (403, kept)', r.status === 403 && stored(NC_MARK)?.verified === true, r);
+  r = await post(FIN, {}, [NC_MARK]);
+  ok('a finance seat cannot purge a verified night cash mark (403, kept)', r.status === 403 && Boolean(stored(NC_MARK)), r);
+  r = await post(SUP, { [NC_MARK]: nc(0, 3, true) });
+  ok('a read-only Supervisor clears/undoes a night cash mark', r.status === 200 && stored(NC_MARK)?.cleared === true, r);
+  const NC_SUP = 'WF::night_cash_handover::manufacturing::WTC::2026-11-05';
+  r = await post(SUP, { [NC_SUP]: nc(250, 1, false, 'WTC', '2026-11-05') });
+  ok('a read-only Supervisor can mark night cash handed over on their company', r.status === 200 && stored(NC_SUP)?.verified === true && stored(NC_SUP)?.cash_usd === 250, r);
+}
+
 console.log('\n[/sync keeps the stored mark]');
 {
   const perms = s => getSessionWritePerms(s);
@@ -309,7 +343,35 @@ console.log('\n[/sync keeps the stored mark]');
   enforceGuardedWorkflowMarksOnSync(inc, prevAt, pSe, d1At);
   ok('sync: a Supervisor seat lowering merged_alias_through is kept',
     inc.industryRowEdits[MARK_AT_S].rev === 3 && inc.industryRowEdits[MARK_AT_S].merged_alias_through['old co'] === '2026-11-10', inc);
-  ok('only the two mark families are guarded', isGuardedWorkflowMarkKey(MARK) && isGuardedWorkflowMarkKey(SET) && !isGuardedWorkflowMarkKey('WF::period_close::wtc')
+  const NC_SYNC = 'WF::night_cash_handover::manufacturing::WTC::2026-11-04';
+  const storedNcSync = Object.assign(nc(300, 1, false, 'WTC', '2026-11-04'), { cash_lbp: 90000000 });
+  const prevNc = { industryRowEdits: { [NC_SYNC]: Object.assign({}, storedNcSync) } };
+  const d1Nc = new Map([[NC_SYNC, Object.assign({}, storedNcSync)]]);
+  inc = { industryRowEdits: { [NC_SYNC]: nc(0, 2, true, 'WTC', '2026-11-04') } };
+  enforceGuardedWorkflowMarksOnSync(inc, prevNc, pFin, d1Nc);
+  ok('sync: a finance seat clearing verified night cash goes back to the stored mark (D1-checked)',
+    inc.industryRowEdits[NC_SYNC].verified === true && inc.industryRowEdits[NC_SYNC].cash_usd === 300, inc);
+  inc = { industryRowEdits: { [NC_SYNC]: Object.assign(nc(200, 2, false, 'WTC', '2026-11-04'), { cash_lbp: 90000000 }) } };
+  enforceGuardedWorkflowMarksOnSync(inc, prevNc, pFin, d1Nc);
+  ok('sync: a finance seat lowering cash_usd goes back to the stored mark',
+    inc.industryRowEdits[NC_SYNC].cash_usd === 300 && inc.industryRowEdits[NC_SYNC].rev === 1, inc);
+  inc = { industryRowEdits: { [NC_SYNC]: Object.assign(nc(300, 2, false, 'WTC', '2026-11-04'), { cash_lbp: 50000000 }) } };
+  enforceGuardedWorkflowMarksOnSync(inc, prevNc, pFin, d1Nc);
+  ok('sync: a finance seat lowering cash_lbp goes back to the stored mark',
+    inc.industryRowEdits[NC_SYNC].cash_lbp === 90000000 && inc.industryRowEdits[NC_SYNC].rev === 1, inc);
+  inc = { industryRowEdits: { [NC_SYNC]: Object.assign(nc(300, 2, false, 'BBConstruction', '2026-11-04'), { cash_lbp: 90000000 }) } };
+  enforceGuardedWorkflowMarksOnSync(inc, prevNc, pFin, d1Nc);
+  ok('sync: a finance seat changing night cash company goes back to the stored mark',
+    inc.industryRowEdits[NC_SYNC].company === 'WTC' && inc.industryRowEdits[NC_SYNC].rev === 1, inc);
+  inc = { industryRowEdits: { [NC_SYNC]: Object.assign(nc(300, 2, false, 'WTC', '2026-11-05'), { cash_lbp: 90000000 }) } };
+  enforceGuardedWorkflowMarksOnSync(inc, prevNc, pFin, d1Nc);
+  ok('sync: a finance seat changing night cash date_iso goes back to the stored mark',
+    inc.industryRowEdits[NC_SYNC].date_iso === '2026-11-04' && inc.industryRowEdits[NC_SYNC].rev === 1, inc);
+  inc = { industryRowEdits: { [NC_SYNC]: nc(0, 2, true, 'WTC', '2026-11-04') } };
+  enforceGuardedWorkflowMarksOnSync(inc, prevNc, pSe, d1Nc);
+  ok('sync: a Supervisor seat clearing verified night cash is kept',
+    inc.industryRowEdits[NC_SYNC].cleared === true, inc);
+  ok('only the three mark families are guarded', isGuardedWorkflowMarkKey(MARK) && isGuardedWorkflowMarkKey(SET) && isGuardedWorkflowMarkKey(NC_SYNC) && !isGuardedWorkflowMarkKey('WF::period_close::wtc')
     && guardedWorkflowMarkError('WF::period_close::wtc', null, {}, pEntry) === '');
 }
 
