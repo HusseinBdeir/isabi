@@ -750,6 +750,7 @@
     stmt14ReturnCtx: null,
     stmt16ReturnCtx: null,
     stmt20ReturnCtx: null,
+    stmt25ReturnCtx: null,
     ovkMoversReturn: null,
     reStackProp: '',
     reStackExpandUpper: false,
@@ -9497,6 +9498,53 @@
     return true;
   }
 
+  function openTradingShareholderStatement(opts = {}) {
+    const o = (typeof opts === 'string') ? { shareholder: opts } : (opts || {});
+    const lens25 = seatLens();
+    if (STATE.kioskLocked || !canAccessRdlReport('25') || !(lens25 && lens25.books && lens25.partnerSplits)) {
+      toast('Restricted by seat permissions', 'err');
+      return false;
+    }
+    const sh = String(o.shareholder || '').trim();
+    if (!sh || sh === 'ALL' || sh.startsWith('(')) return false;
+    const prevView = STATE.view || 'trd_partners';
+    if (prevView !== 'statements') {
+      const ws = $('workspace');
+      STATE.stmt25ReturnCtx = {
+        view: prevView,
+        company: STATE.company || '',
+        userIdx: STATE.activeUserIdx,
+        panelId: String(o.panelId || 'trdPartnersPanel'),
+        label: String(o.returnLabel || VIEW_TITLES[prevView] || 'Partners & Cap Table'),
+        scrollTop: ws ? ws.scrollTop : 0,
+        chipFilter: STATE.chipFilter || 'all',
+        search: STATE.search || '',
+        trdSoaParty: STATE.trdSoaParty || '',
+        colFilters: STATE.colFilters ? JSON.parse(JSON.stringify(STATE.colFilters)) : {}
+      };
+    }
+    STATE.stmt14ReturnCtx = null;
+    STATE.stmt16ReturnCtx = null;
+    STATE.stmt20ReturnCtx = null;
+    STATE.activeStatement = '25';
+    if (window.MFG_RDL && typeof window.MFG_RDL.ensureState === 'function') {
+      window.MFG_RDL.ensureState(STATE, SEED);
+    } else if (!STATE.rdl) {
+      STATE.rdl = { cat: 'All', search: '', paramsOpen: true, _dateTouched: false, params: {} };
+    }
+    STATE.rdl._dateTouched = false;
+    if (!STATE.rdl.params) STATE.rdl.params = {};
+    STATE.rdl.params.trdShareholder = sh;
+    if (prevView !== 'statements') setView('statements', { _keepStmt25Return: true });
+    else renderApp();
+    if (o.openPrint) {
+      setTimeout(() => {
+        if (typeof window !== 'undefined' && typeof window.print === 'function') window.print();
+      }, 240);
+    }
+    return true;
+  }
+
   function openStmt16LegSettlement() {
     if (STATE.kioskLocked || !canAccessRdlReport('16') || !canEnterForm('settlement')) return false;
     const lens = seatLens();
@@ -13423,7 +13471,8 @@
     let listCache = null;
     let fastKey = '';
     if (!qTokens.length) {
-      fastKey = `${scopeKey}|${activeInd}|${demoActive ? 1 : 0}|${exclMultiInd ? 1 : 0}|${Boolean(opts.ignoreCompany)}|${Boolean(opts.includeGroupMfg)}|${Boolean(opts.includeAllIndustries)}|${Boolean(opts.ignoreRls)}|${offScope ? 'OFF' : 'ALL'}|pay:${canViewPay ? 1 : 0}|${allowedCos ? allowedCos.join(',') : ''}|${range ? (range.from + '..' + range.to) : 'ALL'}|${basis}|${list.length}|${SEED._customRev || 0}`;
+      const trdTwinSig = activeInd === 'Automotive & Heavy Trading' ? (computeTradingDomainTwinState().absorbedTwinCount || 0) : 0;
+      fastKey = `${scopeKey}|${activeInd}|${demoActive ? 1 : 0}|${exclMultiInd ? 1 : 0}|${Boolean(opts.ignoreCompany)}|${Boolean(opts.includeGroupMfg)}|${Boolean(opts.includeAllIndustries)}|${Boolean(opts.ignoreRls)}|${offScope ? 'OFF' : 'ALL'}|pay:${canViewPay ? 1 : 0}|${allowedCos ? allowedCos.join(',') : ''}|${range ? (range.from + '..' + range.to) : 'ALL'}|${basis}|${list.length}|${SEED._customRev || 0}|tw:${trdTwinSig}`;
       listCache = _filterRecordsWeakCache.get(list);
       if (listCache && listCache.has(fastKey)) return listCache.get(fastKey);
     }
@@ -13442,7 +13491,14 @@
     const isBlockedPayField = (row, k) => !canViewPay && isMaskedPayrollField(payMaskTk || inferRecordTableKey(row, null, ''), k);
 
     const out = list.filter(r => {
-      if (!r || r.voided) return false;
+      if (!r || r.voided || r._absorbedSeedTwin) return false;
+      if (!r._isMirrorLeg && isAppRecord(r)) {
+        const rCoTwin = canonCompany(r.company);
+        if (rCoTwin === 'Korri Auto' || rCoTwin === 'Shacman') {
+          const _tw = computeTradingDomainTwinState();
+          if (_tw && _tw.absorbedCustomSpineIds.has(String(r.id || ''))) return false;
+        }
+      }
       if (!demoActive && r._demoSpineRow) return false;
       if (exclMultiInd && r._multiIndustrySeed) return false;
       if (exclMultiInd && r._industry && r._industry !== 'Manufacturing' && !opts.includeGroupMfg && !opts.includeAllIndustries) return false;
@@ -18507,7 +18563,7 @@
     if (effTk === 'hsp_maint' || effTk === 'hsp_maintenance') return Boolean(r.vendor && isOfficialSupplierName(r.vendor));
     // Sibling Trading domain rules
     if (effTk === 'trd_sales') return isOfficialTrdSaleRow(r);
-    if (effTk === 'trd_receivables' || effTk === 'trd_receipts') {
+    if (effTk === 'trd_receivables' || effTk === 'trd_receipts' || effTk === 'trd_promises') {
       ensureOfficialLookups();
       const ccK = `${_canonTrdCoNorm(r.company)}|${norm(r.customer)}`;
       return _officialTrdCustByCoSet.has(ccK);
@@ -60440,6 +60496,8 @@
     trd_grn: { view: 'trd_grn', ind: 'Automotive & Heavy Trading', label: 'Goods Receipt Note' },
     trd_trucks: { view: 'trd_trucks', ind: 'Automotive & Heavy Trading', label: 'Serial Chassis Unit' },
     trd_warranty: { view: 'trd_warranty', ind: 'Automotive & Heavy Trading', label: 'PDI & Warranty Job' },
+    trd_movements: { view: 'trd_movements', ind: 'Automotive & Heavy Trading', label: 'Warehouse Stock Movement' },
+    trd_promises: { view: 'trd_receivables', ind: 'Automotive & Heavy Trading', label: 'Collection Promise & Follow-Up' },
     re_leases: { view: 're_leases', ind: 'Real Estate & Property', label: 'Registered Lease Contract' },
     re_properties: { view: 're_properties', ind: 'Real Estate & Property', label: 'Deeded Property Portfolio' },
     re_units: { view: 're_units', ind: 'Real Estate & Property', label: 'Property Unit Register' },
@@ -60474,6 +60532,8 @@
     if (/^GRN-/i.test(pid)) return 'trd_grn';
     if (/^SU-/i.test(pid)) return 'trd_trucks';
     if (/^(PDI|SVC|WAR)-/i.test(pid)) return 'trd_warranty';
+    if (/^(MOV-TRD|MOV-SH|MOV-KA|IC-TRD)-/i.test(pid)) return 'trd_movements';
+    if (/^(PRM-TRD|PROM)-/i.test(pid)) return 'trd_promises';
     if (/^(INV-TRD|TRD-INV|SH-INV|KA-INV)-/i.test(pid)) return 'trd_sales';
     if (/^RCP-TRD-/i.test(pid) || viewKey === 'trd_receipts') return 'receipts';
     if (/^(PRT|SKU)-/i.test(pid)) return 'trd_parts';
@@ -81902,6 +81962,208 @@
   let _trdSeedAppRcptRev = -1;
   let _trdSeedAppRcptTblRev = -1;
   let _trdSeedAppRcptHits = [];
+  let _trdTwinStateCacheKey = '';
+  let _trdTwinStateCache = null;
+
+  function normTrdVoucherKey(raw) {
+    const s = String(raw || '').trim().toUpperCase();
+    if (!s || s === '-' || s === 'N/A' || s === 'AUTO' || s === 'PENDING') return '';
+    if (/^(?:TRD|IND|APP|AR|PRT)-/i.test(s) && !/(?:RV|PV|JV|SA|SI|PU|PI|INV|IMP|RCP|EXP|SET)[-\s#0]*\d+/i.test(s)) return '';
+    const m = /(?:^|[^A-Z0-9])(RV|PV|JV|SA|SI|PU|PI|BO|INV|IMP|RCP|EXP|SET)[-\s#0]*([0-9]{1,10})(?:$|[^0-9])/.exec(s);
+    if (m) return `${m[1]}-${Number(m[2])}`;
+    const compact = s.replace(/[\s#]+/g, '');
+    if (compact.length >= 4 && /\d/.test(compact) && !/^(?:CASH|CHECK|CHEQUE|BANK|WIRE|TRANSFER|CARD)$/i.test(compact)) {
+      return compact;
+    }
+    return '';
+  }
+
+  function computeTradingDomainTwinState() {
+    const TRADING_COS = ['Korri Auto', 'Shacman'];
+    const isTrdCo = c => c === 'Korri Auto' || c === 'Shacman';
+    const icr = (STATE && STATE.industryCustomRows) || {};
+    const cr = (STATE && STATE.customRecords) || {};
+    const liveTrd = (SEED && SEED.industryLive && SEED.industryLive.trading) || {};
+    const recs = (SEED && SEED.records) || {};
+    const cacheKey = `${(SEED && SEED._customRev) || 0}|${(STATE && STATE._indCustomRev) || 0}|${(icr.trd_sales || []).length}|${(icr.trd_purchases || []).length}|${(cr.receipts || []).length}|${(cr.expenses || []).length}|${(cr.settlements || []).length}`;
+    if (_trdTwinStateCache && _trdTwinStateCacheKey === cacheKey) return _trdTwinStateCache;
+
+    const excelCutoffByCo = { 'Korri Auto': '', Shacman: '' };
+    const bumpCutoff = (coRaw, dRaw) => {
+      const co = canonCompany(coRaw) || String(coRaw || '').trim();
+      if (!isTrdCo(co)) return;
+      const iso = String(dRaw || '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(iso) && (!excelCutoffByCo[co] || iso > excelCutoffByCo[co])) {
+        excelCutoffByCo[co] = iso;
+      }
+    };
+    ['salesRows', 'importRows', 'partnerSoaRows'].forEach(k => {
+      (liveTrd[k] || []).forEach(r => { if (r && !r.voided && !r.is_gap) bumpCutoff(r.company, r.date); });
+    });
+    ['receipts', 'expenses', 'settlements', 'salaries', 'loans', 'loan_settlements', 'external_movements', 'conversions'].forEach(k => {
+      (recs[k] || []).forEach(r => { if (r && !r.voided && !isAppRecord(r)) bumpCutoff(r.company, r.date); });
+    });
+
+    const absorbedCustomSaleIds = new Set();
+    const absorbedCustomImportIds = new Set();
+    const absorbedCustomLandedIds = new Set();
+    const absorbedCustomGrnIds = new Set();
+    const absorbedCustomSpineIds = new Set();
+    const twinDiffRows = [];
+
+    const rowUsd = (domain, r) => {
+      if (!r) return 0;
+      if (domain === 'trd_sales') return round2(Number(r.ttc_usd != null ? r.ttc_usd : (Number(r.net_usd || 0) + Number(r.vat_usd || 0))));
+      if (domain === 'trd_purchases') return round2(Number(r.fob_usd || 0));
+      return round2(Number(r.usd_amount != null ? r.usd_amount : (r.total != null ? r.total : (r.amount || 0))));
+    };
+    const rowParty = (domain, r) => {
+      if (!r) return '';
+      if (domain === 'trd_sales' || domain === 'receipts') return norm(r.customer || '');
+      return norm(r.supplier || r.vendor || '');
+    };
+    const rowKeys = (domain, r, isSeedSide) => {
+      if (!r) return [];
+      const raw = [r.voucher_ref, r.voucher_no, r.ref, r.reference, r.invoice_no];
+      if (domain !== 'trd_sales' && domain !== 'trd_purchases') raw.push(r.name);
+      if (domain === 'trd_purchases' && r.container_bl) raw.push(String(r.container_bl).split('·')[0]);
+      if (isSeedSide) {
+        if (r.id) raw.push(r.id);
+        if (domain === 'trd_sales' && r.seq != null && r.seq !== '' && r.book) {
+          raw.push(`SA-${r.seq}`, `SI-${r.seq}`);
+        }
+      }
+      const out = [];
+      const seen = new Set();
+      raw.forEach(tok => {
+        const k = normTrdVoucherKey(tok);
+        if (k && !seen.has(k)) { seen.add(k); out.push(k); }
+      });
+      return out;
+    };
+
+    const matchDomain = (domain, seedList, customList, targetSet) => {
+      const seeds = (seedList || []).filter(s => s && !s.voided && !s.is_gap && !isAppRecord(s) && isTrdCo(canonCompany(s.company) || s.company));
+      const seedByIdUp = new Set(seeds.map(s => String(s.id || '').trim().toUpperCase()).filter(Boolean));
+      const claimedSeedIdx = new Set();
+      const seedClaimedAlready = new Set();
+      const customCandidates = [];
+
+      (customList || []).forEach(c => {
+        if (!c || c.voided || c._scheduleVoided) return;
+        const co = canonCompany(c.company) || String(c.company || '').trim();
+        if (!isTrdCo(co)) return;
+        const cid = String(c.id || '').trim();
+        if (!cid) return;
+        if (domain === 'trd_sales' || domain === 'trd_purchases') {
+          if (seedByIdUp.has(cid.toUpperCase())) return;
+        } else {
+          if (!isAppRecord(c)) return;
+          if (c._absorbedSeedTwin) {
+            targetSet.add(cid);
+            const twinId = typeof _ABSORBED_TWIN_ID !== 'undefined' ? _ABSORBED_TWIN_ID.get(c) : '';
+            if (twinId) seedClaimedAlready.add(String(twinId).trim().toUpperCase());
+            return;
+          }
+        }
+        customCandidates.push({ row: c, cid, co, usd: rowUsd(domain, c), party: rowParty(domain, c), date: String(c.date || '').slice(0, 10), vkeys: rowKeys(domain, c, false) });
+      });
+
+      seeds.forEach((s, idx) => {
+        if (seedClaimedAlready.has(String(s.id || '').trim().toUpperCase())) claimedSeedIdx.add(idx);
+      });
+
+      const unabsorbed = [];
+      // Rule 1: Explicit voucher key match (any date)
+      customCandidates.forEach(item => {
+        if (!item.vkeys.length) { unabsorbed.push(item); return; }
+        let bestIdx = -1;
+        let bestDiff = Infinity;
+        let matchedKey = '';
+        seeds.forEach((s, idx) => {
+          if (claimedSeedIdx.has(idx)) return;
+          const sCo = canonCompany(s.company) || String(s.company || '').trim();
+          if (sCo !== item.co) return;
+          const sKeys = rowKeys(domain, s, true);
+          const hitKey = item.vkeys.find(k => sKeys.includes(k));
+          if (!hitKey) return;
+          const diff = Math.abs(rowUsd(domain, s) - item.usd);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx = idx;
+            matchedKey = hitKey;
+          }
+        });
+        if (bestIdx >= 0) {
+          claimedSeedIdx.add(bestIdx);
+          targetSet.add(item.cid);
+          const seedUsd = rowUsd(domain, seeds[bestIdx]);
+          if (Math.abs(seedUsd - item.usd) >= 0.01) {
+            twinDiffRows.push({
+              domain,
+              company: item.co,
+              voucher_key: matchedKey,
+              seed_id: String(seeds[bestIdx].id || ''),
+              app_id: item.cid,
+              seed_usd: seedUsd,
+              app_usd: item.usd,
+              variance_usd: round2(item.usd - seedUsd)
+            });
+          }
+        } else {
+          unabsorbed.push(item);
+        }
+      });
+
+      // Rule 2: Cutoff window exact (company, normalized party, date, cents) match
+      unabsorbed.forEach(item => {
+        const cut = excelCutoffByCo[item.co] || '';
+        if (!cut || !/^\d{4}-\d{2}-\d{2}$/.test(item.date) || item.date > cut) return;
+        if (!item.party || /^(customer|supplier|vendor|cash customer)$/i.test(item.party)) return;
+        const appCents = Math.round(item.usd * 100);
+        const hitIdx = seeds.findIndex((s, idx) => {
+          if (claimedSeedIdx.has(idx)) return false;
+          const sCo = canonCompany(s.company) || String(s.company || '').trim();
+          if (sCo !== item.co) return false;
+          if (String(s.date || '').slice(0, 10) !== item.date) return false;
+          if (rowParty(domain, s) !== item.party) return false;
+          return Math.round(rowUsd(domain, s) * 100) === appCents;
+        });
+        if (hitIdx >= 0) {
+          claimedSeedIdx.add(hitIdx);
+          targetSet.add(item.cid);
+        }
+      });
+    };
+
+    const getRawBucket = b => {
+      const cur = (STATE && STATE.industryCustomRows && Array.isArray(STATE.industryCustomRows[b])) ? STATE.industryCustomRows[b] : [];
+      return cur;
+    };
+    matchDomain('trd_sales', liveTrd.salesRows || [], getRawBucket('trd_sales'), absorbedCustomSaleIds);
+    matchDomain('trd_purchases', liveTrd.importRows || [], getRawBucket('trd_purchases'), absorbedCustomImportIds);
+    absorbedCustomImportIds.forEach(impId => {
+      absorbedCustomLandedIds.add(`LC-${impId}`);
+      absorbedCustomGrnIds.add(`GRN-${impId}`);
+    });
+    matchDomain('receipts', recs.receipts || [], cr.receipts || [], absorbedCustomSpineIds);
+    matchDomain('expenses', recs.expenses || [], cr.expenses || [], absorbedCustomSpineIds);
+    matchDomain('settlements', recs.settlements || [], cr.settlements || [], absorbedCustomSpineIds);
+
+    const absorbedTwinCount = absorbedCustomSaleIds.size + absorbedCustomImportIds.size + absorbedCustomSpineIds.size;
+    _trdTwinStateCacheKey = cacheKey;
+    _trdTwinStateCache = {
+      excelCutoffByCo,
+      absorbedCustomSaleIds,
+      absorbedCustomImportIds,
+      absorbedCustomLandedIds,
+      absorbedCustomGrnIds,
+      absorbedCustomSpineIds,
+      absorbedTwinCount,
+      twinDiffRows
+    };
+    return _trdTwinStateCache;
+  }
 
   function computeTradingOperations(opts = {}) {
     const TRADING_ENTITIES = ['Korri Auto', 'Shacman'];
@@ -81920,8 +82182,16 @@
       ? (permittedTrading.includes(activeMatch) ? [activeMatch] : [])
       : permittedTrading.slice();
     const scopeSet = new Set(scopedCompanies);
+    const trdLensObj = typeof seatLens === 'function' ? seatLens(trdUser) : { books: true, expenses: true, partnerSplits: true };
+    const canTrdPartnerSplits = Boolean(opts.ignoreRls || (trdLensObj.books && trdLensObj.partnerSplits));
+    const canTrdBooks = Boolean(opts.ignoreRls || trdLensObj.books);
+    const canTrdOrders = Boolean(opts.ignoreRls || trdLensObj.books || trdLensObj.expenses);
     const q = opts.ignoreSearch ? '' : norm(STATE.search || '');
     const matchQ = (...fields) => !q || fields.some(v => norm(v).includes(q));
+    const twinState = computeTradingDomainTwinState();
+    const filterTwinCustomRows = (arr, absorbedSet) => (absorbedSet && absorbedSet.size)
+      ? (arr || []).filter(r => r && !absorbedSet.has(String(r.id || '').trim()))
+      : (arr || []);
     const liveTrd = (SEED && SEED.industryLive && SEED.industryLive.trading) || null;
     const pickTrd = (key, fallback) => (liveTrd && Array.isArray(liveTrd[key]) && liveTrd[key].length) ? liveTrd[key].slice() : industryDemoRows(fallback);
 
@@ -82039,7 +82309,7 @@
       }
     }
     const rawSalesRows = [];
-    mergeCustomOverSeededRows(baseSalesArr, getIndustryCustomRows('trd_sales')).forEach(rawR => {
+    mergeCustomOverSeededRows(baseSalesArr, filterTwinCustomRows(getIndustryCustomRows('trd_sales'), twinState.absorbedCustomSaleIds)).forEach(rawR => {
       if (!rawR) return;
       const ridUp = String(rawR.id || '').trim().toUpperCase();
       if (ridUp && voidedTrdSalesIds.has(ridUp)) return;
@@ -82201,7 +82471,7 @@
         const rid = String(rr.id || '');
         if (rid && seenTrdRcptIds.has(rid)) return;
         if (rid) seenTrdRcptIds.add(rid);
-        if (rr.voided || rr.voided_at || rr._absorbedSeedTwin || String(rr.source || '').toLowerCase() !== 'app') return;
+        if (rr.voided || rr.voided_at || rr._absorbedSeedTwin || (rid && twinState.absorbedCustomSpineIds.has(rid)) || String(rr.source || '').toLowerCase() !== 'app') return;
         if (offScope && !isOfficialRecord(rr, 'receipts')) return;
         const rCo = canonCompany(rr.company) || String(rr.company || '').trim();
         if (rCo !== 'Shacman' && rCo !== 'Korri Auto') return;
@@ -82254,6 +82524,35 @@
       };
       for (let ri = 0; ri < custRcpts.length; ri++) applyTrdReceiptRow(custRcpts[ri]);
       for (let ri = 0; ri < _trdSeedAppRcptHits.length; ri++) applyTrdReceiptRow(_trdSeedAppRcptHits[ri]);
+    }
+    const rawPromiseRows = canTrdBooks
+      ? _filterVoidedDomainRows('trd_promises', getIndustryCustomRows('trd_promises')).map(p => ({
+          ...p,
+          company: canonCompany(p.company) || String(p.company || '').trim(),
+          customer: trdEffCust(p.customer, canonCompany(p.company) || p.company, String(p.promise_date || p.date || '').slice(0, 10)) || String(p.customer || '').trim(),
+          promise_usd: round2(Number(p.promise_usd || 0))
+        }))
+      : [];
+    if (canTrdBooks && rawPromiseRows.length) {
+      const latestPromByCoCust = new Map();
+      rawPromiseRows.forEach(p => {
+        if (!p || /kept/i.test(String(p.status || ''))) return;
+        const pk = `${canonCompany(p.company)}||${norm(p.customer)}`;
+        if (!latestPromByCoCust.has(pk)) latestPromByCoCust.set(pk, p);
+      });
+      rawReceivableRows.forEach((r, idx) => {
+        if (!r) return;
+        const pk = `${canonCompany(r.company)}||${norm(r.customer)}`;
+        const hitP = latestPromByCoCust.get(pk);
+        if (!hitP) return;
+        rawReceivableRows[idx] = Object.assign({}, r, {
+          promise_date: hitP.promise_date || r.promise_date,
+          promise_usd: Number(hitP.promise_usd || 0),
+          promise_status: hitP.status || 'Active Promise',
+          follow_up_notes: hitP.notes || '',
+          status: (r.advance_usd > 0.005 || r.gross_ar_usd <= 0.005) ? r.status : (hitP.status || 'Active Promise')
+        });
+      });
     }
 
     // 3. Monthly Sales Targets & Chronological Effective-Dated Price Lists / Import Tariffs
@@ -82324,7 +82623,7 @@
       { id: 'LC-SH-2026-016', import_file: 'IMP-SH-2026-016', date: '2026-10-30', company: 'Shacman', freight_usd: 11200, customs_usd: 7400, clearance_usd: 2600, insurance_usd: 1200, total_landed_add: 22400, allocated_usd: 22400, unallocated_usd: 0, basis: 'By Chassis CIF Value', status: '100% Allocated to Units' },
       { id: 'LC-KA-2026-021', import_file: 'IMP-KA-2026-021', date: '2026-10-18', company: 'Korri Auto', freight_usd: 2800, customs_usd: 1820, clearance_usd: 680, insurance_usd: 320, total_landed_add: 5620, allocated_usd: 5620, unallocated_usd: 0, basis: 'By Cubic Meter & Value', status: '100% Allocated to Stock' },
       { id: 'LC-KA-2026-022', import_file: 'IMP-KA-2026-022', date: '2026-10-29', company: 'Korri Auto', freight_usd: 1480, customs_usd: 1050, clearance_usd: 450, insurance_usd: 200, total_landed_add: 3180, allocated_usd: 1980, unallocated_usd: 1200, basis: 'By Line Value (Weighted Avg)', status: '$1,200 Unallocated' }
-    ]), getIndustryCustomRows('trd_landed')).map(rawR => {
+    ]), filterTwinCustomRows(getIndustryCustomRows('trd_landed'), twinState.absorbedCustomLandedIds)).map(rawR => {
       const wp = getIndustryWorkflowPatch('trd_landed', rawR.id);
       return wp ? Object.assign({}, rawR, wp) : rawR;
     }), { applyPatch: false });
@@ -82341,7 +82640,7 @@
       { id: 'IMP-SH-2026-016', date: '2026-10-29', company: 'Shacman', supplier: 'Shaanxi Heavy Duty Automobile Imp & Exp Co.', origin: 'Qingdao Port', container_bl: 'CMAU4410928110 · 4 Tipper Units', ordered_qty: 4, received_qty: 2, backorder_qty: 2, fob_usd: 268000, landed_add_usd: 22400, total_landed_usd: 290400, status: 'Partial Arrival · Backorder' },
       { id: 'IMP-KA-2026-021', date: '2026-10-15', company: 'Korri Auto', supplier: 'Shandong Heavy Tyre & Radial Works', origin: 'Qingdao Port', container_bl: 'OOLU7728192001 · 1x40HC Tyres', ordered_qty: 220, received_qty: 220, backorder_qty: 0, fob_usd: 41800, landed_add_usd: 5620, total_landed_usd: 47420, status: 'Cleared & Costed' },
       { id: 'IMP-KA-2026-022', date: '2026-10-27', company: 'Korri Auto', supplier: 'EuroDiesel Filters & Brake Components GmbH', origin: 'Hamburg / Beirut Port', container_bl: 'HLXU3319084412 · 1x20FT', ordered_qty: 480, received_qty: 390, backorder_qty: 90, fob_usd: 28400, landed_add_usd: 3180, total_landed_usd: 31580, status: 'Pending Landed Alloc' }
-    ]), getIndustryCustomRows('trd_purchases'), 'trd_purchases').map(rawR => {
+    ]), filterTwinCustomRows(getIndustryCustomRows('trd_purchases'), twinState.absorbedCustomImportIds), 'trd_purchases').map(rawR => {
       const wp = getIndustryWorkflowPatch('trd_purchases', rawR.id) || getIndustryWorkflowPatch('trd_imports', rawR.id);
       const rMerged = wp ? Object.assign({}, rawR, wp) : rawR;
       const r = (wp && typeof window !== 'undefined' && window.MFG_CAP) ? window.MFG_CAP.polishRowCopy(rMerged, 'trd_purchases') : rMerged;
@@ -82383,13 +82682,14 @@
     });
 
     // 6. Goods Receipt Notes & Lines (GRNs across 5 warehouses)
-    const rawGrnRows = _filterVoidedDomainRows('trd_grn', pickTrd('grnRows', [
+    // Filter absorbed GRN twins
+    const rawGrnRows = _filterVoidedDomainRows('trd_grn', mergeCustomOverSeededRows(pickTrd('grnRows', [
       { id: 'GRN-SH-2026-041', import_file: 'IMP-SH-2026-014', date: '2026-10-16', company: 'Shacman', warehouse: 'Bonded Yard', supplier: 'Shaanxi Heavy Duty Automobile Imp & Exp Co.', items_desc: '6x Shacman X3000/F3000 Heavy Chassis Units', lines_cnt: 6, qty_received: 6, fob_usd: 384000, landed_cost_usd: 418800, inspection: 'Passed Chassis & VIN Check' },
       { id: 'GRN-SH-2026-042', import_file: 'IMP-SH-2026-015', date: '2026-10-27', company: 'Shacman', warehouse: 'Bchamoun Yard', supplier: 'Weichai Power & Fast Gear OEM Export', items_desc: 'Weichai Engine Assemblies, Injectors & Fast Gearboxes', lines_cnt: 18, qty_received: 112, fob_usd: 64200, landed_cost_usd: 69000, inspection: '28 Backordered · 112 Shelved' },
       { id: 'GRN-SH-2026-043', import_file: 'IMP-SH-2026-016', date: '2026-10-30', company: 'Shacman', warehouse: 'Main Showroom', supplier: 'Shaanxi Heavy Duty Automobile Imp & Exp Co.', items_desc: '2x Shacman F3000 8x4 Heavy Tipper Units', lines_cnt: 2, qty_received: 2, fob_usd: 134000, landed_cost_usd: 145200, inspection: 'In Pre-Delivery Inspection (PDI)' },
       { id: 'GRN-KA-2026-058', import_file: 'IMP-KA-2026-021', date: '2026-10-18', company: 'Korri Auto', warehouse: 'Al Ghazieh', supplier: 'Shandong Heavy Tyre & Radial Works', items_desc: '315/80R22.5 & 12.00R24 Heavy Radial Tyres', lines_cnt: 8, qty_received: 220, fob_usd: 41800, landed_cost_usd: 47420, inspection: 'Passed DOT & Tread QC' },
       { id: 'GRN-KA-2026-059', import_file: 'IMP-KA-2026-022', date: '2026-10-28', company: 'Korri Auto', warehouse: 'Workshop', supplier: 'EuroDiesel Filters & Brake Components GmbH', items_desc: 'Fleetguard Filter Kits, Brake Pads & Air Dryers', lines_cnt: 14, qty_received: 390, fob_usd: 28400, landed_cost_usd: 30380, inspection: '90 Backordered · 390 Shelved' }
-    ]).map(r => {
+    ]), filterTwinCustomRows(getIndustryCustomRows('trd_grn'), twinState.absorbedCustomGrnIds), 'trd_grn').map(r => {
       const b = impBadgeLookup.get(String((r && r.import_file) || '').trim().toUpperCase()) || null;
       return b ? { ...r, freight_badge: b } : r;
     }));
@@ -82455,13 +82755,97 @@
     });
 
     // 10. Stock Movements & Inter-Company Transfers
+    const customTrdMovs = _filterVoidedDomainRows('trd_movements', getIndustryCustomRows('trd_movements'));
     const rawMovementRows = _filterVoidedDomainRows('trd_movements', mergeCustomOverSeededRows(pickTrd('movementRows', [
       { id: 'IC-TRD-2026-011', date: '2026-10-29', company: 'Shacman', type: 'Inter-Company Transfer', from_wh: 'Bchamoun Yard (Shacman)', to_wh: 'Al Ghazieh (Korri Auto)', item_code: '612600081335', item_name: 'Weichai WP12 Injector & Filter Overhaul Pack', qty: 8, unit_cost_usd: 285, total_usd: 2280, status: 'Mirrored IC Transfer' },
       { id: 'IC-TRD-2026-012', date: '2026-10-27', company: 'Korri Auto', type: 'Inter-Company Transfer', from_wh: 'Al Ghazieh (Korri Auto)', to_wh: 'Workshop (Shacman)', item_code: 'TYR-31580R225', item_name: '315/80R22.5 18PR Heavy Radial Tyres (PDI Mount)', qty: 12, unit_cost_usd: 270, total_usd: 3240, status: 'Mirrored IC Transfer' },
       { id: 'MOV-SH-2026-104', date: '2026-10-30', company: 'Shacman', type: 'Warehouse Transfer', from_wh: 'Bonded Yard', to_wh: 'Main Showroom', item_code: 'LZGJLDR44PX019301', item_name: 'Shacman F3000 6x4 Dump Truck 340HP', qty: 1, unit_cost_usd: 69200, total_usd: 69200, status: 'Posted' },
       { id: 'MOV-SH-2026-103', date: '2026-10-28', company: 'Shacman', type: 'Workshop Issue', from_wh: 'Bchamoun Yard', to_wh: 'Workshop Bay 1', item_code: '12JS200T-1701', item_name: 'Fast 12-Speed Synchronizer Assembly', qty: 2, unit_cost_usd: 1120, total_usd: 2240, status: 'Issued to Job' },
       { id: 'MOV-KA-2026-089', date: '2026-10-30', company: 'Korri Auto', type: 'Customer Dispatch', from_wh: 'Al Ghazieh', to_wh: 'Customer Delivery', item_code: 'FLT-LF9009', item_name: 'Fleetguard LF9009 Heavy Filter Service Pack', qty: 40, unit_cost_usd: 48, total_usd: 1920, status: 'Dispatched' }
-    ]), getIndustryCustomRows('trd_movements'), 'trd_movements'));
+    ]), customTrdMovs, 'trd_movements'));
+    customTrdMovs.forEach(mv => {
+      if (!mv || !mv.mirror_company || !mv.item_code) return;
+      const mirId = `${mv.id}-MIR`;
+      if (!rawMovementRows.some(x => x && String(x.id) === mirId)) {
+        rawMovementRows.push({
+          ...mv,
+          id: mirId,
+          company: canonCompany(mv.mirror_company) || mv.mirror_company,
+          status: 'Mirrored IC Receipt',
+          _isMirrorLeg: true
+        });
+      }
+    });
+    const _applyTrdStockDelta = (targetCo, targetWh, itemCode, itemName, deltaQty, unitCost) => {
+      const dq = Number(deltaQty || 0);
+      if (!dq || !itemCode) return;
+      const coCanon = canonCompany(targetCo) || String(targetCo || '').trim();
+      const whLow = String(targetWh || '').trim().toLowerCase();
+      const codeUp = String(itemCode || '').trim().toUpperCase();
+      let idx = rawStockRows.findIndex(k => k && canonCompany(k.company) === coCanon && String(k.code || '').trim().toUpperCase() === codeUp && String(k.warehouse || '').trim().toLowerCase() === whLow);
+      if (idx < 0 && dq < 0) {
+        idx = rawStockRows.findIndex(k => k && canonCompany(k.company) === coCanon && String(k.code || '').trim().toUpperCase() === codeUp);
+      }
+      if (idx >= 0) {
+        const cur = rawStockRows[idx];
+        const nextQty = Math.max(0, round2(Number(cur.on_hand || 0) + dq));
+        const wac = Number(cur.wac_usd || unitCost || 0);
+        const isLow = nextQty <= Number(cur.reorder_min || 0);
+        rawStockRows[idx] = Object.assign({}, cur, {
+          on_hand: nextQty,
+          stock_val_usd: round2(nextQty * wac),
+          is_low: isLow,
+          status: isLow ? 'Reorder Alert' : 'Optimal Stock'
+        });
+      } else if (dq > 0) {
+        const wac = Number(unitCost || 0);
+        rawStockRows.unshift({
+          id: `PRT-${codeUp}-${whLow.replace(/[^a-z0-9]+/g, '').slice(0, 6) || 'WH'}`,
+          code: String(itemCode),
+          name: String(itemName || itemCode),
+          company: coCanon,
+          warehouse: String(targetWh || 'Main Showroom'),
+          category: 'Spare Parts',
+          on_hand: dq,
+          reorder_min: 0,
+          wac_usd: wac,
+          retail_usd: round2(wac * 1.3),
+          stock_val_usd: round2(dq * wac),
+          is_low: false,
+          status: 'Optimal Stock'
+        });
+      }
+    };
+    customTrdMovs.forEach(mv => {
+      if (!mv || mv.voided || mv._scheduleVoided) return;
+      const qMv = Math.max(0, Number(mv.qty || 0));
+      if (!(qMv > 0)) return;
+      const srcCo = canonCompany(mv.company) || String(mv.company || '').trim();
+      _applyTrdStockDelta(srcCo, mv.from_wh, mv.item_code, mv.item_name, -qMv, mv.unit_cost_usd);
+      const isConsumptionMove = /Customer Dispatch|Workshop Issue/i.test(String(mv.type || ''));
+      const isDestWh = !isConsumptionMove && ['Al Ghazieh', 'Bchamoun Yard', 'Main Showroom', 'Bonded Yard', 'Workshop'].includes(String(mv.to_wh || '').trim());
+      if (mv.mirror_company || isDestWh) {
+        const dstCo = mv.mirror_company ? (canonCompany(mv.mirror_company) || mv.mirror_company) : srcCo;
+        _applyTrdStockDelta(dstCo, mv.to_wh, mv.item_code, mv.item_name, qMv, mv.unit_cost_usd);
+      }
+    });
+    rawSalesRows.forEach(sr => {
+      if (!sr || sr.voided || sr.is_gap || sr._absorbedTwin) return;
+      if (String(sr.source || '').toLowerCase() !== 'app' && !isAppRecord(sr)) return;
+      if (!Array.isArray(sr.lines) || !sr.lines.length) return;
+      const sgn = Number(sr.net_usd || 0) < 0 ? 1 : -1;
+      sr.lines.forEach(ln => {
+        if (!ln || ln.kind !== 'part' || !ln.code) return;
+        _applyTrdStockDelta(
+          sr.company,
+          sr.warehouse || 'Al Ghazieh',
+          ln.code,
+          ln.desc,
+          sgn * Math.max(1, Number(ln.qty || 1)),
+          ln.unit_cost_usd
+        );
+      });
+    });
 
     // 11. Parallel Stock & P&L Reconciliation (1,077 Stock Position rows & 268 Monthly P&L rows)
     const rawReconRows = pickTrd('reconRows', [
@@ -82872,10 +83256,6 @@
     const trdFreightRemainingUsd = round2(freightPayableRows.reduce((a, r) => a + r.remaining_usd, 0));
 
     // 13. Trading Phase 2: Partner Commitments (GL 4515), Shareholder SOA, Partner/Sister Loans (GL 1689) & Confirmed Orders / Bill Notes (GL 4659)
-    const trdLensObj = typeof seatLens === 'function' ? seatLens(trdUser) : { books: true, expenses: true, partnerSplits: true };
-    const canTrdPartnerSplits = Boolean(opts.ignoreRls || (trdLensObj.books && trdLensObj.partnerSplits));
-    const canTrdBooks = Boolean(opts.ignoreRls || trdLensObj.books);
-    const canTrdOrders = Boolean(opts.ignoreRls || trdLensObj.books || trdLensObj.expenses);
     const rawPartnerRows = _filterVoidedDomainRows('trd_partners', mergeCustomOverSeededRows(pickTrd('partnerRows', [
       { id: 'PRT-TRD-SH-01', company: 'Shacman', account_code: '45150005', shareholder: 'Demo Shareholder A', share_pct: 23, should_pay_usd: 115000, invested_usd: 145000, share_variance_usd: 30000, settlement_balance_usd: 30000, share_capital_usd: 0, soa_lines: 3, notes: 'Demo equity split' },
       { id: 'PRT-TRD-SH-02', company: 'Shacman', account_code: '45150004', shareholder: 'Demo Shareholder B', share_pct: 25, should_pay_usd: 125000, invested_usd: 115000, share_variance_usd: -10000, settlement_balance_usd: -10000, share_capital_usd: 0, soa_lines: 2, notes: 'Demo equity split' },
@@ -82989,11 +83369,16 @@
       + sisterLoanPayableUsd
     );
 
+    const promiseRows = canTrdBooks
+      ? rawPromiseRows.filter(p => scopeSet.has(p.company) && (!offScope || isOfficialRecord(p, 'trd_promises')) && matchQ(p.id, p.company, p.customer, p.promise_date, p.method, p.status, p.notes))
+      : [];
+
     return {
       scopedCompanies,
       salesRows,
       allSalesRows: rawSalesRows.filter(r => scopeSet.has(r.company)),
       receivableRows,
+      promiseRows,
       targetRows,
       importRows,
       landedRows,
@@ -83014,6 +83399,9 @@
       missingLandedCount,
       openWarrantyCount,
       reorderAlertCount,
+      excelCutoffByCo: twinState.excelCutoffByCo,
+      absorbedTwinCount: twinState.absorbedTwinCount,
+      twinDiffRows: twinState.twinDiffRows,
       summary: {
         totalSalesTtc,
         totalSalesNet,
@@ -83230,6 +83618,7 @@
               ${canTrdSalBooks ? `<button type="button" class="btn cf-liquidity-brief-btn cf-collection-btn" id="indCollectionForecastBtn" data-collection-forecast-open="1" data-cf-source="trd_receivables" aria-expanded="false" data-ui-tip="Open Counterparty Payment-Behavior &amp; Cash-Collection Forecast Studio">${ic('customers')} Collection Forecast</button>` : ''}
               ${exportBtn('trdReceivablesPanel', 'Trading_Receivables_Advances')}
               ${(canTrdSalBooks && canEnterForm('receipt', u)) ? '<button type="button" class="btn btn-primary" data-open-modal="receipt">+ Customer Settlement</button><button type="button" class="btn btn-ghost-bar" data-ind-open-new="trd_receipts">+ Invoice Receipt</button>' : ''}
+              ${(canTrdSalBooks && canEnterDomainForm('trd_promises', u)) ? '<button type="button" class="btn btn-ghost-bar" data-ind-open-new="trd_promises">+ Collection Promise</button>' : ''}
             </div>
           </div>
           <div class="table-wrap">
@@ -83297,6 +83686,51 @@
             </table>
           </div>
         </div>
+        ${canTrdSalBooks ? (() => {
+          const promList = Array.isArray(trd.promiseRows) ? trd.promiseRows : [];
+          return `
+        <div class="panel-card" id="trdPromisesLogPanel" style="margin-top:14px">
+          <div class="panel-head" style="flex-wrap:wrap;gap:8px">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <div class="panel-title">${ic('calendar')} <span>CUSTOMER COLLECTION PROMISE LOG</span> <span data-no-i18n="1">(${fmtNum(promList.length)})</span></div>
+              <span class="ph-sub">Scheduled payment commitments overlaid live onto Open Receivables &amp; Follow-Up status</span>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              ${exportBtn('trdPromisesLogPanel', 'Trading_Collection_Promises')}
+              ${canEnterDomainForm('trd_promises', u) ? '<button type="button" class="btn btn-sm btn-primary" data-ind-open-new="trd_promises">+ Collection Promise</button>' : ''}
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>Promise ID</th>
+                  <th${coStyle}>Entity</th>
+                  <th>Customer</th>
+                  <th>Promised Date</th>
+                  <th class="r">Promised ($)</th>
+                  <th>Method</th>
+                  <th>Status</th>
+                  <th>Follow-Up Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${promList.length ? promList.map(pm => `
+                  <tr class="rrow" data-ind-row-tbl="trd_promises" data-ind-row-id="${esc(pm.id)}" data-ind-row-co="${esc(pm.company)}">
+                    <td class="mono"><strong>${esc(pm.id)}</strong></td>
+                    <td${coStyle}>${coBadge(pm.company)}</td>
+                    <td data-no-i18n="1"><strong>${esc(pm.customer)}</strong></td>
+                    <td class="mono">${esc(fmtDateDMY(pm.promise_date))}</td>
+                    <td class="r mono"><strong>${fmtUSD(pm.promise_usd || 0, 2)}</strong></td>
+                    <td>${esc(pm.method || 'Bank Transfer')}</td>
+                    <td><span class="badge ${/kept/i.test(String(pm.status || '')) ? 'badge-good' : (/broken|escalat/i.test(String(pm.status || '')) ? 'badge-crit' : 'badge-warn')}">${esc(pm.status || 'Active Promise')}</span></td>
+                    <td>${esc(pm.notes || '-')}</td>
+                  </tr>`).join('') : emptyRow(hideCo ? 7 : 8, 'No custom collection promises recorded yet')}
+              </tbody>
+            </table>
+          </div>
+        </div>`;
+        })() : ''}
         ${renderSiblingHubChartsRow({
           id: 'trdArChartsRow',
           panelId: 'trdReceivablesPanel',
@@ -83623,11 +84057,15 @@
                   const isSelSh = activeSoaParty && norm(r.shareholder) === norm(activeSoaParty);
                   const varNum = Number(r.share_variance_usd || 0);
                   const setNum = Number(r.settlement_balance_usd || 0);
+                  const canShStmt = !STATE.kioskLocked && canTrdPrt && canAccessRdlReport('25');
+                  const shActHtml = canShStmt
+                    ? `<span class="raw-leg-stmt-actions no-print"><button type="button" class="raw-leg-act-btn" data-open-trd-sh-stmt="${esc(r.shareholder)}" data-stmt-panel="trdPartnersPanel" data-ui-tip="Open Shareholder GL 4515 Settlement Statement" aria-label="Open Shareholder GL 4515 Settlement Statement">${ic('statements')}</button><button type="button" class="raw-leg-act-btn" data-open-trd-sh-stmt="${esc(r.shareholder)}" data-stmt-print="1" data-stmt-panel="trdPartnersPanel" data-ui-tip="Print / PDF Shareholder GL 4515 SOA" aria-label="Print / PDF Shareholder GL 4515 SOA">${ic('printer')}</button></span>`
+                    : '';
                   return `
                   <tr class="rrow${isSelSh ? ' is-selected' : ''}" data-trd-soa-party="${esc(r.shareholder)}" data-no-ind-inspect="1" style="cursor:pointer" data-ui-tip="Click to filter Shareholder SOA below to ${esc(r.shareholder)}">
                     <td class="mono"><strong>${esc(r.account_code)}</strong></td>
                     <td${coStyleP}>${coBadge(r.company)}</td>
-                    <td data-no-i18n="1"><strong>${esc(r.shareholder)}</strong></td>
+                    <td data-no-i18n="1"><div class="td-party-cell"><strong>${esc(r.shareholder)}</strong>${shActHtml}</div></td>
                     <td class="r mono">${Number(r.share_pct || 0).toFixed(1)}%</td>
                     <td class="r mono">${fmtUSD(r.should_pay_usd, 2)}</td>
                     <td class="r mono good"><strong>${fmtUSD(r.invested_usd, 2)}</strong></td>
@@ -83716,7 +84154,8 @@
                 ${rankedShareholders.slice(0, 6).map(sh => `<button type="button" class="filter-chip ${norm(sh) === norm(activeSoaParty) ? 'active' : ''}" data-trd-soa-party="${esc(sh)}" data-no-i18n="1">${esc(sh)} (${fmtNum(shFreqCounts.get(sh) || 0)})</button>`).join('')}
               </div>
             </div>
-            <div style="display:flex;gap:6px;align-items:center">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              ${activeSoaParty && !STATE.kioskLocked && canTrdPrt && canAccessRdlReport('25') ? `<button type="button" class="btn btn-sm btn-secondary no-print" data-open-trd-sh-stmt="${esc(activeSoaParty)}" data-stmt-print="1" data-stmt-panel="trdPartnerSoaPanel">${ic('printer')} Print Shareholder SOA</button>` : ''}
               ${exportBtn('trdPartnerSoaPanel', 'Trading_Partner_4515_SOA')}
             </div>
           </div>
@@ -83850,7 +84289,7 @@
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               ${searchBox('Search landed voucher, import file, basis...')}
               ${exportBtn('trdLandedPanel', 'Trading_Landed_Cost_Allocations')}
-              ${canEnterForm('expense', u) ? '<button type="button" class="btn btn-primary" data-open-modal="expense">+ Landed Cost Voucher</button>' : ''}
+              ${canEnterDomainForm('trd_purchases', u) ? '<button type="button" class="btn btn-primary" data-ind-open-new="trd_purchases">+ Landed Cost File</button>' : ''}
             </div>
           </div>
           <div class="table-wrap">
@@ -83952,7 +84391,7 @@
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               ${searchBox('Search GRN, warehouse, supplier, items...')}
               ${exportBtn('trdGrnPanel', 'Trading_Goods_Receipts')}
-              ${canEnterForm('warehousestock', u) ? '<button type="button" class="btn btn-primary" data-open-modal="warehousestock">+ Goods Receipt (GRN)</button>' : ''}
+              ${canEnterDomainForm('trd_purchases', u) ? '<button type="button" class="btn btn-primary" data-ind-open-new="trd_purchases">+ Goods Receipt (Import)</button>' : ''}
             </div>
           </div>
           <div class="table-wrap">
@@ -84567,7 +85006,7 @@
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               ${searchBox('Search job ID, chassis VIN, model, technician...')}
               ${exportBtn('trdWarrantyPanel', 'Trading_Workshop_PDI_Warranty')}
-              ${canEnterForm('repair', u) ? '<button type="button" class="btn btn-primary" data-open-modal="repair">+ PDI / Warranty Job</button>' : ''}
+              ${canEnterDomainForm('trd_warranty', u) ? '<button type="button" class="btn btn-primary" data-ind-open-new="trd_warranty">+ PDI / Warranty Job</button>' : ''}
             </div>
           </div>
           ${warDrawerBarHtml}
@@ -84810,7 +85249,7 @@
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               ${searchBox('Search transfer ID, SKU code, warehouse...')}
               ${exportBtn('trdMovementsPanel', 'Trading_Stock_Movements_IC')}
-              ${canEnterForm('warehousestock', u) ? '<button type="button" class="btn btn-primary" data-open-modal="warehousestock">+ Stock Transfer</button>' : ''}
+              ${canEnterDomainForm('trd_movements', u) ? '<button type="button" class="btn btn-primary" data-ind-open-new="trd_movements">+ Stock Transfer</button>' : ''}
             </div>
           </div>
           <div class="table-wrap">
@@ -84832,7 +85271,7 @@
               </thead>
               <tbody>
                 ${shownMov.length ? shownMov.map(r => `
-                  <tr class="rrow">
+                  <tr class="rrow" data-ind-row-tbl="trd_movements" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                     <td class="mono"><strong>${esc(r.id)}</strong></td>
                     <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
@@ -84955,6 +85394,50 @@
             : { mode: 'group', groupKey: 'domain', valKey: 'rows_checked', allowZero: true, fmt: 'count', color: 'blue', title: 'Verified Records by Reconciliation Domain (Rows)', sub: 'Parallel stock position and ledger parity row counts' },
           right: { mode: 'group', groupKey: 'period', valKey: 'rows_checked', allowZero: true, fmt: 'count', color: 'green', title: 'Verified Records by Reconciliation Period (Rows)', sub: 'Row-level reconciliation coverage across legacy comparison windows' }
         })}
+        ${canTrdStkBooks ? `
+          <div class="panel-card" id="trdReconTwinPanel" style="margin-top:14px">
+            <div class="panel-head" style="flex-wrap:wrap;gap:8px">
+              <div class="panel-title">${ic('trd_recon')} <span>STAGE B DUAL-ENTRY VOUCHER TWIN-MATCHING</span> <span data-no-i18n="1">(${fmtNum(trd.absorbedTwinCount || 0)} ABSORBED)</span></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <span class="badge badge-info"><span>Shacman Excel Cutoff:</span> <span data-no-i18n="1">${esc((trd.excelCutoffByCo && trd.excelCutoffByCo.Shacman) || 'None')}</span></span>
+                <span class="badge badge-info"><span>Korri Auto Excel Cutoff:</span> <span data-no-i18n="1">${esc((trd.excelCutoffByCo && trd.excelCutoffByCo['Korri Auto']) || 'None')}</span></span>
+                <span class="badge ${(trd.twinDiffRows && trd.twinDiffRows.length) ? 'badge-warn' : 'badge-good'}">${(trd.twinDiffRows && trd.twinDiffRows.length) ? `<span data-no-i18n="1">${fmtNum(trd.twinDiffRows.length)}</span> <span>Voucher Variance(s)</span>` : '<span>0 Voucher Variances</span>'}</span>
+              </div>
+            </div>
+            ${(trd.twinDiffRows && trd.twinDiffRows.length) ? `
+              <div class="table-wrap">
+                <table class="ledger-table">
+                  <thead>
+                    <tr>
+                      <th>Domain</th>
+                      <th>Entity</th>
+                      <th>Voucher Key</th>
+                      <th>Workbook Seed ID</th>
+                      <th>Absorbed App ID</th>
+                      <th class="r">Workbook Amount ($)</th>
+                      <th class="r">App Entry Amount ($)</th>
+                      <th class="r">Variance ($)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${trd.twinDiffRows.map(d => `
+                      <tr>
+                        <td class="mono">${esc(d.domain)}</td>
+                        <td>${coBadge(d.company)}</td>
+                        <td class="mono"><strong>${esc(d.voucher_key)}</strong></td>
+                        <td class="mono">${esc(d.seed_id)}</td>
+                        <td class="mono">${esc(d.app_id)}</td>
+                        <td class="r mono">${fmtUSD(d.seed_usd, 2)}</td>
+                        <td class="r mono">${fmtUSD(d.app_usd, 2)}</td>
+                        <td class="r mono warn"><strong>${fmtUSD(d.variance_usd, 2)}</strong></td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            ` : `<div style="padding:10px 14px;font-size:12px;color:var(--muted)">Every in-app invoice, import shipment, expense, receipt, and supplier settlement entered before entity cutoff or bearing a matching workbook voucher reference is automatically deduplicated against the workbook ledger without double-counting.</div>`}
+          </div>
+        ` : ''}
       `;
     }
 
@@ -96085,11 +96568,13 @@
     };
 
     // Effective rows of a shared table: seed rows with the app's edits and voids applied by id, then app-keyed rows.
+    const trdTwinSpineIds = ind === 'Automotive & Heavy Trading' ? computeTradingDomainTwinState().absorbedCustomSpineIds : null;
     const customByKey = key => {
       const over = new Map();
       const app = [];
       ((STATE.customRecords && STATE.customRecords[key]) || []).forEach(c => {
-        if (!c) return;
+        if (!c || c._absorbedSeedTwin) return;
+        if (trdTwinSpineIds && isAppRecord(c) && trdTwinSpineIds.has(String(c.id || ''))) return;
         if (isAppRecord(c)) { if (!c.voided) app.push(c); } else over.set(String(c.id), c);
       });
       return { over, app };
@@ -98260,14 +98745,18 @@
       let editsPayload = withoutTillOwnedEdits(getIndustryRowEditStore());
       const _syncLens = typeof seatLens === 'function' ? seatLens() : { books: false, partnerSplits: false };
       const _canSyncPartnerBuckets = Boolean(_syncLens.books && _syncLens.partnerSplits);
+      const _canSyncBooksBuckets = Boolean(_syncLens.books);
       const _PARTNER_SYNC_BKTS = new Set(['hld_partners', 'hld_partners_dir', 'trd_partners', 'trd_partner_soa']);
-      if (!isOwner() || !_canSyncPartnerBuckets) {
+      const _BOOKS_SYNC_BKTS = new Set(['trd_promises']);
+      const _BOOKS_EDIT_RE = /::PRM-TRD-|trd_promises|Collection Promise/i;
+      if (!isOwner() || !_canSyncPartnerBuckets || !_canSyncBooksBuckets) {
         const nextCustom = {};
         Object.keys(customPayload || {}).forEach(bucket => {
           const arr = customPayload[bucket];
           if (!Array.isArray(arr)) return;
           const bLow = String(bucket || '').trim().toLowerCase();
           if (!_canSyncPartnerBuckets && _PARTNER_SYNC_BKTS.has(bLow)) return;
+          if (!_canSyncBooksBuckets && _BOOKS_SYNC_BKTS.has(bLow)) return;
           const kept = arr.filter(r => {
             if (!r || typeof r !== 'object') return false;
             const pid = String(r.id || r.code || '').trim();
@@ -98288,6 +98777,7 @@
         Object.keys(editsPayload || {}).forEach(ek => {
           const entry = editsPayload[ek];
           if (!_canSyncPartnerBuckets && /::(?:PRT-TRD-|SOA-TRD-)|trd_partners|trd_partner_soa|hld_partners|Shareholders Cap Table|Partner SOA/i.test(String(ek))) return;
+          if (!_canSyncBooksBuckets && _BOOKS_EDIT_RE.test(String(ek))) return;
           if (forceEditSet.has(ek)) {
             nextEdits[ek] = entry;
             return;
@@ -98306,6 +98796,7 @@
           if (!x) return false;
           const bLow = String(x.bucket || '').trim().toLowerCase();
           if (!_canSyncPartnerBuckets && _PARTNER_SYNC_BKTS.has(bLow)) return false;
+          if (!_canSyncBooksBuckets && _BOOKS_SYNC_BKTS.has(bLow)) return false;
           if (forceRowSet.has(`${x.bucket}::${x.row_id}`)) return true;
           if (!isOwner()) {
             const indNm = _inferIndBucketName(x.bucket, x);
@@ -98317,6 +98808,7 @@
         });
         sentEdits = sentEdits.filter(k => {
           if (!_canSyncPartnerBuckets && /::(?:PRT-TRD-|SOA-TRD-)|trd_partners|trd_partner_soa|hld_partners|Shareholders Cap Table|Partner SOA/i.test(String(k))) return false;
+          if (!_canSyncBooksBuckets && _BOOKS_EDIT_RE.test(String(k))) return false;
           if (forceEditSet.has(k)) return true;
           if (!isOwner()) {
             const indNm = _inferEditKeyIndustry(k, null);
@@ -98743,6 +99235,9 @@
     if (typeof _scopedGlViewCache !== 'undefined' && _scopedGlViewCache) _scopedGlViewCache.clear();
     if (typeof _officialMfgGlCache !== 'undefined' && _officialMfgGlCache) _officialMfgGlCache.clear();
     _officialLookupSig = '';
+    _trdTwinStateCacheKey = '';
+    _trdTwinStateCache = null;
+    if (typeof _filterRecordsWeakCache !== 'undefined') _filterRecordsWeakCache = new WeakMap();
     if (typeof _customAlertEvalCache !== 'undefined' && _customAlertEvalCache instanceof Map) _customAlertEvalCache.clear();
     if (typeof _sentinelRawItemsCache !== 'undefined' && _sentinelRawItemsCache instanceof Map) _sentinelRawItemsCache.clear();
     _liveSentinelCache = null;
@@ -101314,10 +101809,13 @@
     'Automotive & Heavy Trading': [
       { key: 'trd_sales', label: 'Sales Invoice', title: 'New Commercial Vehicle / Parts Tax Invoice', matchViews: ['trd_sales'] },
       { key: 'trd_receipts', label: 'Invoice Receipt', title: 'New Trading Customer Invoice Receipt', matchViews: ['trd_receivables'] },
+      { key: 'trd_promises', label: 'Collection Promise', title: 'New Customer Collection Promise & Follow-Up', matchViews: [] },
       { key: 'trd_targets', label: 'Price List & Tariff', title: 'New Chronological Showroom Price List & Import Tariff', matchViews: ['trd_targets'] },
       { key: 'trd_purchases', label: 'Import & Landed File', title: 'New Import Container & Landed Cost File', matchViews: ['trd_purchases', 'trd_landed', 'trd_grn'] },
-      { key: 'trd_trucks', label: 'Showroom VIN Unit', title: 'New Serialized Heavy Truck / Showroom VIN Unit', matchViews: ['trd_trucks', 'trd_warranty'] },
-      { key: 'trd_stock', label: 'Spare Part SKU', title: 'New Multi-Warehouse Spare Part SKU', matchViews: ['trd_stock', 'trd_movements', 'trd_recon'] }
+      { key: 'trd_trucks', label: 'Showroom VIN Unit', title: 'New Serialized Heavy Truck / Showroom VIN Unit', matchViews: ['trd_trucks'] },
+      { key: 'trd_warranty', label: 'PDI & Warranty', title: 'New PDI Inspection & Warranty Service Job', matchViews: ['trd_warranty'] },
+      { key: 'trd_stock', label: 'Spare Part SKU', title: 'New Multi-Warehouse Spare Part SKU', matchViews: ['trd_stock', 'trd_recon'] },
+      { key: 'trd_movements', label: 'Stock Movement', title: 'New Multi-Warehouse Stock Movement & Transfer', matchViews: ['trd_movements'] }
     ],
     'Real Estate & Property': [
       { key: 're_leases', label: 'Lease Contract', title: 'New Commercial / Residential Lease Contract', matchViews: ['re_leases', 're_properties', 're_valuations', 're_ownership'] },
@@ -101346,8 +101844,8 @@
       { id: 'dom_ops', icon: 'hsp_stock', label: 'Resort Stock & Utilities', formKeys: ['hsp_stock', 'hsp_energy'] }
     ],
     'Automotive & Heavy Trading': [
-      { id: 'dom_commercial', icon: 'trd_sales', label: 'Invoicing & Imports', formKeys: ['trd_sales', 'trd_receipts', 'trd_targets', 'trd_purchases'] },
-      { id: 'dom_ops', icon: 'trd_trucks', label: 'Showroom & Parts', formKeys: ['trd_trucks', 'trd_stock'] }
+      { id: 'dom_commercial', icon: 'trd_sales', label: 'Invoicing & Imports', formKeys: ['trd_sales', 'trd_receipts', 'trd_promises', 'trd_targets', 'trd_purchases'] },
+      { id: 'dom_ops', icon: 'trd_trucks', label: 'Showroom & Parts', formKeys: ['trd_trucks', 'trd_warranty', 'trd_stock', 'trd_movements'] }
     ],
     'Real Estate & Property': [
       { id: 'dom_commercial', icon: 're_leases', label: 'Leases, Rent & Sales', formKeys: ['re_leases', 're_invoicing', 're_receipts', 're_sales'] },
@@ -101422,8 +101920,8 @@
     hld_interactions: ['holding', 'sisterExternalLegs'], hld_partners: ['holding', 'partnerAgreements'], hld_loans: ['holding', 'facilitySchedules'],
     hsp_revenue: ['hospitality', 'venueRows'], hsp_pos: ['hospitality', 'posRows'], hsp_memberships: ['hospitality', 'membershipRows'],
     hsp_tariffs: ['hospitality', 'tariffRows'], hsp_stock: ['hospitality', 'stockRows'], hsp_energy: ['hospitality', 'energyRows'],
-    trd_sales: ['trading', 'salesRows'], trd_receipts: ['trading', 'receivableRows'], trd_targets: ['trading', 'targetRows'],
-    trd_purchases: ['trading', 'importRows'], trd_trucks: ['trading', 'serialUnits'], trd_stock: ['trading', 'stockRows'],
+    trd_sales: ['trading', 'salesRows'], trd_receipts: ['trading', 'receivableRows'], trd_promises: ['trading', 'promiseRows'], trd_targets: ['trading', 'targetRows'],
+    trd_purchases: ['trading', 'importRows'], trd_trucks: ['trading', 'serialUnits'], trd_warranty: ['trading', 'warrantyRows'], trd_stock: ['trading', 'stockRows'], trd_movements: ['trading', 'movementRows'],
     re_leases: ['realestate', 'leases'], re_invoicing: ['realestate', 'invoices'], re_receipts: ['realestate', 'receipts'],
     re_sales: ['realestate', 'sales'], re_units: ['realestate', 'units'], re_workorders: ['realestate', 'workorders'],
     ins_policies: ['insurance', 'policies'], ins_billing: ['insurance', 'billing'], ins_remittances: ['insurance', 'remittances'],
@@ -101562,6 +102060,7 @@
     if (!spec) return canEnterAny(u);
     const lens = seatLens(u);
     if (spec.key === 'trd_receipts') return Boolean(lens.books) && canEnterForm('receipt', u);
+    if (spec.key === 'trd_promises') return Boolean(lens.books) && canEnterAny(u);
     if (spec.key === 'hld_extended') return Boolean(lens.books) && canEnterForm('external', u);
     if (spec.key === 'hld_partners') return Boolean(lens.books && lens.partnerSplits) && canEnterAny(u);
     if (['re_receipts', 'ins_billing', 'ins_remittances', 'hld_interactions', 'hld_loans'].includes(spec.key)) {
@@ -102517,6 +103016,7 @@
         ${fldWrap('Realized Period Sales ($)', `<input type="number" id="ide_actual_ttc" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(prefill.actual_ttc != null ? prefill.actual_ttc : '0')}">`)}
       `;
     } else if (spec.key === 'trd_sales') {
+      const trdOpsS = typeof computeTradingOperations === 'function' ? computeTradingOperations({ ignoreSearch: true, ignoreBookScope: true }) : { serialUnits: [], stockRows: [] };
       const custs = freqRankCandidates('customer', ['Bdeir Contracting & Earthworks', 'Levant Quarry & Transit SAL', 'Mediterranean Haulage Group', 'South Coast Auto Fleet', 'Al-Ghazieh Commercial Garage']);
       const defCat = normTradingTariffCat(prefill.category || (/Korri/i.test(defCo) ? 'Spare Parts & Tyres' : 'Heavy Truck Sale'));
       const defDate = prefill.date || today;
@@ -102524,24 +103024,57 @@
       const initTrdHit = lookupActiveTradingTariff(defCo, defCat, defDate);
       const defNet = prefill.net_usd != null ? prefill.net_usd : round2(defQty * initTrdHit.unit_net_usd);
       const defCost = prefill.cost_usd != null ? prefill.cost_usd : round2(defQty * initTrdHit.unit_cost_usd);
-      datalistsHtml = `<datalist id="dl_ide_trd_custs">${custs.map(x => `<option value="${esc(x)}"></option>`).join('')}</datalist>`;
+      const defVatFlag = (prefill.vat_flag && /0%|commercial|exempt/i.test(String(prefill.vat_flag))) || (prefill.official === false && !(Number(prefill.vat_usd || 0) > 0)) ? '0% Commercial' : '11% Official VAT';
+      const defPayTerm = /^cash$/i.test(String(prefill.payment_term || '')) ? 'Cash' : 'Credit';
+      const vinLineCands = freqRankCandidates('equipment', (trdOpsS.serialUnits || []).filter(u => u && u.status !== 'Sold & Delivered').map(u => u.chassis_vin || u.vin).filter(Boolean));
+      const skuLineCands = freqRankCandidates('product', (trdOpsS.stockRows || []).map(k => k && k.code).filter(Boolean));
+      datalistsHtml = `
+        <datalist id="dl_ide_trd_custs">${custs.map(x => `<option value="${esc(x)}"></option>`).join('')}</datalist>
+        <datalist id="dl_ide_trd_line_codes">${vinLineCands.concat(skuLineCands).map(x => `<option value="${esc(x)}"></option>`).join('')}</datalist>
+      `;
       fieldsHtml = `
         ${fldWrap('Trading Entity *', coSelectHtml)}
         ${fldWrap('Invoice # *', `<input type="text" id="ide_id" class="mono" ${idLockAttr} value="${esc(prefill.id || 'INV-TRD-' + String(Math.floor(100 + Math.random() * 899)))}">`)}
         ${fldWrap('Physical Invoice Book', `<input type="text" id="ide_book" class="mono" style="${inpStyle}" value="${esc(prefill.book || 'BK-SH-2026-01')}">`)}
         ${fldWrap('Invoice Date *', `<input type="date" id="ide_date" style="${inpStyle}" value="${esc(defDate)}">`)}
         ${fldWrap('Customer *', `<input type="text" id="ide_customer" list="dl_ide_trd_custs" style="${inpStyle}" value="${esc(prefill.customer || custs[0] || '')}">`)}
-        ${fldWrap('Sale Category', `<select id="ide_category" data-plain-options="1" style="${inpStyle}"><option value="Heavy Truck Sale" ${defCat === 'Heavy Truck Sale' ? 'selected' : ''}>Heavy Truck Sale</option><option value="Spare Parts & Tyres" ${defCat === 'Spare Parts & Tyres' ? 'selected' : ''}>Spare Parts & Tyres</option><option value="Lubricants & Hydraulics" ${defCat === 'Lubricants & Hydraulics' ? 'selected' : ''}>Lubricants & Hydraulics</option></select>`)}
+        ${fldWrap('Sale Category', `<select id="ide_category" data-plain-options="1" style="${inpStyle}"><option value="Heavy Truck Sale" ${defCat === 'Heavy Truck Sale' ? 'selected' : ''}>Heavy Truck Sale</option><option value="Spare Parts & Tyres" ${defCat === 'Spare Parts & Tyres' ? 'selected' : ''}>Spare Parts &amp; Tyres</option><option value="Lubricants & Hydraulics" ${defCat === 'Lubricants & Hydraulics' ? 'selected' : ''}>Lubricants &amp; Hydraulics</option></select>`)}
+        ${fldWrap('Tax & Book Scope', `<select id="ide_vat_flag" data-plain-options="1" style="${inpStyle}"><option value="11% Official VAT" ${defVatFlag === '11% Official VAT' ? 'selected' : ''}>11% Official VAT</option><option value="0% Commercial" ${defVatFlag === '0% Commercial' ? 'selected' : ''}>0% Commercial</option></select>`)}
+        ${fldWrap('Payment Terms', `<select id="ide_payment_term" data-plain-options="1" style="${inpStyle}"><option value="Credit" ${defPayTerm === 'Credit' ? 'selected' : ''}>Credit (Open AR)</option><option value="Cash" ${defPayTerm === 'Cash' ? 'selected' : ''}>Cash (Immediate)</option></select>`)}
+        ${fldWrap('Voucher / Tax Seq #', `<input type="text" id="ide_voucher_ref" class="mono" style="${inpStyle}" value="${esc(prefill.voucher_ref || prefill.tax_seq || '')}" placeholder="Optional voucher ref for dual-entry match">`)}
         ${fldWrap('Vehicle Model / Part Description *', `<input type="text" id="ide_item" style="${inpStyle}" value="${esc(prefill.item || (/Korri/i.test(defCo) ? 'Weichai OEMInjector & Clutch Kit' : 'Shacman F3000 6x4 Dump Truck 340HP'))}">`)}
         ${fldWrap('Serial Chassis VIN / Warehouse Ref', `<input type="text" id="ide_chassis" class="mono" style="${inpStyle}" value="${esc(prefill.chassis || (/Korri/i.test(defCo) ? 'WH-AL-GHAZIEH' : 'LZGJLDR41PX019301'))}">`, 'ISO 3779 17-char VIN (no I/O/Q) locks Qty = 1')}
         ${fldWrap('Quantity *', `<input type="number" id="ide_qty" class="mono" step="1" min="1" style="${inpStyle}" value="${esc(defQty)}">`)}
         ${fldWrap('Net Sale Amount ($) *', `<input type="number" id="ide_net" class="mono" step="0.01" style="${inpStyle}" value="${esc(defNet)}">`, `<span id="ideRateSourceHint">${esc(initTrdHit.isFallback ? 'Baseline rate (' + initTrdHit.scheduleId + ' · ' + fmtUSD(initTrdHit.unit_net_usd, 0) + '/u)' : 'Chrono Price List ' + initTrdHit.scheduleId + ' (' + fmtUSD(initTrdHit.unit_net_usd, 0) + '/u)')}</span><span class="ide-net-crnote-hint">Use negative (-) for credit notes</span>`)}
-        ${fldWrap('Official 11% VAT ($)', `<input type="text" id="ide_vat" class="mono" readonly style="${roStyle}" value="$9,295.00">`)}
+        ${fldWrap('VAT Amount ($)', `<input type="text" id="ide_vat" class="mono" readonly style="${roStyle}" value="$9,295.00">`)}
         ${fldWrap('Total Invoice Amount ($)', `<input type="text" id="ide_tot" class="mono" readonly style="${roStyle}" value="$93,795.00">`)}
         ${domainNearCopyAmtJumpHtml()}
         ${fldWrap('Capitalized Landed Cost ($) *', `<input type="number" id="ide_cost" class="mono" step="0.01" style="${inpStyle}" value="${esc(defCost)}">`)}
         ${fldWrap('Realized Gross Margin', `<input type="text" id="ide_margin" class="mono" readonly style="${roStyle}" value="$24,595.00 (26.2%)">`)}
-        <div class="trd-ar-preview-card" id="ideTrdArPreviewCard">
+        <div class="trd-lines-box span-full" id="ideTrdSalesLinesBox" data-prop-full="1">
+          <div class="trd-lines-hdr">
+            <span class="trd-lines-title">Multi-SKU / VIN Invoice Lines (Optional)</span>
+            <button type="button" class="btn btn-sm btn-outline-bar" id="ideAddTrdSaleLineBtn">${ic('plus')} <span>+ Add Invoice Line</span></button>
+          </div>
+          <div class="trd-lines-hint" id="ideTrdSalesLinesHint">Add 1 or more SKU / VIN lines to itemize mixed vehicles &amp; spare parts, or leave empty to enter totals directly.</div>
+          <div class="trd-lines-tbl-wrap" id="ideTrdSalesLinesTblWrap" hidden>
+            <table class="trd-lines-tbl">
+              <thead>
+                <tr>
+                  <th>Type</th>
+                  <th>SKU / VIN</th>
+                  <th>Description</th>
+                  <th>Qty</th>
+                  <th>Unit Net ($)</th>
+                  <th>Unit Cost ($)</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="ideTrdSalesLinesBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="trd-ar-preview-card span-full" id="ideTrdArPreviewCard" data-prop-full="1">
           <div class="trd-ar-preview-hdr">
             <span class="trd-ar-preview-title">Customer Open AR Impact</span>
             <span class="trd-ar-preview-cust" id="ideTrdArPreviewCust" data-no-i18n="1">${esc(prefill.customer || custs[0] || '')}</span>
@@ -102630,8 +103163,16 @@
         ${fldWrap('Received Qty *', `<input type="number" id="ide_rec_qty" class="mono" step="1" min="0" style="${inpStyle}" value="${esc(prefill.received_qty != null ? prefill.received_qty : defOrd)}">`)}
         ${fldWrap('Freight Basis (Incoterm) *', `<select id="ide_incoterm" data-plain-options="1" style="${inpStyle}">${incoOpts.map(o => `<option value="${o.v}" ${defInco === o.v ? 'selected' : ''}>${esc(o.l)}</option>`).join('')}</select>`, `<span id="ideIncotermHint">${esc(defIncoHint)}</span>`)}
         ${fldWrap('Supplier Contract Cost ($) *', `<input type="number" id="ide_fob" class="mono" step="0.01" min="${trdFobMinAttr}" style="${inpStyle}" value="${esc(defFob)}">`, `<span id="ideRateSourceHint">${esc(initImpHit.isFallback ? 'Baseline rate (' + initImpHit.scheduleId + ' · ' + fmtUSD(initImpHit.fob_unit_usd, 0) + '/u)' : 'Chrono Tariff ' + initImpHit.scheduleId + ' (' + fmtUSD(initImpHit.fob_unit_usd, 0) + '/u)')}</span>`)}
-        ${fldWrap('Freight, Customs & Clearance ($)', `<input type="number" id="ide_landed_add" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(defAdd)}">`)}
+        ${fldWrap('Receiving Warehouse', `<select id="ide_wh" data-plain-options="1" style="${inpStyle}">${['Bonded Yard', 'Al Ghazieh', 'Bchamoun Yard', 'Main Showroom', 'Workshop'].map(w => `<option value="${esc(w)}" ${(prefill.warehouse || 'Bonded Yard') === w ? 'selected' : ''}>${esc(w)}</option>`).join('')}</select>`)}
+        ${fldWrap('Items / Models Summary', `<input type="text" id="ide_items_desc" style="${inpStyle}" value="${esc(prefill.items_desc || '')}" placeholder="e.g. 2x Shacman F3000 8x4 or Filters">`)}
+        ${fldWrap('Sea / Inland Freight ($)', `<input type="number" id="ide_freight_usd" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(prefill.freight_usd != null ? prefill.freight_usd : '')}" placeholder="Optional split leg">`)}
+        ${fldWrap('Customs Duty ($)', `<input type="number" id="ide_customs_usd" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(prefill.customs_usd != null ? prefill.customs_usd : '')}" placeholder="Optional split leg">`)}
+        ${fldWrap('Port Clearance ($)', `<input type="number" id="ide_clearance_usd" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(prefill.clearance_usd != null ? prefill.clearance_usd : '')}" placeholder="Optional split leg">`)}
+        ${fldWrap('Marine Insurance ($)', `<input type="number" id="ide_insurance_usd" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(prefill.insurance_usd != null ? prefill.insurance_usd : '')}" placeholder="Optional split leg">`)}
+        ${fldWrap('Freight, Customs & Clearance ($)', `<input type="number" id="ide_landed_add" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(defAdd)}">`, 'Auto-summed when split legs entered above')}
         ${fldWrap('Clearing / Freight Agent', `<input type="text" id="ide_freight_vendor" ${trdFrtLockAttr} value="${esc(prefill.freight_vendor || '')}" placeholder="Optional 3rd-party forwarder or broker">`, 'Separates freight/customs AP from OEM factory AP')}
+        ${fldWrap('Expected Due / Release Date', `<input type="date" id="ide_due_date" style="${inpStyle}" value="${esc(prefill.due_date || '')}">`)}
+        ${fldWrap('Supplier / Customs Ref #', `<input type="text" id="ide_voucher_ref" class="mono" style="${inpStyle}" value="${esc(prefill.voucher_ref || '')}" placeholder="Optional supplier/customs voucher #">`)}
         ${fldWrap('Total Capitalized Landed ($)', `<input type="text" id="ide_tot_landed" class="mono" readonly style="${roStyle}" value="$53,400.00">`)}
       `;
     } else if (spec.key === 'trd_trucks') {
@@ -102663,6 +103204,83 @@
         ${fldWrap('Weighted Avg Cost ($ WAC) *', `<input type="number" id="ide_wac" class="mono" step="0.01" min="0.01" style="${inpStyle}" value="${esc(prefill.wac_usd != null ? prefill.wac_usd : '340')}">`)}
         ${fldWrap('Counter Retail Price ($) *', `<input type="number" id="ide_retail" class="mono" step="0.01" min="0.01" style="${inpStyle}" value="${esc(prefill.retail_usd != null ? prefill.retail_usd : '465')}">`)}
         ${fldWrap('Total Stock Value ($)', `<input type="text" id="ide_val" class="mono" readonly style="${roStyle}" value="$6,800.00">`)}
+      `;
+    } else if (spec.key === 'trd_warranty') {
+      const trdOpsW = typeof computeTradingOperations === 'function' ? computeTradingOperations({ ignoreSearch: true, ignoreBookScope: true }) : { serialUnits: [] };
+      const vinCands = freqRankCandidates('equipment', (trdOpsW.serialUnits || []).map(u => u && (u.chassis_vin || u.vin)).filter(Boolean));
+      const defVin = String(prefill.chassis_vin || prefill.vin || vinCands[0] || 'LZGJLDR44PX019301').toUpperCase();
+      const matchedUnit = (trdOpsW.serialUnits || []).find(u => u && String(u.chassis_vin || u.vin || '').toUpperCase() === defVin);
+      const defModel = prefill.model || (matchedUnit && matchedUnit.model) || 'Shacman X3000 6x4 Tractor Head 430HP';
+      const defJobType = prefill.job_type || 'Pre-Delivery Inspection (PDI)';
+      const defBay = prefill.bay || (/Korri/i.test(defCo) ? 'Al-Ghazieh Service Bay' : 'Workshop Bay 1');
+      const defWarStatus = prefill.status || 'Open PDI';
+      const defParts = prefill.parts_cost_usd != null ? Number(prefill.parts_cost_usd) : 0;
+      const defLabor = prefill.labor_usd != null ? Number(prefill.labor_usd) : 0;
+      const defRec = prefill.claim_recovery_usd != null ? Number(prefill.claim_recovery_usd) : round2(defParts + defLabor);
+      datalistsHtml = `<datalist id="dl_ide_trd_war_vins">${vinCands.map(v => `<option value="${esc(v)}"></option>`).join('')}</datalist>`;
+      fieldsHtml = `
+        ${fldWrap('Trading Entity *', coSelectHtml)}
+        ${fldWrap('Job / Claim ID *', `<input type="text" id="ide_id" class="mono" ${idLockAttr} value="${esc(prefill.id || 'WAR-TRD-' + String(Math.floor(100 + Math.random() * 899)))}">`)}
+        ${fldWrap('Service Date *', `<input type="date" id="ide_date" style="${inpStyle}" value="${esc(prefill.date || today)}">`)}
+        ${fldWrap('Chassis / VIN *', `<input type="text" id="ide_vin" list="dl_ide_trd_war_vins" class="mono" maxlength="17" style="${inpStyle}" value="${esc(defVin)}" placeholder="17-char ISO 3779 VIN">`, 'ISO 3779 VIN guard (no I/O/Q); matches Showroom Chassis')}
+        ${fldWrap('Vehicle / Equipment Model *', `<input type="text" id="ide_model" style="${inpStyle}" value="${esc(defModel)}" placeholder="Model or equipment description">`)}
+        ${fldWrap('Job Type *', `<select id="ide_job_type" data-plain-options="1" style="${inpStyle}"><option value="Pre-Delivery Inspection (PDI)" ${/PDI/i.test(defJobType) ? 'selected' : ''}>Pre-Delivery Inspection (PDI)</option><option value="OEM Warranty Claim" ${/Warranty/i.test(defJobType) ? 'selected' : ''}>OEM Warranty Claim</option><option value="Scheduled Service" ${/Service/i.test(defJobType) ? 'selected' : ''}>Scheduled Service</option><option value="Customer Workshop Job" ${/Customer/i.test(defJobType) ? 'selected' : ''}>Customer Workshop Job</option></select>`)}
+        ${fldWrap('Service Bay', `<select id="ide_bay" data-plain-options="1" style="${inpStyle}"><option value="Workshop Bay 1" ${defBay === 'Workshop Bay 1' ? 'selected' : ''}>Workshop Bay 1</option><option value="Workshop Bay 2" ${defBay === 'Workshop Bay 2' ? 'selected' : ''}>Workshop Bay 2</option><option value="Bchamoun Service Pit" ${defBay === 'Bchamoun Service Pit' ? 'selected' : ''}>Bchamoun Service Pit</option><option value="Al-Ghazieh Service Bay" ${defBay === 'Al-Ghazieh Service Bay' ? 'selected' : ''}>Al-Ghazieh Service Bay</option></select>`)}
+        ${fldWrap('Technician *', `<input type="text" id="ide_tech" style="${inpStyle}" value="${esc(prefill.technician || '')}" placeholder="Lead workshop technician">`)}
+        ${fldWrap('Parts Cost ($)', `<input type="number" id="ide_parts_cost" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(defParts)}">`)}
+        ${fldWrap('Bay Labor ($)', `<input type="number" id="ide_labor_usd" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(defLabor)}">`)}
+        ${fldWrap('Claim Recovery / Billed ($)', `<input type="number" id="ide_claim_usd" class="mono" step="0.01" min="0" style="${inpStyle}" data-user-edited="${isEditMode && prefill.claim_recovery_usd != null && Math.abs(defRec - round2(defParts + defLabor)) > 0.005 ? '1' : ''}" value="${esc(defRec)}">`)}
+        ${fldWrap('Job Status *', `<select id="ide_status" data-plain-options="1" style="${inpStyle}"><option value="Open PDI" ${defWarStatus === 'Open PDI' ? 'selected' : ''}>Open PDI</option><option value="Open Claim" ${defWarStatus === 'Open Claim' ? 'selected' : ''}>Open Claim</option><option value="Completed" ${defWarStatus === 'Completed' ? 'selected' : ''}>Completed</option></select>`)}
+        ${fldWrap('Inspection & Repair Notes', `<input type="text" id="ide_notes" style="${inpStyle}" value="${esc(prefill.notes || '')}" placeholder="Fault code, replaced parts, or PDI checklist findings">`)}
+      `;
+    } else if (spec.key === 'trd_movements') {
+      const trdOpsM = typeof computeTradingOperations === 'function' ? computeTradingOperations({ ignoreSearch: true, ignoreBookScope: true }) : { stockRows: [] };
+      const whsM = ['Al Ghazieh', 'Bchamoun Yard', 'Main Showroom', 'Bonded Yard', 'Workshop'];
+      const whsToM = whsM.concat(['Workshop Bay', 'Customer Delivery']);
+      const defMoveType = prefill.type || 'Warehouse Transfer';
+      const defFromWh = prefill.from_wh || (/Korri/i.test(defCo) ? 'Al Ghazieh' : 'Bchamoun Yard');
+      const defToWh = prefill.to_wh || (defFromWh === 'Main Showroom' ? 'Workshop' : 'Main Showroom');
+      const skuCands = freqRankCandidates('product', (trdOpsM.stockRows || []).map(k => k && (k.code || k.id)).filter(Boolean));
+      const defSku = String(prefill.item_code || skuCands[0] || 'FLT-LF9009').trim();
+      const hitSku = (trdOpsM.stockRows || []).find(k => k && String(k.code || '').toUpperCase() === defSku.toUpperCase());
+      const defDesc = prefill.item_name || (hitSku && hitSku.name) || 'Fleetguard Heavy Filter Service Pack';
+      const defUnitWac = prefill.unit_cost_usd != null ? Number(prefill.unit_cost_usd) : Number((hitSku && hitSku.wac_usd) || 48);
+      const defMovQty = prefill.qty != null ? Number(prefill.qty) || 1 : 1;
+      datalistsHtml = `<datalist id="dl_ide_trd_mov_skus">${skuCands.map(s => `<option value="${esc(s)}"></option>`).join('')}</datalist>`;
+      fieldsHtml = `
+        ${fldWrap('Source Entity *', coSelectHtml)}
+        ${fldWrap('Movement ID *', `<input type="text" id="ide_id" class="mono" ${idLockAttr} value="${esc(prefill.id || 'MOV-TRD-' + String(Math.floor(100 + Math.random() * 899)))}">`)}
+        ${fldWrap('Movement Date *', `<input type="date" id="ide_date" style="${inpStyle}" value="${esc(prefill.date || today)}">`)}
+        ${fldWrap('Movement Type *', `<select id="ide_move_type" data-plain-options="1" style="${inpStyle}"><option value="Warehouse Transfer" ${defMoveType === 'Warehouse Transfer' ? 'selected' : ''}>Warehouse Transfer</option><option value="Inter-Company Transfer" ${/Inter-Company/i.test(defMoveType) ? 'selected' : ''}>Inter-Company Transfer (Shacman / Korri Auto)</option><option value="Showroom Allocation" ${defMoveType === 'Showroom Allocation' ? 'selected' : ''}>Showroom Allocation</option><option value="Workshop Issue" ${defMoveType === 'Workshop Issue' ? 'selected' : ''}>Workshop Issue</option><option value="Customer Dispatch" ${defMoveType === 'Customer Dispatch' ? 'selected' : ''}>Customer Dispatch</option></select>`)}
+        ${fldWrap('From Warehouse *', `<select id="ide_from_wh" data-plain-options="1" style="${inpStyle}">${whsM.map(w => `<option value="${esc(w)}" ${defFromWh === w ? 'selected' : ''}>${esc(w)}</option>`).join('')}</select>`)}
+        ${fldWrap('To Warehouse *', `<select id="ide_to_wh" data-plain-options="1" style="${inpStyle}">${whsToM.map(w => `<option value="${esc(w)}" ${defToWh === w ? 'selected' : ''}>${esc(w)}</option>`).join('')}</select>`)}
+        ${fldWrap('OEM Part Code / SKU *', `<input type="text" id="ide_sku" list="dl_ide_trd_mov_skus" class="mono" style="${inpStyle}" value="${esc(defSku)}" placeholder="Part SKU or Chassis VIN">`)}
+        ${fldWrap('Part / Item Description *', `<input type="text" id="ide_item_name" style="${inpStyle}" value="${esc(defDesc)}">`)}
+        ${fldWrap('Transfer Quantity *', `<input type="number" id="ide_qty" class="mono" step="1" min="1" style="${inpStyle}" value="${esc(defMovQty)}">`)}
+        ${fldWrap('Unit WAC Cost ($) *', `<input type="number" id="ide_unit_cost" class="mono" step="0.01" min="0" style="${inpStyle}" value="${esc(defUnitWac)}">`)}
+        ${fldWrap('Total Movement Value ($)', `<input type="text" id="ide_tot_val" class="mono" readonly style="${roStyle}" value="${esc(fmtUSD(round2(defMovQty * defUnitWac), 2))}">`)}
+        ${fldWrap('Slip / Internal Reference', `<input type="text" id="ide_ref" style="${inpStyle}" value="${esc(prefill.ref || prefill.reference || '')}" placeholder="Optional warehouse transfer voucher #">`)}
+      `;
+    } else if (spec.key === 'trd_promises') {
+      const trdOpsP = typeof computeTradingOperations === 'function' ? computeTradingOperations({ ignoreSearch: true, ignoreRls: true }) : { receivableRows: [] };
+      const pCusts = freqRankCandidates('customer', []
+        .concat((trdOpsP.receivableRows || []).map(r => r && r.customer))
+        .concat(['Bdeir Contracting & Earthworks', 'Levant Quarry & Transit SAL', 'Mediterranean Haulage Group', 'South Coast Auto Fleet', 'Al-Ghazieh Commercial Garage']));
+      const defPCust = prefill.customer || pCusts[0] || '';
+      const defPromDate = prefill.promise_date || (typeof addDaysISO === 'function' ? addDaysISO(today, 7) : today);
+      const defPMethod = prefill.method || 'Bank Transfer';
+      const defPStatus = prefill.status || 'Active Promise';
+      datalistsHtml = `<datalist id="dl_ide_trd_prom_custs">${pCusts.map(x => `<option value="${esc(x)}"></option>`).join('')}</datalist>`;
+      fieldsHtml = `
+        ${fldWrap('Trading Entity *', coSelectHtml)}
+        ${fldWrap('Promise ID *', `<input type="text" id="ide_id" class="mono" ${idLockAttr} value="${esc(prefill.id || 'PRM-TRD-' + String(Math.floor(100 + Math.random() * 899)))}">`)}
+        ${fldWrap('Customer *', `<input type="text" id="ide_customer" list="dl_ide_trd_prom_custs" style="${inpStyle}" value="${esc(defPCust)}" placeholder="Select or type customer...">`)}
+        ${fldWrap('Promised Payment Date *', `<input type="date" id="ide_promise_date" style="${inpStyle}" value="${esc(defPromDate)}">`)}
+        ${fldWrap('Promised Amount ($) *', `<input type="number" id="ide_promise_usd" class="mono" step="0.01" min="0.01" style="${inpStyle}" value="${esc(prefill.promise_usd != null ? prefill.promise_usd : '')}" placeholder="0.00">`)}
+        ${fldWrap('Expected Settlement Channel', `<select id="ide_method" data-plain-options="1" style="${inpStyle}"><option value="Bank Transfer" ${defPMethod === 'Bank Transfer' ? 'selected' : ''}>Bank Transfer</option><option value="Cash USD" ${defPMethod === 'Cash USD' ? 'selected' : ''}>Cash USD</option><option value="Cheque" ${defPMethod === 'Cheque' ? 'selected' : ''}>Cheque</option><option value="Sister Offset" ${defPMethod === 'Sister Offset' ? 'selected' : ''}>Sister Offset</option></select>`)}
+        ${fldWrap('Follow-Up Status *', `<select id="ide_status" data-plain-options="1" style="${inpStyle}"><option value="Active Promise" ${defPStatus === 'Active Promise' ? 'selected' : ''}>Active Promise</option><option value="Due This Week" ${defPStatus === 'Due This Week' ? 'selected' : ''}>Due This Week</option><option value="Partial" ${defPStatus === 'Partial' ? 'selected' : ''}>Partial</option><option value="Kept" ${defPStatus === 'Kept' ? 'selected' : ''}>Kept</option><option value="Broken / Escalated" ${/Broken|Escalat/i.test(defPStatus) ? 'selected' : ''}>Broken / Escalated</option></select>`)}
+        ${fldWrap('Collector Follow-Up Notes', `<input type="text" id="ide_notes" style="${inpStyle}" value="${esc(prefill.notes || '')}" placeholder="Contact person, cheque #, or instalment split note">`)}
+        <div id="ideArContextStrip" class="att-contract-strip" hidden style="grid-column:1/-1;margin-top:4px"></div>
       `;
     } else if (spec.key === 'hsp_tariffs') {
       const tiers = ['VIP Beach Cabana', 'Beach Chalet & Cabana', 'Villa & Pool Cabana', 'Sunset Cabana & Jetty', 'Private Cellar & Lounge VIP', 'Penthouse Suite & Ballroom', 'Deluxe Family Chalet', 'Executive Duplex Chalet', 'Beach Cabana & Day Pass', 'Executive Penthouse & Suite'];
@@ -103503,6 +104121,7 @@
           return false;
         }
       } else if (spec.key === 'trd_sales') {
+        const saleLines = Array.isArray(modal._trdSaleLines) ? modal._trdSaleLines : [];
         let vin = strVal('ide_chassis');
         const vinValidator = window.MFG_SMART_SCAN && window.MFG_SMART_SCAN.validateAndDisambiguateVin17;
         const vRes = vinValidator ? vinValidator(vin, { fromScan: false }) : null;
@@ -103510,17 +104129,27 @@
           $('ide_chassis').value = vRes.ioqSanitized;
           vin = vRes.ioqSanitized;
           showMsg('ISO 3779 Guard: Replaced prohibited letter(s) I/O/Q with 1/0 in 17-character VIN.', false);
-        } else if (vRes && vRes.isVin17 && !vRes.checkDigitValid && vRes.enforcesMod11Wmi) {
+        } else if (!saleLines.length && vRes && vRes.isVin17 && !vRes.checkDigitValid && vRes.enforcesMod11Wmi) {
           showMsg(vRes.summaryText, false);
         }
-        const isSerialVin = vin.length >= 6 && !/^(parts|wh-)/i.test(vin);
-        if ($('ide_qty')) $('ide_qty').readOnly = Boolean(vRes && vRes.isVin17);
-        if (isSerialVin && $('ide_qty') && numVal('ide_qty') !== 1) {
-          $('ide_qty').value = '1';
-          showMsg('Serial VIN Rule Active: Serialized Vehicle VIN enforces Qty = 1.', false);
+        if (saleLines.length > 0) {
+          if ($('ide_qty')) $('ide_qty').readOnly = true;
+          if ($('ide_net')) $('ide_net').readOnly = true;
+          if ($('ide_cost')) $('ide_cost').readOnly = true;
+        } else {
+          const isSerialVin = vin.length >= 6 && !/^(parts|wh-)/i.test(vin);
+          if ($('ide_qty')) $('ide_qty').readOnly = Boolean(vRes && vRes.isVin17);
+          if ($('ide_net')) $('ide_net').readOnly = false;
+          if ($('ide_cost')) $('ide_cost').readOnly = false;
+          if (isSerialVin && $('ide_qty') && numVal('ide_qty') !== 1) {
+            $('ide_qty').value = '1';
+            showMsg('Serial VIN Rule Active: Serialized Vehicle VIN enforces Qty = 1.', false);
+          }
         }
         const net = numVal('ide_net');
-        const vat = round2(net * 0.11);
+        const vatFlagNow = strVal('ide_vat_flag') || '11% Official VAT';
+        const isZeroVatTrd = /0%|commercial|exempt/i.test(vatFlagNow);
+        const vat = isZeroVatTrd ? 0 : round2(net * 0.11);
         const tot = round2(net + vat);
         const cost = numVal('ide_cost');
         const mUsd = round2(tot - cost);
@@ -103534,7 +104163,7 @@
           customer: trdCustName,
           netUsd: net,
           ttcUsd: tot,
-          paymentTerm: (isEditMode && prefill && prefill.payment_term) ? prefill.payment_term : 'Credit',
+          paymentTerm: strVal('ide_payment_term') || 'Credit',
           editRow: isEditMode ? prefill : null,
           date: strVal('ide_date') || today
         });
@@ -103600,6 +104229,17 @@
           showMsg(`ISO 3779 VIN Length: ${rawVin.length}/17 characters entered.`, false);
         }
       } else if (spec.key === 'trd_purchases') {
+        const legIds = ['ide_freight_usd', 'ide_customs_usd', 'ide_clearance_usd', 'ide_insurance_usd'];
+        const hasAnyLeg = legIds.some(fid => strVal(fid) !== '');
+        const addEl = $('ide_landed_add');
+        if (hasAnyLeg && addEl) {
+          const splitSum = round2(legIds.reduce((a, fid) => a + Math.max(0, numVal(fid)), 0));
+          addEl.value = String(splitSum);
+          addEl.readOnly = true;
+          addEl.dataset.userEdited = '1';
+        } else if (addEl) {
+          addEl.readOnly = false;
+        }
         const icNow = strVal('ide_incoterm') || 'FOB';
         const icHintEl = $('ideIncotermHint');
         if (icHintEl) {
@@ -103614,6 +104254,47 @@
         if ($('ide_tot_landed')) $('ide_tot_landed').value = fmtUSD(round2(numVal('ide_fob') + numVal('ide_landed_add')), 2);
       } else if (spec.key === 'trd_stock') {
         if ($('ide_val')) $('ide_val').value = fmtUSD(round2(numVal('ide_on_hand') * numVal('ide_wac')), 2);
+      } else if (spec.key === 'trd_warranty') {
+        const recEl = $('ide_claim_usd');
+        if (recEl && recEl.dataset.userEdited !== '1') {
+          recEl.value = String(round2(Math.max(0, numVal('ide_parts_cost')) + Math.max(0, numVal('ide_labor_usd'))));
+        }
+        const rawVin = strVal('ide_vin').toUpperCase();
+        const cleanVin = rawVin.replace(/[-\s]/g, '');
+        if (rawVin && !/^[A-HJ-NPR-Z0-9]{8,17}$/.test(cleanVin)) {
+          showMsg('ISO 3779 VIN Guard: Enter a valid 8-17 character Chassis / VIN (alphanumeric, no I, O, or Q).', true);
+          return false;
+        }
+      } else if (spec.key === 'trd_movements') {
+        const mvType = strVal('ide_move_type');
+        const fWh = strVal('ide_from_wh');
+        const tWh = strVal('ide_to_wh');
+        const qtyM = Math.max(1, Math.round(numVal('ide_qty') || 1));
+        const unitM = Math.max(0, numVal('ide_unit_cost'));
+        if ($('ide_tot_val')) $('ide_tot_val').value = fmtUSD(round2(qtyM * unitM), 2);
+        if ((mvType === 'Warehouse Transfer' || mvType === 'Showroom Allocation') && fWh && fWh === tWh) {
+          showMsg('Warehouse Transfer Guard: From Warehouse and To Warehouse must be distinct.', true);
+          return false;
+        }
+      } else if (spec.key === 'trd_promises') {
+        const pCust = strVal('ide_customer');
+        const pCo = strVal('ide_company') || defCo;
+        if (!pCust) {
+          syncIdeArContextStrip('');
+        } else {
+          const pProf = getLiveCustomerArAndAdvanceProfile(pCust, pCo);
+          const openAr = round2(pProf.openArUsd || 0);
+          syncIdeArContextStrip(`
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong data-no-i18n="1">${esc(pCust)}</strong>
+              ${openAr > 0.005 ? `<button type="button" class="att-preset-pill" data-ide-quickfill="ide_promise_usd" data-val="${openAr.toFixed(2)}"><span>Use Full Open AR</span><span data-no-i18n="1"> (${fmtUSD(openAr, 2)})</span></button>` : '<span class="badge badge-muted"><span>No Open AR Balance</span></span>'}
+            </div>
+            <div class="att-contract-metrics">
+              <span><small>Current Gross AR</small><b data-no-i18n="1">${fmtUSD(openAr, 2)}</b></span>
+              <span><small>Promised Amount</small><b data-no-i18n="1">${fmtUSD(Math.max(0, numVal('ide_promise_usd')), 2)}</b></span>
+            </div>
+          `, openAr > 0.005 ? '' : 'is-advance');
+        }
       } else if (spec.key === 'hsp_tariffs') {
         const sd = strVal('ide_start_date');
         const ed = strVal('ide_end_date');
@@ -103892,7 +104573,125 @@
       });
       syncTrdChronoBounds();
     } else if (spec.key === 'trd_sales') {
+      modal._trdSaleLines = Array.isArray(prefill.lines) ? JSON.parse(JSON.stringify(prefill.lines)) : [];
+      const trdOpsSL = typeof computeTradingOperations === 'function' ? computeTradingOperations({ ignoreSearch: true, ignoreBookScope: true }) : { serialUnits: [], stockRows: [] };
+      const syncTrdSaleLinesTotals = () => {
+        const lines = modal._trdSaleLines || [];
+        const wrap = $('ideTrdSalesLinesTblWrap');
+        const hint = $('ideTrdSalesLinesHint');
+        if (wrap) wrap.hidden = lines.length === 0;
+        if (hint) hint.hidden = lines.length > 0;
+        if (lines.length > 0) {
+          const sumQ = lines.reduce((a, l) => a + Math.max(1, Math.round(Number(l.qty || 1))), 0);
+          const sumN = round2(lines.reduce((a, l) => a + (Math.max(1, Math.round(Number(l.qty || 1))) * Number(l.unit_net_usd || 0)), 0));
+          const sumC = round2(lines.reduce((a, l) => a + (Math.max(1, Math.round(Number(l.qty || 1))) * Number(l.unit_cost_usd || 0)), 0));
+          if ($('ide_qty')) $('ide_qty').value = String(sumQ);
+          if ($('ide_net')) $('ide_net').value = String(sumN);
+          if ($('ide_cost')) $('ide_cost').value = String(sumC);
+          if ($('ide_item')) $('ide_item').value = lines.map(l => `${l.qty || 1}x ${l.desc || l.code || 'Item'}`).join(' + ').slice(0, 140);
+          const vinCodes = lines.filter(l => l.kind === 'vin' && l.code).map(l => l.code);
+          if ($('ide_chassis')) $('ide_chassis').value = vinCodes.length ? vinCodes.join(', ') : (lines[0] && lines[0].code ? lines[0].code : 'PARTS-MULTI');
+        }
+        recalcLive();
+      };
+      const renderTrdSaleLines = () => {
+        const tbody = $('ideTrdSalesLinesBody');
+        if (!tbody) return;
+        const lines = modal._trdSaleLines || [];
+        tbody.innerHTML = lines.map((ln, idx) => `
+          <tr class="trd-line-row" data-trd-line-idx="${idx}">
+            <td><select class="trd-line-inp" data-trd-line-f="kind"><option value="part" ${ln.kind === 'part' ? 'selected' : ''}>Part SKU</option><option value="vin" ${ln.kind === 'vin' ? 'selected' : ''}>VIN</option></select></td>
+            <td><input type="text" class="trd-line-inp mono" list="dl_ide_trd_line_codes" data-trd-line-f="code" value="${esc(ln.code || '')}" placeholder="SKU or VIN"></td>
+            <td><input type="text" class="trd-line-inp" data-trd-line-f="desc" value="${esc(ln.desc || '')}" placeholder="Description"></td>
+            <td><input type="number" class="trd-line-inp mono" min="1" step="1" data-trd-line-f="qty" value="${esc(ln.kind === 'vin' ? 1 : (ln.qty || 1))}" ${ln.kind === 'vin' ? 'readonly' : ''}></td>
+            <td><input type="number" class="trd-line-inp mono" step="0.01" data-trd-line-f="unit_net_usd" value="${esc(ln.unit_net_usd || 0)}"></td>
+            <td><input type="number" class="trd-line-inp mono" step="0.01" data-trd-line-f="unit_cost_usd" value="${esc(ln.unit_cost_usd || 0)}"></td>
+            <td><button type="button" class="btn btn-sm btn-ghost-bar" data-trd-line-del="${idx}" aria-label="Remove line">×</button></td>
+          </tr>`).join('');
+        syncTrdSaleLinesTotals();
+      };
+      if ($('ideAddTrdSaleLineBtn')) {
+        $('ideAddTrdSaleLineBtn').addEventListener('click', () => {
+          const defSku = (trdOpsSL.stockRows || [])[0];
+          modal._trdSaleLines.push({
+            kind: 'part',
+            code: defSku ? (defSku.code || '') : '',
+            desc: defSku ? (defSku.name || '') : '',
+            qty: 1,
+            unit_net_usd: defSku ? Number(defSku.retail_usd || 0) : 0,
+            unit_cost_usd: defSku ? Number(defSku.wac_usd || 0) : 0
+          });
+          modal._domDirty = true;
+          renderTrdSaleLines();
+        });
+      }
+      const linesBox = $('ideTrdSalesLinesBox');
+      if (linesBox) {
+        linesBox.addEventListener('click', ev => {
+          const delBtn = ev.target && ev.target.closest ? ev.target.closest('[data-trd-line-del]') : null;
+          if (!delBtn) return;
+          const idx = Number(delBtn.getAttribute('data-trd-line-del'));
+          if (Number.isInteger(idx) && idx >= 0 && idx < modal._trdSaleLines.length) {
+            modal._trdSaleLines.splice(idx, 1);
+            modal._domDirty = true;
+            renderTrdSaleLines();
+          }
+        });
+        const onLineEdit = ev => {
+          const inp = ev.target && ev.target.closest ? ev.target.closest('[data-trd-line-f]') : null;
+          const tr = inp && inp.closest ? inp.closest('[data-trd-line-idx]') : null;
+          if (!inp || !tr) return;
+          const idx = Number(tr.getAttribute('data-trd-line-idx'));
+          const ln = modal._trdSaleLines[idx];
+          if (!ln) return;
+          const fld = inp.getAttribute('data-trd-line-f');
+          if (fld === 'kind') {
+            ln.kind = inp.value === 'vin' ? 'vin' : 'part';
+            if (ln.kind === 'vin') ln.qty = 1;
+            renderTrdSaleLines();
+            return;
+          }
+          if (fld === 'code') {
+            ln.code = String(inp.value || '').trim();
+            const codeUp = ln.code.toUpperCase();
+            const uHit = (trdOpsSL.serialUnits || []).find(u => u && String(u.chassis_vin || u.vin || '').toUpperCase() === codeUp);
+            if (uHit) {
+              ln.kind = 'vin';
+              ln.qty = 1;
+              ln.desc = uHit.model || ln.desc;
+              ln.unit_net_usd = Number(uHit.list_price_usd || 0);
+              ln.unit_cost_usd = Number(uHit.landed_cost_usd || 0);
+              renderTrdSaleLines();
+              return;
+            }
+            const sHit = (trdOpsSL.stockRows || []).find(k => k && String(k.code || '').toUpperCase() === codeUp);
+            if (sHit) {
+              ln.kind = 'part';
+              ln.desc = sHit.name || ln.desc;
+              ln.unit_net_usd = Number(sHit.retail_usd || 0);
+              ln.unit_cost_usd = Number(sHit.wac_usd || 0);
+              renderTrdSaleLines();
+              return;
+            }
+          } else if (fld === 'qty') {
+            ln.qty = ln.kind === 'vin' ? 1 : Math.max(1, Math.round(Number(inp.value || 1) || 1));
+          } else if (fld === 'unit_net_usd' || fld === 'unit_cost_usd') {
+            ln[fld] = Number(inp.value || 0) || 0;
+          } else {
+            ln[fld] = inp.value;
+          }
+          syncTrdSaleLinesTotals();
+        };
+        linesBox.addEventListener('change', onLineEdit);
+        linesBox.addEventListener('input', onLineEdit);
+      }
+      if (modal._trdSaleLines.length > 0) renderTrdSaleLines();
+
       const syncTrdSaleTariff = ev => {
+        if (Array.isArray(modal._trdSaleLines) && modal._trdSaleLines.length > 0) {
+          recalcLive();
+          return;
+        }
         const hit = lookupActiveTradingTariff(strVal('ide_company'), strVal('ide_category'), strVal('ide_date') || today);
         const qty = Math.max(1, Math.round(numVal('ide_qty') || 1));
         const curNet = numVal('ide_net');
@@ -103911,6 +104710,21 @@
         const el = $(fid);
         if (el) el.addEventListener('change', syncTrdSaleTariff);
       });
+      if ($('ide_book_scope')) {
+        $('ide_book_scope').addEventListener('change', () => {
+          $('ide_book_scope').dataset.userEdited = '1';
+        });
+      }
+      if ($('ide_vat_flag')) {
+        $('ide_vat_flag').addEventListener('change', () => {
+          const bsEl = $('ide_book_scope');
+          if (bsEl && bsEl.dataset.userEdited !== '1') bsEl.value = 'auto';
+          recalcLive();
+        });
+      }
+      if ($('ide_payment_term')) {
+        $('ide_payment_term').addEventListener('change', recalcLive);
+      }
     } else if (spec.key === 'trd_purchases') {
       const syncTrdImportTariff = () => {
         if (prefill && prefill._stmt16Prefill) {
@@ -103966,6 +104780,49 @@
           else ev.target.dataset.userEdited = '1';
         });
       }
+    } else if (spec.key === 'trd_warranty') {
+      if ($('ide_vin')) {
+        const syncWarVinModel = () => {
+          const vUp = strVal('ide_vin').toUpperCase();
+          const opsW = typeof computeTradingOperations === 'function' ? computeTradingOperations({ ignoreSearch: true, ignoreBookScope: true }) : { serialUnits: [] };
+          const hitU = (opsW.serialUnits || []).find(u => u && String(u.chassis_vin || u.vin || '').toUpperCase() === vUp);
+          if (hitU && hitU.model && $('ide_model')) $('ide_model').value = hitU.model;
+          recalcLive();
+        };
+        $('ide_vin').addEventListener('input', syncWarVinModel);
+        $('ide_vin').addEventListener('change', syncWarVinModel);
+      }
+      if ($('ide_claim_usd')) {
+        $('ide_claim_usd').addEventListener('input', ev => {
+          if (ev.isTrusted) ev.target.dataset.userEdited = String(ev.target.value || '').trim() ? '1' : '';
+        });
+      }
+    } else if (spec.key === 'trd_movements') {
+      if ($('ide_sku')) {
+        const syncMovSku = () => {
+          const sUp = strVal('ide_sku').toUpperCase();
+          const opsM = typeof computeTradingOperations === 'function' ? computeTradingOperations({ ignoreSearch: true, ignoreBookScope: true }) : { stockRows: [], serialUnits: [] };
+          const hitP = (opsM.stockRows || []).find(k => k && String(k.code || '').toUpperCase() === sUp);
+          if (hitP) {
+            if ($('ide_item_name')) $('ide_item_name').value = hitP.name || '';
+            if ($('ide_unit_cost')) $('ide_unit_cost').value = String(hitP.wac_usd || 0);
+          } else {
+            const hitU = (opsM.serialUnits || []).find(u => u && String(u.chassis_vin || '').toUpperCase() === sUp);
+            if (hitU) {
+              if ($('ide_item_name')) $('ide_item_name').value = hitU.model || '';
+              if ($('ide_unit_cost')) $('ide_unit_cost').value = String(hitU.landed_cost_usd || 0);
+            }
+          }
+          recalcLive();
+        };
+        $('ide_sku').addEventListener('input', syncMovSku);
+        $('ide_sku').addEventListener('change', syncMovSku);
+      }
+    } else if (spec.key === 'trd_promises') {
+      ['ide_company', 'ide_customer'].forEach(fid => {
+        const el = $(fid);
+        if (el) el.addEventListener('change', recalcLive);
+      });
     } else if (spec.key === 'hsp_tariffs') {
       const syncHspChronoBounds = () => {
         if (isEditMode) return;
@@ -104400,7 +105257,7 @@
           return;
         }
       }
-      const voucherIdeFld = ['ide_cashier', 'ide_producer', 'ide_staff', 'ide_employee', 'ide_driver'].find(id => $(id) && isVoucherRefNotPersonName(strVal(id)));
+      const voucherIdeFld = ['ide_cashier', 'ide_producer', 'ide_staff', 'ide_employee', 'ide_driver', 'ide_tech'].find(id => $(id) && isVoucherRefNotPersonName(strVal(id)));
       if (voucherIdeFld) {
         try { $(voucherIdeFld).focus({ preventScroll: false }); } catch (_) {}
         showMsg(VOUCHER_REF_AS_PERSON_MSG, true);
@@ -104950,24 +105807,38 @@
         if (ks.split) cState = ks.split.cState;
         saveScheduleAndReprice('trd_targets', tgtRec, cState, ks.split ? ks.split.oldWindow : existingSelf);
       } else if (spec.key === 'trd_sales') {
+        const saleLines = Array.isArray(modal._trdSaleLines) ? modal._trdSaleLines.map(l => ({
+          kind: l.kind === 'vin' ? 'vin' : 'part',
+          code: String(l.code || '').trim(),
+          desc: String(l.desc || '').trim(),
+          qty: l.kind === 'vin' ? 1 : Math.max(1, Math.round(Number(l.qty || 1))),
+          unit_net_usd: round2(Number(l.unit_net_usd || 0)),
+          unit_cost_usd: round2(Number(l.unit_cost_usd || 0))
+        })) : [];
         const net = numVal('ide_net');
         if (Math.abs(net) < 0.01) { showMsg('Net Sale Amount ($) cannot be zero (use negative for credit notes).', true); return; }
-        const vat = round2(net * 0.11);
+        const vatFlagSaved = strVal('ide_vat_flag') || '11% Official VAT';
+        const isZeroVatSaved = /0%|commercial|exempt/i.test(vatFlagSaved);
+        const vat = isZeroVatSaved ? 0 : round2(net * 0.11);
         const tot = round2(net + vat);
         const cost = numVal('ide_cost');
         if (net > 0 && cost < 0) { showMsg('Capitalized Landed Cost ($) cannot be negative on a positive sale.', true); return; }
         if (net < 0 && cost > 0) { showMsg('Capitalized Landed Cost ($) cannot be positive on a credit note (enter 0 or a negative reversal).', true); return; }
         const vin = strVal('ide_chassis') || 'WH-SHOWROOM';
-        const qty = (vin.length >= 6 && !/^(parts|wh-)/i.test(vin)) ? 1 : Math.max(1, Math.round(numVal('ide_qty')));
+        const qty = saleLines.length
+          ? saleLines.reduce((a, l) => a + Math.max(1, Number(l.qty || 1)), 0)
+          : ((vin.length >= 6 && !/^(parts|wh-)/i.test(vin)) ? 1 : Math.max(1, Math.round(numVal('ide_qty'))));
         const preservedSeq = (isEditMode && prefill && prefill.seq != null && prefill.seq !== '') ? prefill.seq : 99;
-        const preservedTerm = (isEditMode && prefill && prefill.payment_term) ? prefill.payment_term : 'Credit';
-        addIndustryCustomRow('trd_sales', {
+        const payTermSaved = strVal('ide_payment_term') || ((isEditMode && prefill && prefill.payment_term) ? prefill.payment_term : 'Credit');
+        const voucherRefSaved = strVal('ide_voucher_ref');
+        const custSaved = strVal('ide_customer') || 'Commercial Customer';
+        const saleObj = {
           id: recId,
           book: strVal('ide_book') || 'BK-SH-2026-01',
           seq: preservedSeq,
           date: strVal('ide_date') || today,
           company: co,
-          customer: strVal('ide_customer') || 'Commercial Customer',
+          customer: custSaved,
           category: strVal('ide_category') || 'Heavy Truck Sale',
           item: strVal('ide_item') || 'Commercial Unit',
           chassis: vin,
@@ -104976,11 +105847,30 @@
           vat_usd: vat,
           ttc_usd: tot,
           cost_usd: cost,
-          payment_term: preservedTerm,
-          vat_flag: '11% Official VAT',
+          payment_term: payTermSaved,
+          vat_flag: vatFlagSaved,
+          source: (isEditMode && prefill && prefill.source != null) ? prefill.source : 'app',
+          voucher_ref: voucherRefSaved,
+          lines: saleLines,
+          ...(ideOfficialVal === undefined ? { official: null } : {}),
           book_status: net < 0 ? 'Credit Note · Entered via Smart Register' : 'Entered via Smart Register',
           ...domNearCopyLink
-        });
+        };
+        addIndustryCustomRow('trd_sales', saleObj);
+        if (net > 0 && typeof saveIndustryWorkflowPatch === 'function') {
+          const soldVinSet = new Set();
+          saleLines.filter(l => l.kind === 'vin' && l.code).forEach(l => soldVinSet.add(l.code.toUpperCase()));
+          if (!saleLines.length && vin && vin.length >= 8 && !/^(parts|wh-)/i.test(vin)) soldVinSet.add(vin.toUpperCase());
+          if (soldVinSet.size > 0) {
+            const trdOpsNow = computeTradingOperations({ ignoreSearch: true, ignoreBookScope: true });
+            (trdOpsNow.serialUnits || []).forEach(u => {
+              const uVin = String((u && (u.chassis_vin || u.vin)) || '').trim().toUpperCase();
+              if (uVin && soldVinSet.has(uVin)) {
+                saveIndustryWorkflowPatch('trd_trucks', u.id, { status: 'Sold & Delivered', buyer: custSaved, sold_invoice_id: recId });
+              }
+            });
+          }
+        }
       } else if (spec.key === 'trd_receipts') {
         const customer = strVal('ide_customer');
         if (!customer) { showMsg('Customer is required.', true); return; }
@@ -105098,11 +105988,22 @@
         const ord = Math.max(1, Math.round(numVal('ide_ord_qty')));
         const rec = Math.min(ord, Math.max(0, Math.round(numVal('ide_rec_qty'))));
         const fob = numVal('ide_fob');
-        const add = numVal('ide_landed_add');
+        const frtLeg = Math.max(0, round2(numVal('ide_freight_usd')));
+        const cusLeg = Math.max(0, round2(numVal('ide_customs_usd')));
+        const clrLeg = Math.max(0, round2(numVal('ide_clearance_usd')));
+        const insLeg = Math.max(0, round2(numVal('ide_insurance_usd')));
+        const hasSplitLegs = ['ide_freight_usd', 'ide_customs_usd', 'ide_clearance_usd', 'ide_insurance_usd'].some(fid => strVal(fid) !== '');
+        const add = hasSplitLegs ? round2(frtLeg + cusLeg + clrLeg + insLeg) : numVal('ide_landed_add');
         const savedSup = strVal('ide_supplier') || 'OEM Export Supplier';
         const savedOrig = strVal('ide_origin') || 'Qingdao Port';
         const savedFrtVendor = strVal('ide_freight_vendor');
         const savedInco = detectTradingIncoterm({ incoterm: strVal('ide_incoterm') });
+        const savedWh = strVal('ide_wh') || 'Bonded Yard';
+        const savedItemsDesc = strVal('ide_items_desc') || '';
+        const savedDueDate = strVal('ide_due_date') || '';
+        const savedVRef = strVal('ide_voucher_ref') || '';
+        const impDate = strVal('ide_date') || today;
+        const savedBl = strVal('ide_bl') || 'BL-2026';
         const impStatus = rec <= 0
           ? 'Ordered'
           : (ord > rec
@@ -105111,41 +106012,74 @@
                   ? 'Received'
                   : 'Cleared & Costed'));
         const wfTargetImpId = String((prefill && prefill._workflowTargetId) || '').trim();
+        const targetImpId = wfTargetImpId || recId;
+        const impPayload = {
+          company: canonCompany(co) || co,
+          supplier: savedSup,
+          origin: savedOrig,
+          container_bl: savedBl,
+          warehouse: savedWh,
+          items_desc: savedItemsDesc,
+          freight_vendor: savedFrtVendor,
+          freight_usd: hasSplitLegs ? frtLeg : round2(add),
+          customs_usd: cusLeg,
+          clearance_usd: clrLeg,
+          insurance_usd: insLeg,
+          due_date: savedDueDate,
+          voucher_ref: savedVRef,
+          incoterm: savedInco,
+          ordered_qty: ord,
+          received_qty: rec,
+          backorder_qty: Math.max(0, ord - rec),
+          fob_usd: fob,
+          landed_add_usd: add,
+          total_landed_usd: round2(fob + add),
+          status: impStatus
+        };
         if (wfTargetImpId) {
-          saveIndustryWorkflowPatch('trd_purchases', wfTargetImpId, {
-            company: co,
-            supplier: savedSup,
-            origin: savedOrig,
-            container_bl: strVal('ide_bl') || 'BL-2026',
-            incoterm: savedInco,
-            freight_vendor: savedFrtVendor,
-            ordered_qty: ord,
-            received_qty: rec,
-            backorder_qty: Math.max(0, ord - rec),
-            fob_usd: fob,
-            landed_add_usd: add,
-            total_landed_usd: round2(fob + add),
-            status: impStatus
-          });
+          saveIndustryWorkflowPatch('trd_purchases', wfTargetImpId, impPayload);
         } else {
-          addIndustryCustomRow('trd_purchases', {
-            id: recId,
-            date: strVal('ide_date') || today,
-            company: co,
-            supplier: savedSup,
-            origin: savedOrig,
-            container_bl: strVal('ide_bl') || 'BL-2026',
+          addIndustryCustomRow('trd_purchases', Object.assign({ id: recId, date: impDate, source: (isEditMode && prefill && prefill.source != null) ? prefill.source : 'app' }, impPayload, domNearCopyLink));
+        }
+        const lcId = `LC-${targetImpId}`;
+        if (add > 0.005) {
+          addIndustryCustomRow('trd_landed', {
+            id: lcId,
+            import_file: targetImpId,
+            date: impDate,
+            company: canonCompany(co) || co,
+            freight_usd: hasSplitLegs ? frtLeg : round2(add),
+            customs_usd: cusLeg,
+            clearance_usd: clrLeg,
+            insurance_usd: insLeg,
+            total_landed_add: add,
+            allocated_usd: add,
+            unallocated_usd: 0,
+            basis: 'By CIF Value & Unit Weight',
             freight_vendor: savedFrtVendor,
-            ordered_qty: ord,
-            received_qty: rec,
-            backorder_qty: Math.max(0, ord - rec),
-            fob_usd: fob,
-            landed_add_usd: add,
-            total_landed_usd: round2(fob + add),
-            incoterm: savedInco,
-            status: impStatus,
-            ...domNearCopyLink
+            status: '100% Allocated to Units'
           });
+        } else if (typeof voidIndustryCustomRowById === 'function') {
+          voidIndustryCustomRowById(lcId, { reason: 'Zero landed cost', skipCloudSync: true, skipRollback: true, skipServerPost: true });
+        }
+        const grnId = `GRN-${targetImpId}`;
+        if (rec > 0) {
+          addIndustryCustomRow('trd_grn', {
+            id: grnId,
+            import_file: targetImpId,
+            date: impDate,
+            company: canonCompany(co) || co,
+            warehouse: savedWh,
+            supplier: savedSup,
+            items_desc: savedItemsDesc || `Import ${savedBl}`,
+            lines_cnt: 1,
+            qty_received: rec,
+            fob_usd: fob,
+            landed_cost_usd: round2(fob + add),
+            inspection: rec >= ord ? 'Passed Arrival QC & Shelved' : `${Math.max(0, ord - rec)} Backordered · ${rec} Shelved`
+          });
+        } else if (typeof voidIndustryCustomRowById === 'function') {
+          voidIndustryCustomRowById(grnId, { reason: 'Zero received quantity', skipCloudSync: true, skipRollback: true, skipServerPost: true });
         }
       } else if (spec.key === 'trd_trucks') {
         const fob = numVal('ide_fob');
@@ -105179,6 +106113,87 @@
           reorder_min: Math.max(0, Math.round(numVal('ide_reorder'))),
           wac_usd: numVal('ide_wac'),
           retail_usd: numVal('ide_retail')
+        });
+      } else if (spec.key === 'trd_warranty') {
+        const rawVin = strVal('ide_vin').toUpperCase();
+        const cleanVin = rawVin.replace(/[-\s]/g, '');
+        if (!/^[A-HJ-NPR-Z0-9]{8,17}$/.test(cleanVin)) {
+          showMsg('ISO 3779 VIN Guard: Enter a valid 8-17 character Chassis / VIN (alphanumeric, no I, O, or Q).', true);
+          return;
+        }
+        const modelW = strVal('ide_model');
+        if (!modelW) { showMsg('Vehicle / Equipment Model is required.', true); return; }
+        const techW = strVal('ide_tech');
+        if (!techW) { showMsg('Lead Technician is required.', true); return; }
+        const partsCost = Math.max(0, round2(numVal('ide_parts_cost')));
+        const laborCost = Math.max(0, round2(numVal('ide_labor_usd')));
+        const claimRec = Math.max(0, round2(numVal('ide_claim_usd')));
+        addIndustryCustomRow('trd_warranty', {
+          id: recId,
+          date: strVal('ide_date') || today,
+          company: co,
+          chassis_vin: rawVin,
+          vin: rawVin,
+          model: modelW,
+          job_type: strVal('ide_job_type') || 'Pre-Delivery Inspection (PDI)',
+          bay: strVal('ide_bay') || 'Workshop Bay 1',
+          technician: techW,
+          parts_cost_usd: partsCost,
+          labor_usd: laborCost,
+          claim_recovery_usd: claimRec,
+          status: strVal('ide_status') || 'Open PDI',
+          notes: strVal('ide_notes') || '',
+          ...domNearCopyLink
+        });
+      } else if (spec.key === 'trd_movements') {
+        const mvType = strVal('ide_move_type') || 'Warehouse Transfer';
+        const fWh = strVal('ide_from_wh') || 'Al Ghazieh';
+        const tWh = strVal('ide_to_wh') || 'Main Showroom';
+        const sku = strVal('ide_sku');
+        const desc = strVal('ide_item_name');
+        const qtyM = Math.max(1, Math.round(numVal('ide_qty')));
+        const unitCost = Math.max(0, round2(numVal('ide_unit_cost')));
+        if (!sku && !desc) { showMsg('OEM Part Code / SKU or Item Description is required.', true); return; }
+        if ((mvType === 'Warehouse Transfer' || mvType === 'Showroom Allocation') && fWh === tWh) {
+          showMsg('Warehouse Transfer Guard: From Warehouse and To Warehouse must be distinct.', true);
+          return;
+        }
+        const isIc = /Inter-Company/i.test(mvType);
+        const mirrorCo = isIc ? (canonCompany(co) === 'Shacman' ? 'Korri Auto' : 'Shacman') : '';
+        addIndustryCustomRow('trd_movements', {
+          id: recId,
+          date: strVal('ide_date') || today,
+          company: canonCompany(co) || co,
+          type: mvType,
+          from_wh: fWh,
+          to_wh: tWh,
+          item_code: sku || recId,
+          item_name: desc || sku || 'Warehouse Part',
+          qty: qtyM,
+          unit_cost_usd: unitCost,
+          total_usd: round2(qtyM * unitCost),
+          reference: strVal('ide_ref') || '',
+          mirror_company: mirrorCo,
+          status: isIc ? 'Mirrored IC Transfer' : (mvType === 'Workshop Issue' ? 'Issued to Job' : (mvType === 'Customer Dispatch' ? 'Dispatched' : 'Posted')),
+          ...domNearCopyLink
+        });
+      } else if (spec.key === 'trd_promises') {
+        const custP = strVal('ide_customer');
+        const pDate = strVal('ide_promise_date') || today;
+        const pUsd = Math.max(0, round2(numVal('ide_promise_usd')));
+        if (!custP) { showMsg('Customer is required.', true); return; }
+        if (!(pUsd > 0.005)) { showMsg('Promised Amount ($) > 0 is required.', true); return; }
+        addIndustryCustomRow('trd_promises', {
+          id: recId,
+          date: today,
+          company: canonCompany(co) || co,
+          customer: custP,
+          promise_date: pDate,
+          promise_usd: pUsd,
+          method: strVal('ide_method') || 'Bank Transfer',
+          status: strVal('ide_status') || 'Active Promise',
+          notes: strVal('ide_notes') || '',
+          ...domNearCopyLink
         });
       } else if (spec.key === 'hsp_tariffs') {
         const tier = strVal('ide_tier') || 'VIP Beach Cabana';
@@ -105974,6 +106989,7 @@
     for (const [bucket, arr] of Object.entries(customStore || {})) {
       if (!Array.isArray(arr)) continue;
       if ((bucket === 'trd_partners' || bucket === 'trd_partner_soa') && !(lkLens.books && lkLens.partnerSplits)) continue;
+      if (bucket === 'trd_promises' && !lkLens.books) continue;
       if (bucket === 'trd_orders' && !(lkLens.books || lkLens.expenses)) continue;
       // An exact id first: a schedule kept apart by a save is a prefix of the new one's id (A, A-20260801), and the
       // newer row comes first in the list
@@ -106183,6 +107199,38 @@
           };
         }
       }
+      const trdWar = (trd.warrantyRows || []).find(w => String(w.id || '').toUpperCase() === needle || String(w.chassis_vin || '').toUpperCase() === needle);
+      if (trdWar) {
+        return {
+          id: trdWar.id, bucket: 'trd_warranty', view: 'trd_warranty', parentView: 'trd_warranty', ind: 'Automotive & Heavy Trading', industry: 'Automotive & Heavy Trading', label: 'PDI & Warranty Job', title: 'PDI & Warranty Job',
+          company: trdWar.company, counterparty: trdWar.model, party: trdWar.model, summary: `${trdWar.job_type} · ${trdWar.chassis_vin}`, amount: lkLens.expenses ? Number(trdWar.claim_recovery_usd || 0) : 0, status: trdWar.status, date: trdWar.date,
+          headers: ['Job ID', 'Date', 'Entity', 'Chassis VIN', 'Model', 'Job Type', 'Tech & Bay', 'Recovery ($)'],
+          cells: [trdWar.id, trdWar.date, trdWar.company, trdWar.chassis_vin, trdWar.model, trdWar.job_type, trdWar.technician || trdWar.bay || '', lkLens.expenses ? fmtUSD(trdWar.claim_recovery_usd || 0, 2) : 'Restricted'],
+          raw: trdWar
+        };
+      }
+      const trdMov = (trd.movementRows || []).find(m => String(m.id || '').toUpperCase() === needle);
+      if (trdMov) {
+        return {
+          id: trdMov.id, bucket: 'trd_movements', view: 'trd_movements', parentView: 'trd_movements', ind: 'Automotive & Heavy Trading', industry: 'Automotive & Heavy Trading', label: 'Warehouse Stock Movement', title: 'Warehouse Stock Movement',
+          company: trdMov.company, counterparty: trdMov.to_wh, party: trdMov.to_wh, summary: `${trdMov.type} · ${trdMov.item_code} (${trdMov.qty})`, amount: lkLens.expenses ? Number(trdMov.total_usd || 0) : 0, status: trdMov.status, date: trdMov.date,
+          headers: ['Movement ID', 'Date', 'Entity', 'Type', 'From', 'To', 'SKU', 'Total ($)'],
+          cells: [trdMov.id, trdMov.date, trdMov.company, trdMov.type, trdMov.from_wh, trdMov.to_wh, trdMov.item_code, lkLens.expenses ? fmtUSD(trdMov.total_usd || 0, 2) : 'Restricted'],
+          raw: trdMov
+        };
+      }
+      if (lkLens.books) {
+        const trdPrm = (trd.promiseRows || []).find(pm => String(pm.id || '').toUpperCase() === needle);
+        if (trdPrm) {
+          return {
+            id: trdPrm.id, bucket: 'trd_promises', view: 'trd_receivables', parentView: 'trd_receivables', ind: 'Automotive & Heavy Trading', industry: 'Automotive & Heavy Trading', label: 'Collection Promise & Follow-Up', title: 'Collection Promise & Follow-Up',
+            company: trdPrm.company, counterparty: trdPrm.customer, party: trdPrm.customer, summary: `${trdPrm.promise_date} · ${trdPrm.method || 'Follow-Up'}`, amount: Number(trdPrm.promise_usd || 0), status: trdPrm.status, date: trdPrm.promise_date,
+            headers: ['Promise ID', 'Entity', 'Customer', 'Promised Date', 'Promised ($)', 'Method', 'Status'],
+            cells: [trdPrm.id, trdPrm.company, trdPrm.customer, trdPrm.promise_date, fmtUSD(trdPrm.promise_usd || 0, 2), trdPrm.method || 'Bank Transfer', trdPrm.status || 'Active Promise'],
+            raw: trdPrm
+          };
+        }
+      }
     }
 
     const hsp = typeof computeHospitalityOperations === 'function' ? computeHospitalityOperations({ ignoreSearch: true }) : null;
@@ -106347,6 +107395,12 @@
         if (un) return { formKey: 'trd_trucks', prefill: Object.assign({}, un, basePrefill, { id: un.id, company: un.company }) };
         const st = (trd.stockRows || []).find(k => String(k.id || '').toUpperCase() === pidUp || String(k.code || '').toUpperCase() === pidUp);
         if (st) return { formKey: 'trd_stock', prefill: Object.assign({}, st, basePrefill, { id: st.id, code: st.code, company: st.company }) };
+        const wr = (trd.warrantyRows || []).find(w => String(w.id || '').toUpperCase() === pidUp);
+        if (wr) return { formKey: 'trd_warranty', prefill: Object.assign({}, wr, basePrefill, { id: wr.id, company: wr.company }) };
+        const mv = (trd.movementRows || []).find(m => String(m.id || '').toUpperCase() === pidUp);
+        if (mv) return { formKey: 'trd_movements', prefill: Object.assign({}, mv, basePrefill, { id: mv.id, company: mv.company }) };
+        const pm = (trd.promiseRows || []).find(x => String(x.id || '').toUpperCase() === pidUp);
+        if (pm) return { formKey: 'trd_promises', prefill: Object.assign({}, pm, basePrefill, { id: pm.id, company: pm.company }) };
         const trdRcts = [].concat((STATE.customRecords && STATE.customRecords.receipts) || [], (SEED.records && SEED.records.receipts) || [])
           .filter(r => r && !r.voided && !r.voided_at && (/shacman|korri/i.test(String(r.company || '')) || /trading/i.test(String(r._industry || ''))));
         const trdRct = trdRcts.find(r => String(r.id || '').toUpperCase() === pidUp);
@@ -155981,6 +157035,33 @@
         if (!bucketList.includes(bk)) restoreFromBucket(bk);
       });
     }
+    if (primaryId && (/^(?:trd_purchases|trd_imports)$/i.test(String(bucket || '')) || forceRowIds.some(k => /^trd_(?:purchases|imports)::/i.test(k)))) {
+      const cascadeRe = new RegExp(`Cascade void from ${primaryId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i');
+      [['trd_landed', `LC-${primaryId}`], ['trd_grn', `GRN-${primaryId}`]].forEach(([cbk, cid]) => {
+        const carr = storeCustom[cbk];
+        if (Array.isArray(carr)) {
+          carr.forEach(cr => {
+            if (!cr || !cr.voided) return;
+            const cPid = String(cr.id || cr.code || '').trim();
+            if (cPid !== cid) return;
+            if (cr.voided_with_parent && cr.voided_with_parent !== primaryId) return;
+            if (cr.void_reason && !cascadeRe.test(String(cr.void_reason))) return;
+            stripMeta(cr);
+            forceRowIds.push(`${cbk}::${cPid}`);
+          });
+        }
+        Object.keys(storeEdits || {}).forEach(ek => {
+          const ed = storeEdits[ek];
+          if (!ed || !ed.voided) return;
+          const ePid = String(ed.primaryId || ek.split('::').pop() || '').trim();
+          if (ePid === cid && (!ed.void_reason || cascadeRe.test(String(ed.void_reason)))) {
+            stripMeta(ed);
+            ed._revBumped = true;
+            forceEditKeys.push(ek);
+          }
+        });
+      });
+    }
 
     if (!forceRowIds.length && !forceEditKeys.length) {
       toast('Voided record was not found in local domain stores', 'err');
@@ -156393,6 +157474,16 @@
       skipServerPost: true,
       forceRowIdsOut: collector.forceRowIds
     }, voidMeta));
+    if (/^(trd_imports|trd_purchases)$/i.test(String(domainTblKey || ''))) {
+      ['LC-', 'GRN-'].forEach(pfx => {
+        voidIndustryCustomRowById(pfx + primaryId, Object.assign({
+          skipCloudSync: true,
+          skipRollback: true,
+          skipServerPost: true,
+          forceRowIdsOut: collector.forceRowIds
+        }, voidMeta, { reason: `Cascade void from ${primaryId}` }));
+      });
+    }
     if (domainGeoSpec && SEED && SEED.records && Array.isArray(SEED.records.sites)) {
       const targetInd = domainGeoSpec.ind;
       const reSlug = String(primaryId || domainGeoSpec.siteName || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
@@ -191139,6 +192230,7 @@
     STATE.stmt14ReturnCtx = null;
     STATE.stmt16ReturnCtx = null;
     STATE.stmt20ReturnCtx = null;
+    STATE.stmt25ReturnCtx = null;
     STATE.ovkMoversReturn = null;
     STATE.reStackProp = '';
     STATE.reStackExpandUpper = false;
@@ -237734,6 +238826,23 @@
         return;
       }
 
+      const openTrdShStmtBtn = t.closest('[data-open-trd-sh-stmt]');
+      if (openTrdShStmtBtn && container.contains(openTrdShStmtBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const shName = openTrdShStmtBtn.getAttribute('data-open-trd-sh-stmt') || '';
+        const openPrint = openTrdShStmtBtn.getAttribute('data-stmt-print') === '1';
+        const panelEl = openTrdShStmtBtn.closest('.panel-card, .panel');
+        const panelId = openTrdShStmtBtn.getAttribute('data-stmt-panel') || (panelEl && panelEl.id) || 'trdPartnersPanel';
+        openTradingShareholderStatement({
+          shareholder: shName,
+          openPrint,
+          panelId,
+          returnLabel: 'Partners & Cap Table'
+        });
+        return;
+      }
+
       const trdSoaPartyBtn = t.closest('[data-trd-soa-party]');
       if (trdSoaPartyBtn && container.contains(trdSoaPartyBtn)) {
         e.stopPropagation();
@@ -242608,6 +243717,9 @@
     if (!(opts && opts._keepStmt20Return) && view !== 'statements') {
       STATE.stmt20ReturnCtx = null;
     }
+    if (!(opts && opts._keepStmt25Return) && view !== 'statements') {
+      STATE.stmt25ReturnCtx = null;
+    }
     if (!(opts && opts._keepOvkReturn)) {
       STATE.ovkMoversReturn = null;
     }
@@ -246777,6 +247889,8 @@
     _filterRecordsWeakCache = new WeakMap();
     _sortedRowsCache.clear();
     _colFilterOptsCache.clear();
+    _trdTwinStateCacheKey = '';
+    _trdTwinStateCache = null;
     _FREQ_IDX = null;
     _FREQ_TKT_CACHE = null;
     _FLEET_IDX = null;
@@ -247968,6 +249082,10 @@
     INDUSTRY_SIDEBAR_SPEC: typeof INDUSTRY_SIDEBAR_SPEC !== 'undefined' ? INDUSTRY_SIDEBAR_SPEC : null
   };
   window.MFG_TRADING = {
+    computeTradingDomainTwinState: typeof computeTradingDomainTwinState === 'function' ? computeTradingDomainTwinState : null,
+    buildIndustryCashMovesAll: typeof buildIndustryCashMovesAll === 'function' ? buildIndustryCashMovesAll : null,
+    canEnterDomainForm: typeof canEnterDomainForm === 'function' ? canEnterDomainForm : null,
+    applyIndDomainVoidMutation: typeof applyIndDomainVoidMutation === 'function' ? applyIndDomainVoidMutation : null,
     compute: (opts = {}) => {
       const trdCo = (opts && opts.company) || (getActiveIndustry(STATE.company) === 'Automotive & Heavy Trading' ? STATE.company : 'industry:Automotive & Heavy Trading');
       const expRange = (opts && opts.range && opts.range.from && opts.range.to) ? opts.range : null;
