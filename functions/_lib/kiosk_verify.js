@@ -480,7 +480,10 @@ function normTotpScope(body) {
 // ---- Station keys, managed from the Command Center (Kiosks, Owner only) ----
 // A key is made here, shown once to the Owner (as text and as a QR the tablet scans) and only its
 // SHA-256 is kept. The list never carries a key or a hash.
-const KEY_ADMIN_OPS = new Set(['list_station_keys', 'create_station_key', 'revoke_station_key']);
+const KEY_ADMIN_OPS = new Set([
+  'list_station_keys', 'create_station_key', 'revoke_station_key',
+  'list_kiosk_totp', 'revoke_kiosk_totp'
+]);
 const STATION_KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';   // no 0 O 1 l I
 const STATION_KEY_QR_PREFIX = 'ISABIKEY1';
 const MAX_STATION_KEYS = 200;
@@ -630,6 +633,118 @@ async function handleStationKeyAdmin(env, op, body, session, nowMs, nowIso) {
       company,
       scope,
       label
+    });
+  }
+
+  if (op === 'list_kiosk_totp') {
+    const subRes = await env.DB.prepare(
+      `SELECT site_key, scope, subject_id, subject_name, role, algorithm, digits, period,
+              last_used_step, active, rev, created_at, updated_at, last_used_at
+       FROM kiosk_totp
+       ORDER BY active DESC, updated_at DESC, site_key ASC, scope ASC, subject_id ASC`
+    ).all();
+    const subjects = (subRes.results || []).map(r => {
+      const sk = String(r.site_key || '');
+      return {
+        site: sk.toUpperCase(),
+        company: siteCompanyOf(sk),
+        scope: String(r.scope || ''),
+        subjectId: String(r.subject_id || ''),
+        subjectName: cleanText(r.subject_name, 120) || String(r.subject_id || ''),
+        role: cleanText(r.role, 40) || 'supervisor',
+        algorithm: String(r.algorithm || 'SHA-256'),
+        digits: Number(r.digits || 6),
+        period: Number(r.period || 30),
+        lastUsedStep: Number(r.last_used_step || 0),
+        active: Number(r.active) !== 0,
+        rev: Number(r.rev || 1),
+        createdAt: String(r.created_at || ''),
+        updatedAt: String(r.updated_at || ''),
+        lastUsedAt: String(r.last_used_at || '')
+      };
+    });
+    const audRes = await env.DB.prepare(
+      `SELECT id, site_key, scope, subject_id, subject_name, caller_id, caller_name,
+              action, target_id, used_step, mode, created_at
+       FROM kiosk_totp_audit
+       ORDER BY created_at DESC
+       LIMIT 60`
+    ).all();
+    const audits = (audRes.results || []).map(r => {
+      const sk = String(r.site_key || '');
+      return {
+        id: String(r.id || ''),
+        site: sk.toUpperCase(),
+        company: siteCompanyOf(sk),
+        scope: String(r.scope || ''),
+        subjectId: String(r.subject_id || ''),
+        subjectName: cleanText(r.subject_name, 120) || String(r.subject_id || ''),
+        callerId: String(r.caller_id || ''),
+        callerName: cleanText(r.caller_name, 120),
+        action: cleanText(r.action, 60),
+        targetId: cleanText(r.target_id, 80),
+        usedStep: Number(r.used_step || 0),
+        mode: cleanText(r.mode, 30) || 'online',
+        createdAt: String(r.created_at || '')
+      };
+    });
+    return kioskJson({ ok: true, subjects, audits });
+  }
+
+  if (op === 'revoke_kiosk_totp') {
+    const siteIn = normSiteKey(body && body.site);
+    const company = siteCompanyOf(siteIn);
+    if (!company) return kioskJson({ ok: false, error: 'Choose a valid site.' }, 400);
+    const totpScope = normTotpScope(body);
+    if (totpScope !== 'pos' && totpScope !== 'attendance') {
+      return kioskJson({ ok: false, error: 'Choose whether the key is for a till or an attendance tablet.' }, 400);
+    }
+    if (totpScope === 'pos' && !posCompanyOf(siteIn)) {
+      return kioskJson({ ok: false, error: 'POS Authenticator keys are for resort sites only.' }, 400);
+    }
+    const rawSub = String((body && (body.subjectId || body.subject_id)) || '').trim();
+    if (!rawSub || !SAFE_ID_RE.test(rawSub)) {
+      return kioskJson({ ok: false, error: 'Valid subjectId is required.' }, 400);
+    }
+    const existing = await env.DB.prepare(
+      'SELECT rev, subject_name, role, created_at, active FROM kiosk_totp WHERE site_key = ?1 AND scope = ?2 AND subject_id = ?3'
+    ).bind(siteIn, totpScope, rawSub).first();
+    if (!existing) {
+      return kioskJson({ ok: false, error: 'No kiosk Authenticator record found for that subject.' }, 404);
+    }
+    const nextRev = Number(existing.rev || 0) + 1;
+    const subName = cleanText(existing.subject_name, 120) || rawSub;
+    const roleVal = cleanText(existing.role, 40) || (totpScope === 'attendance' ? 'manager' : 'supervisor');
+    const createdAt = existing.created_at ? String(existing.created_at) : nowIso;
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO kiosk_totp (
+         site_key, scope, subject_id, subject_name, role, secret_enc, algorithm, digits, period,
+         last_used_step, active, rev, created_at, updated_at, last_used_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, '', 'SHA-256', 6, 30, 0, 0, ?6, ?7, ?8, '')`
+    ).bind(siteIn, totpScope, rawSub, subName, roleVal, nextRev, createdAt, nowIso).run();
+    await clearKioskFailure(env.DB, `ktotp_sub:${siteIn}:${totpScope}:${rawSub}`);
+    const auditId = `kta-${nowMs}-${generateStationKey(6)}`;
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO kiosk_totp_audit
+       (id, site_key, scope, subject_id, subject_name, caller_id, caller_name, action, target_id, used_step, mode, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'revoke', '', 0, 'remote_owner', ?8)`
+    ).bind(
+      auditId,
+      siteIn,
+      totpScope,
+      rawSub,
+      subName,
+      cleanText((session && session.sub) || 'owner', 80),
+      by,
+      nowIso
+    ).run();
+    return kioskJson({
+      ok: true,
+      revoked: true,
+      site: siteIn.toUpperCase(),
+      scope: totpScope,
+      subjectId: rawSub,
+      rev: nextRev
     });
   }
 
@@ -1739,7 +1854,7 @@ async function handleKioskTotpOp(env, op, siteKey, totpScope, body, ipHash, nowM
   if (op === 'totp_revoke') {
     if (!subjectId) return kioskJson({ ok: false, error: 'subjectId is required.' }, 400);
     const existing = await env.DB.prepare(
-      'SELECT rev, subject_name, created_at FROM kiosk_totp WHERE site_key = ?1 AND scope = ?2 AND subject_id = ?3'
+      'SELECT rev, subject_name, role, created_at FROM kiosk_totp WHERE site_key = ?1 AND scope = ?2 AND subject_id = ?3'
     ).bind(siteKey, totpScope, subjectId).first();
     const inRev = Math.max(0, Math.floor(Number((body && body.rev) || 0)));
     const exRev = existing ? Number(existing.rev || 0) : 0;
@@ -1748,12 +1863,14 @@ async function handleKioskTotpOp(env, op, siteKey, totpScope, body, ipHash, nowM
     }
     const nextRev = Math.max(inRev || 1, exRev + 1);
     const createdAt = (existing && existing.created_at) ? String(existing.created_at) : nowIso;
+    const subName = cleanText((existing && existing.subject_name) || '', 120);
+    const roleVal = cleanText((existing && existing.role) || '', 40) || (totpScope === 'attendance' ? 'manager' : 'supervisor');
     await env.DB.prepare(
       `INSERT OR REPLACE INTO kiosk_totp (
          site_key, scope, subject_id, subject_name, role, secret_enc, algorithm, digits, period,
          last_used_step, active, rev, created_at, updated_at, last_used_at
-       ) VALUES (?1, ?2, ?3, '', '', '', 'SHA-256', 6, 30, 0, 0, ?4, ?5, ?6, '')`
-    ).bind(siteKey, totpScope, subjectId, nextRev, createdAt, nowIso).run();
+       ) VALUES (?1, ?2, ?3, ?4, ?5, '', 'SHA-256', 6, 30, 0, 0, ?6, ?7, ?8, '')`
+    ).bind(siteKey, totpScope, subjectId, subName, roleVal, nextRev, createdAt, nowIso).run();
     await clearKioskFailure(env.DB, `ktotp_sub:${siteKey}:${totpScope}:${subjectId}`);
     const auditId = `kta-${nowMs}-${generateStationKey(6)}`;
     await env.DB.prepare(
