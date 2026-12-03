@@ -484,8 +484,6 @@
   const MIN_DATE = '2024-01-01';   // bhf_mindate on every manufacturing BU
   const MAX_DATE = '2030-12-31';   // Power BI Dates calendar ceiling (2024-01-01 .. 2030-12-31)
   const DEFAULT_VAT_RATE = 0.11;
-  const DAY_SHIFT_FROM = 6 * 60;   // m48: Day shift 06:00–17:59, Night otherwise
-  const DAY_SHIFT_TO = 17 * 60 + 59;
   const PAGE = 25;
   const SEED_DATE = String(SEED.generated_at || '').slice(0, 10) || todayISO();
 
@@ -30791,11 +30789,207 @@
     return { byCo };
   }
 
-  function isOvertimeTime(hhmm) {
-    const m = /^(\d{1,2}):(\d{2})/.exec(String(hhmm || ''));
+  function _daytimeFallbackFromCatalog(list, buDefCode = '') {
+    const arr = Array.isArray(list) ? list : [];
+    if (!arr.length) return 'day_8_4';
+    const dayByName = arr.find(s => s && norm(s.name || '') === 'day shift');
+    if (dayByName) return dayByName.id;
+    const dayById = arr.find(s => s && s.id === 'day_8_4');
+    if (dayById) return dayById.id;
+    const buHit = buDefCode ? arr.find(s => s && s.id === buDefCode) : null;
+    if (buHit) return buHit.id;
+    const firstDay = arr.find(s => s && !s.overnight);
+    if (firstDay) return firstDay.id;
+    return arr[0].id || 'day_8_4';
+  }
+
+  function _daytimeDeleteFallbackFor(companyOpt = '', deletingNormCode = '') {
+    const co = COMPANY_BU_MATCH[companyOpt] || String(companyOpt || defaultEntryCompany() || 'WTC').trim();
+    const delCode = normalizeShiftCodeAlias(deletingNormCode || '');
+    const remaining = getShiftTypes(co).filter(s => s && s.id !== delCode);
+    const buDef = getBuDefaultShift(co);
+    const buDefCode = normalizeShiftCodeAlias((buDef && (buDef.shift_code || buDef.shift_id)) || '');
+    return _daytimeFallbackFromCatalog(remaining, buDefCode !== delCode ? buDefCode : '');
+  }
+
+  function getCompanyDaytimeShiftId(companyOpt = '') {
+    const co = COMPANY_BU_MATCH[companyOpt] || String(companyOpt || defaultEntryCompany() || 'WTC').trim();
+    const coN = norm(co);
+    const list = getShiftTypes(co);
+    const ws = ensureWorkSchedulesState();
+    const cpd = (ws && ws.companyPolicyDefaults && typeof ws.companyPolicyDefaults === 'object') ? ws.companyPolicyDefaults : {};
+    const rec = cpd[coN] && cpd[coN].daytime_shift && typeof cpd[coN].daytime_shift === 'object' ? cpd[coN].daytime_shift : null;
+    if (rec && rec.shift_id) {
+      const cand = normalizeShiftCodeAlias(rec.shift_id);
+      if (cand && list.some(s => s.id === cand)) return cand;
+    }
+    const buDef = getBuDefaultShift(co);
+    const buDefCode = normalizeShiftCodeAlias((buDef && (buDef.shift_code || buDef.shift_id)) || '');
+    return _daytimeFallbackFromCatalog(list, buDefCode);
+  }
+
+  function setCompanyDaytimeShift(shiftIdOrCode, companyOpt = '', opts = {}) {
+    const rawScope = String(companyOpt || COMPANY_BU_MATCH[STATE.company] || '').trim();
+    const isGroupScope = !rawScope || /^(all(\s+(companies|bus))?|manufacturing-group)$/i.test(rawScope) || /^industry:/i.test(rawScope);
+    const targetCos = isGroupScope
+      ? getAttendanceDefaultsCompanies(STATE.company)
+      : [COMPANY_BU_MATCH[rawScope] || rawScope];
+    const cleanCos = targetCos.map(c => COMPANY_BU_MATCH[c] || String(c || '').trim()).filter(Boolean);
+    const writableCos = cleanCos.filter(c => canEditShiftsAndRules(null, c));
+    if (!writableCos.length) {
+      return { ok: false, error: 'You do not have rights to edit shifts for this company' };
+    }
+    const code = normalizeShiftCodeAlias(shiftIdOrCode || '');
+    if (!code) return { ok: false, error: 'Shift selection is required' };
+    const ws = ensureWorkSchedulesState();
+    if (!ws.companyPolicyDefaults || typeof ws.companyPolicyDefaults !== 'object') ws.companyPolicyDefaults = {};
+    const snapCpd = JSON.parse(JSON.stringify(ws.companyPolicyDefaults || {}));
+    const snapWsRev = _TIME24_WS_REV;
+    const writtenCos = [];
+    const u = (typeof activeUser === 'function' && activeUser()) || {};
+    writableCos.forEach(co => {
+      const list = getShiftTypes(co);
+      if (!opts.allowAny && !list.some(s => s.id === code)) return;
+      const coN = norm(co);
+      const prev = (ws.companyPolicyDefaults[coN] && typeof ws.companyPolicyDefaults[coN] === 'object')
+        ? ws.companyPolicyDefaults[coN]
+        : {
+            company: co,
+            policy_group_id: typeof getCompanyDefaultPolicyGroupId === 'function' ? getCompanyDefaultPolicyGroupId(co) : 'standard',
+            updated_at: nextMonotonicIso(),
+            updated_by: u.full_name || u.email || 'admin'
+          };
+      const prevDaytimeTs = (prev.daytime_shift && typeof prev.daytime_shift === 'object' && prev.daytime_shift.updated_at) ? prev.daytime_shift.updated_at : '';
+      const prevEntryTs = String(prev.updated_at || '');
+      const baseTs = prevDaytimeTs > prevEntryTs ? prevDaytimeTs : prevEntryTs;
+      const nextTs = _nextWsUpdatedIso(baseTs);
+      ws.companyPolicyDefaults[coN] = Object.assign({}, prev, {
+        company: prev.company || co,
+        daytime_shift: { shift_id: code, updated_at: nextTs },
+        updated_at: nextTs
+      });
+      writtenCos.push(co);
+    });
+    if (!writtenCos.length) {
+      return { ok: false, error: 'Selected work shift is not active in the target company' };
+    }
+    _TIME24_WS_REV++;
+    saveLocalAuthAndRecords();
+    const mutBody = writtenCos.length === 1
+      ? { op: 'set_company_daytime_shift', company: writtenCos[0], shift_id: code }
+      : { op: 'set_company_daytime_shift', companies: writtenCos, shift_id: code };
+    const mutP = postWorkScheduleMutation(mutBody);
+    const syncPromise = (mutP && typeof mutP.then === 'function')
+      ? mutP.then(srvRes => {
+          if (srvRes && srvRes.ok === false && !srvRes.local) {
+            ws.companyPolicyDefaults = snapCpd;
+            _TIME24_WS_REV = snapWsRev + 1;
+            saveLocalAuthAndRecords();
+            if (STATE.view === 'payroll_attendance' && STATE.payrollPolicyOpen) refreshPayrollPolicySectionInPlace();
+            else if (STATE.view === 'daily_ops' || STATE.view === 'kiosks') renderApp();
+            return srvRes;
+          }
+          if (STATE.authed && !IS_AUTOMATED_TEST) syncWithCloud(true);
+          return srvRes;
+        }).catch(err => ({ ok: false, status: 0, error: (err && err.message) || 'Network error' }))
+      : Promise.resolve({ ok: true, local: true });
+    return { ok: true, shift_id: code, companies: writtenCos, syncPromise };
+  }
+
+  function resolveCompanyDaytimeWindow(companyOpt = '', isoDateOpt = '') {
+    const co = COMPANY_BU_MATCH[companyOpt] || String(companyOpt || defaultEntryCompany() || 'WTC').trim();
+    const dt = String(isoDateOpt || todayISO()).slice(0, 10);
+    const shiftId = getCompanyDaytimeShiftId(co);
+    const list = getShiftTypes(co);
+    const catHit = list.find(s => s.id === shiftId) || null;
+    const atDate = (typeof resolveShiftAtDate === 'function') ? resolveShiftAtDate(shiftId, co, dt) : null;
+    const shObj = atDate || catHit || {
+      id: shiftId || 'day_8_4',
+      name: (catHit && catHit.name) || 'Day Shift',
+      short: (catHit && catHit.short) || 'Day',
+      start_time: '08:00',
+      end_time: '16:00',
+      sat_diff_enabled: false,
+      days: [1, 2, 3, 4, 5, 6]
+    };
+    const dObj = new Date(`${dt}T12:00:00`);
+    const dayIdx = Number.isNaN(dObj.getTime()) ? new Date().getDay() : dObj.getDay();
+    const timed = (typeof resolveShiftTimingForDate === 'function') ? resolveShiftTimingForDate(shObj, dt, dayIdx) : null;
+    const regSt = fmtAttClockTime((shObj && (shObj.split_enabled ? (shObj.split_start_1 || shObj.start_time) : shObj.start_time)) || '08:00') || '08:00';
+    const regEt = fmtAttClockTime((shObj && (shObj.split_enabled ? (shObj.split_end_1 || shObj.end_time) : shObj.end_time)) || '16:00') || '16:00';
+    const toMin = (hhmm, fb) => {
+      const m = /^(\d{1,2}):(\d{2})/.exec(String(hhmm || ''));
+      if (!m) return fb;
+      return Math.max(0, Math.min(1439, Number(m[1]) * 60 + Number(m[2])));
+    };
+    const windows = [];
+    if (timed && timed.split && timed.split.enabled) {
+      const s1 = fmtAttClockTime(timed.split.start_1 || regSt) || regSt;
+      const e1 = fmtAttClockTime(timed.split.end_1 || regEt) || regEt;
+      const s2 = fmtAttClockTime(timed.split.start_2 || '') || '';
+      const e2 = fmtAttClockTime(timed.split.end_2 || '') || '';
+      windows.push({ start_time: s1, end_time: e1, startMin: toMin(s1, 480), endMin: toMin(e1, 960) });
+      if (s2 && e2) windows.push({ start_time: s2, end_time: e2, startMin: toMin(s2, 1140), endMin: toMin(e2, 1380) });
+    } else if (timed && !timed.isOff && timed.start_time && timed.end_time) {
+      const st = fmtAttClockTime(timed.start_time) || regSt;
+      const et = fmtAttClockTime(timed.end_time) || regEt;
+      windows.push({ start_time: st, end_time: et, startMin: toMin(st, 480), endMin: toMin(et, 960) });
+    } else if (shObj && shObj.split_enabled && shObj.split_start_2 && shObj.split_end_2) {
+      const s1 = fmtAttClockTime(shObj.split_start_1 || regSt) || regSt;
+      const e1 = fmtAttClockTime(shObj.split_end_1 || regEt) || regEt;
+      const s2 = fmtAttClockTime(shObj.split_start_2) || '';
+      const e2 = fmtAttClockTime(shObj.split_end_2) || '';
+      windows.push({ start_time: s1, end_time: e1, startMin: toMin(s1, 480), endMin: toMin(e1, 960) });
+      if (s2 && e2) windows.push({ start_time: s2, end_time: e2, startMin: toMin(s2, 1140), endMin: toMin(e2, 1380) });
+    } else {
+      windows.push({ start_time: regSt, end_time: regEt, startMin: toMin(regSt, 480), endMin: toMin(regEt, 960) });
+    }
+    const primary = windows[0] || { start_time: '08:00', end_time: '16:00', startMin: 480, endMin: 960 };
+    const lastWin = windows[windows.length - 1] || primary;
+    const rangeLabel = windows.length > 1
+      ? windows.map(w => `${w.start_time}-${w.end_time}`).join(' + ')
+      : `${primary.start_time}-${primary.end_time}`;
+    return {
+      company: co,
+      date: dt,
+      shiftId,
+      shiftName: String((catHit && catHit.name) || (shObj && shObj.name) || 'Day Shift').trim(),
+      start_time: primary.start_time,
+      end_time: lastWin.end_time,
+      startMin: primary.startMin,
+      endMin: lastWin.endMin,
+      windows,
+      rangeLabel,
+      nightLabel: `${lastWin.end_time}+`
+    };
+  }
+
+  function isNightTimeForCompany(hhmm, companyOpt = '', isoDateOpt = '') {
+    const raw = String(hhmm || '').trim();
+    if (!raw) return false;
+    const p = (typeof parseTime === 'function' ? parseTime(raw) : '') || raw;
+    const m = /^(\d{1,2}):(\d{2})/.exec(String(p || ''));
     if (!m) return false;
     const mins = Number(m[1]) * 60 + Number(m[2]);
-    return mins < DAY_SHIFT_FROM || mins > DAY_SHIFT_TO;
+    if (!Number.isFinite(mins) || mins < 0 || mins >= 1440) return false;
+    const win = resolveCompanyDaytimeWindow(companyOpt, isoDateOpt);
+    const inAnyDaytime = (win.windows || []).some(w => {
+      if (w.startMin === w.endMin) return true;
+      if (w.startMin < w.endMin) return mins >= w.startMin && mins < w.endMin;
+      return mins >= w.startMin || mins < w.endMin;
+    });
+    return !inAnyDaytime;
+  }
+
+  window.MFG_DAYTIME = {
+    getShiftId: getCompanyDaytimeShiftId,
+    setShiftId: setCompanyDaytimeShift,
+    resolveWindow: resolveCompanyDaytimeWindow,
+    isNight: isNightTimeForCompany
+  };
+
+  function isOvertimeTime(hhmm, companyOpt = '', isoDateOpt = '') {
+    return isNightTimeForCompany(hhmm, companyOpt, isoDateOpt);
   }
 
   // ==========================================================================
@@ -54338,7 +54532,10 @@
             badge: `${fmtNum(otRateRows.length)} Rate Rules`,
             val: `<span class="insight-drill" data-scroll-panel="coDriversPanel" title="Click to jump to BU Company-Driver Roster &amp; Regional OT Rates">${fmtNum(coDriversRows.length)} <small>BU Drivers ↘</small></span>`,
             pct: 100,
-            sub: `Company-fleet loads outside 06:00–17:59 · Unattributed pay: <b>${fmtUSD(fleet.unallocated_driver_payroll_usd || 0, 0)}</b>`,
+            sub: (() => {
+              const dtWin = resolveCompanyDaytimeWindow(COMPANY_BU_MATCH[STATE.company] || defaultEntryCompany() || 'WTC', todayISO());
+              return `<span>Company-fleet loads outside</span> <span>${esc(dtWin.shiftName)}</span> <span class="mono" data-no-i18n="1">(${esc(dtWin.rangeLabel)})</span> · <span>Unattributed pay:</span> <b>${fmtUSD(fleet.unallocated_driver_payroll_usd || 0, 0)}</b>`;
+            })(),
             tone: 'steel'
           })}
           ${appPill('overtime_rates', 'amount', 'OT rules')}
@@ -66541,9 +66738,12 @@
                     </tr>
                   </thead>
                   <tbody>
-                    ${shownWs.map(ws => `
+                    ${shownWs.map(ws => {
+                      const isDaytimeRow = !ws.voided && (!ws.end_date || String(ws.end_date).slice(0, 10) >= todayISO())
+                        && normalizeShiftCodeAlias(ws.shift_code || ws.shift_id || ws.id || '') === getCompanyDaytimeShiftId(ws.company || 'WTC');
+                      return `
                       <tr class="rrow" data-rkey="work_shifts" data-rid="${esc(ws.id)}">
-                        <td><strong>${esc(ws.shift_name)}</strong>${ws.is_bu_default ? ' <span class="badge badge-brass">Default</span>' : ''}${appCell(ws, 'work_shifts')}</td>
+                        <td><strong>${esc(ws.shift_name)}</strong>${ws.is_bu_default ? ' <span class="badge badge-brass">Default</span>' : ''}${isDaytimeRow ? ' <span class="badge badge-info">Daytime</span>' : ''}${appCell(ws, 'work_shifts')}</td>
                         <td>${coBadge(ws.company || 'WTC')}</td>
                         <td class="mono">${esc(fmtDateDMY(ws.start_date))}</td>
                         <td class="mono">${ws.end_date ? esc(fmtDateDMY(ws.end_date)) : '<span class="badge badge-ok">Open</span>'}</td>
@@ -66555,7 +66755,8 @@
                         <td class="r mono"><b>${fmtNum(ws.associated_staff_count || 0)}</b></td>
                         <td class="mu">${esc(ws.notes || '-')}</td>
                       </tr>
-                    `).join('') || emptyRow(11, 'No shift timing rows match filter')}
+                    `;
+                    }).join('') || emptyRow(11, 'No shift timing rows match filter')}
                     ${showMoreRow('pay_work_shifts', sortedWs.length, 11)}
                   </tbody>
                   <tfoot>
@@ -93265,6 +93466,10 @@
       sibSalesVs7
     };
 
+    const sibDtCo = COMPANY_BU_MATCH[STATE.company] || (indCos[0] && indCos[0].name) || '';
+    const sibDtWin = resolveCompanyDaytimeWindow(sibDtCo, targetDate);
+    const sibDaytimeBadgeHtml = `<span class="dops-basis-tag is-quiet" id="dopsIndDaytimeBadge" data-ui-tip="Active Daytime Hours work shift (${esc(sibDtWin.shiftName)}: ${esc(sibDtWin.rangeLabel)}). Operations outside these hours count as Night (${esc(sibDtWin.nightLabel)}).">${ic('sun')} <span>Daytime</span> <span class="mono" data-no-i18n="1">${esc(sibDtWin.rangeLabel)}</span> · <span>Night</span> <span class="mono" data-no-i18n="1">${esc(sibDtWin.nightLabel)}</span></span>`;
+
     return `
       <div class="dops-stage" id="dailyOpsStage" data-target-date="${esc(targetDate)}">
         <div class="dops-bar" id="dopsHeaderBar">
@@ -93283,6 +93488,7 @@
                 <button type="button" class="dops-qpill${targetDate === latestOpDate ? ' active' : ''}" data-dops-pick-date="${esc(latestOpDate)}">Latest (${esc(latestOpDate.slice(5))})</button>
               </div>
               <span class="dops-basis-tag is-quiet" id="dopsTxBasisBadge">${ic('lock')} <span>Tx Date<span class="dops-basis-long"> Basis (${fmtNum(allOpDates.length)}d)</span></span></span>
+              ${sibDaytimeBadgeHtml}
               ${buStripHtml}
             </div>
           </div>
@@ -123352,10 +123558,14 @@
       afterHtml: `<div class="repdate-bar"><div class="repdate-actions"><button type="button" class="repdate-reset-btn" id="resetRepDateBtn">× Same as Transaction Date</button><button type="button" class="repdate-pin-btn" id="pinBatchRepDateBtn" aria-pressed="false" data-ui-tip="Keep this Reporting Date pinned across consecutive new entries until cleared">${ic('calendar')} Pin for Batch</button></div><span class="hint" id="hint_repdate"></span></div>`
     });
     const initTime = nowHHMM();
-    const initOt = isOvertimeTime(initTime);
+    const initCoCtx = defaultEntryCompany();
+    const initDateCtx = todayISO();
+    const initDtWin = resolveCompanyDaytimeWindow(initCoCtx, initDateCtx);
+    const initDtBuiltin = DEFAULT_SHIFT_TYPES.some(d => norm(d.name) === norm(initDtWin.shiftName));
+    const initOt = isOvertimeTime(initTime, initCoCtx, initDateCtx);
     const timeField = (initCoFleet = true) => fld('Dispatch Time *', inp('f_time', 'time', initTime), {
       id: 'wrap_f_time',
-      afterHtml: `<div class="repdate-bar time-ot-bar"><div id="wrap_f_overtime" class="ot-inline-wrap"${initCoFleet ? '' : ' hidden'}><input type="checkbox" id="f_overtime" ${initCoFleet && initOt ? 'checked' : ''} hidden><button type="button" class="repdate-toggle-btn overtime-toggle-btn${initCoFleet && initOt ? ' active is-overtime' : ''}" id="toggleOvertimeBtn" aria-pressed="${initCoFleet && initOt ? 'true' : 'false'}">${initOt ? `${ic('overtime')} Overtime Registered (18:00–05:59) · × Clear` : `${ic('sun')} Day Shift (06:00–17:59) · + Overtime?`}</button></div><span class="hint" id="hint_time"></span></div>`
+      afterHtml: `<div class="repdate-bar time-ot-bar"><div id="wrap_f_overtime" class="ot-inline-wrap"${initCoFleet ? '' : ' hidden'}><input type="checkbox" id="f_overtime" ${initCoFleet && initOt ? 'checked' : ''} hidden><button type="button" class="repdate-toggle-btn overtime-toggle-btn${initCoFleet && initOt ? ' active is-overtime' : ''}" id="toggleOvertimeBtn" aria-pressed="${initCoFleet && initOt ? 'true' : 'false'}">${initOt ? `${ic('overtime')} <span>Overtime Registered</span> (<span data-no-i18n="1">${esc(initDtWin.nightLabel)}</span>) · × <span>Clear</span>` : `${ic('sun')} <span${initDtBuiltin ? '' : ' data-no-i18n="1"'}>${esc(initDtWin.shiftName)}</span> (<span data-no-i18n="1">${esc(initDtWin.rangeLabel)}</span>) · + <span>Overtime?</span>`}</button></div><span class="hint" id="hint_time"></span></div>`
     });
     const notesField = fld('Notes', inp('f_notes', 'text', '', 'placeholder="Required for back-dated entries or discounts above 20%"'), { id: 'wrap_f_notes', span: true });
     const cockpitHtml = '<div id="formCustomAlertBanner" class="form-custom-alert-banner" hidden></div>';
@@ -125941,12 +126151,15 @@
     else setHint('hint_date', '', '');
   }
 
-  function syncOvertimeControl(isCoFleet) {
+  function syncOvertimeControl(isCoFleet, companyOpt = '', isoDateOpt = '') {
     setFieldVisible('wrap_f_overtime', isCoFleet);
     const otEl = $('f_overtime');
     const otBtn = $('toggleOvertimeBtn');
     const timeVal = val('f_time');
-    const otByTime = isOvertimeTime(timeVal);
+    const effCo = companyOpt || val('f_company') || defaultEntryCompany();
+    const effDt = String(isoDateOpt || (FORM_UI.repDateManual && val('f_repdate')) || val('f_date') || todayISO()).slice(0, 10);
+    const dtWin = resolveCompanyDaytimeWindow(effCo, effDt);
+    const otByTime = isOvertimeTime(timeVal, effCo, effDt);
     if (otEl) {
       if (!isCoFleet) {
         otEl.checked = false;
@@ -125961,14 +126174,18 @@
       otBtn.setAttribute('aria-pressed', isOt ? 'true' : 'false');
       if (isOt) {
         otBtn.innerHTML = otByTime
-          ? `${ic('overtime')} Overtime Registered (18:00–05:59) · × Clear`
-          : `${ic('overtime')} Overtime Registered (Manual) · × Clear`;
-        otBtn.title = 'Overtime driver allowance is registered for this load — click to clear overtime';
+          ? `${ic('overtime')} <span>Overtime Registered</span> (<span data-no-i18n="1">${esc(dtWin.nightLabel)}</span>) · × <span>Clear</span>`
+          : `${ic('overtime')} <span>Overtime Registered</span> (<span>Manual</span>) · × <span>Clear</span>`;
+        otBtn.title = `Overtime driver allowance is registered (night hours start at ${dtWin.end_time}, outside ${dtWin.shiftName} ${dtWin.rangeLabel}): click to clear overtime`;
       } else {
+        const dtShiftBuiltin = DEFAULT_SHIFT_TYPES.some(d => norm(d.name) === norm(dtWin.shiftName));
         otBtn.innerHTML = otByTime
-          ? `${ic('sun')} No Overtime (Cleared) · + Register Overtime?`
-          : `${ic('sun')} Day Shift (06:00–17:59) · + Overtime?`;
-        otBtn.title = 'No overtime allowance on this load — click to register overtime';
+          ? `${ic('sun')} <span>No Overtime</span> (<span>Cleared</span>) · + <span>Register Overtime?</span>`
+          : `${ic('sun')} <span${dtShiftBuiltin ? '' : ' data-no-i18n="1"'}>${esc(dtWin.shiftName)}</span> (<span data-no-i18n="1">${esc(dtWin.rangeLabel)}</span>) · + <span>Overtime?</span>`;
+        otBtn.title = `No overtime allowance on this load (${dtWin.shiftName} daytime: ${dtWin.rangeLabel}): click to register overtime`;
+      }
+      if (window.MFG_I18N && window.MFG_I18N.getLang && window.MFG_I18N.getLang() !== 'en' && typeof window.MFG_I18N.translateDom === 'function') {
+        try { window.MFG_I18N.translateDom(otBtn); } catch (_) {}
       }
     }
     setHint('hint_time', '', '');
@@ -130015,8 +130232,9 @@
     else setHint('hint_truck', '', '');
 
     // 7. Time-linked Overtime registration (Company fleet or salaried company driver on Delivery)
-    const canOtSales = isDelivery && (isCoFleet || isCompanyDriver(val('f_driver'), company, (FORM_UI.repDateManual && val('f_repdate')) ? val('f_repdate') : date));
-    syncOvertimeControl(canOtSales);
+    const stEffDateOt = (FORM_UI.repDateManual && val('f_repdate')) ? val('f_repdate') : date;
+    const canOtSales = isDelivery && (isCoFleet || isCompanyDriver(val('f_driver'), company, stEffDateOt));
+    syncOvertimeControl(canOtSales, company, stEffDateOt);
 
     // 8. Policy-Locked Totals & Live Calc
     const qty = num('f_qty'), up = num('f_unitprice'), tp = isDelivery ? num('f_transunitprice') : 0, disc = num('f_discount'), tip = num('f_tip');
@@ -130729,7 +130947,7 @@
     setHint('hint_owner', owner ? (ap != null ? `Open AP ${fmtUSD(ap, 2)}` : 'New payee - not in the AP book yet') : '', '');
 
     const canOtRaw = isCoFleet || (!isSuppDeliv && isCompanyDriver(val('f_driver'), company, effDate));
-    syncOvertimeControl(canOtRaw);
+    syncOvertimeControl(canOtRaw, company, effDate);
 
     // 7. Formula Locks, Tier 1/2/3 Adjustments & Method Lock
     const qty = num('f_qty'), up = num('f_unitprice'), tp = !is3PHauler ? 0 : num('f_transunitprice'), disc = num('f_discount');
@@ -163250,14 +163468,20 @@
     if (key === 'work_shifts') {
       hydrateWorkShiftRowComputed(row);
       const ended = Boolean(row.end_date && String(row.end_date).slice(0, 10) < todayISO());
+      const wsCode = normalizeShiftCodeAlias(row.shift_code || row.shift_id || row.id || '');
+      const wsCo = row.company || 'WTC';
+      const isDaytimeWs = !ended && !row.voided && wsCode && getCompanyDaytimeShiftId(wsCo) === wsCode;
+      const dtWinWs = resolveCompanyDaytimeWindow(wsCo, todayISO());
       return {
-        bu: row.company || 'WTC',
+        bu: wsCo,
         title: `${row.name || 'Shift'} (${row.start_time}-${row.end_time})`,
-        pill: row.is_bu_default ? `BU DEFAULT · ${row.company || 'WTC'}` : (ended ? 'HISTORICAL WINDOW' : 'ACTIVE SHIFT'),
+        pill: isDaytimeWs
+          ? `DAYTIME HOURS · ${wsCo}`
+          : (row.is_bu_default ? `BU DEFAULT · ${wsCo}` : (ended ? 'HISTORICAL WINDOW' : 'ACTIVE SHIFT')),
         cards: [
-          { lbl: 'REGULAR CLOCK WINDOW', tag: row.is_bu_default ? 'BU DEFAULT' : 'SHIFT TIMING', tone: 'good', val: `${row.start_time} - ${row.end_time}`, sub1: `${fmtNum(row.hours || 8, 1)}h · Workdays: ${row.workdays_label || 'Mon-Sat'}`, sub2: `${row.overnight ? 'Overnight (+1d)' : 'Same Day'} · Grace set in Policy Group`, pct: 95 },
-          { lbl: 'TIMING EXCEPTIONS', tag: row.has_day_timings ? 'CUSTOM TIMING' : 'UNIFORM', tone: row.has_day_timings ? 'info' : 'good', val: row.day_schedule_summary || 'Same Every Workday', sub1: row.has_day_timings ? 'Weekday / Date Overrides Active' : 'Same timing on all workdays', sub2: `Entity: ${row.company || 'WTC'}`, pct: 90 },
-          { lbl: 'ASSOCIATED STAFF & BACKFILL', tag: `${fmtNum(row.associated_staff_count || 0)} STAFF`, tone: 'info', val: `${fmtNum(row.associated_staff_count || 0)} Staff`, sub1: row.is_bu_default ? `Default for all ${row.company || 'WTC'} staff` : 'Assigned to this shift', sub2: 'Changes backfill from Effective Date', pct: 88 },
+          { lbl: 'REGULAR CLOCK WINDOW', tag: isDaytimeWs ? 'DAYTIME HOURS' : (row.is_bu_default ? 'BU DEFAULT' : 'SHIFT TIMING'), tone: 'good', val: `${row.start_time} - ${row.end_time}`, sub1: `${fmtNum(row.hours || 8, 1)}h · Workdays: ${row.workdays_label || 'Mon-Sat'}`, sub2: `${row.overnight ? 'Overnight (+1d)' : 'Same Day'} · Grace set in Policy Group`, pct: 95 },
+          { lbl: 'DAYTIME VS NIGHT CUTOFF', tag: isDaytimeWs ? 'ACTIVE DAYTIME' : 'REFERENCE', tone: isDaytimeWs ? 'good' : 'info', val: isDaytimeWs ? 'Active Daytime Shift' : (dtWinWs.shiftName || 'Day Shift'), sub1: isDaytimeWs ? `Daytime: ${dtWinWs.rangeLabel} · Night starts ${dtWinWs.end_time}+` : `${wsCo} Daytime: ${dtWinWs.rangeLabel} (${dtWinWs.nightLabel} Night)`, sub2: row.has_day_timings ? (row.day_schedule_summary || 'Weekday / Date Overrides Active') : 'Same timing on all workdays', pct: isDaytimeWs ? 100 : 72 },
+          { lbl: 'ASSOCIATED STAFF & BACKFILL', tag: `${fmtNum(row.associated_staff_count || 0)} STAFF`, tone: 'info', val: `${fmtNum(row.associated_staff_count || 0)} Staff`, sub1: row.is_bu_default ? `Default for all ${wsCo} staff` : 'Assigned to this shift', sub2: 'Changes backfill from Effective Date', pct: 88 },
           { lbl: 'EFFECTIVE WINDOW', tag: ended ? 'HISTORICAL' : 'OPEN', tone: ended ? 'warn' : 'good', val: fmtDateDMY(row.start_date), sub1: `Start: ${fmtDateDMY(row.start_date)}`, sub2: `End: ${row.end_date ? fmtDateDMY(row.end_date) : 'Open (Active)'}`, pct: ended ? 60 : 100 }
         ]
       };
@@ -166483,6 +166707,41 @@
         scrollSubgrid: 'truck_windows',
         labelHtml: ctx => `<span>Truck Size Windows</span> <span data-no-i18n="1">(${Array.isArray(ctx.eqWindows) ? ctx.eqWindows.length : 0})</span>`,
         when: ctx => !ctx.isDomain && Boolean(ctx.isEquipInspect)
+      }
+    ],
+    work_shifts: [
+      {
+        id: 'inspSetDaytimeShiftBtn',
+        tier: 1,
+        icon: 'sun',
+        cls: ctx => {
+          const code = normalizeShiftCodeAlias((ctx.row && (ctx.row.shift_code || ctx.row.shift_id || ctx.row.id)) || '');
+          const isCur = Boolean(code && getCompanyDaytimeShiftId(ctx.row && ctx.row.company) === code);
+          return isCur ? 'pa-cmd-btn-accent' : '';
+        },
+        label: ctx => {
+          const code = normalizeShiftCodeAlias((ctx.row && (ctx.row.shift_code || ctx.row.shift_id || ctx.row.id)) || '');
+          const isCur = Boolean(code && getCompanyDaytimeShiftId(ctx.row && ctx.row.company) === code);
+          return isCur ? 'Active Daytime Shift' : 'Use for Daytime Hours';
+        },
+        tip: 'Define this work shift as the company Daytime Hours window; times outside it count as Night time',
+        when: ctx => !ctx.isDomain && ctx.row && !ctx.row.voided && (!ctx.row.end_date || String(ctx.row.end_date).slice(0, 10) >= todayISO()) && canEditShiftsAndRules(null, ctx.row.company),
+        onClick: (ctx, _ev, btn) => {
+          const code = normalizeShiftCodeAlias((ctx.row && (ctx.row.shift_code || ctx.row.shift_id || ctx.row.id)) || '');
+          const co = (ctx.row && ctx.row.company) || '';
+          if (!code) return;
+          if (getCompanyDaytimeShiftId(co) === code) {
+            toast('Already set as Daytime Hours for this company', 'info');
+            return;
+          }
+          const res = setCompanyDaytimeShift(code, co);
+          if (res && res.ok) {
+            toast(`Daytime Hours set to ${ctx.row.name || code} for ${co}`, 'ok');
+            showRecordInspector('work_shifts', ctx.row.id, { full360: true, _keepFocusId: btn && btn.id });
+          } else {
+            toast((res && res.error) || 'Could not update Daytime Hours', 'warn');
+          }
+        }
       }
     ]
   };
@@ -170634,7 +170893,7 @@
           curSaleTp !== String(row.sale_type || 'Delivery').trim()
         )) {
           const canOt = curSaleTp === 'Delivery' && (/^company/i.test(curTrBy) || isCompanyDriver(curDrv, row.company, effDtOt));
-          otSel.value = (canOt && isOvertimeTime(curTime)) ? 'Yes' : 'No';
+          otSel.value = (canOt && isOvertimeTime(curTime, row.company, effDtOt)) ? 'Yes' : 'No';
         }
         const sc = resolveInspectorSalesTicketCalc(row, {
           date: getModVal('date') || row.date,
@@ -170673,7 +170932,7 @@
           curTrBy !== String(origTrByDef).trim()
         )) {
           const canOt = !isModSuppDeliv && (/^company/i.test(curTrBy) || isCompanyDriver(curDrv, row.company, effDtOt));
-          otSel.value = (canOt && isOvertimeTime(curTime)) ? 'Yes' : 'No';
+          otSel.value = (canOt && isOvertimeTime(curTime, row.company, effDtOt)) ? 'Yes' : 'No';
         }
         ['truck_owner', 'trans_unit_cost'].forEach(fk => {
           const el = $('insp_edit_' + fk);
@@ -176023,6 +176282,14 @@
         // Who uses the attendance machine (att_capture) keeps its own clock too.
         const curCapTs = String((curObj && curObj.att_capture && curObj.att_capture.updated_at) || '');
         const incCapTs = String((incObj.att_capture && incObj.att_capture.updated_at) || '');
+        // Sub-clock 4: Daytime Hours shift selector (daytime_shift = { shift_id, updated_at }).
+        const _validDaytime = v => (v && typeof v === 'object' && !Array.isArray(v) && typeof v.shift_id === 'string' && v.shift_id.trim())
+          ? { shift_id: v.shift_id.trim(), updated_at: String(v.updated_at || '') }
+          : null;
+        const curDayObj = _validDaytime(curObj && curObj.daytime_shift);
+        const incDayObj = _validDaytime(incObj.daytime_shift);
+        const curDayTs = String((curDayObj && curDayObj.updated_at) || '');
+        const incDayTs = String((incDayObj && incDayObj.updated_at) || '');
         // Posted perk months merge month by month on their own rule (higher rev, then the earlier posting).
         const perkPm = opts.skipPerkPostings
           ? { map: (curObj && curObj.perk_postings) || {}, changed: false }
@@ -176051,6 +176318,15 @@
             const incMs = Date.parse(String(incObj.updated_at || ''));
             bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(incMs) ? incMs + 1000 : 0);
           }
+          if (curDayObj && (!incDayObj || (curDayTs && (!incDayTs || curDayTs > incDayTs)))) {
+            merged.daytime_shift = curDayObj;
+            const incMs = Date.parse(String(incObj.updated_at || ''));
+            bumpedMs = Math.max(bumpedMs, Date.now(), Number.isFinite(incMs) ? incMs + 1000 : 0);
+          } else if (incDayObj) {
+            merged.daytime_shift = incDayObj;
+          } else {
+            delete merged.daytime_shift;
+          }
           if (bumpedMs > 0) merged.updated_at = new Date(bumpedMs).toISOString();
           _LEGACY_CO_TIMELINE_OVERRIDE_KEYS.forEach(k => { delete merged[k]; });
           delete merged.math_override_at;
@@ -176060,12 +176336,13 @@
           ws.companyPolicyDefaults[normKey] = merged;
           _holidayCfgRev = (_holidayCfgRev || 0) + 1;
           changed = true;
-        } else if (curObj && ((incObj.holidays && incHolTs > curHolTs) || (incTl && (!curTl || incTlTs > curTlTs)) || (incObj.att_capture && incCapTs > curCapTs))) {
+        } else if (curObj && ((incObj.holidays && incHolTs > curHolTs) || (incTl && (!curTl || incTlTs > curTlTs)) || (incObj.att_capture && incCapTs > curCapTs) || (incDayObj && (!curDayObj || (incDayTs && (!curDayTs || incDayTs > curDayTs)))))) {
           const curMs = Date.parse(String(curObj.updated_at || ''));
           const nextMs = Math.max(Date.now(), Number.isFinite(curMs) ? curMs + 1000 : 0);
           const patch = { updated_at: new Date(nextMs).toISOString() };
           if (incObj.holidays && incHolTs > curHolTs) patch.holidays = incObj.holidays;
           if (incObj.att_capture && incCapTs > curCapTs) patch.att_capture = incObj.att_capture;
+          if (incDayObj && (!curDayObj || (incDayTs && (!curDayTs || incDayTs > curDayTs)))) patch.daytime_shift = incDayObj;
           if (incTl && (!curTl || incTlTs > curTlTs)) {
             patch.policy_timeline = incTl.map(w => _stripLegacyCoTimelineWinFields(Object.assign({}, w)));
             patch.policy_timeline_updated_at = incTlTs;
@@ -181988,7 +182265,9 @@
           const rv = remCoDef[ck];
           const cTs = (cv && typeof cv === 'object') ? String(cv.updated_at || '') : '';
           const rTs = (rv && typeof rv === 'object') ? String(rv.updated_at || '') : '';
-          if (!rv || cTs > rTs) pushChanges = true;
+          const cDtTs = (cv && cv.daytime_shift && typeof cv.daytime_shift === 'object') ? String(cv.daytime_shift.updated_at || '') : '';
+          const rDtTs = (rv && rv.daytime_shift && typeof rv.daytime_shift === 'object') ? String(rv.daytime_shift.updated_at || '') : '';
+          if (!rv || cTs > rTs || (cDtTs && (!rDtTs || cDtTs > rDtTs))) pushChanges = true;
         });
         const remSr = remWs.staffRules || {};
         Object.entries(STATE.workSchedules.staffRules || {}).forEach(([rk, rv]) => {
@@ -203239,7 +203518,7 @@
   // kind 'shift': companyOpt is the company the delete runs for ('All Companies' for a company-wide custom shift).
   // kind 'policy': a group delete is global, so every company's staff are read.
   function computeTemplateDeleteImpact(kind, id, companyOpt = '') {
-    const out = { kind, id: String(id || ''), groups: [], activeCount: 0, endedCount: 0, newDefaults: [], timelineStaff: 0, timelineCos: [] };
+    const out = { kind, id: String(id || ''), groups: [], activeCount: 0, endedCount: 0, newDefaults: [], newDaytimeShifts: [], timelineStaff: 0, timelineCos: [] };
     const byKey = new Map();
     const addPerson = (s, toId, toName, toBuiltin) => {
       const co = String(s.company || '').trim();
@@ -203289,6 +203568,13 @@
         if (stillHasDef) return;
         newDefCos.add(coN);
         out.newDefaults.push({ company: co, toId: fb.id, toName: fb.name, toBuiltin: Boolean(fb.isBuiltin) });
+      });
+      targetCos.forEach(co => {
+        if (getCompanyDaytimeShiftId(co) !== normCode) return;
+        const dtFbId = _daytimeDeleteFallbackFor(co, normCode);
+        if (!dtFbId || dtFbId === normCode) return;
+        const fbSh = getShiftTypes(co).find(x => x.id === dtFbId) || null;
+        out.newDaytimeShifts.push({ company: co, toId: dtFbId, toName: (fbSh && fbSh.name) || dtFbId, toBuiltin: Boolean(fbSh && fbSh.isBuiltin) });
       });
       getKioskStaffDirectory({ includeEnded: true, lite: true, allIndustries: isAllCo }).forEach(s => {
         if (!s || !targetN.has(norm(s.company))) return;
@@ -203371,12 +203657,16 @@
     const defHtml = impact.newDefaults.map(d =>
       `<div class="att-del-imp-note is-def"><span>New company default</span> ${tplName(d.toName, d.toBuiltin)}${coTag(d.company)}</div>`
     ).join('');
+    const daytimeHtml = (impact.newDaytimeShifts || []).map(d =>
+      `<div class="att-del-imp-note is-def"><span>New Daytime Hours shift</span> ${tplName(d.toName, d.toBuiltin)}${coTag(d.company)}</div>`
+    ).join('');
     return `
       ${head}
       ${groupsHtml}
       ${endedHtml}
       ${tlHtml}
       ${defHtml}
+      ${daytimeHtml}
       <div class="att-del-imp-hint">Click Confirm again to delete</div>
     `;
   }
@@ -203606,6 +203896,17 @@
     const preFallbackByCo = new Map(targetCompanies.map(c => [norm(c), _shiftDeleteFallbackFor(c, normCode)]));
     const snapSt = JSON.parse(JSON.stringify(ws.shiftTypes || []));
     const snapSr = JSON.parse(JSON.stringify(ws.staffRules || {}));
+    const snapCpd = JSON.parse(JSON.stringify(ws.companyPolicyDefaults || {}));
+    const preDaytimeFallbackByCo = new Map();
+    const dtCos = (isDeletingUniversalCustom || !delCo || isReqAllCo) ? targetCompanies : [delCo];
+    dtCos.forEach(cName => {
+      const cN = norm(cName);
+      if (!cN || preDaytimeFallbackByCo.has(cN)) return;
+      if (getCompanyDaytimeShiftId(cName) === normCode) {
+        const dtFb = _daytimeDeleteFallbackFor(cName, normCode);
+        if (dtFb && dtFb !== normCode) preDaytimeFallbackByCo.set(cN, { company: cName, shift_id: dtFb });
+      }
+    });
     const snapSeedWs = SEED && SEED.records && Array.isArray(SEED.records.work_shifts) ? JSON.parse(JSON.stringify(SEED.records.work_shifts)) : null;
     const snapCustWs = STATE && STATE.customRecords && Array.isArray(STATE.customRecords.work_shifts) ? JSON.parse(JSON.stringify(STATE.customRecords.work_shifts)) : null;
     const today = todayISO();
@@ -203874,6 +204175,27 @@
       if (nextDef) coFallbackShiftId.set(coN, nextDef.id);
     });
     const globalFallbackShiftId = coFallbackShiftId.get(delCoNorm) || Array.from(coFallbackShiftId.values())[0] || 'day_8_4';
+    if (preDaytimeFallbackByCo.size) {
+      if (!ws.companyPolicyDefaults || typeof ws.companyPolicyDefaults !== 'object') ws.companyPolicyDefaults = {};
+      preDaytimeFallbackByCo.forEach((info, coN) => {
+        const curDef = (ws.companyPolicyDefaults[coN] && typeof ws.companyPolicyDefaults[coN] === 'object')
+          ? ws.companyPolicyDefaults[coN]
+          : {
+              company: info.company,
+              policy_group_id: typeof getCompanyDefaultPolicyGroupId === 'function' ? getCompanyDefaultPolicyGroupId(info.company) : 'standard',
+              updated_at: modStamp,
+              updated_by: u.full_name || u.email || 'admin'
+            };
+        const prevDtTs = (curDef.daytime_shift && typeof curDef.daytime_shift === 'object' && curDef.daytime_shift.updated_at) ? curDef.daytime_shift.updated_at : '';
+        const baseDtTs = prevDtTs > String(curDef.updated_at || '') ? prevDtTs : (curDef.updated_at || modStamp);
+        const dtNextTs = _nextWsUpdatedIso(baseDtTs);
+        ws.companyPolicyDefaults[coN] = Object.assign({}, curDef, {
+          company: curDef.company || info.company,
+          daytime_shift: { shift_id: info.shift_id, updated_at: dtNextTs },
+          updated_at: dtNextTs
+        });
+      });
+    }
     // Company-wide delete: an older bare-name rule applies in every company of the person, and each company has
     // its own replacement. Give each of the person's companies its own keyed copy on that company's replacement
     // (as the single-company branch does), so nobody lands on another company's pick.
@@ -204007,6 +204329,7 @@
         if (srvRes && srvRes.ok === false && !srvRes.local) {
           ws.shiftTypes = snapSt;
           ws.staffRules = snapSr;
+          ws.companyPolicyDefaults = snapCpd;
           if (snapSeedWs && SEED && SEED.records) SEED.records.work_shifts = snapSeedWs;
           if (snapCustWs && STATE && STATE.customRecords) STATE.customRecords.work_shifts = snapCustWs;
           _TIME24_WS_REV++;
@@ -217340,6 +217663,7 @@
       : ((existing && existing.start_date) || todayISO());
     const curCoDef = getBuDefaultShift(defCo);
     const initIsBuDef = Boolean(existing && ((curCoDef && normalizeShiftCodeAlias(curCoDef.shift_code) === existing.id) || existing.is_bu_default));
+    const initIsDaytime = Boolean(existing && !cohortProp && defCo && defCo !== 'All Companies' && getCompanyDaytimeShiftId(defCo) === existing.id);
     const viewerAllowed = allowedCompanyNames();
     const pinnedSingleCo = COMPANY_BU_MATCH[STATE.company] || '';
     const stmBaseCos = (pinnedSingleCo ? getAttendanceDefaultsCompanies(STATE.company) : getActiveIndustryBuList(opts.company || STATE.company))
@@ -217612,10 +217936,16 @@
             <label>Active Workdays</label>
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
               <div class="ssm-day-pills" id="stmDaysBar">${renderActiveDayPillsHtml()}</div>
-              <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:pointer;margin:0">
-                <input type="checkbox" id="stmBuDefault" ${initIsBuDef ? 'checked' : ''}${cohortLockAttr}>
-                <span>Set as Company Default Shift</span>
-              </label>
+              <div style="display:flex;align-items:center;flex-wrap:wrap;gap:12px">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:pointer;margin:0">
+                  <input type="checkbox" id="stmBuDefault" ${initIsBuDef ? 'checked' : ''}${cohortLockAttr}>
+                  <span>Set as Company Default Shift</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:${initIsDaytime ? 'default' : 'pointer'};margin:0"${initIsDaytime ? ' title="Active Daytime Hours shift for this company; select another shift to switch"' : ''}>
+                  <input type="checkbox" id="stmDaytimeShift" ${initIsDaytime ? 'checked disabled' : ''}${cohortLockAttr}>
+                  <span>Use for Daytime Hours</span>
+                </label>
+              </div>
             </div>
           </div>
           <div class="stm-exc-box">
@@ -217753,6 +218083,13 @@
       if (exBox) exBox.innerHTML = stmExcPresetChipsHtml(stmExcPresetList(co));
       const spBox = $('stmSplitPresetChips');
       if (spBox) spBox.innerHTML = stmSplitPresetChipsHtml(co);
+      const dtChk = $('stmDaytimeShift');
+      if (dtChk && !cohortProp) {
+        const isAllCoStm = /^all(\s+(companies|bus))?$/i.test(co.trim());
+        const isDtCo = Boolean(existing && !isAllCoStm && getCompanyDaytimeShiftId(co) === existing.id);
+        dtChk.checked = isDtCo;
+        dtChk.disabled = isDtCo;
+      }
       const delBtn = $('stmDeleteBtn');
       if (delBtn && existing) {
         const isCustomAllCoShift = Boolean(hasActiveUniversalCustomShift && /^all(\s+(companies|bus))?$/i.test(co.trim()));
@@ -218101,6 +218438,7 @@
       const spE2 = normalize24hClockTime($('stmSplitE2')?.value || '23:00', '23:00');
       const effDt = String($('stmStartDate')?.value || todayISO()).slice(0, 10);
       const isBuDef = Boolean($('stmBuDefault')?.checked);
+      const isDaytimeChk = Boolean($('stmDaytimeShift')?.checked);
       const isDiffOn = Boolean($('stmDiffChk')?.checked);
       const doBackfill = Boolean($('stmBackfill')?.checked);
       if (cohortProp) {
@@ -218210,6 +218548,7 @@
         backfill: doBackfill
       });
       if (res.ok) {
+        if (isDaytimeChk) setCompanyDaytimeShift(res.shiftType.id, co);
         const bf = res.backfill || { staffUpdated: 0, attUpdated: 0, punchesUpdated: 0 };
         const winTxt = res.shiftType.split_enabled && res.shiftType.split_window_label
           ? res.shiftType.split_window_label
@@ -227710,6 +228049,23 @@
                       const hasExc = excSum !== 'Same Every Workday';
                       const defShiftCos = companyDefaultsTargets.filter(co => normalizeShiftCodeAlias((getBuDefaultShift(co) && getBuDefaultShift(co).shift_code) || 'day_8_4') === st.id);
                       const shiftDefBadge = formatCoDefaultBadgeMeta(defShiftCos, companyDefaultsTargets.length);
+                      const daytimeCos = companyDefaultsTargets.filter(co => getCompanyDaytimeShiftId(co) === st.id);
+                      const dtTargetCoCount = companyDefaultsTargets.length;
+                      const cardEditCo = (st && st._unionCo) || shiftCatalogCo;
+                      const isDaytimeSelected = dtTargetCoCount
+                        ? (daytimeCos.length === dtTargetCoCount)
+                        : (getCompanyDaytimeShiftId(cardEditCo) === st.id);
+                      const isDaytimePartial = !isDaytimeSelected && daytimeCos.length > 0;
+                      const daytimeBtnText = isDaytimeSelected ? 'Daytime Hours' : (isDaytimePartial ? 'Daytime (Some)' : 'Set Daytime');
+                      const daytimeTip = dtTargetCoCount > 1
+                        ? (isDaytimeSelected
+                            ? 'Daytime Hours active for all companies (outside hours count as Night)'
+                            : (isDaytimePartial
+                                ? 'Daytime Hours active for selected companies (click to apply to all)'
+                                : 'Use this work shift as Daytime Hours for all companies'))
+                        : (isDaytimeSelected
+                            ? 'Daytime Hours active for this company (times outside this shift count as Night)'
+                            : 'Use this work shift as Daytime Hours (switches off the current Daytime shift)');
                       const winTxt = st.split_enabled && st.split_window_label
                         ? st.split_window_label
                         : `${st.start_time} - ${st.end_time}${st.overnight ? ' (+1d)' : ''}`;
@@ -227719,8 +228075,8 @@
                             return coList.some(x => x.id === st.id) && coList.filter(x => x.id !== st.id).length < 1;
                           })
                         : shiftTypesCatalog.length <= 1;
-                      const cardEditCo = (st && st._unionCo) || shiftCatalogCo;
                       const cardShiftEditCoAttr = cardEditCo ? ` data-edit-co="${esc(cardEditCo)}"` : shiftEditCoAttr;
+                      const daytimeSetCoAttr = isGroupShiftScope ? shiftOrderCoAttr : cardShiftEditCoAttr;
                       return `
                         <div class="att-template-cell" data-drag-kind="shift" data-drag-id="${esc(st.id)}"${shiftOrderCoAttr}${(canWriteShiftCat && !STATE.kioskLocked) ? ' draggable="true"' : ''}>
                           <div class="shift-type-card-slot" data-tone="${esc(st.tone)}">
@@ -227737,6 +228093,7 @@
                                 <span class="stc-time mono">${esc(winTxt)}</span>
                                 <span class="stc-hrs-pill">${fmtNum(st.hours, 1)}h</span>
                               </div>
+                              <span class="stc-daytime-ph" aria-hidden="true"></span>
                               <div class="stc-foot">
                                 <div class="stc-chips">
                                   <span class="att-meta-pill">${esc(formatWorkdaysCompact(st.days))}</span>
@@ -227747,6 +228104,11 @@
                                   <span class="att-card-chev">${ic('chevron_right')}</span>
                                 </span>
                               </div>
+                            </button>
+                            <button type="button" class="stc-daytime-btn no-print ${isDaytimeSelected ? 'is-active' : (isDaytimePartial ? 'is-partial' : '')}" role="radio" aria-checked="${isDaytimeSelected ? 'true' : 'false'}" data-tone="${esc(st.tone)}" data-set-daytime-shift="${esc(st.id)}"${daytimeSetCoAttr} data-ui-tip="${esc(daytimeTip)}" aria-label="${esc(daytimeBtnText)}"${(canWriteShiftCat && !STATE.kioskLocked) ? '' : ' disabled'}>
+                              ${ic('sun')}
+                              <span>${daytimeBtnText}</span>
+                              ${isDaytimePartial ? `<span class="stc-daytime-frac mono" data-no-i18n="1">${fmtNum(daytimeCos.length)}/${fmtNum(dtTargetCoCount)}</span>` : ''}
                             </button>
                             <div class="att-card-tools no-print">
                               ${(canWriteShiftCat && !STATE.kioskLocked) ? `
@@ -229328,6 +229690,60 @@
       });
     };
     syncAttOrdBtnsForDir(container);
+    const syncShiftCardDaytimeBtns = root => {
+      if (!root) return;
+      const writes = [];
+      root.querySelectorAll('.shift-type-card-slot').forEach(slot => {
+        const ph = slot.querySelector('.stc-daytime-ph');
+        const btn = slot.querySelector('.stc-daytime-btn');
+        if (!ph || !btn) return;
+        const topVal = Math.round(ph.getBoundingClientRect().top - slot.getBoundingClientRect().top);
+        if (Number.isFinite(topVal) && topVal >= 0) writes.push([btn, `${topVal}px`]);
+      });
+      writes.forEach(([btn, topPx]) => {
+        if (btn.style.top !== topPx) btn.style.top = topPx;
+      });
+    };
+    syncShiftCardDaytimeBtns(container);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => syncShiftCardDaytimeBtns(container));
+    }
+    if (typeof ResizeObserver === 'function') {
+      container.querySelectorAll('.shift-types-strip').forEach(strip => {
+        if (strip._daytimeBtnRo) return;
+        strip._daytimeBtnRo = new ResizeObserver(() => syncShiftCardDaytimeBtns(strip));
+        strip._daytimeBtnRo.observe(strip);
+      });
+    }
+    container.querySelectorAll('[data-set-daytime-shift]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        if (STATE.kioskLocked || btn.disabled) return;
+        const shiftId = btn.getAttribute('data-set-daytime-shift') || '';
+        const editCo = btn.getAttribute('data-edit-co') || '';
+        const targetScopeCo = editCo || (/^(all(\s+(companies|bus))?|manufacturing-group)$/i.test(String(STATE.company || '').trim()) || /^industry:/i.test(String(STATE.company || '').trim()) ? '' : (COMPANY_BU_MATCH[STATE.company] || ''));
+        if (!shiftId) return;
+        const scopeCheckCos = targetScopeCo ? [targetScopeCo] : getAttendanceDefaultsCompanies(STATE.company);
+        if (!scopeCheckCos.some(c => canEditShiftsAndRules(null, c))) {
+          toast(_trAttUi('Supervisor or Owner permissions required to update shifts'), 'warn');
+          return;
+        }
+        const coTargets = targetScopeCo ? [targetScopeCo] : getAttendanceDefaultsCompanies(STATE.company);
+        const alreadyAll = coTargets.length > 0 && coTargets.every(c => getCompanyDaytimeShiftId(c) === normalizeShiftCodeAlias(shiftId));
+        if (alreadyAll) {
+          toast(_trAttUi('Already set as the active Daytime Hours shift'), 'info');
+          return;
+        }
+        const res = setCompanyDaytimeShift(shiftId, targetScopeCo);
+        if (res && res.ok) {
+          const dtWin = resolveCompanyDaytimeWindow(res.companies[0] || targetScopeCo, todayISO());
+          toast(`${_trAttUi('Daytime Hours linked to')} ${dtWin.shiftName} (${dtWin.rangeLabel})`, 'ok');
+          refreshCatalogUi();
+        } else {
+          toast(_trAttUi((res && res.error) || 'Could not update Daytime Hours'), 'warn');
+        }
+      });
+    });
     if (typeof MutationObserver === 'function' && !window._attOrdDirObserver && document.documentElement) {
       window._attOrdDirObserver = new MutationObserver(() => syncAttOrdBtnsForDir(document));
       window._attOrdDirObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['dir'] });
@@ -229384,7 +229800,7 @@
         }
         // The card's staff count follows the roster status filter; the preview reads every staff member, so a
         // delete that moves anyone (or changes a default) always asks twice, whatever the filter shows.
-        const impactTotal = impact ? (impact.activeCount + impact.endedCount + impact.newDefaults.length + impact.timelineStaff + impact.timelineCos.length) : 0;
+        const impactTotal = impact ? (impact.activeCount + impact.endedCount + impact.newDefaults.length + (impact.newDaytimeShifts ? impact.newDaytimeShifts.length : 0) + impact.timelineStaff + impact.timelineCos.length) : 0;
         const needConfirm = btn.getAttribute('data-del-confirm') === '1' || impactTotal > 0;
         if (needConfirm && btn.dataset.armed !== '1') {
           container.querySelectorAll('.att-card-del-btn.armed').forEach(other => {

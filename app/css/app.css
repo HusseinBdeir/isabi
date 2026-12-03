@@ -29876,6 +29876,99 @@ label.exp-inline-bar-lbl {
     min-width: 30px;
   }
 }
+/* Daytime Hours exclusive selector button inside each work-shift card (.shift-type-card-slot) */
+.stc-daytime-ph {
+  display: block;
+  height: 24px;
+  margin-top: auto;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+.shift-type-card-slot .stc-foot {
+  margin-top: 0;
+}
+.stc-daytime-btn {
+  --att-accent: var(--brass);
+  position: absolute;
+  inset-inline-start: 13px;
+  z-index: 2;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  max-width: calc(100% - 26px);
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 10.6px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease;
+}
+.stc-daytime-btn svg.ic {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+.stc-daytime-btn:not(:disabled):hover,
+.stc-daytime-btn:not(:disabled):focus-visible {
+  border-color: var(--brass);
+  background: var(--brass-tint);
+  color: var(--ink);
+  outline: none;
+}
+.stc-daytime-btn.is-active {
+  border-color: var(--brass-border);
+  background: var(--brass-tint);
+  color: #7C5100;
+  font-weight: 800;
+  box-shadow: 0 1px 2px rgba(15, 30, 56, 0.06);
+}
+.stc-daytime-btn.is-partial {
+  border-style: dashed;
+  border-color: var(--brass-border);
+  background: color-mix(in srgb, var(--brass-tint) 60%, var(--surface));
+  color: #7C5100;
+}
+.stc-daytime-frac {
+  font-size: 10px;
+  opacity: 0.85;
+}
+.stc-daytime-btn:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+.shift-type-card-slot:has(> .shift-type-card:not(:disabled):hover) > .stc-daytime-btn {
+  transform: translateY(-1px);
+}
+:root[data-theme="dark"] .stc-daytime-btn.is-active {
+  border-color: rgba(217, 165, 74, 0.56);
+  background: rgba(217, 165, 74, 0.18);
+  color: #F5CE7A;
+}
+:root[data-theme="dark"] .stc-daytime-btn.is-partial {
+  border-color: rgba(217, 165, 74, 0.45);
+  background: rgba(217, 165, 74, 0.11);
+  color: #F5CE7A;
+}
+@media (pointer: coarse) {
+  .stc-daytime-ph {
+    height: 30px;
+  }
+  .stc-daytime-btn {
+    height: 30px;
+    padding: 0 11px;
+    font-size: 11px;
+  }
+}
+
 /* Clone sits between the reorder pill and Delete inside the in-card toolbar (.att-card-ctrl-bar) */
 .att-card-clone-btn {
   appearance: none;

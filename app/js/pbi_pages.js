@@ -8474,7 +8474,12 @@
             { label: 'OT Trips', key: 'ot_trips', r: true, fmt: v => v ? `<b style="color:var(--warn)">${fmtNum(v)}</b>` : '0' },
             { label: 'Qty Hauled', key: 'qty', r: true, fmt: v => fmtNum(v, 0) }
           ], drvList, {
-            subtitle: 'Pale navy row = Company driver · Overtime is paid only on Company-fleet loads outside 06:00–17:59',
+            subtitle: (() => {
+              const w = (typeof window !== 'undefined' && window.MFG_DAYTIME && typeof window.MFG_DAYTIME.resolveWindow === 'function')
+                ? window.MFG_DAYTIME.resolveWindow('', '')
+                : { shiftName: 'Day Shift', rangeLabel: '08:00-16:00' };
+              return `Pale navy row = Company driver · Overtime is paid only on Company-fleet loads outside ${w.shiftName} (${w.rangeLabel})`;
+            })(),
             rowNavy: r => r.is_company === 'Yes',
             unitLabel: 'drivers'
           })}
