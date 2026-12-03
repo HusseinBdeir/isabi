@@ -911,6 +911,130 @@ console.log('\n[5. Official Books / Official Only RBAC & null-clear parity]');
     && rSync2?.official === undefined && rSync2?.official_only === undefined
     && rSync1Clr && !Object.prototype.hasOwnProperty.call(rSync1Clr, 'official') && !Object.prototype.hasOwnProperty.call(rSync1Clr, 'official_only'),
     { rSync1, rSync2, rSync1Clr });
+
+  const domRowBase = { id: 'TRD-BS-1', date: '2026-12-01', company: 'Shacman', customer: 'ZZ BS', ttc_usd: 1000, vat_usd: 99.1 };
+  const domCreateOwner = await api('industry_domain_store', {
+    token: OWNER_TOK,
+    body: { industryCustomRows: { trd_sales: [domRowBase] } }
+  });
+  const domSetOwner = await api('industry_domain_store', {
+    token: OWNER_TOK,
+    body: { industryCustomRows: { trd_sales: [{ ...domRowBase, rev: 2, official: true, official_only: true }] } }
+  });
+  const domWordsOmit = await api('industry_domain_store', {
+    token: seedWordsTax,
+    body: { industryCustomRows: { trd_sales: [{ ...domRowBase, rev: 3, company: 'WTC' }] } }
+  });
+  const domWordsShac = await (async () => {
+    d1.db.prepare('INSERT INTO users (id, full_name, email, role, companies, pbi_access, statements_access, custom_perms) VALUES (?,?,?,?,?,?,?,?)')
+      .run('u14', 'Shac Words Tax', 'shac.wordstax@example.test', 'Custom', 'Shacman', 'full', 'full',
+        JSON.stringify({ rights: { enter_dispatch: true, modify_text: true, modify_data: false, read_fin: true } }));
+    d1.db.prepare('INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies) VALUES (?,?,?,?,?,?)')
+      .run('sess-u14', 'u14', 'shac.wordstax@example.test', 'Shac Words Tax', 'Custom', 'Shacman');
+    const tok = await signEdgeSession({
+      sid: 'sess-u14', sub: 'u14', email: 'shac.wordstax@example.test', name: 'Shac Words Tax', role: 'Custom', companies: 'Shacman',
+      pbi_access: 'full', statements_access: 'full',
+      custom_perms: { rights: { enter_dispatch: true, modify_text: true, modify_data: false, read_fin: true } }
+    }, env);
+    return api('industry_domain_store', {
+      token: tok,
+      body: { industryCustomRows: { trd_sales: [{ ...domRowBase, rev: 3, customer: 'ZZ Edited Note' }] } }
+    });
+  })();
+  const domSupUntaxedVoid = await (async () => {
+    d1.db.prepare('INSERT INTO users (id, full_name, email, role, companies, pbi_access, statements_access, custom_perms) VALUES (?,?,?,?,?,?,?,?)')
+      .run('u15', 'Shac Ops Sup', 'shac.opssup@example.test', 'Custom', 'Shacman', 'partial', 'partial',
+        JSON.stringify({ rights: { enter_dispatch: true, modify_text: true, modify_data: true, void_data: true, read_ops: true, read_fin: false } }));
+    d1.db.prepare('INSERT INTO auth_sessions (id, user_id, email, full_name, role, companies) VALUES (?,?,?,?,?,?)')
+      .run('sess-u15', 'u15', 'shac.opssup@example.test', 'Shac Ops Sup', 'Custom', 'Shacman');
+    const tok = await signEdgeSession({
+      sid: 'sess-u15', sub: 'u15', email: 'shac.opssup@example.test', name: 'Shac Ops Sup', role: 'Custom', companies: 'Shacman',
+      pbi_access: 'partial', statements_access: 'partial',
+      custom_perms: { rights: { enter_dispatch: true, modify_text: true, modify_data: true, void_data: true, read_ops: true, read_fin: false } }
+    }, env);
+    const badClear = await api('industry_domain_store', {
+      token: tok,
+      body: { industryCustomRows: { trd_sales: [{ ...domRowBase, rev: 3, official: null, official_only: null }] } }
+    });
+    const pureVoid = await api('industry_domain_store', {
+      token: tok,
+      body: { industryCustomRows: { trd_sales: [{ ...domRowBase, rev: 4, voided: true, void_reason: 'Edge RBAC pure void check' }] } }
+    });
+    return { badClear, pureVoid };
+  })();
+  const domRowAfterVoid = d1.db.prepare('SELECT voided, payload_json FROM industry_custom_rows WHERE bucket = ? AND row_id = ?').get('trd_sales', 'TRD-BS-1');
+  const domAfterVoidObj = domRowAfterVoid && domRowAfterVoid.payload_json ? JSON.parse(domRowAfterVoid.payload_json) : {};
+  const domOwnerClear = await api('industry_domain_store', {
+    token: OWNER_TOK,
+    body: { industryCustomRows: { trd_sales: [{ ...domRowBase, rev: 5, voided: false, official: null, official_only: null }] } }
+  });
+  const domRowAfterClear = d1.db.prepare('SELECT voided, payload_json FROM industry_custom_rows WHERE bucket = ? AND row_id = ?').get('trd_sales', 'TRD-BS-1');
+  const domAfterClearObj = domRowAfterClear && domRowAfterClear.payload_json ? JSON.parse(domRowAfterClear.payload_json) : {};
+  const domEditOwnerSet = await api('industry_domain_store', {
+    token: OWNER_TOK,
+    body: { industryRowEdits: { 'WF::TRD_SALES::INV-SH-2026-019': { ind: 'Automotive & Heavy Trading', domainTblKey: 'trd_sales', primaryId: 'INV-SH-2026-019', company: 'Shacman', official: true, official_only: true, rev: 1 } } }
+  });
+  const domEditWordsClear = await api('industry_domain_store', {
+    token: (await api('industry_domain_store', { token: OWNER_TOK, body: {} }), seedWordsTax),
+    body: { industryRowEdits: { 'WF::TRD_SALES::INV-SH-2026-019': { ind: 'Automotive & Heavy Trading', domainTblKey: 'trd_sales', primaryId: 'INV-SH-2026-019', company: 'Shacman', rev: 2 } } }
+  });
+  // Untaxed Supervisor (u15) cannot purge book-scoped row or WF:: edit via purgedRows/purgedEditKeys (403)
+  const tokU15Purge = await signEdgeSession({
+    sid: 'sess-u15', sub: 'u15', email: 'shac.opssup@example.test', name: 'Shac Ops Sup', role: 'Custom', companies: 'Shacman',
+    pbi_access: 'partial', statements_access: 'partial',
+    custom_perms: { rights: { enter_dispatch: true, modify_text: true, modify_data: true, void_data: true, read_ops: true, read_fin: false } }
+  }, env);
+  const domSupPurgeEdit = await api('industry_domain_store', {
+    token: tokU15Purge,
+    body: { purgedEditKeys: ['WF::TRD_SALES::INV-SH-2026-019'] }
+  });
+  await api('industry_domain_store', {
+    token: OWNER_TOK,
+    body: { industryCustomRows: { trd_sales: [{ ...domRowBase, rev: 6, voided: false, official: true, official_only: true }] } }
+  });
+  const domSupPurgeRow = await api('industry_domain_store', {
+    token: tokU15Purge,
+    body: { purgedRows: [{ bucket: 'trd_sales', row_id: 'TRD-BS-1' }] }
+  });
+  const domEditOwnerClear = await api('industry_domain_store', {
+    token: OWNER_TOK,
+    body: { industryRowEdits: { 'WF::TRD_SALES::INV-SH-2026-019': { ind: 'Automotive & Heavy Trading', domainTblKey: 'trd_sales', primaryId: 'INV-SH-2026-019', company: 'Shacman', official: null, official_only: null, rev: 3 } } }
+  });
+  const domOwnerPurgeEdit = await api('industry_domain_store', {
+    token: OWNER_TOK,
+    body: { purgedEditKeys: ['WF::TRD_SALES::INV-SH-2026-019'] }
+  });
+  const domOwnerPurgeRow = await api('industry_domain_store', {
+    token: OWNER_TOK,
+    body: { purgedRows: [{ bucket: 'trd_sales', row_id: 'TRD-BS-1' }] }
+  });
+  const domEditAfterClear = d1.db.prepare('SELECT payload_json FROM industry_row_edits WHERE edit_key = ?').get('WF::TRD_SALES::INV-SH-2026-019');
+  const domEditClearObj = domEditAfterClear && domEditAfterClear.payload_json ? JSON.parse(domEditAfterClear.payload_json) : {};
+  ok('5d. /api/industry_domain_store blocks Words-Only omission-clear, untaxed clear & untaxed purge (403), allows Supervisor pure-void w/ preserved book scope, and deletes keys/rows on Owner clear/purge',
+    domCreateOwner.status === 200 && domSetOwner.status === 200
+    && domWordsShac.status === 403 && domWordsOmit.status === 403
+    && domSupUntaxedVoid.badClear.status === 403 && domSupUntaxedVoid.pureVoid.status === 200
+    && Number(domRowAfterVoid?.voided) === 1 && domAfterVoidObj.official_only === true
+    && domOwnerClear.status === 200 && !Object.prototype.hasOwnProperty.call(domAfterClearObj, 'official_only')
+    && domEditOwnerSet.status === 200 && domEditWordsClear.status === 403 && domEditOwnerClear.status === 200
+    && domSupPurgeEdit.status === 403 && domSupPurgeRow.status === 403
+    && domOwnerPurgeEdit.status === 200 && domOwnerPurgeRow.status === 200
+    && !domEditAfterClear
+    && !Object.prototype.hasOwnProperty.call(domEditClearObj, 'official_only') && !Object.prototype.hasOwnProperty.call(domEditClearObj, 'official'),
+    {
+      domCreateOwner: domCreateOwner.status,
+      domSetOwner: domSetOwner.status,
+      domWordsShac: domWordsShac.status,
+      badClear: domSupUntaxedVoid.badClear.status,
+      pureVoid: domSupUntaxedVoid.pureVoid.status,
+      domAfterVoidObj: { official: domAfterVoidObj.official, official_only: domAfterVoidObj.official_only },
+      domAfterClearObj: { official: domAfterClearObj.official, official_only: domAfterClearObj.official_only },
+      domEditWordsClear: domEditWordsClear.status,
+      domSupPurgeEdit: domSupPurgeEdit.status,
+      domSupPurgeRow: domSupPurgeRow.status,
+      domOwnerPurgeEdit: domOwnerPurgeEdit.status,
+      domOwnerPurgeRow: domOwnerPurgeRow.status
+    });
 }
 
 console.log(`\nSummary: ${pass} passed, ${fail} failed`);
