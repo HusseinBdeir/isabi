@@ -4119,6 +4119,168 @@
     return out;
   }
 
+  const _scopedGlViewCache = new Map();
+  function getScopedGlView(m) {
+    const fallbackTb = getReclassifiedGlTb(m);
+    const fallbackSoa = (m && Array.isArray(m.soa_stream)) ? m.soa_stream : [];
+    if (!_iifeBooted || !SEED || !SEED._recordsReady || !STATE || STATE.period === 'all') {
+      return { tbAll: fallbackTb, soaAll: fallbackSoa };
+    }
+    const rdl = typeof window !== 'undefined' && window.MFG_RDL;
+    if (!rdl || typeof rdl.buildRdlContext !== 'function' || typeof rdl.computeTrialBalanceModel !== 'function') {
+      return { tbAll: fallbackTb, soaAll: fallbackSoa };
+    }
+    const pr = periodRange();
+    if (!pr || !pr.from || !pr.to) {
+      return { tbAll: fallbackTb, soaAll: fallbackSoa };
+    }
+    const ind = typeof getActiveIndustry === 'function' ? getActiveIndustry(STATE.company) : 'Manufacturing';
+    const offScope = isOfficialScopeActive();
+    const demoScope = isDemoScopeActive();
+    const finSig = typeof activeSeatFullFinKey === 'function' ? activeSeatFullFinKey() : 'F1';
+    const permSig = typeof activeSeatCashPermSig === 'function' ? activeSeatCashPermSig() : 'P0';
+    const seatSig = typeof seatScopeSig === 'function' ? seatScopeSig() : '';
+    const dslSig = (typeof window !== 'undefined' && window.MFG_FUEL_ECON && typeof window.MFG_FUEL_ECON.rightsSig === 'function')
+      ? window.MFG_FUEL_ECON.rightsSig() : 'x';
+    const phSig = typeof computePartyHygieneSig === 'function' ? computePartyHygieneSig(ind) : '0';
+    const wmSig = typeof computeWatermarkSig === 'function' ? computeWatermarkSig(ind) : '0';
+    const indEditSig = typeof indCashStrHash === 'function' ? indCashStrHash(JSON.stringify(STATE.industryRowEdits || {})) : '0';
+    const cKey = `${STATE.company}|${ind}|${offScope ? 1 : 0}|${demoScope ? 1 : 0}|${pr.from}|${pr.to}|${STATE.basis}|${SEED._customRev || 0}|${STATE._customRev || 0}|${STATE._indCustomRev || 0}|${SEED._industryRev || 0}|${allowedCompanyNames().join(',')}|${finSig}|${permSig}|${seatSig}|${dslSig}|${phSig}|${wmSig}|${indEditSig}`;
+    if (_scopedGlViewCache.has(cKey)) return _scopedGlViewCache.get(cKey);
+
+    const ctxState = Object.assign({}, STATE, { _officialScopeActive: offScope, isOfficialRecord });
+    const ctx = rdl.buildRdlContext(SEED, ctxState);
+    const kept = Boolean(rdl._stmtModels && typeof rdl._stmtModels.booksKept === 'function' && rdl._stmtModels.booksKept(ctx));
+    let result;
+    if (kept) {
+      const tbModel = rdl.computeTrialBalanceModel(ctx, pr.from, pr.to);
+      const tbAll = [];
+      let sumDr = 0, sumCr = 0;
+      (tbModel && Array.isArray(tbModel.rows) ? tbModel.rows : []).forEach(row => {
+        const dr = round2(Number(row.cDr || 0));
+        const cr = round2(Number(row.cCr || 0));
+        if (dr === 0 && cr === 0) return;
+        sumDr = round2(sumDr + dr);
+        sumCr = round2(sumCr + cr);
+        const code = String((row.acct && row.acct.code) || '');
+        tbAll.push({
+          Code: code,
+          Account: String((row.acct && row.acct.name) || code).split(' / ')[0].trim(),
+          Class: Number(code.charAt(0)) || 1,
+          debit: dr,
+          credit: cr,
+          balance: round2(dr - cr)
+        });
+      });
+      if (tbModel && tbModel.balanced && tbAll.length) {
+        const resDiff = round2(sumDr - sumCr);
+        if (resDiff !== 0 && Math.abs(resDiff) <= 0.05) {
+          const anchor = tbAll.find(r => r.Code === '121') || tbAll.find(r => r.Class === 1 || r.Class === 4) || tbAll[0];
+          if (resDiff > 0) anchor.credit = round2(anchor.credit + resDiff);
+          else anchor.debit = round2(anchor.debit + Math.abs(resDiff));
+          anchor.balance = round2(anchor.debit - anchor.credit);
+        }
+      }
+      let soaAll;
+      if (!offScope && ind === 'Manufacturing' && !demoScope && fallbackSoa.length > 0) {
+        soaAll = fallbackSoa.filter(r => {
+          const d = String((r && r.date) || '').slice(0, 10);
+          return d >= pr.from && d <= pr.to;
+        });
+      } else {
+        const coFallback = (ctx.co && ctx.co !== 'ALL') ? ctx.co : (COMPANY_LABELS[STATE.company] || ind || 'WTC');
+        const jes = typeof rdl.buildJournalEntries === 'function' ? rdl.buildJournalEntries(ctx, pr.to) : [];
+        soaAll = jes
+          .filter(j => j && j.ref !== 'OB-001' && j.date >= pr.from && j.date <= pr.to)
+          .map(j => ({
+            date: j.date,
+            company: j.co || coFallback,
+            doc: j.ref || '',
+            code: String(j.acct_code || ''),
+            account: String(j.acct_name || j.acct_code || '').split(' / ')[0].trim(),
+            detail: j.sub_account || j.source || '',
+            desc: j.description || j.desc || '',
+            debit: round2(Number(j.debit || 0)),
+            credit: round2(Number(j.credit || 0))
+          }));
+      }
+      result = { tbAll, soaAll };
+    } else {
+      const fiscalStart = typeof rdl.fiscalYearStartIso === 'function' ? rdl.fiscalYearStartIso(pr.from) : `${String(pr.from).slice(0, 4)}-01-01`;
+      let tbAll = fallbackTb;
+      let soaSource = fallbackSoa;
+      if (ind !== 'Manufacturing' && typeof getIndustryGlModel === 'function' && fiscalStart) {
+        const prevP = STATE.period;
+        const prevF = STATE.dateFrom;
+        const prevT = STATE.dateTo;
+        let cumModel = null;
+        let ytdModel = null;
+        try {
+          STATE.period = 'custom';
+          STATE.dateFrom = MIN_DATE;
+          STATE.dateTo = pr.to;
+          cumModel = getIndustryGlModel(ind, STATE.company, undefined, { scopePeriod: true });
+          STATE.period = 'custom';
+          STATE.dateFrom = fiscalStart;
+          STATE.dateTo = pr.to;
+          ytdModel = getIndustryGlModel(ind, STATE.company, undefined, { scopePeriod: true });
+        } finally {
+          STATE.period = prevP;
+          STATE.dateFrom = prevF;
+          STATE.dateTo = prevT;
+        }
+        const cumTb = (cumModel && Array.isArray(cumModel.gl_trial_balance)) ? cumModel.gl_trial_balance : fallbackTb;
+        const ytdTb = (ytdModel && Array.isArray(ytdModel.gl_trial_balance)) ? ytdModel.gl_trial_balance : [];
+        if (cumModel && Array.isArray(cumModel.soa_stream)) soaSource = cumModel.soa_stream;
+        const isPlRow = r => ['6', '7'].includes(String((r && r.Code) || '').charAt(0));
+        const cumPlNetDr = round2(cumTb.filter(isPlRow).reduce((s, r) => s + Number(r.debit || 0) - Number(r.credit || 0), 0));
+        const ytdPlNetDr = round2(ytdTb.filter(isPlRow).reduce((s, r) => s + Number(r.debit || 0) - Number(r.credit || 0), 0));
+        const priorPlNetDr = round2(cumPlNetDr - ytdPlNetDr);
+        const builtTb = [];
+        const addClone = r => {
+          const dr = round2(Number((r && r.debit) || 0));
+          const cr = round2(Number((r && r.credit) || 0));
+          if (dr === 0 && cr === 0) return;
+          builtTb.push(Object.assign({}, r, { debit: dr, credit: cr, balance: round2(dr - cr) }));
+        };
+        cumTb.filter(r => !isPlRow(r)).forEach(addClone);
+        if (Math.abs(priorPlNetDr) >= 0.01) {
+          builtTb.push({
+            Code: '121',
+            Account: 'Result Brought Forward From Earlier Years',
+            Class: '1',
+            debit: priorPlNetDr > 0 ? priorPlNetDr : 0,
+            credit: priorPlNetDr < 0 ? -priorPlNetDr : 0,
+            balance: priorPlNetDr,
+            source_module: 'Year-End PCG Rollover (Classes 6 & 7)',
+            debit_rule: 'Accumulated prior-year net loss brought forward',
+            credit_rule: 'Accumulated prior-year net profit brought forward'
+          });
+        }
+        ytdTb.filter(isPlRow).forEach(addClone);
+        builtTb.sort((a, b) => String((a && a.Code) || '').localeCompare(String((b && b.Code) || ''), undefined, { numeric: true }));
+        let sumDr = 0, sumCr = 0;
+        builtTb.forEach(r => { sumDr = round2(sumDr + r.debit); sumCr = round2(sumCr + r.credit); });
+        const resDiff = round2(sumDr - sumCr);
+        if (resDiff !== 0 && Math.abs(resDiff) <= 0.05 && builtTb.length) {
+          const anchor = builtTb.find(r => r.Code === '121') || builtTb.find(r => String(r.Class || '') === '1' || Number(r.Class) === 1 || String(r.Class || '') === '4' || Number(r.Class) === 4) || builtTb[0];
+          if (resDiff > 0) anchor.credit = round2(anchor.credit + resDiff);
+          else anchor.debit = round2(anchor.debit + Math.abs(resDiff));
+          anchor.balance = round2(anchor.debit - anchor.credit);
+        }
+        tbAll = builtTb;
+      }
+      const soaAll = soaSource.filter(r => {
+        const d = String((r && r.date) || '').slice(0, 10);
+        return d >= pr.from && d <= pr.to;
+      });
+      result = { tbAll, soaAll };
+    }
+    if (_scopedGlViewCache.size >= 24) _scopedGlViewCache.clear();
+    _scopedGlViewCache.set(cKey, result);
+    return result;
+  }
+
   // ══ Group Transfer entry: one form for a cost passed to another company of the group ═══════════════════════════════
   // Posts the sender's recharge ticket (Unregistered, revenue_class 'recharge': not a sale, it nets the sender's
   // expense) and, when the receiver is a Manufacturing company the seat may post to, the receiver's expense with the
@@ -20277,6 +20439,8 @@
     contraGlCode: rechargeContraGlCode,
     reclass: computeRevenueReclass,
     glTb: getReclassifiedGlTb,
+    scopedGlTb: m => getScopedGlView(m).tbAll,
+    scopedGlView: getScopedGlView,
     otherIncomeGlCode: OTHER_INCOME_GL_CODE,
     // For screens that read one company's stored period totals directly (company comparison): the same rule on a
     // copy. storedKey is the key of the stored period the totals came from ('all' when the screen fell back to it).
@@ -71440,7 +71604,7 @@
     const m = getModel();
     const k = getKPI();
     const q = STATE.search.trim().toLowerCase();
-    const tbAll = getReclassifiedGlTb(m);
+    const { tbAll, soaAll } = getScopedGlView(m);
     const tb = sortRows(!q ? tbAll : tbAll.filter(r => `${r.Code} ${r.Account} ${r.Class}`.toLowerCase().includes(q)), 'gl', 'Code', 'asc');
     let totDr = 0, totCr = 0;
     tbAll.forEach(r => { totDr += Number(r.debit || 0); totCr += Number(r.credit || 0); });
@@ -71451,7 +71615,6 @@
     const tbDiff = round2(tbDr - tbCr);
 
     const uniqGlClasses = new Set(tbAll.map(r => r.Class).filter(Boolean)).size;
-    const soaAll = m.soa_stream || [];
     const chip = (key, label) => `<button type="button" class="filter-chip ${STATE.chipFilter === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
     const matchSoaChip = r => {
       const blob = `${r.code || ''} ${r.account || ''} ${r.doc || ''} ${r.desc || ''}`.toLowerCase();
@@ -71609,7 +71772,7 @@
     const m = getModel();
     const k = getKPI();
     const q = STATE.search.trim().toLowerCase();
-    const tbAll = getReclassifiedGlTb(m);
+    const { tbAll, soaAll } = getScopedGlView(m);
     const chip = (key, label) => `<button type="button" class="filter-chip ${STATE.chipFilter === key ? 'active' : ''}" data-chip="${esc(key)}">${label}</button>`;
 
     const classMap = new Map();
@@ -71672,7 +71835,7 @@
             label: 'Total Gross Debits',
             badge: 'Double-Entry Dr',
             val: fmtUSD(totDr, 0),
-            sub: `Across <b>${fmtNum((m.soa_stream || []).length)}</b> posted SOA journal legs`,
+            sub: `Across <b>${fmtNum(soaAll.length)}</b> posted SOA journal legs`,
             tone: 'steel'
           })}
           ${insightCard({
@@ -95728,15 +95891,19 @@
   }
 
   const _indGlInFlight = new Set();
-  function getIndustryGlModel(ind, rawKey, baseModel) {
+  function getIndustryGlModel(ind, rawKey, baseModel, opts) {
     ensureMultiIndustrySpineSeeded();
     const demoGl = isDemoScopeActive();
+    const scopePeriod = Boolean(opts && opts.scopePeriod);
     // The model's cash moves, month rows and payables are read through the seat's companies and book scope, so both
     // are part of the key: a cached model never serves another seat (LAN sign-out, Owner Impersonation) or book.
-    // Holding reads its partner and facility schedules for the period picked, so the period is part of its key
+    // Holding, Hospitality, Real Estate, and Insurance read periodRange() inside getIndustryGlModel, whereas standalone Trading stays period-invariant unless scopePeriod is explicitly requested for GL year-end rollover.
     const hldGlPr = ind === 'Holding & Treasury' ? periodRange() : null;
     const hldGlPrKey = hldGlPr && hldGlPr.from && hldGlPr.to ? `${hldGlPr.from}~${hldGlPr.to}` : '';
-    const cacheKey = `${ind}|${rawKey}|${demoGl ? 1 : 0}|${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${allowedCompanyNames().join(',')}|own:${isOwner() ? 1 : 0}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${activeSeatFullFinKey()}|${activeSeatCashPermSig()}|${STATE._indCustomRev || 0}|${SEED._industryRev || 0}|${indCashStrHash(JSON.stringify(STATE.industryRowEdits || {}))}|pr:${hldGlPrKey}|ph:${typeof computePartyHygieneSig === 'function' ? computePartyHygieneSig(ind) : '0'}|wm:${typeof computeWatermarkSig === 'function' ? computeWatermarkSig(ind) : '0'}`;
+    const indPeriodScoped = scopePeriod || ind !== 'Automotive & Heavy Trading';
+    const indGlPr = indPeriodScoped ? (hldGlPr || periodRange()) : null;
+    const indGlPrKey = indGlPr && indGlPr.from && indGlPr.to ? `${indGlPr.from}~${indGlPr.to}` : '';
+    const cacheKey = `${ind}|${rawKey}|${demoGl ? 1 : 0}|${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${allowedCompanyNames().join(',')}|own:${isOwner() ? 1 : 0}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${activeSeatFullFinKey()}|${activeSeatCashPermSig()}|${STATE._indCustomRev || 0}|${SEED._industryRev || 0}|${indCashStrHash(JSON.stringify(STATE.industryRowEdits || {}))}|sp:${scopePeriod ? 1 : 0}|pr:${indGlPrKey}|ph:${typeof computePartyHygieneSig === 'function' ? computePartyHygieneSig(ind) : '0'}|wm:${typeof computeWatermarkSig === 'function' ? computeWatermarkSig(ind) : '0'}`;
     if (_indGlModelCache.has(cacheKey)) return _indGlModelCache.get(cacheKey);
     if (_indGlInFlight.has(cacheKey)) return baseModel || { periods: {}, monthly: [], products: [], customers: [], suppliers: [], sites: [], equipment: [], gl_tb: [], soa_stream: [] };
     _indGlInFlight.add(cacheKey);
@@ -95879,7 +96046,7 @@
         makeVoucherPair('2026-10-25', coLbl, 'HSP-4515-03', '701', 'Venue F&B, Gate Admissions, Chalets & Memberships', '4515', 'Resort Partner Profit-Share Pool', 'Resort Co-Investors Pool', 'Monthly resort net operating profit split allocation', demoGl ? 36000 : s.totalPartnerPool)
       );
     } else if (ind === 'Automotive & Heavy Trading') {
-      const trd = computeTradingOperations({ ignoreSearch: true, ignorePeriod: true, company: rawKey });
+      const trd = computeTradingOperations({ ignoreSearch: true, ignorePeriod: !scopePeriod, company: rawKey });
       const s = trd.summary;
       const salesNet = dFloor(410000, s.totalSalesNet);
       const salesVat = dFloor(32000, s.totalSalesTtc - s.totalSalesNet);
@@ -95890,8 +96057,8 @@
       const cashSettledAr = round2(Math.max(0, settledAr - trdDiscUsd));
       const trdScopeCo = rawKey === 'korriauto' ? 'korriauto' : (rawKey === 'shacman' ? 'shacman' : 'industry:Automotive & Heavy Trading');
       const canTrdSalGl = typeof isCashFlowFullFin === 'function' && isCashFlowFullFin() && canAccessTable('salaries') && (typeof canViewPayrollDollarAmounts !== 'function' || canViewPayrollDollarAmounts());
-      const trdExpLive = demoGl ? 0 : round2(filterRecords((SEED.records && SEED.records.expenses) || [], { company: trdScopeCo, ignorePeriod: true, ignoreSearch: true }).reduce((acc, x) => acc + expenseSign(x) * Number(x.total != null ? x.total : (x.amount || 0)), 0));
-      const trdSalLive = (demoGl || !canTrdSalGl) ? 0 : round2(filterRecords((SEED.records && SEED.records.salaries) || [], { company: trdScopeCo, ignorePeriod: true, ignoreSearch: true }).reduce((acc, x) => acc + Number(x.amount || 0), 0));
+      const trdExpLive = demoGl ? 0 : round2(filterRecords((SEED.records && SEED.records.expenses) || [], { company: trdScopeCo, ignorePeriod: !scopePeriod, ignoreSearch: true }).reduce((acc, x) => acc + expenseSign(x) * Number(x.total != null ? x.total : (x.amount || 0)), 0));
+      const trdSalLive = (demoGl || !canTrdSalGl) ? 0 : round2(filterRecords((SEED.records && SEED.records.salaries) || [], { company: trdScopeCo, ignorePeriod: !scopePeriod, ignoreSearch: true }).reduce((acc, x) => acc + Number(x.amount || 0), 0));
       const cashPaidTot = round2(dFloor(148000, s.totalLandedAddUsd) + trdExpLive + trdSalLive);
       rawTb = [
         { code: '101', name: 'Trading Share Capital & Statutory Reserves', cls: '1', debit: 0, credit: dConst(580000), source_module: 'Trading Equity', debit_rule: 'Dividend payouts', credit_rule: 'Korri Auto & Shacman capital & retained reserves' },

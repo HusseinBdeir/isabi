@@ -557,6 +557,7 @@
   // sand, haulage), never a sample business. An account with no posting is not printed for a real company.
   const COA_ACCOUNTS = [
     { code: '101', name: 'Capital & Partner Equity / رأس المال', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
+    { code: '121', name: 'Result Brought Forward From Earlier Years / نتائج مدورة', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
     { code: '164', name: 'Borrowings & Bank Credit Facilities / القروض والتسهيلات المصرفية', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
     { code: '165', name: 'Partner Current Accounts (Paid In Less Withdrawn) / جاري الشركاء', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
     { code: '181', name: 'Current Accounts with Group Companies / حسابات جارية مع شركات المجموعة', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
@@ -958,6 +959,7 @@
     };
     return [
       { code: '101', name: 'Subscribed Capital & Partner Equity / رأس المال المكتتب', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
+      { code: '121', name: 'Result Brought Forward From Earlier Years / نتائج مدورة', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
       { code: '165', name: 'Shareholder & Partner Current Accounts / جاري الشركاء والمساهمين', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
       { code: '181', name: 'Current Accounts with Group Companies / حسابات جارية مع شركات المجموعة', cls: '1 - Capital & Long-Term Liabilities', section: 'Equity & Long-Term Liabilities', normal: 'C' },
       { code: '215', name: 'Properties, Buildings, Fit-Out & Equipment / العقارات والأبنية والتجهيزات', cls: '2 - Fixed Assets', section: 'Fixed & Non-Current Assets', normal: 'D' },
@@ -3872,20 +3874,38 @@
     };
   }
 
+  function fiscalYearStartIso(fromIso) {
+    const s = String(fromIso || '').trim();
+    return /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s.slice(0, 4)}-01-01` : '';
+  }
+
   function computeTrialBalanceModel(ctx, from, to) {
     const demo = stmtIsDemo(ctx);
     const coaList = ctx.coaAccounts || COA_ACCOUNTS;
     const jes = buildJournalEntries(ctx, to);
     const map = new Map();
     coaList.forEach(a => map.set(a.code, { acct: a, openDr: 0, openCr: 0, perDr: 0, perCr: 0, touched: false }));
+    const fiscalStart = fiscalYearStartIso(from);
+    const m121 = map.get('121');
     jes.forEach(j => {
+      if (to && j.date > to) return;
+      const c0 = String(j.acct_code || '').charAt(0);
+      const isPriorYearPl = Boolean(fiscalStart && (c0 === '6' || c0 === '7') && j.ref !== 'OB-001' && j.date < fiscalStart);
+      if (isPriorYearPl) {
+        if (m121 && (j.debit || j.credit)) {
+          m121.openDr += j.debit;
+          m121.openCr += j.credit;
+          m121.touched = true;
+        }
+        return;
+      }
       const m = map.get(j.acct_code);
       if (!m) return;
       m.touched = true;
       if (j.date < from) { m.openDr += j.debit; m.openCr += j.credit; }
-      else if (j.date <= to) { m.perDr += j.debit; m.perCr += j.credit; }
+      else if (!to || j.date <= to) { m.perDr += j.debit; m.perCr += j.credit; }
     });
-    const DEMO_HIDDEN = ['164', '181', '428', '4619', '6222', '666', '766', '709', '7733'];
+    const DEMO_HIDDEN = ['121', '164', '181', '428', '4619', '6222', '666', '766', '709', '7733'];
     const t = { openDr: 0, openCr: 0, perDr: 0, perCr: 0, closeDr: 0, closeCr: 0 };
     const rows = [];
     coaList.forEach(a => {
@@ -3893,6 +3913,7 @@
       if (demo ? (DEMO_HIDDEN.includes(a.code) && !m.touched) : !m.touched) return;
       const netOpen = m.openDr - m.openCr;
       const netClose = (m.openDr + m.perDr) - (m.openCr + m.perCr);
+      if (a.code === '121' && Math.abs(netOpen) < 0.005 && m.perDr < 0.005 && m.perCr < 0.005) return;
       const r = { acct: a, oDr: netOpen > 0 ? netOpen : 0, oCr: netOpen < 0 ? -netOpen : 0, perDr: m.perDr, perCr: m.perCr, cDr: netClose > 0 ? netClose : 0, cCr: netClose < 0 ? -netClose : 0 };
       t.openDr += r.oDr; t.openCr += r.oCr; t.perDr += r.perDr; t.perCr += r.perCr; t.closeDr += r.cDr; t.closeCr += r.cCr;
       rows.push(r);
@@ -4231,33 +4252,57 @@
     `;
   }
 
+  function computeSubAccountWindow(ctx, p) {
+    const effSub = _rdlResolveSubAccountFilter(ctx, p);
+    const fiscalStart = fiscalYearStartIso(p.from);
+    const acctFilter = (p.account && p.account !== 'ALL') ? String(p.account) : '';
+    const allJes = buildJournalEntries(ctx, p.to);
+    let openDr = 0, openCr = 0, prior121Dr = 0, prior121Cr = 0;
+    const periodRows = [];
+    allJes.forEach(j => {
+      if (p.to && j.date > p.to) return;
+      const c0 = String(j.acct_code || '').charAt(0);
+      const isPriorYearPl = Boolean(fiscalStart && (c0 === '6' || c0 === '7') && j.ref !== 'OB-001' && j.date < fiscalStart);
+      if (isPriorYearPl) {
+        if ((!acctFilter || acctFilter === '121') && (!effSub || effSub === 'ALL' || effSub === 'Prior-Year Net Result')) {
+          prior121Dr += j.debit;
+          prior121Cr += j.credit;
+        }
+        return;
+      }
+      if (acctFilter && j.acct_code !== acctFilter) return;
+      if (effSub && effSub !== 'ALL' && j.sub_account !== effSub) return;
+      if (p.from && j.date < p.from) {
+        openDr += j.debit;
+        openCr += j.credit;
+      } else if (!p.to || j.date <= p.to) {
+        periodRows.push(j);
+      }
+    });
+    const net121 = prior121Dr - prior121Cr;
+    if (!acctFilter) {
+      if (net121 > 0) openDr += net121;
+      else if (net121 < 0) openCr += -net121;
+    } else if (net121 > 0.004) {
+      openDr += net121;
+    } else if (net121 < -0.004) {
+      openCr += -net121;
+    }
+    periodRows.sort((a, b) => a.date.localeCompare(b.date));
+    const totDr = periodRows.reduce((s, j) => s + j.debit, 0);
+    const totCr = periodRows.reduce((s, j) => s + j.credit, 0);
+    return { effSub, openDr, openCr, periodRows, totDr, totCr };
+  }
+
   function render07SubAccount(meta, ctx) {
     const l07 = _rdlSeatLens(ctx);
     if (!l07.books) {
       return renderRdlRestrictedSheet(meta, ctx.co, 'Sub-Account Ledger Restricted', 'Sub-account ledger requires Cash Flow & General Ledger permissions');
     }
     const p = ctx.rdl.params;
-    const effSub = _rdlResolveSubAccountFilter(ctx, p);
-    const jes = buildJournalEntries(ctx, p.to).filter(j => {
-      if (p.account && p.account !== 'ALL' && j.acct_code !== p.account) return false;
-      if (effSub && effSub !== 'ALL' && j.sub_account !== effSub) return false;
-      return true;
-    }).sort((a, b) => a.date.localeCompare(b.date));
-
-    let openDr = 0, openCr = 0;
-    const periodRows = [];
-    jes.forEach(j => {
-      if (j.date < p.from) {
-        openDr += j.debit;
-        openCr += j.credit;
-      } else if (j.date <= p.to) {
-        periodRows.push(j);
-      }
-    });
+    const { openDr, openCr, periodRows, totDr, totCr } = computeSubAccountWindow(ctx, p);
 
     let runBal = openDr - openCr;
-    const totDr = periodRows.reduce((s, j) => s + j.debit, 0);
-    const totCr = periodRows.reduce((s, j) => s + j.credit, 0);
     const viewRows = periodRows.slice(-150);
 
     return `
@@ -11711,17 +11756,8 @@
         mkKpi('tie', isAllAccts ? 'Double-Entry Tie' : 'Net Account Movement', isAllAccts ? 'توازن القيد المزدوج' : 'صافي حركة الحساب', isAllAccts ? 'Équilibre partie double' : 'Mouvement net', isAllAccts ? (balanced ? '$0.00' : fmtUsd(varianceUsd, 2)) : fmtUsdSigned(totDr - totCr, 2), isAllAccts ? 'Balanced Dr = Cr' : `Account ${p.account}`, isAllAccts ? 'المدين يساوي الدائن' : `حساب ${p.account}`, isAllAccts ? 'Débit = Crédit' : `Compte ${p.account}`, isAllAccts && balanced ? 'ok' : 'neutral')
       ];
     } else if (stmtId === '07') {
-      const effSub07 = _rdlResolveSubAccountFilter(ctx, p);
-      const jes = buildJournalEntries(ctx, p.to).filter(j => {
-        if (p.account && p.account !== 'ALL' && j.acct_code !== p.account) return false;
-        if (effSub07 && effSub07 !== 'ALL' && j.sub_account !== effSub07) return false;
-        return true;
-      });
-      let openDr = 0, openCr = 0, totDr = 0, totCr = 0, pCount = 0;
-      jes.forEach(j => {
-        if (j.date < p.from) { openDr += j.debit; openCr += j.credit; }
-        else if (j.date <= p.to) { totDr += j.debit; totCr += j.credit; pCount += 1; }
-      });
+      const { effSub: effSub07, openDr, openCr, periodRows, totDr, totCr } = computeSubAccountWindow(ctx, p);
+      const pCount = periodRows.length;
       const openBal = openDr - openCr;
       const closeBal = openBal + totDr - totCr;
       facts = {
@@ -14294,6 +14330,9 @@
     resetStmt16CompareState,
     getParamComboConfig,
     buildJournalEntries,
+    fiscalYearStartIso,
+    computeSubAccountWindow,
+    computeTrialBalanceModel,
     // Gate hook (pure, no state): the diesel tank costing of the statements ledger.
     _costDieselStock: costDieselStock,
     // Gate hook: the models behind statements 02 to 05 and 19 (build/verify_statement_books.mjs).

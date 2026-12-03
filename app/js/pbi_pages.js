@@ -9923,7 +9923,10 @@
     // PAGE 16: FINANCIAL GL & SOA (Lebanese CoA Classes 1–7 + Double-Entry Tie)
     // =========================================================================
     else if (activePageId === 'p16_financial') {
-      const tbAll = window.__mfgRevenueClass ? window.__mfgRevenueClass.glTb(m) : (m.gl_tb || []);
+      const glView = (window.__mfgRevenueClass && typeof window.__mfgRevenueClass.scopedGlView === 'function')
+        ? window.__mfgRevenueClass.scopedGlView(m)
+        : null;
+      const tbAll = glView ? glView.tbAll : (window.__mfgRevenueClass ? window.__mfgRevenueClass.glTb(m) : (m.gl_tb || []));
       const tb = tbAll.filter(r => {
         if (!matchSearch(r)) return false;
         if (sl.glClass && String(r.Class) !== String(sl.glClass)) return false;
@@ -9931,7 +9934,7 @@
       });
       const totDr = tb.reduce((a, r) => a + Number(r.debit || 0), 0);
       const totCr = tb.reduce((a, r) => a + Number(r.credit || 0), 0);
-      const soaRows = (m.soa_stream || []).filter(r => {
+      const soaRows = (glView ? glView.soaAll : (m.soa_stream || [])).filter(r => {
         if (!matchSearch(r)) return false;
         if (sl.pnlSection === 'Sales & VAT' && !/^(411|442|70)/.test(String(r.code || ''))) return false;
         if (sl.pnlSection === 'Material & Transport' && !/^(60|611|401)/.test(String(r.code || ''))) return false;
@@ -15159,7 +15162,9 @@
       ? activeSlicerPairs.map(([kName, vVal]) => _pbiFormatSlicerPair(kName, vVal, 'fr')).join(', ')
       : '';
 
-    const tbAll = window.__mfgRevenueClass ? window.__mfgRevenueClass.glTb(m) : (Array.isArray(m.gl_tb) ? m.gl_tb : []);
+    const tbAll = window.__mfgRevenueClass
+      ? (typeof window.__mfgRevenueClass.scopedGlTb === 'function' ? window.__mfgRevenueClass.scopedGlTb(m) : window.__mfgRevenueClass.glTb(m))
+      : (Array.isArray(m.gl_tb) ? m.gl_tb : []);
     const tbFiltered = tbAll.filter(r => {
       if (!matchSearch(r)) return false;
       if (sl.glClass && String(r.Class) !== String(sl.glClass)) return false;
