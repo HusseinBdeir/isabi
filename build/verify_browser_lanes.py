@@ -293,7 +293,7 @@ def _test_sync_app_overlap(tmp: pathlib.Path) -> None:
     }
     env_keys = (
         sa.GATE_TIMINGS_CACHE_ENV, sa.SYNC_TELEMETRY_ENV, sa.SYNC_JOBS_ENV,
-        BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, gsa.SET_ASIDE_PATH_ENV, sa.GATE_RETRY_ENV,
+        BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, BL.BATTERY_ENV, gsa.SET_ASIDE_PATH_ENV, sa.GATE_RETRY_ENV,
     )
     saved_env = {k: os.environ.get(k) for k in env_keys}
     try:
@@ -301,6 +301,7 @@ def _test_sync_app_overlap(tmp: pathlib.Path) -> None:
         os.environ[sa.SYNC_TELEMETRY_ENV] = str(tel_out)
         os.environ[sa.SYNC_JOBS_ENV] = "4"
         os.environ[BL.BROWSER_LANES_FORCE_ENV] = "1"
+        os.environ[BL.BATTERY_ENV] = "0"
         os.environ[gsa.SET_ASIDE_PATH_ENV] = str(aside_f)
         os.environ.pop(BL.BROWSER_LANES_ENV, None)
         os.environ.pop(sa.GATE_RETRY_ENV, None)
@@ -455,6 +456,56 @@ def _test_sync_app_overlap(tmp: pathlib.Path) -> None:
             sa.sync_command_app(skip_i18n_audit=True, gates_passed="passed on these trees")
         check("verify_speed_budget.mjs" not in ran_names and g_slot1.split("/")[-1] not in ran_names,
               "3d --gates-passed runs neither RELEASE_GATES nor SPEED_GATE", repr(ran_names))
+
+        # 3e. ISABI_ON_BATTERY=1 serializes light_browser + slot, skips hold_browser_lanes, and propagates env
+        g_light1, g_light2 = "build/verify_t_light1.mjs", "build/verify_t_light2.mjs"
+        for rel_l in (g_light1, g_light2):
+            (app_td / rel_l).write_text("const args = ['--headless'];\n", encoding="utf-8")
+        sa.RELEASE_GATES[:] = [
+            ("isabi-app", g_light1, "node"),
+            ("isabi-app", g_light2, "node"),
+            ("isabi-app", g_slot1, "node"),
+            ("isabi-app", g_slot2, "node"),
+        ]
+        sa._reset_gate_passes()
+        os.environ.pop(BL.BROWSER_LANES_ENV, None)
+        os.environ[BL.BATTERY_ENV] = "1"
+        hold_called_bat = [0]
+
+        @contextlib.contextmanager
+        def spy_hold_bat(*_a, **_kw):
+            hold_called_bat[0] += 1
+            yield BL.BrowserLanePool(active=False)
+
+        BL.hold_browser_lanes = spy_hold_bat
+        bat_active = [0]
+        bat_max_active = [0]
+        bat_envs: list[str] = []
+        bat_lock = threading.Lock()
+
+        def bat_run(cmd, **kw):
+            with bat_lock:
+                bat_active[0] += 1
+                bat_max_active[0] = max(bat_max_active[0], bat_active[0])
+                bat_envs.append(str((kw.get("env") or {}).get(BL.BATTERY_ENV, "")))
+            try:
+                time.sleep(0.03)
+                return subprocess.CompletedProcess(cmd, 0, "PASSED: ok\n", "")
+            finally:
+                with bat_lock:
+                    bat_active[0] -= 1
+
+        sa.subprocess.run = bat_run
+        with contextlib.redirect_stdout(io.StringIO()):
+            sa.run_release_gates()
+        check(
+            hold_called_bat[0] == 0
+            and bat_max_active[0] == 1
+            and len(bat_envs) == 4
+            and all(v == "1" for v in bat_envs),
+            "3e ISABI_ON_BATTERY=1 serializes light_browser + slot, skips hold_browser_lanes, and propagates ISABI_ON_BATTERY=1",
+            repr({"hold_called": hold_called_bat[0], "max_active": bat_max_active[0], "envs": bat_envs}),
+        )
     finally:
         BL.hold_browser_lanes = orig["hold"]
         sa.APP_SRC_ROOT = orig["APP_SRC_ROOT"]
@@ -482,13 +533,14 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
     saved_env = {k: os.environ.get(k) for k in (
         "ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.BATCH_LOG_ENV,
         RB.LEAD_RESULT_ENV, RB.SYNC_TELEMETRY_ENV, RB.RELEASE_LOG_ENV, RB.PASSES_ENV, RB.TICKETS_ENV, RB.PASS_DIR_ENV,
-        RB.TICKET_DIR_ENV, RB.PREFLIGHT_DIR_ENV, BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, V.NOW, V.LIVE, *V.IDENT,
+        RB.TICKET_DIR_ENV, RB.PREFLIGHT_DIR_ENV, BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, BL.BATTERY_ENV, V.NOW, V.LIVE, *V.IDENT,
     )}
     real_exec, real_sleep, real_mono = RB._lead_exec, RB._sleep, RB._mono
     real_hold = BL.hold_browser_lanes
     try:
         for k in ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.LEAD_RESULT_ENV, BL.BROWSER_LANES_ENV):
             os.environ.pop(k, None)
+        os.environ[BL.BATTERY_ENV] = "0"
         os.environ.update(V.IDENT)
         os.environ[V.LIVE] = "19.6.100"
         os.environ[RB.RELEASE_LOG_ENV] = "off"
@@ -685,6 +737,20 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
             "4d when both main suites fail permanently, only one retry runs across the pair (3 runs total)",
             repr({"st": st_bf, "calls": both_fail_calls}),
         )
+
+        # 4e. _parallel_main_lanes returns 1 on ISABI_ON_BATTERY=1 (unless ISABI_BROWSER_LANES=2 overrides)
+        os.environ.pop(BL.BROWSER_LANES_ENV, None)
+        os.environ[BL.BATTERY_ENV] = "1"
+        bat_main_lanes = RB._parallel_main_lanes()
+        os.environ[BL.BROWSER_LANES_ENV] = "2"
+        bat_override_lanes = RB._parallel_main_lanes()
+        os.environ.pop(BL.BROWSER_LANES_ENV, None)
+        os.environ[BL.BATTERY_ENV] = "0"
+        check(
+            bat_main_lanes == 1 and bat_override_lanes == 2,
+            "4e _parallel_main_lanes serializes main pair on ISABI_ON_BATTERY=1 and honors ISABI_BROWSER_LANES=2 override",
+            repr({"battery": bat_main_lanes, "override": bat_override_lanes}),
+        )
     finally:
         BL.hold_browser_lanes = real_hold
         RB._lead_exec, RB._sleep, RB._mono = real_exec, real_sleep, real_mono
@@ -697,9 +763,9 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
 
 def main() -> int:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-verify-browser-lanes-"))
-    saved_env = {k: os.environ.get(k) for k in (BL.BROWSER_LANES_ENV, "ISABI_BROWSER_SLOT", "ISABI_BROWSER_SLOT_FILE")}
+    saved_env = {k: os.environ.get(k) for k in (BL.BROWSER_LANES_ENV, BL.BATTERY_ENV, "ISABI_BROWSER_SLOT", "ISABI_BROWSER_SLOT_FILE")}
     try:
-        # 1. browser_lanes() parsing & clamping
+        # 1. browser_lanes() parsing & clamping + battery throttling
         check(
             BL.browser_lanes(env={}) == 2
             and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "1"}) == 1
@@ -708,6 +774,17 @@ def main() -> int:
             and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "9"}) == 2
             and BL.browser_lanes(max_jobs=1, env={}) == 1,
             "1 browser_lanes() honors ISABI_BROWSER_LANES, clamps to [1, 2], and respects max_jobs",
+        )
+        check(
+            BL.is_on_battery_power(env={BL.BATTERY_ENV: "1"}) is True
+            and BL.is_on_battery_power(env={BL.BATTERY_ENV: "0"}) is False
+            and BL.is_on_battery_power(env={}) is False
+            and BL.browser_lanes(env={BL.BATTERY_ENV: "1"}) == 1
+            and BL.browser_lanes(env={BL.BATTERY_ENV: "1", BL.BROWSER_LANES_ENV: "2"}) == 2
+            and BL.with_battery_env({}, on_battery=True)[BL.BATTERY_ENV] == "1"
+            and BL.with_battery_env({BL.BATTERY_ENV: "0"}, on_battery=True)[BL.BATTERY_ENV] == "0"
+            and isinstance(BL.is_on_battery_power(probe_os=True), bool),
+            "1b battery-aware throttling drops default lanes to 1 on battery and preserves explicit overrides",
         )
 
         # 2. Real Node + _browser_slot.mjs concurrency & stale dir pruning

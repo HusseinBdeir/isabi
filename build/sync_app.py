@@ -836,7 +836,13 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
     if skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1":
         print("WARN: release gates skipped (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)")
         return
-    gate_extra = {"ISABI_SYNC_IN_PROGRESS": "1"} if sync_in_progress else None
+    on_battery = BL.is_on_battery_power() if (
+        subprocess.run is _ORIG_SUBPROCESS_RUN or os.environ.get(BL.BATTERY_ENV)
+    ) else False
+    gate_extra = {"ISABI_SYNC_IN_PROGRESS": "1"} if sync_in_progress else {}
+    if on_battery and not os.environ.get(BL.BATTERY_ENV):
+        gate_extra[BL.BATTERY_ENV] = "1"
+    gate_extra_arg: dict[str, str] | None = gate_extra or None
     timeout_s = gate_timeout_s()
     jobs = sync_gate_jobs()
     hints = load_gate_timing_hints()
@@ -892,7 +898,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             if max_workers <= 1 or len(items) == 1:
                 for repo, rel, interp, item_args, item_timeout, item_hint, item_warn, item_retry in items:
                     res = _run_gate(repo, rel, interp, item_timeout, item_hint, show_warnings=item_warn,
-                                    extra_env=gate_extra, telemetry=telemetry, observed_pass=observed_pass,
+                                    extra_env=gate_extra_arg, telemetry=telemetry, observed_pass=observed_pass,
                                     args=item_args, retry=item_retry, keep_pass=keeps(repo, rel))
                     if f"{repo}/{rel}" == speed_id and item_args == SPEED_GATE_ARGS:
                         speed_res = res
@@ -913,7 +919,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                     APP_SRC_ROOT,
                     lanes=min(max_workers, 2),
                     label="sync_app.py (2 browser lanes)",
-                    base_env={**os.environ, **(gate_extra or {})},
+                    base_env={**os.environ, **(gate_extra_arg or {})},
                     wait_ms=max(timeout_s, SPEED_GATE_TIMEOUT_S) * 1000,
                     node_runtime_fn=_node_runtime,
                 )
@@ -924,7 +930,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                 with lanes_cm as lane_pool:
                     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
                         fut_to_idx = {
-                            pool.submit(_exec_gate_retrying, repo, rel, interp, item_timeout, item_hint, item_warn, gate_extra,
+                            pool.submit(_exec_gate_retrying, repo, rel, interp, item_timeout, item_hint, item_warn, gate_extra_arg,
                                         tier_stop, args=item_args, retry=item_retry, keep_pass=keeps(repo, rel), lane_pool=lane_pool): idx
                             for idx, (repo, rel, interp, item_args, item_timeout, item_hint, item_warn, item_retry) in ordered
                         }
@@ -969,8 +975,9 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
 
     try:
         run_tier("unit", tiers["unit"], jobs)
-        run_tier("light_browser", tiers["light_browser"], min(2, jobs))
-        run_tier("slot", tiers["slot"], BL.browser_lanes(jobs), use_browser_lanes=True)
+        light_workers = 1 if on_battery else min(2, jobs)
+        run_tier("light_browser", tiers["light_browser"], light_workers)
+        run_tier("slot", tiers["slot"], BL.browser_lanes(jobs, on_battery=on_battery), use_browser_lanes=True)
     finally:
         save_gate_timing_hints(observed_pass)
 

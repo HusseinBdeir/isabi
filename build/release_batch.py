@@ -4728,8 +4728,8 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
         with open(log, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"$ {' '.join(unit['argv'])}    (in {unit['cwd']})\n")
             fh.flush()
-            proc = subprocess.Popen(unit["argv"], cwd=str(unit["cwd"]), env=env, stdout=fh, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL)
+            proc = subprocess.Popen(unit["argv"], cwd=str(unit["cwd"]), env=BL.with_battery_env(env), stdout=fh,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             started = renewed = time.monotonic()
             while True:
                 try:
