@@ -8114,6 +8114,10 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
   }
   const restrictRls = !isOwnerOrFullGroupSession(session);
+  const seatLensDom = getSessionSeatLens(session);
+  const canDomPartners = Boolean(seatLensDom && seatLensDom.books && seatLensDom.partnerSplits);
+  const PARTNER_DOM_BKTS_EDGE = new Set(['trd_partners', 'trd_partner_soa', 'hld_partners', 'hld_partners_dir']);
+  const PARTNER_EDIT_KEY_RE_EDGE = /::(?:PRT-TRD-|SOA-TRD-)|trd_partners|trd_partner_soa|hld_partners|Shareholders Cap Table|Partner SOA/i;
   if (request.method === 'GET') {
     const [cRes, eRes] = await env.DB.batch([
       env.DB.prepare('SELECT bucket, row_id, company, payload_json FROM industry_custom_rows ORDER BY updated_at DESC'),
@@ -8121,6 +8125,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     ]);
     const customRows = {};
     for (const r of (cRes.results || [])) {
+      if (!canDomPartners && r.bucket && PARTNER_DOM_BKTS_EDGE.has(String(r.bucket).trim().toLowerCase())) continue;
       const co = String(r.company || '').trim();
       if (restrictRls && (!co || !canAccessCompany(session, co))) continue;
       const obj = safeJsonParse(r.payload_json, null);
@@ -8133,6 +8138,8 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     for (const r of (eRes.results || [])) {
       const obj = safeJsonParse(r.payload_json, null);
       if (!r.edit_key || !obj) continue;
+      const edTbl = String(obj.domainTblKey || '').trim().toLowerCase();
+      if (!canDomPartners && (PARTNER_DOM_BKTS_EDGE.has(edTbl) || PARTNER_EDIT_KEY_RE_EDGE.test(String(r.edit_key)))) continue;
       if (restrictRls) {
         const edCo = String(obj.company || obj.fromCo || obj.resort || obj.entity || '').trim();
         if (!edCo || !canAccessCompany(session, edCo)) continue;
@@ -8243,6 +8250,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
 
   for (const [bucket, arr] of Object.entries(customMap)) {
     if (!bucket || !Array.isArray(arr)) continue;
+    if (!canDomPartners && PARTNER_DOM_BKTS_EDGE.has(String(bucket).trim().toLowerCase())) {
+      return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to modify shareholder or partner ledgers.' }, 403);
+    }
     for (const rawR of arr) {
       if (!rawR || typeof rawR !== 'object') continue;
       const rid = String(rawR.id || rawR.code || '').trim();
@@ -8391,6 +8401,10 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
 
   for (const [ek, rawEv] of Object.entries(editsMap)) {
     if (!ek || !rawEv || typeof rawEv !== 'object') continue;
+    const edTblChk = String(rawEv.domainTblKey || '').trim().toLowerCase();
+    if (!canDomPartners && (PARTNER_DOM_BKTS_EDGE.has(edTblChk) || PARTNER_EDIT_KEY_RE_EDGE.test(String(ek)))) {
+      return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to modify shareholder or partner edits.' }, 403);
+    }
     if (isServerOwnedRowEditKey(ek)) { ignoredServerOwned++; continue; }
     const isPeriodLockWf = /^WF::(period_close|hld_close_gate)::/i.test(ek);
     const isPeriodCloseWf = /^WF::(period_close|hld_close_gate|mfg_accrual_cutoff|hsp_membership_amort|re_deferred_rent_amort|trd_period_close|ins_renewal_binder)::/i.test(ek);
@@ -8549,6 +8563,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     const bk = String(pr.bucket || '').trim();
     const rid = String(pr.row_id || pr.id || '').trim();
     if (!bk || !rid || isServerOwnedCustomRow(bk, rid)) continue;
+    if (!canDomPartners && PARTNER_DOM_BKTS_EDGE.has(bk.toLowerCase())) {
+      return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to purge shareholder or partner records.' }, 403);
+    }
     const ex = await env.DB.prepare('SELECT rev, voided, company, updated_at, payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2').bind(bk, rid).first();
     if (!ex) continue;
     const exObj = safeJsonParse(ex.payload_json, {});
@@ -8581,6 +8598,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
   for (const rawEk of purgedEditKeys) {
     const ek = String(rawEk || '').trim();
     if (!ek || isServerOwnedRowEditKey(ek)) continue;
+    if (!canDomPartners && PARTNER_EDIT_KEY_RE_EDGE.test(ek)) {
+      return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to purge shareholder or partner edits.' }, 403);
+    }
     if (/^WF::(period_close|hld_close_gate|mfg_accrual_cutoff|hsp_membership_amort|re_deferred_rent_amort|trd_period_close|ins_renewal_binder)::/i.test(ek) && !perms.voidData) {
       return jsonResponse({ ok: false, error: 'Supervisor or Owner permission is required to purge period-close locks.' }, 403);
     }

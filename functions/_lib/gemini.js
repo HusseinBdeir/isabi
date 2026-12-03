@@ -283,7 +283,12 @@ const REDACT_KEYS = {
     'openreceivables', 'openreceivablesusd', 'arbalance', 'arbalanceusd', 'openar', 'openarusd',
     'grossarusd', 'grossopenarusd', 'ar60plus', 'aroverdue', 'aroverdueusd', 'openrentarusd',
     'salesopenusd', 'totalmemarrears', 'customeradvances', 'customeradvancesusd',
-    'collectedusd', 'totalcollectedrentusd', 'unallocatedadvancesusd'
+    'collectedusd', 'totalcollectedrentusd', 'unallocatedadvancesusd',
+    'shareholder', 'shouldpayusd', 'investedusd', 'sharevarianceusd', 'settlementbalanceusd',
+    'sharecapitalusd', 'partnersoarows', 'netinvestedusd', 'runningbalanceusd',
+    'partnerinvestedusd', 'partnersharecapusd', 'partnerloanspayableusd',
+    'partnersettlementabsusd', 'sisterloanpayableusd', 'sisterloanreceivableusd', 'loansummaryrows',
+    'confirmedordersremusd', 'outstandingbillsusd', 'billnotesusd', 'totalobligationsusd', 'confirmedorderrows'
   ]),
   profit: new Set([
     'operatingprofit', 'operatingprofitusd', 'opprofitusd', 'opprofitdeltausd', 'opprof', 'dayopprofit',
@@ -297,7 +302,8 @@ const REDACT_KEYS = {
   expenses: new Set([
     'expenses', 'expensestotal', 'expensesusd', 'opex', 'opexusd', 'cashexpense',
     'mainttotalusd', 'totalmaintusd', 'woactualusd', 'totalstockusage', 'foodcostpct', 'avgfoodcostpct',
-    'corporateoverhead'
+    'corporateoverhead',
+    'confirmedordersremusd', 'outstandingbillsusd', 'billnotesusd', 'totalobligationsusd', 'confirmedorderrows'
   ]),
   tax: new Set([
     'salesvat', 'vatusd', 'vatreceivable', 'annualvat', 'totalsalesvat', 'netsales', 'netsalesusd',
@@ -305,7 +311,11 @@ const REDACT_KEYS = {
   ]),
   partnerSplits: new Set([
     'partnerpool', 'totalpartnerpool', 'jvdistributions', 'jvpartnerships', 'partnersplits',
-    'partneraccounts', 'partnerrows', 'drawings', 'entitledshare'
+    'partneraccounts', 'partnerrows', 'drawings', 'entitledshare',
+    'shareholder', 'shouldpayusd', 'investedusd', 'sharevarianceusd', 'settlementbalanceusd',
+    'sharecapitalusd', 'partnersoarows', 'netinvestedusd', 'runningbalanceusd',
+    'partnerinvestedusd', 'partnersharecapusd', 'partnerloanspayableusd',
+    'partnersettlementabsusd', 'sisterloanpayableusd', 'sisterloanreceivableusd', 'loansummaryrows'
   ]),
   payrollDollars: new Set([
     'salaries', 'salariespaid', 'salariespaidusd', 'totalpayrollusd', 'payrollusd', 'payrolltotal',
@@ -1200,7 +1210,9 @@ export async function handleEdgeAiEdge(request, env, body, session = null) {
             'balance_usd', 'paid_usd', 'broker_comm_usd', 'gross_ar_usd', 'invoiced_ttc', 'settled_usd', 'advance_usd', 'promise_usd',
             'gross_prem_usd', 'open_ar_4112_usd', 'net_payable_4017_usd', 'settled_to_carrier_usd', 'client_cash_held_usd',
             'broker_comm_7063_usd', 'expected_comm_4117_usd', 'statement_comm_usd', 'variance_usd',
-            'givenUsd', 'paidBackUsd', 'runningBalanceUsd', 'netUnpaidUsd', 'usd', 'principal', 'discount'
+            'givenUsd', 'paidBackUsd', 'runningBalanceUsd', 'netUnpaidUsd', 'usd', 'principal', 'discount',
+            'shareholder', 'should_pay_usd', 'invested_usd', 'share_variance_usd', 'settlement_balance_usd',
+            'share_capital_usd', 'net_invested_usd', 'running_balance_usd', 'share_pct'
           ].forEach(k => blockedNavCols.add(k));
           if (!(navView === 'expenses' && seatLens.expenses)) {
             blockedNavCols.add('amount');
@@ -1223,7 +1235,11 @@ export async function handleEdgeAiEdge(request, env, body, session = null) {
           blockedNavCols.add('month_earnings');
         }
         if (!seatLens.partnerSplits) {
-          ['partner', 'netUsd', 'inUsd', 'outUsd', 'partners_summary', 'gross_pool_usd', 'open_payable_usd'].forEach(k => blockedNavCols.add(k));
+          [
+            'partner', 'netUsd', 'inUsd', 'outUsd', 'partners_summary', 'gross_pool_usd', 'open_payable_usd',
+            'shareholder', 'should_pay_usd', 'invested_usd', 'share_variance_usd', 'settlement_balance_usd',
+            'share_capital_usd', 'net_invested_usd', 'running_balance_usd', 'share_pct'
+          ].forEach(k => blockedNavCols.add(k));
         }
         const allowedCols = new Set(rawCols.slice(0, 32).map(c => String(c || '').trim()).filter(c => c && !blockedNavCols.has(c)));
         const numColSet = new Set(rawNumCols.slice(0, 24).map(c => String(c || '').trim()).filter(c => allowedCols.has(c)));
