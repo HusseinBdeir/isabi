@@ -1315,6 +1315,7 @@
           ${fld('Net Amount Ex-VAT ($) *', inp('f_amount', 'number', '', 'step="0.01" min="0"'))}
           ${fld(`VAT ${vPctLbl} ($)`, inp('f_vat', 'number', '', 'step="0.01" min="0" readonly'), { id: 'wrap_f_vat', lockField: 'f_vat', lockReason: `Locked to ${vPctLbl} Statutory Tax formula (Net HT × ${vPctLbl})` })}
           ${fld('Payment Status', sel('f_status', [['Open', 'Open'], ['Settled', 'Settled'], ['Partial', 'Partial']], 'Open'))}
+          ${(helpers && typeof helpers.renderBookScopeFieldHtml === 'function') ? helpers.renderBookScopeFieldHtml({ isMfg: isMfgInd }) : ''}
           ${fld('Notes', inp('f_notes', 'text', ''))}
         </div>
         <div class="live-calc">
@@ -1395,7 +1396,7 @@
             id: 'wrap_sup_mof',
             afterHtml: '<span class="hint warn univ-mof-dup-hint" id="hint_sup_mof" hidden></span><label class="mof-shared-check" id="wrap_f_mof_shared" hidden style="display:flex;align-items:center;gap:6px;margin-top:5px;font-size:12px"><input type="checkbox" id="f_mof_shared_ok"><span>Authorized branch / shared legal taxpayer registration</span></label>'
           })}
-          <div class="form-field check-field"><input type="checkbox" id="f_iva"><label for="f_iva">IVA / VAT Registered (11% Input VAT)</label></div>
+          <div class="form-field check-field"><input type="checkbox" id="f_iva"><label for="f_iva">VAT Registered (11% Input VAT)</label></div>
           <div class="form-field span-3" id="wrap_sup_drivers"${isFleetInd ? '' : ' hidden'}>
             ${secHdr('2. Hauler Fleet & Drivers (Auto-Enabled when Hauler / Truck Owner is Selected)')}
             <div class="pa-owner-drivers-panel">
@@ -2512,6 +2513,7 @@
           ${fld('LBP Amount (L.L.)', inp('f_lbp', 'number', '', 'step="1000" min="0" placeholder="0"'))}
           ${fld(`Total USD Value (${fmtFxRateLbl(getActiveFxRate())} LL/$) *`, inp('f_amount', 'number', '', 'step="0.01" readonly class="pa-locked-input"'), { id: 'wrap_f_amount', lockField: 'f_amount', lockReason: `Locked to Dual-Currency FX formula (USD + LBP ÷ ${fmtFxRateLbl(getActiveFxRate())} LL/$)` })}
           ${(typeof window !== 'undefined' && typeof window.nearCopyAmtJumpHtml === 'function') ? window.nearCopyAmtJumpHtml() : ''}
+          ${(isMfgInd && helpers && typeof helpers.renderBookScopeFieldHtml === 'function') ? helpers.renderBookScopeFieldHtml({ isMfg: true }) : ''}
           ${fld('Notes', inp('f_notes', 'text', '', 'placeholder="Optional payroll note, bonus reason, or voucher ref..."'), { span: true })}
           <div class="form-field check-field span-3" id="wrap_dupok" hidden><input type="checkbox" id="f_dupok"><label for="f_dupok" id="lbl_dupok">Confirm intentional second entry on the same date</label></div>
           <div class="form-field check-field span-3 near-copy-field" id="wrap_nearcopyok" hidden><input type="checkbox" id="f_nearcopyok"><label for="f_nearcopyok">Post anyway: this is a different entry from the one below</label><span class="hint warn" id="hint_nearcopy"></span></div>
@@ -2852,7 +2854,7 @@
           ${fld(`Total USD Value (${fmtFxRateLbl(getActiveFxRate())} LL/$) *`, inp('f_amount', 'number', '', 'step="0.01" readonly class="pa-locked-input"'), { id: 'wrap_f_amount', lockField: 'f_amount', lockReason: `Locked to Dual-Currency FX formula (USD + LBP ÷ ${fmtFxRateLbl(getActiveFxRate())} LL/$)` })}
           ${(typeof window !== 'undefined' && typeof window.nearCopyAmtJumpHtml === 'function') ? window.nearCopyAmtJumpHtml() : ''}
           ${fld('Reference', inp('f_reference', 'text', ''))}
-          ${ctx && ctx.STATE && ctx.STATE._canSeeTaxBreakdown ? fld('Book Scope', sel('f_book_scope', [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], 'auto'), { id: 'wrap_f_book_scope' }) : ''}
+          ${(helpers && typeof helpers.renderBookScopeFieldHtml === 'function') ? helpers.renderBookScopeFieldHtml({ isMfg: isMfgInd }) : (ctx && ctx.STATE && ctx.STATE._canSeeTaxBreakdown ? fld('Book Scope', sel('f_book_scope', [['auto', 'Auto (Follow Counterparty & VAT Rule)'], ['official', 'Official Books'], ['operational', 'Operational Only']], 'auto'), { id: 'wrap_f_book_scope' }) : '')}
           ${fld('Notes', inp('f_notes', 'text', ''), { span: true })}
           <div class="form-field check-field span-3 near-copy-field" id="wrap_nearcopyok" hidden><input type="checkbox" id="f_nearcopyok"><label for="f_nearcopyok">Post anyway: this is a different entry from the one below</label><span class="hint warn" id="hint_nearcopy"></span></div>
         </div>

@@ -1708,12 +1708,14 @@
     const rdlLock = _rdlStmtLock();
     const phSig = (rdlLock && typeof rdlLock.partyHygieneSig === 'function') ? rdlLock.partyHygieneSig(ind) : '0';
     const wmSig = (rdlLock && typeof rdlLock.watermarkSig === 'function') ? rdlLock.watermarkSig(ind) : '0';
-    const sig = `${co}|${ind}|${demoSig}|${allowedSig}|seat:${(STATE && STATE.activeUserIdx) != null ? STATE.activeUserIdx : ''}|${basis}|${offScope ? 'OFF' : 'ALL'}|${Boolean(SEED && SEED._multiIndustrySpineSeeded) ? 1 : 0}|${(SEED && SEED._customRev) || 0}|${indRev}|${editRev}|ph:${phSig}|wm:${wmSig}|${(recs.sales_tickets || []).length}|${(recs.raw_purchases || []).length}|${(recs.expenses || []).length}|${(recs.receipts || []).length}|${(recs.settlements || []).length}|${(recs.fuel_intakes || []).length}|${(recs.salaries || []).length}|${(recs.attendance || []).length}|${(recs.vat_invoices || []).length}|${(recs.fuel_malfunctions || []).length}|sm:${(recs.staff_members || []).length}:${(recs.employments || []).length}|dsl:${dslSig}|tr:${(recs.external_movements || []).length}:${(recs.loans || []).length}:${(recs.loan_settlements || []).length}:${(recs.conversions || []).length}:${(recs.price_rules || []).length}|dm:${stmtIsDemo({ state: STATE }) ? 1 : 0}|ff:${stmtFullFin() ? 1 : 0}`;
+    const sig = `${co}|${ind}|${demoSig}|${allowedSig}|seat:${(STATE && STATE.activeUserIdx) != null ? STATE.activeUserIdx : ''}|${basis}|${offScope ? 'OFF' : 'ALL'}|${(STATE && STATE._bookScopeRev) || 0}|${Boolean(SEED && SEED._multiIndustrySpineSeeded) ? 1 : 0}|${(SEED && SEED._customRev) || 0}|${indRev}|${editRev}|ph:${phSig}|wm:${wmSig}|${(recs.sales_tickets || []).length}|${(recs.raw_purchases || []).length}|${(recs.expenses || []).length}|${(recs.receipts || []).length}|${(recs.settlements || []).length}|${(recs.fuel_intakes || []).length}|${(recs.salaries || []).length}|${(recs.attendance || []).length}|${(recs.vat_invoices || []).length}|${(recs.fuel_malfunctions || []).length}|sm:${(recs.staff_members || []).length}:${(recs.employments || []).length}|dsl:${dslSig}|tr:${(recs.external_movements || []).length}:${(recs.loans || []).length}:${(recs.loan_settlements || []).length}:${(recs.conversions || []).length}:${(recs.price_rules || []).length}|dm:${stmtIsDemo({ state: STATE }) ? 1 : 0}|ff:${stmtFullFin() ? 1 : 0}`;
 
     if (_cachedCoKey !== sig || !_cachedCtxData) {
       const isMfgAll = !co || co === 'ALL';
       const seedGuard = r => !(isMfgAll && r._multiIndustrySeed);
-      const offPred = (r, tk) => !offScope || typeof STATE.isOfficialRecord !== 'function' || STATE.isOfficialRecord(r, tk);
+      const offPred = (r, tk) => (offScope
+        ? (typeof STATE.isOfficialRecord !== 'function' || STATE.isOfficialRecord(r, tk))
+        : !(typeof STATE.isExcludedFromAllBooks === 'function' && STATE.isExcludedFromAllBooks(r)));
       const rawSales = (recs.sales_tickets || recs.sales || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'sales_tickets'));
       const rawExp = (recs.expenses || []).filter(r => r && !r.voided && seedGuard(r) && coMatch(r.company || r.co, co, allowedCos) && offPred(r, 'expenses'));
       const canPayRdl = stmtIsDemo({ state: STATE, seed: SEED })
