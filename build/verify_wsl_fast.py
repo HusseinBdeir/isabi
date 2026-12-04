@@ -40,6 +40,27 @@ def main() -> int:
     )
     check(WF.win_to_wsl_path(r"\\server\share\file.py") is None, "win_to_wsl_path returns None for UNC paths")
 
+    # 1b. Forwarded path variables (opt-in, e.g. ISABI_APP_SRC for verify_browser_lanes.py)
+    fwd_keys = ("ISABI_WSLFWD_T1", "ISABI_WSLFWD_T2")
+    saved_fwd = {k: os.environ.get(k) for k in fwd_keys}
+    try:
+        for k in fwd_keys:
+            os.environ.pop(k, None)
+        check(WF.forwarded_path_env(fwd_keys) == {}, "forwarded_path_env is {} when no named variable is set")
+        os.environ["ISABI_WSLFWD_T1"] = r"C:\Users\x y\bhfirms\isabi-app"
+        check(
+            WF.forwarded_path_env(fwd_keys) == {"ISABI_WSLFWD_T1": "/mnt/c/Users/x y/bhfirms/isabi-app"},
+            "forwarded_path_env translates a set drive path and skips unset names",
+        )
+        os.environ["ISABI_WSLFWD_T2"] = r"\\server\share\isabi-app"
+        check(WF.forwarded_path_env(fwd_keys) is None, "forwarded_path_env is None when a set path has no WSL form (UNC)")
+    finally:
+        for k, v in saved_fwd.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
     # 2. No-op guards
     check(
         WF.maybe_reexec_in_wsl(__file__, "verify_release_batch") is None,
@@ -152,6 +173,42 @@ def main() -> int:
                 timeout=15,
             )
             check(chk_clean.returncode == 0, "temp dir is removed after normal exit")
+
+            # 4b. forward_path_env: the named path arrives translated; every other Windows variable stays out
+            fwd_py = probe_dir / "probe_fwd.py"
+            fwd_py.write_text(
+                "import json, os, pathlib, sys\n"
+                "sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))\n"
+                "from _wsl_fast import maybe_reexec_in_wsl\n"
+                "maybe_reexec_in_wsl(__file__, __name__, forward_path_env=('ISABI_WSLFWD_T1',))\n"
+                "print(json.dumps({'platform': sys.platform, 'fwd': os.environ.get('ISABI_WSLFWD_T1'),\n"
+                "                  'other': os.environ.get('ISABI_WSLFWD_T2')}))\n",
+                encoding="utf-8",
+            )
+            env_fwd = dict(env, ISABI_WSLFWD_T1=r"C:\Users\x y\bhfirms\isabi-app", ISABI_WSLFWD_T2=r"C:\not\forwarded")
+            res_fwd = subprocess.run([sys.executable, str(fwd_py)], env=env_fwd, capture_output=True, text=True, timeout=45)
+            info_fwd = json.loads((res_fwd.stdout.strip().splitlines() or ["{}"])[-1])
+            check(
+                res_fwd.returncode == 0
+                and info_fwd.get("platform") == "linux"
+                and info_fwd.get("fwd") == "/mnt/c/Users/x y/bhfirms/isabi-app"
+                and info_fwd.get("other") is None,
+                f"forward_path_env passes the named path translated into WSL2 and nothing else ({info_fwd})",
+            )
+            env_unc = dict(env, ISABI_WSLFWD_T1=r"\\server\share\isabi-app")
+            env_unc.pop("THEO_WSL_FAST", None)
+            res_unc = subprocess.run([sys.executable, str(fwd_py)], env=env_unc, capture_output=True, text=True, timeout=45)
+            info_unc = json.loads((res_unc.stdout.strip().splitlines() or ["{}"])[-1])
+            check(
+                res_unc.returncode == 0 and info_unc.get("platform") == "win32" and info_unc.get("fwd") == r"\\server\share\isabi-app",
+                f"a forwarded path with no WSL form runs the gate natively on Windows ({info_unc})",
+            )
+            env_unc_req = dict(env_unc, THEO_WSL_FAST="require")
+            res_unc_req = subprocess.run([sys.executable, str(fwd_py)], env=env_unc_req, capture_output=True, text=True, timeout=45)
+            check(
+                res_unc_req.returncode != 0 and "no WSL path for ISABI_WSLFWD_T1" in res_unc_req.stderr,
+                "THEO_WSL_FAST=require exits when a forwarded path has no WSL form",
+            )
 
             # Abrupt Windows kill cleanup test
             marker = f"theo-wsl-killtest-{os.getpid()}"

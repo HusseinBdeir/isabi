@@ -38,6 +38,12 @@ import time
 BUILD = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BUILD))
 
+from _wsl_fast import maybe_reexec_in_wsl  # noqa: E402
+
+# Section 4 runs hundreds of git commands (about 0.7 s each with Windows MinGit): 163 s on Windows, 19 s in
+# THEO-Linux (THEO PC, 2026-12-05). ISABI_APP_SRC (set by sync_app.py) picks the _browser_slot.mjs under test.
+maybe_reexec_in_wsl(__file__, __name__, forward_path_env=("ISABI_APP_SRC",))
+
 import _browser_lanes as BL  # noqa: E402
 import gates_set_aside as gsa  # noqa: E402
 import release_batch as RB  # noqa: E402

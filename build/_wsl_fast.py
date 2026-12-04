@@ -162,12 +162,36 @@ def is_theo_linux_ready(home_dir: pathlib.Path | None = None) -> bool:
         return False
 
 
+def forwarded_path_env(names: tuple[str, ...] | list[str]) -> dict[str, str] | None:
+    """Map each set Windows path variable in `names` to its /mnt/<drive> form for WSLENV.
+
+    Returns {} when none is set, and None when one is set but has no WSL form (UNC, relative to
+    another drive): the caller then runs natively, so the gate never reads a different path in WSL2.
+    """
+    out: dict[str, str] = {}
+    for name in names:
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            continue
+        wsl_path = win_to_wsl_path(raw)
+        if not wsl_path:
+            return None
+        out[name] = wsl_path
+    return out
+
+
 def maybe_reexec_in_wsl(
     script_file: str | os.PathLike[str],
     module_name: str,
     *,
     home_dir: pathlib.Path | None = None,
+    forward_path_env: tuple[str, ...] = (),
 ) -> None:
+    """Re-run the calling gate inside THEO-Linux and exit with its code (no-op off Windows or when unready).
+
+    No Windows variable reaches WSL2 (WSLENV is cleared) except the path variables named in
+    `forward_path_env`, which pass translated to /mnt/<drive>/...
+    """
     if module_name != "__main__":
         return
     if sys.platform != "win32":
@@ -186,10 +210,18 @@ def maybe_reexec_in_wsl(
         if require:
             raise SystemExit("THEO-Linux WSL2 runner unavailable")
         return
+    fwd = forwarded_path_env(forward_path_env)
+    if fwd is None:
+        if require:
+            raise SystemExit(f"THEO-Linux WSL2 runner unavailable (no WSL path for {', '.join(forward_path_env)})")
+        return
 
     env = dict(os.environ)
     env["WSL_UTF8"] = "1"
     env.pop("WSLENV", None)
+    if fwd:
+        env.update(fwd)
+        env["WSLENV"] = ":".join(fwd)
 
     proc = subprocess.Popen(
         [
