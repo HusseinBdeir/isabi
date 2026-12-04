@@ -4398,6 +4398,24 @@ function hasExplicitOfficialOnlyWrite(record, orig = null) {
   return false;
 }
 
+function hasBookScopeDeltaForDomain(orig, nextObj) {
+  if (!orig || typeof orig !== 'object' || !nextObj || typeof nextObj !== 'object') return false;
+  for (const bk of BOOK_SCOPE_LOCKED_KEYS) {
+    const hadOrig = Object.prototype.hasOwnProperty.call(orig, bk) && orig[bk] !== undefined && orig[bk] !== null;
+    if (!Object.prototype.hasOwnProperty.call(nextObj, bk)) {
+      if (hadOrig) return true;
+      continue;
+    }
+    const nv = nextObj[bk];
+    if (nv === null || nv === undefined) {
+      if (hadOrig) return true;
+      continue;
+    }
+    if (!hadOrig || Boolean(orig[bk]) !== Boolean(nv)) return true;
+  }
+  return false;
+}
+
 // Sales and Raw Material ticket rates come only from the price agreement or list price (owner 2026-11-29). A save may
 // hand a typed rate back to the agreement but never freeze one the stored row did not already freeze: no new
 // f_unitprice / f_transunitprice in admin_overrides (a list sent as JSON text included), no newly set
@@ -8503,7 +8521,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         const exVoid = Number(ex.voided || 0);
         const exRev = Number(ex.rev || 1);
         const voidNoteChanged = Boolean(exVoid) && Boolean(incVoid) && hasVoidReasonChange(exObj, r);
-        if (gpsValidR && Boolean(exVoid) === Boolean(incVoid) && !voidNoteChanged && !hasGpsFieldMutation(exObj, r) && !hasNonVoidFieldChange(exObj, r)) continue;
+        if (gpsValidR && Boolean(exVoid) === Boolean(incVoid) && !voidNoteChanged && !hasGpsFieldMutation(exObj, r) && !hasNonVoidFieldChange(exObj, r) && !hasBookScopeDeltaForDomain(exObj, r)) continue;
         if (exVoid && !incVoid && (!session || !session.build_ticket) && isSyncTwinVoidBy(exObj)) {
           return jsonResponse({ ok: false, error: 'Synced workbook rows cannot be restored directly.' }, 403);
         }
@@ -8523,6 +8541,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
           continue;
         }
         if (exRev > incRev && !(incVoid && !exVoid)) continue;
+        if ((hasExplicitOfficialOnlyWrite(r, exObj) || hasBookScopeMutationOnly(r, exObj) || (hasBookScopeDeltaForDomain(exObj, r) && !(Boolean(exVoid) !== Boolean(incVoid)))) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
+          return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
+        }
         if (!perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged)) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot void or unvoid domain records.' }, 403);
         }
@@ -8561,6 +8582,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
           enforceStrictNumericLockFromOrig(exObj, rowToWrite);
         }
         sanitizeIncomingTwinKeys(rowToWrite, exObj, session, perms);
+        preserveBookScopeForUntaxedSeat(rowToWrite, exObj, session);
         if (!exVoid && incVoid) {
           const vrErr = checkMandatoryVoidReasonEdge(bucket, rowToWrite, session, await loadVoidReasonRuleCfgEdge(env.DB), exObj);
           if (vrErr) {
@@ -8577,6 +8599,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!perms.canEnterAny) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot create domain records.' }, 403);
         }
+        if ((hasExplicitOfficialOnlyWrite(r) || hasBookScopeMutationOnly(r, null)) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
+          return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
+        }
         if (!perms.voidData && Boolean(incVoid)) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot create voided domain records.' }, 403);
         }
@@ -8588,6 +8613,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
           continue;
         }
         sanitizeIncomingTwinKeys(rowToWrite, null, session, perms);
+        preserveBookScopeForUntaxedSeat(rowToWrite, null, session);
         if (incVoid) {
           const vrErr = checkMandatoryVoidReasonEdge(bucket, rowToWrite, session, await loadVoidReasonRuleCfgEdge(env.DB), null);
           if (vrErr) {
@@ -8662,7 +8688,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       const exVoid = Number(ex.voided || 0);
       const exRev = Number(ex.rev || 1);
       const voidNoteChanged = Boolean(exVoid) && Boolean(incVoid) && hasVoidReasonChange(exObj, ev);
-      if (gpsValidE && Boolean(exVoid) === Boolean(incVoid) && !voidNoteChanged && !hasGpsFieldMutation(exObj, ev) && !hasNonVoidFieldChange(exObj, ev)) continue;
+      if (gpsValidE && Boolean(exVoid) === Boolean(incVoid) && !voidNoteChanged && !hasGpsFieldMutation(exObj, ev) && !hasNonVoidFieldChange(exObj, ev) && !hasBookScopeDeltaForDomain(exObj, ev)) continue;
       if (exVoid && !incVoid && (!session || !session.build_ticket) && isSyncTwinVoidBy(exObj)) {
         return jsonResponse({ ok: false, error: 'Synced workbook rows cannot be restored directly.' }, 403);
       }
@@ -8671,6 +8697,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (isGuardedMark) {
         const markErr = guardedWorkflowMarkError(ek, Object.assign({}, exObj, { voided: Boolean(exVoid) }), ev, perms);
         if (markErr) { refusedMarks.push({ key: ek, error: markErr }); continue; }
+      }
+      if (!isGuardedMark && !isPeriodCloseWf && (hasExplicitOfficialOnlyWrite(ev, exObj) || hasBookScopeMutationOnly(ev, exObj) || (hasBookScopeDeltaForDomain(exObj, ev) && !(Boolean(exVoid) !== Boolean(incVoid)))) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
+        return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
       }
       if (!perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged)) {
         return jsonResponse({ ok: false, error: 'Role permission: seat cannot void or unvoid domain records.' }, 403);
@@ -8712,6 +8741,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         enforceStrictNumericLockOnDomainEdit(exObj, editToWrite);
       }
       sanitizeIncomingTwinKeys(editToWrite, exObj, session, perms);
+      preserveBookScopeForUntaxedSeat(editToWrite, exObj, session);
       if (!exVoid && incVoid && !/^WF::/i.test(ek)) {
         const vrErr = checkMandatoryVoidReasonEdge(editToWrite.domainTblKey || ek, editToWrite, session, await loadVoidReasonRuleCfgEdge(env.DB), exObj);
         if (vrErr) {
@@ -8728,6 +8758,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (isGuardedMark) {
         const markErr = guardedWorkflowMarkError(ek, null, ev, perms);
         if (markErr) { refusedMarks.push({ key: ek, error: markErr }); continue; }
+      }
+      if (!isGuardedMark && !isPeriodCloseWf && (hasExplicitOfficialOnlyWrite(ev) || hasBookScopeMutationOnly(ev, null)) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
+        return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
       }
       if (!perms.voidData && Boolean(incVoid)) {
         return jsonResponse({ ok: false, error: 'Role permission: seat cannot void domain records.' }, 403);
@@ -8750,6 +8783,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         enforceStrictNumericLockOnDomainEdit(null, editToWrite);
       }
       sanitizeIncomingTwinKeys(editToWrite, null, session, perms);
+      preserveBookScopeForUntaxedSeat(editToWrite, null, session);
       if (incVoid && !/^WF::/i.test(ek)) {
         const vrErr = checkMandatoryVoidReasonEdge(editToWrite.domainTblKey || ek, editToWrite, session, await loadVoidReasonRuleCfgEdge(env.DB), null);
         if (vrErr) {
@@ -8804,6 +8838,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (!perms.canWriteGeoConfig && hasAnyGpsField(exObj)) {
       return await rejectDomainGeo403('Supervisor + Entry or Owner permission required to purge pinned records.', { industry: exInd, company: exCo, target_id: rid, target_label: String(exObj.name || rid), detail: { bucket: bk } });
     }
+    if (hasBookScopeDeltaForDomain(exObj, {}) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
+      return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
+    }
     if (!perms.modifyData && !perms.voidData) {
       return jsonResponse({ ok: false, error: 'Role permission: purge requires modify or void privileges.' }, 403);
     }
@@ -8850,6 +8887,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     }
     if (!perms.canWriteGeoConfig && hasAnyGpsField(exObj)) {
       return await rejectDomainGeo403('Supervisor + Entry or Owner permission required to purge pinned records.', { industry: exIndEd, company: exCoEd, target_id: ek, target_label: String(exObj.name || ek), detail: { editKey: ek } });
+    }
+    if (hasBookScopeDeltaForDomain(exObj, {}) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
+      return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
     }
     if (!perms.modifyData && !perms.voidData) {
       return jsonResponse({ ok: false, error: 'Role permission: purge requires modify or void privileges.' }, 403);
