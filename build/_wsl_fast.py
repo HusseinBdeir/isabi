@@ -162,12 +162,14 @@ def is_theo_linux_ready(home_dir: pathlib.Path | None = None) -> bool:
         return False
 
 
-def forwarded_path_env(names: tuple[str, ...] | list[str]) -> dict[str, str] | None:
+def forwarded_path_env(names: str | tuple[str, ...] | list[str]) -> dict[str, str] | None:
     """Map each set Windows path variable in `names` to its /mnt/<drive> form for WSLENV.
 
     Returns {} when none is set, and None when one is set but has no WSL form (UNC, relative to
     another drive): the caller then runs natively, so the gate never reads a different path in WSL2.
     """
+    if isinstance(names, str):
+        names = (names,)
     out: dict[str, str] = {}
     for name in names:
         raw = (os.environ.get(name) or "").strip()
@@ -180,18 +182,48 @@ def forwarded_path_env(names: tuple[str, ...] | list[str]) -> dict[str, str] | N
     return out
 
 
+def _relay(src, dst) -> None:
+    """Copy a child pipe to this process's stream as bytes arrive, until the child closes it.
+
+    The child (wsl.exe) never holds the caller's own pipes, so a caller that kills this process on a
+    timeout reads EOF at once even when wsl.exe hangs. Keeps draining when `dst` is gone, so the child
+    never blocks on a full pipe.
+    """
+    out = getattr(dst, "buffer", None)
+    read = getattr(src, "read1", None) or src.read
+    try:
+        while True:
+            chunk = read(65536)
+            if not chunk:
+                return
+            try:
+                if out is not None:
+                    out.write(chunk)
+                    out.flush()
+                else:
+                    dst.write(chunk.decode("utf-8", errors="replace"))
+                    dst.flush()
+            except (OSError, ValueError):
+                pass
+    except (OSError, ValueError):
+        return
+
+
 def maybe_reexec_in_wsl(
     script_file: str | os.PathLike[str],
     module_name: str,
     *,
     home_dir: pathlib.Path | None = None,
-    forward_path_env: tuple[str, ...] = (),
+    forward_path_env: str | tuple[str, ...] = (),
 ) -> None:
     """Re-run the calling gate inside THEO-Linux and exit with its code (no-op off Windows or when unready).
 
     No Windows variable reaches WSL2 (WSLENV is cleared) except the path variables named in
-    `forward_path_env`, which pass translated to /mnt/<drive>/...
+    `forward_path_env`, which pass translated to /mnt/<drive>/... The child's output is relayed
+    through this process (never inherited handles), flushed in order after anything printed before.
     """
+    if isinstance(forward_path_env, str):
+        forward_path_env = (forward_path_env,)
     if module_name != "__main__":
         return
     if sys.platform != "win32":
@@ -223,6 +255,11 @@ def maybe_reexec_in_wsl(
         env.update(fwd)
         env["WSLENV"] = ":".join(fwd)
 
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (AttributeError, OSError, ValueError):
+            pass
     proc = subprocess.Popen(
         [
             wsl_exe,
@@ -239,8 +276,16 @@ def maybe_reexec_in_wsl(
             *sys.argv[1:],
         ],
         stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         env=env,
     )
+    relays = [
+        threading.Thread(target=_relay, args=(proc.stdout, sys.stdout), daemon=True),
+        threading.Thread(target=_relay, args=(proc.stderr, sys.stderr), daemon=True),
+    ]
+    for t in relays:
+        t.start()
     try:
         rc = proc.wait()
     except KeyboardInterrupt:
@@ -260,6 +305,14 @@ def maybe_reexec_in_wsl(
                 proc.stdin.close()
         except OSError:
             pass
+        for t in relays:
+            t.join(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream:
+                    stream.close()
+            except OSError:
+                pass
 
     if rc == FALLBACK_RC:
         if require:

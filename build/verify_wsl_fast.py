@@ -52,6 +52,10 @@ def main() -> int:
             WF.forwarded_path_env(fwd_keys) == {"ISABI_WSLFWD_T1": "/mnt/c/Users/x y/bhfirms/isabi-app"},
             "forwarded_path_env translates a set drive path and skips unset names",
         )
+        check(
+            WF.forwarded_path_env("ISABI_WSLFWD_T1") == {"ISABI_WSLFWD_T1": "/mnt/c/Users/x y/bhfirms/isabi-app"},
+            "forwarded_path_env takes a bare name like a one-name tuple",
+        )
         os.environ["ISABI_WSLFWD_T2"] = r"\\server\share\isabi-app"
         check(WF.forwarded_path_env(fwd_keys) is None, "forwarded_path_env is None when a set path has no WSL form (UNC)")
     finally:
@@ -208,6 +212,36 @@ def main() -> int:
             check(
                 res_unc_req.returncode != 0 and "no WSL path for ISABI_WSLFWD_T1" in res_unc_req.stderr,
                 "THEO_WSL_FAST=require exits when a forwarded path has no WSL form",
+            )
+
+            # 4c. The child's output is relayed, never inherited: a caller that kills the gate on a timeout gets
+            # its pipes back at once even while wsl.exe lives on (here: a Linux child that ignores SIGTERM).
+            hang_marker = f"theo-wsl-hangtest-{os.getpid()}"
+            hang_py = probe_dir / "probe_hang.py"
+            hang_py.write_text(
+                "import pathlib, signal, sys, time\n"
+                "sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))\n"
+                "from _wsl_fast import maybe_reexec_in_wsl\n"
+                "maybe_reexec_in_wsl(__file__, __name__)\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "print('relayed-before-hang', flush=True)\n"
+                "time.sleep(25)\n",
+                encoding="utf-8",
+            )
+            t_hang = time.monotonic()
+            hang_out = ""
+            timed_out = False
+            try:
+                subprocess.run([sys.executable, str(hang_py), hang_marker], env=env, capture_output=True, text=True, timeout=6)
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                hang_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            hang_secs = time.monotonic() - t_hang
+            subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "pkill", "-KILL", "-f", hang_marker],
+                           capture_output=True, timeout=15)
+            check(
+                timed_out and hang_secs < 15 and "relayed-before-hang" in hang_out,
+                f"a caller's timeout returns at once while the WSL2 child lives on, with its output so far ({hang_secs:.1f}s)",
             )
 
             # Abrupt Windows kill cleanup test

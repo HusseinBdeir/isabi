@@ -40,10 +40,6 @@ sys.path.insert(0, str(BUILD))
 
 from _wsl_fast import maybe_reexec_in_wsl  # noqa: E402
 
-# Section 4 runs hundreds of git commands (about 0.7 s each with Windows MinGit): 163 s on Windows, 19 s in
-# THEO-Linux (THEO PC, 2026-12-05). ISABI_APP_SRC (set by sync_app.py) picks the _browser_slot.mjs under test.
-maybe_reexec_in_wsl(__file__, __name__, forward_path_env=("ISABI_APP_SRC",))
-
 import _browser_lanes as BL  # noqa: E402
 import gates_set_aside as gsa  # noqa: E402
 import release_batch as RB  # noqa: E402
@@ -787,58 +783,90 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
                 os.environ[k] = v
 
 
+# Section 4 runs hundreds of git commands (about 0.7 s each with Windows MinGit): 158 s on Windows, about 12 s in
+# THEO-Linux (THEO PC, 2026-12-05). Only section 4 goes there: sections 1 to 3 test the Windows branches of
+# _browser_lanes.py and _browser_slot.mjs (process checks, battery probe, taskkill, NTFS locks) that releases run,
+# so they stay native (about 6 s). ISABI_APP_SRC passes through, as release_batch._pass_env_clean reads it.
+SECTION4_ONLY_FLAG = "--section-4-only"
+
+
+def _section4_in_wsl() -> int | None:
+    """Run section 4 in THEO-Linux and return its exit code; None when it ran nowhere (run it here)."""
+    saved_argv = sys.argv[:]
+    sys.argv = [saved_argv[0], *[a for a in saved_argv[1:] if a != SECTION4_ONLY_FLAG], SECTION4_ONLY_FLAG]
+    try:
+        maybe_reexec_in_wsl(__file__, "__main__", forward_path_env=("ISABI_APP_SRC",))
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            return exc.code
+        print(f"FAIL 4 section 4 could not run in THEO-Linux - {exc.code}")
+        return 1
+    finally:
+        sys.argv = saved_argv
+    return None
+
+
+def _sections_1_to_3(tmp: pathlib.Path) -> None:
+    """The checks of the Windows-facing code (lane parsing, battery probe, Node holders, PID pruning, sync_app tiers)."""
+    # 1. browser_lanes() parsing & clamping + battery throttling
+    check(
+        BL.browser_lanes(env={}) == 2
+        and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "1"}) == 1
+        and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "0"}) == 1
+        and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "off"}) == 1
+        and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "9"}) == 2
+        and BL.browser_lanes(max_jobs=1, env={}) == 1,
+        "1 browser_lanes() honors ISABI_BROWSER_LANES, clamps to [1, 2], and respects max_jobs",
+    )
+    check(
+        BL.is_on_battery_power(env={BL.BATTERY_ENV: "1"}) is True
+        and BL.is_on_battery_power(env={BL.BATTERY_ENV: "0"}) is False
+        and BL.is_on_battery_power(env={}) is False
+        and BL.browser_lanes(env={BL.BATTERY_ENV: "1"}) == 1
+        and BL.browser_lanes(env={BL.BATTERY_ENV: "1", BL.BROWSER_LANES_ENV: "2"}) == 2
+        and BL.with_battery_env({}, on_battery=True)[BL.BATTERY_ENV] == "1"
+        and BL.with_battery_env({BL.BATTERY_ENV: "0"}, on_battery=True)[BL.BATTERY_ENV] == "0"
+        and isinstance(BL.is_on_battery_power(probe_os=True), bool),
+        "1b battery-aware throttling drops default lanes to 1 on battery and preserves explicit overrides",
+    )
+
+    # 2. Real Node + _browser_slot.mjs concurrency & stale dir pruning
+    rt = BL.find_node_runtime()
+    if rt is None:
+        check(False, "2 Node runtime found for browser-lane holder tests")
+    else:
+        node_exe, node_env = rt
+        ci_fixture = tmp / "fallback_browser_slot.mjs"
+        ci_fixture.write_text(_FALLBACK_SLOT_MJS, encoding="utf-8")
+        _run_node_slot_tests(tmp, node_exe, node_env, ci_fixture, "ci")
+        app_src = os.environ.get("ISABI_APP_SRC", "").strip()
+        real_slot_mjs = (pathlib.Path(app_src) / "build" / "_browser_slot.mjs") if app_src else (BUILD.parent.parent / "isabi-app" / "build" / "_browser_slot.mjs")
+        if real_slot_mjs.is_file():
+            _run_node_slot_tests(tmp, node_exe, node_env, real_slot_mjs, "real")
+
+    # Stale lane dir pruning (dead PID)
+    stale_dir = pathlib.Path(tempfile.gettempdir()) / f"isabi-browser-lanes-dead-{os.getpid()}"
+    stale_dir.mkdir(exist_ok=True)
+    (stale_dir / "owner.json").write_text(json.dumps({"pid": 99999999, "at": 0}), encoding="utf-8")
+    pruned = BL.prune_stale_lane_dirs()
+    check(pruned >= 1 and not stale_dir.exists(), "2d prune_stale_lane_dirs removes dead-PID temp directories", f"pruned={pruned}")
+
+    # 3. sync_app.py 2-lane overlap tests
+    _test_sync_app_overlap(tmp)
+
+
 def main() -> int:
+    section4_only = SECTION4_ONLY_FLAG in sys.argv[1:]
+    wsl_rc: int | None = None
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-verify-browser-lanes-"))
     saved_env = {k: os.environ.get(k) for k in (BL.BROWSER_LANES_ENV, BL.BATTERY_ENV, "ISABI_BROWSER_SLOT", "ISABI_BROWSER_SLOT_FILE")}
     try:
-        # 1. browser_lanes() parsing & clamping + battery throttling
-        check(
-            BL.browser_lanes(env={}) == 2
-            and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "1"}) == 1
-            and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "0"}) == 1
-            and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "off"}) == 1
-            and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "9"}) == 2
-            and BL.browser_lanes(max_jobs=1, env={}) == 1,
-            "1 browser_lanes() honors ISABI_BROWSER_LANES, clamps to [1, 2], and respects max_jobs",
-        )
-        check(
-            BL.is_on_battery_power(env={BL.BATTERY_ENV: "1"}) is True
-            and BL.is_on_battery_power(env={BL.BATTERY_ENV: "0"}) is False
-            and BL.is_on_battery_power(env={}) is False
-            and BL.browser_lanes(env={BL.BATTERY_ENV: "1"}) == 1
-            and BL.browser_lanes(env={BL.BATTERY_ENV: "1", BL.BROWSER_LANES_ENV: "2"}) == 2
-            and BL.with_battery_env({}, on_battery=True)[BL.BATTERY_ENV] == "1"
-            and BL.with_battery_env({BL.BATTERY_ENV: "0"}, on_battery=True)[BL.BATTERY_ENV] == "0"
-            and isinstance(BL.is_on_battery_power(probe_os=True), bool),
-            "1b battery-aware throttling drops default lanes to 1 on battery and preserves explicit overrides",
-        )
-
-        # 2. Real Node + _browser_slot.mjs concurrency & stale dir pruning
-        rt = BL.find_node_runtime()
-        if rt is None:
-            check(False, "2 Node runtime found for browser-lane holder tests")
-        else:
-            node_exe, node_env = rt
-            ci_fixture = tmp / "fallback_browser_slot.mjs"
-            ci_fixture.write_text(_FALLBACK_SLOT_MJS, encoding="utf-8")
-            _run_node_slot_tests(tmp, node_exe, node_env, ci_fixture, "ci")
-            app_src = os.environ.get("ISABI_APP_SRC", "").strip()
-            real_slot_mjs = (pathlib.Path(app_src) / "build" / "_browser_slot.mjs") if app_src else (BUILD.parent.parent / "isabi-app" / "build" / "_browser_slot.mjs")
-            if real_slot_mjs.is_file():
-                _run_node_slot_tests(tmp, node_exe, node_env, real_slot_mjs, "real")
-
-        # Stale lane dir pruning (dead PID)
-        stale_dir = pathlib.Path(tempfile.gettempdir()) / f"isabi-browser-lanes-dead-{os.getpid()}"
-        stale_dir.mkdir(exist_ok=True)
-        (stale_dir / "owner.json").write_text(json.dumps({"pid": 99999999, "at": 0}), encoding="utf-8")
-        pruned = BL.prune_stale_lane_dirs()
-        check(pruned >= 1 and not stale_dir.exists(), "2d prune_stale_lane_dirs removes dead-PID temp directories", f"pruned={pruned}")
-
-        # 3. sync_app.py 2-lane overlap tests
-        _test_sync_app_overlap(tmp)
-
-        # 4. release_batch.py 2-lane main:desktop + main:mobile bonus tests
-        _test_release_batch_main_lanes(tmp)
+        if not section4_only:
+            _sections_1_to_3(tmp)
+            wsl_rc = _section4_in_wsl()
+        if wsl_rc is None:
+            # 4. release_batch.py 2-lane main:desktop + main:mobile bonus tests (here: no THEO-Linux, or its own run)
+            _test_release_batch_main_lanes(tmp)
     finally:
         for k, v in saved_env.items():
             if v is None:
@@ -847,8 +875,14 @@ def main() -> int:
                 os.environ[k] = v
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print(f"\nverify_browser_lanes: {passed} passed, {failed} failed")
-    return 1 if failed else 0
+    if section4_only:
+        print(f"\nverify_browser_lanes section 4: {passed} passed, {failed} failed")
+    elif wsl_rc is not None:
+        part4 = "passed" if wsl_rc == 0 else f"FAILED (exit {wsl_rc})"
+        print(f"\nverify_browser_lanes: {passed} passed, {failed} failed (sections 1-3 here); section 4 in THEO-Linux {part4}")
+    else:
+        print(f"\nverify_browser_lanes: {passed} passed, {failed} failed")
+    return 1 if failed or wsl_rc else 0
 
 
 if __name__ == "__main__":
