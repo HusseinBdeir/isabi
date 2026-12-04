@@ -54950,3 +54950,25 @@ tr.rrow:focus-within .row-official-only-btn,
     display: none !important;
   }
 }
+
+.tables-off-only-lens-btn svg {
+  width: 13px;
+  height: 13px;
+}
+.off-only-cross-panel {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border-color: color-mix(in srgb, var(--brass) 35%, var(--line));
+}
+.off-only-cross-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.off-only-cross-panel tbody tr[data-off-lens-open] {
+  cursor: pointer;
+}
+.off-lens-restore-btn svg {
+  width: 12px;
+  height: 12px;
+}

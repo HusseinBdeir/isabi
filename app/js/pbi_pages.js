@@ -11210,14 +11210,22 @@
       ? rawViews.filter(v => v.id !== 'iva')
       : rawViews).filter(v => (isMfgTbl || !v.mfgOnly) && !isMaskedHubViewPbi(meta.key, v.id, _tblCtx));
     const activeViewId = (STATE.tableViews && STATE.tableViews[meta.key]) || 'all';
-    const isMfgOffTbl = isMfgTbl && Boolean(STATE._canSeeTaxBreakdown) && !STATE._officialScopeActive && ['sales_tickets', 'raw_purchases', 'expenses', 'receipts', 'settlements', 'external_movements', 'salaries', 'vat_invoices'].includes(meta.key);
+    const isMfgOffTbl = Boolean(STATE._canSeeTaxBreakdown) && !STATE._officialScopeActive && ['sales_tickets', 'raw_purchases', 'expenses', 'receipts', 'settlements', 'external_movements', 'salaries', 'vat_invoices'].includes(meta.key);
     const ignorePeriodTbl = isUniv || !['sales_tickets', 'raw_purchases', 'receipts', 'settlements', 'fuel_intakes', 'fuel_malfunctions', 'expenses', 'expense_items', 'salaries', 'attendance', 'external_movements', 'loan_settlements', 'conversions', 'jv_distributions', 'daily_totals'].includes(meta.key);
-    const offOnlyHubRows = isMfgOffTbl
-      ? filterRecords(scopedRawList, { onlyOfficialOnly: true, ignoreSearch: true, tableKey: meta.key, ignoreCompany: isUniv, ignoreRls: isUniv, ignorePeriod: ignorePeriodTbl })
-      : [];
+    const hasAnyOffOnlyHub = Boolean(isMfgOffTbl && (!(typeof window !== 'undefined' && window.MFG_ENTERPRISE && typeof window.MFG_ENTERPRISE.hasAnyOfficialOnlyRows === 'function') || window.MFG_ENTERPRISE.hasAnyOfficialOnlyRows()));
+    let offOnlyHubRows = [];
+    if (hasAnyOffOnlyHub) {
+      const ooCandidates = scopedRawList.filter(r => r && !r.voided && r.official_only === true);
+      if (ooCandidates.length) {
+        offOnlyHubRows = filterRecords(ooCandidates, { onlyOfficialOnly: true, ignoreSearch: true, tableKey: meta.key, ignoreCompany: isUniv, ignoreRls: isUniv, ignorePeriod: ignorePeriodTbl });
+      }
+    }
     const views = (isMfgOffTbl && (offOnlyHubRows.length > 0 || activeViewId === 'official_only'))
       ? baseViews.concat([{ id: 'official_only', label: 'Official Only', fn: r => Boolean(r && r.official_only === true) }])
       : baseViews;
+    const crossOffLens = (STATE && typeof STATE.renderOfficialOnlyCrossTableLensHtml === 'function')
+      ? STATE.renderOfficialOnlyCrossTableLensHtml({ surface: 'tables_hub' })
+      : null;
     const activeView = views.find(v => v.id === activeViewId) || views[0] || { id: 'all', label: 'All ' + meta.label };
     const rawSearchCols = meta.key === 'sites'
       ? Array.from(new Set(meta.cols.concat(['supplier', 'customer', 'site_category', 'linked_party'])))
@@ -11349,6 +11357,8 @@
         `).join('')}
       </div>
 
+      ${crossOffLens ? crossOffLens.panelHtml : ''}
+
       <div class="panel-card" id="tablesHubPanel">
         <!-- Connected Tables Relational Strip -->
         ${relTablesMeta.length ? `
@@ -11410,7 +11420,8 @@
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
               ${searchBox('Search ' + String(effLabel || '').replace(/\s+Registry$/i, '') + '...')}
             </div>
-            <div style="display:flex;gap:6px">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              ${crossOffLens ? crossOffLens.btnHtml : ''}
               ${exportBtn('tablesHubPanel', meta.key)}
               ${(() => {
                 const modalFormId = meta.key === 'price_rules'

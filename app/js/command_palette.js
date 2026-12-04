@@ -931,7 +931,10 @@
   function getPermittedRowsForSeedTable(tableKey, isUniversal, pctx) {
     const rawList = (pctx.SEED && pctx.SEED.records && pctx.SEED.records[tableKey]) || [];
     if (!Array.isArray(rawList) || !rawList.length) return [];
-    const checkOff = r => !pctx.offScope || !_ctx.isOfficialRecord || _ctx.isOfficialRecord(r, tableKey);
+    const checkOff = r => {
+      if (pctx.offScope) return !_ctx.isOfficialRecord || _ctx.isOfficialRecord(r, tableKey);
+      return !_ctx.isExcludedFromAllBooks || !_ctx.isExcludedFromAllBooks(r, false);
+    };
 
     if (pctx.isDemoCompany) {
       return rawList.filter(r => {
@@ -1130,6 +1133,7 @@
       (pctx.SEED && pctx.SEED._customRev) || 0,
       (pctx.SEED && pctx.SEED._industryRev) || 0,
       (pctx.STATE && pctx.STATE._indCustomRev) || 0,
+      (pctx.STATE && pctx.STATE._bookScopeRev) || 0,
       (pctx.SEED && pctx.SEED._recordsReady) ? 1 : 0,
       seedCountSig,
       indRowEditsSig,
@@ -1559,6 +1563,26 @@
       });
     });
 
+    if ((!_ctx.canSeeTaxBreakdown || _ctx.canSeeTaxBreakdown(u)) && (!_ctx.canViewView || _ctx.canViewView('tables', u))) {
+      items.push(makeCandidate({
+        id: 'cmd:official_only_review',
+        kind: 'hub',
+        icon: 'shield',
+        titleEn: 'Review Official Only Exclusions',
+        subEn: 'Tables Hub · Official Books Audit',
+        badgeEn: 'Audit',
+        freq: usageScore('view', 'official_only_review') + 620,
+        exactAliases: ['official only', 'official only exclusions', 'review official only'],
+        aliases: 'official only excluded statutory review audit الدفاتر الرسمية فقط استثناءات مراجعة officiel uniquement exclusions audit révision',
+        run: () => {
+          recordUsage('view', 'official_only_review');
+          pctx.STATE._tablesOfficialOnlyLensOpen = true;
+          pctx.STATE._offOnlyLensFilter = 'all';
+          _ctx.setView('tables');
+        }
+      }));
+    }
+
     // 7. Named Master Records + Sibling Domain Records
     const freqIdx = (_ctx.getFreqIndex && _ctx.getFreqIndex()) || null;
     const freqLookup = (mapObj, name) => {
@@ -1681,12 +1705,13 @@
             const origRowId = String(rawCells._rid || rawCells[0] || '').trim();
             if (!origRowId) return;
             let cells = rawCells;
+            let savedEdit = null;
             const isTillOwned = Boolean(_ctx.isTillOwnedRowId && _ctx.isTillOwnedRowId(origRowId));
             if (!isTillOwned) {
               const exactEditKey = _ctx.makeIndustryRowEditKey
                 ? _ctx.makeIndustryRowEditKey(ind, dsTableTitle, origRowId)
                 : `${ind}::${String(dsTableTitle).replace(/\(\d+[^)]*\)/g, '').trim().slice(0, 60)}::${origRowId}`;
-              const savedEdit = editStore[exactEditKey] || indEditsByRowId.get(origRowId) || null;
+              savedEdit = editStore[exactEditKey] || indEditsByRowId.get(origRowId) || null;
               if (savedEdit) {
                 if (savedEdit.voided) return;
                 if (Array.isArray(savedEdit.cells) && savedEdit.cells.length) {
@@ -1704,6 +1729,11 @@
             if (normRowCo && !pctx.demoActive && pctx.catalogByNormName.has(normRowCo) && !pctx.allowedCosNormSet.has(normRowCo)) {
               return;
             }
+            const isDomOffOnly = Boolean(
+              (savedEdit && savedEdit.official_only === true)
+              || (_ctx.resolveDomainRowOfficialOnly && _ctx.resolveDomainRowOfficialOnly({ id: rowId, _customBucket: tab.domKey, _industry: ind, company: rowCo }, tab.domKey, ind))
+            );
+            if (!pctx.offScope && isDomOffOnly) return;
             if (pctx.offScope && (typeof _ctx.isDomainRowVisibleInOfficialBooks === 'function' ? !_ctx.isDomainRowVisibleInOfficialBooks(ind, tab.domKey, rawCells, rowId, rowCo) : normRowCo === 'properties')) {
               return;
             }

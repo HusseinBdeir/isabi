@@ -13705,6 +13705,7 @@
 
     const out = list.filter(r => {
       if (!r || r.voided || r._absorbedSeedTwin) return false;
+      if (onlyOffOnly && !isOfficialOnlyRecord(r)) return false;
       if (!r._isMirrorLeg && isAppRecord(r)) {
         const rCoTwin = canonCompany(r.company);
         if (rCoTwin === 'Korri Auto' || rCoTwin === 'Shacman') {
@@ -13723,9 +13724,7 @@
       if (excludeNonMfgInMfgGroup && r.company && !/^(wtc|bbconstruction|lions\s*transport)$/i.test(r.company)) return false;
       if (indCoSet && r.company && !indCoSet.has(r.company)) return false;
       if (allowedCos && r.company && !allowedCos.includes(r.company)) return false;
-      if (onlyOffOnly) {
-        if (!isOfficialOnlyRecord(r)) return false;
-      } else if (!opts.ignoreBookScope && !offScope && isExcludedFromAllBooks(r)) {
+      if (!onlyOffOnly && !opts.ignoreBookScope && !offScope && isExcludedFromAllBooks(r)) {
         return false;
       }
       if (offScope && !isOfficialRecord(r, effTk)) return false;
@@ -14898,7 +14897,7 @@
         attHtml = ` <button type="button" class="att-inline-badge" data-preview-rec-att="${esc(crKey)}" data-preview-rec-id="${esc(rid)}" data-ui-tip="Preview ${attCnt} attached receipt${attCnt === 1 ? '' : 's'} / document${attCnt === 1 ? '' : 's'}">${ic('receipt')}<span>${attCnt}</span></button>`;
       }
     }
-    const showOffBadge = Boolean(isOfficialOnlyRecord(r) && isMfgEntityRowForBookScope(r) && canSeeTaxBreakdown());
+    const showOffBadge = Boolean(isOfficialOnlyRecord(r) && canSeeTaxBreakdown());
     const offBadgeHtml = showOffBadge
       ? ` <span class="badge official-only-badge" data-ui-tip="Official Only (excluded from All Books)">OFFICIAL ONLY</span>`
       : '';
@@ -15193,20 +15192,43 @@
   function countScopedOfficialOnlyRows(crKey, opts = {}) {
     if (!crKey || !SEED || !SEED.records || !Array.isArray(SEED.records[crKey])) return 0;
     if (isOfficialScopeActive() || !canSeeTaxBreakdown()) return 0;
-    if (typeof getActiveIndustry === 'function' && getActiveIndustry() !== 'Manufacturing') return 0;
+    if (!hasAnyOfficialOnlyRows()) return 0;
+    const rawPool = SEED.records[crKey];
+    const ooCandidates = [];
+    for (let i = 0; i < rawPool.length; i++) {
+      const pr = rawPool[i];
+      if (pr && !pr.voided && pr.official_only === true) ooCandidates.push(pr);
+    }
+    if (!ooCandidates.length) return 0;
     const fOpts = Object.assign({ onlyOfficialOnly: true, ignoreSearch: true, tableKey: crKey }, (opts && opts.filterOpts) || {});
-    let list = filterRecords(SEED.records[crKey], fOpts);
+    let list = filterRecords(ooCandidates, fOpts);
     if (opts && typeof opts.extraPred === 'function') list = list.filter(opts.extraPred);
     return list.length;
   }
 
   function renderOfficialOnlyAuditChipHtml(crKey, isActive, opts = {}) {
     if (isOfficialScopeActive() || !canSeeTaxBreakdown()) return '';
-    if (typeof getActiveIndustry === 'function' && getActiveIndustry() !== 'Manufacturing') return '';
     const cnt = countScopedOfficialOnlyRows(crKey, opts);
     if (cnt === 0 && !isActive) return '';
     const attrName = (opts && opts.attr) || 'data-chip';
-    return `<button type="button" class="filter-chip official-only-audit-chip ${isActive ? 'active' : ''}" ${attrName}="official_only" data-ui-tip="Inspect Official Only entries excluded from All Books">${ic('shield')} Official Only (${fmtNum(cnt)})</button>`;
+    return `<button type="button" class="filter-chip official-only-audit-chip ${isActive ? 'active' : ''}" ${attrName}="official_only" data-ui-tip="Inspect Official Only entries excluded from All Books">${ic('shield')} Official Only (<span data-no-i18n="1">${fmtNum(cnt)}</span>)</button>`;
+  }
+
+  function renderDomainOfficialOnlyChipHtml(domTblKeys, opts = {}) {
+    if (isOfficialScopeActive() || !canSeeTaxBreakdown()) return '';
+    if (typeof collectCrossTableOfficialOnlyEntries !== 'function') return '';
+    const keys = Array.isArray(domTblKeys) ? domTblKeys.filter(Boolean) : (domTblKeys ? [String(domTblKeys)] : []);
+    const res = collectCrossTableOfficialOnlyEntries({
+      ...(keys.length ? { tableKeys: keys } : {}),
+      ignorePeriod: Boolean(opts && opts.ignorePeriod)
+    });
+    const cnt = res && Array.isArray(res.entries) ? res.entries.length : 0;
+    if (cnt === 0) return '';
+    if (opts && opts.inlineToggle) {
+      const actCls = STATE._tablesOfficialOnlyLensOpen ? ' active' : '';
+      return `<button type="button" class="filter-chip official-only-audit-chip${actCls}" data-off-lens-toggle="1" data-ui-tip="Inspect Official Only entries excluded from All Books">${ic('shield')} Official Only (<span data-no-i18n="1">${fmtNum(cnt)}</span>)</button>`;
+    }
+    return `<button type="button" class="filter-chip official-only-audit-chip" data-open-off-only-lens="1" data-off-lens-target="${esc(keys[0] || 'all')}" data-ui-tip="Inspect Official Only entries excluded from All Books">${ic('shield')} Official Only (<span data-no-i18n="1">${fmtNum(cnt)}</span>)</button>`;
   }
 
   function repDateShiftBadge(r) {
@@ -17485,10 +17507,9 @@
     const cCo = typeof canonCompany === 'function' ? canonCompany(co) : co;
     return /^(WTC|BBConstruction|Lions Transport)$/i.test(cCo);
   }
-  function canToggleOfficialOnly(u, rowOpt) {
+  function canToggleOfficialOnly(u) {
     u = u || activeUser();
     if (!canSeeTaxBreakdown(u)) return false;
-    if (rowOpt !== undefined && !isMfgEntityRowForBookScope(rowOpt)) return false;
     if (!isOwner(u)) {
       const p = getEffectivePermissions(u);
       if (!(p && p.rights && p.rights.modify_data)) return false;
@@ -17515,9 +17536,19 @@
   }
   let _officialLookupSig = '';
   let _hasMfgOfficialOnlyRows = false;
+  let _hasAnyOfficialOnlyRows = false;
+  let _hasDomainOfficialOnlyRows = false;
   function hasMfgOfficialOnlyRows() {
     ensureOfficialLookups();
     return Boolean(_hasMfgOfficialOnlyRows);
+  }
+  function hasAnyOfficialOnlyRows() {
+    ensureOfficialLookups();
+    return Boolean(_hasAnyOfficialOnlyRows);
+  }
+  function hasDomainOfficialOnlyRows() {
+    ensureOfficialLookups();
+    return Boolean(_hasDomainOfficialOnlyRows);
   }
   let _officialCustSet = new Set();
   let _officialSuppSet = new Set();
@@ -17539,6 +17570,8 @@
   // Sibling-vertical Official Books lookups (Phase B: Hospitality, Trading, Real Estate, Insurance, Holding)
   let _domainRowEditOfficialMap = new Map();
   let _domainRowOfficialMap = new Map();
+  let _domainRowEditOfficialOnlyMap = new Map();
+  let _domainRowOfficialOnlyMap = new Map();
   let _officialTrdBooks = new Set();
   let _officialTrdCustByCoSet = new Set();
   let _pureNonOffTrdCustByCoSet = new Set();
@@ -17587,12 +17620,22 @@
     }
     return out;
   }
+  function _inferDomainIndustryFromTableKey(tk) {
+    const k = String(tk || '').trim().toLowerCase();
+    if (!k) return '';
+    if (k.startsWith('hsp_')) return 'hospitality & resorts';
+    if (k.startsWith('trd_')) return 'automotive & heavy trading';
+    if (k.startsWith('re_')) return 'real estate & property';
+    if (k.startsWith('ins_')) return 'insurance & brokerage';
+    if (k.startsWith('hld_')) return 'holding & treasury';
+    return '';
+  }
   function resolveDomainRowOfficialOverride(r, tk, indHint) {
     if (!r || typeof r !== 'object') return null;
     ensureOfficialLookups();
     const ids = _domOverrideCandidateIds(r);
     const bucket = String(tk || r._customBucket || '').trim().toLowerCase();
-    const ind = String(indHint || r._industry || '').trim().toLowerCase();
+    const ind = String(indHint || r._industry || _inferDomainIndustryFromTableKey(bucket) || '').trim().toLowerCase();
     if (_domainRowEditOfficialMap.size && ids.length) {
       for (let i = 0; i < ids.length; i++) {
         const idUp = ids[i];
@@ -17604,26 +17647,80 @@
           const indEditHit = _domainRowEditOfficialMap.get(`ind:${ind}:${idUp}`);
           if (typeof indEditHit === 'boolean') return indEditHit;
         }
-        const anyEditHit = _domainRowEditOfficialMap.get(`id:${idUp}`);
-        if (typeof anyEditHit === 'boolean') return anyEditHit;
+        if (i === 0 && !bucket && !ind) {
+          const anyEditHit = _domainRowEditOfficialMap.get(`id:${idUp}`);
+          if (typeof anyEditHit === 'boolean') return anyEditHit;
+        }
       }
     }
     if (typeof r.official === 'boolean') return r.official;
-    if (!_domainRowOfficialMap.size || !ids.length) return null;
-    for (let i = 0; i < ids.length; i++) {
-      const idUp = ids[i];
-      if (bucket) {
-        const wfHit = _domainRowOfficialMap.get(`wf:${bucket}:${idUp}`);
-        if (typeof wfHit === 'boolean') return wfHit;
+    if (_domainRowOfficialMap.size && ids.length) {
+      for (let i = 0; i < ids.length; i++) {
+        const idUp = ids[i];
+        if (bucket) {
+          const wfHit = _domainRowOfficialMap.get(`wf:${bucket}:${idUp}`);
+          if (typeof wfHit === 'boolean') return wfHit;
+        }
+        if (ind) {
+          const indHit = _domainRowOfficialMap.get(`ind:${ind}:${idUp}`);
+          if (typeof indHit === 'boolean') return indHit;
+        }
+        if (i === 0 && !bucket && !ind) {
+          const anyHit = _domainRowOfficialMap.get(`id:${idUp}`);
+          if (typeof anyHit === 'boolean') return anyHit;
+        }
       }
-      if (ind) {
-        const indHit = _domainRowOfficialMap.get(`ind:${ind}:${idUp}`);
-        if (typeof indHit === 'boolean') return indHit;
-      }
-      const anyHit = _domainRowOfficialMap.get(`id:${idUp}`);
-      if (typeof anyHit === 'boolean') return anyHit;
     }
     return null;
+  }
+  function resolveDomainRowOfficialOnly(r, tk, indHint) {
+    if (!r || typeof r !== 'object') return false;
+    ensureOfficialLookups();
+    const ids = _domOverrideCandidateIds(r);
+    const bucket = String(tk || r._customBucket || '').trim().toLowerCase();
+    const ind = String(indHint || r._industry || _inferDomainIndustryFromTableKey(bucket) || '').trim().toLowerCase();
+    if (_domainRowEditOfficialOnlyMap.size && ids.length) {
+      for (let i = 0; i < ids.length; i++) {
+        const idUp = ids[i];
+        if (bucket) {
+          const v = _domainRowEditOfficialOnlyMap.get(`wf:${bucket}:${idUp}`);
+          if (typeof v === 'boolean') return v;
+        }
+        if (ind) {
+          const v = _domainRowEditOfficialOnlyMap.get(`ind:${ind}:${idUp}`);
+          if (typeof v === 'boolean') return v;
+        }
+        if (i === 0 && !bucket && !ind) {
+          const v = _domainRowEditOfficialOnlyMap.get(`id:${idUp}`);
+          if (typeof v === 'boolean') return v;
+        }
+      }
+    }
+    if (r.official_only === true) return true;
+    if (r.official_only === false) return false;
+    if (!_domainRowOfficialOnlyMap.size || !ids.length) return false;
+    for (let i = 0; i < ids.length; i++) {
+      const idUp = ids[i];
+      if (bucket && _domainRowOfficialOnlyMap.get(`wf:${bucket}:${idUp}`) === true) return true;
+      if (ind && _domainRowOfficialOnlyMap.get(`ind:${ind}:${idUp}`) === true) return true;
+      if (i === 0 && !bucket && !ind && _domainRowOfficialOnlyMap.get(`id:${idUp}`) === true) return true;
+    }
+    return false;
+  }
+  function isDomainRowOfficialOnly(r, tk, indHint) {
+    return resolveDomainRowOfficialOnly(r, tk, indHint);
+  }
+  function isExcludedDomainFromAllBooks(r, tk, indHint, offScopeOpt) {
+    if (!resolveDomainRowOfficialOnly(r, tk, indHint)) return false;
+    const offScope = offScopeOpt !== undefined ? Boolean(offScopeOpt) : isOfficialScopeActive();
+    return !offScope;
+  }
+  function domainBookScopeValueFromRow(r, tk, indHint) {
+    if (resolveDomainRowOfficialOnly(r, tk, indHint)) return 'official_only';
+    const ov = resolveDomainRowOfficialOverride(r, tk, indHint);
+    if (ov === true) return 'official';
+    if (ov === false) return 'operational';
+    return 'auto';
   }
   function isOfficialTrdSaleRow(r) {
     if (!r || r.voided || r.voided_at) return false;
@@ -17683,11 +17780,18 @@
     const indCustomObj = (STATE && STATE.industryCustomRows) || {};
     const indEditKeys = Object.keys(indEditsObj);
     let indOffHash = indEditKeys.length;
+    let anyDomainOfficialOnly = false;
     for (let i = 0; i < indEditKeys.length; i++) {
       const ev = indEditsObj[indEditKeys[i]];
       if (ev && typeof ev === 'object') {
         if (ev.official === true) indOffHash = (indOffHash * 31 + (i + 3)) | 0;
         else if (ev.official === false) indOffHash = (indOffHash * 31 + (i + 7) * 13) | 0;
+        if (ev.official_only === true) {
+          indOffHash = (indOffHash * 31 + (i + 13) * 31) | 0;
+          if (!ev.voided) anyDomainOfficialOnly = true;
+        } else if (ev.official_only === false) {
+          indOffHash = (indOffHash * 31 + (i + 17) * 37) | 0;
+        }
         if (ev.voided) indOffHash = (indOffHash * 31 + (i + 11) * 19) | 0;
       }
     }
@@ -17701,6 +17805,10 @@
         const cr = arr[ri];
         if (cr && typeof cr.official === 'boolean') {
           indOffHash = (indOffHash * 31 + (bi + 5) * (cr.official ? 23 : 29) + ri) | 0;
+        }
+        if (cr && typeof cr.official_only === 'boolean') {
+          indOffHash = (indOffHash * 31 + (bi + 7) * (cr.official_only ? 41 : 43) + ri) | 0;
+          if (cr.official_only === true && !cr.voided && !cr._scheduleVoided) anyDomainOfficialOnly = true;
         }
       }
     }
@@ -17756,25 +17864,32 @@
     if (_officialLookupSig === sig) return;
     _officialLookupSig = sig;
     let anyMfgOfficialOnly = false;
+    let anySharedOfficialOnly = false;
     for (const tkName of MFG_BOOK_SCOPE_TABLES) {
       const arr = rec[tkName];
       if (Array.isArray(arr)) {
         for (let i = 0; i < arr.length; i++) {
           const rr = arr[i];
-          if (rr && !rr.voided && rr.official_only === true) { anyMfgOfficialOnly = true; break; }
+          if (rr && !rr.voided && rr.official_only === true) {
+            anySharedOfficialOnly = true;
+            if (isMfgEntityRowForBookScope(rr)) { anyMfgOfficialOnly = true; break; }
+          }
         }
-        if (anyMfgOfficialOnly) break;
       }
       const cArr = custStore && custStore[tkName];
       if (Array.isArray(cArr)) {
         for (let i = 0; i < cArr.length; i++) {
           const cr = cArr[i];
-          if (cr && !cr.voided && cr.official_only === true) { anyMfgOfficialOnly = true; break; }
+          if (cr && !cr.voided && cr.official_only === true) {
+            anySharedOfficialOnly = true;
+            if (isMfgEntityRowForBookScope(cr)) { anyMfgOfficialOnly = true; break; }
+          }
         }
-        if (anyMfgOfficialOnly) break;
       }
     }
     _hasMfgOfficialOnlyRows = anyMfgOfficialOnly;
+    _hasDomainOfficialOnlyRows = Boolean(anyDomainOfficialOnly);
+    _hasAnyOfficialOnlyRows = Boolean(anyMfgOfficialOnly || anySharedOfficialOnly || anyDomainOfficialOnly);
     const cSet = new Set();
     const sSet = new Set();
     const pureVatSupps = new Set();
@@ -17794,18 +17909,29 @@
     // 0. Domain row official overrides map (industryCustomRows base + WF::<bucket>::<id> / <ind>::<table>::<id> edits)
     const domEditOffMap = new Map();
     const domOffMap = new Map();
+    const domEditOffOnlyMap = new Map();
+    const domOffOnlyMap = new Map();
     const wfEditsUpper = {};
     Object.keys(indCustomObj).forEach(bkKey => {
       const arr = indCustomObj[bkKey];
       if (!Array.isArray(arr)) return;
       const bkLow = String(bkKey || '').trim().toLowerCase();
       arr.forEach(cr => {
-        if (!cr || cr.voided || cr._scheduleVoided || typeof cr.official !== 'boolean') return;
+        if (!cr || cr.voided || cr._scheduleVoided) return;
         const cidUp = String(cr.id || cr.code || '').trim().toUpperCase();
         if (!cidUp) return;
-        if (bkLow) domOffMap.set(`wf:${bkLow}:${cidUp}`, cr.official);
-        if (cr._industry) domOffMap.set(`ind:${String(cr._industry).trim().toLowerCase()}:${cidUp}`, cr.official);
-        domOffMap.set(`id:${cidUp}`, cr.official);
+        if (typeof cr.official === 'boolean') {
+          if (bkLow) domOffMap.set(`wf:${bkLow}:${cidUp}`, cr.official);
+          const indInf = String(cr._industry || _inferDomainIndustryFromTableKey(bkLow) || '').trim().toLowerCase();
+          if (indInf) domOffMap.set(`ind:${indInf}:${cidUp}`, cr.official);
+          domOffMap.set(`id:${cidUp}`, cr.official);
+        }
+        if (cr.official_only === true) {
+          if (bkLow) domOffOnlyMap.set(`wf:${bkLow}:${cidUp}`, true);
+          const indInf = String(cr._industry || _inferDomainIndustryFromTableKey(bkLow) || '').trim().toLowerCase();
+          if (indInf) domOffOnlyMap.set(`ind:${indInf}:${cidUp}`, true);
+          domOffOnlyMap.set(`id:${cidUp}`, true);
+        }
       });
     });
     indEditKeys.forEach(ek => {
@@ -17816,31 +17942,53 @@
       const p0 = String(parts[0] || '').trim();
       const tailIdUp = String(parts.slice(2).join('::') || '').trim().toUpperCase();
       if (!tailIdUp) return;
+      const hasOo = typeof ev.official_only === 'boolean';
       if (p0 === 'WF') {
         const bkUp = String(parts[1] || '').trim().toUpperCase();
+        const bkLow = bkUp.toLowerCase();
         wfEditsUpper[`WF::${bkUp}::${tailIdUp}`] = ev;
         if (typeof ev.official === 'boolean') {
-          domEditOffMap.set(`wf:${bkUp.toLowerCase()}:${tailIdUp}`, ev.official);
+          domEditOffMap.set(`wf:${bkLow}:${tailIdUp}`, ev.official);
           domEditOffMap.set(`id:${tailIdUp}`, ev.official);
-          domOffMap.set(`wf:${bkUp.toLowerCase()}:${tailIdUp}`, ev.official);
+          domOffMap.set(`wf:${bkLow}:${tailIdUp}`, ev.official);
           domOffMap.set(`id:${tailIdUp}`, ev.official);
         }
-      } else if (typeof ev.official === 'boolean') {
+        if (hasOo) {
+          domEditOffOnlyMap.set(`wf:${bkLow}:${tailIdUp}`, ev.official_only);
+          domEditOffOnlyMap.set(`id:${tailIdUp}`, ev.official_only);
+          domOffOnlyMap.set(`wf:${bkLow}:${tailIdUp}`, ev.official_only);
+          domOffOnlyMap.set(`id:${tailIdUp}`, ev.official_only);
+        }
+      } else {
         const indLow = p0.toLowerCase();
         const pidUp = String(ev.primaryId || tailIdUp).trim().toUpperCase();
-        domEditOffMap.set(`ind:${indLow}:${pidUp}`, ev.official);
-        domEditOffMap.set(`id:${pidUp}`, ev.official);
-        domOffMap.set(`ind:${indLow}:${pidUp}`, ev.official);
-        domOffMap.set(`id:${pidUp}`, ev.official);
         const snapTbl = String(ev.domainTblKey || (ev.void_snapshot && ev.void_snapshot.domainTblKey) || '').trim().toLowerCase();
-        if (snapTbl) {
-          domEditOffMap.set(`wf:${snapTbl}:${pidUp}`, ev.official);
-          domOffMap.set(`wf:${snapTbl}:${pidUp}`, ev.official);
+        if (typeof ev.official === 'boolean') {
+          domEditOffMap.set(`ind:${indLow}:${pidUp}`, ev.official);
+          domEditOffMap.set(`id:${pidUp}`, ev.official);
+          domOffMap.set(`ind:${indLow}:${pidUp}`, ev.official);
+          domOffMap.set(`id:${pidUp}`, ev.official);
+          if (snapTbl) {
+            domEditOffMap.set(`wf:${snapTbl}:${pidUp}`, ev.official);
+            domOffMap.set(`wf:${snapTbl}:${pidUp}`, ev.official);
+          }
+        }
+        if (hasOo) {
+          domEditOffOnlyMap.set(`ind:${indLow}:${pidUp}`, ev.official_only);
+          domEditOffOnlyMap.set(`id:${pidUp}`, ev.official_only);
+          domOffOnlyMap.set(`ind:${indLow}:${pidUp}`, ev.official_only);
+          domOffOnlyMap.set(`id:${pidUp}`, ev.official_only);
+          if (snapTbl) {
+            domEditOffOnlyMap.set(`wf:${snapTbl}:${pidUp}`, ev.official_only);
+            domOffOnlyMap.set(`wf:${snapTbl}:${pidUp}`, ev.official_only);
+          }
         }
       }
     });
     _domainRowEditOfficialMap = domEditOffMap;
     _domainRowOfficialMap = domOffMap;
+    _domainRowEditOfficialOnlyMap = domEditOffOnlyMap;
+    _domainRowOfficialOnlyMap = domOffOnlyMap;
     const rawDomOv = (r, tk, indHint) => {
       const ids = _domOverrideCandidateIds(r);
       const bk = String(tk || '').trim().toLowerCase();
@@ -18861,6 +19009,7 @@
     if (!r) return false;
     if (r.official_only === true) return true;
     const effTk = String(tk || '').trim().toLowerCase();
+    if (resolveDomainRowOfficialOnly(r, effTk)) return true;
     const domOv = resolveDomainRowOfficialOverride(r, effTk);
     if (typeof domOv === 'boolean') return domOv;
     if (effTk === 'sales_tickets') return isSalesTicketInOfficialBooks(r);
@@ -18951,6 +19100,7 @@
   }
   function officialReReceiptAdjusted(rc) {
     if (!rc) return rc;
+    if (resolveDomainRowOfficialOnly(rc, 're_receipts', 'Real Estate & Property')) return rc;
     const ov = resolveDomainRowOfficialOverride(rc, 're_receipts', 'Real Estate & Property');
     if (ov === true) return rc;
     ensureOfficialLookups();
@@ -18970,6 +19120,7 @@
   function isDomainRowVisibleInOfficialBooks(ind, domTblKey, rawCells, rowId, rowCo) {
     if (!isOfficialScopeActive()) return true;
     const idUp = String(rowId || '').trim().toUpperCase();
+    if (resolveDomainRowOfficialOnly({ id: rowId, _customBucket: domTblKey, _industry: ind, company: rowCo }, domTblKey, ind)) return true;
     const ov = resolveDomainRowOfficialOverride({ id: rowId, _customBucket: domTblKey, _industry: ind, company: rowCo }, domTblKey, ind);
     if (typeof ov === 'boolean') return ov;
     const normCo = _canonTrdCoNorm(rowCo);
@@ -70843,6 +70994,7 @@
     const hydSalesLen = (SEED.records && Array.isArray(SEED.records.sales_tickets)) ? SEED.records.sales_tickets.length : 0;
     const offScope = isOfficialScopeActive(u);
     const onlyOffOnly = Boolean(opts.onlyOfficialOnly);
+    if (onlyOffOnly && !hasAnyOfficialOnlyRows()) return [];
     if (!_cashMovesCacheKey) {
       _cashMovesCacheMap.clear();
       _dailyTillCacheMap.clear();
@@ -73800,14 +73952,15 @@
     const effBasis = opts.basis || (((ignorePeriod || expRange) && !opts.preserveBasis) ? 'tx_date' : STATE.basis);
     const hSig = (typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Holding & Treasury') && typeof computePartyHygieneSig === 'function') ? computePartyHygieneSig('Holding & Treasury') : '0';
     const offScopeIc = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
-    const sig = `${(SEED && SEED._customRev) || 0}|${(SEED && SEED._industryRev) || 0}|${STATE._indCustomRev || 0}|${extList.length}|${expRange ? (expRange.from + '..' + expRange.to) : (ignorePeriod ? 'all' : STATE.period)}|${expRange ? '' : (ignorePeriod ? '' : STATE.dateFrom)}|${expRange ? '' : (ignorePeriod ? '' : STATE.dateTo)}|${effBasis}|${ignorePeriod ? 1 : 0}|${offScopeIc ? 1 : 0}|${ignoreSearch ? '' : STATE.search}|${allowedCompanyNames().join(',')}|h:${hSig}`;
+    const exclAllIc = !(opts && opts.ignoreBookScope) && !offScopeIc;
+    const sig = `${(SEED && SEED._customRev) || 0}|${(SEED && SEED._industryRev) || 0}|${STATE._indCustomRev || 0}|${STATE._bookScopeRev || 0}|${extList.length}|${expRange ? (expRange.from + '..' + expRange.to) : (ignorePeriod ? 'all' : STATE.period)}|${expRange ? '' : (ignorePeriod ? '' : STATE.dateFrom)}|${expRange ? '' : (ignorePeriod ? '' : STATE.dateTo)}|${effBasis}|${ignorePeriod ? 1 : 0}|${offScopeIc ? 1 : 0}|${ignoreSearch ? '' : STATE.search}|${allowedCompanyNames().join(',')}|h:${hSig}`;
     if (_icInteractionsCache && _icInteractionsSig === sig) return _icInteractionsCache;
 
     const baseScoped = filterRecords(extList, {
       ignoreCompany: true,
       includeGroupMfg: true,
       excludeMultiIndustrySeed: true,
-      ignoreBookScope: !offScopeIc,
+      ignoreBookScope: Boolean(opts && opts.ignoreBookScope),
       ignoreSearch,
       ignorePeriod: ignorePeriod || Boolean(expRange),
       basis: effBasis
@@ -73823,6 +73976,7 @@
     const sisterCat = getCompanyCatalog();
     scoped.forEach(r => {
       if (!r || r.voided) return;
+      if (exclAllIc && isExcludedFromAllBooks(r, false)) return;
       const m = String(r.method || '').trim();
       const flowStr = String(r.flow || r.type || '').trim();
       if (/^extended$/i.test(String(r.kind || ''))) return;
@@ -73871,6 +74025,7 @@
 
     getIndustryCustomRows('hld_interactions').forEach(cr => {
       if (offScopeIc && !isOfficialRecord(cr, 'hld_interactions')) return;
+      if (exclAllIc && isDomainRowOfficialOnly(cr, 'hld_interactions', 'Holding & Treasury')) return;
       const crIdUp = String(cr.id || '').trim().toUpperCase();
       if (crIdUp) {
         for (let li = legs.length - 1; li >= 0; li--) {
@@ -75311,6 +75466,7 @@
               ${canHldBooks ? bChip('open_due', 'Open Balance') : ''}
               ${canHldBooks ? bChip('settling', 'Actively Settling') : ''}
               ${canHldBooks ? bChip('unpaid_corridors', 'Low Repayment') : ''}
+              ${renderDomainOfficialOnlyChipHtml(['hld_interactions', 'external_movements'], { ignorePeriod: true })}
             </div>
           </div>
           <div class="table-wrap">
@@ -76641,8 +76797,13 @@
         if (isKept || r._split_kept) rows[i] = Object.assign({}, r, { _split_kept: isKept });
       });
     };
-    flagKept(facilitySchedules);
-    flagKept(partnerAgreements);
+    const exclAllHld = !(opts && opts.ignoreBookScope) && !offScope;
+    const visPartners = exclAllHld ? partnerAgreements.filter(r => !isDomainRowOfficialOnly(r, 'hld_partners', 'Holding & Treasury')) : partnerAgreements;
+    const visDistributions = exclAllHld ? partnerDistributions.filter(r => !isDomainRowOfficialOnly(r, 'hld_distributions', 'Holding & Treasury')) : partnerDistributions;
+    const visFacilities = exclAllHld ? facilitySchedules.filter(r => !isDomainRowOfficialOnly(r, 'hld_loans', 'Holding & Treasury')) : facilitySchedules;
+    const visAccruals = exclAllHld ? loanAccruals.filter(r => !isDomainRowOfficialOnly(r, 'hld_loan_accruals', 'Holding & Treasury')) : loanAccruals;
+    flagKept(visFacilities);
+    flagKept(visPartners);
     const shouldScopeHld = Boolean(opts && !opts.ignorePeriod && (opts.range !== undefined || opts.respectPeriod));
     const hldRange = shouldScopeHld ? (opts.range !== undefined ? opts.range : periodRange(STATE.period)) : null;
     if (shouldScopeHld && hldRange && (hldRange.from || hldRange.to)) {
@@ -76660,10 +76821,10 @@
         const d = isoOr(r.date || r.rep_date, '');
         return !d || (d >= rFrom && d <= rTo);
       };
-      const scopedPartners = partnerAgreements.filter(r => inWin(r, false) && (!offScope || isOfficialRecord(r, 'hld_partners')));
-      const scopedDistributions = partnerDistributions.filter(r => inDt(r) && (!offScope || isOfficialRecord(r, 'hld_distributions')));
-      const scopedFacilities = facilitySchedules.filter(r => inWin(r, true) && (!offScope || isOfficialRecord(r, 'hld_loans')));
-      const scopedAccruals = loanAccruals.filter(r => inDt(r) && (!offScope || isOfficialRecord(r, 'hld_loan_accruals')));
+      const scopedPartners = visPartners.filter(r => inWin(r, false) && (!offScope || isOfficialRecord(r, 'hld_partners')));
+      const scopedDistributions = visDistributions.filter(r => inDt(r) && (!offScope || isOfficialRecord(r, 'hld_distributions')));
+      const scopedFacilities = visFacilities.filter(r => inWin(r, true) && (!offScope || isOfficialRecord(r, 'hld_loans')));
+      const scopedAccruals = visAccruals.filter(r => inDt(r) && (!offScope || isOfficialRecord(r, 'hld_loan_accruals')));
       flagKept(scopedPartners);
       flagKept(scopedFacilities);
       return {
@@ -76674,19 +76835,24 @@
       };
     }
     if (!offScope) {
-      return { partnerAgreements, partnerDistributions, facilitySchedules, loanAccruals };
+      return {
+        partnerAgreements: visPartners,
+        partnerDistributions: visDistributions,
+        facilitySchedules: visFacilities,
+        loanAccruals: visAccruals
+      };
     }
-    const visPartners = partnerAgreements.filter(r => isOfficialRecord(r, 'hld_partners'));
-    const visDistributions = partnerDistributions.filter(r => isOfficialRecord(r, 'hld_distributions'));
-    const visFacilities = facilitySchedules.filter(r => isOfficialRecord(r, 'hld_loans'));
-    const visAccruals = loanAccruals.filter(r => isOfficialRecord(r, 'hld_loan_accruals'));
-    flagKept(visPartners);
-    flagKept(visFacilities);
+    const offPartners = visPartners.filter(r => isOfficialRecord(r, 'hld_partners'));
+    const offDistributions = visDistributions.filter(r => isOfficialRecord(r, 'hld_distributions'));
+    const offFacilities = visFacilities.filter(r => isOfficialRecord(r, 'hld_loans'));
+    const offAccruals = visAccruals.filter(r => isOfficialRecord(r, 'hld_loan_accruals'));
+    flagKept(offPartners);
+    flagKept(offFacilities);
     return {
-      partnerAgreements: visPartners,
-      partnerDistributions: visDistributions,
-      facilitySchedules: visFacilities,
-      loanAccruals: visAccruals
+      partnerAgreements: offPartners,
+      partnerDistributions: offDistributions,
+      facilitySchedules: offFacilities,
+      loanAccruals: offAccruals
     };
   }
 
@@ -80938,8 +81104,9 @@
     const demoActive = isDemoScopeActive();
     const hspPm = industryPeriodMatcher(opts);
     const offScope = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
+    const exclAllHsp = !(opts && opts.ignoreBookScope) && !offScope;
     const hspHSig = (typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Hospitality & Resorts') && typeof computePartyHygieneSig === 'function') ? computePartyHygieneSig('Hospitality & Resorts') : '0';
-    const _hspCacheKey = `${scopeCo}|${demoActive ? 1 : 0}|${(opts && opts.ignoreRls) ? 1 : 0}|${offScope ? 'off1' : 'off0'}|${hspPm.sig}|${Array.from(activeNames).join(',')}|${q}|${(SEED && SEED._industryRev) || 0}|${(SEED && SEED._customRev) || 0}|${((SEED && SEED.records && SEED.records.sales_tickets) || []).length}|${JSON.stringify(STATE.industryRowEdits || {})}|${JSON.stringify(STATE.industryCustomRows || {})}|h:${hspHSig}`;
+    const _hspCacheKey = `${scopeCo}|${demoActive ? 1 : 0}|${(opts && opts.ignoreRls) ? 1 : 0}|${offScope ? 'off1' : ((opts && opts.ignoreBookScope) ? 'ign' : 'off0')}|${STATE._bookScopeRev || 0}|${hspPm.sig}|${Array.from(activeNames).join(',')}|${q}|${(SEED && SEED._industryRev) || 0}|${(SEED && SEED._customRev) || 0}|${((SEED && SEED.records && SEED.records.sales_tickets) || []).length}|${JSON.stringify(STATE.industryRowEdits || {})}|${JSON.stringify(STATE.industryCustomRows || {})}|h:${hspHSig}`;
     if (_hspOpsCache.has(_hspCacheKey)) return _hspOpsCache.get(_hspCacheKey);
     const liveHsp = (SEED && SEED.industryLive && SEED.industryLive.hospitality) || null;
     const pickHsp = (key, fallback) => {
@@ -80969,7 +81136,7 @@
     ]);
 
     // Also include any custom sales_tickets entered for Hospitality resorts
-    const customSales = ((SEED && SEED.records && SEED.records.sales_tickets) || []).filter(t => t && !t.voided && activeNames.has(String(t.company || '').trim()) && (!offScope || isOfficialRecord(t, 'sales_tickets')));
+    const customSales = ((SEED && SEED.records && SEED.records.sales_tickets) || []).filter(t => t && !t.voided && activeNames.has(String(t.company || '').trim()) && (!offScope || isOfficialRecord(t, 'sales_tickets')) && (!exclAllHsp || !isExcludedFromAllBooks(t, false)));
     customSales.forEach((t, idx) => {
       const ttc = Number(t.total_ttc != null ? t.total_ttc : t.total || 0);
       const vat = Number(t.vat || 0);
@@ -81122,10 +81289,16 @@
       .filter(r => activeNames.has(r.company) && hspPm.matchDate(r.date));
 
     const _filterHspBook = (arr, tk) => {
-      if (!offScope || !Array.isArray(arr) || !arr.length) return;
-      const kept = arr.filter(r => isOfficialRecord(r, tk));
-      arr.length = 0;
-      arr.push(...kept);
+      if (!Array.isArray(arr) || !arr.length) return;
+      if (offScope) {
+        const kept = arr.filter(r => isOfficialRecord(r, tk));
+        arr.length = 0;
+        arr.push(...kept);
+      } else if (exclAllHsp) {
+        const kept = arr.filter(r => !isDomainRowOfficialOnly(r, tk, 'Hospitality & Resorts') && (tk !== 'hsp_maintenance' || !isDomainRowOfficialOnly(r, 'hsp_maint', 'Hospitality & Resorts')));
+        arr.length = 0;
+        arr.push(...kept);
+      }
     };
     _filterHspBook(venueRows, 'hsp_revenue');
     _filterHspBook(posRows, 'hsp_pos');
@@ -81330,6 +81503,7 @@
                 ${chip('variance', `Close Variance (${fmtNum(posVarCount)})`)}
                 ${chip('balanced', `Balanced (${fmtNum(hsp.posRows.length - posVarCount)})`)}
                 ${chip('launa', 'La Una RawBT')}
+                ${renderDomainOfficialOnlyChipHtml(['hsp_pos', 'hsp_revenue', 'hsp_vat'])}
               </div>
             </div>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -81359,7 +81533,7 @@
               </thead>
               <tbody>
                 ${shownPos.length ? shownPos.map(r => `
-                  <tr class="rrow">
+                  <tr class="rrow" data-ind-row-tbl="hsp_pos" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                     <td class="mono"><strong>${esc(r.id)}</strong>${renderJobOtSnapRowPillHtml(allocHspPos.byJobMap.get('hsp_pos:' + r.id), allocHspPos)}</td>
                     <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
@@ -81450,7 +81624,7 @@
               </thead>
               <tbody>
                 ${shownVat.length ? shownVat.map(r => `
-                  <tr class="rrow">
+                  <tr class="rrow" data-ind-row-tbl="hsp_vat" data-ind-row-id="${esc(r.id || r.doc_ref)}" data-ind-row-co="${esc(r.company)}">
                     <td class="mono"><strong>${esc(r.doc_ref)}</strong></td>
                     <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                     <td${coStyle}>${coBadge(r.company)}</td>
@@ -81516,6 +81690,7 @@
               ${chip('restaurant', 'Restaurant & Shisha')}
               ${chip('beach', 'Beach Gate & Valet')}
               ${chip('events', 'Weddings & Events')}
+              ${renderDomainOfficialOnlyChipHtml(['hsp_revenue', 'sales_tickets'])}
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -81545,7 +81720,7 @@
             </thead>
             <tbody>
               ${shownRev.length ? shownRev.map(r => `
-                <tr class="rrow">
+                <tr class="rrow" data-ind-row-tbl="hsp_revenue" data-ind-row-id="${esc(r.id)}" data-ind-row-co="${esc(r.company)}">
                   <td class="mono"><strong>${esc(r.id)}</strong>${renderJobOtSnapRowPillHtml(allocHspRev.byJobMap.get('hsp_revenue:' + r.id), allocHspRev)}</td>
                   <td class="mono">${esc(fmtDateDMY(r.date))}</td>
                   <td${coStyle}>${coBadge(r.company)}</td>
@@ -82638,6 +82813,7 @@
   function computeTradingOperations(opts = {}) {
     const TRADING_ENTITIES = ['Korri Auto', 'Shacman'];
     const offScope = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
+    const exclAllTrd = !(opts && opts.ignoreBookScope) && !offScope;
     const coKey = String(opts.company || STATE.company || '');
     const activeMatch = COMPANY_BU_MATCH[coKey];
     const trdUser = activeUser();
@@ -82788,6 +82964,7 @@
       if (r.voided || r.voided_at) return;
       r = applyTrdSaleCellOverride(r, ridUp);
       if (!r || r.voided || r.voided_at) return;
+      if (exclAllTrd && isDomainRowOfficialOnly(r, 'trd_sales', 'Automotive & Heavy Trading')) return;
       const margin_usd = round2(Number(r.ttc_usd || 0) - Number(r.cost_usd || 0));
       const margin_pct = Number(r.ttc_usd || 0) > 0 ? round2((margin_usd / Number(r.ttc_usd || 0)) * 100) : 0;
       const is_gap = Boolean(r.is_gap || r.id === 'PH-KA-2026-D02' || String(r.id || '').startsWith('PH-KA-2026-D02-'));
@@ -82943,6 +83120,7 @@
         if (rid) seenTrdRcptIds.add(rid);
         if (rr.voided || rr.voided_at || rr._absorbedSeedTwin || (rid && twinState.absorbedCustomSpineIds.has(rid)) || String(rr.source || '').toLowerCase() !== 'app') return;
         if (offScope && !isOfficialRecord(rr, 'receipts')) return;
+        if (exclAllTrd && isExcludedFromAllBooks(rr, false)) return;
         const rCo = canonCompany(rr.company) || String(rr.company || '').trim();
         if (rCo !== 'Shacman' && rCo !== 'Korri Auto') return;
         if (!isArSettlingReceipt(rr)) return;
@@ -83001,7 +83179,7 @@
           company: canonCompany(p.company) || String(p.company || '').trim(),
           customer: trdEffCust(p.customer, canonCompany(p.company) || p.company, String(p.promise_date || p.date || '').slice(0, 10)) || String(p.customer || '').trim(),
           promise_usd: round2(Number(p.promise_usd || 0))
-        }))
+        })).filter(p => !exclAllTrd || !isDomainRowOfficialOnly(p, 'trd_promises', 'Automotive & Heavy Trading'))
       : [];
     if (canTrdBooks && rawPromiseRows.length) {
       const latestPromByCoCust = new Map();
@@ -83096,7 +83274,7 @@
     ]), filterTwinCustomRows(getIndustryCustomRows('trd_landed'), twinState.absorbedCustomLandedIds)).map(rawR => {
       const wp = getIndustryWorkflowPatch('trd_landed', rawR.id);
       return wp ? Object.assign({}, rawR, wp) : rawR;
-    }), { applyPatch: false });
+    }), { applyPatch: false }).filter(lc => !exclAllTrd || !isDomainRowOfficialOnly(lc, 'trd_landed', 'Automotive & Heavy Trading'));
 
     const landedByImpMap = new Map();
     rawLandedRows.forEach(lc => {
@@ -83306,6 +83484,7 @@
     };
     customTrdMovs.forEach(mv => {
       if (!mv || mv.voided || mv._scheduleVoided) return;
+      if (exclAllTrd && isDomainRowOfficialOnly(mv, 'trd_movements', 'Automotive & Heavy Trading')) return;
       const qMv = Math.max(0, Number(mv.qty || 0));
       if (!(qMv > 0)) return;
       const srcCo = canonCompany(mv.company) || String(mv.company || '').trim();
@@ -83367,6 +83546,7 @@
       const keptAr = [];
       rawReceivableRows.forEach(r => {
         if (!r) return;
+        if (resolveDomainRowOfficialOnly(r, 'trd_receivables', 'Automotive & Heavy Trading')) { keptAr.push(r); return; }
         const ov = resolveDomainRowOfficialOverride(r, 'trd_receivables', 'Automotive & Heavy Trading');
         if (ov === false) return;
         const coN = _canonTrdCoNorm(r.company);
@@ -83398,6 +83578,23 @@
       });
       rawReceivableRows.length = 0;
       rawReceivableRows.push(...keptAr);
+    } else if (exclAllTrd) {
+      const filterExclTrd = (arr, tk, aliasTk) => {
+        if (!Array.isArray(arr) || !arr.length) return;
+        const kept = arr.filter(r => !isDomainRowOfficialOnly(r, tk, 'Automotive & Heavy Trading') && (!aliasTk || !isDomainRowOfficialOnly(r, aliasTk, 'Automotive & Heavy Trading')));
+        arr.length = 0;
+        arr.push(...kept);
+      };
+      filterExclTrd(rawReceivableRows, 'trd_receivables');
+      filterExclTrd(rawTargetRows, 'trd_targets');
+      filterExclTrd(rawLandedRows, 'trd_landed');
+      filterExclTrd(rawImportRows, 'trd_imports', 'trd_purchases');
+      filterExclTrd(rawGrnRows, 'trd_grn');
+      filterExclTrd(rawSerialUnits, 'trd_showroom', 'trd_trucks');
+      filterExclTrd(rawWarrantyRows, 'trd_warranty');
+      filterExclTrd(rawStockRows, 'trd_stock', 'trd_parts');
+      filterExclTrd(rawMovementRows, 'trd_movements');
+      filterExclTrd(rawReconRows, 'trd_recon');
     }
 
     const trdPm = industryPeriodMatcher(opts);
@@ -83628,6 +83825,7 @@
       const sc = String(ex.company || '').trim();
       if (!scopeSet.has(sc)) return;
       if (offScope && !isOfficialRecord(ex, 'expenses')) return;
+      if (exclAllTrd && isExcludedFromAllBooks(ex, false)) return;
       const em = String(ex.method || '').trim();
       if (/^(?:credit|cr return|iva|vat|vat dis)$/i.test(em) && ex.supplier) {
         const effExSup = trdEffSup(ex.supplier, sc, ex.rep_date || ex.date) || ex.supplier;
@@ -83639,6 +83837,7 @@
       const sc = String(sp.company || '').trim();
       if (!scopeSet.has(sc)) return false;
       if (offScope && !isOfficialRecord(sp, 'settlements')) return false;
+      if (exclAllTrd && isExcludedFromAllBooks(sp, false)) return false;
       if (!trdPm.matchDate(sp.date)) return false;
       const mth = String(sp.method || 'Payment').trim();
       return !/^(?:remove|free|jv adjusted|adjusted|cash return|cash discount|iva|vat|vatconfig|commission|rent|rentconfig|vatrent)$/i.test(mth);
@@ -83759,6 +83958,23 @@
       { id: 'ORD-TRD-SH-02', company: 'Shacman', obligation_type: 'Long-Term Bill Note', account_code: '46590001', supplier: 'Warehouse & Land Lease', description: 'Rented Land Lease Note', voucher_ref: '46590001', invoiced_usd: 100000, paid_usd: 0, remaining_usd: 100000, counted_external: true, status: 'Long-Term Note Payable', notes: 'Long-term land lease note' },
       { id: 'ORD-TRD-KA-01', company: 'Korri Auto', obligation_type: 'Confirmed Supplier Order', account_code: '4011', supplier: 'Demo OEM Parts Vendor', description: 'OEM Engine Filters & Lubricants Lot', voucher_ref: 'ORD-DEMO-02', invoiced_usd: 48500, paid_usd: 0, remaining_usd: 48500, counted_external: true, status: 'Confirmed Unpaid', notes: 'Ready stock order' }
     ]), getIndustryCustomRows('trd_orders'), 'trd_orders'));
+    if (offScope) {
+      const keepOffTrd = (arr, tk) => {
+        const k = arr.filter(r => isOfficialRecord(r, tk));
+        arr.length = 0; arr.push(...k);
+      };
+      keepOffTrd(rawPartnerRows, 'trd_partners');
+      keepOffTrd(rawPartnerSoaRows, 'trd_partner_soa');
+      keepOffTrd(rawConfirmedOrders, 'trd_orders');
+    } else if (exclAllTrd) {
+      const dropExclTrd = (arr, tk) => {
+        const k = arr.filter(r => !isDomainRowOfficialOnly(r, tk, 'Automotive & Heavy Trading'));
+        arr.length = 0; arr.push(...k);
+      };
+      dropExclTrd(rawPartnerRows, 'trd_partners');
+      dropExclTrd(rawPartnerSoaRows, 'trd_partner_soa');
+      dropExclTrd(rawConfirmedOrders, 'trd_orders');
+    }
 
     const confirmedOrderRows = canTrdOrders
       ? rawConfirmedOrders.filter(r => scopeSet.has(r.company) && matchQ(r.id, r.company, r.obligation_type, r.account_code, r.supplier, r.description, r.voucher_ref, r.status))
@@ -83771,8 +83987,8 @@
       : [];
 
     const loanAggMap = new Map();
-    const trdSeedLoans = ((SEED.records && SEED.records.loans) || []).filter(ln => ln && !ln.voided && !ln.opening_balance && scopeSet.has(ln.company) && (!isOfficialScopeActive() || isOfficialRecord(ln, 'loans')));
-    const trdSeedLoanSets = ((SEED.records && SEED.records.loan_settlements) || []).filter(ls => ls && !ls.voided && scopeSet.has(ls.company) && (!isOfficialScopeActive() || isOfficialRecord(ls, 'loan_settlements')));
+    const trdSeedLoans = ((SEED.records && SEED.records.loans) || []).filter(ln => ln && !ln.voided && !ln.opening_balance && scopeSet.has(ln.company) && (!offScope || isOfficialRecord(ln, 'loans')) && (!exclAllTrd || !isExcludedFromAllBooks(ln, false)));
+    const trdSeedLoanSets = ((SEED.records && SEED.records.loan_settlements) || []).filter(ls => ls && !ls.voided && scopeSet.has(ls.company) && (!offScope || isOfficialRecord(ls, 'loan_settlements')) && (!exclAllTrd || !isExcludedFromAllBooks(ls, false)));
     trdSeedLoans.forEach(ln => {
       const dirRaw = String(ln.direction || '').trim();
       const isLend = /lend/i.test(dirRaw);
@@ -84098,6 +84314,7 @@
                 ${canTrdSalBooks ? arChip('unscheduled_ar', 'Unscheduled AR') : ''}
                 ${!hideCo ? arChip('shacman', 'Shacman') : ''}
                 ${!hideCo ? arChip('korri', 'Korri Auto') : ''}
+                ${renderDomainOfficialOnlyChipHtml(['trd_receivables', 'receipts', 'trd_sales'], { ignorePeriod: true })}
               </div>
             </div>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -84345,6 +84562,7 @@
               ${chip('gaps', `Book Sequence Gaps (${fmtNum(s.invoiceGapCount)})`)}
               ${!hideCo ? chip('shacman', 'Shacman') : ''}
               ${!hideCo ? chip('korri', 'Korri Auto') : ''}
+              ${renderDomainOfficialOnlyChipHtml(['trd_sales', 'trd_imports', 'trd_landed'])}
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -84983,6 +85201,7 @@
               ${chip('missing_landed', `Missing Landed Cost (${fmtNum(s.missingLandedCount)})`)}
               ${!hideCo ? chip('shacman', 'Shacman') : ''}
               ${!hideCo ? chip('korri', 'Korri Auto') : ''}
+              ${renderDomainOfficialOnlyChipHtml(['trd_sales', 'trd_imports', 'trd_landed'])}
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -85952,6 +86171,7 @@
               ${chip('low_stock', `Low-Stock Reorder Alerts (${fmtNum(s.reorderAlertCount)})`)}
               ${!hideCo ? chip('shacman', 'Shacman') : ''}
               ${!hideCo ? chip('korri', 'Korri Auto') : ''}
+              ${renderDomainOfficialOnlyChipHtml(['trd_sales', 'trd_imports', 'trd_landed'])}
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -86041,13 +86261,14 @@
     const ignoreSearch = Boolean(opts.ignoreSearch);
     const ignoreRls = Boolean(opts.ignoreRls);
     const offScope = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
+    const exclAllRe = !(opts && opts.ignoreBookScope) && !offScope;
     const activeCo = opts.company || STATE.company || 'manufacturing-group';
     const selectedEntityName = RE_ENTITY_KEYS.includes(activeCo) ? COMPANY_BU_MATCH[activeCo] : null;
     const demoActive = isDemoScopeActive();
     const rePm = industryPeriodMatcher(opts);
     const reHSig = (typeof hasActiveHygieneOrFrozenLocks === 'function' && hasActiveHygieneOrFrozenLocks('Real Estate & Property') && typeof computePartyHygieneSig === 'function') ? computePartyHygieneSig('Real Estate & Property') : '0';
     const reWSig = (typeof computeWatermarkSig === 'function') ? computeWatermarkSig('Real Estate & Property') : '0';
-    const sig = `${activeCo}|${demoActive ? 1 : 0}|${ignoreRls ? 1 : 0}|${offScope ? 'off1' : 'off0'}|${rePm.sig}|${(SEED && SEED._industryRev) || 0}|${STATE._indCustomRev || 0}|${JSON.stringify(STATE.industryRowEdits || {})}|${ignoreSearch ? '' : (STATE.search || '')}|${allowedCompanyNames().join(',')}|h:${reHSig}|w:${reWSig}`;
+    const sig = `${activeCo}|${demoActive ? 1 : 0}|${ignoreRls ? 1 : 0}|${offScope ? 'off1' : ((opts && opts.ignoreBookScope) ? 'ign' : 'off0')}|${STATE._bookScopeRev || 0}|${rePm.sig}|${(SEED && SEED._industryRev) || 0}|${STATE._indCustomRev || 0}|${JSON.stringify(STATE.industryRowEdits || {})}|${ignoreSearch ? '' : (STATE.search || '')}|${allowedCompanyNames().join(',')}|h:${reHSig}|w:${reWSig}`;
     if (!ignoreSearch && !ignoreRls && !opts.ignoreBookScope && !opts.excludeReceiptId && _reOpsCache && _reOpsSig === sig) return _reOpsCache;
     const liveRe = (SEED && SEED.industryLive && SEED.industryLive.realestate) || null;
     const pickRe = (key, fallback) => {
@@ -86274,6 +86495,25 @@
         visReRcts.push(officialReReceiptAdjusted(r));
       });
       activeReRct.length = 0; activeReRct.push(...visReRcts);
+    } else if (exclAllRe) {
+      const dropExclRe = (arr, tk, aliasTk) => {
+        if (!Array.isArray(arr) || !arr.length) return;
+        const kept = arr.filter(r => !isDomainRowOfficialOnly(r, tk, 'Real Estate & Property') && (!aliasTk || !isDomainRowOfficialOnly(r, aliasTk, 'Real Estate & Property')));
+        arr.length = 0;
+        arr.push(...kept);
+      };
+      dropExclRe(properties, 're_properties');
+      dropExclRe(units, 're_units');
+      dropExclRe(leases, 're_leases');
+      dropExclRe(activeReInv, 're_invoicing');
+      dropExclRe(sales, 're_sales');
+      dropExclRe(instalments, 're_instalments');
+      dropExclRe(valuations, 're_valuations');
+      dropExclRe(ownership, 're_ownership');
+      dropExclRe(workorders, 're_workorders', 're_maintenance');
+      dropExclRe(recharges, 're_recharges');
+      dropExclRe(activeReRct, 're_receipts');
+      invoices.length = 0; invoices.push(...activeReInv);
     }
     receipts.length = 0; receipts.push(...activeReRct);
     const seenActiveReRctIds = new Set(activeReRct.map(r => String((r && r.id) || '').trim().toUpperCase()).filter(Boolean));
@@ -86878,6 +87118,7 @@
               ${canReLBooks ? reInvChip('no_whatsapp', `No WhatsApp # (${fmtNum(noWaReInvCnt)})`) : ''}
               ${canReLBooks ? reInvChip('collected', 'Collected') : ''}
               ${missingMofInvCount > 0 ? reInvChip('missing_mof', `Missing Tenant VAT # (${fmtNum(missingMofInvCount)})`) : ''}
+              ${renderDomainOfficialOnlyChipHtml(['re_invoicing', 're_receipts', 're_leases'])}
             </div>
           </div>
           <div class="table-wrap">
@@ -87113,6 +87354,7 @@
             ${canReLBooks ? reLChip('deposits', 'With Deposits') : ''}
             ${!hideCo ? reLChip('properties_bu', '<span data-no-i18n="1">Properties</span>') : ''}
             ${!hideCo ? reLChip('c4235', '<span data-no-i18n="1">4235 Company S.A.L</span>') : ''}
+            ${renderDomainOfficialOnlyChipHtml(['re_leases', 're_invoicing', 're_receipts', 're_workorders', 're_recharges'], { ignorePeriod: true })}
           </div>
         </div>
         <div class="table-wrap">
@@ -89865,6 +90107,7 @@
   // ============================================================================
   function computeInsuranceOperations(opts = {}) {
     const offScope = !(opts && opts.ignoreBookScope) && isOfficialScopeActive();
+    const exclAllIns = !(opts && opts.ignoreBookScope) && !offScope;
     const co = 'Insurance Company';
     const insUser = activeUser();
     const isInsSusp = !insUser || String(insUser.status || '') === 'Suspended' || Boolean(insUser.locked || STATE.kioskLocked);
@@ -90023,12 +90266,13 @@
         net_comm_usd: netCommN,
         net_payable_4017_usd: pay4017N
       });
+      const cpOffOnly = resolveDomainRowOfficialOnly(cp, 'ins_policies', 'Insurance & Brokerage');
       const existingPolIdx = policies.findIndex(p => p && String(p.id || '').trim().toUpperCase() === String(cp.id || '').trim().toUpperCase());
       if (existingPolIdx >= 0) {
         policies[existingPolIdx] = Object.assign({}, policies[existingPolIdx], cp);
       } else {
         policies.unshift(cp);
-        if (!rawCp._is_statement_adj) {
+        if (!rawCp._is_statement_adj && !(exclAllIns && cpOffOnly)) {
           if (/endorsement/i.test(String(cp.type || ''))) customEndOnlyCount += 1;
           else customPolOnlyCount += 1;
         }
@@ -90050,7 +90294,8 @@
         collected_usd: 0,
         open_ar_4112_usd: clientBilled,
         receipt_ref: 'Open Client Note',
-        status: 'Open AR'
+        status: 'Open AR',
+        ...(cpOffOnly ? { official_only: true, official: true } : {})
       };
       if (!rawCp._is_statement_adj || Math.abs(clientBilled) > 0.005) {
         const exBillIdx = billing.findIndex(b => b && (b.id === invObj.id || b.policy_no === cp.id));
@@ -90071,7 +90316,8 @@
         settlement_mode: rawCp._is_statement_adj ? 'Statement Commission Adjustment' : 'Net of Commission',
         next_due: '2026-11-30',
         status: rawCp._is_statement_adj ? 'Adjustment Posted' : 'Pending Settlement',
-        _is_statement_adj: Boolean(rawCp._is_statement_adj)
+        _is_statement_adj: Boolean(rawCp._is_statement_adj),
+        ...(cpOffOnly ? { official_only: true, official: true } : {})
       };
       const exRemIdx = remittances.findIndex(rm => rm && rm.id === remObj.id);
       if (exRemIdx >= 0) remittances[exRemIdx] = Object.assign({}, remittances[exRemIdx], remObj);
@@ -90092,7 +90338,8 @@
           quoted_renewal_usd: Number(cp.gross_prem_usd || 0),
           producer: cp.producer || 'Joseph Khalil',
           stage: 'Active Renewal Queue',
-          status: dLeft < 0 ? 'Expired (not renewed)' : 'Due for renewal'
+          status: dLeft < 0 ? 'Expired (not renewed)' : 'Due for renewal',
+          ...(cpOffOnly ? { official_only: true, official: true } : {})
         };
         const exRenIdx = renewals.findIndex(rn => rn && (rn.id === renObj.id || rn.policy_no === cp.id));
         if (exRenIdx >= 0) renewals[exRenIdx] = Object.assign({}, renewals[exRenIdx], renObj);
@@ -90128,6 +90375,13 @@
       }));
     });
     billing.length = 0; billing.push(...cleanBilling);
+    if (offScope) {
+      const offBill = billing.filter(r => isOfficialRecord(r, 'ins_billing'));
+      billing.length = 0; billing.push(...offBill);
+    } else if (exclAllIns) {
+      const visBill = billing.filter(r => !isDomainRowOfficialOnly(r, 'ins_billing', 'Insurance & Brokerage'));
+      billing.length = 0; billing.push(...visBill);
+    }
     const excludeBillIdUp = opts && opts.excludeBillingId ? String(opts.excludeBillingId).trim().toUpperCase() : '';
     const clientAdvancesByNorm = {};
     billing
@@ -90253,15 +90507,15 @@
     renewals.length = 0; renewals.push(...activeInsRenewals);
     statements.forEach((r, i) => { const p = getIndustryWorkflowPatch('ins_statements', r.id); if (p) statements[i] = Object.assign({}, r, p); });
 
-    const rlsPols = rlsInsAllowed ? (offScope ? policies.filter(r => isOfficialRecord(r, 'ins_policies')) : policies) : [];
-    const rlsRen = rlsInsAllowed ? (offScope ? renewals.filter(r => isOfficialRecord(r, 'ins_renewals')) : renewals) : [];
-    const rlsItems = rlsInsAllowed ? (offScope ? items.filter(r => isOfficialRecord(r, 'ins_items')) : items) : [];
-    const rlsBill = rlsInsAllowed ? (offScope ? billing.filter(r => isOfficialRecord(r, 'ins_billing')) : billing) : [];
-    const rlsRem = rlsInsAllowed ? (offScope ? remittances.filter(r => isOfficialRecord(r, 'ins_remittances')) : remittances) : [];
-    const rlsStmt = rlsInsAllowed ? (offScope ? statements.filter(r => isOfficialRecord(r, 'ins_statements')) : statements) : [];
-    const rlsClaims = rlsInsAllowed ? (offScope ? claims.filter(r => isOfficialRecord(r, 'ins_claims')) : claims) : [];
-    const visCatalogue = offScope ? catalogue.filter(r => isOfficialRecord(r, 'ins_catalogue')) : catalogue;
-    const visAgreements = offScope ? agreements.filter(r => isOfficialRecord(r, 'ins_agreements')) : agreements;
+    const rlsPols = rlsInsAllowed ? (offScope ? policies.filter(r => isOfficialRecord(r, 'ins_policies')) : (exclAllIns ? policies.filter(r => !isDomainRowOfficialOnly(r, 'ins_policies', 'Insurance & Brokerage')) : policies)) : [];
+    const rlsRen = rlsInsAllowed ? (offScope ? renewals.filter(r => isOfficialRecord(r, 'ins_renewals')) : (exclAllIns ? renewals.filter(r => !isDomainRowOfficialOnly(r, 'ins_renewals', 'Insurance & Brokerage')) : renewals)) : [];
+    const rlsItems = rlsInsAllowed ? (offScope ? items.filter(r => isOfficialRecord(r, 'ins_items')) : (exclAllIns ? items.filter(r => !isDomainRowOfficialOnly(r, 'ins_items', 'Insurance & Brokerage')) : items)) : [];
+    const rlsBill = rlsInsAllowed ? (offScope ? billing.filter(r => isOfficialRecord(r, 'ins_billing')) : (exclAllIns ? billing.filter(r => !isDomainRowOfficialOnly(r, 'ins_billing', 'Insurance & Brokerage')) : billing)) : [];
+    const rlsRem = rlsInsAllowed ? (offScope ? remittances.filter(r => isOfficialRecord(r, 'ins_remittances')) : (exclAllIns ? remittances.filter(r => !isDomainRowOfficialOnly(r, 'ins_remittances', 'Insurance & Brokerage')) : remittances)) : [];
+    const rlsStmt = rlsInsAllowed ? (offScope ? statements.filter(r => isOfficialRecord(r, 'ins_statements')) : (exclAllIns ? statements.filter(r => !isDomainRowOfficialOnly(r, 'ins_statements', 'Insurance & Brokerage')) : statements)) : [];
+    const rlsClaims = rlsInsAllowed ? (offScope ? claims.filter(r => isOfficialRecord(r, 'ins_claims')) : (exclAllIns ? claims.filter(r => !isDomainRowOfficialOnly(r, 'ins_claims', 'Insurance & Brokerage')) : claims)) : [];
+    const visCatalogue = offScope ? catalogue.filter(r => isOfficialRecord(r, 'ins_catalogue')) : (exclAllIns ? catalogue.filter(r => !isDomainRowOfficialOnly(r, 'ins_catalogue', 'Insurance & Brokerage')) : catalogue);
+    const visAgreements = offScope ? agreements.filter(r => isOfficialRecord(r, 'ins_agreements')) : (exclAllIns ? agreements.filter(r => !isDomainRowOfficialOnly(r, 'ins_agreements', 'Insurance & Brokerage')) : agreements);
 
     const fPolicies = insPm.pr ? rlsPols.filter(r => insPm.matchDate(r.date)) : rlsPols;
     const fBilling = insPm.pr ? rlsBill.filter(r => insPm.matchDate(r.date)) : rlsBill;
@@ -90328,7 +90582,7 @@
         carriersCount: isDemoScopeActive() ? 6 : (new Set([].concat(fPolicies.map(p => p.carrier), visAgreements.map(a => a.carrier)).filter(Boolean)).size || 0),
         linesCount: isDemoScopeActive() ? 12 : (new Set([].concat(visCatalogue.map(c => c.line), fPolicies.map(p => p.line)).filter(Boolean)).size || 0),
         productsCount: isDemoScopeActive() ? (visCatalogue.length >= 52 ? visCatalogue.length : 52) : visCatalogue.length,
-        agreementsCount: (liveIns || offScope) ? visAgreements.length : (21 + customInsAgr.length),
+        agreementsCount: (liveIns || offScope) ? visAgreements.length : (21 + (exclAllIns ? customInsAgr.filter(a => !isDomainRowOfficialOnly(a, 'ins_agreements', 'Insurance & Brokerage')).length : customInsAgr.length)),
         gwpUsd,
         grossComm7063Usd,
         discount7065Usd,
@@ -90466,6 +90720,7 @@
               ${insRenChip('all', `All (${fmtNum(data.renewals.length)})`)}
               ${insRenChip('due_90d', 'Due 0-90 Days')}
               ${insRenChip('expired', 'Expired')}
+              ${renderDomainOfficialOnlyChipHtml(['ins_renewals', 'ins_policies', 'ins_billing'], { ignorePeriod: true })}
             </div>
           </div>
           <div class="table-wrap">
@@ -90487,7 +90742,7 @@
               </thead>
               <tbody>
                 ${filteredRen.length ? sliceRows('ins_renewals', filteredRen).map(r => `
-                  <tr class="rrow">
+                  <tr class="rrow" data-ind-row-tbl="ins_renewals" data-ind-row-id="${esc(r.id || r.policy_no)}" data-ind-row-co="${esc(r.company || 'Insurance Company')}">
                     <td class="mono"><strong>${esc(r.policy_no)}</strong></td>
                     <td style="display:none">${coBadge(r.company)}</td>
                     <td>${wrapMonogramNameHtml(esc(r.client), r.client)}<div class="muted" style="font-size:11px">Producer: ${esc(r.producer)}</div></td>
@@ -90616,6 +90871,7 @@
             ${insPolChip('endorsements', 'Endorsements')}
             ${canInsPProfit ? insPolChip('with_fees', 'Policy Fees') : ''}
             ${canInsPProfit ? insPolChip('discounted', 'Client Discounts') : ''}
+            ${renderDomainOfficialOnlyChipHtml(['ins_policies', 'ins_billing', 'ins_remittances', 'ins_claims'])}
           </div>
         </div>
         <div class="table-wrap">
@@ -97421,6 +97677,7 @@
             <input type="search" id="indTablesSearchInput" class="search-input" style="height:30px;min-width:190px;font-size:11.5px" value="${esc(STATE.indTablesSearch || '')}" placeholder="Filter ${esc(activeTab.label)}...">
             ${(q || activePartyNorm || sortSpec.col >= 0) ? '<button type="button" class="btn btn-ghost-bar" style="padding:4px 9px;font-size:11px" id="indTablesResetBtn">Reset</button>' : ''}
             ${canCreateIndRec ? `<button type="button" class="btn btn-primary" style="padding:4px 10px;font-size:11px" data-ind-open-new="${esc(activeTab.newView || activeTab.view)}">+ New Record</button>` : ''}
+            ${renderDomainOfficialOnlyChipHtml(null, { inlineToggle: true })}
             <button type="button" class="btn btn-ghost-bar" style="padding:4px 10px;font-size:11px" data-nav-jump="${esc(activeTab.view)}">Open Hub</button>
             ${exportBtn('industryDomainTablesExplorer', activeTab.key)}
           </div>
@@ -97644,7 +97901,7 @@
     const salaryFin = Boolean(seatFullFin || (fullFin && opts.forceSalaries !== false));
     const tblSig = opts.forceFullFin ? 'FORCE' : CASH_TILL_DELTA_KEYS.map(tk => canAccessTable(tk, u) ? '1' : '0').join('');
     const crCount = Object.values(STATE.customRecords || {}).reduce((a, arr) => a + (Array.isArray(arr) ? arr.length : 0), 0);
-    const cacheKey = `${ind}|${effScopeKey}|${(allowed || []).join(',')}|${fullFin ? 1 : 0}${salaryFin ? 1 : 0}|${isOfficialScopeActive(u) ? 'off1' : 'off0'}|${tblSig}|${isDemoScopeActive() ? 1 : 0}|${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${SEED._industryRev || 0}|${STATE._indCustomRev || 0}|${crCount}|${indCashStrHash(JSON.stringify(STATE.industryRowEdits || {}))}|${indCashStrHash(JSON.stringify(STATE.industryCustomRows || {}))}|${((SEED.records && SEED.records.sales_tickets) || []).length}`;
+    const cacheKey = `${ind}|${effScopeKey}|${(allowed || []).join(',')}|${fullFin ? 1 : 0}${salaryFin ? 1 : 0}|${isOfficialScopeActive(u) ? 'off1' : 'off0'}|${STATE._bookScopeRev || 0}|${tblSig}|${isDemoScopeActive() ? 1 : 0}|${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${SEED._industryRev || 0}|${STATE._indCustomRev || 0}|${crCount}|${indCashStrHash(JSON.stringify(STATE.industryRowEdits || {}))}|${indCashStrHash(JSON.stringify(STATE.industryCustomRows || {}))}|${((SEED.records && SEED.records.sales_tickets) || []).length}`;
     const _indCashMovesCache = buildIndustryCashMoves._cache || (buildIndustryCashMoves._cache = new Map());
     let all = _indCashMovesCache.get(cacheKey);
     if (!all) {
@@ -97681,6 +97938,7 @@
     const addMv = (id, date, company, stream, cat, party, detail, ref, method, usdVal, lbpVal = 0, rkey = '', rawObj = null) => {
       // A resort venue row backed by a sales ticket posts under 'sales_tickets': an inspector void of it applies too.
       if ((DOMAIN_RKEYS.has(rkey) || (rkey === 'sales_tickets' && ind === 'Hospitality & Resorts')) && voidedDomainIds.has(String(id))) return;
+      if (!offScope && rawObj && (isExcludedFromAllBooks(rawObj, false) || (rkey && isDomainRowOfficialOnly(rawObj, rkey, ind)))) return;
       const uVal = round2(Number(usdVal || 0));
       const lVal = Math.round(Number(lbpVal || 0));
       if (Math.abs(uVal) < 0.01 && Math.abs(lVal) <= 1) return;
@@ -97737,7 +97995,7 @@
         if (seen) { if (seen.has(String(r.id))) return; seen.add(String(r.id)); }
         out.push(r);
       });
-      return offScope ? out.filter(r => isOfficialRecord(r, key)) : out;
+      return offScope ? out.filter(r => isOfficialRecord(r, key)) : out.filter(r => !isExcludedFromAllBooks(r, false));
     };
     const scopedSeed = key => ((SEED.records && SEED.records[key]) || []).filter(r => r && matchCo(r));
 
@@ -99226,7 +99484,7 @@
     const indPeriodScoped = scopePeriod || ind !== 'Automotive & Heavy Trading';
     const indGlPr = indPeriodScoped ? (hldGlPr || periodRange()) : null;
     const indGlPrKey = indGlPr && indGlPr.from && indGlPr.to ? `${indGlPr.from}~${indGlPr.to}` : '';
-    const cacheKey = `${ind}|${rawKey}|${demoGl ? 1 : 0}|${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${allowedCompanyNames().join(',')}|own:${isOwner() ? 1 : 0}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|${activeSeatFullFinKey()}|${activeSeatCashPermSig()}|${STATE._indCustomRev || 0}|${SEED._industryRev || 0}|${indCashStrHash(JSON.stringify(STATE.industryRowEdits || {}))}|sp:${scopePeriod ? 1 : 0}|pr:${indGlPrKey}|ph:${typeof computePartyHygieneSig === 'function' ? computePartyHygieneSig(ind) : '0'}|wm:${typeof computeWatermarkSig === 'function' ? computeWatermarkSig(ind) : '0'}`;
+    const cacheKey = `${ind}|${rawKey}|${demoGl ? 1 : 0}|${SEED._recordsReady ? 1 : 0}|${SEED._customRev || 0}|${allowedCompanyNames().join(',')}|own:${isOwner() ? 1 : 0}|${isOfficialScopeActive() ? 'OFF' : 'ALL'}|bs:${STATE._bookScopeRev || 0}|${activeSeatFullFinKey()}|${activeSeatCashPermSig()}|${STATE._indCustomRev || 0}|${SEED._industryRev || 0}|${indCashStrHash(JSON.stringify(STATE.industryRowEdits || {}))}|sp:${scopePeriod ? 1 : 0}|pr:${indGlPrKey}|ph:${typeof computePartyHygieneSig === 'function' ? computePartyHygieneSig(ind) : '0'}|wm:${typeof computeWatermarkSig === 'function' ? computeWatermarkSig(ind) : '0'}`;
     if (_indGlModelCache.has(cacheKey)) return _indGlModelCache.get(cacheKey);
     if (_indGlInFlight.has(cacheKey)) return baseModel || { periods: {}, monthly: [], products: [], customers: [], suppliers: [], sites: [], equipment: [], gl_tb: [], soa_stream: [] };
     _indGlInFlight.add(cacheKey);
@@ -100171,6 +100429,7 @@
     const o = opts || {};
     const forceRowSet = new Set(Array.isArray(o.forceRowIds) ? o.forceRowIds.map(x => String(x || '')) : []);
     const forceEditSet = new Set(Array.isArray(o.forceEditKeys) ? o.forceEditKeys.map(x => String(x || '')) : []);
+    const explicitPurgeEditSet = new Set(Array.isArray(o.purgedEditKeys) ? o.purgedEditKeys.map(x => String(x || '')) : []);
     try {
       const pLeg = STATE._purgedIndustryLegacy || { rows: [], editKeys: [] };
       let sentRows = _normPurgedRowsList([
@@ -100249,7 +100508,7 @@
         sentEdits = sentEdits.filter(k => {
           if (!_canSyncPartnerBuckets && /::(?:PRT-TRD-|SOA-TRD-)|trd_partners|trd_partner_soa|hld_partners|Shareholders Cap Table|Partner SOA/i.test(String(k))) return false;
           if (!_canSyncBooksBuckets && _BOOKS_EDIT_RE.test(String(k))) return false;
-          if (forceEditSet.has(k)) return true;
+          if (forceEditSet.has(k) || explicitPurgeEditSet.has(k)) return true;
           if (!isOwner()) {
             const indNm = _inferEditKeyIndustry(k, null);
             return !indNm || canAccessGeoIndustry(indNm);
@@ -100653,7 +100912,10 @@
       if (!cid) { prepend.push(crPol); return; }
       const idx = baseList.findIndex(sr => sr && String(sr.id || sr.code || '').trim().toUpperCase() === cid);
       if (idx >= 0) {
-        baseList[idx] = Object.assign({}, baseList[idx], crPol, { id: baseList[idx].id || effId });
+        const mergedSeedRow = Object.assign({}, baseList[idx], crPol, { id: baseList[idx].id || effId });
+        if (crPol.official_only !== true) delete mergedSeedRow.official_only;
+        if (typeof crPol.official !== 'boolean' && typeof baseList[idx].official !== 'boolean') delete mergedSeedRow.official;
+        baseList[idx] = mergedSeedRow;
       } else {
         prepend.push(upgId ? Object.assign({}, crPol, { id: upgId }) : crPol);
       }
@@ -100916,6 +101178,7 @@
       { _customBucket: bucket, rev: nextRev, updated_at: tsIso, updatedAt: tsIso }
     );
     if (rowObjPol && rowObjPol.official === null) delete rec.official;
+    if (rowObjPol && rowObjPol.official_only === null) delete rec.official_only;
     if (!prevRow && capRowIn) capRowIn.polishRowInPlace(rec, bucket);
     if (prevRow) {
       _mergePreVoidAuditMeta(rec, prevRow, rowObj);
@@ -101087,6 +101350,8 @@
             rev: Math.max(lRev, rRev),
             updated_at: rTs || lTs
           });
+          if (rem.official_only !== true) delete merged.official_only;
+          if (!('official' in rem)) delete merged.official;
           _mergePreVoidAuditMeta(merged, loc, rem);
           const idx = locArr.indexOf(loc);
           if (idx >= 0) locArr[idx] = merged;
@@ -101134,6 +101399,8 @@
           updatedAt: rTs || lTs,
           _revBumped: true
         });
+        if (rem.official_only !== true) delete store[editKey].official_only;
+        if (!('official' in rem)) delete store[editKey].official;
         _mergePreVoidAuditMeta(store[editKey], loc, rem);
         changed = true;
       } else if (rRev > lRev || (rRev === lRev && rTs > lTs)) {
@@ -101145,6 +101412,8 @@
           updatedAt: rTs || lTs,
           _revBumped: true
         });
+        if (rem.official_only !== true) delete store[editKey].official_only;
+        if (!('official' in rem)) delete store[editKey].official;
         _mergePreVoidAuditMeta(store[editKey], loc, rem);
         changed = true;
       } else if (mergedRemovedDocs.length > (Array.isArray(loc.removedDocIds) ? loc.removedDocIds.length : 0)) {
@@ -104910,13 +105179,31 @@
     }
     const showIdeBookScope = canSeeTaxBreakdown(activeUser()) && !(prefill && prefill._workflowTargetId);
     if (showIdeBookScope) {
+      const initDomOffOnly = (isEditMode || (prefill && prefill.official_only === true))
+        ? (prefill.official_only === true || resolveDomainRowOfficialOnly(prefill, spec.key, ind))
+        : false;
       const initDomOff = (isEditMode || (prefill && typeof prefill.official === 'boolean'))
         ? (typeof prefill.official === 'boolean' ? prefill.official : resolveDomainRowOfficialOverride(prefill, spec.key, ind))
         : null;
-      const defBookScope = initDomOff === true ? 'official' : (initDomOff === false ? 'operational' : 'auto');
+      const defBookScope = initDomOffOnly ? 'official_only' : (initDomOff === true ? 'official' : (initDomOff === false ? 'operational' : 'auto'));
+      const isIdeOnly = defBookScope === 'official_only';
+      const canToggleIde = canToggleOfficialOnly();
+      const disIde = canToggleIde ? '' : ' disabled';
+      const ideBaseLbl = defBookScope === 'official' ? 'Official Books' : (defBookScope === 'operational' ? 'Operational Only' : 'All &amp; Official');
       fieldsHtml += fldWrap(
         'Book Scope',
-        `<select id="ide_book_scope" data-plain-options="1" style="${inpStyle}"><option value="auto"${defBookScope === 'auto' ? ' selected' : ''}>Auto (Follow Tax &amp; Statutory Rule)</option><option value="official"${defBookScope === 'official' ? ' selected' : ''}>Official Books</option><option value="operational"${defBookScope === 'operational' ? ' selected' : ''}>Operational Only</option></select>`
+        `<div class="exp-method-seg book-scope-seg" id="ideBookScopeBar" role="group" aria-label="Book scope">` +
+          `<button type="button" class="exp-mth-pill${!isIdeOnly ? ' active' : ''}" data-ide-book-scope-pill="auto" aria-pressed="${!isIdeOnly ? 'true' : 'false'}"${disIde}>${ideBaseLbl}</button>` +
+          `<button type="button" class="exp-mth-pill is-official-only-pill${isIdeOnly ? ' active' : ''}" data-ide-book-scope-pill="official_only" aria-pressed="${isIdeOnly ? 'true' : 'false'}"${disIde}>Official Only</button>` +
+        `</div>` +
+        `<select id="ide_book_scope" class="sr-only" data-plain-options="1" data-select-wired="1"${disIde}>` +
+          `<option value="auto"${defBookScope === 'auto' ? ' selected' : ''}>Auto (Follow Tax &amp; Statutory Rule)</option>` +
+          `<option value="official"${defBookScope === 'official' ? ' selected' : ''}>Official Books</option>` +
+          `<option value="operational"${defBookScope === 'operational' ? ' selected' : ''}>Operational Only</option>` +
+          `<option value="official_only"${isIdeOnly ? ' selected' : ''}>Official Only (Excluded from All Books)</option>` +
+        `</select>`,
+        isIdeOnly ? 'Excluded from All Books; included 100% in Official Books.' : '',
+        'ide_book_scope'
       );
     }
 
@@ -105182,6 +105469,53 @@
         </div>
       </form>
     `;
+
+    const _syncIdeBookScopeBarUi = () => {
+      const selEl = $('ide_book_scope');
+      const barEl = $('ideBookScopeBar');
+      if (!selEl || !barEl) return;
+      const curV = String(selEl.value || 'auto');
+      const isOnly = curV === 'official_only';
+      const trFn = s => (window.MFG_I18N && typeof window.MFG_I18N.t === 'function') ? window.MFG_I18N.t(s) : s;
+      barEl.querySelectorAll('[data-ide-book-scope-pill]').forEach(btn => {
+        const pv = btn.getAttribute('data-ide-book-scope-pill');
+        const on = pv === 'official_only' ? isOnly : !isOnly;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        if (pv !== 'official_only') {
+          const baseLbl = curV === 'official' ? trFn('Official Books') : (curV === 'operational' ? trFn('Operational Only') : trFn('All & Official'));
+          if (btn.textContent !== baseLbl) btn.textContent = baseLbl;
+        }
+      });
+      const fldWrapEl = selEl.closest('.ind-fld, .form-field');
+      const hintEl = fldWrapEl ? fldWrapEl.querySelector('.ind-fld-hint, .hint') : null;
+      if (hintEl) hintEl.textContent = isOnly ? trFn('Excluded from All Books; included 100% in Official Books.') : '';
+    };
+    const ideBookScopeWireEl = $('ide_book_scope');
+    const ideBookScopeBarEl = $('ideBookScopeBar');
+    if (ideBookScopeWireEl) {
+      ideBookScopeWireEl.addEventListener('change', () => {
+        ideBookScopeWireEl.dataset.userEdited = '1';
+        _syncIdeBookScopeBarUi();
+      });
+    }
+    if (ideBookScopeBarEl && ideBookScopeWireEl) {
+      ideBookScopeBarEl.querySelectorAll('[data-ide-book-scope-pill]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          if (ideBookScopeWireEl.disabled) return;
+          const pillVal = btn.getAttribute('data-ide-book-scope-pill') || 'auto';
+          const prevNonOnly = ideBookScopeWireEl.dataset.prevNonOnly || 'auto';
+          if (pillVal === 'official_only') {
+            if (ideBookScopeWireEl.value !== 'official_only') ideBookScopeWireEl.dataset.prevNonOnly = ideBookScopeWireEl.value || 'auto';
+            ideBookScopeWireEl.value = 'official_only';
+          } else {
+            ideBookScopeWireEl.value = ideBookScopeWireEl.value === 'official_only' ? prevNonOnly : 'auto';
+          }
+          ideBookScopeWireEl.dataset.userEdited = '1';
+          ideBookScopeWireEl.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+      });
+    }
 
     if (prefill && prefill._stmt16DeltaCtx && bodyEl) {
       mountStmt16DeltaContextBanner(bodyEl, prefill._stmt16DeltaCtx);
@@ -106654,12 +106988,28 @@
       };
       // What this save re-priced and what it left as typed (schedule forms): shown before anything is sent
       const ideBookScopeEl = $('ide_book_scope');
+      const ideScopeVal = ideBookScopeEl ? String(ideBookScopeEl.value || 'auto') : '';
+      const ideOfficialOnlyVal = ideBookScopeEl
+        ? (ideScopeVal === 'official_only' ? true : false)
+        : Boolean(isEditMode && prefill && prefill.official_only === true);
       const ideOfficialVal = ideBookScopeEl
-        ? (ideBookScopeEl.value === 'official' ? true : (ideBookScopeEl.value === 'operational' ? false : null))
+        ? (ideScopeVal === 'official_only' || ideScopeVal === 'official' ? true : (ideScopeVal === 'operational' ? false : null))
         : (isEditMode && prefill && typeof prefill.official === 'boolean' ? prefill.official : undefined);
+      const _applyIdeScopeFields = obj => {
+        if (!obj || typeof obj !== 'object') return obj;
+        const copy = Object.assign({}, obj);
+        if (ideOfficialOnlyVal) {
+          copy.official_only = true;
+          copy.official = true;
+        } else {
+          if (ideBookScopeEl) copy.official_only = null;
+          if (ideOfficialVal !== undefined) copy.official = ideOfficialVal;
+        }
+        return copy;
+      };
       const _addDomainRowWithScope = (bk, rObj, addOpts) => _outerAddIndustryCustomRow(
         bk,
-        (rObj && ideOfficialVal !== undefined) ? Object.assign({}, rObj, { official: ideOfficialVal }) : rObj,
+        _applyIdeScopeFields(rObj),
         addOpts
       );
       const addIndustryCustomRow = _addDomainRowWithScope;
@@ -107961,7 +108311,12 @@
           _custom: true,
           ...domNearCopyLink
         };
-        if (typeof ideOfficialVal === 'boolean') extRec.official = ideOfficialVal;
+        if (ideOfficialOnlyVal) {
+          extRec.official_only = true;
+          extRec.official = true;
+        } else if (typeof ideOfficialVal === 'boolean') {
+          extRec.official = ideOfficialVal;
+        }
         if (typeof window !== 'undefined' && window.MFG_CAP) window.MFG_CAP.polishRowInPlace(extRec, 'external_movements');
         if (!STATE.customRecords.external_movements) STATE.customRecords.external_movements = [];
         const crArr = STATE.customRecords.external_movements;
@@ -107970,12 +108325,14 @@
         const prevExtSeedSnap = sArrExt ? JSON.parse(JSON.stringify(sArrExt)) : null;
         const cIdx = crArr.findIndex(x => x && String(x.id) === String(recId));
         if (cIdx >= 0) {
+          if (!ideOfficialOnlyVal) delete crArr[cIdx].official_only;
           if (ideOfficialVal === null) delete crArr[cIdx].official;
           crArr[cIdx] = Object.assign({}, crArr[cIdx], extRec);
         } else crArr.unshift(extRec);
         if (sArrExt) {
           const sIdx = sArrExt.findIndex(x => x && String(x.id) === String(recId));
           if (sIdx >= 0) {
+            if (!ideOfficialOnlyVal) delete sArrExt[sIdx].official_only;
             if (ideOfficialVal === null) delete sArrExt[sIdx].official;
             sArrExt[sIdx] = Object.assign({}, sArrExt[sIdx], extRec);
           } else sArrExt.unshift(extRec);
@@ -107983,7 +108340,10 @@
         applyCustomRecordsToSeed();
         invalidateIndustryDomainCaches();
         saveLocalAuthAndRecords();
-        const extPostP = postRecordToLocalApi('external_movements', extRec);
+        const extPostRec = (!ideOfficialOnlyVal || ideOfficialVal === null)
+          ? formatApiPayloadWithBookScopeClears(extRec, { official: ideOfficialVal === null, official_only: !ideOfficialOnlyVal })
+          : extRec;
+        const extPostP = postRecordToLocalApi('external_movements', extPostRec);
         if (hasServerApi() && !isDemoScopeActive() && extPostP && typeof extPostP.then === 'function') {
           domainPostPromises.push(extPostP.then(res => {
             if (res && !res.networkError && (res.ok === false || Number(res.status) >= 400)) {
@@ -108061,6 +108421,7 @@
         // The kept schedule (closed the day before) and a later one that handed its link over are sent too
         if (keptSplit) (keptSplit.postIds || []).forEach(pid => modalForceRowIds.push(`${spec.key}::${pid}`));
         const modalForceEditKeys = wfImpPatchTargetId ? [`WF::${spec.key}::${wfImpPatchTargetId}`] : [];
+        const modalPurgedEditKeys = [];
         // A schedule kept apart keeps its own cell edits, all but its end and status (the split closed it)
         if (keptSplit && prefill && prefill._editKey && trimKeptSiblingCellEdits(prefill._editKey)) modalForceEditKeys.push(prefill._editKey);
         if (isEditMode && prefill && prefill._editKey && !keptSplit) {
@@ -108071,16 +108432,21 @@
               delete prevCellOverride.cells;
               delete prevCellOverride.headers;
               delete prevCellOverride.official;
+              delete prevCellOverride.official_only;
+              prevCellOverride.rev = Number(prevCellOverride.rev || 1) + 1;
+              prevCellOverride.updated_at = new Date().toISOString();
+              modalForceEditKeys.push(prefill._editKey);
             } else {
               delete eStore[prefill._editKey];
+              modalPurgedEditKeys.push(prefill._editKey);
             }
             saveIndustryRowEditStore(eStore, { skipServerPost: true });
-            modalForceEditKeys.push(prefill._editKey);
           }
         }
         const domModalPostP = postIndustryDomainStoreToLocalApi({
           forceRowIds: modalForceRowIds,
-          forceEditKeys: modalForceEditKeys
+          forceEditKeys: modalForceEditKeys,
+          purgedEditKeys: modalPurgedEditKeys
         });
         if (hasServerApi() && !isDemoScopeActive() && domModalPostP) domainPostPromises.push(domModalPostP);
       }
@@ -121349,6 +121715,15 @@
         tier1PrimaryCls: canEditAny ? 'pa-cmd-btn-accent' : 'pa-cmd-btn-primary'
       };
       const declDomActs = resolveDeclarativeInspectorActions(domainTblKey, domActionCtx);
+      const canDomOffToggle = Boolean(domainTblKey && !tillOwned && !textOnlyLock && canToggleOfficialOnly());
+      const isDomInspOffOnly = canDomOffToggle && resolveDomainRowOfficialOnly(
+        { id: primaryId, _customBucket: domainTblKey || '', _industry: ind, company: rowCompany },
+        domainTblKey || '',
+        ind
+      );
+      const domInspOffBtnHtml = canDomOffToggle
+        ? `<button type="button" class="pa-cmd-btn${isDomInspOffOnly ? ' is-official-only-active' : ''}" id="inspOfficialOnlyBtn" aria-pressed="${isDomInspOffOnly ? 'true' : 'false'}" data-ui-tip="${isDomInspOffOnly ? 'Hidden from All Books · Click to restore to All Books' : 'Exclude from All Books (keep 100% in Official Books)'}">${ic('shield')} <span>${isDomInspOffOnly ? 'Official Only ✓' : 'Official Only'}</span></button>`
+        : '';
       const domAiActions = joinInspectorCmdTiers([
         [
           canEditAny ? `<button type="button" class="pa-cmd-btn pa-cmd-btn-primary" id="indInspModifyRecordBtn">${ic('edit')} <span>${textOnlyLock ? 'Modify Words' : 'Modify Record'}</span></button>` : '',
@@ -121357,6 +121732,7 @@
         ],
         [
           ...declDomActs.tier2Html,
+          domInspOffBtnHtml,
           canEnterAny() ? `<button type="button" class="pa-cmd-btn" id="indInspNewEntryBtn">${ic('plus')} <span>+ New Domain Record</span></button>` : '',
           `<button type="button" class="pa-cmd-btn" id="indInspThermalSlipBtn">${ic('printer')} <span>Thermal Voucher</span></button>`,
           domainGeoSpec ? `<button type="button" class="pa-cmd-btn" id="indInspSuggestGatePinBtn">${ic('pin')} <span>Suggest Gate Pin</span></button>` : '',
@@ -121453,22 +121829,29 @@
                   }
                 }
               }
-              const initInspOff = resolveDomainRowOfficialOverride(
-                Object.assign(
-                  { id: primaryId, _customBucket: domainTblKey || '', _industry: ind, company: rowCompany },
-                  srcBookRow && typeof srcBookRow.official === 'boolean' ? { official: srcBookRow.official } : {}
-                ),
-                domainTblKey || '',
-                ind
+              const inspBookCandidate = Object.assign(
+                { id: primaryId, _customBucket: domainTblKey || '', _industry: ind, company: rowCompany },
+                srcBookRow && typeof srcBookRow.official === 'boolean' ? { official: srcBookRow.official } : {},
+                srcBookRow && srcBookRow.official_only === true ? { official_only: true } : {}
               );
-              const defInspBook = initInspOff === true ? 'official' : (initInspOff === false ? 'operational' : 'auto');
+              const initInspOffOnly = resolveDomainRowOfficialOnly(inspBookCandidate, domainTblKey || '', ind);
+              const initInspOff = resolveDomainRowOfficialOverride(inspBookCandidate, domainTblKey || '', ind);
+              const defInspBook = initInspOffOnly ? 'official_only' : (initInspOff === true ? 'official' : (initInspOff === false ? 'operational' : 'auto'));
+              const isInspSegOnly = defInspBook === 'official_only';
+              const disInspSeg = canToggleOfficialOnly() ? '' : ' disabled';
+              const baseInspSegLbl = defInspBook === 'official' ? 'Official Books' : (defInspBook === 'operational' ? 'Operational Only' : 'All &amp; Official');
               return `
                 <div id="indInspBookScopeWrap" class="form-field" style="margin-top:10px;max-width:340px">
-                  <label for="indInspBookScopeSelect" style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted)">Book Scope</label>
-                  <select id="indInspBookScopeSelect" data-plain-options="1" style="width:100%;padding:6px 10px;border:1px solid var(--line,#CBD5E1);border-radius:6px;background:var(--card,#fff);color:var(--ink);font-size:12.5px;font-weight:600">
+                  <label for="indInspBookScopeSelect"><span>Book Scope</span></label>
+                  <div class="exp-method-seg book-scope-seg" id="indInspBookScopeBar" role="group" aria-label="Book scope">
+                    <button type="button" class="exp-mth-pill${!isInspSegOnly ? ' active' : ''}" data-ind-insp-book-pill="auto" aria-pressed="${!isInspSegOnly ? 'true' : 'false'}"${disInspSeg}>${baseInspSegLbl}</button>
+                    <button type="button" class="exp-mth-pill is-official-only-pill${isInspSegOnly ? ' active' : ''}" data-ind-insp-book-pill="official_only" aria-pressed="${isInspSegOnly ? 'true' : 'false'}"${disInspSeg}>Official Only</button>
+                  </div>
+                  <select id="indInspBookScopeSelect" class="sr-only" data-plain-options="1" data-select-wired="1"${disInspSeg}>
                     <option value="auto"${defInspBook === 'auto' ? ' selected' : ''}>Auto (Follow Tax &amp; Statutory Rule)</option>
                     <option value="official"${defInspBook === 'official' ? ' selected' : ''}>Official Books</option>
                     <option value="operational"${defInspBook === 'operational' ? ' selected' : ''}>Operational Only</option>
+                    <option value="official_only"${isInspSegOnly ? ' selected' : ''}>Official Only (Excluded from All Books)</option>
                   </select>
                 </div>
               `;
@@ -121855,8 +122238,60 @@
 
       inputs.forEach(inp => inp.addEventListener('input', wireDomainRules));
       const inspBookSelWire = $('indInspBookScopeSelect');
+      const inspBookBarWire = $('indInspBookScopeBar');
+      const syncIndInspBookScopeBar = () => {
+        if (!inspBookSelWire || !inspBookBarWire) return;
+        const curV = String(inspBookSelWire.value || 'auto');
+        const isOnly = curV === 'official_only';
+        const trFn = s => (window.MFG_I18N && typeof window.MFG_I18N.t === 'function') ? window.MFG_I18N.t(s) : s;
+        inspBookBarWire.querySelectorAll('[data-ind-insp-book-pill]').forEach(btn => {
+          const pv = btn.getAttribute('data-ind-insp-book-pill');
+          const on = pv === 'official_only' ? isOnly : !isOnly;
+          btn.classList.toggle('active', on);
+          btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+          if (pv !== 'official_only') {
+            const baseLbl = curV === 'official' ? trFn('Official Books') : (curV === 'operational' ? trFn('Operational Only') : trFn('All & Official'));
+            if (btn.textContent !== baseLbl) btn.textContent = baseLbl;
+          }
+        });
+      };
       if (inspBookSelWire) {
-        inspBookSelWire.addEventListener('change', () => { _auxModalDirty = true; });
+        inspBookSelWire.addEventListener('change', () => {
+          _auxModalDirty = true;
+          syncIndInspBookScopeBar();
+        });
+      }
+      if (inspBookBarWire && inspBookSelWire) {
+        inspBookBarWire.querySelectorAll('[data-ind-insp-book-pill]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            if (inspBookSelWire.disabled) return;
+            const pv = btn.getAttribute('data-ind-insp-book-pill') || 'auto';
+            const prevNon = inspBookSelWire.dataset.prevNonOnly || 'auto';
+            if (pv === 'official_only') {
+              if (inspBookSelWire.value !== 'official_only') inspBookSelWire.dataset.prevNonOnly = inspBookSelWire.value || 'auto';
+              inspBookSelWire.value = 'official_only';
+            } else {
+              inspBookSelWire.value = inspBookSelWire.value === 'official_only' ? prevNon : 'auto';
+            }
+            inspBookSelWire.dispatchEvent(new Event('change', { bubbles: true }));
+          });
+        });
+      }
+      const domInspOffOnlyBtn = $('inspOfficialOnlyBtn');
+      if (domInspOffOnlyBtn) {
+        domInspOffOnlyBtn.addEventListener('click', () => {
+          requestToggleDomainOfficialOnly(domainTblKey, primaryId, {
+            ind,
+            rowCompany,
+            tableTitle,
+            onDone: () => {
+              const p = $('recordInspector');
+              if (p && !p.hidden && typeof openIndustryDomainInspectorById === 'function') {
+                openIndustryDomainInspectorById(domainTblKey, primaryId, { ind, rowCompany, tableTitle });
+              }
+            }
+          });
+        });
       }
 
       const saveBtn = $('indInspSaveChangesBtn');
@@ -121868,8 +122303,10 @@
           return;
         }
         const inspBookSelEl = $('indInspBookScopeSelect');
+        const nextInspScopeStr = inspBookSelEl ? String(inspBookSelEl.value || 'auto') : '';
+        const nextInspOfficialOnly = inspBookSelEl ? (nextInspScopeStr === 'official_only') : undefined;
         const nextInspOfficial = inspBookSelEl
-          ? (inspBookSelEl.value === 'official' ? true : (inspBookSelEl.value === 'operational' ? false : null))
+          ? ((nextInspScopeStr === 'official_only' || nextInspScopeStr === 'official') ? true : (nextInspScopeStr === 'operational' ? false : null))
           : undefined;
         if (window.MFG_AI_EDGE && typeof window.MFG_AI_EDGE.checkPeriodCloseGuard === 'function') {
           const chronoStartGuardEl = $('indInspChronoStartInp');
@@ -122157,6 +122594,9 @@
             status: cState.ed === 'Open' ? 'Active (Open)' : 'Scheduled Window'
           });
           if (nextInspOfficial !== undefined) upd.official = nextInspOfficial;
+          if (nextInspOfficialOnly === true) upd.official_only = true;
+          else if (nextInspOfficialOnly === false) delete upd.official_only;
+          STATE._bookScopeRev = (STATE._bookScopeRev || 0) + 1;
           if (typeof window !== 'undefined' && window.MFG_CAP) window.MFG_CAP.polishRowInPlace(upd, fk);
           const prevDeferDomChrono = _deferIndustryDomainServerPost;
           let syncedCnt = 0;
@@ -122362,8 +122802,11 @@
         };
         if (typeof nextInspOfficial === 'boolean') nextStoreEntry.official = nextInspOfficial;
         else if (nextInspOfficial === undefined && typeof prevEntry.official === 'boolean') nextStoreEntry.official = prevEntry.official;
+        if (nextInspOfficialOnly === true) nextStoreEntry.official_only = true;
+        else if (nextInspOfficialOnly === undefined && prevEntry.official_only === true) nextStoreEntry.official_only = true;
+        if (nextInspOfficial !== undefined || nextInspOfficialOnly !== undefined) STATE._bookScopeRev = (STATE._bookScopeRev || 0) + 1;
         const _syncCustomBookScope = () => {
-          if (nextInspOfficial === undefined) return;
+          if (nextInspOfficial === undefined && nextInspOfficialOnly === undefined) return;
           const custStore = getIndustryCustomRowsStore();
           const pidTarget = String(primaryId || '').trim().toUpperCase();
           if (!pidTarget) return;
@@ -122378,7 +122821,9 @@
                 const cid = String(cr.id || cr.code || '').trim().toUpperCase();
                 if (cid !== pidTarget) return;
                 if (nextInspOfficial === null) delete cr.official;
-                else cr.official = nextInspOfficial;
+                else if (typeof nextInspOfficial === 'boolean') cr.official = nextInspOfficial;
+                if (nextInspOfficialOnly === true) cr.official_only = true;
+                else if (nextInspOfficialOnly === false) delete cr.official_only;
                 custDirty = true;
               });
             });
@@ -122394,10 +122839,15 @@
                 const cid = String(cr.id || cr.name || '').trim().toUpperCase();
                 if (cid !== pidTarget) return;
                 if (nextInspOfficial === null) delete cr.official;
-                else cr.official = nextInspOfficial;
+                else if (typeof nextInspOfficial === 'boolean') cr.official = nextInspOfficial;
+                if (nextInspOfficialOnly === true) cr.official_only = true;
+                else if (nextInspOfficialOnly === false) delete cr.official_only;
                 coreCustomDirty = true;
                 if (hasServerApi() && !isDemoScopeActive() && typeof postRecordToLocalApi === 'function') {
-                  postRecordToLocalApi(bk, cr);
+                  const extPost = (!nextInspOfficialOnly || nextInspOfficial === null)
+                    ? formatApiPayloadWithBookScopeClears(cr, { official: nextInspOfficial === null, official_only: !nextInspOfficialOnly })
+                    : cr;
+                  postRecordToLocalApi(bk, extPost);
                 }
               });
             }
@@ -122408,7 +122858,9 @@
                 const sid = String(sr.id || sr.name || '').trim().toUpperCase();
                 if (sid !== pidTarget) return;
                 if (nextInspOfficial === null) delete sr.official;
-                else sr.official = nextInspOfficial;
+                else if (typeof nextInspOfficial === 'boolean') sr.official = nextInspOfficial;
+                if (nextInspOfficialOnly === true) sr.official_only = true;
+                else if (nextInspOfficialOnly === false) delete sr.official_only;
               });
             }
           });
@@ -127966,13 +128418,6 @@
   function renderBookScopeFieldHtml(opts) {
     if (!canSeeTaxBreakdown()) return '';
     const o = opts || {};
-    if (o.isMfg === false) {
-      return fld('Book Scope', sel('f_book_scope', [
-        ['auto', 'Auto (Follow Counterparty & VAT Rule)'],
-        ['official', 'Official Books'],
-        ['operational', 'Operational Only']
-      ], o.defaultValue || 'auto'), { id: 'wrap_f_book_scope' });
-    }
     const defVal = o.defaultValue || 'auto';
     const isOnly = defVal === 'official_only';
     const canToggle = canToggleOfficialOnly();
@@ -128115,21 +128560,31 @@
   function findLinkedOfficialDealRows(row, crKey) {
     if (!row || !MFG_BOOK_SCOPE_TABLES.has(crKey) || row.voided) return [];
     const rowCo = norm(canonCompany(row.company || ''));
-    if (!rowCo || !isMfgEntityRowForBookScope(row)) return [];
+    if (!rowCo) return [];
     const selfId = String(row.id || '');
     const results = [];
     const seen = new Set();
-    const pushHit = (candKey, candRow, reason) => {
+    const pushHit = (candKey, candRow, reason, allowCrossCo) => {
       if (!candRow || candRow.voided || candRow.id == null) return;
       const cid = String(candRow.id);
       if (candKey === crKey && cid === selfId) return;
-      if (norm(canonCompany(candRow.company || '')) !== rowCo) return;
-      if (!isMfgEntityRowForBookScope(candRow)) return;
+      if (!allowCrossCo && norm(canonCompany(candRow.company || '')) !== rowCo) return;
       const uid = `${candKey}::${cid}`;
       if (seen.has(uid)) return;
       seen.add(uid);
       results.push({ crKey: candKey, row: candRow, reason });
     };
+
+    if (crKey === 'external_movements' && selfId) {
+      const allExt = _collectLiveMfgTableRows('external_movements');
+      const pairTargetId = /-MIR$/i.test(selfId) ? selfId.replace(/-MIR$/i, '') : `${selfId}-MIR`;
+      const pUp = pairTargetId.toUpperCase();
+      for (let i = 0; i < allExt.length; i++) {
+        if (String(allExt[i].id || '').trim().toUpperCase() === pUp) {
+          pushHit('external_movements', allExt[i], 'Same intercompany mirror leg', true);
+        }
+      }
+    }
 
     if (crKey === 'expenses') {
       const allExp = _collectLiveMfgTableRows('expenses');
@@ -128229,11 +128684,81 @@
     return sList.find(x => x && !x.voided && String(x.id) === rid) || null;
   }
 
+  const _DOM_TBL_LABEL_MAP = {
+    hld_interactions: 'Intercompany Transfers',
+    hld_partners: 'Partner Splits & Agreements',
+    hld_distributions: 'Partner Distributions',
+    hld_loans: 'Facility Rate Schedules',
+    hld_loan_accruals: 'Facility Interest Accruals',
+    hsp_revenue: 'Venue Revenue & Chalets',
+    hsp_pos: 'POS Shift Close & Bills',
+    hsp_vat: 'Resort VAT Ledger',
+    hsp_memberships: 'Seasonal Memberships',
+    hsp_tariffs: 'Seasonal Tariff Schedules',
+    hsp_partners: 'Resort Partner Pools',
+    hsp_stock: 'Kitchen & Cellar Stock',
+    hsp_menu: 'Menu Engineering & BOM',
+    hsp_energy: 'Generators & Solar Logs',
+    hsp_maintenance: 'Resort Repairs & Maint.',
+    hsp_maint: 'Resort Repairs & Maint.',
+    trd_sales: 'Sales Invoices & Books',
+    trd_receivables: 'Trading Receivables (AR)',
+    trd_promises: 'Collection Promises',
+    trd_targets: 'Price Lists & Tariffs',
+    trd_imports: 'Import Files',
+    trd_purchases: 'Import Files',
+    trd_landed: 'Landed Cost Allocations',
+    trd_grn: 'Goods Receipt Notes',
+    trd_trucks: 'Showroom Serial Units',
+    trd_showroom: 'Showroom Serial Units',
+    trd_warranty: 'Workshop & Warranty',
+    trd_stock: '5-Warehouse Spare Parts',
+    trd_parts: '5-Warehouse Spare Parts',
+    trd_movements: 'Stock Movements & IC',
+    trd_recon: 'Trading Recon Ledger',
+    trd_partners: 'Trading Capital & Splits',
+    trd_partner_soa: 'Trading Shareholder SOA',
+    trd_orders: 'Confirmed Supplier Orders',
+    re_properties: 'Properties & Deeds',
+    re_units: 'Building Units',
+    re_leases: 'Commercial Leases',
+    re_invoicing: 'Rent Invoices',
+    re_receipts: 'Rent Receipts',
+    re_sales: 'Property Sales',
+    re_instalments: 'Sale Instalments',
+    re_valuations: 'LGB Valuations',
+    re_ownership: 'Ownership Pools',
+    re_workorders: 'Work Orders & CAPEX',
+    re_maintenance: 'Work Orders & CAPEX',
+    re_recharges: 'Tenant Recharges',
+    ins_policies: 'Insurance Policies',
+    ins_renewals: 'Renewal Queue',
+    ins_items: 'Insured Items',
+    ins_billing: 'Policy Billing & AR',
+    ins_remittances: 'Carrier Remittances',
+    ins_statements: 'Carrier Statements',
+    ins_claims: 'Claims & Recovery',
+    ins_catalogue: 'Brokerage Catalogue',
+    ins_agreements: 'Carrier Agreements'
+  };
+
+  function _canonDomBucketKey(rawTk) {
+    const k = String(rawTk || '').trim().toLowerCase();
+    if (k === 'trd_imports') return 'trd_purchases';
+    if (k === 'trd_showroom') return 'trd_trucks';
+    if (k === 'trd_parts') return 'trd_stock';
+    if (k === 'hsp_maint') return 'hsp_maintenance';
+    if (k === 're_maintenance') return 're_workorders';
+    return k;
+  }
+
   function _describeOfficialOnlyRowLabel(row, crKey) {
-    const tbl = CR_LABEL[crKey] || crKey;
-    const party = row.customer || row.supplier || row.staff || row.category || row.counterparty || row.type || '';
-    const ref = row.ticket_no || row.invoice_no || row.name || row.reference || row.id || '';
-    const amt = Number(row.total_ttc != null ? row.total_ttc : (row.total != null ? row.total : (row.amount != null ? row.amount : (row.usd_amount != null ? row.usd_amount : 0))));
+    const tbl = CR_LABEL[crKey] || _DOM_TBL_LABEL_MAP[crKey] || crKey;
+    const r = row || {};
+    const party = r.customer || r.client || r.tenant || r.supplier || r.contractor || r.vendor || r.carrier || r.staff || r.partner || r.counterparty || r.outlet || r.fromCo || r.category || r.type || '';
+    const ref = r.ticket_no || r.invoice_no || r.policy_no || r.import_file || r.name || r.reference || r.code || r.id || '';
+    const amtRaw = r.total_ttc ?? r.ttc_usd ?? r.total ?? r.amount ?? r.usd_amount ?? r.gross_prem_usd ?? r.client_billed_4112_usd ?? r.gross_usd ?? r.actual_usd ?? r.total_recharge_usd ?? r.total_landed_usd ?? r.total_landed_add ?? r.usd ?? r.principal_usd ?? 0;
+    const amt = Number(amtRaw || 0);
     const amtTxt = amt ? ` · $${fmtNum(round2(Math.abs(amt)), 2)}` : '';
     return `${tbl}${ref ? ' · ' + ref : ''}${party ? ' (' + party + ')' : ''}${amtTxt}`;
   }
@@ -128310,7 +128835,7 @@
     const allBtn = $('offOnlyLinkedAllBtn');
     const targetName = targetVal ? trTxt('Official Only') : trTxt('All Books');
     if (titleEl) titleEl.textContent = trTxt('Linked Entries Found');
-    if (subEl) subEl.textContent = `${trTxt('Move to')} ${targetName} (${primaryItem.row.company || 'WTC'})`;
+    if (subEl) subEl.textContent = `${trTxt('Move to')} ${targetName} (${(primaryItem.row && (primaryItem.row.company || primaryItem.row.entity || primaryItem.row.fromCo)) || 'ISABI'})`;
     if (primEl) primEl.innerHTML = `<span class="off-only-linked-kicker">${esc(trTxt('Selected entry'))}:</span> <strong>${esc(_describeOfficialOnlyRowLabel(primaryItem.row, primaryItem.crKey))}</strong>`;
     if (listEl) {
       listEl.innerHTML = linkedItems.map(it =>
@@ -128509,6 +129034,757 @@
       });
     }
     return true;
+  }
+
+  function _resolveDomainTargetRow(domTblKey, rowId, indHint, rowCoHint) {
+    const tk = String(domTblKey || '').trim().toLowerCase();
+    const cBk = _canonDomBucketKey(tk);
+    const pid = String(rowId || '').trim();
+    const pidUp = pid.toUpperCase();
+    const ind = indHint || _inferDomainIndustryFromTableKey(cBk) || getActiveIndustry();
+    const custStore = getIndustryCustomRowsStore();
+    const tryBks = Array.from(new Set([cBk, tk].filter(Boolean)));
+    for (let bi = 0; bi < tryBks.length; bi++) {
+      const arr = custStore && custStore[tryBks[bi]];
+      if (Array.isArray(arr)) {
+        const hit = arr.find(cr => cr && !cr.voided && String(cr.id || cr.code || '').trim().toUpperCase() === pidUp);
+        if (hit) return { row: hit, id: String(hit.id || hit.code || pid), tblKey: cBk || tk, ind: hit._industry || ind, company: hit.company || hit.entity || hit.fromCo || rowCoHint || '' };
+      }
+    }
+    const baseObj = { id: pid, _customBucket: cBk || tk, _industry: ind, company: rowCoHint || '' };
+    if (cBk.startsWith('trd_')) {
+      const ops = computeTradingOperations({ ignoreBookScope: true, ignorePeriod: true, ignoreSearch: true, ignoreRls: true });
+      const pools = { trd_sales: ops.allSalesRows || ops.salesRows, trd_receivables: ops.receivableRows, trd_promises: ops.promiseRows, trd_targets: ops.targetRows, trd_purchases: ops.importRows, trd_landed: ops.landedRows, trd_grn: ops.grnRows, trd_trucks: ops.serialUnits, trd_warranty: ops.warrantyRows, trd_stock: ops.stockRows, trd_movements: ops.movementRows, trd_recon: ops.reconRows, trd_partners: ops.partnerRows, trd_partner_soa: ops.partnerSoaRows, trd_orders: ops.confirmedOrderRows };
+      const hit = (pools[cBk] || []).find(r => r && String(r.id || r.code || '').trim().toUpperCase() === pidUp);
+      if (hit) return { row: hit, id: String(hit.id || hit.code || pid), tblKey: cBk, ind: 'Automotive & Heavy Trading', company: hit.company || rowCoHint || '' };
+    } else if (cBk.startsWith('hsp_')) {
+      const ops = computeHospitalityOperations({ ignoreBookScope: true, ignorePeriod: true, ignoreSearch: true, ignoreRls: true });
+      const pools = { hsp_revenue: ops.venueRows, hsp_pos: ops.posRows, hsp_vat: ops.vatRows, hsp_memberships: ops.membershipRows, hsp_tariffs: ops.tariffRows, hsp_partners: ops.partnerSplitRows, hsp_stock: ops.stockRows, hsp_menu: ops.menuRows, hsp_energy: ops.energyRows, hsp_maintenance: ops.maintRows };
+      const hit = (pools[cBk] || []).find(r => r && String(r.id || '').trim().toUpperCase() === pidUp);
+      if (hit) return { row: hit, id: String(hit.id || pid), tblKey: cBk, ind: 'Hospitality & Resorts', company: hit.company || rowCoHint || '' };
+    } else if (cBk.startsWith('re_')) {
+      const ops = computeRealEstateOperations({ ignoreBookScope: true, ignorePeriod: true, ignoreSearch: true, ignoreRls: true });
+      const pools = { re_properties: ops.properties, re_units: ops.units, re_leases: ops.leases, re_invoicing: ops.invoices, re_receipts: ops.receipts, re_sales: ops.sales, re_instalments: ops.instalments, re_valuations: ops.valuations, re_ownership: ops.ownership, re_workorders: ops.workorders, re_recharges: ops.recharges };
+      const hit = (pools[cBk] || []).find(r => r && String(r.id || r.code || '').trim().toUpperCase() === pidUp);
+      if (hit) return { row: hit, id: String(hit.id || hit.code || pid), tblKey: cBk, ind: 'Real Estate & Property', company: hit.company || rowCoHint || '' };
+    } else if (cBk.startsWith('ins_')) {
+      const ops = computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: true, ignoreRls: true });
+      const pools = { ins_policies: ops.policies, ins_renewals: ops.renewals, ins_items: ops.items, ins_billing: ops.billing, ins_remittances: ops.remittances, ins_statements: ops.statements, ins_claims: ops.claims, ins_catalogue: ops.catalogue, ins_agreements: ops.agreements };
+      const hit = (pools[cBk] || []).find(r => r && String(r.id || r.code || r.policy_no || '').trim().toUpperCase() === pidUp);
+      if (hit) return { row: hit, id: String(hit.id || hit.code || hit.policy_no || pid), tblKey: cBk, ind: 'Insurance & Brokerage', company: hit.company || 'Insurance Company' };
+    } else if (cBk.startsWith('hld_')) {
+      if (cBk === 'hld_interactions') {
+        const ic = computeIntercompanyInteractions({ ignoreBookScope: true, ignorePeriod: true, ignoreSearch: true });
+        const hitLeg = (ic && ic.legs || []).find(l => l && String(l.id || '').trim().toUpperCase() === pidUp);
+        if (hitLeg) return { row: hitLeg.row || hitLeg, id: String(hitLeg.id || pid), tblKey: cBk, ind: 'Holding & Treasury', company: (hitLeg.row && hitLeg.row.company) || hitLeg.fromCo || 'Bdeir Holding' };
+      } else {
+        const hs = computeHoldingSchedules({ ignoreBookScope: true, ignorePeriod: true });
+        const pools = { hld_partners: hs.partnerAgreements, hld_distributions: hs.partnerDistributions, hld_loans: hs.facilitySchedules, hld_loan_accruals: hs.loanAccruals };
+        const hit = (pools[cBk] || []).find(r => r && String(r.id || '').trim().toUpperCase() === pidUp);
+        if (hit) return { row: hit, id: String(hit.id || pid), tblKey: cBk, ind: 'Holding & Treasury', company: hit.company || hit.entity || 'Bdeir Holding' };
+      }
+    }
+    return { row: baseObj, id: pid, tblKey: cBk || tk, ind, company: rowCoHint || '' };
+  }
+
+  function findLinkedDomainOfficialRows(domTblKey, rowOrId, opts = {}) {
+    const tk = _canonDomBucketKey(domTblKey);
+    const baseRow = (rowOrId && typeof rowOrId === 'object') ? rowOrId : (_resolveDomainTargetRow(tk, rowOrId, opts.ind, opts.rowCompany).row);
+    const selfId = String((baseRow && (baseRow.id || baseRow.code || baseRow.policy_no)) || (typeof rowOrId === 'string' ? rowOrId : '') || '').trim();
+    const selfUp = selfId.toUpperCase();
+    if (!tk || !selfUp) return [];
+    const results = [];
+    const seen = new Set();
+    const pushDom = (candKind, candTk, candRow, reason) => {
+      if (!candRow || candRow.voided) return;
+      const cid = String(candRow.id || candRow.code || candRow.policy_no || '').trim();
+      if (!cid) return;
+      const cidUp = cid.toUpperCase();
+      if (candKind === 'domain' && _canonDomBucketKey(candTk) === tk && cidUp === selfUp) return;
+      const uid = `${candKind}::${candTk}::${cidUp}`;
+      if (seen.has(uid)) return;
+      seen.add(uid);
+      results.push({
+        kind: candKind,
+        crKey: candTk,
+        tblKey: candTk,
+        id: cid,
+        row: candRow,
+        ind: _inferDomainIndustryFromTableKey(candTk) || opts.ind || '',
+        company: candRow.company || candRow.entity || candRow.fromCo || opts.rowCompany || '',
+        reason
+      });
+    };
+
+    if (tk === 'hld_interactions') {
+      const stripMir = selfId.replace(/-MIR$/i, '');
+      const stripUp = stripMir.toUpperCase();
+      const allExt = _collectLiveMfgTableRows('external_movements');
+      allExt.forEach(er => {
+        const erUp = String(er.id || '').trim().toUpperCase();
+        if (erUp === stripUp || erUp === `${stripUp}-MIR`) pushDom('spine', 'external_movements', er, 'Linked intercompany leg');
+      });
+    } else if (tk === 'trd_purchases' || tk === 'trd_landed' || tk === 'trd_grn') {
+      const impRef = tk === 'trd_purchases' ? selfUp : String(baseRow.import_file || '').trim().toUpperCase();
+      if (impRef) {
+        const trd = computeTradingOperations({ ignoreBookScope: true, ignorePeriod: true, ignoreSearch: true, ignoreRls: true });
+        (trd.importRows || []).forEach(r => { if (String(r.id || '').trim().toUpperCase() === impRef) pushDom('domain', 'trd_purchases', r, 'Linked import file'); });
+        (trd.landedRows || []).forEach(r => { if (String(r.import_file || '').trim().toUpperCase() === impRef) pushDom('domain', 'trd_landed', r, 'Linked landed cost allocation'); });
+        (trd.grnRows || []).forEach(r => { if (String(r.import_file || '').trim().toUpperCase() === impRef) pushDom('domain', 'trd_grn', r, 'Linked warehouse GRN'); });
+      }
+    } else if (tk === 're_workorders' || tk === 're_recharges') {
+      const re = computeRealEstateOperations({ ignoreBookScope: true, ignorePeriod: true, ignoreSearch: true, ignoreRls: true });
+      if (tk === 're_workorders') {
+        (re.recharges || []).forEach(r => {
+          const refUp = String(r.expense_ref || '').toUpperCase();
+          if (refUp.includes(selfUp)) pushDom('domain', 're_recharges', r, 'Linked tenant recharge');
+        });
+      } else {
+        const refUp = String(baseRow.expense_ref || '').toUpperCase();
+        (re.workorders || []).forEach(w => {
+          const widUp = String(w.id || '').trim().toUpperCase();
+          if (widUp && refUp.includes(widUp)) pushDom('domain', 're_workorders', w, 'Source maintenance work order');
+        });
+      }
+    } else if (tk === 'ins_policies' || tk === 'ins_billing' || tk === 'ins_remittances' || tk === 'ins_renewals') {
+      const ins = computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: true, ignoreRls: true });
+      const polRefUp = tk === 'ins_policies'
+        ? selfUp
+        : (tk === 'ins_remittances' ? selfUp.replace(/^REM-/, '') : String(baseRow.policy_no || selfUp.replace(/^(?:INV|REN)-/, '')).trim().toUpperCase());
+      if (polRefUp) {
+        (ins.policies || []).forEach(p => { if (String(p.id || p.policy_no || '').trim().toUpperCase() === polRefUp) pushDom('domain', 'ins_policies', p, 'Source insurance policy'); });
+        (ins.billing || []).forEach(b => { if (String(b.policy_no || '').trim().toUpperCase() === polRefUp || String(b.id || '').trim().toUpperCase() === `INV-${polRefUp}`) pushDom('domain', 'ins_billing', b, 'Policy client billing'); });
+        (ins.remittances || []).forEach(rm => { if (String(rm.id || '').trim().toUpperCase() === `REM-${polRefUp}`) pushDom('domain', 'ins_remittances', rm, 'Carrier remittance'); });
+        (ins.renewals || []).forEach(rn => { if (String(rn.policy_no || '').trim().toUpperCase() === polRefUp || String(rn.id || '').trim().toUpperCase() === `REN-${polRefUp}`) pushDom('domain', 'ins_renewals', rn, 'Renewal queue item'); });
+      }
+    }
+    return results;
+  }
+
+  async function applyDomainOfficialOnlyBatch(items, targetVal, opts = {}) {
+    const nextVal = Boolean(targetVal);
+    if (!canToggleOfficialOnly()) {
+      toast('Restricted: only Tax / Admin / Owner seats can change book scope.', 'err');
+      return false;
+    }
+    const dedup = [];
+    const seen = new Set();
+    (Array.isArray(items) ? items : []).forEach(it => {
+      if (!it) return;
+      const kind = it.kind || (it.crKey && MFG_BOOK_SCOPE_TABLES.has(it.crKey) ? 'spine' : 'domain');
+      const tkRaw = String(it.tblKey || it.crKey || '').trim().toLowerCase();
+      if (!tkRaw) return;
+      const tk = kind === 'spine' ? tkRaw : _canonDomBucketKey(tkRaw);
+      const pid = String(it.id || (it.row && (it.row.id || it.row.code || it.row.policy_no)) || '').trim();
+      if (!pid || isTillOwnedRowId(pid)) return;
+      const uq = `${kind}::${tk}::${pid.toUpperCase()}`;
+      if (seen.has(uq)) return;
+      seen.add(uq);
+      const ind = it.ind || _inferDomainIndustryFromTableKey(tk) || getActiveIndustry();
+      const rowObj = (it.row && typeof it.row === 'object') ? it.row : _resolveDomainTargetRow(tk, pid, ind, it.company).row;
+      dedup.push({
+        kind,
+        tblKey: tk,
+        crKey: tk,
+        id: pid,
+        ind,
+        company: it.company || (rowObj && (rowObj.company || rowObj.entity || rowObj.fromCo)) || COMPANY_BU_MATCH[STATE.company] || ind,
+        tableTitle: it.tableTitle || _DOM_TBL_LABEL_MAP[tk] || tk,
+        row: rowObj
+      });
+    });
+    if (!dedup.length) return false;
+
+    const spineItems = dedup.filter(x => x.kind === 'spine');
+    const domItems = dedup.filter(x => x.kind !== 'spine');
+    if (spineItems.length && !domItems.length) {
+      return applyOfficialOnlyBatch(spineItems.map(x => ({ crKey: x.crKey, row: x.row })), nextVal, opts);
+    }
+
+    const prevCustRowsSnap = JSON.parse(JSON.stringify(getIndustryCustomRowsStore()));
+    const prevEditsSnap = JSON.parse(JSON.stringify(getIndustryRowEditStore()));
+    const spineSnaps = [];
+    const spinePosts = [];
+    const au = activeUser() || {};
+    const nowIso = nextMonotonicIso();
+    const forceRowIds = [];
+    const forceEditKeys = [];
+    const forwardMaxRevByRow = new Map();
+    const forwardMaxRevByEdit = new Map();
+    const custStore = getIndustryCustomRowsStore();
+    const editStore = getIndustryRowEditStore();
+
+    for (let i = 0; i < dedup.length; i++) {
+      const it = dedup[i];
+      if (it.kind === 'spine') {
+        const crKey = it.crKey;
+        const rid = it.id;
+        if (!Array.isArray(STATE.customRecords[crKey])) STATE.customRecords[crKey] = [];
+        const cList = STATE.customRecords[crKey];
+        const sList = (SEED.records && Array.isArray(SEED.records[crKey])) ? SEED.records[crKey] : [];
+        const sRow = sList.find(x => x && !x.voided && String(x.id) === rid) || null;
+        let cRow = cList.find(x => x && !x.voided && String(x.id) === rid) || null;
+        const hadCustomRow = Boolean(cRow);
+        const prevCustomClone = cRow ? Object.assign({}, cRow) : null;
+        const prevSeedState = sRow ? {
+          hasOfficial: Object.prototype.hasOwnProperty.call(sRow, 'official'),
+          official: sRow.official,
+          hasOfficialOnly: Object.prototype.hasOwnProperty.call(sRow, 'official_only'),
+          official_only: sRow.official_only,
+          hasModAt: Object.prototype.hasOwnProperty.call(sRow, 'modified_at'),
+          modified_at: sRow.modified_at,
+          hasModBy: Object.prototype.hasOwnProperty.call(sRow, 'modified_by'),
+          modified_by: sRow.modified_by
+        } : null;
+        spineSnaps.push({ crKey, rid, hadCustomRow, prevCustomClone, prevSeedState });
+        if (!cRow) {
+          const baseSnap = captureSeedOrigSnapshot(crKey, sRow || it.row) || (sRow || it.row);
+          cRow = Object.assign({}, baseSnap);
+          clearSavedWorkbookRowMark(cRow);
+          cList.unshift(cRow);
+        }
+        _syncBookScopeMutatedRow(cRow, nextVal, au, nowIso);
+        if (sRow && sRow !== cRow) _syncBookScopeMutatedRow(sRow, nextVal, au, nowIso);
+        spinePosts.push([crKey, nextVal ? Object.assign({}, cRow) : formatApiPayloadWithBookScopeClears(cRow, { official: true, official_only: true })]);
+        continue;
+      }
+
+      const pidUp = it.id.toUpperCase();
+      const aliasBuckets = Array.from(new Set([
+        it.tblKey,
+        it.tblKey === 'trd_purchases' ? 'trd_imports' : '',
+        it.tblKey === 'trd_trucks' ? 'trd_showroom' : '',
+        it.tblKey === 'trd_stock' ? 'trd_parts' : '',
+        it.tblKey === 'hsp_maintenance' ? 'hsp_maint' : '',
+        it.tblKey === 're_workorders' ? 're_maintenance' : ''
+      ].filter(Boolean)));
+      let touchedCustom = false;
+      aliasBuckets.forEach(bk => {
+        const arr = custStore && custStore[bk];
+        if (!Array.isArray(arr)) return;
+        arr.forEach(cr => {
+          if (!cr || cr.voided) return;
+          if (String(cr.id || cr.code || '').trim().toUpperCase() !== pidUp) return;
+          if (nextVal) {
+            cr.official_only = true;
+            cr.official = true;
+          } else {
+            delete cr.official_only;
+            delete cr.official;
+          }
+          cr.rev = Number(cr.rev || 1) + 1;
+          cr.updated_at = nowIso;
+          cr._industry = cr._industry || it.ind;
+          cr.company = cr.company || cr.entity || cr.fromCo || it.company;
+          const rk = `${bk}::${String(cr.id || cr.code || it.id)}`;
+          forceRowIds.push(rk);
+          forwardMaxRevByRow.set(rk, Math.max(Number(forwardMaxRevByRow.get(rk) || 0), cr.rev));
+          touchedCustom = true;
+        });
+      });
+
+      const matchingEditKeys = Object.keys(editStore).filter(ek => {
+        const ev = editStore[ek];
+        if (!ev || typeof ev !== 'object') return false;
+        const parts = ek.split('::');
+        const tailUp = String(parts.slice(2).join('::') || '').trim().toUpperCase();
+        const evPidUp = String(ev.primaryId || tailUp).trim().toUpperCase();
+        if (evPidUp !== pidUp) return false;
+        if (parts[0] === 'WF') return aliasBuckets.includes(String(parts[1] || '').trim().toLowerCase());
+        return String(parts[0] || '').trim().toLowerCase() === it.ind.toLowerCase();
+      });
+      if (!touchedCustom && !matchingEditKeys.length) {
+        matchingEditKeys.push(`WF::${it.tblKey.toUpperCase()}::${pidUp}`);
+      }
+      matchingEditKeys.forEach(ek => {
+        const prevEv = (editStore[ek] && typeof editStore[ek] === 'object') ? editStore[ek] : {};
+        const nextEv = Object.assign({}, prevEv, {
+          ind: prevEv.ind || it.ind,
+          domainTblKey: prevEv.domainTblKey || it.tblKey,
+          primaryId: prevEv.primaryId || it.id,
+          company: prevEv.company || it.company,
+          rev: Number(prevEv.rev || 0) + 1,
+          updated_at: nowIso,
+          updatedAt: nowIso,
+          _revBumped: true
+        });
+        if (nextVal) {
+          nextEv.official_only = true;
+          nextEv.official = true;
+        } else {
+          delete nextEv.official_only;
+          delete nextEv.official;
+        }
+        editStore[ek] = nextEv;
+        forceEditKeys.push(ek);
+        forwardMaxRevByEdit.set(ek, Math.max(Number(forwardMaxRevByEdit.get(ek) || 0), nextEv.rev));
+      });
+    }
+    const createdEditKeys = forceEditKeys.filter(ek => !(prevEditsSnap && Object.prototype.hasOwnProperty.call(prevEditsSnap, ek)));
+    const existingEditKeys = forceEditKeys.filter(ek => prevEditsSnap && Object.prototype.hasOwnProperty.call(prevEditsSnap, ek));
+
+    const applyLocalStateAndRender = () => {
+      STATE._bookScopeRev = (STATE._bookScopeRev || 0) + 1;
+      invalidateIndustryDomainCaches();
+      saveIndustryCustomRowsStore({ skipServerPost: true });
+      saveIndustryRowEditStore(STATE.industryRowEdits, { skipServerPost: true });
+      if (spineSnaps.length) {
+        applyCustomRecordsToSeed();
+        saveLocalAuthAndRecords();
+      }
+      if (typeof invalidateAllSeedCaches === 'function') invalidateAllSeedCaches();
+      renderApp();
+    };
+    applyLocalStateAndRender();
+    if (typeof opts.onDone === 'function') opts.onDone(dedup, nextVal);
+
+    if (hasServerApi() && !isDemoScopeActive()) {
+      let rejectedRes = null;
+      let postedDomRes = null;
+      const committedSpineIndices = [];
+      if (domItems.length) {
+        postedDomRes = await postIndustryDomainStoreToLocalApi({ forceRowIds, forceEditKeys });
+        if (isServerRejectRes(postedDomRes)) rejectedRes = postedDomRes;
+      }
+      if (!rejectedRes) {
+        for (let si = 0; si < spinePosts.length; si++) {
+          const [sk, sRec] = spinePosts[si];
+          const res = await postRecordToLocalApi(sk, sRec, { deferRender: true });
+          if (isServerRejectRes(res)) {
+            rejectedRes = res;
+            break;
+          }
+          committedSpineIndices.push(si);
+        }
+      }
+      if (rejectedRes) {
+        const rbSpinePosts = spineSnaps.map(sp => _restoreBookScopeSnapItem(sp));
+        STATE.industryCustomRows = prevCustRowsSnap;
+        STATE.industryRowEdits = prevEditsSnap;
+        applyLocalStateAndRender();
+        if (typeof opts.onDone === 'function') opts.onDone(dedup, !nextVal);
+        if (postedDomRes && postedDomRes.ok && postedDomRes.rollbackToken && typeof rollbackIndustryDomainOnServer === 'function') {
+          await rollbackIndustryDomainOnServer(postedDomRes).catch(() => null);
+        }
+        for (let ci = committedSpineIndices.length - 1; ci >= 0; ci--) {
+          const rp = rbSpinePosts[committedSpineIndices[ci]];
+          if (rp) await postRecordToLocalApi(rp[0], rp[1], { deferRender: true }).catch(() => null);
+        }
+        toast(await extractServerRejectMsg(rejectedRes, 'Official Only toggle was rejected by the server.'), 'err');
+        return false;
+      }
+    }
+
+    if (!opts.silentToast) {
+      const trTxt = s => (window.MFG_I18N && typeof window.MFG_I18N.t === 'function') ? window.MFG_I18N.t(s) : s;
+      const msg = dedup.length === 1
+        ? (nextVal ? trTxt('Marked Official Only (hidden from All Books)') : trTxt('Restored to All Books'))
+        : (nextVal
+            ? `${dedup.length} ${trTxt('entries marked Official Only (hidden from All Books)')}`
+            : `${dedup.length} ${trTxt('entries restored to All Books')}`);
+      toast(msg, 'ok', {
+        duration: 6000,
+        onUndo: async () => {
+          const undoSpinePosts = spineSnaps.map(sp => _restoreBookScopeSnapItem(sp)).filter(Boolean);
+          const undoIso = nextMonotonicIso();
+          STATE.industryCustomRows = prevCustRowsSnap;
+          STATE.industryRowEdits = prevEditsSnap;
+          if (forceRowIds.length) {
+            const cUndo = getIndustryCustomRowsStore();
+            const rowSetUndo = new Set(forceRowIds);
+            Object.keys(cUndo || {}).forEach(bk => {
+              const arr = cUndo[bk];
+              if (!Array.isArray(arr)) return;
+              arr.forEach(cr => {
+                if (!cr || typeof cr !== 'object') return;
+                const rk = `${bk}::${String(cr.id || cr.code || '')}`;
+                if (!rowSetUndo.has(rk)) return;
+                cr.rev = Math.max(Number(cr.rev || 1), Number(forwardMaxRevByRow.get(rk) || 1)) + 1;
+                cr.updated_at = undoIso;
+              });
+            });
+          }
+          if (existingEditKeys.length) {
+            const eUndo = getIndustryRowEditStore();
+            existingEditKeys.forEach(ek => {
+              const ev = eUndo[ek];
+              if (!ev || typeof ev !== 'object') return;
+              ev.rev = Math.max(Number(ev.rev || 1), Number(forwardMaxRevByEdit.get(ek) || 1)) + 1;
+              ev.updated_at = undoIso;
+              ev.updatedAt = undoIso;
+            });
+          }
+          applyLocalStateAndRender();
+          if (typeof opts.onDone === 'function') opts.onDone(dedup, !nextVal);
+          if (hasServerApi() && !isDemoScopeActive()) {
+            if (domItems.length) {
+              await postIndustryDomainStoreToLocalApi({
+                forceRowIds,
+                forceEditKeys: existingEditKeys,
+                purgedEditKeys: createdEditKeys
+              }).catch(() => null);
+            }
+            for (let i = 0; i < undoSpinePosts.length; i++) {
+              await postRecordToLocalApi(undoSpinePosts[i][0], undoSpinePosts[i][1], { deferRender: true }).catch(() => null);
+            }
+          }
+          toast(trTxt('Book scope change undone'), 'ok');
+        }
+      });
+    }
+    return true;
+  }
+
+  async function requestToggleDomainOfficialOnly(domTblKey, rowId, opts = {}) {
+    if (!canToggleOfficialOnly()) {
+      toast('Restricted: only Tax / Admin / Owner seats can change book scope.', 'err');
+      return false;
+    }
+    const targetInfo = _resolveDomainTargetRow(domTblKey, rowId, opts.ind, opts.rowCompany);
+    if (!targetInfo || !targetInfo.row || targetInfo.row.voided) return false;
+    const isNowOffOnly = resolveDomainRowOfficialOnly(targetInfo.row, targetInfo.tblKey, targetInfo.ind);
+    const nextVal = opts.forceTarget != null ? Boolean(opts.forceTarget) : !isNowOffOnly;
+    const primaryItem = {
+      kind: 'domain',
+      crKey: targetInfo.tblKey,
+      tblKey: targetInfo.tblKey,
+      id: targetInfo.id,
+      ind: targetInfo.ind,
+      company: targetInfo.company,
+      tableTitle: opts.tableTitle || _DOM_TBL_LABEL_MAP[targetInfo.tblKey] || targetInfo.tblKey,
+      row: targetInfo.row
+    };
+    const linkedAll = opts.bypassLinkedGuard ? [] : findLinkedDomainOfficialRows(targetInfo.tblKey, targetInfo.row, targetInfo);
+    const actionableLinked = linkedAll.filter(it => {
+      const curState = it.kind === 'spine'
+        ? isOfficialOnlyRecord(it.row)
+        : resolveDomainRowOfficialOnly(it.row, it.tblKey, it.ind);
+      return curState !== nextVal;
+    });
+    if (!actionableLinked.length) {
+      return applyDomainOfficialOnlyBatch([primaryItem], nextVal, opts);
+    }
+    const choice = await _openOfficialOnlyLinkedPrompt(primaryItem, actionableLinked, nextVal);
+    if (choice === 'all') {
+      return applyDomainOfficialOnlyBatch([primaryItem, ...actionableLinked], nextVal, opts);
+    }
+    if (choice === 'one') {
+      return applyDomainOfficialOnlyBatch([primaryItem], nextVal, opts);
+    }
+    return false;
+  }
+
+  const _scanMemo = (memo, key, build) => (key in memo ? memo[key] : (memo[key] = build()));
+  const CROSS_REGISTER_SCAN_SPECS = {
+    'Holding & Treasury': [
+      { key: 'hld_interactions', fn: (igP, m) => ((_scanMemo(m, 'ic', () => computeIntercompanyInteractions({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP }))).legs || []).filter(r => r && !/-MIR$/i.test(String(r.id || ''))), amt: r => Number(r.usd || (r.row && r.row.usd) || 0) },
+      { key: 'hld_partners', fn: (_, m) => (_scanMemo(m, 'hld', () => computeHoldingSchedules({ ignoreBookScope: true, ignorePeriod: true })).partnerAgreements || []), amt: r => Number(r.entitled_usd || r.pool_usd || 0) },
+      { key: 'hld_distributions', fn: (_, m) => (_scanMemo(m, 'hld', () => computeHoldingSchedules({ ignoreBookScope: true, ignorePeriod: true })).partnerDistributions || []), amt: r => Number(r.paid_usd || r.entitled_usd || 0) },
+      { key: 'hld_loans', fn: (_, m) => (_scanMemo(m, 'hld', () => computeHoldingSchedules({ ignoreBookScope: true, ignorePeriod: true })).facilitySchedules || []), amt: r => Number(r.principal_usd || r.balance_usd || 0) },
+      { key: 'hld_loan_accruals', fn: (_, m) => (_scanMemo(m, 'hld', () => computeHoldingSchedules({ ignoreBookScope: true, ignorePeriod: true })).loanAccruals || []), amt: r => Number(r.accrued_usd || r.interest_usd || 0) }
+    ],
+    'Hospitality & Resorts': [
+      { key: 'hsp_revenue', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).venueRows || []), amt: r => Number(r.ttc_usd || 0), vat: r => Number(r.vat_usd || 0) },
+      { key: 'hsp_pos', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).posRows || []), amt: r => Number(r.pos_billed_ttc || 0) },
+      { key: 'hsp_vat', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).vatRows || []), amt: r => Number(r.ttc_usd || 0), vat: r => Number(r.vat_usd || 0) },
+      { key: 'hsp_memberships', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).membershipRows || []), amt: r => Number(r.contract_usd || 0) },
+      { key: 'hsp_tariffs', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).tariffRows || []), amt: r => Number(r.price_ttc || r.chalet_rate_usd || 0) },
+      { key: 'hsp_partners', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).partnerSplitRows || []), amt: r => Number(r.gross_pool_usd || 0) },
+      { key: 'hsp_stock', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).stockRows || []), amt: r => Number(r.closing_usd || r.purchases_in_usd || 0) },
+      { key: 'hsp_menu', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).menuRows || []), amt: r => Number(r.price_ttc || 0) },
+      { key: 'hsp_energy', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).energyRows || []), amt: r => Number(r.diesel_used_l || 0) },
+      { key: 'hsp_maintenance', fn: (igP, m) => (_scanMemo(m, 'hsp', () => computeHospitalityOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).maintRows || []), amt: r => Number(r.cost_usd || 0) }
+    ],
+    'Automotive & Heavy Trading': [
+      { key: 'trd_sales', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).salesRows || []), amt: r => Number(r.ttc_usd || 0), vat: r => Number(r.vat_usd || 0) },
+      { key: 'trd_receivables', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).receivableRows || []), amt: r => Number(r.gross_ar_usd || r.invoiced_ttc || 0) },
+      { key: 'trd_promises', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).promiseRows || []), amt: r => Number(r.promise_usd || 0) },
+      { key: 'trd_targets', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).targetRows || []), amt: r => Number(r.target_ttc || 0) },
+      { key: 'trd_purchases', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).importRows || []), amt: r => Number(r.total_landed_usd || r.fob_usd || 0) },
+      { key: 'trd_landed', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).landedRows || []), amt: r => Number(r.total_landed_add || 0) },
+      { key: 'trd_grn', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).grnRows || []), amt: r => Number(r.landed_cost_usd || r.fob_usd || 0) },
+      { key: 'trd_trucks', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).serialUnits || []), amt: r => Number(r.list_price_usd || r.landed_cost_usd || 0) },
+      { key: 'trd_warranty', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).warrantyRows || []), amt: r => Number(r.claim_recovery_usd || r.parts_cost_usd || 0) },
+      { key: 'trd_stock', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).stockRows || []), amt: r => Number(r.stock_val_usd || 0) },
+      { key: 'trd_movements', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).movementRows || []), amt: r => Number(r.total_usd || 0) },
+      { key: 'trd_partners', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).partnerRows || []), amt: r => Number(r.invested_usd || 0) },
+      { key: 'trd_partner_soa', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).partnerSoaRows || []), amt: r => Number(r.credit_usd || r.debit_usd || 0) },
+      { key: 'trd_orders', fn: (igP, m) => (_scanMemo(m, 'trd', () => computeTradingOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).confirmedOrderRows || []), amt: r => Number(r.invoiced_usd || r.remaining_usd || 0) }
+    ],
+    'Real Estate & Property': [
+      { key: 're_properties', fn: (igP, m) => (_scanMemo(m, 're', () => computeRealEstateOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).properties || []), amt: r => Number(r.annual_rent_usd || r.share_val_usd || 0) },
+      { key: 're_units', fn: (igP, m) => (_scanMemo(m, 're', () => computeRealEstateOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).units || []), amt: r => Number(r.annual_rent_usd || r.rent_usd || 0) },
+      { key: 're_leases', fn: (igP, m) => (_scanMemo(m, 're', () => computeRealEstateOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).leases || []), amt: r => Number(r.annual_ttc_usd || r.net_period_usd || 0), vat: r => Number(r.vat_usd || 0) },
+      { key: 're_invoicing', fn: (igP, m) => (_scanMemo(m, 're', () => computeRealEstateOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).invoices || []), amt: r => Number(r.amount_ttc_usd ?? r.ttc_usd ?? r.total_ttc_usd ?? r.net_usd ?? 0), vat: r => Number(r.vat_usd || 0) },
+      { key: 're_receipts', fn: (igP, m) => (_scanMemo(m, 're', () => computeRealEstateOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).receipts || []), amt: r => Number(r.gross_usd || r.amount_usd || 0) },
+      { key: 're_sales', fn: (igP, m) => (_scanMemo(m, 're', () => computeRealEstateOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).sales || []), amt: r => Number(r.price_usd || 0), vat: r => Number(r.vat_usd || 0) },
+      { key: 're_instalments', fn: (igP, m) => (_scanMemo(m, 're', () => computeRealEstateOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).instalments || []), amt: r => Number(r.amount_usd || 0), vat: r => Number(r.vat_usd || 0) },
+      { key: 're_workorders', fn: (igP, m) => (_scanMemo(m, 're', () => computeRealEstateOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).workorders || []), amt: r => Number(r.actual_usd || r.budget_usd || 0), vat: r => Number(r.vat_usd || 0) },
+      { key: 're_recharges', fn: (igP, m) => (_scanMemo(m, 're', () => computeRealEstateOperations({ ignoreBookScope: true, ignoreSearch: true, ignorePeriod: igP })).recharges || []), amt: r => Number(r.total_recharge_usd || 0), vat: r => Number(r.vat_usd || 0) }
+    ],
+    'Insurance & Brokerage': [
+      { key: 'ins_policies', fn: (igP, m) => (_scanMemo(m, 'ins', () => computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: igP })).policies || []), amt: r => Number(r.gross_prem_usd || r.net_comm_usd || 0) },
+      { key: 'ins_renewals', fn: (igP, m) => (_scanMemo(m, 'ins', () => computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: igP })).renewals || []), amt: r => Number(r.quoted_renewal_usd || r.expiring_prem_usd || 0) },
+      { key: 'ins_items', fn: (igP, m) => (_scanMemo(m, 'ins', () => computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: igP })).items || []), amt: r => Number(r.annual_prem_usd || r.sum_insured_usd || 0) },
+      { key: 'ins_billing', fn: (igP, m) => (_scanMemo(m, 'ins', () => computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: igP })).billing || []), amt: r => Number(r.client_billed_4112_usd || r.collected_usd || 0) },
+      { key: 'ins_remittances', fn: (igP, m) => (_scanMemo(m, 'ins', () => computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: igP })).remittances || []), amt: r => Number(r.net_payable_4017_usd || r.gross_prem_usd || 0) },
+      { key: 'ins_statements', fn: (igP, m) => (_scanMemo(m, 'ins', () => computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: igP })).statements || []), amt: r => Number(r.statement_comm_usd || r.expected_comm_4117_usd || 0) },
+      { key: 'ins_claims', fn: (igP, m) => (_scanMemo(m, 'ins', () => computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: igP })).claims || []), amt: r => Number(r.claimed_usd || r.approved_usd || 0) },
+      { key: 'ins_agreements', fn: (igP, m) => (_scanMemo(m, 'ins', () => computeInsuranceOperations({ ignoreBookScope: true, ignorePeriod: igP })).agreements || []), amt: () => 0 }
+    ]
+  };
+
+  function collectCrossTableOfficialOnlyEntries(opts = {}) {
+    const u = activeUser();
+    if (!canSeeTaxBreakdown(u)) return { entries: [], totalUsd: 0, totalVatUsd: 0, byTable: [], suppressed: true };
+    if (!hasAnyOfficialOnlyRows()) return { entries: [], totalUsd: 0, totalVatUsd: 0, byTable: [], suppressed: false };
+    const activeCo = opts.company !== undefined ? opts.company : STATE.company;
+    const activeInd = getActiveIndustry(activeCo);
+    const ignorePeriod = Boolean(opts.ignorePeriod);
+    const rawKeyFilter = Array.isArray(opts.tableKeys) && opts.tableKeys.length
+      ? new Set(opts.tableKeys.map(k => _canonDomBucketKey(k)).concat(opts.tableKeys.map(k => String(k || '').trim().toLowerCase())))
+      : null;
+    const canSalaryMoney = typeof canViewPayrollDollarAmounts !== 'function' || canViewPayrollDollarAmounts(u);
+    const canRestoreAll = canToggleOfficialOnly(u);
+    const entries = [];
+    const seen = new Set();
+    const seenExtSpineIds = new Set();
+
+    MFG_BOOK_SCOPE_TABLES.forEach(tk => {
+      if (rawKeyFilter && !rawKeyFilter.has(tk)) return;
+      if (typeof canAccessTable === 'function' && !canAccessTable(tk, u)) return;
+      const pool = (SEED && SEED.records && Array.isArray(SEED.records[tk])) ? SEED.records[tk] : [];
+      const ooPool = [];
+      for (let i = 0; i < pool.length; i++) {
+        const pr = pool[i];
+        if (pr && !pr.voided && pr.official_only === true) ooPool.push(pr);
+      }
+      if (!ooPool.length) return;
+      const matched = filterRecords(ooPool, {
+        onlyOfficialOnly: true,
+        ignoreSearch: true,
+        tableKey: tk,
+        company: activeCo,
+        ignorePeriod: Boolean(ignorePeriod || tk === 'vat_invoices')
+      });
+      matched.forEach(r => {
+        if (!r || r.voided) return;
+        const rid = String(r.id || r.name || '');
+        if (!rid) return;
+        const uid = `spine::${tk}::${rid.toUpperCase()}`;
+        if (seen.has(uid)) return;
+        seen.add(uid);
+        if (tk === 'external_movements') seenExtSpineIds.add(rid.toUpperCase());
+        const isSal = tk === 'salaries';
+        const masked = Boolean(isSal && !canSalaryMoney);
+        let amt = 0;
+        let vat = 0;
+        if (!masked) {
+          if (tk === 'sales_tickets') {
+            const sg = ticketSign(r);
+            amt = round2(sg * Number(r.total_ttc != null ? r.total_ttc : (r.total || 0)));
+            vat = round2(sg * Number(r.vat || 0));
+          } else if (tk === 'vat_invoices') {
+            amt = round2(Number(r.total_ttc != null ? r.total_ttc : (Number(r.net_amount || 0) + Number(r.vat_amount || 0))));
+            vat = round2(Number(r.vat_amount || 0));
+          } else if (tk === 'raw_purchases') {
+            amt = round2(Number(r.total_cost != null ? r.total_cost : (r.total != null ? r.total : (Number(r.material_cost || 0) + Number(r.transport_cost || 0)))));
+            vat = round2(Number(r.vat || 0));
+          } else if (tk === 'expenses') {
+            const eg = expenseSign(r);
+            amt = round2(eg * Number(r.total != null ? r.total : (r.amount || 0)));
+            vat = round2(eg * Number(r.vat || 0));
+          } else {
+            amt = round2(Number(r.usd_amount != null ? r.usd_amount : (r.amount || 0)));
+            vat = round2(Number(r.vat || 0));
+          }
+        }
+        entries.push({
+          kind: 'spine',
+          ind: activeInd,
+          tableKey: tk,
+          tableLabel: CR_LABEL[tk] || tk,
+          id: rid,
+          date: String(r.rep_date || r.date || r.start_date || '').slice(0, 10),
+          company: r.company || COMPANY_BU_MATCH[activeCo] || '',
+          party: r.customer || r.supplier || r.staff || r.counterparty || r.category || '',
+          ref: r.ticket_no || r.invoice_no || r.invoice || r.name || r.reference || rid,
+          amountUsd: amt,
+          vatUsd: vat,
+          masked,
+          canRestore: canRestoreAll,
+          row: r
+        });
+      });
+    });
+
+    const targetInds = opts.allIndustries
+      ? Object.keys(CROSS_REGISTER_SCAN_SPECS)
+      : (CROSS_REGISTER_SCAN_SPECS[activeInd] ? [activeInd] : []);
+    if (hasDomainOfficialOnlyRows()) {
+      const opsMemo = {};
+      targetInds.forEach(indNm => {
+        const specs = CROSS_REGISTER_SCAN_SPECS[indNm] || [];
+        specs.forEach(sp => {
+          if (rawKeyFilter && !rawKeyFilter.has(sp.key)) return;
+          let rows = [];
+          try { rows = sp.fn(ignorePeriod, opsMemo) || []; } catch (_) { rows = []; }
+          rows.forEach(rawRow => {
+            if (!rawRow || rawRow.voided) return;
+            const row = (sp.key === 'hld_interactions' && rawRow.row) ? rawRow.row : rawRow;
+            const rid = String(rawRow.id || rawRow.code || rawRow.policy_no || (row && (row.id || row.code)) || '').trim();
+            if (!rid) return;
+            if (sp.key === 'hld_interactions' && seenExtSpineIds.has(rid.toUpperCase())) return;
+            if (sp.key === 'hsp_revenue' && seen.has(`spine::sales_tickets::${rid.toUpperCase()}`)) return;
+            if (!resolveDomainRowOfficialOnly(rawRow, sp.key, indNm) && !(row !== rawRow && resolveDomainRowOfficialOnly(row, sp.key, indNm))) return;
+            const uid = `domain::${sp.key}::${rid.toUpperCase()}`;
+            if (seen.has(uid)) return;
+            seen.add(uid);
+            const amt = sp.amt ? round2(Number(sp.amt(rawRow) || 0)) : 0;
+            const vat = sp.vat ? round2(Number(sp.vat(rawRow) || 0)) : 0;
+            entries.push({
+              kind: 'domain',
+              ind: indNm,
+              tableKey: sp.key,
+              tableLabel: _DOM_TBL_LABEL_MAP[sp.key] || sp.key,
+              id: rid,
+              date: String(rawRow.date || rawRow.start_date || rawRow.loss_date || rawRow.expiry_date || rawRow.val_date || '').slice(0, 10),
+              company: rawRow.company || rawRow.entity || rawRow.fromCo || COMPANY_BU_MATCH[activeCo] || '',
+              party: rawRow.customer || rawRow.client || rawRow.tenant || rawRow.supplier || rawRow.contractor || rawRow.vendor || rawRow.carrier || rawRow.partner || rawRow.toCo || rawRow.outlet || '',
+              ref: rawRow.policy_no || rawRow.import_file || rawRow.code || rid,
+              amountUsd: amt,
+              vatUsd: vat,
+              masked: false,
+              canRestore: canRestoreAll,
+              row: rawRow
+            });
+          });
+        });
+      });
+    }
+
+    entries.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || Math.abs(b.amountUsd) - Math.abs(a.amountUsd));
+    const tblMap = new Map();
+    let totalUsd = 0;
+    let totalVatUsd = 0;
+    entries.forEach(e => {
+      if (!e.masked) {
+        totalUsd = round2(totalUsd + Number(e.amountUsd || 0));
+        totalVatUsd = round2(totalVatUsd + Number(e.vatUsd || 0));
+      }
+      let tb = tblMap.get(e.tableKey);
+      if (!tb) {
+        tb = { tableKey: e.tableKey, tableLabel: e.tableLabel, count: 0, totalUsd: 0, totalVatUsd: 0 };
+        tblMap.set(e.tableKey, tb);
+      }
+      tb.count += 1;
+      if (!e.masked) {
+        tb.totalUsd = round2(tb.totalUsd + Number(e.amountUsd || 0));
+        tb.totalVatUsd = round2(tb.totalVatUsd + Number(e.vatUsd || 0));
+      }
+    });
+    const byTable = Array.from(tblMap.values()).sort((a, b) => (b.count - a.count) || (Math.abs(b.totalUsd) - Math.abs(a.totalUsd)));
+    return { entries, totalUsd, totalVatUsd, byTable, suppressed: false };
+  }
+
+  function renderOfficialOnlyCrossTableLensHtml(opts = {}) {
+    if (!canSeeTaxBreakdown()) return '';
+    const isOpen = Boolean(STATE._tablesOfficialOnlyLensOpen);
+    if (!isOpen && !hasAnyOfficialOnlyRows()) {
+      return { count: 0, isOpen: false, btnHtml: '', panelHtml: '', data: { entries: [], totalUsd: 0, totalVatUsd: 0, byTable: [], suppressed: false } };
+    }
+    const data = collectCrossTableOfficialOnlyEntries({ ignorePeriod: Boolean(opts && opts.ignorePeriod) });
+    const count = data.entries.length;
+    const activeTbl = String(STATE._offOnlyLensFilter || 'all');
+    const effFilter = (activeTbl !== 'all' && data.byTable.some(tb => tb.tableKey === activeTbl)) ? activeTbl : 'all';
+    if (effFilter !== activeTbl) STATE._offOnlyLensFilter = 'all';
+    const visEntries = effFilter === 'all' ? data.entries : data.entries.filter(e => e.tableKey === effFilter);
+    const visUsd = round2(visEntries.reduce((s, e) => s + (e.masked ? 0 : Number(e.amountUsd || 0)), 0));
+    const visVat = round2(visEntries.reduce((s, e) => s + (e.masked ? 0 : Number(e.vatUsd || 0)), 0));
+    const hideCo = Boolean(window.MFG_TABLE_COLS && typeof window.MFG_TABLE_COLS.isSingleCorporationScope === 'function' && window.MFG_TABLE_COLS.isSingleCorporationScope(STATE));
+    const colSpan = hideCo ? 7 : 8;
+    const btnHtml = (count > 0 || isOpen)
+      ? `<button type="button" class="filter-chip official-only-audit-chip tables-off-only-lens-btn${isOpen ? ' active' : ''}" id="tablesOfficialOnlyLensBtn" data-off-lens-toggle="1" aria-expanded="${isOpen ? 'true' : 'false'}" data-ui-tip="Review all Official Only entries excluded from All Books across every register">${ic('shield')} <span>Official Only</span> (<span data-no-i18n="1">${fmtNum(count)}</span>)</button>`
+      : '';
+    const panelHtml = isOpen ? `
+      <div class="panel-card off-only-cross-panel" id="officialOnlyCrossTablePanel">
+        <div class="panel-head" style="flex-wrap:wrap;gap:10px">
+          <div>
+            <div class="panel-title"><span>${ic('shield')} <span>Official Only Exclusions Across Registers</span> (<span data-no-i18n="1">${fmtNum(visEntries.length)}</span>)</span></div>
+            <div class="off-only-cross-sub">Excluded from All Books operational metrics; included 100% in Official Books. Click any row to open 360° Inspector.</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn btn-ghost-bar btn-sm" data-off-lens-toggle="1">Close Review</button>
+          </div>
+        </div>
+        <div class="kpi-grid off-only-cross-kpis" style="grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:10px">
+          <div class="kpi-card">
+            <div class="kpi-label">Excluded Entries</div>
+            <div class="kpi-val brass" data-no-i18n="1">${fmtNum(visEntries.length)}</div>
+            <div class="kpi-sub"><span>Across</span> <span data-no-i18n="1">${fmtNum(data.byTable.length)}</span> <span>register(s)</span></div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Gross Amount Impact</div>
+            <div class="kpi-val mono" data-no-i18n="1">${fmtUSD(visUsd, 2)}</div>
+            <div class="kpi-sub">Hidden in All Books scope</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Statutory VAT Impact</div>
+            <div class="kpi-val mono" data-no-i18n="1">${fmtUSD(visVat, 2)}</div>
+            <div class="kpi-sub">Restored in Official Books</div>
+          </div>
+        </div>
+        ${data.byTable.length ? `
+          <div class="chip-bar off-only-cross-chips" style="margin-bottom:10px">
+            <button type="button" class="filter-chip${effFilter === 'all' ? ' active' : ''}" data-off-lens-tbl="all"><span>All Registers</span> (<span data-no-i18n="1">${fmtNum(count)}</span>)</button>
+            ${data.byTable.map(tb => `
+              <button type="button" class="filter-chip${effFilter === tb.tableKey ? ' active' : ''}" data-off-lens-tbl="${esc(tb.tableKey)}"><span>${esc(tb.tableLabel)}</span> (<span data-no-i18n="1">${fmtNum(tb.count)}</span>)</button>
+            `).join('')}
+          </div>
+        ` : ''}
+        <div class="table-wrap">
+          <table class="ledger-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                ${hideCo ? '' : '<th>Company</th>'}
+                <th>Register</th>
+                <th>Ref / ID</th>
+                <th>Counterparty</th>
+                <th class="r">Amount</th>
+                <th class="r">Statutory VAT</th>
+                <th class="r">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${visEntries.length ? visEntries.map(e => `
+                <tr class="rrow" data-off-lens-open="${esc(e.id)}" data-off-lens-kind="${esc(e.kind)}" data-off-lens-tkey="${esc(e.tableKey)}" data-off-lens-ind="${esc(e.ind)}" data-off-lens-co="${esc(e.company)}" role="button" tabindex="0">
+                  <td class="mono" data-no-i18n="1">${e.date ? esc(fmtDateDMY(e.date)) : '-'}</td>
+                  ${hideCo ? '' : `<td data-no-i18n="1">${esc(e.company || '-')}</td>`}
+                  <td>${esc(e.tableLabel)}</td>
+                  <td class="mono" data-no-i18n="1"><b data-no-i18n="1">${esc(e.ref || e.id)}</b></td>
+                  <td data-no-i18n="1">${esc(e.party || '-')}</td>
+                  <td class="r mono" data-no-i18n="1">${e.masked ? '<span class="muted">Restricted</span>' : esc(fmtUSD(e.amountUsd, 2))}</td>
+                  <td class="r mono" data-no-i18n="1">${e.masked ? '<span class="muted">Restricted</span>' : esc(fmtUSD(e.vatUsd, 2))}</td>
+                  <td class="r">
+                    ${e.canRestore ? `<button type="button" class="btn btn-outline-bar btn-sm off-lens-restore-btn" data-off-lens-restore="${esc(e.id)}" data-off-lens-kind="${esc(e.kind)}" data-off-lens-tkey="${esc(e.tableKey)}" data-off-lens-ind="${esc(e.ind)}" data-off-lens-co="${esc(e.company)}">${ic('shield')} <span>Restore to All Books</span></button>` : ''}
+                  </td>
+                </tr>
+              `).join('') : emptyRow(colSpan, 'No Official Only exclusions match this scope.')}
+            </tbody>
+            <tfoot>
+              <tr class="total-row">
+                <td colspan="${hideCo ? 4 : 5}"><b><span>Total Excluded</span> (<span data-no-i18n="1">${fmtNum(visEntries.length)}</span>)</b></td>
+                <td class="r mono" data-no-i18n="1"><b>${fmtUSD(visUsd, 2)}</b></td>
+                <td class="r mono" data-no-i18n="1"><b>${fmtUSD(visVat, 2)}</b></td>
+                <td></td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+    ` : '';
+    return { count, isOpen, btnHtml, panelHtml, data };
   }
 
   async function requestToggleOfficialOnly(rowOrId, crKey, opts = {}) {
@@ -170252,7 +171528,7 @@
           { key: 'lbp_amount', label: 'LBP Amount (LL)', type: 'number', step: '1000', ...(isExtCfg ? {} : { min: '0' }), sec: 3 },
           { key: 'amount', label: 'Total USD Equivalent ($)', type: 'number', step: '0.01', ...(isExtCfg ? {} : { min: '0' }), sec: 3 },
           { key: 'reference', label: 'Reference', type: 'text', sec: 3 },
-          ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: isMfgEntityRowForBookScope(row) ? [['auto', 'Operational Only (Default)'], ['official', 'Official Books'], ['operational', 'Force Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']] : [['auto', 'Operational Only (Default)'], ['official', 'Official Books'], ['operational', 'Force Operational Only']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
+          ...(canSeeTaxBreakdown() ? [{ key: 'book_scope', label: 'Book Scope', type: 'select', options: [['auto', 'Operational Only (Default)'], ['official', 'Official Books'], ['operational', 'Force Operational Only'], ['official_only', 'Official Only (Excluded from All Books)']], sec: 3, drawerOnly: true, getVal: bookScopeValueFromRow }] : []),
           { key: 'notes', label: 'Notes', type: 'text', sec: 3, span: true }
         ];
       })(),
@@ -193370,7 +194646,12 @@
     STATE.isOfficialOnlyRecord = isOfficialOnlyRecord;
     STATE.isExcludedFromAllBooks = isExcludedFromAllBooks;
     STATE.hasMfgOfficialOnlyRows = hasMfgOfficialOnlyRows;
+    STATE.hasAnyOfficialOnlyRows = hasAnyOfficialOnlyRows;
+    STATE.isDomainRowOfficialOnly = isDomainRowOfficialOnly;
+    STATE.isDomainRowVisibleInOfficialBooks = isDomainRowVisibleInOfficialBooks;
     STATE.canToggleOfficialOnly = canToggleOfficialOnly;
+    STATE.collectCrossTableOfficialOnlyEntries = collectCrossTableOfficialOnlyEntries;
+    STATE.renderOfficialOnlyCrossTableLensHtml = renderOfficialOnlyCrossTableLensHtml;
     STATE.officialReceiptAmounts = officialReceiptAmounts;
     STATE.officialSettlementAmounts = officialSettlementAmounts;
     STATE.officialRawLegAmounts = officialRawLegAmounts;
@@ -240566,8 +241847,54 @@
       }
     });
 
-    // 2. Sibling [data-ind-row-tbl] inline row-hover .void-btn pills + 6-industry multi-row selection dots (.row-sel-dot)
+    // 2. Sibling [data-ind-row-tbl] inline row-hover .void-btn & Official Only shield pills + 6-industry multi-row selection dots (.row-sel-dot)
     if (!STATE.kioskLocked) {
+      const canSeeTaxNow = canSeeTaxBreakdown();
+      const canTogOffNow = canToggleOfficialOnly();
+      if (canSeeTaxNow) {
+        const domOffRows = container.querySelectorAll('tr.rrow[data-ind-row-tbl][data-ind-row-id]:not([data-rid]), #industryDomainTablesExplorer tr.rrow[data-rkey][data-rid]');
+        for (let i = 0; i < domOffRows.length; i++) {
+          const tr = domOffRows[i];
+          if (tr.classList.contains('total-row') || tr.classList.contains('totals-row') || tr.classList.contains('extd-sum-row') || tr.classList.contains('empty-row') || tr.hasAttribute('data-dops-expand') || tr.hasAttribute('data-jump-co')) continue;
+          const surf = tr.getAttribute('data-ind-inspect-surface') || '';
+          if (surf === 'kiosk_recent' || tr.closest('#kioskRecentTable')) continue;
+          const firstVisTd = Array.from(tr.children).find(c => c.tagName === 'TD' && !c.classList.contains('tbl-col-hidden') && c.style.display !== 'none') || tr.firstElementChild;
+          if (!firstVisTd || firstVisTd.tagName !== 'TD') continue;
+          const isSpine = Boolean(tr.hasAttribute('data-rkey') && tr.hasAttribute('data-rid'));
+          const domTbl = isSpine ? tr.getAttribute('data-rkey') : tr.getAttribute('data-ind-row-tbl');
+          const domRid = isSpine ? tr.getAttribute('data-rid') : tr.getAttribute('data-ind-row-id');
+          if (!domTbl || !domRid || isTillOwnedRowId(domRid)) continue;
+          const domCo = tr.getAttribute('data-ind-row-co') || '';
+          const isOffOnlyNow = isSpine
+            ? isOfficialOnlyRecord(_resolveOfficialOnlyTargetRow(domRid, domTbl))
+            : resolveDomainRowOfficialOnly({ id: domRid, _customBucket: domTbl, company: domCo }, domTbl, _inferDomainIndustryFromTableKey(domTbl) || getActiveIndustry());
+          if (isOffOnlyNow && !firstVisTd.querySelector('.official-only-badge')) {
+            const bEl = document.createElement('span');
+            bEl.className = 'badge official-only-badge';
+            bEl.setAttribute('data-ui-tip', 'Official Only (excluded from All Books)');
+            bEl.textContent = 'OFFICIAL ONLY';
+            firstVisTd.appendChild(bEl);
+          }
+          if (canTogOffNow && (!isSpine || MFG_BOOK_SCOPE_TABLES.has(domTbl)) && !firstVisTd.querySelector('.row-official-only-btn')) {
+            const sBtn = document.createElement('button');
+            sBtn.type = 'button';
+            sBtn.className = `row-official-only-btn${isOffOnlyNow ? ' is-active' : ''}`;
+            if (isSpine) {
+              sBtn.setAttribute('data-toggle-official-only', domTbl);
+              sBtn.setAttribute('data-rid', domRid);
+            } else {
+              sBtn.setAttribute('data-dom-toggle-official-only', domTbl);
+              sBtn.setAttribute('data-dom-rid', domRid);
+              if (domCo) sBtn.setAttribute('data-dom-co', domCo);
+            }
+            sBtn.setAttribute('aria-pressed', isOffOnlyNow ? 'true' : 'false');
+            sBtn.setAttribute('data-ui-tip', isOffOnlyNow ? 'Official Only (click to restore to All Books)' : 'Mark Official Only (exclude from All Books)');
+            sBtn.setAttribute('aria-label', isOffOnlyNow ? 'Restore to All Books' : 'Mark Official Only');
+            sBtn.innerHTML = ic('shield');
+            firstVisTd.appendChild(sBtn);
+          }
+        }
+      }
       if (canVoid()) {
         const indVoidRows = container.querySelectorAll('tr.rrow[data-ind-row-tbl][data-ind-row-id]:not([data-rid])');
         for (let i = 0; i < indVoidRows.length; i++) {
@@ -241507,6 +242834,86 @@
         e.preventDefault();
         e.stopPropagation();
         requestToggleOfficialOnly(offToggleBtn.getAttribute('data-rid'), offToggleBtn.getAttribute('data-toggle-official-only'));
+        return;
+      }
+
+      const domOffToggleBtn = t.closest('[data-dom-toggle-official-only]');
+      if (domOffToggleBtn && container.contains(domOffToggleBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const tblEl = domOffToggleBtn.closest('table');
+        const trEl = domOffToggleBtn.closest('tr.rrow');
+        requestToggleDomainOfficialOnly(
+          domOffToggleBtn.getAttribute('data-dom-toggle-official-only'),
+          domOffToggleBtn.getAttribute('data-dom-rid'),
+          {
+            rowCompany: domOffToggleBtn.getAttribute('data-dom-co') || (trEl && trEl.getAttribute('data-ind-row-co')) || '',
+            tableTitle: (tblEl && tblEl.getAttribute('data-ind-table-title')) || ''
+          }
+        );
+        return;
+      }
+
+      const openOffLensBtn = t.closest('[data-open-off-only-lens]');
+      if (openOffLensBtn && container.contains(openOffLensBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        STATE._tablesOfficialOnlyLensOpen = true;
+        STATE._offOnlyLensFilter = openOffLensBtn.getAttribute('data-off-lens-target') || 'all';
+        setView('tables');
+        return;
+      }
+
+      const toggleOffLensBtn = t.closest('[data-off-lens-toggle]');
+      if (toggleOffLensBtn && container.contains(toggleOffLensBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        STATE._tablesOfficialOnlyLensOpen = !STATE._tablesOfficialOnlyLensOpen;
+        if (!STATE._tablesOfficialOnlyLensOpen) STATE._offOnlyLensFilter = 'all';
+        renderApp();
+        return;
+      }
+
+      const offLensTblBtn = t.closest('[data-off-lens-tbl]');
+      if (offLensTblBtn && container.contains(offLensTblBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        STATE._offOnlyLensFilter = offLensTblBtn.getAttribute('data-off-lens-tbl') || 'all';
+        renderApp();
+        return;
+      }
+
+      const offLensRestoreBtn = t.closest('[data-off-lens-restore]');
+      if (offLensRestoreBtn && container.contains(offLensRestoreBtn)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const rid = offLensRestoreBtn.getAttribute('data-off-lens-restore') || '';
+        const kind = offLensRestoreBtn.getAttribute('data-off-lens-kind') || 'domain';
+        const tkey = offLensRestoreBtn.getAttribute('data-off-lens-tkey') || '';
+        const ind = offLensRestoreBtn.getAttribute('data-off-lens-ind') || '';
+        const co = offLensRestoreBtn.getAttribute('data-off-lens-co') || '';
+        if (kind === 'spine') {
+          requestToggleOfficialOnly(rid, tkey, { forceTarget: false });
+        } else {
+          requestToggleDomainOfficialOnly(tkey, rid, { forceTarget: false, ind, rowCompany: co });
+        }
+        return;
+      }
+
+      const offLensOpenTr = t.closest('[data-off-lens-open]');
+      if (offLensOpenTr && container.contains(offLensOpenTr) && !t.closest('button, a, input, select')) {
+        e.preventDefault();
+        e.stopPropagation();
+        const rid = offLensOpenTr.getAttribute('data-off-lens-open') || '';
+        const kind = offLensOpenTr.getAttribute('data-off-lens-kind') || 'domain';
+        const tkey = offLensOpenTr.getAttribute('data-off-lens-tkey') || '';
+        const ind = offLensOpenTr.getAttribute('data-off-lens-ind') || '';
+        const co = offLensOpenTr.getAttribute('data-off-lens-co') || '';
+        if (kind === 'spine') {
+          openRecordFromTableRow(tkey, rid, offLensOpenTr);
+        } else {
+          openIndustryDomainInspectorById(tkey, rid, { ind, rowCompany: co, tableTitle: _DOM_TBL_LABEL_MAP[tkey] || tkey });
+        }
         return;
       }
 
@@ -248514,6 +249921,8 @@
         isDemoScopeActive,
         isOfficialScopeActive,
         isOfficialRecord,
+        isExcludedFromAllBooks,
+        resolveDomainRowOfficialOnly,
         isDomainRowVisibleInOfficialBooks,
         canAccessTable,
         canViewView,
@@ -251971,10 +253380,19 @@
     isOfficialOnlyRecord: typeof isOfficialOnlyRecord === 'function' ? isOfficialOnlyRecord : null,
     isExcludedFromAllBooks: typeof isExcludedFromAllBooks === 'function' ? isExcludedFromAllBooks : null,
     hasMfgOfficialOnlyRows: typeof hasMfgOfficialOnlyRows === 'function' ? hasMfgOfficialOnlyRows : null,
+    hasAnyOfficialOnlyRows: typeof hasAnyOfficialOnlyRows === 'function' ? hasAnyOfficialOnlyRows : null,
     canToggleOfficialOnly: typeof canToggleOfficialOnly === 'function' ? canToggleOfficialOnly : null,
+    resolveDomainRowOfficialOnly: typeof resolveDomainRowOfficialOnly === 'function' ? resolveDomainRowOfficialOnly : null,
+    isDomainRowOfficialOnly: typeof isDomainRowOfficialOnly === 'function' ? isDomainRowOfficialOnly : null,
+    isExcludedDomainFromAllBooks: typeof isExcludedDomainFromAllBooks === 'function' ? isExcludedDomainFromAllBooks : null,
+    domainBookScopeValueFromRow: typeof domainBookScopeValueFromRow === 'function' ? domainBookScopeValueFromRow : null,
     findLinkedOfficialDealRows: typeof findLinkedOfficialDealRows === 'function' ? findLinkedOfficialDealRows : null,
+    findLinkedDomainOfficialRows: typeof findLinkedDomainOfficialRows === 'function' ? findLinkedDomainOfficialRows : null,
     applyOfficialOnlyBatch: typeof applyOfficialOnlyBatch === 'function' ? applyOfficialOnlyBatch : null,
+    applyDomainOfficialOnlyBatch: typeof applyDomainOfficialOnlyBatch === 'function' ? applyDomainOfficialOnlyBatch : null,
     requestToggleOfficialOnly: typeof requestToggleOfficialOnly === 'function' ? requestToggleOfficialOnly : null,
+    requestToggleDomainOfficialOnly: typeof requestToggleDomainOfficialOnly === 'function' ? requestToggleDomainOfficialOnly : null,
+    collectCrossTableOfficialOnlyEntries: typeof collectCrossTableOfficialOnlyEntries === 'function' ? collectCrossTableOfficialOnlyEntries : null,
     computeTillDaySeries: typeof computeTillDaySeries === 'function' ? computeTillDaySeries : null,
     buildTicketSerialAudit: typeof buildTicketSerialAudit === 'function' ? buildTicketSerialAudit : null,
     getOfficialManufacturingGlModel: typeof getOfficialManufacturingGlModel === 'function' ? getOfficialManufacturingGlModel : null,
@@ -252161,10 +253579,19 @@
     isOfficialOnlyRecord: typeof isOfficialOnlyRecord === 'function' ? isOfficialOnlyRecord : null,
     isExcludedFromAllBooks: typeof isExcludedFromAllBooks === 'function' ? isExcludedFromAllBooks : null,
     hasMfgOfficialOnlyRows: typeof hasMfgOfficialOnlyRows === 'function' ? hasMfgOfficialOnlyRows : null,
+    hasAnyOfficialOnlyRows: typeof hasAnyOfficialOnlyRows === 'function' ? hasAnyOfficialOnlyRows : null,
     canToggleOfficialOnly: typeof canToggleOfficialOnly === 'function' ? canToggleOfficialOnly : null,
+    resolveDomainRowOfficialOnly: typeof resolveDomainRowOfficialOnly === 'function' ? resolveDomainRowOfficialOnly : null,
+    isDomainRowOfficialOnly: typeof isDomainRowOfficialOnly === 'function' ? isDomainRowOfficialOnly : null,
+    isExcludedDomainFromAllBooks: typeof isExcludedDomainFromAllBooks === 'function' ? isExcludedDomainFromAllBooks : null,
+    domainBookScopeValueFromRow: typeof domainBookScopeValueFromRow === 'function' ? domainBookScopeValueFromRow : null,
     findLinkedOfficialDealRows: typeof findLinkedOfficialDealRows === 'function' ? findLinkedOfficialDealRows : null,
+    findLinkedDomainOfficialRows: typeof findLinkedDomainOfficialRows === 'function' ? findLinkedDomainOfficialRows : null,
     applyOfficialOnlyBatch: typeof applyOfficialOnlyBatch === 'function' ? applyOfficialOnlyBatch : null,
+    applyDomainOfficialOnlyBatch: typeof applyDomainOfficialOnlyBatch === 'function' ? applyDomainOfficialOnlyBatch : null,
     requestToggleOfficialOnly: typeof requestToggleOfficialOnly === 'function' ? requestToggleOfficialOnly : null,
+    requestToggleDomainOfficialOnly: typeof requestToggleDomainOfficialOnly === 'function' ? requestToggleDomainOfficialOnly : null,
+    collectCrossTableOfficialOnlyEntries: typeof collectCrossTableOfficialOnlyEntries === 'function' ? collectCrossTableOfficialOnlyEntries : null,
     computeTillDaySeries: typeof computeTillDaySeries === 'function' ? computeTillDaySeries : null,
     buildTicketSerialAudit: typeof buildTicketSerialAudit === 'function' ? buildTicketSerialAudit : null,
     getOfficialManufacturingGlModel: typeof getOfficialManufacturingGlModel === 'function' ? getOfficialManufacturingGlModel : null,
