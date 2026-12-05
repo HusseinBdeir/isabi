@@ -395,13 +395,29 @@ def run_tests(*, wait_only: bool = False) -> None:
                     "]\n",
                     encoding="utf-8",
                 )
-                _git(sg_site, "add", "build/sync_app.py")
+                # Since v19.6.525 the synced bundle ships minified JS and a split i18n.js (i18n_ar.js / i18n_fr.js);
+                # verify_mfg.mjs must test that bundle, while the seed gates must read isabi-app's source JS.
+                (sg_site / "app" / "js" / "app.js").write_bytes(
+                    b"/* isabi-sync sha256:00 */\nfunction normTicketNo(t){return t}function ticketExists(){}\n"
+                )
+                (sg_site / "app" / "js" / "i18n_ar.js").write_bytes(b"/* isabi-sync sha256:00 */\nregisterLocale('ar',{});\n")
+                (sg_app / "js" / "app.js").write_bytes(
+                    b"(function () {\n  function normTicketNo(t) {\n    return t;\n  }\n  function ticketExists() {}\n})();\n"
+                )
+                _git(sg_site, "add", "build/sync_app.py", "app/js/app.js", "app/js/i18n_ar.js")
                 _git(sg_site, "commit", "-q", "-m", "commit sync_app SEED_RELEASE_GATES")
                 sg_log = base / "sg_gate_calls.log"
                 (sg_app / "build" / "verify_public_names.py").write_text(
-                    "import json, os, pathlib, sys\n"
+                    "import hashlib, json, os, pathlib, sys\n"
                     "assert os.environ.get('ISABI_APP_SRC') == os.getcwd(), (os.environ.get('ISABI_APP_SRC'), os.getcwd())\n"
                     "assert 'ISABI_ROOT' not in os.environ and 'ISABI_NAMES_REQUIRE_REPO' not in os.environ\n"
+                    "src = pathlib.Path('js/app.js').read_text(encoding='utf-8')\n"
+                    "assert '\\n  function normTicketNo(' in src, 'seed gates must read isabi-app source js/app.js, not the minified bundle'\n"
+                    "assert not pathlib.Path('js/i18n_ar.js').exists(), 'bundle-only split locale file must be removed for seed gates'\n"
+                    "roster = pathlib.Path('js/local_dev_roster.js').read_text(encoding='utf-8')\n"
+                    "assert '__ISABI_LOCAL_DEV_USERS = [];' not in roster, 'dev roster must stay restored for seed gates'\n"
+                    "core_h = hashlib.sha256(pathlib.Path('js/seed_core.json').read_bytes()).hexdigest()[:10]\n"
+                    "assert core_h in pathlib.Path('js/seed_manifest.js').read_text(encoding='utf-8'), 'candidate manifest must stay staged'\n"
                     "core = json.loads(pathlib.Path('js/seed_core.json').read_text(encoding='utf-8'))\n"
                     "with open(os.environ['TEST_SG_LOG'], 'a', encoding='utf-8') as fh:\n"
                     "    fh.write(f'py:{core[\"rows\"]}\\n')\n"
@@ -439,9 +455,12 @@ def run_tests(*, wait_only: bool = False) -> None:
                 )
                 sg_suite_calls = 0
 
-                def sg_suite_pass(_cwd: Path) -> int:
+                def sg_suite_pass(cwd: Path) -> int:
                     nonlocal sg_suite_calls
                     sg_suite_calls += 1
+                    shipped = (cwd / "js" / "app.js").read_text(encoding="utf-8")
+                    assert shipped.startswith("/* isabi-sync sha256:"), "verify_mfg.mjs must test the shipped (synced) bundle"
+                    assert (cwd / "js" / "i18n_ar.js").is_file(), "verify_mfg.mjs must see the split locale files"
                     return 0
 
                 rdo._run_node_suite = sg_suite_pass
@@ -476,6 +495,7 @@ def run_tests(*, wait_only: bool = False) -> None:
                     assert rdo.head_sha() == sg_head_v2, "failing seed gate must abort BEFORE commit"
                     assert not _git(sg_site, "diff", "--cached", "--name-only"), "failing seed gate must leave index clean"
                     print("ok   seed release gates run inside isolated candidate sandbox, stamp-cache on pass, and abort before commit on fail")
+                    print("ok   verify_mfg.mjs tests the shipped minified bundle; seed gates read isabi-app source JS (split locale files dropped, candidate manifest + dev roster kept)")
                 finally:
                     os.environ.pop("TEST_SG_LOG", None)
 
