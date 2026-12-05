@@ -13,9 +13,10 @@ Fakes wrangler (no network, no Cloudflare calls) and checks:
 Usage: python build/verify_deploy_retry.py
 """
 import os
+import pathlib
 import subprocess
 import sys
-import pathlib
+import urllib.parse
 
 for _s in (sys.stdout, sys.stderr):
     try:
@@ -120,6 +121,77 @@ try:
     f = use(Fake({"d1 execute isabi-ledger": [(1, "", "✘ [ERROR] D1_ERROR: Network connection lost."), OK]}))
     r = dc.run_wrangler(["d1", "execute", "isabi-ledger", "--remote", "--json", "--command=SELECT 1"], ENV, check=False)
     check(r.returncode == 0 and len(f.calls) == 2, "D1 'Network connection lost' on a read-only SELECT is retried", str(f.calls))
+
+    # 2c. Upload timeouts and generic 'Failed to upload files' wrapper from wrangler pages deploy
+    old_node_opts = os.environ.get("NODE_OPTIONS")
+    try:
+        os.environ["NODE_OPTIONS"] = "--max-old-space-size=4096"
+        built_env = dc.build_env()
+        node_opts_val = built_env.get("NODE_OPTIONS", "")
+        decoded_opts = urllib.parse.unquote(node_opts_val)
+        check(
+            "--dns-result-order=ipv4first" in node_opts_val
+            and "--no-network-family-autoselection" in node_opts_val
+            and "--max-old-space-size=4096" in node_opts_val
+            and "undici.globalDispatcher" in decoded_opts
+            and "headersTimeout:180000" in decoded_opts
+            and "bodyTimeout:300000" in decoded_opts,
+            "build_env preserves existing NODE_OPTIONS and sets IPv4-first + 180s/300s Undici upload timeouts",
+            node_opts_val,
+        )
+    finally:
+        if old_node_opts is None:
+            os.environ.pop("NODE_OPTIONS", None)
+        else:
+            os.environ["NODE_OPTIONS"] = old_node_opts
+
+    upload_drop = (
+        1,
+        "Uploading... (72/103)",
+        'X [ERROR] Failed to upload files. Please try again. Error: {})\n\n🪵  Logs were written to "C:\\Users\\x\\wrangler.log"',
+    )
+    upload_cp = subprocess.CompletedProcess([], *upload_drop)
+    check(dc.wrangler_failure_is_transient(upload_cp), "'Failed to upload files' from pages deploy is treated as transient")
+    check(
+        "Failed to upload files. Please try again. Error: {})" in dc.wrangler_failure_reason(upload_cp),
+        "Retry notice extracts 'Failed to upload files' line and skips upload progress/log footer",
+        dc.wrangler_failure_reason(upload_cp),
+    )
+    f = use(Fake({"pages deploy": [upload_drop, upload_drop, OK]}))
+    r = dc.run_wrangler(["pages", "deploy", "x", "--project-name=isabi-systems"], ENV, check=True)
+    check(r.returncode == 0 and f.count("pages deploy") == 3, "pages deploy retries after 'Failed to upload files' drops", str(f.calls))
+    check(sleeps == [10.0, 30.0], "Upload-drop retries back off 10 s then 30 s", str(sleeps))
+
+    auth_upload_err = subprocess.CompletedProcess([], 1, "", "X [ERROR] Failed to upload files: Authentication error [code: 10000]")
+    check(not dc.wrangler_failure_is_transient(auth_upload_err), "Authentication error inside 'Failed to upload files' is not retried")
+
+    api_upload_err = subprocess.CompletedProcess(
+        [], 1, "",
+        'X [ERROR] Failed to upload files. Please try again. Error: {"name":"APIError","text":"Request entity too large [code: 8000123]"}'
+    )
+    check(not dc.wrangler_failure_is_transient(api_upload_err), "Non-transient APIError JSON inside 'Failed to upload files' is not retried")
+
+    # Wall-clock retry budget stops retries cleanly before overrun
+    old_monotonic = dc.time.monotonic
+    old_once = dc._run_wrangler_once
+    tick = [0.0]
+    dc.time.monotonic = lambda: tick[0]
+    try:
+        f_b = Fake({"pages deploy": [upload_drop]})
+        dc._run_wrangler_once = lambda cmd, env, input_text: (tick.__setitem__(0, tick[0] + 800.0) or f_b(cmd, env, input_text))
+        raised_b = False
+        try:
+            dc.run_wrangler(["pages", "deploy", "x"], ENV, check=True)
+        except subprocess.CalledProcessError:
+            raised_b = True
+        check(raised_b and f_b.count("pages deploy") == 2, "Wall-clock retry budget stops after 1 retry (2 attempts total) when elapsed+delay > 1500s", str(f_b.count("pages deploy")))
+    finally:
+        dc.time.monotonic = old_monotonic
+        dc._run_wrangler_once = old_once
+
+    f = use(Fake({"d1 execute isabi-ledger": [upload_drop, OK]}))
+    r = dc.run_wrangler(["d1", "execute", "isabi-ledger", "--remote", "--file=x.sql"], ENV, check=False)
+    check(r.returncode == 1 and len(f.calls) == 1, "D1 --file write is still never retried even with 'Failed to upload files' stderr", str(f.calls))
 
     # 3. Retry budget, then check=True raises
     f = use(Fake({"pages deploy": [E503]}))

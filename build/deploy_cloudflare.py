@@ -88,7 +88,7 @@ def build_env() -> dict:
         'fetch("http://127.0.0.1:1",{signal:AbortSignal.abort()}).catch(()=>{});'
         'const s1=Symbol.for("undici.globalDispatcher.1"),s2=Symbol.for("undici.globalDispatcher.2"),'
         'A=globalThis[s1]&&globalThis[s1].constructor;'
-        'if(A){const a=new A({connect:{timeout:60000,autoSelectFamily:false},headersTimeout:60000,bodyTimeout:120000});'
+        'if(A){const a=new A({connect:{timeout:60000,autoSelectFamily:false},headersTimeout:180000,bodyTimeout:300000});'
         'globalThis[s1]=a;globalThis[s2]=a;}'
     )
     undici_uri = "data:text/javascript," + urllib.parse.quote(undici_js, safe="")
@@ -164,10 +164,22 @@ WRANGLER_TRANSIENT_RE = re.compile(
     r"|no healthy upstream|unknown internal error|internal server error|service unavailable|bad gateway"
     r"|gateway time-?out|temporarily unavailable|too many requests|rate limit"
     r"|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|UND_ERR_\w+|socket hang up|fetch failed|getaddrinfo|network error"
-    r"|network connection lost|request timed out|timed out",
+    r"|network connection lost|request timed out|timed out|failed to upload files\.[^\n]{0,120}?error:\s*\{\}\)",
     re.I,
 )
 WRANGLER_RETRY_DELAYS_S: tuple[float, ...] = (10.0, 30.0, 60.0)
+WRANGLER_RETRY_BUDGET_S: float = 1500.0
+
+
+def wrangler_retry_budget_s() -> float:
+    """Total wall-clock budget for run_wrangler retries so slow 180s attempts never overrun release_batch's 2400s step cap."""
+    raw = str(os.environ.get("ISABI_WRANGLER_RETRY_BUDGET_S", "")).strip()
+    if not raw:
+        return WRANGLER_RETRY_BUDGET_S
+    try:
+        return max(0.0, min(3600.0, float(raw)))
+    except ValueError:
+        return WRANGLER_RETRY_BUDGET_S
 
 
 def wrangler_retry_delays() -> tuple[float, ...]:
@@ -253,9 +265,16 @@ def run_wrangler(args: list[str], env: dict, input_text: str | None = None, chec
     cmd = [wrangler_bin(env)] + args
     may_retry = wrangler_is_idempotent(args) if retry is None else bool(retry)
     delays = wrangler_retry_delays() if may_retry else ()
+    t0 = time.monotonic()
+    budget_s = wrangler_retry_budget_s()
     r = _run_wrangler_once(cmd, env, input_text)
     for i, delay in enumerate(delays, start=1):
         if r.returncode == 0 or not wrangler_failure_is_transient(r):
+            break
+        elapsed = max(0.0, time.monotonic() - t0)
+        if elapsed + delay > budget_s:
+            reason = wrangler_failure_reason(r)
+            print(f"WARN: Cloudflare retry budget ({budget_s:.0f}s) exhausted after {elapsed:.0f}s for `wrangler {' '.join(args[:3])}` ({reason}); stopping retries.")
             break
         reason = wrangler_failure_reason(r)
         print(f"WARN: Cloudflare looks unavailable for `wrangler {' '.join(args[:3])}` ({reason}); retry {i}/{len(delays)} in {delay:.0f}s...")
