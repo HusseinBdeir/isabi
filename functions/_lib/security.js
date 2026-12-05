@@ -280,6 +280,103 @@ export function clearSessionCookie(isSecure = true) {
   return `isabi_edge_sess=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${sec}`;
 }
 
+export const ISABI_BROWSER_TRUST_COOKIE = 'isabi_browser_trust';
+const BROWSER_TRUST_TTL_SEC = 60 * 60 * 24 * 365;
+
+function toBase64UrlBytes(bytes) {
+  let bin = '';
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64UrlStr(str) {
+  const pad = str.length % 4 ? '='.repeat(4 - (str.length % 4)) : '';
+  const b64 = String(str).replace(/-/g, '+').replace(/_/g, '/') + pad;
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function isProductionTrustHost(request) {
+  if (!request) return false;
+  try {
+    const u = new URL(request.url);
+    const host = String(u.hostname || '').toLowerCase();
+    return host === 'isabisystems.com' || host.endsWith('.isabisystems.com') || host.endsWith('.isabi-systems.pages.dev');
+  } catch {
+    return false;
+  }
+}
+
+export async function signBrowserTrustToken(env, ttlSeconds = BROWSER_TRUST_TTL_SEC) {
+  const secret = resolveEdgeJwtSecret(env);
+  if (!secret) throw new Error('Edge JWT secret not configured');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = { v: 1, kind: 'browser_trust', iat: nowSec, exp: nowSec + Number(ttlSeconds || BROWSER_TRUST_TTL_SEC) };
+  const bodyB64 = toBase64UrlBytes(new TextEncoder().encode(JSON.stringify(payload)));
+  const key = await getHmacKey('isabi-browser-trust-v1:' + secret);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(bodyB64));
+  return `${bodyB64}.${toBase64UrlBytes(sig)}`;
+}
+
+export async function verifyBrowserTrustCookie(request, env) {
+  if (!request) return false;
+  try {
+    const cookies = parseCookieHeader(request.headers.get('Cookie') || '');
+    const tok = String(cookies[ISABI_BROWSER_TRUST_COOKIE] || '').trim();
+    if (!tok || tok.indexOf('.') < 1) return false;
+    const parts = tok.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return false;
+    const secret = resolveEdgeJwtSecret(env);
+    if (!secret) return false;
+    const key = await getHmacKey('isabi-browser-trust-v1:' + secret);
+    const expectedSig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(parts[0])));
+    const gotSig = fromBase64UrlStr(parts[1]);
+    if (gotSig.length !== expectedSig.length) return false;
+    let diff = 0;
+    for (let i = 0; i < expectedSig.length; i++) diff |= (expectedSig[i] ^ gotSig[i]);
+    if (diff !== 0) return false;
+    const payload = JSON.parse(new TextDecoder().decode(fromBase64UrlStr(parts[0])));
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!payload || payload.kind !== 'browser_trust' || !payload.exp || Number(payload.exp) <= nowSec) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function buildBrowserTrustSetCookie(token, isSecure = true, maxAgeSec = BROWSER_TRUST_TTL_SEC) {
+  const sec = isSecure ? '; Secure' : '';
+  return `${ISABI_BROWSER_TRUST_COOKIE}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax${sec}`;
+}
+
+export function isBrowserTrustExemptRequest(request) {
+  if (!request) return false;
+  const ua = String(request.headers.get('User-Agent') || '');
+  if (/ISABIKiosk\//i.test(ua)) return true;
+  const authHdr = String(request.headers.get('Authorization') || '');
+  const customHdr = String(request.headers.get('X-ISABI-Session') || '');
+  const buildTicket = String(request.headers.get('X-ISABI-Build-Ticket') || '');
+  if (authHdr.startsWith('Bearer ') || customHdr.trim() || buildTicket.trim()) return true;
+  return false;
+}
+
+export async function isBrowserTrustRequired(request, env) {
+  if (isBrowserTrustExemptRequest(request)) return false;
+  if (isProductionTrustHost(request)) return true;
+  try {
+    if (env && env.DB) {
+      const row = await env.DB.prepare('SELECT 1 AS ok FROM user_totp LIMIT 1').first();
+      return Boolean(row && row.ok);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function parseAllowedCompanies(companiesStr) {
   const raw = String(companiesStr || '').trim();
   if (!raw) return [];
@@ -720,7 +817,8 @@ const BUILD_TICKET_ROUTES = Object.freeze({
   '/source_behind': Object.freeze(['GET', 'POST']),
   '/changed_entries': Object.freeze(['GET', 'POST']),
   '/row_store': Object.freeze(['GET', 'POST']),
-  '/day-close-push': Object.freeze(['POST'])
+  '/day-close-push': Object.freeze(['POST']),
+  '/auth/totp': Object.freeze(['POST'])
 });
 
 export function isBuildTicketRoute(subPath, method) {

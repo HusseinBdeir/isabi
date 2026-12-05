@@ -26,6 +26,7 @@ import {
   getSessionWritePerms,
   hashClientIp,
   hashSeatPin,
+  isBrowserTrustRequired,
   isHashedPin,
   isOwnerOrFullGroupSession,
   isWeakPin,
@@ -34,6 +35,7 @@ import {
   parseAllowedCompanies,
   signEdgeSession,
   verifyActiveEdgeSession,
+  verifyBrowserTrustCookie,
   verifyDriverGateToken,
   verifySeatPin,
   isSeatPreviewSessionRow,
@@ -1455,6 +1457,15 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
   const ipHash = await hashClientIp(request);
   const isStepUp = Boolean(body && body.step_up === true);
   const isVerifyOnly = Boolean((body && body.verify_only === true) || isStepUp);
+  if (!isVerifyOnly && !isStepUp && method !== 'Owner Impersonation') {
+    if ((await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
+      return jsonResponse({
+        ok: false,
+        browser_trust_required: true,
+        error: 'First-time Authenticator verification is required on this browser.'
+      }, 403);
+    }
+  }
   let callerSess = null;
   if (isVerifyOnly || isStepUp || method === 'Owner Impersonation') {
     callerSess = verifiedCallerSession !== undefined
@@ -11156,9 +11167,11 @@ export function isKioskOwnedDoc(docKey) {
   return k === 'kiosk_station_keys' || k === 'kiosk_station_auth' || k === 'pos_revenue_posting' || k.startsWith('kiosk_key_seen:');
 }
 
-export async function handleAuthMe(env, session, url = null) {
+export async function handleAuthMe(env, session, url = null, request = null) {
+  const trustRequired = request ? await isBrowserTrustRequired(request, env) : false;
+  const trusted = trustRequired ? await verifyBrowserTrustCookie(request, env) : true;
   if (!session || !env || !env.DB) {
-    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null });
+    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted });
   }
   // A session opened by an Owner's seat preview is reported as such, and only to an app that asks with
   // `?pv=1` (it knows never to resume one on a fresh start). An app version from before that rule asks
@@ -11173,10 +11186,10 @@ export async function handleAuthMe(env, session, url = null) {
   } catch (_) {
     // The kind of session could not be read: say there is none to resume, never take a preview for an
     // ordinary sign-in.
-    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null });
+    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted });
   }
   if (impersonated && !(url && url.searchParams && url.searchParams.get('pv') === '1')) {
-    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null });
+    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted });
   }
   let userOut = null;
   try {
@@ -11186,7 +11199,7 @@ export async function handleAuthMe(env, session, url = null) {
       ? await env.DB.prepare('SELECT * FROM users WHERE id = ?1 LIMIT 1').bind(uid).first()
       : (em ? await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(em).first() : null);
     if (!row || String(row.status || '') === 'Suspended') {
-      return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null });
+      return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted });
     }
     userOut = hydrateUserRow(row, true, false);
     if (userOut) {
@@ -11194,7 +11207,7 @@ export async function handleAuthMe(env, session, url = null) {
       await attachUserTotpMeta(env.DB, [userOut], session);
     }
   } catch (_) {}
-  return jsonResponse({ ok: true, edge: true, authenticated: true, impersonated, session, user: userOut });
+  return jsonResponse({ ok: true, edge: true, authenticated: true, impersonated, session, user: userOut, browser_trust_required: trustRequired, browser_trusted: trusted });
 }
 
 function pickSyncBase(dbr, pr) {

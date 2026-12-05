@@ -61,11 +61,13 @@ import {
   checkD1RateLimit,
   extractRequestSession,
   hashClientIp,
+  isBrowserTrustRequired,
   isOwnerOrFullGroupSession,
   isSameOriginBrowserRequest,
   jsonResponse,
   redeemBuildTicket,
-  verifyActiveEdgeSession
+  verifyActiveEdgeSession,
+  verifyBrowserTrustCookie
 } from '../../_lib/security.js';
 
 const DEMO_EMPTY_GET_ROUTES = new Set([
@@ -200,6 +202,11 @@ async function routeAppApi(context) {
     // Build scripts only (security.js, Build tickets): null for every other request, route or header.
     session = await redeemBuildTicket(request, env, subPath);
   }
+  if (session && !session.build_ticket && subPath !== '/auth/logout') {
+    if ((await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
+      session = null;
+    }
+  }
 
   if (subPath === '/status' || subPath === '/health') {
     return handleStatus(env, session);
@@ -278,7 +285,7 @@ async function routeAppApi(context) {
     return handleAuthLogout(request, env, session || rawSession);
   }
   if (subPath === '/auth/me' && request.method === 'GET') {
-    return handleAuthMe(env, session, url);
+    return handleAuthMe(env, session, url, request);
   }
   if (subPath === '/phone-scan') {
     return handlePhoneScan(request, env, url, body, session);
