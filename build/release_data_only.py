@@ -486,48 +486,101 @@ def _build_candidate_manifest_and_index(hm: dict, core: bytes, recs: bytes, core
     return new_m, man_bytes, idx_bytes, snap_gen
 
 
-# Staged by the data-only sandbox itself; never replaced when the seed gates get isabi-app's source JS back.
+# Source JS for the seed release gates (top-up of 2026-12-06).
+# Since v19.6.525 sync_app.py ships app/js/*.js minified, each file headed `/* isabi-sync sha256:<hex> */`, and splits
+# i18n.js into i18n.js + i18n_ar.js + i18n_fr.js, so after the isabi/app overlay the sandbox holds the shipped bundle.
+# verify_mfg.mjs keeps testing that bundle. The seed release gates are written for the isabi-app source tree
+# (sync_app.py runs them there) and several lift functions out of js/app.js by its source layout: verify_near_copy.mjs
+# looks for `\n  function normTicketNo(` and stopped the first data-only top-up after the minify change. So the
+# sandbox gets isabi-app's own js/**/*.js back before those gates, from the commit the suite stamp records, and only
+# once every shipped file is shown to come from that source (its sync header, or a verbatim copy from an older shell).
+# Staged by the sandbox itself, never compared or replaced: the candidate manifest and the dev roster.
 _SEED_GATE_KEEP_JS = frozenset({"js/seed_manifest.js", "js/local_dev_roster.js"})
+# Shipped files built from js/i18n.js when sync_app.py splits it.
+_SPLIT_LOCALE_JS = frozenset({"js/i18n_ar.js", "js/i18n_fr.js"})
 
 
-def _restore_app_source_js(suite_dir: Path) -> tuple[int, int]:
-    """Give the seed release gates isabi-app HEAD's own js/**/*.js (top-up of 2026-12-06).
-
-    Since v19.6.525 sync_app.py ships app/js/*.js minified and splits i18n.js into i18n.js + i18n_ar.js +
-    i18n_fr.js, so after the isabi/app overlay the sandbox holds the shipped bundle. That is what verify_mfg.mjs
-    should test, but the seed release gates are written for the isabi-app source tree (sync_app.py runs them
-    there) and several lift functions out of js/app.js by its source layout: verify_near_copy.mjs looks for
-    `\\n  function normTicketNo(` and stopped the first data-only top-up after the minify change.
-    Every *.js under js/ is put back from isabi-app HEAD and any *.js the bundle added that HEAD does not hold
-    (the split locale files) is removed, except the candidate seed_manifest.js and the dev roster, which stay as
-    staged. Seed JSON and every other file are left alone. Returns (restored, removed)."""
-    arc = git(["archive", "--format=tar", "HEAD", "--", "js"], cwd=ISABI_APP, text=False, check=True).stdout
-    src_root = Path(tempfile.mkdtemp(prefix="isabi-dataonly-js-"))
-    try:
-        _extract_tar_bytes(arc, src_root)
-        head_js: dict[str, Path] = {}
-        if (src_root / "js").is_dir():
-            for p in (src_root / "js").rglob("*.js"):
-                if p.is_file():
-                    head_js[p.relative_to(src_root).as_posix()] = p
-        restored = removed = 0
-        js_dir = suite_dir / "js"
-        if js_dir.is_dir():
-            for p in sorted(js_dir.rglob("*.js")):
-                rel = p.relative_to(suite_dir).as_posix()
-                if p.is_file() and rel not in head_js and rel not in _SEED_GATE_KEEP_JS:
-                    p.unlink()
-                    removed += 1
-        for rel, src_p in sorted(head_js.items()):
-            if rel in _SEED_GATE_KEEP_JS:
+def _app_source_js(app_sha: str) -> dict[str, bytes]:
+    """isabi-app's js/**/*.js at `app_sha`, read into memory (no second copy of anything on disk)."""
+    arc = git(["archive", "--format=tar", app_sha, "--", "js/*.js"], cwd=ISABI_APP, text=False, check=True).stdout
+    out: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(arc), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk():
+                raise SystemExit(f"ABORT: link entry not allowed in git archive: {member.name!r}")
+            if not member.isfile():
                 continue
-            dst = suite_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src_p, dst)
-            restored += 1
-        return restored, removed
-    finally:
-        shutil.rmtree(src_root, ignore_errors=True)
+            name = member.name or ""
+            while name.startswith("./"):
+                name = name[2:]
+            parts = name.split("/")
+            if ("\\" in name or ":" in name or name.startswith("/") or ".." in parts or "" in parts
+                    or parts[0] != "js" or not name.endswith(".js")):
+                raise SystemExit(f"ABORT: unexpected path in isabi-app js archive: {member.name!r}")
+            fh = tf.extractfile(member)
+            out[name] = fh.read() if fh is not None else b""
+    return out
+
+
+def _check_bundle_from_app_source(suite_dir: Path, src_js: dict[str, bytes], app_sha: str) -> None:
+    """Stop unless every shipped app/js file in the sandbox was built from `src_js`, and nothing in `src_js` is
+    missing from the bundle: otherwise the seed gates would pass code that is not live."""
+    import sync_app  # same build folder; the one definition of the shipped-file header
+
+    js_dir = suite_dir / "js"
+    split = (js_dir / "i18n_ar.js").is_file()
+    shipped: dict[str, Path] = {}
+    if js_dir.is_dir():
+        for p in js_dir.rglob("*.js"):
+            if p.is_file():
+                shipped[p.relative_to(suite_dir).as_posix()] = p
+    bad: list[str] = []
+    for rel, p in sorted(shipped.items()):
+        if rel in _SEED_GATE_KEEP_JS:
+            continue
+        src = src_js.get("js/i18n.js" if rel in _SPLIT_LOCALE_JS else rel)
+        if src is None:
+            bad.append(f"{rel} (shipped, not in isabi-app)")
+            continue
+        body = p.read_bytes()
+        if body == src:
+            continue
+        if not body.startswith(sync_app.expected_synced_js_header(rel, src, split_i18n=split)):
+            bad.append(f"{rel} (shipped from other source)")
+    for rel in sorted(set(src_js) - set(shipped) - _SEED_GATE_KEEP_JS):
+        bad.append(f"{rel} (in isabi-app, not shipped)")
+    if bad:
+        more = f" (+{len(bad) - 12} more)" if len(bad) > 12 else ""
+        raise SystemExit(
+            f"ABORT: isabi-app {app_sha[:10]} is not the source of the shipped app/js bundle, so the seed release "
+            f"gates would test code that is not live. Release or align isabi-app first. Differs: "
+            + ", ".join(bad[:12]) + more
+        )
+
+
+def _restore_app_source_js(suite_dir: Path, src_js: dict[str, bytes]) -> tuple[int, int]:
+    """Put isabi-app's source js/**/*.js over the shipped bundle and remove bundle-only *.js (the split locale
+    files), keeping the candidate seed_manifest.js and the dev roster as staged. Seed JSON and every other file
+    are left alone. Returns (restored, removed)."""
+    suite_res = suite_dir.resolve()
+    restored = removed = 0
+    js_dir = suite_dir / "js"
+    if js_dir.is_dir():
+        for p in sorted(js_dir.rglob("*.js")):
+            rel = p.relative_to(suite_dir).as_posix()
+            if p.is_file() and rel not in src_js and rel not in _SEED_GATE_KEEP_JS:
+                p.unlink()
+                removed += 1
+    for rel, data in sorted(src_js.items()):
+        if rel in _SEED_GATE_KEEP_JS:
+            continue
+        dst = (suite_dir / rel).resolve()
+        if not dst.is_relative_to(suite_res):
+            raise SystemExit(f"ABORT: path escapes suite sandbox: {rel!r}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+        restored += 1
+    return restored, removed
 
 
 def run_desktop_suite_against_new_seed(skip_suite: bool = False) -> None:
@@ -549,11 +602,14 @@ def run_desktop_suite_against_new_seed(skip_suite: bool = False) -> None:
             print(f"[data-only] Desktop suite already passed for candidate seed {core_h}/{recs_h}; reusing stamp.")
             return
     _, man_bytes, idx_bytes, _ = _build_candidate_manifest_and_index(hm, core, recs, core_h, recs_h)
+    # Build from the commits the stamp records, never a HEAD read again later: a commit landing in either repo
+    # while the suite runs (minutes) must not change what the seed gates test.
+    app_sha, site_sha = expected["isabiAppHead"], expected["isabiHead"]
     tmp_dir = Path(tempfile.mkdtemp(prefix="isabi-dataonly-suite-"))
     try:
-        app_arc = git(["archive", "--format=tar", "HEAD"], cwd=ISABI_APP, text=False, check=True).stdout
+        app_arc = git(["archive", "--format=tar", app_sha], cwd=ISABI_APP, text=False, check=True).stdout
         _extract_tar_bytes(app_arc, tmp_dir)
-        site_res = git(["archive", "--format=tar", "HEAD", "--", "app"], cwd=ISABI, text=False, check=False)
+        site_res = git(["archive", "--format=tar", site_sha, "--", "app"], cwd=ISABI, text=False, check=False)
         if site_res.returncode == 0 and site_res.stdout:
             _extract_tar_bytes(site_res.stdout, tmp_dir, strip_prefix="app/")
         # isabi/app/js/local_dev_roster.js is intentionally emptied (`[]`) by sync_app.py for public deploys;
@@ -563,7 +619,7 @@ def run_desktop_suite_against_new_seed(skip_suite: bool = False) -> None:
             (tmp_dir / "js").mkdir(parents=True, exist_ok=True)
             shutil.copy2(local_roster, tmp_dir / "js" / "local_dev_roster.js")
         else:
-            head_roster = git(["cat-file", "blob", "HEAD:js/local_dev_roster.js"], cwd=ISABI_APP, text=False, check=False)
+            head_roster = git(["cat-file", "blob", f"{app_sha}:js/local_dev_roster.js"], cwd=ISABI_APP, text=False, check=False)
             if head_roster.returncode == 0 and head_roster.stdout:
                 (tmp_dir / "js").mkdir(parents=True, exist_ok=True)
                 (tmp_dir / "js" / "local_dev_roster.js").write_bytes(head_roster.stdout)
@@ -578,11 +634,13 @@ def run_desktop_suite_against_new_seed(skip_suite: bool = False) -> None:
                 shutil.copy2(seed_p, tmp_dir / "js" / seed_p.name)
         (tmp_dir / "js" / "seed_manifest.js").write_bytes(man_bytes)
         (tmp_dir / "index.html").write_bytes(idx_bytes)
+        src_js = _app_source_js(app_sha)
+        _check_bundle_from_app_source(tmp_dir, src_js, app_sha)
         print(f"[data-only] Running desktop suite (node build/verify_mfg.mjs) against candidate seed {core_h}/{recs_h}...", flush=True)
         rc = _run_node_suite(tmp_dir)
         if rc != 0:
             raise SystemExit(f"ABORT: desktop suite (node build/verify_mfg.mjs) failed with exit {rc} against candidate seed {core_h}/{recs_h}")
-        restored, removed = _restore_app_source_js(tmp_dir)
+        restored, removed = _restore_app_source_js(tmp_dir, src_js)
         print(
             f"[data-only] Seed release gates read isabi-app source JS ({restored} file(s) restored over the "
             f"shipped bundle, {removed} bundle-only file(s) removed).",

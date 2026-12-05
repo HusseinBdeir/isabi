@@ -395,16 +395,22 @@ def run_tests(*, wait_only: bool = False) -> None:
                     "]\n",
                     encoding="utf-8",
                 )
-                # Since v19.6.525 the synced bundle ships minified JS and a split i18n.js (i18n_ar.js / i18n_fr.js);
-                # verify_mfg.mjs must test that bundle, while the seed gates must read isabi-app's source JS.
+                # Since v19.6.525 the synced bundle ships minified JS (sync header + body) and a split i18n.js
+                # (i18n_ar.js / i18n_fr.js); verify_mfg.mjs must test that bundle, the seed gates isabi-app's source JS.
+                sg_app_src = b"(function () {\n  function normTicketNo(t) {\n    return t;\n  }\n  function ticketExists() {}\n})();\n"
+                sg_i18n_src = b"(function () {\n  const DICT = {\n    en: {},\n    ar: {},\n    fr: {}\n  };\n})();\n"
+                hdr = sa.expected_synced_js_header
+                (sg_app / "js" / "app.js").write_bytes(sg_app_src)
+                (sg_app / "js" / "i18n.js").write_bytes(sg_i18n_src)
                 (sg_site / "app" / "js" / "app.js").write_bytes(
-                    b"/* isabi-sync sha256:00 */\nfunction normTicketNo(t){return t}function ticketExists(){}\n"
+                    hdr("js/app.js", sg_app_src) + b"function normTicketNo(t){return t}function ticketExists(){}\n"
                 )
-                (sg_site / "app" / "js" / "i18n_ar.js").write_bytes(b"/* isabi-sync sha256:00 */\nregisterLocale('ar',{});\n")
-                (sg_app / "js" / "app.js").write_bytes(
-                    b"(function () {\n  function normTicketNo(t) {\n    return t;\n  }\n  function ticketExists() {}\n})();\n"
+                (sg_site / "app" / "js" / "i18n.js").write_bytes(
+                    hdr("js/i18n.js", sg_i18n_src, split_i18n=True) + b"const DICT={en:{}};\n"
                 )
-                _git(sg_site, "add", "build/sync_app.py", "app/js/app.js", "app/js/i18n_ar.js")
+                (sg_site / "app" / "js" / "i18n_ar.js").write_bytes(hdr("js/i18n_ar.js", sg_i18n_src) + b"registerLocale('ar',{});\n")
+                (sg_site / "app" / "js" / "i18n_fr.js").write_bytes(hdr("js/i18n_fr.js", sg_i18n_src) + b"registerLocale('fr',{});\n")
+                _git(sg_site, "add", "build/sync_app.py", "app/js")
                 _git(sg_site, "commit", "-q", "-m", "commit sync_app SEED_RELEASE_GATES")
                 sg_log = base / "sg_gate_calls.log"
                 (sg_app / "build" / "verify_public_names.py").write_text(
@@ -413,9 +419,11 @@ def run_tests(*, wait_only: bool = False) -> None:
                     "assert 'ISABI_ROOT' not in os.environ and 'ISABI_NAMES_REQUIRE_REPO' not in os.environ\n"
                     "src = pathlib.Path('js/app.js').read_text(encoding='utf-8')\n"
                     "assert '\\n  function normTicketNo(' in src, 'seed gates must read isabi-app source js/app.js, not the minified bundle'\n"
-                    "assert not pathlib.Path('js/i18n_ar.js').exists(), 'bundle-only split locale file must be removed for seed gates'\n"
+                    "assert 'WT-ONLY' not in src, 'seed gates must read the committed source, not the isabi-app working tree'\n"
+                    "assert 'const DICT = {' in pathlib.Path('js/i18n.js').read_text(encoding='utf-8'), 'seed gates must read source i18n.js'\n"
+                    "assert not pathlib.Path('js/i18n_ar.js').exists() and not pathlib.Path('js/i18n_fr.js').exists(), 'bundle-only split locale files must be removed for seed gates'\n"
                     "roster = pathlib.Path('js/local_dev_roster.js').read_text(encoding='utf-8')\n"
-                    "assert '__ISABI_LOCAL_DEV_USERS = [];' not in roster, 'dev roster must stay restored for seed gates'\n"
+                    "assert 'wt-only-roster-marker' in roster, 'the staged working-tree dev roster must survive the source restore'\n"
                     "core_h = hashlib.sha256(pathlib.Path('js/seed_core.json').read_bytes()).hexdigest()[:10]\n"
                     "assert core_h in pathlib.Path('js/seed_manifest.js').read_text(encoding='utf-8'), 'candidate manifest must stay staged'\n"
                     "core = json.loads(pathlib.Path('js/seed_core.json').read_text(encoding='utf-8'))\n"
@@ -441,6 +449,12 @@ def run_tests(*, wait_only: bool = False) -> None:
                 sg_r2 = json.dumps({"sales_tickets": [{"id": "s1"}, {"id": "s2"}]}).encode("utf-8")
                 (sg_app / "js" / "seed_core.json").write_bytes(sg_c2)
                 (sg_app / "js" / "seed_records.json").write_bytes(sg_r2)
+                # Working-tree-only edits in isabi-app: the dev roster is staged from the working tree on purpose,
+                # while app.js must come from the commit the stamp records, never from the working tree.
+                (sg_app / "js" / "local_dev_roster.js").write_bytes(
+                    b'window.__ISABI_LOCAL_DEV_USERS = [{"email":"wt-only-roster-marker@isabi.invalid"}];\n'
+                )
+                (sg_app / "js" / "app.js").write_bytes(b"// WT-ONLY\n")
 
                 rdo.ISABI = sg_site
                 rdo.ISABI_APP = sg_app
@@ -495,7 +509,30 @@ def run_tests(*, wait_only: bool = False) -> None:
                     assert rdo.head_sha() == sg_head_v2, "failing seed gate must abort BEFORE commit"
                     assert not _git(sg_site, "diff", "--cached", "--name-only"), "failing seed gate must leave index clean"
                     print("ok   seed release gates run inside isolated candidate sandbox, stamp-cache on pass, and abort before commit on fail")
-                    print("ok   verify_mfg.mjs tests the shipped minified bundle; seed gates read isabi-app source JS (split locale files dropped, candidate manifest + dev roster kept)")
+                    print("ok   verify_mfg.mjs tests the shipped minified bundle; seed gates read isabi-app committed source JS (split locale files dropped, candidate manifest + working-tree dev roster kept)")
+
+                    # isabi-app source that is not the shipped bundle (a JS commit not yet released): stop before the
+                    # suite, run no seed gate, commit nothing.
+                    (sg_app / "js" / "app.js").write_bytes(sg_app_src.replace(b"return t;", b"return String(t);"))
+                    _git(sg_app, "add", "js/app.js")
+                    _git(sg_app, "commit", "-q", "-m", "unreleased js change")
+                    sg_c3 = json.dumps({"generated_at": "2026-11-20T11:00:00Z", "rows": 3}).encode("utf-8")
+                    (sg_app / "js" / "seed_core.json").write_bytes(sg_c3)
+                    sg_mismatch = ""
+                    try:
+                        rdo.stage_commit("topup sg unreleased js")
+                    except SystemExit as exc:
+                        sg_mismatch = str(exc)
+                    assert "is not the source of the shipped app/js bundle" in sg_mismatch, sg_mismatch
+                    assert "js/app.js (shipped from other source)" in sg_mismatch, sg_mismatch
+                    assert sg_suite_calls == 2, "a bundle/source mismatch must stop before the desktop suite"
+                    assert len(sg_log.read_text(encoding="utf-8").splitlines()) == 4, "a mismatch must run no seed gate"
+                    assert rdo.head_sha() == sg_head_v2, "a mismatch must abort BEFORE commit"
+                    assert not _git(sg_site, "diff", "--cached", "--name-only"), "a mismatch must leave the index clean"
+                    (sg_app / "js" / "app.js").write_bytes(sg_app_src)
+                    _git(sg_app, "add", "js/app.js")
+                    _git(sg_app, "commit", "-q", "-m", "back to the shipped source")
+                    print("ok   isabi-app source that is not the shipped bundle stops before the suite, runs no seed gate, commits nothing")
                 finally:
                     os.environ.pop("TEST_SG_LOG", None)
 
