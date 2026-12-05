@@ -24,7 +24,8 @@ Verifies:
 On Windows with THEO-Linux provisioned, section 4 runs inside it (`--section-4-only`, _wsl_fast) and its exit
 code joins this gate's; sections 0-3 and 4w (the first two preflights, through the Windows-to-WSL2 merge
 hand-off) stay native. Elsewhere every section runs here.
-  0. _section4_in_wsl passes the THEO-Linux exit code through and the gate fails on it.
+  0. _section4_in_wsl passes the THEO-Linux exit code through (Ctrl-C stops the gate), and main() (sections
+     stubbed) fails on it, runs 4w only after a THEO-Linux run and says when section 4 did not run.
 """
 from __future__ import annotations
 
@@ -899,6 +900,7 @@ def _test_section4_dispatch() -> None:
     real_fns = {k: globals()[k] for k in stubs}
     saved_counts = (passed, failed)
     wiring: dict[str, tuple[int, list[bool]]] = {}
+    last_lines: dict[str, str] = {}
     try:
         globals().update(stubs)
         sys.argv = [saved_argv[0]]
@@ -906,17 +908,24 @@ def _test_section4_dispatch() -> None:
             calls.clear()
             globals()["maybe_reexec_in_wsl"] = fake(code)
             passed = failed = 0
-            with contextlib.redirect_stdout(io.StringIO()):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
                 wiring[label] = (main(), calls[:])
+            last_lines[label] = ([ln for ln in buf.getvalue().splitlines() if ln.strip()] or [""])[-1]
     finally:
         globals().update(real_fns)
         globals()["maybe_reexec_in_wsl"] = real
         sys.argv = saved_argv
         passed, failed = saved_counts
     check(
-        wiring == {"exit 3": (1, [True]), "exit 0": (0, [True]), "text exit": (1, []), "ran nowhere": (0, [False])},
-        "0 main() fails on a THEO-Linux failure, runs 4w only after a THEO-Linux run, and runs section 4 here when it ran nowhere",
-        repr(wiring),
+        wiring == {"exit 3": (1, [True]), "exit 0": (0, [True]), "text exit": (1, []), "ran nowhere": (0, [False])}
+        and "section 4 in THEO-Linux FAILED (exit 3)" in last_lines.get("exit 3", "")
+        and "section 4 in THEO-Linux passed" in last_lines.get("exit 0", "")
+        and "section 4 did not run" in last_lines.get("text exit", "")
+        and "THEO-Linux" not in last_lines.get("ran nowhere", "x"),
+        "0 main() fails on a THEO-Linux failure, runs 4w only after a THEO-Linux run, runs section 4 here when it "
+        "ran nowhere, and its summary line says which",
+        repr({"wiring": wiring, "last": last_lines}),
     )
 
 

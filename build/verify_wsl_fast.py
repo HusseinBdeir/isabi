@@ -60,6 +60,33 @@ def main() -> int:
         "_relay keeps a character split across reads whole (text stream) and drains to EOF with no stream",
     )
 
+    class _FailsAfter(_Chunks):
+        def read1(self, n: int) -> bytes:
+            if not self.parts:
+                raise OSError("pipe broken")
+            return super().read1(n)
+
+    err_out = io.StringIO()
+    WF._relay(_FailsAfter([b"ab\xc3"]), err_out)
+
+    class _BytesDst:
+        def __init__(self) -> None:
+            self.buffer = io.BytesIO()
+            self.text_writes = 0
+
+        def write(self, _s: str) -> None:
+            self.text_writes += 1
+
+        def flush(self) -> None:
+            pass
+
+    bytes_dst = _BytesDst()
+    WF._relay(_Chunks([b"a\xc3", b"\xa9\r\n"]), bytes_dst)
+    check(
+        err_out.getvalue() == "ab�" and bytes_dst.buffer.getvalue() == b"a\xc3\xa9\r\n" and bytes_dst.text_writes == 0,
+        "_relay keeps decoded text on a read error, and passes bytes through untouched to a stream with .buffer",
+    )
+
     # 1b. Forwarded path variables (opt-in, e.g. ISABI_APP_SRC for verify_browser_lanes.py)
     fwd_keys = ("ISABI_WSLFWD_T1", "ISABI_WSLFWD_T2")
     saved_fwd = {k: os.environ.get(k) for k in fwd_keys}
@@ -244,7 +271,8 @@ def main() -> int:
                 "from _wsl_fast import maybe_reexec_in_wsl\n"
                 "maybe_reexec_in_wsl(__file__, __name__)\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                "print('relayed-before-hang', flush=True)\n"
+                "import os\n"
+                "print('relayed-before-hang ' + os.environ.get('TMPDIR', ''), flush=True)\n"
                 "time.sleep(25)\n",
                 encoding="utf-8",
             )
@@ -258,12 +286,25 @@ def main() -> int:
                 hang_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             hang_secs = time.monotonic() - t_hang
             # Kill only the Python child: the wrapper then exits through its trap and removes its /tmp folder.
-            subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "pkill", "-KILL", "-f",
-                            f"python3 -u .*{hang_marker}"], capture_output=True, timeout=15)
+            kill_hang = subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "pkill", "-KILL", "-f",
+                                        f"python3 -u .*{hang_marker}"], capture_output=True, timeout=15)
             check(
                 timed_out and hang_secs < 15 and "relayed-before-hang" in hang_out,
                 f"a caller's timeout returns at once while the WSL2 child lives on, with its output so far ({hang_secs:.1f}s)",
             )
+            hang_tmp = next((ln.split(" ", 1)[1].strip() for ln in hang_out.splitlines()
+                             if ln.startswith("relayed-before-hang ")), "")
+            hang_clean = False
+            end_hang = time.time() + 5
+            while hang_tmp.startswith("/tmp/theo-wsl-gate.") and time.time() < end_hang:
+                gone = subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "test", "!", "-e", hang_tmp],
+                                      capture_output=True, timeout=10)
+                if gone.returncode == 0:
+                    hang_clean = True
+                    break
+                time.sleep(0.25)
+            check(kill_hang.returncode == 0 and hang_clean,
+                  f"killing the hung child lets the wrapper's trap remove its /tmp folder ({hang_tmp or 'no TMPDIR'})")
 
             # 4d. Exit code, stdout order (the gate's own unflushed output first) and stderr come back through the relay
             rc_py = probe_dir / "probe_rc.py"
