@@ -280,7 +280,7 @@ export function topEtagsOf(doc) {
 // Raise when the same stored entry would be sent to the same session differently than before (a scoping rule, a rule
 // about which entries keep their edit history): every device then starts again from the whole document instead of
 // finding its copy at odds with the digests.
-export const ROW_SYNC_SHAPE_VER = 1;
+export const ROW_SYNC_SHAPE_VER = 2;
 
 // What scoping reads from a session, and what else shapes the entries it is sent (`shape`: the caller passes the
 // deployed version and whether edit history is being left out). A device whose answer carries another signature
