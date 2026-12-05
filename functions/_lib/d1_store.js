@@ -25,6 +25,7 @@ import {
   extractRequestSession,
   getSessionWritePerms,
   hashClientIp,
+  hasVerifiedHeaderSession,
   hashSeatPin,
   isBrowserTrustRequired,
   isHashedPin,
@@ -11168,7 +11169,8 @@ export function isKioskOwnedDoc(docKey) {
 }
 
 export async function handleAuthMe(env, session, url = null, request = null) {
-  const trustRequired = request ? await isBrowserTrustRequired(request, env) : false;
+  const verifiedHdr = (request && session) ? await hasVerifiedHeaderSession(request, env) : false;
+  const trustRequired = (!verifiedHdr && !(session && session.build_ticket) && request) ? await isBrowserTrustRequired(request, env) : false;
   const trusted = trustRequired ? await verifyBrowserTrustCookie(request, env) : true;
   if (!session || !env || !env.DB) {
     return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted });

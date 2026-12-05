@@ -390,10 +390,31 @@ async function runPartAEdge() {
   const ePinOnlyBad = await api('auth/totp', { body: { action: 'login', email: 'pinonly@isabi.test', code: '000000' } });
   const eFaceOnlyValid = await api('auth/totp', { body: { action: 'login', email: 'bbc.sup@isabi.test', code: nodeComputeTotp(begU4.json.secret, sU3) }, headers: { 'CF-Connecting-IP': '198.51.100.81' } });
   const ePinOnlyValid = await api('auth/totp', { body: { action: 'login', email: 'pinonly@isabi.test', code: nodeComputeTotp(begU11.json.secret, sU3) }, headers: { 'CF-Connecting-IP': '198.51.100.82' } });
-  check('Anti-enumeration returns identical 401 on wrong/missing/unenrolled/pin_only and 401 on valid face_only/pin_only TOTP login',
+  const pinOnlyTrustSet = String(ePinOnlyValid.headers?.get('set-cookie') || '');
+  const pinOnlyTrustCookieMatch = pinOnlyTrustSet.match(/isabi_browser_trust=[^;]+/);
+  const pinOnlyTrustCookie = pinOnlyTrustCookieMatch ? pinOnlyTrustCookieMatch[0] : '';
+  const pinOnlyNoSess = !pinOnlyTrustSet.includes('isabi_edge_sess=') && !ePinOnlyValid.json.token;
+  const pinOnlyStep2Ok = pinOnlyTrustCookie
+    ? await api('auth/login', {
+        body: { email: 'pinonly@isabi.test', pin: '2468', method: 'PIN' },
+        headers: { Cookie: pinOnlyTrustCookie, 'CF-Connecting-IP': '198.51.100.82' }
+      })
+    : { status: 0, json: {} };
+  const ePinOnlyTrustedRetry = pinOnlyTrustCookie
+    ? await api('auth/totp', {
+        body: { action: 'login', email: 'pinonly@isabi.test', code: nodeComputeTotp(begU11.json.secret, sU3 + 1) },
+        headers: { Cookie: pinOnlyTrustCookie, 'CF-Connecting-IP': '198.51.100.82' }
+      })
+    : { status: 0, json: {} };
+  check('Anti-enumeration returns identical 401 on wrong/missing/unenrolled/pin_only; valid untrusted pin_only/face_only mints browser_trust only for step-2 PIN',
     eUnknown.status === 401 && eUnenr.status === 401 && ePinOnlyBad.status === 401 &&
     eUnknown.json.error === eUnenr.json.error && eUnenr.json.error === ePinOnlyBad.json.error &&
-    eFaceOnlyValid.status === 401 && ePinOnlyValid.status === 401
+    eFaceOnlyValid.status === 401 && eFaceOnlyValid.json.browser_trusted_now === true &&
+    ePinOnlyValid.status === 401 && ePinOnlyValid.json.browser_trusted_now === true && ePinOnlyValid.json.second_factor_mode === 'pin_only' &&
+    pinOnlyNoSess && Boolean(pinOnlyTrustCookie) &&
+    pinOnlyStep2Ok.status === 200 && Boolean(pinOnlyStep2Ok.json.token) &&
+    ePinOnlyTrustedRetry.status === 401 && ePinOnlyTrustedRetry.json.browser_trusted_now !== true,
+    JSON.stringify({ eFaceOnlyValid: eFaceOnlyValid.json, ePinOnlyValid: ePinOnlyValid.json, pinOnlyNoSess, pinOnlyStep2: pinOnlyStep2Ok.status, ePinOnlyTrustedRetry: ePinOnlyTrustedRetry.json })
   );
 
   // 5-strike lockout (429 + Retry-After)
@@ -759,12 +780,33 @@ async function runPartAEdge() {
     JSON.stringify({ pcNoStep, pcNonOwner, dtGoneRes, pcOkOwner, ownerStAfterClear })
   );
 
-  // Browser trust /auth/me & email-less TOTP login + build_bootstrap_enroll + wildcard kiosk device bootstrap checks
+  // Browser trust /auth/me & spoofed-header negative checks + email-less TOTP login + build_bootstrap_enroll
   const meUntrusted = await api('auth/me', { method: 'GET', headers: edgeSessCookie ? { Cookie: edgeSessCookie } : {} });
+  const meUntrustedSpoof = await api('auth/me', {
+    method: 'GET',
+    headers: edgeSessCookie ? { Cookie: edgeSessCookie, 'X-ISABI-Build-Ticket': 'fake', 'X-ISABI-Session': 'fake' } : {}
+  });
+  const loginSpoofSess = await api('auth/login', {
+    body: { email: 'pinonly@isabi.test', pin: '2468', method: 'PIN' },
+    headers: { 'X-ISABI-Session': 'fake', 'CF-Connecting-IP': '198.51.100.92' }
+  });
+  const loginSpoofBearer = await api('auth/login', {
+    body: { email: 'pinonly@isabi.test', pin: '2468', method: 'PIN' },
+    headers: { Authorization: 'Bearer fake', 'CF-Connecting-IP': '198.51.100.92' }
+  });
+  const loginSpoofTicket = await api('auth/login', {
+    body: { email: 'pinonly@isabi.test', pin: '2468', method: 'PIN' },
+    headers: { 'X-ISABI-Build-Ticket': 'fake', 'CF-Connecting-IP': '198.51.100.92' }
+  });
   const meTrusted = await api('auth/me', { method: 'GET', headers: edgeSessCookie && edgeBrowserTrustCookie ? { Cookie: `${edgeSessCookie}; ${edgeBrowserTrustCookie}` } : {} });
-  check('Edge /api/auth/me hides cookie-only session without isabi_browser_trust and honors with both cookies',
+  check('Edge /api/auth/me & /api/auth/login reject spoofed headers and hide cookie-only session without isabi_browser_trust',
     meUntrusted.status === 200 && meUntrusted.json.browser_trust_required === true && meUntrusted.json.browser_trusted === false && meUntrusted.json.authenticated === false &&
-    meTrusted.status === 200 && meTrusted.json.browser_trusted === true && meTrusted.json.authenticated === true
+    meUntrustedSpoof.status === 200 && meUntrustedSpoof.json.browser_trust_required === true && meUntrustedSpoof.json.authenticated === false &&
+    loginSpoofSess.status === 403 && loginSpoofSess.json.browser_trust_required === true &&
+    loginSpoofBearer.status === 403 && loginSpoofBearer.json.browser_trust_required === true &&
+    loginSpoofTicket.status === 403 && loginSpoofTicket.json.browser_trust_required === true &&
+    meTrusted.status === 200 && meTrusted.json.browser_trusted === true && meTrusted.json.authenticated === true,
+    JSON.stringify({ meUntrusted: meUntrusted.json, meUntrustedSpoof: meUntrustedSpoof.json, s: loginSpoofSess.status, b: loginSpoofBearer.status, t: loginSpoofTicket.status })
   );
 
   // Build-ticket bootstrap enrollment + idempotency + wildcard device_bootstrap_totp
@@ -1147,8 +1189,20 @@ async function runPartBLocalServer() {
     );
 
     const locUntrustedPin = await httpReq(`${base}/api/auth/login`, 'POST', { email: 'owner@isabi.local', pin: '4321', method: 'PIN' });
-    check('local PIN login without isabi_browser_trust cookie rejected 403 browser_trust_required',
-      locUntrustedPin.status === 403 && locUntrustedPin.json?.browser_trust_required === true
+    const locSpoofSess = await httpReq(`${base}/api/auth/login`, 'POST', { email: 'owner@isabi.local', pin: '4321', method: 'PIN' }, { 'X-ISABI-Session': 'fake' });
+    const locSpoofBearer = await httpReq(`${base}/api/auth/login`, 'POST', { email: 'owner@isabi.local', pin: '4321', method: 'PIN' }, { Authorization: 'Bearer fake' });
+    const locSpoofTicket = await httpReq(`${base}/api/auth/login`, 'POST', { email: 'owner@isabi.local', pin: '4321', method: 'PIN' }, { 'X-ISABI-Build-Ticket': 'fake' });
+    const locMeSpoof = await httpReq(`${base}/api/auth/me`, 'GET', null, {
+      Cookie: `isabi_edge_sess=${loginLocal.json.token}`,
+      'X-ISABI-Build-Ticket': 'fake',
+      'X-ISABI-Session': 'fake'
+    });
+    check('local PIN login & /api/auth/me reject missing trust and spoofed headers (403 / authenticated=false)',
+      locUntrustedPin.status === 403 && locUntrustedPin.json?.browser_trust_required === true &&
+      locSpoofSess.status === 403 && locSpoofSess.json?.browser_trust_required === true &&
+      locSpoofBearer.status === 403 && locSpoofBearer.json?.browser_trust_required === true &&
+      locSpoofTicket.status === 403 && locSpoofTicket.json?.browser_trust_required === true &&
+      locMeSpoof.status === 200 && locMeSpoof.json?.browser_trust_required === true && locMeSpoof.json?.authenticated === false
     );
     const locOwnerHealth = (await httpReq(`${base}/api/auth/login`, 'POST', { email: 'owner@isabi.local', pin: '4321', method: 'PIN' }, { Cookie: localBrowserTrustCookie })).json.token;
     const locPtNoStep = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_test' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
@@ -1270,10 +1324,39 @@ async function runPartBLocalServer() {
     const locTransplant = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'login', email: 'entry@isabi.local', code: nodeComputeTotp(bU1.json.secret, sNow) }, originHdr);
     check('local lv1. ciphertext transplanted to u10 fails HMAC/AAD verification (401)', locTransplant.status === 401);
 
-    // local anti-enumeration 401 & 5-strike 429 lockout
+    // local anti-enumeration 401 + pin_only 2-step browser trust bootstrap & 5-strike 429 lockout
     const locUnknown = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'login', email: 'nobody@isabi.local', code: '123456' }, originHdr);
     const locPinOnly = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'login', email: 'pinonly@isabi.local', code: '123456' }, originHdr);
     check('local anti-enumeration returns identical 401 on unknown/pin_only/bad', locUnknown.status === 401 && locPinOnly.status === 401 && locUnknown.json.error === locPinOnly.json.error);
+
+    const locPinSeedDb = new DatabaseSync(dbPath);
+    locPinSeedDb.prepare("UPDATE users SET auth_mode = 'either' WHERE id = 'u11'").run();
+    locPinSeedDb.close();
+    const lPin11 = await httpReq(`${base}/api/auth/login`, 'POST', { email: 'pinonly@isabi.local', pin: '2468', method: 'PIN' }, { Cookie: localBrowserTrustCookie });
+    await httpReq(`${base}/api/auth/login`, 'POST', { email: 'pinonly@isabi.local', pin: '2468', method: 'PIN', step_up: true, verify_only: true }, { 'X-ISABI-Session': lPin11.json.token });
+    const bU11 = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'enroll_begin' }, Object.assign({ 'X-ISABI-Session': lPin11.json.token }, originHdr));
+    const sPinNow = Math.floor(Date.now() / 30000);
+    await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'enroll_confirm', code: nodeComputeTotp(bU11.json.secret, sPinNow - 1) }, Object.assign({ 'X-ISABI-Session': lPin11.json.token }, originHdr));
+    const locPinLockDb = new DatabaseSync(dbPath);
+    locPinLockDb.prepare("UPDATE users SET auth_mode = 'pin_only' WHERE id = 'u11'").run();
+    locPinLockDb.close();
+    const locPinUntrustedTotp = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'login', email: 'pinonly@isabi.local', code: nodeComputeTotp(bU11.json.secret, sPinNow) }, originHdr);
+    const locPinSetC = [].concat(locPinUntrustedTotp.headers['set-cookie'] || []).join('; ');
+    const locPinTrustM = locPinSetC.match(/isabi_browser_trust=[^;]+/);
+    const locPinTrustCookie = locPinTrustM ? locPinTrustM[0] : '';
+    const locPinStep2 = locPinTrustCookie
+      ? await httpReq(`${base}/api/auth/login`, 'POST', { email: 'pinonly@isabi.local', pin: '2468', method: 'PIN' }, { Cookie: locPinTrustCookie })
+      : { status: 0, json: {} };
+    const locPinTrustedTotp = locPinTrustCookie
+      ? await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'login', email: 'pinonly@isabi.local', code: nodeComputeTotp(bU11.json.secret, sPinNow + 1) }, Object.assign({ Cookie: locPinTrustCookie }, originHdr))
+      : { status: 0, json: {} };
+    check('local untrusted pin_only TOTP mints browser_trust without session then PIN step-2 succeeds',
+      locPinUntrustedTotp.status === 401 && locPinUntrustedTotp.json?.browser_trusted_now === true &&
+      !locPinSetC.includes('isabi_edge_sess=') && !locPinUntrustedTotp.json?.token && Boolean(locPinTrustCookie) &&
+      locPinStep2.status === 200 && Boolean(locPinStep2.json?.token) &&
+      locPinTrustedTotp.status === 401 && locPinTrustedTotp.json?.browser_trusted_now !== true,
+      JSON.stringify({ locPinUntrustedTotp: locPinUntrustedTotp.json, locPinStep2: locPinStep2.status, locPinTrustedTotp: locPinTrustedTotp.json })
+    );
 
     let loc429 = null;
     for (let k = 0; k < 6; k += 1) {

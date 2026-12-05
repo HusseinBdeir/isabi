@@ -61,6 +61,7 @@ import {
   checkD1RateLimit,
   extractRequestSession,
   hashClientIp,
+  hasVerifiedHeaderSession,
   isBrowserTrustRequired,
   isOwnerOrFullGroupSession,
   isSameOriginBrowserRequest,
@@ -195,7 +196,8 @@ async function routeAppApi(context) {
   const url = new URL(request.url);
   let rawSession = await extractRequestSession(request, env);
   if (rawSession && subPath !== '/auth/logout') {
-    if ((await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
+    const verifiedHdr = await hasVerifiedHeaderSession(request, env);
+    if (!verifiedHdr && (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
       rawSession = null;
     }
   }

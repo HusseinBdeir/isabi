@@ -270,6 +270,21 @@ export async function extractRequestSession(request, env) {
   return null;
 }
 
+export async function hasVerifiedHeaderSession(request, env) {
+  if (!request) return false;
+  const authHdr = String(request.headers.get('Authorization') || '');
+  if (authHdr.startsWith('Bearer ')) {
+    const s = await verifyEdgeSession(authHdr.slice(7).trim(), env);
+    if (s) return true;
+  }
+  const customHdr = String(request.headers.get('X-ISABI-Session') || '');
+  if (customHdr.trim()) {
+    const s = await verifyEdgeSession(customHdr.trim(), env);
+    if (s) return true;
+  }
+  return false;
+}
+
 export function buildSessionCookie(token, maxAgeSec = 60 * 60 * 24 * 14, isSecure = true) {
   const sec = isSecure ? '; Secure' : '';
   return `isabi_edge_sess=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax${sec}`;
@@ -356,10 +371,6 @@ export function isBrowserTrustExemptRequest(request) {
   if (!request) return false;
   const ua = String(request.headers.get('User-Agent') || '');
   if (/ISABIKiosk\//i.test(ua)) return true;
-  const authHdr = String(request.headers.get('Authorization') || '');
-  const customHdr = String(request.headers.get('X-ISABI-Session') || '');
-  const buildTicket = String(request.headers.get('X-ISABI-Build-Ticket') || '');
-  if (authHdr.startsWith('Bearer ') || customHdr.trim() || buildTicket.trim()) return true;
   return false;
 }
 
