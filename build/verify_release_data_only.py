@@ -385,6 +385,13 @@ def run_tests(*, wait_only: bool = False) -> None:
                 assert tuple(sa.SEED_RELEASE_GATES) == tuple(rdo.DEFAULT_SEED_RELEASE_GATES)
                 assert ("isabi-app", "build/verify_insp_return_and_compound_nav.mjs", "node") in sa.SEED_RELEASE_GATES
                 print("ok   sync_app.SEED_RELEASE_GATES matches release_data_only.DEFAULT_SEED_RELEASE_GATES (subset of RELEASE_GATES)")
+                for rel, split in (("js/app.js", False), ("js/i18n.js", True), ("js/i18n.js", False),
+                                   ("js/i18n_ar.js", True), ("js/i18n_fr.js", True), ("js/sub/x.js", False)):
+                    src_b = f"// {rel} {split}\n".encode("utf-8")
+                    assert rdo._synced_js_header(rel, src_b, split_i18n=split) == sa.expected_synced_js_header(
+                        rel, src_b, split_i18n=split
+                    ), (rel, split)
+                print("ok   release_data_only._synced_js_header equals sync_app.expected_synced_js_header (6 cases)")
 
                 sg_site, sg_app, sg_out = _seed_pair_repos(base / "sg")
                 (sg_site / "build").mkdir(parents=True, exist_ok=True)
@@ -455,6 +462,10 @@ def run_tests(*, wait_only: bool = False) -> None:
                     b'window.__ISABI_LOCAL_DEV_USERS = [{"email":"wt-only-roster-marker@isabi.invalid"}];\n'
                 )
                 (sg_app / "js" / "app.js").write_bytes(b"// WT-ONLY\n")
+                # A clone that converts line endings on checkout (no local core.autocrlf=false) must still match the
+                # shipped headers, which hash the LF source.
+                _git(sg_app, "config", "core.autocrlf", "true")
+                _git(sg_site, "config", "core.autocrlf", "true")
 
                 rdo.ISABI = sg_site
                 rdo.ISABI_APP = sg_app
@@ -532,7 +543,24 @@ def run_tests(*, wait_only: bool = False) -> None:
                     (sg_app / "js" / "app.js").write_bytes(sg_app_src)
                     _git(sg_app, "add", "js/app.js")
                     _git(sg_app, "commit", "-q", "-m", "back to the shipped source")
-                    print("ok   isabi-app source that is not the shipped bundle stops before the suite, runs no seed gate, commits nothing")
+
+                    # A JS file committed in isabi-app but never shipped: the sandbox holds it as a source copy, so
+                    # only the isabi archive itself can show it is not live.
+                    (sg_app / "js" / "extra.js").write_bytes(b"// a rule not yet released\n")
+                    _git(sg_app, "add", "js/extra.js")
+                    _git(sg_app, "commit", "-q", "-m", "unreleased new js file")
+                    sg_extra = ""
+                    try:
+                        rdo.stage_commit("topup sg unshipped file")
+                    except SystemExit as exc:
+                        sg_extra = str(exc)
+                    assert "js/extra.js (in isabi-app, not shipped)" in sg_extra, sg_extra
+                    assert sg_suite_calls == 2, "an unshipped source file must stop before the desktop suite"
+                    assert len(sg_log.read_text(encoding="utf-8").splitlines()) == 4, "an unshipped file must run no seed gate"
+                    assert rdo.head_sha() == sg_head_v2, "an unshipped file must abort BEFORE commit"
+                    _git(sg_app, "rm", "-q", "js/extra.js")
+                    _git(sg_app, "commit", "-q", "-m", "drop the unreleased file")
+                    print("ok   isabi-app source that is not the shipped bundle (changed or unshipped file) stops before the suite, runs no seed gate, commits nothing")
                 finally:
                     os.environ.pop("TEST_SG_LOG", None)
 
