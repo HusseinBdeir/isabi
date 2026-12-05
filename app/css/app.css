@@ -1677,7 +1677,8 @@ a.system-showcase-btn .nav-ico {
    skipped by the browser for one frame, then released. It stays in the page the whole time. */
 #workspace > .ws-later {
   content-visibility: hidden;
-  contain-intrinsic-height: 640px;
+  contain-intrinsic-width: none;
+  contain-intrinsic-height: auto 640px;
 }
 @media print {
   #workspace > .ws-later { content-visibility: visible; }
