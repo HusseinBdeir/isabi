@@ -1924,12 +1924,67 @@ function isSupervisorOrOwnerRole(roleRaw, uidRaw = '') {
 
 const TRD_RES_DOM_BKTS_EDGE = new Set(['trd_reservations']);
 const TRD_RES_EDIT_KEY_RE_EDGE = /::RES-TRD-|trd_reservations|Stock Reservation/i;
+const CATALOG_MEDIA_DOM_BKTS_EDGE = new Set(['catalog_media']);
+const CATALOG_MEDIA_EDIT_KEY_RE_EDGE = /::CMED-|catalog_media/i;
+const CATALOG_MEDIA_THUMB_RE_EDGE = /^data:image\/(?:webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/;
+const CATALOG_MEDIA_MAX_THUMB_CHARS_EDGE = 48000;
 
 function canManageTrdReservationsSession(session) {
   if (!session) return false;
   if (session.build_ticket) return true;
   const perms = getSessionWritePerms(session);
   return perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry' || perms.roleKey === 'Supervisor';
+}
+
+function canManageCatalogMediaSession(session) {
+  if (!session) return false;
+  if (session.build_ticket) return true;
+  if (String(session.status || 'Active').trim().toLowerCase() === 'suspended' || Boolean(session.locked)) return false;
+  const perms = getSessionWritePerms(session);
+  if (perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry' || perms.roleKey === 'Supervisor') return true;
+  if (perms.roleKey === 'Custom') {
+    return Boolean(perms.modifyData && perms.enterMaster);
+  }
+  return false;
+}
+
+function validateCatalogMediaRowEdge(row, opts = {}) {
+  if (!row || typeof row !== 'object') return { ok: false, status: 400, error: 'Invalid catalog media payload.' };
+  const requireTarget = !(opts && opts.requireTarget === false);
+  const thumb = String(row.thumb_url || '');
+  if (thumb) {
+    if (thumb.length > CATALOG_MEDIA_MAX_THUMB_CHARS_EDGE) {
+      return { ok: false, status: 413, error: 'Catalog media thumbnail exceeds 48,000 char limit.' };
+    }
+    if (!CATALOG_MEDIA_THUMB_RE_EDGE.test(thumb)) {
+      return { ok: false, status: 400, error: 'Catalog media thumbnail must be a base64 WebP, JPEG, or PNG data URL.' };
+    }
+  }
+  if (row.voided) return { ok: true, status: 200, error: '' };
+  if (!requireTarget) {
+    if (Object.prototype.hasOwnProperty.call(row, 'scope_kind')) {
+      const sk = String(row.scope_kind || '').trim().toLowerCase();
+      if (!['model', 'vin', 'sku', 'record'].includes(sk)) {
+        return { ok: false, status: 400, error: 'Catalog media scope_kind must be model, vin, sku, or record.' };
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(row, 'target_key')) {
+      const tk = String(row.target_key || '').trim();
+      if (!tk || tk.length > 180) {
+        return { ok: false, status: 400, error: 'Catalog media target_key is required (max 180 chars).' };
+      }
+    }
+    return { ok: true, status: 200, error: '' };
+  }
+  const scopeKind = String(row.scope_kind || '').trim().toLowerCase();
+  if (!['model', 'vin', 'sku', 'record'].includes(scopeKind)) {
+    return { ok: false, status: 400, error: 'Catalog media scope_kind must be model, vin, sku, or record.' };
+  }
+  const targetKey = String(row.target_key || '').trim();
+  if (!targetKey || targetKey.length > 180) {
+    return { ok: false, status: 400, error: 'Catalog media target_key is required (max 180 chars).' };
+  }
+  return { ok: true, status: 200, error: '' };
 }
 
 function redactTrdReservationRowForBooksLens(row, canBooks) {
@@ -8381,6 +8436,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
   const canDomPartners = Boolean(seatLensDom && seatLensDom.books && seatLensDom.partnerSplits);
   const canDomBooks = Boolean(seatLensDom && seatLensDom.books);
   const canDomTrdRes = canManageTrdReservationsSession(session);
+  const canDomCatMedia = canManageCatalogMediaSession(session);
   const PARTNER_DOM_BKTS_EDGE = new Set(['trd_partners', 'trd_partner_soa', 'hld_partners', 'hld_partners_dir']);
   const PARTNER_EDIT_KEY_RE_EDGE = /::(?:PRT-TRD-|SOA-TRD-)|trd_partners|trd_partner_soa|hld_partners|Shareholders Cap Table|Partner SOA/i;
   const BOOKS_DOM_BKTS_EDGE = new Set(['trd_promises']);
@@ -8521,18 +8577,27 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
 
   for (const [bucket, arr] of Object.entries(customMap)) {
     if (!bucket || !Array.isArray(arr)) continue;
-    const isTrdResBkt = TRD_RES_DOM_BKTS_EDGE.has(String(bucket).trim().toLowerCase());
+    const bLow = String(bucket).trim().toLowerCase();
+    const isTrdResBkt = TRD_RES_DOM_BKTS_EDGE.has(bLow);
+    const isCatMediaBkt = CATALOG_MEDIA_DOM_BKTS_EDGE.has(bLow);
     if (isTrdResBkt && !canDomTrdRes) {
       return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to manage stock reservations.' }, 403);
     }
-    if (!canDomPartners && PARTNER_DOM_BKTS_EDGE.has(String(bucket).trim().toLowerCase())) {
+    if (isCatMediaBkt && !canDomCatMedia) {
+      return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to manage catalog media.' }, 403);
+    }
+    if (!canDomPartners && PARTNER_DOM_BKTS_EDGE.has(bLow)) {
       return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to modify shareholder or partner ledgers.' }, 403);
     }
-    if (!canDomBooks && BOOKS_DOM_BKTS_EDGE.has(String(bucket).trim().toLowerCase())) {
+    if (!canDomBooks && BOOKS_DOM_BKTS_EDGE.has(bLow)) {
       return jsonResponse({ ok: false, error: 'Books permission required to modify customer collection promises.' }, 403);
     }
     for (const rawR of arr) {
       if (!rawR || typeof rawR !== 'object') continue;
+      if (isCatMediaBkt) {
+        const cmChk = validateCatalogMediaRowEdge(rawR);
+        if (!cmChk.ok) return jsonResponse({ ok: false, error: cmChk.error }, cmChk.status);
+      }
       const rid = String(rawR.id || rawR.code || '').trim();
       if (!rid) continue;
       if (isServerOwnedCustomRow(bucket, rid)) { ignoredServerOwned++; continue; }
@@ -8584,7 +8649,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if ((hasExplicitOfficialOnlyWrite(r, exObj) || hasBookScopeMutationOnly(r, exObj) || (hasBookScopeDeltaForDomain(exObj, r) && !(Boolean(exVoid) !== Boolean(incVoid)))) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
           return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
         }
-        if (!perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged)) {
+        if (!perms.voidData && !(isCatMediaBkt && canDomCatMedia) && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged)) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot void or unvoid domain records.' }, 403);
         }
         const isSparsePureVoid = Boolean(
@@ -8601,7 +8666,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!perms.canWriteGeoConfig && gpsChanged) {
           return await rejectDomainGeo403('Supervisor + Entry or Geo-authorized seat required to modify location coordinates.', { industry: rowInd || exInd, company: co || exCo, target_id: rid, target_label: String(r.name || exObj.name || rid), detail: { bucket } });
         }
-        if (!perms.modifyText && !perms.modifyData && !(isTrdResBkt && canDomTrdRes)) {
+        if (!perms.modifyText && !perms.modifyData && !((isTrdResBkt && canDomTrdRes) || (isCatMediaBkt && canDomCatMedia))) {
           const allowVoidOnly = Boolean(perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged) && !gpsChanged && !hasNonVoidFieldChange(exObj, rowToWrite));
           if (!allowVoidOnly) {
             return jsonResponse({ ok: false, error: 'Role permission: read-only seat cannot modify existing domain records.' }, 403);
@@ -8637,13 +8702,13 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
           if (ev) pendingDomainGeoAudits.push(ev);
         }
       } else {
-        if (!perms.canEnterAny && !(isTrdResBkt && canDomTrdRes)) {
+        if (!perms.canEnterAny && !((isTrdResBkt && canDomTrdRes) || (isCatMediaBkt && canDomCatMedia))) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot create domain records.' }, 403);
         }
         if ((hasExplicitOfficialOnlyWrite(r) || hasBookScopeMutationOnly(r, null)) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
           return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
         }
-        if (!perms.voidData && Boolean(incVoid)) {
+        if (!perms.voidData && !(isCatMediaBkt && canDomCatMedia) && Boolean(incVoid)) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot create voided domain records.' }, 403);
         }
         if (!perms.canWriteGeoConfig && (hasAnyGpsField(r) || hasExplicitGpsKeyInPayload(r))) {
@@ -8691,8 +8756,18 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (!ek || !rawEv || typeof rawEv !== 'object') continue;
     const edTblChk = String(rawEv.domainTblKey || '').trim().toLowerCase();
     const isTrdResEdit = TRD_RES_DOM_BKTS_EDGE.has(edTblChk) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek));
+    const isCatMediaEdit = CATALOG_MEDIA_DOM_BKTS_EDGE.has(edTblChk) || CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(String(ek));
     if (isTrdResEdit && !canDomTrdRes) {
       return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to modify stock reservation edits.' }, 403);
+    }
+    if (isCatMediaEdit && !canDomCatMedia) {
+      return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to modify catalog media edits.' }, 403);
+    }
+    if (isCatMediaEdit) {
+      const cmEdCheck = validateCatalogMediaRowEdge(rawEv, { requireTarget: false });
+      if (!cmEdCheck.ok) {
+        return jsonResponse({ ok: false, error: cmEdCheck.error }, cmEdCheck.status);
+      }
     }
     if (!canDomPartners && (PARTNER_DOM_BKTS_EDGE.has(edTblChk) || PARTNER_EDIT_KEY_RE_EDGE.test(String(ek)))) {
       return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to modify shareholder or partner edits.' }, 403);
@@ -8747,7 +8822,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!isGuardedMark && !isPeriodCloseWf && (hasExplicitOfficialOnlyWrite(ev, exObj) || hasBookScopeMutationOnly(ev, exObj) || (hasBookScopeDeltaForDomain(exObj, ev) && !(Boolean(exVoid) !== Boolean(incVoid)))) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
         return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
       }
-      if (!perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged)) {
+      if (!perms.voidData && !(isCatMediaEdit && canDomCatMedia) && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged)) {
         return jsonResponse({ ok: false, error: 'Role permission: seat cannot void or unvoid domain records.' }, 403);
       }
       const isSparsePureVoid = Boolean(
@@ -8764,7 +8839,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!perms.canWriteGeoConfig && gpsChanged) {
         return await rejectDomainGeo403('Supervisor + Entry or Geo-authorized seat required to modify location coordinates.', { industry: edInd, company: edCo, target_id: ek, target_label: String(editToWrite.name || exObj.name || ek), detail: { editKey: ek } });
       }
-      if (!perms.modifyText && !perms.modifyData && !(isTrdResEdit && canDomTrdRes)) {
+      if (!perms.modifyText && !perms.modifyData && !((isTrdResEdit && canDomTrdRes) || (isCatMediaEdit && canDomCatMedia))) {
         const allowVoidOnly = Boolean(perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged) && !gpsChanged && !hasNonVoidFieldChange(exObj, editToWrite));
         const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !gpsChanged);
         if (!allowVoidOnly && !allowPeriodClose) {
@@ -8808,13 +8883,13 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!isGuardedMark && !isPeriodCloseWf && (hasExplicitOfficialOnlyWrite(ev) || hasBookScopeMutationOnly(ev, null)) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
         return jsonResponse({ ok: false, error: 'Seat cannot modify Official Books or Official Only classification.' }, 403);
       }
-      if (!perms.voidData && Boolean(incVoid)) {
+      if (!perms.voidData && !(isCatMediaEdit && canDomCatMedia) && Boolean(incVoid)) {
         return jsonResponse({ ok: false, error: 'Role permission: seat cannot void domain records.' }, 403);
       }
       if (!perms.canWriteGeoConfig && (hasAnyGpsField(ev) || hasExplicitGpsKeyInPayload(ev))) {
         return await rejectDomainGeo403('Supervisor + Entry or Geo-authorized seat required to modify location coordinates.', { industry: edInd, company: edCo, target_id: ek, target_label: String(ev.name || ek), detail: { editKey: ek } });
       }
-      if (!perms.modifyText && !perms.modifyData && !(isTrdResEdit && canDomTrdRes)) {
+      if (!perms.modifyText && !perms.modifyData && !((isTrdResEdit && canDomTrdRes) || (isCatMediaEdit && canDomCatMedia))) {
         const allowVoidOnly = Boolean(perms.voidData && incVoid && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
         const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
         if (!allowVoidOnly && !allowPeriodClose) {
@@ -8870,6 +8945,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (TRD_RES_DOM_BKTS_EDGE.has(bk.toLowerCase()) && !canDomTrdRes) {
       return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to purge stock reservation records.' }, 403);
     }
+    if (CATALOG_MEDIA_DOM_BKTS_EDGE.has(bk.toLowerCase()) && !canDomCatMedia) {
+      return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to purge catalog media records.' }, 403);
+    }
     if (!canDomPartners && PARTNER_DOM_BKTS_EDGE.has(bk.toLowerCase())) {
       return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to purge shareholder or partner records.' }, 403);
     }
@@ -8913,6 +8991,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (!ek || isServerOwnedRowEditKey(ek)) continue;
     if (TRD_RES_EDIT_KEY_RE_EDGE.test(ek) && !canDomTrdRes) {
       return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to purge stock reservation edits.' }, 403);
+    }
+    if (CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(ek) && !canDomCatMedia) {
+      return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to purge catalog media edits.' }, 403);
     }
     if (!canDomPartners && PARTNER_EDIT_KEY_RE_EDGE.test(ek)) {
       return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to purge shareholder or partner edits.' }, 403);
@@ -9927,6 +10008,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
   const sessEmail = String(session.email || '').trim().toLowerCase();
   const canManageSeats = canManageUsersSeat(session);
   const canManageTrdRes = canManageTrdReservationsSession(session);
+  const canManageCatMedia = canManageCatalogMediaSession(session);
   const canSyncRlsBooks = Boolean((getSessionSeatLens(session) || {}).books);
 
   // Load canonical baseline users from prevDoc or D1 fallback (closes empty-prevDoc bootstrap gap)
@@ -10174,7 +10256,12 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
     const safeIcr = {};
     for (const bk of new Set([...Object.keys(prevIcr), ...Object.keys(incIcr)])) {
       const pList = Array.isArray(prevIcr[bk]) ? prevIcr[bk] : [];
-      if (TRD_RES_DOM_BKTS_EDGE.has(String(bk || '').trim().toLowerCase()) && !canManageTrdRes) {
+      const bkLow = String(bk || '').trim().toLowerCase();
+      if (TRD_RES_DOM_BKTS_EDGE.has(bkLow) && !canManageTrdRes) {
+        safeIcr[bk] = pList;
+        continue;
+      }
+      if (CATALOG_MEDIA_DOM_BKTS_EDGE.has(bkLow) && !canManageCatMedia) {
         safeIcr[bk] = pList;
         continue;
       }
@@ -10182,8 +10269,9 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
         if (pList.length) safeIcr[bk] = pList;
         continue;
       }
-      const allowTrdResSuper = TRD_RES_DOM_BKTS_EDGE.has(String(bk || '').trim().toLowerCase()) && canManageTrdRes;
-      const canSyncResBooks = allowTrdResSuper ? Boolean((getSessionSeatLens(session) || {}).books) : false;
+      const isTrdResRlsSync = TRD_RES_DOM_BKTS_EDGE.has(bkLow);
+      const allowTrdResSuper = (isTrdResRlsSync && canManageTrdRes) || (CATALOG_MEDIA_DOM_BKTS_EDGE.has(bkLow) && canManageCatMedia);
+      const canSyncResBooks = isTrdResRlsSync && canManageTrdRes ? Boolean((getSessionSeatLens(session) || {}).books) : false;
       const iList = Array.isArray(incIcr[bk]) ? incIcr[bk] : [];
       const pMap = new Map(pList.filter(x => x && (x.id || x.code)).map(x => [String(x.id || x.code).trim(), x]));
       const outB = [];
@@ -10209,7 +10297,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
           continue;
         }
         if (!pr && (!irCo || !canAccessCompany(session, irCo) || (irInd && !canAccessGeoIndustrySession(session, irInd)))) continue;
-        if (allowTrdResSuper) {
+        if (isTrdResRlsSync) {
           preserveTrdResDepositForNoBooks(ir, pr || null, canSyncRlsBooks);
         }
         outB.push(ir);
@@ -10234,12 +10322,24 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
     const incIre = incomingDoc.industryRowEdits;
     const safeIre = {};
     for (const [ek, pv] of Object.entries(prevIre)) {
+      const edTblP = String((pv && pv.domainTblKey) || '').trim().toLowerCase();
+      if ((TRD_RES_DOM_BKTS_EDGE.has(edTblP) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek))) && !canManageTrdRes) {
+        safeIre[ek] = pv;
+        continue;
+      }
+      if ((CATALOG_MEDIA_DOM_BKTS_EDGE.has(edTblP) || CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(String(ek))) && !canManageCatMedia) {
+        safeIre[ek] = pv;
+        continue;
+      }
       const pCo = pv && typeof pv === 'object' ? String(pv.company || pv.fromCo || pv.resort || pv.entity || '').trim() : '';
       const pInd = (pv && typeof pv === 'object') ? inferDomainIndustry(pv, ek) : '';
       if (!pCo || !canAccessCompany(session, pCo) || (pInd && !canAccessGeoIndustrySession(session, pInd))) safeIre[ek] = pv;
     }
     for (const [ek, iv] of Object.entries(incIre)) {
       if (ek in safeIre || !iv || typeof iv !== 'object') continue;
+      const edTblI = String(iv.domainTblKey || '').trim().toLowerCase();
+      if ((TRD_RES_DOM_BKTS_EDGE.has(edTblI) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek))) && !canManageTrdRes) continue;
+      if ((CATALOG_MEDIA_DOM_BKTS_EDGE.has(edTblI) || CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(String(ek))) && !canManageCatMedia) continue;
       const iCo = String(iv.company || iv.fromCo || iv.resort || iv.entity || '').trim();
       const iInd = inferDomainIndustry(iv, ek);
       if (iCo && canAccessCompany(session, iCo) && (!iInd || canAccessGeoIndustrySession(session, iInd))) safeIre[ek] = iv;
@@ -11351,8 +11451,45 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       }
     }
   }
+  if (incomingDoc.industryCustomRows && typeof incomingDoc.industryCustomRows === 'object') {
+    const prevIcrPre = (prevDoc && typeof prevDoc === 'object' && prevDoc.industryCustomRows && typeof prevDoc.industryCustomRows === 'object') ? prevDoc.industryCustomRows : {};
+    for (const cmBk of Object.keys(incomingDoc.industryCustomRows)) {
+      if (!CATALOG_MEDIA_DOM_BKTS_EDGE.has(String(cmBk || '').trim().toLowerCase())) continue;
+      const cmArr = incomingDoc.industryCustomRows[cmBk];
+      if (!Array.isArray(cmArr)) continue;
+      const prevCmSrc = Array.isArray(prevIcrPre[cmBk]) ? prevIcrPre[cmBk] : (Array.isArray(prevIcrPre.catalog_media) ? prevIcrPre.catalog_media : []);
+      const prevCmMap = new Map(
+        prevCmSrc.filter(x => x && (x.id || x.code)).map(x => [String(x.id || x.code).trim(), x])
+      );
+      const sanCm = [];
+      for (const cmR of cmArr) {
+        if (!cmR || typeof cmR !== 'object') continue;
+        if (validateCatalogMediaRowEdge(cmR).ok) {
+          sanCm.push(cmR);
+        } else {
+          const cmId = String(cmR.id || cmR.code || '').trim();
+          if (cmId && prevCmMap.has(cmId)) sanCm.push(prevCmMap.get(cmId));
+        }
+      }
+      incomingDoc.industryCustomRows[cmBk] = sanCm;
+    }
+  }
+  if (incomingDoc.industryRowEdits && typeof incomingDoc.industryRowEdits === 'object') {
+    const prevIrePre = (prevDoc && typeof prevDoc === 'object' && prevDoc.industryRowEdits && typeof prevDoc.industryRowEdits === 'object') ? prevDoc.industryRowEdits : {};
+    for (const cmEk of Object.keys(incomingDoc.industryRowEdits)) {
+      const cmEv = incomingDoc.industryRowEdits[cmEk];
+      if (!cmEv || typeof cmEv !== 'object') continue;
+      const edTblPre = String(cmEv.domainTblKey || '').trim().toLowerCase();
+      if (!CATALOG_MEDIA_DOM_BKTS_EDGE.has(edTblPre) && !CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(String(cmEk))) continue;
+      if (!validateCatalogMediaRowEdge(cmEv, { requireTarget: false }).ok) {
+        if (Object.prototype.hasOwnProperty.call(prevIrePre, cmEk)) incomingDoc.industryRowEdits[cmEk] = prevIrePre[cmEk];
+        else delete incomingDoc.industryRowEdits[cmEk];
+      }
+    }
+  }
   const perms = getSessionWritePerms(session);
   const canManageTrdRes = canManageTrdReservationsSession(session);
+  const canManageCatMedia = canManageCatalogMediaSession(session);
   const isFullSyncWriteSeat = canTouchBookScope(session)
     && (perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry')
     && perms.modifyData && perms.modifyText && perms.canEnterAny && perms.voidData && perms.canWriteGeoConfig;
@@ -11653,7 +11790,12 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
     const safeIcr = {};
     for (const bk of new Set([...Object.keys(prevIcr), ...Object.keys(incIcr)])) {
       const pList = Array.isArray(prevIcr[bk]) ? prevIcr[bk] : [];
-      if (TRD_RES_DOM_BKTS_EDGE.has(String(bk || '').trim().toLowerCase()) && !canManageTrdRes) {
+      const bkLow = String(bk || '').trim().toLowerCase();
+      if (TRD_RES_DOM_BKTS_EDGE.has(bkLow) && !canManageTrdRes) {
+        safeIcr[bk] = pList;
+        continue;
+      }
+      if (CATALOG_MEDIA_DOM_BKTS_EDGE.has(bkLow) && !canManageCatMedia) {
         safeIcr[bk] = pList;
         continue;
       }
@@ -11661,8 +11803,9 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         if (pList.length) safeIcr[bk] = pList;
         continue;
       }
-      const allowTrdResSuper = TRD_RES_DOM_BKTS_EDGE.has(String(bk || '').trim().toLowerCase()) && canManageTrdRes;
-      const canSyncResBooks = allowTrdResSuper ? Boolean((getSessionSeatLens(session) || {}).books) : false;
+      const isTrdResLockSync = TRD_RES_DOM_BKTS_EDGE.has(bkLow);
+      const allowTrdResSuper = (isTrdResLockSync && canManageTrdRes) || (CATALOG_MEDIA_DOM_BKTS_EDGE.has(bkLow) && canManageCatMedia);
+      const canSyncResBooks = isTrdResLockSync && canManageTrdRes ? Boolean((getSessionSeatLens(session) || {}).books) : false;
       const iList = Array.isArray(incIcr[bk]) ? incIcr[bk] : [];
       const pMap = new Map(pList.filter(x => x && (x.id || x.code)).map(x => [String(x.id || x.code).trim(), x]));
       const d1IcrMap = new Map();
@@ -11702,10 +11845,10 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           let cleanedNew = Object.assign({}, ir);
           sanitizeIncomingTwinKeys(cleanedNew, null, session, perms);
           preserveBookScopeForUntaxedSeat(cleanedNew, null, session);
-          if (allowTrdResSuper) preserveTrdResDepositForNoBooks(cleanedNew, null, canSyncResBooks);
+          if (isTrdResLockSync) preserveTrdResDepositForNoBooks(cleanedNew, null, canSyncResBooks);
           if (!perms.canWriteGeoConfig || !validateRecordGpsCoords(cleanedNew)) stripGpsFields(cleanedNew);
           else cleanedNew = normalizeIncomingSiteCoordAliases(cleanedNew);
-          if (!perms.voidData && Boolean(cleanedNew.voided)) stripVoidFields(cleanedNew);
+          if (!perms.voidData && !(CATALOG_MEDIA_DOM_BKTS_EDGE.has(bkLow) && canManageCatMedia) && Boolean(cleanedNew.voided)) stripVoidFields(cleanedNew);
           outB.push(cleanedNew);
           kept.add(rid);
           continue;
@@ -11716,10 +11859,10 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         let sanIr = Object.assign({}, ir);
         sanitizeIncomingTwinKeys(sanIr, pr, session, perms);
         preserveBookScopeForUntaxedSeat(sanIr, pr, session);
-        if (allowTrdResSuper) preserveTrdResDepositForNoBooks(sanIr, pr, canSyncResBooks);
+        if (isTrdResLockSync) preserveTrdResDepositForNoBooks(sanIr, pr, canSyncResBooks);
         if (!validateRecordGpsCoords(sanIr)) restoreGpsFieldsFromBase(sanIr, pr);
         else sanIr = normalizeIncomingSiteCoordAliases(sanIr);
-        if (!perms.voidData && (nowVoid !== wasVoid || voidNoteChanged)) {
+        if (!perms.voidData && !(CATALOG_MEDIA_DOM_BKTS_EDGE.has(bkLow) && canManageCatMedia) && (nowVoid !== wasVoid || voidNoteChanged)) {
           if (isReadOnly) {
             outB.push(pr);
             kept.add(rid);
@@ -11748,7 +11891,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         if (isSparsePureVoid && !mergedIr.voided) {
           stripVoidFields(mergedIr);
         }
-        if (allowTrdResSuper) preserveTrdResDepositForNoBooks(mergedIr, pr, canSyncResBooks);
+        if (isTrdResLockSync) preserveTrdResDepositForNoBooks(mergedIr, pr, canSyncResBooks);
         if (isReadOnly && !allowTrdResSuper) {
           const allowVoidOnly = Boolean(perms.voidData && (wasVoid !== Boolean(mergedIr.voided) || (wasVoid && Boolean(mergedIr.voided) && hasVoidReasonChange(pr, mergedIr))) && !hasGpsFieldMutation(pr, mergedIr) && !hasNonVoidFieldChange(pr, mergedIr));
           if (allowVoidOnly) {
@@ -11840,11 +11983,16 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       const pv = pickSyncBase(d1v, kvPv) || null;
       const edTblSync = String((iv && iv.domainTblKey) || (pv && pv.domainTblKey) || '').trim().toLowerCase();
       const isTrdResEdSync = TRD_RES_DOM_BKTS_EDGE.has(edTblSync) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek));
+      const isCatMediaEdSync = CATALOG_MEDIA_DOM_BKTS_EDGE.has(edTblSync) || CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(String(ek));
       if (isTrdResEdSync && !canManageTrdRes) {
         if (pv) safeIre[ek] = pv;
         continue;
       }
-      const allowTrdResEdSuper = isTrdResEdSync && canManageTrdRes;
+      if (isCatMediaEdSync && !canManageCatMedia) {
+        if (pv) safeIre[ek] = pv;
+        continue;
+      }
+      const allowTrdResEdSuper = (isTrdResEdSync && canManageTrdRes) || (isCatMediaEdSync && canManageCatMedia);
       if (pv) {
         const wasVoid = Boolean(pv.voided);
         const nowVoid = Boolean(iv.voided);
@@ -11854,7 +12002,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         preserveBookScopeForUntaxedSeat(sanIv, pv, session);
         if (!validateRecordGpsCoords(sanIv)) restoreGpsFieldsFromBase(sanIv, pv);
         else sanIv = normalizeIncomingSiteCoordAliases(sanIv);
-        if (!perms.voidData && (nowVoid !== wasVoid || voidNoteChanged)) {
+        if (!perms.voidData && !(isCatMediaEdSync && canManageCatMedia) && (nowVoid !== wasVoid || voidNoteChanged)) {
           if (isReadOnly) {
             safeIre[ek] = pv;
             continue;
@@ -11990,7 +12138,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           }
           if (!perms.canWriteGeoConfig || !validateRecordGpsCoords(cleanedNew)) stripGpsFields(cleanedNew);
           else cleanedNew = normalizeIncomingSiteCoordAliases(cleanedNew);
-          if (!perms.voidData && Boolean(cleanedNew.voided)) stripVoidFields(cleanedNew);
+          if (!perms.voidData && !(isCatMediaEdSync && canManageCatMedia) && Boolean(cleanedNew.voided)) stripVoidFields(cleanedNew);
           if (perms.modifyText && !perms.modifyData) {
             enforceStrictNumericLockOnDomainEdit(null, cleanedNew);
           }
@@ -14317,8 +14465,12 @@ export async function handleBlobs(request, env, session, url, body) {
     const blobId = String(url.searchParams.get('id') || (body && body.id) || '').trim();
     if (!blobId) return jsonResponse({ ok: false, error: 'Missing blob id' }, 400);
     const meta = await env.DB.prepare('SELECT r2_key, company, doc_scope FROM document_blobs WHERE blob_id = ?1').bind(blobId).first();
-    if (meta && String(meta.doc_scope || '').trim().toLowerCase() === 'hr_id' && !canSessionAccessHrIds(session, 'write')) {
+    const metaScopeDel = meta ? String(meta.doc_scope || '').trim().toLowerCase() : '';
+    if (metaScopeDel === 'hr_id' && !canSessionAccessHrIds(session, 'write')) {
       return jsonResponse({ ok: false, error: 'Role permission: unauthorized staff identity attachment delete' }, 403);
+    }
+    if (metaScopeDel === 'catalog_media' && !canManageCatalogMediaSession(session)) {
+      return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to delete catalog media' }, 403);
     }
     if (meta && !isOwnerOrFullGroupSession(session) && (!meta.company || !canAccessCompany(session, meta.company))) {
       return jsonResponse({ ok: false, error: 'Unauthorized entity attachment delete' }, 403);
@@ -14334,7 +14486,8 @@ export async function handleBlobs(request, env, session, url, body) {
   const blobId = String((body && body.id) || '').trim().slice(0, 128);
   const safeBlobId = blobId.replace(/[^a-zA-Z0-9_.:-]/g, '_');
   const dataUrl = String((body && body.dataUrl) || '');
-  const reqScope = String((body && (body.docScope || body.doc_scope)) || '').trim().toLowerCase() === 'hr_id' ? 'hr_id' : '';
+  const rawReqScope = String((body && (body.docScope || body.doc_scope)) || '').trim().toLowerCase();
+  const reqScope = (rawReqScope === 'hr_id' || rawReqScope === 'catalog_media') ? rawReqScope : '';
   let company = canonicalizeCompanyName(String((body && body.company) || '').trim());
   if (!company || !isKnownCanonicalCompany(company)) {
     const sessCos = parseAllowedCompanies(session && session.companies).filter(c => c !== '*');
@@ -14348,10 +14501,17 @@ export async function handleBlobs(request, env, session, url, body) {
     return jsonResponse({ ok: false, error: 'Unauthorized entity attachment upload' }, 403);
   }
   const exBlob = await env.DB.prepare('SELECT company, doc_scope FROM document_blobs WHERE blob_id = ?1').bind(blobId).first();
-  const effScope = (reqScope === 'hr_id' || (exBlob && String(exBlob.doc_scope || '').trim().toLowerCase() === 'hr_id')) ? 'hr_id' : '';
-  if (effScope === 'hr_id' && !canSessionAccessHrIds(session, 'write')) {
+  const exBlobScope = exBlob ? String(exBlob.doc_scope || '').trim().toLowerCase() : '';
+  if (exBlobScope && reqScope && exBlobScope !== reqScope) {
+    return jsonResponse({ ok: false, error: 'Cannot re-scope existing attachment blob.' }, 403);
+  }
+  if ((reqScope === 'hr_id' || exBlobScope === 'hr_id') && !canSessionAccessHrIds(session, 'write')) {
     return jsonResponse({ ok: false, error: 'Role permission: unauthorized staff identity attachment upload' }, 403);
   }
+  if ((reqScope === 'catalog_media' || exBlobScope === 'catalog_media') && !canManageCatalogMediaSession(session)) {
+    return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to upload catalog media' }, 403);
+  }
+  const effScope = exBlobScope || reqScope;
   if (!isOwnerOrFullGroupSession(session)) {
     if (exBlob && (!exBlob.company || !canAccessCompany(session, exBlob.company))) {
       return jsonResponse({ ok: false, error: 'Cannot overwrite another entity attachment' }, 403);
