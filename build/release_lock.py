@@ -892,12 +892,19 @@ def mains_and_live(cwd: Path = ISABI_ROOT) -> dict:
         row = {"file": ip, "isabi_main": _tree_blob(cwd, f"{REMOTE}/main", ip)}
         if have_app:
             row["isabi_app_main"] = _tree_blob(app_repo, f"{REMOTE}/main", ap)
+            row["synced_match"] = row["isabi_main"] == row["isabi_app_main"]
+            if not row["synced_match"] and ip.endswith(".js") and row["isabi_main"] and row["isabi_app_main"]:
+                site_blob = _git_bytes(cwd, f"{REMOTE}/main:{ip}") or b""
+                if site_blob.startswith(b"/* isabi-sync sha256:"):
+                    app_blob = _git_bytes(app_repo, f"{REMOTE}/main:{ap}") or b""
+                    want_hdr = f"/* isabi-sync sha256:{hashlib.sha256(b'js-v1:' + app_blob).hexdigest()} */\n".encode("ascii")
+                    row["synced_match"] = site_blob.startswith(want_hdr)
         if lp:
             data = live_sw if lp == "/app/sw.js" else _live_bytes(lp)
             row["live"] = _served_id(ip, data) if data is not None else ""
             row["live_vs_main"] = bool(data is not None and row["live"] == _served_id(ip, _git_bytes(cwd, f"{REMOTE}/main:{ip}")))
         out["files"].append(row)
-    mains_match = all(not have_app or r["isabi_main"] == r.get("isabi_app_main") for r in out["files"])
+    mains_match = all(not have_app or r.get("synced_match", r["isabi_main"] == r.get("isabi_app_main")) for r in out["files"])
     live_match = all(("live" not in r) or r["live_vs_main"] for r in out["files"])
     out["mains_match"] = mains_match
     out["live_matches_isabi_main"] = live_match

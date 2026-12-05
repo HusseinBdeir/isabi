@@ -68,8 +68,13 @@ def make_tree(tmp_root: pathlib.Path, label: str, d1_ver: str, srv_ver: str, app
         "js/step_up_auth.js": f"/* step_up_auth.js v{srv_ver} */\n",
     }
     for rel, body in files.items():
-        (app_dir / rel).write_text(body, encoding="utf-8")
-        (site_dir / "app" / rel).write_text(body, encoding="utf-8")
+        raw_b = body.encode("utf-8")
+        (app_dir / rel).write_bytes(raw_b)
+        if rel.startswith("js/") and rel.endswith(".js") and pathlib.Path(rel).name not in SA.RAW_JS_FILES:
+            hdr = SA.expected_synced_js_header(rel, raw_b, split_i18n=False)
+            (site_dir / "app" / rel).write_bytes(hdr + raw_b)
+        else:
+            (site_dir / "app" / rel).write_bytes(raw_b)
     return str(app_dir), str(site_dir)
 
 
@@ -80,8 +85,16 @@ _PUBLIC_ROSTER_STUB = (
 )
 
 
-def _iter_expected_bundle_rels(app_root: pathlib.Path) -> list[str]:
+def _is_transformed_js_rel(rel: str) -> bool:
+    return rel.startswith("js/") and rel.endswith(".js") and pathlib.Path(rel).name not in SA.RAW_JS_FILES
+
+
+def _iter_expected_bundle_rels(app_root: pathlib.Path) -> tuple[list[str], bool]:
     rels: list[str] = []
+    split_i18n = False
+    i18n_src = app_root / "js" / "i18n.js"
+    if i18n_src.is_file():
+        split_i18n = SA.has_splittable_i18n_dict(i18n_src.read_bytes())
     for fname in SA.TOP_FILES:
         if (app_root / fname).is_file():
             rels.append(fname)
@@ -96,7 +109,10 @@ def _iter_expected_bundle_rels(app_root: pathlib.Path) -> list[str]:
             if dname == "js" and p.parent == base and p.name in SA.EXCLUDED_JS_FILES:
                 continue
             rels.append(rel)
-    return rels
+            if rel == "js/i18n.js" and split_i18n:
+                rels.append("js/i18n_ar.js")
+                rels.append("js/i18n_fr.js")
+    return rels, split_i18n
 
 
 def check_bundle_parity(app_root: str | pathlib.Path, site_root: str | pathlib.Path, *, sync_in_progress: bool) -> None:
@@ -104,9 +120,11 @@ def check_bundle_parity(app_root: str | pathlib.Path, site_root: str | pathlib.P
         return
     app_p = pathlib.Path(app_root)
     out_p = pathlib.Path(site_root) / "app"
-    expected_rels = _iter_expected_bundle_rels(app_p)
+    expected_rels, split_i18n = _iter_expected_bundle_rels(app_p)
+    i18n_src_bytes = (app_p / "js" / "i18n.js").read_bytes() if (app_p / "js" / "i18n.js").is_file() else b""
     for rel in expected_rels:
-        src_f = app_p / rel
+        is_split_locale = rel in ("js/i18n_ar.js", "js/i18n_fr.js")
+        src_f = (app_p / "js" / "i18n.js") if is_split_locale else (app_p / rel)
         dst_f = out_p / rel
         if not src_f.is_file():
             raise SystemExit(f"ERROR: Missing source shell file: {src_f}")
@@ -115,6 +133,12 @@ def check_bundle_parity(app_root: str | pathlib.Path, site_root: str | pathlib.P
         if rel == "js/local_dev_roster.js":
             if dst_f.read_bytes() != _PUBLIC_ROSTER_STUB:
                 raise SystemExit(f"ERROR: Public stub mismatch on {rel} ({dst_f}); run python build/sync_app.py")
+        elif _is_transformed_js_rel(rel):
+            src_bytes = i18n_src_bytes if rel in ("js/i18n.js", "js/i18n_ar.js", "js/i18n_fr.js") else src_f.read_bytes()
+            want_hdr = SA.expected_synced_js_header(rel, src_bytes, split_i18n=split_i18n)
+            dst_bytes = dst_f.read_bytes()
+            if not dst_bytes.startswith(want_hdr) or len(dst_bytes) <= len(want_hdr) or b"\r\n" in dst_bytes:
+                raise SystemExit(f"ERROR: Synced JS stamp mismatch on {rel} ({dst_f} vs {src_f}); run python build/sync_app.py")
         elif src_f.read_bytes() != dst_f.read_bytes():
             raise SystemExit(f"ERROR: Synced bundle mismatch on {rel} ({dst_f} != {src_f}); run python build/sync_app.py")
     expected_set = set(expected_rels)
