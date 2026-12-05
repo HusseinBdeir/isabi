@@ -56,6 +56,152 @@ EXCLUDED_JS_FILES = {
     "seed_industries.json",
 }
 
+RAW_JS_FILES = {
+    "local_dev_roster.js",
+    "seed_manifest.js",
+}
+
+SYNC_JS_STAMP_PREFIX = b"/* isabi-sync sha256:"
+_I18N_DICT_START = "  const DICT = {\n    en: {},\n    ar: "
+_I18N_DICT_END = "\n  };\n\n"
+_ANCHOR_COMMENT_RE = re.compile(
+    r"^[ \t]*//[ \t]*<(/?(?:row-sync-client|row-sync-glue|unchanged-key-glue))>[^\n]*$",
+    re.M,
+)
+_RESTORE_ANCHOR_RE = re.compile(r"//!__ISABI_ANCHOR__:(/?[a-z0-9-]+)")
+
+
+def has_splittable_i18n_dict(src_bytes: bytes) -> bool:
+    head = _I18N_DICT_START.encode("utf-8")
+    tail = _I18N_DICT_END.encode("utf-8")
+    idx = src_bytes.find(head)
+    return idx >= 0 and src_bytes.find(tail, idx + len(head)) > idx
+
+
+def expected_synced_js_header(rel_posix: str, src_bytes: bytes, *, split_i18n: bool = False) -> bytes:
+    if rel_posix == "js/i18n.js" and split_i18n:
+        domain = b"i18n-core-v1:"
+    elif rel_posix == "js/i18n_ar.js":
+        domain = b"i18n-ar-v1:"
+    elif rel_posix == "js/i18n_fr.js":
+        domain = b"i18n-fr-v1:"
+    else:
+        domain = b"js-v1:"
+    digest = hashlib.sha256(domain + src_bytes).hexdigest()
+    return f"/* isabi-sync sha256:{digest} */\n".encode("ascii")
+
+
+def find_esbuild_binary() -> str | None:
+    override = (os.environ.get("ISABI_ESBUILD_BIN") or "").strip()
+    if override.lower() == "none":
+        return None
+    if override and os.path.isfile(override):
+        return override
+    found = shutil.which("esbuild")
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    exe_rels = (
+        ("win32-x64", "esbuild.exe"),
+        ("win32-arm64", "esbuild.exe"),
+        ("linux-x64", os.path.join("bin", "esbuild")),
+        ("linux-arm64", os.path.join("bin", "esbuild")),
+        ("darwin-arm64", os.path.join("bin", "esbuild")),
+        ("darwin-x64", os.path.join("bin", "esbuild")),
+    )
+    roots = [
+        os.path.join(home, ".local", "node", "node_modules", "wrangler", "node_modules", "@esbuild"),
+        os.path.join(ISABI_ROOT, "node_modules", "@esbuild"),
+        "/usr/local/lib/node_modules/wrangler/node_modules/@esbuild",
+        "/usr/lib/node_modules/wrangler/node_modules/@esbuild",
+    ]
+    for base in roots:
+        for plat_dir, bin_rel in exe_rels:
+            cand = os.path.join(base, plat_dir, bin_rel)
+            if os.path.isfile(cand):
+                # Do not run a Windows .exe on Linux/WSL or an ELF binary on Windows.
+                if (os.name == "nt") != cand.lower().endswith(".exe"):
+                    continue
+                return cand
+    return None
+
+
+def _python_fallback_trim_js(src_txt: str) -> str:
+    out_lines: list[str] = []
+    for raw_ln in src_txt.replace("\r\n", "\n").split("\n"):
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("//") and not _ANCHOR_COMMENT_RE.match(raw_ln):
+            continue
+        out_lines.append(raw_ln.rstrip())
+    return "\n".join(out_lines) + "\n"
+
+
+def minify_js_bytes(src_bytes: bytes, *, esbuild_bin: str | None = None) -> bytes:
+    clean_in = src_bytes.replace(b"\r\n", b"\n")
+    txt = clean_in.decode("utf-8")
+    # Synthetic unit-test fixtures (< 512 B) or environments without esbuild use the zero-subprocess trimmer.
+    if esbuild_bin and len(clean_in) >= 512:
+        safe_txt = txt.replace("//!__ISABI_ANCHOR__:", "// __ISABI_ANCHOR_ESC__:")
+        tagged_txt = _ANCHOR_COMMENT_RE.sub(r"//!__ISABI_ANCHOR__:\1", safe_txt)
+        chk = _ORIG_SUBPROCESS_RUN(
+            [
+                esbuild_bin,
+                "--loader=js",
+                "--minify-whitespace",
+                "--charset=utf8",
+                "--legal-comments=inline",
+                "--log-level=silent",
+            ],
+            input=tagged_txt.encode("utf-8"),
+            capture_output=True,
+            timeout=120,
+        )
+        if chk.returncode != 0 or not chk.stdout:
+            err_msg = chk.stderr.decode("utf-8", errors="replace").strip()[:400]
+            raise SystemExit(f"ERROR: esbuild minification failed (exit {chk.returncode}): {err_msg}")
+        min_txt = chk.stdout.decode("utf-8").replace("\r\n", "\n")
+        min_txt = _RESTORE_ANCHOR_RE.sub(r"\n// <\1>\n", min_txt)
+        if not min_txt.endswith("\n"):
+            min_txt += "\n"
+        return min_txt.encode("utf-8")
+    return _python_fallback_trim_js(txt).encode("utf-8")
+
+
+def extract_i18n_split_sources(src_bytes: bytes) -> tuple[bytes, bytes, bytes]:
+    """Split compiled authoring js/i18n.js into (core_js_src, ar_bundle_js, fr_bundle_js)."""
+    txt = src_bytes.replace(b"\r\n", b"\n").decode("utf-8")
+    i0 = txt.find(_I18N_DICT_START)
+    i1 = txt.find(_I18N_DICT_END, i0 + len(_I18N_DICT_START)) if i0 >= 0 else -1
+    if i0 < 0 or i1 < 0:
+        raise SystemExit("ERROR: Could not locate compiled DICT block in js/i18n.js")
+    ar_json_start = i0 + len(_I18N_DICT_START)
+    fr_sep = "\n    },\n    fr: "
+    i_fr = txt.find(fr_sep, ar_json_start)
+    if i_fr < 0 or i_fr >= i1:
+        raise SystemExit("ERROR: Could not locate fr dictionary separator in js/i18n.js")
+    ar_raw = txt[ar_json_start : i_fr + len("\n    }")]
+    fr_raw = txt[i_fr + len(fr_sep) : i1]
+    dict_ar = json.loads(ar_raw)
+    dict_fr = json.loads(fr_raw)
+    if not isinstance(dict_ar, dict) or not isinstance(dict_fr, dict) or not dict_ar or not dict_fr:
+        raise SystemExit("ERROR: Parsed empty or invalid ar/fr dictionary in js/i18n.js")
+    core_txt = txt[:i0] + "  const DICT = { en: {}, ar: {}, fr: {} };\n\n" + txt[i1 + len(_I18N_DICT_END) :]
+
+    def _bundle(code: str, d: dict) -> bytes:
+        compact = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+        body = (
+            f"(function(){{var d={compact};"
+            f"window.__ISABI_I18N_BUNDLES=window.__ISABI_I18N_BUNDLES||{{}};"
+            f"window.__ISABI_I18N_BUNDLES.{code}=d;"
+            f"if(window.MFG_I18N&&typeof window.MFG_I18N.registerLocale===\"function\")"
+            f"{{window.MFG_I18N.registerLocale({json.dumps(code)},null,d,{{isCoreBundle:true}});}}}})();\n"
+        )
+        return body.encode("utf-8")
+
+    return core_txt.encode("utf-8"), _bundle("ar", dict_ar), _bundle("fr", dict_fr)
+
 SUB_DIRS = [
     "css",
     "js",
@@ -231,6 +377,7 @@ SPEED_GATE_TIMEOUT_S = 2700
 POST_SYNC_ONLY_GATES = (
     ("isabi", "build/verify_min_shell_parity.py"),
     ("isabi", "build/verify_deployed_shell.py"),
+    ("isabi", "build/verify_bundle_minify_and_i18n.py"),
 )
 
 # Subset of RELEASE_GATES whose assertions depend on operational seed JSONs, demo seeds, namebook, or data/mfg.db;
@@ -1354,6 +1501,10 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
         changed = write_deployed_shell_ver(ver)
         print(f"OK: functions/_lib/deployed_shell.js {'set to' if changed else 'already at'} v{ver} (minShellVer ceiling)")
 
+        esbuild_bin = find_esbuild_binary()
+        js_minify_jobs: list[tuple[str, str, str]] = []
+        i18n_split_job: tuple[str, str] | None = None
+
         for dname in SUB_DIRS:
             src_dir = os.path.join(APP_SRC_ROOT, dname)
             dst_dir = os.path.join(APP_OUT, dname)
@@ -1369,8 +1520,64 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
                         if os.path.exists(stale_dst):
                             os.remove(stale_dst)
                         continue
-                    shutil.copyfile(os.path.join(root, f), os.path.join(target_root, f))
+                    src_file = os.path.join(root, f)
+                    dst_file = os.path.join(target_root, f)
+                    if dname == "js" and f.endswith(".js") and not (rel == "." and f in RAW_JS_FILES):
+                        rel_posix = os.path.relpath(src_file, APP_SRC_ROOT).replace("\\", "/")
+                        if rel == "." and f == "i18n.js":
+                            i18n_split_job = (src_file, target_root)
+                        else:
+                            js_minify_jobs.append((rel_posix, src_file, dst_file))
+                        continue
+                    shutil.copyfile(src_file, dst_file)
                     copied += 1
+
+        def _build_one_js(job: tuple[str, str, str]) -> int:
+            rel_posix, src_file, dst_file = job
+            with open(src_file, "rb") as fh:
+                src_bytes = fh.read()
+            hdr = expected_synced_js_header(rel_posix, src_bytes)
+            body = minify_js_bytes(src_bytes, esbuild_bin=esbuild_bin)
+            with open(dst_file, "wb") as fh:
+                fh.write(hdr + body)
+            return 1
+
+        if js_minify_jobs:
+            workers = max(1, min(4, len(js_minify_jobs), os.cpu_count() or 2))
+            if workers == 1:
+                for job in js_minify_jobs:
+                    copied += _build_one_js(job)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    for n_done in pool.map(_build_one_js, js_minify_jobs):
+                        copied += n_done
+
+        if i18n_split_job is not None:
+            i18n_src_file, i18n_dst_dir = i18n_split_job
+            with open(i18n_src_file, "rb") as fh:
+                i18n_src_bytes = fh.read()
+            if has_splittable_i18n_dict(i18n_src_bytes):
+                core_src, ar_bundle, fr_bundle = extract_i18n_split_sources(i18n_src_bytes)
+                core_min = minify_js_bytes(core_src, esbuild_bin=esbuild_bin)
+                for out_name, out_rel, out_body in (
+                    ("i18n.js", "js/i18n.js", core_min),
+                    ("i18n_ar.js", "js/i18n_ar.js", ar_bundle),
+                    ("i18n_fr.js", "js/i18n_fr.js", fr_bundle),
+                ):
+                    hdr = expected_synced_js_header(out_rel, i18n_src_bytes, split_i18n=True)
+                    with open(os.path.join(i18n_dst_dir, out_name), "wb") as fh:
+                        fh.write(hdr + out_body)
+                    copied += 1
+            else:
+                hdr = expected_synced_js_header("js/i18n.js", i18n_src_bytes, split_i18n=False)
+                body = minify_js_bytes(i18n_src_bytes, esbuild_bin=esbuild_bin)
+                with open(os.path.join(i18n_dst_dir, "i18n.js"), "wb") as fh:
+                    fh.write(hdr + body)
+                copied += 1
+                for extra_loc in ("i18n_ar.js", "i18n_fr.js"):
+                    stale_loc = os.path.join(i18n_dst_dir, extra_loc)
+                    if os.path.exists(stale_loc):
+                        os.remove(stale_loc)
 
         # Overwrite local_dev_roster.js with an empty public stub so real staff seats/emails never ship in /app/js/
         public_roster_stub = os.path.join(APP_OUT, "js", "local_dev_roster.js")
@@ -1414,6 +1621,8 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
                 _run_gate("isabi", "build/verify_deployed_shell.py", "python", gate_timeout_s(), "--skip-release-gates",
                           extra_env={"ISABI_SYNC_IN_PROGRESS": "0"}, telemetry=telemetry)
                 _run_gate("isabi", "build/verify_min_shell_parity.py", "python", gate_timeout_s(), "--skip-release-gates",
+                          extra_env={"ISABI_SYNC_IN_PROGRESS": "0"}, telemetry=telemetry)
+                _run_gate("isabi", "build/verify_bundle_minify_and_i18n.py", "python", gate_timeout_s(), "--skip-release-gates",
                           extra_env={"ISABI_SYNC_IN_PROGRESS": "0"}, telemetry=telemetry)
             finally:
                 telemetry["syncTiers"]["post_sync"] = round(max(0.0, time.monotonic() - t_post), 1)

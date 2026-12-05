@@ -648,7 +648,11 @@ def _sync_run_10(env_skip: bool, **kw) -> dict:
     return seen
 
 
-POST_10 = ["isabi/build/verify_deployed_shell.py", "isabi/build/verify_min_shell_parity.py"]
+POST_10 = [
+    "isabi/build/verify_deployed_shell.py",
+    "isabi/build/verify_min_shell_parity.py",
+    "isabi/build/verify_bundle_minify_and_i18n.py",
+]
 plain_10 = _sync_run_10(False)
 check(plain_10["release"] is False and not plain_10["speed"] and plain_10["post"] == POST_10 and plain_10["copied"] >= 1,
       "10 a plain sync runs RELEASE_GATES, the speed gate, the copy, then the two gates on the bundle", repr(plain_10))
