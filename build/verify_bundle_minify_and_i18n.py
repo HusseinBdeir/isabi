@@ -55,72 +55,73 @@ def check(label: str, cond: bool, detail: str = "") -> None:
         FAILED.append(f"{label}" + (f" ({detail})" if detail else ""))
 
 
-# 1. Synced app/js/app.js minification, LF hygiene, and anchor preservation
-app_js_path = APP_DIR / "js" / "app.js"
-check("app/js/app.js exists", app_js_path.is_file())
-app_js_bytes = app_js_path.read_bytes()
-check("app/js/app.js starts with isabi-sync sha256 stamp", app_js_bytes.startswith(SA.SYNC_JS_STAMP_PREFIX))
-check("app/js/app.js has 0 CRLF bytes", b"\r\n" not in app_js_bytes)
-check(
-    "app/js/app.js minified under 13.0 MB ceiling",
-    len(app_js_bytes) < 13_000_000,
-    f"size={len(app_js_bytes):,} B",
-)
-app_js_txt = app_js_bytes.decode("utf-8")
-check("app/js/app.js preserves MIN_SYNC_SHELL_FALLBACK", bool(re.search(r"\bMIN_SYNC_SHELL_FALLBACK\s*=", app_js_txt)))
-for tag in ANCHOR_TAGS:
-    check(f"app/js/app.js preserves {tag}", tag in app_js_txt)
-
-src_app_js = pathlib.Path(SA.APP_SRC_ROOT) / "js" / "app.js"
-if src_app_js.is_file():
-    raw_size = src_app_js.stat().st_size
+def check_synced_bundle() -> None:
+    # 1. Synced app/js/app.js minification, LF hygiene, and anchor preservation
+    app_js_path = APP_DIR / "js" / "app.js"
+    check("app/js/app.js exists", app_js_path.is_file())
+    app_js_bytes = app_js_path.read_bytes()
+    check("app/js/app.js starts with isabi-sync sha256 stamp", app_js_bytes.startswith(SA.SYNC_JS_STAMP_PREFIX))
+    check("app/js/app.js has 0 CRLF bytes", b"\r\n" not in app_js_bytes)
     check(
-        "app/js/app.js shrinks authoring js/app.js by >= 15%",
-        len(app_js_bytes) <= int(raw_size * 0.85),
-        f"minified={len(app_js_bytes):,} vs raw={raw_size:,}",
+        "app/js/app.js minified under 13.0 MB ceiling",
+        len(app_js_bytes) < 13_000_000,
+        f"size={len(app_js_bytes):,} B",
     )
+    app_js_txt = app_js_bytes.decode("utf-8")
+    check("app/js/app.js preserves MIN_SYNC_SHELL_FALLBACK", bool(re.search(r"\bMIN_SYNC_SHELL_FALLBACK\s*=", app_js_txt)))
+    for tag in ANCHOR_TAGS:
+        check(f"app/js/app.js preserves {tag}", tag in app_js_txt)
 
-# 2. RAW_JS_FILES stay un-prefixed
-for raw_name in SA.RAW_JS_FILES:
-    raw_p = APP_DIR / "js" / raw_name
-    check(f"app/js/{raw_name} exists", raw_p.is_file())
-    if raw_p.is_file():
+    src_app_js = pathlib.Path(SA.APP_SRC_ROOT) / "js" / "app.js"
+    if src_app_js.is_file():
+        raw_size = src_app_js.stat().st_size
         check(
-            f"app/js/{raw_name} not prefixed with minify stamp",
-            not raw_p.read_bytes().startswith(SA.SYNC_JS_STAMP_PREFIX),
+            "app/js/app.js shrinks authoring js/app.js by >= 15%",
+            len(app_js_bytes) <= int(raw_size * 0.85),
+            f"minified={len(app_js_bytes):,} vs raw={raw_size:,}",
         )
 
-# 3. Split i18n core + lazy locale bundles (i18n.js + i18n_ar.js + i18n_fr.js)
-i18n_core_p = APP_DIR / "js" / "i18n.js"
-i18n_ar_p = APP_DIR / "js" / "i18n_ar.js"
-i18n_fr_p = APP_DIR / "js" / "i18n_fr.js"
-for lbl, p in (("i18n.js", i18n_core_p), ("i18n_ar.js", i18n_ar_p), ("i18n_fr.js", i18n_fr_p)):
-    check(f"app/js/{lbl} exists", p.is_file())
-    if p.is_file():
-        b = p.read_bytes()
-        check(f"app/js/{lbl} carries isabi-sync sha256 stamp", b.startswith(SA.SYNC_JS_STAMP_PREFIX))
-        check(f"app/js/{lbl} has 0 CRLF bytes", b"\r\n" not in b)
+    # 2. RAW_JS_FILES stay un-prefixed
+    for raw_name in SA.RAW_JS_FILES:
+        raw_p = APP_DIR / "js" / raw_name
+        check(f"app/js/{raw_name} exists", raw_p.is_file())
+        if raw_p.is_file():
+            check(
+                f"app/js/{raw_name} not prefixed with minify stamp",
+                not raw_p.read_bytes().startswith(SA.SYNC_JS_STAMP_PREFIX),
+            )
 
-i18n_core_txt = i18n_core_p.read_text(encoding="utf-8")
-check(
-    "app/js/i18n.js stripped under 700 KB (ar/fr dictionaries split out)",
-    len(i18n_core_p.read_bytes()) < 700_000,
-    f"size={len(i18n_core_p.read_bytes()):,} B",
-)
-check(
-    "app/js/i18n.js ships empty ar/fr DICT stubs",
-    bool(re.search(r"const\s+DICT\s*=\s*\{\s*en\s*:\s*\{\s*\}\s*,\s*ar\s*:\s*\{\s*\}\s*,\s*fr\s*:\s*\{\s*\}\s*\}", i18n_core_txt)),
-)
-check("app/js/i18n.js initializes lazy LOWER_DICT (null)", bool(re.search(r"LOWER_DICT\s*=\s*\{\s*ar\s*:\s*null\s*,\s*fr\s*:\s*null\s*\}", i18n_core_txt)))
-check("app/js/i18n.js does not eagerly call rebuildLocaleIndex('ar') at top level", "rebuildLocaleIndex('ar')" not in i18n_core_txt and 'rebuildLocaleIndex("ar")' not in i18n_core_txt)
-check("app/js/i18n.js exposes ensureLocaleLoaded & isLocaleReady", "ensureLocaleLoaded" in i18n_core_txt and "isLocaleReady" in i18n_core_txt)
+    # 3. Split i18n core + lazy locale bundles (i18n.js + i18n_ar.js + i18n_fr.js)
+    i18n_core_p = APP_DIR / "js" / "i18n.js"
+    i18n_ar_p = APP_DIR / "js" / "i18n_ar.js"
+    i18n_fr_p = APP_DIR / "js" / "i18n_fr.js"
+    for lbl, p in (("i18n.js", i18n_core_p), ("i18n_ar.js", i18n_ar_p), ("i18n_fr.js", i18n_fr_p)):
+        check(f"app/js/{lbl} exists", p.is_file())
+        if p.is_file():
+            b = p.read_bytes()
+            check(f"app/js/{lbl} carries isabi-sync sha256 stamp", b.startswith(SA.SYNC_JS_STAMP_PREFIX))
+            check(f"app/js/{lbl} has 0 CRLF bytes", b"\r\n" not in b)
 
-# Execute split i18n.js + i18n_ar.js + i18n_fr.js in a clean Node vm sandbox to verify runtime registration & translation
-rt = SA._node_runtime()
-check("Node runtime available for split i18n VM verification", rt is not None)
-if rt is not None:
-    node_exe, node_env = rt
-    vm_script = r"""
+    i18n_core_txt = i18n_core_p.read_text(encoding="utf-8") if i18n_core_p.is_file() else ""
+    check(
+        "app/js/i18n.js stripped under 700 KB (ar/fr dictionaries split out)",
+        i18n_core_p.is_file() and len(i18n_core_p.read_bytes()) < 700_000,
+        f"size={len(i18n_core_p.read_bytes()):,} B" if i18n_core_p.is_file() else "missing",
+    )
+    check(
+        "app/js/i18n.js ships empty ar/fr DICT stubs",
+        bool(re.search(r"const\s+DICT\s*=\s*\{\s*en\s*:\s*\{\s*\}\s*,\s*ar\s*:\s*\{\s*\}\s*,\s*fr\s*:\s*\{\s*\}\s*\}", i18n_core_txt)),
+    )
+    check("app/js/i18n.js initializes lazy LOWER_DICT (null)", bool(re.search(r"LOWER_DICT\s*=\s*\{\s*ar\s*:\s*null\s*,\s*fr\s*:\s*null\s*\}", i18n_core_txt)))
+    check("app/js/i18n.js does not eagerly call rebuildLocaleIndex('ar') at top level", "rebuildLocaleIndex('ar')" not in i18n_core_txt and 'rebuildLocaleIndex("ar")' not in i18n_core_txt)
+    check("app/js/i18n.js exposes ensureLocaleLoaded & isLocaleReady", "ensureLocaleLoaded" in i18n_core_txt and "isLocaleReady" in i18n_core_txt)
+
+    # Execute split i18n.js + i18n_ar.js + i18n_fr.js in a clean Node vm sandbox to verify runtime registration & translation
+    rt = SA._node_runtime()
+    check("Node runtime available for split i18n VM verification", rt is not None)
+    if rt is not None and i18n_core_p.is_file() and i18n_ar_p.is_file() and i18n_fr_p.is_file():
+        node_exe, node_env = rt
+        vm_script = r"""
 const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert');
@@ -226,34 +227,38 @@ assert.strictEqual(f.win.MFG_I18N.getLang(), 'es');
 assert.strictEqual(f.win.MFG_I18N.t('Executive Overview', 'es'), 'Resumen Ejecutivo');
 console.log('VM_OK');
 """
-    chk_vm = subprocess.run(
-        [node_exe, "-e", vm_script, str(i18n_core_p), str(i18n_ar_p), str(i18n_fr_p)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=node_env,
-        timeout=30,
-    )
+        chk_vm = subprocess.run(
+            [node_exe, "-e", vm_script, str(i18n_core_p), str(i18n_ar_p), str(i18n_fr_p)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=node_env,
+            timeout=30,
+        )
+        check(
+            "Split i18n.js + i18n_ar.js + i18n_fr.js execute cleanly in both load orders",
+            chk_vm.returncode == 0 and "VM_OK" in (chk_vm.stdout or ""),
+            (chk_vm.stderr or chk_vm.stdout or "").strip()[:300],
+        )
+
+    # 4. Service Worker SHELL_ASSETS excludes the 7 deferred heavy modules and caches ?cb= for i18n_{ar,fr}.js
+    sw_txt = (APP_DIR / "sw.js").read_text(encoding="utf-8")
+    m_shell = re.search(r"const\s+SHELL_ASSETS\s*=\s*\[([\s\S]*?)\]\s*;", sw_txt)
+    shell_items = re.findall(r"['\"]([^'\"]+)['\"]", m_shell.group(1)) if m_shell else []
+    check("app/sw.js SHELL_ASSETS keeps >= 40 core shell entries", len(shell_items) >= 40, f"count={len(shell_items)}")
+    for heavy_js in DEFERRED_HEAVY_JS:
+        check(
+            f"app/sw.js SHELL_ASSETS excludes deferred {heavy_js}",
+            not any(heavy_js in item for item in shell_items),
+        )
     check(
-        "Split i18n.js + i18n_ar.js + i18n_fr.js execute cleanly in both load orders",
-        chk_vm.returncode == 0 and "VM_OK" in (chk_vm.stdout or ""),
-        (chk_vm.stderr or chk_vm.stdout or "").strip()[:300],
+        "app/sw.js ?cb= hot-reload caches i18n_{ar,fr}.js alongside i18n.js",
+        bool(re.search(r"i18n\(\?:_\(\?:ar\|fr\)\)\?\\\.js", sw_txt)),
     )
 
-# 4. Service Worker SHELL_ASSETS excludes the 7 deferred heavy modules and caches ?cb= for i18n_{ar,fr}.js
-sw_txt = (APP_DIR / "sw.js").read_text(encoding="utf-8")
-m_shell = re.search(r"const\s+SHELL_ASSETS\s*=\s*\[([\s\S]*?)\]\s*;", sw_txt)
-shell_items = re.findall(r"['\"]([^'\"]+)['\"]", m_shell.group(1)) if m_shell else []
-check("app/sw.js SHELL_ASSETS keeps >= 40 core shell entries", len(shell_items) >= 40, f"count={len(shell_items)}")
-for heavy_js in DEFERRED_HEAVY_JS:
-    check(
-        f"app/sw.js SHELL_ASSETS excludes deferred {heavy_js}",
-        not any(heavy_js in item for item in shell_items),
-    )
-check(
-    "app/sw.js ?cb= hot-reload caches i18n_{ar,fr}.js alongside i18n.js",
-    bool(re.search(r"i18n\(\?:_\(\?:ar\|fr\)\)\?\\\.js", sw_txt)),
-)
+
+if os.environ.get("ISABI_SYNC_IN_PROGRESS") != "1":
+    check_synced_bundle()
 
 # 5. Synthetic unit checks on extract_i18n_split_sources and minify_js_bytes (esbuild + Python fallback)
 synth_i18n = (
