@@ -831,6 +831,13 @@ async function sendTestPushToSeatDevices(env, row, nowMs) {
       prevLastPushIso = prevIso;
     }
   }
+  const endMs = Math.max(nowMs, Date.now());
+  const endIso = new Date(endMs).toISOString();
+  await env.DB.prepare(
+    `INSERT INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev)
+     VALUES (?1, ?2, ?3, ?4, 1)
+     ON CONFLICT(doc_key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at, rev = edge_kv_store.rev + 1`
+  ).bind(cdKey, JSON.stringify({ lastMs: endMs }), endIso, uid).run();
   const remRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM user_totp_push WHERE user_id = ?1')
     .bind(uid).first();
   const remaining = remRow ? Number(remRow.cnt || 0) : 0;

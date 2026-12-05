@@ -53,6 +53,7 @@ import {
   ROW_SYNC_AUDIT_TARGET,
   ROW_SYNC_MAX_DELTA_ROWS,
   ROW_SYNC_SCOPED_SCAN_ROWS,
+  ROW_SYNC_SHAPE_VER,
   anchorOfText,
   rowAuditReportCounts,
   beginRowIndexPatch,
@@ -1919,6 +1920,38 @@ function isSupervisorOrOwnerRole(roleRaw, uidRaw = '') {
   const uid = String(uidRaw || '').trim();
   if (uid === 'u1' || uid === 'u2') return true;
   return /owner|admin|full\s*access|supervisor/i.test(String(roleRaw || ''));
+}
+
+const TRD_RES_DOM_BKTS_EDGE = new Set(['trd_reservations']);
+const TRD_RES_EDIT_KEY_RE_EDGE = /::RES-TRD-|trd_reservations|Stock Reservation/i;
+
+function canManageTrdReservationsSession(session) {
+  if (!session) return false;
+  if (session.build_ticket) return true;
+  const perms = getSessionWritePerms(session);
+  return perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry' || perms.roleKey === 'Supervisor';
+}
+
+function redactTrdReservationRowForBooksLens(row, canBooks) {
+  if (canBooks || !row || typeof row !== 'object') return row;
+  const dep = Number(row.deposit_linked_usd || 0) || 0;
+  const hasDep = Boolean(row.has_deposit || dep > 0.005);
+  return Object.assign({}, row, { deposit_linked_usd: 0, has_deposit: hasDep });
+}
+
+function preserveTrdResDepositForNoBooks(nextRow, prevRow, canBooks) {
+  if (canBooks || !nextRow || typeof nextRow !== 'object') return nextRow;
+  if (prevRow && typeof prevRow === 'object') {
+    const prevDep = Number(prevRow.deposit_linked_usd || 0) || 0;
+    const prevHasDep = Boolean(prevRow.has_deposit || prevDep > 0.005);
+    if (prevRow.deposit_linked_usd !== undefined) nextRow.deposit_linked_usd = prevDep;
+    else delete nextRow.deposit_linked_usd;
+    nextRow.has_deposit = prevHasDep;
+  } else {
+    nextRow.deposit_linked_usd = 0;
+    nextRow.has_deposit = false;
+  }
+  return nextRow;
 }
 
 export function canUserRowAuthorizeOverride(row, fieldId, unlockAll) {
@@ -8347,6 +8380,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
   const seatLensDom = getSessionSeatLens(session);
   const canDomPartners = Boolean(seatLensDom && seatLensDom.books && seatLensDom.partnerSplits);
   const canDomBooks = Boolean(seatLensDom && seatLensDom.books);
+  const canDomTrdRes = canManageTrdReservationsSession(session);
   const PARTNER_DOM_BKTS_EDGE = new Set(['trd_partners', 'trd_partner_soa', 'hld_partners', 'hld_partners_dir']);
   const PARTNER_EDIT_KEY_RE_EDGE = /::(?:PRT-TRD-|SOA-TRD-)|trd_partners|trd_partner_soa|hld_partners|Shareholders Cap Table|Partner SOA/i;
   const BOOKS_DOM_BKTS_EDGE = new Set(['trd_promises']);
@@ -8358,14 +8392,15 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     ]);
     const customRows = {};
     for (const r of (cRes.results || [])) {
-      if (!canDomPartners && r.bucket && PARTNER_DOM_BKTS_EDGE.has(String(r.bucket).trim().toLowerCase())) continue;
-      if (!canDomBooks && r.bucket && BOOKS_DOM_BKTS_EDGE.has(String(r.bucket).trim().toLowerCase())) continue;
+      const bktLow = String(r.bucket || '').trim().toLowerCase();
+      if (!canDomPartners && r.bucket && PARTNER_DOM_BKTS_EDGE.has(bktLow)) continue;
+      if (!canDomBooks && r.bucket && BOOKS_DOM_BKTS_EDGE.has(bktLow)) continue;
       const co = String(r.company || '').trim();
       if (restrictRls && (!co || !canAccessCompany(session, co))) continue;
       const obj = safeJsonParse(r.payload_json, null);
       if (r.bucket && obj) {
         if (!customRows[r.bucket]) customRows[r.bucket] = [];
-        customRows[r.bucket].push(obj);
+        customRows[r.bucket].push(TRD_RES_DOM_BKTS_EDGE.has(bktLow) ? redactTrdReservationRowForBooksLens(obj, canDomBooks) : obj);
       }
     }
     const rowEdits = {};
@@ -8379,7 +8414,8 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         const edCo = String(obj.company || obj.fromCo || obj.resort || obj.entity || '').trim();
         if (!edCo || !canAccessCompany(session, edCo)) continue;
       }
-      rowEdits[r.edit_key] = obj;
+      const isTrdResEd = TRD_RES_DOM_BKTS_EDGE.has(edTbl) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(r.edit_key));
+      rowEdits[r.edit_key] = isTrdResEd ? redactTrdReservationRowForBooksLens(obj, canDomBooks) : obj;
     }
     return jsonResponse({ ok: true, industryCustomRows: customRows, industryRowEdits: rowEdits });
   }
@@ -8485,6 +8521,10 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
 
   for (const [bucket, arr] of Object.entries(customMap)) {
     if (!bucket || !Array.isArray(arr)) continue;
+    const isTrdResBkt = TRD_RES_DOM_BKTS_EDGE.has(String(bucket).trim().toLowerCase());
+    if (isTrdResBkt && !canDomTrdRes) {
+      return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to manage stock reservations.' }, 403);
+    }
     if (!canDomPartners && PARTNER_DOM_BKTS_EDGE.has(String(bucket).trim().toLowerCase())) {
       return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to modify shareholder or partner ledgers.' }, 403);
     }
@@ -8561,7 +8601,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!perms.canWriteGeoConfig && gpsChanged) {
           return await rejectDomainGeo403('Supervisor + Entry or Geo-authorized seat required to modify location coordinates.', { industry: rowInd || exInd, company: co || exCo, target_id: rid, target_label: String(r.name || exObj.name || rid), detail: { bucket } });
         }
-        if (!perms.modifyText && !perms.modifyData) {
+        if (!perms.modifyText && !perms.modifyData && !(isTrdResBkt && canDomTrdRes)) {
           const allowVoidOnly = Boolean(perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged) && !gpsChanged && !hasNonVoidFieldChange(exObj, rowToWrite));
           if (!allowVoidOnly) {
             return jsonResponse({ ok: false, error: 'Role permission: read-only seat cannot modify existing domain records.' }, 403);
@@ -8583,6 +8623,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         }
         sanitizeIncomingTwinKeys(rowToWrite, exObj, session, perms);
         preserveBookScopeForUntaxedSeat(rowToWrite, exObj, session);
+        if (isTrdResBkt) preserveTrdResDepositForNoBooks(rowToWrite, exObj, canDomBooks);
         if (!exVoid && incVoid) {
           const vrErr = checkMandatoryVoidReasonEdge(bucket, rowToWrite, session, await loadVoidReasonRuleCfgEdge(env.DB), exObj);
           if (vrErr) {
@@ -8596,7 +8637,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
           if (ev) pendingDomainGeoAudits.push(ev);
         }
       } else {
-        if (!perms.canEnterAny) {
+        if (!perms.canEnterAny && !(isTrdResBkt && canDomTrdRes)) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot create domain records.' }, 403);
         }
         if ((hasExplicitOfficialOnlyWrite(r) || hasBookScopeMutationOnly(r, null)) && (!canTouchBookScope(session) || (perms.modifyText && !perms.modifyData))) {
@@ -8614,6 +8655,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         }
         sanitizeIncomingTwinKeys(rowToWrite, null, session, perms);
         preserveBookScopeForUntaxedSeat(rowToWrite, null, session);
+        if (isTrdResBkt) preserveTrdResDepositForNoBooks(rowToWrite, null, canDomBooks);
         if (incVoid) {
           const vrErr = checkMandatoryVoidReasonEdge(bucket, rowToWrite, session, await loadVoidReasonRuleCfgEdge(env.DB), null);
           if (vrErr) {
@@ -8648,6 +8690,10 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
   for (const [ek, rawEv] of Object.entries(editsMap)) {
     if (!ek || !rawEv || typeof rawEv !== 'object') continue;
     const edTblChk = String(rawEv.domainTblKey || '').trim().toLowerCase();
+    const isTrdResEdit = TRD_RES_DOM_BKTS_EDGE.has(edTblChk) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek));
+    if (isTrdResEdit && !canDomTrdRes) {
+      return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to modify stock reservation edits.' }, 403);
+    }
     if (!canDomPartners && (PARTNER_DOM_BKTS_EDGE.has(edTblChk) || PARTNER_EDIT_KEY_RE_EDGE.test(String(ek)))) {
       return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to modify shareholder or partner edits.' }, 403);
     }
@@ -8718,7 +8764,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!perms.canWriteGeoConfig && gpsChanged) {
         return await rejectDomainGeo403('Supervisor + Entry or Geo-authorized seat required to modify location coordinates.', { industry: edInd, company: edCo, target_id: ek, target_label: String(editToWrite.name || exObj.name || ek), detail: { editKey: ek } });
       }
-      if (!perms.modifyText && !perms.modifyData) {
+      if (!perms.modifyText && !perms.modifyData && !(isTrdResEdit && canDomTrdRes)) {
         const allowVoidOnly = Boolean(perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged) && !gpsChanged && !hasNonVoidFieldChange(exObj, editToWrite));
         const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !gpsChanged);
         if (!allowVoidOnly && !allowPeriodClose) {
@@ -8768,7 +8814,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!perms.canWriteGeoConfig && (hasAnyGpsField(ev) || hasExplicitGpsKeyInPayload(ev))) {
         return await rejectDomainGeo403('Supervisor + Entry or Geo-authorized seat required to modify location coordinates.', { industry: edInd, company: edCo, target_id: ek, target_label: String(ev.name || ek), detail: { editKey: ek } });
       }
-      if (!perms.modifyText && !perms.modifyData) {
+      if (!perms.modifyText && !perms.modifyData && !(isTrdResEdit && canDomTrdRes)) {
         const allowVoidOnly = Boolean(perms.voidData && incVoid && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
         const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
         if (!allowVoidOnly && !allowPeriodClose) {
@@ -8821,6 +8867,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     const bk = String(pr.bucket || '').trim();
     const rid = String(pr.row_id || pr.id || '').trim();
     if (!bk || !rid || isServerOwnedCustomRow(bk, rid)) continue;
+    if (TRD_RES_DOM_BKTS_EDGE.has(bk.toLowerCase()) && !canDomTrdRes) {
+      return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to purge stock reservation records.' }, 403);
+    }
     if (!canDomPartners && PARTNER_DOM_BKTS_EDGE.has(bk.toLowerCase())) {
       return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to purge shareholder or partner records.' }, 403);
     }
@@ -8862,6 +8911,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
   for (const rawEk of purgedEditKeys) {
     const ek = String(rawEk || '').trim();
     if (!ek || isServerOwnedRowEditKey(ek)) continue;
+    if (TRD_RES_EDIT_KEY_RE_EDGE.test(ek) && !canDomTrdRes) {
+      return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to purge stock reservation edits.' }, 403);
+    }
     if (!canDomPartners && PARTNER_EDIT_KEY_RE_EDGE.test(ek)) {
       return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to purge shareholder or partner edits.' }, 403);
     }
@@ -9874,6 +9926,8 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
   const prev = (prevDoc && typeof prevDoc === 'object') ? prevDoc : {};
   const sessEmail = String(session.email || '').trim().toLowerCase();
   const canManageSeats = canManageUsersSeat(session);
+  const canManageTrdRes = canManageTrdReservationsSession(session);
+  const canSyncRlsBooks = Boolean((getSessionSeatLens(session) || {}).books);
 
   // Load canonical baseline users from prevDoc or D1 fallback (closes empty-prevDoc bootstrap gap)
   let sqlIdleById = new Map();
@@ -10120,10 +10174,16 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
     const safeIcr = {};
     for (const bk of new Set([...Object.keys(prevIcr), ...Object.keys(incIcr)])) {
       const pList = Array.isArray(prevIcr[bk]) ? prevIcr[bk] : [];
+      if (TRD_RES_DOM_BKTS_EDGE.has(String(bk || '').trim().toLowerCase()) && !canManageTrdRes) {
+        safeIcr[bk] = pList;
+        continue;
+      }
       if (!Object.prototype.hasOwnProperty.call(incIcr, bk)) {
         if (pList.length) safeIcr[bk] = pList;
         continue;
       }
+      const allowTrdResSuper = TRD_RES_DOM_BKTS_EDGE.has(String(bk || '').trim().toLowerCase()) && canManageTrdRes;
+      const canSyncResBooks = allowTrdResSuper ? Boolean((getSessionSeatLens(session) || {}).books) : false;
       const iList = Array.isArray(incIcr[bk]) ? incIcr[bk] : [];
       const pMap = new Map(pList.filter(x => x && (x.id || x.code)).map(x => [String(x.id || x.code).trim(), x]));
       const outB = [];
@@ -10149,6 +10209,9 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
           continue;
         }
         if (!pr && (!irCo || !canAccessCompany(session, irCo) || (irInd && !canAccessGeoIndustrySession(session, irInd)))) continue;
+        if (allowTrdResSuper) {
+          preserveTrdResDepositForNoBooks(ir, pr || null, canSyncRlsBooks);
+        }
         outB.push(ir);
         kept.add(rid);
       }
@@ -11055,9 +11118,12 @@ function scopeStoreDocForSession(docObj, session) {
   }
 
   if (docObj.industryCustomRows && typeof docObj.industryCustomRows === 'object') {
+    const lensSc = getSessionSeatLens(session);
+    const canBooksSc = Boolean(lensSc && lensSc.books);
     const scopedIcr = {};
     for (const [bk, arr] of Object.entries(docObj.industryCustomRows)) {
       if (!Array.isArray(arr)) continue;
+      const isTrdResSc = TRD_RES_DOM_BKTS_EDGE.has(String(bk || '').trim().toLowerCase());
       scopedIcr[bk] = arr.filter(r => {
         if (!r || typeof r !== 'object') return false;
         const co = String(r.company || r.fromCo || r.resort || r.entity || '').trim();
@@ -11065,12 +11131,14 @@ function scopeStoreDocForSession(docObj, session) {
         const indD = inferDomainIndustry(r, bk);
         if (indD && !canAccessGeoIndustrySession(session, indD)) return false;
         return true;
-      });
+      }).map(r => (isTrdResSc ? redactTrdReservationRowForBooksLens(r, canBooksSc) : r));
     }
     copyDoc.industryCustomRows = scopedIcr;
   }
 
   if (docObj.industryRowEdits && typeof docObj.industryRowEdits === 'object') {
+    const lensScE = getSessionSeatLens(session);
+    const canBooksScE = Boolean(lensScE && lensScE.books);
     const scopedIre = {};
     for (const [ek, ev] of Object.entries(docObj.industryRowEdits)) {
       if (!ev || typeof ev !== 'object') continue;
@@ -11078,7 +11146,9 @@ function scopeStoreDocForSession(docObj, session) {
       if (!co || !canAccessCompany(session, co)) continue;
       const indD = inferDomainIndustry(ev, ek);
       if (indD && !canAccessGeoIndustrySession(session, indD)) continue;
-      scopedIre[ek] = ev;
+      const edTbl = String(ev.domainTblKey || '').trim().toLowerCase();
+      const isTrdResEdSc = TRD_RES_DOM_BKTS_EDGE.has(edTbl) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek));
+      scopedIre[ek] = isTrdResEdSc ? redactTrdReservationRowForBooksLens(ev, canBooksScE) : ev;
     }
     copyDoc.industryRowEdits = scopedIre;
   }
@@ -11282,6 +11352,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
     }
   }
   const perms = getSessionWritePerms(session);
+  const canManageTrdRes = canManageTrdReservationsSession(session);
   const isFullSyncWriteSeat = canTouchBookScope(session)
     && (perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry')
     && perms.modifyData && perms.modifyText && perms.canEnterAny && perms.voidData && perms.canWriteGeoConfig;
@@ -11582,10 +11653,16 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
     const safeIcr = {};
     for (const bk of new Set([...Object.keys(prevIcr), ...Object.keys(incIcr)])) {
       const pList = Array.isArray(prevIcr[bk]) ? prevIcr[bk] : [];
+      if (TRD_RES_DOM_BKTS_EDGE.has(String(bk || '').trim().toLowerCase()) && !canManageTrdRes) {
+        safeIcr[bk] = pList;
+        continue;
+      }
       if (!Object.prototype.hasOwnProperty.call(incIcr, bk)) {
         if (pList.length) safeIcr[bk] = pList;
         continue;
       }
+      const allowTrdResSuper = TRD_RES_DOM_BKTS_EDGE.has(String(bk || '').trim().toLowerCase()) && canManageTrdRes;
+      const canSyncResBooks = allowTrdResSuper ? Boolean((getSessionSeatLens(session) || {}).books) : false;
       const iList = Array.isArray(incIcr[bk]) ? incIcr[bk] : [];
       const pMap = new Map(pList.filter(x => x && (x.id || x.code)).map(x => [String(x.id || x.code).trim(), x]));
       const d1IcrMap = new Map();
@@ -11621,10 +11698,11 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         const kvPr = pMap.get(rid) || null;
         const pr = pickSyncBase(d1r, kvPr) || null;
         if (!pr) {
-          if (!perms.canEnterAny) continue;
+          if (!perms.canEnterAny && !allowTrdResSuper) continue;
           let cleanedNew = Object.assign({}, ir);
           sanitizeIncomingTwinKeys(cleanedNew, null, session, perms);
           preserveBookScopeForUntaxedSeat(cleanedNew, null, session);
+          if (allowTrdResSuper) preserveTrdResDepositForNoBooks(cleanedNew, null, canSyncResBooks);
           if (!perms.canWriteGeoConfig || !validateRecordGpsCoords(cleanedNew)) stripGpsFields(cleanedNew);
           else cleanedNew = normalizeIncomingSiteCoordAliases(cleanedNew);
           if (!perms.voidData && Boolean(cleanedNew.voided)) stripVoidFields(cleanedNew);
@@ -11638,6 +11716,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         let sanIr = Object.assign({}, ir);
         sanitizeIncomingTwinKeys(sanIr, pr, session, perms);
         preserveBookScopeForUntaxedSeat(sanIr, pr, session);
+        if (allowTrdResSuper) preserveTrdResDepositForNoBooks(sanIr, pr, canSyncResBooks);
         if (!validateRecordGpsCoords(sanIr)) restoreGpsFieldsFromBase(sanIr, pr);
         else sanIr = normalizeIncomingSiteCoordAliases(sanIr);
         if (!perms.voidData && (nowVoid !== wasVoid || voidNoteChanged)) {
@@ -11669,7 +11748,8 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         if (isSparsePureVoid && !mergedIr.voided) {
           stripVoidFields(mergedIr);
         }
-        if (isReadOnly) {
+        if (allowTrdResSuper) preserveTrdResDepositForNoBooks(mergedIr, pr, canSyncResBooks);
+        if (isReadOnly && !allowTrdResSuper) {
           const allowVoidOnly = Boolean(perms.voidData && (wasVoid !== Boolean(mergedIr.voided) || (wasVoid && Boolean(mergedIr.voided) && hasVoidReasonChange(pr, mergedIr))) && !hasGpsFieldMutation(pr, mergedIr) && !hasNonVoidFieldChange(pr, mergedIr));
           if (allowVoidOnly) {
             const nextRo = Object.assign({}, pr, { voided: Boolean(mergedIr.voided), updated_at: mergedIr.updated_at || pr.updated_at, rev: mergedIr.rev || pr.rev });
@@ -11758,6 +11838,13 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       const d1v = d1IreMap.get(ek) || null;
       const kvPv = prevIre[ek] && typeof prevIre[ek] === 'object' ? prevIre[ek] : null;
       const pv = pickSyncBase(d1v, kvPv) || null;
+      const edTblSync = String((iv && iv.domainTblKey) || (pv && pv.domainTblKey) || '').trim().toLowerCase();
+      const isTrdResEdSync = TRD_RES_DOM_BKTS_EDGE.has(edTblSync) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek));
+      if (isTrdResEdSync && !canManageTrdRes) {
+        if (pv) safeIre[ek] = pv;
+        continue;
+      }
+      const allowTrdResEdSuper = isTrdResEdSync && canManageTrdRes;
       if (pv) {
         const wasVoid = Boolean(pv.voided);
         const nowVoid = Boolean(iv.voided);
@@ -11794,7 +11881,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         if (isSparsePureVoid && !mergedIv.voided) {
           stripVoidFields(mergedIv);
         }
-        if (isReadOnly) {
+        if (isReadOnly && !allowTrdResEdSuper) {
           const allowVoidOnly = Boolean(perms.voidData && (wasVoid !== Boolean(mergedIv.voided) || (wasVoid && Boolean(mergedIv.voided) && hasVoidReasonChange(pv, mergedIv))) && !hasGpsFieldMutation(pv, mergedIv) && !hasNonVoidFieldChange(pv, mergedIv));
           if (!allowVoidOnly && Array.isArray(auditOut) && hasGpsFieldMutation(pv, mergedIv)) {
             const nc = extractEffectivePinCoords(mergedIv);
@@ -11858,7 +11945,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           safeIre[ek] = mergedIv;
         }
       } else {
-        if (isReadOnly) {
+        if (isReadOnly && !allowTrdResEdSuper) {
           if (Array.isArray(auditOut) && (hasAnyGpsField(iv) || hasExplicitGpsKeyInPayload(iv))) {
             const nc = extractEffectivePinCoords(iv);
             auditOut.push({
@@ -12670,6 +12757,7 @@ function overlayUsersKeyOf(uRows) {
 async function mfgUnchangedBase(session, head, keyed, inputs) {
   return sha256HexOf(JSON.stringify([
     MFG_UNCHANGED_KEY_VER,
+    ROW_SYNC_SHAPE_VER,
     String(DEPLOYED_SHELL_VER || ''),
     MIN_SYNC_SHELL_VER,
     String(head.commit),

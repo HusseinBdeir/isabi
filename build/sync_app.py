@@ -337,6 +337,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_official_only_phase1.mjs", "node"),  # Phase 1 Official Only Row Exclusion & IVA UI retirement across all 8 Mfg tables, RBAC, Undo, Linked Guard
     ("isabi-app", "build/verify_off_hours_phase_a.mjs", "node"),  # Phase A: Ghost Night Load Guard (S25), Night Cash Handover, Overnight Handover Bridge across 6 verticals
     ("isabi-app", "build/verify_trading_ui_phase1.mjs", "node"),  # Phase 1 Trading & 5-vertical Daily Ops Bento fix, Partners & Capital sidebar item, zero non-GL codes/raw hash IDs, serialized reorder & zero seeded Overpaid alerts
+    ("isabi-app", "build/verify_trading_ui_phase2.mjs", "node"),  # Phase 2 Trading 5-stage Shipment-to-Showroom Pipeline, Owner/Supervisor Stock Reservations, Customer Advance Match (>=$50), + Sell / + PDI & Edge/Server RBAC
     ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),  # Phase 2 + Rec #1: 5 sibling verticals + rollup Official Only exclusion, Rec #1 #tables & Ctrl+K cross-register review, EN/AR/FR
     ("isabi", "build/verify_bundle_minify_and_i18n.py", "python"),  # Speed Wave 1: esbuild JS minification + sha256 stamp, split i18n_{ar,fr}.js, lazy LOWER_DICT & 7-module SW SHELL_ASSETS trim
 ]
