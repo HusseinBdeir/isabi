@@ -342,6 +342,8 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),  # Phase 2 + Rec #1: 5 sibling verticals + rollup Official Only exclusion, Rec #1 #tables & Ctrl+K cross-register review, EN/AR/FR
     ("isabi-app", "build/verify_speed_wave2a.mjs", "node"),  # Speed Wave 2A: micro-step idle prewarm, WebKit iOS 18.2 two-step paint, <500ms first-visit entities/statements/fleet_equip & $0.00 parity across 6 verticals
     ("isabi", "build/verify_bundle_minify_and_i18n.py", "python"),  # Speed Wave 1: esbuild JS minification + sha256 stamp, split i18n_{ar,fr}.js, lazy LOWER_DICT & 7-module SW SHELL_ASSETS trim
+    ("isabi", "build/verify_statutory_seals_edge.mjs", "node"),  # Edge: statutory_filing_seals AES-256-GCM R2 + D1 metadata, RBAC, step-up & tamper guard
+    ("isabi-app", "build/verify_official_books_phase_c.mjs", "node"),  # Official Books Phase C (Option C2) + Rec #3 + internal HT/VAT/TTC/CSV reconciliation across all 6 verticals
 ]
 
 

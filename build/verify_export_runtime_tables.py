@@ -84,7 +84,8 @@ try:
     ok("user_totp_push_nonces is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "user_totp_push_nonces" in schema_cols and "user_totp_push_nonces" in RUNTIME)
     ok("kiosk_totp is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp" in schema_cols and "kiosk_totp" in RUNTIME)
     ok("kiosk_totp_audit is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp_audit" in schema_cols and "kiosk_totp_audit" in RUNTIME)
-    ok("release_data_only.EDGE_OWNED covers all EDGE_RUNTIME_TABLES incl. geo, passkey & totp tables", set(rdo.EDGE_OWNED) >= set(eds.EDGE_RUNTIME_TABLES) and {"geo_audit_log", "geo_gate_suggestions", "user_passkeys", "passkey_challenges", "user_totp", "user_totp_push", "user_totp_challenges", "user_totp_push_nonces", "kiosk_totp", "kiosk_totp_audit"} <= set(rdo.EDGE_OWNED))
+    ok("statutory_filing_seals is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "statutory_filing_seals" in schema_cols and "statutory_filing_seals" in RUNTIME)
+    ok("release_data_only.EDGE_OWNED covers all EDGE_RUNTIME_TABLES incl. geo, passkey, totp & statutory seal tables", set(rdo.EDGE_OWNED) >= set(eds.EDGE_RUNTIME_TABLES) and {"geo_audit_log", "geo_gate_suggestions", "user_passkeys", "passkey_challenges", "user_totp", "user_totp_push", "user_totp_challenges", "user_totp_push_nonces", "kiosk_totp", "kiosk_totp_audit", "statutory_filing_seals"} <= set(rdo.EDGE_OWNED))
     dbp = tmp / "local.db"
     conn = sqlite3.connect(str(dbp))
     conn.execute("CREATE TABLE customers (id TEXT PRIMARY KEY, name TEXT)")
@@ -99,6 +100,7 @@ try:
     conn.execute("CREATE TABLE user_totp (user_id TEXT PRIMARY KEY, secret_enc TEXT, last_used_step INTEGER)")
     conn.execute("CREATE TABLE kiosk_totp (site_key TEXT NOT NULL, scope TEXT NOT NULL, subject_id TEXT NOT NULL, secret_enc TEXT NOT NULL DEFAULT '', PRIMARY KEY (site_key, scope, subject_id))")
     conn.execute("CREATE TABLE kiosk_totp_audit (id TEXT PRIMARY KEY, site_key TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '')")
+    conn.execute("CREATE TABLE statutory_filing_seals (seal_id TEXT PRIMARY KEY, entity_key TEXT NOT NULL DEFAULT '', cutoff_date TEXT NOT NULL DEFAULT '')")
     conn.execute("INSERT INTO customers VALUES ('c-local-1', 'Acme')")
     conn.execute("INSERT INTO push_subscriptions VALUES ('ps-local-1', 'https://fcm.googleapis.com/fcm/send/local-test', 'u-test')")
     conn.execute("INSERT INTO override_requests VALUES ('ovr-1-deadbeef', 'pending', 'u-test')")
@@ -111,6 +113,7 @@ try:
     conn.execute("INSERT INTO user_totp VALUES ('u1', 'lv1.test', 12345)")
     conn.execute("INSERT INTO kiosk_totp VALUES ('launa', 'pos', 'sup1', 'kv1.test')")
     conn.execute("INSERT INTO kiosk_totp_audit VALUES ('kta-1-deadbeef', 'launa', 'pos', 'enroll')")
+    conn.execute("INSERT INTO statutory_filing_seals VALUES ('wtc:2026-11-01:2026-11-30', 'wtc', '2026-11-30')")
     conn.commit()
     conn.close()
 
@@ -125,7 +128,7 @@ try:
 
     man = tmp / "manifest.json"
     prev = dict(meta["row_hashes"])
-    for t, pk in (("override_audit", "ova-live-1"), ("override_requests", "ovr-live-1"), ("saved_views", "sv-live-1"), ("geo_audit_log", "ga-live-1"), ("geo_gate_suggestions", "gs-live-1"), ("push_subscriptions", "ps-live-1"), ("user_passkeys", "pk-live-1"), ("passkey_challenges", "pkc-live-1"), ("user_totp", "u1"), ("kiosk_totp_audit", "kta-live-1"), ("customers", "c-vanished")):
+    for t, pk in (("override_audit", "ova-live-1"), ("override_requests", "ovr-live-1"), ("saved_views", "sv-live-1"), ("geo_audit_log", "ga-live-1"), ("geo_gate_suggestions", "gs-live-1"), ("push_subscriptions", "ps-live-1"), ("user_passkeys", "pk-live-1"), ("passkey_challenges", "pkc-live-1"), ("user_totp", "u1"), ("kiosk_totp_audit", "kta-live-1"), ("statutory_filing_seals", "wtc:2026-10-01:2026-10-31"), ("customers", "c-vanished")):
         prev[eds.encode_row_key(t, (pk,))] = "0" * 64
     prev[eds.encode_row_key("kiosk_totp", ("launa", "pos", "sup1"))] = "0" * 64
     man.write_text(json.dumps({"row_hashes": prev}), encoding="utf-8")

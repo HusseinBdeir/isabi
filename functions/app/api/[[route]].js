@@ -55,6 +55,7 @@ import { handleDayClosePush } from '../../_lib/web_push.js';
 import { handlePushApi } from '../../_lib/approval_push.js';
 import { handlePasskeysApi } from '../../_lib/webauthn.js';
 import { handleTotpApi } from '../../_lib/totp.js';
+import { handleStatutorySeals } from '../../_lib/statutory_seals.js';
 import {
   applyEdgeCors,
   canAccessCompany,
@@ -87,7 +88,8 @@ const DEMO_EMPTY_GET_ROUTES = new Set([
   '/kiosk_optical_diag',
   '/industry_domain_store',
   '/day-close-push',
-  '/push/config'
+  '/push/config',
+  '/statutory_seals'
 ]);
 
 const DEMO_AI_MAX_BYTES = 1572864; // 1.5 MB ceiling on unauthenticated Demo AI payloads
@@ -349,6 +351,7 @@ async function routeAppApi(context) {
       if (subPath === '/industry_domain_store') return jsonResponse({ ok: true, demo: true, industryCustomRows: {}, industryRowEdits: {} });
       if (subPath === '/day-close-push') return jsonResponse({ ok: true, demo: true, subscribed: false, endpointCount: 0, vapidPublicKey: '', closeHourBeirut: 18, whatsappPhone: '', lang: 'en', scopeKey: '', lastSentDate: '' });
       if (subPath === '/push/config') return jsonResponse({ ok: true, demo: true, enabled: false, publicKey: '', reason: 'demo' });
+      if (subPath === '/statutory_seals') return jsonResponse({ ok: true, demo: true, seals: [] });
     }
     if (subPath === '/smart-scan' && request.method === 'POST' && body && body.phoneScanSid) {
       return handlePhoneSmartScanRoute(request, env, body, rawBytes, parseError);
@@ -374,7 +377,7 @@ async function routeAppApi(context) {
       if (subPath === '/smart-scan') return handleEdgeSmartScan(request, env, body, null);
       return handleEdgeAiEdge(request, env, body, null);
     }
-    if (request.method === 'POST' && ['/records', '/industry_domain_store', '/geo_config', '/sync'].includes(subPath)) {
+    if (request.method === 'POST' && ['/records', '/industry_domain_store', '/geo_config', '/sync', '/statutory_seals'].includes(subPath)) {
       if (!env || !env.DB) {
         return jsonResponse({ ok: false, error: 'Database unavailable' }, 503);
       }
@@ -484,6 +487,10 @@ async function routeAppApi(context) {
 
   if (subPath === '/blobs') {
     return handleBlobs(request, env, session, url, body);
+  }
+
+  if (subPath === '/statutory_seals') {
+    return handleStatutorySeals(request, env, session, url, body);
   }
 
   if (subPath === '/telematics' && (request.method === 'GET' || request.method === 'POST')) {

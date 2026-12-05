@@ -89,6 +89,7 @@ EDGE_RUNTIME_TABLES = {
     "user_totp_push_nonces",
     "kiosk_totp",
     "kiosk_totp_audit",
+    "statutory_filing_seals",
 }
 
 MULTI_INDUSTRY_COMPANIES = (
