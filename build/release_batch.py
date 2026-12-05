@@ -3080,6 +3080,9 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
     holder = holder.strip()
     if not holder:
         raise BatchError("--holder is needed (who is releasing)")
+    if _on_battery():   # lead and ship ask first and answer BATTERY / WAITING; this stops a take typed by hand
+        raise BatchError(f"this PC runs on battery: no batch is taken (browser suites time out on battery). Take it on AC "
+                         f"({BATTERY_HOLD_ENV}=off takes one anyway).")
     batch_cap(max_changes)  # a bad limit stops here; the limit itself is set under the lock, from the line as it is then
     app = app_root(cwd)
     old = _local_json(cwd, BATCH_FILE)
@@ -3847,6 +3850,10 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
             # Forming a batch takes minutes on a loaded PC. Starting it at the end of a long wait risks the command
             # being cut off with the lock held: hand the turn back to the session to run take on its own clock.
             return "TURN", msg + " Too little of this command's time is left to form the batch safely.", None
+        if _on_battery():
+            return "WAITING", (f"{msg} This PC runs on battery, so it takes no batch (browser suites time out on battery): "
+                               "your change keeps its place; the host's driver or another PC leads, or run the same "
+                               "command again on AC."), None
         try:
             batch = take(cwd, holder=holder, version=version, quiet=quiet, max_changes=max_changes)
         except BatchError:
@@ -4774,9 +4781,11 @@ def _static_units(cwd: Path, app: Path) -> list[dict]:
         if rel == "build/verify_public_names.py":
             env["ISABI_NAMES_REQUIRE_REPO"] = "1"
         label = f"{repo_k}/{rel}" + (" " + " ".join(args) if args else "")
+        # retry: run once more on failure like every other check (seconds), so a failure is seen twice before drive
+        # --auto-drop judges it (a check can still trip once on the PC: a node child that fails to start, a locked file).
         units.append({"step": "static", "key": f"static:{label}", "label": label, "cwd": root,
                       "argv": [sys.executable if rel.endswith(".py") else "node", rel, *args], "env": env,
-                      "timeout": STATIC_GATE_TIMEOUT_S})
+                      "timeout": STATIC_GATE_TIMEOUT_S, "retry": True})
     return units
 # sync_app.py stops a release gate after 600 s, and a browser gate spends part of that queued for the PC's one browser
 # slot. The leader goes next but never interrupts a running suite (a speed run takes 10 to 20 minutes), so lead allows
@@ -5439,7 +5448,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                                f"so the batch went back to the line ({', '.join(ids)} keep their places; nobody was left "
                                "out) and the release lock is free. Lead again on AC: steps that passed on the same trees "
                                "are not run again."),
-                   step=u["step"], key=u["key"], version=shell, entries=ids)
+                   # No `step` / `key`: a drive from before the hold reads a step as a failure to judge (_auto_recover)
+                   # and would look for a batch that is gone; without them it reports the message and stops.
+                   heldBefore=u["key"], version=shell, entries=ids)
 
     def battery_rerun(u: dict, failed_logs: list[Path], note: str) -> bool:
         """A browser step failed while this PC was on battery: not counted, run again on AC (the top of the loop waits
@@ -5467,6 +5478,12 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             idx += 1
             continue
         batch, lock = _leading(cwd)  # still this batch's lock? (raises when it was lost or taken over)
+        if unit["step"] == "static" and ("commit" in st["done"] or RL.last_deploy(lock)):
+            # A record written by a lead from before the static step, resumed after its commit or deploy: these checks
+            # belong before the commit only. Run now, a failure would stop a batch that may be live, at a step that
+            # neither drive nor the host runs again (they rerun deploy and push).
+            idx += 1
+            continue
         if key not in ("done", "push:app", "push:site") and RL.minutes_left(lock) < RL.DEFAULT_TTL_MIN - 10:
             RL.renew(cwd, quiet=True)
         if unit["step"] in POWER_STEPS and not RL.last_deploy(lock) and not _wait_for_ac(
@@ -6045,6 +6062,8 @@ def _check_on_main(cwd: Path, app: Path, batch: dict, res: dict, alone_gate: tup
         _run(["reset", "--hard", "-q"], repo)
         _run(["checkout", "-q", "--no-track", "-B", batch["branch"], sha], repo)
     holder = str(batch.get("holder") or "")
+    if unit is not None and unit.get("step") == "static" and key not in {u["key"] for u in _static_units(cwd, app)}:
+        return "pass"  # main has no such check, or an older one that does not know its flag: it came with this change
     if unit is not None and unit.get("gate"):
         where, _sep, cmd = unit["gate"].partition(":")
         script = (cmd.split() + ["", ""])[1].replace("\\", "/")
@@ -6192,6 +6211,18 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
     flakes = int(seen.get("flakes") or 0) if same else 0
     alone_fails = bool(seen.get("aloneFails")) if same else False
     why_again = ""
+
+    def not_judged(what: str, *, trees_are_main: bool = False) -> tuple[str, str]:
+        """The PC was on battery at some moment while a check ran to judge this failure (alone, per change on main, or
+        on main in these trees): whatever it answered says nothing. Nobody is left out, no main-red mark is written,
+        nothing is counted. The trees are main after _check_on_main, so that batch goes back to the line ("next")."""
+        say(f"[drive] {label}: this PC ran on battery while {what}: not judged, nobody left out; the batch runs again on AC")
+        _log_event("retry", batch, key=key, sig=sig, note=f"on battery while {what}: not judged")
+        if trees_are_main:
+            abort(cwd, quiet=True)
+            return "next", ""
+        return "again", ""
+
     if offline:
         count += 1
         if count >= 2:  # noqa: PLR2004
@@ -6199,12 +6230,15 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
                             "change was left out and the batch is intact, with the lock held. Run drive again once the "
                             "network is back.")
         why_again = "this PC cannot reach the repository"
-    elif step == "static" or (step != "sync" and retries >= 1):
-        count += 2  # lead ran it a second time before it stopped (a static check answers the same every run)
+    elif step != "sync" and retries >= 1:
+        count += 2  # lead ran it a second time before it stopped (static checks too: they carry retry like the rest)
     elif speed:
         count, alone_fails = 2, True
     elif runs_alone and not timed_out:
-        verdict = _gate_alone(cwd, app, gate[0], gate[1], holder=holder, tag=f"{tag}-again")[0]
+        with _PowerWatch() as pw_alone:
+            verdict = _gate_alone(cwd, app, gate[0], gate[1], holder=holder, tag=f"{tag}-again")[0]
+        if pw_alone.seen:
+            return not_judged("the gate ran alone on the batch")
         if verdict == "fail":
             count, alone_fails = 2, True
         elif verdict == "pass":
@@ -6243,7 +6277,10 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
     # Only a gate seen to fail by itself on the batch: one that fails inside sync_app.py alone says nothing by itself.
     if gate and alone_fails and gate[1] not in _NON_ISOLATABLE_GATES and len(entries) > 1:
         main_red: list[str] = []
-        iso_id = _isolate_sync_gate_culprit(cwd, app, entries, gate[0], gate[1], main_red=main_red)
+        with _PowerWatch() as pw_iso:
+            iso_id = _isolate_sync_gate_culprit(cwd, app, entries, gate[0], gate[1], main_red=main_red)
+        if pw_iso.seen:
+            return not_judged("each change was tried alone on main")
         if iso_id:
             return leave_out(iso_id, f"{label} failed (isolated)")
         if main_red and _set_gate_aside(batch, label, key=key, sig=sig, ids=ids, say=say,
@@ -6260,7 +6297,11 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
             # free by then, or main has no screen change to time) would not be the same test. Nobody is judged on it.
             on_main, how = "unknown", ""
         else:
-            on_main, how = _check_on_main(cwd, app, batch, res, gate if (alone_fails and main_fair) else None), " (main passes it alone)"
+            with _PowerWatch() as pw_main:
+                on_main = _check_on_main(cwd, app, batch, res, gate if (alone_fails and main_fair) else None)
+            how = " (main passes it alone)"
+            if pw_main.seen and step in POWER_STEPS:   # a static check answers the same on battery: judged as usual
+                return not_judged("the check ran on main", trees_are_main=True)
         if on_main == "pass":
             return leave_out(units[0][-1]["id"], f"{label} failed{how}")
         base = batch.get("base") or {}
@@ -6416,6 +6457,18 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     say(f"[drive] {len(waiting)} waiting; another session is releasing: {RL.describe(lock)}")
                     _sleep(max(0, poll_s))
                     continue
+                if _on_battery():
+                    # No batch on battery (browser suites time out), and no set-aside gate tried on main either (a
+                    # browser gate failing on battery would stay set aside): the lock stays free for another PC.
+                    # Asked before _hold_pick, which fetches both repositories.
+                    wait_from = _mono() if wait_from is None else wait_from
+                    if _mono() - wait_from >= max(0, wait_s):
+                        return "WAITING", (f"{len(waiting)} waiting, and this PC has been on battery for "
+                                           f"{(_mono() - wait_from) / 60:.0f} min: no batch is taken on battery. "
+                                           f"{tally()}. Run drive again on AC.")
+                    say(f"[drive] {len(waiting)} waiting; this PC runs on battery: no batch is taken until it is on AC")
+                    _sleep(max(0, poll_s))
+                    continue
                 if not _hold_pick(cwd, app, waiting):
                     until = min((str((e.get("hold") or {}).get("until") or "") for e in waiting if _held(e)), default="?")
                     unticketed = [e for e in waiting if not _has_ticket(e)]
@@ -6428,17 +6481,6 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     return "HELD", (f"{len(waiting)} waiting, none can be led now: held changes (each failed a shared check "
                                     "twice with nothing to compare it with; nobody was left out; see status) and any change "
                                     f"built on one wait until another change joins, or {until} at the latest. {tally()}.")
-                if _on_battery():
-                    # No batch on battery (browser suites time out), and no set-aside gate tried on main either (a
-                    # browser gate failing on battery would stay set aside): the lock stays free for another PC.
-                    wait_from = _mono() if wait_from is None else wait_from
-                    if _mono() - wait_from >= max(0, wait_s):
-                        return "WAITING", (f"{len(waiting)} waiting, and this PC has been on battery for "
-                                           f"{(_mono() - wait_from) / 60:.0f} min: no batch is taken on battery. "
-                                           f"{tally()}. Run drive again on AC.")
-                    say(f"[drive] {len(waiting)} waiting; this PC runs on battery: no batch is taken until it is on AC")
-                    _sleep(max(0, poll_s))
-                    continue
                 if auto_drop:
                     _recheck_gates_set_aside(cwd, app, say)
                 red = _main_red_note(cwd, app) if auto_drop else ""

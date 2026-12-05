@@ -2578,6 +2578,141 @@ def main() -> int:  # noqa: PLR0915
             check(st_pfb == "BATTERY" and keys(n_pf) == [] and "nothing failed" in msg_pfb and "Run preflight again on AC" in msg_pfb,
                   f"13f a preflight on battery waits {RB.PREFLIGHT_BATTERY_WAIT_MIN} min for AC, then stops with BATTERY (exit 5), "
                   "never FAILED: no ticket is voided for a battery")
+            # 13g. the uncounted reruns stop at BATTERY_RERUNS_PER_STEP: a step that keeps failing as the PC keeps
+            # dropping to battery then counts like any failure (lock held), never a loop
+            bt8 = join(1, "bt8")
+
+            def drops_every_time(key: str):
+                if key == "main:desktop":
+                    power["bat"], power["ac_after"] = True, 1
+                    return 1
+                return None
+
+            extra["on_exec"] = drops_every_time
+            n_bt8, l_bt8 = len(calls), log_len()
+            tick()
+            try:
+                (st_8, _m), _o = said(RB.lead, D, holder="driver")
+            finally:
+                extra.pop("on_exec", None)
+            power["bat"] = False
+            check(st_8 == "FAILED" and keys(n_bt8).count("main:desktop") == 1 + RB.BATTERY_RERUNS_PER_STEP
+                  and events(l_bt8).count("battery_rerun") == RB.BATTERY_RERUNS_PER_STEP
+                  and RL.held_by_me(RL.read_remote_lock(S[0])[1], D),
+                  f"13g a step that failed on battery runs again at most {RB.BATTERY_RERUNS_PER_STEP} times; then it counts "
+                  "(FAILED, the lock held)")
+            (st_8b, _m), _o = said(RB.lead, D)
+            check(st_8b == "SHIPPED" and V.entry(S[0], bt8["id"]).get("state") == "shipped", "13g on AC, lead carries on and ships")
+            # 13h. the two main suites side by side (2 lanes): one fails as the PC drops to battery, the other passes; only
+            # the failed one runs again, on AC
+            class _AliveProc:
+                def poll(self):
+                    return None
+
+            @contextlib.contextmanager
+            def fake_hold(*_a, lanes=2, **_kw):
+                yield RB.BL.BrowserLanePool(active=True, lane_files=[str(tmp / f"lane-{i}.lock") for i in range(lanes)],
+                                            holder_proc=_AliveProc())
+
+            real_hold = RB.BL.hold_browser_lanes
+            lane_env = {k: os.environ.get(k) for k in (RB.BL.BROWSER_LANES_FORCE_ENV, RB.BL.BROWSER_LANES_ENV)}
+            RB.BL.hold_browser_lanes = fake_hold
+            os.environ[RB.BL.BROWSER_LANES_FORCE_ENV], os.environ[RB.BL.BROWSER_LANES_ENV] = "1", "2"
+            bt9 = join(1, "bt9")
+            seen_pair: list[str] = []
+
+            def desktop_drops(key: str):
+                if key == "main:desktop" and not seen_pair:
+                    seen_pair.append(key)
+                    power["bat"], power["ac_after"] = True, 2
+                    return 1
+                return None
+
+            extra["on_exec"] = desktop_drops
+            n_bt9 = len(calls)
+            tick()
+            try:
+                (st_9, _m), out_9 = said(RB.lead, D, holder="driver")
+            finally:
+                extra.pop("on_exec", None)
+                RB.BL.hold_browser_lanes = real_hold
+                for k, v in lane_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            check(st_9 == "SHIPPED" and keys(n_bt9).count("main:desktop") == 2 and keys(n_bt9).count("main:mobile") == 1
+                  and "while this PC was on battery: not counted" in out_9,
+                  "13h side by side, the suite that failed on battery runs again on AC; the one that passed is not run twice")
+            # 13i. drive --auto-drop judges nothing on what it ran while the PC was on battery. On main (the one-change
+            # case): no change left out and no main-red mark; the batch goes back to the line.
+            bt10 = join(1, "bt10")
+
+            def fails_here_drops_on_main(unit, log, env, cwd):
+                rc = fake_exec(unit, log, env, cwd)
+                if unit["key"] == "main:desktop":
+                    if (cwd.parent / "isabi-app" / "js" / "bt10.js").exists():
+                        return 1
+                    power["bat"], power["ac_after"] = True, -1   # run on main to judge it: the PC drops to battery
+                    return 1
+                return rc
+
+            tick()
+            st_10, msg_10, out_10 = driven(fails_here_drops_on_main, wait_s=60)
+            e_10 = V.entry(S[0], bt10["id"])
+            check(st_10 == "WAITING" and e_10.get("state") == "waiting" and not e_10.get("leftOutAt")
+                  and "while the check ran on main: not judged" in out_10 and "on battery" in msg_10
+                  and not (RL.git_dir(D) / RB.MAIN_RED_FILE).exists() and RL.read_remote_lock(S[0]) == ("", {}),
+                  "13i a check run on main to judge a failure, met by battery: nobody left out, no main-red hold, the batch "
+                  "back in the line; drive then waits for AC")
+            power["bat"] = False
+            (st_10b, _m), _o = said(RB.drive, D, holder="driver", poll_s=0, batches=1)
+            check(st_10b == "DONE" and V.entry(S[0], bt10["id"]).get("state") == "shipped", "13i on AC, it ships")
+            # 13j. ... and on a gate run alone on the batch, and on each change tried alone on main (several changes)
+            bt11a, bt11b = join(1, "bt11a"), join(2, "bt11b")
+            gate_a = "isabi-app/build/verify_a.mjs"
+            alone_drops = [True]
+
+            def sync_gate_fails(unit, log, env, cwd):
+                rc = fake_exec(unit, log, env, cwd)
+                if unit["key"] == "sync" and (cwd.parent / "isabi-app" / "js" / "bt11b.js").exists():
+                    with open(log, "a", encoding="utf-8") as fh:
+                        fh.write(f"ERROR: release gate {gate_a} failed (exit 1, 1.0s) in sync_app.py!\n")
+                    return 1
+                if unit["key"].startswith("alone:"):
+                    if alone_drops[0]:
+                        power["bat"], power["ac_after"] = True, -1
+                    return 1
+                return rc
+
+            RB._lead_exec = sync_gate_fails
+            real_iso = RB._isolate_sync_gate_culprit
+            try:
+                tick()
+                res_11 = spawn_here(D, holder="driver", max_changes=None, retries=1)
+                did_a, out_a = said(RB._auto_recover, D, D.parent / "isabi-app", res_11, retries=1, say=print, quiet=True)
+                power["bat"], alone_drops[0] = False, False
+
+                def iso_on_battery(*_a, **_k):
+                    power["bat"] = True
+                    return bt11b["id"]
+
+                RB._isolate_sync_gate_culprit = iso_on_battery
+                did_b, out_b = said(RB._auto_recover, D, D.parent / "isabi-app", res_11, retries=1, say=print, quiet=True)
+            finally:
+                RB._lead_exec, RB._isolate_sync_gate_culprit = fake_exec, real_iso
+                power["bat"] = False
+            lock_11 = RL.read_remote_lock(S[0])[1]
+            check(res_11.get("state") == "FAILED" and res_11.get("step") == "sync"
+                  and did_a == ("again", "") and "while the gate ran alone on the batch: not judged" in out_a
+                  and did_b == ("again", "") and "while each change was tried alone on main: not judged" in out_b
+                  and sorted(lock_11.get("batch") or []) == sorted([bt11a["id"], bt11b["id"]])
+                  and all(V.entry(S[0], x["id"]).get("state") == "waiting" for x in (bt11a, bt11b)),
+                  "13j a gate run alone on the batch, or each change tried alone on main, while on battery: nobody left out, "
+                  "the batch kept whole")
+            (st_11, _m), _o = said(RB.lead, D)
+            check(st_11 == "SHIPPED" and all(V.entry(S[0], x["id"]).get("state") == "shipped" for x in (bt11a, bt11b)),
+                  "13j on AC, lead carries on and ships both")
         finally:
             RB._on_battery, RB._sleep = real_on_battery, gate_sleep
             extra.pop("on_exec", None)
@@ -2607,7 +2742,8 @@ def main() -> int:  # noqa: PLR0915
               "14a a form-craft gate that knows --inventory-only runs in the static step, with that flag")
         check(RB.LEAD_STEPS[0] == "static" and "static" in RB.PRE_DEPLOY_STEPS and "static" not in RB.POWER_STEPS
               and "static" not in RB.PASS_STEPS,
-              "14a static is the first step, before the deploy, never waits for AC and always runs (never kept as a pass)")
+              "14a static is the first step, before the deploy, never waits for AC, and always runs in lead (a whole-step "
+              "pass there covers gates, main and sync only)")
         for repo, rel in ((seed_app, "build/verify_gate_theme_switch.py"), (seed, "build/verify_deploy_preflight.py")):
             git(repo, "fetch", "-q", "origin")
             git(repo, "checkout", "-q", "-f", "-B", "main", "origin/main")
@@ -2638,6 +2774,28 @@ def main() -> int:  # noqa: PLR0915
         st_pf2, _m = quiet(RB.preflight, S[0], holder="session 1", summary="sc_pf change", app_branch="wt/sc_pf")
         check(st_pf2 == "PASSED" and keys(n_pf2)[:3] == [theme, pre, "main:desktop"],
               "14d preflight runs the static checks first, before the main suite")
+        # 14e. a lead record from before the static step, resumed after its commit (the upgrade seam): the static checks
+        # are never run after the commit or a deploy, where a failure would stop a batch that may be live
+        sc2 = join(1, "sc2")
+        deploy_once: list[str] = []   # the deploy step alone, once (fail["deploy"] would also hit verify_deploy_preflight)
+        extra["on_exec"] = lambda k: (deploy_once.append(k) or 1) if k == "deploy" and not deploy_once else None
+        n_e0 = len(calls)
+        tick()
+        try:
+            (st_e1, _m), _o = said(RB.lead, D, holder="driver")
+        finally:
+            extra.pop("on_exec", None)
+        lead_rec = RL.git_dir(D) / RB.LEAD_FILE
+        check(st_e1 == "FAILED" and lead_rec.exists() and keys(n_e0).count(pre) == 1 and keys(n_e0)[-1] == "deploy",
+              "14e the deploy step fails once after the static checks, the main suites, the sync and the commit")
+        rec_e = json.loads(lead_rec.read_text(encoding="utf-8")) if lead_rec.exists() else {}
+        rec_e["done"] = [k for k in rec_e.get("done") or [] if not k.startswith("static:")]
+        lead_rec.write_text(json.dumps(rec_e), encoding="utf-8")
+        n_e = len(calls)
+        (st_e2, _m), _o = said(RB.lead, D)
+        check(st_e1 == "FAILED" and "commit" in rec_e["done"] and st_e2 == "SHIPPED"
+              and keys(n_e) == ["deploy", "push:app", "push:site"] and V.entry(S[0], sc2["id"]).get("state") == "shipped",
+              "14e a batch resumed after its commit from a record with no static step runs deploy and the pushes only")
 
         # 11. wiring
         check(V.exits(RB.main, ["drive"]) == 2 and V.exits(RB.main, ["lead", "--max", "few"]) == 2,

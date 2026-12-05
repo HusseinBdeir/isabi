@@ -35,8 +35,10 @@ RESULTS: list[tuple[bool, str]] = []
 LIVE_FLAG = "--live"
 LIVE_STAMP_ENV = "ISABI_WSL_FAST_LIVE_STAMP"
 LIVE_KEEP = 20
-# What the live sections test: the helper, this gate, and the release scripts whose WSL2 merge paths section 6 runs.
-LIVE_WATCHED = ("_wsl_fast.py", "verify_wsl_fast.py", "release_batch.py", "release_lock.py")
+# What the live sections test: the helper, this gate, and the release scripts whose WSL2 merge paths section 6 runs
+# (with the modules release_batch.py imports).
+LIVE_WATCHED = ("_wsl_fast.py", "verify_wsl_fast.py", "release_batch.py", "release_lock.py", "_browser_lanes.py",
+                "gates_set_aside.py")
 
 
 def check(ok: bool, name: str) -> None:
