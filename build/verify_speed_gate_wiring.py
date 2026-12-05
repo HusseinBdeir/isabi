@@ -287,6 +287,7 @@ try:
 
             os.environ[sa.SYNC_JOBS_ENV] = "6"
             saved_lanes = os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
+            saved_gt = os.environ.pop(sa.GATE_TIMEOUT_ENV, None)
             saved_bat = os.environ.get(sa.BL.BATTERY_ENV)
             saved_quiet = os.environ.get(sa.BL.QUIET_HOST_ENV)
             saved_ram = os.environ.get(sa.BL.FREE_RAM_MB_ENV)
@@ -343,6 +344,10 @@ try:
                     os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
                 else:
                     os.environ[sa.BL.BROWSER_LANES_ENV] = saved_lanes
+                if saved_gt is None:
+                    os.environ.pop(sa.GATE_TIMEOUT_ENV, None)
+                else:
+                    os.environ[sa.GATE_TIMEOUT_ENV] = saved_gt
                 if saved_bat is None:
                     os.environ.pop(sa.BL.BATTERY_ENV, None)
                 else:
@@ -699,7 +704,11 @@ def _sync_run_10(env_skip: bool, **kw) -> dict:
     return seen
 
 
-POST_10 = ["isabi/build/verify_deployed_shell.py", "isabi/build/verify_min_shell_parity.py"]
+POST_10 = [
+    "isabi/build/verify_deployed_shell.py",
+    "isabi/build/verify_min_shell_parity.py",
+    "isabi/build/verify_bundle_minify_and_i18n.py",
+]
 plain_10 = _sync_run_10(False)
 check(plain_10["release"] is False and not plain_10["speed"] and plain_10["post"] == POST_10 and plain_10["copied"] >= 1,
       "10 a plain sync runs RELEASE_GATES, the speed gate, the copy, then the two gates on the bundle", repr(plain_10))

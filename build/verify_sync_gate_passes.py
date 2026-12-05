@@ -178,21 +178,22 @@ def main() -> int:  # noqa: PLR0915
         # 5. never kept: a gate run without keep_pass (the gates on the synced bundle)
         with open(in_f, "w", encoding="utf-8") as fh:
             json.dump({"v": 1, "gates": {g: {"at": iso(NOW), "secs": 2.0} for g in (
-                ID_A, ID_B, "isabi/build/verify_deployed_shell.py", "isabi/build/verify_min_shell_parity.py")}}, fh)
+                ID_A, ID_B, "isabi/build/verify_deployed_shell.py", "isabi/build/verify_min_shell_parity.py",
+                "isabi/build/verify_bundle_minify_and_i18n.py")}}, fh)
         res, _s, _o, _e = run(sa._run_gate, *G_A, 600, "--skip-release-gates", in_file=in_f, out_file=out_f)
         check(res is not None and not res.get("kept") and len(calls) == 1 and not os.path.exists(out_f),
               "a gate run without keep_pass runs whatever the list says, and is not written")
         src = open(os.path.join(BUILD, "sync_app.py"), encoding="utf-8").read()
         post = src[src.index("t_post = time.monotonic()"):src.index('telemetry["syncTiers"]["post_sync"]')]
-        check(post.count("_run_gate(") == 2 and "keep_pass" not in post and "verify_deployed_shell.py" in post
-              and "verify_min_shell_parity.py" in post,
-              "the two gates on the synced bundle are run without keep_pass: they read what this very run wrote")
+        check(post.count("_run_gate(") == 3 and "keep_pass" not in post and "verify_deployed_shell.py" in post
+              and "verify_min_shell_parity.py" in post and "verify_bundle_minify_and_i18n.py" in post,
+              "the three gates on the synced bundle are run without keep_pass: they read what this very run wrote")
         check(src.count("keep_pass=True") == 1 and src.count("keep_pass=keeps(repo, rel)") == 2,
               "keep_pass is asked for in three places only: the gates run one by one, the gates run in the pool, the speed gate")
-        # ...and the same two gates' earlier runs, among RELEASE_GATES before the copy, are never kept either
+        # ...and the same three gates' earlier runs, among RELEASE_GATES before the copy, are never kept either
         bundle = [(r, rel, "python") for r, rel in sa.POST_SYNC_ONLY_GATES]
-        check(len(bundle) == 2 and all(g in real_gates for g in bundle),
-              "the two gates on the bundle are also in RELEASE_GATES (they run before the copy too)")
+        check(len(bundle) == 3 and all(g in real_gates for g in bundle),
+              "the three gates on the bundle are also in RELEASE_GATES (they run before the copy too)")
         sa.RELEASE_GATES = [G_B, *bundle]
         with open(in_f, "w", encoding="utf-8") as fh:
             json.dump({"v": 1, "gates": {f"{r}/{rel}": {"at": iso(NOW), "secs": 2.0} for r, rel, _i in [G_B, *bundle]}}, fh)

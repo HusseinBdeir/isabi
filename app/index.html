@@ -15,7 +15,7 @@
       if (location.hostname === 'www.isabisystems.com' && !/[?&]noredirect=1\b/.test(location.search)) {
         location.replace('https://isabisystems.com' + (location.pathname || '/app/') + (location.search || '') + (location.hash || ''));
       }
-      window.__MFG_SHELL_VER = '19.6.524';
+      window.__MFG_SHELL_VER = '19.6.525';
       if (/(?:^|\.)isabisystems\.com$|\.pages\.dev$/i.test(location.hostname || '') || localStorage.getItem('isabi_edge_active_v1') === '1') {
         window.ISABI_HAS_EDGE_API = true;
       }
@@ -79,6 +79,24 @@
         if (parsedSw && parsedSw.email && (Date.now() - Number(parsedSw.ts || 0)) < 30000) {
           window.__mfgSwResuming = true;
           document.documentElement.classList.add('sw-resuming');
+        }
+      }
+      var _qLangPre = ((location.search || '').match(/[?&]lang=(ar|fr)\b/i) || [])[1] || '';
+      var _savedLangPre = (!navigator.webdriver && !window.__MFG_HEADLESS_TEST)
+        ? String(localStorage.getItem('isabi_mfg_lang') || localStorage.getItem('isabi.lang.v1') || '').trim().toLowerCase()
+        : '';
+      var _bootLocPre = (_qLangPre || _savedLangPre).toLowerCase();
+      if (_bootLocPre === 'ar' || _bootLocPre === 'fr') {
+        document.documentElement.lang = _bootLocPre;
+        document.documentElement.dir = _bootLocPre === 'ar' ? 'rtl' : 'ltr';
+        if (document.head) {
+          var _locScript = document.createElement('script');
+          _locScript.defer = true;
+          _locScript.dataset.i18nLocale = _bootLocPre;
+          _locScript.onload = function () { _locScript.dataset.i18nSettled = '1'; };
+          _locScript.onerror = function () { _locScript.dataset.i18nSettled = '1'; };
+          _locScript.src = './js/i18n_' + _bootLocPre + '.js?v=' + window.__MFG_SHELL_VER;
+          document.head.appendChild(_locScript);
         }
       }
     } catch (e) {}
@@ -338,24 +356,24 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Command Center">
-  <link rel="manifest" href="manifest.json?v=19.6.524">
-  <link rel="icon" href="icon.svg?v=19.6.524" type="image/svg+xml" sizes="any">
-  <link rel="icon" href="icon-dark.svg?v=19.6.524" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: dark)">
-  <link rel="icon" href="icon.svg?v=19.6.524" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: light)">
-  <link rel="shortcut icon" href="favicon.ico?v=19.6.524">
-  <link rel="icon" href="favicon-dark.ico?v=19.6.524" sizes="256x256 128x128 64x64 48x48 32x32 16x16" media="(prefers-color-scheme: dark)">
-  <link rel="icon" href="favicon.ico?v=19.6.524" sizes="256x256 128x128 64x64 48x48 32x32 16x16" media="(prefers-color-scheme: light)">
-  <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png?v=19.6.524">
+  <link rel="manifest" href="manifest.json?v=19.6.525">
+  <link rel="icon" href="icon.svg?v=19.6.525" type="image/svg+xml" sizes="any">
+  <link rel="icon" href="icon-dark.svg?v=19.6.525" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="icon.svg?v=19.6.525" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: light)">
+  <link rel="shortcut icon" href="favicon.ico?v=19.6.525">
+  <link rel="icon" href="favicon-dark.ico?v=19.6.525" sizes="256x256 128x128 64x64 48x48 32x32 16x16" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="favicon.ico?v=19.6.525" sizes="256x256 128x128 64x64 48x48 32x32 16x16" media="(prefers-color-scheme: light)">
+  <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png?v=19.6.525">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@112,600;112,700;125,800&family=Instrument+Sans:wght@400;500;600;700&display=swap"></noscript>
-  <link rel="stylesheet" href="css/app.css?v=19.6.524">
-  <link rel="stylesheet" href="css/daily_ops.css?v=19.6.524">
-  <link rel="stylesheet" href="css/doc_scanner.css?v=19.6.524">
-  <link rel="stylesheet" href="css/telematics.css?v=19.6.524">
-  <link rel="stylesheet" href="css/step_up_auth.css?v=19.6.524">
-  <link rel="stylesheet" href="css/command_palette.css?v=19.6.524">
-  <link rel="stylesheet" href="css/workflow.css?v=19.6.524">
+  <link rel="stylesheet" href="css/app.css?v=19.6.525">
+  <link rel="stylesheet" href="css/daily_ops.css?v=19.6.525">
+  <link rel="stylesheet" href="css/doc_scanner.css?v=19.6.525">
+  <link rel="stylesheet" href="css/telematics.css?v=19.6.525">
+  <link rel="stylesheet" href="css/step_up_auth.css?v=19.6.525">
+  <link rel="stylesheet" href="css/command_palette.css?v=19.6.525">
+  <link rel="stylesheet" href="css/workflow.css?v=19.6.525">
   <script id="kioskLiteLoader">
     (function () {
       var _p = {};
@@ -385,21 +403,21 @@
         });
         return _p[src];
       }
-      var OPS_CSS = ['css/geo_dispatch.css?v=19.6.524'];
-      var OPS_JS = ['js/geo_dispatch.js?v=19.6.524'];
+      var OPS_CSS = ['css/geo_dispatch.css?v=19.6.525'];
+      var OPS_JS = ['js/geo_dispatch.js?v=19.6.525'];
       var FULL_CSS = [
-        'css/ask_isabi.css?v=19.6.524',
-        'css/fleet_pnl.css?v=19.6.524',
-        'css/smart_scan.css?v=19.6.524',
-        'css/ai_edge.css?v=19.6.524'
+        'css/ask_isabi.css?v=19.6.525',
+        'css/fleet_pnl.css?v=19.6.525',
+        'css/smart_scan.css?v=19.6.525',
+        'css/ai_edge.css?v=19.6.525'
       ];
       var FULL_JS = [
-        'js/pbi_pages.js?v=19.6.524',
-        'js/rdl_reports.js?v=19.6.524',
-        'js/ask_isabi.js?v=19.6.524',
-        'js/fleet_pnl.js?v=19.6.524',
-        'js/smart_scan.js?v=19.6.524',
-        'js/ai_edge.js?v=19.6.524'
+        'js/pbi_pages.js?v=19.6.525',
+        'js/rdl_reports.js?v=19.6.525',
+        'js/ask_isabi.js?v=19.6.525',
+        'js/fleet_pnl.js?v=19.6.525',
+        'js/smart_scan.js?v=19.6.525',
+        'js/ai_edge.js?v=19.6.525'
       ];
       window.__MFG_ENSURE_DEFERRED_ASSETS = function (tier) {
         var t = tier === 'ops' ? 'ops' : 'full';
@@ -413,7 +431,7 @@
         : window.__MFG_ENSURE_DEFERRED_ASSETS(mode === 'ops' ? 'ops' : 'full').catch(function () { return false; });
     })();
   </script>
-  <link rel="stylesheet" href="css/form_craft.css?v=19.6.524">
+  <link rel="stylesheet" href="css/form_craft.css?v=19.6.525">
 </head>
 <body class="locked">
   <div class="pwa-status-bar-surface" aria-hidden="true"></div>
@@ -958,7 +976,7 @@
           <div class="auth-face-side">
             <div class="auth-face-card" id="authFaceCard" hidden>
               <div class="auth-face-card-av">
-                <img id="authFaceCardImg" src="icon.svg?v=19.6.524" alt="">
+                <img id="authFaceCardImg" src="icon.svg?v=19.6.525" alt="">
                 <span class="auth-face-card-check">✓</span>
               </div>
               <div class="auth-face-card-body">
@@ -1073,27 +1091,27 @@
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <!-- vendor/face-api.js is injected by js/face.js only when Face ID is actually used (Face.load) -->
-  <script defer src="js/face.js?v=19.6.524"></script>
-  <script defer src="js/endpoints.js?v=19.6.524"></script>
-  <script defer src="js/seed_manifest.js?v=19.6.524&amp;d=c95334dabd"></script>
-  <script defer src="js/icons.js?v=19.6.524"></script>
-  <script defer src="js/forms_engine.js?v=19.6.524"></script>
-  <script defer src="js/kiosk_print.js?v=19.6.524"></script>
-  <script defer src="js/table_columns.js?v=19.6.524"></script>
-  <script defer src="js/daily_ops.js?v=19.6.524"></script>
-  <script defer src="js/i18n.js?v=19.6.524"></script>
-  <script defer src="js/doc_scanner.js?v=19.6.524"></script>
-  <script defer src="js/telematics.js?v=19.6.524"></script>
-  <script defer src="js/local_dev_roster.js?v=19.6.524"></script>
-  <script defer src="js/step_up_auth.js?v=19.6.524"></script>
-  <script defer src="js/passkeys.js?v=19.6.524"></script>
-  <script defer src="js/totp_auth.js?v=19.6.524"></script>
-  <script defer src="js/command_palette.js?v=19.6.524"></script>
-  <script defer src="js/a11y_dialog.js?v=19.6.524"></script>
-  <script defer src="js/approvals.js?v=19.6.524"></script>
-  <script defer src="js/void_log.js?v=19.6.524"></script>
-  <script defer src="js/saved_views.js?v=19.6.524"></script>
-  <script defer src="js/app.js?v=19.6.524"></script>
+  <script defer src="js/face.js?v=19.6.525"></script>
+  <script defer src="js/endpoints.js?v=19.6.525"></script>
+  <script defer src="js/seed_manifest.js?v=19.6.525"></script>
+  <script defer src="js/icons.js?v=19.6.525"></script>
+  <script defer src="js/forms_engine.js?v=19.6.525"></script>
+  <script defer src="js/kiosk_print.js?v=19.6.525"></script>
+  <script defer src="js/table_columns.js?v=19.6.525"></script>
+  <script defer src="js/daily_ops.js?v=19.6.525"></script>
+  <script defer src="js/i18n.js?v=19.6.525"></script>
+  <script defer src="js/doc_scanner.js?v=19.6.525"></script>
+  <script defer src="js/telematics.js?v=19.6.525"></script>
+  <script defer src="js/local_dev_roster.js?v=19.6.525"></script>
+  <script defer src="js/step_up_auth.js?v=19.6.525"></script>
+  <script defer src="js/passkeys.js?v=19.6.525"></script>
+  <script defer src="js/totp_auth.js?v=19.6.525"></script>
+  <script defer src="js/command_palette.js?v=19.6.525"></script>
+  <script defer src="js/a11y_dialog.js?v=19.6.525"></script>
+  <script defer src="js/approvals.js?v=19.6.525"></script>
+  <script defer src="js/void_log.js?v=19.6.525"></script>
+  <script defer src="js/saved_views.js?v=19.6.525"></script>
+  <script defer src="js/app.js?v=19.6.525"></script>
   <script>
     // App version this device is running, on the sign-in footer (the More menu shows it once signed in)
     try {
@@ -1126,12 +1144,30 @@
       let refreshing = false;
       const hotReloadI18nInPlace = () => {
         try {
-          const s = document.createElement('script');
-          s.src = './js/i18n.js?cb=' + Date.now();
-          s.async = true;
-          s.onload = () => {
+          const curLang = (window.MFG_I18N && typeof window.MFG_I18N.getLang === 'function') ? window.MFG_I18N.getLang() : 'en';
+          if (window.__ISABI_I18N_BUNDLES && typeof window.__ISABI_I18N_BUNDLES === 'object') {
+            delete window.__ISABI_I18N_BUNDLES.ar;
+            delete window.__ISABI_I18N_BUNDLES.fr;
+          }
+          const cb = Date.now();
+          const applyAfter = () => {
             if (window.MFG_I18N && typeof window.MFG_I18N.setLang === 'function') {
               window.MFG_I18N.setLang(window.MFG_I18N.getLang(), false);
+            }
+          };
+          const s = document.createElement('script');
+          s.src = './js/i18n.js?cb=' + cb;
+          s.async = true;
+          s.onload = () => {
+            if (curLang === 'ar' || curLang === 'fr') {
+              const sl = document.createElement('script');
+              sl.src = './js/i18n_' + curLang + '.js?cb=' + cb;
+              sl.async = true;
+              sl.onload = applyAfter;
+              sl.onerror = applyAfter;
+              document.head.appendChild(sl);
+            } else {
+              applyAfter();
             }
           };
           document.head.appendChild(s);
@@ -1220,6 +1256,7 @@
                   isDemo: Boolean(window.__ISABI_IS_DEMO && window.__ISABI_IS_DEMO()),
                   isServerHeld: Boolean(window.ISABI_HAS_EDGE_API || window.__ISABI_TEST_EDGE),
                   authed: Boolean((window.STATE && window.STATE.authed) || (window.__mfgGetState && window.__mfgGetState().authed) || window.__mfgAuthedEmail),
+                  isKiosk: Boolean(kioskLiteMode || /[?&]kiosk=/i.test(location.search)),
                   skipRecords: Boolean(kioskLiteMode),
                   skipMap: Boolean(kioskLiteMode),
                   // Face ID weights are kept for offline use only on a device that uses Face ID (including Attendance Kiosk)

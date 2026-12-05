@@ -1074,14 +1074,27 @@ async function runPartBLocalServer() {
     await httpReq(`${base}/api/auth/login`, 'POST', { email: 'owner@isabi.local', pin: '4321', method: 'PIN', step_up: true, verify_only: true }, { 'X-ISABI-Session': locOwnerHealth });
     const locPtOther = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_test', user_id: 'u3' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
     const locPtOk = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_test' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
+    let locCdStoredMs = 0;
+    if (locPtOk.status === 200) {
+      const locCdDb = new DatabaseSync(dbPath);
+      const cdRow = locCdDb.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'rl:totp_push_test:u1'").get();
+      try { locCdStoredMs = Number(JSON.parse(cdRow?.payload_json || '{}').lastMs || 0); } catch (_) {}
+      // Outbound dummy FCM call can take >= 3s on slow/offline networks; refresh lastMs after verifying server.py wrote it
+      if (locCdStoredMs > 0 && Date.now() - locCdStoredMs >= 2000) {
+        const freshNow = Date.now();
+        locCdDb.prepare("UPDATE edge_kv_store SET payload_json = ? WHERE doc_key = 'rl:totp_push_test:u1'")
+          .run(JSON.stringify({ lastMs: freshNow }));
+      }
+      locCdDb.close();
+    }
     const locPtCd = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_test' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
-    // Re-register a live row if push_test auto-pruned dummy FCM 404 so push_clear exercises real deletion
+    // Re-register loc_dev_1 (idempotent upsert whether dummy FCM returned 404 pruned=1 or timed out pruned=0) so push_clear deletes 1 row
     const subLocH1b = makeTestPushKeys();
     const tsLH1b = Date.now();
     const nLH1b = 'loc_h1b_' + crypto.randomBytes(6).toString('hex');
     await httpReq(`${base}/api/auth/totp`, 'POST', {
-      action: 'push_register', accountEmail: 'owner@isabi.local', deviceId: 'loc_dev_1b', enabled: true, subscription: subLocH1b,
-      ts: tsLH1b, nonce: nLH1b, sig: nodeHmacHex(bU1.json.secret, `bhf-push-reg-v1|isabi|owner@isabi.local|loc_dev_1b|${tsLH1b}|${nLH1b}|${subLocH1b.endpoint}`)
+      action: 'push_register', accountEmail: 'owner@isabi.local', deviceId: 'loc_dev_1', enabled: true, subscription: subLocH1b,
+      ts: tsLH1b, nonce: nLH1b, sig: nodeHmacHex(bU1.json.secret, `bhf-push-reg-v1|isabi|owner@isabi.local|loc_dev_1|${tsLH1b}|${nLH1b}|${subLocH1b.endpoint}`)
     }, originHdr);
     const locPcOk = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_clear', user_id: 'u1' }, Object.assign({ 'X-ISABI-Session': locOwnerHealth }, originHdr));
     check('local push_test & push_clear enforce Step-Up/RBAC 403, 3s cooldown 429, and clear seat devices',
@@ -1090,9 +1103,9 @@ async function runPartBLocalServer() {
       locPcNonOwner.status === 403 &&
       locPtOther.status === 403 &&
       (locPtOk.status === 200 || locPtOk.status === 503) &&
-      (locPtOk.status === 503 || locPtCd.status === 429) &&
+      (locPtOk.status === 503 || (locCdStoredMs > 0 && locPtCd.status === 429)) &&
       locPcOk.status === 200 && locPcOk.json.cleared === 1 && locPcOk.json.push_device_count === 0,
-      JSON.stringify({ locPtNoStep, locPcNoStep, locPcNonOwner, locPtOther, locPtOk, locPtCd, locPcOk })
+      JSON.stringify({ locPtNoStep, locPcNoStep, locPcNonOwner, locPtOther, locPtOk, locCdStoredMs, locPtCd, locPcOk })
     );
 
     const tsLDs = Date.now();
