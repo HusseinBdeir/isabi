@@ -7,6 +7,14 @@ runs (gates, the main suite, sync_app.py, the deploy) are stood in for by a func
 verify_release_batch.release_as_leader does by hand; the pushes are real, to the bare repositories. Never touches the
 real remotes, the working tree of this checkout, Cloudflare or the batch log of this PC.
 Run: python build/verify_release_lead.py      (exit 1 with every failed check named)
+
+On Windows with THEO-Linux the whole gate runs there (6 min, against 150+ on Windows MinGit), and first, here on
+Windows, its native slice (owner 2026-12-05, "fix the known gaps": otherwise no gate ran release_batch.lead on Windows
+any more, though every real batch on such a PC does): N1 to N5 in native_slice(), two changes (lead from take to done
+through the same Windows-to-WSL2 merge hand-off a release PC uses, real commit and pushes; a failing step with the lock
+held and its resume; the real step runner with its time limit, taskkill, lock renewal and a step's own variables; one
+lead per worktree; the OS power probe). Either part failing fails the gate.
+  python build/verify_release_lead.py --native-slice    (that slice alone, on any PC)
 """
 from __future__ import annotations
 
@@ -27,10 +35,8 @@ sys.stdout.reconfigure(encoding="utf-8")
 BUILD = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(BUILD))
 
-from _wsl_fast import maybe_reexec_in_wsl  # noqa: E402
-
-maybe_reexec_in_wsl(__file__, __name__)
-
+import _wsl_fast as WF  # noqa: E402
+from _wsl_fast import maybe_reexec_in_wsl  # noqa: E402  (called from _run, after the native slice)
 import release_batch as RB  # noqa: E402
 import release_lock as RL  # noqa: E402
 import verify_release_batch as V  # noqa: E402
@@ -106,6 +112,11 @@ def main() -> int:  # noqa: PLR0915
             gate_limits.add(env.get(RB.LEAD_GATE_TIMEOUT_ENV, ""))
             gate_limits.add("unbuffered" if env.get("PYTHONUNBUFFERED") == "1" else "buffered")
             log.write_text(f"$ {' '.join(unit['argv'])}\nfirst line\nlast line of {key}\n", encoding="utf-8")
+            hook = extra.get("on_exec")
+            if callable(hook):   # a test's own turn of events (the PC dropping to battery mid-step, ...)
+                rc_hook = hook(key)
+                if rc_hook is not None:
+                    return rc_hook
             if key == "sync":
                 if extra.get("tick_sync_s"):
                     tick(int(extra["tick_sync_s"]))
@@ -2460,6 +2471,174 @@ def main() -> int:  # noqa: PLR0915
         check(st_s3 == "EMPTY" and V.entry(S[0], s4["id"]).get("state") == "shipped",
               "the change behind it ships in the next batch")
 
+        # 13. battery hold (owner 2026-12-05: 3 of 8 failed batch runs of 3 and 4 Dec were on battery). The power source
+        # is stood in for; sleeps move the gate's clock 20 s and may bring AC back after a number of them.
+        power = {"bat": False, "ac_after": -1}
+        real_on_battery, gate_sleep = RB._on_battery, RB._sleep
+
+        def sleep_power(_s) -> None:
+            tick(20)
+            if power["ac_after"] > 0:
+                power["ac_after"] -= 1
+                if power["ac_after"] == 0:
+                    power["bat"] = False
+
+        RB._on_battery, RB._sleep = (lambda: bool(power["bat"])), sleep_power
+        try:
+            # 13a. no batch is taken on battery
+            bt1 = join(1, "bt1")
+            power["bat"] = True
+            n_bt = len(calls)
+            tick()
+            (st_b, msg_b), _o = said(RB.lead, D, holder="driver")
+            check(st_b == "BATTERY" and "no batch was taken" in msg_b and keys(n_bt) == [] and RL.read_remote_lock(S[0]) == ("", {})
+                  and V.line_ids(S[0], "waiting") == [bt1["id"]] and not (RL.git_dir(D) / RB.BATCH_FILE).exists(),
+                  "13a on battery, lead takes no batch (BATTERY): nothing runs, the lock stays free, the change keeps its place")
+            sp0 = spawned[0]
+            (st_bd, msg_bd), out_bd = said(RB.drive, D, holder="driver", poll_s=0, wait_s=60)
+            check(st_bd == "WAITING" and "on battery" in msg_bd and spawned[0] == sp0
+                  and "no batch is taken until it is on AC" in out_bd and RL.read_remote_lock(S[0]) == ("", {}),
+                  "13a on battery, drive leads nothing: it waits for AC on its usual clock, then ends WAITING (exit 0)")
+            # 13b. AC comes back while drive waits: it leads at once
+            power["ac_after"] = 2
+            (st_bd2, _m), _o = said(RB.drive, D, holder="driver", poll_s=0, wait_s=600, batches=1)
+            check(st_bd2 == "DONE" and V.entry(S[0], bt1["id"]).get("state") == "shipped",
+                  "13b once the PC is on AC again, drive leads the waiting change and ships it")
+            # 13c. a browser step that failed while the PC dropped to battery is not counted: lead waits for AC and runs
+            # it again (the step's own retry is not used up on battery)
+            bt2 = join(1, "bt2")
+            seen_bt: list[str] = []
+
+            def drop_mid_suite(key: str):
+                if key == "main:desktop" and not seen_bt:
+                    seen_bt.append(key)
+                    power["bat"], power["ac_after"] = True, 2
+                    return 1
+                return None
+
+            extra["on_exec"] = drop_mid_suite
+            n_bt2, l_bt2 = len(calls), log_len()
+            tick()
+            try:
+                (st_c, _m), out_c = said(RB.lead, D, holder="driver")
+            finally:
+                extra.pop("on_exec", None)
+            check(st_c == "SHIPPED" and V.entry(S[0], bt2["id"]).get("state") == "shipped" and keys(n_bt2).count("main:desktop") == 2
+                  and "running it again (1 of 1)" not in out_c and "while this PC was on battery: not counted" in out_c
+                  and "on AC again" in out_c and "battery_rerun" in events(l_bt2),
+                  "13c a suite that failed as the PC dropped to battery is not counted (its retry is kept): lead waits for "
+                  "AC, runs it again and ships; the batch log says so")
+            # 13d. on battery for BATTERY_HOLD_MAX_MIN before a browser step: the batch goes back to the line
+            bt3 = join(1, "bt3", gates=(ga,))
+
+            def drop_for_good(key: str):
+                if key.startswith("gates:"):
+                    power["bat"], power["ac_after"] = True, -1
+                return None
+
+            extra["on_exec"] = drop_for_good
+            n_bt3, l_bt3 = len(calls), log_len()
+            tick()
+            try:
+                (st_g, msg_g), _o = said(RB.lead, D, holder="driver")
+            finally:
+                extra.pop("on_exec", None)
+            check(st_g == "BATTERY" and "went back to the line" in msg_g and "nobody was left out" in msg_g
+                  and keys(n_bt3) == [f"gates:{ga}"] and RL.read_remote_lock(S[0]) == ("", {})
+                  and V.line_ids(S[0], "waiting") == [bt3["id"]] and not V.entry(S[0], bt3["id"]).get("leftOutAt")
+                  and not (RL.git_dir(D) / RB.BATCH_FILE).exists() and not (RL.git_dir(D) / RB.LEAD_FILE).exists()
+                  and "battery" in events(l_bt3),
+                  f"13d on battery {RB.BATTERY_HOLD_MAX_MIN} min before a main suite, the batch goes back to the line: lock free, "
+                  "the change still waiting (not left out), nothing of the batch left in the worktree")
+            power["bat"] = False
+            (st_g2, _m), _o = said(RB.drive, D, holder="driver", poll_s=0, batches=1)
+            check(st_g2 == "DONE" and V.entry(S[0], bt3["id"]).get("state") == "shipped", "13d on AC again, that change ships")
+            # 13e. drive --auto-drop judges no browser failure while the PC is on battery
+            bt4 = join(1, "bt4")
+            fail["main:desktop"] = 2
+            tick()
+            res_bt4 = spawn_here(D, holder="driver", max_changes=None, retries=1)
+            power["bat"] = True
+            did_bt4, said_bt4 = said(RB._auto_recover, D, D.parent / "isabi-app", res_bt4, retries=1, say=print, quiet=True)
+            lock_bt4 = RL.read_remote_lock(S[0])[1]
+            check(res_bt4.get("state") == "FAILED" and did_bt4 == ("again", "") and "not judged" in said_bt4
+                  and RL.held_by_me(lock_bt4, D) and lock_bt4.get("batch") == [bt4["id"]]
+                  and V.entry(S[0], bt4["id"]).get("state") == "waiting",
+                  "13e a failure met by drive --auto-drop while the PC is on battery is not judged: nobody left out, the batch kept")
+            power["bat"] = False
+            (st_e2, _m), _o = said(RB.lead, D)
+            check(st_e2 == "SHIPPED" and V.entry(S[0], bt4["id"]).get("state") == "shipped", "13e on AC, lead carries on and ships it")
+            # 13f. preflight on battery stops before its first browser step: BATTERY, nothing failed, nothing run
+            V.feature(apps[0], "wt/bt_pf", {"js/bt_pf.js": "bt_pf\n"})
+            tick()
+            power["bat"], power["ac_after"] = True, -1
+            n_pf = len(calls)
+            st_pfb, msg_pfb = quiet(RB.preflight, S[0], holder="session 1", summary="bt_pf change", app_branch="wt/bt_pf")
+            power["bat"] = False
+            check(st_pfb == "BATTERY" and keys(n_pf) == [] and "nothing failed" in msg_pfb and "Run preflight again on AC" in msg_pfb,
+                  f"13f a preflight on battery waits {RB.PREFLIGHT_BATTERY_WAIT_MIN} min for AC, then stops with BATTERY (exit 5), "
+                  "never FAILED: no ticket is voided for a battery")
+        finally:
+            RB._on_battery, RB._sleep = real_on_battery, gate_sleep
+            extra.pop("on_exec", None)
+        check(RB.POWER_STEPS == ("gates", "main", "sync") and RB.BATTERY_RERUNS_PER_STEP >= 1 and RB.BATTERY_HOLD_MAX_MIN <= 30,
+              "13 the hold covers the browser steps only, reruns a battery failure at most a few times, and gives a batch back "
+              "within half an hour")
+
+        # 14. the static step (owner 2026-12-05: 4 of the 8 failed runs were checks that need no browser, met only after
+        # 12 to 25 minutes of suites): seconds-fast checks run first, in lead and in preflight
+        st_site, st_app = tmp / "st" / "isabi", tmp / "st" / "isabi-app"
+        put(st_app / "build/verify_gate_theme_switch.py", "# theme\n")
+        put(st_app / "build/verify_form_craft.mjs", "// an older form-craft gate\n")
+        put(st_app / "build/verify_public_names.py", "# names\n")
+        put(st_site / "build/verify_deploy_preflight.py", "# preflight\n")
+        su = RB._static_units(st_site, st_app)
+        check([u["key"] for u in su] == ["static:isabi-app/build/verify_gate_theme_switch.py", "static:isabi-app/build/verify_public_names.py",
+                                         "static:isabi/build/verify_deploy_preflight.py"]
+              and all(u["step"] == "static" and u["timeout"] == RB.STATIC_GATE_TIMEOUT_S for u in su)
+              and su[1]["env"].get("ISABI_NAMES_REQUIRE_REPO") == "1" and su[0]["env"]["ISABI_APP_SRC"] == str(st_app)
+              and su[2]["cwd"] == st_site and su[2]["argv"][1:] == ["build/verify_deploy_preflight.py"],
+              "14a the static step runs the checks these trees hold, in order; one that does not know its flag (an older "
+              "form-craft gate would walk every form in a browser) is left out")
+        put(st_app / "build/verify_form_craft.mjs", "// knows --inventory-only\n")
+        su2 = RB._static_units(st_site, st_app)
+        check(len(su2) == 4 and su2[1]["key"] == "static:isabi-app/build/verify_form_craft.mjs --inventory-only"
+              and su2[1]["argv"][0] == "node" and su2[1]["argv"][1:] == ["build/verify_form_craft.mjs", "--inventory-only"],
+              "14a a form-craft gate that knows --inventory-only runs in the static step, with that flag")
+        check(RB.LEAD_STEPS[0] == "static" and "static" in RB.PRE_DEPLOY_STEPS and "static" not in RB.POWER_STEPS
+              and "static" not in RB.PASS_STEPS,
+              "14a static is the first step, before the deploy, never waits for AC and always runs (never kept as a pass)")
+        for repo, rel in ((seed_app, "build/verify_gate_theme_switch.py"), (seed, "build/verify_deploy_preflight.py")):
+            git(repo, "fetch", "-q", "origin")
+            git(repo, "checkout", "-q", "-f", "-B", "main", "origin/main")
+            put(repo / rel, "# a static check (stand-in)\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", f"static check {rel}")
+            git(repo, "push", "-q", "origin", "HEAD:main")
+        theme, pre = "static:isabi-app/build/verify_gate_theme_switch.py", "static:isabi/build/verify_deploy_preflight.py"
+        sc1 = join(1, "sc1")
+        n_sc = len(calls)
+        tick()
+        (st_sc, _m), _o = said(RB.lead, D, holder="driver")
+        check(st_sc == "SHIPPED" and V.entry(S[0], sc1["id"]).get("state") == "shipped" and keys(n_sc)[:3] == [theme, pre, "main:desktop"],
+              "14b lead runs the static checks first, before any gate, suite or sync")
+        # 14c. a static check that fails stops lead in seconds; drive --auto-drop leaves the change out when main passes it
+        sd1 = join(1, "sd1")
+        n_sd, l_sd = len(calls), log_len()
+        tick()
+        st_sd, _msg_sd, out_sd = driven(fails_with("sd1.js", theme))
+        check(st_sd == "EMPTY" and V.entry(S[0], sd1["id"]).get("state") == "left_out" and keys(n_sd)[:2] == [theme, theme]
+              and "main:desktop" not in keys(n_sd) and "left_out" in events(l_sd),
+              "14c a static check that fails stops the batch before any suite runs; run on main it passes, so drive "
+              "--auto-drop leaves out the one change that broke it")
+        # 14d. preflight runs the static checks first too
+        V.feature(apps[0], "wt/sc_pf", {"js/sc_pf.js": "sc_pf\n"})
+        tick()
+        n_pf2 = len(calls)
+        st_pf2, _m = quiet(RB.preflight, S[0], holder="session 1", summary="sc_pf change", app_branch="wt/sc_pf")
+        check(st_pf2 == "PASSED" and keys(n_pf2)[:3] == [theme, pre, "main:desktop"],
+              "14d preflight runs the static checks first, before the main suite")
+
         # 11. wiring
         check(V.exits(RB.main, ["drive"]) == 2 and V.exits(RB.main, ["lead", "--max", "few"]) == 2,
               "the CLI refuses drive without --holder and a limit that is not a number (exit 2)")
@@ -2468,6 +2647,8 @@ def main() -> int:  # noqa: PLR0915
         src = (BUILD / "release_batch.py").read_text(encoding="utf-8")
         check('ISABI_BROWSER_SLOT_PRIORITY="leader"' in src and "deploy_cloudflare.py\", \"--pages-only\"" in src,
               "lead marks its commands as the release leader's and deploys from this PC (--pages-only)")
+        check('"BATTERY": 5' in src and '"BATTERY" else 3' in src,
+              "lead and preflight end with exit 5 on BATTERY: nothing failed, try again on AC")
     finally:
         RB._lead_exec, RB._spawn_lead, RB._sleep, RB._mono = real_exec, real_spawn, real_sleep, real_mono
         RB.LEAD_POLL_S, RB.LEAD_RENEW_S = real_poll, real_renew
@@ -2485,5 +2666,190 @@ def main() -> int:  # noqa: PLR0915
     return 1 if failed else 0
 
 
+NATIVE_SLICE_FLAG = "--native-slice"
+
+
+def native_slice() -> int:  # noqa: PLR0915
+    """N1 to N5: lead on this PC's own OS, small (two changes), with the same stand-ins as main() for the commands a
+    leader runs; the git work (take, the merge hand-off, the commit, both pushes) and the step runner are real."""
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-release-lead-native-"))
+    saved = {k: os.environ.get(k) for k in ENV_KEYS}
+    for k in ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.LEAD_RESULT_ENV):
+        os.environ.pop(k, None)
+    os.environ.update(V.IDENT)
+    os.environ[V.LIVE] = "19.6.100"
+    os.environ[RB.RELEASE_LOG_ENV] = "off"
+    os.environ[RB.BATCH_LOG_ENV] = str(tmp / "batches.log")
+    real_exec, real_mono = RB._lead_exec, RB._mono
+    real_poll, real_renew = RB.LEAD_POLL_S, RB.LEAD_RENEW_S
+    tick()
+    try:
+        for name in ("isabi.git", "isabi-app.git"):
+            git(tmp, "init", "-q", "--bare", "-b", "main", str(tmp / name))
+        seed = V.session(tmp, "seed")
+        seed_app = seed.parent / "isabi-app"
+        for rel, body in (("sw.js", V.SW), ("index.html", V.INDEX), ("manifest.json", V.MANIFEST), ("js/app.js", V.APP_JS),
+                          ("build/verify_a.mjs", "// gate a\n")):
+            put(seed_app / rel, body)
+        for rel, body in (("app/sw.js", V.SW), ("functions/_lib/deployed_shell.js", "export const DEPLOYED_SHELL_VER = '19.6.100';\n"),
+                          ("functions/api.js", V.API_JS)):
+            put(seed / rel, body)
+        for repo in (seed_app, seed):
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "seed")
+            git(repo, "push", "-q", "origin", "HEAD:main")
+        S1 = V.session(tmp, "S1")
+        app1 = S1.parent / "isabi-app"
+        (tmp / "driver").mkdir()
+        D = tmp / "driver" / "isabi"
+        git(tmp, "clone", "-q", "-c", "core.autocrlf=false", str(tmp / "isabi.git"), str(D))
+        git(tmp, "clone", "-q", "-c", "core.autocrlf=false", str(tmp / "isabi-app.git"), str(tmp / "driver" / "isabi-app"))
+        calls: list[str] = []
+        fail: dict[str, int] = {}
+
+        def fake_exec(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+            key = unit["key"]
+            calls.append(key)
+            log.write_text(f"$ {' '.join(unit['argv'])}\nlast line of {key}\n", encoding="utf-8")
+            for k in list(fail):
+                if k in key and fail[k] > 0:
+                    fail[k] -= 1
+                    return 1
+            app = cwd.parent / "isabi-app"
+            if key == "sync":
+                ver = RB.shell_ver_of((app / "sw.js").read_bytes())
+                (cwd / "app").mkdir(exist_ok=True)
+                (cwd / "app" / "sw.js").write_bytes(text(app / "sw.js").encode("utf-8"))
+                put(cwd / "functions" / "_lib" / "deployed_shell.js", f"export const DEPLOYED_SHELL_VER = '{ver}';\n")
+            elif key == "deploy":
+                quiet(RL.claim_deploy, cwd, git(cwd, "rev-parse", "HEAD"), "pages-only deploy")
+                os.environ[V.LIVE] = RB.shell_ver_of((cwd / "app" / "sw.js").read_bytes())
+            elif key.startswith("push:"):
+                return real_exec(unit, log, env, cwd)   # a real git push, from this OS
+            return 0
+
+        RB._lead_exec, RB._mono = fake_exec, (lambda: float(V.CLOCK[0]))
+        ga = "isabi-app: node build/verify_a.mjs"
+
+        def join(name: str, gates: tuple[str, ...] = ()) -> dict:
+            V.feature(app1, f"wt/{name}", {f"js/{name}.js": f"{name}\n"})
+            tick()
+            return quiet(RB.join, S1, holder="session 1", summary=f"{name} change", app_branch=f"wt/{name}", gates=gates)
+
+        hand_off = "THEO-Linux" if RB._can_wsl_merge(D, D.parent / "isabi-app") else "this OS"
+        # N1. lead from take to done on this OS
+        e1 = join("n1", gates=(ga,))
+        tick()
+        (state, msg), _out = said(RB.lead, D, holder="driver")
+        git(seed, "fetch", "-q", "origin")
+        check(state == "SHIPPED" and "v19.6.101" in msg
+              and calls == [f"gates:{ga}", "main:desktop", "main:mobile", "main:boot", "sync", "deploy", "push:app", "push:site"]
+              and RL.read_remote_lock(S1) == ("", {}) and V.entry(S1, e1["id"]).get("state") == "shipped"
+              and "isabi-mfg-v19.6.101" in git(seed, "show", "origin/main:app/sw.js"),
+              f"N1 lead takes, merges (hand-off: {hand_off}), runs its steps, commits, pushes both mains and ships, on this OS")
+        # N2. a failing step stops the batch with the lock held
+        e2 = join("n2")
+        tick()
+        fail["main:mobile"] = 2
+        n0 = len(calls)
+        (state, msg), _out = said(RB.lead, D, holder="driver")
+        lock = RL.read_remote_lock(S1)[1]
+        check(state == "FAILED" and "stopped at step main" in msg and calls[n0:] == ["main:desktop", "main:mobile", "main:mobile"]
+              and RL.held_by_me(lock, D) and lock.get("batch") == [e2["id"]],
+              "N2 a step that fails twice stops lead with the lock held and the change still in the batch")
+        # N3. the real step runner (stood in for above): its time limit and taskkill, the lock renewed while a step
+        # runs, a step's own variables, a program that cannot start
+        RB.LEAD_POLL_S, RB.LEAD_RENEW_S = 0.3, 0
+        exp0 = lock["expiresAt"]
+        tick(120)
+        t_real = time.monotonic()
+        rc_slow = real_exec({"key": "t", "argv": [sys.executable, "-c", "import time; time.sleep(120)"], "cwd": D, "timeout": 1},
+                            tmp / "t-slow.log", dict(os.environ), D)
+        took = time.monotonic() - t_real
+        exp1 = RL.read_remote_lock(S1)[1]["expiresAt"]
+        check(rc_slow == -9 and took < 60 and "over its limit" in text(tmp / "t-slow.log") and exp1 > exp0,
+              f"N3 a step over its time limit is stopped with what it started ({took:.1f}s), and the lock was renewed meanwhile")
+        rc_env = real_exec({"key": "t", "argv": [sys.executable, "-c", "import os; print('ENV=' + os.environ.get('ISABI_ZZ_UNIT', ''))"],
+                            "cwd": D, "env": {"ISABI_ZZ_UNIT": "own"}}, tmp / "t-env.log", dict(os.environ), D)
+        rc_none = real_exec({"key": "t", "argv": ["no-such-program-isabi"], "cwd": D}, tmp / "t-none.log", dict(os.environ), D)
+        check(rc_env == 0 and "ENV=own" in text(tmp / "t-env.log") and rc_none == -2 and "could not start" in text(tmp / "t-none.log"),
+              "N3 a step's own variables reach its command (the static checks' ISABI_APP_SRC); a missing program is a failed step")
+        RB.LEAD_POLL_S, RB.LEAD_RENEW_S = real_poll, real_renew
+        # N4. one lead per worktree (the process check of this OS), then the resume from the failed step
+        pid_file = RL.git_dir(D) / RB.LEAD_PID_FILE
+        pid_file.write_text(json.dumps({"pid": os.getppid(), "host": socket.gethostname(), "at": "now"}), encoding="utf-8")
+        n1 = len(calls)
+        kind, why = raises(RB.lead, D)
+        check(kind == "BatchError" and "already running in this worktree" in why and calls[n1:] == [],
+              "N4 a second lead in the same worktree is refused while the first one's process lives")
+        pid_file.write_text(json.dumps({"pid": 99999999, "host": socket.gethostname()}), encoding="utf-8")
+        (state, msg), _out = said(RB.lead, D)
+        check(state == "SHIPPED" and "v19.6.102" in msg and not pid_file.exists()
+              and calls[n1:] == ["main:mobile", "main:boot", "sync", "deploy", "push:app", "push:site"]
+              and RL.read_remote_lock(S1) == ("", {}),
+              "N4 a mark left by a killed lead is cleared, and lead carries on from the failed step and ships")
+        # N5. the power source, read from this OS (GetSystemPowerStatus on Windows)
+        saved_hold = os.environ.pop(RB.BATTERY_HOLD_ENV, None)
+        try:
+            probe = RB._on_battery()
+            os.environ[RB.BATTERY_HOLD_ENV] = "off"
+            off = RB._on_battery()
+        finally:
+            if saved_hold is None:
+                os.environ.pop(RB.BATTERY_HOLD_ENV, None)
+            else:
+                os.environ[RB.BATTERY_HOLD_ENV] = saved_hold
+        check(isinstance(probe, bool) and off is False,
+              f"N5 the power probe answers on this PC ({'battery' if probe else 'AC'}); ISABI_BATTERY_HOLD=off switches the hold off")
+    finally:
+        RB._lead_exec, RB._mono = real_exec, real_mono
+        RB.LEAD_POLL_S, RB.LEAD_RENEW_S = real_poll, real_renew
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+    failed = [n for ok, n in V.RESULTS if not ok]
+    print(f"\nverify_release_lead native slice: {len(V.RESULTS) - len(failed)}/{len(V.RESULTS)} checks passed")
+    for n in failed:
+        print(f"FAILED: {n}")
+    return 1 if failed else 0
+
+
+def _gate_rc(native_rc: int, wsl_rc: int | None) -> int:
+    """The gate's exit code: the native slice failing, or the whole gate failing in THEO-Linux, fails it."""
+    return 1 if native_rc or wsl_rc else 0
+
+
+def _run() -> int:
+    if NATIVE_SLICE_FLAG in sys.argv[1:]:
+        return native_slice()
+    if not WF.wsl_fast_enabled():
+        # Linux (the GitHub runner, inside THEO-Linux), a PC without THEO-Linux, or THEO_WSL_FAST=off: the whole gate
+        # here. THEO_WSL_FAST=require without THEO-Linux still stops here, as before.
+        maybe_reexec_in_wsl(__file__, "__main__")
+        return main()
+    rc_native = native_slice()
+    del V.RESULTS[:]
+    print("\n[verify_release_lead] native slice done on Windows; the whole gate now runs in THEO-Linux", flush=True)
+    wsl_rc: int | None = None
+    try:
+        maybe_reexec_in_wsl(__file__, "__main__")
+    except SystemExit as exc:
+        if exc.code == 130:
+            raise   # Ctrl-C while it ran in THEO-Linux
+        if isinstance(exc.code, int):
+            wsl_rc = exc.code
+        else:
+            print(f"FAILED: the gate could not run in THEO-Linux - {exc.code}")
+            wsl_rc = 1
+    if wsl_rc is None:   # it ran nowhere (the script was not reachable inside WSL2): the whole gate here
+        return _gate_rc(rc_native, main())
+    print(f"\nverify_release_lead: native slice on Windows {'passed' if rc_native == 0 else 'FAILED'}; the whole gate in "
+          f"THEO-Linux {'passed' if wsl_rc == 0 else f'FAILED (exit {wsl_rc})'}")
+    return _gate_rc(rc_native, wsl_rc)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_run())

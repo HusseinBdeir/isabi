@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+# verify_wsl_fast.py's live probe folder, one per run (removed at its end)
+/build/_wsl_probe_tmp*/
 
 exports/
 _*.html

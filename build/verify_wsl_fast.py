@@ -1,9 +1,19 @@
 """Gate: build/_wsl_fast.py (Windows-to-WSL2 runner helper & lifecycle cleanup).
 
-Run: python build/verify_wsl_fast.py
+Run: python build/verify_wsl_fast.py          (the live sections only when these files have not passed them on this PC)
+     python build/verify_wsl_fast.py --live   (the live sections in any case)
+
+In sync_app.py RELEASE_GATES (owner 2026-12-05, "fix the known gaps": it used to be run by hand only, after a change to
+the WSL helper). Sections 1 to 3 and the stamp checks run everywhere, in a second or two. The live sections (4 to 6:
+THEO-Linux itself, about 2 minutes on the THEO PC) need Windows with THEO-Linux, and they run once per content of the
+files they test (LIVE_WATCHED, and the THEO-Linux ready stamp) on each PC: the first sync or hand run after any of them
+changed runs them, and a pass is recorded in ~/.theo/isabi-wsl-fast-live.json (ISABI_WSL_FAST_LIVE_STAMP). Tooling
+changes land on main outside the release line, so this is how each release PC tries a new helper before it relies on it.
 """
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -22,10 +32,117 @@ import _wsl_fast as WF  # noqa: E402
 
 RESULTS: list[tuple[bool, str]] = []
 
+LIVE_FLAG = "--live"
+LIVE_STAMP_ENV = "ISABI_WSL_FAST_LIVE_STAMP"
+LIVE_KEEP = 20
+# What the live sections test: the helper, this gate, and the release scripts whose WSL2 merge paths section 6 runs.
+LIVE_WATCHED = ("_wsl_fast.py", "verify_wsl_fast.py", "release_batch.py", "release_lock.py")
+
 
 def check(ok: bool, name: str) -> None:
     RESULTS.append((bool(ok), name))
     print(f"[{'PASS' if ok else 'FAIL'}] {name}")
+
+
+def live_key(build_dir: pathlib.Path = BUILD, home_dir: pathlib.Path | None = None) -> str:
+    """The content the live sections vouch for: LIVE_WATCHED (line endings ignored) and the THEO-Linux ready stamp."""
+    h = hashlib.sha256()
+    for name in LIVE_WATCHED:
+        try:
+            data = (build_dir / name).read_bytes().replace(b"\r\n", b"\n")
+        except OSError:
+            data = b"<missing>"
+        h.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
+    try:
+        ready = (WF._effective_home(home_dir) / ".theo" / "wsl" / "theo-linux-ready.json").read_bytes()
+    except OSError:
+        ready = b"<missing>"
+    h.update(b"theo-linux-ready\0" + hashlib.sha256(ready).digest())
+    return h.hexdigest()[:32]
+
+
+def _live_stamp_path() -> pathlib.Path:
+    raw = (os.environ.get(LIVE_STAMP_ENV) or "").strip()
+    return pathlib.Path(raw) if raw else pathlib.Path.home() / ".theo" / "isabi-wsl-fast-live.json"
+
+
+def _read_live_stamps() -> dict:
+    try:
+        doc = json.loads(_live_stamp_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    passes = doc.get("passes") if isinstance(doc, dict) else None
+    return {k: v for k, v in passes.items() if isinstance(v, dict)} if isinstance(passes, dict) else {}
+
+
+def live_passed(key: str) -> dict | None:
+    """The recorded live pass of exactly this content on this PC, or None."""
+    return _read_live_stamps().get(key) if key else None
+
+
+def record_live_pass(key: str, checks: int) -> None:
+    """Keep the newest LIVE_KEEP passes; written whole and swapped in, so a reader never sees half a file."""
+    passes = _read_live_stamps()
+    passes.pop(key, None)
+    passes[key] = {"at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "checks": int(checks)}
+    passes = dict(list(passes.items())[-LIVE_KEEP:])
+    path = _live_stamp_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"v": 1, "passes": passes}, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f"WARN: the live pass could not be recorded ({exc}); the live sections run again next time")
+
+
+def _test_live_stamps() -> None:
+    """The once-per-content rule of the live sections (no WSL2 needed; runs everywhere)."""
+    saved = os.environ.get(LIVE_STAMP_ENV)
+    with tempfile.TemporaryDirectory(prefix="wsl-fast-stamp-") as td:
+        tdp = pathlib.Path(td)
+        bdir = tdp / "build"
+        bdir.mkdir()
+        for name in LIVE_WATCHED:
+            (bdir / name).write_bytes(b"line one\nline two\n")
+        home = tdp / "home"
+        k1 = live_key(bdir, home)
+        (bdir / "release_batch.py").write_bytes(b"line one\r\nline two\r\n")
+        k_crlf = live_key(bdir, home)
+        (bdir / "_wsl_fast.py").write_bytes(b"line one\nline 2\n")
+        k2 = live_key(bdir, home)
+        (home / ".theo" / "wsl").mkdir(parents=True)
+        (home / ".theo" / "wsl" / "theo-linux-ready.json").write_text('{"schemaVersion": 2}', encoding="utf-8")
+        k3 = live_key(bdir, home)
+        check(len({k1, k2, k3}) == 3 and k_crlf == k1,
+              "live key: a change to a watched file or to the THEO-Linux stamp is a new key; line endings are not")
+        try:
+            os.environ[LIVE_STAMP_ENV] = str(tdp / "stamps.json")
+            none_before = live_passed(k1) is None
+            record_live_pass(k1, 43)
+            got = live_passed(k1) or {}
+            check(none_before and got.get("checks") == 43 and str(got.get("at", "")).endswith("Z") and live_passed(k2) is None
+                  and live_passed("") is None,
+                  "a live pass is recorded for its key only, with the time and the number of checks")
+            for i in range(LIVE_KEEP + 3):
+                record_live_pass(f"k{i:02d}", i)
+            kept = _read_live_stamps()
+            check(len(kept) == LIVE_KEEP and f"k{LIVE_KEEP + 2:02d}" in kept and live_passed(k1) is None,
+                  f"the record keeps the newest {LIVE_KEEP} passes")
+            (tdp / "stamps.json").write_text("{not json", encoding="utf-8")
+            unreadable = live_passed(f"k{LIVE_KEEP + 2:02d}") is None
+            record_live_pass(k3, 7)
+            check(unreadable and (live_passed(k3) or {}).get("checks") == 7,
+                  "an unreadable record counts as no pass (the live sections run) and is written afresh")
+        finally:
+            if saved is None:
+                os.environ.pop(LIVE_STAMP_ENV, None)
+            else:
+                os.environ[LIVE_STAMP_ENV] = saved
+    ignored = subprocess.run(["git", "check-ignore", "-q", f"build/_wsl_probe_tmp_{os.getpid()}/probe_run.py"],
+                             cwd=str(BUILD.parent), capture_output=True)
+    check(ignored.returncode == 0 or not (BUILD.parent / ".git").exists(),
+          "the live probe folder is ignored by git, so a sync running this gate never reads its trees as changed")
 
 
 def main() -> int:
@@ -185,9 +302,21 @@ def main() -> int:
             else:
                 os.environ["THEO_WSL_INNER"] = old_inner2
 
-    # 4. Live WSL2 roundtrip + abrupt kill cleanup when THEO-Linux is present on Windows
-    if sys.platform == "win32" and WF.is_theo_linux_ready():
-        probe_dir = BUILD / "_wsl_probe_tmp"
+    # 3b. The once-per-content rule of the live sections
+    _test_live_stamps()
+
+    # 4. Live WSL2 roundtrip + abrupt kill cleanup when THEO-Linux is present on Windows: once per content (see above)
+    can_live = sys.platform == "win32" and WF.is_theo_linux_ready()
+    key = live_key() if can_live else ""
+    prior = live_passed(key) if (can_live and LIVE_FLAG not in sys.argv[1:]) else None
+    run_live = can_live and not prior
+    if prior:
+        print(f"[SKIP] live sections 4 to 6: these files passed them on this PC at {prior.get('at')} "
+              f"({prior.get('checks')} checks); {LIVE_FLAG} runs them again")
+    if run_live:
+        # Its own folder per run, ignored by git (.gitignore: /build/_wsl_probe_tmp*/): a sync runs this gate beside
+        # others that read the trees, and two runs of it must not share files.
+        probe_dir = BUILD / f"_wsl_probe_tmp_{os.getpid()}"
         probe_dir.mkdir(exist_ok=True)
         try:
             probe_py = probe_dir / "probe_run.py"
@@ -457,6 +586,8 @@ def main() -> int:
             import release_batch as RB  # noqa: E402
             import release_lock as RL  # noqa: E402
 
+            os.environ[RB.BATTERY_HOLD_ENV] = "off"   # a preflight here must never wait for AC on an unplugged laptop
+
             with tempfile.TemporaryDirectory(prefix="wsl-rb-parity-") as rtd:
                 rtmp = pathlib.Path(rtd)
                 for bname in ("isabi.git", "isabi-app.git"):
@@ -701,7 +832,10 @@ def main() -> int:
             shutil.rmtree(probe_dir, ignore_errors=True)
 
     failed = [n for ok, n in RESULTS if not ok]
-    print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
+    if run_live and not failed:
+        record_live_pass(key, len(RESULTS))
+    print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed"
+          + (" (live sections run)" if run_live else " (live sections skipped: passed on this PC)" if prior else ""))
     for n in failed:
         print(f"FAILED: {n}")
     return 1 if failed else 0

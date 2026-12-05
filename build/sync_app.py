@@ -129,6 +129,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_gates_set_aside.py", "python"),          # only a short named list of screen-layout gates can be set aside while main is red
     ("isabi", "build/verify_sync_gate_passes.py", "python"),         # gates that passed on these same trees are kept for the leader's next sync; the gates on the bundle always run
     ("isabi", "build/verify_browser_lanes.py", "python"),           # 2-lane browser-slot pool for slot + speed --checks-only and desktop + mobile main suites
+    ("isabi", "build/verify_wsl_fast.py", "python"),                # THEO-Linux helper: unit checks every run; its live sections once per helper version per PC
     ("isabi", "build/verify_parity_retry.py", "python"),             # a server error right after a deploy: the live check asks again and runs once more after a wait
     ("isabi-app", "build/verify_speed_verdict.mjs", "node"),         # the speed gate's fail / warn rules and its "nothing on screen changed" skip
     ("isabi-app", "build/verify_public_names.py", "python"),         # no real person's name in public /app/ or isabi files

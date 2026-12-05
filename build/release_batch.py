@@ -82,9 +82,11 @@ union-merges build/i18n_dict.json (`ar`, `fr`, `noun_plurals`, `search_terms`), 
 build/build_i18n.py, and runs build/audit_i18n.py (leaving out any branch with conflicting translations,
 uncompiled edits in js/i18n.js, AR/FR key mismatch, or audit failure).
 
-The leader then runs the unchanged release steps: gates, `python build/sync_app.py`, commit,
+The leader then runs the release steps: the static checks (STATIC_GATES: seconds each, no browser, so a slip in a
+change's own test fails at once), gates, `python build/sync_app.py`, commit,
 `python build/deploy_cloudflare.py --pages-only`, push main (isabi-app, then isabi), and
-`python build/release_batch.py done`. `lead` runs all of them in that order as one command and stops at the first
+`python build/release_batch.py done`. A PC on battery takes no batch and runs no browser step (see BATTERY_HOLD_MAX_MIN):
+browser suites time out on a throttled CPU, so such a failure is never counted against a change. `lead` runs all of them in that order as one command and stops at the first
 failure with the lock held (fix or drop, then `lead` again: it carries on where it stopped); `drive` leads batch after
 batch until the line is empty, so the lock never sits free while changes wait (owner 2026-11-26). The leader's PC makes the batch live (owner 2026-11-26): the GitHub workflow runs
 its checks on a push to main and deploys nothing, so a GitHub outage or a red run there never stops a release.
@@ -154,7 +156,7 @@ APP_SERVER_FILE = "server.py"
 MAX_MIN_SHELL_LAG = 15
 MIN_SHELL_TARGET_LAG = 10
 DRIVE_FAIL_TTL_MIN = 10
-PRE_DEPLOY_STEPS = ("gates", "main", "sync", "commit")
+PRE_DEPLOY_STEPS = ("static", "gates", "main", "sync", "commit")
 POST_COMMIT_STEPS = ("deploy", "push")   # safe to repeat: the same committed bundle is uploaded, a push is a fast-forward
 POST_COMMIT_RERUNS_PER_BATCH = 1         # drive --auto-drop: a batch that stopped at one of them is run on once, after
 POST_COMMIT_RERUN_WAIT_S = 60            # ...this long
@@ -4391,6 +4393,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     PASSED  every step passed (or had already passed on these same trees); the ticket is written
     CLASH   the change does not merge with current main: rebase it, push, run again
     FAILED  a step failed; the log named in the message says which check, on main plus this change alone
+    BATTERY this PC ran on battery for PREFLIGHT_BATTERY_WAIT_MIN before a browser step: stopped, nothing failed
     NOTHING everything named is on main already"""
     def say(text: str) -> None:
         if not quiet:
@@ -4480,7 +4483,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             _ensure_min_sync_shell_window(wt_site, wt_app, shell or base_ver, notes)
         batch = {"lockId": f"preflight-{slug}", "holder": holder, "shell": shell, "entries": [entry]}
         level = "full" if (full or not shell) else "suites"
-        want = ("gates", "main", "sync") if level == "full" else ("gates", "main")
+        want = ("static", "gates", "main", "sync") if level == "full" else ("static", "gates", "main")
         units = [u for u in _lead_units(wt_site, wt_app, batch) if u["step"] in want]
         tkey, trees = _trees_key(wt_site, wt_app)
         have = _load_passes(tkey) if _passes_on() else {}
@@ -4497,20 +4500,47 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             f"{('v' + shell) if shell else '(no shell change)'}: {len(units)} steps ({level}); logs in {logs}")
         idx = 0
         ran: list[str] = []
+        bat_reruns: dict[str, int] = {}
+
+        def battery_rerun(u: dict, failed_logs: list[Path], note: str) -> bool:
+            """As in lead: a browser step that failed on battery is not counted and runs again on AC (at most
+            BATTERY_RERUNS_PER_STEP times); a battery failure must never void this change's ticket."""
+            n = bat_reruns.get(u["key"], 0) + 1
+            if n > BATTERY_RERUNS_PER_STEP:
+                return False
+            bat_reruns[u["key"]] = n
+            for lg in failed_logs:
+                try:
+                    lg.replace(lg.with_name(lg.stem + f".battery{n}.log"))
+                except OSError:
+                    pass
+            say(f"[preflight] {u['label']}: {note} while this PC was on battery: not counted; it runs again on AC "
+                f"({n} of {BATTERY_RERUNS_PER_STEP})")
+            return True
+
         while idx < len(units):
             i = idx + 1
             unit = units[idx]
             key, label = unit["key"], unit["label"]
+            if key in ran:   # passed earlier in this run, beside a suite that failed on battery
+                idx += 1
+                continue
             if key in have:
                 say(f"[preflight] PASS {label} (already passed on these same trees at {have[key].get('at')})")
                 ran.append(key)
                 idx += 1
                 continue
+            if unit["step"] in POWER_STEPS and not _wait_for_ac(say, max_s=PREFLIGHT_BATTERY_WAIT_MIN * 60,
+                                                                what=f"preflight {name} ({label})"):
+                return "BATTERY", (f"this PC ran on battery for {PREFLIGHT_BATTERY_WAIT_MIN} min before {label}: preflight "
+                                   f"stopped there (browser suites time out on battery), nothing failed. Steps passed so "
+                                   f"far: {', '.join(ran) or 'none'} (kept for these same trees). Run preflight again on AC.")
             if (
                 key == "main:desktop"
                 and idx + 1 < len(units)
                 and units[idx + 1]["key"] == "main:mobile"
                 and units[idx + 1]["key"] not in have
+                and units[idx + 1]["key"] not in ran
                 and _parallel_main_lanes() >= 2
             ):
                 u_d, u_m = unit, units[idx + 1]
@@ -4536,6 +4566,13 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                     (r for r in res_list if r["rc"] != 0 and not r["stopped_early"]),
                     next((r for r in res_list if r["rc"] != 0), None),
                 )
+                failed_res = [r for r in res_list if r["rc"] != 0]
+                if (failed_res and any(r.get("on_battery") for r in failed_res)
+                        and all(r.get("on_battery") or r["stopped_early"] for r in failed_res)
+                        and all(bat_reruns.get(r["unit"]["key"], 0) < BATTERY_RERUNS_PER_STEP for r in failed_res)):
+                    for r in failed_res:
+                        battery_rerun(r["unit"], [r["log"]], f"failed (exit {r['rc']})")
+                    continue   # a suite that passed is in `ran`: only the other one runs again
                 if bad is not None:
                     bu, blog, brc, bsecs = bad["unit"], bad["log"], bad["rc"], bad["secs"]
                     tail = []
@@ -4562,13 +4599,18 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 notes_file.unlink(missing_ok=True)
                 unit_env = {**env, SYNC_TELEMETRY_ENV: str(notes_file)}
             t0, tries, rc = time.monotonic(), 1, 0
+            on_bat = False
             while True:
-                rc = _lead_exec(unit, log, unit_env, wt_site)
-                if rc == 0 or not unit.get("retry") or tries > retries:
+                with _PowerWatch() as pw:
+                    rc = _lead_exec(unit, log, unit_env, wt_site)
+                on_bat = pw.seen and unit["step"] in POWER_STEPS
+                if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
                     break
                 say(f"[preflight] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
                 tries += 1
             secs = round(time.monotonic() - t0, 1)
+            if rc not in (0, -2) and on_bat and battery_rerun(unit, [log], f"failed (exit {rc})"):
+                continue   # the top of the loop waits for AC first
             if rc != 0:
                 tail = []
                 if log.is_file():
@@ -4618,8 +4660,124 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
 # failure with the lock held, so the leader decides: fix, or drop the change that broke it, then `lead` again. What
 # passed is remembered while the batch stays the same (same lock, same changes, same commits), so the second run
 # carries on where the first stopped. Nothing here decides which change is at fault: that stays with the session.
-LEAD_STEPS = ("gates", "main", "sync", "commit", "deploy", "push", "done")
+LEAD_STEPS = ("static", "gates", "main", "sync", "commit", "deploy", "push", "done")
 LEAD_FROM = ("gates", "main", "sync", "deploy", "push")   # lead --from: the steps before it were done by hand
+
+# The static step (owner 2026-12-05, "build what is needed"). Of the 8 failed batch runs of 3 and 4 Dec, 2 were a 0.5 s
+# check (verify_gate_theme_switch.py on the change's own new test) met inside sync_app.py after 12 to 25 minutes of main
+# suites, and 2 were the form-craft gate's dialog list (a dialog another change in flight added), met 3 minutes into
+# that gate. Checks with no browser and no network, seconds each, now run first: in preflight, and as the first step
+# of lead, so such a failure costs seconds, not a batch. They still run in sync_app.py too. A check missing from the
+# trees (an older main, a test's stand-in trees) is left out, and so is one that does not know the flag it is given
+# (an older verify_form_craft.mjs would ignore --inventory-only and walk every form in a browser).
+STATIC_GATES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("isabi-app", "build/verify_gate_theme_switch.py", ()),               # a gate that switches to Dark sets STATE.theme (1 s)
+    ("isabi-app", "build/verify_form_craft.mjs", ("--inventory-only",)),  # every dialog id is named in the form-craft gate (4 s)
+    ("isabi-app", "build/audit_i18n.py", ()),                             # EN/AR/FR: 0 missing (3 s)
+    ("isabi-app", "build/verify_public_names.py", ()),                    # no real person's name in public files (10 s)
+    ("isabi", "build/verify_period_close_routes.py", ()),                 # period-close views match the live parity gate (1 s)
+    ("isabi", "build/verify_deploy_preflight.py", ()),                    # Edge entry files parse; the D1 schema can run (1 s)
+)
+STATIC_GATE_TIMEOUT_S = 300
+
+# Battery hold (owner 2026-12-05). 3 of the same 8 failed runs were on battery (Windows Kernel-Power 105): browser suites
+# time out on a throttled CPU (CDP 45 s), on unchanged main as well; one such batch sat failed overnight. The lane throttle
+# (_browser_lanes: 1 lane on battery) never stopped the line. Now: a PC on battery takes no batch; a batch in hand waits
+# for AC before each browser step, up to BATTERY_HOLD_MAX_MIN with the lock held, and then goes back to the line (places
+# kept, passes kept by content) so another PC can lead; a browser step that failed while the PC was on battery is not
+# counted and runs again on AC. Preflight waits the same way (no lock; it ends BATTERY instead of failing).
+BATTERY_HOLD_ENV = "ISABI_BATTERY_HOLD"   # "off": no hold, no rerun (ISABI_ON_BATTERY only sets the lane count)
+BATTERY_POLL_S = 30
+BATTERY_HOLD_MAX_MIN = 20                 # lock held: how long a batch waits for AC before it goes back to the line
+PREFLIGHT_BATTERY_WAIT_MIN = 60           # no lock: how long a preflight waits for AC before it ends BATTERY
+BATTERY_RERUNS_PER_STEP = 2               # a step that failed on battery runs again on AC this often at most
+POWER_STEPS = ("gates", "main", "sync")   # the steps that drive a browser; static, commit, deploy and push do not
+
+
+def _on_battery() -> bool:
+    """Is this PC running on battery right now? Asked of the OS every time (GetSystemPowerStatus on Windows; /sys on
+    Linux, where THEO-Linux and the GitHub runner report none). Never raises."""
+    if str(os.environ.get(BATTERY_HOLD_ENV) or "").strip().lower() in ("off", "0", "false", "no"):
+        return False
+    try:
+        return bool(BL._probe_os_on_battery())
+    except Exception:  # noqa: BLE001 - a probe that cannot answer is "on AC": the hold never blocks on its own failure
+        return False
+
+
+class _PowerWatch:
+    """Was this PC on battery at any moment while a step ran? Asked at the start, every BATTERY_POLL_S / 2 meanwhile,
+    and at the end (a step that dropped to battery and came back before it ended still counts)."""
+
+    def __init__(self) -> None:
+        self.seen = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _look(self) -> None:
+        if _on_battery():
+            self.seen = True
+
+    def _loop(self) -> None:
+        while not self._stop.wait(max(1.0, BATTERY_POLL_S / 2)):
+            self._look()
+
+    def __enter__(self) -> "_PowerWatch":
+        self._look()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> bool:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        self._look()
+        return False
+
+
+def _wait_for_ac(say, *, max_s: float, what: str, renew_cwd: Path | None = None) -> bool:
+    """Wait while this PC runs on battery. True once it is on AC (at once when it is), False when `max_s` passed first.
+    With `renew_cwd`, the release lock held there is renewed meanwhile, every LEAD_RENEW_S."""
+    if not _on_battery():
+        return True
+    start = renewed = _mono()
+    say(f"[battery] this PC runs on battery: {what} waits for AC (up to {max_s / 60:.0f} min); browser suites time out "
+        "on battery")
+    while True:
+        _sleep(BATTERY_POLL_S)
+        if not _on_battery():
+            say(f"[battery] on AC again after {(_mono() - start) / 60:.1f} min: carrying on")
+            return True
+        if _mono() - start >= max_s:
+            return False
+        if renew_cwd is not None and _mono() - renewed >= LEAD_RENEW_S:
+            renewed = _mono()
+            try:
+                RL.renew(renew_cwd, quiet=True)
+            except RL.LockError as exc:
+                say(f"[battery] WARN: the release lock was not renewed: {str(exc).splitlines()[0]}")
+
+
+def _static_units(cwd: Path, app: Path) -> list[dict]:
+    """The static step's commands for these trees (see STATIC_GATES), in order."""
+    units: list[dict] = []
+    for repo_k, rel, args in STATIC_GATES:
+        root = app if repo_k == "isabi-app" else cwd
+        try:
+            src = (root / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(a.startswith("--") and a.split("=", 1)[0] not in src for a in args):
+            continue
+        env = {"ISABI_ROOT": str(cwd), "ISABI_APP_SRC": str(app), "ISABI_SYNC_IN_PROGRESS": "1"}
+        if rel == "build/verify_public_names.py":
+            env["ISABI_NAMES_REQUIRE_REPO"] = "1"
+        label = f"{repo_k}/{rel}" + (" " + " ".join(args) if args else "")
+        units.append({"step": "static", "key": f"static:{label}", "label": label, "cwd": root,
+                      "argv": [sys.executable if rel.endswith(".py") else "node", rel, *args], "env": env,
+                      "timeout": STATIC_GATE_TIMEOUT_S})
+    return units
 # sync_app.py stops a release gate after 600 s, and a browser gate spends part of that queued for the PC's one browser
 # slot. The leader goes next but never interrupts a running suite (a speed run takes 10 to 20 minutes), so lead allows
 # each gate this long instead (sync_app.py reads ISABI_GATE_TIMEOUT_S; a value the caller already set is kept).
@@ -4662,7 +4820,7 @@ def _lead_units(cwd: Path, app: Path, batch: dict) -> list[dict]:
     gate out now and then); nothing after the gates is ever repeated by itself."""
     post_sync_scripts, sync_covered = _sync_gate_sets_for_lead(cwd)
     main_covered = _MAIN_SUITE_GATES if batch.get("shell") else frozenset()
-    units: list[dict] = []
+    units: list[dict] = _static_units(cwd, app)   # seconds, no browser: first, so they answer before any suite runs
     seen: dict[tuple[str, str, str, tuple[str, ...]] | str, dict] = {}
     for e in batch["entries"]:
         for g in e.get("gates") or []:
@@ -4728,7 +4886,8 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
         with open(log, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"$ {' '.join(unit['argv'])}    (in {unit['cwd']})\n")
             fh.flush()
-            proc = subprocess.Popen(unit["argv"], cwd=str(unit["cwd"]), env=BL.with_battery_env(env), stdout=fh,
+            run_env = {**env, **(unit.get("env") or {})}   # a static check's own variables (_static_units)
+            proc = subprocess.Popen(unit["argv"], cwd=str(unit["cwd"]), env=BL.with_battery_env(run_env), stdout=fh,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             started = renewed = time.monotonic()
             while True:
@@ -4799,8 +4958,11 @@ def _run_main_pair_lanes(
                     t0 = time.monotonic()
                     tries = 1
                     stopped_early = False
-                    rc = _lead_exec(u_copy, u_log, u_env, cwd)
-                    while rc != 0 and u_copy.get("retry") and tries <= retries:
+                    with _PowerWatch() as pw:
+                        rc = _lead_exec(u_copy, u_log, u_env, cwd)
+                    on_battery = pw.seen
+                    # A run that met battery is not retried here: the caller waits for AC and runs it again, uncounted.
+                    while rc != 0 and not on_battery and u_copy.get("retry") and tries <= retries:
                         if pair_stop.is_set():
                             stopped_early = True
                             break
@@ -4816,8 +4978,10 @@ def _run_main_pair_lanes(
                                 except OSError:
                                     pass
                             tries += 1
-                            rc = _lead_exec(u_copy, u_log, u_env, cwd)
-                            if rc != 0 and tries > retries:
+                            with _PowerWatch() as pw:
+                                rc = _lead_exec(u_copy, u_log, u_env, cwd)
+                            on_battery = pw.seen
+                            if rc != 0 and (tries > retries or on_battery):
                                 pair_stop.set()
                     if rc != 0 and not stopped_early:
                         pair_stop.set()
@@ -4828,6 +4992,7 @@ def _run_main_pair_lanes(
                         "secs": round(time.monotonic() - t0, 1),
                         "tries": tries,
                         "stopped_early": stopped_early,
+                        "on_battery": on_battery,
                     }
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -4843,7 +5008,8 @@ def _run_main_pair_lanes(
             logs_pair[0].write_text(f"browser slot failed: {exc}\n", encoding="utf-8")
         except OSError:
             pass
-        return [{"unit": pair_units[0], "log": logs_pair[0], "rc": 1, "secs": 0.0, "tries": 1, "stopped_early": False}], 0.0
+        return [{"unit": pair_units[0], "log": logs_pair[0], "rc": 1, "secs": 0.0, "tries": 1, "stopped_early": False,
+                 "on_battery": False}], 0.0
 
 
 def _lead_commit(cwd: Path, app: Path, batch: dict) -> tuple[bool, str]:
@@ -5077,6 +5243,8 @@ def lead(cwd: Path = ISABI_ROOT, *, holder: str = "", version: str = "", max_cha
     SHIPPED  the batch is live, on both mains, its entries are marked and the lock is free
     NOTHING  no change to release (nothing waiting, or everything was left out or is live already)
     BUSY     another session holds the release lock
+    BATTERY  this PC runs on battery: no batch was taken, or the batch went back to the line after waiting
+             BATTERY_HOLD_MAX_MIN for AC (nothing failed, nobody left out; the lock is free)
     FAILED   a step failed; the lock is still held by this worktree: fix or drop, then lead again (or abort)"""
     result: dict = {}
     pid_file: Path | None = None
@@ -5147,6 +5315,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                              "leads none. Run lead without --from: it takes a batch and runs every step.")
         if not holder.strip():
             raise BatchError("this worktree leads no batch: --holder is needed to take one (who is releasing)")
+        if _on_battery():
+            return end("BATTERY", "this PC runs on battery: no batch was taken (browser suites time out on battery). Lead "
+                                  "again on AC; the line waits for this PC or another one "
+                                  f"({BATTERY_HOLD_ENV}=off takes one anyway).")
         try:
             batch = take(cwd, holder=holder, version=version, max_changes=max_changes, quiet=quiet)
         except BatchError:
@@ -5255,6 +5427,37 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     say(f"[lead] batch {name}: {len(ids)} change{'s' if len(ids) != 1 else ''}, {len(units)} steps"
         + (f" ({len(st['done'])} done earlier)" if st["done"] else "") + f"; logs in {logs}")
 
+    bat_reruns: dict[str, int] = {}   # browser steps run again, uncounted, after they failed on battery
+
+    def give_back(u: dict) -> tuple[str, str]:
+        """On battery for BATTERY_HOLD_MAX_MIN before a browser step: the batch goes back to the line whole. Every
+        browser step comes before the commit, so nothing of it is live; what passed is kept by content (_keep_pass)."""
+        _log_event("battery", batch, step=u["step"], key=u["key"], ids=ids, note=f"on battery {BATTERY_HOLD_MAX_MIN} min")
+        abort(cwd, quiet=True)
+        _write_local_json(cwd, LEAD_FILE, None)
+        return end("BATTERY", (f"batch {name}: this PC ran on battery for {BATTERY_HOLD_MAX_MIN} min before {u['label']}, "
+                               f"so the batch went back to the line ({', '.join(ids)} keep their places; nobody was left "
+                               "out) and the release lock is free. Lead again on AC: steps that passed on the same trees "
+                               "are not run again."),
+                   step=u["step"], key=u["key"], version=shell, entries=ids)
+
+    def battery_rerun(u: dict, failed_logs: list[Path], note: str) -> bool:
+        """A browser step failed while this PC was on battery: not counted, run again on AC (the top of the loop waits
+        for it), BATTERY_RERUNS_PER_STEP times at most. False = the limit is reached: it counts like any failure."""
+        n = bat_reruns.get(u["key"], 0) + 1
+        if n > BATTERY_RERUNS_PER_STEP:
+            return False
+        bat_reruns[u["key"]] = n
+        for lg in failed_logs:
+            try:
+                lg.replace(lg.with_name(lg.stem + f".battery{n}.log"))
+            except OSError:
+                pass
+        say(f"[lead] {u['label']}: {note} while this PC was on battery: not counted; it runs again on AC "
+            f"({n} of {BATTERY_RERUNS_PER_STEP})")
+        _log_event("battery_rerun", batch, step=u["step"], key=u["key"], ids=ids, note=note)
+        return True
+
     idx = 0
     while idx < len(units):
         i = idx + 1
@@ -5266,6 +5469,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         batch, lock = _leading(cwd)  # still this batch's lock? (raises when it was lost or taken over)
         if key not in ("done", "push:app", "push:site") and RL.minutes_left(lock) < RL.DEFAULT_TTL_MIN - 10:
             RL.renew(cwd, quiet=True)
+        if unit["step"] in POWER_STEPS and not RL.last_deploy(lock) and not _wait_for_ac(
+                say, max_s=BATTERY_HOLD_MAX_MIN * 60, what=f"batch {name} ({label})", renew_cwd=cwd):
+            return give_back(unit)
         if (
             key == "main:desktop"
             and not unit.get("probe_gate")
@@ -5316,6 +5522,16 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 (r for r in res_list if r["rc"] != 0 and not r["stopped_early"]),
                 next((r for r in res_list if r["rc"] != 0), None),
             )
+            failed_res = [r for r in res_list if r["rc"] != 0]
+            if (failed_res and any(r.get("on_battery") for r in failed_res)
+                    and all(r.get("on_battery") or r["stopped_early"] for r in failed_res)
+                    and all(bat_reruns.get(r["unit"]["key"], 0) < BATTERY_RERUNS_PER_STEP for r in failed_res)):
+                # The two lanes ran side by side: battery under one was battery under both. A suite that passed stays
+                # passed (in st["done"] above); the loop comes back here and runs the rest again once on AC.
+                for r in failed_res:
+                    battery_rerun(r["unit"], [r["log"]], f"failed (exit {r['rc']})")
+                _write_local_json(cwd, LEAD_FILE, st)
+                continue
             if bad is not None:
                 bu, blog, brc, bsecs = bad["unit"], bad["log"], bad["rc"], bad["secs"]
                 bk, blabel = bu["key"], bu["label"]
@@ -5349,7 +5565,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         answers = bool(asked) and (key == asked or (key == "sync" and asked.startswith("sync")))
         if unit.get("probe_gate"):
             repo_k, rel_k = unit["probe_gate"]
-            verdict, alone_log = _gate_alone(cwd, app, repo_k, rel_k, holder=str(batch.get("holder") or ""), tag=f"{tag}-{i:02d}")
+            with _PowerWatch() as pw:
+                verdict, alone_log = _gate_alone(cwd, app, repo_k, rel_k, holder=str(batch.get("holder") or ""), tag=f"{tag}-{i:02d}")
+            if verdict in ("fail", "skip") and pw.seen and battery_rerun(unit, [alone_log] if alone_log else [], verdict):
+                continue
             answers = verdict == "pass"
             shown = _log_tail(str(alone_log), 6000)
             if verdict == "fail":  # the line sync_app.py prints, so the failure reads the same wherever it is met
@@ -5404,10 +5623,13 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 st["deployStarted"] = RL._iso(RL._now())
                 _write_local_json(cwd, LEAD_FILE, st)
             rc = 0
+            on_bat = False
             while ok:
-                rc = _lead_exec(unit, log, unit_env, cwd)
-                if rc == 0 or not unit.get("retry") or tries > retries:
-                    break
+                with _PowerWatch() as pw:
+                    rc = _lead_exec(unit, log, unit_env, cwd)
+                on_bat = pw.seen and unit["step"] in POWER_STEPS
+                if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
+                    break   # a run that met battery is not retried on battery: it runs again on AC (battery_rerun)
                 say(f"[lead] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
                 try:
                     log.replace(log.with_name(log.stem + f".try{tries}.log"))
@@ -5435,6 +5657,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             if gate_passes_out is not None:
                 # Whether the step passed or stopped: what did pass is kept, if the trees are still the same.
                 _merge_gate_passes(cwd, app, tkey, trees, gate_passes_out)
+            if ok and rc not in (0, -2) and on_bat and battery_rerun(unit, [log], f"failed (exit {rc})"):
+                continue   # the top of the loop waits for AC first; a sync that keeps passes skips the gates that passed
             if ok and rc != 0:
                 ok, note, no_start = False, f"exit {rc}" + (" (over its time limit)" if rc == -9 else ""), rc == -2  # noqa: PLR2004
         secs = round(time.monotonic() - t0, 1)
@@ -5805,7 +6029,7 @@ def _check_on_main(cwd: Path, app: Path, batch: dict, res: dict, alone_gate: tup
     caller rebuilds the batch (drop) or gives it up (abort)."""
     step, key = str(res.get("step") or ""), str(res.get("key") or "")
     unit = None
-    if step in ("main", "gates"):
+    if step in ("main", "gates", "static"):
         unit = next((dict(u) for u in _lead_units(cwd, app, batch) if u["key"] == key), None)
         if unit is None:
             return "unknown"
@@ -5913,7 +6137,7 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
     A failure that ran out of time, and a speed gate that failed without giving its verdict, never single a change out
     by passing without it (`confirmed` False): a loaded PC, or a tree with no screen change, passes the same way."""
     step = str(res.get("step") or "")
-    if step not in ("gates", "main", "sync"):
+    if step not in ("static", "gates", "main", "sync"):
         return None
     batch, lock = _leading(cwd)
     entries = list(batch.get("entries") or [])
@@ -5921,6 +6145,13 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
         return None
     ids = [e["id"] for e in entries]
     key = str(res.get("key") or step)
+    if step in POWER_STEPS and _on_battery():
+        # Never judged on battery: what follows runs suites on main and on parts of the batch, which a throttled CPU
+        # fails as it may have failed this one. The batch runs again; lead waits for AC before that step (and gives the
+        # batch back to the line after BATTERY_HOLD_MAX_MIN). Nobody is left out, nothing is counted.
+        say(f"[drive] {key} failed and this PC now runs on battery: not judged; the batch runs again on AC")
+        _log_event("retry", batch, key=key, note="on battery: not judged")
+        return "again", ""
 
     def leave_out(entry_id: str, reason: str) -> tuple[str, str]:
         say(f"[drive] auto-drop {entry_id}: {reason}")
@@ -5968,8 +6199,8 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
                             "change was left out and the batch is intact, with the lock held. Run drive again once the "
                             "network is back.")
         why_again = "this PC cannot reach the repository"
-    elif step != "sync" and retries >= 1:
-        count += 2  # lead ran it a second time before it stopped
+    elif step == "static" or (step != "sync" and retries >= 1):
+        count += 2  # lead ran it a second time before it stopped (a static check answers the same every run)
     elif speed:
         count, alone_fails = 2, True
     elif runs_alone and not timed_out:
@@ -6197,6 +6428,17 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     return "HELD", (f"{len(waiting)} waiting, none can be led now: held changes (each failed a shared check "
                                     "twice with nothing to compare it with; nobody was left out; see status) and any change "
                                     f"built on one wait until another change joins, or {until} at the latest. {tally()}.")
+                if _on_battery():
+                    # No batch on battery (browser suites time out), and no set-aside gate tried on main either (a
+                    # browser gate failing on battery would stay set aside): the lock stays free for another PC.
+                    wait_from = _mono() if wait_from is None else wait_from
+                    if _mono() - wait_from >= max(0, wait_s):
+                        return "WAITING", (f"{len(waiting)} waiting, and this PC has been on battery for "
+                                           f"{(_mono() - wait_from) / 60:.0f} min: no batch is taken on battery. "
+                                           f"{tally()}. Run drive again on AC.")
+                    say(f"[drive] {len(waiting)} waiting; this PC runs on battery: no batch is taken until it is on AC")
+                    _sleep(max(0, poll_s))
+                    continue
                 if auto_drop:
                     _recheck_gates_set_aside(cwd, app, say)
                 red = _main_red_note(cwd, app) if auto_drop else ""
@@ -6215,8 +6457,17 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             continue
         res = _spawn_lead(cwd, holder=holder, max_changes=max_changes, retries=retries)
         state = res.get("state")
-        if state != "BUSY":
+        if state not in ("BUSY", "BATTERY"):
             wait_from, busy = None, 0
+        if state == "BATTERY":
+            # Nothing failed and nobody was left out: no batch was taken, or the batch went back to the line after
+            # waiting for AC. The loop above waits for AC (on the same clock as any wait) before the next one.
+            say(f"[drive] {res.get('message')}")
+            wait_from = _mono() if wait_from is None else wait_from
+            if _mono() - wait_from >= max(0, wait_s):
+                return "WAITING", f"{res.get('message')} {tally()}. Run drive again on AC."
+            _sleep(max(0, poll_s))
+            continue
         if state == "SHIPPED":
             nothing = 0
             auto_drops = 0
@@ -6526,7 +6777,7 @@ def main(argv: list[str] | None = None) -> int:
                                    site_branch=args.site_branch, gates=args.gate, full=args.full, keep=args.keep,
                                    retries=args.retries, log_note=args.log_note)
             print(f"RESULT: {state}: {msg}")
-            return 0 if state in ("PASSED", "NOTHING") else 3
+            return 0 if state in ("PASSED", "NOTHING") else 5 if state == "BATTERY" else 3
         elif args.cmd == "wait":
             state, msg = wait(cwd, args.id, wait_s=args.wait)
             print(f"RESULT: {state}: {msg}")
@@ -6556,7 +6807,7 @@ def main(argv: list[str] | None = None) -> int:
             state, msg = lead(cwd, holder=args.holder, version=args.version, max_changes=args.max_changes,
                               from_step=args.from_step, retries=args.retries)
             print(f"RESULT: {state}: {msg}")
-            return {"SHIPPED": 0, "NOTHING": 0, "BUSY": 4}.get(state, 1)
+            return {"SHIPPED": 0, "NOTHING": 0, "BUSY": 4, "BATTERY": 5}.get(state, 1)
         elif args.cmd == "drive":
             state, msg = drive(cwd, holder=args.holder, max_changes=args.max_changes, batches=args.batches, wait_s=args.wait,
                                idle_s=args.idle, stopped_sessions=args.stopped_sessions, retries=args.retries,

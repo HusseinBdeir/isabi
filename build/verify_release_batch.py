@@ -40,6 +40,9 @@ os.environ[RB.GSA.SET_ASIDE_PATH_ENV] = os.path.join(tempfile.gettempdir(), f"is
 os.environ[RB.TICKETS_ENV] = "off"
 os.environ[RB.PASSES_ENV] = "off"
 os.environ[RB.RELEASE_LOG_ENV] = "off"
+# The battery hold reads this PC's power source; the checks of the line must not wait for AC because the laptop that runs
+# them is unplugged. verify_release_lead.py section 13 tests the hold with its own stand-in for the power source.
+os.environ[RB.BATTERY_HOLD_ENV] = "off"
 _STORES = tempfile.mkdtemp(prefix="isabi-release-stores-")
 os.environ[RB.PASS_DIR_ENV] = os.path.join(_STORES, "passes")
 os.environ[RB.TICKET_DIR_ENV] = os.path.join(_STORES, "tickets")
