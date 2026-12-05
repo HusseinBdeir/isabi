@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'isabi-mfg-v19.6.524';
+const SHELL_CACHE = 'isabi-mfg-v19.6.525';
 const SHELL_VER = SHELL_CACHE.replace(/^isabi-mfg-v/, '');
 const DATA_CACHE = 'isabi-mfg-data-v3';
 const SHELL_DIR = new URL('./', self.location.href).pathname;
@@ -6,58 +6,51 @@ const SHELL_DIR = new URL('./', self.location.href).pathname;
 // Lightweight UI shell (~500 KB gz). Heavy seed JSONs (1.7 MB gz) and Face ID models (8.2 MB gz)
 // live in persistent DATA_CACHE so UI deploys (?v=...) never bust or duplicate-download them.
 const SHELL_ASSETS = [
-  './css/form_craft.css?v=19.6.524',
+  './css/form_craft.css?v=19.6.525',
   './',
   './index.html',
-  './css/app.css?v=19.6.524',
-  './css/geo_dispatch.css?v=19.6.524',
-  './css/daily_ops.css?v=19.6.524',
-  './css/ask_isabi.css?v=19.6.524',
-  './css/fleet_pnl.css?v=19.6.524',
-  './css/smart_scan.css?v=19.6.524',
-  './css/doc_scanner.css?v=19.6.524',
-  './css/ai_edge.css?v=19.6.524',
-  './css/telematics.css?v=19.6.524',
-  './css/step_up_auth.css?v=19.6.524',
-  './css/command_palette.css?v=19.6.524',
-  './css/workflow.css?v=19.6.524',
-  './js/face.js?v=19.6.524',
-  './js/endpoints.js?v=19.6.524',
-  './js/seed_manifest.js?v=19.6.524',
-  './js/icons.js?v=19.6.524',
-  './js/geo_dispatch.js?v=19.6.524',
-  './js/forms_engine.js?v=19.6.524',
-  './js/pbi_pages.js?v=19.6.524',
-  './js/rdl_reports.js?v=19.6.524',
-  './js/kiosk_print.js?v=19.6.524',
-  './js/table_columns.js?v=19.6.524',
-  './js/daily_ops.js?v=19.6.524',
-  './js/i18n.js?v=19.6.524',
-  './js/ask_isabi.js?v=19.6.524',
-  './js/fleet_pnl.js?v=19.6.524',
-  './js/doc_scanner.js?v=19.6.524',
-  './js/smart_scan.js?v=19.6.524',
-  './js/ai_edge.js?v=19.6.524',
-  './js/telematics.js?v=19.6.524',
-  './js/local_dev_roster.js?v=19.6.524',
-  './js/step_up_auth.js?v=19.6.524',
-  './js/passkeys.js?v=19.6.524',
-  './js/totp_auth.js?v=19.6.524',
-  './js/command_palette.js?v=19.6.524',
-  './js/a11y_dialog.js?v=19.6.524',
-  './js/approvals.js?v=19.6.524',
-  './js/void_log.js?v=19.6.524',
-  './js/saved_views.js?v=19.6.524',
-  './js/app.js?v=19.6.524',
-  './manifest.json?v=19.6.524',
-  './favicon.ico?v=19.6.524',
-  './favicon-dark.ico?v=19.6.524',
-  './icon.svg?v=19.6.524',
-  './icon-dark.svg?v=19.6.524',
-  './icon-180.png?v=19.6.524',
-  './icon-192.png?v=19.6.524',
-  './icon-512.png?v=19.6.524',
-  './icon-512-maskable.png?v=19.6.524'
+  './css/app.css?v=19.6.525',
+  './css/geo_dispatch.css?v=19.6.525',
+  './css/daily_ops.css?v=19.6.525',
+  './css/ask_isabi.css?v=19.6.525',
+  './css/fleet_pnl.css?v=19.6.525',
+  './css/smart_scan.css?v=19.6.525',
+  './css/doc_scanner.css?v=19.6.525',
+  './css/ai_edge.css?v=19.6.525',
+  './css/telematics.css?v=19.6.525',
+  './css/step_up_auth.css?v=19.6.525',
+  './css/command_palette.css?v=19.6.525',
+  './css/workflow.css?v=19.6.525',
+  './js/face.js?v=19.6.525',
+  './js/endpoints.js?v=19.6.525',
+  './js/seed_manifest.js?v=19.6.525',
+  './js/icons.js?v=19.6.525',
+  './js/forms_engine.js?v=19.6.525',
+  './js/kiosk_print.js?v=19.6.525',
+  './js/table_columns.js?v=19.6.525',
+  './js/daily_ops.js?v=19.6.525',
+  './js/i18n.js?v=19.6.525',
+  './js/doc_scanner.js?v=19.6.525',
+  './js/telematics.js?v=19.6.525',
+  './js/local_dev_roster.js?v=19.6.525',
+  './js/step_up_auth.js?v=19.6.525',
+  './js/passkeys.js?v=19.6.525',
+  './js/totp_auth.js?v=19.6.525',
+  './js/command_palette.js?v=19.6.525',
+  './js/a11y_dialog.js?v=19.6.525',
+  './js/approvals.js?v=19.6.525',
+  './js/void_log.js?v=19.6.525',
+  './js/saved_views.js?v=19.6.525',
+  './js/app.js?v=19.6.525',
+  './manifest.json?v=19.6.525',
+  './favicon.ico?v=19.6.525',
+  './favicon-dark.ico?v=19.6.525',
+  './icon.svg?v=19.6.525',
+  './icon-dark.svg?v=19.6.525',
+  './icon-180.png?v=19.6.525',
+  './icon-192.png?v=19.6.525',
+  './icon-512.png?v=19.6.525',
+  './icon-512-maskable.png?v=19.6.525'
 ];
 
 // Face ID engine + weights (about 13.7 MB): warmed for offline use only on a device that uses Face ID
@@ -78,6 +71,10 @@ const FACE_ASSETS = [
 const MAP_ASSETS = [
   './vendor/leaflet/leaflet.css',
   './vendor/leaflet/leaflet.js'
+];
+const LOCALE_ASSETS = [
+  `./js/i18n_ar.js?v=${SHELL_VER}`,
+  `./js/i18n_fr.js?v=${SHELL_VER}`
 ];
 
 // Shell navigation: how long to wait for the network while a cached shell is ready to step in, and how long
@@ -354,8 +351,9 @@ self.addEventListener('fetch', event => {
         try {
           const res = await fetch(new Request(event.request.url, { cache: 'no-store' }));
           if (isCacheableAsset(event.request.url, res)) {
-            if (url.pathname.endsWith('/js/i18n.js')) {
-              cache.put(`./js/i18n.js?v=${SHELL_VER}`, res.clone()).catch(() => {});
+            const i18nMatch = url.pathname.match(/\/js\/(i18n(?:_(?:ar|fr))?\.js)$/);
+            if (i18nMatch) {
+              cache.put(`./js/${i18nMatch[1]}?v=${SHELL_VER}`, res.clone()).catch(() => {});
             }
             return res;
           }
@@ -486,10 +484,16 @@ function mergePendingWarmData(nextData) {
   // Never let a kiosk-lite skipRecords request downgrade a queued full-records warm
   if (pendingWarmData.skipRecords === false && nextData.skipRecords === true) {
     pendingWarmData.warmFace = Boolean(pendingWarmData.warmFace || nextData.warmFace);
+    pendingWarmData.authed = Boolean(pendingWarmData.authed || nextData.authed);
+    pendingWarmData.isDemo = Boolean(pendingWarmData.isDemo || nextData.isDemo);
+    pendingWarmData.isKiosk = Boolean(pendingWarmData.isKiosk || nextData.isKiosk);
     return;
   }
   pendingWarmData = Object.assign({}, nextData, {
-    warmFace: Boolean(pendingWarmData.warmFace || nextData.warmFace)
+    warmFace: Boolean(pendingWarmData.warmFace || nextData.warmFace),
+    authed: Boolean(pendingWarmData.authed || nextData.authed),
+    isDemo: Boolean(pendingWarmData.isDemo || nextData.isDemo),
+    isKiosk: Boolean(pendingWarmData.isKiosk || nextData.isKiosk)
   });
 }
 
@@ -617,6 +621,23 @@ async function runWarmDataCache(rawData) {
           if (isCacheableAsset(absUrl, res) && (await yearFileBytesFit(absUrl, res))) {
             await cache.put(absUrl, res);
             if (isSeed && runGen !== seedPurgeGen) await cache.delete(absUrl).catch(() => {});
+          }
+        } catch (_) {}
+      }
+    }
+
+    // Warm split AR/FR locale bundles into SHELL_CACHE for authenticated, demo, kiosk, or local-dev sessions
+    // so offline language switching works seamlessly without inflating unauthenticated first-visit gate transfer.
+    if (Boolean(data.authed || data.isDemo || data.isKiosk || !data.isServerHeld)) {
+      const shellCache = await caches.open(SHELL_CACHE);
+      for (const locUrl of LOCALE_ASSETS) {
+        try {
+          const existingLoc = await shellCache.match(locUrl);
+          if (!existingLoc) {
+            const locRes = await fetchDedup(locUrl);
+            if (isCacheableAsset(locUrl, locRes)) {
+              await shellCache.put(locUrl, locRes);
+            }
           }
         } catch (_) {}
       }
