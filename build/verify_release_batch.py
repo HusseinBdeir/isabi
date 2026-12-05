@@ -869,6 +869,31 @@ def main() -> int:  # noqa: PLR0915
             check(kind == "BatchError" and "not found" in msg and slept == [], "a failure that is not the network is reported at once, without retrying")
             fails[0] = 0
             slept.clear()
+            orig_sub_run = RB.subprocess.run
+            ls_fails = [2]
+
+            def flaky_ls_run(cmd, *a, **kw):
+                if len(cmd) >= 2 and cmd[1] == "ls-remote" and "wt/net-retry" in " ".join(cmd):
+                    if ls_fails[0] > 0:
+                        ls_fails[0] -= 1
+                        return subprocess.CompletedProcess(cmd, 128, b"", reset.encode("utf-8"))
+                    return subprocess.CompletedProcess(cmd, 0, f"{sha_a}\trefs/heads/wt/a\n".encode("utf-8"), b"")
+                if len(cmd) >= 2 and cmd[1] == "fetch" and "wt/net-retry" in " ".join(cmd):
+                    return subprocess.CompletedProcess(cmd, 0, b"", b"")
+                return orig_sub_run(cmd, *a, **kw)
+
+            RB.subprocess.run = flaky_ls_run
+            try:
+                got_sha = RB._remote_branch(appA, "wt/net-retry", "isabi-app")
+                check(got_sha == sha_a and ls_fails[0] == 0 and slept == list(RB.NET_RETRY_S),
+                      "_remote_branch retries transient ls-remote connection resets before succeeding")
+                slept.clear()
+                kind, msg = raises(RB._remote_branch, appA, "wt/nope", "isabi-app")
+                check(kind == "BatchError" and "is not on origin" in msg and slept == [],
+                      "_remote_branch still reports genuinely missing branch immediately without retrying")
+            finally:
+                RB.subprocess.run = orig_sub_run
+                slept.clear()
             polls = [0]
 
             def offline_then_left_out(cwd, entry_id, **kw):

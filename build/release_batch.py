@@ -296,18 +296,42 @@ def _run(args: list[str], cwd: Path, *, data: bytes = b"", env_extra: dict | Non
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     if env_extra:
         env.update(env_extra)
-    try:
-        r = subprocess.run(["git", *args], cwd=str(cwd), input=data, capture_output=True, timeout=timeout, env=env)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise BatchError(f"git {' '.join(args[:3])} did not finish in {cwd} ({type(exc).__name__})") from None
-    if check and r.returncode != 0:
-        msg = (r.stderr or r.stdout).decode("utf-8", errors="replace").strip()[:400]
-        raise BatchError(f"git {' '.join(args[:3])} failed in {cwd}: {msg}")
-    return r
+    can_retry = bool(args and args[0] in ("fetch", "ls-remote") and not data)
+    pauses = list(NET_RETRY_S) if (can_retry and _inner_retries[0]) else []
+    while True:
+        try:
+            r = subprocess.run(["git", *args], cwd=str(cwd), input=data, capture_output=True, timeout=timeout, env=env)
+            err = "" if r.returncode == 0 else ((r.stderr or r.stdout).decode("utf-8", errors="replace").strip() or f"git {args[0]} exit {r.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            r = None
+            err = f"git {' '.join(args[:3])} did not finish in {cwd} ({type(exc).__name__})"
+        if not err:
+            return r
+        if pauses and _is_net_error(err):
+            _sleep(pauses.pop(0))
+            continue
+        if r is None:
+            raise BatchError(err) from None
+        if check:
+            msg = (r.stderr or r.stdout).decode("utf-8", errors="replace").strip()[:400]
+            raise BatchError(f"git {' '.join(args[:3])} failed in {cwd}: {msg}")
+        return r
 
 
 def _out(args: list[str], cwd: Path, **kw) -> str:
     return _run(args, cwd, **kw).stdout.decode("utf-8", errors="replace").strip()
+
+
+def _fetch_main(repo: Path) -> None:
+    pauses = list(NET_RETRY_S) if _inner_retries[0] else []
+    while True:
+        try:
+            getattr(RL, "_fetch_main")(repo)
+            return
+        except RL.LockError as exc:
+            if not pauses or not _is_net_error(str(exc)):
+                raise
+            _sleep(pauses.pop(0))
 
 
 def _ident_env(repo: Path) -> dict:
@@ -679,12 +703,12 @@ def _write_local_json(cwd: Path, name: str, data: dict | None) -> None:
 def _remote_branch(repo: Path, branch: str, label: str) -> str:
     """The commit a pushed branch points at on the remote (fetched here). The line only ships what is on GitHub."""
     branch = branch.removeprefix("origin/").removeprefix("refs/heads/")
-    out = _out(["ls-remote", RL.REMOTE, f"refs/heads/{branch}"], repo, check=False, timeout=90)
+    out = _out(["ls-remote", RL.REMOTE, f"refs/heads/{branch}"], repo, check=True, timeout=150)
     sha = out.split()[0] if out.split() else ""
     local = _out(["rev-parse", "-q", "--verify", f"refs/heads/{branch}"], repo, check=False)
     if not sha:
         if local:
-            RL._fetch_main(repo)
+            _fetch_main(repo)
             if RL._in(repo, local, f"{RL.REMOTE}/main"):
                 return local
         raise BatchError(f"{label} branch {branch!r} is not on {RL.REMOTE}: push it first (git push origin {branch}).")
@@ -1074,7 +1098,7 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
             continue
         label = "isabi-app" if kind == "app" else "isabi"
         sha = _remote_branch(repo, branch, label)
-        RL._fetch_main(repo)
+        _fetch_main(repo)
         if RL._in(repo, sha, f"{RL.REMOTE}/main"):
             if not quiet:
                 print(f"NOTE: {label} {branch} ({sha[:7]}) is already on main; not queued.")
@@ -1217,7 +1241,7 @@ def _parts_on_main(cwd: Path, entry: dict, *, fetch: bool = True) -> bool:
             continue
         repo = app_root(cwd) if kind == "app" else cwd
         if fetch:
-            RL._fetch_main(repo)
+            _fetch_main(repo)
         if not RL._in(repo, p["sha"], f"{RL.REMOTE}/main"):
             return False
     return True
@@ -2507,7 +2531,7 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
     # checkout or reset, and the deploy stages app/ from disk: clear them (ignored seed files are kept).
     _run(["clean", "-fdq", "--", SITE_GENERATED_DIR], cwd)
     for repo in (cwd, app):
-        RL._fetch_main(repo)
+        _fetch_main(repo)
         _run(["checkout", "-q", "--no-track", "-B", branch, f"{RL.REMOTE}/main"], repo)
     base_ver = shell_ver_of(_blob(app, "HEAD:sw.js"))
     if not base_ver:
@@ -3118,7 +3142,7 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
     try:
         line = read_line(cwd)  # the line as it is under the lock
         for repo in (cwd, app):
-            RL._fetch_main(repo)
+            _fetch_main(repo)
         fresh = _hold_pick(cwd, app, _waiting(line))  # a held change never stands in the way: last, or not at all
         cap = batch_cap(max_changes, len(fresh))
         own_ids = set(_local_json(cwd, JOINED_FILE))
@@ -3705,7 +3729,7 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     batch, lock = _leading(cwd)
     app = app_root(cwd)
     for repo in (cwd, app):
-        RL._fetch_main(repo)
+        _fetch_main(repo)
     missing = []
     for e in batch["entries"]:
         for kind, repo, label in (("app", app, "isabi-app"), ("site", cwd, "isabi")):
@@ -4199,7 +4223,7 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
         sha = str(main.get(kind) or "")
         if repo is None or not sha:
             continue
-        RL._fetch_main(repo)
+        _fetch_main(repo)
         if not RL._in(repo, sha, f"{RL.REMOTE}/main"):
             raise refuse("its preflight ran on a main that is not part of main any more")
     at = RL._parse_iso(str(t.get("at") or ""))
@@ -4303,7 +4327,7 @@ def _preflight_sandbox(cwd: Path, app: Path, slug: str) -> tuple[Path, Path, Pat
     try:
         _preflight_cleanup(cwd, app, root, keep_claim=True)
         for repo in (cwd, app):
-            RL._fetch_main(repo)
+            _fetch_main(repo)
         # --force: a pair left registered by a preflight that was cut off, whose folder is gone, may be made again.
         _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"], cwd, timeout=600)
         _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"], app, timeout=600)
@@ -4422,7 +4446,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             continue
         label = "isabi-app" if kind == "app" else "isabi"
         sha = _remote_branch(repo, branch, label)
-        RL._fetch_main(repo)
+        _fetch_main(repo)
         if RL._in(repo, sha, f"{RL.REMOTE}/main"):
             say(f"NOTE: {label} {branch} ({sha[:7]}) is already on main.")
             continue
@@ -4453,7 +4477,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         wsl_res = None
         if not keep and _can_wsl_merge(cwd, app):
             for repo in (cwd, app):
-                RL._fetch_main(repo)
+                _fetch_main(repo)
             wsl_res = _wsl_prepare_solo_merges(cwd, app, [entry], ver=ver, preflight_finalize=True)
         if wsl_res is not None:
             if wsl_res.get("abort_batch_error"):
@@ -4470,7 +4494,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             notes.extend(r0["notes"])
         else:
             for repo in (cwd, app):
-                RL._fetch_main(repo)
+                _fetch_main(repo)
             _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"], cwd, timeout=600)
             _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"], app, timeout=600)
             main = {"app": _head(wt_app), "site": _head(wt_site)}
@@ -5988,7 +6012,7 @@ def _recheck_gates_set_aside(cwd: Path, app: Path, say) -> None:
         if not live:
             return
         for repo in (cwd, app):
-            RL._fetch_main(repo)
+            _fetch_main(repo)
         now = {"site": _out(["rev-parse", f"{RL.REMOTE}/main"], cwd), "app": _out(["rev-parse", f"{RL.REMOTE}/main"], app)}
         due = [g for g, e in live.items() if (e.get("main") or {}) != now]
         if not due:
@@ -6100,7 +6124,7 @@ def _pc_offline(cwd: Path) -> bool:
     """Can this PC not reach the repository right now? Asked of the network itself, never read from a step's output:
     some gates switch their browser offline on purpose and print exactly that when they fail."""
     try:
-        RL._fetch_main(cwd)
+        _fetch_main(cwd)
     except RL.LockError as exc:
         return _is_net_error(str(exc))
     return False
@@ -6116,7 +6140,7 @@ def _main_red_note(cwd: Path, app: Path) -> str:
     at = RL._parse_iso(str(rec.get("at") or ""))
     try:
         for repo in (cwd, app):
-            RL._fetch_main(repo)
+            _fetch_main(repo)
         now = {"site": _out(["rev-parse", f"{RL.REMOTE}/main"], cwd), "app": _out(["rev-parse", f"{RL.REMOTE}/main"], app)}
     except RL.LockError:
         return ""
@@ -6609,7 +6633,7 @@ def status(cwd: Path = ISABI_ROOT) -> dict:
                 try:
                     repo = app_root(cwd) if kind == "app" else cwd
                     if str(repo) not in fetched:
-                        RL._fetch_main(repo)
+                        _fetch_main(repo)
                         fetched.add(str(repo))
                 except RL.LockError:
                     pass
