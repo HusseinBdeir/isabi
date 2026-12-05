@@ -61,11 +61,14 @@ import {
   checkD1RateLimit,
   extractRequestSession,
   hashClientIp,
+  hasVerifiedHeaderSession,
+  isBrowserTrustRequired,
   isOwnerOrFullGroupSession,
   isSameOriginBrowserRequest,
   jsonResponse,
   redeemBuildTicket,
-  verifyActiveEdgeSession
+  verifyActiveEdgeSession,
+  verifyBrowserTrustCookie
 } from '../../_lib/security.js';
 
 const DEMO_EMPTY_GET_ROUTES = new Set([
@@ -191,7 +194,13 @@ async function routeAppApi(context) {
   }
 
   const url = new URL(request.url);
-  const rawSession = await extractRequestSession(request, env);
+  let rawSession = await extractRequestSession(request, env);
+  if (rawSession && subPath !== '/auth/logout') {
+    const verifiedHdr = await hasVerifiedHeaderSession(request, env);
+    if (!verifiedHdr && (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
+      rawSession = null;
+    }
+  }
   if (parts[0] === 'map-tiles') {
     return handleGoogleMapTile(request, env, rawSession, parts, { url, context });
   }
@@ -278,7 +287,7 @@ async function routeAppApi(context) {
     return handleAuthLogout(request, env, session || rawSession);
   }
   if (subPath === '/auth/me' && request.method === 'GET') {
-    return handleAuthMe(env, session, url);
+    return handleAuthMe(env, session, url, request);
   }
   if (subPath === '/phone-scan') {
     return handlePhoneScan(request, env, url, body, session);
