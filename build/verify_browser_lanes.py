@@ -20,6 +20,11 @@ Verifies:
      deducts overlap in totalSecs / _step_minutes via mainPairWallSecs, preserves passing halves on
      partial failure across resumes, and rejects clean passes for both parallel suites if either
      writes into the working trees.
+
+On Windows with THEO-Linux provisioned, section 4 runs inside it (`--section-4-only`, _wsl_fast) and its exit
+code joins this gate's; sections 0-3 and 4w (the first two preflights, through the Windows-to-WSL2 merge
+hand-off) stay native. Elsewhere every section runs here.
+  0. _section4_in_wsl passes the THEO-Linux exit code through and the gate fails on it.
 """
 from __future__ import annotations
 
@@ -548,8 +553,13 @@ def _test_sync_app_overlap(tmp: pathlib.Path) -> None:
                 os.environ[k] = v
 
 
-def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
-    """Test 2-lane main:desktop + main:mobile in release_batch.py lead and preflight."""
+def _test_release_batch_main_lanes(tmp: pathlib.Path, *, handoff_only: bool = False) -> None:
+    """Test 2-lane main:desktop + main:mobile in release_batch.py lead and preflight.
+
+    handoff_only: stop after the first two 4a preflights and check they merged through the THEO-Linux worker
+    (`_wsl_prepare_solo_merges`), the Windows-side path a release PC takes; used on Windows when the rest of
+    this section runs inside THEO-Linux, where that path does not exist.
+    """
     bt = tmp / "rb-lanes"
     bt.mkdir()
     saved_env = {k: os.environ.get(k) for k in (
@@ -559,7 +569,16 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
     )}
     real_exec, real_sleep, real_mono = RB._lead_exec, RB._sleep, RB._mono
     real_hold = BL.hold_browser_lanes
+    real_wsl_merge = RB._wsl_prepare_solo_merges
+    handoff: list = []
     try:
+        if handoff_only:
+            def spy_wsl_merge(*a, **kw):
+                res = real_wsl_merge(*a, **kw)
+                handoff.append(res)
+                return res
+
+            RB._wsl_prepare_solo_merges = spy_wsl_merge
         for k in ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.LEAD_RESULT_ENV, BL.BROWSER_LANES_ENV):
             os.environ.pop(k, None)
         os.environ[BL.BATTERY_ENV] = "0"
@@ -668,6 +687,14 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
             "4a clean parallel preflight caches both main:desktop and main:mobile for immediate reuse",
             repr(ran_clean_recheck),
         )
+        if handoff_only:
+            check(
+                bool(handoff)
+                and all(isinstance(r, dict) and r.get("results") and all(x.get("ok") for x in r["results"]) for r in handoff),
+                "4w preflight on Windows merges through the THEO-Linux worker (_wsl_prepare_solo_merges), as on a release PC",
+                repr(handoff)[:400],
+            )
+            return
         # Verify dirty tree from mobile rejects pass caching for BOTH parallel suites
         V.feature(s1_app, "wt/lane_dirty", {"js/lane_dirty.js": "d\n"})
         V.tick()
@@ -775,6 +802,7 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
         )
     finally:
         BL.hold_browser_lanes = real_hold
+        RB._wsl_prepare_solo_merges = real_wsl_merge
         RB._lead_exec, RB._sleep, RB._mono = real_exec, real_sleep, real_mono
         for k, v in saved_env.items():
             if v is None:
@@ -786,28 +814,75 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path) -> None:
 # Section 4 runs hundreds of git commands (about 0.7 s each with Windows MinGit): 158 s on Windows, about 12 s in
 # THEO-Linux (THEO PC, 2026-12-05). Only section 4 goes there: sections 1 to 3 test the Windows branches of
 # _browser_lanes.py and _browser_slot.mjs (process checks, battery probe, taskkill, NTFS locks) that releases run,
-# so they stay native (about 6 s). ISABI_APP_SRC passes through, as release_batch._pass_env_clean reads it.
+# so they stay native (about 6 s), and so do the first two 4a preflights (4w), which on Windows merge through the
+# THEO-Linux worker as a release PC does. ISABI_APP_SRC passes through, as release_batch._pass_env_clean reads it.
 SECTION4_ONLY_FLAG = "--section-4-only"
 
 
-def _section4_in_wsl() -> int | None:
-    """Run section 4 in THEO-Linux and return its exit code; None when it ran nowhere (run it here)."""
+def _gate_rc(n_failed: int, wsl_rc: int | None) -> int:
+    """The gate's exit code: a failed check here, or section 4 failing in THEO-Linux, fails it."""
+    return 1 if n_failed or wsl_rc else 0
+
+
+def _section4_in_wsl() -> tuple[int | None, bool]:
+    """Run section 4 in THEO-Linux: (its exit code, True). (1, False) when THEO_WSL_FAST=require finds no
+    THEO-Linux; (None, False) when it ran nowhere, so it runs here."""
     saved_argv = sys.argv[:]
     sys.argv = [saved_argv[0], *[a for a in saved_argv[1:] if a != SECTION4_ONLY_FLAG], SECTION4_ONLY_FLAG]
     try:
         maybe_reexec_in_wsl(__file__, "__main__", forward_path_env=("ISABI_APP_SRC",))
     except SystemExit as exc:
         if isinstance(exc.code, int):
-            return exc.code
+            return exc.code, True
         print(f"FAIL 4 section 4 could not run in THEO-Linux - {exc.code}")
-        return 1
+        return 1, False
     finally:
         sys.argv = saved_argv
-    return None
+    return None, False
+
+
+def _test_section4_dispatch() -> None:
+    """0. How section 4 is sent to THEO-Linux and how its result counts (no WSL2 needed; runs everywhere)."""
+    real = globals()["maybe_reexec_in_wsl"]
+    saved_argv = sys.argv[:]
+    seen: list[list[str]] = []
+
+    def fake(code):
+        def _reexec(*_a, **_kw):
+            seen.append(sys.argv[:])
+            if code is not None:
+                raise SystemExit(code)
+        return _reexec
+
+    got: dict[str, tuple[int | None, bool]] = {}
+    try:
+        sys.argv = [saved_argv[0], "--other", SECTION4_ONLY_FLAG]
+        for label, code in (("exit 3", 3), ("exit 0", 0), ("text exit", "THEO-Linux WSL2 runner unavailable"), ("ran nowhere", None)):
+            globals()["maybe_reexec_in_wsl"] = fake(code)
+            with contextlib.redirect_stdout(io.StringIO()):
+                got[label] = _section4_in_wsl()
+        argv_after = sys.argv[:]
+    finally:
+        globals()["maybe_reexec_in_wsl"] = real
+        sys.argv = saved_argv
+    check(
+        got == {"exit 3": (3, True), "exit 0": (0, True), "text exit": (1, False), "ran nowhere": (None, False)}
+        and argv_after == [saved_argv[0], "--other", SECTION4_ONLY_FLAG]
+        and len(seen) == 4 and all(a == [saved_argv[0], "--other", SECTION4_ONLY_FLAG] for a in seen),
+        "0 _section4_in_wsl returns the THEO-Linux exit code (1 for a text exit, None when it ran nowhere), "
+        "passes --section-4-only once and restores argv",
+        repr({"got": got, "seen": seen, "after": argv_after}),
+    )
+    check(
+        _gate_rc(0, None) == 0 and _gate_rc(0, 0) == 0 and _gate_rc(0, 3) == 1 and _gate_rc(0, 1) == 1 and _gate_rc(2, 0) == 1,
+        "0 the gate fails when section 4 failed in THEO-Linux or a check here failed",
+    )
 
 
 def _sections_1_to_3(tmp: pathlib.Path) -> None:
     """The checks of the Windows-facing code (lane parsing, battery probe, Node holders, PID pruning, sync_app tiers)."""
+    _test_section4_dispatch()
+
     # 1. browser_lanes() parsing & clamping + battery throttling
     check(
         BL.browser_lanes(env={}) == 2
@@ -863,7 +938,10 @@ def main() -> int:
     try:
         if not section4_only:
             _sections_1_to_3(tmp)
-            wsl_rc = _section4_in_wsl()
+            wsl_rc, in_wsl = _section4_in_wsl()
+            if in_wsl:
+                # 4w. Section 4 ran in THEO-Linux: keep its first preflights here, through the Windows-side hand-off.
+                _test_release_batch_main_lanes(tmp, handoff_only=True)
         if wsl_rc is None:
             # 4. release_batch.py 2-lane main:desktop + main:mobile bonus tests (here: no THEO-Linux, or its own run)
             _test_release_batch_main_lanes(tmp)
@@ -879,10 +957,10 @@ def main() -> int:
         print(f"\nverify_browser_lanes section 4: {passed} passed, {failed} failed")
     elif wsl_rc is not None:
         part4 = "passed" if wsl_rc == 0 else f"FAILED (exit {wsl_rc})"
-        print(f"\nverify_browser_lanes: {passed} passed, {failed} failed (sections 1-3 here); section 4 in THEO-Linux {part4}")
+        print(f"\nverify_browser_lanes: {passed} passed, {failed} failed on Windows (sections 0-3, 4w); section 4 in THEO-Linux {part4}")
     else:
         print(f"\nverify_browser_lanes: {passed} passed, {failed} failed")
-    return 1 if failed or wsl_rc else 0
+    return _gate_rc(failed, wsl_rc)
 
 
 if __name__ == "__main__":

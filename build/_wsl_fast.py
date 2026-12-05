@@ -166,7 +166,9 @@ def forwarded_path_env(names: str | tuple[str, ...] | list[str]) -> dict[str, st
     """Map each set Windows path variable in `names` to its /mnt/<drive> form for WSLENV.
 
     Returns {} when none is set, and None when one is set but has no WSL form (UNC, relative to
-    another drive): the caller then runs natively, so the gate never reads a different path in WSL2.
+    another drive): the caller then runs natively. A drive WSL2 does not mount (a mapped network or
+    `subst` drive) still gets a /mnt/<drive> form that is not there inside: forward only paths the gate
+    compares, or that live on a local fixed drive.
     """
     if isinstance(names, str):
         names = (names,)
@@ -186,27 +188,33 @@ def _relay(src, dst) -> None:
     """Copy a child pipe to this process's stream as bytes arrive, until the child closes it.
 
     The child (wsl.exe) never holds the caller's own pipes, so a caller that kills this process on a
-    timeout reads EOF at once even when wsl.exe hangs. Keeps draining when `dst` is gone, so the child
-    never blocks on a full pipe.
+    timeout reads EOF at once even when wsl.exe hangs. When `dst` is missing (pythonw, no console) or
+    breaks, the rest is drained and dropped, so the child never blocks on a full pipe.
     """
-    out = getattr(dst, "buffer", None)
-    read = getattr(src, "read1", None) or src.read
+    sink = None
+    text_dst = None
     try:
-        while True:
+        sink = getattr(dst, "buffer", None) if dst is not None else None
+        text_dst = dst if sink is None else None
+    except Exception:  # noqa: BLE001 - a detached stream raises ValueError; anything else: drop output
+        sink = text_dst = None
+    read = getattr(src, "read1", None) or src.read
+    while True:
+        try:
             chunk = read(65536)
-            if not chunk:
-                return
-            try:
-                if out is not None:
-                    out.write(chunk)
-                    out.flush()
-                else:
-                    dst.write(chunk.decode("utf-8", errors="replace"))
-                    dst.flush()
-            except (OSError, ValueError):
-                pass
-    except (OSError, ValueError):
-        return
+        except (OSError, ValueError):
+            return
+        if not chunk:
+            return
+        try:
+            if sink is not None:
+                sink.write(chunk)
+                sink.flush()
+            elif text_dst is not None:
+                text_dst.write(chunk.decode("utf-8", errors="replace"))
+                text_dst.flush()
+        except Exception:  # noqa: BLE001 - our stream is gone: keep draining
+            sink = text_dst = None
 
 
 def maybe_reexec_in_wsl(
@@ -286,6 +294,7 @@ def maybe_reexec_in_wsl(
     ]
     for t in relays:
         t.start()
+    rc: int | None = None
     try:
         rc = proc.wait()
     except KeyboardInterrupt:
@@ -305,12 +314,16 @@ def maybe_reexec_in_wsl(
                 proc.stdin.close()
         except OSError:
             pass
+        # After a normal exit the relays end with wsl.exe's pipes: wait for them, so every relayed byte lands
+        # before anything the caller prints next. A pipe whose relay is still reading is left open (closing it
+        # would block on that read); the daemon thread ends with the process.
         for t in relays:
-            t.join(timeout=5)
-        for stream in (proc.stdout, proc.stderr):
+            t.join(timeout=60 if rc is not None else 2)
+        for t, stream in zip(relays, (proc.stdout, proc.stderr)):
+            if t.is_alive() or stream is None:
+                continue
             try:
-                if stream:
-                    stream.close()
+                stream.close()
             except OSError:
                 pass
 

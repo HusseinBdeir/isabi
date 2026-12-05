@@ -244,6 +244,52 @@ def main() -> int:
                 f"a caller's timeout returns at once while the WSL2 child lives on, with its output so far ({hang_secs:.1f}s)",
             )
 
+            # 4d. Exit code, stdout order (the gate's own unflushed output first) and stderr come back through the relay
+            rc_py = probe_dir / "probe_rc.py"
+            rc_py.write_text(
+                "import pathlib, sys\n"
+                "sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))\n"
+                "from _wsl_fast import maybe_reexec_in_wsl\n"
+                "if sys.platform == 'win32':\n"
+                "    print('parent-before')\n"
+                "maybe_reexec_in_wsl(__file__, __name__)\n"
+                "print('child-out')\n"
+                "print('child-err', file=sys.stderr)\n"
+                "sys.exit(3)\n",
+                encoding="utf-8",
+            )
+            res_rc = subprocess.run([sys.executable, str(rc_py)], env=env, capture_output=True, text=True, timeout=45)
+            so = res_rc.stdout
+            check(
+                res_rc.returncode == 3
+                and "parent-before" in so and "child-out" in so and so.index("parent-before") < so.index("child-out")
+                and "child-err" in res_rc.stderr and "child-out" not in res_rc.stderr,
+                f"the WSL2 exit code (3), stdout after the gate's own output, and stderr all come back ({res_rc.returncode}, {so!r})",
+            )
+
+            # 4e. A gate with no stdout (pythonw, no console) still drains the child: 300 KB of output, no hang
+            quiet_py = probe_dir / "probe_quiet.py"
+            quiet_py.write_text(
+                "import pathlib, sys\n"
+                "sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))\n"
+                "from _wsl_fast import maybe_reexec_in_wsl\n"
+                "if sys.platform == 'win32':\n"
+                "    sys.stdout = None\n"
+                "    sys.stderr = None\n"
+                "maybe_reexec_in_wsl(__file__, __name__)\n"
+                "for i in range(3000):\n"
+                "    print('x' * 99)\n"
+                "    print('y' * 99, file=sys.stderr)\n",
+                encoding="utf-8",
+            )
+            quiet_ok = False
+            try:
+                res_q = subprocess.run([sys.executable, str(quiet_py)], env=env, capture_output=True, text=True, timeout=40)
+                quiet_ok = res_q.returncode == 0 and res_q.stdout == ""
+            except subprocess.TimeoutExpired:
+                quiet_ok = False
+            check(quiet_ok, "a gate without stdout/stderr drains the WSL2 child's output and exits 0 (no hang)")
+
             # Abrupt Windows kill cleanup test
             marker = f"theo-wsl-killtest-{os.getpid()}"
             sleep_py = probe_dir / "probe_kill.py"
