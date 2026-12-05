@@ -288,7 +288,12 @@ try:
             os.environ[sa.SYNC_JOBS_ENV] = "6"
             saved_lanes = os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
             saved_bat = os.environ.get(sa.BL.BATTERY_ENV)
+            saved_quiet = os.environ.get(sa.BL.QUIET_HOST_ENV)
+            saved_ram = os.environ.get(sa.BL.FREE_RAM_MB_ENV)
+            saved_prio = os.environ.get("ISABI_BROWSER_SLOT_PRIORITY")
             os.environ[sa.BL.BATTERY_ENV] = "0"
+            os.environ[sa.BL.QUIET_HOST_ENV] = "0"
+            os.environ[sa.BL.FREE_RAM_MB_ENV] = "16384"
             sa.RELEASE_GATES[:] = [
                 ("isabi-app", "build/t_unit.py", "python"),
                 ("isabi-app", "build/t_unit.py", "python"),
@@ -298,7 +303,8 @@ try:
                 ("isabi-app", "build/t_slot.mjs", "node"),
                 ("isabi-app", "build/t_slot.mjs", "node"),
             ]
-            sa.subprocess.run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+            seen_envs = []
+            sa.subprocess.run = lambda cmd, **kw: (seen_envs.append((cmd, dict(kw.get("env") or {}))), subprocess.CompletedProcess(cmd, 0, "ok\n", ""))[1]
             sa.concurrent.futures.ThreadPoolExecutor = RecordingPool
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -308,7 +314,30 @@ try:
                 seen_workers.clear()
                 with contextlib.redirect_stdout(io.StringIO()):
                     sa.run_release_gates()
+                lanes_1_workers = list(seen_workers)
+                os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
+                os.environ["ISABI_BROWSER_SLOT_PRIORITY"] = "off"
+                seen_workers.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sa.run_release_gates()
+                non_leader_workers = list(seen_workers)
+                os.environ.pop("ISABI_BROWSER_SLOT_PRIORITY", None)
+                os.environ[sa.BL.QUIET_HOST_ENV] = "1"
+                seen_workers.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sa.run_release_gates()
+                quiet_workers = list(seen_workers)
+                os.environ[sa.BL.QUIET_HOST_ENV] = "0"
+                os.environ[sa.BL.FREE_RAM_MB_ENV] = "4096"
+                seen_workers.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sa.run_release_gates()
+                low_ram_workers = list(seen_workers)
             finally:
+                if saved_prio is None:
+                    os.environ.pop("ISABI_BROWSER_SLOT_PRIORITY", None)
+                else:
+                    os.environ["ISABI_BROWSER_SLOT_PRIORITY"] = saved_prio
                 sa.concurrent.futures.ThreadPoolExecutor = real_tpe
                 if saved_lanes is None:
                     os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
@@ -318,10 +347,32 @@ try:
                     os.environ.pop(sa.BL.BATTERY_ENV, None)
                 else:
                     os.environ[sa.BL.BATTERY_ENV] = saved_bat
+                if saved_quiet is None:
+                    os.environ.pop(sa.BL.QUIET_HOST_ENV, None)
+                else:
+                    os.environ[sa.BL.QUIET_HOST_ENV] = saved_quiet
+                if saved_ram is None:
+                    os.environ.pop(sa.BL.FREE_RAM_MB_ENV, None)
+                else:
+                    os.environ[sa.BL.FREE_RAM_MB_ENV] = saved_ram
+            light_envs = [e for c, e in seen_envs if any("t_light" in str(a) for a in c)]
             check(
-                seen_serial == [2, 2, 2] and seen_workers == [2, 2],
-                "7 ThreadPoolExecutor caps unit=2, light_browser=2, and slot=2 by default while ISABI_BROWSER_LANES=1 runs slot serial",
-                repr({"default": seen_serial, "lanes_1": seen_workers}),
+                seen_serial == [2, 2, 2]
+                and lanes_1_workers == [2, 2]
+                and non_leader_workers == [2]
+                and quiet_workers == [2]
+                and low_ram_workers == [2]
+                and bool(light_envs)
+                and light_envs[0].get("ISABI_LIGHT_SUITES_WAIT_MS") == "320000",
+                "7 ThreadPoolExecutor caps unit/light/slot at 2, serializes non-leader/quiet/<8GB RAM light+slot to 1, and bounds light wait < gate timeout",
+                repr({
+                    "default": seen_serial,
+                    "lanes_1": lanes_1_workers,
+                    "non_leader": non_leader_workers,
+                    "quiet": quiet_workers,
+                    "low_ram": low_ram_workers,
+                    "light_wait": light_envs[0].get("ISABI_LIGHT_SUITES_WAIT_MS") if light_envs else None,
+                }),
             )
         finally:
             sa.RELEASE_GATES[:] = orig_gates

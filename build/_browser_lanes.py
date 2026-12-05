@@ -24,12 +24,21 @@ from typing import Callable, Iterator, Mapping
 BROWSER_LANES_ENV = "ISABI_BROWSER_LANES"
 BROWSER_LANES_FORCE_ENV = "ISABI_BROWSER_LANES_FORCE"
 BATTERY_ENV = "ISABI_ON_BATTERY"
+QUIET_HOST_ENV = "ISABI_QUIET_HOST"
+QUIET_HOST_FILE_ENV = "ISABI_QUIET_HOST_FILE"
+FREE_RAM_MB_ENV = "ISABI_FREE_RAM_MB"
+POWER_CACHE_ENV = "ISABI_POWER_CACHE_FILE"
 DEFAULT_BROWSER_LANES = 2
 MAX_BROWSER_LANES = 2
+MIN_DUAL_LANE_FREE_RAM_MB = 8192
 DEFAULT_HOLDER_WAIT_MS = 45 * 60 * 1000
-BATTERY_CACHE_TTL_S = 10.0
+BATTERY_CACHE_TTL_S = 15.0
+QUIET_CACHE_TTL_S = 5.0
+RAM_CACHE_TTL_S = 10.0
 
-_battery_cache: dict[str, object] = {"at": 0.0, "val": False}
+_battery_cache: dict[str, object] = {"file": "", "at": 0.0, "val": False}
+_quiet_cache: dict[str, object] = {"file": "", "at": 0.0, "val": False}
+_ram_cache: dict[str, object] = {"at": 0.0, "val": None}
 
 
 class _SystemPowerStatus(ctypes.Structure):
@@ -41,6 +50,48 @@ class _SystemPowerStatus(ctypes.Structure):
         ("BatteryLifeTime", ctypes.c_ulong),
         ("BatteryFullLifeTime", ctypes.c_ulong),
     ]
+
+
+class _MemoryStatusEx(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def resolve_power_cache_path(env: Mapping[str, str] | None = None, custom_path: str = "") -> Path:
+    if custom_path and str(custom_path).strip():
+        return Path(str(custom_path).strip()).expanduser().resolve()
+    src = env if env is not None else os.environ
+    from_env = str(src.get(POWER_CACHE_ENV) or "").strip()
+    if from_env:
+        return Path(from_env).expanduser().resolve()
+    return Path.home() / ".theo" / "isabi-browser-suite.lock.power"
+
+
+def resolve_quiet_host_path(
+    env: Mapping[str, str] | None = None,
+    *,
+    lock_file: str | os.PathLike | None = None,
+    custom_path: str = "",
+) -> Path:
+    if custom_path and str(custom_path).strip():
+        return Path(str(custom_path).strip()).expanduser().resolve()
+    src = env if env is not None else os.environ
+    from_env = str(src.get(QUIET_HOST_FILE_ENV) or "").strip()
+    if from_env:
+        return Path(from_env).expanduser().resolve()
+    base_lock = str(lock_file or src.get("ISABI_BROWSER_SLOT_FILE") or "").strip()
+    if base_lock:
+        return Path(f"{Path(base_lock).expanduser().resolve()}.quiet-host")
+    return Path.home() / ".theo" / "isabi-browser-suite.lock.quiet-host"
 
 
 def _probe_os_on_battery() -> bool:
@@ -55,16 +106,42 @@ def _probe_os_on_battery() -> bool:
             return False
         ps_dir = Path("/sys/class/power_supply")
         if ps_dir.is_dir():
+            saw_discharging = False
             for entry in ps_dir.iterdir():
                 try:
-                    if (entry / "type").read_text(encoding="utf-8").strip().lower() == "battery":
-                        if (entry / "status").read_text(encoding="utf-8").strip().lower() == "discharging":
-                            return True
+                    kind = (entry / "type").read_text(encoding="utf-8").strip().lower()
+                    if kind in ("mains", "usb"):
+                        try:
+                            if (entry / "online").read_text(encoding="utf-8").strip() == "1":
+                                return False
+                        except OSError:
+                            pass
+                        continue
+                    if kind != "battery":
+                        continue
+                    try:
+                        if (entry / "scope").read_text(encoding="utf-8").strip().lower() == "device":
+                            continue
+                    except OSError:
+                        pass
+                    if (entry / "status").read_text(encoding="utf-8").strip().lower() == "discharging":
+                        saw_discharging = True
                 except OSError:
                     continue
+            return saw_discharging
     except Exception:
         return False
     return False
+
+
+def _atomic_write_json(path_obj: Path, doc: dict) -> None:
+    try:
+        path_obj.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path_obj.with_name(f"{path_obj.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+        os.replace(tmp_path, path_obj)
+    except OSError:
+        pass
 
 
 def is_on_battery_power(env: Mapping[str, str] | None = None, *, probe_os: bool | None = None) -> bool:
@@ -75,15 +152,112 @@ def is_on_battery_power(env: Mapping[str, str] | None = None, *, probe_os: bool 
         return True
     if raw in ("0", "false", "no", "off", "ac"):
         return False
+    if probe_os is False:
+        return False
     if env is not None and probe_os is None:
         return False
-    now = time.monotonic()
-    cached_at = float(_battery_cache.get("at") or 0.0)
-    if cached_at > 0.0 and now - cached_at < BATTERY_CACHE_TTL_S:
-        return bool(_battery_cache.get("val"))
+
+    cache_file = resolve_power_cache_path(src)
+    cache_key = str(cache_file)
+    now_mono = time.monotonic()
+    if _battery_cache.get("file") == cache_key:
+        cached_at = float(_battery_cache.get("at") or 0.0)
+        if cached_at > 0.0 and now_mono - cached_at < BATTERY_CACHE_TTL_S:
+            return bool(_battery_cache.get("val"))
+
+    now_ms = int(time.time() * 1000)
+    try:
+        disk = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(disk, dict) and isinstance(disk.get("onBattery"), bool):
+            at_ms = float(disk.get("atMs"))
+            age_ms = now_ms - at_ms
+            if -2000 <= age_ms < BATTERY_CACHE_TTL_S * 1000:
+                val = bool(disk["onBattery"])
+                _battery_cache.update({"file": cache_key, "at": now_mono, "val": val})
+                return val
+    except (OSError, ValueError, TypeError):
+        pass
+
     val = _probe_os_on_battery()
-    _battery_cache["at"] = now
-    _battery_cache["val"] = val
+    _battery_cache.update({"file": cache_key, "at": now_mono, "val": val})
+    _atomic_write_json(cache_file, {"onBattery": val, "atMs": now_ms, "pid": os.getpid()})
+    return val
+
+
+def is_quiet_host_active(
+    env: Mapping[str, str] | None = None,
+    *,
+    probe_disk: bool | None = None,
+    lock_file: str | os.PathLike | None = None,
+) -> bool:
+    """True when ISABI_QUIET_HOST is truthy or the shared .quiet-host file has quiet=true."""
+    src = env if env is not None else os.environ
+    raw = str(src.get(QUIET_HOST_ENV) or "").strip().lower()
+    if raw in ("1", "true", "yes", "on", "quiet"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if probe_disk is False:
+        return False
+    if env is not None and probe_disk is None:
+        return False
+
+    quiet_file = resolve_quiet_host_path(src, lock_file=lock_file)
+    cache_key = str(quiet_file)
+    now_mono = time.monotonic()
+    if _quiet_cache.get("file") == cache_key:
+        cached_at = float(_quiet_cache.get("at") or 0.0)
+        if cached_at > 0.0 and now_mono - cached_at < QUIET_CACHE_TTL_S:
+            return bool(_quiet_cache.get("val"))
+
+    val = False
+    try:
+        disk = json.loads(quiet_file.read_text(encoding="utf-8"))
+        if isinstance(disk, dict) and (disk.get("quiet") is True or disk.get("enabled") is True):
+            val = True
+    except (OSError, ValueError):
+        val = False
+    _quiet_cache.update({"file": cache_key, "at": now_mono, "val": val})
+    return val
+
+
+def _probe_os_free_ram_mb() -> int | None:
+    try:
+        if sys.platform == "win32":
+            mem = _MemoryStatusEx()
+            mem.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                return int(mem.ullAvailPhys // (1024 * 1024))
+            return None
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for ln in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ln.startswith("MemAvailable:"):
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) // 1024
+    except Exception:
+        return None
+    return None
+
+
+def probe_free_ram_mb(env: Mapping[str, str] | None = None, *, probe_os: bool | None = None) -> int | None:
+    """Return available physical RAM in MiB, or None if unavailable/skipped."""
+    src = env if env is not None else os.environ
+    raw = str(src.get(FREE_RAM_MB_ENV) or "").strip()
+    if raw.isdigit():
+        return max(0, int(raw))
+    if probe_os is False:
+        return None
+    if env is not None and probe_os is None:
+        return None
+    now_mono = time.monotonic()
+    cached_at = float(_ram_cache.get("at") or 0.0)
+    if cached_at > 0.0 and now_mono - cached_at < RAM_CACHE_TTL_S:
+        cached_val = _ram_cache.get("val")
+        return int(cached_val) if isinstance(cached_val, int) else None
+    val = _probe_os_free_ram_mb()
+    _ram_cache.update({"at": now_mono, "val": val})
     return val
 
 
@@ -147,17 +321,26 @@ def browser_lanes(
     env: Mapping[str, str] | None = None,
     *,
     on_battery: bool | None = None,
+    quiet_host: bool | None = None,
+    leader: bool = True,
+    free_ram_mb: int | None = None,
+    probe_os: bool | None = None,
 ) -> int:
-    """Effective browser-lane count (2 on AC, 1 on battery; explicit ISABI_BROWSER_LANES overrides)."""
+    """Effective browser-lane count (1 for non-leader preflight or battery/quiet/<8GB RAM; 2 for leader when clear; ISABI_BROWSER_LANES overrides)."""
     src = env if env is not None else os.environ
     raw = str(src.get(BROWSER_LANES_ENV) or "").strip().lower()
     if raw in ("1", "0", "off", "false", "no", "serial"):
         lanes = 1
     elif raw.isdigit() and int(raw) >= 1:
         lanes = min(int(raw), MAX_BROWSER_LANES)
+    elif not leader:
+        lanes = 1
     else:
-        bat = is_on_battery_power(env) if on_battery is None else bool(on_battery)
-        lanes = 1 if bat else DEFAULT_BROWSER_LANES
+        bat = is_on_battery_power(env, probe_os=probe_os) if on_battery is None else bool(on_battery)
+        qh = is_quiet_host_active(env, probe_disk=probe_os) if quiet_host is None else bool(quiet_host)
+        avail_mb = probe_free_ram_mb(env, probe_os=probe_os) if free_ram_mb is None else free_ram_mb
+        low_ram = avail_mb is not None and avail_mb < MIN_DUAL_LANE_FREE_RAM_MB
+        lanes = 1 if (bat or qh or low_ram) else DEFAULT_BROWSER_LANES
     if max_jobs is not None:
         lanes = min(lanes, max(1, int(max_jobs)))
     return lanes

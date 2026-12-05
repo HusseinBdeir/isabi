@@ -321,7 +321,7 @@ def _test_sync_app_overlap(tmp: pathlib.Path) -> None:
     }
     env_keys = (
         sa.GATE_TIMINGS_CACHE_ENV, sa.SYNC_TELEMETRY_ENV, sa.SYNC_JOBS_ENV,
-        BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, BL.BATTERY_ENV, gsa.SET_ASIDE_PATH_ENV, sa.GATE_RETRY_ENV,
+        BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, BL.BATTERY_ENV, BL.QUIET_HOST_ENV, BL.QUIET_HOST_FILE_ENV, BL.FREE_RAM_MB_ENV, gsa.SET_ASIDE_PATH_ENV, sa.GATE_RETRY_ENV,
     )
     saved_env = {k: os.environ.get(k) for k in env_keys}
     try:
@@ -330,6 +330,8 @@ def _test_sync_app_overlap(tmp: pathlib.Path) -> None:
         os.environ[sa.SYNC_JOBS_ENV] = "4"
         os.environ[BL.BROWSER_LANES_FORCE_ENV] = "1"
         os.environ[BL.BATTERY_ENV] = "0"
+        os.environ[BL.QUIET_HOST_ENV] = "0"
+        os.environ[BL.FREE_RAM_MB_ENV] = "16384"
         os.environ[gsa.SET_ASIDE_PATH_ENV] = str(aside_f)
         os.environ.pop(BL.BROWSER_LANES_ENV, None)
         os.environ.pop(sa.GATE_RETRY_ENV, None)
@@ -566,7 +568,7 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path, *, handoff_only: bool = Fa
     saved_env = {k: os.environ.get(k) for k in (
         "ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.BATCH_LOG_ENV,
         RB.LEAD_RESULT_ENV, RB.SYNC_TELEMETRY_ENV, RB.RELEASE_LOG_ENV, RB.PASSES_ENV, RB.TICKETS_ENV, RB.PASS_DIR_ENV,
-        RB.TICKET_DIR_ENV, RB.PREFLIGHT_DIR_ENV, BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, BL.BATTERY_ENV, V.NOW, V.LIVE, *V.IDENT,
+        RB.TICKET_DIR_ENV, RB.PREFLIGHT_DIR_ENV, BL.BROWSER_LANES_ENV, BL.BROWSER_LANES_FORCE_ENV, BL.BATTERY_ENV, BL.QUIET_HOST_ENV, BL.QUIET_HOST_FILE_ENV, BL.FREE_RAM_MB_ENV, V.NOW, V.LIVE, *V.IDENT,
     )}
     real_exec, real_sleep, real_mono = RB._lead_exec, RB._sleep, RB._mono
     real_hold = BL.hold_browser_lanes
@@ -583,6 +585,8 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path, *, handoff_only: bool = Fa
         for k in ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.LEAD_RESULT_ENV, BL.BROWSER_LANES_ENV):
             os.environ.pop(k, None)
         os.environ[BL.BATTERY_ENV] = "0"
+        os.environ[BL.QUIET_HOST_ENV] = "0"
+        os.environ[BL.FREE_RAM_MB_ENV] = "16384"
         os.environ.update(V.IDENT)
         os.environ[V.LIVE] = "19.6.100"
         os.environ[RB.RELEASE_LOG_ENV] = "off"
@@ -669,18 +673,30 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path, *, handoff_only: bool = Fa
         RB._sleep = lambda _s: V.tick(20)
         RB._mono = lambda: float(V.CLOCK[0])
 
-        # 4a. preflight runs main:desktop + main:mobile concurrently and caches passes only when trees stay clean
+        # 4a. Default AC preflight runs 1 lane serially; ISABI_BROWSER_LANES=2 runs 2 lanes concurrently and caches passes
+        if not handoff_only:
+            V.feature(s1_app, "wt/lane_pf_serial", {"js/lane_pf_serial.js": "pf_s\n"})
+            V.tick()
+            st_pf_ser, msg_pf_ser = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_pf_serial")
+            check(
+                st_pf_ser == "PASSED" and not any(seen_lanes.values()),
+                "4a default AC preflight serializes main:desktop + main:mobile (1 lane) without opening hold_browser_lanes",
+                repr({"st": st_pf_ser, "lanes": seen_lanes, "msg": msg_pf_ser}),
+            )
+            seen_lanes.clear()
+        os.environ[BL.BROWSER_LANES_ENV] = "2"
         V.feature(s1_app, "wt/lane_pf", {"js/lane_pf.js": "pf\n"})
         V.tick()
         st_pf, msg_pf = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_pf")
         check(
             st_pf == "PASSED"
             and len({os.path.basename(seen_lanes.get(k, "")) for k in ("main:desktop", "main:mobile") if seen_lanes.get(k)}) == 2,
-            "4a preflight runs main:desktop and main:mobile concurrently across 2 distinct lane files",
+            "4a preflight with ISABI_BROWSER_LANES=2 runs main:desktop and main:mobile concurrently across 2 distinct lane files",
             repr({"st": st_pf, "lanes": seen_lanes, "msg": msg_pf}),
         )
         seen_no_renew.clear()
         st_pf_cached, _ = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_pf")
+        os.environ.pop(BL.BROWSER_LANES_ENV, None)
         ran_clean_recheck = [k for k, _nr in seen_no_renew]
         check(
             st_pf_cached == "PASSED"
@@ -697,6 +713,7 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path, *, handoff_only: bool = Fa
             )
             return
         # Verify dirty tree from mobile rejects pass caching for BOTH parallel suites
+        os.environ[BL.BROWSER_LANES_ENV] = "2"
         V.feature(s1_app, "wt/lane_dirty", {"js/lane_dirty.js": "d\n"})
         V.tick()
         dirty_mobile[0] = True
@@ -706,6 +723,7 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path, *, handoff_only: bool = Fa
         # Re-run preflight with clean execution: neither suite may have been cached from the dirty run
         seen_no_renew.clear()
         st_d2, _ = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_dirty")
+        os.environ.pop(BL.BROWSER_LANES_ENV, None)
         ran_after_dirty = [k for k, _nr in seen_no_renew]
         check(
             st_d1 == "PASSED" and st_d2 == "PASSED"
@@ -774,12 +792,14 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path, *, handoff_only: bool = Fa
         )
 
         # 4d. When both parallel main suites fail on try 1, only one retry runs across the pair
+        os.environ[BL.BROWSER_LANES_ENV] = "2"
         V.feature(s1_app, "wt/lane_both_fail", {"js/lane_both_fail.js": "bf\n"})
         V.tick()
         fail_next["main:desktop"] = 2
         fail_next["main:mobile"] = 2
         seen_no_renew.clear()
         st_bf, _msg_bf = V.quiet(RB.preflight, s1, holder="session 1", app_branch="wt/lane_both_fail")
+        os.environ.pop(BL.BROWSER_LANES_ENV, None)
         fail_next.clear()
         both_fail_calls = [k for k, _nr in seen_no_renew]
         check(
@@ -800,6 +820,25 @@ def _test_release_batch_main_lanes(tmp: pathlib.Path, *, handoff_only: bool = Fa
             bat_main_lanes == 1 and bat_override_lanes == 2,
             "4e _parallel_main_lanes serializes main pair on ISABI_ON_BATTERY=1 and honors ISABI_BROWSER_LANES=2 override",
             repr({"battery": bat_main_lanes, "override": bat_override_lanes}),
+        )
+
+        # 4f. _parallel_main_lanes serializes non-leader preflight, quiet host, and < 8 GB free RAM
+        os.environ.pop(BL.BROWSER_LANES_ENV, None)
+        os.environ[BL.BATTERY_ENV] = "0"
+        os.environ[BL.QUIET_HOST_ENV] = "0"
+        os.environ[BL.FREE_RAM_MB_ENV] = "12288"
+        clear_leader = RB._parallel_main_lanes(leader=True)
+        non_leader = RB._parallel_main_lanes(leader=False)
+        os.environ[BL.FREE_RAM_MB_ENV] = "4096"
+        low_ram_leader = RB._parallel_main_lanes(leader=True)
+        os.environ[BL.FREE_RAM_MB_ENV] = "12288"
+        os.environ[BL.QUIET_HOST_ENV] = "1"
+        quiet_leader = RB._parallel_main_lanes(leader=True)
+        os.environ[BL.QUIET_HOST_ENV] = "0"
+        check(
+            clear_leader == 2 and non_leader == 1 and low_ram_leader == 1 and quiet_leader == 1,
+            "4f _parallel_main_lanes allows 2 lanes only for clear leader (>=8 GB RAM, AC, not quiet)",
+            repr({"clear": clear_leader, "non_leader": non_leader, "low_ram": low_ram_leader, "quiet": quiet_leader}),
         )
     finally:
         BL.hold_browser_lanes = real_hold
@@ -933,16 +972,24 @@ def _sections_1_to_3(tmp: pathlib.Path) -> None:
     """The checks of the Windows-facing code (lane parsing, battery probe, Node holders, PID pruning, sync_app tiers)."""
     _test_section4_dispatch()
 
-    # 1. browser_lanes() parsing & clamping + battery throttling
+    # 1. browser_lanes() parsing & clamping + battery/quiet/RAM throttling
     check(
         BL.browser_lanes(env={}) == 2
+        and BL.browser_lanes(env={}, leader=False) == 1
         and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "1"}) == 1
         and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "0"}) == 1
         and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "off"}) == 1
         and BL.browser_lanes(env={BL.BROWSER_LANES_ENV: "9"}) == 2
         and BL.browser_lanes(max_jobs=1, env={}) == 1,
-        "1 browser_lanes() honors ISABI_BROWSER_LANES, clamps to [1, 2], and respects max_jobs",
+        "1 browser_lanes() honors ISABI_BROWSER_LANES, leader=False serializes, clamps to [1, 2], and respects max_jobs",
     )
+    q_test_file = tmp / "test.quiet-host"
+    q_test_file.write_text('{"quiet": true}\n', encoding="utf-8")
+    q_enabled_file = tmp / "test-enabled.quiet-host"
+    q_enabled_file.write_text('{"enabled": true}\n', encoding="utf-8")
+    pwr_test_file = tmp / "host-probe.power"
+    os.environ[BL.POWER_CACHE_ENV] = str(pwr_test_file)
+    BL._battery_cache.update({"file": "", "at": 0.0, "val": False})
     check(
         BL.is_on_battery_power(env={BL.BATTERY_ENV: "1"}) is True
         and BL.is_on_battery_power(env={BL.BATTERY_ENV: "0"}) is False
@@ -953,6 +1000,100 @@ def _sections_1_to_3(tmp: pathlib.Path) -> None:
         and BL.with_battery_env({BL.BATTERY_ENV: "0"}, on_battery=True)[BL.BATTERY_ENV] == "0"
         and isinstance(BL.is_on_battery_power(probe_os=True), bool),
         "1b battery-aware throttling drops default lanes to 1 on battery and preserves explicit overrides",
+    )
+    check(
+        BL.is_quiet_host_active(env={BL.QUIET_HOST_ENV: "1"}) is True
+        and BL.is_quiet_host_active(env={BL.QUIET_HOST_ENV: "0"}) is False
+        and BL.is_quiet_host_active(env={BL.QUIET_HOST_FILE_ENV: str(q_test_file)}, probe_disk=True) is True
+        and BL.is_quiet_host_active(env={BL.QUIET_HOST_FILE_ENV: str(q_enabled_file)}, probe_disk=True) is True
+        and BL.browser_lanes(env={BL.QUIET_HOST_ENV: "1"}) == 1
+        and BL.browser_lanes(env={BL.FREE_RAM_MB_ENV: "4096"}) == 1
+        and BL.browser_lanes(env={BL.FREE_RAM_MB_ENV: "8191"}, leader=True) == 1
+        and BL.browser_lanes(env={BL.FREE_RAM_MB_ENV: "8192"}, leader=True) == 2
+        and BL.browser_lanes(env={BL.FREE_RAM_MB_ENV: "12288"}, leader=True) == 2
+        and BL.browser_lanes(env={BL.FREE_RAM_MB_ENV: "12288"}, leader=False) == 1
+        and BL.browser_lanes(env={BL.FREE_RAM_MB_ENV: "4096", BL.BROWSER_LANES_ENV: "2"}) == 2,
+        "1c quiet host, <8192 MiB free RAM boundary, and non-leader preflight throttle to 1 lane unless ISABI_BROWSER_LANES overrides",
+    )
+
+    # 1d. .power disk cache TTL/expiry/corrupt/clock-skew + Linux sysfs power supply + RAM cache
+    pwr_cache_file = tmp / "unit-cache.power"
+    os.environ[BL.POWER_CACHE_ENV] = str(pwr_cache_file)
+    os.environ.pop(BL.BATTERY_ENV, None)
+    probe_calls_1d = [0]
+    orig_probe_os_bat = BL._probe_os_on_battery
+    try:
+        def _fake_probe_os_false():
+            probe_calls_1d[0] += 1
+            return False
+
+        BL._probe_os_on_battery = _fake_probe_os_false
+        now_ms_1d = int(time.time() * 1000)
+        pwr_cache_file.write_text(json.dumps({"onBattery": True, "atMs": now_ms_1d}), encoding="utf-8")
+        BL._battery_cache.update({"file": "", "at": 0.0, "val": False})
+        disk_hit = BL.is_on_battery_power(probe_os=True)
+
+        # Future skew beyond 2s (-2000ms guard) must fall back to OS probe rather than trusting bogus future stamp
+        pwr_cache_file.write_text(json.dumps({"onBattery": True, "atMs": now_ms_1d + 60000}), encoding="utf-8")
+        BL._battery_cache.update({"file": "", "at": 0.0, "val": False})
+        skew_miss = BL.is_on_battery_power(probe_os=True)
+
+        # Corrupt JSON recovers cleanly via OS probe
+        pwr_cache_file.write_text("{corrupt-json", encoding="utf-8")
+        BL._battery_cache.update({"file": "", "at": 0.0, "val": False})
+        corrupt_ok = BL.is_on_battery_power(probe_os=True)
+
+        # Expired entry (>15s) invokes OS probe
+        pwr_cache_file.write_text(json.dumps({"onBattery": True, "atMs": now_ms_1d - 60000}), encoding="utf-8")
+        BL._battery_cache.update({"file": "", "at": 0.0, "val": False})
+        expired_ok = BL.is_on_battery_power(probe_os=True)
+    finally:
+        BL._probe_os_on_battery = orig_probe_os_bat
+
+    sys_ps = tmp / "linux_ps"
+    (sys_ps / "AC0").mkdir(parents=True, exist_ok=True)
+    (sys_ps / "BAT0").mkdir(parents=True, exist_ok=True)
+    (sys_ps / "hidpp").mkdir(parents=True, exist_ok=True)
+    (sys_ps / "AC0" / "type").write_text("Mains\n", encoding="utf-8")
+    (sys_ps / "AC0" / "online").write_text("0\n", encoding="utf-8")
+    (sys_ps / "BAT0" / "type").write_text("Battery\n", encoding="utf-8")
+    (sys_ps / "BAT0" / "status").write_text("Discharging\n", encoding="utf-8")
+    (sys_ps / "hidpp" / "type").write_text("Battery\n", encoding="utf-8")
+    (sys_ps / "hidpp" / "scope").write_text("Device\n", encoding="utf-8")
+    (sys_ps / "hidpp" / "status").write_text("Discharging\n", encoding="utf-8")
+    orig_plat, orig_path_cls = BL.sys.platform, BL.Path
+    try:
+        BL.sys.platform = "linux"
+        BL.Path = lambda p="": sys_ps if str(p) == "/sys/class/power_supply" else orig_path_cls(p)
+        lin_dis = BL._probe_os_on_battery()
+        (sys_ps / "AC0" / "online").write_text("1\n", encoding="utf-8")
+        lin_mains = BL._probe_os_on_battery()
+        (sys_ps / "AC0" / "online").write_text("0\n", encoding="utf-8")
+        (sys_ps / "BAT0" / "status").write_text("Charging\n", encoding="utf-8")
+        lin_dev_only = BL._probe_os_on_battery()
+    finally:
+        BL.sys.platform = orig_plat
+        BL.Path = orig_path_cls
+
+    ram_calls_1d = [0]
+    orig_probe_ram = BL._probe_os_free_ram_mb
+    try:
+        def _fake_ram():
+            ram_calls_1d[0] += 1
+            return 9001
+
+        BL._probe_os_free_ram_mb = _fake_ram
+        BL._ram_cache.update({"at": 0.0, "val": None})
+        r1 = BL.probe_free_ram_mb(probe_os=True)
+        r2 = BL.probe_free_ram_mb(probe_os=True)
+    finally:
+        BL._probe_os_free_ram_mb = orig_probe_ram
+    check(
+        disk_hit is True and skew_miss is False and corrupt_ok is False and expired_ok is False
+        and probe_calls_1d[0] == 3
+        and lin_dis is True and lin_mains is False and lin_dev_only is False
+        and r1 == 9001 and r2 == 9001 and ram_calls_1d[0] == 1,
+        "1d .power disk cache (TTL, skew guard, corrupt JSON), Linux sysfs probe, and RAM cache hit",
     )
 
     # 2. Real Node + _browser_slot.mjs concurrency & stale dir pruning
@@ -985,7 +1126,7 @@ def main() -> int:
     wsl_rc: int | None = None
     in_wsl = False
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-verify-browser-lanes-"))
-    saved_env = {k: os.environ.get(k) for k in (BL.BROWSER_LANES_ENV, BL.BATTERY_ENV, "ISABI_BROWSER_SLOT", "ISABI_BROWSER_SLOT_FILE")}
+    saved_env = {k: os.environ.get(k) for k in (BL.BROWSER_LANES_ENV, BL.BATTERY_ENV, BL.QUIET_HOST_ENV, BL.QUIET_HOST_FILE_ENV, BL.FREE_RAM_MB_ENV, BL.POWER_CACHE_ENV, "ISABI_BROWSER_SLOT", "ISABI_BROWSER_SLOT_FILE")}
     try:
         if not section4_only:
             _sections_1_to_3(tmp)

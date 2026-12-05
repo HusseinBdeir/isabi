@@ -4548,7 +4548,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 and units[idx + 1]["key"] == "main:mobile"
                 and units[idx + 1]["key"] not in have
                 and units[idx + 1]["key"] not in ran
-                and _parallel_main_lanes() >= 2
+                and _parallel_main_lanes(leader=False) >= 2
             ):
                 u_d, u_m = unit, units[idx + 1]
                 u_d["no_renew"] = True
@@ -4926,10 +4926,11 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
 _ORIG_LEAD_EXEC = _lead_exec
 
 
-def _parallel_main_lanes() -> int:
+def _parallel_main_lanes(*, leader: bool = True) -> int:
     if _lead_exec is not _ORIG_LEAD_EXEC and os.environ.get(BL.BROWSER_LANES_FORCE_ENV) != "1":
         return 1
-    return BL.browser_lanes()
+    probe_os = (_lead_exec is _ORIG_LEAD_EXEC)
+    return BL.browser_lanes(leader=leader, probe_os=probe_os)
 
 
 def _run_main_pair_lanes(
@@ -5496,7 +5497,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             and units[idx + 1]["key"] == "main:mobile"
             and units[idx + 1]["key"] not in st["done"]
             and not units[idx + 1].get("probe_gate")
-            and _parallel_main_lanes() >= 2
+            and _parallel_main_lanes(leader=True) >= 2
         ):
             u_d, u_m = unit, units[idx + 1]
             log_d = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u_d['key'])[:60].strip('-')}.log"
