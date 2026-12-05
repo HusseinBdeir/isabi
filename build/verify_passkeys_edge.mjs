@@ -20,7 +20,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { onRequest } from '../functions/app/api/[[route]].js';
 import { decodeCborFirst, derEcdsaToP1363 } from '../functions/_lib/webauthn.js';
-import { signEdgeSession } from '../functions/_lib/security.js';
+import { signEdgeSession, signBrowserTrustToken } from '../functions/_lib/security.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ISABI_ROOT = path.resolve(HERE, '..');
@@ -253,8 +253,9 @@ async function runPartAEdge() {
     tokens[s.id] = await signEdgeSession({ sid, sub: s.id, email: s.email, role: s.role, companies: s.cos, pbi: 'full' }, env);
   }
 
+  let defaultTrustCookie = '';
   async function api(routePath, { method = 'POST', body = {}, headers = {}, baseUrl = 'https://isabisystems.com/app/api/' } = {}) {
-    const h = Object.assign({ 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' }, headers);
+    const h = Object.assign({ 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' }, defaultTrustCookie ? { Cookie: defaultTrustCookie } : {}, headers);
     const req = new Request(baseUrl + routePath, {
       method,
       headers: h,
@@ -359,6 +360,9 @@ async function runPartAEdge() {
   const logOpt1 = await api('auth/passkeys', { body: { action: 'auth_options', purpose: 'login' } });
   check('auth_options login uses empty allowCredentials (zero enumeration oracle)', Array.isArray(logOpt1.json.options.allowCredentials) && logOpt1.json.options.allowCredentials.length === 0);
   const assertionLoginOwner = keyOwnerEs256.buildAssertion({ challengeB64u: logOpt1.json.options.challenge, origin: 'https://isabisystems.com', rpId: 'isabisystems.com', userId: 'u1' });
+  const untrustedPkLogin = await api('auth/passkeys', { body: { action: 'auth_verify', purpose: 'login', challengeId: logOpt1.json.challengeId, credential: assertionLoginOwner } });
+  check('untrusted browser passkey auth_verify rejected 403 (browser_trust_required) without burning challenge', untrustedPkLogin.status === 403 && untrustedPkLogin.json.browser_trust_required === true, untrustedPkLogin);
+  defaultTrustCookie = 'isabi_browser_trust=' + encodeURIComponent(await signBrowserTrustToken(env));
   const logVerOwner = await api('auth/passkeys', { body: { action: 'auth_verify', purpose: 'login', challengeId: logOpt1.json.challengeId, credential: assertionLoginOwner } });
   check('discoverable ES256 login (either) returns 200 Passkey (FIDO2) & valid /api/auth/me token', logVerOwner.status === 200 && logVerOwner.json.method === 'Passkey (FIDO2)' && Boolean(logVerOwner.json.token), logVerOwner);
   const jwtPart = String(logVerOwner.json.token || '').split('.')[1] || '';

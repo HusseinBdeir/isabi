@@ -6,6 +6,7 @@
  */
 
 import {
+  buildBrowserTrustSetCookie,
   buildSessionCookie,
   canAccessSentinelScope,
   canWriteWorkSchedulesSession,
@@ -14,10 +15,13 @@ import {
   constantTimeEqual,
   hashClientIp,
   isAllowedCorsOrigin,
+  isBrowserTrustRequired,
   isOwnerOrFullGroupSession,
   jsonResponse,
   resolveEdgeJwtSecret,
-  signEdgeSession
+  signBrowserTrustToken,
+  signEdgeSession,
+  verifyBrowserTrustCookie
 } from './security.js';
 import {
   bestRowFaceDist,
@@ -922,7 +926,280 @@ async function completeTotpSessionLogin(env, request, url, session, row, usedMet
     method: usedMethod
   }, extraFields || {});
   if (!isBrowser) respObj.token = edgeToken;
-  return jsonResponse(respObj, 200, headers);
+  const outRes = jsonResponse(respObj, 200, headers);
+  try {
+    const trustTok = await signBrowserTrustToken(env);
+    outRes.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
+  } catch (_) {}
+  return outRes;
+}
+
+function bootstrapU8ToB64u(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let bin = '';
+  for (let i = 0; i < u8.length; i += 1) bin += String.fromCharCode(u8[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function bootstrapB64uToU8(str) {
+  const raw = String(str || '').trim();
+  if (!raw || raw.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  try {
+    const norm = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = norm + '==='.slice((norm.length + 3) % 4);
+    const bin = atob(pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function deriveBootstrapKioskAesKey(env, usages) {
+  const master = resolveEdgeJwtSecret(env);
+  if (!master) return null;
+  const mat = await crypto.subtle.digest('SHA-256', ENC.encode(`isabi-kiosk-totp-enc-v1:${master}`));
+  return crypto.subtle.importKey('raw', mat, { name: 'AES-GCM' }, false, usages);
+}
+
+async function encryptBootstrapKioskSecret(env, siteKey, scope, subjectId, secretB32) {
+  const key = await deriveBootstrapKioskAesKey(env, ['encrypt']);
+  if (!key) return '';
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = ENC.encode(`isabi-kiosk-totp-v1:${siteKey}:${scope}:${subjectId}`);
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: aad },
+    key,
+    ENC.encode(String(secretB32 || ''))
+  );
+  return `kv1.${bootstrapU8ToB64u(iv)}.${bootstrapU8ToB64u(new Uint8Array(ctBuf))}`;
+}
+
+async function decryptBootstrapKioskSecret(env, siteKey, scope, subjectId, secretEnc) {
+  const parts = String(secretEnc || '').trim().split('.');
+  if (parts.length !== 3 || parts[0] !== 'kv1') return '';
+  const iv = bootstrapB64uToU8(parts[1]);
+  const ct = bootstrapB64uToU8(parts[2]);
+  if (!iv || iv.length !== 12 || !ct || ct.length < 16) return '';
+  try {
+    const key = await deriveBootstrapKioskAesKey(env, ['decrypt']);
+    if (!key) return '';
+    const aad = ENC.encode(`isabi-kiosk-totp-v1:${siteKey}:${scope}:${subjectId}`);
+    const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, ct);
+    const dec = DEC.decode(new Uint8Array(ptBuf));
+    const bytes = decodeBase32(dec);
+    return (bytes && bytes.length >= 16) ? dec : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+export async function verifySupervisorTotpCode(env, codeRaw, nowMs = Date.now()) {
+  if (!env || !env.DB) return { ok: false, replayed: false };
+  await ensureTotpSchema(env.DB);
+  const code = String(codeRaw || '').replace(/\s+/g, '');
+  const rows = (await env.DB.prepare(
+    `SELECT u.id, u.email, u.full_name, u.role, u.status, u.payload_json,
+            ut.secret_enc, ut.algorithm, ut.digits, ut.period, ut.last_used_step
+     FROM user_totp ut
+     JOIN users u ON u.id = ut.user_id
+     WHERE COALESCE(u.status, 'Active') != 'Suspended' AND ut.secret_enc != ''`
+  ).all()).results || [];
+  let sawReplay = false;
+  for (const cand of rows) {
+    if (!isTotpEligibleSeat(cand)) continue;
+    const roleStr = String(cand.role || '');
+    if (!canUserRowAuthorizeOverride(cand) && !/owner|supervisor|manager/i.test(roleStr)) continue;
+    const secB32 = await decryptSeatTotpSecret(env, cand.id, cand.secret_enc);
+    if (!secB32) continue;
+    const vr = await verifyTotpWindow(secB32, code, {
+      algorithm: cand.algorithm || 'SHA-1',
+      digits: Number(cand.digits || 6),
+      period: Number(cand.period || 30),
+      lastUsedStep: Number(cand.last_used_step || 0),
+      nowMs
+    });
+    if (vr.ok && vr.matchedStep !== null) {
+      const burned = await burnTotpStepAtomic(env.DB, cand.id, vr.matchedStep, new Date(nowMs).toISOString());
+      if (burned) {
+        return {
+          ok: true,
+          replayed: false,
+          userId: String(cand.id),
+          email: String(cand.email || ''),
+          fullName: String(cand.full_name || cand.email || cand.id)
+        };
+      }
+      sawReplay = true;
+    } else if (vr.replayed) {
+      sawReplay = true;
+    }
+  }
+  return { ok: false, replayed: sawReplay };
+}
+
+export async function createKioskBootstrapPushChallenge(request, env, scope, siteKey, nowMs = Date.now()) {
+  if (!env || !env.DB) {
+    return { status: 503, body: { ok: false, error: 'Database unavailable.' } };
+  }
+  await ensureTotpSchema(env.DB);
+  const cleanScope = scope === 'attendance' ? 'attendance' : 'pos';
+  const reqOriginUrl = (() => { try { return new URL(request.url); } catch (_) { return null; } })();
+  const selfOrigin = reqOriginUrl ? reqOriginUrl.origin : 'https://isabisystems.com';
+  await env.DB.prepare('DELETE FROM user_totp_challenges WHERE expires_at_ms <= ?1').bind(nowMs - 300000).run();
+
+  const seats = (await env.DB.prepare(
+    `SELECT u.*
+     FROM users u
+     JOIN user_totp ut ON ut.user_id = u.id
+     JOIN user_totp_push up ON up.user_id = u.id
+     WHERE COALESCE(u.status, 'Active') != 'Suspended' AND ut.secret_enc != ''
+     GROUP BY u.id
+     ORDER BY CASE WHEN u.id = 'u1' THEN 0 ELSE 1 END, u.id ASC`
+  ).all()).results || [];
+
+  let ownerRow = null;
+  for (const s of seats) {
+    if (!isTotpEligibleSeat(s)) continue;
+    if (String(s.id || '') === 'u1' || /owner|supervisor|manager/i.test(String(s.role || '')) || canUserRowAuthorizeOverride(s)) {
+      ownerRow = s;
+      break;
+    }
+  }
+  const devices = ownerRow
+    ? ((await env.DB.prepare('SELECT device_id, endpoint, p256dh, auth FROM user_totp_push WHERE user_id = ?1')
+        .bind(String(ownerRow.id)).all()).results || [])
+    : [];
+  const vapid = devices.length > 0 ? await loadIsabiAuthPushVapid(env.DB) : null;
+
+  const challengeId = `ich_${crypto.randomUUID()}`;
+  const claimSecret = u8ToB64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const claimHash = await sha256HexIsabi(claimSecret);
+  const { matchNumber, choices } = generateIsabiMatchChoices();
+  const expiresAt = nowMs + TOTP_PUSH_TTL_MS;
+
+  if (!ownerRow || devices.length === 0 || !vapid) {
+    await runDummyTotpWork('000000');
+    await env.DB.prepare(
+      `INSERT INTO user_totp_challenges
+       (challenge_id, user_id, purpose, match_number, choices_json, claim_hash, origin_url, status, is_dummy, approved_by_device, expires_at_ms, created_at_ms)
+       VALUES (?1, '', 'kiosk_bootstrap', ?2, ?3, ?4, ?5, 'pending', 1, '', ?6, ?7)`
+    ).bind(challengeId, matchNumber, JSON.stringify(choices), claimHash, selfOrigin, expiresAt, nowMs).run();
+    return { status: 200, body: { ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices: 1 } };
+  }
+
+  const subLock = await checkTotpLocks(env.DB, [`rl:totp_sub:${String(ownerRow.id)}`], nowMs);
+  if (subLock.locked) {
+    return {
+      status: 429,
+      headers: { 'Retry-After': String(subLock.retryAfterSec) },
+      body: { ok: false, rate_limited: true, retry_after_sec: subLock.retryAfterSec, error: 'Too many wrong attempts. Please wait a moment.' }
+    };
+  }
+  const activeRows = (await env.DB.prepare(
+    "SELECT created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
+  ).bind(String(ownerRow.id), nowMs).all()).results || [];
+  if (activeRows.length > 0 && nowMs - Number(activeRows[0].created_at_ms || 0) < TOTP_PUSH_COOLDOWN_MS) {
+    return {
+      status: 429,
+      headers: { 'Retry-After': '3' },
+      body: { ok: false, error: 'Wait a moment before sending another phone approval request.' }
+    };
+  }
+  if (activeRows.length >= TOTP_PUSH_MAX_ACTIVE) {
+    return {
+      status: 429,
+      headers: { 'Retry-After': '10' },
+      body: { ok: false, error: 'Too many open approval requests. Respond to an open prompt first.' }
+    };
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO user_totp_challenges
+     (challenge_id, user_id, purpose, match_number, choices_json, claim_hash, origin_url, status, is_dummy, approved_by_device, expires_at_ms, created_at_ms)
+     VALUES (?1, ?2, 'kiosk_bootstrap', ?3, ?4, ?5, ?6, 'pending', 0, '', ?7, ?8)`
+  ).bind(challengeId, String(ownerRow.id), matchNumber, JSON.stringify(choices), claimHash, selfOrigin, expiresAt, nowMs).run();
+
+  const pushPayload = {
+    type: 'bhf_auth_challenge',
+    challengeId,
+    backend: 'isabi',
+    app: 'isabi',
+    appLabel: cleanScope === 'attendance' ? `ISABI Attendance (${siteKey || 'Tablet'})` : `ISABI POS (${siteKey || 'Till'})`,
+    accountEmail: String(ownerRow.email || ownerRow.id).toLowerCase(),
+    purpose: 'kiosk_bootstrap',
+    originUrl: selfOrigin,
+    choices,
+    expiresAt
+  };
+  let pushedDevices = 0;
+  const sentIso = new Date(nowMs).toISOString();
+  for (const dev of devices) {
+    try {
+      const res = await sendEncryptedPush(
+        { endpoint: dev.endpoint, keys: { p256dh: dev.p256dh, auth: dev.auth } },
+        pushPayload,
+        vapid,
+        { ttl: 60, urgency: 'high' }
+      );
+      if (res && res.ok) {
+        pushedDevices += 1;
+        await env.DB.prepare('UPDATE user_totp_push SET last_push_at = ?1 WHERE user_id = ?2 AND device_id = ?3')
+          .bind(sentIso, String(ownerRow.id), String(dev.device_id)).run();
+      } else if (res && res.expired) {
+        await env.DB.prepare('DELETE FROM user_totp_push WHERE user_id = ?1 AND device_id = ?2')
+          .bind(String(ownerRow.id), String(dev.device_id)).run();
+      }
+    } catch (_) {}
+  }
+  return { status: 200, body: { ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices } };
+}
+
+export async function pollKioskBootstrapPushChallenge(env, challengeIdRaw, claimSecretRaw, nowMs = Date.now()) {
+  if (!env || !env.DB) {
+    return { status: 503, body: { ok: false, error: 'Database unavailable.' } };
+  }
+  await ensureTotpSchema(env.DB);
+  const challengeId = String(challengeIdRaw || '').trim();
+  const claimSecret = String(claimSecretRaw || '').trim();
+  if (!challengeId || claimSecret.length < 16) {
+    return { status: 400, body: { ok: false, error: 'Invalid poll request.' } };
+  }
+  const cRow = await env.DB.prepare('SELECT * FROM user_totp_challenges WHERE challenge_id = ?1 LIMIT 1')
+    .bind(challengeId).first();
+  if (!cRow) {
+    return { status: 404, body: { ok: false, status: 'expired', error: 'Challenge not found.' } };
+  }
+  const candHash = await sha256HexIsabi(claimSecret);
+  if (!(await constantTimeEqual(candHash, String(cRow.claim_hash || '')))) {
+    return { status: 401, body: { ok: false, error: 'Invalid claim secret.' } };
+  }
+  if (String(cRow.purpose || '') !== 'kiosk_bootstrap') {
+    return { status: 403, body: { ok: false, error: 'Challenge purpose mismatch.' } };
+  }
+  if (Number(cRow.is_dummy) === 1) {
+    return { status: 200, body: { ok: true, status: Number(cRow.expires_at_ms || 0) <= nowMs ? 'expired' : 'pending' } };
+  }
+  if (cRow.status === 'claimed') {
+    return { status: 409, body: { ok: false, status: 'claimed', error: 'Challenge already claimed.' } };
+  }
+  if (cRow.status === 'denied') {
+    return { status: 200, body: { ok: true, status: 'denied' } };
+  }
+  if (Number(cRow.expires_at_ms || 0) <= nowMs) {
+    return { status: 200, body: { ok: true, status: 'expired' } };
+  }
+  if (cRow.status === 'pending') {
+    return { status: 200, body: { ok: true, status: 'pending' } };
+  }
+  const claimed = await env.DB.prepare(
+    "UPDATE user_totp_challenges SET status = 'claimed' WHERE challenge_id = ?1 AND status = 'approved' AND purpose = 'kiosk_bootstrap'"
+  ).bind(challengeId).run();
+  if (!claimed || !claimed.meta || claimed.meta.changes !== 1) {
+    return { status: 409, body: { ok: false, status: 'claimed', error: 'Challenge already claimed.' } };
+  }
+  return { status: 200, body: { ok: true, status: 'approved', verified: true } };
 }
 
 export async function handleTotpApi(request, env, session, body, url) {
@@ -1122,12 +1399,19 @@ export async function handleTotpApi(request, env, session, body, url) {
     const userOut = hydrateUserRow(callerRow, true, false);
     await attachUserPasskeysMeta(env.DB, [userOut], session);
     await attachUserTotpMeta(env.DB, [userOut], session);
-    return jsonResponse({
+    const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
+    const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
+    const outRes = jsonResponse({
       ok: true,
       totp_enrolled: true,
       totp_created_at: nowIso,
       user: userOut
     });
+    try {
+      const trustTok = await signBrowserTrustToken(env);
+      outRes.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
+    } catch (_) {}
+    return outRes;
   }
 
   if (action === 'revoke') {
@@ -1272,15 +1556,16 @@ export async function handleTotpApi(request, env, session, body, url) {
     const email = String((body && body.email) || '').trim().toLowerCase();
     const code = String((body && body.code) || '').trim();
     const device = String((body && body.device) || 'Authenticator Sign-In').replace(/[\u0000-\u001f\u007f<>`]/g, ' ').trim().slice(0, 60) || 'Authenticator Sign-In';
-    if (!email || !code) {
-      return jsonResponse({ ok: false, error: 'Work email and 6-digit Authenticator code are required.' }, 400);
+    if (!code) {
+      return jsonResponse({ ok: false, error: '6-digit Authenticator code is required.' }, 400);
     }
 
     const nowMs = Date.now();
     const totpIpKey = `rl:totp_ip:${ipHash}`;
-    const totpEmIpKey = `rl:totp_em_ip:${ipHash}:${email}`;
+    const totpEmIpKey = email ? `rl:totp_em_ip:${ipHash}:${email}` : '';
+    const lockKeysTotp = totpEmIpKey ? [totpIpKey, totpEmIpKey] : [totpIpKey];
     const [totpLock, authLock] = await Promise.all([
-      checkTotpLocks(env.DB, [totpIpKey, totpEmIpKey], nowMs),
+      checkTotpLocks(env.DB, lockKeysTotp, nowMs),
       checkAuthLockout(env.DB, ipHash, email, false)
     ]);
     if (totpLock.locked || authLock.locked) {
@@ -1295,12 +1580,13 @@ export async function handleTotpApi(request, env, session, body, url) {
 
     const failLogin = async (errMsg = 'Invalid email or Authenticator code.', status = 401) => {
       const fIso = new Date(nowMs).toISOString();
-      const [ipSt, emSt, authRes] = await Promise.all([
+      const bumpTasks = [
         bumpTotpLockCounter(env.DB, totpIpKey, nowMs, fIso),
-        bumpTotpLockCounter(env.DB, totpEmIpKey, nowMs, fIso),
         recordAuthFailure(env.DB, ipHash, email)
-      ]);
-      const maxTotpUntil = Math.max(Number(ipSt.lockedUntilMs || 0), Number(emSt.lockedUntilMs || 0));
+      ];
+      if (totpEmIpKey) bumpTasks.push(bumpTotpLockCounter(env.DB, totpEmIpKey, nowMs, fIso));
+      const [ipSt, authRes, emSt] = await Promise.all(bumpTasks);
+      const maxTotpUntil = Math.max(Number(ipSt.lockedUntilMs || 0), Number((emSt && emSt.lockedUntilMs) || 0));
       const totpWait = maxTotpUntil > nowMs ? Math.ceil((maxTotpUntil - nowMs) / 1000) : 0;
       const authWait = authRes && authRes.throttled ? Number(authRes.retryAfterSec || 300) : 0;
       const waitSec = Math.max(totpWait, authWait);
@@ -1315,41 +1601,118 @@ export async function handleTotpApi(request, env, session, body, url) {
       return jsonResponse({ ok: false, error: errMsg }, status);
     };
 
-    const row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
-    const totpRow = row
-      ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
-      : null;
+    let row = null;
+    let totpRow = null;
+    let preVr = null;
+    if (email) {
+      row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
+      totpRow = row
+        ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
+        : null;
+    } else {
+      const enrolledRows = (await env.DB.prepare(
+        `SELECT u.*, ut.secret_enc AS _ut_secret_enc, ut.algorithm AS _ut_algorithm,
+                ut.digits AS _ut_digits, ut.period AS _ut_period, ut.last_used_step AS _ut_last_used_step
+         FROM user_totp ut
+         JOIN users u ON u.id = ut.user_id
+         WHERE COALESCE(u.status, 'Active') != 'Suspended' AND ut.secret_enc != ''`
+      ).all()).results || [];
+      const matches = [];
+      for (const cand of enrolledRows) {
+        if (!isTotpEligibleSeat(cand)) continue;
+        const cSec = await decryptSeatTotpSecret(env, cand.id, cand._ut_secret_enc);
+        if (!cSec) continue;
+        const vr = await verifyTotpWindow(cSec, code, {
+          algorithm: cand._ut_algorithm || 'SHA-1',
+          digits: Number(cand._ut_digits || 6),
+          period: Number(cand._ut_period || 30),
+          lastUsedStep: Number(cand._ut_last_used_step || 0),
+          nowMs
+        });
+        if (vr.ok && vr.matchedStep !== null) {
+          matches.push({ cand, vr });
+        }
+      }
+      if (matches.length > 1) {
+        return jsonResponse({
+          ok: false,
+          email_required: true,
+          error: 'Enter your work email to choose which account matches this code.'
+        }, 400);
+      }
+      if (matches.length === 1) {
+        const hit = matches[0].cand;
+        preVr = matches[0].vr;
+        row = hit;
+        totpRow = {
+          user_id: hit.id,
+          secret_enc: hit._ut_secret_enc,
+          algorithm: hit._ut_algorithm,
+          digits: hit._ut_digits,
+          period: hit._ut_period,
+          last_used_step: hit._ut_last_used_step
+        };
+      }
+    }
 
     if (!row || !isTotpEligibleSeat(row) || !totpRow || !totpRow.secret_enc) {
       await runDummyTotpWork(code);
-      return failLogin('Invalid email or Authenticator code.', 401);
+      return failLogin(email ? 'Invalid email or Authenticator code.' : 'Invalid Authenticator code.', 401);
     }
 
-    const secB32 = await decryptSeatTotpSecret(env, row.id, totpRow.secret_enc);
-    if (!secB32) {
-      await runDummyTotpWork(code);
-      return failLogin('Invalid email or Authenticator code.', 401);
+    let vr = preVr;
+    if (!vr) {
+      const secB32 = await decryptSeatTotpSecret(env, row.id, totpRow.secret_enc);
+      if (!secB32) {
+        await runDummyTotpWork(code);
+        return failLogin(email ? 'Invalid email or Authenticator code.' : 'Invalid Authenticator code.', 401);
+      }
+      vr = await verifyTotpWindow(secB32, code, {
+        algorithm: totpRow.algorithm || 'SHA-1',
+        digits: Number(totpRow.digits || 6),
+        period: Number(totpRow.period || 30),
+        lastUsedStep: Number(totpRow.last_used_step || 0),
+        nowMs
+      });
     }
-
-    const vr = await verifyTotpWindow(secB32, code, {
-      algorithm: totpRow.algorithm || 'SHA-1',
-      digits: Number(totpRow.digits || 6),
-      period: Number(totpRow.period || 30),
-      lastUsedStep: Number(totpRow.last_used_step || 0),
-      nowMs
-    });
     if (!vr.ok || vr.matchedStep === null) {
-      return failLogin('Invalid email or Authenticator code.', 401);
+      return failLogin(email ? 'Invalid email or Authenticator code.' : 'Invalid Authenticator code.', 401);
     }
 
     // Check authMode ONLY after a valid TOTP code so unauthenticated callers cannot probe seat auth_mode.
     const hasBio = rowHasEnrolledFaceBio(row);
     const authMode = await getSeatAuthMode(env.DB, row);
-    if (authMode === 'pin_only') {
-      return failLogin('PIN sign-in active for this seat.', 401);
-    }
-    if (authMode === 'face_only' && hasBio) {
-      return failLogin('This seat requires Face ID sign-in.', 401);
+    const browserUntrustedNow = (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env));
+    if (authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) {
+      if (!browserUntrustedNow) {
+        return failLogin(authMode === 'pin_only' ? 'PIN sign-in active for this seat.' : 'This seat requires Face ID sign-in.', 401);
+      }
+      const nowIsoTrust = new Date(nowMs).toISOString();
+      const burnedTrust = await burnTotpStepAtomic(env.DB, row.id, vr.matchedStep, nowIsoTrust);
+      if (!burnedTrust) {
+        return failLogin(email ? 'Invalid email or Authenticator code.' : 'Invalid Authenticator code.', 401);
+      }
+      await Promise.all([
+        clearAuthFailure(env.DB, ipHash, row.email, {}),
+        clearKeys(env.DB, lockKeysTotp)
+      ]);
+      const trustMsg = authMode === 'pin_only'
+        ? 'Browser verified. Enter your Access PIN to sign in.'
+        : 'Browser verified. Look at the camera for Face ID sign-in.';
+      const trustOut = jsonResponse({
+        ok: false,
+        browser_trusted_now: true,
+        second_factor_mode: authMode,
+        email: row.email,
+        error: trustMsg
+      }, 401);
+      try {
+        const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
+        const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
+        const trustTok = await signBrowserTrustToken(env);
+        trustOut.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
+      } catch (_) {}
+      return trustOut;
     }
 
     let usedMethod = 'Authenticator (TOTP)';
@@ -1395,7 +1758,7 @@ export async function handleTotpApi(request, env, session, body, url) {
       confidenceVal,
       device,
       ipHash,
-      [totpIpKey, totpEmIpKey],
+      lockKeysTotp,
       nowMs
     );
   }
@@ -1489,26 +1852,54 @@ export async function handleTotpApi(request, env, session, body, url) {
     await env.DB.prepare('DELETE FROM user_totp_challenges WHERE expires_at_ms <= ?1').bind(nowMs - 300000).run();
     let row = null;
     if (purpose === 'login') {
-      const email = String((body && body.email) || '').trim().toLowerCase();
-      if (!email) {
-        return replyJson({ ok: false, error: 'Work email is required.' }, 400);
-      }
+      let email = String((body && body.email) || '').trim().toLowerCase();
       const totpIpKey = `rl:totp_ip:${ipHash}`;
-      const totpEmIpKey = `rl:totp_em_ip:${ipHash}:${email}`;
-      const [totpLock, authLock] = await Promise.all([
-        checkTotpLocks(env.DB, [totpIpKey, totpEmIpKey], nowMs),
-        checkAuthLockout(env.DB, ipHash, email, false)
-      ]);
-      if (totpLock.locked || authLock.locked) {
-        const waitSec = Math.max(totpLock.retryAfterSec || 0, authLock.retryAfterSec || 0, 1);
+      const ipTotpLock = await checkTotpLocks(env.DB, [totpIpKey], nowMs);
+      if (ipTotpLock.locked) {
         return replyJson({
           ok: false,
           rate_limited: true,
-          retry_after_sec: waitSec,
-          error: `Too many failed sign-in attempts. Please wait ${Math.max(1, Math.ceil(waitSec / 60))} minute(s).`
-        }, 429, { 'Retry-After': String(waitSec) });
+          retry_after_sec: ipTotpLock.retryAfterSec,
+          error: `Too many failed sign-in attempts. Please wait ${Math.max(1, Math.ceil(ipTotpLock.retryAfterSec / 60))} minute(s).`
+        }, 429, { 'Retry-After': String(ipTotpLock.retryAfterSec) });
       }
-      row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
+      if (!email) {
+        const pushSeats = (await env.DB.prepare(
+          `SELECT u.* FROM users u
+           JOIN user_totp ut ON ut.user_id = u.id
+           JOIN user_totp_push up ON up.user_id = u.id
+           WHERE COALESCE(u.status, 'Active') != 'Suspended' AND ut.secret_enc != ''
+           GROUP BY u.id
+           ORDER BY CASE WHEN u.id = 'u1' THEN 0 ELSE 1 END, u.id ASC
+           LIMIT 5`
+        ).all()).results || [];
+        const eligPush = pushSeats.filter(isTotpEligibleSeat);
+        if (eligPush.length === 1) {
+          row = eligPush[0];
+          email = String(row.email || '').trim().toLowerCase();
+        } else if (eligPush.length > 1) {
+          return replyJson({ ok: false, email_required: true, error: 'Work email is required.' }, 400);
+        }
+      }
+      if (email) {
+        const totpEmIpKey = `rl:totp_em_ip:${ipHash}:${email}`;
+        const [totpLock, authLock] = await Promise.all([
+          checkTotpLocks(env.DB, [totpIpKey, totpEmIpKey], nowMs),
+          checkAuthLockout(env.DB, ipHash, email, false)
+        ]);
+        if (totpLock.locked || authLock.locked) {
+          const waitSec = Math.max(totpLock.retryAfterSec || 0, authLock.retryAfterSec || 0, 1);
+          return replyJson({
+            ok: false,
+            rate_limited: true,
+            retry_after_sec: waitSec,
+            error: `Too many failed sign-in attempts. Please wait ${Math.max(1, Math.ceil(waitSec / 60))} minute(s).`
+          }, 429, { 'Retry-After': String(waitSec) });
+        }
+        if (!row) {
+          row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
+        }
+      }
     } else {
       if (!session || !session.sub) {
         return replyJson({ ok: false, error: 'Authentication required.' }, 401);
@@ -1520,10 +1911,11 @@ export async function handleTotpApi(request, env, session, body, url) {
       ? await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind(String(row.id)).first()
       : null;
     let eligibleReal = Boolean(row && isTotpEligibleSeat(row) && totpRow && totpRow.secret_enc);
+    const browserUntrustedPushStart = purpose === 'login' && (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env));
     if (eligibleReal) {
       const hasBio = rowHasEnrolledFaceBio(row);
       const authMode = await getSeatAuthMode(env.DB, row);
-      if (authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) {
+      if ((authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) && !browserUntrustedPushStart) {
         eligibleReal = false;
       }
     }
@@ -1794,7 +2186,38 @@ export async function handleTotpApi(request, env, session, body, url) {
     }
     const hasBio = rowHasEnrolledFaceBio(row);
     const authMode = await getSeatAuthMode(env.DB, row);
+    const browserUntrustedPushPoll = purpose === 'login' && (await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env));
     if (authMode === 'pin_only' || (authMode === 'face_only' && hasBio)) {
+      if (browserUntrustedPushPoll) {
+        const claimedTrust = await env.DB.prepare(
+          "UPDATE user_totp_challenges SET status = 'claimed' WHERE challenge_id = ?1 AND status = 'approved'"
+        ).bind(challengeId).run();
+        if (!claimedTrust || !claimedTrust.meta || claimedTrust.meta.changes !== 1) {
+          return jsonResponse({ ok: false, status: 'claimed', error: 'Challenge already claimed.' }, 409);
+        }
+        const pollEmail = String(row.email || '').trim().toLowerCase();
+        await Promise.all([
+          clearAuthFailure(env.DB, ipHash, pollEmail, {}),
+          clearKeys(env.DB, [`rl:totp_ip:${ipHash}`, ...(pollEmail ? [`rl:totp_em_ip:${ipHash}:${pollEmail}`] : [])])
+        ]);
+        const trustMsg = authMode === 'pin_only'
+          ? 'Browser verified. Enter your Access PIN to sign in.'
+          : 'Browser verified. Look at the camera for Face ID sign-in.';
+        const trustOut = jsonResponse({
+          ok: false,
+          browser_trusted_now: true,
+          second_factor_mode: authMode,
+          email: row.email,
+          error: trustMsg
+        }, 401);
+        try {
+          const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
+          const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
+          const trustTok = await signBrowserTrustToken(env);
+          trustOut.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
+        } catch (_) {}
+        return trustOut;
+      }
       await env.DB.prepare(
         "UPDATE user_totp_challenges SET status = 'denied' WHERE challenge_id = ?1 AND status = 'approved'"
       ).bind(challengeId).run();
@@ -2033,6 +2456,99 @@ export async function handleTotpApi(request, env, session, body, url) {
       mode,
       cleared: Number((delRes && delRes.meta && delRes.meta.changes) || 0),
       deviceCount: remRow ? Number(remRow.cnt || 0) : 0
+    });
+  }
+
+  if (action === 'build_bootstrap_enroll') {
+    const hasOrigOrCookie = Boolean(request.headers.get('Origin') || request.headers.get('Cookie'));
+    if (!session || session.build_ticket !== true || String(session.sid || '') !== 'build-ticket' || String(session.sub || '') !== 'u1' || hasOrigOrCookie) {
+      return jsonResponse({ ok: false, error: 'Build ticket required.' }, 403);
+    }
+    const forceRotate = Boolean(body && body.force === true);
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS kiosk_totp (
+         site_key TEXT NOT NULL,
+         scope TEXT NOT NULL,
+         subject_id TEXT NOT NULL,
+         subject_name TEXT NOT NULL DEFAULT '',
+         role TEXT NOT NULL DEFAULT 'supervisor',
+         secret_enc TEXT NOT NULL DEFAULT '',
+         algorithm TEXT NOT NULL DEFAULT 'SHA-256',
+         digits INTEGER NOT NULL DEFAULT 6,
+         period INTEGER NOT NULL DEFAULT 30,
+         last_used_step INTEGER NOT NULL DEFAULT 0,
+         active INTEGER NOT NULL DEFAULT 1,
+         rev INTEGER NOT NULL DEFAULT 1,
+         created_at TEXT NOT NULL DEFAULT '',
+         updated_at TEXT NOT NULL DEFAULT '',
+         last_used_at TEXT NOT NULL DEFAULT '',
+         PRIMARY KEY (site_key, scope, subject_id)
+       )`
+    ).run();
+
+    const u1Row = await env.DB.prepare('SELECT * FROM users WHERE id = ?1 LIMIT 1').bind('u1').first();
+    if (!u1Row || !isTotpEligibleSeat(u1Row)) {
+      return jsonResponse({ ok: false, error: 'Owner seat u1 not found.' }, 404);
+    }
+    const exU1 = await env.DB.prepare('SELECT * FROM user_totp WHERE user_id = ?1 LIMIT 1').bind('u1').first();
+    let u1Secret = (!forceRotate && exU1 && exU1.secret_enc) ? await decryptSeatTotpSecret(env, 'u1', exU1.secret_enc) : '';
+    let u1Alg = (!forceRotate && exU1 && exU1.algorithm) ? String(exU1.algorithm) : 'SHA-256';
+    let u1Digits = (!forceRotate && exU1 && exU1.digits) ? Number(exU1.digits) : 6;
+    let u1Period = (!forceRotate && exU1 && exU1.period) ? Number(exU1.period) : 30;
+    if (!u1Secret) {
+      u1Secret = generateTotpSecret();
+      u1Alg = 'SHA-256';
+      u1Digits = 6;
+      u1Period = 30;
+      const u1Enc = await encryptSeatTotpSecret(env, 'u1', u1Secret);
+      await env.DB.prepare(
+        `INSERT OR REPLACE INTO user_totp
+         (user_id, secret_enc, algorithm, digits, period, last_used_step, created_at, last_used_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, '')`
+      ).bind('u1', u1Enc, u1Alg, u1Digits, u1Period, nowIso).run();
+    }
+
+    const ensureKioskWildcard = async (scope, subjectId, subjectName, roleName) => {
+      const ex = await env.DB.prepare(
+        'SELECT * FROM kiosk_totp WHERE site_key = ?1 AND scope = ?2 AND subject_id = ?3 LIMIT 1'
+      ).bind('*', scope, subjectId).first();
+      let secB32 = (!forceRotate && ex && Number(ex.active) !== 0 && ex.secret_enc)
+        ? await decryptBootstrapKioskSecret(env, '*', scope, subjectId, ex.secret_enc)
+        : '';
+      const alg = (!forceRotate && ex && ex.algorithm && secB32) ? String(ex.algorithm) : 'SHA-256';
+      const digits = (!forceRotate && ex && ex.digits && secB32) ? Number(ex.digits) : 6;
+      const period = (!forceRotate && ex && ex.period && secB32) ? Number(ex.period) : 30;
+      if (!secB32) {
+        secB32 = generateTotpSecret();
+        const enc = await encryptBootstrapKioskSecret(env, '*', scope, subjectId, secB32);
+        const nextRev = ex ? (Number(ex.rev || 1) + 1) : 1;
+        await env.DB.prepare(
+          `INSERT OR REPLACE INTO kiosk_totp (
+             site_key, scope, subject_id, subject_name, role, secret_enc, algorithm, digits, period,
+             last_used_step, active, rev, created_at, updated_at, last_used_at
+           ) VALUES ('*', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1, ?9, ?10, ?10, '')`
+        ).bind(scope, subjectId, subjectName, roleName, enc, alg, digits, period, nextRev, nowIso).run();
+      }
+      return { secret: secB32, algorithm: alg, digits, period, subjectId, subjectName, siteKey: '*' };
+    };
+
+    const posItem = await ensureKioskWildcard('pos', 'fleet_pos', 'ISABI POS Fleet', 'supervisor');
+    const attItem = await ensureKioskWildcard('attendance', 'fleet_attendance', 'ISABI Attendance Fleet', 'manager');
+    return jsonResponse({
+      ok: true,
+      items: {
+        isabi: {
+          email: String(u1Row.email || '').trim().toLowerCase(),
+          userId: 'u1',
+          secret: u1Secret,
+          algorithm: u1Alg,
+          digits: u1Digits,
+          period: u1Period
+        },
+        pos: posItem,
+        attendance: attItem
+      }
     });
   }
 

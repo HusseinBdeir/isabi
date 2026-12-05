@@ -2,7 +2,13 @@
 // Supports Resort Gate POS (`bhfirms\pos` v1.4.0) & Standalone Resort Attendance (`bhfirms\attendance` v0.9.0)
 // Enforces <= 0.50 Euclidean threshold + >= 0.08 rival margin, D1 sliding-window rate limits, AES-GCM TOTP custody, and 0 distance oracle leakage.
 
-import { computeTotpAtStep, decodeBase32 } from './totp.js';
+import {
+  computeTotpAtStep,
+  createKioskBootstrapPushChallenge,
+  decodeBase32,
+  pollKioskBootstrapPushChallenge,
+  verifySupervisorTotpCode
+} from './totp.js';
 import { constantTimeEqual, resolveEdgeJwtSecret } from './security.js';
 
 const KIOSK_CORS_HEADERS = {
@@ -1957,10 +1963,14 @@ async function handleKioskTotpOp(env, op, siteKey, totpScope, body, ipHash, nowM
   }
   const candRes = subjectId
     ? await env.DB.prepare(
-      'SELECT * FROM kiosk_totp WHERE site_key = ?1 AND scope = ?2 AND subject_id = ?3 AND active = 1'
+      `SELECT * FROM kiosk_totp
+       WHERE site_key IN (?1, '*') AND scope = ?2 AND subject_id = ?3 AND active = 1
+       ORDER BY CASE WHEN site_key = ?1 THEN 0 ELSE 1 END`
     ).bind(siteKey, totpScope, subjectId).all()
     : await env.DB.prepare(
-      'SELECT * FROM kiosk_totp WHERE site_key = ?1 AND scope = ?2 AND active = 1'
+      `SELECT * FROM kiosk_totp
+       WHERE site_key IN (?1, '*') AND scope = ?2 AND active = 1
+       ORDER BY CASE WHEN site_key = ?1 THEN 0 ELSE 1 END`
     ).bind(siteKey, totpScope).all();
   const candidates = candRes.results || [];
   if (candidates.length > 0 && !resolveEdgeJwtSecret(env)) {
@@ -1999,7 +2009,8 @@ async function handleKioskTotpOp(env, op, siteKey, totpScope, body, ipHash, nowM
   let matchedStep = null;
   let sawReplay = false;
   for (const cand of candidates) {
-    const secB32 = await decryptKioskTotpSecret(env, siteKey, totpScope, String(cand.subject_id), cand.secret_enc);
+    const rowSite = String(cand.site_key || siteKey);
+    const secB32 = await decryptKioskTotpSecret(env, rowSite, totpScope, String(cand.subject_id), cand.secret_enc);
     if (!secB32) {
       await runDummyKioskTotpWork(code, nowMs);
       continue;
@@ -2023,11 +2034,12 @@ async function handleKioskTotpOp(env, op, siteKey, totpScope, body, ipHash, nowM
     return failVerify(sawReplay ? 'replayed-code' : 'invalid-code', sawReplay);
   }
 
+  const matchedSite = String(matchedRow.site_key || siteKey);
   const burnRes = await env.DB.prepare(
     `UPDATE kiosk_totp
      SET last_used_step = ?1, last_used_at = ?2, updated_at = ?2
      WHERE site_key = ?3 AND scope = ?4 AND subject_id = ?5 AND active = 1 AND last_used_step < ?1`
-  ).bind(Number(matchedStep), nowIso, siteKey, totpScope, String(matchedRow.subject_id)).run();
+  ).bind(Number(matchedStep), nowIso, matchedSite, totpScope, String(matchedRow.subject_id)).run();
   if (!burnRes || !burnRes.meta || Number(burnRes.meta.changes) !== 1) {
     return failVerify('replayed-code', true);
   }
@@ -2036,6 +2048,7 @@ async function handleKioskTotpOp(env, op, siteKey, totpScope, body, ipHash, nowM
     await clearKioskFailure(env.DB, lk);
   }
   await clearKioskFailure(env.DB, `ktotp_sub:${siteKey}:${totpScope}:${String(matchedRow.subject_id)}`);
+  await clearKioskFailure(env.DB, `ktotp_sub:${matchedSite}:${totpScope}:${String(matchedRow.subject_id)}`);
 
   const auditId = `kta-${nowMs}-${generateStationKey(6)}`;
   await env.DB.prepare(
@@ -2108,6 +2121,115 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
       retryAfterSec: ipLock.retryAfterSec,
       error: `Too many failed attempts. Wait ${ipLock.retryAfterSec}s.`
     }, 429);
+  }
+
+  if (op === 'device_bootstrap_totp' || op === 'device_bootstrap_push_start' || op === 'device_bootstrap_push_poll') {
+    const bootScope = normTotpScope(body);
+    if (bootScope !== 'pos' && bootScope !== 'attendance') {
+      return kioskJson({ ok: false, error: 'Valid device scope (pos or attendance) is required.' }, 400);
+    }
+    const bootLockKey = `ktotp_boot_ip:${ipHash}`;
+    const bootLock = await checkKioskLock(env.DB, bootLockKey, nowMs);
+    if (bootLock.locked) {
+      return kioskJson({
+        ok: false,
+        verified: false,
+        matched: false,
+        rate_limited: true,
+        reason: 'locked',
+        retryAfterSec: bootLock.retryAfterSec,
+        error: `Too many wrong attempts. Wait ${bootLock.retryAfterSec}s.`
+      }, 429, { 'Retry-After': String(bootLock.retryAfterSec) });
+    }
+    if (op === 'device_bootstrap_push_start') {
+      const chRes = await createKioskBootstrapPushChallenge(request, env, bootScope, siteKey, nowMs);
+      return kioskJson(chRes.body, chRes.status, chRes.headers || {});
+    }
+    if (op === 'device_bootstrap_push_poll') {
+      const pollRes = await pollKioskBootstrapPushChallenge(
+        env,
+        body && body.challengeId,
+        body && body.claimSecret,
+        nowMs
+      );
+      return kioskJson(pollRes.body, pollRes.status);
+    }
+
+    const rawCode = String((body && (body.code || body.totpCode || body.totp_code)) || '').replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(rawCode)) {
+      return kioskJson({ ok: false, verified: false, matched: false, error: 'Enter a 6-digit Authenticator code.' }, 400);
+    }
+    const candRes = await env.DB.prepare(
+      `SELECT * FROM kiosk_totp
+       WHERE scope = ?1 AND active = 1 AND site_key IN (?2, '*')
+       ORDER BY CASE WHEN site_key = ?2 THEN 0 ELSE 1 END`
+    ).bind(bootScope, siteKey).all();
+    const candidates = candRes.results || [];
+    let matchedRow = null;
+    let matchedStep = null;
+    let sawReplay = false;
+    for (const cand of candidates) {
+      const rowSite = String(cand.site_key || siteKey);
+      const secB32 = await decryptKioskTotpSecret(env, rowSite, bootScope, String(cand.subject_id), cand.secret_enc);
+      if (!secB32) {
+        await runDummyKioskTotpWork(rawCode, nowMs);
+        continue;
+      }
+      const vr = await verifyKioskTotpWindow(secB32, rawCode, {
+        algorithm: cand.algorithm || 'SHA-256',
+        digits: Number(cand.digits || 6),
+        period: Number(cand.period || 30),
+        lastUsedStep: Number(cand.last_used_step || 0),
+        nowMs
+      });
+      if (vr.ok && vr.matchedStep !== null && !matchedRow) {
+        matchedRow = cand;
+        matchedStep = vr.matchedStep;
+      } else if (vr.replayed) {
+        sawReplay = true;
+      }
+    }
+    if (matchedRow && matchedStep !== null) {
+      const matchedSite = String(matchedRow.site_key || siteKey);
+      const burnRes = await env.DB.prepare(
+        `UPDATE kiosk_totp
+         SET last_used_step = ?1, last_used_at = ?2, updated_at = ?2
+         WHERE site_key = ?3 AND scope = ?4 AND subject_id = ?5 AND active = 1 AND last_used_step < ?1`
+      ).bind(Number(matchedStep), nowIso, matchedSite, bootScope, String(matchedRow.subject_id)).run();
+      if (burnRes && burnRes.meta && Number(burnRes.meta.changes) === 1) {
+        await clearKioskFailure(env.DB, bootLockKey);
+        return kioskJson({ ok: true, verified: true, matched: true, scope: bootScope, source: 'kiosk_totp' });
+      }
+      sawReplay = true;
+    }
+
+    const sup = await verifySupervisorTotpCode(env, rawCode, nowMs);
+    if (sup.ok) {
+      await clearKioskFailure(env.DB, bootLockKey);
+      return kioskJson({ ok: true, verified: true, matched: true, scope: bootScope, source: 'supervisor_totp' });
+    }
+    if (sup.replayed) sawReplay = true;
+
+    const failSt = await recordKioskFailure(env.DB, bootLockKey, nowMs, KIOSK_TOTP_MAX_FAILS, KIOSK_TOTP_LOCK_MS, KIOSK_TOTP_WINDOW_MS);
+    if (failSt.locked) {
+      return kioskJson({
+        ok: false,
+        verified: false,
+        matched: false,
+        rate_limited: true,
+        reason: 'locked',
+        retryAfterSec: failSt.retryAfterSec,
+        error: `Too many wrong codes. Wait ${failSt.retryAfterSec}s.`
+      }, 429, { 'Retry-After': String(failSt.retryAfterSec) });
+    }
+    return kioskJson({
+      ok: false,
+      verified: false,
+      matched: false,
+      replayed: Boolean(sawReplay),
+      reason: sawReplay ? 'replayed-code' : 'invalid-code',
+      error: sawReplay ? 'Code already used. Wait for the next 30-second code.' : 'Invalid Authenticator code.'
+    }, 401);
   }
 
   const auth = await authorizeKioskRequest(request, env, body || {}, session, helpers.isOwnerOrFullGroupSession);

@@ -14,9 +14,11 @@ import {
   checkSlidingRateLimit,
   constantTimeEqual,
   hashClientIp,
+  isBrowserTrustRequired,
   isOwnerOrFullGroupSession,
   jsonResponse,
-  signEdgeSession
+  signEdgeSession,
+  verifyBrowserTrustCookie
 } from './security.js';
 import {
   bumpLockCounter,
@@ -1320,6 +1322,13 @@ export async function handlePasskeysApi(request, env, session, body, url) {
     }
 
     if (purpose === 'login') {
+      if ((await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
+        return jsonResponse({
+          ok: false,
+          browser_trust_required: true,
+          error: 'First-time Authenticator verification is required on this browser.'
+        }, 403);
+      }
       const expectedEmail = String((body && body.email) || '').trim().toLowerCase();
       const lockState = await checkAuthLockout(env.DB, ipHash, expectedEmail, false);
       if (lockState.locked) {
