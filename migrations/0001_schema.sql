@@ -746,3 +746,24 @@ CREATE TABLE IF NOT EXISTS store_save_log (
 );
 CREATE INDEX IF NOT EXISTS idx_store_save_log_saved ON store_save_log (doc_key, saved_at);
 CREATE INDEX IF NOT EXISTS idx_store_save_log_rev ON store_save_log (doc_key, row_rev);
+
+CREATE TABLE IF NOT EXISTS statutory_filing_seals (
+  seal_id TEXT PRIMARY KEY,
+  entity_key TEXT NOT NULL,
+  company TEXT NOT NULL DEFAULT '',
+  industry TEXT NOT NULL DEFAULT '',
+  period_kind TEXT NOT NULL DEFAULT 'month',
+  from_date TEXT NOT NULL,
+  cutoff_date TEXT NOT NULL,
+  manifest_sha256 TEXT NOT NULL,
+  zip_sha256 TEXT NOT NULL DEFAULT '',
+  zip_bytes INTEGER NOT NULL DEFAULT 0,
+  r2_key TEXT NOT NULL DEFAULT '',
+  enc_b64 TEXT NOT NULL DEFAULT '',
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  sealed_by_id TEXT NOT NULL DEFAULT '',
+  sealed_by_name TEXT NOT NULL DEFAULT '',
+  sealed_at TEXT NOT NULL,
+  rev INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_statutory_seals_entity ON statutory_filing_seals (entity_key, cutoff_date DESC);

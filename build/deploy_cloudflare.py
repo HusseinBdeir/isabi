@@ -2521,17 +2521,12 @@ def _check_checkout_not_behind_origin_impl(
 
     if fetch:
         try:
-            r_fetch = subprocess.run(
-                [git_bin, "fetch", "--quiet", "origin", "main"],
-                cwd=str(repo_dir),
-                env=git_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=20,
-                check=False,
+            r_fetch = _run_git_fetch_retry(
+                ["fetch", "--quiet", "origin", "main"],
+                repo_dir,
+                git_bin=git_bin,
+                git_env=git_env,
+                timeout=120,
             )
         except (OSError, subprocess.TimeoutExpired) as ex:
             print(
@@ -2656,6 +2651,51 @@ def suggest_next_shell_version(main_ver: tuple[int, ...] | None, claims: list[di
     return format_shell_version((*peak[:-1], peak[-1] + 1))
 
 
+_MODULE_ISABI_ROOT = ISABI_ROOT.resolve()
+
+_GIT_FETCH_NET_ERR_RE = re.compile(
+    r"Connection (?:was )?reset|Recv failure|Send failure|Could not resolve host|"
+    r"Failed to connect|Connection timed out|Operation timed out|remote end hung up|"
+    r"early EOF|Empty reply|SSL connection timeout|TimeoutExpired|timed out|"
+    r"schannel: (?:failed to receive handshake|server closed (?:the connection )?abruptly|failed to decrypt data)",
+    re.IGNORECASE,
+)
+
+
+def _run_git_fetch_retry(
+    args: list[str],
+    cwd: pathlib.Path,
+    *,
+    git_bin: str,
+    git_env: dict,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess:
+    pauses = [4, 10]
+    while True:
+        try:
+            r = subprocess.run(
+                [git_bin, *args],
+                cwd=str(cwd),
+                env=git_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+            if r.returncode == 0:
+                return r
+            detail = (r.stderr or r.stdout or "").strip()
+            if not pauses or not _GIT_FETCH_NET_ERR_RE.search(detail):
+                return r
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            if not pauses or not _GIT_FETCH_NET_ERR_RE.search(f"{type(ex).__name__}: {ex}"):
+                raise
+        time.sleep(pauses.pop(0))
+
+
 def resolve_app_repo_dir(
     repo_dir: pathlib.Path = ISABI_ROOT,
     app_repo_dir: pathlib.Path | None = None,
@@ -2667,7 +2707,7 @@ def resolve_app_repo_dir(
     if (sibling / ".git").exists():
         return sibling
     try:
-        same_as_root = repo_dir.resolve() == ISABI_ROOT.resolve()
+        same_as_root = repo_dir.resolve() == _MODULE_ISABI_ROOT
     except OSError:
         same_as_root = False
     if same_as_root:
@@ -2713,7 +2753,7 @@ def _fetch_main_and_wt(
     if r_rem.returncode != 0 or not (r_rem.stdout or "").strip():
         raise RuntimeError(f"`origin` remote is missing in {label}; cannot verify unshipped version claims.")
     try:
-        r_fetch = _run_git_cmd(
+        r_fetch = _run_git_fetch_retry(
             [
                 "fetch",
                 "--prune",
@@ -2726,7 +2766,7 @@ def _fetch_main_and_wt(
             cwd,
             git_bin=git_bin,
             git_env=git_env,
-            timeout=90,
+            timeout=120,
         )
     except (OSError, subprocess.TimeoutExpired) as ex:
         raise RuntimeError(f"`git fetch` failed in {label} ({ex}).") from ex
