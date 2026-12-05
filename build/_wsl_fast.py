@@ -13,6 +13,7 @@ Environment overrides:
 from __future__ import annotations
 
 import base64
+import codecs
 import json
 import os
 import pathlib
@@ -199,22 +200,25 @@ def _relay(src, dst) -> None:
     except Exception:  # noqa: BLE001 - a detached stream raises ValueError; anything else: drop output
         sink = text_dst = None
     read = getattr(src, "read1", None) or src.read
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")  # a character split across two reads stays whole
     while True:
         try:
             chunk = read(65536)
         except (OSError, ValueError):
-            return
-        if not chunk:
-            return
+            chunk = b""
         try:
-            if sink is not None:
+            if sink is not None and chunk:
                 sink.write(chunk)
                 sink.flush()
             elif text_dst is not None:
-                text_dst.write(chunk.decode("utf-8", errors="replace"))
-                text_dst.flush()
+                text = decoder.decode(chunk, final=not chunk)
+                if text:
+                    text_dst.write(text)
+                    text_dst.flush()
         except Exception:  # noqa: BLE001 - our stream is gone: keep draining
             sink = text_dst = None
+        if not chunk:
+            return
 
 
 def maybe_reexec_in_wsl(

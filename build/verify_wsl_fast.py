@@ -4,6 +4,7 @@ Run: python build/verify_wsl_fast.py
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import pathlib
@@ -39,6 +40,25 @@ def main() -> int:
         "win_to_wsl_path strips extended \\\\?\\ prefix",
     )
     check(WF.win_to_wsl_path(r"\\server\share\file.py") is None, "win_to_wsl_path returns None for UNC paths")
+
+    # 1a. _relay: text destination keeps a UTF-8 character split across two reads; no destination drains to EOF
+    class _Chunks:
+        def __init__(self, parts: list[bytes]) -> None:
+            self.parts = list(parts)
+
+        def read1(self, _n: int) -> bytes:
+            return self.parts.pop(0) if self.parts else b""
+
+    word = "Récapitulatif الملخص\n".encode("utf-8")
+    cut = word.index("é".encode("utf-8")) + 1  # inside the two bytes of é
+    text_out = io.StringIO()
+    WF._relay(_Chunks([word[:cut], word[cut:]]), text_out)
+    drained = _Chunks([b"x" * 70000, b"y" * 70000])
+    WF._relay(drained, None)
+    check(
+        text_out.getvalue() == "Récapitulatif الملخص\n" and drained.parts == [],
+        "_relay keeps a character split across reads whole (text stream) and drains to EOF with no stream",
+    )
 
     # 1b. Forwarded path variables (opt-in, e.g. ISABI_APP_SRC for verify_browser_lanes.py)
     fwd_keys = ("ISABI_WSLFWD_T1", "ISABI_WSLFWD_T2")
@@ -237,8 +257,9 @@ def main() -> int:
                 timed_out = True
                 hang_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             hang_secs = time.monotonic() - t_hang
-            subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "pkill", "-KILL", "-f", hang_marker],
-                           capture_output=True, timeout=15)
+            # Kill only the Python child: the wrapper then exits through its trap and removes its /tmp folder.
+            subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "pkill", "-KILL", "-f",
+                            f"python3 -u .*{hang_marker}"], capture_output=True, timeout=15)
             check(
                 timed_out and hang_secs < 15 and "relayed-before-hang" in hang_out,
                 f"a caller's timeout returns at once while the WSL2 child lives on, with its output so far ({hang_secs:.1f}s)",

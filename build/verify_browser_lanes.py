@@ -832,6 +832,8 @@ def _section4_in_wsl() -> tuple[int | None, bool]:
     try:
         maybe_reexec_in_wsl(__file__, "__main__", forward_path_env=("ISABI_APP_SRC",))
     except SystemExit as exc:
+        if exc.code == 130:
+            raise  # Ctrl-C while section 4 ran: stop the gate, do not go on to 4w
         if isinstance(exc.code, int):
             return exc.code, True
         print(f"FAIL 4 section 4 could not run in THEO-Linux - {exc.code}")
@@ -843,39 +845,78 @@ def _section4_in_wsl() -> tuple[int | None, bool]:
 
 def _test_section4_dispatch() -> None:
     """0. How section 4 is sent to THEO-Linux and how its result counts (no WSL2 needed; runs everywhere)."""
+    global passed, failed
     real = globals()["maybe_reexec_in_wsl"]
     saved_argv = sys.argv[:]
     seen: list[list[str]] = []
+    fwd_seen: list = []
 
     def fake(code):
-        def _reexec(*_a, **_kw):
+        def _reexec(*_a, **kw):
             seen.append(sys.argv[:])
+            fwd_seen.append(kw.get("forward_path_env"))
             if code is not None:
                 raise SystemExit(code)
         return _reexec
 
-    got: dict[str, tuple[int | None, bool]] = {}
+    cases = (("exit 3", 3), ("exit 0", 0), ("text exit", "THEO-Linux WSL2 runner unavailable"), ("ran nowhere", None))
+    got: dict[str, object] = {}
     try:
         sys.argv = [saved_argv[0], "--other", SECTION4_ONLY_FLAG]
-        for label, code in (("exit 3", 3), ("exit 0", 0), ("text exit", "THEO-Linux WSL2 runner unavailable"), ("ran nowhere", None)):
+        for label, code in (*cases, ("ctrl-c", 130)):
             globals()["maybe_reexec_in_wsl"] = fake(code)
             with contextlib.redirect_stdout(io.StringIO()):
-                got[label] = _section4_in_wsl()
+                try:
+                    got[label] = _section4_in_wsl()
+                except SystemExit as exc:
+                    got[label] = f"raised {exc.code}"
         argv_after = sys.argv[:]
     finally:
         globals()["maybe_reexec_in_wsl"] = real
         sys.argv = saved_argv
     check(
-        got == {"exit 3": (3, True), "exit 0": (0, True), "text exit": (1, False), "ran nowhere": (None, False)}
+        got == {"exit 3": (3, True), "exit 0": (0, True), "text exit": (1, False), "ran nowhere": (None, False),
+                "ctrl-c": "raised 130"}
         and argv_after == [saved_argv[0], "--other", SECTION4_ONLY_FLAG]
-        and len(seen) == 4 and all(a == [saved_argv[0], "--other", SECTION4_ONLY_FLAG] for a in seen),
-        "0 _section4_in_wsl returns the THEO-Linux exit code (1 for a text exit, None when it ran nowhere), "
-        "passes --section-4-only once and restores argv",
-        repr({"got": got, "seen": seen, "after": argv_after}),
+        and len(seen) == 5 and all(a == [saved_argv[0], "--other", SECTION4_ONLY_FLAG] for a in seen)
+        and all(f == ("ISABI_APP_SRC",) for f in fwd_seen),
+        "0 _section4_in_wsl returns the THEO-Linux exit code (1 for a text exit, None when it ran nowhere, Ctrl-C "
+        "stops), passes --section-4-only once with ISABI_APP_SRC forwarded, and restores argv",
+        repr({"got": got, "seen": seen, "fwd": fwd_seen, "after": argv_after}),
     )
     check(
         _gate_rc(0, None) == 0 and _gate_rc(0, 0) == 0 and _gate_rc(0, 3) == 1 and _gate_rc(0, 1) == 1 and _gate_rc(2, 0) == 1,
         "0 the gate fails when section 4 failed in THEO-Linux or a check here failed",
+    )
+
+    # main() wiring: section 4's result reaches the exit code; 4w runs only after a THEO-Linux run, the whole
+    # section here only when it ran nowhere (sections 1-3 and section 4 stubbed).
+    calls: list[bool] = []
+    stubs = {
+        "_sections_1_to_3": lambda _tmp: None,
+        "_test_release_batch_main_lanes": lambda _tmp, *, handoff_only=False: calls.append(handoff_only),
+    }
+    real_fns = {k: globals()[k] for k in stubs}
+    saved_counts = (passed, failed)
+    wiring: dict[str, tuple[int, list[bool]]] = {}
+    try:
+        globals().update(stubs)
+        sys.argv = [saved_argv[0]]
+        for label, code in cases:
+            calls.clear()
+            globals()["maybe_reexec_in_wsl"] = fake(code)
+            passed = failed = 0
+            with contextlib.redirect_stdout(io.StringIO()):
+                wiring[label] = (main(), calls[:])
+    finally:
+        globals().update(real_fns)
+        globals()["maybe_reexec_in_wsl"] = real
+        sys.argv = saved_argv
+        passed, failed = saved_counts
+    check(
+        wiring == {"exit 3": (1, [True]), "exit 0": (0, [True]), "text exit": (1, []), "ran nowhere": (0, [False])},
+        "0 main() fails on a THEO-Linux failure, runs 4w only after a THEO-Linux run, and runs section 4 here when it ran nowhere",
+        repr(wiring),
     )
 
 
@@ -933,6 +974,7 @@ def _sections_1_to_3(tmp: pathlib.Path) -> None:
 def main() -> int:
     section4_only = SECTION4_ONLY_FLAG in sys.argv[1:]
     wsl_rc: int | None = None
+    in_wsl = False
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-verify-browser-lanes-"))
     saved_env = {k: os.environ.get(k) for k in (BL.BROWSER_LANES_ENV, BL.BATTERY_ENV, "ISABI_BROWSER_SLOT", "ISABI_BROWSER_SLOT_FILE")}
     try:
@@ -955,9 +997,12 @@ def main() -> int:
 
     if section4_only:
         print(f"\nverify_browser_lanes section 4: {passed} passed, {failed} failed")
-    elif wsl_rc is not None:
+    elif in_wsl:
         part4 = "passed" if wsl_rc == 0 else f"FAILED (exit {wsl_rc})"
         print(f"\nverify_browser_lanes: {passed} passed, {failed} failed on Windows (sections 0-3, 4w); section 4 in THEO-Linux {part4}")
+    elif wsl_rc is not None:
+        print(f"\nverify_browser_lanes: {passed} passed, {failed} failed on Windows (sections 0-3); "
+              "section 4 did not run (THEO-Linux unavailable under THEO_WSL_FAST=require): FAILED")
     else:
         print(f"\nverify_browser_lanes: {passed} passed, {failed} failed")
     return _gate_rc(failed, wsl_rc)
