@@ -193,7 +193,12 @@ async function routeAppApi(context) {
   }
 
   const url = new URL(request.url);
-  const rawSession = await extractRequestSession(request, env);
+  let rawSession = await extractRequestSession(request, env);
+  if (rawSession && subPath !== '/auth/logout') {
+    if ((await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
+      rawSession = null;
+    }
+  }
   if (parts[0] === 'map-tiles') {
     return handleGoogleMapTile(request, env, rawSession, parts, { url, context });
   }
@@ -201,11 +206,6 @@ async function routeAppApi(context) {
   if (!session && !rawSession) {
     // Build scripts only (security.js, Build tickets): null for every other request, route or header.
     session = await redeemBuildTicket(request, env, subPath);
-  }
-  if (session && !session.build_ticket && subPath !== '/auth/logout') {
-    if ((await isBrowserTrustRequired(request, env)) && !(await verifyBrowserTrustCookie(request, env))) {
-      session = null;
-    }
   }
 
   if (subPath === '/status' || subPath === '/health') {

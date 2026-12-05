@@ -2707,7 +2707,7 @@ def _fetch_main_and_wt(
             cwd,
             git_bin=git_bin,
             git_env=git_env,
-            timeout=30,
+            timeout=90,
         )
     except (OSError, subprocess.TimeoutExpired) as ex:
         raise RuntimeError(f"`git fetch` failed in {label} ({ex}).") from ex

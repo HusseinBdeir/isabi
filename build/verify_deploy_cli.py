@@ -843,9 +843,11 @@ def main() -> int:
         # Case E: dc.main([]) and dc.main(["--pages-only"]) abort BEFORE ensure_logged_in when stale
         orig_root = dc.ISABI_ROOT
         orig_ensure = dc.ensure_logged_in
+        orig_resolve_app = dc.resolve_app_repo_dir
         try:
             dc.ISABI_ROOT = work_dir
             dc.ensure_logged_in = forbid("dc.ensure_logged_in")
+            dc.resolve_app_repo_dir = lambda *a, **kw: None
             for mode_args, mlabel in (([], "full"), (["--pages-only"], "pages-only")):
                 err_e = io.StringIO()
                 rc_e = None
@@ -859,6 +861,7 @@ def main() -> int:
         finally:
             dc.ISABI_ROOT = orig_root
             dc.ensure_logged_in = orig_ensure
+            dc.resolve_app_repo_dir = orig_resolve_app
 
         # Case F: unreachable/missing origin fails closed (exit 2) unless allow_behind_origin=True
         no_remote_dir.mkdir(parents=True, exist_ok=True)

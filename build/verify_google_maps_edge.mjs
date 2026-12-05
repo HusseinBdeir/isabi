@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { onRequest } from '../functions/app/api/[[route]].js';
 import { resetGoogleMapsEdgeCachesForTest } from '../functions/_lib/google_maps.js';
-import { signEdgeSession } from '../functions/_lib/security.js';
+import { signEdgeSession, signBrowserTrustToken } from '../functions/_lib/security.js';
 import { DEPLOYED_SHELL_VER } from '../functions/_lib/deployed_shell.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -599,8 +599,19 @@ try {
     JSON.stringify({ s1: p1.json?.source, s2: p2.json?.source, p0: p1.json?.places?.[0]?.name })
   );
 
-  // 14. Cookie isabi_edge_sess unlocks tiles/places, and logout evicts ACTIVE_SESSION_CACHE immediately
-  const cookieHdr = `isabi_edge_sess=${encodeURIComponent(token)}`;
+  // 14. Cookie isabi_edge_sess requires isabi_browser_trust to unlock tiles/places, and logout evicts ACTIVE_SESSION_CACHE immediately
+  const untrustedCookieHdr = `isabi_edge_sess=${encodeURIComponent(token)}`;
+  const tUntrustedCookie = await callEdge('GET', '/app/api/map-tiles/roadmap/en/15/19620/13318', { headers: { Cookie: untrustedCookieHdr } });
+  const pUntrustedCookie = await callEdge('POST', '/app/api/map-places', {
+    body: { query: 'Beirut Port', lang: 'fr' },
+    headers: { Cookie: untrustedCookieHdr, Origin: 'https://isabisystems.com' }
+  });
+  check(
+    tUntrustedCookie.status === 401 && pUntrustedCookie.status === 401,
+    '14a. Untrusted cookie-only isabi_edge_sess without isabi_browser_trust returns 401 on tiles and places',
+    JSON.stringify([tUntrustedCookie.status, pUntrustedCookie.status])
+  );
+  const cookieHdr = `${untrustedCookieHdr}; isabi_browser_trust=${encodeURIComponent(await signBrowserTrustToken(env))}`;
   const tCookie = await callEdge('GET', '/app/api/map-tiles/roadmap/en/15/19620/13318', { headers: { Cookie: cookieHdr } });
   const pCookie = await callEdge('POST', '/app/api/map-places', {
     body: { query: 'Beirut Port', lang: 'fr' },
