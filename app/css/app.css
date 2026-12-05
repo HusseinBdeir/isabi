@@ -3359,6 +3359,36 @@ table.m-grid tfoot tr td {
 .auth-push-box[hidden] {
   display: none !important;
 }
+.auth-untrusted-banner {
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(184, 130, 40, 0.35);
+  background: rgba(184, 130, 40, 0.08);
+  color: var(--ink, #1F242D);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.auth-untrusted-banner[hidden] {
+  display: none !important;
+}
+html[data-browser-untrusted="1"] #authUntrustedBanner {
+  display: block !important;
+}
+html[data-browser-untrusted="1"] #authFaceStage,
+html[data-browser-untrusted="1"] #authMethodDivider,
+html[data-browser-untrusted="1"] #authPinRow,
+html[data-browser-untrusted="1"] #authPasskeyWrap,
+html[data-browser-untrusted="1"] #authTotpToggleBtn,
+html[data-browser-untrusted="1"] #authPocketBriefRow {
+  display: none !important;
+}
+html[data-browser-untrusted="1"] #authTotpWrap {
+  display: block !important;
+}
+html[data-browser-untrusted="1"] #authTotpPane {
+  display: flex !important;
+}
 .auth-push-card,
 .auth-push-wait {
   display: flex;
