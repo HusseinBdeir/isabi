@@ -1,9 +1,8 @@
-name: Close-of-Day Needs Attention Push
+# Hourly Close-of-Day Needs Attention Web Push runs on the isabi-site Cloudflare Worker cron (5 12-20 * * *).
+# This workflow stays available for manual emergency dispatch only.
+name: Close-of-Day Needs Attention Push (Manual Fallback)
 
 on:
-  schedule:
-    # Runs hourly at :05 across 15:00..22:00 Asia/Beirut (12:05..20:05 UTC across EET UTC+2 and EEST UTC+3)
-    - cron: '5 12,13,14,15,16,17,18,19,20 * * *'
   workflow_dispatch:
 
 jobs:
