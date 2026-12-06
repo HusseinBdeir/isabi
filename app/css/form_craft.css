@@ -167,11 +167,15 @@ select[data-native-select="1"]:not([multiple]):not([size]),
 .pgm-grace-unit,
 .totp-code-input,
 .sua-totp-input,
-.auth-totp-input,
 :where([role="dialog"], .modal, .modal-backdrop, #inspModifyDrawer, #payBiometricPolicySection, #customAlertCreatorCard, .panel-card:has(#nu_email), #totpAuthPanel) .mono:not(code, kbd, pre, samp, [data-mono-ok], [data-mono-ok] *, .totp-secret-code) {
   font-family: "Instrument Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
+}
+.auth-totp-input {
+  font-family: "Instrument Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.22em;
 }
 
 /* (2) Unit field: the typed value of a chip row, the same height, radius and border as the

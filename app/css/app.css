@@ -3318,33 +3318,97 @@ table.m-grid tfoot tr td {
 }
 .auth-totp-pane {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
   margin-top: 8px;
-  flex-wrap: wrap;
 }
 .auth-totp-pane[hidden] {
   display: none !important;
 }
+.auth-totp-code-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: stretch;
+}
 .auth-totp-input {
-  flex: 1 1 130px;
+  width: 100%;
   min-width: 0;
-  min-height: 44px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 16px;
-  letter-spacing: 0.16em;
+  height: 46px;
+  min-height: 46px;
+  font-family: "Instrument Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-size: 20px !important;
+  font-weight: 700;
+  letter-spacing: 0.22em;
   text-align: center;
 }
-.auth-totp-paste-btn,
-.auth-totp-submit-btn,
+.auth-totp-submit-btn {
+  height: 46px;
+  min-height: 46px;
+  padding: 0 18px;
+  border-radius: 9px;
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.auth-numpad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.auth-numpad-key {
+  height: 46px;
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong, #D8D3C8);
+  background: var(--surface-2, #FAFAF8);
+  color: var(--ink, #1F242D);
+  font-family: "Instrument Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 19px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 80ms ease;
+}
+.auth-numpad-key:hover:not(:disabled) {
+  border-color: var(--brass, #B8883B);
+  background: #F7F4EE;
+}
+.auth-numpad-key:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.auth-numpad-fn {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted, #5E6673);
+}
+:root[data-theme="dark"] .auth-numpad-key {
+  background: rgba(15, 29, 56, 0.85);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #F4F2EE;
+}
+:root[data-theme="dark"] .auth-numpad-key:hover:not(:disabled) {
+  border-color: var(--brass, #D9A54A);
+  background: rgba(28, 48, 86, 0.95);
+}
+:root[data-theme="dark"] .auth-numpad-fn {
+  color: #CBD5E1;
+}
 .auth-push-btn {
+  width: 100%;
   min-height: 44px;
   padding: 9px 14px;
   font-weight: 700;
   white-space: nowrap;
-}
-.auth-push-btn {
-  flex: 1 0 100%;
   background: var(--surface-2, #FAFAF8);
   border: 1px solid var(--line-strong, #D8D3C8);
   color: var(--ink, #1F242D);
@@ -3353,22 +3417,42 @@ table.m-grid tfoot tr td {
   border-color: var(--brass, #B8883B);
   background: #F7F4EE;
 }
+:root[data-theme="dark"] .auth-push-btn {
+  background: rgba(15, 29, 56, 0.72);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #F4F2EE;
+}
 .auth-push-box {
-  flex: 1 0 100%;
-  margin-top: 4px;
+  width: 100%;
+  margin-top: 2px;
 }
 .auth-push-box[hidden] {
   display: none !important;
 }
 .auth-untrusted-banner {
-  margin: 4px 0 12px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  border: 1px solid rgba(184, 130, 40, 0.35);
-  background: rgba(184, 130, 40, 0.08);
+  margin: 2px 0 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--ink, #1F242D);
+}
+.auth-untrusted-title {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--ink, #1F242D);
+}
+.auth-untrusted-sub {
+  margin-top: 4px;
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.4;
+  color: var(--muted, #5E6673);
+}
+:root[data-theme="dark"] .auth-untrusted-title {
+  color: #F4F2EE;
+}
+:root[data-theme="dark"] .auth-untrusted-sub {
+  color: #CBD5E1;
 }
 .auth-untrusted-banner[hidden] {
   display: none !important;
@@ -3378,17 +3462,34 @@ html[data-browser-untrusted="1"] #authUntrustedBanner {
 }
 html[data-browser-untrusted="1"] #authFaceStage,
 html[data-browser-untrusted="1"] #authMethodDivider,
+html[data-browser-untrusted="1"] #authSelectedGroup,
 html[data-browser-untrusted="1"] #authPinRow,
 html[data-browser-untrusted="1"] #authPasskeyWrap,
 html[data-browser-untrusted="1"] #authTotpToggleBtn,
-html[data-browser-untrusted="1"] #authPocketBriefRow {
+html[data-browser-untrusted="1"] #authPocketBriefRow,
+html[data-browser-untrusted="1"] #authShowcaseLink,
+html[data-browser-untrusted="1"] .auth-footer-note:not(:has(.is-watchdog-prominent)):not(:has(#authCloudStatusBadge:not([hidden]))) {
+  display: none !important;
+}
+html[data-browser-untrusted="1"]:not([data-auth-email-required="1"]) #authSeatDrawer {
   display: none !important;
 }
 html[data-browser-untrusted="1"] #authTotpWrap {
   display: block !important;
+  margin-top: 0;
 }
 html[data-browser-untrusted="1"] #authTotpPane {
   display: flex !important;
+  margin-top: 0;
+}
+html[data-browser-untrusted="1"] .auth-seat-search-ic,
+html[data-server-roster="1"] .auth-seat-search-ic {
+  display: none !important;
+}
+html[data-browser-untrusted="1"] .auth-seat-search,
+html[data-server-roster="1"] .auth-seat-search {
+  padding-left: 14px;
+  padding-right: 14px;
 }
 .auth-push-card,
 .auth-push-wait {
@@ -11514,6 +11615,28 @@ table.ledger-table tfoot tr td:last-child {
   .quick-seat-list {
     max-height: 100px;
   }
+  .auth-numpad {
+    gap: 5px;
+  }
+  .auth-numpad-key {
+    height: 36px;
+    min-height: 36px;
+    font-size: 16px;
+  }
+  .auth-totp-input,
+  .auth-totp-submit-btn {
+    height: 38px;
+    min-height: 38px;
+  }
+}
+html.ios-standalone.auth-kb-open .auth-gate,
+html.auth-kb-open .auth-gate {
+  top: var(--auth-vv-top, 0px) !important;
+  bottom: auto !important;
+  height: var(--auth-vv-h, 100vh) !important;
+  min-height: var(--auth-vv-h, 100vh) !important;
+  max-height: var(--auth-vv-h, 100vh) !important;
+  align-items: flex-start !important;
 }
 
 /* v6.3 — Module Toolbar Consistency: Search + Filter Chips Left, CSV + Primary Action Pinned Right */
