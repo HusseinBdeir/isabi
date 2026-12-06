@@ -989,13 +989,26 @@ def main() -> int:  # noqa: PLR0915
             RL._git, RB._sleep, RB.poll_once, RB._touch = real_git, real_sleep, real_poll, real_touch
 
         # 15. versions
-        check(RB.next_version("19.6.9", "19.6.10", "") == "19.6.11" and RB.next_version("19.6.99") == "19.6.100", "the next version counts numerically")
+        check(RB.next_version("fix", "19.6.9", "19.6.10", "") == "19.6.11" and RB.next_version("patch", "19.6.99") == "19.6.100",
+              "the next version counts numerically")
+        check(RB.next_version("feat", "19.6.530", "19.6.529") == "19.7.0" and RB.next_version("breaking", "19.6.530") == "20.0.0"
+              and RB.next_version("minor", "19.7.4") == "19.8.0" and RB.next_version("major", "20.3.9") == "21.0.0"
+              and "unknown change kind" in raises(RB.next_version, "huge", "19.6.1")[1],
+              "a feat moves the middle number and a breaking change the left one; the numbers to their right go back to 0")
         check("is not above" in raises(RB.batch_version, A, appA, "19.6.50")[1] and RB.batch_version(A, appA, "v19.6.200") == "19.6.200",
               "a version asked for must be above live and both mains")
         os.environ[LIVE] = "unreadable"
         check("cannot read the live shell version" in raises(RB.batch_version, A, appA)[1], "no version is chosen when live cannot be read")
         os.environ[LIVE] = "19.6.250"
         check(RB.batch_version(A, appA) == "19.6.251", "a live shell ahead of main sets the floor")
+        check(RB.batch_version(A, appA, level="fix") == "19.6.251" and RB.batch_version(A, appA, level="feat") == "19.7.0"
+              and RB.batch_version(A, appA, level="breaking") == "20.0.0",
+              "levels: fix = 19.6.251, feat = 19.7.0, breaking = 20.0.0 above the floor 19.6.250")
+        low_k, low_m = raises(RB.batch_version, A, appA, "19.6.251", level="feat")
+        check(low_k == "BatchError" and "lower than these changes need" in low_m and "19.7.0" in low_m
+              and RB.batch_version(A, appA, "19.7.3", level="feat") == "19.7.3"
+              and "lower than" in raises(RB.batch_version, A, appA, "19.9.0", level="breaking")[1],
+              "--version lower than the level the changes need is refused (a feat never ships as 19.6.251); at or above it is kept")
         check(RB.restamp(SW.encode(), "19.6.100") == SW.encode() and RB.restamp(INDEX.encode(), "20.0.1").count(b"20.0.1") == 3,
               "restamping to the same version changes nothing; every stamp follows a new one")
 
@@ -1418,6 +1431,181 @@ def main() -> int:  # noqa: PLR0915
         quiet(RB.abort, MA)
         for sess, ent in ((MA, eBadMs), (MB, eGoodMs)):
             quiet(RB.leave, sess, ent["id"])
+
+        # 18v. version levels (owner 2026-12-06, build/shell_versions.py): each change is breaking / feat / fix, the
+        # batch takes the highest and moves one number (19.6.530 -> 20.0.0 / 19.7.0 / 19.6.531); MIN_SYNC_SHELL_VER's
+        # window and a ticket's age are counted in shipped releases, across MINOR and MAJOR boundaries.
+        SVm = RB.SV
+        H = [f"19.6.{p}" for p in range(530, 499, -1)]
+        check(SVm.kind_of_commit("feat(reports): cash tab") == ("feat", True) and SVm.kind_of_commit("fix: x") == ("fix", True)
+              and SVm.kind_of_commit("feat!: drop the old till") == ("breaking", True)
+              and SVm.kind_of_commit("refactor(app)!: new store shape") == ("breaking", True)
+              and SVm.kind_of_commit("docs: notes", "why\n\nBREAKING CHANGE: the store is renamed") == ("breaking", True)
+              and all(SVm.kind_of_commit(f"{t}: x") == ("fix", True)
+                      for t in ("perf", "style", "refactor", "i18n", "a11y", "security", "revert", "chore"))
+              and all(SVm.kind_of_commit(f"{t}: x") == ("none", True) for t in ("test", "tests", "docs", "ci", "build"))
+              and SVm.kind_of_commit('Revert "feat: x"') == ("fix", True),
+              "Conventional Commit subjects map to kinds: type! or a BREAKING CHANGE line = breaking, feat = feat, "
+              "fix/perf/style/refactor/i18n/a11y/security/revert/chore = fix, test/docs/ci/build = none")
+        mix = SVm.kind_of_commits([("tweak the totals", ""), ("docs: readme", ""), ("feat: new tab", ""), ("fix: a", "")])
+        check(SVm.kind_of_commit("Tidy the totals row") == ("fix", False) and SVm.kind_of_commit("v19.6.530: sync") == ("fix", False)
+              and mix["kind"] == "feat" and mix["commit"] == "feat: new tab" and mix["unknown"] == ["tweak the totals"]
+              and SVm.kind_of_commits([("docs: a", ""), ("ci: b", "")])["kind"] == "none"
+              and SVm.highest(["fix", "none", "feat"]) == "feat" and SVm.highest(["none"]) == "fix" and SVm.highest([]) == "fix",
+              "an unknown subject counts as fix and is named; a change takes its highest commit; a batch at least fix")
+        check(SVm.min_shell_window("19.6.516", "19.7.0", H) == {"lag": 15, "advance": "", "note": "", "how": "history"},
+              "MIN_SYNC lag across 19.6.x -> 19.7.0 is counted in releases: 19.6.516 under 19.7.0 is 15 behind (kept)")
+        w_adv = SVm.min_shell_window("19.6.514", "19.7.0", H)
+        check(w_adv["lag"] == 17 and w_adv["advance"] == "19.6.521" and not w_adv["note"],
+              "17 behind across the boundary: the floor moves to the version shipped 10 releases before 19.7.0 (19.6.521)")
+        w_none = SVm.min_shell_window("19.6.514", "19.7.0", None)
+        w_unreach = SVm.min_shell_window("19.5.900", "19.7.0", ["19.7.0", "19.6.530", "19.6.529"])
+        check(w_none["advance"] == "" and w_none["lag"] is None and "could not be read" in w_none["note"]
+              and w_unreach["advance"] == "" and "does not reach" in w_unreach["note"],
+              "no history across a boundary (or a history that does not reach the floor): the floor is kept and a note says so")
+        reads: list[int] = []
+        w_old = SVm.min_shell_window("19.6.100", "19.6.116", None)
+        w_same = SVm.min_shell_window("19.6.100", "19.6.115", lambda: reads.append(1) or H)
+        try:
+            SVm.min_shell_window("19.7.1", "19.7.0", None)
+            above_msg = ""
+        except ValueError as exc:
+            above_msg = str(exc)
+        check(w_old == {"lag": 16, "advance": "19.6.106", "note": "", "how": "patch numbers", "complete": True}
+              and w_same["lag"] == 15 and not w_same["advance"] and not reads and "exceeds" in above_msg,
+              "one line, no history: the old rule exactly (patch - 10 past 15); within 15 on one line no history is read")
+        check(SVm.release_sequence("19.6.530", "19.7.0", H) == (["19.7.0"], True)
+              and len(SVm.release_sequence("19.6.524", "19.7.0", H)[0]) == 7
+              and SVm.release_sequence("19.5.999", "19.6.530", H)[1] is False
+              and SVm.release_sequence("19.6.90", "19.6.96", None) == ([f"19.6.{p}" for p in range(96, 90, -1)], True),
+              "a ticket's age is counted in releases: 19.6.530 to 19.7.0 is one; across an unread line it cannot be counted")
+        check(RB._validate_min_sync_shell_pair("19.6.520", "19.6.520", "19.7.0")[0] is True
+              and "exceeds" in RB._validate_min_sync_shell_pair("19.7.1", "19.7.1", "19.7.0")[1]
+              and "parity mismatch" in RB._validate_min_sync_shell_pair("19.6.520", "19.6.521", "19.7.0")[1],
+              "a floor on an older line passes the merge check; a floor above the shell or out of parity does not")
+
+        lv_tmp = tmp / "levels"
+        lv_tmp.mkdir()
+        for name in ("isabi.git", "isabi-app.git"):
+            git(lv_tmp, "init", "-q", "--bare", "-b", "main", str(lv_tmp / name))
+        lv_seed = session(lv_tmp, "seed")
+        lv_seed_app = lv_seed.parent / "isabi-app"
+        put(lv_seed_app / "js" / "app.js", APP_JS)
+        put(lv_seed_app / "server.py", 'MIN_SYNC_SHELL_VER = "19.6.514"\n')
+        put(lv_seed / "functions" / "_lib" / "d1_store.js", "export const MIN_SYNC_SHELL_VER = '19.6.514';\n")
+        put(lv_seed / "functions" / "api.js", API_JS)
+        for p in range(512, 531):   # isabi main: one app/sw.js commit per shipped shell, 19.6.512 to 19.6.530
+            v = f"19.6.{p}"
+            for f, body in (("sw.js", SW), ("index.html", INDEX), ("manifest.json", MANIFEST)):
+                put(lv_seed_app / f, RB.restamp(body.encode("ascii"), v).decode("ascii"))
+            put(lv_seed / "app" / "sw.js", RB.restamp(SW.encode("ascii"), v).decode("ascii"))
+            put(lv_seed / "functions" / "_lib" / "deployed_shell.js", f"export const DEPLOYED_SHELL_VER = '{v}';\n")
+            for repo in (lv_seed_app, lv_seed):
+                git(repo, "add", "-A")
+                git(repo, "commit", "-q", "-m", f"v{v}: sync Command Center bundle")
+        for repo in (lv_seed_app, lv_seed):
+            git(repo, "push", "-q", "origin", "HEAD:main")
+        LA = session(lv_tmp, "LA")
+        lappA = LA.parent / "isabi-app"
+        os.environ[LIVE] = "19.6.530"
+        check(SVm.shipped_versions(LA, "origin/main") == [f"19.6.{p}" for p in range(530, 511, -1)]
+              and SVm.shipped_versions(LA, "origin/nope") is None,
+              "the shipped versions are read from isabi origin/main (app/sw.js history: distinct, newest first); none when unreadable")
+
+        def lv_change(branch: str, subject: str) -> str:
+            git(lappA, "fetch", "-q", "origin")
+            git(lappA, "checkout", "-q", "-B", branch, "origin/main")
+            put(lappA / "js" / f"{branch.rsplit('/', 1)[-1]}.js", f"{branch}\n")
+            git(lappA, "add", "-A")
+            git(lappA, "commit", "-q", "-m", subject)
+            git(lappA, "push", "-q", "-f", "origin", branch)
+            return git(lappA, "rev-parse", "HEAD")
+
+        # a batch of fixes, one of them with a subject that names no type
+        lv_change("wt/lv_fix", "fix(app): tidy the totals row")
+        lv_change("wt/lv_odd", "tweak the totals spacing")
+        tick()
+        eFix = quiet(RB.join, LA, holder="sess LA", summary="lv fix", app_branch="wt/lv_fix")
+        tick()
+        eOdd = quiet(RB.join, LA, holder="sess LA", summary="lv odd", app_branch="wt/lv_odd")
+        check(entry(LA, eFix["id"]).get("change") == {"kind": "fix", "from": "commits", "commit": "fix(app): tidy the totals row"}
+              and entry(LA, eOdd["id"]).get("change") == {"kind": "fix", "from": "commits", "commit": "tweak the totals spacing",
+                                                           "unknown": ["tweak the totals spacing"], "unknownCount": 1},
+              "join keeps the kind read from the change's own commits; a subject with no known type counts as fix, named")
+        tick()
+        bL1 = quiet(RB.take, LA, holder="sess LA")
+        check(bL1["shell"] == "19.6.531" and bL1["level"] == "fix" and bL1["levelWhy"].startswith("patch (fix): ")
+              and stamps(lappA) == {"19.6.531"} and any(eOdd["id"] in n and "count as fix" in n for n in bL1["notes"])
+              and any(eOdd["id"] in n for n in bL1.get("levelNotes") or []),
+              "fix batch = 19.6.531; the change with an unknown subject is named in the batch notes")
+        check(RB._read_min_sync_shell_pair(LA, lappA) == ("19.6.521", "19.6.521")
+              and any("advanced MIN_SYNC_SHELL_VER 19.6.514 -> 19.6.521" in n and "history" in n for n in bL1["notes"]),
+              "on one line the window reads the history too: 17 releases behind, advanced to 19.6.521")
+        quiet(RB.abort, LA)
+
+        # a feat joins: --version below its level is refused, at or above it is kept, and the mixed batch is 19.7.0
+        lv_change("wt/lv_feat", "feat(reports): new cash report tab")
+        tick()
+        eFeat = quiet(RB.join, LA, holder="sess LA", summary="lv feat", app_branch="wt/lv_feat")
+        tick()
+        k_low, m_low = raises(RB.take, LA, holder="sess LA", version="19.6.531")
+        check(k_low == "BatchError" and "lower than these changes need" in m_low and "19.7.0" in m_low
+              and RL.read_remote_lock(LA) == ("", {}) and not RB._local_json(LA, RB.BATCH_FILE)
+              and all(entry(LA, x["id"]).get("state") == "waiting" and not entry(LA, x["id"]).get("batch")
+                      for x in (eFix, eOdd, eFeat)),
+              "--version 19.6.531 with a feat in the batch is refused; the lock is free and every change still waits, unmarked")
+        tick()
+        bAsk = quiet(RB.take, LA, holder="sess LA", version="19.7.4")
+        check(bAsk["shell"] == "19.7.4" and bAsk["level"] == "feat" and stamps(lappA) == {"19.7.4"},
+              "--version above the level the changes need is kept (19.7.4)")
+        quiet(RB.abort, LA)
+        tick()
+        bL2 = quiet(RB.take, LA, holder="sess LA")
+        check(bL2["shell"] == "19.7.0" and bL2["level"] == "feat" and bL2["levelWhy"].startswith("minor (feat): ")
+              and eFeat["id"] in bL2["levelWhy"] and "the other 2: fix" in bL2["levelWhy"] and stamps(lappA) == {"19.7.0"}
+              and RL.read_remote_lock(LA)[1].get("version") == "v19.7.0"
+              and all((entry(LA, x["id"]).get("batch") or {}).get("version") == "19.7.0" for x in (eFix, eOdd, eFeat)),
+              "feat batch = 19.7.0: a mixed batch takes the highest kind, says which change set it, and marks each change with it")
+        check(RB._read_min_sync_shell_pair(LA, lappA) == ("19.6.521", "19.6.521")
+              and any("advanced MIN_SYNC_SHELL_VER 19.6.514 -> 19.6.521" in n for n in bL2["notes"]),
+              "MIN_SYNC across 19.6.x -> 19.7.0: 17 releases behind, the floor advances across the boundary to 19.6.521")
+        bL2d = quiet(RB.drop, LA, eFeat["id"], reason="lv feat failed", reset=True)
+        check(bL2d["shell"] == "19.6.531" and bL2d["level"] == "fix" and stamps(lappA) == {"19.6.531"}
+              and RL.read_remote_lock(LA)[1].get("version") == "v19.6.531",
+              "dropping the only feat brings the rebuilt batch back to 19.6.531")
+        quiet(RB.abort, LA)
+        for x in (eFix, eOdd, eFeat):
+            quiet(RB.leave, LA, x["id"])
+
+        # a declared breaking change (its own subject says fix): 20.0.0; with no history the floor is kept
+        lv_change("wt/lv_brk", "fix: small")
+        tick()
+        eBrk = quiet(RB.join, LA, holder="sess LA", summary="lv breaking", app_branch="wt/lv_brk", change="breaking")
+        check(entry(LA, eBrk["id"]).get("change") == {"kind": "breaking", "from": "declared"},
+              "--change breaking is kept on the entry as declared")
+        tick()
+        bL3 = quiet(RB.take, LA, holder="sess LA")
+        check(bL3["shell"] == "20.0.0" and bL3["level"] == "breaking" and "declared with --change" in bL3["levelWhy"]
+              and stamps(lappA) == {"20.0.0"} and RB._read_min_sync_shell_pair(LA, lappA) == ("19.6.521", "19.6.521"),
+              "breaking batch = 20.0.0 (declared beats its fix subject); the floor still moves by releases (19.6.521)")
+        quiet(RB.abort, LA)
+        real_shipped = RB.SV.shipped_versions
+        RB.SV.shipped_versions = lambda *_a, **_k: None
+        try:
+            tick()
+            bL4 = quiet(RB.take, LA, holder="sess LA")
+        finally:
+            RB.SV.shipped_versions = real_shipped
+        check(bL4["shell"] == "20.0.0" and RB._read_min_sync_shell_pair(LA, lappA) == ("19.6.514", "19.6.514")
+              and any("MIN_SYNC_SHELL_VER kept at 19.6.514" in n and "could not be read" in n for n in bL4["notes"]),
+              "no history across the boundary: the floor is kept (19.6.514), the batch is not stopped, and a note says so")
+        quiet(RB.abort, LA)
+        tick()
+        check(quiet(RB.join, LA, holder="sess LA", summary="lv breaking", app_branch="wt/lv_brk", change="feat")["id"] == eBrk["id"]
+              and entry(LA, eBrk["id"]).get("change") == {"kind": "feat", "from": "declared"}
+              and "--change" in raises(RB.join, LA, holder="sess LA", summary="x", app_branch="wt/lv_brk", change="huge")[1],
+              "joining again with another --change keeps the place and updates the kind; an unknown kind is refused")
+        quiet(RB.leave, LA, eBrk["id"])
         os.environ[LIVE] = "19.6.103"
 
         # 19. --gate validation at join/ship time (no queue/lock side effects on bad gates)

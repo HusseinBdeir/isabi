@@ -2639,8 +2639,12 @@ def format_shell_version(ver: tuple[int, ...] | None) -> str:
     return "v" + ".".join(str(part) for part in ver)
 
 
-def suggest_next_shell_version(main_ver: tuple[int, ...] | None, claims: list[dict] | None = None) -> str:
-    """Return the lowest free `v<major>.<minor>.<patch>` strictly above `origin/main` and all claims."""
+def suggest_next_shell_version(main_ver: tuple[int, ...] | None, claims: list[dict] | None = None,
+                               level: str = "fix") -> str:
+    """Return the lowest free `v<major>.<minor>.<patch>` at `level` (fix / feat / breaking, build/shell_versions.py)
+    strictly above `origin/main` and all claims: v19.6.531, v19.7.0 or v20.0.0 above v19.6.530."""
+    import shell_versions as SV  # noqa: PLC0415
+
     peak = main_ver
     for item in claims or ():
         v = item.get("version_tuple") or parse_shell_version(item.get("version"))
@@ -2648,7 +2652,10 @@ def suggest_next_shell_version(main_ver: tuple[int, ...] | None, claims: list[di
             peak = v
     if not peak:
         return ""
-    return format_shell_version((*peak[:-1], peak[-1] + 1))
+    try:
+        return format_shell_version(SV.bump_tuple(tuple(peak), level))
+    except ValueError:
+        return format_shell_version(SV.bump_tuple(tuple(peak), "fix"))
 
 
 _MODULE_ISABI_ROOT = ISABI_ROOT.resolve()
@@ -2973,6 +2980,12 @@ def collect_unshipped_version_claims(
 
     peer_claims = [c for c in claims if not c["is_mine"]]
     own_claims = [c for c in claims if c["is_mine"]]
+    # The suggestion moves the number at the level of the batch this worktree releases (19.6.530 -> 19.7.0 for a
+    # feat batch), read from that batch's own number against main; a patch step otherwise.
+    import shell_versions as SV  # noqa: PLC0415
+
+    base_for_level = main_ver or local_ver
+    level = SV.kind_between(base_for_level, own_batch_ver) if (own_batch_ver and base_for_level) else "fix"
     return {
         "skip": False,
         "local_ver": local_ver,
@@ -2982,7 +2995,8 @@ def collect_unshipped_version_claims(
         "peer_claims": peer_claims,
         "own_claims": own_claims,
         "own_batch_ver": own_batch_ver,
-        "suggested_next": suggest_next_shell_version(main_ver or local_ver, claims),
+        "suggested_level": level,
+        "suggested_next": suggest_next_shell_version(main_ver or local_ver, claims, level),
     }
 
 

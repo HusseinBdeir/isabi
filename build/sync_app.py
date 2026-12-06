@@ -24,6 +24,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _browser_lanes as BL  # noqa: E402
 import gates_set_aside  # noqa: E402  (build/gates_set_aside.py: the few gates that may wait while main is red)
+import shell_versions as SV  # noqa: E402  (build/shell_versions.py: MIN_SYNC_SHELL_VER lag counted in shipped releases)
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
@@ -1322,6 +1323,7 @@ def verify_seed_manifest_parity(
 
 MAX_MIN_SHELL_LAG = 15
 _PLAIN_SHELL_VER_RE = re.compile(r"^\d{1,4}(?:\.\d{1,6}){0,3}$")
+_READ_SHELL_HISTORY = [True]   # print_dry_run_plan turns it off: a dry run starts no git process
 
 
 def verify_min_sync_shell_parity(
@@ -1330,8 +1332,15 @@ def verify_min_sync_shell_parity(
     isabi_root: str = ISABI_ROOT,
     *,
     max_lag: int = MAX_MIN_SHELL_LAG,
+    history: list[str] | None = None,
+    read_history: bool | None = None,
 ) -> str:
-    """Assert d1_store.js and server.py match MIN_SYNC_SHELL_VER, js/app.js MIN_SYNC_SHELL_FALLBACK <= MIN_SYNC_SHELL_VER on the same major/minor branch, and stay within max_lag of sw_ver."""
+    """Assert d1_store.js and server.py match MIN_SYNC_SHELL_VER, js/app.js MIN_SYNC_SHELL_FALLBACK <= MIN_SYNC_SHELL_VER,
+    and MIN_SYNC_SHELL_VER stays within max_lag releases of sw_ver. Releases are counted in shipped versions (the
+    shell versions on isabi origin/main, build/shell_versions.py), so the floor may sit on an older MAJOR.MINOR line
+    (19.6.520 under 19.7.0). `history` gives those versions directly (the gate's own cases); otherwise they are read
+    from `isabi_root` only when the patch numbers cannot settle it, and never when `read_history` is False (--dry).
+    When the releases across a line cannot be counted the floor is not judged: a NOTE says so."""
     if not _PLAIN_SHELL_VER_RE.fullmatch(str(sw_ver or "").strip()):
         raise SystemExit(f"ERROR: Invalid sw.js shell version {sw_ver!r} for MIN_SYNC_SHELL_VER parity check")
     d1_path = os.path.join(isabi_root, "functions", "_lib", "d1_store.js")
@@ -1367,11 +1376,12 @@ def verify_min_sync_shell_parity(
         )
     fl_parts = [int(x) for x in d1_ver.split(".")]
     fb_parts = [int(x) for x in app_fb_ver.split(".")]
-    if len(fb_parts) < 3 or tuple(fb_parts[:-1]) != tuple(fl_parts[:-1]):
+    if len(fb_parts) < 3:
         raise SystemExit(
-            f"ERROR: js/app.js MIN_SYNC_SHELL_FALLBACK={app_fb_ver} major/minor branch differs from MIN_SYNC_SHELL_VER={d1_ver}"
+            f"ERROR: js/app.js MIN_SYNC_SHELL_FALLBACK={app_fb_ver} is not a 3-part MAJOR.MINOR.PATCH version"
         )
-    if fb_parts[-1] > fl_parts[-1]:
+    # Any line below the floor is fine since levels (owner 2026-12-06): the fallback stays put while the floor moves on.
+    if tuple(fb_parts) > tuple(fl_parts):
         raise SystemExit(
             f"ERROR: js/app.js MIN_SYNC_SHELL_FALLBACK={app_fb_ver} exceeds MIN_SYNC_SHELL_VER={d1_ver}"
         )
@@ -1380,20 +1390,26 @@ def verify_min_sync_shell_parity(
         raise SystemExit(
             f"ERROR: Expected 3-part dotted versions for MIN_SYNC_SHELL_VER ({d1_ver}) and sw.js ({sw_ver})"
         )
-    if tuple(fl_parts[:-1]) != tuple(sw_parts[:-1]):
-        raise SystemExit(
-            f"ERROR: MIN_SYNC_SHELL_VER={d1_ver} major/minor branch differs from sw.js={sw_ver}"
-        )
-    sw_patch, fl_patch = sw_parts[-1], fl_parts[-1]
-    if fl_patch > sw_patch:
+    if tuple(fl_parts) > tuple(sw_parts):
         raise SystemExit(
             f"ERROR: MIN_SYNC_SHELL_VER={d1_ver} exceeds sw.js={sw_ver}"
         )
-    lag = sw_patch - fl_patch
-    if lag > max_lag:
+    if read_history is None:
+        read_history = _READ_SHELL_HISTORY[0]
+    if history is not None:
+        hist_src = list(history)
+    elif read_history:
+        hist_src = lambda: SV.shipped_versions(isabi_root, "origin/main")  # noqa: E731  (read only when needed)
+    else:
+        hist_src = None
+    win = SV.min_shell_window(d1_ver, sw_ver.strip(), hist_src, max_lag=max_lag)
+    if win.get("advance"):
         raise SystemExit(
-            f"ERROR: MIN_SYNC_SHELL_VER={d1_ver} lags {lag} releases behind sw.js={sw_ver} (max {max_lag}); advance MIN_SYNC_SHELL_VER"
+            f"ERROR: MIN_SYNC_SHELL_VER={d1_ver} lags {win['lag']} releases behind sw.js={sw_ver} (max {max_lag}, counted in "
+            f"{win.get('how') or 'releases'}); advance MIN_SYNC_SHELL_VER"
         )
+    if win.get("note"):
+        print(f"NOTE: MIN_SYNC_SHELL_VER={d1_ver} not judged against sw.js={sw_ver}: {win['note']}")
     return d1_ver
 
 
@@ -1766,7 +1782,11 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         print("  Status   : source directory not found (sync would warn and skip)")
         return 0
 
-    ver = verify_shell_version_parity()
+    _READ_SHELL_HISTORY[0] = False   # 0 subprocesses: no git history of shipped shells is read in a dry run
+    try:
+        ver = verify_shell_version_parity()
+    finally:
+        _READ_SHELL_HISTORY[0] = True
     seed_line = "Seed manifest -> missing js/seed_manifest.js"
     if os.path.isfile(os.path.join(APP_SRC_ROOT, "js", "seed_manifest.js")):
         man = verify_seed_manifest_parity(APP_SRC_ROOT, ISABI_ROOT, check_git_origin=False)
