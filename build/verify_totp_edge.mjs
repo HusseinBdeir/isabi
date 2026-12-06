@@ -543,14 +543,14 @@ async function runPartAEdge() {
   }
   const capDummy = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.96' } });
   const capReal = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'entry@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.97' } });
-  const openNow = sub => d1.db.prepare("SELECT challenge_id FROM user_totp_challenges WHERE user_id = ? AND status = 'pending' AND expires_at_ms > ?").all(sub, Date.now()).map(r => r.challenge_id);
-  const openDummy = openNow(ghostSubject);
-  const openReal = openNow('u10');
-  check('Edge login push_start at three open requests: 200 for both, the oldest is retired, three stay open',
+  const visibleOpen = sub => d1.db.prepare("SELECT challenge_id FROM user_totp_challenges WHERE user_id = ? AND is_dummy = 0 AND status = 'pending' AND expires_at_ms > ?").all(sub, Date.now()).map(r => r.challenge_id);
+  const openReal = visibleOpen('u10');
+  const retiredReal = d1.db.prepare('SELECT is_dummy, status, expires_at_ms FROM user_totp_challenges WHERE challenge_id = ?').get('ich_cap_real_2');
+  check('Edge login push_start at three open requests: 200 alike, the oldest is hidden (not expired), three stay in the Bell',
     capDummy.status === 200 && capReal.status === 200 && keysOf(capDummy.json) === keysOf(capReal.json) &&
-    openDummy.length === 3 && openReal.length === 3 &&
-    !openDummy.includes('ich_cap_dummy_2') && !openReal.includes('ich_cap_real_2') && openReal.includes(capReal.json.challengeId),
-    { capDummy: capDummy.status, capReal: capReal.status, openDummy, openReal }
+    openReal.length === 3 && !openReal.includes('ich_cap_real_2') && openReal.includes(capReal.json.challengeId) &&
+    Boolean(retiredReal) && Number(retiredReal.is_dummy) === 1 && retiredReal.status === 'pending' && Number(retiredReal.expires_at_ms) > Date.now(),
+    { capDummy: capDummy.status, capReal: capReal.status, openReal, retiredReal }
   );
   d1.db.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run();
 
@@ -579,7 +579,28 @@ async function runPartAEdge() {
   const kioskFirst = await api('kiosk/verify', { body: { op: 'device_bootstrap_push_start', scope: 'pos', site: 'LAUNA' }, headers: { 'CF-Connecting-IP': '198.51.100.113' } });
   const afterKioskOwner = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.114' } });
   const afterKioskGhost = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost4@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.115' } });
+  // A retired request must look untouched to whoever holds its claim secret: fill the owner's
+  // three slots email-less, start with a typed email, then poll the first one.
+  const pollAfterTyped = async (typedEmail, ipBase) => {
+    d1.db.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run();
+    const starts = [];
+    for (let i = 0; i < 3; i += 1) {
+      starts.push(await api('auth/totp', { body: { action: 'push_start', purpose: 'login' }, headers: { 'CF-Connecting-IP': `198.51.100.${ipBase + i}` } }));
+    }
+    const typed = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: typedEmail }, headers: { 'CF-Connecting-IP': `198.51.100.${ipBase + 3}` } });
+    const first = starts[0].json || {};
+    const poll = await api('auth/totp', { body: { action: 'push_poll', challengeId: first.challengeId, claimSecret: first.claimSecret }, headers: { 'CF-Connecting-IP': `198.51.100.${ipBase + 4}` } });
+    return { starts: starts.map(s => s.status), typed: typed.status, poll: poll.status, pollStatus: poll.json && poll.json.status };
+  };
+  const oracleOwner = await pollAfterTyped('owner@isabi.test', 130);
+  const oracleGhost = await pollAfterTyped('ghost6@isabi.test', 140);
   for (const r of savedStatuses) d1.db.prepare('UPDATE users SET status = ? WHERE id = ?').run(r.status, r.id);
+  check('Edge poll of an earlier email-less request answers alike after a typed owner email and an unknown email (retire hides, never expires)',
+    oracleOwner.starts.every(s => s === 200) && oracleGhost.starts.every(s => s === 200) &&
+    oracleOwner.typed === 200 && oracleGhost.typed === 200 &&
+    oracleOwner.poll === oracleGhost.poll && oracleOwner.pollStatus === 'pending' && oracleGhost.pollStatus === 'pending',
+    { oracleOwner, oracleGhost }
+  );
   check('Edge email-less push_start with no push seat: several enrolled seats ask for the email, one enrolled seat gets a real challenge',
     emailLessMany.status === 400 && emailLessMany.json.email_required === true &&
     emailLessOne.status === 200 && Boolean(emailLessRow) && emailLessRow.user_id === 'u1' && Number(emailLessRow.is_dummy) === 0,
@@ -594,13 +615,13 @@ async function runPartAEdge() {
   );
   d1.db.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run();
 
-  // Per client IP: 30 sign-in starts per 10 min whatever the email; the 31st is refused alike for any email.
-  for (let i = 0; i < 30; i += 1) {
+  // Per client IP: 60 sign-in starts per 10 min whatever the email; the 61st is refused alike for any email.
+  for (let i = 0; i < 60; i += 1) {
     await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: `ipcap${i}@isabi.test` }, headers: { 'CF-Connecting-IP': '198.51.100.120' } });
   }
   const ipCapOwner = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.120' } });
   const ipCapGhost = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost5@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.120' } });
-  check('Edge login push_start per-IP limit refuses the 31st start alike for a real and an unknown email',
+  check('Edge login push_start per-IP limit refuses the 61st start alike for a real and an unknown email',
     ipCapOwner.status === 429 && ipCapGhost.status === 429 && ipCapOwner.json.error === ipCapGhost.json.error && ipCapOwner.json.rate_limited === true,
     [ipCapOwner.status, ipCapGhost.status]
   );
@@ -1261,6 +1282,30 @@ async function runPartBLocalServer() {
       Boolean(kBootChoices) && kBootChoices.choices.length === 3 && kBootChoices.choices.includes(kBootChoices.match) &&
       kBootLoc2.status === 200,
       { status: kBootLoc.status, row: kBootRowLoc, choices: kBootChoices, second: kBootLoc2.status }
+    );
+    {
+      const d = new DatabaseSync(dbPath);
+      try { d.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run(); } finally { d.close(); }
+    }
+    // local parity: the 4th open sign-in request hides the oldest (is_dummy = 1), whose poll stays 'pending'
+    const locFill = [];
+    for (let i = 0; i < 3; i += 1) {
+      locFill.push(await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr));
+    }
+    const locFourth = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr);
+    const locFirst = locFill[0].json || {};
+    const locFirstPoll = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_poll', challengeId: locFirst.challengeId, claimSecret: locFirst.claimSecret }, originHdr);
+    const locFirstRow = locChRow(locFirst.challengeId);
+    const locFirstDummy = (() => {
+      const d = new DatabaseSync(dbPath);
+      try { const r = d.prepare('SELECT is_dummy, status FROM user_totp_challenges WHERE challenge_id = ?').get(String(locFirst.challengeId || '')); return r ? { isDummy: Number(r.is_dummy), status: r.status } : null; }
+      finally { d.close(); }
+    })();
+    check('local 4th open sign-in request hides the oldest (is_dummy 1, still pending to its poll)',
+      locFill.every(r => r.status === 200) && locFourth.status === 200 && Boolean(locFirstRow) && locFirstRow.user_id === 'u10' &&
+      Boolean(locFirstDummy) && locFirstDummy.isDummy === 1 && locFirstDummy.status === 'pending' &&
+      locFirstPoll.status === 200 && locFirstPoll.json.status === 'pending',
+      { fill: locFill.map(r => r.status), fourth: locFourth.status, row: locFirstDummy, poll: locFirstPoll.json }
     );
     {
       const d = new DatabaseSync(dbPath);

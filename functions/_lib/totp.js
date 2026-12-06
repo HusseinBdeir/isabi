@@ -70,7 +70,7 @@ const TOTP_PUSH_MAX_DEVICES = 5;
 const TOTP_PUSH_MAX_ACTIVE = 3;
 const TOTP_PUSH_COOLDOWN_MS = 3000;
 // Unauthenticated push starts (sign-in, kiosk bootstrap) per client IP, whatever email is typed.
-const TOTP_PUSH_LOGIN_IP_MAX = 30;
+const TOTP_PUSH_LOGIN_IP_MAX = 60;
 const TOTP_PUSH_KIOSK_IP_MAX = 12;
 const TOTP_PUSH_IP_WINDOW_SEC = 600;
 const AUTH_PUSH_ORIGINS = new Set([
@@ -1049,9 +1049,13 @@ export async function verifySupervisorTotpCode(env, codeRaw, nowMs = Date.now())
 // oldest open request of the same purpose is retired so at most TOTP_PUSH_MAX_ACTIVE stay open for
 // it, and a start that the old cooldown or cap would have refused is "quiet": its challenge is real
 // and listed in the Bell drawer, but no push is sent. Wrong-number taps stay locked at push_respond.
+// Retiring HIDES a request (is_dummy = 1) rather than expiring it: the Bell stops listing it and
+// push_respond refuses it, while push_poll keeps answering 'pending' until its own expiry, exactly
+// like an untouched request. Expiring it early would let whoever holds its claim secret see the
+// retirement and so learn that a typed email belongs to the same seat.
 async function admitUnauthPushStart(db, subject, purpose, nowMs) {
   const rows = (await db.prepare(
-    "SELECT challenge_id, purpose, created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
+    "SELECT challenge_id, purpose, created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND is_dummy = 0 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
   ).bind(String(subject), nowMs).all()).results || [];
   const quiet = rows.length >= TOTP_PUSH_MAX_ACTIVE ||
     (rows.length > 0 && nowMs - Number(rows[0].created_at_ms || 0) < TOTP_PUSH_COOLDOWN_MS);
@@ -1062,7 +1066,7 @@ async function admitUnauthPushStart(db, subject, purpose, nowMs) {
   if (retire.length > 0) {
     const ph = retire.map((_, i) => `?${i + 2}`).join(',');
     await db.prepare(
-      `UPDATE user_totp_challenges SET expires_at_ms = ?1 WHERE status = 'pending' AND challenge_id IN (${ph})`
+      `UPDATE user_totp_challenges SET is_dummy = 1 WHERE status = 'pending' AND expires_at_ms > ?1 AND challenge_id IN (${ph})`
     ).bind(nowMs, ...retire).run();
   }
   return { quiet };
@@ -2009,7 +2013,7 @@ export async function handleTotpApi(request, env, session, body, url) {
         }, 429, { 'Retry-After': String(subLock.retryAfterSec) });
       }
       const activeRows = (await env.DB.prepare(
-        "SELECT created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
+        "SELECT created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND is_dummy = 0 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
       ).bind(String(row.id), nowMs).all()).results || [];
       if (activeRows.length > 0 && nowMs - Number(activeRows[0].created_at_ms || 0) < TOTP_PUSH_COOLDOWN_MS) {
         return replyJson({ ok: false, error: 'Wait a moment before sending another phone approval request.' }, 429, { 'Retry-After': '3' });
