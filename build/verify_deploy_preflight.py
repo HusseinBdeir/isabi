@@ -23,7 +23,7 @@ import sys
 BUILD = pathlib.Path(__file__).resolve().parent
 ROOT = BUILD.parent
 EDGE_FILES = ("functions/_middleware.js", "functions/_lib/kiosk_verify.js", "functions/_lib/d1_store.js",
-              "functions/_lib/web_push.js", "functions/_lib/statutory_seals.js")
+              "functions/_lib/web_push.js", "functions/_lib/statutory_seals.js", "functions/_lib/client_portal.js")
 SCHEMA = ROOT / "migrations" / "0001_schema.sql"
 _SAFE_STMT = re.compile(r"^CREATE\s+(?:TABLE|(?:UNIQUE\s+)?INDEX)\s+IF\s+NOT\s+EXISTS\b", re.IGNORECASE)
 
