@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
 import { onRequest as onMiddlewareRequest } from '../functions/_middleware.js';
 import { onRequest as onApiRequest } from '../functions/app/api/[[route]].js';
 import { signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
@@ -37,6 +38,7 @@ const bannedRe = new RegExp(
 );
 const staticTargets = [
   ['isabi/functions/_lib/client_portal.js', path.join(ROOT, 'functions', '_lib', 'client_portal.js')],
+  ['isabi/functions/_lib/client_workbook.js', path.join(ROOT, 'functions', '_lib', 'client_workbook.js')],
   ['isabi/functions/_middleware.js', path.join(ROOT, 'functions', '_middleware.js')],
   ['isabi/build/deploy_cloudflare.py', path.join(ROOT, 'build', 'deploy_cloudflare.py')],
 ];
@@ -111,6 +113,9 @@ class MemoryR2 {
       async text() { return item.body; },
       async json() { return JSON.parse(item.body); },
     };
+  }
+  async delete(key) {
+    this.map.delete(key);
   }
 }
 
@@ -550,6 +555,340 @@ check(
   'Admin can DELETE own pin override and cross-origin DELETE /pins is rejected 403'
 );
 
+// 4c. Drop-In Workbook Uploader (/workbook GET, POST dryRun & apply, partial Exec scoping, XXE/tie-out/formula guards, DELETE restore)
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function buildZipBase64(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+  for (const [name, content] of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const rawBuf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+    const compBuf = deflateRawSync(rawBuf);
+    const crc = crc32(rawBuf);
+
+    const lfh = Buffer.alloc(30 + nameBuf.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt16LE(0, 10);
+    lfh.writeUInt16LE(0, 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(compBuf.length, 18);
+    lfh.writeUInt32LE(rawBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    nameBuf.copy(lfh, 30);
+    localParts.push(lfh, compBuf);
+
+    const cdh = Buffer.alloc(46 + nameBuf.length);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0, 8);
+    cdh.writeUInt16LE(8, 10);
+    cdh.writeUInt16LE(0, 12);
+    cdh.writeUInt16LE(0, 14);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(compBuf.length, 20);
+    cdh.writeUInt32LE(rawBuf.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(offset, 42);
+    nameBuf.copy(cdh, 46);
+    cdParts.push(cdh);
+
+    offset += lfh.length + compBuf.length;
+  }
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, cdBuf, eocd]).toString('base64');
+}
+function xmlEsc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function colLetters(idx) {
+  let n = idx + 1;
+  let out = '';
+  while (n > 0) {
+    const r = (n - 1) % 26;
+    out = String.fromCharCode(65 + r) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+function sheetRowsToXml(rows) {
+  const rowXml = rows.map((row, rIdx) => {
+    const cells = row.map((val, cIdx) => {
+      if (val === null || val === undefined || val === '') return '';
+      const ref = `${colLetters(cIdx)}${rIdx + 1}`;
+      if (val && typeof val === 'object' && val.err) {
+        return `<c r="${ref}" t="e"><v>${xmlEsc(val.err)}</v></c>`;
+      }
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        return `<c r="${ref}"><v>${val}</v></c>`;
+      }
+      return `<c r="${ref}" t="inlineStr"><is><t>${xmlEsc(val)}</t></is></c>`;
+    }).filter(Boolean).join('');
+    return `<row r="${rIdx + 1}">${cells}</row>`;
+  }).join('');
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowXml}</sheetData></worksheet>`;
+}
+function buildTestXlsxBase64(sheetsMap, { rawXmlOverride } = {}) {
+  const names = Object.keys(sheetsMap);
+  const overrides = names.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('');
+  const rels = names.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('');
+  const sheetsTag = names.map((nm, i) => `<sheet name="${xmlEsc(nm)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('');
+  const wbXml = (rawXmlOverride && rawXmlOverride['xl/workbook.xml']) ||
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheetsTag}</sheets></workbook>`;
+  const entries = [
+    ['[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${overrides}</Types>`],
+    ['_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ['xl/workbook.xml', wbXml],
+    ['xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels}</Relationships>`],
+  ];
+  names.forEach((nm, i) => {
+    const p = `xl/worksheets/sheet${i + 1}.xml`;
+    entries.push([p, (rawXmlOverride && rawXmlOverride[p]) || sheetRowsToXml(sheetsMap[nm])]);
+  });
+  return buildZipBase64(entries);
+}
+
+const pnlHeaders = [
+  'Country', 'Entity Key', 'Currency', 'Period', 'Year', 'Month', 'Site ID', 'Store Name',
+  'Budget Sales', 'Sales', 'Food Cost', 'Packaging', 'Waste', 'Royalty', 'Gross Profit',
+  'Direct Labor', 'Outsourced Labor', 'Total Staff Cost', 'Aggregator Fees', 'Delivery & Call Center',
+  'Rent', 'Utilities', 'Generator Cost', 'Marketing', 'Maintenance', 'Commissary & Warehouse',
+  'Other Opex', 'Other Income', 'Store EBITDA', 'Depreciation', 'Store Net Contribution',
+];
+function makePnlRow({ country, entityKey, currency, period, year, month, siteId, storeName, sales, food, pack, waste, roy, directLab, outLab, aggFee, deliv, rent, util, gen, mkt, maint, comm, otherOpex, otherInc, dep, gpDelta = 0 }) {
+  const gp = sales - food - pack - roy + gpDelta;
+  const staff = directLab + outLab;
+  const opex = staff + aggFee + deliv + rent + util + gen + mkt + maint + comm + otherOpex + waste;
+  const eb = gp - opex + otherInc;
+  const net = eb - dep;
+  return [
+    country, entityKey, currency, period, year, month, siteId, storeName,
+    sales, sales, food, pack, waste, roy, gp,
+    directLab, outLab, staff, aggFee, deliv,
+    rent, util, gen, mkt, maint, comm,
+    otherOpex, otherInc, eb, dep, net,
+  ];
+}
+const abHeaders = [
+  'Country', 'Entity Key', 'Currency', 'Period', 'Department',
+  'Staff Cost', 'Other Dept Cost', 'Total Dept Cost',
+  'Finance & Bank Charges', 'Other Income / Expense', 'Company EBITDA', 'Company Net Profit',
+];
+const chHeaders = [
+  'Country', 'Entity Key', 'Currency', 'Period', 'Store / Scope', 'Channel Group', 'Channel',
+  'Sales', 'Share %', 'Delivery & Aggregators', 'Store EBITDA', 'Company Net Profit',
+];
+
+const rowNorthSep = makePnlRow({ country: 'AA', entityKey: 'alpha_north', currency: 'ALP', period: '2026-09', year: 2026, month: 9, siteId: 'tenant_alpha_s1', storeName: 'North Plaza', sales: 1000, food: 360, pack: 40, waste: 20, roy: 40, directLab: 120, outLab: 20, aggFee: 60, deliv: 20, rent: 60, util: 20, gen: 10, mkt: 10, maint: 10, comm: 10, otherOpex: 0, otherInc: 0, dep: 40 });
+const rowNorthOct = makePnlRow({ country: 'AA', entityKey: 'alpha_north', currency: 'ALP', period: '2026-10', year: 2026, month: 10, siteId: 'tenant_alpha_s1', storeName: 'North Plaza', sales: 1250, food: 450, pack: 50, waste: 25, roy: 50, directLab: 140, outLab: 25, aggFee: 75, deliv: 25, rent: 60, util: 20, gen: 10, mkt: 10, maint: 10, comm: 10, otherOpex: 0, otherInc: 0, dep: 40 });
+const rowSouthSep = makePnlRow({ country: 'BB', entityKey: 'alpha_south', currency: 'BET', period: '2026-09', year: 2026, month: 9, siteId: 'tenant_alpha_s2', storeName: 'South Harbor', sales: 2000, food: 720, pack: 80, waste: 40, roy: 80, directLab: 240, outLab: 40, aggFee: 180, deliv: 40, rent: 120, util: 40, gen: 20, mkt: 20, maint: 40, comm: 40, otherOpex: 0, otherInc: 0, dep: 80 });
+const rowSouthOct = makePnlRow({ country: 'BB', entityKey: 'alpha_south', currency: 'BET', period: '2026-10', year: 2026, month: 10, siteId: 'tenant_alpha_s2', storeName: 'South Harbor', sales: 2100, food: 760, pack: 84, waste: 40, roy: 84, directLab: 250, outLab: 40, aggFee: 185, deliv: 40, rent: 120, util: 40, gen: 20, mkt: 20, maint: 40, comm: 40, otherOpex: 0, otherInc: 0, dep: 80 });
+
+const fullOctWorkbookB64 = buildTestXlsxBase64({
+  'Monthly Store P&L': [pnlHeaders, rowNorthSep, rowSouthSep, rowNorthOct, rowSouthOct],
+  'Above Store & HQ': [
+    abHeaders,
+    ['AA', 'alpha_north', 'ALP', '2026-09', 'Head Office', 30, 10, 40, 5, 0, -40, -45],
+    ['AA', 'alpha_north', 'ALP', '2026-10', 'Head Office', 30, 10, 40, 5, 0, -40, -45],
+    ['BB', 'alpha_south', 'BET', '2026-09', 'Head Office', 60, 20, 80, 10, 0, -80, -90],
+    ['BB', 'alpha_south', 'BET', '2026-10', 'Head Office', 60, 20, 80, 10, 0, -80, -90],
+  ],
+  'Channel & Aggregators': [
+    chHeaders,
+    ['AA', 'alpha_north', 'ALP', '2026-09', 'North Plaza', 'Direct', 'Dine-In', 600, 0.6, 0, 120, 80],
+    ['AA', 'alpha_north', 'ALP', '2026-10', 'North Plaza', 'Direct', 'Dine-In', 750, 0.6, 0, 160, 110],
+    ['AA', 'alpha_north', 'ALP', '2026-10', 'North Aggregate', 'Entity Channel Summary', 'Delivery', 500, 0.4, 185, 95, 55],
+    ['BB', 'alpha_south', 'BET', '2026-09', 'South Harbor', 'Aggregators', 'Aggregator A', 1400, 0.7, 0, 180, 100],
+  ],
+});
+
+const northOnlyOctWorkbookB64 = buildTestXlsxBase64({
+  'Monthly Store P&L': [pnlHeaders, rowNorthSep, rowNorthOct],
+});
+
+const formulaErrRow = rowNorthSep.slice();
+formulaErrRow[9] = { err: '#REF!' };
+const refErrWorkbookB64 = buildTestXlsxBase64({
+  'Monthly Store P&L': [pnlHeaders, formulaErrRow],
+});
+
+const brokenGpRow = makePnlRow({ country: 'AA', entityKey: 'alpha_north', currency: 'ALP', period: '2026-09', year: 2026, month: 9, siteId: 'tenant_alpha_s1', storeName: 'North Plaza', sales: 1000, food: 360, pack: 40, waste: 20, roy: 40, directLab: 120, outLab: 20, aggFee: 60, deliv: 20, rent: 60, util: 20, gen: 10, mkt: 10, maint: 10, comm: 10, otherOpex: 0, otherInc: 0, dep: 40, gpDelta: 50 });
+const brokenGpWorkbookB64 = buildTestXlsxBase64({
+  'Monthly Store P&L': [pnlHeaders, brokenGpRow],
+});
+
+const xxeWorkbookB64 = buildTestXlsxBase64(
+  { 'Monthly Store P&L': [pnlHeaders, rowNorthSep] },
+  { rawXmlOverride: { 'xl/workbook.xml': '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "pwn">]><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Monthly Store P&amp;L" sheetId="1" r:id="rId1"/></sheets></workbook>' } }
+);
+
+const wbGetInit = await callApi('client/tenant_alpha/workbook', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
+});
+check(wbGetInit.status === 200 && wbGetInit.json?.workbook?.active === false, 'GET /workbook initially reports active === false');
+
+const wbDryRun = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'alpha_oct.xlsx', xlsxBase64: fullOctWorkbookB64, dryRun: true },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+const wbGetAfterDry = await callApi('client/tenant_alpha/workbook', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
+});
+check(
+  wbDryRun.status === 200 && wbDryRun.json?.dryRun === true && wbDryRun.json?.summary?.asOf === '2026-10-31' && wbGetAfterDry.json?.workbook?.active === false,
+  'POST /workbook dryRun validates 2026-10-31 without mutating D1/R2'
+);
+
+const wbRefErr = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'ref_err.xlsx', xlsxBase64: refErrWorkbookB64 },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+const wbBrokenGp = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'bad_gp.xlsx', xlsxBase64: brokenGpWorkbookB64 },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+const wbXxe = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'xxe.xlsx', xlsxBase64: xxeWorkbookB64 },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+check(
+  wbRefErr.status === 422 && wbRefErr.json?.code === 'formula_error'
+    && wbBrokenGp.status === 422 && wbBrokenGp.json?.code === 'tie_out_mismatch'
+    && wbXxe.status === 400 && wbXxe.json?.code === 'unsafe_xml',
+  'Workbook parser rejects #REF! (422), broken GP tie-out (422), and XXE DOCTYPE/ENTITY (400)'
+);
+
+const wbVwPost = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'vw.xlsx', xlsxBase64: fullOctWorkbookB64, dryRun: true },
+  headers: { Cookie: `${viewerCk.name}=${viewerCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const wbExecCrossPost = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'cross.xlsx', xlsxBase64: fullOctWorkbookB64 },
+  headers: { Cookie: `${execCk.name}=${execCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const wbEvilOriginPost = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'evil.xlsx', xlsxBase64: fullOctWorkbookB64, dryRun: true },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://evil.example' },
+});
+const wbEvilOriginDel = await callApi('client/tenant_alpha/workbook', {
+  method: 'DELETE',
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://evil.example' },
+});
+check(
+  wbVwPost.status === 403 && wbExecCrossPost.status === 403 && wbEvilOriginPost.status === 403 && wbEvilOriginDel.status === 403,
+  'Workbook Viewer write, out-of-scope Exec write, and cross-origin POST/DELETE all rejected 403'
+);
+
+const etagBeforeUpload = ownerRes.json?.etag;
+const wbExecPartial = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'north_only.xlsx', xlsxBase64: northOnlyOctWorkbookB64 },
+  headers: { Cookie: `${execCk.name}=${execCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const snapAfterPartial = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
+});
+const wbExecDel = await callApi('client/tenant_alpha/workbook', {
+  method: 'DELETE',
+  headers: { Cookie: `${execCk.name}=${execCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const partialSouthCount = (snapAfterPartial.json?.snapshot?.monthlyStorePnl || []).filter(r => r.entity_key === 'alpha_south').length;
+const partialNorthOct = (snapAfterPartial.json?.snapshot?.monthlyStorePnl || []).find(r => r.entity_key === 'alpha_north' && r.period === '2026-10');
+check(
+  wbExecPartial.status === 200
+    && Boolean(partialNorthOct && partialNorthOct.sales === 1250)
+    && partialSouthCount >= 1
+    && snapAfterPartial.json?.etag !== etagBeforeUpload
+    && wbExecDel.status === 403,
+  'Scoped Executive partial upload preserves sibling entity rows, rotates ETag, and Exec DELETE is rejected 403'
+);
+
+const r2KeysBeforeSecondUpload = Array.from(r2.map.keys()).filter(k => k.startsWith('clients/tenant_alpha/uploaded.') || k.startsWith('clients/tenant_alpha/workbook.'));
+const wbAdminApply = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'alpha_full_oct.xlsx', xlsxBase64: fullOctWorkbookB64 },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+const snapAfterFull = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
+});
+const execWbGet = await callApi('client/tenant_alpha/workbook', {
+  headers: { Cookie: `${execCk.name}=${execCk.value}` },
+});
+const r2KeysAfterSecondUpload = Array.from(r2.map.keys()).filter(k => k.startsWith('clients/tenant_alpha/uploaded.') || k.startsWith('clients/tenant_alpha/workbook.'));
+const oldKeysCleaned = r2KeysBeforeSecondUpload.every(k => !r2.map.has(k));
+const cpnlDeliv = (snapAfterFull.json?.snapshot?.channelPnlSummaries || []).find(r => r.entity_key === 'alpha_north' && r.period === '2026-10' && r.channel === 'Delivery');
+check(
+  wbAdminApply.status === 200
+    && snapAfterFull.json?.workbook?.active === true
+    && snapAfterFull.json?.snapshot?.diagnosticHeadline?.as_of === '2026-10-31'
+    && cpnlDeliv && cpnlDeliv.delivery_and_aggregators === 185
+    && execWbGet.status === 200
+    && execWbGet.json?.workbook?.active === true
+    && execWbGet.json?.workbook?.fileName === undefined
+    && execWbGet.json?.workbook?.uploadedBy === undefined
+    && execWbGet.json?.workbook?.asOf === '2026-10-31'
+    && r2KeysAfterSecondUpload.length === 2
+    && oldKeysCleaned,
+  'Admin POST /workbook updates snapshot as_of to 2026-10-31, parses Delivery & Aggregators, redacts global workbook metadata from scoped seats, and cleans superseded R2 keys'
+);
+
+const wbAdminDel = await callApi('client/tenant_alpha/workbook', {
+  method: 'DELETE',
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+const snapRestored = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
+});
+const r2Leftovers = Array.from(r2.map.keys()).filter(k => k.startsWith('clients/tenant_alpha/uploaded.') || k.startsWith('clients/tenant_alpha/workbook.'));
+check(
+  wbAdminDel.status === 200
+    && wbAdminDel.json?.restoredBaseline === true
+    && snapRestored.json?.workbook?.active === false
+    && snapRestored.json?.snapshot?.diagnosticHeadline?.as_of === '2026-09-30'
+    && r2Leftovers.length === 0,
+  'Admin DELETE /workbook restores baseline 2026-09-30 and deletes uploaded R2 objects'
+);
+
 // Security boundary checks: Demo header 401, Build ticket 403, Suspended user 403, Logout invalidates session
 const demoRes = await callApi('client/tenant_alpha/snapshot', {
   headers: { Authorization: `Bearer ${OWNER_JWT}`, 'X-ISABI-Demo': '1' },
@@ -603,6 +942,11 @@ for (const [seatLabel, email] of [['blank', 'blank@alpha.test'], ['comma-only', 
     body: { siteId: 'tenant_alpha_s1', lat: 29.35, lng: 48.05 },
     headers: { Cookie: `${seatCk.name}=${seatCk.value}`, Origin: 'https://isabisystems.com' },
   });
+  const seatPostWb = await callApi('client/tenant_alpha/workbook', {
+    method: 'POST',
+    body: { fileName: 'blocked.xlsx', xlsxBase64: fullOctWorkbookB64, dryRun: true },
+    headers: { Cookie: `${seatCk.name}=${seatCk.value}`, Origin: 'https://isabisystems.com' },
+  });
   check(
     seatLogin.status === 200
       && Array.isArray(seatLogin.json?.access?.allowedEntities)
@@ -612,8 +956,10 @@ for (const [seatLabel, email] of [['blank', 'blank@alpha.test'], ['comma-only', 
       && (seatSnap.json?.snapshot?.stores || []).length === 0
       && (seatSnap.json?.presets || []).length === 0
       && Object.keys(seatSnap.json?.pinOverrides || {}).length === 0
+      && seatSnap.json?.workbook?.active === false
       && seatPostPreset.status === 403
-      && seatPostPin.status === 403,
+      && seatPostPin.status === 403
+      && seatPostWb.status === 403,
     `Blank (${seatLabel}) allowed_entities fails closed to [] (0 entities/stores/presets/pins, 403 writes)`
   );
 }

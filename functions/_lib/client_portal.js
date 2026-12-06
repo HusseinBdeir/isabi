@@ -21,9 +21,17 @@ import {
   verifySeatPin
 } from './security.js';
 
+import {
+  MAX_XLSX_RAW_BYTES,
+  buildSnapshotFromWorkbookSheets,
+  unpackXlsxSheets
+} from './client_workbook.js';
+
 const CLIENT_SESSION_TTL_SEC = 60 * 60 * 24 * 14;
 const MAX_PRESET_JSON_BYTES = 32768;
 const MAX_PRESETS_PER_TENANT = 50;
+const MAX_WORKBOOK_JSON_BYTES = 8912896;
+const MAX_D1_INLINE_SNAPSHOT_BYTES = 750000;
 const WRITE_CLIENT_ROLES = /^(platform\s+owner|owner|executive|controller|admin|supervisor)$/i;
 
 const APP_SHELL_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com; media-src 'self' data: blob: mediastream:; connect-src 'self' data: blob: https://nominatim.openstreetmap.org https://router.project-osrm.org https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
@@ -453,6 +461,9 @@ function scopeClientSnapshotForAccess(doc, allowedEntities) {
     } else if (v && typeof v === 'object') {
       if (sharedMetaObjects.has(k)) {
         out[k] = v;
+      } else if (k === 'diagnosticHeadline') {
+        const scopedAsOf = computeScopedAsOfDate(doc, allowedEntities);
+        out[k] = scopedAsOf ? { as_of: scopedAsOf } : null;
       } else if (Object.prototype.hasOwnProperty.call(v, 'entity_key')) {
         out[k] = allowedSet.has(String(v.entity_key || '').trim()) ? v : null;
       } else {
@@ -463,6 +474,55 @@ function scopeClientSnapshotForAccess(doc, allowedEntities) {
     }
   }
   return out;
+}
+
+function computeScopedAsOfDate(doc, allowedEntities) {
+  if (!doc || typeof doc !== 'object') return '';
+  const allowAll = Array.isArray(allowedEntities) && allowedEntities.includes('*');
+  const allowedSet = new Set(Array.isArray(allowedEntities) ? allowedEntities : []);
+  if (!allowAll && !allowedSet.size) return '';
+  const summaryRows = Array.isArray(doc.entityMonthlySummary) ? doc.entityMonthlySummary : [];
+  let maxPer = '';
+  for (const r of summaryRows) {
+    if (!r || r.is_ytd_rollup) continue;
+    const ek = String(r.entity_key || '').trim();
+    if (!allowAll && !allowedSet.has(ek)) continue;
+    const per = String(r.period || '').trim();
+    if (/^\d{4}-\d{2}$/.test(per) && per > maxPer) maxPer = per;
+  }
+  if (!maxPer) {
+    return (allowAll && doc.diagnosticHeadline && doc.diagnosticHeadline.as_of) ? String(doc.diagnosticHeadline.as_of) : '';
+  }
+  const yr = Number(maxPer.slice(0, 4));
+  const mo = Number(maxPer.slice(5, 7));
+  if (!Number.isFinite(yr) || !Number.isFinite(mo) || mo < 1 || mo > 12) return '';
+  const lastDay = new Date(Date.UTC(yr, mo, 0));
+  return lastDay.toISOString().slice(0, 10);
+}
+
+function scopeWorkbookMetaForAccess(wbMeta, doc, allowedEntities) {
+  const hasAnyScope = Array.isArray(allowedEntities) && allowedEntities.length > 0;
+  if (!hasAnyScope) return { active: false };
+  const allowAll = allowedEntities.includes('*');
+  if (allowAll) return wbMeta || { active: false };
+  const allowedSet = new Set(allowedEntities);
+  const scopedAsOf = computeScopedAsOfDate(doc, allowedEntities) || String((wbMeta && wbMeta.asOf) || '');
+  const countEnt = (arr) => (Array.isArray(arr) ? arr.filter(r => r && allowedSet.has(String(r.entity_key || '').trim())).length : 0);
+  const scopedCounts = doc ? {
+    stores: countEnt(doc.stores),
+    monthlyStorePnl: countEnt(doc.monthlyStorePnl),
+    entityMonthlySummary: countEnt(doc.entityMonthlySummary),
+    aboveStoreMonthly: countEnt(doc.aboveStoreMonthly),
+    channelMixMonthly: countEnt(doc.channelMixMonthly),
+    channelPnlSummaries: countEnt(doc.channelPnlSummaries),
+    storeBreakeven: countEnt(doc.storeBreakeven),
+    payrollRosters: countEnt(doc.payrollRosters),
+  } : {};
+  return {
+    active: Boolean(wbMeta && wbMeta.active),
+    asOf: scopedAsOf,
+    rowCounts: scopedCounts,
+  };
 }
 
 async function sha256Hex(str) {
@@ -592,7 +652,7 @@ async function handleClientLogout(request, env, tenantSlug, url) {
   });
 }
 
-async function loadTenantSnapshotRaw(env, tenantSlug) {
+async function loadTenantBaselineSeed(env, tenantSlug) {
   let tenantRow = null;
   if (env && env.DB) {
     tenantRow = await env.DB.prepare('SELECT tenant_slug, r2_key, sha256, updated_at FROM client_tenants WHERE tenant_slug = ?1 LIMIT 1')
@@ -640,6 +700,72 @@ async function loadTenantSnapshotRaw(env, tenantSlug) {
   }
   const sha = (tenantRow && tenantRow.sha256) ? String(tenantRow.sha256) : await sha256Hex(rawText);
   return { doc: parsed, sha };
+}
+
+async function loadTenantSnapshotRaw(env, tenantSlug) {
+  const base = await loadTenantBaselineSeed(env, tenantSlug);
+  if (!base) return null;
+
+  let wbRow = null;
+  if (env && env.DB) {
+    wbRow = await env.DB.prepare(
+      'SELECT file_name, r2_snapshot_key, r2_xlsx_key, snapshot_json, sha256, row_counts_json, as_of, uploaded_by, uploaded_at FROM client_workbooks WHERE tenant_slug = ?1 LIMIT 1'
+    ).bind(tenantSlug).first().catch(() => null);
+  }
+  if (wbRow) {
+    let wbText = null;
+    if (env && env.BUCKET && wbRow.r2_snapshot_key) {
+      try {
+        const obj = await env.BUCKET.get(String(wbRow.r2_snapshot_key));
+        if (obj) wbText = await obj.text();
+      } catch (_) {}
+    }
+    if (!wbText && wbRow.snapshot_json) {
+      wbText = String(wbRow.snapshot_json);
+    }
+    if (wbText) {
+      try {
+        const wbDoc = JSON.parse(wbText);
+        if (
+          wbDoc &&
+          typeof wbDoc === 'object' &&
+          wbDoc.accountType === 'client' &&
+          String(wbDoc.tenantSlug || '').toLowerCase() === tenantSlug &&
+          wbDoc.isolatedFromOwnerApp === true
+        ) {
+          let rowCounts = {};
+          try { rowCounts = JSON.parse(String(wbRow.row_counts_json || '{}')); } catch (_) { rowCounts = {}; }
+          const wbSha = wbRow.sha256 ? String(wbRow.sha256) : await sha256Hex(wbText);
+          return {
+            doc: wbDoc,
+            sha: wbSha,
+            baseDoc: base.doc,
+            baseSha: base.sha,
+            workbookMeta: {
+              active: true,
+              fileName: String(wbRow.file_name || ''),
+              sha256: wbSha,
+              asOf: String(wbRow.as_of || (wbDoc.diagnosticHeadline && wbDoc.diagnosticHeadline.as_of) || ''),
+              uploadedBy: String(wbRow.uploaded_by || ''),
+              uploadedAt: String(wbRow.uploaded_at || ''),
+              rowCounts,
+            },
+          };
+        }
+      } catch (_) {}
+    }
+  }
+
+  return {
+    doc: base.doc,
+    sha: base.sha,
+    baseDoc: base.doc,
+    baseSha: base.sha,
+    workbookMeta: {
+      active: false,
+      asOf: (base.doc.diagnosticHeadline && base.doc.diagnosticHeadline.as_of) || '',
+    },
+  };
 }
 
 async function listTenantPresets(env, tenantSlug, allowedEntities = []) {
@@ -737,6 +863,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     snapshot: scopedDoc,
     presets,
     pinOverrides,
+    workbook: scopeWorkbookMetaForAccess(loaded.workbookMeta, loaded.doc, access.allowedEntities),
     etag
   }, 200, {
     ETag: etag,
@@ -927,7 +1054,171 @@ async function handleClientPins(request, env, tenantSlug, access, body, parseErr
   return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
 }
 
-export async function handleClientPortalApi(request, env, parts, url, ownerSession, _rawBytes, body, parseError) {
+function decodeWorkbookBase64(rawStr) {
+  let b64 = String(rawStr || '').trim();
+  const commaIdx = b64.indexOf(',');
+  if (/^data:/i.test(b64) && commaIdx > 0) {
+    b64 = b64.slice(commaIdx + 1).trim();
+  }
+  if (!b64) return { ok: false, status: 400, error: 'Workbook payload is empty.' };
+  const approxBytes = Math.floor((b64.length * 3) / 4);
+  if (approxBytes > MAX_XLSX_RAW_BYTES + 256) {
+    return { ok: false, status: 413, error: 'Workbook exceeds 6 MB upload limit.' };
+  }
+  try {
+    const bin = atob(b64);
+    if (bin.length > MAX_XLSX_RAW_BYTES) {
+      return { ok: false, status: 413, error: 'Workbook exceeds 6 MB upload limit.' };
+    }
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return { ok: true, bytes };
+  } catch (_) {
+    return { ok: false, status: 400, error: 'Invalid base64 workbook encoding.' };
+  }
+}
+
+async function handleClientWorkbook(request, env, tenantSlug, access, rawBytes, body, parseError) {
+  const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
+  if (!loaded) {
+    return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
+  }
+  const hasAnyScope = Array.isArray(access.allowedEntities) && access.allowedEntities.length > 0;
+  if (request.method === 'GET') {
+    return jsonResponse({
+      ok: true,
+      tenantSlug,
+      workbook: scopeWorkbookMetaForAccess(loaded.workbookMeta, loaded.doc, access.allowedEntities),
+    });
+  }
+  if (!access.canWritePresets || !hasAnyScope) {
+    return jsonResponse({ ok: false, error: 'Read-only client seat cannot modify workspace workbooks.' }, 403);
+  }
+  if (request.method === 'POST') {
+    if (rawBytes > MAX_WORKBOOK_JSON_BYTES) {
+      return jsonResponse({ ok: false, error: 'Workbook upload request exceeds 8.5 MB limit.' }, 413);
+    }
+    if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+      return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+    }
+    const rawName = String(body.fileName || '').replace(/.*[/\\]/, '').trim().slice(0, 140);
+    if (!rawName || !/\.xlsx$/i.test(rawName)) {
+      return jsonResponse({ ok: false, error: 'Please select a valid .xlsx workbook file.' }, 400);
+    }
+    const decoded = decodeWorkbookBase64(body.xlsxBase64);
+    if (!decoded.ok) {
+      return jsonResponse({ ok: false, error: decoded.error }, decoded.status || 400);
+    }
+    const unpacked = await unpackXlsxSheets(decoded.bytes);
+    if (!unpacked.ok) {
+      return jsonResponse({ ok: false, code: unpacked.code, error: unpacked.error }, unpacked.status || 422);
+    }
+    const built = buildSnapshotFromWorkbookSheets(unpacked.sheets, loaded.baseDoc, loaded.doc, access.allowedEntities);
+    if (!built.ok) {
+      return jsonResponse({ ok: false, code: built.code, error: built.error }, built.status || 422);
+    }
+    if (body.dryRun === true) {
+      return jsonResponse({
+        ok: true,
+        dryRun: true,
+        tenantSlug,
+        fileName: rawName,
+        summary: built.summary,
+      });
+    }
+
+    const snapText = JSON.stringify(built.doc);
+    const snapSha = await sha256Hex(snapText);
+    const sha10 = snapSha.slice(0, 10);
+    const r2SnapKey = `clients/${tenantSlug}/uploaded.${sha10}.json`;
+    const r2XlsxKey = `clients/${tenantSlug}/workbook.${sha10}.xlsx`;
+    const inlineSnap = new TextEncoder().encode(snapText).length <= MAX_D1_INLINE_SNAPSHOT_BYTES ? snapText : '';
+    if (!inlineSnap && !(env && env.BUCKET)) {
+      return jsonResponse({ ok: false, error: 'Object storage unavailable for large workbook snapshot.' }, 503);
+    }
+
+    const prevRow = await env.DB.prepare(
+      'SELECT r2_snapshot_key, r2_xlsx_key FROM client_workbooks WHERE tenant_slug = ?1 LIMIT 1'
+    ).bind(tenantSlug).first().catch(() => null);
+
+    if (env && env.BUCKET) {
+      await env.BUCKET.put(r2SnapKey, snapText);
+      await env.BUCKET.put(r2XlsxKey, decoded.bytes);
+    }
+
+    const nowIso = new Date().toISOString();
+    const rowCountsJson = JSON.stringify(built.summary.rowCounts || {});
+    const uploadedBy = String(access.email || access.userId || '');
+    await env.DB.prepare(
+      `INSERT INTO client_workbooks (tenant_slug, file_name, r2_snapshot_key, r2_xlsx_key, snapshot_json, sha256, row_counts_json, as_of, uploaded_by, uploaded_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+       ON CONFLICT(tenant_slug) DO UPDATE SET
+         file_name = excluded.file_name,
+         r2_snapshot_key = excluded.r2_snapshot_key,
+         r2_xlsx_key = excluded.r2_xlsx_key,
+         snapshot_json = excluded.snapshot_json,
+         sha256 = excluded.sha256,
+         row_counts_json = excluded.row_counts_json,
+         as_of = excluded.as_of,
+         uploaded_by = excluded.uploaded_by,
+         uploaded_at = excluded.uploaded_at`
+    ).bind(
+      tenantSlug,
+      rawName,
+      r2SnapKey,
+      r2XlsxKey,
+      inlineSnap,
+      snapSha,
+      rowCountsJson,
+      String(built.summary.asOf || ''),
+      uploadedBy,
+      nowIso
+    ).run();
+
+    if (env && env.BUCKET && typeof env.BUCKET.delete === 'function' && prevRow) {
+      for (const oldKey of [prevRow.r2_snapshot_key, prevRow.r2_xlsx_key]) {
+        if (oldKey && oldKey !== r2SnapKey && oldKey !== r2XlsxKey) {
+          await env.BUCKET.delete(String(oldKey)).catch(() => {});
+        }
+      }
+    }
+
+    return jsonResponse({
+      ok: true,
+      tenantSlug,
+      workbook: {
+        active: true,
+        fileName: rawName,
+        sha256: snapSha,
+        asOf: String(built.summary.asOf || ''),
+        uploadedBy,
+        uploadedAt: nowIso,
+        rowCounts: built.summary.rowCounts || {},
+      },
+      summary: built.summary,
+    });
+  }
+  if (request.method === 'DELETE') {
+    if (!Array.isArray(access.allowedEntities) || !access.allowedEntities.includes('*')) {
+      return jsonResponse({ ok: false, error: 'Restoring baseline workbook requires full workspace scope.' }, 403);
+    }
+    const prevRow = await env.DB.prepare(
+      'SELECT r2_snapshot_key, r2_xlsx_key FROM client_workbooks WHERE tenant_slug = ?1 LIMIT 1'
+    ).bind(tenantSlug).first().catch(() => null);
+    await env.DB.prepare('DELETE FROM client_workbooks WHERE tenant_slug = ?1').bind(tenantSlug).run();
+    if (env && env.BUCKET && typeof env.BUCKET.delete === 'function' && prevRow) {
+      for (const oldKey of [prevRow.r2_snapshot_key, prevRow.r2_xlsx_key]) {
+        if (oldKey) await env.BUCKET.delete(String(oldKey)).catch(() => {});
+      }
+    }
+    return jsonResponse({ ok: true, tenantSlug, restoredBaseline: true });
+  }
+  return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
+}
+
+export async function handleClientPortalApi(request, env, parts, url, ownerSession, rawBytes, body, parseError) {
   // Expected path under /app/api: /client/:tenantSlug/...
   if (!Array.isArray(parts) || parts.length < 3 || parts[0] !== 'client') {
     return jsonResponse({ ok: false, error: 'Not found' }, 404);
@@ -971,6 +1262,9 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
   }
   if (action === 'pins') {
     return handleClientPins(request, env, tenantSlug, access, body, parseError, url);
+  }
+  if (action === 'workbook') {
+    return handleClientWorkbook(request, env, tenantSlug, access, rawBytes, body, parseError);
   }
 
   return jsonResponse({ ok: false, error: 'Not found' }, 404);

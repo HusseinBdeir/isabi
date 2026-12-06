@@ -85,7 +85,7 @@ try:
     ok("kiosk_totp is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp" in schema_cols and "kiosk_totp" in RUNTIME)
     ok("kiosk_totp_audit is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp_audit" in schema_cols and "kiosk_totp_audit" in RUNTIME)
     ok("statutory_filing_seals is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "statutory_filing_seals" in schema_cols and "statutory_filing_seals" in RUNTIME)
-    client_tables = ("client_tenants", "client_users", "client_sessions", "client_presets", "client_store_pins", "client_invoices", "client_payments")
+    client_tables = ("client_tenants", "client_users", "client_sessions", "client_presets", "client_store_pins", "client_invoices", "client_payments", "client_workbooks")
     for ct in client_tables:
         ok(f"{ct} is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", ct in schema_cols and ct in RUNTIME)
     ok("release_data_only.EDGE_OWNED covers all EDGE_RUNTIME_TABLES incl. geo, passkey, totp, statutory seal & client portal tables", set(rdo.EDGE_OWNED) >= set(eds.EDGE_RUNTIME_TABLES) and {"geo_audit_log", "geo_gate_suggestions", "user_passkeys", "passkey_challenges", "user_totp", "user_totp_push", "user_totp_challenges", "user_totp_push_nonces", "kiosk_totp", "kiosk_totp_audit", "statutory_filing_seals", *client_tables} <= set(rdo.EDGE_OWNED))
@@ -111,6 +111,7 @@ try:
     conn.execute("CREATE TABLE client_store_pins (tenant_slug TEXT NOT NULL, site_id TEXT NOT NULL, lat REAL NOT NULL DEFAULT 0, lng REAL NOT NULL DEFAULT 0, PRIMARY KEY (tenant_slug, site_id))")
     conn.execute("CREATE TABLE client_invoices (id TEXT PRIMARY KEY, invoice_number TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'sent')")
     conn.execute("CREATE TABLE client_payments (id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending_verification')")
+    conn.execute("CREATE TABLE client_workbooks (tenant_slug TEXT PRIMARY KEY, file_name TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL DEFAULT '')")
     conn.execute("INSERT INTO customers VALUES ('c-local-1', 'Acme')")
     conn.execute("INSERT INTO push_subscriptions VALUES ('ps-local-1', 'https://fcm.googleapis.com/fcm/send/local-test', 'u-test')")
     conn.execute("INSERT INTO override_requests VALUES ('ovr-1-deadbeef', 'pending', 'u-test')")
@@ -131,6 +132,7 @@ try:
     conn.execute("INSERT INTO client_store_pins VALUES ('tenant_alpha', 'tenant_alpha_s1', 29.3, 48.0)")
     conn.execute("INSERT INTO client_invoices VALUES ('inv-local-1', 'ISB-2026-0001', 'sent')")
     conn.execute("INSERT INTO client_payments VALUES ('pay-local-1', 'inv-local-1', 'pending_verification')")
+    conn.execute("INSERT INTO client_workbooks VALUES ('tenant_alpha', 'alpha_source.xlsx', 'abc123')")
     conn.commit()
     conn.close()
 
@@ -150,6 +152,7 @@ try:
     prev[eds.encode_row_key("kiosk_totp", ("launa", "pos", "sup1"))] = "0" * 64
     prev[eds.encode_row_key("client_presets", ("tenant_alpha", "cp-live-1"))] = "0" * 64
     prev[eds.encode_row_key("client_store_pins", ("tenant_alpha", "tenant_alpha_s1"))] = "0" * 64
+    prev[eds.encode_row_key("client_workbooks", ("tenant_alpha",))] = "0" * 64
     man.write_text(json.dumps({"row_hashes": prev}), encoding="utf-8")
     files_d, meta_d = eds.export_all(delta=True, offline=False, manifest_path=man, db_path=dbp,
                                      out_dir=tmp / "delta", include_snapshot=False)
