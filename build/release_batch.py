@@ -4716,6 +4716,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     _validate_entry_log_anchors(summary, log_note, cwd=cwd, app=app, parts=parts)
     if app is None:
         app = app_root(cwd)
+    RL._fetch_main(cwd)   # the owner's levels switch is read from isabi origin/main, also for an app-only change
     # The number this change would ship as alone: its level (--change, else its commits) above the floor.
     if str(change or "").strip():
         try:
@@ -5734,7 +5735,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     env = _lead_env(str(batch.get("holder") or holder or ""))
     if batch.get("minShellKept"):   # the batch kept MIN_SYNC_SHELL_VER uncounted: sync_app.py notes it, never stops on it
         env[MIN_SHELL_KEPT_ENV] = str(batch["minShellKept"])
-    say(f"[lead] batch {name}:{len(ids)} change{'s' if len(ids) != 1 else ''}, {len(units)} steps"
+    say(f"[lead] batch {name}: {len(ids)} change{'s' if len(ids) != 1 else ''}, {len(units)} steps"
         + (f" ({len(st['done'])} done earlier)" if st["done"] else "") + f"; logs in {logs}")
     if batch.get("levelWhy"):
         say(f"[lead] version level: {batch['levelWhy']}")
