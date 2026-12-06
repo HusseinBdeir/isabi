@@ -125,16 +125,17 @@ def kind_of_commit(subject: str, body: str = "") -> tuple[str, bool]:
     m = _CC_RE.match(s)
     if not m:
         return "fix", False
+    t = m.group("type").lower()
+    known = t == "feat" or t in FIX_TYPES or t in NONE_TYPES
+    if not known:   # "Hotfix!: x", "WIP!: x": not a type listed here, so fix by default, never a 20.0.0 by accident
+        return "fix", False
     if m.group("bang"):
         return "breaking", True
-    t = m.group("type").lower()
     if t == "feat":
         return "feat", True
     if t in FIX_TYPES:
         return "fix", True
-    if t in NONE_TYPES:
-        return "none", True
-    return "fix", False
+    return "none", True
 
 
 def kind_of_commits(commits: list[tuple[str, str]]) -> dict:

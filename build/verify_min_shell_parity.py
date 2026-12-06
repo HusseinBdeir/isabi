@@ -234,6 +234,18 @@ with tempfile.TemporaryDirectory(prefix="min_shell_parity_") as _tmp_dir:
           SA.verify_min_sync_shell_parity("20.0.0", a_l, s_l, history=hist), "19.6.430")
     raises("16 releases behind across the boundary stops sync",
            lambda: SA.verify_min_sync_shell_parity("19.7.0", a_l, s_l, history=hist + [f"19.6.{p}" for p in range(445, 440, -1)]))
+    kept_buf = io.StringIO()
+    os.environ[SA.MIN_SHELL_KEPT_ENV] = "19.6.425@19.7.0"
+    try:
+        with contextlib.redirect_stdout(kept_buf):
+            got_kept = SA.verify_min_sync_shell_parity("19.7.0", a_ok, s_ok, history=hist)
+        os.environ[SA.MIN_SHELL_KEPT_ENV] = "19.6.425@19.7.1"
+        raises("ISABI_MIN_SHELL_KEPT counts only for that exact floor and shell",
+               lambda: SA.verify_min_sync_shell_parity("19.7.0", a_ok, s_ok, history=hist))
+    finally:
+        os.environ.pop(SA.MIN_SHELL_KEPT_ENV, None)
+    check("a floor the release kept uncounted (ISABI_MIN_SHELL_KEPT from release_batch.py) is a NOTE, never a stop",
+          (got_kept, "the release kept it" in kept_buf.getvalue()), ("19.6.425", True))
     note_buf = io.StringIO()
     with contextlib.redirect_stdout(note_buf):
         got_none = SA.verify_min_sync_shell_parity("19.7.0", a_l, s_l, read_history=False)

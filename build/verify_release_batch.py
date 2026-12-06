@@ -193,8 +193,10 @@ def is_ancestor(repo: pathlib.Path, sha: str, ref: str = "HEAD") -> bool:
 
 def main() -> int:  # noqa: PLR0915
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-release-batch-"))
-    saved = {k: os.environ.get(k) for k in ("ISABI_RELEASE_LOCK", NOW, LIVE, RB.NO_KEEPALIVE_ENV, RB.RELEASE_LOG_ENV, *IDENT)}
+    saved = {k: os.environ.get(k) for k in ("ISABI_RELEASE_LOCK", NOW, LIVE, RB.NO_KEEPALIVE_ENV, RB.RELEASE_LOG_ENV,
+                                            RB.LEVELS_ENV, *IDENT)}
     os.environ.pop("ISABI_RELEASE_LOCK", None)
+    os.environ.pop(RB.LEVELS_ENV, None)   # version levels: off unless a check turns them on (18v)
     os.environ[RB.NO_KEEPALIVE_ENV] = "1"
     os.environ.update(IDENT)
     os.environ[LIVE] = "19.6.100"
@@ -1001,14 +1003,20 @@ def main() -> int:  # noqa: PLR0915
         check("cannot read the live shell version" in raises(RB.batch_version, A, appA)[1], "no version is chosen when live cannot be read")
         os.environ[LIVE] = "19.6.250"
         check(RB.batch_version(A, appA) == "19.6.251", "a live shell ahead of main sets the floor")
-        check(RB.batch_version(A, appA, level="fix") == "19.6.251" and RB.batch_version(A, appA, level="feat") == "19.7.0"
-              and RB.batch_version(A, appA, level="breaking") == "20.0.0",
-              "levels: fix = 19.6.251, feat = 19.7.0, breaking = 20.0.0 above the floor 19.6.250")
-        low_k, low_m = raises(RB.batch_version, A, appA, "19.6.251", level="feat")
-        check(low_k == "BatchError" and "lower than these changes need" in low_m and "19.7.0" in low_m
-              and RB.batch_version(A, appA, "19.7.3", level="feat") == "19.7.3"
-              and "lower than" in raises(RB.batch_version, A, appA, "19.9.0", level="breaking")[1],
-              "--version lower than the level the changes need is refused (a feat never ships as 19.6.251); at or above it is kept")
+        check(RB.batch_version(A, appA, level="feat") == "19.6.251" and RB._levels_on(A) == (False, f"{RB.LEVELS_FILE} on origin/main"),
+              "version levels are off until the owner's switch is on origin/main: a feat still moves the last place")
+        os.environ[RB.LEVELS_ENV] = "on"
+        try:
+            check(RB.batch_version(A, appA, level="fix") == "19.6.251" and RB.batch_version(A, appA, level="feat") == "19.7.0"
+                  and RB.batch_version(A, appA, level="breaking") == "20.0.0",
+                  "levels: fix = 19.6.251, feat = 19.7.0, breaking = 20.0.0 above the floor 19.6.250")
+            low_k, low_m = raises(RB.batch_version, A, appA, "19.6.251", level="feat")
+            check(low_k == "BatchError" and "lower than these changes need" in low_m and "19.7.0" in low_m
+                  and RB.batch_version(A, appA, "19.7.3", level="feat") == "19.7.3"
+                  and "lower than" in raises(RB.batch_version, A, appA, "19.9.0", level="breaking")[1],
+                  "--version lower than the level the changes need is refused (a feat never ships as 19.6.251); at or above it is kept")
+        finally:
+            os.environ.pop(RB.LEVELS_ENV, None)
         check(RB.restamp(SW.encode(), "19.6.100") == SW.encode() and RB.restamp(INDEX.encode(), "20.0.1").count(b"20.0.1") == 3,
               "restamping to the same version changes nothing; every stamp follows a new one")
 
@@ -1444,7 +1452,8 @@ def main() -> int:  # noqa: PLR0915
               and all(SVm.kind_of_commit(f"{t}: x") == ("fix", True)
                       for t in ("perf", "style", "refactor", "i18n", "a11y", "security", "revert", "chore"))
               and all(SVm.kind_of_commit(f"{t}: x") == ("none", True) for t in ("test", "tests", "docs", "ci", "build"))
-              and SVm.kind_of_commit('Revert "feat: x"') == ("fix", True),
+              and SVm.kind_of_commit('Revert "feat: x"') == ("fix", True)
+              and SVm.kind_of_commit("Hotfix!: x") == ("fix", False) and SVm.kind_of_commit("WIP!: x") == ("fix", False),
               "Conventional Commit subjects map to kinds: type! or a BREAKING CHANGE line = breaking, feat = feat, "
               "fix/perf/style/refactor/i18n/a11y/security/revert/chore = fix, test/docs/ci/build = none")
         mix = SVm.kind_of_commits([("tweak the totals", ""), ("docs: readme", ""), ("feat: new tab", ""), ("fix: a", "")])
@@ -1508,6 +1517,7 @@ def main() -> int:  # noqa: PLR0915
         LA = session(lv_tmp, "LA")
         lappA = LA.parent / "isabi-app"
         os.environ[LIVE] = "19.6.530"
+        os.environ[RB.LEVELS_ENV] = "on"   # the owner's switch, for one command (its own case is at the end of 18v)
         check(SVm.shipped_versions(LA, "origin/main") == [f"19.6.{p}" for p in range(530, 511, -1)]
               and SVm.shipped_versions(LA, "origin/nope") is None,
               "the shipped versions are read from isabi origin/main (app/sw.js history: distinct, newest first); none when unreadable")
@@ -1543,10 +1553,13 @@ def main() -> int:  # noqa: PLR0915
               "on one line the window reads the history too: 17 releases behind, advanced to 19.6.521")
         quiet(RB.abort, LA)
 
-        # a feat joins: --version below its level is refused, at or above it is kept, and the mixed batch is 19.7.0
+        # a feat joins: --version below its level is refused, at or above it is kept, and the mixed batch is 19.7.0.
+        # Its entry loses its recorded kind first, as an entry joined by tooling from before levels has none.
         lv_change("wt/lv_feat", "feat(reports): new cash report tab")
         tick()
         eFeat = quiet(RB.join, LA, holder="sess LA", summary="lv feat", app_branch="wt/lv_feat")
+        quiet(RB._set_fields, LA, eFeat["id"], {"change": None})
+        check("change" not in entry(LA, eFeat["id"]), "an entry from older tooling carries no kind")
         tick()
         k_low, m_low = raises(RB.take, LA, holder="sess LA", version="19.6.531")
         check(k_low == "BatchError" and "lower than these changes need" in m_low and "19.7.0" in m_low
@@ -1563,12 +1576,27 @@ def main() -> int:  # noqa: PLR0915
         bL2 = quiet(RB.take, LA, holder="sess LA")
         check(bL2["shell"] == "19.7.0" and bL2["level"] == "feat" and bL2["levelWhy"].startswith("minor (feat): ")
               and eFeat["id"] in bL2["levelWhy"] and "the other 2: fix" in bL2["levelWhy"] and stamps(lappA) == {"19.7.0"}
+              and 'from commit "feat(reports): new cash report tab"' in bL2["levelWhy"]
               and RL.read_remote_lock(LA)[1].get("version") == "v19.7.0"
               and all((entry(LA, x["id"]).get("batch") or {}).get("version") == "19.7.0" for x in (eFix, eOdd, eFeat)),
-              "feat batch = 19.7.0: a mixed batch takes the highest kind, says which change set it, and marks each change with it")
+              "feat batch = 19.7.0: a mixed batch takes the highest kind (read from the commits of an entry that has none "
+              "recorded), says which change set it, and marks each change with it")
         check(RB._read_min_sync_shell_pair(LA, lappA) == ("19.6.521", "19.6.521")
               and any("advanced MIN_SYNC_SHELL_VER 19.6.514 -> 19.6.521" in n for n in bL2["notes"]),
               "MIN_SYNC across 19.6.x -> 19.7.0: 17 releases behind, the floor advances across the boundary to 19.6.521")
+        # A batch file written by tooling from before levels has no plan: a drop keeps its number, as before.
+        bf = RB._local_json(LA, RB.BATCH_FILE)
+        bf.pop("plan", None)
+        RB._write_local_json(LA, RB.BATCH_FILE, bf)
+        bL2p = quiet(RB.drop, LA, eOdd["id"], reason="lv odd failed", reset=True)
+        check(bL2p["version"] == "19.7.0" and bL2p["shell"] == "19.7.0" and bL2p.get("level") == "feat" and "plan" not in bL2p
+              and [e["id"] for e in bL2p["entries"]] == [eFix["id"], eFeat["id"]] and stamps(lappA) == {"19.7.0"},
+              "a batch file with no plan (older tooling) keeps its number through a drop; the level is still recorded")
+        quiet(RB.abort, LA)
+        tick()
+        bL2 = quiet(RB.take, LA, holder="sess LA")
+        check(bL2["shell"] == "19.7.0" and [e["id"] for e in bL2["entries"]] == [eFix["id"], eFeat["id"]],
+              "taken again (the change left out stays out): 19.7.0")
         bL2d = quiet(RB.drop, LA, eFeat["id"], reason="lv feat failed", reset=True)
         check(bL2d["shell"] == "19.6.531" and bL2d["level"] == "fix" and stamps(lappA) == {"19.6.531"}
               and RL.read_remote_lock(LA)[1].get("version") == "v19.6.531",
@@ -1605,7 +1633,53 @@ def main() -> int:  # noqa: PLR0915
               and entry(LA, eBrk["id"]).get("change") == {"kind": "feat", "from": "declared"}
               and "--change" in raises(RB.join, LA, holder="sess LA", summary="x", app_branch="wt/lv_brk", change="huge")[1],
               "joining again with another --change keeps the place and updates the kind; an unknown kind is refused")
+
+        # The owner's switch: with no ISABI_VERSION_LEVELS and no build/version_levels.json on origin/main, a feat batch
+        # still moves the last place (tooling from before levels refuses a floor on another line) and says what it
+        # would have been; the switch committed to main turns levels on for every leader.
+        os.environ.pop(RB.LEVELS_ENV, None)
+        tick()
+        bOff = quiet(RB.take, LA, holder="sess LA")
+        check(bOff["shell"] == "19.6.531" and bOff["level"] == "fix" and bOff.get("levelWanted") == "feat"
+              and bOff["levelWhy"].startswith("patch (fix): version levels are off") and "would ship as minor" in bOff["levelWhy"],
+              "levels off (no switch on origin/main): a feat batch ships as 19.6.531 and says it would have been a minor")
+        quiet(RB.abort, LA)
+        put(lv_seed / RB.LEVELS_FILE, '{"levels": "on"}\n')
+        git(lv_seed, "add", "-A")
+        git(lv_seed, "commit", "-q", "-m", "chore: version levels on")
+        git(lv_seed, "push", "-q", "origin", "HEAD:main")
+        tick()
+        bOn = quiet(RB.take, LA, holder="sess LA")
+        check(bOn["shell"] == "19.7.0" and bOn["level"] == "feat" and not bOn.get("levelWanted")
+              and (bOn.get("plan") or {}).get("levelsFrom") == f"{RB.LEVELS_FILE} on origin/main",
+              "the switch on origin/main turns levels on: the same batch is 19.7.0")
+        quiet(RB.abort, LA)
         quiet(RB.leave, LA, eBrk["id"])
+
+        # A breaking change that raises the floor to its own new MAJOR (old shells refused) merges: it is checked
+        # against the number the pool's kinds point to (20.0.0), not against 19.6.531.
+        git(lappA, "fetch", "-q", "origin")
+        git(lappA, "checkout", "-q", "-B", "wt/lv_cut", "origin/main")
+        put(lappA / "server.py", 'MIN_SYNC_SHELL_VER = "20.0.0"\n')
+        git(lappA, "add", "-A")
+        git(lappA, "commit", "-q", "-m", "feat!: shells before 20.0.0 are refused")
+        git(lappA, "push", "-q", "-f", "origin", "wt/lv_cut")
+        git(LA, "fetch", "-q", "origin")
+        git(LA, "checkout", "-q", "-B", "wt/lv_cut-site", "origin/main")
+        put(LA / "functions" / "_lib" / "d1_store.js", "export const MIN_SYNC_SHELL_VER = '20.0.0';\n")
+        git(LA, "add", "-A")
+        git(LA, "commit", "-q", "-m", "feat!: shells before 20.0.0 are refused")
+        git(LA, "push", "-q", "-f", "origin", "wt/lv_cut-site")
+        tick()
+        eCut = quiet(RB.join, LA, holder="sess LA", summary="lv cut", app_branch="wt/lv_cut", site_branch="wt/lv_cut-site")
+        tick()
+        bCut = quiet(RB.take, LA, holder="sess LA")
+        check((entry(LA, eCut["id"]).get("change") or {}).get("kind") == "breaking" and bCut["shell"] == "20.0.0"
+              and [e["id"] for e in bCut["entries"]] == [eCut["id"]] and not bCut["left_out"]
+              and RB._read_min_sync_shell_pair(LA, lappA) == ("20.0.0", "20.0.0"),
+              "a breaking change (feat!) that raises MIN_SYNC_SHELL_VER to 20.0.0 merges and ships as 20.0.0")
+        quiet(RB.abort, LA)
+        quiet(RB.leave, LA, eCut["id"])
         os.environ[LIVE] = "19.6.103"
 
         # 19. --gate validation at join/ship time (no queue/lock side effects on bad gates)

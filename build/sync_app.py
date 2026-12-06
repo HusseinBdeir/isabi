@@ -1324,6 +1324,7 @@ def verify_seed_manifest_parity(
 MAX_MIN_SHELL_LAG = 15
 _PLAIN_SHELL_VER_RE = re.compile(r"^\d{1,4}(?:\.\d{1,6}){0,3}$")
 _READ_SHELL_HISTORY = [True]   # print_dry_run_plan turns it off: a dry run starts no git process
+MIN_SHELL_KEPT_ENV = "ISABI_MIN_SHELL_KEPT"   # "<floor>@<shell>" set by release_batch.py lead / preflight only
 
 
 def verify_min_sync_shell_parity(
@@ -1403,7 +1404,12 @@ def verify_min_sync_shell_parity(
     else:
         hist_src = None
     win = SV.min_shell_window(d1_ver, sw_ver.strip(), hist_src, max_lag=max_lag)
-    if win.get("advance"):
+    if win.get("advance") and os.environ.get(MIN_SHELL_KEPT_ENV, "").strip() == f"{d1_ver}@{sw_ver.strip()}":
+        # The release that built this bundle could not count these releases and kept the floor (release_batch.py
+        # _ensure_min_sync_shell_window): a floor left behind is never a reason to stop that release.
+        print(f"NOTE: MIN_SYNC_SHELL_VER={d1_ver} lags {win['lag']} releases behind sw.js={sw_ver} (max {max_lag}), but "
+              f"the release kept it ({MIN_SHELL_KEPT_ENV}): the next release advances it")
+    elif win.get("advance"):
         raise SystemExit(
             f"ERROR: MIN_SYNC_SHELL_VER={d1_ver} lags {win['lag']} releases behind sw.js={sw_ver} (max {max_lag}, counted in "
             f"{win.get('how') or 'releases'}); advance MIN_SYNC_SHELL_VER"
