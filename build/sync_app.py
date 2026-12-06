@@ -393,6 +393,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_parity_retry.py", "python"),             # a server error right after a deploy: the live check asks again and runs once more after a wait
     ("isabi-app", "build/verify_speed_verdict.mjs", "node"),         # the speed gate's fail / warn rules and its "nothing on screen changed" skip
     ("isabi-app", "build/verify_public_names.py", "python"),         # no real person's name in public /app/ or isabi files
+    ("isabi-app", "build/verify_trading_import_vat_landed.mjs", "node"),  # Trading 11% Import VAT (4426), Pro-Rata Allocator, RDL/Statutory & RBAC parity
     ("isabi-app", "build/verify_browser_slot.mjs", "node"),          # per-PC single-slot mutex for heavy headless browser suites
     ("isabi-app", "build/verify_mobile_popovers.mjs", "node"),       # mobile/tablet/desktop popover bounds, .geo-place-menu & iOS visualViewport fit
     ("isabi", "build/verify_period_close_routes.py", "python"),      # PERIOD_CLOSE_STUDIO_VIEWS & HOLDING_CLOSE_GATE_VIEWS match verify_live_parity.mjs
