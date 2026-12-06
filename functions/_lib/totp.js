@@ -69,6 +69,10 @@ const TOTP_PUSH_CLOCK_WINDOW_MS = 60 * 1000;
 const TOTP_PUSH_MAX_DEVICES = 5;
 const TOTP_PUSH_MAX_ACTIVE = 3;
 const TOTP_PUSH_COOLDOWN_MS = 3000;
+// Unauthenticated push starts (sign-in, kiosk bootstrap) per client IP, whatever email is typed.
+const TOTP_PUSH_LOGIN_IP_MAX = 60;
+const TOTP_PUSH_KIOSK_IP_MAX = 12;
+const TOTP_PUSH_IP_WINDOW_SEC = 600;
 const AUTH_PUSH_ORIGINS = new Set([
   'https://auth.husseinbdeir.workers.dev',
   'http://127.0.0.1:4318',
@@ -1039,6 +1043,35 @@ export async function verifySupervisorTotpCode(env, codeRaw, nowMs = Date.now())
   return { ok: false, replayed: sawReplay };
 }
 
+// Unauthenticated starts (sign-in, kiosk bootstrap) never answer with a per-seat 429. A seat's
+// open requests are shared by every entry point (email-less sign-in, kiosk bootstrap, typed email),
+// so any per-seat refusal would tell a real seat, and its email, from an unknown one. Instead the
+// oldest open request of the same purpose is retired so at most TOTP_PUSH_MAX_ACTIVE stay open for
+// it, and a start that the old cooldown or cap would have refused is "quiet": its challenge is real
+// and listed in the Bell drawer, but no push is sent. Wrong-number taps stay locked at push_respond.
+// Retiring HIDES a request (is_dummy = 1) rather than expiring it: the Bell stops listing it and
+// push_respond refuses it, while push_poll keeps answering 'pending' until its own expiry, exactly
+// like an untouched request. Expiring it early would let whoever holds its claim secret see the
+// retirement and so learn that a typed email belongs to the same seat.
+async function admitUnauthPushStart(db, subject, purpose, nowMs) {
+  const rows = (await db.prepare(
+    "SELECT challenge_id, purpose, created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND is_dummy = 0 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
+  ).bind(String(subject), nowMs).all()).results || [];
+  const quiet = rows.length >= TOTP_PUSH_MAX_ACTIVE ||
+    (rows.length > 0 && nowMs - Number(rows[0].created_at_ms || 0) < TOTP_PUSH_COOLDOWN_MS);
+  const retire = rows
+    .filter(r => String(r.purpose || '') === purpose)
+    .slice(TOTP_PUSH_MAX_ACTIVE - 1)
+    .map(r => String(r.challenge_id));
+  if (retire.length > 0) {
+    const ph = retire.map((_, i) => `?${i + 2}`).join(',');
+    await db.prepare(
+      `UPDATE user_totp_challenges SET is_dummy = 1 WHERE status = 'pending' AND expires_at_ms > ?1 AND challenge_id IN (${ph})`
+    ).bind(nowMs, ...retire).run();
+  }
+  return { quiet };
+}
+
 export async function createKioskBootstrapPushChallenge(request, env, scope, siteKey, nowMs = Date.now()) {
   if (!env || !env.DB) {
     return { status: 503, body: { ok: false, error: 'Database unavailable.' } };
@@ -1047,26 +1080,32 @@ export async function createKioskBootstrapPushChallenge(request, env, scope, sit
   const cleanScope = scope === 'attendance' ? 'attendance' : 'pos';
   const reqOriginUrl = (() => { try { return new URL(request.url); } catch (_) { return null; } })();
   const selfOrigin = reqOriginUrl ? reqOriginUrl.origin : 'https://isabisystems.com';
+  const ipRl = await checkD1RateLimit(env, `kboot-push:${await hashClientIp(request)}`, TOTP_PUSH_KIOSK_IP_MAX, TOTP_PUSH_IP_WINDOW_SEC);
+  if (!ipRl.allowed) {
+    return {
+      status: 429,
+      headers: { 'Retry-After': '60' },
+      body: { ok: false, rate_limited: true, retry_after_sec: 60, error: 'Too many phone approval requests from this network. Please wait a few minutes.' }
+    };
+  }
   await env.DB.prepare('DELETE FROM user_totp_challenges WHERE expires_at_ms <= ?1').bind(nowMs - 300000).run();
 
+  // Every Authenticator-enrolled seat, push-enabled ones flagged. An approver with a
+  // push-enabled phone is preferred (unchanged); when none has one, the first enrolled
+  // approver still gets a real challenge, which their phone's Bell drawer lists on Refresh.
   const seats = (await env.DB.prepare(
-    `SELECT u.*
+    `SELECT u.*, (SELECT COUNT(*) FROM user_totp_push up WHERE up.user_id = u.id) AS _push_cnt
      FROM users u
      JOIN user_totp ut ON ut.user_id = u.id
-     JOIN user_totp_push up ON up.user_id = u.id
      WHERE COALESCE(u.status, 'Active') != 'Suspended' AND ut.secret_enc != ''
-     GROUP BY u.id
      ORDER BY CASE WHEN u.id = 'u1' THEN 0 ELSE 1 END, u.id ASC`
   ).all()).results || [];
 
-  let ownerRow = null;
-  for (const s of seats) {
-    if (!isTotpEligibleSeat(s)) continue;
-    if (String(s.id || '') === 'u1' || /owner|supervisor|manager/i.test(String(s.role || '')) || canUserRowAuthorizeOverride(s)) {
-      ownerRow = s;
-      break;
-    }
-  }
+  const isBootstrapApprover = (s) => isTotpEligibleSeat(s) &&
+    (String(s.id || '') === 'u1' || /owner|supervisor|manager/i.test(String(s.role || '')) || canUserRowAuthorizeOverride(s));
+  const ownerRow = seats.find(s => Number(s._push_cnt || 0) > 0 && isBootstrapApprover(s)) ||
+    seats.find(isBootstrapApprover) ||
+    null;
   const devices = ownerRow
     ? ((await env.DB.prepare('SELECT device_id, endpoint, p256dh, auth FROM user_totp_push WHERE user_id = ?1')
         .bind(String(ownerRow.id)).all()).results || [])
@@ -1079,7 +1118,7 @@ export async function createKioskBootstrapPushChallenge(request, env, scope, sit
   const { matchNumber, choices } = generateIsabiMatchChoices();
   const expiresAt = nowMs + TOTP_PUSH_TTL_MS;
 
-  if (!ownerRow || devices.length === 0 || !vapid) {
+  if (!ownerRow) {
     await runDummyTotpWork('000000');
     await env.DB.prepare(
       `INSERT INTO user_totp_challenges
@@ -1089,31 +1128,9 @@ export async function createKioskBootstrapPushChallenge(request, env, scope, sit
     return { status: 200, body: { ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices: 1 } };
   }
 
-  const subLock = await checkTotpLocks(env.DB, [`rl:totp_sub:${String(ownerRow.id)}`], nowMs);
-  if (subLock.locked) {
-    return {
-      status: 429,
-      headers: { 'Retry-After': String(subLock.retryAfterSec) },
-      body: { ok: false, rate_limited: true, retry_after_sec: subLock.retryAfterSec, error: 'Too many wrong attempts. Please wait a moment.' }
-    };
-  }
-  const activeRows = (await env.DB.prepare(
-    "SELECT created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
-  ).bind(String(ownerRow.id), nowMs).all()).results || [];
-  if (activeRows.length > 0 && nowMs - Number(activeRows[0].created_at_ms || 0) < TOTP_PUSH_COOLDOWN_MS) {
-    return {
-      status: 429,
-      headers: { 'Retry-After': '3' },
-      body: { ok: false, error: 'Wait a moment before sending another phone approval request.' }
-    };
-  }
-  if (activeRows.length >= TOTP_PUSH_MAX_ACTIVE) {
-    return {
-      status: 429,
-      headers: { 'Retry-After': '10' },
-      body: { ok: false, error: 'Too many open approval requests. Respond to an open prompt first.' }
-    };
-  }
+  // No per-approver 429 here (see admitUnauthPushStart): a kiosk answer must not reveal the
+  // approver's open requests, which a typed-email sign-in shares.
+  const { quiet } = await admitUnauthPushStart(env.DB, String(ownerRow.id), 'kiosk_bootstrap', nowMs);
 
   await env.DB.prepare(
     `INSERT INTO user_totp_challenges
@@ -1133,9 +1150,8 @@ export async function createKioskBootstrapPushChallenge(request, env, scope, sit
     choices,
     expiresAt
   };
-  let pushedDevices = 0;
   const sentIso = new Date(nowMs).toISOString();
-  for (const dev of devices) {
+  for (const dev of (vapid && !quiet ? devices : [])) {
     try {
       const res = await sendEncryptedPush(
         { endpoint: dev.endpoint, keys: { p256dh: dev.p256dh, auth: dev.auth } },
@@ -1144,7 +1160,6 @@ export async function createKioskBootstrapPushChallenge(request, env, scope, sit
         { ttl: 60, urgency: 'high' }
       );
       if (res && res.ok) {
-        pushedDevices += 1;
         await env.DB.prepare('UPDATE user_totp_push SET last_push_at = ?1 WHERE user_id = ?2 AND device_id = ?3')
           .bind(sentIso, String(ownerRow.id), String(dev.device_id)).run();
       } else if (res && res.expired) {
@@ -1153,7 +1168,9 @@ export async function createKioskBootstrapPushChallenge(request, env, scope, sit
       }
     } catch (_) {}
   }
-  return { status: 200, body: { ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices } };
+  // pushedDevices is always 1, as on the no-approver dummy, so the answer says nothing about
+  // whether the approver has a push-enabled phone.
+  return { status: 200, body: { ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices: 1 } };
 }
 
 export async function pollKioskBootstrapPushChallenge(env, challengeIdRaw, claimSecretRaw, nowMs = Date.now()) {
@@ -1851,6 +1868,7 @@ export async function handleTotpApi(request, env, session, body, url) {
     const nowMs = Date.now();
     await env.DB.prepare('DELETE FROM user_totp_challenges WHERE expires_at_ms <= ?1').bind(nowMs - 300000).run();
     let row = null;
+    let loginEmail = '';
     if (purpose === 'login') {
       let email = String((body && body.email) || '').trim().toLowerCase();
       const totpIpKey = `rl:totp_ip:${ipHash}`;
@@ -1863,7 +1881,20 @@ export async function handleTotpApi(request, env, session, body, url) {
           error: `Too many failed sign-in attempts. Please wait ${Math.max(1, Math.ceil(ipTotpLock.retryAfterSec / 60))} minute(s).`
         }, 429, { 'Retry-After': String(ipTotpLock.retryAfterSec) });
       }
+      // Per client IP, before any seat is looked up: the answer is the same for every email.
+      const ipPushRl = await checkD1RateLimit(env, `push-start:${ipHash}`, TOTP_PUSH_LOGIN_IP_MAX, TOTP_PUSH_IP_WINDOW_SEC);
+      if (!ipPushRl.allowed) {
+        return replyJson({
+          ok: false,
+          rate_limited: true,
+          retry_after_sec: 60,
+          error: 'Too many phone approval requests from this network. Please wait a few minutes.'
+        }, 429, { 'Retry-After': '60' });
+      }
       if (!email) {
+        // Seats with a push-enabled phone come first (unchanged). When no seat has one,
+        // fall back to Authenticator-enrolled seats so a phone with Web Push off can still
+        // approve from the Bell drawer (push_pending lists the real challenge).
         const pushSeats = (await env.DB.prepare(
           `SELECT u.* FROM users u
            JOIN user_totp ut ON ut.user_id = u.id
@@ -1873,11 +1904,21 @@ export async function handleTotpApi(request, env, session, body, url) {
            ORDER BY CASE WHEN u.id = 'u1' THEN 0 ELSE 1 END, u.id ASC
            LIMIT 5`
         ).all()).results || [];
-        const eligPush = pushSeats.filter(isTotpEligibleSeat);
-        if (eligPush.length === 1) {
-          row = eligPush[0];
+        let eligSeats = pushSeats.filter(isTotpEligibleSeat);
+        if (eligSeats.length === 0) {
+          const totpSeats = (await env.DB.prepare(
+            `SELECT u.* FROM users u
+             JOIN user_totp ut ON ut.user_id = u.id
+             WHERE COALESCE(u.status, 'Active') != 'Suspended' AND ut.secret_enc != ''
+             ORDER BY CASE WHEN u.id = 'u1' THEN 0 ELSE 1 END, u.id ASC
+             LIMIT 50`
+          ).all()).results || [];
+          eligSeats = totpSeats.filter(isTotpEligibleSeat);
+        }
+        if (eligSeats.length === 1) {
+          row = eligSeats[0];
           email = String(row.email || '').trim().toLowerCase();
-        } else if (eligPush.length > 1) {
+        } else if (eligSeats.length > 1) {
           return replyJson({ ok: false, email_required: true, error: 'Work email is required.' }, 400);
         }
       }
@@ -1900,6 +1941,7 @@ export async function handleTotpApi(request, env, session, body, url) {
           row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(email).first();
         }
       }
+      loginEmail = email;
     } else {
       if (!session || !session.sub) {
         return replyJson({ ok: false, error: 'Authentication required.' }, 401);
@@ -1925,45 +1967,11 @@ export async function handleTotpApi(request, env, session, body, url) {
       : [];
     const vapid = devices.length > 0 ? await loadIsabiAuthPushVapid(env.DB) : null;
 
-    if (!eligibleReal || devices.length === 0 || !vapid) {
-      if (purpose !== 'login') {
-        if (!vapid && devices.length > 0) {
-          return replyJson({ ok: false, error: 'Authenticator Push VAPID key is not configured.' }, 503);
-        }
-        return replyJson({ ok: false, noPushDevice: true, error: 'No push-enabled Authenticator registered for this account.' }, 404);
+    if (purpose !== 'login' && (!eligibleReal || devices.length === 0 || !vapid)) {
+      if (!vapid && devices.length > 0) {
+        return replyJson({ ok: false, error: 'Authenticator Push VAPID key is not configured.' }, 503);
       }
-      await runDummyTotpWork('000000');
-      const challengeId = `ich_${crypto.randomUUID()}`;
-      const claimSecret = u8ToB64Url(crypto.getRandomValues(new Uint8Array(32)));
-      const claimHash = await sha256HexIsabi(claimSecret);
-      const { matchNumber, choices } = generateIsabiMatchChoices();
-      const expiresAt = nowMs + TOTP_PUSH_TTL_MS;
-      await env.DB.prepare(
-        `INSERT INTO user_totp_challenges
-         (challenge_id, user_id, purpose, match_number, choices_json, claim_hash, origin_url, status, is_dummy, approved_by_device, expires_at_ms, created_at_ms)
-         VALUES (?1, '', 'login', ?2, ?3, ?4, ?5, 'pending', 1, '', ?6, ?7)`
-      ).bind(challengeId, matchNumber, JSON.stringify(choices), claimHash, selfOrigin, expiresAt, nowMs).run();
-      return replyJson({ ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices: 1 });
-    }
-
-    const subLock = await checkTotpLocks(env.DB, [`rl:totp_sub:${String(row.id)}`, `rl:totp_stepup:${String(row.id)}`], nowMs);
-    if (subLock.locked) {
-      return replyJson({
-        ok: false,
-        rate_limited: true,
-        retry_after_sec: subLock.retryAfterSec,
-        error: `Too many wrong attempts. Please wait ${Math.max(1, Math.ceil(subLock.retryAfterSec / 60))} minute(s).`
-      }, 429, { 'Retry-After': String(subLock.retryAfterSec) });
-    }
-
-    const activeRows = (await env.DB.prepare(
-      "SELECT created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
-    ).bind(String(row.id), nowMs).all()).results || [];
-    if (activeRows.length > 0 && nowMs - Number(activeRows[0].created_at_ms || 0) < TOTP_PUSH_COOLDOWN_MS) {
-      return replyJson({ ok: false, error: 'Wait a moment before sending another phone approval request.' }, 429, { 'Retry-After': '3' });
-    }
-    if (activeRows.length >= TOTP_PUSH_MAX_ACTIVE) {
-      return replyJson({ ok: false, error: 'Too many open approval requests. Respond to an open prompt first.' }, 429, { 'Retry-After': '10' });
+      return replyJson({ ok: false, noPushDevice: true, error: 'No push-enabled Authenticator registered for this account.' }, 404);
     }
 
     const challengeId = `ich_${crypto.randomUUID()}`;
@@ -1971,6 +1979,50 @@ export async function handleTotpApi(request, env, session, body, url) {
     const claimHash = await sha256HexIsabi(claimSecret);
     const { matchNumber, choices } = generateIsabiMatchChoices();
     const expiresAt = nowMs + TOTP_PUSH_TTL_MS;
+
+    // Sign-in ('login'): an Authenticator-enrolled seat always gets a real challenge, even with no
+    // push device or no VAPID key, so the phone's Bell drawer (push_pending) lists it after a
+    // Refresh. Anything else gets a dummy keyed to '~d:' + a hash of the typed email (no real seat
+    // id carries that prefix; dummies stay is_dummy = 1 everywhere). Both answer 200 with the same
+    // fields and pushedDevices 1, and neither answers a per-seat 429 (admitUnauthPushStart): a busy
+    // seat's start is quiet instead. Signed-in step_up / seat_unlock keep their 429s below: the
+    // caller is that seat, so they reveal nothing to anyone else.
+    let quiet = false;
+    if (purpose === 'login') {
+      const throttleSubject = eligibleReal
+        ? String(row.id)
+        : `~d:${(await sha256HexIsabi(`isabi-push-dummy-v1|${loginEmail}`)).slice(0, 32)}`;
+      ({ quiet } = await admitUnauthPushStart(env.DB, throttleSubject, 'login', nowMs));
+      if (!eligibleReal) {
+        await runDummyTotpWork('000000');
+        await env.DB.prepare(
+          `INSERT INTO user_totp_challenges
+           (challenge_id, user_id, purpose, match_number, choices_json, claim_hash, origin_url, status, is_dummy, approved_by_device, expires_at_ms, created_at_ms)
+           VALUES (?1, ?2, 'login', ?3, ?4, ?5, ?6, 'pending', 1, '', ?7, ?8)`
+        ).bind(challengeId, throttleSubject, matchNumber, JSON.stringify(choices), claimHash, selfOrigin, expiresAt, nowMs).run();
+        return replyJson({ ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices: 1 });
+      }
+    } else {
+      const subLock = await checkTotpLocks(env.DB, [`rl:totp_sub:${String(row.id)}`, `rl:totp_stepup:${String(row.id)}`], nowMs);
+      if (subLock.locked) {
+        return replyJson({
+          ok: false,
+          rate_limited: true,
+          retry_after_sec: subLock.retryAfterSec,
+          error: `Too many wrong attempts. Please wait ${Math.max(1, Math.ceil(subLock.retryAfterSec / 60))} minute(s).`
+        }, 429, { 'Retry-After': String(subLock.retryAfterSec) });
+      }
+      const activeRows = (await env.DB.prepare(
+        "SELECT created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND is_dummy = 0 AND purpose IN ('step_up', 'seat_unlock') AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
+      ).bind(String(row.id), nowMs).all()).results || [];
+      if (activeRows.length > 0 && nowMs - Number(activeRows[0].created_at_ms || 0) < TOTP_PUSH_COOLDOWN_MS) {
+        return replyJson({ ok: false, error: 'Wait a moment before sending another phone approval request.' }, 429, { 'Retry-After': '3' });
+      }
+      if (activeRows.length >= TOTP_PUSH_MAX_ACTIVE) {
+        return replyJson({ ok: false, error: 'Too many open approval requests. Respond to an open prompt first.' }, 429, { 'Retry-After': '10' });
+      }
+    }
+
     await env.DB.prepare(
       `INSERT INTO user_totp_challenges
        (challenge_id, user_id, purpose, match_number, choices_json, claim_hash, origin_url, status, is_dummy, approved_by_device, expires_at_ms, created_at_ms)
@@ -1991,7 +2043,7 @@ export async function handleTotpApi(request, env, session, body, url) {
     };
     let pushedDevices = 0;
     const sentIso = new Date(nowMs).toISOString();
-    for (const dev of devices) {
+    for (const dev of (vapid && !quiet ? devices : [])) {
       try {
         const res = await sendEncryptedPush(
           { endpoint: dev.endpoint, keys: { p256dh: dev.p256dh, auth: dev.auth } },
@@ -2009,7 +2061,14 @@ export async function handleTotpApi(request, env, session, body, url) {
         }
       } catch (_) {}
     }
-    return replyJson({ ok: true, challengeId, claimSecret, matchNumber, expiresAt, pushedDevices });
+    return replyJson({
+      ok: true,
+      challengeId,
+      claimSecret,
+      matchNumber,
+      expiresAt,
+      pushedDevices: purpose === 'login' ? 1 : pushedDevices
+    });
   }
 
   if (action === 'push_pending') {
@@ -2132,7 +2191,7 @@ export async function handleTotpApi(request, env, session, body, url) {
       return replyJson({ ok: false, error: 'Wrong number selected, approval denied.' }, 401);
     }
     const upd = await env.DB.prepare(
-      "UPDATE user_totp_challenges SET status = 'approved', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending'"
+      "UPDATE user_totp_challenges SET status = 'approved', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending' AND is_dummy = 0"
     ).bind(deviceId, challengeId).run();
     if (!upd || !upd.meta || upd.meta.changes !== 1) {
       return replyJson({ ok: false, error: 'Approval request already completed.' }, 409);
