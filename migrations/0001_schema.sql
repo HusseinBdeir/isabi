@@ -790,7 +790,7 @@ CREATE TABLE IF NOT EXISTS client_users (
   email TEXT NOT NULL,
   pin_code TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT 'Executive',
-  allowed_entities TEXT NOT NULL DEFAULT '*',
+  allowed_entities TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'Active',
   last_login_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT '',
@@ -807,7 +807,7 @@ CREATE TABLE IF NOT EXISTS client_sessions (
   email TEXT NOT NULL DEFAULT '',
   full_name TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT '',
-  allowed_entities TEXT NOT NULL DEFAULT '*',
+  allowed_entities TEXT NOT NULL DEFAULT '',
   device TEXT NOT NULL DEFAULT '',
   logged_in_at TEXT NOT NULL DEFAULT '',
   expires_at TEXT NOT NULL DEFAULT '',
@@ -826,3 +826,16 @@ CREATE TABLE IF NOT EXISTS client_presets (
   PRIMARY KEY (tenant_slug, id)
 );
 CREATE INDEX IF NOT EXISTS idx_client_presets_tenant_updated ON client_presets (tenant_slug, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS client_store_pins (
+  tenant_slug TEXT NOT NULL,
+  site_id TEXT NOT NULL,
+  entity_key TEXT NOT NULL DEFAULT '',
+  lat REAL NOT NULL,
+  lng REAL NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, site_id)
+);
+CREATE INDEX IF NOT EXISTS idx_client_store_pins_tenant ON client_store_pins (tenant_slug, updated_at DESC);

@@ -223,6 +223,14 @@ d1.db.prepare(
 ).run(pinHash);
 d1.db.prepare(
   `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_a_blank', 'tenant_alpha', 'Alpha Blank Scope', 'blank@alpha.test', ?, 'Admin', '', 'Active')`
+).run(pinHash);
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_a_punct', 'tenant_alpha', 'Alpha Punct Scope', 'punct@alpha.test', ?, 'Executive', ' , ', 'Active')`
+).run(pinHash);
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
    VALUES ('cu_b_adm', 'tenant_beta', 'Beta Admin', 'admin@beta.test', ?, 'Admin', '*', 'Active')`
 ).run(pinHash);
 
@@ -423,6 +431,125 @@ const viewerWritePreset = await callApi('client/tenant_alpha/presets', {
 });
 check(viewerWritePreset.status === 403, 'Viewer cannot mutate presets (403)');
 
+// Phase 3: Store pin overrides (/pins) + ETag invalidation + RBAC + coordinate validation + cross-tenant isolation
+const snapBeforePin = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
+});
+const etagBeforePin = snapBeforePin.json?.etag || '';
+
+const pinEvilOrigin = await callApi('client/tenant_alpha/pins', {
+  method: 'POST',
+  body: { siteId: 'tenant_alpha_s1', lat: 29.34, lng: 48.09, note: 'Evil' },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://evil.example' },
+});
+check(pinEvilOrigin.status === 403, 'cross-origin cookie POST /pins rejected 403');
+
+const pinBadCoords = await Promise.all([
+  callApi('client/tenant_alpha/pins', {
+    method: 'POST',
+    body: { siteId: 'tenant_alpha_s1', lat: 95, lng: 48.09 },
+    headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+  }),
+  callApi('client/tenant_alpha/pins', {
+    method: 'POST',
+    body: { siteId: 'tenant_alpha_s1', lat: 0, lng: 0 },
+    headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+  }),
+  callApi('client/tenant_alpha/pins', {
+    method: 'POST',
+    body: { siteId: 'tenant_alpha_s1', lat: true, lng: 48.09 },
+    headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+  }),
+]);
+check(pinBadCoords.every(r => r.status === 400), 'POST /pins rejects out-of-range, (0,0), and boolean coords with 400');
+
+const pinUnknownSite = await callApi('client/tenant_alpha/pins', {
+  method: 'POST',
+  body: { siteId: 'missing_site_99', lat: 29.34, lng: 48.09 },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+check(pinUnknownSite.status === 404, 'POST /pins rejects unknown siteId with 404');
+
+const pinViewerPost = await callApi('client/tenant_alpha/pins', {
+  method: 'POST',
+  body: { siteId: 'tenant_alpha_s1', lat: 29.34, lng: 48.09 },
+  headers: { Cookie: `${viewerCk.name}=${viewerCk.value}`, Origin: 'https://isabisystems.com' },
+});
+check(pinViewerPost.status === 403, 'Viewer cannot POST /pins (403)');
+
+const pinCreateNorth = await callApi('client/tenant_alpha/pins', {
+  method: 'POST',
+  body: { siteId: 'tenant_alpha_s1', lat: 29.341234, lng: 48.091234, note: 'Main gate' },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+const pinCreateSouth = await callApi('client/tenant_alpha/pins', {
+  method: 'POST',
+  body: { siteId: 'tenant_alpha_s2', lat: 24.681111, lng: 46.729999, note: 'Drive-thru lane' },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+check(
+  pinCreateNorth.status === 200
+    && pinCreateSouth.status === 200
+    && pinCreateSouth.json?.pin?.lat === 24.681111
+    && pinCreateSouth.json?.pin?.note === 'Drive-thru lane',
+  'Admin can POST /pins for tenant stores and persists rounded coords + note'
+);
+
+const snapAfterPin = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, 'If-None-Match': etagBeforePin },
+});
+const snapAfterPin304 = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, 'If-None-Match': snapAfterPin.json?.etag || '' },
+});
+check(
+  snapAfterPin.status === 200
+    && Boolean(snapAfterPin.json?.pinOverrides?.tenant_alpha_s1)
+    && snapAfterPin.json?.etag !== etagBeforePin
+    && snapAfterPin304.status === 304,
+  'Snapshot ETag invalidates after /pins write and re-validates 304 with new ETag'
+);
+
+const execPinsGet = await callApi('client/tenant_alpha/pins', {
+  headers: { Cookie: `${execCk.name}=${execCk.value}` },
+});
+const execPinSouthPost = await callApi('client/tenant_alpha/pins', {
+  method: 'POST',
+  body: { siteId: 'tenant_alpha_s2', lat: 24.69, lng: 46.73 },
+  headers: { Cookie: `${execCk.name}=${execCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const execPinSouthDel = await callApi('client/tenant_alpha/pins?siteId=tenant_alpha_s2', {
+  method: 'DELETE',
+  headers: { Cookie: `${execCk.name}=${execCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const betaPinsGet = await callApi('client/tenant_beta/pins', {
+  headers: { Cookie: `${betaCk.name}=${betaCk.value}` },
+});
+check(
+  execPinsGet.status === 200
+    && Boolean(execPinsGet.json?.pinOverrides?.tenant_alpha_s1)
+    && !execPinsGet.json?.pinOverrides?.tenant_alpha_s2
+    && execPinSouthPost.status === 403
+    && execPinSouthDel.status === 403
+    && betaPinsGet.status === 200
+    && Object.keys(betaPinsGet.json?.pinOverrides || {}).length === 0,
+  'Scoped Executive pin filtering, 403 out-of-scope pin write/delete, and cross-tenant pin isolation enforced'
+);
+
+const pinDeleteNorth = await callApi('client/tenant_alpha/pins?siteId=tenant_alpha_s1', {
+  method: 'DELETE',
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+const pinDeleteEvil = await callApi('client/tenant_alpha/pins?siteId=tenant_alpha_s2', {
+  method: 'DELETE',
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://evil.example' },
+});
+check(
+  pinDeleteNorth.status === 200
+    && !pinDeleteNorth.json?.pinOverrides?.tenant_alpha_s1
+    && pinDeleteEvil.status === 403,
+  'Admin can DELETE own pin override and cross-origin DELETE /pins is rejected 403'
+);
+
 // Security boundary checks: Demo header 401, Build ticket 403, Suspended user 403, Logout invalidates session
 const demoRes = await callApi('client/tenant_alpha/snapshot', {
   headers: { Authorization: `Bearer ${OWNER_JWT}`, 'X-ISABI-Demo': '1' },
@@ -455,6 +582,41 @@ const afterLogout = await callApi('client/tenant_alpha/snapshot', {
   headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
 });
 check(logoutAlpha.status === 200 && afterLogout.status === 401, 'POST /auth/logout invalidates client_sessions row (subsequent snapshot 401)');
+
+// Blank / whitespace-only allowed_entities fail closed to [] across login, snapshot, presets, and pins
+for (const [seatLabel, email] of [['blank', 'blank@alpha.test'], ['comma-only', 'punct@alpha.test']]) {
+  const seatLogin = await callApi('client/tenant_alpha/auth/login', {
+    method: 'POST',
+    body: { email, pin: '4321' },
+  });
+  const seatCk = extractCookie(seatLogin.headers.get('Set-Cookie'), 'isabi_client_sess_');
+  const seatSnap = await callApi('client/tenant_alpha/snapshot', {
+    headers: { Cookie: `${seatCk.name}=${seatCk.value}` },
+  });
+  const seatPostPreset = await callApi('client/tenant_alpha/presets', {
+    method: 'POST',
+    body: { name: 'Blocked Blank Scope', scopeEntity: 'alpha_north', payload: {} },
+    headers: { Cookie: `${seatCk.name}=${seatCk.value}`, Origin: 'https://isabisystems.com' },
+  });
+  const seatPostPin = await callApi('client/tenant_alpha/pins', {
+    method: 'POST',
+    body: { siteId: 'tenant_alpha_s1', lat: 29.35, lng: 48.05 },
+    headers: { Cookie: `${seatCk.name}=${seatCk.value}`, Origin: 'https://isabisystems.com' },
+  });
+  check(
+    seatLogin.status === 200
+      && Array.isArray(seatLogin.json?.access?.allowedEntities)
+      && seatLogin.json.access.allowedEntities.length === 0
+      && seatSnap.status === 200
+      && (seatSnap.json?.snapshot?.entities || []).length === 0
+      && (seatSnap.json?.snapshot?.stores || []).length === 0
+      && (seatSnap.json?.presets || []).length === 0
+      && Object.keys(seatSnap.json?.pinOverrides || {}).length === 0
+      && seatPostPreset.status === 403
+      && seatPostPin.status === 403,
+    `Blank (${seatLabel}) allowed_entities fails closed to [] (0 entities/stores/presets/pins, 403 writes)`
+  );
+}
 
 console.log(`\nverify_client_portal_edge: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

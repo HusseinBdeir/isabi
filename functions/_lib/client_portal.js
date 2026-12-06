@@ -266,20 +266,21 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
 }
 
 function parseAllowedEntities(raw) {
-  const txt = String(raw || '*').trim();
-  if (!txt || txt === '*' || /^all$/i.test(txt)) return ['*'];
+  const txt = String(raw == null ? '' : raw).trim();
+  if (!txt) return [];
+  if (txt === '*' || /^all$/i.test(txt)) return ['*'];
   const out = [];
   const seen = new Set();
   for (const part of txt.split(',')) {
     const clean = part.trim();
     if (!clean) continue;
-    if (clean === '*') return ['*'];
+    if (clean === '*' || /^all$/i.test(clean)) return ['*'];
     if (!seen.has(clean)) {
       seen.add(clean);
       out.push(clean);
     }
   }
-  return out.length ? out : ['*'];
+  return out;
 }
 
 function publicAccessInfo(access) {
@@ -430,9 +431,9 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
 
 function scopeClientSnapshotForAccess(doc, allowedEntities) {
   if (!doc || typeof doc !== 'object') return doc;
-  const allowAll = !Array.isArray(allowedEntities) || allowedEntities.includes('*');
+  const allowAll = Array.isArray(allowedEntities) && allowedEntities.includes('*');
   if (allowAll) return doc;
-  const allowedSet = new Set(allowedEntities);
+  const allowedSet = new Set(Array.isArray(allowedEntities) ? allowedEntities : []);
   const keepEntityRow = r => {
     if (!r || typeof r !== 'object') return false;
     const ek = String(r.entity_key || '').trim();
@@ -536,7 +537,7 @@ async function handleClientLogin(request, env, tenantSlug, url, body, parseError
     String(uRow.email || email),
     String(uRow.full_name || ''),
     roleStr,
-    String(uRow.allowed_entities || '*'),
+    String(uRow.allowed_entities == null ? '' : uRow.allowed_entities),
     device,
     nowIso,
     expIso,
@@ -641,10 +642,10 @@ async function loadTenantSnapshotRaw(env, tenantSlug) {
   return { doc: parsed, sha };
 }
 
-async function listTenantPresets(env, tenantSlug, allowedEntities = ['*']) {
+async function listTenantPresets(env, tenantSlug, allowedEntities = []) {
   if (!env || !env.DB) return [];
-  const allowAll = !Array.isArray(allowedEntities) || allowedEntities.includes('*');
-  const allowedSet = new Set(allowedEntities || []);
+  const allowAll = Array.isArray(allowedEntities) && allowedEntities.includes('*');
+  const allowedSet = new Set(Array.isArray(allowedEntities) ? allowedEntities : []);
   const res = await env.DB.prepare(
     'SELECT id, tenant_slug, name, scope_entity, payload_json, created_by, updated_at FROM client_presets WHERE tenant_slug = ?1 ORDER BY updated_at DESC LIMIT 50'
   ).bind(tenantSlug).all();
@@ -665,15 +666,59 @@ async function listTenantPresets(env, tenantSlug, allowedEntities = ['*']) {
     });
 }
 
+async function listTenantPinOverrides(env, tenantSlug, doc, allowedEntities = []) {
+  if (!env || !env.DB) return {};
+  const allowAll = Array.isArray(allowedEntities) && allowedEntities.includes('*');
+  const allowedSet = new Set(Array.isArray(allowedEntities) ? allowedEntities : []);
+  const storeEntityById = new Map();
+  if (doc && Array.isArray(doc.stores)) {
+    for (const st of doc.stores) {
+      if (st && st.site_id) {
+        storeEntityById.set(String(st.site_id).trim(), String(st.entity_key || '').trim());
+      }
+    }
+  }
+  const res = await env.DB.prepare(
+    'SELECT site_id, entity_key, lat, lng, note, updated_by, updated_at FROM client_store_pins WHERE tenant_slug = ?1 ORDER BY site_id ASC'
+  ).bind(tenantSlug).all().catch(() => ({ results: [] }));
+  const out = {};
+  for (const r of (res.results || [])) {
+    const siteId = String(r.site_id || '').trim();
+    if (!siteId || (storeEntityById.size > 0 && !storeEntityById.has(siteId))) continue;
+    const entityKey = storeEntityById.has(siteId) ? storeEntityById.get(siteId) : String(r.entity_key || '').trim();
+    if (!allowAll && (!entityKey || !allowedSet.has(entityKey))) continue;
+    const lat = Number(r.lat);
+    const lng = Number(r.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    out[siteId] = {
+      siteId,
+      entityKey,
+      lat,
+      lng,
+      note: String(r.note || ''),
+      updatedBy: String(r.updated_by || ''),
+      updatedAt: String(r.updated_at || '')
+    };
+  }
+  return out;
+}
+
 async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
   if (!loaded) {
     return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
   }
-  const presets = await listTenantPresets(env, tenantSlug, access.allowedEntities);
+  const [presets, pinOverrides] = await Promise.all([
+    listTenantPresets(env, tenantSlug, access.allowedEntities),
+    listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities)
+  ]);
   const presetsStamp = presets.length ? presets.map(p => `${p.id}:${p.updatedAt}`).join(',') : '0';
-  const scopeSig = `${access.role || ''}|${(access.allowedEntities || ['*']).join(',')}`;
-  const etag = `"cs1-${loaded.sha.slice(0, 16)}-${(await sha256Hex(`${presetsStamp}|${scopeSig}`)).slice(0, 10)}"`;
+  const pinVals = Object.values(pinOverrides);
+  const pinsStamp = pinVals.length
+    ? pinVals.map(p => `${p.siteId}:${p.lat}:${p.lng}:${p.note}:${p.updatedAt}`).join(',')
+    : '0';
+  const scopeSig = `${access.role || ''}|${(Array.isArray(access.allowedEntities) ? access.allowedEntities : []).join(',')}`;
+  const etag = `"cs1-${loaded.sha.slice(0, 16)}-${(await sha256Hex(`${presetsStamp}|${pinsStamp}|${scopeSig}`)).slice(0, 10)}"`;
   const inm = String(request.headers.get('If-None-Match') || '').trim();
   if (inm && inm === etag) {
     return new Response(null, {
@@ -691,6 +736,7 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     access: publicAccessInfo(access),
     snapshot: scopedDoc,
     presets,
+    pinOverrides,
     etag
   }, 200, {
     ETag: etag,
@@ -699,8 +745,8 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
 }
 
 async function handleClientPresets(request, env, tenantSlug, access, body, parseError, url) {
-  const allowAll = !Array.isArray(access.allowedEntities) || access.allowedEntities.includes('*');
-  const allowedSet = new Set(access.allowedEntities || []);
+  const allowAll = Array.isArray(access.allowedEntities) && access.allowedEntities.includes('*');
+  const allowedSet = new Set(Array.isArray(access.allowedEntities) ? access.allowedEntities : []);
   if (request.method === 'GET') {
     const presets = await listTenantPresets(env, tenantSlug, access.allowedEntities);
     return jsonResponse({ ok: true, tenantSlug, presets });
@@ -780,6 +826,107 @@ async function handleClientPresets(request, env, tenantSlug, access, body, parse
   return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
 }
 
+function parseStrictCoord(rawVal, minVal, maxVal) {
+  if (
+    rawVal === null ||
+    rawVal === undefined ||
+    typeof rawVal === 'boolean' ||
+    typeof rawVal === 'object' ||
+    (typeof rawVal === 'string' && !rawVal.trim())
+  ) {
+    return null;
+  }
+  const num = Number(rawVal);
+  if (!Number.isFinite(num) || num < minVal || num > maxVal) {
+    return null;
+  }
+  return num;
+}
+
+async function handleClientPins(request, env, tenantSlug, access, body, parseError, url) {
+  const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
+  if (!loaded) {
+    return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
+  }
+  const storeMap = new Map();
+  for (const st of (Array.isArray(loaded.doc.stores) ? loaded.doc.stores : [])) {
+    if (st && st.site_id) {
+      storeMap.set(String(st.site_id).trim(), st);
+    }
+  }
+  const allowAll = Array.isArray(access.allowedEntities) && access.allowedEntities.includes('*');
+  const allowedSet = new Set(Array.isArray(access.allowedEntities) ? access.allowedEntities : []);
+
+  if (request.method === 'GET') {
+    const pinOverrides = await listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities);
+    return jsonResponse({ ok: true, tenantSlug, pinOverrides });
+  }
+  if (!access.canWritePresets) {
+    return jsonResponse({ ok: false, error: 'Read-only client seat cannot modify store coordinates.' }, 403);
+  }
+  if (request.method === 'POST') {
+    if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+      return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+    }
+    const siteId = String(body.siteId || '').trim();
+    const storeObj = siteId ? storeMap.get(siteId) : null;
+    if (!storeObj) {
+      return jsonResponse({ ok: false, error: 'Store location not found in workspace.' }, 404);
+    }
+    const storeEntity = String(storeObj.entity_key || '').trim();
+    if (!allowAll && (!storeEntity || !allowedSet.has(storeEntity))) {
+      return jsonResponse({ ok: false, error: 'Store belongs to a restricted entity.' }, 403);
+    }
+    const latNum = parseStrictCoord(body.lat, -90, 90);
+    const lngNum = parseStrictCoord(body.lng, -180, 180);
+    if (latNum === null || lngNum === null || (Math.abs(latNum) < 0.0001 && Math.abs(lngNum) < 0.0001)) {
+      return jsonResponse({ ok: false, error: 'Valid latitude (-90..90) and longitude (-180..180) are required.' }, 400);
+    }
+    const lat = Math.round(latNum * 1e6) / 1e6;
+    const lng = Math.round(lngNum * 1e6) / 1e6;
+    const note = String(body.note || '').trim().slice(0, 160);
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO client_store_pins (tenant_slug, site_id, entity_key, lat, lng, note, updated_by, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+       ON CONFLICT(tenant_slug, site_id) DO UPDATE SET
+         entity_key = excluded.entity_key,
+         lat = excluded.lat,
+         lng = excluded.lng,
+         note = excluded.note,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`
+    ).bind(
+      tenantSlug,
+      siteId,
+      storeEntity,
+      lat,
+      lng,
+      note,
+      String(access.email || access.userId || ''),
+      nowIso
+    ).run();
+    const pinOverrides = await listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities);
+    return jsonResponse({ ok: true, tenantSlug, siteId, pin: pinOverrides[siteId] || null, pinOverrides });
+  }
+  if (request.method === 'DELETE') {
+    const siteId = String(url.searchParams.get('siteId') || (body && body.siteId) || '').trim();
+    const storeObj = siteId ? storeMap.get(siteId) : null;
+    if (!storeObj) {
+      return jsonResponse({ ok: false, error: 'Store location not found in workspace.' }, 404);
+    }
+    const storeEntity = String(storeObj.entity_key || '').trim();
+    if (!allowAll && (!storeEntity || !allowedSet.has(storeEntity))) {
+      return jsonResponse({ ok: false, error: 'Store belongs to a restricted entity.' }, 403);
+    }
+    await env.DB.prepare('DELETE FROM client_store_pins WHERE tenant_slug = ?1 AND site_id = ?2')
+      .bind(tenantSlug, siteId).run();
+    const pinOverrides = await listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities);
+    return jsonResponse({ ok: true, tenantSlug, siteId, pinOverrides });
+  }
+  return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
+}
+
 export async function handleClientPortalApi(request, env, parts, url, ownerSession, _rawBytes, body, parseError) {
   // Expected path under /app/api: /client/:tenantSlug/...
   if (!Array.isArray(parts) || parts.length < 3 || parts[0] !== 'client') {
@@ -821,6 +968,9 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
   }
   if (action === 'presets') {
     return handleClientPresets(request, env, tenantSlug, access, body, parseError, url);
+  }
+  if (action === 'pins') {
+    return handleClientPins(request, env, tenantSlug, access, body, parseError, url);
   }
 
   return jsonResponse({ ok: false, error: 'Not found' }, 404);

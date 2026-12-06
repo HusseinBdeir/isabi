@@ -94,6 +94,7 @@ EDGE_RUNTIME_TABLES = {
     "client_users",
     "client_sessions",
     "client_presets",
+    "client_store_pins",
 }
 
 MULTI_INDUSTRY_COMPANIES = (
