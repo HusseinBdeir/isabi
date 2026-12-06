@@ -75,7 +75,16 @@ def make_tree(tmp_root: pathlib.Path, label: str, d1_ver: str, srv_ver: str, app
         (app_dir / rel).write_bytes(raw_b)
         if rel.startswith("js/") and rel.endswith(".js") and pathlib.Path(rel).name not in SA.RAW_JS_FILES:
             hdr = SA.expected_synced_js_header(rel, raw_b, split_i18n=False)
-            (site_dir / "app" / rel).write_bytes(hdr + raw_b)
+            stamped = hdr + raw_b
+            (site_dir / "app" / rel).write_bytes(stamped)
+            h_rel = SA.hashed_asset_rel_for_canonical(rel, stamped)
+            (site_dir / "app" / h_rel).write_bytes(stamped)
+        elif rel.startswith("css/") and rel.endswith(".css"):
+            hdr = SA.expected_synced_css_header(rel, raw_b)
+            stamped = hdr + raw_b
+            (site_dir / "app" / rel).write_bytes(stamped)
+            h_rel = SA.hashed_asset_rel_for_canonical(rel, stamped)
+            (site_dir / "app" / h_rel).write_bytes(stamped)
         else:
             (site_dir / "app" / rel).write_bytes(raw_b)
     return str(app_dir), str(site_dir)
@@ -90,6 +99,10 @@ _PUBLIC_ROSTER_STUB = (
 
 def _is_transformed_js_rel(rel: str) -> bool:
     return rel.startswith("js/") and rel.endswith(".js") and pathlib.Path(rel).name not in SA.RAW_JS_FILES
+
+
+def _is_transformed_css_rel(rel: str) -> bool:
+    return rel.startswith("css/") and rel.endswith(".css") and rel.count("/") == 1
 
 
 def _iter_expected_bundle_rels(app_root: pathlib.Path) -> tuple[list[str], bool]:
@@ -111,6 +124,8 @@ def _iter_expected_bundle_rels(app_root: pathlib.Path) -> tuple[list[str], bool]
             rel = p.relative_to(app_root).as_posix()
             if dname == "js" and p.parent == base and p.name in SA.EXCLUDED_JS_FILES:
                 continue
+            if dname in ("js", "css") and p.parent == base and SA.HASHED_ASSET_RE.match(p.name):
+                continue
             rels.append(rel)
             if rel == "js/i18n.js" and split_i18n:
                 rels.append("js/i18n_ar.js")
@@ -121,10 +136,12 @@ def _iter_expected_bundle_rels(app_root: pathlib.Path) -> tuple[list[str], bool]
 def check_bundle_parity(app_root: str | pathlib.Path, site_root: str | pathlib.Path, *, sync_in_progress: bool) -> None:
     if sync_in_progress:
         return
+    import hashlib
     app_p = pathlib.Path(app_root)
     out_p = pathlib.Path(site_root) / "app"
     expected_rels, split_i18n = _iter_expected_bundle_rels(app_p)
     i18n_src_bytes = (app_p / "js" / "i18n.js").read_bytes() if (app_p / "js" / "i18n.js").is_file() else b""
+    expected_hashed_rels: set[str] = set()
     for rel in expected_rels:
         is_split_locale = rel in ("js/i18n_ar.js", "js/i18n_fr.js")
         src_f = (app_p / "js" / "i18n.js") if is_split_locale else (app_p / rel)
@@ -142,9 +159,33 @@ def check_bundle_parity(app_root: str | pathlib.Path, site_root: str | pathlib.P
             dst_bytes = dst_f.read_bytes()
             if not dst_bytes.startswith(want_hdr) or len(dst_bytes) <= len(want_hdr) or b"\r\n" in dst_bytes:
                 raise SystemExit(f"ERROR: Synced JS stamp mismatch on {rel} ({dst_f} vs {src_f}); run python build/sync_app.py")
+            if rel.count("/") == 1:
+                h_rel = SA.hashed_asset_rel_for_canonical(rel, dst_bytes)
+                h_f = out_p / h_rel
+                if not h_f.is_file() or h_f.read_bytes() != dst_bytes:
+                    raise SystemExit(f"ERROR: Synced hashed JS mismatch on {h_rel}; run python build/sync_app.py")
+                expected_hashed_rels.add(h_rel)
+        elif _is_transformed_css_rel(rel):
+            want_hdr = SA.expected_synced_css_header(rel, src_f.read_bytes())
+            dst_bytes = dst_f.read_bytes()
+            if not dst_bytes.startswith(want_hdr) or len(dst_bytes) <= len(want_hdr) or b"\r\n" in dst_bytes:
+                raise SystemExit(f"ERROR: Synced CSS stamp mismatch on {rel} ({dst_f} vs {src_f}); run python build/sync_app.py")
+            h_rel = SA.hashed_asset_rel_for_canonical(rel, dst_bytes)
+            h_f = out_p / h_rel
+            if not h_f.is_file() or h_f.read_bytes() != dst_bytes:
+                raise SystemExit(f"ERROR: Synced hashed CSS mismatch on {h_rel}; run python build/sync_app.py")
+            expected_hashed_rels.add(h_rel)
+        elif rel in ("index.html", "sw.js"):
+            raw_src = src_f.read_bytes().replace(b"\r\n", b"\n")
+            dst_bytes = dst_f.read_bytes()
+            if raw_src != dst_bytes:
+                src_sha = hashlib.sha256(raw_src).hexdigest()
+                stamp = (f"{SA.SYNC_HTML_STAMP_PREFIX}{src_sha} -->" if rel == "index.html" else f"{SA.SYNC_SW_SRC_STAMP_PREFIX}{src_sha} */").encode("ascii")
+                if stamp not in dst_bytes or b"\r\n" in dst_bytes:
+                    raise SystemExit(f"ERROR: Synced bundle mismatch on {rel} ({dst_f} != {src_f}); run python build/sync_app.py")
         elif src_f.read_bytes() != dst_f.read_bytes():
             raise SystemExit(f"ERROR: Synced bundle mismatch on {rel} ({dst_f} != {src_f}); run python build/sync_app.py")
-    expected_set = set(expected_rels)
+    expected_set = set(expected_rels) | expected_hashed_rels
     for dname in SA.SUB_DIRS:
         out_dir = out_p / dname
         if not out_dir.is_dir():

@@ -2278,6 +2278,139 @@ def main() -> int:  # noqa: PLR0915
         for eid_done in (e_pa["id"], e_pm["id"]):
             if eid_done in line_ids(A):
                 quiet(RB.leave, A, eid_done)
+
+        # ---- Asia/Beirut twice-daily release windows (--windowed / --polish, --urgent, --flush-window) ----
+        beirut_tz = RB._beirut_tz()
+        t_pre6 = dt.datetime(2026, 12, 6, 4, 30, tzinfo=beirut_tz).astimezone(dt.timezone.utc)
+        t_in6 = dt.datetime(2026, 12, 6, 6, 30, tzinfo=beirut_tz).astimezone(dt.timezone.utc)
+        t_mid = dt.datetime(2026, 12, 6, 11, 0, tzinfo=beirut_tz).astimezone(dt.timezone.utc)
+        t_in14 = dt.datetime(2026, 12, 6, 14, 45, tzinfo=beirut_tz).astimezone(dt.timezone.utc)
+        t_late = dt.datetime(2026, 12, 6, 17, 0, tzinfo=beirut_tz).astimezone(dt.timezone.utc)
+        in_pre6, nx_pre6 = RB.beirut_release_window(t_pre6)
+        in_in6, _ = RB.beirut_release_window(t_in6)
+        in_mid, nx_mid = RB.beirut_release_window(t_mid)
+        in_in14, _ = RB.beirut_release_window(t_in14)
+        in_late, nx_late = RB.beirut_release_window(t_late)
+        check(
+            not in_pre6 and nx_pre6.astimezone(beirut_tz).hour == 6
+            and in_in6
+            and not in_mid and nx_mid.astimezone(beirut_tz).hour == 14
+            and in_in14
+            and not in_late and nx_late.astimezone(beirut_tz).hour == 6 and nx_late.astimezone(beirut_tz).date() == dt.date(2026, 12, 7),
+            "beirut_release_window opens at 06:00 and 14:00 Asia/Beirut for 90 min and targets next window outside",
+        )
+
+        # Solo --windowed entry is held outside the window, rides behind urgent entry, and releases on wake past windowAfter or flush_window
+        w_held = {"id": "win-1", "windowed": True, "windowAfter": RB.RL._iso(nx_mid), "ticket": {"waived": True}}
+        w_urgent = {"id": "urg-1", "ticket": {"waived": True}}
+        check(
+            RB._hold_pick(A, appA, [w_held], fetch=False, now=t_mid) == []
+            and [e["id"] for e in RB._hold_pick(A, appA, [w_held], fetch=False, now=t_in14)] == ["win-1"]
+            and [e["id"] for e in RB._hold_pick(A, appA, [w_held], fetch=False, now=t_late)] == ["win-1"]
+            and [e["id"] for e in RB._hold_pick(A, appA, [w_held], fetch=False, flush_window=True, now=t_mid)] == ["win-1"]
+            and [e["id"] for e in RB._hold_pick(A, appA, [w_held, w_urgent], fetch=False, now=t_mid)] == ["urg-1", "win-1"],
+            "_hold_pick holds solo --windowed polish outside window, prioritizes urgent, catches up on wake, and honours flush_window",
+        )
+
+        # Fallback timezone DST rules (EET UTC+2 in winter, EEST UTC+3 in summer) and CLI mutual exclusion
+        fb = RB._BeirutFallbackTz()
+        dt_win = dt.datetime(2026, 12, 6, 12, 0, tzinfo=dt.timezone.utc).astimezone(fb)
+        dt_sum = dt.datetime(2026, 7, 15, 12, 0, tzinfo=dt.timezone.utc).astimezone(fb)
+        cli_rc = None
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                RB.main(["join", "--holder", "h", "--summary", "s", "--app-branch", "wt/x", "--windowed", "--urgent"])
+        except SystemExit as exc:
+            cli_rc = exc.code
+        check(
+            dt_win.utcoffset() == dt.timedelta(hours=2)
+            and dt_sum.utcoffset() == dt.timedelta(hours=3)
+            and cli_rc == 2,
+            "Beirut fallback tz honors EET/EEST DST and CLI rejects --windowed + --urgent",
+        )
+
+        # Full repo lifecycle outside Beirut window: WINDOWED ship, poll_once, take starvation guard, drop refill guard, solo skip, flush_window, urgent upgrade
+        orig_rl_now = RL._now
+        win_now = [t_mid]
+        RL._now = lambda: win_now[0]
+        def _win_tick(sec: int = 2) -> None:
+            win_now[0] = win_now[0] + dt.timedelta(seconds=sec)
+        win_clean_ids = []
+        try:
+            feature(appA, "wt/win_1", {"js/win1.js": "win1\n"})
+            feature(appB, "wt/win_2", {"js/win2.js": "win2\n"})
+            feature(appC, "wt/win_3", {"js/win3.js": "win3\n"})
+            feature(appD, "wt/urg_4", {"js/urg4.js": "urg4\n"})
+            _win_tick()
+            st_w1, msg_w1, _ = RB.ship(A, holder="win1", summary="windowed polish 1", app_branch="wt/win_1", wait_s=0, quiet=True, windowed=True)
+            e_w1 = next(x for x in RB.read_line(A) if x.get("app", {}).get("branch") == "wt/win_1")
+            win_clean_ids.append(e_w1["id"])
+            st_poll_w, msg_poll_w, _ = RB.poll_once(A, e_w1["id"])
+            b_empty = quiet(RB.take, A, holder="drv", flush_window=False)
+            drv_st, drv_msg = RB.drive(A, holder="drv", flush_window=False, quiet=True)
+            check(
+                st_w1 == "WINDOWED"
+                and "Asia/Beirut" in msg_w1
+                and st_poll_w == "WAITING"
+                and "Asia/Beirut release window" in msg_poll_w
+                and "shares unreleased commits" not in msg_poll_w
+                and b_empty["entries"] == []
+                and not RL.read_remote_lock(A)[0]
+                and drv_st == "HELD"
+                and "Asia/Beirut window" in drv_msg,
+                "lone --windowed change returns WINDOWED on ship, accurate poll_once, empty take, and HELD on drive",
+            )
+
+            _win_tick()
+            e_w2 = quiet(RB.join, B, holder="win2", summary="windowed polish 2", app_branch="wt/win_2", windowed=True)
+            win_clean_ids.append(e_w2["id"])
+            _win_tick()
+            e_w3 = quiet(RB.join, C, holder="win3", summary="windowed polish 3", app_branch="wt/win_3", windowed=True)
+            win_clean_ids.append(e_w3["id"])
+            _win_tick()
+            e_u4 = quiet(RB.join, D, holder="urg4", summary="urgent hotfix 4", app_branch="wt/urg_4")
+            win_clean_ids.append(e_u4["id"])
+            b_mix = quiet(RB.take, A, holder="drv", max_changes=3)
+            mix_ids = [x["id"] for x in b_mix["entries"]]
+            b_drop = quiet(RB.drop, A, e_u4["id"], reason="unit test drop", reset=True)
+            check(
+                mix_ids == [e_u4["id"], e_w1["id"], e_w2["id"]]
+                and b_drop["entries"] == []
+                and not RL.read_remote_lock(A)[0],
+                "non-windowed urgent change leads ahead of 3 queued --windowed entries (no starvation), and dropping urgent never leaves windowed-only batch",
+            )
+
+            # Solo --windowed entry ahead of non-windowed entry is skipped outside window; flush_window ships windowed pool; urgent clears windowed flags
+            feature(appB, "wt/win_solo", {"js/winsolo.js": "winsolo\n"})
+            feature(appC, "wt/urg_5", {"js/urg5.js": "urg5\n"})
+            _win_tick()
+            e_ws = quiet(RB.join, B, holder="wins", summary="windowed solo", app_branch="wt/win_solo", windowed=True, solo=True)
+            win_clean_ids.append(e_ws["id"])
+            _win_tick()
+            e_u5 = quiet(RB.join, C, holder="urg5", summary="urgent 5", app_branch="wt/urg_5")
+            win_clean_ids.append(e_u5["id"])
+            b_solo_skip = quiet(RB.take, A, holder="drv")
+            skip_ids = [x["id"] for x in b_solo_skip["entries"]]
+            quiet(RB.abort, A)
+            quiet(RB.leave, C, e_u5["id"])
+            quiet(RB.leave, B, e_ws["id"])
+            b_flush = quiet(RB.take, A, holder="drv", flush_window=True)
+            flush_ids = [x["id"] for x in b_flush["entries"]]
+            quiet(RB.abort, A)
+            e_w1_urg = quiet(RB.join, A, holder="win1", summary="windowed polish 1", app_branch="wt/win_1", urgent=True)
+            check(
+                e_u5["id"] in skip_ids and e_ws["id"] not in skip_ids
+                and len(flush_ids) >= 2 and e_w1["id"] in flush_ids
+                and not e_w1_urg.get("windowed") and not e_w1_urg.get("windowAfter"),
+                "solo --windowed waits past urgent outside window, flush_window=True leads windowed entries, and --urgent clears window hold",
+            )
+        finally:
+            RL._now = orig_rl_now
+            if RL.read_remote_lock(A)[0]:
+                quiet(RB.abort, A)
+            for eid_wc in win_clean_ids:
+                if eid_wc in line_ids(A):
+                    quiet(RB.leave, A, eid_wc, force=True)
     finally:
         for k, v in saved.items():
             if v is None:

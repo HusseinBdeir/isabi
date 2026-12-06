@@ -138,6 +138,11 @@ import threading
 import time
 import uuid
 from pathlib import Path
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
+    ZoneInfoNotFoundError = Exception  # type: ignore[assignment]
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -164,6 +169,95 @@ APP_SERVER_FILE = "server.py"
 MAX_MIN_SHELL_LAG = 15
 MIN_SHELL_TARGET_LAG = 10
 DRIVE_FAIL_TTL_MIN = 10
+BEIRUT_WINDOW_HOURS = (6, 14)
+BEIRUT_WINDOW_OPEN_MIN = 90
+FLUSH_WINDOW_ENV = "ISABI_FLUSH_RELEASE_WINDOW"
+
+
+def _last_sunday(year: int, month: int) -> dt.date:
+    next_month = dt.date(year + (1 if month == 12 else 0), 1 if month == 12 else month + 1, 1)
+    last_day = next_month - dt.timedelta(days=1)
+    offset = (last_day.weekday() + 1) % 7
+    return last_day - dt.timedelta(days=offset)
+
+
+class _BeirutFallbackTz(dt.tzinfo):
+    """Asia/Beirut fallback when tzdata is absent on Windows: EET (UTC+2) / EEST (UTC+3, last Sun Mar..last Sun Oct)."""
+
+    def _is_dst(self, d: dt.datetime) -> bool:
+        naive = d.replace(tzinfo=None)
+        dst_start = dt.datetime.combine(_last_sunday(naive.year, 3), dt.time(0, 0))
+        dst_end = dt.datetime.combine(_last_sunday(naive.year, 10), dt.time(0, 0))
+        return dst_start <= naive < dst_end
+
+    def utcoffset(self, d: dt.datetime | None) -> dt.timedelta:
+        if d is None:
+            return dt.timedelta(hours=2)
+        return dt.timedelta(hours=3 if self._is_dst(d) else 2)
+
+    def dst(self, d: dt.datetime | None) -> dt.timedelta:
+        if d is None:
+            return dt.timedelta(0)
+        return dt.timedelta(hours=1 if self._is_dst(d) else 0)
+
+    def tzname(self, d: dt.datetime | None) -> str:
+        return "EEST" if (d is not None and self._is_dst(d)) else "EET"
+
+    def fromutc(self, d: dt.datetime) -> dt.datetime:
+        naive_utc = d.replace(tzinfo=None)
+        dst_start_utc = dt.datetime.combine(_last_sunday(naive_utc.year, 3) - dt.timedelta(days=1), dt.time(22, 0))
+        dst_end_utc = dt.datetime.combine(_last_sunday(naive_utc.year, 10) - dt.timedelta(days=1), dt.time(21, 0))
+        hrs = 3 if dst_start_utc <= naive_utc < dst_end_utc else 2
+        return (d + dt.timedelta(hours=hrs)).replace(tzinfo=self)
+
+
+_BEIRUT_FALLBACK_TZ = _BeirutFallbackTz()
+
+
+def _beirut_tz() -> dt.tzinfo:
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo("Asia/Beirut")
+        except ZoneInfoNotFoundError:
+            pass
+    return _BEIRUT_FALLBACK_TZ
+
+
+def beirut_release_window(now: dt.datetime | None = None) -> tuple[bool, dt.datetime]:
+    """Return `(in_open_window, release_after_utc)` for twice-daily Asia/Beirut release windows (06:00 & 14:00, 90m open)."""
+    now_utc = (now or RL._now()).astimezone(dt.timezone.utc)
+    tz = _beirut_tz()
+    local = now_utc.astimezone(tz)
+    day = local.date()
+    candidates: list[tuple[dt.datetime, dt.datetime]] = []
+    for d_off in (0, 1):
+        d_cur = day + dt.timedelta(days=d_off)
+        for hr in BEIRUT_WINDOW_HOURS:
+            start_l = dt.datetime(d_cur.year, d_cur.month, d_cur.day, hr, 0, tzinfo=tz)
+            end_l = start_l + dt.timedelta(minutes=BEIRUT_WINDOW_OPEN_MIN)
+            candidates.append((start_l, end_l))
+    for start_l, end_l in candidates:
+        if start_l <= local < end_l:
+            return True, now_utc
+        if local < start_l:
+            return False, start_l.astimezone(dt.timezone.utc)
+    return False, candidates[-1][0].astimezone(dt.timezone.utc)
+
+
+def is_window_held(entry: dict, now: dt.datetime | None = None) -> bool:
+    """True while a `--windowed` polish entry should wait for the next Asia/Beirut release window (or urgent batch)."""
+    if not entry or not entry.get("windowed"):
+        return False
+    if (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1":
+        return False
+    now_utc = (now or RL._now()).astimezone(dt.timezone.utc)
+    in_open, _ = beirut_release_window(now_utc)
+    if in_open:
+        return False
+    wa = RL._parse_iso(str(entry.get("windowAfter") or ""))
+    if wa is not None:
+        return now_utc < wa.astimezone(dt.timezone.utc)
+    return True
 PRE_DEPLOY_STEPS = ("static", "gates", "main", "sync", "commit")
 POST_COMMIT_STEPS = ("deploy", "push")   # safe to repeat: the same committed bundle is uploaded, a push is a fast-forward
 POST_COMMIT_RERUNS_PER_BATCH = 1         # drive --auto-drop: a batch that stopped at one of them is run on once, after
@@ -1229,13 +1323,16 @@ def _validate_entry_log_anchors(summary: str, log_note: str, *, cwd: Path, app: 
 
 def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), quiet: bool = False, force: bool = False, solo: bool = False,
-         no_ticket: str = "", log_note: str = "", change: str = "") -> dict:
+         no_ticket: str = "", log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False) -> dict:
     """Put a finished, pushed change in the line. Joining again with the same commits keeps its place.
-    `solo`: this change ships in a batch of its own (a risky migration: see _solo_rule). A change that joins again
-    after a leader left it out for a failed gate is marked `suspect`: it ships in a normal batch, but when that batch
-    fails a check nobody named, it is the first change set aside (see _pick_peel).
+    `solo`: this change ships in a batch of its own (a risky migration: see _solo_rule). `windowed`: holds non-urgent
+    shell polish for the twice-daily Asia/Beirut windows (06:00/14:00) unless an urgent batch ships sooner. A change
+    that joins again after a leader left it out for a failed gate is marked `suspect`: it ships in a normal batch,
+    but when that batch fails a check nobody named, it is the first change set aside (see _pick_peel).
     `change`: breaking / feat / fix, the kind of this change (the batch's version level, build/shell_versions.py);
     left out, it is read from the change's own commits (Conventional Commit subjects) and kept on the entry."""
+    if windowed and urgent:
+        raise BatchError("--windowed and --urgent cannot be combined")
     holder, summary = holder.strip(), _normalize_log_text(summary)
     if not holder or not summary:
         raise BatchError("--holder and --summary are both needed (who is shipping, and one line on what ships)")
@@ -1338,6 +1435,15 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                 changes["ticket"] = ticket  # an entry that waited without one (joined before the rule) keeps its place
                 if old.get("ticketVoid"):
                     changes["ticketVoid"] = None
+            if not in_live_batch:
+                if windowed and not urgent:
+                    now_w = RL._now()
+                    in_open, next_utc = beirut_release_window(now_w)
+                    changes["windowed"] = True
+                    changes["windowAfter"] = RL._iso(now_w if in_open else next_utc)
+                elif urgent and old.get("windowed"):
+                    changes["windowed"] = None
+                    changes["windowAfter"] = None
             old = _set_fields(cwd, old["id"], changes, only_if=lambda e: e.get("state") == "waiting") or old
             _remember(cwd, old)
             if not quiet:
@@ -1396,6 +1502,10 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     if ticket:
         entry["ticket"] = ticket
     entry["change"] = _change_record(kind_now)
+    if windowed and not urgent:
+        in_open, next_utc = beirut_release_window(now)
+        entry["windowed"] = True
+        entry["windowAfter"] = RL._iso(now if in_open else next_utc)
     entry = _create_entry(cwd, entry)
     _remember(cwd, entry)
     if not quiet:
@@ -1581,9 +1691,13 @@ def poll_once(cwd: Path, entry_id: str, *, known: dict | None = None, free_for_s
             return "WAITING", (f"{e['id']} is built on a change that has no entry ticket yet ({', '.join(x['id'] for x in lower)}; "
                                "see status), so it waits with it: that change's commits would go live through this one. It "
                                "is led once that change has its ticket."), free
+        if is_window_held(e):
+            return "WAITING", (f"{e['id']} is queued for the next Asia/Beirut release window "
+                               f"({e.get('windowAfter') or '06:00 / 14:00'}) or next urgent batch "
+                               "(re-run with --urgent or lead --flush-window to release sooner)."), free
         if not _held(e):
-            return "WAITING", (f"{e['id']} shares unreleased commits with a change that is held (see status), so it waits with "
-                               "it: led together once that hold ends, or once that change is fixed and joined again."), free
+            return "WAITING", (f"{e['id']} shares unreleased commits with a change that is held or windowed (see status), "
+                               "so it waits with it: led together once that hold ends, or once that change is fixed and joined again."), free
         hold = e.get("hold") or {}
         return "WAITING", (f"{e['id']} is held until {hold.get('until', '?')}: {hold.get('label') or 'a shared check'} failed twice "
                            "with it alone in the batch and could not be compared with main, so nobody was left out. It is led "
@@ -3218,7 +3332,28 @@ def _hold_order(waiting: list[dict], *, company: list[str] | tuple[str, ...] = (
 
 
 def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] | tuple[str, ...] = (),
-               fetch: bool = True) -> list[dict]:
+               fetch: bool = True, flush_window: bool = False, now: dt.datetime | None = None,
+               window_company: bool = False) -> list[dict]:
+    """_hold_pick_core plus Asia/Beirut twice-daily release window gating for `--windowed` entries.
+    Non-windowed entries always lead ahead of window-held entries; `--solo` window-held entries wait for the window."""
+    picked = _hold_pick_core(cwd, app, waiting, company=company, fetch=fetch)
+    if not picked or flush_window or (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1":
+        return picked
+    solo_win_ids = {e["id"] for e in picked if e.get("solo") and is_window_held(e, now=now)}
+    if solo_win_ids:
+        tied_win = ({e["id"] for g in _share_groups(cwd, app, waiting, fetch=fetch)
+                     if any(x["id"] in solo_win_ids for x in g) for e in g}
+                    if len(waiting) > 1 else solo_win_ids)
+        picked = [e for e in picked if e["id"] not in tied_win]
+    non_win = [e for e in picked if not is_window_held(e, now=now)]
+    win_riders = [e for e in picked if is_window_held(e, now=now)]
+    if not non_win and not window_company:
+        return []
+    return non_win + win_riders
+
+
+def _hold_pick_core(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] | tuple[str, ...] = (),
+                    fetch: bool = True) -> list[dict]:
     """_hold_order, and what it leaves behind stays behind whole: a change that shares unreleased commits with a held
     change that is not taken (it is --solo, or has no new company) waits with it, or that change's commits would go
     live through it while its own entry is still held. No git work at all while no held change is left behind.
@@ -3309,12 +3444,13 @@ def _pick_batch(cwd: Path, app: Path, waiting: list[dict], cap: int) -> tuple[li
 
 
 def _refill_after_drop(cwd: Path, app: Path, line: list[dict], kept_cands: list[dict],
-                       cap: int) -> tuple[list[dict], list[dict], list[str]]:
+                       cap: int, *, flush_window: bool = False) -> tuple[list[dict], list[dict], list[str]]:
     """Refill a batch up to `cap` from fresh waiting entries after `drop` removes a failing change."""
     kept_ids = {e["id"] for e in kept_cands}
     fresh_rest = [e for e in _waiting(line) if e["id"] not in kept_ids]
     solo_ids = _solo_group_ids(cwd, app, fresh_rest)[1]  # a --solo change never fills a place in another batch
-    fresh_rest = _hold_pick(cwd, app, [e for e in fresh_rest if e["id"] not in solo_ids], company=sorted(kept_ids))
+    fresh_rest = _hold_pick(cwd, app, [e for e in fresh_rest if e["id"] not in solo_ids], company=sorted(kept_ids),
+                            flush_window=flush_window, window_company=any(not is_window_held(e) for e in kept_cands))
     if not fresh_rest:
         return list(kept_cands), [], []
     picked_fresh = list(fresh_rest) if cap <= 0 else fresh_rest[:max(0, cap - len(kept_cands))]
@@ -3340,7 +3476,7 @@ def _fetch_branches(repo: Path, branches: list[str]) -> None:
 
 
 def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int = RL.DEFAULT_TTL_MIN,
-         quiet: bool = False, max_changes: int | None = None) -> dict:
+         quiet: bool = False, max_changes: int | None = None, flush_window: bool = False) -> dict:
     """Lead a batch: take the release lock and merge the first changes waiting in the line, at most batch_cap() of
     them (see _pick_batch); the rest stay in line for the next batch. Raises RL.LockError (not a BatchError) when
     another session holds the lock."""
@@ -3365,9 +3501,9 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         _write_local_json(cwd, BATCH_FILE, None)  # a batch whose lock is gone
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
-    if not _hold_pick(cwd, app, _waiting(read_line(cwd))):
+    if not _hold_pick(cwd, app, _waiting(read_line(cwd)), flush_window=flush_window):
         if not quiet:
-            print("Nothing is waiting in the line that can be led now (see status for changes that are held, or that "
+            print("Nothing is waiting in the line that can be led now (see status for changes that are held, windowed, or that "
                   "wait for their entry ticket: python build/release_batch.py preflight ...).")
         return {"entries": [], "left_out": [], "notes": [], "version": "", "shell": ""}
     lock = RL.acquire(cwd, holder=holder, purpose="batch release", ttl_min=ttl_min, quiet=True)
@@ -3386,7 +3522,7 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         line = read_line(cwd)  # the line as it is under the lock
         for repo in (cwd, app):
             _fetch_main(repo)
-        fresh = _hold_pick(cwd, app, _waiting(line))  # a held change never stands in the way: last, or not at all
+        fresh = _hold_pick(cwd, app, _waiting(line), flush_window=flush_window)  # a held change never stands in the way: last, or not at all
         cap = batch_cap(max_changes, len(fresh))
         own_ids = set(_local_json(cwd, JOINED_FILE))
         plan = _version_plan(cwd, app, version)
@@ -3404,6 +3540,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
             batch["notes"].append(f"the line is long ({len(fresh)} changes waiting, more than {LONG_LINE_OVER}): this batch "
                                   f"takes up to {cap}, not {MAX_BATCH}")
         batch["cap"] = cap
+        if flush_window:
+            batch["flushWindow"] = True
     except BaseException:
         _give_up(cwd, lock["lockId"])
         raise
@@ -3411,6 +3549,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         # The changes they were to ride beside all fell out while the batch formed (a merge clash, already live,
         # withdrawn): a held change is never led alone, it would only fail the same way. Back to the line.
         batch = dict(batch, entries=[], notes=[*batch["notes"], "only held changes were left in the batch: not led alone"])
+    if batch["entries"] and not flush_window and (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() != "1" and all(is_window_held(e) for e in batch["entries"]):
+        batch = dict(batch, entries=[], notes=[*batch["notes"], "only windowed polish changes were left in the batch outside Asia/Beirut window: waiting for window"])
     if not batch["entries"]:
         _give_up(cwd, lock["lockId"])
         if not quiet:
@@ -3527,7 +3667,8 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
     if batch.get("solo"):  # the batch of one --solo change takes nothing else, also after a drop
         cands, later, pick_notes = list(kept_cands), [], []
     else:
-        cands, later, pick_notes = _refill_after_drop(cwd, app, line, kept_cands, cap)
+        cands, later, pick_notes = _refill_after_drop(cwd, app, line, kept_cands, cap,
+                                                      flush_window=bool(batch.get("flushWindow")))
     for repo in (cwd, app):
         _run(["merge", "--abort"], repo, check=False)
         _run(["reset", "--hard", "-q"], repo)
@@ -3545,10 +3686,14 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
     new["cap"] = cap
     if batch.get("solo"):
         new["solo"] = True
+    if batch.get("flushWindow"):
+        new["flushWindow"] = True
     new["left_out"] = [*batch.get("left_out", []), {"id": hit["id"], "holder": hit.get("holder"), "summary": hit.get("summary"),
                                                       "why": f"gates failed in the batch: {reason}"}, *new["left_out"]]
     if new["entries"] and all(_held(e) for e in new["entries"]):
         new["entries"] = []  # only held changes are left (their company fell out in the rebuild): never led alone
+    if new["entries"] and not batch.get("flushWindow") and (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() != "1" and all(is_window_held(e) for e in new["entries"]):
+        new["entries"] = []  # only windowed polish changes are left outside Beirut window: waiting for window
     if not new["entries"]:
         _give_up(cwd, batch["lockId"])
         if not quiet:
@@ -4095,11 +4240,13 @@ def abort(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> None:
 def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), version: str = "", wait_s: int = DEFAULT_WAIT_S, poll_s: int | None = None,
          quiet: bool = False, force: bool = False, max_changes: int | None = None,
-         solo: bool = False, log_note: str = "", change: str = "") -> tuple[str, str, dict | None]:
+         solo: bool = False, log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False) -> tuple[str, str, dict | None]:
     """Join the line, then lead the batch when nothing is releasing, or wait for the batch this change goes out in.
     Returns (state, message, the batch when LEADER). States: LEADER (this worktree holds the lock: run the release
     steps), SHIPPED (live), LEFT_OUT, GONE, WAITING (run again), TURN (too little time left to form the batch here:
-    run take), HALF_FORMED (a take here was cut off: run abort)."""
+    run take), WINDOWED (queued cleanly for next Asia/Beirut window or urgent batch), HALF_FORMED (run abort)."""
+    if windowed and urgent:
+        raise BatchError("--windowed and --urgent cannot be combined")
     batch_cap(max_changes)  # a bad limit stops here, before the change joins the line
     _validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))
     app = app_root(cwd)
@@ -4112,8 +4259,10 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
     entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, quiet=quiet,
-                 force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change)
+                 force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change, windowed=windowed, urgent=urgent)
     _LAST_SHIP_ENTRY_ID[0] = entry["id"]
+    if windowed and not urgent and is_window_held(entry) and not _hold_pick(cwd, app, _waiting(read_line(cwd)), fetch=False):
+        return ("WINDOWED", f"queued for the next Asia/Beirut release window ({entry.get('windowAfter')}) or next urgent batch.", None)
     started = _mono()
     deadline = started + max(0, wait_s)
     while True:
@@ -5547,7 +5696,7 @@ def _step_minutes(secs: dict, main_pair_wall_secs: float | None = None) -> str:
 
 
 def lead(cwd: Path = ISABI_ROOT, *, holder: str = "", version: str = "", max_changes: int | None = None,
-         from_step: str = "", retries: int = 1, quiet: bool = False) -> tuple[str, str]:
+         from_step: str = "", retries: int = 1, quiet: bool = False, flush_window: bool = False) -> tuple[str, str]:
     """Lead one batch from start to finish. Returns (state, message):
     SHIPPED  the batch is live, on both mains, its entries are marked and the lock is free
     NOTHING  no change to release (nothing waiting, or everything was left out or is live already)
@@ -5560,7 +5709,7 @@ def lead(cwd: Path = ISABI_ROOT, *, holder: str = "", version: str = "", max_cha
     try:
         pid_file = _lead_claim(cwd)
         state, msg = _lead(cwd, holder=holder, version=version, max_changes=max_changes, from_step=from_step,
-                           retries=max(0, retries), quiet=quiet, result=result)
+                           retries=max(0, retries), quiet=quiet, result=result, flush_window=flush_window)
     except RL.LockError as exc:
         result.update({"state": "ERROR", "message": str(exc)})
         raise
@@ -5605,7 +5754,7 @@ def _lead_claim(cwd: Path) -> Path:
 
 
 def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from_step: str, retries: int, quiet: bool,
-          result: dict) -> tuple[str, str]:
+          result: dict, flush_window: bool = False) -> tuple[str, str]:
     def say(text: str) -> None:
         if not quiet:
             print(text, flush=True)
@@ -5629,7 +5778,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                                   "again on AC; the line waits for this PC or another one "
                                   f"({BATTERY_HOLD_ENV}=off takes one anyway).")
         try:
-            batch = take(cwd, holder=holder, version=version, max_changes=max_changes, quiet=quiet)
+            batch = take(cwd, holder=holder, version=version, max_changes=max_changes, quiet=quiet, flush_window=flush_window)
         except BatchError:
             raise
         except RL.LockError as exc:
@@ -6091,6 +6240,8 @@ def _spawn_lead(cwd: Path, *, holder: str, max_changes: int | None, retries: int
     argv = [sys.executable, str(Path(__file__).resolve()), "lead", "--holder", holder, "--retries", str(retries)]
     if max_changes is not None:
         argv += ["--max", str(max_changes)]
+    if (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1":
+        argv += ["--flush-window"]
     rc = subprocess.run(argv, cwd=str(cwd), env=dict(os.environ, **{LEAD_RESULT_ENV: str(out)}), stdin=subprocess.DEVNULL,
                         check=False).returncode
     try:
@@ -6661,7 +6812,7 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
 
 def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None, batches: int = 0,
           wait_s: int = DRIVE_WAIT_S, idle_s: int = 0, poll_s: int = POLL_S, stopped_sessions: bool = False,
-          retries: int = 1, auto_drop: bool = False, quiet: bool = False) -> tuple[str, str]:
+          retries: int = 1, auto_drop: bool = False, quiet: bool = False, flush_window: bool = False) -> tuple[str, str]:
     """Lead batch after batch until the line is empty: the lock never sits free while changes wait. One driver session
     per line is enough; any other session still leads when its own turn comes (the lock decides). With `auto_drop=True`,
     a failure before the deploy leaves out only the change shown to cause it, and nobody when none is (_auto_recover),
@@ -6786,7 +6937,12 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     say(f"[drive] {len(waiting)} waiting; this PC runs on battery: no batch is taken until it is on AC")
                     _sleep(max(0, poll_s))
                     continue
-                if not _hold_pick(cwd, app, waiting):
+                if not _hold_pick(cwd, app, waiting, flush_window=flush_window):
+                    windowed_held = [e for e in waiting if _has_ticket(e) and is_window_held(e)]
+                    if windowed_held and not any(_has_ticket(e) and not _held(e) and not is_window_held(e) for e in waiting):
+                        earliest = min((str(e.get("windowAfter") or "") for e in windowed_held if e.get("windowAfter")), default="?")
+                        return "HELD", (f"{len(windowed_held)} windowed polish change(s) waiting until {earliest} Asia/Beirut window "
+                                        f"(or next urgent batch; pass --flush-window to ship now). {tally()}.")
                     until = min((str((e.get("hold") or {}).get("until") or "") for e in waiting if _held(e)), default="?")
                     unticketed = [e for e in waiting if not _has_ticket(e)]
                     if unticketed and not any(_held(e) for e in waiting):
@@ -6814,7 +6970,17 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             say(f"[drive] the release line cannot be reached ({str(exc).splitlines()[0][:160]}); trying again")
             _sleep(max(0, poll_s))
             continue
-        res = _spawn_lead(cwd, holder=holder, max_changes=max_changes, retries=retries)
+        prev_flush = os.environ.get(FLUSH_WINDOW_ENV)
+        if flush_window:
+            os.environ[FLUSH_WINDOW_ENV] = "1"
+        try:
+            res = _spawn_lead(cwd, holder=holder, max_changes=max_changes, retries=retries)
+        finally:
+            if flush_window:
+                if prev_flush is None:
+                    os.environ.pop(FLUSH_WINDOW_ENV, None)
+                else:
+                    os.environ[FLUSH_WINDOW_ENV] = prev_flush
         state = res.get("state")
         if state not in ("BUSY", "BATTERY"):
             wait_from, busy = None, 0
@@ -6983,6 +7149,7 @@ def _print_status(st: dict) -> None:
         else:
             where = ("waiting" + (f" (its session is quiet: kept in line by {e['drivenBy']})" if e.get("drivenBy") else "")
                      + (" (--solo: ships in a batch of its own)" if e.get("solo") else "")
+                     + (f" [windowed until {e.get('windowAfter') or 'next Asia/Beirut window'}]" if is_window_held(e) else "")
                      + ((f" (HELD until {(e.get('hold') or {}).get('until')}: {(e.get('hold') or {}).get('label')} failed twice "
                          "with nothing to compare it with; nobody was left out, and it is led again beside another change)")
                         if _held(e) else ""))
@@ -7006,6 +7173,10 @@ def _add_ship_args(p: argparse.ArgumentParser) -> None:
                         "takes back, is this change alone); it costs the line one whole batch, so not for ordinary changes")
     p.add_argument("--log-note", default="", metavar="TEXT",
                    help="optional 1-line release-log detail (key functions, #id:conditional anchors, gates) written at done")
+    p.add_argument("--windowed", "--polish", dest="windowed", action="store_true",
+                   help="hold non-urgent shell polish for the twice-daily Asia/Beirut release windows (06:00 and 14:00) or next urgent batch")
+    p.add_argument("--urgent", action="store_true",
+                   help="bypass windowed polish hold and release immediately")
     _add_change_arg(p)
 
 
@@ -7065,6 +7236,7 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--version", default="")
     t.add_argument("--max", type=int, default=None, dest="max_changes", metavar="N",
                    help=f"at most N changes in the batch (default {MAX_BATCH}, or {MAX_BATCH_ENV}; 0 = no limit)")
+    t.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     d = sub.add_parser("drop", help="leader: leave a change out (its gate failed) and rebuild the batch")
     d.add_argument("entry")
     d.add_argument("--reason", required=True)
@@ -7086,6 +7258,7 @@ def main(argv: list[str] | None = None) -> int:
     ld.add_argument("--from", default="", dest="from_step", choices=LEAD_FROM,
                     help="start at this step (the ones before it were done by hand); default: where the last run stopped")
     ld.add_argument("--retries", type=int, default=1, help="run a failed gate again this many times (default 1)")
+    ld.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     dv = sub.add_parser("drive", help="lead batch after batch until the line is empty (one driver session for the line); "
                                       "run it in the background")
     dv.add_argument("--holder", required=True)
@@ -7101,7 +7274,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="on a failure before the deploy, find the change that causes it and leave only that one out, then "
                          "keep driving: a failure is first seen twice, changes are set aside quietly to narrow it down, "
                          "and a check that fails on main itself leaves nobody out")
+    dv.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     args = ap.parse_args(argv)
+    if args.cmd in ("ship", "join") and getattr(args, "windowed", False) and getattr(args, "urgent", False):
+        ap.error("--windowed and --urgent cannot be combined")
     if getattr(args, "wait", 0) < 0 or getattr(args, "wait", 0) > 3600:  # noqa: PLR2004
         ap.error("--wait must be 0 to 3600 seconds")
     if args.cmd == "preflight" and not args.holder.strip():
@@ -7123,7 +7299,8 @@ def main(argv: list[str] | None = None) -> int:
             state, msg, _batch = ship(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                                       site_branch=args.site_branch, gates=args.gate, version=args.version, wait_s=args.wait,
                                       force=args.force, max_changes=args.max_changes, solo=args.solo,
-                                      no_ticket=args.no_ticket, log_note=args.log_note, change=args.change)
+                                      no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
+                                      windowed=args.windowed, urgent=args.urgent)
             print(f"RESULT: {state}: {msg}")
             if state == "WAITING":
                 if not args.no_keepalive:
@@ -7132,6 +7309,8 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"Background heartbeat active for {eid} (stays fresh past 3 h).")
                 if "wait --id" not in msg:  # offline: the message names the wait command instead
                     print("Run the same ship command again to keep waiting (a place in line is kept).")
+            elif state == "WINDOWED":
+                print("Waiting cleanly for the Asia/Beirut window (lead --flush-window or ship --urgent releases sooner).")
             elif state == "TURN":
                 print(f'Lead the batch now, in the background or with a long timeout (it can take minutes):\n'
                       f'  python build/release_batch.py take --holder "{args.holder}"')
@@ -7139,7 +7318,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "join":
             entry = join(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                          site_branch=args.site_branch, gates=args.gate, force=args.force, solo=args.solo,
-                         no_ticket=args.no_ticket, log_note=args.log_note, change=args.change)
+                         no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
+                         windowed=args.windowed, urgent=args.urgent)
             if not args.no_keepalive and entry.get("state") == "waiting" and _spawn_keepalive(cwd, entry["id"]):
                 print(f"Background heartbeat active for {entry['id']} (stays fresh past 3 h).")
         elif args.cmd == "preflight":
@@ -7161,7 +7341,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "keepalive":
             return run_keepalive(cwd, args.id, interval_s=max(1, args.interval))
         elif args.cmd == "take":
-            batch = take(cwd, holder=args.holder, version=args.version, max_changes=args.max_changes)
+            batch = take(cwd, holder=args.holder, version=args.version, max_changes=args.max_changes,
+                         flush_window=args.flush_window)
             if batch["entries"]:
                 shell = batch.get("shell")
                 print(f"RESULT: LEADER: batch {('v' + shell) if shell else '(no shell change)'} with {len(batch['entries'])} change(s)"
@@ -7176,13 +7357,13 @@ def main(argv: list[str] | None = None) -> int:
             abort(cwd)
         elif args.cmd == "lead":
             state, msg = lead(cwd, holder=args.holder, version=args.version, max_changes=args.max_changes,
-                              from_step=args.from_step, retries=args.retries)
+                              from_step=args.from_step, retries=args.retries, flush_window=args.flush_window)
             print(f"RESULT: {state}: {msg}")
             return {"SHIPPED": 0, "NOTHING": 0, "BUSY": 4, "BATTERY": 5}.get(state, 1)
         elif args.cmd == "drive":
             state, msg = drive(cwd, holder=args.holder, max_changes=args.max_changes, batches=args.batches, wait_s=args.wait,
                                idle_s=args.idle, stopped_sessions=args.stopped_sessions, retries=args.retries,
-                               auto_drop=args.auto_drop)
+                               auto_drop=args.auto_drop, flush_window=args.flush_window)
             print(f"RESULT: {state}: {msg}")
             return {"EMPTY": 0, "DONE": 0, "WAITING": 0}.get(state, 1)
         else:

@@ -501,6 +501,7 @@ _SEED_GATE_KEEP_JS = frozenset({"js/seed_manifest.js", "js/local_dev_roster.js"}
 _SPLIT_LOCALE_JS = frozenset({"js/i18n_ar.js", "js/i18n_fr.js"})
 # Retired files sync_app.py removes from the bundle itself; never compared either way.
 _RETIRED_JS = frozenset({"js/seed_data.js"})
+_HASHED_JS_RE = re.compile(r"^(js/[A-Za-z0-9_-]+)\.[0-9a-f]{10}\.js$")
 
 
 def _synced_js_header(rel_posix: str, src_bytes: bytes, *, split_i18n: bool = False) -> bytes:
@@ -556,6 +557,14 @@ def _check_bundle_from_app_source(shipped_js: dict[str, bytes], src_js: dict[str
     bad: list[str] = []
     for rel, body in sorted(shipped_js.items()):
         if rel in skip:
+            continue
+        hm_js = _HASHED_JS_RE.match(rel)
+        if hm_js:
+            canon_rel = f"{hm_js.group(1)}.js"
+            if canon_rel not in shipped_js:
+                bad.append(f"{rel} (hashed twin missing canonical {canon_rel})")
+            elif body != shipped_js[canon_rel]:
+                bad.append(f"{rel} (hashed twin differs from {canon_rel})")
             continue
         src = src_js.get("js/i18n.js" if rel in _SPLIT_LOCALE_JS else rel)
         if src is None:

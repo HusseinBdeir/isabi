@@ -63,6 +63,10 @@ RAW_JS_FILES = {
 }
 
 SYNC_JS_STAMP_PREFIX = b"/* isabi-sync sha256:"
+SYNC_CSS_STAMP_PREFIX = b"/* isabi-sync sha256:"
+SYNC_HTML_STAMP_PREFIX = "<!-- isabi-sync-src sha256:"
+SYNC_SW_SRC_STAMP_PREFIX = "/* isabi-sync-src sha256:"
+HASHED_ASSET_RE = re.compile(r"^([A-Za-z0-9_-]+)\.([0-9a-f]{10})\.(js|css)$")
 _I18N_DICT_START = "  const DICT = {\n    en: {},\n    ar: "
 _I18N_DICT_END = "\n  };\n\n"
 _ANCHOR_COMMENT_RE = re.compile(
@@ -90,6 +94,21 @@ def expected_synced_js_header(rel_posix: str, src_bytes: bytes, *, split_i18n: b
         domain = b"js-v1:"
     digest = hashlib.sha256(domain + src_bytes).hexdigest()
     return f"/* isabi-sync sha256:{digest} */\n".encode("ascii")
+
+
+def expected_synced_css_header(rel_posix: str, src_bytes: bytes) -> bytes:
+    digest = hashlib.sha256(b"css-v1:" + src_bytes).hexdigest()
+    return f"/* isabi-sync sha256:{digest} */\n".encode("ascii")
+
+
+def hashed_asset_rel_for_canonical(rel_posix: str, content_bytes: bytes) -> str:
+    """Return e.g. `js/app.<sha10>.js` or `css/app.<sha10>.css` for canonical stamped asset bytes."""
+    norm_rel = rel_posix.replace("\\", "/").lstrip("/")
+    parent, fname = os.path.split(norm_rel)
+    stem, ext = os.path.splitext(fname)
+    sha10 = hashlib.sha256(content_bytes).hexdigest()[:10]
+    hashed_name = f"{stem}.{sha10}{ext}"
+    return f"{parent}/{hashed_name}" if parent else hashed_name
 
 
 def find_esbuild_binary() -> str | None:
@@ -125,6 +144,100 @@ def find_esbuild_binary() -> str | None:
                     continue
                 return cand
     return None
+
+
+def _python_fallback_trim_css(src_txt: str) -> str:
+    out_lines: list[str] = []
+    for raw_ln in src_txt.replace("\r\n", "\n").split("\n"):
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        out_lines.append(stripped)
+    return "\n".join(out_lines) + "\n"
+
+
+def minify_css_bytes(src_bytes: bytes, *, esbuild_bin: str | None = None) -> bytes:
+    clean_in = src_bytes.replace(b"\r\n", b"\n")
+    txt = clean_in.decode("utf-8")
+    if esbuild_bin and len(clean_in) >= 512:
+        chk = _ORIG_SUBPROCESS_RUN(
+            [
+                esbuild_bin,
+                "--loader=css",
+                "--minify-whitespace",
+                "--charset=utf8",
+                "--legal-comments=inline",
+                "--log-level=silent",
+            ],
+            input=clean_in,
+            capture_output=True,
+            timeout=120,
+        )
+        if chk.returncode != 0 or not chk.stdout:
+            err_msg = chk.stderr.decode("utf-8", errors="replace").strip()[:400]
+            raise SystemExit(f"ERROR: esbuild CSS minification failed (exit {chk.returncode}): {err_msg}")
+        min_txt = chk.stdout.decode("utf-8").replace("\r\n", "\n")
+        if not min_txt.endswith("\n"):
+            min_txt += "\n"
+        return min_txt.encode("utf-8")
+    return _python_fallback_trim_css(txt).encode("utf-8")
+
+
+def rewrite_synced_index_html(raw_idx_bytes: bytes, asset_map: dict[str, str]) -> bytes:
+    """Stamp source digest + inject __MFG_ASSET_MAP and rewrite shell JS/CSS ?v= links to hashed files."""
+    clean_raw = raw_idx_bytes.replace(b"\r\n", b"\n")
+    src_sha = hashlib.sha256(clean_raw).hexdigest()
+    txt = clean_raw.decode("utf-8")
+    ref_re = re.compile(r"(\./)?((?:js|css)/[A-Za-z0-9_-]+\.(?:js|css))\?v=[0-9.]+")
+
+    def _sub_ref(m: re.Match[str]) -> str:
+        rel_key = m.group(2)
+        mapped = asset_map.get(rel_key)
+        if not mapped:
+            return m.group(0)
+        hashed_rel = mapped[2:] if mapped.startswith("./") else mapped
+        return (m.group(1) or "") + hashed_rel
+
+    txt = ref_re.sub(_sub_ref, txt)
+    stamp_and_map = (
+        f"{SYNC_HTML_STAMP_PREFIX}{src_sha} -->\n"
+        f"  <script id=\"mfgAssetMap\">window.__MFG_ASSET_MAP={json.dumps(asset_map, sort_keys=True, separators=(',', ':'))};</script>\n"
+    )
+    anchor = '<script id="pre">' if '<script id="pre">' in txt else '<script id="kioskLiteLoader">'
+    if anchor in txt:
+        txt = txt.replace(anchor, stamp_and_map + "  " + anchor, 1)
+    else:
+        txt = stamp_and_map + txt
+    return txt.encode("utf-8")
+
+
+def rewrite_synced_sw_js(raw_sw_bytes: bytes, asset_map: dict[str, str]) -> bytes:
+    """Keep SHELL_CACHE on line 1, inject source digest + KNOWN_HASHED_ASSETS on line 2, and hash precache entries."""
+    clean_raw = raw_sw_bytes.replace(b"\r\n", b"\n")
+    src_sha = hashlib.sha256(clean_raw).hexdigest()
+    txt = clean_raw.decode("utf-8")
+    ref_re = re.compile(r"(\./)((?:js|css)/[A-Za-z0-9_-]+\.(?:js|css))\?v=(?:[0-9.]+|\$\{SHELL_VER\})")
+
+    def _sub_ref(m: re.Match[str]) -> str:
+        rel_key = m.group(2)
+        mapped = asset_map.get(rel_key)
+        if not mapped:
+            return m.group(0)
+        hashed_rel = mapped[2:] if mapped.startswith("./") else mapped
+        return m.group(1) + hashed_rel
+
+    txt = ref_re.sub(_sub_ref, txt)
+    known = sorted(asset_map.values())
+    inject = (
+        f"{SYNC_SW_SRC_STAMP_PREFIX}{src_sha} */\n"
+        f"const KNOWN_HASHED_ASSETS = {json.dumps(known, separators=(',', ':'))};\n"
+    )
+    nl_idx = txt.find("\n")
+    if nl_idx >= 0:
+        txt = txt[: nl_idx + 1] + inject + txt[nl_idx + 1 :]
+    else:
+        txt = txt + "\n" + inject
+    return txt.encode("utf-8")
 
 
 def _python_fallback_trim_js(src_txt: str) -> str:
@@ -343,7 +456,9 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_trading_packing_scan.mjs", "node"),  # Trading Smart Scan Packing List & B/L Batch Extractor + Quote PDF Thumbnails & Share Card PNG Export
     ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),  # Phase 2 + Rec #1: 5 sibling verticals + rollup Official Only exclusion, Rec #1 #tables & Ctrl+K cross-register review, EN/AR/FR
     ("isabi-app", "build/verify_speed_wave2a.mjs", "node"),  # Speed Wave 2A: micro-step idle prewarm, WebKit iOS 18.2 two-step paint, <500ms first-visit entities/statements/fleet_equip & $0.00 parity across 6 verticals
-    ("isabi", "build/verify_bundle_minify_and_i18n.py", "python"),  # Speed Wave 1: esbuild JS minification + sha256 stamp, split i18n_{ar,fr}.js, lazy LOWER_DICT & 7-module SW SHELL_ASSETS trim
+    ("isabi", "build/verify_bundle_minify_and_i18n.py", "python"),  # Speed Wave 1 & 2B: esbuild JS/CSS minification + sha256 stamp, hashed assets, split i18n_{ar,fr}.js, lazy LOWER_DICT & SW trim
+    ("isabi-app", "build/verify_speed_wave2b.mjs", "node"),       # Speed Wave 2B: lazy secondary modules (rdl_reports, fleet_pnl, demo_workspace) & SW hashed carry-forward
+    ("isabi", "build/verify_cloudflare_rum.py", "python"),        # Cloudflare Web Analytics RUM telemetry summary reader (offline mocked tests)
     ("isabi-app", "build/verify_off_hours_phase_b.mjs", "node"),  # Trimmed Phase B: Shift Classifier, #sales/#raw & #pbi shift filters, Off-Hours trend & 14d Night Cash audit, 1-tap Ghost WhatsApp Check
     ("isabi", "build/verify_statutory_seals_edge.mjs", "node"),  # Edge: statutory_filing_seals AES-256-GCM R2 + D1 metadata, RBAC, step-up & tamper guard
     ("isabi-app", "build/verify_official_books_phase_c.mjs", "node"),  # Official Books Phase C (Option C2) + Rec #3 + internal HT/VAT/TTC/CSV reconciliation across all 6 verticals
@@ -1563,7 +1678,10 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
 
         esbuild_bin = find_esbuild_binary()
         js_minify_jobs: list[tuple[str, str, str]] = []
+        css_minify_jobs: list[tuple[str, str, str]] = []
         i18n_split_job: tuple[str, str] | None = None
+        asset_map: dict[str, str] = {}
+        active_hashed_paths: set[str] = set()
 
         for dname in SUB_DIRS:
             src_dir = os.path.join(APP_SRC_ROOT, dname)
@@ -1583,34 +1701,78 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
                     src_file = os.path.join(root, f)
                     dst_file = os.path.join(target_root, f)
                     if dname == "js" and f.endswith(".js") and not (rel == "." and f in RAW_JS_FILES):
+                        if rel == "." and HASHED_ASSET_RE.match(f):
+                            continue
                         rel_posix = os.path.relpath(src_file, APP_SRC_ROOT).replace("\\", "/")
                         if rel == "." and f == "i18n.js":
                             i18n_split_job = (src_file, target_root)
                         else:
                             js_minify_jobs.append((rel_posix, src_file, dst_file))
                         continue
+                    if dname == "css" and rel == "." and f.endswith(".css"):
+                        if HASHED_ASSET_RE.match(f):
+                            continue
+                        rel_posix = os.path.relpath(src_file, APP_SRC_ROOT).replace("\\", "/")
+                        css_minify_jobs.append((rel_posix, src_file, dst_file))
+                        continue
                     shutil.copyfile(src_file, dst_file)
                     copied += 1
 
-        def _build_one_js(job: tuple[str, str, str]) -> int:
+        def _build_one_js(job: tuple[str, str, str]) -> tuple[int, str | None, bytes | None]:
             rel_posix, src_file, dst_file = job
             with open(src_file, "rb") as fh:
                 src_bytes = fh.read()
             hdr = expected_synced_js_header(rel_posix, src_bytes)
             body = minify_js_bytes(src_bytes, esbuild_bin=esbuild_bin)
+            final_bytes = hdr + body
             with open(dst_file, "wb") as fh:
-                fh.write(hdr + body)
+                fh.write(final_bytes)
+            top_rel = rel_posix if "/" in rel_posix and rel_posix.count("/") == 1 else None
+            return 1, top_rel, final_bytes
+
+        def _build_one_css(job: tuple[str, str, str]) -> tuple[int, str, bytes]:
+            rel_posix, src_file, dst_file = job
+            with open(src_file, "rb") as fh:
+                src_bytes = fh.read()
+            hdr = expected_synced_css_header(rel_posix, src_bytes)
+            body = minify_css_bytes(src_bytes, esbuild_bin=esbuild_bin)
+            final_bytes = hdr + body
+            with open(dst_file, "wb") as fh:
+                fh.write(final_bytes)
+            return 1, rel_posix, final_bytes
+
+        def _register_hashed(rel_posix: str | None, final_bytes: bytes | None) -> int:
+            if not rel_posix or final_bytes is None:
+                return 0
+            hashed_rel = hashed_asset_rel_for_canonical(rel_posix, final_bytes)
+            hashed_dst = os.path.join(APP_OUT, *hashed_rel.split("/"))
+            with open(hashed_dst, "wb") as fh:
+                fh.write(final_bytes)
+            asset_map[rel_posix] = "./" + hashed_rel
+            active_hashed_paths.add(os.path.normcase(os.path.abspath(hashed_dst)))
             return 1
 
         if js_minify_jobs:
             workers = max(1, min(4, len(js_minify_jobs), os.cpu_count() or 2))
             if workers == 1:
                 for job in js_minify_jobs:
-                    copied += _build_one_js(job)
+                    n_done, r_p, fb = _build_one_js(job)
+                    copied += n_done + _register_hashed(r_p, fb)
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                    for n_done in pool.map(_build_one_js, js_minify_jobs):
-                        copied += n_done
+                    for n_done, r_p, fb in pool.map(_build_one_js, js_minify_jobs):
+                        copied += n_done + _register_hashed(r_p, fb)
+
+        if css_minify_jobs:
+            workers = max(1, min(4, len(css_minify_jobs), os.cpu_count() or 2))
+            if workers == 1:
+                for job in css_minify_jobs:
+                    n_done, r_p, fb = _build_one_css(job)
+                    copied += n_done + _register_hashed(r_p, fb)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    for n_done, r_p, fb in pool.map(_build_one_css, css_minify_jobs):
+                        copied += n_done + _register_hashed(r_p, fb)
 
         if i18n_split_job is not None:
             i18n_src_file, i18n_dst_dir = i18n_split_job
@@ -1625,19 +1787,46 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
                     ("i18n_fr.js", "js/i18n_fr.js", fr_bundle),
                 ):
                     hdr = expected_synced_js_header(out_rel, i18n_src_bytes, split_i18n=True)
+                    final_bytes = hdr + out_body
                     with open(os.path.join(i18n_dst_dir, out_name), "wb") as fh:
-                        fh.write(hdr + out_body)
-                    copied += 1
+                        fh.write(final_bytes)
+                    copied += 1 + _register_hashed(out_rel, final_bytes)
             else:
                 hdr = expected_synced_js_header("js/i18n.js", i18n_src_bytes, split_i18n=False)
                 body = minify_js_bytes(i18n_src_bytes, esbuild_bin=esbuild_bin)
+                final_bytes = hdr + body
                 with open(os.path.join(i18n_dst_dir, "i18n.js"), "wb") as fh:
-                    fh.write(hdr + body)
-                copied += 1
+                    fh.write(final_bytes)
+                copied += 1 + _register_hashed("js/i18n.js", final_bytes)
                 for extra_loc in ("i18n_ar.js", "i18n_fr.js"):
                     stale_loc = os.path.join(i18n_dst_dir, extra_loc)
                     if os.path.exists(stale_loc):
                         os.remove(stale_loc)
+
+        # Prune stale content-hashed JS/CSS files from prior sync passes
+        for sub_name in ("js", "css"):
+            sub_dir = os.path.join(APP_OUT, sub_name)
+            if not os.path.isdir(sub_dir):
+                continue
+            for entry_name in os.listdir(sub_dir):
+                if HASHED_ASSET_RE.match(entry_name):
+                    cand_p = os.path.normcase(os.path.abspath(os.path.join(sub_dir, entry_name)))
+                    if cand_p not in active_hashed_paths:
+                        os.remove(os.path.join(sub_dir, entry_name))
+
+        # Rewrite app/index.html and app/sw.js with deterministic content-hashed URLs & KNOWN_HASHED_ASSETS
+        raw_idx_src = os.path.join(APP_SRC_ROOT, "index.html")
+        if os.path.isfile(raw_idx_src):
+            with open(raw_idx_src, "rb") as fh:
+                raw_idx_bytes = fh.read()
+            with open(os.path.join(APP_OUT, "index.html"), "wb") as fh:
+                fh.write(rewrite_synced_index_html(raw_idx_bytes, asset_map))
+        raw_sw_src = os.path.join(APP_SRC_ROOT, "sw.js")
+        if os.path.isfile(raw_sw_src):
+            with open(raw_sw_src, "rb") as fh:
+                raw_sw_bytes = fh.read()
+            with open(os.path.join(APP_OUT, "sw.js"), "wb") as fh:
+                fh.write(rewrite_synced_sw_js(raw_sw_bytes, asset_map))
 
         # Overwrite local_dev_roster.js with an empty public stub so real staff seats/emails never ship in /app/js/
         public_roster_stub = os.path.join(APP_OUT, "js", "local_dev_roster.js")

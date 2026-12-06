@@ -290,9 +290,18 @@ export async function onRequest(context) {
   if (!res || res.status === 101) return res;
 
   const isPreviewPagesDev = rawHost.endsWith('.pages.dev');
-  if (res.status === 404 || isPreviewPagesDev) {
+  const isImmutableHashedShellAsset =
+    (request.method === 'GET' || request.method === 'HEAD') &&
+    res.status === 200 &&
+    /^\/app\/(?:js|css)\/[a-z0-9_-]+\.[0-9a-f]{10}\.(?:js|css)$/i.test(pLower);
+  if (res.status === 404 || isPreviewPagesDev || isImmutableHashedShellAsset) {
     const hdrs = new Headers(res.headers);
-    hdrs.set('X-Robots-Tag', 'noindex, nofollow');
+    if (isPreviewPagesDev || res.status === 404) {
+      hdrs.set('X-Robots-Tag', 'noindex, nofollow');
+    }
+    if (isImmutableHashedShellAsset) {
+      hdrs.set('Cache-Control', 'public, max-age=31536000, immutable');
+    }
     if (res.status === 404) {
       hdrs.set('Cache-Control', 'no-store');
       if (!hdrs.has('Strict-Transport-Security')) hdrs.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
