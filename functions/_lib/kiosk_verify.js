@@ -783,6 +783,178 @@ function posNum(v, min, max) {
   return n;
 }
 
+function asciiPosText(v, max = 80) {
+  return String(v === null || v === undefined ? '' : v)
+    .replace(/[\u2013\u2014\u2212]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+function posDefaultOutlets(company) {
+  if (/platinum/i.test(String(company || ''))) {
+    return ['Reception & Gate', 'Executive Lounge', 'Grand Ballroom', 'Room Service'];
+  }
+  if (/palms/i.test(String(company || ''))) {
+    return ['Gate Desk', 'Main Dining', 'Pool Bar', 'Beach Cabanas', 'Wedding & Banquet'];
+  }
+  return ['Gate Desk', 'Main Dining', 'Pool Bar', 'Beach Cabanas', 'Shisha Lounge'];
+}
+
+function resolvePosMenuVatRate(category, rawVat) {
+  if (/diesel|tip|gratuities|exempt/i.test(String(category || ''))) return 0;
+  if (rawVat === 0 || rawVat === '0') return 0;
+  return 11;
+}
+
+function resolvePosPrepStation(category, rawStation) {
+  const st = asciiPosText(rawStation, 48);
+  if (st) return st;
+  const c = String(category || '');
+  if (/entrance|admission|gate|chair|valet/i.test(c)) return 'Gate / No Prep';
+  if (/cocktail|bar|drink|beverage|coffee|juice|wine|spirit/i.test(c)) return 'Pool & Main Bar';
+  if (/shisha|hookah|argileh/i.test(c)) return 'Shisha Station';
+  if (/raw bar|salad|cold|carpaccio|sushi/i.test(c)) return 'Cold & Raw Kitchen';
+  if (/banquet|ballroom|pastry|dessert|wedding/i.test(c)) return 'Pastry & Banquet';
+  return 'Hot Kitchen';
+}
+
+function resolvePosStationOutput(prepStation, rawOutput) {
+  const out = String(rawOutput || '').trim().toLowerCase();
+  if (out === 'both' || out === 'kds_only' || out === 'printer_only' || out === 'gate_ticket') return out;
+  if (/gate\s*\/\s*no\s*prep/i.test(String(prepStation || ''))) return 'gate_ticket';
+  return 'both';
+}
+
+async function handlePosCatalogSync(env, body, siteKey, nowIso) {
+  const company = posCompanyOf(siteKey);
+  if (!company) return kioskJson({ ok: false, error: 'Unknown resort site.' }, 400);
+  const todayIso = String(nowIso || '').slice(0, 10) || new Date().toISOString().slice(0, 10);
+  let customRows = [];
+  try {
+    const res = await env.DB.prepare(
+      `SELECT bucket, row_id, updated_at, payload_json
+       FROM industry_custom_rows
+       WHERE bucket IN ('hsp_menu', 'hsp_modifiers', 'hsp_tariffs', 'hsp_outlets')
+         AND LOWER(TRIM(company)) = LOWER(TRIM(?1))
+         AND COALESCE(voided, 0) = 0
+       ORDER BY bucket ASC, row_id ASC`
+    ).bind(company).all();
+    customRows = res.results || [];
+  } catch (_) {
+    customRows = [];
+  }
+
+  let fxRate = null;
+  try {
+    const fxRes = await env.DB.prepare(
+      `SELECT start_date, end_date, amount, currency
+       FROM fx_rates
+       WHERE COALESCE(voided, 0) = 0
+       ORDER BY start_date DESC LIMIT 25`
+    ).all();
+    for (const r of (fxRes.results || [])) {
+      const sd = String(r.start_date || '').slice(0, 10);
+      const ed = String(r.end_date || '').trim();
+      const cur = String(r.currency || 'LBP').trim().toUpperCase();
+      if (cur && cur !== 'LBP' && !/LBP/i.test(cur)) continue;
+      if (sd && sd > todayIso) continue;
+      if (ed && ed !== 'Open' && ed < todayIso) continue;
+      const amt = Number(r.amount || 0);
+      if (Number.isFinite(amt) && amt >= 1000) { fxRate = amt; break; }
+    }
+  } catch (_) {
+    fxRate = null;
+  }
+
+  const rawMenu = [];
+  const modifiers = [];
+  const tariffs = [];
+  const outletSet = new Set(posDefaultOutlets(company));
+  for (const r of customRows) {
+    const obj = safeParseJson(r.payload_json, null);
+    if (!obj || obj.voided) continue;
+    const b = String(r.bucket || '');
+    if (b === 'hsp_menu') {
+      rawMenu.push({ rowId: String(r.row_id || ''), updatedAt: String(r.updated_at || ''), obj });
+    } else if (b === 'hsp_modifiers') {
+      modifiers.push({
+        id: String(obj.id || r.row_id || ''),
+        name: asciiPosText(obj.name || 'Modifier Group', 60),
+        required: Boolean(obj.required),
+        minSel: Math.max(0, Math.min(20, Math.round(Number(obj.min_sel != null ? obj.min_sel : (obj.required ? 1 : 0)) || 0))),
+        maxSel: Math.max(1, Math.min(30, Math.round(Number(obj.max_sel != null ? obj.max_sel : 5) || 5))),
+        options: Array.isArray(obj.options) ? obj.options.slice(0, 40).map(o => ({
+          name: asciiPosText(o && o.name, 50),
+          price: round2(Number((o && (o.price_usd != null ? o.price_usd : o.price)) || 0)),
+          stockSku: asciiPosText(o && o.stock_sku, 40),
+        })).filter(o => o.name) : [],
+      });
+    } else if (b === 'hsp_tariffs') {
+      tariffs.push({
+        id: String(obj.id || r.row_id || ''),
+        tier: asciiPosText(obj.tier, 60),
+        menuSku: asciiPosText(obj.menu_sku || obj.sku, 40),
+        season: asciiPosText(obj.season, 60),
+        startDate: String(obj.start_date || '').slice(0, 10),
+        endDate: String(obj.end_date || 'Open'),
+        seasonalRate: round2(Number(obj.seasonal_rate_usd != null ? obj.seasonal_rate_usd : obj.season_contract_usd || 0)),
+        nightlyRate: round2(Number(obj.nightly_rate_usd != null ? obj.nightly_rate_usd : obj.daily_chalet_ttc_usd || 0)),
+      });
+    } else if (b === 'hsp_outlets') {
+      const nm = asciiPosText(obj.name || obj.outlet, 60);
+      if (nm) outletSet.add(nm);
+    }
+  }
+
+  const items = rawMenu.map(({ rowId, updatedAt, obj }) => {
+    const sku = asciiPosText(obj.sku || obj.id || rowId, 40);
+    const name = asciiPosText(obj.item || obj.name || sku, 80);
+    const ticket = asciiPosText(obj.ticket || name, 48);
+    const category = asciiPosText(obj.category || 'Restaurant F&B', 60);
+    const outlet = asciiPosText(obj.outlet || (/entrance|admission|gate/i.test(category) ? 'Gate Desk' : 'All Outlets'), 60);
+    if (outlet && outlet !== 'All Outlets') outletSet.add(outlet);
+    const prepStation = resolvePosPrepStation(category, obj.prep_station);
+    const stationOutput = resolvePosStationOutput(prepStation, obj.station_output);
+    const stockMode = (obj.stock_mode === 'recipe_bom' || obj.stock_mode === 'direct_sku' || obj.stock_mode === 'non_stock')
+      ? obj.stock_mode
+      : (/entrance|admission|chair|valet/i.test(category) ? 'non_stock' : (Number(obj.recipe_cost || 0) > 0 ? 'recipe_bom' : 'direct_sku'));
+    return {
+      id: String(obj.id || rowId),
+      sku,
+      name,
+      ticket,
+      category,
+      outlet,
+      price: round2(Number(obj.price_ttc != null ? obj.price_ttc : (obj.price || 0))),
+      cur: 'USD',
+      vatRate: resolvePosMenuVatRate(category, obj.vat_rate),
+      stockMode,
+      stockSku: asciiPosText(obj.stock_sku || '', 40),
+      recipeCost: round2(Number(obj.recipe_cost || 0)),
+      prepStation,
+      stationOutput,
+      modifierGroups: Array.isArray(obj.modifier_groups) ? obj.modifier_groups.map(x => String(x || '').trim()).filter(Boolean).slice(0, 20) : [],
+      soldOut: Boolean(obj.sold_out),
+      sortOrder: Number.isFinite(Number(obj.sort_order)) ? Number(obj.sort_order) : 0,
+      icon: typeof obj.icon === 'string' ? obj.icon.slice(0, 8) : '',
+      tint: /^#[0-9a-f]{6}$/i.test(String(obj.tint || '')) ? String(obj.tint) : '',
+      updatedAt: String(obj.updated_at || updatedAt || ''),
+    };
+  });
+
+  const outlets = Array.from(outletSet);
+  const rev = (await sha256Hex(JSON.stringify({ company, fxRate, outlets, items, modifiers, tariffs }))).slice(0, 16);
+  const clientRev = String((body && body.rev) || '').trim();
+  if (clientRev && clientRev === rev) {
+    return kioskJson({ ok: true, site: siteKey.toUpperCase(), company, rev, unchanged: true, fxRate });
+  }
+  return kioskJson({ ok: true, site: siteKey.toUpperCase(), company, rev, unchanged: false, fxRate, outlets, items, modifiers, tariffs });
+}
+
 function validatePosSale(s, siteKey, maxDay, minDay) {
   if (!s || typeof s !== 'object') return { ok: false, reason: 'not-an-object' };
   const id = String(s.id || '').trim();
@@ -791,6 +963,12 @@ function validatePosSale(s, siteKey, maxDay, minDay) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || (maxDay && day > maxDay) || (minDay && day < minDay)) return { ok: false, id, reason: 'bad-day' };
   if (s.resort !== undefined && s.resort !== null && normSiteKey(s.resort) !== siteKey) {
     return { ok: false, id, reason: 'other-site' };
+  }
+  if (s.outlet !== undefined && s.outlet !== null && typeof s.outlet !== 'string') {
+    return { ok: false, id, reason: 'bad-outlet' };
+  }
+  if (typeof s.outlet === 'string' && s.outlet.trim().length > 60) {
+    return { ok: false, id, reason: 'bad-outlet' };
   }
   const totalUsd = posNum(s.totalUSD, 0, 1e6);
   const totalLbp = posNum(s.totalLBP, 0, 1e12);
@@ -802,6 +980,13 @@ function validatePosSale(s, siteKey, maxDay, minDay) {
   }
   if (s.lines !== undefined && (!Array.isArray(s.lines) || s.lines.length > 100)) {
     return { ok: false, id, reason: 'bad-lines' };
+  }
+  if (Array.isArray(s.lines)) {
+    for (const ln of s.lines) {
+      if (ln && ln.modifiers !== undefined && (!Array.isArray(ln.modifiers) || ln.modifiers.length > 20)) {
+        return { ok: false, id, reason: 'bad-lines' };
+      }
+    }
   }
   const json = JSON.stringify(s);
   if (json.length > POS_MAX_SALE_JSON_BYTES) return { ok: false, id, reason: 'too-large' };
@@ -827,7 +1012,7 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
   const company = posCompanyOf(siteKey);
   if (!company) return false;
   const res = await db.prepare(
-    `SELECT user_name, total_usd, net_usd, net_lbp, rate FROM kiosk_pos_sales
+    `SELECT user_name, total_usd, net_usd, net_lbp, rate, payload_json FROM kiosk_pos_sales
      WHERE site_key = ?1 AND day = ?2 AND user_id = ?3 AND voided = 0 ORDER BY updated_at, id`
   ).bind(siteKey, day, userId).all();
   const rows = res.results || [];
@@ -836,6 +1021,7 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
   let collectedLbp = 0;
   let collectedTotal = 0;
   let cashier = '';
+  const nonGateOutlets = new Set();
   for (const r of rows) {
     const rate = Number(r.rate) || 0;
     billed += Number(r.total_usd) || 0;
@@ -843,6 +1029,11 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
     collectedLbp += Number(r.net_lbp) || 0;
     collectedTotal += (Number(r.net_usd) || 0) + (rate > 0 ? (Number(r.net_lbp) || 0) / rate : 0);
     if (r.user_name) cashier = String(r.user_name);
+    const pObj = r.payload_json ? safeParseJson(r.payload_json, null) : null;
+    const outNm = pObj && typeof pObj.outlet === 'string' ? cleanText(pObj.outlet, 60) : '';
+    if (outNm && !/^(gate desk|reception & gate)$/i.test(outNm)) {
+      nonGateOutlets.add(outNm);
+    }
   }
   billed = round2(billed);
   collectedTotal = round2(collectedTotal);
@@ -854,6 +1045,9 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
   ).bind('hsp_pos', rowId).first();
   const exObj = ex ? safeParseJson(ex.payload_json, {}) : {};
   if (!rows.length && !ex) return false;
+  const terminalName = nonGateOutlets.size === 1
+    ? `${company} - ${Array.from(nonGateOutlets)[0]}`
+    : (nonGateOutlets.size > 1 ? `${company} Multi-Outlet POS` : `${company} Gate Till`);
   // A cashier-day whose sales were all voided keeps its row with zero totals. It is never retired as a
   // tombstone: a tombstone held by a Command Center client could later hide the row when sales resume.
   const voided = false;
@@ -861,7 +1055,7 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
     id: rowId,
     date: day,
     company,
-    terminal: `${company} Gate Till`,
+    terminal: terminalName,
     shift: 'Full Day',
     cashier: cashier || exObj.cashier || 'Cashier',
     bills_count: rows.length,
@@ -877,7 +1071,7 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
     source: 'pos_till'
   };
   const same = ex && Boolean(Number(ex.voided)) === voided &&
-    ['cashier', 'bills_count', 'pos_billed_ttc', 'cash_usd', 'variance_usd', 'status', 'notes']
+    ['terminal', 'cashier', 'bills_count', 'pos_billed_ttc', 'cash_usd', 'variance_usd', 'status', 'notes']
       .every(k => exObj[k] === body[k]);
   if (same) return false;
   const rev = (ex ? Number(ex.rev || 1) : 0) + 1;
@@ -910,6 +1104,9 @@ function venueCategoryOf(raw) {
   const c = cleanText(raw, 60);
   if (!c) return POS_DEFAULT_CATEGORY;
   if (/entrance/i.test(c)) return 'Beach Entrance';   // the till's "Entrance" is the Command Center's "Beach Entrance"
+  if (/^(?:banquet|ballroom|wedding|events?\b)/i.test(c)) return 'Events & Weddings';
+  if (/^(?:chalet|cabana)\b/i.test(c)) return 'Chalet Rental';
+  if (/^(?:starter|main\s*course|seafood|raw\s*bar|cocktails|soft\s*drinks|shisha)\b|·\s*(?:kitchen|bar|deck)\b/i.test(c)) return 'Restaurant F&B';
   return c;
 }
 
@@ -1032,7 +1229,7 @@ async function recomputeVenueRevenue(db, siteKey, days, nowIso, from) {
       const ex = existing.get(rowId) || null;
       const exObj = ex ? (safeParseJson(ex.payload_json, {}) || {}) : {};
       const ttc = w.cents / 100;
-      const zeroVat = /diesel|tip|gratuities/i.test(w.cat);
+      const zeroVat = /diesel|tip|gratuities|gratuity|service\s*charge|exempt/i.test(w.cat);
       const ht = zeroVat ? ttc : round2(ttc / (1 + VENUE_VAT_RATE));
       const body = {
         id: rowId,
@@ -2314,7 +2511,17 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
     return handleKioskTotpOp(env, op, siteKey, reqTotpScope, body || {}, ipHash, nowMs, nowIso, auth);
   }
 
-  // ---- 0. Resort gate till sales intake (`pos_sales`) ----
+  // ---- 0. Resort gate till sales intake (`pos_sales`) & cloud menu sync (`pos_catalog_sync`) ----
+  if (op === 'pos_catalog_sync') {
+    if (auth.mode === 'session' && !auth.isOwner && !(typeof helpers.canAccessCompany === 'function' && helpers.canAccessCompany(session, posCompanyOf(siteKey)))) {
+      return kioskJson({ ok: false, error: 'This seat has no access to that resort.' }, 403);
+    }
+    if (!(body && (body.site || body.resort || body.station))) {
+      return kioskJson({ ok: false, error: 'resort is required.' }, 400);
+    }
+    return handlePosCatalogSync(env, body, siteKey, nowIso);
+  }
+
   if (op === 'pos_sales') {
     if (auth.mode === 'session' && !auth.isOwner) {
       return kioskJson({ ok: false, error: 'Kiosk station key required to post till sales.' }, 403);

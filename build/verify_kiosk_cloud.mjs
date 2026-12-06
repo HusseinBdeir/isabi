@@ -1382,5 +1382,91 @@ console.log('kiosk totp (POS & Attendance offline-sync)');
   else env.ISABI_JWT_SECRET = prevSecret;
 }
 
+console.log('pos_catalog_sync & multi-resort outlet routing');
+{
+  d1.exec(`CREATE TABLE IF NOT EXISTS fx_rates (id TEXT PRIMARY KEY, name TEXT DEFAULT '', currency TEXT DEFAULT 'LBP', start_date TEXT DEFAULT '', end_date TEXT DEFAULT '', amount REAL DEFAULT 89500, voided INTEGER DEFAULT 0);
+    INSERT OR REPLACE INTO fx_rates (id, name, currency, start_date, end_date, amount, voided) VALUES ('fx-live-1', 'Market Rate', 'LBP', '2026-01-01', 'Open', 89500, 0);`);
+
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_menu', 'MNU-LU-901', 'La Una', new Date().toISOString(), JSON.stringify({
+    id: 'MNU-LU-901',
+    sku: 'BAR-MOJITO',
+    company: 'La Una',
+    item: 'Passionfruit Mojito — Virgin',
+    ticket: 'Virgin Mojito',
+    category: 'Cocktails · Bar',
+    outlet: 'Pool Bar',
+    price_ttc: 12.00,
+    stock_mode: 'recipe_bom',
+    recipe_cost: 2.15,
+    prep_station: 'Pool & Main Bar',
+    station_output: 'both',
+    modifier_groups: ['MOD-LU-ICE'],
+  }));
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_menu', 'MNU-BL-902', 'Blanca', new Date().toISOString(), JSON.stringify({
+    id: 'MNU-BL-902',
+    sku: 'FOOD-BURGER',
+    company: 'Blanca',
+    item: 'Blanca Burger',
+    category: 'Main Course · Kitchen',
+    outlet: 'Main Dining',
+    price_ttc: 18.00,
+    stock_mode: 'recipe_bom',
+    recipe_cost: 5.40,
+  }));
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_modifiers', 'MOD-LU-ICE', 'La Una', new Date().toISOString(), JSON.stringify({
+    id: 'MOD-LU-ICE',
+    company: 'La Una',
+    name: 'Ice & Sweetness',
+    required: false,
+    min_sel: 0,
+    max_sel: 2,
+    options: [{ name: 'Less Ice', price_usd: 0 }, { name: 'Extra Mint', price_usd: 1.5, stock_sku: 'SKU-MINT' }],
+  }));
+
+  const attBlk = await call({ op: 'pos_catalog_sync', site: 'LAUNA' }, { key: KEY_ATT_ONLY });
+  ok('NEGATIVE: attendance station key is blocked from pos_catalog_sync (403)', attBlk.status === 403, attBlk);
+
+  const wrongSite = await call({ op: 'pos_catalog_sync', site: 'BLANCA' }, { key: KEY_LAUNA });
+  ok('NEGATIVE: La Una key is blocked from Blanca pos_catalog_sync (403)', wrongSite.status === 403, wrongSite);
+
+  const catRes = await call({ op: 'pos_catalog_sync', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const luItem = (catRes.json.items || []).find(x => x.id === 'MNU-LU-901');
+  const blLeak = (catRes.json.items || []).some(x => x.id === 'MNU-BL-902');
+  ok('pos_catalog_sync returns La Una menu, ASCII-normalized dashes, both station_output, modifiers, and active FX rate with zero cross-resort leak',
+    catRes.status === 200 && catRes.json.ok === true && catRes.json.company === 'La Una'
+    && catRes.json.fxRate === 89500 && !blLeak && luItem
+    && luItem.name === 'Passionfruit Mojito - Virgin' && luItem.vatRate === 11
+    && luItem.stationOutput === 'both' && luItem.stockMode === 'recipe_bom'
+    && (catRes.json.modifiers || []).length === 1 && catRes.json.unchanged === false,
+    catRes.json);
+
+  const catSame = await call({ op: 'pos_catalog_sync', site: 'LAUNA', rev: catRes.json.rev }, { key: KEY_TILL_ONLY });
+  ok('pos_catalog_sync fast-paths unchanged rev',
+    catSame.status === 200 && catSame.json.ok === true && catSame.json.unchanged === true && !catSame.json.items,
+    catSame.json);
+
+  const nonGate = await call({
+    op: 'pos_sales',
+    resort: 'LAUNA',
+    sales: [sale('sale-outlet-1', {
+      userId: 'user-outlet',
+      userName: 'Pool Bartender',
+      outlet: 'Pool Bar',
+      lines: [{ sku: 'BAR-MOJITO', name: 'Passionfruit Mojito - Virgin', category: 'Cocktails · Bar', qty: 1, price: 12, cur: 'USD', modifiers: [{ name: 'Extra Mint', price: 1.5 }] }],
+      totalUSD: 12, totalLBP: 1074000, tender: { usd: 12, lbp: 0, changeUSD: 0, changeLBP: 0 }, netUSD: 12, netLBP: 0, rate: 89500,
+    })],
+  }, { key: KEY_TILL_ONLY });
+  const barTillRow = tillRow('Pool Bartender');
+  ok('non-Gate outlet sale names terminal with resort + outlet while preserving Gate Till default',
+    nonGate.status === 200 && nonGate.json.ok && barTillRow && barTillRow.terminal === 'La Una - Pool Bar',
+    { nonGate, barTillRow });
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
