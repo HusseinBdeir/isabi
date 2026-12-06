@@ -273,7 +273,8 @@ async function routeAppApi(context) {
       'push_poll',
       'push_device_status',
       'push_device_test',
-      'push_device_clear'
+      'push_device_clear',
+      'push_revoke_browsers'
     ]);
     if (!publicOrSignedActs.has(act) && !session) {
       return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);

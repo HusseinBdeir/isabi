@@ -9,7 +9,12 @@ import {
   pollKioskBootstrapPushChallenge,
   verifySupervisorTotpCode
 } from './totp.js';
-import { constantTimeEqual, resolveEdgeJwtSecret } from './security.js';
+import {
+  constantTimeEqual,
+  readBrowserTrustState,
+  readSeatBrowserEpoch,
+  resolveEdgeJwtSecret
+} from './security.js';
 
 const KIOSK_CORS_HEADERS = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -38,6 +43,71 @@ export function handleKioskOptions() {
 function safeParseJson(raw, fallback) {
   if (!raw || typeof raw !== 'string') return fallback;
   try { return JSON.parse(raw); } catch (_) { return fallback; }
+}
+
+const IKT1_TTL_SEC = 180 * 86400;
+
+async function signKioskHmacHex(secretStr, msg) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(String(secretStr || '')),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(msg || ''))));
+  return Array.from(sig).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function issueKioskBrowserTrustToken(env, scope, seatUid = '') {
+  const secret = resolveEdgeJwtSecret(env);
+  if (!secret) return { token: '', browserEpoch: 1 };
+  const uidClean = String(seatUid || '').replace(/[^A-Za-z0-9_-]/g, '') || 'fleet';
+  const [wsState, seatState] = await Promise.all([
+    readBrowserTrustState(env),
+    uidClean !== 'fleet' ? readSeatBrowserEpoch(env, uidClean) : Promise.resolve({ epoch: 1 })
+  ]);
+  const expSec = Math.floor(Date.now() / 1000) + IKT1_TTL_SEC;
+  const body = `ikt1.${scope}.${uidClean}.${wsState.epoch}.${seatState.epoch}.${expSec}`;
+  const sig = await signKioskHmacHex(secret, `bhf-ikt1-v1|${body}`);
+  return { token: `${body}.${sig}`, browserEpoch: wsState.epoch };
+}
+
+async function verifyKioskBrowserTrustToken(env, rawToken) {
+  const secret = resolveEdgeJwtSecret(env);
+  const clean = String(rawToken || '').trim();
+  if (!secret || !clean.startsWith('ikt1.')) return { valid: false, trusted: false, code: 'invalid_token' };
+  const parts = clean.split('.');
+  if (parts.length !== 7) return { valid: false, trusted: false, code: 'invalid_token' };
+  const [prefix, scope, uidClean, bepStr, sbeStr, expStr, sigHex] = parts;
+  if (prefix !== 'ikt1' || (scope !== 'pos' && scope !== 'attendance')) {
+    return { valid: false, trusted: false, code: 'invalid_token' };
+  }
+  if (!/^\d+$/.test(bepStr) || !/^\d+$/.test(sbeStr) || !/^\d+$/.test(expStr) || !/^[a-f0-9]{64}$/i.test(sigHex)) {
+    return { valid: false, trusted: false, code: 'invalid_token' };
+  }
+  const bep = Number(bepStr);
+  const sbe = Number(sbeStr);
+  const exp = Number(expStr);
+  const body = `${prefix}.${scope}.${uidClean}.${bep}.${sbe}.${exp}`;
+  const expectedSig = await signKioskHmacHex(secret, `bhf-ikt1-v1|${body}`);
+  if (!(await constantTimeEqual(sigHex.toLowerCase(), expectedSig))) {
+    return { valid: false, trusted: false, code: 'bad_sig' };
+  }
+  const wsState = await readBrowserTrustState(env);
+  if (exp <= Math.floor(Date.now() / 1000)) {
+    return { valid: true, trusted: false, code: 'browser_token_expired', browserEpoch: wsState.epoch };
+  }
+  if (bep < wsState.epoch) {
+    return { valid: true, trusted: false, code: 'browser_trust_revoked', browserEpoch: wsState.epoch };
+  }
+  if (uidClean !== 'fleet') {
+    const seatState = await readSeatBrowserEpoch(env, uidClean);
+    if (sbe < seatState.epoch) {
+      return { valid: true, trusted: false, code: 'browser_trust_revoked', browserEpoch: wsState.epoch };
+    }
+  }
+  return { valid: true, trusted: true, scope, uid: uidClean, browserEpoch: wsState.epoch };
 }
 
 function isValidVec128(v) {
@@ -2123,6 +2193,28 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
     }, 429);
   }
 
+  if (op === 'device_trust_status') {
+    const rawTok = String((body && (body.browserTrustToken || body.token)) || '').trim();
+    if (!rawTok) {
+      const st = await readBrowserTrustState(env);
+      const browserEpoch = Number((st && st.epoch) || 1);
+      if (browserEpoch <= 1) {
+        return kioskJson({ ok: true, trusted: true, browserEpoch });
+      }
+      return kioskJson({ ok: true, trusted: false, code: 'browser_trust_revoked', browserEpoch });
+    }
+    const check = await verifyKioskBrowserTrustToken(env, rawTok);
+    if (!check.valid) {
+      return kioskJson({ ok: false, trusted: false, error: 'Invalid browser trust token.' }, 400);
+    }
+    return kioskJson({
+      ok: true,
+      trusted: check.trusted,
+      ...(check.code ? { code: check.code } : {}),
+      browserEpoch: check.browserEpoch
+    });
+  }
+
   if (op === 'device_bootstrap_totp' || op === 'device_bootstrap_push_start' || op === 'device_bootstrap_push_poll') {
     const bootScope = normTotpScope(body);
     if (bootScope !== 'pos' && bootScope !== 'attendance') {
@@ -2152,6 +2244,12 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
         body && body.claimSecret,
         nowMs
       );
+      if (pollRes && pollRes.status === 200 && pollRes.body && pollRes.body.verified) {
+        const issued = await issueKioskBrowserTrustToken(env, bootScope, pollRes.body.userId || '');
+        const cleanBody = Object.assign({}, pollRes.body);
+        delete cleanBody.userId;
+        return kioskJson(Object.assign(cleanBody, { browserTrustToken: issued.token, browserEpoch: issued.browserEpoch }), pollRes.status);
+      }
       return kioskJson(pollRes.body, pollRes.status);
     }
 
@@ -2198,7 +2296,8 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
       ).bind(Number(matchedStep), nowIso, matchedSite, bootScope, String(matchedRow.subject_id)).run();
       if (burnRes && burnRes.meta && Number(burnRes.meta.changes) === 1) {
         await clearKioskFailure(env.DB, bootLockKey);
-        return kioskJson({ ok: true, verified: true, matched: true, scope: bootScope, source: 'kiosk_totp' });
+        const issued = await issueKioskBrowserTrustToken(env, bootScope, '');
+        return kioskJson({ ok: true, verified: true, matched: true, scope: bootScope, source: 'kiosk_totp', browserTrustToken: issued.token, browserEpoch: issued.browserEpoch });
       }
       sawReplay = true;
     }
@@ -2206,7 +2305,8 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
     const sup = await verifySupervisorTotpCode(env, rawCode, nowMs);
     if (sup.ok) {
       await clearKioskFailure(env.DB, bootLockKey);
-      return kioskJson({ ok: true, verified: true, matched: true, scope: bootScope, source: 'supervisor_totp' });
+      const issued = await issueKioskBrowserTrustToken(env, bootScope, sup.userId || '');
+      return kioskJson({ ok: true, verified: true, matched: true, scope: bootScope, source: 'supervisor_totp', browserTrustToken: issued.token, browserEpoch: issued.browserEpoch });
     }
     if (sup.replayed) sawReplay = true;
 

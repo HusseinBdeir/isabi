@@ -17,7 +17,7 @@ import {
   isBrowserTrustRequired,
   isOwnerOrFullGroupSession,
   jsonResponse,
-  signEdgeSession,
+  signEdgeSessionWithEpochs,
   verifyBrowserTrustCookie
 } from './security.js';
 import {
@@ -1369,7 +1369,7 @@ export async function handlePasskeysApi(request, env, session, body, url) {
       if (typeof cpParsed === 'string' && cpParsed.trim()) {
         try { cpParsed = JSON.parse(cpParsed); } catch (_) { cpParsed = null; }
       }
-      const edgeToken = await signEdgeSession({
+      const edgeToken = await signEdgeSessionWithEpochs({
         sid: sessId,
         sub: row.id,
         email: row.email,

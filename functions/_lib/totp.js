@@ -8,21 +8,27 @@
 import {
   buildBrowserTrustSetCookie,
   buildSessionCookie,
+  bumpIsabiBrowserTrust,
   canAccessSentinelScope,
   canWriteWorkSchedulesSession,
   checkD1RateLimit,
   checkSlidingRateLimit,
+  clearBrowserTrustCookie,
+  clearSessionCookie,
   constantTimeEqual,
   hashClientIp,
   isAllowedCorsOrigin,
   isBrowserTrustRequired,
   isOwnerOrFullGroupSession,
   jsonResponse,
+  readBrowserTrustState,
+  readSeatBrowserEpoch,
   resolveEdgeJwtSecret,
   signBrowserTrustToken,
-  signEdgeSession,
+  signEdgeSessionWithEpochs,
   verifyBrowserTrustCookie
 } from './security.js';
+import { clearAllCachedMapSessions } from './google_maps.js';
 import {
   bestRowFaceDist,
   canUserRowAuthorizeOverride,
@@ -85,7 +91,8 @@ const CROSS_ORIGIN_PUSH_ACTIONS = new Set([
   'push_respond',
   'push_device_status',
   'push_device_test',
-  'push_device_clear'
+  'push_device_clear',
+  'push_revoke_browsers'
 ]);
 const DUMMY_TOTP_SECRET = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
 
@@ -379,12 +386,28 @@ export async function attachUserTotpMeta(db, hydratedRows, callerSession) {
     }
     const callerIsOwner = isOwnerOrFullGroupSession(callerSession);
     const callerSub = String((callerSession && callerSession.sub) || '');
+    const seatEpRows = await db.prepare("SELECT doc_key, payload_json FROM edge_kv_store WHERE doc_key LIKE 'seat_browser_epoch:%'").all().catch(() => ({ results: [] }));
+    const seatEpByUser = new Map();
+    for (const r of (seatEpRows.results || [])) {
+      const k = String((r && r.doc_key) || '');
+      if (!k.startsWith('seat_browser_epoch:') || !r.payload_json) continue;
+      const u = k.slice('seat_browser_epoch:'.length);
+      try {
+        const p = JSON.parse(r.payload_json);
+        seatEpByUser.set(u, Math.max(1, Math.floor(Number(p && p.epoch ? p.epoch : 1) || 1)));
+      } catch (_) {}
+    }
     for (const u of hydratedRows) {
       if (!u || typeof u !== 'object') continue;
       const uid = String(u.id || '');
       const meta = byUser.get(uid) || null;
       const pMeta = pushByUser.get(uid) || null;
       u.totp_enrolled = Boolean(meta);
+      if (callerIsOwner || uid === callerSub) {
+        u.seat_browser_epoch = seatEpByUser.get(uid) || 1;
+      } else {
+        delete u.seat_browser_epoch;
+      }
       if (meta && (callerIsOwner || uid === callerSub)) {
         u.totp_created_at = String(meta.created_at || '');
         u.totp_last_used_at = String(meta.last_used_at || '');
@@ -870,7 +893,7 @@ async function completeTotpSessionLogin(env, request, url, session, row, usedMet
   }
   let edgeToken = '';
   try {
-    edgeToken = await signEdgeSession({
+    edgeToken = await signEdgeSessionWithEpochs({
       sid: sessId,
       sub: row.id,
       email: row.email,
@@ -928,7 +951,7 @@ async function completeTotpSessionLogin(env, request, url, session, row, usedMet
   if (!isBrowser) respObj.token = edgeToken;
   const outRes = jsonResponse(respObj, 200, headers);
   try {
-    const trustTok = await signBrowserTrustToken(env);
+    const trustTok = await signBrowserTrustToken(env, undefined, { uid: String(row.id) });
     outRes.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
   } catch (_) {}
   return outRes;
@@ -1199,7 +1222,7 @@ export async function pollKioskBootstrapPushChallenge(env, challengeIdRaw, claim
   if (!claimed || !claimed.meta || claimed.meta.changes !== 1) {
     return { status: 409, body: { ok: false, status: 'claimed', error: 'Challenge already claimed.' } };
   }
-  return { status: 200, body: { ok: true, status: 'approved', verified: true } };
+  return { status: 200, body: { ok: true, status: 'approved', verified: true, userId: String(cRow.user_id || 'u1') } };
 }
 
 export async function handleTotpApi(request, env, session, body, url) {
@@ -1241,7 +1264,11 @@ export async function handleTotpApi(request, env, session, body, url) {
     const pushAgg = await env.DB.prepare(
       "SELECT COUNT(*) AS cnt, MAX(CASE WHEN last_push_at != '' THEN last_push_at ELSE NULL END) AS last_push_at FROM user_totp_push WHERE user_id = ?1"
     ).bind(reqUid).first();
-    const authMode = await getSeatAuthMode(env.DB, targetRow);
+    const [authMode, wsTrust, seatTrust] = await Promise.all([
+      getSeatAuthMode(env.DB, targetRow),
+      readBrowserTrustState(env),
+      readSeatBrowserEpoch(env, reqUid)
+    ]);
     return jsonResponse({
       ok: true,
       eligible: Boolean(isTotpEligibleSeat(targetRow)),
@@ -1253,7 +1280,9 @@ export async function handleTotpApi(request, env, session, body, url) {
       created_at: tRow ? String(tRow.created_at || '') : '',
       last_used_at: tRow ? String(tRow.last_used_at || '') : '',
       push_device_count: pushAgg ? Number(pushAgg.cnt || 0) : 0,
-      last_push_at: pushAgg ? String(pushAgg.last_push_at || '') : ''
+      last_push_at: pushAgg ? String(pushAgg.last_push_at || '') : '',
+      browser_epoch: wsTrust.epoch,
+      seat_browser_epoch: seatTrust.epoch
     });
   }
 
@@ -1408,9 +1437,57 @@ export async function handleTotpApi(request, env, session, body, url) {
       user: userOut
     });
     try {
-      const trustTok = await signBrowserTrustToken(env);
+      const trustTok = await signBrowserTrustToken(env, undefined, { uid: String(callerRow.id) });
       outRes.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
     } catch (_) {}
+    return outRes;
+  }
+
+  if (action === 'revoke_trusted_browsers') {
+    if (!session) return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
+    const scopeIn = String((body && body.scope) || 'seat').trim().toLowerCase() === 'fleet' ? 'fleet' : 'seat';
+    const isOwnerCaller = isOwnerOrFullGroupSession(session);
+    if (scopeIn === 'fleet' && !isOwnerCaller) {
+      return jsonResponse({ ok: false, error: 'Owner access is required for workspace-wide browser revocation.' }, 403);
+    }
+    const targetUid = scopeIn === 'fleet'
+      ? ''
+      : String((body && body.user_id) || session.sub || '').trim();
+    if (scopeIn === 'seat' && !targetUid) {
+      return jsonResponse({ ok: false, error: 'Seat user_id is required.' }, 400);
+    }
+    if (scopeIn === 'seat' && targetUid !== String(session.sub || '') && !isOwnerCaller) {
+      return jsonResponse({ ok: false, error: 'Not authorized to revoke trusted browsers for another seat.' }, 403);
+    }
+    if (!(await hasFreshStepUpReceipt(env.DB, session.sid, String(session.sub || '')))) {
+      return jsonResponse({
+        ok: false,
+        step_up_required: true,
+        error: 'Complete fresh Step-Up verification before revoking trusted browsers.'
+      }, 403);
+    }
+    const bumped = await bumpIsabiBrowserTrust(env, {
+      scope: scopeIn,
+      targetUid,
+      updatedBy: String(session.email || session.sub || 'owner'),
+      reason: String((body && body.reason) || (scopeIn === 'fleet' ? 'Workspace browser reset' : 'Seat browser reset'))
+    });
+    clearAllCachedMapSessions();
+    const selfRevoked = scopeIn === 'fleet' || targetUid === String(session.sub || '');
+    const outRes = jsonResponse({
+      ok: true,
+      scope: scopeIn,
+      target_user_id: targetUid,
+      browser_epoch: bumped.browserEpoch,
+      seat_browser_epoch: bumped.seatBrowserEpoch,
+      self_revoked: selfRevoked
+    });
+    if (selfRevoked) {
+      const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
+      const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
+      outRes.headers.append('Set-Cookie', clearSessionCookie(isHttps));
+      outRes.headers.append('Set-Cookie', clearBrowserTrustCookie(isHttps));
+    }
     return outRes;
   }
 
@@ -1709,7 +1786,7 @@ export async function handleTotpApi(request, env, session, body, url) {
       try {
         const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
         const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
-        const trustTok = await signBrowserTrustToken(env);
+        const trustTok = await signBrowserTrustToken(env, undefined, { uid: String(row.id) });
         trustOut.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
       } catch (_) {}
       return trustOut;
@@ -2213,7 +2290,7 @@ export async function handleTotpApi(request, env, session, body, url) {
         try {
           const reqOriginUrl = url || (() => { try { return new URL(request.url); } catch (_) { return null; } })();
           const isHttps = Boolean(reqOriginUrl && reqOriginUrl.protocol === 'https:');
-          const trustTok = await signBrowserTrustToken(env);
+          const trustTok = await signBrowserTrustToken(env, undefined, { uid: String(row.id) });
           trustOut.headers.append('Set-Cookie', buildBrowserTrustSetCookie(trustTok, isHttps));
         } catch (_) {}
         return trustOut;
@@ -2456,6 +2533,35 @@ export async function handleTotpApi(request, env, session, body, url) {
       mode,
       cleared: Number((delRes && delRes.meta && delRes.meta.changes) || 0),
       deviceCount: remRow ? Number(remRow.cnt || 0) : 0
+    });
+  }
+
+  if (action === 'push_revoke_browsers') {
+    const auth = await verifyIsabiCrossOriginPushDevice(
+      env,
+      body,
+      ({ accountIdent, deviceId, ts, nonce }) => `bhf-revoke-browsers-v1|isabi|${accountIdent}|${deviceId}|${ts}|${nonce}`
+    );
+    if (auth.errStatus) return replyJson({ ok: false, error: auth.errMsg }, auth.errStatus);
+    const uid = String(auth.row.id || '');
+    const isOwnerSeat = isOwnerOrFullGroupSession({
+      sub: uid,
+      role: auth.row.role,
+      companies: auth.row.companies
+    });
+    const bumped = await bumpIsabiBrowserTrust(env, {
+      scope: isOwnerSeat ? 'fleet' : 'seat',
+      targetUid: uid,
+      updatedBy: 'authenticator',
+      reason: String((body && body.reason) || 'Revoked from Authenticator')
+    });
+    clearAllCachedMapSessions();
+    return replyJson({
+      ok: true,
+      scope: bumped.scope,
+      userId: uid,
+      browserEpoch: bumped.browserEpoch,
+      seatBrowserEpoch: bumped.seatBrowserEpoch
     });
   }
 

@@ -375,6 +375,10 @@ export function evictCachedMapSession(rawSession) {
   if (sid) ACTIVE_SESSION_CACHE.delete(sid);
 }
 
+export function clearAllCachedMapSessions() {
+  ACTIVE_SESSION_CACHE.clear();
+}
+
 async function verifyCachedSession(rawSession, env) {
   if (!rawSession) return null;
   const sid = String(rawSession.sid || '').trim();

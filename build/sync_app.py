@@ -345,6 +345,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_off_hours_phase_b.mjs", "node"),  # Trimmed Phase B: Shift Classifier, #sales/#raw & #pbi shift filters, Off-Hours trend & 14d Night Cash audit, 1-tap Ghost WhatsApp Check
     ("isabi", "build/verify_statutory_seals_edge.mjs", "node"),  # Edge: statutory_filing_seals AES-256-GCM R2 + D1 metadata, RBAC, step-up & tamper guard
     ("isabi-app", "build/verify_official_books_phase_c.mjs", "node"),  # Official Books Phase C (Option C2) + Rec #3 + internal HT/VAT/TTC/CSV reconciliation across all 6 verticals
+    ("isabi", "build/verify_browser_trust_revoke.mjs", "node"),  # Epoch-bound browser trust revocation across ISABI #users, Edge D1, server.py SQLite & kiosk_verify ikt1.*
 ]
 
 

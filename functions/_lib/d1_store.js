@@ -34,7 +34,10 @@ import {
   jsonResponse,
   mintDriverGateToken,
   parseAllowedCompanies,
+  readBrowserTrustState,
+  readSeatBrowserEpoch,
   signEdgeSession,
+  signEdgeSessionWithEpochs,
   verifyActiveEdgeSession,
   verifyBrowserTrustCookie,
   verifyDriverGateToken,
@@ -1779,7 +1782,7 @@ export async function handleAuthLogin(request, env, body, verifiedCallerSession)
 
   let token = '';
   try {
-    token = await signEdgeSession({
+    token = await signEdgeSessionWithEpochs({
       sid: sessId,
       sub: row.id,
       email: row.email,
@@ -11342,8 +11345,10 @@ export async function handleAuthMe(env, session, url = null, request = null) {
   const verifiedHdr = (request && session) ? await hasVerifiedHeaderSession(request, env) : false;
   const trustRequired = (!verifiedHdr && !(session && session.build_ticket) && request) ? await isBrowserTrustRequired(request, env) : false;
   const trusted = trustRequired ? await verifyBrowserTrustCookie(request, env) : true;
+  const wsTrustState = env && env.DB ? await readBrowserTrustState(env) : { epoch: 1 };
+  const browserEpoch = wsTrustState.epoch;
   if (!session || !env || !env.DB) {
-    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted });
+    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted, browser_epoch: browserEpoch });
   }
   // A session opened by an Owner's seat preview is reported as such, and only to an app that asks with
   // `?pv=1` (it knows never to resume one on a fresh start). An app version from before that rule asks
@@ -11358,12 +11363,13 @@ export async function handleAuthMe(env, session, url = null, request = null) {
   } catch (_) {
     // The kind of session could not be read: say there is none to resume, never take a preview for an
     // ordinary sign-in.
-    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted });
+    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted, browser_epoch: browserEpoch });
   }
   if (impersonated && !(url && url.searchParams && url.searchParams.get('pv') === '1')) {
-    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted });
+    return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted, browser_epoch: browserEpoch });
   }
   let userOut = null;
+  let seatBrowserEpoch = 1;
   try {
     const uid = String(session.sub || '').trim();
     const em = String(session.email || '').trim().toLowerCase();
@@ -11371,15 +11377,28 @@ export async function handleAuthMe(env, session, url = null, request = null) {
       ? await env.DB.prepare('SELECT * FROM users WHERE id = ?1 LIMIT 1').bind(uid).first()
       : (em ? await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ?1 LIMIT 1').bind(em).first() : null);
     if (!row || String(row.status || '') === 'Suspended') {
-      return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted });
+      return jsonResponse({ ok: true, edge: true, authenticated: false, session: null, user: null, browser_trust_required: trustRequired, browser_trusted: trusted, browser_epoch: browserEpoch });
     }
+    const sEpState = await readSeatBrowserEpoch(env, row.id);
+    seatBrowserEpoch = sEpState.epoch;
     userOut = hydrateUserRow(row, true, false);
     if (userOut) {
       await attachUserPasskeysMeta(env.DB, [userOut], session);
       await attachUserTotpMeta(env.DB, [userOut], session);
     }
   } catch (_) {}
-  return jsonResponse({ ok: true, edge: true, authenticated: true, impersonated, session, user: userOut, browser_trust_required: trustRequired, browser_trusted: trusted });
+  return jsonResponse({
+    ok: true,
+    edge: true,
+    authenticated: true,
+    impersonated,
+    session,
+    user: userOut,
+    browser_trust_required: trustRequired,
+    browser_trusted: trusted,
+    browser_epoch: browserEpoch,
+    seat_browser_epoch: seatBrowserEpoch
+  });
 }
 
 function pickSyncBase(dbr, pr) {

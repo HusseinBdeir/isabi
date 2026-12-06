@@ -297,6 +297,117 @@ export function clearSessionCookie(isSecure = true) {
 
 export const ISABI_BROWSER_TRUST_COOKIE = 'isabi_browser_trust';
 const BROWSER_TRUST_TTL_SEC = 60 * 60 * 24 * 365;
+export const BROWSER_TRUST_STATE_KEY = 'browser_trust_state';
+
+export function clearBrowserTrustCookie(isSecure = true) {
+  const sec = isSecure ? '; Secure' : '';
+  return `${ISABI_BROWSER_TRUST_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${sec}`;
+}
+
+export async function readBrowserTrustState(env) {
+  const def = { epoch: 1, updatedAt: '', updatedBy: '', reason: '' };
+  if (!env || !env.DB) return def;
+  try {
+    const row = await env.DB.prepare('SELECT payload_json FROM edge_kv_store WHERE doc_key = ?1 LIMIT 1')
+      .bind(BROWSER_TRUST_STATE_KEY).first();
+    if (!row || !row.payload_json) return def;
+    const parsed = JSON.parse(row.payload_json);
+    return {
+      epoch: Math.max(1, Math.floor(Number(parsed && parsed.epoch ? parsed.epoch : 1) || 1)),
+      updatedAt: String((parsed && parsed.updatedAt) || ''),
+      updatedBy: String((parsed && parsed.updatedBy) || ''),
+      reason: String((parsed && parsed.reason) || '')
+    };
+  } catch {
+    return def;
+  }
+}
+
+export async function readSeatBrowserEpoch(env, userId) {
+  const uid = String(userId || '').trim();
+  const def = { epoch: 1, updatedAt: '', updatedBy: '' };
+  if (!uid || !env || !env.DB) return def;
+  try {
+    const row = await env.DB.prepare('SELECT payload_json FROM edge_kv_store WHERE doc_key = ?1 LIMIT 1')
+      .bind(`seat_browser_epoch:${uid}`).first();
+    if (!row || !row.payload_json) return def;
+    const parsed = JSON.parse(row.payload_json);
+    return {
+      epoch: Math.max(1, Math.floor(Number(parsed && parsed.epoch ? parsed.epoch : 1) || 1)),
+      updatedAt: String((parsed && parsed.updatedAt) || ''),
+      updatedBy: String((parsed && parsed.updatedBy) || '')
+    };
+  } catch {
+    return def;
+  }
+}
+
+export async function bumpIsabiBrowserTrust(env, opts = {}) {
+  if (!env || !env.DB) throw new Error('Edge database unavailable');
+  const scope = String(opts.scope || 'seat').trim().toLowerCase() === 'fleet' ? 'fleet' : 'seat';
+  const targetUid = String(opts.targetUid || '').trim();
+  const updatedBy = String(opts.updatedBy || 'system').trim().slice(0, 80);
+  const reason = String(opts.reason || '').trim().slice(0, 120);
+  const nowIso = new Date().toISOString();
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS edge_kv_store (
+       doc_key TEXT PRIMARY KEY,
+       payload_json TEXT NOT NULL,
+       updated_at TEXT NOT NULL DEFAULT '',
+       updated_by TEXT NOT NULL DEFAULT '',
+       rev INTEGER NOT NULL DEFAULT 1
+     )`
+  ).run();
+
+  let wsState = await readBrowserTrustState(env);
+  let seatState = targetUid ? await readSeatBrowserEpoch(env, targetUid) : { epoch: 1 };
+
+  if (scope === 'fleet') {
+    const nextWsEpoch = wsState.epoch + 1;
+    wsState = { epoch: nextWsEpoch, updatedAt: nowIso, updatedBy, reason };
+    await env.DB.prepare(
+      'INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) VALUES (?1, ?2, ?3, ?4, ?5)'
+    ).bind(BROWSER_TRUST_STATE_KEY, JSON.stringify(wsState), nowIso, updatedBy, nextWsEpoch).run();
+    try {
+      await env.DB.prepare("DELETE FROM auth_sessions WHERE COALESCE(method, '') NOT LIKE 'Build%'").run();
+    } catch {}
+  }
+
+  if (targetUid) {
+    const nextSeatEpoch = seatState.epoch + 1;
+    seatState = { epoch: nextSeatEpoch, updatedAt: nowIso, updatedBy, reason };
+    await env.DB.prepare(
+      'INSERT OR REPLACE INTO edge_kv_store (doc_key, payload_json, updated_at, updated_by, rev) VALUES (?1, ?2, ?3, ?4, ?5)'
+    ).bind(`seat_browser_epoch:${targetUid}`, JSON.stringify(seatState), nowIso, updatedBy, nextSeatEpoch).run();
+    if (scope !== 'fleet') {
+      try {
+        await env.DB.prepare("DELETE FROM auth_sessions WHERE user_id = ?1 AND COALESCE(method, '') NOT LIKE 'Build%'")
+          .bind(targetUid).run();
+      } catch {}
+    }
+  }
+
+  return {
+    scope,
+    browserEpoch: wsState.epoch,
+    seatBrowserEpoch: seatState.epoch,
+    updatedAt: nowIso
+  };
+}
+
+export async function signEdgeSessionWithEpochs(payload, env, ttlSeconds) {
+  const base = Object.assign({}, payload || {});
+  if (!base.build_ticket && env && env.DB) {
+    const uid = String(base.sub || '').trim();
+    const [wsState, seatState] = await Promise.all([
+      readBrowserTrustState(env),
+      uid ? readSeatBrowserEpoch(env, uid) : Promise.resolve({ epoch: 1 })
+    ]);
+    base.bep = wsState.epoch;
+    base.sbe = seatState.epoch;
+  }
+  return signEdgeSession(base, env, ttlSeconds);
+}
 
 function toBase64UrlBytes(bytes) {
   let bin = '';
@@ -325,11 +436,23 @@ function isProductionTrustHost(request) {
   }
 }
 
-export async function signBrowserTrustToken(env, ttlSeconds = BROWSER_TRUST_TTL_SEC) {
+export async function signBrowserTrustToken(env, ttlSeconds = BROWSER_TRUST_TTL_SEC, trustMeta = null) {
   const secret = resolveEdgeJwtSecret(env);
   if (!secret) throw new Error('Edge JWT secret not configured');
   const nowSec = Math.floor(Date.now() / 1000);
-  const payload = { v: 1, kind: 'browser_trust', iat: nowSec, exp: nowSec + Number(ttlSeconds || BROWSER_TRUST_TTL_SEC) };
+  const uid = String((trustMeta && trustMeta.uid) || '').trim();
+  const [wsState, seatState] = await Promise.all([
+    readBrowserTrustState(env),
+    uid ? readSeatBrowserEpoch(env, uid) : Promise.resolve({ epoch: 1 })
+  ]);
+  const payload = {
+    v: 1,
+    kind: 'browser_trust',
+    ep: wsState.epoch,
+    ...(uid ? { uid, sbe: seatState.epoch } : {}),
+    iat: nowSec,
+    exp: nowSec + Number(ttlSeconds || BROWSER_TRUST_TTL_SEC)
+  };
   const bodyB64 = toBase64UrlBytes(new TextEncoder().encode(JSON.stringify(payload)));
   const key = await getHmacKey('isabi-browser-trust-v1:' + secret);
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(bodyB64));
@@ -356,6 +479,17 @@ export async function verifyBrowserTrustCookie(request, env) {
     const payload = JSON.parse(new TextDecoder().decode(fromBase64UrlStr(parts[0])));
     const nowSec = Math.floor(Date.now() / 1000);
     if (!payload || payload.kind !== 'browser_trust' || !payload.exp || Number(payload.exp) <= nowSec) return false;
+    if (env && env.DB) {
+      const wsState = await readBrowserTrustState(env);
+      const tokEp = Math.max(1, Math.floor(Number(payload.ep || 1) || 1));
+      if (tokEp < wsState.epoch) return false;
+      const tokUid = String(payload.uid || '').trim();
+      if (tokUid) {
+        const seatState = await readSeatBrowserEpoch(env, tokUid);
+        const tokSbe = Math.max(1, Math.floor(Number(payload.sbe || 1) || 1));
+        if (tokSbe < seatState.epoch) return false;
+      }
+    }
     return true;
   } catch {
     return false;
@@ -772,6 +906,16 @@ export async function verifyActiveEdgeSession(session, env) {
     }
     const pLocked = Boolean(uPayload && (Number(uPayload.locked || 0) === 1 || uPayload.locked === true || Number(uPayload.kioskLocked || 0) === 1 || uPayload.kioskLocked === true));
     if (uStatus === 'suspended' || uStatus === 'locked' || Number(uRow.locked || 0) === 1 || uRow.locked === true || Number(uRow.kioskLocked || 0) === 1 || uRow.kioskLocked === true || pLocked) return null;
+
+    if (!session.build_ticket) {
+      const [wsState, seatState] = await Promise.all([
+        readBrowserTrustState(env),
+        readSeatBrowserEpoch(env, uRow.id)
+      ]);
+      const sessBep = Math.max(1, Math.floor(Number(session.bep || 1) || 1));
+      const sessSbe = Math.max(1, Math.floor(Number(session.sbe || 1) || 1));
+      if (sessBep < wsState.epoch || sessSbe < seatState.epoch) return null;
+    }
 
     let roleTabPolicies = null;
     try {
