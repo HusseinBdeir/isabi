@@ -55533,3 +55533,12 @@ html[data-theme="dark"] .trd-view-toggle {
   .trd-print-notes { font-size: 11px; margin-bottom: 10px; }
   .trd-print-foot { font-size: 10px; color: #64748b; border-top: 1px solid #cbd5e1; padding-top: 6px; }
 }
+.off-only-company-recon {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.off-only-cross-panel .panel-head .btn-sm svg {
+  width: 13px;
+  height: 13px;
+}
