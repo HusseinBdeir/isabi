@@ -767,3 +767,75 @@ CREATE TABLE IF NOT EXISTS statutory_filing_seals (
   rev INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_statutory_seals_entity ON statutory_filing_seals (entity_key, cutoff_date DESC);
+
+-- ============================================================================
+-- External Client Portal Accounts (/app/client/:tenantSlug) - Strict Tenant Isolation
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS client_tenants (
+  tenant_slug TEXT PRIMARY KEY,
+  client_name TEXT NOT NULL DEFAULT '',
+  vertical TEXT NOT NULL DEFAULT '',
+  schema_version INTEGER NOT NULL DEFAULT 1,
+  r2_key TEXT NOT NULL DEFAULT '',
+  sha256 TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS client_users (
+  id TEXT PRIMARY KEY,
+  tenant_slug TEXT NOT NULL,
+  full_name TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL,
+  pin_code TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'Executive',
+  allowed_entities TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'Active',
+  last_login_at TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_client_users_tenant_email ON client_users (tenant_slug, email);
+CREATE INDEX IF NOT EXISTS idx_client_users_tenant_status ON client_users (tenant_slug, status);
+
+CREATE TABLE IF NOT EXISTS client_sessions (
+  id TEXT PRIMARY KEY,
+  tenant_slug TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  full_name TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT '',
+  allowed_entities TEXT NOT NULL DEFAULT '',
+  device TEXT NOT NULL DEFAULT '',
+  logged_in_at TEXT NOT NULL DEFAULT '',
+  expires_at TEXT NOT NULL DEFAULT '',
+  ip_hash TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_client_sessions_tenant_logged ON client_sessions (tenant_slug, logged_in_at DESC);
+
+CREATE TABLE IF NOT EXISTS client_presets (
+  id TEXT NOT NULL,
+  tenant_slug TEXT NOT NULL,
+  name TEXT NOT NULL,
+  scope_entity TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, id)
+);
+CREATE INDEX IF NOT EXISTS idx_client_presets_tenant_updated ON client_presets (tenant_slug, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS client_store_pins (
+  tenant_slug TEXT NOT NULL,
+  site_id TEXT NOT NULL,
+  entity_key TEXT NOT NULL DEFAULT '',
+  lat REAL NOT NULL,
+  lng REAL NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, site_id)
+);
+CREATE INDEX IF NOT EXISTS idx_client_store_pins_tenant ON client_store_pins (tenant_slug, updated_at DESC);

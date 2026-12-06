@@ -1340,6 +1340,130 @@ def upload_r2_private_seeds(env: dict, r2_enabled: bool, *, force_r2_seeds: bool
                 save_edge_meta(meta)
 
 
+def _sql_str_lit(val: object) -> str:
+    return "'" + str(val or "").replace("'", "''") + "'"
+
+
+def sync_r2_client_tenant_seeds(
+    env: dict,
+    repo_dir: pathlib.Path | None = None,
+    *,
+    force_r2_seeds: bool = False,
+) -> int:
+    """Upload isolated private client tenant seeds (`data/clients/<slug>_seed.json`) to R2 & register in D1 `client_tenants`."""
+    root = repo_dir or ISABI_ROOT
+    app_js_dir = _resolve_app_js_dir(root)
+    clients_dir = app_js_dir.parent / "data" / "clients"
+    if not clients_dir.is_dir():
+        return 0
+
+    seed_files = sorted(clients_dir.glob("*_seed.json"))
+    if not seed_files:
+        return 0
+
+    slug_re = re.compile(r"^[a-z0-9][a-z0-9_-]{1,39}$")
+    meta = load_edge_meta()
+    client_shas = dict(meta.get("r2_client_seed_shas") or {})
+    d1_client_shas: dict[str, str] = {}
+    q_sql = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".sql", encoding="utf-8", delete=False) as qf:
+            qf.write("SELECT tenant_slug, sha256 FROM client_tenants;\n")
+            q_sql = qf.name
+        q_res = run_wrangler(["d1", "execute", "isabi-ledger", "--remote", f"--file={q_sql}", "--json"], env, check=False, retry=True)
+        if q_res.returncode == 0 and (q_res.stdout or "").strip():
+            parsed = json.loads(q_res.stdout)
+            rows = []
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                rows = parsed[0].get("results") or []
+            elif isinstance(parsed, dict):
+                rows = parsed.get("results") or []
+            for row in rows:
+                if isinstance(row, dict) and row.get("tenant_slug"):
+                    d1_client_shas[str(row["tenant_slug"]).strip().lower()] = str(row.get("sha256") or "").strip()
+    except Exception:
+        d1_client_shas = {}
+    finally:
+        if q_sql:
+            try:
+                os.unlink(q_sql)
+            except OSError:
+                pass
+    synced = 0
+
+    for src in seed_files:
+        slug = src.name[: -len("_seed.json")].strip().lower()
+        if not slug_re.fullmatch(slug):
+            continue
+        try:
+            doc = json.loads(src.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"ERROR: Could not parse client seed `{src}`: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        if (
+            not isinstance(doc, dict)
+            or doc.get("accountType") != "client"
+            or str(doc.get("tenantSlug") or "").strip().lower() != slug
+            or doc.get("isolatedFromOwnerApp") is not True
+        ):
+            print(f"ERROR: Client seed `{src}` failed strict isolation schema check.", file=sys.stderr)
+            raise SystemExit(2)
+
+        sha = file_sha256(src)
+        sha10 = sha[:10]
+        vkey = f"clients/{slug}/seed.{sha10}.json"
+        lkey = f"clients/{slug}/seed.json"
+
+        need_r2 = bool(force_r2_seeds or client_shas.get(slug) != sha)
+        need_d1 = bool(force_r2_seeds or d1_client_shas.get(slug) != sha)
+        if not need_r2 and not need_d1:
+            print(f"R2 private client seed `{lkey}` & D1 registration unchanged (0 uploads).")
+            continue
+
+        if need_r2:
+            print(f"Uploading private client tenant seed `{vkey}` & `{lkey}` ({src.stat().st_size:,} B) to `isabi-vault`...")
+            _put_r2_seed_file(env, vkey, src)
+            _put_r2_seed_file(env, lkey, src)
+
+        if need_d1:
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            meta_payload = json.dumps(
+                {
+                    "routePrefix": str(doc.get("routePrefix") or "/app/client/"),
+                    "entitiesCount": len(doc.get("entities") or []),
+                    "storesCount": len(doc.get("stores") or []),
+                },
+                ensure_ascii=False,
+            )
+            sql_stmt = (
+                "INSERT INTO client_tenants (tenant_slug, client_name, vertical, schema_version, r2_key, sha256, updated_at, meta_json) "
+                f"VALUES ({_sql_str_lit(slug)}, {_sql_str_lit(doc.get('clientName') or slug)}, "
+                f"{_sql_str_lit(doc.get('vertical') or '')}, {int(doc.get('schemaVersion') or 1)}, "
+                f"{_sql_str_lit(lkey)}, {_sql_str_lit(sha)}, {_sql_str_lit(now_iso)}, {_sql_str_lit(meta_payload)}) "
+                "ON CONFLICT(tenant_slug) DO UPDATE SET "
+                "client_name=excluded.client_name, vertical=excluded.vertical, schema_version=excluded.schema_version, "
+                "r2_key=excluded.r2_key, sha256=excluded.sha256, updated_at=excluded.updated_at, meta_json=excluded.meta_json;"
+            )
+            tmp_sql = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".sql", encoding="utf-8", delete=False) as tf:
+                    tf.write(sql_stmt + "\n")
+                    tmp_sql = tf.name
+                run_wrangler(["d1", "execute", "isabi-ledger", "--remote", f"--file={tmp_sql}", "-y"], env, check=True, retry=True)
+            finally:
+                if tmp_sql:
+                    try:
+                        os.unlink(tmp_sql)
+                    except OSError:
+                        pass
+        client_shas[slug] = sha
+        meta["r2_client_seed_shas"] = client_shas
+        save_edge_meta(meta)
+        synced += 1
+
+    return synced
+
+
 def ensure_r2_record_year_files(env: dict, acct_id: str, manifest: dict | None, repo_dir: pathlib.Path | None = None) -> None:
     """The records seed by year, beside the whole file in the vault (build/seed_parts_r2.py). Best effort: a
     release never stops here, and without year files a device reads the whole records seed as before."""
@@ -3472,6 +3596,7 @@ def main(argv: list[str] | None = None):
             )
             ensure_r2_record_year_files(env, acct_id, pages_manifest, ISABI_ROOT)
             apply_d1_schema_for_pages_only(env)
+            sync_r2_client_tenant_seeds(env, ISABI_ROOT, force_r2_seeds=args.force_r2_seeds)
         except BaseException:
             _release_new_lock_on_early_abort()
             raise
@@ -3508,6 +3633,7 @@ def main(argv: list[str] | None = None):
             require_delta=args.delta,
         )
         migrate_remote_d1_pins_to_pbkdf2(env)
+        sync_r2_client_tenant_seeds(env, ISABI_ROOT, force_r2_seeds=args.force_r2_seeds)
     except BaseException:
         _release_new_lock_on_early_abort()
         raise
