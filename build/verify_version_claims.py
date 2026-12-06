@@ -102,6 +102,29 @@ def main() -> int:
         dc.suggest_next_shell_version((19, 6, 346), [{"version": "v19.6.348"}, {"version": "v19.6.347"}]) == "v19.6.349",
         "suggest-next-peak",
     )
+    # Version levels (owner 2026-12-06): the suggestion moves the number at the level of the release, not always the
+    # last place, and a claim on a later line is the peak like any other.
+    check(
+        dc.suggest_next_shell_version((19, 6, 530)) == "v19.6.531"
+        and dc.suggest_next_shell_version((19, 6, 530), None, "feat") == "v19.7.0"
+        and dc.suggest_next_shell_version((19, 6, 530), [], "breaking") == "v20.0.0"
+        and dc.suggest_next_shell_version((19, 6, 530), [], "minor") == "v19.7.0",
+        "suggest-next-levels (fix 19.6.531, feat 19.7.0, breaking 20.0.0)",
+    )
+    check(
+        dc.suggest_next_shell_version((19, 6, 530), [{"version": "v19.7.0"}]) == "v19.7.1"
+        and dc.suggest_next_shell_version((19, 6, 530), [{"version": "v19.7.0"}], "feat") == "v19.8.0"
+        and dc.suggest_next_shell_version((19, 6, 530), [{"version": "v20.0.0"}, {"version": "v19.9.9"}], "fix") == "v20.0.1"
+        and dc.suggest_next_shell_version((19, 6, 530), [], "bogus") == "v19.6.531",
+        "suggest-next-across-lines (a claim on 19.7.0 is the peak; an unknown level falls back to a patch step)",
+    )
+    import shell_versions as sv  # noqa: PLC0415
+
+    check(
+        sv.kind_between((19, 6, 530), (19, 7, 0)) == "feat" and sv.kind_between((19, 6, 530), (20, 0, 0)) == "breaking"
+        and sv.kind_between((19, 6, 530), (19, 6, 531)) == "fix" and sv.kind_between("19.7.0", "19.7.4") == "fix",
+        "level-of-own-batch (the level a batch number stands for against main)",
+    )
 
     with tempfile.TemporaryDirectory(prefix="isabi-ver-claims-", ignore_cleanup_errors=True) as td_str:
         base = pathlib.Path(td_str)
@@ -353,6 +376,17 @@ def main() -> int:
                 rc14f, err14f = _expect_exit2(dc.check_shell_version_claims, my_isabi, env=git_env)
                 check(rc14f == 2 and "already claimed" in err14f and "wt/fresh-361" in err14f,
                       "case14f-another-sessions-lock-still-refuses-branch-claim-too", err14f)
+                # Case 15 (version levels, owner 2026-12-06): the batch this worktree leads ships as a MINOR release
+                # (v19.7.0 over a 19.6.x main), so the next free version it suggests moves the middle number too.
+                _lock("v19.7.0")
+                info15 = dc.collect_unshipped_version_claims(my_isabi, env=git_env)
+                _lock("v19.6.362")
+                info15b = dc.collect_unshipped_version_claims(my_isabi, env=git_env)
+                check(info15.get("suggested_level") == "feat" and info15.get("suggested_next") == "v19.7.0"
+                      and info15b.get("suggested_level") == "fix" and info15b.get("suggested_next", "").startswith("v19.6."),
+                      "case15-suggestion-follows-own-batch-level",
+                      f"{info15.get('suggested_level')} {info15.get('suggested_next')} / {info15b.get('suggested_level')} "
+                      f"{info15b.get('suggested_next')}")
             finally:
                 rl.read_remote_lock, rl.held_by_me, rl.is_expired = orig_read, orig_mine, orig_exp
         finally:

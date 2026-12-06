@@ -5,9 +5,12 @@ Run: python build/verify_min_shell_parity.py
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 
@@ -214,10 +217,87 @@ with tempfile.TemporaryDirectory(prefix="min_shell_parity_") as _tmp_dir:
     raises("malformed js/app.js MIN_SYNC_SHELL_FALLBACK stops sync", lambda: SA.verify_min_sync_shell_parity("19.6.425", a_fb_bad, s_fb_bad))
     raises("lag > MAX_MIN_SHELL_LAG stops sync", lambda: SA.verify_min_sync_shell_parity(f"19.6.{425 + SA.MAX_MIN_SHELL_LAG + 1}", a_ok, s_ok))
     raises("floor > sw stops sync", lambda: SA.verify_min_sync_shell_parity("19.6.424", a_ok, s_ok))
-    raises("major/minor drift stops sync", lambda: SA.verify_min_sync_shell_parity("19.7.425", a_ok, s_ok))
+    raises("floor on a later line than sw stops sync", lambda: SA.verify_min_sync_shell_parity("19.5.999", a_ok, s_ok))
 
     a_bad, s_bad = make_tree(_tmp_root, "bad", "19.6.bad", "19.6.bad")
     raises("malformed MIN_SYNC_SHELL_VER stops sync", lambda: SA.verify_min_sync_shell_parity("19.6.425", a_bad, s_bad))
+
+    # 5. Version levels (owner 2026-12-06): the shell moves MAJOR / MINOR / PATCH, so the lag is counted in shipped
+    #    releases (the shell versions on isabi origin/main), never in patch numbers across a line.
+    hist = [f"19.6.{p}" for p in range(440, 409, -1)]   # shipped 19.6.410 to 19.6.440, newest first
+    raises("19.7.0 over a 19.6.425 floor: 15 shipped above it plus 19.7.0 = 16 releases stops sync",
+           lambda: SA.verify_min_sync_shell_parity("19.7.0", a_ok, s_ok, history=hist))
+    a_l, s_l = make_tree(_tmp_root, "line", "19.6.430", "19.6.430", "19.6.420")
+    check("lag across 19.6.x -> 19.7.0 counted in releases: 10 shipped above 19.6.430 plus 19.7.0 = 11 passes",
+          SA.verify_min_sync_shell_parity("19.7.0", a_l, s_l, history=hist), "19.6.430")
+    check("lag across a MAJOR boundary (19.6.430 under 20.0.0) counted the same way passes",
+          SA.verify_min_sync_shell_parity("20.0.0", a_l, s_l, history=hist), "19.6.430")
+    raises("16 releases behind across the boundary stops sync",
+           lambda: SA.verify_min_sync_shell_parity("19.7.0", a_l, s_l, history=hist + [f"19.6.{p}" for p in range(445, 440, -1)]))
+    kept_buf = io.StringIO()
+    os.environ[SA.MIN_SHELL_KEPT_ENV] = "19.6.425@19.7.0"
+    try:
+        with contextlib.redirect_stdout(kept_buf):
+            got_kept = SA.verify_min_sync_shell_parity("19.7.0", a_ok, s_ok, history=hist)
+        os.environ[SA.MIN_SHELL_KEPT_ENV] = "19.6.425@19.7.1"
+        raises("ISABI_MIN_SHELL_KEPT counts only for that exact floor and shell",
+               lambda: SA.verify_min_sync_shell_parity("19.7.0", a_ok, s_ok, history=hist))
+    finally:
+        os.environ.pop(SA.MIN_SHELL_KEPT_ENV, None)
+    check("a floor the release kept uncounted (ISABI_MIN_SHELL_KEPT from release_batch.py) is a NOTE, never a stop",
+          (got_kept, "the release kept it" in kept_buf.getvalue()), ("19.6.425", True))
+    note_buf = io.StringIO()
+    with contextlib.redirect_stdout(note_buf):
+        got_none = SA.verify_min_sync_shell_parity("19.7.0", a_l, s_l, read_history=False)
+    check("no history across the boundary: the floor is not judged (passes) and a NOTE says so",
+          (got_none, "could not be read" in note_buf.getvalue()), ("19.6.430", True))
+    check("no history on one line: the old rule (patch numbers) still passes within 15",
+          SA.verify_min_sync_shell_parity("19.6.445", a_l, s_l, read_history=False), "19.6.430")
+    raises("no history on one line: the old rule still stops sync past 15",
+           lambda: SA.verify_min_sync_shell_parity("19.6.446", a_l, s_l, read_history=False))
+    a_fb_line, s_fb_line = make_tree(_tmp_root, "fb_line", "19.7.2", "19.7.2", "19.6.444")
+    check("js/app.js MIN_SYNC_SHELL_FALLBACK on an older line (19.6.444 under 19.7.2) passes",
+          SA.verify_min_sync_shell_parity("19.7.5", a_fb_line, s_fb_line, read_history=False), "19.7.2")
+    a_fb_up, s_fb_up = make_tree(_tmp_root, "fb_up", "19.7.2", "19.7.2", "19.8.0")
+    raises("js/app.js MIN_SYNC_SHELL_FALLBACK on a later line than the floor stops sync",
+           lambda: SA.verify_min_sync_shell_parity("19.8.1", a_fb_up, s_fb_up, read_history=False))
+
+    # 6. The history itself, read from git (one bounded git log + cat-file --batch): a tiny isabi repo whose
+    #    origin/main carries one app/sw.js commit per shipped shell.
+    g_repo = _tmp_root / "git_isabi"
+    g_repo.mkdir()
+    g_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+    def _g(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=str(g_repo), env=g_env, capture_output=True, text=True, check=True).stdout.strip()
+
+    _g("init", "-q", "-b", "main")
+    (g_repo / "app").mkdir()
+    for p in range(420, 431):
+        (g_repo / "app" / "sw.js").write_text(f"const SHELL_CACHE = 'isabi-mfg-v19.6.{p}';\n", encoding="utf-8")
+        _g("add", "-A")
+        _g("commit", "-q", "-m", f"v19.6.{p}")
+    (g_repo / "README").write_text("not the shell\n", encoding="utf-8")
+    _g("add", "-A")
+    _g("commit", "-q", "-m", "docs: readme")
+    _g("update-ref", "refs/remotes/origin/main", "HEAD")
+    check("shipped versions read from origin/main app/sw.js history (distinct, newest first)",
+          SA.SV.shipped_versions(g_repo, "origin/main"), [f"19.6.{p}" for p in range(430, 419, -1)])
+    check("no origin/main to read: no history (None), never an error", SA.SV.shipped_versions(_tmp_root, "origin/main"), None)
+
+    def _floor_in_repo(ver: str) -> None:
+        (g_repo / "functions" / "_lib").mkdir(parents=True, exist_ok=True)
+        (g_repo / "functions" / "_lib" / "d1_store.js").write_text(f"export const MIN_SYNC_SHELL_VER = '{ver}';\n", encoding="utf-8")
+
+    _floor_in_repo("19.6.420")
+    a_g, _s_g = make_tree(_tmp_root, "gitfloor", "19.6.420", "19.6.420")
+    check("sync_app reads that history from isabi_root: 10 shipped above 19.6.420 plus 19.7.0 = 11 passes",
+          SA.verify_min_sync_shell_parity("19.7.0", a_g, str(g_repo)), "19.6.420")
+    _floor_in_repo("19.6.415")
+    a_g2, _s_g2 = make_tree(_tmp_root, "gitfloor2", "19.6.415", "19.6.415")
+    raises("...and 16 releases behind across the boundary stops sync (19.6.415: 11 read, 4 counted below them on the "
+           "same line, plus 19.7.0)",
+           lambda: SA.verify_min_sync_shell_parity("19.7.0", a_g2, str(g_repo)))
 
 if FAILED:
     print(f"verify_min_shell_parity: {len(FAILED)} of {COUNT} checks FAILED")
