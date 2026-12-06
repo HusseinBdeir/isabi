@@ -482,6 +482,109 @@ async function runPartAEdge() {
     dummyUnknownStart.status === 200 && /^\d{2}$/.test(dummyUnknownStart.json.matchNumber) && dummyPoll.status === 200 && dummyPoll.json.status === 'pending'
   );
 
+  // No push device yet: an enrolled seat still gets a REAL login challenge that the
+  // Authenticator Bell drawer (push_pending) lists and can approve; answer shape = dummy's.
+  const bellPendingFor = async (email, secret, deviceId) => {
+    const ts = Date.now();
+    const nonce = 'pnd_bell_' + crypto.randomBytes(8).toString('hex');
+    return api('auth/totp', {
+      body: { action: 'push_pending', accountEmail: email, deviceId, ts, nonce, sig: nodeHmacHex(secret, `bhf-push-pend-v1|isabi|${email}|${deviceId}|${ts}|${nonce}`) }
+    });
+  };
+  const noPushStartU1 = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'owner@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.95' } });
+  const noPushRowU1 = d1.db.prepare('SELECT user_id, is_dummy FROM user_totp_challenges WHERE challenge_id = ?').get(noPushStartU1.json && noPushStartU1.json.challengeId);
+  const noPushBellU1 = await bellPendingFor('owner@isabi.test', secU1, 'dev_u1_bell_only');
+  const noPushItemU1 = (noPushBellU1.json && noPushBellU1.json.challenges || []).find(c => c.challengeId === noPushStartU1.json.challengeId);
+  const keysOf = j => Object.keys(j || {}).sort().join(',');
+  check('Edge login push_start for an enrolled seat with no push device creates a real challenge the Bell lists (same answer shape as a dummy)',
+    noPushStartU1.status === 200 && Boolean(noPushRowU1) && noPushRowU1.user_id === 'u1' && Number(noPushRowU1.is_dummy) === 0 &&
+    Boolean(noPushItemU1) && noPushItemU1.choices.includes(noPushStartU1.json.matchNumber) &&
+    noPushStartU1.json.pushedDevices === 1 && dummyUnknownStart.json.pushedDevices === 1 &&
+    keysOf(noPushStartU1.json) === keysOf(dummyUnknownStart.json),
+    { status: noPushStartU1.status, row: noPushRowU1, keys: [keysOf(noPushStartU1.json), keysOf(dummyUnknownStart.json)] }
+  );
+  const tsBellR = Date.now();
+  const noPushRespU1 = await api('auth/totp', {
+    body: {
+      action: 'push_respond', challengeId: noPushStartU1.json.challengeId, decision: 'approve', choice: noPushStartU1.json.matchNumber,
+      deviceId: 'dev_u1_bell_only', ts: tsBellR,
+      sig: nodeHmacHex(secU1, `bhf-push-resp-v1|isabi|${noPushStartU1.json.challengeId}|approve|${noPushStartU1.json.matchNumber}|dev_u1_bell_only|${tsBellR}`)
+    }
+  });
+  const noPushPollU1 = await api('auth/totp', { body: { action: 'push_poll', challengeId: noPushStartU1.json.challengeId, claimSecret: noPushStartU1.json.claimSecret } });
+  check('Edge Bell-only approval (no Web Push) signs the browser in',
+    noPushRespU1.status === 200 && noPushPollU1.status === 200 && noPushPollU1.json.status === 'approved' && Boolean(noPushPollU1.json.token)
+  );
+
+  // Same cooldown and open-request cap on a dummy subject as on a real seat (no enumeration oracle).
+  const coolDummyA = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.96' } });
+  const coolDummyB = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.96' } });
+  const coolRealA = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'entry@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.97' } });
+  const coolRealB = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'entry@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.97' } });
+  const coolOtherDummy = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost2@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.96' } });
+  check('Edge login push_start: a second start within 3 s answers the same 429 for an unknown email and a real seat',
+    coolDummyA.status === 200 && coolDummyB.status === 429 && coolRealA.status === 200 && coolRealB.status === 429 &&
+    coolDummyB.json.error === coolRealB.json.error && coolOtherDummy.status === 200,
+    [coolDummyA.status, coolDummyB.status, coolRealA.status, coolRealB.status, coolOtherDummy.status]
+  );
+  const dummyRowGhost = d1.db.prepare('SELECT user_id, is_dummy FROM user_totp_challenges WHERE challenge_id = ?').get(coolDummyA.json.challengeId);
+  check('Edge dummy challenge is keyed to a ~d: subject, never a real seat id, and stays is_dummy = 1',
+    Boolean(dummyRowGhost) && /^~d:[a-f0-9]{32}$/.test(String(dummyRowGhost.user_id)) && Number(dummyRowGhost.is_dummy) === 1
+  );
+  const oldMs = Date.now() - 10000;
+  const insOpen = d1.db.prepare(
+    "INSERT INTO user_totp_challenges (challenge_id, user_id, purpose, match_number, choices_json, claim_hash, origin_url, status, is_dummy, approved_by_device, expires_at_ms, created_at_ms) VALUES (?,?,'login','11','[]','x','', 'pending', ?, '', ?, ?)"
+  );
+  for (let i = 0; i < 3; i += 1) {
+    insOpen.run(`ich_cap_dummy_${i}`, String(dummyRowGhost.user_id), 1, Date.now() + 50000, oldMs);
+    insOpen.run(`ich_cap_real_${i}`, 'u10', 0, Date.now() + 50000, oldMs);
+  }
+  d1.db.prepare("DELETE FROM user_totp_challenges WHERE challenge_id IN (?, ?)").run(coolDummyA.json.challengeId, coolRealA.json.challengeId);
+  const capDummy = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'ghost@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.96' } });
+  const capReal = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: 'entry@isabi.test' }, headers: { 'CF-Connecting-IP': '198.51.100.97' } });
+  check('Edge login push_start: three open requests answer the same 429 cap for an unknown email and a real seat',
+    capDummy.status === 429 && capReal.status === 429 && capDummy.json.error === capReal.json.error,
+    [capDummy.status, capReal.status]
+  );
+  d1.db.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run();
+
+  // Email-less sign-in with no push seat anywhere: several enrolled seats -> email_required;
+  // exactly one enrolled seat -> that seat's real challenge.
+  const emailLessMany = await api('auth/totp', { body: { action: 'push_start', purpose: 'login' }, headers: { 'CF-Connecting-IP': '198.51.100.98' } });
+  const savedStatuses = d1.db.prepare('SELECT id, status FROM users').all();
+  d1.db.prepare("UPDATE users SET status = 'Suspended' WHERE id != 'u1'").run();
+  const emailLessOne = await api('auth/totp', { body: { action: 'push_start', purpose: 'login' }, headers: { 'CF-Connecting-IP': '198.51.100.98' } });
+  for (const r of savedStatuses) d1.db.prepare('UPDATE users SET status = ? WHERE id = ?').run(r.status, r.id);
+  const emailLessRow = d1.db.prepare('SELECT user_id, is_dummy FROM user_totp_challenges WHERE challenge_id = ?').get(emailLessOne.json && emailLessOne.json.challengeId);
+  check('Edge email-less push_start with no push seat: several enrolled seats ask for the email, one enrolled seat gets a real challenge',
+    emailLessMany.status === 400 && emailLessMany.json.email_required === true &&
+    emailLessOne.status === 200 && Boolean(emailLessRow) && emailLessRow.user_id === 'u1' && Number(emailLessRow.is_dummy) === 0,
+    [emailLessMany.status, emailLessOne.status, emailLessRow]
+  );
+  d1.db.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run();
+
+  // POS / Attendance first-time setup: an approver with no push device still gets a real
+  // kiosk_bootstrap challenge the Bell lists; approving it lets the tablet's poll finish.
+  const kioskBootStart = await api('kiosk/verify', { body: { op: 'device_bootstrap_push_start', scope: 'pos', site: 'LAUNA' }, headers: { 'CF-Connecting-IP': '198.51.100.99' } });
+  const kioskBootRow = d1.db.prepare('SELECT user_id, is_dummy, purpose FROM user_totp_challenges WHERE challenge_id = ?').get(kioskBootStart.json && kioskBootStart.json.challengeId);
+  const kioskBell = await bellPendingFor('owner@isabi.test', secU1, 'dev_u1_bell_only');
+  const kioskBellItem = (kioskBell.json && kioskBell.json.challenges || []).find(c => c.challengeId === (kioskBootStart.json && kioskBootStart.json.challengeId));
+  const tsKb = Date.now();
+  await api('auth/totp', {
+    body: {
+      action: 'push_respond', challengeId: kioskBootStart.json.challengeId, decision: 'approve', choice: kioskBootStart.json.matchNumber,
+      deviceId: 'dev_u1_bell_only', ts: tsKb,
+      sig: nodeHmacHex(secU1, `bhf-push-resp-v1|isabi|${kioskBootStart.json.challengeId}|approve|${kioskBootStart.json.matchNumber}|dev_u1_bell_only|${tsKb}`)
+    }
+  });
+  const kioskBootPoll = await api('kiosk/verify', { body: { op: 'device_bootstrap_push_poll', scope: 'pos', challengeId: kioskBootStart.json.challengeId, claimSecret: kioskBootStart.json.claimSecret }, headers: { 'CF-Connecting-IP': '198.51.100.99' } });
+  check('Edge kiosk bootstrap with no push device: real owner challenge, listed in the Bell, approved poll verifies the tablet',
+    kioskBootStart.status === 200 && Boolean(kioskBootRow) && kioskBootRow.user_id === 'u1' && Number(kioskBootRow.is_dummy) === 0 &&
+    kioskBootRow.purpose === 'kiosk_bootstrap' && Boolean(kioskBellItem) &&
+    kioskBootPoll.status === 200 && kioskBootPoll.json.status === 'approved' && kioskBootPoll.json.verified === true,
+    { start: kioskBootStart.status, row: kioskBootRow, bell: Boolean(kioskBellItem), poll: kioskBootPoll.json }
+  );
+
   // push_register signature/endpoint/nonce checks for u1, u3, u10
   const devU1 = 'dev_u1_phone';
   const subU1 = makeTestPushKeys();
@@ -1046,6 +1149,53 @@ async function runPartBLocalServer() {
     );
     const vapidLoc = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_vapid' }, { Origin: 'https://auth.husseinbdeir.workers.dev' });
     check('local push_vapid returns VAPID key', vapidLoc.status === 200 && vapidLoc.json.vapidPublicKey === testVapidB.publicKeyB64Url);
+
+    // local parity: enrolled seat with no push device gets a real login challenge the Bell lists
+    const locChRow = id => {
+      const d = new DatabaseSync(dbPath);
+      try { return d.prepare('SELECT user_id, is_dummy, purpose FROM user_totp_challenges WHERE challenge_id = ?').get(String(id || '')) || null; }
+      finally { d.close(); }
+    };
+    const stNoPushLoc = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'owner@isabi.local' }, originHdr);
+    const tsNpL = Date.now();
+    const nNpL = 'loc_np_' + crypto.randomBytes(8).toString('hex');
+    const pendNoPushLoc = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_pending', accountEmail: 'owner@isabi.local', deviceId: 'loc_bell_only', ts: tsNpL, nonce: nNpL,
+      sig: nodeHmacHex(bU1.json.secret, `bhf-push-pend-v1|isabi|owner@isabi.local|loc_bell_only|${tsNpL}|${nNpL}`)
+    }, originHdr);
+    const tsNpR = Date.now();
+    const respNoPushLoc = await httpReq(`${base}/api/auth/totp`, 'POST', {
+      action: 'push_respond', challengeId: stNoPushLoc.json.challengeId, decision: 'approve', choice: stNoPushLoc.json.matchNumber,
+      deviceId: 'loc_bell_only', ts: tsNpR, sig: nodeHmacHex(bU1.json.secret, `bhf-push-resp-v1|isabi|${stNoPushLoc.json.challengeId}|approve|${stNoPushLoc.json.matchNumber}|loc_bell_only|${tsNpR}`)
+    }, originHdr);
+    const pollNoPushLoc = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_poll', challengeId: stNoPushLoc.json.challengeId, claimSecret: stNoPushLoc.json.claimSecret }, originHdr);
+    const rowNoPushLoc = locChRow(stNoPushLoc.json.challengeId);
+    check('local login push_start with no push device: real challenge, listed by push_pending, Bell approval signs in',
+      stNoPushLoc.status === 200 && stNoPushLoc.json.pushedDevices === 1 && Boolean(rowNoPushLoc) && rowNoPushLoc.user_id === 'u1' && Number(rowNoPushLoc.is_dummy) === 0 &&
+      Boolean((pendNoPushLoc.json.challenges || []).find(c => c.challengeId === stNoPushLoc.json.challengeId)) &&
+      respNoPushLoc.status === 200 && pollNoPushLoc.status === 200 && pollNoPushLoc.json.status === 'approved' && Boolean(pollNoPushLoc.json.token),
+      { start: stNoPushLoc.status, row: rowNoPushLoc, resp: respNoPushLoc.status, poll: pollNoPushLoc.json }
+    );
+    const coolDLocA = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'ghost@isabi.local' }, originHdr);
+    const coolDLocB = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'ghost@isabi.local' }, originHdr);
+    const coolRLocA = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr);
+    const coolRLocB = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr);
+    const dRowLoc = locChRow(coolDLocA.json && coolDLocA.json.challengeId);
+    check('local login push_start: same 3 s cooldown answer for an unknown email and a real seat; dummy keyed to a ~d: subject',
+      coolDLocA.status === 200 && coolDLocB.status === 429 && coolRLocA.status === 200 && coolRLocB.status === 429 &&
+      coolDLocB.json.error === coolRLocB.json.error && Boolean(dRowLoc) && /^~d:[a-f0-9]{32}$/.test(String(dRowLoc.user_id)) && Number(dRowLoc.is_dummy) === 1,
+      [coolDLocA.status, coolDLocB.status, coolRLocA.status, coolRLocB.status, dRowLoc]
+    );
+    const kBootLoc = await httpReq(`${base}/api/kiosk/verify`, 'POST', { op: 'device_bootstrap_push_start', scope: 'pos', site: 'LAUNA' }, originHdr);
+    const kBootRowLoc = locChRow(kBootLoc.json && kBootLoc.json.challengeId);
+    check('local kiosk bootstrap with no push device picks the enrolled owner for a real challenge',
+      kBootLoc.status === 200 && Boolean(kBootRowLoc) && kBootRowLoc.user_id === 'u1' && Number(kBootRowLoc.is_dummy) === 0 && kBootRowLoc.purpose === 'kiosk_bootstrap',
+      { status: kBootLoc.status, row: kBootRowLoc }
+    );
+    {
+      const d = new DatabaseSync(dbPath);
+      try { d.prepare("DELETE FROM user_totp_challenges WHERE status = 'pending'").run(); } finally { d.close(); }
+    }
 
     const subLoc1 = makeTestPushKeys();
     const tsLR = Date.now();
