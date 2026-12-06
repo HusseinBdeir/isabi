@@ -2013,7 +2013,7 @@ export async function handleTotpApi(request, env, session, body, url) {
         }, 429, { 'Retry-After': String(subLock.retryAfterSec) });
       }
       const activeRows = (await env.DB.prepare(
-        "SELECT created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND is_dummy = 0 AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
+        "SELECT created_at_ms FROM user_totp_challenges WHERE user_id = ?1 AND is_dummy = 0 AND purpose IN ('step_up', 'seat_unlock') AND status = 'pending' AND expires_at_ms > ?2 ORDER BY created_at_ms DESC"
       ).bind(String(row.id), nowMs).all()).results || [];
       if (activeRows.length > 0 && nowMs - Number(activeRows[0].created_at_ms || 0) < TOTP_PUSH_COOLDOWN_MS) {
         return replyJson({ ok: false, error: 'Wait a moment before sending another phone approval request.' }, 429, { 'Retry-After': '3' });
@@ -2191,7 +2191,7 @@ export async function handleTotpApi(request, env, session, body, url) {
       return replyJson({ ok: false, error: 'Wrong number selected, approval denied.' }, 401);
     }
     const upd = await env.DB.prepare(
-      "UPDATE user_totp_challenges SET status = 'approved', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending'"
+      "UPDATE user_totp_challenges SET status = 'approved', approved_by_device = ?1 WHERE challenge_id = ?2 AND status = 'pending' AND is_dummy = 0"
     ).bind(deviceId, challengeId).run();
     if (!upd || !upd.meta || upd.meta.changes !== 1) {
       return replyJson({ ok: false, error: 'Approval request already completed.' }, 409);

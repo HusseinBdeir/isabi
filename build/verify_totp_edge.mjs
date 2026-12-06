@@ -590,7 +590,8 @@ async function runPartAEdge() {
     const typed = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: typedEmail }, headers: { 'CF-Connecting-IP': `198.51.100.${ipBase + 3}` } });
     const first = starts[0].json || {};
     const poll = await api('auth/totp', { body: { action: 'push_poll', challengeId: first.challengeId, claimSecret: first.claimSecret }, headers: { 'CF-Connecting-IP': `198.51.100.${ipBase + 4}` } });
-    return { starts: starts.map(s => s.status), typed: typed.status, poll: poll.status, pollStatus: poll.json && poll.json.status };
+    const firstRow = d1.db.prepare('SELECT is_dummy FROM user_totp_challenges WHERE challenge_id = ?').get(String(first.challengeId || ''));
+    return { starts: starts.map(s => s.status), typed: typed.status, poll: poll.status, pollStatus: poll.json && poll.json.status, firstHidden: firstRow ? Number(firstRow.is_dummy) === 1 : null };
   };
   const oracleOwner = await pollAfterTyped('owner@isabi.test', 130);
   const oracleGhost = await pollAfterTyped('ghost6@isabi.test', 140);
@@ -598,7 +599,8 @@ async function runPartAEdge() {
   check('Edge poll of an earlier email-less request answers alike after a typed owner email and an unknown email (retire hides, never expires)',
     oracleOwner.starts.every(s => s === 200) && oracleGhost.starts.every(s => s === 200) &&
     oracleOwner.typed === 200 && oracleGhost.typed === 200 &&
-    oracleOwner.poll === oracleGhost.poll && oracleOwner.pollStatus === 'pending' && oracleGhost.pollStatus === 'pending',
+    oracleOwner.poll === oracleGhost.poll && oracleOwner.pollStatus === 'pending' && oracleGhost.pollStatus === 'pending' &&
+    oracleOwner.firstHidden === true && oracleGhost.firstHidden === false,
     { oracleOwner, oracleGhost }
   );
   check('Edge email-less push_start with no push seat: several enrolled seats ask for the email, one enrolled seat gets a real challenge',
