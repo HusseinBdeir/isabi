@@ -586,6 +586,9 @@ async function runPartAEdge() {
     const starts = [];
     for (let i = 0; i < 3; i += 1) {
       starts.push(await api('auth/totp', { body: { action: 'push_start', purpose: 'login' }, headers: { 'CF-Connecting-IP': `198.51.100.${ipBase + i}` } }));
+      // The in-memory D1 can answer several starts inside one millisecond; distinct created_at_ms
+      // keeps "the oldest open request" (the one retired) unambiguous.
+      await new Promise(r => setTimeout(r, 5));
     }
     const typed = await api('auth/totp', { body: { action: 'push_start', purpose: 'login', email: typedEmail }, headers: { 'CF-Connecting-IP': `198.51.100.${ipBase + 3}` } });
     const first = starts[0].json || {};
@@ -1293,6 +1296,7 @@ async function runPartBLocalServer() {
     const locFill = [];
     for (let i = 0; i < 3; i += 1) {
       locFill.push(await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr));
+      await new Promise(r => setTimeout(r, 5)); // distinct created_at_ms, as on the edge
     }
     const locFourth = await httpReq(`${base}/api/auth/totp`, 'POST', { action: 'push_start', purpose: 'login', email: 'entry@isabi.local' }, originHdr);
     const locFirst = locFill[0].json || {};
