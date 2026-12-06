@@ -1960,6 +1960,121 @@ function canManageCatalogMediaSession(session) {
   return false;
 }
 
+const TRD_VIN_BACKFILL_KEYS_EDGE = ['chassis_vin', 'vin', 'chassis', 'engine_no', 'bl_ref', '_vin_backfilled_at'];
+const TRD_SHIP_STAGE_KEYS_EDGE = ['eta_date', '_unbilled_on_water'];
+const TRD_PACKING_EDIT_RE_EDGE = /^WF::(?:trd_trucks|trd_purchases|trd_imports)::/i;
+
+function canManageTrdPackingScanSession(session) {
+  if (!session) return false;
+  if (session.build_ticket) return true;
+  if (String(session.status || 'Active').trim().toLowerCase() === 'suspended' || Boolean(session.locked)) return false;
+  const perms = getSessionWritePerms(session);
+  if (perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry') return true;
+  if (perms.roleKey === 'Custom') {
+    return Boolean(perms.modifyData && (perms.enterMaster || perms.enterDispatch));
+  }
+  return false;
+}
+
+function isTrdPackingRecordEdge(obj, rowId = '') {
+  if (String(rowId || '').trim().toUpperCase().startsWith('IMP-SCAN-')) return true;
+  if (!obj || typeof obj !== 'object') return false;
+  return Boolean(
+    obj._packing_scan
+    || String(obj._packing_scan_at || '').trim()
+    || String(obj._vin_backfilled_at || '').trim()
+    || obj._unbilled_on_water
+    || String(obj.status || '').trim().toLowerCase() === 'on water'
+  );
+}
+
+function isTrdPackingScanMutationEdge(bucketOrEk, incObj, prevObj = null) {
+  if (!incObj || typeof incObj !== 'object') return false;
+  const rid = String(incObj.id || incObj.code || '').trim().toUpperCase();
+  const keyStr = String(bucketOrEk || '').trim();
+  const tblLow = String(incObj.domainTblKey || keyStr).trim().toLowerCase();
+  const isWf = /^WF::/i.test(keyStr);
+  const isTrk = tblLow === 'trd_trucks' || /^WF::trd_trucks::/i.test(keyStr);
+  const isPur = tblLow === 'trd_purchases' || tblLow === 'trd_imports' || /^WF::(?:trd_purchases|trd_imports)::/i.test(keyStr);
+  const prev = (prevObj && typeof prevObj === 'object') ? prevObj : null;
+  if (prev === null) {
+    if (incObj._packing_scan || String(incObj._packing_scan_at || '').trim() || rid.startsWith('IMP-SCAN-')) return true;
+    if (isTrk) {
+      if (isWf) return TRD_VIN_BACKFILL_KEYS_EDGE.some(k => Boolean(String(incObj[k] || '').trim()));
+      return Boolean(
+        String(incObj.bl_ref || '').trim()
+        || String(incObj._vin_backfilled_at || '').trim()
+        || /in\s*transit|on\s*water/i.test(String(incObj.warehouse || ''))
+      );
+    }
+    if (isPur) {
+      const stLow = String(incObj.status || '').trim().toLowerCase();
+      const isPreArrival = stLow === '' || stLow === 'on water' || stLow === 'ordered';
+      return Boolean(
+        stLow === 'on water'
+        || incObj._unbilled_on_water
+        || (isPreArrival && Boolean(String(incObj.eta_date || '').trim()))
+      );
+    }
+    return false;
+  }
+  const scanAt = String(incObj._packing_scan_at || '').trim();
+  if (scanAt && scanAt !== String(prev._packing_scan_at || '').trim()) return true;
+  if (isTrk) {
+    for (const k of TRD_VIN_BACKFILL_KEYS_EDGE) {
+      if (!Object.prototype.hasOwnProperty.call(incObj, k)) continue;
+      if (String(incObj[k] || '').trim() !== String(prev[k] || '').trim()) return true;
+    }
+  }
+  if (isPur) {
+    const stLow = String(incObj.status || '').trim().toLowerCase();
+    if (stLow === 'on water' && String(prev.status || '').trim().toLowerCase() !== 'on water') {
+      return true;
+    }
+    if (Object.prototype.hasOwnProperty.call(incObj, 'eta_date') && (stLow === '' || stLow === 'on water' || stLow === 'ordered')) {
+      const nextEta = String(incObj.eta_date || '').trim();
+      if (nextEta && nextEta !== String(prev.eta_date || '').trim()) return true;
+    }
+    if (Boolean(incObj._unbilled_on_water) && !Boolean(prev._unbilled_on_water)) return true;
+  }
+  return false;
+}
+
+const TRD_SALE_MARK_ALLOWED_KEYS_EDGE = new Set([
+  'status', 'buyer', 'sold_invoice_id', 'company', 'domainTblKey',
+  'rev', 'updated_at', 'updatedAt', '_revBumped'
+]);
+
+function canMarkTrdTruckSoldEdge(ek, incObj, prevObj, perms) {
+  if (!incObj || typeof incObj !== 'object' || !perms || typeof perms !== 'object') return false;
+  const rk = perms.roleKey;
+  if (!(
+    rk === 'Full Access (Owner)'
+    || rk === 'Supervisor + Entry'
+    || rk === 'Entry'
+    || rk === 'Sales'
+    || (rk === 'Custom' && perms.enterDispatch)
+  )) {
+    return false;
+  }
+  if (!/^WF::trd_trucks::/i.test(String(ek || ''))) return false;
+  if (String(incObj.domainTblKey || 'trd_trucks').trim().toLowerCase() !== 'trd_trucks') return false;
+  if (String(incObj.status || '').trim() !== 'Sold & Delivered' || Boolean(incObj.voided)) return false;
+  if (isTrdPackingScanMutationEdge(ek, incObj, prevObj)) return false;
+  if (prevObj === null || prevObj === undefined) {
+    if (Boolean(incObj._packing_scan) || String(incObj._packing_scan_at || '').trim()) return false;
+    return Object.keys(incObj).every(k => TRD_SALE_MARK_ALLOWED_KEYS_EDGE.has(k));
+  }
+  if (typeof prevObj !== 'object' || Boolean(prevObj.voided)) return false;
+  const allKeys = new Set([...Object.keys(incObj), ...Object.keys(prevObj)]);
+  for (const k of allKeys) {
+    if (!TRD_SALE_MARK_ALLOWED_KEYS_EDGE.has(k) && JSON.stringify(incObj[k]) !== JSON.stringify(prevObj[k])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function validateCatalogMediaRowEdge(row, opts = {}) {
   if (!row || typeof row !== 'object') return { ok: false, status: 400, error: 'Invalid catalog media payload.' };
   const requireTarget = !(opts && opts.requireTarget === false);
@@ -8449,6 +8564,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
   const canDomBooks = Boolean(seatLensDom && seatLensDom.books);
   const canDomTrdRes = canManageTrdReservationsSession(session);
   const canDomCatMedia = canManageCatalogMediaSession(session);
+  const canDomTrdPacking = canManageTrdPackingScanSession(session);
   const PARTNER_DOM_BKTS_EDGE = new Set(['trd_partners', 'trd_partner_soa', 'hld_partners', 'hld_partners_dir']);
   const PARTNER_EDIT_KEY_RE_EDGE = /::(?:PRT-TRD-|SOA-TRD-)|trd_partners|trd_partner_soa|hld_partners|Shareholders Cap Table|Partner SOA/i;
   const BOOKS_DOM_BKTS_EDGE = new Set(['trd_promises']);
@@ -8630,6 +8746,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       const serverVoidNow = new Date().toISOString();
       if (ex) {
         const exObj = safeJsonParse(ex.payload_json, {});
+        if (!canDomTrdPacking && isTrdPackingScanMutationEdge(bucket, r, exObj)) {
+          return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required for Packing List and VIN batch updates.' }, 403);
+        }
         const exCo = canonicalizeCompanyName(ex.company || (exObj && (exObj.company || exObj.fromCo || exObj.resort || exObj.entity)) || '');
         const exInd = inferDomainIndustry(exObj, bucket);
         if (restrictRls && (!exCo || !canAccessCompany(session, exCo) || (exInd && !canAccessGeoIndustrySession(session, exInd)))) {
@@ -8714,6 +8833,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
           if (ev) pendingDomainGeoAudits.push(ev);
         }
       } else {
+        if (!canDomTrdPacking && isTrdPackingScanMutationEdge(bucket, r, null)) {
+          return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required for Packing List and VIN batch updates.' }, 403);
+        }
         if (!perms.canEnterAny && !((isTrdResBkt && canDomTrdRes) || (isCatMediaBkt && canDomCatMedia))) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot create domain records.' }, 403);
         }
@@ -8811,6 +8933,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     const serverEditVoidNow = new Date().toISOString();
     if (ex) {
       const exObj = safeJsonParse(ex.payload_json, {});
+      if (!canDomTrdPacking && isTrdPackingScanMutationEdge(ek, ev, exObj)) {
+        return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required for Packing List and VIN batch updates.' }, 403);
+      }
       if (restrictRls) {
         const exCo = canonicalizeCompanyName((exObj && (exObj.company || exObj.fromCo || exObj.resort || exObj.entity)) || '');
         const exInd = inferDomainIndustry(exObj, ek);
@@ -8854,8 +8979,13 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!perms.modifyText && !perms.modifyData && !((isTrdResEdit && canDomTrdRes) || (isCatMediaEdit && canDomCatMedia))) {
         const allowVoidOnly = Boolean(perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged) && !gpsChanged && !hasNonVoidFieldChange(exObj, editToWrite));
         const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !gpsChanged);
-        if (!allowVoidOnly && !allowPeriodClose) {
+        const mergedForSale = Object.assign({}, exObj, editToWrite);
+        const allowTrdSaleMark = Boolean(!gpsChanged && Boolean(exVoid) === Boolean(incVoid) && !incVoid && canMarkTrdTruckSoldEdge(ek, mergedForSale, exObj, perms));
+        if (!allowVoidOnly && !allowPeriodClose && !allowTrdSaleMark) {
           return jsonResponse({ ok: false, error: 'Role permission: read-only seat cannot modify existing domain records.' }, 403);
+        }
+        if (allowTrdSaleMark) {
+          editToWrite = mergedForSale;
         }
         if (voidNoteChanged) {
           editToWrite = Object.assign({}, exObj, {
@@ -8888,6 +9018,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (ev) pendingDomainGeoAudits.push(ev);
       }
     } else {
+      if (!canDomTrdPacking && isTrdPackingScanMutationEdge(ek, ev, null)) {
+        return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required for Packing List and VIN batch updates.' }, 403);
+      }
       if (isGuardedMark) {
         const markErr = guardedWorkflowMarkError(ek, null, ev, perms);
         if (markErr) { refusedMarks.push({ key: ek, error: markErr }); continue; }
@@ -8904,7 +9037,8 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!perms.modifyText && !perms.modifyData && !((isTrdResEdit && canDomTrdRes) || (isCatMediaEdit && canDomCatMedia))) {
         const allowVoidOnly = Boolean(perms.voidData && incVoid && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
         const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
-        if (!allowVoidOnly && !allowPeriodClose) {
+        const allowTrdSaleMark = Boolean(!incVoid && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev) && canMarkTrdTruckSoldEdge(ek, ev, null, perms));
+        if (!allowVoidOnly && !allowPeriodClose && !allowTrdSaleMark) {
           return jsonResponse({ ok: false, error: 'Role permission: read-only seat cannot edit domain records.' }, 403);
         }
       }
@@ -8966,9 +9100,15 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (!canDomBooks && BOOKS_DOM_BKTS_EDGE.has(bk.toLowerCase())) {
       return jsonResponse({ ok: false, error: 'Books permission required to purge customer collection promise records.' }, 403);
     }
+    if (!canDomTrdPacking && rid.toUpperCase().startsWith('IMP-SCAN-')) {
+      return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required to purge Packing List records.' }, 403);
+    }
     const ex = await env.DB.prepare('SELECT rev, voided, company, updated_at, payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2').bind(bk, rid).first();
     if (!ex) continue;
     const exObj = safeJsonParse(ex.payload_json, {});
+    if (!canDomTrdPacking && isTrdPackingRecordEdge(exObj, rid)) {
+      return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required to purge Packing List records.' }, 403);
+    }
     const exCo = canonicalizeCompanyName(ex.company || (exObj && (exObj.company || exObj.fromCo || exObj.resort || exObj.entity)) || '');
     const exInd = inferDomainIndustry(exObj, bk);
     if (restrictRls && (!exCo || !canAccessCompany(session, exCo) || (exInd && !canAccessGeoIndustrySession(session, exInd)))) {
@@ -9019,6 +9159,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     const ex = await env.DB.prepare('SELECT rev, voided, updated_at, payload_json FROM industry_row_edits WHERE edit_key = ?1').bind(ek).first();
     if (!ex) continue;
     const exObj = safeJsonParse(ex.payload_json, {});
+    if (!canDomTrdPacking && TRD_PACKING_EDIT_RE_EDGE.test(ek) && isTrdPackingRecordEdge(exObj, ek)) {
+      return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required to purge Packing List or VIN edits.' }, 403);
+    }
     if (isGuardedWorkflowMarkKey(ek)) {
       const markErr = guardedWorkflowMarkError(ek, Object.assign({}, exObj, { voided: Boolean(Number(ex.voided || 0)) }), null, perms);
       if (markErr) { refusedMarks.push({ key: ek, error: markErr }); continue; }
@@ -11505,6 +11648,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
   const perms = getSessionWritePerms(session);
   const canManageTrdRes = canManageTrdReservationsSession(session);
   const canManageCatMedia = canManageCatalogMediaSession(session);
+  const canManageTrdPacking = canManageTrdPackingScanSession(session);
   const isFullSyncWriteSeat = canTouchBookScope(session)
     && (perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry')
     && perms.modifyData && perms.modifyText && perms.canEnterAny && perms.voidData && perms.canWriteGeoConfig;
@@ -11855,6 +11999,13 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         const d1r = d1IcrMap.get(rid) || null;
         const kvPr = pMap.get(rid) || null;
         const pr = pickSyncBase(d1r, kvPr) || null;
+        if (!canManageTrdPacking && isTrdPackingScanMutationEdge(bk, ir, pr)) {
+          if (pr) {
+            outB.push(pr);
+            kept.add(rid);
+          }
+          continue;
+        }
         if (!pr) {
           if (!perms.canEnterAny && !allowTrdResSuper) continue;
           let cleanedNew = Object.assign({}, ir);
@@ -11999,6 +12150,10 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       const edTblSync = String((iv && iv.domainTblKey) || (pv && pv.domainTblKey) || '').trim().toLowerCase();
       const isTrdResEdSync = TRD_RES_DOM_BKTS_EDGE.has(edTblSync) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek));
       const isCatMediaEdSync = CATALOG_MEDIA_DOM_BKTS_EDGE.has(edTblSync) || CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(String(ek));
+      if (!canManageTrdPacking && isTrdPackingScanMutationEdge(ek, iv, pv)) {
+        if (pv) safeIre[ek] = pv;
+        continue;
+      }
       if (isTrdResEdSync && !canManageTrdRes) {
         if (pv) safeIre[ek] = pv;
         continue;
