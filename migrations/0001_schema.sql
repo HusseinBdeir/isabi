@@ -908,6 +908,8 @@ CREATE TABLE IF NOT EXISTS client_payments (
   proof_mime TEXT NOT NULL DEFAULT '',
   proof_bytes INTEGER NOT NULL DEFAULT 0,
   proof_sha256 TEXT NOT NULL DEFAULT '',
+  checkout_url TEXT NOT NULL DEFAULT '',
+  gateway_meta_json TEXT NOT NULL DEFAULT '{}',
   verified_by TEXT NOT NULL DEFAULT '',
   verified_at TEXT NOT NULL DEFAULT '',
   verification_note TEXT NOT NULL DEFAULT '',
@@ -919,3 +921,4 @@ CREATE TABLE IF NOT EXISTS client_payments (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_client_payments_idem ON client_payments (invoice_id, idempotency_key);
 CREATE INDEX IF NOT EXISTS idx_client_payments_invoice ON client_payments (invoice_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_client_payments_status ON client_payments (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_payments_rail_ext ON client_payments (rail, external_id);
