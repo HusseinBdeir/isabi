@@ -36,6 +36,7 @@ DEFERRED_HEAVY_JS = (
     "fleet_pnl.js",
     "smart_scan.js",
     "ai_edge.js",
+    "demo_workspace.js",
 )
 
 ANCHOR_TAGS = (
@@ -241,20 +242,60 @@ console.log('VM_OK');
             (chk_vm.stderr or chk_vm.stdout or "").strip()[:300],
         )
 
-    # 4. Service Worker SHELL_ASSETS excludes the 7 deferred heavy modules and caches ?cb= for i18n_{ar,fr}.js
+    # 4. Service Worker SHELL_ASSETS excludes the deferred modules and caches ?cb= for i18n_{ar,fr}.js
     sw_txt = (APP_DIR / "sw.js").read_text(encoding="utf-8")
+    check("app/sw.js line 1 keeps SHELL_CACHE verbatim for CI/workflow", sw_txt.splitlines()[0].startswith("const SHELL_CACHE = 'isabi-mfg-v"))
     m_shell = re.search(r"const\s+SHELL_ASSETS\s*=\s*\[([\s\S]*?)\]\s*;", sw_txt)
     shell_items = re.findall(r"['\"]([^'\"]+)['\"]", m_shell.group(1)) if m_shell else []
     check("app/sw.js SHELL_ASSETS keeps >= 40 core shell entries", len(shell_items) >= 40, f"count={len(shell_items)}")
     for heavy_js in DEFERRED_HEAVY_JS:
+        stem = heavy_js[:-3]
+        pat = re.compile(rf"/{re.escape(stem)}(?:\.[0-9a-f]{{10}})?\.js(?:\?|$)")
         check(
             f"app/sw.js SHELL_ASSETS excludes deferred {heavy_js}",
-            not any(heavy_js in item for item in shell_items),
+            not any(pat.search(item) for item in shell_items),
         )
     check(
         "app/sw.js ?cb= hot-reload caches i18n_{ar,fr}.js alongside i18n.js",
         bool(re.search(r"i18n\(\?:_\(\?:ar\|fr\)\)\?\\\.js", sw_txt)),
     )
+
+    # 4b. CSS minification (Recommendation 2) + content-hashed assets + __MFG_ASSET_MAP / KNOWN_HASHED_ASSETS
+    app_css_p = APP_DIR / "css" / "app.css"
+    check("app/css/app.css exists", app_css_p.is_file())
+    if app_css_p.is_file():
+        css_b = app_css_p.read_bytes()
+        check("app/css/app.css starts with isabi-sync sha256 stamp", css_b.startswith(SA.SYNC_CSS_STAMP_PREFIX))
+        check("app/css/app.css has 0 CRLF bytes", b"\r\n" not in css_b)
+        src_css_p = pathlib.Path(SA.APP_SRC_ROOT) / "css" / "app.css"
+        if src_css_p.is_file():
+            raw_css = src_css_p.stat().st_size
+            check(
+                "app/css/app.css shrinks authoring css/app.css by >= 10%",
+                len(css_b) <= int(raw_css * 0.90),
+                f"minified={len(css_b):,} vs raw={raw_css:,}",
+            )
+    idx_txt = (APP_DIR / "index.html").read_text(encoding="utf-8")
+    m_map = re.search(r"window\.__MFG_ASSET_MAP=(\{[^;]+\});", idx_txt)
+    check("app/index.html embeds window.__MFG_ASSET_MAP", m_map is not None)
+    check(
+        "mfgAssetMap precedes <script id='pre'> for pre-boot i18n lookup",
+        'id="mfgAssetMap"' in idx_txt and 'id="pre"' in idx_txt and idx_txt.index('id="mfgAssetMap"') < idx_txt.index('id="pre"'),
+    )
+    asset_map = json.loads(m_map.group(1)) if m_map else {}
+    check("window.__MFG_ASSET_MAP maps js/app.js, js/rdl_reports.js, css/app.css",
+          all(k in asset_map for k in ("js/app.js", "js/rdl_reports.js", "css/app.css")))
+    check("window.__MFG_ASSET_MAP excludes seed_manifest.js and local_dev_roster.js",
+          "js/seed_manifest.js" not in asset_map and "js/local_dev_roster.js" not in asset_map)
+    for orig_rel, mapped_rel in asset_map.items():
+        clean_mapped = mapped_rel.lstrip("./")
+        mp = APP_DIR / clean_mapped
+        cp = APP_DIR / orig_rel
+        check(f"hashed twin exists & matches {clean_mapped}", mp.is_file() and cp.is_file() and mp.read_bytes() == cp.read_bytes())
+    m_known = re.search(r"const\s+KNOWN_HASHED_ASSETS\s*=\s*(\[[^\]]+\]);", sw_txt)
+    known_list = json.loads(m_known.group(1)) if m_known else []
+    check("app/sw.js KNOWN_HASHED_ASSETS matches __MFG_ASSET_MAP values",
+          sorted(known_list) == sorted(asset_map.values()))
 
 
 if os.environ.get("ISABI_SYNC_IN_PROGRESS") != "1":

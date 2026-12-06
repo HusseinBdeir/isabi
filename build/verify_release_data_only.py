@@ -560,6 +560,27 @@ def run_tests(*, wait_only: bool = False) -> None:
                     assert rdo.head_sha() == sg_head_v2, "an unshipped file must abort BEFORE commit"
                     _git(sg_app, "rm", "-q", "js/extra.js")
                     _git(sg_app, "commit", "-q", "-m", "drop the unreleased file")
+                    # Content-hashed twins in shipped app/js/ pass when byte-equal to canonical and fail on mismatch
+                    canon_body = _git(sg_site, "show", f"{sg_head_v2}:app/js/app.js")
+                    rdo._check_bundle_from_app_source(
+                        {
+                            "js/app.js": sg_app_src,
+                            "js/app.0123456789.js": sg_app_src,
+                            "js/i18n.js": b"// i18n\n",
+                        },
+                        {"js/app.js": sg_app_src, "js/i18n.js": b"// i18n\n"},
+                        "0" * 40,
+                    )
+                    bad_twin_msg = ""
+                    try:
+                        rdo._check_bundle_from_app_source(
+                            {"js/app.js": sg_app_src, "js/app.0123456789.js": b"// stale\n", "js/i18n.js": b"// i18n\n"},
+                            {"js/app.js": sg_app_src, "js/i18n.js": b"// i18n\n"},
+                            "0" * 40,
+                        )
+                    except SystemExit as exc:
+                        bad_twin_msg = str(exc)
+                    assert "hashed twin differs from js/app.js" in bad_twin_msg, bad_twin_msg
                     print("ok   isabi-app source that is not the shipped bundle (changed or unshipped file) stops before the suite, runs no seed gate, commits nothing")
                 finally:
                     os.environ.pop("TEST_SG_LOG", None)

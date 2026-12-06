@@ -893,12 +893,18 @@ def mains_and_live(cwd: Path = ISABI_ROOT) -> dict:
         if have_app:
             row["isabi_app_main"] = _tree_blob(app_repo, f"{REMOTE}/main", ap)
             row["synced_match"] = row["isabi_main"] == row["isabi_app_main"]
-            if not row["synced_match"] and ip.endswith(".js") and row["isabi_main"] and row["isabi_app_main"]:
+            if not row["synced_match"] and row["isabi_main"] and row["isabi_app_main"]:
                 site_blob = _git_bytes(cwd, f"{REMOTE}/main:{ip}") or b""
-                if site_blob.startswith(b"/* isabi-sync sha256:"):
-                    app_blob = _git_bytes(app_repo, f"{REMOTE}/main:{ap}") or b""
+                app_blob = _git_bytes(app_repo, f"{REMOTE}/main:{ap}") or b""
+                if ip.endswith(".js") and site_blob.startswith(b"/* isabi-sync sha256:"):
                     want_hdr = f"/* isabi-sync sha256:{hashlib.sha256(b'js-v1:' + app_blob).hexdigest()} */\n".encode("ascii")
                     row["synced_match"] = site_blob.startswith(want_hdr)
+                elif ip == "app/index.html" and app_blob:
+                    want_tag = f"<!-- isabi-sync-src sha256:{hashlib.sha256(app_blob.replace(b'\r\n', b'\n')).hexdigest()} -->".encode("ascii")
+                    row["synced_match"] = want_tag in site_blob
+                elif ip == "app/sw.js" and app_blob:
+                    want_tag = f"/* isabi-sync-src sha256:{hashlib.sha256(app_blob.replace(b'\r\n', b'\n')).hexdigest()} */".encode("ascii")
+                    row["synced_match"] = want_tag in site_blob
         if lp:
             data = live_sw if lp == "/app/sw.js" else _live_bytes(lp)
             row["live"] = _served_id(ip, data) if data is not None else ""
