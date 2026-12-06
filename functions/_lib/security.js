@@ -169,6 +169,9 @@ export async function verifyEdgeSession(token, env) {
     const payload = JSON.parse(DEC.decode(b64UrlDecode(parts[1])));
     const nowSec = Math.floor(Date.now() / 1000);
     if (!payload || (payload.exp && payload.exp < nowSec)) return null;
+    if (payload.typ === 'client_sess' || payload.accountType === 'client' || (payload.iss && payload.iss !== 'isabi-edge-v1')) {
+      return null;
+    }
     return payload;
   } catch (_) {
     return null;
@@ -293,6 +296,96 @@ export function buildSessionCookie(token, maxAgeSec = 60 * 60 * 24 * 14, isSecur
 export function clearSessionCookie(isSecure = true) {
   const sec = isSecure ? '; Secure' : '';
   return `isabi_edge_sess=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${sec}`;
+}
+
+export const CLIENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
+const RESERVED_CLIENT_SLUGS = new Set(['api', 'app', 'client', 'reset', 'js', 'css', 'vendor', 'assets', 'static']);
+
+export function isValidClientSlug(slug) {
+  const s = String(slug || '').trim().toLowerCase();
+  return Boolean(CLIENT_SLUG_RE.test(s) && !RESERVED_CLIENT_SLUGS.has(s));
+}
+
+export async function signClientEdgeSession(claims, env, ttlSeconds = 60 * 60 * 24 * 14) {
+  const secret = resolveEdgeJwtSecret(env);
+  if (!secret) {
+    throw new Error('ISABI_JWT_SECRET is not configured on Edge Worker');
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = Object.assign({}, claims, {
+    typ: 'client_sess',
+    accountType: 'client',
+    iat: nowSec,
+    exp: nowSec + ttlSeconds,
+    iss: 'isabi-client-edge-v1'
+  });
+  const headerB64 = b64UrlEncode(ENC.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const payloadB64 = b64UrlEncode(ENC.encode(JSON.stringify(payload)));
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const key = await getHmacKey('isabi-client-jwt-v1:' + secret);
+  const sig = await crypto.subtle.sign('HMAC', key, ENC.encode(signingInput));
+  return `${signingInput}.${b64UrlEncode(sig)}`;
+}
+
+export async function verifyClientEdgeSession(token, env) {
+  if (!token || typeof token !== 'string') return null;
+  const secret = resolveEdgeJwtSecret(env);
+  if (!secret) return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const signingInput = `${parts[0]}.${parts[1]}`;
+    const sigBytes = b64UrlDecode(parts[2]);
+    const key = await getHmacKey('isabi-client-jwt-v1:' + secret);
+    const valid = await crypto.subtle.verify('HMAC', key, sigBytes, ENC.encode(signingInput));
+    if (!valid) return null;
+    const payload = JSON.parse(DEC.decode(b64UrlDecode(parts[1])));
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!payload || (payload.exp && payload.exp < nowSec)) return null;
+    if (payload.typ !== 'client_sess' || payload.accountType !== 'client' || payload.iss !== 'isabi-client-edge-v1') return null;
+    if (!isValidClientSlug(payload.tenantSlug)) return null;
+    return payload;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function clientSessionCookieName(tenantSlug) {
+  const clean = String(tenantSlug || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  return clean ? `isabi_client_sess_${clean}` : 'isabi_client_sess';
+}
+
+export function buildClientSessionCookie(token, maxAgeSec = 60 * 60 * 24 * 14, isSecure = true, tenantSlug = '') {
+  const sec = isSecure ? '; Secure' : '';
+  const cname = clientSessionCookieName(tenantSlug);
+  return `${cname}=${encodeURIComponent(token)}; Path=/app; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax${sec}`;
+}
+
+export function clearClientSessionCookie(isSecure = true, tenantSlug = '') {
+  const sec = isSecure ? '; Secure' : '';
+  const cname = clientSessionCookieName(tenantSlug);
+  return `${cname}=; Path=/app; Max-Age=0; HttpOnly; SameSite=Lax${sec}`;
+}
+
+export function isSameOriginCookieMutation(request, env = null) {
+  const m = String((request && request.method) || 'GET').toUpperCase();
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return true;
+  let selfOrigin = '';
+  try { selfOrigin = new URL(request.url).origin; } catch (_) {}
+  const reqOrigin = String(request.headers.get('Origin') || '').trim();
+  const reqRef = String(request.headers.get('Referer') || '').trim();
+  let refOrigin = '';
+  if (reqRef) {
+    try { refOrigin = new URL(reqRef).origin; } catch (_) {}
+  }
+  if (reqOrigin) {
+    return !(KIOSK_ONLY_CORS_ORIGINS.has(reqOrigin) || (reqOrigin !== selfOrigin && !isAllowedCorsOrigin(reqOrigin, request, env)));
+  }
+  if (refOrigin) {
+    return !(KIOSK_ONLY_CORS_ORIGINS.has(refOrigin) || (refOrigin !== selfOrigin && !isAllowedCorsOrigin(refOrigin, request, env)));
+  }
+  const fetchSite = String(request.headers.get('Sec-Fetch-Site') || '').trim().toLowerCase();
+  return fetchSite === 'same-origin';
 }
 
 export const ISABI_BROWSER_TRUST_COOKIE = 'isabi_browser_trust';
@@ -990,7 +1083,7 @@ export function jsonResponse(payload, status = 200, extraHeaders = {}) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-ISABI-Session, X-ISABI-Demo'
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-ISABI-Session, X-ISABI-Client-Session, X-ISABI-Demo'
   }, DEFAULT_EDGE_SECURITY_HEADERS, extraHeaders);
   if (status === 204 || status === 304) {
     delete headers['Content-Type'];

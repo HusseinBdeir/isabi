@@ -90,6 +90,10 @@ EDGE_RUNTIME_TABLES = {
     "kiosk_totp",
     "kiosk_totp_audit",
     "statutory_filing_seals",
+    "client_tenants",
+    "client_users",
+    "client_sessions",
+    "client_presets",
 }
 
 MULTI_INDUSTRY_COMPANIES = (

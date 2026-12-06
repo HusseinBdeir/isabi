@@ -56,6 +56,7 @@ import { handlePushApi } from '../../_lib/approval_push.js';
 import { handlePasskeysApi } from '../../_lib/webauthn.js';
 import { handleTotpApi } from '../../_lib/totp.js';
 import { handleStatutorySeals } from '../../_lib/statutory_seals.js';
+import { handleClientPortalApi } from '../../_lib/client_portal.js';
 import {
   applyEdgeCors,
   canAccessCompany,
@@ -296,6 +297,9 @@ async function routeAppApi(context) {
   }
   if (subPath === '/kiosk/verify' && request.method === 'POST') {
     return handleKioskVerify(request, env, session, body, { isOwnerOrFullGroupSession, canAccessCompany });
+  }
+  if (parts[0] === 'client') {
+    return handleClientPortalApi(request, env, parts, url, session, rawBytes, body, parseError);
   }
 
   const isDemoReq = request.headers.get('X-ISABI-Demo') === '1';

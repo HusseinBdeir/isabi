@@ -1,4 +1,7 @@
 // functions/_middleware.js - Direct 200 OK emergency Service Worker reset endpoints (bypasses Cloudflare Pages 308 .html strip)
+import { DEPLOYED_SHELL_VER } from './_lib/deployed_shell.js';
+import { buildClientPortalHtml, parseClientPortalRoute } from './_lib/client_portal.js';
+
 function buildResetHtml(isApp, isLegacyHost) {
   const title = isApp ? 'Resetting ISABI Command Center Cache...' : 'Resetting ISABI Systems Cache...';
   const sub = isApp ? 'Preserving local database records and redirecting...' : 'Preserving local settings and redirecting...';
@@ -37,13 +40,18 @@ function buildResetHtml(isApp, isLegacyHost) {
           for (const k of keys) await caches.delete(k);
         }
       } catch (e) {}
-      location.replace('${redirectTarget}?' + ((function() {
+      location.replace('${redirectTarget}' + ((function() {
         try {
-          const k = new URLSearchParams(location.search).get('kiosk');
+          var qs = new URLSearchParams(location.search);
+          var c = (qs.get('client') || '').trim().toLowerCase();
+          if (${isApp ? 'true' : 'false'} && /^[a-z0-9][a-z0-9_-]{1,39}$/.test(c)) {
+            return 'client/' + encodeURIComponent(c) + '?';
+          }
+          var k = qs.get('kiosk');
           return (${isApp ? 'true' : 'false'} && /^(attendance|sales|raw|fuel|plant)$/i.test(k || ''))
-            ? 'kiosk=' + encodeURIComponent(String(k).toLowerCase()) + '&'
-            : '';
-        } catch (_) { return ''; }
+            ? '?kiosk=' + encodeURIComponent(String(k).toLowerCase()) + '&'
+            : '?';
+        } catch (_) { return '?'; }
       })()) + 'reset=' + Date.now());
     })();
   </script>
@@ -94,7 +102,11 @@ function isBlockedInternalPath(pathname) {
     p.startsWith('/migrations/') ||
     p === '/migrations' ||
     p.startsWith('/exports/') ||
-    p === '/exports'
+    p === '/exports' ||
+    p.startsWith('/data/') ||
+    p === '/data' ||
+    p.startsWith('/app/data/') ||
+    p === '/app/data'
   ) {
     return true;
   }
@@ -215,6 +227,48 @@ export async function onRequest(context) {
         status: code,
         headers: redirHdrs
       });
+    }
+  }
+
+  if (
+    (request.method === 'GET' || request.method === 'HEAD') &&
+    (pLower === '/app/client' || pLower.startsWith('/app/client/'))
+  ) {
+    const clientRoute = parseClientPortalRoute(p);
+    if (clientRoute && clientRoute.kind === 'redirect_slash') {
+      const targetOrigin = isLegacyHost ? 'https://isabisystems.com' : url.origin;
+      return new Response(null, {
+        status: 301,
+        headers: {
+          'Location': targetOrigin + '/app/client/' + (url.search || ''),
+          'Cache-Control': 'no-store',
+          'X-Robots-Tag': 'noindex, nofollow',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+          'Referrer-Policy': 'strict-origin-when-cross-origin',
+          'X-ISABI-Edge': '1'
+        }
+      });
+    }
+    if (clientRoute && clientRoute.kind === 'shell') {
+      const hdrs = new Headers({
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'X-Robots-Tag': 'noindex, nofollow',
+        'Content-Security-Policy': APP_SHELL_CSP,
+        'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'strict-origin-when-cross-origin',
+        'Permissions-Policy': 'microphone=(self), camera=(self), geolocation=(self), bluetooth=(self), usb=(), payment=()',
+        'X-ISABI-Edge': '1'
+      });
+      if (request.method === 'HEAD') {
+        return new Response(null, { status: 200, headers: hdrs });
+      }
+      const html = buildClientPortalHtml(DEPLOYED_SHELL_VER, clientRoute.tenantSlug, '/app/');
+      return new Response(html, { status: 200, headers: hdrs });
     }
   }
 

@@ -1,0 +1,460 @@
+// build/verify_client_portal_edge.mjs - Hermetic offline Edge verification for parameterized /app/client/:tenantSlug
+// Verifies static zero-hardcoding rules, _middleware.js routing/security headers, and functions/app/api/[[route]].js
+// multi-tenant isolation, Owner-vs-Client JWT separation, entity scoping, presets CRUD, and ETag caching.
+// Zero network calls, zero Wrangler port contention, zero writes outside memory. Run: node build/verify_client_portal_edge.mjs
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { onRequest as onMiddlewareRequest } from '../functions/_middleware.js';
+import { onRequest as onApiRequest } from '../functions/app/api/[[route]].js';
+import { signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const APP_SRC = [
+  process.env.ISABI_APP_SRC,
+  path.resolve(ROOT, '..', 'isabi-app'),
+  path.resolve(ROOT, '..', 'mfg-web'),
+].find(p => p && fs.existsSync(path.join(p, 'index.html')));
+
+let failed = 0;
+let passed = 0;
+function check(cond, name, detail = '') {
+  if (cond) {
+    passed++;
+    console.log(`ok    ${name}${detail ? ' - ' + detail : ''}`);
+  } else {
+    failed++;
+    console.log(`FAIL  ${name}${detail ? ' - ' + detail : ''}`);
+  }
+}
+
+// 1. Static zero-hardcoding & LF hygiene checks across shared client/Edge/deploy files
+const bannedRe = new RegExp(
+  'ba' + 'zooka|\\bk' + 'wd\\b|\\bs' + 'ar\\b|ku' + 'wait|sau' + 'di|quality\\s*choice',
+  'i'
+);
+const staticTargets = [
+  ['isabi/functions/_lib/client_portal.js', path.join(ROOT, 'functions', '_lib', 'client_portal.js')],
+  ['isabi/functions/_middleware.js', path.join(ROOT, 'functions', '_middleware.js')],
+  ['isabi/build/deploy_cloudflare.py', path.join(ROOT, 'build', 'deploy_cloudflare.py')],
+];
+if (fs.existsSync(path.join(ROOT, 'app', 'js', 'client_portal.js'))) {
+  staticTargets.push(['isabi/app/js/client_portal.js', path.join(ROOT, 'app', 'js', 'client_portal.js')]);
+}
+if (fs.existsSync(path.join(ROOT, 'app', 'css', 'client_portal.css'))) {
+  staticTargets.push(['isabi/app/css/client_portal.css', path.join(ROOT, 'app', 'css', 'client_portal.css')]);
+}
+if (APP_SRC) {
+  staticTargets.push(['isabi-app/js/client_portal.js', path.join(APP_SRC, 'js', 'client_portal.js')]);
+  staticTargets.push(['isabi-app/css/client_portal.css', path.join(APP_SRC, 'css', 'client_portal.css')]);
+}
+for (const [label, fp] of staticTargets) {
+  const bytes = fs.readFileSync(fp);
+  const txt = bytes.toString('utf8');
+  const hits = txt.match(bannedRe);
+  check(!hits, `zero-hardcoding check: ${label}`, hits ? `matched: ${hits[0]}` : '');
+  check(!bytes.includes(13), `0 CRLF check: ${label}`);
+}
+
+// 2. In-memory D1 & R2 stand-ins executing real migrations/0001_schema.sql
+class Stmt {
+  constructor(db, sql, params = []) { this.db = db; this.sql = sql; this.params = params; }
+  bind(...p) { return new Stmt(this.db, this.sql, p); }
+  args() {
+    const used = new Set((this.sql.match(/\?\d+/g) || []));
+    if (!used.size) return this.params;
+    const o = {};
+    for (const k of used) {
+      const v = this.params[Number(k.slice(1)) - 1];
+      o[k] = v === undefined ? null : (typeof v === 'boolean' ? (v ? 1 : 0) : v);
+    }
+    return [o];
+  }
+  async first() { return this.db.prepare(this.sql).get(...this.args()) || null; }
+  async all() { return { results: this.db.prepare(this.sql).all(...this.args()) }; }
+  async run() {
+    const r = this.db.prepare(this.sql).run(...this.args());
+    return { success: true, meta: { changes: r.changes } };
+  }
+  runSync() {
+    if (/^\s*(SELECT|WITH)\b/i.test(this.sql)) return { results: this.db.prepare(this.sql).all(...this.args()) };
+    const r = this.db.prepare(this.sql).run(...this.args());
+    return { success: true, results: [], meta: { changes: r.changes } };
+  }
+}
+class MemoryD1 {
+  constructor() { this.db = new DatabaseSync(':memory:'); }
+  prepare(sql) { return new Stmt(this.db, sql); }
+  async batch(stmts) {
+    this.db.exec('BEGIN');
+    try { const out = stmts.map(s => s.runSync()); this.db.exec('COMMIT'); return out; }
+    catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  exec(sql) { this.db.exec(sql); }
+}
+class MemoryR2 {
+  constructor() { this.map = new Map(); }
+  async put(key, value) {
+    const body = typeof value === 'string' ? value : Buffer.from(value).toString('utf8');
+    const etag = '"' + createHash('sha256').update(body, 'utf8').digest('hex').slice(0, 16) + '"';
+    this.map.set(key, { body, etag });
+  }
+  async get(key) {
+    const item = this.map.get(key);
+    if (!item) return null;
+    return {
+      key,
+      etag: item.etag,
+      httpEtag: item.etag,
+      async text() { return item.body; },
+      async json() { return JSON.parse(item.body); },
+    };
+  }
+}
+
+const d1 = new MemoryD1();
+const schemaSql = fs.readFileSync(path.join(ROOT, 'migrations', '0001_schema.sql'), 'utf8');
+d1.exec(schemaSql);
+const r2 = new MemoryR2();
+const jwtSecret = randomBytes(32).toString('hex');
+const env = {
+  DB: d1,
+  BUCKET: r2,
+  ISABI_JWT_SECRET: jwtSecret,
+  ASSETS: {
+    async fetch(req) {
+      const p = new URL(req.url).pathname;
+      if (p === '/404.html') return new Response('Not Found', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      return new Response('Not Found', { status: 404 });
+    },
+  },
+};
+
+// Seed owner seat (u1) and BHFIRMS staff seat (u3)
+d1.db.prepare("INSERT INTO users (id, full_name, email, role, companies) VALUES ('u1', 'Owner Seat', 'owner@example.test', 'Full Access (Owner)', 'All')").run();
+d1.db.prepare("INSERT INTO users (id, full_name, email, role, companies) VALUES ('u3', 'Mgr Seat', 'mgr@example.test', 'Management (Ops)', 'WTC')").run();
+d1.db.prepare("INSERT INTO auth_sessions (id, user_id, email, role, companies) VALUES ('sess-u1', 'u1', 'owner@example.test', 'Full Access (Owner)', 'All')").run();
+d1.db.prepare("INSERT INTO auth_sessions (id, user_id, email, role, companies, method, logged_in_at) VALUES ('sess-imp', 'u1', 'owner@example.test', 'Full Access (Owner)', 'All', 'Owner Impersonation', ?)").run(new Date().toISOString().slice(0, 19).replace('T', ' '));
+d1.db.prepare("INSERT INTO auth_sessions (id, user_id, email, role, companies) VALUES ('sess-u3', 'u3', 'mgr@example.test', 'Management (Ops)', 'WTC')").run();
+
+const OWNER_JWT = await signEdgeSession({ sid: 'sess-u1', sub: 'u1', email: 'owner@example.test', role: 'Full Access (Owner)', companies: 'All' }, env);
+const IMP_JWT = await signEdgeSession({ sid: 'sess-imp', sub: 'u1', email: 'owner@example.test', role: 'Full Access (Owner)', companies: 'All' }, env);
+const STAFF_JWT = await signEdgeSession({ sid: 'sess-u3', sub: 'u3', email: 'mgr@example.test', role: 'Management (Ops)', companies: 'WTC' }, env);
+
+function buildSyntheticSeed(slug, entA, entB, currA, currB) {
+  return {
+    schemaVersion: 1,
+    accountType: 'client',
+    tenantSlug: slug,
+    isolatedFromOwnerApp: true,
+    clientName: `${slug.toUpperCase()} Hospitality Group`,
+    vertical: 'Fast Food',
+    currencyMeta: {
+      USD: { code: 'USD', symbol: '$', decimals: 2, toUsd: 1.0, fromUsd: 1.0 },
+      [currA]: { code: currA, symbol: currA, decimals: 2, toUsd: 2.0, fromUsd: 0.5 },
+      [currB]: { code: currB, symbol: currB, decimals: 2, toUsd: 0.5, fromUsd: 2.0 },
+    },
+    entities: [
+      { key: `${slug}_group`, name: `${slug} Group`, country: 'ALL', defaultCurrency: 'USD', allowedCurrencies: ['USD', currA, currB] },
+      { key: entA, name: `${entA} Co.`, country: 'AA', defaultCurrency: currA, allowedCurrencies: [currA, 'USD'] },
+      { key: entB, name: `${entB} Co.`, country: 'BB', defaultCurrency: currB, allowedCurrencies: [currB, 'USD'] },
+    ],
+    stores: [
+      { site_id: `${slug}_s1`, entity_key: entA, name_en: 'North Plaza', format: 'InLine', status: 'Active' },
+      { site_id: `${slug}_s2`, entity_key: entB, name_en: 'South Harbor', format: 'Delco', status: 'Active' },
+    ],
+    entityMonthlySummary: [
+      { entity_key: entA, currency: currA, period: '2026-09', year: 2026, month: 9, is_ytd_rollup: false, sales: 1000, store_ebitda: 200, company_net_profit: 120 },
+      { entity_key: entB, currency: currB, period: '2026-09', year: 2026, month: 9, is_ytd_rollup: false, sales: 2000, store_ebitda: 300, company_net_profit: 140 },
+    ],
+    monthlyStorePnl: [
+      { entity_key: entA, currency: currA, period: '2026-09', year: 2026, site_id: `${slug}_s1`, store_name: 'North Plaza', sales: 1000, store_ebitda: 200, store_net_contrib: 160 },
+      { entity_key: entB, currency: currB, period: '2026-09', year: 2026, site_id: `${slug}_s2`, store_name: 'South Harbor', sales: 2000, store_ebitda: 300, store_net_contrib: 220 },
+    ],
+    hqSummaries: [{ entity_key: entB, currency: currB, period: '2026-09', dept_breakdown: { Ops: 80 } }],
+    storeBreakeven: [
+      { entity_key: entA, currency: currA, period: '2026-09', site_id: `${slug}_s1`, store_name: 'North Plaza', monthly_sales: 1000, ads: 33.3, daily_bep_cash: 25, daily_bep_store: 28, daily_bep_company: 30 },
+      { entity_key: entB, currency: currB, period: '2026-09', site_id: `${slug}_s2`, store_name: 'South Harbor', monthly_sales: 2000, ads: 66.6, daily_bep_cash: 50, daily_bep_store: 55, daily_bep_company: 60 },
+    ],
+    channelMixMonthly: [
+      { entity_key: entA, currency: currA, period: '2026-09', year: 2026, site_id: `${slug}_s1`, channel: 'Dine-In', channel_group: 'Direct', sales: 600 },
+      { entity_key: entB, currency: currB, period: '2026-09', year: 2026, site_id: `${slug}_s2`, channel: 'Aggregator A', channel_group: 'Aggregators', sales: 1400 },
+    ],
+    channelPnlSummaries: [
+      { entity_key: entA, currency: currA, period: '2026-09', channel: 'Direct', sales: 600, store_ebitda: 150, company_net_profit: 100 },
+    ],
+    payrollRosters: [
+      { entity_key: entA, currency: currA, period: '2026-09', total_headcount: 14, operations_bank: 200, operations_cash: 50, grand_total: 250, branches: [] },
+    ],
+    manpowerStandards: [],
+    statutoryAudits: [{ entity_key: entA, currency: currA, fiscal_year: 2025, legal_name: `${entA} LLC`, auditor: 'Audit Co', income_statement: { revenue: 12000, net_profit: 1100 }, balance_sheet: { total_assets: 9000 } }],
+    roadmapInitiatives: [],
+    diagnosticHeadline: { as_of: '2026-09-30' },
+  };
+}
+
+for (const [slug, entA, entB, cA, cB] of [
+  ['tenant_alpha', 'alpha_north', 'alpha_south', 'ALP', 'BET'],
+  ['tenant_beta', 'beta_east', 'beta_west', 'GAM', 'DEL'],
+]) {
+  const seed = buildSyntheticSeed(slug, entA, entB, cA, cB);
+  const r2Key = `clients/${slug}/seed.json`;
+  await r2.put(r2Key, JSON.stringify(seed));
+  d1.db.prepare(
+    `INSERT INTO client_tenants (tenant_slug, client_name, vertical, schema_version, r2_key, sha256, updated_at, meta_json)
+     VALUES (?, ?, 'Fast Food', 1, ?, ?, ?, ?)`
+  ).run(slug, seed.clientName, r2Key, 'sha256_test', new Date().toISOString(), JSON.stringify({ entities: seed.entities }));
+}
+
+const pinHash = await hashSeatPin('4321');
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_a_adm', 'tenant_alpha', 'Alpha Admin', 'admin@alpha.test', ?, 'Admin', '*', 'Active')`
+).run(pinHash);
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_a_exec', 'tenant_alpha', 'Alpha North Exec', 'exec@alpha.test', ?, 'Executive', 'alpha_north', 'Active')`
+).run(pinHash);
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_a_vw', 'tenant_alpha', 'Alpha North Viewer', 'viewer@alpha.test', ?, 'Viewer', 'alpha_north', 'Active')`
+).run(pinHash);
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_b_adm', 'tenant_beta', 'Beta Admin', 'admin@beta.test', ?, 'Admin', '*', 'Active')`
+).run(pinHash);
+
+async function callMw(urlPath, method = 'GET', headers = {}) {
+  const req = new Request(`https://isabisystems.com${urlPath}`, { method, headers });
+  return onMiddlewareRequest({
+    request: req,
+    env,
+    next: async () => new Response('NOT_FOUND', { status: 404 }),
+  });
+}
+
+async function callApi(routePath, { method = 'GET', body, headers = {} } = {}) {
+  const clean = routePath.replace(/^\/+/, '');
+  const pathOnly = clean.split('?')[0];
+  const h = Object.assign({ 'CF-Connecting-IP': '10.20.30.40' }, headers);
+  if (body !== undefined && !h['Content-Type']) h['Content-Type'] = 'application/json';
+  const req = new Request(`https://isabisystems.com/app/api/${clean}`, {
+    method,
+    headers: h,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const res = await onApiRequest({ request: req, env, params: { route: pathOnly.split('/') } });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch (_) {}
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+function extractCookie(setCookieHdr, namePrefix) {
+  const m = String(setCookieHdr || '').match(new RegExp(`(${namePrefix}[^=]*)=([^;]+)`));
+  return m ? { name: m[1], value: m[2] } : { name: '', value: '' };
+}
+
+// 3. Middleware routing & security tests
+const rRedir = await callMw('/app/client');
+check(rRedir.status === 301 && rRedir.headers.get('Location') === 'https://isabisystems.com/app/client/', '/app/client redirects 301 to /app/client/');
+
+const rPicker = await callMw('/app/client/');
+const pickerHtml = await rPicker.text();
+check(rPicker.status === 200 && pickerHtml.includes('client_portal.js') && rPicker.headers.get('X-Robots-Tag') === 'noindex, nofollow', '/app/client/ serves isolated portal shell with noindex');
+
+const rAlphaShell = await callMw('/app/client/tenant_alpha');
+const alphaHtml = await rAlphaShell.text();
+check(rAlphaShell.status === 200 && alphaHtml.includes("window.__ISABI_CLIENT_TENANT = 'tenant_alpha'"), '/app/client/:tenantSlug injects parameterized slug');
+
+const rBadSlug = await callMw('/app/client/Bad..Slug');
+check(rBadSlug.status === 404, 'invalid tenant slug returns 404');
+
+const deploySrc = fs.readFileSync(path.join(ROOT, 'build', 'deploy_cloudflare.py'), 'utf8');
+check(
+  deploySrc.includes('def sync_r2_client_tenant_seeds') && !/sync_r2_client_tenant_seeds[\s\S]*--command=/.test(deploySrc.slice(deploySrc.indexOf('def sync_r2_client_tenant_seeds'), deploySrc.indexOf('def ensure_r2_record_year_files'))),
+  'deploy_cloudflare.py uses --file= temp SQL file (no --command= quoting hazard)'
+);
+
+// 4. API Auth, Isolation, Scoping & Presets tests
+const unauthAlpha = await callApi('client/tenant_alpha/snapshot');
+const unauthMissing = await callApi('client/tenant_unknown/snapshot');
+check(unauthAlpha.status === 401 && unauthMissing.status === 401 && unauthAlpha.json?.error === unauthMissing.json?.error, 'unauthenticated snapshot returns identical 401 with zero tenant enumeration');
+
+const staffRes = await callApi('client/tenant_alpha/snapshot', { headers: { Authorization: `Bearer ${STAFF_JWT}` } });
+check(staffRes.status === 403, 'non-Owner BHFIRMS staff (u3) rejected 403 on client API');
+
+const impHdrRes = await callApi('client/tenant_alpha/snapshot', { headers: { Authorization: `Bearer ${OWNER_JWT}`, 'X-ISABI-Impersonate-Role': 'Viewer' } });
+const impSessRes = await callApi('client/tenant_alpha/snapshot', { headers: { Authorization: `Bearer ${IMP_JWT}` } });
+check(impHdrRes.status === 403 && impSessRes.status === 403, 'Owner Impersonation header & session rejected 403 on client API');
+
+const ownerRes = await callApi('client/tenant_alpha/snapshot', { headers: { Authorization: `Bearer ${OWNER_JWT}` } });
+check(ownerRes.status === 200 && ownerRes.json?.access?.mode === 'platform_owner' && Boolean(ownerRes.json?.etag), 'Platform Owner (u1) succeeds with platform_owner mode and ETag');
+
+const owner304 = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Authorization: `Bearer ${OWNER_JWT}`, 'If-None-Match': ownerRes.json.etag },
+});
+check(owner304.status === 304, 'If-None-Match returns 304 Not Modified');
+
+// Client login (Alpha Admin) - verify tenant-scoped cookie name
+const loginAlpha = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'admin@alpha.test', pin: '4321', device: 'test-harness' },
+});
+const alphaCk = extractCookie(loginAlpha.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const alphaCookie = alphaCk.value;
+check(
+  loginAlpha.status === 200 && alphaCk.name === 'isabi_client_sess_tenant_alpha' && Boolean(alphaCookie) && loginAlpha.json?.access?.role === 'Admin',
+  'Alpha Admin login returns 200 and HttpOnly tenant-scoped cookie isabi_client_sess_tenant_alpha'
+);
+
+// Verify Owner /app/api/ping REJECTS client_sess cookie!
+const clientOnOwnerApi = await callApi('ping', {
+  headers: { Cookie: `isabi_sess=${alphaCookie}; isabi_client_sess=${alphaCookie}; ${alphaCk.name}=${alphaCookie}` },
+});
+check(clientOnOwnerApi.status === 401, 'Client session cookie rejected 401 on Owner API (/app/api/ping)');
+
+// Cross-tenant rejection when generic cookie presented to Beta without Owner session
+const crossTenant = await callApi('client/tenant_beta/snapshot', {
+  headers: { Cookie: `isabi_client_sess=${alphaCookie}` },
+});
+check(crossTenant.status === 403, 'Alpha client session rejected 403 on tenant_beta snapshot');
+
+// Platform Owner visiting tenant_beta with interfering Alpha cookie still succeeds
+const ownerWithAlphaCookie = await callApi('client/tenant_beta/snapshot', {
+  headers: { Authorization: `Bearer ${OWNER_JWT}`, Cookie: `isabi_client_sess_tenant_alpha=${alphaCookie}` },
+});
+check(ownerWithAlphaCookie.status === 200 && ownerWithAlphaCookie.json?.access?.mode === 'platform_owner', 'Platform Owner not locked out of tenant_beta by tenant_alpha cookie');
+
+// Same-origin CSRF check for cookie mutations
+const evilOriginPost = await callApi('client/tenant_alpha/presets', {
+  method: 'POST',
+  body: { name: 'Evil', scopeEntity: 'alpha_north', payload: {} },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://evil.example' },
+});
+check(evilOriginPost.status === 403, 'cross-origin cookie mutation rejected 403');
+
+// Presets CRUD & composite (tenant_slug, id) collision safety
+const createPreset = await callApi('client/tenant_alpha/presets', {
+  method: 'POST',
+  body: { id: 'shared_preset_id', name: 'COGS -3pp South', scopeEntity: 'alpha_south', payload: { cogsDeltaPp: -3 } },
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+const loginBeta = await callApi('client/tenant_beta/auth/login', {
+  method: 'POST',
+  body: { email: 'admin@beta.test', pin: '4321' },
+});
+const betaCk = extractCookie(loginBeta.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const createBetaSameId = await callApi('client/tenant_beta/presets', {
+  method: 'POST',
+  body: { id: 'shared_preset_id', name: 'Beta Scenario', scopeEntity: 'beta_east', payload: { hqCutPct: 10 } },
+  headers: { Cookie: `${betaCk.name}=${betaCk.value}`, Origin: 'https://isabisystems.com' },
+});
+check(
+  createPreset.status === 200 && createBetaSameId.status === 200 && createPreset.json?.presets?.length === 1 && createBetaSameId.json?.presets?.length === 1,
+  'Two tenants can hold the same preset id cleanly under composite PK (tenant_slug, id)'
+);
+
+// Entity-scoped Executive (alpha_north): cannot see/write/delete alpha_south presets
+const loginExec = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'exec@alpha.test', pin: '4321' },
+});
+const execCk = extractCookie(loginExec.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const execListPresets = await callApi('client/tenant_alpha/presets', {
+  headers: { Cookie: `${execCk.name}=${execCk.value}` },
+});
+const execCreateSouth = await callApi('client/tenant_alpha/presets', {
+  method: 'POST',
+  body: { name: 'Out of Scope', scopeEntity: 'alpha_south', payload: {} },
+  headers: { Cookie: `${execCk.name}=${execCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const execDeleteSouth = await callApi('client/tenant_alpha/presets?id=shared_preset_id', {
+  method: 'DELETE',
+  headers: { Cookie: `${execCk.name}=${execCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const execCreateNorth = await callApi('client/tenant_alpha/presets', {
+  method: 'POST',
+  body: { name: 'North Plan', scopeEntity: 'alpha_north', payload: { cogsDeltaPp: -2 } },
+  headers: { Cookie: `${execCk.name}=${execCk.value}`, Origin: 'https://isabisystems.com' },
+});
+check(
+  execListPresets.status === 200 && execListPresets.json?.presets?.length === 0
+    && execCreateSouth.status === 403 && execDeleteSouth.status === 403 && execCreateNorth.status === 200,
+  'Entity-scoped Executive preset isolation enforced (0 leaked presets, 403 out-of-scope write/delete, 200 in-scope write)'
+);
+
+const listPresets = await callApi('client/tenant_alpha/presets', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
+});
+check(listPresets.status === 200 && listPresets.json?.presets?.length === 2, 'Admin sees all tenant presets via GET /presets');
+
+const delPreset = await callApi('client/tenant_alpha/presets?id=shared_preset_id', {
+  method: 'DELETE',
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+check(delPreset.status === 200, 'Admin can DELETE own preset');
+
+// Entity-scoped Viewer filtering (no unscoped roadmap/manpower leakage) & read-only preset restriction
+const loginViewer = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'viewer@alpha.test', pin: '4321' },
+});
+const viewerCk = extractCookie(loginViewer.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const viewerSnap = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${viewerCk.name}=${viewerCk.value}` },
+});
+const vStores = (viewerSnap.json?.snapshot?.stores || []).map(s => s.entity_key);
+const vEntities = (viewerSnap.json?.snapshot?.entities || []).map(e => e.key);
+check(
+  viewerSnap.status === 200 && vEntities.length === 1 && vEntities[0] === 'alpha_north'
+    && vStores.every(k => k === 'alpha_north')
+    && (viewerSnap.json?.snapshot?.roadmapInitiatives || []).length === 0
+    && (viewerSnap.json?.snapshot?.manpowerStandards || []).length === 0,
+  'Entity-scoped Viewer receives strictly filtered entities/stores and 0 unscoped group docs'
+);
+
+const viewerWritePreset = await callApi('client/tenant_alpha/presets', {
+  method: 'POST',
+  body: { name: 'Blocked', scopeEntity: 'alpha_north', payload: {} },
+  headers: { Cookie: `${viewerCk.name}=${viewerCk.value}`, Origin: 'https://isabisystems.com' },
+});
+check(viewerWritePreset.status === 403, 'Viewer cannot mutate presets (403)');
+
+// Security boundary checks: Demo header 401, Build ticket 403, Suspended user 403, Logout invalidates session
+const demoRes = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Authorization: `Bearer ${OWNER_JWT}`, 'X-ISABI-Demo': '1' },
+});
+check(demoRes.status === 401, 'X-ISABI-Demo: 1 rejected 401 on client API');
+
+d1.db.prepare("CREATE TABLE IF NOT EXISTS build_tickets (ticket_hash TEXT PRIMARY KEY, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)").run();
+const btRaw = 'bt1_' + randomBytes(24).toString('base64url');
+d1.db.prepare('INSERT INTO build_tickets (ticket_hash, expires_at, created_at) VALUES (?, ?, ?)').run(
+  createHash('sha256').update(btRaw, 'ascii').digest('hex'),
+  new Date(Date.now() + 300_000).toISOString(),
+  new Date().toISOString()
+);
+const btRes = await callApi('client/tenant_alpha/snapshot', {
+  headers: { 'X-ISABI-Session': btRaw },
+});
+check(btRes.status === 401 || btRes.status === 403, 'build_ticket rejected (401/403) on client API', `status=${btRes.status}`);
+
+d1.db.prepare("UPDATE client_users SET status = 'Suspended' WHERE id = 'cu_a_vw'").run();
+const suspRes = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${viewerCk.name}=${viewerCk.value}` },
+});
+check(suspRes.status === 403, 'Suspended client_users seat immediately rejected 403 on active session');
+
+const logoutAlpha = await callApi('client/tenant_alpha/auth/logout', {
+  method: 'POST',
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
+});
+const afterLogout = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
+});
+check(logoutAlpha.status === 200 && afterLogout.status === 401, 'POST /auth/logout invalidates client_sessions row (subsequent snapshot 401)');
+
+console.log(`\nverify_client_portal_edge: ${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);
