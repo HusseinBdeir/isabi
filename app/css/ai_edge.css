@@ -1364,3 +1364,104 @@
   background: #17110D;
   border-color: rgba(250, 246, 238, 0.18);
 }
+
+/* Official Books Phase C & Rec #3 Pre-Seal Warning Strip */
+.aie-offonly-preseal {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.38);
+  border-inline-start: 4px solid #D97706;
+  background: rgba(217, 119, 6, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.aie-offonly-preseal-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+:root[data-theme="dark"] .aie-offonly-preseal {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(251, 191, 36, 0.36);
+}
+.aie-stat-card {
+  margin-top: 10px;
+  padding: 11px 13px;
+  border-radius: 9px;
+  border: 1px solid rgba(200, 157, 84, 0.42);
+  background: rgba(200, 157, 84, 0.06);
+}
+:root[data-theme="dark"] .aie-stat-card {
+  background: rgba(217, 165, 74, 0.1);
+  border-color: rgba(217, 165, 74, 0.38);
+}
+.aie-stat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.aie-stat-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.aie-stat-preset-btn {
+  min-height: 28px;
+  padding: 4px 10px;
+}
+.aie-stat-preset-btn.active {
+  background: #C89D54;
+  color: #1B140F;
+}
+:root[data-theme="dark"] .aie-stat-preset-btn.active {
+  background: #D9A54A;
+  color: #1B140F;
+}
+.aie-stat-kpi-sub {
+  font-size: 11px;
+  color: var(--muted, #6E6254);
+  margin-top: 2px;
+}
+.aie-stat-status-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+.aie-stat-hash {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(40, 29, 21, 0.07);
+}
+:root[data-theme="dark"] .aie-stat-hash {
+  background: rgba(250, 246, 238, 0.12);
+}
+.aie-stat-rev {
+  font-size: 11px;
+  color: var(--muted, #6E6254);
+}
+.aie-stat-delta {
+  font-size: 11px;
+  font-weight: 700;
+  color: #B91C1C;
+}
+:root[data-theme="dark"] .aie-stat-delta {
+  color: #FCA5A5;
+}
+.stat-drift-banner {
+  margin-bottom: 12px;
+  border-color: rgba(185, 28, 28, 0.42);
+}
