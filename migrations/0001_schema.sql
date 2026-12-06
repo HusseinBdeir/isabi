@@ -922,3 +922,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_client_payments_idem ON client_payments (i
 CREATE INDEX IF NOT EXISTS idx_client_payments_invoice ON client_payments (invoice_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_client_payments_status ON client_payments (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_client_payments_rail_ext ON client_payments (rail, external_id);
+
+CREATE TABLE IF NOT EXISTS client_workbooks (
+  tenant_slug TEXT PRIMARY KEY,
+  file_name TEXT NOT NULL DEFAULT '',
+  r2_snapshot_key TEXT NOT NULL DEFAULT '',
+  r2_xlsx_key TEXT NOT NULL DEFAULT '',
+  snapshot_json TEXT NOT NULL DEFAULT '',
+  sha256 TEXT NOT NULL DEFAULT '',
+  row_counts_json TEXT NOT NULL DEFAULT '{}',
+  as_of TEXT NOT NULL DEFAULT '',
+  uploaded_by TEXT NOT NULL DEFAULT '',
+  uploaded_at TEXT NOT NULL DEFAULT ''
+);
