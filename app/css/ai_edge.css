@@ -1465,3 +1465,131 @@
   margin-bottom: 12px;
   border-color: rgba(185, 28, 28, 0.42);
 }
+.stat-drift-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.stat-drift-diff-modal {
+  width: min(920px, 100%);
+}
+.stat-drift-diff-modal h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.stat-drift-diff-ico {
+  background: rgba(185, 28, 28, 0.14);
+  color: #B91C1C;
+}
+:root[data-theme="dark"] .stat-drift-diff-ico {
+  background: rgba(239, 68, 68, 0.22);
+  color: #FCA5A5;
+}
+.stat-drift-diff-body {
+  padding: 16px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.stat-drift-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.stat-drift-kpi {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+  padding: 8px 10px;
+}
+.stat-drift-kpi small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.stat-drift-kpi strong {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--ink);
+}
+.stat-drift-sec-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--ink);
+  margin-top: 4px;
+}
+.stat-drift-table-wrap {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.stat-drift-table-wrap tfoot tr td {
+  white-space: nowrap !important;
+}
+.stat-drift-kind-pill {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.stat-drift-kind-pill.is-added {
+  background: rgba(22, 163, 74, 0.14);
+  color: #15803D;
+}
+.stat-drift-kind-pill.is-removed {
+  background: rgba(185, 28, 28, 0.14);
+  color: #B91C1C;
+}
+.stat-drift-kind-pill.is-edited {
+  background: rgba(201, 106, 34, 0.16);
+  color: #9A3412;
+}
+:root[data-theme="dark"] .stat-drift-kind-pill.is-added {
+  background: rgba(34, 197, 94, 0.2);
+  color: #86EFAC;
+}
+:root[data-theme="dark"] .stat-drift-kind-pill.is-removed {
+  background: rgba(239, 68, 68, 0.22);
+  color: #FCA5A5;
+}
+:root[data-theme="dark"] .stat-drift-kind-pill.is-edited {
+  background: rgba(245, 158, 11, 0.22);
+  color: #FDE68A;
+}
+.stat-drift-cause {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.stat-drift-diff-empty {
+  padding: 16px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.stat-drift-diff-foot {
+  padding: 12px 22px 16px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+@media (max-width: 720px) {
+  .stat-drift-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .stat-drift-diff-body {
+    padding: 12px 14px;
+  }
+  .stat-drift-diff-foot {
+    padding: 10px 14px 14px;
+  }
+}

@@ -51342,6 +51342,69 @@ tbody tr.sn-panel-flash > th {
   gap: 6px;
   flex-wrap: wrap;
 }
+/* Statutory-Only Paper Invoice Duplicate Guard Banner */
+.ss-stat-dup-banner {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(200, 157, 84, 0.56);
+  border-inline-start: 4px solid var(--brass, #C89D54);
+  background: rgba(200, 157, 84, 0.12);
+  color: var(--ink, #1B140F);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+:root[data-theme="dark"] .ss-stat-dup-banner {
+  background: rgba(217, 165, 74, 0.16);
+  border-color: rgba(217, 165, 74, 0.48);
+  color: #FEF3C7;
+}
+.ss-stat-dup-banner.is-confirmed {
+  border-color: rgba(31, 122, 76, 0.45);
+  border-inline-start-color: #1F7A4C;
+  background: rgba(31, 122, 76, 0.1);
+}
+:root[data-theme="dark"] .ss-stat-dup-banner.is-confirmed {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(74, 222, 128, 0.4);
+  color: #DCFCE7;
+}
+.ss-stat-dup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.2px;
+  font-weight: 800;
+}
+.ss-stat-dup-head > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ss-stat-dup-meta {
+  font-size: 11.8px;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ss-stat-dup-copy {
+  font-size: 11.5px;
+  color: var(--muted, #5C5044);
+  line-height: 1.4;
+}
+:root[data-theme="dark"] .ss-stat-dup-copy {
+  color: #E7DEC8;
+}
+.ss-stat-dup-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
 .sw-update-bar {
   display: flex;
   align-items: center;
