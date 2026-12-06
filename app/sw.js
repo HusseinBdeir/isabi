@@ -1,4 +1,6 @@
-const SHELL_CACHE = 'isabi-mfg-v19.6.534';
+const SHELL_CACHE = 'isabi-mfg-v19.6.535';
+/* isabi-sync-src sha256:7119ef4060dd6ea0c2dd35df29bfe0b39c2b966fb15f382ffe0aa13e7fa8ba04 */
+const KNOWN_HASHED_ASSETS = ["./css/ai_edge.5492f4c4d0.css","./css/app.f89d897f14.css","./css/ask_isabi.ad837d206d.css","./css/command_palette.15c514909e.css","./css/daily_ops.49ce2eb0ef.css","./css/doc_scanner.b58efe0caa.css","./css/fleet_pnl.3cc9c72083.css","./css/form_craft.77bc2f9423.css","./css/geo_dispatch.7d41933e21.css","./css/smart_scan.2f4adc86e3.css","./css/step_up_auth.19dd881552.css","./css/telematics.d3da9e3ee3.css","./css/workflow.f37a23e6f9.css","./js/a11y_dialog.d8f1979a9a.js","./js/ai_edge.389b062651.js","./js/app.a01e94649e.js","./js/approvals.e021f46d47.js","./js/ask_isabi.7083476492.js","./js/command_palette.e908208526.js","./js/daily_ops.c2a687a1fc.js","./js/demo_workspace.4c18a5932b.js","./js/doc_scanner.5496238c58.js","./js/endpoints.04594d2017.js","./js/face.f661d6b2e5.js","./js/fleet_pnl.2788d29041.js","./js/forms_engine.a8aed1ba91.js","./js/geo_dispatch.42c4623f98.js","./js/i18n.c8c373ae01.js","./js/i18n_ar.ae5c75a97c.js","./js/i18n_fr.6f2ce14f9d.js","./js/icons.e5beee6099.js","./js/kiosk_print.47ab33f081.js","./js/passkeys.319950ec6b.js","./js/pbi_pages.a26bc0dfc4.js","./js/rdl_reports.d8b1c6b7d1.js","./js/saved_views.762ab5c075.js","./js/smart_scan.0802f852ce.js","./js/step_up_auth.cc8ab6d2d1.js","./js/table_columns.b9228436c3.js","./js/telematics.ee0fecbb97.js","./js/totp_auth.02d8839fb7.js","./js/void_log.3c1c800dad.js"];
 const SHELL_VER = SHELL_CACHE.replace(/^isabi-mfg-v/, '');
 const DATA_CACHE = 'isabi-mfg-data-v3';
 const SHELL_DIR = new URL('./', self.location.href).pathname;
@@ -6,51 +8,50 @@ const SHELL_DIR = new URL('./', self.location.href).pathname;
 // Lightweight UI shell (~500 KB gz). Heavy seed JSONs (1.7 MB gz) and Face ID models (8.2 MB gz)
 // live in persistent DATA_CACHE so UI deploys (?v=...) never bust or duplicate-download them.
 const SHELL_ASSETS = [
-  './css/form_craft.css?v=19.6.534',
+  './css/form_craft.77bc2f9423.css',
   './',
   './index.html',
-  './css/app.css?v=19.6.534',
-  './css/geo_dispatch.css?v=19.6.534',
-  './css/daily_ops.css?v=19.6.534',
-  './css/ask_isabi.css?v=19.6.534',
-  './css/fleet_pnl.css?v=19.6.534',
-  './css/smart_scan.css?v=19.6.534',
-  './css/doc_scanner.css?v=19.6.534',
-  './css/ai_edge.css?v=19.6.534',
-  './css/telematics.css?v=19.6.534',
-  './css/step_up_auth.css?v=19.6.534',
-  './css/command_palette.css?v=19.6.534',
-  './css/workflow.css?v=19.6.534',
-  './js/face.js?v=19.6.534',
-  './js/endpoints.js?v=19.6.534',
-  './js/seed_manifest.js?v=19.6.534',
-  './js/icons.js?v=19.6.534',
-  './js/forms_engine.js?v=19.6.534',
-  './js/kiosk_print.js?v=19.6.534',
-  './js/table_columns.js?v=19.6.534',
-  './js/daily_ops.js?v=19.6.534',
-  './js/i18n.js?v=19.6.534',
-  './js/doc_scanner.js?v=19.6.534',
-  './js/telematics.js?v=19.6.534',
-  './js/local_dev_roster.js?v=19.6.534',
-  './js/step_up_auth.js?v=19.6.534',
-  './js/passkeys.js?v=19.6.534',
-  './js/totp_auth.js?v=19.6.534',
-  './js/command_palette.js?v=19.6.534',
-  './js/a11y_dialog.js?v=19.6.534',
-  './js/approvals.js?v=19.6.534',
-  './js/void_log.js?v=19.6.534',
-  './js/saved_views.js?v=19.6.534',
-  './js/app.js?v=19.6.534',
-  './manifest.json?v=19.6.534',
-  './favicon.ico?v=19.6.534',
-  './favicon-dark.ico?v=19.6.534',
-  './icon.svg?v=19.6.534',
-  './icon-dark.svg?v=19.6.534',
-  './icon-180.png?v=19.6.534',
-  './icon-192.png?v=19.6.534',
-  './icon-512.png?v=19.6.534',
-  './icon-512-maskable.png?v=19.6.534'
+  './css/app.f89d897f14.css',
+  './css/geo_dispatch.7d41933e21.css',
+  './css/daily_ops.49ce2eb0ef.css',
+  './css/ask_isabi.ad837d206d.css',
+  './css/smart_scan.2f4adc86e3.css',
+  './css/doc_scanner.b58efe0caa.css',
+  './css/ai_edge.5492f4c4d0.css',
+  './css/telematics.d3da9e3ee3.css',
+  './css/step_up_auth.19dd881552.css',
+  './css/command_palette.15c514909e.css',
+  './css/workflow.f37a23e6f9.css',
+  './js/face.f661d6b2e5.js',
+  './js/endpoints.04594d2017.js',
+  './js/seed_manifest.js?v=19.6.535',
+  './js/icons.e5beee6099.js',
+  './js/forms_engine.a8aed1ba91.js',
+  './js/kiosk_print.47ab33f081.js',
+  './js/table_columns.b9228436c3.js',
+  './js/daily_ops.c2a687a1fc.js',
+  './js/i18n.c8c373ae01.js',
+  './js/doc_scanner.5496238c58.js',
+  './js/telematics.ee0fecbb97.js',
+  './js/local_dev_roster.js?v=19.6.535',
+  './js/step_up_auth.cc8ab6d2d1.js',
+  './js/passkeys.319950ec6b.js',
+  './js/totp_auth.02d8839fb7.js',
+  './js/command_palette.e908208526.js',
+  './js/a11y_dialog.d8f1979a9a.js',
+  './js/approvals.e021f46d47.js',
+  './js/void_log.3c1c800dad.js',
+  './js/saved_views.762ab5c075.js',
+  './js/app.a01e94649e.js',
+  './manifest.json?v=19.6.535',
+  './favicon.ico?v=19.6.535',
+  './favicon-dark.ico?v=19.6.535',
+  './icon.svg?v=19.6.535',
+  './icon-dark.svg?v=19.6.535',
+  './icon-180.png?v=19.6.535',
+  './icon-192.png?v=19.6.535',
+  './icon-512.png?v=19.6.535',
+  './icon-512-maskable.png?v=19.6.535'
 ];
 
 // Face ID engine + weights (about 13.7 MB): warmed for offline use only on a device that uses Face ID
@@ -73,8 +74,8 @@ const MAP_ASSETS = [
   './vendor/leaflet/leaflet.js'
 ];
 const LOCALE_ASSETS = [
-  `./js/i18n_ar.js?v=${SHELL_VER}`,
-  `./js/i18n_fr.js?v=${SHELL_VER}`
+  `./js/i18n_ar.ae5c75a97c.js`,
+  `./js/i18n_fr.6f2ce14f9d.js`
 ];
 
 // Shell navigation: how long to wait for the network while a cached shell is ready to step in, and how long
@@ -209,16 +210,26 @@ async function cleanNavigationResponse(res) {
   });
 }
 
+const HASHED_ASSET_RE = /\/(?:js|css)\/[a-z0-9_-]+\.[0-9a-f]{10}\.(?:js|css)$/i;
+function isHashedShellAsset(rawUrl) {
+  try {
+    const u = new URL(rawUrl, self.location.href);
+    return u.origin === self.location.origin && !u.search && HASHED_ASSET_RE.test(u.pathname);
+  } catch (_) {
+    return false;
+  }
+}
+
 self.addEventListener('install', event => {
   self.skipWaiting();
   event.waitUntil(
     caches.open(SHELL_CACHE).then(cache =>
       Promise.all(
         SHELL_ASSETS.map(url => {
-          if (url.includes('?v=')) {
+          if (url.includes('?v=') || isHashedShellAsset(url)) {
             return cache.match(url).then(async cached => {
               if (cached) return null;
-              // The page (or the previous worker) has normally just fetched this exact versioned URL. Take that
+              // The page (or the previous worker) has normally just fetched this exact versioned/hashed URL. Take that
               // copy, or revalidate it (a 304 carries no body), instead of downloading the whole shell twice.
               try {
                 const prior = await caches.match(new URL(url, self.location.href).href);
@@ -245,6 +256,21 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil(
     (async () => {
+      // Carry forward already-downloaded immutable content-hashed assets (including deferred secondary modules)
+      // from prior caches before evicting legacy SHELL_CACHE containers so mobile phones do zero redundant fetches.
+      try {
+        if (typeof KNOWN_HASHED_ASSETS !== 'undefined' && Array.isArray(KNOWN_HASHED_ASSETS) && KNOWN_HASHED_ASSETS.length) {
+          const curCache = await caches.open(SHELL_CACHE);
+          for (const relAsset of KNOWN_HASHED_ASSETS) {
+            if (!isHashedShellAsset(relAsset)) continue;
+            if (await curCache.match(relAsset)) continue;
+            const hit = await caches.match(new URL(relAsset, self.location.href).href);
+            if (hit && isCacheableAsset(relAsset, hit)) {
+              await curCache.put(relAsset, hit.clone()).catch(() => {});
+            }
+          }
+        }
+      } catch (_) {}
       const keys = await caches.keys();
       const legacyCaches = keys.filter(k => k.startsWith('isabi-mfg-') && k !== SHELL_CACHE && k !== DATA_CACHE);
       for (const oldKey of legacyCaches) {
@@ -364,8 +390,8 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Versioned UI shell assets (?v=...): exact cache match first, network on version bump, ignoreSearch ONLY offline
-  if (!isAnyNav && url.searchParams.has('v')) {
+  // Versioned (?v=...) or content-hashed immutable UI shell assets: exact cache match first
+  if (!isAnyNav && (url.searchParams.has('v') || isHashedShellAsset(event.request.url))) {
     event.respondWith(
       caches.open(SHELL_CACHE).then(async cache => {
         const exact = await cache.match(event.request);
