@@ -839,3 +839,83 @@ CREATE TABLE IF NOT EXISTS client_store_pins (
   PRIMARY KEY (tenant_slug, site_id)
 );
 CREATE INDEX IF NOT EXISTS idx_client_store_pins_tenant ON client_store_pins (tenant_slug, updated_at DESC);
+
+-- ============================================================================
+-- Client Billing & Checkout (EDGE_OWNED)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS client_invoices (
+  id TEXT PRIMARY KEY,
+  seq_year INTEGER NOT NULL,
+  seq_num INTEGER NOT NULL,
+  invoice_number TEXT NOT NULL UNIQUE,
+  receipt_number TEXT DEFAULT NULL UNIQUE,
+  tenant_slug TEXT NOT NULL DEFAULT '',
+  lead_id INTEGER DEFAULT NULL,
+  issuer_name TEXT NOT NULL DEFAULT 'ISABI Systems',
+  client_name TEXT NOT NULL DEFAULT '',
+  client_company TEXT NOT NULL DEFAULT '',
+  client_email TEXT NOT NULL DEFAULT '',
+  client_phone TEXT NOT NULL DEFAULT '',
+  currency TEXT NOT NULL DEFAULT 'USD',
+  display_currency TEXT NOT NULL DEFAULT '',
+  display_fx_rate TEXT NOT NULL DEFAULT '',
+  display_total_minor INTEGER NOT NULL DEFAULT 0,
+  line_items_json TEXT NOT NULL DEFAULT '[]',
+  subtotal_minor INTEGER NOT NULL DEFAULT 0,
+  discount_minor INTEGER NOT NULL DEFAULT 0,
+  tax_enabled INTEGER NOT NULL DEFAULT 0,
+  tax_label TEXT NOT NULL DEFAULT '',
+  tax_reg_no TEXT NOT NULL DEFAULT '',
+  tax_rate_bps INTEGER NOT NULL DEFAULT 0,
+  tax_minor INTEGER NOT NULL DEFAULT 0,
+  total_minor INTEGER NOT NULL DEFAULT 0,
+  amount_paid_minor INTEGER NOT NULL DEFAULT 0,
+  enabled_rails_json TEXT NOT NULL DEFAULT '["whish_transfer"]',
+  status TEXT NOT NULL DEFAULT 'sent',
+  lang TEXT NOT NULL DEFAULT 'en',
+  issue_date TEXT NOT NULL DEFAULT '',
+  due_date TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  token_hash TEXT NOT NULL UNIQUE,
+  token_cipher TEXT NOT NULL DEFAULT '',
+  view_count INTEGER NOT NULL DEFAULT 0,
+  first_viewed_at TEXT NOT NULL DEFAULT '',
+  last_viewed_at TEXT NOT NULL DEFAULT '',
+  paid_at TEXT NOT NULL DEFAULT '',
+  voided_at TEXT NOT NULL DEFAULT '',
+  void_reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_client_invoices_status_due ON client_invoices (status, due_date, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_invoices_tenant ON client_invoices (tenant_slug, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_client_invoices_year_seq ON client_invoices (seq_year, seq_num);
+
+CREATE TABLE IF NOT EXISTS client_payments (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  rail TEXT NOT NULL DEFAULT 'whish_transfer',
+  amount_minor INTEGER NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'USD',
+  status TEXT NOT NULL DEFAULT 'pending_verification',
+  sender_phone TEXT NOT NULL DEFAULT '',
+  reference_code TEXT NOT NULL DEFAULT '',
+  payer_note TEXT NOT NULL DEFAULT '',
+  external_id TEXT NOT NULL DEFAULT '',
+  proof_r2_key TEXT NOT NULL DEFAULT '',
+  proof_mime TEXT NOT NULL DEFAULT '',
+  proof_bytes INTEGER NOT NULL DEFAULT 0,
+  proof_sha256 TEXT NOT NULL DEFAULT '',
+  verified_by TEXT NOT NULL DEFAULT '',
+  verified_at TEXT NOT NULL DEFAULT '',
+  verification_note TEXT NOT NULL DEFAULT '',
+  rejection_reason TEXT NOT NULL DEFAULT '',
+  ip_hash TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_client_payments_idem ON client_payments (invoice_id, idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_client_payments_invoice ON client_payments (invoice_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_payments_status ON client_payments (status, created_at DESC);
