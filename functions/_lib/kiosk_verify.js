@@ -769,8 +769,31 @@ async function handleStationKeyAdmin(env, op, body, session, nowMs, nowIso) {
 }
 // Ids arrive from tablets and are echoed back into other tablets' pages, so only plain id characters pass.
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
+const SAFE_QR_TOKEN_RE = /^qrt_[a-z0-9]{2,6}_[a-f0-9]{12,24}$/;
 const POS_MAX_SALES_PER_REQUEST = 100;
 const POS_MAX_SALE_JSON_BYTES = 20000;
+
+function posCompanyTag3(company) {
+  const c = String(company || '').trim().toLowerCase();
+  if (c.includes('blanca')) return 'bla';
+  if (c.includes('palms')) return 'pal';
+  if (c.includes('voile')) return 'voi';
+  if (c.includes('platinum')) return 'pla';
+  return 'lau';
+}
+
+async function resolveFloorQrToken(company, codeOrId, rawToken) {
+  const tok = String(rawToken || '').trim();
+  if (SAFE_QR_TOKEN_RE.test(tok)) return tok;
+  const h = await sha256Hex(`${String(company || '').trim().toLowerCase()}:${String(codeOrId || '').trim()}`);
+  return `qrt_${posCompanyTag3(company)}_${h.slice(0, 12)}`;
+}
+
+function clampNum(v, min, max, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
 
 function round2(n) {
   return Math.round((Number(n) || 0) * 100) / 100;
@@ -838,7 +861,7 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
     const res = await env.DB.prepare(
       `SELECT bucket, row_id, updated_at, payload_json
        FROM industry_custom_rows
-       WHERE bucket IN ('hsp_menu', 'hsp_modifiers', 'hsp_tariffs', 'hsp_outlets')
+       WHERE bucket IN ('hsp_menu', 'hsp_modifiers', 'hsp_tariffs', 'hsp_outlets', 'hsp_floor', 'hsp_floor_cfg', 'hsp_memberships')
          AND LOWER(TRIM(company)) = LOWER(TRIM(?1))
          AND COALESCE(voided, 0) = 0
        ORDER BY bucket ASC, row_id ASC`
@@ -873,6 +896,9 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
   const rawMenu = [];
   const modifiers = [];
   const tariffs = [];
+  const rawFloor = [];
+  const rawFloorCfgs = [];
+  const memberships = [];
   const outletSet = new Set(posDefaultOutlets(company));
   for (const r of customRows) {
     const obj = safeParseJson(r.payload_json, null);
@@ -907,6 +933,20 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
     } else if (b === 'hsp_outlets') {
       const nm = asciiPosText(obj.name || obj.outlet, 60);
       if (nm) outletSet.add(nm);
+    } else if (b === 'hsp_floor') {
+      rawFloor.push({ rowId: String(r.row_id || ''), updatedAt: String(r.updated_at || ''), obj });
+    } else if (b === 'hsp_floor_cfg') {
+      rawFloorCfgs.push(obj);
+    } else if (b === 'hsp_memberships') {
+      const st = asciiPosText(obj.status || 'Active', 32);
+      if (!/expired|cancelled|void/i.test(st)) {
+        memberships.push({
+          id: String(obj.id || r.row_id || ''),
+          unit: asciiPosText(obj.unit || obj.id || '', 48),
+          season: asciiPosText(obj.season || '', 36),
+          status: st,
+        });
+      }
     }
   }
 
@@ -946,13 +986,415 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
     };
   });
 
+  const membershipById = new Map(memberships.map(m => [m.id, m]));
+  const floorTables = [];
+  for (const { rowId, updatedAt, obj } of rawFloor) {
+    if (obj.active === false) continue;
+    if (/hold|inactive|closed/i.test(String(obj.status || 'Active'))) continue;
+    const id = String(obj.id || rowId || '');
+    const code = asciiPosText(obj.code || id, 24) || id;
+    const zone = asciiPosText(obj.zone || 'Main Dining', 48) || 'Main Dining';
+    const outlet = asciiPosText(obj.outlet || 'Main Dining', 60) || 'Main Dining';
+    if (outlet && outlet !== 'All Outlets') outletSet.add(outlet);
+    const memId = String(obj.membership_id || obj.membershipId || obj.member_lock_id || obj.memberLockId || '').trim();
+    const memObj = memId ? membershipById.get(memId) : null;
+    const qrToken = await resolveFloorQrToken(company, code || id, obj.qr_token || obj.qrToken);
+    floorTables.push({
+      id,
+      code,
+      label: asciiPosText(obj.label || code, 48) || code,
+      zone,
+      outlet,
+      unitType: asciiPosText(obj.unit_type || obj.unitType || 'Indoor', 24) || 'Indoor',
+      capacity: Math.round(clampNum(obj.capacity, 1, 60, 4)),
+      minSpendUsd: round2(clampNum(obj.min_spend_usd != null ? obj.min_spend_usd : obj.minSpendUsd, 0, 100000, 0)),
+      preset: asciiPosText(obj.preset || 'weekday', 32) || 'weekday',
+      x: round2(clampNum(obj.x, 0, 980, 70)),
+      y: round2(clampNum(obj.y, 0, 500, 120)),
+      w: round2(clampNum(obj.w, 40, 300, 100)),
+      h: round2(clampNum(obj.h, 40, 240, 74)),
+      rotation: Number(obj.rotation) === 90 ? 90 : 0,
+      membershipId: memId,
+      memberLockId: memId,
+      memberLockLabel: asciiPosText(obj.member_lock_unit || obj.memberLockLabel || (memObj ? memObj.unit : ''), 48),
+      qrToken,
+      active: true,
+      sortOrder: Number.isFinite(Number(obj.sort_order)) ? Number(obj.sort_order) : 0,
+      updatedAt: String(obj.updated_at || updatedAt || ''),
+    });
+  }
+  const targetFloorPreset = asciiPosText((body && body.preset) || '', 32).toLowerCase() || 'weekday';
+  const floorByCode = new Map();
+  const presetRank = p => (String(p || 'weekday').toLowerCase() === targetFloorPreset ? 0 : (String(p || 'weekday').toLowerCase() === 'weekday' ? 1 : 2));
+  for (const ft of floorTables) {
+    const ck = String(ft.code || ft.id || '').trim().toUpperCase();
+    const prevFt = floorByCode.get(ck);
+    if (!prevFt || presetRank(ft.preset) < presetRank(prevFt.preset)) floorByCode.set(ck, ft);
+  }
+  const dedupedFloorTables = Array.from(floorByCode.values())
+    .sort((a, b) => (a.sortOrder - b.sortOrder) || a.code.localeCompare(b.code));
+
+  const mergedLandmarks = [];
+  const mergedZones = new Set();
+  let cfgPreset = 'weekday';
+  for (const cfgObj of rawFloorCfgs) {
+    if (!cfgObj || typeof cfgObj !== 'object') continue;
+    if (cfgObj.active_preset || cfgObj.activePreset) cfgPreset = asciiPosText(cfgObj.active_preset || cfgObj.activePreset, 32) || cfgPreset;
+    if (Array.isArray(cfgObj.zones)) cfgObj.zones.forEach(z => { const zs = asciiPosText(z, 48); if (zs) mergedZones.add(zs); });
+    if (Array.isArray(cfgObj.landmarks)) {
+      for (const lm of cfgObj.landmarks) {
+        if (!lm || typeof lm !== 'object') continue;
+        const lmId = asciiPosText(lm.id, 40);
+        const lmZone = asciiPosText(lm.zone, 48);
+        if (!lmId || !lmZone) continue;
+        mergedLandmarks.push({
+          id: lmId,
+          zone: lmZone,
+          kind: asciiPosText(lm.kind, 24) || 'Pool',
+          label: asciiPosText(lm.label, 40),
+          preset: asciiPosText(cfgObj.preset || lm.preset || 'weekday', 24),
+          x: round2(clampNum(lm.x, 0, 980, 40)),
+          y: round2(clampNum(lm.y, 0, 500, 40)),
+          w: round2(clampNum(lm.w, 4, 980, 180)),
+          h: round2(clampNum(lm.h, 4, 500, 84)),
+        });
+      }
+    }
+  }
+  const floorConfig = rawFloorCfgs.length ? {
+    activePreset: cfgPreset,
+    zones: Array.from(mergedZones).slice(0, 16),
+    landmarks: mergedLandmarks.slice(0, 60),
+  } : null;
+
   const outlets = Array.from(outletSet);
-  const rev = (await sha256Hex(JSON.stringify({ company, fxRate, outlets, items, modifiers, tariffs }))).slice(0, 16);
+  const rev = (await sha256Hex(JSON.stringify({
+    company, fxRate, outlets, items, modifiers, tariffs, floorTables: dedupedFloorTables, floorConfig, memberships
+  }))).slice(0, 16);
   const clientRev = String((body && body.rev) || '').trim();
   if (clientRev && clientRev === rev) {
     return kioskJson({ ok: true, site: siteKey.toUpperCase(), company, rev, unchanged: true, fxRate });
   }
-  return kioskJson({ ok: true, site: siteKey.toUpperCase(), company, rev, unchanged: false, fxRate, outlets, items, modifiers, tariffs });
+  return kioskJson({
+    ok: true, site: siteKey.toUpperCase(), company, rev, unchanged: false,
+    fxRate, outlets, items, modifiers, tariffs, floorTables: dedupedFloorTables, floorConfig, memberships,
+    serverTs: nowIso
+  });
+}
+
+function normFloorRoomLine(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const lineId = String(raw.lineId || raw.id || '').trim();
+  const sku = asciiPosText(raw.sku || '', 40);
+  if (!lineId || !SAFE_ID_RE.test(lineId) || !sku) return null;
+  const qty = Math.max(1, Math.min(999, Math.round(Number(raw.qty || 1) || 1)));
+  const price = round2(clampNum(raw.price, 0, 100000, 0));
+  const rev = Math.max(1, Math.floor(Number(raw.rev || 1) || 1));
+  const mods = Array.isArray(raw.modifiers) ? raw.modifiers.slice(0, 20).map(m => ({
+    name: asciiPosText(m && m.name, 50),
+    price: round2(clampNum(m && m.price, 0, 10000, 0)),
+  })).filter(m => m.name) : [];
+  return {
+    lineId,
+    sku,
+    name: asciiPosText(raw.name || sku, 80) || sku,
+    category: asciiPosText(raw.category || 'Restaurant F&B', 60) || 'Restaurant F&B',
+    qty,
+    price,
+    cur: 'USD',
+    course: asciiPosText(raw.course || 'Mains', 24) || 'Mains',
+    seat: Math.max(0, Math.min(40, Math.round(Number(raw.seat || 0) || 0))),
+    note: asciiPosText(raw.note || '', 120),
+    modifiers: mods,
+    voided: Boolean(raw.voided),
+    rev,
+    addedBy: asciiPosText(raw.addedBy || '', 60),
+    updatedAt: String(raw.updatedAt || '').slice(0, 40),
+  };
+}
+
+function recomputeRoomTableSubtotal(tbl) {
+  const lines = Array.isArray(tbl.lines) ? tbl.lines : Object.values(tbl.lines || {});
+  let sum = 0;
+  for (const ln of lines) {
+    if (!ln || ln.voided) continue;
+    const modSum = Array.isArray(ln.modifiers) ? ln.modifiers.reduce((a, m) => a + Number(m.price || 0), 0) : 0;
+    sum += Number(ln.qty || 0) * (Number(ln.price || 0) + modSum);
+  }
+  tbl.subtotalUsd = round2(sum);
+  tbl.total = tbl.subtotalUsd;
+  return tbl;
+}
+
+function emptyRoomTableState(tableId, nowIso) {
+  return {
+    tableId,
+    status: 'available',
+    covers: 0,
+    waiterId: '',
+    waiterName: '',
+    guestName: '',
+    membershipId: '',
+    minSpendUsd: 0,
+    vip: false,
+    attentionFlag: '',
+    reservedLabel: '',
+    notes: '',
+    seatedAt: '',
+    lastFiredAt: '',
+    lines: [],
+    subtotalUsd: 0,
+    total: 0,
+    rev: 0,
+    updatedAt: nowIso,
+  };
+}
+
+function mergeRoomLines(existingLines, incomingLines) {
+  const map = new Map();
+  for (const ln of (Array.isArray(existingLines) ? existingLines : [])) {
+    if (ln && ln.lineId) map.set(ln.lineId, Object.assign({}, ln));
+  }
+  for (const raw of (Array.isArray(incomingLines) ? incomingLines : [])) {
+    const ln = normFloorRoomLine(raw);
+    if (!ln) continue;
+    const prev = map.get(ln.lineId);
+    if (!prev || ln.rev > prev.rev || (ln.rev === prev.rev && ln.voided && !prev.voided)) {
+      map.set(ln.lineId, Object.assign({}, prev || {}, ln, { voided: Boolean((prev && prev.voided) || ln.voided) }));
+    }
+  }
+  return Array.from(map.values());
+}
+
+function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
+  const doc = (docIn && typeof docIn === 'object') ? docIn : {};
+  const tables = Object.assign({}, (doc.tables && typeof doc.tables === 'object') ? doc.tables : {});
+  const appliedSet = new Set(Array.isArray(doc.appliedIds) ? doc.appliedIds : []);
+  const appliedList = Array.isArray(doc.appliedIds) ? doc.appliedIds.slice() : [];
+  const audit = Array.isArray(doc.recentAudit) ? doc.recentAudit.slice() : [];
+  let seq = Math.max(0, Math.floor(Number(doc.seq || 0) || 0));
+  const touchedIds = new Set();
+  const appliedOpIds = [];
+
+  const ensureTbl = id => {
+    if (!tables[id] || typeof tables[id] !== 'object') {
+      tables[id] = emptyRoomTableState(id, nowIso);
+    } else {
+      tables[id] = Object.assign(emptyRoomTableState(id, nowIso), tables[id]);
+    }
+    return tables[id];
+  };
+  const pushAudit = (action, summary, by) => {
+    audit.unshift({
+      id: `aud-${seq}-${audit.length + 1}`,
+      seq,
+      action,
+      summary: asciiPosText(summary, 160),
+      by: asciiPosText(by || actorName, 60),
+      at: nowIso,
+    });
+    if (audit.length > 40) audit.length = 40;
+  };
+
+  for (const op of (Array.isArray(incomingOps) ? incomingOps.slice(0, 50) : [])) {
+    if (!op || typeof op !== 'object') continue;
+    const opId = String(op.opId || '').trim();
+    const type = String(op.type || '').trim().toLowerCase();
+    if (!opId || !SAFE_ID_RE.test(opId)) continue;
+    if (appliedSet.has(opId)) {
+      appliedOpIds.push(opId);
+      continue;
+    }
+    const tid = String(op.tableId || op.toTableId || '').trim();
+    if (!['transfer_table', 'merge_table', 'merge_tables'].includes(type) && (!tid || !SAFE_ID_RE.test(tid))) continue;
+
+    if (type === 'open_table') {
+      const t = ensureTbl(tid);
+      t.status = 'occupied';
+      if (!t.seatedAt) t.seatedAt = String(op.seatedAt || nowIso).slice(0, 40);
+      if (op.covers != null) t.covers = Math.max(1, Math.min(60, Math.round(Number(op.covers) || 1)));
+      else if (!t.covers) t.covers = 2;
+      if (op.waiterId) t.waiterId = asciiPosText(op.waiterId, 60);
+      if (op.waiterName) t.waiterName = asciiPosText(op.waiterName, 60);
+      if (op.guestName !== undefined) t.guestName = asciiPosText(op.guestName, 60);
+      if (op.membershipId !== undefined) t.membershipId = asciiPosText(op.membershipId, 48);
+      if (op.minSpendUsd != null) t.minSpendUsd = round2(clampNum(op.minSpendUsd, 0, 100000, t.minSpendUsd || 0));
+      if (op.vip !== undefined) t.vip = Boolean(op.vip);
+      if (Array.isArray(op.lines) && op.lines.length) t.lines = mergeRoomLines(t.lines, op.lines);
+      recomputeRoomTableSubtotal(t);
+      t.rev += 1;
+      t.updatedAt = nowIso;
+      seq += 1;
+      touchedIds.add(tid);
+      pushAudit('open', `${tid} opened (${t.covers}p)`, t.waiterName || op.actorName);
+    } else if (type === 'upsert_lines' || type === 'upsert_line' || type === 'add_line') {
+      const t = ensureTbl(tid);
+      if (t.status === 'available' || t.status === 'open' || t.status === 'reserved') t.status = 'occupied';
+      if (!t.seatedAt) t.seatedAt = String(op.seatedAt || nowIso).slice(0, 40);
+      if (op.covers != null && (!t.covers || Number(op.covers) > 0)) t.covers = Math.max(1, Math.min(60, Math.round(Number(op.covers) || 1)));
+      if (op.waiterId && !t.waiterId) t.waiterId = asciiPosText(op.waiterId, 60);
+      if (op.waiterName && !t.waiterName) t.waiterName = asciiPosText(op.waiterName, 60);
+      if (op.minSpendUsd != null && !t.minSpendUsd) t.minSpendUsd = round2(clampNum(op.minSpendUsd, 0, 100000, 0));
+      const inLines = Array.isArray(op.lines) ? op.lines : [op.line && typeof op.line === 'object' ? op.line : op];
+      t.lines = mergeRoomLines(t.lines, inLines);
+      recomputeRoomTableSubtotal(t);
+      if (op.firedAt) t.lastFiredAt = String(op.firedAt).slice(0, 40);
+      t.rev += 1;
+      t.updatedAt = nowIso;
+      seq += 1;
+      touchedIds.add(tid);
+    } else if (type === 'void_line') {
+      const t = ensureTbl(tid);
+      const lid = String(op.lineId || '').trim();
+      if (lid && SAFE_ID_RE.test(lid)) {
+        const linesArr = Array.isArray(t.lines) ? t.lines : [];
+        const hit = linesArr.find(l => l && l.lineId === lid);
+        if (hit) {
+          hit.voided = true;
+          hit.qty = 0;
+          hit.rev = Number(hit.rev || 1) + 1;
+          hit.updatedAt = nowIso;
+          recomputeRoomTableSubtotal(t);
+          t.rev += 1;
+          t.updatedAt = nowIso;
+          seq += 1;
+          touchedIds.add(tid);
+          pushAudit('void', `Voided ${hit.name || lid}`, op.actorName);
+        }
+      }
+    } else if (type === 'update_meta' || type === 'set_status') {
+      const t = ensureTbl(tid);
+      if (op.status && ['available', 'open', 'occupied', 'reserved', 'bill_requested', 'bill_printed'].includes(String(op.status))) {
+        const sVal = String(op.status);
+        t.status = sVal === 'open' ? 'available' : sVal;
+      }
+      if (op.covers != null) t.covers = Math.max(0, Math.min(60, Math.round(Number(op.covers) || 0)));
+      if (op.waiterId !== undefined) t.waiterId = asciiPosText(op.waiterId, 60);
+      if (op.waiterName !== undefined) t.waiterName = asciiPosText(op.waiterName, 60);
+      if (op.guestName !== undefined) t.guestName = asciiPosText(op.guestName, 60);
+      if (op.membershipId !== undefined) t.membershipId = asciiPosText(op.membershipId, 48);
+      if (op.reservedLabel !== undefined) t.reservedLabel = asciiPosText(op.reservedLabel, 48);
+      if (op.minSpendUsd != null) t.minSpendUsd = round2(clampNum(op.minSpendUsd, 0, 100000, t.minSpendUsd || 0));
+      if (op.vip !== undefined) t.vip = Boolean(op.vip);
+      if (op.attentionFlag !== undefined) t.attentionFlag = asciiPosText(op.attentionFlag, 40);
+      if (op.notes !== undefined) t.notes = asciiPosText(op.notes, 120);
+      t.rev += 1;
+      t.updatedAt = nowIso;
+      seq += 1;
+      touchedIds.add(tid);
+    } else if (type === 'transfer_table' || type === 'merge_tables' || type === 'merge_table') {
+      const fromId = String(op.fromTableId || '').trim();
+      const toId = String(op.toTableId || op.tableId || '').trim();
+      if (!fromId || !toId || fromId === toId || !SAFE_ID_RE.test(fromId) || !SAFE_ID_RE.test(toId)) continue;
+      const src = ensureTbl(fromId);
+      const dst = ensureTbl(toId);
+      const isMerge = type === 'merge_tables' || type === 'merge_table' || (dst.status === 'occupied' && (dst.lines || []).some(l => l && !l.voided));
+      dst.lines = mergeRoomLines(dst.lines, src.lines);
+      dst.status = 'occupied';
+      dst.covers = Math.max(1, Math.min(60, Number(dst.covers || 0) + Number(src.covers || 0)));
+      if (!dst.seatedAt) dst.seatedAt = src.seatedAt || nowIso;
+      if (!dst.waiterId && src.waiterId) { dst.waiterId = src.waiterId; dst.waiterName = src.waiterName; }
+      if (!dst.guestName && src.guestName) dst.guestName = src.guestName;
+      if (!dst.vip && src.vip) dst.vip = true;
+      dst.minSpendUsd = Math.max(Number(dst.minSpendUsd || 0), Number(src.minSpendUsd || 0));
+      recomputeRoomTableSubtotal(dst);
+      dst.rev += 1;
+      dst.updatedAt = nowIso;
+
+      tables[fromId] = Object.assign(emptyRoomTableState(fromId, nowIso), { rev: (src.rev || 0) + 1, updatedAt: nowIso });
+      seq += 1;
+      touchedIds.add(fromId);
+      touchedIds.add(toId);
+      pushAudit(isMerge ? 'merge' : 'transfer', isMerge ? `Merged ${fromId} into ${toId}` : `Transferred ${fromId} to ${toId}`, op.actorName || dst.waiterName);
+    } else if (type === 'close_table') {
+      const t = ensureTbl(tid);
+      const closedIds = Array.isArray(op.closedLineIds) ? new Set(op.closedLineIds.map(x => String(x || '').trim()).filter(Boolean)) : null;
+      const remaining = closedIds
+        ? (t.lines || []).filter(ln => ln && !ln.voided && !closedIds.has(ln.lineId))
+        : [];
+      if (remaining.length) {
+        t.lines = remaining;
+        t.status = 'occupied';
+        recomputeRoomTableSubtotal(t);
+        t.rev += 1;
+        t.updatedAt = nowIso;
+        seq += 1;
+        touchedIds.add(tid);
+        pushAudit('partial_close', `${tid} kept ${remaining.length} late item(s)`, op.actorName);
+      } else {
+        tables[tid] = Object.assign(emptyRoomTableState(tid, nowIso), { rev: (t.rev || 0) + 1, updatedAt: nowIso });
+        seq += 1;
+        touchedIds.add(tid);
+        pushAudit('close', `${tid} settled`, op.actorName);
+      }
+    } else {
+      continue;
+    }
+
+    appliedSet.add(opId);
+    appliedList.push(opId);
+    if (appliedList.length > 400) {
+      const dropped = appliedList.splice(0, appliedList.length - 400);
+      for (const d of dropped) appliedSet.delete(d);
+    }
+    appliedOpIds.push(opId);
+  }
+
+  return {
+    seq,
+    tables,
+    appliedIds: appliedList,
+    recentAudit: audit,
+    appliedOpIds,
+    touchedTables: Array.from(touchedIds).map(id => tables[id]),
+  };
+}
+
+async function handlePosFloorSync(env, body, siteKey, nowIso, auth, session) {
+  const company = posCompanyOf(siteKey);
+  if (!company) return kioskJson({ ok: false, error: 'Unknown resort site.' }, 400);
+  const incomingOps = Array.isArray(body && body.ops) ? body.ops : [];
+  if (incomingOps.length > 50) return kioskJson({ ok: false, error: 'Send at most 50 floor ops per request.' }, 413);
+  const docKey = `pos_floor_room:${siteKey}`;
+  const actor = cleanText((session && (session.name || session.email)) || (body && body.actorName) || 'POS Till', 80);
+  let outMeta = { seq: 0, tables: {}, appliedOpIds: [], recentAudit: [] };
+
+  if (incomingOps.length) {
+    const saved = await mutateKvDoc(env.DB, docKey, nowIso, actor, cur => {
+      const res = applyFloorRoomOps(cur, incomingOps, nowIso, actor);
+      outMeta = res;
+      return { seq: res.seq, tables: res.tables, appliedIds: res.appliedIds, recentAudit: res.recentAudit };
+    });
+    if (!saved.ok) return kioskJson({ ok: false, error: 'Floor state could not be saved. Retry.' }, 503);
+  } else {
+    const row = await env.DB.prepare('SELECT payload_json FROM edge_kv_store WHERE doc_key = ?1').bind(docKey).first();
+    const cur = row ? safeParseJson(row.payload_json, null) : null;
+    if (cur && typeof cur === 'object') {
+      outMeta = {
+        seq: Number(cur.seq || 0),
+        tables: (cur.tables && typeof cur.tables === 'object') ? cur.tables : {},
+        appliedOpIds: [],
+        recentAudit: Array.isArray(cur.recentAudit) ? cur.recentAudit : [],
+      };
+    }
+  }
+  return kioskJson({
+    ok: true,
+    site: siteKey.toUpperCase(),
+    resort: siteKey.toUpperCase(),
+    company,
+    seq: outMeta.seq,
+    rev: outMeta.seq,
+    tables: outMeta.tables,
+    state: {
+      site: siteKey,
+      rev: outMeta.seq,
+      updatedAt: nowIso,
+      tables: outMeta.tables,
+    },
+    appliedOpIds: outMeta.appliedOpIds,
+    recentAudit: outMeta.recentAudit,
+  });
 }
 
 function validatePosSale(s, siteKey, maxDay, minDay) {
@@ -2511,7 +2953,7 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
     return handleKioskTotpOp(env, op, siteKey, reqTotpScope, body || {}, ipHash, nowMs, nowIso, auth);
   }
 
-  // ---- 0. Resort gate till sales intake (`pos_sales`) & cloud menu sync (`pos_catalog_sync`) ----
+  // ---- 0. Resort gate till sales intake (`pos_sales`), cloud menu sync (`pos_catalog_sync`), & floor sync (`pos_floor_sync`) ----
   if (op === 'pos_catalog_sync') {
     if (auth.mode === 'session' && !auth.isOwner && !(typeof helpers.canAccessCompany === 'function' && helpers.canAccessCompany(session, posCompanyOf(siteKey)))) {
       return kioskJson({ ok: false, error: 'This seat has no access to that resort.' }, 403);
@@ -2520,6 +2962,16 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
       return kioskJson({ ok: false, error: 'resort is required.' }, 400);
     }
     return handlePosCatalogSync(env, body, siteKey, nowIso);
+  }
+
+  if (op === 'pos_floor_sync') {
+    if (auth.mode === 'session' && !auth.isOwner && !(typeof helpers.canAccessCompany === 'function' && helpers.canAccessCompany(session, posCompanyOf(siteKey)))) {
+      return kioskJson({ ok: false, error: 'This seat has no access to that resort.' }, 403);
+    }
+    if (!(body && (body.site || body.resort || body.station))) {
+      return kioskJson({ ok: false, error: 'resort is required.' }, 400);
+    }
+    return handlePosFloorSync(env, body, siteKey, nowIso, auth, session);
   }
 
   if (op === 'pos_sales') {
