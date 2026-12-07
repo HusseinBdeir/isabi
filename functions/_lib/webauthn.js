@@ -47,7 +47,7 @@ const P256_ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc6
 
 const _schemaReadyDbs = new WeakSet();
 
-function b64UrlToU8(str) {
+export function b64UrlToU8(str) {
   const raw = String(str || '').trim();
   if (!raw || raw.length > 32768 || !/^[A-Za-z0-9_-]+$/.test(raw)) return null;
   try {
@@ -62,7 +62,7 @@ function b64UrlToU8(str) {
   }
 }
 
-function u8ToB64Url(bytes) {
+export function u8ToB64Url(bytes) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let bin = '';
   for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
@@ -411,7 +411,7 @@ const RSA_ALG_ID_DER = Uint8Array.from([
   0x05, 0x00
 ]);
 
-async function coseMapToVerifiedSpki(coseMap) {
+export async function coseMapToVerifiedSpki(coseMap) {
   if (!(coseMap instanceof Map)) {
     return { ok: false, error: 'COSE public key must be a CBOR map.' };
   }
@@ -467,13 +467,13 @@ async function coseMapToVerifiedSpki(coseMap) {
   return { ok: false, error: 'Unsupported passkey algorithm. Use ES256 or RS256.' };
 }
 
-function formatAaguid(u8) {
+export function formatAaguid(u8) {
   if (!(u8 instanceof Uint8Array) || u8.length !== 16) return '';
   const hex = Array.from(u8, b => b.toString(16).padStart(2, '0')).join('');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function sanitizeDeviceLabel(raw) {
+export function sanitizeDeviceLabel(raw) {
   const s = String(raw || '').replace(/[\u0000-\u001f\u007f<>`]/g, ' ').replace(/\s+/g, ' ').trim();
   return (s || 'Trusted Security Device').slice(0, 60);
 }

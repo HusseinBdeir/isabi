@@ -2,7 +2,7 @@
 // Verifies static zero-hardcoding rules, _middleware.js routing/security headers, and functions/app/api/[[route]].js
 // multi-tenant isolation, Owner-vs-Client JWT separation, entity scoping, presets CRUD, and ETag caching.
 // Zero network calls, zero Wrangler port contention, zero writes outside memory. Run: node build/verify_client_portal_edge.mjs
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -764,12 +764,27 @@ const wbDryRun = await callApi('client/tenant_alpha/workbook', {
   body: { fileName: 'alpha_oct.xlsx', xlsxBase64: fullOctWorkbookB64, dryRun: true },
   headers: { Cookie: `${alphaCk.name}=${alphaCookie}`, Origin: 'https://isabisystems.com' },
 });
+const execDryRun = await callApi('client/tenant_alpha/workbook', {
+  method: 'POST',
+  body: { fileName: 'alpha_north_oct.xlsx', xlsxBase64: northOnlyOctWorkbookB64, dryRun: true },
+  headers: { Cookie: `${execCk.name}=${execCk.value}`, Origin: 'https://isabisystems.com' },
+});
 const wbGetAfterDry = await callApi('client/tenant_alpha/workbook', {
   headers: { Cookie: `${alphaCk.name}=${alphaCookie}` },
 });
+const dryPrevSouth = (wbDryRun.json?.previewSnapshot?.monthlyStorePnl || []).filter(r => r.entity_key === 'alpha_south').length;
+const execPrevSouth = (execDryRun.json?.previewSnapshot?.monthlyStorePnl || []).filter(r => r.entity_key === 'alpha_south').length;
+const execPrevNorth = (execDryRun.json?.previewSnapshot?.monthlyStorePnl || []).filter(r => r.entity_key === 'alpha_north').length;
 check(
-  wbDryRun.status === 200 && wbDryRun.json?.dryRun === true && wbDryRun.json?.summary?.asOf === '2026-10-31' && wbGetAfterDry.json?.workbook?.active === false,
-  'POST /workbook dryRun validates 2026-10-31 without mutating D1/R2'
+  wbDryRun.status === 200
+    && wbDryRun.json?.dryRun === true
+    && wbDryRun.json?.summary?.asOf === '2026-10-31'
+    && dryPrevSouth >= 1
+    && execDryRun.status === 200
+    && execPrevSouth === 0
+    && execPrevNorth >= 1
+    && wbGetAfterDry.json?.workbook?.active === false,
+  'POST /workbook dryRun validates 2026-10-31, returns RBAC-scoped previewSnapshot, and does not mutate D1/R2'
 );
 
 const wbRefErr = await callApi('client/tenant_alpha/workbook', {
@@ -963,6 +978,156 @@ for (const [seatLabel, email] of [['blank', 'blank@alpha.test'], ['comma-only', 
     `Blank (${seatLabel}) allowed_entities fails closed to [] (0 entities/stores/presets/pins, 403 writes)`
   );
 }
+
+// Phase 5B: Seats Provisioning + RBAC, Step-Up, TOTP Setup/Login + Replay Block, PIN Rotation
+function computeTotpCode(secretB32, stepOffset = 0) {
+  const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = String(secretB32 || '').toUpperCase().replace(/[^A-Z2-7]+/g, '');
+  let bits = 0;
+  let val = 0;
+  const bytes = [];
+  for (const ch of clean) {
+    const idx = alpha.indexOf(ch);
+    if (idx < 0) continue;
+    val = (val << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((val >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  const counter = Math.floor(Date.now() / 1000 / 30) + stepOffset;
+  const msg = Buffer.alloc(8);
+  msg.writeUInt32BE(Math.floor(counter / 0x100000000), 0);
+  msg.writeUInt32BE(counter >>> 0, 4);
+  const digest = createHmac('sha1', Buffer.from(bytes)).update(msg).digest();
+  const off = digest[digest.length - 1] & 0x0f;
+  const bin = ((digest[off] & 0x7f) << 24) | (digest[off + 1] << 16) | (digest[off + 2] << 8) | digest[off + 3];
+  return String(bin % 1000000).padStart(6, '0');
+}
+
+const admP5Login = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'admin@alpha.test', pin: '4321' },
+});
+const admP5Ck = extractCookie(admP5Login.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const admSeatsNoStep = await callApi('client/tenant_alpha/seats', {
+  method: 'POST',
+  body: { op: 'upsert', fullName: 'North Lead', email: 'lead.north@alpha.test', role: 'Executive', pin: '5566', allowedEntities: ['alpha_north'] },
+  headers: { Cookie: `${admP5Ck.name}=${admP5Ck.value}`, Origin: 'https://isabisystems.com' },
+});
+const admStepUp = await callApi('client/tenant_alpha/auth/step-up', {
+  method: 'POST',
+  body: { currentPin: '4321' },
+  headers: { Cookie: `${admP5Ck.name}=${admP5Ck.value}`, Origin: 'https://isabisystems.com' },
+});
+const execSeatsForbidden = await callApi('client/tenant_alpha/seats', {
+  headers: { Cookie: `${execCk.name}=${execCk.value}` },
+});
+const admUpsertLead = await callApi('client/tenant_alpha/seats', {
+  method: 'POST',
+  body: { op: 'upsert', fullName: 'North Lead', email: 'lead.north@alpha.test', role: 'Executive', pin: '5566', allowedEntities: ['alpha_north'] },
+  headers: { Cookie: `${admP5Ck.name}=${admP5Ck.value}`, Origin: 'https://isabisystems.com' },
+});
+const leadSeat = (admUpsertLead.json?.seats || []).find(s => s.email === 'lead.north@alpha.test');
+const admSuspendLead = await callApi('client/tenant_alpha/seats', {
+  method: 'POST',
+  body: { op: 'set_status', id: leadSeat?.id, status: 'Suspended' },
+  headers: { Cookie: `${admP5Ck.name}=${admP5Ck.value}`, Origin: 'https://isabisystems.com' },
+});
+const leadSuspendedLogin = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'lead.north@alpha.test', pin: '5566' },
+});
+const admActivateLead = await callApi('client/tenant_alpha/seats', {
+  method: 'POST',
+  body: { op: 'set_status', id: leadSeat?.id, status: 'Active' },
+  headers: { Cookie: `${admP5Ck.name}=${admP5Ck.value}`, Origin: 'https://isabisystems.com' },
+});
+check(
+  admSeatsNoStep.status === 403 && admSeatsNoStep.json?.step_up_required === true
+    && admStepUp.status === 200
+    && execSeatsForbidden.status === 403
+    && admUpsertLead.status === 200 && Boolean(leadSeat)
+    && admSuspendLead.status === 200
+    && (leadSuspendedLogin.status === 401 || leadSuspendedLogin.status === 403)
+    && admActivateLead.status === 200,
+  'Edge /seats requires workspace Admin + step-up, blocks scoped Exec (403), and Suspend/Activate toggles login'
+);
+
+const leadLogin1 = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'lead.north@alpha.test', pin: '5566' },
+});
+const leadCk1 = extractCookie(leadLogin1.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const leadStep = await callApi('client/tenant_alpha/auth/step-up', {
+  method: 'POST',
+  body: { currentPin: '5566' },
+  headers: { Cookie: `${leadCk1.name}=${leadCk1.value}`, Origin: 'https://isabisystems.com' },
+});
+const leadTotpStart = await callApi('client/tenant_alpha/auth/totp', {
+  method: 'POST',
+  body: { action: 'setup_start' },
+  headers: { Cookie: `${leadCk1.name}=${leadCk1.value}`, Origin: 'https://isabisystems.com' },
+});
+const totpCode = computeTotpCode(leadTotpStart.json?.secret, -1);
+const leadTotpConfirm = await callApi('client/tenant_alpha/auth/totp', {
+  method: 'POST',
+  body: { action: 'setup_confirm', code: totpCode },
+  headers: { Cookie: `${leadCk1.name}=${leadCk1.value}`, Origin: 'https://isabisystems.com' },
+});
+const leadLoginChallenge = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'lead.north@alpha.test', pin: '5566' },
+});
+const totpChallenge2 = computeTotpCode(leadTotpStart.json?.secret, 0);
+const leadVerify1 = await callApi('client/tenant_alpha/auth/totp/verify-login', {
+  method: 'POST',
+  body: {
+    challengeId: leadLoginChallenge.json?.challengeId,
+    challengeToken: leadLoginChallenge.json?.challengeToken,
+    code: totpChallenge2,
+  },
+});
+const leadVerifyReplay = await callApi('client/tenant_alpha/auth/totp/verify-login', {
+  method: 'POST',
+  body: {
+    challengeId: leadLoginChallenge.json?.challengeId,
+    challengeToken: leadLoginChallenge.json?.challengeToken,
+    code: totpChallenge2,
+  },
+});
+const leadLoginChallenge2 = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'lead.north@alpha.test', pin: '5566' },
+});
+const leadVerifySameWindowReuse = await callApi('client/tenant_alpha/auth/totp/verify-login', {
+  method: 'POST',
+  body: {
+    challengeId: leadLoginChallenge2.json?.challengeId,
+    challengeToken: leadLoginChallenge2.json?.challengeToken,
+    code: totpChallenge2,
+  },
+});
+check(
+  leadStep.status === 200
+    && leadTotpStart.status === 200 && Boolean(leadTotpStart.json?.secret)
+    && leadTotpConfirm.status === 200
+    && leadLoginChallenge.status === 200 && leadLoginChallenge.json?.totpRequired === true
+    && leadVerify1.status === 200 && leadVerify1.json?.ok === true
+    && leadVerifyReplay.status !== 200
+    && leadVerifySameWindowReuse.status === 401,
+  'Edge TOTP setup, login challenge, verify-login & same-window replay protection pass',
+  JSON.stringify({
+    step: leadStep.status,
+    start: [leadTotpStart.status, leadTotpStart.json?.error],
+    confirm: [leadTotpConfirm.status, leadTotpConfirm.json?.error],
+    chal1: [leadLoginChallenge.status, leadLoginChallenge.json?.totpRequired],
+    ver1: [leadVerify1.status, leadVerify1.json?.error],
+    rep: leadVerifyReplay.status,
+    reuse: [leadVerifySameWindowReuse.status, leadVerifySameWindowReuse.json?.error],
+  })
+);
 
 console.log(`\nverify_client_portal_edge: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

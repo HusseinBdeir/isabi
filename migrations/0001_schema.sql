@@ -952,3 +952,52 @@ CREATE TABLE IF NOT EXISTS client_workbooks (
   uploaded_by TEXT NOT NULL DEFAULT '',
   uploaded_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS client_user_totp (
+  tenant_slug TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  secret_enc TEXT NOT NULL DEFAULT '',
+  pending_secret_enc TEXT NOT NULL DEFAULT '',
+  pending_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+  algorithm TEXT NOT NULL DEFAULT 'SHA-1',
+  digits INTEGER NOT NULL DEFAULT 6,
+  period INTEGER NOT NULL DEFAULT 30,
+  last_used_step INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT '',
+  last_used_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS client_user_passkeys (
+  id TEXT PRIMARY KEY,
+  tenant_slug TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  credential_id TEXT NOT NULL UNIQUE,
+  public_key_spki TEXT NOT NULL,
+  alg INTEGER NOT NULL DEFAULT -7,
+  sign_count INTEGER NOT NULL DEFAULT 0,
+  transports TEXT NOT NULL DEFAULT '[]',
+  aaguid TEXT NOT NULL DEFAULT '',
+  device_label TEXT NOT NULL DEFAULT '',
+  backup_eligible INTEGER NOT NULL DEFAULT 0,
+  backup_state INTEGER NOT NULL DEFAULT 0,
+  uv_verified INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT '',
+  last_used_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_client_user_passkeys_seat ON client_user_passkeys (tenant_slug, user_id);
+
+CREATE TABLE IF NOT EXISTS client_auth_challenges (
+  id TEXT PRIMARY KEY,
+  tenant_slug TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  user_id TEXT NOT NULL DEFAULT '',
+  caller_sid TEXT NOT NULL DEFAULT '',
+  challenge_b64u TEXT NOT NULL DEFAULT '',
+  rp_id TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT '',
+  expires_at_ms INTEGER NOT NULL DEFAULT 0,
+  consumed_at TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_client_auth_challenges_exp ON client_auth_challenges (expires_at_ms);

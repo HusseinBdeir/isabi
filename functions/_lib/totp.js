@@ -195,7 +195,7 @@ export async function computeTotpAtStep(secretInput, step, opts = {}) {
   return String(codeInt % mod).padStart(digits, '0');
 }
 
-async function verifyTotpWindow(secretB32, candidateRaw, opts = {}) {
+export async function verifyTotpWindow(secretB32, candidateRaw, opts = {}) {
   const cleanCode = String(candidateRaw || '').replace(/\s+/g, '');
   const digits = Number(opts.digits) === 8 ? 8 : 6;
   const period = Math.max(15, Math.min(120, Math.floor(Number(opts.period) || 30)));

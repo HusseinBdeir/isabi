@@ -99,6 +99,9 @@ EDGE_RUNTIME_TABLES = {
     "client_payments",
     "client_payment_events",
     "client_workbooks",
+    "client_user_totp",
+    "client_user_passkeys",
+    "client_auth_challenges",
 }
 
 MULTI_INDUSTRY_COMPANIES = (
