@@ -13870,6 +13870,11 @@ export async function handleSync(request, env, session, body, _ctx) {
       await overlayCanonicalSubStoresOnMfgDoc(env.DB, rawDocObj, overlayInputs);
       capMinShellVerForRead(rawDocObj);
     }
+    // The floor a push from this device must meet now (the one the 426 check below applies), told to every seat on every
+    // whole read (documents or a row delta): the stored minSyncShellVer alone can sit under MIN_SYNC_SHELL_VER (Users &
+    // Security, Cloud Sync Floor row). A "nothing changed" answer, either way, carries no new field: the short way must
+    // stay the whole read's answer field for field and cannot know the stored floor; the device keeps the last floor.
+    const enforcedSyncFloor = (targetKey === 'mfg_web_store' && !storeUnreadable) ? effectiveMinSyncShellVerForDoc(rawDocObj) : '';
     const scopedDocObj = targetKey === 'mfg_web_store' ? scopeStoreDocForSession(rawDocObj, session) : rawDocObj;
     const shaped = (targetKey === 'mfg_web_store' && row && !storeUnreadable)
       ? await shapeMfgStoreRead(env.DB, request, session, body, rawDocObj, scopedDocObj, row)
@@ -13915,6 +13920,7 @@ export async function handleSync(request, env, session, body, _ctx) {
       updatedAt: String((row && row.updated_at) || (docObj && docObj.updatedAt) || '')
     };
     if (shaped) Object.assign(getResp, shaped.fields);
+    if (enforcedSyncFloor) getResp.minSyncShellVer = enforcedSyncFloor;
     if (shaped && shaped.delta) getResp.rowDelta = shaped.delta;
     if (!shaped || shaped.wantDocs) getResp.docs = { [targetKey]: docObj };
     if (storeUnreadable) getResp.storeUnreadable = true;

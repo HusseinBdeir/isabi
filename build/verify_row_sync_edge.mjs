@@ -354,8 +354,9 @@ console.log('\n[1. A device that does not ask gets what it got before]');
   ok('1a. the store is seeded through a build ticket, as a top-up does', seed.status === 200 && seed.json.ok === true, seed.json);
   const g = await W.legacy.read();
   const keys = Object.keys(g || {}).sort();
+  // + minSyncShellVer (2026-12-08): the floor the cloud enforces, beside the documents (an older page ignores it)
   ok('1b. an old-protocol read carries the same fields as before and the whole document',
-    sameList(keys, ['deltaSyncV1', 'docs', 'edge', 'etag', 'ok', 'updatedAt']) && g.docs[DOC_KEY].customRecords.sales_tickets.length === 300, keys);
+    sameList(keys, ['deltaSyncV1', 'docs', 'edge', 'etag', 'minSyncShellVer', 'ok', 'updatedAt']) && g.docs[DOC_KEY].customRecords.sales_tickets.length === 300, keys);
   const exLive = g.docs[DOC_KEY].customRecords.expenses.find(r => r.id === 'ex-live-trail');
   ok('1c. an old-protocol read still carries the edit history of a live entry', Array.isArray(exLive._pre_void_edits) && exLive._pre_void_edits.length === 1, exLive);
   const p = await W.legacy.patch({ customRecords: { sales_tickets: [{ id: 'st-wtc-legacy-add', company: 'WTC', date: '2026-11-26', customer: 'ZzCust L', total: 5, source: 'app' }] } });
@@ -1160,7 +1161,8 @@ console.log('\n[12. The index at the end]');
   ok('12a. stamps together and one live line per stored entry after everything above',
     m.doc_ts === await W.anchor() && W.idxLive().length === distinct, { doc_ts: m.doc_ts, ts: st.ts, live: W.idxLive().length, distinct });
   const legacyAfter = await W.legacy.read();
-  ok('12b. an old-protocol read still carries exactly the old fields', sameList(Object.keys(legacyAfter).sort(), ['deltaSyncV1', 'docs', 'edge', 'etag', 'ok', 'updatedAt']), Object.keys(legacyAfter));
+  // + minSyncShellVer (2026-12-08): the floor the cloud enforces, beside the documents (an older page ignores it)
+  ok('12b. an old-protocol read still carries exactly the old fields', sameList(Object.keys(legacyAfter).sort(), ['deltaSyncV1', 'docs', 'edge', 'etag', 'minSyncShellVer', 'ok', 'updatedAt']), Object.keys(legacyAfter));
 }
 
 console.log(`\nSummary: ${pass} passed, ${fail} failed`);
