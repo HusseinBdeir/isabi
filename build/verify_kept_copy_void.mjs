@@ -24,9 +24,11 @@ import {
   KEPT_APP_VOID_BY_EDGE,
   cleanDeviceUnsentHeld,
   effectiveMinSyncShellVer,
+  handleSync,
   keptCopyEntryForEdge,
   keptPairFactsDiffer
 } from '../functions/_lib/d1_store.js';
+import { DEPLOYED_SHELL_VER } from '../functions/_lib/deployed_shell.js';
 import { removedRowIds, SAVE_LOG_REMOVED_IDS_MAX } from '../functions/_lib/save_log.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -342,6 +344,151 @@ console.log('\n[save log]');
   const rem = removedRowIds(big, { customRecords: { fuel_intakes: [] } });
   ok('removedRowIds lists every removed id (the log keeps the first 40)', rem.length === 70 && SAVE_LOG_REMOVED_IDS_MAX === 40);
   ok('a table missing from the next document counts all its entries as removed', removedRowIds({ customRecords: { a: [{ id: 'x' }] } }, { customRecords: {} }).join() === 'a:x');
+}
+
+console.log('\n[server-side protection of active kept_for tombstones & dynamic minSyncShellVer]');
+{
+  const BT = await signEdgeSession({ sub: 'build', role: 'Owner', companies: 'ALL', email: 'build@example.test', build_ticket: true }, env);
+  const { ts } = await getDoc(OWNER);
+  // 1. Delta _deletedCrIds from a non-build_ticket seat cannot drop active kept_for tombstones (incl. expense_items)
+  let r = await api('sync', {
+    method: 'POST',
+    headers: as(SUP),
+    body: {
+      op: 'patch',
+      doc: 'mfg_web_store',
+      ifMatchUpdatedAt: ts,
+      patch: {
+        mfg_web_store: {
+          _deltaPatch: true,
+          minShellVer: effectiveMinSyncShellVer(),
+          _deletedCrIds: {
+            receipts: [WB.id],
+            expenses: ['ex_zzwb000008'],
+            expense_items: [WB_EXP_LINE.id]
+          }
+        }
+      }
+    }
+  });
+  const wbDelta = await storedRow('receipts', WB.id);
+  const expWbDelta = await storedRow('expenses', 'ex_zzwb000008');
+  const eiWbDelta = await storedRow('expense_items', WB_EXP_LINE.id);
+  ok('delta _deletedCrIds cannot delete active kept_for tombstones while paired app entries are live',
+    r.status === 200
+    && wbDelta && wbDelta.voided && wbDelta.kept_for === ENTRY.id
+    && expWbDelta && expWbDelta.voided && expWbDelta.kept_for === EXP.id
+    && eiWbDelta && eiWbDelta.voided && eiWbDelta.kept_for === EXP.id,
+    { st: r.status, wbDelta, expWbDelta, eiWbDelta });
+
+  // 2. Whole save omitting active kept_for tombstones & injecting forged _purgedOverrideIds preserves tombstones and rejects forged purges
+  r = await save(OWNER, (cr, nxt) => {
+    cr.receipts = cr.receipts.filter(x => x && x.id !== WB.id);
+    cr.expense_items = (cr.expense_items || []).filter(x => x && x.id !== WB_EXP_LINE.id);
+    nxt._purgedOverrideIds = (nxt._purgedOverrideIds || []).concat([`receipts:${WB.id}@2099-01-01T00:00:00.000Z`]);
+  });
+  const docAfterWhole = (await getDoc(OWNER)).doc;
+  const wbWhole = ((docAfterWhole.customRecords || {}).receipts || []).find(x => x && x.id === WB.id);
+  const eiWhole = ((docAfterWhole.customRecords || {}).expense_items || []).find(x => x && x.id === WB_EXP_LINE.id);
+  const hasForgedPurge = (docAfterWhole._purgedOverrideIds || []).some(s => String(s).startsWith(`receipts:${WB.id}`));
+  ok('whole save omission + forged _purgedOverrideIds preserves active kept_for tombstones',
+    r.status === 200 && wbWhole && wbWhole.voided && eiWhole && eiWhole.voided && !hasForgedPurge,
+    { st: r.status, wbWhole, eiWhole, purged: docAfterWhole._purgedOverrideIds });
+
+  // 3. Once paired app entry is voided (with reason), delta _deletedCrIds CAN delete its kept_for copy
+  r = await save(OWNER, cr => {
+    const e = cr.receipts.find(x => x && x.id === ENTRY.id);
+    e.voided = true;
+    e.voided_by = 'Owner Seat';
+    e.voided_at = '2026-12-01T10:00:00.000Z';
+    e.void_reason = 'Duplicate entry test';
+  });
+  ok('voiding paired app entry succeeds', r.status === 200, r);
+  const tsAfterVoid = (await getDoc(OWNER)).ts;
+  r = await api('sync', {
+    method: 'POST',
+    headers: as(SUP),
+    body: {
+      op: 'patch',
+      doc: 'mfg_web_store',
+      ifMatchUpdatedAt: tsAfterVoid,
+      patch: { mfg_web_store: { _deltaPatch: true, minShellVer: effectiveMinSyncShellVer(), _deletedCrIds: { receipts: [WB.id] } } }
+    }
+  });
+  const wbAfterVoid = await storedRow('receipts', WB.id);
+  ok('delta _deletedCrIds deletes kept_for copy once paired entry is voided', r.status === 200 && !wbAfterVoid, { st: r.status, wbAfterVoid });
+
+  // 4. build_ticket can remove an active kept_for tombstone & raise doc.minSyncShellVer up to DEPLOYED_SHELL_VER
+  const curState = await getDoc(OWNER);
+  const nextDocBt = JSON.parse(JSON.stringify(curState.doc));
+  nextDocBt.minSyncShellVer = DEPLOYED_SHELL_VER;
+  nextDocBt.customRecords.expense_items = (nextDocBt.customRecords.expense_items || []).filter(x => x && x.id !== WB_EXP_LINE.id);
+  delete nextDocBt.updatedAt;
+  const btBody = { op: 'patch', doc: 'mfg_web_store', ifMatchUpdatedAt: curState.ts, patch: { mfg_web_store: nextDocBt } };
+  const btResRaw = await handleSync(
+    new Request('https://example.test/app/api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(btBody) }),
+    env,
+    { sub: 'build', role: 'Owner', companies: 'ALL', email: 'build@example.test', build_ticket: true },
+    btBody
+  );
+  r = { status: btResRaw.status, json: await btResRaw.json().catch(() => null) };
+  const docBtAfter = (await getDoc(OWNER)).doc;
+  ok('build_ticket can update kept_for copies and raise doc.minSyncShellVer',
+    r.status === 200 && docBtAfter.minSyncShellVer === DEPLOYED_SHELL_VER
+    && !((docBtAfter.customRecords || {}).expense_items || []).some(x => x && x.id === WB_EXP_LINE.id),
+    { st: r.status, minSyncShellVer: docBtAfter.minSyncShellVer });
+
+  // Verify dynamic doc.minSyncShellVer 426 enforcement + non-build_ticket immutability + GET /api/device_unsent
+  const tsSyncFloor = (await getDoc(OWNER)).ts;
+  r = await api('sync', {
+    method: 'POST',
+    headers: Object.assign({}, as(OWNER), { 'X-ISABI-Shell': effectiveMinSyncShellVer() }),
+    body: { op: 'patch', doc: 'mfg_web_store', ifMatchUpdatedAt: tsSyncFloor, patch: { mfg_web_store: { _deltaPatch: true, minShellVer: effectiveMinSyncShellVer() } } }
+  });
+  ok('PATCH below doc.minSyncShellVer is refused with 426 shell_outdated',
+    r.status === 426 && r.json && r.json.code === 'shell_outdated' && r.json.minSyncShellVer === DEPLOYED_SHELL_VER, r);
+
+  r = await api('sync', {
+    method: 'POST',
+    headers: Object.assign({}, as(OWNER), { 'X-ISABI-Shell': DEPLOYED_SHELL_VER }),
+    body: { op: 'patch', doc: 'mfg_web_store', ifMatchUpdatedAt: tsSyncFloor, patch: { mfg_web_store: { _deltaPatch: true, minShellVer: DEPLOYED_SHELL_VER, minSyncShellVer: '19.6.1' } } }
+  });
+  const docPreserved = (await getDoc(OWNER)).doc;
+  ok('PATCH at DEPLOYED_SHELL_VER succeeds and preserves doc.minSyncShellVer (non-build_ticket cannot lower it)',
+    r.status === 200 && docPreserved.minSyncShellVer === DEPLOYED_SHELL_VER,
+    { st: r.status, minSyncShellVer: docPreserved.minSyncShellVer });
+
+  r = await api('device_unsent', { headers: Object.assign({}, as(OWNER), { 'X-ISABI-Shell': DEPLOYED_SHELL_VER }) });
+  ok('GET /api/device_unsent reports raised doc.minSyncShellVer',
+    r.status === 200 && r.json && r.json.minSyncShellVer === DEPLOYED_SHELL_VER, r);
+
+  // Finding 3 check: if parent kept_for copy is purged/absent in expenses, delta _deletedCrIds on expense_items IS allowed
+  const tsExpCheck = (await getDoc(OWNER)).ts;
+  const { doc: curBeforeParentPurge } = await getDoc(OWNER);
+  const btPurgeParent = Object.assign(JSON.parse(JSON.stringify(curBeforeParentPurge)), {
+    customRecords: Object.assign({}, curBeforeParentPurge.customRecords, {
+      expenses: (curBeforeParentPurge.customRecords.expenses || []).filter(x => x && x.id !== 'ex_zzwb000008'),
+      expense_items: (curBeforeParentPurge.customRecords.expense_items || []).concat([
+        copyOf(Object.assign({}, WB_EXP_LINE, { id: 'exi_zzorphan_child', voided_with_parent: 'ex_zzwb000008' }), EXP.id)
+      ])
+    })
+  });
+  delete btPurgeParent.updatedAt;
+  const btSetParent = await handleSync(
+    new Request('https://example.test/app/api/sync', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify({ op: 'patch', doc: 'mfg_web_store', ifMatchUpdatedAt: tsExpCheck, patch: { mfg_web_store: btPurgeParent } }) }),
+    env,
+    { sub: 'build', role: 'Owner', companies: 'ALL', email: 'build@example.test', build_ticket: true },
+    { op: 'patch', doc: 'mfg_web_store', ifMatchUpdatedAt: tsExpCheck, patch: { mfg_web_store: btPurgeParent } }
+  );
+  const tsAfterBtOrphan = (await getDoc(OWNER)).ts;
+  const delOrphanChild = await api('sync', {
+    method: 'POST',
+    headers: Object.assign({}, as(SUP), { 'X-ISABI-Shell': DEPLOYED_SHELL_VER }),
+    body: { op: 'patch', doc: 'mfg_web_store', ifMatchUpdatedAt: tsAfterBtOrphan, patch: { mfg_web_store: { _deltaPatch: true, minShellVer: DEPLOYED_SHELL_VER, _deletedCrIds: { expense_items: ['exi_zzorphan_child'] } } } }
+  });
+  ok('child expense_items kept_for without parent copy in expenses is not orphan-restored',
+    btSetParent.status === 200 && delOrphanChild.status === 200 && !(await storedRow('expense_items', 'exi_zzorphan_child')),
+    { btSt: btSetParent.status, delSt: delOrphanChild.status });
 }
 
 console.log(`\n${pass}/${pass + fail} passed`);
