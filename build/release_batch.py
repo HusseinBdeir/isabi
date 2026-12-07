@@ -347,6 +347,11 @@ DRIVE_BUSY_MAX = 30     # `drive` gives up after this many batches in a row that
 LEAD_RESULT_ENV = "ISABI_LEAD_RESULT_FILE"         # `drive` reads each batch's outcome from this file
 BATCH_LOG_ENV = "ISABI_RELEASE_BATCH_LOG"          # where `lead` keeps one line per batch (default ~/.theo/...)
 FULL_GATES_ENV = "ISABI_FULL_GATES"                # "1": force full 145-gate + desktop/mobile main suite even on scoped diffs
+SCOPED_FIRST_ENV = "ISABI_SCOPED_FIRST"            # "off": disable scoped-first micro-lanes; "1": enable on lead/take too
+_DRIVE_SCOPED_FIRST_ENV = "ISABI_DRIVE_SCOPED_FIRST"  # internal env handoff from drive() to _spawn_lead()
+MICRO_LANE_MAX_BATCH = 3                           # scoped-first micro-lanes ship 1..3 independent scoped entries at a time
+MICRO_LANE_MAX_BYPASS = 2                          # max shipped micro-batches that may overtake a waiting entry before FIFO wins
+MICRO_LANE_MAX_BYPASS_ENV = "ISABI_MICRO_LANE_MAX_BYPASS"
 POST_SWEEP_ENV = "ISABI_POST_SWEEP"                # "spawn"/"1": legacy self-spawn opt-in (default: host-idle scheduler in theo-hub)
 POST_SWEEP_DIR_ENV = "ISABI_POST_SWEEP_DIR"        # detached worktree & PID directory for post-deploy full sweep
 POST_SWEEP_STOP_ENV = "ISABI_POST_SWEEP_STOP_FILE" # stop-file path written by theo-hub when a release, quiet host, or battery interrupts
@@ -1392,6 +1397,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     joined_here = _local_json(cwd, JOINED_FILE)
     suspect = False
     carried_note = ""
+    carried_bypass_count = 0
+    carried_bypass_lock = ""
     for old in line:
         same = [k for k in parts if (old.get(k) or {}).get("branch") == parts[k]["branch"]]
         if not same:
@@ -1482,6 +1489,11 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                 carried_note = _validate_entry_log_anchors(summary, str(old.get("logNote") or ""), cwd=cwd, app=app, parts=parts)
             except BatchError:
                 carried_note = ""
+        if old.get("state") == "waiting":
+            old_bc = int(old.get("scopedBypassCount") or 0)
+            if old_bc > carried_bypass_count:
+                carried_bypass_count = old_bc
+                carried_bypass_lock = str(old.get("lastBypassLockId") or "")
         _delete_entry(cwd, old)  # an older entry for the same branch (left out, or other commits): replaced
     if no_ticket_err is not None:
         raise no_ticket_err
@@ -1509,6 +1521,10 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         entry["suspect"] = True
     if ticket:
         entry["ticket"] = ticket
+    if carried_bypass_count > 0:
+        entry["scopedBypassCount"] = carried_bypass_count
+        if carried_bypass_lock:
+            entry["lastBypassLockId"] = carried_bypass_lock
     entry["change"] = _change_record(kind_now)
     if windowed and not urgent:
         in_open, next_utc = beirut_release_window(now)
@@ -3487,8 +3503,312 @@ def _fetch_branches(repo: Path, branches: list[str]) -> None:
             _run(["fetch", "--no-tags", "--quiet", RL.REMOTE, spec], repo, check=False, timeout=180)
 
 
+
+def _scoped_first_enabled(*, explicit: bool | None = None, default: bool = False, full_gates: bool = False) -> bool:
+    """Whether scoped-first batch micro-lanes are active for this command."""
+    if (
+        full_gates
+        or not RS.fast_track_enabled()
+        or (os.environ.get(FULL_GATES_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+    ):
+        return False
+    if explicit is False:
+        return False
+    raw = (os.environ.get(SCOPED_FIRST_ENV) or "").strip().lower()
+    if raw in ("off", "0", "false", "no"):
+        return False
+    if explicit is True:
+        return True
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    drv = (os.environ.get(_DRIVE_SCOPED_FIRST_ENV) or "").strip().lower()
+    if drv == "1":
+        return True
+    if drv in ("0", "off", "false", "no"):
+        return False
+    return default
+
+
+def _micro_lane_max_bypass() -> int:
+    raw = os.environ.get(MICRO_LANE_MAX_BYPASS_ENV, "").strip()
+    if not raw:
+        return MICRO_LANE_MAX_BYPASS
+    try:
+        val = int(raw)
+    except ValueError:
+        raise BatchError(f"{MICRO_LANE_MAX_BYPASS_ENV} must be a whole number (0 or more), not {raw!r}") from None
+    if val < 0:
+        raise BatchError(f"{MICRO_LANE_MAX_BYPASS_ENV} must be 0 or more")
+    return val
+
+
+def _is_scoped_micro_candidate(
+    e: dict,
+    *,
+    solo_ids: set[str] | frozenset[str] = frozenset(),
+    flush_window: bool = False,
+    now: dt.datetime | None = None,
+) -> bool:
+    """Eligible to ride in a scoped-first micro-lane: waiting, unheld, non-suspect, non-solo, non-windowed, scoped ticket."""
+    if e.get("state") != "waiting":
+        return False
+    if _held(e) or e.get("suspect") or e.get("solo") or e.get("id") in solo_ids:
+        return False
+    if not (flush_window or (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1" or not is_window_held(e, now=now)):
+        return False
+    t = e.get("ticket")
+    return isinstance(t, dict) and not t.get("waived") and str(t.get("level") or "") == "scoped"
+
+
+def _entry_effective_diff_and_files(
+    cwd: Path,
+    app: Path,
+    entry: dict,
+    mains: dict[str, str],
+    *,
+    verify_scoped: bool = False,
+    known_release_gates: set[tuple[str, str, str]] | None = None,
+) -> tuple[bool, dict[str, frozenset[str]], frozenset[tuple[str, str]]]:
+    """Return `(ok, unreleased_commits_by_repo, effective_files)` using `merge-base(origin/main, sha)..sha`."""
+    repos = {"app": app, "site": cwd}
+    commits_by_repo: dict[str, frozenset[str]] = {"app": frozenset(), "site": frozenset()}
+    raw_by_repo: dict[str, list[tuple[str, str, bytes | None, bytes | None]]] = {"app": [], "site": []}
+    eff_files: set[tuple[str, str]] = set()
+
+    for kind, repo in repos.items():
+        sha = str((entry.get(kind) or {}).get("sha") or "")
+        if not sha:
+            continue
+        commits = _unreleased(repo, sha, mains[kind])
+        if commits is None:
+            return False, commits_by_repo, frozenset()
+        commits_by_repo[kind] = commits
+        if RL._in(repo, sha, mains[kind]):
+            continue
+        mb = _out(["merge-base", mains[kind], sha], repo, check=False).strip()
+        if not mb:
+            return False, commits_by_repo, frozenset()
+        ok_raw, raw_changes, _err = RS._git_raw_changes(repo, mb, sha)
+        if not ok_raw:
+            return False, commits_by_repo, frozenset()
+        raw_by_repo[kind] = raw_changes
+        for _status, rel, base_b, head_b in raw_changes:
+            rel_n = rel.replace("\\", "/").lstrip("/")
+            if kind == "site":
+                if rel_n == SITE_GENERATED_DIR or rel_n.startswith(f"{SITE_GENERATED_DIR}/") or rel_n == SITE_GENERATED_FILE:
+                    continue
+                eff_files.add(("site", rel_n))
+            else:
+                if rel_n in APP_STAMP_FILES:
+                    if (
+                        base_b is not None
+                        and head_b is not None
+                        and RS.restamp_bytes(base_b).replace(b"\r\n", b"\n")
+                        == RS.restamp_bytes(head_b).replace(b"\r\n", b"\n")
+                    ):
+                        continue
+                eff_files.add(("app", rel_n))
+
+    if ("app", I18N_DICT_FILE) in eff_files or ("app", I18N_OUT_FILE) in eff_files:
+        eff_files.add(("app", I18N_DICT_FILE))
+        eff_files.add(("app", I18N_OUT_FILE))
+
+    if verify_scoped:
+        if not raw_by_repo["app"] and not raw_by_repo["site"]:
+            return False, commits_by_repo, frozenset(eff_files)
+        cls = RS.classify_diff_blobs(
+            app_changes=raw_by_repo["app"],
+            site_changes=raw_by_repo["site"],
+            entry_gates=entry.get("gates") or (),
+            known_release_gates=known_release_gates,
+        )
+        if cls.get("tier") != "scoped":
+            return False, commits_by_repo, frozenset(eff_files)
+
+    return True, commits_by_repo, frozenset(eff_files)
+
+
+def _select_scoped_micro_lane(
+    cwd: Path,
+    app: Path,
+    line: list[dict],
+    fresh: list[dict],
+    *,
+    solo_ids: set[str] | frozenset[str] = frozenset(),
+    cap: int,
+    own_ids: set[str],
+    plan: dict,
+    flush_window: bool = False,
+) -> dict | None:
+    """Pick 1..MICRO_LANE_MAX_BATCH independent `scoped`-ticketed waiting entries when FIFO would mix or stall behind full items."""
+    fresh_non_solo = [e for e in fresh if e["id"] not in solo_ids]
+    raw_sync = _blob(cwd, f"{RL.REMOTE}/main:{SYNC_APP_FILE}")
+    sync_ft_ok = (
+        '"--scoped-fast-track"' in raw_sync.decode("utf-8", errors="replace")
+        if raw_sync is not None
+        else _sync_takes_scoped_fast_track(cwd)
+    )
+    if not sync_ft_ok or len(fresh) < 2 or len(fresh_non_solo) < 2:
+        return None
+    fresh_own = [e for e in fresh if e["id"] in own_ids]
+    if any(not _is_scoped_micro_candidate(e, solo_ids=solo_ids, flush_window=flush_window) for e in fresh_own):
+        return None
+    fifo_window = fresh_non_solo if cap <= 0 else fresh_non_solo[:cap]
+    if all(_is_scoped_micro_candidate(e, solo_ids=solo_ids, flush_window=flush_window) for e in fifo_window):
+        return None
+    if not any(_is_scoped_micro_candidate(e, solo_ids=solo_ids, flush_window=flush_window) for e in fresh):
+        return None
+
+    max_bypass = _micro_lane_max_bypass()
+    if any(_held(he) and int(he.get("scopedBypassCount") or 0) >= max_bypass for he in fresh):
+        return None
+
+    for kind, repo in (("app", app), ("site", cwd)):
+        _fetch_branches(repo, [(e.get(kind) or {}).get("branch", "") for e in fresh if (e.get(kind) or {}).get("sha")])
+
+    mains = _main_shas(cwd, app)
+    known_rel = _sync_gate_sets_for_join(cwd)[1]
+
+    blocked_commits: dict[str, set[str]] = {"app": set(), "site": set()}
+    fresh_ids = {e["id"] for e in fresh}
+    for x in line:
+        if x.get("state") == "left_out" or (x.get("state") == "waiting" and _is_stale(x) and x["id"] not in fresh_ids):
+            for kind, repo in (("app", app), ("site", cwd)):
+                sha = str((x.get(kind) or {}).get("sha") or "")
+                if sha:
+                    cset = _unreleased(repo, sha, mains[kind])
+                    if cset:
+                        blocked_commits[kind].update(cset)
+
+    micro_cap = min(MICRO_LANE_MAX_BATCH, cap) if cap > 0 else MICRO_LANE_MAX_BATCH
+    min_pair = _read_min_sync_shell_pair(cwd, app, site_rev=f"{RL.REMOTE}/main", app_rev=f"{RL.REMOTE}/main")
+    base_ver = shell_ver_of(_blob(app, f"{RL.REMOTE}/main:sw.js"))
+    shipped_cache: list[list[str] | None] = []
+
+    def _get_shipped() -> list[str] | None:
+        if not shipped_cache:
+            shipped_cache.append(SV.shipped_versions(cwd, f"{RL.REMOTE}/main"))
+        return shipped_cache[0]
+
+    def _would_advance_min_shell(cands: list[dict]) -> bool:
+        if not min_pair or not base_ver or not any((x.get("app") or {}).get("sha") for x in cands):
+            return False
+        d1_ver, srv_ver = min_pair
+        if d1_ver != srv_ver or not _RE_VERSION.match(d1_ver):
+            return False
+        prov = SV.highest(str((x.get("change") or {}).get("kind") or "") for x in cands if isinstance(x.get("change"), dict))
+        eff_ver = plan["asked"] or SV.bump(plan["floor"], _plan_kind(plan, prov))
+        try:
+            win = SV.min_shell_window(d1_ver, eff_ver, _get_shipped, max_lag=MAX_MIN_SHELL_LAG, target_lag=MIN_SHELL_TARGET_LAG)
+        except ValueError:
+            return True
+        return bool(win.get("advance"))
+
+    picked: list[dict] = []
+    picked_commits: dict[str, set[str]] = {"app": set(), "site": set()}
+    picked_files: set[tuple[str, str]] = set()
+    unpicked_ahead: list[tuple[int, dict]] = []
+    diff_cache: dict[str, tuple[bool, dict[str, frozenset[str]], frozenset[tuple[str, str]]]] = {}
+
+    for idx, cand in enumerate(fresh):
+        if len(picked) >= micro_cap:
+            break
+        if not _is_scoped_micro_candidate(cand, solo_ids=solo_ids, flush_window=flush_window):
+            unpicked_ahead.append((idx, cand))
+            continue
+
+        picked_ids_now = {e["id"] for e in picked}
+        # Reordered _held entries placed at the end of `fresh` remain chronologically ahead when he["id"] < cand["id"]
+        effective_ahead = [ae for _j, ae in unpicked_ahead] + [
+            he for j, he in enumerate(fresh)
+            if j > idx and he["id"] not in picked_ids_now and _held(he) and he["id"] < cand["id"]
+        ]
+
+        # Anti-starvation & --no-ticket waiver barrier across all entries ahead of cand
+        starved_or_waived = any(
+            (isinstance(ae.get("ticket"), dict) and bool(ae["ticket"].get("waived")))
+            or int(ae.get("scopedBypassCount") or 0) >= max_bypass
+            for ae in effective_ahead
+        )
+        if starved_or_waived:
+            break
+
+        ok_c, c_commits, c_files = _entry_effective_diff_and_files(
+            cwd, app, cand, mains, verify_scoped=True, known_release_gates=known_rel,
+        )
+        if not ok_c or any(c_commits[k] & blocked_commits[k] for k in ("app", "site")):
+            unpicked_ahead.append((idx, cand))
+            continue
+
+        # Intra-micro-batch zero commit/file overlap
+        if any(c_commits[k] & picked_commits[k] for k in ("app", "site")) or (c_files & picked_files):
+            unpicked_ahead.append((idx, cand))
+            continue
+
+        # Ahead-entry zero commit/file overlap + trailing/reordered entry zero commit overlap (fail closed if unreadable)
+        conflict_ahead = False
+        broken_ahead = False
+        ahead_touches_min_shell = False
+        effective_ahead_ids = {ae["id"] for ae in effective_ahead}
+        for ae in effective_ahead:
+            ae_id = ae["id"]
+            if ae_id not in diff_cache:
+                diff_cache[ae_id] = _entry_effective_diff_and_files(cwd, app, ae, mains, verify_scoped=False)
+            ok_a, a_commits, a_files = diff_cache[ae_id]
+            if not ok_a:
+                broken_ahead = True
+                break
+            if any(c_commits[k] & a_commits[k] for k in ("app", "site")) or (c_files & a_files):
+                conflict_ahead = True
+                break
+            if ("site", D1_STORE_FILE) in a_files or ("app", APP_SERVER_FILE) in a_files:
+                ahead_touches_min_shell = True
+        if broken_ahead:
+            break
+        if conflict_ahead:
+            unpicked_ahead.append((idx, cand))
+            continue
+
+        broken_other = False
+        conflict_other_commit = False
+        for j, other in enumerate(fresh):
+            oid = other["id"]
+            if j == idx or oid in picked_ids_now or oid in effective_ahead_ids:
+                continue
+            if oid not in diff_cache:
+                diff_cache[oid] = _entry_effective_diff_and_files(cwd, app, other, mains, verify_scoped=False)
+            ok_o, o_commits, _o_files = diff_cache[oid]
+            if not ok_o:
+                broken_other = True
+                break
+            if any(c_commits[k] & o_commits[k] for k in ("app", "site")):
+                conflict_other_commit = True
+                break
+        if broken_other:
+            break
+        if conflict_other_commit:
+            unpicked_ahead.append((idx, cand))
+            continue
+
+        if ahead_touches_min_shell and _would_advance_min_shell([*picked, cand]):
+            unpicked_ahead.append((idx, cand))
+            continue
+
+        picked.append(cand)
+        for k in ("app", "site"):
+            picked_commits[k].update(c_commits[k])
+        picked_files.update(c_files)
+
+    if not picked:
+        return None
+    if fresh_own and not (own_ids & {e["id"] for e in picked}):
+        return None
+    return {"cands": picked, "cap": micro_cap}
+
+
 def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int = RL.DEFAULT_TTL_MIN,
-         quiet: bool = False, max_changes: int | None = None, flush_window: bool = False) -> dict:
+         quiet: bool = False, max_changes: int | None = None, flush_window: bool = False,
+         scoped_first: bool | None = None) -> dict:
     """Lead a batch: take the release lock and merge the first changes waiting in the line, at most batch_cap() of
     them (see _pick_batch); the rest stay in line for the next batch. Raises RL.LockError (not a BatchError) when
     another session holds the lock."""
@@ -3499,6 +3819,7 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         raise BatchError(f"this PC runs on battery: no batch is taken (browser suites time out on battery). Take it on AC "
                          f"({BATTERY_HOLD_ENV}=off takes one anyway).")
     batch_cap(max_changes)  # a bad limit stops here; the limit itself is set under the lock, from the line as it is then
+    _micro_lane_max_bypass()
     app = app_root(cwd)
     old = _local_json(cwd, BATCH_FILE)
     if old:
@@ -3538,20 +3859,81 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         cap = batch_cap(max_changes, len(fresh))
         own_ids = set(_local_json(cwd, JOINED_FILE))
         plan = _version_plan(cwd, app, version)
+        _groups, solo_ids = _solo_group_ids(cwd, app, fresh)
         pool, solo, solo_notes = _solo_rule(cwd, app, fresh, own_ids)
-        # What entries are marked with, and what a change's own MIN_SYNC_SHELL_VER is checked against while it merges,
-        # until the merged changes set the level: the highest kind the pool declared or recorded at join (a breaking
-        # change that raises the floor to 20.0.0 must not be checked against 19.6.531). Settled in _assemble.
-        prov = SV.highest(str((e.get("change") or {}).get("kind") or "") for e in pool if isinstance(e.get("change"), dict))
-        ver = plan["asked"] or SV.bump(plan["floor"], _plan_kind(plan, prov))
-        batch = _assemble(cwd, app, lock, holder, pool, ver, cap=0 if solo else cap, own_ids=own_ids, plan=plan)
-        batch["notes"] += solo_notes
-        if solo:
-            batch["solo"] = True
-        if not solo and max_changes is None and not os.environ.get(MAX_BATCH_ENV, "").strip() and cap == MAX_BATCH_LONG != MAX_BATCH:
-            batch["notes"].append(f"the line is long ({len(fresh)} changes waiting, more than {LONG_LINE_OVER}): this batch "
-                                  f"takes up to {cap}, not {MAX_BATCH}")
-        batch["cap"] = cap
+        ml = None
+        if not solo and _scoped_first_enabled(explicit=scoped_first, default=False):
+            ml = _select_scoped_micro_lane(cwd, app, line, fresh, solo_ids=solo_ids, cap=cap, own_ids=own_ids, plan=plan, flush_window=flush_window)
+        if ml is not None:
+            ml_cands = ml["cands"]
+            prov = SV.highest(str((e.get("change") or {}).get("kind") or "") for e in ml_cands if isinstance(e.get("change"), dict))
+            ver = plan["asked"] or SV.bump(plan["floor"], _plan_kind(plan, prov))
+            batch = _assemble(cwd, app, lock, holder, ml_cands, ver, cap=len(ml_cands), own_ids=own_ids, plan=plan)
+            if batch["entries"] and (batch.get("scope") or {}).get("tier") == "scoped":
+                merged_ids = {e["id"] for e in batch["entries"]}
+                left_ids = {x["id"] for x in batch.get("left_out") or ()}
+                pos_in_fresh = {e["id"]: i for i, e in enumerate(fresh)}
+                max_merged_pos = max((pos_in_fresh[eid] for eid in merged_ids if eid in pos_in_fresh), default=-1)
+                max_merged_id = max(merged_ids, default="")
+                actual_bypassed = [
+                    e for i, e in enumerate(fresh)
+                    if (i < max_merged_pos or (_held(e) and e["id"] < max_merged_id))
+                    and e["id"] not in merged_ids
+                    and e["id"] not in left_ids
+                    and not (e["id"] in solo_ids and i >= max_merged_pos)
+                    and not _parts_on_main(cwd, e, fetch=False)
+                ]
+                batch["microLane"] = True
+                batch["bypassedIds"] = [e["id"] for e in actual_bypassed]
+                handled_ids = merged_ids | left_ids | {c["id"] for c in ml_cands}
+                batch["later"] = [{"id": e["id"], "holder": e.get("holder"), "summary": e.get("summary")} for e in pool if e["id"] not in handled_ids]
+                batch["cap"] = ml["cap"]
+                if actual_bypassed:
+                    batch["notes"].append(
+                        f"scoped-first micro-lane: flushed {len(batch['entries'])} independent scoped change(s) "
+                        f"(cap {ml['cap']}) ahead of {len(actual_bypassed)} waiting change(s)"
+                    )
+                else:
+                    batch["notes"].append(
+                        f"scoped-first micro-lane: isolated {len(batch['entries'])} front scoped change(s) "
+                        f"(cap {ml['cap']}) from trailing full change(s)"
+                    )
+            else:
+                prior_left = list(batch.get("left_out") or ())
+                _unmark(cwd, lock["lockId"])
+                _reset_batch_worktrees(cwd, _batch_branch(lock))
+                line = read_line(cwd)
+                fresh = _hold_pick(cwd, app, _waiting(line), flush_window=flush_window)
+                cap = batch_cap(max_changes, len(fresh))
+                pool, solo, solo_notes = _solo_rule(cwd, app, fresh, own_ids)
+                prov = SV.highest(str((e.get("change") or {}).get("kind") or "") for e in pool if isinstance(e.get("change"), dict))
+                ver = plan["asked"] or SV.bump(plan["floor"], _plan_kind(plan, prov))
+                batch = _assemble(cwd, app, lock, holder, pool, ver, cap=0 if solo else cap, own_ids=own_ids, plan=plan)
+                if prior_left:
+                    seen_left = {x["id"] for x in batch.get("left_out") or ()}
+                    batch["left_out"] = [x for x in prior_left if x["id"] not in seen_left] + list(batch.get("left_out") or ())
+                batch["notes"].append("scoped-first micro-lane fell back to normal FIFO batch (merged scope not scoped or empty)")
+                batch["notes"] += solo_notes
+                if solo:
+                    batch["solo"] = True
+                if not solo and max_changes is None and not os.environ.get(MAX_BATCH_ENV, "").strip() and cap == MAX_BATCH_LONG != MAX_BATCH:
+                    batch["notes"].append(f"the line is long ({len(fresh)} changes waiting, more than {LONG_LINE_OVER}): this batch "
+                                          f"takes up to {cap}, not {MAX_BATCH}")
+                batch["cap"] = cap
+        else:
+            # What entries are marked with, and what a change's own MIN_SYNC_SHELL_VER is checked against while it merges,
+            # until the merged changes set the level: the highest kind the pool declared or recorded at join (a breaking
+            # change that raises the floor to 20.0.0 must not be checked against 19.6.531). Settled in _assemble.
+            prov = SV.highest(str((e.get("change") or {}).get("kind") or "") for e in pool if isinstance(e.get("change"), dict))
+            ver = plan["asked"] or SV.bump(plan["floor"], _plan_kind(plan, prov))
+            batch = _assemble(cwd, app, lock, holder, pool, ver, cap=0 if solo else cap, own_ids=own_ids, plan=plan)
+            batch["notes"] += solo_notes
+            if solo:
+                batch["solo"] = True
+            if not solo and max_changes is None and not os.environ.get(MAX_BATCH_ENV, "").strip() and cap == MAX_BATCH_LONG != MAX_BATCH:
+                batch["notes"].append(f"the line is long ({len(fresh)} changes waiting, more than {LONG_LINE_OVER}): this batch "
+                                      f"takes up to {cap}, not {MAX_BATCH}")
+            batch["cap"] = cap
         if flush_window:
             batch["flushWindow"] = True
     except BaseException:
@@ -3678,6 +4060,10 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
     cap = batch_cap(None, len(_waiting(line))) if raw_cap is None else int(raw_cap)
     if batch.get("solo"):  # the batch of one --solo change takes nothing else, also after a drop
         cands, later, pick_notes = list(kept_cands), [], []
+    elif batch.get("microLane"):
+        cands = list(kept_cands)
+        later = [e for e in _waiting(line) if e["id"] not in keep and e["id"] != hit["id"]]
+        pick_notes = []
     else:
         cands, later, pick_notes = _refill_after_drop(cwd, app, line, kept_cands, cap,
                                                       flush_window=bool(batch.get("flushWindow")))
@@ -3700,6 +4086,14 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
         new["solo"] = True
     if batch.get("flushWindow"):
         new["flushWindow"] = True
+    if batch.get("microLane"):
+        new["microLane"] = True
+    if batch.get("bypassedIds") and new["entries"]:
+        new_eids = {e["id"] for e in new["entries"]}
+        max_new_id = max(new_eids)
+        rem_byp = [str(bid) for bid in batch["bypassedIds"] if str(bid) != hit["id"] and str(bid) not in new_eids and str(bid) < max_new_id]
+        if rem_byp:
+            new["bypassedIds"] = rem_byp
     new["left_out"] = [*batch.get("left_out", []), {"id": hit["id"], "holder": hit.get("holder"), "summary": hit.get("summary"),
                                                       "why": f"gates failed in the batch: {reason}"}, *new["left_out"]]
     if new["entries"] and all(_held(e) for e in new["entries"]):
@@ -3759,6 +4153,14 @@ def _peel(cwd: Path, entry_ids: list[str], *, probe: dict, quiet: bool = False) 
         new["cap"] = batch.get("cap")
         if batch.get("solo"):
             new["solo"] = True
+        if batch.get("microLane"):
+            new["microLane"] = True
+        if batch.get("bypassedIds") and new["entries"]:
+            new_eids = {e["id"] for e in new["entries"]}
+            max_new_id = max(new_eids)
+            rem_byp = [str(bid) for bid in batch["bypassedIds"] if str(bid) not in new_eids and str(bid) < max_new_id]
+            if rem_byp:
+                new["bypassedIds"] = rem_byp
         new["left_out"] = [*batch.get("left_out", []), *new["left_out"]]
         if new.get("base") != batch.get("base"):
             # A main moved while this batch was being judged: the smaller batch stands on other ground than the one
@@ -4210,9 +4612,36 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
                   "speedCheck": speed_check, "releaseScope": scope_tier}
         if post_sweep_doc is not None:
             fields["postDeploySweep"] = post_sweep_doc
+        if batch.get("microLane"):
+            fields["microLane"] = True
         if log_written:
             fields["releaseLogWritten"] = True
         _set_fields(cwd, eid, fields, only_if=lambda x: (x.get("batch") or {}).get("lockId") == batch["lockId"])
+    bypassed_ids = [str(bid) for bid in (batch.get("bypassedIds") or ()) if str(bid)]
+    if bypassed_ids:
+        lock_id = str(batch.get("lockId") or "")
+        for bid in bypassed_ids:
+            for _attempt in range(4):
+                try:
+                    cur = _find(read_line(cwd), bid)
+                except RL.LockError:
+                    break
+                if not cur or cur.get("state") != "waiting":
+                    break
+                if lock_id and cur.get("lastBypassLockId") == lock_id:
+                    break
+                next_count = int(cur.get("scopedBypassCount") or 0) + 1
+                try:
+                    updated = _update_entry(
+                        cwd,
+                        cur,
+                        scopedBypassCount=next_count,
+                        lastBypassLockId=lock_id,
+                    )
+                except RL.LockError:
+                    break
+                if updated is not None:
+                    break
     _prune(cwd, batch["lockId"])
     RL.release(cwd, quiet=True)
     _write_local_json(cwd, BATCH_FILE, None)
@@ -5857,7 +6286,7 @@ def _step_minutes(secs: dict, main_pair_wall_secs: float | None = None) -> str:
 
 def lead(cwd: Path = ISABI_ROOT, *, holder: str = "", version: str = "", max_changes: int | None = None,
          from_step: str = "", retries: int = 1, quiet: bool = False, flush_window: bool = False,
-         full_gates: bool = False) -> tuple[str, str]:
+         full_gates: bool = False, scoped_first: bool | None = None) -> tuple[str, str]:
     """Lead one batch from start to finish. Returns (state, message):
     SHIPPED  the batch is live, on both mains, its entries are marked and the lock is free
     NOTHING  no change to release (nothing waiting, or everything was left out or is live already)
@@ -5871,7 +6300,7 @@ def lead(cwd: Path = ISABI_ROOT, *, holder: str = "", version: str = "", max_cha
         pid_file = _lead_claim(cwd)
         state, msg = _lead(cwd, holder=holder, version=version, max_changes=max_changes, from_step=from_step,
                            retries=max(0, retries), quiet=quiet, result=result, flush_window=flush_window,
-                           full_gates=full_gates)
+                           full_gates=full_gates, scoped_first=scoped_first)
     except RL.LockError as exc:
         result.update({"state": "ERROR", "message": str(exc)})
         raise
@@ -5916,7 +6345,8 @@ def _lead_claim(cwd: Path) -> Path:
 
 
 def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from_step: str, retries: int, quiet: bool,
-          result: dict, flush_window: bool = False, full_gates: bool = False) -> tuple[str, str]:
+          result: dict, flush_window: bool = False, full_gates: bool = False,
+          scoped_first: bool | None = None) -> tuple[str, str]:
     def say(text: str) -> None:
         if not quiet:
             print(text, flush=True)
@@ -5940,7 +6370,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                                   "again on AC; the line waits for this PC or another one "
                                   f"({BATTERY_HOLD_ENV}=off takes one anyway).")
         try:
-            batch = take(cwd, holder=holder, version=version, max_changes=max_changes, quiet=quiet, flush_window=flush_window)
+            eff_sf_take = False if full_gates else scoped_first
+            batch = take(cwd, holder=holder, version=version, max_changes=max_changes, quiet=quiet,
+                         flush_window=flush_window, scoped_first=eff_sf_take)
         except BatchError:
             raise
         except RL.LockError as exc:
@@ -6067,7 +6499,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     say(f"[lead] batch {name}: {len(ids)} change{'s' if len(ids) != 1 else ''}, {len(units)} steps"
         + (f" ({len(st['done'])} done earlier)" if st["done"] else "") + f"; logs in {logs}")
     if eff_scope.get("tier") == "scoped" and _sync_takes_scoped_fast_track(cwd):
-        say(f"[lead] scope: scoped fast-track ({eff_scope.get('reason')})")
+        ml_note = " (micro-lane)" if batch.get("microLane") else ""
+        say(f"[lead] scope: scoped fast-track ({eff_scope.get('reason')}){ml_note}")
     if batch.get("levelWhy"):
         say(f"[lead] version level: {batch['levelWhy']}")
 
@@ -6368,6 +6801,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     rec = {"at": RL._iso(RL._now()), "version": shell, "holder": batch.get("holder"), "pc": socket.gethostname(),
            "changes": len(ids), "cap": batch.get("cap"), "leftOut": len(batch.get("left_out") or []),
            "releaseScope": str(eff_scope.get("tier") or "full"),
+           "microLane": bool(batch.get("microLane")), "bypassedFull": len(batch.get("bypassedIds") or []),
            "secs": st["secs"], "totalSecs": round(total, 1),
            "syncTiers": st.get("syncTiers") or {}, "gateSecsTop": st.get("gateSecsTop") or {},
            "startedAt": st.get("startedAt"), "byHand": st.get("byHand", "")}
@@ -6426,6 +6860,11 @@ def _spawn_lead(cwd: Path, *, holder: str, max_changes: int | None, retries: int
         argv += ["--max", str(max_changes)]
     if (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1":
         argv += ["--flush-window"]
+    drv_sf = (os.environ.get(_DRIVE_SCOPED_FIRST_ENV) or "").strip().lower()
+    if drv_sf == "1":
+        argv += ["--scoped-first"]
+    elif drv_sf in ("0", "off", "false", "no"):
+        argv += ["--no-scoped-first"]
     rc = subprocess.run(argv, cwd=str(cwd), env=dict(os.environ, **{LEAD_RESULT_ENV: str(out)}), stdin=subprocess.DEVNULL,
                         check=False).returncode
     try:
@@ -6997,7 +7436,7 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
 def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None, batches: int = 0,
           wait_s: int = DRIVE_WAIT_S, idle_s: int = 0, poll_s: int = POLL_S, stopped_sessions: bool = False,
           retries: int = 1, auto_drop: bool = False, quiet: bool = False, flush_window: bool = False,
-          full_gates: bool = False) -> tuple[str, str]:
+          full_gates: bool = False, scoped_first: bool | None = None) -> tuple[str, str]:
     """Lead batch after batch until the line is empty: the lock never sits free while changes wait. One driver session
     per line is enough; any other session still leads when its own turn comes (the lock decides). With `auto_drop=True`,
     a failure before the deploy leaves out only the change shown to cause it, and nobody when none is (_auto_recover),
@@ -7013,6 +7452,7 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
     if not holder:
         raise BatchError("--holder is needed (who drives the line)")
     batch_cap(max_changes)
+    _micro_lane_max_bypass()
     app = app_root(cwd)
     shipped: list[dict] = []
     nothing = busy = auto_drops = post_commit_reruns = 0
@@ -7158,6 +7598,9 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             continue
         prev_flush = os.environ.get(FLUSH_WINDOW_ENV)
         prev_full = os.environ.get(FULL_GATES_ENV)
+        prev_sf = os.environ.get(_DRIVE_SCOPED_FIRST_ENV)
+        eff_sf = _scoped_first_enabled(explicit=scoped_first, default=True, full_gates=full_gates)
+        os.environ[_DRIVE_SCOPED_FIRST_ENV] = "1" if eff_sf else "0"
         if flush_window:
             os.environ[FLUSH_WINDOW_ENV] = "1"
         if full_gates:
@@ -7165,6 +7608,10 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
         try:
             res = _spawn_lead(cwd, holder=holder, max_changes=max_changes, retries=retries)
         finally:
+            if prev_sf is None:
+                os.environ.pop(_DRIVE_SCOPED_FIRST_ENV, None)
+            else:
+                os.environ[_DRIVE_SCOPED_FIRST_ENV] = prev_sf
             if flush_window:
                 if prev_flush is None:
                     os.environ.pop(FLUSH_WINDOW_ENV, None)
@@ -7605,7 +8052,11 @@ def _print_status(st: dict) -> None:
             ver = e.get("shippedVersion")
             speed = e.get("speedCheck") if isinstance(e.get("speedCheck"), dict) else {}
             psweep = e.get("postDeploySweep") if isinstance(e.get("postDeploySweep"), dict) else {}
-            scope_tag = f" [scoped fast-track; sweep {psweep.get('state')}]" if (e.get("releaseScope") == "scoped" and psweep.get("state")) else ""
+            if e.get("releaseScope") == "scoped" and psweep.get("state"):
+                ml_part = ", micro-lane" if e.get("microLane") else ""
+                scope_tag = f" [scoped fast-track{ml_part}; sweep {psweep.get('state')}]"
+            else:
+                scope_tag = ""
             if e.get("stopwatchClaim"):
                 # Not a change: the THEO host service's own claim on a commit it times after a deploy (see done).
                 where = (f"SPEED CHECK of the live build{(' v' + ver) if ver else ''}: {speed.get('state') or '?'} "
@@ -7631,7 +8082,12 @@ def _print_status(st: dict) -> None:
                      "(place kept): " + _preflight_hint(e, e.get("gates") or [])
                      + (f" [its earlier ticket is void: a preflight failed {_void_text(void)}]" if void else ""))
         else:
+            t_doc = e.get("ticket") if isinstance(e.get("ticket"), dict) else {}
+            is_sc_w = (not t_doc.get("waived")) and str(t_doc.get("level") or "") == "scoped"
+            byp_n = int(e.get("scopedBypassCount") or 0)
             where = ("waiting" + (f" (its session is quiet: kept in line by {e['drivenBy']})" if e.get("drivenBy") else "")
+                     + (" [scoped]" if is_sc_w else "")
+                     + (f" [bypassed {byp_n}x]" if byp_n > 0 else "")
                      + (" (--solo: ships in a batch of its own)" if e.get("solo") else "")
                      + (f" [windowed until {e.get('windowAfter') or 'next Asia/Beirut window'}]" if is_window_held(e) else "")
                      + ((f" (HELD until {(e.get('hold') or {}).get('until')}: {(e.get('hold') or {}).get('label')} failed twice "
@@ -7671,6 +8127,15 @@ def _add_ship_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--urgent", action="store_true",
                    help="bypass windowed polish hold and release immediately")
     _add_change_arg(p)
+
+
+def _add_scoped_first_args(p: argparse.ArgumentParser, *, drive_default: bool = False) -> None:
+    sfx = " (default in drive)" if drive_default else ""
+    grp = p.add_mutually_exclusive_group()
+    grp.add_argument("--scoped-first", dest="scoped_first", action="store_true", default=None,
+                     help=f"flush independent scoped-ticketed changes in 1..3 change micro-lanes ahead of full entries{sfx}")
+    grp.add_argument("--no-scoped-first", dest="scoped_first", action="store_false",
+                     help="disable scoped-first micro-lanes and use strict FIFO ordering")
 
 
 def _add_change_arg(p: argparse.ArgumentParser) -> None:
@@ -7730,6 +8195,7 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--max", type=int, default=None, dest="max_changes", metavar="N",
                    help=f"at most N changes in the batch (default {MAX_BATCH}, or {MAX_BATCH_ENV}; 0 = no limit)")
     t.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
+    _add_scoped_first_args(t)
     d = sub.add_parser("drop", help="leader: leave a change out (its gate failed) and rebuild the batch")
     d.add_argument("entry")
     d.add_argument("--reason", required=True)
@@ -7753,6 +8219,7 @@ def main(argv: list[str] | None = None) -> int:
     ld.add_argument("--retries", type=int, default=1, help="run a failed gate again this many times (default 1)")
     ld.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     ld.add_argument("--full-gates", action="store_true", help="force full 145-gate + desktop/mobile main suite even on scoped diffs")
+    _add_scoped_first_args(ld)
     dv = sub.add_parser("drive", help="lead batch after batch until the line is empty (one driver session for the line); "
                                       "run it in the background")
     dv.add_argument("--holder", required=True)
@@ -7770,6 +8237,7 @@ def main(argv: list[str] | None = None) -> int:
                          "and a check that fails on main itself leaves nobody out")
     dv.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     dv.add_argument("--full-gates", action="store_true", help="force full 145-gate + desktop/mobile main suite even on scoped diffs")
+    _add_scoped_first_args(dv, drive_default=True)
     ps = sub.add_parser("post-sweep", help="run deferred full 145-gate + main suite backstop after scoped fast-track deploys")
     ps.add_argument("--if-idle", action="store_true", help="defer cleanly if the release line is active, Quiet Host is on, stop_file exists, or PC is on battery")
     ps.add_argument("--dry", "--dry-run", dest="dry", action="store_true", help="report pending scoped sweeps without running")
@@ -7842,7 +8310,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_keepalive(cwd, args.id, interval_s=max(1, args.interval))
         elif args.cmd == "take":
             batch = take(cwd, holder=args.holder, version=args.version, max_changes=args.max_changes,
-                         flush_window=args.flush_window)
+                         flush_window=args.flush_window, scoped_first=args.scoped_first)
             if batch["entries"]:
                 shell = batch.get("shell")
                 print(f"RESULT: LEADER: batch {('v' + shell) if shell else '(no shell change)'} with {len(batch['entries'])} change(s)"
@@ -7858,13 +8326,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "lead":
             state, msg = lead(cwd, holder=args.holder, version=args.version, max_changes=args.max_changes,
                               from_step=args.from_step, retries=args.retries, flush_window=args.flush_window,
-                              full_gates=args.full_gates)
+                              full_gates=args.full_gates, scoped_first=args.scoped_first)
             print(f"RESULT: {state}: {msg}")
             return {"SHIPPED": 0, "NOTHING": 0, "BUSY": 4, "BATTERY": 5}.get(state, 1)
         elif args.cmd == "drive":
             state, msg = drive(cwd, holder=args.holder, max_changes=args.max_changes, batches=args.batches, wait_s=args.wait,
                                idle_s=args.idle, stopped_sessions=args.stopped_sessions, retries=args.retries,
-                               auto_drop=args.auto_drop, flush_window=args.flush_window, full_gates=args.full_gates)
+                               auto_drop=args.auto_drop, flush_window=args.flush_window, full_gates=args.full_gates,
+                               scoped_first=args.scoped_first)
             print(f"RESULT: {state}: {msg}")
             return {"EMPTY": 0, "DONE": 0, "WAITING": 0}.get(state, 1)
         elif args.cmd == "post-sweep":
