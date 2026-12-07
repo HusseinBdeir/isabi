@@ -1048,3 +1048,33 @@ CREATE TABLE IF NOT EXISTS billing_bridge_tickets (
   created_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_billing_bridge_exp ON billing_bridge_tickets (expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS client_aggregator_mappings (
+  tenant_slug TEXT NOT NULL,
+  entity_key TEXT NOT NULL DEFAULT '*',
+  mapping_key TEXT NOT NULL,
+  platform_name TEXT NOT NULL DEFAULT '',
+  column_map_json TEXT NOT NULL DEFAULT '{}',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, entity_key, mapping_key)
+);
+CREATE INDEX IF NOT EXISTS idx_client_agg_mappings_tenant ON client_aggregator_mappings (tenant_slug, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS client_aggregator_statements (
+  id TEXT NOT NULL,
+  tenant_slug TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  period TEXT NOT NULL,
+  platform_key TEXT NOT NULL,
+  platform_name TEXT NOT NULL DEFAULT '',
+  currency TEXT NOT NULL DEFAULT '',
+  file_name TEXT NOT NULL DEFAULT '',
+  sha256 TEXT NOT NULL DEFAULT '',
+  rows_json TEXT NOT NULL DEFAULT '[]',
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  uploaded_by TEXT NOT NULL DEFAULT '',
+  uploaded_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (tenant_slug, id)
+);
+CREATE INDEX IF NOT EXISTS idx_client_agg_stmts_scope ON client_aggregator_statements (tenant_slug, entity_key, period DESC);

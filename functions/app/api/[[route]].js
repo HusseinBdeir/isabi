@@ -223,15 +223,18 @@ async function routeAppApi(context) {
   }
 
   const isClientWorkbookRoute = parts[0] === 'client' && String(parts[2] || '').toLowerCase() === 'workbook';
+  const isClientAggRoute = parts[0] === 'client' && String(parts[2] || '').toLowerCase() === 'aggregators';
   const bodyLimit = (subPath === '/map-places' || subPath === '/map-route' || subPath === '/map-usage' || subPath === '/resolve-map-link')
     ? 4096
     : (subPath === '/geo/gate-suggestions' || subPath === '/auth/totp'
       ? 16384
       : (isClientWorkbookRoute
         ? 8912896
-        : (subPath === '/auth/passkeys' || parts[0] === 'client'
-          ? 65536
-          : (session ? (subPath === '/sync' ? SYNC_MAX_BODY_BYTES : AUTHED_MAX_BODY_BYTES) : 6291456)))); // 6 MB pre-auth ceiling (covers 4 MB phone-scan page)
+        : (isClientAggRoute
+          ? 6291456
+          : (subPath === '/auth/passkeys' || parts[0] === 'client'
+            ? 65536
+            : (session ? (subPath === '/sync' ? SYNC_MAX_BODY_BYTES : AUTHED_MAX_BODY_BYTES) : 6291456))))); // 6 MB pre-auth ceiling (covers 4 MB phone-scan page)
   const { body, rawBytes, tooLarge, parseError, emptyBody } = await parseBodyWithSize(request, bodyLimit);
   if (tooLarge) {
     return jsonResponse({ ok: false, error: 'Request payload exceeds size limit.' }, 413);

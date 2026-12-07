@@ -468,6 +468,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_bazooka_phase3.mjs", "node"),  # Bazooka Phase 3 Store Network Map (Leaflet, 15 STORES_GEO, 3km trade-zone rings, 1-click pin fine-tuning, RBAC, EN/AR/FR, 390x844 mobile dock)
     ("isabi-app", "build/verify_bazooka_phase4.mjs", "node"),  # Bazooka Pre-Phase 4 + Phase 4 (Drop-In .xlsx Uploader 0.00 variance, 6 QSR Sentinels #01..#06, Turnaround Preset PDF Export Pack, RBAC, EN/AR/FR)
     ("isabi-app", "build/verify_bazooka_phase5.mjs", "node"),  # Bazooka Phase 5 (1.5/3/5 km catchment tiers, client seat/TOTP/WebAuthn MFA, 1-click .xlsx template, pre-apply MoM/sentinel delta preview)
+    ("isabi-app", "build/verify_bazooka_aggregators.mjs", "node"),  # Bazooka Client Portal Aggregator Statement & Payout Reconciliation Gate (contracts, 1-click column mapper, GL tie-out, 2-sheet dispute .xlsx, RBAC)
     ("isabi-app", "build/verify_billing_phase4.mjs", "node"),  # Owner Billing Studio & Client Portal Billing E2E, Smart Rail defaults, net fees, retainers, Stale-View WhatsApp, RBAC, AR RTL & FR
     ("isabi-app", "build/verify_double_tap_guards.mjs", "node"), # global touch-action zoom guard, pre-await save locks, and 450 ms two-tap Void arming dwell
     ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"), # Phase 1 Hospitality Unified #hsp_menu Studio, Modifier Groups, Omega Importer & pos_catalog_sync

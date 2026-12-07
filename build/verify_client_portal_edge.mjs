@@ -2,6 +2,7 @@
 // Verifies static zero-hardcoding rules, _middleware.js routing/security headers, and functions/app/api/[[route]].js
 // multi-tenant isolation, Owner-vs-Client JWT separation, entity scoping, presets CRUD, and ETag caching.
 // Zero network calls, zero Wrangler port contention, zero writes outside memory. Run: node build/verify_client_portal_edge.mjs
+import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -39,6 +40,7 @@ const bannedRe = new RegExp(
 const staticTargets = [
   ['isabi/functions/_lib/client_portal.js', path.join(ROOT, 'functions', '_lib', 'client_portal.js')],
   ['isabi/functions/_lib/client_workbook.js', path.join(ROOT, 'functions', '_lib', 'client_workbook.js')],
+  ['isabi/functions/_lib/client_aggregators.js', path.join(ROOT, 'functions', '_lib', 'client_aggregators.js')],
   ['isabi/functions/_middleware.js', path.join(ROOT, 'functions', '_middleware.js')],
   ['isabi/build/deploy_cloudflare.py', path.join(ROOT, 'build', 'deploy_cloudflare.py')],
 ];
@@ -159,7 +161,7 @@ function buildSyntheticSeed(slug, entA, entB, currA, currB) {
     currencyMeta: {
       USD: { code: 'USD', symbol: '$', decimals: 2, toUsd: 1.0, fromUsd: 1.0 },
       [currA]: { code: currA, symbol: currA, decimals: 2, toUsd: 2.0, fromUsd: 0.5 },
-      [currB]: { code: currB, symbol: currB, decimals: 2, toUsd: 0.5, fromUsd: 2.0 },
+      [currB]: { code: currB, symbol: currB, decimals: 3, toUsd: 0.5, fromUsd: 2.0 },
     },
     entities: [
       { key: `${slug}_group`, name: `${slug} Group`, country: 'ALL', defaultCurrency: 'USD', allowedCurrencies: ['USD', currA, currB] },
@@ -189,6 +191,10 @@ function buildSyntheticSeed(slug, entA, entB, currA, currB) {
     ],
     channelPnlSummaries: [
       { entity_key: entA, currency: currA, period: '2026-09', channel: 'Direct', sales: 600, store_ebitda: 150, company_net_profit: 100 },
+    ],
+    aggregatorContracts: [
+      { entity_key: entA, country: 'AA', currency: currA, platform_key: 'aggregator_a', platform: 'Aggregator A', contract_cap_pct: 20.0, baseline_rate_pct: 25.0, vat_on_fee_pct: 0.0 },
+      { entity_key: entB, country: 'BB', currency: currB, platform_key: 'aggregator_b', platform: 'Aggregator B', contract_cap_pct: 22.0, baseline_rate_pct: 26.0, vat_on_fee_pct: 15.0 },
     ],
     payrollRosters: [
       { entity_key: entA, currency: currA, period: '2026-09', total_headcount: 14, operations_bank: 200, operations_cash: 50, grand_total: 250, branches: [] },
@@ -1173,6 +1179,357 @@ check(
     && alphaBillDemo.status === 401,
   'Client GET /client/:tenantSlug/billing uses scoped client_portal bridge ticket, enforces cross-tenant 403 and Demo 401',
   `ok=${alphaBillOk.status}, cross=${alphaBillCross.status}, demo=${alphaBillDemo.status}, calls=${portalBillingCalls.length}`
+);
+
+// Client Portal /aggregators payout reconciliation, 1-click saved column mapper, ETag & RBAC isolation
+d1.db.prepare("UPDATE client_users SET status = 'Active' WHERE id IN ('cu_a_adm','cu_a_vw')").run();
+const admAggLogin = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'admin@alpha.test', pin: '4321' },
+});
+const admAggCk = extractCookie(admAggLogin.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const admMutHeaders = { Cookie: `${admAggCk.name}=${admAggCk.value}`, Origin: 'https://isabisystems.com' };
+const snapBeforeAgg = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${admAggCk.name}=${admAggCk.value}` },
+});
+const etagBeforeAgg = snapBeforeAgg.headers.get('ETag') || '';
+const stdAggCsv = [
+  'Period,Platform,Store,Gross Sales,Base Commission,Promo Co-Funding,Net Payout',
+  '2026-09,Aggregator A,North Plaza,1000,250,40,690',
+].join('\n');
+const stdAggB64 = Buffer.from(stdAggCsv, 'utf8').toString('base64');
+const aggDry1 = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'std_agg.csv', fileBase64: stdAggB64, dryRun: true },
+  headers: admMutHeaders,
+});
+const aggApply1 = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'std_agg.csv', fileBase64: stdAggB64, dryRun: false },
+  headers: admMutHeaders,
+});
+const snapAfterAgg = await callApi('client/tenant_alpha/snapshot', {
+  headers: { Cookie: `${admAggCk.name}=${admAggCk.value}` },
+});
+const etagAfterAgg = snapAfterAgg.headers.get('ETag') || '';
+const b1 = aggDry1.json?.batches?.[0]?.summary || {};
+check(
+  aggDry1.status === 200
+    && aggDry1.json?.needsMapping === false
+    && b1.commissionOvercharge === 50
+    && b1.unexplainedShortfall === 20
+    && b1.recoverableClaim === 70
+    && aggApply1.status === 200
+    && (aggApply1.json?.statements || []).length === 1
+    && etagAfterAgg !== etagBeforeAgg
+    && (snapAfterAgg.json?.aggregatorStatements || []).length === 1,
+  'Aggregator statement CSV calculates cap overcharge (50) + unexplained shortfall (20) = 70, saves D1 batch, and advances ETag',
+  JSON.stringify({ dry: aggDry1.status, b1, apply: aggApply1.status, etagDiff: etagAfterAgg !== etagBeforeAgg, cnt: (snapAfterAgg.json?.aggregatorStatements || []).length })
+);
+
+// Replace protection (409 without replaceExisting, warning in dryRun, 200 with replaceExisting) + 2,000-row >=100KB payload + semicolon decimals + reversal + stray quotes
+const updatedStdCsv = [
+  'Period,Platform,Store,Gross Sales,Base Commission,Promo Co-Funding,Net Payout',
+  '2026-09,Aggregator A,North Plaza,1200,260,40,900',
+].join('\n');
+const updatedStdB64 = Buffer.from(updatedStdCsv, 'utf8').toString('base64');
+const replaceDry = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'std_agg_v2.csv', fileBase64: updatedStdB64, dryRun: true },
+  headers: admMutHeaders,
+});
+const replaceConflict409 = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'std_agg_v2.csv', fileBase64: updatedStdB64, dryRun: false },
+  headers: admMutHeaders,
+});
+const replaceOk200 = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'std_agg_v2.csv', fileBase64: updatedStdB64, replaceExisting: true, dryRun: false },
+  headers: admMutHeaders,
+});
+check(
+  replaceDry.status === 200 && replaceDry.json?.willReplace === true && (replaceDry.json?.conflicts || []).length === 1
+    && replaceConflict409.status === 409 && replaceConflict409.json?.code === 'replace_required'
+    && replaceOk200.status === 200,
+  'Second statement for same entity/period/platform flags conflict on dryRun, blocks silent overwrite with 409 replace_required, and succeeds with replaceExisting: true',
+  JSON.stringify({ dryWill: replaceDry.json?.willReplace, c409: replaceConflict409.status, code: replaceConflict409.json?.code, ok200: replaceOk200.status })
+);
+
+const semiRevCsv = [
+  'Period;Platform;Store;Notes;Gross Sales;Base Commission;Net Payout',
+  '2026-09;Aggregator B;South Harbor;12" Kiosk Order;1000,50;250,25;750,25',
+  '2026-09;Aggregator B;South Harbor;Reversal Credit;0;-25,00;25,00',
+].join('\n');
+const semiRevRes = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'semi_fr.csv', fileBase64: Buffer.from(semiRevCsv, 'utf8').toString('base64'), dryRun: true },
+  headers: admMutHeaders,
+});
+const semiSum = semiRevRes.json?.batches?.[0]?.summary || {};
+check(
+  semiRevRes.status === 200
+    && semiSum.grossSales === 1000.5
+    && semiSum.baseCommission === 225.25
+    && semiSum.netPayout === 775.25
+    && semiRevRes.json?.summary?.parsedLineCount === 2,
+  'Semicolon CSV parses decimal commas (1000,50 -> 1000.5), ignores unquoted stray quote, and nets reversal credit (-25)',
+  JSON.stringify({ st: semiRevRes.status, semiSum, lines: semiRevRes.json?.summary?.parsedLineCount })
+);
+
+const bigRows = ['Period,Platform,Store,OrderRef,Gross Sales,Base Commission,Net Payout'];
+for (let i = 0; i < 2000; i += 1) {
+  bigRows.push(`2026-08,Aggregator A,North Plaza,ORD-${String(i + 1).padStart(6, '0')}-DETAIL-REF,10,2,8`);
+}
+const bigCsv = bigRows.join('\n');
+const bigRes = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'big_2000.csv', fileBase64: Buffer.from(bigCsv, 'utf8').toString('base64'), dryRun: true },
+  headers: admMutHeaders,
+});
+check(
+  Buffer.byteLength(bigCsv, 'utf8') >= 100000
+    && bigRes.status === 200
+    && bigRes.json?.summary?.parsedLineCount === 2000,
+  'Router accepts >=100 KB (2,000-row) aggregator statement upload (not capped by 64 KB branch)',
+  JSON.stringify({ rawBytes: Buffer.byteLength(bigCsv, 'utf8'), st: bigRes.status, lines: bigRes.json?.summary?.parsedLineCount })
+);
+
+const customAggCsv = [
+  'loc_code,mth,gmv_val,fee_cut',
+  'North Plaza,2026-09,500,110',
+].join('\n');
+const customAggB64 = Buffer.from(customAggCsv, 'utf8').toString('base64');
+const aggNeedMap = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'custom_partner.csv', fileBase64: customAggB64, dryRun: true },
+  headers: admMutHeaders,
+});
+const aggApplyMapped = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: {
+    fileName: 'custom_partner.csv',
+    fileBase64: customAggB64,
+    defaultPlatform: 'Partner X',
+    saveMapping: true,
+    columnMap: { store: 'loc_code', period: 'mth', gross_sales: 'gmv_val', base_commission: 'fee_cut' },
+    dryRun: false,
+  },
+  headers: admMutHeaders,
+});
+const aggAutoMapped2 = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: {
+    fileName: 'custom_partner_2.csv',
+    fileBase64: customAggB64,
+    defaultPlatform: 'Partner X',
+    columnMap: null,
+    dryRun: true,
+  },
+  headers: admMutHeaders,
+});
+check(
+  aggNeedMap.status === 200
+    && aggNeedMap.json?.needsMapping === true
+    && aggApplyMapped.status === 200
+    && (aggApplyMapped.json?.mappings || []).length >= 1
+    && aggAutoMapped2.status === 200
+    && aggAutoMapped2.json?.needsMapping === false
+    && (aggAutoMapped2.json?.batches || []).length === 1,
+  'Unfamiliar aggregator headers prompt column mapping once, persist mapping in D1, and auto-map future uploads',
+  JSON.stringify({ need: aggNeedMap.json?.needsMapping, mCnt: (aggApplyMapped.json?.mappings || []).length, auto2: aggAutoMapped2.json?.needsMapping })
+);
+
+const vwLoginAgg = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'viewer@alpha.test', pin: '4321' },
+  headers: { 'CF-Connecting-IP': '10.20.30.99' },
+});
+const vwAggCk = extractCookie(vwLoginAgg.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const vwAggPost = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'std_agg.csv', fileBase64: stdAggB64, dryRun: true },
+  headers: { Cookie: `${vwAggCk.name}=${vwAggCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const vwAggDel = await callApi('client/tenant_alpha/aggregators?id=alpha_north::2026-09::aggregator_a', {
+  method: 'DELETE',
+  headers: { Cookie: `${vwAggCk.name}=${vwAggCk.value}`, Origin: 'https://isabisystems.com' },
+});
+const southCsv = [
+  'Period,Platform,Store,Gross Sales,Base Commission',
+  '2026-09,Aggregator B,South Harbor,800,200',
+].join('\n');
+const southB64 = Buffer.from(southCsv, 'utf8').toString('base64');
+const scopedPostSouth = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'south.csv', fileBase64: southB64, dryRun: true },
+  headers: { Cookie: `${leadCk1.name}=${leadCk1.value}`, Origin: 'https://isabisystems.com' },
+});
+const scopedDelAll = await callApi('client/tenant_alpha/aggregators?all=1', {
+  method: 'DELETE',
+  headers: { Cookie: `${leadCk1.name}=${leadCk1.value}`, Origin: 'https://isabisystems.com' },
+});
+const scopedGet = await callApi('client/tenant_alpha/aggregators', {
+  headers: { Cookie: `${leadCk1.name}=${leadCk1.value}` },
+});
+const crossTenantAgg = await callApi('client/tenant_beta/aggregators', {
+  headers: { Cookie: `isabi_client_sess=${admAggCk.value}` },
+});
+const demoAgg = await callApi('client/tenant_alpha/aggregators', {
+  headers: { Cookie: `${admAggCk.name}=${admAggCk.value}`, 'X-ISABI-Demo': '1' },
+});
+const delAgg1 = await callApi('client/tenant_alpha/aggregators?id=alpha_north::2026-09::aggregator_a', {
+  method: 'DELETE',
+  headers: admMutHeaders,
+});
+check(
+  vwAggPost.status === 403
+    && vwAggDel.status === 403
+    && scopedPostSouth.status === 403
+    && scopedDelAll.status === 403
+    && scopedGet.status === 200
+    && (scopedGet.json?.statements || []).every(s => s.entity_key === 'alpha_north')
+    && crossTenantAgg.status === 403
+    && demoAgg.status === 401
+    && delAgg1.status === 200
+    && !(delAgg1.json?.statements || []).some(s => s.id === 'alpha_north::2026-09::aggregator_a'),
+  'Aggregator endpoints enforce Viewer 403, scoped entity 403, cross-tenant 403, Demo 401, and single-batch DELETE',
+  JSON.stringify({ vwPost: vwAggPost.status, vwDel: vwAggDel.status, scSouth: scopedPostSouth.status, scAll: scopedDelAll.status, cross: crossTenantAgg.status, demo: demoAgg.status, del: delAgg1.status })
+);
+
+const semi3DecCsv = [
+  'Period;Platform;Store;Gross Sales;Base Commission;Net Payout',
+  '2026-09;Aggregator B;South Harbor;4000,000;850,750;3149,250',
+].join('\n');
+const semi3DecRes = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'semi_3dec.csv', fileBase64: Buffer.from(semi3DecCsv, 'utf8').toString('base64'), dryRun: true },
+  headers: admMutHeaders,
+});
+const semi3Sum = semi3DecRes.json?.batches?.[0]?.summary || {};
+
+const tplBlankSubCsv = [
+  'Entity Key,Period,Platform,Site ID,Store,Orders,Gross Sales,Base Commission,Promo Co-Funding,CPC / Ads,Refunds & Penalties,VAT on Fees,Other Fees,Net Payout',
+  'alpha_north,2026-09,Aggregator A,tenant_alpha_s1,North Plaza,100,1000,200,0,-1.1368683772161603E-13,0,0,0,',
+  'alpha_north,2026-09,Aggregator A,tenant_alpha_s1,North Plaza Subtotal,100,1000,200,0,0,0,0,0,',
+  'alpha_south,2026-09,Aggregator B,tenant_alpha_s2,South Harbor,0,0,0,0,0,0,0,0,',
+].join('\n');
+const tplBlankSubRes = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'tpl_roundtrip.csv', fileBase64: Buffer.from(tplBlankSubCsv, 'utf8').toString('base64'), dryRun: true },
+  headers: admMutHeaders,
+});
+const tplSum = tplBlankSubRes.json?.batches?.[0]?.summary || {};
+
+const multiWk1 = 'Period,Platform,Store,Gross Sales,Base Commission,Net Payout\n2026-09,Aggregator A,North Plaza,1000,200,800';
+const multiWk2 = 'Period,Platform,Store,Gross Sales,Base Commission,Net Payout\n2026-09,Aggregator A,North Plaza,500,150,';
+const multiFilesRes = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: {
+    files: [
+      { fileName: 'wk1.csv', fileBase64: Buffer.from(multiWk1, 'utf8').toString('base64') },
+      { fileName: 'wk2.csv', fileBase64: Buffer.from(multiWk2, 'utf8').toString('base64') },
+    ],
+    dryRun: true,
+  },
+  headers: admMutHeaders,
+});
+
+// Legacy client_workbooks snapshot lacking aggregatorContracts still injects contracts from seed
+const seedAlpha = JSON.parse(JSON.stringify(buildSyntheticSeed('tenant_alpha', 'alpha_north', 'alpha_south', 'ALP', 'BET')));
+const legacySnap = { ...seedAlpha };
+delete legacySnap.aggregatorContracts;
+await r2.put('clients/tenant_alpha/legacy.json', JSON.stringify(legacySnap));
+d1.db.prepare(
+  `INSERT OR REPLACE INTO client_workbooks (tenant_slug, file_name, r2_snapshot_key, r2_xlsx_key, snapshot_json, sha256, row_counts_json, as_of, uploaded_by, uploaded_at)
+   VALUES ('tenant_alpha', 'legacy.xlsx', 'clients/tenant_alpha/legacy.json', 'k/legacy.xlsx', ?, 'sha_leg', '{}', '2026-10-31', 'admin@alpha.test', '2026-10-31T00:00:00Z')`
+).run(JSON.stringify(legacySnap));
+const legacySnapRes = await callApi('client/tenant_alpha/snapshot', { headers: { Cookie: `${admAggCk.name}=${admAggCk.value}` } });
+d1.db.prepare("DELETE FROM client_workbooks WHERE tenant_slug = 'tenant_alpha'").run();
+
+// Cross-runtime Edge vs server.py parity check
+const canon = (obj) => JSON.stringify(obj && typeof obj === 'object' && !Array.isArray(obj) ? Object.fromEntries(Object.keys(obj).sort().map(k => [k, obj[k]])) : obj);
+let pyParityOk = true;
+let pyParityDetail = 'skipped (APP_SRC missing)';
+if (APP_SRC && fs.existsSync(path.join(APP_SRC, 'server.py'))) {
+  const pyBin = ['C:\\Users\\hbdei\\.local\\python312\\python.exe', 'C:\\Python314\\python.exe', 'python'].find(p => p === 'python' || fs.existsSync(p));
+  const pyOut = execFileSync(pyBin, ['-c', `
+import base64, json, sys
+sys.path.insert(0, r'${APP_SRC}')
+import server as S
+h = S.MfgHandler.__new__(S.MfgHandler)
+doc = json.loads(sys.argv[1])
+raw = base64.b64decode(sys.argv[2])
+res = h._parse_and_reconcile_client_aggregator_statement('semi_fr.csv', raw, doc, ['*'], [], dry_run=True)
+print(json.dumps({"summary": res["batches"][0]["summary"], "entities": res["summary"]["entities"]}, sort_keys=True))
+`, JSON.stringify(seedAlpha), Buffer.from(semiRevCsv, 'utf8').toString('base64')], { encoding: 'utf8' });
+  const pyObj = JSON.parse(pyOut);
+  const edgeObj = { summary: semiRevRes.json?.batches?.[0]?.summary, entities: semiRevRes.json?.summary?.entities };
+  pyParityOk = canon(pyObj.summary) === canon(edgeObj.summary)
+    && JSON.stringify(pyObj.entities) === JSON.stringify(edgeObj.entities);
+  pyParityDetail = JSON.stringify({ py: pyObj.summary, edge: edgeObj.summary });
+}
+
+check(
+  semi3DecRes.status === 200 && semi3Sum.grossSales === 4000 && semi3Sum.baseCommission === 850.75
+    && tplBlankSubRes.status === 200 && tplBlankSubRes.json?.summary?.statementCount === 1 && tplSum.grossSales === 1000 && tplSum.unexplainedShortfall === 0
+    && multiFilesRes.status === 200 && multiFilesRes.json?.batches?.[0]?.summary?.grossSales === 1500 && multiFilesRes.json?.batches?.[0]?.summary?.unexplainedShortfall === 0
+    && (legacySnapRes.json?.snapshot?.aggregatorContracts || []).length === 2
+    && pyParityOk,
+  '3-decimal semicolon CSV, blank-template + subtotal + sci-notation guard, multi-file merge, legacy workbook contract injection, & Edge/server.py parity pass',
+  JSON.stringify({ s3: semi3Sum, tpl: tplSum, multi: multiFilesRes.json?.batches?.[0]?.summary, legC: (legacySnapRes.json?.snapshot?.aggregatorContracts || []).length, pyParityDetail })
+);
+
+// Multi-tab .xlsx statement upload (ReadMe ignored, Payouts selected) + blank-net reversal credit sign parity
+const xlsxAggB64 = buildTestXlsxBase64({
+  ReadMe: [['Info'], ['Ignore this tab']],
+  Payouts: [
+    ['Period', 'Platform', 'Store', 'Gross Sales', 'Base Commission', 'Net Payout'],
+    ['2026-09', 'Aggregator A', 'North Plaza', 1000, -230, 770],
+    ['2026-09', 'Aggregator A', 'North Plaza', -100, 23, ''],
+  ],
+});
+const xlsxAggDry = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'payouts_sep.xlsx', fileBase64: xlsxAggB64, dryRun: true },
+  headers: admMutHeaders,
+});
+const xlsxAggCommit = await callApi('client/tenant_alpha/aggregators', {
+  method: 'POST',
+  body: { fileName: 'payouts_sep.xlsx', fileBase64: xlsxAggB64, replaceExisting: true, dryRun: false },
+  headers: admMutHeaders,
+});
+const xlsxSum = xlsxAggDry.json?.batches?.[0]?.summary || {};
+let xlsxPyOk = true;
+if (APP_SRC && fs.existsSync(path.join(APP_SRC, 'server.py'))) {
+  const pyBin = ['C:\\Users\\hbdei\\.local\\python312\\python.exe', 'C:\\Python314\\python.exe', 'python'].find(p => p === 'python' || fs.existsSync(p));
+  const pyOutX = execFileSync(pyBin, ['-c', `
+import base64, json, sys
+sys.path.insert(0, r'${APP_SRC}')
+import server as S
+h = S.MfgHandler.__new__(S.MfgHandler)
+doc = json.loads(sys.argv[1])
+raw = base64.b64decode(sys.argv[2])
+res = h._parse_and_reconcile_client_aggregator_statement('payouts_sep.xlsx', raw, doc, ['*'], [], dry_run=True)
+print(json.dumps({"selectedSheet": res.get("selectedSheet"), "summary": res["batches"][0]["summary"], "entities": res["summary"]["entities"]}, sort_keys=True))
+`, JSON.stringify(seedAlpha), xlsxAggB64], { encoding: 'utf8' });
+  const pyXObj = JSON.parse(pyOutX);
+  xlsxPyOk = pyXObj.selectedSheet === 'Payouts'
+    && canon(pyXObj.summary) === canon(xlsxSum)
+    && JSON.stringify(pyXObj.entities) === JSON.stringify(xlsxAggDry.json?.summary?.entities);
+}
+check(
+  xlsxAggDry.status === 200
+    && xlsxAggDry.json?.selectedSheet === 'Payouts'
+    && (xlsxAggDry.json?.batches || []).length === 1
+    && xlsxSum.grossSales === 900
+    && xlsxSum.baseCommission === 207
+    && xlsxSum.netPayout === 693
+    && xlsxSum.unexplainedShortfall === 0
+    && xlsxAggCommit.status === 200
+    && xlsxPyOk,
+  'Multi-tab .xlsx upload (skipping ReadMe), negative-fee reversal with blank net_payout (0 gap), & Edge/server.py .xlsx parity pass',
+  JSON.stringify({ st: xlsxAggDry.status, sh: xlsxAggDry.json?.selectedSheet, xlsxSum, cSt: xlsxAggCommit.status, xlsxPyOk })
 );
 
 console.log(`\nverify_client_portal_edge: ${passed} passed, ${failed} failed`);
