@@ -85,7 +85,7 @@ try:
     ok("kiosk_totp is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp" in schema_cols and "kiosk_totp" in RUNTIME)
     ok("kiosk_totp_audit is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp_audit" in schema_cols and "kiosk_totp_audit" in RUNTIME)
     ok("statutory_filing_seals is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "statutory_filing_seals" in schema_cols and "statutory_filing_seals" in RUNTIME)
-    client_tables = ("client_tenants", "client_users", "client_sessions", "client_presets", "client_store_pins", "client_invoices", "client_payments", "client_payment_events", "client_workbooks", "client_user_totp", "client_user_passkeys", "client_auth_challenges")
+    client_tables = ("client_tenants", "client_users", "client_sessions", "client_presets", "client_store_pins", "client_invoices", "client_payments", "client_payment_events", "client_retainer_schedules", "billing_bridge_tickets", "client_workbooks", "client_user_totp", "client_user_passkeys", "client_auth_challenges")
     for ct in client_tables:
         ok(f"{ct} is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", ct in schema_cols and ct in RUNTIME)
     ok("release_data_only.EDGE_OWNED covers all EDGE_RUNTIME_TABLES incl. geo, passkey, totp, statutory seal & client portal tables", set(rdo.EDGE_OWNED) >= set(eds.EDGE_RUNTIME_TABLES) and {"geo_audit_log", "geo_gate_suggestions", "user_passkeys", "passkey_challenges", "user_totp", "user_totp_push", "user_totp_challenges", "user_totp_push_nonces", "kiosk_totp", "kiosk_totp_audit", "statutory_filing_seals", *client_tables} <= set(rdo.EDGE_OWNED))
@@ -112,6 +112,8 @@ try:
     conn.execute("CREATE TABLE client_invoices (id TEXT PRIMARY KEY, invoice_number TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'sent')")
     conn.execute("CREATE TABLE client_payments (id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending_verification')")
     conn.execute("CREATE TABLE client_payment_events (id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL, event_type TEXT NOT NULL)")
+    conn.execute("CREATE TABLE client_retainer_schedules (id TEXT PRIMARY KEY, tenant_slug TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active')")
+    conn.execute("CREATE TABLE billing_bridge_tickets (ticket_hash TEXT PRIMARY KEY, actor TEXT NOT NULL DEFAULT 'platform_owner', target_path TEXT NOT NULL DEFAULT '')")
     conn.execute("CREATE TABLE client_workbooks (tenant_slug TEXT PRIMARY KEY, file_name TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL DEFAULT '')")
     conn.execute("CREATE TABLE client_user_totp (tenant_slug TEXT NOT NULL, user_id TEXT NOT NULL, secret_enc TEXT NOT NULL DEFAULT '', PRIMARY KEY (tenant_slug, user_id))")
     conn.execute("CREATE TABLE client_user_passkeys (id TEXT PRIMARY KEY, tenant_slug TEXT NOT NULL, user_id TEXT NOT NULL, credential_id TEXT NOT NULL)")
@@ -155,7 +157,7 @@ try:
 
     man = tmp / "manifest.json"
     prev = dict(meta["row_hashes"])
-    for t, pk in (("override_audit", "ova-live-1"), ("override_requests", "ovr-live-1"), ("saved_views", "sv-live-1"), ("geo_audit_log", "ga-live-1"), ("geo_gate_suggestions", "gs-live-1"), ("push_subscriptions", "ps-live-1"), ("user_passkeys", "pk-live-1"), ("passkey_challenges", "pkc-live-1"), ("user_totp", "u1"), ("kiosk_totp_audit", "kta-live-1"), ("statutory_filing_seals", "wtc:2026-10-01:2026-10-31"), ("client_tenants", "tenant_alpha"), ("client_users", "cu-live-1"), ("client_sessions", "cs-live-1"), ("client_invoices", "inv-live-1"), ("client_payments", "pay-live-1"), ("client_payment_events", "ev-live-1"), ("client_user_passkeys", "cpk-live-1"), ("client_auth_challenges", "cach-live-1"), ("customers", "c-vanished")):
+    for t, pk in (("override_audit", "ova-live-1"), ("override_requests", "ovr-live-1"), ("saved_views", "sv-live-1"), ("geo_audit_log", "ga-live-1"), ("geo_gate_suggestions", "gs-live-1"), ("push_subscriptions", "ps-live-1"), ("user_passkeys", "pk-live-1"), ("passkey_challenges", "pkc-live-1"), ("user_totp", "u1"), ("kiosk_totp_audit", "kta-live-1"), ("statutory_filing_seals", "wtc:2026-10-01:2026-10-31"), ("client_tenants", "tenant_alpha"), ("client_users", "cu-live-1"), ("client_sessions", "cs-live-1"), ("client_invoices", "inv-live-1"), ("client_payments", "pay-live-1"), ("client_payment_events", "ev-live-1"), ("client_retainer_schedules", "ret-live-1"), ("billing_bridge_tickets", "bbt-hash-1"), ("client_user_passkeys", "cpk-live-1"), ("client_auth_challenges", "cach-live-1"), ("customers", "c-vanished")):
         prev[eds.encode_row_key(t, (pk,))] = "0" * 64
     prev[eds.encode_row_key("kiosk_totp", ("launa", "pos", "sup1"))] = "0" * 64
     prev[eds.encode_row_key("client_presets", ("tenant_alpha", "cp-live-1"))] = "0" * 64

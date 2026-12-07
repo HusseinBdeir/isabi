@@ -98,6 +98,8 @@ EDGE_RUNTIME_TABLES = {
     "client_invoices",
     "client_payments",
     "client_payment_events",
+    "client_retainer_schedules",
+    "billing_bridge_tickets",
     "client_workbooks",
     "client_user_totp",
     "client_user_passkeys",

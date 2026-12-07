@@ -57,6 +57,7 @@ import { handlePasskeysApi } from '../../_lib/webauthn.js';
 import { handleTotpApi } from '../../_lib/totp.js';
 import { handleStatutorySeals } from '../../_lib/statutory_seals.js';
 import { handleClientPortalApi } from '../../_lib/client_portal.js';
+import { handleOwnerBillingApi } from '../../_lib/owner_billing.js';
 import {
   applyEdgeCors,
   canAccessCompany,
@@ -303,6 +304,18 @@ async function routeAppApi(context) {
   }
   if (parts[0] === 'client') {
     return handleClientPortalApi(request, env, parts, url, session, rawBytes, body, parseError);
+  }
+  if (parts[0] === 'owner_billing') {
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
+    }
+    if (request.method !== 'GET' && request.method !== 'HEAD' && parseError) {
+      return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+    }
+    const rawBodyText = (request.method === 'GET' || request.method === 'HEAD' || emptyBody)
+      ? ''
+      : JSON.stringify(body);
+    return handleOwnerBillingApi(request, env, session, subPath, url, rawBodyText);
   }
 
   const isDemoReq = request.headers.get('X-ISABI-Demo') === '1';
