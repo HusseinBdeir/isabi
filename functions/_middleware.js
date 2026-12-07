@@ -1,12 +1,14 @@
 // functions/_middleware.js - Direct 200 OK emergency Service Worker reset endpoints (bypasses Cloudflare Pages 308 .html strip)
 import { DEPLOYED_SHELL_VER } from './_lib/deployed_shell.js';
-import { buildClientPortalHtml, parseClientPortalRoute } from './_lib/client_portal.js';
+import { buildClientPortalHtml, buildTenantWebManifestResponse, parseClientPortalRoute } from './_lib/client_portal.js';
+import { verifyTrustedTenantProxyHost } from './_lib/security.js';
 
-function buildResetHtml(isApp, isLegacyHost) {
+function buildResetHtml(isApp, isLegacyHost, opts = {}) {
+  const onSubdomain = Boolean(opts && opts.onSubdomain);
   const title = isApp ? 'Resetting ISABI Command Center Cache...' : 'Resetting ISABI Systems Cache...';
   const sub = isApp ? 'Preserving local database records and redirecting...' : 'Preserving local settings and redirecting...';
-  const iconPrefix = isApp ? '/app/' : '/';
-  const redirectTarget = (isLegacyHost ? 'https://isabisystems.com' : '') + (isApp ? '/app/' : '/');
+  const iconPrefix = onSubdomain ? '/' : (isApp ? '/app/' : '/');
+  const redirectTarget = onSubdomain ? '/' : ((isLegacyHost ? 'https://isabisystems.com' : '') + (isApp ? '/app/' : '/'));
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -42,6 +44,7 @@ function buildResetHtml(isApp, isLegacyHost) {
       } catch (e) {}
       location.replace('${redirectTarget}' + ((function() {
         try {
+          if (${onSubdomain ? 'true' : 'false'}) return '?';
           var qs = new URLSearchParams(location.search);
           var c = (qs.get('client') || '').trim().toLowerCase();
           if (${isApp ? 'true' : 'false'} && /^[a-z0-9][a-z0-9_-]{1,39}$/.test(c)) {
@@ -152,6 +155,168 @@ export async function onRequest(context) {
   }
 
   const pLower = p.toLowerCase();
+  const tenantProxy = await verifyTrustedTenantProxyHost(request, context.env);
+  if (tenantProxy && tenantProxy.forged) {
+    return new Response(request.method === 'HEAD' ? null : 'Forbidden', {
+      status: 403,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Robots-Tag': 'noindex, nofollow',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+        'Referrer-Policy': 'strict-origin-when-cross-origin',
+        'X-ISABI-Edge': '1'
+      }
+    });
+  }
+  if (tenantProxy && tenantProxy.ok) {
+    let tenantExists = false;
+    try {
+      if (context.env && context.env.DB) {
+        const trow = await context.env.DB.prepare('SELECT tenant_slug FROM client_tenants WHERE tenant_slug = ?1 LIMIT 1')
+          .bind(tenantProxy.tenantSlug).first();
+        tenantExists = Boolean(trow && trow.tenant_slug);
+      }
+    } catch (_) {
+      tenantExists = false;
+    }
+    if (!tenantExists) {
+      return new Response(request.method === 'HEAD' ? null : 'Not Found', {
+        status: 404,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Robots-Tag': 'noindex, nofollow',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+          'Referrer-Policy': 'strict-origin-when-cross-origin',
+          'X-ISABI-Edge': '1'
+        }
+      });
+    }
+    const subPrefix = '/app/client/' + tenantProxy.tenantSlug;
+    if ((request.method === 'GET' || request.method === 'HEAD') && (pLower === subPrefix || pLower === subPrefix + '/')) {
+      return new Response(null, {
+        status: 301,
+        headers: {
+          'Location': tenantProxy.publicOrigin + '/' + (url.search || ''),
+          'Cache-Control': 'no-store',
+          'X-Robots-Tag': 'noindex, nofollow',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+          'Referrer-Policy': 'no-referrer',
+          'X-ISABI-Edge': '1'
+        }
+      });
+    }
+    if ((request.method === 'GET' || request.method === 'HEAD') && (pLower === '/' || pLower === '/index.html')) {
+      const hasTicketParam = url.searchParams.has('handoff') || url.searchParams.has('owner_launch');
+      const hdrs = new Headers({
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'X-Robots-Tag': 'noindex, nofollow',
+        'Content-Security-Policy': APP_SHELL_CSP,
+        'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': hasTicketParam ? 'no-referrer' : 'strict-origin-when-cross-origin',
+        'Permissions-Policy': 'microphone=(self), camera=(self), geolocation=(self), bluetooth=(self), usb=(), payment=()',
+        'X-ISABI-Edge': '1'
+      });
+      if (request.method === 'HEAD') return new Response(null, { status: 200, headers: hdrs });
+      const html = buildClientPortalHtml(DEPLOYED_SHELL_VER, tenantProxy.tenantSlug, '/app/', { onSubdomain: true });
+      return new Response(html, { status: 200, headers: hdrs });
+    }
+    if ((request.method === 'GET' || request.method === 'HEAD') && (pLower === '/manifest.json' || pLower === '/app/manifest.json')) {
+      const mRes = buildTenantWebManifestResponse(DEPLOYED_SHELL_VER, tenantProxy.tenantSlug, { onSubdomain: true });
+      if (request.method === 'HEAD') return new Response(null, { status: 200, headers: mRes.headers });
+      return mRes;
+    }
+    if (
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      (pLower === '/reset' || pLower === '/reset.html' || pLower === '/app/reset' || pLower === '/app/reset.html')
+    ) {
+      const html = buildResetHtml(true, false, { onSubdomain: true });
+      return new Response(request.method === 'HEAD' ? null : html, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          'X-Robots-Tag': 'noindex, nofollow',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+          'Permissions-Policy': 'microphone=(self), camera=(self), geolocation=(self)',
+          'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+          'Referrer-Policy': 'strict-origin-when-cross-origin',
+          'X-ISABI-Edge': '1'
+        }
+      });
+    }
+    if ((request.method === 'GET' || request.method === 'HEAD') && pLower === '/robots.txt') {
+      return new Response(request.method === 'HEAD' ? null : 'User-agent: *\nDisallow: /\n', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Robots-Tag': 'noindex, nofollow',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+          'X-ISABI-Edge': '1'
+        }
+      });
+    }
+    if (
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      (pLower === '/favicon.ico' || pLower === '/icon.svg' || pLower === '/icon-dark.svg'
+        || pLower === '/icon-180.png' || pLower === '/icon-192.png' || pLower === '/icon-512.png'
+        || pLower === '/icon-512-maskable.png')
+    ) {
+      const fetchAsset = req => (context.env && context.env.ASSETS ? context.env.ASSETS.fetch(req) : context.next(req));
+      const assetRes = await fetchAsset(new Request(new URL('/app' + pLower + (url.search || ''), url.origin), { method: request.method }));
+      if (assetRes && assetRes.status === 200) {
+        const hdrs = new Headers(assetRes.headers);
+        hdrs.set('X-Robots-Tag', 'noindex, nofollow');
+        hdrs.set('X-Content-Type-Options', 'nosniff');
+        hdrs.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+        return new Response(request.method === 'HEAD' ? null : assetRes.body, { status: 200, headers: hdrs });
+      }
+    }
+    const isAllowedSubdomainAsset = (request.method === 'GET' || request.method === 'HEAD') && (
+      pLower.startsWith('/app/css/') || pLower.startsWith('/app/js/') || pLower.startsWith('/app/vendor/')
+      || pLower.startsWith('/app/icon') || pLower === '/app/favicon.ico'
+    );
+    const isAllowedSubdomainApi = pLower.startsWith('/app/api/client/' + tenantProxy.tenantSlug + '/');
+    if (!isAllowedSubdomainAsset && !isAllowedSubdomainApi) {
+      return new Response(request.method === 'HEAD' ? null : 'Not Found', {
+        status: 404,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Robots-Tag': 'noindex, nofollow',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+          'Referrer-Policy': 'strict-origin-when-cross-origin',
+          'X-ISABI-Edge': '1'
+        }
+      });
+    }
+    const subRes = await context.next();
+    if (!subRes || subRes.status === 101) return subRes;
+    const subHdrs = new Headers(subRes.headers);
+    subHdrs.set('X-Robots-Tag', 'noindex, nofollow');
+    if (isAllowedSubdomainAsset && subRes.status === 200 && /^\/app\/(?:js|css)\/[a-z0-9_-]+\.[0-9a-f]{10}\.(?:js|css)$/i.test(pLower)) {
+      subHdrs.set('Cache-Control', 'public, max-age=31536000, immutable');
+    }
+    const nullBody = subRes.status === 204 || subRes.status === 205 || subRes.status === 304;
+    return new Response(nullBody ? null : subRes.body, { status: subRes.status, statusText: subRes.statusText, headers: subHdrs });
+  }
   if (
     (request.method === 'GET' || request.method === 'HEAD') &&
     (rawHost === 'isabi-systems.pages.dev' || rawHost === 'www.isabisystems.com') &&
@@ -232,7 +397,7 @@ export async function onRequest(context) {
 
   if (
     (request.method === 'GET' || request.method === 'HEAD') &&
-    (pLower === '/app/client' || pLower.startsWith('/app/client/'))
+    (pLower === '/app/client' || pLower.startsWith('/app/client/') || pLower === '/signin' || pLower === '/signin/' || pLower === '/app/signin' || pLower === '/app/signin/')
   ) {
     const clientRoute = parseClientPortalRoute(p);
     if (clientRoute && clientRoute.kind === 'redirect_slash') {
@@ -251,7 +416,13 @@ export async function onRequest(context) {
         }
       });
     }
+    if (clientRoute && clientRoute.kind === 'manifest') {
+      const mRes = buildTenantWebManifestResponse(DEPLOYED_SHELL_VER, clientRoute.tenantSlug, { onSubdomain: false });
+      if (request.method === 'HEAD') return new Response(null, { status: 200, headers: mRes.headers });
+      return mRes;
+    }
     if (clientRoute && clientRoute.kind === 'shell') {
+      const hasTicketParam = url.searchParams.has('handoff') || url.searchParams.has('owner_launch');
       const hdrs = new Headers({
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -260,14 +431,14 @@ export async function onRequest(context) {
         'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
-        'Referrer-Policy': 'strict-origin-when-cross-origin',
+        'Referrer-Policy': hasTicketParam ? 'no-referrer' : 'strict-origin-when-cross-origin',
         'Permissions-Policy': 'microphone=(self), camera=(self), geolocation=(self), bluetooth=(self), usb=(), payment=()',
         'X-ISABI-Edge': '1'
       });
       if (request.method === 'HEAD') {
         return new Response(null, { status: 200, headers: hdrs });
       }
-      const html = buildClientPortalHtml(DEPLOYED_SHELL_VER, clientRoute.tenantSlug, '/app/');
+      const html = buildClientPortalHtml(DEPLOYED_SHELL_VER, clientRoute.tenantSlug, '/app/', { onSubdomain: false });
       return new Response(html, { status: 200, headers: hdrs });
     }
   }

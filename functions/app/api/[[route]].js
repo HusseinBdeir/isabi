@@ -56,7 +56,7 @@ import { handlePushApi } from '../../_lib/approval_push.js';
 import { handlePasskeysApi } from '../../_lib/webauthn.js';
 import { handleTotpApi } from '../../_lib/totp.js';
 import { handleStatutorySeals } from '../../_lib/statutory_seals.js';
-import { handleClientPortalApi } from '../../_lib/client_portal.js';
+import { handleClientPortalApi, handleOwnerClientsApi, handleUnifiedClientAuthApi } from '../../_lib/client_portal.js';
 import { handleOwnerBillingApi } from '../../_lib/owner_billing.js';
 import {
   applyEdgeCors,
@@ -71,7 +71,8 @@ import {
   jsonResponse,
   redeemBuildTicket,
   verifyActiveEdgeSession,
-  verifyBrowserTrustCookie
+  verifyBrowserTrustCookie,
+  verifyTrustedTenantProxyHost
 } from '../../_lib/security.js';
 
 const DEMO_EMPTY_GET_ROUTES = new Set([
@@ -198,6 +199,16 @@ async function routeAppApi(context) {
   }
 
   const url = new URL(request.url);
+  const tenantProxy = await verifyTrustedTenantProxyHost(request, env);
+  if (tenantProxy && tenantProxy.forged) {
+    return jsonResponse({ ok: false, error: 'Invalid tenant proxy signature.' }, 403);
+  }
+  if (tenantProxy && tenantProxy.ok) {
+    const reqSlug = String(parts[1] || '').trim().toLowerCase();
+    if (parts[0] !== 'client' || reqSlug !== tenantProxy.tenantSlug) {
+      return jsonResponse({ ok: false, error: 'Not found' }, 404);
+    }
+  }
   let rawSession = await extractRequestSession(request, env);
   if (rawSession && subPath !== '/auth/logout') {
     const verifiedHdr = await hasVerifiedHeaderSession(request, env);
@@ -229,7 +240,7 @@ async function routeAppApi(context) {
       ? 16384
       : (isClientWorkbookRoute
         ? 8912896
-        : (subPath === '/auth/passkeys' || parts[0] === 'client'
+        : (subPath === '/auth/passkeys' || parts[0] === 'client' || parts[0] === 'client-auth' || parts[0] === 'owner_clients'
           ? 65536
           : (session ? (subPath === '/sync' ? SYNC_MAX_BODY_BYTES : AUTHED_MAX_BODY_BYTES) : 6291456)))); // 6 MB pre-auth ceiling (covers 4 MB phone-scan page)
   const { body, rawBytes, tooLarge, parseError, emptyBody } = await parseBodyWithSize(request, bodyLimit);
@@ -304,6 +315,12 @@ async function routeAppApi(context) {
   }
   if (parts[0] === 'client') {
     return handleClientPortalApi(request, env, parts, url, session, rawBytes, body, parseError);
+  }
+  if (parts[0] === 'client-auth') {
+    return handleUnifiedClientAuthApi(request, env, parts, url, body, parseError);
+  }
+  if (parts[0] === 'owner_clients') {
+    return handleOwnerClientsApi(request, env, parts, url, session, body, parseError);
   }
   if (parts[0] === 'owner_billing') {
     if (!session) {

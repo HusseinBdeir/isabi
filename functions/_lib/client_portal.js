@@ -5,9 +5,12 @@
  */
 
 import {
+  RESERVED_SUBDOMAINS,
   buildClientSessionCookie,
+  buildOwnerClientBridgeCookie,
   checkD1RateLimit,
   clearClientSessionCookie,
+  clearOwnerClientBridgeCookie,
   clientSessionCookieName,
   constantTimeEqual,
   hashClientIp,
@@ -16,11 +19,15 @@ import {
   isSeatPreviewSessionRow,
   isValidClientSlug,
   jsonResponse,
+  ownerClientBridgeCookieName,
   parseCookieHeader,
   resolveEdgeJwtSecret,
   signClientEdgeSession,
+  signOwnerClientBridgeSession,
   verifyClientEdgeSession,
-  verifySeatPin
+  verifyOwnerClientBridgeSession,
+  verifySeatPin,
+  verifyTrustedTenantProxyHost
 } from './security.js';
 import {
   decodeBase32,
@@ -51,6 +58,8 @@ const CLIENT_STEPUP_TTL_MS = 5 * 60 * 1000;
 const CLIENT_TOTP_SETUP_TTL_MS = 10 * 60 * 1000;
 const CLIENT_TOTP_LOGIN_TTL_MS = 5 * 60 * 1000;
 const CLIENT_PASSKEY_CHAL_TTL_MS = 2 * 60 * 1000;
+const CLIENT_HANDOFF_TTL_MS = 30 * 1000;
+const DUMMY_PBKDF2_HASH = 'pbkdf2$sha256$100000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const MAX_SEATS_PER_TENANT = 50;
 const MAX_PRESET_JSON_BYTES = 32768;
 const MAX_PRESETS_PER_TENANT = 50;
@@ -89,20 +98,97 @@ function escJsStr(s) {
     .replace(/\n/g, '');
 }
 
+export function formatTenantDisplayFromSlug(slug) {
+  return String(slug || '')
+    .trim()
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ') || 'Executive Workspace';
+}
+
+export function buildTenantTargetUrl(urlObj, tenantSlug, params = {}) {
+  const slug = String(tenantSlug || '').trim().toLowerCase();
+  const host = String((urlObj && urlObj.hostname) || '').toLowerCase();
+  const isProdDomain = host === 'isabisystems.com' || host.endsWith('.isabisystems.com');
+  const base = (isProdDomain && !RESERVED_SUBDOMAINS.has(slug))
+    ? `https://${slug}.isabisystems.com/`
+    : `${(urlObj && urlObj.origin) || 'https://isabisystems.com'}/app/client/${encodeURIComponent(slug)}`;
+  const qp = [];
+  if (params.handoff) qp.push('handoff=' + encodeURIComponent(String(params.handoff)));
+  if (params.owner_launch) qp.push('owner_launch=' + encodeURIComponent(String(params.owner_launch)));
+  const qs = qp.length ? ('?' + qp.join('&')) : '';
+  const hash = params.hash ? ('#' + String(params.hash).replace(/^#/, '')) : '';
+  return base + qs + hash;
+}
+
+export function buildTenantWebManifestResponse(shellVerRaw, tenantSlugRaw = '', opts = {}) {
+  const ver = String(shellVerRaw || '19.6.530').replace(/[^0-9A-Za-z._-]/g, '');
+  const slug = isValidClientSlug(tenantSlugRaw) ? String(tenantSlugRaw).toLowerCase() : '';
+  const onSubdomain = Boolean(opts && opts.onSubdomain);
+  const displayName = slug ? formatTenantDisplayFromSlug(slug) : 'ISABI Systems';
+  const startUrl = onSubdomain ? '/' : (slug ? `/app/client/${encodeURIComponent(slug)}/` : '/app/signin');
+  const scope = onSubdomain ? '/' : (slug ? `/app/client/${encodeURIComponent(slug)}/` : '/app/');
+  const iconBase = onSubdomain ? '/' : '/app/';
+  const manifest = {
+    name: slug ? `${displayName} | ISABI Systems` : 'ISABI Systems | Sign In',
+    short_name: displayName.slice(0, 24),
+    description: `${displayName} executive analytics and financial operations workspace.`,
+    start_url: startUrl,
+    scope,
+    display: 'standalone',
+    orientation: 'any',
+    background_color: '#F4F2EE',
+    theme_color: '#F4F2EE',
+    icons: [
+      { src: `${iconBase}icon-192.png?v=${ver}`, sizes: '192x192', type: 'image/png', purpose: 'any' },
+      { src: `${iconBase}icon-512.png?v=${ver}`, sizes: '512x512', type: 'image/png', purpose: 'any' },
+      { src: `${iconBase}icon-512-maskable.png?v=${ver}`, sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      { src: `${iconBase}icon.svg?v=${ver}`, sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
+    ],
+  };
+  return new Response(JSON.stringify(manifest, null, 2), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/manifest+json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+      'X-ISABI-Edge': '1'
+    }
+  });
+}
+
 export function parseClientPortalRoute(pathname) {
   const raw = String(pathname || '');
   const low = raw.toLowerCase();
+  if (low === '/signin' || low === '/signin/' || low === '/app/signin' || low === '/app/signin/') {
+    return { kind: 'shell', tenantSlug: '', unifiedSignIn: true };
+  }
   if (low === '/app/client') {
     return { kind: 'redirect_slash' };
   }
   if (low === '/app/client/') {
-    return { kind: 'shell', tenantSlug: '' };
+    return { kind: 'shell', tenantSlug: '', unifiedSignIn: true };
   }
   if (!low.startsWith('/app/client/')) {
     return null;
   }
   const rest = raw.slice('/app/client/'.length).replace(/\/+$/, '');
-  if (!rest || rest.includes('/')) {
+  if (!rest) {
+    return { kind: 'shell', tenantSlug: '', unifiedSignIn: true };
+  }
+  if (rest.includes('/')) {
+    const parts = rest.split('/');
+    if (parts.length === 2 && parts[1].toLowerCase() === 'manifest.json') {
+      const mSlug = parts[0].toLowerCase();
+      if (isValidClientSlug(mSlug)) {
+        return { kind: 'manifest', tenantSlug: mSlug };
+      }
+    }
     return null;
   }
   const slug = rest.toLowerCase();
@@ -112,10 +198,18 @@ export function parseClientPortalRoute(pathname) {
   return { kind: 'shell', tenantSlug: slug };
 }
 
-export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBaseRaw = '/app/') {
+export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBaseRaw = '/app/', opts = {}) {
   const ver = escHtml(String(shellVerRaw || '19.6.530').replace(/[^0-9A-Za-z._-]/g, ''));
   const slug = isValidClientSlug(tenantSlugRaw) ? String(tenantSlugRaw).toLowerCase() : '';
+  const onSubdomain = Boolean(opts && opts.onSubdomain);
+  const displayName = slug ? formatTenantDisplayFromSlug(slug) : '';
   const assetBase = String(assetBaseRaw || '/app/').endsWith('/') ? String(assetBaseRaw || '/app/') : (String(assetBaseRaw || '/app/') + '/');
+  const iconPrefix = onSubdomain ? '/' : assetBase;
+  const manifestHref = onSubdomain
+    ? `/manifest.json?v=${ver}`
+    : (slug ? `${assetBase}client/${encodeURIComponent(slug)}/manifest.json?v=${ver}` : `${assetBase}manifest.json?v=${ver}`);
+  const ownerPortalHref = onSubdomain ? 'https://isabisystems.com/app/' : assetBase;
+  const ownerBackHref = onSubdomain ? 'https://isabisystems.com/app/#owner_clients' : `${assetBase}#owner_clients`;
   const verJs = escJsStr(ver);
   const slugJs = escJsStr(slug);
   const baseJs = escJsStr(assetBase);
@@ -125,23 +219,24 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>ISABI Systems | Client Executive Portal</title>
+  <title>${slug ? `${escHtml(displayName)} | ISABI Systems` : 'Sign In | ISABI Systems'}</title>
   <meta name="description" content="ISABI Systems isolated client analytics and financial operations portal.">
   <meta name="robots" content="noindex, nofollow">
   <meta name="theme-color" content="#F4F2EE">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <link rel="icon" href="${assetBase}icon.svg?v=${ver}" type="image/svg+xml" sizes="any">
-  <link rel="icon" href="${assetBase}icon-dark.svg?v=${ver}" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: dark)">
-  <link rel="icon" href="${assetBase}icon.svg?v=${ver}" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: light)">
-  <link rel="shortcut icon" href="${assetBase}favicon.ico?v=${ver}">
-  <link rel="apple-touch-icon" href="${assetBase}icon-180.png?v=${ver}">
-  <link rel="manifest" href="${assetBase}manifest.json?v=${ver}">
+  <link rel="icon" href="${iconPrefix}icon.svg?v=${ver}" type="image/svg+xml" sizes="any">
+  <link rel="icon" href="${iconPrefix}icon-dark.svg?v=${ver}" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="${iconPrefix}icon.svg?v=${ver}" type="image/svg+xml" sizes="any" media="(prefers-color-scheme: light)">
+  <link rel="shortcut icon" href="${iconPrefix}favicon.ico?v=${ver}">
+  <link rel="apple-touch-icon" href="${iconPrefix}icon-180.png?v=${ver}">
+  <link rel="manifest" href="${manifestHref}">
   <script id="pre">
     try {
       window.__MFG_SHELL_VER = '${verJs}';
       window.__ISABI_ASSET_BASE = '${baseJs}';
       window.__ISABI_CLIENT_TENANT = '${slugJs}';
+      window.__ISABI_CLIENT_SUBDOMAIN = ${onSubdomain ? 'true' : 'false'};
       var t = localStorage.getItem('isabi_client_theme') || localStorage.getItem('isabi_mfg_theme');
       if (t === 'dark' || t === 'light') {
         document.documentElement.setAttribute('data-theme', t);
@@ -183,10 +278,10 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
     <div class="cp-auth-card">
       <div class="cp-auth-head">
         <div class="cp-brand-row">
-          <img class="cp-brand-icon" src="${assetBase}icon.svg?v=${ver}" alt="ISABI Systems" width="32" height="32">
+          <img class="cp-brand-icon" src="${iconPrefix}icon.svg?v=${ver}" alt="ISABI Systems" width="32" height="32">
           <div>
-            <div class="cp-brand-eyebrow" id="cpAuthEyebrow">ISABI Client Portal</div>
-            <h1 class="cp-auth-title" id="cpAuthTitle">Secure Workspace Sign-In</h1>
+            <div class="cp-brand-eyebrow" id="cpAuthEyebrow">ISABI Systems</div>
+            <h1 class="cp-auth-title" id="cpAuthTitle"${slug ? ' data-no-i18n="1"' : ''}>${slug ? escHtml(displayName) : 'Sign In'}</h1>
           </div>
         </div>
         <div class="cp-auth-utils">
@@ -200,21 +295,32 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
       </div>
 
       <div id="cpTenantPickerBox" class="cp-auth-section" hidden>
-        <p class="cp-auth-sub" id="cpPickerHint">Enter your assigned workspace identifier to open your isolated client portal.</p>
-        <form id="cpTenantPickerForm" class="cp-auth-form">
+        <p class="cp-auth-sub" id="cpPickerHint">Sign in with your work email and Access PIN, or use your Passkey.</p>
+        <form id="cpUnifiedLoginForm" class="cp-auth-form">
           <label class="cp-field">
-            <span class="cp-field-lbl">Workspace Code</span>
-            <input type="text" id="cpTenantCodeInput" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="e.g. client-workspace" required>
+            <span class="cp-field-lbl" id="cpUnifiedEmailLbl">Work Email</span>
+            <input type="email" id="cpUnifiedEmail" autocomplete="username" placeholder="name@company.com" required>
+          </label>
+          <label class="cp-field">
+            <span class="cp-field-lbl" id="cpUnifiedPinLbl">Access PIN</span>
+            <input type="text" id="cpUnifiedPin" class="cp-pin-input" inputmode="numeric" autocomplete="off" placeholder="Enter Access PIN" required>
           </label>
           <div id="cpPickerErr" class="cp-auth-err" hidden></div>
-          <button type="submit" id="cpPickerBtn" class="cp-primary-btn">Open Workspace</button>
+          <button type="submit" id="cpUnifiedLoginBtn" class="cp-primary-btn">Sign In</button>
+          <button type="button" id="cpUnifiedPasskeyBtn" class="cp-btn-quiet cp-passkey-btn">Sign In with Passkey</button>
         </form>
+        <div id="cpWorkspaceChoiceBox" class="cp-auth-form" hidden>
+          <h2 class="cp-choice-title" id="cpWorkspaceChoiceTitle">Choose Workspace</h2>
+          <p class="cp-auth-sub" id="cpWorkspaceChoiceSub">Select the organization workspace you want to open.</p>
+          <div id="cpWorkspaceChoiceList" class="cp-choice-list"></div>
+          <button type="button" id="cpWorkspaceChoiceBackBtn" class="cp-btn-quiet">Back to Sign-In</button>
+        </div>
       </div>
 
       <div id="cpLoginBox" class="cp-auth-section" hidden>
         <div class="cp-tenant-badge-row">
           <span class="cp-tenant-chip" id="cpGateTenantBadge"></span>
-          <span class="cp-isolation-note" id="cpGateIsolationNote">Isolated Client Account</span>
+          <span class="cp-isolation-note" id="cpGateIsolationNote">Executive Workspace</span>
         </div>
         <div id="cpAuthChecking" class="cp-auth-checking">Verifying workspace session...</div>
         <form id="cpLoginForm" class="cp-auth-form" hidden>
@@ -230,33 +336,35 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
           <button type="submit" id="cpLoginBtn" class="cp-primary-btn">Sign In</button>
           <button type="button" id="cpPasskeyLoginBtn" class="cp-btn-quiet cp-passkey-btn">Sign In with Passkey</button>
         </form>
-        <div id="cpTotpVerifyBox" class="cp-auth-form" hidden>
-          <p class="cp-auth-sub" id="cpTotpSub">Enter the 6-digit code from your Authenticator app.</p>
-          <label class="cp-field">
-            <span class="sr-only" id="cpTotpInputLbl">Authenticator Code</span>
-            <input type="text" id="cpTotpCodeInput" class="cp-totp-input" dir="ltr" inputmode="numeric" autocomplete="one-time-code" placeholder="000 000" maxlength="7">
-          </label>
-          <div id="cpTotpNumpad" class="cp-totp-numpad" data-auth-numpad="1" dir="ltr">
-            <button type="button" class="cp-numpad-key" data-numpad-digit="1">1</button>
-            <button type="button" class="cp-numpad-key" data-numpad-digit="2">2</button>
-            <button type="button" class="cp-numpad-key" data-numpad-digit="3">3</button>
-            <button type="button" class="cp-numpad-key" data-numpad-digit="4">4</button>
-            <button type="button" class="cp-numpad-key" data-numpad-digit="5">5</button>
-            <button type="button" class="cp-numpad-key" data-numpad-digit="6">6</button>
-            <button type="button" class="cp-numpad-key" data-numpad-digit="7">7</button>
-            <button type="button" class="cp-numpad-key" data-numpad-digit="8">8</button>
-            <button type="button" class="cp-numpad-key" data-numpad-digit="9">9</button>
-            <button type="button" class="cp-numpad-key cp-numpad-fn" data-numpad-action="paste" id="cpTotpPasteBtn">Paste</button>
-            <button type="button" class="cp-numpad-key" data-numpad-digit="0">0</button>
-            <button type="button" class="cp-numpad-key cp-numpad-fn" data-numpad-action="backspace" id="cpTotpBackKeyBtn" aria-label="Backspace"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/></svg></button>
-          </div>
-          <div id="cpTotpErr" class="cp-auth-err" hidden></div>
-          <button type="button" id="cpTotpVerifyBtn" class="cp-primary-btn">Verify Code</button>
-          <button type="button" id="cpTotpBackBtn" class="cp-btn-quiet">Back to Sign-In</button>
+      </div>
+
+      <div id="cpTotpVerifyBox" class="cp-auth-form" hidden>
+        <p class="cp-auth-sub" id="cpTotpSub">Enter the 6-digit code from your Authenticator app.</p>
+        <label class="cp-field">
+          <span class="sr-only" id="cpTotpInputLbl">Authenticator Code</span>
+          <input type="text" id="cpTotpCodeInput" class="cp-totp-input" dir="ltr" inputmode="numeric" autocomplete="one-time-code" placeholder="000 000" maxlength="7">
+        </label>
+        <div id="cpTotpNumpad" class="cp-totp-numpad" data-auth-numpad="1" dir="ltr">
+          <button type="button" class="cp-numpad-key" data-numpad-digit="1">1</button>
+          <button type="button" class="cp-numpad-key" data-numpad-digit="2">2</button>
+          <button type="button" class="cp-numpad-key" data-numpad-digit="3">3</button>
+          <button type="button" class="cp-numpad-key" data-numpad-digit="4">4</button>
+          <button type="button" class="cp-numpad-key" data-numpad-digit="5">5</button>
+          <button type="button" class="cp-numpad-key" data-numpad-digit="6">6</button>
+          <button type="button" class="cp-numpad-key" data-numpad-digit="7">7</button>
+          <button type="button" class="cp-numpad-key" data-numpad-digit="8">8</button>
+          <button type="button" class="cp-numpad-key" data-numpad-digit="9">9</button>
+          <button type="button" class="cp-numpad-key cp-numpad-fn" data-numpad-action="paste" id="cpTotpPasteBtn">Paste</button>
+          <button type="button" class="cp-numpad-key" data-numpad-digit="0">0</button>
+          <button type="button" class="cp-numpad-key cp-numpad-fn" data-numpad-action="backspace" id="cpTotpBackKeyBtn" aria-label="Backspace"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/></svg></button>
         </div>
-        <div class="cp-auth-foot">
-          <a href="${assetBase}" id="cpOwnerPortalLink" class="cp-muted-link">Platform Owner? Sign in via Command Center</a>
-        </div>
+        <div id="cpTotpErr" class="cp-auth-err" hidden></div>
+        <button type="button" id="cpTotpVerifyBtn" class="cp-primary-btn">Verify Code</button>
+        <button type="button" id="cpTotpBackBtn" class="cp-btn-quiet">Back to Sign-In</button>
+      </div>
+
+      <div class="cp-auth-foot">
+        <a href="${ownerPortalHref}" id="cpOwnerPortalLink" class="cp-muted-link">Open Command Center (Face ID &amp; Staff)</a>
       </div>
     </div>
   </div>
@@ -265,9 +373,9 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
     <header class="cp-top" id="cpTopbar">
       <div class="cp-top-left">
         <button type="button" id="cpMobileMenuBtn" class="cp-icon-btn cp-mob-only" aria-label="Open menu"></button>
-        <img class="cp-top-logo" src="${assetBase}icon.svg?v=${ver}" alt="ISABI" width="26" height="26">
+        <img class="cp-top-logo" src="${iconPrefix}icon.svg?v=${ver}" alt="ISABI" width="26" height="26">
         <div class="cp-title-wrap">
-          <div class="cp-client-title" id="cpClientTitle">Client Portal</div>
+          <div class="cp-client-title" id="cpClientTitle">${slug ? escHtml(displayName) : 'Executive Workspace'}</div>
           <div class="cp-client-meta">
             <span class="cp-meta-pill" id="cpVerticalPill"></span>
             <span class="cp-meta-pill is-access" id="cpAccessPill"></span>
@@ -293,7 +401,7 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
         </div>
         <button type="button" id="cpThemeBtn" class="cp-icon-btn" data-ui-tip="Toggle theme" aria-label="Toggle theme"></button>
         <button type="button" id="cpSecurityBtn" class="cp-btn-quiet" hidden>Security &amp; Seats</button>
-        <a href="${assetBase}" id="cpOwnerBackLink" class="cp-btn-quiet" hidden>Command Center</a>
+        <a href="${ownerBackHref}" id="cpOwnerBackLink" class="cp-btn-quiet" hidden>Command Center</a>
         <button type="button" id="cpSignOutBtn" class="cp-btn-quiet" hidden>Sign Out</button>
       </div>
     </header>
@@ -384,7 +492,61 @@ function isValidPlatformOwnerSession(request, ownerSession) {
   return ownerSession.sub === 'u1' || ownerSession.sub === 'u2' || /\bowner\b/i.test(roleLower);
 }
 
-async function extractClientTokenFromRequest(request, env, tenantSlug) {
+async function resolveClientRequestContext(request, env, url) {
+  const proxy = await verifyTrustedTenantProxyHost(request, env);
+  if (proxy && proxy.forged) {
+    return { forged: true };
+  }
+  const onSubdomain = Boolean(proxy && proxy.ok);
+  const effectiveOrigin = onSubdomain ? proxy.publicOrigin : url.origin;
+  const effectiveUrl = onSubdomain ? new URL(url.pathname + url.search, effectiveOrigin) : url;
+  return {
+    forged: false,
+    onSubdomain,
+    proxySlug: onSubdomain ? proxy.tenantSlug : '',
+    effectiveOrigin,
+    effectiveUrl,
+    cookiePath: onSubdomain ? '/' : '/app',
+    clientIpOverride: onSubdomain ? String(proxy.clientIp || '') : '',
+    expectedOriginOverride: onSubdomain ? effectiveOrigin : ''
+  };
+}
+
+async function verifyPlatformOwnerD1Active(request, env, ownerSession) {
+  if (!ownerSession || !env || !env.DB) return null;
+  if (!isValidPlatformOwnerSession(request, ownerSession)) return null;
+  const ownerSid = String(ownerSession.sid || '').trim();
+  if (!ownerSid) return null;
+  const authRow = await env.DB.prepare('SELECT id, user_id, email, full_name, role, method, logged_in_at FROM auth_sessions WHERE id = ?1 LIMIT 1')
+    .bind(ownerSid).first();
+  if (!authRow || isSeatPreviewSessionRow(authRow)) return null;
+  const uid = String(ownerSession.sub || authRow.user_id || '').trim();
+  const uRow = uid
+    ? await env.DB.prepare('SELECT id, email, full_name, role, status, payload_json FROM users WHERE id = ?1 LIMIT 1').bind(uid).first().catch(() => null)
+    : null;
+  if (uRow) {
+    if (String(uRow.status || 'Active').trim().toLowerCase() !== 'active') return null;
+    if (uRow.payload_json) {
+      try {
+        const pj = JSON.parse(String(uRow.payload_json));
+        if (pj && (pj.locked === true || pj.kioskLocked === true)) return null;
+      } catch (_e) {}
+    }
+    const rl = String(uRow.role || '').toLowerCase();
+    if (uRow.id !== 'u1' && uRow.id !== 'u2' && !/\bowner\b/i.test(rl)) return null;
+  } else {
+    const anyU = await env.DB.prepare('SELECT 1 AS x FROM users LIMIT 1').first().catch(() => null);
+    if (anyU) return null;
+  }
+  return {
+    ownerSid,
+    userId: String((uRow && uRow.id) || ownerSession.sub || ''),
+    email: String((uRow && uRow.email) || ownerSession.email || ''),
+    fullName: String((uRow && uRow.full_name) || ownerSession.name || ownerSession.full_name || 'Platform Owner')
+  };
+}
+
+async function extractClientTokenFromRequest(request, env, tenantSlug, ctx = null) {
   const hdr = String(request.headers.get('X-ISABI-Client-Session') || '').trim();
   if (hdr) {
     return { token: hdr, fromHeader: true };
@@ -393,7 +555,8 @@ async function extractClientTokenFromRequest(request, env, tenantSlug) {
   const scopedName = clientSessionCookieName(tenantSlug);
   const rawCookie = cookies[scopedName] || cookies.isabi_client_sess || '';
   if (rawCookie) {
-    if (!isSameOriginCookieMutation(request, env)) {
+    const expOrigin = ctx && ctx.expectedOriginOverride ? ctx.expectedOriginOverride : '';
+    if (!isSameOriginCookieMutation(request, env, expOrigin)) {
       return { token: '', fromHeader: false, csrfRejected: true };
     }
     return { token: rawCookie, fromHeader: false };
@@ -401,7 +564,7 @@ async function extractClientTokenFromRequest(request, env, tenantSlug) {
   return { token: '', fromHeader: false };
 }
 
-export async function extractAndVerifyClientAccess(request, env, tenantSlug, ownerSession) {
+export async function extractAndVerifyClientAccess(request, env, tenantSlug, ownerSession, ctx = null) {
   if (!isValidClientSlug(tenantSlug)) {
     return { ok: false, status: 400, error: 'Invalid workspace identifier.' };
   }
@@ -409,7 +572,7 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
     return { ok: false, status: 503, error: 'Database unavailable.' };
   }
 
-  const tokInfo = await extractClientTokenFromRequest(request, env, tenantSlug);
+  const tokInfo = await extractClientTokenFromRequest(request, env, tenantSlug, ctx);
   if (tokInfo.csrfRejected) {
     return { ok: false, status: 403, error: 'Cross-origin cookie request rejected.' };
   }
@@ -479,27 +642,52 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
     if (!isPlatOwner) {
       return { ok: false, status: 403, error: 'Client portal requires a tenant seat or Platform Owner session.' };
     }
-    const ownerSid = String(ownerSession.sid || '').trim();
-    if (!ownerSid) {
-      return { ok: false, status: 401, error: 'Authentication required.' };
-    }
-    const authRow = await env.DB.prepare('SELECT id, method, logged_in_at FROM auth_sessions WHERE id = ?1 LIMIT 1')
-      .bind(ownerSid).first();
-    if (!authRow || isSeatPreviewSessionRow(authRow)) {
-      return { ok: false, status: 403, error: 'Impersonated sessions cannot access client portals.' };
+    const ownerInfo = await verifyPlatformOwnerD1Active(request, env, ownerSession);
+    if (!ownerInfo) {
+      const ownerSid = String(ownerSession.sid || '').trim();
+      return { ok: false, status: ownerSid ? 403 : 401, error: ownerSid ? 'Impersonated sessions cannot access client portals.' : 'Authentication required.' };
     }
     return {
       ok: true,
       mode: 'platform_owner',
       tenantSlug,
-      sessionId: ownerSid,
-      userId: String(ownerSession.sub || ''),
-      email: String(ownerSession.email || ''),
-      fullName: String(ownerSession.name || ownerSession.full_name || 'Platform Owner'),
+      sessionId: ownerInfo.ownerSid,
+      userId: ownerInfo.userId,
+      email: ownerInfo.email,
+      fullName: ownerInfo.fullName,
       role: 'Platform Owner',
       allowedEntities: ['*'],
       canWritePresets: true
     };
+  }
+
+  const cookies = parseCookieHeader(request.headers.get('Cookie') || '');
+  const bridgeTok = String(cookies[ownerClientBridgeCookieName(tenantSlug)] || '').trim();
+  if (bridgeTok) {
+    const expOrigin = ctx && ctx.expectedOriginOverride ? ctx.expectedOriginOverride : '';
+    if (!isSameOriginCookieMutation(request, env, expOrigin)) {
+      return { ok: false, status: 403, error: 'Cross-origin cookie request rejected.' };
+    }
+    const bClaims = await verifyOwnerClientBridgeSession(bridgeTok, env, tenantSlug);
+    if (bClaims) {
+      const fakeSess = { sid: bClaims.ownerSid, sub: bClaims.sub, email: bClaims.email, role: bClaims.role, name: bClaims.name };
+      const ownerInfo = await verifyPlatformOwnerD1Active(request, env, fakeSess);
+      if (ownerInfo) {
+        return {
+          ok: true,
+          mode: 'platform_owner',
+          tenantSlug,
+          sessionId: ownerInfo.ownerSid,
+          userId: ownerInfo.userId,
+          email: ownerInfo.email,
+          fullName: ownerInfo.fullName,
+          role: 'Platform Owner',
+          allowedEntities: ['*'],
+          canWritePresets: true
+        };
+      }
+      return { ok: false, status: 401, error: 'Owner session expired or signed out.' };
+    }
   }
 
   return { ok: false, status: 401, error: 'Authentication required.' };
@@ -795,7 +983,7 @@ async function consumeClientAuthChallengeAtomic(db, { challengeId, tenantSlug, p
   return db.prepare('SELECT * FROM client_auth_challenges WHERE id = ?1 LIMIT 1').bind(String(challengeId || '')).first();
 }
 
-async function mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, url) {
+async function mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, url, cookiePath = '/app') {
   const nowIso = new Date().toISOString();
   const expIso = new Date(Date.now() + CLIENT_SESSION_TTL_SEC * 1000).toISOString();
   const sidBytes = new Uint8Array(16);
@@ -847,11 +1035,28 @@ async function mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, url)
     tenantSlug,
     access: publicAccessInfo(accessObj)
   }, 200, {
-    'Set-Cookie': buildClientSessionCookie(jwt, CLIENT_SESSION_TTL_SEC, isSecure, tenantSlug)
+    'Set-Cookie': buildClientSessionCookie(jwt, CLIENT_SESSION_TTL_SEC, isSecure, tenantSlug, cookiePath)
   });
 }
 
-async function handleClientLogin(request, env, tenantSlug, url, body, parseError) {
+async function mintClientHandoffTicket(db, { tenantSlug, userId, ipHash }) {
+  await ensureClientAuthSchema(db);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const rand = crypto.getRandomValues(new Uint8Array(24));
+  const rawTicket = `clh1_${u8ToB64Url(rand)}`;
+  const ticketHash = await sha256Hex('isabi-clh1:' + rawTicket);
+  const id = `ch_${nowMs}_${u8ToB64Url(crypto.getRandomValues(new Uint8Array(8)))}`;
+  await db.prepare('DELETE FROM client_auth_challenges WHERE expires_at_ms < ?1').bind(nowMs - 60000).run().catch(() => {});
+  await db.prepare(
+    `INSERT INTO client_auth_challenges (
+       id, tenant_slug, purpose, user_id, caller_sid, challenge_b64u, rp_id, origin, expires_at_ms, consumed_at, created_at
+     ) VALUES (?1, ?2, 'subdomain_handoff', ?3, '', ?4, ?5, '', ?6, '', ?7)`
+  ).bind(id, tenantSlug, String(userId || ''), ticketHash, String(ipHash || ''), nowMs + CLIENT_HANDOFF_TTL_MS, nowIso).run();
+  return rawTicket;
+}
+
+async function handleClientLogin(request, env, tenantSlug, url, body, parseError, ctx = null) {
   if (!isValidClientSlug(tenantSlug)) {
     return jsonResponse({ ok: false, error: 'Invalid workspace identifier.' }, 400);
   }
@@ -869,7 +1074,7 @@ async function handleClientLogin(request, env, tenantSlug, url, body, parseError
     return jsonResponse({ ok: false, error: 'Email and Access PIN are required.' }, 400);
   }
 
-  const ipHash = await hashClientIp(request);
+  const ipHash = await hashClientIp(request, ctx && ctx.clientIpOverride ? ctx.clientIpOverride : '');
   const emailHash = (await sha256Hex(`${tenantSlug}:${email}`)).slice(0, 16);
   const [rlIp, rlEm] = await Promise.all([
     checkD1RateLimit(env, `client-login-ip:${tenantSlug}:${ipHash}`, 12, 300, { failClosed: true }),
@@ -883,6 +1088,7 @@ async function handleClientLogin(request, env, tenantSlug, url, body, parseError
     'SELECT * FROM client_users WHERE tenant_slug = ?1 AND lower(email) = ?2 LIMIT 1'
   ).bind(tenantSlug, email).first();
   if (!uRow || String(uRow.status || 'Active').trim().toLowerCase() !== 'active') {
+    await verifySeatPin(pin, DUMMY_PBKDF2_HASH);
     return jsonResponse({ ok: false, error: 'Invalid email or Access PIN.' }, 401);
   }
   const pinRes = await verifySeatPin(pin, uRow.pin_code || '');
@@ -918,10 +1124,10 @@ async function handleClientLogin(request, env, tenantSlug, url, body, parseError
 
   await env.DB.prepare('UPDATE client_users SET last_login_at = ?1 WHERE id = ?2 AND tenant_slug = ?3')
     .bind(nowIso, uRow.id, tenantSlug).run();
-  return mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, url);
+  return mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, ctx ? ctx.effectiveUrl : url, ctx ? ctx.cookiePath : '/app');
 }
 
-async function handleClientTotpVerifyLogin(request, env, tenantSlug, url, body, parseError) {
+async function handleClientTotpVerifyLogin(request, env, tenantSlug, url, body, parseError, ctx = null) {
   if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
     return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
   }
@@ -929,7 +1135,7 @@ async function handleClientTotpVerifyLogin(request, env, tenantSlug, url, body, 
     return jsonResponse({ ok: false, error: 'Database unavailable.' }, 503);
   }
   await ensureClientAuthSchema(env.DB);
-  const ipHash = await hashClientIp(request);
+  const ipHash = await hashClientIp(request, ctx && ctx.clientIpOverride ? ctx.clientIpOverride : '');
   const rlIp = await checkD1RateLimit(env, `client-totp-ip:${tenantSlug}:${ipHash}`, 12, 300, { failClosed: true });
   if (!rlIp.allowed) {
     return jsonResponse({ ok: false, rate_limited: true, error: 'Too many verification attempts. Please wait 5 minutes.' }, 429, { 'Retry-After': '300' });
@@ -1005,14 +1211,132 @@ async function handleClientTotpVerifyLogin(request, env, tenantSlug, url, body, 
 
   await env.DB.prepare('UPDATE client_users SET last_login_at = ?1 WHERE id = ?2 AND tenant_slug = ?3')
     .bind(nowIso, userId, tenantSlug).run();
-  return mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, url);
+  return mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, ctx ? ctx.effectiveUrl : url, ctx ? ctx.cookiePath : '/app');
 }
 
-async function handleClientLogout(request, env, tenantSlug, url) {
+async function handleClientHandoffRedeem(request, env, tenantSlug, url, body, parseError, ctx = null) {
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  if (!env || !env.DB) return jsonResponse({ ok: false, error: 'Database unavailable.' }, 503);
+  const expOrigin = ctx && ctx.expectedOriginOverride ? ctx.expectedOriginOverride : '';
+  if (!isSameOriginCookieMutation(request, env, expOrigin)) {
+    return jsonResponse({ ok: false, error: 'Cross-origin handoff request rejected.' }, 403);
+  }
+  await ensureClientAuthSchema(env.DB);
+  const ipHash = await hashClientIp(request, ctx && ctx.clientIpOverride ? ctx.clientIpOverride : '');
+  const rl = await checkD1RateLimit(env, `client-handoff:${tenantSlug}:${ipHash}`, 20, 300, { failClosed: true });
+  if (!rl.allowed) return jsonResponse({ ok: false, rate_limited: true, error: 'Too many sign-in handoff attempts. Please wait.' }, 429);
+
+  const rawTicket = String(body.ticket || '').trim();
+  if (!/^clh1_[A-Za-z0-9_-]{32,64}$/.test(rawTicket)) {
+    return jsonResponse({ ok: false, error: 'Invalid or expired sign-in ticket.' }, 401);
+  }
+  const ticketHash = await sha256Hex('isabi-clh1:' + rawTicket);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const updRes = await env.DB.prepare(
+    `UPDATE client_auth_challenges
+     SET consumed_at = ?1
+     WHERE tenant_slug = ?2 AND purpose = 'subdomain_handoff' AND challenge_b64u = ?3 AND consumed_at = '' AND expires_at_ms >= ?4`
+  ).bind(nowIso, tenantSlug, ticketHash, nowMs).run();
+  if (!updRes || !updRes.meta || updRes.meta.changes !== 1) {
+    return jsonResponse({ ok: false, error: 'Sign-in ticket expired or already used.' }, 401);
+  }
+  const chalRow = await env.DB.prepare(
+    "SELECT user_id FROM client_auth_challenges WHERE tenant_slug = ?1 AND purpose = 'subdomain_handoff' AND challenge_b64u = ?2 LIMIT 1"
+  ).bind(tenantSlug, ticketHash).first();
+  const uid = String((chalRow && chalRow.user_id) || '').trim();
+  const uRow = uid
+    ? await env.DB.prepare('SELECT * FROM client_users WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1').bind(uid, tenantSlug).first()
+    : null;
+  if (!uRow || String(uRow.status || 'Active').trim().toLowerCase() !== 'active') {
+    return jsonResponse({ ok: false, error: 'Client account is inactive or revoked.' }, 403);
+  }
+  await env.DB.prepare('UPDATE client_users SET last_login_at = ?1 WHERE id = ?2 AND tenant_slug = ?3')
+    .bind(nowIso, uid, tenantSlug).run();
+  const device = String(body.device || 'Web Browser').slice(0, 80);
+  return mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, ctx ? ctx.effectiveUrl : url, ctx ? ctx.cookiePath : '/app');
+}
+
+async function handleClientOwnerLaunchRedeem(request, env, tenantSlug, url, body, parseError, ctx = null) {
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  if (!env || !env.DB) return jsonResponse({ ok: false, error: 'Database unavailable.' }, 503);
+  const expOrigin = ctx && ctx.expectedOriginOverride ? ctx.expectedOriginOverride : '';
+  if (!isSameOriginCookieMutation(request, env, expOrigin)) {
+    return jsonResponse({ ok: false, error: 'Cross-origin owner launch request rejected.' }, 403);
+  }
+  await ensureClientAuthSchema(env.DB);
+  const ipHash = await hashClientIp(request, ctx && ctx.clientIpOverride ? ctx.clientIpOverride : '');
+  const rl = await checkD1RateLimit(env, `client-olaunch:${tenantSlug}:${ipHash}`, 20, 300, { failClosed: true });
+  if (!rl.allowed) return jsonResponse({ ok: false, rate_limited: true, error: 'Too many launch attempts. Please wait.' }, 429);
+
+  const rawTicket = String(body.ticket || '').trim();
+  if (!/^cplt1_[A-Za-z0-9_-]{32,64}$/.test(rawTicket)) {
+    return jsonResponse({ ok: false, error: 'Invalid or expired owner launch ticket.' }, 401);
+  }
+  const ticketHash = await sha256Hex('isabi-cplt1:' + rawTicket);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const updRes = await env.DB.prepare(
+    `UPDATE client_auth_challenges
+     SET consumed_at = ?1
+     WHERE tenant_slug = ?2 AND purpose = 'owner_launch' AND challenge_b64u = ?3 AND consumed_at = '' AND expires_at_ms >= ?4`
+  ).bind(nowIso, tenantSlug, ticketHash, nowMs).run();
+  if (!updRes || !updRes.meta || updRes.meta.changes !== 1) {
+    return jsonResponse({ ok: false, error: 'Owner launch ticket expired or already used.' }, 401);
+  }
+  const chalRow = await env.DB.prepare(
+    "SELECT user_id, caller_sid FROM client_auth_challenges WHERE tenant_slug = ?1 AND purpose = 'owner_launch' AND challenge_b64u = ?2 LIMIT 1"
+  ).bind(tenantSlug, ticketHash).first();
+  const ownerSid = String((chalRow && chalRow.caller_sid) || '').trim();
+  const ownerUid = String((chalRow && chalRow.user_id) || '').trim();
+  const fakeOwnerSession = { sid: ownerSid, sub: ownerUid, role: 'Full Access (Owner)' };
+  const ownerInfo = await verifyPlatformOwnerD1Active(request, env, fakeOwnerSession);
+  if (!ownerInfo) {
+    return jsonResponse({ ok: false, error: 'Owner session is inactive or revoked.' }, 403);
+  }
+
+  const effUrl = ctx ? ctx.effectiveUrl : url;
+  const cookiePath = ctx ? ctx.cookiePath : '/app';
+  const isSecure = effUrl.protocol === 'https:';
+  const bridgeTok = await signOwnerClientBridgeSession({
+    ownerSid: ownerInfo.ownerSid,
+    sub: ownerInfo.userId,
+    email: ownerInfo.email,
+    name: ownerInfo.fullName,
+    role: 'Platform Owner',
+    tenantSlug
+  }, env, 60 * 60 * 12);
+
+  const accessObj = {
+    ok: true,
+    mode: 'platform_owner',
+    tenantSlug,
+    userId: ownerInfo.userId,
+    email: ownerInfo.email,
+    fullName: ownerInfo.fullName,
+    role: 'Platform Owner',
+    allowedEntities: ['*'],
+    canWritePresets: true
+  };
+  return jsonResponse({
+    ok: true,
+    authenticated: true,
+    tenantSlug,
+    access: publicAccessInfo(accessObj)
+  }, 200, {
+    'Set-Cookie': buildOwnerClientBridgeCookie(bridgeTok, 60 * 60 * 12, isSecure, tenantSlug, cookiePath)
+  });
+}
+
+async function handleClientLogout(request, env, tenantSlug, url, ctx = null) {
   if (!isValidClientSlug(tenantSlug)) {
     return jsonResponse({ ok: false, error: 'Invalid workspace identifier.' }, 400);
   }
-  const tokInfo = await extractClientTokenFromRequest(request, env, tenantSlug);
+  const tokInfo = await extractClientTokenFromRequest(request, env, tenantSlug, ctx);
   if (tokInfo.csrfRejected) {
     return jsonResponse({ ok: false, error: 'Cross-origin cookie request rejected.' }, 403);
   }
@@ -1024,10 +1348,14 @@ async function handleClientLogout(request, env, tenantSlug, url) {
       await clearClientStepUpReceipt(env.DB, tenantSlug, String(claims.sid));
     }
   }
-  const isSecure = url.protocol === 'https:';
-  return jsonResponse({ ok: true }, 200, {
-    'Set-Cookie': clearClientSessionCookie(isSecure, tenantSlug)
-  });
+  const effUrl = ctx ? ctx.effectiveUrl : url;
+  const cookiePath = ctx ? ctx.cookiePath : '/app';
+  const isSecure = effUrl.protocol === 'https:';
+  const baseRes = jsonResponse({ ok: true }, 200);
+  const hdrs = new Headers(baseRes.headers);
+  hdrs.append('Set-Cookie', clearClientSessionCookie(isSecure, tenantSlug, cookiePath));
+  hdrs.append('Set-Cookie', clearOwnerClientBridgeCookie(isSecure, tenantSlug, cookiePath));
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: hdrs });
 }
 
 async function loadTenantBaselineSeed(env, tenantSlug) {
@@ -1763,16 +2091,154 @@ async function handleClientTotpManage(request, env, tenantSlug, access, body, pa
   return jsonResponse({ ok: false, error: 'Unsupported Authenticator action.' }, 400);
 }
 
-async function handleClientPasskeys(request, env, tenantSlug, access, url, body, parseError) {
+async function verifyClientPasskeyAssertion(env, { challengeId, challengeTenantSlug, challengePurpose, rp, cred, restrictTenantSlug = '' }) {
+  const resp = cred && cred.response && typeof cred.response === 'object' ? cred.response : null;
+  const rawIdStr = String((cred && (cred.rawId || cred.id)) || '').trim();
+  if (!challengeId || !rawIdStr || !resp) {
+    return { ok: false, status: 400, error: 'Incomplete passkey assertion payload.' };
+  }
+  const clientDataU8 = b64UrlToU8(resp.clientDataJSON);
+  const authDataU8 = b64UrlToU8(resp.authenticatorData);
+  const sigU8 = b64UrlToU8(resp.signature);
+  if (!clientDataU8 || !authDataU8 || !sigU8 || authDataU8.length < 37) {
+    return { ok: false, status: 400, error: 'Malformed WebAuthn assertion bytes.' };
+  }
+  const chalRow = await consumeClientAuthChallengeAtomic(env.DB, {
+    challengeId,
+    tenantSlug: challengeTenantSlug,
+    purpose: challengePurpose,
+    rpId: rp.rpId,
+    origin: rp.expectedOrigin
+  });
+  if (!chalRow) {
+    return { ok: false, status: 401, code: 'challenge_invalid', error: 'Passkey challenge expired or already used.' };
+  }
+  let cdObj = null;
+  try { cdObj = JSON.parse(_UTF8_DEC.decode(clientDataU8)); } catch (_) { cdObj = null; }
+  if (!cdObj || cdObj.type !== 'webauthn.get' || cdObj.origin !== rp.expectedOrigin || cdObj.crossOrigin === true) {
+    return { ok: false, status: 401, error: 'Passkey origin or ceremony type mismatch.' };
+  }
+  if (!(await constantTimeEqual(String(cdObj.challenge || ''), String(chalRow.challenge_b64u || '')))) {
+    return { ok: false, status: 401, error: 'Passkey challenge mismatch.' };
+  }
+  const rpHash = new Uint8Array(await crypto.subtle.digest('SHA-256', _UTF8_ENC.encode(rp.rpId)));
+  let rpMatch = authDataU8.length >= 37;
+  if (rpMatch) {
+    let diff = 0;
+    for (let i = 0; i < 32; i += 1) diff |= authDataU8[i] ^ rpHash[i];
+    if (diff !== 0) rpMatch = false;
+  }
+  if (!rpMatch) {
+    return { ok: false, status: 401, error: 'Passkey RP ID hash mismatch.' };
+  }
+  const flags = authDataU8[32];
+  if ((flags & 0x01) === 0 || (flags & 0x04) === 0) {
+    return { ok: false, status: 401, code: 'uv_required', error: 'Passkey requires device biometric or PIN confirmation (UV).' };
+  }
+  const newSignCount = (
+    ((authDataU8[33] << 24) >>> 0) | (authDataU8[34] << 16) | (authDataU8[35] << 8) | authDataU8[36]
+  ) >>> 0;
+
+  const querySql = restrictTenantSlug
+    ? `SELECT pk.*,
+              u.id AS u_id, u.tenant_slug AS u_tenant_slug, u.full_name AS u_full_name,
+              u.email AS u_email, u.role AS u_role, u.allowed_entities AS u_allowed_entities, u.status AS u_status
+       FROM client_user_passkeys pk
+       JOIN client_users u ON u.id = pk.user_id AND u.tenant_slug = pk.tenant_slug
+       WHERE pk.credential_id = ?1 AND pk.tenant_slug = ?2
+       LIMIT 1`
+    : `SELECT pk.*,
+              u.id AS u_id, u.tenant_slug AS u_tenant_slug, u.full_name AS u_full_name,
+              u.email AS u_email, u.role AS u_role, u.allowed_entities AS u_allowed_entities, u.status AS u_status
+       FROM client_user_passkeys pk
+       JOIN client_users u ON u.id = pk.user_id AND u.tenant_slug = pk.tenant_slug
+       WHERE pk.credential_id = ?1
+       LIMIT 1`;
+  const joined = restrictTenantSlug
+    ? await env.DB.prepare(querySql).bind(rawIdStr, restrictTenantSlug).first()
+    : await env.DB.prepare(querySql).bind(rawIdStr).first();
+  if (!joined) {
+    return { ok: false, status: 401, error: 'Unrecognized passkey for this client workspace.' };
+  }
+  const resolvedSlug = String(joined.u_tenant_slug || joined.tenant_slug || '').trim().toLowerCase();
+  if (String(joined.u_status || 'Active').trim().toLowerCase() !== 'active') {
+    return { ok: false, status: 403, error: 'Client account is inactive or revoked.' };
+  }
+  if (resp.userHandle) {
+    const uhU8 = b64UrlToU8(resp.userHandle);
+    if (uhU8 && uhU8.length > 0) {
+      let uhStr = '';
+      try { uhStr = _UTF8_DEC.decode(uhU8); } catch (_) { uhStr = ''; }
+      const expectedHandle = `${resolvedSlug}:${String(joined.u_id)}`;
+      if (uhStr && uhStr !== expectedHandle && uhStr !== String(joined.u_id)) {
+        return { ok: false, status: 401, error: 'Passkey user handle mismatch.' };
+      }
+    }
+  }
+  const spkiU8 = b64UrlToU8(joined.public_key_spki);
+  if (!spkiU8) return { ok: false, status: 500, error: 'Stored passkey public key is corrupted.' };
+  const cdHash = new Uint8Array(await crypto.subtle.digest('SHA-256', clientDataU8));
+  const signedData = new Uint8Array(authDataU8.length + cdHash.length);
+  signedData.set(authDataU8, 0);
+  signedData.set(cdHash, authDataU8.length);
+  const alg = Number(joined.alg || -7);
+  let sigValid = false;
+  if (alg === -7) {
+    const p1363 = derEcdsaToP1363(sigU8);
+    if (p1363) {
+      try {
+        const key = await crypto.subtle.importKey('spki', spkiU8, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+        sigValid = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, p1363, signedData);
+      } catch (_) { sigValid = false; }
+    }
+  } else if (alg === -257) {
+    try {
+      const key = await crypto.subtle.importKey('spki', spkiU8, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+      sigValid = await crypto.subtle.verify({ name: 'RSASSA-PKCS1-v1_5' }, key, sigU8, signedData);
+    } catch (_) { sigValid = false; }
+  }
+  if (!sigValid) {
+    return { ok: false, status: 401, error: 'Passkey signature verification failed.' };
+  }
+  const storedCount = Number(joined.sign_count || 0);
+  if ((storedCount > 0 || newSignCount > 0) && newSignCount <= storedCount) {
+    return { ok: false, status: 403, code: 'passkey_cloned_authenticator', error: 'Authenticator counter rollback detected.' };
+  }
+  const nowIso = new Date().toISOString();
+  const updRes = await env.DB.prepare(
+    `UPDATE client_user_passkeys
+     SET sign_count = ?1, last_used_at = ?2, uv_verified = 1
+     WHERE id = ?3 AND tenant_slug = ?4 AND (sign_count < ?1 OR (sign_count = 0 AND ?1 = 0))`
+  ).bind(newSignCount, nowIso, String(joined.id), resolvedSlug).run();
+  if (!updRes || !updRes.meta || updRes.meta.changes !== 1) {
+    return { ok: false, status: 409, code: 'passkey_replay_conflict', error: 'Concurrent passkey replay detected.' };
+  }
+  await env.DB.prepare('UPDATE client_users SET last_login_at = ?1 WHERE id = ?2 AND tenant_slug = ?3')
+    .bind(nowIso, String(joined.u_id), resolvedSlug).run();
+  return {
+    ok: true,
+    tenantSlug: resolvedSlug,
+    uRow: {
+      id: joined.u_id,
+      email: joined.u_email,
+      full_name: joined.u_full_name,
+      role: joined.u_role,
+      allowed_entities: joined.u_allowed_entities
+    }
+  };
+}
+
+async function handleClientPasskeys(request, env, tenantSlug, access, url, body, parseError, ctx = null) {
   if (request.method !== 'POST') return jsonResponse({ ok: false, error: 'POST required.' }, 405);
   if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
     return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
   }
-  const rp = resolveWebAuthnRp(request, url);
+  const effUrl = (ctx && ctx.effectiveUrl) || url;
+  const rp = resolveWebAuthnRp(request, effUrl);
   if (!rp.ok) return jsonResponse({ ok: false, error: rp.error }, rp.status || 400);
   await ensureClientAuthSchema(env.DB);
   const action = String(body.action || '').trim().toLowerCase();
-  const ipHash = await hashClientIp(request);
+  const ipHash = await hashClientIp(request, ctx && ctx.clientIpOverride ? ctx.clientIpOverride : '');
 
   if (action === 'login_options') {
     const rl = await checkD1RateLimit(env, `client-pk-opt:${tenantSlug}:${ipHash}`, 20, 300, { failClosed: true });
@@ -1800,129 +2266,28 @@ async function handleClientPasskeys(request, env, tenantSlug, access, url, body,
   if (action === 'login_verify') {
     const rl = await checkD1RateLimit(env, `client-pk-ver:${tenantSlug}:${ipHash}`, 15, 300, { failClosed: true });
     if (!rl.allowed) return jsonResponse({ ok: false, rate_limited: true, error: 'Too many passkey sign-in attempts. Please wait.' }, 429);
-    const challengeId = String(body.challengeId || '').trim();
-    const cred = body.credential && typeof body.credential === 'object' ? body.credential : null;
-    const resp = cred && cred.response && typeof cred.response === 'object' ? cred.response : null;
-    const rawIdStr = String((cred && (cred.rawId || cred.id)) || '').trim();
-    if (!challengeId || !rawIdStr || !resp) {
-      return jsonResponse({ ok: false, error: 'Incomplete passkey assertion payload.' }, 400);
-    }
-    const clientDataU8 = b64UrlToU8(resp.clientDataJSON);
-    const authDataU8 = b64UrlToU8(resp.authenticatorData);
-    const sigU8 = b64UrlToU8(resp.signature);
-    if (!clientDataU8 || !authDataU8 || !sigU8 || authDataU8.length < 37) {
-      return jsonResponse({ ok: false, error: 'Malformed WebAuthn assertion bytes.' }, 400);
-    }
-    const chalRow = await consumeClientAuthChallengeAtomic(env.DB, {
-      challengeId,
-      tenantSlug,
-      purpose: 'passkey_login',
-      rpId: rp.rpId,
-      origin: rp.expectedOrigin
+    const ver = await verifyClientPasskeyAssertion(env, {
+      challengeId: String(body.challengeId || '').trim(),
+      challengeTenantSlug: tenantSlug,
+      challengePurpose: 'passkey_login',
+      rp,
+      cred: body.credential && typeof body.credential === 'object' ? body.credential : null,
+      restrictTenantSlug: tenantSlug
     });
-    if (!chalRow) {
-      return jsonResponse({ ok: false, code: 'challenge_invalid', error: 'Passkey challenge expired or already used.' }, 401);
+    if (!ver.ok) {
+      const out = { ok: false, error: ver.error };
+      if (ver.code) out.code = ver.code;
+      return jsonResponse(out, ver.status || 401);
     }
-    let cdObj = null;
-    try { cdObj = JSON.parse(_UTF8_DEC.decode(clientDataU8)); } catch (_) { cdObj = null; }
-    if (!cdObj || cdObj.type !== 'webauthn.get' || cdObj.origin !== rp.expectedOrigin || cdObj.crossOrigin === true) {
-      return jsonResponse({ ok: false, error: 'Passkey origin or ceremony type mismatch.' }, 401);
-    }
-    if (!(await constantTimeEqual(String(cdObj.challenge || ''), String(chalRow.challenge_b64u || '')))) {
-      return jsonResponse({ ok: false, error: 'Passkey challenge mismatch.' }, 401);
-    }
-    const rpHash = new Uint8Array(await crypto.subtle.digest('SHA-256', _UTF8_ENC.encode(rp.rpId)));
-    let rpMatch = authDataU8.length >= 37;
-    if (rpMatch) {
-      let diff = 0;
-      for (let i = 0; i < 32; i += 1) diff |= authDataU8[i] ^ rpHash[i];
-      if (diff !== 0) rpMatch = false;
-    }
-    if (!rpMatch) {
-      return jsonResponse({ ok: false, error: 'Passkey RP ID hash mismatch.' }, 401);
-    }
-    const flags = authDataU8[32];
-    if ((flags & 0x01) === 0 || (flags & 0x04) === 0) {
-      return jsonResponse({ ok: false, code: 'uv_required', error: 'Passkey requires device biometric or PIN confirmation (UV).' }, 401);
-    }
-    const newSignCount = (
-      ((authDataU8[33] << 24) >>> 0) | (authDataU8[34] << 16) | (authDataU8[35] << 8) | authDataU8[36]
-    ) >>> 0;
-
-    const joined = await env.DB.prepare(
-      `SELECT pk.*,
-              u.id AS u_id, u.tenant_slug AS u_tenant_slug, u.full_name AS u_full_name,
-              u.email AS u_email, u.role AS u_role, u.allowed_entities AS u_allowed_entities, u.status AS u_status
-       FROM client_user_passkeys pk
-       JOIN client_users u ON u.id = pk.user_id AND u.tenant_slug = pk.tenant_slug
-       WHERE pk.credential_id = ?1 AND pk.tenant_slug = ?2
-       LIMIT 1`
-    ).bind(rawIdStr, tenantSlug).first();
-    if (!joined) {
-      return jsonResponse({ ok: false, error: 'Unrecognized passkey for this client workspace.' }, 401);
-    }
-    if (String(joined.u_status || 'Active').trim().toLowerCase() !== 'active') {
-      return jsonResponse({ ok: false, error: 'Client account is inactive or revoked.' }, 403);
-    }
-    if (resp.userHandle) {
-      const uhU8 = b64UrlToU8(resp.userHandle);
-      if (uhU8 && uhU8.length > 0) {
-        let uhStr = '';
-        try { uhStr = _UTF8_DEC.decode(uhU8); } catch (_) { uhStr = ''; }
-        const expectedHandle = `${tenantSlug}:${String(joined.u_id)}`;
-        if (uhStr && uhStr !== expectedHandle && uhStr !== String(joined.u_id)) {
-          return jsonResponse({ ok: false, error: 'Passkey user handle mismatch.' }, 401);
-        }
-      }
-    }
-    const spkiU8 = b64UrlToU8(joined.public_key_spki);
-    if (!spkiU8) return jsonResponse({ ok: false, error: 'Stored passkey public key is corrupted.' }, 500);
-    const cdHash = new Uint8Array(await crypto.subtle.digest('SHA-256', clientDataU8));
-    const signedData = new Uint8Array(authDataU8.length + cdHash.length);
-    signedData.set(authDataU8, 0);
-    signedData.set(cdHash, authDataU8.length);
-    const alg = Number(joined.alg || -7);
-    let sigValid = false;
-    if (alg === -7) {
-      const p1363 = derEcdsaToP1363(sigU8);
-      if (p1363) {
-        try {
-          const key = await crypto.subtle.importKey('spki', spkiU8, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
-          sigValid = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, p1363, signedData);
-        } catch (_) { sigValid = false; }
-      }
-    } else if (alg === -257) {
-      try {
-        const key = await crypto.subtle.importKey('spki', spkiU8, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
-        sigValid = await crypto.subtle.verify({ name: 'RSASSA-PKCS1-v1_5' }, key, sigU8, signedData);
-      } catch (_) { sigValid = false; }
-    }
-    if (!sigValid) {
-      return jsonResponse({ ok: false, error: 'Passkey signature verification failed.' }, 401);
-    }
-    const storedCount = Number(joined.sign_count || 0);
-    if ((storedCount > 0 || newSignCount > 0) && newSignCount <= storedCount) {
-      return jsonResponse({ ok: false, code: 'passkey_cloned_authenticator', error: 'Authenticator counter rollback detected.' }, 403);
-    }
-    const nowIso = new Date().toISOString();
-    const updRes = await env.DB.prepare(
-      `UPDATE client_user_passkeys
-       SET sign_count = ?1, last_used_at = ?2, uv_verified = 1
-       WHERE id = ?3 AND tenant_slug = ?4 AND (sign_count < ?1 OR (sign_count = 0 AND ?1 = 0))`
-    ).bind(newSignCount, nowIso, String(joined.id), tenantSlug).run();
-    if (!updRes || !updRes.meta || updRes.meta.changes !== 1) {
-      return jsonResponse({ ok: false, code: 'passkey_replay_conflict', error: 'Concurrent passkey replay detected.' }, 409);
-    }
-    await env.DB.prepare('UPDATE client_users SET last_login_at = ?1 WHERE id = ?2 AND tenant_slug = ?3')
-      .bind(nowIso, String(joined.u_id), tenantSlug).run();
-    const uRow = {
-      id: joined.u_id,
-      email: joined.u_email,
-      full_name: joined.u_full_name,
-      role: joined.u_role,
-      allowed_entities: joined.u_allowed_entities
-    };
-    return mintClientSeatSession(env, tenantSlug, uRow, String(body.device || 'Passkey'), ipHash, url);
+    return mintClientSeatSession(
+      env,
+      ver.tenantSlug,
+      ver.uRow,
+      String(body.device || 'Passkey'),
+      ipHash,
+      effUrl,
+      ctx ? ctx.cookiePath : '/app'
+    );
   }
 
   if (!access || !access.ok) {
@@ -2361,28 +2726,41 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
   if (!isValidClientSlug(tenantSlug)) {
     return jsonResponse({ ok: false, error: 'Invalid workspace identifier.' }, 400);
   }
+  const ctx = await resolveClientRequestContext(request, env, url);
+  if (ctx.forged) {
+    return jsonResponse({ ok: false, error: 'Invalid tenant proxy signature.' }, 403);
+  }
+  if (ctx.onSubdomain && ctx.proxySlug !== tenantSlug) {
+    return jsonResponse({ ok: false, error: 'Not found' }, 404);
+  }
   if (request.headers.get('X-ISABI-Demo') === '1') {
     return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
   }
   const action = parts.slice(2).join('/').toLowerCase();
 
   if (action === 'auth/login' && request.method === 'POST') {
-    return handleClientLogin(request, env, tenantSlug, url, body, parseError);
+    return handleClientLogin(request, env, tenantSlug, url, body, parseError, ctx);
   }
   if (action === 'auth/totp/verify-login' && request.method === 'POST') {
-    return handleClientTotpVerifyLogin(request, env, tenantSlug, url, body, parseError);
+    return handleClientTotpVerifyLogin(request, env, tenantSlug, url, body, parseError, ctx);
+  }
+  if (action === 'auth/handoff' && request.method === 'POST') {
+    return handleClientHandoffRedeem(request, env, tenantSlug, url, body, parseError, ctx);
+  }
+  if (action === 'auth/owner-launch' && request.method === 'POST') {
+    return handleClientOwnerLaunchRedeem(request, env, tenantSlug, url, body, parseError, ctx);
   }
   if (action === 'auth/passkeys' && request.method === 'POST') {
     const pkAct = String((body && body.action) || '').trim().toLowerCase();
     if (pkAct === 'login_options' || pkAct === 'login_verify') {
-      return handleClientPasskeys(request, env, tenantSlug, null, url, body, parseError);
+      return handleClientPasskeys(request, env, tenantSlug, null, url, body, parseError, ctx);
     }
   }
   if (action === 'auth/logout' && request.method === 'POST') {
-    return handleClientLogout(request, env, tenantSlug, url);
+    return handleClientLogout(request, env, tenantSlug, url, ctx);
   }
   if (action === 'auth/me' && request.method === 'GET') {
-    const access = await extractAndVerifyClientAccess(request, env, tenantSlug, ownerSession);
+    const access = await extractAndVerifyClientAccess(request, env, tenantSlug, ownerSession, ctx);
     if (!access.ok) {
       if (access.crossTenant) {
         return jsonResponse({ ok: false, authenticated: false, tenantSlug, error: access.error }, 403);
@@ -2392,7 +2770,7 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
     return jsonResponse({ ok: true, authenticated: true, tenantSlug, access: publicAccessInfo(access) });
   }
 
-  const access = await extractAndVerifyClientAccess(request, env, tenantSlug, ownerSession);
+  const access = await extractAndVerifyClientAccess(request, env, tenantSlug, ownerSession, ctx);
   if (!access.ok) {
     return jsonResponse({ ok: false, error: access.error || 'Authentication required.' }, access.status || 401);
   }
@@ -2401,10 +2779,10 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
     return handleClientSnapshotGet(request, env, tenantSlug, access);
   }
   if (action === 'presets') {
-    return handleClientPresets(request, env, tenantSlug, access, body, parseError, url);
+    return handleClientPresets(request, env, tenantSlug, access, body, parseError, ctx.effectiveUrl);
   }
   if (action === 'pins') {
-    return handleClientPins(request, env, tenantSlug, access, body, parseError, url);
+    return handleClientPins(request, env, tenantSlug, access, body, parseError, ctx.effectiveUrl);
   }
   if (action === 'workbook') {
     return handleClientWorkbook(request, env, tenantSlug, access, rawBytes, body, parseError);
@@ -2416,7 +2794,7 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
     return handleClientTotpManage(request, env, tenantSlug, access, body, parseError);
   }
   if (action === 'auth/passkeys') {
-    return handleClientPasskeys(request, env, tenantSlug, access, url, body, parseError);
+    return handleClientPasskeys(request, env, tenantSlug, access, url, body, parseError, ctx);
   }
   if (action === 'auth/pin') {
     return handleClientPinRotate(request, env, tenantSlug, access, body, parseError);
@@ -2434,6 +2812,424 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
       tenantSlug,
       stepUpOk: false,
     });
+  }
+
+  return jsonResponse({ ok: false, error: 'Not found' }, 404);
+}
+
+export async function handleUnifiedClientAuthApi(request, env, parts, url, body, parseError) {
+  if (!Array.isArray(parts) || parts.length !== 2 || parts[0] !== 'client-auth') {
+    return jsonResponse({ ok: false, error: 'Not found' }, 404);
+  }
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'POST required.' }, 405);
+  }
+  if (request.headers.get('X-ISABI-Demo') === '1') {
+    return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
+  }
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  if (!env || !env.DB) {
+    return jsonResponse({ ok: false, error: 'Database unavailable.' }, 503);
+  }
+  const ctx = await resolveClientRequestContext(request, env, url);
+  if (ctx.forged) {
+    return jsonResponse({ ok: false, error: 'Invalid tenant proxy signature.' }, 403);
+  }
+  if (ctx.onSubdomain) {
+    return jsonResponse({ ok: false, error: 'Not found' }, 404);
+  }
+  if (!isSameOriginCookieMutation(request, env)) {
+    return jsonResponse({ ok: false, error: 'Cross-origin request rejected.' }, 403);
+  }
+  await ensureClientAuthSchema(env.DB);
+  const sub = String(parts[1] || '').trim().toLowerCase();
+  const ipHash = await hashClientIp(request);
+
+  if (sub === 'login') {
+    const email = String(body.email || '').trim().toLowerCase();
+    const pin = String(body.pin || '').trim();
+    const requestedSlug = String(body.tenantSlug || '').trim().toLowerCase();
+    if (!email || !pin) {
+      return jsonResponse({ ok: false, error: 'Email and Access PIN are required.' }, 400);
+    }
+    const emailHash = (await sha256Hex('unified:' + email)).slice(0, 16);
+    const [rlIp, rlEm] = await Promise.all([
+      checkD1RateLimit(env, `client-uni-ip:${ipHash}`, 20, 300, { failClosed: true }),
+      checkD1RateLimit(env, `client-uni-em:${emailHash}`, 10, 300, { failClosed: true })
+    ]);
+    if (!rlIp.allowed || !rlEm.allowed) {
+      return jsonResponse({ ok: false, rate_limited: true, error: 'Too many failed sign-in attempts. Please wait 5 minutes.' }, 429, { 'Retry-After': '300' });
+    }
+
+    const clientRowsRes = await env.DB.prepare(
+      `SELECT cu.*, ct.client_name, ct.vertical
+       FROM client_users cu
+       JOIN client_tenants ct ON ct.tenant_slug = cu.tenant_slug
+       WHERE lower(cu.email) = ?1`
+    ).bind(email).all().catch(() => ({ results: [] }));
+    const activeClientRows = (clientRowsRes.results || []).filter(r => String(r.status || 'Active').trim().toLowerCase() === 'active');
+
+    const staffRow = await env.DB.prepare(
+      'SELECT id, email, pin_code, status FROM users WHERE lower(email) = ?1 LIMIT 1'
+    ).bind(email).first().catch(() => null);
+    const activeStaffRow = (staffRow && String(staffRow.status || 'Active').trim().toLowerCase() === 'active') ? staffRow : null;
+
+    const matchedClients = [];
+    let didVerify = false;
+    const nowIso = new Date().toISOString();
+    for (const r of activeClientRows) {
+      didVerify = true;
+      const pRes = await verifySeatPin(pin, r.pin_code || '');
+      if (pRes.ok) {
+        if (pRes.needsUpgrade) {
+          const newHash = await hashSeatPin(pin);
+          await env.DB.prepare('UPDATE client_users SET pin_code = ?1, updated_at = ?2 WHERE id = ?3 AND tenant_slug = ?4')
+            .bind(newHash, nowIso, String(r.id), String(r.tenant_slug)).run().catch(() => {});
+        }
+        matchedClients.push(r);
+      }
+    }
+
+    let staffMatched = false;
+    if (!matchedClients.length && activeStaffRow) {
+      didVerify = true;
+      const sRes = await verifySeatPin(pin, activeStaffRow.pin_code || '');
+      if (sRes.ok) staffMatched = true;
+    }
+
+    if (!didVerify) {
+      await verifySeatPin(pin, DUMMY_PBKDF2_HASH);
+    }
+
+    if (!matchedClients.length && !staffMatched) {
+      return jsonResponse({ ok: false, error: 'Invalid email or Access PIN.' }, 401);
+    }
+
+    if (!matchedClients.length && staffMatched) {
+      return jsonResponse({
+        ok: true,
+        target: 'command_center',
+        redirectUrl: '/app/'
+      });
+    }
+
+    let picked = null;
+    if (matchedClients.length > 1) {
+      if (requestedSlug) {
+        picked = matchedClients.find(m => String(m.tenant_slug || '').trim().toLowerCase() === requestedSlug) || null;
+      }
+      if (!picked) {
+        return jsonResponse({
+          ok: true,
+          chooseWorkspace: true,
+          workspaces: matchedClients.map(m => ({
+            tenantSlug: String(m.tenant_slug || '').trim().toLowerCase(),
+            clientName: String(m.client_name || formatTenantDisplayFromSlug(m.tenant_slug)),
+            vertical: String(m.vertical || '')
+          }))
+        });
+      }
+    } else {
+      picked = matchedClients[0];
+    }
+
+    const pickedSlug = String(picked.tenant_slug || '').trim().toLowerCase();
+    const totpRow = await env.DB.prepare(
+      'SELECT secret_enc FROM client_user_totp WHERE tenant_slug = ?1 AND user_id = ?2 LIMIT 1'
+    ).bind(pickedSlug, String(picked.id)).first();
+    if (totpRow && String(totpRow.secret_enc || '').trim()) {
+      const chal = await createClientAuthChallenge(env.DB, {
+        tenantSlug: pickedSlug,
+        purpose: 'unified_totp_login',
+        userId: String(picked.id),
+        rpId: ipHash,
+        ttlMs: CLIENT_TOTP_LOGIN_TTL_MS
+      });
+      return jsonResponse({
+        ok: true,
+        totpRequired: true,
+        tenantSlug: pickedSlug,
+        challengeId: chal.challengeId,
+        challengeToken: chal.challenge
+      });
+    }
+
+    const handoffTicket = await mintClientHandoffTicket(env.DB, {
+      tenantSlug: pickedSlug,
+      userId: String(picked.id),
+      ipHash
+    });
+    return jsonResponse({
+      ok: true,
+      tenantSlug: pickedSlug,
+      redirectUrl: buildTenantTargetUrl(url, pickedSlug, { handoff: handoffTicket })
+    });
+  }
+
+  if (sub === 'totp-verify') {
+    const rlIp = await checkD1RateLimit(env, `client-uni-totp-ip:${ipHash}`, 15, 300, { failClosed: true });
+    if (!rlIp.allowed) {
+      return jsonResponse({ ok: false, rate_limited: true, error: 'Too many verification attempts. Please wait 5 minutes.' }, 429, { 'Retry-After': '300' });
+    }
+    const challengeId = String(body.challengeId || '').trim();
+    const challengeToken = String(body.challengeToken || '').trim();
+    const code = String(body.code || '').replace(/\s+/g, '');
+    if (!challengeId || !challengeToken || !/^\d{6}$/.test(code)) {
+      return jsonResponse({ ok: false, error: 'Valid verification challenge and 6-digit code are required.' }, 400);
+    }
+    const nowMs = Date.now();
+    const chalRow = await env.DB.prepare(
+      `SELECT * FROM client_auth_challenges
+       WHERE id = ?1 AND purpose = 'unified_totp_login' AND consumed_at = '' AND expires_at_ms >= ?2
+       LIMIT 1`
+    ).bind(challengeId, nowMs).first();
+    if (!chalRow || !(await constantTimeEqual(challengeToken, String(chalRow.challenge_b64u || '')))) {
+      return jsonResponse({ ok: false, error: 'Authenticator challenge expired or invalid.' }, 401);
+    }
+    const tenantSlug = String(chalRow.tenant_slug || '').trim().toLowerCase();
+    const userId = String(chalRow.user_id || '').trim();
+    const rlSeat = await checkD1RateLimit(env, `client-totp-seat:${tenantSlug}:${userId}`, 5, 900, { failClosed: true });
+    if (!rlSeat.allowed) {
+      await env.DB.prepare('UPDATE client_auth_challenges SET consumed_at = ?1 WHERE id = ?2')
+        .bind(new Date(nowMs).toISOString(), challengeId).run().catch(() => {});
+      return jsonResponse({ ok: false, rate_limited: true, error: 'Too many invalid Authenticator codes. Sign-in locked for 15 minutes.' }, 429, { 'Retry-After': '900' });
+    }
+    const uRow = await env.DB.prepare(
+      'SELECT * FROM client_users WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1'
+    ).bind(userId, tenantSlug).first();
+    if (!uRow || String(uRow.status || 'Active').trim().toLowerCase() !== 'active') {
+      return jsonResponse({ ok: false, error: 'Client account is inactive or revoked.' }, 403);
+    }
+    const totpRow = await env.DB.prepare(
+      'SELECT * FROM client_user_totp WHERE tenant_slug = ?1 AND user_id = ?2 LIMIT 1'
+    ).bind(tenantSlug, userId).first();
+    const secretB32 = totpRow && totpRow.secret_enc ? await decryptClientTotpSecret(env, tenantSlug, userId, totpRow.secret_enc) : '';
+    if (!secretB32) {
+      return jsonResponse({ ok: false, error: 'Authenticator is not configured for this seat.' }, 401);
+    }
+    const ver = await verifyTotpWindow(secretB32, code, {
+      algorithm: totpRow.algorithm || 'SHA-1',
+      digits: Number(totpRow.digits || 6),
+      period: Number(totpRow.period || 30),
+      lastUsedStep: Number(totpRow.last_used_step || 0),
+      nowMs
+    });
+    if (!ver.ok) {
+      return jsonResponse({
+        ok: false,
+        error: ver.replayed ? 'This 6-digit code was already used. Wait for the next code.' : 'Invalid 6-digit Authenticator code.'
+      }, 401);
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    const burnRes = await env.DB.prepare(
+      'UPDATE client_user_totp SET last_used_step = ?1, last_used_at = ?2 WHERE tenant_slug = ?3 AND user_id = ?4 AND last_used_step < ?1'
+    ).bind(ver.matchedStep, nowIso, tenantSlug, userId).run();
+    if (!burnRes || !burnRes.meta || burnRes.meta.changes !== 1) {
+      return jsonResponse({ ok: false, error: 'This 6-digit code was already used. Wait for the next code.' }, 401);
+    }
+    const chalRes = await env.DB.prepare(
+      "UPDATE client_auth_challenges SET consumed_at = ?1 WHERE id = ?2 AND consumed_at = ''"
+    ).bind(nowIso, challengeId).run();
+    if (!chalRes || !chalRes.meta || chalRes.meta.changes !== 1) {
+      return jsonResponse({ ok: false, error: 'Authenticator challenge already consumed.' }, 401);
+    }
+    const handoffTicket = await mintClientHandoffTicket(env.DB, {
+      tenantSlug,
+      userId,
+      ipHash
+    });
+    return jsonResponse({
+      ok: true,
+      tenantSlug,
+      redirectUrl: buildTenantTargetUrl(url, tenantSlug, { handoff: handoffTicket })
+    });
+  }
+
+  if (sub === 'passkeys') {
+    const rp = resolveWebAuthnRp(request, url);
+    if (!rp.ok) return jsonResponse({ ok: false, error: rp.error }, rp.status || 400);
+    const pkAct = String(body.action || '').trim().toLowerCase();
+    if (pkAct === 'login_options') {
+      const rl = await checkD1RateLimit(env, `client-uni-pk-opt:${ipHash}`, 20, 300, { failClosed: true });
+      if (!rl.allowed) return jsonResponse({ ok: false, rate_limited: true, error: 'Too many passkey requests. Please wait.' }, 429);
+      const chal = await createClientAuthChallenge(env.DB, {
+        tenantSlug: '__unified__',
+        purpose: 'unified_passkey_login',
+        rpId: rp.rpId,
+        origin: rp.expectedOrigin,
+        ttlMs: CLIENT_PASSKEY_CHAL_TTL_MS
+      });
+      return jsonResponse({
+        ok: true,
+        challengeId: chal.challengeId,
+        options: {
+          challenge: chal.challenge,
+          rpId: rp.rpId,
+          allowCredentials: [],
+          userVerification: 'required',
+          timeout: 60000
+        }
+      });
+    }
+    if (pkAct === 'login_verify') {
+      const rl = await checkD1RateLimit(env, `client-uni-pk-ver:${ipHash}`, 15, 300, { failClosed: true });
+      if (!rl.allowed) return jsonResponse({ ok: false, rate_limited: true, error: 'Too many passkey sign-in attempts. Please wait.' }, 429);
+      const ver = await verifyClientPasskeyAssertion(env, {
+        challengeId: String(body.challengeId || '').trim(),
+        challengeTenantSlug: '__unified__',
+        challengePurpose: 'unified_passkey_login',
+        rp,
+        cred: body.credential && typeof body.credential === 'object' ? body.credential : null,
+        restrictTenantSlug: ''
+      });
+      if (!ver.ok) {
+        const out = { ok: false, error: ver.error };
+        if (ver.code) out.code = ver.code;
+        return jsonResponse(out, ver.status || 401);
+      }
+      const handoffTicket = await mintClientHandoffTicket(env.DB, {
+        tenantSlug: ver.tenantSlug,
+        userId: String(ver.uRow.id),
+        ipHash
+      });
+      return jsonResponse({
+        ok: true,
+        tenantSlug: ver.tenantSlug,
+        redirectUrl: buildTenantTargetUrl(url, ver.tenantSlug, { handoff: handoffTicket })
+      });
+    }
+  }
+
+  return jsonResponse({ ok: false, error: 'Not found' }, 404);
+}
+
+export async function handleOwnerClientsApi(request, env, parts, url, ownerSession, body, parseError) {
+  if (!Array.isArray(parts) || parts[0] !== 'owner_clients') {
+    return jsonResponse({ ok: false, error: 'Not found' }, 404);
+  }
+  if (request.headers.get('X-ISABI-Demo') === '1') {
+    return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
+  }
+  if (!ownerSession) {
+    return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
+  }
+  const ownerInfo = await verifyPlatformOwnerD1Active(request, env, ownerSession);
+  if (!ownerInfo) {
+    return jsonResponse({ ok: false, error: 'Client workspaces launcher is restricted to Platform Owner seats.' }, 403);
+  }
+  if (!isSameOriginCookieMutation(request, env)) {
+    return jsonResponse({ ok: false, error: 'Cross-origin request rejected.' }, 403);
+  }
+  await ensureClientAuthSchema(env.DB);
+
+  if (request.method === 'GET' && parts.length === 1) {
+    const tRes = await env.DB.prepare(
+      'SELECT tenant_slug, client_name, vertical, schema_version, updated_at FROM client_tenants ORDER BY tenant_slug ASC'
+    ).all();
+    const uRes = await env.DB.prepare(
+      'SELECT tenant_slug, role, status FROM client_users'
+    ).all().catch(() => ({ results: [] }));
+    const wRes = await env.DB.prepare(
+      'SELECT tenant_slug, file_name, as_of, uploaded_at FROM client_workbooks'
+    ).all().catch(() => ({ results: [] }));
+    const invRes = await env.DB.prepare(
+      "SELECT tenant_slug, COUNT(*) AS cnt FROM client_invoices WHERE tenant_slug != '' GROUP BY tenant_slug"
+    ).all().catch(() => ({ results: [] }));
+
+    const seatStats = new Map();
+    for (const u of (uRes.results || [])) {
+      const slug = String(u.tenant_slug || '').trim().toLowerCase();
+      if (!slug) continue;
+      const cur = seatStats.get(slug) || { activeSeats: 0, totalSeats: 0, adminSeats: 0 };
+      cur.totalSeats += 1;
+      const active = String(u.status || 'Active').trim().toLowerCase() === 'active';
+      if (active) {
+        cur.activeSeats += 1;
+        if (ADMIN_CLIENT_ROLES.test(String(u.role || '').trim())) {
+          cur.adminSeats += 1;
+        }
+      }
+      seatStats.set(slug, cur);
+    }
+    const wbMap = new Map();
+    for (const w of (wRes.results || [])) {
+      const slug = String(w.tenant_slug || '').trim().toLowerCase();
+      if (slug) wbMap.set(slug, w);
+    }
+    const invMap = new Map();
+    for (const ir of (invRes.results || [])) {
+      const slug = String(ir.tenant_slug || '').trim().toLowerCase();
+      if (slug) invMap.set(slug, Number(ir.cnt || 0));
+    }
+
+    const tenants = (tRes.results || []).map(t => {
+      const slug = String(t.tenant_slug || '').trim().toLowerCase();
+      const ss = seatStats.get(slug) || { activeSeats: 0, totalSeats: 0, adminSeats: 0 };
+      const wb = wbMap.get(slug) || null;
+      const invCnt = invMap.get(slug) || 0;
+      return {
+        tenantSlug: slug,
+        clientName: String(t.client_name || formatTenantDisplayFromSlug(slug)),
+        vertical: String(t.vertical || ''),
+        schemaVersion: Number(t.schema_version || 1),
+        updatedAt: String(t.updated_at || ''),
+        activeSeats: ss.activeSeats,
+        totalSeats: ss.totalSeats,
+        adminSeats: ss.adminSeats,
+        hasOverlayWorkbook: Boolean(wb),
+        workbookFileName: wb ? String(wb.file_name || '') : '',
+        workbookAsOf: wb ? String(wb.as_of || '') : '',
+        workbookUpdatedAt: wb ? String(wb.uploaded_at || '') : '',
+        invoiceCount: invCnt,
+        subdomainUrl: `https://${slug}.isabisystems.com/`,
+        pathUrl: `/app/client/${encodeURIComponent(slug)}`
+      };
+    });
+    tenants.sort((a, b) => (
+      ((b.activeSeats + b.invoiceCount) - (a.activeSeats + a.invoiceCount))
+      || a.clientName.localeCompare(b.clientName)
+    ));
+    return jsonResponse({ ok: true, tenants });
+  }
+
+  if (request.method === 'POST' && parts.length === 1) {
+    if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+      return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+    }
+    const act = String(body.action || '').trim().toLowerCase();
+    if (act === 'launch_ticket') {
+      const tenantSlug = String(body.tenantSlug || '').trim().toLowerCase();
+      if (!isValidClientSlug(tenantSlug)) {
+        return jsonResponse({ ok: false, error: 'Invalid workspace identifier.' }, 400);
+      }
+      const tRow = await env.DB.prepare('SELECT tenant_slug FROM client_tenants WHERE tenant_slug = ?1 LIMIT 1')
+        .bind(tenantSlug).first();
+      if (!tRow) {
+        return jsonResponse({ ok: false, error: 'Client workspace not found.' }, 404);
+      }
+      const target = String(body.target || '').trim().toLowerCase() === 'seats' ? 'seats' : 'overview';
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const rawTicket = `cplt1_${u8ToB64Url(crypto.getRandomValues(new Uint8Array(24)))}`;
+      const ticketHash = await sha256Hex('isabi-cplt1:' + rawTicket);
+      const id = `col_${nowMs}_${u8ToB64Url(crypto.getRandomValues(new Uint8Array(8)))}`;
+      await env.DB.prepare('DELETE FROM client_auth_challenges WHERE expires_at_ms < ?1').bind(nowMs - 60000).run().catch(() => {});
+      await env.DB.prepare(
+        `INSERT INTO client_auth_challenges (
+           id, tenant_slug, purpose, user_id, caller_sid, challenge_b64u, rp_id, origin, expires_at_ms, consumed_at, created_at
+         ) VALUES (?1, ?2, 'owner_launch', ?3, ?4, ?5, '', '', ?6, '', ?7)`
+      ).bind(id, tenantSlug, ownerInfo.userId, ownerInfo.ownerSid, ticketHash, nowMs + CLIENT_HANDOFF_TTL_MS, nowIso).run();
+      return jsonResponse({
+        ok: true,
+        tenantSlug,
+        launchUrl: buildTenantTargetUrl(url, tenantSlug, {
+          owner_launch: rawTicket,
+          hash: target === 'seats' ? 'seats' : ''
+        })
+      });
+    }
   }
 
   return jsonResponse({ ok: false, error: 'Not found' }, 404);
