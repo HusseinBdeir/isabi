@@ -2170,6 +2170,91 @@ function isTrdLandedAllocMutationEdge(bucketOrEk, incObj, prevObj = null) {
   return false;
 }
 
+const TRD_SHOWROOM_PRICE_BKTS_EDGE = new Set(['trd_trucks', 'trd_stock', 'trd_parts']);
+const TRD_SHOWROOM_PRICE_EDIT_RE_EDGE = /^(?:WF::)?(?:trd_trucks|trd_stock|trd_parts)::/i;
+const TRD_SHOWROOM_PRICE_ALLOWED_KEYS_EDGE = new Set([
+  'list_price_usd', 'retail_usd', '_lc_price_edit', '_lc_price_edit_at',
+  'company', 'domainTblKey', 'id', 'rev', 'updated_at', 'updatedAt', '_revBumped'
+]);
+
+function canEditTrdShowroomPriceSession(session) {
+  if (!session) return false;
+  if (session.build_ticket) return true;
+  if (String(session.status || 'Active').trim().toLowerCase() === 'suspended' || Boolean(session.locked)) return false;
+  const perms = getSessionWritePerms(session);
+  return perms.roleKey === 'Full Access (Owner)' || perms.roleKey === 'Supervisor + Entry' || perms.roleKey === 'Supervisor';
+}
+
+function isTrdShowroomPriceProtectedRecordEdge(obj, bucketOrEk = '') {
+  if (!obj || typeof obj !== 'object') return false;
+  const keyStr = String(bucketOrEk || '').trim();
+  const tblLow = String(obj.domainTblKey || keyStr).trim().toLowerCase();
+  if (!TRD_SHOWROOM_PRICE_BKTS_EDGE.has(tblLow) && !TRD_SHOWROOM_PRICE_EDIT_RE_EDGE.test(keyStr)) return false;
+  return Boolean(obj._lc_price_edit || String(obj._lc_price_edit_at || '').trim());
+}
+
+function isTrdShowroomPriceMutationEdge(bucketOrEk, incObj, prevObj = null) {
+  if (!incObj || typeof incObj !== 'object') return false;
+  const keyStr = String(bucketOrEk || '').trim();
+  const tblLow = String(incObj.domainTblKey || keyStr).trim().toLowerCase();
+  const isEditKey = TRD_SHOWROOM_PRICE_EDIT_RE_EDGE.test(keyStr);
+  if (!TRD_SHOWROOM_PRICE_BKTS_EDGE.has(tblLow) && !isEditKey) return false;
+  const prev = (prevObj && typeof prevObj === 'object') ? prevObj : null;
+  const priceAt = String(incObj._lc_price_edit_at || '').trim();
+  const hasListVal = Object.prototype.hasOwnProperty.call(incObj, 'list_price_usd') && incObj.list_price_usd !== null && incObj.list_price_usd !== undefined && incObj.list_price_usd !== '';
+  const hasRetailVal = Object.prototype.hasOwnProperty.call(incObj, 'retail_usd') && incObj.retail_usd !== null && incObj.retail_usd !== undefined && incObj.retail_usd !== '';
+  if (prev === null) {
+    if (Boolean(incObj._lc_price_edit) || Boolean(priceAt)) return true;
+    if (isEditKey) return Boolean(hasListVal || hasRetailVal);
+    return false;
+  }
+  if (Boolean(incObj._lc_price_edit) && !Boolean(prev._lc_price_edit)) return true;
+  if (priceAt && priceAt !== String(prev._lc_price_edit_at || '').trim()) return true;
+  for (const k of ['list_price_usd', 'retail_usd']) {
+    if (Object.prototype.hasOwnProperty.call(incObj, k)) {
+      const rawN = incObj[k];
+      const rawP = prev[k];
+      const nv = (rawN !== null && rawN !== undefined && rawN !== '') ? Number(rawN) : 0;
+      const pv = (rawP !== null && rawP !== undefined && rawP !== '') ? Number(rawP) : 0;
+      if (!Number.isFinite(nv)) return true;
+      if (Math.abs(nv - (Number.isFinite(pv) ? pv : 0)) > 0.005) return true;
+      if (isEditKey && !Object.prototype.hasOwnProperty.call(prev, k) && rawN !== null && rawN !== undefined && rawN !== '') return true;
+    }
+  }
+  return false;
+}
+
+function isPureTrdShowroomPriceEditEdge(bucketOrEk, incObj, prevObj = null) {
+  if (!incObj || typeof incObj !== 'object') return false;
+  const keyStr = String(bucketOrEk || '').trim();
+  const tblLow = String(incObj.domainTblKey || keyStr).trim().toLowerCase();
+  if (!TRD_SHOWROOM_PRICE_BKTS_EDGE.has(tblLow) && !TRD_SHOWROOM_PRICE_EDIT_RE_EDGE.test(keyStr)) return false;
+  if (Boolean(incObj.voided)) return false;
+  if (hasAnyGpsField(incObj) || hasExplicitGpsKeyInPayload(incObj)) return false;
+  for (const k of ['list_price_usd', 'retail_usd']) {
+    if (Object.prototype.hasOwnProperty.call(incObj, k)) {
+      const rawV = incObj[k];
+      if (rawV === null || rawV === undefined || rawV === '' || typeof rawV === 'boolean') return false;
+      const v = Number(rawV);
+      if (!Number.isFinite(v) || v <= 0.005) return false;
+    }
+  }
+  const prev = (prevObj && typeof prevObj === 'object') ? prevObj : null;
+  if (prev === null) {
+    const keys = Object.keys(incObj);
+    if (!keys.length || !keys.every(k => TRD_SHOWROOM_PRICE_ALLOWED_KEYS_EDGE.has(k))) return false;
+    return Boolean(incObj._lc_price_edit || Object.prototype.hasOwnProperty.call(incObj, 'list_price_usd') || Object.prototype.hasOwnProperty.call(incObj, 'retail_usd'));
+  }
+  if (Boolean(prev.voided)) return false;
+  const allKeys = new Set([...Object.keys(incObj), ...Object.keys(prev)]);
+  const changed = [];
+  for (const k of allKeys) {
+    if (JSON.stringify(incObj[k]) !== JSON.stringify(prev[k])) changed.push(k);
+  }
+  if (!changed.length || !changed.every(k => TRD_SHOWROOM_PRICE_ALLOWED_KEYS_EDGE.has(k))) return false;
+  return changed.some(k => k === 'list_price_usd' || k === 'retail_usd' || k === '_lc_price_edit' || k === '_lc_price_edit_at');
+}
+
 function redactTrdImportLandedForLensEdge(row, canExpenses, canTax) {
   if ((canExpenses && canTax) || !row || typeof row !== 'object') return row;
   const out = Object.assign({}, row);
@@ -8640,6 +8725,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
   const canDomCatMedia = canManageCatalogMediaSession(session);
   const canDomTrdPacking = canManageTrdPackingScanSession(session);
   const canDomTrdLc = canManageTrdLandedAllocSession(session);
+  const canDomTrdPrice = canEditTrdShowroomPriceSession(session);
   if (request.method === 'GET') {
     const [cRes, eRes] = await env.DB.batch([
       env.DB.prepare('SELECT bucket, row_id, company, payload_json FROM industry_custom_rows ORDER BY updated_at DESC'),
@@ -8829,6 +8915,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!canDomTrdLc && isTrdLandedAllocMutationEdge(bucket, r, exObj)) {
           return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Purchasing permission required to allocate landed cost.' }, 403);
         }
+        if (!canDomTrdPrice && (isTrdShowroomPriceMutationEdge(bucket, r, exObj) || (Boolean(incVoid) && isTrdShowroomPriceProtectedRecordEdge(exObj, bucket)))) {
+          return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to edit Trading showroom prices.' }, 403);
+        }
         const exCo = canonicalizeCompanyName(ex.company || (exObj && (exObj.company || exObj.fromCo || exObj.resort || exObj.entity)) || '');
         const exInd = inferDomainIndustry(exObj, bucket);
         if (restrictRls && (!exCo || !canAccessCompany(session, exCo) || (exInd && !canAccessGeoIndustrySession(session, exInd)))) {
@@ -8877,10 +8966,15 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!perms.canWriteGeoConfig && gpsChanged) {
           return await rejectDomainGeo403('Supervisor + Entry or Geo-authorized seat required to modify location coordinates.', { industry: rowInd || exInd, company: co || exCo, target_id: rid, target_label: String(r.name || exObj.name || rid), detail: { bucket } });
         }
+        const mergedForRowPrice = Object.assign({}, exObj, rowToWrite);
+        const allowTrdPriceRow = Boolean(!gpsChanged && Boolean(exVoid) === Boolean(incVoid) && !incVoid && canDomTrdPrice && isPureTrdShowroomPriceEditEdge(bucket, mergedForRowPrice, exObj));
         if (!perms.modifyText && !perms.modifyData && !((isTrdResBkt && canDomTrdRes) || (isCatMediaBkt && canDomCatMedia))) {
           const allowVoidOnly = Boolean(perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged) && !gpsChanged && !hasNonVoidFieldChange(exObj, rowToWrite));
-          if (!allowVoidOnly) {
+          if (!allowVoidOnly && !allowTrdPriceRow) {
             return jsonResponse({ ok: false, error: 'Role permission: read-only seat cannot modify existing domain records.' }, 403);
+          }
+          if (allowTrdPriceRow) {
+            rowToWrite = mergedForRowPrice;
           }
           if (voidNoteChanged) {
             rowToWrite = Object.assign({}, exObj, {
@@ -8894,7 +8988,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
           if (!deferredNon403) deferredNon403 = { body: { ok: false, error: 'Invalid GPS coordinates.' }, status: 400 };
           continue;
         }
-        if (perms.modifyText && !perms.modifyData) {
+        if (perms.modifyText && !perms.modifyData && !allowTrdPriceRow) {
           enforceStrictNumericLockFromOrig(exObj, rowToWrite);
         }
         sanitizeIncomingTwinKeys(rowToWrite, exObj, session, perms);
@@ -8919,6 +9013,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         }
         if (!canDomTrdLc && isTrdLandedAllocMutationEdge(bucket, r, null)) {
           return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Purchasing permission required to allocate landed cost.' }, 403);
+        }
+        if (!canDomTrdPrice && isTrdShowroomPriceMutationEdge(bucket, r, null)) {
+          return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to edit Trading showroom prices.' }, 403);
         }
         if (!perms.canEnterAny && !((isTrdResBkt && canDomTrdRes) || (isCatMediaBkt && canDomCatMedia))) {
           return jsonResponse({ ok: false, error: 'Role permission: seat cannot create domain records.' }, 403);
@@ -9025,6 +9122,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!canDomTrdLc && isTrdLandedAllocMutationEdge(ek, ev, exObj)) {
         return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Purchasing permission required to allocate landed cost.' }, 403);
       }
+      if (!canDomTrdPrice && (isTrdShowroomPriceMutationEdge(ek, ev, exObj) || (Boolean(incVoid) && isTrdShowroomPriceProtectedRecordEdge(exObj, ek)))) {
+        return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to edit Trading showroom prices.' }, 403);
+      }
       if (restrictRls) {
         const exCo = canonicalizeCompanyName((exObj && (exObj.company || exObj.fromCo || exObj.resort || exObj.entity)) || '');
         const exInd = inferDomainIndustry(exObj, ek);
@@ -9065,16 +9165,20 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!perms.canWriteGeoConfig && gpsChanged) {
         return await rejectDomainGeo403('Supervisor + Entry or Geo-authorized seat required to modify location coordinates.', { industry: edInd, company: edCo, target_id: ek, target_label: String(editToWrite.name || exObj.name || ek), detail: { editKey: ek } });
       }
+      const mergedForPrice = Object.assign({}, exObj, editToWrite);
+      const allowTrdPriceEdit = Boolean(!gpsChanged && Boolean(exVoid) === Boolean(incVoid) && !incVoid && canDomTrdPrice && isPureTrdShowroomPriceEditEdge(ek, mergedForPrice, exObj));
       if (!perms.modifyText && !perms.modifyData && !((isTrdResEdit && canDomTrdRes) || (isCatMediaEdit && canDomCatMedia))) {
         const allowVoidOnly = Boolean(perms.voidData && (Boolean(exVoid) !== Boolean(incVoid) || voidNoteChanged) && !gpsChanged && !hasNonVoidFieldChange(exObj, editToWrite));
         const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !gpsChanged);
         const mergedForSale = Object.assign({}, exObj, editToWrite);
         const allowTrdSaleMark = Boolean(!gpsChanged && Boolean(exVoid) === Boolean(incVoid) && !incVoid && canMarkTrdTruckSoldEdge(ek, mergedForSale, exObj, perms));
-        if (!allowVoidOnly && !allowPeriodClose && !allowTrdSaleMark) {
+        if (!allowVoidOnly && !allowPeriodClose && !allowTrdSaleMark && !allowTrdPriceEdit) {
           return jsonResponse({ ok: false, error: 'Role permission: read-only seat cannot modify existing domain records.' }, 403);
         }
         if (allowTrdSaleMark) {
           editToWrite = mergedForSale;
+        } else if (allowTrdPriceEdit) {
+          editToWrite = mergedForPrice;
         }
         if (voidNoteChanged) {
           editToWrite = Object.assign({}, exObj, {
@@ -9089,7 +9193,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!deferredNon403) deferredNon403 = { body: { ok: false, error: 'Invalid GPS coordinates.' }, status: 400 };
         continue;
       }
-      if (perms.modifyText && !perms.modifyData && !isSparsePureVoid && !(isPeriodLockWf || isStmtMark || isNightCashMark)) {
+      if (perms.modifyText && !perms.modifyData && !isSparsePureVoid && !(isPeriodLockWf || isStmtMark || isNightCashMark) && !allowTrdPriceEdit) {
         enforceStrictNumericLockOnDomainEdit(exObj, editToWrite);
       }
       sanitizeIncomingTwinKeys(editToWrite, exObj, session, perms);
@@ -9115,6 +9219,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!canDomTrdLc && isTrdLandedAllocMutationEdge(ek, ev, null)) {
         return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Purchasing permission required to allocate landed cost.' }, 403);
       }
+      if (!canDomTrdPrice && isTrdShowroomPriceMutationEdge(ek, ev, null)) {
+        return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to edit Trading showroom prices.' }, 403);
+      }
       if (isGuardedMark) {
         const markErr = guardedWorkflowMarkError(ek, null, ev, perms);
         if (markErr) { refusedMarks.push({ key: ek, error: markErr }); continue; }
@@ -9128,11 +9235,12 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       if (!perms.canWriteGeoConfig && (hasAnyGpsField(ev) || hasExplicitGpsKeyInPayload(ev))) {
         return await rejectDomainGeo403('Supervisor + Entry or Geo-authorized seat required to modify location coordinates.', { industry: edInd, company: edCo, target_id: ek, target_label: String(ev.name || ek), detail: { editKey: ek } });
       }
+      const allowTrdPriceNewEdit = Boolean(!incVoid && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev) && canDomTrdPrice && isPureTrdShowroomPriceEditEdge(ek, ev, null));
       if (!perms.modifyText && !perms.modifyData && !((isTrdResEdit && canDomTrdRes) || (isCatMediaEdit && canDomCatMedia))) {
         const allowVoidOnly = Boolean(perms.voidData && incVoid && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
         const allowPeriodClose = Boolean((isPeriodLockWf || isStmtMark || isNightCashMark) && perms.voidData && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev));
         const allowTrdSaleMark = Boolean(!incVoid && !hasAnyGpsField(ev) && !hasExplicitGpsKeyInPayload(ev) && canMarkTrdTruckSoldEdge(ek, ev, null, perms));
-        if (!allowVoidOnly && !allowPeriodClose && !allowTrdSaleMark) {
+        if (!allowVoidOnly && !allowPeriodClose && !allowTrdSaleMark && !allowTrdPriceNewEdit) {
           return jsonResponse({ ok: false, error: 'Role permission: read-only seat cannot edit domain records.' }, 403);
         }
       }
@@ -9140,7 +9248,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         if (!deferredNon403) deferredNon403 = { body: { ok: false, error: 'Invalid GPS coordinates.' }, status: 400 };
         continue;
       }
-      if (perms.modifyText && !perms.modifyData && !(isPeriodLockWf || isStmtMark || isNightCashMark)) {
+      if (perms.modifyText && !perms.modifyData && !(isPeriodLockWf || isStmtMark || isNightCashMark) && !allowTrdPriceNewEdit) {
         enforceStrictNumericLockOnDomainEdit(null, editToWrite);
       }
       sanitizeIncomingTwinKeys(editToWrite, null, session, perms);
@@ -9204,6 +9312,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (!canDomTrdPacking && isTrdPackingRecordEdge(exObj, rid)) {
       return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required to purge Packing List records.' }, 403);
     }
+    if (!canDomTrdPrice && isTrdShowroomPriceProtectedRecordEdge(exObj, bk)) {
+      return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to purge Trading showroom price records.' }, 403);
+    }
     const exCo = canonicalizeCompanyName(ex.company || (exObj && (exObj.company || exObj.fromCo || exObj.resort || exObj.entity)) || '');
     const exInd = inferDomainIndustry(exObj, bk);
     if (restrictRls && (!exCo || !canAccessCompany(session, exCo) || (exInd && !canAccessGeoIndustrySession(session, exInd)))) {
@@ -9256,6 +9367,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     const exObj = safeJsonParse(ex.payload_json, {});
     if (!canDomTrdPacking && TRD_PACKING_EDIT_RE_EDGE.test(ek) && isTrdPackingRecordEdge(exObj, ek)) {
       return jsonResponse({ ok: false, error: 'Owner, Supervisor + Entry, or authorized Inventory/Import modifier permission required to purge Packing List or VIN edits.' }, 403);
+    }
+    if (!canDomTrdPrice && isTrdShowroomPriceProtectedRecordEdge(exObj, ek)) {
+      return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to purge Trading showroom price edits.' }, 403);
     }
     if (isGuardedWorkflowMarkKey(ek)) {
       const markErr = guardedWorkflowMarkError(ek, Object.assign({}, exObj, { voided: Boolean(Number(ex.voided || 0)) }), null, perms);
@@ -11795,6 +11909,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
   const canManageCatMedia = canManageCatalogMediaSession(session);
   const canManageTrdPacking = canManageTrdPackingScanSession(session);
   const canManageTrdLc = canManageTrdLandedAllocSession(session);
+  const canManageTrdPrice = canEditTrdShowroomPriceSession(session);
   const syncLens = getSessionSeatLens(session);
   const canSyncExp = Boolean(syncLens && syncLens.expenses);
   const canSyncTax = Boolean(syncLens && syncLens.tax);
@@ -12117,7 +12232,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       const iList = Array.isArray(incIcr[bk]) ? incIcr[bk] : [];
       const pMap = new Map(pList.filter(x => x && (x.id || x.code)).map(x => [String(x.id || x.code).trim(), x]));
       const d1IcrMap = new Map();
-      if (db && (isReadOnly || !perms.modifyData || !perms.canWriteGeoConfig || !perms.voidData || !canTouchBookScope(session))) {
+      if (db && (isReadOnly || !perms.modifyData || !perms.canWriteGeoConfig || !perms.voidData || !canTouchBookScope(session) || !canManageTrdPrice || !canManageTrdLc || !canManageTrdPacking || !canManageTrdRes || !canManageCatMedia)) {
         const icrProbeIds = [];
         for (const ir of iList) {
           if (!ir || typeof ir !== 'object') continue;
@@ -12157,6 +12272,13 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         }
         const isTrdImpSync = TRD_IMPORT_LANDED_BKTS_EDGE.has(bkLow);
         if (!canManageTrdLc && isTrdLandedAllocMutationEdge(bk, ir, pr)) {
+          if (pr) {
+            outB.push(pr);
+            kept.add(rid);
+          }
+          continue;
+        }
+        if (!canManageTrdPrice && (isTrdShowroomPriceMutationEdge(bk, ir, pr) || (Boolean(ir.voided) && isTrdShowroomPriceProtectedRecordEdge(pr || ir, bk)))) {
           if (pr) {
             outB.push(pr);
             kept.add(rid);
@@ -12232,6 +12354,8 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
               if (mergedIr.restored_at) nextRo.restored_at = mergedIr.restored_at;
             }
             outB.push(nextRo);
+          } else if (canManageTrdPrice && !wasVoid && !Boolean(mergedIr.voided) && !hasGpsFieldMutation(pr, mergedIr) && isPureTrdShowroomPriceEditEdge(bk, mergedIr, pr)) {
+            outB.push(restoreGpsFieldsFromBase(Object.assign({}, pr, mergedIr), pr));
           } else {
             outB.push(pr);
           }
@@ -12257,7 +12381,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           }
           restoreGpsFieldsFromBase(mergedIr, pr);
         }
-        if (perms.modifyText && !perms.modifyData && !isSparsePureVoid) {
+        if (perms.modifyText && !perms.modifyData && !isSparsePureVoid && !(canManageTrdPrice && isPureTrdShowroomPriceEditEdge(bk, mergedIr, pr))) {
           enforceStrictNumericLockFromOrig(pr, mergedIr);
         }
         outB.push(mergedIr);
@@ -12280,7 +12404,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
     const prevIre = (prev.industryRowEdits && typeof prev.industryRowEdits === 'object') ? prev.industryRowEdits : {};
     const incIre = incomingDoc.industryRowEdits;
     const d1IreMap = new Map();
-    if (db && (isReadOnly || !perms.modifyData || !perms.canWriteGeoConfig || !perms.voidData || !canTouchBookScope(session))) {
+    if (db && (isReadOnly || !perms.modifyData || !perms.canWriteGeoConfig || !perms.voidData || !canTouchBookScope(session) || !canManageTrdPrice || !canManageTrdLc || !canManageTrdPacking || !canManageTrdRes || !canManageCatMedia)) {
       const ireProbeEks = [];
       for (const [ek, iv] of Object.entries(incIre)) {
         if (ek && iv && typeof iv === 'object') ireProbeEks.push(ek);
@@ -12315,6 +12439,10 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       }
       const isTrdImpEdSync = TRD_IMPORT_LANDED_BKTS_EDGE.has(edTblSync) || TRD_IMPORT_LANDED_EDIT_RE_EDGE.test(String(ek));
       if (!canManageTrdLc && isTrdLandedAllocMutationEdge(ek, iv, pv)) {
+        if (pv) safeIre[ek] = pv;
+        continue;
+      }
+      if (!canManageTrdPrice && (isTrdShowroomPriceMutationEdge(ek, iv, pv) || (Boolean(iv.voided) && isTrdShowroomPriceProtectedRecordEdge(pv || iv, ek)))) {
         if (pv) safeIre[ek] = pv;
         continue;
       }
@@ -12399,6 +12527,8 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
               stripVoidFields(safeIre[ek]);
               if (mergedIv.restored_at) safeIre[ek].restored_at = mergedIv.restored_at;
             }
+          } else if (canManageTrdPrice && !wasVoid && !Boolean(mergedIv.voided) && !hasGpsFieldMutation(pv, mergedIv) && isPureTrdShowroomPriceEditEdge(ek, mergedIv, pv)) {
+            safeIre[ek] = restoreGpsFieldsFromBase(Object.assign({}, pv, mergedIv), pv);
           } else {
             safeIre[ek] = pv;
           }
@@ -12422,7 +12552,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
             }
             restoreGpsFieldsFromBase(mergedIv, pv);
           }
-          if (perms.modifyText && !perms.modifyData && !isSparsePureVoid) {
+          if (perms.modifyText && !perms.modifyData && !isSparsePureVoid && !(canManageTrdPrice && isPureTrdShowroomPriceEditEdge(ek, mergedIv, pv))) {
             enforceStrictNumericLockOnDomainEdit(pv, mergedIv);
           }
           safeIre[ek] = mergedIv;
@@ -12446,6 +12576,11 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
             });
           }
           if (perms.voidData && Boolean(iv.voided) && validateRecordGpsCoords(iv) && !hasAnyGpsField(iv) && !hasExplicitGpsKeyInPayload(iv)) {
+            const cleanedRo = Object.assign({}, iv);
+            sanitizeIncomingTwinKeys(cleanedRo, null, session, perms);
+            preserveBookScopeForUntaxedSeat(cleanedRo, null, session);
+            safeIre[ek] = cleanedRo;
+          } else if (canManageTrdPrice && !Boolean(iv.voided) && validateRecordGpsCoords(iv) && !hasAnyGpsField(iv) && !hasExplicitGpsKeyInPayload(iv) && isPureTrdShowroomPriceEditEdge(ek, iv, null)) {
             const cleanedRo = Object.assign({}, iv);
             sanitizeIncomingTwinKeys(cleanedRo, null, session, perms);
             preserveBookScopeForUntaxedSeat(cleanedRo, null, session);
@@ -12475,7 +12610,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           if (!perms.canWriteGeoConfig || !validateRecordGpsCoords(cleanedNew)) stripGpsFields(cleanedNew);
           else cleanedNew = normalizeIncomingSiteCoordAliases(cleanedNew);
           if (!perms.voidData && !(isCatMediaEdSync && canManageCatMedia) && Boolean(cleanedNew.voided)) stripVoidFields(cleanedNew);
-          if (perms.modifyText && !perms.modifyData) {
+          if (perms.modifyText && !perms.modifyData && !(canManageTrdPrice && isPureTrdShowroomPriceEditEdge(ek, cleanedNew, null))) {
             enforceStrictNumericLockOnDomainEdit(null, cleanedNew);
           }
           safeIre[ek] = cleanedNew;
