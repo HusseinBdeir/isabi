@@ -433,6 +433,16 @@ export function effectiveMinSyncShellVer(ceiling = DEPLOYED_SHELL_VER) {
   if (cap && compareShellVer(MIN_SYNC_SHELL_VER, cap) > 0) return cap;
   return MIN_SYNC_SHELL_VER;
 }
+export function effectiveMinSyncShellVerForDoc(doc = null, ceiling = DEPLOYED_SHELL_VER) {
+  let floorVer = MIN_SYNC_SHELL_VER;
+  const docVer = (doc && typeof doc === 'object' && SHELL_VER_RE.test(String(doc.minSyncShellVer || '').trim()))
+    ? String(doc.minSyncShellVer).trim()
+    : '';
+  if (docVer && compareShellVer(docVer, floorVer) > 0) floorVer = docVer;
+  const cap = SHELL_VER_RE.test(String(ceiling || '')) ? String(ceiling) : '';
+  if (cap && compareShellVer(floorVer, cap) > 0) return cap;
+  return floorVer;
+}
 export function checkRequestShellVer(request, ceiling = DEPLOYED_SHELL_VER) {
   const rawVer = String((request && request.headers && request.headers.get('X-ISABI-Shell')) || '').trim();
   const minSyncVer = effectiveMinSyncShellVer(ceiling);
@@ -461,9 +471,26 @@ export function holdMinShellVer(doc, prevDoc = null, ceiling = DEPLOYED_SHELL_VE
   else delete doc.minShellVer;
   return doc;
 }
-// A served copy of the store never carries a minShellVer above the deployed shell (nothing is written).
+export function holdMinSyncShellVer(doc, prevDoc = null, session = null, ceiling = DEPLOYED_SHELL_VER) {
+  if (!doc || typeof doc !== 'object') return doc;
+  const canRaise = Boolean(session && session.build_ticket);
+  const rawInc = String(doc.minSyncShellVer || '').trim();
+  const inc = (canRaise && SHELL_VER_RE.test(rawInc)) ? rawInc : '';
+  const rawPrev = (prevDoc && prevDoc.minSyncShellVer) ? String(prevDoc.minSyncShellVer).trim() : '';
+  const prev = SHELL_VER_RE.test(rawPrev) ? rawPrev : '';
+  let keep = !inc ? prev : (!prev ? inc : (compareShellVer(inc, prev) >= 0 ? inc : prev));
+  const cap = SHELL_VER_RE.test(String(ceiling || '')) ? String(ceiling) : '';
+  if (keep && cap && compareShellVer(keep, cap) > 0) keep = cap;
+  if (keep) doc.minSyncShellVer = keep;
+  else delete doc.minSyncShellVer;
+  return doc;
+}
+// A served copy of the store never carries a minShellVer / minSyncShellVer above the deployed shell (nothing is written).
 export function capMinShellVerForRead(doc, ceiling = DEPLOYED_SHELL_VER) {
-  if (doc && typeof doc === 'object' && doc.minShellVer) holdMinShellVer(doc, null, ceiling);
+  if (doc && typeof doc === 'object') {
+    if (doc.minShellVer) holdMinShellVer(doc, null, ceiling);
+    if (doc.minSyncShellVer) holdMinSyncShellVer(doc, null, { build_ticket: true }, ceiling);
+  }
   return doc;
 }
 
@@ -493,7 +520,7 @@ function _recPurgeMs(r) {
 
 // Removes every client copy of a server-owned row from a store document before it is stored or mirrored,
 // so one client's copy never reaches the other clients through the shared store.
-export function stripServerOwnedCustomRows(doc, prevDoc = null) {
+export function stripServerOwnedCustomRows(doc, prevDoc = null, session = null) {
   if (!doc || typeof doc !== 'object') return doc;
   const icr = doc.industryCustomRows;
   if (icr && typeof icr === 'object') {
@@ -509,10 +536,31 @@ export function stripServerOwnedCustomRows(doc, prevDoc = null) {
       if (isServerOwnedRowEditKey(ek)) delete ire[ek];
     }
   }
+  const isBuildTicket = Boolean(session && session.build_ticket);
+  const prevKeptCopyKeys = new Set();
+  if (!isBuildTicket && prevDoc && prevDoc.customRecords && typeof prevDoc.customRecords === 'object') {
+    for (const pk of Object.keys(prevDoc.customRecords)) {
+      const pList = prevDoc.customRecords[pk];
+      if (!Array.isArray(pList)) continue;
+      for (const pr of pList) {
+        if (pr && pr.voided && pr.voided_by === KEPT_APP_VOID_BY_EDGE && String(pr.kept_for || '').trim() && pr.id != null) {
+          const prid = String(pr.id).trim();
+          if (prid) prevKeptCopyKeys.add(`${pk}:${prid}`);
+        }
+      }
+    }
+  }
   const purgeAcc = createPurgeOverrideAccumulator();
-  for (const src of [prevDoc && prevDoc._purgedOverrideIds, doc._purgedOverrideIds]) {
-    if (!Array.isArray(src)) continue;
-    for (const item of src) purgeAcc.pushParsed(purgeAcc.parse(item));
+  if (Array.isArray(prevDoc && prevDoc._purgedOverrideIds)) {
+    for (const item of prevDoc._purgedOverrideIds) purgeAcc.pushParsed(purgeAcc.parse(item));
+  }
+  if (Array.isArray(doc._purgedOverrideIds)) {
+    for (const item of doc._purgedOverrideIds) {
+      const parsed = purgeAcc.parse(item);
+      if (!parsed) continue;
+      if (!isBuildTicket && prevKeptCopyKeys.has(parsed.base)) continue;
+      purgeAcc.pushParsed(parsed);
+    }
   }
   const activePurged = purgeAcc.finalize(2000);
   if (activePurged.length) {
@@ -8267,6 +8315,28 @@ export function listDeviceUnsentRows(rows, nowMs) {
   return out;
 }
 
+async function readStoredMinSyncShellVer(db) {
+  try {
+    const hRow = await db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'mfg_web_store'").first();
+    if (!hRow) return '';
+    const headRaw = String(hRow.payload_json || '');
+    if (isRowsHead(headRaw)) {
+      const sRow = await db.prepare(
+        "SELECT json FROM store_rows WHERE doc_key = 'mfg_web_store' AND bucket = '@top' AND row_id = 'minSyncShellVer'"
+      ).first();
+      const parsed = sRow ? safeJsonParse(sRow.json, '') : '';
+      const s = String(parsed || '').trim();
+      return SHELL_VER_RE.test(s) ? s : '';
+    }
+    const fullRow = await readEdgeKvDoc(db, 'mfg_web_store');
+    const obj = parseStoredKvDoc(fullRow).obj;
+    const s = String((obj && obj.minSyncShellVer) || '').trim();
+    return SHELL_VER_RE.test(s) ? s : '';
+  } catch (_) {
+    return '';
+  }
+}
+
 export async function handleDeviceUnsent(request, env, session, body, bodyMeta = null) {
   if (request.method === 'GET') {
     const minSyncShellVer = effectiveMinSyncShellVer();
@@ -8274,10 +8344,12 @@ export async function handleDeviceUnsent(request, env, session, body, bodyMeta =
     if (!session) return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
     if (!/\bowner\b/i.test(String(session.role || ''))) return jsonResponse({ ok: false, error: 'Owner permissions required.' }, 403);
     if (!env || !env.DB) return jsonResponse({ ok: true, devices: [], minSyncShellVer });
+    const storedFloor = await readStoredMinSyncShellVer(env.DB);
+    const liveMinSyncShellVer = effectiveMinSyncShellVerForDoc(storedFloor ? { minSyncShellVer: storedFloor } : null);
     const res = await env.DB.prepare(
       "SELECT payload_json FROM edge_kv_store WHERE doc_key LIKE 'device_unsent:%' ORDER BY updated_at DESC LIMIT ?1"
     ).bind(DEVICE_UNSENT_MAX_ROWS).all();
-    return jsonResponse({ ok: true, devices: listDeviceUnsentRows(res.results || [], Date.now()), minSyncShellVer });
+    return jsonResponse({ ok: true, devices: listDeviceUnsentRows(res.results || [], Date.now()), minSyncShellVer: liveMinSyncShellVer });
   }
   if (request.method !== 'POST') return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
   if (isDemoHeader(request)) return jsonResponse({ ok: false, error: 'Demo sandbox is read-only' }, 403);
@@ -10593,6 +10665,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
       const rid = parsed.base.slice(colon + 1);
       const pArr = Array.isArray(prevCrForPurge[tbl]) ? prevCrForPurge[tbl] : [];
       const pr = pArr.find(x => x && String(x.id || '').trim() === rid);
+      if (isKeptWorkbookCopyRowEdge(pr)) continue;
       let prCo = String((pr && pr.company) || '').trim();
       if (!prCo && db) {
         const canonTbl = CR_KEY_TO_TABLE[tbl] || tbl;
@@ -12993,6 +13066,94 @@ async function enforceSyncVoidActors(db, incomingDoc, prevDoc, session, syncOpts
 // who voided it (applyKeptCopyVoidStamp, in enforceSyncVoidActors, which asks keptCopyEntryForEdge again with the same
 // stored document and D1 row). Mirrored in server.py.
 export const KEPT_APP_VOID_BY_EDGE = 'Workbook reconciliation (ISABI entry kept)';
+function isKeptWorkbookCopyRowEdge(r) {
+  return Boolean(
+    r && typeof r === 'object' && r.voided && r.voided_by === KEPT_APP_VOID_BY_EDGE && String(r.kept_for || '').trim()
+  );
+}
+export function preserveLiveKeptWorkbookCopies(incomingDoc, prevDoc, session = null) {
+  if (session && session.build_ticket) return 0;
+  if (!incomingDoc || typeof incomingDoc !== 'object' || !prevDoc || typeof prevDoc !== 'object') return 0;
+  const prevCr = prevDoc.customRecords;
+  const incCr = incomingDoc.customRecords;
+  if (!prevCr || typeof prevCr !== 'object' || !incCr || typeof incCr !== 'object') return 0;
+  const purgeAcc = createPurgeOverrideAccumulator();
+  if (Array.isArray(prevDoc._purgedOverrideIds)) {
+    for (const item of prevDoc._purgedOverrideIds) purgeAcc.pushParsed(purgeAcc.parse(item));
+  }
+  const activePurged = purgeAcc.finalize(2000);
+  const bareSet = new Set();
+  const timedMap = new Map();
+  for (const entry of activePurged) {
+    const atIdx = entry.indexOf('@');
+    if (atIdx < 0) bareSet.add(entry);
+    else {
+      const base = entry.slice(0, atIdx);
+      const ms = _purgeStampMs(entry.slice(atIdx + 1));
+      if (ms && (!timedMap.has(base) || ms > timedMap.get(base))) timedMap.set(base, ms);
+    }
+  }
+  const orderedKeys = Object.keys(prevCr).filter(k => k !== 'expense_items');
+  if (Object.prototype.hasOwnProperty.call(prevCr, 'expense_items')) orderedKeys.push('expense_items');
+  let restored = 0;
+  for (const k of orderedKeys) {
+    const pList = prevCr[k];
+    if (!Array.isArray(pList) || !pList.length) continue;
+    const entryTable = k === 'expense_items' ? 'expenses' : k;
+    const entryRows = incCr[entryTable];
+    if (!Array.isArray(entryRows) || !entryRows.length) continue;
+    const activeEntries = new Map();
+    for (const r of entryRows) {
+      if (!r || typeof r !== 'object' || r.voided || r.id == null) continue;
+      const eid = String(r.id).trim();
+      if (eid) activeEntries.set(eid, r);
+    }
+    if (!activeEntries.size) continue;
+    const iList = Array.isArray(incCr[k]) ? incCr[k] : [];
+    const incIds = new Set();
+    for (const r of iList) {
+      if (r && typeof r === 'object' && r.id != null) {
+        const rid = String(r.id).trim();
+        if (rid) incIds.add(rid);
+      }
+    }
+    let expById = null;
+    if (k === 'expense_items') {
+      expById = new Map();
+      const expRows = Array.isArray(incCr.expenses) ? incCr.expenses : [];
+      for (const r of expRows) {
+        if (r && typeof r === 'object' && r.id != null) {
+          const rid = String(r.id).trim();
+          if (rid) expById.set(rid, r);
+        }
+      }
+    }
+    const toAdd = [];
+    for (const pr of pList) {
+      if (!isKeptWorkbookCopyRowEdge(pr) || pr.id == null) continue;
+      const rid = String(pr.id).trim();
+      if (!rid || incIds.has(rid)) continue;
+      const pKey = `${k}:${rid}`;
+      if (bareSet.has(pKey)) continue;
+      if (timedMap.has(pKey) && _recPurgeMs(pr) <= timedMap.get(pKey)) continue;
+      const appId = String(pr.kept_for || '').trim();
+      if (!appId || !activeEntries.has(appId)) continue;
+      if (k === 'expense_items') {
+        const pWbId = String(pr.voided_with_parent || pr.expense_id || '').trim();
+        const pWb = (pWbId && expById) ? expById.get(pWbId) : null;
+        if (!pWb || !isKeptWorkbookCopyRowEdge(pWb) || String(pWb.kept_for || '').trim() !== appId) continue;
+      }
+      toAdd.push(Object.assign({}, pr));
+      incIds.add(rid);
+      restored++;
+    }
+    if (toAdd.length) {
+      if (!Array.isArray(incCr[k])) incCr[k] = [];
+      incCr[k].push(...toAdd);
+    }
+  }
+  return restored;
+}
 const KEPT_PAIR_NUM_EDGE = Object.freeze({
   sales_tickets: [['qty', 0.05], ['total', 0.5], ['vat', 0.5], ['unit_price', 0.01], ['trans_price', 0.01], ['tip', 0.01]],
   raw_purchases: [['qty', 0.05], ['total', 0.5], ['cost', 0.5], ['trans_cost', 0.5]],
@@ -13823,6 +13984,26 @@ export async function handleSync(request, env, session, body, _ctx) {
 
     const currentParsed = parseStoredKvDoc(currentRow);
 
+    if (pKey === 'mfg_web_store' && !(session && session.build_ticket) && !currentParsed.unreadable) {
+      const docMinSyncVer = effectiveMinSyncShellVerForDoc(currentParsed.obj);
+      const hdrVer = String((request && request.headers && request.headers.get('X-ISABI-Shell')) || '').trim();
+      const incVer = incomingDoc && incomingDoc.minShellVer !== undefined && incomingDoc.minShellVer !== null
+        ? String(incomingDoc.minShellVer).trim()
+        : '';
+      let badVer = null;
+      if (!SHELL_VER_RE.test(hdrVer) || compareShellVer(hdrVer, docMinSyncVer) < 0) badVer = hdrVer;
+      else if (!SHELL_VER_RE.test(incVer) || compareShellVer(incVer, docMinSyncVer) < 0) badVer = incVer;
+      if (badVer !== null) {
+        return jsonResponse({
+          ok: false,
+          code: 'shell_outdated',
+          minSyncShellVer: docMinSyncVer,
+          receivedShellVer: badVer,
+          error: `App update required (v${docMinSyncVer}+) before syncing.`
+        }, 426);
+      }
+    }
+
     if (expectedTs && currentTs && expectedTs !== currentTs) {
       const rawFresh = currentParsed.obj;
       if (pKey === 'mfg_web_store') {
@@ -13972,7 +14153,7 @@ export async function handleSync(request, env, session, body, _ctx) {
           await recordGeoAuditEvent(env.DB, request, session, blkEv);
         } catch (_) {}
       }
-      stripServerOwnedCustomRows(incomingDoc, prevDoc);
+      stripServerOwnedCustomRows(incomingDoc, prevDoc, session);
       const syncVrErr = await enforceSyncVoidReasonAndTwinGuards(env.DB, incomingDoc, prevDoc, session);
       if (syncVrErr) {
         return jsonResponse(syncVrErr, 400);
@@ -13983,7 +14164,11 @@ export async function handleSync(request, env, session, body, _ctx) {
         patchedCrIds,
         prevUpdatedAt: currentTs
       });
+      // Run after enforceSyncRoleWriteLocks + enforceSyncVoidActors so a stale client's outdated void on an
+      // app entry (reverted to live by DB reconciliation) cannot unlock deletion of its kept_for tombstone.
+      preserveLiveKeptWorkbookCopies(incomingDoc, prevDoc, session);
       holdMinShellVer(incomingDoc, prevDoc);
+      holdMinSyncShellVer(incomingDoc, prevDoc, session);
       const sameNameConflict = await checkSameNameSyncPatchConflict(env.DB, incomingDoc, prevDoc);
       if (sameNameConflict) {
         return jsonResponse(sameNameConflict, 409);
