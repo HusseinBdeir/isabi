@@ -9,6 +9,7 @@ import {
   checkD1RateLimit,
   clearClientSessionCookie,
   clientSessionCookieName,
+  constantTimeEqual,
   hashClientIp,
   hashSeatPin,
   isSameOriginCookieMutation,
@@ -16,10 +17,27 @@ import {
   isValidClientSlug,
   jsonResponse,
   parseCookieHeader,
+  resolveEdgeJwtSecret,
   signClientEdgeSession,
   verifyClientEdgeSession,
   verifySeatPin
 } from './security.js';
+import {
+  decodeBase32,
+  generateTotpSecret,
+  verifyTotpWindow
+} from './totp.js';
+import {
+  MAX_PASSKEYS_PER_SEAT,
+  b64UrlToU8,
+  coseMapToVerifiedSpki,
+  decodeCborFirst,
+  derEcdsaToP1363,
+  formatAaguid,
+  resolveWebAuthnRp,
+  sanitizeDeviceLabel,
+  u8ToB64Url
+} from './webauthn.js';
 
 import {
   MAX_XLSX_RAW_BYTES,
@@ -28,11 +46,26 @@ import {
 } from './client_workbook.js';
 
 const CLIENT_SESSION_TTL_SEC = 60 * 60 * 24 * 14;
+const CLIENT_STEPUP_TTL_MS = 5 * 60 * 1000;
+const CLIENT_TOTP_SETUP_TTL_MS = 10 * 60 * 1000;
+const CLIENT_TOTP_LOGIN_TTL_MS = 5 * 60 * 1000;
+const CLIENT_PASSKEY_CHAL_TTL_MS = 2 * 60 * 1000;
+const MAX_SEATS_PER_TENANT = 50;
 const MAX_PRESET_JSON_BYTES = 32768;
 const MAX_PRESETS_PER_TENANT = 50;
 const MAX_WORKBOOK_JSON_BYTES = 8912896;
 const MAX_D1_INLINE_SNAPSHOT_BYTES = 750000;
 const WRITE_CLIENT_ROLES = /^(platform\s+owner|owner|executive|controller|admin|supervisor)$/i;
+const ADMIN_CLIENT_ROLES = /^(admin|owner)$/i;
+const ALLOWED_SEAT_ROLES = new Map([
+  ['admin', 'Admin'],
+  ['executive', 'Executive'],
+  ['controller', 'Controller'],
+  ['viewer', 'Viewer'],
+]);
+const _clientAuthSchemaDbs = new WeakSet();
+const _UTF8_ENC = new TextEncoder();
+const _UTF8_DEC = new TextDecoder('utf-8', { fatal: true });
 
 const APP_SHELL_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com; media-src 'self' data: blob: mediastream:; connect-src 'self' data: blob: https://nominatim.openstreetmap.org https://router.project-osrm.org https://*.tile.openstreetmap.org https://*.basemaps.cartocdn.com; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
@@ -194,7 +227,32 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
           </label>
           <div id="cpLoginErr" class="cp-auth-err" hidden></div>
           <button type="submit" id="cpLoginBtn" class="cp-primary-btn">Sign In</button>
+          <button type="button" id="cpPasskeyLoginBtn" class="cp-btn-quiet cp-passkey-btn">Sign In with Passkey</button>
         </form>
+        <div id="cpTotpVerifyBox" class="cp-auth-form" hidden>
+          <p class="cp-auth-sub" id="cpTotpSub">Enter the 6-digit code from your Authenticator app.</p>
+          <label class="cp-field">
+            <span class="sr-only" id="cpTotpInputLbl">Authenticator Code</span>
+            <input type="text" id="cpTotpCodeInput" class="cp-totp-input" dir="ltr" inputmode="numeric" autocomplete="one-time-code" placeholder="000 000" maxlength="7">
+          </label>
+          <div id="cpTotpNumpad" class="cp-totp-numpad" data-auth-numpad="1" dir="ltr">
+            <button type="button" class="cp-numpad-key" data-numpad-digit="1">1</button>
+            <button type="button" class="cp-numpad-key" data-numpad-digit="2">2</button>
+            <button type="button" class="cp-numpad-key" data-numpad-digit="3">3</button>
+            <button type="button" class="cp-numpad-key" data-numpad-digit="4">4</button>
+            <button type="button" class="cp-numpad-key" data-numpad-digit="5">5</button>
+            <button type="button" class="cp-numpad-key" data-numpad-digit="6">6</button>
+            <button type="button" class="cp-numpad-key" data-numpad-digit="7">7</button>
+            <button type="button" class="cp-numpad-key" data-numpad-digit="8">8</button>
+            <button type="button" class="cp-numpad-key" data-numpad-digit="9">9</button>
+            <button type="button" class="cp-numpad-key cp-numpad-fn" data-numpad-action="paste" id="cpTotpPasteBtn">Paste</button>
+            <button type="button" class="cp-numpad-key" data-numpad-digit="0">0</button>
+            <button type="button" class="cp-numpad-key cp-numpad-fn" data-numpad-action="backspace" id="cpTotpBackKeyBtn" aria-label="Backspace"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/></svg></button>
+          </div>
+          <div id="cpTotpErr" class="cp-auth-err" hidden></div>
+          <button type="button" id="cpTotpVerifyBtn" class="cp-primary-btn">Verify Code</button>
+          <button type="button" id="cpTotpBackBtn" class="cp-btn-quiet">Back to Sign-In</button>
+        </div>
         <div class="cp-auth-foot">
           <a href="${assetBase}" id="cpOwnerPortalLink" class="cp-muted-link">Platform Owner? Sign in via Command Center</a>
         </div>
@@ -233,6 +291,7 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
           <button type="button" class="cp-pill-btn" data-lang="fr">FR</button>
         </div>
         <button type="button" id="cpThemeBtn" class="cp-icon-btn" data-ui-tip="Toggle theme" aria-label="Toggle theme"></button>
+        <button type="button" id="cpSecurityBtn" class="cp-btn-quiet" hidden>Security &amp; Seats</button>
         <a href="${assetBase}" id="cpOwnerBackLink" class="cp-btn-quiet" hidden>Command Center</a>
         <button type="button" id="cpSignOutBtn" class="cp-btn-quiet" hidden>Sign Out</button>
       </div>
@@ -291,6 +350,13 @@ function parseAllowedEntities(raw) {
   return out;
 }
 
+function isClientWorkspaceAdmin(access) {
+  if (!access || !access.ok) return false;
+  if (access.mode === 'platform_owner') return true;
+  const allowAll = Array.isArray(access.allowedEntities) && access.allowedEntities.includes('*');
+  return Boolean(access.mode === 'client_seat' && ADMIN_CLIENT_ROLES.test(String(access.role || '').trim()) && allowAll);
+}
+
 function publicAccessInfo(access) {
   if (!access || !access.ok) return null;
   return {
@@ -301,7 +367,8 @@ function publicAccessInfo(access) {
     fullName: access.fullName,
     role: access.role,
     allowedEntities: access.allowedEntities,
-    canWritePresets: Boolean(access.canWritePresets)
+    canWritePresets: Boolean(access.canWritePresets),
+    isWorkspaceAdmin: isClientWorkspaceAdmin(access)
   };
 }
 
@@ -532,6 +599,257 @@ async function sha256Hex(str) {
   return hex;
 }
 
+async function ensureClientAuthSchema(db) {
+  if (!db || _clientAuthSchemaDbs.has(db)) return;
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS client_user_totp (
+       tenant_slug TEXT NOT NULL,
+       user_id TEXT NOT NULL,
+       secret_enc TEXT NOT NULL DEFAULT '',
+       pending_secret_enc TEXT NOT NULL DEFAULT '',
+       pending_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+       algorithm TEXT NOT NULL DEFAULT 'SHA-1',
+       digits INTEGER NOT NULL DEFAULT 6,
+       period INTEGER NOT NULL DEFAULT 30,
+       last_used_step INTEGER NOT NULL DEFAULT 0,
+       created_at TEXT NOT NULL DEFAULT '',
+       last_used_at TEXT NOT NULL DEFAULT '',
+       PRIMARY KEY (tenant_slug, user_id)
+     )`
+  ).run();
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS client_user_passkeys (
+       id TEXT PRIMARY KEY,
+       tenant_slug TEXT NOT NULL,
+       user_id TEXT NOT NULL,
+       credential_id TEXT NOT NULL UNIQUE,
+       public_key_spki TEXT NOT NULL,
+       alg INTEGER NOT NULL DEFAULT -7,
+       sign_count INTEGER NOT NULL DEFAULT 0,
+       transports TEXT NOT NULL DEFAULT '[]',
+       aaguid TEXT NOT NULL DEFAULT '',
+       device_label TEXT NOT NULL DEFAULT '',
+       backup_eligible INTEGER NOT NULL DEFAULT 0,
+       backup_state INTEGER NOT NULL DEFAULT 0,
+       uv_verified INTEGER NOT NULL DEFAULT 1,
+       created_at TEXT NOT NULL DEFAULT '',
+       last_used_at TEXT NOT NULL DEFAULT ''
+     )`
+  ).run();
+  await db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_client_user_passkeys_seat ON client_user_passkeys (tenant_slug, user_id)'
+  ).run();
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS client_auth_challenges (
+       id TEXT PRIMARY KEY,
+       tenant_slug TEXT NOT NULL,
+       purpose TEXT NOT NULL,
+       user_id TEXT NOT NULL DEFAULT '',
+       caller_sid TEXT NOT NULL DEFAULT '',
+       challenge_b64u TEXT NOT NULL DEFAULT '',
+       rp_id TEXT NOT NULL DEFAULT '',
+       origin TEXT NOT NULL DEFAULT '',
+       expires_at_ms INTEGER NOT NULL DEFAULT 0,
+       consumed_at TEXT NOT NULL DEFAULT '',
+       created_at TEXT NOT NULL DEFAULT ''
+     )`
+  ).run();
+  await db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_client_auth_challenges_exp ON client_auth_challenges (expires_at_ms)'
+  ).run();
+  _clientAuthSchemaDbs.add(db);
+}
+
+async function deriveClientTotpAesKey(env, usages) {
+  const master = resolveEdgeJwtSecret(env);
+  if (!master) {
+    throw new Error('ISABI_JWT_SECRET is not configured');
+  }
+  const keyMat = await crypto.subtle.digest('SHA-256', _UTF8_ENC.encode(`isabi-client-totp-enc-v1:${master}`));
+  return crypto.subtle.importKey('raw', keyMat, { name: 'AES-GCM' }, false, usages);
+}
+
+async function encryptClientTotpSecret(env, tenantSlug, userId, secretB32) {
+  const key = await deriveClientTotpAesKey(env, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = _UTF8_ENC.encode(`isabi-client-totp-seat-v1:${String(tenantSlug || '')}:${String(userId || '')}`);
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: aad },
+    key,
+    _UTF8_ENC.encode(String(secretB32 || ''))
+  );
+  return `ct1.${u8ToB64Url(iv)}.${u8ToB64Url(new Uint8Array(ctBuf))}`;
+}
+
+async function decryptClientTotpSecret(env, tenantSlug, userId, secretEnc) {
+  const parts = String(secretEnc || '').trim().split('.');
+  if (parts.length !== 3 || parts[0] !== 'ct1') return '';
+  const iv = b64UrlToU8(parts[1]);
+  const ct = b64UrlToU8(parts[2]);
+  if (!iv || iv.length !== 12 || !ct || ct.length < 16) return '';
+  try {
+    const key = await deriveClientTotpAesKey(env, ['decrypt']);
+    const aad = _UTF8_ENC.encode(`isabi-client-totp-seat-v1:${String(tenantSlug || '')}:${String(userId || '')}`);
+    const ptBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: aad },
+      key,
+      ct
+    );
+    const dec = _UTF8_DEC.decode(new Uint8Array(ptBuf));
+    return decodeBase32(dec) ? dec : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+async function writeClientStepUpReceipt(db, tenantSlug, sid, userId, method = 'Step-Up') {
+  if (!db || !tenantSlug || !sid || !userId) return;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const docKey = `client_stepup_ok:${tenantSlug}:${sid}`;
+  const payload = JSON.stringify({
+    tenantSlug: String(tenantSlug),
+    userId: String(userId),
+    verifiedAtMs: nowMs,
+    method: String(method || 'Step-Up').slice(0, 60)
+  });
+  await db.prepare(
+    'INSERT OR REPLACE INTO edge_kv_store (doc_key, updated_at, payload_json) VALUES (?1, ?2, ?3)'
+  ).bind(docKey, nowIso, payload).run();
+}
+
+async function hasFreshClientStepUpReceipt(db, tenantSlug, sid, expectedUserId, nowMs = Date.now()) {
+  if (!db || !tenantSlug || !sid || !expectedUserId) return false;
+  try {
+    const docKey = `client_stepup_ok:${tenantSlug}:${sid}`;
+    const row = await db.prepare('SELECT payload_json FROM edge_kv_store WHERE doc_key = ?1 LIMIT 1').bind(docKey).first();
+    if (!row || !row.payload_json) return false;
+    const p = JSON.parse(String(row.payload_json));
+    if (!p || String(p.tenantSlug || '') !== String(tenantSlug) || String(p.userId || '') !== String(expectedUserId)) {
+      return false;
+    }
+    const at = Number(p.verifiedAtMs || 0);
+    return Number.isFinite(at) && at > 0 && (nowMs - at) <= CLIENT_STEPUP_TTL_MS && (nowMs - at) >= -5000;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function clearClientStepUpReceipt(db, tenantSlug, sid) {
+  if (!db || !tenantSlug || !sid) return;
+  await db.prepare('DELETE FROM edge_kv_store WHERE doc_key = ?1')
+    .bind(`client_stepup_ok:${tenantSlug}:${sid}`).run().catch(() => {});
+}
+
+async function createClientAuthChallenge(db, { tenantSlug, purpose, userId = '', callerSid = '', rpId = '', origin = '', ttlMs = CLIENT_PASSKEY_CHAL_TTL_MS }) {
+  await ensureClientAuthSchema(db);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const id = `cc_${nowMs}_${u8ToB64Url(crypto.getRandomValues(new Uint8Array(12)))}`;
+  const challengeB64u = u8ToB64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const expiresAtMs = nowMs + ttlMs;
+  await db.prepare('DELETE FROM client_auth_challenges WHERE expires_at_ms < ?1').bind(nowMs - 60000).run().catch(() => {});
+  await db.prepare(
+    `INSERT INTO client_auth_challenges (
+       id, tenant_slug, purpose, user_id, caller_sid, challenge_b64u, rp_id, origin, expires_at_ms, consumed_at, created_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10)`
+  ).bind(
+    id,
+    String(tenantSlug),
+    String(purpose),
+    String(userId || ''),
+    String(callerSid || ''),
+    challengeB64u,
+    String(rpId || ''),
+    String(origin || ''),
+    expiresAtMs,
+    nowIso
+  ).run();
+  return { challengeId: id, challenge: challengeB64u, expiresAtMs };
+}
+
+async function consumeClientAuthChallengeAtomic(db, { challengeId, tenantSlug, purpose, rpId = '', origin = '', callerSid = '' }) {
+  await ensureClientAuthSchema(db);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const res = await db.prepare(
+    `UPDATE client_auth_challenges
+     SET consumed_at = ?1
+     WHERE id = ?2 AND tenant_slug = ?3 AND purpose = ?4
+       AND (?5 = '' OR rp_id = ?5)
+       AND (?6 = '' OR origin = ?6)
+       AND (?7 = '' OR caller_sid = ?7)
+       AND consumed_at = '' AND expires_at_ms >= ?8`
+  ).bind(
+    nowIso,
+    String(challengeId || ''),
+    String(tenantSlug || ''),
+    String(purpose || ''),
+    String(rpId || ''),
+    String(origin || ''),
+    String(callerSid || ''),
+    nowMs
+  ).run();
+  if (!res || !res.meta || res.meta.changes !== 1) return null;
+  return db.prepare('SELECT * FROM client_auth_challenges WHERE id = ?1 LIMIT 1').bind(String(challengeId || '')).first();
+}
+
+async function mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, url) {
+  const nowIso = new Date().toISOString();
+  const expIso = new Date(Date.now() + CLIENT_SESSION_TTL_SEC * 1000).toISOString();
+  const sidBytes = new Uint8Array(16);
+  crypto.getRandomValues(sidBytes);
+  const sid = 'cs_' + Array.from(sidBytes).map(b => b.toString(16).padStart(2, '0')).join('');
+  const roleStr = String(uRow.role || 'Viewer').trim();
+  const allowedEntities = parseAllowedEntities(uRow.allowed_entities);
+  const email = String(uRow.email || '').trim().toLowerCase();
+
+  await env.DB.prepare(
+    `INSERT INTO client_sessions (id, tenant_slug, user_id, email, full_name, role, allowed_entities, device, logged_in_at, expires_at, ip_hash)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+  ).bind(
+    sid,
+    tenantSlug,
+    String(uRow.id),
+    email,
+    String(uRow.full_name || ''),
+    roleStr,
+    String(uRow.allowed_entities == null ? '' : uRow.allowed_entities),
+    String(device || 'Web Browser').slice(0, 80),
+    nowIso,
+    expIso,
+    String(ipHash || '')
+  ).run();
+
+  const jwt = await signClientEdgeSession({
+    sid,
+    sub: String(uRow.id),
+    tenantSlug,
+    email,
+    role: roleStr
+  }, env, CLIENT_SESSION_TTL_SEC);
+
+  const accessObj = {
+    ok: true,
+    mode: 'client_seat',
+    tenantSlug,
+    userId: String(uRow.id),
+    email,
+    fullName: String(uRow.full_name || ''),
+    role: roleStr,
+    allowedEntities,
+    canWritePresets: canRoleWritePresets(roleStr)
+  };
+  const isSecure = url.protocol === 'https:';
+  return jsonResponse({
+    ok: true,
+    tenantSlug,
+    access: publicAccessInfo(accessObj)
+  }, 200, {
+    'Set-Cookie': buildClientSessionCookie(jwt, CLIENT_SESSION_TTL_SEC, isSecure, tenantSlug)
+  });
+}
+
 async function handleClientLogin(request, env, tenantSlug, url, body, parseError) {
   if (!isValidClientSlug(tenantSlug)) {
     return jsonResponse({ ok: false, error: 'Invalid workspace identifier.' }, 400);
@@ -542,6 +860,7 @@ async function handleClientLogin(request, env, tenantSlug, url, body, parseError
   if (!env || !env.DB) {
     return jsonResponse({ ok: false, error: 'Database unavailable.' }, 503);
   }
+  await ensureClientAuthSchema(env.DB);
   const email = String((body && body.email) || '').trim().toLowerCase();
   const pin = String((body && body.pin) || '').trim();
   const device = String((body && body.device) || 'Web Browser').slice(0, 80);
@@ -571,64 +890,121 @@ async function handleClientLogin(request, env, tenantSlug, url, body, parseError
   }
 
   const nowIso = new Date().toISOString();
-  const expIso = new Date(Date.now() + CLIENT_SESSION_TTL_SEC * 1000).toISOString();
-  const sidBytes = new Uint8Array(16);
-  crypto.getRandomValues(sidBytes);
-  const sid = 'cs_' + Array.from(sidBytes).map(b => b.toString(16).padStart(2, '0')).join('');
-  const roleStr = String(uRow.role || 'Viewer').trim();
-  const allowedEntities = parseAllowedEntities(uRow.allowed_entities);
-
   if (pinRes.needsUpgrade) {
     const newHash = await hashSeatPin(pin);
-    await env.DB.prepare('UPDATE client_users SET pin_code = ?1, last_login_at = ?2, updated_at = ?2 WHERE id = ?3 AND tenant_slug = ?4')
+    await env.DB.prepare('UPDATE client_users SET pin_code = ?1, updated_at = ?2 WHERE id = ?3 AND tenant_slug = ?4')
       .bind(newHash, nowIso, uRow.id, tenantSlug).run();
-  } else {
-    await env.DB.prepare('UPDATE client_users SET last_login_at = ?1 WHERE id = ?2 AND tenant_slug = ?3')
-      .bind(nowIso, uRow.id, tenantSlug).run();
   }
 
-  await env.DB.prepare(
-    `INSERT INTO client_sessions (id, tenant_slug, user_id, email, full_name, role, allowed_entities, device, logged_in_at, expires_at, ip_hash)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
-  ).bind(
-    sid,
-    tenantSlug,
-    String(uRow.id),
-    String(uRow.email || email),
-    String(uRow.full_name || ''),
-    roleStr,
-    String(uRow.allowed_entities == null ? '' : uRow.allowed_entities),
-    device,
-    nowIso,
-    expIso,
-    ipHash
-  ).run();
-
-  const jwt = await signClientEdgeSession({
-    sid,
-    sub: String(uRow.id),
-    tenantSlug,
-    email: String(uRow.email || email),
-    role: roleStr
-  }, env, CLIENT_SESSION_TTL_SEC);
-
-  const isSecure = url.protocol === 'https:';
-  return jsonResponse({
-    ok: true,
-    tenantSlug,
-    access: {
-      mode: 'client_seat',
+  const totpRow = await env.DB.prepare(
+    'SELECT secret_enc FROM client_user_totp WHERE tenant_slug = ?1 AND user_id = ?2 LIMIT 1'
+  ).bind(tenantSlug, String(uRow.id)).first();
+  if (totpRow && String(totpRow.secret_enc || '').trim()) {
+    const chal = await createClientAuthChallenge(env.DB, {
       tenantSlug,
+      purpose: 'totp_login',
       userId: String(uRow.id),
-      email: String(uRow.email || email),
-      fullName: String(uRow.full_name || ''),
-      role: roleStr,
-      allowedEntities,
-      canWritePresets: canRoleWritePresets(roleStr)
-    }
-  }, 200, {
-    'Set-Cookie': buildClientSessionCookie(jwt, CLIENT_SESSION_TTL_SEC, isSecure, tenantSlug)
+      ttlMs: CLIENT_TOTP_LOGIN_TTL_MS
+    });
+    return jsonResponse({
+      ok: true,
+      totpRequired: true,
+      tenantSlug,
+      challengeId: chal.challengeId,
+      challengeToken: chal.challenge
+    });
+  }
+
+  await env.DB.prepare('UPDATE client_users SET last_login_at = ?1 WHERE id = ?2 AND tenant_slug = ?3')
+    .bind(nowIso, uRow.id, tenantSlug).run();
+  return mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, url);
+}
+
+async function handleClientTotpVerifyLogin(request, env, tenantSlug, url, body, parseError) {
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  if (!env || !env.DB) {
+    return jsonResponse({ ok: false, error: 'Database unavailable.' }, 503);
+  }
+  await ensureClientAuthSchema(env.DB);
+  const ipHash = await hashClientIp(request);
+  const rlIp = await checkD1RateLimit(env, `client-totp-ip:${tenantSlug}:${ipHash}`, 12, 300, { failClosed: true });
+  if (!rlIp.allowed) {
+    return jsonResponse({ ok: false, rate_limited: true, error: 'Too many verification attempts. Please wait 5 minutes.' }, 429, { 'Retry-After': '300' });
+  }
+
+  const challengeId = String(body.challengeId || '').trim();
+  const challengeToken = String(body.challengeToken || '').trim();
+  const code = String(body.code || '').replace(/\s+/g, '');
+  const device = String(body.device || 'Web Browser').slice(0, 80);
+  if (!challengeId || !challengeToken || !/^\d{6}$/.test(code)) {
+    return jsonResponse({ ok: false, error: 'Valid verification challenge and 6-digit code are required.' }, 400);
+  }
+
+  const nowMs = Date.now();
+  const chalRow = await env.DB.prepare(
+    `SELECT * FROM client_auth_challenges
+     WHERE id = ?1 AND tenant_slug = ?2 AND purpose = 'totp_login' AND consumed_at = '' AND expires_at_ms >= ?3
+     LIMIT 1`
+  ).bind(challengeId, tenantSlug, nowMs).first();
+  if (!chalRow || !(await constantTimeEqual(challengeToken, String(chalRow.challenge_b64u || '')))) {
+    return jsonResponse({ ok: false, error: 'Authenticator challenge expired or invalid.' }, 401);
+  }
+
+  const userId = String(chalRow.user_id || '').trim();
+  const rlSeat = await checkD1RateLimit(env, `client-totp-seat:${tenantSlug}:${userId}`, 5, 900, { failClosed: true });
+  if (!rlSeat.allowed) {
+    await env.DB.prepare('UPDATE client_auth_challenges SET consumed_at = ?1 WHERE id = ?2')
+      .bind(new Date(nowMs).toISOString(), challengeId).run().catch(() => {});
+    return jsonResponse({ ok: false, rate_limited: true, error: 'Too many invalid Authenticator codes. Sign-in locked for 15 minutes.' }, 429, { 'Retry-After': '900' });
+  }
+
+  const uRow = await env.DB.prepare(
+    'SELECT * FROM client_users WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1'
+  ).bind(userId, tenantSlug).first();
+  if (!uRow || String(uRow.status || 'Active').trim().toLowerCase() !== 'active') {
+    return jsonResponse({ ok: false, error: 'Client account is inactive or revoked.' }, 403);
+  }
+  const totpRow = await env.DB.prepare(
+    'SELECT * FROM client_user_totp WHERE tenant_slug = ?1 AND user_id = ?2 LIMIT 1'
+  ).bind(tenantSlug, userId).first();
+  const secretB32 = totpRow && totpRow.secret_enc ? await decryptClientTotpSecret(env, tenantSlug, userId, totpRow.secret_enc) : '';
+  if (!secretB32) {
+    return jsonResponse({ ok: false, error: 'Authenticator is not configured for this seat.' }, 401);
+  }
+
+  const ver = await verifyTotpWindow(secretB32, code, {
+    algorithm: totpRow.algorithm || 'SHA-1',
+    digits: Number(totpRow.digits || 6),
+    period: Number(totpRow.period || 30),
+    lastUsedStep: Number(totpRow.last_used_step || 0),
+    nowMs
   });
+  if (!ver.ok) {
+    return jsonResponse({
+      ok: false,
+      error: ver.replayed ? 'This 6-digit code was already used. Wait for the next code.' : 'Invalid 6-digit Authenticator code.'
+    }, 401);
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const burnRes = await env.DB.prepare(
+    'UPDATE client_user_totp SET last_used_step = ?1, last_used_at = ?2 WHERE tenant_slug = ?3 AND user_id = ?4 AND last_used_step < ?1'
+  ).bind(ver.matchedStep, nowIso, tenantSlug, userId).run();
+  if (!burnRes || !burnRes.meta || burnRes.meta.changes !== 1) {
+    return jsonResponse({ ok: false, error: 'This 6-digit code was already used. Wait for the next code.' }, 401);
+  }
+  const chalRes = await env.DB.prepare(
+    "UPDATE client_auth_challenges SET consumed_at = ?1 WHERE id = ?2 AND consumed_at = ''"
+  ).bind(nowIso, challengeId).run();
+  if (!chalRes || !chalRes.meta || chalRes.meta.changes !== 1) {
+    return jsonResponse({ ok: false, error: 'Authenticator challenge already consumed.' }, 401);
+  }
+
+  await env.DB.prepare('UPDATE client_users SET last_login_at = ?1 WHERE id = ?2 AND tenant_slug = ?3')
+    .bind(nowIso, userId, tenantSlug).run();
+  return mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, url);
 }
 
 async function handleClientLogout(request, env, tenantSlug, url) {
@@ -644,6 +1020,7 @@ async function handleClientLogout(request, env, tenantSlug, url) {
     if (claims && claims.sid && String(claims.tenantSlug || '').toLowerCase() === tenantSlug) {
       await env.DB.prepare('DELETE FROM client_sessions WHERE id = ?1 AND tenant_slug = ?2')
         .bind(String(claims.sid), tenantSlug).run().catch(() => {});
+      await clearClientStepUpReceipt(env.DB, tenantSlug, String(claims.sid));
     }
   }
   const isSecure = url.protocol === 'https:';
@@ -1126,6 +1503,7 @@ async function handleClientWorkbook(request, env, tenantSlug, access, rawBytes, 
         tenantSlug,
         fileName: rawName,
         summary: built.summary,
+        previewSnapshot: scopeClientSnapshotForAccess(built.doc, access.allowedEntities),
       });
     }
 
@@ -1218,6 +1596,761 @@ async function handleClientWorkbook(request, env, tenantSlug, access, rawBytes, 
   return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
 }
 
+async function handleClientStepUp(request, env, tenantSlug, access, body, parseError) {
+  if (request.method !== 'POST') return jsonResponse({ ok: false, error: 'POST required.' }, 405);
+  if (access.mode !== 'client_seat') {
+    return jsonResponse({ ok: false, error: 'Seat step-up applies only to client tenant accounts.' }, 403);
+  }
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  await ensureClientAuthSchema(env.DB);
+  const rl = await checkD1RateLimit(env, `client-stepup:${tenantSlug}:${access.userId}`, 8, 300, { failClosed: true });
+  if (!rl.allowed) {
+    return jsonResponse({ ok: false, rate_limited: true, error: 'Too many step-up attempts. Please wait 5 minutes.' }, 429, { 'Retry-After': '300' });
+  }
+  const currentPin = String(body.currentPin || body.pin || '').trim();
+  if (!currentPin) {
+    return jsonResponse({ ok: false, error: 'Current Access PIN is required.' }, 400);
+  }
+  const uRow = await env.DB.prepare(
+    'SELECT id, pin_code, status FROM client_users WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1'
+  ).bind(access.userId, tenantSlug).first();
+  if (!uRow || String(uRow.status || 'Active').trim().toLowerCase() !== 'active') {
+    return jsonResponse({ ok: false, error: 'Client account is inactive or revoked.' }, 403);
+  }
+  const pinRes = await verifySeatPin(currentPin, uRow.pin_code || '');
+  if (!pinRes.ok) {
+    return jsonResponse({ ok: false, error: 'Current Access PIN is incorrect.' }, 401);
+  }
+  const totpRow = await env.DB.prepare(
+    'SELECT * FROM client_user_totp WHERE tenant_slug = ?1 AND user_id = ?2 LIMIT 1'
+  ).bind(tenantSlug, access.userId).first();
+  if (totpRow && String(totpRow.secret_enc || '').trim()) {
+    const totpCode = String(body.totpCode || body.code || '').replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(totpCode)) {
+      return jsonResponse({ ok: false, error: 'Enter your current 6-digit Authenticator code to complete step-up.' }, 400);
+    }
+    const secB32 = await decryptClientTotpSecret(env, tenantSlug, access.userId, totpRow.secret_enc);
+    const nowMs = Date.now();
+    const ver = secB32 ? await verifyTotpWindow(secB32, totpCode, {
+      algorithm: totpRow.algorithm || 'SHA-1',
+      digits: Number(totpRow.digits || 6),
+      period: Number(totpRow.period || 30),
+      lastUsedStep: Number(totpRow.last_used_step || 0),
+      nowMs
+    }) : { ok: false, replayed: false };
+    if (!ver.ok) {
+      return jsonResponse({ ok: false, error: ver.replayed ? 'This 6-digit code was already used. Wait for the next code.' : 'Invalid 6-digit Authenticator code.' }, 401);
+    }
+    const burnRes = await env.DB.prepare(
+      'UPDATE client_user_totp SET last_used_step = ?1, last_used_at = ?2 WHERE tenant_slug = ?3 AND user_id = ?4 AND last_used_step < ?1'
+    ).bind(ver.matchedStep, new Date(nowMs).toISOString(), tenantSlug, access.userId).run();
+    if (!burnRes || !burnRes.meta || burnRes.meta.changes !== 1) {
+      return jsonResponse({ ok: false, error: 'This 6-digit code was already used. Wait for the next code.' }, 401);
+    }
+  }
+  await writeClientStepUpReceipt(env.DB, tenantSlug, access.sessionId, access.userId, 'PIN');
+  return jsonResponse({ ok: true, stepUpExpiresAtMs: Date.now() + CLIENT_STEPUP_TTL_MS });
+}
+
+async function handleClientTotpManage(request, env, tenantSlug, access, body, parseError) {
+  if (request.method !== 'POST') return jsonResponse({ ok: false, error: 'POST required.' }, 405);
+  if (access.mode !== 'client_seat') {
+    return jsonResponse({ ok: false, error: 'Client seat Authenticator settings apply only to tenant user accounts.' }, 403);
+  }
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  await ensureClientAuthSchema(env.DB);
+  const action = String(body.action || '').trim().toLowerCase();
+  const row = await env.DB.prepare(
+    'SELECT * FROM client_user_totp WHERE tenant_slug = ?1 AND user_id = ?2 LIMIT 1'
+  ).bind(tenantSlug, access.userId).first();
+  const stepUpFresh = await hasFreshClientStepUpReceipt(env.DB, tenantSlug, access.sessionId, access.userId);
+
+  if (action === 'status') {
+    return jsonResponse({
+      ok: true,
+      enrolled: Boolean(row && String(row.secret_enc || '').trim()),
+      createdAt: String((row && row.created_at) || ''),
+      lastUsedAt: String((row && row.last_used_at) || ''),
+      stepUpFresh
+    });
+  }
+
+  if (!stepUpFresh) {
+    return jsonResponse({ ok: false, step_up_required: true, error: 'Verify your Access PIN before modifying Authenticator settings.' }, 403);
+  }
+
+  if (action === 'setup_start') {
+    const secret = generateTotpSecret();
+    const pendingEnc = await encryptClientTotpSecret(env, tenantSlug, access.userId, secret);
+    const expMs = Date.now() + CLIENT_TOTP_SETUP_TTL_MS;
+    await env.DB.prepare(
+      `INSERT INTO client_user_totp (tenant_slug, user_id, secret_enc, pending_secret_enc, pending_expires_at_ms, algorithm, digits, period, last_used_step, created_at, last_used_at)
+       VALUES (?1, ?2, '', ?3, ?4, 'SHA-1', 6, 30, 0, '', '')
+       ON CONFLICT(tenant_slug, user_id) DO UPDATE SET
+         pending_secret_enc = excluded.pending_secret_enc,
+         pending_expires_at_ms = excluded.pending_expires_at_ms`
+    ).bind(tenantSlug, access.userId, pendingEnc, expMs).run();
+    const label = `${tenantSlug}:${access.email || access.userId}`;
+    const otpauthUri = `otpauth://totp/ISABI%20Client%20Portal:${encodeURIComponent(label)}?secret=${encodeURIComponent(secret)}&issuer=ISABI%20Client%20Portal&algorithm=SHA1&digits=6&period=30`;
+    return jsonResponse({ ok: true, secret, otpauthUri, expiresAtMs: expMs });
+  }
+
+  if (action === 'setup_confirm') {
+    const code = String(body.code || '').replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(code)) {
+      return jsonResponse({ ok: false, error: 'Enter the 6-digit code from your Authenticator app.' }, 400);
+    }
+    const nowMs = Date.now();
+    if (!row || !row.pending_secret_enc || Number(row.pending_expires_at_ms || 0) < nowMs) {
+      return jsonResponse({ ok: false, error: 'Authenticator setup expired. Generate a new QR code and try again.' }, 400);
+    }
+    const secB32 = await decryptClientTotpSecret(env, tenantSlug, access.userId, row.pending_secret_enc);
+    if (!secB32) {
+      return jsonResponse({ ok: false, error: 'Pending Authenticator setup is corrupted. Generate a new QR code.' }, 400);
+    }
+    const ver = await verifyTotpWindow(secB32, code, { algorithm: 'SHA-1', digits: 6, period: 30, lastUsedStep: 0, nowMs });
+    if (!ver.ok) {
+      return jsonResponse({ ok: false, error: 'Invalid 6-digit Authenticator code.' }, 401);
+    }
+    const permEnc = await encryptClientTotpSecret(env, tenantSlug, access.userId, secB32);
+    const nowIso = new Date(nowMs).toISOString();
+    await env.DB.prepare(
+      `UPDATE client_user_totp
+       SET secret_enc = ?1, pending_secret_enc = '', pending_expires_at_ms = 0, last_used_step = ?2, created_at = ?3, last_used_at = ?3
+       WHERE tenant_slug = ?4 AND user_id = ?5`
+    ).bind(permEnc, ver.matchedStep, nowIso, tenantSlug, access.userId).run();
+    await env.DB.prepare('DELETE FROM client_sessions WHERE tenant_slug = ?1 AND user_id = ?2 AND id != ?3')
+      .bind(tenantSlug, access.userId, access.sessionId).run().catch(() => {});
+    return jsonResponse({ ok: true, enrolled: true, createdAt: nowIso });
+  }
+
+  if (action === 'disable') {
+    const code = String(body.code || '').replace(/\s+/g, '');
+    if (!row || !String(row.secret_enc || '').trim()) {
+      return jsonResponse({ ok: false, error: 'Authenticator is not enabled on this seat.' }, 400);
+    }
+    if (!/^\d{6}$/.test(code)) {
+      return jsonResponse({ ok: false, error: 'Enter a live 6-digit Authenticator code to disable 2FA.' }, 400);
+    }
+    const secB32 = await decryptClientTotpSecret(env, tenantSlug, access.userId, row.secret_enc);
+    const nowMs = Date.now();
+    const ver = secB32 ? await verifyTotpWindow(secB32, code, {
+      algorithm: row.algorithm || 'SHA-1',
+      digits: Number(row.digits || 6),
+      period: Number(row.period || 30),
+      lastUsedStep: Number(row.last_used_step || 0),
+      nowMs
+    }) : { ok: false, replayed: false };
+    if (!ver.ok) {
+      return jsonResponse({ ok: false, error: ver.replayed ? 'This 6-digit code was already used.' : 'Invalid 6-digit Authenticator code.' }, 401);
+    }
+    const burnRes = await env.DB.prepare(
+      'UPDATE client_user_totp SET last_used_step = ?1 WHERE tenant_slug = ?2 AND user_id = ?3 AND last_used_step < ?1'
+    ).bind(ver.matchedStep, tenantSlug, access.userId).run();
+    if (!burnRes || !burnRes.meta || burnRes.meta.changes !== 1) {
+      return jsonResponse({ ok: false, error: 'This 6-digit code was already used.' }, 401);
+    }
+    await env.DB.prepare('DELETE FROM client_user_totp WHERE tenant_slug = ?1 AND user_id = ?2')
+      .bind(tenantSlug, access.userId).run();
+    return jsonResponse({ ok: true, enrolled: false });
+  }
+
+  return jsonResponse({ ok: false, error: 'Unsupported Authenticator action.' }, 400);
+}
+
+async function handleClientPasskeys(request, env, tenantSlug, access, url, body, parseError) {
+  if (request.method !== 'POST') return jsonResponse({ ok: false, error: 'POST required.' }, 405);
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  const rp = resolveWebAuthnRp(request, url);
+  if (!rp.ok) return jsonResponse({ ok: false, error: rp.error }, rp.status || 400);
+  await ensureClientAuthSchema(env.DB);
+  const action = String(body.action || '').trim().toLowerCase();
+  const ipHash = await hashClientIp(request);
+
+  if (action === 'login_options') {
+    const rl = await checkD1RateLimit(env, `client-pk-opt:${tenantSlug}:${ipHash}`, 20, 300, { failClosed: true });
+    if (!rl.allowed) return jsonResponse({ ok: false, rate_limited: true, error: 'Too many passkey requests. Please wait.' }, 429);
+    const chal = await createClientAuthChallenge(env.DB, {
+      tenantSlug,
+      purpose: 'passkey_login',
+      rpId: rp.rpId,
+      origin: rp.expectedOrigin,
+      ttlMs: CLIENT_PASSKEY_CHAL_TTL_MS
+    });
+    return jsonResponse({
+      ok: true,
+      challengeId: chal.challengeId,
+      options: {
+        challenge: chal.challenge,
+        rpId: rp.rpId,
+        allowCredentials: [],
+        userVerification: 'required',
+        timeout: 60000
+      }
+    });
+  }
+
+  if (action === 'login_verify') {
+    const rl = await checkD1RateLimit(env, `client-pk-ver:${tenantSlug}:${ipHash}`, 15, 300, { failClosed: true });
+    if (!rl.allowed) return jsonResponse({ ok: false, rate_limited: true, error: 'Too many passkey sign-in attempts. Please wait.' }, 429);
+    const challengeId = String(body.challengeId || '').trim();
+    const cred = body.credential && typeof body.credential === 'object' ? body.credential : null;
+    const resp = cred && cred.response && typeof cred.response === 'object' ? cred.response : null;
+    const rawIdStr = String((cred && (cred.rawId || cred.id)) || '').trim();
+    if (!challengeId || !rawIdStr || !resp) {
+      return jsonResponse({ ok: false, error: 'Incomplete passkey assertion payload.' }, 400);
+    }
+    const clientDataU8 = b64UrlToU8(resp.clientDataJSON);
+    const authDataU8 = b64UrlToU8(resp.authenticatorData);
+    const sigU8 = b64UrlToU8(resp.signature);
+    if (!clientDataU8 || !authDataU8 || !sigU8 || authDataU8.length < 37) {
+      return jsonResponse({ ok: false, error: 'Malformed WebAuthn assertion bytes.' }, 400);
+    }
+    const chalRow = await consumeClientAuthChallengeAtomic(env.DB, {
+      challengeId,
+      tenantSlug,
+      purpose: 'passkey_login',
+      rpId: rp.rpId,
+      origin: rp.expectedOrigin
+    });
+    if (!chalRow) {
+      return jsonResponse({ ok: false, code: 'challenge_invalid', error: 'Passkey challenge expired or already used.' }, 401);
+    }
+    let cdObj = null;
+    try { cdObj = JSON.parse(_UTF8_DEC.decode(clientDataU8)); } catch (_) { cdObj = null; }
+    if (!cdObj || cdObj.type !== 'webauthn.get' || cdObj.origin !== rp.expectedOrigin || cdObj.crossOrigin === true) {
+      return jsonResponse({ ok: false, error: 'Passkey origin or ceremony type mismatch.' }, 401);
+    }
+    if (!(await constantTimeEqual(String(cdObj.challenge || ''), String(chalRow.challenge_b64u || '')))) {
+      return jsonResponse({ ok: false, error: 'Passkey challenge mismatch.' }, 401);
+    }
+    const rpHash = new Uint8Array(await crypto.subtle.digest('SHA-256', _UTF8_ENC.encode(rp.rpId)));
+    let rpMatch = authDataU8.length >= 37;
+    if (rpMatch) {
+      let diff = 0;
+      for (let i = 0; i < 32; i += 1) diff |= authDataU8[i] ^ rpHash[i];
+      if (diff !== 0) rpMatch = false;
+    }
+    if (!rpMatch) {
+      return jsonResponse({ ok: false, error: 'Passkey RP ID hash mismatch.' }, 401);
+    }
+    const flags = authDataU8[32];
+    if ((flags & 0x01) === 0 || (flags & 0x04) === 0) {
+      return jsonResponse({ ok: false, code: 'uv_required', error: 'Passkey requires device biometric or PIN confirmation (UV).' }, 401);
+    }
+    const newSignCount = (
+      ((authDataU8[33] << 24) >>> 0) | (authDataU8[34] << 16) | (authDataU8[35] << 8) | authDataU8[36]
+    ) >>> 0;
+
+    const joined = await env.DB.prepare(
+      `SELECT pk.*,
+              u.id AS u_id, u.tenant_slug AS u_tenant_slug, u.full_name AS u_full_name,
+              u.email AS u_email, u.role AS u_role, u.allowed_entities AS u_allowed_entities, u.status AS u_status
+       FROM client_user_passkeys pk
+       JOIN client_users u ON u.id = pk.user_id AND u.tenant_slug = pk.tenant_slug
+       WHERE pk.credential_id = ?1 AND pk.tenant_slug = ?2
+       LIMIT 1`
+    ).bind(rawIdStr, tenantSlug).first();
+    if (!joined) {
+      return jsonResponse({ ok: false, error: 'Unrecognized passkey for this client workspace.' }, 401);
+    }
+    if (String(joined.u_status || 'Active').trim().toLowerCase() !== 'active') {
+      return jsonResponse({ ok: false, error: 'Client account is inactive or revoked.' }, 403);
+    }
+    if (resp.userHandle) {
+      const uhU8 = b64UrlToU8(resp.userHandle);
+      if (uhU8 && uhU8.length > 0) {
+        let uhStr = '';
+        try { uhStr = _UTF8_DEC.decode(uhU8); } catch (_) { uhStr = ''; }
+        const expectedHandle = `${tenantSlug}:${String(joined.u_id)}`;
+        if (uhStr && uhStr !== expectedHandle && uhStr !== String(joined.u_id)) {
+          return jsonResponse({ ok: false, error: 'Passkey user handle mismatch.' }, 401);
+        }
+      }
+    }
+    const spkiU8 = b64UrlToU8(joined.public_key_spki);
+    if (!spkiU8) return jsonResponse({ ok: false, error: 'Stored passkey public key is corrupted.' }, 500);
+    const cdHash = new Uint8Array(await crypto.subtle.digest('SHA-256', clientDataU8));
+    const signedData = new Uint8Array(authDataU8.length + cdHash.length);
+    signedData.set(authDataU8, 0);
+    signedData.set(cdHash, authDataU8.length);
+    const alg = Number(joined.alg || -7);
+    let sigValid = false;
+    if (alg === -7) {
+      const p1363 = derEcdsaToP1363(sigU8);
+      if (p1363) {
+        try {
+          const key = await crypto.subtle.importKey('spki', spkiU8, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+          sigValid = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, p1363, signedData);
+        } catch (_) { sigValid = false; }
+      }
+    } else if (alg === -257) {
+      try {
+        const key = await crypto.subtle.importKey('spki', spkiU8, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+        sigValid = await crypto.subtle.verify({ name: 'RSASSA-PKCS1-v1_5' }, key, sigU8, signedData);
+      } catch (_) { sigValid = false; }
+    }
+    if (!sigValid) {
+      return jsonResponse({ ok: false, error: 'Passkey signature verification failed.' }, 401);
+    }
+    const storedCount = Number(joined.sign_count || 0);
+    if ((storedCount > 0 || newSignCount > 0) && newSignCount <= storedCount) {
+      return jsonResponse({ ok: false, code: 'passkey_cloned_authenticator', error: 'Authenticator counter rollback detected.' }, 403);
+    }
+    const nowIso = new Date().toISOString();
+    const updRes = await env.DB.prepare(
+      `UPDATE client_user_passkeys
+       SET sign_count = ?1, last_used_at = ?2, uv_verified = 1
+       WHERE id = ?3 AND tenant_slug = ?4 AND (sign_count < ?1 OR (sign_count = 0 AND ?1 = 0))`
+    ).bind(newSignCount, nowIso, String(joined.id), tenantSlug).run();
+    if (!updRes || !updRes.meta || updRes.meta.changes !== 1) {
+      return jsonResponse({ ok: false, code: 'passkey_replay_conflict', error: 'Concurrent passkey replay detected.' }, 409);
+    }
+    await env.DB.prepare('UPDATE client_users SET last_login_at = ?1 WHERE id = ?2 AND tenant_slug = ?3')
+      .bind(nowIso, String(joined.u_id), tenantSlug).run();
+    const uRow = {
+      id: joined.u_id,
+      email: joined.u_email,
+      full_name: joined.u_full_name,
+      role: joined.u_role,
+      allowed_entities: joined.u_allowed_entities
+    };
+    return mintClientSeatSession(env, tenantSlug, uRow, String(body.device || 'Passkey'), ipHash, url);
+  }
+
+  if (!access || !access.ok) {
+    return jsonResponse({ ok: false, error: 'Authentication required.' }, 401);
+  }
+  if (access.mode !== 'client_seat') {
+    return jsonResponse({ ok: false, error: 'Client passkey management applies only to tenant seat accounts.' }, 403);
+  }
+  const stepUpFresh = await hasFreshClientStepUpReceipt(env.DB, tenantSlug, access.sessionId, access.userId);
+
+  if (action === 'list') {
+    const res = await env.DB.prepare(
+      `SELECT id, alg, sign_count, transports, device_label, backup_eligible, backup_state, uv_verified, created_at, last_used_at
+       FROM client_user_passkeys
+       WHERE tenant_slug = ?1 AND user_id = ?2
+       ORDER BY created_at DESC`
+    ).bind(tenantSlug, access.userId).all();
+    const passkeys = (res.results || []).map(r => {
+      let trList = [];
+      try { const p = JSON.parse(String(r.transports || '[]')); if (Array.isArray(p)) trList = p; } catch (_) {}
+      return {
+        id: String(r.id),
+        alg: Number(r.alg || -7),
+        sign_count: Number(r.sign_count || 0),
+        transports: trList,
+        device_label: String(r.device_label || 'Trusted Passkey'),
+        backup_eligible: Boolean(r.backup_eligible),
+        backup_state: Boolean(r.backup_state),
+        created_at: String(r.created_at || ''),
+        last_used_at: String(r.last_used_at || '')
+      };
+    });
+    return jsonResponse({ ok: true, max_passkeys: MAX_PASSKEYS_PER_SEAT, stepUpFresh, passkeys });
+  }
+
+  if (!stepUpFresh) {
+    return jsonResponse({ ok: false, step_up_required: true, error: 'Verify your Access PIN before modifying passkeys.' }, 403);
+  }
+
+  if (action === 'delete') {
+    const pkId = String(body.id || '').trim();
+    if (!pkId) return jsonResponse({ ok: false, error: 'Passkey id is required.' }, 400);
+    const delRes = await env.DB.prepare('DELETE FROM client_user_passkeys WHERE id = ?1 AND tenant_slug = ?2 AND user_id = ?3')
+      .bind(pkId, tenantSlug, access.userId).run();
+    if (!delRes || !delRes.meta || delRes.meta.changes !== 1) {
+      return jsonResponse({ ok: false, error: 'Passkey not found.' }, 404);
+    }
+    return jsonResponse({ ok: true, deleted_id: pkId });
+  }
+
+  const existingRes = await env.DB.prepare(
+    'SELECT credential_id, transports FROM client_user_passkeys WHERE tenant_slug = ?1 AND user_id = ?2'
+  ).bind(tenantSlug, access.userId).all();
+  const existingList = existingRes.results || [];
+  if (existingList.length >= MAX_PASSKEYS_PER_SEAT) {
+    return jsonResponse({ ok: false, error: `Maximum ${MAX_PASSKEYS_PER_SEAT} passkeys reached for this seat.` }, 400);
+  }
+
+  if (action === 'register_options') {
+    const chal = await createClientAuthChallenge(env.DB, {
+      tenantSlug,
+      purpose: 'register',
+      userId: access.userId,
+      callerSid: access.sessionId,
+      rpId: rp.rpId,
+      origin: rp.expectedOrigin,
+      ttlMs: CLIENT_PASSKEY_CHAL_TTL_MS
+    });
+    const excludeCredentials = existingList.map(r => {
+      let trList = [];
+      try { trList = JSON.parse(String(r.transports || '[]')); } catch (_) { trList = []; }
+      return {
+        type: 'public-key',
+        id: String(r.credential_id),
+        transports: Array.isArray(trList) && trList.length ? trList : undefined
+      };
+    });
+    return jsonResponse({
+      ok: true,
+      challengeId: chal.challengeId,
+      options: {
+        challenge: chal.challenge,
+        rp: { id: rp.rpId, name: 'ISABI Client Portal' },
+        user: {
+          id: u8ToB64Url(_UTF8_ENC.encode(`${tenantSlug}:${access.userId}`)),
+          name: String(access.email || access.userId),
+          displayName: String(access.fullName || access.email || access.userId)
+        },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+        timeout: 60000,
+        attestation: 'none',
+        excludeCredentials
+      }
+    });
+  }
+
+  if (action === 'register_verify') {
+    const challengeId = String(body.challengeId || '').trim();
+    const cred = body.credential && typeof body.credential === 'object' ? body.credential : null;
+    const resp = cred && cred.response && typeof cred.response === 'object' ? cred.response : null;
+    if (!challengeId || !cred || !resp) {
+      return jsonResponse({ ok: false, error: 'Passkey registration challengeId and credential are required.' }, 400);
+    }
+    const chalRow = await consumeClientAuthChallengeAtomic(env.DB, {
+      challengeId,
+      tenantSlug,
+      purpose: 'register',
+      rpId: rp.rpId,
+      origin: rp.expectedOrigin,
+      callerSid: access.sessionId
+    });
+    if (!chalRow || String(chalRow.user_id || '') !== String(access.userId)) {
+      return jsonResponse({ ok: false, error: 'Registration challenge expired or invalid.' }, 401);
+    }
+    const clientDataU8 = b64UrlToU8(resp.clientDataJSON);
+    const attObjU8 = b64UrlToU8(resp.attestationObject);
+    const rawIdU8 = b64UrlToU8(cred.rawId || cred.id);
+    if (!clientDataU8 || !attObjU8 || !rawIdU8 || rawIdU8.length === 0 || rawIdU8.length > 1024) {
+      return jsonResponse({ ok: false, error: 'Malformed WebAuthn registration payload.' }, 400);
+    }
+    let cdObj = null;
+    try { cdObj = JSON.parse(_UTF8_DEC.decode(clientDataU8)); } catch (_) { cdObj = null; }
+    if (!cdObj || cdObj.type !== 'webauthn.create' || cdObj.origin !== rp.expectedOrigin || cdObj.crossOrigin === true) {
+      return jsonResponse({ ok: false, error: 'Passkey registration origin or ceremony mismatch.' }, 401);
+    }
+    if (!(await constantTimeEqual(String(cdObj.challenge || ''), String(chalRow.challenge_b64u || '')))) {
+      return jsonResponse({ ok: false, error: 'Passkey registration challenge mismatch.' }, 401);
+    }
+    let attMap = null;
+    try { attMap = decodeCborFirst(attObjU8, 0, 0).value; } catch (_) { attMap = null; }
+    if (!(attMap instanceof Map)) {
+      return jsonResponse({ ok: false, error: 'Invalid attestationObject structure.' }, 400);
+    }
+    const authDataU8 = attMap.get('authData');
+    if (!(authDataU8 instanceof Uint8Array) || authDataU8.length < 55) {
+      return jsonResponse({ ok: false, error: 'Missing attested credential data.' }, 400);
+    }
+    const rpHash = new Uint8Array(await crypto.subtle.digest('SHA-256', _UTF8_ENC.encode(rp.rpId)));
+    let rpOk = true;
+    for (let i = 0; i < 32; i += 1) {
+      if (authDataU8[i] !== rpHash[i]) { rpOk = false; break; }
+    }
+    if (!rpOk) return jsonResponse({ ok: false, error: 'Attestation RP ID hash mismatch.' }, 401);
+    const flags = authDataU8[32];
+    if ((flags & 0x01) === 0 || (flags & 0x04) === 0 || (flags & 0x40) === 0) {
+      return jsonResponse({ ok: false, error: 'Passkey registration requires User Verification (UV) and attested credential data.' }, 401);
+    }
+    const initSignCount = (
+      ((authDataU8[33] << 24) >>> 0) | (authDataU8[34] << 16) | (authDataU8[35] << 8) | authDataU8[36]
+    ) >>> 0;
+    const aaguidStr = formatAaguid(authDataU8.subarray(37, 53));
+    const credIdLen = (authDataU8[53] << 8) | authDataU8[54];
+    if (credIdLen < 1 || credIdLen > 1024 || 55 + credIdLen >= authDataU8.length) {
+      return jsonResponse({ ok: false, error: 'Invalid attested credentialId length.' }, 400);
+    }
+    const authCredId = authDataU8.subarray(55, 55 + credIdLen);
+    if (authCredId.length !== rawIdU8.length || authCredId.some((b, idx) => b !== rawIdU8[idx])) {
+      return jsonResponse({ ok: false, error: 'Credential ID mismatch between authData and rawId.' }, 400);
+    }
+    let coseRes = null;
+    try {
+      coseRes = await coseMapToVerifiedSpki(decodeCborFirst(authDataU8, 55 + credIdLen, 0).value);
+    } catch (_) { coseRes = null; }
+    if (!coseRes || !coseRes.ok) {
+      return jsonResponse({ ok: false, error: (coseRes && coseRes.error) || 'Invalid passkey public key.' }, 400);
+    }
+    const credIdB64u = u8ToB64Url(authCredId);
+    const transportsRaw = Array.isArray(resp.transports) ? resp.transports : (Array.isArray(cred.transports) ? cred.transports : []);
+    const transportsClean = transportsRaw.map(t => String(t || '').trim().slice(0, 24)).filter(Boolean).slice(0, 8);
+    const deviceLabel = sanitizeDeviceLabel(body.device_label || body.deviceLabel || 'Security Device Passkey');
+    const pkId = `cpk_${Date.now()}_${u8ToB64Url(crypto.getRandomValues(new Uint8Array(6)))}`;
+    const nowIso = new Date().toISOString();
+    try {
+      const ins = await env.DB.prepare(
+        `INSERT INTO client_user_passkeys (
+           id, tenant_slug, user_id, credential_id, public_key_spki, alg, sign_count, transports, aaguid,
+           device_label, backup_eligible, backup_state, uv_verified, created_at, last_used_at
+         )
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ''
+         WHERE (SELECT COUNT(*) FROM client_user_passkeys WHERE tenant_slug = ?2 AND user_id = ?3) < ?14`
+      ).bind(
+        pkId, tenantSlug, access.userId, credIdB64u, coseRes.spkiB64u, coseRes.alg,
+        initSignCount, JSON.stringify(transportsClean), aaguidStr, deviceLabel,
+        (flags & 0x08) ? 1 : 0, (flags & 0x10) ? 1 : 0, nowIso, MAX_PASSKEYS_PER_SEAT
+      ).run();
+      if (!ins || !ins.meta || ins.meta.changes !== 1) {
+        return jsonResponse({ ok: false, error: `Maximum ${MAX_PASSKEYS_PER_SEAT} passkeys reached for this seat.` }, 400);
+      }
+    } catch (err) {
+      if (/UNIQUE constraint failed/i.test(String((err && err.message) || err || ''))) {
+        return jsonResponse({ ok: false, error: 'This passkey is already registered.' }, 409);
+      }
+      throw err;
+    }
+    return jsonResponse({
+      ok: true,
+      passkey: {
+        id: pkId,
+        alg: coseRes.alg,
+        sign_count: initSignCount,
+        transports: transportsClean,
+        device_label: deviceLabel,
+        created_at: nowIso,
+        last_used_at: ''
+      }
+    });
+  }
+
+  return jsonResponse({ ok: false, error: 'Unsupported passkey action.' }, 400);
+}
+
+async function handleClientPinRotate(request, env, tenantSlug, access, body, parseError) {
+  if (request.method !== 'POST') return jsonResponse({ ok: false, error: 'POST required.' }, 405);
+  if (access.mode !== 'client_seat') {
+    return jsonResponse({ ok: false, error: 'Client PIN rotation applies only to tenant seat accounts.' }, 403);
+  }
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  const fresh = await hasFreshClientStepUpReceipt(env.DB, tenantSlug, access.sessionId, access.userId);
+  if (!fresh) {
+    return jsonResponse({ ok: false, step_up_required: true, error: 'Complete step-up verification before changing your Access PIN.' }, 403);
+  }
+  const newPin = String(body.newPin || '').trim();
+  if (!/^\d{4,12}$/.test(newPin)) {
+    return jsonResponse({ ok: false, error: 'New Access PIN must be 4 to 12 digits.' }, 400);
+  }
+  const pinHash = await hashSeatPin(newPin);
+  const nowIso = new Date().toISOString();
+  await env.DB.prepare('UPDATE client_users SET pin_code = ?1, updated_at = ?2 WHERE id = ?3 AND tenant_slug = ?4')
+    .bind(pinHash, nowIso, access.userId, tenantSlug).run();
+  await clearClientStepUpReceipt(env.DB, tenantSlug, access.sessionId);
+  await env.DB.prepare('DELETE FROM client_sessions WHERE tenant_slug = ?1 AND user_id = ?2 AND id != ?3')
+    .bind(tenantSlug, access.userId, access.sessionId).run().catch(() => {});
+  return jsonResponse({ ok: true });
+}
+
+async function listTenantSeatSummaries(db, tenantSlug) {
+  await ensureClientAuthSchema(db);
+  const [usersRes, totpRes, pkRes] = await Promise.all([
+    db.prepare(
+      'SELECT id, full_name, email, role, allowed_entities, status, last_login_at, created_at, updated_at FROM client_users WHERE tenant_slug = ?1 ORDER BY created_at ASC, email ASC'
+    ).bind(tenantSlug).all(),
+    db.prepare(
+      "SELECT user_id FROM client_user_totp WHERE tenant_slug = ?1 AND COALESCE(secret_enc, '') != ''"
+    ).bind(tenantSlug).all(),
+    db.prepare(
+      'SELECT user_id, COUNT(*) AS cnt FROM client_user_passkeys WHERE tenant_slug = ?1 GROUP BY user_id'
+    ).bind(tenantSlug).all()
+  ]);
+  const totpSet = new Set((totpRes.results || []).map(r => String(r.user_id || '')));
+  const pkMap = new Map((pkRes.results || []).map(r => [String(r.user_id || ''), Number(r.cnt || 0)]));
+  return (usersRes.results || []).map(u => {
+    const uid = String(u.id);
+    return {
+      id: uid,
+      fullName: String(u.full_name || ''),
+      email: String(u.email || ''),
+      role: String(u.role || 'Viewer'),
+      allowedEntities: parseAllowedEntities(u.allowed_entities),
+      status: String(u.status || 'Active'),
+      lastLoginAt: String(u.last_login_at || ''),
+      createdAt: String(u.created_at || ''),
+      totpEnrolled: totpSet.has(uid),
+      passkeyCount: pkMap.get(uid) || 0
+    };
+  });
+}
+
+async function handleClientSeats(request, env, tenantSlug, access, body, parseError) {
+  if (!isClientWorkspaceAdmin(access)) {
+    return jsonResponse({ ok: false, error: 'Admin access required to manage workspace client seats.' }, 403);
+  }
+  await ensureClientAuthSchema(env.DB);
+  const base = await loadTenantBaselineSeed(env, tenantSlug);
+  const entities = (base && base.doc && Array.isArray(base.doc.entities))
+    ? base.doc.entities.filter(e => e && e.country !== 'ALL' && e.key).map(e => ({
+      key: String(e.key),
+      name: String(e.name || e.key),
+      country: String(e.country || '')
+    }))
+    : [];
+  const validEntKeys = new Set(entities.map(e => e.key));
+
+  if (request.method === 'GET') {
+    const seats = await listTenantSeatSummaries(env.DB, tenantSlug);
+    return jsonResponse({ ok: true, tenantSlug, entities, seats });
+  }
+  if (request.method !== 'POST') {
+    return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
+  }
+  if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+    return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+  }
+  if (access.mode === 'client_seat') {
+    const fresh = await hasFreshClientStepUpReceipt(env.DB, tenantSlug, access.sessionId, access.userId);
+    if (!fresh) {
+      return jsonResponse({ ok: false, step_up_required: true, error: 'Complete step-up verification before modifying client seats.' }, 403);
+    }
+  }
+
+  const op = String(body.op || '').trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+
+  if (op === 'upsert') {
+    const rawId = String(body.id || '').trim().slice(0, 64);
+    const fullName = String(body.fullName || '').trim().slice(0, 80);
+    const email = String(body.email || '').trim().toLowerCase().slice(0, 120);
+    const roleRaw = String(body.role || '').trim().toLowerCase();
+    const roleNorm = ALLOWED_SEAT_ROLES.get(roleRaw) || '';
+    const rawStatus = String(body.status || 'Active').trim();
+    const statusNorm = /^suspended$/i.test(rawStatus) ? 'Suspended' : 'Active';
+    const rawPin = String(body.pin || '').trim();
+    const rawAllowed = Array.isArray(body.allowedEntities) ? body.allowedEntities : parseAllowedEntities(body.allowedEntities);
+
+    if (!fullName) return jsonResponse({ ok: false, error: 'Full name is required.' }, 400);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ ok: false, error: 'Valid email address is required.' }, 400);
+    if (!roleNorm) return jsonResponse({ ok: false, error: 'Role must be Admin, Executive, Controller, or Viewer.' }, 400);
+    if (!Array.isArray(rawAllowed) || !rawAllowed.length) {
+      return jsonResponse({ ok: false, error: 'Select at least one entity scope.' }, 400);
+    }
+    let allowedStr = '';
+    if (rawAllowed.includes('*')) {
+      allowedStr = '*';
+    } else {
+      const bad = rawAllowed.filter(k => !validEntKeys.has(String(k || '').trim()));
+      if (bad.length) return jsonResponse({ ok: false, error: `Unknown entity scope: ${bad[0]}` }, 400);
+      allowedStr = Array.from(new Set(rawAllowed.map(k => String(k).trim()))).join(',');
+    }
+
+    const existing = rawId
+      ? await env.DB.prepare('SELECT * FROM client_users WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1').bind(rawId, tenantSlug).first()
+      : null;
+    if (rawId && !existing) {
+      return jsonResponse({ ok: false, error: 'Client seat not found.' }, 404);
+    }
+    if (existing && access.mode === 'client_seat' && String(existing.id) === String(access.userId)) {
+      if (statusNorm !== 'Active' || !ADMIN_CLIENT_ROLES.test(roleNorm) || allowedStr !== '*') {
+        return jsonResponse({ ok: false, error: 'You cannot suspend, demote, or restrict your own active Admin seat.' }, 400);
+      }
+    }
+    if (!existing && !/^\d{4,12}$/.test(rawPin)) {
+      return jsonResponse({ ok: false, error: 'Access PIN (4 to 12 digits) is required when provisioning a new seat.' }, 400);
+    }
+    if (rawPin && !/^\d{4,12}$/.test(rawPin)) {
+      return jsonResponse({ ok: false, error: 'Access PIN must be 4 to 12 digits.' }, 400);
+    }
+    if (!existing) {
+      const cntRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM client_users WHERE tenant_slug = ?1')
+        .bind(tenantSlug).first();
+      if (Number((cntRow && cntRow.cnt) || 0) >= MAX_SEATS_PER_TENANT) {
+        return jsonResponse({ ok: false, error: 'Maximum client seat limit reached for this workspace.' }, 409);
+      }
+    }
+    const dupRow = await env.DB.prepare(
+      'SELECT id FROM client_users WHERE tenant_slug = ?1 AND lower(email) = ?2 LIMIT 1'
+    ).bind(tenantSlug, email).first();
+    if (dupRow && (!existing || String(dupRow.id) !== String(existing.id))) {
+      return jsonResponse({ ok: false, error: 'A client seat with this email already exists in this workspace.' }, 409);
+    }
+
+    const seatId = existing ? String(existing.id) : `cu_${u8ToB64Url(crypto.getRandomValues(new Uint8Array(9))).replace(/[^A-Za-z0-9]/g, '').slice(0, 12)}`;
+    const nextPinHash = rawPin ? await hashSeatPin(rawPin) : String(existing.pin_code || '');
+
+    if (existing) {
+      await env.DB.prepare(
+        `UPDATE client_users
+         SET full_name = ?1, email = ?2, pin_code = ?3, role = ?4, allowed_entities = ?5, status = ?6, updated_at = ?7
+         WHERE id = ?8 AND tenant_slug = ?9`
+      ).bind(fullName, email, nextPinHash, roleNorm, allowedStr, statusNorm, nowIso, seatId, tenantSlug).run();
+      const changedAuth = Boolean(rawPin)
+        || String(existing.role || '') !== roleNorm
+        || String(existing.allowed_entities || '') !== allowedStr
+        || String(existing.status || '') !== statusNorm;
+      if (changedAuth) {
+        await env.DB.prepare('DELETE FROM client_sessions WHERE tenant_slug = ?1 AND user_id = ?2 AND id != ?3')
+          .bind(tenantSlug, seatId, String(access.sessionId || '')).run().catch(() => {});
+      }
+    } else {
+      await env.DB.prepare(
+        `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status, last_login_at, created_at, updated_at, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?9, '{}')`
+      ).bind(seatId, tenantSlug, fullName, email, nextPinHash, roleNorm, allowedStr, statusNorm, nowIso).run();
+    }
+    const seats = await listTenantSeatSummaries(env.DB, tenantSlug);
+    return jsonResponse({ ok: true, id: seatId, tenantSlug, seats });
+  }
+
+  if (op === 'set_status') {
+    const targetId = String(body.id || '').trim();
+    const statusNorm = /^suspended$/i.test(String(body.status || '')) ? 'Suspended' : 'Active';
+    if (!targetId) return jsonResponse({ ok: false, error: 'Seat id is required.' }, 400);
+    if (access.mode === 'client_seat' && targetId === String(access.userId) && statusNorm !== 'Active') {
+      return jsonResponse({ ok: false, error: 'You cannot suspend your own active Admin seat.' }, 400);
+    }
+    const res = await env.DB.prepare(
+      'UPDATE client_users SET status = ?1, updated_at = ?2 WHERE id = ?3 AND tenant_slug = ?4'
+    ).bind(statusNorm, nowIso, targetId, tenantSlug).run();
+    if (!res || !res.meta || res.meta.changes !== 1) {
+      return jsonResponse({ ok: false, error: 'Client seat not found.' }, 404);
+    }
+    if (statusNorm === 'Suspended') {
+      await env.DB.prepare('DELETE FROM client_sessions WHERE tenant_slug = ?1 AND user_id = ?2')
+        .bind(tenantSlug, targetId).run().catch(() => {});
+    }
+    const seats = await listTenantSeatSummaries(env.DB, tenantSlug);
+    return jsonResponse({ ok: true, tenantSlug, seats });
+  }
+
+  if (op === 'reset_mfa') {
+    const targetId = String(body.id || '').trim();
+    if (!targetId) return jsonResponse({ ok: false, error: 'Seat id is required.' }, 400);
+    const exists = await env.DB.prepare('SELECT id FROM client_users WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1')
+      .bind(targetId, tenantSlug).first();
+    if (!exists) return jsonResponse({ ok: false, error: 'Client seat not found.' }, 404);
+    await Promise.all([
+      env.DB.prepare('DELETE FROM client_user_totp WHERE tenant_slug = ?1 AND user_id = ?2').bind(tenantSlug, targetId).run(),
+      env.DB.prepare('DELETE FROM client_user_passkeys WHERE tenant_slug = ?1 AND user_id = ?2').bind(tenantSlug, targetId).run(),
+      env.DB.prepare('DELETE FROM client_sessions WHERE tenant_slug = ?1 AND user_id = ?2 AND id != ?3')
+        .bind(tenantSlug, targetId, String(access.sessionId || '')).run().catch(() => {})
+    ]);
+    const seats = await listTenantSeatSummaries(env.DB, tenantSlug);
+    return jsonResponse({ ok: true, tenantSlug, seats });
+  }
+
+  return jsonResponse({ ok: false, error: 'Unsupported seat management operation.' }, 400);
+}
+
 export async function handleClientPortalApi(request, env, parts, url, ownerSession, rawBytes, body, parseError) {
   // Expected path under /app/api: /client/:tenantSlug/...
   if (!Array.isArray(parts) || parts.length < 3 || parts[0] !== 'client') {
@@ -1234,6 +2367,15 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
 
   if (action === 'auth/login' && request.method === 'POST') {
     return handleClientLogin(request, env, tenantSlug, url, body, parseError);
+  }
+  if (action === 'auth/totp/verify-login' && request.method === 'POST') {
+    return handleClientTotpVerifyLogin(request, env, tenantSlug, url, body, parseError);
+  }
+  if (action === 'auth/passkeys' && request.method === 'POST') {
+    const pkAct = String((body && body.action) || '').trim().toLowerCase();
+    if (pkAct === 'login_options' || pkAct === 'login_verify') {
+      return handleClientPasskeys(request, env, tenantSlug, null, url, body, parseError);
+    }
   }
   if (action === 'auth/logout' && request.method === 'POST') {
     return handleClientLogout(request, env, tenantSlug, url);
@@ -1265,6 +2407,21 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
   }
   if (action === 'workbook') {
     return handleClientWorkbook(request, env, tenantSlug, access, rawBytes, body, parseError);
+  }
+  if (action === 'auth/step-up') {
+    return handleClientStepUp(request, env, tenantSlug, access, body, parseError);
+  }
+  if (action === 'auth/totp') {
+    return handleClientTotpManage(request, env, tenantSlug, access, body, parseError);
+  }
+  if (action === 'auth/passkeys') {
+    return handleClientPasskeys(request, env, tenantSlug, access, url, body, parseError);
+  }
+  if (action === 'auth/pin') {
+    return handleClientPinRotate(request, env, tenantSlug, access, body, parseError);
+  }
+  if (action === 'seats') {
+    return handleClientSeats(request, env, tenantSlug, access, body, parseError);
   }
 
   return jsonResponse({ ok: false, error: 'Not found' }, 404);

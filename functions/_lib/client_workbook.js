@@ -1093,7 +1093,10 @@ export function buildSnapshotFromWorkbookSheets(sheets, baseDoc, currentDoc, all
         const siteIdRaw = normText(getPay(row, 'Site ID', 'site_id'));
         const unitRaw = normText(getPay(row, 'Unit / Store', 'unit'));
         const stMatch = storeMap.get(siteIdRaw) || storeByAlias.get(unitRaw.toLowerCase()) || null;
-        const entityKey = (stMatch ? String(stMatch.entity_key || '') : '') || countryToEntity.get(country) || '';
+        const entityKey = normText(getPay(row, 'Entity Key', 'Entity', 'entity_key'))
+          || (stMatch ? String(stMatch.entity_key || '') : '')
+          || countryToEntity.get(country)
+          || '';
         enforceEntityWrite(entityKey, 'Payroll & Manpower', rowNum);
         payTouched.add(entityKey);
         const curr = normText(getPay(row, 'Currency', 'currency')).toUpperCase() || defaultCurrFor(entityKey, country);
