@@ -183,8 +183,21 @@ def main() -> int:  # noqa: PLR0915
             r_css["tier"] == "scoped"
             and ("isabi-app", "build/verify_page_proportions.mjs", "node") in r_css["gates"]
             and ("isabi-app", "build/verify_table_craft.mjs", "node") in r_css["gates"]
-            and ("isabi-app", "build/verify_mobile_popovers.mjs", "node") in r_css["gates"],
-            "1d shared css/app.css classifies scoped and includes proportions + table_craft + mobile_popovers",
+            and ("isabi-app", "build/verify_mobile_popovers.mjs", "node") in r_css["gates"]
+            and ("isabi-app", "build/verify_company_switch.mjs", "node") in r_css["gates"],
+            "1d shared css/app.css classifies scoped and includes proportions + table_craft + mobile_popovers + company_switch",
+        )
+        r_dops_css = RS.classify_diff_blobs(
+            app_changes=[("M", "css/daily_ops.css", b"a\n", b"b\n")],
+            site_changes=[],
+            known_release_gates=real_known,
+        )
+        check(
+            r_dops_css["tier"] == "scoped"
+            and ("isabi-app", "build/verify_page_proportions.mjs", "node") in r_dops_css["gates"]
+            and ("isabi-app", "build/verify_form_proportions.mjs", "node") in r_dops_css["gates"]
+            and ("isabi-app", "build/verify_company_switch.mjs", "node") in r_dops_css["gates"],
+            "1d2 css/daily_ops.css classifies scoped and keeps the aux-CSS gates plus company_switch",
         )
 
         dict_i18n = BASE_I18N.replace(b'"Save": "Enregistrer"', b'"Save": "Enregistrer",\n      "Close": "Fermer"')

@@ -417,6 +417,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_insp_return_and_compound_nav.mjs", "node"), # Back to 360° Inspector return pill + 6-industry compound Ask ISABI hub filter jumps
     ("isabi-app", "build/verify_table_craft.mjs", "node"),                 # 6-vertical table visual-craft gate (monograms, opacity, alignment, typography, rail clearance)
     ("isabi-app", "build/verify_form_craft.mjs", "node"),                  # 6-vertical form control craft gate (fast-skips when UI files untouched)
+    ("isabi-app", "build/verify_company_switch.mjs", "node"),              # company buttons are one flat .co-switch tray; From/To pills centred sans-serif; Daily Ops presets match the stepper (every page x 6 industries, AR, Dark, phone)
     ("isabi-app", "build/verify_voucher_name_guard.py", "python"),   # a voucher number is never a person's name: loader stop, top-up order, app/loader rule parity, saved seed clean
     ("isabi-app", "build/verify_role_schedule_probation.mjs", "node"),   # future-dated role hold, backdated overlap guard, and S24 first-hire 75-90d probation sentinel
     ("isabi-app", "build/verify_voucher_name_guard.mjs", "node"),    # the entry forms refuse a voucher code as Staff / Driver / Cashier name (EN/AR/FR)
