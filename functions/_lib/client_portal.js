@@ -4,6 +4,7 @@
  * Zero Microsoft dependency; zero hardcoded tenant/currency/store constants.
  */
 
+import { isStrictPlatformOwnerSession } from './owner_billing.js';
 import {
   RESERVED_SUBDOMAINS,
   buildClientSessionCookie,
@@ -116,11 +117,18 @@ export function formatTenantDisplayFromSlug(slug) {
     .join(' ') || 'Executive Workspace';
 }
 
+const DNS_SAFE_SUBDOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+
+function isDnsSafeTenantSlug(slug) {
+  const s = String(slug || '').trim().toLowerCase();
+  return Boolean(s && !RESERVED_SUBDOMAINS.has(s) && DNS_SAFE_SUBDOMAIN_RE.test(s));
+}
+
 export function buildTenantTargetUrl(urlObj, tenantSlug, params = {}) {
   const slug = String(tenantSlug || '').trim().toLowerCase();
   const host = String((urlObj && urlObj.hostname) || '').toLowerCase();
   const isProdDomain = host === 'isabisystems.com' || host.endsWith('.isabisystems.com');
-  const base = (isProdDomain && !RESERVED_SUBDOMAINS.has(slug))
+  const base = (isProdDomain && isDnsSafeTenantSlug(slug))
     ? `https://${slug}.isabisystems.com/`
     : `${(urlObj && urlObj.origin) || 'https://isabisystems.com'}/app/client/${encodeURIComponent(slug)}`;
   const qp = [];
@@ -498,8 +506,7 @@ function canRoleWritePresets(role) {
 function isValidPlatformOwnerSession(request, ownerSession) {
   if (!ownerSession || ownerSession.build_ticket) return false;
   if (request && request.headers && request.headers.get('X-ISABI-Impersonate-Role')) return false;
-  const roleLower = String(ownerSession.role || '').toLowerCase();
-  return ownerSession.sub === 'u1' || ownerSession.sub === 'u2' || /\bowner\b/i.test(roleLower);
+  return isStrictPlatformOwnerSession(ownerSession);
 }
 
 async function resolveClientRequestContext(request, env, url) {
@@ -530,29 +537,26 @@ async function verifyPlatformOwnerD1Active(request, env, ownerSession) {
   const authRow = await env.DB.prepare('SELECT id, user_id, email, full_name, role, method, logged_in_at FROM auth_sessions WHERE id = ?1 LIMIT 1')
     .bind(ownerSid).first();
   if (!authRow || isSeatPreviewSessionRow(authRow)) return null;
+  if (/\b(?:supervisor|entry|viewer|sales|custom)\b/i.test(String(authRow.role || ''))) return null;
   const uid = String(ownerSession.sub || authRow.user_id || '').trim();
   const uRow = uid
     ? await env.DB.prepare('SELECT id, email, full_name, role, status, payload_json FROM users WHERE id = ?1 LIMIT 1').bind(uid).first().catch(() => null)
     : null;
-  if (uRow) {
-    if (String(uRow.status || 'Active').trim().toLowerCase() !== 'active') return null;
-    if (uRow.payload_json) {
-      try {
-        const pj = JSON.parse(String(uRow.payload_json));
-        if (pj && (pj.locked === true || pj.kioskLocked === true)) return null;
-      } catch (_e) {}
-    }
-    const rl = String(uRow.role || '').toLowerCase();
-    if (uRow.id !== 'u1' && uRow.id !== 'u2' && !/\bowner\b/i.test(rl)) return null;
-  } else {
-    const anyU = await env.DB.prepare('SELECT 1 AS x FROM users LIMIT 1').first().catch(() => null);
-    if (anyU) return null;
+  if (!uRow) return null;
+  if (String(uRow.status || 'Active').trim().toLowerCase() !== 'active') return null;
+  if (uRow.payload_json) {
+    try {
+      const pj = JSON.parse(String(uRow.payload_json));
+      if (pj && (pj.locked === true || pj.kioskLocked === true)) return null;
+    } catch (_e) {}
   }
+  if (!isStrictPlatformOwnerSession({ sub: uRow.id, role: uRow.role, email: uRow.email, companies: '*' })) return null;
   return {
     ownerSid,
-    userId: String((uRow && uRow.id) || ownerSession.sub || ''),
-    email: String((uRow && uRow.email) || ownerSession.email || ''),
-    fullName: String((uRow && uRow.full_name) || ownerSession.name || ownerSession.full_name || 'Platform Owner')
+    userId: String(uRow.id),
+    email: String(uRow.email || ownerSession.email || ''),
+    fullName: String(uRow.full_name || ownerSession.name || ownerSession.full_name || 'Platform Owner'),
+    role: String(uRow.role || 'Full Access (Owner)')
   };
 }
 
@@ -582,28 +586,35 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
     return { ok: false, status: 503, error: 'Database unavailable.' };
   }
 
+  const cookies = parseCookieHeader(request.headers.get('Cookie') || '');
+  const bridgeTok = String(cookies[ownerClientBridgeCookieName(tenantSlug)] || '').trim();
   const tokInfo = await extractClientTokenFromRequest(request, env, tenantSlug, ctx);
   if (tokInfo.csrfRejected) {
     return { ok: false, status: 403, error: 'Cross-origin cookie request rejected.' };
   }
+  const canFallbackToOwner = !tokInfo.fromHeader && Boolean(ownerSession || bridgeTok);
+  let clientFallbackErr = null;
   if (tokInfo.token) {
     const claims = await verifyClientEdgeSession(tokInfo.token, env);
     if (!claims) {
-      if (tokInfo.fromHeader) {
+      if (tokInfo.fromHeader || !canFallbackToOwner) {
         return { ok: false, status: 401, error: 'Invalid or expired client session.' };
       }
+      clientFallbackErr = { ok: false, status: 401, error: 'Invalid or expired client session.' };
     } else {
       if (String(claims.tenantSlug || '').toLowerCase() !== tenantSlug) {
-        if (tokInfo.fromHeader || !isValidPlatformOwnerSession(request, ownerSession)) {
+        if (tokInfo.fromHeader || !canFallbackToOwner) {
           return { ok: false, status: 403, crossTenant: true, error: 'Cross-tenant access denied.' };
         }
+        clientFallbackErr = { ok: false, status: 403, crossTenant: true, error: 'Cross-tenant access denied.' };
       } else {
         const sid = String(claims.sid || '').trim();
         const sub = String(claims.sub || '').trim();
         if (!sid || !sub) {
-          if (tokInfo.fromHeader) {
+          if (tokInfo.fromHeader || !canFallbackToOwner) {
             return { ok: false, status: 401, error: 'Invalid client session.' };
           }
+          clientFallbackErr = { ok: false, status: 401, error: 'Invalid client session.' };
         } else {
           const sessRow = await env.DB.prepare(
             'SELECT id, tenant_slug, user_id, expires_at FROM client_sessions WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1'
@@ -611,29 +622,36 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
           const expMs = sessRow ? Date.parse(String(sessRow.expires_at || '')) : NaN;
           const sessActive = Boolean(sessRow && Number.isFinite(expMs) && expMs > Date.now());
           if (!sessActive) {
-            if (tokInfo.fromHeader || !ownerSession) {
-              return { ok: false, status: 401, error: sessRow ? 'Client session expired.' : 'Client session expired or signed out.' };
+            const expErr = { ok: false, status: 401, error: sessRow ? 'Client session expired.' : 'Client session expired or signed out.' };
+            if (tokInfo.fromHeader || !canFallbackToOwner) {
+              return expErr;
             }
+            clientFallbackErr = expErr;
           } else {
             const uRow = await env.DB.prepare(
               "SELECT id, tenant_slug, full_name, email, role, allowed_entities, status FROM client_users WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1"
             ).bind(sub, tenantSlug).first();
             if (!uRow || String(uRow.status || 'Active').trim().toLowerCase() !== 'active') {
-              return { ok: false, status: 403, error: 'Client account is inactive or revoked.' };
+              const revErr = { ok: false, status: 403, error: 'Client account is inactive or revoked.' };
+              if (tokInfo.fromHeader || !canFallbackToOwner) {
+                return revErr;
+              }
+              clientFallbackErr = revErr;
+            } else {
+              const roleStr = String(uRow.role || 'Viewer').trim();
+              return {
+                ok: true,
+                mode: 'client_seat',
+                tenantSlug,
+                sessionId: sid,
+                userId: String(uRow.id),
+                email: String(uRow.email || ''),
+                fullName: String(uRow.full_name || ''),
+                role: roleStr,
+                allowedEntities: parseAllowedEntities(uRow.allowed_entities),
+                canWritePresets: canRoleWritePresets(roleStr)
+              };
             }
-            const roleStr = String(uRow.role || 'Viewer').trim();
-            return {
-              ok: true,
-              mode: 'client_seat',
-              tenantSlug,
-              sessionId: sid,
-              userId: String(uRow.id),
-              email: String(uRow.email || ''),
-              fullName: String(uRow.full_name || ''),
-              role: roleStr,
-              allowedEntities: parseAllowedEntities(uRow.allowed_entities),
-              canWritePresets: canRoleWritePresets(roleStr)
-            };
           }
         }
       }
@@ -647,15 +665,13 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
     if (request.headers.get('X-ISABI-Impersonate-Role')) {
       return { ok: false, status: 403, error: 'Impersonated sessions cannot access client portals.' };
     }
-    const roleLower = String(ownerSession.role || '').toLowerCase();
-    const isPlatOwner = ownerSession.sub === 'u1' || ownerSession.sub === 'u2' || /\bowner\b/i.test(roleLower);
-    if (!isPlatOwner) {
-      return { ok: false, status: 403, error: 'Client portal requires a tenant seat or Platform Owner session.' };
+    if (!isValidPlatformOwnerSession(request, ownerSession)) {
+      return clientFallbackErr || { ok: false, status: 403, error: 'Client portal requires a tenant seat or Platform Owner session.' };
     }
     const ownerInfo = await verifyPlatformOwnerD1Active(request, env, ownerSession);
     if (!ownerInfo) {
       const ownerSid = String(ownerSession.sid || '').trim();
-      return { ok: false, status: ownerSid ? 403 : 401, error: ownerSid ? 'Impersonated sessions cannot access client portals.' : 'Authentication required.' };
+      return clientFallbackErr || { ok: false, status: ownerSid ? 403 : 401, error: ownerSid ? 'Impersonated sessions cannot access client portals.' : 'Authentication required.' };
     }
     return {
       ok: true,
@@ -671,8 +687,6 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
     };
   }
 
-  const cookies = parseCookieHeader(request.headers.get('Cookie') || '');
-  const bridgeTok = String(cookies[ownerClientBridgeCookieName(tenantSlug)] || '').trim();
   if (bridgeTok) {
     const expOrigin = ctx && ctx.expectedOriginOverride ? ctx.expectedOriginOverride : '';
     if (!isSameOriginCookieMutation(request, env, expOrigin)) {
@@ -680,7 +694,15 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
     }
     const bClaims = await verifyOwnerClientBridgeSession(bridgeTok, env, tenantSlug);
     if (bClaims) {
-      const fakeSess = { sid: bClaims.ownerSid, sub: bClaims.sub, email: bClaims.email, role: bClaims.role, name: bClaims.name };
+      const bRole = String(bClaims.role || '');
+      const fakeSess = {
+        sid: bClaims.ownerSid,
+        sub: bClaims.sub,
+        email: bClaims.email,
+        role: bRole === 'Platform Owner' ? 'Full Access (Owner)' : bRole,
+        name: bClaims.name,
+        companies: ['*']
+      };
       const ownerInfo = await verifyPlatformOwnerD1Active(request, env, fakeSess);
       if (ownerInfo) {
         return {
@@ -700,7 +722,7 @@ export async function extractAndVerifyClientAccess(request, env, tenantSlug, own
     }
   }
 
-  return { ok: false, status: 401, error: 'Authentication required.' };
+  return clientFallbackErr || { ok: false, status: 401, error: 'Authentication required.' };
 }
 
 function scopeClientSnapshotForAccess(doc, allowedEntities) {
@@ -1080,13 +1102,16 @@ async function mintClientSeatSession(env, tenantSlug, uRow, device, ipHash, url,
     canWritePresets: canRoleWritePresets(roleStr)
   };
   const isSecure = url.protocol === 'https:';
-  return jsonResponse({
+  const payload = {
     ok: true,
     tenantSlug,
     access: publicAccessInfo(accessObj)
-  }, 200, {
-    'Set-Cookie': buildClientSessionCookie(jwt, CLIENT_SESSION_TTL_SEC, isSecure, tenantSlug, cookiePath)
-  });
+  };
+  const baseRes = jsonResponse(payload, 200);
+  const hdrs = new Headers(baseRes.headers);
+  hdrs.append('Set-Cookie', buildClientSessionCookie(jwt, CLIENT_SESSION_TTL_SEC, isSecure, tenantSlug, cookiePath));
+  hdrs.append('Set-Cookie', clearOwnerClientBridgeCookie(isSecure, tenantSlug, cookiePath));
+  return new Response(JSON.stringify(payload), { status: 200, headers: hdrs });
 }
 
 async function mintClientHandoffTicket(db, { tenantSlug, userId, ipHash }) {
@@ -1357,7 +1382,7 @@ async function handleClientOwnerLaunchRedeem(request, env, tenantSlug, url, body
     sub: ownerInfo.userId,
     email: ownerInfo.email,
     name: ownerInfo.fullName,
-    role: 'Platform Owner',
+    role: ownerInfo.role || 'Full Access (Owner)',
     tenantSlug
   }, env, 60 * 60 * 12);
 
@@ -1372,14 +1397,17 @@ async function handleClientOwnerLaunchRedeem(request, env, tenantSlug, url, body
     allowedEntities: ['*'],
     canWritePresets: true
   };
-  return jsonResponse({
+  const payload = {
     ok: true,
     authenticated: true,
     tenantSlug,
     access: publicAccessInfo(accessObj)
-  }, 200, {
-    'Set-Cookie': buildOwnerClientBridgeCookie(bridgeTok, 60 * 60 * 12, isSecure, tenantSlug, cookiePath)
-  });
+  };
+  const baseRes = jsonResponse(payload, 200);
+  const hdrs = new Headers(baseRes.headers);
+  hdrs.append('Set-Cookie', buildOwnerClientBridgeCookie(bridgeTok, 60 * 60 * 12, isSecure, tenantSlug, cookiePath));
+  hdrs.append('Set-Cookie', clearClientSessionCookie(isSecure, tenantSlug, cookiePath));
+  return new Response(JSON.stringify(payload), { status: 200, headers: hdrs });
 }
 
 async function handleClientLogout(request, env, tenantSlug, url, ctx = null) {
@@ -3685,7 +3713,7 @@ export async function handleOwnerClientsApi(request, env, parts, url, ownerSessi
         workbookAsOf: wb ? String(wb.as_of || '') : '',
         workbookUpdatedAt: wb ? String(wb.uploaded_at || '') : '',
         invoiceCount: invCnt,
-        subdomainUrl: `https://${slug}.isabisystems.com/`,
+        subdomainUrl: isDnsSafeTenantSlug(slug) ? `https://${slug}.isabisystems.com/` : '',
         pathUrl: `/app/client/${encodeURIComponent(slug)}`
       };
     });

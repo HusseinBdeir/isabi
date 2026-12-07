@@ -309,6 +309,19 @@ export function isValidClientSlug(slug) {
   return Boolean(CLIENT_SLUG_RE.test(s) && !RESERVED_CLIENT_SLUGS.has(s));
 }
 
+export function parseTenantProxySecretValue(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return '';
+  if (txt.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(txt);
+      const sec = String((parsed && parsed.secret) || '').trim();
+      if (sec.length >= 32) return sec;
+    } catch (_) {}
+  }
+  return txt.length >= 32 ? txt : '';
+}
+
 export async function ensureTenantProxySecret(db) {
   if (!db) return '';
   const now = Date.now();
@@ -317,10 +330,10 @@ export async function ensureTenantProxySecret(db) {
   }
   try {
     const existing = await db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'sys:tenant_proxy_hmac_v1' LIMIT 1").first();
-    if (existing && String(existing.payload_json || '').trim().length >= 32) {
-      const val = String(existing.payload_json).trim();
-      _tenantProxySecretCache = { db, val, expMs: now + 600000 };
-      return val;
+    const exVal = existing ? parseTenantProxySecretValue(existing.payload_json) : '';
+    if (exVal) {
+      _tenantProxySecretCache = { db, val: exVal, expMs: now + 600000 };
+      return exVal;
     }
     const rnd = crypto.getRandomValues(new Uint8Array(32));
     let hex = '';
@@ -328,10 +341,10 @@ export async function ensureTenantProxySecret(db) {
     const nowIso = new Date(now).toISOString();
     await db.prepare(
       "INSERT OR IGNORE INTO edge_kv_store (doc_key, payload_json, updated_at, rev) VALUES ('sys:tenant_proxy_hmac_v1', ?1, ?2, 1)"
-    ).bind(hex, nowIso).run();
+    ).bind(JSON.stringify({ secret: hex }), nowIso).run();
     const after = await db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'sys:tenant_proxy_hmac_v1' LIMIT 1").first();
-    const val = String((after && after.payload_json) || '').trim();
-    if (val.length >= 32) {
+    const val = after ? parseTenantProxySecretValue(after.payload_json) : '';
+    if (val) {
       _tenantProxySecretCache = { db, val, expMs: now + 600000 };
       return val;
     }
