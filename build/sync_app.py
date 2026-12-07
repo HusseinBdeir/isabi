@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _browser_lanes as BL  # noqa: E402
 import gates_set_aside  # noqa: E402  (build/gates_set_aside.py: the few gates that may wait while main is red)
 import shell_versions as SV  # noqa: E402  (build/shell_versions.py: MIN_SYNC_SHELL_VER lag counted in shipped releases)
+from release_scope import classify_release_scope  # noqa: E402, F401
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
@@ -473,6 +474,8 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_double_tap_guards.mjs", "node"), # global touch-action zoom guard, pre-await save locks, and 450 ms two-tap Void arming dwell
     ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"), # Phase 1 Hospitality Unified #hsp_menu Studio, Modifier Groups, Omega Importer & pos_catalog_sync
     ("isabi-app", "build/verify_speed_fleet_and_phone.mjs", "node"), # Cold Fleet Bucket Index (<300ms) + 4x CPU top-3 screen repeat memoization parity across 6 verticals
+    ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"), # Phase 2 Hospitality Floor, Beach & Cabana Studio, qr_token Phase 6 hook & pos_floor_sync / pos_catalog_sync parity
+    ("isabi", "build/verify_release_fast_track.py", "python"), # Deterministic diff-scoped fast-track classifier, sync_app subsetting, pass-cache isolation & post-sweep
 ]
 
 
@@ -1118,7 +1121,8 @@ def _run_gate(
 
 
 def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False, telemetry: dict | None = None,
-                      passed: str = "", overlap_speed_gate: bool = False, _speed_done: list[bool] | None = None) -> None:
+                      passed: str = "", overlap_speed_gate: bool = False, _speed_done: list[bool] | None = None,
+                      scoped_gates: set[tuple[str, str]] | None = None) -> None:
     if passed:   # --gates-passed: said once by sync_command_app, with the reason
         return
     if skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1":
@@ -1160,7 +1164,19 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         "light_browser": [],
         "slot": [],
     }
-    for repo, rel, interp in RELEASE_GATES:
+    # The two gates on the synced bundle also run here, before the copy, on the bundle as it stands: never kept, like
+    # their runs after the copy (they read app/, which the trees key leaves out).
+    bundle_gates = set(POST_SYNC_ONLY_GATES)
+    selected_gates = RELEASE_GATES
+    if scoped_gates is not None:
+        selected_gates = [
+            g for g in RELEASE_GATES
+            if (g[0], g[1]) in scoped_gates
+            or (g[0], g[1]) in bundle_gates
+            or (g[0], g[1]) == ("isabi", "build/verify_pwa_ios_contract.py")
+        ]
+        print(f"Scoped fast-track: running {len(selected_gates)} of {len(RELEASE_GATES)} RELEASE_GATES + post-sync bundle gates.")
+    for repo, rel, interp in selected_gates:
         tiers[_gate_tier(repo, rel)].append((repo, rel, interp, (), timeout_s, "--skip-release-gates", False, True))
 
     speed_id = f"{SPEED_GATE[0]}/{SPEED_GATE[1]}"
@@ -1170,10 +1186,6 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         tiers["slot"].append((*SPEED_GATE, SPEED_GATE_ARGS, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', True, False))
         if _speed_done is not None:
             _speed_done.append(True)
-
-    # The two gates on the synced bundle also run here, before the copy, on the bundle as it stands: never kept, like
-    # their runs after the copy (they read app/, which the trees key leaves out).
-    bundle_gates = set(POST_SYNC_ONLY_GATES)
 
     def keeps(repo: str, rel: str) -> bool:
         return (repo, rel) not in bundle_gates
@@ -1620,8 +1632,31 @@ def rederive_deployed_shell_ver(app_out: str | None = None) -> tuple[str, bool]:
     return m.group(1), write_deployed_shell_ver(m.group(1))
 
 
+_SCOPED_GATE_RE = re.compile(r"^(isabi|isabi-app)/(build/[A-Za-z0-9_./-]+\.(?:py|mjs|cjs|js))$")
+
+
+def _parse_scoped_gate_arg(text: str) -> str:
+    norm = (text or "").strip().replace("\\", "/")
+    m = _SCOPED_GATE_RE.fullmatch(norm)
+    if not m or ".." in norm:
+        raise argparse.ArgumentTypeError(
+            f"invalid --scoped-gate {text!r}: expected 'isabi/build/verify_...' or 'isabi-app/build/verify_...'"
+        )
+    return norm
+
+
+def _parse_scoped_gate_set(items: list[str] | tuple[str, ...]) -> set[tuple[str, str]]:
+    out: set[tuple[str, str]] = set()
+    for item in items or ():
+        norm = _parse_scoped_gate_arg(str(item))
+        repo_k, _, rel_k = norm.partition("/")
+        out.add((repo_k, rel_k))
+    return out
+
+
 def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool = False, skip_speed_gate: str = "",
-                     gates_passed: str = "") -> int:
+                     gates_passed: str = "", scoped_fast_track: str = "",
+                     scoped_gates: list[str] | tuple[str, ...] = ()) -> int:
     """`gates_passed` (release_batch.py lead, never typed by hand): RELEASE_GATES and the speed gate already passed
     on exactly these two trees, so they are not run again. Unlike --skip-release-gates it leaves the two gates that
     read the bundle this run writes (verify_deployed_shell.py, verify_min_shell_parity.py) running after the copy,
@@ -1635,7 +1670,15 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
     man = verify_seed_manifest_parity(APP_SRC_ROOT, ISABI_ROOT, check_git_origin=True)
     print(f"OK: Seed manifest parity verified (core={man['coreHash']} records={man['recordsHash']} industries={man['industriesHash']})")
 
+    scoped_reason = (scoped_fast_track or "").strip()
+    scoped_set = _parse_scoped_gate_set(scoped_gates) if scoped_reason else None
+    eff_skip_speed = skip_speed_gate or (
+        f"scoped fast-track ({scoped_reason}); post-deploy stopwatch + idle full sweep active" if scoped_reason else ""
+    )
+
     telemetry: dict = {"syncTiers": {}, "gateSecs": {}}
+    if scoped_reason:
+        telemetry["releaseScope"] = "scoped"
     _reset_gate_passes()
     try:
         audit_script = os.path.join(APP_SRC_ROOT, "build", "audit_i18n.py")
@@ -1669,11 +1712,12 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
             sync_in_progress=True,
             telemetry=telemetry,
             passed=gates_passed,
-            overlap_speed_gate=not (skip_speed_gate or gates_passed),
+            overlap_speed_gate=not (eff_skip_speed or gates_passed),
             _speed_done=speed_done,
+            scoped_gates=scoped_set,
         )
         if not speed_done:
-            run_speed_gate(skip_reason=skip_speed_gate or gates_passed, telemetry=telemetry)
+            run_speed_gate(skip_reason=eff_skip_speed or gates_passed, telemetry=telemetry)
 
         os.makedirs(APP_OUT, exist_ok=True)
         copied = 0
@@ -1908,6 +1952,8 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
             tel_payload["setAsideGates"] = list(telemetry["setAsideGates"])[:20]
         if telemetry.get("keptGates"):
             tel_payload["keptGates"] = len(telemetry["keptGates"])
+        if telemetry.get("releaseScope"):
+            tel_payload["releaseScope"] = telemetry["releaseScope"]
         write_sync_telemetry(tel_payload)
 
 
@@ -1956,11 +2002,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="For release_batch.py lead only: RELEASE_GATES and the speed gate already passed on exactly these trees and "
              "are not run again; the two gates on the synced bundle still run after the copy.",
     )
+    parser.add_argument(
+        "--scoped-fast-track",
+        metavar="REASON",
+        default=None,
+        type=_speed_skip_reason,
+        help="For deterministic diff-scoped releases only: run only the scoped RELEASE_GATES subset + post-sync bundle gates "
+             "and defer the speed check / full sweep post-deploy.",
+    )
+    parser.add_argument(
+        "--scoped-gate",
+        action="append",
+        default=[],
+        metavar="REPO/REL",
+        type=_parse_scoped_gate_arg,
+        help="Additional RELEASE_GATES script (isabi/build/verify_... or isabi-app/build/verify_...) required for --scoped-fast-track.",
+    )
     return parser
 
 
 def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
-    return build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.scoped_gate and not args.scoped_fast_track:
+        parser.error("--scoped-gate requires --scoped-fast-track")
+    return args
 
 
 def _count_syncable_files(src_root: str) -> int:
@@ -2016,11 +2082,15 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
     else:
         i18n_step = f"Command Center i18n audit -> RUN {audit_script}"
 
+    scoped_reason = getattr(args, "scoped_fast_track", None) or ""
+    scoped_gates = getattr(args, "scoped_gate", None) or []
     gates_step = (
         f"Offline release gates -> NOT RUN AGAIN (--gates-passed: {args.gates_passed})"
         if args.gates_passed
         else "Offline release gates -> SKIP (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)"
         if skip_gates
+        else f"Offline release gates -> SCOPED FAST-TRACK ({scoped_reason}; {len(scoped_gates)} scoped gate(s) + post-sync bundle gates)"
+        if scoped_reason
         else f"Offline release gates -> RUN {len(RELEASE_GATES)} RELEASE_GATES checks"
     )
     post_step = (
@@ -2029,9 +2099,12 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         else "Gates on the synced bundle -> RUN " + ", ".join(rel for _repo, rel in POST_SYNC_ONLY_GATES)
     )
     ds_status = "unchanged" if ds_matches else f"UPDATE to v{ver}"
+    speed_skip = args.skip_speed_gate or args.gates_passed or (
+        f"scoped fast-track ({scoped_reason})" if scoped_reason else ""
+    )
     speed_step = (
-        f"Screen speed gate -> SKIP ({args.skip_speed_gate or args.gates_passed})"
-        if (args.skip_speed_gate or args.gates_passed)
+        f"Screen speed gate -> SKIP ({speed_skip})"
+        if speed_skip
         else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(SPEED_GATE_ARGS)} (checks only, the stopwatch runs after the deploy; not skipped by --skip-release-gates)"
     )
 
@@ -2058,6 +2131,8 @@ def main(argv: list[str] | None = None) -> int:
         skip_i18n_audit=args.skip_i18n_audit,
         skip_speed_gate=args.skip_speed_gate or "",
         gates_passed=args.gates_passed or "",
+        scoped_fast_track=getattr(args, "scoped_fast_track", None) or "",
+        scoped_gates=getattr(args, "scoped_gate", None) or [],
     )
     return 0
 

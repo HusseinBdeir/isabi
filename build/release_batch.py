@@ -148,9 +148,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _browser_lanes as BL  # noqa: E402
 import release_lock as RL  # noqa: E402
+import release_scope as RS  # noqa: E402
 import gates_set_aside as GSA  # noqa: E402  (the few gates that may wait while they fail on unchanged main)
 import _wsl_fast as WF  # noqa: E402  (THEO-Linux WSL2 runner for merge/normalise loops)
 import shell_versions as SV  # noqa: E402  (MAJOR.MINOR.PATCH by the kind of change; releases counted in shipped versions)
+
+classify_release_scope = RS.classify_release_scope
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
@@ -343,6 +346,9 @@ LEAD_POLL_S = 15        # ...and looks at the running step this often
 DRIVE_BUSY_MAX = 30     # `drive` gives up after this many batches in a row that another session took first
 LEAD_RESULT_ENV = "ISABI_LEAD_RESULT_FILE"         # `drive` reads each batch's outcome from this file
 BATCH_LOG_ENV = "ISABI_RELEASE_BATCH_LOG"          # where `lead` keeps one line per batch (default ~/.theo/...)
+FULL_GATES_ENV = "ISABI_FULL_GATES"                # "1": force full 145-gate + desktop/mobile main suite even on scoped diffs
+POST_SWEEP_ENV = "ISABI_POST_SWEEP"                # "off": skip auto-spawning idle post-deploy full sweep after scoped done()
+POST_SWEEP_DIR_ENV = "ISABI_POST_SWEEP_DIR"        # detached worktree & PID directory for post-deploy full sweep
 DRIVE_WAIT_S = 1800     # `drive` waits this long for another session's release to end before returning WAITING
 _IDENT = {"GIT_AUTHOR_NAME": "ISABI release batch", "GIT_AUTHOR_EMAIL": "release-batch@isabi.invalid",
           "GIT_COMMITTER_NAME": "ISABI release batch", "GIT_COMMITTER_EMAIL": "release-batch@isabi.invalid"}
@@ -1798,7 +1804,10 @@ def _wait(cwd: Path, entry_id: str, *, wait_s: int, poll_s: int | None, known: d
                 # see done): the host service finds its work, and the sidebars their mark, in this entry. It is then
                 # cleared with the rest a day after the ship (_prune), or by this session's next wait once it is timed.
                 speed = done_entry.get("speedCheck") if done_entry else None
-                owed = isinstance(speed, dict) and speed.get("state") in ("pending", "running")
+                sweep = done_entry.get("postDeploySweep") if done_entry else None
+                owed = (isinstance(speed, dict) and speed.get("state") in ("pending", "running")) or (
+                    isinstance(sweep, dict) and sweep.get("state") in ("pending", "running")
+                )
                 if done_entry and not owed:
                     _delete_entry(cwd, done_entry)
             except RL.LockError:  # the change is live either way; an uncollected entry is pruned after 24 hours
@@ -3096,6 +3105,7 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
         "later": [{"id": e["id"], "holder": e.get("holder"), "summary": e.get("summary")} for e in later_pool],
     }
     if merged:
+        out_batch["scope"] = _compute_batch_scope(cwd, app, out_batch)
         out_batch.update(level=level, levelWhy=level_why + ("" if shell else " (no shell change: the number is not used)"))
         if level_wanted != level:
             out_batch["levelWanted"] = level_wanted
@@ -3753,6 +3763,11 @@ def _peel(cwd: Path, entry_ids: list[str], *, probe: dict, quiet: bool = False) 
             # that failed, so its passing may be main's doing. The changes set aside are marked, never left out.
             probe = dict(probe, confirmed=False)
         new["probe"] = probe
+        # Probing a peeled subset removes suspected entries to confirm whether a failing check now passes; never
+        # downgrade a "full" batch (or narrow a scoped gate union) during a probe, or the failing check is skipped.
+        if (batch.get("scope") or {}).get("tier") == "full" or (new.get("scope") or {}).get("tier") == "scoped":
+            new["scope"] = {"tier": "full", "reason": "probing failure on peeled batch",
+                            "changedApp": [], "changedSite": [], "gates": [], "scopeHash": ""}
         if new["entries"]:
             RL.renew(cwd, quiet=True, extra={"version": f"v{new['shell']}" if new["shell"] else "no shell change",
                                              "purpose": f"batch release of {len(new['entries'])}",
@@ -3802,6 +3817,9 @@ def _probe_answered(cwd: Path, batch: dict, say) -> None:
             # sync_app.py skips it and "passes", which says nothing about who broke it.
             repo_k, _, rel_k = sig[5:].partition("/")
             listed = {(r, s) for r, s, _i in _sync_gate_sets_for_lead(cwd)[1]}
+            if (batch.get("scope") or {}).get("tier") == "scoped":
+                scoped_pairs = {(r, s) for r, s, _i in ((batch.get("scope") or {}).get("gates") or ())}
+                listed = listed & scoped_pairs if listed else scoped_pairs
             if not ((app if repo_k == "isabi-app" else cwd) / rel_k).is_file() or (listed and (repo_k, rel_k) not in listed):
                 blamed = ""
         for kind, repo in (("app", app), ("site", cwd)):
@@ -4182,16 +4200,29 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     # that shipped with a new shell is marked for it. The THEO host service times the live build once the line is
     # idle and writes the outcome into this field (running, ok, slow); the sidebars show it beside "Live".
     speed_check = {"state": "pending"} if shell else None
+    scope_tier = str((batch.get("scope") or {}).get("tier") or "full")
+    post_sweep_doc = {"state": "pending"} if scope_tier == "scoped" else None
     for eid in ids:
         fields = {"state": "shipped", "shippedVersion": shell, "shippedAt": RL._iso(RL._now()),
                   "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None,
-                  "speedCheck": speed_check}
+                  "speedCheck": speed_check, "releaseScope": scope_tier}
+        if post_sweep_doc is not None:
+            fields["postDeploySweep"] = post_sweep_doc
         if log_written:
             fields["releaseLogWritten"] = True
         _set_fields(cwd, eid, fields, only_if=lambda x: (x.get("batch") or {}).get("lockId") == batch["lockId"])
     _prune(cwd, batch["lockId"])
     RL.release(cwd, quiet=True)
     _write_local_json(cwd, BATCH_FILE, None)
+    has_pending_sweep = (post_sweep_doc is not None) or any(
+        isinstance(ent, dict)
+        and ent.get("state") == "shipped"
+        and isinstance(ent.get("postDeploySweep"), dict)
+        and ent["postDeploySweep"].get("state") == "pending"
+        for ent in live_by_id.values()
+    )
+    if has_pending_sweep:
+        _maybe_spawn_post_sweep(cwd)
     pruned_wt = _cleanup_shipped_wt_branches(cwd, app, batch, live_by_id, quiet=quiet)
     if pruned_wt:
         batch["prunedBranches"] = pruned_wt
@@ -4437,7 +4468,7 @@ def _keep_pass(cwd: Path, app: Path, key: str, trees: dict, unit_key: str, *, se
     that rewrote a file ran the steps after it on other contents), and never a sync while a gate is set aside."""
     if not key:
         return False
-    if unit_key == "sync" and GSA.load():
+    if unit_key.startswith("sync") and GSA.load():
         return False
     if _trees_key(cwd, app)[0] != key:
         return False
@@ -4648,8 +4679,13 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
             if len(seq) > TICKET_MAX_BEHIND:
                 raise refuse(f"main has moved {len(seq)} releases since its preflight (v{then_shell} to v{now_shell}; more "
                              f"than {TICKET_MAX_BEHIND})")
-    return {"at": str(t.get("at") or ""), "key": str(t.get("key") or ""), "mainShell": then_shell,
-            "main": {k: str(main.get(k) or "") for k in ("app", "site")}, "level": str(t.get("level") or "")}
+    if str(t.get("level") or "") == "scoped" and not RS.fast_track_enabled():
+        raise refuse(f"its preflight used scoped fast-track, which is disabled ({RS.FAST_TRACK_ENV}=off)")
+    out_ticket = {"at": str(t.get("at") or ""), "key": str(t.get("key") or ""), "mainShell": then_shell,
+                  "main": {k: str(main.get(k) or "") for k in ("app", "site")}, "level": str(t.get("level") or "")}
+    if t.get("scopeHash"):
+        out_ticket["scopeHash"] = str(t["scopeHash"])
+    return out_ticket
 
 
 PREFLIGHT_CLAIM = "preflight.pid"
@@ -4933,10 +4969,19 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 shell = ver
             kept_floor = []
             _ensure_min_sync_shell_window(wt_site, wt_app, shell or base_ver, notes, kept_out=kept_floor)
-        batch = {"lockId": f"preflight-{slug}", "holder": holder, "shell": shell, "entries": [entry]}
-        level = "full" if (full or not shell) else "suites"
-        want = ("static", "gates", "main", "sync") if level == "full" else ("static", "gates", "main")
-        units = [u for u in _lead_units(wt_site, wt_app, batch) if u["step"] in want]
+        batch = {"lockId": f"preflight-{slug}", "holder": holder, "shell": shell, "entries": [entry], "base": main}
+        scope = _compute_batch_scope(wt_site, wt_app, batch, force_full=full)
+        is_scoped = (not full) and scope.get("tier") == "scoped" and _sync_takes_scoped_fast_track(wt_site)
+        if is_scoped:
+            batch["scope"] = scope
+            level = "scoped"
+            want = ("static", "gates", "main", "sync")
+        else:
+            batch["scope"] = {"tier": "full", "reason": scope.get("reason") or ("--full requested" if full else "full suite"),
+                              "changedApp": [], "changedSite": [], "gates": [], "scopeHash": ""}
+            level = "full" if (full or not shell) else "suites"
+            want = ("static", "gates", "main", "sync") if level == "full" else ("static", "gates", "main")
+        units = [u for u in _lead_units(wt_site, wt_app, batch, scope=batch["scope"]) if u["step"] in want]
         tkey, trees = _trees_key(wt_site, wt_app)
         have = _load_passes(tkey) if _passes_on() else {}
         void_at = _void_at(cwd, parts) if have else None
@@ -4952,6 +4997,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         tag = f"{name}-{slug[3:11]}"[:48]
         say(f"[preflight] main ({main['site'][:7]} / {main['app'][:7]}) plus this change, as batch "
             f"{('v' + shell) if shell else '(no shell change)'}: {len(units)} steps ({level}); logs in {logs}")
+        if is_scoped:
+            say(f"[preflight] scope: scoped fast-track ({scope.get('reason')})")
         idx = 0
         ran: list[str] = []
         bat_reruns: dict[str, int] = {}
@@ -4976,11 +5023,12 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             i = idx + 1
             unit = units[idx]
             key, label = unit["key"], unit["label"]
+            pass_key = unit.get("pass_key") or key
             if key in ran:   # passed earlier in this run, beside a suite that failed on battery
                 idx += 1
                 continue
-            if key in have:
-                say(f"[preflight] PASS {label} (already passed on these same trees at {have[key].get('at')})")
+            if pass_key in have:
+                say(f"[preflight] PASS {label} (already passed on these same trees at {have[pass_key].get('at')})")
                 ran.append(key)
                 idx += 1
                 continue
@@ -5083,12 +5131,13 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             if left_out:
                 say(f"[preflight] not run, set aside while they fail on main: {', '.join(left_out)} (so this pass of "
                     "sync_app.py is not kept for a batch to reuse)")
-            elif _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, key, secs=secs, by=holder):
+            elif _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, pass_key, secs=secs, by=holder):
                 say(f"[preflight] note: {label} passed, but this pass is not kept for a batch to reuse (the trees are not "
                     "as they were when it started: a check wrote into them; or a gate is set aside on this PC)")
             idx += 1
         ticket = {"v": STORE_V, "app": str((parts.get("app") or {}).get("sha") or ""), "site": str((parts.get("site") or {}).get("sha") or ""),
                   "main": main, "mainShell": base_ver, "key": tkey, "trees": trees, "units": ran, "level": level,
+                  **({"scopeHash": scope["scopeHash"]} if is_scoped and scope.get("scopeHash") else {}),
                   "gates": cleaned_gates, "at": RL._iso(RL._now()), "by": holder, "pc": socket.gethostname()}
         _write_json_atomic(_ticket_path(parts), ticket)
         return "PASSED", (f"main plus this change passed {len(ran)} step{'s' if len(ran) != 1 else ''} ({level}); the entry "
@@ -5271,10 +5320,61 @@ def _gate_command(gate: str, cwd: Path, app: Path) -> tuple[Path, list[str]]:
     return repo, [("node" if argv[0] == "node" else sys.executable), script, *argv[2:]]
 
 
-def _lead_units(cwd: Path, app: Path, batch: dict) -> list[dict]:
+def _sync_takes_scoped_fast_track(cwd: Path) -> bool:
+    """Does the sync_app.py of this batch know --scoped-fast-track?"""
+    try:
+        return '"--scoped-fast-track"' in (cwd / "build" / "sync_app.py").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def _compute_batch_scope(cwd: Path, app: Path, batch: dict, *, force_full: bool = False) -> dict:
+    """Deterministically classify a batch or preflight worktree pair as `'scoped'` or `'full'`."""
+    if force_full or not RS.fast_track_enabled() or (os.environ.get(FULL_GATES_ENV) or "").strip().lower() in ("1", "true", "yes", "on"):
+        return {
+            "tier": "full",
+            "reason": "--full-gates / ISABI_FULL_GATES requested",
+            "changedApp": [],
+            "changedSite": [],
+            "gates": [],
+            "scopeHash": "",
+        }
+    base = batch.get("base") if isinstance(batch.get("base"), dict) else {}
+    base_site = str(base.get("site") or f"{RL.REMOTE}/main")
+    base_app = str(base.get("app") or f"{RL.REMOTE}/main")
+    all_entry_gates = [str(g) for e in (batch.get("entries") or ()) for g in (e.get("gates") or ())]
+    _post_sync, known_rel = _sync_gate_sets_for_lead(cwd)
+    res = classify_release_scope(
+        cwd,
+        app,
+        base_site=base_site,
+        head_site="HEAD",
+        base_app=base_app,
+        head_app="HEAD",
+        entry_gates=all_entry_gates,
+        known_release_gates=known_rel,
+    )
+    if res.get("tier") == "scoped":
+        for repo_k, rel_k, _interp_k in res.get("gates") or ():
+            target = cwd if repo_k == "isabi" else app
+            if not (target / rel_k).is_file():
+                return {
+                    "tier": "full",
+                    "reason": f"mapped gate missing on disk: {repo_k}/{rel_k}",
+                    "changedApp": [],
+                    "changedSite": [],
+                    "gates": [],
+                    "scopeHash": "",
+                }
+    return res
+
+
+def _lead_units(cwd: Path, app: Path, batch: dict, *, scope: dict | None = None) -> list[dict]:
     """Every command of the release, in order. `retry`: a gate that failed runs again (a loaded PC times a browser
     gate out now and then); nothing after the gates is ever repeated by itself."""
     post_sync_scripts, sync_covered = _sync_gate_sets_for_lead(cwd)
+    eff_scope = scope if scope is not None else (batch.get("scope") if isinstance(batch.get("scope"), dict) else {"tier": "full"})
+    is_scoped = eff_scope.get("tier") == "scoped" and _sync_takes_scoped_fast_track(cwd)
     main_covered = _MAIN_SUITE_GATES if batch.get("shell") else frozenset()
     units: list[dict] = _static_units(cwd, app)   # seconds, no browser: first, so they answer before any suite runs
     seen: dict[tuple[str, str, str, tuple[str, ...]] | str, dict] = {}
@@ -5299,18 +5399,76 @@ def _lead_units(cwd: Path, app: Path, batch: dict) -> list[dict]:
                 units.append(seen[dedup_key])
             elif e["id"] not in seen[dedup_key]["named_by"]:
                 seen[dedup_key]["named_by"].append(e["id"])
-    if batch.get("shell"):  # a Command Center change: the main regression suite, desktop then mobile, never in parallel
+    if is_scoped:
+        for repo_k, rel_k, interp_k in eff_scope.get("gates") or ():
+            if rel_k in post_sync_scripts or (repo_k, rel_k, interp_k) in sync_covered:
+                continue
+            if (repo_k, rel_k, interp_k) in (
+                ("isabi-app", "build/verify_boot_saved_scope.mjs", "node"),
+                ("isabi", "build/verify_pwa_ios_contract.py", "python"),
+            ):
+                continue
+            spec_s = (repo_k, rel_k, interp_k, ())
+            if spec_s not in seen:
+                g_str = f"{repo_k}: {'python' if interp_k == 'python' else 'node'} {rel_k}"
+                seen[spec_s] = {"step": "gates", "key": f"gates:{g_str}", "label": g_str, "gate": g_str,
+                                "named_by": [], "retry": True, "timeout": 3600}
+                units.append(seen[spec_s])
+    scope_boot = tuple(eff_scope.get("gates") or ())
+    if batch.get("shell"):  # a Command Center change: full runs desktop+mobile+boot; scoped runs boot only
+        if is_scoped:
+            units += [
+                {"step": "main", "key": "main:boot", "label": "node build/verify_boot_saved_scope.mjs", "cwd": app,
+                 "argv": ["node", "build/verify_boot_saved_scope.mjs"], "retry": True, "timeout": 1800},
+            ]
+        else:
+            units += [
+                {"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": app,
+                 "argv": ["node", "build/verify_mfg.mjs"], "retry": True, "timeout": 5400},
+                {"step": "main", "key": "main:mobile", "label": "node build/verify_mfg.mjs --mobile", "cwd": app,
+                 "argv": ["node", "build/verify_mfg.mjs", "--mobile"], "retry": True, "timeout": 5400},
+                {"step": "main", "key": "main:boot", "label": "node build/verify_boot_saved_scope.mjs", "cwd": app,
+                 "argv": ["node", "build/verify_boot_saved_scope.mjs"], "retry": True, "timeout": 1800},
+            ]
+    elif is_scoped and ("isabi-app", "build/verify_boot_saved_scope.mjs", "node") in [tuple(g) for g in scope_boot]:
         units += [
-            {"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": app,
-             "argv": ["node", "build/verify_mfg.mjs"], "retry": True, "timeout": 5400},
-            {"step": "main", "key": "main:mobile", "label": "node build/verify_mfg.mjs --mobile", "cwd": app,
-             "argv": ["node", "build/verify_mfg.mjs", "--mobile"], "retry": True, "timeout": 5400},
             {"step": "main", "key": "main:boot", "label": "node build/verify_boot_saved_scope.mjs", "cwd": app,
              "argv": ["node", "build/verify_boot_saved_scope.mjs"], "retry": True, "timeout": 1800},
         ]
+    if is_scoped:
+        sync_scoped = [
+            f"{repo_k}/{rel_k}"
+            for repo_k, rel_k, interp_k in (eff_scope.get("gates") or ())
+            if (repo_k, rel_k, interp_k) in sync_covered and rel_k not in post_sync_scripts
+        ]
+        sync_argv = [
+            sys.executable,
+            "build/sync_app.py",
+            "--scoped-fast-track",
+            str(eff_scope.get("reason") or "scoped fast-track")[:160],
+            *[arg for gate_id in sync_scoped for arg in ("--scoped-gate", gate_id)],
+        ]
+        scope_hash = str(eff_scope.get("scopeHash") or "")
+        sync_unit = {
+            "step": "sync",
+            "key": "sync",
+            "pass_key": f"sync:scoped:{scope_hash}",
+            "label": f"python build/sync_app.py --scoped-fast-track ({len(sync_scoped)} scoped gate(s) + bundle checks)",
+            "cwd": cwd,
+            "argv": sync_argv,
+            "timeout": 6000,
+        }
+    else:
+        sync_unit = {
+            "step": "sync",
+            "key": "sync",
+            "label": "python build/sync_app.py (release gates, then the speed gate)",
+            "cwd": cwd,
+            "argv": [sys.executable, "build/sync_app.py"],
+            "timeout": 6000,
+        }
     units += [
-        {"step": "sync", "key": "sync", "label": "python build/sync_app.py (release gates, then the speed gate)", "cwd": cwd,
-         "argv": [sys.executable, "build/sync_app.py"], "timeout": 6000},
+        sync_unit,
         {"step": "commit", "key": "commit", "label": "commit the synced bundle in isabi"},
         # deploy_cloudflare.py writes the deploy into the lock itself: no renewal from here while it runs.
         {"step": "deploy", "key": "deploy", "label": "python build/deploy_cloudflare.py --pages-only", "cwd": cwd,
@@ -5696,7 +5854,8 @@ def _step_minutes(secs: dict, main_pair_wall_secs: float | None = None) -> str:
 
 
 def lead(cwd: Path = ISABI_ROOT, *, holder: str = "", version: str = "", max_changes: int | None = None,
-         from_step: str = "", retries: int = 1, quiet: bool = False, flush_window: bool = False) -> tuple[str, str]:
+         from_step: str = "", retries: int = 1, quiet: bool = False, flush_window: bool = False,
+         full_gates: bool = False) -> tuple[str, str]:
     """Lead one batch from start to finish. Returns (state, message):
     SHIPPED  the batch is live, on both mains, its entries are marked and the lock is free
     NOTHING  no change to release (nothing waiting, or everything was left out or is live already)
@@ -5709,7 +5868,8 @@ def lead(cwd: Path = ISABI_ROOT, *, holder: str = "", version: str = "", max_cha
     try:
         pid_file = _lead_claim(cwd)
         state, msg = _lead(cwd, holder=holder, version=version, max_changes=max_changes, from_step=from_step,
-                           retries=max(0, retries), quiet=quiet, result=result, flush_window=flush_window)
+                           retries=max(0, retries), quiet=quiet, result=result, flush_window=flush_window,
+                           full_gates=full_gates)
     except RL.LockError as exc:
         result.update({"state": "ERROR", "message": str(exc)})
         raise
@@ -5754,7 +5914,7 @@ def _lead_claim(cwd: Path) -> Path:
 
 
 def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from_step: str, retries: int, quiet: bool,
-          result: dict, flush_window: bool = False) -> tuple[str, str]:
+          result: dict, flush_window: bool = False, full_gates: bool = False) -> tuple[str, str]:
     def say(text: str) -> None:
         if not quiet:
             print(text, flush=True)
@@ -5802,7 +5962,23 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     name = f"v{shell}" if shell else "(no shell change)"
     ids = [e["id"] for e in batch["entries"]]
     heads = {"app": _head(app), "site": _head(cwd)}
-    units = _lead_units(cwd, app, batch)
+    eff_scope = batch.get("scope") if isinstance(batch.get("scope"), dict) else {"tier": "full"}
+    if (
+        full_gates
+        or not RS.fast_track_enabled()
+        or (os.environ.get(FULL_GATES_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+    ):
+        why_full = (
+            "--full-gates / ISABI_FULL_GATES requested"
+            if (full_gates or (os.environ.get(FULL_GATES_ENV) or "").strip().lower() in ("1", "true", "yes", "on"))
+            else f"{RS.FAST_TRACK_ENV}=off"
+        )
+        eff_scope = {"tier": "full", "reason": why_full,
+                     "changedApp": [], "changedSite": [], "gates": [], "scopeHash": ""}
+        if batch.get("scope") != eff_scope:
+            batch["scope"] = eff_scope
+            _write_local_json(cwd, BATCH_FILE, batch)
+    units = _lead_units(cwd, app, batch, scope=eff_scope)
     if (batch.get("probe") or {}).get("peeled"):
         units = _probe_first(units, batch["probe"])
 
@@ -5854,7 +6030,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         have = _load_passes(tkey)
         reused: list[str] = []
         for u in units:
-            if u.get("probe_gate") or u["key"] in st["done"] or u["key"] not in have:
+            pass_key = u.get("pass_key") or u["key"]
+            if u.get("probe_gate") or u["key"] in st["done"] or pass_key not in have:
                 continue
             if u["step"] in ("gates", "main"):
                 st["done"].append(u["key"])
@@ -5862,8 +6039,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 reused.append(u["key"])
             elif u["key"] == "sync" and _sync_takes_gates_passed(cwd):
                 # --gates-passed, not --skip-release-gates: the two gates on the bundle this run writes still run.
+                scope_lbl = "scoped" if pass_key != "sync" else "every"
                 u["argv"] = [sys.executable, "build/sync_app.py", "--gates-passed",
-                             f"every gate passed on these same trees at {have['sync'].get('at')}"]
+                             f"{scope_lbl} gate passed on these same trees at {have[pass_key].get('at')}"]
                 u["label"] = "python build/sync_app.py (copy and the gates on the bundle: its other gates passed on these same trees)"
                 u["gates_reused"] = True
                 reused.append("sync")
@@ -5886,6 +6064,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         env[MIN_SHELL_KEPT_ENV] = str(batch["minShellKept"])
     say(f"[lead] batch {name}: {len(ids)} change{'s' if len(ids) != 1 else ''}, {len(units)} steps"
         + (f" ({len(st['done'])} done earlier)" if st["done"] else "") + f"; logs in {logs}")
+    if eff_scope.get("tier") == "scoped" and _sync_takes_scoped_fast_track(cwd):
+        say(f"[lead] scope: scoped fast-track ({eff_scope.get('reason')})")
     if batch.get("levelWhy"):
         say(f"[lead] version level: {batch['levelWhy']}")
 
@@ -6164,7 +6344,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         # and a kept gate passed up to PASS_MAX_AGE_H ago (a whole-step pass dated now would stretch that).
         if (tkey and unit["step"] in PASS_STEPS and not unit.get("probe_gate") and not unit.get("gates_reused")
                 and not (key == "sync" and (st.get("setAsideGates") or st.get("keptGates")))):
-            if not _keep_pass(cwd, app, tkey, trees, key, secs=secs, by=str(batch.get("holder") or holder or "")) and not pass_note:
+            pass_key = unit.get("pass_key") or key
+            if not _keep_pass(cwd, app, tkey, trees, pass_key, secs=secs, by=str(batch.get("holder") or holder or "")) and not pass_note:
                 pass_note = "said"
                 say(f"[lead] note: {label} is not kept as a pass (the trees are not as they were when the batch started, "
                     "or a gate is set aside on this PC)")
@@ -6184,6 +6365,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     steps = _step_minutes(st["secs"], pair_wall)
     rec = {"at": RL._iso(RL._now()), "version": shell, "holder": batch.get("holder"), "pc": socket.gethostname(),
            "changes": len(ids), "cap": batch.get("cap"), "leftOut": len(batch.get("left_out") or []),
+           "releaseScope": str(eff_scope.get("tier") or "full"),
            "secs": st["secs"], "totalSecs": round(total, 1),
            "syncTiers": st.get("syncTiers") or {}, "gateSecsTop": st.get("gateSecsTop") or {},
            "startedAt": st.get("startedAt"), "byHand": st.get("byHand", "")}
@@ -6812,7 +6994,8 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
 
 def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None, batches: int = 0,
           wait_s: int = DRIVE_WAIT_S, idle_s: int = 0, poll_s: int = POLL_S, stopped_sessions: bool = False,
-          retries: int = 1, auto_drop: bool = False, quiet: bool = False, flush_window: bool = False) -> tuple[str, str]:
+          retries: int = 1, auto_drop: bool = False, quiet: bool = False, flush_window: bool = False,
+          full_gates: bool = False) -> tuple[str, str]:
     """Lead batch after batch until the line is empty: the lock never sits free while changes wait. One driver session
     per line is enough; any other session still leads when its own turn comes (the lock decides). With `auto_drop=True`,
     a failure before the deploy leaves out only the change shown to cause it, and nobody when none is (_auto_recover),
@@ -6912,6 +7095,7 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                 if not waiting:
                     idle_from = _mono() if idle_from is None else idle_from
                     if _mono() - idle_from >= max(0, idle_s):
+                        _maybe_spawn_post_sweep(cwd)
                         return "EMPTY", f"nothing is waiting in the line; {tally()}."
                     say(f"[drive] the line is empty; watching it for {int(idle_s - (_mono() - idle_from))} s more")
                     _sleep(max(0, poll_s))
@@ -6971,8 +7155,11 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             _sleep(max(0, poll_s))
             continue
         prev_flush = os.environ.get(FLUSH_WINDOW_ENV)
+        prev_full = os.environ.get(FULL_GATES_ENV)
         if flush_window:
             os.environ[FLUSH_WINDOW_ENV] = "1"
+        if full_gates:
+            os.environ[FULL_GATES_ENV] = "1"
         try:
             res = _spawn_lead(cwd, holder=holder, max_changes=max_changes, retries=retries)
         finally:
@@ -6981,6 +7168,11 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
                     os.environ.pop(FLUSH_WINDOW_ENV, None)
                 else:
                     os.environ[FLUSH_WINDOW_ENV] = prev_flush
+            if full_gates:
+                if prev_full is None:
+                    os.environ.pop(FULL_GATES_ENV, None)
+                else:
+                    os.environ[FULL_GATES_ENV] = prev_full
         state = res.get("state")
         if state not in ("BUSY", "BATTERY"):
             wait_from, busy = None, 0
@@ -7053,6 +7245,223 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             return "FAILED", f"{msg} {tally()}."
 
 
+# -------------------------------------------------------------------------------------- post-deploy idle full sweep
+
+def _post_sweep_dir() -> Path:
+    raw = (os.environ.get(POST_SWEEP_DIR_ENV) or "").strip()
+    return Path(raw) if raw else (Path.home() / ".theo" / "release-post-sweep")
+
+
+def _post_sweep_pid_alive(sweep_dir: Path) -> bool:
+    pid_file = sweep_dir / "post-sweep.pid"
+    if not pid_file.is_file():
+        return False
+    try:
+        doc = json.loads(pid_file.read_text(encoding="utf-8"))
+        pid = int(doc.get("pid") or 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return bool(doc.get("host") == socket.gethostname() and pid and pid != os.getpid() and _pid_alive(pid))
+
+
+def _maybe_spawn_post_sweep(cwd: Path) -> bool:
+    """Spawn detached `release_batch.py post-sweep --if-idle` when scoped releases leave a pending full backstop."""
+    if RL._release_backend(cwd) != "cloudflare" or os.environ.get("ISABI_RELEASE_LIVE_SHELL"):
+        return False
+    if (os.environ.get(POST_SWEEP_ENV) or "").strip().lower() in ("off", "0", "false", "no"):
+        return False
+    if _lead_exec is not _ORIG_LEAD_EXEC or _on_battery():
+        return False
+    sweep_dir = _post_sweep_dir()
+    if _post_sweep_pid_alive(sweep_dir):
+        return False
+    log_path = Path.home() / ".theo" / "isabi-post-sweep.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        kwargs: dict = {"cwd": str(cwd), "stdin": subprocess.DEVNULL, "close_fds": True}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW
+        else:
+            kwargs["start_new_session"] = True
+        with open(log_path, "a", encoding="utf-8") as log_fh:
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "post-sweep", "--if-idle"],
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                **kwargs,
+            )
+        return True
+    except OSError:
+        return False
+
+
+def post_sweep(cwd: Path = ISABI_ROOT, *, if_idle: bool = False, dry: bool = False, quiet: bool = False) -> tuple[str, str]:
+    """Run the deferred full 145-gate + desktop/mobile main suite in detached `origin/main` worktrees after a scoped
+    fast-track release, yielding immediately whenever the release line becomes active or the PC moves to battery."""
+    def say(text: str) -> None:
+        if not quiet:
+            print(text, flush=True)
+
+    app = app_root(cwd)
+    for repo in (cwd, app):
+        _fetch_main(repo)
+    lock_sha, lock, line = read_state(cwd)
+    site_tip = _out(["rev-parse", f"{RL.REMOTE}/main"], cwd)
+    sweep_dir = _post_sweep_dir()
+    other_alive = _post_sweep_pid_alive(sweep_dir)
+    eligible_states = ("pending",) if other_alive else ("pending", "running")
+    pending = [
+        e for e in line
+        if e.get("state") == "shipped"
+        and not e.get("stopwatchClaim")
+        and isinstance(e.get("postDeploySweep"), dict)
+        and e["postDeploySweep"].get("state") in eligible_states
+        and _parts_on_main(cwd, e, fetch=False)
+    ]
+    if not pending:
+        return "NOTHING", "no pending post-deploy full sweep."
+    if dry:
+        ids_txt = ", ".join(e["id"] for e in pending)
+        return "DRY", f"{len(pending)} shipped scoped entry/entries pending post-deploy full sweep: {ids_txt}."
+
+    def _idle_block_reason() -> str:
+        if _on_battery():
+            return "PC is on battery"
+        try:
+            cur_sha, cur_lock, cur_line = read_state(cwd)
+        except RL.LockError:
+            return "release state unreadable"
+        if cur_sha and not RL.is_expired(cur_lock, 0):
+            return f"release lock active ({RL.describe(cur_lock)})"
+        if _waiting(cur_line):
+            return f"{len(_waiting(cur_line))} change(s) waiting in line"
+        return ""
+
+    if if_idle:
+        blk = _idle_block_reason()
+        if blk:
+            return "BUSY", f"post-deploy full sweep deferred until idle ({blk})."
+
+    sweep_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = sweep_dir / "post-sweep.pid"
+    if _post_sweep_pid_alive(sweep_dir):
+        return "BUSY", "another post-deploy full sweep is already running on this PC."
+    pid_file.write_text(json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "at": RL._iso(RL._now())}) + "\n",
+                        encoding="utf-8")
+    wt_site, wt_app = sweep_dir / "isabi", sweep_dir / "isabi-app"
+    host = socket.gethostname()
+    iso_now = RL._iso(RL._now())
+    marked_ids: list[str] = []
+    settled = False
+
+    def _update_pending_sweep(payload: dict, *, only_running: bool = False) -> None:
+        for e in pending:
+            eid = e["id"]
+            if only_running and eid not in marked_ids:
+                continue
+
+            def _ok(cur: dict) -> bool:
+                ps = cur.get("postDeploySweep") if isinstance(cur.get("postDeploySweep"), dict) else {}
+                if cur.get("state") != "shipped":
+                    return False
+                if only_running:
+                    return ps.get("state") == "running" and ps.get("sha") == site_tip
+                return ps.get("state") in ("pending", "running")
+
+            _set_fields(cwd, eid, {"postDeploySweep": payload}, only_if=_ok)
+
+    try:
+        for repo, wt in ((cwd, wt_site), (app, wt_app)):
+            if wt.exists():
+                _run(["worktree", "remove", "--force", str(wt)], repo, check=False, timeout=180)
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"],
+             cwd, timeout=600)
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"],
+             app, timeout=600)
+
+        _update_pending_sweep({"state": "running", "at": iso_now, "by": host, "sha": site_tip})
+        marked_ids = [e["id"] for e in pending]
+
+        env = _lead_env(f"post-sweep ({host})")
+        env["ISABI_BROWSER_SLOT_PRIORITY"] = "off"
+        env["ISABI_APP_SRC"] = str(wt_app)
+        env["ISABI_ROOT"] = str(wt_site)
+
+        tkey, trees = _trees_key(wt_site, wt_app)
+        logs = RL.git_dir(cwd) / LEAD_LOG_DIR
+        logs.mkdir(exist_ok=True)
+        tag = f"post-sweep-{site_tip[:7]}"
+
+        sweep_units: list[dict] = [
+            {"step": "sync", "key": "sync", "label": "python build/sync_app.py (full post-deploy sweep)", "cwd": wt_site,
+             "argv": [sys.executable, "build/sync_app.py"], "timeout": 6000, "no_renew": True},
+        ]
+        if any(e.get("shippedVersion") or (e.get("app") or {}).get("sha") for e in pending):
+            sweep_units += [
+                {"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": wt_app,
+                 "argv": ["node", "build/verify_mfg.mjs"], "timeout": 5400, "no_renew": True},
+                {"step": "main", "key": "main:mobile", "label": "node build/verify_mfg.mjs --mobile", "cwd": wt_app,
+                 "argv": ["node", "build/verify_mfg.mjs", "--mobile"], "timeout": 5400, "no_renew": True},
+            ]
+
+        for idx_u, u in enumerate(sweep_units, 1):
+            if if_idle:
+                blk = _idle_block_reason()
+                if blk:
+                    _update_pending_sweep({"state": "pending"}, only_running=True)
+                    settled = True
+                    say(f"[post-sweep] yielded before {u['key']}: {blk}")
+                    return "BUSY", f"post-deploy full sweep yielded to active line ({blk}); left pending."
+            u_log = logs / f"{tag}-{idx_u:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u['key'])[:40]}.log"
+            u_env = dict(env)
+            gate_out: Path | None = None
+            sync_tel: Path | None = None
+            if u["key"] == "sync":
+                sync_tel = logs / f"{tag}-sync-telemetry.json"
+                sync_tel.unlink(missing_ok=True)
+                u_env[SYNC_TELEMETRY_ENV] = str(sync_tel)
+                if _passes_on() and tkey:
+                    gate_out = logs / f"post-sweep-gate-passes-{tkey[:16]}.json"
+                    _merge_gate_passes(wt_site, wt_app, tkey, trees, gate_out, left_over=True)
+                    u_env[GATE_PASSES_OUT_ENV] = str(gate_out)
+                    u_env[GATE_PASSES_IN_ENV] = str(_gate_passes_path(tkey))
+            rc = _lead_exec(u, u_log, u_env, wt_site)
+            if gate_out is not None:
+                _merge_gate_passes(wt_site, wt_app, tkey, trees, gate_out)
+            if sync_tel is not None:
+                sync_tel.unlink(missing_ok=True)
+            if rc != 0:
+                if if_idle and _on_battery():
+                    _update_pending_sweep({"state": "pending"}, only_running=True)
+                    settled = True
+                    return "BUSY", f"post-deploy full sweep hit battery during {u['key']}; left pending."
+                _update_pending_sweep(
+                    {"state": "failed", "at": RL._iso(RL._now()), "by": host, "sha": site_tip, "failedGate": u["key"]},
+                    only_running=True,
+                )
+                settled = True
+                return "FAILED", f"post-deploy full sweep failed at {u['label']} (exit {rc}; log {u_log})."
+
+        _update_pending_sweep({"state": "ok", "at": RL._iso(RL._now()), "by": host, "sha": site_tip}, only_running=True)
+        settled = True
+        return "OK", f"post-deploy full sweep passed for {len(pending)} shipped scoped entry/entries at {site_tip[:7]}."
+    finally:
+        if marked_ids and not settled:
+            try:
+                _update_pending_sweep({"state": "pending"}, only_running=True)
+            except Exception:
+                pass
+        for repo, wt in ((cwd, wt_site), (app, wt_app)):
+            if wt.exists():
+                _run(["worktree", "remove", "--force", str(wt)], repo, check=False, timeout=180)
+        try:
+            cur = json.loads(pid_file.read_text(encoding="utf-8"))
+            if int(cur.get("pid") or 0) == os.getpid():
+                pid_file.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError):
+            pass
+
+
 # ------------------------------------------------------------------------------------------------------ status, CLI
 
 def _already_live(cwd: Path, entry: dict, deployed: list, *, fetch: bool = True) -> str | None:
@@ -7122,15 +7531,17 @@ def _print_status(st: dict) -> None:
         elif e.get("state") == "shipped":
             ver = e.get("shippedVersion")
             speed = e.get("speedCheck") if isinstance(e.get("speedCheck"), dict) else {}
+            psweep = e.get("postDeploySweep") if isinstance(e.get("postDeploySweep"), dict) else {}
+            scope_tag = f" [scoped fast-track; sweep {psweep.get('state')}]" if (e.get("releaseScope") == "scoped" and psweep.get("state")) else ""
             if e.get("stopwatchClaim"):
                 # Not a change: the THEO host service's own claim on a commit it times after a deploy (see done).
                 where = (f"SPEED CHECK of the live build{(' v' + ver) if ver else ''}: {speed.get('state') or '?'} "
                          "(the stopwatch that runs after a deploy; clears itself after a day)")
             elif speed.get("state") in ("pending", "running"):
-                where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}; kept until the "
+                where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}{scope_tag}; kept until the "
                          "speed check that runs after the deploy has timed it")
             else:
-                where = f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}; not collected by its session yet"
+                where = f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}{scope_tag}; not collected by its session yet"
         elif e.get("state") != "waiting":
             where = "UNREADABLE"
         elif lock and b.get("lockId") == lock.get("lockId"):
@@ -7154,6 +7565,15 @@ def _print_status(st: dict) -> None:
                          "with nothing to compare it with; nobody was left out, and it is led again beside another change)")
                         if _held(e) else ""))
         print(f"  {i}. [{e['id']}] {e.get('summary')} ({e.get('holder')}; {_parts_text(e)}): {where}")
+    failed_sweeps = [
+        e for e in line
+        if e.get("state") == "shipped"
+        and isinstance(e.get("postDeploySweep"), dict)
+        and e["postDeploySweep"].get("state") == "failed"
+    ]
+    for fs_e in failed_sweeps:
+        fg = (fs_e.get("postDeploySweep") or {}).get("failedGate") or "?"
+        print(f"WARN: post-deploy full sweep failed for [{fs_e['id']}] v{fs_e.get('shippedVersion') or '?'} at {fg}")
 
 
 def _add_ship_args(p: argparse.ArgumentParser) -> None:
@@ -7259,6 +7679,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="start at this step (the ones before it were done by hand); default: where the last run stopped")
     ld.add_argument("--retries", type=int, default=1, help="run a failed gate again this many times (default 1)")
     ld.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
+    ld.add_argument("--full-gates", action="store_true", help="force full 145-gate + desktop/mobile main suite even on scoped diffs")
     dv = sub.add_parser("drive", help="lead batch after batch until the line is empty (one driver session for the line); "
                                       "run it in the background")
     dv.add_argument("--holder", required=True)
@@ -7275,6 +7696,10 @@ def main(argv: list[str] | None = None) -> int:
                          "keep driving: a failure is first seen twice, changes are set aside quietly to narrow it down, "
                          "and a check that fails on main itself leaves nobody out")
     dv.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
+    dv.add_argument("--full-gates", action="store_true", help="force full 145-gate + desktop/mobile main suite even on scoped diffs")
+    ps = sub.add_parser("post-sweep", help="run deferred full 145-gate + main suite backstop after scoped fast-track deploys")
+    ps.add_argument("--if-idle", action="store_true", help="defer cleanly if the release line is active or PC is on battery")
+    ps.add_argument("--dry", "--dry-run", dest="dry", action="store_true", help="report pending scoped sweeps without running")
     args = ap.parse_args(argv)
     if args.cmd in ("ship", "join") and getattr(args, "windowed", False) and getattr(args, "urgent", False):
         ap.error("--windowed and --urgent cannot be combined")
@@ -7357,15 +7782,20 @@ def main(argv: list[str] | None = None) -> int:
             abort(cwd)
         elif args.cmd == "lead":
             state, msg = lead(cwd, holder=args.holder, version=args.version, max_changes=args.max_changes,
-                              from_step=args.from_step, retries=args.retries, flush_window=args.flush_window)
+                              from_step=args.from_step, retries=args.retries, flush_window=args.flush_window,
+                              full_gates=args.full_gates)
             print(f"RESULT: {state}: {msg}")
             return {"SHIPPED": 0, "NOTHING": 0, "BUSY": 4, "BATTERY": 5}.get(state, 1)
         elif args.cmd == "drive":
             state, msg = drive(cwd, holder=args.holder, max_changes=args.max_changes, batches=args.batches, wait_s=args.wait,
                                idle_s=args.idle, stopped_sessions=args.stopped_sessions, retries=args.retries,
-                               auto_drop=args.auto_drop, flush_window=args.flush_window)
+                               auto_drop=args.auto_drop, flush_window=args.flush_window, full_gates=args.full_gates)
             print(f"RESULT: {state}: {msg}")
             return {"EMPTY": 0, "DONE": 0, "WAITING": 0}.get(state, 1)
+        elif args.cmd == "post-sweep":
+            state, msg = post_sweep(cwd, if_idle=args.if_idle, dry=args.dry)
+            print(f"RESULT: {state}: {msg}")
+            return 0 if state in ("OK", "NOTHING", "DRY", "BUSY") else 1
         else:
             leave(cwd, args.id, force=args.force)
     except RL.LockError as exc:
