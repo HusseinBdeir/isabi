@@ -37,6 +37,7 @@ DEFERRED_HEAVY_JS = (
     "smart_scan.js",
     "ai_edge.js",
     "demo_workspace.js",
+    "owner_billing.js",
 )
 
 ANCHOR_TAGS = (

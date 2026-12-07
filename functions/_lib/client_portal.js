@@ -44,6 +44,7 @@ import {
   buildSnapshotFromWorkbookSheets,
   unpackXlsxSheets
 } from './client_workbook.js';
+import { proxyBillingUpstream } from './owner_billing.js';
 
 const CLIENT_SESSION_TTL_SEC = 60 * 60 * 24 * 14;
 const CLIENT_STEPUP_TTL_MS = 5 * 60 * 1000;
@@ -2422,6 +2423,17 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
   }
   if (action === 'seats') {
     return handleClientSeats(request, env, tenantSlug, access, body, parseError);
+  }
+  if (action === 'billing' && request.method === 'GET') {
+    return proxyBillingUpstream(request, env, {
+      method: 'GET',
+      targetPath: `/api/billing/portal/${encodeURIComponent(tenantSlug)}`,
+      search: '',
+      actor: 'client_portal',
+      userId: String(access.userId || ''),
+      tenantSlug,
+      stepUpOk: false,
+    });
   }
 
   return jsonResponse({ ok: false, error: 'Not found' }, 404);

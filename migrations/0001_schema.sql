@@ -877,6 +877,8 @@ CREATE TABLE IF NOT EXISTS client_invoices (
   issue_date TEXT NOT NULL DEFAULT '',
   due_date TEXT NOT NULL DEFAULT '',
   notes TEXT NOT NULL DEFAULT '',
+  is_retainer INTEGER NOT NULL DEFAULT 0,
+  retainer_id TEXT NOT NULL DEFAULT '',
   token_hash TEXT NOT NULL UNIQUE,
   token_cipher TEXT NOT NULL DEFAULT '',
   view_count INTEGER NOT NULL DEFAULT 0,
@@ -899,6 +901,8 @@ CREATE TABLE IF NOT EXISTS client_payments (
   rail TEXT NOT NULL DEFAULT 'whish_transfer',
   amount_minor INTEGER NOT NULL DEFAULT 0,
   currency TEXT NOT NULL DEFAULT 'USD',
+  gateway_fee_minor INTEGER NOT NULL DEFAULT 0,
+  net_settled_minor INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'pending_verification',
   sender_phone TEXT NOT NULL DEFAULT '',
   reference_code TEXT NOT NULL DEFAULT '',
@@ -1001,3 +1005,46 @@ CREATE TABLE IF NOT EXISTS client_auth_challenges (
   created_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_client_auth_challenges_exp ON client_auth_challenges (expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS client_retainer_schedules (
+  id TEXT PRIMARY KEY,
+  tenant_slug TEXT NOT NULL DEFAULT '',
+  client_name TEXT NOT NULL DEFAULT '',
+  client_company TEXT NOT NULL DEFAULT '',
+  client_email TEXT NOT NULL DEFAULT '',
+  client_phone TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT 'ISABI Systems Monthly Subscription',
+  seats INTEGER NOT NULL DEFAULT 1,
+  amount_minor INTEGER NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'USD',
+  display_currency TEXT NOT NULL DEFAULT '',
+  display_fx_rate TEXT NOT NULL DEFAULT '',
+  enabled_rails_json TEXT NOT NULL DEFAULT '["whish_transfer"]',
+  billing_day INTEGER NOT NULL DEFAULT 1,
+  next_due_date TEXT NOT NULL DEFAULT '',
+  remind_days_before INTEGER NOT NULL DEFAULT 5,
+  auto_issue INTEGER NOT NULL DEFAULT 1,
+  auto_send_email INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'active',
+  lang TEXT NOT NULL DEFAULT 'en',
+  notes TEXT NOT NULL DEFAULT '',
+  last_issued_period TEXT NOT NULL DEFAULT '',
+  last_invoice_id TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_client_retainers_status_due ON client_retainer_schedules (status, next_due_date);
+CREATE INDEX IF NOT EXISTS idx_client_retainers_tenant ON client_retainer_schedules (tenant_slug, status);
+
+CREATE TABLE IF NOT EXISTS billing_bridge_tickets (
+  ticket_hash TEXT PRIMARY KEY,
+  actor TEXT NOT NULL DEFAULT 'platform_owner',
+  user_id TEXT NOT NULL DEFAULT '',
+  tenant_slug TEXT NOT NULL DEFAULT '',
+  http_method TEXT NOT NULL DEFAULT 'GET',
+  target_path TEXT NOT NULL DEFAULT '',
+  step_up_ok INTEGER NOT NULL DEFAULT 0,
+  expires_at_ms INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_billing_bridge_exp ON billing_bridge_tickets (expires_at_ms);

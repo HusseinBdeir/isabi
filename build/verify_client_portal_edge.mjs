@@ -1128,6 +1128,52 @@ check(
     reuse: [leadVerifySameWindowReuse.status, leadVerifySameWindowReuse.json?.error],
   })
 );
+// Client Portal /billing proxy via billing_bridge_tickets + cross-tenant isolation
+const portalBillingCalls = [];
+env.BILLING_UPSTREAM_FETCH = async (urlStr, init = {}) => {
+  const hdrs = init.headers instanceof Headers ? Object.fromEntries(init.headers.entries()) : (init.headers || {});
+  const ticket = hdrs['x-isabi-billing-ticket'] || hdrs['X-ISABI-Billing-Ticket'] || '';
+  portalBillingCalls.push({ url: String(urlStr), ticket });
+  const th = createHash('sha256').update(`isabi-billing-bridge-v1:${ticket}`).digest('hex');
+  const row = d1.db.prepare('DELETE FROM billing_bridge_tickets WHERE ticket_hash = ? AND expires_at_ms > ? RETURNING *').get(th, Date.now());
+  if (!row || row.actor !== 'client_portal' || row.tenant_slug !== 'tenant_alpha') {
+    return new Response(JSON.stringify({ ok: false, error: 'Unauthorized bridge ticket' }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+  }
+  return new Response(
+    JSON.stringify({
+      ok: true,
+      tenantSlug: row.tenant_slug,
+      summary: { totalCount: 1, openCount: 1, totalOpenMinor: 120000, totalPaidMinor: 0 },
+      invoices: [{ id: 'inv_a1', invoice_number: 'ISB-2026-0099', total_minor: 120000, status: 'sent', payUrl: 'https://isabisystems.com/pay/isbpay_abc' }],
+      retainers: [],
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } }
+  );
+};
+const alphaAdminRelogin = await callApi('client/tenant_alpha/auth/login', {
+  method: 'POST',
+  body: { email: 'exec@alpha.test', pin: '4321' },
+});
+const alphaBillCk = extractCookie(alphaAdminRelogin.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const alphaBillOk = await callApi('client/tenant_alpha/billing', {
+  headers: { Cookie: `${alphaBillCk.name}=${alphaBillCk.value}` },
+});
+const alphaBillCross = await callApi('client/tenant_beta/billing', {
+  headers: { Cookie: `isabi_client_sess=${alphaBillCk.value}` },
+});
+const alphaBillDemo = await callApi('client/tenant_alpha/billing', {
+  headers: { Cookie: `${alphaBillCk.name}=${alphaBillCk.value}`, 'X-ISABI-Demo': '1' },
+});
+check(
+  alphaBillOk.status === 200
+    && alphaBillOk.json?.tenantSlug === 'tenant_alpha'
+    && alphaBillOk.json?.invoices?.length === 1
+    && portalBillingCalls.length === 1
+    && alphaBillCross.status === 403
+    && alphaBillDemo.status === 401,
+  'Client GET /client/:tenantSlug/billing uses scoped client_portal bridge ticket, enforces cross-tenant 403 and Demo 401',
+  `ok=${alphaBillOk.status}, cross=${alphaBillCross.status}, demo=${alphaBillDemo.status}, calls=${portalBillingCalls.length}`
+);
 
 console.log(`\nverify_client_portal_edge: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
