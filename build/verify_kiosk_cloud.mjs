@@ -1468,5 +1468,142 @@ console.log('pos_catalog_sync & multi-resort outlet routing');
     { nonGate, barTillRow });
 }
 
+console.log('Phase 2: pos_catalog_sync floorTables/qrToken & pos_floor_sync room reducer');
+{
+  const nowS = new Date().toISOString();
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_memberships', 'MEM-LU-VIP1', 'La Una', nowS, JSON.stringify({
+    id: 'MEM-LU-VIP1', company: 'La Una', unit: 'VIP Cabana C-01', season: 'Summer 2026', status: 'Paid in Full',
+    member: 'Private Member Name', notes: 'Private phone 03-000000',
+  }));
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_floor', 'FLR-LAU-C01', 'La Una', nowS, JSON.stringify({
+    id: 'FLR-LAU-C01', company: 'La Una', code: 'C-01', label: 'VIP Cabana 01', zone: 'Beach Cabanas',
+    outlet: 'Beach Cabanas', unit_type: 'vip_cabana', capacity: 6, min_spend_usd: 300, preset: 'Weekday',
+    x: 684, y: 154, w: 148, h: 86, membership_id: 'MEM-LU-VIP1', qr_token: 'qrt_lau_a1b2c3d4e5f6', active: true, status: 'Active', sort_order: 1,
+  }));
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_floor', 'FLR-LAU-C02', 'La Una', nowS, JSON.stringify({
+    id: 'FLR-LAU-C02', company: 'La Una', code: 'C-02', label: 'VIP Cabana 02', zone: 'Beach Cabanas',
+    outlet: 'Beach Cabanas', unit_type: 'vip_cabana', capacity: 6, min_spend_usd: 300, preset: 'Weekday',
+    x: 832, y: 154, w: 148, h: 86, status: 'Active', sort_order: 2,
+  }));
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_floor', 'FLR-LAU-INACTIVE', 'La Una', nowS, JSON.stringify({
+    id: 'FLR-LAU-INACTIVE', company: 'La Una', code: 'C-OFF', label: 'Closed Table', zone: 'Beach Cabanas',
+    outlet: 'Beach Cabanas', unit_type: 'Cabana', capacity: 4, min_spend_usd: 0, x: 100, y: 200, active: false,
+  }));
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_floor', 'FLR-BLA-C01', 'Blanca', nowS, JSON.stringify({
+    id: 'FLR-BLA-C01', company: 'Blanca', code: 'C-01', label: 'Blanca Cabana 01', zone: 'Beach Cabanas',
+    outlet: 'Beach Cabanas', unit_type: 'vip_cabana', capacity: 6, min_spend_usd: 250, x: 10, y: 10, status: 'Active',
+  }));
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_floor_cfg', 'FLR-CFG-LAUNA', 'La Una', nowS, JSON.stringify({
+    id: 'FLR-CFG-LAUNA', company: 'La Una', active_preset: 'Sunday Peak',
+    zones: ['Beach Cabanas', 'Pool Deck'],
+    landmarks: [{ id: 'lm-sea', zone: 'Beach Cabanas', kind: 'shoreline', label: 'Mediterranean Sea', x: 24, y: 12, w: 952, h: 38 }],
+  }));
+
+  const catFloor = await call({ op: 'pos_catalog_sync', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const c01 = (catFloor.json.floorTables || []).find(t => t.id === 'FLR-LAU-C01');
+  const c02 = (catFloor.json.floorTables || []).find(t => t.id === 'FLR-LAU-C02');
+  const cInactive = (catFloor.json.floorTables || []).some(t => t.id === 'FLR-LAU-INACTIVE');
+  const blLeakFloor = (catFloor.json.floorTables || []).some(t => t.id === 'FLR-BLA-C01');
+  const memPiiLeak = JSON.stringify(catFloor.json).includes('Private Member Name') || JSON.stringify(catFloor.json).includes('03-000000');
+  const lmSea = (catFloor.json.floorConfig && catFloor.json.floorConfig.landmarks || []).find(l => l.id === 'lm-sea');
+  ok('pos_catalog_sync returns La Una 1000x520 floorTables, stable qrTokens, membershipId, active filter, floorConfig & zero cross-resort leak',
+    catFloor.status === 200 && c01 && c01.qrToken === 'qrt_lau_a1b2c3d4e5f6'
+    && c01.x === 684 && c01.w === 148 && c01.membershipId === 'MEM-LU-VIP1'
+    && c01.minSpendUsd === 300 && c01.memberLockLabel === 'VIP Cabana C-01'
+    && c02 && /^qrt_lau_[a-f0-9]{12}$/.test(c02.qrToken)
+    && !cInactive
+    && lmSea && lmSea.w === 952
+    && catFloor.json.floorConfig && catFloor.json.floorConfig.activePreset === 'Sunday Peak'
+    && !blLeakFloor && !memPiiLeak,
+    { c01, c02, lmSea, cInactive, cfg: catFloor.json.floorConfig, blLeakFloor, memPiiLeak });
+
+  // Update C-01 coordinates and ensure rev invalidates while qrToken stays intact
+  d1.db.prepare(
+    "UPDATE industry_custom_rows SET payload_json = ?, rev = 2 WHERE bucket = 'hsp_floor' AND row_id = 'FLR-LAU-C01'"
+  ).run(JSON.stringify({
+    id: 'FLR-LAU-C01', company: 'La Una', code: 'C-01', label: 'VIP Cabana 01', zone: 'Beach Cabanas',
+    outlet: 'Beach Cabanas', unit_type: 'vip_cabana', capacity: 6, min_spend_usd: 350, preset: 'Weekday',
+    x: 240, y: 180, w: 148, h: 86, membership_id: 'MEM-LU-VIP1', qr_token: 'qrt_lau_a1b2c3d4e5f6', active: true, status: 'Active', sort_order: 1,
+  }));
+  const catMoved = await call({ op: 'pos_catalog_sync', site: 'LAUNA', rev: catFloor.json.rev }, { key: KEY_TILL_ONLY });
+  const c01Moved = (catMoved.json.floorTables || []).find(t => t.id === 'FLR-LAU-C01');
+  ok('floor layout drag / minSpend update busts pos_catalog_sync rev and preserves 1000x520 coords + qrToken',
+    catMoved.status === 200 && catMoved.json.unchanged === false && catMoved.json.rev !== catFloor.json.rev
+    && c01Moved && c01Moved.x === 240 && c01Moved.minSpendUsd === 350 && c01Moved.qrToken === 'qrt_lau_a1b2c3d4e5f6',
+    { rev1: catFloor.json.rev, rev2: catMoved.json.rev, c01Moved });
+
+  // Auth guards on pos_floor_sync
+  const floorAttBlk = await call({ op: 'pos_floor_sync', site: 'LAUNA', ops: [] }, { key: KEY_ATT_ONLY });
+  const floorWrongSite = await call({ op: 'pos_floor_sync', site: 'BLANCA', ops: [] }, { key: KEY_LAUNA });
+  const floorViewerBlk = await call({ op: 'pos_floor_sync', site: 'LAUNA', ops: [] }, { session: { sub: 'u9', role: 'Viewer', companies: ['La Una'] } });
+  ok('NEGATIVE: pos_floor_sync blocks attendance key (403), wrong-resort key (403), and Viewer session (401)',
+    floorAttBlk.status === 403 && floorWrongSite.status === 403 && floorViewerBlk.status === 401,
+    { floorAttBlk, floorWrongSite, floorViewerBlk });
+
+  // Offline concurrent merge across both upsert_lines and POS upsert_line/void_line/set_status/merge_table + state wrapper
+  const s1 = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [
+      { opId: 'op-open-c01', type: 'open_table', tableId: 'FLR-LAU-C01', covers: 4, waiterId: 'u1', waiterName: 'Nabil', minSpendUsd: 350, vip: true },
+      { opId: 'op-ln-a', type: 'upsert_line', tableId: 'FLR-LAU-C01', line: { lineId: 'ln-a', sku: 'BAR-MOJITO', name: 'Virgin Mojito', qty: 2, price: 12, rev: 1 } },
+    ],
+  }, { key: KEY_TILL_ONLY });
+  const sDup = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [
+      { opId: 'op-ln-a', type: 'upsert_line', tableId: 'FLR-LAU-C01', line: { lineId: 'ln-a', sku: 'BAR-MOJITO', name: 'Virgin Mojito', qty: 2, price: 12, rev: 1 } },
+      { opId: 'op-ln-b', type: 'upsert_lines', tableId: 'FLR-LAU-C01', lines: [{ lineId: 'ln-b', sku: 'FOOD-SALAD', name: 'Crab Salad', qty: 1, price: 24, rev: 1 }] },
+      { opId: 'op-ln-v', type: 'upsert_line', tableId: 'FLR-LAU-C01', line: { lineId: 'ln-v', sku: 'BAR-WATER', name: 'Sparkling Water', qty: 1, price: 5, rev: 1 } },
+      { opId: 'op-void-v', type: 'void_line', tableId: 'FLR-LAU-C01', lineId: 'ln-v', actorName: 'Nabil' },
+      { opId: 'op-bill-c01', type: 'set_status', tableId: 'FLR-LAU-C01', status: 'bill_printed', actorName: 'Nabil' },
+    ],
+  }, { key: KEY_TILL_ONLY });
+  const tblC01AfterMerge = sDup.json.state && sDup.json.state.tables['FLR-LAU-C01'];
+  ok('pos_floor_sync merges concurrent POS upsert_line/void_line/set_status idempotently ($48.00) with .state wrapper',
+    s1.status === 200 && sDup.status === 200
+    && tblC01AfterMerge && tblC01AfterMerge.total === 48 && tblC01AfterMerge.status === 'bill_printed'
+    && tblC01AfterMerge.lines.filter(l => !l.voided).length === 2,
+    { s1: s1.json, tblC01AfterMerge });
+
+  // Transfer FLR-LAU-C01 -> FLR-LAU-C02, then partial close keeping ln-b, then full close
+  const sXfer = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [{ opId: 'op-xfer-1', type: 'transfer_table', fromTableId: 'FLR-LAU-C01', toTableId: 'FLR-LAU-C02', actorName: 'Captain' }],
+  }, { key: KEY_TILL_ONLY });
+  const sPartClose = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [{ opId: 'op-close-part', type: 'close_table', tableId: 'FLR-LAU-C02', closedLineIds: ['ln-a'], actorName: 'Nabil' }],
+  }, { key: KEY_TILL_ONLY });
+  const sFullClose = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [{ opId: 'op-close-full', type: 'close_table', tableId: 'FLR-LAU-C02', closedLineIds: ['ln-b'], actorName: 'Nabil' }],
+  }, { key: KEY_TILL_ONLY });
+  ok('pos_floor_sync executes transfer_table, preserves unbilled late lineIds on partial close, and resets on full close',
+    sXfer.json.tables['FLR-LAU-C01'].status === 'available'
+    && sXfer.json.tables['FLR-LAU-C02'].subtotalUsd === 48
+    && sPartClose.json.tables['FLR-LAU-C02'].status === 'occupied'
+    && sPartClose.json.tables['FLR-LAU-C02'].subtotalUsd === 24
+    && sFullClose.json.tables['FLR-LAU-C02'].status === 'available'
+    && sFullClose.json.tables['FLR-LAU-C02'].subtotalUsd === 0,
+    { xfer: sXfer.json.tables, part: sPartClose.json.tables['FLR-LAU-C02'], full: sFullClose.json.tables['FLR-LAU-C02'] });
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
