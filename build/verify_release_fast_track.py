@@ -723,6 +723,256 @@ def main() -> int:  # noqa: PLR0915
                 r_rm["tier"] == "full" and r_mv["tier"] == "full" and r_bad_ref["tier"] == "full",
                 "4n real-git classify_release_scope fails closed on git rm, git mv, and missing ref",
             )
+
+            # 5. Phase 2: AST symbol/route subsetting + host-idle post-sweep supervision flags
+            real_isabi_wt = BUILD.parent
+            real_app_wt = real_isabi_wt.parent / "isabi-app"
+            real_app_js = (real_app_wt / "js" / "app.js").read_bytes()
+            real_d1_js = (real_isabi_wt / "functions" / "_lib" / "d1_store.js").read_bytes()
+            real_route_js = (real_isabi_wt / "functions" / "app" / "api" / "[[route]].js").read_bytes()
+
+            # 5a. js/app.js real-file AST parse + Trading / Hospitality / Staff IDs symbol subsetting
+            app_trd_mod = real_app_js.replace(
+                b"function normTrdVoucherKey(raw) {",
+                b"function normTrdVoucherKey(raw) { const __p2 = 1;",
+                1,
+            )
+            app_hsp_mod = real_app_js.replace(
+                b"function hspFloorCoTag(company) {",
+                b"function hspFloorCoTag(company) { const __p2 = 1;",
+                1,
+            )
+            app_sid_mod = real_app_js.replace(
+                b"function _idDocKindBadgeText(kind) {",
+                b"function _idDocKindBadgeText(kind) { const __p2 = 1;",
+                1,
+            )
+            assert app_trd_mod != real_app_js and app_hsp_mod != real_app_js and app_sid_mod != real_app_js
+            p2_trd = RS.classify_diff_blobs(app_changes=[("M", "js/app.js", real_app_js, app_trd_mod)], site_changes=[], known_release_gates=real_known)
+            p2_hsp = RS.classify_diff_blobs(app_changes=[("M", "js/app.js", real_app_js, app_hsp_mod)], site_changes=[], known_release_gates=real_known)
+            p2_sid = RS.classify_diff_blobs(app_changes=[("M", "js/app.js", real_app_js, app_sid_mod)], site_changes=[], known_release_gates=real_known)
+            check(
+                p2_trd["tier"] == "scoped"
+                and "app:normTrdVoucherKey" in p2_trd.get("scopedSymbols", [])
+                and ("isabi-app", "build/verify_trading_phase2.mjs", "node") in p2_trd["gates"]
+                and p2_hsp["tier"] == "scoped"
+                and "app:hspFloorCoTag" in p2_hsp.get("scopedSymbols", [])
+                and ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node") in p2_hsp["gates"]
+                and p2_sid["tier"] == "scoped"
+                and "app:_idDocKindBadgeText" in p2_sid.get("scopedSymbols", [])
+                and ("isabi-app", "build/verify_staff_ids_vault.mjs", "node") in p2_sid["gates"],
+                "5a js/app.js real-file AST subsetting maps Trading, Hospitality, and Staff IDs symbols",
+            )
+
+            # 5a2. js/app.js adversarial fail-closed cases
+            adv_app_cases = [
+                real_app_js.replace(b"function getKPI(coOverride) {", b"function getKPI(coOverride) { const __p2Core = 1;", 1),
+                real_app_js.replace(b"'use strict';", b"'use strict'; var __p2Init = 1;", 1),
+                real_app_js.replace(
+                    b"  function hspFloorCoTag(company) {\n    const key = String(company || 'La Una').trim().toLowerCase();\n    return HSP_FLOOR_CO_TAGS[key] || (key.replace(/[^a-z0-9]/g, '').slice(0, 5) || 'launa');\n  }\n",
+                    b"",
+                    1,
+                ),
+                real_app_js.replace(b"function normTrdVoucherKey(raw) {", b"function normTrdVoucherKey(raw) { const x = eval('1');", 1),
+                real_app_js.replace(b"function normTrdVoucherKey(raw) {", b"function normTrdVoucherKey(raw) { const x = window.eval('1');", 1),
+                real_app_js.replace(b"function normTrdVoucherKey(raw) {", b"function normTrdVoucherKey(raw) { setTimeout('x()', 1);", 1),
+                real_app_js.replace(b"function normTrdVoucherKey(raw) {", b"function normTrdVoucherKey(raw) { window.HACK_GLOBAL = 1;", 1),
+                real_app_js.replace(b"function normTrdVoucherKey(raw) {", b"function normTrdVoucherKey(raw) { const s = `}${eval('1')}`;", 1),
+                real_app_js.replace(b"function normTrdVoucherKey(raw) {", b"function normTrdVoucherKey(raw) { const x = \\u0065val('1');", 1),
+                real_app_js + b"\nfunction broken(",
+            ]
+            assert all(blob != real_app_js for blob in adv_app_cases)
+            adv_app_ok = all(
+                RS.classify_diff_blobs(app_changes=[("M", "js/app.js", real_app_js, blob)], site_changes=[], known_release_gates=real_known)["tier"] == "full"
+                for blob in adv_app_cases
+            )
+            check(
+                adv_app_ok,
+                "5a2 js/app.js AST classifier fails closed on core symbols, init, delete, eval, window.eval, string timers, globals, template spoof, syntax errors",
+            )
+
+            # 5b. functions/_lib/d1_store.js AST symbol subsetting & fail-closed
+            d1_geo_mod = real_d1_js.replace(
+                b"export async function handleGeoGateSuggestions(request, env, session, body, url) {",
+                b"export async function handleGeoGateSuggestions(request, env, session, body, url) { const __p2 = 1;",
+                1,
+            )
+            d1_kiosk_mod = real_d1_js.replace(
+                b"export async function handleKioskOpticalDiag(request, env, session, body, bodyMeta = null) {",
+                b"export async function handleKioskOpticalDiag(request, env, session, body, bodyMeta = null) { const __p2 = 1;",
+                1,
+            )
+            assert d1_geo_mod != real_d1_js and d1_kiosk_mod != real_d1_js
+            p2_d1_geo = RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/_lib/d1_store.js", real_d1_js, d1_geo_mod)], known_release_gates=real_known)
+            p2_d1_ksk = RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/_lib/d1_store.js", real_d1_js, d1_kiosk_mod)], known_release_gates=real_known)
+            adv_d1_cases = [
+                real_d1_js.replace(b"export async function handleSync(request, env, session, body, _ctx) {", b"export async function handleSync(request, env, session, body, _ctx) { const __p2 = 1;", 1),
+                real_d1_js.replace(b"export const ALLOWED_TABLES = new Set([", b"export const ALLOWED_TABLES = new Set(['__p2',", 1),
+                real_d1_js.replace(b"export async function handleGeoGateSuggestions(", b"async function handleGeoGateSuggestions(", 1),
+                real_d1_js.replace(b"export const DEVICE_UNSENT_HELD_MAX = 40;", b"export const DEVICE_UNSENT_HELD_MAX = 41\nALLOWED_TABLES.add('users')", 1),
+                real_d1_js.replace(b"export async function handleGeoGateSuggestions(request, env, session, body, url) {", b"export async function handleGeoGateSuggestions(request, env, session, body, url) { const x = \\u0065val('1');", 1),
+                b"import { foo } from './unknown_new_mod.js';\n" + real_d1_js,
+            ]
+            assert all(blob != real_d1_js for blob in adv_d1_cases)
+            adv_d1_ok = all(
+                RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/_lib/d1_store.js", real_d1_js, blob)], known_release_gates=real_known)["tier"] == "full"
+                for blob in adv_d1_cases
+            )
+            check(
+                p2_d1_geo["tier"] == "scoped"
+                and "d1_store:handleGeoGateSuggestions" in p2_d1_geo.get("scopedSymbols", [])
+                and ("isabi", "build/verify_geo_audit_gate_dwell_edge.mjs", "node") in p2_d1_geo["gates"]
+                and p2_d1_ksk["tier"] == "scoped"
+                and "d1_store:handleKioskOpticalDiag" in p2_d1_ksk.get("scopedSymbols", [])
+                and ("isabi", "build/verify_kiosk_optical_diag_edge.mjs", "node") in p2_d1_ksk["gates"]
+                and adv_d1_ok,
+                "5b d1_store.js real-file AST subsetting scopes geo/kiosk handlers and fails closed on core/export/import changes",
+            )
+
+            # 5c. functions/app/api/[[route]].js AST route subsetting + parenthesized conditions + pre-auth guard
+            rt_seals_mod = real_route_js.replace(
+                b"if (subPath === '/statutory_seals') {\n    return handleStatutorySeals(request, env, session, url, body);\n  }",
+                b"if (subPath === '/statutory_seals') {\n    const __p2 = 1;\n    return handleStatutorySeals(request, env, session, url, body);\n  }",
+                1,
+            )
+            rt_seals_with_demo = rt_seals_mod.replace(
+                b"  '/statutory_seals'\n]);",
+                b"  '/statutory_seals',\n  '/saved-views'\n]);",
+                1,
+            ).replace(
+                b"if (subPath === '/statutory_seals') return jsonResponse({ ok: true, demo: true, seals: [] });\n",
+                b"if (subPath === '/statutory_seals') return jsonResponse({ ok: true, demo: true, seals: [] });\n"
+                b"      if (subPath === '/saved-views') return jsonResponse({ ok: true, demo: true, views: [] });\n",
+                1,
+            )
+            rt_ob_mod = real_route_js.replace(
+                b"return handleOwnerBillingApi(request, env, session, subPath, url, rawBodyText);",
+                b"const __p2 = 1;\n    return handleOwnerBillingApi(request, env, session, subPath, url, rawBodyText);",
+                1,
+            )
+            rt_ob_auth_bad = real_route_js.replace(
+                b"if (parts[0] === 'owner_billing') {\n    if (!session) {",
+                b"if (parts[0] === 'owner_billing') {\n    if (!session && request.method !== 'GET') {",
+                1,
+            )
+            rt_paren_ok = real_route_js.replace(
+                b"if (subPath === '/geo/audit' && request.method === 'GET') {",
+                b"if ((subPath === '/geo/audit' || subPath === '/geo/gate-suggestions') && request.method === 'POST') { return handleGeoAuditGet(request, env, session, url); }\n  if (subPath === '/geo/audit' && request.method === 'GET') {",
+                1,
+            )
+            rt_paren_bad = real_route_js.replace(
+                b"if (subPath === '/statutory_seals') {",
+                b"if ((subPath === '/statutory_seals' || subPath === '/unmapped_new_route') && request.method === 'POST') {",
+                1,
+            )
+            rt_preauth_bad = real_route_js.replace(
+                b"\n  if (!session) {\n",
+                b"\n  if (subPath === '/statutory_seals') { return handleStatutorySeals(request, env, session, url, body); }\n  if (!session) {\n",
+                1,
+            )
+            rt_auth_tamper = real_route_js.replace(
+                b"\n  if (!session) {\n",
+                b"\n  if (!session && request.method !== 'GET') {\n",
+                1,
+            )
+            rt_core_sync = real_route_js.replace(
+                b"  if (subPath === '/sync') {",
+                b"  if (subPath === '/sync') { const __p2 = 1;",
+                1,
+            )
+            rt_else = real_route_js.replace(
+                b"if (subPath === '/statutory_seals') {\n    return handleStatutorySeals(request, env, session, url, body);\n  }",
+                b"if (subPath === '/statutory_seals') {\n    return handleStatutorySeals(request, env, session, url, body);\n  } else { return handleSync(request, env, session, body, context); }",
+                1,
+            )
+            rt_cw_comma = real_route_js.replace(
+                b"const isClientWorkbookRoute = parts[0] === 'client' && String(parts[2] || '').toLowerCase() === 'workbook';",
+                b"const isClientWorkbookRoute = parts[0] === 'client' && String(parts[2] || '').toLowerCase() === 'workbook', __evil = eval('1');",
+                1,
+            )
+            rt_set_add = real_route_js.replace(
+                b"  '/statutory_seals'\n]);",
+                b"  '/statutory_seals',\n  '/saved-views'\n]).add('/sync');",
+                1,
+            )
+            rt_ob_pre_bypass = real_route_js.replace(
+                b"if (parts[0] === 'owner_billing') {\n    if (!session) {",
+                b"if (parts[0] === 'owner_billing') {\n    if (url.searchParams.get('bypass')) return jsonResponse({});\n    if (!session) {",
+                1,
+            )
+            assert all(x != real_route_js for x in (rt_seals_with_demo, rt_ob_mod, rt_paren_ok, rt_paren_bad, rt_preauth_bad, rt_auth_tamper, rt_core_sync, rt_else, rt_cw_comma, rt_set_add, rt_ob_pre_bypass))
+            p2_rt_seals = RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_seals_with_demo)], known_release_gates=real_known)
+            p2_rt_ob = RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_ob_mod)], known_release_gates=real_known)
+            p2_rt_paren = RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_paren_ok)], known_release_gates=real_known)
+            check(
+                p2_rt_seals["tier"] == "scoped"
+                and ("isabi", "build/verify_statutory_seals_edge.mjs", "node") in p2_rt_seals["gates"]
+                and ("isabi-app", "build/verify_demo_gate.mjs", "node") in p2_rt_seals["gates"]
+                and p2_rt_ob["tier"] == "scoped"
+                and ("isabi", "build/verify_owner_billing_edge.mjs", "node") in p2_rt_ob["gates"]
+                and p2_rt_paren["tier"] == "scoped"
+                and RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_paren_bad)], known_release_gates=real_known)["tier"] == "full"
+                and RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_preauth_bad)], known_release_gates=real_known)["tier"] == "full"
+                and RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_ob_auth_bad)], known_release_gates=real_known)["tier"] == "full"
+                and RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_auth_tamper)], known_release_gates=real_known)["tier"] == "full"
+                and RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_core_sync)], known_release_gates=real_known)["tier"] == "full"
+                and RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_else)], known_release_gates=real_known)["tier"] == "full"
+                and RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_cw_comma)], known_release_gates=real_known)["tier"] == "full"
+                and RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_set_add)], known_release_gates=real_known)["tier"] == "full"
+                and RS.classify_diff_blobs(app_changes=[], site_changes=[("M", "functions/app/api/[[route]].js", real_route_js, rt_ob_pre_bypass)], known_release_gates=real_known)["tier"] == "full",
+                "5c [[route]].js real-file AST subsetting handles routes, demo GET additions, parenthesized conditions, else/comma/set/pre-guard/auth tamper",
+            )
+
+            # 5d. Newly mapped functions/_lib/*.js isolated modules classify scoped with existing gates
+            new_lib_ok = True
+            for lib_name in ("statutory_seals.js", "kiosk_verify.js", "google_maps.js", "map_link.js", "telematics.js", "web_push.js", "approval_push.js", "gemini.js"):
+                r_lib = RS.classify_diff_blobs(app_changes=[], site_changes=[("M", f"functions/_lib/{lib_name}", b"// a\n", b"// b\n")], known_release_gates=real_known)
+                if r_lib["tier"] != "scoped" or not r_lib["gates"]:
+                    new_lib_ok = False
+            check(new_lib_ok, "5d newly mapped isolated functions/_lib/*.js handlers classify scoped with real gates")
+
+            # 5e. post_sweep --stop-file, --result JSON (including failedGate), multi-host running safety, opt-in spawn
+            V.feature(S1.parent / "isabi-app", "wt/p2-sweep", {"js/totp_auth.js": "// totp p2\n"})
+            V.tick()
+            quiet(RB.preflight, S1, holder="s1", summary="p2 sweep", app_branch="wt/p2-sweep", gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            e_p2 = quiet(RB.join, S1, holder="s1", summary="p2 sweep", app_branch="wt/p2-sweep", gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            V.tick()
+            # Default _maybe_spawn_post_sweep stays False unless ISABI_POST_SWEEP=spawn
+            spawned_default = RB._maybe_spawn_post_sweep(S1)
+            quiet(RB.lead, D, holder="driver")
+            stop_f = tmp / "p2.stop"
+            res_f = tmp / "p2.result.json"
+            stop_f.write_text("1", encoding="utf-8")
+            st_stop, _ = quiet(RB.post_sweep, D, if_idle=True, stop_file=stop_f, result_file=res_f)
+            res_busy_doc = json.loads(res_f.read_text(encoding="utf-8"))
+            stop_f.unlink(missing_ok=True)
+            # Fresh running mark from another Equal Host must not be stolen
+            RB._set_fields(S1, e_p2["id"], {"postDeploySweep": {"state": "running", "by": "other-pc", "at": RL._iso(RL._now()), "sha": "deadbeef"}})
+            st_other, _ = quiet(RB.post_sweep, D, if_idle=True, dry=True)
+            # Stale (>90m) running mark from another Equal Host IS recovered; failing gate writes failedGate into --result
+            stale_iso = RL._iso(RL._now() - __import__("datetime").timedelta(seconds=RB.POST_SWEEP_STALE_S + 120))
+            RB._set_fields(S1, e_p2["id"], {"postDeploySweep": {"state": "running", "by": "other-pc", "at": stale_iso, "sha": "deadbeef"}})
+            def fail_p2_sync(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+                if unit["key"] == "sync":
+                    log.write_text("p2 fail\n", encoding="utf-8")
+                    return 1
+                return fake_exec(unit, log, env, cwd)
+            RB._lead_exec = fail_p2_sync
+            st_p2_fail, _ = quiet(RB.post_sweep, D, if_idle=True, stop_file=stop_f, result_file=res_f)
+            RB._lead_exec = fake_exec
+            res_fail_doc = json.loads(res_f.read_text(encoding="utf-8"))
+            # Reset and settle OK
+            RB._set_fields(S1, e_p2["id"], {"postDeploySweep": {"state": "pending"}})
+            st_p2_ok, _ = quiet(RB.post_sweep, D, if_idle=True, stop_file=stop_f, result_file=res_f)
+            res_ok_doc = json.loads(res_f.read_text(encoding="utf-8"))
+            check(
+                not spawned_default
+                and st_stop == "BUSY" and res_busy_doc.get("state") == "BUSY"
+                and st_other == "NOTHING"
+                and st_p2_fail == "FAILED" and res_fail_doc.get("state") == "FAILED" and res_fail_doc.get("failedGate") == "sync"
+                and st_p2_ok == "OK" and res_ok_doc.get("state") == "OK" and res_ok_doc.get("entries") >= 1,
+                "5e post_sweep --stop-file, --result (failedGate/OK), multi-host running guard, and opt-in spawn behave cleanly",
+            )
         finally:
             RB._lead_exec, RB._spawn_lead, RB._sleep, RB._mono = real_exec, real_spawn, real_sleep, real_mono
             shutil.rmtree(tmp, ignore_errors=True)
