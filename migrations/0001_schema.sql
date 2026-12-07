@@ -923,6 +923,23 @@ CREATE INDEX IF NOT EXISTS idx_client_payments_invoice ON client_payments (invoi
 CREATE INDEX IF NOT EXISTS idx_client_payments_status ON client_payments (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_client_payments_rail_ext ON client_payments (rail, external_id);
 
+CREATE TABLE IF NOT EXISTS client_payment_events (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL,
+  payment_id TEXT NOT NULL DEFAULT '',
+  event_type TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT 'client',
+  rail TEXT NOT NULL DEFAULT '',
+  device_class TEXT NOT NULL DEFAULT '',
+  ip_hash TEXT NOT NULL DEFAULT '',
+  lang TEXT NOT NULL DEFAULT 'en',
+  dedupe_key TEXT DEFAULT NULL UNIQUE,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_client_payment_events_inv ON client_payment_events (invoice_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_payment_events_type ON client_payment_events (event_type, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS client_workbooks (
   tenant_slug TEXT PRIMARY KEY,
   file_name TEXT NOT NULL DEFAULT '',

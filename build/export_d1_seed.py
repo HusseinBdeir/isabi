@@ -97,6 +97,7 @@ EDGE_RUNTIME_TABLES = {
     "client_store_pins",
     "client_invoices",
     "client_payments",
+    "client_payment_events",
     "client_workbooks",
 }
 
