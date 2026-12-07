@@ -1350,7 +1350,10 @@ def sync_r2_client_tenant_seeds(
     *,
     force_r2_seeds: bool = False,
 ) -> int:
-    """Upload isolated private client tenant seeds (`data/clients/<slug>_seed.json`) to R2 & register in D1 `client_tenants`."""
+    """Upload isolated private client tenant seeds (`data/clients/<slug>_seed.json`) to R2 & register in D1 `client_tenants`.
+
+    A tenant may also carry an on-demand detail document (`data/clients/<slug>_detail.json`); it is uploaded
+    beside the seed as `clients/<slug>/detail.json` and its hash is recorded in `client_tenants.meta_json`."""
     root = repo_dir or ISABI_ROOT
     app_js_dir = _resolve_app_js_dir(root)
     clients_dir = app_js_dir.parent / "data" / "clients"
@@ -1364,11 +1367,13 @@ def sync_r2_client_tenant_seeds(
     slug_re = re.compile(r"^[a-z0-9][a-z0-9_-]{1,39}$")
     meta = load_edge_meta()
     client_shas = dict(meta.get("r2_client_seed_shas") or {})
+    detail_shas = dict(meta.get("r2_client_detail_shas") or {})
     d1_client_shas: dict[str, str] = {}
+    d1_detail_shas: dict[str, str] = {}
     q_sql = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".sql", encoding="utf-8", delete=False) as qf:
-            qf.write("SELECT tenant_slug, sha256 FROM client_tenants;\n")
+            qf.write("SELECT tenant_slug, sha256, meta_json FROM client_tenants;\n")
             q_sql = qf.name
         q_res = run_wrangler(["d1", "execute", "isabi-ledger", "--remote", f"--file={q_sql}", "--json"], env, check=False, retry=True)
         if q_res.returncode == 0 and (q_res.stdout or "").strip():
@@ -1381,8 +1386,15 @@ def sync_r2_client_tenant_seeds(
             for row in rows:
                 if isinstance(row, dict) and row.get("tenant_slug"):
                     d1_client_shas[str(row["tenant_slug"]).strip().lower()] = str(row.get("sha256") or "").strip()
+                    try:
+                        row_meta = json.loads(str(row.get("meta_json") or "{}"))
+                    except Exception:
+                        row_meta = {}
+                    if isinstance(row_meta, dict) and row_meta.get("detailSha"):
+                        d1_detail_shas[str(row["tenant_slug"]).strip().lower()] = str(row_meta["detailSha"]).strip()
     except Exception:
         d1_client_shas = {}
+        d1_detail_shas = {}
     finally:
         if q_sql:
             try:
@@ -1414,11 +1426,42 @@ def sync_r2_client_tenant_seeds(
         vkey = f"clients/{slug}/seed.{sha10}.json"
         lkey = f"clients/{slug}/seed.json"
 
+        detail_src = clients_dir / f"{slug}_detail.json"
+        detail_sha = ""
+        detail_lkey = f"clients/{slug}/detail.json"
+        if detail_src.is_file():
+            try:
+                detail_doc = json.loads(detail_src.read_text(encoding="utf-8"))
+            except Exception as exc:
+                print(f"ERROR: Could not parse client detail document `{detail_src}`: {exc}", file=sys.stderr)
+                raise SystemExit(2) from exc
+            if (
+                not isinstance(detail_doc, dict)
+                or detail_doc.get("accountType") != "client"
+                or detail_doc.get("docType") != "detail"
+                or str(detail_doc.get("tenantSlug") or "").strip().lower() != slug
+                or detail_doc.get("isolatedFromOwnerApp") is not True
+            ):
+                print(f"ERROR: Client detail document `{detail_src}` failed strict isolation schema check.", file=sys.stderr)
+                raise SystemExit(2)
+            detail_sha = file_sha256(detail_src)
+
         need_r2 = bool(force_r2_seeds or client_shas.get(slug) != sha)
         need_d1 = bool(force_r2_seeds or d1_client_shas.get(slug) != sha)
-        if not need_r2 and not need_d1:
+        need_detail = bool(detail_sha) and bool(
+            force_r2_seeds or detail_shas.get(slug) != detail_sha or d1_detail_shas.get(slug) != detail_sha
+        )
+        if need_detail:
+            need_d1 = True  # meta_json records the detail hash
+        if not need_r2 and not need_d1 and not need_detail:
             print(f"R2 private client seed `{lkey}` & D1 registration unchanged (0 uploads).")
             continue
+
+        if need_detail:
+            detail_vkey = f"clients/{slug}/detail.{detail_sha[:10]}.json"
+            print(f"Uploading private client detail document `{detail_vkey}` & `{detail_lkey}` ({detail_src.stat().st_size:,} B) to `isabi-vault`...")
+            _put_r2_seed_file(env, detail_vkey, detail_src)
+            _put_r2_seed_file(env, detail_lkey, detail_src)
 
         if need_r2:
             print(f"Uploading private client tenant seed `{vkey}` & `{lkey}` ({src.stat().st_size:,} B) to `isabi-vault`...")
@@ -1432,6 +1475,7 @@ def sync_r2_client_tenant_seeds(
                     "routePrefix": str(doc.get("routePrefix") or "/app/client/"),
                     "entitiesCount": len(doc.get("entities") or []),
                     "storesCount": len(doc.get("stores") or []),
+                    **({"detailKey": detail_lkey, "detailSha": detail_sha} if detail_sha else {}),
                 },
                 ensure_ascii=False,
             )
@@ -1458,6 +1502,9 @@ def sync_r2_client_tenant_seeds(
                         pass
         client_shas[slug] = sha
         meta["r2_client_seed_shas"] = client_shas
+        if detail_sha:
+            detail_shas[slug] = detail_sha
+            meta["r2_client_detail_shas"] = detail_shas
         save_edge_meta(meta)
         synced += 1
 

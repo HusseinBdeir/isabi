@@ -116,6 +116,12 @@ class MemoryR2 {
       async json() { return JSON.parse(item.body); },
     };
   }
+  async head(key) {
+    const item = this.map.get(key);
+    if (!item) return null;
+    this.headCalls = (this.headCalls || 0) + 1;
+    return { key, etag: item.etag, httpEtag: item.etag };
+  }
   async delete(key) {
     this.map.delete(key);
   }
@@ -1530,6 +1536,156 @@ check(
     && xlsxPyOk,
   'Multi-tab .xlsx upload (skipping ReadMe), negative-fee reversal with blank net_payout (0 gap), & Edge/server.py .xlsx parity pass',
   JSON.stringify({ st: xlsxAggDry.status, sh: xlsxAggDry.json?.selectedSheet, xlsxSum, cSt: xlsxAggCommit.status, xlsxPyOk })
+);
+
+// On-demand detail document (GET /client/:tenantSlug/snapshot/detail) & baseline reference tables
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_a_dadm', 'tenant_alpha', 'Alpha Detail Admin', 'detail.admin@alpha.test', ?, 'Admin', '*', 'Active')`
+).run(pinHash);
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_a_dexec', 'tenant_alpha', 'Alpha Detail Exec', 'detail.exec@alpha.test', ?, 'Executive', 'alpha_north', 'Active')`
+).run(pinHash);
+// Each login uses its own client address so the per-address login rate limit exercised above does not apply
+const dAdmLogin = await callApi('client/tenant_alpha/auth/login', { method: 'POST', body: { email: 'detail.admin@alpha.test', pin: '4321' }, headers: { 'CF-Connecting-IP': '10.60.0.1' } });
+const dExecLogin = await callApi('client/tenant_alpha/auth/login', { method: 'POST', body: { email: 'detail.exec@alpha.test', pin: '4321' }, headers: { 'CF-Connecting-IP': '10.60.0.2' } });
+const dBetaLogin = await callApi('client/tenant_beta/auth/login', { method: 'POST', body: { email: 'admin@beta.test', pin: '4321' }, headers: { 'CF-Connecting-IP': '10.60.0.3' } });
+const dAdmCk = extractCookie(dAdmLogin.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const dExecCk = extractCookie(dExecLogin.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const dBetaCk = extractCookie(dBetaLogin.headers.get('Set-Cookie'), 'isabi_client_sess_');
+const dAdmHdr = { Cookie: `${dAdmCk.name}=${dAdmCk.value}` };
+const dExecHdr = { Cookie: `${dExecCk.name}=${dExecCk.value}` };
+
+const detailMissing = await callApi('client/tenant_alpha/snapshot/detail', { headers: dAdmHdr });
+check(dAdmLogin.status === 200 && dExecLogin.status === 200 && detailMissing.status === 404,
+  'GET /snapshot/detail answers 404 while the tenant has no detail document',
+  `login=${dAdmLogin.status}/${dExecLogin.status}, detail=${detailMissing.status}`);
+
+const alphaDetailDoc = {
+  schemaVersion: 1,
+  docType: 'detail',
+  accountType: 'client',
+  tenantSlug: 'tenant_alpha',
+  isolatedFromOwnerApp: true,
+  lineValueOrder: 'actual,budget,last_year',
+  lineCatalog: [
+    { entity_key: 'alpha_north', key: 'staff_meals', parent: 'total_staff_cost' },
+    { entity_key: 'alpha_south', key: 'staff_meals', parent: 'total_staff_cost' },
+  ],
+  storeLineMonthly: [
+    { entity_key: 'alpha_north', currency: 'ALP', period: '2026-09', site_id: 'tenant_alpha_s1', lines: { sales: [1000, 900, 800] } },
+    { entity_key: 'alpha_south', currency: 'BET', period: '2026-09', site_id: 'tenant_alpha_s2', lines: { sales: [2000, null, null] } },
+  ],
+  accountLinesMonthly: [
+    { entity_key: 'alpha_south', currency: 'BET', period: '2026-09', accounts: [{ code: '400001', name: 'Sales', line: 'sales', by_cc: { south: 2000 } }] },
+  ],
+};
+await r2.put('clients/tenant_alpha/detail.json', JSON.stringify(alphaDetailDoc));
+const detailAdm = await callApi('client/tenant_alpha/snapshot/detail', { headers: dAdmHdr });
+const r2GetSpy = { n: 0 };
+const r2GetOrig = r2.get.bind(r2);
+r2.get = async (key) => { if (String(key).endsWith('/detail.json')) r2GetSpy.n += 1; return r2GetOrig(key); };
+const detailAdm304 = await callApi('client/tenant_alpha/snapshot/detail', { headers: { ...dAdmHdr, 'If-None-Match': detailAdm.headers.get('ETag') || '' } });
+const detailGetsOn304 = r2GetSpy.n;
+r2.get = r2GetOrig;
+const detailStale304 = await callApi('client/tenant_alpha/snapshot/detail', { headers: { ...dAdmHdr, 'If-None-Match': '"cd1-0000000000000000-0000000000"' } });
+check(
+  detailAdm.status === 200
+    && detailAdm.json?.detail?.storeLineMonthly?.length === 2
+    && detailAdm.json?.detail?.accountLinesMonthly?.length === 1
+    && detailAdm.json?.workbookActive === false
+    && /^"cd1-[0-9a-f]{16}-[0-9a-f]{10}"$/.test(detailAdm.headers.get('ETag') || '')
+    && detailAdm.headers.get('Cache-Control') === 'private, no-store'
+    && detailAdm304.status === 304 && detailAdm304.text === ''
+    && detailGetsOn304 === 0
+    && detailStale304.status === 200 && detailStale304.headers.get('ETag') === detailAdm.headers.get('ETag'),
+  'GET /snapshot/detail returns the whole detail document to an all-entity Admin with a private no-store ETag; a 304 is answered from the object stamp without downloading the document',
+  `status=${detailAdm.status}, rows=${detailAdm.json?.detail?.storeLineMonthly?.length}, etag=${detailAdm.headers.get('ETag')}, 304=${detailAdm304.status}`
+);
+const detailExec = await callApi('client/tenant_alpha/snapshot/detail', { headers: dExecHdr });
+const execLines = detailExec.json?.detail?.storeLineMonthly || [];
+check(
+  detailExec.status === 200
+    && execLines.length === 1 && execLines[0].entity_key === 'alpha_north'
+    && (detailExec.json?.detail?.accountLinesMonthly || []).length === 0
+    && (detailExec.json?.detail?.lineCatalog || []).every(c => c.entity_key === 'alpha_north')
+    && detailExec.json?.detail?.lineValueOrder === 'actual,budget,last_year'
+    && !detailExec.text.includes('alpha_south') && !detailExec.text.includes('tenant_alpha_s2')
+    && detailExec.headers.get('ETag') !== detailAdm.headers.get('ETag'),
+  'GET /snapshot/detail scopes every array to the seat entities (0 sibling-entity rows, own ETag)',
+  `status=${detailExec.status}, rows=${execLines.length}, leak=${detailExec.text.includes('alpha_south')}`
+);
+const detailAnon = await callApi('client/tenant_alpha/snapshot/detail');
+const detailDemo = await callApi('client/tenant_alpha/snapshot/detail', { headers: { ...dAdmHdr, 'X-ISABI-Demo': '1' } });
+const detailCross = await callApi('client/tenant_alpha/snapshot/detail', { headers: { Cookie: `${dBetaCk.name}=${dBetaCk.value}` } });
+const detailCrossGeneric = await callApi('client/tenant_alpha/snapshot/detail', { headers: { Cookie: `isabi_client_sess=${dBetaCk.value}` } });
+const detailStaff = await callApi('client/tenant_alpha/snapshot/detail', { headers: { Authorization: `Bearer ${STAFF_JWT}` } });
+const detailPost = await callApi('client/tenant_alpha/snapshot/detail', { method: 'POST', body: {}, headers: { ...dAdmHdr, Origin: 'https://isabisystems.com' } });
+check(
+  detailAnon.status === 401 && detailDemo.status === 401
+    && [401, 403].includes(detailCross.status) && [401, 403].includes(detailCrossGeneric.status)
+    && [401, 403].includes(detailStaff.status)
+    && detailPost.status !== 200 && !detailPost.json?.detail,
+  'GET /snapshot/detail fails closed for anonymous, Demo, cross-tenant and non-owner staff callers, and accepts GET only',
+  `anon=${detailAnon.status}, demo=${detailDemo.status}, cross=${detailCross.status}/${detailCrossGeneric.status}, staff=${detailStaff.status}, post=${detailPost.status}`
+);
+await r2.put('clients/tenant_alpha/detail.json', JSON.stringify({ ...alphaDetailDoc, tenantSlug: 'tenant_beta' }));
+const detailWrongTenant = await callApi('client/tenant_alpha/snapshot/detail', { headers: dAdmHdr });
+await r2.put('clients/tenant_alpha/detail.json', JSON.stringify({ ...alphaDetailDoc, docType: 'seed' }));
+const detailWrongType = await callApi('client/tenant_alpha/snapshot/detail', { headers: dAdmHdr });
+await r2.put('clients/tenant_alpha/detail.json', JSON.stringify({ ...alphaDetailDoc, isolatedFromOwnerApp: false }));
+const detailNotIsolated = await callApi('client/tenant_alpha/snapshot/detail', { headers: dAdmHdr });
+await r2.put('clients/tenant_alpha/detail.json', JSON.stringify(alphaDetailDoc));
+check(
+  detailWrongTenant.status === 404 && detailWrongType.status === 404 && detailNotIsolated.status === 404,
+  'GET /snapshot/detail refuses a document whose tenant, type or isolation marker does not match (404, no body leak)',
+  `tenant=${detailWrongTenant.status}, type=${detailWrongType.status}, isolated=${detailNotIsolated.status}`
+);
+
+// Baseline reference tables survive a workbook overlay saved before the baseline carried them
+const alphaBaseObj = await r2.get('clients/tenant_alpha/seed.json');
+const alphaBaseDoc = JSON.parse(await alphaBaseObj.text());
+const refRows = (extra) => [{ entity_key: 'alpha_north', ...extra }, { entity_key: 'alpha_south', ...extra }];
+alphaBaseDoc.diagnosticConfig = refRows({ sentinel_thresholds: { staff_cost_pct: { warning: 15.5, critical: 20 } } });
+alphaBaseDoc.sourceCoverage = refRows({ doc_key: 'pnl_2026', status: 'loaded', tie_out: { status: 'tied', notes: [] } });
+alphaBaseDoc.auditedStatements = refRows({ fiscal_year: 2025 });
+await r2.put('clients/tenant_alpha/seed.json', JSON.stringify(alphaBaseDoc));
+const staleOverlay = buildSyntheticSeed('tenant_alpha', 'alpha_north', 'alpha_south', 'ALP', 'BET');
+staleOverlay.monthlyStorePnl[0].sales = 4321;
+d1.db.prepare('DELETE FROM client_workbooks WHERE tenant_slug = ?').run('tenant_alpha');
+d1.db.prepare(
+  `INSERT INTO client_workbooks (tenant_slug, file_name, r2_snapshot_key, r2_xlsx_key, snapshot_json, sha256, row_counts_json, as_of, uploaded_by, uploaded_at)
+   VALUES ('tenant_alpha', 'stale.xlsx', '', '', ?, 'stale_overlay_sha', '{}', '2026-09-30', 'cu_a_dadm', ?)`
+).run(JSON.stringify(staleOverlay), new Date().toISOString());
+const overlayAdm = await callApi('client/tenant_alpha/snapshot', { headers: dAdmHdr });
+const overlayExec = await callApi('client/tenant_alpha/snapshot', { headers: dExecHdr });
+const overlayDetail = await callApi('client/tenant_alpha/snapshot/detail', { headers: dAdmHdr });
+check(
+  overlayAdm.status === 200
+    && overlayAdm.json?.workbook?.active === true
+    && (overlayAdm.json?.snapshot?.monthlyStorePnl || []).some(r => r.sales === 4321)
+    && (overlayAdm.json?.snapshot?.diagnosticConfig || []).length === 2
+    && (overlayAdm.json?.snapshot?.sourceCoverage || []).length === 2
+    && (overlayAdm.json?.snapshot?.auditedStatements || []).length === 2
+    && (overlayExec.json?.snapshot?.diagnosticConfig || []).length === 1
+    && (overlayExec.json?.snapshot?.diagnosticConfig || [])[0]?.entity_key === 'alpha_north'
+    && (overlayExec.json?.snapshot?.sourceCoverage || []).every(r => r.entity_key === 'alpha_north')
+    && overlayDetail.json?.workbookActive === true
+    && overlayDetail.headers.get('ETag') !== detailAdm.headers.get('ETag'),
+  'Workbook overlay keeps its own P&L rows while reference tables come from the baseline seed, scoped per seat; detail reports the overlay',
+  `active=${overlayAdm.json?.workbook?.active}, cfg=${(overlayAdm.json?.snapshot?.diagnosticConfig || []).length}/${(overlayExec.json?.snapshot?.diagnosticConfig || []).length}, wbActive=${overlayDetail.json?.workbookActive}`
+);
+d1.db.prepare('DELETE FROM client_workbooks WHERE tenant_slug = ?').run('tenant_alpha');
+const detailRouteSrc = fs.readFileSync(path.join(ROOT, 'functions', '_lib', 'client_portal.js'), 'utf8');
+const deploySrcDetail = fs.readFileSync(path.join(ROOT, 'build', 'deploy_cloudflare.py'), 'utf8');
+check(
+  /action === 'snapshot\/detail' && request\.method === 'GET'/.test(detailRouteSrc)
+    && detailRouteSrc.indexOf("action === 'snapshot/detail'") > detailRouteSrc.indexOf('const access = await extractAndVerifyClientAccess(request, env, tenantSlug, ownerSession);')
+    && /parsed\.docType !== 'detail'/.test(detailRouteSrc)
+    && deploySrcDetail.includes('clients/{slug}/detail.json')
+    && deploySrcDetail.includes('detail_doc.get("docType") != "detail"'),
+  'Detail route sits behind the client access check, validates the document type, and the deploy uploads the detail document with a strict isolation check'
 );
 
 console.log(`\nverify_client_portal_edge: ${passed} passed, ${failed} failed`);
