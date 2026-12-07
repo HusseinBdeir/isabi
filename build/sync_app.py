@@ -384,6 +384,8 @@ RELEASE_GATES = [
     ("isabi", "build/verify_ticket_rate_lock_edge.mjs", "node"),    # ticket rates come only from the agreement: a save never freezes a rate the stored row did not (overrides, manual flags)
     ("isabi", "build/verify_kept_copy_void.mjs", "node"),            # a kept pair's Excel copy sent back is taken only when the cloud's data shows the pair; held rows; save log
     ("isabi-app", "build/verify_kept_copy_local.py", "python"),      # the same three on the local server (server.py)
+    ("isabi-app", "build/verify_kept_copies_check.py", "python"),    # --check-kept-copies: a live kept entry without its Excel copy/lines fails; restore parity; read-only
+    ("isabi-app", "build/verify_sync_floor_row.mjs", "node"),        # Cloud Sync Floor row (Users & Security): floor sources, states, EN/AR/FR, 390px
     ("isabi", "build/verify_release_data_only.py", "python"),        # data-only release runs desktop suite against candidate bundle before commit
     ("isabi", "build/verify_speed_gate_wiring.py", "python"),        # the screen speed gate (SPEED_GATE below) runs on every sync
     ("isabi", "build/verify_sync_gate_retry.py", "python"),          # a gate that fails is run once more before it stops the sync; the speed gate never is
