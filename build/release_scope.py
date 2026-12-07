@@ -152,7 +152,1469 @@ _SITE_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("isabi", "build/verify_passkeys_edge.mjs", "node"),
         ("isabi-app", "build/verify_passkeys_e2e.mjs", "node"),
     ),
+    "functions/_lib/statutory_seals.js": (
+        ("isabi", "build/verify_statutory_seals_edge.mjs", "node"),
+        ("isabi-app", "build/verify_official_books_phase_c.mjs", "node"),
+        ("isabi", "build/verify_deploy_preflight.py", "python"),
+    ),
+    "functions/_lib/kiosk_verify.js": (
+        ("isabi", "build/verify_kiosk_cloud.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"),
+        ("isabi", "build/verify_att_capture_edge.mjs", "node"),
+        ("isabi", "build/verify_deploy_preflight.py", "python"),
+    ),
+    "functions/_lib/google_maps.js": (
+        ("isabi", "build/verify_google_maps_edge.mjs", "node"),
+        ("isabi-app", "build/verify_gmaps_local.py", "python"),
+        ("isabi", "build/verify_deploy_preflight.py", "python"),
+    ),
+    "functions/_lib/map_link.js": (
+        ("isabi", "build/verify_google_maps_edge.mjs", "node"),
+        ("isabi-app", "build/verify_gmaps_local.py", "python"),
+        ("isabi", "build/verify_deploy_preflight.py", "python"),
+    ),
+    "functions/_lib/telematics.js": (
+        ("isabi", "build/verify_telematics_edge_cache.mjs", "node"),
+        ("isabi-app", "build/verify_telematics.mjs", "node"),
+        ("isabi", "build/verify_deploy_preflight.py", "python"),
+    ),
+    "functions/_lib/web_push.js": (
+        ("isabi", "build/verify_web_push_unit.mjs", "node"),
+        ("isabi-app", "build/verify_step_up_auth.mjs", "node"),
+        ("isabi", "build/verify_deploy_preflight.py", "python"),
+    ),
+    "functions/_lib/approval_push.js": (
+        ("isabi", "build/verify_web_push_unit.mjs", "node"),
+        ("isabi-app", "build/verify_step_up_auth.mjs", "node"),
+        ("isabi", "build/verify_deploy_preflight.py", "python"),
+    ),
+    "functions/_lib/gemini.js": (
+        ("isabi", "build/verify_gemini_tier_routing.mjs", "node"),
+        ("isabi", "build/verify_seat_ai_mask_edge.mjs", "node"),
+        ("isabi", "build/verify_deploy_preflight.py", "python"),
+    ),
 }
+
+
+# -------------------------------------------------------------------------------------- Phase 2 JS AST Symbol Subsetting
+
+_JS_TOK_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r"|/\*"
+    r"|\'(?:[^\'\\\n]|\\.)*\'"
+    r'|"(?:[^"\\\n]|\\.)*"'
+    r"|[\'\"`]"
+    r"|\?\.|\+\+|--|=>|===|!==|==|!=|<=|>=|\|\||&&|\?\?"
+    r"|[A-Za-z_$][A-Za-z0-9_$]*"
+    r"|[0-9][0-9A-Za-z_.]*"
+    r"|[(){}\[\];,?:=!/&|<>+%^*~.-]"
+)
+_JS_TPL_RE = re.compile(r"(?:[^`\\$]|\\.|\$(?!\{))*(`|\$\{)")
+_JS_RX_RE = re.compile(r"(?:[^/\\\n\[]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/[A-Za-z]*")
+_KW_EXPR_BEFORE_REGEX = frozenset({
+    "return", "throw", "case", "delete", "void", "typeof", "instanceof", "in", "of", "new", "yield", "await", "else", "do",
+})
+_OBJ_BRACE_PREV = frozenset({
+    "(", "[", ",", ":", "?", "=", "==", "===", "!=", "!==", "<", "<=", ">", ">=",
+    "+", "-", "*", "/", "%", "!", "~", "&", "|", "^", "&&", "||", "??",
+})
+_ASI_END_KINDS = frozenset({"ID", "PROP", "NUM", "STR", "TPL", "TPL_TAIL", "RX", ")", "]", "}", "++", "--"})
+_ASI_CONT_KW = frozenset({"in", "of", "instanceof", "as", "from", "else", "catch", "finally", "while"})
+_ASI_PREFIX_KW = frozenset({"return", "throw", "break", "continue", "yield", "await", "typeof", "void", "delete", "new", "export", "default", "else", "do", "case", "async", "const", "let", "var"})
+_DECL_STARTERS = frozenset({"export", "import", "function", "class", "const", "let", "var"})
+
+_PREFLIGHT_GATE = ("isabi", "build/verify_deploy_preflight.py", "python")
+_BUILD_TICKET_GATE = ("isabi", "build/verify_build_ticket.mjs", "node")
+
+_TRADING_GATES: tuple[tuple[str, str, str], ...] = (
+    ("isabi-app", "build/verify_trading_phase2.mjs", "node"),
+    ("isabi-app", "build/verify_trading_phase3.mjs", "node"),
+    ("isabi-app", "build/verify_trading_ui_phase1.mjs", "node"),
+    ("isabi-app", "build/verify_trading_ui_phase2.mjs", "node"),
+    ("isabi-app", "build/verify_trading_ui_phase3.mjs", "node"),
+    ("isabi-app", "build/verify_trading_packing_scan.mjs", "node"),
+    ("isabi-app", "build/verify_trading_import_vat_landed.mjs", "node"),
+)
+
+_ROUTE_API_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "parts:client": _CLIENT_PORTAL_GATES,
+    "isClientWorkbookRoute": _CLIENT_PORTAL_GATES,
+    "parts:owner_billing": _OWNER_BILLING_GATES,
+    "/auth/totp": (
+        ("isabi", "build/verify_totp_edge.mjs", "node"),
+        ("isabi-app", "build/verify_totp_e2e.mjs", "node"),
+        ("isabi-app", "build/verify_step_up_auth.mjs", "node"),
+    ),
+    "/auth/passkeys": (
+        ("isabi", "build/verify_passkeys_edge.mjs", "node"),
+        ("isabi-app", "build/verify_passkeys_e2e.mjs", "node"),
+        ("isabi-app", "build/verify_step_up_auth.mjs", "node"),
+    ),
+    "/phone-scan": (
+        ("isabi", "build/verify_hr_phone_edge.mjs", "node"),
+        ("isabi", "build/verify_id_renewal_edge.mjs", "node"),
+    ),
+    "/kiosk/verify": (
+        ("isabi", "build/verify_kiosk_cloud.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"),
+        ("isabi", "build/verify_att_capture_edge.mjs", "node"),
+    ),
+    "/kiosk/punches": (
+        ("isabi", "build/verify_kiosk_cloud.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"),
+        ("isabi", "build/verify_att_capture_edge.mjs", "node"),
+    ),
+    "/kiosk/pos-voids": (
+        ("isabi", "build/verify_kiosk_cloud.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"),
+        ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"),
+        ("isabi", "build/verify_att_capture_edge.mjs", "node"),
+    ),
+    "/kiosk_optical_diag": (
+        ("isabi", "build/verify_kiosk_optical_diag_edge.mjs", "node"),
+        ("isabi-app", "build/verify_kiosk_optical_and_bio_sync.mjs", "node"),
+    ),
+    "parts:map-tiles": (
+        ("isabi", "build/verify_google_maps_edge.mjs", "node"),
+        ("isabi-app", "build/verify_gmaps_local.py", "python"),
+    ),
+    "/map-places": (
+        ("isabi", "build/verify_google_maps_edge.mjs", "node"),
+        ("isabi-app", "build/verify_gmaps_local.py", "python"),
+    ),
+    "/map-route": (
+        ("isabi", "build/verify_google_maps_edge.mjs", "node"),
+        ("isabi-app", "build/verify_gmaps_local.py", "python"),
+    ),
+    "/map-usage": (
+        ("isabi", "build/verify_google_maps_edge.mjs", "node"),
+        ("isabi-app", "build/verify_gmaps_local.py", "python"),
+    ),
+    "/resolve-map-link": (
+        ("isabi", "build/verify_google_maps_edge.mjs", "node"),
+        ("isabi-app", "build/verify_gmaps_local.py", "python"),
+    ),
+    "/geo/audit": (
+        ("isabi", "build/verify_geo_audit_gate_dwell_edge.mjs", "node"),
+        ("isabi", "build/verify_map_controls_edge.mjs", "node"),
+    ),
+    "/geo/gate-suggestions": (
+        ("isabi", "build/verify_geo_audit_gate_dwell_edge.mjs", "node"),
+        ("isabi", "build/verify_map_controls_edge.mjs", "node"),
+    ),
+    "/geo_config": (
+        ("isabi", "build/verify_geo_audit_gate_dwell_edge.mjs", "node"),
+        ("isabi", "build/verify_map_controls_edge.mjs", "node"),
+    ),
+    "/statutory_seals": (
+        ("isabi", "build/verify_statutory_seals_edge.mjs", "node"),
+        ("isabi-app", "build/verify_official_books_phase_c.mjs", "node"),
+    ),
+    "/device_unsent": (("isabi", "build/verify_device_unsent.mjs", "node"),),
+    "/row_store": (
+        ("isabi", "build/verify_row_store_edge.mjs", "node"),
+        ("isabi", "build/verify_row_store_tools.py", "python"),
+        ("isabi-app", "build/verify_sync_health_notice.mjs", "node"),
+    ),
+    "/cashflow_behind": (
+        ("isabi-app", "build/verify_source_behind.py", "python"),
+        ("isabi-app", "build/verify_changed_entries_notice.mjs", "node"),
+    ),
+    "/source_behind": (
+        ("isabi-app", "build/verify_source_behind.py", "python"),
+        ("isabi-app", "build/verify_changed_entries_notice.mjs", "node"),
+    ),
+    "/changed_entries": (
+        ("isabi-app", "build/verify_source_behind.py", "python"),
+        ("isabi-app", "build/verify_changed_entries_notice.mjs", "node"),
+    ),
+    "parts:push": (
+        ("isabi", "build/verify_web_push_unit.mjs", "node"),
+        ("isabi-app", "build/verify_step_up_auth.mjs", "node"),
+    ),
+    "/day-close-push": (
+        ("isabi", "build/verify_web_push_unit.mjs", "node"),
+        ("isabi-app", "build/verify_step_up_auth.mjs", "node"),
+    ),
+    "/push/config": (
+        ("isabi", "build/verify_web_push_unit.mjs", "node"),
+        ("isabi-app", "build/verify_step_up_auth.mjs", "node"),
+    ),
+    "/saved-views": (
+        ("isabi-app", "build/verify_void_btn_ui.mjs", "node"),
+        ("isabi-app", "build/verify_form_craft.mjs", "node"),
+    ),
+    "/auth/verify-override": (("isabi-app", "build/verify_step_up_auth.mjs", "node"),),
+    "/auth/override-requests": (("isabi-app", "build/verify_step_up_auth.mjs", "node"),),
+    "/telematics": (
+        ("isabi", "build/verify_telematics_edge_cache.mjs", "node"),
+        ("isabi-app", "build/verify_telematics.mjs", "node"),
+    ),
+    "/ask": (
+        ("isabi", "build/verify_gemini_tier_routing.mjs", "node"),
+        ("isabi", "build/verify_seat_ai_mask_edge.mjs", "node"),
+    ),
+    "/tts": (
+        ("isabi", "build/verify_gemini_tier_routing.mjs", "node"),
+        ("isabi", "build/verify_seat_ai_mask_edge.mjs", "node"),
+    ),
+    "/smart-scan": (
+        ("isabi", "build/verify_gemini_tier_routing.mjs", "node"),
+        ("isabi", "build/verify_seat_ai_mask_edge.mjs", "node"),
+    ),
+    "/ai-edge": (
+        ("isabi", "build/verify_gemini_tier_routing.mjs", "node"),
+        ("isabi", "build/verify_seat_ai_mask_edge.mjs", "node"),
+    ),
+}
+
+_KNOWN_ROUTE_LIB_MODS = frozenset({
+    "../../_lib/d1_store.js",
+    "../../_lib/gemini.js",
+    "../../_lib/google_maps.js",
+    "../../_lib/telematics.js",
+    "../../_lib/kiosk_verify.js",
+    "../../_lib/map_link.js",
+    "../../_lib/web_push.js",
+    "../../_lib/approval_push.js",
+    "../../_lib/webauthn.js",
+    "../../_lib/totp.js",
+    "../../_lib/statutory_seals.js",
+    "../../_lib/client_portal.js",
+    "../../_lib/owner_billing.js",
+    "../../_lib/security.js",
+})
+
+_D1_CORE_DENY_SYMBOLS = frozenset({
+    "ALLOWED_TABLES",
+    "USER_WRITABLE_TABLES",
+    "UNIVERSAL_UNIQUE_TABLES",
+    "GLOBAL_RATE_TABLES",
+    "handleSync",
+    "handleRecordsGet",
+    "handleRecordsPost",
+    "handleIndustryDomainStore",
+    "handleKvDoc",
+    "handleAuthLogin",
+    "handleAuthLogout",
+    "handleAuthMe",
+    "handleUsersGet",
+    "handleUsersPost",
+    "handleStatus",
+    "mirrorStoreDeltaToD1Tables",
+    "enforceSyncRlsOnStoreDoc",
+    "enforceSyncRoleWriteLocks",
+    "enforceSyncVoidActors",
+    "enforceSyncVoidReasonAndTwinGuards",
+    "scopeStoreDocForSession",
+    "expandDeltaMfgPatch",
+    "reconcileTruncatedAndRetiredCustomRecords",
+    "readEdgeKvDoc",
+    "writeEdgeKvDoc",
+    "writeKvDocAsDocument",
+    "prepareUpsertTableRecordStmt",
+    "upsertTableRecord",
+})
+
+_D1_SYMBOL_RULES: tuple[tuple[str, re.Pattern[str], tuple[tuple[str, str, str], ...]], ...] = (
+    (
+        "min_shell",
+        re.compile(r"^(?:MIN_SYNC_SHELL_VER|compareShellVer|effectiveMinSyncShellVer|checkRequestShellVer|holdMinShellVer|capMinShellVerForRead)$"),
+        _MIN_SHELL_GATES + (("isabi", "build/verify_legacy_id_hits.mjs", "node"),),
+    ),
+    (
+        "device_unsent",
+        re.compile(r"^(?:DEVICE_UNSENT_[A-Z0-9_]+|.*DeviceUnsent.*|handleDeviceUnsent)$"),
+        (("isabi", "build/verify_device_unsent.mjs", "node"),),
+    ),
+    (
+        "kiosk_optical_diag",
+        re.compile(r"^(?:.*KioskOptical.*|clampOptical.*|handleKioskOpticalDiag)$"),
+        (
+            ("isabi", "build/verify_kiosk_optical_diag_edge.mjs", "node"),
+            ("isabi-app", "build/verify_kiosk_optical_and_bio_sync.mjs", "node"),
+        ),
+    ),
+    (
+        "phone_id_renewal",
+        re.compile(r"^(?:ID_RENEWAL_[A-Z0-9_]+|.*IdRenewal.*|purgePhoneScanR2Pages|sanitizePhoneIdExtracted|verifyAndIncrementPhoneIdScan|handlePhoneScan|buildSafeRawBlobHeaders|canSessionAccessHrIds)$"),
+        (
+            ("isabi", "build/verify_hr_phone_edge.mjs", "node"),
+            ("isabi", "build/verify_id_renewal_edge.mjs", "node"),
+        ),
+    ),
+    (
+        "owner_notices_row_store",
+        re.compile(r"^(?:OWNER_NOTICE_DOCS|isOwnerNoticeDoc|handleCashflowBehind|readRowStoreHealth|restoreDocumentMaster|handleRowStore)$"),
+        (
+            ("isabi-app", "build/verify_source_behind.py", "python"),
+            ("isabi-app", "build/verify_changed_entries_notice.mjs", "node"),
+            ("isabi", "build/verify_row_store_edge.mjs", "node"),
+            ("isabi", "build/verify_row_store_tools.py", "python"),
+            ("isabi-app", "build/verify_sync_health_notice.mjs", "node"),
+        ),
+    ),
+    (
+        "unchanged_poll",
+        re.compile(r"^(?:MFG_UNCHANGED_KEY_[A-Z0-9_]+|mfgUnchanged.*|unchangedKey.*|answerMfgUnchanged|issueMfgUnchangedKey|noteUnchangedKeyMiss)$"),
+        (
+            ("isabi", "build/verify_sync_unchanged_edge.mjs", "node"),
+            ("isabi", "build/verify_row_sync_edge.mjs", "node"),
+            ("isabi-app", "build/verify_row_sync_e2e.mjs", "node"),
+        ),
+    ),
+    (
+        "geo_audit_gates",
+        re.compile(r"^(?:geoStorePrefixForInd|haversineMetersEdge|extractEffectivePinCoords|firstGeoCompanyHint|parseGeoKmNumEdge|ensureGeoAuditSchema|ensureGeoGateSuggestionsSchema|recordGeoAuditEvent|detectRecordGeoAuditEvent|auditGeoConfigDiff|auditSyncGeoMutations|handleGeoAuditGet|publicGateSuggestion|findExistingSiteCoordsEdge|upsertGeoConfigWithCas|buildGeoConfigCasBatchStmt|promoteGatePinEdge|patchPromotedMfgStoreEdge|handleGeoGateSuggestions|scopeGeoConfigForSession|resolveGeoWriteAccess)$"),
+        (
+            ("isabi", "build/verify_geo_audit_gate_dwell_edge.mjs", "node"),
+            ("isabi", "build/verify_map_controls_edge.mjs", "node"),
+        ),
+    ),
+    (
+        "saved_views_overrides",
+        re.compile(r"^(?:ensureSavedViewsSchema|publicSavedView|handleSavedViews|ensureOverrideAuditSchema|canUserRowAuthorizeOverride|shareAnyAllowedCompany|handleVerifyOverride|ensureOverrideRequestsSchema|overrideScopeAllows|isEligibleOverrideApprover|effectiveOverrideStatus|publicOverrideRequest|dispatchOverridePush|sweepExpiredOverrideRequests|handleOverrideRequests)$"),
+        (
+            ("isabi-app", "build/verify_step_up_auth.mjs", "node"),
+            ("isabi", "build/verify_web_push_unit.mjs", "node"),
+            ("isabi-app", "build/verify_void_btn_ui.mjs", "node"),
+            ("isabi-app", "build/verify_form_craft.mjs", "node"),
+        ),
+    ),
+    (
+        "schedules_perks_rules",
+        re.compile(r"^(?:resolveCanWriteWorkSchedules|staffRuleKeyCompanyMismatch|mergeCompanyPolicyDefaultEntry|wsSortReorderDecision|sessionHasPayrollDollars|keepGroupPerkPayFields|perkPostingWellFormed|guardIncomingPerkPostings|mergePerkPostings|mergeWorkSchedulesDocs|checkWorkScheduleMinFloors)$"),
+        (
+            ("isabi", "build/verify_staff_rule_keys.mjs", "node"),
+            ("isabi", "build/verify_perk_pay_edge.mjs", "node"),
+            ("isabi-app", "build/verify_perk_values.mjs", "node"),
+            ("isabi-app", "build/verify_perk_pay_local.py", "python"),
+            ("isabi", "build/verify_daytime_shift_edge.mjs", "node"),
+            ("isabi", "build/verify_att_capture_edge.mjs", "node"),
+            ("isabi-app", "build/verify_att_capture_local.py", "python"),
+        ),
+    ),
+    (
+        "trading_edge_rbac",
+        re.compile(r"^(?:canManageTrd|canMarkTrd|canEditTrd|isTrd|isPureTrd|redactTrd|preserveTrd|canManageCatalogMedia|validateCatalogMedia)[A-Za-z0-9_]*$"),
+        _TRADING_GATES,
+    ),
+    (
+        "seed_fetch",
+        re.compile(r"^handleSeedGet$"),
+        (
+            ("isabi", "build/verify_r2_seed_parity.py", "python"),
+            ("isabi", "build/verify_seed_parts_edge.mjs", "node"),
+            ("isabi-app", "build/verify_seed_parts_e2e.mjs", "node"),
+        ),
+    ),
+    (
+        "kept_pair_voids",
+        re.compile(r"^(?:KEPT_APP_VOID_BY_EDGE|keptPair.*|keptOrderedEntries|keptCopyEntryForEdge|applyKeptCopyVoidStamp|SYNC_VOID_REFUSED_MAX|packSyncVoidRefusals|sanitizeIncomingKeptKeys)$"),
+        (
+            ("isabi", "build/verify_kept_copy_void.mjs", "node"),
+            ("isabi-app", "build/verify_kept_copy_local.py", "python"),
+            ("isabi-app", "build/verify_void_set_aside.mjs", "node"),
+        ),
+    ),
+    (
+        "biometrics_same_name",
+        re.compile(r"^(?:isValidFaceVec|faceL2Dist|bestRowFaceDist|stripBiometricsForPayload|normBioStaffKey|normalizeStaffBiometricsMap|canonicalizeStaffBioCompanyList|loadProtectedAdminNormNames|handleStaffBiometrics|_sameNameKey|_sameNameCanonCo|_isEmpActiveOnDate|_loadD1SameNameRows|checkSameNameRecordConflict|checkSameNameSyncPatchConflict)$"),
+        (
+            ("isabi", "build/verify_same_name_edge.mjs", "node"),
+            ("isabi-app", "build/verify_kiosk_optical_and_bio_sync.mjs", "node"),
+            ("isabi-app", "build/verify_face_pad_unit.mjs", "node"),
+        ),
+    ),
+    (
+        "showcase_logs",
+        re.compile(r"^(?:handleShowcaseLead|handleShowcaseLog)$"),
+        (_PREFLIGHT_GATE,),
+    ),
+)
+
+_APP_CORE_DENY_RE = re.compile(
+    r"^(?:init|startAppAfterModules|renderApp|renderAppPass|buildActiveWorkspaceViewHtml"
+    r"|getKPI|computeLocalKPI|getScopedMonthly|doSync|validateAndBuild|isAppRecord"
+    r"|isWorkbookOwnRowId|applyCustomRecordsToSeed|compileNameBook|ensureSecondaryModuleLoaded"
+    r"|HUB_CATALOG|PANEL_TO_CF_VIEW|VIEW_TITLES|STATEMENT_CATALOG|FORM_TITLES|INSPECT_LABELS|STATE)$"
+)
+
+_APP_SYMBOL_RULES: tuple[tuple[str, re.Pattern[str], tuple[tuple[str, str, str], ...], str | None], ...] = (
+    (
+        "trading",
+        re.compile(r"^(?:_?(?:trd|Trd|TRD)[A-Za-z0-9_$]*|[A-Za-z0-9_$]*(?:Trading|Trd[A-Z][A-Za-z0-9_$]*|CatalogMedia|HoldSlip[A-Za-z0-9_$]*)|formatSafeQuoteVinOrRef|resolveQuoteItemVisual|shareOrDownloadQuoteCardImage|window\.MFG_TRADING)$"),
+        _TRADING_GATES,
+        ("window.MFG_TRADING", "window.__LAST_TRD_QUOTE_CARD_PNG"),
+    ),
+    (
+        "hospitality",
+        re.compile(r"^(?:_?(?:hsp|Hsp|HSP)[A-Za-z0-9_$]*|SAFE_HSP_[A-Za-z0-9_$]*|[A-Za-z0-9_$]*(?:Hospitality|Hsp[A-Z][A-Za-z0-9_$]*)|window\.MFG_HOSPITALITY)$"),
+        (
+            ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"),
+            ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"),
+            ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),
+            ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),
+        ),
+        ("window.MFG_HOSPITALITY",),
+    ),
+    (
+        "realestate",
+        re.compile(r"^(?:_?(?:rePhase3|reTenant)[A-Za-z0-9_$]*|RE_ENTITY_[A-Za-z0-9_$]*|_RE_STATUTORY_[A-Za-z0-9_$]*|(?:compute|render)RealEstate[A-Za-z0-9_$]*|(?:compute|render|open|close|build|post|apply|next|is|resolve|find)(?:ReTenant|RePhase3|ReLease|RePeriod|ReOfficial)[A-Za-z0-9_$]*|findUpcomingLeaseStep|window\.MFG_REALESTATE)$"),
+        (
+            ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),
+            ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),
+            ("isabi-app", "build/verify_page_proportions.mjs", "node"),
+            ("isabi-app", "build/verify_form_proportions.mjs", "node"),
+        ),
+        ("window.MFG_REALESTATE",),
+    ),
+    (
+        "holding",
+        re.compile(r"^(?:_IC_CO_ALIASES|HLD_[A-Za-z0-9_$]*|[A-Za-z0-9_$]*(?:Holding|Hld[A-Z][A-Za-z0-9_$]*|Intercompany[A-Za-z0-9_$]*)|window\.MFG_HOLDING|window\.MFG_EXTENDED_HELPER)$"),
+        (
+            ("isabi-app", "build/verify_holding_net_settlement.mjs", "node"),
+            ("isabi-app", "build/verify_extended_share_card.mjs", "node"),
+            ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),
+            ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),
+            ("isabi", "build/verify_period_close_routes.py", "python"),
+        ),
+        ("window.MFG_HOLDING", "window.MFG_EXTENDED_HELPER", "window.__hldNetSettleLangWired"),
+    ),
+    (
+        "insurance",
+        re.compile(r"^(?:_?(?:ins_|INS_)[A-Za-z0-9_$]*|(?:compute|render|open|close|wire|build)Insurance[A-Za-z0-9_$]*|window\.MFG_INSURANCE)$"),
+        (
+            ("isabi-app", "build/verify_official_only_phase2.mjs", "node"),
+            ("isabi-app", "build/verify_official_books_phase_b.mjs", "node"),
+            ("isabi-app", "build/verify_voucher_name_guard.py", "python"),
+            ("isabi-app", "build/verify_voucher_name_guard.mjs", "node"),
+            ("isabi-app", "build/verify_page_proportions.mjs", "node"),
+        ),
+        ("window.MFG_INSURANCE",),
+    ),
+    (
+        "staff_ids",
+        re.compile(r"^(?:STAFF_ID_[A-Za-z0-9_$]*|_?staffId(?:sVault|Scan|Renewal)[A-Za-z0-9_$]*|(?:render|open|close|send|review|refresh|build)StaffId(?:sVault|SmartScan|Renewal)[A-Za-z0-9_$]*|_idDocKindBadgeText|scanAndMatchStaffIdFile|_clearUnsavedStaffIdBlobs)$"),
+        (
+            ("isabi", "build/verify_id_renewal_edge.mjs", "node"),
+            ("isabi", "build/verify_hr_phone_edge.mjs", "node"),
+            ("isabi-app", "build/verify_staff_ids_vault.mjs", "node"),
+            ("isabi-app", "build/verify_staff_id_renewal_wa.mjs", "node"),
+        ),
+        (),
+    ),
+    (
+        "kiosk_opt",
+        re.compile(r"^(?:KIOSK_OPT_[A-Za-z0-9_$]*|_?kioskOpt[A-Za-z0-9_$]*|window\.MFG_KIOSK_OPT_DIAG)$"),
+        (
+            ("isabi", "build/verify_kiosk_optical_diag_edge.mjs", "node"),
+            ("isabi-app", "build/verify_kiosk_optical_and_bio_sync.mjs", "node"),
+        ),
+        ("window.MFG_KIOSK_OPT_DIAG",),
+    ),
+    (
+        "unsent_voids",
+        re.compile(r"^(?:CLOUD_UNSENT_[A-Za-z0-9_$]*|UNSENT_[A-Za-z0-9_$]*|_?unsent[A-Za-z0-9_$]*|noteCloudUnsent|noteCloudInSync|dropUnsentLatePending|noteOwnRowsNowHeld|saveUnsentConfirmed|resetUnsentConfirmed)$"),
+        (
+            ("isabi", "build/verify_device_unsent.mjs", "node"),
+            ("isabi-app", "build/verify_void_set_aside.mjs", "node"),
+            ("isabi-app", "build/verify_sync_health_notice.mjs", "node"),
+        ),
+        (),
+    ),
+    (
+        "face_enrol",
+        re.compile(r"^(?:ENROL_SVGS|streamAlive|ensureFaceModelsLoaded|resolveStreamFacingMode|requestFaceCameraStream|startFaceCamera|stopFaceCamera|resetLivenessState|hasLiveVideoPixels|recordAndEvalFaceLiveness|livenessStep|completeFaceLogin|handleAuthDescriptor|authFaceTick|startAuthFaceScanner|stopAuthFaceScanner|[A-Za-z0-9_$]*Enrol(?:Thumb|Pose|Shutter|Studio|LiveMatch|FaceTick|Camera|Descriptor)[A-Za-z0-9_$]*)$"),
+        (
+            ("isabi-app", "build/verify_face_pad_unit.mjs", "node"),
+            ("isabi-app", "build/verify_face_or_pin_local.py", "python"),
+            ("isabi-app", "build/verify_seat_preview_resume.mjs", "node"),
+            ("isabi-app", "build/verify_kiosk_optical_and_bio_sync.mjs", "node"),
+        ),
+        (),
+    ),
+    (
+        "treasury_eoq",
+        re.compile(r"^(?:[A-Za-z0-9_$]*(?:TreasuryRunway|InventoryOptimizer)[A-Za-z0-9_$]*)$"),
+        (
+            ("isabi-app", "build/verify_treasury_runway.mjs", "node"),
+            ("isabi-app", "build/verify_inventory_optimizer.mjs", "node"),
+        ),
+        (),
+    ),
+    (
+        "form_table_craft",
+        re.compile(r"^(?:PROP_GRID_SELECTOR|_packBalancedRows|_collectGridLeafItems|balanceFormGrid|balanceAllFormGrids|window\.MFG_FORM_PROPORTIONS|markAutoEmptyColumns|_autoEmptyStats|window\.MFG_EMPTY_COLS)$"),
+        (
+            ("isabi-app", "build/verify_form_proportions.mjs", "node"),
+            ("isabi-app", "build/verify_form_craft.mjs", "node"),
+            ("isabi-app", "build/verify_page_proportions.mjs", "node"),
+            ("isabi-app", "build/verify_table_craft.mjs", "node"),
+        ),
+        ("window.MFG_FORM_PROPORTIONS", "window.MFG_EMPTY_COLS"),
+    ),
+)
+
+
+def _tokenize_js_ast(src_text: str) -> list[tuple[str, str, int, int, int, bool]] | None:
+    """Lex ECMAScript source into `(kind, val, brace_after, paren_after, bracket_after, had_nl_before)`, failing closed (`None`) on any syntax/delimiter error."""
+    pos, n = 0, len(src_text)
+    brace, bracket = 0, 0
+    brace_obj_stack: list[bool] = []
+    paren_stack: list[bool] = []
+    tpl_stack: list[int] = []
+    prev_kind, prev_val = "START", ""
+    last_paren_ctrl, last_brace_obj = False, False
+    tokens: list[tuple[str, str, int, int, int, bool]] = []
+    last_end = 0
+
+    while pos < n:
+        m = _JS_TOK_RE.search(src_text, pos)
+        if not m:
+            break
+        tok = m.group(0)
+        s, e = m.start(), m.end()
+        if src_text[pos:s].strip():
+            return None
+        c0 = tok[0]
+        if c0 == "/" and len(tok) >= 2 and tok[1] in ("/", "*"):
+            if tok == "/*":
+                return None
+            pos = e
+            continue
+        had_nl = "\n" in src_text[last_end:s]
+        if c0 == "/":
+            can_div = (
+                (prev_kind == ")" and not last_paren_ctrl)
+                or (prev_kind == "}" and last_brace_obj)
+                or prev_kind in ("]", "++", "--", "NUM", "STR", "TPL", "RX")
+                or (prev_kind == "ID" and prev_val not in _KW_EXPR_BEFORE_REGEX)
+            )
+            if not can_div:
+                rm = _JS_RX_RE.match(src_text, e)
+                if not rm:
+                    return None
+                e = rm.end()
+                tokens.append(("RX", src_text[s:e], brace, len(paren_stack), bracket, had_nl))
+                prev_kind, prev_val, last_end, pos = "RX", "", e, e
+                continue
+            tokens.append(("/", "/", brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = "/", "/", e, e
+            continue
+        if c0 in ("'", '"'):
+            if len(tok) == 1:
+                return None
+            tokens.append(("STR", tok, brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = "STR", tok, e, e
+            continue
+        if c0 == "`":
+            tm = _JS_TPL_RE.match(src_text, e)
+            if not tm:
+                return None
+            e2 = tm.end()
+            if tm.group(1) == "`":
+                tokens.append(("TPL", src_text[s:e2], brace, len(paren_stack), bracket, had_nl))
+                prev_kind, prev_val, last_end, pos = "TPL", "", e2, e2
+            else:
+                tpl_stack.append(brace)
+                brace_obj_stack.append(False)
+                brace += 1
+                tokens.append(("TPL_HEAD", src_text[s:e2], brace, len(paren_stack), bracket, had_nl))
+                prev_kind, prev_val, last_end, pos = "{", "{", e2, e2
+            continue
+        if tok == "(":
+            paren_stack.append(prev_kind == "ID" and prev_val in ("if", "while", "for", "with"))
+            tokens.append(("(", "(", brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = "(", "(", e, e
+            continue
+        if tok == ")":
+            if not paren_stack:
+                return None
+            last_paren_ctrl = paren_stack.pop()
+            tokens.append((")", ")", brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = ")", ")", e, e
+            continue
+        if tok == "[":
+            bracket += 1
+            tokens.append(("[", "[", brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = "[", "[", e, e
+            continue
+        if tok == "]":
+            bracket -= 1
+            if bracket < 0:
+                return None
+            tokens.append(("]", "]", brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = "]", "]", e, e
+            continue
+        if tok == "{":
+            is_obj = prev_val in _OBJ_BRACE_PREV or (prev_kind == "ID" and prev_val in _KW_EXPR_BEFORE_REGEX)
+            brace_obj_stack.append(is_obj)
+            brace += 1
+            tokens.append(("{", "{", brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = "{", "{", e, e
+            continue
+        if tok == "}":
+            brace -= 1
+            if brace < 0 or not brace_obj_stack:
+                return None
+            last_brace_obj = brace_obj_stack.pop()
+            if tpl_stack and brace == tpl_stack[-1]:
+                tpl_stack.pop()
+                tm = _JS_TPL_RE.match(src_text, e)
+                if not tm:
+                    return None
+                e2 = tm.end()
+                if tm.group(1) == "`":
+                    tokens.append(("TPL_TAIL", src_text[s:e2], brace, len(paren_stack), bracket, had_nl))
+                    prev_kind, prev_val, last_end, pos = "TPL", "", e2, e2
+                else:
+                    tpl_stack.append(brace)
+                    brace_obj_stack.append(False)
+                    brace += 1
+                    tokens.append(("TPL_MID", src_text[s:e2], brace, len(paren_stack), bracket, had_nl))
+                    prev_kind, prev_val, last_end, pos = "{", "{", e2, e2
+                continue
+            tokens.append(("}", "}", brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = "}", "}", e, e
+            continue
+        if c0.isalpha() or c0 in ("_", "$"):
+            is_prop = prev_val in (".", "?.")
+            tokens.append(("PROP" if is_prop else "ID", tok, brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = "ID", ("__prop__" if is_prop else tok), e, e
+            continue
+        if c0.isdigit():
+            tokens.append(("NUM", tok, brace, len(paren_stack), bracket, had_nl))
+            prev_kind, prev_val, last_end, pos = "NUM", tok, e, e
+            continue
+        tokens.append((tok, tok, brace, len(paren_stack), bracket, had_nl))
+        prev_kind, prev_val, last_end, pos = tok, tok, e, e
+
+    if src_text[pos:].strip() or brace != 0 or paren_stack or bracket != 0 or tpl_stack:
+        return None
+    return tokens
+
+
+def _split_js_statements(
+    tokens: Sequence[tuple[str, str, int, int, int, bool]],
+    target_brace: int,
+    target_paren: int = 0,
+) -> list[list[tuple[str, str, int, int, int, bool]]]:
+    """Split tokens into statement lists at `(brace == target_brace, paren == target_paren, bracket == 0)`."""
+    stmts: list[list[tuple[str, str, int, int, int, bool]]] = []
+    cur: list[tuple[str, str, int, int, int, bool]] = []
+    i, n = 0, len(tokens)
+
+    def _block_head(st: list[tuple[str, str, int, int, int, bool]]) -> str:
+        vals = [t[1] for t in st[:5]]
+        idx = 0
+        if idx < len(vals) and vals[idx] == "export":
+            idx += 1
+        if idx < len(vals) and vals[idx] == "default":
+            idx += 1
+        if idx < len(vals) and vals[idx] == "async":
+            idx += 1
+        if idx < len(vals) and vals[idx] in ("function", "class"):
+            return "decl"
+        if vals and vals[0] in ("if", "for", "while", "switch", "with", "try"):
+            return vals[0]
+        return ""
+
+    while i < n:
+        t = tokens[i]
+        kind, val, b_after, p_after, k_after, had_nl = t
+        if not cur and kind == ";" and b_after == target_brace and p_after == target_paren and k_after == 0:
+            i += 1
+            continue
+        if cur and had_nl:
+            prev = cur[-1]
+            prev_is_prefix = prev[0] == "ID" and prev[1] in _ASI_PREFIX_KW
+            if prev[2] == target_brace and prev[3] == target_paren and prev[4] == 0 and prev[0] in _ASI_END_KINDS and not prev_is_prefix:
+                starts_decl = (
+                    (kind == "ID" and val in _DECL_STARTERS)
+                    or (kind == "ID" and val == "async" and i + 1 < n and not tokens[i + 1][5] and tokens[i + 1][1] == "function")
+                    or (kind == "ID" and val == "window" and i + 3 < n and tokens[i + 1][1] == "." and tokens[i + 3][1] == "=")
+                )
+                asi_stmt_start = (
+                    (kind == "ID" and val not in _ASI_CONT_KW)
+                    or kind in ("NUM", "STR", "TPL", "TPL_HEAD", "RX")
+                )
+                if starts_decl or asi_stmt_start:
+                    stmts.append(cur)
+                    cur = []
+        cur.append(t)
+        if b_after == target_brace and p_after == target_paren and k_after == 0:
+            if kind == ";":
+                stmts.append(cur)
+                cur = []
+            elif kind == "}":
+                bh = _block_head(cur)
+                if bh == "decl" or bh in ("for", "while", "switch", "with"):
+                    stmts.append(cur)
+                    cur = []
+                elif bh == "if" and not (i + 1 < n and tokens[i + 1][1] == "else"):
+                    stmts.append(cur)
+                    cur = []
+                elif bh == "try" and not (i + 1 < n and tokens[i + 1][1] in ("catch", "finally")):
+                    stmts.append(cur)
+                    cur = []
+        i += 1
+    if cur:
+        stmts.append(cur)
+    return stmts
+
+
+def _stmt_sig(stmt: Sequence[tuple[str, str, int, int, int, bool]]) -> tuple[tuple[str, str], ...]:
+    """Strip trailing empty semicolon differences while keeping token structure exact."""
+    end = len(stmt)
+    if end > 0 and stmt[end - 1][0] == ";":
+        end -= 1
+    return tuple((stmt[i][0], stmt[i][1]) for i in range(end))
+
+
+def _has_unsafe_dynamic_tokens(
+    stmt: Sequence[tuple[str, str, int, int, int, bool]],
+    allowed_window_names: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if a statement contains eval/Function, dynamic import(), string-eval timers, or unapproved global assignments."""
+    n = len(stmt)
+    for i, (kind, val, _b, _p, _k, _nl) in enumerate(stmt):
+        if kind in ("ID", "PROP") and val in ("eval", "Function"):
+            return True
+        if kind in ("ID", "PROP") and val in ("setTimeout", "setInterval") and i + 2 < n and stmt[i + 1][1] == "(" and stmt[i + 2][0] in ("STR", "TPL", "TPL_HEAD"):
+            return True
+        if kind == "ID" and val == "import" and i + 1 < n and stmt[i + 1][1] == "(":
+            return True
+        if kind == "ID" and val in ("window", "globalThis") and i + 1 < n:
+            if stmt[i + 1][1] == "." and i + 3 < n and stmt[i + 2][0] == "PROP" and stmt[i + 3][1] == "=":
+                target = f"{val}.{stmt[i + 2][1]}"
+                if target not in allowed_window_names:
+                    return True
+            elif stmt[i + 1][1] == "[":
+                # Detect window[...] = ...
+                depth_b = 1
+                j = i + 2
+                while j < n and depth_b > 0:
+                    if stmt[j][1] == "[":
+                        depth_b += 1
+                    elif stmt[j][1] == "]":
+                        depth_b -= 1
+                    j += 1
+                if j < n and stmt[j][1] == "=":
+                    return True
+    return False
+
+
+def _classify_decl_stmt(
+    stmt: Sequence[tuple[str, str, int, int, int, bool]],
+    target_brace: int,
+    target_paren: int = 0,
+    *,
+    allow_window_assign: bool = False,
+) -> tuple[str, str | None, bool]:
+    """Classify a top-level/IIFE statement as `('import' | 'decl' | 'other', name, is_exported)`."""
+    if not stmt:
+        return "other", None, False
+    idx = 0
+    exported = False
+    if stmt[idx][0] == "ID" and stmt[idx][1] == "export":
+        exported = True
+        idx += 1
+        if idx < len(stmt) and stmt[idx][0] == "ID" and stmt[idx][1] == "default":
+            return "other", None, exported
+    if idx < len(stmt) and stmt[idx][0] == "ID" and stmt[idx][1] == "import":
+        return "import", None, exported
+    if idx < len(stmt) and stmt[idx][0] == "ID" and stmt[idx][1] == "async":
+        idx += 1
+    if idx + 1 < len(stmt) and stmt[idx][0] == "ID" and stmt[idx][1] in ("function", "class") and stmt[idx + 1][0] == "ID":
+        return "decl", stmt[idx + 1][1], exported
+    if idx + 2 < len(stmt) and stmt[idx][0] == "ID" and stmt[idx][1] in ("const", "let", "var") and stmt[idx + 1][0] == "ID" and stmt[idx + 2][1] == "=":
+        has_comma = any(t[1] == "," and t[2] == target_brace and t[3] == target_paren and t[4] == 0 for t in stmt[idx + 3 :])
+        if not has_comma:
+            return "decl", stmt[idx + 1][1], exported
+    if allow_window_assign and not exported and len(stmt) >= 4 and stmt[0][1] == "window" and stmt[1][1] == "." and stmt[2][0] == "PROP" and stmt[3][1] == "=":
+        return "decl", f"window.{stmt[2][1]}", False
+    return "other", None, exported
+
+
+def _unquote_js_str(tok: str) -> str | None:
+    if len(tok) >= 2 and tok[0] in ("'", '"') and tok[-1] == tok[0]:
+        inner = tok[1:-1]
+        if "\\" in inner:
+            return None
+        return inner
+    return None
+
+
+def _parse_simple_import_stmt(stmt: Sequence[tuple[str, str, int, int, int, bool]]) -> tuple[str, tuple[str, ...]] | None:
+    """Parse `import { A, B } from '...'` into `(mod_path, names)`, or None."""
+    if not stmt or stmt[0][1] != "import" or len(stmt) < 5 or stmt[1][1] != "{":
+        return None
+    end_brace = -1
+    names: list[str] = []
+    i = 2
+    while i < len(stmt):
+        if stmt[i][1] == "}":
+            end_brace = i
+            break
+        if stmt[i][1] == ",":
+            i += 1
+            continue
+        if stmt[i][0] == "ID":
+            if i + 2 < len(stmt) and stmt[i + 1][1] == "as" and stmt[i + 2][0] == "ID":
+                names.append(f"{stmt[i][1]} as {stmt[i + 2][1]}")
+                i += 3
+                continue
+            names.append(stmt[i][1])
+            i += 1
+            continue
+        return None
+    if end_brace < 0 or end_brace + 2 >= len(stmt):
+        return None
+    if stmt[end_brace + 1][1] != "from" or stmt[end_brace + 2][0] != "STR":
+        return None
+    tail = stmt[end_brace + 3 :]
+    if tail and not (len(tail) == 1 and tail[0][1] == ";"):
+        return None
+    mod = _unquote_js_str(stmt[end_brace + 2][1])
+    if not mod:
+        return None
+    return mod, tuple(names)
+
+
+def _extract_route_cond_keys(cond_toks: Sequence[tuple[str, str, int, int, int, bool]]) -> tuple[str, ...] | None:
+    """Strictly validate an `if (<cond>)` expression in routeAppApi and return tested route keys, or None (fail closed)."""
+    if not cond_toks:
+        return None
+    clauses: list[list[tuple[str, str, int, int, int, bool]]] = []
+    cur: list[tuple[str, str, int, int, int, bool]] = []
+    rel_p = 0
+    for t in cond_toks:
+        tv = t[1]
+        if tv == "&&" and rel_p == 0:
+            clauses.append(cur)
+            cur = []
+            continue
+        if tv == "(":
+            rel_p += 1
+        elif tv == ")":
+            rel_p -= 1
+            if rel_p < 0:
+                return None
+        cur.append(t)
+    if rel_p != 0:
+        return None
+    clauses.append(cur)
+
+    def _strip_parens(toks: list[tuple[str, str, int, int, int, bool]]) -> list[tuple[str, str, int, int, int, bool]]:
+        while len(toks) >= 2 and toks[0][1] == "(" and toks[-1][1] == ")":
+            # Verify outer parens match each other
+            d = 0
+            closed_early = False
+            for j, tk in enumerate(toks):
+                if tk[1] == "(":
+                    d += 1
+                elif tk[1] == ")":
+                    d -= 1
+                    if d == 0 and j < len(toks) - 1:
+                        closed_early = True
+                        break
+            if closed_early or d != 0:
+                break
+            toks = toks[1:-1]
+        return toks
+
+    def _split_or(toks: list[tuple[str, str, int, int, int, bool]]) -> list[list[tuple[str, str, int, int, int, bool]]] | None:
+        out: list[list[tuple[str, str, int, int, int, bool]]] = []
+        c: list[tuple[str, str, int, int, int, bool]] = []
+        rp = 0
+        for tk in toks:
+            tv = tk[1]
+            if tv == "||" and rp == 0:
+                out.append(c)
+                c = []
+                continue
+            if tv == "(":
+                rp += 1
+            elif tv == ")":
+                rp -= 1
+                if rp < 0:
+                    return None
+            c.append(tk)
+        if rp != 0:
+            return None
+        out.append(c)
+        return out
+
+    route_keys: list[str] = []
+    for raw_cl in clauses:
+        cl = _strip_parens(raw_cl)
+        if not cl:
+            return None
+        if len(cl) == 1 and cl[0][0] == "ID" and cl[0][1] == "isDemoReq":
+            continue
+        or_parts = _split_or(cl)
+        if or_parts is None:
+            return None
+        subs = [_strip_parens(s) for s in or_parts]
+        for sub in subs:
+            if len(sub) == 3 and sub[0][1] == "subPath" and sub[1][1] == "===" and sub[2][0] == "STR":
+                lit = _unquote_js_str(sub[2][1])
+                if not lit or lit not in _ROUTE_API_SCOPED_GATES:
+                    return None
+                route_keys.append(lit)
+            elif (
+                len(sub) == 6
+                and sub[0][1] == "parts"
+                and sub[1][1] == "["
+                and sub[2][1] == "0"
+                and sub[3][1] == "]"
+                and sub[4][1] == "==="
+                and sub[5][0] == "STR"
+            ):
+                lit = _unquote_js_str(sub[5][1])
+                key = f"parts:{lit}" if lit else ""
+                if not key or key not in _ROUTE_API_SCOPED_GATES:
+                    return None
+                route_keys.append(key)
+            elif (
+                len(sub) == 5
+                and sub[0][1] == "request"
+                and sub[1][1] == "."
+                and sub[2][1] == "method"
+                and sub[3][1] == "==="
+                and sub[4][0] == "STR"
+            ):
+                meth = _unquote_js_str(sub[4][1])
+                if meth not in ("GET", "POST", "HEAD", "PUT", "DELETE"):
+                    return None
+            else:
+                return None
+
+    if not route_keys:
+        return None
+    return tuple(dict.fromkeys(route_keys))
+
+
+def _classify_route_api_body_stmt(
+    stmt: Sequence[tuple[str, str, int, int, int, bool]],
+) -> tuple[str, tuple[str, ...] | None]:
+    """Return `('auth_wall' | 'scoped_route' | 'core', route_keys)` for a statement inside `routeAppApi`."""
+    if not stmt:
+        return "core", None
+    if len(stmt) >= 6 and stmt[0][1] == "if" and stmt[1][1] == "(" and stmt[2][1] == "!" and stmt[3][1] == "session" and stmt[4][1] == ")" and stmt[5][1] == "{":
+        return "auth_wall", None
+    if len(stmt) >= 5 and stmt[0][1] == "const" and stmt[1][1] == "isClientWorkbookRoute" and stmt[2][1] == "=" and stmt[-1][1] == ";":
+        if not any(t[1] == "," and t[2] == 1 and t[3] == 0 and t[4] == 0 for t in stmt) and not _has_unsafe_dynamic_tokens(stmt):
+            return "scoped_route", ("isClientWorkbookRoute",)
+    if stmt[0][1] == "if" and len(stmt) >= 4 and stmt[1][1] == "(":
+        close_idx = -1
+        for i in range(1, len(stmt)):
+            if stmt[i][1] == ")" and stmt[i][3] == 0:
+                close_idx = i
+                break
+        if close_idx > 2:
+            has_top_else = any(t[0] == "ID" and t[1] == "else" and t[2] == 1 and t[3] == 0 and t[4] == 0 for t in stmt[close_idx + 1 :])
+            keys = _extract_route_cond_keys(stmt[2:close_idx])
+            if not has_top_else and keys is not None and not _has_unsafe_dynamic_tokens(stmt):
+                return "scoped_route", keys
+    return "core", None
+
+
+def _classify_auth_wall_demo_diff(
+    base_wall: Sequence[tuple[str, str, int, int, int, bool]],
+    head_wall: Sequence[tuple[str, str, int, int, int, bool]],
+    added_demo_routes: set[str],
+) -> tuple[bool, str]:
+    """Allow `if (!session)` edits ONLY for additive scoped GET routes inside `DEMO_EMPTY_GET_ROUTES`."""
+    if _stmt_sig(base_wall) == _stmt_sig(head_wall):
+        return True, ""
+    if not added_demo_routes:
+        return False, "functions/app/api/[[route]].js auth wall if (!session) modified"
+
+    def _split_inner(wall: Sequence[tuple[str, str, int, int, int, bool]]) -> list[list[tuple[str, str, int, int, int, bool]]] | None:
+        if len(wall) < 7 or wall[5][1] != "{" or wall[-1][1] != "}":
+            return None
+        return _split_js_statements(wall[6:-1], 2, 0)
+
+    b_inner = _split_inner(base_wall)
+    h_inner = _split_inner(head_wall)
+    if b_inner is None or h_inner is None or len(b_inner) != len(h_inner):
+        return False, "functions/app/api/[[route]].js auth wall statement count changed"
+
+    demo_idx = -1
+    for idx, (bs, hs) in enumerate(zip(b_inner, h_inner)):
+        if _stmt_sig(bs) != _stmt_sig(hs):
+            # Must be the single `if (isDemoReq && request.method === 'GET' && DEMO_EMPTY_GET_ROUTES.has(subPath)) { ... }`
+            txt_head = " ".join(t[1] for t in bs[:14])
+            if "DEMO_EMPTY_GET_ROUTES" not in txt_head or demo_idx >= 0:
+                return False, "functions/app/api/[[route]].js non-demo branch inside if (!session) modified"
+            demo_idx = idx
+    if demo_idx < 0:
+        return False, "functions/app/api/[[route]].js auth wall mismatch"
+
+    def _demo_branches(stmt: Sequence[tuple[str, str, int, int, int, bool]]) -> dict[str, tuple[tuple[str, str], ...]] | None:
+        o_idx = next((i for i, t in enumerate(stmt) if t[1] == "{" and t[2] == 3 and t[3] == 0), -1)
+        if o_idx < 0 or stmt[-1][1] != "}":
+            return None
+        subs = _split_js_statements(stmt[o_idx + 1 : -1], 3, 0)
+        out: dict[str, tuple[tuple[str, str], ...]] = {}
+        for sub in subs:
+            if (
+                len(sub) >= 9
+                and sub[0][1] == "if"
+                and sub[1][1] == "("
+                and sub[2][1] == "subPath"
+                and sub[3][1] == "==="
+                and sub[4][0] == "STR"
+                and sub[5][1] == ")"
+                and sub[6][1] == "return"
+                and sub[7][1] == "jsonResponse"
+                and not _has_unsafe_dynamic_tokens(sub)
+            ):
+                rk = _unquote_js_str(sub[4][1])
+                if not rk or rk in out:
+                    return None
+                out[rk] = _stmt_sig(sub)
+            else:
+                return None
+        return out
+
+    b_map = _demo_branches(b_inner[demo_idx])
+    h_map = _demo_branches(h_inner[demo_idx])
+    if b_map is None or h_map is None:
+        return False, "functions/app/api/[[route]].js DEMO_EMPTY_GET_ROUTES block unparseable"
+    for rk, sig in b_map.items():
+        if h_map.get(rk) != sig:
+            return False, f"functions/app/api/[[route]].js removed/altered demo stub for {rk}"
+    extra_rks = set(h_map) - set(b_map)
+    if not extra_rks or not extra_rks.issubset(added_demo_routes):
+        return False, "functions/app/api/[[route]].js demo stub mismatch with DEMO_EMPTY_GET_ROUTES"
+    return True, ""
+
+
+def _classify_route_api_symbols(
+    base_b: bytes | None,
+    head_b: bytes | None,
+) -> tuple[str, tuple[tuple[str, str, str], ...], str, tuple[str, ...]]:
+    """AST route-boundary classifier for `functions/app/api/[[route]].js`."""
+    if base_b is None or head_b is None:
+        return "full", (), "functions/app/api/[[route]].js added or deleted", ()
+    try:
+        tb = base_b.replace(b"\r\n", b"\n").decode("utf-8")
+        th = head_b.replace(b"\r\n", b"\n").decode("utf-8")
+    except UnicodeDecodeError:
+        return "full", (), "functions/app/api/[[route]].js non-UTF-8", ()
+
+    toks_b = _tokenize_js_ast(tb)
+    toks_h = _tokenize_js_ast(th)
+    if toks_b is None or toks_h is None:
+        return "full", (), "functions/app/api/[[route]].js JS AST parse failed", ()
+    if [(t[0], t[1]) for t in toks_b] == [(t[0], t[1]) for t in toks_h]:
+        return "scoped", (_PREFLIGHT_GATE, _BUILD_TICKET_GATE, _BOOT_GATE), "functions/app/api/[[route]].js comment/whitespace only", ("comment_only",)
+
+    stmts_b = _split_js_statements(toks_b, 0, 0)
+    stmts_h = _split_js_statements(toks_h, 0, 0)
+
+    def _index_top(stmts: list[list[tuple[str, str, int, int, int, bool]]]) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[list[tuple[str, str, int, int, int, bool]], bool]], list[tuple[tuple[str, str], ...]]] | None:
+        imports: dict[str, tuple[str, ...]] = {}
+        decls: dict[str, tuple[list[tuple[str, str, int, int, int, bool]], bool]] = {}
+        others: list[tuple[tuple[str, str], ...]] = []
+        for s in stmts:
+            k, nm, exp = _classify_decl_stmt(s, 0, 0)
+            if k == "import":
+                parsed = _parse_simple_import_stmt(s)
+                if parsed is None or parsed[0] not in _KNOWN_ROUTE_LIB_MODS:
+                    return None
+                mod, names = parsed
+                if mod in imports:
+                    imports[mod] = imports[mod] + names
+                else:
+                    imports[mod] = names
+            elif k == "decl" and nm:
+                if nm in decls:
+                    return None
+                decls[nm] = (s, exp)
+            else:
+                others.append(_stmt_sig(s))
+        return imports, decls, others
+
+    ib = _index_top(stmts_b)
+    ih = _index_top(stmts_h)
+    if ib is None or ih is None:
+        return "full", (), "functions/app/api/[[route]].js unrecognized top-level/import structure", ()
+    imp_b, dec_b, oth_b = ib
+    imp_h, dec_h, oth_h = ih
+
+    if oth_b != oth_h:
+        return "full", (), "functions/app/api/[[route]].js top-level statements changed", ()
+    for mod, names in imp_b.items():
+        if mod not in imp_h or not set(names).issubset(set(imp_h[mod])):
+            return "full", (), f"functions/app/api/[[route]].js removed/changed import from {mod}", ()
+    for mod in set(imp_h) - set(imp_b):
+        if mod == "../../_lib/security.js":
+            return "full", (), "functions/app/api/[[route]].js added security.js import", ()
+
+    if set(dec_b) != set(dec_h) or "routeAppApi" not in dec_h:
+        return "full", (), "functions/app/api/[[route]].js top-level declarations added/removed", ()
+
+    extra_gates: set[tuple[str, str, str]] = {_PREFLIGHT_GATE, _BUILD_TICKET_GATE, _BOOT_GATE}
+    changed_labels: list[str] = []
+    added_demo_routes: set[str] = set()
+
+    for nm, (sb, exp_b) in dec_b.items():
+        sh, exp_h = dec_h[nm]
+        if exp_b != exp_h:
+            return "full", (), f"functions/app/api/[[route]].js export changed on {nm}", ()
+        if _stmt_sig(sb) == _stmt_sig(sh):
+            continue
+        if _has_unsafe_dynamic_tokens(sh):
+            return "full", (), f"functions/app/api/[[route]].js unsafe dynamic token in {nm}", ()
+        if nm == "DEMO_EMPTY_GET_ROUTES":
+            def _extract_set_lits(st: Sequence[tuple[str, str, int, int, int, bool]]) -> set[str] | None:
+                # const DEMO_EMPTY_GET_ROUTES = new Set ( [ '...' , ... ] ) ;
+                if len(st) < 9 or st[3][1] != "new" or st[4][1] != "Set" or st[5][1] != "(" or st[6][1] != "[":
+                    return None
+                vals: set[str] = set()
+                for j, t in enumerate(st[7:], 7):
+                    if t[1] == "]":
+                        tail_vals = [x[1] for x in st[j + 1 :]]
+                        return vals if tail_vals in ([")"], [")", ";"]) else None
+                    if t[1] == ",":
+                        continue
+                    if t[0] == "STR":
+                        u = _unquote_js_str(t[1])
+                        if not u:
+                            return None
+                        vals.add(u)
+                    else:
+                        return None
+                return None
+
+            b_set = _extract_set_lits(sb)
+            h_set = _extract_set_lits(sh)
+            if b_set is None or h_set is None or not b_set.issubset(h_set):
+                return "full", (), "functions/app/api/[[route]].js DEMO_EMPTY_GET_ROUTES removed/invalid literal", ()
+            added_demo_routes = h_set - b_set
+            if not added_demo_routes or not all(r in _ROUTE_API_SCOPED_GATES for r in added_demo_routes):
+                return "full", (), "functions/app/api/[[route]].js DEMO_EMPTY_GET_ROUTES added unscoped route", ()
+            for r in added_demo_routes:
+                extra_gates.update(_ROUTE_API_SCOPED_GATES[r])
+            extra_gates.add(("isabi-app", "build/verify_demo_gate.mjs", "node"))
+            changed_labels.append("DEMO_EMPTY_GET_ROUTES")
+            continue
+        if nm == "handlePhoneSmartScanRoute":
+            extra_gates.update(_ROUTE_API_SCOPED_GATES["/phone-scan"])
+            extra_gates.add(("isabi", "build/verify_gemini_tier_routing.mjs", "node"))
+            changed_labels.append("handlePhoneSmartScanRoute")
+            continue
+        if nm != "routeAppApi":
+            return "full", (), f"functions/app/api/[[route]].js core symbol {nm} changed", ()
+
+    # Inspect routeAppApi body if changed (or if DEMO_EMPTY_GET_ROUTES changed)
+    rb, rh = dec_b["routeAppApi"][0], dec_h["routeAppApi"][0]
+    if _stmt_sig(rb) != _stmt_sig(rh):
+        ob = next((i for i, t in enumerate(rb) if t[1] == "{" and t[2] == 1 and t[3] == 0), -1)
+        oh = next((i for i, t in enumerate(rh) if t[1] == "{" and t[2] == 1 and t[3] == 0), -1)
+        if ob < 0 or oh < 0 or rb[-1][1] != "}" or rh[-1][1] != "}":
+            return "full", (), "functions/app/api/[[route]].js routeAppApi body unparseable", ()
+        if _stmt_sig(rb[:ob]) != _stmt_sig(rh[:oh]):
+            return "full", (), "functions/app/api/[[route]].js routeAppApi signature changed", ()
+        bs_list = _split_js_statements(rb[ob + 1 : -1], 1, 0)
+        hs_list = _split_js_statements(rh[oh + 1 : -1], 1, 0)
+
+        def _partition_route_body(stmts: list[list[tuple[str, str, int, int, int, bool]]]):
+            auth_idx = -1
+            core_pre: list[tuple[tuple[str, str], ...]] = []
+            core_post: list[tuple[tuple[str, str], ...]] = []
+            routes_pre: list[tuple[tuple[str, ...], list[tuple[str, str, int, int, int, bool]]]] = []
+            routes_post: list[tuple[tuple[str, ...], list[tuple[str, str, int, int, int, bool]]]] = []
+            wall_stmt = None
+            for st in stmts:
+                kind, keys = _classify_route_api_body_stmt(st)
+                if kind == "auth_wall":
+                    if auth_idx >= 0:
+                        return None
+                    auth_idx = len(core_pre)
+                    wall_stmt = st
+                elif kind == "scoped_route" and keys:
+                    if auth_idx < 0:
+                        routes_pre.append((keys, st))
+                    else:
+                        routes_post.append((keys, st))
+                else:
+                    if auth_idx < 0:
+                        core_pre.append(_stmt_sig(st))
+                    else:
+                        core_post.append(_stmt_sig(st))
+            if wall_stmt is None:
+                return None
+            return core_pre, core_post, wall_stmt, routes_pre, routes_post
+
+        pb = _partition_route_body(bs_list)
+        ph = _partition_route_body(hs_list)
+        if pb is None or ph is None:
+            return "full", (), "functions/app/api/[[route]].js missing unique if (!session) auth wall", ()
+        b_cpre, b_cpost, b_wall, b_rpre, b_rpost = pb
+        h_cpre, h_cpost, h_wall, h_rpre, h_rpost = ph
+        if b_cpre != h_cpre or b_cpost != h_cpost:
+            return "full", (), "functions/app/api/[[route]].js core spine/auth flow changed", ()
+        ok_wall, wall_err = _classify_auth_wall_demo_diff(b_wall, h_wall, added_demo_routes)
+        if not ok_wall:
+            return "full", (), wall_err, ()
+
+        b_pre_keys = [ks for ks, _ in b_rpre]
+        h_pre_keys = [ks for ks, _ in h_rpre]
+        # Pre-auth routes may never be added or reordered/removed relative to base
+        if set(b_pre_keys) != set(h_pre_keys) or len(b_pre_keys) != len(h_pre_keys):
+            return "full", (), "functions/app/api/[[route]].js pre-auth route structure changed", ()
+        def _inner_session_info(st_r: list[tuple[str, str, int, int, int, bool]]) -> tuple[list[tuple[tuple[str, str], ...]], list[tuple[tuple[str, str], ...]]]:
+            oi = next((i for i, t in enumerate(st_r) if t[1] == "{" and t[2] == 2 and t[3] == 0), -1)
+            if oi < 0 or st_r[-1][1] != "}":
+                return [_stmt_sig(st_r)], []
+            children = _split_js_statements(st_r[oi + 1 : -1], 2, 0)
+            guards: list[tuple[tuple[str, str], ...]] = []
+            first_guard_idx = -1
+            for ci, t_s in enumerate(children):
+                if any(tk[0] == "ID" and tk[1] == "session" for tk in t_s) and any(tk[1] == "!" for tk in t_s):
+                    if first_guard_idx < 0:
+                        first_guard_idx = ci
+                    guards.append(_stmt_sig(t_s))
+            prefix = [_stmt_sig(c) for c in children[:first_guard_idx]] if first_guard_idx >= 0 else []
+            return guards, prefix
+
+        for (kb, sb_r), (kh, sh_r) in zip(b_rpre, h_rpre):
+            if kb != kh:
+                return "full", (), "functions/app/api/[[route]].js pre-auth route order changed", ()
+            if _stmt_sig(sb_r) != _stmt_sig(sh_r):
+                b_sess, b_pre = _inner_session_info(sb_r)
+                h_sess, h_pre = _inner_session_info(sh_r)
+                if any(sig not in h_sess for sig in b_sess) or (b_sess and b_pre != h_pre):
+                    return "full", (), f"functions/app/api/[[route]].js session guard modified in pre-auth route {kh[0]}", ()
+                for rk in kh:
+                    extra_gates.update(_ROUTE_API_SCOPED_GATES[rk])
+                    changed_labels.append(rk)
+
+        # Post-auth routes: no existing route key may be deleted; changed or added routes map to gates
+        b_post_map: dict[tuple[str, ...], list[tuple[tuple[str, str], ...]]] = {}
+        for ks, st_r in b_rpost:
+            b_post_map.setdefault(ks, []).append(_stmt_sig(st_r))
+        h_post_map: dict[tuple[str, ...], list[list[tuple[str, str, int, int, int, bool]]]] = {}
+        for ks, st_r in h_rpost:
+            h_post_map.setdefault(ks, []).append(st_r)
+        for ks, b_sigs in b_post_map.items():
+            if ks not in h_post_map or len(h_post_map[ks]) < len(b_sigs):
+                return "full", (), f"functions/app/api/[[route]].js deleted post-auth route {ks[0]}", ()
+        for ks, h_list in h_post_map.items():
+            b_sigs = b_post_map.get(ks, [])
+            h_sigs = [_stmt_sig(x) for x in h_list]
+            if h_sigs != b_sigs:
+                for rk in ks:
+                    extra_gates.update(_ROUTE_API_SCOPED_GATES[rk])
+                    changed_labels.append(rk)
+    elif added_demo_routes:
+        # DEMO_EMPTY_GET_ROUTES changed without updating if (!session) or routeAppApi; still require valid non-empty diff
+        pass
+
+    if not changed_labels:
+        return "full", (), "functions/app/api/[[route]].js changed without scoped route symbol delta", ()
+
+    uniq_labels = tuple(dict.fromkeys(changed_labels))
+    why = f"functions/app/api/[[route]].js route(s): {', '.join(uniq_labels[:3])}" + (f" (+{len(uniq_labels) - 3})" if len(uniq_labels) > 3 else "")
+    return "scoped", tuple(sorted(extra_gates)), why, uniq_labels
+
+
+def _classify_js_decl_module(
+    base_b: bytes | None,
+    head_b: bytes | None,
+    *,
+    label: str,
+    iife_wrapped: bool,
+    rules: Sequence[tuple],
+    core_deny_re: re.Pattern[str] | None = None,
+    core_deny_set: frozenset[str] = frozenset(),
+    allow_window_assign: bool = False,
+    known_import_mods: frozenset[str] | None = None,
+) -> tuple[str, tuple[tuple[str, str, str], ...], str, tuple[str, ...]]:
+    """Shared fail-closed AST symbol-boundary classifier for `d1_store.js` and `js/app.js`."""
+    if base_b is None or head_b is None:
+        return "full", (), f"{label} added or deleted", ()
+    try:
+        tb = base_b.replace(b"\r\n", b"\n").decode("utf-8")
+        th = head_b.replace(b"\r\n", b"\n").decode("utf-8")
+    except UnicodeDecodeError:
+        return "full", (), f"{label} non-UTF-8", ()
+
+    toks_b = _tokenize_js_ast(tb)
+    toks_h = _tokenize_js_ast(th)
+    if toks_b is None or toks_h is None:
+        return "full", (), f"{label} JS AST parse failed", ()
+    if [(t[0], t[1]) for t in toks_b] == [(t[0], t[1]) for t in toks_h]:
+        return "scoped", (_PREFLIGHT_GATE,), f"{label} comment/whitespace only", ("comment_only",)
+
+    if iife_wrapped:
+        def _unwrap_iife(toks: list[tuple[str, str, int, int, int, bool]]):
+            if len(toks) < 9 or [t[1] for t in toks[:5]] != ["(", "function", "(", ")", "{"]:
+                return None
+            if toks[-1][1] == ";":
+                if len(toks) < 10 or [t[1] for t in toks[-5:-1]] != ["}", ")", "(", ")"]:
+                    return None
+                return toks[5:-5]
+            if [t[1] for t in toks[-4:]] != ["}", ")", "(", ")"]:
+                return None
+            return toks[5:-4]
+
+        ub = _unwrap_iife(toks_b)
+        uh = _unwrap_iife(toks_h)
+        if ub is None or uh is None:
+            return "full", (), f"{label} missing outer IIFE wrapper", ()
+        t_brace, t_paren = 1, 1
+        stmts_b = _split_js_statements(ub, t_brace, t_paren)
+        stmts_h = _split_js_statements(uh, t_brace, t_paren)
+    else:
+        t_brace, t_paren = 0, 0
+        stmts_b = _split_js_statements(toks_b, t_brace, t_paren)
+        stmts_h = _split_js_statements(toks_h, t_brace, t_paren)
+
+    def _index(stmts: list[list[tuple[str, str, int, int, int, bool]]]):
+        imports: dict[str, tuple[str, ...]] = {}
+        decls: dict[str, list[tuple[tuple[tuple[str, str], ...], list[tuple[str, str, int, int, int, bool]], bool]]] = {}
+        others: list[tuple[tuple[str, str], ...]] = []
+        for s in stmts:
+            k, nm, exp = _classify_decl_stmt(s, t_brace, t_paren, allow_window_assign=allow_window_assign)
+            if k == "import":
+                parsed = _parse_simple_import_stmt(s)
+                if parsed is None or (known_import_mods is not None and parsed[0] not in known_import_mods):
+                    return None
+                mod, names = parsed
+                imports[mod] = (imports[mod] + names) if mod in imports else names
+            elif k == "decl" and nm:
+                decls.setdefault(nm, []).append((_stmt_sig(s), s, exp))
+            else:
+                others.append(_stmt_sig(s))
+        return imports, decls, others
+
+    ib = _index(stmts_b)
+    ih = _index(stmts_h)
+    if ib is None or ih is None:
+        return "full", (), f"{label} unrecognized import/statement structure", ()
+    imp_b, dec_b, oth_b = ib
+    imp_h, dec_h, oth_h = ih
+
+    if oth_b != oth_h:
+        return "full", (), f"{label} top-level init/other statements changed", ()
+    for mod, names in imp_b.items():
+        if mod not in imp_h or not set(names).issubset(set(imp_h[mod])):
+            return "full", (), f"{label} removed/changed import from {mod}", ()
+    if set(imp_h) - set(imp_b):
+        return "full", (), f"{label} added new module import", ()
+
+    for nm in dec_b:
+        if nm not in dec_h:
+            return "full", (), f"{label} deleted declaration {nm}", ()
+
+    changed: list[tuple[str, list[tuple[str, str, int, int, int, bool]]]] = []
+    for nm, h_entries in dec_h.items():
+        b_entries = dec_b.get(nm)
+        if b_entries is None:
+            if len(h_entries) != 1:
+                return "full", (), f"{label} added duplicate declaration {nm}", ()
+            changed.append((nm, h_entries[0][1]))
+            continue
+        b_sigs = [(sig, exp) for sig, _st, exp in b_entries]
+        h_sigs = [(sig, exp) for sig, _st, exp in h_entries]
+        if b_sigs == h_sigs:
+            continue
+        if len(b_entries) != 1 or len(h_entries) != 1:
+            return "full", (), f"{label} modified duplicate declaration {nm}", ()
+        if b_entries[0][2] and not h_entries[0][2]:
+            return "full", (), f"{label} dropped export on {nm}", ()
+        changed.append((nm, h_entries[0][1]))
+
+    if not changed:
+        return "full", (), f"{label} changed without scoped symbol delta", ()
+
+    matched_gates: set[tuple[str, str, str]] = set()
+    domains: list[str] = []
+    sym_names: list[str] = []
+    for nm, stmt_toks in changed:
+        if nm in core_deny_set or (core_deny_re is not None and core_deny_re.match(nm)):
+            return "full", (), f"{label} core symbol {nm} changed", ()
+        hit = None
+        for rule in rules:
+            dom, pat, r_gates = rule[0], rule[1], rule[2]
+            if pat.match(nm):
+                allowed_win = frozenset(rule[3]) if len(rule) > 3 and rule[3] else frozenset()
+                hit = (dom, r_gates, allowed_win)
+                break
+        if hit is None:
+            return "full", (), f"{label} unmapped symbol {nm} requires full suite", ()
+        if _has_unsafe_dynamic_tokens(stmt_toks, allowed_window_names=hit[2]):
+            return "full", (), f"{label} unsafe dynamic token in {nm}", ()
+        matched_gates.update(hit[1])
+        domains.append(hit[0])
+        sym_names.append(nm)
+
+    uniq_doms = tuple(dict.fromkeys(domains))
+    why = f"{label} {len(sym_names)} symbol(s) [{', '.join(uniq_doms)}]"
+    return "scoped", tuple(sorted(matched_gates)), why, tuple(sym_names)
+
+
+def _classify_d1_store_symbols(
+    base_b: bytes | None,
+    head_b: bytes | None,
+) -> tuple[str, tuple[tuple[str, str, str], ...], str, tuple[str, ...]]:
+    """Classify `functions/_lib/d1_store.js` via MIN_SYNC_SHELL_VER fast path or AST symbol boundaries."""
+    kind_ms, why_ms = _classify_min_shell_only(base_b, head_b, _RE_D1_MIN_SHELL, "functions/_lib/d1_store.js")
+    if kind_ms == "scoped":
+        return "scoped", _MIN_SHELL_GATES, why_ms, ("MIN_SYNC_SHELL_VER",)
+    tier, extra, why, syms = _classify_js_decl_module(
+        base_b,
+        head_b,
+        label="functions/_lib/d1_store.js",
+        iife_wrapped=False,
+        rules=_D1_SYMBOL_RULES,
+        core_deny_set=_D1_CORE_DENY_SYMBOLS,
+        allow_window_assign=False,
+        known_import_mods=frozenset({
+            "./security.js",
+            "./row_sync.js",
+            "./row_store.js",
+            "./legacy_ids.js",
+            "./deployed_shell.js",
+            "./approval_push.js",
+            "./webauthn.js",
+            "./totp.js",
+            "./gemini.js",
+            "./web_push.js",
+            "./save_log.js",
+            "./google_maps.js",
+        }),
+    )
+    if tier == "scoped":
+        extra = tuple(sorted(set(extra) | {_PREFLIGHT_GATE, _BUILD_TICKET_GATE, _BOOT_GATE}))
+    return tier, extra, why, syms
+
+
+def _classify_app_js_symbols(
+    base_b: bytes | None,
+    head_b: bytes | None,
+) -> tuple[str, tuple[tuple[str, str, str], ...], str, tuple[str, ...]]:
+    """Classify `isabi-app/js/app.js` via AST symbol-boundary diff inside the outer IIFE."""
+    return _classify_js_decl_module(
+        base_b,
+        head_b,
+        label="js/app.js",
+        iife_wrapped=True,
+        rules=_APP_SYMBOL_RULES,
+        core_deny_re=_APP_CORE_DENY_RE,
+        allow_window_assign=True,
+        known_import_mods=None,
+    )
 
 
 def fast_track_enabled() -> bool:
@@ -454,6 +1916,7 @@ def classify_diff_blobs(
     eff_site: list[str] = []
     gates: set[tuple[str, str, str]] = set()
     reasons: list[str] = []
+    scoped_symbols: list[str] = []
     saw_app_runtime = False
 
     # Inspect build/sync_app.py first when present so newly added RELEASE_GATES are known when checking build/verify_*.
@@ -476,12 +1939,22 @@ def classify_diff_blobs(
             reasons.append(why)
             continue
         if rel_n == "functions/_lib/d1_store.js":
-            kind, why = _classify_min_shell_only(base_b, head_b, _RE_D1_MIN_SHELL, "functions/_lib/d1_store.js")
+            kind, extra, why, syms = _classify_d1_store_symbols(base_b, head_b)
             if kind == "full":
                 return _full(why)
             eff_site.append(rel_n)
-            gates.update(_MIN_SHELL_GATES)
+            gates.update(extra)
             reasons.append(why)
+            scoped_symbols.extend(f"d1_store:{s}" for s in syms)
+            continue
+        if rel_n == "functions/app/api/[[route]].js":
+            kind, extra, why, syms = _classify_route_api_symbols(base_b, head_b)
+            if kind == "full":
+                return _full(why)
+            eff_site.append(rel_n)
+            gates.update(extra)
+            reasons.append(why)
+            scoped_symbols.extend(f"route:{s}" for s in syms)
             continue
         if rel_n in _SITE_SCOPED_GATES:
             eff_site.append(rel_n)
@@ -531,6 +2004,16 @@ def classify_diff_blobs(
             gates.add(("isabi-app", "build/verify_i18n_templates.mjs", "node"))
             saw_app_runtime = True
             reasons.append(why)
+            continue
+        if rel_n == "js/app.js":
+            kind, extra, why, syms = _classify_app_js_symbols(base_b, head_b)
+            if kind == "full":
+                return _full(why)
+            eff_app.append(rel_n)
+            gates.update(extra)
+            saw_app_runtime = True
+            reasons.append(why)
+            scoped_symbols.extend(f"app:{s}" for s in syms)
             continue
         if rel_n == "server.py":
             kind, why = _classify_min_shell_only(base_b, head_b, _RE_SRV_MIN_SHELL, "server.py")
@@ -587,7 +2070,7 @@ def classify_diff_blobs(
     summary = "; ".join(dict.fromkeys(reasons))
     if len(summary) > 160:
         summary = summary[:157] + "..."
-    return {
+    out = {
         "tier": "scoped",
         "reason": summary,
         "changedApp": sorted(eff_app),
@@ -595,6 +2078,9 @@ def classify_diff_blobs(
         "gates": sorted_gates,
         "scopeHash": scope_hash,
     }
+    if scoped_symbols:
+        out["scopedSymbols"] = list(dict.fromkeys(scoped_symbols))
+    return out
 
 
 def _git_raw_changes(repo: Path, base_ref: str, head_ref: str) -> tuple[bool, list[tuple[str, str, bytes | None, bytes | None]], str]:

@@ -347,8 +347,10 @@ DRIVE_BUSY_MAX = 30     # `drive` gives up after this many batches in a row that
 LEAD_RESULT_ENV = "ISABI_LEAD_RESULT_FILE"         # `drive` reads each batch's outcome from this file
 BATCH_LOG_ENV = "ISABI_RELEASE_BATCH_LOG"          # where `lead` keeps one line per batch (default ~/.theo/...)
 FULL_GATES_ENV = "ISABI_FULL_GATES"                # "1": force full 145-gate + desktop/mobile main suite even on scoped diffs
-POST_SWEEP_ENV = "ISABI_POST_SWEEP"                # "off": skip auto-spawning idle post-deploy full sweep after scoped done()
+POST_SWEEP_ENV = "ISABI_POST_SWEEP"                # "spawn"/"1": legacy self-spawn opt-in (default: host-idle scheduler in theo-hub)
 POST_SWEEP_DIR_ENV = "ISABI_POST_SWEEP_DIR"        # detached worktree & PID directory for post-deploy full sweep
+POST_SWEEP_STOP_ENV = "ISABI_POST_SWEEP_STOP_FILE" # stop-file path written by theo-hub when a release, quiet host, or battery interrupts
+POST_SWEEP_STALE_S = 5400    # seconds before a different host's `running` post-deploy sweep mark is considered orphaned
 DRIVE_WAIT_S = 1800     # `drive` waits this long for another session's release to end before returning WAITING
 _IDENT = {"GIT_AUTHOR_NAME": "ISABI release batch", "GIT_AUTHOR_EMAIL": "release-batch@isabi.invalid",
           "GIT_COMMITTER_NAME": "ISABI release batch", "GIT_COMMITTER_EMAIL": "release-batch@isabi.invalid"}
@@ -7265,10 +7267,10 @@ def _post_sweep_pid_alive(sweep_dir: Path) -> bool:
 
 
 def _maybe_spawn_post_sweep(cwd: Path) -> bool:
-    """Spawn detached `release_batch.py post-sweep --if-idle` when scoped releases leave a pending full backstop."""
-    if RL._release_backend(cwd) != "cloudflare" or os.environ.get("ISABI_RELEASE_LIVE_SHELL"):
+    """Host-idle `theo-hub` scheduler owns `post-sweep --if-idle` by default; legacy self-spawn runs only when opted in."""
+    if (os.environ.get(POST_SWEEP_ENV) or "").strip().lower() not in ("spawn", "1", "true", "auto"):
         return False
-    if (os.environ.get(POST_SWEEP_ENV) or "").strip().lower() in ("off", "0", "false", "no"):
+    if RL._release_backend(cwd) != "cloudflare" or os.environ.get("ISABI_RELEASE_LIVE_SHELL"):
         return False
     if _lead_exec is not _ORIG_LEAD_EXEC or _on_battery():
         return False
@@ -7295,36 +7297,96 @@ def _maybe_spawn_post_sweep(cwd: Path) -> bool:
         return False
 
 
-def post_sweep(cwd: Path = ISABI_ROOT, *, if_idle: bool = False, dry: bool = False, quiet: bool = False) -> tuple[str, str]:
+def _quiet_host_active() -> bool:
+    """True when Quiet Host mode is enabled on this PC (never cached across yield checks)."""
+    try:
+        BL._quiet_cache.clear()
+        return bool(BL.is_quiet_host_active(probe_disk=True))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _write_post_sweep_result(result_file: str | Path | None, payload: dict) -> None:
+    if not result_file:
+        return
+    try:
+        p = Path(result_file)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{p.name}.tmp-{os.getpid()}")
+        tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def post_sweep(
+    cwd: Path = ISABI_ROOT,
+    *,
+    if_idle: bool = False,
+    dry: bool = False,
+    quiet: bool = False,
+    stop_file: str | Path | None = None,
+    result_file: str | Path | None = None,
+) -> tuple[str, str]:
     """Run the deferred full 145-gate + desktop/mobile main suite in detached `origin/main` worktrees after a scoped
-    fast-track release, yielding immediately whenever the release line becomes active or the PC moves to battery."""
+    fast-track release, yielding immediately whenever the release line becomes active, Quiet Host is on, stop_file exists, or the PC moves to battery."""
     def say(text: str) -> None:
         if not quiet:
             print(text, flush=True)
+
+    raw_stop = str(stop_file or os.environ.get(POST_SWEEP_STOP_ENV) or "").strip()
+    stop_p = Path(raw_stop) if raw_stop else None
+
+    def _ret(state: str, msg: str, *, sha: str = "", count: int = 0, failed_gate: str = "") -> tuple[str, str]:
+        if not dry:
+            payload: dict[str, object] = {"state": state, "message": msg, "sha": sha, "entries": count}
+            if failed_gate:
+                payload["failedGate"] = failed_gate
+            _write_post_sweep_result(result_file, payload)
+        return state, msg
 
     app = app_root(cwd)
     for repo in (cwd, app):
         _fetch_main(repo)
     lock_sha, lock, line = read_state(cwd)
     site_tip = _out(["rev-parse", f"{RL.REMOTE}/main"], cwd)
+    host = socket.gethostname()
     sweep_dir = _post_sweep_dir()
     other_alive = _post_sweep_pid_alive(sweep_dir)
-    eligible_states = ("pending",) if other_alive else ("pending", "running")
+
+    def _sweep_entry_eligible(ps: dict) -> bool:
+        st_s = str(ps.get("state") or "")
+        if st_s == "pending":
+            return True
+        if st_s != "running" or other_alive:
+            return False
+        by = str(ps.get("by") or "").strip()
+        if not by or by.lower() == host.lower():
+            return True
+        at_dt = RL._parse_iso(str(ps.get("at") or ""))
+        if at_dt is None:
+            return True
+        return (RL._now() - at_dt).total_seconds() >= POST_SWEEP_STALE_S
+
     pending = [
         e for e in line
         if e.get("state") == "shipped"
         and not e.get("stopwatchClaim")
         and isinstance(e.get("postDeploySweep"), dict)
-        and e["postDeploySweep"].get("state") in eligible_states
+        and _sweep_entry_eligible(e["postDeploySweep"])
         and _parts_on_main(cwd, e, fetch=False)
     ]
     if not pending:
-        return "NOTHING", "no pending post-deploy full sweep."
+        return _ret("NOTHING", "no pending post-deploy full sweep.", sha=site_tip, count=0)
     if dry:
         ids_txt = ", ".join(e["id"] for e in pending)
         return "DRY", f"{len(pending)} shipped scoped entry/entries pending post-deploy full sweep: {ids_txt}."
 
     def _idle_block_reason() -> str:
+        if stop_p is not None and stop_p.exists():
+            return "stop requested"
+        if _quiet_host_active():
+            return "Quiet Host active"
         if _on_battery():
             return "PC is on battery"
         try:
@@ -7340,16 +7402,15 @@ def post_sweep(cwd: Path = ISABI_ROOT, *, if_idle: bool = False, dry: bool = Fal
     if if_idle:
         blk = _idle_block_reason()
         if blk:
-            return "BUSY", f"post-deploy full sweep deferred until idle ({blk})."
+            return _ret("BUSY", f"post-deploy full sweep deferred until idle ({blk}).", sha=site_tip, count=len(pending))
 
     sweep_dir.mkdir(parents=True, exist_ok=True)
     pid_file = sweep_dir / "post-sweep.pid"
     if _post_sweep_pid_alive(sweep_dir):
-        return "BUSY", "another post-deploy full sweep is already running on this PC."
+        return _ret("BUSY", "another post-deploy full sweep is already running on this PC.", sha=site_tip, count=len(pending))
     pid_file.write_text(json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "at": RL._iso(RL._now())}) + "\n",
                         encoding="utf-8")
     wt_site, wt_app = sweep_dir / "isabi", sweep_dir / "isabi-app"
-    host = socket.gethostname()
     iso_now = RL._iso(RL._now())
     marked_ids: list[str] = []
     settled = False
@@ -7365,8 +7426,13 @@ def post_sweep(cwd: Path = ISABI_ROOT, *, if_idle: bool = False, dry: bool = Fal
                 if cur.get("state") != "shipped":
                     return False
                 if only_running:
-                    return ps.get("state") == "running" and ps.get("sha") == site_tip
-                return ps.get("state") in ("pending", "running")
+                    by_cur = str(ps.get("by") or "").strip()
+                    return (
+                        ps.get("state") == "running"
+                        and ps.get("sha") == site_tip
+                        and (not by_cur or by_cur.lower() == host.lower())
+                    )
+                return _sweep_entry_eligible(ps)
 
             _set_fields(cwd, eid, {"postDeploySweep": payload}, only_if=_ok)
 
@@ -7411,7 +7477,7 @@ def post_sweep(cwd: Path = ISABI_ROOT, *, if_idle: bool = False, dry: bool = Fal
                     _update_pending_sweep({"state": "pending"}, only_running=True)
                     settled = True
                     say(f"[post-sweep] yielded before {u['key']}: {blk}")
-                    return "BUSY", f"post-deploy full sweep yielded to active line ({blk}); left pending."
+                    return _ret("BUSY", f"post-deploy full sweep yielded to active line ({blk}); left pending.", sha=site_tip, count=len(pending))
             u_log = logs / f"{tag}-{idx_u:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u['key'])[:40]}.log"
             u_env = dict(env)
             gate_out: Path | None = None
@@ -7431,20 +7497,27 @@ def post_sweep(cwd: Path = ISABI_ROOT, *, if_idle: bool = False, dry: bool = Fal
             if sync_tel is not None:
                 sync_tel.unlink(missing_ok=True)
             if rc != 0:
-                if if_idle and _on_battery():
+                yield_why = (
+                    "stop requested" if (stop_p is not None and stop_p.exists())
+                    else "Quiet Host active" if _quiet_host_active()
+                    else "battery" if _on_battery()
+                    else ""
+                )
+                if if_idle and yield_why:
                     _update_pending_sweep({"state": "pending"}, only_running=True)
                     settled = True
-                    return "BUSY", f"post-deploy full sweep hit battery during {u['key']}; left pending."
+                    return _ret("BUSY", f"post-deploy full sweep hit {yield_why} during {u['key']}; left pending.", sha=site_tip, count=len(pending))
                 _update_pending_sweep(
                     {"state": "failed", "at": RL._iso(RL._now()), "by": host, "sha": site_tip, "failedGate": u["key"]},
                     only_running=True,
                 )
                 settled = True
-                return "FAILED", f"post-deploy full sweep failed at {u['label']} (exit {rc}; log {u_log})."
+                return _ret("FAILED", f"post-deploy full sweep failed at {u['label']} (exit {rc}; log {u_log}).",
+                            sha=site_tip, count=len(pending), failed_gate=u["key"])
 
         _update_pending_sweep({"state": "ok", "at": RL._iso(RL._now()), "by": host, "sha": site_tip}, only_running=True)
         settled = True
-        return "OK", f"post-deploy full sweep passed for {len(pending)} shipped scoped entry/entries at {site_tip[:7]}."
+        return _ret("OK", f"post-deploy full sweep passed for {len(pending)} shipped scoped entry/entries at {site_tip[:7]}.", sha=site_tip, count=len(pending))
     finally:
         if marked_ids and not settled:
             try:
@@ -7698,8 +7771,10 @@ def main(argv: list[str] | None = None) -> int:
     dv.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     dv.add_argument("--full-gates", action="store_true", help="force full 145-gate + desktop/mobile main suite even on scoped diffs")
     ps = sub.add_parser("post-sweep", help="run deferred full 145-gate + main suite backstop after scoped fast-track deploys")
-    ps.add_argument("--if-idle", action="store_true", help="defer cleanly if the release line is active or PC is on battery")
+    ps.add_argument("--if-idle", action="store_true", help="defer cleanly if the release line is active, Quiet Host is on, stop_file exists, or PC is on battery")
     ps.add_argument("--dry", "--dry-run", dest="dry", action="store_true", help="report pending scoped sweeps without running")
+    ps.add_argument("--stop-file", default="", help="stop-file path watched between steps to yield cleanly")
+    ps.add_argument("--result", dest="result_file", default="", help="optional JSON output path for host-idle scheduler outcome")
     args = ap.parse_args(argv)
     if args.cmd in ("ship", "join") and getattr(args, "windowed", False) and getattr(args, "urgent", False):
         ap.error("--windowed and --urgent cannot be combined")
@@ -7793,7 +7868,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"RESULT: {state}: {msg}")
             return {"EMPTY": 0, "DONE": 0, "WAITING": 0}.get(state, 1)
         elif args.cmd == "post-sweep":
-            state, msg = post_sweep(cwd, if_idle=args.if_idle, dry=args.dry)
+            state, msg = post_sweep(cwd, if_idle=args.if_idle, dry=args.dry,
+                                    stop_file=args.stop_file, result_file=args.result_file)
             print(f"RESULT: {state}: {msg}")
             return 0 if state in ("OK", "NOTHING", "DRY", "BUSY") else 1
         else:
