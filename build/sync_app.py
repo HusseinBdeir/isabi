@@ -466,6 +466,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_off_hours_phase_b.mjs", "node"),  # Trimmed Phase B: Shift Classifier, #sales/#raw & #pbi shift filters, Off-Hours trend & 14d Night Cash audit, 1-tap Ghost WhatsApp Check
     ("isabi", "build/verify_statutory_seals_edge.mjs", "node"),  # Edge: statutory_filing_seals AES-256-GCM R2 + D1 metadata, RBAC, step-up & tamper guard
     ("isabi-app", "build/verify_official_books_phase_c.mjs", "node"),  # Official Books Phase C (Option C2) + Rec #3 + internal HT/VAT/TTC/CSV reconciliation across all 6 verticals
+    ("isabi-app", "build/verify_book_rules_stamp.mjs", "node"),  # statutory seals stamp the bookkeeping rules version (summary, manifest, cover, card, CSV); a later rule change reads as one labelled line
     ("isabi", "build/verify_client_portal_edge.mjs", "node"),  # Parameterized /app/client/:tenantSlug isolation, Owner-vs-Client JWT separation, entity scoping, presets, pins & workbook CRUD, 0-hardcoding gate
     ("isabi", "build/verify_owner_billing_edge.mjs", "node"),  # Edge: /app/api/owner_billing/* Platform Owner RBAC, Step-Up gate, single-use billing_bridge_tickets & proof binary pass-through
     ("isabi-app", "build/verify_bazooka_phase3.mjs", "node"),  # Bazooka Phase 3 Store Network Map (Leaflet, 15 STORES_GEO, 3km trade-zone rings, 1-click pin fine-tuning, RBAC, EN/AR/FR, 390x844 mobile dock)
