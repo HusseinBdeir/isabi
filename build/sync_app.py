@@ -481,6 +481,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_push_guard.py", "python"),         # no push to main while another session's release holds the lock (release_lock.py push-guard)
     ("isabi", "build/verify_i18n_rule_scope.py", "python"),    # added translation rules in build/i18n_engine.js / js/i18n.js take the fast path; other engine edits stay full
     ("isabi-app", "build/verify_company_switch.mjs", "node"),  # company buttons are one flat .co-switch tray; From/To pills centred sans-serif; Daily Ops presets match the stepper (every page x 6 industries, AR, Dark, phone)
+    ("isabi-app", "build/verify_bazooka_aggregators.mjs", "node"),  # Bazooka Client Portal Aggregator Statement & Payout Reconciliation Gate (contracts, 1-click column mapper, GL tie-out, 2-sheet dispute .xlsx, RBAC)
 ]
 
 

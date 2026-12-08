@@ -104,6 +104,8 @@ EDGE_RUNTIME_TABLES = {
     "client_user_totp",
     "client_user_passkeys",
     "client_auth_challenges",
+    "client_aggregator_mappings",
+    "client_aggregator_statements",
 }
 
 MULTI_INDUSTRY_COMPANIES = (

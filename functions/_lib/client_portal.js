@@ -44,6 +44,15 @@ import {
   buildSnapshotFromWorkbookSheets,
   unpackXlsxSheets
 } from './client_workbook.js';
+import {
+  MAX_MAPPINGS_PER_TENANT,
+  MAX_STATEMENTS_PER_TENANT,
+  MAX_STATEMENT_JSON_BYTES,
+  MAX_STATEMENT_RAW_BYTES,
+  normPlatformKey,
+  parseAndReconcileAggregatorStatement,
+  sanitizeSpreadsheetLabel
+} from './client_aggregators.js';
 import { proxyBillingUpstream } from './owner_billing.js';
 
 const CLIENT_SESSION_TTL_SEC = 60 * 60 * 24 * 14;
@@ -594,7 +603,11 @@ function scopeWorkbookMetaForAccess(wbMeta, doc, allowedEntities) {
 }
 
 async function sha256Hex(str) {
-  const dig = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(str || ''))));
+  return sha256BytesHex(new TextEncoder().encode(String(str || '')));
+}
+
+async function sha256BytesHex(bytes) {
+  const dig = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   let hex = '';
   for (let i = 0; i < dig.length; i++) hex += dig[i].toString(16).padStart(2, '0');
   return hex;
@@ -657,6 +670,42 @@ async function ensureClientAuthSchema(db) {
   ).run();
   await db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_client_auth_challenges_exp ON client_auth_challenges (expires_at_ms)'
+  ).run();
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS client_aggregator_mappings (
+       tenant_slug TEXT NOT NULL,
+       entity_key TEXT NOT NULL DEFAULT '*',
+       mapping_key TEXT NOT NULL,
+       platform_name TEXT NOT NULL DEFAULT '',
+       column_map_json TEXT NOT NULL DEFAULT '{}',
+       updated_by TEXT NOT NULL DEFAULT '',
+       updated_at TEXT NOT NULL DEFAULT '',
+       PRIMARY KEY (tenant_slug, entity_key, mapping_key)
+     )`
+  ).run();
+  await db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_client_agg_mappings_tenant ON client_aggregator_mappings (tenant_slug, updated_at DESC)'
+  ).run();
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS client_aggregator_statements (
+       id TEXT NOT NULL,
+       tenant_slug TEXT NOT NULL,
+       entity_key TEXT NOT NULL,
+       period TEXT NOT NULL,
+       platform_key TEXT NOT NULL,
+       platform_name TEXT NOT NULL DEFAULT '',
+       currency TEXT NOT NULL DEFAULT '',
+       file_name TEXT NOT NULL DEFAULT '',
+       sha256 TEXT NOT NULL DEFAULT '',
+       rows_json TEXT NOT NULL DEFAULT '[]',
+       summary_json TEXT NOT NULL DEFAULT '{}',
+       uploaded_by TEXT NOT NULL DEFAULT '',
+       uploaded_at TEXT NOT NULL DEFAULT '',
+       PRIMARY KEY (tenant_slug, id)
+     )`
+  ).run();
+  await db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_client_agg_stmts_scope ON client_aggregator_statements (tenant_slug, entity_key, period DESC)'
   ).run();
   _clientAuthSchemaDbs.add(db);
 }
@@ -1113,6 +1162,9 @@ async function loadTenantSnapshotRaw(env, tenantSlug) {
         ) {
           let rowCounts = {};
           try { rowCounts = JSON.parse(String(wbRow.row_counts_json || '{}')); } catch (_) { rowCounts = {}; }
+          if (!Array.isArray(wbDoc.aggregatorContracts) && Array.isArray(base.doc.aggregatorContracts)) {
+            wbDoc.aggregatorContracts = base.doc.aggregatorContracts;
+          }
           const wbSha = wbRow.sha256 ? String(wbRow.sha256) : await sha256Hex(wbText);
           return {
             doc: wbDoc,
@@ -1207,22 +1259,90 @@ async function listTenantPinOverrides(env, tenantSlug, doc, allowedEntities = []
   return out;
 }
 
+async function listTenantAggregatorMappings(env, tenantSlug, allowedEntities = []) {
+  if (!env || !env.DB) return [];
+  await ensureClientAuthSchema(env.DB);
+  const allowAll = Array.isArray(allowedEntities) && allowedEntities.includes('*');
+  const allowedSet = new Set(Array.isArray(allowedEntities) ? allowedEntities : []);
+  const res = await env.DB.prepare(
+    'SELECT entity_key, mapping_key, platform_name, column_map_json, updated_by, updated_at FROM client_aggregator_mappings WHERE tenant_slug = ?1 ORDER BY updated_at DESC LIMIT 60'
+  ).bind(tenantSlug).all().catch(() => ({ results: [] }));
+  return (res.results || [])
+    .filter(r => {
+      const ek = String(r.entity_key || '*').trim();
+      return allowAll || ek === '*' || allowedSet.has(ek);
+    })
+    .map(r => {
+      const ek = String(r.entity_key || '*').trim();
+      let columnMap = {};
+      try { columnMap = JSON.parse(String(r.column_map_json || '{}')); } catch (_) { columnMap = {}; }
+      return {
+        entityKey: ek,
+        mappingKey: String(r.mapping_key || ''),
+        platformName: String(r.platform_name || ''),
+        columnMap: (columnMap && typeof columnMap === 'object' && !Array.isArray(columnMap)) ? columnMap : {},
+        updatedBy: (!allowAll && ek === '*') ? '' : String(r.updated_by || ''),
+        updatedAt: String(r.updated_at || '')
+      };
+    });
+}
+
+async function listTenantAggregatorStatements(env, tenantSlug, allowedEntities = []) {
+  if (!env || !env.DB) return [];
+  await ensureClientAuthSchema(env.DB);
+  const allowAll = Array.isArray(allowedEntities) && allowedEntities.includes('*');
+  const allowedSet = new Set(Array.isArray(allowedEntities) ? allowedEntities : []);
+  const res = await env.DB.prepare(
+    'SELECT id, entity_key, period, platform_key, platform_name, currency, file_name, sha256, rows_json, summary_json, uploaded_by, uploaded_at FROM client_aggregator_statements WHERE tenant_slug = ?1 ORDER BY period DESC, platform_name ASC LIMIT 240'
+  ).bind(tenantSlug).all().catch(() => ({ results: [] }));
+  return (res.results || [])
+    .filter(r => allowAll || allowedSet.has(String(r.entity_key || '').trim()))
+    .map(r => {
+      let rows = [];
+      let summary = {};
+      try { rows = JSON.parse(String(r.rows_json || '[]')); } catch (_) { rows = []; }
+      try { summary = JSON.parse(String(r.summary_json || '{}')); } catch (_) { summary = {}; }
+      return {
+        id: String(r.id || ''),
+        entity_key: String(r.entity_key || ''),
+        period: String(r.period || ''),
+        platform_key: String(r.platform_key || ''),
+        platform_name: String(r.platform_name || ''),
+        currency: String(r.currency || ''),
+        fileName: String(r.file_name || ''),
+        sha256: String(r.sha256 || ''),
+        rows: Array.isArray(rows) ? rows : [],
+        summary: (summary && typeof summary === 'object' && !Array.isArray(summary)) ? summary : {},
+        uploadedBy: String(r.uploaded_by || ''),
+        uploadedAt: String(r.uploaded_at || '')
+      };
+    });
+}
+
 async function handleClientSnapshotGet(request, env, tenantSlug, access) {
   const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
   if (!loaded) {
     return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
   }
-  const [presets, pinOverrides] = await Promise.all([
+  const [presets, pinOverrides, aggregatorStatements, aggregatorMappings] = await Promise.all([
     listTenantPresets(env, tenantSlug, access.allowedEntities),
-    listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities)
+    listTenantPinOverrides(env, tenantSlug, loaded.doc, access.allowedEntities),
+    listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
+    listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
   ]);
   const presetsStamp = presets.length ? presets.map(p => `${p.id}:${p.updatedAt}`).join(',') : '0';
   const pinVals = Object.values(pinOverrides);
   const pinsStamp = pinVals.length
     ? pinVals.map(p => `${p.siteId}:${p.lat}:${p.lng}:${p.note}:${p.updatedAt}`).join(',')
     : '0';
+  const aggStamp = aggregatorStatements.length
+    ? aggregatorStatements.map(s => `${s.id}:${s.sha256}:${s.uploadedAt}`).join(',')
+    : '0';
+  const mapStamp = aggregatorMappings.length
+    ? aggregatorMappings.map(m => `${m.entityKey}:${m.mappingKey}:${m.updatedAt}`).join(',')
+    : '0';
   const scopeSig = `${access.role || ''}|${(Array.isArray(access.allowedEntities) ? access.allowedEntities : []).join(',')}`;
-  const etag = `"cs1-${loaded.sha.slice(0, 16)}-${(await sha256Hex(`${presetsStamp}|${pinsStamp}|${scopeSig}`)).slice(0, 10)}"`;
+  const etag = `"cs1-${loaded.sha.slice(0, 16)}-${(await sha256Hex(`${presetsStamp}|${pinsStamp}|${aggStamp}|${mapStamp}|${scopeSig}`)).slice(0, 10)}"`;
   const inm = String(request.headers.get('If-None-Match') || '').trim();
   if (inm && inm === etag) {
     return new Response(null, {
@@ -1241,6 +1361,8 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     snapshot: scopedDoc,
     presets,
     pinOverrides,
+    aggregatorStatements,
+    aggregatorMappings,
     workbook: scopeWorkbookMetaForAccess(loaded.workbookMeta, loaded.doc, access.allowedEntities),
     etag
   }, 200, {
@@ -1593,6 +1715,262 @@ async function handleClientWorkbook(request, env, tenantSlug, access, rawBytes, 
       }
     }
     return jsonResponse({ ok: true, tenantSlug, restoredBaseline: true });
+  }
+  return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
+}
+
+function decodeStatementBase64(rawStr) {
+  let b64 = String(rawStr || '').trim();
+  const commaIdx = b64.indexOf(',');
+  if (/^data:/i.test(b64) && commaIdx > 0) {
+    b64 = b64.slice(commaIdx + 1).trim();
+  }
+  if (!b64) return { ok: false, status: 400, error: 'Statement payload is empty.' };
+  const approxBytes = Math.floor((b64.length * 3) / 4);
+  if (approxBytes > MAX_STATEMENT_RAW_BYTES + 256) {
+    return { ok: false, status: 413, error: 'Statement file exceeds 4 MB upload limit.' };
+  }
+  try {
+    const bin = atob(b64);
+    if (bin.length > MAX_STATEMENT_RAW_BYTES) {
+      return { ok: false, status: 413, error: 'Statement file exceeds 4 MB upload limit.' };
+    }
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return { ok: true, bytes };
+  } catch (_) {
+    return { ok: false, status: 400, error: 'Invalid base64 statement encoding.' };
+  }
+}
+
+async function handleClientAggregators(request, env, tenantSlug, access, rawBytes, body, parseError, url) {
+  const loaded = await loadTenantSnapshotRaw(env, tenantSlug);
+  if (!loaded) {
+    return jsonResponse({ ok: false, error: 'Client snapshot not found.' }, 404);
+  }
+  await ensureClientAuthSchema(env.DB);
+  const hasAnyScope = Array.isArray(access.allowedEntities) && access.allowedEntities.length > 0;
+  const allowAll = Array.isArray(access.allowedEntities) && access.allowedEntities.includes('*');
+  const allowedSet = new Set(Array.isArray(access.allowedEntities) ? access.allowedEntities : []);
+
+  if (request.method === 'GET') {
+    const [statements, mappings] = await Promise.all([
+      listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
+      listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
+    ]);
+    return jsonResponse({ ok: true, tenantSlug, statements, mappings });
+  }
+  if (!access.canWritePresets || !hasAnyScope) {
+    return jsonResponse({ ok: false, error: 'Read-only client seat cannot modify aggregator statements.' }, 403);
+  }
+  if (request.method === 'POST') {
+    if (rawBytes > MAX_STATEMENT_JSON_BYTES) {
+      return jsonResponse({ ok: false, error: 'Statement upload request exceeds 6 MB limit.' }, 413);
+    }
+    if (parseError || !body || typeof body !== 'object' || Array.isArray(body)) {
+      return jsonResponse({ ok: false, code: 'invalid_json', error: 'Malformed JSON body.' }, 400);
+    }
+    const rawFiles = Array.isArray(body.files) && body.files.length
+      ? body.files.slice(0, 12)
+      : [{ fileName: body.fileName, fileBase64: body.fileBase64 }];
+    const parsedFiles = [];
+    const hashParts = [];
+    for (const rf of rawFiles) {
+      const fName = sanitizeSpreadsheetLabel(String((rf && rf.fileName) || '').replace(/.*[/\\]/, ''), 140);
+      if (!fName || !/\.(csv|tsv|xlsx)$/i.test(fName)) {
+        return jsonResponse({ ok: false, error: 'Please select a valid .csv, .tsv, or .xlsx statement file.' }, 400);
+      }
+      const dec = decodeStatementBase64(rf && rf.fileBase64);
+      if (!dec.ok) {
+        return jsonResponse({ ok: false, error: dec.error }, dec.status || 400);
+      }
+      parsedFiles.push({ fileName: fName, rawBytes: dec.bytes });
+      hashParts.push(await sha256BytesHex(dec.bytes));
+    }
+    const rawName = sanitizeSpreadsheetLabel(parsedFiles.map(f => f.fileName).join(' + '), 140);
+    const savedMappings = await listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities);
+    const parsed = await parseAndReconcileAggregatorStatement({
+      fileName: parsedFiles[0].fileName,
+      rawBytes: parsedFiles[0].rawBytes,
+      files: parsedFiles,
+      doc: loaded.doc,
+      allowedEntities: access.allowedEntities,
+      savedMappings,
+      columnMap: (body.columnMap && typeof body.columnMap === 'object' && !Array.isArray(body.columnMap)) ? body.columnMap : null,
+      defaultPlatform: String(body.defaultPlatform || '').trim(),
+      defaultPeriod: String(body.defaultPeriod || '').trim(),
+      requestedSheet: String(body.sheetName || '').trim(),
+      dryRun: body.dryRun === true,
+    });
+    if (!parsed.ok) {
+      return jsonResponse({ ok: false, code: parsed.code, error: parsed.error }, parsed.status || 422);
+    }
+
+    const fileHash = parsedFiles.length === 1
+      ? hashParts[0]
+      : await sha256BytesHex(new TextEncoder().encode(hashParts.join('|')));
+    const existingRes = await env.DB.prepare(
+      'SELECT id, file_name, sha256, uploaded_at FROM client_aggregator_statements WHERE tenant_slug = ?1'
+    ).bind(tenantSlug).all().catch(() => ({ results: [] }));
+    const existingById = new Map((existingRes.results || []).map(r => [String(r.id || ''), r]));
+    const conflicts = (Array.isArray(parsed.batches) ? parsed.batches : [])
+      .map(b => {
+        const prev = existingById.get(b.id);
+        if (!prev || String(prev.sha256 || '') === fileHash) return null;
+        return {
+          id: b.id,
+          entityKey: b.entityKey,
+          period: b.period,
+          platformName: b.platformName,
+          previousFileName: String(prev.file_name || ''),
+          previousUploadedAt: String(prev.uploaded_at || ''),
+        };
+      })
+      .filter(Boolean);
+
+    if (body.dryRun === true) {
+      return jsonResponse({
+        ok: true,
+        dryRun: true,
+        tenantSlug,
+        ...parsed,
+        willReplace: conflicts.length > 0,
+        conflicts,
+      });
+    }
+
+    if (conflicts.length > 0 && body.replaceExisting !== true) {
+      return jsonResponse({
+        ok: false,
+        code: 'replace_required',
+        conflicts,
+        error: 'One or more store-month platform batches already exist with a different file. Confirm replacement before applying.',
+      }, 409);
+    }
+
+    const newCount = parsed.batches.filter(b => !existingById.has(b.id)).length;
+    if (existingById.size + newCount > MAX_STATEMENTS_PER_TENANT) {
+      return jsonResponse({ ok: false, error: 'Maximum aggregator statement limit reached for this workspace.' }, 409);
+    }
+
+    const nowIso = new Date().toISOString();
+    const actor = String(access.email || access.userId || '');
+    const stmts = parsed.batches.map(b => env.DB.prepare(
+      `INSERT INTO client_aggregator_statements (
+         id, tenant_slug, entity_key, period, platform_key, platform_name, currency,
+         file_name, sha256, rows_json, summary_json, uploaded_by, uploaded_at
+       ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+       ON CONFLICT(tenant_slug, id) DO UPDATE SET
+         entity_key = excluded.entity_key,
+         period = excluded.period,
+         platform_key = excluded.platform_key,
+         platform_name = excluded.platform_name,
+         currency = excluded.currency,
+         file_name = excluded.file_name,
+         sha256 = excluded.sha256,
+         rows_json = excluded.rows_json,
+         summary_json = excluded.summary_json,
+         uploaded_by = excluded.uploaded_by,
+         uploaded_at = excluded.uploaded_at`
+    ).bind(
+      b.id,
+      tenantSlug,
+      b.entityKey,
+      b.period,
+      b.platformKey,
+      b.platformName,
+      b.currency,
+      rawName,
+      fileHash,
+      JSON.stringify(b.rows),
+      JSON.stringify(b.summary),
+      actor,
+      nowIso
+    ));
+    if (stmts.length) {
+      await env.DB.batch(stmts);
+    }
+
+    const hasCustomMap = Boolean(body.columnMap && typeof body.columnMap === 'object' && !Array.isArray(body.columnMap) && Object.keys(body.columnMap).length);
+    if (body.saveMapping === true && parsed.appliedMap && (String(body.defaultPlatform || '').trim() || parsed.batches.length === 1 || hasCustomMap)) {
+      const mapPlatName = String(body.defaultPlatform || (parsed.batches.length === 1 ? parsed.batches[0].platformName : '') || 'Default').trim();
+      const mapKey = normPlatformKey(mapPlatName);
+      const mapEntityKey = allowAll ? '*' : (parsed.summary.entities[0] || '');
+      if (mapEntityKey) {
+        const mCnt = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM client_aggregator_mappings WHERE tenant_slug = ?1')
+          .bind(tenantSlug).first().catch(() => ({ cnt: 0 }));
+        const mEx = await env.DB.prepare(
+          'SELECT mapping_key FROM client_aggregator_mappings WHERE tenant_slug = ?1 AND entity_key = ?2 AND mapping_key = ?3 LIMIT 1'
+        ).bind(tenantSlug, mapEntityKey, mapKey).first().catch(() => null);
+        if (mEx || Number((mCnt && mCnt.cnt) || 0) < MAX_MAPPINGS_PER_TENANT) {
+          await env.DB.prepare(
+            `INSERT INTO client_aggregator_mappings (
+               tenant_slug, entity_key, mapping_key, platform_name, column_map_json, updated_by, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(tenant_slug, entity_key, mapping_key) DO UPDATE SET
+               platform_name = excluded.platform_name,
+               column_map_json = excluded.column_map_json,
+               updated_by = excluded.updated_by,
+               updated_at = excluded.updated_at`
+          ).bind(
+            tenantSlug,
+            mapEntityKey,
+            mapKey,
+            sanitizeSpreadsheetLabel(mapPlatName, 64),
+            JSON.stringify(parsed.appliedMap),
+            actor,
+            nowIso
+          ).run();
+        }
+      }
+    }
+
+    const [statements, mappings] = await Promise.all([
+      listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
+      listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
+    ]);
+    return jsonResponse({
+      ok: true,
+      tenantSlug,
+      summary: parsed.summary,
+      statements,
+      mappings
+    });
+  }
+  if (request.method === 'DELETE') {
+    const delAll = String(url.searchParams.get('all') || '').trim() === '1';
+    if (delAll) {
+      if (!allowAll) {
+        return jsonResponse({ ok: false, error: 'Clearing all aggregator statements requires full workspace scope.' }, 403);
+      }
+      await env.DB.prepare('DELETE FROM client_aggregator_statements WHERE tenant_slug = ?1').bind(tenantSlug).run();
+      const [statements, mappings] = await Promise.all([
+        listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
+        listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
+      ]);
+      return jsonResponse({ ok: true, tenantSlug, statements, mappings });
+    }
+    const id = String(url.searchParams.get('id') || (body && body.id) || '').trim();
+    if (!id) {
+      return jsonResponse({ ok: false, error: 'Statement id is required.' }, 400);
+    }
+    const target = await env.DB.prepare('SELECT id, entity_key FROM client_aggregator_statements WHERE id = ?1 AND tenant_slug = ?2 LIMIT 1')
+      .bind(id, tenantSlug).first();
+    if (!target) {
+      return jsonResponse({ ok: false, error: 'Aggregator statement not found.' }, 404);
+    }
+    const targetEntity = String(target.entity_key || '').trim();
+    if (!allowAll && (!targetEntity || !allowedSet.has(targetEntity))) {
+      return jsonResponse({ ok: false, error: 'Statement belongs to a restricted entity.' }, 403);
+    }
+    await env.DB.prepare('DELETE FROM client_aggregator_statements WHERE id = ?1 AND tenant_slug = ?2').bind(id, tenantSlug).run();
+    const [statements, mappings] = await Promise.all([
+      listTenantAggregatorStatements(env, tenantSlug, access.allowedEntities),
+      listTenantAggregatorMappings(env, tenantSlug, access.allowedEntities)
+    ]);
+    return jsonResponse({ ok: true, tenantSlug, statements, mappings });
   }
   return jsonResponse({ ok: false, error: 'Method not allowed.' }, 405);
 }
@@ -2408,6 +2786,9 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
   }
   if (action === 'workbook') {
     return handleClientWorkbook(request, env, tenantSlug, access, rawBytes, body, parseError);
+  }
+  if (action === 'aggregators') {
+    return handleClientAggregators(request, env, tenantSlug, access, rawBytes, body, parseError, url);
   }
   if (action === 'auth/step-up') {
     return handleClientStepUp(request, env, tenantSlug, access, body, parseError);

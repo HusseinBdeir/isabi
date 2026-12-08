@@ -85,7 +85,7 @@ try:
     ok("kiosk_totp is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp" in schema_cols and "kiosk_totp" in RUNTIME)
     ok("kiosk_totp_audit is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "kiosk_totp_audit" in schema_cols and "kiosk_totp_audit" in RUNTIME)
     ok("statutory_filing_seals is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", "statutory_filing_seals" in schema_cols and "statutory_filing_seals" in RUNTIME)
-    client_tables = ("client_tenants", "client_users", "client_sessions", "client_presets", "client_store_pins", "client_invoices", "client_payments", "client_payment_events", "client_retainer_schedules", "billing_bridge_tickets", "client_workbooks", "client_user_totp", "client_user_passkeys", "client_auth_challenges")
+    client_tables = ("client_tenants", "client_users", "client_sessions", "client_presets", "client_store_pins", "client_invoices", "client_payments", "client_payment_events", "client_retainer_schedules", "billing_bridge_tickets", "client_workbooks", "client_user_totp", "client_user_passkeys", "client_auth_challenges", "client_aggregator_mappings", "client_aggregator_statements")
     for ct in client_tables:
         ok(f"{ct} is listed in 0001_schema.sql and EDGE_RUNTIME_TABLES", ct in schema_cols and ct in RUNTIME)
     ok("release_data_only.EDGE_OWNED covers all EDGE_RUNTIME_TABLES incl. geo, passkey, totp, statutory seal & client portal tables", set(rdo.EDGE_OWNED) >= set(eds.EDGE_RUNTIME_TABLES) and {"geo_audit_log", "geo_gate_suggestions", "user_passkeys", "passkey_challenges", "user_totp", "user_totp_push", "user_totp_challenges", "user_totp_push_nonces", "kiosk_totp", "kiosk_totp_audit", "statutory_filing_seals", *client_tables} <= set(rdo.EDGE_OWNED))
@@ -118,6 +118,8 @@ try:
     conn.execute("CREATE TABLE client_user_totp (tenant_slug TEXT NOT NULL, user_id TEXT NOT NULL, secret_enc TEXT NOT NULL DEFAULT '', PRIMARY KEY (tenant_slug, user_id))")
     conn.execute("CREATE TABLE client_user_passkeys (id TEXT PRIMARY KEY, tenant_slug TEXT NOT NULL, user_id TEXT NOT NULL, credential_id TEXT NOT NULL)")
     conn.execute("CREATE TABLE client_auth_challenges (id TEXT PRIMARY KEY, tenant_slug TEXT NOT NULL, purpose TEXT NOT NULL)")
+    conn.execute("CREATE TABLE client_aggregator_mappings (tenant_slug TEXT NOT NULL, entity_key TEXT NOT NULL DEFAULT '*', mapping_key TEXT NOT NULL, platform_name TEXT NOT NULL DEFAULT '', PRIMARY KEY (tenant_slug, entity_key, mapping_key))")
+    conn.execute("CREATE TABLE client_aggregator_statements (id TEXT NOT NULL, tenant_slug TEXT NOT NULL, entity_key TEXT NOT NULL, period TEXT NOT NULL, platform_key TEXT NOT NULL, PRIMARY KEY (tenant_slug, id))")
     conn.execute("INSERT INTO customers VALUES ('c-local-1', 'Acme')")
     conn.execute("INSERT INTO push_subscriptions VALUES ('ps-local-1', 'https://fcm.googleapis.com/fcm/send/local-test', 'u-test')")
     conn.execute("INSERT INTO override_requests VALUES ('ovr-1-deadbeef', 'pending', 'u-test')")
@@ -143,6 +145,8 @@ try:
     conn.execute("INSERT INTO client_user_totp VALUES ('tenant_alpha', 'cu-local-1', 'v1.test')")
     conn.execute("INSERT INTO client_user_passkeys VALUES ('cpk-local-1', 'tenant_alpha', 'cu-local-1', 'cred-client-1')")
     conn.execute("INSERT INTO client_auth_challenges VALUES ('cach-local-1', 'tenant_alpha', 'login')")
+    conn.execute("INSERT INTO client_aggregator_mappings VALUES ('tenant_alpha', '*', 'agg_a', 'Aggregator A')")
+    conn.execute("INSERT INTO client_aggregator_statements VALUES ('alpha_north::2026-09::agg_a', 'tenant_alpha', 'alpha_north', '2026-09', 'agg_a')")
     conn.commit()
     conn.close()
 
@@ -164,6 +168,8 @@ try:
     prev[eds.encode_row_key("client_store_pins", ("tenant_alpha", "tenant_alpha_s1"))] = "0" * 64
     prev[eds.encode_row_key("client_workbooks", ("tenant_alpha",))] = "0" * 64
     prev[eds.encode_row_key("client_user_totp", ("tenant_alpha", "cu-live-1"))] = "0" * 64
+    prev[eds.encode_row_key("client_aggregator_mappings", ("tenant_alpha", "*", "agg_a"))] = "0" * 64
+    prev[eds.encode_row_key("client_aggregator_statements", ("tenant_alpha", "alpha_north::2026-09::agg_a"))] = "0" * 64
     man.write_text(json.dumps({"row_hashes": prev}), encoding="utf-8")
     files_d, meta_d = eds.export_all(delta=True, offline=False, manifest_path=man, db_path=dbp,
                                      out_dir=tmp / "delta", include_snapshot=False)

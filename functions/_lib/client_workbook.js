@@ -1257,6 +1257,9 @@ export function buildSnapshotFromWorkbookSheets(sheets, baseDoc, currentDoc, all
       hqSummaries: nextHqSummaries,
       channelMixMonthly: nextChMix,
       channelPnlSummaries: nextChPnl,
+      aggregatorContracts: Array.isArray(curDoc.aggregatorContracts) && curDoc.aggregatorContracts.length
+        ? curDoc.aggregatorContracts
+        : (Array.isArray(baseDoc.aggregatorContracts) ? baseDoc.aggregatorContracts : []),
       storeBreakeven: nextBep,
       payrollRosters: nextPayrollRosters,
       statutoryAudits: Array.isArray(curDoc.statutoryAudits) ? curDoc.statutoryAudits : (Array.isArray(baseDoc.statutoryAudits) ? baseDoc.statutoryAudits : []),
