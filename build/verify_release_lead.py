@@ -2857,9 +2857,9 @@ def main() -> int:  # noqa: PLR0915
             tick()
             os.environ[RB.PASSES_ENV] = "off"
             st_bfo, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_off change", app_branch="wt/bf_off", full=True)
-            check(st_bfo == "PASSED" and bool((bf_seen.get(RB.BROWSER_FREE_KEY) or {}).get("out")) and "sync" in bf_seen
-                  and bf_seen["sync"].get("in") is None,
-                  "14f with ISABI_RELEASE_PASSES=off the browser-free passes are not handed to the sync step")
+            check(st_bfo == "PASSED" and RB.BROWSER_FREE_KEY in bf_seen and (bf_seen.get(RB.BROWSER_FREE_KEY) or {}).get("out") is None
+                  and "sync" in bf_seen and bf_seen["sync"].get("in") is None,
+                  "14f with ISABI_RELEASE_PASSES=off no passes file is written and nothing is handed to the sync step")
             bf_seen.clear()
             os.environ[RB.PASSES_ENV] = "on"   # the hand-off cases below (put back as it was after 14f)
 

@@ -6594,7 +6594,10 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             unit_env, notes_file = env, None
             bf_out: Path | None = None
             sync_handed = False   # the sync was told of the browser-free gates' passes
-            if key == BROWSER_FREE_KEY and any(u["key"] == "sync" for u in units):
+            # Only when they can be handed on (full level, passes on, the sync not already kept): each pass written
+            # costs sync_app.py two git reads of both trees.
+            if (key == BROWSER_FREE_KEY and level == "full" and _passes_on() and "sync" not in have
+                    and any(u["key"] == "sync" for u in units)):
                 bf_out = logs / f"{tag}-{i:02d}-browser-free-passes.json"
                 bf_out.unlink(missing_ok=True)
                 unit_env = {**env, GATE_PASSES_OUT_ENV: str(bf_out)}
@@ -6832,7 +6835,9 @@ BROWSER_FREE_FLAG = "--browser-free-gates"
 BROWSER_FREE_KEY = "static:browser-free-gates"
 BROWSER_FREE_TIMEOUT_S = 3600   # 600 s a gate, twice, plus a quarantined gate's serial runs: the gate is named first
 BROWSER_FREE_JOBS = "4"   # ISABI_SYNC_JOBS unless the shell sets one: a preflight shares the PC with a leader's sync
-BROWSER_FREE_GATE_TIMEOUT_S = "600"   # each gate's limit there; a gate plus its second run stays under the unit's
+# Each gate's limit there: a loaded PC's slowest browser-free gate (verify_release_fast_track.py) has taken 160 to 360 s,
+# so 1200 s leaves room (it had 1800 s inside the sync); a gate plus its second run stays under the unit's 3600 s.
+BROWSER_FREE_GATE_TIMEOUT_S = "1200"
 
 
 def _browser_free_unit(cwd: Path, app: Path) -> dict | None:
