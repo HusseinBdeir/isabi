@@ -21,6 +21,8 @@ import io
 import os
 import pathlib
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -380,6 +382,143 @@ def main() -> int:  # noqa: PLR0915
               "9 the command line refuses --windowed with --priority before anything is read")
         check('sub.add_parser("prioritize"' in src and 'p.add_argument("--priority"' in src and 'pf.add_argument("--priority"' in src,
               "9 ship, join and preflight take --priority, and prioritize is a command")
+
+        # ------------------------------------------------------------------ 10. the owner's ticket button
+        # (owner 2026-12-08: "for the priority I want it to be a button, not a prompt"): Ship next on a change with no
+        # entry ticket has the PC that got the tap run its preflight (`ticket --id`) and put the ticket on it; no session
+        # is woken. The preflight itself is stood in for here (verify_release_lead.py proves the real one); everything
+        # around it runs on the line as it is.
+        for x in RB.read_line(S[0]):
+            if x.get("state") == "waiting":
+                quiet(RB.leave, S[0], x["id"], force=True)
+        real_preflight = RB.preflight
+        calls: list[dict] = []
+        seen_run: list[dict] = []
+        outcome = ["PASSED"]
+
+        def write_ticket(site: pathlib.Path, branch: str, gates_: list[str], holder: str) -> None:
+            """What a passing preflight leaves on this PC for these commits."""
+            app = site.parent / "isabi-app"
+            git(site, "fetch", "-q", "origin")
+            sha = RB._remote_branch(app, branch, "isabi-app")
+            RB._write_json_atomic(RB._ticket_path({"app": {"branch": branch, "sha": sha}}), {
+                "v": RB.STORE_V, "app": sha, "site": "", "mainShell": "", "key": "test", "trees": {}, "units": ["main"],
+                "main": {"app": git(app, "rev-parse", "origin/main"), "site": git(site, "rev-parse", "origin/main")},
+                "level": "full", "gates": list(gates_), "at": RL._iso(RL._now()), "by": holder, "pc": "test"})
+
+        def fake_preflight(cwd, *, holder, summary="", app_branch="", site_branch="", gates=(), change="",
+                           priority=False, quiet=False, **_k):  # noqa: ARG001
+            calls.append({"holder": holder, "app_branch": app_branch, "site_branch": site_branch, "gates": list(gates),
+                          "priority": priority, "summary": summary})
+            cur = next((x for x in RB.read_line(cwd) if (x.get("app") or {}).get("branch") == app_branch
+                        and x.get("state") == "waiting"), {})
+            run = RB._ticket_run(cur) or {}
+            seen_run.append({**run, "live": RB._ticket_run_live(run)})
+            if outcome[0] == "PASSED":
+                write_ticket(cwd, app_branch, list(gates), holder)
+                return "PASSED", "main plus this change passed 2 steps (full); the entry ticket is written."
+            if outcome[0] == "FAILED":
+                return "FAILED", ("main:boot failed (exit 1) on main plus this change alone: the change does not get its "
+                                  "ticket. Log: C:/x/pf/preflight-main.log. If the same check fails on plain main too...")
+            if outcome[0] == "RAISE":
+                raise RuntimeError("the PC ran out of disk")
+            return outcome[0], "the change does not merge with current main (js/app.js). Rebase the branch onto origin/main"
+
+        RB.preflight = fake_preflight
+        try:
+            os.environ[RB.TICKETS_ENV] = "off"   # they join the way a session joined before its preflight: no ticket
+            t1, t2, t3, t4, t5 = (join(5, f"t{i}") for i in range(1, 6))
+            os.environ[RB.TICKETS_ENV] = "on"
+            tick()
+            quiet(RB.prioritize, S[5], t1["id"], by="owner (THEO app)")
+            tick()
+            (st1, msg1), out1 = said(RB.ticket_entry, S[0], t1["id"], by="owner (THEO app)")
+            e1 = V.entry(S[0], t1["id"])
+            check(st1 == "PASSED" and RB._has_ticket(e1) and not e1.get("ticketRun") and not e1.get("ticketVoid")
+                  and (e1.get("priority") or {}).get("by") == "owner (THEO app)" and "The ticket is on" in msg1
+                  and out1.lstrip().startswith(RB.TICKET_RUN_STARTED),
+                  "10 the button runs the preflight on this PC and puts the ticket on the change in line (mark kept)")
+            check(len(calls) == 1 and calls[0]["app_branch"] == "wt/t1" and calls[0]["site_branch"] == ""
+                  and calls[0]["priority"] is True and calls[0]["holder"] == "owner (THEO app)"
+                  and calls[0]["gates"] == list(e1.get("gates") or []) and calls[0]["summary"] == "t1 change"
+                  and seen_run and seen_run[0].get("live") is True and seen_run[0].get("pc") == socket.gethostname()
+                  and seen_run[0].get("by") == "owner (THEO app)",
+                  "10 it checks the entry's own branch and gates as the owner's priority preflight, and the line shows it running")
+            order = [x["id"] for x in RB._hold_pick(S[0], apps[0], RB._waiting(RB.read_line(S[0])), fetch=False)]
+            check(order == [t1["id"]], "10 with its ticket the change is led next; the others still wait for theirs")
+            (st1b, _m), _o = said(RB.ticket_entry, S[0], t1["id"], by="owner")
+            check(st1b == "ALREADY" and len(calls) == 1, "10 a change that has its ticket: nothing is run")
+
+            outcome[0] = "FAILED"
+            (st2, _m), _o = said(RB.ticket_entry, S[0], t2["id"], by="owner (THEO app)")
+            e2 = V.entry(S[0], t2["id"])
+            void2 = e2.get("ticketVoid") or {}
+            check(st2 == "FAILED" and not RB._has_ticket(e2) and not e2.get("ticketRun")
+                  and "main:boot failed" in str(void2.get("why")) and "Log:" not in str(void2.get("why"))
+                  and void2.get("pc") == socket.gethostname() and void2.get("by") == "owner (THEO app)",
+                  "10 a failed check is written on the change as a failed preflight's is (what failed, where); no run mark left")
+            st_p, msg_p, _f = RB.poll_once(S[4], t2["id"])
+            check(st_p == "WAITING" and "no entry ticket" in msg_p and "main:boot failed" in msg_p,
+                  "10 its session is told what failed")
+
+            outcome[0] = "CLASH"
+            (st3, _m), _o = said(RB.ticket_entry, S[0], t3["id"], by="owner")
+            r3 = RB._ticket_run(V.entry(S[0], t3["id"])) or {}
+            check(st3 == "CLASH" and r3.get("state") == "CLASH" and bool(r3.get("ended"))
+                  and "does not merge" in str(r3.get("why")) and not RB._ticket_run_live(r3),
+                  "10 a clash with main is kept on the change's run mark, with its end")
+            outcome[0] = "RAISE"
+            (st3b, _m), _o = said(RB.ticket_entry, S[0], t3["id"], by="owner")
+            r3b = RB._ticket_run(V.entry(S[0], t3["id"])) or {}
+            check(st3b == "ERROR" and r3b.get("state") == "ERROR" and "out of disk" in str(r3b.get("why")),
+                  "10 a fault while it runs is written too: the change never reads as checked by a run that is over")
+
+            tick()
+            other = {"at": RL._iso(RL._now()), "pc": "OTHER-PC", "pid": 4242, "by": "owner (phone)"}
+            RB._set_fields(S[0], t3["id"], {"ticketRun": other})
+            n_calls = len(calls)
+            err_live = raises(RB.ticket_entry, S[0], t3["id"], by="owner")[1]
+            check("being checked already" in err_live and "OTHER-PC" in err_live and len(calls) == n_calls
+                  and (RB._ticket_run(V.entry(S[0], t3["id"])) or {}).get("pc") == "OTHER-PC",
+                  "10 a run alive on another PC: a second tap is refused, and that run's mark is left as it is")
+            tick(RB.TICKET_RUN_LIVE_S + 5)
+            check(not RB._ticket_run_live(RB._ticket_run(V.entry(S[0], t3["id"]))),
+                  "10 a run with no beat for TICKET_RUN_LIVE_S stops counting (its PC slept or its process was cut off)")
+            gone = int(subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True,
+                                      text=True, check=True).stdout.strip())
+            here = {"at": RL._iso(RL._now()), "pc": socket.gethostname(), "pid": gone, "by": "owner"}
+            check(not RB._ticket_run_live(here) and RB._ticket_run_live({**here, "pid": os.getpid()}),
+                  "10 a run started on this PC by a process that is gone stops counting at once")
+            outcome[0] = "PASSED"
+            (st3c, _m), _o = said(RB.ticket_entry, S[0], t3["id"], by="owner")
+            check(st3c == "PASSED" and RB._has_ticket(V.entry(S[0], t3["id"])),
+                  "10 once the other run is over, the button runs and the ticket goes on")
+
+            V.feature(apps[4], "wt/t4", {"js/t4.js": "t4, newer\n"})   # its session pushed newer commits after joining
+            n_calls = len(calls)
+            err_mv = raises(RB.ticket_entry, S[0], t4["id"], by="owner")[1]
+            r4 = RB._ticket_run(V.entry(S[0], t4["id"])) or {}
+            check("has moved since it joined" in err_mv and len(calls) == n_calls and r4.get("state") == "REFUSED"
+                  and "has moved" in str(r4.get("why")),
+                  "10 a branch that moved after its join is refused (its session joins those), and the change says why")
+            check("is not in the line" in raises(RB.ticket_entry, S[0], "20260101T000000Z-deadbeef")[1],
+                  "10 an entry that is not in the line: refused")
+
+            tick()
+            RB._set_fields(S[0], t5["id"], {"ticketRun": {**other, "at": RL._iso(RL._now()), "ended": RL._iso(RL._now()),
+                                                         "state": "CLASH", "why": "x"}})
+            write_ticket(S[4], "wt/t5", [], "session 5")   # its session ran its own preflight
+            quiet(RB.join, S[4], holder="session 5", summary="t5 change", app_branch="wt/t5")
+            e5 = V.entry(S[0], t5["id"])
+            check(RB._has_ticket(e5) and not e5.get("ticketRun"),
+                  "10 its session's own join with a ticket still works, and clears a finished run's mark")
+            src = (BUILD / "release_batch.py").read_text(encoding="utf-8")
+            check('tk = sub.add_parser("ticket"' in src and 'elif args.cmd == "ticket":' in src
+                  and RB.TICKET_RUN_STARTED == "TICKET-RUN: started",
+                  "10 ticket is a command, and its start line is the one the THEO hub waits for")
+        finally:
+            RB.preflight = real_preflight
+            os.environ[RB.TICKETS_ENV] = "off"
     finally:
         for k, v in saved.items():
             if v is None:

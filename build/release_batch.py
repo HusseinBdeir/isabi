@@ -1536,6 +1536,8 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                 changes["ticket"] = ticket  # an entry that waited without one (joined before the rule) keeps its place
                 if old.get("ticketVoid"):
                     changes["ticketVoid"] = None
+                if _ticket_run(old) and not _ticket_run_live(_ticket_run(old)):
+                    changes["ticketRun"] = None   # the end of an owner's ticket run says nothing once a ticket is on it
             if not in_live_batch:
                 if windowed and not urgent:
                     now_w = RL._now()
@@ -1733,13 +1735,217 @@ def prioritize(cwd: Path, entry_id: str, *, by: str = "", off: bool = False, qui
               "ships in a batch of its own.")
         if not _has_ticket(new):
             print(f"NOTE: it has no entry ticket yet, so no batch takes it until its session has run: "
-                  f"{_preflight_hint(new, new.get('gates') or [])} --priority, and joined again.")
+                  f"{_preflight_hint(new, new.get('gates') or [])} --priority, and joined again; or, on the owner's word, "
+                  f"until this PC has run it for the change in line: python build/release_batch.py ticket --id {new['id']}")
         elif _held(new):
             print(f"NOTE: it is held until {(new.get('hold') or {}).get('until', '?')} after a failed check; the mark does "
                   "not lift that hold.")
         if lock_sha and not RL.is_expired(lock, 0):
             print(f"A batch is being released now ({RL.describe(lock)}): this change leads the one after it.")
     return _pub(new)
+
+
+# ------------------------------------------------------------------------------------------- the owner's ticket button
+#
+# Owner 2026-12-08 ("build ideas #1, #2 and #3, but for the priority I want it to be a button, not a prompt"): a change
+# put first that waits with no entry ticket was still not led until its own session ran its preflight and joined again,
+# and that session may be idle or closed. Now the owner's tap in the THEO app (Ship next, or Check now on a change
+# already first) has the PC that got the tap run that preflight itself: `ticket --id <entry>`, started in the background
+# by the THEO hub (theo-hub unsaved-work.js startReleaseEntryTicket). No session is woken and no prompt is sent.
+#   - Only the commits that wait in line, with the gates the entry named: a branch that moved after its join is refused
+#     (its session joins the newer commits itself), and the ticket goes on the entry only while it still waits with
+#     those same commits, as the session's own join would have put it there.
+#   - While it runs the entry says so (`ticketRun`: when, which PC and process, a beat every TICKET_RUN_BEAT_S), so every
+#     PC and the phone show the change as being checked, and a second tap on any PC is refused while the run is alive.
+#     A run whose PC slept or whose process was cut off stops counting after TICKET_RUN_LIVE_S with no beat.
+#   - A failed check is written on the entry as a failed preflight's is (`ticketVoid`, saying what failed); a clash with
+#     main, a battery stop, a refusal or a fault is kept on `ticketRun` with its end, so the row can say why.
+#   - Nothing else on the entry changes: its place, its priority mark, its gates, its holder. Its session may still run
+#     its own preflight and join: whichever passes first gives the ticket (join clears a finished `ticketRun`).
+TICKET_RUN_BEAT_S = 600
+TICKET_RUN_LIVE_S = 1800
+TICKET_RUN_STARTED = "TICKET-RUN: started"   # the hub waits for this line (theo-hub unsaved-work.js)
+TICKET_RUN_WHY_MAX = 240
+
+
+def _ticket_run(e: dict) -> dict | None:
+    """The owner's ticket run of an entry ({at, pc, pid, by, beat?, ended?, state?, why?}), or None."""
+    r = e.get("ticketRun") if isinstance(e, dict) else None
+    return r if isinstance(r, dict) and r.get("at") else None
+
+
+def _ticket_run_live(run: dict | None, now: dt.datetime | None = None) -> bool:
+    """Is this ticket run still going? Not once it has ended, when its last beat is older than TICKET_RUN_LIVE_S, or when
+    it was started on this PC by a process that is gone."""
+    if not run or run.get("ended"):
+        return False
+    cur = now if now is not None else RL._now()
+    beat = RL._parse_iso(str(run.get("beat") or run.get("at") or ""))
+    if beat is None or (cur - beat).total_seconds() > TICKET_RUN_LIVE_S:
+        return False
+    try:
+        pid = int(run.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid and str(run.get("pc") or "").lower() == socket.gethostname().lower():
+        return _pid_alive(pid)
+    return True
+
+
+def _ticket_run_text(run: dict) -> str:
+    return f"on {run.get('pc') or '?'} since {run.get('at') or '?'} (at the word of {run.get('by') or '?'})"
+
+
+def _short_why(msg: str) -> str:
+    """What failed, for the entry: the message without its log path (the PC that ran it keeps the log)."""
+    text = " ".join(str(msg or "").split())
+    return (text.split(" Log: ")[0] or text)[:TICKET_RUN_WHY_MAX]
+
+
+def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False) -> tuple[str, str]:
+    """The owner's ticket button: run the preflight of a change that waits in line with no entry ticket, here, for its own
+    commits and gates, and put the ticket on it when it passes (see above). Returns (state, message):
+    PASSED   the preflight passed and the entry carries its ticket now
+    ALREADY  the entry has its ticket already (nothing was run)
+    FAILED / CLASH / BATTERY   as preflight; written on the entry
+    NOTHING  its commits are on main already
+    MOVED    it passed, but the line no longer holds these commits (the ticket stays on this PC for a join of them)
+    ERROR    a fault while it ran; written on the entry
+    Raises BatchError when the entry cannot be checked (not in line, not waiting, in the batch being released, its branch
+    moved, a run of it is alive already); when the entry waits, that refusal is written on it too."""
+    def say(text: str) -> None:
+        if not quiet:
+            print(text, flush=True)
+
+    by = " ".join(str(by or "").split())[:80] or "owner"
+    lock_sha, lock, line = read_state(cwd)
+    e = _find(line, entry_id)
+    if e is None:
+        raise BatchError(f"{entry_id} is not in the line (see status).")
+    eid = e["id"]
+    if e.get("state") != "waiting":
+        raise BatchError(f"{eid} is not waiting ({e.get('state')}): only a change that waits in line is checked here.")
+    if bool(lock_sha) and (e.get("batch") or {}).get("lockId") == lock.get("lockId"):
+        raise BatchError(f"{eid} is in the batch being released now by {(e.get('batch') or {}).get('holder', '?')}: it is "
+                         "going out already.")
+    if _has_ticket(e):
+        say(f"{eid} has its entry ticket already: nothing to run.")
+        return "ALREADY", f"{eid} has its entry ticket already."
+    parts = {k: {"branch": str((e.get(k) or {}).get("branch") or ""), "sha": str((e.get(k) or {}).get("sha") or "")}
+             for k in ("app", "site") if (e.get(k) or {}).get("sha") and (e.get(k) or {}).get("branch")}
+    gates = [str(g) for g in (e.get("gates") or []) if isinstance(g, str)]
+    me = {"at": RL._iso(RL._now()), "pc": socket.gethostname(), "pid": os.getpid(), "by": by}
+
+    def same(x: dict) -> bool:
+        return (x.get("state") == "waiting"
+                and all((x.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site")))
+
+    def free(x: dict) -> bool:
+        return same(x) and not _has_ticket(x) and not _ticket_run_live(_ticket_run(x))
+
+    def mine(x: dict) -> bool:
+        r = _ticket_run(x)
+        return (same(x) and r is not None and not r.get("ended")
+                and all(str(r.get(k)) == str(me[k]) for k in ("at", "pc", "pid")))
+
+    def ended(state: str, why: str) -> dict:
+        return {**me, "ended": RL._iso(RL._now()), "state": state, "why": _short_why(why)}
+
+    def refuse(why: str) -> BatchError:
+        # Kept on the entry so its row says why; never over a run of it that is alive (that run's mark stays).
+        with contextlib.suppress(RL.LockError, OSError):
+            _set_fields(cwd, eid, {"ticketRun": ended("REFUSED", why)}, only_if=free, tries=2)
+        return BatchError(why)
+
+    run0 = _ticket_run(e)
+    if _ticket_run_live(run0):
+        raise BatchError(f"{eid} is being checked already, {_ticket_run_text(run0)}: its ticket comes when that passes.")
+    if not parts:
+        raise refuse(f"{eid} names no pushed commits to check.")
+    try:
+        app = app_root(cwd) if "app" in parts else None
+    except RL.LockError as exc:
+        raise refuse(f"isabi-app cannot be found next to this checkout ({str(exc)[:160]})") from None
+    for kind, repo in (("app", app), ("site", cwd)):
+        if kind not in parts or repo is None:
+            continue
+        label = "isabi-app" if kind == "app" else "isabi"
+        try:
+            now_sha = _remote_branch(repo, parts[kind]["branch"], label)
+        except RL.LockError as exc:
+            raise refuse(f"its {label} branch cannot be read here ({str(exc)[:200]})") from None
+        if now_sha != parts[kind]["sha"]:
+            raise refuse(f"its {label} branch {parts[kind]['branch']} has moved since it joined ({parts[kind]['sha'][:7]} "
+                         f"waits in line, the branch is at {now_sha[:7]}): its session joins the newer commits itself")
+    if _set_fields(cwd, eid, {"ticketRun": me}, only_if=free) is None:
+        cur = _find(read_line(cwd), eid)
+        if cur is not None and _has_ticket(cur):
+            return "ALREADY", f"{eid} got its entry ticket while this check was being started."
+        if cur is not None and _ticket_run_live(_ticket_run(cur)):
+            raise BatchError(f"{eid} is being checked already, {_ticket_run_text(_ticket_run(cur))}.")
+        raise BatchError(f"{eid} changed while its check was being started (its session joined other commits, or it "
+                         "left the line); see status.")
+    say(f"{TICKET_RUN_STARTED} {eid} on {me['pc']} (process {me['pid']})")
+
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(TICKET_RUN_BEAT_S):
+            try:   # a missed beat only shortens how long other PCs count the run as alive
+                _set_fields(cwd, eid, {"ticketRun": {**me, "beat": RL._iso(RL._now())}}, only_if=mine, tries=2)
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+    beater = threading.Thread(target=beat, name=f"ticket-beat-{eid}", daemon=True)
+    beater.start()
+    change_rec = e.get("change") if isinstance(e.get("change"), dict) else {}
+    declared = str(change_rec.get("kind") or "") if change_rec.get("from") == "declared" else ""
+    try:
+        try:
+            state, msg = preflight(cwd, holder=by, summary=str(e.get("summary") or ""),
+                                   app_branch=(parts.get("app") or {}).get("branch", ""),
+                                   site_branch=(parts.get("site") or {}).get("branch", ""), gates=gates, change=declared,
+                                   priority=bool(_priority(e)), quiet=quiet)
+        except RL.LockError as exc:
+            state, msg = "ERROR", str(exc)
+        except Exception as exc:  # noqa: BLE001  (written on the entry, so the row never says "Checking" for a dead run)
+            state, msg = "ERROR", f"{type(exc).__name__}: {exc}"
+    finally:
+        stop.set()
+        beater.join(timeout=5)
+
+    fields: dict
+    if state == "PASSED":
+        try:
+            ticket = _ticket_for_join(cwd, parts, gates, "")
+        except RL.LockError as exc:
+            state, msg = "ERROR", f"the preflight passed, but its ticket does not count for the change in line: {exc}"
+        else:
+            put = (_set_fields(cwd, eid, {"ticket": ticket, "ticketVoid": None, "ticketRun": None}, only_if=same)
+                   if ticket is not None else None)
+            if put is not None:
+                say(f"TICKET: {eid} carries its entry ticket now: the line leads it like any change that has one.")
+                return "PASSED", f"{msg} The ticket is on {eid} in the line now."
+            if ticket is None:
+                state, msg = "ERROR", "entry tickets are off on this PC, so there is no ticket to put on the change."
+            else:
+                with contextlib.suppress(RL.LockError, OSError):
+                    _set_fields(cwd, eid, {"ticketRun": None}, only_if=mine, tries=2)
+                return "MOVED", (f"{msg} But {eid} no longer waits with these commits (its session joined newer ones, or it "
+                                 "left the line): the ticket stays on this PC for a join of these same commits.")
+    if state == "FAILED":
+        fields = {"ticketVoid": {"at": RL._iso(RL._now()), "by": by, "pc": me["pc"], "why": _short_why(msg)},
+                  "ticketRun": None}
+    elif state == "NOTHING":
+        fields = {"ticketRun": None}
+    else:
+        fields = {"ticketRun": ended(state, msg)}
+    try:
+        _set_fields(cwd, eid, fields, only_if=lambda x: mine(x) or free(x), tries=4)
+    except (RL.LockError, OSError) as exc:
+        say(f"NOTE: the result could not be written on {eid} ({str(exc)[:160]}); its run stops counting within "
+            f"{TICKET_RUN_LIVE_S // 60} minutes.")
+    return state, msg
 
 
 def _remember(cwd: Path, entry: dict) -> None:
@@ -1884,6 +2090,9 @@ def poll_once(cwd: Path, entry_id: str, *, known: dict | None = None, free_for_s
     if not _has_ticket(e) and not _parts_on_main(cwd, e, fetch=False):
         void = e.get("ticketVoid") if isinstance(e.get("ticketVoid"), dict) else {}
         lost = f" Its earlier ticket is void: a preflight of these same commits failed ({_void_text(void)})." if void else ""
+        run = _ticket_run(e)
+        if _ticket_run_live(run):
+            lost += f" Its entry check is running on the owner's word, {_ticket_run_text(run)}: the ticket comes when it passes."
         return "WAITING", (f"{e['id']} has no entry ticket, so no batch takes it (its place in line is kept).{lost} Run, in "
                            f"the background: {_preflight_hint(e, e.get('gates') or [])} and then the same ship or join "
                            "command again."), free
@@ -4040,6 +4249,34 @@ def _select_scoped_micro_lane(
     return {"cands": picked, "cap": micro_cap}
 
 
+# No batch is led from the PC's main isabi checkout (owner 2026-12-08, idea #3 of the Ship next hand-off): a batch led
+# from ~/bhfirms/isabi left it on its release/batch-* branch, which the hourly catch-up never moves (it fast-forwards a
+# checkout only while it stands on main), so tools that read "what is on main" from it (the THEO hub's Ship next and
+# ticket button, the push guard's fallback copy) read a batch instead. A batch is led from a worktree of its own (the
+# host's driver has one under ~/.theo/release-driver); a batch already led from the main checkout still finishes there.
+MAIN_CHECKOUT_ENV = "ISABI_MAIN_CHECKOUT"                    # where the main checkout is (tests); default ~/bhfirms/isabi
+LEAD_IN_MAIN_CHECKOUT_ENV = "ISABI_LEAD_IN_MAIN_CHECKOUT"    # "1": lead from it anyway (--in-main-checkout)
+
+
+def _main_checkout_refusal(cwd: Path) -> str:
+    """Why no batch is taken in `cwd` ('' when one may be): it is the PC's main isabi checkout."""
+    if os.environ.get(LEAD_IN_MAIN_CHECKOUT_ENV, "").strip() == "1":
+        return ""
+    raw = os.environ.get(MAIN_CHECKOUT_ENV, "").strip()
+    main_co = Path(raw) if raw else Path.home() / "bhfirms" / "isabi"
+    try:
+        here = os.path.normcase(os.path.realpath(str(cwd)))
+        there = os.path.normcase(os.path.realpath(str(main_co)))
+    except (OSError, ValueError):
+        return ""
+    if here != there:
+        return ""
+    return (f"{cwd} is this PC's main isabi checkout: a batch led here leaves it on its release/batch-* branch, which the "
+            "hourly catch-up never moves, and the tools that read main from it would read the batch. Lead from a "
+            "worktree of your own (git worktree add ~/.theo/wt/<session>/isabi origin/main, isabi-app beside it), or let "
+            "the host's driver lead; a change in line keeps its place. Only on the owner's word: --in-main-checkout.")
+
+
 def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int = RL.DEFAULT_TTL_MIN,
          quiet: bool = False, max_changes: int | None = None, flush_window: bool = False,
          scoped_first: bool | None = None) -> dict:
@@ -4049,6 +4286,9 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
     holder = holder.strip()
     if not holder:
         raise BatchError("--holder is needed (who is releasing)")
+    why_main = _main_checkout_refusal(cwd)
+    if why_main:
+        raise BatchError(f"no batch is taken here: {why_main}")
     if _on_battery():   # lead and ship ask first and answer BATTERY / WAITING; this stops a take typed by hand
         raise BatchError(f"this PC runs on battery: no batch is taken (browser suites time out on battery). Take it on AC "
                          f"({BATTERY_HOLD_ENV}=off takes one anyway).")
@@ -9771,6 +10011,12 @@ def _add_ship_args(p: argparse.ArgumentParser) -> None:
     _add_change_arg(p)
 
 
+def _add_main_checkout_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--in-main-checkout", action="store_true",
+                   help="only on the owner's word: lead a batch from this PC's main isabi checkout (~/bhfirms/isabi) "
+                        "although it then stands on the batch branch until someone moves it back to main")
+
+
 def _add_scoped_first_args(p: argparse.ArgumentParser, *, drive_default: bool = False) -> None:
     sfx = " (default in drive)" if drive_default else ""
     grp = p.add_mutually_exclusive_group()
@@ -9801,6 +10047,7 @@ def main(argv: list[str] | None = None) -> int:
     sh.add_argument("--wait", type=int, default=DEFAULT_WAIT_S, help="seconds to wait before returning WAITING (default 540)")
     sh.add_argument("--max", type=int, default=None, dest="max_changes", metavar="N",
                     help=f"if you lead: at most N changes in the batch (default {MAX_BATCH}, or {MAX_BATCH_ENV}; 0 = no limit)")
+    _add_main_checkout_arg(sh)
     sh.add_argument("--no-keepalive", action="store_true",
                     help="legacy no-op (waiting entries stay eligible up to 7 days without heartbeats)")
     j = sub.add_parser("join", help="join the line without waiting (host driver ships; stays eligible up to 7 days)")
@@ -9833,6 +10080,12 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--by", default="", help="who gave the word (default: this session's id)")
     pr.add_argument("--off", action="store_true", help="take the mark off: the change goes back to where it joined the line")
     pr.add_argument("--json", action="store_true", help="print the entry as it is afterwards")
+    tk = sub.add_parser("ticket", help="only on the owner's word: run, on this PC, the preflight of a change that waits in "
+                                       "line with no entry ticket (its own commits and gates), and put the ticket on it "
+                                       "when it passes; no session is woken (the THEO app's ticket button). Takes as "
+                                       "long as a preflight: run it in the background")
+    tk.add_argument("--id", required=True, help="the entry (its id, or the 8 characters after the dash)")
+    tk.add_argument("--by", default="", help="who gave the word (default: this session's id)")
     w = sub.add_parser("wait", help="wait for an entry: shipped, left out, or its turn to lead")
     w.add_argument("--id", required=True)
     w.add_argument("--wait", type=int, default=DEFAULT_WAIT_S)
@@ -9848,6 +10101,7 @@ def main(argv: list[str] | None = None) -> int:
                    help=f"at most N changes in the batch (default {MAX_BATCH}, or {MAX_BATCH_ENV}; 0 = no limit)")
     t.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     _add_scoped_first_args(t)
+    _add_main_checkout_arg(t)
     d = sub.add_parser("drop", help="leader: leave a change out (its gate failed) and rebuild the batch")
     d.add_argument("entry")
     d.add_argument("--reason", required=True)
@@ -9872,6 +10126,7 @@ def main(argv: list[str] | None = None) -> int:
     ld.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     ld.add_argument("--full-gates", action="store_true", help="force full 145-gate + desktop/mobile main suite even on scoped diffs")
     _add_scoped_first_args(ld)
+    _add_main_checkout_arg(ld)
     dv = sub.add_parser("drive", help="lead batch after batch until the line is empty (one driver session for the line); "
                                       "run it in the background")
     dv.add_argument("--holder", required=True)
@@ -9891,12 +10146,15 @@ def main(argv: list[str] | None = None) -> int:
     dv.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     dv.add_argument("--full-gates", action="store_true", help="force full 145-gate + desktop/mobile main suite even on scoped diffs")
     _add_scoped_first_args(dv, drive_default=True)
+    _add_main_checkout_arg(dv)
     ps = sub.add_parser("post-sweep", help="run deferred full 145-gate + main suite backstop after scoped fast-track deploys")
     ps.add_argument("--if-idle", action="store_true", help="defer cleanly if the release line is active, Quiet Host is on, stop_file exists, or PC is on battery")
     ps.add_argument("--dry", "--dry-run", dest="dry", action="store_true", help="report pending scoped sweeps without running")
     ps.add_argument("--stop-file", default="", help="stop-file path watched between steps to yield cleanly")
     ps.add_argument("--result", dest="result_file", default="", help="optional JSON output path for host-idle scheduler outcome")
     args = ap.parse_args(argv)
+    if getattr(args, "in_main_checkout", False):
+        os.environ[LEAD_IN_MAIN_CHECKOUT_ENV] = "1"   # read by take (and by lead and drive through it)
     if args.cmd in ("ship", "join") and getattr(args, "windowed", False) and getattr(args, "urgent", False):
         ap.error("--windowed and --urgent cannot be combined")
     if args.cmd in ("ship", "join") and getattr(args, "windowed", False) and getattr(args, "priority", False):
@@ -9962,6 +10220,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(got, ensure_ascii=False, indent=1))
             else:
                 print(f"RESULT: {'OFF' if args.off else 'PRIORITY'}: {got['id']}")
+        elif args.cmd == "ticket":
+            by = args.by.strip() or default_holder("") or "owner"
+            state, msg = ticket_entry(cwd, args.id, by=by)
+            print(f"RESULT: {state}: {msg}")
+            return 0 if state in ("PASSED", "ALREADY", "NOTHING") else 5 if state == "BATTERY" else 3
         elif args.cmd == "wait":
             state, msg = wait(cwd, args.id, wait_s=args.wait)
             print(f"RESULT: {state}: {msg}")

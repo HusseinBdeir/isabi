@@ -2411,6 +2411,56 @@ def main() -> int:  # noqa: PLR0915
             for eid_wc in win_clean_ids:
                 if eid_wc in line_ids(A):
                     quiet(RB.leave, A, eid_wc, force=True)
+
+        # No batch is led from the PC's main isabi checkout (owner 2026-12-08, idea #3 of the Ship next hand-off): take
+        # refuses there with the way out, and takes nothing; another worktree of the same PC leads as before; the owner's
+        # --in-main-checkout lets it lead there anyway; a batch already led there still finishes.
+        mc_keys = (RB.MAIN_CHECKOUT_ENV, RB.LEAD_IN_MAIN_CHECKOUT_ENV)
+        mc_saved = {k: os.environ.get(k) for k in mc_keys}
+        mc_ids: list[str] = []
+        try:
+            for k in mc_keys:
+                os.environ.pop(k, None)
+            feature(appB, "wt/main_co", {"js/mainco.js": "mainco\n"})
+            tick()
+            e_mc = quiet(RB.join, B, holder="mainco", summary="main checkout change", app_branch="wt/main_co")
+            mc_ids.append(e_mc["id"])
+            os.environ[RB.MAIN_CHECKOUT_ENV] = str(A)
+            kind_mc, err_mc = raises(RB.take, A, holder="drv")
+            check(kind_mc == "BatchError" and "main isabi checkout" in err_mc and "--in-main-checkout" in err_mc
+                  and "~/.theo/wt/" in err_mc and not RL.read_remote_lock(A)[0] and not RB._local_json(A, RB.BATCH_FILE)
+                  and e_mc["id"] in line_ids(A, "waiting"),
+                  "take refuses in the PC's main isabi checkout, says where to lead from, and takes no lock")
+            b_wt = quiet(RB.take, C, holder="drv")
+            check([x["id"] for x in b_wt["entries"]] == [e_mc["id"]],
+                  "another worktree of the same PC leads the same change as before")
+            quiet(RB.abort, C)
+            os.environ[RB.MAIN_CHECKOUT_ENV] = str(A) + os.sep   # the same folder, written another way
+            check("main isabi checkout" in raises(RB.take, A, holder="drv")[1],
+                  "the main checkout is recognised however its path is written")
+            os.environ[RB.LEAD_IN_MAIN_CHECKOUT_ENV] = "1"
+            b_own = quiet(RB.take, A, holder="drv")
+            check([x["id"] for x in b_own["entries"]] == [e_mc["id"]] and RL.read_remote_lock(A)[0],
+                  "--in-main-checkout (the owner's word) leads from the main checkout anyway")
+            os.environ.pop(RB.LEAD_IN_MAIN_CHECKOUT_ENV, None)
+            check(RB._local_json(A, RB.BATCH_FILE).get("lockId") and not RB._main_checkout_refusal(C),
+                  "a batch already led from the main checkout stays its own, and other worktrees are never refused")
+            quiet(RB.abort, A)
+            src_mc = (BUILD / "release_batch.py").read_text(encoding="utf-8")
+            check(all(f"_add_main_checkout_arg({p})" in src_mc for p in ("sh", "t", "ld", "dv"))
+                  and "os.environ[LEAD_IN_MAIN_CHECKOUT_ENV] = \"1\"" in src_mc,
+                  "ship, take, lead and drive take --in-main-checkout, and it reaches take")
+        finally:
+            for k, v in mc_saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            if RL.read_remote_lock(A)[0]:
+                quiet(RB.abort, A)
+            for eid_mc in mc_ids:
+                if eid_mc in line_ids(A):
+                    quiet(RB.leave, A, eid_mc, force=True)
     finally:
         for k, v in saved.items():
             if v is None:
