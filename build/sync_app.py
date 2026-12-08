@@ -482,6 +482,8 @@ RELEASE_GATES = [
     ("isabi", "build/verify_i18n_rule_scope.py", "python"),    # added translation rules in build/i18n_engine.js / js/i18n.js take the fast path; other engine edits stay full
     ("isabi-app", "build/verify_company_switch.mjs", "node"),  # company buttons are one flat .co-switch tray; From/To pills centred sans-serif; Daily Ops presets match the stepper (every page x 6 industries, AR, Dark, phone)
     ("isabi-app", "build/verify_bazooka_aggregators.mjs", "node"),  # Bazooka Client Portal Aggregator Statement & Payout Reconciliation Gate (contracts, 1-click column mapper, GL tie-out, 2-sheet dispute .xlsx, RBAC)
+    ("isabi-app", "build/verify_kept_copies_check.py", "python"),  # --check-kept-copies: a live kept entry without its Excel copy/lines fails; restore parity; read-only
+    ("isabi-app", "build/verify_sync_floor_row.mjs", "node"),  # Cloud Sync Floor row (Users & Security): floor sources, states, EN/AR/FR, 390px
 ]
 
 

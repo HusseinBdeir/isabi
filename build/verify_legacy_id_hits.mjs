@@ -6,8 +6,8 @@
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  MIN_SYNC_SHELL_VER, capMinShellVerForRead, compareShellVer, effectiveMinSyncShellVer, handleIndustryDomainStore,
-  handleSync, holdMinShellVer, stripServerOwnedCustomRows
+  MIN_SYNC_SHELL_VER, capMinShellVerForRead, compareShellVer, effectiveMinSyncShellVer, effectiveMinSyncShellVerForDoc,
+  handleIndustryDomainStore, handleSync, holdMinShellVer, stripServerOwnedCustomRows
 } from '../functions/_lib/d1_store.js';
 import { DEPLOYED_SHELL_VER } from '../functions/_lib/deployed_shell.js';
 import {
@@ -398,6 +398,23 @@ const mfgPatch = (extra, ts) => ({ op: 'patch', doc: 'mfg_web_store', ...(ts ? {
   const stillStored = JSON.parse(d1.rows("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'mfg_web_store'")[0].payload_json).minShellVer;
   ok('through /api/sync get_mfg: a stranded value is served capped, and the read writes nothing',
     rg.ok && rg.docs.mfg_web_store.minShellVer === DEPLOYED_SHELL_VER && stillStored === above, { served: rg.docs && rg.docs.mfg_web_store.minShellVer, stillStored });
+  // Every read answer names the floor a push must meet now, beside the documents, for every seat (js/app.js Cloud Sync
+  // Floor row): never the stored minSyncShellVer alone, which can sit under MIN_SYNC_SHELL_VER (red-team 2026-12-08).
+  {
+    const ENTRY_SEAT = { sub: 'u10', role: 'Entry', companies: 'WTC', email: 'entry@example.test' };
+    d1.exec(`UPDATE edge_kv_store SET payload_json = json_set(payload_json, '$.minSyncShellVer', '19.6.1') WHERE doc_key = 'mfg_web_store'`);
+    const rLow = await (await handleSync(syncReq(g1), env, ENTRY_SEAT, g1, ctx)).json();
+    d1.exec(`UPDATE edge_kv_store SET payload_json = json_set(payload_json, '$.minSyncShellVer', '${DEPLOYED_SHELL_VER}') WHERE doc_key = 'mfg_web_store'`);
+    const rHi = await (await handleSync(syncReq(g1), env, OWNER, g1, ctx)).json();
+    const gNm = { op: 'get_mfg', doc: 'mfg_web_store', ifNoneMatchEtag: String(rHi.etag || '') };
+    const rNm = await (await handleSync(syncReq(gNm), env, OWNER, gNm, ctx)).json();
+    d1.exec(`UPDATE edge_kv_store SET payload_json = json_remove(payload_json, '$.minSyncShellVer') WHERE doc_key = 'mfg_web_store'`);
+    ok('through /api/sync get_mfg: every whole read carries the enforced sync floor (stored floor under MIN_SYNC_SHELL_VER, above it); a not-modified answer adds no field',
+      rLow.ok === true && rLow.minSyncShellVer === effectiveMinSyncShellVer()
+      && rHi.ok === true && rHi.minSyncShellVer === effectiveMinSyncShellVerForDoc({ minSyncShellVer: DEPLOYED_SHELL_VER })
+      && rNm.notModified === true && !('minSyncShellVer' in rNm),
+      { low: rLow.minSyncShellVer, hi: rHi.minSyncShellVer, nm: [rNm.notModified, rNm.minSyncShellVer], eff: effectiveMinSyncShellVer() });
+  }
   const effFloor = effectiveMinSyncShellVer();
   const effParts = effFloor.split('.').map(Number);
   const oneBelowFloor = (effParts.length && effParts[effParts.length - 1] > 0)
