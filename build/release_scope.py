@@ -1847,16 +1847,19 @@ def _rule_pair_at(toks: Sequence[tuple[str, str, int, int, int, bool]], i: int) 
     return var, j + 1
 
 
-def _parse_rule_pairs(toks: Sequence[tuple[str, str, int, int, int, bool]]) -> tuple[str, int] | None:
-    """(match variable, number of rules) when `toks` is one or more whole translation rules, else None."""
+def _parse_rule_pairs(toks: Sequence[tuple[str, str, int, int, int, bool]]) -> tuple[str, int, set[str]] | None:
+    """(match variable, number of rules, the text variables they read) when `toks` is one or more whole translation
+    rules, else None."""
     i, n, var, rules = 0, len(toks), "", 0
+    texts: set[str] = set()
     while i < n:
         got = _rule_pair_at(toks, i)
         if got is None or (var and got[0] != var):
             return None
+        texts.add(toks[i + 2][1])
         var, i = got
         rules += 1
-    return (var, rules) if rules else None
+    return (var, rules, texts) if rules else None
 
 
 def _classify_i18n_engine_rules(base_text: str, head_text: str, label: str, *, wrap: str = "") -> tuple[str, str]:
@@ -1909,7 +1912,7 @@ def _classify_i18n_engine_rules(base_text: str, head_text: str, label: str, *, w
         if parsed is None:
             return "full", (f"{label}: added lines that are not whole translation rules "
                             "(m = text.match(/.../); if (m) return lang === 'ar' ? `...` : `...`;)")
-        var, n_rules = parsed
+        var, n_rules, texts = parsed
         depth = tuple(ht[first][2:5])
         prev = ht[first - 1] if first > 0 else None
         if prev is None or prev[0] not in (";", "{", "}") or tuple(prev[2:5]) != depth:
@@ -1923,6 +1926,9 @@ def _classify_i18n_engine_rules(base_text: str, head_text: str, label: str, *, w
             return "full", (f"{label}: the statement after an added rule is not another rule of the same shape "
                             f"({var} = ....match(...); if ({var}) return lang === 'ar' ? '...' : '...';): the new rule "
                             "could change what the code after it sees, or answer in a shape its function does not")
+        if texts != {ht[last + 3][1]}:
+            # The new rules read the text the rule after them reads: a misspelt name would throw for every string.
+            return "full", f"{label}: an added rule reads {', '.join(sorted(texts))}, the rule after it {ht[last + 3][1]}"
         rules += n_rules
     if not rules:
         return "scoped", f"{label}: comments or blank lines only"

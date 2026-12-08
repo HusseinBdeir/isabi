@@ -178,6 +178,8 @@ def main() -> int:
             add_after_first("    m = trimmed.split(',');\n    if (m) return lang === 'ar' ? 'س' : 'x';\n\n"),
         "a string rule among rules that answer { out, ok } (evalCore; red-team 2026-12-08)":
             ENGINE.replace("    m = trimmed.match(/^Locked$/i);\n", MIN_RULE + "    m = trimmed.match(/^Locked$/i);\n"),
+        "a rule that reads a misspelt text variable (trimed; red-team 2026-12-08)":
+            add_after_first(MIN_RULE.replace("m = trimmed.match", "m = trimed.match")),
         "a rule right before a rule that is a block, not the one-line shape":
             ENGINE.replace("    m = trimmed.match(/^Moved", MIN_RULE + "    m = trimmed.match(/^Moved"),
     }
