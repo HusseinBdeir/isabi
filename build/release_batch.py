@@ -5997,6 +5997,10 @@ def _hold_leader_sync_mark(cwd: Path, batch: dict, *, label: str, timeout_s: flo
     def _heartbeat() -> None:
         while not stop_ev.wait(LEADER_SYNC_HEARTBEAT_S):
             try:
+                try:
+                    seen_mtime = mark_path.stat().st_mtime_ns
+                except OSError:
+                    seen_mtime = None
                 cur = _read_json_file(mark_path)
                 now_ms = int(time.time() * 1000)
                 rolled = min(hard_end_ms, now_ms + horizon_ms)
@@ -6005,9 +6009,17 @@ def _hold_leader_sync_mark(cwd: Path, batch: dict, *, label: str, timeout_s: flo
                 if not cur:
                     _write_json_atomic_threadsafe(mark_path, mark_doc)
                 elif cur.get("token") == token:
+                    rewrote = False
                     if int(cur.get("untilMs") or 0) < int(mark_doc["untilMs"]):
-                        _write_json_atomic_threadsafe(mark_path, mark_doc)
-                    else:
+                        # Only over the file just read (another leader's mark written meanwhile is never replaced);
+                        # a replace refused (a reader holds the file on Windows) still counts as a beat.
+                        try:
+                            if seen_mtime is not None and mark_path.stat().st_mtime_ns == seen_mtime:
+                                _write_json_atomic_threadsafe(mark_path, mark_doc)
+                                rewrote = True
+                        except OSError:
+                            mark_path.with_name(f"{mark_path.name}.tmp-{os.getpid()}-{threading.get_ident()}").unlink(missing_ok=True)
+                    if not rewrote:
                         os.utime(mark_path, None)
                 else:
                     return
@@ -6578,6 +6590,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 return "FAILED", f"{label}: {exc}"
             unit_env, notes_file = env, None
             bf_out: Path | None = None
+            sync_handed = False   # the sync was told of the browser-free gates' passes
             if key == BROWSER_FREE_KEY and any(u["key"] == "sync" for u in units):
                 bf_out = logs / f"{tag}-{i:02d}-browser-free-passes.json"
                 bf_out.unlink(missing_ok=True)
@@ -6590,6 +6603,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 # as lead does: a suite since then may have written into them.
                 if bf_passes is not None and _passes_on() and tkey and _trees_key(wt_site, wt_app)[0] == tkey:
                     unit_env[GATE_PASSES_IN_ENV] = str(bf_passes)
+                    sync_handed = True
             t0, tries, rc = time.monotonic(), 1, 0
             on_bat = False
             while True:
@@ -6636,6 +6650,11 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             if left_out:
                 say(f"[preflight] not run, set aside while they fail on main: {', '.join(left_out)} (so this pass of "
                     "sync_app.py is not kept for a batch to reuse)")
+            elif sync_handed:
+                # As lead: a sync that left kept gates out is not a pass of the whole step (a pass dated now would
+                # stretch the age of gates that passed earlier in this preflight). The ticket is not affected.
+                say("[preflight] note: this pass of sync_app.py is not kept for a batch to reuse: the browser-free gates "
+                    "in it passed earlier in this preflight")
             elif _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, pass_key, secs=secs, by=holder):
                 say(f"[preflight] note: {label} passed, but this pass is not kept for a batch to reuse (the trees are not "
                     "as they were when it started: a check wrote into them; or a gate is set aside on this PC)")
@@ -6807,6 +6826,7 @@ BROWSER_FREE_FLAG = "--browser-free-gates"
 BROWSER_FREE_KEY = "static:browser-free-gates"
 BROWSER_FREE_TIMEOUT_S = 1800
 BROWSER_FREE_JOBS = "4"   # ISABI_SYNC_JOBS unless the shell sets one: a preflight shares the PC with a leader's sync
+BROWSER_FREE_GATE_TIMEOUT_S = "600"   # each gate's limit there; a gate plus its second run stays under the unit's
 
 
 def _browser_free_unit(cwd: Path, app: Path) -> dict | None:
@@ -6817,8 +6837,11 @@ def _browser_free_unit(cwd: Path, app: Path) -> dict | None:
         return None
     if f'"{BROWSER_FREE_FLAG}"' not in src:
         return None
+    # ISABI_GATE_TIMEOUT_S: sync_app.py's own 600 s per gate (these gates never queue for the browser), not lead's 1800 s,
+    # so a gate and its second run end inside the unit's limit and a hung gate is named in the log.
     env = {"ISABI_ROOT": str(cwd), "ISABI_APP_SRC": str(app), "ISABI_SYNC_IN_PROGRESS": "1",
-           "ISABI_SYNC_JOBS": (os.environ.get("ISABI_SYNC_JOBS") or "").strip() or BROWSER_FREE_JOBS}
+           "ISABI_SYNC_JOBS": (os.environ.get("ISABI_SYNC_JOBS") or "").strip() or BROWSER_FREE_JOBS,
+           "ISABI_GATE_TIMEOUT_S": BROWSER_FREE_GATE_TIMEOUT_S}
     # retry: no. sync_app.py runs a failed gate once more itself; the whole tier is never run a second time.
     return {"step": "static", "key": BROWSER_FREE_KEY, "cwd": cwd, "env": env, "timeout": BROWSER_FREE_TIMEOUT_S,
             "label": f"python build/sync_app.py {BROWSER_FREE_FLAG} (every release gate that opens no browser, in parallel)",

@@ -2812,7 +2812,8 @@ def main() -> int:  # noqa: PLR0915
               and bf_u["argv"][1:] == ["build/sync_app.py", "--browser-free-gates"] and bf_u["cwd"] == st_site
               and bf_u["env"]["ISABI_APP_SRC"] == str(st_app) and bf_u["env"]["ISABI_SYNC_IN_PROGRESS"] == "1"
               and bf_u["env"]["ISABI_SYNC_JOBS"] == RB.BROWSER_FREE_JOBS and bf_u["retry"] is False
-              and bf_u["timeout"] == RB.BROWSER_FREE_TIMEOUT_S and "static:browser-free-gates" not in [u["key"] for u in RB._static_units(st_site, st_app)],
+              and bf_u["timeout"] == RB.BROWSER_FREE_TIMEOUT_S and "static:browser-free-gates" not in [u["key"] for u in RB._static_units(st_site, st_app)]
+              and int(bf_u["env"]["ISABI_GATE_TIMEOUT_S"]) * 2 < RB.BROWSER_FREE_TIMEOUT_S,
               "14f the browser-free gates are one static unit when the tree's sync_app.py knows the flag (none otherwise), "
               "never part of lead's static checks")
         git(seed, "fetch", "-q", "origin")
@@ -2838,6 +2839,7 @@ def main() -> int:  # noqa: PLR0915
             return fake_exec(unit, log, env, cwd)
 
         RB._lead_exec = bf_spy
+        saved_passes = os.environ.get(RB.PASSES_ENV)
         try:
             V.feature(apps[0], "wt/bf_pf", {"js/bf_pf.js": "bf_pf\n"})
             tick()
@@ -2850,7 +2852,23 @@ def main() -> int:  # noqa: PLR0915
                   "14f preflight runs the browser-free gates after the other static checks, before any suite, on its own "
                   f"sandbox trees (no sync step at this level: no passes file) [{keys(n_bf)} {pf_seen}]")
             bf_seen.clear()
-            V.feature(apps[0], "wt/bf_full", {"js/bf_full.js": "bf_full\n"})
+            # with the pass store off (ISABI_RELEASE_PASSES=off, as here) nothing is handed on: the sync runs every gate
+            V.feature(apps[0], "wt/bf_off", {"js/bf_off.js": "bf_off\n"})
+            tick()
+            os.environ[RB.PASSES_ENV] = "off"
+            st_bfo, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_off change", app_branch="wt/bf_off", full=True)
+            check(st_bfo == "PASSED" and bool((bf_seen.get(RB.BROWSER_FREE_KEY) or {}).get("out")) and "sync" in bf_seen
+                  and bf_seen["sync"].get("in") is None,
+                  "14f with ISABI_RELEASE_PASSES=off the browser-free passes are not handed to the sync step")
+            bf_seen.clear()
+            os.environ[RB.PASSES_ENV] = "on"   # the hand-off cases below (put back as it was after 14f)
+
+            def kept_steps(sha: str) -> set[str]:
+                """The whole-step passes kept for the trees this change's ticket names."""
+                tk = json.loads(RB._ticket_path({"app": {"sha": sha}}).read_text(encoding="utf-8")).get("key") or ""
+                return set(RB._load_passes(tk).keys())
+
+            sha_bff = V.feature(apps[0], "wt/bf_full", {"js/bf_full.js": "bf_full\n"})
             tick()
             n_bff = len(calls)
             st_bff, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_full change", app_branch="wt/bf_full", full=True)
@@ -2859,13 +2877,17 @@ def main() -> int:  # noqa: PLR0915
             check(st_bff == "PASSED" and keys(n_bff)[2] == RB.BROWSER_FREE_KEY and keys(n_bff)[-1] == "sync"
                   and bool(out_f) and in_f == out_f,
                   f"14f at the full level the sync step is told the browser-free gates already passed on these same trees [{keys(n_bff)} out={out_f} in={in_f}]")
+            kept_bff = kept_steps(sha_bff)
+            check(RB.BROWSER_FREE_KEY in kept_bff and "sync" not in kept_bff,
+                  f"14f a sync that was told of those passes is not kept as a whole-step pass (dated now it would stretch their age) [{sorted(kept_bff)}]")
             bf_seen.clear()
             bf_clean["v"] = False
-            V.feature(apps[0], "wt/bf_dirty", {"js/bf_dirty.js": "bf_dirty\n"})
+            sha_bfd = V.feature(apps[0], "wt/bf_dirty", {"js/bf_dirty.js": "bf_dirty\n"})
             tick()
             st_bfd, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_dirty change", app_branch="wt/bf_dirty", full=True)
             check(st_bfd == "PASSED" and bool((bf_seen.get(RB.BROWSER_FREE_KEY) or {}).get("out")) and (bf_seen.get("sync") or {}).get("in") is None,
                   "14f passes a gate run did not vouch for (a tree written to while they ran) are not handed on: the sync runs them all")
+            check("sync" in kept_steps(sha_bfd), "14f a sync that ran every gate itself is kept as a pass, as before")
             bf_seen.clear()
             bf_clean["v"] = True
 
@@ -2908,6 +2930,10 @@ def main() -> int:  # noqa: PLR0915
                   "14f lead does not run them as a step of its own: its sync step runs that tier first")
         finally:
             RB._lead_exec = fake_exec
+            if saved_passes is None:
+                os.environ.pop(RB.PASSES_ENV, None)
+            else:
+                os.environ[RB.PASSES_ENV] = saved_passes
             git(seed, "fetch", "-q", "origin")
             git(seed, "checkout", "-q", "-f", "-B", "main", "origin/main")
             if seed_sa_before is None:
