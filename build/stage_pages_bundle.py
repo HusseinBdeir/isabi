@@ -43,6 +43,9 @@ ROOT_ALLOWLIST = (
     "logo-voile.png",
     "logo-platinum.png",
     "isabi-tour.mp4",
+    # The re-cut walkthrough (Build and Run pricing, 2026-12-08): the isabi-site staging preview plays it; production's
+    # pages keep isabi-tour.mp4 until the redesign cutover points them here.
+    "isabi-tour-v2.mp4",
     "isabi-tour-poster.jpg",
     "isabi-tour-en.vtt",
     "isabi-tour-ar.vtt",
