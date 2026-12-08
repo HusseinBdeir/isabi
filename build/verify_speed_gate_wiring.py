@@ -183,9 +183,9 @@ try:
                 except SystemExit as ex:
                     stopped = ex.code not in (0, None)
             check(stopped and "did not finish within 1500 s" in err.getvalue() and sa.GATE_TIMEOUT_ENV in err.getvalue()
-                  and "browser slot" in err.getvalue(),
-                  "4b a browser gate stopped at its limit says the wait for the browser slot counts, and how to allow longer",
-                  err.getvalue().strip()[-200:])
+                  and "browser slot is not counted" in err.getvalue(),
+                  "4b a browser gate stopped at its limit says its queue for the browser slot was not counted (2026-12-08), "
+                  "and how to allow longer", err.getvalue().strip()[-200:])
         finally:
             sa.subprocess.run = orig["run"]
             sa._node_runtime = orig["node"]

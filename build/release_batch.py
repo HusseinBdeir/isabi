@@ -8256,6 +8256,9 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--holder is needed: this shell does not say which session runs it "
                      "(no CLAUDE_CODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID or THEO_SESSION_ID)")
     cwd = ISABI_ROOT
+    # No push to main while another session's release holds the lock (owner 2026-12-08): the pre-push hook that
+    # refuses one is put in place here, on every PC that uses the line (release_lock.py "push guard"; idempotent).
+    RL.ensure_push_guard(cwd)
     try:
         if args.cmd == "status":
             st = status(cwd)

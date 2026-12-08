@@ -1735,6 +1735,193 @@ def _classify_index_html(base_b: bytes | None, head_b: bytes | None) -> tuple[st
     )
 
 
+# -------------------------------------------------------------------------- i18n engine: added translation rules only
+# build/i18n_engine.js (compiled by build_i18n.py into js/i18n.js, outside the DICT block) is code, so any change to it
+# took the full path: v19.6.552 went full for a 3-line rule, and 35 of 300 batch commits touched the file (owner
+# 2026-12-08, "translation-only edits take the fast path"). Most such edits add rules of one shape:
+#     m = trimmed.match(/^Min\s+([\d.,]+%):\s*(\$[\d.,]+)$/);
+#     if (m) return lang === 'ar' ? `الحد الأدنى ${m[1]}: ${m[2]}` : `Min. ${m[1]} : ${m[2]}`;
+# A diff is scoped only when it adds whole rules of exactly that shape and nothing else:
+#   - every line of the old file is still there, in order; the token stream without the new lines is the old one;
+#   - the new lines are whole rule pairs (a comment or blank line may sit between them): `X = Y.match(/re/flags)`
+#     with flags among i, m, s, u, then `if (X) return L === 'ar' ? <literal> : <literal>;`, where a literal is a
+#     string or a template whose every ${...} is X[N];
+#   - they sit right after the end of a statement, and the statement right after them is another rule's
+#     `X = Y.match(...)` at the same depth. X is written again before anything can read it, so a new rule can only
+#     answer earlier for the strings its own pattern matches: it cannot change what an existing rule sees.
+# Anything else in the file (a rule with code in it, an edit of an old line, a helper) keeps the full path.
+_I18N_ENGINE_REL = "build/i18n_engine.js"
+_I18N_ENGINE_WRAP = "(function () {\n"   # the engine is the inside of js/i18n.js's IIFE: build_i18n.py's HEADER opens it
+_I18N_TEMPLATES_GATE = ("isabi-app", "build/verify_i18n_templates.mjs", "node")
+_RULE_RX_FLAGS = frozenset("imsu")
+_JS_RESERVED = frozenset({
+    "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
+    "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new",
+    "null", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void",
+    "while", "with", "yield", "arguments", "eval",
+})
+
+
+def _js_token_offsets(src_text: str, tokens: Sequence[tuple[str, str, int, int, int, bool]]) -> list[int] | None:
+    """Where each token of `_tokenize_js_ast(src_text)` starts: between two tokens there is only whitespace and comments."""
+    pos, n = 0, len(src_text)
+    out: list[int] = []
+    for tok in tokens:
+        val = tok[1]
+        while True:
+            while pos < n and src_text[pos].isspace():
+                pos += 1
+            if src_text.startswith("//", pos):
+                nl = src_text.find("\n", pos)
+                pos = n if nl < 0 else nl
+            elif src_text.startswith("/*", pos):
+                end = src_text.find("*/", pos + 2)
+                if end < 0:
+                    return None
+                pos = end + 2
+            else:
+                break
+        if not val or not src_text.startswith(val, pos):
+            return None
+        out.append(pos)
+        pos += len(val)
+    return out
+
+
+def _rule_literal_end(toks: Sequence[tuple[str, str, int, int, int, bool]], i: int, var: str) -> int | None:
+    """Index after the literal at toks[i]: a string, a plain template, or a template whose every ${...} is var[N]."""
+    if i >= len(toks):
+        return None
+    kind = toks[i][0]
+    if kind in ("STR", "TPL"):
+        return i + 1
+    if kind != "TPL_HEAD":
+        return None
+    j = i + 1
+    while j + 4 < len(toks):
+        ident, lb, num, rb, closer = toks[j:j + 5]
+        if not (ident[0] == "ID" and ident[1] == var and lb[0] == "[" and num[0] == "NUM" and num[1].isdigit() and rb[0] == "]"):
+            return None
+        if closer[0] == "TPL_TAIL":
+            return j + 5
+        if closer[0] != "TPL_MID":
+            return None
+        j += 5
+    return None
+
+
+def _rule_assign_at(toks: Sequence[tuple[str, str, int, int, int, bool]], i: int) -> tuple[str, int] | None:
+    """`X = Y.match(/re/flags);` at toks[i]: (X, index after it)."""
+    a = toks[i:i + 9]
+    if len(a) != 9 or [t[0] for t in a] != ["ID", "=", "ID", ".", "PROP", "(", "RX", ")", ";"] or a[4][1] != "match":
+        return None
+    x, y, rx = a[0][1], a[2][1], a[6][1]
+    if x in _JS_RESERVED or y in _JS_RESERVED or x == y:
+        return None
+    if not set(rx[rx.rfind("/") + 1:]) <= _RULE_RX_FLAGS:
+        return None
+    return x, i + 9
+
+
+def _parse_rule_pairs(toks: Sequence[tuple[str, str, int, int, int, bool]]) -> tuple[str, int] | None:
+    """(match variable, number of rules) when `toks` is one or more whole translation rules, else None."""
+    i, n, var, rules = 0, len(toks), "", 0
+    while i < n:
+        got = _rule_assign_at(toks, i)
+        if got is None or (var and got[0] != var):
+            return None
+        var, i = got[0], got[1]
+        head = toks[i:i + 9]
+        if len(head) != 9 or [(t[0], t[1]) for t in head[:5]] != [("ID", "if"), ("(", "("), ("ID", var), (")", ")"), ("ID", "return")]:
+            return None
+        if not (head[5][0] == "ID" and head[5][1] not in _JS_RESERVED and head[6][0] == "===" and head[7][0] == "STR"
+                and head[7][1] in ("'ar'", '"ar"', "'fr'", '"fr"') and head[8][0] == "?"):
+            return None
+        j = _rule_literal_end(toks, i + 9, var)
+        if j is None or j >= n or toks[j][0] != ":":
+            return None
+        j = _rule_literal_end(toks, j + 1, var)
+        if j is None or j >= n or toks[j][0] != ";":
+            return None
+        i = j + 1
+        rules += 1
+    return (var, rules) if rules else None
+
+
+def _classify_i18n_engine_rules(base_text: str, head_text: str, label: str, *, wrap: str = "") -> tuple[str, str]:
+    """'scoped' when `head_text` is `base_text` with whole translation rules added (see above), 'stamp' when equal,
+    else 'full'. `wrap` goes in front of both before they are read as JavaScript (the engine is an IIFE's inside)."""
+    if base_text == head_text:
+        return "stamp", f"{label} unchanged"
+    b_lines, h_lines = base_text.split("\n"), head_text.split("\n")
+    runs: list[list[int]] = []       # [first, end) head lines that are new
+    i = 0
+    for j, line in enumerate(h_lines):
+        if i < len(b_lines) and line == b_lines[i]:
+            i += 1
+            continue
+        if runs and runs[-1][1] == j:
+            runs[-1][1] = j + 1
+        else:
+            runs.append([j, j + 1])
+    if i != len(b_lines):
+        return "full", f"{label}: an existing line was changed or removed"
+    bt = _tokenize_js_ast(wrap + base_text)
+    ht = _tokenize_js_ast(wrap + head_text)
+    if bt is None or ht is None:
+        return "full", f"{label} does not read as JavaScript"
+    offs = _js_token_offsets(wrap + head_text, ht)
+    if offs is None:
+        return "full", f"{label}: token positions unreadable"
+    starts = [0]
+    for line in h_lines:
+        starts.append(starts[-1] + len(line) + 1)
+    spans = [(len(wrap) + starts[s], len(wrap) + starts[e]) for s, e in runs]
+    run_toks: list[list[int]] = [[] for _ in runs]
+    kept: list[tuple[str, str]] = []
+    r = 0
+    for idx, off in enumerate(offs):
+        while r < len(spans) and off >= spans[r][1]:
+            r += 1
+        if r < len(spans) and spans[r][0] <= off:
+            run_toks[r].append(idx)
+        else:
+            kept.append((ht[idx][0], ht[idx][1]))
+    if kept != [(t[0], t[1]) for t in bt]:
+        return "full", f"{label}: the change is more than added translation rules"
+    rules = 0
+    for idxs in run_toks:
+        if not idxs:
+            continue    # comments and blank lines only
+        first, last = idxs[0], idxs[-1]
+        parsed = _parse_rule_pairs([ht[k] for k in idxs])
+        if parsed is None:
+            return "full", (f"{label}: added lines that are not whole translation rules "
+                            "(m = text.match(/.../); if (m) return lang === 'ar' ? `...` : `...`;)")
+        var, n_rules = parsed
+        depth = tuple(ht[first][2:5])
+        prev = ht[first - 1] if first > 0 else None
+        if prev is None or prev[0] not in (";", "{", "}") or tuple(prev[2:5]) != depth:
+            return "full", f"{label}: an added rule does not start after the end of a statement"
+        nxt = _rule_assign_at(ht, last + 1)
+        if nxt is None or nxt[0] != var or tuple(ht[last + 1][2:5]) != depth:
+            return "full", (f"{label}: the statement after an added rule is not another rule's {var} = ....match(...): "
+                            "the new rule could change what the code after it sees")
+        rules += n_rules
+    if not rules:
+        return "scoped", f"{label}: comments or blank lines only"
+    return "scoped", f"{label} adds {rules} translation rule(s) only"
+
+
+def _i18n_js_engine_text(txt: str) -> str | None:
+    """js/i18n.js with its DICT block emptied (still JavaScript): the engine part build_i18n.py compiled in."""
+    i0 = txt.find(_I18N_DICT_START)
+    i1 = txt.find(_I18N_DICT_END, i0 + len(_I18N_DICT_START)) if i0 >= 0 else -1
+    if i0 < 0 or i1 < 0:
+        return None
+    return txt[:i0] + "  const DICT = {};\n\n" + txt[i1 + len(_I18N_DICT_END):]
+
+
 def _classify_i18n_js(base_b: bytes | None, head_b: bytes | None) -> tuple[str, str]:
     if base_b is None or head_b is None:
         return "full", "js/i18n.js added or deleted"
@@ -1769,7 +1956,13 @@ def _classify_i18n_js(base_b: bytes | None, head_b: bytes | None) -> tuple[str, 
     if sb is None or sh is None:
         return "full", "js/i18n.js DICT block unparseable"
     if sb[0] != sh[0]:
-        return "full", "js/i18n.js runtime engine code outside DICT changed"
+        # The engine part changed: scoped only for added translation rules (the compiled build/i18n_engine.js).
+        eb, eh = _i18n_js_engine_text(tb), _i18n_js_engine_text(th)
+        kind, why = ("full", "") if (eb is None or eh is None) else _classify_i18n_engine_rules(eb, eh, "js/i18n.js engine")
+        if kind != "scoped":
+            return "full", "js/i18n.js runtime engine code outside DICT changed" + (f" ({why})" if why else "")
+        dict_part = "" if (sb[1] == sh[1] and sb[2] == sh[2]) else "DICT translations and "
+        return "scoped", f"js/i18n.js compiled {dict_part}engine translation rules only"
     if sb[1] == sh[1] and sb[2] == sh[2]:
         return "stamp", "js/i18n.js unchanged"
     return "scoped", "js/i18n.js compiled DICT translations only"
@@ -2021,6 +2214,24 @@ def classify_diff_blobs(
                 return _full(why)
             eff_app.append(rel_n)
             gates.update(_MIN_SHELL_GATES)
+            reasons.append(why)
+            continue
+        if rel_n == _I18N_ENGINE_REL:
+            if base_b is None or head_b is None:
+                return _full(f"isabi-app {rel_n} added or deleted")
+            try:
+                eb = base_b.replace(b"\r\n", b"\n").decode("utf-8")
+                eh = head_b.replace(b"\r\n", b"\n").decode("utf-8")
+            except UnicodeDecodeError:
+                return _full(f"isabi-app {rel_n} non-UTF-8")
+            kind, why = _classify_i18n_engine_rules(eb, eh, rel_n, wrap=_I18N_ENGINE_WRAP)
+            if kind == "stamp":
+                continue
+            if kind == "full":
+                return _full(why)
+            eff_app.append(rel_n)
+            gates.add(_I18N_TEMPLATES_GATE)
+            saw_app_runtime = True   # compiled into js/i18n.js, which every screen runs
             reasons.append(why)
             continue
         if rel_n in _APP_SCOPED_GATES:

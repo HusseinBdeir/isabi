@@ -424,21 +424,15 @@ def _run_seed_release_gates(suite_cwd: Path) -> None:
             env.pop("ISABI_NAMES_REQUIRE_REPO", None)
         else:
             env["ISABI_ROOT"] = str(ISABI)
-        try:
-            chk = subprocess.run(
-                [exe, rel],
-                cwd=str(gate_cwd),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=gate_timeout_s(),
-                stdin=subprocess.DEVNULL,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise SystemExit(f"ABORT: seed release gate {repo}/{rel} timed out after {gate_timeout_s()} s") from None
+        # The gate's own clock (build/_gate_clock.py, owner 2026-12-08): the 5 Dec top-up lost
+        # verify_multi_slip_stepper.mjs twice to 600 s and 1800 s spent queued for the browser, for 2 min of work.
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import _gate_clock as GC  # noqa: PLC0415
+        chk = GC.run_gate_process([exe, rel], cwd=str(gate_cwd), env=env, timeout_s=gate_timeout_s())
+        if chk.timed_out:
+            queued = f" (plus {chk.queued_s:.0f} s queued for the browser, {chk.credited_s:.0f} s of it not counted)" if chk.queued_s >= 1 else ""
+            raise SystemExit(f"ABORT: seed release gate {repo}/{rel} timed out after {gate_timeout_s()} s{queued}")
         if chk.returncode != 0:
             if chk.stdout:
                 print(chk.stdout[-4000:], file=sys.stderr)

@@ -43,7 +43,11 @@ Commands
   python build/release_lock.py prune [--days 7] [--dry] [--json] [--include-abandoned]
   python build/release_lock.py stalled [--hours 24] [--json]
   python build/release_lock.py ci-acquire --sha <commit>   (the workflow; writes deploy=true|false to GITHUB_OUTPUT)
-Bypass (only when the owner says so): ISABI_RELEASE_LOCK=off, or deploy_cloudflare.py --no-release-lock.
+  python build/release_lock.py install-push-guard          (pre-push hook in isabi and isabi-app; see "push guard")
+  python build/release_lock.py push-guard <remote> <url>   (the hook itself: refuses a push to main while another
+                                                          session holds the lock)
+Bypass (only when the owner says so): ISABI_RELEASE_LOCK=off, or deploy_cloudflare.py --no-release-lock;
+ISABI_PUSH_GUARD=off for one push to main while the lock is held.
 Test: python build/verify_release_lock.py
 
 Batched releases (owner 2026-11-13): build/release_batch.py keeps a waiting line in front of this lock. A change that
@@ -1725,6 +1729,234 @@ def cmd_prune(cwd: Path, *, days: int, dry: bool, as_json: bool, include_abandon
     return 0
 
 
+# ------------------------------------------------------------------------------------------------------ push guard
+# No push to main while another session's release holds the lock (owner 2026-12-08). v19.6.552 took the lock at 00:17
+# and deployed at 02:31; then its `git push origin HEAD:main` of isabi-app was refused, because two build-tool commits
+# of another session (00:45, 01:13) had reached isabi-app main inside the hold, and the batch ran its whole suite again.
+# The rule was a memory note only. Now a pre-push hook in isabi and isabi-app (`install-push-guard`; release_batch.py
+# puts it in place on every PC that uses the line) asks the release room before any push that moves main, and refuses
+# it while someone else holds the lock.
+# Who passes while the lock is held: the worktree that holds it (its token), the isabi-app checkout next to it on the
+# same PC (the leader's `push:app`, the headless top-up's), and a push run with ISABI_RELEASE_LOCK_ID = the lock's id.
+# It never blocks by accident: no answer from the room, no credentials, a local remote, a push that leaves main alone,
+# git's own mirror pushes (--no-verify) and anything unexpected all let the push through, with a line saying so.
+# ISABI_PUSH_GUARD=off lets one push through on purpose (the owner's call).
+PUSH_GUARD_ENV = "ISABI_PUSH_GUARD"
+PUSH_GUARD_LOCK_ID_ENV = "ISABI_RELEASE_LOCK_ID"
+PUSH_GUARD_REFUSE_RC = 42      # the hook turns this into a refused push; any other code lets the push through
+PUSH_GUARD_TIMEOUT_S = 6
+PUSH_GUARD_MARKER = "# Installed by isabi build/release_lock.py install-push-guard"
+PUSH_GUARD_CHAINED = "pre-push.isabi-chained"   # a pre-push hook that was there before: run after the guard
+_ARTIFACTS_HOOK_MARKER = "# Installed by theo-artifacts-git.py"
+_ARTIFACTS_CHAIN = "pre-push.theo-chained"      # where theo-artifacts-git.py's own repo shim chains to
+_GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX")
+
+
+def _push_moves_main(stdin_text: str) -> bool:
+    """pre-push stdin: `<local ref> <local sha> <remote ref> <remote sha>` per ref; a delete is a zero local sha."""
+    for line in (stdin_text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "refs/heads/main":
+            return True
+    return False
+
+
+def _same_dir(a: Path | str, b: Path | str) -> bool:
+    try:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+    except OSError:
+        return False
+
+
+def push_guard_decision(info: dict, top: Path, *, env: dict | None = None, host: str | None = None) -> tuple[bool, str]:
+    """(may push, why) for a push to main from the checkout `top` while `info` holds the lock."""
+    env = os.environ if env is None else env
+    lock_id = str(info.get("lockId") or "")
+    if lock_id and str(env.get(PUSH_GUARD_LOCK_ID_ENV) or "").strip() == lock_id:
+        return True, f"it carries the lock's id ({PUSH_GUARD_LOCK_ID_ENV})"
+    try:
+        if held_by_me(info, top):
+            return True, "this worktree holds the lock"
+    except LockError:
+        pass
+    holder_wt = str(info.get("worktree") or "").strip()
+    if holder_wt and str(info.get("pc") or "") == (host or socket.gethostname()):
+        hw = Path(holder_wt)
+        if hw.is_dir() and not _same_dir(hw, top):
+            try:
+                holder_here = held_by_me(info, hw)
+            except LockError:
+                holder_here = False
+            app = _prune_app_repo(hw)
+            if holder_here and app is not None and _same_dir(app, top):
+                return True, "this is the isabi-app checkout next to the worktree that holds the lock"
+    return False, ""
+
+
+def _push_guard_refusal(info: dict) -> str:
+    return "\n".join([
+        f"isabi push guard: not pushing to main. The release lock is {describe(info)}.",
+        "  A release is between its checks and its own push to main: a commit that lands on main now makes that push",
+        "  fail, and the release runs every check again (v19.6.552, 8 Dec 2026).",
+        "  To ship a change, join the line: python build/release_batch.py ship ...",
+        "  To push by hand, wait for the release (python build/release_lock.py status), or take the lock first",
+        "  (python build/release_lock.py acquire --holder \"<who>\" --wait 3600) and push from that isabi worktree",
+        "  and the isabi-app checkout next to it.",
+        f"  Owner's call only, to push anyway: set {PUSH_GUARD_ENV}=off for this one push.",
+    ])
+
+
+def cmd_push_guard(remote: str, url: str, stdin_text: str, *, read_lock=None) -> int:
+    """The pre-push hook's question: 0 lets the push through, PUSH_GUARD_REFUSE_RC refuses it. Never raises."""
+    try:
+        if str(os.environ.get(PUSH_GUARD_ENV) or "").strip().lower() in ("off", "0", "no", "false"):
+            return 0
+        if not _push_moves_main(stdin_text):
+            return 0
+        if _is_local_git_remote(url) and os.environ.get("ISABI_PUSH_GUARD_ANY_REMOTE") != "1":   # =1: tests only
+            return 0    # a bare repo on disk (the tooling's own checks): no release room behind it
+        top_r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=15, check=False)
+        top = Path(top_r.stdout.strip() or os.getcwd())
+        for k in _GIT_LOCATION_ENV:   # git exports these to its hooks; the checks below name each checkout themselves
+            os.environ.pop(k, None)
+        if read_lock is None:
+            if _release_backend(top) != "cloudflare":
+                return 0
+            try:
+                ver, info = _parse_cf_lock_payload(_cf_request("GET", "/lock", timeout=PUSH_GUARD_TIMEOUT_S))
+            except LockError as exc:
+                print(f"isabi push guard: the release room did not answer ({str(exc).splitlines()[0][:200]}); push allowed.",
+                      file=sys.stderr)
+                return 0
+        else:
+            ver, info = read_lock()
+        if not ver or not info or is_expired(info):
+            return 0
+        ok, why = push_guard_decision(info, top)
+        if ok:
+            print(f"isabi push guard: the release lock is held, and {why}: push allowed.", file=sys.stderr)
+            return 0
+        print(_push_guard_refusal(info), file=sys.stderr)
+        return PUSH_GUARD_REFUSE_RC
+    except Exception as exc:  # noqa: BLE001  the guard never stops a push by accident
+        print(f"isabi push guard: skipped ({type(exc).__name__}: {str(exc)[:200]}); push allowed.", file=sys.stderr)
+        return 0
+
+
+def push_guard_hook_text(guard: Path) -> str:
+    """The pre-push hook. It tries the pushing checkout's own guard, then the isabi checkout next to it, then `guard`
+    (an older release_lock.py without `push-guard` answers 2: the next one is asked; none answering lets the push
+    through). It runs the hook it replaced, if there was one, after it."""
+    g = str(guard).replace("\\", "/").replace("'", "")
+    return f"""#!/bin/sh
+{PUSH_GUARD_MARKER} (owner 2026-12-08).
+# Refuses a push to main while another session holds the ISABI release lock (build/release_lock.py push-guard).
+# No Python, no guard or no answer from the release room: the push goes through.
+STDIN_DATA=""
+if [ ! -t 0 ]; then
+  STDIN_DATA="$(cat)"
+fi
+PY=""
+for c in python python3 py "/c/Python314/python.exe" "$HOME/.local/python312/python.exe"; do
+  if "$c" -c "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)" >/dev/null 2>&1; then PY="$c"; break; fi
+done
+TOP="$(git rev-parse --show-toplevel 2>/dev/null)"
+if [ -n "$PY" ] && [ -n "$STDIN_DATA" ]; then
+  for g in "$TOP/build/release_lock.py" "$TOP/../isabi/build/release_lock.py" '{g}'; do
+    [ -f "$g" ] || continue
+    printf '%s\\n' "$STDIN_DATA" | "$PY" "$g" push-guard "$1" "$2"
+    rc=$?
+    if [ "$rc" -eq {PUSH_GUARD_REFUSE_RC} ]; then exit 1; fi
+    if [ "$rc" -eq 0 ]; then break; fi
+  done
+fi
+CHAINED="$(dirname "$0")/{PUSH_GUARD_CHAINED}"
+if [ -f "$CHAINED" ]; then
+  printf '%s\\n' "$STDIN_DATA" | "$CHAINED" "$@"
+  exit $?
+fi
+exit 0
+"""
+
+
+def _push_guard_repos(isabi_root: Path) -> list[Path]:
+    """isabi and the isabi-app next to it. A worktree shares its repo's git folder (`--git-common-dir`), so the hook
+    written there covers the main checkout and every worktree of that repo."""
+    out: list[Path] = []
+    for cand in (isabi_root, _prune_app_repo(isabi_root)):
+        if cand is not None and (Path(cand) / ".git").exists() and not any(_same_dir(cand, o) for o in out):
+            out.append(Path(cand))
+    return out
+
+
+def install_push_guard(isabi_root: Path = ISABI_ROOT, *, quiet: bool = False) -> list[str]:
+    """Put the pre-push hook in place in the hooks folder of isabi and isabi-app (idempotent). Returns what it did."""
+    home_guard = Path.home() / "bhfirms" / "isabi" / "build" / "release_lock.py"
+    guard = home_guard if home_guard.is_file() else Path(isabi_root) / "build" / "release_lock.py"
+    text = push_guard_hook_text(guard)
+    done: list[str] = []
+    seen: list[Path] = []
+    for repo in _push_guard_repos(Path(isabi_root)):
+        r = _git(["rev-parse", "--git-common-dir"], repo, check=False, timeout=15)
+        if r.returncode != 0:
+            continue
+        common = Path(r.stdout.strip())
+        common = common if common.is_absolute() else (repo / common)
+        hooks = common.resolve() / "hooks"
+        if any(_same_dir(hooks, s) for s in seen):
+            continue
+        seen.append(hooks)
+        hooks.mkdir(parents=True, exist_ok=True)
+        hook = hooks / "pre-push"
+        target = hook
+        old = hook.read_text(encoding="utf-8", errors="replace") if hook.is_file() else ""
+        if old and _ARTIFACTS_HOOK_MARKER in old:
+            target = hooks / _ARTIFACTS_CHAIN    # that shim runs its chain file after the mirror; the guard goes there
+            old = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+        if old and PUSH_GUARD_MARKER not in old:
+            keep = target.parent / PUSH_GUARD_CHAINED
+            if keep.exists():
+                done.append(f"{repo.name}: {target} is someone else's hook and {keep.name} is taken; not installed")
+                continue
+            target.replace(keep)
+            old = ""
+            done.append(f"{repo.name}: kept the hook that was there as {keep.name} (it runs after the guard)")
+        if old == text:
+            continue
+        tmp = target.with_name(target.name + f".tmp-{os.getpid()}")
+        tmp.write_bytes(text.encode("utf-8"))
+        os.replace(tmp, target)
+        try:
+            os.chmod(target, 0o755)
+        except OSError:
+            pass
+        done.append(f"{repo.name}: push guard {'updated' if old else 'installed'} in {target}")
+        hp = _git(["config", "--get", "core.hooksPath"], repo, check=False, timeout=15).stdout.strip()
+        if hp and target.name == _ARTIFACTS_CHAIN:
+            done.append(f"{repo.name}: core.hooksPath is {hp}: the repo's own theo-artifacts shim (and so the guard) "
+                        "does not run; see theo-artifacts-git.py --status")
+    if not quiet:
+        for line in done or ["push guard: already in place"]:
+            print(line)
+    return done
+
+
+def ensure_push_guard(isabi_root: Path = ISABI_ROOT) -> None:
+    """release_batch.py calls this on every run: the guard is in place on every PC that uses the release line.
+    Only for the real repos (a remote that is not a folder on disk); never raises; says what it did on stderr only
+    (stdout of `status --json` is read by other tools)."""
+    try:
+        if str(os.environ.get(PUSH_GUARD_ENV) or "").strip().lower() in ("off", "0", "no", "false"):
+            return
+        if _release_backend(Path(isabi_root)) != "cloudflare":
+            return
+        for line in install_push_guard(Path(isabi_root), quiet=True):
+            print(f"[push guard] {line}", file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="One release at a time: the ISABI release lock (IsabiReleaseRoom on Cloudflare; refs/locks/release fallback).",
                                  allow_abbrev=False)
@@ -1755,7 +1987,24 @@ def main(argv: list[str] | None = None) -> int:
     ci.add_argument("--sha", required=True)
     ci.add_argument("--wait", type=int, default=600, help="seconds to wait for a session's release (default 600)")
     ci.add_argument("--holder", default="")
+    pg = sub.add_parser("push-guard", help="the pre-push hook: refuse a push to main while another session holds the lock (reads stdin)")
+    pg.add_argument("remote", nargs="?", default="")
+    pg.add_argument("url", nargs="?", default="")
+    sub.add_parser("install-push-guard", help="put the pre-push hook in place in isabi and isabi-app (release_batch.py does it on every run)")
     args = ap.parse_args(argv)
+    if args.cmd == "push-guard":
+        try:
+            data = sys.stdin.read() if not sys.stdin.isatty() else ""
+        except (OSError, ValueError):
+            data = ""
+        return cmd_push_guard(args.remote, args.url, data)
+    if args.cmd == "install-push-guard":
+        try:
+            install_push_guard(ISABI_ROOT)
+        except (LockError, OSError) as exc:
+            print(f"push guard not installed: {exc}", file=sys.stderr)
+            return 2
+        return 0
     if args.cmd == "ci-acquire":
         try:
             ok, fail, msg = ci_acquire(ISABI_ROOT, args.sha, wait_s=args.wait, holder=args.holder)
