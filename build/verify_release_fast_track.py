@@ -88,6 +88,9 @@ def main() -> int:  # noqa: PLR0915
         for k in (
             RS.FAST_TRACK_ENV,
             RB.FULL_GATES_ENV,
+            RB.SCOPED_FIRST_ENV,
+            RB._DRIVE_SCOPED_FIRST_ENV,
+            RB.MICRO_LANE_MAX_BYPASS_ENV,
             RB.POST_SWEEP_ENV,
             RB.POST_SWEEP_DIR_ENV,
             RB.TICKETS_ENV,
@@ -107,6 +110,9 @@ def main() -> int:  # noqa: PLR0915
     try:
         os.environ.pop(RS.FAST_TRACK_ENV, None)
         os.environ.pop(RB.FULL_GATES_ENV, None)
+        os.environ.pop(RB.SCOPED_FIRST_ENV, None)
+        os.environ.pop(RB._DRIVE_SCOPED_FIRST_ENV, None)
+        os.environ.pop(RB.MICRO_LANE_MAX_BYPASS_ENV, None)
 
         # ------------------------------------------------------------------ 1. Pure classifier: positive scoped cases
         svg_html = BASE_HTML.replace(
@@ -972,6 +978,428 @@ def main() -> int:  # noqa: PLR0915
                 and st_p2_fail == "FAILED" and res_fail_doc.get("state") == "FAILED" and res_fail_doc.get("failedGate") == "sync"
                 and st_p2_ok == "OK" and res_ok_doc.get("state") == "OK" and res_ok_doc.get("entries") >= 1,
                 "5e post_sweep --stop-file, --result (failedGate/OK), multi-host running guard, and opt-in spawn behave cleanly",
+            )
+
+            # ------------------------------------------------------------------ 6. Scoped-First Batch Micro-Lanes
+            S3 = V.session(tmp, "S3")
+            S4 = V.session(tmp, "S4")
+            S5 = V.session(tmp, "S5")
+            for repo_p in (D, D.parent / "isabi-app"):
+                git(repo_p, "pull", "-q", "--ff-only", "origin", "main")
+            cur_v6 = RB.shell_ver_of((D.parent / "isabi-app" / "sw.js").read_bytes()) or "19.6.109"
+            put(D / "functions" / "_lib" / "d1_store.js", f"export const MIN_SYNC_SHELL_VER = '{cur_v6}';\n")
+            put(D.parent / "isabi-app" / "server.py", f"MIN_SYNC_SHELL_VER = '{cur_v6}'\n")
+            for repo_p in (D, D.parent / "isabi-app"):
+                git(repo_p, "add", "-A")
+                git(repo_p, "commit", "-q", "-m", "chore: refresh MIN_SYNC_SHELL_VER window for section 6")
+                git(repo_p, "push", "-q", "origin", "HEAD:main")
+
+            def _clear_waiting() -> None:
+                try:
+                    quiet(RB.abort, D)
+                except Exception:
+                    pass
+                sess_map = {"s1": S1, "s2": S2, "s3": S3, "s4": S4, "s5": S5, "driver": D}
+                for e in list(RB.read_line(S1)):
+                    if e.get("state") in ("waiting", "left_out"):
+                        quiet(RB.leave, sess_map.get(str(e.get("holder") or ""), S1), e["id"], force=True)
+
+            def _ml_spawn(cwd_p: pathlib.Path, *, holder: str, max_changes: int | None, retries: int) -> dict:
+                drv_sf = (os.environ.get(RB._DRIVE_SCOPED_FIRST_ENV) or "").strip().lower()
+                sf_flag = True if drv_sf == "1" else (False if drv_sf in ("0", "off", "false", "no") else None)
+                state, msg = quiet(RB.lead, cwd_p, holder=holder, max_changes=max_changes, retries=retries, scoped_first=sf_flag)
+                return {"state": state, "message": msg}
+
+            def _pf_join(sess: pathlib.Path, holder: str, summary: str, branch: str, files: dict[str, str],
+                         *, gates: list[str] | None = None, solo: bool = False, waive_ticket: str = "",
+                         suffix: str = "") -> dict:
+                V.feature(sess.parent / "isabi-app", branch, files)
+                V.tick()
+                if not waive_ticket:
+                    quiet(RB.preflight, sess, holder=holder, summary=summary, app_branch=branch, gates=gates or [])
+                if waive_ticket:
+                    e = quiet(RB.join, sess, holder=holder, summary=summary, app_branch=branch, no_ticket=waive_ticket, solo=solo)
+                elif gates:
+                    e = quiet(RB.join, sess, holder=holder, summary=summary, app_branch=branch, gates=gates, solo=solo)
+                else:
+                    e = quiet(RB.join, sess, holder=holder, summary=summary, app_branch=branch, solo=solo)
+                V.tick()
+                return e
+
+            RB._spawn_lead = _ml_spawn
+
+            # 6a. Overtake + scopedBypassCount + batches.log + _print_status + drive default
+            _clear_waiting()
+            e6a_full = _pf_join(S1, "s1", "ml 6a full", "wt/ml-6a-full", {"js/app.js": V.APP_JS + "// ml6a full\n"})
+            e6a_sc = _pf_join(S2, "s2", "ml 6a totp", "wt/ml-6a-sc", {"js/totp_auth.js": "// ml6a totp\n"},
+                              gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            calls.clear()
+            st_6a, _ = quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            line_6a = RB.read_line(S1)
+            sc_6a_done = next(e for e in line_6a if e["id"] == e6a_sc["id"])
+            full_6a_wait = next(e for e in line_6a if e["id"] == e6a_full["id"])
+            rec_6a = [json.loads(ln) for ln in (tmp / "batches.log").read_text(encoding="utf-8").splitlines() if ln.strip()][-1]
+            status_buf = io.StringIO()
+            with contextlib.redirect_stdout(status_buf):
+                RB._print_status(RB.status(S1))
+            status_txt_6a = status_buf.getvalue()
+            check(
+                st_6a == "DONE"
+                and sc_6a_done.get("state") == "shipped"
+                and sc_6a_done.get("releaseScope") == "scoped"
+                and sc_6a_done.get("microLane") is True
+                and full_6a_wait.get("state") == "waiting"
+                and full_6a_wait.get("scopedBypassCount") == 1
+                and bool(full_6a_wait.get("lastBypassLockId"))
+                and rec_6a.get("microLane") is True
+                and rec_6a.get("bypassedFull") == 1
+                and "[scoped fast-track, micro-lane; sweep" in status_txt_6a
+                and "[bypassed 1x]" in status_txt_6a,
+                "6a drive default flushes independent scoped entry ahead of full item, logs microLane, increments scopedBypassCount",
+            )
+            quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            quiet(RB.post_sweep, D, if_idle=True)
+
+            # 6b. MICRO_LANE_MAX_BATCH = 3 selective cherry-pick leaves F1 and S4 waiting
+            _clear_waiting()
+            e6b_f = _pf_join(S1, "s1", "ml 6b full", "wt/ml-6b-full", {"js/app.js": V.APP_JS + "// ml6b full\n"})
+            e6b_s1 = _pf_join(S2, "s2", "ml 6b s1", "wt/ml-6b-s1", {"js/totp_auth.js": "// ml6b s1\n"},
+                              gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            e6b_s2 = _pf_join(S3, "s3", "ml 6b s2", "wt/ml-6b-s2", {"css/command_palette.css": "/* ml6b css */\n"},
+                              gates=["isabi-app: node build/verify_command_palette.mjs"])
+            e6b_s3 = _pf_join(S4, "s4", "ml 6b s3", "wt/ml-6b-s3", {"js/command_palette.js": "// ml6b s3\n"},
+                              gates=["isabi-app: node build/verify_command_palette.mjs"])
+            V.feature(S5, "wt/ml-6b-s4", {"functions/_lib/totp.js": "// ml6b s4\n"})
+            V.tick()
+            quiet(RB.preflight, S5, holder="s5", summary="ml 6b s4", site_branch="wt/ml-6b-s4")
+            e6b_s4 = quiet(RB.join, S5, holder="s5", summary="ml 6b s4", site_branch="wt/ml-6b-s4")
+            V.tick()
+            b6b = quiet(RB.take, D, holder="driver", scoped_first=True)
+            b6b_eids = [e["id"] for e in b6b["entries"]]
+            b6b_later_ids = [e["id"] for e in b6b.get("later") or []]
+            check(
+                b6b.get("microLane") is True
+                and b6b.get("cap") == RB.MICRO_LANE_MAX_BATCH == 3
+                and b6b_eids == [e6b_s1["id"], e6b_s2["id"], e6b_s3["id"]]
+                and b6b.get("bypassedIds") == [e6b_f["id"]]
+                and e6b_s4["id"] in b6b_later_ids
+                and e6b_f["id"] in b6b_later_ids,
+                "6b MICRO_LANE_MAX_BATCH=3 cherry-picks first 3 independent scoped entries and keeps F1 + S4 waiting",
+            )
+            quiet(RB.abort, D)
+            _clear_waiting()
+
+            # 6c. Stamp ignore + file overlap + coupled i18n + --solo ahead overlap
+            e6c_f_st = _pf_join(S1, "s1", "ml 6c f stamp", "wt/ml-6c-fst",
+                                {"js/app.js": V.APP_JS + "// ml6c fst\n", "sw.js": V.SW.replace("19.6.100", "19.6.101")})
+            e6c_s_st = _pf_join(S2, "s2", "ml 6c s stamp", "wt/ml-6c-sst",
+                                {"js/totp_auth.js": "// ml6c sst\n", "sw.js": V.SW.replace("19.6.100", "19.6.102")},
+                                gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            b6c_st = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+
+            # Overlapping js/totp_auth.js between ahead full entry and scoped entry -> must NOT overtake
+            _pf_join(S1, "s1", "ml 6c f ov", "wt/ml-6c-fov",
+                     {"js/app.js": V.APP_JS + "// ml6c fov\n", "js/totp_auth.js": "// ov full\n"})
+            _pf_join(S2, "s2", "ml 6c s ov", "wt/ml-6c-sov",
+                     {"js/totp_auth.js": "// ov sc\n"}, gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            b6c_ov = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+
+            # Coupled i18n files detected across two entries
+            e6c_i1 = _pf_join(S1, "s1", "ml 6c i1", "wt/ml-6c-i1", {"build/i18n_dict.json": "{\"x\": 1}\n"})
+            e6c_i2 = _pf_join(S2, "s2", "ml 6c i2", "wt/ml-6c-i2", {"js/i18n.js": "// i18n\n"})
+            RB._fetch_branches(S1.parent / "isabi-app", ["wt/ml-6c-i1", "wt/ml-6c-i2"])
+            mains_6c = RB._main_shas(S1, S1.parent / "isabi-app")
+            ok_i1, _c1, files_i1 = RB._entry_effective_diff_and_files(S1, S1.parent / "isabi-app", e6c_i1, mains_6c)
+            ok_i2, _c2, files_i2 = RB._entry_effective_diff_and_files(S1, S1.parent / "isabi-app", e6c_i2, mains_6c)
+            _clear_waiting()
+
+            # Non-front --solo overlapping js/totp_auth.js blocks S2 behind it from overtaking via micro-lane
+            _pf_join(S1, "s1", "ml 6c f0", "wt/ml-6c-f0", {"js/app.js": V.APP_JS + "// ml6c f0\n"})
+            _pf_join(S2, "s2", "ml 6c solo", "wt/ml-6c-solo", {"js/totp_auth.js": "// solo totp\n"}, solo=True)
+            _pf_join(S3, "s3", "ml 6c sc after solo", "wt/ml-6c-s2", {"js/totp_auth.js": "// sc2 totp\n"},
+                     gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            b6c_solo = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+            check(
+                b6c_st.get("microLane") is True and [e["id"] for e in b6c_st["entries"]] == [e6c_s_st["id"]]
+                and not b6c_ov.get("microLane")
+                and ok_i1 and ok_i2 and bool(files_i1 & files_i2)
+                and ("app", RB.I18N_DICT_FILE) in files_i2 and ("app", RB.I18N_OUT_FILE) in files_i1
+                and not b6c_solo.get("microLane"),
+                "6c ignores version-stamp sw.js noise, couples i18n files, and blocks file overlap (including non-front --solo)",
+            )
+
+            # 6d. Commit ancestry dependency via V.stacked fails closed
+            _pf_join(S1, "s1", "ml 6d anc", "wt/ml-6d-anc", {"js/app.js": V.APP_JS + "// ml6d anc\n"})
+            V.stacked(S2.parent / "isabi-app", "wt/ml-6d-dep", "wt/ml-6d-anc", {"js/totp_auth.js": "// ml6d dep\n"})
+            V.tick()
+            quiet(RB.preflight, S2, holder="s2", summary="ml 6d dep", app_branch="wt/ml-6d-dep",
+                  gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            quiet(RB.join, S2, holder="s2", summary="ml 6d dep", app_branch="wt/ml-6d-dep",
+                  gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            V.tick()
+            b6d = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+            check(
+                not b6d.get("microLane") and len(b6d["entries"]) == 2,
+                "6d stacked branch sharing unreleased commits refuses overtake and ships FIFO together",
+            )
+
+            # 6e. Anti-starvation MICRO_LANE_MAX_BYPASS=2, rebase persistence on join(), and --no-ticket 0-bypass barrier
+            e6e_f = _pf_join(S1, "s1", "ml 6e starve", "wt/ml-6e-f", {"js/app.js": V.APP_JS + "// ml6e f\n"})
+            _pf_join(S2, "s2", "ml 6e s1", "wt/ml-6e-s1", {"js/totp_auth.js": "// ml6e s1\n"},
+                     gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            f_after_1 = next(e for e in RB.read_line(S1) if e["id"] == e6e_f["id"])
+            # Proactive re-join of waiting branch (simulating rebase after ship) MUST preserve scopedBypassCount
+            e6e_f2 = _pf_join(S1, "s1", "ml 6e starve", "wt/ml-6e-f", {"js/app.js": V.APP_JS + "// ml6e f r2\n"})
+            _pf_join(S3, "s3", "ml 6e s2", "wt/ml-6e-s2", {"css/command_palette.css": "/* ml6e css */\n"},
+                     gates=["isabi-app: node build/verify_command_palette.mjs"])
+            quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            f_after_2 = next(e for e in RB.read_line(S1) if e["id"] == e6e_f2["id"])
+            # Now F is at scopedBypassCount == 2 == MICRO_LANE_MAX_BYPASS: S3 behind F MUST NOT overtake
+            _pf_join(S4, "s4", "ml 6e s3", "wt/ml-6e-s3", {"js/command_palette.js": "// ml6e s3\n"},
+                     gates=["isabi-app: node build/verify_command_palette.mjs"])
+            quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1)
+            f_after_3 = next(e for e in RB.read_line(S1) if e["id"] == e6e_f2["id"])
+            _clear_waiting()
+
+            # --no-ticket waived entry ahead enforces 0-bypass barrier
+            e6e_wv = _pf_join(S1, "s1", "ml 6e waived", "wt/ml-6e-wv", {"js/app.js": V.APP_JS + "// ml6e wv\n"},
+                              waive_ticket="emergency no-ticket waiver")
+            _pf_join(S2, "s2", "ml 6e behind wv", "wt/ml-6e-bwv", {"js/totp_auth.js": "// ml6e bwv\n"},
+                     gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            b6e_wv = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+            check(
+                f_after_1.get("scopedBypassCount") == 1
+                and e6e_f2.get("scopedBypassCount") == 1
+                and f_after_2.get("scopedBypassCount") == 2
+                and f_after_3.get("state") == "shipped"
+                and not f_after_3.get("microLane")
+                and not b6e_wv.get("microLane") and b6e_wv["entries"][0]["id"] == e6e_wv["id"],
+                "6e anti-starvation (MAX_BYPASS=2), join rebase carry-over, and --no-ticket 0-bypass barrier hold strictly",
+            )
+
+            # 6f. Front scoped isolated from trailing full + drop() never refills full into micro-lane
+            e6f_s1 = _pf_join(S1, "s1", "ml 6f s1", "wt/ml-6f-s1", {"js/totp_auth.js": "// ml6f s1\n"},
+                              gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            e6f_s2 = _pf_join(S2, "s2", "ml 6f s2", "wt/ml-6f-s2", {"css/command_palette.css": "/* ml6f css */\n"},
+                              gates=["isabi-app: node build/verify_command_palette.mjs"])
+            e6f_f = _pf_join(S3, "s3", "ml 6f full", "wt/ml-6f-f", {"js/app.js": V.APP_JS + "// ml6f f\n"})
+            b6f = quiet(RB.take, D, holder="driver", scoped_first=True)
+            b6f_dropped = quiet(RB.drop, D, entry_id=e6f_s2["id"], reason="split bad scoped entry")
+            quiet(RB.abort, D)
+            _clear_waiting()
+
+            # Dropping trailing S3 in [F0, S1, F2, S3] narrows bypassedIds from [F0, F2] to [F0]
+            e6f_b0 = _pf_join(S1, "s1", "ml 6f f0", "wt/ml-6f-f0", {"js/app.js": V.APP_JS + "// ml6f f0\n"})
+            e6f_b1 = _pf_join(S2, "s2", "ml 6f b1", "wt/ml-6f-b1", {"js/totp_auth.js": "// ml6f b1\n"},
+                              gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            e6f_b2 = _pf_join(S3, "s3", "ml 6f f2", "wt/ml-6f-f2", {"js/app.js": V.APP_JS + "// ml6f f2\n"})
+            e6f_b3 = _pf_join(S4, "s4", "ml 6f b3", "wt/ml-6f-b3", {"css/command_palette.css": "/* ml6f b3 */\n"},
+                              gates=["isabi-app: node build/verify_command_palette.mjs"])
+            b6f_nb = quiet(RB.take, D, holder="driver", scoped_first=True)
+            b6f_nb_drop = quiet(RB.drop, D, entry_id=e6f_b3["id"], reason="drop trailing micro-lane")
+            quiet(RB.abort, D)
+            _clear_waiting()
+            check(
+                b6f.get("microLane") is True
+                and [e["id"] for e in b6f["entries"]] == [e6f_s1["id"], e6f_s2["id"]]
+                and b6f.get("bypassedIds") == []
+                and any("isolated 2 front scoped" in n for n in b6f.get("notes") or [])
+                and b6f_dropped.get("microLane") is True
+                and [e["id"] for e in b6f_dropped["entries"]] == [e6f_s1["id"]]
+                and all(e["id"] != e6f_f["id"] for e in b6f_dropped["entries"])
+                and b6f_nb.get("bypassedIds") == [e6f_b0["id"], e6f_b2["id"]]
+                and b6f_nb_drop.get("bypassedIds") == [e6f_b0["id"]],
+                "6f isolates front scoped entries from trailing full and drop() never refills full or leaks trailing bypassedIds",
+            )
+
+            # 6g. Kill switches, bad env validation, and drive --no-scoped-first / default parity
+            e6g_f = _pf_join(S1, "s1", "ml 6g full", "wt/ml-6g-f", {"js/app.js": V.APP_JS + "// ml6g f\n"})
+            _pf_join(S2, "s2", "ml 6g sc", "wt/ml-6g-s", {"js/totp_auth.js": "// ml6g s\n"},
+                     gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            b6g_def = quiet(RB.take, D, holder="driver")
+            quiet(RB.abort, D)
+            b6g_no = quiet(RB.take, D, holder="driver", scoped_first=False)
+            quiet(RB.abort, D)
+            os.environ[RB.SCOPED_FIRST_ENV] = "off"
+            b6g_env_off = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            os.environ.pop(RB.SCOPED_FIRST_ENV, None)
+            os.environ[RB.MICRO_LANE_MAX_BYPASS_ENV] = "-1"
+            bad_byp_err = False
+            try:
+                quiet(RB.take, D, holder="driver", scoped_first=True)
+            except RB.BatchError:
+                bad_byp_err = True
+            os.environ.pop(RB.MICRO_LANE_MAX_BYPASS_ENV, None)
+            quiet(RB.drive, D, holder="driver", batches=1, wait_s=0, poll_s=1, scoped_first=False)
+            f6g_done = next(e for e in RB.read_line(S1) if e["id"] == e6g_f["id"])
+            _clear_waiting()
+            quiet(RB.post_sweep, D, if_idle=True)
+            check(
+                not b6g_def.get("microLane") and b6g_def["entries"][0]["id"] == e6g_f["id"]
+                and not b6g_no.get("microLane")
+                and not b6g_env_off.get("microLane")
+                and bad_byp_err
+                and f6g_done.get("state") == "shipped" and not f6g_done.get("microLane"),
+                "6g kill switches (take default, --no-scoped-first, ISABI_SCOPED_FIRST=off, negative MAX_BYPASS, drive --no-scoped-first) hold",
+            )
+
+            # 6h. H1 fail-closed: trailing commit overlap, reordered _held + --no-ticket waiver, _held max_bypass, and _held stacked commit
+            # 1) Trailing entry stacked on front scoped entry must prevent isolating [S1] alone
+            _pf_join(S1, "s1", "ml 6h s1", "wt/ml-6h-s1", {"js/totp_auth.js": "// 6h s1\n"},
+                     gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            V.stacked(S2.parent / "isabi-app", "wt/ml-6h-f2", "wt/ml-6h-s1", {"js/app.js": V.APP_JS + "// 6h f2\n"})
+            V.tick()
+            quiet(RB.preflight, S2, holder="s2", summary="ml 6h f2", app_branch="wt/ml-6h-f2")
+            quiet(RB.join, S2, holder="s2", summary="ml 6h f2", app_branch="wt/ml-6h-f2")
+            V.tick()
+            b6h_trail = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+
+            # 2) Chronologically-ahead _held entry (reordered to end by _hold_pick) with --no-ticket waiver blocks S2
+            future_iso = RL._iso(RL._now() + __import__("datetime").timedelta(hours=2))
+            _pf_join(S1, "s1", "ml 6h f0", "wt/ml-6h-f0", {"js/app.js": V.APP_JS + "// 6h f0\n"})
+            e6h_hw = _pf_join(S2, "s2", "ml 6h hw", "wt/ml-6h-hw", {"js/app.js": V.APP_JS + "// 6h hw\n"},
+                              waive_ticket="emergency held waiver")
+            RB._set_fields(S2, e6h_hw["id"], {"hold": {"until": future_iso, "label": "held-waived"}})
+            _pf_join(S3, "s3", "ml 6h s2", "wt/ml-6h-s2", {"js/totp_auth.js": "// 6h s2\n"},
+                     gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            b6h_hw = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+
+            # 3) Chronologically-ahead _held entry at scopedBypassCount == 2 returns None so _held gets company
+            _pf_join(S1, "s1", "ml 6h f0b", "wt/ml-6h-f0b", {"js/app.js": V.APP_JS + "// 6h f0b\n"})
+            e6h_hc = _pf_join(S2, "s2", "ml 6h hc", "wt/ml-6h-hc", {"js/app.js": V.APP_JS + "// 6h hc\n"})
+            RB._set_fields(S2, e6h_hc["id"], {"hold": {"until": future_iso, "label": "held-cap"}, "scopedBypassCount": 2})
+            _pf_join(S3, "s3", "ml 6h s2b", "wt/ml-6h-s2b", {"js/totp_auth.js": "// 6h s2b\n"},
+                     gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            b6h_hc = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+
+            # 4) Reordered _held entry sharing commits with S3 stacked on top of it must NOT be split by micro-lane
+            e6h_hs = _pf_join(S1, "s1", "ml 6h hs", "wt/ml-6h-hs", {"js/totp_auth.js": "// 6h hs\n"},
+                              gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            RB._set_fields(S1, e6h_hs["id"], {"hold": {"until": future_iso, "label": "held-stack"}})
+            _pf_join(S2, "s2", "ml 6h f0c", "wt/ml-6h-f0c", {"js/app.js": V.APP_JS + "// 6h f0c\n"})
+            V.stacked(S3.parent / "isabi-app", "wt/ml-6h-s_hs", "wt/ml-6h-hs", {"css/command_palette.css": "/* 6h hs */\n"})
+            V.tick()
+            quiet(RB.preflight, S3, holder="s3", summary="ml 6h s_hs", app_branch="wt/ml-6h-s_hs",
+                  gates=["isabi-app: node build/verify_command_palette.mjs"])
+            quiet(RB.join, S3, holder="s3", summary="ml 6h s_hs", app_branch="wt/ml-6h-s_hs",
+                  gates=["isabi-app: node build/verify_command_palette.mjs"])
+            V.tick()
+            b6h_hs = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+            check(
+                not b6h_trail.get("microLane") and len(b6h_trail["entries"]) == 2
+                and not b6h_hw.get("microLane")
+                and not b6h_hc.get("microLane")
+                and not b6h_hs.get("microLane"),
+                "6h blocks trailing stacked commits, reordered _held --no-ticket/cap barriers, and reordered _held commit overlap",
+            )
+
+            # 6i. _peel bypassedIds narrowing, ISABI_SCOPED_FIRST=1 / ISABI_FULL_GATES=1 / full_gates, done() idempotency, _spawn_lead argv, MIN_SYNC_SHELL lag
+            e6i_f0 = _pf_join(S1, "s1", "ml 6i f0", "wt/ml-6i-f0", {"js/app.js": V.APP_JS + "// 6i f0\n"})
+            e6i_s1 = _pf_join(S2, "s2", "ml 6i s1", "wt/ml-6i-s1", {"js/totp_auth.js": "// 6i s1\n"},
+                              gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            e6i_f2 = _pf_join(S3, "s3", "ml 6i f2", "wt/ml-6i-f2", {"js/app.js": V.APP_JS + "// 6i f2\n"})
+            e6i_s3 = _pf_join(S4, "s4", "ml 6i s3", "wt/ml-6i-s3", {"css/command_palette.css": "/* 6i s3 */\n"},
+                              gates=["isabi-app: node build/verify_command_palette.mjs"])
+            os.environ[RB.SCOPED_FIRST_ENV] = "1"
+            b6i_env_on = quiet(RB.take, D, holder="driver")
+            os.environ.pop(RB.SCOPED_FIRST_ENV, None)
+            peeled_6i = quiet(RB._peel, D, [e6i_s3["id"]],
+                              probe={"sig": "main:boot", "label": "boot", "peeled": [{"id": e6i_s3["id"]}], "units": 1, "confirmed": True})
+            quiet(RB.abort, D)
+
+            os.environ[RB.FULL_GATES_ENV] = "1"
+            b6i_fg_env = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            os.environ.pop(RB.FULL_GATES_ENV, None)
+            _clear_waiting()
+
+            # done() idempotency on lastBypassLockId + _would_advance_min_shell lag barrier + _spawn_lead CLI argv
+            e6i_fa = _pf_join(S1, "s1", "ml 6i fa", "wt/ml-6i-fa", {"js/app.js": V.APP_JS + "// 6i fa\n"})
+            _pf_join(S2, "s2", "ml 6i sa", "wt/ml-6i-sa", {"js/totp_auth.js": "// 6i sa\n"},
+                     gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            b6i_d1 = quiet(RB.take, D, holder="driver", scoped_first=True)
+            RB._set_fields(S1, e6i_fa["id"], {"scopedBypassCount": 1, "lastBypassLockId": b6i_d1["lockId"]})
+            quiet(RB.lead, D, holder="driver")
+            fa_after_idemp = next(e for e in RB.read_line(S1) if e["id"] == e6i_fa["id"])
+            _clear_waiting()
+
+            # MIN_SYNC_SHELL_VER window lag barrier: ahead entry touching server.py stops S1 overtaking when lag > MAX_MIN_SHELL_LAG
+            for repo_p in (D, D.parent / "isabi-app"):
+                git(repo_p, "pull", "-q", "--ff-only", "origin", "main")
+            cur_v_i = RB.shell_ver_of((D.parent / "isabi-app" / "sw.js").read_bytes())
+            vi_parts = [int(x) for x in cur_v_i.split(".")]
+            m15_ver = f"{vi_parts[0]}.{vi_parts[1]}.{max(0, vi_parts[2] + 1 - RB.MAX_MIN_SHELL_LAG)}"
+            put(D / "functions" / "_lib" / "d1_store.js", f"export const MIN_SYNC_SHELL_VER = '{m15_ver}';\n")
+            put(D.parent / "isabi-app" / "server.py", f"MIN_SYNC_SHELL_VER = '{m15_ver}'\n")
+            for repo_p in (D, D.parent / "isabi-app"):
+                git(repo_p, "add", "-A")
+                git(repo_p, "commit", "-q", "-m", "test: set MIN_SYNC_SHELL_VER at lag 15 boundary")
+                git(repo_p, "push", "-q", "origin", "HEAD:main")
+            _pf_join(S3, "s3", "ml 6i bump", "wt/ml-6i-bump", {"js/app.js": V.APP_JS + "// 6i bump\n"})
+            V.feature(S1.parent / "isabi-app", "wt/ml-6i-srv", {"server.py": f"MIN_SYNC_SHELL_VER = '{m15_ver}'\n# srv note\n"})
+            V.tick()
+            quiet(RB.preflight, S1, holder="s1", summary="ml 6i srv", app_branch="wt/ml-6i-srv")
+            V.feature(S2.parent / "isabi-app", "wt/ml-6i-s_lag", {"css/command_palette.css": "/* 6i s_lag */\n"})
+            V.tick()
+            quiet(RB.preflight, S2, holder="s2", summary="ml 6i s_lag", app_branch="wt/ml-6i-s_lag",
+                  gates=["isabi-app: node build/verify_command_palette.mjs"])
+            quiet(RB.lead, D, holder="driver")
+            quiet(RB.join, S1, holder="s1", summary="ml 6i srv", app_branch="wt/ml-6i-srv")
+            quiet(RB.join, S2, holder="s2", summary="ml 6i s_lag", app_branch="wt/ml-6i-s_lag",
+                  gates=["isabi-app: node build/verify_command_palette.mjs"])
+            b6i_lag = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+
+            spawn_argvs: list[list[str]] = []
+            real_sp_run = RB.subprocess.run
+            try:
+                def _fake_sp_run(argv, *a, **kw):
+                    spawn_argvs.append(list(argv))
+                    out_p = RL.git_dir(D) / "isabi-release-lead-result.json"
+                    out_p.write_text('{"state": "SHIPPED", "message": "ok"}\n', encoding="utf-8")
+                    return __import__("subprocess").CompletedProcess(argv, 0)
+                RB.subprocess.run = _fake_sp_run
+                os.environ[RB._DRIVE_SCOPED_FIRST_ENV] = "1"
+                real_spawn(D, holder="driver", max_changes=3, retries=1)
+                os.environ[RB._DRIVE_SCOPED_FIRST_ENV] = "0"
+                real_spawn(D, holder="driver", max_changes=3, retries=1)
+            finally:
+                RB.subprocess.run = real_sp_run
+                os.environ.pop(RB._DRIVE_SCOPED_FIRST_ENV, None)
+            check(
+                b6i_env_on.get("microLane") is True
+                and b6i_env_on.get("bypassedIds") == [e6i_f0["id"], e6i_f2["id"]]
+                and peeled_6i.get("microLane") is True
+                and peeled_6i.get("bypassedIds") == [e6i_f0["id"]]
+                and not b6i_fg_env.get("microLane")
+                and b6i_d1.get("microLane") is True
+                and fa_after_idemp.get("scopedBypassCount") == 1
+                and not b6i_lag.get("microLane")
+                and len(spawn_argvs) == 2
+                and "--scoped-first" in spawn_argvs[0]
+                and "--no-scoped-first" in spawn_argvs[1],
+                "6i ISABI_SCOPED_FIRST=1, _peel bypassedIds narrowing, ISABI_FULL_GATES=1, done() idempotency, MIN_SYNC_SHELL lag block, and _spawn_lead argv pass",
             )
         finally:
             RB._lead_exec, RB._spawn_lead, RB._sleep, RB._mono = real_exec, real_spawn, real_sleep, real_mono
