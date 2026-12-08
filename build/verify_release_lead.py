@@ -2807,6 +2807,74 @@ def main() -> int:  # noqa: PLR0915
               "lead marks its commands as the release leader's and deploys from this PC (--pages-only)")
         check('"BATTERY": 5' in src and '"BATTERY" else 3' in src,
               "lead and preflight end with exit 5 on BATTERY: nothing failed, try again on AC")
+
+        # 15. Phase 0 telemetry: failedGate + retry outcome on failed events, and lockSecs / queueSecs / preflightSecs /
+        #     gateQueuedSecs / browserQueuedSecs on shipped batch rows.
+        _prev_tk_p0 = os.environ.get(RB.TICKETS_ENV)
+        os.environ[RB.TICKETS_ENV] = "on"
+        try:
+            V.feature(apps[0], "wt/p0_tel", {"js/p0_tel.js": "p0\n"})
+            tick(5)
+            st_p0_pf, _m_p0 = quiet(RB.preflight, S[0], holder="session 1", summary="p0 tel change", app_branch="wt/p0_tel")
+            t_path_p0 = RB._ticket_path({"app": {"sha": git(apps[0], "rev-parse", "wt/p0_tel")}})
+            t_doc_p0 = json.loads(t_path_p0.read_text(encoding="utf-8")) if t_path_p0.is_file() else {}
+            check(st_p0_pf == "PASSED" and isinstance(t_doc_p0.get("preflightSecs"), (int, float))
+                  and isinstance(t_doc_p0.get("browserQueuedSecs"), (int, float)),
+                  "15a preflight records preflightSecs and browserQueuedSecs on the entry ticket")
+            tick(45)
+            p0_e = quiet(RB.join, S[0], holder="session 1", summary="p0 tel change", app_branch="wt/p0_tel")
+            tick(30)
+            # First lead run fails inside sync_app.py with structured telemetry naming failedGate + gateQueuedSecs.
+            p0_tel_calls: list[str] = []
+
+            def p0_fail_sync(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
+                k = unit["key"]
+                p0_tel_calls.append(k)
+                if k == "sync":
+                    tel_path = env.get(RB.SYNC_TELEMETRY_ENV)
+                    if tel_path:
+                        pathlib.Path(tel_path).write_text(json.dumps({
+                            "syncTiers": {"unit": 10.0, "slot": 25.0},
+                            "gateSecsTop": {"isabi-app/build/verify_demo_gate.mjs": 25.0},
+                            "failedGate": "isabi-app/build/verify_demo_gate.mjs",
+                            "failedGateRetried": True,
+                            "failedGateRetryPassed": False,
+                            "flakyGates": ["isabi-app/build/verify_seat_preview_resume.mjs"],
+                            "gateQueuedSecs": {"isabi-app/build/verify_demo_gate.mjs": 18.0},
+                            "slotHolderQueuedSecs": 12.0,
+                        }), encoding="utf-8")
+                    log.write_text("ERROR: release gate isabi-app/build/verify_demo_gate.mjs failed (exit 1) in sync_app.py!\n", encoding="utf-8")
+                    return 1
+                return fake_exec(unit, log, env, cwd)
+
+            RB._lead_exec = p0_fail_sync
+            l_p0 = log_len()
+            (st_p0_fail, _m_fail), _o_fail = said(RB.lead, D, holder="driver")
+            fail_rows_p0 = [json.loads(ln) for ln in batch_log.read_text(encoding="utf-8").splitlines()[l_p0:] if ln.strip()]
+            check(st_p0_fail == "FAILED" and len(fail_rows_p0) == 1
+                  and fail_rows_p0[0].get("event") == "failed"
+                  and fail_rows_p0[0].get("failedGate") == "isabi-app/build/verify_demo_gate.mjs"
+                  and fail_rows_p0[0].get("retried") is True
+                  and fail_rows_p0[0].get("retryPassed") is False
+                  and (fail_rows_p0[0].get("gateQueuedSecs") or {}).get("isabi-app/build/verify_demo_gate.mjs") == 18.0
+                  and fail_rows_p0[0].get("flakyGates") == ["isabi-app/build/verify_seat_preview_resume.mjs"],
+                  "15b failed event row carries failedGate, retried, retryPassed=False, flakyGates and gateQueuedSecs")
+            RB._lead_exec = fake_exec
+            tick(90)
+            l_p0_ship = log_len()
+            (st_p0_ok, _m_ok), _o_ok = said(RB.lead, D)
+            ship_rows_p0 = [json.loads(ln) for ln in batch_log.read_text(encoding="utf-8").splitlines()[l_p0_ship:] if ln.strip()]
+            srow = ship_rows_p0[0] if ship_rows_p0 else {}
+            s_ent = next((x for x in (srow.get("entries") or []) if x.get("id") == p0_e["id"]), {})
+            check(st_p0_ok == "SHIPPED" and len(ship_rows_p0) == 1
+                  and isinstance(srow.get("lockSecs"), (int, float)) and srow["lockSecs"] >= 90.0
+                  and bool(srow.get("takenAt"))
+                  and s_ent.get("queueSecs") == 30.0
+                  and s_ent.get("preflightSecs") == t_doc_p0.get("preflightSecs")
+                  and s_ent.get("browserQueuedSecs") == t_doc_p0.get("browserQueuedSecs"),
+                  "15c shipped batch row carries lockSecs (including retry pause), takenAt, and per-entry queue/preflight timings")
+        finally:
+            os.environ[RB.TICKETS_ENV] = _prev_tk_p0 or "off"
     finally:
         RB._lead_exec, RB._spawn_lead, RB._sleep, RB._mono = real_exec, real_spawn, real_sleep, real_mono
         RB.LEAD_POLL_S, RB.LEAD_RENEW_S = real_poll, real_renew

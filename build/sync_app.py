@@ -486,6 +486,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_bazooka_aggregators.mjs", "node"),  # Bazooka Client Portal Aggregator Statement & Payout Reconciliation Gate (contracts, 1-click column mapper, GL tie-out, 2-sheet dispute .xlsx, RBAC)
     ("isabi-app", "build/verify_kept_copies_check.py", "python"),  # --check-kept-copies: a live kept entry without its Excel copy/lines fails; restore parity; read-only
     ("isabi-app", "build/verify_sync_floor_row.mjs", "node"),  # Cloud Sync Floor row (Users & Security): floor sources, states, EN/AR/FR, 390px
+    ("isabi", "build/verify_scope_replay.py", "python"),        # Phase 0 release scope replay, hook-token & failure-cause report generator (read-only)
 ]
 
 
@@ -963,7 +964,7 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
                                 f"{GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does).")
                 # Never a second run: one that queues again could hold the release lock another 45 min (red-team).
                 return {"ok": False, "rc": 1, "gate": gate_id, "secs": run.elapsed_s, "waited_secs": round(queued, 2),
-                        "skipped": False, "no_retry": True, "stdout_lines": [], "stderr_lines": errs}
+                        "skipped": False, "no_retry": True, "timed_out": True, "stdout_lines": [], "stderr_lines": errs}
             chk = subprocess.CompletedProcess(run.args, run.returncode, run.stdout, run.stderr)
         else:
             # A stand-in subprocess.run (the tooling's own checks): the call they expect, with the plain limit.
@@ -977,7 +978,8 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
                     errs.append(f"  Time queued for this PC's browser slot is not counted (build/_gate_clock.py): the gate "
                                 f"itself ran past its limit. Run sync_app.py again, or allow longer for this run: set "
                                 f"{GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does).")
-                return {"ok": False, "rc": 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
+                return {"ok": False, "rc": 1, "gate": gate_id, "secs": elapsed, "skipped": False,
+                        "timed_out": True, "stdout_lines": [], "stderr_lines": errs}
     elapsed = round(max(0.0, time.monotonic() - t0), 2)
     tail = (chk.stdout.strip().splitlines() or ["(no output)"])[-1]
     if chk.returncode != 0:
@@ -993,7 +995,8 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
         # the change: a second run would only queue again with the release lock held (red-team 2026-12-08).
         slot_gave_up = "waiting for browser-suite slot" in f"{chk.stdout or ''}{chk.stderr or ''}"
         return {"ok": False, "rc": chk.returncode or 1, "gate": gate_id, "secs": elapsed, "waited_secs": round(queued, 2),
-                "skipped": False, "no_retry": slot_gave_up, "stdout_lines": [], "stderr_lines": errs}
+                "skipped": False, "no_retry": slot_gave_up, "slot_gave_up": bool(slot_gave_up),
+                "stdout_lines": [], "stderr_lines": errs}
     queued_note = f", {queued:.0f}s of it queued for the browser" if queued >= 1 else ""
     out_lines = [f"OK: release gate {repo}/{rel} ({elapsed:.1f}s{queued_note}): {tail}"]
     if show_warnings:
@@ -1051,8 +1054,9 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
     if res.get("ok") or res.get("skipped"):
         return res
     first_secs = float(res.get("secs") or 0.0)
+    first_waited = float(res.get("waited_secs") or 0.0)
     # The gate's own time: minutes queued for the browser are no sign of a slow gate (_gate_clock.py).
-    first_work = max(0.0, first_secs - float(res.get("waited_secs") or 0.0))
+    first_work = max(0.0, first_secs - first_waited)
 
     def held_back() -> dict:
         # Failed once and not run again because the tier is stopping: marked, so that run_tier names the gate that
@@ -1084,6 +1088,7 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
             stop.set()
     again["retried"] = True
     again["first_secs"] = first_secs
+    again["first_waited_secs"] = first_waited
     if again.get("ok"):
         again["flaky"] = True
         again["stdout_lines"] = [
@@ -1120,9 +1125,16 @@ def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str,
                 flaky.append(g)
         if not res.get("ok"):
             telemetry["failedGate"] = g
-        if float(res.get("waited_secs") or 0.0) >= 1:
+            telemetry["failedGateRetried"] = bool(res.get("retried"))
+            telemetry["failedGateRetryPassed"] = False
+            if res.get("timed_out"):
+                telemetry["failedGateTimedOut"] = True
+            else:
+                telemetry.pop("failedGateTimedOut", None)
+        total_waited = float(res.get("waited_secs") or 0.0) + float(res.get("first_waited_secs") or 0.0)
+        if total_waited >= 1.0:
             gq = telemetry.setdefault("gateQueuedSecs", {})
-            gq[g] = round(float(gq.get(g, 0.0)) + float(res.get("waited_secs") or 0.0), 2)
+            gq[g] = round(float(gq.get(g, 0.0)) + total_waited, 2)
     if observed_pass is not None and res.get("ok") and g:
         # Slowest-first scheduling wants the gate's own time, not the minutes it queued for the browser.
         observed_pass[g] = round(max(0.0, s - float(res.get("waited_secs") or 0.0)), 2)
@@ -1291,6 +1303,10 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             )
             try:
                 with lanes_cm as lane_pool:
+                    if telemetry is not None and getattr(lane_pool, "outer_waited_s", 0.0) >= 1.0:
+                        telemetry["slotHolderQueuedSecs"] = round(
+                            float(telemetry.get("slotHolderQueuedSecs") or 0.0) + float(lane_pool.outer_waited_s), 2
+                        )
                     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
                         fut_to_idx = {
                             pool.submit(_exec_gate_retrying, repo, rel, interp, item_timeout, item_hint, item_warn, tier_extra,
@@ -1323,6 +1339,12 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                             )
                             if telemetry is not None:
                                 telemetry["failedGate"] = str(final.get("gate") or "")
+                                telemetry["failedGateRetried"] = bool(final.get("retried"))
+                                telemetry["failedGateRetryPassed"] = False
+                                if final.get("timed_out"):
+                                    telemetry["failedGateTimedOut"] = True
+                                else:
+                                    telemetry.pop("failedGateTimedOut", None)
                             _emit_gate_result(final)
                         for res in results:
                             if res is not None:
@@ -1730,6 +1752,8 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
             telemetry["syncTiers"]["i18n"] = round(max(0.0, time.monotonic() - t_i18n), 1)
             if chk.returncode != 0:
                 telemetry["failedGate"] = "isabi-app/build/audit_i18n.py"
+                telemetry["failedGateRetried"] = False
+                telemetry["failedGateRetryPassed"] = False
                 print("ERROR: Command Center i18n gate failed in sync_app.py!", file=sys.stderr)
                 if chk.stdout:
                     print(chk.stdout, file=sys.stderr)
@@ -1988,6 +2012,14 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
         }
         if telemetry.get("failedGate"):
             tel_payload["failedGate"] = telemetry["failedGate"]
+            tel_payload["failedGateRetried"] = bool(telemetry.get("failedGateRetried"))
+            tel_payload["failedGateRetryPassed"] = bool(telemetry.get("failedGateRetryPassed", False))
+            if telemetry.get("failedGateTimedOut"):
+                tel_payload["failedGateTimedOut"] = True
+        if telemetry.get("gateQueuedSecs"):
+            tel_payload["gateQueuedSecs"] = top_gate_timings(telemetry["gateQueuedSecs"], cap=200)
+        if float(telemetry.get("slotHolderQueuedSecs") or 0.0) >= 1.0:
+            tel_payload["slotHolderQueuedSecs"] = round(float(telemetry["slotHolderQueuedSecs"]), 1)
         if telemetry.get("flakyGates"):
             tel_payload["flakyGates"] = list(telemetry["flakyGates"])[:20]
         if telemetry.get("setAsideGates"):

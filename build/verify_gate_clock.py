@@ -264,6 +264,35 @@ def main() -> int:
         check(obs9.get("g") == 30.0 and tel9.get("gateSecs", {}).get("g") == 100.0 and tel9.get("gateQueuedSecs", {}).get("g") == 70.0,
               "9 slowest-first scheduling learns the gate's own time; the queue is reported beside it", f"{obs9} {tel9}")
 
+        # 9b. Retried failed gate accumulates first_waited_secs and sets failedGateRetried / failedGateRetryPassed.
+        calls9b: list[int] = []
+
+        def fake_exec_9b(*a, **k):
+            calls9b.append(1)
+            return {
+                "ok": False,
+                "rc": 1,
+                "gate": "isabi-app/build/verify_y.mjs",
+                "secs": 50.0 if len(calls9b) == 1 else 60.0,
+                "waited_secs": 35.0 if len(calls9b) == 1 else 25.0,
+                "skipped": False,
+                "stdout_lines": [],
+                "stderr_lines": ["ERROR: release gate isabi-app/build/verify_y.mjs failed (exit 1) in sync_app.py!"],
+            }
+
+        SA._exec_gate = fake_exec_9b
+        try:
+            r9b = SA._exec_gate_retrying("isabi-app", "build/verify_y.mjs", "node", 600, "--skip-release-gates")
+        finally:
+            SA._exec_gate = real_exec
+        tel9b: dict = {}
+        SA._record_gate_res(tel9b, r9b)
+        check(len(calls9b) == 2 and tel9b.get("failedGate") == "isabi-app/build/verify_y.mjs"
+              and tel9b.get("failedGateRetried") is True and tel9b.get("failedGateRetryPassed") is False
+              and tel9b.get("gateQueuedSecs", {}).get("isabi-app/build/verify_y.mjs") == 60.0,
+              "9b retried failing gate keeps failedGateRetried=True, failedGateRetryPassed=False and sums both waits",
+              f"{tel9b}")
+
         # 10. The data-only release runs its seed gates the same way.
         rdo = (BUILD / "release_data_only.py").read_text(encoding="utf-8")
         check("GC.run_gate_process([exe, rel], cwd=str(gate_cwd), env=env, timeout_s=gate_timeout_s())" in rdo and "timeout=gate_timeout_s()" not in rdo,

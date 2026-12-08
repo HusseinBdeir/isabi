@@ -157,6 +157,7 @@ except ImportError:  # pragma: no cover
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _browser_lanes as BL  # noqa: E402
+import _gate_clock as GC  # noqa: E402
 import release_lock as RL  # noqa: E402
 import release_scope as RS  # noqa: E402
 import gates_set_aside as GSA  # noqa: E402  (the few gates that may wait while they fail on unchanged main)
@@ -2933,6 +2934,7 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
     left: list[dict] = []
     notes: list[str] = []
     stamp = {"lockId": lock["lockId"], "holder": holder, "version": ver, "at": RL._iso(RL._now())}
+    taken_iso = str(lock.get("acquiredAt") or stamp["at"])
     stamped: dict[str, dict] = {}
     withdrawn: set[str] = set()
 
@@ -2942,7 +2944,10 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
             return stamped[eid]
         if eid in withdrawn:
             return None
-        cur = _set_fields(cwd, eid, {"batch": stamp}, only_if=lambda x: x.get("state") == "waiting")
+        prev_batch = e.get("batch") if isinstance(e.get("batch"), dict) else {}
+        prev_taken = str(prev_batch.get("takenAt") or "") if prev_batch.get("lockId") == lock["lockId"] else ""
+        entry_taken = prev_taken or (stamp["at"] if exclude else taken_iso)
+        cur = _set_fields(cwd, eid, {"batch": dict(stamp, takenAt=entry_taken)}, only_if=lambda x: x.get("state") == "waiting")
         if cur is None:
             withdrawn.add(eid)
             left.append({"id": eid, "holder": e.get("holder"), "summary": e.get("summary"),
@@ -3127,9 +3132,9 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
         ver = _plan_version(plan, level, base_ver)
         if ver != stamp["version"]:   # the entries were marked with the number the batch formed under
             stamp = dict(stamp, version=ver)
-            merged = [_set_fields(cwd, e["id"], {"batch": stamp},
+            merged = [_set_fields(cwd, e["id"], {"batch": dict(stamp, takenAt=str((e.get("batch") or {}).get("takenAt") or taken_iso))},
                                   only_if=lambda x: (x.get("batch") or {}).get("lockId") == lock["lockId"])
-                      or dict(e, batch=stamp) for e in merged]
+                      or dict(e, batch=dict(stamp, takenAt=str((e.get("batch") or {}).get("takenAt") or taken_iso))) for e in merged]
     notes += level_notes
     notes += pass_notes
     if cap > 0:
@@ -3154,6 +3159,7 @@ def _assemble(cwd: Path, app: Path, lock: dict, holder: str, cands: list[dict], 
         _ensure_min_sync_shell_window(cwd, app, shell or base_ver, notes, kept_out=kept_floor)
     out_batch = {
         "lockId": lock["lockId"], "holder": holder, "branch": branch, "version": ver, "shell": shell,
+        "takenAt": taken_iso,
         "base": {"app": _out(["rev-parse", f"{RL.REMOTE}/main"], app), "site": _out(["rev-parse", f"{RL.REMOTE}/main"], cwd)},
         "entries": [_pub(e) for e in merged], "left_out": left, "notes": notes,
         "later": [{"id": e["id"], "holder": e.get("holder"), "summary": e.get("summary")} for e in later_pool],
@@ -4148,6 +4154,8 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
     new["notes"] += pick_notes
     new["later"] = [{"id": e["id"], "holder": e.get("holder"), "summary": e.get("summary")} for e in later]
     new["cap"] = cap
+    if batch.get("takenAt"):
+        new["takenAt"] = batch["takenAt"]
     if batch.get("solo"):
         new["solo"] = True
     if batch.get("flushWindow"):
@@ -4217,6 +4225,8 @@ def _peel(cwd: Path, entry_ids: list[str], *, probe: dict, quiet: bool = False) 
                         plan=batch.get("plan"))
         new["later"] = batch.get("later") or []
         new["cap"] = batch.get("cap")
+        if batch.get("takenAt"):
+            new["takenAt"] = batch["takenAt"]
         if batch.get("solo"):
             new["solo"] = True
         if batch.get("microLane"):
@@ -5189,6 +5199,10 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
                   "main": {k: str(main.get(k) or "") for k in ("app", "site")}, "level": str(t.get("level") or "")}
     if t.get("scopeHash"):
         out_ticket["scopeHash"] = str(t["scopeHash"])
+    if isinstance(t.get("preflightSecs"), (int, float)) and not isinstance(t.get("preflightSecs"), bool):
+        out_ticket["preflightSecs"] = round(float(t["preflightSecs"]), 1)
+    if isinstance(t.get("browserQueuedSecs"), (int, float)) and not isinstance(t.get("browserQueuedSecs"), bool):
+        out_ticket["browserQueuedSecs"] = round(float(t["browserQueuedSecs"]), 1)
     return out_ticket
 
 
@@ -5926,6 +5940,10 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         idx = 0
         ran: list[str] = []
         bat_reruns: dict[str, int] = {}
+        pf_t0 = _mono()
+        pf_sync_wait_s = 0.0
+        pf_gate_queued: dict[str, float] = {}
+        pf_slot_holder_queued = 0.0
 
         def battery_rerun(u: dict, failed_logs: list[Path], note: str) -> bool:
             """As in lead: a browser step that failed on battery is not counted and runs again on AC (at most
@@ -5957,7 +5975,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 idx += 1
                 continue
             if unit["step"] in POWER_STEPS:
+                _w0 = time.monotonic()
                 _wait_for_leader_sync_clear(say, what=f"preflight {name} ({label})")
+                pf_sync_wait_s += round(max(0.0, time.monotonic() - _w0), 1)
             if unit["step"] in POWER_STEPS and not _wait_for_ac(say, max_s=PREFLIGHT_BATTERY_WAIT_MIN * 60,
                                                                 what=f"preflight {name} ({label})"):
                 return "BATTERY", (f"this PC ran on battery for {PREFLIGHT_BATTERY_WAIT_MIN} min before {label}: preflight "
@@ -5980,6 +6000,14 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                     [u_d, u_m], [log_d, log_m], env, wt_site, wt_app,
                     retries=retries, label_prefix=f"preflight {name}", tag_prefix="preflight", say=say, renew_cb=None,
                 )
+                pair_q = round(max(
+                    float(u_d.get("_pair_slot_queued_secs") or 0.0),
+                    max((float(r.get("queued_secs") or 0.0) for r in res_list), default=0.0),
+                ), 1)
+                if pair_q >= 1.0:
+                    pf_gate_queued["isabi-app/build/verify_mfg.mjs"] = round(
+                        pf_gate_queued.get("isabi-app/build/verify_mfg.mjs", 0.0) + pair_q, 1
+                    )
                 for res in res_list:
                     if res["rc"] != 0:
                         continue
@@ -6037,6 +6065,10 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 say(f"[preflight] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
                 tries += 1
             secs = round(time.monotonic() - t0, 1)
+            uq = round(float(unit.get("_queued_secs") or 0.0), 1)
+            if uq >= 1.0:
+                ug = _unit_failed_gate(unit)[0] or key
+                pf_gate_queued[ug] = round(pf_gate_queued.get(ug, 0.0) + uq, 1)
             if rc not in (0, -2) and on_bat and battery_rerun(unit, [log], f"failed (exit {rc})"):
                 continue   # the top of the loop waits for AC first
             if rc != 0:
@@ -6051,9 +6083,14 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                                   "first; say so to the owner rather than joining with --no-ticket.")
             say(f"[preflight] PASS {label} ({secs:.0f}s{', on try ' + str(tries) if tries > 1 else ''})")
             ran.append(key)
-            left_out = (_read_sync_notes(notes_file).get("setAsideGates") or []) if notes_file is not None else []
+            s_notes = _read_sync_notes(notes_file) if notes_file is not None else {}
+            s_extra = _read_sync_extra(notes_file) if notes_file is not None else {}
+            left_out = s_notes.get("setAsideGates") or []
             if notes_file is not None:
                 notes_file.unlink(missing_ok=True)
+            pf_slot_holder_queued += float(s_extra.get("slotHolderQueuedSecs") or 0.0)
+            for gk, gv in (s_extra.get("gateQueuedSecs") or {}).items():
+                pf_gate_queued[gk] = round(pf_gate_queued.get(gk, 0.0) + float(gv), 1)
             if left_out:
                 say(f"[preflight] not run, set aside while they fail on main: {', '.join(left_out)} (so this pass of "
                     "sync_app.py is not kept for a batch to reuse)")
@@ -6061,9 +6098,13 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 say(f"[preflight] note: {label} passed, but this pass is not kept for a batch to reuse (the trees are not "
                     "as they were when it started: a check wrote into them; or a gate is set aside on this PC)")
             idx += 1
+        pf_browser_queued = round(sum(pf_gate_queued.values()) + pf_slot_holder_queued + pf_sync_wait_s, 1)
         ticket = {"v": STORE_V, "app": str((parts.get("app") or {}).get("sha") or ""), "site": str((parts.get("site") or {}).get("sha") or ""),
                   "main": main, "mainShell": base_ver, "key": tkey, "trees": trees, "units": ran, "level": level,
                   **({"scopeHash": scope["scopeHash"]} if is_scoped and scope.get("scopeHash") else {}),
+                  "preflightSecs": round(max(0.0, _mono() - pf_t0), 1),
+                  "browserQueuedSecs": pf_browser_queued,
+                  **({"gateQueuedSecs": dict(sorted(pf_gate_queued.items(), key=lambda kv: (-kv[1], kv[0])))} if pf_gate_queued else {}),
                   "gates": cleaned_gates, "at": RL._iso(RL._now()), "by": holder, "pc": socket.gethostname()}
         _write_json_atomic(_ticket_path(parts), ticket)
         return "PASSED", (f"main plus this change passed {len(ran)} step{'s' if len(ran) != 1 else ''} ({level}); the entry "
@@ -6423,11 +6464,17 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
     """Run one command with its output in `log`. While it runs the release lock is renewed every LEAD_RENEW_S (a suite
     can wait 45 minutes for the PC's browser slot). Exit code; -9 = over its time limit, -2 = could not start."""
+    wait_dir = ""
+    reader = None
     try:
         with open(log, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"$ {' '.join(unit['argv'])}    (in {unit['cwd']})\n")
             fh.flush()
             run_env = {**env, **(unit.get("env") or {})}   # a static check's own variables (_static_units)
+            if unit.get("step") in ("gates", "main") and not run_env.get(GC.WAIT_DIR_ENV):
+                wait_dir = tempfile.mkdtemp(prefix="isabi-step-wait-")
+                run_env[GC.WAIT_DIR_ENV] = wait_dir
+                reader = GC.WaitReader(wait_dir, not_before_ms=time.time() * 1000.0)
             proc = subprocess.Popen(unit["argv"], cwd=str(unit["cwd"]), env=BL.with_battery_env(run_env), stdout=fh,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             started = renewed = time.monotonic()
@@ -6453,6 +6500,14 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
         except OSError:
             pass
         return -2
+    finally:
+        if reader is not None:
+            try:
+                unit["_queued_secs"] = round(float(reader.queued_s()), 1)
+            except OSError:
+                pass
+        if wait_dir:
+            shutil.rmtree(wait_dir, ignore_errors=True)
 
 
 _ORIG_LEAD_EXEC = _lead_exec
@@ -6535,8 +6590,10 @@ def _run_main_pair_lanes(
                         "tries": tries,
                         "stopped_early": stopped_early,
                         "on_battery": on_battery,
+                        "queued_secs": round(float(u_copy.get("_queued_secs") or 0.0), 1),
                     }
 
+            pair_units[0]["_pair_slot_queued_secs"] = round(float(getattr(lane_pool, "outer_waited_s", 0.0) or 0.0), 1)
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 futs = [pool.submit(run_one, u, lg) for u, lg in zip(pair_units, logs_pair)]
                 pending = set(futs)
@@ -6899,6 +6956,9 @@ def _read_sync_telemetry(path: Path) -> tuple[dict[str, float], dict[str, float]
     return tiers, {k: round(v, 1) for k, v in top_items[:50]}
 
 
+_VALID_GATE_KEY_RE = re.compile(r"^(isabi|isabi-app)/build/[A-Za-z0-9_./-]+$")
+
+
 def _read_sync_notes(path: Path) -> dict[str, list[str]]:
     """What sync_app.py noted beside its timings: gates that failed once and passed when run again ("flakyGates") and
     gates not run because they are set aside ("setAsideGates"). Read before _read_sync_telemetry, which removes the
@@ -6912,10 +6972,93 @@ def _read_sync_notes(path: Path) -> dict[str, list[str]]:
         for k in ("flakyGates", "setAsideGates"):
             v = raw.get(k)
             if isinstance(v, list):
-                names = [str(x) for x in v if isinstance(x, str) and re.match(r"^(isabi|isabi-app)/build/[A-Za-z0-9_./-]+$", x)]
+                names = [str(x) for x in v if isinstance(x, str) and ".." not in x and _VALID_GATE_KEY_RE.match(x)]
                 if names:
                     out[k] = names[:20]
     return out
+
+
+def _read_sync_extra(path: Path) -> dict:
+    """Read failing gate, retry outcome, and browser-queue seconds from sync_app.py telemetry JSON before
+    _read_sync_telemetry unlinks it. Never raises."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    fg = raw.get("failedGate")
+    if isinstance(fg, str) and ".." not in fg and _VALID_GATE_KEY_RE.match(fg):
+        out["failedGate"] = fg
+        if isinstance(raw.get("failedGateRetried"), bool):
+            out["failedGateRetried"] = bool(raw["failedGateRetried"])
+        if isinstance(raw.get("failedGateRetryPassed"), bool):
+            out["failedGateRetryPassed"] = bool(raw["failedGateRetryPassed"])
+        if isinstance(raw.get("failedGateTimedOut"), bool) and raw["failedGateTimedOut"]:
+            out["failedGateTimedOut"] = True
+    gq_raw = raw.get("gateQueuedSecs")
+    if isinstance(gq_raw, dict):
+        gq_items: list[tuple[str, float]] = []
+        for k, v in gq_raw.items():
+            if isinstance(k, str) and ".." not in k and _VALID_GATE_KEY_RE.match(k) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                if math.isfinite(fv) and fv >= 0.0:
+                    gq_items.append((k, fv))
+        gq_items.sort(key=lambda item: (-round(item[1], 1), -item[1], item[0]))
+        if gq_items:
+            out["gateQueuedSecs"] = {k: round(v, 1) for k, v in gq_items[:200]}
+    shq = raw.get("slotHolderQueuedSecs")
+    if isinstance(shq, (int, float)) and not isinstance(shq, bool) and math.isfinite(float(shq)) and float(shq) >= 0.0:
+        out["slotHolderQueuedSecs"] = round(float(shq), 1)
+    return out
+
+
+def _unit_failed_gate(
+    unit: dict,
+    *,
+    sync_extra: dict | None = None,
+    log: Path | None = None,
+    tries: int = 1,
+) -> tuple[str, bool, bool]:
+    """Return `(failed_gate, retried, timed_out)` for a step unit."""
+    pg = unit.get("probe_gate")
+    if isinstance(pg, (tuple, list)) and len(pg) == 2:
+        return f"{pg[0]}/{pg[1]}", False, False
+    step = str(unit.get("step") or "")
+    key = str(unit.get("key") or "")
+    retried = tries > 1
+    if step == "static" and key.startswith("static:"):
+        head = key[len("static:"):].strip().split()[0]
+        return (head if _VALID_GATE_KEY_RE.match(head) else ""), retried, False
+    if step == "gates" and unit.get("gate"):
+        spec = _canonical_gate_spec(str(unit["gate"]))
+        if spec is not None:
+            return f"{spec[0]}/{spec[1]}", retried, False
+        return "", retried, False
+    if key in ("main:desktop", "main:mobile"):
+        return "isabi-app/build/verify_mfg.mjs", retried, False
+    if key == "main:boot":
+        return "isabi-app/build/verify_boot_saved_scope.mjs", retried, False
+    if key == "sync":
+        fg = str((sync_extra or {}).get("failedGate") or "")
+        s_retried = bool((sync_extra or {}).get("failedGateRetried", False))
+        s_timed = bool((sync_extra or {}).get("failedGateTimedOut", False))
+        if not fg and log is not None:
+            tail = _log_tail(str(log))
+            slow = _RE_SYNC_GATE_SLOW.findall(tail)
+            failed = _RE_SYNC_GATE_FAIL.findall(tail)
+            gate = tuple(slow[-1]) if slow else tuple(failed[-1]) if failed else None
+            if gate:
+                fg = f"{gate[0]}/{gate[1]}"
+                if slow:
+                    s_timed = True
+        return fg, s_retried, s_timed
+    if key == "deploy" and log is not None:
+        tail = _log_tail(str(log))
+        if "verify_live_parity.mjs" in tail and ("FAIL" in tail or "ERROR" in tail or "failed" in tail.lower()):
+            return "isabi/build/verify_live_parity.mjs", retried, False
+    return "", retried, False
 
 
 def _log_event(event: str, batch: dict, **more) -> None:
@@ -6924,7 +7067,7 @@ def _log_event(event: str, batch: dict, **more) -> None:
     # `of` / `inBatch`, not `version` / `changes`: a count of what shipped never has to tell these lines apart.
     _log_batch({"at": RL._iso(RL._now()), "event": event, "of": batch.get("shell") or "", "lockId": batch.get("lockId"),
                 "holder": batch.get("holder"), "pc": socket.gethostname(), "inBatch": len(batch.get("entries") or []),
-                **{k: v for k, v in more.items() if v not in (None, "", [])}})
+                **{k: v for k, v in more.items() if v is not None and v != "" and v != [] and v != {}}})
 
 
 def _trees_off(batch: dict) -> str:
@@ -7189,10 +7332,17 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 secs_map.pop(u["key"], None)
         if first <= LEAD_STEPS.index("main"):
             st.pop("mainPairWallSecs", None)
+            st.pop("pairSlotQueuedSecs", None)
         if first <= LEAD_STEPS.index("sync") or "sync" not in prev_done:
             st["syncTiers"] = {}
             st["gateSecsTop"] = {}
+            st.pop("syncGateQueuedSecs", None)
+            st.pop("slotHolderQueuedSecs", None)
             secs_map.pop("sync", None)
+        step_q_map = st.setdefault("stepQueuedSecs", {})
+        for u in units:
+            if LEAD_STEPS.index(u["step"]) >= first:
+                step_q_map.pop(u["key"], None)
         if first > LEAD_STEPS.index("commit"):
             st["siteAfterCommit"] = heads["site"]
     # Passes kept by content (see "entry tickets"): a step that already passed on exactly these two trees, here or in
@@ -7383,6 +7533,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 retries=retries, label_prefix=f"batch {name}", tag_prefix="lead",
                 say=say, renew_cb=_renew_pair_lock, rename_on_retry=True,
             )
+            pair_slot_q = round(float(u_d.get("_pair_slot_queued_secs") or 0.0), 1)
+            if pair_slot_q >= 1.0:
+                st["pairSlotQueuedSecs"] = round(float(st.get("pairSlotQueuedSecs") or 0.0) + pair_slot_q, 1)
             asked = str((batch.get("probe") or {}).get("sig") or "")
             for res in res_list:
                 if res["rc"] != 0:
@@ -7391,6 +7544,15 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 rk, rlabel = ru["key"], ru["label"]
                 st["done"].append(rk)
                 st["secs"][rk] = rsecs
+                rq = round(float(res.get("queued_secs") or 0.0), 1)
+                if rq >= 1.0:
+                    st.setdefault("stepQueuedSecs", {})[rk] = rq
+                if rtries > 1:
+                    fg_pass = _unit_failed_gate(ru)[0]
+                    if fg_pass:
+                        sf = st.setdefault("stepFlakyGates", [])
+                        if fg_pass not in sf:
+                            sf.append(fg_pass)
                 if tkey and ru["step"] in PASS_STEPS and not ru.get("probe_gate") and not ru.get("gates_reused"):
                     if not _keep_pass(cwd, app, tkey, trees, rk, secs=rsecs, by=str(batch.get("holder") or holder or "")) and not pass_note:
                         pass_note = "said"
@@ -7428,9 +7590,19 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 say(f"[lead] FAIL {blabel} ({bnote}; {bsecs:.0f}s)" + (f"  log: {blog}" if tail else ""))
                 for ln in tail:
                     say("   | " + ln[:230])
-                st.setdefault("failed", []).append({"key": bk, "note": bnote, "at": RL._iso(RL._now())})
+                bfg, bfg_retried, bfg_timed = _unit_failed_gate(bu, log=blog, tries=int(bad.get("tries") or 1))
+                fail_rec = {"key": bk, "note": bnote, "at": RL._iso(RL._now())}
+                if bfg:
+                    fail_rec["failedGate"] = bfg
+                st.setdefault("failed", []).append(fail_rec)
                 _write_local_json(cwd, LEAD_FILE, st)
-                _log_event("failed", batch, step=bu["step"], key=bk, note=bnote, secs=round(bsecs, 1), ids=ids)
+                _log_event(
+                    "failed", batch, step=bu["step"], key=bk, note=bnote, secs=round(bsecs, 1), ids=ids,
+                    failedGate=bfg or None,
+                    retried=(bfg_retried if bfg else None),
+                    retryPassed=(False if bfg else None),
+                    timedOut=(True if (bfg_timed or brc == -9) else None),
+                )
                 left = RL.minutes_left(RL.read_remote_lock(cwd)[1])
                 return end("FAILED", (f"batch {name} stopped at step {bu['step']}: {blabel} ({bnote}). The release lock is still "
                                       f"this worktree's ({left:.0f} min left). Fix it, or leave out the change that broke it "
@@ -7513,6 +7685,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 # lock is lost: such a record is never cleared as "before it deployed").
                 st["deployStarted"] = RL._iso(RL._now())
                 _write_local_json(cwd, LEAD_FILE, st)
+            sync_extra: dict = {}
             rc = 0
             on_bat = False
             sync_cm = _hold_leader_sync_mark(cwd, batch, label=label, timeout_s=float(unit.get("timeout", 6000))) if key == "sync" else contextlib.nullcontext()
@@ -7532,9 +7705,16 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             if sync_tel is not None:
                 s_notes = _read_sync_notes(sync_tel)
                 s_kept = _read_sync_kept(sync_tel)
+                sync_extra = _read_sync_extra(sync_tel)
                 s_tiers, s_top = _read_sync_telemetry(sync_tel)
                 st["syncTiers"] = s_tiers
                 st["gateSecsTop"] = s_top
+                if sync_extra.get("gateQueuedSecs"):
+                    st["syncGateQueuedSecs"] = sync_extra["gateQueuedSecs"]
+                if sync_extra.get("slotHolderQueuedSecs"):
+                    st["slotHolderQueuedSecs"] = round(
+                        float(st.get("slotHolderQueuedSecs") or 0.0) + float(sync_extra["slotHolderQueuedSecs"]), 1
+                    )
                 for note_key in ("flakyGates", "setAsideGates"):
                     st[note_key] = s_notes.get(note_key) or []
                 # What sync_app.py says it left out; if its note could not be read, what it was told of counts: a
@@ -7571,9 +7751,26 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             elif named_by:  # nobody's own claim: any of them, or none, may have broken it
                 whose = f" {len(named_by)} changes named this gate ({', '.join(named_by)})."
                 e = {}
-            st.setdefault("failed", []).append({"key": key, "note": note, "at": RL._iso(RL._now())})
+            fg, fg_retried, fg_timed = _unit_failed_gate(
+                unit,
+                sync_extra=locals().get("sync_extra") if key == "sync" else None,
+                log=log,
+                tries=tries,
+            )
+            fail_rec = {"key": key, "note": note, "at": RL._iso(RL._now())}
+            if fg:
+                fail_rec["failedGate"] = fg
+            st.setdefault("failed", []).append(fail_rec)
             _write_local_json(cwd, LEAD_FILE, st)
-            _log_event("failed", batch, step=unit["step"], key=key, note=note, secs=round(secs, 1), ids=ids)
+            _log_event(
+                "failed", batch, step=unit["step"], key=key, note=note, secs=round(secs, 1), ids=ids,
+                failedGate=fg or None,
+                retried=(fg_retried if fg else None),
+                retryPassed=(False if fg else None),
+                timedOut=(True if (fg_timed or "-9" in note) else None),
+                flakyGates=(st.get("flakyGates") if key == "sync" and st.get("flakyGates") else None),
+                gateQueuedSecs=((locals().get("sync_extra") or {}).get("gateQueuedSecs") if key == "sync" else None),
+            )
             left = RL.minutes_left(RL.read_remote_lock(cwd)[1])
             if moved[0] == "stop":   # no change of the batch is at fault, and no step of it failed: main moved under it
                 return end("FAILED", (f"batch {name} stopped before {label}: {note}. The release lock is still this "
@@ -7588,6 +7785,15 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                        culprit_id=str(e.get("id") or ""), no_start=no_start)
         st["done"].append(key)
         st["secs"][key] = secs
+        uq = round(float(unit.get("_queued_secs") or 0.0), 1)
+        if uq >= 1.0:
+            st.setdefault("stepQueuedSecs", {})[key] = uq
+        if tries > 1 and unit["step"] in ("static", "gates", "main"):
+            fg_pass = _unit_failed_gate(unit)[0]
+            if fg_pass:
+                sf = st.setdefault("stepFlakyGates", [])
+                if fg_pass not in sf:
+                    sf.append(fg_pass)
         # A sync that left gates out is not kept as a pass of the whole step: a set-aside gate did not run at all,
         # and a kept gate passed up to PASS_MAX_AGE_H ago (a whole-step pass dated now would stretch that).
         if (tkey and unit["step"] in PASS_STEPS and not unit.get("probe_gate") and not unit.get("gates_reused")
@@ -7607,17 +7813,79 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         idx += 1
 
     _write_local_json(cwd, LEAD_FILE, None)
+    done_now = RL._now()
     pair_wall = st.get("mainPairWallSecs")
     pair_saved = _main_pair_saved(st["secs"], pair_wall)
     total = max(0.0, sum(float(v) for v in st["secs"].values()) - pair_saved)
     steps = _step_minutes(st["secs"], pair_wall)
-    rec = {"at": RL._iso(RL._now()), "version": shell, "holder": batch.get("holder"), "pc": socket.gethostname(),
+    taken_iso = str(batch.get("takenAt") or lock.get("acquiredAt") or st.get("startedAt") or "")
+    taken_dt = RL._parse_iso(taken_iso)
+    lock_secs = round(max(0.0, (done_now - taken_dt).total_seconds()), 1) if taken_dt is not None else round(total, 1)
+
+    gate_queued: dict[str, float] = {}
+    for gk, gv in (st.get("syncGateQueuedSecs") or {}).items():
+        gate_queued[gk] = round(gate_queued.get(gk, 0.0) + float(gv), 1)
+    step_q_map = st.get("stepQueuedSecs") or {}
+    pair_q_sum = 0.0
+    if "main:desktop" in step_q_map or "main:mobile" in step_q_map:
+        pair_q_sum = round(max(float(step_q_map.get("main:desktop") or 0.0), float(step_q_map.get("main:mobile") or 0.0)), 1)
+    pair_holder_q = round(float(st.get("pairSlotQueuedSecs") or 0.0), 1)
+    eff_pair_q = max(pair_holder_q, pair_q_sum)
+    if eff_pair_q >= 1.0:
+        gate_queued["isabi-app/build/verify_mfg.mjs"] = round(
+            gate_queued.get("isabi-app/build/verify_mfg.mjs", 0.0) + eff_pair_q, 1
+        )
+    non_pair_step_q = 0.0
+    for sk, sv_q in step_q_map.items():
+        if sk in ("main:desktop", "main:mobile"):
+            continue
+        non_pair_step_q += float(sv_q)
+        g_name = ""
+        if sk == "main:boot":
+            g_name = "isabi-app/build/verify_boot_saved_scope.mjs"
+        elif sk.startswith("gates:"):
+            spec = _canonical_gate_spec(sk[len("gates:"):])
+            if spec is not None:
+                g_name = f"{spec[0]}/{spec[1]}"
+        if g_name and float(sv_q) >= 1.0:
+            gate_queued[g_name] = round(gate_queued.get(g_name, 0.0) + float(sv_q), 1)
+    gate_queued_sorted = {k: v for k, v in sorted(gate_queued.items(), key=lambda kv: (-kv[1], kv[0]))}
+    sync_gq_sum = sum(float(v) for v in (st.get("syncGateQueuedSecs") or {}).values())
+    browser_queued_secs = round(
+        sync_gq_sum + float(st.get("slotHolderQueuedSecs") or 0.0) + eff_pair_q + non_pair_step_q, 1
+    )
+
+    entry_rows: list[dict] = []
+    for e in batch["entries"]:
+        eb = e.get("batch") if isinstance(e.get("batch"), dict) else {}
+        e_taken_dt = RL._parse_iso(str(eb.get("takenAt") or taken_iso or ""))
+        q_dt = RL._parse_iso(str(e.get("queuedAt") or ""))
+        q_secs = round(max(0.0, (e_taken_dt - q_dt).total_seconds()), 1) if (e_taken_dt and q_dt) else None
+        tk = e.get("ticket") if isinstance(e.get("ticket"), dict) else {}
+        pf_secs = round(float(tk["preflightSecs"]), 1) if isinstance(tk.get("preflightSecs"), (int, float)) and not isinstance(tk.get("preflightSecs"), bool) else None
+        pf_bq = round(float(tk["browserQueuedSecs"]), 1) if isinstance(tk.get("browserQueuedSecs"), (int, float)) and not isinstance(tk.get("browserQueuedSecs"), bool) else None
+        entry_rows.append({
+            "id": e["id"],
+            "holder": str(e.get("holder") or ""),
+            "queueSecs": q_secs,
+            "preflightSecs": pf_secs,
+            "browserQueuedSecs": pf_bq,
+        })
+
+    merged_flaky = list(dict.fromkeys([*(st.get("stepFlakyGates") or []), *(st.get("flakyGates") or [])]))[:20]
+
+    rec = {"at": RL._iso(done_now), "version": shell, "holder": batch.get("holder"), "pc": socket.gethostname(),
            "changes": len(ids), "cap": batch.get("cap"), "leftOut": len(batch.get("left_out") or []),
            "releaseScope": str(eff_scope.get("tier") or "full"),
            "microLane": bool(batch.get("microLane")), "bypassedFull": len(batch.get("bypassedIds") or []),
            "secs": st["secs"], "totalSecs": round(total, 1),
+           "lockSecs": lock_secs, "takenAt": taken_iso,
+           "browserQueuedSecs": browser_queued_secs,
+           "entries": entry_rows,
            "syncTiers": st.get("syncTiers") or {}, "gateSecsTop": st.get("gateSecsTop") or {},
            "startedAt": st.get("startedAt"), "byHand": st.get("byHand", "")}
+    if gate_queued_sorted:
+        rec["gateQueuedSecs"] = gate_queued_sorted
     if batch.get("level"):
         rec["level"] = SV.LEVEL_OF.get(str(batch["level"]), str(batch["level"]))   # patch / minor / major
         rec["levelWhy"] = str(batch.get("levelWhy") or "")[:400]
@@ -7631,7 +7899,9 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             rec["versionAsked"] = str(batch["plan"]["asked"])
     if isinstance(pair_wall, (int, float)) and not isinstance(pair_wall, bool):
         rec["mainPairWallSecs"] = round(float(pair_wall), 1)
-    for note_key in ("flakyGates", "setAsideGates", "reused", "keptGates"):
+    if merged_flaky:
+        rec["flakyGates"] = merged_flaky
+    for note_key in ("setAsideGates", "reused", "keptGates"):
         if st.get(note_key):
             rec[note_key] = st[note_key]
     if st.get("caughtUp"):   # commits of checks that reached a main while this batch was led, merged without a rerun
@@ -8215,6 +8485,8 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
             return "next", ""
         return "again", ""
 
+    alone_ran = False
+    alone_passed: bool | None = None
     if offline:
         count += 1
         if count >= 2:  # noqa: PLR2004
@@ -8232,8 +8504,10 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
         if pw_alone.seen:
             return not_judged("the gate ran alone on the batch")
         if verdict == "fail":
+            alone_ran, alone_passed = True, False
             count, alone_fails = 2, True
         elif verdict == "pass":
+            alone_ran, alone_passed = True, True
             flakes += 1
             count = 2 if flakes > FLAKE_RERUNS_PER_BATCH else 0  # noqa: PLR2004
             why_again = "it passes when run alone on this same batch"
@@ -8251,7 +8525,11 @@ def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: 
             probe["confirmed"] = False
         _write_local_json(cwd, BATCH_FILE, dict(batch, probe=probe))
         say(f"[drive] {label} failed ({why_again}): running the step again before anything is decided")
-        _log_event("retry", batch, key=key, sig=sig, note=why_again)
+        _log_event(
+            "retry", batch, key=key, sig=sig, note=why_again,
+            failedGate=(label if gate else None),
+            retryPassed=(alone_passed if alone_ran else None),
+        )
         return "again", ""
 
     was_aside = list(probe.get("peeled") or []) if probe.get("sig") == sig else []

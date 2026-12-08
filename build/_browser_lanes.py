@@ -468,9 +468,11 @@ class BrowserLanePool:
         active: bool = False,
         lane_files: list[str] | tuple[str, ...] = (),
         holder_proc: subprocess.Popen | None = None,
+        outer_waited_s: float = 0.0,
     ) -> None:
         self.active = bool(active)
         self._holder_proc = holder_proc
+        self.outer_waited_s = round(max(0.0, float(outer_waited_s or 0.0)), 2)
         self._queue: queue.Queue[str] | None = None
         if self.active and lane_files:
             q: queue.Queue[str] = queue.Queue()
@@ -659,6 +661,7 @@ def hold_browser_lanes(
         owner_doc = {"pid": os.getpid(), "holderPid": proc.pid, "at": time.time()}
         Path(lane_dir, "owner.json").write_text(json.dumps(owner_doc) + "\n", encoding="utf-8")
         lane_files = [str(Path(lane_dir) / f"lane-{idx}.lock") for idx in range(eff_lanes)]
-        yield BrowserLanePool(active=True, lane_files=lane_files, holder_proc=proc)
+        outer_waited_s = round(max(0.0, float((ready_info or {}).get("waitedMs") or 0.0) / 1000.0), 2)
+        yield BrowserLanePool(active=True, lane_files=lane_files, holder_proc=proc, outer_waited_s=outer_waited_s)
     finally:
         _close_holder()

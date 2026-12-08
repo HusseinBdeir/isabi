@@ -92,6 +92,7 @@ jobs:
           python3 build/verify_deploy_preflight.py
           python3 build/verify_pwa_ios_contract.py
           python3 build/verify_bundle_minify_and_i18n.py
+          python3 build/verify_scope_replay.py
           # A deploy never replaces the live signing secret unless asked (--rotate-secrets).
           python3 build/verify_jwt_secret_keep.py
           python3 build/verify_version_claims.py
