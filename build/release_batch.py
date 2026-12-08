@@ -97,6 +97,10 @@ browser suites time out on a throttled CPU, so such a failure is never counted a
 failure with the lock held (fix or drop, then `lead` again: it carries on where it stopped); `drive` leads batch after
 batch until the line is empty, so the lock never sits free while changes wait (owner 2026-11-26). The leader's PC makes the batch live (owner 2026-11-26): the GitHub workflow runs
 its checks on a push to main and deploys nothing, so a GitHub outage or a red run there never stops a release.
+A main that moved while the batch was led (nobody but the leader pushes to a main under the lock, and nothing enforced
+it): before the deploy and before each push `lead` reads that main. Commits that change checks only (gate scripts under
+build/) are merged into the batch and it carries on, with no check run again; anything else stops it before the
+deploy, with nothing live (owner 2026-12-08; _catch_up has the rules, ISABI_LEAD_CATCH_UP=off turns it off).
 
 Commands
   python build/release_batch.py status [--json]
@@ -6103,6 +6107,215 @@ def _synced_shell(cwd: Path, batch: dict) -> tuple[bool, str]:
     return True, f"the bundle in isabi is v{want}" if want else ""
 
 
+# --------------------------------------------------------------------- a main that moved while the batch was being led
+#
+# Nothing but the leader pushes to a main while the release lock is held; that is a rule, and nothing enforced it
+# (2026-12-08, v19.6.552: two commits of check scripts reached isabi-app main 28 and 56 minutes into a batch; the batch
+# deployed, its push was refused as not a fast-forward, and it was built and checked from the start a third time, close
+# to four hours with the lock and the PC's browser slot held). A push that is refused after the deploy leaves live
+# ahead of main, the worst place for a batch to stand.
+#
+# What is carried, and why it is safe. Before the deploy and before each push, lead reads the main it is about to
+# deploy over or push to. When that main holds commits the batch does not, the batch carries on only if every one of
+# them changes nothing but checks: gate scripts under build/ (verify_*, audit_*, check_*) and, in isabi-app, their
+# helper modules (build/_*.mjs and the like). Such a commit changes no file that is synced, staged or served, and no
+# file a step still to run reads to decide what goes live, so what was checked is still, byte for byte, what ships.
+# The batch's own tree then takes exactly those files as they are on main (never a merge by content: each file must be
+# one the batch itself left as it was on the common ancestor), in one merge commit with main as its second parent, so
+# the pushes are fast-forwards again and every commit the batch recorded keeps its name. The result is the tree main
+# would hold had that push waited for the lock as it should have.
+#   isabi-app: nothing of it is read after the commit step; the batch carries on where it was.
+#   isabi: the lock names the deployed commit and `done` wants that very commit on main, so after a merge made once the
+#          bundle is live, the deploy step runs again on the merged commit (the same bundle; about three minutes).
+# Anything else stops the batch, as before, but before the deploy rather than after it wherever that is still possible:
+# a commit that touches any other file, a file the batch changed too, a merge commit, a symlink or submodule, more
+# commits or files than CATCH_UP_MAX_*, a tree that holds uncommitted changes, any git command that fails. A main that
+# cannot be read (offline) decides nothing: the step runs as it always did.
+CATCH_UP_ENV = "ISABI_LEAD_CATCH_UP"   # "off": a main that moved is not looked at; the push fails as it used to
+CATCH_UP_MAX_COMMITS = 20              # more commits than this on a main since the batch was built: a person looks
+CATCH_UP_MAX_PATHS = 60                # ...or more files changed by them
+CATCH_UP_MAX_PER_BATCH = 3             # merges of one main into one batch; a main that keeps moving stops the batch
+_CATCH_UP_APP_HELPER_RE = re.compile(r"^build/_[A-Za-z0-9_.-]+\.(?:mjs|cjs|js|py)$")
+_CATCH_UP_REPO = {"app": "isabi-app", "site": "isabi"}
+_CATCH_UP_BLOB_MODES = ("100644", "100755")
+
+
+def _catch_up_on() -> bool:
+    return (os.environ.get(CATCH_UP_ENV) or "").strip().lower() not in ("off", "0", "no", "false")
+
+
+def _catch_up_carried(kind: str, path: str) -> bool:
+    """Is `path` a file a batch may take from a main that moved without checking anything again? Checks only."""
+    if not path or path != path.strip() or "\\" in path or ".." in path.split("/"):
+        return False
+    if _GATE_SCRIPT_RE.match(path):
+        return True
+    return kind == "app" and bool(_CATCH_UP_APP_HELPER_RE.match(path))
+
+
+def _catch_up_entry(repo: Path, rev: str, path: str) -> tuple[str, str, str] | None:
+    """(mode, type, oid) of exactly `path` in `rev`; ("", "", "") when it is not there; None when git could not say."""
+    r = _run(["ls-tree", "-z", rev, "--", path], repo, check=False)
+    if r.returncode != 0:
+        return None
+    for rec in r.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        meta, tab, name = rec.partition("\t")
+        parts = meta.split()
+        if tab and name == path and len(parts) == 3:   # noqa: PLR2004
+            return parts[0], parts[1], parts[2]
+    return "", "", ""
+
+
+def _catch_up_plan(repo: Path, kind: str, head: str, tip: str) -> tuple[dict | None, str]:
+    """What it takes for the batch at `head` to hold the main at `tip`: (plan, "") when every commit of main the batch
+    lacks changes checks only and none of those files was changed by the batch; (None, why) otherwise. Reads only."""
+    label = _CATCH_UP_REPO[kind]
+    bases = _out(["merge-base", "--all", head, tip], repo, check=False).split()
+    if len(bases) != 1 or not re.fullmatch(r"[0-9a-f]{40,64}", bases[0]):
+        return None, f"{label} main and the batch do not share one common commit"
+    base = bases[0]
+    commits = _out(["rev-list", f"{head}..{tip}"], repo, check=False).split()
+    if not commits or any(not re.fullmatch(r"[0-9a-f]{40,64}", c) for c in commits):
+        return None, f"the commits {label} main gained could not be read"
+    shown = ", ".join(c[:7] for c in commits[:4]) + (", ..." if len(commits) > 4 else "")   # noqa: PLR2004
+    if len(commits) > CATCH_UP_MAX_COMMITS:
+        return None, f"{label} main gained {len(commits)} commits ({shown}): more than {CATCH_UP_MAX_COMMITS}"
+    r = _run(["rev-list", "--min-parents=2", f"{head}..{tip}"], repo, check=False)
+    if r.returncode != 0 or r.stdout.strip():
+        return None, f"{label} main gained a merge commit ({shown}): only plain commits of checks are carried"
+    # Every file any of those commits touched, not only what differs at the end: a commit that changed a file that
+    # ships and a later one that changed it back are not "checks only".
+    r = _run(["log", "--format=", "--name-only", "--no-renames", "-z", f"{head}..{tip}"], repo, check=False)
+    if r.returncode != 0:
+        return None, f"the files {label} main's new commits changed could not be read"
+    touched = sorted({p.strip("\n") for p in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p.strip("\n")})
+    if not touched:
+        return None, f"{label} main gained {len(commits)} commit(s) ({shown}) that name no file"
+    other = [p for p in touched if not _catch_up_carried(kind, p)]
+    if other:
+        return None, (f"{label} main gained {len(commits)} commit(s) ({shown}) that change more than checks: "
+                      f"{', '.join(other[:4])}{', ...' if len(other) > 4 else ''}")   # noqa: PLR2004
+    if len(touched) > CATCH_UP_MAX_PATHS:
+        return None, f"{label} main's new commits ({shown}) change {len(touched)} files: more than {CATCH_UP_MAX_PATHS}"
+    r = _run(["diff-tree", "-r", "--no-renames", "--name-status", "-z", base, tip], repo, check=False)
+    if r.returncode != 0:
+        return None, f"{label} main could not be compared with the commit the batch was built on"
+    fields = [f for f in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if f]
+    if len(fields) % 2:
+        return None, f"{label} main's changes could not be read"
+    changes: list[dict] = []
+    for status, path in zip(fields[0::2], fields[1::2]):
+        if status not in ("A", "M", "D") or path not in touched:
+            return None, f"{label} main changed {path} in a way that is not carried ({status})"
+        at_base, at_head, at_tip = (_catch_up_entry(repo, rev, path) for rev in (base, head, tip))
+        if at_base is None or at_head is None or at_tip is None:
+            return None, f"{path} could not be read in {label}"
+        if at_head != at_base:
+            return None, f"{label} main and this batch both changed {path}"
+        if status == "D":
+            if at_tip != ("", "", ""):
+                return None, f"{path} could not be read in {label}"
+            changes.append({"path": path, "mode": "", "oid": ""})
+            continue
+        if at_tip[1] != "blob" or at_tip[0] not in _CATCH_UP_BLOB_MODES:
+            return None, f"{path} on {label} main is not a plain file"
+        changes.append({"path": path, "mode": at_tip[0], "oid": at_tip[2]})
+    if not changes:
+        return None, f"{label} main gained {len(commits)} commit(s) ({shown}) and holds the same files as before them"
+    return {"kind": kind, "base": base, "head": head, "tip": tip, "commits": commits, "changes": changes}, ""
+
+
+def _catch_up_commit(repo: Path, plan: dict, title: str) -> tuple[str, str]:
+    """The merge commit for a plan: (sha, "") or ("", why). The batch's tree with main's version of the planned files
+    and nothing else; parents: the batch, then main. Written with an index of its own: no working tree, the checked-out
+    branch and its index are left as they are."""
+    label = _CATCH_UP_REPO[plan["kind"]]
+    head, tip = plan["head"], plan["tip"]
+    paths = [c["path"] for c in plan["changes"]]
+    idx, env = _temp_index_env(repo)
+    try:
+        _run(["read-tree", head], repo, env_extra=env)
+        for c in plan["changes"]:
+            if c["oid"]:
+                _run(["update-index", "--add", "--cacheinfo", f"{c['mode']},{c['oid']},{c['path']}"], repo, env_extra=env)
+            else:
+                _run(["update-index", "--force-remove", "--", c["path"]], repo, env_extra=env)
+        tree = _out(["write-tree"], repo, env_extra=env)
+    except BatchError as exc:
+        return "", f"the merged tree of {label} could not be written ({str(exc).splitlines()[0][:160]})"
+    finally:
+        try:
+            idx.unlink()
+        except OSError:
+            pass
+    if not re.fullmatch(r"[0-9a-f]{40,64}", tree):
+        return "", f"the merged tree of {label} could not be written"
+    # Proof, read back from what was written: against the batch it differs in exactly the planned files, and each of
+    # those is main's.
+    r = _run(["diff-tree", "-r", "--no-renames", "--name-only", "-z", head, tree], repo, check=False)
+    differs = sorted(p for p in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p) if r.returncode == 0 else None
+    if differs != sorted(paths):
+        return "", f"the merged tree of {label} does not differ from the batch in exactly the files main changed"
+    for path in paths:
+        got, want = _catch_up_entry(repo, tree, path), _catch_up_entry(repo, tip, path)
+        if got is None or got != want:
+            return "", f"{path} in the merged tree of {label} is not main's"
+    msg = (f"Merge {RL.REMOTE}/main ({tip[:7]}) into {title}: {len(plan['commits'])} commit(s) of checks pushed to main "
+           f"while the batch was led\n\nCarried without running a check again: {len(paths)} file(s), all checks under "
+           "build/, none of them changed by the batch (release_batch.py, _catch_up_plan).\n"
+           + "".join(f"  {p}\n" for p in paths[:CATCH_UP_MAX_PATHS]))
+    try:
+        sha = _out(["commit-tree", tree, "-p", head, "-p", tip, "-m", msg], repo, env_extra=_ident_env(repo))
+    except BatchError as exc:
+        return "", f"the merge commit of {label} could not be written ({str(exc).splitlines()[0][:160]})"
+    return (sha, "") if re.fullmatch(r"[0-9a-f]{40,64}", sha) else ("", f"the merge commit of {label} could not be written")
+
+
+def _catch_up(repo: Path, kind: str, title: str, *, may_merge: bool = True) -> tuple[str, str, dict]:
+    """Does this batch hold the main it is about to deploy over or push to? (verdict, note, info):
+      level    it does: nothing to do
+      merged   main had gained commits of checks only; the batch holds them now (info: from, to, tip, commits, paths)
+      blocked  main gained something else, or the merge could not be made safely: note says what (info: tip)
+      unknown  main could not be read (offline): nothing is decided here
+    Nothing is changed unless the verdict is `merged`; `may_merge` False never merges (a main that keeps moving)."""
+    label = _CATCH_UP_REPO[kind]
+    try:
+        _fetch_main(repo)
+        tip = _out(["rev-parse", "--verify", "--quiet", f"{RL.REMOTE}/main^{{commit}}"], repo)
+        head = _head(repo)
+    except RL.LockError as exc:
+        return "unknown", f"{label} main could not be read ({str(exc).splitlines()[0][:160]})", {}
+    if not re.fullmatch(r"[0-9a-f]{40,64}", tip) or not re.fullmatch(r"[0-9a-f]{40,64}", head):
+        return "unknown", f"{label} main could not be read", {}
+    if tip == head or RL._in(repo, tip, head):
+        return "level", "", {}
+    if not may_merge:
+        return "blocked", (f"{label} main moved again ({tip[:7]}) after {CATCH_UP_MAX_PER_BATCH} merges of it into this "
+                           "batch: it keeps moving while the release lock is held"), {"tip": tip}
+    try:
+        plan, why = _catch_up_plan(repo, kind, head, tip)
+        if plan is None:
+            return "blocked", why, {"tip": tip}
+        if _dirty(repo):
+            return "blocked", f"the {label} worktree here holds uncommitted changes, so main's new commits are not merged into it", {"tip": tip}
+        sha, why = _catch_up_commit(repo, plan, title)
+        if not sha:
+            return "blocked", why, {"tip": tip}
+        if _head(repo) != head:
+            return "blocked", f"the {label} worktree here moved while main's new commits were being merged", {"tip": tip}
+        # A fast-forward of the checked-out branch to the commit just proved: git refuses it, changing nothing, when a
+        # file in the way is not the batch's own.
+        r = _run(["merge", "--ff-only", "--no-edit", "-q", sha], repo, check=False, timeout=600)
+        if r.returncode != 0 or _head(repo) != sha:
+            err = (r.stderr or r.stdout).decode("utf-8", errors="replace").strip().splitlines()
+            return "blocked", (f"the {label} worktree here could not be moved to the merged commit "
+                               f"({(err[-1] if err else 'git merge --ff-only failed')[:160]})"), {"tip": tip}
+    except RL.LockError as exc:
+        return "blocked", f"main's new commits could not be merged into {label} ({str(exc).splitlines()[0][:160]})", {"tip": tip}
+    return "merged", "", {"repo": label, "from": head, "to": sha, "tip": tip, "commits": [c[:10] for c in plan["commits"]],
+                          "paths": [c["path"] for c in plan["changes"]]}
+
+
 def _batch_log_path() -> Path:
     return Path(os.environ.get(BATCH_LOG_ENV, "").strip() or (Path.home() / ".theo" / "isabi-release-batches.log"))
 
@@ -6537,6 +6750,54 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         _log_event("battery_rerun", batch, step=u["step"], key=u["key"], ids=ids, note=note)
         return True
 
+    def main_moved(key: str, lock: dict) -> tuple[str, str, str]:
+        """Before the deploy and before each push: does the batch hold the main it deploys over or pushes to (see
+        "a main that moved while the batch was being led")? ("go", "", "") = run the step; ("redeploy", "", "") = the
+        isabi batch commit changed after it went live, so the deploy step runs again first; ("stop", why, what to do)
+        = the step is not started."""
+        if not _catch_up_on():
+            return "go", "", ""
+        deployed = bool(RL.last_deploy(lock))
+        for kind in (("app", "site") if key == "deploy" else (key.partition(":")[2],)):
+            if f"push:{kind}" in st["done"]:
+                continue   # a deploy run again after that push: this batch has nothing more to bring to that main
+            repo, label = (app if kind == "app" else cwd), _CATCH_UP_REPO[kind]
+            merges = sum(1 for c in st.get("caughtUp") or [] if c.get("repo") == label)
+            verdict, why, info = _catch_up(repo, kind, f"batch {name}", may_merge=merges < CATCH_UP_MAX_PER_BATCH)
+            if verdict == "unknown":
+                say(f"[lead] note: {why}: {label} main is not compared with the batch before this step")
+            elif verdict == "merged":
+                st.setdefault("caughtUp", []).append({**info, "before": key, "at": RL._iso(RL._now())})
+                # The record of this run names the commits the batch stands on: lead again must find them unchanged.
+                if kind == "app":
+                    st["heads"] = {**(st.get("heads") or {}), "app": info["to"]}
+                else:
+                    st["siteAfterCommit"] = info["to"]
+                _write_local_json(cwd, LEAD_FILE, st)
+                what = (f"{label} main gained {len(info['commits'])} commit{'s' if len(info['commits']) != 1 else ''} of "
+                        f"checks while this batch was led ({', '.join(c[:7] for c in info['commits'][:4])}"
+                        f"{', ...' if len(info['commits']) > 4 else ''}: "   # noqa: PLR2004
+                        f"{', '.join(info['paths'][:4])}{', ...' if len(info['paths']) > 4 else ''})")   # noqa: PLR2004
+                say(f"[lead] {what}: merged into the batch as {info['to'][:7]}; nothing that ships changed, so no check runs again")
+                _log_event("caught_up", batch, step=unit["step"], key=key, ids=ids, note=what[:400])
+                if kind == "site" and key != "deploy" and (deployed or "deploy" in st["done"]):
+                    return "redeploy", "", ""
+            elif verdict == "blocked":
+                if key == "deploy" and (deployed or st.get("deployStarted")):
+                    # A deploy of this batch already ran or began: whether it runs again is the deploy command's own
+                    # call, as before (it refuses an isabi that does not hold main).
+                    say(f"[lead] note: {why}; a deploy of this batch already began, so the step runs as it is")
+                    continue
+                if deployed:
+                    todo = (f"This batch is live and not on main: do not abort it. Merge {RL.REMOTE}/main into the batch "
+                            f"branch in {repo}, run the checks that merge calls for, then: python build/release_batch.py "
+                            f"lead --from {'push' if kind == 'app' else 'deploy'}.")
+                else:
+                    todo = ("Nothing of this batch is live. Give it back to the line (python build/release_batch.py abort) "
+                            "and lead again: the next batch is built on main as it is now, and its checks run on that.")
+                return "stop", f"{why}; a batch carries on only past commits that change checks alone", todo
+        return "go", "", ""
+
     idx = 0
     while idx < len(units):
         i = idx + 1
@@ -6648,7 +6909,25 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         ok, note, tries, no_start = True, "", 1, False
         asked = str((batch.get("probe") or {}).get("sig") or "")  # the check changes were set aside for (_peel)
         answers = bool(asked) and (key == asked or (key == "sync" and asked.startswith("sync")))
-        if unit.get("probe_gate"):
+        moved = main_moved(key, lock) if key in ("deploy", "push:app", "push:site") else ("go", "", "")
+        if moved[0] == "redeploy":
+            # isabi's batch commit is no longer the one that is live (main's new checks were merged into it): the lock
+            # and `done` both want the live commit on main, so the deploy step runs again, then the pushes.
+            st["done"] = [k for k in st["done"] if k != "deploy"]
+            if "deploy" in st["secs"]:
+                n_dep = sum(1 for k in st["secs"] if k.startswith("deploy:")) + 1
+                st["secs"][f"deploy:{n_dep}"] = st["secs"].pop("deploy")
+            _write_local_json(cwd, LEAD_FILE, st)
+            say("[lead] the isabi commit that is live is not the merged one: the deploy step runs again (the same bundle)")
+            idx = next(n for n, u in enumerate(units) if u["key"] == "deploy")
+            continue
+        if moved[0] == "stop":
+            ok, note = False, moved[1]
+            try:
+                log.write_text(f"not started: {moved[1]}\n{moved[2]}\n", encoding="utf-8")
+            except OSError:
+                pass
+        elif unit.get("probe_gate"):
             repo_k, rel_k = unit["probe_gate"]
             with _PowerWatch() as pw:
                 verdict, alone_log = _gate_alone(cwd, app, repo_k, rel_k, holder=str(batch.get("holder") or ""), tag=f"{tag}-{i:02d}")
@@ -6767,6 +7046,11 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             _write_local_json(cwd, LEAD_FILE, st)
             _log_event("failed", batch, step=unit["step"], key=key, note=note, secs=round(secs, 1), ids=ids)
             left = RL.minutes_left(RL.read_remote_lock(cwd)[1])
+            if moved[0] == "stop":   # no change of the batch is at fault, and no step of it failed: main moved under it
+                return end("FAILED", (f"batch {name} stopped before {label}: {note}. The release lock is still this "
+                                      f"worktree's ({left:.0f} min left). {moved[2]}"),
+                           step=unit["step"], key=key, log=str(log), version=shell, entries=ids, culprit_id="",
+                           no_start=False, main_moved=True)
             return end("FAILED", (f"batch {name} stopped at step {unit['step']}: {label} ({note}).{whose} The release lock is still "
                                   f"this worktree's ({left:.0f} min left). Fix it, or leave out the change that broke it "
                                   f'(python build/release_batch.py drop <entry> --reason "<gate>" --reset), then run lead again: '
@@ -6821,6 +7105,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     for note_key in ("flakyGates", "setAsideGates", "reused", "keptGates"):
         if st.get(note_key):
             rec[note_key] = st[note_key]
+    if st.get("caughtUp"):   # commits of checks that reached a main while this batch was led, merged without a rerun
+        rec["caughtUp"] = [{k: c.get(k) for k in ("repo", "to", "tip", "commits", "paths", "before", "at")} for c in st["caughtUp"]]
     _log_batch(rec)
     lvl = SV.LEVEL_OF.get(str(batch.get("level") or ""), "")
     return end("SHIPPED", f"batch {name}{(' (' + lvl + ' release)') if lvl and shell else ''} with {len(ids)} "

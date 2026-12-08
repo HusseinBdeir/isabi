@@ -128,6 +128,12 @@ jobs:
         timeout-minutes: 10
         run: python3 build/verify_release_lead.py
 
+      # A main that moved while a batch was led (owner 2026-12-08): commits of checks only are merged and the batch
+      # carries on; anything else stops it before the deploy.
+      - name: Release leader and a main that moved (build/release_batch.py lead, offline)
+        timeout-minutes: 10
+        run: python3 build/verify_release_catch_up.py
+
       - name: Shell version in this commit
         id: ver
         run: echo "sw=$(head -n 1 app/sw.js)" >> "$GITHUB_OUTPUT"
