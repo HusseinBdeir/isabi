@@ -480,6 +480,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_gate_clock.py", "python"),         # a gate's limit is its own time: its queue for the browser slot does not count (_gate_clock.py)
     ("isabi", "build/verify_push_guard.py", "python"),         # no push to main while another session's release holds the lock (release_lock.py push-guard)
     ("isabi", "build/verify_i18n_rule_scope.py", "python"),    # added translation rules in build/i18n_engine.js / js/i18n.js take the fast path; other engine edits stay full
+    ("isabi-app", "build/verify_company_switch.mjs", "node"),  # company buttons are one flat .co-switch tray; From/To pills centred sans-serif; Daily Ops presets match the stepper (every page x 6 industries, AR, Dark, phone)
 ]
 
 

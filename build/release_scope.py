@@ -97,7 +97,16 @@ _APP_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
     "js/owner_billing.js": _OWNER_BILLING_GATES,
     "css/owner_billing.css": _OWNER_BILLING_GATES,
     "js/command_palette.js": (("isabi-app", "build/verify_command_palette.mjs", "node"),),
-    "css/command_palette.css": (("isabi-app", "build/verify_command_palette.mjs", "node"),),
+    "css/command_palette.css": (
+        ("isabi-app", "build/verify_command_palette.mjs", "node"),
+        ("isabi-app", "build/verify_company_switch.mjs", "node"),  # holds #topbar .date-seg-pill sizes
+    ),
+    # Daily Operations stylesheet: the aux-CSS gates plus the company tray / day presets gate it styles.
+    "css/daily_ops.css": (
+        ("isabi-app", "build/verify_page_proportions.mjs", "node"),
+        ("isabi-app", "build/verify_form_proportions.mjs", "node"),
+        ("isabi-app", "build/verify_company_switch.mjs", "node"),
+    ),
     "js/saved_views.js": (
         ("isabi-app", "build/verify_void_btn_ui.mjs", "node"),
         ("isabi-app", "build/verify_form_craft.mjs", "node"),
@@ -115,6 +124,7 @@ _APP_SCOPED_GATES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("isabi-app", "build/verify_page_proportions.mjs", "node"),
         ("isabi-app", "build/verify_table_craft.mjs", "node"),
         ("isabi-app", "build/verify_mobile_popovers.mjs", "node"),
+        ("isabi-app", "build/verify_company_switch.mjs", "node"),
     ),
     "css/form_craft.css": (
         ("isabi-app", "build/verify_form_craft.mjs", "node"),
