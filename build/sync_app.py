@@ -2018,7 +2018,7 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
             if telemetry.get("failedGateTimedOut"):
                 tel_payload["failedGateTimedOut"] = True
         if telemetry.get("gateQueuedSecs"):
-            tel_payload["gateQueuedSecs"] = top_gate_timings(telemetry["gateQueuedSecs"], cap=200)
+            tel_payload["gateQueuedSecs"] = top_gate_timings(telemetry["gateQueuedSecs"], limit=200)
         if float(telemetry.get("slotHolderQueuedSecs") or 0.0) >= 1.0:
             tel_payload["slotHolderQueuedSecs"] = round(float(telemetry["slotHolderQueuedSecs"]), 1)
         if telemetry.get("flakyGates"):
