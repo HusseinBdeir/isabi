@@ -66,6 +66,18 @@ FAKE_GATE = textwrap.dedent(r"""
         kid = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
         with open(os.environ["KID_FILE"], "w") as fh:
             fh.write(str(kid.pid))
+    if mode == "child-dies-queued":
+        # a child suite that starts to queue (writes an open wait) and is killed: it never closes the wait
+        code = ("import json, os, time\n"
+                "d = os.environ['ISABI_GATE_WAIT_DIR']\n"
+                "p = os.path.join(d, str(os.getpid()) + '.json')\n"
+                "json.dump({'v': 1, 'pid': os.getpid(), 'waits': [[time.time() * 1000, 0]]}, open(p, 'w'))\n"
+                "os._exit(9)\n")
+        subprocess.run([sys.executable, "-c", code])
+        time.sleep(60)
+    if mode == "slot-gave-up":
+        print("Error: Timed out after 2700s waiting for browser-suite slot C:/x.lock; currently held by y.")
+        sys.exit(1)
     if q > 0:
         s = time.time() * 1000
         write([[s, 0]])
@@ -96,13 +108,25 @@ def main() -> int:
         (d1 / "13.json").write_text("{not json", encoding="utf-8")
         (d1 / "14.json").write_text(json.dumps({"waits": [["a", 1], [True, 5], [1, 2, 3]]}), encoding="utf-8")
         (d1 / "note.txt").write_text("ignored", encoding="utf-8")
-        r1 = GC.WaitReader(str(d1), not_before_ms=500)
+        r1 = GC.WaitReader(str(d1), not_before_ms=500, alive=lambda pid: True)
         got1 = r1.queued_s(now_ms=12000)
         # union: [500,900] (clamped), [1000,6000], [10000,12000] = 400 + 5000 + 2000 = 7400 ms, + priorMs 500
         check(abs(got1 - 7.9) < 1e-6, "1 waits of two processes are counted once where they overlap; open waits run to now", f"{got1}")
         (d1 / "12.json").write_text("{half", encoding="utf-8")
         check(abs(r1.queued_s(now_ms=12000) - 7.9) < 1e-6, "1 a file caught while being replaced keeps its last good reading")
         check(GC.WaitReader(str(tmp / "missing")).queued_s() == 0.0, "1 no folder, no waits")
+        # A process killed while it queued ran no clean-up: its open wait ends when the reader first sees it gone.
+        d1b = tmp / "w1b"
+        d1b.mkdir()
+        (d1b / "21.json").write_text(json.dumps({"v": 1, "pid": 21, "waits": [[1000, 0]]}), encoding="utf-8")
+        alive = {"21": True}
+        r1b = GC.WaitReader(str(d1b), alive=lambda pid: alive[str(pid)])
+        a1b = r1b.queued_s(now_ms=4000)
+        alive["21"] = False
+        b1b = r1b.queued_s(now_ms=6000)
+        c1b = r1b.queued_s(now_ms=60000)
+        check(a1b == 3.0 and b1b == 5.0 and c1b == 5.0, "1 a queued process that is gone stops moving its gate's limit", f"{a1b} {b1b} {c1b}")
+        check(GC.pid_alive(os.getpid()) and not GC.pid_alive(0), "1 pid_alive: this process yes, pid 0 no")
 
         # 2. The cap: ISABI_GATE_SLOT_WAIT_MAX_S, 0 to 3600, default 2700.
         saved = os.environ.get(GC.WAIT_MAX_ENV)
@@ -167,6 +191,11 @@ def main() -> int:
         if kid and alive:
             subprocess.run(["taskkill", "/F", "/PID", str(kid)] if os.name == "nt" else ["kill", "-9", str(kid)], capture_output=True, check=False)
 
+        # 6b. A child that queued and was killed (no clean-up ran) does not keep moving its gate's limit on.
+        r6b = GC.run_gate_process([sys.executable, str(gate)], cwd=str(tmp), env={**base_env, "MODE": "child-dies-queued"}, timeout_s=2)
+        check(r6b.timed_out and r6b.elapsed_s < 9 and r6b.queued_s < 4, "6 a queued child that was killed stops counting as queued",
+              f"elapsed={r6b.elapsed_s} queued={r6b.queued_s}")
+
         # 7. Output comes back whole and the exit code with it (a pipe that fills is read while the gate runs).
         r7 = GC.run_gate_process([sys.executable, str(gate)], cwd=str(tmp), env={**base_env, "MODE": "big", "EXIT": "3"}, timeout_s=60)
         check(not r7.timed_out and r7.returncode == 3 and len(r7.stdout) > 300000 and r7.stdout.strip().endswith("PASSED: stand-in gate done"),
@@ -195,6 +224,14 @@ def main() -> int:
             msg8b = "\n".join(res8b.get("stderr_lines") or [])
             check(not res8b.get("ok") and "did not finish within 2 s; sync stopped." in msg8b and "queued" in msg8b and f"{GC.WAIT_MAX_ENV}" in msg8b,
                   "8 sync_app.py: past the cap the gate stops, and the message names the queue and its cap", msg8b[:300])
+            check(res8b.get("no_retry") is True, "8 a gate stopped at its limit is never run a second time")
+            os.environ.update({"MODE": "slot-gave-up"})
+            res8c = SA._exec_gate("isabi", "build/verify_clock_standin.py", "python", 30, "--skip-release-gates")
+            check(not res8c.get("ok") and res8c.get("no_retry") is True,
+                  "8 a gate that failed because its own wait for the browser slot ran out is not run a second time")
+            os.environ.update({"MODE": "", "EXIT": "1", "QUEUE_S": "0"})
+            res8d = SA._exec_gate("isabi", "build/verify_clock_standin.py", "python", 30, "--skip-release-gates")
+            check(not res8d.get("ok") and not res8d.get("no_retry"), "8 an ordinary failure still gets its second run")
         finally:
             SA.ISABI_ROOT = old_root
             for k, v in saved_env.items():

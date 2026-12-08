@@ -196,7 +196,8 @@ def main() -> int:
         stub = ("import os, sys\n"
                 "data = sys.stdin.read()\n"
                 "mode = os.environ.get('STUB_MODE', 'allow')\n"
-                "if mode == 'old': sys.exit(2)\n"
+                "if mode == 'old':\n"
+                "    print('usage: release_lock.py [-h] {status,acquire} OLD-GUARD-USAGE', file=sys.stderr); sys.exit(2)\n"
                 "if 'refs/heads/main' in data and mode == 'refuse':\n"
                 "    print('stand-in guard: refused', file=sys.stderr); sys.exit(42)\n"
                 "sys.exit(0)\n")
@@ -228,8 +229,10 @@ def main() -> int:
         check(r.returncode == 0, "6 a push to a wt/* branch is not held back", r.stderr[-300:])
         before = remote_main()
         r = push(STUB_MODE="old")
-        check(r.returncode != 0 and "baked guard: refused" in r.stderr and remote_main() == before,
-              "6 an older guard that does not know push-guard (exit 2): the next one is asked (here the one it was written with)", r.stderr[-300:])
+        check(r.returncode != 0 and "baked guard: refused" in r.stderr and remote_main() == before
+              and "OLD-GUARD-USAGE" not in r.stderr,
+              "6 an older guard that does not know push-guard (exit 2): the next one is asked, and the old one's usage text is not shown",
+              r.stderr[-300:])
         baked.unlink()
         r = push(STUB_MODE="old")
         check(r.returncode == 0, "6 no guard answers at all: the push goes through", r.stderr[-300:])
@@ -251,6 +254,10 @@ def main() -> int:
         mark.unlink()
         r = push(STUB_MODE="refuse")
         check(r.returncode != 0 and not mark.exists(), "7 a push the guard refuses does not reach it")
+        chained.write_bytes((hooks / "pre-push").read_bytes())   # the guard as its own chained hook (an install race)
+        r = push(STUB_MODE="allow")
+        check(r.returncode == 0, "7 a chained hook that is the guard itself is not run (it would call itself on every push)",
+              r.stderr[-300:])
         chained.unlink()
 
         # 8. Through the THEO global hook (~/.theo/git-hooks/pre-push), which chains into the repo's own pre-push.

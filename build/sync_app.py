@@ -955,8 +955,9 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
                     errs.append(f"  Time queued for this PC's browser slot is not counted (build/_gate_clock.py): the gate "
                                 f"itself ran past its limit. Run sync_app.py again, or allow longer for this run: set "
                                 f"{GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does).")
+                # Never a second run: one that queues again could hold the release lock another 45 min (red-team).
                 return {"ok": False, "rc": 1, "gate": gate_id, "secs": run.elapsed_s, "waited_secs": round(queued, 2),
-                        "skipped": False, "stdout_lines": [], "stderr_lines": errs}
+                        "skipped": False, "no_retry": True, "stdout_lines": [], "stderr_lines": errs}
             chk = subprocess.CompletedProcess(run.args, run.returncode, run.stdout, run.stderr)
         else:
             # A stand-in subprocess.run (the tooling's own checks): the call they expect, with the plain limit.
@@ -982,8 +983,11 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
             errs.append(chk.stdout[-6000:].replace("ERROR: release gate", "error: release gate"))
         if chk.stderr:
             errs.append(chk.stderr[-3000:].replace("ERROR: release gate", "error: release gate"))
+        # A gate whose own wait for the browser slot ran out (45 min, _browser_slot.mjs) failed on the queue, not on
+        # the change: a second run would only queue again with the release lock held (red-team 2026-12-08).
+        slot_gave_up = "waiting for browser-suite slot" in f"{chk.stdout or ''}{chk.stderr or ''}"
         return {"ok": False, "rc": chk.returncode or 1, "gate": gate_id, "secs": elapsed, "waited_secs": round(queued, 2),
-                "skipped": False, "stdout_lines": [], "stderr_lines": errs}
+                "skipped": False, "no_retry": slot_gave_up, "stdout_lines": [], "stderr_lines": errs}
     queued_note = f", {queued:.0f}s of it queued for the browser" if queued >= 1 else ""
     out_lines = [f"OK: release gate {repo}/{rel} ({elapsed:.1f}s{queued_note}): {tail}"]
     if show_warnings:

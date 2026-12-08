@@ -1865,14 +1865,19 @@ TOP="$(git rev-parse --show-toplevel 2>/dev/null)"
 if [ -n "$PY" ] && [ -n "$STDIN_DATA" ]; then
   for g in "$TOP/build/release_lock.py" "$TOP/../isabi/build/release_lock.py" '{g}'; do
     [ -f "$g" ] || continue
-    printf '%s\\n' "$STDIN_DATA" | "$PY" "$g" push-guard "$1" "$2"
+    MSG="$(printf '%s\\n' "$STDIN_DATA" | "$PY" "$g" push-guard "$1" "$2" 2>&1)"
     rc=$?
-    if [ "$rc" -eq {PUSH_GUARD_REFUSE_RC} ]; then exit 1; fi
-    if [ "$rc" -eq 0 ]; then break; fi
+    # 0 or {PUSH_GUARD_REFUSE_RC}: a guard answered (say what it said). Anything else: an older guard that has no
+    # push-guard (its usage text is not shown), ask the next.
+    if [ "$rc" -eq {PUSH_GUARD_REFUSE_RC} ]; then printf '%s\\n' "$MSG" >&2; exit 1; fi
+    if [ "$rc" -eq 0 ]; then
+      [ -n "$MSG" ] && printf '%s\\n' "$MSG" >&2
+      break
+    fi
   done
 fi
 CHAINED="$(dirname "$0")/{PUSH_GUARD_CHAINED}"
-if [ -f "$CHAINED" ]; then
+if [ -f "$CHAINED" ] && ! grep -q "{PUSH_GUARD_MARKER}" "$CHAINED" 2>/dev/null; then
   printf '%s\\n' "$STDIN_DATA" | "$CHAINED" "$@"
   exit $?
 fi
@@ -1916,12 +1921,22 @@ def install_push_guard(isabi_root: Path = ISABI_ROOT, *, quiet: bool = False) ->
             old = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
         if old and PUSH_GUARD_MARKER not in old:
             keep = target.parent / PUSH_GUARD_CHAINED
-            if keep.exists():
+            # Read again just before moving: a run beside this one may have put the guard there meanwhile, and the
+            # guard must never become its own chained hook (it would call itself on every push).
+            now_text = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+            if PUSH_GUARD_MARKER in now_text:
+                old = now_text
+            elif keep.exists():
                 done.append(f"{repo.name}: {target} is someone else's hook and {keep.name} is taken; not installed")
                 continue
-            target.replace(keep)
-            old = ""
-            done.append(f"{repo.name}: kept the hook that was there as {keep.name} (it runs after the guard)")
+            else:
+                try:
+                    os.rename(target, keep)       # refuses to overwrite on Windows
+                except FileExistsError:
+                    done.append(f"{repo.name}: {keep.name} appeared while installing; not installed")
+                    continue
+                old = ""
+                done.append(f"{repo.name}: kept the hook that was there as {keep.name} (it runs after the guard)")
         if old == text:
             continue
         tmp = target.with_name(target.name + f".tmp-{os.getpid()}")

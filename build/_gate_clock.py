@@ -42,14 +42,43 @@ def slot_wait_max_s() -> int:
     return DEFAULT_WAIT_MAX_S
 
 
+def pid_alive(pid: int) -> bool:
+    """Is process `pid` still running? (Windows: OpenProcess + exit code; elsewhere signal 0.) Unsure means yes."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = k32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5             # access denied: it exists; anything else: gone
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259                        # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
 class WaitReader:
     """The waits the processes of one gate wrote into its folder. A file that cannot be read this time (being
-    replaced) keeps its last good reading."""
+    replaced) keeps its last good reading. A wait still open in the file of a process that is gone (killed while it
+    queued: no clean-up ran) ends when the reader first sees it gone, so it cannot keep moving the gate's limit on."""
 
-    def __init__(self, wait_dir: str, *, not_before_ms: float = 0.0) -> None:
+    def __init__(self, wait_dir: str, *, not_before_ms: float = 0.0, alive=pid_alive) -> None:
         self.wait_dir = wait_dir
         self.not_before_ms = float(not_before_ms)
-        self._last: dict[str, tuple[float, list[tuple[float, float]]]] = {}
+        self._alive = alive
+        self._last: dict[str, tuple[float, list[tuple[float, float]], int]] = {}
+        self._gone_at: dict[str, float] = {}
 
     def _refresh(self) -> None:
         try:
@@ -76,7 +105,8 @@ class WaitReader:
                 if not isinstance(s, (int, float)) or isinstance(s, bool) or not isinstance(e, (int, float)) or isinstance(e, bool):
                     continue
                 waits.append((float(s), float(e)))
-            self._last[name] = (prior_ms, waits)
+            pid = data.get("pid")
+            self._last[name] = (prior_ms, waits, int(pid) if isinstance(pid, int) and not isinstance(pid, bool) else 0)
 
     def queued_s(self, now_ms: float | None = None) -> float:
         """Seconds this gate has spent queued so far: closed waits plus the open one, overlaps counted once."""
@@ -84,11 +114,16 @@ class WaitReader:
         now = time.time() * 1000.0 if now_ms is None else float(now_ms)
         spans: list[tuple[float, float]] = []
         prior_total = 0.0
-        for prior_ms, waits in self._last.values():
+        for name, (prior_ms, waits, pid) in self._last.items():
             prior_total += prior_ms
+            open_end = now
+            if any(e <= 0 for _s, e in waits):
+                if name not in self._gone_at and not self._alive(pid):
+                    self._gone_at[name] = now
+                open_end = min(now, self._gone_at.get(name, now))
             for s, e in waits:
                 start = max(s, self.not_before_ms)
-                end = now if e <= 0 else min(e, now)
+                end = open_end if e <= 0 else min(e, now)
                 if end > start:
                     spans.append((start, end))
         spans.sort()

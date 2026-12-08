@@ -44,6 +44,9 @@ ENGINE = """  function translateParametricErp(trimmed, lang, depth) {
     m = trimmed.match(/^Available unallocated advance:\\s*(\\$[\\d.,]+)$/i);
     if (m) return lang === 'ar' ? `السلفة المتاحة غير الموزعة: ${m[1]}` : `Avance non imputée disponible : ${m[1]}`;
 
+    m = trimmed.match(/^Reservation released\\s*·\\s*(.+)$/i);
+    if (m) return lang === 'ar' ? `تم تحرير الحجز · ${m[1]}` : `Réservation libérée · ${m[1]}`;
+
     m = trimmed.match(/^Moved\\s+([\\d,]+)\\s+staff$/i);
     if (m) {
       const n = Number(m[1]);
@@ -54,7 +57,18 @@ line ${depth}`;
     return tail ? null : null;
   }
 
-  window.__x = { translateParametricErp };
+  // Like the real evalCore: its rules answer { out, ok }, not a string.
+  function evalCore(trimmed, lang, depth) {
+    let m;
+    m = trimmed.match(/^Idle$/i);
+    if (m) return { out: lang === 'ar' ? 'خامل' : 'Inactif', ok: true };
+
+    m = trimmed.match(/^Locked$/i);
+    if (m) return { out: lang === 'ar' ? 'مقفل' : 'Verrouillé', ok: true };
+    return { out: trimmed, ok: depth < 0 };
+  }
+
+  window.__x = { translateParametricErp, evalCore };
 })();
 """
 AFTER_FIRST = "    if (m) return lang === 'ar' ? `${m[1]} (بند <${m[2]})` : `${m[1]} (ligne <${m[2]})`;\n\n"
@@ -162,6 +176,10 @@ def main() -> int:
             add_after_first("    function helper(x) { return x; }\n\n"),
         "an assignment that is not a match":
             add_after_first("    m = trimmed.split(',');\n    if (m) return lang === 'ar' ? 'س' : 'x';\n\n"),
+        "a string rule among rules that answer { out, ok } (evalCore; red-team 2026-12-08)":
+            ENGINE.replace("    m = trimmed.match(/^Locked$/i);\n", MIN_RULE + "    m = trimmed.match(/^Locked$/i);\n"),
+        "a rule right before a rule that is a block, not the one-line shape":
+            ENGINE.replace("    m = trimmed.match(/^Moved", MIN_RULE + "    m = trimmed.match(/^Moved"),
     }
     leaks = []
     for label, head in adv.items():
@@ -185,10 +203,10 @@ def main() -> int:
     else:
         real = eng_path.read_text(encoding="utf-8").replace("\r\n", "\n")
         lines = real.split("\n")
-        at = next((k for k in range(len(lines) - 3)
-                   if lines[k].startswith("    m = trimmed.match(") and lines[k].rstrip().endswith(";")
-                   and lines[k + 1].startswith("    if (m) return lang === 'ar' ?") and lines[k + 1].rstrip().endswith(";")
-                   and lines[k + 2] == "" and lines[k + 3].startswith("    m = trimmed.match(")), None)
+        def one_line_rule(k: int) -> bool:
+            return (k + 1 < len(lines) and lines[k].startswith("    m = trimmed.match(") and lines[k].rstrip().endswith(";")
+                    and lines[k + 1].startswith("    if (m) return lang === 'ar' ?") and lines[k + 1].rstrip().endswith(";"))
+        at = next((k for k in range(len(lines) - 4) if one_line_rule(k) and lines[k + 2] == "" and one_line_rule(k + 3)), None)
         if at is None:
             check(False, "4 the real engine has a one-line rule followed by another rule")
         else:
@@ -199,6 +217,14 @@ def main() -> int:
             check(r4["tier"] == "scoped" and took < 10, f"4 the real engine with one rule added takes the fast path ({took:.2f}s)", f"{r4}")
             r4b = classify_engine(real.replace("    let m;", "    let m = null;", 1), real)
             check(r4b["tier"] == "full", "4 the real engine with one line of code changed stays full", f"{r4b}")
+            core_at = next((k for k, ln in enumerate(lines) if "Locked after" in ln and "inactivity" in ln
+                            and ln.lstrip().startswith("m = trimmed.match(")), None)
+            if core_at is None:
+                print("skip 4 the real engine has no 'Locked after ... inactivity' rule in evalCore any more")
+            else:
+                head_core = "\n".join(lines[:core_at]) + "\n" + MIN_RULE + "\n".join(lines[core_at:])
+                r4c = classify_engine(head_core, real)
+                check(r4c["tier"] == "full", "4 a string rule put inside the real evalCore (rules answer { out, ok }) stays full", f"{r4c}")
 
     # 5. The change that started this: v19.6.552 (isabi-app 23bacb1). Its translation files are scoped now; its
     #    js/app.js edit (renderTradingQuoteSheetModal, an unmapped symbol) still takes it down the full path.

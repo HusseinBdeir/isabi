@@ -1746,9 +1746,10 @@ def _classify_index_html(base_b: bytes | None, head_b: bytes | None) -> tuple[st
 #   - the new lines are whole rule pairs (a comment or blank line may sit between them): `X = Y.match(/re/flags)`
 #     with flags among i, m, s, u, then `if (X) return L === 'ar' ? <literal> : <literal>;`, where a literal is a
 #     string or a template whose every ${...} is X[N];
-#   - they sit right after the end of a statement, and the statement right after them is another rule's
-#     `X = Y.match(...)` at the same depth. X is written again before anything can read it, so a new rule can only
-#     answer earlier for the strings its own pattern matches: it cannot change what an existing rule sees.
+#   - they sit right after the end of a statement, and the statement right after them is another whole rule of the
+#     same shape at the same depth. X is written again before anything can read it, so a new rule can only answer
+#     earlier for the strings its own pattern matches (it cannot change what an existing rule sees), and its function
+#     is one that answers with a string there (evalCore's rules answer { out, ok } instead: never next to those).
 # Anything else in the file (a rule with code in it, an edit of an old line, a helper) keeps the full path.
 _I18N_ENGINE_REL = "build/i18n_engine.js"
 _I18N_ENGINE_WRAP = "(function () {\n"   # the engine is the inside of js/i18n.js's IIFE: build_i18n.py's HEADER opens it
@@ -1823,27 +1824,37 @@ def _rule_assign_at(toks: Sequence[tuple[str, str, int, int, int, bool]], i: int
     return x, i + 9
 
 
+def _rule_pair_at(toks: Sequence[tuple[str, str, int, int, int, bool]], i: int) -> tuple[str, int] | None:
+    """One whole translation rule at toks[i] (`X = Y.match(/re/);` then `if (X) return L === 'ar' ? lit : lit;`):
+    (X, index after it)."""
+    got = _rule_assign_at(toks, i)
+    if got is None:
+        return None
+    var, i = got
+    n = len(toks)
+    head = toks[i:i + 9]
+    if len(head) != 9 or [(t[0], t[1]) for t in head[:5]] != [("ID", "if"), ("(", "("), ("ID", var), (")", ")"), ("ID", "return")]:
+        return None
+    if not (head[5][0] == "ID" and head[5][1] not in _JS_RESERVED and head[6][0] == "===" and head[7][0] == "STR"
+            and head[7][1] in ("'ar'", '"ar"', "'fr'", '"fr"') and head[8][0] == "?"):
+        return None
+    j = _rule_literal_end(toks, i + 9, var)
+    if j is None or j >= n or toks[j][0] != ":":
+        return None
+    j = _rule_literal_end(toks, j + 1, var)
+    if j is None or j >= n or toks[j][0] != ";":
+        return None
+    return var, j + 1
+
+
 def _parse_rule_pairs(toks: Sequence[tuple[str, str, int, int, int, bool]]) -> tuple[str, int] | None:
     """(match variable, number of rules) when `toks` is one or more whole translation rules, else None."""
     i, n, var, rules = 0, len(toks), "", 0
     while i < n:
-        got = _rule_assign_at(toks, i)
+        got = _rule_pair_at(toks, i)
         if got is None or (var and got[0] != var):
             return None
-        var, i = got[0], got[1]
-        head = toks[i:i + 9]
-        if len(head) != 9 or [(t[0], t[1]) for t in head[:5]] != [("ID", "if"), ("(", "("), ("ID", var), (")", ")"), ("ID", "return")]:
-            return None
-        if not (head[5][0] == "ID" and head[5][1] not in _JS_RESERVED and head[6][0] == "===" and head[7][0] == "STR"
-                and head[7][1] in ("'ar'", '"ar"', "'fr'", '"fr"') and head[8][0] == "?"):
-            return None
-        j = _rule_literal_end(toks, i + 9, var)
-        if j is None or j >= n or toks[j][0] != ":":
-            return None
-        j = _rule_literal_end(toks, j + 1, var)
-        if j is None or j >= n or toks[j][0] != ";":
-            return None
-        i = j + 1
+        var, i = got
         rules += 1
     return (var, rules) if rules else None
 
@@ -1903,10 +1914,15 @@ def _classify_i18n_engine_rules(base_text: str, head_text: str, label: str, *, w
         prev = ht[first - 1] if first > 0 else None
         if prev is None or prev[0] not in (";", "{", "}") or tuple(prev[2:5]) != depth:
             return "full", f"{label}: an added rule does not start after the end of a statement"
-        nxt = _rule_assign_at(ht, last + 1)
+        # The next statement must be a whole rule of the same shape: its `X = ...match` means nothing reads X before
+        # it is written again, and its `return lang === 'ar' ? '...' : '...'` means this function answers with a
+        # string here. (In evalCore the rules answer { out, ok }: a string answer there would render "undefined";
+        # red-team 2026-12-08.)
+        nxt = _rule_pair_at(ht, last + 1)
         if nxt is None or nxt[0] != var or tuple(ht[last + 1][2:5]) != depth:
-            return "full", (f"{label}: the statement after an added rule is not another rule's {var} = ....match(...): "
-                            "the new rule could change what the code after it sees")
+            return "full", (f"{label}: the statement after an added rule is not another rule of the same shape "
+                            f"({var} = ....match(...); if ({var}) return lang === 'ar' ? '...' : '...';): the new rule "
+                            "could change what the code after it sees, or answer in a shape its function does not")
         rules += n_rules
     if not rules:
         return "scoped", f"{label}: comments or blank lines only"
