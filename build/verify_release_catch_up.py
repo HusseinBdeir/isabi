@@ -26,6 +26,7 @@ import json
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,8 @@ import verify_release_batch as V  # noqa: E402
 
 check, git, tick, quiet, put, text = V.check, V.git, V.tick, V.quiet, V.put, V.text
 ENV_KEYS = ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.BATCH_LOG_ENV,
-            RB.LEAD_RESULT_ENV, RB.RELEASE_LOG_ENV, RB.CATCH_UP_ENV, V.NOW, V.LIVE, *V.IDENT)
+            RB.LEAD_RESULT_ENV, RB.RELEASE_LOG_ENV, RB.CATCH_UP_ENV, RB.MOVED_BACK_ENV, RB.BATTERY_HOLD_ENV, V.NOW, V.LIVE,
+            *V.IDENT)
 
 
 def said(fn, *a, **k) -> tuple[object, str]:
@@ -265,7 +267,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-release-catch-up-"))
     saved = {k: os.environ.get(k) for k in ENV_KEYS}
     for k in ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.LEAD_RESULT_ENV,
-              RB.CATCH_UP_ENV):
+              RB.CATCH_UP_ENV, RB.MOVED_BACK_ENV):
         os.environ.pop(k, None)
     os.environ.update(V.IDENT)
     os.environ[V.LIVE] = "19.6.100"
@@ -273,6 +275,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
     batch_log = tmp / "batches.log"
     os.environ[RB.BATCH_LOG_ENV] = str(batch_log)
     real_exec, real_sleep, real_mono, real_fetch = RB._lead_exec, RB._sleep, RB._mono, RB._fetch_main
+    real_spawn = RB._spawn_lead
     tick()
     try:
         plan_cases(tmp)
@@ -629,14 +632,209 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
               and len(log_recs()[-1].get("caughtUp") or []) == 1,
               "12 lead again carries on from the deploy: the merge did not make the batch look changed, no check runs again")
 
+        # ------------------------------------------------------------------ 15. the unattended driver gives it back itself
+        # After a stop before the deploy, lead's advice is "abort, then lead again". drive --auto-drop (as the host runs
+        # it) does that by itself, only while nothing of the batch can be live, and MOVED_BACK_MAX batches in a row at
+        # most. Each batch runs in this process (spawn_here), as in verify_release_lead.py.
+        def spawn_here(cwd: pathlib.Path, *, holder: str, max_changes, retries: int) -> dict:
+            out_f = tmp / "lead-result.json"
+            out_f.unlink(missing_ok=True)
+            os.environ[RB.LEAD_RESULT_ENV] = str(out_f)
+            try:
+                RB.lead(cwd, holder=holder, max_changes=max_changes, retries=retries, quiet=True)
+            except RL.LockError:
+                pass
+            finally:
+                os.environ.pop(RB.LEAD_RESULT_ENV, None)
+            return json.loads(out_f.read_text(encoding="utf-8"))
+
+        RB._spawn_lead = spawn_here
+        os.environ[RB.BATTERY_HOLD_ENV] = "off"   # drive takes no batch on battery; nothing here is judged on power
+
+        def drive() -> tuple[str, str, str, list[str], list]:
+            n0, l0 = len(calls), len(log_recs())
+            tick()
+            (state_d, msg_d), out_d = said(RB.drive, D, holder="driver", poll_s=0, auto_drop=True, wait_s=0, batches=1)
+            return state_d, msg_d, out_d, calls[n0:], [r.get("event") for r in log_recs()[l0:]]
+
+        def held_here(deployed: bool = False) -> bool:
+            lk = RL.read_remote_lock(S)[1]
+            return RL.held_by_me(lk, D) and bool(RL.last_deploy(lk)) == deployed
+
+        moved_file = RL.git_dir(D) / RB.MOVED_BACK_FILE
+        check(RB.MOVED_BACK_MAX == 2 and not hasattr(RB, "MOVED_BACK_RESET_H"),
+              "15 at most 2 give-backs in a row, and no clock counts them from 0 again")
+
+        e15 = join("c15")
+        live_before = os.environ[V.LIVE]
+        hooks["before:sync"] = lambda: outside(P_app, {"js/pushed15.js": "pushed past the lock\n"}, "feat: pushed past the lock")
+        state, msg, out, ks, ev = drive()
+        app_tip, _s = mains()
+        check(state == "DONE" and ks == FULL[:4] + FULL and ks.count("deploy") == 1 and ev == ["failed", "given_back", None]
+              and "stopped before its deploy" in out and "js/pushed15.js" in out and "went back to the line" in out
+              and f"1 of {RB.MOVED_BACK_MAX} in a row" in out,
+              "15 a file that ships reaches isabi-app main before the deploy: drive gives the batch back by itself and "
+              "leads the next one at once; one deploy, no step run on to no purpose, nobody waits for a person")
+        check(V.entry(S, e15["id"]).get("state") == "shipped" and lock_free() and os.environ[V.LIVE] != live_before
+              and shown(seed_app, f"{app_tip}:js/pushed15.js") == "pushed past the lock\n"
+              and shown(seed_app, f"{app_tip}:js/c15.js") == "c15\n" and not moved_file.exists(),
+              "15 the change ships on main as it is now, beside what was pushed; the lock is free and the count is cleared")
+
+        # the limit: a main that moves under every new batch is someone pushing past the lock. Nothing is seeded: drive
+        # counts its own give-backs, across one run and across the host starting it again.
+        e15c = join("c15c")
+        moves = [0]
+
+        def move_under_each_batch() -> None:
+            moves[0] += 1
+            outside(P, {"build/verify_y.py": f"# gate y, 15c move {moves[0]}\n"})
+            if moves[0] < RB.MOVED_BACK_MAX + 1:
+                hooks["before:sync"] = move_under_each_batch   # and under the next batch too
+
+        hooks["before:sync"] = move_under_each_batch
+        state, msg, out, ks, ev = drive()
+        check(state == "FAILED" and moves[0] == RB.MOVED_BACK_MAX + 1 and ks == FULL[:4] * (RB.MOVED_BACK_MAX + 1)
+              and ev.count("given_back") == RB.MOVED_BACK_MAX and held_here()
+              and RB._local_json(D, RB.MOVED_BACK_FILE).get("count") == RB.MOVED_BACK_MAX
+              and f"gave back {RB.MOVED_BACK_MAX} batches in a row already" in msg and "isabi main is never merged" in msg
+              and V.entry(S, e15c["id"]).get("state") == "waiting",
+              f"15 a main that moves under {RB.MOVED_BACK_MAX + 1} batches in a row: drive gives back {RB.MOVED_BACK_MAX}, "
+              "counts them itself, and keeps the next for a person: the lock held, nothing live, the message says why")
+        state, msg, out, ks, ev = drive()
+        check(state == "FAILED" and ks == [] and "given_back" not in ev and held_here()
+              and RB._local_json(D, RB.MOVED_BACK_FILE).get("count") == RB.MOVED_BACK_MAX,
+              "15 the host starting drive again changes nothing: the kept batch stays kept, and no clock lets it go")
+        quiet(RB.abort_by_hand, D)
+        check(not moved_file.exists() and lock_free() and V.entry(S, e15c["id"]).get("state") == "waiting",
+              "15 a person who runs abort gives the batch back and the count starts from 0 again")
+        state, msg, out, ks, ev = drive()
+        check(state == "DONE" and ks == FULL and "given_back" not in ev
+              and V.entry(S, e15c["id"]).get("state") == "shipped" and lock_free() and not moved_file.exists(),
+              "15 then the change ships with the next batch")
+        moved_file.write_text('{"count": 1, "at": "2026-', encoding="utf-8")   # a write cut off half way
+        check(RB._moved_back_count(D) == RB.MOVED_BACK_MAX, "15 a count that cannot be read counts as the limit")
+        moved_file.unlink()
+
+        # turned off: as before
+        e15d = join("c15d")
+        os.environ[RB.MOVED_BACK_ENV] = "off"
+        hooks["before:sync"] = lambda: outside(P_app, {"js/pushed15d.js": "pushed 15d\n"}, "feat: pushed past the lock, 15d")
+        state, msg, out, ks, ev = drive()
+        os.environ.pop(RB.MOVED_BACK_ENV)
+        check(state == "FAILED" and ks == FULL[:4] and "given_back" not in ev and held_here() and "release_batch.py abort" in msg
+              and not moved_file.exists(),
+              f"15 {RB.MOVED_BACK_ENV}=off: drive stops before the deploy with the lock held, as it used to")
+        # Here every guard is open (stopped before the deploy, nothing deployed or started, the lock held here): each
+        # one closed alone must be enough to give nothing back and count nothing.
+        res_d = {"state": "FAILED", "main_moved": True, "key": "deploy", "moved": "test"}
+        batch_d, st_d = RB._local_json(D, RB.BATCH_FILE), RB._local_json(D, RB.LEAD_FILE)
+        guards: list[str] = []
+
+        def closed(name: str, res: dict, batch: dict | None = None, st: dict | None = None) -> None:
+            RB._write_local_json(D, RB.BATCH_FILE, batch or batch_d)
+            RB._write_local_json(D, RB.LEAD_FILE, st or st_d)
+            try:
+                got = RB._give_back_moved(D, res, say=lambda _t: None)
+            finally:
+                RB._write_local_json(D, RB.BATCH_FILE, batch_d)
+                RB._write_local_json(D, RB.LEAD_FILE, st_d)
+            if got != (False, "") or moved_file.exists() or not held_here() or not RB._local_json(D, RB.BATCH_FILE):
+                guards.append(f"{name}: {got}")
+
+        closed("not main_moved", {**res_d, "main_moved": False})
+        closed("stopped before a push", {**res_d, "key": "push:app"})
+        for k in ("deploy", "push:app", "push:site", "done"):
+            closed(f"{k} done", res_d, st={**st_d, "done": [*st_d.get("done", []), k]})
+        closed("another lock in the lead record", res_d, st={**st_d, "lockId": "x" * 16})
+        closed("the lock is another batch's", res_d, batch={**batch_d, "lockId": "y" * 16}, st={**st_d, "lockId": "y" * 16})
+        other_lead = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])   # a live process of our own
+        try:
+            RB._write_local_json(D, RB.LEAD_PID_FILE, {"pid": other_lead.pid, "host": socket.gethostname(), "at": "now"})
+            closed("a lead runs in this worktree", res_d)
+        finally:
+            other_lead.kill()
+            other_lead.wait()
+            (RL.git_dir(D) / RB.LEAD_PID_FILE).unlink(missing_ok=True)
+        check(not guards and held_here() and RB._local_json(D, RB.BATCH_FILE) == batch_d,
+              f"15 each guard alone gives nothing back and counts nothing{' [' + '; '.join(guards) + ']' if guards else ''}")
+        state, msg, out, ks, ev = drive()
+        check(state == "DONE" and ks == FULL and "given_back" in ev and V.entry(S, e15d["id"]).get("state") == "shipped",
+              "15 turned on again, the next drive gives that batch back and the change ships")
+
+        # a deploy command that was started may have uploaded before it failed: never given back unattended
+        e15e = join("c15e")
+        hooks["before:deploy"] = lambda: outside(P_app, {"js/mid15.js": "mid 15\n"}, "feat: pushed while the deploy was starting")
+        fail["deploy"] = 1
+        state, msg, out, ks, ev = drive()
+        check(state == "FAILED" and ks == FULL[:5] and "given_back" not in ev and held_here()
+              and bool(RB._local_json(D, RB.LEAD_FILE).get("deployStarted")) and "stopped before" in msg
+              and "gives back no batch whose deploy command was started" in msg,
+              "15 a deploy that started and failed, then a moved main: drive gives nothing back (it may have uploaded) "
+              "and says why, the lock held")
+        quiet(RB.abort, D)
+        state, msg, out, ks = lead(holder="driver")
+        check(state == "SHIPPED" and V.entry(S, e15e["id"]).get("state") == "shipped", "15 given back by hand, it ships")
+
+        # ...and that stays known through a drop: lead rebuilds its record when the batch changes under the same lock
+        e15g, e15h = join("c15g"), join("c15h")
+        fail["deploy"] = 1
+        state, msg, out, ks = lead(holder="driver")
+        started_g = RB._local_json(D, RB.LEAD_FILE).get("deployStarted")
+        check(state == "FAILED" and "stopped at step deploy" in msg and bool(started_g) and held_here(),
+              "15 a batch of two: its deploy command starts and fails before its upload")
+        quiet(RB.drop, D, e15h["id"], reason="dropped by hand after the deploy failed", reset=True)
+        hooks["before:sync"] = lambda: outside(P_app, {"js/pushed15g.js": "pushed 15g\n"}, "feat: pushed past the lock, 15g")
+        state, msg, out, ks, ev = drive()
+        check(state == "FAILED" and "sync" in ks and "deploy" not in ks and "given_back" not in ev and held_here()
+              and RB._local_json(D, RB.LEAD_FILE).get("deployStarted") == started_g
+              and "gives back no batch whose deploy command was started" in msg,
+              "15 a change dropped by hand, every step run again, then a moved main: the record still says the deploy "
+              "was started under this lock, so drive gives nothing back")
+        quiet(RL.release, D, force=True)   # ...and should that lock then be lost, the record is not cleared on its own
+        state, msg, out, ks, ev = drive()
+        check(state == "FAILED" and ks == [] and "deployed from here and not pushed" in msg
+              and bool(RB._local_json(D, RB.BATCH_FILE)),
+              "15 that batch's lock lost: drive does not clear it as never deployed (its deploy command had started)")
+        quiet(RB.abort_by_hand, D)
+        RB._write_local_json(D, RB.LEAD_FILE, None)
+        state, msg, out, ks = lead(holder="driver")
+        check(state == "SHIPPED" and V.entry(S, e15g["id"]).get("state") == "shipped", "15 given back by hand, it ships")
+
+        # after a recorded deploy: never given back
+        e15f = join("c15f")
+        hooks["after:deploy"] = lambda: outside(P, {"build/check_15f.py": "# check 15f\n"})
+        state, msg, out, ks, ev = drive()
+        check(state == "FAILED" and ks == FULL[:6] and "given_back" not in ev and held_here(deployed=True)
+              and "do not abort" in msg,
+              "15 isabi main moved after the deploy: drive gives nothing back, the batch stays live and held for a person")
+        st_f = RB._local_json(D, RB.LEAD_FILE)
+        # Every other guard opened (no deploy among the done steps, no deploy started): only the lock's record is left.
+        RB._write_local_json(D, RB.LEAD_FILE, {**{k: v for k, v in st_f.items() if k != "deployStarted"},
+                                               "done": [k for k in st_f.get("done") or []
+                                                        if k not in ("deploy", "push:app", "push:site")]})
+        gave = RB._give_back_moved(D, {"state": "FAILED", "main_moved": True, "key": "deploy"}, say=lambda _t: None)
+        check(gave == (False, "") and held_here(deployed=True) and RB._local_json(D, RB.BATCH_FILE) and not moved_file.exists(),
+              "15 a deploy recorded in the lock alone is enough: nothing is given back, nothing is counted")
+        RB._write_local_json(D, RB.LEAD_FILE, st_f)
+        git(D, "merge", "-q", "--no-edit", "origin/main")
+        state, msg, out, ks = lead(from_step="deploy")
+        check(state == "SHIPPED" and V.entry(S, e15f["id"]).get("state") == "shipped" and lock_free(),
+              "15 merged by hand as lead says, that batch ships")
+
         # ------------------------------------------------------------------ 14. wiring
         wf = (BUILD.parent / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
         check("python3 build/verify_release_catch_up.py" in wf, "14 the push-to-main workflow runs this gate")
         src = (BUILD / "release_batch.py").read_text(encoding="utf-8")
         check('if key in ("deploy", "push:app", "push:site")' in src and "main_moved(key, lock)" in src,
               "14 lead reads the main before the deploy and before each push")
+        give_at = src.find("gave, moved_note = _give_back_moved(cwd, res, say=say)")
+        check(0 < give_at < src.find("post_commit_reruns < POST_COMMIT_RERUNS_PER_BATCH"),
+              "14 drive gives a stopped batch back before it would run the deploy step on to no purpose")
+        check('elif args.cmd == "abort":\n            abort_by_hand(cwd)' in src,
+              "14 release_batch.py abort is a person's abort: it clears drive's count of give-backs")
     finally:
         RB._lead_exec, RB._sleep, RB._mono, RB._fetch_main = real_exec, real_sleep, real_mono, real_fetch
+        RB._spawn_lead = real_spawn
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)
