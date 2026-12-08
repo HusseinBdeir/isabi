@@ -412,6 +412,9 @@ def main() -> int:  # noqa: PLR0915
                 ("js/totp_auth.js", "// totp\n"), ("js/client_portal.js", "// cp\n"), ("js/command_palette.js", "// cmd\n"), ("server.py", "MIN_SYNC_SHELL_VER = '19.6.95'\n"),
                 ("build/verify_totp_e2e.mjs", "// totp e2e\n"), ("build/verify_boot_saved_scope.mjs", "// boot\n"),
                 ("build/verify_bazooka_phase2.mjs", "// cp2\n"), ("build/verify_command_palette.mjs", "// cmd gate\n"),
+                # css/command_palette.css also maps the company tray gate: seed it too, or a missing mapped
+                # gate fails closed to full (4i) and every command_palette.css fixture stops being scoped.
+                ("build/verify_company_switch.mjs", "// company switch gate\n"),
             ):
                 put(seed_app / rel, body)
             for rel, body in (
