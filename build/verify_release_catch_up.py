@@ -126,10 +126,17 @@ def plan_cases(tmp: pathlib.Path) -> None:
           and sorted(info["paths"]) == ["build/_help.mjs", "build/verify_a.mjs"],
           "13 isabi-app: a gate script and a gate helper module are carried")
     v, why, info, b, a = case("site", {"build/verify_a.mjs": "// a3\n"})
-    check(v == "blocked" and a == b and "change more than checks: build/verify_a.mjs" in why,
+    check(v == "blocked" and a == b and "isabi main gained 1 commit(s) while this batch was led" in why,
           "13 isabi: not even a gate script is carried (the deploy step runs one of isabi's checks to judge the deploy)")
     v, why, info, b, a = case("site", {"build/release_batch.py": "# tool 2\n"})
-    check(v == "blocked" and a == b and "build/release_batch.py" in why, "13 isabi: the release tools themselves are never carried")
+    check(v == "blocked" and a == b and "isabi main gained 1 commit(s)" in why, "13 isabi: the release tools themselves are never carried")
+    v, why, info, b, a = case("app", {"build/verify_a.mjs": "// a3c\n"}, batch_files={"build/new_tool.py": "import verify_a\n"})
+    check(v == "blocked" and a == b and "build/verify_a.mjs is named by build/new_tool.py" in why,
+          "13 isabi-app: a tool the batch itself adds that loads main's check stops it (the scan reads the batch's own tree)")
+    git(A, "rm", "-q", "build/new_tool.py")
+    git(A, "commit", "-q", "-m", "tool gone")
+    git(A, "merge", "-q", "--no-edit", "origin/main")
+    git(A, "push", "-q", "origin", "HEAD:main")
     v, why, info, b, a = case("app", {"build/verify_used.py": "# changed\n"})
     check(v == "blocked" and a == b and "build/verify_used.py is named by build/pack_tool.py, which is not a check" in why,
           "13 isabi-app: a check that a tool loads (as the deploy loads the seed packer) is not carried")
@@ -231,6 +238,23 @@ def plan_cases(tmp: pathlib.Path) -> None:
               ("app", "build/sub/check_x.py"))),
           "13 carried by name: isabi-app's gate scripts and their JavaScript helpers; never: a file of isabi, anything "
           "that is synced, staged or served, a Python helper, a generator, or a file outside build/")
+    import re as _re  # noqa: PLC0415
+    after_commit = ("deploy_cloudflare.py", "seed_parts_r2.py", "stage_pages_bundle.py", "release_lock.py", "export_d1_seed.py",
+                    "row_store_read.py", "shell_versions.py", "verify_live_parity.mjs", "_http_probe.mjs")
+    foreign: list[str] = []
+    for fname in after_commit:
+        src_f = BUILD / fname
+        if not src_f.is_file():
+            continue
+        # A check by its prefix, or a helper module (_*.mjs); functions/_middleware.js and _worker.js are neither.
+        for m in _re.finditer(r"\b(?:(?:verify|audit|check)_[A-Za-z0-9_]+\.(?:mjs|cjs|js|py)|_[A-Za-z0-9_]+\.(?:mjs|cjs))\b",
+                              src_f.read_text(encoding="utf-8", errors="replace")):
+            if not (BUILD / m.group(0)).is_file():
+                foreign.append(f"{fname}: {m.group(0)}")
+    check(not foreign and "pack_seed_parts.py" in (BUILD / "seed_parts_r2.py").read_text(encoding="utf-8")
+          and not RB._catch_up_carried("app", "build/pack_seed_parts.py"),
+          "13 the tools that run after the commit step name no check or helper but isabi's own, and the one isabi-app "
+          f"file they run (build/pack_seed_parts.py) is not carried{' [' + '; '.join(foreign[:4]) + ']' if foreign else ''}")
     deploy_src = (BUILD / "deploy_cloudflare.py").read_text(encoding="utf-8")
     check("verify_live_parity.mjs" in deploy_src and not RB._catch_up_carried("site", "build/verify_live_parity.mjs"),
           "13 the deploy command runs isabi's build/verify_live_parity.mjs to judge a deploy: that is why isabi is never carried")
@@ -408,6 +432,23 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         check(state == "SHIPPED" and ks == FULL and shown(seed, f"{site_tip}:build/verify_y.py") == "# gate y, new\n"
               and V.entry(S, e4["id"]).get("state") == "shipped" and lock_free(),
               "4 given back to the line and led again, it ships on isabi main as it is now")
+
+        # ------------------------------------------------------------------ 4b. both mains moved before the deploy
+        e4b = join("c4b")
+        hooks["before:sync"] = lambda: (outside(P, {"build/verify_y.py": "# gate y, newer\n"}),
+                                        outside(P_app, {"build/verify_a.mjs": "// gate a, 4b\n"}))
+        state, msg, out, ks = lead(holder="driver")
+        rec4b = json.loads((RL.git_dir(D) / RB.LEAD_FILE).read_text(encoding="utf-8"))
+        check(state == "FAILED" and ks == FULL[:4] and "isabi main is never merged" in msg and "its bundle is not live" in msg
+              and "merged into the batch" not in out and not rec4b.get("caughtUp")
+              and (rec4b.get("heads") or {}).get("app") == git(D_app, "rev-parse", "HEAD")
+              and text(D_app / "build" / "verify_a.mjs") != "// gate a, 4b\n",
+              "4b isabi main and isabi-app main both moved: the batch stops on isabi first, and isabi-app is not merged "
+              "into a batch that is about to be given back")
+        quiet(RB.abort, D)
+        state, msg, out, ks = lead(holder="driver")
+        check(state == "SHIPPED" and ks == FULL and V.entry(S, e4b["id"]).get("state") == "shipped" and lock_free(),
+              "4b given back and led again, it ships on both mains as they are now")
 
         # ------------------------------------------------------------------ 5. isabi is never carried: after the deploy
         e5 = join("c5")
