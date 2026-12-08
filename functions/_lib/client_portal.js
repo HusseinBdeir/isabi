@@ -183,6 +183,7 @@ export function buildClientPortalHtml(shellVerRaw, tenantSlugRaw = '', assetBase
   <link rel="stylesheet" href="${assetBase}css/client_portal.css?v=${ver}">
   <script defer src="${assetBase}js/icons.js?v=${ver}"></script>
   <script defer src="${assetBase}js/i18n.js?v=${ver}"></script>
+  <script defer src="${assetBase}js/client_diagnosis.js?v=${ver}"></script>
   <script defer src="${assetBase}js/client_portal.js?v=${ver}"></script>
 </head>
 <body class="cp-body">
@@ -1079,6 +1080,17 @@ async function handleClientLogout(request, env, tenantSlug, url) {
   });
 }
 
+// Baseline-only reference tables (audited statements, feasibility studies, store groups, operating
+// statistics, source coverage, diagnostic thresholds). A workbook upload never supplies them.
+const BASELINE_REFERENCE_KEYS = [
+  'feasibilityAds',
+  'storeGroups',
+  'auditedStatements',
+  'operatingStats',
+  'diagnosticConfig',
+  'sourceCoverage',
+];
+
 async function loadTenantBaselineSeed(env, tenantSlug) {
   let tenantRow = null;
   if (env && env.DB) {
@@ -1166,9 +1178,18 @@ async function loadTenantSnapshotRaw(env, tenantSlug) {
             wbDoc.aggregatorContracts = base.doc.aggregatorContracts;
           }
           const wbSha = wbRow.sha256 ? String(wbRow.sha256) : await sha256Hex(wbText);
+          // Reference tables are never part of a workbook upload: they always come from the baseline seed,
+          // so an overlay saved before a baseline refresh still serves the current reference data.
+          let refChanged = false;
+          for (const refKey of BASELINE_REFERENCE_KEYS) {
+            if (Array.isArray(base.doc[refKey])) {
+              wbDoc[refKey] = base.doc[refKey];
+              refChanged = true;
+            }
+          }
           return {
             doc: wbDoc,
-            sha: wbSha,
+            sha: refChanged ? await sha256Hex(`${wbSha}|${base.sha}`) : wbSha,
             baseDoc: base.doc,
             baseSha: base.sha,
             workbookMeta: {
@@ -1364,6 +1385,103 @@ async function handleClientSnapshotGet(request, env, tenantSlug, access) {
     aggregatorStatements,
     aggregatorMappings,
     workbook: scopeWorkbookMetaForAccess(loaded.workbookMeta, loaded.doc, access.allowedEntities),
+    etag
+  }, 200, {
+    ETag: etag,
+    'Cache-Control': 'private, no-store'
+  });
+}
+
+// On-demand detail document (line-level, account-level and platform-level figures of the baseline seed).
+// Same isolation contract as the snapshot: private R2 object, strict tenant markers, entity scoping on
+// every array, private no-store caching and an ETag that changes with the document or the caller's scope.
+function clientDetailKey(tenantSlug) {
+  return `clients/${tenantSlug}/detail.json`;
+}
+
+// Object-store version stamp of the detail document, read without downloading its body.
+async function headTenantDetailStamp(env, tenantSlug) {
+  if (!env || !env.BUCKET || typeof env.BUCKET.head !== 'function') return '';
+  try {
+    const meta = await env.BUCKET.head(clientDetailKey(tenantSlug));
+    return meta ? String(meta.etag || meta.httpEtag || '').replace(/"/g, '') : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+async function loadTenantDetailDoc(env, tenantSlug) {
+  if (!env || !env.BUCKET) return null;
+  let rawText = null;
+  let stamp = '';
+  try {
+    const obj = await env.BUCKET.get(clientDetailKey(tenantSlug));
+    if (obj) {
+      rawText = await obj.text();
+      stamp = String(obj.etag || obj.httpEtag || '').replace(/"/g, '');
+    }
+  } catch (_) {
+    rawText = null;
+  }
+  if (!rawText) return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (_) {
+    return null;
+  }
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.accountType !== 'client' ||
+    parsed.docType !== 'detail' ||
+    String(parsed.tenantSlug || '').toLowerCase() !== tenantSlug ||
+    parsed.isolatedFromOwnerApp !== true
+  ) {
+    return null;
+  }
+  return { doc: parsed, sha: stamp ? await sha256Hex(`r2:${stamp}`) : await sha256Hex(rawText) };
+}
+
+async function handleClientSnapshotDetailGet(request, env, tenantSlug, access) {
+  let workbookActive = false;
+  if (env && env.DB) {
+    const wbRow = await env.DB.prepare('SELECT 1 AS present FROM client_workbooks WHERE tenant_slug = ?1 LIMIT 1')
+      .bind(tenantSlug).first().catch(() => null);
+    workbookActive = Boolean(wbRow);
+  }
+  const scopeSig = `${access.role || ''}|${(Array.isArray(access.allowedEntities) ? access.allowedEntities : []).join(',')}|${workbookActive ? 1 : 0}`;
+  const scopeTag = (await sha256Hex(scopeSig)).slice(0, 10);
+  const notModified = (etag) => new Response(null, {
+    status: 304,
+    headers: {
+      ETag: etag,
+      'Cache-Control': 'private, no-store'
+    }
+  });
+  const inm = String(request.headers.get('If-None-Match') || '').trim();
+  if (inm) {
+    // Revalidation is answered from the object-store version stamp, without downloading or parsing the
+    // document. A caller only holds this ETag after an earlier 200 that passed the isolation checks.
+    const stamp = await headTenantDetailStamp(env, tenantSlug);
+    if (stamp) {
+      const headEtag = `"cd1-${(await sha256Hex(`r2:${stamp}`)).slice(0, 16)}-${scopeTag}"`;
+      if (inm === headEtag) return notModified(headEtag);
+    }
+  }
+  const loaded = await loadTenantDetailDoc(env, tenantSlug);
+  if (!loaded) {
+    return jsonResponse({ ok: false, error: 'Client detail document not found.' }, 404);
+  }
+  const etag = `"cd1-${loaded.sha.slice(0, 16)}-${scopeTag}"`;
+  if (inm && inm === etag) return notModified(etag);
+  return jsonResponse({
+    ok: true,
+    tenantSlug,
+    detail: scopeClientSnapshotForAccess(loaded.doc, access.allowedEntities),
+    // The detail describes the baseline seed. While a workbook overlay is active the portal must check
+    // each store-month against the live snapshot before showing sub-lines.
+    workbookActive,
     etag
   }, 200, {
     ETag: etag,
@@ -2777,6 +2895,9 @@ export async function handleClientPortalApi(request, env, parts, url, ownerSessi
 
   if (action === 'snapshot' && request.method === 'GET') {
     return handleClientSnapshotGet(request, env, tenantSlug, access);
+  }
+  if (action === 'snapshot/detail' && request.method === 'GET') {
+    return handleClientSnapshotDetailGet(request, env, tenantSlug, access);
   }
   if (action === 'presets') {
     return handleClientPresets(request, env, tenantSlug, access, body, parseError, url);
