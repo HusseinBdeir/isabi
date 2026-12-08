@@ -1744,7 +1744,9 @@ def cmd_prune(cwd: Path, *, days: int, dry: bool, as_json: bool, include_abandon
 PUSH_GUARD_ENV = "ISABI_PUSH_GUARD"
 PUSH_GUARD_LOCK_ID_ENV = "ISABI_RELEASE_LOCK_ID"
 PUSH_GUARD_REFUSE_RC = 42      # the hook turns this into a refused push; any other code lets the push through
-PUSH_GUARD_TIMEOUT_S = 6
+# 15 s, not less: on 2026-12-08 the room answered in 5.5-8.6 s (TLS handshakes up to 3.7 s on a slow link), so a
+# 6 s limit let most pushes through untested. Only an unreachable room makes a push wait this long.
+PUSH_GUARD_TIMEOUT_S = 15
 PUSH_GUARD_MARKER = "# Installed by isabi build/release_lock.py install-push-guard"
 PUSH_GUARD_CHAINED = "pre-push.isabi-chained"   # a pre-push hook that was there before: run after the guard
 _ARTIFACTS_HOOK_MARKER = "# Installed by theo-artifacts-git.py"

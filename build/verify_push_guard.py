@@ -181,7 +181,8 @@ def main() -> int:
                 rc = RL.cmd_push_guard("origin", URL, MAIN_LINE)
             finally:
                 os.chdir(saved_cwd)
-            check(rc == 0 and seen_timeout == [RL.PUSH_GUARD_TIMEOUT_S], "5 the room is asked once, with a short limit", f"{seen_timeout}")
+            check(rc == 0 and seen_timeout == [RL.PUSH_GUARD_TIMEOUT_S] and 10 <= RL.PUSH_GUARD_TIMEOUT_S <= 20,
+                  "5 the room is asked once, with a limit long enough for a slow link (10-20 s)", f"{seen_timeout}")
         finally:
             RL._cf_request, RL._release_backend = real_req, real_backend
 
