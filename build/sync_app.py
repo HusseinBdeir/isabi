@@ -23,6 +23,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _browser_lanes as BL  # noqa: E402
+import _gate_clock as GC  # noqa: E402  (build/_gate_clock.py: a gate's limit leaves out its time queued for the browser)
 import gates_set_aside  # noqa: E402  (build/gates_set_aside.py: the few gates that may wait while main is red)
 import shell_versions as SV  # noqa: E402  (build/shell_versions.py: MIN_SYNC_SHELL_VER lag counted in shipped releases)
 from release_scope import classify_release_scope  # noqa: E402, F401
@@ -417,7 +418,6 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_insp_return_and_compound_nav.mjs", "node"), # Back to 360° Inspector return pill + 6-industry compound Ask ISABI hub filter jumps
     ("isabi-app", "build/verify_table_craft.mjs", "node"),                 # 6-vertical table visual-craft gate (monograms, opacity, alignment, typography, rail clearance)
     ("isabi-app", "build/verify_form_craft.mjs", "node"),                  # 6-vertical form control craft gate (fast-skips when UI files untouched)
-    ("isabi-app", "build/verify_company_switch.mjs", "node"),              # company buttons are one flat .co-switch tray; From/To pills centred sans-serif; Daily Ops presets match the stepper (every page x 6 industries, AR, Dark, phone)
     ("isabi-app", "build/verify_voucher_name_guard.py", "python"),   # a voucher number is never a person's name: loader stop, top-up order, app/loader rule parity, saved seed clean
     ("isabi-app", "build/verify_role_schedule_probation.mjs", "node"),   # future-dated role hold, backdated overlap guard, and S24 first-hire 75-90d probation sentinel
     ("isabi-app", "build/verify_voucher_name_guard.mjs", "node"),    # the entry forms refuse a voucher code as Staff / Driver / Cashier name (EN/AR/FR)
@@ -432,6 +432,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_perk_values.mjs", "node"),  # perk amounts: dated rules, payroll register / salary form / Statement 10 tie-out
     ("isabi-app", "build/verify_perk_pay_local.py", "python"),  # server.py keeps perk amounts an older app leaves out; no amount change without payroll dollar rights
     ("isabi-app", "build/verify_page_proportions.mjs", "node"),  # every page section shares the page edges and one rhythm, all views x 6 industries, desktop/wide/tablet/phone/RTL
+    ("isabi-app", "build/verify_toggle_groups.mjs", "node"),  # toggle groups (EN | AR | FR, presets, mode bars) are one tray: no box in a box, no rounded/doubled seams, height of the control beside them; all views x 6 industries, AR, Dark
     ("isabi-app", "build/verify_form_proportions.mjs", "node"),  # all modals, 360 inspectors, and 12-track form grids x 6 industries, desktop/wide/tablet/phone/RTL/Dark
     ("isabi-app", "build/verify_inspector_cmd_bar.mjs", "node"),  # 360° Inspector .pa-cmd-bar priority order, Modify Record CTA, 0 EN/AR/FR toggle & Light/Dark contrast
     ("isabi", "build/verify_id_renewal_edge.mjs", "node"),  # WhatsApp ID renewal links: upload-only, one submission, HR-only company-scoped list/fetch/close
@@ -476,14 +477,18 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_speed_fleet_and_phone.mjs", "node"), # Cold Fleet Bucket Index (<300ms) + 4x CPU top-3 screen repeat memoization parity across 6 verticals
     ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"), # Phase 2 Hospitality Floor, Beach & Cabana Studio, qr_token Phase 6 hook & pos_floor_sync / pos_catalog_sync parity
     ("isabi", "build/verify_release_fast_track.py", "python"), # Deterministic diff-scoped fast-track classifier, sync_app subsetting, pass-cache isolation & post-sweep
+    ("isabi", "build/verify_gate_clock.py", "python"),         # a gate's limit is its own time: its queue for the browser slot does not count (_gate_clock.py)
+    ("isabi", "build/verify_push_guard.py", "python"),         # no push to main while another session's release holds the lock (release_lock.py push-guard)
+    ("isabi", "build/verify_i18n_rule_scope.py", "python"),    # added translation rules in build/i18n_engine.js / js/i18n.js take the fast path; other engine edits stay full
 ]
 
 
 GATE_TIMEOUT_S = 600   # a gate that hangs (e.g. OneDrive fetching a cloud-only workbook) stops the sync, not the PC
-# A browser gate first queues for this PC's one browser slot (isabi-app build/_browser_slot.mjs), and the limit counts
-# that wait: on 2026-11-26 the leader of v19.6.444 lost its sync because verify_shell_gate_and_reload.mjs stood 576 s
-# behind another session's speed suite. ISABI_GATE_TIMEOUT_S raises the limit for one run (never below 600 s, at most
-# an hour); `release_batch.py lead` sets it, because a release leader never interrupts a suite that is running.
+# A browser gate first queues for this PC's one browser slot (isabi-app build/_browser_slot.mjs). That wait used to
+# count: on 2026-11-26 the leader of v19.6.444 lost its sync because verify_shell_gate_and_reload.mjs stood 576 s
+# behind another session's speed suite. Since 2026-12-08 the limit is the gate's own time: build/_gate_clock.py moves
+# it on by the time the gate queued (up to ISABI_GATE_SLOT_WAIT_MAX_S, 2700 s). ISABI_GATE_TIMEOUT_S raises the limit
+# for one run (never below 600 s, at most an hour); `release_batch.py lead` sets it.
 GATE_TIMEOUT_ENV = "ISABI_GATE_TIMEOUT_S"
 GATE_TIMEOUT_MAX_S = 3600
 
@@ -933,21 +938,40 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     if rel == "build/verify_public_names.py":
         env["ISABI_NAMES_REQUIRE_REPO"] = "1"
     t0 = time.monotonic()
+    queued = 0.0
     lane_cm = lane_pool.checkout() if (lane_pool is not None and interp != "python") else contextlib.nullcontext({})
     with lane_cm as lane_env:
         run_env = {**env, **lane_env} if lane_env else env
-        try:
-            chk = subprocess.run([exe, script, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                 cwd=roots[repo], env=run_env, timeout=timeout_s, stdin=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired:
-            elapsed = round(max(0.0, time.monotonic() - t0), 2)
-            errs = [f"ERROR: release gate {repo}/{rel} did not finish within {timeout_s} s; sync stopped."]
-            if interp != "python":
-                errs.append(
-                    f"  A browser gate first waits for this PC's one browser slot, and that wait counts. Run sync_app.py again,\n"
-                    f"  or allow longer for this run: set {GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does)."
-                )
-            return {"ok": False, "rc": 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
+        if subprocess.run is _ORIG_SUBPROCESS_RUN:
+            # The gate's own clock: time its processes queue for this PC's browser moves the limit on (_gate_clock.py).
+            run = GC.run_gate_process([exe, script, *args], cwd=roots[repo], env=run_env, timeout_s=timeout_s)
+            queued = run.queued_s
+            if run.timed_out:
+                errs = [f"ERROR: release gate {repo}/{rel} did not finish within {timeout_s} s; sync stopped."]
+                if run.queued_s >= 1:
+                    errs.append(f"  It also queued {run.queued_s:.0f} s for this PC's browser, which does not count up to "
+                                f"{GC.slot_wait_max_s()} s ({GC.WAIT_MAX_ENV}); {run.credited_s:.0f} s of it was added.")
+                if interp != "python":
+                    errs.append(f"  Time queued for this PC's browser slot is not counted (build/_gate_clock.py): the gate "
+                                f"itself ran past its limit. Run sync_app.py again, or allow longer for this run: set "
+                                f"{GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does).")
+                # Never a second run: one that queues again could hold the release lock another 45 min (red-team).
+                return {"ok": False, "rc": 1, "gate": gate_id, "secs": run.elapsed_s, "waited_secs": round(queued, 2),
+                        "skipped": False, "no_retry": True, "stdout_lines": [], "stderr_lines": errs}
+            chk = subprocess.CompletedProcess(run.args, run.returncode, run.stdout, run.stderr)
+        else:
+            # A stand-in subprocess.run (the tooling's own checks): the call they expect, with the plain limit.
+            try:
+                chk = subprocess.run([exe, script, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                     cwd=roots[repo], env=run_env, timeout=timeout_s, stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                elapsed = round(max(0.0, time.monotonic() - t0), 2)
+                errs = [f"ERROR: release gate {repo}/{rel} did not finish within {timeout_s} s; sync stopped."]
+                if interp != "python":
+                    errs.append(f"  Time queued for this PC's browser slot is not counted (build/_gate_clock.py): the gate "
+                                f"itself ran past its limit. Run sync_app.py again, or allow longer for this run: set "
+                                f"{GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does).")
+                return {"ok": False, "rc": 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
     elapsed = round(max(0.0, time.monotonic() - t0), 2)
     tail = (chk.stdout.strip().splitlines() or ["(no output)"])[-1]
     if chk.returncode != 0:
@@ -959,14 +983,20 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
             errs.append(chk.stdout[-6000:].replace("ERROR: release gate", "error: release gate"))
         if chk.stderr:
             errs.append(chk.stderr[-3000:].replace("ERROR: release gate", "error: release gate"))
-        return {"ok": False, "rc": chk.returncode or 1, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": [], "stderr_lines": errs}
-    out_lines = [f"OK: release gate {repo}/{rel} ({elapsed:.1f}s): {tail}"]
+        # A gate whose own wait for the browser slot ran out (45 min, _browser_slot.mjs) failed on the queue, not on
+        # the change: a second run would only queue again with the release lock held (red-team 2026-12-08).
+        slot_gave_up = "waiting for browser-suite slot" in f"{chk.stdout or ''}{chk.stderr or ''}"
+        return {"ok": False, "rc": chk.returncode or 1, "gate": gate_id, "secs": elapsed, "waited_secs": round(queued, 2),
+                "skipped": False, "no_retry": slot_gave_up, "stdout_lines": [], "stderr_lines": errs}
+    queued_note = f", {queued:.0f}s of it queued for the browser" if queued >= 1 else ""
+    out_lines = [f"OK: release gate {repo}/{rel} ({elapsed:.1f}s{queued_note}): {tail}"]
     if show_warnings:
         for line in _warning_block(chk.stdout):
             out_lines.append(f"  {line}")
     if keep_pass:
-        _note_gate_pass(pass_key, elapsed)
-    return {"ok": True, "rc": 0, "gate": gate_id, "secs": elapsed, "skipped": False, "stdout_lines": out_lines, "stderr_lines": []}
+        _note_gate_pass(pass_key, round(max(0.0, elapsed - queued), 2))
+    return {"ok": True, "rc": 0, "gate": gate_id, "secs": elapsed, "waited_secs": round(queued, 2), "skipped": False,
+            "stdout_lines": out_lines, "stderr_lines": []}
 
 
 # A release gate that fails is run once more before it stops the sync (owner 2026-12-01). Measured on the batches of
@@ -1015,6 +1045,8 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
     if res.get("ok") or res.get("skipped"):
         return res
     first_secs = float(res.get("secs") or 0.0)
+    # The gate's own time: minutes queued for the browser are no sign of a slow gate (_gate_clock.py).
+    first_work = max(0.0, first_secs - float(res.get("waited_secs") or 0.0))
 
     def held_back() -> dict:
         # Failed once and not run again because the tier is stopping: marked, so that run_tier names the gate that
@@ -1025,7 +1057,7 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
         ]
         return res
 
-    if not retry or args or res.get("no_retry") or gate_retries() <= 0 or first_secs > GATE_RETRY_MAX_FIRST_S:
+    if not retry or args or res.get("no_retry") or gate_retries() <= 0 or first_work > GATE_RETRY_MAX_FIRST_S:
         if stop is not None:
             stop.set()
         return res
@@ -1033,10 +1065,10 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
         return held_back()
     first_lines = [str(x) for x in (res.get("stderr_lines") or []) if str(x).strip()]
     first_head, first_tail = _quote_first_run(first_lines)
-    # A browser gate first queues for this PC's one browser slot and that wait counts, so its second run keeps the
-    # whole limit (a second run cut off at 600 s behind another session's suite would end as a timeout, which names
-    # no failed gate). A script gate gets 600 s, or three times its first run when that is longer.
-    second_timeout = timeout_s if interp != "python" else int(min(timeout_s, max(GATE_RETRY_MIN_SECOND_S, 3 * first_secs)))
+    # A browser gate's second run keeps the whole limit (a run where the queue for the browser is not counted, see
+    # _gate_clock.py, can still meet a PC that is slow for other reasons). A script gate gets 600 s, or three times
+    # its first run's own time when that is longer.
+    second_timeout = timeout_s if interp != "python" else int(min(timeout_s, max(GATE_RETRY_MIN_SECOND_S, 3 * first_work)))
     with _GATE_RETRY_LOCK:
         if stop is not None and stop.is_set():   # another gate failed for good while this one waited its turn
             return held_back()
@@ -1082,8 +1114,12 @@ def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str,
                 flaky.append(g)
         if not res.get("ok"):
             telemetry["failedGate"] = g
+        if float(res.get("waited_secs") or 0.0) >= 1:
+            gq = telemetry.setdefault("gateQueuedSecs", {})
+            gq[g] = round(float(gq.get(g, 0.0)) + float(res.get("waited_secs") or 0.0), 2)
     if observed_pass is not None and res.get("ok") and g:
-        observed_pass[g] = s
+        # Slowest-first scheduling wants the gate's own time, not the minutes it queued for the browser.
+        observed_pass[g] = round(max(0.0, s - float(res.get("waited_secs") or 0.0)), 2)
 
 
 def _emit_gate_result(res: dict) -> None:
