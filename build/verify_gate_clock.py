@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -456,6 +457,60 @@ def main() -> int:
         check(u1 >= u0 + 800 and u1 - now13 <= RB.LEADER_SYNC_MAX_MS and gone13 and v1 == v0,
               "13 the leader's sync mark rolls on while the step runs, never further ahead than a slot believes, never past "
               "the step's limit plus the queue cap, and is gone after", f"u0={u0} u1={u1} ahead={u1 - now13:.0f} v0={v0} v1={v1}")
+
+        # 13b. A rewrite Windows refuses (a reader holds the file) still counts as a beat, and leaves no temp file;
+        #      a mark another leader wrote between our read and our rewrite is never replaced (nor removed at the end).
+        real_write, real_read = RB._write_json_atomic_threadsafe, RB._read_json_file
+        os.environ[RB.LEADER_SYNC_MARK_ENV] = str(mark12)
+        RB.LEADER_SYNC_HEARTBEAT_S = 0.2
+        try:
+            with RB._hold_leader_sync_mark(tmp, {"holder": "t", "lockId": "l"}, label="sync", timeout_s=60):
+                w0 = json.loads(mark12.read_text(encoding="utf-8"))["untilMs"]
+                m0 = mark12.stat().st_mtime_ns
+
+                def refused(path, doc):
+                    t = path.with_name(f"{path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+                    t.write_text("{}", encoding="utf-8")
+                    raise PermissionError("the file is open in another process")
+
+                RB._write_json_atomic_threadsafe = refused
+                time.sleep(1.0)
+                m1 = mark12.stat().st_mtime_ns
+                w1 = json.loads(mark12.read_text(encoding="utf-8"))["untilMs"]
+                tmps = [p.name for p in tmp.glob("leader.mark.tmp-*")]
+                RB._write_json_atomic_threadsafe = real_write
+            refused_ok = m1 > m0 and w1 == w0 and tmps == []
+            foreign = {"token": "another-leader", "pid": os.getpid(), "atMs": int(time.time() * 1000),
+                       "untilMs": int(time.time() * 1000) + 60_000}
+            raced = {"n": 0}
+
+            def read_then_race(path):
+                doc = real_read(path)
+                if path == mark12 and doc.get("token") and doc.get("token") != "another-leader" and raced["n"] == 0:
+                    raced["n"] += 1
+                    time.sleep(0.02)
+                    mark12.write_text(json.dumps(foreign), encoding="utf-8")   # another leader writes right after our read
+                return doc
+
+            with RB._hold_leader_sync_mark(tmp, {"holder": "t", "lockId": "l"}, label="sync", timeout_s=60):
+                RB._read_json_file = read_then_race
+                time.sleep(1.0)
+                RB._read_json_file = real_read
+                tok_during = json.loads(mark12.read_text(encoding="utf-8")).get("token")
+            tok_after = json.loads(mark12.read_text(encoding="utf-8")).get("token") if mark12.exists() else None
+        finally:
+            RB._write_json_atomic_threadsafe, RB._read_json_file = real_write, real_read
+            RB.LEADER_SYNC_HEARTBEAT_S = saved_beat
+            mark12.unlink(missing_ok=True)
+            if saved_mark is None:
+                os.environ.pop(RB.LEADER_SYNC_MARK_ENV, None)
+            else:
+                os.environ[RB.LEADER_SYNC_MARK_ENV] = saved_mark
+        check(refused_ok, "13 a rewrite the OS refuses still counts as a beat (the mark's time moves), with no temp file left",
+              f"m0={m0} m1={m1} w0={w0} w1={w1} tmps={tmps}")
+        check(raced["n"] == 1 and tok_during == "another-leader" and tok_after == "another-leader",
+              "13 a mark another leader wrote between our read and our rewrite is never replaced, nor removed when our step ends",
+              f"raced={raced['n']} during={tok_during} after={tok_after}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nverify_gate_clock: {PASS} passed, {FAIL} failed")

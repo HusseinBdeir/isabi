@@ -6517,8 +6517,11 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 _w0 = time.monotonic()
                 _wait_for_leader_sync_clear(say, what=f"preflight {name} ({label})")
                 pf_sync_wait_s += round(max(0.0, time.monotonic() - _w0), 1)
-            if unit["step"] in POWER_STEPS and not _wait_for_ac(say, max_s=PREFLIGHT_BATTERY_WAIT_MIN * 60,
-                                                                what=f"preflight {name} ({label})"):
+            # The browser-free gates were in the sync step, which waits for AC and does not count a failure on
+            # battery: they keep that rule (a gate can time out on a throttled CPU without a browser too).
+            power_unit = unit["step"] in POWER_STEPS or key == BROWSER_FREE_KEY
+            if power_unit and not _wait_for_ac(say, max_s=PREFLIGHT_BATTERY_WAIT_MIN * 60,
+                                               what=f"preflight {name} ({label})"):
                 return "BATTERY", (f"this PC ran on battery for {PREFLIGHT_BATTERY_WAIT_MIN} min before {label}: preflight "
                                    f"stopped there (browser suites time out on battery), nothing failed. Steps passed so "
                                    f"far: {', '.join(ran) or 'none'} (kept for these same trees). Run preflight again on AC.")
@@ -6601,7 +6604,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 unit_env = {**env, SYNC_TELEMETRY_ENV: str(notes_file)}
                 # The browser-free gates passed on these same trees: not run again. The trees are read once more here,
                 # as lead does: a suite since then may have written into them.
-                if bf_passes is not None and _passes_on() and tkey and _trees_key(wt_site, wt_app)[0] == tkey:
+                # Full level only (the scoped sync runs its own short list and keeps its scoped pass).
+                if (bf_passes is not None and level == "full" and _passes_on() and tkey
+                        and _trees_key(wt_site, wt_app)[0] == tkey):
                     unit_env[GATE_PASSES_IN_ENV] = str(bf_passes)
                     sync_handed = True
             t0, tries, rc = time.monotonic(), 1, 0
@@ -6609,7 +6614,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             while True:
                 with _PowerWatch() as pw:
                     rc = _lead_exec(unit, log, unit_env, wt_site)
-                on_bat = pw.seen and unit["step"] in POWER_STEPS
+                on_bat = pw.seen and (unit["step"] in POWER_STEPS or key == BROWSER_FREE_KEY)
                 if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
                     break
                 say(f"[preflight] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
@@ -6617,6 +6622,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             secs = round(time.monotonic() - t0, 1)
             if key == "sync" and bf_passes is not None:
                 bf_passes.unlink(missing_ok=True)
+                bf_passes = None   # a sync run again (after battery) is told of nothing: the file is gone
             uq = round(float(unit.get("_queued_secs") or 0.0), 1)
             if uq >= 1.0:
                 ug = _unit_failed_gate(unit)[0] or key
@@ -6824,7 +6830,7 @@ def _static_units(cwd: Path, app: Path) -> list[dict]:
 # trees, read again), so no gate runs twice.
 BROWSER_FREE_FLAG = "--browser-free-gates"
 BROWSER_FREE_KEY = "static:browser-free-gates"
-BROWSER_FREE_TIMEOUT_S = 1800
+BROWSER_FREE_TIMEOUT_S = 3600   # 600 s a gate, twice, plus a quarantined gate's serial runs: the gate is named first
 BROWSER_FREE_JOBS = "4"   # ISABI_SYNC_JOBS unless the shell sets one: a preflight shares the PC with a leader's sync
 BROWSER_FREE_GATE_TIMEOUT_S = "600"   # each gate's limit there; a gate plus its second run stays under the unit's
 

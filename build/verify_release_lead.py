@@ -2921,6 +2921,28 @@ def main() -> int:  # noqa: PLR0915
             st_bfr, msg_bfr = quiet(RB.preflight, S[0], holder="session 1", summary="bf_red change", app_branch="wt/bf_red")
             check(st_bfr == "FAILED" and bf_fail["n"] == 1 and "main:desktop" not in keys(n_bfr) and "--browser-free-gates" in msg_bfr,
                   f"14f a browser-free gate that fails stops the preflight before any suite, run once (sync_app.py retries each gate itself) [{st_bfr} n={bf_fail['n']} {keys(n_bfr)} {msg_bfr[:160]}]")
+            bat = {"on": False, "n": 0}
+            real_on_bat_bf, real_sleep_bf = RB._on_battery, RB._sleep
+
+            def bf_on_battery(unit, log, env, cwd):
+                if unit["key"] == RB.BROWSER_FREE_KEY:
+                    bat["n"] += 1
+                    if bat["n"] == 1:   # the PC drops to battery while the gates run, and they time out
+                        bat["on"] = True
+                        log.write_text("ERROR: release gate isabi-app/build/verify_typo_hygiene_unit.mjs did not finish\n", encoding="utf-8")
+                        return 1
+                return bf_spy(unit, log, env, cwd)
+
+            RB._lead_exec, RB._on_battery = bf_on_battery, (lambda: bat["on"])
+            RB._sleep = lambda _s: (bat.update(on=False), tick(20))   # back on AC at the next look
+            try:
+                V.feature(apps[0], "wt/bf_bat", {"js/bf_bat.js": "bf_bat\n"})
+                tick()
+                st_bfb, msg_bfb = quiet(RB.preflight, S[0], holder="session 1", summary="bf_bat change", app_branch="wt/bf_bat")
+            finally:
+                RB._on_battery, RB._sleep = real_on_bat_bf, real_sleep_bf
+            check(st_bfb == "PASSED" and bat["n"] == 2,
+                  f"14f a browser-free gate that fails while the PC is on battery is not counted: preflight waits for AC, runs them again and passes [{st_bfb} n={bat['n']} {msg_bfb[:120]}]")
             RB._lead_exec = bf_spy
             bf_ld = join(1, "bf_ld")
             n_bfl = len(calls)
