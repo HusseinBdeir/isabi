@@ -1935,8 +1935,11 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False)
             return f"{eid} no longer waits with these commits (its session joined newer ones, or it left the line)"
         for kind, repo in (("app", app), ("site", cwd)):
             if kind in parts and repo is not None:
+                # The remote alone (never _remote_branch's local-copy check): a session that commits on its branch on
+                # this PC without pushing has not changed what waits in line.
                 try:
-                    now_sha = _remote_branch(repo, parts[kind]["branch"], "isabi-app" if kind == "app" else "isabi")
+                    out = _out(["ls-remote", RL.REMOTE, f"refs/heads/{parts[kind]['branch']}"], repo, check=True, timeout=150)
+                    now_sha = out.split()[0] if out.split() else ""
                 except RL.LockError:
                     now_sha = ""
                 if now_sha != parts[kind]["sha"]:
@@ -1985,13 +1988,29 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False)
                                      "it left the line): the ticket stays on this PC for a join of these same commits.")
     if state == "FAILED":
         # As a failed preflight takes the ticket of a change that waits with these same commits (_void_entry_tickets):
-        # never the owner's --no-ticket, never one in a batch.
+        # never the owner's --no-ticket, never one in the batch being released now (its stamp is the current lock's).
+        lock_known = True
+        try:
+            lock_now_sha, lock_now = RL.read_remote_lock(cwd)
+        except RL.LockError:
+            lock_now_sha, lock_now, lock_known = "", {}, False
+
+        def in_live_batch(x: dict) -> bool:
+            stamp = str((x.get("batch") or {}).get("lockId") or "")
+            if not stamp:
+                return False
+            if not lock_known:
+                return True   # the lock cannot be read: a stamped entry is left alone
+            return bool(lock_now_sha) and stamp == str(lock_now.get("lockId") or "")
+
         def failed_on(x: dict) -> bool:
-            return (mine(x) or free(x) or (same(x) and _has_ticket(x))) and not x.get("batch") \
+            return (mine(x) or free(x) or (same(x) and _has_ticket(x))) and not in_live_batch(x) \
                 and not (isinstance(x.get("ticket"), dict) and x["ticket"].get("waived"))
 
-        write({"ticket": None, "ticketVoid": {"at": RL._iso(RL._now()), "by": by, "pc": me["pc"], "why": _short_why(msg)},
-               "ticketRun": None}, failed_on)
+        put = write({"ticket": None, "ticketVoid": {"at": RL._iso(RL._now()), "by": by, "pc": me["pc"],
+                                                     "why": _short_why(msg)}, "ticketRun": None}, failed_on)
+        if put is None:
+            write({"ticketRun": ended("FAILED", msg)}, mine)   # never left reading "Checking" with no reason
         return state, msg
     write({"ticketRun": None} if state == "NOTHING" else {"ticketRun": ended(state, msg)}, lambda x: mine(x) or free(x))
     return state, msg

@@ -431,7 +431,7 @@ def main() -> int:  # noqa: PLR0915
         RB.preflight = fake_preflight
         try:
             os.environ[RB.TICKETS_ENV] = "off"   # they join the way a session joined before its preflight: no ticket
-            t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 = (join(5, f"t{i}") for i in range(1, 11))
+            t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11 = (join(5, f"t{i}") for i in range(1, 12))
             os.environ[RB.TICKETS_ENV] = "on"
             tick()
             quiet(RB.prioritize, S[5], t1["id"], by="owner (THEO app)")
@@ -574,6 +574,14 @@ def main() -> int:  # noqa: PLR0915
             check(st9 == "ALREADY" and (e9.get("ticket") or {}).get("key") == "session" and not e9.get("ticketRun"),
                   "10 its session joined with its own ticket while the run passed: the session's ticket stays")
             during[0] = None
+
+            tick()   # a batch that took it and is over left its stamp (crashed before done)
+            RB._set_fields(S[0], t11["id"], {"batch": {"lockId": "lock-of-a-batch-that-is-over", "holder": "crashed", "version": "19.6.1"}})
+            outcome[0] = "FAILED"
+            (st11, _m), _o = said(RB.ticket_entry, S[0], t11["id"], by="owner")
+            e11 = V.entry(S[0], t11["id"])
+            check(st11 == "FAILED" and "main:boot failed" in str((e11.get("ticketVoid") or {}).get("why")) and not e11.get("ticketRun"),
+                  "10 a stamp left by a batch that is over does not stop a failed run's result from being written")
 
             # The beat, and two runs at once. The beat thread and the checks both use the line's git store here, so
             # they take turns (the real line is a Cloudflare room: no shared files).
