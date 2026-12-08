@@ -1914,37 +1914,86 @@ def ticket_entry(cwd: Path, entry_id: str, *, by: str = "", quiet: bool = False)
         stop.set()
         beater.join(timeout=5)
 
-    fields: dict
+    def write(fields: dict, only_if) -> dict | None:
+        """One result on the entry; a fault of the line is said, never raised (the run's mark then stops counting
+        within TICKET_RUN_LIVE_S, and the ticket file stays on this PC for a join of these commits)."""
+        try:
+            return _set_fields(cwd, eid, fields, only_if=only_if, tries=6)
+        except (RL.LockError, OSError) as exc:
+            say(f"NOTE: the result could not be written on {eid} ({str(exc)[:160]}); its run stops counting within "
+                f"{TICKET_RUN_LIVE_S // 60} minutes.")
+            return None
+
+    def gone_or_moved() -> str:
+        """Why this run's result is not this change's any more ('' when it still is): the entry left the line or
+        waits with other commits, or the branch moved while it ran (so the preflight may have checked other commits)."""
+        try:
+            cur = _find(read_line(cwd), eid)
+        except RL.LockError:
+            cur = e
+        if cur is None or not same(cur):
+            return f"{eid} no longer waits with these commits (its session joined newer ones, or it left the line)"
+        for kind, repo in (("app", app), ("site", cwd)):
+            if kind in parts and repo is not None:
+                try:
+                    now_sha = _remote_branch(repo, parts[kind]["branch"], "isabi-app" if kind == "app" else "isabi")
+                except RL.LockError:
+                    now_sha = ""
+                if now_sha != parts[kind]["sha"]:
+                    return (f"its branch {parts[kind]['branch']} moved while it was being checked ({parts[kind]['sha'][:7]} waits "
+                            f"in line, the branch is at {now_sha[:7] or '?'}): its session joins the newer commits itself")
+        return ""
+
+    if state in ("PASSED", "FAILED"):
+        # A result counts for the change in line only if the commits it checked are still the ones that wait: the
+        # preflight reads the branch by name, so a push during the run may have been what it checked.
+        why_not = gone_or_moved()
+        if why_not:
+            write({"ticketRun": ended("REFUSED", why_not)}, lambda x: mine(x))
+            say(f"MOVED: {why_not}; nothing is written on it from this run.")
+            return "MOVED", f"{msg} But {why_not}: nothing from this run is written on the change."
     if state == "PASSED":
         try:
             ticket = _ticket_for_join(cwd, parts, gates, "")
+            t_at, started = RL._parse_iso(str((ticket or {}).get("at") or "")), RL._parse_iso(me["at"])
+            if ticket is not None and (t_at is None or started is None or t_at < started):
+                raise BatchError("the ticket on record is older than this run (another preflight wrote it)")
         except RL.LockError as exc:
             state, msg = "ERROR", f"the preflight passed, but its ticket does not count for the change in line: {exc}"
         else:
-            put = (_set_fields(cwd, eid, {"ticket": ticket, "ticketVoid": None, "ticketRun": None}, only_if=same)
-                   if ticket is not None else None)
-            if put is not None:
-                say(f"TICKET: {eid} carries its entry ticket now: the line leads it like any change that has one.")
-                return "PASSED", f"{msg} The ticket is on {eid} in the line now."
             if ticket is None:
                 state, msg = "ERROR", "entry tickets are off on this PC, so there is no ticket to put on the change."
             else:
-                with contextlib.suppress(RL.LockError, OSError):
-                    _set_fields(cwd, eid, {"ticketRun": None}, only_if=mine, tries=2)
-                return "MOVED", (f"{msg} But {eid} no longer waits with these commits (its session joined newer ones, or it "
-                                 "left the line): the ticket stays on this PC for a join of these same commits.")
+                put = write({"ticket": ticket, "ticketVoid": None, "ticketRun": None},
+                            lambda x: same(x) and not _has_ticket(x))
+                if put is not None:
+                    say(f"TICKET: {eid} carries its entry ticket now: the line leads it like any change that has one.")
+                    return "PASSED", f"{msg} The ticket is on {eid} in the line now."
+                try:
+                    cur = _find(read_line(cwd), eid)
+                except RL.LockError:
+                    cur = None
+                if cur is not None and same(cur) and _has_ticket(cur):
+                    write({"ticketRun": None}, mine)   # its session's own join put its ticket on meanwhile: that one stays
+                    return "ALREADY", f"{msg} Its session's own ticket was put on {eid} meanwhile; that one stays."
+                if cur is not None and same(cur):
+                    state, msg = "ERROR", (f"the preflight passed, but its ticket could not be written on {eid} (the line kept "
+                                           "changing, or could not be reached); the ticket file stays on this PC")
+                else:
+                    write({"ticketRun": None}, mine)
+                    return "MOVED", (f"{msg} But {eid} no longer waits with these commits (its session joined newer ones, or "
+                                     "it left the line): the ticket stays on this PC for a join of these same commits.")
     if state == "FAILED":
-        fields = {"ticketVoid": {"at": RL._iso(RL._now()), "by": by, "pc": me["pc"], "why": _short_why(msg)},
-                  "ticketRun": None}
-    elif state == "NOTHING":
-        fields = {"ticketRun": None}
-    else:
-        fields = {"ticketRun": ended(state, msg)}
-    try:
-        _set_fields(cwd, eid, fields, only_if=lambda x: mine(x) or free(x), tries=4)
-    except (RL.LockError, OSError) as exc:
-        say(f"NOTE: the result could not be written on {eid} ({str(exc)[:160]}); its run stops counting within "
-            f"{TICKET_RUN_LIVE_S // 60} minutes.")
+        # As a failed preflight takes the ticket of a change that waits with these same commits (_void_entry_tickets):
+        # never the owner's --no-ticket, never one in a batch.
+        def failed_on(x: dict) -> bool:
+            return (mine(x) or free(x) or (same(x) and _has_ticket(x))) and not x.get("batch") \
+                and not (isinstance(x.get("ticket"), dict) and x["ticket"].get("waived"))
+
+        write({"ticket": None, "ticketVoid": {"at": RL._iso(RL._now()), "by": by, "pc": me["pc"], "why": _short_why(msg)},
+               "ticketRun": None}, failed_on)
+        return state, msg
+    write({"ticketRun": None} if state == "NOTHING" else {"ticketRun": ended(state, msg)}, lambda x: mine(x) or free(x))
     return state, msg
 
 

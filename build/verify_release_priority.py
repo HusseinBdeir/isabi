@@ -25,6 +25,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -395,14 +396,15 @@ def main() -> int:  # noqa: PLR0915
         calls: list[dict] = []
         seen_run: list[dict] = []
         outcome = ["PASSED"]
+        during: list = [None]   # what happens while the stand-in preflight runs (a push, a join, another PC)
 
-        def write_ticket(site: pathlib.Path, branch: str, gates_: list[str], holder: str) -> None:
+        def write_ticket(site: pathlib.Path, branch: str, gates_: list[str], holder: str, key: str = "test") -> None:
             """What a passing preflight leaves on this PC for these commits."""
             app = site.parent / "isabi-app"
             git(site, "fetch", "-q", "origin")
             sha = RB._remote_branch(app, branch, "isabi-app")
             RB._write_json_atomic(RB._ticket_path({"app": {"branch": branch, "sha": sha}}), {
-                "v": RB.STORE_V, "app": sha, "site": "", "mainShell": "", "key": "test", "trees": {}, "units": ["main"],
+                "v": RB.STORE_V, "app": sha, "site": "", "mainShell": "", "key": key, "trees": {}, "units": ["main"],
                 "main": {"app": git(app, "rev-parse", "origin/main"), "site": git(site, "rev-parse", "origin/main")},
                 "level": "full", "gates": list(gates_), "at": RL._iso(RL._now()), "by": holder, "pc": "test"})
 
@@ -414,6 +416,8 @@ def main() -> int:  # noqa: PLR0915
                         and x.get("state") == "waiting"), {})
             run = RB._ticket_run(cur) or {}
             seen_run.append({**run, "live": RB._ticket_run_live(run)})
+            if during[0] is not None:
+                during[0](cwd, app_branch)
             if outcome[0] == "PASSED":
                 write_ticket(cwd, app_branch, list(gates), holder)
                 return "PASSED", "main plus this change passed 2 steps (full); the entry ticket is written."
@@ -427,7 +431,7 @@ def main() -> int:  # noqa: PLR0915
         RB.preflight = fake_preflight
         try:
             os.environ[RB.TICKETS_ENV] = "off"   # they join the way a session joined before its preflight: no ticket
-            t1, t2, t3, t4, t5 = (join(5, f"t{i}") for i in range(1, 6))
+            t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 = (join(5, f"t{i}") for i in range(1, 11))
             os.environ[RB.TICKETS_ENV] = "on"
             tick()
             quiet(RB.prioritize, S[5], t1["id"], by="owner (THEO app)")
@@ -512,6 +516,125 @@ def main() -> int:  # noqa: PLR0915
             e5 = V.entry(S[0], t5["id"])
             check(RB._has_ticket(e5) and not e5.get("ticketRun"),
                   "10 its session's own join with a ticket still works, and clears a finished run's mark")
+
+            # ---- what happens while a run is out (red-team round 1): the run's result counts only for the commits
+            # that still wait, its beat never writes over another run, and two taps never run twice.
+            def by_branch(branch: str) -> dict:
+                return next((x for x in RB.read_line(S[0]) if (x.get("app") or {}).get("branch") == branch
+                             and x.get("state") == "waiting"), {})
+
+            def push_and_rejoin(_cwd, branch):   # its session pushes newer commits and joins them
+                V.feature(apps[4], branch, {f"js/{branch[3:]}.js": f"{branch}, newer\n"})
+                os.environ[RB.TICKETS_ENV] = "off"
+                try:
+                    quiet(RB.join, S[4], holder="session 5", summary=f"{branch[3:]} change", app_branch=branch)
+                finally:
+                    os.environ[RB.TICKETS_ENV] = "on"
+
+            tick()
+            outcome[0], during[0] = "PASSED", push_and_rejoin
+            (st6, _m), _o = said(RB.ticket_entry, S[0], t6["id"], by="owner")
+            e6 = by_branch("wt/t6")
+            check(st6 == "MOVED" and not V.entry(S[0], t6["id"]) and e6 and e6["id"] != t6["id"]
+                  and not RB._has_ticket(e6) and not e6.get("ticketRun"),
+                  "10 newer commits joined while it ran: nothing from the run is written, the new entry has no ticket")
+
+            # The commits in line passed an earlier preflight on this PC, a later one failed (the entry says so), and its
+            # session pushes newer commits while the owner's run checks the branch: the old ticket file never comes back.
+            tick()
+            write_ticket(S[4], "wt/t7", [], "session 5")
+            tick()
+            void7 = {"at": RL._iso(RL._now()), "by": "session 5", "pc": "x", "why": "main:boot failed"}
+            RB._set_fields(S[0], t7["id"], {"ticketVoid": void7})
+            tick()
+            during[0] = lambda _cwd, branch: V.feature(apps[4], branch, {"js/t7.js": "t7, pushed mid-run\n"})
+            (st7, _m), _o = said(RB.ticket_entry, S[0], t7["id"], by="owner")
+            e7 = V.entry(S[0], t7["id"])
+            r7 = RB._ticket_run(e7) or {}
+            check(st7 == "MOVED" and not RB._has_ticket(e7) and e7.get("ticketVoid") == void7
+                  and r7.get("state") == "REFUSED" and "moved while it was being checked" in str(r7.get("why")),
+                  "10 a push while it runs: the check may have been of other commits, so no ticket and no void is written")
+
+            def join_own_ticket(_cwd, branch):   # its session's own preflight passed and it joins with that ticket
+                write_ticket(S[4], branch, [], "session 5", key="session")
+                quiet(RB.join, S[4], holder="session 5", summary=f"{branch[3:]} change", app_branch=branch)
+
+            tick()
+            outcome[0], during[0] = "FAILED", join_own_ticket
+            (st8, _m), _o = said(RB.ticket_entry, S[0], t8["id"], by="owner")
+            e8 = V.entry(S[0], t8["id"])
+            check(st8 == "FAILED" and not RB._has_ticket(e8) and "main:boot failed" in str((e8.get("ticketVoid") or {}).get("why"))
+                  and not e8.get("ticketRun"),
+                  "10 its session joined with a ticket while the run failed on the same commits: the ticket is void, as a "
+                  "failed preflight makes it")
+            tick()
+            outcome[0] = "PASSED"
+            (st9, _m), _o = said(RB.ticket_entry, S[0], t9["id"], by="owner")
+            e9 = V.entry(S[0], t9["id"])
+            check(st9 == "ALREADY" and (e9.get("ticket") or {}).get("key") == "session" and not e9.get("ticketRun"),
+                  "10 its session joined with its own ticket while the run passed: the session's ticket stays")
+            during[0] = None
+
+            # The beat, and two runs at once. The beat thread and the checks both use the line's git store here, so
+            # they take turns (the real line is a Cloudflare room: no shared files).
+            turn = threading.RLock()
+            real_set, real_read = RB._set_fields, RB.read_line
+
+            def set_in_turn(*a, **k):
+                with turn:
+                    return real_set(*a, **k)
+
+            def read_in_turn(*a, **k):
+                with turn:
+                    return real_read(*a, **k)
+
+            real_beat = RB.TICKET_RUN_BEAT_S
+            RB._set_fields, RB.read_line = set_in_turn, read_in_turn
+            try:
+                RB.TICKET_RUN_BEAT_S = 0.05
+                beats: dict = {}
+
+                def watch_beat(cwd, _branch):
+                    first = RB._ticket_run(V.entry(S[0], t10["id"])) or {}
+                    t_end = time.time() + 5
+                    while time.time() < t_end and not (RB._ticket_run(V.entry(S[0], t10["id"])) or {}).get("beat"):
+                        time.sleep(0.05)
+                    beat = RB._ticket_run(V.entry(S[0], t10["id"])) or {}
+                    beats["same"] = bool(beat.get("beat")) and all(beat.get(k) == first.get(k) for k in ("at", "pc", "pid"))
+                    RB._set_fields(cwd, t10["id"], {"ticketRun": {**other, "at": RL._iso(RL._now())}})  # another PC takes over
+                    time.sleep(0.4)
+                    beats["kept"] = (RB._ticket_run(V.entry(S[0], t10["id"])) or {}).get("pc") == "OTHER-PC"
+
+                tick()
+                outcome[0], during[0] = "FAILED", watch_beat
+                (st10, _m), _o = said(RB.ticket_entry, S[0], t10["id"], by="owner")
+                e10 = V.entry(S[0], t10["id"])
+                check(beats.get("same") is True, "10 a run that is out beats on its own mark (same start, PC and process)")
+                check(beats.get("kept") is True and (RB._ticket_run(e10) or {}).get("pc") == "OTHER-PC"
+                      and not e10.get("ticketVoid"),
+                      "10 its beat and its result never write over another PC's run of the change")
+                RB.TICKET_RUN_BEAT_S = real_beat
+                during[0] = None
+                RB._set_fields(S[0], t10["id"], {"ticketRun": None})
+
+                gate_in, gate_out = threading.Event(), threading.Event()
+                during[0] = lambda _cwd, _branch: (gate_in.set(), gate_out.wait(20))
+                outcome[0] = "FAILED"
+                first_run: dict = {}
+                runner = threading.Thread(target=lambda: first_run.update(res=said(RB.ticket_entry, S[0], t10["id"], by="owner")))
+                n_calls = len(calls)
+                runner.start()
+                gate_in.wait(20)
+                err_two = raises(RB.ticket_entry, S[1], t10["id"], by="owner (phone)")[1]
+                gate_out.set()
+                runner.join(30)
+                check("being checked already" in err_two and len(calls) == n_calls + 1
+                      and (first_run.get("res") or (("",),))[0][0] == "FAILED",
+                      "10 two taps at once (here two worktrees of one PC): the change is checked once, the second is refused")
+            finally:
+                RB._set_fields, RB.read_line = real_set, real_read
+                RB.TICKET_RUN_BEAT_S = real_beat
+                during[0] = None
             src = (BUILD / "release_batch.py").read_text(encoding="utf-8")
             check('tk = sub.add_parser("ticket"' in src and 'elif args.cmd == "ticket":' in src
                   and RB.TICKET_RUN_STARTED == "TICKET-RUN: started",
