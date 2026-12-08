@@ -244,7 +244,8 @@ def plan_cases(tmp: pathlib.Path) -> None:
     foreign: list[str] = []
     for fname in after_commit:
         src_f = BUILD / fname
-        if not src_f.is_file():
+        if not src_f.is_file():   # renamed or gone: the list above must follow, a tool not read is not a tool checked
+            foreign.append(f"{fname}: missing")
             continue
         # A check by its prefix, or a helper module (_*.mjs); functions/_middleware.js and _worker.js are neither.
         for m in _re.finditer(r"\b(?:(?:verify|audit|check)_[A-Za-z0-9_]+\.(?:mjs|cjs|js|py)|_[A-Za-z0-9_]+\.(?:mjs|cjs))\b",
@@ -458,6 +459,16 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
               and "lead --from deploy" in msg and "isabi main is never merged" in msg and "merged into the batch" not in out,
               "5 a check pushed to isabi main after the batch went live: never merged, the isabi push is not tried, and the "
               "message says the batch is live")
+        res5 = tmp / "res5.json"
+        os.environ[RB.LEAD_RESULT_ENV] = str(res5)
+        state, msg, out, ks = lead(from_step="deploy")   # the deploy step, with a deploy recorded and isabi not merged yet
+        os.environ.pop(RB.LEAD_RESULT_ENV, None)
+        r5 = json.loads(res5.read_text(encoding="utf-8"))
+        check(state == "FAILED" and ks == [] and "stopped before" in msg and "is live and not on main: do not abort" in msg
+              and "lead --from deploy" in msg and "isabi main is never merged" in msg and r5.get("main_moved") is True
+              and r5.get("step") == "deploy" and bool(RL.last_deploy(RL.read_remote_lock(S)[1])),
+              "5 the deploy step with a deploy recorded and an isabi that moved: the deploy command (it would be refused) "
+              "is not run, and the advice is to merge first")
         git(D, "merge", "-q", "--no-edit", "origin/main")   # what the message asks for, by hand
         state, msg, out, ks = lead(from_step="deploy")
         _a, site_tip = mains()
