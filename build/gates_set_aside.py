@@ -39,6 +39,7 @@ MAY_SET_ASIDE = frozenset({
     "isabi-app/build/verify_insp_return_and_compound_nav.mjs",  # Back to Inspector pill, hub filter jumps
     "isabi-app/build/verify_multi_slip_stepper.mjs",          # multi-slip 1-of-N stepper
     "isabi-app/build/verify_gate_theme_switch.py",            # how other gates switch to Dark
+    "isabi-app/build/verify_toggle_groups.mjs",               # toggle trays and toolbar rows (owner 2026-12-08)
 })
 
 
