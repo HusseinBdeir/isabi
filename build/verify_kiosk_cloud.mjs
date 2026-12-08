@@ -1605,5 +1605,105 @@ console.log('Phase 2: pos_catalog_sync floorTables/qrToken & pos_floor_sync room
     { xfer: sXfer.json.tables, part: sPartClose.json.tables['FLR-LAU-C02'], full: sFullClose.json.tables['FLR-LAU-C02'] });
 }
 
+console.log('Phase 3: course firing, KDS bump, set_86 & UTF-8 KDS catalog labels');
+{
+  const nowP3 = new Date().toISOString();
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_menu', 'MNU-LAU-BASS', 'La Una', nowP3, JSON.stringify({
+    id: 'MNU-LAU-BASS', sku: 'LAU-SEABASS', company: 'La Una', item: 'Grilled Sea Bass',
+    item_ar: 'قاروص مشوي', item_fr: 'Bar grille', ticket: 'Grilled Sea Bass',
+    category: 'Mains & Grill', outlet: 'Main Dining', price_ttc: 34, vat_rate: 0.11,
+    stock_mode: 'recipe_bom', recipe_cost: 9.5, prep_station: 'Kitchen',
+    station_output: 'both', default_course: 'Course 2', sla_min: 18,
+  }));
+  const catP3 = await call({ op: 'pos_catalog_sync', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const bassItem = (catP3.json.items || []).find(i => i.sku === 'LAU-SEABASS');
+  d1.db.prepare(
+    "UPDATE industry_custom_rows SET payload_json = ?, rev = 2 WHERE bucket = 'hsp_menu' AND row_id = 'MNU-LAU-BASS'"
+  ).run(JSON.stringify({
+    id: 'MNU-LAU-BASS', sku: 'LAU-SEABASS', company: 'La Una', item: 'Grilled Sea Bass',
+    item_ar: 'سمك قاروص', item_fr: 'Bar grille', ticket: 'Grilled Sea Bass',
+    category: 'Mains & Grill', outlet: 'Main Dining', price_ttc: 34, vat_rate: 0.11,
+    stock_mode: 'recipe_bom', recipe_cost: 9.5, prep_station: 'Kitchen',
+    station_output: 'both', default_course: 'Course 2', sla_min: 18,
+  }));
+  const catP3Updated = await call({ op: 'pos_catalog_sync', site: 'LAUNA', rev: catP3.json.rev }, { key: KEY_TILL_ONLY });
+  const bassUpdated = (catP3Updated.json.items || []).find(i => i.sku === 'LAU-SEABASS');
+  ok('pos_catalog_sync preserves UTF-8 KDS nameAr/nameFr, defaultCourse/slaMin, ASCII ticket, and rev-busts on KDS label edits',
+    catP3.status === 200 && bassItem && bassItem.nameAr === 'قاروص مشوي' && bassItem.nameFr === 'Bar grille'
+    && bassItem.defaultCourse === 'Course 2' && bassItem.slaMin === 18
+    && /^[\x20-\x7E]+$/.test(bassItem.ticket || '') && /^[\x20-\x7E]+$/.test(bassItem.name || '')
+    && catP3Updated.status === 200 && catP3Updated.json.unchanged === false && bassUpdated && bassUpdated.nameAr === 'سمك قاروص',
+    { bassItem, rev1: catP3.json.rev, rev2: catP3Updated.json.rev, bassUpdated });
+
+  const sP3Hold = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [
+      { opId: 'p3-open-1', type: 'open_table', tableId: 'FLR-LAU-C01', covers: 4, waiterName: 'Captain P3' },
+      {
+        opId: 'p3-line-1', type: 'upsert_line', tableId: 'FLR-LAU-C01',
+        line: {
+          lineId: 'ln-p3-1', sku: 'LAU-SEABASS', name: 'Grilled Sea Bass',
+          basePrice: 34, mods: [{ name: 'Medium Rare', price: 0 }, { name: 'Truffle Fries', price: 4 }],
+          modsIncluded: true, price: 38, qty: 2, prepStation: 'Hot Kitchen', stationOutput: 'both',
+          course: 'Course 2', prepState: 'held', hold: true, seat: 1, note: 'NO NUTS', rev: 1,
+        },
+      },
+      { opId: 'p3-86-on', type: 'set_86', sku: 'LAU-BURRATA', soldOut: true, actorName: 'Chef' },
+    ],
+  }, { key: KEY_TILL_ONLY });
+  const sP3FireBump = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [
+      { opId: 'p3-fire-1', type: 'fire_course', tableId: 'FLR-LAU-C01', course: 'Course 2', actorName: 'Captain P3' },
+      { opId: 'p3-bump-1', type: 'kds_bump', tableId: 'FLR-LAU-C01', station: 'Kitchen', targetState: 'ready', actorName: 'Chef' },
+    ],
+  }, { key: KEY_TILL_ONLY });
+  const sP3ServeGuard = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [
+      { opId: 'p3-mix-bar', type: 'upsert_line', tableId: 'FLR-LAU-C01', line: { lineId: 'ln-p3-bar-1', sku: 'BAR-ESPRESSO', name: 'Espresso', price: 6, qty: 1, prepStation: 'Bar', stationOutput: 'both', course: 'Drinks', prepState: 'ready', rev: 1 } },
+      { opId: 'p3-mix-kit', type: 'upsert_line', tableId: 'FLR-LAU-C01', line: { lineId: 'ln-p3-kit-1', sku: 'LAU-KNEFEH', name: 'Warm Knefeh', price: 14, qty: 1, prepStation: 'Kitchen', stationOutput: 'both', course: 'Dessert', prepState: 'fired', rev: 1 } },
+      { opId: 'p3-serve-all', type: 'kds_bump', tableId: 'FLR-LAU-C01', station: 'ALL', targetState: 'served', actorName: 'Waiter' },
+    ],
+  }, { key: KEY_TILL_ONLY });
+  const barServedLn = (sP3ServeGuard.json?.state?.tables?.['FLR-LAU-C01']?.lines || []).find(l => l.lineId === 'ln-p3-bar-1');
+  const kitStillFiredLn = (sP3ServeGuard.json?.state?.tables?.['FLR-LAU-C01']?.lines || []).find(l => l.lineId === 'ln-p3-kit-1');
+  const sP3RecallVoid = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [
+      { opId: 'p3-recall-1', type: 'kds_bump', tableId: 'FLR-LAU-C01', station: 'Kitchen', targetState: 'fired', actorName: 'Chef' },
+      { opId: 'p3-void-1', type: 'void_line', tableId: 'FLR-LAU-C01', lineId: 'ln-p3-1', voidReason: 'wasted', actorName: 'Supervisor' },
+      { opId: 'p3-void-2', type: 'void_line', tableId: 'FLR-LAU-C01', lineId: 'ln-p3-kit-1', voidReason: 'unmade', actorName: 'Supervisor' },
+    ],
+  }, { key: KEY_TILL_ONLY });
+  const heldLn = sP3Hold.json?.state?.tables?.['FLR-LAU-C01']?.lines?.[0];
+  const firedReadyLn = sP3FireBump.json?.state?.tables?.['FLR-LAU-C01']?.lines?.[0];
+  const voidedLn = (sP3RecallVoid.json?.state?.tables?.['FLR-LAU-C01']?.lines || []).find(l => l.lineId === 'ln-p3-1');
+  const sP3Close = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [
+      { opId: 'p3-close-c01', type: 'close_table', tableId: 'FLR-LAU-C01', closedLineIds: ['ln-p3-bar-1'], actorName: 'Supervisor' },
+    ],
+  }, { key: KEY_TILL_ONLY });
+  ok('pos_floor_sync handles modsIncluded without double counting ($76), fire_course, kds_bump (ready+recall+served-only guard), voidReason & set_86',
+    sP3Hold.status === 200 && sP3Hold.json.state.tables['FLR-LAU-C01'].subtotalUsd === 76
+    && heldLn && heldLn.prepState === 'held' && heldLn.prepStation === 'Kitchen'
+    && sP3Hold.json.state.soldOutSkus['LAU-BURRATA']?.soldOut === true
+    && firedReadyLn && firedReadyLn.prepState === 'ready' && Boolean(firedReadyLn.firedAt) && Boolean(firedReadyLn.readyAt)
+    && barServedLn && barServedLn.prepState === 'served'
+    && kitStillFiredLn && kitStillFiredLn.prepState === 'fired'
+    && voidedLn && voidedLn.voided === true && voidedLn.voidReason === 'wasted' && voidedLn.wasFired === true
+    && sP3Close.json.state.tables['FLR-LAU-C01'].status === 'available'
+    && sP3Close.json.state.tables['FLR-LAU-C01'].subtotalUsd === 0,
+    { heldLn, firedReadyLn, barServedLn, kitStillFiredLn, voidedLn, closed: sP3Close.json?.state?.tables?.['FLR-LAU-C01'], soldOut: sP3Hold.json?.state?.soldOutSkus });
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

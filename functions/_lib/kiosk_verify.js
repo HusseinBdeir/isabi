@@ -790,6 +790,7 @@ async function resolveFloorQrToken(company, codeOrId, rawToken) {
 }
 
 function clampNum(v, min, max, fallback) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return fallback;
   const n = Number(v);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
@@ -833,6 +834,28 @@ function resolvePosMenuVatRate(category, rawVat) {
   return 11;
 }
 
+function normalizePosPrepStation(rawStation, category = '', hint = '') {
+  const s = asciiPosText(rawStation, 48);
+  const c = asciiPosText(category, 60);
+  const h = asciiPosText(hint, 80);
+  const src = s || c || h;
+  if (/^none$/i.test(s)) return 'None';
+  if (/gate|admission|entrance|no\s*prep|chair|valet/i.test(src)) return 'Gate';
+  if (/shisha|hookah|argileh/i.test(src)) return 'Shisha';
+  if (/bar|cocktail|beverage|drink|coffee|latte|tea|soda|drk-|juice|wine|spirit/i.test(src)) return 'Bar';
+  return 'Kitchen';
+}
+
+function normalizePosCourse(rawCourse, prepStation = '') {
+  const c = asciiPosText(rawCourse, 24).toLowerCase();
+  if (c === 'drinks' || c === 'drink' || c === 'beverage') return 'Drinks';
+  if (c === 'course 1' || c === 'c1') return 'Course 1';
+  if (c === 'course 2' || c === 'c2') return 'Course 2';
+  if (c === 'dessert' || c === 'desserts') return 'Dessert';
+  const st = normalizePosPrepStation(prepStation, '');
+  return (st === 'Bar' || st === 'Shisha' || st === 'Gate') ? 'Drinks' : 'Course 1';
+}
+
 function resolvePosPrepStation(category, rawStation) {
   const st = asciiPosText(rawStation, 48);
   if (st) return st;
@@ -848,7 +871,7 @@ function resolvePosPrepStation(category, rawStation) {
 function resolvePosStationOutput(prepStation, rawOutput) {
   const out = String(rawOutput || '').trim().toLowerCase();
   if (out === 'both' || out === 'kds_only' || out === 'printer_only' || out === 'gate_ticket') return out;
-  if (/gate\s*\/\s*no\s*prep/i.test(String(prepStation || ''))) return 'gate_ticket';
+  if (/gate\s*\/\s*no\s*prep/i.test(String(prepStation || '')) || /^gate$/i.test(String(prepStation || '').trim())) return 'gate_ticket';
   return 'both';
 }
 
@@ -910,11 +933,15 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
       modifiers.push({
         id: String(obj.id || r.row_id || ''),
         name: asciiPosText(obj.name || 'Modifier Group', 60),
+        nameAr: cleanText(obj.name_ar || '', 80),
+        nameFr: cleanText(obj.name_fr || '', 80),
         required: Boolean(obj.required),
         minSel: Math.max(0, Math.min(20, Math.round(Number(obj.min_sel != null ? obj.min_sel : (obj.required ? 1 : 0)) || 0))),
         maxSel: Math.max(1, Math.min(30, Math.round(Number(obj.max_sel != null ? obj.max_sel : 5) || 5))),
         options: Array.isArray(obj.options) ? obj.options.slice(0, 40).map(o => ({
           name: asciiPosText(o && o.name, 50),
+          nameAr: cleanText(o && o.name_ar || '', 80),
+          nameFr: cleanText(o && o.name_fr || '', 80),
           price: round2(Number((o && (o.price_usd != null ? o.price_usd : o.price)) || 0)),
           stockSku: asciiPosText(o && o.stock_sku, 40),
         })).filter(o => o.name) : [],
@@ -958,7 +985,11 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
     const outlet = asciiPosText(obj.outlet || (/entrance|admission|gate/i.test(category) ? 'Gate Desk' : 'All Outlets'), 60);
     if (outlet && outlet !== 'All Outlets') outletSet.add(outlet);
     const prepStation = resolvePosPrepStation(category, obj.prep_station);
+    const canonStation = normalizePosPrepStation(prepStation, category);
     const stationOutput = resolvePosStationOutput(prepStation, obj.station_output);
+    const defaultCourse = normalizePosCourse(obj.default_course, prepStation);
+    const defSla = canonStation === 'Bar' ? 8 : (canonStation === 'Shisha' ? 10 : 15);
+    const slaMin = Math.round(clampNum(obj.sla_min, 1, 120, defSla));
     const stockMode = (obj.stock_mode === 'recipe_bom' || obj.stock_mode === 'direct_sku' || obj.stock_mode === 'non_stock')
       ? obj.stock_mode
       : (/entrance|admission|chair|valet/i.test(category) ? 'non_stock' : (Number(obj.recipe_cost || 0) > 0 ? 'recipe_bom' : 'direct_sku'));
@@ -967,6 +998,8 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
       sku,
       name,
       ticket,
+      nameAr: cleanText(obj.item_ar || obj.name_ar || '', 100),
+      nameFr: cleanText(obj.item_fr || obj.name_fr || '', 100),
       category,
       outlet,
       price: round2(Number(obj.price_ttc != null ? obj.price_ttc : (obj.price || 0))),
@@ -977,6 +1010,8 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
       recipeCost: round2(Number(obj.recipe_cost || 0)),
       prepStation,
       stationOutput,
+      defaultCourse,
+      slaMin,
       modifierGroups: Array.isArray(obj.modifier_groups) ? obj.modifier_groups.map(x => String(x || '').trim()).filter(Boolean).slice(0, 20) : [],
       soldOut: Boolean(obj.sold_out),
       sortOrder: Number.isFinite(Number(obj.sort_order)) ? Number(obj.sort_order) : 0,
@@ -1089,23 +1124,51 @@ function normFloorRoomLine(raw) {
   if (!lineId || !SAFE_ID_RE.test(lineId) || !sku) return null;
   const qty = Math.max(1, Math.min(999, Math.round(Number(raw.qty || 1) || 1)));
   const price = round2(clampNum(raw.price, 0, 100000, 0));
+  const basePrice = raw.basePrice != null ? round2(clampNum(raw.basePrice, 0, 100000, price)) : price;
   const rev = Math.max(1, Math.floor(Number(raw.rev || 1) || 1));
-  const mods = Array.isArray(raw.modifiers) ? raw.modifiers.slice(0, 20).map(m => ({
+  const modSrc = Array.isArray(raw.mods) ? raw.mods : (Array.isArray(raw.modifiers) ? raw.modifiers : []);
+  const mods = modSrc.slice(0, 20).map(m => ({
     name: asciiPosText(m && m.name, 50),
     price: round2(clampNum(m && m.price, 0, 10000, 0)),
-  })).filter(m => m.name) : [];
+  })).filter(m => m.name);
+  const category = asciiPosText(raw.category || 'Restaurant F&B', 60) || 'Restaurant F&B';
+  const prepStation = normalizePosPrepStation(raw.prepStation || '', category, [sku, raw.name].filter(Boolean).join(' '));
+  const stationOutput = resolvePosStationOutput(prepStation, raw.stationOutput || '');
+  const course = normalizePosCourse(raw.course || '', prepStation);
+  const rawState = String(raw.prepState || '').trim().toLowerCase();
+  const prepState = ['held', 'fired', 'ready', 'served'].includes(rawState)
+    ? rawState
+    : (raw.hold === true || raw.sentToKds === false ? 'held' : 'fired');
+  const defSla = prepStation === 'Bar' ? 8 : (prepStation === 'Shisha' ? 10 : 15);
   return {
     lineId,
     sku,
     name: asciiPosText(raw.name || sku, 80) || sku,
-    category: asciiPosText(raw.category || 'Restaurant F&B', 60) || 'Restaurant F&B',
+    ticket: asciiPosText(raw.ticket || raw.name || sku, 48) || sku,
+    nameAr: cleanText(raw.nameAr || '', 100),
+    nameFr: cleanText(raw.nameFr || '', 100),
+    category,
     qty,
+    basePrice,
     price,
     cur: 'USD',
-    course: asciiPosText(raw.course || 'Mains', 24) || 'Mains',
+    vatRate: Number(raw.vatRate) === 0 ? 0 : 11,
+    course,
     seat: Math.max(0, Math.min(40, Math.round(Number(raw.seat || 0) || 0))),
     note: asciiPosText(raw.note || '', 120),
+    mods,
     modifiers: mods,
+    modsIncluded: Boolean(raw.modsIncluded || raw.basePrice != null),
+    prepStation,
+    stationOutput,
+    slaMin: Math.round(clampNum(raw.slaMin, 1, 120, defSla)),
+    prepState,
+    sentToKds: prepState !== 'held',
+    firedAt: String(raw.firedAt || '').slice(0, 40),
+    readyAt: String(raw.readyAt || '').slice(0, 40),
+    servedAt: String(raw.servedAt || '').slice(0, 40),
+    voidReason: asciiPosText(raw.voidReason || '', 40),
+    wasFired: Boolean(raw.wasFired),
     voided: Boolean(raw.voided),
     rev,
     addedBy: asciiPosText(raw.addedBy || '', 60),
@@ -1118,8 +1181,10 @@ function recomputeRoomTableSubtotal(tbl) {
   let sum = 0;
   for (const ln of lines) {
     if (!ln || ln.voided) continue;
-    const modSum = Array.isArray(ln.modifiers) ? ln.modifiers.reduce((a, m) => a + Number(m.price || 0), 0) : 0;
-    sum += Number(ln.qty || 0) * (Number(ln.price || 0) + modSum);
+    const modList = Array.isArray(ln.mods) ? ln.mods : (Array.isArray(ln.modifiers) ? ln.modifiers : []);
+    const modSum = modList.reduce((a, m) => a + Number((m && m.price) || 0), 0);
+    const unitUsd = ln.modsIncluded ? Number(ln.price || 0) : round2(Number(ln.price || 0) + modSum);
+    sum += Number(ln.qty || 0) * unitUsd;
   }
   tbl.subtotalUsd = round2(sum);
   tbl.total = tbl.subtotalUsd;
@@ -1169,6 +1234,7 @@ function mergeRoomLines(existingLines, incomingLines) {
 function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
   const doc = (docIn && typeof docIn === 'object') ? docIn : {};
   const tables = Object.assign({}, (doc.tables && typeof doc.tables === 'object') ? doc.tables : {});
+  const soldOutSkus = Object.assign({}, (doc.soldOutSkus && typeof doc.soldOutSkus === 'object') ? doc.soldOutSkus : {});
   const appliedSet = new Set(Array.isArray(doc.appliedIds) ? doc.appliedIds : []);
   const appliedList = Array.isArray(doc.appliedIds) ? doc.appliedIds.slice() : [];
   const audit = Array.isArray(doc.recentAudit) ? doc.recentAudit.slice() : [];
@@ -1202,6 +1268,22 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
     const type = String(op.type || '').trim().toLowerCase();
     if (!opId || !SAFE_ID_RE.test(opId)) continue;
     if (appliedSet.has(opId)) {
+      appliedOpIds.push(opId);
+      continue;
+    }
+    if (type === 'set_86') {
+      const sku = asciiPosText(op.sku || op.itemId || '', 40);
+      if (!sku) continue;
+      const soldOut = Boolean(op.soldOut);
+      soldOutSkus[sku] = { soldOut, by: asciiPosText(op.actorName || actorName, 60), at: nowIso };
+      seq += 1;
+      pushAudit('86', `${sku} ${soldOut ? '86 Sold Out' : 'In Stock'}`, op.actorName);
+      appliedSet.add(opId);
+      appliedList.push(opId);
+      if (appliedList.length > 400) {
+        const dropped = appliedList.splice(0, appliedList.length - 400);
+        for (const d of dropped) appliedSet.delete(d);
+      }
       appliedOpIds.push(opId);
       continue;
     }
@@ -1250,6 +1332,8 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
         const linesArr = Array.isArray(t.lines) ? t.lines : [];
         const hit = linesArr.find(l => l && l.lineId === lid);
         if (hit) {
+          hit.voidReason = asciiPosText(op.voidReason || op.reason || 'unmade', 40);
+          hit.wasFired = Boolean(hit.sentToKds || hit.prepState === 'fired' || hit.prepState === 'ready');
           hit.voided = true;
           hit.qty = 0;
           hit.rev = Number(hit.rev || 1) + 1;
@@ -1259,8 +1343,83 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
           t.updatedAt = nowIso;
           seq += 1;
           touchedIds.add(tid);
-          pushAudit('void', `Voided ${hit.name || lid}`, op.actorName);
+          pushAudit('void', `Voided ${hit.name || lid} (${hit.voidReason})`, op.actorName);
         }
+      }
+    } else if (type === 'fire_course') {
+      const t = ensureTbl(tid);
+      const targetCourse = asciiPosText(op.course || 'ALL', 32) || 'ALL';
+      const lineIdSet = Array.isArray(op.lineIds) && op.lineIds.length ? new Set(op.lineIds.map(String)) : null;
+      let firedCnt = 0;
+      for (const ln of (Array.isArray(t.lines) ? t.lines : [])) {
+        if (!ln || ln.voided || Number(ln.qty || 0) <= 0 || ln.prepState !== 'held') continue;
+        if (lineIdSet ? !lineIdSet.has(String(ln.lineId || '')) : (targetCourse.toUpperCase() !== 'ALL' && ln.course !== targetCourse)) continue;
+        ln.prepState = 'fired';
+        ln.sentToKds = true;
+        ln.firedAt = nowIso;
+        ln.updatedAt = nowIso;
+        ln.rev = Number(ln.rev || 1) + 1;
+        firedCnt++;
+      }
+      if (firedCnt > 0) {
+        t.lastFiredAt = nowIso;
+        t.rev += 1;
+        t.updatedAt = nowIso;
+        seq += 1;
+        touchedIds.add(tid);
+        pushAudit('fire', `${tid} fired ${targetCourse} (${firedCnt})`, op.actorName);
+      }
+    } else if (type === 'kds_bump') {
+      const t = ensureTbl(tid);
+      const rawSt = asciiPosText(op.station || 'ALL', 40) || 'ALL';
+      const canonTarget = rawSt.toUpperCase() === 'ALL' ? 'ALL' : normalizePosPrepStation(rawSt, '');
+      const targetState = ['ready', 'served', 'fired'].includes(String(op.targetState || 'ready').toLowerCase())
+        ? String(op.targetState || 'ready').toLowerCase()
+        : 'ready';
+      const lineIdSet = Array.isArray(op.lineIds) && op.lineIds.length ? new Set(op.lineIds.map(String)) : null;
+      let bumpedCnt = 0;
+      for (const ln of (Array.isArray(t.lines) ? t.lines : [])) {
+        if (!ln || ln.voided || Number(ln.qty || 0) <= 0) continue;
+        const lnSt = normalizePosPrepStation(ln.prepStation, ln.category);
+        const lnOut = resolvePosStationOutput(lnSt, ln.stationOutput);
+        if (lnSt === 'Gate' || lnSt === 'None') continue;
+        if (lnOut !== 'both' && lnOut !== 'kds_only') continue;
+        if (canonTarget !== 'ALL' && lnSt !== canonTarget) continue;
+        if (lineIdSet && !lineIdSet.has(String(ln.lineId || ''))) continue;
+        if (targetState === 'ready' && ln.prepState === 'fired') {
+          ln.prepState = 'ready';
+          ln.readyAt = nowIso;
+          ln.servedAt = '';
+          ln.rev = Number(ln.rev || 1) + 1;
+          ln.updatedAt = nowIso;
+          bumpedCnt++;
+        } else if (targetState === 'served' && (ln.prepState === 'ready' || (lineIdSet && ln.prepState === 'fired'))) {
+          ln.prepState = 'served';
+          if (!ln.readyAt) ln.readyAt = nowIso;
+          ln.servedAt = nowIso;
+          ln.rev = Number(ln.rev || 1) + 1;
+          ln.updatedAt = nowIso;
+          bumpedCnt++;
+        } else if (targetState === 'fired' && (ln.prepState === 'ready' || ln.prepState === 'served')) {
+          ln.prepState = 'fired';
+          ln.readyAt = '';
+          ln.servedAt = '';
+          if (!ln.firedAt) ln.firedAt = nowIso;
+          ln.rev = Number(ln.rev || 1) + 1;
+          ln.updatedAt = nowIso;
+          bumpedCnt++;
+        }
+      }
+      if (bumpedCnt > 0) {
+        if (targetState === 'ready') {
+          t.lastReadyStation = canonTarget;
+          t.lastReadyAt = nowIso;
+        }
+        t.rev += 1;
+        t.updatedAt = nowIso;
+        seq += 1;
+        touchedIds.add(tid);
+        pushAudit('kds', `${tid} ${canonTarget} ${targetState.toUpperCase()} (${bumpedCnt})`, op.actorName);
       }
     } else if (type === 'update_meta' || type === 'set_status') {
       const t = ensureTbl(tid);
@@ -1343,6 +1502,7 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
   return {
     seq,
     tables,
+    soldOutSkus,
     appliedIds: appliedList,
     recentAudit: audit,
     appliedOpIds,
@@ -1357,13 +1517,13 @@ async function handlePosFloorSync(env, body, siteKey, nowIso, auth, session) {
   if (incomingOps.length > 50) return kioskJson({ ok: false, error: 'Send at most 50 floor ops per request.' }, 413);
   const docKey = `pos_floor_room:${siteKey}`;
   const actor = cleanText((session && (session.name || session.email)) || (body && body.actorName) || 'POS Till', 80);
-  let outMeta = { seq: 0, tables: {}, appliedOpIds: [], recentAudit: [] };
+  let outMeta = { seq: 0, tables: {}, soldOutSkus: {}, appliedOpIds: [], recentAudit: [] };
 
   if (incomingOps.length) {
     const saved = await mutateKvDoc(env.DB, docKey, nowIso, actor, cur => {
       const res = applyFloorRoomOps(cur, incomingOps, nowIso, actor);
       outMeta = res;
-      return { seq: res.seq, tables: res.tables, appliedIds: res.appliedIds, recentAudit: res.recentAudit };
+      return { seq: res.seq, tables: res.tables, soldOutSkus: res.soldOutSkus, appliedIds: res.appliedIds, recentAudit: res.recentAudit };
     });
     if (!saved.ok) return kioskJson({ ok: false, error: 'Floor state could not be saved. Retry.' }, 503);
   } else {
@@ -1373,6 +1533,7 @@ async function handlePosFloorSync(env, body, siteKey, nowIso, auth, session) {
       outMeta = {
         seq: Number(cur.seq || 0),
         tables: (cur.tables && typeof cur.tables === 'object') ? cur.tables : {},
+        soldOutSkus: (cur.soldOutSkus && typeof cur.soldOutSkus === 'object') ? cur.soldOutSkus : {},
         appliedOpIds: [],
         recentAudit: Array.isArray(cur.recentAudit) ? cur.recentAudit : [],
       };
@@ -1386,10 +1547,12 @@ async function handlePosFloorSync(env, body, siteKey, nowIso, auth, session) {
     seq: outMeta.seq,
     rev: outMeta.seq,
     tables: outMeta.tables,
+    soldOutSkus: outMeta.soldOutSkus || {},
     state: {
       site: siteKey,
       rev: outMeta.seq,
       updatedAt: nowIso,
+      soldOutSkus: outMeta.soldOutSkus || {},
       tables: outMeta.tables,
     },
     appliedOpIds: outMeta.appliedOpIds,
