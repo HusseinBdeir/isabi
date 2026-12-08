@@ -1,0 +1,592 @@
+"""Gate: Release Lanes Phase 1 footprint (release_scope.compute_footprint, app_symbol_owners.py).
+
+Checks, offline:
+  1. ISABI_TIERS=off gives today's classify_diff_blobs output byte for byte (no `footprint` key); shadow adds it and
+     never changes `tier`.
+  2. Ownership on a fixture shaped like js/app.js: view-labelled dispatch, fall-through, the Manufacturing slot,
+     the shared spine, industry objects, window exports, string references, duplicates, unreferenced code.
+  3. Seeded faults (plan Phase 1): small broken diffs. Each must classify at or above its true tier
+     (cosmetic < propagation / local < shared); positive controls show the narrow kinds still happen.
+  4. The same on the real isabi-app js/app.js and css/app.css next to this repo (a few cases; skipped with a note
+     when the sibling checkout is missing, never passed silently: the count of real cases is printed).
+
+Run: python build/verify_release_tiers.py
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+BUILD = Path(__file__).resolve().parent
+sys.path.insert(0, str(BUILD))
+
+_TMP_CACHE = tempfile.mkdtemp(prefix="isabi-fp-cache-")
+os.environ["ISABI_FOOTPRINT_CACHE_DIR"] = _TMP_CACHE
+
+import app_symbol_owners as ASO  # noqa: E402
+import release_scope as RS  # noqa: E402
+
+RANK = {"cosmetic": 0, "propagation": 1, "local": 2, "shared": 3}   # the classifier's own order (release_scope._KIND_RANK)
+FAILS: list[str] = []
+PASSES = 0
+
+
+def check(ok: bool, label: str) -> None:
+    global PASSES
+    if ok:
+        PASSES += 1
+        print(f"  OK   {label}")
+    else:
+        FAILS.append(label)
+        print(f"  FAIL {label}")
+
+
+FIXTURE_APP = """(function () {
+  'use strict';
+  const STATE = { view: 'overview', company: 'wtc', hspRows: [], trdRows: [] };
+  const HUB_CATALOG = [
+    { id: 'overview', title: 'Overview', group: 'exec', tabs: [{ view: 'overview', label: 'Performance' }] },
+    { id: 'sales', title: 'Sales', group: 'commercial', tabs: [
+      { view: 'sales', match: ['sales', 'sales_analytics'], label: 'Sales' },
+      { view: 'group_transfers', label: 'Group Transfers', mfgOnly: true }
+    ] },
+    { id: 'expenses', title: 'Expenses', group: 'commercial', tabs: [{ view: 'expenses', label: 'Expenses' }] },
+    { id: 'hsp_revenue', title: 'Revenue', group: 'commercial', industry: 'Hospitality & Resorts', tabs: [
+      { view: 'hsp_revenue', label: 'Revenue' }, { view: 'hsp_pos', label: 'POS' }
+    ] },
+    { id: 'trd_sales', title: 'Trading', group: 'commercial', industry: 'Automotive & Heavy Trading', tabs: [{ view: 'trd_sales', label: 'Sales' }] }
+  ];
+  const INDUSTRY_SIDEBAR_SPEC = {
+    'Manufacturing': { grp1: 'a', grp2: 'b', slots: [{ hub: 'sales', view: 'sales', label: 'Sales' }] },
+    'Hospitality & Resorts': { grp1: 'a', grp2: 'b', slots: [{ hub: 'hsp_revenue', view: 'hsp_revenue', label: 'Revenue' }] },
+    'Automotive & Heavy Trading': { grp1: 'a', grp2: 'b', slots: [{ hub: 'trd_sales', view: 'trd_sales', label: 'Sales' }] }
+  };
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => '&#' + c.charCodeAt(0) + ';'); }
+  function fmtUSD(n) { return '$' + Number(n || 0).toFixed(2); }
+  function kpiCard(label, value) {
+    return `<div class="kpi-card"><div class="kpi-lbl">${esc(label)}</div><div class="kpi-val">${value}</div></div>`;
+  }
+  function hspTotals(rows) { return rows.reduce((a, r) => a + Number(r.ttc_usd || 0), 0); }
+  function computeHspRate() { return 1.11; }
+  const HSP_RATE = computeHspRate();
+  const HSP_LABELS = { venue: 'Venue', till: 'Till' };
+  function statusPill(ok) { return `<span class="pill ${ok ? 'tone-ok' : 'tone-bad'}"><b class="status-${ok ? 'on' : 'off'}">.</b></span>`; }
+  function hspLabelForTrd(n) { return n > 1 ? 'Units' : 'Unit'; }
+  function hspRowHasTotals(html) { return html.includes('<tr class="totals-row">') || html === '<b class="nil"></b>'; }
+  function renderHospitalityRevenue(mode) {
+    const rows = STATE.hspRows || [];
+    const hasTot = hspRowHasTotals(String(rows.length));
+    const total = hspTotals(rows) * HSP_RATE;
+    const lbl = HSP_LABELS.venue;
+    return `<div class="panel-card hsp-rev-panel" id="hspRevRoot" style="padding:12px">
+      <i class="tone-ok"></i>
+      <div class="panel-title" title="Venue revenue">Venue Revenue</div>
+      ${kpiCard('Total', fmtUSD(total))}
+      <button type="button" class="btn hsp-pos-open" data-hsp-act="open">Open POS</button>
+      <table class="ledger-table"><tbody>${rows.map(r => `<tr class="rrow"><td class="mono">${esc(r.id)}</td><td class="r">${fmtUSD(r.ttc_usd)}</td></tr>`).join('')}</tbody></table>
+      <script>window.__hspInline = 1;</script>
+    </div>`;
+  }
+  function trdUnitCount() { return (STATE.trdRows || []).length; }
+  function renderTradingSales(mode) {
+    return `<div class="panel-card trd-sales-panel"><div class="panel-title">Trading Sales</div>${kpiCard(hspLabelForTrd(trdUnitCount()), String(trdUnitCount()))}</div>`;
+  }
+  function renderSales() {
+    return `<div class="panel-card mfg-sales-panel"><span class="sales-chip">Sales</span>${kpiCard('Tickets', '0')}</div>`;
+  }
+  function renderExpenses() { return `<div class="panel-card exp-panel" title="All costs">Expenses</div>`; }
+  function renderOverview() { return `<div class="panel-card ov-panel">${kpiCard('Revenue', fmtUSD(0))}${statusPill(true)}</div>`; }
+  function buildActiveWorkspaceViewHtml() {
+    let wsHtml = '';
+    switch (STATE.view) {
+      case 'overview': wsHtml = renderOverview(); break;
+      case 'sales':
+      case 'sales_analytics': wsHtml = renderSales(); break;
+      case 'expenses': wsHtml = renderExpenses(); break;
+      case 'hsp_revenue':
+      case 'hsp_pos': wsHtml = renderHospitalityRevenue('main'); break;
+      case 'trd_sales': wsHtml = renderTradingSales('main'); break;
+      default: wsHtml = renderOverview();
+    }
+    return wsHtml;
+  }
+  function openHspPos() { STATE.posOpen = true; }
+  function wireWorkspace(root) {
+    root.addEventListener('click', e => {
+      if (e.target.closest('.hsp-pos-open')) openHspPos();
+      const r = document.getElementById('hspRevRoot');
+      if (r) r.classList.toggle('is-open', Boolean(STATE.posOpen));
+    });
+  }
+  function unusedHelper() { return 1; }
+  function renderApp() {
+    const el = document.getElementById('ws');
+    el.innerHTML = buildActiveWorkspaceViewHtml();
+    wireWorkspace(el);
+  }
+  window.MFG_HOSPITALITY = { compute: () => ({ total: hspTotals(STATE.hspRows || []) }) };
+  window.__mfgEsc = esc;
+  renderApp();
+})();
+"""
+
+FIXTURE_GATE = """
+await page.locator('.kpi-val').first().textContent();
+const rows = document.querySelectorAll('.rrow');
+const act = document.querySelector('[data-hsp-act]');
+const k = 'x'; document.querySelector(`.row-${k}`);
+check(/class="mono"/.test(await page.content()), 'ids are mono');
+"""
+
+FIXTURE_OTHER_MODULE = """window.MFG_X = { render: () => `<div class="shared-banner">x</div>` };"""
+
+FIXTURE_CSS = """
+:root { --muted: #666; }
+body { font-size: 14px; }
+.kpi-card { padding: 8px; }
+.hsp-rev-panel { border: 1px solid #ccc; }
+.trd-sales-panel { margin: 4px; }
+.shared-banner { color: red; }
+.never-written { color: blue; }
+@media (max-width: 600px) { .hsp-rev-panel { padding: 4px; } }
+.trd-sales-panel { color: red; }
+.trd-sales-panel { color: blue; }
+.tone-ok { color: green; }
+.status-on { color: teal; }
+button:not(.hsp-rev-panel) { margin: 0; }
+"""
+
+
+PRE_PHASE1 = "166d96c"   # isabi main just before Release Lanes Phase 1: today's classifier, for the off-parity check
+
+
+def _load_pre_phase1_scope():
+    """release_scope.py as it was before Phase 1, imported from git as its own module (None when not in this clone)."""
+    import importlib.util
+    import subprocess
+    r = subprocess.run(["git", "--no-optional-locks", "show", f"{PRE_PHASE1}:build/release_scope.py"], cwd=str(BUILD.parent),
+                       capture_output=True, timeout=60, check=False)
+    if r.returncode != 0 or not r.stdout:
+        return None
+    p = Path(_TMP_CACHE) / "release_scope_pre_phase1.py"
+    p.write_bytes(r.stdout)
+    spec = importlib.util.spec_from_file_location("release_scope_pre_phase1", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def _key(b: bytes) -> str:
+    return hashlib.sha1(b).hexdigest()
+
+
+def fixture_ctx(base_app: bytes, head_app: bytes, gate: str = FIXTURE_GATE) -> RS.FootprintContext:
+    hook_src = {_key(base_app): ("runtime", base_app), _key(head_app): ("runtime", head_app),
+                _key(gate.encode()): ("gate", gate.encode())}
+    markup_src = {_key(FIXTURE_OTHER_MODULE.encode()): FIXTURE_OTHER_MODULE.encode()}
+    return RS.FootprintContext(app_js=lambda which: base_app if which == "base" else head_app,
+                               hook_sources=lambda: hook_src, markup_sources=lambda: markup_src)
+
+
+def fp_app(head_text: str, base_text: str = FIXTURE_APP, extra_app=(), site=()) -> dict:
+    b, h = base_text.encode(), head_text.encode()
+    changes = [("M", "js/app.js", b, h)] if b != h else []
+    changes += list(extra_app)
+    return RS.compute_footprint(changes, list(site), ctx=fixture_ctx(b, h), known_release_gates=set())
+
+
+def fp_files(app=(), site=(), base_app: str = FIXTURE_APP) -> dict:
+    b = base_app.encode()
+    return RS.compute_footprint(list(app), list(site), ctx=fixture_ctx(b, b), known_release_gates=set())
+
+
+def rep(old: str, new: str, text: str = FIXTURE_APP) -> str:
+    assert text.count(old) == 1, f"fixture edit not unique: {old!r} ({text.count(old)})"
+    return text.replace(old, new)
+
+
+def at_least(fp: dict, kind: str) -> bool:
+    return RANK[fp["kind"]] >= RANK[kind]
+
+
+def main() -> int:
+    t_start = time.time()
+    os.environ.pop(RS.TIERS_ENV, None)
+
+    # ---------------------------------------------------------------------------- 1. off / shadow parity
+    print("1. ISABI_TIERS off / shadow")
+    b, h = FIXTURE_APP.encode(), rep("Venue Revenue</div>", "Venue Takings</div>").encode()
+    changes = dict(app_changes=[("M", "js/app.js", b, h), ("M", "css/app.css", FIXTURE_CSS.encode(), (FIXTURE_CSS + ".x{}").encode())],
+                   site_changes=[], known_release_gates=set())
+    os.environ[RS.TIERS_ENV] = "off"
+    r_off = RS.classify_diff_blobs(**changes)
+    os.environ[RS.TIERS_ENV] = "shadow"
+    r_sh = RS.classify_diff_blobs(**changes)
+    os.environ.pop(RS.TIERS_ENV, None)
+    r_tier = RS._classify_tier_blobs(**changes)
+    check("footprint" not in r_off and json.dumps(r_off, sort_keys=True) == json.dumps(r_tier, sort_keys=True),
+          "1a ISABI_TIERS=off: classify_diff_blobs equals the tier part, no footprint key")
+    pre = _load_pre_phase1_scope()
+    if pre is None:
+        print(f"  NOTE release_scope.py of {PRE_PHASE1} not in this clone: 1a2 skipped")
+    else:
+        cases = [changes,
+                 dict(app_changes=[("M", "build/i18n_dict.json", b'{"ar": {}}', b'{"ar": {"Save": "x"}}')], site_changes=[], known_release_gates=set()),
+                 dict(app_changes=[("M", "css/form_craft.css", b".a{x:1}", b".a{x:2}")], site_changes=[], known_release_gates=set()),
+                 dict(app_changes=[], site_changes=[("M", "functions/_lib/d1_store.js", b"export const A = 1;\n", b"export const A = 2;\n")], known_release_gates=set()),
+                 dict(app_changes=[("M", "js/app.js", b, rep("a + Number(r.ttc_usd || 0)", "a - Number(r.ttc_usd || 0)").encode())], site_changes=[], known_release_gates=set()),
+                 dict(app_changes=[("M", "sw.js", b"const SHELL_CACHE = 'isabi-mfg-v1.0.0';", b"const SHELL_CACHE = 'isabi-mfg-v1.0.1';")], site_changes=[], known_release_gates=set())]
+        real_js = Path(os.environ.get("ISABI_APP_SRC") or (BUILD.parent.parent / "isabi-app")) / "js" / "app.js"
+        if real_js.is_file():
+            src = real_js.read_bytes()
+            cases.append(dict(app_changes=[("M", "js/app.js", src, src.replace(b"function esc(", b"function esc(__x, ", 1))], site_changes=[], known_release_gates=set()))
+        os.environ[RS.TIERS_ENV] = "off"
+        try:
+            same = [json.dumps(pre.classify_diff_blobs(**c), sort_keys=True) == json.dumps(RS.classify_diff_blobs(**c), sort_keys=True) for c in cases]
+        finally:
+            os.environ.pop(RS.TIERS_ENV, None)
+        check(all(same), f"1a2 ISABI_TIERS=off gives byte for byte the output of release_scope.py before Phase 1 ({PRE_PHASE1}) on {len(cases)} changes ({same})")
+    r_sh_no_fp = {k: v for k, v in r_sh.items() if k != "footprint"}
+    check("footprint" in r_sh and json.dumps(r_sh_no_fp, sort_keys=True) == json.dumps(r_tier, sort_keys=True),
+          "1b shadow adds a footprint and leaves tier, reason, gates and scopeHash as they were")
+    check(RS.tiers_mode() == "shadow", "1c default mode is shadow")
+    os.environ[RS.TIERS_ENV] = "on"
+    check(RS.tiers_mode() == "on", "1d ISABI_TIERS=on reads as on (routes nothing in Phase 1)")
+    os.environ.pop(RS.TIERS_ENV, None)
+    os.environ[RS.FAST_TRACK_ENV] = "off"
+    r_ft = RS.classify_diff_blobs(**changes)
+    os.environ.pop(RS.FAST_TRACK_ENV, None)
+    check(r_ft["tier"] == "full" and r_ft.get("footprint", {}).get("kind") in RS.FOOTPRINT_KINDS,
+          "1e ISABI_FAST_TRACK=off still says full; the footprint is computed beside it")
+
+    orig = ASO.markup_only_diff
+    ASO.markup_only_diff = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+    try:
+        r_err = fp_app(rep("Venue Revenue</div>", "Venue Takings</div>"))
+    finally:
+        ASO.markup_only_diff = orig
+    check(r_err["kind"] == "shared" and r_err["industries"] == "all" and "footprint error" in r_err["why"],
+          "1f an error inside the footprint gives shared / all (fail closed)")
+
+    # ---------------------------------------------------------------------------- 2. ownership
+    print("2. ownership on the fixture")
+    an = ASO.analyze_app_js(FIXTURE_APP)
+    sy = an["symbols"]
+    check(an["ok"] and not an["notes"], f"2a fixture reads cleanly (notes: {an.get('notes')})")
+    expect = {
+        "renderHospitalityRevenue": (["hsp"], ["hsp_pos", "hsp_revenue"]),
+        "hspTotals": (["hsp"], "all"),
+        "window.MFG_HOSPITALITY": (["hsp"], "all"),
+        "renderTradingSales": (["trd"], ["trd_sales"]),
+        "trdUnitCount": (["trd"], ["trd_sales"]),
+        "hspLabelForTrd": (["trd"], ["trd_sales"]),
+        "renderSales": (["mfg"], ["sales", "sales_analytics"]),
+        "renderExpenses": ("all", ["expenses"]),
+        "kpiCard": ("all", "all"),
+        "esc": ("all", "all"),
+        "openHspPos": ("all", "all"),
+        "unusedHelper": ("all", "all"),
+        "renderOverview": ("all", "all"),
+        "HSP_LABELS": (["hsp"], ["hsp_pos", "hsp_revenue"]),
+        "HSP_RATE": ("all", "all"),
+        "computeHspRate": ("all", "all"),
+        "statusPill": ("all", "all"),
+    }
+    for nm, (owners, views) in expect.items():
+        got = sy.get(nm, {})
+        check(got.get("owners") == owners and got.get("views") == views, f"2b {nm}: owners {owners}, views {views} (got {got})")
+    vi = an["viewIndustry"]
+    check(vi.get("sales") == "mfg" and vi.get("group_transfers") == "mfg" and vi.get("expenses") == "all"
+          and vi.get("hsp_pos") == "hsp" and vi.get("trd_sales") == "trd" and vi.get("overview") == "all",
+          f"2c views map to industries from the catalog and the Manufacturing slot ({vi})")
+    dup = FIXTURE_APP.replace("  function unusedHelper() { return 1; }\n", "  function trdUnitCount() { return 2; }\n")
+    an_dup = ASO.analyze_app_js(dup)
+    check(an_dup["symbols"]["trdUnitCount"]["owners"] == "all" and an_dup["symbols"]["trdUnitCount"].get("dup") is True,
+          "2d a name declared twice is core")
+    fall = rep("case 'hsp_pos': wsHtml = renderHospitalityRevenue('main'); break;",
+               "case 'hsp_pos': wsHtml = renderHospitalityRevenue('main');")
+    an_fall = ASO.analyze_app_js(fall)
+    check(an_fall["symbols"]["renderTradingSales"]["owners"] == ["hsp", "trd"]
+          and an_fall["symbols"]["renderTradingSales"]["views"] == ["hsp_pos", "hsp_revenue", "trd_sales"],
+          f"2e a case without break falls through: the next group's code also runs for its views ({an_fall['symbols']['renderTradingSales']})")
+    strref = rep("  function unusedHelper() { return 1; }\n", "  function unusedHelper() { return `<a onclick=\"hspLabelForTrd(2)\">x</a>`; }\n")
+    an_str = ASO.analyze_app_js(strref)
+    check(an_str["symbols"]["hspLabelForTrd"]["owners"] == "all",
+          "2f a name written inside a string (an inline handler) is a reference")
+    broken = ASO.analyze_app_js(FIXTURE_APP.replace("switch (STATE.view) {", "switch (STATE.view + '') {"))
+    check(broken["ok"] and broken["symbols"]["renderHospitalityRevenue"]["owners"] == "all" and broken["notes"],
+          "2g an unreadable dispatcher labels nothing: every render function is core, with a note")
+    bad = ASO.analyze_app_js("const x = 1;")
+    check(bad["ok"] is False and ASO.symbol_footprint(bad, "x") == ("all", "all"), "2h a file that is not one IIFE is all core")
+    lt = lambda s: ASO.load_time_calls(RS._tokenize_js_ast(s))  # noqa: E731
+    check(all(lt(s) for s in ("const A = f();", "const A = new Map();", "const A = (function () { return 1; })();",
+                              "const A = (() => 1)();", "const A = tag`x`;", "const A = { b: g() };", "window.X = { a: h(1) };"))
+          and not any(lt(s) for s in ("function f() { return g(); }", "const A = () => g();", "const A = { b: () => g(), c: function () { h(); } };",
+                                      "const A = { m() { g(); } };", "window.X = { a: typeof f === 'function' ? f : null };",
+                                      "const A = [{ v: 'x', fn: (u) => k(u) }];")),
+          "2i start-up calls: a call, new, an IIFE or a tagged template run at load; function, arrow and method bodies do not")
+
+    # The real class names a gate reads through class="..." text are hooks (red-team 2026-12-08).
+    hk_gate = ASO.scan_hooks(["expect(/class=\"cf-behind-co sh-item\"/.test(html)); s.includes('class=\\'mono\\'');"], gate=True)
+    hk_run = ASO.scan_hooks(["const h = `<td class=\"plain-cell\">`;\nif (h.includes('class=\"read-cell\"')) go();\n"])
+    check({"cf-behind-co", "sh-item", "mono"} <= hk_gate["classes"] and "read-cell" in hk_run["classes"]
+          and "plain-cell" not in hk_run["classes"],
+          "2j class=\"...\" text a gate or a string comparison reads is a hook; markup a template only writes is not")
+
+    # ---------------------------------------------------------------------------- 3. seeded faults
+    print("3. seeded faults (each at or above its true tier) and positive controls")
+    faults: list[tuple[str, dict, str]] = []
+
+    def fault(label: str, fp: dict, true_kind: str) -> None:
+        faults.append((label, fp, true_kind))
+        check(at_least(fp, true_kind), f"3 fault: {label}: {fp['kind']} (true {true_kind}) [{fp.get('why', '')[:90]}]")
+
+    def positive(label: str, fp: dict, kind: str, industries) -> None:
+        check(fp["kind"] == kind and fp["industries"] == industries,
+              f"3 control: {label}: {fp['kind']} {fp['industries']} (want {kind} {industries}) [{fp.get('why', '')[:80]}]")
+
+    fault("rename a hook class a handler reads (.hsp-pos-open)",
+          fp_app(rep('class="btn hsp-pos-open"', 'class="btn hsp-pos-go"')), "local")
+    fault("rename a class a gate selects (.kpi-val) in a shared helper",
+          fp_app(rep('<div class="kpi-val">', '<div class="kpi-value">')), "shared")
+    fault("change an id a handler reads (hspRevRoot)", fp_app(rep('id="hspRevRoot"', 'id="hspRevenueRoot"')), "local")
+    fault("edit inside ${...} (total)", fp_app(rep("${kpiCard('Total', fmtUSD(total))}", "${kpiCard('Total', fmtUSD(total * 1.11))}")), "local")
+    fault("add a wrapper tag around the POS button",
+          fp_app(rep('<button type="button" class="btn hsp-pos-open" data-hsp-act="open">Open POS</button>',
+                     '<span><button type="button" class="btn hsp-pos-open" data-hsp-act="open">Open POS</button></span>')), "local")
+    fault("alter a sum in an owned symbol (hspTotals)", fp_app(rep("a + Number(r.ttc_usd || 0)", "a - Number(r.ttc_usd || 0)")), "local")
+    fault("structural edit in a shared helper (kpiCard adds a tag)",
+          fp_app(rep('<div class="kpi-lbl">${esc(label)}</div>', '<div class="kpi-lbl"><b>${esc(label)}</b></div>')), "shared")
+    fault("drop a DICT key", fp_files(app=[("M", "build/i18n_dict.json", b'{"ar": {"Save": "x", "Open": "y"}}', b'{"ar": {"Save": "x"}}')]), "cosmetic")
+    fault("CSS rule with no class token (body)", fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("font-size: 14px", "font-size: 15px").encode())]), "propagation")
+    fault("CSS custom property on :root", fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("--muted: #666", "--muted: #777").encode())]), "propagation")
+    fault("CSS class written by another module", fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("color: red", "color: darkred").encode())]), "propagation")
+    fault("CSS class nothing writes", fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("color: blue", "color: navy").encode())]), "propagation")
+    fault("CSS braces broken", fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), (FIXTURE_CSS + ".a { color: red;").encode())]), "shared")
+    fault("add a class a handler toggles (is-open)", fp_app(rep('class="panel-card hsp-rev-panel"', 'class="panel-card hsp-rev-panel is-open"')), "local")
+    fault("add a class under a selector prefix built at run time (row-)", fp_app(rep('<tr class="rrow">', '<tr class="rrow row-total">')), "local")
+    fault("change a data-* value a handler reads", fp_app(rep('data-hsp-act="open"', 'data-hsp-act="show"')), "local")
+    fault("button type becomes submit", fp_app(rep('<button type="button" class="btn hsp-pos-open"', '<button type="submit" class="btn hsp-pos-open"')), "local")
+    fault("add an inline onclick", fp_app(rep('data-hsp-act="open">Open POS', 'data-hsp-act="open" onclick="openHspPos()">Open POS')), "local")
+    fault("add a link", fp_app(rep('<div class="panel-title" title="Venue revenue">Venue Revenue</div>',
+                                   '<div class="panel-title" title="Venue revenue"><a href="#pos">Venue Revenue</a></div>')), "local")
+    fault("edit a dispatcher case argument (core)", fp_app(rep("renderHospitalityRevenue('main'); break;", "renderHospitalityRevenue('pos'); break;")), "shared")
+    fault("a plain string in an owned symbol (not markup)", fp_app(rep("String(trdUnitCount())", "String(trdUnitCount()) + ' units'")), "local")
+    fault("the industry object's compute changes", fp_app(rep("compute: () => ({ total: hspTotals", "compute: () => ({ total: 2 * hspTotals")), "local")
+    fault("eval inside an owned symbol", fp_app(rep("function trdUnitCount() { return", "function trdUnitCount() { eval('1'); return")), "shared")
+    fault("an owned symbol writes a window global", fp_app(rep("function trdUnitCount() { return", "function trdUnitCount() { window.__trdX = 1; return")), "shared")
+    fault("delete a declaration", fp_app(FIXTURE_APP.replace("  function unusedHelper() { return 1; }\n", "")), "shared")
+    fault("start-up code changes", fp_app(rep("  renderApp();\n})();", "  renderApp();\n  renderApp();\n})();")), "shared")
+    fault("<script> text inside a template", fp_app(rep("window.__hspInline = 1;", "window.__hspInline = 2;")), "local")
+    fault("logic in a spine view (expenses, every industry)", fp_app(rep("function renderExpenses() { return", "function renderExpenses() { STATE.x = 1; return")), "shared")
+    fault("prefix rule and graph disagree (hspLabelForTrd is Trading's)", fp_app(rep("n > 1 ? 'Units' : 'Unit'", "n > 2 ? 'Units' : 'Unit'")), "shared")
+    fault("logic in two industries (hsp and trd)",
+          fp_app(rep("a + Number(r.ttc_usd || 0)", "a - Number(r.ttc_usd || 0)", rep("return (STATE.trdRows || []).length;", "return (STATE.trdRows || []).length + 1;"))), "shared")
+    fault("a new declaration called by core", fp_app(rep("  function renderApp() {\n    const el", "  function bootX() { return 1; }\n  function renderApp() {\n    bootX();\n    const el")), "shared")
+    fault("markup in a title attribute", fp_app(rep('title="Venue revenue"', 'title="<b>Venue</b> revenue"')), "local")
+    fault("sw.js beyond its stamp", fp_files(app=[("M", "sw.js", b"const SHELL_CACHE = 'isabi-mfg-v1.0.0';\n", b"const SHELL_CACHE = 'isabi-mfg-v1.0.0';\nself.skipWaiting();\n")]), "shared")
+    fault("index.html script", fp_files(app=[("M", "index.html", b"<html><body><div id=a>x</div><script>a()</script></body></html>", b"<html><body><div id=a>x</div><script>b()</script></body></html>")]), "shared")
+    fault("index.html id", fp_files(app=[("M", "index.html", b"<html><body><div id=\"a\">x</div></body></html>", b"<html><body><div id=\"b\">x</div></body></html>")]), "shared")
+    fault("another JS module", fp_files(app=[("M", "js/daily_ops.js", b"var a=1;", b"var a=2;")]), "shared")
+    fault("i18n engine code beyond rules", fp_files(app=[("M", "build/i18n_engine.js", b"function tr(s){ return s; }\n", b"function tr(s){ return s + ''; }\n")]), "shared")
+    fault("an Edge function", fp_files(site=[("M", "functions/_lib/d1_store.js", b"export const A = 1;\n", b"export const A = 2;\n")]), "shared")
+    fault("a deleted file", fp_files(app=[("D", "css/app.css", FIXTURE_CSS.encode(), None)]), "shared")
+    fault("a renamed file", fp_files(app=[("R100", "css/app2.css", FIXTURE_CSS.encode(), FIXTURE_CSS.encode())]), "shared")
+    fault("a seed file", fp_files(app=[("M", "js/seed_manifest.js", b"a", b"b")]), "shared")
+    fault("an unregistered gate nobody named", fp_files(app=[("A", "build/verify_new_thing.mjs", None, b"x")]), "shared")
+    fault("core suite verify_mfg.mjs", fp_files(app=[("M", "build/verify_mfg.mjs", b"a", b"b")]), "shared")
+    fault("a markup string passed to includes() (logic reads it)", fp_app(rep('<tr class="totals-row">', '<tr class="totals-line">')), "local")
+    fault("a markup string compared with ===", fp_app(rep('<b class="nil"></b>', '<b class="none"></b>')), "local")
+    # Red-team 2026-12-08 round 1
+    moved = FIXTURE_APP.replace("  renderApp();\n})();", "})();").replace("  'use strict';\n", "  'use strict';\n  renderApp();\n", 1)
+    fault("the start-up call moved above const STATE (boot order)", fp_app(moved), "shared")
+    swapped = rep("  const HSP_RATE = computeHspRate();\n  const HSP_LABELS = { venue: 'Venue', till: 'Till' };\n",
+                  "  const HSP_LABELS = { venue: 'Venue', till: 'Till' };\n  const HSP_RATE = computeHspRate();\n")
+    fault("two declarations swap places", fp_app(swapped), "shared")
+    css_swap = FIXTURE_CSS.replace(".trd-sales-panel { color: red; }\n.trd-sales-panel { color: blue; }",
+                                   ".trd-sales-panel { color: blue; }\n.trd-sales-panel { color: red; }")
+    r_swap = fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), css_swap.encode())])
+    fault("two CSS rules swap (the other one wins)", r_swap, "cosmetic")
+    check(r_swap["industries"] == ["trd"], f"3 fault detail: the swapped rules are Trading's ({r_swap['industries']})")
+    fault("rename a class a gate reads through class=\"...\" text", fp_app(rep('<td class="mono">', '<td class="mono-id">')), "local")
+    r_tone = fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("color: green", "color: lime").encode())])
+    fault("CSS on a class a shared helper writes through ${...}", r_tone, "propagation")
+    check(r_tone["industries"] == "all", f"3 fault detail: .tone-ok reaches every industry ({r_tone['industries']})")
+    r_pfx = fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("color: teal", "color: navy").encode())])
+    fault("CSS on a class built from a run-time prefix (status-${...})", r_pfx, "propagation")
+    check(r_pfx["industries"] == "all", f"3 fault detail: .status-on reaches every industry ({r_pfx['industries']})")
+    r_not = fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("margin: 0; }", "margin: 1px; }").encode())])
+    fault("CSS :not(.x) styles everything else", r_not, "propagation")
+    check(r_not["industries"] == "all", f"3 fault detail: :not() is every industry ({r_not['industries']})")
+    fault("edit a helper a start-up const calls", fp_app(rep("function computeHspRate() { return 1.11; }", "function computeHspRate() { return 1.12; }")), "shared")
+    fault("edit a value computed at start-up", fp_app(rep("const HSP_RATE = computeHspRate();", "const HSP_RATE = computeHspRate() * 2;")), "shared")
+    fault("a new value computed at start-up that only hsp reads",
+          fp_app(rep("    const lbl = HSP_LABELS.venue;\n", "    const lbl = HSP_LABELS.venue + HSP_X;\n",
+                     rep("  const HSP_LABELS = {", "  const HSP_X = computeHspRate();\n  const HSP_LABELS = {"))), "shared")
+    fault("hsp logic beside a shared helper's markup",
+          fp_app(rep("a + Number(r.ttc_usd || 0)", "a - Number(r.ttc_usd || 0)", rep('<div class="kpi-lbl">', '<div class="kpi-lbl" style="gap:2px">'))), "shared")
+    fault("search terms changed", fp_files(app=[("M", "build/i18n_dict.json", b'{"ar": {}, "search_terms": {"a": ["b"]}}', b'{"ar": {}, "search_terms": {"a": ["c"]}}')]), "shared")
+    fault("an existing translation edited", fp_files(app=[("M", "build/i18n_dict.json", b'{"ar": {"Save": "x"}}', b'{"ar": {"Save": "y"}}')]), "cosmetic")
+    # Red-team 2026-12-08 round 2
+    fault("a const that calls a function expression where it stands, used by hsp",
+          fp_app(rep("    const lbl = HSP_LABELS.venue;\n", "    const lbl = HSP_LABELS.venue + HSP_Z;\n",
+                     rep("  const HSP_LABELS = {", "  const HSP_Z = function () { return computeHspRate(); }();\n  const HSP_LABELS = {"))), "shared")
+    fault("a const that calls with ?.() at start-up, used by hsp",
+          fp_app(rep("    const lbl = HSP_LABELS.venue;\n", "    const lbl = HSP_LABELS.venue + HSP_Q;\n",
+                     rep("  const HSP_LABELS = {", "  const HSP_Q = computeHspRate?.();\n  const HSP_LABELS = {"))), "shared")
+    check(ASO.load_time_calls(RS._tokenize_js_ast("const A = (function () { boot(); }());"))
+          and not ASO.load_time_safe(RS._tokenize_js_ast("const A = function () { boot(); }();")),
+          "3 (function () {...}()) and function () {...}() are start-up calls, never a plain definition")
+    many = "".join(".dup { color: red; }\n" for _ in range(1500))
+    t_css = time.time()
+    css_big = ASO.css_changed_selectors(many + ".dup { color: blue; }\n", ".dup { color: blue; }\n" + many)
+    check(css_big == [("", ".dup")] and time.time() - t_css < 10,
+          f"3 1,500 repeated CSS rules with one moved: still found, in {time.time() - t_css:.1f}s (large middles are all counted)")
+    check(len(faults) >= 30, f"3 at least 30 seeded faults ({len(faults)})")
+    tr_edit = fp_files(app=[("M", "build/i18n_dict.json", b'{"ar": {"Save": "x"}}', b'{"ar": {"Save": "y"}}')])
+    check(tr_edit["industries"] == "all", f"3 fault detail: an edited translation can show on any screen ({tr_edit['industries']})")
+
+    positive("copy text in an hsp render function", fp_app(rep("Venue Revenue</div>", "Venue Takings</div>")), "cosmetic", ["hsp"])
+    positive("style attribute in an hsp render function", fp_app(rep('style="padding:12px"', 'style="padding:14px"')), "cosmetic", ["hsp"])
+    positive("title attribute", fp_app(rep('title="Venue revenue"', 'title="Revenue by venue"')), "cosmetic", ["hsp"])
+    positive("a new non-hook class", fp_app(rep('class="panel-card hsp-rev-panel"', 'class="panel-card hsp-rev-panel hsp-rev-wide"')), "cosmetic", ["hsp"])
+    positive("copy in a Manufacturing slot view", fp_app(rep('<span class="sales-chip">Sales</span>', '<span class="sales-chip">Deliveries</span>')), "cosmetic", ["mfg"])
+    positive("copy in a spine view is every industry, one view", fp_app(rep('title="All costs">Expenses', 'title="All costs">Costs')), "propagation", "all")
+    positive("logic in an owned symbol", fp_app(rep("a + Number(r.ttc_usd || 0)", "a + Number(r.ttc_usd || 0) * 1")), "local", ["hsp"])
+    positive("a new helper only hsp calls", fp_app(rep("  function renderHospitalityRevenue(mode) {\n    const rows",
+                                                       "  function hspNote() { return 1; }\n  function renderHospitalityRevenue(mode) {\n    hspNote();\n    const rows")), "local", ["hsp"])
+    positive("CSS on a class only hsp writes", fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("border: 1px solid #ccc", "border: 2px solid #ccc").encode())]), "cosmetic", ["hsp"])
+    positive("CSS inside @media on an hsp class", fp_files(app=[("M", "css/app.css", FIXTURE_CSS.encode(), FIXTURE_CSS.replace("padding: 4px; } }", "padding: 6px; } }").encode())]), "cosmetic", ["hsp"])
+    positive("new DICT strings can show on any screen (case-insensitive and composed matches)",
+             fp_files(app=[("M", "build/i18n_dict.json", b'{"ar": {}}', b'{"ar": {"Save": "x"}}')]), "cosmetic", "all")
+    positive("a new data const only hsp reads", fp_app(rep("    const lbl = HSP_LABELS.venue;\n", "    const lbl = HSP_LABELS.venue + HSP_Y.a;\n",
+                                                           rep("  const HSP_LABELS = {", "  const HSP_Y = { a: 'x' };\n  const HSP_LABELS = {"))), "local", ["hsp"])
+    positive("index.html copy", fp_files(app=[("M", "index.html", b"<html><body><p class=\"x\">Hi</p></body></html>", b"<html><body><p class=\"x\">Hello</p></body></html>")]), "propagation", "all")
+    loc_dict = fp_app(rep("a + Number(r.ttc_usd || 0)", "a + Number(r.ttc_usd || 0) * 1"),
+                      extra_app=[("M", "build/i18n_dict.json", b'{"ar": {}}', b'{"ar": {"Save": "x"}}')])
+    check(loc_dict["kind"] == "shared",
+          f"3 control: hsp logic plus new DICT strings is Shared core (a translation reaches every industry) ({loc_dict['kind']})")
+    gate_only = fp_files(site=[("M", "build/verify_release_tiers.py", b"a", b"b")])
+    check(gate_only["kind"] == "shared", "3 control: an unregistered isabi gate nobody named is shared (as today's tier)")
+    no_ctx = RS.compute_footprint([("M", "js/app.js", FIXTURE_APP.encode(), rep('class="panel-card hsp-rev-panel"', 'class="panel-card hsp-rev-panel hsp-rev-wide"').encode())], [])
+    check(no_ctx["kind"] == "local", "3 control: with no hook index every class is a hook (a class edit is not cosmetic)")
+
+    import release_batch as RB
+    check(RB._release_tier({"tier": "full", "footprint": {"kind": "local"}}) == "local"
+          and RB._release_tier({"tier": "full"}) == "shared" and RB._release_tier(None) == "shared"
+          and RB._release_tier({"footprint": {"kind": "weird"}}) == "shared"
+          and RB._keep_footprint({"footprint": {"kind": "cosmetic"}}) == {"footprint": {"kind": "cosmetic"}}
+          and RB._keep_footprint({"tier": "full"}) == {},
+          "3 release_batch logs releaseTier from the footprint (shared when none) and keeps it on a full downgrade")
+
+    # ---------------------------------------------------------------------------- 4. markup reader details
+    print("4. markup-only reader")
+    toks = lambda s: RS._tokenize_js_ast(s)  # noqa: E731
+    a = toks("x = `<div class=\"a ${b} c\">t</div>`;")
+    bb = toks("x = `<div class=\"a ${b} d\">t</div>`;")
+    check(ASO.markup_only_diff(a, bb, {"classes": set(), "classPrefixes": set(), "classSubstrings": set(), "ids": set(), "idPrefixes": set(), "data": set(), "anyData": False})[0],
+          "4a a class word next to a slot may change when it is no hook")
+    c = toks("x = `${b}-total`;")
+    d = toks("x = `${b}-sum`;")
+    check(not ASO.markup_only_diff(c, d, None)[0], "4b a template with no tag (a key) is not markup")
+    e = toks("x = '<td class=\"r\">' + v + '</td>';")
+    f = toks("x = '<td class=\"r\" style=\"color:red\">' + v + '</td>';")
+    check(ASO.markup_only_diff(e, f, None)[0], "4c an HTML string literal may gain a style")
+    check(ASO.css_changed_selectors(".a{x:1}", "/* c */ .a{ x:1 }") == [], "4d CSS comments and spacing are no change")
+    check(ASO.selector_classes("div > span") is None and ASO.selector_classes(".a .b, .c") == [{"a", "b"}, {"c"}],
+          "4e a selector part with no class styles any element")
+    hk = ASO.scan_hooks(["document.querySelector('.foo-bar'); el.classList.add('is-x'); el.dataset.rowId; $('myId'); q(`.pre-${k}`); s('[class*=\"tip\"]');"])
+    check({"foo-bar", "is-x"} <= hk["classes"] and "data-row-id" in hk["data"] and "myId" in hk["ids"]
+          and "pre-" in hk["classPrefixes"] and "tip" in hk["classSubstrings"] and ASO.is_hook_class("big-tipbox", hk),
+          "4f hooks: selectors, classList, dataset, $() ids, run-time prefixes, [class*=] substrings")
+
+    # ---------------------------------------------------------------------------- 5. the real js/app.js
+    print("5. real isabi-app js/app.js and css/app.css")
+    app_dir = Path(os.environ.get("ISABI_APP_SRC") or (BUILD.parent.parent / "isabi-app"))
+    real_js = app_dir / "js" / "app.js"
+    real_css = app_dir / "css" / "app.css"
+    real_cases = 0
+    if not (real_js.is_file() and real_css.is_file()):
+        print(f"  NOTE real checkout not found at {app_dir}: section 5 skipped (0 real cases)")
+    else:
+        src = real_js.read_bytes()
+        ctx = RS.git_footprint_context(BUILD.parent, app_dir, base_site="HEAD", head_site="HEAD", base_app="HEAD", head_app="HEAD")
+
+        def real(label: str, old: bytes, new: bytes, kind: str, industries=None, exact: bool = False) -> None:
+            nonlocal real_cases
+            if src.count(old) < 1:
+                print(f"  NOTE real case '{label}' not applicable (anchor not found)")
+                return
+            head = src.replace(old, new, 1)
+            t0 = time.time()
+            fp = RS.compute_footprint([("M", "js/app.js", src, head)], [], ctx=ctx, known_release_gates=set())
+            real_cases += 1
+            ok = (fp["kind"] == kind and (industries is None or fp["industries"] == industries)) if exact else at_least(fp, kind)
+            check(ok, f"5 real: {label}: {fp['kind']} {fp['industries']} ({time.time() - t0:.1f}s) [{fp.get('why', '')[:80]}]")
+
+        real("copy in renderHospitalityEnergy", b"Resort Diesel Tank Reserves</div>", b"Resort Diesel Tank Reserve</div>", "cosmetic", ["hsp"], exact=True)
+        real("logic in renderHospitalityEnergy", b"Number(r.diesel_used_l || 1));", b"Number(r.diesel_used_l || 2));", "local", ["hsp"], exact=True)
+        real("hook class kpi-card dropped in hsp", b'<div class="kpi-card">\n          <div class="kpi-lbl">Resort Diesel',
+             b'<div class="kpi-tile">\n          <div class="kpi-lbl">Resort Diesel', "local")
+        real("shared helper esc", b"function esc(", b"function esc(__x, ", "shared", exact=True)
+        real("dispatcher (core)", b"case 'hsp_floor': wsHtml = renderHospitalityRevenue('floor'); break;",
+             b"case 'hsp_floor': wsHtml = renderHospitalityRevenue('main'); break;", "shared", exact=True)
+        css_src = real_css.read_bytes()
+        old_css = b".kpi-lbl,\n.kpi-label {\n  display: flex;"
+        if css_src.count(old_css):
+            fp = RS.compute_footprint([("M", "css/app.css", css_src, css_src.replace(old_css, old_css + b" letter-spacing: .01em;", 1))], [], ctx=ctx, known_release_gates=set())
+            real_cases += 1
+            check(fp["kind"] == "propagation" and fp["industries"] == "all", f"5 real: CSS .kpi-lbl is Cross-industry visual for all ({fp['kind']}, {fp['industries']})")
+
+        # Cases made from today's file itself, so they never fall away when the anchors above move.
+        an_real = ASO.analyze_cached(src)
+        owned = sorted(n for n, v in (an_real.get("symbols") or {}).items()
+                       if v["owners"] != "all" and len(v["owners"]) == 1 and n.startswith("render"))
+        dyn_copy = ""
+        for nm in owned[:8]:
+            ind = an_real["symbols"][nm]["owners"][0]
+            start = src.find(f"function {nm}(".encode())
+            if start < 0:
+                continue
+            end = src.find(b"\n  function ", start + 10)
+            m = re.search(rb">([A-Z][a-z]{3,})</", src[start:end if end > 0 else len(src)])
+            if not m:
+                continue
+            pos = start + m.end(1)
+            fp = RS.compute_footprint([("M", "js/app.js", src, src[:pos] + b"x" + src[pos:])], [], ctx=ctx, known_release_gates=set())
+            real_cases += 1
+            if fp["kind"] == "cosmetic" and fp["industries"] == [ind]:
+                dyn_copy = f"{nm} ({ind})"
+                break
+        check(bool(dyn_copy), f"5 real: a copy edit in a one-industry render function is Cosmetic for that industry ({dyn_copy or 'none found in ' + str(owned[:8])})")
+        if owned:
+            nm = owned[0]
+            start = src.find(f"function {nm}(".encode())
+            brace = src.find(b"{", start)
+            if start >= 0 and brace > start:
+                fp = RS.compute_footprint([("M", "js/app.js", src, src[:brace + 1] + b" void 0;" + src[brace + 1:])], [], ctx=ctx, known_release_gates=set())
+                real_cases += 1
+                check(at_least(fp, "local") and fp["industries"] != [], f"5 real: a statement added to {nm} is never below One industry ({fp['kind']} {fp['industries']})")
+        check(real_cases >= 4, f"5 real cases run: {real_cases} (at least 4 when the isabi-app checkout is here)")
+
+    print(f"\n{PASSES} passed, {len(FAILS)} failed, {len(faults)} seeded faults, {time.time() - t_start:.1f}s")
+    if FAILS:
+        print("FAILED:\n  " + "\n  ".join(FAILS))
+        return 1
+    print("GATE: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    finally:
+        import shutil
+        shutil.rmtree(_TMP_CACHE, ignore_errors=True)

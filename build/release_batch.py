@@ -4247,7 +4247,8 @@ def _peel(cwd: Path, entry_ids: list[str], *, probe: dict, quiet: bool = False) 
         # downgrade a "full" batch (or narrow a scoped gate union) during a probe, or the failing check is skipped.
         if (batch.get("scope") or {}).get("tier") == "full" or (new.get("scope") or {}).get("tier") == "scoped":
             new["scope"] = {"tier": "full", "reason": "probing failure on peeled batch",
-                            "changedApp": [], "changedSite": [], "gates": [], "scopeHash": ""}
+                            "changedApp": [], "changedSite": [], "gates": [], "scopeHash": "",
+                            **_keep_footprint(new.get("scope"))}
         if new["entries"]:
             RL.renew(cwd, quiet=True, extra={"version": f"v{new['shell']}" if new["shell"] else "no shell change",
                                              "purpose": f"batch release of {len(new['entries'])}",
@@ -4685,7 +4686,8 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     for eid in ids:
         fields = {"state": "shipped", "shippedVersion": shell, "shippedAt": RL._iso(RL._now()),
                   "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None,
-                  "speedCheck": speed_check, "releaseScope": scope_tier}
+                  "speedCheck": speed_check, "releaseScope": scope_tier,
+                  **({"releaseTier": _release_tier(batch.get("scope"))} if RS.tiers_mode() != "off" else {})}
         if post_sweep_doc is not None:
             fields["postDeploySweep"] = post_sweep_doc
         if batch.get("microLane"):
@@ -5915,7 +5917,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             want = ("static", "gates", "main", "sync")
         else:
             batch["scope"] = {"tier": "full", "reason": scope.get("reason") or ("--full requested" if full else "full suite"),
-                              "changedApp": [], "changedSite": [], "gates": [], "scopeHash": ""}
+                              "changedApp": [], "changedSite": [], "gates": [], "scopeHash": "", **_keep_footprint(scope)}
             level = "full" if (full or not shell) else "suites"
             want = ("static", "gates", "main", "sync") if level == "full" else ("static", "gates", "main")
         units = [u for u in _lead_units(wt_site, wt_app, batch, scope=batch["scope"]) if u["step"] in want]
@@ -6288,6 +6290,20 @@ def _gate_command(gate: str, cwd: Path, app: Path) -> tuple[Path, list[str]]:
     return repo, [("node" if argv[0] == "node" else sys.executable), script, *argv[2:]]
 
 
+def _release_tier(scope: dict | None) -> str:
+    """Release Lanes Phase 1 (shadow): the footprint kind of a batch scope, logged as `releaseTier` beside
+    `releaseScope`; `shared` when no footprint was computed. Nothing routes on it yet."""
+    fp = scope.get("footprint") if isinstance(scope, dict) else None
+    kind = str((fp or {}).get("kind") or "") if isinstance(fp, dict) else ""
+    return kind if kind in RS.FOOTPRINT_KINDS else "shared"
+
+
+def _keep_footprint(scope: dict | None) -> dict:
+    """The footprint of a scope that is being replaced by a full one (kept for the shadow log, never for routing)."""
+    fp = scope.get("footprint") if isinstance(scope, dict) else None
+    return {"footprint": fp} if isinstance(fp, dict) else {}
+
+
 def _sync_takes_scoped_fast_track(cwd: Path) -> bool:
     """Does the sync_app.py of this batch know --scoped-fast-track?"""
     try:
@@ -6333,6 +6349,7 @@ def _compute_batch_scope(cwd: Path, app: Path, batch: dict, *, force_full: bool 
                     "changedSite": [],
                     "gates": [],
                     "scopeHash": "",
+                    **_keep_footprint(res),
                 }
     return res
 
@@ -7296,7 +7313,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             else f"{RS.FAST_TRACK_ENV}=off"
         )
         eff_scope = {"tier": "full", "reason": why_full,
-                     "changedApp": [], "changedSite": [], "gates": [], "scopeHash": ""}
+                     "changedApp": [], "changedSite": [], "gates": [], "scopeHash": "", **_keep_footprint(batch.get("scope"))}
         if batch.get("scope") != eff_scope:
             batch["scope"] = eff_scope
             _write_local_json(cwd, BATCH_FILE, batch)
@@ -7877,6 +7894,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     rec = {"at": RL._iso(done_now), "version": shell, "holder": batch.get("holder"), "pc": socket.gethostname(),
            "changes": len(ids), "cap": batch.get("cap"), "leftOut": len(batch.get("left_out") or []),
            "releaseScope": str(eff_scope.get("tier") or "full"),
+           **({"releaseTier": _release_tier(eff_scope)} if RS.tiers_mode() != "off" else {}),
            "microLane": bool(batch.get("microLane")), "bypassedFull": len(batch.get("bypassedIds") or []),
            "secs": st["secs"], "totalSecs": round(total, 1),
            "lockSecs": lock_secs, "takenAt": taken_iso,

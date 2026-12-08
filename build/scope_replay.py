@@ -23,6 +23,7 @@ import argparse
 import ast
 import collections
 import concurrent.futures
+import contextlib
 import datetime as dt
 import functools
 import html.parser
@@ -1029,6 +1030,26 @@ def _merge_base_diff_entries(repo: pathlib.Path, part: dict[str, Any] | None) ->
     return _diff_tree_entries(repo, base_sha, part["p2"])
 
 
+@contextlib.contextmanager
+def _env(values: dict[str, str | None]):
+    """Set (or with None, remove) environment variables for one call and put them back afterwards: with --workers 1
+    the workers run in this process."""
+    saved = {k: os.environ.get(k) for k in values}
+    try:
+        for k, v in values.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def _replay_worker(args: tuple[str, str, dict[str, Any], set[tuple[str, str, str]], dict[str, Any]]) -> dict[str, Any]:
     RS._tokenize_js_ast = _fast_tokenize_js_ast
     app_repo_s, site_repo_s, unit, known_gates, hook_idx = args
@@ -1054,12 +1075,13 @@ def _replay_worker(args: tuple[str, str, dict[str, Any], set[tuple[str, str, str
     app_changes = _to_rs_changes(app_entries, app_blobs)
     site_changes = _to_rs_changes(site_entries, site_blobs)
 
-    scope_res = RS.classify_diff_blobs(
-        app_changes=app_changes,
-        site_changes=site_changes,
-        entry_gates=(),
-        known_release_gates=known_gates,
-    )
+    with _env({RS.TIERS_ENV: "off"}):   # Phase 0 replays today's tier only (the footprint has --footprint)
+        scope_res = RS.classify_diff_blobs(
+            app_changes=app_changes,
+            site_changes=site_changes,
+            entry_gates=(),
+            known_release_gates=known_gates,
+        )
 
     app_js_info = None
     for _st, p, o, n in app_entries:
@@ -1717,6 +1739,166 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     return md_text
 
 
+# ----------------------------------------------------------------------- Phase 1: footprint replay (before / after)
+
+_FOOTPRINT_NAMES = {
+    "cosmetic": BUCKET_COSMETIC,
+    "local": BUCKET_ONE_INDUSTRY,
+    "propagation": BUCKET_CROSS_VISUAL,
+    "shared": BUCKET_SHARED_CORE,
+}
+
+
+def _footprint_worker(args: tuple[str, str, str, dict[str, Any], set[tuple[str, str, str]]]) -> dict[str, Any]:
+    """One merge through classify_diff_blobs with a git footprint context at merge base and tip (no token cache
+    beyond release_scope's own two, so a worker holds at most two js/app.js token lists)."""
+    import time as _time
+    RS._tokenize_js_ast = _ORIG_TOKENIZE_JS_AST
+    app_repo_s, site_repo_s, ref, unit, known_gates = args
+    app_repo, site_repo = pathlib.Path(app_repo_s), pathlib.Path(site_repo_s)
+
+    def _base(repo: pathlib.Path, part: dict[str, Any] | None) -> tuple[str, str]:
+        if not part:
+            return ref, ref
+        mb = _git_lines(repo, ["merge-base", part["p1"], part["p2"]], check=False)
+        return (mb[0].strip() if mb and mb[0].strip() else part["p1"]), part["p2"]
+
+    b_app, h_app = _base(app_repo, unit["app"])
+    b_site, h_site = _base(site_repo, unit["site"])
+    app_entries = _diff_tree_entries(app_repo, b_app, h_app) if unit["app"] else []
+    site_entries = _diff_tree_entries(site_repo, b_site, h_site) if unit["site"] else []
+    app_blobs = _read_blobs(app_repo, [s for _st, _p, o, n in app_entries for s in (o, n)])
+    site_blobs = _read_blobs(site_repo, [s for _st, _p, o, n in site_entries for s in (o, n)])
+
+    def _changes(entries, blobs):
+        return [(st, p, None if set(o) == {"0"} else blobs.get(o), None if set(n) == {"0"} else blobs.get(n))
+                for st, p, o, n in entries]
+
+    ctx = RS.git_footprint_context(site_repo, app_repo, base_site=b_site, head_site=h_site, base_app=b_app, head_app=h_app)
+    t0 = _time.time()
+    # Every unit, even after one is already Shared core; the footprint on whatever ISABI_TIERS says.
+    with _env({RS.TIERS_ENV: None, RS.FOOTPRINT_EXHAUSTIVE_ENV: "1"}):
+        res = RS.classify_diff_blobs(app_changes=_changes(app_entries, app_blobs), site_changes=_changes(site_entries, site_blobs),
+                                     entry_gates=(), known_release_gates=set(known_gates), footprint_ctx=ctx)
+    fp = res.get("footprint") or {}
+    return {
+        "ci": unit["ci"], "title": unit["title"], "holder": unit["holder"], "kind": unit["kind"],
+        "appSha": unit["app"]["sha"][:10] if unit["app"] else None,
+        "siteSha": unit["site"]["sha"][:10] if unit["site"] else None,
+        "tier": res.get("tier", "full"),
+        "footprint": fp,
+        "secs": round(_time.time() - t0, 1),
+        "changedFiles": [p for _st, p, _o, _n in app_entries][:30] + [f"isabi/{p}" for _st, p, _o, _n in site_entries if not p.startswith("app/")][:20],
+    }
+
+
+def run_footprint_replay(app_repo: pathlib.Path, site_repo: pathlib.Path, ref: str, limit: int, workers: int,
+                         phase0_json: pathlib.Path | None) -> dict[str, Any]:
+    sync_src = (site_repo / "build" / "sync_app.py").read_text(encoding="utf-8", errors="replace")
+    known_gates = RS.parse_release_gates_from_sync_src(sync_src)
+    units, pair_counts = walk_and_pair_batch_merges(app_repo, site_repo, ref, limit)
+    tasks = [(str(app_repo), str(site_repo), ref, u, known_gates) for u in units]
+    results: list[dict[str, Any]] = []
+    if workers > 1 and len(tasks) > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_footprint_worker, tasks))
+    else:
+        results = [_footprint_worker(t) for t in tasks]
+    phase0: dict[tuple[Any, Any], dict[str, Any]] = {}
+    if phase0_json and phase0_json.is_file():
+        for u in json.loads(phase0_json.read_text(encoding="utf-8")).get("replay", {}).get("units", []):
+            phase0[(u.get("appSha"), u.get("siteSha"))] = u
+    for r in results:
+        p0 = phase0.get((r["appSha"], r["siteSha"])) or {}
+        r["phase0Bucket"] = p0.get("bucket", "")
+        r["phase0StrictBucket"] = p0.get("strictRev2Bucket", "")
+        r["after"] = _FOOTPRINT_NAMES.get(str(r["footprint"].get("kind")), BUCKET_SHARED_CORE)
+    secs = [r["secs"] for r in results]
+    return {
+        "generatedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generatedDate": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),
+        "ref": ref,
+        "pairCounts": pair_counts,
+        "total": len(results),
+        "joinedPhase0": sum(1 for r in results if r["phase0Bucket"]),
+        "classifySecs": {"median": statistics.median(secs) if secs else 0.0, "max": max(secs) if secs else 0.0},
+        "units": results,
+    }
+
+
+def render_footprint_report(summary: dict[str, Any]) -> str:
+    buckets = (BUCKET_COSMETIC, BUCKET_ONE_INDUSTRY, BUCKET_CROSS_VISUAL, BUCKET_SHARED_CORE)
+    units = summary["units"]
+    total = max(1, summary["total"])
+    after = collections.Counter(u["after"] for u in units)
+    lines = [
+        f"# ISABI Release Footprint Replay, Phase 1 ({summary['generatedDate']})",
+        "",
+        f"The same **{summary['total']}** `batch:` merges as the Phase 0 replay (pairing on `{summary['ref']}`), each diffed "
+        "against its merge base and classified by `release_scope.classify_diff_blobs` with the Phase 1 footprint "
+        f"({summary['joinedPhase0']} joined to their Phase 0 row). One classification took {summary['classifySecs']['median']:.1f} s "
+        f"(median), {summary['classifySecs']['max']:.1f} s at most.",
+        "",
+        "## 1. After: footprint kind",
+        "",
+        "| Footprint | Merges | Share |",
+        "|---|---:|---:|",
+    ]
+    for b in buckets:
+        lines.append(f"| **{b}** | {after.get(b, 0)} | {100.0 * after.get(b, 0) / total:.1f}% |")
+    lines += [
+        "",
+        "## 2. Before and after (rows: Phase 0 strict Revision 2 bucket; columns: Phase 1 footprint)",
+        "",
+        "| Phase 0 strict bucket | " + " | ".join(buckets) + " |",
+        "|---|" + "---:|" * len(buckets),
+    ]
+    grid = collections.Counter((u["phase0StrictBucket"] or "(not joined)", u["after"]) for u in units)
+    for rb in list(buckets) + ["(not joined)"]:
+        if any(grid.get((rb, cb), 0) for cb in buckets):
+            lines.append(f"| {rb} | " + " | ".join(str(grid.get((rb, cb), 0)) for cb in buckets) + " |")
+    lines += [
+        "",
+        "Rows by Phase 0 domain intent (looser than strict Revision 2):",
+        "",
+        "| Phase 0 intent bucket | " + " | ".join(buckets) + " |",
+        "|---|" + "---:|" * len(buckets),
+    ]
+    grid2 = collections.Counter((u["phase0Bucket"] or "(not joined)", u["after"]) for u in units)
+    for rb in list(buckets) + ["(not joined)"]:
+        if any(grid2.get((rb, cb), 0) for cb in buckets):
+            lines.append(f"| {rb} | " + " | ".join(str(grid2.get((rb, cb), 0)) for cb in buckets) + " |")
+    narrower = [u for u in units if u["after"] != BUCKET_SHARED_CORE]
+    lines += [
+        "",
+        f"## 3. Every merge the footprint puts below Shared core ({len(narrower)}), for the hand check",
+        "",
+        "| Merge (app / site) | Title | Footprint | Industries | Units (file or declaration: kind, why) |",
+        "|---|---|---|---|---|",
+    ]
+    for u in narrower:
+        fp = u["footprint"]
+        inds = fp.get("industries")
+        inds_s = "all" if inds == "all" else (", ".join(inds) or "none")
+        ul = "; ".join(f"`{x['path']}` {x['kind']} ({str(x.get('why', ''))[:70]})" for x in (fp.get("units") or [])[:6])
+        title = u["title"].replace("|", "/").replace("batch: ", "")[:90]
+        lines.append(f"| `{u['appSha'] or '-'}` / `{u['siteSha'] or '-'}` | {title} | {u['after']} | {inds_s} | {ul.replace('|', '/')} |")
+    why_c = collections.Counter(str((u["footprint"].get("why") or "")).split(": ", 1)[-1][:90] for u in units if u["after"] == BUCKET_SHARED_CORE)
+    lines += [
+        "",
+        "## 4. Top reasons a merge stays Shared core",
+        "",
+        "| Reason (first shared unit) | Merges |",
+        "|---|---:|",
+    ]
+    for w, c in why_c.most_common(15):
+        lines.append(f"| {w.replace('|', '/')} | {c} |")
+    lines.append("")
+    md = "\n".join(lines)
+    _check_clean_markdown(md)
+    return md
+
+
 def run_replay(
     app_repo: pathlib.Path,
     site_repo: pathlib.Path,
@@ -1813,7 +1995,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--report-out", default="", help="Write Markdown report to this path (unless --dry)")
     ap.add_argument("--json-out", default="", help="Write full JSON output to this path (unless --dry)")
     ap.add_argument("--dry", action="store_true", help="Run replay and print JSON summary to stdout without writing files")
+    ap.add_argument("--footprint", action="store_true", help="Phase 1: replay the merges through the footprint classifier instead")
+    ap.add_argument("--phase0-json", default="", help="With --footprint: the Phase 0 JSON whose buckets each merge is joined to")
     args = ap.parse_args(argv)
+
+    if args.footprint:
+        fsum = run_footprint_replay(pathlib.Path(args.app_repo), pathlib.Path(args.site_repo), args.ref, max(1, args.limit),
+                                    max(1, args.workers), pathlib.Path(args.phase0_json) if args.phase0_json else None)
+        fmd = render_footprint_report(fsum)
+        if not args.dry:
+            if args.json_out:
+                jp = pathlib.Path(args.json_out)
+                jp.parent.mkdir(parents=True, exist_ok=True)
+                jp.write_text(json.dumps(fsum, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+            if args.report_out:
+                rp = pathlib.Path(args.report_out)
+                rp.parent.mkdir(parents=True, exist_ok=True)
+                rp.write_text(fmd + "\n", encoding="utf-8", newline="\n")
+        print(json.dumps({"total": fsum["total"], "after": dict(collections.Counter(u["after"] for u in fsum["units"])),
+                          "classifySecs": fsum["classifySecs"], "dry": bool(args.dry)}, ensure_ascii=False))
+        return 0
 
     summary = run_replay(
         app_repo=pathlib.Path(args.app_repo),

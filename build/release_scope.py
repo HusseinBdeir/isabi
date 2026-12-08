@@ -10,6 +10,7 @@ fails closed to `"full"`.
 from __future__ import annotations
 
 import ast
+import collections
 import difflib
 import hashlib
 import json
@@ -21,6 +22,10 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 FAST_TRACK_ENV = "ISABI_FAST_TRACK"
+# Release Lanes Phase 1: every classification also carries a `footprint` (see compute_footprint). `off` drops it and
+# gives today's output byte for byte; `shadow` (default) and `on` compute it. Nothing routes on it before Phase 3.
+TIERS_ENV = "ISABI_TIERS"
+FOOTPRINT_EXHAUSTIVE_ENV = "ISABI_FOOTPRINT_EXHAUSTIVE"
 
 _RE_CACHE = re.compile(rb"(isabi-mfg-v)[0-9]+(?:\.[0-9]+)*")
 _RE_HTML_VER = re.compile(rb"(__MFG_SHELL_VER\s*=\s*['\"])[0-9]+(?:\.[0-9]+)*(['\"])")
@@ -809,6 +814,29 @@ def _tokenize_js_ast(src_text: str) -> list[tuple[str, str, int, int, int, bool]
     return tokens
 
 
+_TOK_CACHE: "collections.OrderedDict[str, list | None]" = collections.OrderedDict()
+_TOK_CACHE_MAX = 2
+
+
+def _tokens_cached(text: str) -> list[tuple[str, str, int, int, int, bool]] | None:
+    """`_tokenize_js_ast(text)` kept for the last two texts: js/app.js base and head are about 370 MB of tokens each,
+    so the tier check and the footprint share one copy. Callers must not change the list; clear_token_cache() frees
+    it (classify_diff_blobs does on the way out)."""
+    key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if key in _TOK_CACHE:
+        _TOK_CACHE.move_to_end(key)
+        return _TOK_CACHE[key]
+    toks = _tokenize_js_ast(text)
+    _TOK_CACHE[key] = toks
+    while len(_TOK_CACHE) > _TOK_CACHE_MAX:
+        _TOK_CACHE.popitem(last=False)
+    return toks
+
+
+def clear_token_cache() -> None:
+    _TOK_CACHE.clear()
+
+
 def _split_js_statements(
     tokens: Sequence[tuple[str, str, int, int, int, bool]],
     target_brace: int,
@@ -1459,8 +1487,8 @@ def _classify_js_decl_module(
     except UnicodeDecodeError:
         return "full", (), f"{label} non-UTF-8", ()
 
-    toks_b = _tokenize_js_ast(tb)
-    toks_h = _tokenize_js_ast(th)
+    toks_b = _tokens_cached(tb)
+    toks_h = _tokens_cached(th)
     if toks_b is None or toks_h is None:
         return "full", (), f"{label} JS AST parse failed", ()
     if [(t[0], t[1]) for t in toks_b] == [(t[0], t[1]) for t in toks_h]:
@@ -2112,14 +2140,530 @@ def _classify_verify_script(
     return False, (), f"unregistered gate {repo_k}/{rel} not named in --gate"
 
 
+# ------------------------------------------------------------------------------- Release Lanes Phase 1: footprint
+# A footprint says where a change can show and what kind of change it is (plan 4.1 / 4.2):
+#   kind        cosmetic | local | propagation | shared  (owner-facing: Cosmetic, One industry, Cross-industry
+#               visual, Shared core). shared is today's full path; nothing narrower is ever proven by default.
+#   industries  the industries any part of the change can reach (mfg hsp trd re hld ins), or "all"
+#   views       the view ids it can reach, or "all"
+#   localIndustry  for kind local: the one industry whose logic changed; every other part of a local change stays
+#               inside that industry (a translation reaches every industry, so logic plus translations is shared)
+#   gates       gate files the change adds or edits (they run whatever the kind)
+#   units       one entry per file or js/app.js declaration, so Phase 3 can take the union of their gate sets
+# Per unit: cosmetic = CSS whose classes one industry writes, SVG, translation strings, a js/app.js declaration with
+# a markup-only diff (plan 4.2) owned by one industry; propagation = the same over several industries (a shared
+# helper's markup, shared CSS, index.html markup); local = any other edit of a declaration one industry owns
+# (app_symbol_owners.py; the name-prefix rules must agree, and its value must not be computed at start-up);
+# shared = everything else. Gate files a release runs anyway and stamp-only files are neutral. The combined kind
+# is the highest of shared > local > propagation > cosmetic; two local industries, or one industry's logic beside
+# a part that reaches other industries, are shared (red-team 2026-12-08).
+FOOTPRINT_KINDS = ("cosmetic", "local", "propagation", "shared")
+_KIND_RANK = {"neutral": -1, "cosmetic": 0, "propagation": 1, "local": 2, "shared": 3}
+_FP_ALL = "all"
+_RE_CSS_PATH = re.compile(r"^css/[A-Za-z0-9_./-]+\.css$")
+_RE_SVG_PATH = re.compile(r"^(?:css/brand/|img/|icons?/)?[A-Za-z0-9_./-]+\.svg$")
+_RE_GATE_DATA_PATH = re.compile(r"^build/[A-Za-z0-9_]+_(?:known|allow)\.json$")
+
+
+def tiers_mode() -> str:
+    """`off` | `shadow` | `on` from ISABI_TIERS (default shadow). Phase 1 routes nothing on it either way."""
+    raw = (os.environ.get(TIERS_ENV) or "").strip().lower()
+    if raw in ("off", "0", "false", "no"):
+        return "off"
+    return "on" if raw in ("on", "1", "true", "yes") else "shadow"
+
+
+class FootprintContext:
+    """What the footprint reads beyond the changed blobs, loaded on first use. Every loader may answer None
+    (unknown); the footprint then fails closed (no app.js: every class is anyone's; no hook sources: every class is
+    a hook)."""
+
+    def __init__(self, *, app_js=None, hook_sources=None, markup_sources=None):
+        self._app_js = app_js                    # callable(which: "base" | "head") -> bytes | None
+        self._hook_sources = hook_sources        # callable() -> {blob id: bytes} | None
+        self._markup_sources = markup_sources    # callable() -> {blob id: bytes} | None
+        self._memo: dict[str, object] = {}
+
+    def _get(self, key: str, fn):
+        if key not in self._memo:
+            try:
+                self._memo[key] = fn() if fn is not None else None
+            except Exception:   # a loader that breaks is unknown, never a crash of the classifier
+                self._memo[key] = None
+        return self._memo[key]
+
+    def app_js(self, which: str) -> bytes | None:
+        return self._get(f"app:{which}", (lambda: self._app_js(which)) if self._app_js else None)  # type: ignore[return-value]
+
+    def hooks(self):
+        import app_symbol_owners as ASO
+        src = self._get("hook_src", self._hook_sources)
+        return self._get("hooks", (lambda: ASO.hooks_for_blobs(src)) if src else None)
+
+    def markup_words(self) -> set[str] | None:
+        import app_symbol_owners as ASO
+        src = self._get("markup_src", self._markup_sources)
+        return self._get("words", (lambda: ASO.markup_words_for_blobs(src)) if src is not None else None)  # type: ignore[return-value]
+
+
+def _fp_unit(path: str, kind: str, industries, views, why: str, **extra) -> dict:
+    u = {"path": path, "kind": kind,
+         "industries": _FP_ALL if industries == _FP_ALL else sorted(industries),
+         "views": _FP_ALL if views == _FP_ALL else sorted(views), "why": why}
+    u.update(extra)
+    return u
+
+
+def _fp_shared(path: str, why: str) -> dict:
+    return _fp_unit(path, "shared", _FP_ALL, _FP_ALL, why)
+
+
+def _fp_union(a, b):
+    if a == _FP_ALL or b == _FP_ALL:
+        return _FP_ALL
+    return set(a) | set(b)
+
+
+def _fp_combine(units: list[dict]) -> dict:
+    live = [u for u in units if u["kind"] != "neutral"]
+    gates = sorted({g for u in units for g in u.get("gates", ())})
+    if not live:
+        out = {"kind": "cosmetic", "industries": [], "views": [], "why": "no file a user loads changed"}
+    else:
+        inds: object = set()
+        views: object = set()
+        for u in live:
+            inds = _fp_union(inds, u["industries"])
+            views = _fp_union(views, u["views"])
+        top = max(live, key=lambda u: _KIND_RANK[u["kind"]])
+        kind = top["kind"]
+        why = f"{top['path']}: {top['why']}"
+        local_inds = {i for u in live if u["kind"] == "local" for i in (u["industries"] if u["industries"] != _FP_ALL else ("all",))}
+        out = {"kind": kind}
+        if kind == "local":
+            if len(local_inds) != 1 or "all" in local_inds:
+                out = {"kind": "shared"}
+                why = f"logic changed in more than one industry ({', '.join(sorted(local_inds))})"
+            else:
+                x = next(iter(local_inds))
+                wider = next((u for u in live if u["kind"] != "local"
+                              and (u["industries"] == _FP_ALL or not set(u["industries"]) <= {x})), None)
+                if wider is not None:
+                    # One industry's gates would not check the other part (red-team 2026-12-08): shared.
+                    out = {"kind": "shared"}
+                    why = f"{x} logic beside {wider['path']}, which reaches other industries"
+                else:
+                    out["localIndustry"] = x
+        if out["kind"] == "shared":
+            inds, views = _FP_ALL, _FP_ALL
+        out["industries"] = _FP_ALL if inds == _FP_ALL else sorted(inds)  # type: ignore[arg-type]
+        vv = _FP_ALL if views == _FP_ALL else sorted(views)  # type: ignore[arg-type]
+        out["views"] = vv if vv == _FP_ALL or len(vv) <= 60 else _FP_ALL
+        out["why"] = why[:200]
+    if gates:
+        out["gates"] = gates
+    out["units"] = [{k: (v[:12] if isinstance(v, list) else v) for k, v in u.items()} for u in units[:30]]
+    if len(units) > 30:
+        out["unitsMore"] = len(units) - 30
+    return out
+
+
+def _fp_text(b: bytes | None) -> str | None:
+    if b is None:
+        return None
+    try:
+        return restamp_bytes(b).replace(b"\r\n", b"\n").decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _fp_merge_owner(an_b: dict | None, an_h: dict | None, name: str, in_base: bool):
+    import app_symbol_owners as ASO
+    inds: object = set()
+    views: object = set()
+    for an, present in ((an_b, in_base), (an_h, True)):
+        if an is None or not present:
+            continue
+        i, v = ASO.symbol_footprint(an, name)
+        inds = _fp_union(inds, i)
+        views = _fp_union(views, v)
+    if inds != _FP_ALL and not inds:
+        return _FP_ALL, _FP_ALL
+    return inds, views
+
+
+def _fp_app_js_units(base_b: bytes | None, head_b: bytes | None, ctx: FootprintContext) -> list[dict]:
+    import app_symbol_owners as ASO
+    path = "js/app.js"
+    if base_b is None or head_b is None:
+        return [_fp_shared(path, "added or deleted")]
+    try:
+        tb = base_b.replace(b"\r\n", b"\n").decode("utf-8")
+        th = head_b.replace(b"\r\n", b"\n").decode("utf-8")
+    except UnicodeDecodeError:
+        return [_fp_shared(path, "not UTF-8")]
+    toks_b, toks_h = _tokens_cached(tb), _tokens_cached(th)
+    if toks_b is None or toks_h is None:
+        return [_fp_shared(path, "does not read as JavaScript")]
+    if [(t[0], t[1]) for t in toks_b] == [(t[0], t[1]) for t in toks_h]:
+        return [_fp_unit(path, "neutral", set(), set(), "comments or whitespace only")]
+    an_b = ASO.analyze_cached(base_b, tokens=toks_b)
+    an_h = ASO.analyze_cached(head_b, tokens=toks_h)
+    if not (an_b.get("ok") and an_h.get("ok")):
+        return [_fp_shared(path, f"ownership not readable ({an_b.get('why') or an_h.get('why')})")]
+    st_b = ASO.split_app_statements(tb, toks_b)
+    st_h = ASO.split_app_statements(th, toks_h)
+    if st_b is None or st_h is None:
+        return [_fp_shared(path, "not one IIFE of statements")]
+
+    def _index(stmts):
+        decls: dict[str, list] = {}
+        others: list = []
+        for name, st in stmts:
+            if name:
+                decls.setdefault(name, []).append(st)
+            else:
+                others.append(_stmt_sig(st))
+        return decls, others
+
+    dec_b, oth_b = _index(st_b)
+    dec_h, oth_h = _index(st_h)
+    if oth_b != oth_h:
+        return [_fp_shared(path, "start-up code (a top-level statement that is not a declaration) changed")]
+    gone = sorted(set(dec_b) - set(dec_h))
+    if gone:
+        return [_fp_shared(path, f"declaration {gone[0]} removed")]
+    # The file runs top to bottom when the app starts (a const read above its own line throws for everyone), so
+    # the statements that were there keep their order; a new declaration may sit anywhere (judged below).
+    new_names = set(dec_h) - set(dec_b)
+
+    def _order(stmts, skip):
+        return [nm if nm else ("@", _stmt_sig(st)) for nm, st in stmts if not (nm and nm in skip)]
+
+    if _order(st_b, set()) != _order(st_h, new_names):
+        return [_fp_shared(path, "top-level statements moved (start-up order changed)")]
+    hooks = ctx.hooks()
+    units: list[dict] = []
+    for name, h_list in dec_h.items():
+        b_list = dec_b.get(name)
+        if b_list is not None and [_stmt_sig(s) for s in b_list] == [_stmt_sig(s) for s in h_list]:
+            continue
+        upath = f"{path}#{name}"
+        if len(h_list) != 1 or (b_list is not None and len(b_list) != 1):
+            units.append(_fp_shared(upath, "declared more than once"))
+            continue
+        if _APP_CORE_DENY_RE.match(name):
+            units.append(_fp_shared(upath, "core declaration"))
+            continue
+        h_st = h_list[0]
+        allowed = frozenset({name}) if name.startswith("window.") else frozenset()
+        if _has_unsafe_dynamic_tokens(h_st, allowed_window_names=allowed):
+            units.append(_fp_shared(upath, "eval, dynamic import, string timer or a window global written"))
+            continue
+        at_start = not ASO.load_time_safe(h_st) or (b_list is not None and not ASO.load_time_safe(b_list[0]))
+        inds, views = _fp_merge_owner(an_b, an_h, name, b_list is not None)
+        pfx = ASO.prefix_rule_industry(name)
+        if pfx == "" or (pfx and inds != _FP_ALL and inds != {pfx}):
+            inds, views = _FP_ALL, _FP_ALL      # a non-industry rule, or the two sources disagree
+        elif pfx and inds == _FP_ALL:
+            views = _FP_ALL
+        single = inds != _FP_ALL and len(inds) == 1
+        if b_list is None:
+            if at_start:
+                units.append(_fp_shared(upath, "new value computed when the app starts (every industry)"))
+            else:
+                units.append(_fp_unit(upath, "local", inds, views, "new declaration") if single
+                             else _fp_unit(upath, "shared", _FP_ALL, _FP_ALL, "new declaration, not one industry's"))
+            continue
+        ok, why = ASO.markup_only_diff(b_list[0], h_st, hooks)
+        if ok:
+            units.append(_fp_unit(upath, "cosmetic" if single else "propagation", inds, views, why))
+        elif at_start:
+            units.append(_fp_shared(upath, f"{why}; its value is computed when the app starts (every industry)"))
+        elif single:
+            units.append(_fp_unit(upath, "local", inds, views, why))
+        else:
+            units.append(_fp_unit(upath, "shared", _FP_ALL, _FP_ALL, f"{why}; reached by more than one industry"))
+    if not units:
+        units.append(_fp_shared(path, "the file changed but no declaration did (unreadable difference)"))
+    return units
+
+
+def _fp_css_unit(path: str, base_b: bytes | None, head_b: bytes | None, ctx: FootprintContext) -> dict:
+    import app_symbol_owners as ASO
+    tb, th = _fp_text(base_b), _fp_text(head_b)
+    if (base_b is not None and tb is None) or (head_b is not None and th is None):
+        return _fp_shared(path, "not UTF-8")
+    changed = ASO.css_changed_selectors(tb, th)
+    if changed is None:
+        return _fp_shared(path, "does not read as CSS (braces)")
+    if not changed:
+        return _fp_unit(path, "neutral", set(), set(), "comments or whitespace only")
+    words = ctx.markup_words()
+    ans = []
+    for which in ("base", "head"):
+        b = ctx.app_js(which)
+        if b is not None:
+            an = ASO.analyze_cached(b)
+            if an.get("ok"):
+                ans.append(an)
+    em_maps = [(an, ASO.class_emitters(an)) for an in ans]
+    inds: object = set()
+    views: object = set()
+    why = f"{len(changed)} rule(s)"
+    for _ctx_s, sel in changed:
+        parts = ASO.selector_classes(sel) if not sel.startswith("@") else None
+        if parts is None or not ans:
+            inds, views, why = _FP_ALL, _FP_ALL, f"rule {sel[:60]!r} styles elements of any screen"
+            break
+        for toks in parts:
+            for tok in toks:
+                if words is None or tok in words:
+                    inds, views, why = _FP_ALL, _FP_ALL, f"class .{tok} is written outside js/app.js (or unknown)"
+                    break
+                writers: set[str] = set()
+                for an, em in em_maps:
+                    writers |= ASO.class_writers(an, tok, em)
+                if not writers:
+                    inds, views, why = _FP_ALL, _FP_ALL, f"class .{tok} has no writer in js/app.js"
+                    break
+                for e in writers:
+                    found = [an for an in ans if e in (an.get("symbols") or {})]
+                    if not found:   # start-up code (@init) or a name only the other side has: every industry
+                        inds, views = _FP_ALL, _FP_ALL
+                        why = f"class .{tok} is written by start-up code or an unknown writer ({e})"
+                        break
+                    for an in found:
+                        i, v = ASO.symbol_footprint(an, e)
+                        inds, views = _fp_union(inds, i), _fp_union(views, v)
+                if inds == _FP_ALL:
+                    if not why.startswith("class ."):
+                        why = f"class .{tok} is written by code every industry runs"
+                    break
+            if inds == _FP_ALL:
+                break
+        if inds == _FP_ALL:
+            break
+    if inds != _FP_ALL and not inds:
+        inds, views = _FP_ALL, _FP_ALL
+    single = inds != _FP_ALL and len(inds) == 1
+    return _fp_unit(path, "cosmetic" if single else "propagation", inds, views, why)
+
+
+def _fp_index_html_unit(base_b: bytes | None, head_b: bytes | None, ctx: FootprintContext) -> dict:
+    import app_symbol_owners as ASO
+    path = "index.html"
+    tb, th = _fp_text(base_b), _fp_text(head_b)
+    if tb is None or th is None:
+        return _fp_shared(path, "added, deleted or not UTF-8")
+    if tb == th:
+        return _fp_unit(path, "neutral", set(), set(), "version stamps only")
+    for rx, what in ((_RE_SCRIPT_BLOCK, "<script>"), (_RE_STYLE_BLOCK, "<style>"), (_RE_HEAD_BLOCK, "<head>")):
+        if rx.findall(tb) != rx.findall(th):
+            return _fp_shared(path, f"{what} changed")
+    ok, why = ASO._markup_pair_ok(tb, th, ctx.hooks())
+    if not ok:
+        return _fp_shared(path, why)
+    return _fp_unit(path, "propagation", _FP_ALL, _FP_ALL, "shell markup only (every screen)")
+
+
+def compute_footprint(
+    app_changes: Sequence[tuple[str, str, bytes | None, bytes | None]],
+    site_changes: Sequence[tuple[str, str, bytes | None, bytes | None]],
+    *,
+    ctx: FootprintContext | None = None,
+    entry_gates: Sequence[str] = (),
+    known_release_gates: Iterable[tuple[str, str, str]] | None = None,
+) -> dict:
+    """The footprint of a change (see the block comment above). Never raises: an error is a shared footprint."""
+    ctx = ctx or FootprintContext()
+    try:
+        return _compute_footprint(app_changes, site_changes, ctx=ctx, entry_gates=entry_gates,
+                                  known_release_gates=set(known_release_gates or ()))
+    except Exception as exc:  # noqa: BLE001 - fail closed on anything unexpected
+        return {"kind": "shared", "industries": _FP_ALL, "views": _FP_ALL,
+                "why": f"footprint error: {type(exc).__name__}: {str(exc)[:120]}", "units": []}
+
+
+def _compute_footprint(app_changes, site_changes, *, ctx, entry_gates, known_release_gates) -> dict:
+    import app_symbol_owners as ASO
+    known = set(known_release_gates)
+    entry_pairs = _canonical_entry_gate_pairs(entry_gates)
+    units: list[dict] = []
+    ordered_site = sorted(site_changes, key=lambda x: 0 if x[1].replace("\\", "/").lstrip("/") == "build/sync_app.py" else 1)
+    deferred: list[tuple[str, str, bytes | None, bytes | None]] = []   # the costly ones: js/app.js and CSS
+    for status, rel, base_b, head_b in ordered_site:
+        p = rel.replace("\\", "/").lstrip("/")
+        if status.startswith(("R", "C")):   # same order as the tier check: a rename is never skipped as app/
+            units.append(_fp_shared(f"isabi/{p}", "renamed or copied"))
+            continue
+        if p == "app" or p.startswith("app/") or p == "functions/_lib/deployed_shell.js":
+            continue
+        if status == "D":
+            units.append(_fp_shared(f"isabi/{p}", "deleted"))
+            continue
+        if p == "build/sync_app.py":
+            kind, added, why = _classify_sync_app_gates_only(base_b, head_b, known_release_gates=known)
+            units.append(_fp_unit(f"isabi/{p}", "neutral", set(), set(), why, gates=[f"{g[0]}/{g[1]}" for g in added])
+                         if kind == "scoped" else _fp_shared(f"isabi/{p}", why))
+            continue
+        if _RE_VERIFY_GATE_PATH.match(p):
+            ok, _extra, why = _classify_verify_script("isabi", status, p, entry_gate_pairs=entry_pairs, known_release_gates=known)
+            units.append(_fp_unit(f"isabi/{p}", "neutral", set(), set(), why, gates=[f"isabi/{p}"]) if ok else _fp_shared(f"isabi/{p}", why))
+            continue
+        if p.endswith(".md"):
+            units.append(_fp_unit(f"isabi/{p}", "neutral", set(), set(), "notes"))
+            continue
+        units.append(_fp_shared(f"isabi/{p}", "Edge, tooling or showcase file (no footprint model yet)"))
+    for status, rel, base_b, head_b in app_changes:
+        p = rel.replace("\\", "/").lstrip("/")
+        if status.startswith(("R", "C")) or status == "D":
+            units.append(_fp_shared(p, "renamed, copied or deleted"))
+            continue
+        if p in ("sw.js", "manifest.json"):
+            if base_b is not None and head_b is not None and restamp_bytes(base_b).replace(b"\r\n", b"\n") == restamp_bytes(head_b).replace(b"\r\n", b"\n"):
+                continue
+            units.append(_fp_shared(p, "changed beyond the version stamp"))
+            continue
+        if p == "index.html":
+            units.append(_fp_index_html_unit(base_b, head_b, ctx))
+            continue
+        if p == "js/app.js":
+            deferred.append((status, p, base_b, head_b))
+            continue
+        if p == "js/i18n.js":
+            kind, why = _classify_i18n_js(base_b, head_b)
+            if kind == "stamp":
+                continue
+            if kind != "scoped":
+                units.append(_fp_shared(p, why))
+            elif _i18n_js_engine_text(_fp_text(base_b) or "") != _i18n_js_engine_text(_fp_text(head_b) or ""):
+                units.append(_fp_unit(p, "cosmetic", _FP_ALL, _FP_ALL, why))   # added rules can answer existing strings
+            else:
+                units.append(_fp_dict_unit(p, _i18n_js_dicts(base_b), _i18n_js_dicts(head_b)))
+            continue
+        if p == _I18N_ENGINE_REL:
+            eb, eh = _fp_text(base_b), _fp_text(head_b)
+            kind, why = ("full", "added, deleted or not UTF-8") if (eb is None or eh is None) else _classify_i18n_engine_rules(eb, eh, p, wrap=_I18N_ENGINE_WRAP)
+            if kind == "stamp":
+                continue
+            units.append(_fp_unit(p, "cosmetic", _FP_ALL, _FP_ALL, why) if kind == "scoped" else _fp_shared(p, why))
+            continue
+        if p == "build/i18n_dict.json":
+            def _load(b):
+                try:
+                    v = json.loads((b or b"").decode("utf-8"))
+                    return v if isinstance(v, dict) else None
+                except (UnicodeDecodeError, ValueError):
+                    return None
+            units.append(_fp_dict_unit(p, _load(base_b), _load(head_b)))
+            continue
+        if _RE_CSS_PATH.match(p):
+            deferred.append((status, p, base_b, head_b))
+            continue
+        if _RE_SVG_PATH.match(p) and "/" in p and not p.startswith(("js/", "build/")):
+            units.append(_fp_unit(p, "cosmetic", _FP_ALL, _FP_ALL, "image"))
+            continue
+        if _RE_VERIFY_GATE_PATH.match(p):
+            ok, _extra, why = _classify_verify_script("isabi-app", status, p, entry_gate_pairs=entry_pairs, known_release_gates=known)
+            units.append(_fp_unit(p, "neutral", set(), set(), why, gates=[f"isabi-app/{p}"]) if ok else _fp_shared(p, why))
+            continue
+        if _RE_GATE_DATA_PATH.match(p):
+            units.append(_fp_unit(p, "neutral", set(), set(), "a gate's own list"))
+            continue
+        if p.endswith(".md"):
+            units.append(_fp_unit(p, "neutral", set(), set(), "notes"))
+            continue
+        units.append(_fp_shared(p, "no footprint model for this file (shared by default)"))
+    # js/app.js and CSS cost seconds (tokens, ownership): when a cheaper part already makes the change Shared core,
+    # they are not read (most batches; this runs under the release lock). ISABI_FOOTPRINT_EXHAUSTIVE=1 reads them
+    # anyway (the replay report wants every unit).
+    exhaustive = (os.environ.get(FOOTPRINT_EXHAUSTIVE_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+    already_shared = any(u["kind"] == "shared" for u in units)
+    for status, p, base_b, head_b in deferred:
+        if already_shared and not exhaustive:
+            units.append(_fp_shared(p, "not read: another part of the change is already Shared core"))
+        elif p == "js/app.js":
+            units.extend(_fp_app_js_units(base_b, head_b, ctx))
+        else:
+            units.append(_fp_css_unit(p, base_b, head_b, ctx))
+    out = _fp_combine(units)
+    out["builder"] = ASO.BUILDER_VERSION
+    return out
+
+
+_I18N_SHOWN_LANGS = ("ar", "fr")
+
+
+def _fp_dict_unit(path: str, base: dict | None, head: dict | None) -> dict:
+    """Translations: any Arabic / French change, new keys included, is Cosmetic for every industry and view. The
+    engine also matches keys case-insensitively and translates pieces of composed text and names that come from
+    data, so a new key can change existing text on any screen (red-team 2026-12-08 round 2). Anything else in the
+    file (search terms, plural rules) is behavior: Shared core."""
+    if not isinstance(base, dict) or not isinstance(head, dict):
+        return _fp_shared(path, "translation table not readable")
+    for k in set(base) | set(head):
+        if k not in _I18N_SHOWN_LANGS and base.get(k) != head.get(k):
+            return _fp_shared(path, f"{k} changed (behavior, not a translation)")
+    for lang in _I18N_SHOWN_LANGS:
+        if base.get(lang) != head.get(lang) and not (isinstance(base.get(lang), dict) and isinstance(head.get(lang), dict)):
+            return _fp_shared(path, f"{lang} translations not readable")
+    return _fp_unit(path, "cosmetic", _FP_ALL, _FP_ALL, "translation strings (any screen may show them)")
+
+
+def _i18n_js_dicts(b: bytes | None) -> dict | None:
+    """{"ar": {...}, "fr": {...}} of the DICT block compiled into js/i18n.js, or None."""
+    txt = _fp_text(b)
+    if txt is None:
+        return None
+    i0 = txt.find(_I18N_DICT_START)
+    i1 = txt.find(_I18N_DICT_END, i0 + len(_I18N_DICT_START)) if i0 >= 0 else -1
+    if i0 < 0 or i1 < 0:
+        return None
+    ar_start = i0 + len(_I18N_DICT_START)
+    i_fr = txt.find(_I18N_DICT_FR_SEP, ar_start)
+    if i_fr < 0 or i_fr >= i1:
+        return None
+    try:
+        return {"ar": json.loads(txt[ar_start:i_fr + len("\n    }")]), "fr": json.loads(txt[i_fr + len(_I18N_DICT_FR_SEP):i1])}
+    except ValueError:
+        return None
+
+
 def classify_diff_blobs(
     *,
     app_changes: Sequence[tuple[str, str, bytes | None, bytes | None]],
     site_changes: Sequence[tuple[str, str, bytes | None, bytes | None]],
     entry_gates: Sequence[str] = (),
     known_release_gates: Iterable[tuple[str, str, str]] | None = None,
+    footprint_ctx: FootprintContext | None = None,
 ) -> dict:
-    """Pure fail-closed classifier over in-memory `(status, rel_path, base_bytes, head_bytes)` tuples."""
+    """Pure fail-closed classifier over in-memory `(status, rel_path, base_bytes, head_bytes)` tuples. `tier` is
+    today's scoped / full answer; `footprint` (absent when ISABI_TIERS=off) is shadow information for later phases
+    and never changes `tier`."""
+    try:
+        out = _classify_tier_blobs(app_changes=app_changes, site_changes=site_changes, entry_gates=entry_gates,
+                                   known_release_gates=known_release_gates)
+        if tiers_mode() != "off":
+            out["footprint"] = compute_footprint(app_changes, site_changes, ctx=footprint_ctx, entry_gates=entry_gates,
+                                                 known_release_gates=known_release_gates)
+        return out
+    finally:
+        clear_token_cache()
+        import sys as _sys
+        _aso = _sys.modules.get("app_symbol_owners")
+        if _aso is not None:
+            _aso.clear_memory()   # analyses and hook sets stay on disk, not in a long-lived lead process
+
+
+def _classify_tier_blobs(
+    *,
+    app_changes: Sequence[tuple[str, str, bytes | None, bytes | None]],
+    site_changes: Sequence[tuple[str, str, bytes | None, bytes | None]],
+    entry_gates: Sequence[str] = (),
+    known_release_gates: Iterable[tuple[str, str, str]] | None = None,
+) -> dict:
+    """Today's scoped / full classification (unchanged by the footprint)."""
 
     def _full(reason: str, changed_app: list[str] | None = None, changed_site: list[str] | None = None) -> dict:
         return {
@@ -2480,4 +3024,58 @@ def classify_release_scope(
         site_changes=site_changes,
         entry_gates=entry_gates,
         known_release_gates=known,
+        footprint_ctx=git_footprint_context(site_p, app_p, base_site=base_site, head_site=head_site,
+                                            base_app=base_app, head_app=head_app),
     )
+
+
+def git_footprint_context(
+    site_repo: Path | None,
+    app_repo: Path | None,
+    *,
+    base_site: str,
+    head_site: str,
+    base_app: str,
+    head_app: str,
+) -> FootprintContext:
+    """A FootprintContext that reads js/app.js and the hook / markup sources from both repos at base and head."""
+
+    def app_js(which: str) -> bytes | None:
+        if app_repo is None:
+            return None
+        ref = base_app if which == "base" else head_app
+        r = subprocess.run(["git", "--no-optional-locks", "cat-file", "blob", f"{ref}:js/app.js"],
+                           cwd=str(app_repo), capture_output=True, timeout=60, check=False)
+        return r.stdout if r.returncode == 0 and r.stdout else None
+
+    def _sources(parts) -> dict[str, tuple[str, bytes]] | None:
+        import app_symbol_owners as ASO
+        out: dict[str, tuple[str, bytes]] = {}
+        for repo, refs, pred in parts:
+            if repo is None:
+                return None
+            kinds: dict[str, str] = {}
+            for ref in dict.fromkeys(refs):
+                ents = ASO.git_tree_blobs(repo, ref, pred)
+                if ents is None:
+                    return None
+                for p, s in ents:
+                    kinds[s] = ASO.source_kind(p)
+            blobs = ASO.git_read_blobs(repo, list(kinds))
+            if blobs is None:
+                return None
+            out.update({s: (kinds[s], b) for s, b in blobs.items()})
+        return out
+
+    def hook_sources() -> dict[str, bytes] | None:
+        import app_symbol_owners as ASO
+        return _sources((
+            (app_repo, (base_app, head_app), ASO.is_hook_source),
+            (site_repo, (base_site, head_site), lambda p: p.startswith("build/") and ASO.is_hook_source(p)),
+        ))
+
+    def markup_sources() -> dict[str, bytes] | None:
+        import app_symbol_owners as ASO
+        return _sources(((app_repo, (base_app, head_app), ASO.is_runtime_markup_source),))
+
+    return FootprintContext(app_js=app_js, hook_sources=hook_sources, markup_sources=markup_sources)
