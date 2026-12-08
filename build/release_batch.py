@@ -111,7 +111,10 @@ Commands
   python build/release_batch.py join  (zero-token session entry: join, spawn heartbeat keepalive, and exit; host driver ships)
   python build/release_batch.py ship --holder "<session>" --summary "<what ships>" [--app-branch wt/x]
                                      [--site-branch wt/y] [--gate "isabi-app: node build/verify_x.mjs"]... [--wait 540]
-                                     [--solo] [--change breaking|feat|fix]
+                                     [--solo] [--change breaking|feat|fix] [--priority]
+  python build/release_batch.py prioritize --id <entry> [--off] [--by "<who>"] [--json]
+                                     (only on the owner's word: that change goes first in line, in a batch of its own;
+                                      see "owner priority jump". Test: python build/verify_release_priority.py)
   python build/release_batch.py wait --id <entry> [--wait 540]
   python build/release_batch.py take --holder "<session>" [--version X.Y.Z]
   python build/release_batch.py drop <entry> --reason "<which gate failed>" [--reset]
@@ -773,6 +776,38 @@ def _push_ref(ref: str, new_sha: str, expected_old: str, cwd: Path) -> bool:
     return RL._git(args, cwd, check=False, timeout=90).returncode == 0
 
 
+# ------------------------------------------------------------------------------------------- owner priority jump
+#
+# Owner 2026-12-08 ("build them both"): the line is first come, first served, so a change the owner needs live now
+# waited behind every change that joined before it (#22 in line that afternoon), and the only way round was to stop
+# the other sessions one by one. Now the owner's word puts one waiting change first: `ship --priority` / `join
+# --priority` when it joins, `prioritize --id <entry>` for one already in line (the THEO phone app's Ship Next).
+#   - It is first in line order itself (_line_key), so everything that reads the line agrees: who leads next, the
+#     place each session is told, the head start of the first in line, status.
+#   - It ships in a batch of its own (it is marked --solo): nobody else's change can fail its batch, and a batch of
+#     that one change on the same main reuses its preflight (see "entry tickets"), so it goes out in minutes.
+#   - Its preflight goes ahead of other sessions' preflights for the PC's host slot and browser seats (preflight
+#     --priority, or by itself once the change is marked in the line); the release leader still goes before it.
+#   - Nothing that protects the line is waived: it still needs its entry ticket, a hold after a failure still holds
+#     it, and a batch that is being released is never interrupted. At most PRIORITY_MAX changes carry the mark at once,
+#     in the order they were given it (a line where everything is first has no order).
+PRIORITY_MAX = 3
+PRIORITY_SLOT_ENV_VALUE = "owner"     # ISABI_BROWSER_SLOT_PRIORITY for a preflight of a change the owner put first
+
+
+def _priority(e: dict) -> dict | None:
+    """The owner's "first in line" mark of an entry ({at, by, ...}), or None."""
+    p = e.get("priority") if isinstance(e, dict) else None
+    return p if isinstance(p, dict) and p.get("at") else None
+
+
+def _line_key(e: dict) -> tuple:
+    """Line order: the waiting changes the owner put first, in the order they were put there; then every entry by its
+    id (the moment it joined). Only a waiting entry is moved: a shipped or left-out one stays where its id puts it."""
+    p = _priority(e) if e.get("state") == "waiting" else None
+    return (0, str(p["at"]), str(e["id"])) if p else (1, "", str(e["id"]))
+
+
 def _parse_cf_entries(raw_entries) -> list[dict]:
     entries: list[dict] = []
     for item in raw_entries or []:
@@ -787,7 +822,7 @@ def _parse_cf_entries(raw_entries) -> list[dict]:
             e = {"id": name, "state": "unreadable", "holder": "?", "summary": "(entry cannot be read)"}
         e["_ref"], e["_sha"] = f"cf:{name}", ver
         entries.append(e)
-    entries.sort(key=lambda e: e["id"])
+    entries.sort(key=_line_key)
     return entries
 
 
@@ -855,7 +890,7 @@ def read_line(cwd: Path = ISABI_ROOT) -> list[dict]:
             e = {"id": name, "state": "unreadable", "holder": "?", "summary": "(entry cannot be read)"}
         e["_ref"], e["_sha"] = f"{QUEUE_NS}/{name}", sha
         entries.append(e)
-    entries.sort(key=lambda e: e["id"])
+    entries.sort(key=_line_key)
     return entries
 
 
@@ -1373,16 +1408,23 @@ def _validate_entry_log_anchors(summary: str, log_note: str, *, cwd: Path, app: 
 
 def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), quiet: bool = False, force: bool = False, solo: bool = False,
-         no_ticket: str = "", log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False) -> dict:
+         no_ticket: str = "", log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False,
+         priority: bool = False) -> dict:
     """Put a finished, pushed change in the line. Joining again with the same commits keeps its place.
     `solo`: this change ships in a batch of its own (a risky migration: see _solo_rule). `windowed`: holds non-urgent
     shell polish for the twice-daily Asia/Beirut windows (06:00/14:00) unless an urgent batch ships sooner. A change
     that joins again after a leader left it out for a failed gate is marked `suspect`: it ships in a normal batch,
     but when that batch fails a check nobody named, it is the first change set aside (see _pick_peel).
     `change`: breaking / feat / fix, the kind of this change (the batch's version level, build/shell_versions.py);
-    left out, it is read from the change's own commits (Conventional Commit subjects) and kept on the entry."""
+    left out, it is read from the change's own commits (Conventional Commit subjects) and kept on the entry.
+    `priority`: the owner's word that this change goes first, in a batch of its own ("owner priority jump")."""
     if windowed and urgent:
         raise BatchError("--windowed and --urgent cannot be combined")
+    if windowed and priority:
+        raise BatchError("--windowed and --priority cannot be combined")
+    solo_asked = bool(solo)   # asked for by the session itself: kept when the owner's mark is taken off again
+    if priority:
+        solo, urgent = True, True   # first in line, alone in its batch, and never held for a release window
     holder, summary = holder.strip(), _normalize_log_text(summary)
     if not holder or not summary:
         raise BatchError("--holder and --summary are both needed (who is shipping, and one line on what ships)")
@@ -1436,6 +1478,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     carried_note = ""
     carried_bypass_count = 0
     carried_bypass_lock = ""
+    carried_priority: dict | None = None
+    if priority:
+        _priority_room(line, parts, holder)   # raises when PRIORITY_MAX other changes are first in line already
     for old in line:
         same = [k for k in parts if (old.get(k) or {}).get("branch") == parts[k]["branch"]]
         if not same:
@@ -1474,6 +1519,10 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                     changes["gates"] = cleaned_gates
             if cleaned_note and old.get("logNote") != cleaned_note and not in_live_batch:
                 changes["logNote"] = cleaned_note
+            if priority and not _priority(old) and not in_live_batch:
+                changes["priority"] = _priority_mark(holder, solo_before=bool(old.get("solo")) or solo_asked)
+            elif solo_asked and _priority(old) and not _priority(old).get("soloBefore") and not in_live_batch:
+                changes["priority"] = {**_priority(old), "soloBefore": True}   # --solo asked for after the mark
             if solo and not old.get("solo") and not in_live_batch:
                 changes["solo"] = True
             old_change = old.get("change") if isinstance(old.get("change"), dict) else {}
@@ -1500,6 +1549,10 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
             _remember(cwd, old)
             if not quiet:
                 print(f"Already in line: {old['id']} (place kept).")
+                if "priority" in changes and _priority(old):
+                    print(f"PRIORITY: {old['id']} is first in line now, in a batch of its own (the owner's word).")
+                if priority and in_live_batch:
+                    print(f"NOTE: {old['id']} is already in the batch being released, so --priority changes nothing.")
                 if gates_skipped_live:
                     print(f"NOTE: {old['id']} is already in a live batch, so --gates were not updated.")
                 if change_skipped_live:
@@ -1516,6 +1569,9 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         suspect = suspect or (old.get("state") == "left_out" and old.get("gateFailed") is True) or (
             old.get("state") == "waiting" and old.get("suspect") is True)
         solo = solo or (old.get("state") in ("waiting", "left_out") and old.get("solo") is True)
+        if old.get("state") in ("waiting", "left_out") and _priority(old) and carried_priority is None:
+            # The owner's word was for the change, not for these commits: it carries over to the fix, like --solo.
+            carried_priority = dict(_priority(old))
         old_change = old.get("change") if isinstance(old.get("change"), dict) else {}
         if (not declared and old.get("state") in ("waiting", "left_out") and old_change.get("from") == "declared"
                 and old_change.get("kind") in SV.KINDS):
@@ -1552,6 +1608,23 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     own = _session_for_holder(holder)
     if own:
         entry["session"] = own
+    if carried_priority is not None and not priority:
+        # A mark carried from a left-out entry was not counted while that entry stood outside the waiting line:
+        # it comes back only while there is room for it (a mark the session asks for now was checked above).
+        try:
+            _priority_room([e for e in line if e.get("state") == "waiting"], parts, holder)
+        except BatchError:
+            if not carried_priority.get("soloBefore") and not solo_asked:
+                solo = False   # it was solo only because of the mark
+            carried_priority = None
+            if not quiet:
+                print(f"NOTE: the owner's priority mark of the entry this replaces is not carried over: {PRIORITY_MAX} "
+                      "other changes are first in line already.")
+    if carried_priority is not None:
+        entry["priority"] = {**carried_priority, "soloBefore": bool(carried_priority.get("soloBefore")) or solo_asked}
+        solo = True
+    elif priority:
+        entry["priority"] = _priority_mark(holder, solo_before=solo_asked)
     if solo:
         entry["solo"] = True
     if suspect:
@@ -1563,7 +1636,7 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
         if carried_bypass_lock:
             entry["lastBypassLockId"] = carried_bypass_lock
     entry["change"] = _change_record(kind_now)
-    if windowed and not urgent:
+    if windowed and not urgent and not _priority(entry):
         in_open, next_utc = beirut_release_window(now)
         entry["windowed"] = True
         entry["windowAfter"] = RL._iso(now if in_open else next_utc)
@@ -1571,11 +1644,102 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
     _remember(cwd, entry)
     if not quiet:
         print(f"In line: {entry['id']} ({_parts_text(entry)}).")
+        if _priority(entry):
+            print(f"PRIORITY: {entry['id']} is first in line, in a batch of its own (the owner's word"
+                  f"{', carried over from the entry it replaces' if carried_priority is not None else ''}).")
         print(f"Change kind: {_change_text(kind_now)}"
               + (f"; {len(kind_now['unknown'])} commit subject(s) name no Conventional Commit type and count as fix "
                  f"(e.g. \"{kind_now['unknown'][0][:80]}\"): declare it with --change if that is wrong"
                  if kind_now.get("unknown") else "") + ".")
     return entry
+
+
+def _priority_mark(by: str, *, solo_before: bool) -> dict:
+    """The mark itself: when, on whose word, and whether the change was --solo before (so taking the mark off again
+    leaves a change that asked for a batch of its own with one)."""
+    return {"at": RL._iso(RL._now()), "by": " ".join(str(by or "").split())[:80] or "owner", "soloBefore": bool(solo_before)}
+
+
+def _priority_room(line: list[dict], parts: dict | None = None, holder: str = "", *, entry_id: str = "") -> None:
+    """Raises when PRIORITY_MAX other waiting changes are first in line already. An entry for the same branch (it is
+    replaced or refreshed by this join) and the entry itself do not count."""
+    others = []
+    for e in line:
+        if e.get("state") != "waiting" or not _priority(e) or e.get("id") == entry_id:
+            continue
+        if parts and any((e.get(k) or {}).get("branch") == parts[k]["branch"] for k in parts):
+            continue
+        others.append(e)
+    if len(others) >= PRIORITY_MAX:
+        names = "; ".join(f"{e['id']} ({str(e.get('summary') or '')[:60]}, by {(_priority(e) or {}).get('by', '?')})" for e in others)
+        raise BatchError(f"{len(others)} changes are first in line already on the owner's word, and {PRIORITY_MAX} is the "
+                         f"most at once: {names}. Let one ship, or take the mark off one "
+                         "(python build/release_batch.py prioritize --id <entry> --off).")
+
+
+def prioritize(cwd: Path, entry_id: str, *, by: str = "", off: bool = False, quiet: bool = False) -> dict:
+    """The owner's word for a change that is already in line: put it first, in a batch of its own (`off`: take the
+    mark off again; it goes back to the place its id gives it). Returns the entry as it is now. Its ticket, a hold
+    after a failure and a batch that is being released are all left as they are.
+    Each try reads the lock and the line in one snapshot and writes the entry only if it has not changed since: a
+    leader that takes the entry into a batch in between changes it (the batch stamp), so the write fails and the
+    next try sees the stamp and refuses. (A leader that read the line a moment before the mark was written may still
+    take the change into a batch with others: it then ships at once, which is what the mark asked for.)"""
+    new: dict | None = None
+    had: dict | None = None
+    lock_sha, lock = "", {}
+    for _try in range(5):
+        lock_sha, lock, line = read_state(cwd)
+        e = _find(line, entry_id)
+        if e is None:
+            raise BatchError(f"{entry_id} is not in the line (see status).")
+        if e.get("state") != "waiting":
+            raise BatchError(f"{e['id']} is not waiting ({e.get('state')}): only a change that waits in line can be put first.")
+        if bool(lock_sha) and (e.get("batch") or {}).get("lockId") == lock.get("lockId"):
+            raise BatchError(f"{e['id']} is in the batch being released now by {(e.get('batch') or {}).get('holder', '?')}: "
+                             "it is going out already.")
+        had = _priority(e)
+        if off:
+            if not had:
+                if not quiet:
+                    print(f"{e['id']} carries no priority mark: nothing to take off.")
+                return _pub(e)
+            changes: dict = {"priority": None}
+            if not had.get("soloBefore"):
+                changes["solo"] = None
+        else:
+            if had:
+                if not quiet:
+                    print(f"{e['id']} is first in line already (since {had.get('at')}, by {had.get('by', '?')}).")
+                return _pub(e)
+            _priority_room(line, entry_id=e["id"])
+            changes = {"priority": _priority_mark(by, solo_before=bool(e.get("solo"))), "solo": True}
+            if e.get("windowed"):
+                changes.update(windowed=None, windowAfter=None)   # the owner's word is "now": never held for a window
+        new = _update_entry(cwd, e, **changes)   # compare-and-swap on the entry as it was read above
+        if new is not None:
+            break
+    if new is None:
+        raise BatchError(f"{entry_id} kept changing on the remote while the mark was being {'taken off' if off else 'set'} "
+                         "(its session or a leader is writing it); run status and try again.")
+    if off:
+        if not quiet:
+            print(f"{new['id']}: the priority mark is off; it stands where it joined the line.")
+        return _pub(new)
+    if not quiet:
+        waiting = _waiting(read_line(cwd), keep=new["id"])
+        pos = next((i for i, x in enumerate(waiting) if x["id"] == new["id"]), 0)
+        print(f"PRIORITY: {new['id']} ({str(new.get('summary') or '')[:90]}) is {pos + 1} of {len(waiting)} in line now and "
+              "ships in a batch of its own.")
+        if not _has_ticket(new):
+            print(f"NOTE: it has no entry ticket yet, so no batch takes it until its session has run: "
+                  f"{_preflight_hint(new, new.get('gates') or [])} --priority, and joined again.")
+        elif _held(new):
+            print(f"NOTE: it is held until {(new.get('hold') or {}).get('until', '?')} after a failed check; the mark does "
+                  "not lift that hold.")
+        if lock_sha and not RL.is_expired(lock, 0):
+            print(f"A batch is being released now ({RL.describe(lock)}): this change leads the one after it.")
+    return _pub(new)
 
 
 def _remember(cwd: Path, entry: dict) -> None:
@@ -3485,7 +3649,10 @@ def _solo_rule(cwd: Path, app: Path, waiting: list[dict], own_ids: set[str]) -> 
     if not solo_ids:
         return list(waiting), False, []
     solo_groups = [g for g in groups if g[0]["id"] in solo_ids]
-    lead = next((g for g in solo_groups if any(e.get("solo") and e["id"] in own_ids for e in g)), None)
+    # A change the owner put first in line leads, whoever takes the batch: not even the leader's own --solo change
+    # goes ahead of it ("owner priority jump"; it is first in `waiting` and marked solo, so the next rule takes it).
+    owner_first = bool(_priority(waiting[0])) and waiting[0]["id"] in solo_ids
+    lead = None if owner_first else next((g for g in solo_groups if any(e.get("solo") and e["id"] in own_ids for e in g)), None)
     if lead is None and waiting[0]["id"] in solo_ids:
         lead = groups[0]
     if lead is not None:
@@ -3532,7 +3699,7 @@ def _refill_after_drop(cwd: Path, app: Path, line: list[dict], kept_cands: list[
     if not fresh_rest:
         return list(kept_cands), [], []
     picked_fresh = list(fresh_rest) if cap <= 0 else fresh_rest[:max(0, cap - len(kept_cands))]
-    pool = sorted([*kept_cands, *fresh_rest], key=lambda e: e["id"])
+    pool = sorted([*kept_cands, *fresh_rest], key=_line_key)
     picked = kept_ids | {e["id"] for e in picked_fresh}
     notes = _expand_unreleased_riders(cwd, app, pool, fresh_rest, picked, cap)
     added = [e for e in fresh_rest if e["id"] in picked]
@@ -4022,9 +4189,7 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
             _print_batch(cwd, app, batch)
             print("Nothing to release: the release lock is free again.")
         return batch
-    RL.renew(cwd, ttl_min=ttl_min, quiet=True, extra={
-        "version": f"v{batch['shell']}" if batch["shell"] else "no shell change",
-        "purpose": f"batch release of {len(batch['entries'])}", "batch": [e["id"] for e in batch["entries"]]})
+    RL.renew(cwd, ttl_min=ttl_min, quiet=True, extra=_lock_extra(cwd, batch))
     _write_local_json(cwd, BATCH_FILE, batch)
     if not quiet:
         _print_batch(cwd, app, batch)
@@ -4111,6 +4276,7 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
     # cut off anywhere below, even one whose mark reached the line while its answer was lost, leaves that flag, which
     # lead refuses and drive --auto-drop answers by giving the batch back.
     _write_local_json(cwd, BATCH_FILE, dict(batch, rebuilding={"at": RL._iso(RL._now()), "why": f"drop {hit['id']}"}))
+    _carry_off_while_rebuilding(cwd)
     if in_line and in_line.get("state") == "waiting":
         # Must be written before the rebuild: an entry still marked waiting would be led, or shipped, by its session.
         # gateFailed: this was a gate, not a merge clash. When its session joins it again it is marked suspect (join).
@@ -4122,6 +4288,10 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
             now_e = next((x for x in read_line(cwd) if x["id"] == hit["id"]), None) or {}
             if not (now_e.get("state") == "left_out" and now_e.get("leftOutLockId") == batch["lockId"]):
                 _write_local_json(cwd, BATCH_FILE, batch)  # the line answered and nothing was written: the batch stands
+                try:   # ...and so does what the lock said it carries (taken out just above)
+                    RL.renew(cwd, quiet=True, extra={"carry": _carry_info(cwd, batch)})
+                except RL.LockError:
+                    pass
             raise BatchError(f"could not mark {hit['id']} as left out (it kept changing on the remote). Nothing was rebuilt: "
                              "run status, then drop again.")
     keep = {e["id"] for e in batch["entries"] if e["id"] != hit["id"]}
@@ -4181,9 +4351,7 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
             print("Nothing left in the batch: the release lock is free again.")
         return new
     try:
-        RL.renew(cwd, quiet=True, extra={"version": f"v{new['shell']}" if new["shell"] else "no shell change",
-                                         "purpose": f"batch release of {len(new['entries'])}",
-                                         "batch": [e["id"] for e in new["entries"]]})
+        RL.renew(cwd, quiet=True, extra=_lock_extra(cwd, new))
     except BaseException:
         _give_up(cwd, batch["lockId"])  # the lock could not be renewed for the rebuilt batch: back to the line
         raise
@@ -4217,6 +4385,7 @@ def _peel(cwd: Path, entry_ids: list[str], *, probe: dict, quiet: bool = False) 
     # From here until the new batch is written the trees are not the batch on record: say so first (_trees_off), so a
     # command cut off in between can never have these trees gated, deployed or blamed as that batch.
     _write_local_json(cwd, BATCH_FILE, dict(batch, rebuilding={"at": RL._iso(RL._now()), "why": "set aside"}))
+    _carry_off_while_rebuilding(cwd)
     for repo in (cwd, app):
         _run(["merge", "--abort"], repo, check=False)
         _run(["reset", "--hard", "-q"], repo)
@@ -4250,9 +4419,7 @@ def _peel(cwd: Path, entry_ids: list[str], *, probe: dict, quiet: bool = False) 
                             "changedApp": [], "changedSite": [], "gates": [], "scopeHash": "",
                             **_keep_footprint(new.get("scope"))}
         if new["entries"]:
-            RL.renew(cwd, quiet=True, extra={"version": f"v{new['shell']}" if new["shell"] else "no shell change",
-                                             "purpose": f"batch release of {len(new['entries'])}",
-                                             "batch": [e["id"] for e in new["entries"]]})
+            RL.renew(cwd, quiet=True, extra=_lock_extra(cwd, new))
     except BaseException:
         _give_up(cwd, batch["lockId"])
         raise
@@ -4651,7 +4818,9 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
         raise BatchError("the batch is on main but no deploy is recorded under this lock, so nothing says it went live "
                          "(GitHub Actions no longer deploys on a push to main). Deploy it from this PC "
                          "(python build/deploy_cloudflare.py --pages-only), then run done again. The lock stays held.")
-    if last["sha"] != site_tip:
+    if last["sha"] != site_tip and not _site_tip_is_deploy_plus_tools(cwd, str(last["sha"]), site_tip):
+        # (A main that is the deployed commit plus files under build/ is what lead pushes when release tools reached
+        # main while the batch was led: nothing under build/ is served, so what is live is what is on main.)
         raise BatchError(f"the last deploy under this lock is {last['sha'][:7]} but isabi origin/main is {site_tip[:7]}: what "
                          "is live is not what is on main. Deploy the commit that is on main, then run done again.")
     shell = batch.get("shell") or ""
@@ -4787,13 +4956,17 @@ def abort_by_hand(cwd: Path = ISABI_ROOT) -> None:
 def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), version: str = "", wait_s: int = DEFAULT_WAIT_S, poll_s: int | None = None,
          quiet: bool = False, force: bool = False, max_changes: int | None = None,
-         solo: bool = False, log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False) -> tuple[str, str, dict | None]:
+         solo: bool = False, log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False,
+         priority: bool = False) -> tuple[str, str, dict | None]:
     """Join the line, then lead the batch when nothing is releasing, or wait for the batch this change goes out in.
     Returns (state, message, the batch when LEADER). States: LEADER (this worktree holds the lock: run the release
     steps), SHIPPED (live), LEFT_OUT, GONE, WAITING (run again), TURN (too little time left to form the batch here:
-    run take), WINDOWED (queued cleanly for next Asia/Beirut window or urgent batch), HALF_FORMED (run abort)."""
+    run take), WINDOWED (queued cleanly for next Asia/Beirut window or urgent batch), HALF_FORMED (run abort).
+    `priority`: the owner's word that this change goes first, in a batch of its own ("owner priority jump")."""
     if windowed and urgent:
         raise BatchError("--windowed and --urgent cannot be combined")
+    if windowed and priority:
+        raise BatchError("--windowed and --priority cannot be combined")
     batch_cap(max_changes)  # a bad limit stops here, before the change joins the line
     _validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))
     app = app_root(cwd)
@@ -4806,7 +4979,8 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
     entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, quiet=quiet,
-                 force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change, windowed=windowed, urgent=urgent)
+                 force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change, windowed=windowed, urgent=urgent,
+                 priority=priority)
     _LAST_SHIP_ENTRY_ID[0] = entry["id"]
     if windowed and not urgent and is_window_held(entry) and not _hold_pick(cwd, app, _waiting(read_line(cwd)), fetch=False):
         return ("WINDOWED", f"queued for the next Asia/Beirut release window ({entry.get('windowAfter')}) or next urgent batch.", None)
@@ -5608,10 +5782,17 @@ def _list_host_preflight_slots(
             "committed": bool(doc.get("committed")),
             "atMs": at_ms,
             "startedMs": int(doc.get("startedMs") or 0),
+            "prio": bool(doc.get("prio")),
             "path": p,
         })
-    out.sort(key=lambda s: (s["atMs"], s["token"]))
+    out.sort(key=_host_slot_key)
     return out
+
+
+def _host_slot_key(s: dict) -> tuple:
+    """The order preflights take the host slot in: one for a change the owner put first in line ("owner priority
+    jump"), then first come, first served. A preflight that runs is never interrupted."""
+    return (0 if s.get("prio") else 1, int(s["atMs"]), str(s["token"]))
 
 
 def _preflight_host_max(*, leader_sync_live: bool, on_battery: bool, quiet_host: bool) -> int:
@@ -5629,8 +5810,9 @@ def _preflight_host_max(*, leader_sync_live: bool, on_battery: bool, quiet_host:
 
 
 @contextlib.contextmanager
-def _acquire_host_preflight_slot(store_root: Path, *, slug: str, branch: str, holder: str, say):
-    """FIFO host preflight slot limiting concurrent preflight sandboxes & heavy builds on the host."""
+def _acquire_host_preflight_slot(store_root: Path, *, slug: str, branch: str, holder: str, say, priority: bool = False):
+    """FIFO host preflight slot limiting concurrent preflight sandboxes & heavy builds on the host. `priority`: the
+    preflight of a change the owner put first in line goes ahead of the ones that wait (_host_slot_key)."""
     if _throttle_flag_off(PREFLIGHT_THROTTLE_ENV):
         yield
         return
@@ -5650,6 +5832,9 @@ def _acquire_host_preflight_slot(store_root: Path, *, slug: str, branch: str, ho
         "atMs": at_ms,
         "startedMs": 0,
     }
+    if priority:
+        slot_doc["prio"] = True
+    my_key = _host_slot_key({"prio": bool(priority), "atMs": at_ms, "token": token})
     try:
         slots_dir.mkdir(parents=True, exist_ok=True)
         _write_json_atomic_threadsafe(slot_file, slot_doc)
@@ -5692,7 +5877,7 @@ def _acquire_host_preflight_slot(store_root: Path, *, slug: str, branch: str, ho
 
             others = [s for s in _list_host_preflight_slots(slots_dir, now_ms=now_ms) if s["token"] != token]
             running = [s for s in others if s["state"] == "running"]
-            ahead = [s for s in others if s["state"] == "waiting" and (s["atMs"], s["token"]) < (at_ms, token)]
+            ahead = [s for s in others if s["state"] == "waiting" and _host_slot_key(s) < my_key]
 
             blocked = False
             why = ""
@@ -5718,7 +5903,7 @@ def _acquire_host_preflight_slot(store_root: Path, *, slug: str, branch: str, ho
                     cur_others = [s for s in _list_host_preflight_slots(slots_dir, prune=False) if s["token"] != token]
                     cur_blocking = [
                         s for s in cur_others
-                        if (s["state"] == "running" and s.get("committed")) or (s["atMs"], s["token"]) < (at_ms, token)
+                        if (s["state"] == "running" and s.get("committed")) or _host_slot_key(s) < my_key
                     ]
                     if len(cur_blocking) >= max_slots:
                         slot_doc["state"] = "waiting"
@@ -5803,8 +5988,10 @@ def _wait_for_leader_sync_clear(say, *, what: str) -> None:
 
 def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_branch: str = "", site_branch: str = "",
               gates: tuple[str, ...] | list[str] = (), full: bool = False, retries: int = 1, keep: bool = False,
-              quiet: bool = False, log_note: str = "", change: str = "") -> tuple[str, str]:
-    """The entry ticket of one change (see "entry tickets" above). Returns (state, message):
+              quiet: bool = False, log_note: str = "", change: str = "", priority: bool = False) -> tuple[str, str]:
+    """The entry ticket of one change (see "entry tickets" above). `priority`: the owner put this change first in line
+    ("owner priority jump"), so this preflight goes ahead of other sessions' for the host slot and the browser seats;
+    read from the line by itself when the change already waits there with the mark. Returns (state, message):
     PASSED  every step passed (or had already passed on these same trees); the ticket is written
     CLASH   the change does not merge with current main: rebase it, push, run again
     FAILED  a step failed; the log named in the message says which check, on main plus this change alone
@@ -5851,6 +6038,19 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         kind_pf = _entry_change(cwd, app, parts)
     ver = batch_version(cwd, app, level=SV.highest([kind_pf["kind"]]))
     say(f"[preflight] change kind: {_change_text(kind_pf)}; alone it would ship as v{ver}")
+    first = bool(priority)
+    if not first:
+        # Marked first in line already (prioritize, or Ship Next on the phone)? Then its preflight is the thing the
+        # line waits for. Best effort: a line that cannot be read changes nothing.
+        try:
+            first = any(e.get("state") == "waiting" and _priority(e)
+                        and all((e.get(k) or {}).get("sha") == (parts.get(k) or {}).get("sha") for k in ("app", "site"))
+                        for e in read_line(cwd))
+        except RL.LockError:
+            first = False
+    if first:
+        say("[preflight] the owner put this change first in line: its preflight goes ahead of other sessions' for the "
+            "host slot and the browser seats (behind the release leader)")
     slug = _preflight_slug(parts)
     name = re.sub(r"[^A-Za-z0-9]+", "-", (parts.get("app") or parts.get("site"))["branch"]).strip("-")[:40] or "change"
     root = _store_dir(PREFLIGHT_DIR_ENV, "isabi-preflight") / slug
@@ -5930,6 +6130,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         for k in _PASS_SKIP_ENVS:                       # a preflight is a check: this shell's shortcuts do not apply to it
             env.pop(k, None)
         env.pop("ISABI_BROWSER_SLOT_PRIORITY", None)   # a preflight is nobody's release: its suites wait their turn
+        if first:   # ...ahead of other sessions' suites when the owner put this change first; behind the leader's
+            env["ISABI_BROWSER_SLOT_PRIORITY"] = PRIORITY_SLOT_ENV_VALUE
         env["ISABI_APP_SRC"] = str(wt_app)              # sync_app.py reads this pair, whatever this shell's own setting says
         env[PREFLIGHT_RUN_ENV] = "1"
         if kept_floor:                                  # MIN_SYNC_SHELL_VER kept uncounted: sync_app.py notes, never stops
@@ -6114,7 +6316,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                           "gates); a change already in line keeps its place.")
 
     try:
-        with _acquire_host_preflight_slot(root.parent, slug=slug, branch=name, holder=holder, say=say):
+        with _acquire_host_preflight_slot(root.parent, slug=slug, branch=name, holder=holder, say=say, priority=first):
             state, msg = run()
     finally:
         if not keep:
@@ -6854,10 +7056,17 @@ def _catch_up_commit(repo: Path, plan: dict, title: str) -> tuple[str, str]:
         got, want = _catch_up_entry(repo, tree, path), _catch_up_entry(repo, tip, path)
         if got is None or got != want:
             return "", f"{path} in the merged tree of {label} is not main's"
-    msg = (f"Merge {RL.REMOTE}/main ({tip[:7]}) into {title}: {len(plan['commits'])} commit(s) of checks pushed to main "
-           f"while the batch was led\n\nCarried without running a check again: {len(paths)} file(s), all checks under "
-           "build/, none of them changed by the batch (release_batch.py, _catch_up_plan).\n"
-           + "".join(f"  {p}\n" for p in paths[:CATCH_UP_MAX_PATHS]))
+    if plan["kind"] == "site":
+        msg = (f"Merge {RL.REMOTE}/main ({tip[:7]}) into {title}: {len(plan['commits'])} commit(s) of release tools pushed "
+               f"to main while the batch was led\n\nThe batch as it was deployed (first parent) plus main's version of "
+               f"{len(paths)} file(s) under build/, none of them changed by the batch and none of them served, staged or "
+               "bundled (release_lock.py, tools_only_plan). The batch itself never ran them.\n"
+               + "".join(f"  {p}\n" for p in paths[:CATCH_UP_MAX_PATHS]))
+    else:
+        msg = (f"Merge {RL.REMOTE}/main ({tip[:7]}) into {title}: {len(plan['commits'])} commit(s) of checks pushed to main "
+               f"while the batch was led\n\nCarried without running a check again: {len(paths)} file(s), all checks under "
+               "build/, none of them changed by the batch (release_batch.py, _catch_up_plan).\n"
+               + "".join(f"  {p}\n" for p in paths[:CATCH_UP_MAX_PATHS]))
     try:
         sha = _out(["commit-tree", tree, "-p", head, "-p", tip, "-m", msg], repo, env_extra=_ident_env(repo))
     except BatchError as exc:
@@ -6871,6 +7080,7 @@ def _catch_up(repo: Path, kind: str, title: str, *, may_merge: bool = True) -> t
       merged   main had gained commits of checks only; the batch holds them now (info: from, to, tip, commits, paths)
       blocked  main gained something else, or the merge could not be made safely: note says what (info: tip)
       unknown  main could not be read (offline): nothing is decided here
+      onmain / ahead   isabi only: see _site_tools_ahead
     Nothing is changed unless the verdict is `merged`; `may_merge` False never merges (a main that keeps moving)."""
     label = _CATCH_UP_REPO[kind]
     try:
@@ -6887,13 +7097,11 @@ def _catch_up(repo: Path, kind: str, title: str, *, may_merge: bool = True) -> t
         return "unknown", f"{label} main could not be compared with the batch ({str(exc).splitlines()[0][:160]})", {}
     if level:
         return "level", "", {}
-    if kind != "app":   # isabi: never merged, whatever main gained (the plan below is for isabi-app alone)
-        try:
-            n_new = _out(["rev-list", "--count", f"{head}..{tip}"], repo, check=False)
-        except RL.LockError:
-            n_new = ""
-        return "blocked", (f"{label} main gained {n_new if n_new.isdigit() else 'some'} commit(s) while this batch was led "
-                           f"(it is at {tip[:7]})"), {"tip": tip}
+    if kind != "app":
+        # isabi: never merged into the worktree, whatever main gained (the plan below is for isabi-app alone). Commits
+        # of release tools under build/ are carried another way: see _site_tools_ahead and "release tools pushed to
+        # isabi main while a batch is led".
+        return _site_tools_ahead(repo, head, tip)
     if not may_merge:
         return "blocked", (f"{label} main moved again ({tip[:7]}) after {CATCH_UP_MAX_PER_BATCH} merges of it into this "
                            "batch: it keeps moving while the release lock is held"), {"tip": tip}
@@ -6919,6 +7127,111 @@ def _catch_up(repo: Path, kind: str, title: str, *, may_merge: bool = True) -> t
         return "blocked", f"main's new commits could not be merged into {label} ({str(exc).splitlines()[0][:160]})", {"tip": tip}
     return "merged", "", {"repo": label, "from": head, "to": sha, "tip": tip, "commits": [c[:10] for c in plan["commits"]],
                           "paths": [c["path"] for c in plan["changes"]]}
+
+
+# ------------------------------------------------------------ release tools pushed to isabi main while a batch is led
+#
+# Owner 2026-12-08 ("build them both"): sessions that work on the release tools waited behind every Command Center
+# release, up to 2.5 hours, to push a change that no release ships. The rule and why it is safe are written once, in
+# release_lock.py ("release tools pushed to isabi main during a batch", tools_only_plan): commits that change files
+# under isabi's build/ and nothing else. What lead does with them:
+#   - before the deploy: isabi main is ahead of the batch by such commits and the batch changed none of those files.
+#     Nothing is merged and the worktree is not moved: the deploy runs the batch's own tools on the batch's own commit
+#     (ISABI_DEPLOY_CARRY_TOOLS=1 lets deploy_cloudflare.py and the lock's claim accept a main that is ahead this way);
+#   - before `push:site`: one merge commit (_catch_up_commit: the batch's tree with main's version of exactly those
+#     files, main as second parent) is pushed to main instead of HEAD. The worktree still stands on the commit that
+#     was deployed; `done` accepts a main that is that commit plus files under build/ (_site_tip_is_deploy_plus_tools);
+#   - a lead run again finds its own commit on main already (verdict `onmain`) and does not push twice.
+# Anything else on isabi main stops the batch before the deploy, as it always did. The leader says in the lock that it
+# carries such commits (`carry`, _carry_info), and only then does the push guard let them through.
+def _site_tools_ahead(repo: Path, head: str, tip: str) -> tuple[str, str, dict]:
+    """_catch_up for isabi, once main is known not to be part of the batch: (verdict, note, info).
+      onmain   the batch's commit is on main already (this lead pushed it inside a merge): nothing to push
+      ahead    main gained commits of release tools only; info["plan"] is what the merge at the push takes
+      blocked  main gained anything else: note says what"""
+    label = _CATCH_UP_REPO["site"]
+    try:
+        n_new = _out(["rev-list", "--count", f"{head}..{tip}"], repo, check=False)
+    except RL.LockError:
+        n_new = ""
+    gained = (f"{label} main gained {n_new if n_new.isdigit() else 'some'} commit(s) while this batch was led "
+              f"(it is at {tip[:7]})")
+    try:
+        head_on_main = RL._in(repo, head, tip)
+    except RL.LockError as exc:
+        return "unknown", f"{label} main could not be compared with the batch ({str(exc).splitlines()[0][:160]})", {}
+    why = ""
+    if RL.tools_carry_on():
+        # The rule first, whatever the batch's own commit is: a batch that made no commit in isabi (its changes are all
+        # isabi-app's, the bundle unchanged) stands on the very commit main was built from, and main moving by anything
+        # but release tools must stop it like any other batch.
+        plan, why = RL.tools_only_plan(repo, head, tip)
+        if plan is not None:
+            return "ahead", "", {"tip": tip, "plan": plan, "commits": [c[:10] for c in plan["commits"]],
+                                 "paths": [c["path"] for c in plan["changes"]], "headOnMain": head_on_main}
+    if head_on_main and _site_tip_is_deploy_plus_tools(repo, head, tip):
+        # Main is this batch's commit plus files under build/ and nothing else: the merge an earlier run of this lead
+        # pushed (a merge commit, which the rule above never passes), maybe with more tools on top since. Said
+        # whatever the switch says now: a push that already happened is not undone by turning the switch off.
+        # `note` is what a step that cannot go on from here says (main_moved, at the deploy).
+        return "onmain", gained + (f": {why}" if why else ""), {"tip": tip}
+    return "blocked", gained + (f": {why}" if why else ""), {"tip": tip}
+
+
+def _carry_info(cwd: Path, batch: dict) -> dict | None:
+    """What the push guard, on any PC, needs to let commits of release tools through to isabi main while this batch is
+    led (RL.push_guard_tools_only): the main the batch was built on and the build/ files the batch itself changed.
+    None when it cannot be told, or when lead would not carry them: the guard then refuses the push, as before."""
+    if not RL.tools_carry_on() or not _catch_up_on():
+        return None
+    base = str((batch.get("base") or {}).get("site") or "")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", base):
+        return None
+    try:
+        if not RL._in(cwd, base, "HEAD"):
+            return None
+        r = _run(["diff-tree", "-r", "--no-renames", "--name-only", "-z", base, "HEAD", "--", "build"], cwd, check=False)
+    except RL.LockError:
+        return None
+    if r.returncode != 0:
+        return None
+    paths = sorted(p for p in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p)
+    if len(paths) > 400 or any(not RL.is_tools_path(p) for p in paths):   # noqa: PLR2004
+        return None
+    return {"v": RL.TOOLS_CARRY_V, "siteBase": base, "sitePaths": paths}
+
+
+def _carry_off_while_rebuilding(cwd: Path) -> None:
+    """Before a batch is rebuilt (drop, _peel): take `carry` out of the lock. Until the new batch is written the lock
+    would name the old batch's base and build/ files, and the push guard would let through tools the rebuilt batch
+    (other changes, maybe another base) cannot carry. Best effort: a lock that cannot be written keeps the old word,
+    and the leader's own plan still refuses what it cannot merge."""
+    try:
+        RL.renew(cwd, quiet=True, extra={"carry": None})
+    except RL.LockError:
+        pass
+
+
+def _lock_extra(cwd: Path, batch: dict) -> dict:
+    """What a leader writes into the lock about its batch (take, drop, _peel): descriptive fields only."""
+    return {"version": f"v{batch['shell']}" if batch.get("shell") else "no shell change",
+            "purpose": f"batch release of {len(batch['entries'])}", "batch": [e["id"] for e in batch["entries"]],
+            "carry": _carry_info(cwd, batch)}
+
+
+def _site_tip_is_deploy_plus_tools(cwd: Path, deployed: str, tip: str) -> bool:
+    """Is isabi main (`tip`) the commit that was deployed plus files under build/ and nothing else (the merge lead
+    pushes when release tools reached main while the batch was led)? What is live is then what is on main."""
+    try:
+        if not deployed or not tip or not RL._in(cwd, deployed, tip):
+            return False
+        r = _run(["diff-tree", "-r", "--no-renames", "--name-only", "-z", deployed, tip], cwd, check=False)
+    except RL.LockError:
+        return False
+    if r.returncode != 0:
+        return False
+    paths = [p for p in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
+    return bool(paths) and all(RL.is_tools_path(p) for p in paths)
 
 
 def _batch_log_path() -> Path:
@@ -7147,6 +7460,7 @@ def _lead_env(holder: str) -> dict:
     env.pop(GATE_PASSES_OUT_ENV, None)
     env.pop(MIN_SHELL_KEPT_ENV, None)   # set from the batch's own record only (_lead, preflight)
     env.pop(PREFLIGHT_RUN_ENV, None)    # a leader step is never throttled as a preflight suite
+    env.pop(RL.TOOLS_DEPLOY_ENV, None)  # lead says it to its own deploy step only (_lead), never the shell to every step
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault(LEAD_GATE_TIMEOUT_ENV, str(LEAD_GATE_TIMEOUT_S))
     return env
@@ -7453,10 +7767,22 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         _log_event("battery_rerun", batch, step=u["step"], key=u["key"], ids=ids, note=note)
         return True
 
+    # What main_moved found for the push about to run, when isabi main is ahead by release tools only: "push" = the
+    # merge commit to push instead of HEAD. Cleared at every call.
+    carry: dict = {}
+    # The lock says what this leader carries (take wrote it). A run with either switch off carries nothing: say so in
+    # the lock, or the push guard would keep letting through tools this run then stops on.
+    if isinstance(lock.get("carry"), dict) and not (RL.tools_carry_on() and _catch_up_on()):
+        try:
+            RL.renew(cwd, quiet=True, extra={"carry": None})
+        except RL.LockError as exc:
+            say(f"[lead] note: the lock still says this batch carries release tools ({str(exc).splitlines()[0][:160]})")
+
     def main_moved(key: str, lock: dict) -> tuple[str, str, str]:
         """Before the deploy and before each push: does the batch hold the main it deploys over or pushes to (see
         "a main that moved while the batch was being led")? ("go", "", "") = run the step; ("stop", why, what to do)
-        = the step is not started."""
+        = the step is not started; ("skip", why, "") = the step has nothing left to do (isabi main holds the batch)."""
+        carry.clear()
         if not _catch_up_on():
             return "go", "", ""
         deployed = bool(RL.last_deploy(lock))   # written by the deploy command right before its upload
@@ -7467,6 +7793,65 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             verdict, why, info = _catch_up(repo, kind, f"batch {name}", may_merge=merges < CATCH_UP_MAX_PER_BATCH)
             if verdict == "unknown":
                 say(f"[lead] note: {why}: {label} main is not compared with the batch before this step")
+            elif verdict == "onmain":
+                # isabi only: the batch's commit is part of main already (an earlier run of this lead pushed it inside
+                # a merge with release tools). Nothing to push; before a deploy there is nothing to decide here.
+                if key == "push:site":
+                    return "skip", f"isabi main ({info['tip'][:7]}) already holds this batch's commit", ""
+                # At the deploy the deploy command would refuse (main is ahead of the worktree through a merge), after
+                # its seed and schema steps. With a deploy recorded this batch is live and on main: only `done` is
+                # left. With none recorded, main moved under a batch that is not live: it goes back to the line.
+                own_commit = _head(repo) != str((batch.get("base") or {}).get("site") or "")
+                if deployed and own_commit:
+                    # Only this lead's push, after a deploy that passed, puts the batch's own commit on main.
+                    return "stop", (f"isabi main ({info['tip'][:7]}) already holds this batch's commit, pushed inside a merge "
+                                    "with release tools: the deploy is not run again from here"), (
+                        "This batch is live and on main: python build/release_batch.py lead --from push (it finishes "
+                        "with done). To deploy main as it is now, check out origin/main in a clean isabi worktree.")
+                if deployed:
+                    # The batch made no commit of its own in isabi, so its commit being on main says nothing about
+                    # the deploy: a deploy is recorded before its upload, and this one may have failed after it.
+                    return "stop", (f"isabi main ({info['tip'][:7]}) moved while a deploy of this batch was recorded, and the "
+                                    "batch has no commit of its own in isabi to tell whether that deploy went out"), (
+                        "Check what is live first (python build/release_lock.py status). Live as the batch: python "
+                        "build/release_batch.py lead --from push. Not live: deploy origin/main from a clean isabi "
+                        "worktree (python build/deploy_cloudflare.py --pages-only), then lead --from push.")
+                return "stop", f"{why}; isabi main is never merged into a batch being led", (
+                    "No deploy of this batch is recorded, so its bundle is not live. Give the batch back to the line "
+                    "(python build/release_batch.py abort) and lead again: the next batch is built on main as it is now, "
+                    "and its checks run on that.")
+            elif verdict == "ahead":
+                # isabi only: main gained commits of release tools (build/) and nothing else, none of them a file the
+                # batch changed. The worktree is not moved (see "release tools pushed to isabi main while a batch is
+                # led"): the deploy goes out from the batch's own commit, the push sends one merge commit.
+                tools = (f"{label} main gained {len(info['commits'])} commit{'s' if len(info['commits']) != 1 else ''} of "
+                         f"release tools while this batch was led ({', '.join(c[:7] for c in info['commits'][:4])}"
+                         f"{', ...' if len(info['commits']) > 4 else ''}: "   # noqa: PLR2004
+                         f"{', '.join(info['paths'][:4])}{', ...' if len(info['paths']) > 4 else ''})")   # noqa: PLR2004
+                if key == "deploy":
+                    say(f"[lead] {tools}: nothing that ships is on main only, so the batch deploys from its own commit "
+                        "and merges them at its push")
+                    continue
+                if info.get("headOnMain"):
+                    # The batch made no commit of its own in isabi: main already holds the commit it stands on, and
+                    # the tools on top of it are main's own. Nothing to merge, nothing to push.
+                    return "skip", f"isabi main ({info['tip'][:7]}) already holds this batch's commit", ""
+                sha, why_not = _catch_up_commit(repo, info["plan"], f"batch {name}")
+                if not sha:
+                    todo = ((f"This batch is live and not on main: do not abort it. Merge {RL.REMOTE}/main into the batch "
+                             f"branch in {repo} by hand (only files under build/ differ), then: python build/release_batch.py "
+                             "lead --from push.") if deployed else
+                            "Give the batch back to the line (python build/release_batch.py abort) and lead again.")
+                    return "stop", f"{tools}, and the merge commit for them could not be made: {why_not}", todo
+                # First the record of this run, then the push: lead again finds the batch's commit on main (onmain).
+                st.setdefault("caughtUp", []).append({"repo": label, "from": info["plan"]["head"], "to": sha, "tip": info["tip"],
+                                                      "commits": info["commits"], "paths": info["paths"], "before": key,
+                                                      "pushOnly": True, "at": RL._iso(RL._now())})
+                _write_local_json(cwd, LEAD_FILE, st)
+                carry["push"] = sha
+                _log_event("caught_up", batch, step=unit["step"], key=key, ids=ids, note=tools[:400])
+                say(f"[lead] {tools}: pushing {sha[:7]}, the batch as it was deployed plus those files; the worktree "
+                    "stays on the deployed commit")
             elif verdict == "merged":
                 # First the record of this run: it names the commit the batch stands on, and lead again must find it.
                 st.setdefault("caughtUp", []).append({**info, "before": key, "at": RL._iso(RL._now())})
@@ -7498,7 +7883,8 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     todo = ("No deploy of this batch is recorded, so its bundle is not live. Give the batch back to the "
                             "line (python build/release_batch.py abort) and lead again: the next batch is built on main "
                             "as it is now, and its checks run on that.")
-                only = ("isabi main is never merged into a batch being led" if kind == "site" else
+                only = ("isabi main is never merged into a batch being led (it carries on only past commits that change "
+                        "release tools under build/ alone)" if kind == "site" else
                         "a batch carries on only past commits that change checks alone")
                 return "stop", f"{why}; {only}", todo
         return "go", "", ""
@@ -7643,6 +8029,12 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 log.write_text(f"not started: {moved[1]}\n{moved[2]}\n", encoding="utf-8")
             except OSError:
                 pass
+        elif moved[0] == "skip":
+            note = moved[1]
+            try:
+                log.write_text(f"not run: {moved[1]}\n", encoding="utf-8")
+            except OSError:
+                pass
         elif unit.get("probe_gate"):
             repo_k, rel_k = unit["probe_gate"]
             with _PowerWatch() as pw:
@@ -7702,15 +8094,42 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 # lock is lost: such a record is never cleared as "before it deployed").
                 st["deployStarted"] = RL._iso(RL._now())
                 _write_local_json(cwd, LEAD_FILE, st)
+                if RL.tools_carry_on() and _catch_up_on():
+                    # Every deploy of a leader, not only one main_moved found main ahead for: release tools may reach
+                    # isabi main while the deploy command itself runs (its seed and schema steps take minutes before
+                    # its claim in the lock). The word changes nothing by itself: the deploy command and the claim
+                    # each read the rule again (RL.tools_only_ahead) and refuse anything that is not tools only.
+                    unit_env = {**unit_env, RL.TOOLS_DEPLOY_ENV: "1"}
+            run_unit = unit
+            if ok and key == "push:site" and carry.get("push"):
+                # Not HEAD: the merge commit that holds the batch as deployed plus main's release tools (main_moved).
+                run_unit = {**unit, "argv": ["git", "push", "-q", RL.REMOTE, f"{carry['push']}:refs/heads/main"]}
             sync_extra: dict = {}
             rc = 0
             on_bat = False
+            carry_tries = 0
             sync_cm = _hold_leader_sync_mark(cwd, batch, label=label, timeout_s=float(unit.get("timeout", 6000))) if key == "sync" else contextlib.nullcontext()
             with sync_cm:
                 while ok:
                     with _PowerWatch() as pw:
-                        rc = _lead_exec(unit, log, unit_env, cwd)
+                        rc = _lead_exec(run_unit, log, unit_env, cwd)
                     on_bat = pw.seen and unit["step"] in POWER_STEPS
+                    if rc != 0 and key == "push:site" and carry.get("push") and carry_tries < 2:   # noqa: PLR2004
+                        # The push of the merge was refused: more release tools reached main in the moment between
+                        # the merge and the push. Look again (the same rule) and push a merge with those too.
+                        carry_tries += 1
+                        again = main_moved(key, lock)
+                        if again[0] == "skip":
+                            rc = 0
+                            break
+                        if again[0] == "go" and carry.get("push"):
+                            say(f"[lead] {label}: refused (exit {rc}); isabi main moved again by release tools: pushing the new merge")
+                            run_unit = {**unit, "argv": ["git", "push", "-q", RL.REMOTE, f"{carry['push']}:refs/heads/main"]}
+                            continue
+                        if again[0] == "stop":
+                            moved = again
+                            ok, note = False, again[1]
+                            break
                     if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
                         break   # a run that met battery is not retried on battery: it runs again on AC (battery_rerun)
                     say(f"[lead] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
@@ -8384,6 +8803,13 @@ def _give_back_moved_claimed(cwd: Path, res: dict, *, say) -> tuple[bool, str]:
     except RL.LockError:
         return False, ""
     if not lock_sha or lock.get("lockId") != lock_id or not RL.held_by_me(lock, cwd) or RL.last_deploy(lock):
+        return False, ""
+    try:   # the batch's own isabi commit on main already (pushed by hand, no deploy recorded): never given back unattended
+        site_head, site_base = _head(cwd), str((batch.get("base") or {}).get("site") or "")
+        if site_head != site_base and RL._in(cwd, site_head, f"{RL.REMOTE}/main"):
+            return False, ("drive gives back no batch whose isabi commit is on main already: check live against main "
+                           "(release_lock.py status), then deploy or give it back by hand.")
+    except RL.LockError:
         return False, ""
     count = _moved_back_count(cwd)
     if count >= MOVED_BACK_MAX:
@@ -9297,11 +9723,14 @@ def _print_status(st: dict) -> None:
             where = ("waiting" + (f" (its session is quiet: kept in line by {e['drivenBy']})" if e.get("drivenBy") else "")
                      + (" [scoped]" if is_sc_w else "")
                      + (f" [bypassed {byp_n}x]" if byp_n > 0 else "")
+                     + (f" [PRIORITY: first in line on the owner's word, by {_priority(e).get('by', '?')}]" if _priority(e) else "")
                      + (" (--solo: ships in a batch of its own)" if e.get("solo") else "")
                      + (f" [windowed until {e.get('windowAfter') or 'next Asia/Beirut window'}]" if is_window_held(e) else "")
                      + ((f" (HELD until {(e.get('hold') or {}).get('until')}: {(e.get('hold') or {}).get('label')} failed twice "
                          "with nothing to compare it with; nobody was left out, and it is led again beside another change)")
                         if _held(e) else ""))
+        if e.get("state") == "waiting" and _priority(e) and "[PRIORITY" not in where:
+            where += " [PRIORITY: the owner put it first]"
         print(f"  {i}. [{e['id']}] {e.get('summary')} ({e.get('holder')}; {_parts_text(e)}): {where}")
     failed_sweeps = [
         e for e in line
@@ -9335,6 +9764,10 @@ def _add_ship_args(p: argparse.ArgumentParser) -> None:
                    help="hold non-urgent shell polish for the twice-daily Asia/Beirut release windows (06:00 and 14:00) or next urgent batch")
     p.add_argument("--urgent", action="store_true",
                    help="bypass windowed polish hold and release immediately")
+    p.add_argument("--priority", action="store_true",
+                   help="only on the owner's word: this change goes first in line, in a batch of its own (it still needs "
+                        f"its entry ticket; at most {PRIORITY_MAX} changes carry the mark at once). For a change already in "
+                        "line: prioritize --id <entry>")
     _add_change_arg(p)
 
 
@@ -9389,7 +9822,17 @@ def main(argv: list[str] | None = None) -> int:
     pf.add_argument("--retries", type=int, default=1)
     pf.add_argument("--log-note", default="", metavar="TEXT",
                     help="optional release-log detail to validate #id:conditional anchors before running suites")
+    pf.add_argument("--priority", action="store_true",
+                    help="only on the owner's word: this preflight goes ahead of other sessions' preflights for this PC's "
+                         "host slot and browser seats (the release leader still goes first). Set by itself when the "
+                         "change is already marked first in line")
     _add_change_arg(pf)
+    pr = sub.add_parser("prioritize", help="only on the owner's word: put a change that waits in line first, in a batch of "
+                                           "its own (--off takes the mark off again)")
+    pr.add_argument("--id", required=True, help="the entry (its id, or the 8 characters after the dash)")
+    pr.add_argument("--by", default="", help="who gave the word (default: this session's id)")
+    pr.add_argument("--off", action="store_true", help="take the mark off: the change goes back to where it joined the line")
+    pr.add_argument("--json", action="store_true", help="print the entry as it is afterwards")
     w = sub.add_parser("wait", help="wait for an entry: shipped, left out, or its turn to lead")
     w.add_argument("--id", required=True)
     w.add_argument("--wait", type=int, default=DEFAULT_WAIT_S)
@@ -9456,6 +9899,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd in ("ship", "join") and getattr(args, "windowed", False) and getattr(args, "urgent", False):
         ap.error("--windowed and --urgent cannot be combined")
+    if args.cmd in ("ship", "join") and getattr(args, "windowed", False) and getattr(args, "priority", False):
+        ap.error("--windowed and --priority cannot be combined")
     if getattr(args, "wait", 0) < 0 or getattr(args, "wait", 0) > 3600:  # noqa: PLR2004
         ap.error("--wait must be 0 to 3600 seconds")
     if args.cmd == "preflight" and not args.holder.strip():
@@ -9481,7 +9926,7 @@ def main(argv: list[str] | None = None) -> int:
                                       site_branch=args.site_branch, gates=args.gate, version=args.version, wait_s=args.wait,
                                       force=args.force, max_changes=args.max_changes, solo=args.solo,
                                       no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
-                                      windowed=args.windowed, urgent=args.urgent)
+                                      windowed=args.windowed, urgent=args.urgent, priority=args.priority)
             print(f"RESULT: {state}: {msg}")
             if state == "WAITING":
                 if not args.no_keepalive:
@@ -9500,15 +9945,23 @@ def main(argv: list[str] | None = None) -> int:
             entry = join(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                          site_branch=args.site_branch, gates=args.gate, force=args.force, solo=args.solo,
                          no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
-                         windowed=args.windowed, urgent=args.urgent)
+                         windowed=args.windowed, urgent=args.urgent, priority=args.priority)
             if not args.no_keepalive and entry.get("state") == "waiting" and _spawn_keepalive(cwd, entry["id"]):
                 print(f"Background heartbeat active for {entry['id']} (stays fresh past 3 h).")
         elif args.cmd == "preflight":
             state, msg = preflight(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                                    site_branch=args.site_branch, gates=args.gate, full=args.full, keep=args.keep,
-                                   retries=args.retries, log_note=args.log_note, change=args.change)
+                                   retries=args.retries, log_note=args.log_note, change=args.change,
+                                   priority=args.priority)
             print(f"RESULT: {state}: {msg}")
             return 0 if state in ("PASSED", "NOTHING") else 5 if state == "BATTERY" else 3
+        elif args.cmd == "prioritize":
+            by = args.by.strip() or default_holder("") or "owner"
+            got = prioritize(cwd, args.id, by=by, off=args.off, quiet=args.json)
+            if args.json:
+                print(json.dumps(got, ensure_ascii=False, indent=1))
+            else:
+                print(f"RESULT: {'OFF' if args.off else 'PRIORITY'}: {got['id']}")
         elif args.cmd == "wait":
             state, msg = wait(cwd, args.id, wait_s=args.wait)
             print(f"RESULT: {state}: {msg}")

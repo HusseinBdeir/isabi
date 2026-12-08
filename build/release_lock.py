@@ -793,11 +793,192 @@ def require_release_lock(cwd: Path = ISABI_ROOT, *, purpose: str, bypass: bool =
         raise SystemExit(2) from None
 
 
+# ------------------------------------------------------------------ release tools pushed to isabi main during a batch
+#
+# Owner 2026-12-08: a session that works on the release tools themselves (build/ of isabi) waited up to 2.5 hours
+# behind every Command Center release, because nothing but the leader may push to main while the lock is held.
+# Nothing under build/ is served, staged into the Pages bundle (stage_pages_bundle.py refuses a bundle that holds a
+# build/ folder) or bundled into Functions. So commits that change files under build/ and nothing else may reach
+# isabi main while a batch is led, and the batch carries on:
+#   - the leader's worktree is never moved. Every step of the batch, the deploy included, runs the tools the batch
+#     itself was built and checked with; none of main's new files is read by it;
+#   - the deploy goes out from the batch's own commit although main is ahead of it (TOOLS_DEPLOY_ENV, set by
+#     release_batch.py lead for that one step): nothing that is live is on main only, so nothing is rolled back;
+#   - right before its push the leader makes one merge commit, the batch's tree with main's version of exactly those
+#     build/ files (never a merge by content: each must be a file the batch left as it was), main as second parent,
+#     and pushes that commit. Main then holds the batch as it was deployed plus the other session's tools: the tree
+#     it would hold had that push waited for the lock.
+# `tools_only_plan` is the one rule for all of them: the push guard (may this push through while a batch is led?),
+# the deploy (may this commit go live although main is ahead?) and the leader (what does the merge commit take?).
+# The guard needs the leader's word that it carries such commits: the `carry` field a batch leader writes into the
+# lock (the main the batch was built on, and the build/ files the batch itself changed). A lock without it (an older
+# leader, a data-only release, a lock taken by hand) refuses the push as before.
+TOOLS_CARRY_ENV = "ISABI_TOOLS_CARRY"            # "off": no such push is let through or carried (as before 2026-12-08)
+TOOLS_DEPLOY_ENV = "ISABI_DEPLOY_CARRY_TOOLS"    # "1": set by release_batch.py lead for its deploy step alone
+TOOLS_MAX_COMMITS = 20                           # more commits than this on main since the batch was built: not carried
+TOOLS_MAX_PATHS = 60                             # ...or more files changed by them
+TOOLS_CARRY_V = 1
+_TOOLS_PATH_RE = re.compile(r"^build/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+_TOOLS_BLOB_MODES = ("100644", "100755")
+_WINDOWS_DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))})
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
+
+
+def tools_carry_on(env: dict | None = None) -> bool:
+    env = os.environ if env is None else env
+    return str(env.get(TOOLS_CARRY_ENV) or "").strip().lower() not in ("off", "0", "no", "false")
+
+
+def is_tools_path(path: str) -> bool:
+    """A file under isabi's build/ folder (release tools and checks; never served, staged or bundled), by its name."""
+    if not path or path != path.strip() or "\\" in path or ".." in path.split("/") or not _TOOLS_PATH_RE.match(path):
+        return False
+    # A name Windows cannot check out (it ends in a dot, or is a device name whatever its extension) would stop the
+    # next batch at its checkout once it is on main: not a file this rule lets through.
+    return not any(seg.endswith(".") or seg.split(".", 1)[0].lower() in _WINDOWS_DEVICE_NAMES for seg in path.split("/"))
+
+
+def _tree_entry(cwd: Path, rev: str, path: str) -> tuple[str, str, str] | None:
+    """(mode, type, oid) of exactly `path` in `rev`; ("", "", "") when it is not there; None when git could not say."""
+    try:
+        r = _git(["ls-tree", "-z", rev, "--", path], cwd, check=False)
+    except LockError:
+        return None
+    if r.returncode != 0:
+        return None
+    for rec in r.stdout.split("\0"):
+        meta, tab, name = rec.partition("\t")
+        parts = meta.split()
+        if tab and name == path and len(parts) == 3:   # noqa: PLR2004
+            return parts[0], parts[1], parts[2]
+    return "", "", ""
+
+
+def tools_only_plan(cwd: Path, head: str, tip: str, *, batch_paths=None) -> tuple[dict | None, str]:
+    """What it takes for `head` to hold `tip` (isabi main as it is now): (plan, "") when every commit `head` lacks is
+    a plain commit that changes files under build/ and nothing else, and none of those files was changed by the batch;
+    (None, why) otherwise. Reads only; never raises.
+    `head` is the batch being led (its tree is compared with the common commit), or, with `batch_paths`, the main the
+    batch was built on (the push guard: the batch's own tree is not at hand, so the leader's list in the lock says
+    which build/ files the batch changed)."""
+    try:
+        if not _FULL_SHA_RE.match(str(head or "")) or not _FULL_SHA_RE.match(str(tip or "")):
+            return None, "the commits to compare could not be read"
+        bases = _git(["merge-base", "--all", head, tip], cwd, check=False).stdout.split()
+        if len(bases) != 1 or not _FULL_SHA_RE.match(bases[0]):
+            return None, "isabi main and the batch do not share one common commit"
+        base = bases[0]
+        if batch_paths is not None and base != head:
+            return None, "the push is not built on the main the batch being led was built on"
+        r = _git(["rev-list", f"{head}..{tip}"], cwd, check=False)
+        commits = r.stdout.split() if r.returncode == 0 else []
+        if not commits or any(not _FULL_SHA_RE.match(c) for c in commits):
+            return None, "the commits isabi main gained could not be read"
+        shown = ", ".join(c[:7] for c in commits[:4]) + (", ..." if len(commits) > 4 else "")   # noqa: PLR2004
+        if len(commits) > TOOLS_MAX_COMMITS:
+            return None, f"isabi main gained {len(commits)} commits ({shown}): more than {TOOLS_MAX_COMMITS}"
+        r = _git(["rev-list", "--min-parents=2", f"{head}..{tip}"], cwd, check=False)
+        if r.returncode != 0 or r.stdout.strip():
+            return None, f"isabi main gained a merge commit ({shown}): only plain commits of release tools are carried"
+        # Every file any of those commits touched, not only what differs at the end: a commit that changed a file that
+        # ships and a later one that changed it back are not "tools only".
+        r = _git(["log", "--format=", "--name-only", "--no-renames", "-z", f"{head}..{tip}"], cwd, check=False)
+        if r.returncode != 0:
+            return None, "the files isabi main's new commits changed could not be read"
+        touched = sorted({p.strip("\n") for p in r.stdout.split("\0") if p.strip("\n")})
+        if not touched:
+            return None, f"isabi main gained {len(commits)} commit(s) ({shown}) that name no file"
+        other = [p for p in touched if not is_tools_path(p)]
+        if other:
+            return None, (f"isabi main gained {len(commits)} commit(s) ({shown}) that change more than release tools under "
+                          f"build/: {', '.join(other[:4])}{', ...' if len(other) > 4 else ''}")   # noqa: PLR2004
+        if len(touched) > TOOLS_MAX_PATHS:
+            return None, f"isabi main's new commits ({shown}) change {len(touched)} files: more than {TOOLS_MAX_PATHS}"
+        r = _git(["diff-tree", "-r", "--no-renames", "--name-status", "-z", base, tip], cwd, check=False)
+        if r.returncode != 0:
+            return None, "isabi main could not be compared with the commit the batch was built on"
+        fields = [f for f in r.stdout.split("\0") if f]
+        if len(fields) % 2:
+            return None, "isabi main's changes could not be read"
+        theirs = None if batch_paths is None else {str(p) for p in batch_paths}
+        changes: list[dict] = []
+        for status, path in zip(fields[0::2], fields[1::2]):
+            if status not in ("A", "M", "D") or path not in touched:
+                return None, f"isabi main changed {path} in a way that is not carried ({status})"
+            at_base, at_tip = _tree_entry(cwd, base, path), _tree_entry(cwd, tip, path)
+            if at_base is None or at_tip is None:
+                return None, f"{path} could not be read in isabi"
+            if theirs is not None:
+                both = path in theirs
+            else:
+                at_head = _tree_entry(cwd, head, path)
+                if at_head is None:
+                    return None, f"{path} could not be read in isabi"
+                both = at_head != at_base
+            if both:
+                return None, f"isabi main and the batch being led both changed {path}"
+            if status == "D":
+                if at_tip != ("", "", ""):
+                    return None, f"{path} could not be read in isabi"
+                changes.append({"path": path, "mode": "", "oid": ""})
+                continue
+            if at_tip[1] != "blob" or at_tip[0] not in _TOOLS_BLOB_MODES:
+                return None, f"{path} on isabi main is not a plain file"
+            changes.append({"path": path, "mode": at_tip[0], "oid": at_tip[2]})
+        if theirs is not None:
+            # Also a file the batch changed that main's commits touched and put back: the leader's merge would take
+            # main's version of nothing there, but "touched by both" is not for this guard to wave through.
+            clash = sorted(set(touched) & theirs)
+            if clash:
+                return None, f"isabi main and the batch being led both changed {clash[0]}"
+        if not changes:
+            return None, f"isabi main gained {len(commits)} commit(s) ({shown}) and holds the same files as before them"
+        # Two names that differ only in case are two files to git and one file in a Windows checkout: main's
+        # build/Sync_app.py beside the batch's build/sync_app.py would pass every check above, and the next batch
+        # would run whichever of the two the checkout happened to write. Never carried.
+        r = _git(["ls-tree", "-r", "--name-only", "-z", head, "--", "build"], cwd, check=False)
+        if r.returncode != 0:
+            return None, "the build/ folder of the batch could not be read"
+        by_fold: dict[str, set[str]] = {}
+        for known in [p for p in r.stdout.split("\0") if p] + sorted(theirs or ()) + [c["path"] for c in changes if c["oid"]]:
+            by_fold.setdefault(known.casefold(), set()).add(known)
+        for c in changes:
+            twins = by_fold.get(c["path"].casefold(), set()) - {c["path"]}
+            if c["oid"] and twins:
+                return None, f"{c['path']} on isabi main differs only in the case of its name from {sorted(twins)[0]}"
+        return {"kind": "site", "base": base, "head": head, "tip": tip, "commits": commits, "changes": changes}, ""
+    except LockError as exc:
+        return None, f"isabi main could not be compared with the batch ({str(exc).splitlines()[0][:160]})"
+
+
+def tools_only_ahead(cwd: Path, sha: str, ref: str) -> tuple[bool, str]:
+    """Is `ref` (origin/main) ahead of `sha` by commits of release tools only (tools_only_plan)? (yes?, what was
+    found). For the deploy of a batch being led: such a main holds nothing live that `sha` lacks."""
+    try:
+        tip = _git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd, check=False).stdout.strip()
+        head = _git(["rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"], cwd, check=False).stdout.strip()
+    except LockError as exc:
+        return False, str(exc).splitlines()[0][:200]
+    plan, why = tools_only_plan(cwd, head, tip)
+    if plan is None:
+        return False, why
+    return True, (f"{len(plan['commits'])} commit(s) of release tools under build/ "
+                  f"({', '.join(c['path'] for c in plan['changes'][:4])}{', ...' if len(plan['changes']) > 4 else ''})")   # noqa: PLR2004
+
+
+def deploy_carries_tools(env: dict | None = None) -> bool:
+    """Did the batch leader ask for this deploy to go out although isabi main is ahead by release tools only?"""
+    env = os.environ if env is None else env
+    return tools_carry_on(env) and str(env.get(TOOLS_DEPLOY_ENV) or "").strip() == "1"
+
+
 def claim_deploy(cwd: Path, sha: str, what: str, *, allow_behind: bool = False) -> dict:
     """Call right BEFORE a live upload. Proves this worktree still holds the lock (raises if it was lost or taken
     over), checks that `sha` contains the current origin/main (so nothing pushed since the lock was taken is rolled
     back), and writes `sha` into the lock as its latest deploy, so the lock cannot be released or taken over, and the
-    push-to-main workflow will not deploy over it, until that commit is on main."""
+    push-to-main workflow will not deploy over it, until that commit is on main.
+    A batch leader's deploy (TOOLS_DEPLOY_ENV) also goes out when origin/main is ahead of `sha` by commits of release
+    tools only: see "release tools pushed to isabi main during a batch"."""
     rsha, info = read_remote_lock(cwd)
     if not rsha or not held_by_me(info, cwd):
         raise LockError(f"RELEASE LOCK: this worktree no longer holds it ({describe(info) if rsha else 'nobody holds it'}); "
@@ -805,9 +986,14 @@ def claim_deploy(cwd: Path, sha: str, what: str, *, allow_behind: bool = False) 
     if not allow_behind:
         _fetch_main(cwd)
         if not _in(cwd, f"{REMOTE}/main", sha):
-            raise LockError(f"RELEASE LOCK: {sha[:7]} does not contain origin/main "
-                            f"({_git(['rev-parse', '--short', f'{REMOTE}/main'], cwd).stdout.strip()}): something reached main "
-                            "since this release started. Not going live; rebase onto origin/main and deploy again.")
+            tools_ok, tools_what = tools_only_ahead(cwd, sha, f"{REMOTE}/main") if deploy_carries_tools() else (False, "")
+            if not tools_ok:
+                raise LockError(f"RELEASE LOCK: {sha[:7]} does not contain origin/main "
+                                f"({_git(['rev-parse', '--short', f'{REMOTE}/main'], cwd).stdout.strip()}): something reached main "
+                                "since this release started. Not going live; rebase onto origin/main and deploy again."
+                                + (f" (Not release tools only: {tools_what}.)" if tools_what else ""))
+            print(f"Release lock: origin/main is ahead of {sha[:7]} by {tools_what}; nothing live is on main only, so "
+                  "the deploy goes out and the leader merges them at its push.", flush=True)
     new = renew(cwd, quiet=True, deployed={"sha": sha, "what": what, "at": _iso(_now())}, _seen=(rsha, info))
     print(f"Release lock: {sha[:7]} recorded as the live deploy ({what}). After it: push main (isabi-app, then isabi), "
           "then `python build/release_lock.py release`.", flush=True)
@@ -1738,6 +1924,9 @@ def cmd_prune(cwd: Path, *, days: int, dry: bool, as_json: bool, include_abandon
 # it while someone else holds the lock.
 # Who passes while the lock is held: the worktree that holds it (its token), the isabi-app checkout next to it on the
 # same PC (the leader's `push:app`, the headless top-up's), and a push run with ISABI_RELEASE_LOCK_ID = the lock's id.
+# Also let through, since the same day: a push to isabi main that adds release tools only (files under build/) while a
+# batch leader says it carries them (`carry` in the lock; push_guard_tools_only and "release tools pushed to isabi
+# main during a batch" above). ISABI_TOOLS_CARRY=off refuses those again.
 # It never blocks by accident: no answer from the room, no credentials, a local remote, a push that leaves main alone,
 # git's own mirror pushes (--no-verify) and anything unexpected all let the push through, with a line saying so.
 # ISABI_PUSH_GUARD=off lets one push through on purpose (the owner's call).
@@ -1796,17 +1985,70 @@ def push_guard_decision(info: dict, top: Path, *, env: dict | None = None, host:
     return False, ""
 
 
-def _push_guard_refusal(info: dict) -> str:
-    return "\n".join([
+def push_guard_tools_only(info: dict, top: Path, stdin_text: str, *, env: dict | None = None) -> tuple[bool, str]:
+    """(may push, why or why not) for a push to isabi main from someone else's checkout while a batch is led: yes when
+    the leader says it carries release tools (`carry` in the lock) and everything this push adds to the main the batch
+    was built on is plain commits of files under build/ that the batch itself did not change (tools_only_plan). A
+    "no" with a reason is added to the refusal; a "no" without one means the rule does not apply here at all."""
+    if not tools_carry_on(env):
+        return False, ""
+    carry = info.get("carry")
+    if not isinstance(carry, dict) or carry.get("v") != TOOLS_CARRY_V:
+        return False, ""
+    base = str(carry.get("siteBase") or "")
+    paths = carry.get("sitePaths")
+    if not _FULL_SHA_RE.match(base) or not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+        return False, ""
+    top = Path(top)
+    if not (top / "build" / "release_lock.py").is_file():
+        return False, ""    # isabi-app, or not an isabi checkout: only isabi's build/ is carried
+    try:
+        if _git(["cat-file", "-e", f"{base}^{{commit}}"], top, check=False, timeout=15).returncode != 0:
+            return False, ""
+    except LockError:
+        return False, ""
+    pushes = [ln.split() for ln in (stdin_text or "").splitlines()]
+    pushes = [p for p in pushes if len(p) >= 4 and p[2] == "refs/heads/main"]   # noqa: PLR2004
+    if not pushes:
+        return False, ""
+    found = ""
+    for _local_ref, local_sha, _remote_ref, remote_sha in (p[:4] for p in pushes):
+        if not _FULL_SHA_RE.match(local_sha) or not local_sha.strip("0"):
+            return False, "a push that deletes main is never let through"
+        if not _FULL_SHA_RE.match(remote_sha) or not remote_sha.strip("0"):
+            return False, "what main holds now could not be read from the push"
+        try:
+            if _git(["merge-base", "--is-ancestor", remote_sha, local_sha], top, check=False, timeout=30).returncode != 0:
+                return False, "the push does not contain what main holds now (a forced push)"
+        except LockError as exc:
+            return False, str(exc).splitlines()[0][:200]
+        plan, why = tools_only_plan(top, base, local_sha, batch_paths=paths)
+        if plan is None:
+            return False, why
+        found = (f"it adds release tools only ({len(plan['commits'])} commit(s), {len(plan['changes'])} file(s) under "
+                 "build/, none changed by the batch being led): the leader merges them at its own push")
+    return bool(found), found
+
+
+def _push_guard_refusal(info: dict, tools_why: str = "") -> str:
+    lines = [
         f"isabi push guard: not pushing to main. The release lock is {describe(info)}.",
         "  A release is between its checks and its own push to main: a commit that lands on main now makes that push",
         "  fail, and the release runs every check again (v19.6.552, 8 Dec 2026).",
+    ]
+    if tools_why:
+        lines += [
+            "  Commits that change release tools under build/ of isabi and nothing else do go through while a batch is",
+            f"  led; this push does not count as one: {tools_why}.",
+        ]
+    lines += [
         "  To ship a change, join the line: python build/release_batch.py ship ...",
         "  To push by hand, wait for the release (python build/release_lock.py status), or take the lock first",
         "  (python build/release_lock.py acquire --holder \"<who>\" --wait 3600) and push from that isabi worktree",
         "  and the isabi-app checkout next to it.",
         f"  Owner's call only, to push anyway: set {PUSH_GUARD_ENV}=off for this one push.",
-    ])
+    ]
+    return "\n".join(lines)
 
 
 def cmd_push_guard(remote: str, url: str, stdin_text: str, *, read_lock=None) -> int:
@@ -1839,7 +2081,11 @@ def cmd_push_guard(remote: str, url: str, stdin_text: str, *, read_lock=None) ->
         if ok:
             print(f"isabi push guard: the release lock is held, and {why}: push allowed.", file=sys.stderr)
             return 0
-        print(_push_guard_refusal(info), file=sys.stderr)
+        tools_ok, tools_why = push_guard_tools_only(info, top, stdin_text)
+        if tools_ok:
+            print(f"isabi push guard: the release lock is held, and {tools_why}: push allowed.", file=sys.stderr)
+            return 0
+        print(_push_guard_refusal(info, tools_why), file=sys.stderr)
         return PUSH_GUARD_REFUSE_RC
     except Exception as exc:  # noqa: BLE001  the guard never stops a push by accident
         print(f"isabi push guard: skipped ({type(exc).__name__}: {str(exc)[:200]}); push allowed.", file=sys.stderr)

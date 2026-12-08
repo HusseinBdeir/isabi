@@ -2756,6 +2756,19 @@ def _check_checkout_not_behind_origin_impl(
         raise SystemExit(2) from ex
 
     if behind > 0:
+        # A batch leader's deploy (release_batch.py lead sets ISABI_DEPLOY_CARRY_TOOLS for this one step): origin/main
+        # may be ahead by commits that change release tools under build/ and nothing else. Nothing under build/ is
+        # served or bundled, so nothing live is rolled back; the leader merges them at its push (release_lock.py,
+        # "release tools pushed to isabi main during a batch"). The rule is read again right before the upload.
+        import release_lock as _rl  # noqa: PLC0415
+        if _rl.deploy_carries_tools(git_env):
+            tools_ok, tools_what = _rl.tools_only_ahead(pathlib.Path(repo_dir), "HEAD", "origin/main")
+            if tools_ok:
+                print(f"Checkout freshness verified: origin/main is ahead of HEAD by {tools_what} and nothing else; "
+                      "nothing live is on main only.")
+                return 0
+            print(f"NOTE: origin/main is ahead of HEAD by more than release tools ({tools_what}).", file=sys.stderr)
+
         def _short_ref(ref: str) -> str:
             r_ref = subprocess.run(
                 [git_bin, "rev-parse", "--short", ref],

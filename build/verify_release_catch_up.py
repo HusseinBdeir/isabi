@@ -44,7 +44,7 @@ import verify_release_batch as V  # noqa: E402
 check, git, tick, quiet, put, text = V.check, V.git, V.tick, V.quiet, V.put, V.text
 ENV_KEYS = ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.BATCH_LOG_ENV,
             RB.LEAD_RESULT_ENV, RB.RELEASE_LOG_ENV, RB.CATCH_UP_ENV, RB.MOVED_BACK_ENV, RB.BATTERY_HOLD_ENV, V.NOW, V.LIVE,
-            *V.IDENT)
+            RL.TOOLS_CARRY_ENV, RL.TOOLS_DEPLOY_ENV, *V.IDENT)
 
 
 def said(fn, *a, **k) -> tuple[object, str]:
@@ -127,11 +127,72 @@ def plan_cases(tmp: pathlib.Path) -> None:
     check(v == "merged" and a != b and info["from"] == b and info["to"] == a and parents(A, a)[0] == b
           and sorted(info["paths"]) == ["build/_help.mjs", "build/verify_a.mjs"],
           "13 isabi-app: a gate script and a gate helper module are carried")
+    # isabi (owner 2026-12-08): commits of release tools under build/ are carried, but never into the worktree: the
+    # verdict is `ahead` with the plan the push merges from, and HEAD stays where it is.
     v, why, info, b, a = case("site", {"build/verify_a.mjs": "// a3\n"})
+    check(v == "ahead" and a == b and info["paths"] == ["build/verify_a.mjs"] and info["plan"]["head"] == b
+          and text(A / "build" / "verify_a.mjs") != "// a3\n",
+          "13 isabi: a commit of files under build/ is carried, and the worktree is not moved (the deploy step runs the "
+          "batch's own tools, never main's)")
+    v, why, info, b, a = case("site", {"build/release_batch.py": "# tool 2\n", "build/new_tool.py": "# new\n"})
+    check(v == "ahead" and a == b and sorted(info["paths"]) == ["build/new_tool.py", "build/release_batch.py"],
+          "13 isabi: the release tools themselves are carried the same way (the batch being led never reads them)")
+    v, why, info, b, a = case("site", {"build/verify_a.mjs": "// a3s\n", "js/app2.js": "ships\n"})
+    check(v == "blocked" and a == b and "js/app2.js" in why and "more than release tools" in why,
+          "13 isabi: a commit that also changes a file outside build/ is never carried")
+    v, why, info, b, a = case("site", {"build/verify_a.mjs": "// a3m\n"}, batch_files={"build/verify_a.mjs": "// the batch's own\n"})
+    check(v == "blocked" and a == b and "both changed build/verify_a.mjs" in why,
+          "13 isabi: a build/ file the batch changed too is never merged by content")
+    os.environ[RL.TOOLS_CARRY_ENV] = "off"
+    v, why, info, b, a = case("site", {"build/verify_a.mjs": "// a3o\n"})
+    os.environ.pop(RL.TOOLS_CARRY_ENV)
     check(v == "blocked" and a == b and "isabi main gained 1 commit(s) while this batch was led" in why,
-          "13 isabi: not even a gate script is carried (the deploy step runs one of isabi's checks to judge the deploy)")
-    v, why, info, b, a = case("site", {"build/release_batch.py": "# tool 2\n"})
-    check(v == "blocked" and a == b and "isabi main gained 1 commit(s)" in why, "13 isabi: the release tools themselves are never carried")
+          f"13 isabi: {RL.TOOLS_CARRY_ENV}=off, nothing of isabi main is carried, as before")
+    # a batch with no commit of its own in isabi stands on the very commit main was built from
+    git(A, "fetch", "-q", "origin")
+    git(A, "checkout", "-q", "-B", "batch", "origin/main")
+    b0 = git(A, "rev-parse", "HEAD")
+    outside(B, {"build/verify_a.mjs": "// a3n\n"})
+    v, why, info = RB._catch_up(A, "site", "batch vTEST")
+    check(v == "ahead" and info.get("headOnMain") is True and git(A, "rev-parse", "HEAD") == b0,
+          "13 isabi: a batch that made no commit in isabi and a main ahead by release tools: `ahead` (the deploy is told, "
+          "the rule is read), and main already holds the batch's commit, so nothing is pushed")
+    ok_dep, what_dep = RL.tools_only_ahead(A, "HEAD", "origin/main")
+    check(ok_dep and "release tools under build/" in what_dep, "13 isabi: and the deploy's own check accepts that main")
+    outside(B, {"js/ships.js": "not a tool\n"})
+    v, why, info = RB._catch_up(A, "site", "batch vTEST")
+    check(v == "blocked" and "js/ships.js" in why,
+          "13 isabi: the same batch and a main that gained a file that ships: blocked before the deploy, never `onmain` "
+          "(the batch's commit being part of main proves nothing about what main gained)")
+    git(A, "merge", "-q", "--ff-only", "origin/main")
+    # the merge commit the push sends, and a lead that finds its own commit on main afterwards
+    git(A, "fetch", "-q", "origin")
+    git(A, "checkout", "-q", "-B", "batch", "origin/main")
+    put(A / "js" / "app.js", f"app {V.CLOCK[0]} site\n")
+    git(A, "add", "-A")
+    git(A, "commit", "-q", "-m", "batch")
+    tip_s = outside(B, {"build/verify_a.mjs": "// a3p\n", "build/_help.mjs": None})
+    b = git(A, "rev-parse", "HEAD")
+    v, why, info = RB._catch_up(A, "site", "batch vTEST")
+    sha_m, why_m = RB._catch_up_commit(A, info["plan"], "batch vTEST") if v == "ahead" else ("", why)
+    check(v == "ahead" and bool(sha_m) and parents(A, sha_m) == [b, tip_s] and git(A, "rev-parse", "HEAD") == b
+          and sorted(git(A, "diff", "--name-only", b, sha_m).split()) == ["build/_help.mjs", "build/verify_a.mjs"]
+          and shown(A, f"{sha_m}:build/verify_a.mjs") == "// a3p\n" and shown(A, f"{sha_m}:build/_help.mjs") is None
+          and shown(A, f"{sha_m}:js/app.js") == shown(A, f"{b}:js/app.js") and not RB._dirty(A),
+          f"13 isabi: the merge commit is the batch first, main second, and differs from the batch in main's build/ files "
+          f"alone; nothing is checked out{' [' + why_m + ']' if why_m else ''}")
+    check(RB._site_tip_is_deploy_plus_tools(A, b, sha_m) and not RB._site_tip_is_deploy_plus_tools(A, sha_m, b)
+          and not RB._site_tip_is_deploy_plus_tools(A, b, b) and not RB._site_tip_is_deploy_plus_tools(A, "", sha_m),
+          "13 isabi: done accepts a main that is the deployed commit plus files under build/, and nothing else")
+    git(A, "push", "-q", "origin", f"{sha_m}:refs/heads/main")
+    v, why, info = RB._catch_up(A, "site", "batch vTEST")
+    check(v == "onmain" and git(A, "rev-parse", "HEAD") == b,
+          "13 isabi: a lead that looks again finds its commit on main already (pushed inside the merge): nothing to push")
+    git(A, "merge", "-q", "--ff-only", "origin/main")
+    put(A / "build" / "_help.mjs", "// h\n")
+    git(A, "add", "-A")
+    git(A, "commit", "-q", "-m", "the helper back for the cases below")
+    git(A, "push", "-q", "origin", "HEAD:main")
     v, why, info, b, a = case("app", {"build/verify_a.mjs": "// a3c\n"}, batch_files={"build/new_tool.py": "import verify_a\n"})
     check(v == "blocked" and a == b and "build/verify_a.mjs is named by build/new_tool.py" in why,
           "13 isabi-app: a tool the batch itself adds that loads main's check stops it (the scan reads the batch's own tree)")
@@ -260,14 +321,20 @@ def plan_cases(tmp: pathlib.Path) -> None:
           f"file they run (build/pack_seed_parts.py) is not carried{' [' + '; '.join(foreign[:4]) + ']' if foreign else ''}")
     deploy_src = (BUILD / "deploy_cloudflare.py").read_text(encoding="utf-8")
     check("verify_live_parity.mjs" in deploy_src and not RB._catch_up_carried("site", "build/verify_live_parity.mjs"),
-          "13 the deploy command runs isabi's build/verify_live_parity.mjs to judge a deploy: that is why isabi is never carried")
+          "13 the deploy command runs isabi's build/verify_live_parity.mjs to judge a deploy: that is why nothing of "
+          "isabi main is ever merged into the leader's worktree")
+    stage_src = (BUILD / "stage_pages_bundle.py").read_text(encoding="utf-8")
+    check('dest_dir / "build"' in stage_src and "_rl.deploy_carries_tools(git_env)" in deploy_src
+          and "tools_only_ahead(cwd, sha" in (BUILD / "release_lock.py").read_text(encoding="utf-8"),
+          "13 nothing under build/ is staged into the bundle (stage_pages_bundle.py refuses one that holds it), and both "
+          "of the deploy's own checks read the tools-only rule")
 
 
 def main(native_slice: bool = False) -> int:  # noqa: PLR0915
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="isabi-release-catch-up-"))
     saved = {k: os.environ.get(k) for k in ENV_KEYS}
     for k in ("ISABI_RELEASE_LOCK", "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_API_URL", RB.MAX_BATCH_ENV, RB.LEAD_RESULT_ENV,
-              RB.CATCH_UP_ENV, RB.MOVED_BACK_ENV):
+              RB.CATCH_UP_ENV, RB.MOVED_BACK_ENV, RL.TOOLS_CARRY_ENV, RL.TOOLS_DEPLOY_ENV):
         os.environ.pop(k, None)
     os.environ.update(V.IDENT)
     os.environ[V.LIVE] = "19.6.100"
@@ -290,7 +357,8 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                           ("build/_slot.mjs", "// helper\n"), ("build/i18n_dict.json", "{}\n")):
             put(seed_app / rel, body)
         for rel, body in (("app/sw.js", V.SW), ("functions/_lib/deployed_shell.js", "export const DEPLOYED_SHELL_VER = '19.6.100';\n"),
-                          ("functions/api.js", V.API_JS), ("build/verify_y.py", "# gate y\n"), ("build/_lanes.py", "# lanes\n")):
+                          ("functions/api.js", V.API_JS), ("build/verify_y.py", "# gate y\n"), ("build/_lanes.py", "# lanes\n"),
+                          ("build/release_lock.py", "# the push guard knows an isabi checkout by this file\n")):
             put(seed / rel, body)
         for repo in (seed_app, seed):
             git(repo, "add", "-A")
@@ -311,6 +379,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
             return quiet(RB.join, S, holder="session 1", summary=f"{name} change", app_branch=f"wt/{name}")
 
         calls: list[str] = []
+        deploy_envs: list[str] = []       # what each deploy command was told about release tools on isabi main
         fail: dict[str, int] = {}
         hooks: dict[str, object] = {}     # "before:<key>" / "after:<key>": a turn of events while that step runs
 
@@ -333,12 +402,19 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                 (cwd / "app" / "sw.js").write_bytes(text(app / "sw.js").encode("utf-8"))
                 put(cwd / "functions" / "_lib" / "deployed_shell.js", f"export const DEPLOYED_SHELL_VER = '{ver}';\n")
             elif key == "deploy":
+                # The deploy command is a process of its own: what lead says to it, it says in that process's
+                # environment (the leader's word that isabi main may be ahead by release tools only).
+                deploy_envs.append(str(env.get(RL.TOOLS_DEPLOY_ENV) or ""))
+                if env.get(RL.TOOLS_DEPLOY_ENV):
+                    os.environ[RL.TOOLS_DEPLOY_ENV] = str(env[RL.TOOLS_DEPLOY_ENV])
                 try:   # the real deploy command exits 2 when the commit does not hold main; nothing goes live
                     quiet(RL.claim_deploy, cwd, git(cwd, "rev-parse", "HEAD"), "pages-only deploy")
                     os.environ[V.LIVE] = RB.shell_ver_of((cwd / "app" / "sw.js").read_bytes())
                 except RL.LockError as exc:
                     log.write_text(f"ERROR: {exc}\n", encoding="utf-8")
                     rc = 2
+                finally:
+                    os.environ.pop(RL.TOOLS_DEPLOY_ENV, None)
             elif key.startswith("push:"):
                 rc = real_exec(unit, log, env, cwd)
             after = hooks.pop(f"after:{key}", None)
@@ -420,26 +496,28 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
               and shown(seed_app, f"{app_tip}:js/c3.js") == "c3\n" and not (D_app / "build" / "verify_b.mjs").exists(),
               "3 a check that main deleted is gone after the merge, one it added is there, the change is untouched")
 
-        # ------------------------------------------------------------------ 4. isabi is never carried: before the deploy
+        # ------------------------------------------------------------------ 4. isabi: a file that ships, before the deploy
         e4 = join("c4")
         live_before = os.environ[V.LIVE]
-        hooks["before:sync"] = lambda: outside(P, {"build/verify_y.py": "# gate y, new\n"})
+        hooks["before:sync"] = lambda: outside(P, {"functions/api.js": V.API_JS + "// another session's change\n"})
         state, msg, out, ks = lead(holder="driver")
         lock4 = RL.read_remote_lock(S)[1]
         check(state == "FAILED" and ks == FULL[:4] and "isabi main is never merged into a batch being led" in msg
+              and "functions/api.js" in msg and "more than release tools" in msg
               and "its bundle is not live" in msg and "release_batch.py abort" in msg and os.environ[V.LIVE] == live_before
               and not RL.last_deploy(lock4) and RL.held_by_me(lock4, D) and "merged into the batch" not in out,
-              "4 a check pushed to isabi main before the deploy: never merged; the batch stops before the deploy, nothing live")
+              "4 a file that ships pushed to isabi main before the deploy: never merged; the batch stops before the deploy, "
+              "nothing live, and the message names the file")
         quiet(RB.abort, D)
         state, msg, out, ks = lead(holder="driver")
         _a, site_tip = mains()
-        check(state == "SHIPPED" and ks == FULL and shown(seed, f"{site_tip}:build/verify_y.py") == "# gate y, new\n"
+        check(state == "SHIPPED" and ks == FULL and "another session's change" in (shown(seed, f"{site_tip}:functions/api.js") or "")
               and V.entry(S, e4["id"]).get("state") == "shipped" and lock_free(),
               "4 given back to the line and led again, it ships on isabi main as it is now")
 
         # ------------------------------------------------------------------ 4b. both mains moved before the deploy
         e4b = join("c4b")
-        hooks["before:sync"] = lambda: (outside(P, {"build/verify_y.py": "# gate y, newer\n"}),
+        hooks["before:sync"] = lambda: (outside(P, {"functions/api.js": V.API_JS + "// a second change\n"}),
                                         outside(P_app, {"build/verify_a.mjs": "// gate a, 4b\n"}))
         state, msg, out, ks = lead(holder="driver")
         rec4b = json.loads((RL.git_dir(D) / RB.LEAD_FILE).read_text(encoding="utf-8"))
@@ -454,14 +532,14 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         check(state == "SHIPPED" and ks == FULL and V.entry(S, e4b["id"]).get("state") == "shipped" and lock_free(),
               "4b given back and led again, it ships on both mains as they are now")
 
-        # ------------------------------------------------------------------ 5. isabi is never carried: after the deploy
+        # ------------------------------------------------------------------ 5. isabi: a file that ships, after the deploy
         e5 = join("c5")
-        hooks["after:deploy"] = lambda: outside(P, {"build/check_z.py": "# check z\n"})
+        hooks["after:deploy"] = lambda: outside(P, {"functions/late.js": "// pushed past the lock, late\n"})
         state, msg, out, ks = lead(holder="driver")
         check(state == "FAILED" and ks == FULL[:6] and "is live and not on main: do not abort" in msg
               and "lead --from deploy" in msg and "isabi main is never merged" in msg and "merged into the batch" not in out,
-              "5 a check pushed to isabi main after the batch went live: never merged, the isabi push is not tried, and the "
-              "message says the batch is live")
+              "5 a file that ships pushed to isabi main after the batch went live: never merged, the isabi push is not "
+              "tried, and the message says the batch is live")
         res5 = tmp / "res5.json"
         os.environ[RB.LEAD_RESULT_ENV] = str(res5)
         state, msg, out, ks = lead(from_step="deploy")   # the deploy step, with a deploy recorded and isabi not merged yet
@@ -687,7 +765,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
 
         def move_under_each_batch() -> None:
             moves[0] += 1
-            outside(P, {"build/verify_y.py": f"# gate y, 15c move {moves[0]}\n"})
+            outside(P, {"functions/moved15c.js": f"// 15c move {moves[0]}\n"})
             if moves[0] < RB.MOVED_BACK_MAX + 1:
                 hooks["before:sync"] = move_under_each_batch   # and under the next batch too
 
@@ -802,7 +880,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
 
         # after a recorded deploy: never given back
         e15f = join("c15f")
-        hooks["after:deploy"] = lambda: outside(P, {"build/check_15f.py": "# check 15f\n"})
+        hooks["after:deploy"] = lambda: outside(P, {"functions/f15.js": "// 15f, a file that ships\n"})
         state, msg, out, ks, ev = drive()
         check(state == "FAILED" and ks == FULL[:6] and "given_back" not in ev and held_here(deployed=True)
               and "do not abort" in msg,
@@ -820,6 +898,262 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         state, msg, out, ks = lead(from_step="deploy")
         check(state == "SHIPPED" and V.entry(S, e15f["id"]).get("state") == "shipped" and lock_free(),
               "15 merged by hand as lead says, that batch ships")
+
+        # ------------------------------------------------------------------ 16. isabi: release tools pushed while a batch is led
+        # Owner 2026-12-08. Commits that change files under isabi's build/ and nothing else no longer stop a batch: the
+        # deploy goes out from the batch's own commit (the worktree is never moved, so no step reads main's files), and
+        # the push sends one merge commit: the batch as deployed plus those files.
+        e16 = join("c16")
+        pushed.clear()
+        deploy_envs.clear()
+        hooks["before:sync"] = lambda: pushed.append(outside(P, {"build/verify_y.py": "# gate y, sixteenth\n",
+                                                                 "build/tool16.py": "# a new tool\n"}, "tools"))
+        state, msg, out, ks = lead(holder="driver")
+        app_tip, site_tip = mains()
+        par = parents(seed, site_tip)
+        d_head = git(D, "rev-parse", "HEAD")
+        check(state == "SHIPPED" and ks == FULL and deploy_envs == ["1"],
+              "16 release tools reach isabi main while the batch is led: it ships, no step runs twice, and the deploy "
+              "command is told main may be ahead by release tools")
+        check("isabi main gained 1 commit of release tools while this batch was led" in out
+              and "deploys from its own commit" in out and "the worktree stays on the deployed commit" in out,
+              "16 lead says what main gained, before the deploy and before the push")
+        check(len(par) == 2 and par[0] == d_head and par[1] == pushed[0]
+              and sorted(git(seed, "diff", "--name-only", par[0], site_tip).split()) == ["build/tool16.py", "build/verify_y.py"],
+              "16 isabi main ends on one merge commit: the commit that was deployed first, main's tools second, and it "
+              "differs from what was deployed in those build/ files alone")
+        check(shown(seed, f"{site_tip}:build/verify_y.py") == "# gate y, sixteenth\n"
+              and text(D / "build" / "verify_y.py") != "# gate y, sixteenth\n" and not (D / "build" / "tool16.py").exists()
+              and not RB._dirty(D),
+              "16 main holds the pushed tools; the leader's worktree never did (no step of the batch could read them)")
+        rec16 = log_recs()[-1]
+        cu = rec16.get("caughtUp") or []
+        check(len(cu) == 1 and cu[0]["repo"] == "isabi" and cu[0]["before"] == "push:site" and cu[0]["to"] == site_tip
+              and V.entry(S, e16["id"]).get("state") == "shipped" and lock_free() and os.environ[V.LIVE] == rec16["version"],
+              "16 the batch log names the merge; the change is marked shipped (done accepts a main that is the deployed "
+              "commit plus build/ files), the lock is free and live serves the batch")
+
+        e16b = join("c16b")
+        pushed.clear()
+        deploy_envs.clear()
+        hooks["after:deploy"] = lambda: pushed.append(outside(P, {"build/tool16.py": "# the tool, again\n"}, "tools, late"))
+        state, msg, out, ks = lead(holder="driver")
+        _a, site_tip = mains()
+        par = parents(seed, site_tip)
+        check(state == "SHIPPED" and ks == FULL and deploy_envs == ["1"] and len(par) == 2 and par[1] == pushed[0]
+              and par[0] == git(D, "rev-parse", "HEAD") and shown(seed, f"{site_tip}:build/tool16.py") == "# the tool, again\n"
+              and shown(seed, f"{site_tip}:build/verify_y.py") == "# gate y, sixteenth\n"
+              and V.entry(S, e16b["id"]).get("state") == "shipped" and lock_free(),
+              "16 the same after the batch went live (the next batch was built on the merge): merged at the push, one "
+              "deploy, shipped")
+
+        e16c = join("c16c")
+        pushed.clear()
+        hooks["after:deploy"] = lambda: pushed.append(outside(P, {"build/tool16.py": "# the tool, a third time\n"}, "tools 3"))
+        hooks["before:push:site"] = lambda: pushed.append(outside(P, {"build/tool16c.py": "# raced the push\n"}, "tools 4"))
+        state, msg, out, ks = lead(holder="driver")
+        _a, site_tip = mains()
+        par = parents(seed, site_tip)
+        check(state == "SHIPPED" and ks == [*FULL, "push:site"] and len(par) == 2 and par[1] == pushed[1]
+              and V.is_ancestor(seed, pushed[0], site_tip) and "isabi main moved again by release tools" in out
+              and shown(seed, f"{site_tip}:build/tool16c.py") == "# raced the push\n"
+              and V.entry(S, e16c["id"]).get("state") == "shipped" and lock_free(),
+              "16 more tools land between the merge and its push: the push is refused, lead looks again and pushes a "
+              "merge that holds those too")
+
+        e16m = join("c16m")
+        pushed.clear()
+        deploy_envs.clear()
+        hooks["before:deploy"] = lambda: pushed.append(outside(P, {"build/tool16m.py": "# landed while the deploy ran\n"}, "tools mid-deploy"))
+        state, msg, out, ks = lead(holder="driver")
+        _a, site_tip = mains()
+        par = parents(seed, site_tip)
+        check(state == "SHIPPED" and ks == FULL and deploy_envs == ["1"] and len(par) == 2 and par[1] == pushed[0]
+              and par[0] == git(D, "rev-parse", "HEAD") and V.entry(S, e16m["id"]).get("state") == "shipped" and lock_free(),
+              "16 release tools land while the deploy command itself runs (after lead looked at main, before the claim in "
+              "the lock): every leader deploy is told it may meet them, the claim reads the rule itself, one deploy, shipped")
+        os.environ[RB.CATCH_UP_ENV] = "off"
+        os.environ[RL.TOOLS_DEPLOY_ENV] = "1"   # left in the shell by someone: never passed on to a step
+        e16n = join("c16n")
+        deploy_envs.clear()
+        state, msg, out, ks = lead(holder="driver")
+        os.environ.pop(RB.CATCH_UP_ENV)
+        os.environ.pop(RL.TOOLS_DEPLOY_ENV, None)
+        check(state == "SHIPPED" and deploy_envs == [""] and V.entry(S, e16n["id"]).get("state") == "shipped",
+              f"16 {RB.CATCH_UP_ENV}=off: the deploy command is told nothing, not even when the shell itself carries the word "
+              "(a main that moved fails the push, as it used to)")
+
+        V.feature(S_app, "wt/c16d", {"js/c16d.js": "c16d\n"})
+        V.feature(S, "wt/c16d-site", {"build/verify_y.py": "# gate y, the change's own\n"})
+        tick()
+        e16d = quiet(RB.join, S, holder="session 1", summary="c16d change", app_branch="wt/c16d", site_branch="wt/c16d-site")
+        seen_carry: list = []
+        hooks["before:sync"] = lambda: (seen_carry.append(RL.read_remote_lock(S)[1].get("carry")),
+                                        pushed.append(outside(P, {"build/verify_y.py": "# gate y, main's\n"}, "tools 5")))
+        live_before = os.environ[V.LIVE]
+        state, msg, out, ks = lead(holder="driver")
+        c16 = seen_carry[0] if seen_carry and isinstance(seen_carry[0], dict) else {}
+        check(state == "FAILED" and "deploy" not in ks and "both changed build/verify_y.py" in msg
+              and "its bundle is not live" in msg and os.environ[V.LIVE] == live_before,
+              "16 a build/ file the batch changed too: never merged by content, the batch stops before the deploy")
+        git(P, "fetch", "-q", "origin")
+        _a, site_tip = mains()   # isabi main as it is now: the main the batch was built on, plus that one push
+        refused, why_g = RL.push_guard_tools_only({"carry": c16}, P, f"refs/heads/outside {pushed[-1]} refs/heads/main {c16.get('siteBase')}\n")
+        check(c16.get("v") == RL.TOOLS_CARRY_V and c16.get("sitePaths") == ["build/verify_y.py"]
+              and V.is_ancestor(seed, str(c16.get("siteBase")), site_tip) and not refused and "both changed build/verify_y.py" in why_g,
+              "16 the leader writes into the lock what it carries (the main the batch was built on, the build/ files the "
+              "batch changed), and with that the push guard refuses exactly this push")
+        quiet(RB.abort, D)
+        quiet(RB.leave, S, e16d["id"], force=True)
+
+        e16e = join("c16e")
+        seen_carry.clear()
+        os.environ[RL.TOOLS_CARRY_ENV] = "off"
+        hooks["before:sync"] = lambda: (seen_carry.append(RL.read_remote_lock(S)[1].get("carry")),
+                                        outside(P, {"build/tool16.py": "# the tool, a fourth time\n"}, "tools 6"))
+        state, msg, out, ks = lead(holder="driver")
+        os.environ.pop(RL.TOOLS_CARRY_ENV)
+        check(state == "FAILED" and ks == FULL[:4] and "isabi main is never merged into a batch being led" in msg
+              and seen_carry == [None],
+              f"16 {RL.TOOLS_CARRY_ENV}=off: the leader does not say it carries tools, and isabi main moving stops the batch as before")
+        quiet(RB.abort, D)
+        state, msg, out, ks = lead(holder="driver")
+        check(state == "SHIPPED" and V.entry(S, e16e["id"]).get("state") == "shipped" and lock_free(),
+              "16 given back and led again, it ships")
+
+        e16f = join("c16f")
+        hooks["after:deploy"] = lambda: outside(P, {"build/tool16.py": "# the tool, a fifth time\n"}, "tools 7")
+        real_done = RB.done
+
+        def done_fails_once(cwd, *, quiet=False):
+            RB.done = real_done
+            raise RB.BatchError("a stand-in: done could not finish")
+
+        RB.done = done_fails_once
+        try:
+            state, msg, out, ks = lead(holder="driver")
+            raised = ""
+        except RL.LockError as exc:
+            raised, ks = str(exc), []
+        finally:
+            RB.done = real_done
+        _a, tip_f = mains()
+        check("done could not finish" in raised and len(parents(seed, tip_f)) == 2 and not lock_free(),
+              "16 the merge is pushed, then done fails: the batch is on main inside the merge, the lock still held")
+        res_f = tmp / "res16f.json"
+        os.environ[RB.LEAD_RESULT_ENV] = str(res_f)
+        state, msg, out, ks = lead(from_step="deploy")
+        os.environ.pop(RB.LEAD_RESULT_ENV, None)
+        r16f = json.loads(res_f.read_text(encoding="utf-8"))
+        gave_f = RB._give_back_moved(D, r16f, say=lambda _t: None)
+        check(state == "FAILED" and ks == [] and "This batch is live and on main" in msg and "lead --from push" in msg
+              and r16f.get("main_moved") is True and gave_f[0] is False and not lock_free()
+              and RL.held_by_me(RL.read_remote_lock(S)[1], D),
+              "16 the deploy step asked for again after the merge was pushed: the deploy command is not run (it would refuse "
+              "a main reached through a merge, after its seed and schema steps), the message says the batch is live and "
+              "on main, and drive gives nothing back")
+        state, msg, out, ks = lead(from_step="push")
+        _a, tip_f2 = mains()
+        check(state == "SHIPPED" and ks == ["push:app"] and tip_f2 == tip_f and "already holds this batch's commit" in out
+              and V.entry(S, e16f["id"]).get("state") == "shipped" and lock_free(),
+              "16 lead --from push finds its commit on isabi main already: it pushes nothing a second time, and ships")
+
+        for label_g, switch_off in (("c16g", False), ("c16h", True)):
+            e_g = join(label_g)
+            RB.done = done_fails_once
+            try:
+                state, msg, out, ks = lead(holder="driver")
+                raised = ""
+            except RL.LockError as exc:
+                raised = str(exc)
+            finally:
+                RB.done = real_done
+            tip_g = outside(P, {"build/tool16.py": f"# after the push of {label_g}\n"}, "tools after the push")
+            if switch_off:
+                os.environ[RL.TOOLS_CARRY_ENV] = "off"
+            state, msg, out, ks = lead(from_step="push")
+            os.environ.pop(RL.TOOLS_CARRY_ENV, None)
+            _a, tip_g2 = mains()
+            check("done could not finish" in raised and state == "SHIPPED" and ks == ["push:app"] and tip_g2 == tip_g
+                  and "already holds this batch's commit" in out and V.entry(S, e_g["id"]).get("state") == "shipped" and lock_free(),
+                  f"16 the batch's own push went through, then release tools land before done"
+                  f"{' and the switch is turned off' if switch_off else ''}: lead --from push finds its commit on main, pushes "
+                  "nothing, and done accepts a main that is the deployed commit plus build/ files")
+
+        # the lock's word while a batch is rebuilt, and when a switch is off (what the push guard trusts on every PC)
+        V.feature(S_app, "wt/c16r", {"js/c16r.js": "c16r\n"})
+        V.feature(S, "wt/c16r-site", {"build/verify_y.py": "# gate y, c16r's own\n"})
+        tick()
+        e16r = quiet(RB.join, S, holder="session 1", summary="c16r change", app_branch="wt/c16r", site_branch="wt/c16r-site")
+        e16s = join("c16s")
+        tick()
+        quiet(RB.take, D, holder="driver")
+        carry_at_take = RL.read_remote_lock(S)[1].get("carry") or {}
+        real_assemble, real_renew = RB._assemble, RL.renew
+        during: list = []
+
+        def assemble_watched(*a, **k):
+            during.append(RL.read_remote_lock(S)[1].get("carry", "absent"))
+            return real_assemble(*a, **k)
+
+        RB._assemble = assemble_watched
+        renew_fails = [0]
+
+        def renew_fails_once(cwd, **k):
+            if k.get("extra") == {"carry": None} and renew_fails[0]:
+                renew_fails[0] -= 1
+                raise RL.LockError("a stand-in: the lock could not be written just now")
+            return real_renew(cwd, **k)
+
+        RL.renew = renew_fails_once
+        try:
+            quiet(RB._peel, D, [e16s["id"]], probe={"sig": "sync", "label": "a stand-in check"})
+            carry_after_peel = RL.read_remote_lock(S)[1].get("carry") or {}
+            quiet(RB.abort, D)
+            tick()
+            quiet(RB.take, D, holder="driver")
+            carry_before_drop = RL.read_remote_lock(S)[1].get("carry")
+            real_set_fields = RB._set_fields
+            RB._set_fields = lambda *a, **k: None     # the line answers, and nothing is written
+            try:
+                err_drop = V.raises(RB.drop, D, e16r["id"], reason="a stand-in gate", reset=True)[1]
+            finally:
+                RB._set_fields = real_set_fields
+            carry_not_rebuilt = RL.read_remote_lock(S)[1].get("carry")
+            batch_not_rebuilt = RB._local_json(D, RB.BATCH_FILE)
+            n_before_drop = len(during)
+            quiet(RB.drop, D, e16r["id"], reason="a stand-in gate", reset=True)
+            carry_after_drop = RL.read_remote_lock(S)[1].get("carry") or {}
+            renew_fails[0] = 1
+            RB._carry_off_while_rebuilding(D)       # the lock cannot be written just now: best effort, never raises
+            carry_kept = RL.read_remote_lock(S)[1].get("carry") or {}
+        finally:
+            RB._assemble, RL.renew = real_assemble, real_renew
+        check("Nothing was rebuilt" in err_drop and carry_not_rebuilt == carry_before_drop and isinstance(carry_before_drop, dict)
+              and not batch_not_rebuilt.get("rebuilding") and len(during) - n_before_drop == 1,
+              "16 a drop that could not mark the change and rebuilt nothing leaves the batch on record and puts back what "
+              "the lock said it carries")
+        base_now = (RB._local_json(D, RB.BATCH_FILE).get("base") or {}).get("site")
+        check(carry_at_take.get("sitePaths") == ["build/verify_y.py"] and during[0] is None
+              and carry_after_peel.get("sitePaths") == ["build/verify_y.py"] and carry_after_peel.get("v") == RL.TOOLS_CARRY_V,
+              "16 while changes are set aside and the batch is rebuilt the lock says nothing of what it carries (the push "
+              "guard refuses meanwhile); afterwards it names the rebuilt batch's build/ files again")
+        # (_assemble ran three times: the rebuild after setting aside, the second take, the rebuild after the drop)
+        check(len(during) == 3 and during[-1] is None and renew_fails[0] == 0 and carry_kept == carry_after_drop
+              and carry_after_drop.get("sitePaths") == [] and carry_after_drop.get("siteBase") == base_now
+              and [e["id"] for e in RB._local_json(D, RB.BATCH_FILE)["entries"]] == [e16s["id"]],
+              "16 a drop takes the lock's word out before it rebuilds, then names the rebuilt batch: the main it stands on, "
+              "and no build/ file of its own any more; taking the word out is best effort (a lock that cannot be written "
+              "just then raises nothing and keeps its word)")
+        os.environ[RL.TOOLS_CARRY_ENV] = "off"
+        seen_carry.clear()
+        hooks["before:sync"] = lambda: seen_carry.append(RL.read_remote_lock(S)[1].get("carry", "absent"))
+        state, msg, out, ks = lead()
+        os.environ.pop(RL.TOOLS_CARRY_ENV)
+        check(state == "SHIPPED" and seen_carry == [None] and V.entry(S, e16s["id"]).get("state") == "shipped" and lock_free(),
+              f"16 a lead run with {RL.TOOLS_CARRY_ENV}=off on a batch taken with it on: the lock stops saying it carries "
+              "release tools before any step runs")
+        quiet(RB.leave, S, e16r["id"], force=True)
 
         # ------------------------------------------------------------------ 14. wiring
         wf = (BUILD.parent / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")

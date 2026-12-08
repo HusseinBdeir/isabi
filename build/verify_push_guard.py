@@ -74,7 +74,7 @@ def guard(cwd: Path, stdin: str, info: dict | None, *, url: str = URL, env: dict
             raise info
         return ("v1", info) if info else ("", {})
     saved_cwd = os.getcwd()
-    saved = {k: os.environ.get(k) for k in ("GIT_DIR", RL.PUSH_GUARD_ENV, RL.PUSH_GUARD_LOCK_ID_ENV)}
+    saved = {k: os.environ.get(k) for k in ("GIT_DIR", RL.PUSH_GUARD_ENV, RL.PUSH_GUARD_LOCK_ID_ENV, RL.TOOLS_CARRY_ENV)}
     err = io.StringIO()
     try:
         os.chdir(cwd)
@@ -82,6 +82,7 @@ def guard(cwd: Path, stdin: str, info: dict | None, *, url: str = URL, env: dict
         RL._GIT_DIRS.clear()   # every git folder is looked up again, with the pushing repo's GIT_DIR in the env
         os.environ.pop(RL.PUSH_GUARD_ENV, None)
         os.environ.pop(RL.PUSH_GUARD_LOCK_ID_ENV, None)
+        os.environ.pop(RL.TOOLS_CARRY_ENV, None)
         os.environ.update(env or {})
         with redirect_stderr(err):
             rc = RL.cmd_push_guard("origin", url, stdin, read_lock=read_lock)
@@ -93,6 +94,268 @@ def guard(cwd: Path, stdin: str, info: dict | None, *, url: str = URL, env: dict
             else:
                 os.environ[k] = v
     return rc, err.getvalue(), reads[0]
+
+
+def tools_cases(tmp: Path) -> None:  # noqa: PLR0915
+    """12-15: release tools pushed to isabi main while a batch is led (release_lock.py tools_only_plan and its three
+    users: the push guard, the lock's claim before an upload, the deploy command's stale-checkout check). Real git."""
+    ZERO = "0" * 40
+    remote = tmp / "tools-remote.git"
+    git(["init", "-q", "--bare", "-b", "main", str(remote)], tmp)
+    seed = tmp / "tools" / "seed" / "isabi"
+    seed.mkdir(parents=True)
+    git(["init", "-q", "-b", "main"], seed)
+    git(["config", "core.autocrlf", "false"], seed)
+    git(["remote", "add", "origin", str(remote)], seed)
+    for rel, body in (("build/release_lock.py", "# lock\n"), ("build/release_batch.py", "# batch\n"),
+                      ("build/sync_app.py", "# sync\n"), ("build/verify_x.py", "# x\n"), ("functions/api.js", "// api\n"),
+                      ("app/sw.js", "// sw\n"), (".github/workflows/deploy.yml", "name: x\n"), ("wrangler.toml", "name = 'x'\n")):
+        (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+        (seed / rel).write_bytes(body.encode("utf-8"))   # bytes: no "\r\n" on Windows, so a file put back is the same file
+    git(["add", "-A"], seed)
+    git(["-c", "core.hooksPath=", "commit", "-q", "--no-verify", "-m", "seed"], seed)
+    git(["-c", "core.hooksPath=", "push", "-q", "--no-verify", "origin", "main"], seed)
+    base = git(["rev-parse", "HEAD"], seed).stdout.strip()
+
+    def clone(name: str) -> Path:
+        dest = tmp / "tools" / name / "isabi"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        git(["clone", "-q", "-c", "core.autocrlf=false", str(remote), str(dest)], tmp)
+        return dest
+
+    P = clone("pusher")            # the session that works on the release tools
+
+    def commit(repo: Path, files: dict, msg: str = "tools") -> str:
+        for rel, body in files.items():
+            if body is None:
+                git(["rm", "-q", "--", rel], repo)
+            else:
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_bytes(body.encode("utf-8"))
+        git(["add", "-A"], repo)
+        git(["-c", "core.hooksPath=", "commit", "-q", "--no-verify", "-m", msg], repo)
+        return git(["rev-parse", "HEAD"], repo).stdout.strip()
+
+    def fresh(repo: Path, at: str = "") -> None:
+        git(["checkout", "-q", "-B", "work", at or base], repo)
+        git(["clean", "-q", "-fdx"], repo)
+
+    def line(local: str, remote_sha: str = "") -> str:
+        return f"refs/heads/work {local} refs/heads/main {remote_sha or base}\n"
+
+    def carry(paths: list | None = None, **more) -> dict:
+        return {"v": RL.TOOLS_CARRY_V, "siteBase": base, "sitePaths": paths or [], **more}
+
+    lid = "f" * 32
+
+    def info(c: dict | None) -> dict:
+        d = held(lid, worktree=str(tmp / "tools" / "leader" / "isabi"), pc="another-pc")
+        if c is not None:
+            d["carry"] = c
+        return d
+
+    # 12. The rule by name.
+    check(all(RL.is_tools_path(p) for p in ("build/release_batch.py", "build/verify_x.mjs", "build/sub/check_y.py",
+                                            "build/version_levels.json", "build/_browser_lanes.py"))
+          and not any(RL.is_tools_path(p) for p in (
+              "", "build", "build/", "app/js/app.js", "functions/api.js", "wrangler.toml", ".github/workflows/deploy.yml",
+              "migrations/0001_schema.sql", "index.html", "sw.js", "build/../functions/api.js", "build\\x.py", " build/x.py",
+              "build/x.py ", "build/.hidden", "build/sub/../x.py", "Build/x.py", "xbuild/x.py", "build//x.py",
+              "build/x.py.", "build/con.py", "build/sub/NUL", "build/aux.d/x.py", "build/COM1.mjs", "build/lpt9")),
+          "12 release tools by name: a file under build/ and nothing else (no way out of the folder, no other folder, no name a "
+          "Windows checkout cannot hold)")
+
+    # 13. The push guard.
+    fresh(P)
+    t1 = commit(P, {"build/release_batch.py": "# batch 2\n", "build/scope_replay.py": "# new tool\n"})
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(t1))
+    check(ok and "release tools only" in why and "1 commit(s), 2 file(s)" in why,
+          "13 a commit that changes files under build/ only, while the leader says it carries them: let through", why)
+    rc, err, _ = guard(P, line(t1), info(carry()))
+    check(rc == 0 and "release tools only" in err and "push allowed" in err,
+          "13 and the guard git runs says so and lets the push through", err[:300])
+    rc, err, _ = guard(P, line(t1), info(None))
+    check(rc == RL.PUSH_GUARD_REFUSE_RC and "do go through while a batch is" not in err,
+          "13 a lock that does not say it carries release tools (an older leader, a data-only release): refused as before", err[:300])
+    rc, err, _ = guard(P, line(t1), info(carry()), env={RL.TOOLS_CARRY_ENV: "off"})
+    check(rc == RL.PUSH_GUARD_REFUSE_RC, f"13 {RL.TOOLS_CARRY_ENV}=off: refused as before")
+    for bad, label in ((carry(v=2), "another version of the field"), ({"v": 1, "siteBase": "abc", "sitePaths": []}, "no commit named"),
+                       ({"v": 1, "siteBase": base}, "no list of files"), ({"v": 1, "siteBase": base, "sitePaths": [3]}, "a list that is not names"),
+                       ("yes", "not a record"), (carry(siteBase="1" * 40), "a commit this checkout does not know")):
+        ok, why = RL.push_guard_tools_only(info(bad), P, line(t1))
+        check(not ok and why == "", f"13 a carry field the guard cannot use ({label}): the rule does not apply, refused as before")
+    t2 = commit(P, {"build/verify_x.py": None, "build/sync_app.py": "# sync 2\n"}, "more tools")
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(t2, t1))
+    check(ok and "2 commit(s), 4 file(s)" in why,
+          "13 a second push on top of the first: judged against the main the batch was built on, everything since", why)
+    ok, why = RL.push_guard_tools_only(info(carry(["build/sync_app.py"])), P, line(t2, t1))
+    check(not ok and "both changed build/sync_app.py" in why,
+          "13 a file the batch being led changed too (the leader's list): refused, the leader could not carry it", why)
+    rc, err, _ = guard(P, line(t2, t1), info(carry(["build/sync_app.py"])))
+    check(rc == RL.PUSH_GUARD_REFUSE_RC and "both changed build/sync_app.py" in err and "do go through while a batch is" in err,
+          "13 the refusal says that tools do go through, and why this push does not count as one", err[:500])
+    fresh(P)
+    p1 = commit(P, {"functions/api.js": "// api 2\n", "build/release_batch.py": "# batch 3\n"})
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(p1))
+    check(not ok and "functions/api.js" in why and "more than release tools" in why, "13 a commit that also changes a file that ships: refused", why)
+    fresh(P)
+    w1 = commit(P, {".github/workflows/deploy.yml": "name: y\n", "build/release_batch.py": "# batch 4\n"})
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(w1))
+    check(not ok and ".github/workflows/deploy.yml" in why, "13 a workflow file is not a release tool under build/: refused", why)
+    fresh(P)
+    commit(P, {"app/sw.js": "// sw 2\n"}, "product")
+    r2 = commit(P, {"app/sw.js": "// sw\n", "build/release_batch.py": "# batch 5\n"}, "product back, and a tool")
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(r2))
+    check(not ok and "app/sw.js" in why
+          and git(["diff", "--name-only", base, r2], P).stdout.split() == ["build/release_batch.py"],
+          "13 a commit that changed a file that ships and a later one that changed it back: still not tools only", why)
+    fresh(P)
+    commit(P, {"build/side.py": "# side\n"}, "side")
+    side = git(["rev-parse", "HEAD"], P).stdout.strip()
+    fresh(P)
+    commit(P, {"build/t.py": "# t\n"}, "t")
+    git(["-c", "core.hooksPath=", "merge", "-q", "--no-ff", "--no-edit", side], P)
+    m1 = git(["rev-parse", "HEAD"], P).stdout.strip()
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(m1))
+    check(not ok and "merge commit" in why, "13 a merge commit is never let through, whatever it merges", why)
+    fresh(P)
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(P), input=b"../functions/api.js", capture_output=True,
+                          check=True).stdout.decode().strip()
+    git(["update-index", "--add", "--cacheinfo", f"120000,{blob},build/link.py"], P)
+    git(["-c", "core.hooksPath=", "commit", "-q", "--no-verify", "-m", "a link"], P)
+    l1 = git(["rev-parse", "HEAD"], P).stdout.strip()
+    git(["reset", "-q", "--hard", "HEAD"], P)
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(l1))
+    check(not ok and "not a plain file" in why, "13 a symlink under build/ is never let through", why)
+    fresh(P)
+    blob_c = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(P), input=b"# the same name, another case\n",
+                            capture_output=True, check=True).stdout.decode().strip()
+    git(["update-index", "--add", "--cacheinfo", f"100644,{blob_c},build/Sync_App.py"], P)   # by index: Windows has one such file
+    git(["-c", "core.hooksPath=", "commit", "-q", "--no-verify", "-m", "a name that differs only in case"], P)
+    k1 = git(["rev-parse", "HEAD"], P).stdout.strip()
+    git(["reset", "-q", "--hard", base], P)
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(k1))
+    check(not ok and "differs only in the case of its name from build/sync_app.py" in why,
+          "13 a file whose name differs only in case from one that is there: refused (one file on a Windows checkout)", why)
+    ok, why = RL.push_guard_tools_only(info(carry()), P, f"refs/heads/work {ZERO} refs/heads/main {base}\n")
+    check(not ok and "deletes main" in why, "13 a push that deletes main: refused", why)
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(t1, t2))
+    check(not ok and "forced push" in why, "13 a forced push that drops what main holds: refused", why)
+    git(["checkout", "-q", "--orphan", "elsewhere"], P)
+    o1 = commit(P, {"build/release_batch.py": "# unrelated history\n"}, "elsewhere")
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(o1, ZERO.replace("0", "1")))
+    check(not ok, "13 a push that is not built on the main the batch was built on: refused", why)
+    fresh(P)
+    saved_n = RL.TOOLS_MAX_COMMITS
+    RL.TOOLS_MAX_COMMITS = 1
+    try:
+        ok, why = RL.push_guard_tools_only(info(carry()), P, line(t2, t1))
+    finally:
+        RL.TOOLS_MAX_COMMITS = saved_n
+    check(not ok and "more than 1" in why, "13 more commits than the limit: refused, a person looks", why)
+    app_like = tmp / "tools" / "app" / "isabi-app"
+    app_like.parent.mkdir(parents=True, exist_ok=True)
+    git(["clone", "-q", str(remote), str(app_like)], tmp)
+    (app_like / "build" / "release_lock.py").unlink()
+    ok, why = RL.push_guard_tools_only(info(carry()), app_like, line(t1))
+    check(not ok and why == "", "13 only isabi's build/ is carried: from a checkout with no build/release_lock.py the rule does not apply")
+    try:
+        ok, why = RL.push_guard_tools_only({"carry": carry()}, tmp / "no-such-folder", "garbage\n\x00")
+    except Exception as exc:  # noqa: BLE001
+        ok, why = True, f"raised {type(exc).__name__}"
+    check(not ok, "13 never raises: a folder that is not there, a push it cannot read", why)
+
+    # 14. The plan the leader merges from, on the batch's own tree (no list of files: the tree itself is compared).
+    L = clone("leader")
+    git(["checkout", "-q", "-B", "batch", base], L)
+    b1 = commit(L, {"app/sw.js": "// sw of the batch\n", "build/sync_app.py": "# sync, the batch's own gate\n"}, "batch")
+    git(["-c", "core.hooksPath=", "push", "-q", "--no-verify", "-f", "origin", f"{t1}:main"], P)
+    git(["fetch", "-q", "origin"], L)
+    plan, why = RL.tools_only_plan(L, b1, t1)
+    check(plan is not None and plan["base"] == base and plan["head"] == b1 and plan["tip"] == t1
+          and sorted(c["path"] for c in plan["changes"]) == ["build/release_batch.py", "build/scope_replay.py"]
+          and all(c["oid"] and c["mode"] == "100644" for c in plan["changes"]),
+          "14 the leader's plan: main's version of exactly the files main changed, the batch's own tree compared", why)
+    ok, what = RL.tools_only_ahead(L, "HEAD", "origin/main")
+    check(ok and "1 commit(s) of release tools under build/" in what, "14 tools_only_ahead says yes, and what main gained", what)
+    git(["-c", "core.hooksPath=", "push", "-q", "--no-verify", "-f", "origin", f"{t2}:main"], P)
+    git(["fetch", "-q", "origin"], L)
+    plan, why = RL.tools_only_plan(L, b1, t2)
+    check(plan is None and "both changed build/sync_app.py" in why,
+          "14 a file the batch changed too: no plan (never a merge by content)", why)
+    plan, why = RL.tools_only_plan(L, b1, "not-a-sha")
+    check(plan is None and why, "14 commits that cannot be read: no plan, a reason, no exception")
+    plan, why = RL.tools_only_plan(L, b1, b1)
+    check(plan is None, "14 a main that gained nothing: no plan (nothing to carry)")
+
+    # 15. The lock's claim right before an upload, and the deploy command's stale-checkout check.
+    saved_env = {k: os.environ.get(k) for k in (RL.TOOLS_DEPLOY_ENV, RL.TOOLS_CARRY_ENV, "ISABI_RELEASE_BACKEND", "ISABI_RELEASE_LOCK")}
+    for k in saved_env:
+        os.environ.pop(k, None)
+    RL._BACKEND_CACHE.clear()
+    RL._GIT_DIRS.clear()
+    quiet_out = io.StringIO()
+    try:
+        git(["-c", "core.hooksPath=", "push", "-q", "--no-verify", "-f", "origin", f"{t1}:main"], P)
+        from contextlib import redirect_stdout  # noqa: PLC0415
+        with redirect_stdout(quiet_out), redirect_stderr(quiet_out):
+            RL.acquire(L, holder="claude-test (tools)", quiet=True)
+
+        def claim() -> str:
+            try:
+                with redirect_stdout(quiet_out), redirect_stderr(quiet_out):
+                    RL.claim_deploy(L, b1, "pages-only deploy")
+                return "claimed"
+            except RL.LockError as exc:
+                return str(exc)
+
+        got = claim()
+        check("does not contain origin/main" in got and not RL.last_deploy(RL.read_remote_lock(L)[1]),
+              "15 main ahead by release tools, the leader did not ask: the claim refuses as it always did", got[:200])
+        os.environ[RL.TOOLS_DEPLOY_ENV] = "1"
+        os.environ[RL.TOOLS_CARRY_ENV] = "off"
+        got = claim()
+        check("does not contain origin/main" in got, f"15 {RL.TOOLS_CARRY_ENV}=off: refused although the leader asked", got[:200])
+        os.environ.pop(RL.TOOLS_CARRY_ENV)
+        import deploy_cloudflare as dc  # noqa: PLC0415
+        env_dc = {**os.environ}
+        with redirect_stdout(quiet_out), redirect_stderr(quiet_out):
+            rc_dc = dc._check_checkout_not_behind_origin_impl(L, fetch=True, env=env_dc)
+        check(rc_dc == 0 and "release tools under build/" in quiet_out.getvalue(),
+              "15 the deploy command's stale-checkout check passes for a leader's deploy when main is ahead by release tools only")
+        try:
+            with redirect_stdout(quiet_out), redirect_stderr(quiet_out):
+                rc_dc2 = dc._check_checkout_not_behind_origin_impl(L, fetch=True, env={k: v for k, v in env_dc.items() if k != RL.TOOLS_DEPLOY_ENV})
+        except SystemExit as exc:
+            rc_dc2 = exc.code
+        check(rc_dc2 == 2, "15 the same check without the leader's word: refused (exit 2), as it always was", f"{rc_dc2}")
+        got = claim()
+        dep = RL.last_deploy(RL.read_remote_lock(L)[1]) or {}
+        check(got == "claimed" and dep.get("sha") == b1,
+              "15 the leader asked: the batch's own commit is recorded as the live deploy although main is ahead by tools", got[:200])
+        git(["fetch", "-q", "origin"], P)
+        git(["checkout", "-q", "-B", "work", "origin/main"], P)
+        x1 = commit(P, {"functions/api.js": "// pushed past the guard\n"}, "feat: not a tool")
+        git(["-c", "core.hooksPath=", "push", "-q", "--no-verify", "origin", f"{x1}:main"], P)
+        got = claim()
+        check("does not contain origin/main" in got and "functions/api.js" in got,
+              "15 main then gains a file that ships: the next claim refuses, and names it (the rule is read at every upload)", got[:300])
+        try:
+            with redirect_stdout(quiet_out), redirect_stderr(quiet_out):
+                rc_dc3 = dc._check_checkout_not_behind_origin_impl(L, fetch=True, env=env_dc)
+        except SystemExit as exc:
+            rc_dc3 = exc.code
+        check(rc_dc3 == 2, "15 and so does the deploy command's own check", f"{rc_dc3}")
+        with redirect_stdout(quiet_out), redirect_stderr(quiet_out):
+            RL.release(L, force=True, quiet=True)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        RL._BACKEND_CACHE.clear()
+        RL._GIT_DIRS.clear()
 
 
 def main() -> int:
@@ -394,6 +657,8 @@ def main() -> int:
                   r_d.stderr[-300:])
         finally:
             srv.shutdown()
+
+        tools_cases(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nverify_push_guard: {PASS} passed, {FAIL} failed")
