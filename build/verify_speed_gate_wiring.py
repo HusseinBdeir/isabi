@@ -748,5 +748,110 @@ skipped_10 = _sync_run_10(False, skip_release_gates=True)
 check(skipped_10["release"] is True and skipped_10["post"] == [],
       "10 --skip-release-gates still leaves the gates on the bundle out too (by hand only; a lead never passes it)", repr(skipped_10))
 
+# 11. --browser-free-gates (release_batch.py preflight, owner 2026-12-08): the RELEASE_GATES that open no browser, in
+# parallel, nothing copied; refused beside any other option but --dry; --dry only lists; a skip is never a pass.
+for extra_11 in (["--skip-release-gates"], ["--gates-passed", "r"], ["--scoped-fast-track", "r"], ["--skip-speed-gate", "r"],
+                 ["--skip-i18n-audit"]):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            sa.parse_cli_args(["--browser-free-gates", *extra_11])
+        code_11 = None
+    except SystemExit as exc:
+        code_11 = exc.code
+    check(code_11 == 2, f"11 --browser-free-gates beside {extra_11[0]} is refused (exit 2)", repr(code_11))
+bf_11 = sa.browser_free_release_gates()
+check(bool(bf_11) and len(bf_11) < len(sa.RELEASE_GATES) and all(g in sa.RELEASE_GATES for g in bf_11)
+      and all((r, p) not in set(sa.POST_SYNC_ONLY_GATES) and sa._gate_tier(r, p) == "unit" for r, p, _i in bf_11),
+      "11 the browser-free gates are the unit tier of RELEASE_GATES, the gates on the synced bundle left out", f"{len(bf_11)}")
+calls_11: list = []
+orig_11 = {"run": sa.subprocess.run, "rrg": sa.run_release_gates}
+sa.subprocess.run = lambda cmd, **kw: (calls_11.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1]
+sa.run_release_gates = lambda **k: calls_11.append(("run_release_gates", k))
+try:
+    out_11 = io.StringIO()
+    with contextlib.redirect_stdout(out_11):
+        rc_11 = sa.main(["--browser-free-gates", "--dry"])
+finally:
+    sa.subprocess.run, sa.run_release_gates = orig_11["run"], orig_11["rrg"]
+check(rc_11 == 0 and not calls_11 and f"would run {len(bf_11)} of {len(sa.RELEASE_GATES)}" in out_11.getvalue(),
+      "11 --browser-free-gates --dry only lists them: nothing runs", out_11.getvalue()[:200])
+saved_skip_11 = os.environ.get("ISABI_SKIP_RELEASE_GATES")
+os.environ["ISABI_SKIP_RELEASE_GATES"] = "1"
+sa.run_release_gates = lambda **k: calls_11.append(("run_release_gates", k))
+try:
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        rc_skip_11 = sa.run_browser_free_gates()
+finally:
+    sa.run_release_gates = orig_11["rrg"]
+    if saved_skip_11 is None:
+        os.environ.pop("ISABI_SKIP_RELEASE_GATES", None)
+    else:
+        os.environ["ISABI_SKIP_RELEASE_GATES"] = saved_skip_11
+check(rc_skip_11 == 3 and not calls_11, "11 with ISABI_SKIP_RELEASE_GATES=1 it runs nothing and exits 3 (never reported as passed)")
+
+# Real runs on stand-in trees: two browser-free gates pass and leave their passes; a browser gate never runs; a gate
+# that fails stops the run with a non-zero exit (after its second run).
+with tempfile.TemporaryDirectory() as td11:
+    site_11, app_11 = os.path.join(td11, "isabi"), os.path.join(td11, "isabi-app")
+    for root in (site_11, app_11):
+        os.makedirs(os.path.join(root, "build"))
+    ran_11 = os.path.join(td11, "ran.txt")
+    standin = ("import os, sys\nopen(os.environ['RAN_11'], 'a').write(os.path.basename(__file__) + '\\n')\n"
+               "print('ok')\nsys.exit(int(os.environ.get('EXIT_11', '0')) if os.path.basename(__file__) == os.environ.get('FAIL_11', '') else 0)\n")
+    with open(os.path.join(app_11, "build", "verify_workbook_cache.py"), "w", encoding="utf-8") as fh:
+        fh.write(standin)
+    with open(os.path.join(site_11, "build", "verify_deploy_cli.py"), "w", encoding="utf-8") as fh:
+        fh.write(standin)
+    with open(os.path.join(app_11, "build", "verify_official_input_vat.mjs"), "w", encoding="utf-8") as fh:
+        fh.write("// spawns msedge --remote-debugging-port\nrequire('fs').appendFileSync(process.env.RAN_11, 'browser\\n');\n")
+    passes_11 = os.path.join(td11, "passes.json")
+    names_11 = ("ISABI_ROOT", "APP_SRC_ROOT", "write_sync_telemetry")
+    orig_r11 = {n: getattr(sa, n) for n in names_11}
+    saved_env_11 = {k: os.environ.get(k) for k in ("RAN_11", "FAIL_11", "EXIT_11", sa.GATE_PASSES_OUT_ENV, sa.GATE_PASSES_IN_ENV,
+                                                    "ISABI_SKIP_RELEASE_GATES", sa.FQ.QUARANTINE_LOG_ENV, sa.GATE_TIMINGS_CACHE_ENV)}
+    tel_11: list = []
+    try:
+        sa.ISABI_ROOT, sa.APP_SRC_ROOT = site_11, app_11
+        sa.write_sync_telemetry = lambda doc: tel_11.append(doc)
+        # this PC's batch log and gate timings stay out of it: no quarantine, no stand-in timing saved for real gates
+        os.environ.update({"RAN_11": ran_11, sa.GATE_PASSES_OUT_ENV: passes_11,
+                           sa.FQ.QUARANTINE_LOG_ENV: os.path.join(td11, "no-batches.log"),
+                           sa.GATE_TIMINGS_CACHE_ENV: os.path.join(td11, "timings.json")})
+        for k in ("FAIL_11", "EXIT_11", sa.GATE_PASSES_IN_ENV, "ISABI_SKIP_RELEASE_GATES"):
+            os.environ.pop(k, None)
+        with contextlib.redirect_stdout(io.StringIO()) as o11, contextlib.redirect_stderr(io.StringIO()):
+            rc_run_11 = sa.run_browser_free_gates()
+        ran_list = open(ran_11, encoding="utf-8").read().split() if os.path.isfile(ran_11) else []
+        pass_doc = json.load(open(passes_11, encoding="utf-8")) if os.path.isfile(passes_11) else {}
+        check(rc_run_11 == 0 and sorted(ran_list) == ["verify_deploy_cli.py", "verify_workbook_cache.py"]
+              and sorted((pass_doc.get("gates") or {}).keys()) == ["isabi-app/build/verify_workbook_cache.py", "isabi/build/verify_deploy_cli.py"]
+              and "browser" not in ran_list and "OK: every release gate that opens no browser passed" in o11.getvalue()
+              and tel_11 and tel_11[-1].get("releaseScope") == "browser-free",
+              "11 a run on stand-in trees runs the two browser-free gates (passes written), never the browser gate",
+              f"rc={rc_run_11} ran={ran_list} passes={list((pass_doc.get('gates') or {}).keys())}")
+        os.remove(ran_11)
+        os.environ.update({"FAIL_11": "verify_deploy_cli.py", "EXIT_11": "4"})
+        sa._reset_gate_passes()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                sa.run_browser_free_gates()
+            exit_11 = 0
+        except SystemExit as exc:
+            exit_11 = exc.code
+        ran_fail = open(ran_11, encoding="utf-8").read().split() if os.path.isfile(ran_11) else []
+        check(exit_11 not in (0, None) and ran_fail.count("verify_deploy_cli.py") == 2
+              and (tel_11[-1].get("failedGate") == "isabi/build/verify_deploy_cli.py"),
+              "11 a browser-free gate that fails twice fails the run (exit non-zero) and the telemetry names it",
+              f"exit={exit_11} ran={ran_fail} tel={tel_11[-1] if tel_11 else None}")
+    finally:
+        for n, v in orig_r11.items():
+            setattr(sa, n, v)
+        for k, v in saved_env_11.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        sa._reset_gate_passes()
+
 print(f"\nverify_speed_gate_wiring: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

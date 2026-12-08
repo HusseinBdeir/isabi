@@ -1347,12 +1347,22 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                 and count_runnable_browsers(items) >= 2
                 and (subprocess.run is _ORIG_SUBPROCESS_RUN or os.environ.get(BL.BROWSER_LANES_FORCE_ENV) == "1")
             )
+            # In a step that names a folder (release_batch.py _lead_exec), the lane holder's own wait for the browser
+            # slot is written inside it too, so it moves the step's limit on like a gate's queue (_gate_clock.py).
+            holder_env = {**os.environ, **(tier_extra or {})}
+            step_dir = str(os.environ.get(GC.STEP_WAIT_DIR_ENV) or "").strip()
+            holder_env.pop(GC.STEP_WAIT_DIR_ENV, None)
+            if can_lanes and step_dir and os.path.isdir(step_dir):
+                try:
+                    holder_env[GC.WAIT_DIR_ENV] = tempfile.mkdtemp(prefix="isabi-lanes-wait-", dir=step_dir)
+                except OSError:
+                    pass
             lanes_cm = (
                 BL.hold_browser_lanes(
                     APP_SRC_ROOT,
                     lanes=min(max_workers, 2),
                     label="sync_app.py (2 browser lanes)",
-                    base_env={**os.environ, **(tier_extra or {})},
+                    base_env=holder_env,
                     wait_ms=max(timeout_s, SPEED_GATE_TIMEOUT_S) * 1000,
                     node_runtime_fn=_node_runtime,
                 )
@@ -2109,6 +2119,9 @@ def run_browser_free_gates() -> int:
     """`--browser-free-gates` (release_batch.py preflight, owner 2026-12-08): every RELEASE_GATES entry that opens no
     browser, in parallel, before any suite (browser_free_release_gates). Nothing is copied or written to app/; kept
     gate passes and telemetry work as in a sync. A gate that fails stops the run (exit != 0), after its second run."""
+    if os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1":   # a skip is never reported as a pass (exit 3)
+        print("SKIPPED: ISABI_SKIP_RELEASE_GATES=1 is set: no browser-free gate ran", file=sys.stderr)
+        return 3
     telemetry: dict = {"syncTiers": {}, "gateSecs": {}, "releaseScope": "browser-free"}
     _reset_gate_passes()
     try:
@@ -2117,7 +2130,11 @@ def run_browser_free_gates() -> int:
         print(f"TIMING: browser-free gates {float(telemetry['syncTiers'].get('unit') or 0.0):.1f}s"
               + (f" (quarantine {float(telemetry['syncTiers']['quarantine']):.1f}s)" if "quarantine" in telemetry["syncTiers"] else "")
               + f" | slowest: {', '.join(f'{k} {v:.1f}s' for k, v in top5.items()) or 'none'}")
-        print("OK: every release gate that opens no browser passed")
+        aside = telemetry.get("setAsideGates") or []
+        kept = telemetry.get("keptGates") or []
+        print("OK: every release gate that opens no browser passed"
+              + (f" ({len(kept)} kept from an earlier pass on these trees)" if kept else "")
+              + (f"; set aside, not run: {', '.join(aside)}" if aside else ""))
         return 0
     finally:
         write_sync_telemetry(_telemetry_payload(telemetry))

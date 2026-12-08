@@ -379,27 +379,83 @@ def main() -> int:
         """), encoding="utf-8")
         saved_poll = RB.LEAD_POLL_S
         RB.LEAD_POLL_S = 0.25
+        step_tmp = tmp / "step-tmp"
+        step_tmp.mkdir()
+        saved_tempdir12 = tempfile.tempdir
+        saved_max12 = os.environ.get(GC.WAIT_MAX_ENV)
+        os.environ.pop(GC.WAIT_MAX_ENV, None)
+        tempfile.tempdir = str(step_tmp)   # the steps' wait folders go here, so this check sees only its own
         try:
             env12 = {k: v for k, v in base_env.items() if k != GC.STEP_WAIT_DIR_ENV}
-            u12 = {"step": "sync", "key": "sync", "argv": [sys.executable, str(sync_standin)], "cwd": tmp, "timeout": 3, "no_renew": True}
+            # 8 s limit, 10 s queued, 0.5 s of work: the two process start-ups fit well inside, even on a loaded PC
+            u12 = {"step": "sync", "key": "sync", "argv": [sys.executable, str(sync_standin)], "cwd": tmp, "timeout": 8, "no_renew": True}
             log12 = tmp / "lead12.log"
             t12 = time.monotonic()
-            rc12 = RB._lead_exec(u12, log12, {**env12, "QUEUE_S": "4", "WORK_S": "0.5"}, tmp)
+            rc12 = RB._lead_exec(u12, log12, {**env12, "QUEUE_S": "10", "WORK_S": "0.5"}, tmp)
             took12 = time.monotonic() - t12
-            check(rc12 == 0 and took12 > 3.5 and "INNER rc=0" in log12.read_text(encoding="utf-8", errors="replace")
+            check(rc12 == 0 and took12 > 8.5 and "INNER rc=0" in log12.read_text(encoding="utf-8", errors="replace")
                   and "_queued_secs" not in u12,
-                  "12 lead: a sync step whose gate queued 4 s passes a 3 s step limit (its queue is not counted twice as the step's)",
+                  "12 lead: a sync step whose gate queued 10 s passes an 8 s step limit (its queue is not counted twice as the step's)",
                   f"rc={rc12} took={took12:.1f} log={log12.read_text(encoding='utf-8', errors='replace')[-300:]!r}")
             u12b = dict(u12, timeout=2)
             rc12b = RB._lead_exec(u12b, log12, {**env12, "QUEUE_S": "0", "WORK_S": "30"}, tmp)
             check(rc12b == -9 and "over its limit of 2 s" in log12.read_text(encoding="utf-8", errors="replace"),
                   "12 lead: a sync step that works past its limit is still stopped there", f"rc={rc12b}")
-            u12c = {"step": "main", "key": "main:desktop", "argv": [sys.executable, str(gate)], "cwd": tmp, "timeout": 3, "no_renew": True}
-            rc12c = RB._lead_exec(u12c, log12, {**env12, "QUEUE_S": "4", "WORK_S": "0.5"}, tmp)
-            check(rc12c == 0 and float(u12c.get("_queued_secs") or 0) >= 3.5,
+            # the cap: a gate queued for good moves the step's limit on by ISABI_GATE_SLOT_WAIT_MAX_S at most
+            os.environ[GC.WAIT_MAX_ENV] = "1"
+            t12d = time.monotonic()
+            rc12d = RB._lead_exec(dict(u12, timeout=2), log12, {**env12, "QUEUE_S": "1", "MODE": "queued-forever"}, tmp)
+            took12d = time.monotonic() - t12d
+            os.environ.pop(GC.WAIT_MAX_ENV, None)
+            check(rc12d == -9 and took12d < 15 and "queued for the browser" in log12.read_text(encoding="utf-8", errors="replace"),
+                  "12 lead: a sync step stuck in the queue still ends: its limit moves on by the cap at most",
+                  f"rc={rc12d} took={took12d:.1f}")
+            u12c = {"step": "main", "key": "main:desktop", "argv": [sys.executable, str(gate)], "cwd": tmp, "timeout": 8, "no_renew": True}
+            rc12c = RB._lead_exec(u12c, log12, {**env12, "QUEUE_S": "10", "WORK_S": "0.5"}, tmp)
+            check(rc12c == 0 and float(u12c.get("_queued_secs") or 0) >= 9.5,
                   "12 lead: a suite's time queued for the browser moves its step limit on as well", f"rc={rc12c} q={u12c.get('_queued_secs')}")
+            left12 = [p.name for p in step_tmp.iterdir()]
+            check(left12 == [], "12 lead: no step wait folder is left behind (the gates' folders inside it go with it)", f"{left12}")
         finally:
             RB.LEAD_POLL_S = saved_poll
+            tempfile.tempdir = saved_tempdir12
+            if saved_max12 is None:
+                os.environ.pop(GC.WAIT_MAX_ENV, None)
+            else:
+                os.environ[GC.WAIT_MAX_ENV] = saved_max12
+
+        # 13. The leader's sync mark lasts as long as its sync can: the heartbeat rolls untilMs on (each write within
+        #     LEADER_SYNC_MAX_MS of now, which _browser_slot.mjs believes), up to the step's limit plus the queue cap.
+        mark12 = tmp / "leader.mark"
+        saved_mark = os.environ.get(RB.LEADER_SYNC_MARK_ENV)
+        saved_beat = RB.LEADER_SYNC_HEARTBEAT_S
+        os.environ[RB.LEADER_SYNC_MARK_ENV] = str(mark12)
+        RB.LEADER_SYNC_HEARTBEAT_S = 0.2
+        try:
+            with RB._hold_leader_sync_mark(tmp, {"holder": "t", "lockId": "l"}, label="sync", timeout_s=60):
+                u0 = int(json.loads(mark12.read_text(encoding="utf-8"))["untilMs"])
+                time.sleep(1.2)
+                doc13 = json.loads(mark12.read_text(encoding="utf-8"))
+                now13 = time.time() * 1000
+            gone13 = not mark12.exists()
+            os.environ[GC.WAIT_MAX_ENV] = "0"   # no queue credit: the hard end is the first horizon, nothing rolls
+            with RB._hold_leader_sync_mark(tmp, {"holder": "t", "lockId": "l"}, label="sync", timeout_s=60):
+                v0 = int(json.loads(mark12.read_text(encoding="utf-8"))["untilMs"])
+                time.sleep(1.2)
+                v1 = int(json.loads(mark12.read_text(encoding="utf-8"))["untilMs"])
+        finally:
+            RB.LEADER_SYNC_HEARTBEAT_S = saved_beat
+            os.environ.pop(GC.WAIT_MAX_ENV, None)
+            if saved_max12 is not None:
+                os.environ[GC.WAIT_MAX_ENV] = saved_max12
+            if saved_mark is None:
+                os.environ.pop(RB.LEADER_SYNC_MARK_ENV, None)
+            else:
+                os.environ[RB.LEADER_SYNC_MARK_ENV] = saved_mark
+        u1 = int(doc13["untilMs"])
+        check(u1 >= u0 + 800 and u1 - now13 <= RB.LEADER_SYNC_MAX_MS and gone13 and v1 == v0,
+              "13 the leader's sync mark rolls on while the step runs, never further ahead than a slot believes, never past "
+              "the step's limit plus the queue cap, and is gone after", f"u0={u0} u1={u1} ahead={u1 - now13:.0f} v0={v0} v1={v1}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nverify_gate_clock: {PASS} passed, {FAIL} failed")

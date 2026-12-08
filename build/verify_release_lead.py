@@ -2848,7 +2848,7 @@ def main() -> int:  # noqa: PLR0915
                   and pf_seen.get("out") is None and str(pf_seen.get("src") or "").endswith("isabi-app")
                   and pf_seen.get("src") != str(D.parent / "isabi-app"),
                   "14f preflight runs the browser-free gates after the other static checks, before any suite, on its own "
-                  "sandbox trees (no sync step at this level: no passes file)", f"{keys(n_bf)} {pf_seen}")
+                  f"sandbox trees (no sync step at this level: no passes file) [{keys(n_bf)} {pf_seen}]")
             bf_seen.clear()
             V.feature(apps[0], "wt/bf_full", {"js/bf_full.js": "bf_full\n"})
             tick()
@@ -2858,8 +2858,7 @@ def main() -> int:  # noqa: PLR0915
             in_f = (bf_seen.get("sync") or {}).get("in")
             check(st_bff == "PASSED" and keys(n_bff)[2] == RB.BROWSER_FREE_KEY and keys(n_bff)[-1] == "sync"
                   and bool(out_f) and in_f == out_f,
-                  "14f at the full level the sync step is told the browser-free gates already passed on these same trees",
-                  f"{keys(n_bff)} out={out_f} in={in_f}")
+                  f"14f at the full level the sync step is told the browser-free gates already passed on these same trees [{keys(n_bff)} out={out_f} in={in_f}]")
             bf_seen.clear()
             bf_clean["v"] = False
             V.feature(apps[0], "wt/bf_dirty", {"js/bf_dirty.js": "bf_dirty\n"})
@@ -2867,6 +2866,22 @@ def main() -> int:  # noqa: PLR0915
             st_bfd, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_dirty change", app_branch="wt/bf_dirty", full=True)
             check(st_bfd == "PASSED" and bool((bf_seen.get(RB.BROWSER_FREE_KEY) or {}).get("out")) and (bf_seen.get("sync") or {}).get("in") is None,
                   "14f passes a gate run did not vouch for (a tree written to while they ran) are not handed on: the sync runs them all")
+            bf_seen.clear()
+            bf_clean["v"] = True
+
+            def bf_suite_writes(unit, log, env, cwd):
+                if unit["key"] == "main:desktop":   # a suite writes into the trees after the browser-free gates passed
+                    put(pathlib.Path(unit["cwd"]) / "js" / "left_by_a_suite.js", "x\n")
+                return bf_spy(unit, log, env, cwd)
+
+            RB._lead_exec = bf_suite_writes
+            V.feature(apps[0], "wt/bf_wrote", {"js/bf_wrote.js": "bf_wrote\n"})
+            tick()
+            st_bfw, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_wrote change", app_branch="wt/bf_wrote", full=True)
+            RB._lead_exec = bf_spy
+            check(st_bfw == "PASSED" and bool((bf_seen.get(RB.BROWSER_FREE_KEY) or {}).get("out")) and "sync" in bf_seen
+                  and bf_seen["sync"].get("in") is None,
+                  "14f the trees are read again right before the hand-off: after a suite wrote into them the sync runs every gate")
             bf_fail = {"n": 0}
             bf_clean["v"] = True
 
@@ -2883,8 +2898,7 @@ def main() -> int:  # noqa: PLR0915
             n_bfr = len(calls)
             st_bfr, msg_bfr = quiet(RB.preflight, S[0], holder="session 1", summary="bf_red change", app_branch="wt/bf_red")
             check(st_bfr == "FAILED" and bf_fail["n"] == 1 and "main:desktop" not in keys(n_bfr) and "--browser-free-gates" in msg_bfr,
-                  "14f a browser-free gate that fails stops the preflight before any suite, run once (sync_app.py retries each gate itself)",
-                  f"{st_bfr} n={bf_fail['n']} {keys(n_bfr)} {msg_bfr[:160]}")
+                  f"14f a browser-free gate that fails stops the preflight before any suite, run once (sync_app.py retries each gate itself) [{st_bfr} n={bf_fail['n']} {keys(n_bfr)} {msg_bfr[:160]}]")
             RB._lead_exec = bf_spy
             bf_ld = join(1, "bf_ld")
             n_bfl = len(calls)

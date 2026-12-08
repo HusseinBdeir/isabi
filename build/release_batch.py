@@ -5970,6 +5970,10 @@ def _hold_leader_sync_mark(cwd: Path, batch: dict, *, label: str, timeout_s: flo
     token = uuid.uuid4().hex
     opened_ms = int(time.time() * 1000)
     horizon_ms = max(60_000, min(LEADER_SYNC_MAX_MS, int(max(float(timeout_s or 0), 3600.0) * 1000) + 300_000))
+    # The step's limit moves on by the time it queues for the browser (_lead_exec, up to GC.slot_wait_max_s()), so the
+    # heartbeat rolls untilMs forward up to the step's longest run; each write stays within LEADER_SYNC_MAX_MS of now
+    # (_browser_slot.mjs does not believe a mark further ahead).
+    hard_end_ms = opened_ms + int((max(float(timeout_s or 0), 3600.0) + float(GC.slot_wait_max_s())) * 1000) + 300_000
     mark_doc = {
         "token": token,
         "pid": os.getpid(),
@@ -5994,10 +5998,17 @@ def _hold_leader_sync_mark(cwd: Path, batch: dict, *, label: str, timeout_s: flo
         while not stop_ev.wait(LEADER_SYNC_HEARTBEAT_S):
             try:
                 cur = _read_json_file(mark_path)
+                now_ms = int(time.time() * 1000)
+                rolled = min(hard_end_ms, now_ms + horizon_ms)
+                if rolled > int(mark_doc["untilMs"]):
+                    mark_doc["untilMs"] = rolled
                 if not cur:
                     _write_json_atomic_threadsafe(mark_path, mark_doc)
                 elif cur.get("token") == token:
-                    os.utime(mark_path, None)
+                    if int(cur.get("untilMs") or 0) < int(mark_doc["untilMs"]):
+                        _write_json_atomic_threadsafe(mark_path, mark_doc)
+                    else:
+                        os.utime(mark_path, None)
                 else:
                     return
             except OSError:
@@ -6490,7 +6501,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 ran.append(key)
                 idx += 1
                 continue
-            if unit["step"] in POWER_STEPS:
+            if unit["step"] in POWER_STEPS or key == BROWSER_FREE_KEY:   # minutes of parallel gates: the leader first
                 _w0 = time.monotonic()
                 _wait_for_leader_sync_clear(say, what=f"preflight {name} ({label})")
                 pf_sync_wait_s += round(max(0.0, time.monotonic() - _w0), 1)
@@ -6575,7 +6586,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 notes_file = logs / f"{tag}-{i:02d}-sync-telemetry.json"
                 notes_file.unlink(missing_ok=True)
                 unit_env = {**env, SYNC_TELEMETRY_ENV: str(notes_file)}
-                if bf_passes is not None:   # the browser-free gates passed on these same trees: not run again
+                # The browser-free gates passed on these same trees: not run again. The trees are read once more here,
+                # as lead does: a suite since then may have written into them.
+                if bf_passes is not None and _passes_on() and tkey and _trees_key(wt_site, wt_app)[0] == tkey:
                     unit_env[GATE_PASSES_IN_ENV] = str(bf_passes)
             t0, tries, rc = time.monotonic(), 1, 0
             on_bat = False
@@ -6588,6 +6601,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 say(f"[preflight] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
                 tries += 1
             secs = round(time.monotonic() - t0, 1)
+            if key == "sync" and bf_passes is not None:
+                bf_passes.unlink(missing_ok=True)
             uq = round(float(unit.get("_queued_secs") or 0.0), 1)
             if uq >= 1.0:
                 ug = _unit_failed_gate(unit)[0] or key
