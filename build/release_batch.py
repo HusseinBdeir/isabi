@@ -127,8 +127,10 @@ import argparse
 import ast
 import base64
 import concurrent.futures
+import contextlib
 import datetime as dt
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -344,6 +346,26 @@ TICKET_MAX_AGE_H = 24       # at the moment a change joins; a change already in 
 STORE_V = 2
 PREFLIGHT_DIR_ENV = "ISABI_PREFLIGHT_DIR"      # where preflight builds its throwaway trees (default ~/.theo/isabi-preflight)
 PREFLIGHT_LOG_DIR = "isabi-preflight-logs"     # in this worktree's git dir: one log per step of `preflight`
+LEADER_SYNC_MARK_ENV = "ISABI_LEADER_SYNC_MARK_FILE"
+LEADER_SYNC_THROTTLE_ENV = "ISABI_LEADER_SYNC_THROTTLE"
+PREFLIGHT_RUN_ENV = "ISABI_PREFLIGHT_RUN"
+PREFLIGHT_THROTTLE_ENV = "ISABI_PREFLIGHT_THROTTLE"
+PREFLIGHT_MAX_ENV = "ISABI_PREFLIGHT_MAX"
+PREFLIGHT_LEADER_SYNC_MAX_ENV = "ISABI_PREFLIGHT_LEADER_SYNC_MAX"
+PREFLIGHT_SLOT_WAIT_MAX_ENV = "ISABI_PREFLIGHT_SLOT_WAIT_S"
+PREFLIGHT_LEADER_SYNC_WAIT_MAX_ENV = "ISABI_PREFLIGHT_LEADER_SYNC_WAIT_S"
+PREFLIGHT_THROTTLE_POLL_ENV = "ISABI_PREFLIGHT_THROTTLE_POLL_S"
+DEFAULT_PREFLIGHT_HOST_MAX = 2
+DEFAULT_PREFLIGHT_LEADER_SYNC_MAX = 1
+DEFAULT_PREFLIGHT_SLOT_WAIT_S = 5400
+DEFAULT_PREFLIGHT_LEADER_SYNC_WAIT_S = 2700
+PREFLIGHT_THROTTLE_POLL_S = 1.0
+LEADER_SYNC_HEARTBEAT_S = 10.0
+LEADER_SYNC_STALE_MS = 45_000
+LEADER_SYNC_MAX_MS = 120 * 60 * 1000
+PREFLIGHT_HOST_SLOTS_DIRNAME = ".host-slots"
+PREFLIGHT_HOST_SLOT_STALE_MS = 60_000
+PREFLIGHT_HOST_SLOT_MAX_AGE_MS = 8 * 3600 * 1000
 LEAD_LOG_DIR = "isabi-release-lead-logs"   # in this worktree's git dir: one log per step of `lead`
 LEAD_PID_FILE = "isabi-release-lead.pid"   # in this worktree's git dir: the one `lead` running here
 LEAD_RENEW_S = 600      # `lead` renews the release lock this often while a step runs
@@ -889,17 +911,19 @@ def _set_fields(cwd: Path, entry_id: str, changes: dict, *, only_if=None, tries:
     return None
 
 
-def _is_stale(entry: dict) -> bool:
+def _is_stale(entry: dict, now: dt.datetime | None = None) -> bool:
     """Pushed waiting entries no longer go STALE after 3 h (kept eligible up to DEAD_KEEP_DAYS = 7d)."""
     if any((entry.get(k) or {}).get("sha") for k in ("app", "site")):
         return False
     seen = RL._parse_iso(entry.get("seenAt") or entry.get("queuedAt") or "")
-    return seen is None or seen + dt.timedelta(minutes=STALE_AFTER_MIN) <= RL._now()
+    cur = now if now is not None else RL._now()
+    return seen is None or seen + dt.timedelta(minutes=STALE_AFTER_MIN) <= cur
 
 
-def _waiting(line: list[dict], keep: str = "") -> list[dict]:
+def _waiting(line: list[dict], keep: str = "", *, now: dt.datetime | None = None) -> list[dict]:
     """The entries a leader would ship, in line order: all pushed waiting entries (`keep` = fallback)."""
-    return [e for e in line if e.get("state") == "waiting" and (e["id"] == keep or not _is_stale(e))]
+    snap_now = now if now is not None else RL._now()
+    return [e for e in line if e.get("state") == "waiting" and (e["id"] == keep or not _is_stale(e, now=snap_now))]
 
 
 def _touch(cwd: Path, entry_id: str) -> None:
@@ -3339,13 +3363,15 @@ def _share_groups(cwd: Path, app: Path, entries: list[dict], *, fetch: bool = Fa
     return groups
 
 
-def _held(e: dict) -> bool:
+def _held(e: dict, now: dt.datetime | None = None) -> bool:
     """Is this waiting change held right now (`hold`, written by _auto_recover; it ends by itself at `hold.until`)?"""
     until = RL._parse_iso(str((e.get("hold") or {}).get("until") or ""))
-    return until is not None and until > RL._now()
+    cur = now if now is not None else RL._now()
+    return until is not None and until > cur
 
 
-def _hold_order(waiting: list[dict], *, company: list[str] | tuple[str, ...] = ()) -> list[dict]:
+def _hold_order(waiting: list[dict], *, company: list[str] | tuple[str, ...] = (),
+                now: dt.datetime | None = None) -> list[dict]:
     """`waiting` (line order) as the next batch may take it when some changes are held. A change is held when it
     failed a shared check twice alone in its batch and main could not be judged (_auto_recover): nobody was left out,
     and led alone again it would only fail the same way.
@@ -3356,11 +3382,12 @@ def _hold_order(waiting: list[dict], *, company: list[str] | tuple[str, ...] = (
       - It is never led alone: [] when nothing but held changes wait (`company`: changes already in the batch).
     The hold is on the entry in the line, so every leader sees it; it ends at `hold.until`, and with the entry when
     its session joins it again with other commits."""
-    free = [e for e in waiting if not _held(e)]
+    snap_now = now if now is not None else RL._now()
+    free = [e for e in waiting if not _held(e, now=snap_now)]
     if not free and not company:
         return []
     beside = {e["id"] for e in free} | set(company)
-    return free + [e for e in waiting if _held(e) and not e.get("solo")
+    return free + [e for e in waiting if _held(e, now=snap_now) and not e.get("solo")
                    and beside - set((e.get("hold") or {}).get("with") or [])]
 
 
@@ -3369,24 +3396,25 @@ def _hold_pick(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] 
                window_company: bool = False) -> list[dict]:
     """_hold_pick_core plus Asia/Beirut twice-daily release window gating for `--windowed` entries.
     Non-windowed entries always lead ahead of window-held entries; `--solo` window-held entries wait for the window."""
-    picked = _hold_pick_core(cwd, app, waiting, company=company, fetch=fetch)
+    snap_now = now if now is not None else RL._now()
+    picked = _hold_pick_core(cwd, app, waiting, company=company, fetch=fetch, now=snap_now)
     if not picked or flush_window or (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1":
         return picked
-    solo_win_ids = {e["id"] for e in picked if e.get("solo") and is_window_held(e, now=now)}
+    solo_win_ids = {e["id"] for e in picked if e.get("solo") and is_window_held(e, now=snap_now)}
     if solo_win_ids:
         tied_win = ({e["id"] for g in _share_groups(cwd, app, waiting, fetch=fetch)
                      if any(x["id"] in solo_win_ids for x in g) for e in g}
                     if len(waiting) > 1 else solo_win_ids)
         picked = [e for e in picked if e["id"] not in tied_win]
-    non_win = [e for e in picked if not is_window_held(e, now=now)]
-    win_riders = [e for e in picked if is_window_held(e, now=now)]
+    non_win = [e for e in picked if not is_window_held(e, now=snap_now)]
+    win_riders = [e for e in picked if is_window_held(e, now=snap_now)]
     if not non_win and not window_company:
         return []
     return non_win + win_riders
 
 
 def _hold_pick_core(cwd: Path, app: Path, waiting: list[dict], *, company: list[str] | tuple[str, ...] = (),
-                    fetch: bool = True) -> list[dict]:
+                    fetch: bool = True, now: dt.datetime | None = None) -> list[dict]:
     """_hold_order, and what it leaves behind stays behind whole: a change that shares unreleased commits with a held
     change that is not taken (it is --solo, or has no new company) waits with it, or that change's commits would go
     live through it while its own entry is still held. No git work at all while no held change is left behind.
@@ -3394,13 +3422,14 @@ def _hold_pick_core(cwd: Path, app: Path, waiting: list[dict], *, company: list[
     fetch every time; the take that follows looks again with a fetch, before it takes the lock)."""
     # No entry ticket: it waits where it is until its session has one, and so does a change built on it (its commits
     # would go live through that one, its own gates never run). The change it is built on, and a sibling, do not wait.
+    snap_now = now if now is not None else RL._now()
     no_ticket = [e for e in waiting if not _has_ticket(e)]
     no_ids = {e["id"] for e in no_ticket}
-    order = _hold_order([e for e in waiting if e["id"] not in no_ids], company=company)
+    order = _hold_order([e for e in waiting if e["id"] not in no_ids], company=company, now=snap_now)
     if not order:
         return order
     taken = {e["id"] for e in order}
-    behind = {e["id"] for e in waiting if _held(e) and e["id"] not in taken}
+    behind = {e["id"] for e in waiting if _held(e, now=snap_now) and e["id"] not in taken}
     bound: set[str] = set()
     if behind:
         bound |= {e["id"] for g in _share_groups(cwd, app, waiting, fetch=fetch) if any(x["id"] in behind for x in g) for e in g}
@@ -3412,7 +3441,7 @@ def _hold_pick_core(cwd: Path, app: Path, waiting: list[dict], *, company: list[
     # held change that falls away now stays behind whole, like one left behind the first time.
     rest = [e for e in order if e["id"] not in bound]
     while True:
-        again = _hold_order(rest, company=company)
+        again = _hold_order(rest, company=company, now=snap_now)
         fell = {e["id"] for e in rest} - {e["id"] for e in again}
         if not fell:
             return again
@@ -3477,13 +3506,16 @@ def _pick_batch(cwd: Path, app: Path, waiting: list[dict], cap: int) -> tuple[li
 
 
 def _refill_after_drop(cwd: Path, app: Path, line: list[dict], kept_cands: list[dict],
-                       cap: int, *, flush_window: bool = False) -> tuple[list[dict], list[dict], list[str]]:
+                       cap: int, *, flush_window: bool = False,
+                       now: dt.datetime | None = None) -> tuple[list[dict], list[dict], list[str]]:
     """Refill a batch up to `cap` from fresh waiting entries after `drop` removes a failing change."""
+    snap_now = now if now is not None else RL._now()
     kept_ids = {e["id"] for e in kept_cands}
-    fresh_rest = [e for e in _waiting(line) if e["id"] not in kept_ids]
+    fresh_rest = [e for e in _waiting(line, now=snap_now) if e["id"] not in kept_ids]
     solo_ids = _solo_group_ids(cwd, app, fresh_rest)[1]  # a --solo change never fills a place in another batch
     fresh_rest = _hold_pick(cwd, app, [e for e in fresh_rest if e["id"] not in solo_ids], company=sorted(kept_ids),
-                            flush_window=flush_window, window_company=any(not is_window_held(e) for e in kept_cands))
+                            flush_window=flush_window, now=snap_now,
+                            window_company=any(not is_window_held(e, now=snap_now) for e in kept_cands))
     if not fresh_rest:
         return list(kept_cands), [], []
     picked_fresh = list(fresh_rest) if cap <= 0 else fresh_rest[:max(0, cap - len(kept_cands))]
@@ -3557,9 +3589,10 @@ def _is_scoped_micro_candidate(
     """Eligible to ride in a scoped-first micro-lane: waiting, unheld, non-suspect, non-solo, non-windowed, scoped ticket."""
     if e.get("state") != "waiting":
         return False
-    if _held(e) or e.get("suspect") or e.get("solo") or e.get("id") in solo_ids:
+    snap_now = now if now is not None else RL._now()
+    if _held(e, now=snap_now) or e.get("suspect") or e.get("solo") or e.get("id") in solo_ids:
         return False
-    if not (flush_window or (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1" or not is_window_held(e, now=now)):
+    if not (flush_window or (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() == "1" or not is_window_held(e, now=snap_now)):
         return False
     t = e.get("ticket")
     return isinstance(t, dict) and not t.get("waived") and str(t.get("level") or "") == "scoped"
@@ -3644,8 +3677,10 @@ def _select_scoped_micro_lane(
     own_ids: set[str],
     plan: dict,
     flush_window: bool = False,
+    now: dt.datetime | None = None,
 ) -> dict | None:
     """Pick 1..MICRO_LANE_MAX_BATCH independent `scoped`-ticketed waiting entries when FIFO would mix or stall behind full items."""
+    snap_now = now if now is not None else RL._now()
     fresh_non_solo = [e for e in fresh if e["id"] not in solo_ids]
     raw_sync = _blob(cwd, f"{RL.REMOTE}/main:{SYNC_APP_FILE}")
     sync_ft_ok = (
@@ -3656,16 +3691,16 @@ def _select_scoped_micro_lane(
     if not sync_ft_ok or len(fresh) < 2 or len(fresh_non_solo) < 2:
         return None
     fresh_own = [e for e in fresh if e["id"] in own_ids]
-    if any(not _is_scoped_micro_candidate(e, solo_ids=solo_ids, flush_window=flush_window) for e in fresh_own):
+    if any(not _is_scoped_micro_candidate(e, solo_ids=solo_ids, flush_window=flush_window, now=snap_now) for e in fresh_own):
         return None
     fifo_window = fresh_non_solo if cap <= 0 else fresh_non_solo[:cap]
-    if all(_is_scoped_micro_candidate(e, solo_ids=solo_ids, flush_window=flush_window) for e in fifo_window):
+    if all(_is_scoped_micro_candidate(e, solo_ids=solo_ids, flush_window=flush_window, now=snap_now) for e in fifo_window):
         return None
-    if not any(_is_scoped_micro_candidate(e, solo_ids=solo_ids, flush_window=flush_window) for e in fresh):
+    if not any(_is_scoped_micro_candidate(e, solo_ids=solo_ids, flush_window=flush_window, now=snap_now) for e in fresh):
         return None
 
     max_bypass = _micro_lane_max_bypass()
-    if any(_held(he) and int(he.get("scopedBypassCount") or 0) >= max_bypass for he in fresh):
+    if any(_held(he, now=snap_now) and int(he.get("scopedBypassCount") or 0) >= max_bypass for he in fresh):
         return None
 
     for kind, repo in (("app", app), ("site", cwd)):
@@ -3677,7 +3712,7 @@ def _select_scoped_micro_lane(
     blocked_commits: dict[str, set[str]] = {"app": set(), "site": set()}
     fresh_ids = {e["id"] for e in fresh}
     for x in line:
-        if x.get("state") == "left_out" or (x.get("state") == "waiting" and _is_stale(x) and x["id"] not in fresh_ids):
+        if x.get("state") == "left_out" or (x.get("state") == "waiting" and _is_stale(x, now=snap_now) and x["id"] not in fresh_ids):
             for kind, repo in (("app", app), ("site", cwd)):
                 sha = str((x.get(kind) or {}).get("sha") or "")
                 if sha:
@@ -3696,13 +3731,27 @@ def _select_scoped_micro_lane(
         return shipped_cache[0]
 
     def _would_advance_min_shell(cands: list[dict]) -> bool:
-        if not min_pair or not base_ver or not any((x.get("app") or {}).get("sha") for x in cands):
+        if min_pair is None:
             return False
         d1_ver, srv_ver = min_pair
-        if d1_ver != srv_ver or not _RE_VERSION.match(d1_ver):
-            return False
-        prov = SV.highest(str((x.get("change") or {}).get("kind") or "") for x in cands if isinstance(x.get("change"), dict))
-        eff_ver = plan["asked"] or SV.bump(plan["floor"], _plan_kind(plan, prov))
+        # Fail closed when parity is already broken or unreadable on origin/main so a parity-repair commit is never bypassed.
+        if (
+            not base_ver
+            or not _RE_VERSION.match(base_ver)
+            or not d1_ver
+            or not srv_ver
+            or d1_ver != srv_ver
+            or not _RE_VERSION.match(d1_ver)
+            or _vt(d1_ver) > _vt(base_ver)
+        ):
+            return True
+        if not any((x.get("app") or {}).get("sha") for x in cands):
+            eff_ver = base_ver
+        else:
+            prov = SV.highest(str((x.get("change") or {}).get("kind") or "") for x in cands if isinstance(x.get("change"), dict))
+            eff_ver = plan["asked"] or SV.bump(plan["floor"], _plan_kind(plan, prov))
+        if _vt(d1_ver) > _vt(eff_ver):
+            return True
         try:
             win = SV.min_shell_window(d1_ver, eff_ver, _get_shipped, max_lag=MAX_MIN_SHELL_LAG, target_lag=MIN_SHELL_TARGET_LAG)
         except ValueError:
@@ -3718,7 +3767,7 @@ def _select_scoped_micro_lane(
     for idx, cand in enumerate(fresh):
         if len(picked) >= micro_cap:
             break
-        if not _is_scoped_micro_candidate(cand, solo_ids=solo_ids, flush_window=flush_window):
+        if not _is_scoped_micro_candidate(cand, solo_ids=solo_ids, flush_window=flush_window, now=snap_now):
             unpicked_ahead.append((idx, cand))
             continue
 
@@ -3726,7 +3775,7 @@ def _select_scoped_micro_lane(
         # Reordered _held entries placed at the end of `fresh` remain chronologically ahead when he["id"] < cand["id"]
         effective_ahead = [ae for _j, ae in unpicked_ahead] + [
             he for j, he in enumerate(fresh)
-            if j > idx and he["id"] not in picked_ids_now and _held(he) and he["id"] < cand["id"]
+            if j > idx and he["id"] not in picked_ids_now and _held(he, now=snap_now) and he["id"] < cand["id"]
         ]
 
         # Anti-starvation & --no-ticket waiver barrier across all entries ahead of cand
@@ -3839,7 +3888,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         _write_local_json(cwd, BATCH_FILE, None)  # a batch whose lock is gone
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
-    if not _hold_pick(cwd, app, _waiting(read_line(cwd)), flush_window=flush_window):
+    pre_now = RL._now()
+    if not _hold_pick(cwd, app, _waiting(read_line(cwd), now=pre_now), flush_window=flush_window, now=pre_now):
         if not quiet:
             print("Nothing is waiting in the line that can be led now (see status for changes that are held, windowed, or that "
                   "wait for their entry ticket: python build/release_batch.py preflight ...).")
@@ -3860,7 +3910,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         line = read_line(cwd)  # the line as it is under the lock
         for repo in (cwd, app):
             _fetch_main(repo)
-        fresh = _hold_pick(cwd, app, _waiting(line), flush_window=flush_window)  # a held change never stands in the way: last, or not at all
+        take_now = RL._now()
+        fresh = _hold_pick(cwd, app, _waiting(line, now=take_now), flush_window=flush_window, now=take_now)  # a held change never stands in the way: last, or not at all
         cap = batch_cap(max_changes, len(fresh))
         own_ids = set(_local_json(cwd, JOINED_FILE))
         plan = _version_plan(cwd, app, version)
@@ -3868,7 +3919,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         pool, solo, solo_notes = _solo_rule(cwd, app, fresh, own_ids)
         ml = None
         if not solo and _scoped_first_enabled(explicit=scoped_first, default=False):
-            ml = _select_scoped_micro_lane(cwd, app, line, fresh, solo_ids=solo_ids, cap=cap, own_ids=own_ids, plan=plan, flush_window=flush_window)
+            ml = _select_scoped_micro_lane(cwd, app, line, fresh, solo_ids=solo_ids, cap=cap, own_ids=own_ids,
+                                           plan=plan, flush_window=flush_window, now=take_now)
         if ml is not None:
             ml_cands = ml["cands"]
             prov = SV.highest(str((e.get("change") or {}).get("kind") or "") for e in ml_cands if isinstance(e.get("change"), dict))
@@ -3882,7 +3934,7 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
                 max_merged_id = max(merged_ids, default="")
                 actual_bypassed = [
                     e for i, e in enumerate(fresh)
-                    if (i < max_merged_pos or (_held(e) and e["id"] < max_merged_id))
+                    if (i < max_merged_pos or (_held(e, now=take_now) and e["id"] < max_merged_id))
                     and e["id"] not in merged_ids
                     and e["id"] not in left_ids
                     and not (e["id"] in solo_ids and i >= max_merged_pos)
@@ -3908,7 +3960,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
                 _unmark(cwd, lock["lockId"])
                 _reset_batch_worktrees(cwd, _batch_branch(lock))
                 line = read_line(cwd)
-                fresh = _hold_pick(cwd, app, _waiting(line), flush_window=flush_window)
+                take_now = RL._now()
+                fresh = _hold_pick(cwd, app, _waiting(line, now=take_now), flush_window=flush_window, now=take_now)
                 cap = batch_cap(max_changes, len(fresh))
                 pool, solo, solo_notes = _solo_rule(cwd, app, fresh, own_ids)
                 prov = SV.highest(str((e.get("change") or {}).get("kind") or "") for e in pool if isinstance(e.get("change"), dict))
@@ -3944,11 +3997,11 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
     except BaseException:
         _give_up(cwd, lock["lockId"])
         raise
-    if batch["entries"] and all(_held(e) for e in batch["entries"]):
+    if batch["entries"] and all(_held(e, now=take_now) for e in batch["entries"]):
         # The changes they were to ride beside all fell out while the batch formed (a merge clash, already live,
         # withdrawn): a held change is never led alone, it would only fail the same way. Back to the line.
         batch = dict(batch, entries=[], notes=[*batch["notes"], "only held changes were left in the batch: not led alone"])
-    if batch["entries"] and not flush_window and (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() != "1" and all(is_window_held(e) for e in batch["entries"]):
+    if batch["entries"] and not flush_window and (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() != "1" and all(is_window_held(e, now=take_now) for e in batch["entries"]):
         batch = dict(batch, entries=[], notes=[*batch["notes"], "only windowed polish changes were left in the batch outside Asia/Beirut window: waiting for window"])
     if not batch["entries"]:
         _give_up(cwd, lock["lockId"])
@@ -4060,18 +4113,19 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
                              "run status, then drop again.")
     keep = {e["id"] for e in batch["entries"] if e["id"] != hit["id"]}
     line = read_line(cwd)
+    drop_now = RL._now()
     kept_cands = [e for e in line if e["id"] in keep and e.get("state") == "waiting"]
     raw_cap = batch.get("cap")
-    cap = batch_cap(None, len(_waiting(line))) if raw_cap is None else int(raw_cap)
+    cap = batch_cap(None, len(_waiting(line, now=drop_now))) if raw_cap is None else int(raw_cap)
     if batch.get("solo"):  # the batch of one --solo change takes nothing else, also after a drop
         cands, later, pick_notes = list(kept_cands), [], []
     elif batch.get("microLane"):
         cands = list(kept_cands)
-        later = [e for e in _waiting(line) if e["id"] not in keep and e["id"] != hit["id"]]
+        later = [e for e in _waiting(line, now=drop_now) if e["id"] not in keep and e["id"] != hit["id"]]
         pick_notes = []
     else:
         cands, later, pick_notes = _refill_after_drop(cwd, app, line, kept_cands, cap,
-                                                      flush_window=bool(batch.get("flushWindow")))
+                                                      flush_window=bool(batch.get("flushWindow")), now=drop_now)
     for repo in (cwd, app):
         _run(["merge", "--abort"], repo, check=False)
         _run(["reset", "--hard", "-q"], repo)
@@ -4101,9 +4155,9 @@ def drop(cwd: Path, entry_id: str, *, reason: str, reset: bool = False, quiet: b
             new["bypassedIds"] = rem_byp
     new["left_out"] = [*batch.get("left_out", []), {"id": hit["id"], "holder": hit.get("holder"), "summary": hit.get("summary"),
                                                       "why": f"gates failed in the batch: {reason}"}, *new["left_out"]]
-    if new["entries"] and all(_held(e) for e in new["entries"]):
+    if new["entries"] and all(_held(e, now=drop_now) for e in new["entries"]):
         new["entries"] = []  # only held changes are left (their company fell out in the rebuild): never led alone
-    if new["entries"] and not batch.get("flushWindow") and (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() != "1" and all(is_window_held(e) for e in new["entries"]):
+    if new["entries"] and not batch.get("flushWindow") and (os.environ.get(FLUSH_WINDOW_ENV) or "").strip() != "1" and all(is_window_held(e, now=drop_now) for e in new["entries"]):
         new["entries"] = []  # only windowed polish changes are left outside Beirut window: waiting for window
     if not new["entries"]:
         _give_up(cwd, batch["lockId"])
@@ -5298,6 +5352,425 @@ def _void_entry_tickets(cwd: Path, parts: dict, *, by: str, why: str) -> str:
             "and is not led until a preflight of it passes.")
 
 
+_HOST_PREFLIGHT_SEQ = itertools.count(1)
+_HOST_PREFLIGHT_SEQ_LOCK = threading.Lock()
+
+
+def _next_host_preflight_token() -> str:
+    with _HOST_PREFLIGHT_SEQ_LOCK:
+        seq = next(_HOST_PREFLIGHT_SEQ)
+    return f"{seq:08d}-{uuid.uuid4().hex[:12]}"
+
+
+def _throttle_flag_off(env_name: str) -> bool:
+    return (os.environ.get(env_name) or "").strip().lower() in ("off", "0", "false", "no")
+
+
+def _throttle_int_env(env_name: str, default: int, *, minimum: int = 0) -> int:
+    raw = (os.environ.get(env_name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return val if val >= minimum else default
+
+
+def _throttle_float_env(env_name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = (os.environ.get(env_name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if (math.isfinite(val) and val >= minimum) else default
+
+
+def _write_json_atomic_threadsafe(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _leader_sync_mark_path() -> Path:
+    explicit = (os.environ.get(LEADER_SYNC_MARK_ENV) or "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    slot_file = (os.environ.get("ISABI_BROWSER_SLOT_FILE") or "").strip()
+    if slot_file:
+        return Path(f"{Path(slot_file).expanduser().resolve()}.leader-sync")
+    pf_dir = (os.environ.get(PREFLIGHT_DIR_ENV) or "").strip()
+    if pf_dir:
+        return Path(pf_dir).expanduser().resolve().parent / "isabi-browser-suite.lock.leader-sync"
+    return Path.home() / ".theo" / "isabi-browser-suite.lock.leader-sync"
+
+
+def _remove_stale_mark(path: Path, seen_mtime_s: float) -> None:
+    try:
+        st = path.stat()
+        if st.st_mtime != seen_mtime_s:
+            return
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _inspect_leader_sync_mark(
+    mark_path: Path | None = None,
+    *,
+    now_ms: int | None = None,
+    pid_alive=None,
+    stale_ms: int = LEADER_SYNC_STALE_MS,
+) -> tuple[str, dict | None, float]:
+    path = mark_path or _leader_sync_mark_path()
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    alive_fn = pid_alive or _pid_alive
+    try:
+        st = path.stat()
+    except OSError:
+        return "none", None, 0.0
+    doc = _read_json_file(path)
+    try:
+        pid = int(doc.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    tok = doc.get("token")
+    if not isinstance(tok, str) or not tok or pid <= 0:
+        state = "none" if (now_val - int(st.st_mtime * 1000)) < 5_000 else "stale"
+        return state, None, st.st_mtime
+    try:
+        at_ms = int(doc.get("atMs") or 0)
+        until_ms = int(doc.get("untilMs") or 0)
+    except (TypeError, ValueError):
+        return "stale", doc, st.st_mtime
+    beat_ms = max(int(st.st_mtime * 1000), at_ms)
+    live = bool(alive_fn(pid)) and (now_val - beat_ms <= stale_ms) and (until_ms > now_val) and (until_ms - now_val <= LEADER_SYNC_MAX_MS)
+    return ("live" if live else "stale"), doc, st.st_mtime
+
+
+@contextlib.contextmanager
+def _hold_leader_sync_mark(cwd: Path, batch: dict, *, label: str, timeout_s: float):
+    """Advertise an active release leader `sync_app.py` phase on this host so non-leader heavy/preflight suites yield."""
+    mark_path = _leader_sync_mark_path()
+    token = uuid.uuid4().hex
+    opened_ms = int(time.time() * 1000)
+    horizon_ms = max(60_000, min(LEADER_SYNC_MAX_MS, int(max(float(timeout_s or 0), 3600.0) * 1000) + 300_000))
+    mark_doc = {
+        "token": token,
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "holder": str(batch.get("holder") or ""),
+        "lockId": str(batch.get("lockId") or ""),
+        "shell": str(batch.get("shell") or ""),
+        "label": label,
+        "cwd": str(cwd),
+        "atMs": opened_ms,
+        "untilMs": opened_ms + horizon_ms,
+    }
+    written = False
+    try:
+        _write_json_atomic_threadsafe(mark_path, mark_doc)
+        written = True
+    except OSError:
+        written = False
+    stop_ev = threading.Event()
+
+    def _heartbeat() -> None:
+        while not stop_ev.wait(LEADER_SYNC_HEARTBEAT_S):
+            try:
+                cur = _read_json_file(mark_path)
+                if not cur:
+                    _write_json_atomic_threadsafe(mark_path, mark_doc)
+                elif cur.get("token") == token:
+                    os.utime(mark_path, None)
+                else:
+                    return
+            except OSError:
+                pass
+
+    hb_thread: threading.Thread | None = None
+    if written:
+        hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+        hb_thread.start()
+    try:
+        yield mark_path if written else None
+    finally:
+        stop_ev.set()
+        if hb_thread is not None:
+            hb_thread.join(timeout=2.0)
+        if written:
+            try:
+                cur = _read_json_file(mark_path)
+                if not cur or cur.get("token") == token:
+                    mark_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _list_host_preflight_slots(
+    slots_dir: Path,
+    *,
+    now_ms: int | None = None,
+    pid_alive=None,
+    stale_ms: int = PREFLIGHT_HOST_SLOT_STALE_MS,
+    max_age_ms: int = PREFLIGHT_HOST_SLOT_MAX_AGE_MS,
+    prune: bool = True,
+) -> list[dict]:
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    alive_fn = pid_alive or _pid_alive
+    try:
+        entries = list(slots_dir.iterdir())
+    except OSError:
+        return []
+    out: list[dict] = []
+    for p in entries:
+        name = p.name
+        if not name.endswith(".json"):
+            if prune and ".tmp-" in name:
+                try:
+                    if now_val - int(p.stat().st_mtime * 1000) > 60_000:
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+        try:
+            mtime_ms = int(p.stat().st_mtime * 1000)
+        except OSError:
+            continue
+        doc = _read_json_file(p)
+        if doc.get("withdrawn") is True:
+            if prune:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+        tok = doc.get("token")
+        try:
+            pid = int(doc.get("pid") or 0)
+            at_ms = int(doc.get("atMs") or 0)
+        except (TypeError, ValueError):
+            pid, at_ms = 0, 0
+        if not isinstance(tok, str) or not tok or pid <= 0 or at_ms <= 0:
+            if prune and now_val - mtime_ms > 60_000:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+        if (not alive_fn(pid)) or (now_val - mtime_ms > stale_ms) or (now_val - at_ms > max_age_ms) or (at_ms - now_val > max_age_ms):
+            if prune:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+        out.append({
+            "token": tok,
+            "pid": pid,
+            "slug": str(doc.get("slug") or ""),
+            "branch": str(doc.get("branch") or ""),
+            "holder": str(doc.get("holder") or ""),
+            "state": "running" if doc.get("state") == "running" else "waiting",
+            "committed": bool(doc.get("committed")),
+            "atMs": at_ms,
+            "startedMs": int(doc.get("startedMs") or 0),
+            "path": p,
+        })
+    out.sort(key=lambda s: (s["atMs"], s["token"]))
+    return out
+
+
+def _preflight_host_max(*, leader_sync_live: bool, on_battery: bool, quiet_host: bool) -> int:
+    """Host preflight concurrency cap: 1 (or ISABI_PREFLIGHT_LEADER_SYNC_MAX) during active leader sync,
+    1 on battery/quiet-host, else 2 (or ISABI_PREFLIGHT_MAX; 0 = unlimited)."""
+    if leader_sync_live:
+        return _throttle_int_env(PREFLIGHT_LEADER_SYNC_MAX_ENV, DEFAULT_PREFLIGHT_LEADER_SYNC_MAX, minimum=0)
+    raw_max = (os.environ.get(PREFLIGHT_MAX_ENV) or "").strip()
+    if raw_max:
+        val = _throttle_int_env(PREFLIGHT_MAX_ENV, DEFAULT_PREFLIGHT_HOST_MAX, minimum=0)
+        if val == 0:
+            return -1  # unlimited
+        return min(val, 1) if (on_battery or quiet_host) else val
+    return 1 if (on_battery or quiet_host) else DEFAULT_PREFLIGHT_HOST_MAX
+
+
+@contextlib.contextmanager
+def _acquire_host_preflight_slot(store_root: Path, *, slug: str, branch: str, holder: str, say):
+    """FIFO host preflight slot limiting concurrent preflight sandboxes & heavy builds on the host."""
+    if _throttle_flag_off(PREFLIGHT_THROTTLE_ENV):
+        yield
+        return
+    slots_dir = store_root / PREFLIGHT_HOST_SLOTS_DIRNAME
+    token = _next_host_preflight_token()
+    at_ms = int(time.time() * 1000)
+    slot_file = slots_dir / f"{os.getpid()}-{token}.json"
+    slot_doc = {
+        "token": token,
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "slug": slug,
+        "branch": branch,
+        "holder": holder,
+        "state": "waiting",
+        "committed": False,
+        "atMs": at_ms,
+        "startedMs": 0,
+    }
+    try:
+        slots_dir.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic_threadsafe(slot_file, slot_doc)
+    except OSError:
+        yield
+        return
+
+    wait_max_s = _throttle_float_env(PREFLIGHT_SLOT_WAIT_MAX_ENV, float(DEFAULT_PREFLIGHT_SLOT_WAIT_S), minimum=0.0)
+    poll_s = _throttle_float_env(PREFLIGHT_THROTTLE_POLL_ENV, PREFLIGHT_THROTTLE_POLL_S, minimum=0.02)
+    deadline_mono = time.monotonic() + wait_max_s
+    last_why = ""
+    last_log_mono = 0.0
+    mark_path = _leader_sync_mark_path()
+    sync_throttle_off = _throttle_flag_off(LEADER_SYNC_THROTTLE_ENV)
+    probe_host = (_lead_exec is _ORIG_LEAD_EXEC)
+
+    def _touch_slot() -> None:
+        try:
+            os.utime(slot_file, None)
+        except FileNotFoundError:
+            try:
+                _write_json_atomic_threadsafe(slot_file, slot_doc)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    stop_hb = threading.Event()
+    hb_thread: threading.Thread | None = None
+    try:
+        while True:
+            now_ms = int(time.time() * 1000)
+            ls_state, ls_doc, ls_mtime = ("none", None, 0.0) if sync_throttle_off else _inspect_leader_sync_mark(mark_path, now_ms=now_ms)
+            if ls_state == "stale":
+                _remove_stale_mark(mark_path, ls_mtime)
+            leader_sync_live = ls_state == "live"
+            on_bat = _on_battery()
+            quiet_host = BL.is_quiet_host_active(probe_disk=probe_host)
+            max_slots = _preflight_host_max(leader_sync_live=leader_sync_live, on_battery=on_bat, quiet_host=quiet_host)
+
+            others = [s for s in _list_host_preflight_slots(slots_dir, now_ms=now_ms) if s["token"] != token]
+            running = [s for s in others if s["state"] == "running"]
+            ahead = [s for s in others if s["state"] == "waiting" and (s["atMs"], s["token"]) < (at_ms, token)]
+
+            blocked = False
+            why = ""
+            if max_slots == 0:
+                blocked = True
+                who_ls = str((ls_doc or {}).get("holder") or "leader")
+                why = f"active release leader sync ({who_ls}) holds new preflights at the doorway"
+            elif max_slots > 0 and len(running) + len(ahead) >= max_slots:
+                blocked = True
+                mode = "during leader sync" if leader_sync_live else ("on battery/quiet host" if (on_bat or quiet_host) else "on this host")
+                names = ", ".join(s["branch"] or s["slug"] for s in running[:3]) or "none yet"
+                why = f"{len(running)} preflight(s) active ({names}){f' and {len(ahead)} ahead' if ahead else ''}; cap is {max_slots} {mode}"
+
+            if not blocked or time.monotonic() >= deadline_mono:
+                if max_slots > 0 and time.monotonic() < deadline_mono:
+                    slot_doc["state"] = "running"
+                    slot_doc["committed"] = False
+                    slot_doc["startedMs"] = int(time.time() * 1000)
+                    try:
+                        _write_json_atomic_threadsafe(slot_file, slot_doc)
+                    except OSError:
+                        break
+                    cur_others = [s for s in _list_host_preflight_slots(slots_dir, prune=False) if s["token"] != token]
+                    cur_blocking = [
+                        s for s in cur_others
+                        if (s["state"] == "running" and s.get("committed")) or (s["atMs"], s["token"]) < (at_ms, token)
+                    ]
+                    if len(cur_blocking) >= max_slots:
+                        slot_doc["state"] = "waiting"
+                        slot_doc["committed"] = False
+                        slot_doc["startedMs"] = 0
+                        try:
+                            _write_json_atomic_threadsafe(slot_file, slot_doc)
+                        except OSError:
+                            pass
+                        time.sleep(min(poll_s, 0.05))
+                        continue
+                slot_doc["state"] = "running"
+                slot_doc["committed"] = True
+                slot_doc["startedMs"] = slot_doc["startedMs"] or int(time.time() * 1000)
+                try:
+                    _write_json_atomic_threadsafe(slot_file, slot_doc)
+                except OSError:
+                    break
+                break
+
+            now_mono = time.monotonic()
+            if why != last_why or now_mono - last_log_mono >= 60.0:
+                say(f"[preflight] throttle wait ({branch}): {why}")
+                last_why = why
+                last_log_mono = now_mono
+            time.sleep(min(poll_s, max(0.02, deadline_mono - now_mono)))
+            _touch_slot()
+
+        def _hb_loop() -> None:
+            while not stop_hb.wait(LEADER_SYNC_HEARTBEAT_S):
+                _touch_slot()
+
+        hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+        hb_thread.start()
+        yield
+    finally:
+        stop_hb.set()
+        if hb_thread is not None:
+            hb_thread.join(timeout=2.0)
+        try:
+            slot_file.unlink(missing_ok=True)
+        except OSError:
+            try:
+                _write_json_atomic_threadsafe(slot_file, {"withdrawn": True, "token": token})
+            except OSError:
+                pass
+
+
+def _wait_for_leader_sync_clear(say, *, what: str) -> None:
+    """Pause before heavy uncached browser/sync preflight steps while an active release leader runs sync_app.py."""
+    if _throttle_flag_off(PREFLIGHT_THROTTLE_ENV) or _throttle_flag_off(LEADER_SYNC_THROTTLE_ENV):
+        return
+    mark_path = _leader_sync_mark_path()
+    wait_max_s = _throttle_float_env(
+        PREFLIGHT_LEADER_SYNC_WAIT_MAX_ENV, float(DEFAULT_PREFLIGHT_LEADER_SYNC_WAIT_S), minimum=0.0
+    )
+    poll_s = _throttle_float_env(PREFLIGHT_THROTTLE_POLL_ENV, PREFLIGHT_THROTTLE_POLL_S, minimum=0.02)
+    deadline_mono = time.monotonic() + wait_max_s
+    logged = False
+    last_log_mono = 0.0
+    while True:
+        state, doc, mtime_s = _inspect_leader_sync_mark(mark_path)
+        if state == "stale":
+            _remove_stale_mark(mark_path, mtime_s)
+            return
+        if state != "live":
+            if logged:
+                say(f"[preflight] release leader sync finished: resuming {what}")
+            return
+        now_mono = time.monotonic()
+        if now_mono >= deadline_mono:
+            say(f"[preflight] WARN: leader sync wait limit ({wait_max_s:.0f}s) reached; continuing {what}")
+            return
+        if not logged or now_mono - last_log_mono >= 60.0:
+            who = str((doc or {}).get("holder") or "leader")
+            ver = f" v{doc['shell']}" if (doc or {}).get("shell") else ""
+            say(f"[preflight] holding {what} while release leader {who}{ver} runs sync_app.py")
+            logged = True
+            last_log_mono = now_mono
+        time.sleep(min(poll_s, max(0.02, deadline_mono - now_mono)))
+
+
 def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_branch: str = "", site_branch: str = "",
               gates: tuple[str, ...] | list[str] = (), full: bool = False, retries: int = 1, keep: bool = False,
               quiet: bool = False, log_note: str = "", change: str = "") -> tuple[str, str]:
@@ -5428,6 +5901,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             env.pop(k, None)
         env.pop("ISABI_BROWSER_SLOT_PRIORITY", None)   # a preflight is nobody's release: its suites wait their turn
         env["ISABI_APP_SRC"] = str(wt_app)              # sync_app.py reads this pair, whatever this shell's own setting says
+        env[PREFLIGHT_RUN_ENV] = "1"
         if kept_floor:                                  # MIN_SYNC_SHELL_VER kept uncounted: sync_app.py notes, never stops
             env[MIN_SHELL_KEPT_ENV] = kept_floor[-1]
         tag = f"{name}-{slug[3:11]}"[:48]
@@ -5468,6 +5942,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 ran.append(key)
                 idx += 1
                 continue
+            if unit["step"] in POWER_STEPS:
+                _wait_for_leader_sync_clear(say, what=f"preflight {name} ({label})")
             if unit["step"] in POWER_STEPS and not _wait_for_ac(say, max_s=PREFLIGHT_BATTERY_WAIT_MIN * 60,
                                                                 what=f"preflight {name} ({label})"):
                 return "BATTERY", (f"this PC ran on battery for {PREFLIGHT_BATTERY_WAIT_MIN} min before {label}: preflight "
@@ -5581,7 +6057,8 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                           "gates); a change already in line keeps its place.")
 
     try:
-        state, msg = run()
+        with _acquire_host_preflight_slot(root.parent, slug=slug, branch=name, holder=holder, say=say):
+            state, msg = run()
     finally:
         if not keep:
             _preflight_cleanup(cwd, app, root)
@@ -6495,6 +6972,7 @@ def _lead_env(holder: str) -> dict:
     env.pop(GATE_PASSES_IN_ENV, None)
     env.pop(GATE_PASSES_OUT_ENV, None)
     env.pop(MIN_SHELL_KEPT_ENV, None)   # set from the batch's own record only (_lead, preflight)
+    env.pop(PREFLIGHT_RUN_ENV, None)    # a leader step is never throttled as a preflight suite
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault(LEAD_GATE_TIMEOUT_ENV, str(LEAD_GATE_TIMEOUT_S))
     return env
@@ -7019,18 +7497,20 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 _write_local_json(cwd, LEAD_FILE, st)
             rc = 0
             on_bat = False
-            while ok:
-                with _PowerWatch() as pw:
-                    rc = _lead_exec(unit, log, unit_env, cwd)
-                on_bat = pw.seen and unit["step"] in POWER_STEPS
-                if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
-                    break   # a run that met battery is not retried on battery: it runs again on AC (battery_rerun)
-                say(f"[lead] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
-                try:
-                    log.replace(log.with_name(log.stem + f".try{tries}.log"))
-                except OSError:
-                    pass
-                tries += 1
+            sync_cm = _hold_leader_sync_mark(cwd, batch, label=label, timeout_s=float(unit.get("timeout", 6000))) if key == "sync" else contextlib.nullcontext()
+            with sync_cm:
+                while ok:
+                    with _PowerWatch() as pw:
+                        rc = _lead_exec(unit, log, unit_env, cwd)
+                    on_bat = pw.seen and unit["step"] in POWER_STEPS
+                    if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
+                        break   # a run that met battery is not retried on battery: it runs again on AC (battery_rerun)
+                    say(f"[lead] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
+                    try:
+                        log.replace(log.with_name(log.stem + f".try{tries}.log"))
+                    except OSError:
+                        pass
+                    tries += 1
             if sync_tel is not None:
                 s_notes = _read_sync_notes(sync_tel)
                 s_kept = _read_sync_kept(sync_tel)
