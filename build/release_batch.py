@@ -101,7 +101,10 @@ A main that moved while the batch was led (nobody but the leader pushes to a mai
 it): before the deploy and before each push `lead` reads that main. Commits on isabi-app main that change checks only
 (gate scripts under build/ that no other tool names) are merged into the batch and it carries on, with no check run
 again; anything else, and any commit on isabi main, stops it before the deploy, with nothing live (owner 2026-12-08;
-_catch_up has the rules, ISABI_LEAD_CATCH_UP=off turns it off).
+_catch_up has the rules, ISABI_LEAD_CATCH_UP=off turns it off). Unattended, `drive --auto-drop` then gives that batch
+back to the line itself (abort) and leads the next one on main as it is now, twice in a row at most (until a batch
+ships or a person aborts), and never once a deploy of the batch was started (_give_back_moved;
+ISABI_DRIVE_MOVED_GIVE_BACK=off stops for a person as before).
 
 Commands
   python build/release_batch.py status [--json]
@@ -289,6 +292,10 @@ MAX_AUTO_DROPS_PER_BATCH = 6
 FLAKE_RERUNS_PER_BATCH = 1  # drive --auto-drop: a sync gate that fails in the step but passes alone is waited out this often
 MAIN_RED_FILE = "isabi-release-main-red.json"  # in this worktree's git dir: a shared check failed on main (_main_red_note)
 MAIN_RED_HOLD_MIN = 30      # a shared check failed on main itself: nothing is led for this long, unless a main moves
+MOVED_BACK_FILE = "isabi-release-moved-back.json"  # in this worktree's git dir: batches drive gave back for a moved main
+MOVED_BACK_MAX = 2          # drive --auto-drop gives back at most this many batches in a row because a main moved
+                            # (counted from 0 again only when a batch ships from that worktree, or a person aborts there)
+MOVED_BACK_ENV = "ISABI_DRIVE_MOVED_GIVE_BACK"  # "off": drive stops at a moved main as before, for a person to abort
 ALONE_HOLD_MIN = 240        # a change that failed with nothing to compare it with is held this long at most (_hold_order)
 STATES = ("waiting", "left_out", "shipped")
 STALE_AFTER_MIN = 180   # a waiting entry whose session gave no sign of life for this long is skipped, not shipped
@@ -4758,6 +4765,13 @@ def abort(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> None:
         print(f"This worktree and its isabi-app are still on {batch.get('branch')}: check out your own branch again.")
 
 
+def abort_by_hand(cwd: Path = ISABI_ROOT) -> None:
+    """`release_batch.py abort`: a person gives the batch up. A person has looked, so the batches drive gave back here
+    for a moved main (_moved_back_count) count from 0 again; drive's own aborts never clear that count."""
+    abort(cwd)
+    _write_local_json(cwd, MOVED_BACK_FILE, None)
+
+
 def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: str, app_branch: str = "", site_branch: str = "",
          gates: tuple[str, ...] | list[str] = (), version: str = "", wait_s: int = DEFAULT_WAIT_S, poll_s: int | None = None,
          quiet: bool = False, force: bool = False, max_changes: int | None = None,
@@ -7158,8 +7172,12 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     if not same:
         if st.get("lockId") == batch["lockId"] and st.get("done"):
             say("[lead] the batch changed since the last run here (a drop, or a commit on the batch branch): every step runs again.")
+        # A deploy command started under this same lock may have written before it failed (seeds and the schema come
+        # before its claim in the lock): that stays known through a drop, for drive (lost lock, _give_back_moved).
+        kept = ({"deployStarted": st["deployStarted"]}
+                if st.get("lockId") == batch["lockId"] and st.get("deployStarted") else {})
         st = {"lockId": batch["lockId"], "entries": ids, "heads": heads, "done": [], "secs": {},
-              "syncTiers": {}, "gateSecsTop": {}, "startedAt": RL._iso(RL._now())}
+              "syncTiers": {}, "gateSecsTop": {}, "startedAt": RL._iso(RL._now()), **kept}
     if from_step:
         first = LEAD_STEPS.index(from_step)
         prev_done = set(st.get("done") or [])
@@ -7561,7 +7579,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 return end("FAILED", (f"batch {name} stopped before {label}: {note}. The release lock is still this "
                                       f"worktree's ({left:.0f} min left). {moved[2]}"),
                            step=unit["step"], key=key, log=str(log), version=shell, entries=ids, culprit_id="",
-                           no_start=False, main_moved=True)
+                           no_start=False, main_moved=True, moved=note[:600])
             return end("FAILED", (f"batch {name} stopped at step {unit['step']}: {label} ({note}).{whose} The release lock is still "
                                   f"this worktree's ({left:.0f} min left). Fix it, or leave out the change that broke it "
                                   f'(python build/release_batch.py drop <entry> --reason "<gate>" --reset), then run lead again: '
@@ -8016,6 +8034,92 @@ def _main_red_note(cwd: Path, app: Path) -> str:
             f"{MAIN_RED_HOLD_MIN - age_min:.0f} min more (to try at once, delete {RL.git_dir(cwd) / MAIN_RED_FILE}).")
 
 
+def _moved_back_count(cwd: Path) -> int:
+    """How many batches in a row drive gave back from this worktree because a main moved under them
+    (_give_back_moved). 0 again only once a batch ships from here (drive clears the record) or a person runs abort
+    here: never by time, so a batch kept for a person stays kept however often the host starts drive again. A record
+    that cannot be read (a write cut off half way) counts as the limit: nothing is given back on a guess."""
+    rec = _local_json(cwd, MOVED_BACK_FILE)
+    if not rec:
+        return MOVED_BACK_MAX if (RL.git_dir(cwd) / MOVED_BACK_FILE).exists() else 0
+    try:
+        count = int(rec.get("count"))
+    except (TypeError, ValueError):
+        return MOVED_BACK_MAX
+    return count if count >= 0 else MOVED_BACK_MAX
+
+
+def _give_back_moved(cwd: Path, res: dict, *, say) -> tuple[bool, str]:
+    """drive --auto-drop, after lead stopped a batch before its deploy because a main moved under it (`main_moved`:
+    what main gained was not checks only, or it was isabi main, so lead's carry-on could not take it in). Running any
+    step again meets the same main, and lead's own advice is to abort and lead again: drive does that itself, and the
+    next batch is built on main as it is now. Returns (True, "") once the batch is back in the line and the lock is
+    free; otherwise (False, why or ""), and drive stops as before, the lock held, for a person.
+
+    Given back only when nothing of the batch can be live or on a main, each read here, never taken from lead's
+    message: lead stopped at the deploy step itself; the lock is still this batch's, held here, and records no deploy;
+    lead never started the deploy command for it (`deployStarted`: a deploy that failed may have uploaded first); and
+    no deploy or push is among its done steps. After a deploy lead says what to do instead, and that stays a person's.
+    All of it is read and done holding this worktree's lead claim (_lead_claim), so a lead started here by hand meanwhile
+    cannot start a deploy under it. At most MOVED_BACK_MAX batches in a row from this worktree (_moved_back_count, on
+    disk because the host starts drive again after a stop): a main that moves under every new batch means someone
+    pushes to main past the lock, and a person looks. The count is this driver's: each PC that drives counts its own."""
+    if (os.environ.get(MOVED_BACK_ENV) or "").strip().lower() in ("off", "0", "no", "false"):
+        return False, ""
+    try:
+        claim = _lead_claim(cwd)
+    except BatchError:
+        return False, ""   # a lead runs in this worktree right now: it is not drive's to give anything back
+    try:
+        return _give_back_moved_claimed(cwd, res, say=say)
+    finally:
+        try:
+            claim.unlink()
+        except OSError:
+            pass
+
+
+def _give_back_moved_claimed(cwd: Path, res: dict, *, say) -> tuple[bool, str]:
+    """_give_back_moved, with this worktree's lead claim held."""
+    batch = _local_json(cwd, BATCH_FILE)
+    lock_id = str(batch.get("lockId") or "")
+    if not res.get("main_moved") or str(res.get("key") or "") != "deploy" or not lock_id:
+        return False, ""
+    st = _local_json(cwd, LEAD_FILE)
+    if st.get("lockId") != lock_id or set(st.get("done") or []) & {"deploy", "push:app", "push:site", "done"}:
+        return False, ""
+    if st.get("deployStarted"):
+        return False, ("drive gives back no batch whose deploy command was started (it may have uploaded before it "
+                       "failed): check live against main (release_lock.py status) before giving it back by hand.")
+    try:
+        lock_sha, lock = RL.read_remote_lock(cwd)
+    except RL.LockError:
+        return False, ""
+    if not lock_sha or lock.get("lockId") != lock_id or not RL.held_by_me(lock, cwd) or RL.last_deploy(lock):
+        return False, ""
+    count = _moved_back_count(cwd)
+    if count >= MOVED_BACK_MAX:
+        return False, (f"drive gave back {count} batch{'es' if count != 1 else ''} in a row already because a main "
+                       "moved under them, so it keeps this one for a person: something keeps pushing to main past the "
+                       "release lock (python build/release_batch.py abort gives it back).")
+    name = f"v{batch['shell']}" if batch.get("shell") else "(no shell change)"
+    ids = [str(e.get("id")) for e in batch.get("entries") or []]
+    moved = str(res.get("moved") or "a main moved while it was led").strip()
+    # Counted first: a give-back cut off half way still counts towards the limit.
+    _write_local_json(cwd, MOVED_BACK_FILE, {"count": count + 1, "at": RL._iso(RL._now()), "lockId": lock_id,
+                                             "of": name, "ids": ids, "why": moved[:400]})
+    try:
+        abort(cwd, quiet=True)
+    except (BatchError, RL.LockError) as exc:
+        return False, f"drive could not give it back to the line ({str(exc).splitlines()[0][:200]})."
+    _write_local_json(cwd, LEAD_FILE, None)
+    _log_event("given_back", batch, key="deploy", ids=ids, note=moved[:400])
+    say(f"[drive] batch {name} stopped before its deploy: {moved}. Nothing of it is live or on a main, so it went back "
+        f"to the line ({', '.join(ids)} keep their places; nobody was left out) and the release lock is free: leading "
+        f"the next batch on main as it is now ({count + 1} of {MOVED_BACK_MAX} in a row at most)")
+    return True, ""
+
+
 def _auto_recover(cwd: Path, app: Path, res: dict, *, retries: int, say, quiet: bool) -> tuple[str, str] | None:
     """drive --auto-drop, after a batch stopped before its deploy. Returns ("again", "") = something was done, lead
     the batch again; ("stop", why) = stop driving; None = nothing safe to do here (drive reports what lead said).
@@ -8237,7 +8341,8 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
     """Lead batch after batch until the line is empty: the lock never sits free while changes wait. One driver session
     per line is enough; any other session still leads when its own turn comes (the lock decides). With `auto_drop=True`,
     a failure before the deploy leaves out only the change shown to cause it, and nobody when none is (_auto_recover),
-    and drive carries on. Returns:
+    and drive carries on; a batch that lead stopped before its deploy because a main moved under it goes back to the
+    line whole and the next batch is led, MOVED_BACK_MAX in a row at most (_give_back_moved). Returns:
     EMPTY    nothing is waiting any more
     HELD     only held changes wait (_hold_order): nothing to lead until another change joins or a hold runs out.
              Not a failure, but the command ends non-zero like one, so a host that restarts drive waits its usual
@@ -8435,6 +8540,7 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             nothing = 0
             auto_drops = 0
             post_commit_reruns = 0
+            _write_local_json(cwd, MOVED_BACK_FILE, None)   # a batch shipped: give-backs for a moved main count from 0
             shipped.append(res)
             if batches and len(shipped) >= batches:
                 return "DONE", f"{tally()}; stopped after {batches} as asked."
@@ -8454,6 +8560,14 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             _sleep(max(0, poll_s))
         else:
             step = str(res.get("step") or "")
+            moved_note = ""
+            if auto_drop and state == "FAILED" and res.get("main_moved"):
+                # Ahead of the run-on below: a main that moved stays moved, so running the deploy again only meets it
+                # again. Nothing of the batch live: it goes back to the line and the next one is led (_give_back_moved).
+                gave, moved_note = _give_back_moved(cwd, res, say=say)
+                if gave:
+                    post_commit_reruns = auto_drops = 0
+                    continue
             if state != "SHIPPED" and step not in POST_COMMIT_STEPS:
                 post_commit_reruns = 0
             if (auto_drop and state == "FAILED" and step in POST_COMMIT_STEPS and not res.get("no_start")
@@ -8488,6 +8602,8 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
             if capped is not None:
                 new_msg, n_sub = re.subn(r"\(\d+ min left\)", f"({capped} min left; capped by drive)", msg, count=1)
                 msg = new_msg if n_sub else f"{msg} (lock TTL capped to {capped} min)"
+            if moved_note:
+                msg = f"{msg} {moved_note}"
             return "FAILED", f"{msg} {tally()}."
 
 
@@ -9031,7 +9147,8 @@ def main(argv: list[str] | None = None) -> int:
     dv.add_argument("--auto-drop", action="store_true",
                     help="on a failure before the deploy, find the change that causes it and leave only that one out, then "
                          "keep driving: a failure is first seen twice, changes are set aside quietly to narrow it down, "
-                         "and a check that fails on main itself leaves nobody out")
+                         "and a check that fails on main itself leaves nobody out; a batch stopped before its deploy "
+                         f"because a main moved goes back to the line whole ({MOVED_BACK_MAX} in a row at most)")
     dv.add_argument("--flush-window", action="store_true", help="include windowed polish entries outside Asia/Beirut windows")
     dv.add_argument("--full-gates", action="store_true", help="force full 145-gate + desktop/mobile main suite even on scoped diffs")
     _add_scoped_first_args(dv, drive_default=True)
@@ -9122,7 +9239,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "done":
             done(cwd)
         elif args.cmd == "abort":
-            abort(cwd)
+            abort_by_hand(cwd)
         elif args.cmd == "lead":
             state, msg = lead(cwd, holder=args.holder, version=args.version, max_changes=args.max_changes,
                               from_step=args.from_step, retries=args.retries, flush_window=args.flush_window,
