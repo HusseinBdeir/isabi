@@ -774,7 +774,8 @@ def main() -> int:
                         and wt_before == wt_after
                         and refs_before_site == refs_after_site
                         and refs_before_app == refs_after_app
-                        and (not pf_store.exists() or not any(pf_store.iterdir())),
+                        # the host preflight throttle keeps its (empty) slots folder in the store: no file may be left
+                        and (not pf_store.exists() or not any(p.is_file() for p in pf_store.rglob("*"))),
                         f"preflight CLASH via WSL2 creates 0 NTFS worktrees, 0 stray refs, and cleans claim ({st_cl}: {msg_cl[:60]})",
                     )
 
