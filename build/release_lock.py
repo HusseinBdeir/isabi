@@ -819,6 +819,9 @@ TOOLS_MAX_COMMITS = 20                           # more commits than this on mai
 TOOLS_MAX_PATHS = 60                             # ...or more files changed by them
 TOOLS_CARRY_V = 1
 _TOOLS_PATH_RE = re.compile(r"^build/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+_APP_GATE_SCRIPT_RE = re.compile(r"^build/(?:[A-Za-z0-9_-]+/)*(?:verify|audit|check)_[A-Za-z0-9_.-]+\.(?:mjs|cjs|js|py)$")
+_APP_CHECK_HELPER_RE = re.compile(r"^build/_[A-Za-z0-9_.-]+\.(?:mjs|cjs|js)$")
+_APP_TOOL_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]{4,}")
 _TOOLS_BLOB_MODES = ("100644", "100755")
 _WINDOWS_DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))})
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
@@ -836,6 +839,155 @@ def is_tools_path(path: str) -> bool:
     # A name Windows cannot check out (it ends in a dot, or is a device name whatever its extension) would stop the
     # next batch at its checkout once it is on main: not a file this rule lets through.
     return not any(seg.endswith(".") or seg.split(".", 1)[0].lower() in _WINDOWS_DEVICE_NAMES for seg in path.split("/"))
+
+
+def is_app_check_path(path: str) -> bool:
+    """A check script or check JS helper under isabi-app's build/ folder, by its name."""
+    if not path or path != path.strip() or "\\" in path or ".." in path.split("/"):
+        return False
+    if not (_APP_GATE_SCRIPT_RE.match(path) or _APP_CHECK_HELPER_RE.match(path)):
+        return False
+    return not any(seg.endswith(".") or seg.split(".", 1)[0].lower() in _WINDOWS_DEVICE_NAMES for seg in path.split("/"))
+
+
+def extract_app_tool_tokens(raw: bytes) -> set[str]:
+    """Linear O(N) identifier/filename token extraction from a non-check tool file."""
+    return {m for m in _APP_TOOL_TOKEN_RE.findall(raw.decode("utf-8", errors="surrogateescape")) if "_" in m}
+
+
+def _app_used_by_tools(cwd: Path, rev: str, paths: list[str], *, batch_tool_tokens: dict | None = None) -> str:
+    """Empty string when no non-check file in `rev` (or `batch_tool_tokens`) names any of `paths`."""
+    for path in paths:
+        stem = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        if len(stem) < 4:   # noqa: PLR2004
+            return f"{path} has too short a name to tell who uses it"
+        r = _git(["grep", "-l", "-z", "-I", "-F", "-e", stem, rev, "--", "build", "*.py", "*.mjs", "*.cjs"],
+                 cwd, check=False, timeout=300)
+        if r.returncode not in (0, 1):
+            return f"who uses {path} could not be read"
+        for hit in r.stdout.split("\0"):
+            name = hit.partition(":")[2] if hit.startswith(rev + ":") else hit
+            if name and name != path and not is_app_check_path(name):
+                return f"{path} is named by {name}, which is not a check"
+        if batch_tool_tokens:
+            for t_file, t_list in sorted(batch_tool_tokens.items()):
+                if t_file and t_file != path and not is_app_check_path(t_file) and any(stem in tok for tok in t_list):
+                    return f"{path} is named by {t_file}, which is not a check"
+    return ""
+
+
+def app_checks_only_plan(
+    cwd: Path,
+    head: str,
+    tip: str,
+    *,
+    batch_paths=None,
+    batch_tool_tokens: dict | None = None,
+    max_commits: int | None = None,
+    max_paths: int | None = None,
+) -> tuple[dict | None, str]:
+    """What it takes for `head` to hold `tip` (isabi-app main as it is now): (plan, "") when every commit `head` lacks
+    is a plain commit that changes checks or check JS helpers under build/ only, none referenced by a non-check tool,
+    and none changed by the batch; (None, why) otherwise. Reads only; never raises."""
+    eff_max_commits = TOOLS_MAX_COMMITS if max_commits is None else max_commits
+    eff_max_paths = TOOLS_MAX_PATHS if max_paths is None else max_paths
+    try:
+        if not _FULL_SHA_RE.match(str(head or "")) or not _FULL_SHA_RE.match(str(tip or "")):
+            return None, "the commits to compare could not be read"
+        bases = _git(["merge-base", "--all", head, tip], cwd, check=False).stdout.split()
+        if len(bases) != 1 or not _FULL_SHA_RE.match(bases[0]):
+            return None, "isabi-app main and the batch do not share one common commit"
+        base = bases[0]
+        if batch_paths is not None and base != head:
+            return None, "the push is not built on the main the batch being led was built on"
+        r = _git(["rev-list", f"{head}..{tip}"], cwd, check=False)
+        commits = r.stdout.split() if r.returncode == 0 else []
+        if not commits or any(not _FULL_SHA_RE.match(c) for c in commits):
+            return None, "the commits isabi-app main gained could not be read"
+        shown = ", ".join(c[:7] for c in commits[:4]) + (", ..." if len(commits) > 4 else "")   # noqa: PLR2004
+        if len(commits) > eff_max_commits:
+            return None, f"isabi-app main gained {len(commits)} commits ({shown}): more than {eff_max_commits}"
+        r = _git(["rev-list", "--min-parents=2", f"{head}..{tip}"], cwd, check=False)
+        if r.returncode != 0 or r.stdout.strip():
+            return None, f"isabi-app main gained a merge commit ({shown}): only plain commits of checks are carried"
+        r = _git(["log", "--format=", "--name-only", "--no-renames", "-z", f"{head}..{tip}"], cwd, check=False)
+        if r.returncode != 0:
+            return None, "the files isabi-app main's new commits changed could not be read"
+        touched = sorted({p.strip("\n") for p in r.stdout.split("\0") if p.strip("\n")})
+        if not touched:
+            return None, f"isabi-app main gained {len(commits)} commit(s) ({shown}) that name no file"
+        other = [p for p in touched if not is_app_check_path(p)]
+        if other:
+            return None, (f"isabi-app main gained {len(commits)} commit(s) ({shown}) that change more than checks: "
+                          f"{', '.join(other[:4])}{', ...' if len(other) > 4 else ''}")   # noqa: PLR2004
+        if len(touched) > eff_max_paths:
+            return None, f"isabi-app main's new commits ({shown}) change {len(touched)} files: more than {eff_max_paths}"
+        theirs = None if batch_paths is None else {str(p) for p in batch_paths}
+        if theirs is not None:
+            clash = sorted(set(touched) & theirs)
+            if clash:
+                return None, f"isabi-app main and this batch both changed {clash[0]}"
+        used = _app_used_by_tools(
+            cwd,
+            base if batch_paths is not None else head,
+            touched,
+            batch_tool_tokens=batch_tool_tokens if batch_paths is not None else None,
+        )
+        if used:
+            return None, f"isabi-app main gained {len(commits)} commit(s) ({shown}) that change more than checks: {used}"
+        if theirs is None:
+            for tp in touched:
+                tb, th = _tree_entry(cwd, base, tp), _tree_entry(cwd, head, tp)
+                if tb is None or th is None:
+                    return None, f"{tp} could not be read in isabi-app"
+                if th != tb:
+                    return None, f"isabi-app main and this batch both changed {tp}"
+        r = _git(["diff-tree", "-r", "--no-renames", "--name-status", "-z", base, tip], cwd, check=False)
+        if r.returncode != 0:
+            return None, "isabi-app main could not be compared with the commit the batch was built on"
+        fields = [f for f in r.stdout.split("\0") if f]
+        if len(fields) % 2:
+            return None, "isabi-app main's changes could not be read"
+        changes: list[dict] = []
+        for status, path in zip(fields[0::2], fields[1::2]):
+            if status not in ("A", "M", "D") or path not in touched:
+                return None, f"isabi-app main changed {path} in a way that is not carried ({status})"
+            at_base, at_tip = _tree_entry(cwd, base, path), _tree_entry(cwd, tip, path)
+            if at_base is None or at_tip is None:
+                return None, f"{path} could not be read in isabi-app"
+            if theirs is not None:
+                both = path in theirs
+            else:
+                at_head = _tree_entry(cwd, head, path)
+                if at_head is None:
+                    return None, f"{path} could not be read in isabi-app"
+                both = at_head != at_base
+            if both:
+                return None, f"isabi-app main and this batch both changed {path}"
+            if status == "D":
+                if at_tip != ("", "", ""):
+                    return None, f"{path} could not be read in isabi-app"
+                changes.append({"path": path, "mode": "", "oid": ""})
+                continue
+            if at_tip[1] != "blob" or at_tip[0] not in _TOOLS_BLOB_MODES:
+                return None, f"{path} on isabi-app main is not a plain file"
+            changes.append({"path": path, "mode": at_tip[0], "oid": at_tip[2]})
+        if not changes:
+            return None, f"isabi-app main gained {len(commits)} commit(s) ({shown}) and holds the same files as before them"
+        r = _git(["ls-tree", "-r", "--name-only", "-z", head, "--", "build"], cwd, check=False)
+        if r.returncode != 0:
+            return None, "the build/ folder of the batch could not be read"
+        by_fold: dict[str, set[str]] = {}
+        for known in ([p for p in r.stdout.split("\0") if p] + sorted(theirs or ()) + sorted(touched)
+                      + [c["path"] for c in changes if c["oid"]]):
+            by_fold.setdefault(known.casefold(), set()).add(known)
+        for c in changes:
+            twins = by_fold.get(c["path"].casefold(), set()) - {c["path"]}
+            if c["oid"] and twins:
+                return None, f"{c['path']} on isabi-app main differs only in the case of its name from {sorted(twins)[0]}"
+        return {"kind": "app", "base": base, "head": head, "tip": tip, "commits": commits, "changes": changes}, ""
+    except LockError as exc:
+        return None, f"isabi-app main could not be compared with the batch ({str(exc).splitlines()[0][:160]})"
 
 
 def _tree_entry(cwd: Path, rev: str, path: str) -> tuple[str, str, str] | None:
@@ -1985,23 +2137,51 @@ def push_guard_decision(info: dict, top: Path, *, env: dict | None = None, host:
     return False, ""
 
 
+def _detect_push_guard_repo_kind(top: Path) -> str:
+    """'site' for an isabi checkout, 'app' for an isabi-app checkout, else ''."""
+    top = Path(top)
+    if (top / "build" / "release_lock.py").is_file():
+        return "site"
+    if (top / "sw.js").is_file() and (top / "js" / "app.js").is_file() and not (top / "app" / "sw.js").is_file():
+        return "app"
+    return ""
+
+
 def push_guard_tools_only(info: dict, top: Path, stdin_text: str, *, env: dict | None = None) -> tuple[bool, str]:
-    """(may push, why or why not) for a push to isabi main from someone else's checkout while a batch is led: yes when
-    the leader says it carries release tools (`carry` in the lock) and everything this push adds to the main the batch
-    was built on is plain commits of files under build/ that the batch itself did not change (tools_only_plan). A
-    "no" with a reason is added to the refusal; a "no" without one means the rule does not apply here at all."""
+    """(may push, why or why not) for a push to isabi or isabi-app main from someone else's checkout while a batch is
+    led: yes when the leader says it carries tools/checks (`carry` in the lock) and everything this push adds to the
+    main the batch was built on is plain commits of carried files under build/ that the batch itself did not change.
+    A "no" with a reason is added to the refusal; a "no" without one means the rule does not apply here at all."""
     if not tools_carry_on(env):
         return False, ""
     carry = info.get("carry")
     if not isinstance(carry, dict) or carry.get("v") != TOOLS_CARRY_V:
         return False, ""
-    base = str(carry.get("siteBase") or "")
-    paths = carry.get("sitePaths")
-    if not _FULL_SHA_RE.match(base) or not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
-        return False, ""
     top = Path(top)
-    if not (top / "build" / "release_lock.py").is_file():
-        return False, ""    # isabi-app, or not an isabi checkout: only isabi's build/ is carried
+    repo_kind = _detect_push_guard_repo_kind(top)
+    if not repo_kind:
+        return False, ""
+    if repo_kind == "site":
+        base = str(carry.get("siteBase") or "")
+        paths = carry.get("sitePaths")
+        if not _FULL_SHA_RE.match(base) or not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+            return False, ""
+        tool_tokens = None
+    else:
+        base = str(carry.get("appBase") or "")
+        paths = carry.get("appPaths")
+        tool_tokens = carry.get("appToolTokens")
+        if (
+            not _FULL_SHA_RE.match(base)
+            or not isinstance(paths, list)
+            or any(not isinstance(p, str) for p in paths)
+            or not isinstance(tool_tokens, dict)
+            or any(
+                not isinstance(k, str) or not isinstance(v, list) or any(not isinstance(s, str) for s in v)
+                for k, v in tool_tokens.items()
+            )
+        ):
+            return False, ""
     try:
         if _git(["cat-file", "-e", f"{base}^{{commit}}"], top, check=False, timeout=15).returncode != 0:
             return False, ""
@@ -2022,25 +2202,40 @@ def push_guard_tools_only(info: dict, top: Path, stdin_text: str, *, env: dict |
                 return False, "the push does not contain what main holds now (a forced push)"
         except LockError as exc:
             return False, str(exc).splitlines()[0][:200]
-        plan, why = tools_only_plan(top, base, local_sha, batch_paths=paths)
-        if plan is None:
-            return False, why
-        found = (f"it adds release tools only ({len(plan['commits'])} commit(s), {len(plan['changes'])} file(s) under "
-                 "build/, none changed by the batch being led): the leader merges them at its own push")
+        if repo_kind == "site":
+            plan, why = tools_only_plan(top, base, local_sha, batch_paths=paths)
+            if plan is None:
+                return False, why
+            found = (f"it adds release tools only ({len(plan['commits'])} commit(s), {len(plan['changes'])} file(s) under "
+                     "build/, none changed by the batch being led): the leader merges them at its own push")
+        else:
+            plan, why = app_checks_only_plan(
+                top, base, local_sha, batch_paths=paths, batch_tool_tokens=tool_tokens
+            )
+            if plan is None:
+                return False, why
+            found = (f"it adds checks only ({len(plan['commits'])} commit(s), {len(plan['changes'])} file(s) under "
+                     "build/, none changed by the batch being led): the leader merges them into the batch")
     return bool(found), found
 
 
-def _push_guard_refusal(info: dict, tools_why: str = "") -> str:
+def _push_guard_refusal(info: dict, tools_why: str = "", *, repo_kind: str = "site") -> str:
     lines = [
         f"isabi push guard: not pushing to main. The release lock is {describe(info)}.",
         "  A release is between its checks and its own push to main: a commit that lands on main now makes that push",
         "  fail, and the release runs every check again (v19.6.552, 8 Dec 2026).",
     ]
     if tools_why:
-        lines += [
-            "  Commits that change release tools under build/ of isabi and nothing else do go through while a batch is",
-            f"  led; this push does not count as one: {tools_why}.",
-        ]
+        if repo_kind == "app":
+            lines += [
+                "  Commits that change checks under build/ of isabi-app and nothing else do go through while a batch is",
+                f"  led; this push does not count as one: {tools_why}.",
+            ]
+        else:
+            lines += [
+                "  Commits that change release tools under build/ of isabi and nothing else do go through while a batch is",
+                f"  led; this push does not count as one: {tools_why}.",
+            ]
     lines += [
         "  To ship a change, join the line: python build/release_batch.py ship ...",
         "  To push by hand, wait for the release (python build/release_lock.py status), or take the lock first",
@@ -2085,7 +2280,7 @@ def cmd_push_guard(remote: str, url: str, stdin_text: str, *, read_lock=None) ->
         if tools_ok:
             print(f"isabi push guard: the release lock is held, and {tools_why}: push allowed.", file=sys.stderr)
             return 0
-        print(_push_guard_refusal(info, tools_why), file=sys.stderr)
+        print(_push_guard_refusal(info, tools_why, repo_kind=_detect_push_guard_repo_kind(top)), file=sys.stderr)
         return PUSH_GUARD_REFUSE_RC
     except Exception as exc:  # noqa: BLE001  the guard never stops a push by accident
         print(f"isabi push guard: skipped ({type(exc).__name__}: {str(exc)[:200]}); push allowed.", file=sys.stderr)

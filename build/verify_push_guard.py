@@ -659,10 +659,189 @@ def main() -> int:
             srv.shutdown()
 
         tools_cases(tmp)
+        app_tools_cases(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nverify_push_guard: {PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
+
+
+def app_tools_cases(tmp: Path) -> None:  # noqa: PLR0915
+    """16: isabi-app checks & check JS helpers pushed to isabi-app main while a batch is led."""
+    ZERO = "0" * 40
+    remote = tmp / "app-tools-remote.git"
+    git(["init", "-q", "--bare", "-b", "main", str(remote)], tmp)
+    seed = tmp / "app-tools" / "seed" / "isabi-app"
+    seed.mkdir(parents=True)
+    git(["init", "-q", "-b", "main"], seed)
+    git(["config", "core.autocrlf", "false"], seed)
+    git(["remote", "add", "origin", str(remote)], seed)
+    for rel, body in (
+        ("sw.js", "// sw\n"),
+        ("js/app.js", "// app\n"),
+        ("server.py", "# server\n"),
+        ("build/i18n_dict.json", "{}\n"),
+        ("build/pack_tool.py", "import verify_used\n"),
+        ("build/verify_x.mjs", "// x\n"),
+        ("build/verify_used.mjs", "// used\n"),
+        ("build/_browser_slot.mjs", "// slot\n"),
+        ("build/_helper.py", "# py helper\n"),
+    ):
+        (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+        (seed / rel).write_bytes(body.encode("utf-8"))
+    git(["add", "-A"], seed)
+    git(["-c", "core.hooksPath=", "commit", "-q", "--no-verify", "-m", "seed"], seed)
+    git(["-c", "core.hooksPath=", "push", "-q", "--no-verify", "origin", "main"], seed)
+    base = git(["rev-parse", "HEAD"], seed).stdout.strip()
+
+    P = tmp / "app-tools" / "pusher" / "isabi-app"
+    P.parent.mkdir(parents=True, exist_ok=True)
+    git(["clone", "-q", "-c", "core.autocrlf=false", str(remote), str(P)], tmp)
+
+    def commit(files: dict, msg: str = "checks") -> str:
+        for rel, body in files.items():
+            if body is None:
+                git(["rm", "-q", "--", rel], P)
+            else:
+                (P / rel).parent.mkdir(parents=True, exist_ok=True)
+                (P / rel).write_bytes(body.encode("utf-8"))
+        git(["add", "-A"], P)
+        git(["-c", "core.hooksPath=", "commit", "-q", "--no-verify", "-m", msg], P)
+        return git(["rev-parse", "HEAD"], P).stdout.strip()
+
+    def fresh(at: str = "") -> None:
+        git(["checkout", "-q", "-B", "work", at or base], P)
+        git(["clean", "-q", "-fdx"], P)
+
+    def line(local: str, remote_sha: str = "") -> str:
+        return f"refs/heads/work {local} refs/heads/main {remote_sha or base}\n"
+
+    def carry(paths: list | None = None, tokens: dict | None = None, **more) -> dict:
+        return {"v": RL.TOOLS_CARRY_V, "appBase": base, "appPaths": paths or [], "appToolTokens": tokens or {}, **more}
+
+    lid = "a" * 32
+
+    def info(c: dict | None) -> dict:
+        d = held(lid, worktree=str(tmp / "app-tools" / "leader" / "isabi"), pc="another-pc")
+        if c is not None:
+            d["carry"] = c
+        return d
+
+    check(
+        all(RL.is_app_check_path(p) for p in (
+            "build/verify_x.mjs", "build/sub/check_y.py", "build/audit_i18n.py",
+            "build/_browser_slot.mjs", "build/_gate_scope.mjs",
+        ))
+        and not any(RL.is_app_check_path(p) for p in (
+            "server.py", "build/i18n_dict.json", "build/i18n_engine.js", "build/pack_seed_parts.py",
+            "build/_helper.py", "build/release_batch.py", "js/app.js", "sw.js",
+            "build/../js/verify_x.mjs", "build\\verify_x.py", "build/verify_x.mjs.", "build/con.py",
+        )),
+        "16 isabi-app checks and JS check helpers by name (never server.py, i18n, seed packers, or Python helpers)",
+    )
+
+    fresh()
+    t1 = commit({"build/verify_x.mjs": "// x2\n", "build/_gate_scope.mjs": "// scope\n", "build/sub/check_z.py": "# z\n"})
+    c_ok = carry(["build/i18n_dict.json", "build/verify_other.mjs"])
+    ok, why = RL.push_guard_tools_only(info(c_ok), P, line(t1))
+    check(ok and "checks only" in why and "1 commit(s), 3 file(s)" in why,
+          "16 isabi-app checks + check JS helpers pass push-guard even when batch touched build/i18n_dict.json", why)
+    rc, err, _ = guard(P, line(t1), info(c_ok))
+    check(rc == 0 and "checks only" in err and "push allowed" in err,
+          "16 and cmd_push_guard says so and lets the push through", err[:300])
+    rc, _, _ = guard(P, line(t1), info(carry()), env={RL.TOOLS_CARRY_ENV: "off"})
+    check(rc == RL.PUSH_GUARD_REFUSE_RC, f"16 {RL.TOOLS_CARRY_ENV}=off: refused")
+    for bad, lbl in (
+        ({"v": 1, "siteBase": base, "sitePaths": []}, "site fields only"),
+        ({"v": 1, "appBase": base, "appPaths": []}, "missing appToolTokens"),
+        ({"v": 1, "appBase": base, "appPaths": [], "appToolTokens": {"a.py": "bad"}}, "bad appToolTokens"),
+        (carry(appBase="1" * 40), "unknown appBase"),
+    ):
+        ok, why = RL.push_guard_tools_only(info(bad), P, line(t1))
+        check(not ok and why == "", f"16 invalid app carry ({lbl}): rule does not apply", why)
+
+    t2 = commit({"build/verify_x.mjs": None, "build/_browser_slot.mjs": "// slot 2\n"}, "more checks")
+    ok, why = RL.push_guard_tools_only(info(c_ok), P, line(t2, t1))
+    check(ok and "2 commit(s)" in why, "16 chained isabi-app check push passes against appBase", why)
+
+    rc, err, _ = guard(P, line(t2, t1), info(carry(["build/_browser_slot.mjs"])))
+    check(rc == RL.PUSH_GUARD_REFUSE_RC and "both changed build/_browser_slot.mjs" in err and "isabi-app" in err,
+          "16 overlap with batch appPaths is refused naming isabi-app", err[:400])
+
+    fresh()
+    u1 = commit({"build/verify_used.mjs": "// used 2\n"})
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(u1))
+    check(not ok and "verify_used.mjs is named by build/pack_tool.py" in why,
+          "16 check named by a non-check tool at appBase: refused", why)
+
+    fresh()
+    u2 = commit({"build/verify_batch_ref.mjs": "// batch ref\n"})
+    ok, why = RL.push_guard_tools_only(info(carry([], {"build/new_tool.py": ["verify_batch_ref"]})), P, line(u2))
+    check(not ok and "verify_batch_ref.mjs is named by build/new_tool.py" in why,
+          "16 check newly named by a batch tool in appToolTokens: refused", why)
+
+    for rel, body, lbl in (
+        ("server.py", "# server 2\n", "server.py"),
+        ("build/i18n_dict.json", '{"k": 1}\n', "build/i18n_dict.json"),
+        ("build/pack_seed_parts.py", "# packer\n", "build/pack_seed_parts.py"),
+        ("build/_helper.py", "# py helper 2\n", "build/_helper.py"),
+        ("build/release_batch.py", "# not an app check\n", "build/release_batch.py"),
+        ("js/app.js", "// app 2\n", "js/app.js"),
+    ):
+        fresh()
+        b_sha = commit({rel: body})
+        ok, why = RL.push_guard_tools_only(info(carry()), P, line(b_sha))
+        check(not ok and rel in why and "change more than checks" in why, f"16 {lbl}: refused", why)
+
+    fresh()
+    commit({"js/app.js": "// temp\n"}, "temp")
+    rev_sha = commit({"js/app.js": "// app\n", "build/verify_x.mjs": "// x3\n"}, "revert")
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(rev_sha))
+    check(not ok and "js/app.js" in why, "16 touch-and-revert of js/app.js: refused", why)
+
+    fresh()
+    commit({"build/verify_side.mjs": "// s\n"}, "side")
+    side = git(["rev-parse", "HEAD"], P).stdout.strip()
+    fresh()
+    commit({"build/verify_t.mjs": "// t\n"}, "t")
+    git(["-c", "core.hooksPath=", "merge", "-q", "--no-ff", "--no-edit", side], P)
+    m_sha = git(["rev-parse", "HEAD"], P).stdout.strip()
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(m_sha))
+    check(not ok and "merge commit" in why, "16 merge commit in isabi-app: refused", why)
+
+    fresh()
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(P), input=b"../js/app.js", capture_output=True,
+                          check=True).stdout.decode().strip()
+    git(["update-index", "--add", "--cacheinfo", f"120000,{blob},build/verify_link.mjs"], P)
+    git(["-c", "core.hooksPath=", "commit", "-q", "--no-verify", "-m", "link"], P)
+    l_sha = git(["rev-parse", "HEAD"], P).stdout.strip()
+    git(["reset", "-q", "--hard", "HEAD"], P)
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(l_sha))
+    check(not ok and "not a plain file" in why, "16 symlink in isabi-app: refused", why)
+
+    fresh()
+    blob_c = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(P), input=b"// twin\n",
+                            capture_output=True, check=True).stdout.decode().strip()
+    git(["update-index", "--add", "--cacheinfo", f"100644,{blob_c},build/verify_X.mjs"], P)
+    git(["-c", "core.hooksPath=", "commit", "-q", "--no-verify", "-m", "case twin"], P)
+    k_sha = git(["rev-parse", "HEAD"], P).stdout.strip()
+    git(["reset", "-q", "--hard", base], P)
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(k_sha))
+    check(not ok and "differs only in the case of its name from build/verify_x.mjs" in why,
+          "16 Windows case-only twin in isabi-app: refused", why)
+
+    ok, why = RL.push_guard_tools_only(info(carry()), P, f"refs/heads/work {ZERO} refs/heads/main {base}\n")
+    check(not ok and "deletes main" in why, "16 delete main in isabi-app: refused", why)
+    ok, why = RL.push_guard_tools_only(info(carry()), P, line(t1, t2))
+    check(not ok and "forced push" in why, "16 forced push in isabi-app: refused", why)
+    fresh()
+    saved_n = RL.TOOLS_MAX_COMMITS
+    RL.TOOLS_MAX_COMMITS = 1
+    try:
+        ok, why = RL.push_guard_tools_only(info(carry()), P, line(t2, t1))
+    finally:
+        RL.TOOLS_MAX_COMMITS = saved_n
+    check(not ok and "more than 1" in why, "16 > TOOLS_MAX_COMMITS in isabi-app: refused", why)
 
 
 if __name__ == "__main__":
