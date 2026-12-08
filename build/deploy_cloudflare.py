@@ -35,6 +35,7 @@ import pathlib
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 BUILD_DIR = pathlib.Path(__file__).resolve().parent
 if str(BUILD_DIR) not in sys.path:
@@ -169,6 +172,81 @@ WRANGLER_TRANSIENT_RE = re.compile(
 )
 WRANGLER_RETRY_DELAYS_S: tuple[float, ...] = (10.0, 30.0, 60.0)
 WRANGLER_RETRY_BUDGET_S: float = 1500.0
+WRANGLER_CALL_TIMEOUT_ENV = "ISABI_WRANGLER_CALL_TIMEOUT_S"
+WRANGLER_CALL_TIMEOUT_S: float = 420.0
+
+
+def wrangler_call_timeout_s() -> float:
+    """Per-call timeout (s) for a single wrangler process so a hung upload never stalls the deploy step."""
+    raw = str(os.environ.get(WRANGLER_CALL_TIMEOUT_ENV, "")).strip()
+    if not raw:
+        return WRANGLER_CALL_TIMEOUT_S
+    try:
+        return max(1.0, min(1800.0, float(raw)))
+    except ValueError:
+        return WRANGLER_CALL_TIMEOUT_S
+
+
+def _kill_proc_tree(proc: subprocess.Popen) -> None:
+    """Terminate a timed-out subprocess and any child processes (node/wrangler/msedge) cleanly."""
+    try:
+        if os.name == "nt":
+            _ORIG_SUBPROCESS_RUN(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=20, check=False)
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _run_bounded_cmd(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict | None,
+    timeout_s: float | None,
+    input_text: str | None = None,
+    capture_output: bool = True,
+) -> subprocess.CompletedProcess:
+    """Run a command with child-tree kill on timeout; preserves monkeypatched subprocess.run for offline gates."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        kw: dict = {
+            "cwd": cwd,
+            "env": env,
+            "stdin": None if input_text is not None else subprocess.DEVNULL,
+            "timeout": timeout_s,
+            "check": False,
+        }
+        if input_text is not None:
+            kw["input"] = input_text
+        if capture_output:
+            kw.update({"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"})
+        return subprocess.run(cmd, **kw)
+    popen_kw: dict = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+    }
+    if os.name != "nt":
+        popen_kw["start_new_session"] = True
+    if capture_output:
+        popen_kw.update({"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True, "encoding": "utf-8", "errors": "replace"})
+    proc = subprocess.Popen(cmd, **popen_kw)
+    try:
+        out, err = proc.communicate(input=input_text, timeout=timeout_s)
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    except subprocess.TimeoutExpired as exc:
+        _kill_proc_tree(proc)
+        out_drain, err_drain = exc.output, exc.stderr
+        try:
+            out_drain, err_drain = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+        raise subprocess.TimeoutExpired(cmd, timeout_s or 0, output=out_drain, stderr=err_drain) from None
 
 
 def wrangler_retry_budget_s() -> float:
@@ -247,18 +325,22 @@ def wrangler_failure_reason(r, limit: int = 160) -> str:
 
 
 def _run_wrangler_once(cmd: list[str], env: dict, input_text: str | None):
-    return subprocess.run(
-        cmd,
-        cwd=str(ISABI_ROOT),
-        env=env,
-        input=input_text,
-        stdin=None if input_text is not None else subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    timeout_s = wrangler_call_timeout_s()
+    try:
+        return _run_bounded_cmd(
+            cmd,
+            cwd=str(ISABI_ROOT),
+            env=env,
+            timeout_s=timeout_s,
+            input_text=input_text,
+            capture_output=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = exc.output.decode("utf-8", errors="replace") if isinstance(exc.output, bytes) else str(exc.output or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
+        note = f"ERROR: wrangler command timed out after {timeout_s:.0f}s"
+        err = f"{err.rstrip()}\n{note}".strip() if err.strip() else note
+        return subprocess.CompletedProcess(cmd, 124, out, err)
 
 
 def run_wrangler(args: list[str], env: dict, input_text: str | None = None, check: bool = True, retry: bool | None = None):
@@ -2414,8 +2496,11 @@ def warn_weak_seat_pins(env: dict):
 
 
 PARITY_EXIT_SERVER_ERROR = 75      # verify_live_parity.mjs (build/_http_probe.mjs EXIT_SERVER_ERROR): failed, a 5xx was met
+PARITY_EXIT_TIMEOUT = 124
 PARITY_RETRY_WAIT_ENV = "ISABI_PARITY_RETRY_WAIT_S"
 PARITY_RETRY_WAIT_S = 45
+PARITY_TIMEOUT_ENV = "ISABI_LIVE_PARITY_TIMEOUT_S"
+PARITY_TIMEOUT_S = 480
 
 
 def parity_retry_wait_s() -> int:
@@ -2425,6 +2510,18 @@ def parity_retry_wait_s() -> int:
     except ValueError:
         n = PARITY_RETRY_WAIT_S
     return max(0, min(n, 600))
+
+
+def live_parity_timeout_s() -> int:
+    """Timeout (s) for one verify_live_parity.mjs run so a half-open socket never hangs deploy to 2400s."""
+    raw = (os.environ.get(PARITY_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return PARITY_TIMEOUT_S
+    try:
+        n = int(raw)
+    except ValueError:
+        return PARITY_TIMEOUT_S
+    return max(5, min(n, 1200))
 
 
 def run_live_parity_gate(sync_release_log: bool = True) -> bool:
@@ -2454,19 +2551,41 @@ def run_live_parity_gate(sync_release_log: bool = True) -> bool:
     cmd = [node_bin, str(script_path)]
     if sync_release_log:
         cmd.append("--sync-release-log")
+    parity_env = build_env()
+    timeout_s = live_parity_timeout_s()
+
+    def _exec_parity_once() -> subprocess.CompletedProcess:
+        try:
+            return _run_bounded_cmd(
+                cmd,
+                cwd=str(ISABI_ROOT),
+                env=parity_env,
+                timeout_s=timeout_s,
+                capture_output=False,
+            )
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(cmd, PARITY_EXIT_TIMEOUT)
+
     print("\nRunning post-deploy live parity & security gate (`build/verify_live_parity.mjs`)...")
-    r = subprocess.run(cmd, cwd=str(ISABI_ROOT), check=False)
-    if r.returncode == PARITY_EXIT_SERVER_ERROR:
-        # The check failed and met a server error (5xx, or no answer) on the way: the host settling after the upload,
-        # more often than the release (2026-12-01, v19.6.502: HTTP 500 for /app/sw.js seconds after the upload left a
-        # batch live and unpushed). One more run after a wait; that run's answer stands, whatever it met.
+    r = _exec_parity_once()
+    if r.returncode in (PARITY_EXIT_SERVER_ERROR, PARITY_EXIT_TIMEOUT):
+        # The check failed and met a server error (5xx, or no answer) on the way, or hung past timeout_s:
+        # retry once after wait_s; that run's answer stands, whatever it met.
+        was_timeout = r.returncode == PARITY_EXIT_TIMEOUT
         wait_s = parity_retry_wait_s()
-        print(f"WARN: the live parity gate failed after meeting a server error (exit {r.returncode}); "
-              f"running it once more in {wait_s} s.", flush=True)
+        if was_timeout:
+            print(f"WARN: the live parity gate timed out after {timeout_s} s (exit {r.returncode}); "
+                  f"running it once more in {wait_s} s.", flush=True)
+        else:
+            print(f"WARN: the live parity gate failed after meeting a server error (exit {r.returncode}); "
+                  f"running it once more in {wait_s} s.", flush=True)
         time.sleep(wait_s)
-        r = subprocess.run(cmd, cwd=str(ISABI_ROOT), check=False)
+        r = _exec_parity_once()
         if r.returncode == 0:
-            print("Post-deploy live parity gate PASSED on its second run (the first met a server error).")
+            if was_timeout:
+                print("Post-deploy live parity gate PASSED on its second run (the first timed out).")
+            else:
+                print("Post-deploy live parity gate PASSED on its second run (the first met a server error).")
             return True
     if r.returncode != 0:
         print(f"ERROR: Post-deploy live parity gate FAILED (exit code {r.returncode}).")

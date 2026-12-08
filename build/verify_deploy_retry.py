@@ -256,6 +256,43 @@ try:
     f = use(Fake({"pages project list": [(0, "│ isabi-systems │ isabisystems.com │", "")]}))
     dc.ensure_pages_project(ENV)
     check(f.count("pages project create") == 0, "Listed project is verified with no create call", str(f.calls))
+
+    # 5. Hung wrangler process timeout + child-tree kill (idempotent retries, D1 --file never retried)
+    timeout_tuple = (124, "", "ERROR: wrangler command timed out after 420s")
+    timeout_cp = subprocess.CompletedProcess([], *timeout_tuple)
+    check(dc.wrangler_failure_is_transient(timeout_cp), "Wrangler timeout (rc=124) is classified as transient")
+    f = use(Fake({"pages deploy": [timeout_tuple, OK]}))
+    r = dc.run_wrangler(["pages", "deploy", "x", "--project-name=isabi-systems"], ENV, check=True)
+    check(r.returncode == 0 and f.count("pages deploy") == 2, "Idempotent `pages deploy` retries after rc=124 timeout", str(f.calls))
+    f = use(Fake({"d1 execute isabi-ledger": [timeout_tuple, OK]}))
+    r = dc.run_wrangler(["d1", "execute", "isabi-ledger", "--remote", "--file=x.sql"], ENV, check=False)
+    check(r.returncode == 124 and len(f.calls) == 1, "D1 --file write is never retried after rc=124 timeout", str(f.calls))
+
+    dc._run_wrangler_once = orig_once
+    old_call_to = os.environ.get(dc.WRANGLER_CALL_TIMEOUT_ENV)
+    os.environ[dc.WRANGLER_CALL_TIMEOUT_ENV] = "1.0"
+    try:
+        import time as _real_time
+        t_start = _real_time.monotonic()
+        r_hung = dc._run_wrangler_once([sys.executable, "-c", "import time; time.sleep(30)"], os.environ.copy(), None)
+        dt_hung = _real_time.monotonic() - t_start
+        check(
+            r_hung.returncode == 124
+            and "timed out" in (r_hung.stderr or "").lower()
+            and dc.wrangler_failure_is_transient(r_hung)
+            and dt_hung < 12.0,
+            "Real hung subprocess is killed by _run_wrangler_once within timeout (rc=124)",
+            f"rc={r_hung.returncode} dt={dt_hung:.2f}s err={r_hung.stderr!r}",
+        )
+        os.environ[dc.WRANGLER_CALL_TIMEOUT_ENV] = "bad"
+        check(dc.wrangler_call_timeout_s() == dc.WRANGLER_CALL_TIMEOUT_S == 420.0, "Invalid WRANGLER_CALL_TIMEOUT_S falls back to 420s")
+        os.environ[dc.WRANGLER_CALL_TIMEOUT_ENV] = "99999"
+        check(dc.wrangler_call_timeout_s() == 1800.0, "WRANGLER_CALL_TIMEOUT_S is capped at 1800s")
+    finally:
+        if old_call_to is None:
+            os.environ.pop(dc.WRANGLER_CALL_TIMEOUT_ENV, None)
+        else:
+            os.environ[dc.WRANGLER_CALL_TIMEOUT_ENV] = old_call_to
 finally:
     dc._run_wrangler_once = orig_once
 

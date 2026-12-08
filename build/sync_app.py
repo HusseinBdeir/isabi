@@ -24,6 +24,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _browser_lanes as BL  # noqa: E402
 import _gate_clock as GC  # noqa: E402  (build/_gate_clock.py: a gate's limit leaves out its time queued for the browser)
+import flake_quarantine as FQ  # noqa: E402  (build/flake_quarantine.py: 7d telemetry auto-quarantine for unsteady gates)
 import gates_set_aside  # noqa: E402  (build/gates_set_aside.py: the few gates that may wait while main is red)
 import shell_versions as SV  # noqa: E402  (build/shell_versions.py: MIN_SYNC_SHELL_VER lag counted in shipped releases)
 from release_scope import classify_release_scope  # noqa: E402, F401
@@ -388,6 +389,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_release_data_only.py", "python"),        # data-only release runs desktop suite against candidate bundle before commit
     ("isabi", "build/verify_speed_gate_wiring.py", "python"),        # the screen speed gate (SPEED_GATE below) runs on every sync
     ("isabi", "build/verify_sync_gate_retry.py", "python"),          # a gate that fails is run once more before it stops the sync; the speed gate never is
+    ("isabi", "build/verify_flake_quarantine.py", "python"),         # 7d batch-log flake quarantine runs unsteady gates serially with an extra retry; fails closed
     ("isabi", "build/verify_gates_set_aside.py", "python"),          # only a short named list of screen-layout gates can be set aside while main is red
     ("isabi", "build/verify_sync_gate_passes.py", "python"),         # gates that passed on these same trees are kept for the leader's next sync; the gates on the bundle always run
     ("isabi", "build/verify_browser_lanes.py", "python"),           # 2-lane browser-slot pool for slot + speed --checks-only and desktop + mobile main suites
@@ -1018,7 +1020,8 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
 # output, "flakyGates" in the telemetry) and never counted against a change; one that fails both times stops the sync
 # as before. Second runs go one at a time, but not alone: the other gates of a parallel tier keep running beside them.
 GATE_RETRY_ENV = "ISABI_GATE_RETRIES"   # second runs a failed gate gets: 1 by default, 0 switches it off
-GATE_RETRY_MAX_FIRST_S = 300            # a gate whose failed run took longer than this is not run again
+GATE_RETRY_MAX_FIRST_S = 600            # allow normal 301-595s heavy browser gates their retry; true timeouts set no_retry
+GATE_RETRY_MAX_FIRST_ENV = "ISABI_GATE_RETRY_MAX_FIRST_S"
 GATE_RETRY_MIN_SECOND_S = 600           # the second run's own limit: this, or three times the first run if longer
 GATE_RETRY_QUOTED_LINES = 5             # how much of the first run's output the WARN keeps
 _GATE_RETRY_LOCK = threading.Lock()     # second runs go one at a time, also out of a parallel tier
@@ -1031,6 +1034,18 @@ def gate_retries() -> int:
     except ValueError:
         n = 1
     return 1 if n >= 1 else 0
+
+
+def gate_retry_max_first_s() -> float:
+    raw = (os.environ.get(GATE_RETRY_MAX_FIRST_ENV) or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return min(val, float(GATE_TIMEOUT_MAX_S))
+        except ValueError:
+            pass
+    return float(GATE_RETRY_MAX_FIRST_S)
 
 
 def _quote_first_run(first_lines: list[str]) -> tuple[str, list[str]]:
@@ -1048,8 +1063,8 @@ def _quote_first_run(first_lines: list[str]) -> tuple[str, list[str]]:
 def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False,
                         extra_env: dict[str, str] | None = None, stop: threading.Event | None = None, *,
                         args: tuple[str, ...] = (), retry: bool = True, keep_pass: bool = False,
-                        lane_pool: BL.BrowserLanePool | None = None) -> dict:
-    """_exec_gate, and one more run of a gate that failed. The result is the second run's, marked "retried".
+                        lane_pool: BL.BrowserLanePool | None = None, extra_retries: int = 0) -> dict:
+    """_exec_gate, and retry on failure (`gate_retries()` + `extra_retries` for quarantined gates).
     `stop`: shared by the gates of one parallel tier. It is set as soon as one of them has failed for good, and a gate
     that finds it set gives its first result back: the sync is stopping, a second run could only hold the lock longer."""
     res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
@@ -1061,49 +1076,61 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
     # The gate's own time: minutes queued for the browser are no sign of a slow gate (_gate_clock.py).
     first_work = max(0.0, first_secs - first_waited)
 
-    def held_back() -> dict:
+    def held_back(cur: dict) -> dict:
         # Failed once and not run again because the tier is stopping: marked, so that run_tier names the gate that
         # failed for good and not this one (it might have passed its second run).
-        res["stopped_early"] = True
-        res["stderr_lines"] = list(res.get("stderr_lines") or []) + [
+        cur["stopped_early"] = True
+        cur["stderr_lines"] = list(cur.get("stderr_lines") or []) + [
             f"  ({repo}/{rel} was not run a second time: another gate of this tier had failed for good)"
         ]
-        return res
+        return cur
 
-    if not retry or args or res.get("no_retry") or gate_retries() <= 0 or first_work > GATE_RETRY_MAX_FIRST_S:
+    base_retries = gate_retries()
+    allowed_retries = (base_retries + max(0, int(extra_retries))) if base_retries > 0 else 0
+    if not retry or args or res.get("no_retry") or allowed_retries <= 0 or first_work > gate_retry_max_first_s():
         if stop is not None:
             stop.set()
         return res
     if stop is not None and stop.is_set():
-        return held_back()
+        return held_back(res)
     first_lines = [str(x) for x in (res.get("stderr_lines") or []) if str(x).strip()]
     first_head, first_tail = _quote_first_run(first_lines)
     # A browser gate's second run keeps the whole limit (a run where the queue for the browser is not counted, see
     # _gate_clock.py, can still meet a PC that is slow for other reasons). A script gate gets 600 s, or three times
     # its first run's own time when that is longer.
     second_timeout = timeout_s if interp != "python" else int(min(timeout_s, max(GATE_RETRY_MIN_SECOND_S, 3 * first_work)))
-    with _GATE_RETRY_LOCK:
-        if stop is not None and stop.is_set():   # another gate failed for good while this one waited its turn
-            return held_back()
-        again = _exec_gate(repo, rel, interp, second_timeout, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
-                           args=args, keep_pass=keep_pass, lane_pool=lane_pool)
-        if not again.get("ok") and stop is not None:
-            stop.set()
-    again["retried"] = True
-    again["first_secs"] = first_secs
-    again["first_waited_secs"] = first_waited
-    if again.get("ok"):
-        again["flaky"] = True
-        again["stdout_lines"] = [
-            f"WARN: release gate {repo}/{rel} failed once and passed when run again (an unsteady gate, "
-            "not a verdict on the change). Its first run:",
-            f"  | {first_head}",
-        ] + [f"  | {ln}" for ln in first_tail] + list(again.get("stdout_lines") or [])
-    else:
-        again["stderr_lines"] = list(again.get("stderr_lines") or []) + [
-            f"  (second run of {repo}/{rel}; the first run: {first_head})"
-        ]
-    return again
+    total_prior_secs = first_secs
+    total_prior_waited = first_waited
+    last = res
+    for retry_idx in range(1, allowed_retries + 1):
+        with _GATE_RETRY_LOCK:
+            if stop is not None and stop.is_set():   # another gate failed for good while this one waited its turn
+                return held_back(last)
+            again = _exec_gate(repo, rel, interp, second_timeout, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
+                               args=args, keep_pass=keep_pass, lane_pool=lane_pool)
+        again["retried"] = True
+        again["first_secs"] = total_prior_secs
+        again["first_waited_secs"] = total_prior_waited
+        if again.get("ok"):
+            again["flaky"] = True
+            again["stdout_lines"] = [
+                f"WARN: release gate {repo}/{rel} failed once and passed when run again (an unsteady gate, "
+                "not a verdict on the change). Its first run:",
+                f"  | {first_head}",
+            ] + [f"  | {ln}" for ln in first_tail] + list(again.get("stdout_lines") or [])
+            return again
+        total_prior_secs += float(again.get("secs") or 0.0)
+        total_prior_waited += float(again.get("waited_secs") or 0.0)
+        last = again
+        if again.get("no_retry") or again.get("timed_out") or retry_idx >= allowed_retries:
+            break
+    if stop is not None:
+        stop.set()
+    run_label = "second run" if allowed_retries == 1 else f"run {allowed_retries + 1}"
+    last["stderr_lines"] = list(last.get("stderr_lines") or []) + [
+        f"  ({run_label} of {repo}/{rel}; the first run: {first_head})"
+    ]
+    return last
 
 
 def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str, float] | None = None) -> None:
@@ -1165,10 +1192,11 @@ def _run_gate(
     args: tuple[str, ...] = (),
     retry: bool = True,
     keep_pass: bool = False,
+    extra_retries: int = 0,
 ) -> dict:
     if retry and not args:
         res = _exec_gate_retrying(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
-                                  keep_pass=keep_pass)
+                                  keep_pass=keep_pass, extra_retries=extra_retries)
     else:   # a gate run with arguments of its own (the speed gate) is never run a second time
         res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env, args=args,
                          keep_pass=keep_pass)
@@ -1233,8 +1261,18 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             or (g[0], g[1]) == ("isabi", "build/verify_pwa_ios_contract.py")
         ]
         print(f"Scoped fast-track: running {len(selected_gates)} of {len(RELEASE_GATES)} RELEASE_GATES + post-sync bundle gates.")
+    quarantine_items: list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]] = []
+    quarantined_map: dict[str, dict] = {}
+    if real_subproc or bool((os.environ.get(FQ.QUARANTINE_LOG_ENV) or "").strip()):
+        allowed_ids = {f"{r}/{p}" for r, p, _ in RELEASE_GATES}
+        excluded_ids = {f"{SPEED_GATE[0]}/{SPEED_GATE[1]}"} | {f"{r}/{p}" for r, p in bundle_gates}
+        quarantined_map = FQ.compute_quarantined_gates(allowed_gates=allowed_ids, excluded_gates=excluded_ids)
     for repo, rel, interp in selected_gates:
-        tiers[_gate_tier(repo, rel)].append((repo, rel, interp, (), timeout_s, "--skip-release-gates", False, True))
+        item = (repo, rel, interp, (), timeout_s, "--skip-release-gates", False, True)
+        if f"{repo}/{rel}" in quarantined_map:
+            quarantine_items.append(item)
+        else:
+            tiers[_gate_tier(repo, rel)].append(item)
 
     speed_id = f"{SPEED_GATE[0]}/{SPEED_GATE[1]}"
     if overlap_speed_gate:
@@ -1266,10 +1304,15 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         return count
 
     def run_tier(tier_name: str, items: list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]],
-                 max_workers: int, *, use_browser_lanes: bool = False) -> None:
+                 max_workers: int, *, use_browser_lanes: bool = False,
+                 extra_retries: int = 0, extra_env_override: dict[str, str] | None = None) -> None:
         if not items:
             return
-        tier_extra = light_extra_arg if tier_name == "light_browser" else gate_extra_arg
+        tier_extra = (
+            extra_env_override
+            if extra_env_override is not None
+            else (light_extra_arg if tier_name == "light_browser" else gate_extra_arg)
+        )
         t_tier = time.monotonic()
         speed_res: dict | None = None
         try:
@@ -1277,7 +1320,8 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                 for repo, rel, interp, item_args, item_timeout, item_hint, item_warn, item_retry in items:
                     res = _run_gate(repo, rel, interp, item_timeout, item_hint, show_warnings=item_warn,
                                     extra_env=tier_extra, telemetry=telemetry, observed_pass=observed_pass,
-                                    args=item_args, retry=item_retry, keep_pass=keeps(repo, rel))
+                                    args=item_args, retry=item_retry, keep_pass=keeps(repo, rel),
+                                    extra_retries=extra_retries)
                     if f"{repo}/{rel}" == speed_id and item_args == SPEED_GATE_ARGS:
                         speed_res = res
                 return
@@ -1313,7 +1357,8 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
                         fut_to_idx = {
                             pool.submit(_exec_gate_retrying, repo, rel, interp, item_timeout, item_hint, item_warn, tier_extra,
-                                        tier_stop, args=item_args, retry=item_retry, keep_pass=keeps(repo, rel), lane_pool=lane_pool): idx
+                                        tier_stop, args=item_args, retry=item_retry, keep_pass=keeps(repo, rel), lane_pool=lane_pool,
+                                        extra_retries=extra_retries): idx
                             for idx, (repo, rel, interp, item_args, item_timeout, item_hint, item_warn, item_retry) in ordered
                         }
                         results: list[dict | None] = [None] * len(items)
@@ -1375,6 +1420,16 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             probe_os=False,
         )
         run_tier("slot", tiers["slot"], slot_workers, use_browser_lanes=True)
+        if quarantine_items:
+            q_ids = [f"{r}/{p}" for r, p, *_ in quarantine_items]
+            print(f"QUARANTINE: running {len(quarantine_items)} unsteady gate(s) serially in isolation (7d telemetry): {', '.join(q_ids)}", flush=True)
+            if telemetry is not None:
+                telemetry["quarantinedGates"] = q_ids
+            q_extra = dict(light_extra)
+            q_extra["ISABI_QUARANTINE_GATE"] = "1"
+            if not (os.environ.get("ISABI_TIMEOUT_SCALE") or "").strip():
+                q_extra["ISABI_TIMEOUT_SCALE"] = "2"
+            run_tier("quarantine", quarantine_items, 1, extra_retries=1, extra_env_override=q_extra)
     finally:
         save_gate_timing_hints(observed_pass)
 

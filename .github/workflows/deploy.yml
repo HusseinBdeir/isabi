@@ -81,6 +81,7 @@ jobs:
           # Gates that passed on the same trees are kept for the leader's next sync.
           python3 build/verify_sync_gate_passes.py
           python3 build/verify_sync_gate_retry.py
+          python3 build/verify_flake_quarantine.py
           python3 build/verify_speed_gate_wiring.py
           python3 build/verify_browser_lanes.py
           node --no-warnings build/verify_parity_browser.mjs

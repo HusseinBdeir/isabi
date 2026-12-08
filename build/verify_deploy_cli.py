@@ -844,7 +844,11 @@ def main() -> int:
         orig_root = dc.ISABI_ROOT
         orig_ensure = dc.ensure_logged_in
         orig_resolve_app = dc.resolve_app_repo_dir
+        orig_backend_env = os.environ.get("ISABI_RELEASE_BACKEND")
+        orig_app_src_env = os.environ.get("ISABI_APP_SRC")
         try:
+            os.environ["ISABI_RELEASE_BACKEND"] = "git"
+            os.environ.pop("ISABI_APP_SRC", None)
             dc.ISABI_ROOT = work_dir
             dc.ensure_logged_in = forbid("dc.ensure_logged_in")
             dc.resolve_app_repo_dir = lambda *a, **kw: None
@@ -859,6 +863,14 @@ def main() -> int:
                 check(rc_e == 2, f"git-fresh-case-e-{mlabel}-rc2", f"rc={rc_e}")
                 check("behind origin/main" in err_e.getvalue(), f"git-fresh-case-e-{mlabel}-msg", err_e.getvalue())
         finally:
+            if orig_backend_env is None:
+                os.environ.pop("ISABI_RELEASE_BACKEND", None)
+            else:
+                os.environ["ISABI_RELEASE_BACKEND"] = orig_backend_env
+            if orig_app_src_env is None:
+                os.environ.pop("ISABI_APP_SRC", None)
+            else:
+                os.environ["ISABI_APP_SRC"] = orig_app_src_env
             dc.ISABI_ROOT = orig_root
             dc.ensure_logged_in = orig_ensure
             dc.resolve_app_repo_dir = orig_resolve_app
@@ -989,10 +1001,16 @@ def main() -> int:
         orig_root = dc.ISABI_ROOT
         orig_behind = dc.check_checkout_not_behind_origin
         orig_ensure = dc.ensure_logged_in
+        orig_resolve_app = dc.resolve_app_repo_dir
+        orig_backend_env = os.environ.get("ISABI_RELEASE_BACKEND")
+        orig_app_src_env = os.environ.get("ISABI_APP_SRC")
         try:
+            os.environ["ISABI_RELEASE_BACKEND"] = "git"
+            os.environ.pop("ISABI_APP_SRC", None)
             dc.ISABI_ROOT = dirty_repo
             dc.check_checkout_not_behind_origin = forbid("dc.check_checkout_not_behind_origin")
             dc.ensure_logged_in = forbid("dc.ensure_logged_in")
+            dc.resolve_app_repo_dir = lambda *a, **kw: None
             for mode_args, mlabel in (([], "full"), (["--pages-only"], "pages-only")):
                 err_g7 = io.StringIO()
                 rc_g7 = None
@@ -1004,9 +1022,18 @@ def main() -> int:
                 check(rc_g7 == 2, f"git-dirty-g7-{mlabel}-rc2", f"rc={rc_g7}")
                 check("functions/_middleware.js" in err_g7.getvalue(), f"git-dirty-g7-{mlabel}-msg", err_g7.getvalue())
         finally:
+            if orig_backend_env is None:
+                os.environ.pop("ISABI_RELEASE_BACKEND", None)
+            else:
+                os.environ["ISABI_RELEASE_BACKEND"] = orig_backend_env
+            if orig_app_src_env is None:
+                os.environ.pop("ISABI_APP_SRC", None)
+            else:
+                os.environ["ISABI_APP_SRC"] = orig_app_src_env
             dc.ISABI_ROOT = orig_root
             dc.check_checkout_not_behind_origin = orig_behind
             dc.ensure_logged_in = orig_ensure
+            dc.resolve_app_repo_dir = orig_resolve_app
 
         # Case G8: non-git directory fails closed (exit 2) unless allow_dirty=True
         err_g8 = io.StringIO()
