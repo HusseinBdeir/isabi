@@ -8,6 +8,7 @@ Run: python build/verify_release_fast_track.py
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -16,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 sys.stdout.reconfigure(encoding="utf-8")
 BUILD = pathlib.Path(__file__).resolve().parent
@@ -30,6 +33,7 @@ import release_lock as RL  # noqa: E402
 import release_scope as RS  # noqa: E402
 import sync_app as SA  # noqa: E402
 import verify_release_batch as V  # noqa: E402
+import _browser_lanes as BL  # noqa: E402
 
 check, git, tick, quiet, put = V.check, V.git, V.tick, V.quiet, V.put
 
@@ -101,6 +105,17 @@ def main() -> int:  # noqa: PLR0915
             RB.RELEASE_LOG_ENV,
             RB.BATCH_LOG_ENV,
             RB.BATTERY_HOLD_ENV,
+            RB.LEADER_SYNC_MARK_ENV,
+            RB.LEADER_SYNC_THROTTLE_ENV,
+            RB.PREFLIGHT_RUN_ENV,
+            RB.PREFLIGHT_THROTTLE_ENV,
+            RB.PREFLIGHT_MAX_ENV,
+            RB.PREFLIGHT_LEADER_SYNC_MAX_ENV,
+            RB.PREFLIGHT_SLOT_WAIT_MAX_ENV,
+            RB.PREFLIGHT_LEADER_SYNC_WAIT_MAX_ENV,
+            RB.PREFLIGHT_THROTTLE_POLL_ENV,
+            BL.BATTERY_ENV,
+            BL.QUIET_HOST_ENV,
             V.NOW,
             V.LIVE,
             *V.IDENT,
@@ -1416,6 +1431,331 @@ def main() -> int:  # noqa: PLR0915
                 and "--scoped-first" in spawn_argvs[0]
                 and "--no-scoped-first" in spawn_argvs[1],
                 "6i ISABI_SCOPED_FIRST=1, _peel bypassedIds narrowing, ISABI_FULL_GATES=1, done() idempotency, MIN_SYNC_SHELL lag block, and _spawn_lead argv pass",
+            )
+
+            # ------------------------------------------------------------------ 7. Pinned take() clock, fail-closed MIN_SYNC_SHELL parity & leader preflight throttle
+            _clear_waiting()
+            def _sync_driver_main() -> None:
+                for repo_p in (D, D.parent / "isabi-app"):
+                    git(repo_p, "fetch", "-q", "origin")
+                    git(repo_p, "checkout", "-q", "-B", "main", "origin/main")
+            _sync_driver_main()
+            cur_v7 = RB.shell_ver_of((D.parent / "isabi-app" / "sw.js").read_bytes()) or "19.6.110"
+            put(D / "functions" / "_lib" / "d1_store.js", f"export const MIN_SYNC_SHELL_VER = '{cur_v7}';\n")
+            put(D.parent / "isabi-app" / "server.py", f"MIN_SYNC_SHELL_VER = '{cur_v7}'\n")
+            for repo_p in (D, D.parent / "isabi-app"):
+                git(repo_p, "add", "-A")
+                git(repo_p, "commit", "-q", "-m", "chore: align MIN_SYNC_SHELL_VER for section 7")
+                git(repo_p, "push", "-q", "origin", "HEAD:main")
+
+            # 7a. Pinned take() clock snapshot prevents hold.until boundary flip mid-take()
+            e7a_h = _pf_join(S1, "s1", "7a held full", "wt/7a-held", {"js/app.js": V.APP_JS + "// 7a held\n"})
+            e7a_f = _pf_join(S2, "s2", "7a front full", "wt/7a-front", {"js/client_portal.js": "// 7a front\n"})
+            e7a_sc = _pf_join(S3, "s3", "7a scoped", "wt/7a-sc", {"js/totp_auth.js": "// 7a sc\n"},
+                              gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            exp_7a = RL._iso(RL._now() + dt.timedelta(seconds=30))
+            RB._set_fields(S1, e7a_h["id"], {"hold": {"until": exp_7a, "with": []}})
+
+            real_sel_7a = RB._select_scoped_micro_lane
+            try:
+                def _advancing_sel(*a, **kw):
+                    V.tick(60)  # advance RL._now() past hold.until mid-take() after take_now is pinned
+                    return real_sel_7a(*a, **kw)
+                RB._select_scoped_micro_lane = _advancing_sel
+                b7a_byp = quiet(RB.take, D, holder="driver", scoped_first=True)
+            finally:
+                RB._select_scoped_micro_lane = real_sel_7a
+            quiet(RB.abort, D)
+            _clear_waiting()
+
+            e7a_h2 = _pf_join(S1, "s1", "7a2 held overlap", "wt/7a2-held", {"js/totp_auth.js": "// 7a2 held totp\n"},
+                              gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            e7a_f2 = _pf_join(S2, "s2", "7a2 front full", "wt/7a2-front", {"js/client_portal.js": "// 7a2 front\n"})
+            e7a_sc2 = _pf_join(S3, "s3", "7a2 scoped overlap", "wt/7a2-sc", {"js/totp_auth.js": "// 7a2 sc totp\n"},
+                               gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            exp_7a2 = RL._iso(RL._now() + dt.timedelta(seconds=30))
+            RB._set_fields(S1, e7a_h2["id"], {"hold": {"until": exp_7a2, "with": []}})
+            try:
+                def _advancing_sel2(*a, **kw):
+                    V.tick(60)
+                    return real_sel_7a(*a, **kw)
+                RB._select_scoped_micro_lane = _advancing_sel2
+                b7a_ovl = quiet(RB.take, D, holder="driver", scoped_first=True)
+            finally:
+                RB._select_scoped_micro_lane = real_sel_7a
+            quiet(RB.abort, D)
+            _clear_waiting()
+            ok_7a = (
+                b7a_byp.get("microLane") is True
+                and e7a_h["id"] in (b7a_byp.get("bypassedIds") or [])
+                and e7a_f["id"] in (b7a_byp.get("bypassedIds") or [])
+                and not b7a_ovl.get("microLane")
+                and [e["id"] for e in b7a_ovl.get("entries") or ()] == [e7a_f2["id"], e7a_sc2["id"]]
+                and any(x["id"] == e7a_h2["id"] for x in b7a_ovl.get("left_out") or ())
+            )
+            check(
+                ok_7a,
+                "7a pinned take() clock snapshot keeps hold.until classification consistent across bypass recording and overlap blocking"
+                + ("" if ok_7a else f" ({json.dumps({'byp': b7a_byp.get('bypassedIds'), 'ovl_ml': b7a_ovl.get('microLane'), 'ovl_ids': [e['id'] for e in b7a_ovl.get('entries') or ()], 'ovl_left': b7a_ovl.get('left_out')})})"),
+            )
+
+            # 7b. Fail-closed MIN_SYNC_SHELL_VER parity mismatch guard prevents app & site-only scoped overtakes
+            v7_parts = [int(x) for x in cur_v7.split(".")]
+            prev_v7 = f"{v7_parts[0]}.{v7_parts[1]}.{max(0, v7_parts[2] - 1)}"
+            _sync_driver_main()
+            # Preflight the two scoped branches while origin/main is still in parity (valid entry tickets already earned)
+            V.feature(S2.parent / "isabi-app", "wt/7b-sc-app", {"css/command_palette.css": "/* 7b sc app */\n"})
+            V.feature(S3, "wt/7b-sc-site", {"functions/_lib/totp.js": "// 7b sc site\n"})
+            V.tick()
+            quiet(RB.preflight, S2, holder="s2", summary="7b sc app", app_branch="wt/7b-sc-app",
+                  gates=["isabi-app: node build/verify_command_palette.mjs"])
+            quiet(RB.preflight, S3, holder="s3", summary="7b sc site", site_branch="wt/7b-sc-site")
+            # Introduce a MIN_SYNC_SHELL_VER parity mismatch on origin/main, then queue a parity-repair entry ahead
+            put(D.parent / "isabi-app" / "server.py", f"MIN_SYNC_SHELL_VER = '{prev_v7}'\n")
+            git(D.parent / "isabi-app", "add", "-A")
+            git(D.parent / "isabi-app", "commit", "-q", "-m", "test: introduce MIN_SYNC_SHELL_VER mismatch")
+            git(D.parent / "isabi-app", "push", "-q", "origin", "HEAD:main")
+
+            e7b_fix = _pf_join(S1, "s1", "7b parity fix", "wt/7b-fix", {
+                "js/app.js": V.APP_JS + "// 7b fix\n",
+                "server.py": f"MIN_SYNC_SHELL_VER = '{cur_v7}'\n",
+            })
+            e7b_sc_app = quiet(RB.join, S2, holder="s2", summary="7b sc app", app_branch="wt/7b-sc-app",
+                               gates=["isabi-app: node build/verify_command_palette.mjs"])
+            V.tick()
+            e7b_sc_site = quiet(RB.join, S3, holder="s3", summary="7b sc site", site_branch="wt/7b-sc-site")
+            V.tick()
+            b7b = quiet(RB.take, D, holder="driver", scoped_first=True)
+            quiet(RB.abort, D)
+            _clear_waiting()
+            _sync_driver_main()
+            put(D.parent / "isabi-app" / "server.py", f"MIN_SYNC_SHELL_VER = '{cur_v7}'\n")
+            git(D.parent / "isabi-app", "add", "-A")
+            git(D.parent / "isabi-app", "commit", "-q", "-m", "test: restore MIN_SYNC_SHELL_VER parity")
+            git(D.parent / "isabi-app", "push", "-q", "origin", "HEAD:main")
+            ok_7b = (
+                not b7b.get("microLane")
+                and [e["id"] for e in b7b.get("entries") or ()] == [e7b_fix["id"], e7b_sc_app["id"], e7b_sc_site["id"]]
+            )
+            check(
+                ok_7b,
+                "7b fail-closed MIN_SYNC_SHELL_VER parity guard blocks both app and site-only micro-lane overtakes when mismatched"
+                + ("" if ok_7b else f" ({json.dumps({'ml': b7b.get('microLane'), 'entries': [e['id'] for e in b7b.get('entries') or ()]})})"),
+            )
+
+            # 7c. _hold_leader_sync_mark lifecycle in lead() (success + failure cleanup + ISABI_PREFLIGHT_RUN scrubbed)
+            mark_7c = tmp / "test-7c.leader-sync"
+            os.environ[RB.LEADER_SYNC_MARK_ENV] = str(mark_7c)
+            os.environ[RB.PREFLIGHT_RUN_ENV] = "1"
+            _sync_driver_main()
+            _pf_join(S1, "s1", "7c mark ok", "wt/7c-ok", {"js/totp_auth.js": "// 7c ok\n"},
+                     gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            seen_7c: dict[str, object] = {}
+
+            def _exec_7c(unit: dict, log_p: pathlib.Path, env_d: dict, cwd_p: pathlib.Path) -> int:
+                if unit["key"] == "sync":
+                    st_m, doc_m, _mt = RB._inspect_leader_sync_mark(mark_7c)
+                    seen_7c["during_state"] = st_m
+                    seen_7c["during_doc"] = doc_m
+                    seen_7c["pf_env_in_lead"] = RB.PREFLIGHT_RUN_ENV in env_d
+                return fake_exec(unit, log_p, env_d, cwd_p)
+
+            RB._lead_exec = _exec_7c
+            st_7c_ok, _ = quiet(RB.lead, D, holder="driver")
+            RB._lead_exec = fake_exec
+            after_ok_7c = RB._inspect_leader_sync_mark(mark_7c)[0]
+
+            _pf_join(S2, "s2", "7c mark fail", "wt/7c-fail", {"css/command_palette.css": "/* 7c fail */\n"},
+                     gates=["isabi-app: node build/verify_command_palette.mjs"])
+            def _exec_7c_fail(unit: dict, log_p: pathlib.Path, env_d: dict, cwd_p: pathlib.Path) -> int:
+                if unit["key"] == "sync":
+                    seen_7c["during_fail_state"] = RB._inspect_leader_sync_mark(mark_7c)[0]
+                    log_p.write_text("7c sync fail\n", encoding="utf-8")
+                    return 1
+                return fake_exec(unit, log_p, env_d, cwd_p)
+
+            RB._lead_exec = _exec_7c_fail
+            st_7c_fail, _ = quiet(RB.lead, D, holder="driver", retries=0)
+            after_fail_7c = RB._inspect_leader_sync_mark(mark_7c)[0]
+            RB._lead_exec = fake_exec
+            quiet(RB.abort, D)
+            _clear_waiting()
+            _sync_driver_main()
+            os.environ.pop(RB.PREFLIGHT_RUN_ENV, None)
+            ok_7c = (
+                st_7c_ok == "SHIPPED"
+                and seen_7c.get("during_state") == "live"
+                and (seen_7c.get("during_doc") or {}).get("holder") == "driver"
+                and seen_7c.get("pf_env_in_lead") is False
+                and after_ok_7c == "none"
+                and st_7c_fail == "FAILED"
+                and seen_7c.get("during_fail_state") == "live"
+                and after_fail_7c == "none"
+            )
+            check(
+                ok_7c,
+                "7c _hold_leader_sync_mark publishes live mark during sync, scrubs ISABI_PREFLIGHT_RUN, and cleans up on pass and fail"
+                + ("" if ok_7c else f" ({json.dumps({'ok': st_7c_ok, 'fail': st_7c_fail, 'after_ok': after_ok_7c, 'after_fail': after_fail_7c, 'seen': seen_7c}, default=str)})"),
+            )
+
+            # 7d. Active Leader Preflight Throttle: doorway cap 1, POWER_STEPS yield, FIFO drain, steady-state cap 2, & stale/bypass
+            mark_7d = tmp / "test-7d.leader-sync"
+            os.environ[RB.LEADER_SYNC_MARK_ENV] = str(mark_7d)
+            os.environ[BL.BATTERY_ENV] = "0"
+            os.environ[BL.QUIET_HOST_ENV] = "0"
+            os.environ[RB.PREFLIGHT_THROTTLE_POLL_ENV] = "0.02"
+            os.environ[RB.PREFLIGHT_LEADER_SYNC_WAIT_MAX_ENV] = "30"
+            os.environ[RB.PREFLIGHT_SLOT_WAIT_MAX_ENV] = "30"
+            _sync_driver_main()
+            # Use one static gate on disk so static step runs before POWER_STEPS yield
+            put(D.parent / "isabi-app" / "build" / "verify_gate_theme_switch.py", "# ok\n")
+            git(D.parent / "isabi-app", "add", "build/verify_gate_theme_switch.py")
+            git(D.parent / "isabi-app", "commit", "-q", "-m", "test: add noop static gate")
+            git(D.parent / "isabi-app", "push", "-q", "origin", "HEAD:main")
+            V.feature(S1.parent / "isabi-app", "wt/7d-p1", {"js/totp_auth.js": "// 7d p1\n"})
+            V.feature(S2.parent / "isabi-app", "wt/7d-p2", {"css/command_palette.css": "/* 7d p2 */\n"})
+            V.feature(S3.parent / "isabi-app", "wt/7d-p3", {"js/command_palette.js": "// 7d p3\n"})
+            V.tick()
+
+            now_7d_ms = int(time.time() * 1000)
+            RB._write_json_atomic_threadsafe(mark_7d, {
+                "token": "ls-7d", "pid": os.getpid(), "holder": "driver", "shell": cur_v7,
+                "label": "sync_app.py", "atMs": now_7d_ms, "untilMs": now_7d_ms + 600_000,
+            })
+
+            slots_7d_dir = pathlib.Path(os.environ[RB.PREFLIGHT_DIR_ENV]) / RB.PREFLIGHT_HOST_SLOTS_DIRNAME
+            exec_events_7d: list[tuple[str, str, str, str]] = []
+            exec_lock_7d = threading.Lock()
+            p1_static_done = threading.Event()
+
+            def _exec_7d(unit: dict, log_p: pathlib.Path, env_d: dict, cwd_p: pathlib.Path) -> int:
+                with exec_lock_7d:
+                    exec_events_7d.append((
+                        str(unit.get("step") or ""),
+                        str(unit.get("key") or ""),
+                        str(env_d.get(RB.PREFLIGHT_RUN_ENV) or ""),
+                        str(unit["cwd"]),
+                    ))
+                    if unit.get("step") == "static":
+                        p1_static_done.set()
+                return fake_exec(unit, log_p, env_d, cwd_p)
+
+            RB._lead_exec = _exec_7d
+            results_7d: dict[str, tuple[str, str]] = {}
+
+            def _run_pf_7d(tag_k: str, sess_p: pathlib.Path, holder_k: str, br_k: str) -> None:
+                results_7d[tag_k] = RB.preflight(sess_p, holder=holder_k, summary=f"7d {tag_k}", app_branch=br_k, quiet=True)
+
+            def _wait_slots_7d(exp_run: int, exp_wait: int, timeout_s: float = 15.0) -> list[dict]:
+                deadline_w = time.monotonic() + timeout_s
+                latest: list[dict] = []
+                while time.monotonic() < deadline_w:
+                    latest = RB._list_host_preflight_slots(slots_7d_dir, prune=False)
+                    r_cnt = sum(1 for s in latest if s["state"] == "running" and s.get("committed"))
+                    w_cnt = sum(1 for s in latest if s["state"] == "waiting")
+                    if r_cnt == exp_run and w_cnt == exp_wait and len(latest) == exp_run + exp_wait:
+                        return latest
+                    time.sleep(0.02)
+                return latest
+
+            t1 = threading.Thread(target=_run_pf_7d, args=("p1", S1, "s1", "wt/7d-p1"))
+            t2 = threading.Thread(target=_run_pf_7d, args=("p2", S2, "s2", "wt/7d-p2"))
+            t3 = threading.Thread(target=_run_pf_7d, args=("p3", S3, "s3", "wt/7d-p3"))
+            t1.start()
+            p1_static_done.wait(timeout=15.0)
+            time.sleep(0.04)
+            t2.start()
+            time.sleep(0.04)
+            t3.start()
+            mid_slots = _wait_slots_7d(1, 2, timeout_s=15.0)
+            time.sleep(0.15)  # verify no spurious 2nd running preflight or POWER_STEPS slips in once queued
+
+            with exec_lock_7d:
+                mid_events = list(exec_events_7d)
+            mid_slots = RB._list_host_preflight_slots(slots_7d_dir, prune=False)
+            mid_running = [s for s in mid_slots if s["state"] == "running"]
+            mid_waiting = [s for s in mid_slots if s["state"] == "waiting"]
+            only_one_in_run = len(mid_running) == 1 and len(mid_waiting) == 2
+            no_power_during_sync = all(ev[0] == "static" for ev in mid_events) and len(mid_events) == 1
+
+            mark_7d.unlink(missing_ok=True)
+            t1.join(timeout=30.0)
+            t2.join(timeout=30.0)
+            t3.join(timeout=30.0)
+            after_slots_7d = RB._list_host_preflight_slots(slots_7d_dir, prune=False)
+
+            # Verify steady-state cap 2 allows 2 concurrent preflights while holding 3rd, and stale slot/mark eviction works
+            stale_slot = slots_7d_dir / "99999992-00000001-dead.json"
+            RB._write_json_atomic_threadsafe(stale_slot, {
+                "token": "00000001-dead", "pid": 99999992, "slug": "dead", "branch": "wt/dead",
+                "holder": "dead", "state": "running", "atMs": int(time.time() * 1000), "startedMs": int(time.time() * 1000),
+            })
+            RB._write_json_atomic_threadsafe(mark_7d, {
+                "token": "ls-7d-dead", "pid": 99999992, "holder": "dead",
+                "atMs": int(time.time() * 1000) - 120_000, "untilMs": int(time.time() * 1000) + 60_000,
+            })
+            active_conc = [0]
+            max_conc = [0]
+            two_entered = threading.Event()
+            release_steady = threading.Event()
+
+            def _exec_7d_steady(unit: dict, log_p: pathlib.Path, env_d: dict, cwd_p: pathlib.Path) -> int:
+                if unit.get("step") == "static":
+                    with exec_lock_7d:
+                        active_conc[0] += 1
+                        if active_conc[0] > max_conc[0]:
+                            max_conc[0] = active_conc[0]
+                        if active_conc[0] >= 2:
+                            two_entered.set()
+                    release_steady.wait(timeout=10.0)
+                    with exec_lock_7d:
+                        active_conc[0] -= 1
+                return fake_exec(unit, log_p, env_d, cwd_p)
+
+            RB._lead_exec = _exec_7d_steady
+            V.feature(S1.parent / "isabi-app", "wt/7d-s1", {"js/totp_auth.js": "// 7d s1\n"})
+            V.feature(S2.parent / "isabi-app", "wt/7d-s2", {"css/command_palette.css": "/* 7d s2 */\n"})
+            V.feature(S3.parent / "isabi-app", "wt/7d-s3", {"js/command_palette.js": "// 7d s3\n"})
+            V.tick()
+            steady_res: dict[str, tuple[str, str]] = {}
+            ts1 = threading.Thread(target=lambda: steady_res.__setitem__("s1", RB.preflight(S1, holder="s1", app_branch="wt/7d-s1", quiet=True)))
+            ts2 = threading.Thread(target=lambda: steady_res.__setitem__("s2", RB.preflight(S2, holder="s2", app_branch="wt/7d-s2", quiet=True)))
+            ts3 = threading.Thread(target=lambda: steady_res.__setitem__("s3", RB.preflight(S3, holder="s3", app_branch="wt/7d-s3", quiet=True)))
+            ts1.start()
+            time.sleep(0.03)
+            ts2.start()
+            two_entered.wait(timeout=15.0)
+            time.sleep(0.03)
+            ts3.start()
+            steady_slots_mid = _wait_slots_7d(2, 1, timeout_s=15.0)
+            time.sleep(0.10)
+            steady_slots_mid = RB._list_host_preflight_slots(slots_7d_dir, prune=False)
+            steady_cap_2_ok = (
+                len([s for s in steady_slots_mid if s["state"] == "running"]) == 2
+                and len([s for s in steady_slots_mid if s["state"] == "waiting"]) == 1
+                and not stale_slot.exists()
+                and not mark_7d.exists()
+            )
+            release_steady.set()
+            ts1.join(timeout=30.0)
+            ts2.join(timeout=30.0)
+            ts3.join(timeout=30.0)
+            RB._lead_exec = fake_exec
+
+            ok_7d = (
+                only_one_in_run
+                and no_power_during_sync
+                and all(results_7d.get(k, ("", ""))[0] == "PASSED" for k in ("p1", "p2", "p3"))
+                and all(ev[2] == "1" for ev in exec_events_7d)
+                and not after_slots_7d
+                and steady_cap_2_ok
+                and max_conc[0] == 2
+                and all(steady_res.get(k, ("", ""))[0] == "PASSED" for k in ("s1", "s2", "s3"))
+            )
+            check(
+                ok_7d,
+                "7d active leader preflight throttle enforces cap 1 + POWER_STEPS yield during sync, cap 2 steady-state FIFO, ISABI_PREFLIGHT_RUN=1, and stale eviction"
+                + ("" if ok_7d else f" ({json.dumps({'only_one': only_one_in_run, 'no_power': no_power_during_sync, 'mid_slots': len(mid_slots), 'res': {k: v[0] for k, v in results_7d.items()}, 'after_slots': len(after_slots_7d), 'steady_cap_2': steady_cap_2_ok, 'max_conc': max_conc[0], 'steady_res': {k: v[0] for k, v in steady_res.items()}})})"),
             )
         finally:
             RB._lead_exec, RB._spawn_lead, RB._sleep, RB._mono = real_exec, real_spawn, real_sleep, real_mono
