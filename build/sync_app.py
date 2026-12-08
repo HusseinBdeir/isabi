@@ -487,6 +487,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_kept_copies_check.py", "python"),  # --check-kept-copies: a live kept entry without its Excel copy/lines fails; restore parity; read-only
     ("isabi-app", "build/verify_sync_floor_row.mjs", "node"),  # Cloud Sync Floor row (Users & Security): floor sources, states, EN/AR/FR, 390px
     ("isabi", "build/verify_scope_replay.py", "python"),        # Phase 0 release scope replay, hook-token & failure-cause report generator (read-only)
+    ("isabi-app", "build/verify_official_input_vat.mjs", "node"),  # Official Books input VAT inside VAT suppliers' credit expenses (442, not cost), registry VAT suppliers, VAT return counted once, All Books unchanged, TB tied
 ]
 
 
