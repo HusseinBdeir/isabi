@@ -98,9 +98,10 @@ failure with the lock held (fix or drop, then `lead` again: it carries on where 
 batch until the line is empty, so the lock never sits free while changes wait (owner 2026-11-26). The leader's PC makes the batch live (owner 2026-11-26): the GitHub workflow runs
 its checks on a push to main and deploys nothing, so a GitHub outage or a red run there never stops a release.
 A main that moved while the batch was led (nobody but the leader pushes to a main under the lock, and nothing enforced
-it): before the deploy and before each push `lead` reads that main. Commits that change checks only (gate scripts under
-build/) are merged into the batch and it carries on, with no check run again; anything else stops it before the
-deploy, with nothing live (owner 2026-12-08; _catch_up has the rules, ISABI_LEAD_CATCH_UP=off turns it off).
+it): before the deploy and before each push `lead` reads that main. Commits on isabi-app main that change checks only
+(gate scripts under build/ that no other tool names) are merged into the batch and it carries on, with no check run
+again; anything else, and any commit on isabi main, stops it before the deploy, with nothing live (owner 2026-12-08;
+_catch_up has the rules, ISABI_LEAD_CATCH_UP=off turns it off).
 
 Commands
   python build/release_batch.py status [--json]
@@ -6116,26 +6117,30 @@ def _synced_shell(cwd: Path, batch: dict) -> tuple[bool, str]:
 # ahead of main, the worst place for a batch to stand.
 #
 # What is carried, and why it is safe. Before the deploy and before each push, lead reads the main it is about to
-# deploy over or push to. When that main holds commits the batch does not, the batch carries on only if every one of
-# them changes nothing but checks: gate scripts under build/ (verify_*, audit_*, check_*) and, in isabi-app, their
-# helper modules (build/_*.mjs and the like). Such a commit changes no file that is synced, staged or served, and no
-# file a step still to run reads to decide what goes live, so what was checked is still, byte for byte, what ships.
-# The batch's own tree then takes exactly those files as they are on main (never a merge by content: each file must be
-# one the batch itself left as it was on the common ancestor), in one merge commit with main as its second parent, so
-# the pushes are fast-forwards again and every commit the batch recorded keeps its name. The result is the tree main
-# would hold had that push waited for the lock as it should have.
-#   isabi-app: nothing of it is read after the commit step; the batch carries on where it was.
-#   isabi: the lock names the deployed commit and `done` wants that very commit on main, so after a merge made once the
-#          bundle is live, the deploy step runs again on the merged commit (the same bundle; about three minutes).
-# Anything else stops the batch, as before, but before the deploy rather than after it wherever that is still possible:
-# a commit that touches any other file, a file the batch changed too, a merge commit, a symlink or submodule, more
-# commits or files than CATCH_UP_MAX_*, a tree that holds uncommitted changes, any git command that fails. A main that
-# cannot be read (offline) decides nothing: the step runs as it always did.
+# deploy over or push to. When that main holds commits the batch does not, the batch carries on only if that main is
+# isabi-app's and every one of those commits changes nothing but checks: gate scripts under build/ (verify_*, audit_*,
+# check_*) and their JavaScript helper modules (build/_*.mjs), none of them a file any other tool of isabi-app names
+# (_catch_up_used_by_tools: the deploy runs isabi-app's build/pack_seed_parts.py, and whatever a tool like it loads is
+# not "a check"). Such a commit changes no file that is synced, staged or served, and no file a step still to run
+# reads, so what was checked is still, byte for byte, what ships: the bundle committed in isabi is not touched at all.
+# The batch's isabi-app tree then takes exactly those files as they are on main (never a merge by content: each file
+# must be one the batch itself left as it was on the common ancestor), in one merge commit with main as its second
+# parent, so the push is a fast-forward again and every commit the batch recorded keeps its name. The result is the
+# tree main would hold had that push waited for the lock as it should have.
+# isabi itself is never carried: its build/ holds the release tools, the deploy step runs one of its checks
+# (build/verify_live_parity.mjs) to decide whether a deploy passed, and the lock and `done` name the very commit that
+# was deployed. An isabi main that moved stops the batch, as the deploy command always did.
+# Anything else stops the batch too, as before, but before the deploy rather than after it wherever nothing has been
+# uploaded yet: a commit that touches any other file, a file the batch changed too, a merge commit, a symlink or
+# submodule, more commits or files than CATCH_UP_MAX_*, a tree that holds uncommitted changes, any git command that
+# fails. A main that cannot be read (offline) decides nothing: the step runs as it always did.
+# The record of the run (LEAD_FILE) is written right after the merge. A lead killed between the two finds an isabi-app
+# HEAD it does not know and runs every step again: slow, never wrong.
 CATCH_UP_ENV = "ISABI_LEAD_CATCH_UP"   # "off": a main that moved is not looked at; the push fails as it used to
 CATCH_UP_MAX_COMMITS = 20              # more commits than this on a main since the batch was built: a person looks
 CATCH_UP_MAX_PATHS = 60                # ...or more files changed by them
 CATCH_UP_MAX_PER_BATCH = 3             # merges of one main into one batch; a main that keeps moving stops the batch
-_CATCH_UP_APP_HELPER_RE = re.compile(r"^build/_[A-Za-z0-9_.-]+\.(?:mjs|cjs|js|py)$")
+_CATCH_UP_APP_HELPER_RE = re.compile(r"^build/_[A-Za-z0-9_.-]+\.(?:mjs|cjs|js)$")
 _CATCH_UP_REPO = {"app": "isabi-app", "site": "isabi"}
 _CATCH_UP_BLOB_MODES = ("100644", "100755")
 
@@ -6145,12 +6150,30 @@ def _catch_up_on() -> bool:
 
 
 def _catch_up_carried(kind: str, path: str) -> bool:
-    """Is `path` a file a batch may take from a main that moved without checking anything again? Checks only."""
-    if not path or path != path.strip() or "\\" in path or ".." in path.split("/"):
+    """Is `path` a file a batch may take from a main that moved without checking anything again? A check of isabi-app
+    (by its name; _catch_up_used_by_tools then asks who uses it). Never a file of isabi."""
+    if kind != "app" or not path or path != path.strip() or "\\" in path or ".." in path.split("/"):
         return False
-    if _GATE_SCRIPT_RE.match(path):
-        return True
-    return kind == "app" and bool(_CATCH_UP_APP_HELPER_RE.match(path))
+    return bool(_GATE_SCRIPT_RE.match(path) or _CATCH_UP_APP_HELPER_RE.match(path))
+
+
+def _catch_up_used_by_tools(repo: Path, kind: str, head: str, paths: list[str]) -> str:
+    """"" when no file of the batch's tree other than a check names one of `paths` (by its file name without the
+    extension, as an import or a command line would); else which file names which, or that git could not say. A
+    packer, a top-up or the server loading a "check" makes it part of what a step may run: not carried."""
+    for path in paths:
+        stem = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        if len(stem) < 4:   # noqa: PLR2004
+            return f"{path} has too short a name to tell who uses it"
+        r = _run(["grep", "-l", "-z", "-I", "-F", "-e", stem, head, "--", "build", "*.py", "*.mjs", "*.cjs"],
+                 repo, check=False, timeout=300)
+        if r.returncode not in (0, 1):
+            return f"who uses {path} could not be read"
+        for hit in r.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+            name = hit.partition(":")[2] if hit.startswith(head + ":") else hit
+            if name and name != path and not _catch_up_carried(kind, name):
+                return f"{path} is named by {name}, which is not a check"
+    return ""
 
 
 def _catch_up_entry(repo: Path, rev: str, path: str) -> tuple[str, str, str] | None:
@@ -6197,6 +6220,9 @@ def _catch_up_plan(repo: Path, kind: str, head: str, tip: str) -> tuple[dict | N
                       f"{', '.join(other[:4])}{', ...' if len(other) > 4 else ''}")   # noqa: PLR2004
     if len(touched) > CATCH_UP_MAX_PATHS:
         return None, f"{label} main's new commits ({shown}) change {len(touched)} files: more than {CATCH_UP_MAX_PATHS}"
+    used = _catch_up_used_by_tools(repo, kind, head, touched)
+    if used:
+        return None, f"{label} main gained {len(commits)} commit(s) ({shown}) that change more than checks: {used}"
     r = _run(["diff-tree", "-r", "--no-renames", "--name-status", "-z", base, tip], repo, check=False)
     if r.returncode != 0:
         return None, f"{label} main could not be compared with the commit the batch was built on"
@@ -6287,7 +6313,11 @@ def _catch_up(repo: Path, kind: str, title: str, *, may_merge: bool = True) -> t
         return "unknown", f"{label} main could not be read ({str(exc).splitlines()[0][:160]})", {}
     if not re.fullmatch(r"[0-9a-f]{40,64}", tip) or not re.fullmatch(r"[0-9a-f]{40,64}", head):
         return "unknown", f"{label} main could not be read", {}
-    if tip == head or RL._in(repo, tip, head):
+    try:
+        level = tip == head or RL._in(repo, tip, head)
+    except RL.LockError as exc:
+        return "unknown", f"{label} main could not be compared with the batch ({str(exc).splitlines()[0][:160]})", {}
+    if level:
         return "level", "", {}
     if not may_merge:
         return "blocked", (f"{label} main moved again ({tip[:7]}) after {CATCH_UP_MAX_PER_BATCH} merges of it into this "
@@ -6752,12 +6782,11 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
 
     def main_moved(key: str, lock: dict) -> tuple[str, str, str]:
         """Before the deploy and before each push: does the batch hold the main it deploys over or pushes to (see
-        "a main that moved while the batch was being led")? ("go", "", "") = run the step; ("redeploy", "", "") = the
-        isabi batch commit changed after it went live, so the deploy step runs again first; ("stop", why, what to do)
+        "a main that moved while the batch was being led")? ("go", "", "") = run the step; ("stop", why, what to do)
         = the step is not started."""
         if not _catch_up_on():
             return "go", "", ""
-        deployed = bool(RL.last_deploy(lock))
+        deployed = bool(RL.last_deploy(lock))   # written by the deploy command right before its upload
         for kind in (("app", "site") if key == "deploy" else (key.partition(":")[2],)):
             if f"push:{kind}" in st["done"]:
                 continue   # a deploy run again after that push: this batch has nothing more to bring to that main
@@ -6767,35 +6796,38 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             if verdict == "unknown":
                 say(f"[lead] note: {why}: {label} main is not compared with the batch before this step")
             elif verdict == "merged":
+                # First the record of this run: it names the commit the batch stands on, and lead again must find it.
                 st.setdefault("caughtUp", []).append({**info, "before": key, "at": RL._iso(RL._now())})
-                # The record of this run names the commits the batch stands on: lead again must find them unchanged.
-                if kind == "app":
-                    st["heads"] = {**(st.get("heads") or {}), "app": info["to"]}
-                else:
-                    st["siteAfterCommit"] = info["to"]
+                st["heads"] = {**(st.get("heads") or {}), "app": info["to"]}
                 _write_local_json(cwd, LEAD_FILE, st)
                 what = (f"{label} main gained {len(info['commits'])} commit{'s' if len(info['commits']) != 1 else ''} of "
                         f"checks while this batch was led ({', '.join(c[:7] for c in info['commits'][:4])}"
                         f"{', ...' if len(info['commits']) > 4 else ''}: "   # noqa: PLR2004
                         f"{', '.join(info['paths'][:4])}{', ...' if len(info['paths']) > 4 else ''})")   # noqa: PLR2004
-                say(f"[lead] {what}: merged into the batch as {info['to'][:7]}; nothing that ships changed, so no check runs again")
                 _log_event("caught_up", batch, step=unit["step"], key=key, ids=ids, note=what[:400])
-                if kind == "site" and key != "deploy" and (deployed or "deploy" in st["done"]):
-                    return "redeploy", "", ""
+                say(f"[lead] {what}: merged into the batch as {info['to'][:7]}; nothing that ships changed, so no check runs again")
             elif verdict == "blocked":
-                if key == "deploy" and (deployed or st.get("deployStarted")):
-                    # A deploy of this batch already ran or began: whether it runs again is the deploy command's own
-                    # call, as before (it refuses an isabi that does not hold main).
-                    say(f"[lead] note: {why}; a deploy of this batch already began, so the step runs as it is")
+                if key == "deploy" and deployed:
+                    # A deploy of this batch is recorded in the lock: its bundle may be live. Whether it is deployed
+                    # again is the deploy command's own call, as before (it refuses an isabi that does not hold main).
+                    say(f"[lead] note: {why}; a deploy of this batch is already recorded, so the step runs as it is")
                     continue
-                if deployed:
+                if deployed and kind == "app":
                     todo = (f"This batch is live and not on main: do not abort it. Merge {RL.REMOTE}/main into the batch "
-                            f"branch in {repo}, run the checks that merge calls for, then: python build/release_batch.py "
-                            f"lead --from {'push' if kind == 'app' else 'deploy'}.")
+                            f"branch in {repo} and run the checks that merge calls for, then: python build/release_batch.py "
+                            "lead --from push. What main gained is then on main beside the batch, not in the live "
+                            "bundle: it goes live with the next batch, like any change pushed to isabi-app main.")
+                elif deployed:
+                    todo = (f"This batch is live and not on main: do not abort it. Merge {RL.REMOTE}/main into the batch "
+                            f"branch in {repo} and run the checks that merge calls for, then: python build/release_batch.py "
+                            "lead --from deploy (the merged commit is deployed, then pushed).")
                 else:
-                    todo = ("Nothing of this batch is live. Give it back to the line (python build/release_batch.py abort) "
-                            "and lead again: the next batch is built on main as it is now, and its checks run on that.")
-                return "stop", f"{why}; a batch carries on only past commits that change checks alone", todo
+                    todo = ("No deploy of this batch is recorded, so its bundle is not live. Give the batch back to the "
+                            "line (python build/release_batch.py abort) and lead again: the next batch is built on main "
+                            "as it is now, and its checks run on that.")
+                only = ("isabi main is never merged into a batch being led" if kind == "site" else
+                        "a batch carries on only past commits that change checks alone")
+                return "stop", f"{why}; {only}", todo
         return "go", "", ""
 
     idx = 0
@@ -6910,17 +6942,6 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         asked = str((batch.get("probe") or {}).get("sig") or "")  # the check changes were set aside for (_peel)
         answers = bool(asked) and (key == asked or (key == "sync" and asked.startswith("sync")))
         moved = main_moved(key, lock) if key in ("deploy", "push:app", "push:site") else ("go", "", "")
-        if moved[0] == "redeploy":
-            # isabi's batch commit is no longer the one that is live (main's new checks were merged into it): the lock
-            # and `done` both want the live commit on main, so the deploy step runs again, then the pushes.
-            st["done"] = [k for k in st["done"] if k != "deploy"]
-            if "deploy" in st["secs"]:
-                n_dep = sum(1 for k in st["secs"] if k.startswith("deploy:")) + 1
-                st["secs"][f"deploy:{n_dep}"] = st["secs"].pop("deploy")
-            _write_local_json(cwd, LEAD_FILE, st)
-            say("[lead] the isabi commit that is live is not the merged one: the deploy step runs again (the same bundle)")
-            idx = next(n for n, u in enumerate(units) if u["key"] == "deploy")
-            continue
         if moved[0] == "stop":
             ok, note = False, moved[1]
             try:

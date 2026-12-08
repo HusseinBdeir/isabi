@@ -47,7 +47,7 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 40  # up to 10 of them waiting for a session's release lock; the two batch gates have 10 each
+    timeout-minutes: 60  # up to 10 of them waiting for a session's release lock; the four batch gates have 10 each
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -128,8 +128,8 @@ jobs:
         timeout-minutes: 10
         run: python3 build/verify_release_lead.py
 
-      # A main that moved while a batch was led (owner 2026-12-08): commits of checks only are merged and the batch
-      # carries on; anything else stops it before the deploy.
+      # A main that moved while a batch was led (owner 2026-12-08): commits of checks only on isabi-app main are merged
+      # and the batch carries on; anything else, and any commit on isabi main, stops it before the deploy.
       - name: Release leader and a main that moved (build/release_batch.py lead, offline)
         timeout-minutes: 10
         run: python3 build/verify_release_catch_up.py

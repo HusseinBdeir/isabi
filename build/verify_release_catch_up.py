@@ -4,10 +4,12 @@ Nobody but the leader pushes to a main while the release lock is held, and nothi
 commits of check scripts reached isabi-app main during v19.6.552: the batch deployed, its push was refused, and it was
 built and checked from the start again. Now `lead` reads the main before the deploy and before each push. This gate
 proves both halves of the rule, on real git:
-  carried   commits that change checks only (gate scripts under build/, and in isabi-app their helper modules) are
-            merged into the batch, which carries on with no step run again; what ships is byte for byte what was checked
-  stopped   anything else stops the batch, before the deploy while nothing is live: a file that ships, a file the batch
-            changed too, a merge commit, a symlink, a tree with uncommitted changes, a main that keeps moving
+  carried   commits on isabi-app main that change checks only (gate scripts under build/ and their JavaScript helper
+            modules, none of them named by another tool) are merged into the batch, which carries on with no step run
+            again; the bundle committed in isabi is not touched, so what ships is byte for byte what was checked
+  stopped   anything else stops the batch, before the deploy while nothing is uploaded: any commit on isabi main, a
+            file that ships, a check a tool loads, a file the batch changed too, a merge commit, a symlink, a tree with
+            uncommitted changes, a main that keeps moving
 
 Offline, like verify_release_lead.py (whose stand-ins it follows): two bare repositories in a temp folder stand in for
 isabi and isabi-app, each session is a pair of clones, the leader's commands are recorded stand-ins, and the pushes
@@ -85,8 +87,11 @@ def plan_cases(tmp: pathlib.Path) -> None:
     A, B = U / "a", U / "b"
     for c in (A, B):
         git(tmp, "clone", "-q", "-c", "core.autocrlf=false", str(tmp / "u.git"), str(c))
-    for rel, body in (("js/app.js", "app\n"), ("build/verify_a.mjs", "// a\n"), ("build/_h.mjs", "// h\n"),
-                      ("build/i18n_dict.json", "{}\n"), ("build/release_batch.py", "# tool\n")):
+    for rel, body in (("js/app.js", "app\n"), ("build/verify_a.mjs", "// a\n"), ("build/_help.mjs", "// h\n"),
+                      ("build/i18n_dict.json", "{}\n"), ("build/release_batch.py", "# tool\n"),
+                      ("build/verify_used.py", "# a check a tool loads\n"), ("build/_used.mjs", "// a helper a tool loads\n"),
+                      ("build/pack_tool.py", "import verify_used  # a tool, not a check\n"),
+                      ("build/driver_tool.mjs", "import { x } from './_used.mjs';\n")):
         put(A / rel, body)
     git(A, "add", "-A")
     git(A, "commit", "-q", "-m", "seed")
@@ -116,16 +121,21 @@ def plan_cases(tmp: pathlib.Path) -> None:
 
     v, why, info, b, a = case("app", None)
     check(v == "level" and a == b, "13 a batch that holds main: level, nothing changes")
-    v, why, info, b, a = case("app", {"build/verify_a.mjs": "// a2\n", "build/_h.mjs": "// h2\n"})
+    v, why, info, b, a = case("app", {"build/verify_a.mjs": "// a2\n", "build/_help.mjs": "// h2\n"})
     check(v == "merged" and a != b and info["from"] == b and info["to"] == a and parents(A, a)[0] == b
-          and sorted(info["paths"]) == ["build/_h.mjs", "build/verify_a.mjs"],
+          and sorted(info["paths"]) == ["build/_help.mjs", "build/verify_a.mjs"],
           "13 isabi-app: a gate script and a gate helper module are carried")
-    v, why, info, b, a = case("site", {"build/_h.mjs": "// h3\n"})
-    check(v == "blocked" and a == b and "change more than checks: build/_h.mjs" in why,
-          "13 isabi: a helper module under build/ is release tooling, never carried")
-    v, why, info, b, a = case("site", {"build/release_batch.py": "# tool 2\n", "build/verify_a.mjs": "// a3\n"})
-    check(v == "blocked" and a == b and "build/release_batch.py" in why,
-          "13 isabi: the release tools themselves are never carried, even beside a check")
+    v, why, info, b, a = case("site", {"build/verify_a.mjs": "// a3\n"})
+    check(v == "blocked" and a == b and "change more than checks: build/verify_a.mjs" in why,
+          "13 isabi: not even a gate script is carried (the deploy step runs one of isabi's checks to judge the deploy)")
+    v, why, info, b, a = case("site", {"build/release_batch.py": "# tool 2\n"})
+    check(v == "blocked" and a == b and "build/release_batch.py" in why, "13 isabi: the release tools themselves are never carried")
+    v, why, info, b, a = case("app", {"build/verify_used.py": "# changed\n"})
+    check(v == "blocked" and a == b and "build/verify_used.py is named by build/pack_tool.py, which is not a check" in why,
+          "13 isabi-app: a check that a tool loads (as the deploy loads the seed packer) is not carried")
+    v, why, info, b, a = case("app", {"build/_used.mjs": "// changed\n", "build/verify_a.mjs": "// a3b\n"})
+    check(v == "blocked" and a == b and "build/_used.mjs is named by build/driver_tool.mjs" in why,
+          "13 isabi-app: a helper module that a tool imports is not carried, nor the check pushed beside it")
     v, why, info, b, a = case("app", {"build/i18n_dict.json": '{"k": 1}\n'})
     check(v == "blocked" and a == b and "build/i18n_dict.json" in why,
           "13 isabi-app: a file under build/ that feeds what ships (the translation dictionary) is never carried")
@@ -211,14 +221,19 @@ def plan_cases(tmp: pathlib.Path) -> None:
     check(all(not RB._catch_up_carried(k, p) for k, p in (
         ("app", "js/verify_x.js"), ("app", "build/../js/verify_x.mjs"), ("app", "build/verify_x.json"), ("app", "build\\verify_x.py"),
         ("app", "build/topup_from_sharepoint.py"), ("app", "build/private_namebook.json"), ("app", "sw.js"),
+        ("app", "build/pack_seed_parts.py"), ("app", "build/_helper.py"), ("app", ""), ("app", " build/verify_x.py"),
         ("site", "app/js/verify_x.js"), ("site", "functions/verify_x.js"), ("site", "build/sync_app.py"),
         ("site", "build/deploy_cloudflare.py"), ("site", "build/stage_pages_bundle.py"), ("site", "build/_browser_lanes.py"),
-        ("site", ".github/workflows/deploy.yml"), ("site", "migrations/0001_schema.sql"), ("app", ""), ("app", " build/verify_x.py")))
+        ("site", ".github/workflows/deploy.yml"), ("site", "migrations/0001_schema.sql"),
+        ("site", "build/verify_live_parity.mjs"), ("site", "build/verify_release_lead.py"), ("site", "build/check_x.py")))
           and all(RB._catch_up_carried(k, p) for k, p in (
               ("app", "build/verify_x.mjs"), ("app", "build/audit_i18n.py"), ("app", "build/_browser_slot.mjs"),
-              ("site", "build/verify_release_lead.py"), ("site", "build/check_x.py"))),
-          "13 carried: gate scripts under build/ (and isabi-app's gate helpers); never: anything that is synced, staged, "
-          "served, run by a step still to come, or outside build/")
+              ("app", "build/sub/check_x.py"))),
+          "13 carried by name: isabi-app's gate scripts and their JavaScript helpers; never: a file of isabi, anything "
+          "that is synced, staged or served, a Python helper, a generator, or a file outside build/")
+    deploy_src = (BUILD / "deploy_cloudflare.py").read_text(encoding="utf-8")
+    check("verify_live_parity.mjs" in deploy_src and not RB._catch_up_carried("site", "build/verify_live_parity.mjs"),
+          "13 the deploy command runs isabi's build/verify_live_parity.mjs to judge a deploy: that is why isabi is never carried")
 
 
 def main(native_slice: bool = False) -> int:  # noqa: PLR0915
@@ -377,38 +392,37 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
               and shown(seed_app, f"{app_tip}:js/c3.js") == "c3\n" and not (D_app / "build" / "verify_b.mjs").exists(),
               "3 a check that main deleted is gone after the merge, one it added is there, the change is untouched")
 
-        # ------------------------------------------------------------------ 4. isabi: checks pushed before the deploy
+        # ------------------------------------------------------------------ 4. isabi is never carried: before the deploy
         e4 = join("c4")
-        pushed.clear()
-        hooks["before:sync"] = lambda: pushed.append(outside(P, {"build/verify_y.py": "# gate y, new\n"}))
+        live_before = os.environ[V.LIVE]
+        hooks["before:sync"] = lambda: outside(P, {"build/verify_y.py": "# gate y, new\n"})
         state, msg, out, ks = lead(holder="driver")
-        app_tip, site_tip = mains()
-        cu = log_recs()[-1].get("caughtUp") or []
-        par = parents(seed, site_tip)
-        check(state == "SHIPPED" and ks == FULL and len(cu) == 1 and cu[0]["repo"] == "isabi" and cu[0]["before"] == "deploy",
-              "4 checks pushed to isabi main before the deploy: merged, then deployed once and shipped")
-        check(len(par) == 2 and par[1] == pushed[0] and shown(seed, f"{site_tip}:build/verify_y.py") == "# gate y, new\n"
-              and "isabi-mfg-v" + log_recs()[-1]["version"] in (shown(seed, f"{site_tip}:app/sw.js") or "")
-              and git(seed, "diff", "--name-only", par[0], site_tip).split() == ["build/verify_y.py"],
-              "4 isabi main ends on the merge: the synced bundle as it was committed, plus the pushed check, nothing else")
+        lock4 = RL.read_remote_lock(S)[1]
+        check(state == "FAILED" and ks == FULL[:4] and "isabi main is never merged into a batch being led" in msg
+              and "its bundle is not live" in msg and "release_batch.py abort" in msg and os.environ[V.LIVE] == live_before
+              and not RL.last_deploy(lock4) and RL.held_by_me(lock4, D) and "merged into the batch" not in out,
+              "4 a check pushed to isabi main before the deploy: never merged; the batch stops before the deploy, nothing live")
+        quiet(RB.abort, D)
+        state, msg, out, ks = lead(holder="driver")
+        _a, site_tip = mains()
+        check(state == "SHIPPED" and ks == FULL and shown(seed, f"{site_tip}:build/verify_y.py") == "# gate y, new\n"
+              and V.entry(S, e4["id"]).get("state") == "shipped" and lock_free(),
+              "4 given back to the line and led again, it ships on isabi main as it is now")
 
-        # ------------------------------------------------------------------ 5. isabi: checks pushed after the deploy
+        # ------------------------------------------------------------------ 5. isabi is never carried: after the deploy
         e5 = join("c5")
-        pushed.clear()
-        deployed_shas: list[str] = []
-        hooks["after:deploy"] = lambda: (deployed_shas.append(git(D, "rev-parse", "HEAD")),
-                                         pushed.append(outside(P, {"build/check_z.py": "# check z\n"})))
+        hooks["after:deploy"] = lambda: outside(P, {"build/check_z.py": "# check z\n"})
         state, msg, out, ks = lead(holder="driver")
-        app_tip, site_tip = mains()
-        rec5 = log_recs()[-1]
-        check(state == "SHIPPED" and ks == ["main:desktop", "main:mobile", "main:boot", "sync", "deploy", "push:app", "deploy", "push:site"],
-              "5 checks pushed to isabi main after the batch went live: merged before the isabi push, and the deploy step "
-              "runs again on the merged commit (no check, no sync again)")
-        check("the deploy step runs again" in out and site_tip == git(D, "rev-parse", "HEAD") and site_tip != deployed_shas[0]
-              and parents(seed, site_tip) == [deployed_shas[0], pushed[0]] and "deploy:1" in rec5["secs"] and "deploy" in rec5["secs"],
-              "5 what is on isabi main is the commit of the second deploy: the first one with main's check merged in")
-        check(V.entry(S, e5["id"]).get("state") == "shipped" and lock_free(),
-              "5 `done` accepted it: the last deploy under the lock is the commit on isabi main")
+        check(state == "FAILED" and ks == FULL[:6] and "is live and not on main: do not abort" in msg
+              and "lead --from deploy" in msg and "isabi main is never merged" in msg and "merged into the batch" not in out,
+              "5 a check pushed to isabi main after the batch went live: never merged, the isabi push is not tried, and the "
+              "message says the batch is live")
+        git(D, "merge", "-q", "--no-edit", "origin/main")   # what the message asks for, by hand
+        state, msg, out, ks = lead(from_step="deploy")
+        _a, site_tip = mains()
+        check(state == "SHIPPED" and ks == ["deploy", "push:app", "push:site"] and site_tip == git(D, "rev-parse", "HEAD")
+              and V.entry(S, e5["id"]).get("state") == "shipped" and lock_free(),
+              "5 merged by hand as the message says, lead --from deploy deploys the merged commit and ships it")
 
         # ------------------------------------------------------------------ 6. a file that ships, before the deploy
         e6 = join("c6")
@@ -418,7 +432,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         lock6 = RL.read_remote_lock(S)[1]
         check(state == "FAILED" and ks == ["main:desktop", "main:mobile", "main:boot", "sync"] and "deploy" not in ks,
               "6 a commit that changes a file that ships reaches isabi-app main: the batch stops before the deploy")
-        check("stopped before" in msg and "change more than checks: js/other.js" in msg and "Nothing of this batch is live" in msg
+        check("stopped before" in msg and "change more than checks: js/other.js" in msg and "its bundle is not live" in msg
               and "release_batch.py abort" in msg and os.environ[V.LIVE] == live_before and RL.held_by_me(lock6, D)
               and not RL.last_deploy(lock6),
               "6 the message names the file and what to do; nothing went live and the lock is still the leader's")
@@ -442,12 +456,32 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         hooks["after:deploy"] = lambda: outside(P_app, {"js/late.js": "late\n"}, "feat: pushed past the lock, late")
         state, msg, out, ks = lead(holder="driver")
         check(state == "FAILED" and ks == ["main:desktop", "main:mobile", "main:boot", "sync", "deploy"]
-              and "is live and not on main: do not abort" in msg and "lead --from push" in msg and "js/late.js" in msg,
+              and "is live and not on main: do not abort" in msg and "lead --from push" in msg and "js/late.js" in msg
+              and "it goes live with the next batch" in msg,
               "7 the same after the batch went live: the push is not tried, and the message says the batch is live")
         git(D_app, "merge", "-q", "--no-edit", "origin/main")   # what the message asks for, by hand
         state, msg, out, ks = lead(from_step="push")
         check(state == "SHIPPED" and ks == ["push:app", "push:site"] and V.entry(S, e7["id"]).get("state") == "shipped" and lock_free(),
               "7 merged by hand as the message says, lead --from push ships it")
+
+        # ------------------------------------------------------------------ 7b. a deploy that began and uploaded nothing
+        e7b = join("c7b")
+        live_before = os.environ[V.LIVE]
+        hooks["before:deploy"] = lambda: outside(P_app, {"js/mid.js": "mid\n"}, "feat: pushed while the deploy was starting")
+        fail["deploy"] = 1
+        state, msg, out, ks = lead(holder="driver")
+        lead_rec = json.loads((RL.git_dir(D) / RB.LEAD_FILE).read_text(encoding="utf-8"))
+        check(state == "FAILED" and ks == FULL[:5] and "stopped at step deploy" in msg and lead_rec.get("deployStarted")
+              and not RL.last_deploy(RL.read_remote_lock(S)[1]),
+              "7b the deploy command starts and fails before its upload (nothing is recorded in the lock)")
+        state, msg, out, ks = lead()
+        check(state == "FAILED" and ks == [] and "stopped before" in msg and "js/mid.js" in msg and "its bundle is not live" in msg
+              and os.environ[V.LIVE] == live_before,
+              "7b isabi-app main gained a file that ships meanwhile: lead again stops before the deploy, not after it")
+        quiet(RB.abort, D)
+        state, msg, out, ks = lead(holder="driver")
+        check(state == "SHIPPED" and ks == FULL and V.entry(S, e7b["id"]).get("state") == "shipped" and lock_free(),
+              "7b given back and led again, it ships")
 
         # ------------------------------------------------------------------ 8. turned off: as before
         e8 = join("c8")
@@ -466,7 +500,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         e9 = join("c9", {"build/verify_a.mjs": "// gate a, the change's own\n"})
         hooks["before:sync"] = lambda: outside(P_app, {"build/verify_a.mjs": "// gate a, main's\n"})
         state, msg, out, ks = lead(holder="driver")
-        check(state == "FAILED" and "deploy" not in ks and "both changed build/verify_a.mjs" in msg and "Nothing of this batch is live" in msg,
+        check(state == "FAILED" and "deploy" not in ks and "both changed build/verify_a.mjs" in msg and "its bundle is not live" in msg,
               "9 main and the batch both changed the same check: never merged by content, the batch stops before the deploy")
         quiet(RB.abort, D)
         left9 = [e["id"] for e in RB.read_line(S) if e.get("state") == "waiting"]
