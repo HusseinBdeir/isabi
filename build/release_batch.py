@@ -5466,7 +5466,7 @@ def _keep_pass(cwd: Path, app: Path, key: str, trees: dict, unit_key: str, *, se
     that rewrote a file ran the steps after it on other contents), and never a sync while a gate is set aside."""
     if not key:
         return False
-    if unit_key.startswith("sync") and GSA.load():
+    if (unit_key.startswith("sync") or unit_key == BROWSER_FREE_KEY) and GSA.load():
         return False
     if _trees_key(cwd, app)[0] != key:
         return False
@@ -6429,6 +6429,10 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             level = "full" if (full or not shell) else "suites"
             want = ("static", "gates", "main", "sync") if level == "full" else ("static", "gates", "main")
         units = [u for u in _lead_units(wt_site, wt_app, batch, scope=batch["scope"]) if u["step"] in want]
+        bf_unit = _browser_free_unit(wt_site, wt_app)
+        if bf_unit is not None:   # the last static check: seconds-fast ones answer first
+            units.insert(max((n + 1 for n, u in enumerate(units) if u["step"] == "static"), default=0), bf_unit)
+        bf_passes: Path | None = None   # its gate passes, handed to the sync step when the trees are still the same
         tkey, trees = _trees_key(wt_site, wt_app)
         have = _load_passes(tkey) if _passes_on() else {}
         void_at = _void_at(cwd, parts) if have else None
@@ -6562,10 +6566,17 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             except BatchError as exc:
                 return "FAILED", f"{label}: {exc}"
             unit_env, notes_file = env, None
+            bf_out: Path | None = None
+            if key == BROWSER_FREE_KEY and any(u["key"] == "sync" for u in units):
+                bf_out = logs / f"{tag}-{i:02d}-browser-free-passes.json"
+                bf_out.unlink(missing_ok=True)
+                unit_env = {**env, GATE_PASSES_OUT_ENV: str(bf_out)}
             if key == "sync":   # what sync_app.py notes beside its timings: a gate it left out (set aside) among them
                 notes_file = logs / f"{tag}-{i:02d}-sync-telemetry.json"
                 notes_file.unlink(missing_ok=True)
                 unit_env = {**env, SYNC_TELEMETRY_ENV: str(notes_file)}
+                if bf_passes is not None:   # the browser-free gates passed on these same trees: not run again
+                    unit_env[GATE_PASSES_IN_ENV] = str(bf_passes)
             t0, tries, rc = time.monotonic(), 1, 0
             on_bat = False
             while True:
@@ -6595,6 +6606,10 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                                   "first; say so to the owner rather than joining with --no-ticket.")
             say(f"[preflight] PASS {label} ({secs:.0f}s{', on try ' + str(tries) if tries > 1 else ''})")
             ran.append(key)
+            if bf_out is not None:
+                # Handed on only when sync_app.py found both trees untouched at every pass and they still read the same.
+                if _read_json_file(bf_out).get("clean") is True and tkey and _trees_key(wt_site, wt_app)[0] == tkey:
+                    bf_passes = bf_out
             s_notes = _read_sync_notes(notes_file) if notes_file is not None else {}
             s_extra = _read_sync_extra(notes_file) if notes_file is not None else {}
             left_out = s_notes.get("setAsideGates") or []
@@ -6763,6 +6778,36 @@ def _static_units(cwd: Path, app: Path) -> list[dict]:
                       "argv": [sys.executable if rel.endswith(".py") else "node", rel, *args], "env": env,
                       "timeout": STATIC_GATE_TIMEOUT_S, "retry": True})
     return units
+
+
+# Every release gate that opens no browser, in the entry ticket (owner 2026-12-08, "build both suggestions"). v19.6.554
+# left the input VAT change out on verify_typo_hygiene_unit.mjs, a 2 s gate in a node vm sandbox that no ticket ran (a
+# preflight with no sync step runs none of sync_app.py's RELEASE_GATES), and getting back in took about 12 hours of
+# preflights under load. `sync_app.py --browser-free-gates` runs its "unit" tier (every RELEASE_GATES entry that opens no
+# browser; the gates on the synced bundle left out) in parallel, as the last static check of preflight: 2 to 6 minutes
+# on a loaded PC. Preflight only: lead's sync step runs that tier first anyway. A tree whose sync_app.py does not know
+# the flag (an older main) is left as it was. At the full level its gate passes go to the sync step after it (the same
+# trees, read again), so no gate runs twice.
+BROWSER_FREE_FLAG = "--browser-free-gates"
+BROWSER_FREE_KEY = "static:browser-free-gates"
+BROWSER_FREE_TIMEOUT_S = 1800
+BROWSER_FREE_JOBS = "4"   # ISABI_SYNC_JOBS unless the shell sets one: a preflight shares the PC with a leader's sync
+
+
+def _browser_free_unit(cwd: Path, app: Path) -> dict | None:
+    """The browser-free release gates as one static unit of preflight, or None when these trees cannot run them."""
+    try:
+        src = (cwd / "build" / "sync_app.py").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if f'"{BROWSER_FREE_FLAG}"' not in src:
+        return None
+    env = {"ISABI_ROOT": str(cwd), "ISABI_APP_SRC": str(app), "ISABI_SYNC_IN_PROGRESS": "1",
+           "ISABI_SYNC_JOBS": (os.environ.get("ISABI_SYNC_JOBS") or "").strip() or BROWSER_FREE_JOBS}
+    # retry: no. sync_app.py runs a failed gate once more itself; the whole tier is never run a second time.
+    return {"step": "static", "key": BROWSER_FREE_KEY, "cwd": cwd, "env": env, "timeout": BROWSER_FREE_TIMEOUT_S,
+            "label": f"python build/sync_app.py {BROWSER_FREE_FLAG} (every release gate that opens no browser, in parallel)",
+            "argv": [sys.executable, "build/sync_app.py", BROWSER_FREE_FLAG], "retry": False}
 # sync_app.py stops a release gate after 600 s, and a browser gate spends part of that queued for the PC's one browser
 # slot. The leader goes next but never interrupts a running suite (a speed run takes 10 to 20 minutes), so lead allows
 # each gate this long instead (sync_app.py reads ISABI_GATE_TIMEOUT_S; a value the caller already set is kept).
@@ -6990,9 +7035,14 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
     """Run one command with its output in `log`. While it runs the release lock is renewed every LEAD_RENEW_S (a suite
-    can wait 45 minutes for the PC's browser slot). Exit code; -9 = over its time limit, -2 = could not start."""
+    can wait 45 minutes for the PC's browser slot). Exit code; -9 = over its time limit, -2 = could not start.
+    The limit of a gates, main or sync step is its own time (owner 2026-12-08, as _gate_clock.py does per gate): the
+    time it queued for the browser moves the limit on, overlaps counted once, up to GC.slot_wait_max_s(). A sync step's
+    gates queue inside sync_app.py: their folders sit in the step's own (GC.STEP_WAIT_DIR_ENV), read nested; that
+    reading only moves the limit (sync_app.py reports each gate's queue in its telemetry)."""
     wait_dir = ""
     reader = None
+    step_reader = None
     try:
         with open(log, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"$ {' '.join(unit['argv'])}    (in {unit['cwd']})\n")
@@ -7002,6 +7052,12 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
                 wait_dir = tempfile.mkdtemp(prefix="isabi-step-wait-")
                 run_env[GC.WAIT_DIR_ENV] = wait_dir
                 reader = GC.WaitReader(wait_dir, not_before_ms=time.time() * 1000.0)
+            elif unit.get("step") == "sync" and not run_env.get(GC.STEP_WAIT_DIR_ENV):
+                wait_dir = tempfile.mkdtemp(prefix="isabi-step-wait-")
+                run_env[GC.STEP_WAIT_DIR_ENV] = wait_dir
+                step_reader = GC.WaitReader(wait_dir, not_before_ms=time.time() * 1000.0, nested=True)
+            clock = reader or step_reader
+            cap = float(GC.slot_wait_max_s())
             proc = subprocess.Popen(unit["argv"], cwd=str(unit["cwd"]), env=BL.with_battery_env(run_env), stdout=fh,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             started = renewed = time.monotonic()
@@ -7010,9 +7066,12 @@ def _lead_exec(unit: dict, log: Path, env: dict, cwd: Path) -> int:
                     return proc.wait(timeout=LEAD_POLL_S)
                 except subprocess.TimeoutExpired:
                     pass
-                if time.monotonic() - started > unit.get("timeout", 3600):
+                limit = float(unit.get("timeout", 3600))
+                credit = min(clock.queued_s(), cap) if clock is not None else 0.0
+                if time.monotonic() - started > limit + credit:
                     _kill_tree(proc)
-                    fh.write(f"\n[lead] stopped: over its limit of {unit.get('timeout', 3600)} s\n")
+                    fh.write(f"\n[lead] stopped: over its limit of {unit.get('timeout', 3600)} s"
+                             + (f" (+{credit:.0f} s it queued for the browser)" if credit >= 1 else "") + "\n")
                     return -9
                 if not unit.get("no_renew") and time.monotonic() - renewed >= LEAD_RENEW_S:
                     renewed = time.monotonic()

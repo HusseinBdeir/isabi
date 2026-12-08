@@ -78,6 +78,8 @@ FAKE_GATE = textwrap.dedent(r"""
     if mode == "slot-gave-up":
         print("Error: Timed out after 2700s waiting for browser-suite slot C:/x.lock; currently held by y.")
         sys.exit(1)
+    if os.environ.get("ISABI_STEP_WAIT_DIR"):
+        print("STEP-DIR-SEEN")
     if q > 0:
         s = time.time() * 1000
         write([[s, 0]])
@@ -97,7 +99,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="isabi-gate-clock-test-"))
     gate = tmp / "gate.py"
     gate.write_text(FAKE_GATE, encoding="utf-8")
-    base_env = {k: v for k, v in os.environ.items() if k not in (GC.WAIT_DIR_ENV, GC.WAIT_MAX_ENV)}
+    base_env = {k: v for k, v in os.environ.items() if k not in (GC.WAIT_DIR_ENV, GC.WAIT_MAX_ENV, GC.STEP_WAIT_DIR_ENV)}
     try:
         # 1. The reader: two processes' waits overlap once, an open wait runs to now, junk is passed over, no wait is
         #    older than the gate, folded waits count.
@@ -339,6 +341,65 @@ def main() -> int:
             check(first == "HELD" and not r11.timed_out and r11.returncode == 0 and r11.queued_s >= 3 and "PASSED" in r11.stdout,
                   "11 a node gate queued about 4.5 s behind a held browser slot passes a 3 s limit (real _browser_slot.mjs)",
                   f"first={first!r} timed_out={r11.timed_out} rc={r11.returncode} queued={r11.queued_s} out={r11.stdout[-200:]!r} err={r11.stderr[-300:]!r}")
+
+        # 12. A whole step's limit is its own time too (owner 2026-12-08: a preflight --full sync step stopped at 6,000 s
+        #     with no gate failed, after one gate queued 1,782 s): its gates' folders sit in the step's folder.
+        d12 = tmp / "step12"
+        (d12 / "g1").mkdir(parents=True)
+        (d12 / "g2").mkdir()
+        (d12 / "31.json").write_text(json.dumps({"v": 1, "pid": 31, "waits": [[0, 1000]]}), encoding="utf-8")
+        (d12 / "g1" / "32.json").write_text(json.dumps({"v": 1, "pid": 32, "waits": [[2000, 5000]]}), encoding="utf-8")
+        (d12 / "g2" / "33.json").write_text(json.dumps({"v": 1, "pid": 33, "waits": [[4000, 7000]]}), encoding="utf-8")
+        flat12 = GC.WaitReader(str(d12), alive=lambda pid: True).queued_s(now_ms=10000)
+        nest12 = GC.WaitReader(str(d12), alive=lambda pid: True, nested=True).queued_s(now_ms=10000)
+        check(flat12 == 1.0 and nest12 == 6.0, "12 a step's reader reads its gates' folders too, overlaps once (a gate's reader: its own only)",
+              f"flat={flat12} nested={nest12}")
+        step_dir = tmp / "step12b"
+        step_dir.mkdir()
+        r12 = GC.run_gate_process([sys.executable, str(gate)], cwd=str(tmp),
+                                  env={**base_env, GC.STEP_WAIT_DIR_ENV: str(step_dir), "QUEUE_S": "1", "WORK_S": "0.2"}, timeout_s=30)
+        kept12 = [p for p in step_dir.iterdir() if p.is_dir()]
+        check(r12.returncode == 0 and len(kept12) == 1 and any(kept12[0].glob("*.json")) and "STEP-DIR-SEEN" not in r12.stdout
+              and abs(GC.WaitReader(str(step_dir), nested=True).queued_s() - r12.queued_s) < 0.5,
+              "12 in a step, a gate's folder is made in the step's folder and kept for it; the gate never sees the step's folder",
+              f"rc={r12.returncode} kept={kept12} out={r12.stdout[-120:]!r}")
+        r12b = GC.run_gate_process([sys.executable, str(gate)], cwd=str(tmp),
+                                   env={**base_env, GC.STEP_WAIT_DIR_ENV: str(tmp / "no-such-step"), "WORK_S": "0.1"}, timeout_s=30)
+        check(r12b.returncode == 0 and not (tmp / "no-such-step").exists(), "12 a step folder that does not exist is ignored (the gate's own, removed after)")
+
+        import release_batch as RB  # noqa: PLC0415
+        sync_standin = tmp / "sync_standin.py"
+        sync_standin.write_text(textwrap.dedent(f"""
+            import os, sys
+            sys.path.insert(0, {json.dumps(str(BUILD))})
+            import _gate_clock as GC
+            r = GC.run_gate_process([sys.executable, {json.dumps(str(gate))}], cwd=os.getcwd(), env=dict(os.environ), timeout_s=60)
+            print("INNER rc=%s queued=%.1f" % (r.returncode, r.queued_s))
+            sys.exit(r.returncode or 0)
+        """), encoding="utf-8")
+        saved_poll = RB.LEAD_POLL_S
+        RB.LEAD_POLL_S = 0.25
+        try:
+            env12 = {k: v for k, v in base_env.items() if k != GC.STEP_WAIT_DIR_ENV}
+            u12 = {"step": "sync", "key": "sync", "argv": [sys.executable, str(sync_standin)], "cwd": tmp, "timeout": 3, "no_renew": True}
+            log12 = tmp / "lead12.log"
+            t12 = time.monotonic()
+            rc12 = RB._lead_exec(u12, log12, {**env12, "QUEUE_S": "4", "WORK_S": "0.5"}, tmp)
+            took12 = time.monotonic() - t12
+            check(rc12 == 0 and took12 > 3.5 and "INNER rc=0" in log12.read_text(encoding="utf-8", errors="replace")
+                  and "_queued_secs" not in u12,
+                  "12 lead: a sync step whose gate queued 4 s passes a 3 s step limit (its queue is not counted twice as the step's)",
+                  f"rc={rc12} took={took12:.1f} log={log12.read_text(encoding='utf-8', errors='replace')[-300:]!r}")
+            u12b = dict(u12, timeout=2)
+            rc12b = RB._lead_exec(u12b, log12, {**env12, "QUEUE_S": "0", "WORK_S": "30"}, tmp)
+            check(rc12b == -9 and "over its limit of 2 s" in log12.read_text(encoding="utf-8", errors="replace"),
+                  "12 lead: a sync step that works past its limit is still stopped there", f"rc={rc12b}")
+            u12c = {"step": "main", "key": "main:desktop", "argv": [sys.executable, str(gate)], "cwd": tmp, "timeout": 3, "no_renew": True}
+            rc12c = RB._lead_exec(u12c, log12, {**env12, "QUEUE_S": "4", "WORK_S": "0.5"}, tmp)
+            check(rc12c == 0 and float(u12c.get("_queued_secs") or 0) >= 3.5,
+                  "12 lead: a suite's time queued for the browser moves its step limit on as well", f"rc={rc12c} q={u12c.get('_queued_secs')}")
+        finally:
+            RB.LEAD_POLL_S = saved_poll
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nverify_gate_clock: {PASS} passed, {FAIL} failed")

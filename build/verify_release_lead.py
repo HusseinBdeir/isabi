@@ -2797,6 +2797,113 @@ def main() -> int:  # noqa: PLR0915
               and keys(n_e) == ["deploy", "push:app", "push:site"] and V.entry(S[0], sc2["id"]).get("state") == "shipped",
               "14e a batch resumed after its commit from a record with no static step runs deploy and the pushes only")
 
+        # 14f. every release gate that opens no browser is in the entry ticket (owner 2026-12-08: v19.6.554 left a change
+        # out on a 2 s vm-sandbox gate no ticket ran): preflight runs `sync_app.py --browser-free-gates` as its last static
+        # check when main's sync_app.py knows the flag; at the full level its gate passes go to the sync step; lead never.
+        bf_unit_none = RB._browser_free_unit(st_site, st_app)
+        put(st_site / "build/sync_app.py", '# knows "--browser-free-gates"\n')
+        saved_jobs = os.environ.pop("ISABI_SYNC_JOBS", None)
+        try:
+            bf_u = RB._browser_free_unit(st_site, st_app)
+        finally:
+            if saved_jobs is not None:
+                os.environ["ISABI_SYNC_JOBS"] = saved_jobs
+        check(bf_unit_none is None and bf_u is not None and bf_u["key"] == RB.BROWSER_FREE_KEY and bf_u["step"] == "static"
+              and bf_u["argv"][1:] == ["build/sync_app.py", "--browser-free-gates"] and bf_u["cwd"] == st_site
+              and bf_u["env"]["ISABI_APP_SRC"] == str(st_app) and bf_u["env"]["ISABI_SYNC_IN_PROGRESS"] == "1"
+              and bf_u["env"]["ISABI_SYNC_JOBS"] == RB.BROWSER_FREE_JOBS and bf_u["retry"] is False
+              and bf_u["timeout"] == RB.BROWSER_FREE_TIMEOUT_S and "static:browser-free-gates" not in [u["key"] for u in RB._static_units(st_site, st_app)],
+              "14f the browser-free gates are one static unit when the tree's sync_app.py knows the flag (none otherwise), "
+              "never part of lead's static checks")
+        git(seed, "fetch", "-q", "origin")
+        git(seed, "checkout", "-q", "-f", "-B", "main", "origin/main")
+        seed_sa = seed / "build" / "sync_app.py"
+        seed_sa_before = seed_sa.read_text(encoding="utf-8") if seed_sa.is_file() else None
+        put(seed_sa, (seed_sa_before or "") + '\n# knows "--browser-free-gates"\n')
+        git(seed, "add", "-A")
+        git(seed, "commit", "-q", "-m", "sync_app.py knows --browser-free-gates")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        bf_seen: dict[str, dict] = {}
+        bf_clean = {"v": True}
+
+        def bf_spy(unit, log, env, cwd):
+            k = unit["key"]
+            if k in (RB.BROWSER_FREE_KEY, "sync"):
+                bf_seen[k] = {"out": env.get(RB.GATE_PASSES_OUT_ENV), "in": env.get(RB.GATE_PASSES_IN_ENV),
+                              "src": (unit.get("env") or {}).get("ISABI_APP_SRC"), "cwd": str(unit.get("cwd"))}
+            if k == RB.BROWSER_FREE_KEY and env.get(RB.GATE_PASSES_OUT_ENV):
+                pathlib.Path(env[RB.GATE_PASSES_OUT_ENV]).write_text(json.dumps(
+                    {"v": 1, "clean": bf_clean["v"], "gates": {"isabi-app/build/verify_typo_hygiene_unit.mjs": {"at": "2026-12-08T00:00:00Z", "secs": 2.1}}}),
+                    encoding="utf-8")
+            return fake_exec(unit, log, env, cwd)
+
+        RB._lead_exec = bf_spy
+        try:
+            V.feature(apps[0], "wt/bf_pf", {"js/bf_pf.js": "bf_pf\n"})
+            tick()
+            n_bf = len(calls)
+            st_bf, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_pf change", app_branch="wt/bf_pf")
+            pf_seen = dict(bf_seen.get(RB.BROWSER_FREE_KEY) or {})
+            check(st_bf == "PASSED" and keys(n_bf)[:4] == [theme, pre, RB.BROWSER_FREE_KEY, "main:desktop"]
+                  and pf_seen.get("out") is None and str(pf_seen.get("src") or "").endswith("isabi-app")
+                  and pf_seen.get("src") != str(D.parent / "isabi-app"),
+                  "14f preflight runs the browser-free gates after the other static checks, before any suite, on its own "
+                  "sandbox trees (no sync step at this level: no passes file)", f"{keys(n_bf)} {pf_seen}")
+            bf_seen.clear()
+            V.feature(apps[0], "wt/bf_full", {"js/bf_full.js": "bf_full\n"})
+            tick()
+            n_bff = len(calls)
+            st_bff, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_full change", app_branch="wt/bf_full", full=True)
+            out_f = (bf_seen.get(RB.BROWSER_FREE_KEY) or {}).get("out")
+            in_f = (bf_seen.get("sync") or {}).get("in")
+            check(st_bff == "PASSED" and keys(n_bff)[2] == RB.BROWSER_FREE_KEY and keys(n_bff)[-1] == "sync"
+                  and bool(out_f) and in_f == out_f,
+                  "14f at the full level the sync step is told the browser-free gates already passed on these same trees",
+                  f"{keys(n_bff)} out={out_f} in={in_f}")
+            bf_seen.clear()
+            bf_clean["v"] = False
+            V.feature(apps[0], "wt/bf_dirty", {"js/bf_dirty.js": "bf_dirty\n"})
+            tick()
+            st_bfd, _m = quiet(RB.preflight, S[0], holder="session 1", summary="bf_dirty change", app_branch="wt/bf_dirty", full=True)
+            check(st_bfd == "PASSED" and bool((bf_seen.get(RB.BROWSER_FREE_KEY) or {}).get("out")) and (bf_seen.get("sync") or {}).get("in") is None,
+                  "14f passes a gate run did not vouch for (a tree written to while they ran) are not handed on: the sync runs them all")
+            bf_fail = {"n": 0}
+            bf_clean["v"] = True
+
+            def bf_fails(unit, log, env, cwd):
+                if unit["key"] == RB.BROWSER_FREE_KEY:
+                    bf_fail["n"] += 1
+                    log.write_text("ERROR: release gate isabi-app/build/verify_typo_hygiene_unit.mjs failed (exit 1)\n", encoding="utf-8")
+                    return 1
+                return bf_spy(unit, log, env, cwd)
+
+            RB._lead_exec = bf_fails
+            V.feature(apps[0], "wt/bf_red", {"js/bf_red.js": "bf_red\n"})
+            tick()
+            n_bfr = len(calls)
+            st_bfr, msg_bfr = quiet(RB.preflight, S[0], holder="session 1", summary="bf_red change", app_branch="wt/bf_red")
+            check(st_bfr == "FAILED" and bf_fail["n"] == 1 and "main:desktop" not in keys(n_bfr) and "--browser-free-gates" in msg_bfr,
+                  "14f a browser-free gate that fails stops the preflight before any suite, run once (sync_app.py retries each gate itself)",
+                  f"{st_bfr} n={bf_fail['n']} {keys(n_bfr)} {msg_bfr[:160]}")
+            RB._lead_exec = bf_spy
+            bf_ld = join(1, "bf_ld")
+            n_bfl = len(calls)
+            tick()
+            (st_bfl, _m), _o = said(RB.lead, D, holder="driver")
+            check(st_bfl == "SHIPPED" and V.entry(S[0], bf_ld["id"]).get("state") == "shipped" and RB.BROWSER_FREE_KEY not in keys(n_bfl),
+                  "14f lead does not run them as a step of its own: its sync step runs that tier first")
+        finally:
+            RB._lead_exec = fake_exec
+            git(seed, "fetch", "-q", "origin")
+            git(seed, "checkout", "-q", "-f", "-B", "main", "origin/main")
+            if seed_sa_before is None:
+                seed_sa.unlink(missing_ok=True)
+            else:
+                put(seed_sa, seed_sa_before)
+            git(seed, "add", "-A")
+            git(seed, "commit", "-q", "-m", "sync_app.py as before 14f")
+            git(seed, "push", "-q", "origin", "HEAD:main")
+
         # 11. wiring
         check(V.exits(RB.main, ["drive"]) == 2 and V.exits(RB.main, ["lead", "--max", "few"]) == 2,
               "the CLI refuses drive without --holder and a limit that is not a number (exit 2)")

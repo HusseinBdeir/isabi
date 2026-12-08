@@ -1205,9 +1205,15 @@ def _run_gate(
     return res
 
 
+def browser_free_release_gates() -> list[tuple[str, str, str]]:
+    """The RELEASE_GATES entries that open no browser (the "unit" tier of _gate_tier), in list order, the gates on the
+    synced bundle left out (they read app/, which only a sync writes)."""
+    return [g for g in RELEASE_GATES if (g[0], g[1]) not in set(POST_SYNC_ONLY_GATES) and _gate_tier(g[0], g[1]) == "unit"]
+
+
 def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False, telemetry: dict | None = None,
                       passed: str = "", overlap_speed_gate: bool = False, _speed_done: list[bool] | None = None,
-                      scoped_gates: set[tuple[str, str]] | None = None) -> None:
+                      scoped_gates: set[tuple[str, str]] | None = None, browser_free_only: bool = False) -> None:
     if passed:   # --gates-passed: said once by sync_command_app, with the reason
         return
     if skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1":
@@ -1261,6 +1267,11 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             or (g[0], g[1]) == ("isabi", "build/verify_pwa_ios_contract.py")
         ]
         print(f"Scoped fast-track: running {len(selected_gates)} of {len(RELEASE_GATES)} RELEASE_GATES + post-sync bundle gates.")
+    if browser_free_only:   # --browser-free-gates (release_batch.py preflight): no browser, no bundle, no speed gate
+        selected_gates = browser_free_release_gates()
+        overlap_speed_gate = False
+        print(f"Browser-free gates: running the {len(selected_gates)} of {len(RELEASE_GATES)} RELEASE_GATES that open no "
+              "browser (the gates on the synced bundle and the browser gates run in the sync).", flush=True)
     quarantine_items: list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]] = []
     quarantined_map: dict[str, dict] = {}
     if real_subproc or bool((os.environ.get(FQ.QUARANTINE_LOG_ENV) or "").strip()):
@@ -2064,29 +2075,52 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
         print(f"OK: Synced {copied} Command Center files from {APP_SRC_ROOT} -> {APP_OUT}")
         return copied
     finally:
-        tel_payload: dict = {
-            "syncTiers": telemetry.get("syncTiers") or {},
-            "gateSecsTop": top_gate_timings(telemetry.get("gateSecs") or {}),
-        }
-        if telemetry.get("failedGate"):
-            tel_payload["failedGate"] = telemetry["failedGate"]
-            tel_payload["failedGateRetried"] = bool(telemetry.get("failedGateRetried"))
-            tel_payload["failedGateRetryPassed"] = bool(telemetry.get("failedGateRetryPassed", False))
-            if telemetry.get("failedGateTimedOut"):
-                tel_payload["failedGateTimedOut"] = True
-        if telemetry.get("gateQueuedSecs"):
-            tel_payload["gateQueuedSecs"] = top_gate_timings(telemetry["gateQueuedSecs"], limit=200)
-        if float(telemetry.get("slotHolderQueuedSecs") or 0.0) >= 1.0:
-            tel_payload["slotHolderQueuedSecs"] = round(float(telemetry["slotHolderQueuedSecs"]), 1)
-        if telemetry.get("flakyGates"):
-            tel_payload["flakyGates"] = list(telemetry["flakyGates"])[:20]
-        if telemetry.get("setAsideGates"):
-            tel_payload["setAsideGates"] = list(telemetry["setAsideGates"])[:20]
-        if telemetry.get("keptGates"):
-            tel_payload["keptGates"] = len(telemetry["keptGates"])
-        if telemetry.get("releaseScope"):
-            tel_payload["releaseScope"] = telemetry["releaseScope"]
-        write_sync_telemetry(tel_payload)
+        write_sync_telemetry(_telemetry_payload(telemetry))
+
+
+def _telemetry_payload(telemetry: dict) -> dict:
+    """What a run writes to ISABI_SYNC_TELEMETRY_OUT (release_batch.py reads it)."""
+    tel_payload: dict = {
+        "syncTiers": telemetry.get("syncTiers") or {},
+        "gateSecsTop": top_gate_timings(telemetry.get("gateSecs") or {}),
+    }
+    if telemetry.get("failedGate"):
+        tel_payload["failedGate"] = telemetry["failedGate"]
+        tel_payload["failedGateRetried"] = bool(telemetry.get("failedGateRetried"))
+        tel_payload["failedGateRetryPassed"] = bool(telemetry.get("failedGateRetryPassed", False))
+        if telemetry.get("failedGateTimedOut"):
+            tel_payload["failedGateTimedOut"] = True
+    if telemetry.get("gateQueuedSecs"):
+        tel_payload["gateQueuedSecs"] = top_gate_timings(telemetry["gateQueuedSecs"], limit=200)
+    if float(telemetry.get("slotHolderQueuedSecs") or 0.0) >= 1.0:
+        tel_payload["slotHolderQueuedSecs"] = round(float(telemetry["slotHolderQueuedSecs"]), 1)
+    if telemetry.get("flakyGates"):
+        tel_payload["flakyGates"] = list(telemetry["flakyGates"])[:20]
+    if telemetry.get("setAsideGates"):
+        tel_payload["setAsideGates"] = list(telemetry["setAsideGates"])[:20]
+    if telemetry.get("keptGates"):
+        tel_payload["keptGates"] = len(telemetry["keptGates"])
+    if telemetry.get("releaseScope"):
+        tel_payload["releaseScope"] = telemetry["releaseScope"]
+    return tel_payload
+
+
+def run_browser_free_gates() -> int:
+    """`--browser-free-gates` (release_batch.py preflight, owner 2026-12-08): every RELEASE_GATES entry that opens no
+    browser, in parallel, before any suite (browser_free_release_gates). Nothing is copied or written to app/; kept
+    gate passes and telemetry work as in a sync. A gate that fails stops the run (exit != 0), after its second run."""
+    telemetry: dict = {"syncTiers": {}, "gateSecs": {}, "releaseScope": "browser-free"}
+    _reset_gate_passes()
+    try:
+        run_release_gates(sync_in_progress=True, telemetry=telemetry, browser_free_only=True)
+        top5 = top_gate_timings(telemetry["gateSecs"], limit=5)
+        print(f"TIMING: browser-free gates {float(telemetry['syncTiers'].get('unit') or 0.0):.1f}s"
+              + (f" (quarantine {float(telemetry['syncTiers']['quarantine']):.1f}s)" if "quarantine" in telemetry["syncTiers"] else "")
+              + f" | slowest: {', '.join(f'{k} {v:.1f}s' for k, v in top5.items()) or 'none'}")
+        print("OK: every release gate that opens no browser passed")
+        return 0
+    finally:
+        write_sync_telemetry(_telemetry_payload(telemetry))
 
 
 def _speed_skip_reason(text: str) -> str:
@@ -2150,6 +2184,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=_parse_scoped_gate_arg,
         help="Additional RELEASE_GATES script (isabi/build/verify_... or isabi-app/build/verify_...) required for --scoped-fast-track.",
     )
+    parser.add_argument(
+        "--browser-free-gates",
+        action="store_true",
+        help="For release_batch.py preflight: run only the RELEASE_GATES that open no browser, in parallel; nothing is "
+             "synced (with --dry: list them).",
+    )
     return parser
 
 
@@ -2158,6 +2198,9 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.scoped_gate and not args.scoped_fast_track:
         parser.error("--scoped-gate requires --scoped-fast-track")
+    if args.browser_free_gates and (args.skip_release_gates or args.gates_passed or args.scoped_fast_track
+                                    or args.skip_speed_gate or args.skip_i18n_audit):
+        parser.error("--browser-free-gates runs gates only: it takes no other option but --dry")
     return args
 
 
@@ -2256,6 +2299,14 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_cli_args(argv)
+    if args.browser_free_gates:
+        if args.dry:
+            gates = browser_free_release_gates()
+            print(f"DRY: --browser-free-gates would run {len(gates)} of {len(RELEASE_GATES)} RELEASE_GATES (no browser):")
+            for repo, rel, interp in gates:
+                print(f"  {repo}/{rel} ({interp})")
+            return 0
+        return run_browser_free_gates()
     if args.dry:
         sys.exit(print_dry_run_plan(args))
     sync_command_app(
