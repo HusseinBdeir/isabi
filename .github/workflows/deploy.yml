@@ -97,6 +97,9 @@ jobs:
           # Release Lanes Phase 1: the footprint never changes the tier; the ownership snapshots match their builder.
           python3 build/verify_release_tiers.py
           python3 build/verify_symbol_owners.py
+          # Release Lanes Phase 2: shared gate filter syntax and manifest parity.
+          node --check build/_gate_scope.mjs
+          python3 build/verify_gate_manifest.py --strict-complete
           # A deploy never replaces the live signing secret unless asked (--rotate-secrets).
           python3 build/verify_jwt_secret_keep.py
           python3 build/verify_version_claims.py

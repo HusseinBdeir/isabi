@@ -1,0 +1,1260 @@
+{
+  "schemaVersion": 1,
+  "industries": [
+    "mfg",
+    "hsp",
+    "trd",
+    "re",
+    "hld",
+    "ins"
+  ],
+  "gates": {
+    "isabi-app/build/verify_workbook_cache.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 4.31,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_form_craft_fast_skip.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 10.98,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_sharepoint_hash_skip.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 3.78,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_topup_shifted_diff.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 4.8,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_legacy_id_sunset.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.74,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_legacy_id_hits.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.58,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_deployed_shell.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.38,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_min_shell_parity.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 15.2,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_deploy_cli.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 43.8,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_deploy_retry.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.84,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_store_kv_guard.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.5,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_seed_stale_store.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.12,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_export_runtime_tables.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.59,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_min_shell_ver_local.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 4.14,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_shell_gate_and_reload.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 42.14,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_orphan_expense_lines.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.47,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_sum_twins.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 6.75,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_custom_store_headroom.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 4.39,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_meter_check.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.14,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_truck_log_reopen.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": [
+        "fleet",
+        "fleet_analytics",
+        "sales",
+        "raw"
+      ],
+      "kind": "unit",
+      "costSecs": 1.17,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_close_twins.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 5.09,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_cash_table_heal.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": [
+        "cashflow",
+        "daily_ops",
+        "external",
+        "conversions"
+      ],
+      "kind": "unit",
+      "costSecs": 1.12,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_gemini_tier_routing.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.55,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_seat_ai_mask_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 7.7,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_release_log_sync.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.11,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_face_or_pin_local.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.67,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_kiosk_optical_diag_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.42,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_kiosk_optical_and_bio_sync.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 25.91,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_seat_preview_resume.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 82.94,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_records_rbac_parity.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.59,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_face_pad_unit.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.78,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_desktop_idle_autolock.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 155.77,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_passkeys_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 4.91,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_totp_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 16.33,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_workbook_agreement_rules.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": [
+        "pricing",
+        "raw_pricing",
+        "sales",
+        "sales_vat"
+      ],
+      "kind": "unit",
+      "costSecs": 1.5,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_staff_contract_sync.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.23,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_source_behind.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 3.17,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_staff_rule_keys.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.22,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_version_claims.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 104.16,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_same_name_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.45,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_hr_phone_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.55,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_map_controls_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.66,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_i18n_templates.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.52,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_google_maps_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 3.53,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_gmaps_local.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 3.67,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_jwt_secret_keep.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.34,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_parity_browser.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 5.84,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_changed_entries_notice.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.99,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_near_copy.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 33.72,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_typo_hygiene_unit.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.2,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_geo_audit_gate_dwell_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.44,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_web_push_unit.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.64,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_device_unsent.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.55,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_void_set_aside.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 22.99,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_ticket_rate_lock_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.09,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_kept_copy_void.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.62,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_kept_copy_local.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 4.62,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_release_data_only.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 79.38,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_speed_gate_wiring.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 0.59,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_sync_gate_retry.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.11,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_flake_quarantine.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.61,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_gates_set_aside.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.25,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_sync_gate_passes.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.49,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_browser_lanes.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 74.25,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_wsl_fast.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 141.86,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_parity_retry.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.88,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_speed_verdict.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 13.12,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_public_names.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 18.64,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_trading_import_vat_landed.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 118.19,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_browser_slot.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 40.03,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_mobile_popovers.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 71.58,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_period_close_routes.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.12,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_r2_seed_parity.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 99.42,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_seed_parts.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 12.91,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_seed_parts_e2e.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 82.62,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_seed_parts_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.19,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_seed_parts_r2.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 6.12,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_sync_delta_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.88,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_row_sync_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 9.17,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_row_sync_e2e.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 77.06,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_row_store_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.92,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_sync_health_notice.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.22,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_repeated_ids_local.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 3.06,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_row_store_tools.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.99,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_insp_step_and_rates.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 141.7,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_statement_books.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 26.19,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_saved_workbook_row_till.mjs": {
+      "covers": [
+        "mfg"
+      ],
+      "views": [
+        "daily_ops",
+        "expenses",
+        "loans"
+      ],
+      "kind": "browser",
+      "costSecs": 48.94,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_multi_slip_stepper.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 118.45,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_insp_return_and_compound_nav.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 95.98,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_table_craft.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 112.36,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_form_craft.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 230.76,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_voucher_name_guard.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.88,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_role_schedule_probation.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 75.88,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_voucher_name_guard.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 23.75,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_gate_theme_switch.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.77,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_deploy_preflight.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.62,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_kiosk_cloud.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.97,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_build_ticket.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.28,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_build_ticket_guard.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.25,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_pwa_ios_contract.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 5.56,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_perk_pay_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.14,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_perk_values.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 31.24,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_perk_pay_local.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.42,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_page_proportions.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 385.76,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_toggle_groups.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 258.16,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_form_proportions.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 91.25,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_inspector_cmd_bar.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 86.89,
+      "supportsFilter": true
+    },
+    "isabi/build/verify_id_renewal_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.39,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_sync_unchanged_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 23.86,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_att_capture_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.12,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_att_capture_local.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 2.19,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_att_machine_or_hand.mjs": {
+      "covers": [
+        "mfg"
+      ],
+      "views": [
+        "payroll_attendance"
+      ],
+      "kind": "browser",
+      "costSecs": 60.56,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_horizon_and_baseline_guard.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.2,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_2027_horizon.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 20.69,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_baseline_r2_sync.py": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.36,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_tb_rollover.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 53.02,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_official_books_phase_a.mjs": {
+      "covers": [
+        "mfg"
+      ],
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 78.98,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_daytime_shift_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.19,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_daytime_shift_link.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 82.25,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_official_books_phase_b.mjs": {
+      "covers": [
+        "hsp",
+        "trd",
+        "re",
+        "hld",
+        "ins"
+      ],
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 90.01,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_trading_phase2.mjs": {
+      "covers": [
+        "mfg",
+        "trd"
+      ],
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 33.44,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_dops_filter_totals.mjs": {
+      "covers": [
+        "mfg"
+      ],
+      "views": [
+        "daily_ops"
+      ],
+      "kind": "browser",
+      "costSecs": 18.73,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_trading_phase3.mjs": {
+      "covers": [
+        "mfg",
+        "trd"
+      ],
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 50.89,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_daily_ops_off_hours.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 37.86,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_official_only_phase1.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 144.33,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_off_hours_phase_a.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 43.12,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_trading_ui_phase1.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 30.06,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_trading_ui_phase2.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 80.42,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_trading_ui_phase3.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 69.81,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_trading_packing_scan.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 48.59,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_official_only_phase2.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 53.42,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_speed_wave2a.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 159.74,
+      "supportsFilter": true
+    },
+    "isabi/build/verify_bundle_minify_and_i18n.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.51,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_speed_wave2b.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 23.26,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_cloudflare_rum.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.2,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_off_hours_phase_b.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 114.86,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_statutory_seals_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 0.23,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_official_books_phase_c.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 548.89,
+      "supportsFilter": true
+    },
+    "isabi/build/verify_client_portal_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 6.17,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_owner_billing_edge.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "edge",
+      "costSecs": 0.24,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_phase3.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 14.12,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_phase4.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 13.95,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_phase6.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.17,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_phase6_ui.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 19.45,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_bazooka_phase5.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 14.25,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_billing_phase4.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 16.06,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_double_tap_guards.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 36.17,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_hsp_pos_phase1.mjs": {
+      "covers": [
+        "hsp"
+      ],
+      "views": [
+        "hsp_pos",
+        "hsp_menu",
+        "tables"
+      ],
+      "kind": "browser",
+      "costSecs": 17.16,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_speed_fleet_and_phone.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 324.86,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_hsp_pos_phase2.mjs": {
+      "covers": [
+        "hsp"
+      ],
+      "views": [
+        "hsp_floor",
+        "hsp_pos",
+        "tables"
+      ],
+      "kind": "browser",
+      "costSecs": 15.53,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_release_fast_track.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 358.34,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_gate_clock.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 27.45,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_push_guard.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 85.81,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_i18n_rule_scope.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 26.62,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_company_switch.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 199.89,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_bazooka_aggregators.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 22.88,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_kept_copies_check.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 3.61,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_sync_floor_row.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 21.41,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_scope_replay.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 22.84,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_official_input_vat.mjs": {
+      "covers": [
+        "mfg",
+        "hld"
+      ],
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 51.75,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_release_tiers.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 93.94,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_symbol_owners.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 21.28,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_gate_manifest.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.0,
+      "supportsFilter": false
+    },
+    "isabi-app/build/verify_gate_scope.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 1.0,
+      "supportsFilter": false
+    }
+  },
+  "suites": {
+    "isabi-app/build/verify_mfg.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 701.0,
+      "supportsFilter": true
+    },
+    "isabi-app/build/verify_speed_budget.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 653.51,
+      "supportsFilter": true
+    },
+    "isabi/build/verify_live_parity.mjs": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 28.0,
+      "supportsFilter": true
+    }
+  }
+}

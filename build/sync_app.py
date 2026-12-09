@@ -495,6 +495,8 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_official_input_vat.mjs", "node"),  # Official Books input VAT inside VAT suppliers' credit expenses (442, not cost), registry VAT suppliers, VAT return counted once, All Books unchanged, TB tied
     ("isabi", "build/verify_release_tiers.py", "python"),       # Release Lanes Phase 1 footprint: ISABI_TIERS=off parity, ownership, 60 seeded faults at or above their true tier
     ("isabi", "build/verify_symbol_owners.py", "python"),       # app_symbol_owners.py snapshots rebuild from their pinned commits; the builder still reads today's js/app.js
+    ("isabi", "build/verify_gate_manifest.py", "python"),      # Gate manifest schema, fail-closed footprint matching & strict RELEASE_GATES coverage
+    ("isabi-app", "build/verify_gate_scope.mjs", "node"),       # Shared industry/view gate filter parser & scope helper unit checks
 ]
 
 

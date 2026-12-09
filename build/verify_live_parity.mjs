@@ -31,6 +31,10 @@ import { fileURLToPath } from 'node:url';
 import { launchHeadlessBrowser } from './_headless_browser.mjs';
 import { cmpVer, parseReleaseLog, syncReleaseLogStatusLines } from './_release_log.mjs';
 import { EXIT_SERVER_ERROR, isServerErrorStatus, probeWithRetry } from './_http_probe.mjs';
+import { readGateScope } from './_gate_scope.mjs';
+
+const gateScope = readGateScope();
+const tStart = Date.now();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ISABI_ROOT = path.resolve(__dirname, '..');
@@ -297,6 +301,7 @@ async function runSmokeBrowserCheck() {
   const passCount = checks.filter(c => c.ok).length;
   const failCount = checks.filter(c => !c.ok).length;
   console.log(`\nLive Parity Summary: ${passCount}/${checks.length} passed (${failCount} failed)`);
+  gateScope.logFilteredRun('verify_live_parity', tStart);
   process.exit(failCount > 0 ? 1 : 0);
 }
 
@@ -587,9 +592,10 @@ async function main() {
       ? Array.from(new Set(parsedLog.entries.flatMap(e => e.ids))).filter(id => !NON_DOM_PROSE_TOKENS.has(id))
       : [];
 
-    // Execute full 6-industry walk inside page
+    // Execute full 6-industry walk inside page (or filtered subset when ISABI_GATE_INDUSTRIES / ISABI_GATE_VIEWS is set)
     const walkRes = await evaluate(`(async () => {
       const IDS = ${JSON.stringify(allLogIds)};
+      const GS = ${JSON.stringify(gateScope.serializable())};
       const ent = window.MFG_ENTERPRISE;
       const sleep = ms => new Promise(r => setTimeout(r, ms));
       const vis = el => {
@@ -610,7 +616,7 @@ async function main() {
         const byInd = catalog.find(c => c && industryRe.test(String(c.industry || '')));
         return byInd ? byInd.key : preferred;
       };
-      const COS = [
+      const FULL_COS = [
         'manufacturing-group',
         pickCo('bdeirholding', /Holding/i),
         pickCo('blanca', /Hospitality/i),
@@ -618,6 +624,9 @@ async function main() {
         pickCo('4235company', /Real Estate/i),
         pickCo('insurance', /Insurance/i)
       ];
+      const IND_BY_IDX = ['mfg', 'hld', 'hsp', 'trd', 're', 'ins'];
+      const COS = !GS.isFiltered ? FULL_COS : FULL_COS.filter((_, idx) => GS.industries.includes(IND_BY_IDX[idx]));
+      const wantView = v => !GS.isFiltered || GS.allViews || GS.views.includes(v);
       const seenVisible = {};
       const seenDom = {};
       const walked = [];
@@ -644,6 +653,15 @@ async function main() {
       for (const co of COS) {
         try { ent.selectCompanyScope(co); } catch (e) { errors.push(co + ' select: ' + e.message); continue; }
         await sleep(220);
+        if (GS.isFiltered && !GS.allViews) {
+          for (const tv of GS.views) {
+            try { ent.setView(tv); } catch (e) { errors.push(co + '/' + tv + ': ' + e.message); continue; }
+            await sleep(80);
+            walked.push(co + '/' + tv);
+            scan(co + '/' + tv);
+          }
+          continue;
+        }
         const hubs = Array.from(document.querySelectorAll('#sidebarNav .nav-item'))
           .filter(n => n.offsetParent)
           .map(n => n.dataset.view)
@@ -654,6 +672,7 @@ async function main() {
         const done = new Set();
         for (const hub of hubs.concat(tray)) {
           if (done.has(hub)) continue;
+          if (!wantView(hub)) continue;
           try { ent.setView(hub); } catch (e) { errors.push(co + '/' + hub + ': ' + e.message); continue; }
           await sleep(90);
           done.add(hub);
@@ -664,6 +683,7 @@ async function main() {
             .filter(Boolean);
           for (const sv of subs) {
             if (done.has(sv)) continue;
+            if (!wantView(sv)) continue;
             try { ent.setView(sv); } catch (e) { errors.push(co + '/' + sv + ': ' + e.message); continue; }
             await sleep(75);
             done.add(sv);
@@ -673,7 +693,7 @@ async function main() {
         }
       }
 
-      window.__PARITY_WALK = { COS, seenVisible, seenDom, walked };
+      window.__PARITY_WALK = { COS, FULL_COS, seenVisible, seenDom, walked };
       return {
         companies: COS,
         walkedCount: walked.length,
@@ -685,10 +705,11 @@ async function main() {
     })()`, 240000);
 
     report.walk = walkRes;
-    if (walkRes.walkedCount >= 220 && walkRes.errors.length === 0 && walkRes.mojibakeHits.length === 0) {
-      pass('phaseC-6-industry-walk', `${walkRes.walkedCount} views walked across 6 industries (0 nav errors, 0 mojibake)`);
+    const minWalked = !gateScope.isFiltered ? 220 : (gateScope.allViews ? gateScope.scaleMin(220, walkRes.companies.length, 6, 1) : Math.max(1, walkRes.companies.length * gateScope.views.length));
+    if (walkRes.walkedCount >= minWalked && walkRes.errors.length === 0 && walkRes.mojibakeHits.length === 0) {
+      pass('phaseC-6-industry-walk', `${walkRes.walkedCount} views walked across ${walkRes.companies.length} industries (0 nav errors, 0 mojibake)`);
     } else {
-      fail('phaseC-6-industry-walk', `walked=${walkRes.walkedCount}, errors=${JSON.stringify(walkRes.errors)}, mojibake=${JSON.stringify(walkRes.mojibakeHits)}`);
+      fail('phaseC-6-industry-walk', `walked=${walkRes.walkedCount} (min=${minWalked}), errors=${JSON.stringify(walkRes.errors)}, mojibake=${JSON.stringify(walkRes.mojibakeHits)}`);
     }
 
     // =========================================================================
@@ -696,9 +717,18 @@ async function main() {
     // =========================================================================
     const clickSuite = await evaluate(`(async () => {
       const IDS = ${JSON.stringify(allLogIds)};
+      const GS = ${JSON.stringify(gateScope.serializable())};
       const ent = window.MFG_ENTERPRISE;
-      const W = window.__PARITY_WALK || { COS: ['manufacturing-group', 'bdeirholding', 'blanca', 'shacman', '4235company', 'insurance'], seenVisible: {}, seenDom: {} };
-      const [M, HLD, HSP, TRD, RE, INS] = W.COS;
+      const W = window.__PARITY_WALK || { FULL_COS: ['manufacturing-group', 'bdeirholding', 'blanca', 'shacman', '4235company', 'insurance'], seenVisible: {}, seenDom: {} };
+      const [M, HLD, HSP, TRD, RE, INS] = W.FULL_COS || ['manufacturing-group', 'bdeirholding', 'blanca', 'shacman', '4235company', 'insurance'];
+      const coIndMap = { [M]: 'mfg', [HLD]: 'hld', [HSP]: 'hsp', [TRD]: 'trd', [RE]: 're', [INS]: 'ins' };
+      const inScope = (co, view) => {
+        if (!GS.isFiltered) return true;
+        const ind = co === 'all' ? null : coIndMap[co];
+        const indOk = ind ? GS.industries.includes(ind) : (GS.industries.includes('mfg') || GS.industries.includes('hld'));
+        const viewOk = GS.allViews || GS.views.includes(view);
+        return indOk && viewOk;
+      };
       const sleep = ms => new Promise(r => setTimeout(r, ms));
       const $ = id => document.getElementById(id);
       const vis = el => {
@@ -747,6 +777,7 @@ async function main() {
       };
       const out = [];
       const test = async (label, co, view, clickTarget, expectIds, opts = {}) => {
+        if (!inScope(co, view)) return;
         const row = { label, at: co + '/' + view, ok: [], missing: [], mojibake: false };
         try {
           await go(co, view);
@@ -800,13 +831,15 @@ async function main() {
       await test('ceo-variance-brief', M, 'overview', 'ceoVarianceBriefBtn', ['ceoPeriodSummaryPopover']);
 
       // 7: Topbar More menu (#langSwitch) + Page Guide (Key Insights | Interactive Tour | Ask & Share)
-      const topMoreBtn = $('topbarMoreBtn');
-      if (topMoreBtn && vis(topMoreBtn)) {
-        topMoreBtn.click();
-        await sleep(140);
-        scanAllIds('topbar-more-popover');
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-        await sleep(80);
+      if (!GS.isFiltered) {
+        const topMoreBtn = $('topbarMoreBtn');
+        if (topMoreBtn && vis(topMoreBtn)) {
+          topMoreBtn.click();
+          await sleep(140);
+          scanAllIds('topbar-more-popover');
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+          await sleep(80);
+        }
       }
       const openTopbarPageGuide = () => {
         let b = $('topbarPageGuideBtn');
@@ -951,6 +984,7 @@ async function main() {
       });
 
       // Extended Movement kind selector (#wrap_ext_kind on Holding / All scope)
+      if (inScope('all', 'external')) {
       await go('all', 'external');
       const allExtdBtn = newEntryBtn();
       if (allExtdBtn && vis(allExtdBtn)) {
@@ -979,6 +1013,7 @@ async function main() {
         }
         scanAllIds('all-extd-kind');
         await closeAll();
+      }
       }
 
       await test('sibling-new-entry-voice-and-tab-switch', HSP, 'hsp_revenue', newEntryBtn, ['indDomainEntryModal', 'ideModuleSwitchBtn', 'indMobAiQuickBar', 'indEntrySmartScanBar', 'aieIndVoiceStrip', 'aieIndOpenBatchBtn', 'indEntryAttachmentsBar'], {
@@ -1094,10 +1129,12 @@ async function main() {
       });
 
       // 34: Kiosks Tablet Station Keys Window (v19.6.245 — when Owner/Admin button is rendered)
-      await go(M, 'kiosks');
-      const tkBtn = $('kioskStationKeysOpenBtn');
-      if (tkBtn && vis(tkBtn)) {
-        await test('kiosks-tablet-station-keys', M, 'kiosks', 'kioskStationKeysOpenBtn', ['tabletKeysModal', 'tabletKeysBody']);
+      if (inScope(M, 'kiosks')) {
+        await go(M, 'kiosks');
+        const tkBtn = $('kioskStationKeysOpenBtn');
+        if (tkBtn && vis(tkBtn)) {
+          await test('kiosks-tablet-station-keys', M, 'kiosks', 'kioskStationKeysOpenBtn', ['tabletKeysModal', 'tabletKeysBody']);
+        }
       }
 
       return out;
@@ -1174,13 +1211,15 @@ async function main() {
         fail('phaseE-release-log-code-anchors', `Missing in live code: ${allLiveCodeMissing.join(', ')}`);
       }
 
-      if (unreachableLiveIds.length === 0) {
-        pass('phaseE-release-log-dom-reachability', '100% of expected desktop release #id anchors visibly reached in walk/click suite');
-      } else {
-        fail('phaseE-release-log-dom-reachability', `Unreached #id anchors: ${unreachableLiveIds.join(', ')}`);
+      if (!gateScope.isFiltered) {
+        if (unreachableLiveIds.length === 0) {
+          pass('phaseE-release-log-dom-reachability', '100% of expected desktop release #id anchors visibly reached in walk/click suite');
+        } else {
+          fail('phaseE-release-log-dom-reachability', `Unreached #id anchors: ${unreachableLiveIds.join(', ')}`);
+        }
       }
 
-      if (OPTS.syncReleaseLog) {
+      if (OPTS.syncReleaseLog && !gateScope.isFiltered) {
         const syncRes = syncReleaseLogStatusLines(OPTS.releaseLogPath, liveVer, liveCodeMissingByHeader);
         info('phaseE-sync-release-log', `Updated ${syncRes.updated} status line(s) in ${OPTS.releaseLogPath}`);
       }
@@ -1214,6 +1253,7 @@ async function main() {
   const passCount = checks.filter(c => c.ok).length;
   const failCount = checks.filter(c => !c.ok).length;
   console.log(`\nLive Parity Summary: ${passCount}/${checks.length} passed (${failCount} failed)`);
+  gateScope.logFilteredRun('verify_live_parity', tStart);
   if (failCount > 0 && serverErrors.count > 0) {
     console.log(`SERVER ERRORS MET: ${serverErrors.count} (first: ${serverErrors.first}). Exit ${EXIT_SERVER_ERROR}: `
       + 'worth one more run after a wait.');
