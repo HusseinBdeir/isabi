@@ -7121,21 +7121,22 @@ def _tools_lane_line_screen(cwd: Path, asked: dict, holder: str) -> tuple[str, s
 def _tools_lane_take_out_older(cwd: Path, older: list[dict], asked: dict, parts_at_start: dict) -> tuple[str, str]:
     """The lane has taken the change: the branch's older entries go, as join replaces them (the branch no longer holds
     their commits, and a ticket on them must never ship them in a later batch, whatever this command ends in).
-    ("", note) when done (an entry already gone counts as taken out; one whose commits are what the branch holds now,
-    joined in the moments since this command read the branch, is newer and stays); ("HELD", msg) when one could not
-    be taken out (a batch took it in meanwhile): nothing is checked or pushed."""
+    ("", note) when done (an entry already gone counts as taken out); ("HELD", msg) when that would be wrong or could
+    not be done, and nothing is checked or pushed: the branch no longer points at the commits this command checks
+    (pushed again meanwhile, or unreadable: what it holds now goes its own way, with the older entry still there for
+    join to replace), or an older entry could not be taken out (a batch took it in meanwhile)."""
     joined_here = _local_json(cwd, JOINED_FILE)
-    tips_now: dict[str, str] = {}
+    for k, p in asked.items():
+        now = _tools_lane_remote_tip(app_root(cwd) if k == "app" else cwd, str(p.get("branch") or ""))
+        start = str((parts_at_start.get(k) or {}).get("sha") or "")
+        if now != start:
+            how = f"now points at {now[:7]}: it was pushed again since this command started" if now else "could not be read"
+            return "HELD", (f"{_TOOLS_LANE_LABEL[k]} {p.get('branch')} {how}, so nothing was checked or pushed and its "
+                            "entries in the line were left as they were. Run the same command again for what the branch "
+                            "holds now.")
     notes: list[str] = []
     for e in older:
         kinds = [k for k in ("app", "site") if (e.get(k) or {}).get("sha") and k in asked]
-        for k in kinds:
-            if k not in tips_now:
-                tips_now[k] = _tools_lane_remote_tip(app_root(cwd) if k == "app" else cwd, str(asked[k].get("branch") or ""))
-        if any((e.get(k) or {}).get("sha") == tips_now[k] and tips_now[k] != (parts_at_start.get(k) or {}).get("sha")
-               for k in kinds):
-            notes.append(f"Entry {e['id']} for newer commits of the same branch keeps its place in the line.")
-            continue
         differs = any(str((e.get(k) or {}).get("sha")) != str(asked[k].get("sha") or "") for k in kinds)
         why = "it was for older commits of the same branch" if differs else "it also named a part this command did not"
         try:
@@ -7183,7 +7184,7 @@ def _tools_lane_tidy(cwd: Path, asked: dict, holder: str) -> str:
                 continue
             if not same_commits:
                 # Other commits of the same branch, joined while this command ran: older ones were taken out before
-                # the checks (_tools_lane_line_screen). One whose commits are what the branch holds now is newer than
+                # the checks (_tools_lane_take_out_older). One whose commits are what the branch holds now is newer than
                 # what was pushed, and one whose branch cannot be read is not judged: both keep their place.
                 kinds = [k for k in ("app", "site") if (e.get(k) or {}).get("sha") and k in asked]
                 newer = [k for k in kinds if (e.get(k) or {}).get("sha") == branch_now(k)]
@@ -7227,7 +7228,8 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
     FAILED   a check failed on main plus this change; nothing was pushed
     BATTERY  a named gate waited for AC too long; nothing failed, nothing was pushed
     HELD     `push`: the branch's entry is in the batch being released and these are other commits (join refuses
-             them the same way): nothing was checked or pushed; run it again once that release has ended
+             them the same way), an older entry of the branch could not be taken out of the line, or the branch was
+             pushed again before the lane took the change: nothing was checked or pushed; run it again
     WAITING  the push guard does not let it through yet (a release is led that does not carry it), main kept
              moving, or the branch was pushed again meanwhile: nothing is held; run ship again
     (ship and join show BATTERY and HELD as WAITING.)"""
@@ -7349,18 +7351,15 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
             mains = {k: _out(["rev-parse", f"{RL.REMOTE}/main^{{commit}}"], repos[k]) for k in ("app", "site")}
             tips: dict[str, str] = {}
             plans: dict[str, dict] = {}
+            clash: tuple[str, dict, str] | None = None
             for kind in ("app", "site"):
                 part = None if kind in pushed else parts.get(kind)
                 if part is not None and RL._in(repos[kind], part["sha"], f"{RL.REMOTE}/main"):
                     part = None   # it reached main meanwhile, as it is
                 tip, why = _tools_lane_tree(repos[kind], wts[kind], mains[kind], part["sha"] if part else "")
                 if not tip:
-                    held = take_change()   # an answer of the lane's: the branch's older entries go first
-                    if held:
-                        return held
-                    return "CLASH", (f"{_TOOLS_LANE_LABEL[kind]} {part['branch']} does not replay onto current main ({why}). "
-                                     "Rebase the branch onto origin/main, push it, and run the same command again; "
-                                     f"nothing was pushed for it.{on_main_note()}")
+                    clash = clash or (kind, part, why)   # answered once the other part's rule has been read too
+                    continue
                 if part is None or tip == mains[kind]:
                     continue   # nothing of this part is missing from main (the same patches are there)
                 plan, why = _tools_lane_plan(wts[kind], kind, mains[kind], tip)
@@ -7375,9 +7374,16 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 tips[kind], plans[kind] = tip, plan
                 if tip != part["sha"]:
                     replayed[kind] = tip
-            held = take_change()   # every part is the lane's by its rule: from here on the lane answers for this change
+            # Every part that replays is the lane's by its rule: from here on the lane answers for this change (the
+            # branch's older entries go first, CLASH included).
+            held = take_change()
             if held:
                 return held
+            if clash is not None:
+                k_c, part_c, why_c = clash
+                return "CLASH", (f"{_TOOLS_LANE_LABEL[k_c]} {part_c['branch']} does not replay onto current main ({why_c}). "
+                                 "Rebase the branch onto origin/main, push it, and run the same command again; nothing was "
+                                 f"pushed for it.{on_main_note()}")
             if not tips:
                 if pushed or push:
                     return "SHIPPED", ((f"{what}: on main." if pushed else

@@ -2001,9 +2001,101 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         lane_su, out_su = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18su", push=True)
         check(lane_su is None and "left out of a batch for a failed gate" in out_su
               and V.entry(S, e_su["id"]).get("state") == "left_out" and mains()[1] == site_su and not sandboxes(),
-              "18 a branch whose entry a batch left out for a failed gate goes the usual way (join marks it suspect and "
-              "a batch runs that gate again); the lane neither pushes it nor touches the entry")
+              "18 a branch whose entry a batch left out for a failed gate is not taken by the lane (the usual way runs "
+              "that gate again in a batch); the lane neither pushes it nor touches the entry")
         quiet(RB.leave, S, e_su["id"])
+        V.feature(S, "wt/t18sp", {"build/tool18sp.py": "sp = 1\n"})
+        tick()
+        e_sp = quiet(RB.join, S, holder="session 1", summary="t18sp", site_branch="wt/t18sp")
+        RB._set_fields(S, e_sp["id"], {"suspect": True})
+        V.feature(S, "wt/t18sp", {"build/tool18sp.py": "sp = 2\n"})
+        site_sp = mains()[1]
+        lane_sp, out_sp = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18sp", push=True)
+        got_sp = V.entry(S, e_sp["id"])
+        check(lane_sp is None and "marked suspect" in out_sp and got_sp.get("state") == "waiting"
+              and got_sp.get("suspect") is True and mains()[1] == site_sp and not sandboxes(),
+              "18 and the same for a branch whose waiting entry is marked suspect: not the lane, entry untouched")
+        quiet(RB.leave, S, e_sp["id"])
+
+        # after the lane took the change (older entries gone), it never hands it back to the usual way
+        V.feature(S_app, "wt/t18lr", {"js/t18lr.js": "lr\n"})
+        tick()
+        e_lr = quiet(RB.join, S, holder="session 1", summary="t18lr, first", app_branch="wt/t18lr")
+        quiet(RB.prioritize, S, e_lr["id"], by="owner")
+        V.feature(S_app, "wt/t18lr", {"build/verify_r5x.py": "# a fresh check\n"})
+        racer_lr: list[str] = []
+
+        def verdict_tool_lands(*a, **k):
+            """The guard's answer; then a tool that loads this very check lands on isabi-app main (before the push)."""
+            got = real_verdict(*a, **k)
+            if not racer_lr:
+                racer_lr.append(outside(P_app, {"build/pack_r5x.py": "import verify_r5x\n"}, "a tool that loads it"))
+            return got
+
+        RL.push_guard_verdict = verdict_tool_lands
+        try:
+            state, msg, out, ks = lane_ship(app_branch="wt/t18lr", wait_s=0)
+        finally:
+            RL.push_guard_verdict = real_verdict
+        check(state == "WAITING" and "no longer counts as release tools" in msg and RB._LAST_SHIP_TOOLS_LANE[0]
+              and e_lr["id"] not in line_ids()
+              and not any((e.get("app") or {}).get("branch") == "wt/t18lr" and e.get("state") in ("waiting", "left_out")
+                          for e in RB.read_line(S))
+              and bool(racer_lr) and mains()[0] == racer_lr[0] and not sandboxes(),
+              f"18 the rule refuses only in a later round (main moved, and a tool now loads the check): the lane, which "
+              f"had already answered for the change, says WAITING and never hands it to join with its older entry gone "
+              f"[{state}: {msg[:160]}]")
+        # a batch takes the older entry in between: HELD, nothing checked, the entry left to that batch
+        V.feature(S, "wt/t18tk", {"build/tool18tk.py": "tk = 1\n"})
+        tick()
+        e_tk = quiet(RB.join, S, holder="session 1", summary="t18tk, first", site_branch="wt/t18tk")
+        V.feature(S, "wt/t18tk", {"build/tool18tk.py": "tk = 2\n"})
+        site_tk = mains()[1]
+        real_tree = RB._tools_lane_tree
+        took = [False]
+
+        def tree_then_take(*a, **k):
+            if not took[0]:
+                took[0] = True
+                quiet(RB.take, D, holder="driver")
+            return real_tree(*a, **k)
+
+        RB._tools_lane_tree = tree_then_take
+        try:
+            state, msg, out, ks = lane_ship(site_branch="wt/t18tk", wait_s=0)
+        finally:
+            RB._tools_lane_tree = real_tree
+        got_tk = V.entry(S, e_tk["id"])
+        check(state == "WAITING" and "could not be taken out of the line" in msg and ks == [] and mains()[1] == site_tk
+              and got_tk.get("state") == "waiting" and bool((got_tk.get("batch") or {}).get("lockId")) and not sandboxes(),
+              f"18 an older entry a batch took in after the screen read the line: HELD (shown as WAITING), nothing "
+              f"checked or pushed, the entry left to that batch [{state}: {msg[:160]}]")
+        quiet(RB.abort, D)
+        quiet(RB.leave, S, e_tk["id"])
+        # the branch pushed again before the lane took the change: its older entry stays for join to replace
+        V.feature(S, "wt/t18mv", {"build/tool18mv.py": "mv = 1\n"})
+        tick()
+        e_mv = quiet(RB.join, S, holder="session 1", summary="t18mv, first", site_branch="wt/t18mv")
+        V.feature(S, "wt/t18mv", {"build/tool18mv.py": "mv = 2\n"})
+        site_mv = mains()[1]
+        moved_mv = [False]
+
+        def tree_then_branch_moves(*a, **k):
+            if not moved_mv[0]:
+                moved_mv[0] = True
+                V.feature(S, "wt/t18mv", {"build/tool18mv.py": "mv = 3\n", "functions/api.js": "a\nb\nmv\n"})
+            return real_tree(*a, **k)
+
+        RB._tools_lane_tree = tree_then_branch_moves
+        try:
+            state, msg, out, ks = lane_ship(site_branch="wt/t18mv", wait_s=0)
+        finally:
+            RB._tools_lane_tree = real_tree
+        check(state == "WAITING" and "it was pushed again since this command started" in msg and ks == []
+              and V.entry(S, e_mv["id"]).get("state") == "waiting" and mains()[1] == site_mv and not sandboxes(),
+              f"18 a branch pushed again (now with a file that ships) before the lane took the change: HELD, nothing "
+              f"checked or pushed, and its older entry is still there for join to replace [{state}: {msg[:160]}]")
+        quiet(RB.leave, S, e_mv["id"])
         # a gate join refuses: refused before anything in the line changes
         V.feature(S, "wt/t18ps", {"build/tool18ps.py": "ps = 1\n"})
         tick()
