@@ -3,7 +3,7 @@
 // multi-tenant isolation, Owner-vs-Client JWT separation, entity scoping, presets CRUD, and ETag caching.
 // Zero network calls, zero Wrangler port contention, zero writes outside memory. Run: node build/verify_client_portal_edge.mjs
 import { execFileSync } from 'node:child_process';
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 import { onRequest as onMiddlewareRequest } from '../functions/_middleware.js';
 import { onRequest as onApiRequest } from '../functions/app/api/[[route]].js';
-import { signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
+import { ensureTenantProxySecret, signEdgeSession, hashSeatPin } from '../functions/_lib/security.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const APP_SRC = [
@@ -215,6 +215,7 @@ function buildSyntheticSeed(slug, entA, entB, currA, currB) {
 for (const [slug, entA, entB, cA, cB] of [
   ['tenant_alpha', 'alpha_north', 'alpha_south', 'ALP', 'BET'],
   ['tenant_beta', 'beta_east', 'beta_west', 'GAM', 'DEL'],
+  ['alpha-co', 'alphaco_east', 'alphaco_west', 'ACM', 'ACN'],
 ]) {
   const seed = buildSyntheticSeed(slug, entA, entB, cA, cB);
   const r2Key = `clients/${slug}/seed.json`;
@@ -249,6 +250,10 @@ d1.db.prepare(
 d1.db.prepare(
   `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
    VALUES ('cu_b_adm', 'tenant_beta', 'Beta Admin', 'admin@beta.test', ?, 'Admin', '*', 'Active')`
+).run(pinHash);
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_ac_exec', 'alpha-co', 'AlphaCo Exec', 'dns@alphaco.test', ?, 'Executive', 'alphaco_east', 'Active')`
 ).run(pinHash);
 
 async function callMw(urlPath, method = 'GET', headers = {}) {
@@ -1185,6 +1190,357 @@ check(
     && alphaBillDemo.status === 401,
   'Client GET /client/:tenantSlug/billing uses scoped client_portal bridge ticket, enforces cross-tenant 403 and Demo 401',
   `ok=${alphaBillOk.status}, cross=${alphaBillCross.status}, demo=${alphaBillDemo.status}, calls=${portalBillingCalls.length}`
+);
+
+// Option 3: Primary Client Subdomain Door, Unified Email-First Auth & Owner Launcher
+async function signSubdomainProxyHeaders(slug, method, pathAndSearch, clientIp = '198.51.100.9', overrides = {}) {
+  const sec = await ensureTenantProxySecret(d1);
+  const host = `${slug}.isabisystems.com`;
+  const ts = String(overrides.ts !== undefined ? overrides.ts : Math.floor(Date.now() / 1000));
+  const mUp = String(method || 'GET').toUpperCase();
+  const canonical = `tenant-proxy-v1|${ts}|${mUp}|${host}|${pathAndSearch}|${clientIp}`;
+  const sig = overrides.sig !== undefined
+    ? overrides.sig
+    : createHmac('sha256', `isabi-tenant-proxy:${sec}`).update(canonical).digest('base64url');
+  return {
+    'X-ISABI-Tenant-Proxy': '1',
+    'X-ISABI-Tenant-Host': host,
+    'X-ISABI-Tenant-Ts': ts,
+    'X-ISABI-Tenant-Ip': clientIp,
+    'X-ISABI-Tenant-Sig': sig,
+  };
+}
+
+async function callSubMw(slug, urlPath, { method = 'GET', headers = {}, sign = true, overrides = {} } = {}) {
+  const subHdrs = sign ? await signSubdomainProxyHeaders(slug, method, urlPath, '198.51.100.9', overrides) : {};
+  const req = new Request(`https://${slug}.isabisystems.com${urlPath}`, {
+    method,
+    headers: Object.assign(subHdrs, headers),
+  });
+  return onMiddlewareRequest({
+    request: req,
+    env,
+    next: async () => new Response('UPSTREAM_NEXT_OK', { status: 200 }),
+  });
+}
+
+async function callSubApi(slug, routePath, { method = 'GET', body, headers = {}, sign = true, overrides = {} } = {}) {
+  const clean = routePath.replace(/^\/+/, '');
+  const pathOnly = clean.split('?')[0];
+  const fullPath = `/app/api/${clean}`;
+  const subHdrs = sign ? await signSubdomainProxyHeaders(slug, method, fullPath, '198.51.100.9', overrides) : {};
+  const h = Object.assign({ 'CF-Connecting-IP': '198.51.100.9' }, subHdrs, headers);
+  if (body !== undefined && !h['Content-Type']) h['Content-Type'] = 'application/json';
+  const req = new Request(`https://${slug}.isabisystems.com${fullPath}`, {
+    method,
+    headers: h,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const res = await onApiRequest({ request: req, env, params: { route: pathOnly.split('/') } });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch (_) {}
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+const rSignin = await callMw('/signin');
+const rSigninHtml = await rSignin.text();
+const rAppSignin = await callMw('/app/signin');
+const rAlphaManifest = await callMw('/app/client/tenant_alpha/manifest.json');
+const alphaManifestJson = await rAlphaManifest.json();
+check(
+  rSignin.status === 200
+    && rSigninHtml.includes('cpUnifiedLoginForm')
+    && rSignin.headers.get('X-Robots-Tag') === 'noindex, nofollow'
+    && rAppSignin.status === 200
+    && rAlphaManifest.status === 200
+    && alphaManifestJson?.start_url === '/app/client/tenant_alpha/',
+  '/signin, /app/signin & /app/client/:slug/manifest.json serve unified Sign In and tenant manifest'
+);
+
+const rSubOk = await callSubMw('alpha-co', '/');
+const subOkHtml = await rSubOk.text();
+const rSubManifest = await callSubMw('alpha-co', '/manifest.json');
+const subManifestJson = await rSubManifest.json();
+const rSubRedir = await callSubMw('alpha-co', '/app/client/alpha-co');
+const rSubForged = await callSubMw('alpha-co', '/', { overrides: { sig: 'forged-bad-sig' } });
+const rSubUnknown = await callSubMw('unknown-co', '/');
+const rSubBlockedSync = await callSubMw('alpha-co', '/app/api/sync');
+const rSubApiSync = await callSubApi('alpha-co', 'sync', { method: 'POST', body: {} });
+const rSubApiOwnerClients = await callSubApi('alpha-co', 'owner_clients');
+const rSubApiUniAuth = await callSubApi('alpha-co', 'client-auth/login', {
+  method: 'POST',
+  body: { email: 'dns@alphaco.test', pin: '4321' },
+  headers: { Origin: 'https://alpha-co.isabisystems.com' },
+});
+const rSubApiCross = await callSubApi('alpha-co', 'client/tenant_beta/snapshot');
+check(
+  rSubOk.status === 200
+    && subOkHtml.includes("window.__ISABI_CLIENT_SUBDOMAIN = true")
+    && subOkHtml.includes("window.__ISABI_CLIENT_TENANT = 'alpha-co'")
+    && rSubManifest.status === 200 && subManifestJson?.start_url === '/' && subManifestJson?.scope === '/'
+    && rSubRedir.status === 301 && rSubRedir.headers.get('Location') === 'https://alpha-co.isabisystems.com/'
+    && rSubForged.status === 403
+    && rSubUnknown.status === 404
+    && rSubBlockedSync.status === 404
+    && rSubApiSync.status === 404
+    && rSubApiOwnerClients.status === 404
+    && rSubApiUniAuth.status === 404
+    && rSubApiCross.status === 404,
+  'Subdomain HMAC proxy, forged 403, unknown 404, subdomain manifest, 301 canonicalization & cross-surface API 404 enforced'
+);
+
+// Unified Auth: unknown -> 401; DNS-safe subdomain clh1_ + single-use replay; underscored path redirect; multi chooser; staff -> /app/; cross-origin 403
+const staffPinHash = await hashSeatPin('9876');
+d1.db.prepare("UPDATE users SET pin_code = ? WHERE id = 'u3'").run(staffPinHash);
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_m_a', 'tenant_alpha', 'Multi User', 'multi@shared.test', ?, 'Executive', 'alpha_north', 'Active')`
+).run(pinHash);
+d1.db.prepare(
+  `INSERT INTO client_users (id, tenant_slug, full_name, email, pin_code, role, allowed_entities, status)
+   VALUES ('cu_m_b', 'tenant_beta', 'Multi User', 'multi@shared.test', ?, 'Admin', '*', 'Active')`
+).run(pinHash);
+
+const uniCrossOrigin = await callApi('client-auth/login', {
+  method: 'POST',
+  body: { email: 'dns@alphaco.test', pin: '4321' },
+  headers: { Origin: 'https://evil.example' },
+});
+const uniNone = await callApi('client-auth/login', {
+  method: 'POST',
+  body: { email: 'nobody@missing.test', pin: '0000' },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+const uniDnsSingle = await callApi('client-auth/login', {
+  method: 'POST',
+  body: { email: 'dns@alphaco.test', pin: '4321' },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+const singleTicket = new URL(uniDnsSingle.json?.redirectUrl || 'https://invalid.local').searchParams.get('handoff') || '';
+const handoffRedeemOk = await callSubApi('alpha-co', 'client/alpha-co/auth/handoff', {
+  method: 'POST',
+  body: { ticket: singleTicket, device: 'EdgeTest' },
+  headers: { Origin: 'https://alpha-co.isabisystems.com' },
+});
+const handoffSetCookieHdr = String(handoffRedeemOk.headers.get('Set-Cookie') || '');
+const handoffCk = extractCookie(handoffSetCookieHdr, 'isabi_client_sess_');
+const handoffReplay = await callSubApi('alpha-co', 'client/alpha-co/auth/handoff', {
+  method: 'POST',
+  body: { ticket: singleTicket, device: 'EdgeTest' },
+  headers: { Origin: 'https://alpha-co.isabisystems.com' },
+});
+const uniMultiPrompt = await callApi('client-auth/login', {
+  method: 'POST',
+  body: { email: 'multi@shared.test', pin: '4321' },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+const uniMultiBeta = await callApi('client-auth/login', {
+  method: 'POST',
+  body: { email: 'multi@shared.test', pin: '4321', tenantSlug: 'tenant_beta' },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+const uniStaff = await callApi('client-auth/login', {
+  method: 'POST',
+  body: { email: 'mgr@example.test', pin: '9876' },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+check(
+  uniCrossOrigin.status === 403
+    && uniNone.status === 401
+    && uniDnsSingle.status === 200 && uniDnsSingle.json?.redirectUrl?.startsWith('https://alpha-co.isabisystems.com/?handoff=clh1_')
+    && handoffRedeemOk.status === 200 && handoffCk.name === 'isabi_client_sess_alpha-co' && Boolean(handoffCk.value)
+    && handoffSetCookieHdr.includes('isabi_owner_portal_alpha-co=;')
+    && handoffReplay.status === 401
+    && uniMultiPrompt.status === 200 && uniMultiPrompt.json?.chooseWorkspace === true && (uniMultiPrompt.json?.workspaces || []).length === 2
+    && uniMultiBeta.status === 200 && uniMultiBeta.json?.redirectUrl?.startsWith('https://isabisystems.com/app/client/tenant_beta?handoff=clh1_')
+    && uniStaff.status === 200 && uniStaff.json?.target === 'command_center' && uniStaff.json?.redirectUrl === '/app/',
+  'Unified /api/client-auth/login enforces cross-origin 403, DNS vs underscored URLs, clh1_ single-use replay, multi chooser & staff route'
+);
+
+// Unified TOTP verify + replay protection + Passkey login_options/login_verify & RP ID / origin rejection
+const uniTotpChal = await callApi('client-auth/login', {
+  method: 'POST',
+  body: { email: 'lead.north@alpha.test', pin: '5566' },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+const uniTotpNextCode = computeTotpCode(leadTotpStart.json?.secret, 1);
+const uniTotpOk = await callApi('client-auth/totp-verify', {
+  method: 'POST',
+  body: {
+    tenantSlug: 'tenant_alpha',
+    challengeId: uniTotpChal.json?.challengeId,
+    challengeToken: uniTotpChal.json?.challengeToken,
+    code: uniTotpNextCode,
+  },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+const uniTotpReplay = await callApi('client-auth/totp-verify', {
+  method: 'POST',
+  body: {
+    tenantSlug: 'tenant_alpha',
+    challengeId: uniTotpChal.json?.challengeId,
+    challengeToken: uniTotpChal.json?.challengeToken,
+    code: uniTotpNextCode,
+  },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+
+const { publicKey: pkPub, privateKey: pkPriv } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const pkSpkiB64u = pkPub.export({ format: 'der', type: 'spki' }).toString('base64url');
+const pkCredId = randomBytes(16).toString('base64url');
+const pkOpt = await callApi('client-auth/passkeys', {
+  method: 'POST',
+  body: { action: 'login_options' },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+d1.db.prepare(
+  `INSERT INTO client_user_passkeys (
+     id, tenant_slug, user_id, credential_id, public_key_spki, alg, sign_count, transports, aaguid,
+     device_label, backup_eligible, backup_state, uv_verified, created_at, last_used_at
+   ) VALUES ('cpk_uni_1', 'alpha-co', 'cu_ac_exec', ?, ?, -7, 0, '["internal"]', '00000000-0000-0000-0000-000000000000', 'EdgeTestKey', 0, 0, 1, '2026-12-01T00:00:00Z', '')`
+).run(pkCredId, pkSpkiB64u);
+function buildAssertion(rpId, origin, challenge, signCount = 1) {
+  const rpHash = createHash('sha256').update(rpId).digest();
+  const flagsBuf = Buffer.from([0x05]);
+  const cntBuf = Buffer.alloc(4);
+  cntBuf.writeUInt32BE(signCount, 0);
+  const authData = Buffer.concat([rpHash, flagsBuf, cntBuf]);
+  const clientData = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge, origin }), 'utf8');
+  const cdHash = createHash('sha256').update(clientData).digest();
+  const sig = cryptoSign('sha256', Buffer.concat([authData, cdHash]), pkPriv);
+  return {
+    id: pkCredId,
+    rawId: pkCredId,
+    type: 'public-key',
+    response: {
+      clientDataJSON: clientData.toString('base64url'),
+      authenticatorData: authData.toString('base64url'),
+      signature: sig.toString('base64url'),
+      userHandle: Buffer.from('alpha-co:cu_ac_exec', 'utf8').toString('base64url'),
+    },
+  };
+}
+const pkVerifyOk = await callApi('client-auth/passkeys', {
+  method: 'POST',
+  body: {
+    action: 'login_verify',
+    challengeId: pkOpt.json?.challengeId,
+    credential: buildAssertion('isabisystems.com', 'https://isabisystems.com', pkOpt.json?.options?.challenge, 1),
+  },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+const pkOptBadOrigin = await callApi('client-auth/passkeys', {
+  method: 'POST',
+  body: { action: 'login_options' },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+const pkVerifyBadOrigin = await callApi('client-auth/passkeys', {
+  method: 'POST',
+  body: {
+    action: 'login_verify',
+    challengeId: pkOptBadOrigin.json?.challengeId,
+    credential: buildAssertion('isabisystems.com', 'https://evil.example', pkOptBadOrigin.json?.options?.challenge, 2),
+  },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+const pkVerifyBadRp = await callApi('client-auth/passkeys', {
+  method: 'POST',
+  body: {
+    action: 'login_verify',
+    challengeId: pkOptBadOrigin.json?.challengeId,
+    credential: buildAssertion('evil.example', 'https://isabisystems.com', pkOptBadOrigin.json?.options?.challenge, 3),
+  },
+  headers: { Origin: 'https://isabisystems.com' },
+});
+check(
+  uniTotpChal.status === 200 && uniTotpChal.json?.totpRequired === true
+    && uniTotpOk.status === 200 && uniTotpOk.json?.redirectUrl?.includes('?handoff=clh1_')
+    && uniTotpReplay.status === 401
+    && pkOpt.status === 200
+    && pkVerifyOk.status === 200 && pkVerifyOk.json?.redirectUrl?.startsWith('https://alpha-co.isabisystems.com/?handoff=clh1_')
+    && pkVerifyBadOrigin.status === 401
+    && pkVerifyBadRp.status === 401,
+  'Unified /api/client-auth/totp-verify & passkeys mint clh1_, block TOTP replay, and reject WebAuthn origin/RP mismatch'
+);
+
+// Owner Launcher (/api/owner_clients), strict Owner RBAC (Supervisor/Viewer blocked 403), cookie swap & bridge precedence
+d1.db.prepare("INSERT INTO users (id, full_name, email, role, companies) VALUES ('u_sup', 'Owner Sup', 'sup@example.test', 'Owner (Supervisor)', 'All')").run();
+d1.db.prepare("INSERT INTO users (id, full_name, email, role, companies) VALUES ('u_vw', 'Owner Vw', 'vw@example.test', 'Owner (Viewer)', 'All')").run();
+d1.db.prepare("INSERT INTO auth_sessions (id, user_id, email, role, companies) VALUES ('sess-sup', 'u_sup', 'sup@example.test', 'Owner (Supervisor)', 'All')").run();
+d1.db.prepare("INSERT INTO auth_sessions (id, user_id, email, role, companies) VALUES ('sess-vw', 'u_vw', 'vw@example.test', 'Owner (Viewer)', 'All')").run();
+const SUP_OWNER_JWT = await signEdgeSession({ sid: 'sess-sup', sub: 'u_sup', email: 'sup@example.test', role: 'Owner (Supervisor)', companies: 'All' }, env);
+const VW_OWNER_JWT = await signEdgeSession({ sid: 'sess-vw', sub: 'u_vw', email: 'vw@example.test', role: 'Owner (Viewer)', companies: 'All' }, env);
+
+const ownerClientsStaff = await callApi('owner_clients', { headers: { Authorization: `Bearer ${STAFF_JWT}` } });
+const ownerClientsImp = await callApi('owner_clients', { headers: { Authorization: `Bearer ${IMP_JWT}` } });
+const ownerClientsSup = await callApi('owner_clients', { headers: { Authorization: `Bearer ${SUP_OWNER_JWT}` } });
+const ownerClientsVw = await callApi('owner_clients', { headers: { Authorization: `Bearer ${VW_OWNER_JWT}` } });
+const ownerSupPortalSnap = await callApi('client/alpha-co/snapshot', { headers: { Authorization: `Bearer ${SUP_OWNER_JWT}` } });
+const ownerSupLaunchMint = await callApi('owner_clients', {
+  method: 'POST',
+  body: { action: 'launch_ticket', tenantSlug: 'alpha-co', target: 'seats' },
+  headers: { Authorization: `Bearer ${SUP_OWNER_JWT}`, Origin: 'https://isabisystems.com' },
+});
+const ownerClientsOk = await callApi('owner_clients', { headers: { Authorization: `Bearer ${OWNER_JWT}` } });
+const alphaUnderRow = (ownerClientsOk.json?.tenants || []).find(t => t.tenantSlug === 'tenant_alpha');
+const alphaDnsRow = (ownerClientsOk.json?.tenants || []).find(t => t.tenantSlug === 'alpha-co');
+const launchMint = await callApi('owner_clients', {
+  method: 'POST',
+  body: { action: 'launch_ticket', tenantSlug: 'alpha-co', target: 'seats' },
+  headers: { Authorization: `Bearer ${OWNER_JWT}`, Origin: 'https://isabisystems.com' },
+});
+const launchTicket = new URL(launchMint.json?.launchUrl || 'https://invalid.local').searchParams.get('owner_launch') || '';
+const launchRedeem = await callSubApi('alpha-co', 'client/alpha-co/auth/owner-launch', {
+  method: 'POST',
+  body: { ticket: launchTicket },
+  headers: {
+    Origin: 'https://alpha-co.isabisystems.com',
+    Cookie: `${handoffCk.name}=${handoffCk.value}`,
+  },
+});
+const bridgeCookieHdr = String(launchRedeem.headers.get('Set-Cookie') || '');
+const bridgeCk = extractCookie(bridgeCookieHdr, 'isabi_owner_portal_');
+const expiredClientSessJwt = await signEdgeSession({ kind: 'client_portal', sid: 'cs_dead', sub: 'cu_ac_exec', tenantSlug: 'alpha-co' }, env);
+const bridgePlusStaleClientSnap = await callSubApi('alpha-co', 'client/alpha-co/snapshot', {
+  headers: { Cookie: `${handoffCk.name}=${expiredClientSessJwt}; ${bridgeCk.name}=${bridgeCk.value}` },
+});
+const launchReplay = await callSubApi('alpha-co', 'client/alpha-co/auth/owner-launch', {
+  method: 'POST',
+  body: { ticket: launchTicket },
+  headers: { Origin: 'https://alpha-co.isabisystems.com' },
+});
+const bridgeSnapOk = await callSubApi('alpha-co', 'client/alpha-co/snapshot', {
+  headers: { Cookie: `${bridgeCk.name}=${bridgeCk.value}` },
+});
+const bridgeOnOwnerApi = await callApi('ping', {
+  headers: { Cookie: `${bridgeCk.name}=${bridgeCk.value}; isabi_edge_sess=${bridgeCk.value}` },
+});
+d1.db.prepare("DELETE FROM auth_sessions WHERE id = 'sess-u1'").run();
+const bridgeAfterOwnerLogout = await callSubApi('alpha-co', 'client/alpha-co/snapshot', {
+  headers: { Cookie: `${bridgeCk.name}=${bridgeCk.value}` },
+});
+d1.db.prepare("INSERT OR REPLACE INTO auth_sessions (id, user_id, email, role, companies) VALUES ('sess-u1', 'u1', 'owner@example.test', 'Full Access (Owner)', 'All')").run();
+check(
+  ownerClientsStaff.status === 403
+    && ownerClientsImp.status === 403
+    && ownerClientsSup.status === 403
+    && ownerClientsVw.status === 403
+    && ownerSupPortalSnap.status === 403
+    && ownerSupLaunchMint.status === 403
+    && ownerClientsOk.status === 200 && Array.isArray(ownerClientsOk.json?.tenants) && ownerClientsOk.json.tenants.length >= 3
+    && alphaUnderRow?.subdomainUrl === ''
+    && alphaDnsRow?.subdomainUrl === 'https://alpha-co.isabisystems.com/'
+    && launchMint.status === 200 && launchMint.json?.launchUrl?.includes('?owner_launch=cplt1_') && launchMint.json?.launchUrl?.endsWith('#seats')
+    && launchRedeem.status === 200 && bridgeCk.name === 'isabi_owner_portal_alpha-co' && Boolean(bridgeCk.value)
+    && bridgeCookieHdr.includes('isabi_client_sess_alpha-co=;')
+    && !/domain=/i.test(bridgeCookieHdr) && /httponly/i.test(bridgeCookieHdr)
+    && bridgePlusStaleClientSnap.status === 200 && bridgePlusStaleClientSnap.json?.access?.mode === 'platform_owner'
+    && launchReplay.status === 401
+    && bridgeSnapOk.status === 200 && bridgeSnapOk.json?.access?.mode === 'platform_owner'
+    && bridgeOnOwnerApi.status === 401
+    && bridgeAfterOwnerLogout.status === 401,
+  'Owner Client Workspaces enforces strict Owner RBAC (blocks Supervisor/Viewer 403), clears opposite cookie, handles stale client fallback & revokes on logout'
 );
 
 // Client Portal /aggregators payout reconciliation, 1-click saved column mapper, ETag & RBAC isolation

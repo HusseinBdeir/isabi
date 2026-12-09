@@ -169,7 +169,7 @@ export async function verifyEdgeSession(token, env) {
     const payload = JSON.parse(DEC.decode(b64UrlDecode(parts[1])));
     const nowSec = Math.floor(Date.now() / 1000);
     if (!payload || (payload.exp && payload.exp < nowSec)) return null;
-    if (payload.typ === 'client_sess' || payload.accountType === 'client' || (payload.iss && payload.iss !== 'isabi-edge-v1')) {
+    if (payload.typ === 'client_sess' || payload.typ === 'owner_client_bridge' || payload.accountType === 'client' || (payload.iss && payload.iss !== 'isabi-edge-v1')) {
       return null;
     }
     return payload;
@@ -299,11 +299,115 @@ export function clearSessionCookie(isSecure = true) {
 }
 
 export const CLIENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
-const RESERVED_CLIENT_SLUGS = new Set(['api', 'app', 'client', 'reset', 'js', 'css', 'vendor', 'assets', 'static']);
+const RESERVED_CLIENT_SLUGS = new Set(['api', 'app', 'client', 'reset', 'signin', 'js', 'css', 'vendor', 'assets', 'static']);
+export const RESERVED_SUBDOMAINS = new Set(['www', 'next', 'pos', 'attendance', 'notify', 'api', 'app', 'client', 'mail', 'smtp', 'staging', 'signin']);
+const TENANT_HOST_RE = /^([a-z0-9][a-z0-9_-]{1,39})\.isabisystems\.com$/;
+let _tenantProxySecretCache = { db: null, val: '', expMs: 0 };
 
 export function isValidClientSlug(slug) {
   const s = String(slug || '').trim().toLowerCase();
   return Boolean(CLIENT_SLUG_RE.test(s) && !RESERVED_CLIENT_SLUGS.has(s));
+}
+
+export function parseTenantProxySecretValue(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return '';
+  if (txt.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(txt);
+      const sec = String((parsed && parsed.secret) || '').trim();
+      if (sec.length >= 32) return sec;
+    } catch (_) {}
+  }
+  return txt.length >= 32 ? txt : '';
+}
+
+export async function ensureTenantProxySecret(db) {
+  if (!db) return '';
+  const now = Date.now();
+  if (_tenantProxySecretCache.db === db && _tenantProxySecretCache.val && _tenantProxySecretCache.expMs > now) {
+    return _tenantProxySecretCache.val;
+  }
+  try {
+    const existing = await db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'sys:tenant_proxy_hmac_v1' LIMIT 1").first();
+    const exVal = existing ? parseTenantProxySecretValue(existing.payload_json) : '';
+    if (exVal) {
+      _tenantProxySecretCache = { db, val: exVal, expMs: now + 600000 };
+      return exVal;
+    }
+    const rnd = crypto.getRandomValues(new Uint8Array(32));
+    let hex = '';
+    for (let i = 0; i < rnd.length; i++) hex += rnd[i].toString(16).padStart(2, '0');
+    const nowIso = new Date(now).toISOString();
+    await db.prepare(
+      "INSERT OR IGNORE INTO edge_kv_store (doc_key, payload_json, updated_at, rev) VALUES ('sys:tenant_proxy_hmac_v1', ?1, ?2, 1)"
+    ).bind(JSON.stringify({ secret: hex }), nowIso).run();
+    const after = await db.prepare("SELECT payload_json FROM edge_kv_store WHERE doc_key = 'sys:tenant_proxy_hmac_v1' LIMIT 1").first();
+    const val = after ? parseTenantProxySecretValue(after.payload_json) : '';
+    if (val) {
+      _tenantProxySecretCache = { db, val, expMs: now + 600000 };
+      return val;
+    }
+  } catch (_) {}
+  return '';
+}
+
+export async function verifyTrustedTenantProxyHost(request, env) {
+  if (!request) return null;
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch (_) {
+    return null;
+  }
+  const hdrHost = String(request.headers.get('X-ISABI-Tenant-Host') || '').trim().toLowerCase();
+  if (hdrHost) {
+    const m = TENANT_HOST_RE.exec(hdrHost);
+    const slug = m ? m[1] : '';
+    if (!slug || !isValidClientSlug(slug) || RESERVED_SUBDOMAINS.has(slug)) {
+      return { ok: false, forged: true };
+    }
+    const tsRaw = String(request.headers.get('X-ISABI-Tenant-Ts') || '').trim();
+    const sigRaw = String(request.headers.get('X-ISABI-Tenant-Sig') || '').trim();
+    const clientIp = String(request.headers.get('X-ISABI-Tenant-Ip') || '').trim();
+    const tsNum = Number(tsRaw);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!/^\d{9,12}$/.test(tsRaw) || !Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > 60 || !sigRaw) {
+      return { ok: false, forged: true };
+    }
+    const secret = await ensureTenantProxySecret(env && env.DB);
+    if (!secret) {
+      return { ok: false, forged: true };
+    }
+    const canonical = `tenant-proxy-v1|${tsRaw}|${String(request.method || 'GET').toUpperCase()}|${hdrHost}|${url.pathname}${url.search}|${clientIp}`;
+    const key = await getHmacKey('isabi-tenant-proxy:' + secret);
+    const expectedSig = b64UrlEncode(new Uint8Array(await crypto.subtle.sign('HMAC', key, ENC.encode(canonical))));
+    if (!(await constantTimeEqual(sigRaw, expectedSig))) {
+      return { ok: false, forged: true };
+    }
+    return {
+      ok: true,
+      proxied: true,
+      tenantSlug: slug,
+      tenantHost: hdrHost,
+      publicOrigin: `https://${hdrHost}`,
+      clientIp
+    };
+  }
+  const directHost = String(url.hostname || '').trim().toLowerCase();
+  const dm = TENANT_HOST_RE.exec(directHost);
+  const dSlug = dm ? dm[1] : '';
+  if (dSlug && isValidClientSlug(dSlug) && !RESERVED_SUBDOMAINS.has(dSlug)) {
+    return {
+      ok: true,
+      proxied: false,
+      tenantSlug: dSlug,
+      tenantHost: directHost,
+      publicOrigin: `https://${directHost}`,
+      clientIp: ''
+    };
+  }
+  return null;
 }
 
 export async function signClientEdgeSession(claims, env, ttlSeconds = 60 * 60 * 24 * 14) {
@@ -355,28 +459,101 @@ export function clientSessionCookieName(tenantSlug) {
   return clean ? `isabi_client_sess_${clean}` : 'isabi_client_sess';
 }
 
-export function buildClientSessionCookie(token, maxAgeSec = 60 * 60 * 24 * 14, isSecure = true, tenantSlug = '') {
+export function buildClientSessionCookie(token, maxAgeSec = 60 * 60 * 24 * 14, isSecure = true, tenantSlug = '', cookiePath = '/app') {
   const sec = isSecure ? '; Secure' : '';
   const cname = clientSessionCookieName(tenantSlug);
-  return `${cname}=${encodeURIComponent(token)}; Path=/app; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax${sec}`;
+  const cpath = cookiePath === '/' ? '/' : '/app';
+  return `${cname}=${encodeURIComponent(token)}; Path=${cpath}; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax${sec}`;
 }
 
-export function clearClientSessionCookie(isSecure = true, tenantSlug = '') {
+export function clearClientSessionCookie(isSecure = true, tenantSlug = '', cookiePath = '/app') {
   const sec = isSecure ? '; Secure' : '';
   const cname = clientSessionCookieName(tenantSlug);
-  return `${cname}=; Path=/app; Max-Age=0; HttpOnly; SameSite=Lax${sec}`;
+  const cpath = cookiePath === '/' ? '/' : '/app';
+  return `${cname}=; Path=${cpath}; Max-Age=0; HttpOnly; SameSite=Lax${sec}`;
 }
 
-export function isSameOriginCookieMutation(request, env = null) {
+export function ownerClientBridgeCookieName(tenantSlug) {
+  const clean = String(tenantSlug || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  return clean ? `isabi_owner_portal_${clean}` : 'isabi_owner_portal';
+}
+
+export async function signOwnerClientBridgeSession(claims, env, ttlSeconds = 60 * 60 * 12) {
+  const secret = resolveEdgeJwtSecret(env);
+  if (!secret) {
+    throw new Error('ISABI_JWT_SECRET is not configured on Edge Worker');
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = Object.assign({}, claims, {
+    typ: 'owner_client_bridge',
+    iat: nowSec,
+    exp: nowSec + ttlSeconds,
+    iss: 'isabi-owner-client-bridge-v1'
+  });
+  const headerB64 = b64UrlEncode(ENC.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const payloadB64 = b64UrlEncode(ENC.encode(JSON.stringify(payload)));
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const key = await getHmacKey('isabi-owner-bridge-v1:' + secret);
+  const sig = await crypto.subtle.sign('HMAC', key, ENC.encode(signingInput));
+  return `${signingInput}.${b64UrlEncode(sig)}`;
+}
+
+export async function verifyOwnerClientBridgeSession(token, env, expectedTenantSlug = '') {
+  if (!token || typeof token !== 'string') return null;
+  const secret = resolveEdgeJwtSecret(env);
+  if (!secret) return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const signingInput = `${parts[0]}.${parts[1]}`;
+    const sigBytes = b64UrlDecode(parts[2]);
+    const key = await getHmacKey('isabi-owner-bridge-v1:' + secret);
+    const valid = await crypto.subtle.verify('HMAC', key, sigBytes, ENC.encode(signingInput));
+    if (!valid) return null;
+    const payload = JSON.parse(DEC.decode(b64UrlDecode(parts[1])));
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!payload || (payload.exp && payload.exp < nowSec)) return null;
+    if (payload.typ !== 'owner_client_bridge' || payload.iss !== 'isabi-owner-client-bridge-v1') return null;
+    if (!isValidClientSlug(payload.tenantSlug)) return null;
+    if (expectedTenantSlug && String(payload.tenantSlug).toLowerCase() !== String(expectedTenantSlug).toLowerCase()) return null;
+    if (!String(payload.ownerSid || '').trim() || !String(payload.sub || '').trim()) return null;
+    return payload;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function buildOwnerClientBridgeCookie(token, maxAgeSec = 60 * 60 * 12, isSecure = true, tenantSlug = '', cookiePath = '/app') {
+  const sec = isSecure ? '; Secure' : '';
+  const cname = ownerClientBridgeCookieName(tenantSlug);
+  const cpath = cookiePath === '/' ? '/' : '/app';
+  return `${cname}=${encodeURIComponent(token)}; Path=${cpath}; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax${sec}`;
+}
+
+export function clearOwnerClientBridgeCookie(isSecure = true, tenantSlug = '', cookiePath = '/app') {
+  const sec = isSecure ? '; Secure' : '';
+  const cname = ownerClientBridgeCookieName(tenantSlug);
+  const cpath = cookiePath === '/' ? '/' : '/app';
+  return `${cname}=; Path=${cpath}; Max-Age=0; HttpOnly; SameSite=Lax${sec}`;
+}
+
+export function isSameOriginCookieMutation(request, env = null, expectedOriginOverride = '') {
   const m = String((request && request.method) || 'GET').toUpperCase();
   if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return true;
-  let selfOrigin = '';
-  try { selfOrigin = new URL(request.url).origin; } catch (_) {}
+  let selfOrigin = String(expectedOriginOverride || '').trim();
+  if (!selfOrigin) {
+    try { selfOrigin = new URL(request.url).origin; } catch (_) {}
+  }
   const reqOrigin = String(request.headers.get('Origin') || '').trim();
   const reqRef = String(request.headers.get('Referer') || '').trim();
   let refOrigin = '';
   if (reqRef) {
     try { refOrigin = new URL(reqRef).origin; } catch (_) {}
+  }
+  if (expectedOriginOverride) {
+    if (reqOrigin) return reqOrigin === selfOrigin;
+    if (refOrigin) return refOrigin === selfOrigin;
+    return false;
   }
   if (reqOrigin) {
     return !(KIOSK_ONLY_CORS_ORIGINS.has(reqOrigin) || (reqOrigin !== selfOrigin && !isAllowedCorsOrigin(reqOrigin, request, env)));
@@ -734,8 +911,8 @@ export function normalizeIpForRateLimit(rawIp) {
   return ip.slice(0, 64);
 }
 
-export async function hashClientIp(request) {
-  const raw = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || 'local';
+export async function hashClientIp(request, overrideIp = '') {
+  const raw = String(overrideIp || '').trim() || request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || 'local';
   const norm = normalizeIpForRateLimit(raw);
   const digest = await crypto.subtle.digest('SHA-256', ENC.encode('isabi-ip:' + norm));
   return b64UrlEncode(digest).slice(0, 16);
