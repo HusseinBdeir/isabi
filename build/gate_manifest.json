@@ -1146,6 +1146,20 @@
       "costSecs": 27.45,
       "supportsFilter": false
     },
+    "isabi-app/build/verify_server_queue_size_local.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 10.14,
+      "supportsFilter": false
+    },
+    "isabi/build/verify_edge_pool.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "browser",
+      "costSecs": 68.67,
+      "supportsFilter": false
+    },
     "isabi/build/verify_push_guard.py": {
       "covers": "all",
       "views": "all",

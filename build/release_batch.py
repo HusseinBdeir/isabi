@@ -7913,8 +7913,9 @@ def _tier_sync_pass_key(plan: dict) -> str:
     return f"sync:tier:{plan.get('releaseTier', 'shared')}:{digest}"
 
 
-POST_SWEEP_MAX_RELEASES = 3
-POST_SWEEP_MAX_AGE_S = 5400   # 90 min oldest unswept narrow release age ceiling
+# Debt cap, owner decision D2 (2026-12-08, release-lanes-plan s.7): at most 4 unswept narrow releases or 6 h.
+POST_SWEEP_MAX_RELEASES = 4
+POST_SWEEP_MAX_AGE_S = 21600   # 6 h oldest unswept narrow release age ceiling
 POST_SWEEP_MAX_RELEASES_ENV = "ISABI_POST_SWEEP_MAX_RELEASES"
 POST_SWEEP_MAX_AGE_ENV = "ISABI_POST_SWEEP_MAX_AGE_S"
 POST_SWEEP_PIN_FILE = "pinned-sweep.json"

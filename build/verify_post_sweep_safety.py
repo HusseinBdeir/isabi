@@ -2,7 +2,8 @@
 """Gate: Phase 4 Post-Sweep Safety Net (Rules 1-5 of release-lanes-plan §4.5).
 
 Validates in isolated temporary git bare+worktree repos:
-  Rule 1: <=3 unswept narrow releases / <=90m age debt cap; Shared core done() clears ancestor debt.
+  Rule 1: debt cap (shipped default 4 unswept narrow releases / 6 h, owner D2; the drill pins 3 / 90 min by env);
+          Shared core done() clears ancestor debt.
   Rule 2: Pinned-SHA sweep survives mid-sweep main advances and BUSY yields without floating targets.
   Rule 3: Chronological culprit search runs only the single failed check across grouped releases.
   Rule 4: Failed post-sweep freezes narrow tiers to Shared core and stages a clean roll-forward `revert-culprit`.
@@ -199,6 +200,30 @@ def main() -> int:
         ], now=now_dt)
         check(d_age["capExceeded"] and d_age["forceFull"],
               "1c oldest unswept release >=90 min forces Shared core even when release count == 1")
+
+        # Shipped defaults (env unset) are owner decision D2: at most 4 unswept narrow releases or 6 h.
+        def _rows(n: int, at_iso: str) -> list[dict]:
+            return [{"id": f"d{i}", "state": "shipped", "shippedVersion": f"19.6.2{i:02d}", "shippedAt": at_iso,
+                     "postDeploySweep": {"state": "pending", "siteSha": f"{i:x}" * 40, "appSha": f"{i + 5:x}" * 40,
+                                         "queuedAt": at_iso}} for i in range(1, n + 1)]
+        saved_caps = {k: os.environ.pop(k, None) for k in ("ISABI_POST_SWEEP_MAX_RELEASES", "ISABI_POST_SWEEP_MAX_AGE_S")}
+        try:
+            lim_def = RB._sweep_limits()
+            iso_5h = (now_dt - dt.timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            iso_6h = (now_dt - dt.timedelta(hours=6, minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            def_three = RB._sweep_debt_status(_rows(3, fresh_iso), now=now_dt)
+            def_four = RB._sweep_debt_status(_rows(4, fresh_iso), now=now_dt)
+            def_5h = RB._sweep_debt_status(_rows(1, iso_5h), now=now_dt)
+            def_6h = RB._sweep_debt_status(_rows(1, iso_6h), now=now_dt)
+        finally:
+            for k, v in saved_caps.items():
+                if v is not None:
+                    os.environ[k] = v
+        check(lim_def == (4, 21600) and not def_three["forceFull"] and def_four["forceFull"]
+              and not def_5h["forceFull"] and def_6h["forceFull"],
+              "1e shipped defaults = owner D2 (3 unswept ok, 4 force Shared core; 5 h ok, 6 h force Shared core)",
+              f"limits={lim_def} three={def_three['forceFull']} four={def_four['forceFull']} "
+              f"5h={def_5h['forceFull']} 6h={def_6h['forceFull']}")
 
         # ------------------------------------------------------------------ Rule 2 & 3: real git commits #1, #2 (culprit), #3
         def push_release(filename: str, content: str, summary: str, eid: str, ver: str) -> tuple[str, str]:
