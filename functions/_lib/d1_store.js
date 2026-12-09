@@ -4560,7 +4560,7 @@ const MASTER_DIRECTORY_VOID_TABLES_EDGE = new Set([
   'staff_roles', 'staff_assignments', 'work_shifts', 'documents', 'accounts', 'companies', 'partners',
   'settings', 'employments', 're_properties', 're_units', 're_ownership', 're_valuations', 'trd_trucks',
   'trd_stock', 'trd_suppliers', 'ins_catalogue', 'ins_carriers', 'ins_brokers', 'ins_agents',
-  'hsp_stock', 'hsp_outlets', 'hsp_rooms', 'hsp_menu', 'hsp_modifiers', 'hsp_floor', 'hsp_floor_cfg', 'hld_entities', 'hld_partners_dir'
+  'hsp_stock', 'hsp_outlets', 'hsp_rooms', 'hsp_menu', 'hsp_modifiers', 'hsp_floor', 'hsp_floor_cfg', 'hsp_inv_items', 'hld_entities', 'hld_partners_dir'
 ]);
 const MASTER_DIRECTORY_TITLE_RX_EDGE = /^(sites|properties|units|ownership|valuations|trucks|catalogue|directories|rooms)$/i;
 
