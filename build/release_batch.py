@@ -5305,7 +5305,7 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
                            wait_s=wait_s, poll_s=poll_s, quiet=quiet)
         if lane is not None:   # release tools and checks only: never in the line
             _LAST_SHIP_TOOLS_LANE[0] = True
-            return ("WAITING" if lane[0] == "BATTERY" else lane[0]), lane[1], None
+            return ("WAITING" if lane[0] in ("BATTERY", "HELD") else lane[0]), lane[1], None
     entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, quiet=quiet,
                  force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change, windowed=windowed, urgent=urgent,
                  priority=priority)
@@ -6835,6 +6835,7 @@ _TOOLS_LANE_SYNTAX_SRC = (
 )
 _LAST_SHIP_TOOLS_LANE: list[bool] = [False]   # did the last ship() go the tools lane? (main() words its hints by it)
 _TOOLS_LANE_LABEL = {"app": "isabi-app", "site": "isabi"}
+_TOOLS_LANE_RULE_FILE = "build/release_lock.py"   # isabi: a change to it never takes the lane (_tools_lane_named)
 _PUSH_MOVED_RE = re.compile(r"non-fast-forward|fetch first|\[rejected\]|stale info|cannot lock ref|failed to update ref",
                             re.IGNORECASE)
 
@@ -6862,7 +6863,20 @@ def _tools_lane_named(repo: Path, kind: str, main_sha: str, tip: str) -> str:
     other = [p for p in touched if not carried(p)]
     if other:
         return f"it changes {other[0]}" + (f" and {len(other) - 1} more" if len(other) > 1 else "")
+    if kind == "site" and _TOOLS_LANE_RULE_FILE in touched:
+        # The rule that admits a change to this lane lives there, and this process (and the hook in the tree that
+        # pushes) would read the change's own copy: a change never judges itself by a rule it brings.
+        return f"it changes {_TOOLS_LANE_RULE_FILE}, whose rules decide what this lane takes"
     return ""
+
+
+def _tools_lane_remote_tip(repo: Path, branch: str) -> str:
+    """The commit `branch` points at on the remote now (no fetch); "" when it is gone or cannot be read."""
+    try:
+        out = _out(["ls-remote", RL.REMOTE, f"refs/heads/{branch}"], repo, check=False, timeout=150)
+    except BatchError:
+        return ""
+    return out.split()[0] if out.split() else ""
 
 
 def _tools_lane_maybe(repo: Path, kind: str, branch: str) -> bool:
@@ -7065,27 +7079,46 @@ def _tools_lane_same(e: dict, asked: dict) -> tuple[bool, bool]:
 
 
 def _tools_lane_line_screen(cwd: Path, asked: dict, holder: str) -> tuple[str, str]:
-    """Before the lane pushes: join's rules for an entry of the same branch (join replaces this session's older one,
-    refuses another session's, and refuses one in the batch being released). ("", "") = go on; ("line", why) =
-    another session's entry stands for that branch, so the change goes the usual way, where join refuses it in its
-    own words (or --force replaces it); ("WAITING", message) = an entry for that branch is in the batch being
-    released: nothing is checked or pushed until it has ended."""
+    """Before the lane checks and pushes (ship, join): join's rules for an entry of the same branch, in join's order.
+    Returns
+      ("", note)       go on. An older entry of this worktree or this holder for the same branch (other commits, not in
+                       a batch being released) has been taken out, as join replaces it: the branch no longer holds
+                       those commits, and a ticket on them must never ship them in a later batch, whatever this
+                       command ends in. `note` says so ("" when there was none)
+      ("line", why)    the change goes the usual way: another session's entry stands for that branch (join refuses
+                       it in its own words, or --force replaces it), or an entry for these very commits is in the
+                       batch being released (join keeps its place and ship waits for that batch, as ever)
+      ("HELD", msg)    other commits of a branch whose entry is in the batch being released: nothing is checked or
+                       pushed until that release has ended (join refuses the same)"""
     lock_sha, lock, line = read_state(cwd)
     live_id = str((lock or {}).get("lockId") or "") if lock_sha else ""
     joined_here = _local_json(cwd, JOINED_FILE)
+    older: list[dict] = []
     for e in line:
         if e.get("state") not in ("waiting", "left_out"):
             continue
-        same_branch, _same_commits = _tools_lane_same(e, asked)
+        same_branch, same_commits = _tools_lane_same(e, asked)
         if not same_branch:
             continue
-        if live_id and e.get("state") == "waiting" and (e.get("batch") or {}).get("lockId") == live_id:
-            return "WAITING", (f"{e['id']} ({e.get('summary') or 'the same branch'}) is in the batch being released now "
-                               f"by {(e.get('batch') or {}).get('holder', '?')}: nothing was checked or pushed. Run the "
-                               "same command again once that release has ended.")
         if e["id"] not in joined_here and e.get("holder") != holder:
             return "line", f"{e['id']} for the same branch belongs to {e.get('holder', '?')}"
-    return "", ""
+        if live_id and e.get("state") == "waiting" and (e.get("batch") or {}).get("lockId") == live_id:
+            if same_commits:
+                return "line", f"{e['id']} for these same commits is in the batch being released now: it ships with it"
+            return "HELD", (f"{e['id']} ({e.get('summary') or 'the same branch'}) is in the batch being released now "
+                            f"by {(e.get('batch') or {}).get('holder', '?')}: nothing was checked or pushed for the "
+                            "branch's new commits. Run the same command again once that release has ended.")
+        if not same_commits:
+            older.append(e)
+    notes: list[str] = []
+    for e in older:
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                leave(cwd, e["id"], force=e["id"] not in joined_here)
+            notes.append(f"Its entry {e['id']} was taken out of the line (it was for older commits of the same branch).")
+        except RL.LockError as exc:   # it changed meanwhile (taken into a batch, say): the usual way decides
+            return "line", f"{e['id']} for older commits of the same branch could not be taken out ({str(exc)[:200]})"
+    return "", " ".join(notes)
 
 
 def _tools_lane_tidy(cwd: Path, asked: dict, holder: str) -> str:
@@ -7097,6 +7130,18 @@ def _tools_lane_tidy(cwd: Path, asked: dict, holder: str) -> str:
     a half already on main included. A sentence for the result message, or "". Best effort: the change is on main
     whatever the line answers."""
     notes: list[str] = []
+    tips_now: dict[str, str] = {}
+
+    def branch_now(kind: str) -> str:
+        """What the branch of that part points at on the remote now ("" unknown), read once."""
+        if kind not in tips_now:
+            try:
+                repo = app_root(cwd) if kind == "app" else cwd
+                tips_now[kind] = _tools_lane_remote_tip(repo, str((asked.get(kind) or {}).get("branch") or ""))
+            except RL.LockError:
+                tips_now[kind] = ""
+        return tips_now[kind]
+
     try:
         lock_sha, lock, line = read_state(cwd)
         live_id = str((lock or {}).get("lockId") or "") if lock_sha else ""
@@ -7107,6 +7152,19 @@ def _tools_lane_tidy(cwd: Path, asked: dict, holder: str) -> str:
             same_branch, same_commits = _tools_lane_same(e, asked)
             if not (same_branch or same_commits):
                 continue
+            if not same_commits:
+                # Other commits of the same branch, joined while this command ran: older ones were taken out before
+                # the checks (_tools_lane_line_screen). One whose commits are what the branch holds now is newer than
+                # what was pushed, and one whose branch cannot be read is not judged: both keep their place.
+                kinds = [k for k in ("app", "site") if (e.get(k) or {}).get("sha") and k in asked]
+                newer = [k for k in kinds if (e.get(k) or {}).get("sha") == branch_now(k)]
+                if newer:
+                    notes.append(f"Entry {e['id']} for newer commits of the same branch keeps its place in the line.")
+                    continue
+                if any(not branch_now(k) for k in kinds):
+                    notes.append(f"Entry {e['id']} for other commits of the same branch keeps its place in the line (the "
+                                 "branch could not be read to tell which are newer).")
+                    continue
             what = "for these same commits" if same_commits else "for older commits of the same branch"
             if live_id and e.get("state") == "waiting" and (e.get("batch") or {}).get("lockId") == live_id:
                 notes.append(f"Entry {e['id']} {what} is in the batch "
@@ -7139,8 +7197,11 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
     CLASH    the change does not replay onto current main: rebase it, push the branch, run again
     FAILED   a check failed on main plus this change; nothing was pushed
     BATTERY  a named gate waited for AC too long; nothing failed, nothing was pushed
-    WAITING  the push guard does not let it through yet (a release is led that does not carry it) or main kept
-             moving: nothing is held; run ship again"""
+    HELD     `push`: the branch's entry is in the batch being released and these are other commits (join refuses
+             them the same way): nothing was checked or pushed; run it again once that release has ended
+    WAITING  the push guard does not let it through yet (a release is led that does not carry it), main kept
+             moving, or the branch was pushed again meanwhile: nothing is held; run ship again
+    (ship and join show BATTERY and HELD as WAITING.)"""
     def say(text: str) -> None:
         if not quiet:
             print(text, flush=True)
@@ -7175,6 +7236,7 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
         # The lock's id must never take a second, unchecked-against-the-batch push past the guard. (ship answers
         # this before it gets here; join gets here first.)
         return None
+    pre_note = ""   # what the line screen did before anything was checked (an older entry of the branch taken out)
     if push:
         screen, why_screen = _tools_lane_line_screen(cwd, named_parts, holder)
         if screen == "line":
@@ -7182,6 +7244,9 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
             return None
         if screen:
             return screen, why_screen
+        if why_screen:
+            pre_note = " " + why_screen
+            say(f"[tools lane] {why_screen}")
     _validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))   # a malformed or post-sync-only gate is refused as ever
     named_gates: list[str] = []
     for raw in gates or ():   # every one of them runs: nothing after this lane would cover a gate sync_app.py lists
@@ -7217,10 +7282,11 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
         same command finishes the other (a check on isabi-app main that isabi's tools do not name yet changes nothing
         for a batch; it is only not used)."""
         if not pushed:
-            return ""
+            return pre_note
         rest = [_TOOLS_LANE_LABEL[k] for k in parts if k not in pushed]
         return (" Already on main from this command: " + ", ".join(f"{_TOOLS_LANE_LABEL[k]} {s[:7]}" for k, s in pushed.items())
-                + "." + (f" Not on main yet: the {' and '.join(rest)} part; the same command again pushes it." if rest else ""))
+                + "." + (f" Not on main yet: the {' and '.join(rest)} part; the same command again pushes it." if rest else "")
+                + pre_note)
 
     root.mkdir(parents=True, exist_ok=True)
     try:
@@ -7279,10 +7345,13 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 state, msg = _tools_lane_checks(units, logs=logs, tag=tag, env=env, wt_site=wts["site"], wt_app=wts["app"],
                                                 retries=retries, say=say, hold_until=deadline if push else None)
                 if state == "FAILED":
-                    # As after any failed preflight: a ticket these same commits earned earlier does not stand (a
-                    # ticket, like an entry, is for every part of the change).
-                    _ticket_path(named_parts).unlink(missing_ok=True)
-                    msg += _void_entry_tickets(cwd, named_parts, by=holder, why=msg)
+                    # As after any failed preflight: a ticket these same commits earned earlier does not stand. A
+                    # ticket, like an entry, is for every part of the change; after half a pair reached main, one
+                    # may also have been made for the remaining half alone.
+                    why_failed = msg
+                    for p_set in ([named_parts, parts] if parts != named_parts else [named_parts]):
+                        _ticket_path(p_set).unlink(missing_ok=True)
+                        msg += _void_entry_tickets(cwd, p_set, by=holder, why=why_failed)
                 if state:
                     return state, msg + on_main_note()
                 checked, n_checks = now_key, len(units)
@@ -7341,6 +7410,15 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
             if moved:
                 say("[tools lane] a main moved while this waited: building main plus this change again")
                 continue
+            # The branch, read again on the remote right before the push: a session that pushed a fix meanwhile (or ran
+            # this command again for it) must never see main get the commits its branch replaced.
+            gone = [k for k in tips if _tools_lane_remote_tip(repos[k], parts[k]["branch"]) != parts[k]["sha"]]
+            if gone:
+                k0 = gone[0]
+                return "WAITING", (f"{_TOOLS_LANE_LABEL[k0]} {parts[k0]['branch']} no longer points at {parts[k0]['sha'][:7]} "
+                                   f"on {RL.REMOTE} (pushed again since this command started, or gone): nothing of it was "
+                                   "pushed. Run the same command again for what the branch holds now."
+                                   f"{on_main_note()}")
             lost: tuple[str, str, str] | None = None
             for kind in ("app", "site"):   # isabi-app first, as a batch does: a check exists before a tool names it
                 if kind not in tips:
@@ -7373,7 +7451,7 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                     + ("; the batch being led carries it" if under == "carried" else "") + "."
                     + ("".join(f" {_TOOLS_LANE_LABEL[k]} {parts[k]['branch']} was replayed onto main: its commits are there "
                                f"as {s[:7]}, and the branch itself was not moved." for k, s in replayed.items() if k in pushed))
-                    + _tools_lane_tidy(cwd, named_parts, holder))
+                    + pre_note + _tools_lane_tidy(cwd, named_parts, holder))
             kind, res, err = lost
             if res == "error":
                 raise BatchError(f"{_TOOLS_LANE_LABEL[kind]}: the push to main failed: {' '.join(err.split())[:400]}"
@@ -11134,9 +11212,9 @@ def main(argv: list[str] | None = None) -> int:
             lane = None if args.no_tools_lane else _tools_lane(cwd, holder=args.holder, app_branch=args.app_branch,
                                                                site_branch=args.site_branch, gates=args.gate, push=True)
             if lane is not None:
-                state, msg = ("WAITING" if lane[0] == "BATTERY" else lane[0]), lane[1]
+                state, msg = ("WAITING" if lane[0] in ("BATTERY", "HELD") else lane[0]), lane[1]
                 print(f"RESULT: {state}: {msg}")
-                if state == "WAITING":
+                if lane[0] == "WAITING":   # (HELD: an entry of the branch is being released; ship would not wait either)
                     print("To wait for it, run ship with the same branches and gates (nothing is held meanwhile).")
                 return 3 if state in ("CLASH", "FAILED") else 0
             entry = join(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
