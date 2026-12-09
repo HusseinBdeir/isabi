@@ -7048,17 +7048,24 @@ def _tools_lane_push(wt: Path, tip: str, *, lock_id: str = "") -> tuple[str, str
 
 def _tools_lane_tidy(cwd: Path, parts: dict) -> str:
     """After the lane put a change on main: an entry for those same commits may still wait in the line (joined before
-    the lane existed, or with --no-tools-lane). One this worktree joined is cleared; another session's is named. A
-    sentence for the result message, or "". Best effort: the change is on main whatever the line answers."""
+    the lane existed, or with --no-tools-lane). One this worktree joined is cleared; another session's is named, and
+    so is one in the batch being released (leave refuses that one: its leader settles it). A sentence for the result
+    message, or "". Best effort: the change is on main whatever the line answers."""
     notes: list[str] = []
     try:
+        lock_sha, lock, line = read_state(cwd)
+        live_id = str((lock or {}).get("lockId") or "") if lock_sha else ""
         joined_here = _local_json(cwd, JOINED_FILE)
-        for e in read_line(cwd):
+        for e in line:
             if e.get("state") not in ("waiting", "left_out"):
                 continue
             mine = {k: str((e.get(k) or {}).get("sha") or "") for k in ("app", "site") if (e.get(k) or {}).get("sha")}
             if not mine or any(str((parts.get(k) or {}).get("sha") or "") != sha for k, sha in mine.items()):
                 continue   # other commits, or a part this lane did not push
+            if live_id and e.get("state") == "waiting" and (e.get("batch") or {}).get("lockId") == live_id:
+                notes.append(f"Entry {e['id']} for these same commits is in the batch "
+                             f"{(e.get('batch') or {}).get('holder', '?')} is releasing now: that batch settles it.")
+                continue
             if e["id"] in joined_here:
                 try:
                     with contextlib.redirect_stdout(io.StringIO()):
