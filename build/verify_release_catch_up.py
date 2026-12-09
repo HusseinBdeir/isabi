@@ -1754,6 +1754,29 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
               and ks == ["static:syntax:site"] and lock_free() and line_ids() == line_v and not sandboxes(),
               f"18 and the same command again takes the lane once more (the half on main stands in nobody's way) and "
               f"pushes the missing half only: no line, no lock [{state}: {msg[:160]}]")
+        # a failed check after half a pair landed takes away a ticket of the whole pair and of the remaining half
+        t_fs = V.feature(S, "wt/t18vf", {"build/tool18vf.py": "vf = 1\n"})
+        t_fa = V.feature(S_app, "wt/t18vf", {"build/verify_vf18.mjs": "// a new gate, t18vf\n"})
+        refusals.clear()
+        RB._tools_lane_push = push_refused(("site",))
+        try:
+            state, msg, out, ks = lane_ship(site_branch="wt/t18vf", app_branch="wt/t18vf", wait_s=0)
+        finally:
+            RB._tools_lane_push = real_push
+        tickets_vf = [RB._ticket_path({"app": {"sha": t_fa}, "site": {"sha": t_fs}}), RB._ticket_path({"site": {"sha": t_fs}})]
+        for tk in tickets_vf:
+            tk.parent.mkdir(parents=True, exist_ok=True)
+            tk.write_text('{"v": 2}\n', encoding="utf-8")
+        fail["static:syntax:site"] = 1   # the syntax check runs once (a syntax error does not come and go)
+        try:
+            state2, msg2, out2, ks2 = lane_ship(site_branch="wt/t18vf", app_branch="wt/t18vf", wait_s=0)
+        finally:
+            fail.pop("static:syntax:site", None)
+        check(state == "WAITING" and mains()[0] == t_fa and state2 == "FAILED" and ks2 == ["static:syntax:site"],
+              f"18 after half a pair landed, a check that fails on the half still missing: FAILED [{state2}: {ks2}]")
+        check(not any(tk.exists() for tk in tickets_vf),
+              f"18 and it takes away a ticket of the whole pair and one of that half alone "
+              f"{[tk.name for tk in tickets_vf if tk.exists()]}")
 
         t_w = V.feature(S, "wt/t18w", {"build/tool18w.py": "w = 1\n"})
 
@@ -1843,11 +1866,12 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         quiet(RB.take, D, holder="driver")
         note_lb = RB._tools_lane_tidy(S, {"site": {"branch": "wt/t18lb", "sha": t_lb}}, "session 1")
         got_lb = V.entry(S, e_lb["id"])
-        lane_same, out_same = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18lb", push=True)
-        check(lane_same is None and "it ships with it" in out_same and V.entry(S, e_lb["id"]).get("state") == "waiting"
-              and not sandboxes(),
-              "18 these very commits in the batch being released: the lane is not taken, so ship waits for that batch "
-              "the usual way (join keeps its place) instead of answering WAITING at once")
+        state, msg, out, ks = lane_ship(site_branch="wt/t18lb", wait_s=0)
+        got_lb2 = V.entry(S, e_lb["id"])
+        check(state == "WAITING" and not RB._LAST_SHIP_TOOLS_LANE[0] and "it ships with it" in out and ks == []
+              and got_lb2.get("state") == "waiting" and (got_lb2.get("batch") or {}).get("lockId") and not sandboxes(),
+              f"18 these very commits in the batch being released: the lane is not taken, and ship waits for that batch "
+              f"the usual way (join kept its place) [{state}: {msg[:140]}]")
         V.feature(S, "wt/t18lb", {"build/tool18lb.py": "lb = 2\n"})   # new commits on that branch while it is released
         site_lb = mains()[1]
         state, msg, out, ks = lane_ship(site_branch="wt/t18lb", wait_s=0)
@@ -1920,7 +1944,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
             RB._sleep = prev_sleep
             if not lock_free():
                 quiet(RL.release, P)
-        check(state == "WAITING" and "no longer points at" in msg and "nothing of it was pushed" in msg
+        check(state == "WAITING" and "it was pushed again since this command started" in msg and "nothing of it was" in msg
               and mains()[1] == site_bm and len(slept_g) == 1 and not sandboxes(),
               f"18 a branch pushed again while ship waited: it is read again right before the push, and the commits it "
               f"replaced are not pushed [{state}: {msg[:160]}]")
@@ -1946,6 +1970,55 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         check(lane_rl is None and "build/release_lock.py, whose rules decide what this lane takes" in why_rl
               and mains()[1] == site_rl and not sandboxes(),
               f"18 a change to build/release_lock.py (where the lane's rule lives) goes through the line [{why_rl}]")
+        # a change the lane turns away after its screen: the branch's older entry is untouched, so join carries what it
+        # holds over to the new one (here the owner's priority), exactly as before the lane
+        V.feature(S_app, "wt/t18pr", {"js/t18pr.js": "pr\n"})
+        tick()
+        e_pr = quiet(RB.join, S, holder="session 1", summary="t18pr, first", app_branch="wt/t18pr")
+        quiet(RB.prioritize, S, e_pr["id"], by="owner")
+        V.feature(S_app, "wt/t18pr", {"build/verify_used.py": "# changed by t18pr\n"})   # a check a tool names
+        RB.ISABI_ROOT = S
+        try:
+            rc_pr, out_pr = said(RB.main, ["join", "--holder", "session 1", "--summary", "t18pr, fixed", "--app-branch",
+                                           "wt/t18pr", "--no-keepalive"])
+        finally:
+            RB.ISABI_ROOT = old_root
+        new_pr = next((e for e in RB.read_line(S) if (e.get("app") or {}).get("branch") == "wt/t18pr"
+                       and e.get("state") == "waiting"), {})
+        check(rc_pr == 0 and "not taken after all" in out_pr and bool(new_pr) and new_pr.get("id") != e_pr["id"]
+              and e_pr["id"] not in line_ids() and bool(RB._priority(new_pr)),
+              f"18 the rule refuses a change by name taken for the lane (a check a tool loads): the branch's older entry "
+              f"was left alone, so join replaces it as ever and the owner's priority carries over [rc {rc_pr}]")
+        if new_pr:
+            quiet(RB.leave, S, new_pr["id"])
+        # an entry of the branch left out of a batch for a failed gate: back through a batch, entry untouched
+        V.feature(S, "wt/t18su", {"build/tool18su.py": "su = 1\n"})
+        tick()
+        e_su = quiet(RB.join, S, holder="session 1", summary="t18su", site_branch="wt/t18su")
+        RB._set_fields(S, e_su["id"], {"state": "left_out", "gateFailed": True, "note": "gates failed in the batch (test)"})
+        V.feature(S, "wt/t18su", {"build/tool18su.py": "su = 2\n"})
+        site_su = mains()[1]
+        lane_su, out_su = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18su", push=True)
+        check(lane_su is None and "left out of a batch for a failed gate" in out_su
+              and V.entry(S, e_su["id"]).get("state") == "left_out" and mains()[1] == site_su and not sandboxes(),
+              "18 a branch whose entry a batch left out for a failed gate goes the usual way (join marks it suspect and "
+              "a batch runs that gate again); the lane neither pushes it nor touches the entry")
+        quiet(RB.leave, S, e_su["id"])
+        # a gate join refuses: refused before anything in the line changes
+        V.feature(S, "wt/t18ps", {"build/tool18ps.py": "ps = 1\n"})
+        tick()
+        e_ps = quiet(RB.join, S, holder="session 1", summary="t18ps", site_branch="wt/t18ps")
+        V.feature(S, "wt/t18ps", {"build/tool18ps.py": "ps = 2\n"})
+        RB.ISABI_ROOT = S
+        try:
+            rc_ps, out_ps = said(RB.main, ["join", "--holder", "session 1", "--summary", "t18ps", "--site-branch", "wt/t18ps",
+                                           "--gate", "isabi: python build/verify_deployed_shell.py", "--no-keepalive"])
+        finally:
+            RB.ISABI_ROOT = old_root
+        check(rc_ps != 0 and "verify_deployed_shell.py" in out_ps and V.entry(S, e_ps["id"]).get("state") == "waiting",
+              f"18 join naming a gate it refuses (one that runs only after the sync): refused, and the branch's older "
+              f"entry is still in line [rc {rc_ps}]")
+        quiet(RB.leave, S, e_ps["id"])
         # ship from the command line: CLASH and FAILED exit 3, and nothing of the line's wording
         V.feature(S, "wt/t18cl", {"build/tool18cl.py": "cl = 1\n"})
         site_cl = mains()[1]

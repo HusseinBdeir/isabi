@@ -7078,18 +7078,20 @@ def _tools_lane_same(e: dict, asked: dict) -> tuple[bool, bool]:
     return same_branch, same_commits
 
 
-def _tools_lane_line_screen(cwd: Path, asked: dict, holder: str) -> tuple[str, str]:
+def _tools_lane_line_screen(cwd: Path, asked: dict, holder: str) -> tuple[str, str, list[dict]]:
     """Before the lane checks and pushes (ship, join): join's rules for an entry of the same branch, in join's order.
-    Returns
-      ("", note)       go on. An older entry of this worktree or this holder for the same branch (other commits, not in
-                       a batch being released) has been taken out, as join replaces it: the branch no longer holds
-                       those commits, and a ticket on them must never ship them in a later batch, whatever this
-                       command ends in. `note` says so ("" when there was none)
-      ("line", why)    the change goes the usual way: another session's entry stands for that branch (join refuses
-                       it in its own words, or --force replaces it), or an entry for these very commits is in the
-                       batch being released (join keeps its place and ship waits for that batch, as ever)
-      ("HELD", msg)    other commits of a branch whose entry is in the batch being released: nothing is checked or
-                       pushed until that release has ended (join refuses the same)"""
+    Reads only. Returns (verdict, why, older):
+      ""       go on. `older`: this worktree's or this holder's entries for other commits (or other parts) of the same
+               branch, not in a batch being released. join replaces them; the lane does so only once it has taken the
+               change (_tools_lane_take_out_older), so a change it turns away reaches join with them, and with all
+               they carry (the owner's priority, a suspect mark, a declared kind)
+      "line"   the change goes the usual way: another session's entry stands for that branch (join refuses it in its
+               own words, or --force replaces it); an entry for these very commits is in the batch being released
+               (join keeps its place and ship waits for that batch, as ever); or an entry of the branch was left out
+               of a batch for a failed gate, or is marked suspect (the gate that failed is one only a batch runs, so
+               the change goes back through a batch)
+      "HELD"   other commits of a branch whose entry is in the batch being released: nothing is checked or pushed
+               until that release has ended (join refuses the same)"""
     lock_sha, lock, line = read_state(cwd)
     live_id = str((lock or {}).get("lockId") or "") if lock_sha else ""
     joined_here = _local_json(cwd, JOINED_FILE)
@@ -7101,23 +7103,50 @@ def _tools_lane_line_screen(cwd: Path, asked: dict, holder: str) -> tuple[str, s
         if not same_branch:
             continue
         if e["id"] not in joined_here and e.get("holder") != holder:
-            return "line", f"{e['id']} for the same branch belongs to {e.get('holder', '?')}"
+            return "line", f"{e['id']} for the same branch belongs to {e.get('holder', '?')}", []
         if live_id and e.get("state") == "waiting" and (e.get("batch") or {}).get("lockId") == live_id:
             if same_commits:
-                return "line", f"{e['id']} for these same commits is in the batch being released now: it ships with it"
+                return "line", f"{e['id']} for these same commits is in the batch being released now: it ships with it", []
             return "HELD", (f"{e['id']} ({e.get('summary') or 'the same branch'}) is in the batch being released now "
                             f"by {(e.get('batch') or {}).get('holder', '?')}: nothing was checked or pushed for the "
-                            "branch's new commits. Run the same command again once that release has ended.")
+                            "branch's new commits. Run the same command again once that release has ended."), []
+        if (e.get("state") == "left_out" and e.get("gateFailed") is True) or e.get("suspect") is True:
+            return "line", (f"{e['id']} for this branch was left out of a batch for a failed gate (or is marked suspect): "
+                            "the change goes back through a batch, where that gate runs again"), []
         if not same_commits:
             older.append(e)
+    return "", "", older
+
+
+def _tools_lane_take_out_older(cwd: Path, older: list[dict], asked: dict, parts_at_start: dict) -> tuple[str, str]:
+    """The lane has taken the change: the branch's older entries go, as join replaces them (the branch no longer holds
+    their commits, and a ticket on them must never ship them in a later batch, whatever this command ends in).
+    ("", note) when done (an entry already gone counts as taken out; one whose commits are what the branch holds now,
+    joined in the moments since this command read the branch, is newer and stays); ("HELD", msg) when one could not
+    be taken out (a batch took it in meanwhile): nothing is checked or pushed."""
+    joined_here = _local_json(cwd, JOINED_FILE)
+    tips_now: dict[str, str] = {}
     notes: list[str] = []
     for e in older:
+        kinds = [k for k in ("app", "site") if (e.get(k) or {}).get("sha") and k in asked]
+        for k in kinds:
+            if k not in tips_now:
+                tips_now[k] = _tools_lane_remote_tip(app_root(cwd) if k == "app" else cwd, str(asked[k].get("branch") or ""))
+        if any((e.get(k) or {}).get("sha") == tips_now[k] and tips_now[k] != (parts_at_start.get(k) or {}).get("sha")
+               for k in kinds):
+            notes.append(f"Entry {e['id']} for newer commits of the same branch keeps its place in the line.")
+            continue
+        differs = any(str((e.get(k) or {}).get("sha")) != str(asked[k].get("sha") or "") for k in kinds)
+        why = "it was for older commits of the same branch" if differs else "it also named a part this command did not"
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 leave(cwd, e["id"], force=e["id"] not in joined_here)
-            notes.append(f"Its entry {e['id']} was taken out of the line (it was for older commits of the same branch).")
-        except RL.LockError as exc:   # it changed meanwhile (taken into a batch, say): the usual way decides
-            return "line", f"{e['id']} for older commits of the same branch could not be taken out ({str(exc)[:200]})"
+        except RL.LockError as exc:
+            if "is not in the line" in str(exc):
+                continue   # gone already (another run for these commits took it out)
+            return "HELD", (f"{e['id']} ({why}) could not be taken out of the line ({str(exc)[:200]}): nothing was "
+                            "checked or pushed. Run the same command again once that has settled.")
+        notes.append(f"Its entry {e['id']} was taken out of the line ({why}).")
     return "", " ".join(notes)
 
 
@@ -7236,18 +7265,33 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
         # The lock's id must never take a second, unchecked-against-the-batch push past the guard. (ship answers
         # this before it gets here; join gets here first.)
         return None
-    pre_note = ""   # what the line screen did before anything was checked (an older entry of the branch taken out)
+    # A malformed or post-sync-only gate is refused as ever, before anything in the line is looked at or changed.
+    _validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))
+    older: list[dict] = []   # the branch's older entries, taken out once the lane has taken the change
     if push:
-        screen, why_screen = _tools_lane_line_screen(cwd, named_parts, holder)
+        screen, why_screen, older = _tools_lane_line_screen(cwd, named_parts, holder)
         if screen == "line":
             say(f"[tools lane] not taken: {why_screen}. It goes the usual way.")
             return None
         if screen:
             return screen, why_screen
-        if why_screen:
-            pre_note = " " + why_screen
-            say(f"[tools lane] {why_screen}")
-    _validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))   # a malformed or post-sync-only gate is refused as ever
+    pre_note = ""   # what was done in the line once the lane took the change (older entries of the branch taken out)
+    older_done = [not older]
+
+    def take_change() -> tuple[str, str] | None:
+        """The lane answers for this change from here on: the branch's older entries go now (once). None, or
+        ("HELD", why) when one could not be taken out."""
+        nonlocal pre_note
+        if older_done[0]:
+            return None
+        verdict, note = _tools_lane_take_out_older(cwd, older, named_parts, named_parts)
+        if verdict:
+            return verdict, note
+        older_done[0] = True
+        if note:
+            pre_note = " " + note
+            say(f"[tools lane] {note}")
+        return None
     named_gates: list[str] = []
     for raw in gates or ():   # every one of them runs: nothing after this lane would cover a gate sync_app.py lists
         g = " ".join(str(raw).split())
@@ -7311,6 +7355,9 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                     part = None   # it reached main meanwhile, as it is
                 tip, why = _tools_lane_tree(repos[kind], wts[kind], mains[kind], part["sha"] if part else "")
                 if not tip:
+                    held = take_change()   # an answer of the lane's: the branch's older entries go first
+                    if held:
+                        return held
                     return "CLASH", (f"{_TOOLS_LANE_LABEL[kind]} {part['branch']} does not replay onto current main ({why}). "
                                      "Rebase the branch onto origin/main, push it, and run the same command again; "
                                      f"nothing was pushed for it.{on_main_note()}")
@@ -7318,7 +7365,7 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                     continue   # nothing of this part is missing from main (the same patches are there)
                 plan, why = _tools_lane_plan(wts[kind], kind, mains[kind], tip)
                 if plan is None:
-                    if pushed:
+                    if pushed or (older and older_done[0]):   # the lane had already answered for it (a later round)
                         return "WAITING", (f"{_TOOLS_LANE_LABEL[kind]} {part['branch']} no longer counts as release tools and "
                                            f"checks only on current main ({why}).{on_main_note()} Run the same command with "
                                            "--no-tools-lane to send the rest through the line.")
@@ -7328,6 +7375,9 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 tips[kind], plans[kind] = tip, plan
                 if tip != part["sha"]:
                     replayed[kind] = tip
+            held = take_change()   # every part is the lane's by its rule: from here on the lane answers for this change
+            if held:
+                return held
             if not tips:
                 if pushed or push:
                     return "SHIPPED", ((f"{what}: on main." if pushed else
@@ -7412,12 +7462,14 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 continue
             # The branch, read again on the remote right before the push: a session that pushed a fix meanwhile (or ran
             # this command again for it) must never see main get the commits its branch replaced.
-            gone = [k for k in tips if _tools_lane_remote_tip(repos[k], parts[k]["branch"]) != parts[k]["sha"]]
+            now_tips = {k: _tools_lane_remote_tip(repos[k], parts[k]["branch"]) for k in tips}
+            gone = [k for k in tips if now_tips[k] != parts[k]["sha"]]
             if gone:
                 k0 = gone[0]
-                return "WAITING", (f"{_TOOLS_LANE_LABEL[k0]} {parts[k0]['branch']} no longer points at {parts[k0]['sha'][:7]} "
-                                   f"on {RL.REMOTE} (pushed again since this command started, or gone): nothing of it was "
-                                   "pushed. Run the same command again for what the branch holds now."
+                how = (f"now points at {now_tips[k0][:7]}: it was pushed again since this command started" if now_tips[k0]
+                       else f"could not be read on {RL.REMOTE} (or is gone)")
+                return "WAITING", (f"{_TOOLS_LANE_LABEL[k0]} {parts[k0]['branch']} {how}, so {parts[k0]['sha'][:7]} is not "
+                                   "pushed: nothing of it was. Run the same command again for what the branch holds now."
                                    f"{on_main_note()}")
             lost: tuple[str, str, str] | None = None
             for kind in ("app", "site"):   # isabi-app first, as a batch does: a check exists before a tool names it
