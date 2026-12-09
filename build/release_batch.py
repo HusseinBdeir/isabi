@@ -106,6 +106,13 @@ back to the line itself (abort) and leads the next one on main as it is now, twi
 ships or a person aborts), and never once a deploy of the batch was started (_give_back_moved;
 ISABI_DRIVE_MOVED_GIVE_BACK=off stops for a person as before).
 
+The tools lane (owner 2026-12-09): a change of release tools and checks only (isabi: files under build/; isabi-app:
+check scripts and their helpers under build/ that no other tool names; the rules the push guard reads) never joins the
+line. ship, join and preflight see it by themselves: main plus the change is built in throwaway trees, the static
+checks, a syntax check of the changed scripts and the gates it names run there, and ship / join then push it to main
+directly, also while a batch is led that carries such commits; ship waits for a release that does not. No ticket, no
+shell number, no deploy. --no-tools-lane or ISABI_TOOLS_LANE=off sends it through the line as before (_tools_lane).
+
 Commands
   python build/release_batch.py status [--json]
   python build/release_batch.py join  (zero-token session entry: join, spawn heartbeat keepalive, and exit; host driver ships)
@@ -125,7 +132,9 @@ Commands
   python build/release_batch.py drive --holder "<session>" [--batches N] [--wait 1800] [--idle 0] [--stopped-sessions] [--auto-drop]
 ship and wait end with one line, `RESULT: <STATE>: ...`: LEADER (you hold the lock: run the release steps), SHIPPED
 (live), LEFT_OUT (why), WAITING (run the same command again), TURN (run take now), HALF_FORMED (run abort), GONE.
-Test: python build/verify_release_batch.py
+On the tools lane ship and join end SHIPPED (on main: nothing of it is deployed), WAITING, CLASH (rebase, push, run
+again) or FAILED (a check failed; nothing was pushed), the last two with exit 3.
+Test: python build/verify_release_batch.py; the tools lane: python build/verify_release_catch_up.py (section 18)
 """
 from __future__ import annotations
 
@@ -136,6 +145,7 @@ import concurrent.futures
 import contextlib
 import datetime as dt
 import hashlib
+import io
 import itertools
 import json
 import math
@@ -1501,7 +1511,7 @@ def join(cwd: Path = ISABI_ROOT, *, holder: str, summary: str, app_branch: str =
                 ticket = None
                 no_ticket_err = BatchError(
                     f"no entry ticket: a preflight of these same commits failed after the one on record here ({_void_text(void)}). "
-                    f"Run it again, in the background: {_preflight_hint(parts, cleaned_gates)} and then this same command; "
+                    f"Run it again, in the background: {_preflight_hint(parts, cleaned_gates, cwd)} and then this same command; "
                     f"{old['id']} keeps its place.")
         if no_ticket_err is not None and not (old.get("state") == "waiting" and unchanged and old.get("ticket")
                                               and not (gates and (old.get("gates") or []) != cleaned_gates)):
@@ -5265,12 +5275,15 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
          gates: tuple[str, ...] | list[str] = (), version: str = "", wait_s: int = DEFAULT_WAIT_S, poll_s: int | None = None,
          quiet: bool = False, force: bool = False, max_changes: int | None = None,
          solo: bool = False, log_note: str = "", change: str = "", windowed: bool = False, urgent: bool = False,
-         priority: bool = False) -> tuple[str, str, dict | None]:
+         priority: bool = False, tools_lane: bool = False) -> tuple[str, str, dict | None]:
     """Join the line, then lead the batch when nothing is releasing, or wait for the batch this change goes out in.
     Returns (state, message, the batch when LEADER). States: LEADER (this worktree holds the lock: run the release
     steps), SHIPPED (live), LEFT_OUT, GONE, WAITING (run again), TURN (too little time left to form the batch here:
     run take), WINDOWED (queued cleanly for next Asia/Beirut window or urgent batch), HALF_FORMED (run abort).
-    `priority`: the owner's word that this change goes first, in a batch of its own ("owner priority jump")."""
+    `priority`: the owner's word that this change goes first, in a batch of its own ("owner priority jump").
+    `tools_lane` (the ship command asks for it): a change of release tools and checks only is checked and pushed to
+    main directly, never joining the line (see "the tools lane"); then also CLASH and FAILED (nothing was pushed),
+    and SHIPPED means on main, since nothing of it is ever deployed."""
     if windowed and urgent:
         raise BatchError("--windowed and --urgent cannot be combined")
     if windowed and priority:
@@ -5281,11 +5294,18 @@ def ship(cwd: Path = ISABI_ROOT, *, no_ticket: str = "", holder: str, summary: s
     # First of all: is the release already this worktree's own? (Its tree is then on the batch branch, maybe with
     # sync_app.py output in it, and must not be asked to be clean.)
     _LAST_SHIP_ENTRY_ID[0] = ""
+    _LAST_SHIP_TOOLS_LANE[0] = False
     own = _own_batch(cwd, *RL.read_remote_lock(cwd))
     if own:
         return own[0], own[1], (_local_json(cwd, BATCH_FILE) or None) if own[0] == "LEADER" else None
     _require_clean(cwd, "isabi")
     _require_clean(app, "isabi-app")
+    if tools_lane:
+        lane = _tools_lane(cwd, holder=holder, app_branch=app_branch, site_branch=site_branch, gates=gates, push=True,
+                           wait_s=wait_s, poll_s=poll_s, quiet=quiet)
+        if lane is not None:   # release tools and checks only: never in the line
+            _LAST_SHIP_TOOLS_LANE[0] = True
+            return ("WAITING" if lane[0] == "BATTERY" else lane[0]), lane[1], None
     entry = join(cwd, holder=holder, summary=summary, app_branch=app_branch, site_branch=site_branch, gates=gates, quiet=quiet,
                  force=force, solo=solo, no_ticket=no_ticket, log_note=log_note, change=change, windowed=windowed, urgent=urgent,
                  priority=priority)
@@ -5609,13 +5629,18 @@ def _has_ticket(e: dict) -> bool:
     return not _tickets_on() or bool(e.get("ticket"))
 
 
-def _preflight_hint(parts: dict, gates: list[str] | tuple[str, ...]) -> str:
+def _preflight_hint(parts: dict, gates: list[str] | tuple[str, ...], cwd: Path | None = None) -> str:
+    """The preflight command that gives these commits their ticket. With `cwd`: for a change of release tools and
+    checks only the command says --no-tools-lane, because a plain preflight of it takes the tools lane and writes no
+    ticket (whoever is told to run this joined such a change through the line on purpose)."""
     args = []
     if (parts.get("app") or {}).get("branch"):
         args.append(f"--app-branch {parts['app']['branch']}")
     if (parts.get("site") or {}).get("branch"):
         args.append(f"--site-branch {parts['site']['branch']}")
     args += [f'--gate "{g}"' for g in gates]
+    if cwd is not None and _tools_lane_by_name(cwd, parts):
+        args.append("--no-tools-lane")
     return "python build/release_batch.py preflight " + " ".join(args)
 
 
@@ -5627,9 +5652,9 @@ def _ticket_for_join(cwd: Path, parts: dict, gates: list[str], no_ticket: str) -
     reason = " ".join(str(no_ticket or "").split())
     if reason:
         return {"waived": reason[:200], "at": RL._iso(RL._now())}
-    hint = _preflight_hint(parts, gates)
 
     def refuse(why: str) -> BatchError:
+        hint = _preflight_hint(parts, gates, cwd)
         return BatchError(
             f"no entry ticket: {why}. A change joins the line only after it has passed the main suite and its own gates "
             "by itself on top of current main (owner 2026-12-01: the line is no longer where failures are found). Run, in "
@@ -6320,10 +6345,13 @@ def _wait_for_leader_sync_clear(say, *, what: str) -> None:
 
 def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_branch: str = "", site_branch: str = "",
               gates: tuple[str, ...] | list[str] = (), full: bool = False, retries: int = 1, keep: bool = False,
-              quiet: bool = False, log_note: str = "", change: str = "", priority: bool = False) -> tuple[str, str]:
+              quiet: bool = False, log_note: str = "", change: str = "", priority: bool = False,
+              tools_lane: bool = False) -> tuple[str, str]:
     """The entry ticket of one change (see "entry tickets" above). `priority`: the owner put this change first in line
     ("owner priority jump"), so this preflight goes ahead of other sessions' for the host slot and the browser seats;
-    read from the line by itself when the change already waits there with the mark. Returns (state, message):
+    read from the line by itself when the change already waits there with the mark. `tools_lane` (the preflight
+    command asks for it): a change of release tools and checks only runs the checks of "the tools lane" instead, with
+    no browser suite and no ticket, because ship pushes it straight to main. Returns (state, message):
     PASSED  every step passed (or had already passed on these same trees); the ticket is written
     CLASH   the change does not merge with current main: rebase it, push, run again
     FAILED  a step failed; the log named in the message says which check, on main plus this change alone
@@ -6336,6 +6364,11 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     holder = holder.strip() or "preflight"
     if not app_branch and not site_branch:
         raise BatchError("name what to check: --app-branch (isabi-app) and/or --site-branch (isabi)")
+    if tools_lane:
+        lane = _tools_lane(cwd, holder=holder, app_branch=app_branch, site_branch=site_branch, gates=gates, push=False,
+                           retries=retries, keep=keep, quiet=quiet)
+        if lane is not None:   # release tools and checks only: its checks ran, and it needs no ticket
+            return lane
     try:
         app: Path | None = app_root(cwd)
     except RL.LockError:
@@ -6749,6 +6782,550 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     if state == "FAILED":
         msg += _void_entry_tickets(cwd, parts, by=holder, why=msg)
     return state, msg
+
+
+# ------------------------------------------------------------------------------------ the tools lane (owner 2026-12-09)
+#
+# A change that touches release tools and checks only has nothing to deploy and nothing a browser suite can tell, yet
+# it joined the line like a Command Center change: a preflight for its ticket (with no shell change that is the "full"
+# level, sync_app.py and every gate), then a place behind every release that waits. Since 2026-12-08 the push guard
+# lets exactly such commits through to main even while a batch is led ("release tools pushed to isabi main during a
+# batch" in release_lock.py), so the wait was only the tooling's own habit, and sessions got around it by pushing by
+# hand, with nothing checked first.
+# Now the commands ship, join and preflight look first (the functions only when asked: `tools_lane`). When every commit
+# a change adds is a plain commit of
+#   isabi      files under build/ (RL.tools_only_plan), and/or
+#   isabi-app  check scripts and check helpers under build/ that no other tool names (RL.app_checks_only_plan),
+# which are the very two rules the guard and the leader read, the change takes the tools lane:
+#   1. main plus the change is built in a pair of throwaway trees: the branch as it is when it stands on main, its
+#      commits replayed onto main otherwise (a plain rebase; a conflict is a CLASH). The rule is then read again, on
+#      exactly the commits that would be pushed;
+#   2. the static checks run there (STATIC_GATES), then a syntax check of every script the change touches, then every
+#      gate the change names (all of them: no sync_app.py step follows here that would cover one);
+#   3. ship and join push those commits to main (isabi-app, then isabi) once the guard lets them through: at once when
+#      nobody releases, or when the batch being led carries them; otherwise ship waits, holding no lock and no place
+#      in line, and pushes when it may (within --wait; join does not wait). preflight stops after 2 and writes no
+#      ticket: none is asked for.
+# No shell number, no entry in the line, no deploy, no release-log line. A change with one part that qualifies and one
+# that does not, anything the rule refuses, and everything under ISABI_TOOLS_LANE=off or --no-tools-lane goes through
+# the line exactly as before. The guard stays the judge: what is asked here first is its own question (RL.
+# push_guard_verdict), and the pre-push hook asks it again when the push is made.
+TOOLS_LANE_ENV = "ISABI_TOOLS_LANE"   # "off": a tools-only change joins the line like any other (as before 2026-12-09)
+TOOLS_LANE_RACES = 3                  # pushes one command loses to a main that moved, before it says WAITING
+TOOLS_LANE_SYNTAX_TIMEOUT_S = 300
+_TOOLS_LANE_SCRIPT_SUFFIXES = (".py", ".mjs", ".cjs", ".js")
+# One process for all of a repo's changed scripts: Python sources are parsed here, JavaScript by `node --check`.
+_TOOLS_LANE_SYNTAX_SRC = (
+    "import ast, subprocess, sys\n"
+    "bad = 0\n"
+    "for f in sys.argv[1:]:\n"
+    "    if f.endswith('.py'):\n"
+    "        try:\n"
+    "            ast.parse(open(f, 'rb').read(), f)\n"
+    "        except (SyntaxError, ValueError) as exc:\n"
+    "            bad += 1\n"
+    "            print(f'SYNTAX {f}: {exc}')\n"
+    "    else:\n"
+    "        r = subprocess.run(['node', '--check', f], capture_output=True, text=True, errors='replace')\n"
+    "        if r.returncode != 0:\n"
+    "            bad += 1\n"
+    "            print(f'SYNTAX {f}:\\n' + ((r.stderr or r.stdout).strip() or 'node --check failed')[:1500])\n"
+    "print(f'{len(sys.argv) - 1} script(s) read, {bad} with a syntax error')\n"
+    "sys.exit(1 if bad else 0)\n"
+)
+_LAST_SHIP_TOOLS_LANE: list[bool] = [False]   # did the last ship() go the tools lane? (main() words its hints by it)
+_TOOLS_LANE_LABEL = {"app": "isabi-app", "site": "isabi"}
+_PUSH_MOVED_RE = re.compile(r"non-fast-forward|fetch first|\[rejected\]|stale info|cannot lock ref|failed to update ref",
+                            re.IGNORECASE)
+
+
+def _tools_lane_on() -> bool:
+    return (os.environ.get(TOOLS_LANE_ENV) or "").strip().lower() not in ("off", "0", "no", "false")
+
+
+def _tools_lane_named(repo: Path, kind: str, main_sha: str, tip: str) -> str:
+    """"" when, by names alone, everything `tip` adds to `main_sha` could take the tools lane: plain commits whose
+    files are all release tools (isabi) or checks (isabi-app). Otherwise what stands in the way. Only a screen: the
+    rule itself is read later, on the commits as they would be pushed (_tools_lane_plan)."""
+    carried = RL.is_tools_path if kind == "site" else RL.is_app_check_path
+    r = _run(["rev-list", "--min-parents=2", "--max-count=1", f"{main_sha}..{tip}"], repo, check=False)
+    if r.returncode != 0:
+        return "its commits could not be read"
+    if r.stdout.strip():
+        return "it holds a merge commit"
+    r = _run(["log", "--format=", "--name-only", "--no-renames", "-z", f"{main_sha}..{tip}"], repo, check=False)
+    if r.returncode != 0:
+        return "the files its commits change could not be read"
+    touched = sorted({p.strip("\n") for p in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p.strip("\n")})
+    if not touched:
+        return "its commits name no file"
+    other = [p for p in touched if not carried(p)]
+    if other:
+        return f"it changes {other[0]}" + (f" and {len(other) - 1} more" if len(other) > 1 else "")
+    return ""
+
+
+def _tools_lane_maybe(repo: Path, kind: str, branch: str) -> bool:
+    """False only when this checkout already shows, with no call to the remote, that the branch changes more than
+    tools or checks: every ordinary change is then on its usual way within two local git calls. Refs that are not
+    here, or that are behind, answer True, or False for a change that would have qualified: it then joins the line,
+    as it always did."""
+    name = branch.removeprefix("origin/").removeprefix("refs/heads/")
+    main_sha = _out(["rev-parse", "-q", "--verify", f"refs/remotes/{RL.REMOTE}/main^{{commit}}"], repo, check=False)
+    tip = ""
+    for ref in (f"refs/remotes/{RL.REMOTE}/{name}", f"refs/heads/{name}"):
+        tip = _out(["rev-parse", "-q", "--verify", f"{ref}^{{commit}}"], repo, check=False)
+        if tip:
+            break
+    if not main_sha or not tip:
+        return True
+    return not _tools_lane_named(repo, kind, main_sha, tip)
+
+
+def _tools_lane_by_name(cwd: Path, parts: dict) -> bool:
+    """Would a plain preflight of these commits take the tools lane? By names, from what this checkout already holds
+    (no call to the remote); False when the lane is off, a part cannot be read, or anything else is in doubt. Only
+    for wording a hint (_preflight_hint): never a decision about what is pushed."""
+    if not _tools_lane_on():
+        return False
+    try:
+        got = False
+        for kind in ("app", "site"):
+            sha = str((parts.get(kind) or {}).get("sha") or "")
+            if not sha:
+                continue
+            repo = app_root(cwd) if kind == "app" else cwd
+            main_sha = _out(["rev-parse", "-q", "--verify", f"refs/remotes/{RL.REMOTE}/main^{{commit}}"], repo, check=False)
+            if not main_sha or not _known_commit(repo, sha) or _tools_lane_named(repo, kind, main_sha, sha):
+                return False
+            got = True
+        return got
+    except (RL.LockError, OSError):
+        return False
+
+
+def _tools_lane_hold(say, label: str, hold_until: float) -> str:
+    """Before a gate the change names, in a command that goes on to push (ship, join): such a gate may drive a
+    browser, so it does not start while a release leader's sync_app.py runs on this PC, nor on battery. It waits for
+    both, but only as long as the command itself may wait (`hold_until`, on the _mono clock): "" = go, otherwise what
+    it could not wait out. (A preflight waits as a preflight does, with its own limits.)"""
+    told = False
+    while True:
+        busy = (not _throttle_flag_off(PREFLIGHT_THROTTLE_ENV) and not _throttle_flag_off(LEADER_SYNC_THROTTLE_ENV)
+                and _inspect_leader_sync_mark(_leader_sync_mark_path())[0] == "live")
+        why = ("a release leader is running sync_app.py on this PC" if busy
+               else "this PC runs on battery (browser suites time out on battery)" if _on_battery() else "")
+        if not why:
+            return ""
+        left = hold_until - _mono()
+        if left <= 0:
+            return why
+        if not told:
+            told = True
+            say(f"[tools lane] {label} waits ({why}; up to {int(left)} s)")
+        _sleep(max(1.0, min(float(BATTERY_POLL_S), left)))
+
+
+def _tools_lane_plan(wt: Path, kind: str, main_sha: str, tip: str) -> tuple[dict | None, str]:
+    """The rule itself, on the commits that would be pushed (`tip` stands on `main_sha`): the one the push guard and
+    the batch leader read (release_lock.py)."""
+    if kind == "site":
+        return RL.tools_only_plan(wt, main_sha, tip)
+    return RL.app_checks_only_plan(wt, main_sha, tip)
+
+
+def _tools_lane_tree(repo: Path, wt: Path, main_sha: str, tip: str) -> tuple[str, str]:
+    """Put the throwaway worktree `wt` of `repo` on main plus the change: `tip` itself when it stands on `main_sha`,
+    its commits replayed onto `main_sha` otherwise (a plain rebase: the same commits in the same order on new parents;
+    one that main already holds falls away). No `tip`: main alone. Returns (the commit `wt` stands on, "") or
+    ("", why the change does not replay). The branch itself is never moved."""
+    start = tip or main_sha
+    if wt.exists():
+        # Only ever inside the worktree itself: a leftover folder that is no worktree any more would have git walk
+        # up to whatever repository encloses it.
+        top = _out(["rev-parse", "--show-toplevel"], wt, check=False)
+        if not top or not RL._same_dir(top, wt):
+            raise BatchError(f"{wt} is in the way and is not a git worktree: delete that folder and run the command again.")
+        _run(["rebase", "--abort"], wt, check=False)   # one cut off in an earlier round; "no rebase in progress" otherwise
+        _run(["-c", "core.autocrlf=false", "checkout", "-q", "-f", "--detach", start], wt, timeout=600)
+    else:
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt), start], repo, timeout=600)
+    if not tip or RL._in(repo, main_sha, tip):
+        return start, ""
+    # This checkout's own rebase settings must not reshape what is replayed: no squashing of fixup! commits, no
+    # other branch moved along, nothing stashed.
+    r = _run(["-c", "core.autocrlf=false", "-c", "rebase.autoSquash=false", "-c", "rebase.updateRefs=false",
+              "-c", "rebase.autoStash=false", "rebase", "-q", main_sha], wt, check=False, timeout=900,
+             env_extra=_ident_env(repo))
+    if r.returncode != 0:
+        why = " ".join((r.stderr or r.stdout).decode("utf-8", errors="replace").split())[:300] or f"git rebase exit {r.returncode}"
+        _run(["rebase", "--abort"], wt, check=False)
+        return "", why
+    return _head(wt), ""
+
+
+def _tools_lane_units(wt_site: Path, wt_app: Path, plans: dict, gates: list[str]) -> list[dict]:
+    """The checks of the tools lane, in order: STATIC_GATES, the syntax of every script the change touches, then
+    every gate the change names."""
+    units = _static_units(wt_site, wt_app)
+    for kind, wt in (("app", wt_app), ("site", wt_site)):
+        files = [c["path"] for c in (plans.get(kind) or {}).get("changes") or ()
+                 if c.get("oid") and str(c["path"]).endswith(_TOOLS_LANE_SCRIPT_SUFFIXES)]
+        if files:
+            units.append({"step": "static", "key": f"static:syntax:{kind}",
+                          "label": f"{_TOOLS_LANE_LABEL[kind]}: syntax of {len(files)} changed script{'s' if len(files) != 1 else ''}",
+                          "cwd": wt, "argv": [sys.executable, "-c", _TOOLS_LANE_SYNTAX_SRC, *files],
+                          "timeout": TOOLS_LANE_SYNTAX_TIMEOUT_S})
+    for g in gates:
+        units.append({"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "retry": True, "timeout": 3600})
+    return units
+
+
+def _tools_lane_checks(units: list[dict], *, logs: Path, tag: str, env: dict, wt_site: Path, wt_app: Path,
+                       retries: int, say, hold_until: float | None = None) -> tuple[str, str]:
+    """Run the units in order. ("", "") when all passed; ("FAILED" | "BATTERY", message) at the first that did not.
+    `hold_until`: the command goes on to push, and waits for a leader's sync or for AC no longer than that
+    (_tools_lane_hold); None: a preflight, which waits as a preflight does."""
+    for i, unit in enumerate(units, 1):
+        key, label = unit["key"], unit["label"]
+        unit["no_renew"] = True   # there is no lock here
+        log = logs / f"{tag}-{i:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', key)[:60].strip('-')}.log"
+        if unit.get("gate"):
+            try:
+                unit["cwd"], unit["argv"] = _gate_command(unit["gate"], wt_site, wt_app)
+            except BatchError as exc:
+                return "FAILED", f"{label}: {exc}"
+        if unit["step"] in POWER_STEPS and hold_until is not None:
+            held_by = _tools_lane_hold(say, label, hold_until)
+            if held_by:
+                return "BATTERY", (f"{label} was not started: {held_by}, and this command does not wait longer than its "
+                                   "--wait for that. Nothing failed and nothing was pushed. Run the same command again.")
+        elif unit["step"] in POWER_STEPS:   # a named gate may drive a browser: it waits as a preflight's does
+            _wait_for_leader_sync_clear(say, what=f"tools lane ({label})")
+            if not _wait_for_ac(say, max_s=PREFLIGHT_BATTERY_WAIT_MIN * 60, what=f"tools lane ({label})"):
+                return "BATTERY", (f"this PC ran on battery for {PREFLIGHT_BATTERY_WAIT_MIN} min before {label}: stopped there "
+                                   "(browser suites time out on battery), nothing failed and nothing was pushed. Run the "
+                                   "same command again on AC.")
+        t0, tries = time.monotonic(), 1
+        while True:
+            rc = _lead_exec(unit, log, env, wt_site)
+            if rc == 0 or not unit.get("retry") or tries > retries:
+                break
+            say(f"[tools lane] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
+            tries += 1
+        secs = round(time.monotonic() - t0, 1)
+        if rc != 0:
+            tail: list[str] = []
+            if log.is_file():
+                tail = [ln for ln in log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()][-25:]
+            say(f"[tools lane] FAIL {label} (exit {rc}; {secs:.0f}s)  log: {log}")
+            for ln in tail:
+                say("   | " + ln[:230])
+            return "FAILED", (f"{label} failed (exit {rc}) on main plus this change alone: nothing was pushed. Log: {log}. "
+                              "If the same check fails on plain main too, that is main's to fix first.")
+        say(f"[tools lane] PASS {label} ({secs:.0f}s{', on try ' + str(tries) if tries > 1 else ''})")
+    return "", ""
+
+
+def _tools_lane_push(wt: Path, tip: str, *, lock_id: str = "") -> tuple[str, str]:
+    """Push `tip` to main from the throwaway worktree `wt`, through the pre-push hook like any push. Returns
+    ("ok", ""), ("guard", text) when the hook refused it, ("moved", text) when main is no longer what `tip` stands
+    on, ("error", text) for anything else (the caller looks whether it arrived all the same)."""
+    try:
+        r = _run(["push", "-q", RL.REMOTE, f"{tip}:refs/heads/main"], wt, check=False, timeout=600,
+                 env_extra={RL.PUSH_GUARD_LOCK_ID_ENV: lock_id} if lock_id else None)
+    except BatchError as exc:   # it did not finish
+        return "error", str(exc)
+    if r.returncode == 0:
+        return "ok", ""
+    err = (r.stderr or r.stdout).decode("utf-8", errors="replace").strip() or f"git push exit {r.returncode}"
+    if "isabi push guard: not pushing to main" in err:
+        return "guard", err
+    if _PUSH_MOVED_RE.search(err):
+        return "moved", err
+    return "error", err
+
+
+def _tools_lane_tidy(cwd: Path, parts: dict) -> str:
+    """After the lane put a change on main: an entry for those same commits may still wait in the line (joined before
+    the lane existed, or with --no-tools-lane). One this worktree joined is cleared; another session's is named. A
+    sentence for the result message, or "". Best effort: the change is on main whatever the line answers."""
+    notes: list[str] = []
+    try:
+        joined_here = _local_json(cwd, JOINED_FILE)
+        for e in read_line(cwd):
+            if e.get("state") not in ("waiting", "left_out"):
+                continue
+            mine = {k: str((e.get(k) or {}).get("sha") or "") for k in ("app", "site") if (e.get(k) or {}).get("sha")}
+            if not mine or any(str((parts.get(k) or {}).get("sha") or "") != sha for k, sha in mine.items()):
+                continue   # other commits, or a part this lane did not push
+            if e["id"] in joined_here:
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        leave(cwd, e["id"])
+                    notes.append(f"Its entry {e['id']} was taken out of the line.")
+                    continue
+                except RL.LockError:
+                    pass
+            notes.append(f"Entry {e['id']} for these same commits still stands in the line ({e.get('holder', '?')}): "
+                         f"clear it with leave --id {e['id']}.")
+    except (RL.LockError, OSError, ValueError):
+        return ""
+    return (" " + " ".join(notes)) if notes else ""
+
+
+def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: str = "",   # noqa: PLR0911, PLR0912, PLR0915
+                gates: tuple[str, ...] | list[str] = (), push: bool, wait_s: int = 0, poll_s: int | None = None,
+                retries: int = 1, keep: bool = False, quiet: bool = False) -> tuple[str, str] | None:
+    """The tools lane (see above). None: this change is not release tools and checks only, or the lane is off; the
+    caller carries on as it always did, and nothing was changed. Otherwise (state, message):
+    PASSED   `push` False (preflight): the checks passed; nothing was pushed and no ticket is written
+    SHIPPED  the change is on main (pushed here, or main already held the same patches)
+    NOTHING  `push` False and main already holds the same patches
+    CLASH    the change does not replay onto current main: rebase it, push the branch, run again
+    FAILED   a check failed on main plus this change; nothing was pushed
+    BATTERY  a named gate waited for AC too long; nothing failed, nothing was pushed
+    WAITING  the push guard does not let it through yet (a release is led that does not carry it) or main kept
+             moving: nothing is held; run ship again"""
+    def say(text: str) -> None:
+        if not quiet:
+            print(text, flush=True)
+
+    if not _tools_lane_on() or (not app_branch and not site_branch):
+        return None
+    try:
+        app = app_root(cwd)
+    except RL.LockError:
+        return None   # the usual way says what is missing
+    repos = {"app": app, "site": cwd}
+    asked = {k: b for k, b in (("app", app_branch), ("site", site_branch)) if b}
+    if not all(_tools_lane_maybe(repos[k], k, b) for k, b in asked.items()):
+        return None
+    parts: dict[str, dict] = {}
+    for kind, branch in asked.items():
+        sha = _remote_branch(repos[kind], branch, _TOOLS_LANE_LABEL[kind])
+        _fetch_main(repos[kind])
+        if not RL._in(repos[kind], sha, f"{RL.REMOTE}/main"):
+            parts[kind] = {"branch": branch.removeprefix("origin/").removeprefix("refs/heads/"), "sha": sha}
+    if not parts:
+        return None   # everything named is on main already: the usual way says so
+    mains = {k: _out(["rev-parse", f"{RL.REMOTE}/main^{{commit}}"], repos[k]) for k in ("app", "site")}
+    if any(_tools_lane_named(repos[k], k, mains[k], p["sha"]) for k, p in parts.items()):
+        return None
+    if push and _own_batch(cwd, *RL.read_remote_lock(cwd)):
+        # This worktree leads a batch (or is forming one): what it pushes to main is that batch, by lead's own steps.
+        # The lock's id must never take a second, unchecked-against-the-batch push past the guard. (ship answers
+        # this before it gets here; join gets here first.)
+        return None
+    _validate_join_gates(gates, cwd=cwd, has_app=bool(app_branch))   # a malformed or post-sync-only gate is refused as ever
+    named_gates: list[str] = []
+    for raw in gates or ():   # every one of them runs: nothing after this lane would cover a gate sync_app.py lists
+        g = " ".join(str(raw).split())
+        if g and g not in named_gates:
+            named_gates.append(g)
+
+    slug = "tl-" + hashlib.sha256("|".join(str((parts.get(k) or {}).get("sha")) for k in ("app", "site")).encode()).hexdigest()[:16]
+    root = _store_dir(PREFLIGHT_DIR_ENV, "isabi-preflight") / slug
+    wts = {"app": root / "isabi-app", "site": root / "isabi"}
+    logs = RL.git_dir(cwd) / PREFLIGHT_LOG_DIR
+    name = re.sub(r"[^A-Za-z0-9]+", "-", (parts.get("app") or parts.get("site"))["branch"]).strip("-")[:32] or "change"
+    tag = f"tools-{name}-{slug[3:11]}"[:48]
+    env = _lead_env(holder)
+    for k in _PASS_SKIP_ENVS:                       # these are checks: this shell's shortcuts do not apply to them
+        env.pop(k, None)
+    env.pop("ISABI_BROWSER_SLOT_PRIORITY", None)   # nobody's release: a named browser gate waits its turn
+    env["ISABI_APP_SRC"] = str(wts["app"])
+    env[PREFLIGHT_RUN_ENV] = "1"
+    what = " and ".join(f"{_TOOLS_LANE_LABEL[k]} {p['branch']} ({p['sha'][:7]})" for k, p in parts.items())
+    t_start = _mono()
+    deadline = t_start + max(0, wait_s)
+    pushed: dict[str, str] = {}     # part -> the commit this command put on main
+    replayed: dict[str, str] = {}   # part -> the commit its branch tip became on main, when it was replayed
+    checked: tuple[str, str] | None = None
+    n_checks = races = 0
+    under = "free"
+    waited_s = 0.0
+
+    def on_main_note() -> str:
+        """For a result that is not SHIPPED after one of two parts was pushed: which half is on main, and that the
+        same command finishes the other (a check on isabi-app main that isabi's tools do not name yet changes nothing
+        for a batch; it is only not used)."""
+        if not pushed:
+            return ""
+        rest = [_TOOLS_LANE_LABEL[k] for k in parts if k not in pushed]
+        return (" Already on main from this command: " + ", ".join(f"{_TOOLS_LANE_LABEL[k]} {s[:7]}" for k, s in pushed.items())
+                + "." + (f" Not on main yet: the {' and '.join(rest)} part; the same command again pushes it." if rest else ""))
+
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        _preflight_claim(root)   # one run per set of commits on this PC, as for a preflight
+    except BatchError as exc:
+        raise BatchError(f"the tools lane already runs for these same commits on this PC: let it finish. ({exc})") from None
+    try:
+        _preflight_cleanup(cwd, app, root, keep_claim=True)
+        logs.mkdir(exist_ok=True)
+        say(f"[tools lane] {what}: release tools and checks only, so no entry ticket, no place in line and nothing to "
+            "deploy; checked on main plus this change" + (", then pushed to main" if push else ""))
+        while True:
+            for repo in (cwd, app):
+                _fetch_main(repo)
+            mains = {k: _out(["rev-parse", f"{RL.REMOTE}/main^{{commit}}"], repos[k]) for k in ("app", "site")}
+            tips: dict[str, str] = {}
+            plans: dict[str, dict] = {}
+            for kind in ("app", "site"):
+                part = None if kind in pushed else parts.get(kind)
+                if part is not None and RL._in(repos[kind], part["sha"], f"{RL.REMOTE}/main"):
+                    part = None   # it reached main meanwhile, as it is
+                tip, why = _tools_lane_tree(repos[kind], wts[kind], mains[kind], part["sha"] if part else "")
+                if not tip:
+                    return "CLASH", (f"{_TOOLS_LANE_LABEL[kind]} {part['branch']} does not replay onto current main ({why}). "
+                                     "Rebase the branch onto origin/main, push it, and run the same command again; "
+                                     f"nothing was pushed for it.{on_main_note()}")
+                if part is None or tip == mains[kind]:
+                    continue   # nothing of this part is missing from main (the same patches are there)
+                plan, why = _tools_lane_plan(wts[kind], kind, mains[kind], tip)
+                if plan is None:
+                    if pushed:
+                        return "WAITING", (f"{_TOOLS_LANE_LABEL[kind]} {part['branch']} no longer counts as release tools and "
+                                           f"checks only on current main ({why}).{on_main_note()} Run the same command with "
+                                           "--no-tools-lane to send the rest through the line.")
+                    say(f"[tools lane] not taken after all: {_TOOLS_LANE_LABEL[kind]} {part['branch']}: {why}. It goes "
+                        "through the line as usual.")
+                    return None
+                tips[kind], plans[kind] = tip, plan
+                if tip != part["sha"]:
+                    replayed[kind] = tip
+            if not tips:
+                if pushed or push:
+                    return "SHIPPED", ((f"{what}: on main." if pushed else
+                                        f"{what}: main already holds the same changes, so there was nothing to push.")
+                                       + on_main_note() + _tools_lane_tidy(cwd, parts))
+                return "NOTHING", f"{what}: main already holds the same changes; nothing to check or push."
+            now_key = (tips.get("app") or mains["app"], tips.get("site") or mains["site"])
+            if now_key != checked:
+                units = _tools_lane_units(wts["site"], wts["app"], plans, named_gates)
+                say(f"[tools lane] main ({mains['site'][:7]} / {mains['app'][:7]}) plus this change"
+                    + ("".join(f"; {_TOOLS_LANE_LABEL[k]} replayed onto main as {s[:7]}" for k, s in replayed.items() if k in tips))
+                    + f": {len(units)} check{'s' if len(units) != 1 else ''}; logs in {logs}")
+                state, msg = _tools_lane_checks(units, logs=logs, tag=tag, env=env, wt_site=wts["site"], wt_app=wts["app"],
+                                                retries=retries, say=say, hold_until=deadline if push else None)
+                if state == "FAILED":
+                    # As after any failed preflight: a ticket these same commits earned earlier does not stand.
+                    _ticket_path(parts).unlink(missing_ok=True)
+                    msg += _void_entry_tickets(cwd, parts, by=holder, why=msg)
+                if state:
+                    return state, msg + on_main_note()
+                checked, n_checks = now_key, len(units)
+            if not push:
+                return "PASSED", (f"{what}: release tools and checks only, and main plus this change passed {n_checks} "
+                                  f"check{'s' if n_checks != 1 else ''}. No entry ticket is written, because none is asked "
+                                  "for: run your usual ship or join command with the same branches and gates, and it "
+                                  "pushes this to main directly (no line, no deploy).")
+            # The guard's question, before the push: is nobody releasing, or does the batch being led carry this?
+            own_lock = ""
+            seen_lock: str | None = None
+            said_wait = moved = False
+            w0 = _mono()
+            while True:
+                lock_sha, info = RL.read_remote_lock(cwd)
+                lock_now = str((info or {}).get("lockId") or "") if lock_sha else ""
+                if seen_lock is not None and lock_now != seen_lock:
+                    # Another release holds the lock now, or none: what would be pushed is built on the main of before.
+                    for repo in (cwd, app):
+                        _fetch_main(repo)
+                    if any(_out(["rev-parse", f"{RL.REMOTE}/main^{{commit}}"], repos[k]) != mains[k] for k in ("app", "site")):
+                        moved = True
+                        break
+                seen_lock = lock_now
+                verdicts: dict[str, tuple[str, str]] = {}
+                own_lock = ""
+                for kind, tip in tips.items():
+                    v, why = RL.push_guard_verdict(lock_sha, info, wts[kind], tip, mains[kind])
+                    if v == "held":
+                        try:   # the lock is this very worktree's, taken by hand (never a batch's): its id goes with the push
+                            mine = RL.held_by_me(info, cwd) and (_local_json(cwd, BATCH_FILE) or {}).get("lockId") != lock_now
+                        except RL.LockError:
+                            mine = False
+                        if mine and lock_now:
+                            v, why, own_lock = "holder", "this worktree holds the lock", lock_now
+                    verdicts[kind] = (v, why)
+                held = {k: w for k, (v, w) in verdicts.items() if v == "held"}
+                if not held:
+                    kinds_v = {v for v, _w in verdicts.values()}
+                    under = "carried" if "carried" in kinds_v else "holder" if "holder" in kinds_v else "free"
+                    break
+                k0 = next(iter(held))
+                why_held = (f"the release lock is {RL.describe(info)}"
+                            + (f", and that batch does not carry this push ({_TOOLS_LANE_LABEL[k0]}: {held[k0]})" if held[k0]
+                               else ", and that release carries no tools pushes"))
+                if _mono() >= deadline:
+                    waited_s += _mono() - w0
+                    return "WAITING", (f"{what} passed its checks, but {why_held}. Nothing is held for it: no lock, no place "
+                                       f"in line. It goes to main as soon as that release ends or carries it.{on_main_note()}")
+                if not said_wait:
+                    said_wait = True
+                    say(f"[tools lane] checks passed; {why_held}: waiting for it (up to {max(0, int(deadline - _mono()))} s; "
+                        "nothing is held meanwhile)")
+                _sleep(max(1, _resolve_poll_s(cwd, poll_s)))
+            waited_s += _mono() - w0
+            if moved:
+                say("[tools lane] a main moved while this waited: building main plus this change again")
+                continue
+            lost: tuple[str, str, str] | None = None
+            for kind in ("app", "site"):   # isabi-app first, as a batch does: a check exists before a tool names it
+                if kind not in tips:
+                    continue
+                res, err = _tools_lane_push(wts[kind], tips[kind], lock_id=own_lock)
+                if res == "error":   # cut off, or the answer was lost: did it arrive all the same?
+                    try:
+                        _fetch_main(repos[kind])
+                        if RL._in(repos[kind], tips[kind], f"{RL.REMOTE}/main"):
+                            res = "ok"
+                    except RL.LockError:
+                        pass
+                if res != "ok":
+                    lost = (kind, res, err)
+                    break
+                pushed[kind] = tips[kind]
+                say(f"[tools lane] {_TOOLS_LANE_LABEL[kind]}: {mains[kind][:7]}..{tips[kind][:7]} pushed to main"
+                    + (" (carried by the batch being led)" if verdicts[kind][0] == "carried" else ""))
+            if lost is None:
+                secs = round(max(0.0, _mono() - t_start), 1)
+                _log_batch({"at": RL._iso(RL._now()), "event": "tools_lane", "holder": holder, "pc": socket.gethostname(),
+                            "pushed": dict(pushed), "branches": {k: p["branch"] for k, p in parts.items()},
+                            "checks": n_checks, "secs": secs, "waitedSecs": round(waited_s, 1), "under": under,
+                            **({"replayed": sorted(replayed)} if replayed else {})})
+                return "SHIPPED", (
+                    f"{what}: release tools and checks only, pushed to main directly ("
+                    + ", ".join(f"{_TOOLS_LANE_LABEL[k]} {s[:7]}" for k, s in pushed.items())
+                    + f") after {n_checks} check{'s' if n_checks != 1 else ''} on main plus this change; no line, no shell "
+                    "number, nothing to deploy"
+                    + ("; the batch being led carries it" if under == "carried" else "") + "."
+                    + ("".join(f" {_TOOLS_LANE_LABEL[k]} {parts[k]['branch']} was replayed onto main: its commits are there "
+                               f"as {s[:7]}, and the branch itself was not moved." for k, s in replayed.items() if k in pushed))
+                    + _tools_lane_tidy(cwd, parts))
+            kind, res, err = lost
+            if res == "error":
+                raise BatchError(f"{_TOOLS_LANE_LABEL[kind]}: the push to main failed: {' '.join(err.split())[:400]}"
+                                 f"{on_main_note()} Run the same command again.")
+            if res == "moved":
+                races += 1
+                if races >= TOOLS_LANE_RACES:
+                    return "WAITING", (f"{what}: {_TOOLS_LANE_LABEL[kind]} main moved {races} times while this was being "
+                                       f"pushed; nothing is held for it.{on_main_note()}")
+                say(f"[tools lane] {_TOOLS_LANE_LABEL[kind]} main moved before the push landed: building main plus this "
+                    f"change again ({races} of {TOOLS_LANE_RACES})")
+                continue
+            # The hook refused what the lock, read a moment ago, allowed: a batch was taken in between.
+            if _mono() >= deadline:
+                return "WAITING", (f"{what} passed its checks, but the push guard refused the push to {_TOOLS_LANE_LABEL[kind]} "
+                                   f"main (a release took the lock meanwhile). Nothing is held for it.{on_main_note()}")
+            say(f"[tools lane] the push guard refused the push to {_TOOLS_LANE_LABEL[kind]} main (a release took the lock "
+                "meanwhile): waiting for it")
+            _sleep(max(1, _resolve_poll_s(cwd, poll_s)))
+    finally:
+        if not keep:
+            _preflight_cleanup(cwd, app, root)
 
 
 # ---------------------------------------------------------------------------------------- lead: one batch, one command
@@ -10275,7 +10852,15 @@ def _add_ship_args(p: argparse.ArgumentParser) -> None:
                    help="only on the owner's word: this change goes first in line, in a batch of its own (it still needs "
                         f"its entry ticket; at most {PRIORITY_MAX} changes carry the mark at once). For a change already in "
                         "line: prioritize --id <entry>")
+    _add_tools_lane_arg(p)
     _add_change_arg(p)
+
+
+def _add_tools_lane_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--no-tools-lane", action="store_true",
+                   help="send a change of release tools and checks only (isabi build/, isabi-app check scripts) through the "
+                        "line like any other change, instead of checking it and pushing it to main directly "
+                        f"({TOOLS_LANE_ENV}=off does the same)")
 
 
 def _add_main_checkout_arg(p: argparse.ArgumentParser) -> None:
@@ -10340,6 +10925,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="only on the owner's word: this preflight goes ahead of other sessions' preflights for this PC's "
                          "host slot and browser seats (the release leader still goes first). Set by itself when the "
                          "change is already marked first in line")
+    _add_tools_lane_arg(pf)
     _add_change_arg(pf)
     pr = sub.add_parser("prioritize", help="only on the owner's word: put a change that waits in line first, in a batch of "
                                            "its own (--off takes the mark off again)")
@@ -10451,8 +11037,13 @@ def main(argv: list[str] | None = None) -> int:
                                       site_branch=args.site_branch, gates=args.gate, version=args.version, wait_s=args.wait,
                                       force=args.force, max_changes=args.max_changes, solo=args.solo,
                                       no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
-                                      windowed=args.windowed, urgent=args.urgent, priority=args.priority)
+                                      windowed=args.windowed, urgent=args.urgent, priority=args.priority,
+                                      tools_lane=not args.no_tools_lane)
             print(f"RESULT: {state}: {msg}")
+            if _LAST_SHIP_TOOLS_LANE[0]:   # never in the line: no entry to keep alive, no batch to lead
+                if state == "WAITING":
+                    print("Run the same ship command again to keep waiting (nothing is held meanwhile).")
+                return 3 if state in ("CLASH", "FAILED") else 0
             if state == "WAITING":
                 if not args.no_keepalive:
                     eid = _LAST_SHIP_ENTRY_ID[0] or _joined_entry_id_for_ship(cwd, args.holder.strip(), args.app_branch, args.site_branch)
@@ -10467,6 +11058,16 @@ def main(argv: list[str] | None = None) -> int:
                       f'  python build/release_batch.py take --holder "{args.holder}"')
             return 3 if state in ("LEFT_OUT", "GONE", "HALF_FORMED") else 0
         elif args.cmd == "join":
+            # A change of release tools and checks only has no line to join: it is checked and pushed here, once,
+            # without waiting (ship waits for a release that does not carry it).
+            lane = None if args.no_tools_lane else _tools_lane(cwd, holder=args.holder, app_branch=args.app_branch,
+                                                               site_branch=args.site_branch, gates=args.gate, push=True)
+            if lane is not None:
+                state, msg = ("WAITING" if lane[0] == "BATTERY" else lane[0]), lane[1]
+                print(f"RESULT: {state}: {msg}")
+                if state == "WAITING":
+                    print("To wait for it, run ship with the same branches and gates (nothing is held meanwhile).")
+                return 3 if state in ("CLASH", "FAILED") else 0
             entry = join(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                          site_branch=args.site_branch, gates=args.gate, force=args.force, solo=args.solo,
                          no_ticket=args.no_ticket, log_note=args.log_note, change=args.change,
@@ -10477,7 +11078,7 @@ def main(argv: list[str] | None = None) -> int:
             state, msg = preflight(cwd, holder=args.holder, summary=args.summary, app_branch=args.app_branch,
                                    site_branch=args.site_branch, gates=args.gate, full=args.full, keep=args.keep,
                                    retries=args.retries, log_note=args.log_note, change=args.change,
-                                   priority=args.priority)
+                                   priority=args.priority, tools_lane=not args.no_tools_lane)
             print(f"RESULT: {state}: {msg}")
             return 0 if state in ("PASSED", "NOTHING") else 5 if state == "BATTERY" else 3
         elif args.cmd == "prioritize":
