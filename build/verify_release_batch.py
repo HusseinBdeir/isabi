@@ -317,9 +317,9 @@ def main() -> int:  # noqa: PLR0915
         check(RB.wait(A, eA["id"], wait_s=0, poll_s=0, known=eA, quiet=True)[0] == "SHIPPED" and eA["id"] in line_ids(B),
               "an entry the stopwatch is timing is not cleared under it either")
         quiet(RB._set_fields, A, eA["id"], {"speedCheck": {"state": "ok", "by": "Theo"}})
-        check(RB.wait(A, eA["id"], wait_s=0, poll_s=0, known=eA, quiet=True)[0] == "SHIPPED" and eA["id"] not in line_ids(B),
-              "once it is timed, the session's next wait clears its entry")
-        check(RB.poll_once(A, eA["id"], known=eA)[0] == "SHIPPED", "asking again after the entry is cleared still reads SHIPPED")
+        check(RB.wait(A, eA["id"], wait_s=0, poll_s=0, known=eA, quiet=True)[0] == "SHIPPED" and eA["id"] in line_ids(B),
+              "once it is timed the session's next wait still leaves its entry: THEO's Live for that session reads it "
+              "until _prune clears it a day after the ship (section 13i)")
 
         # 6. whose turn
         check(RB.poll_once(B, eB["id"])[0] == "TURN", "the first in line leads the next batch")
@@ -386,8 +386,9 @@ def main() -> int:  # noqa: PLR0915
         tick()
         quiet(RB.done, B)
         check(RL.read_remote_lock(A) == ("", {}) and line_ids(A, "waiting") == [eD2["id"]] and entry(A, eB["id"]).get("shippedVersion") == "19.6.102"
-              and entry(A, eC["id"]).get("state") == "left_out" and line_ids(A) == [eB["id"], eC["id"], eD2["id"]],
-              "done touches only what shipped: the left-out entry and the newcomer are as they were")
+              and entry(A, eC["id"]).get("state") == "left_out" and line_ids(A) == [eA["id"], eB["id"], eC["id"], eD2["id"]],
+              "done touches only what shipped: the left-out entry and the newcomer are as they were (A's earlier ship "
+              "stays for its day)")
 
         # 10. a leader dies: its batch marks go stale and the next in line takes over
         feature(appE, "wt/e", {"js/extra.js": "extra E\n"})
@@ -721,6 +722,12 @@ def main() -> int:  # noqa: PLR0915
         check([e["id"] for e in bSO2["entries"]] == [eSO["id"]] and bSO2["shell"] == "" and RB.poll_once(C, eSO["id"])[0] == "SHIPPED"
               and RB._live_evidence(C, eSO, [{"sha": git(B, "rev-parse", "HEAD")}])[0] is True,
               "the next leader deploys it; a recorded deploy that contains the change is the evidence")
+        so_now = entry(A, eSO["id"])
+        check(RB.wait(A, eSO["id"], wait_s=0, poll_s=0, known=eSO, quiet=True)[0] == "SHIPPED"
+              and so_now.get("state") == "shipped" and not so_now.get("shippedVersion") and not so_now.get("speedCheck")
+              and entry(B, eSO["id"]).get("state") == "shipped",
+              "a change with no shell number owes no speed check, and its session hearing SHIPPED still leaves its entry "
+              "in the line: it is the only record THEO's Live for that session can read")
 
         # 13g2. status labels a quiet entry whose change is already on main and live; it only reads, never clears
         feature(appC, "wt/sl", {"js/sl.js": "sl\n"})

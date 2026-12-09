@@ -317,7 +317,7 @@ HEARTBEAT_S = 600       # a session waiting in line refreshes its entry this oft
 KEEPALIVE_MAX_S = 48 * 3600  # background ship/wait keepalive hard lifetime cap so nothing runs forever
 KEEPALIVE_PREFIX = "isabi-release-keepalive-"
 NO_KEEPALIVE_ENV = "ISABI_NO_KEEPALIVE"
-SHIPPED_KEEP_H = 24     # a shipped entry its session never collected is cleared after this long
+SHIPPED_KEEP_H = 24     # a shipped entry is cleared this long after its ship (THEO's "Live" reads it until then)
 PRUNE_SHIPPED_WT_ENV = "ISABI_PRUNE_SHIPPED_WT"  # "off"/"0"/"false": skip auto-deleting shipped origin/wt/* in done()
 DEAD_KEEP_DAYS = 7      # left-out, unreadable and abandoned waiting entries are cleared after this long
 HEAD_START_S = 60       # a waiter that is Nth in line leads only after the lock has been free N * this long
@@ -1002,7 +1002,7 @@ def _id_time(entry_id: str) -> dt.datetime | None:
 
 def _prune(cwd: Path, lock_id: str = "") -> None:
     """Clear entries that have done their job or were abandoned, so the line every waiting session reads stays short:
-    shipped and not collected for a day; left out, unreadable, or waiting with no sign of life for a week. An entry
+    shipped a day ago (THEO's "Live" reads it until then; see _wait); left out, unreadable, or waiting with no sign of life for a week. An entry
     whose age cannot be told is kept, and so is anything in the batch being released under `lock_id`."""
     now = RL._now()
     for e in read_line(cwd):
@@ -2303,21 +2303,11 @@ def _wait(cwd: Path, entry_id: str, *, wait_s: int, poll_s: int | None, known: d
             _sleep(max(0, eff_poll))
             continue
         free_since = (free_since if free_since is not None else _mono()) if free else None
-        if state == "SHIPPED":  # collected by its own session: the entry has done its job
-            try:
-                done_entry = next((e for e in read_line(cwd) if e["id"] == entry_id and e.get("state") == "shipped"), None)
-                # ...unless the stopwatch that runs after the deploy still has to time it (speedCheck pending or running,
-                # see done): the host service finds its work, and the sidebars their mark, in this entry. It is then
-                # cleared with the rest a day after the ship (_prune), or by this session's next wait once it is timed.
-                speed = done_entry.get("speedCheck") if done_entry else None
-                sweep = done_entry.get("postDeploySweep") if done_entry else None
-                owed = (isinstance(speed, dict) and speed.get("state") in ("pending", "running")) or (
-                    isinstance(sweep, dict) and sweep.get("state") in ("pending", "running")
-                )
-                if done_entry and not owed:
-                    _delete_entry(cwd, done_entry)
-            except RL.LockError:  # the change is live either way; an uncollected entry is pruned after 24 hours
-                pass
+        # SHIPPED leaves the entry in the line: it is the only record that names the session whose change went live.
+        # THEO draws that session's "Live" from it, and the stopwatch and the post-deploy sweep find their work in it.
+        # _prune clears it a day after the ship (SHIPPED_KEEP_H), the same day THEO keeps "Live" (owner 2026-12-09:
+        # until then the session cleared it here at once, so a change with no shell number, which owes no speed
+        # check, never showed "Live", and a timed one lost it on the session's next wait).
         if state in ("SHIPPED", "LEFT_OUT", "GONE", "TURN", "LEADER", "HALF_FORMED"):
             return state, msg
         if not quiet and msg != shown:
@@ -10991,10 +10981,11 @@ def _print_status(st: dict) -> None:
                 where = (f"SPEED CHECK of the live build{(' v' + ver) if ver else ''}: {speed.get('state') or '?'} "
                          "(the stopwatch that runs after a deploy; clears itself after a day)")
             elif speed.get("state") in ("pending", "running"):
-                where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}{scope_tag}; kept until the "
-                         "speed check that runs after the deploy has timed it")
+                where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}{scope_tag}; the speed "
+                         "check that runs after the deploy has still to time it")
             else:
-                where = f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}{scope_tag}; not collected by its session yet"
+                where = (f"SHIPPED {('in v' + ver) if ver else '(no shell change)'} by {e.get('shippedBy', '?')}{scope_tag}; kept a day "
+                         "after the ship (its session's Live)")
         elif e.get("state") != "waiting":
             where = "UNREADABLE"
         elif lock and b.get("lockId") == lock.get("lockId"):
