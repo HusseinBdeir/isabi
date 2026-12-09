@@ -9098,7 +9098,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         const cmChk = validateCatalogMediaRowEdge(rawR);
         if (!cmChk.ok) return jsonResponse({ ok: false, error: cmChk.error }, cmChk.status);
       }
-      const ridRaw = rawR.id != null ? rawR.id : rawR.code;
+      const ridRaw = rawR.id || rawR.code;  // the value the row id is read from
       if (ridRaw != null && typeof ridRaw === 'object') { ignoredServerOwned++; continue; }
       const rid = String(rawR.id || rawR.code || '').trim();
       if (!rid) continue;
@@ -9296,13 +9296,6 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (isCatMediaEdit && !canDomCatMedia) {
       return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to modify catalog media edits.' }, 403);
     }
-    if (!canDomTrdRes && String(ek).split('::').length >= 3) {
-      // The stored edit is read too: an incoming edit naming no guarded bucket may still overwrite a guarded one.
-      const exHe = await env.DB.prepare('SELECT payload_json FROM industry_row_edits WHERE edit_key = ?1').bind(ek).first();
-      if (await isHspInvGuardedEditEdge(ek, rawEv, exHe ? safeJsonParse(exHe.payload_json, null) : null, hspInvLookDom)) {
-        return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.' }, 403);
-      }
-    }
     if (isCatMediaEdit) {
       const cmEdCheck = validateCatalogMediaRowEdge(rawEv, { requireTarget: false });
       if (!cmEdCheck.ok) {
@@ -9335,6 +9328,10 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     const incVoid = ev.voided ? 1 : 0;
     const incTs = String(ev.updated_at || ev.updatedAt || '');
     const ex = await env.DB.prepare('SELECT rev, voided, updated_at, payload_json FROM industry_row_edits WHERE edit_key = ?1').bind(ek).first();
+    // The stored edit is read too: an incoming edit naming no guarded bucket may still overwrite a guarded one.
+    if (!canDomTrdRes && await isHspInvGuardedEditEdge(ek, rawEv, ex ? safeJsonParse(ex.payload_json, null) : null, hspInvLookDom)) {
+      return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.' }, 403);
+    }
     let editToWrite = Object.assign({}, ev);
     const serverEditVoidNow = new Date().toISOString();
     if (ex) {

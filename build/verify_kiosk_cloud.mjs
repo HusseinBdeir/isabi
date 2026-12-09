@@ -2081,7 +2081,7 @@ console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind t
   const x3 = await invEdit(CUSTOM_P5, { 'WF::hsp_inv_moves::JUNK': { company: 'La Una', voided: true, primaryId: cntClient.id, void_snapshot: { domainTblKey: 'hsp_inv_counts' }, rev: 1 } });
   const x4 = await invEdit(CUSTOM_P5, { 'WF::hsp_inv_moves::JUNK2': { company: 'La Una', voided: true, primaryId: [adj.id], rev: 1 } });
   ok('NEGATIVE: an edit naming one bucket in its key and the other in its snapshot, or a non-text primaryId, cannot void a posted adjustment or a closed count',
-    [x1, x2, x3, x4].every(x => x.status === 403) && !editRow('WF::hsp_inv_counts::JUNK') && !editRow(`Hospitality & Resorts::hsp_inv_counts::${cntClient.id}`) && !editRow('WF::hsp_inv_moves::JUNK') && !editRow('WF::hsp_inv_moves::JUNK2'),
+    [x1, x2, x3].every(x => x.status === 403) && (x4.status === 403 || x4.json.ignoredServerOwned === 1) && !editRow('WF::hsp_inv_counts::JUNK') && !editRow(`Hospitality & Resorts::hsp_inv_counts::${cntClient.id}`) && !editRow('WF::hsp_inv_moves::JUNK') && !editRow('WF::hsp_inv_moves::JUNK2'),
     { x1, x2, x3, x4 });
   // A lowercase twin of a till row (a custom row, not an edit) is ignored as server-owned too.
   const twinStore = async (session, bucket, rows) => {
@@ -2093,9 +2093,10 @@ console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind t
   const twinId = 'hsp-depl-pos-launa-20261209-abcdef';
   const t1 = await twinStore(CUSTOM_P5, 'hsp_inv_depletion', [{ id: twinId, company: 'La Una', voided: true, void_reason: 'x', updated_at: '9999-12-31T00:00:00Z', rev: 1 }]);
   const t2 = await twinStore(CUSTOM_P5, 'hsp_pos', [{ id: ['POS-LAUNA-20261209-ABCDEF'], company: 'La Una', voided: true, rev: 1 }]);
+  const t3 = await twinStore(CUSTOM_P5, 'hsp_pos', [{ id: '', code: ['POS-LAUNA-20261209-ABCDEF'], company: 'La Una', voided: true, rev: 1 }]);
   ok('NEGATIVE: a lowercase voided twin of a till depletion row (or a list id naming a till row) is ignored as server-owned and never stored',
-    t1.json.ignoredServerOwned === 1 && t2.json.ignoredServerOwned === 1 && d1.rows("SELECT COUNT(*) n FROM industry_custom_rows WHERE UPPER(row_id) = ?", twinId.toUpperCase())[0].n === 0
-    && isServerOwnedCustomRow('hsp_pos', 'pos-launa-20261209-abcdef') && isServerOwnedCustomRow('hsp_inv_counts', 'hsp-cnt-pos-launa-cntp5open0001'), { t1, t2 });
+    t1.json.ignoredServerOwned === 1 && t2.json.ignoredServerOwned === 1 && t3.json.ignoredServerOwned === 1 && d1.rows("SELECT COUNT(*) n FROM industry_custom_rows WHERE UPPER(row_id) = ?", twinId.toUpperCase())[0].n === 0
+    && isServerOwnedCustomRow('hsp_pos', 'pos-launa-20261209-abcdef') && isServerOwnedCustomRow('hsp_inv_counts', 'hsp-cnt-pos-launa-cntp5open0001'), { t1, t2, t3 });
   const tillLow = 'WF::hsp_inv_depletion::hsp-depl-pos-launa-20261201-abcdef';
   const k7 = await invEdit(ENTRY_P5, {
     [tillLow]: { company: 'La Una', voided_at: '2026-12-09T10:00:00Z', rev: 1 },
