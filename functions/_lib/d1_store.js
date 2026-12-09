@@ -140,7 +140,8 @@ const CR_KEY_TO_TABLE = {
 // The same holds for the venue revenue rows the endpoint posts from till sales once a resort's posting
 // date is set (bucket hsp_revenue, ids HSP-REV-POS-<SITE>-<yyyymmdd>-<6 hex>).
 export function isServerOwnedCustomRow(bucket, rowId) {
-  const id = String(rowId || '');
+  // Upper-cased first: the Command Center voids by upper-cased id, so a lowercase twin would hide the till row.
+  const id = String(rowId || '').trim().toUpperCase();
   if (bucket === 'hsp_pos') return /^POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}$/.test(id);
   if (bucket === 'hsp_revenue') return /^HSP-REV-POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}$/.test(id);
   if (bucket === 'hsp_vat') return /^HSP-VAT-POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}$/.test(id);
@@ -158,6 +159,7 @@ export function isServerOwnedCustomRow(bucket, rowId) {
 const SERVER_OWNED_ROW_ID_RE_EDGE = /^(?:(?:HSP-REV-|HSP-VAT-|HSP-DEPL-)?POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}|HSP-FOLIO-POS-[A-Z0-9_-]{1,64}-[A-Z0-9_-]{1,64}|HSP-CNT-POS-[A-Z0-9_-]{1,64}-[A-Z0-9]{6,40})$/i;
 export function isServerOwnedRowEditKey(editKey, editVal) {
   if (/(^|::)(?:(?:HSP-REV-|HSP-VAT-|HSP-DEPL-)?POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}|HSP-FOLIO-POS-[A-Z0-9_-]{1,64}-[A-Z0-9_-]{1,64}|HSP-CNT-POS-[A-Z0-9_-]{1,64}-[A-Z0-9]{6,40})$/i.test(String(editKey || ''))) return true;
+  if (editVal && typeof editVal === 'object' && editVal.primaryId != null && typeof editVal.primaryId !== 'string') return true;
   const pid = editVal && typeof editVal === 'object' ? String(editVal.primaryId || '').trim() : '';
   return Boolean(pid && SERVER_OWNED_ROW_ID_RE_EDGE.test(pid));
 }
@@ -2064,7 +2066,7 @@ async function isHspInvGuardedRowMutationEdge(bucket, incoming, prior, look) {
   const rowId = String((incoming && (incoming.id || incoming.code)) || (prior && (prior.id || prior.code)) || '').trim();
   if (bLow === 'hsp_inv_moves') {
     // A stored one is covered by the privileged check above (unchanged resends pass); a new one is refused.
-    if (HSP_INV_CLOSE_REF_RE_EDGE.test(rowId)) return !prior;
+    if (HSP_INV_CLOSE_REF_RE_EDGE.test(rowId.toUpperCase())) return !prior;
     // A new row whose id differs only in case from a privileged movement would void or shadow it.
     if (!prior && rowId && look) {
       const twin = await look.move(rowId);
@@ -2087,19 +2089,20 @@ function hspInvUniqUpperIds(list) {
 // Row edits reach a stock movement or count as WF::<bucket>::<id> (patch or void) or as a void keyed
 // <industry>::<bucket or title>::<id> whose snapshot names the bucket (the Command Center applies both).
 // Case is ignored and both the key's id and primaryId are checked: the Command Center reads either one.
+// The Command Center may apply one edit to the key's bucket and to the snapshot's bucket, so an edit that
+// reaches either guarded bucket by any route is checked, and each of its ids against both buckets.
 function hspInvRowEditTargetEdge(ek, ev) {
   const key = String(ek || '');
   const o = (ev && typeof ev === 'object') ? ev : {};
-  for (const bk of HSP_INV_GUARD_BKTS_EDGE) {
-    const pre = `wf::${bk}::`;
-    if (key.toLowerCase().startsWith(pre)) return { bucket: bk, ids: hspInvUniqUpperIds([key.slice(pre.length), o.primaryId]) };
-  }
   const parts = key.split('::');
   if (parts.length < 3) return null;
   const snap = String((o.void_snapshot && o.void_snapshot.domainTblKey) || o.domainTblKey || '').trim().toLowerCase();
   const p1 = String(parts[1] || '').trim().toLowerCase();
-  const bk = HSP_INV_GUARD_BKTS_EDGE.find(b => b === snap || b === p1);
-  return bk ? { bucket: bk, ids: hspInvUniqUpperIds([parts.slice(2).join('::'), o.primaryId]) } : null;
+  if (!HSP_INV_GUARD_BKTS_EDGE.includes(snap) && !HSP_INV_GUARD_BKTS_EDGE.includes(p1)) return null;
+  return {
+    ids: hspInvUniqUpperIds([parts.slice(2).join('::'), typeof o.primaryId === 'string' ? o.primaryId : '']),
+    badPrimaryId: o.primaryId != null && typeof o.primaryId !== 'string'
+  };
 }
 function hspInvEditSigEdge(o) {
   if (!o || typeof o !== 'object') return '';
@@ -2109,16 +2112,14 @@ function hspInvEditSigEdge(o) {
 }
 async function isHspInvGuardedEditEdge(ek, iv, pv, look) {
   const tg = hspInvRowEditTargetEdge(ek, iv) || hspInvRowEditTargetEdge(ek, pv);
-  if (!tg || !tg.ids.length || !look) return false;
+  if (!tg || !look) return false;
   if (iv && pv && hspInvEditSigEdge(iv) === hspInvEditSigEdge(pv)) return false;
+  if (tg.badPrimaryId) return true;
   for (const id of tg.ids) {
-    if (tg.bucket === 'hsp_inv_moves') {
-      if (HSP_INV_CLOSE_REF_RE_EDGE.test(id)) return true;
-      const row = await look.move(id);
-      if (row && HSP_INV_PRIVILEGED_KINDS_EDGE.has(String(row.kind || '').trim())) return true;
-    } else if (await look.countClosed(id)) {
-      return true;
-    }
+    if (HSP_INV_CLOSE_REF_RE_EDGE.test(id)) return true;
+    const row = await look.move(id);
+    if (row && HSP_INV_PRIVILEGED_KINDS_EDGE.has(String(row.kind || '').trim())) return true;
+    if (await look.countClosed(id)) return true;
   }
   return false;
 }
