@@ -497,6 +497,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_symbol_owners.py", "python"),       # app_symbol_owners.py snapshots rebuild from their pinned commits; the builder still reads today's js/app.js
     ("isabi", "build/verify_gate_manifest.py", "python"),      # Gate manifest schema, fail-closed footprint matching & strict RELEASE_GATES coverage
     ("isabi-app", "build/verify_gate_scope.mjs", "node"),       # Shared industry/view gate filter parser & scope helper unit checks
+    ("isabi", "build/verify_post_sweep_safety.py", "python"),   # Phase 4 post-sweep safety net: debt cap, pinned SHA resume, culprit search, freeze & revert
 ]
 
 

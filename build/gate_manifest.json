@@ -1232,6 +1232,13 @@
       "kind": "unit",
       "costSecs": 1.0,
       "supportsFilter": false
+    },
+    "isabi/build/verify_post_sweep_safety.py": {
+      "covers": "all",
+      "views": "all",
+      "kind": "unit",
+      "costSecs": 6.0,
+      "supportsFilter": false
     }
   },
   "suites": {

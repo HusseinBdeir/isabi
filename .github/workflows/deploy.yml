@@ -94,8 +94,9 @@ jobs:
           python3 build/verify_pwa_ios_contract.py
           python3 build/verify_bundle_minify_and_i18n.py
           python3 build/verify_scope_replay.py
-          # Release Lanes Phase 1 & 3: footprint, tier plans, shadow log report, ownership snapshots.
+          # Release Lanes Phase 1, 3 & 4: footprint, tier plans, shadow log report, ownership snapshots, post-sweep safety net.
           python3 build/verify_release_tiers.py
+          python3 build/verify_post_sweep_safety.py
           python3 build/verify_symbol_owners.py
           python3 -m py_compile build/release_tiers.py build/tier_shadow_report.py build/run_tier_fault_drill.py
           python3 build/tier_shadow_report.py --json >/dev/null

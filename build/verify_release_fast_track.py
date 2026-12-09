@@ -559,17 +559,33 @@ def main() -> int:  # noqa: PLR0915
                 "4f core js/app.js change runs full desktop + mobile + full sync",
             )
 
-            # Now line is idle -> run post-sweep for S1's pending entry
+            # Under Phase 4 Rule 1, S2's full Shared core release cleared S1's ancestor sweep debt!
+            s1_cleared = next(e for e in RB.read_line(S1) if e["id"] == shipped_e["id"])
+            st_dry_none, _ = quiet(RB.post_sweep, D, dry=True)
+
+            # Now ship a fresh scoped S1 entry and verify post-sweep runs sync + main:desktop + main:mobile and marks ok
+            V.feature(S1.parent / "isabi-app", "wt/totp-fix-2", {"js/totp_auth.js": "// totp v2b\n"})
+            V.tick()
+            quiet(RB.preflight, S1, holder="s1", summary="totp ps2", app_branch="wt/totp-fix-2", gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            quiet(RB.join, S1, holder="s1", summary="totp ps2", app_branch="wt/totp-fix-2", gates=["isabi-app: node build/verify_totp_e2e.mjs"])
+            V.tick()
+            st_ld_sc2, _ = quiet(RB.lead, D, holder="driver")
+            shipped_ps = next(e for e in RB.read_line(S1) if e.get("state") == "shipped" and e["summary"] == "totp ps2")
+
             calls.clear()
             V.tick()
             st_ps, _ = quiet(RB.post_sweep, D, if_idle=True)
             ps_keys = [c[0] for c in calls]
-            s1_now = next(e for e in RB.read_line(S1) if e["id"] == shipped_e["id"])
+            s1_now = next(e for e in RB.read_line(S1) if e["id"] == shipped_ps["id"])
             check(
-                st_ps == "OK"
+                st_ld_sc2 == "SHIPPED"
+                and (s1_cleared.get("postDeploySweep") or {}).get("state") == "ok"
+                and bool((s1_cleared.get("postDeploySweep") or {}).get("clearedBy"))
+                and st_dry_none == "NOTHING"
+                and st_ps == "OK"
                 and ps_keys == ["sync", "main:desktop", "main:mobile"]
                 and (s1_now.get("postDeploySweep") or {}).get("state") == "ok",
-                "4g post-sweep runs full sync + verify_mfg desktop + mobile when idle and marks entry ok",
+                "4g Shared core clears ancestor sweep debt, then post-sweep runs full sync + verify_mfg desktop + mobile and marks entry ok",
             )
 
             # 4h. Mixed batch (scoped + full) classifies as full

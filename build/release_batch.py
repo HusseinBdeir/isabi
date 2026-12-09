@@ -4409,7 +4409,8 @@ def take(cwd: Path = ISABI_ROOT, *, holder: str, version: str = "", ttl_min: int
         _groups, solo_ids = _solo_group_ids(cwd, app, fresh)
         pool, solo, solo_notes = _solo_rule(cwd, app, fresh, own_ids)
         ml = None
-        if not solo and _scoped_first_enabled(explicit=scoped_first, default=False):
+        ml = None
+        if not solo and _scoped_first_enabled(explicit=scoped_first, default=False) and not _sweep_debt_status(line)["forceFull"]:
             ml = _select_scoped_micro_lane(cwd, app, line, fresh, solo_ids=solo_ids, cap=cap, own_ids=own_ids,
                                            plan=plan, flush_window=flush_window, now=take_now)
         if ml is not None:
@@ -5164,9 +5165,20 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     scope_tier = str((batch.get("scope") or {}).get("tier") or "full")
     done_tier_plan = _compute_tier_plan(cwd, batch, batch.get("scope")) if RS.tiers_mode() != "off" else None
     owes_tier_sweep = bool(RS.tiers_mode() == "on" and isinstance(done_tier_plan, dict) and done_tier_plan.get("owesPostSweep"))
-    post_sweep_doc = {"state": "pending"} if (scope_tier == "scoped" or owes_tier_sweep) else None
+    done_now_iso = RL._iso(RL._now())
+    post_sweep_doc = (
+        {
+            "state": "pending",
+            "siteSha": site_tip,
+            "appSha": app_tip,
+            **({"version": shell} if shell else {}),
+            "queuedAt": done_now_iso,
+        }
+        if (scope_tier == "scoped" or owes_tier_sweep)
+        else None
+    )
     for eid in ids:
-        fields = {"state": "shipped", "shippedVersion": shell, "shippedAt": RL._iso(RL._now()),
+        fields = {"state": "shipped", "shippedVersion": shell, "shippedAt": done_now_iso,
                   "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None,
                   "speedCheck": speed_check, "releaseScope": scope_tier,
                   **({"releaseTier": _release_tier(batch.get("scope"))} if RS.tiers_mode() != "off" else {})}
@@ -5177,6 +5189,33 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
         if log_written:
             fields["releaseLogWritten"] = True
         _set_fields(cwd, eid, fields, only_if=lambda x: (x.get("batch") or {}).get("lockId") == batch["lockId"])
+    if post_sweep_doc is None:
+        # Phase 4 Rule 1: a Shared core (full) release proves origin/main and clears ancestor sweep debt.
+        cleared_label = f"v{shell}" if shell else site_tip[:7]
+        done_host = socket.gethostname()
+        id_set = set(ids)
+        for oe_id, oe in live_by_id.items():
+            if oe_id in id_set or oe.get("stopwatchClaim"):
+                continue
+            ops = oe.get("postDeploySweep") if isinstance(oe.get("postDeploySweep"), dict) else None
+            if not ops or ops.get("state") not in ("pending", "running", "failed"):
+                continue
+            if not _parts_on_main(cwd, oe, fetch=False):
+                continue
+            cleared_ps = {
+                **ops,
+                "state": "ok",
+                "at": done_now_iso,
+                "by": done_host,
+                "sha": site_tip,
+                "clearedBy": cleared_label,
+            }
+            _set_fields(
+                cwd,
+                oe_id,
+                {"postDeploySweep": cleared_ps},
+                only_if=lambda x: ((x.get("postDeploySweep") or {}).get("state") in ("pending", "running", "failed")),
+            )
     bypassed_ids = [str(bid) for bid in (batch.get("bypassedIds") or ()) if str(bid)]
     if bypassed_ids:
         lock_id = str(batch.get("lockId") or "")
@@ -7852,8 +7891,106 @@ def _tier_sync_pass_key(plan: dict) -> str:
     return f"sync:tier:{plan.get('releaseTier', 'shared')}:{digest}"
 
 
+POST_SWEEP_MAX_RELEASES = 3
+POST_SWEEP_MAX_AGE_S = 5400   # 90 min oldest unswept narrow release age ceiling
+POST_SWEEP_MAX_RELEASES_ENV = "ISABI_POST_SWEEP_MAX_RELEASES"
+POST_SWEEP_MAX_AGE_ENV = "ISABI_POST_SWEEP_MAX_AGE_S"
+POST_SWEEP_PIN_FILE = "pinned-sweep.json"
+
+
+def _sweep_limits() -> tuple[int, int]:
+    def _pos_int(env_name: str, default: int) -> int:
+        raw = (os.environ.get(env_name) or "").strip()
+        if not raw:
+            return default
+        try:
+            v = int(raw)
+        except ValueError:
+            return default
+        return max(1, v)
+    return _pos_int(POST_SWEEP_MAX_RELEASES_ENV, POST_SWEEP_MAX_RELEASES), _pos_int(POST_SWEEP_MAX_AGE_ENV, POST_SWEEP_MAX_AGE_S)
+
+
+def _sweep_debt_status(line: list[dict], *, now: dt.datetime | None = None) -> dict:
+    """Inspect shipped postDeploySweep debt (Phase 4 Rules 1 & 4).
+
+    Returns `{frozen, failedEntries, unsweptReleases, oldestAgeS, capExceeded, forceFull, reason}`.
+    """
+    cur_now = now or RL._now()
+    max_rel, max_age = _sweep_limits()
+    failed_entries: list[dict] = []
+    unswept_entries: list[dict] = []
+    rel_keys: set[tuple[str, ...]] = set()
+    oldest_age_s: float | None = None
+
+    for e in line or ():
+        if e.get("state") != "shipped" or e.get("stopwatchClaim"):
+            continue
+        ps = e.get("postDeploySweep")
+        if not isinstance(ps, dict):
+            continue
+        st_s = str(ps.get("state") or "")
+        if st_s == "failed":
+            failed_entries.append(e)
+        elif st_s in ("pending", "running"):
+            unswept_entries.append(e)
+            site_sha = str(ps.get("siteSha") or ps.get("sha") or "")
+            app_sha = str(ps.get("appSha") or "")
+            ver = str(ps.get("version") or e.get("shippedVersion") or "")
+            if site_sha or app_sha:
+                rel_keys.add(("sha", site_sha, app_sha))
+            elif ver:
+                rel_keys.add(("ver", ver))
+            else:
+                rel_keys.add(("id", str(e.get("id") or "")))
+            at_dt = RL._parse_iso(str(ps.get("queuedAt") or e.get("shippedAt") or ""))
+            if at_dt is not None:
+                age_s = max(0.0, (cur_now - at_dt).total_seconds())
+                if oldest_age_s is None or age_s > oldest_age_s:
+                    oldest_age_s = age_s
+
+    frozen = bool(failed_entries)
+    unswept_n = len(rel_keys)
+    age_over = oldest_age_s is not None and oldest_age_s >= float(max_age)
+    count_over = unswept_n >= max_rel
+    cap_exceeded = count_over or age_over
+    force_full = frozen or cap_exceeded
+    reason = ""
+    if frozen:
+        fg = str((failed_entries[0].get("postDeploySweep") or {}).get("failedGate") or "post-sweep")
+        reason = f"post-deploy sweep FAILED ({fg}): narrow tiers frozen to Shared core until repaired"
+    elif count_over:
+        reason = f"post-sweep debt cap reached ({unswept_n}/{max_rel} unswept narrow releases): forcing Shared core"
+    elif age_over:
+        mins = int((oldest_age_s or 0.0) // 60)
+        reason = f"post-sweep age cap reached ({mins}m >= {max_age // 60}m): forcing Shared core"
+    return {
+        "frozen": frozen,
+        "failedEntries": failed_entries,
+        "unsweptReleases": unswept_n,
+        "oldestAgeS": round(oldest_age_s, 1) if oldest_age_s is not None else None,
+        "capExceeded": cap_exceeded,
+        "forceFull": force_full,
+        "reason": reason,
+    }
+
+
 def _compute_batch_scope(cwd: Path, app: Path, batch: dict, *, force_full: bool = False) -> dict:
     """Deterministically classify a batch or preflight worktree pair as `'scoped'` or `'full'`."""
+    if not force_full:
+        try:
+            debt = _sweep_debt_status(read_line(cwd))
+        except Exception:  # noqa: BLE001
+            debt = {"forceFull": False, "reason": ""}
+        if debt.get("forceFull"):
+            return {
+                "tier": "full",
+                "reason": str(debt.get("reason") or "post-sweep debt safety freeze"),
+                "changedApp": [],
+                "changedSite": [],
+                "gates": [],
+                "scopeHash": "",
+            }
     if force_full or not RS.fast_track_enabled() or (os.environ.get(FULL_GATES_ENV) or "").strip().lower() in ("1", "true", "yes", "on"):
         return {
             "tier": "full",
@@ -9008,13 +9145,20 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     ids = [e["id"] for e in batch["entries"]]
     heads = {"app": _head(app), "site": _head(cwd)}
     eff_scope = batch.get("scope") if isinstance(batch.get("scope"), dict) else {"tier": "full"}
+    try:
+        lead_debt = _sweep_debt_status(read_line(cwd))
+    except Exception:  # noqa: BLE001
+        lead_debt = {"forceFull": False, "reason": ""}
     if (
         full_gates
+        or lead_debt.get("forceFull")
         or not RS.fast_track_enabled()
         or (os.environ.get(FULL_GATES_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
     ):
         why_full = (
-            "--full-gates / ISABI_FULL_GATES requested"
+            str(lead_debt.get("reason") or "post-sweep safety freeze")
+            if lead_debt.get("forceFull")
+            else "--full-gates / ISABI_FULL_GATES requested"
             if (full_gates or (os.environ.get(FULL_GATES_ENV) or "").strip().lower() in ("1", "true", "yes", "on"))
             else f"{RS.FAST_TRACK_ENV}=off"
         )
@@ -9027,7 +9171,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             _write_local_json(cwd, BATCH_FILE, batch)
     units = _lead_units(cwd, app, batch, scope=eff_scope, force_full=bool(full_gates))
     lead_tier_plan = (
-        _compute_tier_plan(cwd, batch, eff_scope, force_full=bool(full_gates))
+        _compute_tier_plan(cwd, batch, eff_scope, force_full=bool(full_gates or lead_debt.get("forceFull")))
         if RS.tiers_mode() != "off"
         else None
     )
@@ -10712,6 +10856,11 @@ def drive(cwd: Path = ISABI_ROOT, *, holder: str, max_changes: int | None = None
         prev_full = os.environ.get(FULL_GATES_ENV)
         prev_sf = os.environ.get(_DRIVE_SCOPED_FIRST_ENV)
         eff_sf = _scoped_first_enabled(explicit=scoped_first, default=True, full_gates=full_gates)
+        try:
+            if eff_sf and _sweep_debt_status(read_line(cwd)).get("forceFull"):
+                eff_sf = False
+        except Exception:  # noqa: BLE001
+            pass
         os.environ[_DRIVE_SCOPED_FIRST_ENV] = "1" if eff_sf else "0"
         if flush_window:
             os.environ[FLUSH_WINDOW_ENV] = "1"
@@ -10889,6 +11038,79 @@ def _write_post_sweep_result(result_file: str | Path | None, payload: dict) -> N
         pass
 
 
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _is_git_ancestor(repo: Path, anc: str, desc: str) -> bool:
+    if not (_SHA40_RE.match(anc) and _SHA40_RE.match(desc)):
+        return False
+    return _run(["merge-base", "--is-ancestor", anc, desc], repo, check=False).returncode == 0
+
+
+def _culprit_single_gate_unit(failed_gate: str, fallback_unit: dict, wt_site: Path, wt_app: Path) -> dict:
+    """Build a single-check unit for chronological culprit isolation inside `post_sweep`."""
+    fg = str(failed_gate or "").strip().replace("\\", "/")
+    if _VALID_GATE_KEY_RE.match(fg):
+        repo_k, _, rel_k = fg.partition("/")
+        target_cwd = wt_site if repo_k == "isabi" else wt_app
+        if (target_cwd / rel_k).is_file():
+            exe = sys.executable if rel_k.endswith(".py") else "node"
+            return {
+                "step": "gates",
+                "key": fg,
+                "label": f"{repo_k}: {rel_k}",
+                "cwd": target_cwd,
+                "argv": [exe, rel_k],
+                "timeout": 1800,
+                "no_renew": True,
+            }
+    if str(fallback_unit.get("key") or "") == "main:desktop":
+        return {"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": wt_app,
+                "argv": ["node", "build/verify_mfg.mjs"], "timeout": 5400, "no_renew": True}
+    if str(fallback_unit.get("key") or "") == "main:mobile":
+        return {"step": "main", "key": "main:mobile", "label": "node build/verify_mfg.mjs --mobile", "cwd": wt_app,
+                "argv": ["node", "build/verify_mfg.mjs", "--mobile"], "timeout": 5400, "no_renew": True}
+    return {**fallback_unit, "cwd": (wt_site if fallback_unit.get("key") == "sync" else wt_app), "no_renew": True}
+
+
+def _find_sweep_culprit(
+    wt_site: Path,
+    wt_app: Path,
+    *,
+    release_groups: list[tuple[str, str, str, list[dict]]],
+    failed_gate: str,
+    fallback_unit: dict,
+    logs: Path,
+    tag: str,
+    env: dict[str, str],
+    say,
+) -> dict | None:
+    """Chronologically run only `failed_gate` across pinned release groups to find the exact culprit."""
+    if len(release_groups) <= 1:
+        return None
+    say(f"[post-sweep] running chronological culprit search for {failed_gate} across {len(release_groups)} release(s)...")
+    for idx_g, (g_site, g_app, g_ver, g_entries) in enumerate(release_groups, 1):
+        try:
+            _run(["checkout", "--detach", "-f", "-q", g_site], wt_site, check=True, timeout=180)
+            _run(["checkout", "--detach", "-f", "-q", g_app], wt_app, check=True, timeout=180)
+        except RL.LockError:
+            return None
+        probe = _culprit_single_gate_unit(failed_gate, fallback_unit, wt_site, wt_app)
+        p_log = logs / f"{tag}-culprit-{idx_g:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', str(probe.get('key') or 'gate'))[:30]}.log"
+        p_env = {**env, "ISABI_APP_SRC": str(wt_app), "ISABI_ROOT": str(wt_site)}
+        rc = _lead_exec(probe, p_log, p_env, wt_site)
+        if rc != 0:
+            culprit = {
+                "version": g_ver,
+                "siteSha": g_site,
+                "appSha": g_app,
+                "entryIds": [str(e["id"]) for e in g_entries],
+            }
+            say(f"[post-sweep] culprit isolated: v{g_ver or '?'} ({', '.join(culprit['entryIds'])}) at {failed_gate}")
+            return culprit
+    return None
+
+
 def post_sweep(
     cwd: Path = ISABI_ROOT,
     *,
@@ -10898,8 +11120,8 @@ def post_sweep(
     stop_file: str | Path | None = None,
     result_file: str | Path | None = None,
 ) -> tuple[str, str]:
-    """Run the deferred full 145-gate + desktop/mobile main suite in detached `origin/main` worktrees after a scoped
-    fast-track release, yielding immediately whenever the release line becomes active, Quiet Host is on, stop_file exists, or the PC moves to battery."""
+    """Run the deferred full 145-gate + desktop/mobile main suite on pinned release SHAs after narrow deploys,
+    resuming the same pinned SHA if interrupted and running chronological culprit isolation on failure."""
     def say(text: str) -> None:
         if not quiet:
             print(text, flush=True)
@@ -10907,11 +11129,24 @@ def post_sweep(
     raw_stop = str(stop_file or os.environ.get(POST_SWEEP_STOP_ENV) or "").strip()
     stop_p = Path(raw_stop) if raw_stop else None
 
-    def _ret(state: str, msg: str, *, sha: str = "", count: int = 0, failed_gate: str = "") -> tuple[str, str]:
+    def _ret(
+        state: str,
+        msg: str,
+        *,
+        sha: str = "",
+        count: int = 0,
+        failed_gate: str = "",
+        culprit: dict | None = None,
+        revert_cmd: str = "",
+    ) -> tuple[str, str]:
         if not dry:
             payload: dict[str, object] = {"state": state, "message": msg, "sha": sha, "entries": count}
             if failed_gate:
                 payload["failedGate"] = failed_gate
+            if culprit:
+                payload["culprit"] = culprit
+            if revert_cmd:
+                payload["revertCmd"] = revert_cmd
             _write_post_sweep_result(result_file, payload)
         return state, msg
 
@@ -10920,6 +11155,7 @@ def post_sweep(
         _fetch_main(repo)
     lock_sha, lock, line = read_state(cwd)
     site_tip = _out(["rev-parse", f"{RL.REMOTE}/main"], cwd)
+    app_tip = _out(["rev-parse", f"{RL.REMOTE}/main"], app)
     host = socket.gethostname()
     sweep_dir = _post_sweep_dir()
     other_alive = _post_sweep_pid_alive(sweep_dir)
@@ -10980,43 +11216,105 @@ def post_sweep(
         return _ret("BUSY", "another post-deploy full sweep is already running on this PC.", sha=site_tip, count=len(pending))
     pid_file.write_text(json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "at": RL._iso(RL._now())}) + "\n",
                         encoding="utf-8")
+
+    # Phase 4 Rule 2: determine/resume exact pinned (siteSha, appSha) so mid-sweep releases do not float targets.
+    pin_file = sweep_dir / POST_SWEEP_PIN_FILE
+    pin_doc = _read_json_file(pin_file)
+    pin_site = ""
+    pin_app = ""
+    pin_entries: list[dict] = []
+    completed_units: set[str] = set()
+
+    if isinstance(pin_doc, dict) and pin_doc:
+        p_s = str(pin_doc.get("siteSha") or "")
+        p_a = str(pin_doc.get("appSha") or "")
+        p_ids = {str(x) for x in (pin_doc.get("entryIds") or ()) if str(x)}
+        matched = [e for e in pending if e["id"] in p_ids]
+        if (
+            matched
+            and _is_git_ancestor(cwd, p_s, site_tip)
+            and _is_git_ancestor(app, p_a, app_tip)
+        ):
+            pin_site, pin_app, pin_entries = p_s, p_a, matched
+            completed_units = {str(u) for u in (pin_doc.get("completedUnits") or ()) if str(u)}
+
+    pending_sorted = sorted(
+        pending,
+        key=lambda e: (str((e.get("postDeploySweep") or {}).get("queuedAt") or e.get("shippedAt") or ""), str(e["id"])),
+    )
+    if not pin_entries:
+        pin_entries = pending_sorted
+        # Use tipmost stamped SHAs covering pin_entries; fall back to current tips if any legacy entry lacks valid SHAs.
+        pin_site, pin_app = site_tip, app_tip
+        stamped = [
+            (
+                str((e.get("postDeploySweep") or {}).get("siteSha") or ""),
+                str((e.get("postDeploySweep") or {}).get("appSha") or ""),
+            )
+            for e in pin_entries
+        ]
+        if stamped and all(_is_git_ancestor(cwd, s_sha, site_tip) and _is_git_ancestor(app, a_sha, app_tip) for s_sha, a_sha in stamped):
+            cand_site, cand_app = stamped[-1]
+            if all(_is_git_ancestor(cwd, s_sha, cand_site) and _is_git_ancestor(app, a_sha, cand_app) for s_sha, a_sha in stamped):
+                pin_site, pin_app = cand_site, cand_app
+        _write_json_atomic(
+            pin_file,
+            {
+                "v": 1,
+                "siteSha": pin_site,
+                "appSha": pin_app,
+                "entryIds": [e["id"] for e in pin_entries],
+                "completedUnits": [],
+            },
+        )
+
     wt_site, wt_app = sweep_dir / "isabi", sweep_dir / "isabi-app"
     iso_now = RL._iso(RL._now())
     marked_ids: list[str] = []
     settled = False
 
-    def _update_pending_sweep(payload: dict, *, only_running: bool = False) -> None:
-        for e in pending:
+    def _update_pending_sweep(payload_fn, *, only_running: bool = False) -> None:
+        for e in pin_entries:
             eid = e["id"]
             if only_running and eid not in marked_ids:
                 continue
-
-            def _ok(cur: dict) -> bool:
+            for _attempt in range(4):
+                try:
+                    cur = _find(read_line(cwd), eid)
+                except RL.LockError:
+                    break
+                if not cur or cur.get("state") != "shipped":
+                    break
                 ps = cur.get("postDeploySweep") if isinstance(cur.get("postDeploySweep"), dict) else {}
-                if cur.get("state") != "shipped":
-                    return False
                 if only_running:
                     by_cur = str(ps.get("by") or "").strip()
-                    return (
-                        ps.get("state") == "running"
-                        and ps.get("sha") == site_tip
-                        and (not by_cur or by_cur.lower() == host.lower())
-                    )
-                return _sweep_entry_eligible(ps)
-
-            _set_fields(cwd, eid, {"postDeploySweep": payload}, only_if=_ok)
+                    if not (ps.get("state") == "running" and ps.get("sha") == pin_site and (not by_cur or by_cur.lower() == host.lower())):
+                        break
+                elif not _sweep_entry_eligible(ps):
+                    break
+                next_ps = dict(payload_fn(ps) if callable(payload_fn) else payload_fn)
+                for mk in ("siteSha", "appSha", "version", "queuedAt"):
+                    if mk in ps and mk not in next_ps:
+                        next_ps[mk] = ps[mk]
+                try:
+                    updated = _update_entry(cwd, cur, postDeploySweep=next_ps)
+                except RL.LockError:
+                    break
+                if updated is not None:
+                    e["postDeploySweep"] = next_ps
+                    break
 
     try:
         for repo, wt in ((cwd, wt_site), (app, wt_app)):
             if wt.exists():
                 _run(["worktree", "remove", "--force", str(wt)], repo, check=False, timeout=180)
-        _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_site), f"{RL.REMOTE}/main"],
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_site), pin_site],
              cwd, timeout=600)
-        _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_app), f"{RL.REMOTE}/main"],
+        _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "--detach", "-q", str(wt_app), pin_app],
              app, timeout=600)
 
-        _update_pending_sweep({"state": "running", "at": iso_now, "by": host, "sha": site_tip})
-        marked_ids = [e["id"] for e in pending]
+        _update_pending_sweep(lambda _ps: {"state": "running", "at": iso_now, "by": host, "sha": pin_site})
+        marked_ids = [e["id"] for e in pin_entries]
 
         env = _lead_env(f"post-sweep ({host})")
         env["ISABI_BROWSER_SLOT_PRIORITY"] = "off"
@@ -11026,13 +11324,13 @@ def post_sweep(
         tkey, trees = _trees_key(wt_site, wt_app)
         logs = RL.git_dir(cwd) / LEAD_LOG_DIR
         logs.mkdir(exist_ok=True)
-        tag = f"post-sweep-{site_tip[:7]}"
+        tag = f"post-sweep-{pin_site[:7]}"
 
         sweep_units: list[dict] = [
             {"step": "sync", "key": "sync", "label": "python build/sync_app.py (full post-deploy sweep)", "cwd": wt_site,
              "argv": [sys.executable, "build/sync_app.py"], "timeout": 6000, "no_renew": True},
         ]
-        if any(e.get("shippedVersion") or (e.get("app") or {}).get("sha") for e in pending):
+        if any(e.get("shippedVersion") or (e.get("app") or {}).get("sha") for e in pin_entries):
             sweep_units += [
                 {"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": wt_app,
                  "argv": ["node", "build/verify_mfg.mjs"], "timeout": 5400, "no_renew": True},
@@ -11041,13 +11339,16 @@ def post_sweep(
             ]
 
         for idx_u, u in enumerate(sweep_units, 1):
+            if u["key"] in completed_units:
+                continue
             if if_idle:
                 blk = _idle_block_reason()
                 if blk:
-                    _update_pending_sweep({"state": "pending"}, only_running=True)
+                    _update_pending_sweep(lambda _ps: {"state": "pending"}, only_running=True)
                     settled = True
-                    say(f"[post-sweep] yielded before {u['key']}: {blk}")
-                    return _ret("BUSY", f"post-deploy full sweep yielded to active line ({blk}); left pending.", sha=site_tip, count=len(pending))
+                    say(f"[post-sweep] yielded before {u['key']} at pinned {pin_site[:7]}: {blk}")
+                    return _ret("BUSY", f"post-deploy full sweep yielded to active line ({blk}); left pending at {pin_site[:7]}.",
+                                sha=pin_site, count=len(pin_entries))
             u_log = logs / f"{tag}-{idx_u:02d}-{re.sub(r'[^A-Za-z0-9]+', '-', u['key'])[:40]}.log"
             u_env = dict(env)
             gate_out: Path | None = None
@@ -11064,6 +11365,7 @@ def post_sweep(
             rc = _lead_exec(u, u_log, u_env, wt_site)
             if gate_out is not None:
                 _merge_gate_passes(wt_site, wt_app, tkey, trees, gate_out)
+            sync_extra_ps = _read_sync_extra(sync_tel) if (sync_tel is not None and sync_tel.is_file()) else {}
             if sync_tel is not None:
                 sync_tel.unlink(missing_ok=True)
             if rc != 0:
@@ -11074,24 +11376,96 @@ def post_sweep(
                     else ""
                 )
                 if if_idle and yield_why:
-                    _update_pending_sweep({"state": "pending"}, only_running=True)
+                    _update_pending_sweep(lambda _ps: {"state": "pending"}, only_running=True)
                     settled = True
-                    return _ret("BUSY", f"post-deploy full sweep hit {yield_why} during {u['key']}; left pending.", sha=site_tip, count=len(pending))
-                _update_pending_sweep(
-                    {"state": "failed", "at": RL._iso(RL._now()), "by": host, "sha": site_tip, "failedGate": u["key"]},
-                    only_running=True,
-                )
-                settled = True
-                return _ret("FAILED", f"post-deploy full sweep failed at {u['label']} (exit {rc}; log {u_log}).",
-                            sha=site_tip, count=len(pending), failed_gate=u["key"])
+                    return _ret("BUSY", f"post-deploy full sweep hit {yield_why} during {u['key']}; left pending.",
+                                sha=pin_site, count=len(pin_entries))
 
-        _update_pending_sweep({"state": "ok", "at": RL._iso(RL._now()), "by": host, "sha": site_tip}, only_running=True)
+                fg_raw, _fg_ret, _fg_timed = _unit_failed_gate(
+                    u, sync_extra=(sync_extra_ps if u["key"] == "sync" else None), log=u_log
+                )
+                fg = fg_raw or u["key"]
+
+                # Group pinned entries chronologically into discrete releases for Phase 4 Rule 3 culprit search.
+                groups_map: dict[tuple[str, str], tuple[str, list[dict]]] = {}
+                groups_order: list[tuple[str, str]] = []
+                for ge in pin_entries:
+                    gps = ge.get("postDeploySweep") if isinstance(ge.get("postDeploySweep"), dict) else {}
+                    gs = str(gps.get("siteSha") or pin_site)
+                    ga = str(gps.get("appSha") or pin_app)
+                    gv = str(gps.get("version") or ge.get("shippedVersion") or "")
+                    gk_t = (gs, ga)
+                    if gk_t not in groups_map:
+                        groups_map[gk_t] = (gv, [])
+                        groups_order.append(gk_t)
+                    groups_map[gk_t][1].append(ge)
+                release_groups = [
+                    (gs, ga, groups_map[(gs, ga)][0], groups_map[(gs, ga)][1])
+                    for gs, ga in groups_order
+                    if _is_git_ancestor(cwd, gs, pin_site) and _is_git_ancestor(app, ga, pin_app)
+                ]
+                culprit = _find_sweep_culprit(
+                    wt_site, wt_app,
+                    release_groups=release_groups,
+                    failed_gate=fg,
+                    fallback_unit=u,
+                    logs=logs,
+                    tag=tag,
+                    env=env,
+                    say=say,
+                )
+                if culprit and culprit.get("entryIds"):
+                    revert_cmd = f"python build/release_batch.py revert-culprit --entry {culprit['entryIds'][0]} --solo"
+                else:
+                    revert_cmd = "python build/release_batch.py revert-culprit --from-failed-sweep --solo"
+                note_msg = (
+                    f"culprit v{culprit['version'] or '?'} at {fg}"
+                    if culprit
+                    else f"post-deploy sweep failed at {fg}"
+                )
+                fail_payload = {
+                    "state": "failed",
+                    "at": RL._iso(RL._now()),
+                    "by": host,
+                    "sha": pin_site,
+                    "failedGate": fg,
+                    "note": note_msg,
+                    "revertCmd": revert_cmd,
+                    **({"culprit": culprit} if culprit else {}),
+                }
+                _update_pending_sweep(lambda _ps: dict(fail_payload), only_running=True)
+                pin_file.unlink(missing_ok=True)
+                settled = True
+                return _ret(
+                    "FAILED",
+                    f"post-deploy full sweep failed at {u['label']} ({note_msg}; exit {rc}; log {u_log}).",
+                    sha=pin_site,
+                    count=len(pin_entries),
+                    failed_gate=fg,
+                    culprit=culprit,
+                    revert_cmd=revert_cmd,
+                )
+            completed_units.add(u["key"])
+            _write_json_atomic(
+                pin_file,
+                {
+                    "v": 1,
+                    "siteSha": pin_site,
+                    "appSha": pin_app,
+                    "entryIds": [e["id"] for e in pin_entries],
+                    "completedUnits": sorted(completed_units),
+                },
+            )
+
+        _update_pending_sweep(lambda _ps: {"state": "ok", "at": RL._iso(RL._now()), "by": host, "sha": pin_site}, only_running=True)
+        pin_file.unlink(missing_ok=True)
         settled = True
-        return _ret("OK", f"post-deploy full sweep passed for {len(pending)} shipped scoped entry/entries at {site_tip[:7]}.", sha=site_tip, count=len(pending))
+        return _ret("OK", f"post-deploy full sweep passed for {len(pin_entries)} shipped scoped entry/entries at {pin_site[:7]}.",
+                    sha=pin_site, count=len(pin_entries))
     finally:
         if marked_ids and not settled:
             try:
-                _update_pending_sweep({"state": "pending"}, only_running=True)
+                _update_pending_sweep(lambda _ps: {"state": "pending"}, only_running=True)
             except Exception:
                 pass
         for repo, wt in ((cwd, wt_site), (app, wt_app)):
@@ -11103,6 +11477,186 @@ def post_sweep(
                 pid_file.unlink(missing_ok=True)
         except (OSError, ValueError, TypeError):
             pass
+
+
+def _is_generated_site_path(rel_path: str) -> bool:
+    p = rel_path.strip().replace("\\", "/")
+    return p == "functions/_lib/deployed_shell.js" or p.startswith("app/")
+
+
+def _revert_commit_in_wt(
+    repo: Path,
+    wt: Path,
+    commit_sha: str,
+    branch_name: str,
+    *,
+    is_site: bool = False,
+) -> str | None:
+    """Create `branch_name` off `origin/main` in `wt` and apply a non-destructive `git revert` of `commit_sha`.
+
+    Returns `""` when an `isabi` commit only modified generated bundle files (`app/` / `deployed_shell.js`),
+    `HEAD` SHA on clean revert commit, or `None` if an unresolvable conflict occurred.
+    """
+    if not _SHA40_RE.match(commit_sha):
+        return None
+    if is_site:
+        changed = [
+            p for p in _out(["diff-tree", "--no-commit-id", "--name-only", "-r", "--first-parent", commit_sha], repo).splitlines()
+            if p.strip()
+        ]
+        if changed and all(_is_generated_site_path(p) for p in changed):
+            return ""
+    if wt.exists():
+        _run(["worktree", "remove", "--force", str(wt)], repo, check=False, timeout=180)
+    _run(["-c", "core.autocrlf=false", "worktree", "add", "--force", "-B", branch_name, str(wt), f"{RL.REMOTE}/main"],
+         repo, timeout=180)
+    parents = _out(["rev-list", "--parents", "-n", "1", commit_sha], wt).split()[1:]
+    argv = ["revert", "--no-commit", *(["-m", "1"] if len(parents) > 1 else []), commit_sha]
+    _run(argv, wt, check=False, timeout=180)
+    if is_site:
+        _run(["reset", "-q", "HEAD", "--", "app", "functions/_lib/deployed_shell.js"], wt, check=False, timeout=60)
+        _run(["checkout", "HEAD", "--", "app", "functions/_lib/deployed_shell.js"], wt, check=False, timeout=60)
+    else:
+        unmerged_now = {p.strip() for p in _out(["diff", "--name-only", "--diff-filter=U"], wt).splitlines() if p.strip()}
+        stamp_conflicts = [f for f in APP_STAMP_FILES if f in unmerged_now]
+        if stamp_conflicts:
+            _run(["checkout", "--ours", "--", *stamp_conflicts], wt, check=False, timeout=60)
+            _run(["add", "--", *stamp_conflicts], wt, check=False, timeout=60)
+    unmerged = [p.strip() for p in _out(["diff", "--name-only", "--diff-filter=U"], wt).splitlines() if p.strip()]
+    if unmerged:
+        _run(["revert", "--abort"], wt, check=False, timeout=60)
+        return None
+    staged = [p.strip() for p in _out(["diff", "--cached", "--name-only"], wt).splitlines() if p.strip()]
+    if not staged:
+        _run(["revert", "--abort"], wt, check=False, timeout=60)
+        return ""
+    _run(["commit", "-m", f"Revert {commit_sha[:7]}"], wt, check=True, timeout=180)
+    return _out(["rev-parse", "HEAD"], wt)
+
+
+def revert_culprit(
+    cwd: Path = ISABI_ROOT,
+    *,
+    entry_id: str = "",
+    from_failed_sweep: bool = False,
+    stage_only: bool = False,
+    dry: bool = False,
+    holder: str = "",
+) -> dict:
+    """Stage a roll-forward `git revert` in isolated worktrees for a failed post-sweep culprit (Phase 4 Rule 4).
+
+    Never resets or force-pushes `main`. Emits the exact `--solo` ship/preflight plan.
+    """
+    app = app_root(cwd)
+    for repo in (cwd, app):
+        _fetch_main(repo)
+    _sha, _lock, line = read_state(cwd)
+    shipped = [e for e in line if e.get("state") == "shipped" and not e.get("stopwatchClaim")]
+
+    targets: list[dict] = []
+    if entry_id:
+        want = entry_id.strip()
+        targets = [e for e in shipped if e["id"] == want or e["id"].endswith("-" + want) or e["id"].endswith(want)]
+    elif from_failed_sweep:
+        failed = [e for e in shipped if isinstance(e.get("postDeploySweep"), dict) and e["postDeploySweep"].get("state") == "failed"]
+        culprit_ids: list[str] = []
+        for fe in failed:
+            c_doc = (fe.get("postDeploySweep") or {}).get("culprit")
+            if isinstance(c_doc, dict):
+                culprit_ids.extend(str(cid) for cid in (c_doc.get("entryIds") or ()) if str(cid))
+        if culprit_ids:
+            cset = set(culprit_ids)
+            targets = [e for e in shipped if e["id"] in cset]
+        else:
+            targets = failed
+    if not targets:
+        raise BatchError("no matching failed sweep culprit entry found to revert")
+
+    failed_gate = ""
+    culprit_ver = ""
+    site_commits: list[str] = []
+    app_commits: list[str] = []
+    site_main = _out(["rev-parse", f"{RL.REMOTE}/main"], cwd)
+    app_main = _out(["rev-parse", f"{RL.REMOTE}/main"], app)
+
+    for t in targets:
+        ps = t.get("postDeploySweep") if isinstance(t.get("postDeploySweep"), dict) else {}
+        failed_gate = failed_gate or str(ps.get("failedGate") or "")
+        culprit_ver = culprit_ver or str((ps.get("culprit") or {}).get("version") if isinstance(ps.get("culprit"), dict) else (t.get("shippedVersion") or ""))
+        s_sha = str((t.get("site") or {}).get("sha") or "")
+        a_sha = str((t.get("app") or {}).get("sha") or "")
+        # Locate commit(s) on origin/main that can be cleanly reverted in reverse chronological order.
+        if s_sha and _is_git_ancestor(cwd, s_sha, site_main) and s_sha not in site_commits:
+            site_commits.append(s_sha)
+        if a_sha and _is_git_ancestor(app, a_sha, app_main) and a_sha not in app_commits:
+            app_commits.append(a_sha)
+        if not site_commits and not app_commits:
+            c_doc = ps.get("culprit") if isinstance(ps.get("culprit"), dict) else {}
+            cs_s = str(c_doc.get("siteSha") or ps.get("siteSha") or "")
+            cs_a = str(c_doc.get("appSha") or ps.get("appSha") or "")
+            if cs_s and _is_git_ancestor(cwd, cs_s, site_main):
+                site_commits.append(cs_s)
+            if cs_a and _is_git_ancestor(app, cs_a, app_main):
+                app_commits.append(cs_a)
+
+    if not site_commits and not app_commits:
+        raise BatchError("no revertible commit SHA on origin/main found for culprit entry")
+
+    slug_id = re.sub(r"[^A-Za-z0-9]+", "-", targets[0]["id"].split("-")[-1])[:12] or "culprit"
+    site_branch = f"wt/revert-{slug_id}" if site_commits else ""
+    app_branch = f"wt/revert-{slug_id}" if app_commits else ""
+    summary = f"revert: roll back {('v' + culprit_ver) if culprit_ver else slug_id} ({failed_gate or 'post-sweep failure'})"
+    who = holder or default_holder("") or "owner"
+    solo_cmd = (
+        f'python build/release_batch.py ship --solo --holder "{who}" --summary "{summary}"'
+        + (f' --app-branch "{app_branch}"' if app_branch else "")
+        + (f' --site-branch "{site_branch}"' if site_branch else "")
+    )
+    out = {
+        "entryIds": [t["id"] for t in targets],
+        "version": culprit_ver,
+        "failedGate": failed_gate,
+        "siteCommits": site_commits,
+        "appCommits": app_commits,
+        "siteBranch": site_branch,
+        "appBranch": app_branch,
+        "soloCmd": solo_cmd,
+        "staged": False,
+        "dry": bool(dry),
+    }
+    if dry:
+        return out
+
+    stage_root = RL.git_dir(cwd) / "revert-stage"
+    stage_root.mkdir(parents=True, exist_ok=True)
+    if site_commits:
+        rev_site = _revert_commit_in_wt(cwd, stage_root / "isabi", site_commits[0], site_branch, is_site=True)
+        if rev_site is None:
+            raise BatchError(f"git revert failed cleanly on isabi {site_commits[0][:7]}")
+        if rev_site:
+            out["siteRevertHead"] = rev_site
+            out["siteWorktree"] = str(stage_root / "isabi")
+        else:
+            # Generated-only isabi commit (sync_app.py regenerates app/ during --solo ship).
+            out["siteBranch"] = ""
+    if app_commits:
+        rev_app = _revert_commit_in_wt(app, stage_root / "isabi-app", app_commits[0], app_branch, is_site=False)
+        if rev_app is None:
+            raise BatchError(f"git revert failed cleanly on isabi-app {app_commits[0][:7]}")
+        if rev_app:
+            out["appRevertHead"] = rev_app
+            out["appWorktree"] = str(stage_root / "isabi-app")
+        else:
+            out["appBranch"] = ""
+    out["soloCmd"] = (
+        f'python build/release_batch.py ship --solo --holder "{who}" --summary "{summary}"'
+        + (f' --app-branch "{out["appBranch"]}"' if out["appBranch"] else "")
+        + (f' --site-branch "{out["siteBranch"]}"' if out["siteBranch"] else "")
+    )
+    out["staged"] = bool(out.get("siteRevertHead") or out.get("appRevertHead"))
+    if not out["staged"]:
+        raise BatchError("no non-generated source changes remained to revert")
+    return out
 
 
 # ------------------------------------------------------------------------------------------------------ status, CLI
@@ -11410,6 +11964,13 @@ def main(argv: list[str] | None = None) -> int:
     ps.add_argument("--dry", "--dry-run", dest="dry", action="store_true", help="report pending scoped sweeps without running")
     ps.add_argument("--stop-file", default="", help="stop-file path watched between steps to yield cleanly")
     ps.add_argument("--result", dest="result_file", default="", help="optional JSON output path for host-idle scheduler outcome")
+    rcp = sub.add_parser("revert-culprit", help="stage a roll-forward git revert for a failed post-sweep culprit release (never resets main)")
+    rcp.add_argument("--from-failed-sweep", action="store_true", help="select failed postDeploySweep entry/culprit automatically")
+    rcp.add_argument("--entry", default="", help="explicit shipped entry ID (or 8-char suffix) to revert")
+    rcp.add_argument("--stage-only", action="store_true", help="create revert branch in isolated worktree without pushing or joining")
+    rcp.add_argument("--dry", "--dry-run", dest="dry", action="store_true", help="print planned revert & --solo ship command only")
+    rcp.add_argument("--holder", default="", help="session holder name for generated --solo command")
+    rcp.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
     args = ap.parse_args(argv)
     if getattr(args, "in_main_checkout", False):
         os.environ[LEAD_IN_MAIN_CHECKOUT_ENV] = "1"   # read by take (and by lead and drive through it)
@@ -11543,6 +12104,16 @@ def main(argv: list[str] | None = None) -> int:
                                     stop_file=args.stop_file, result_file=args.result_file)
             print(f"RESULT: {state}: {msg}")
             return 0 if state in ("OK", "NOTHING", "DRY", "BUSY") else 1
+        elif args.cmd == "revert-culprit":
+            if not args.from_failed_sweep and not args.entry.strip():
+                ap.error("revert-culprit requires --from-failed-sweep or --entry <id>")
+            info = revert_culprit(cwd, entry_id=args.entry, from_failed_sweep=args.from_failed_sweep,
+                                  stage_only=args.stage_only, dry=args.dry, holder=args.holder)
+            if args.json:
+                print(json.dumps(info, indent=2))
+            else:
+                print(f"RESULT: {'DRY' if info.get('dry') else 'STAGED'}: {info.get('soloCmd')}")
+            return 0
         else:
             leave(cwd, args.id, force=args.force)
     except RL.LockError as exc:
