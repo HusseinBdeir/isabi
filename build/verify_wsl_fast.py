@@ -254,6 +254,85 @@ def main() -> int:
         else:
             os.environ["THEO_WSL_INNER"] = old_inner
 
+    # 2b. Offline argv guard: both wsl.exe runners pass --cd /tmp before -- and cd "$RUN_TMP"
+    orig_popen = WF.subprocess.Popen
+    orig_which = WF.shutil.which
+    orig_ready = WF.is_theo_linux_ready
+    orig_platform = WF.sys.platform
+    old_fast2b = os.environ.get("THEO_WSL_FAST")
+    old_inner2b = os.environ.get("THEO_WSL_INNER")
+    seen_argvs: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str], **_kw) -> None:
+            seen_argvs.append(list(cmd))
+            self.stdin = io.BytesIO()
+            is_json_worker = any("theo-wsl-merge" in str(a) or "--worker" == str(a) for a in cmd)
+            self.stdout = io.BytesIO(b'{"ok": true}\n' if is_json_worker else b"")
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+
+        def wait(self, timeout=None) -> int:  # noqa: ARG002
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    try:
+        os.environ.pop("THEO_WSL_FAST", None)
+        os.environ.pop("THEO_WSL_INNER", None)
+        WF.subprocess.Popen = _FakeProc  # type: ignore[assignment]
+        WF.shutil.which = lambda name: "C:\\Windows\\System32\\wsl.exe" if "wsl" in name else None  # type: ignore[assignment]
+        WF.is_theo_linux_ready = lambda _h=None: True  # type: ignore[assignment]
+        WF.sys.platform = "win32"
+        fake_script = r"C:\theo\fake\verify_wsl_fast.py"
+        reexec_rc = None
+        try:
+            WF.maybe_reexec_in_wsl(fake_script, "__main__")
+        except SystemExit as exc:
+            reexec_rc = exc.code
+        j_mock = WF.run_python_json_in_wsl(fake_script, "--worker", {"ping": 1})
+        has_reexec_cd = (
+            len(seen_argvs) >= 1
+            and "--cd" in seen_argvs[0]
+            and "--" in seen_argvs[0]
+            and seen_argvs[0].index("--cd") < seen_argvs[0].index("--")
+            and seen_argvs[0][seen_argvs[0].index("--cd") + 1] == "/tmp"
+            and seen_argvs[0][seen_argvs[0].index("--") + 1] == "bash"
+        )
+        has_json_cd = (
+            len(seen_argvs) >= 2
+            and "--cd" in seen_argvs[1]
+            and "--" in seen_argvs[1]
+            and seen_argvs[1].index("--cd") < seen_argvs[1].index("--")
+            and seen_argvs[1][seen_argvs[1].index("--cd") + 1] == "/tmp"
+            and seen_argvs[1][seen_argvs[1].index("--") + 1] == "bash"
+        )
+        check(
+            reexec_rc == 0
+            and j_mock == {"ok": True}
+            and has_reexec_cd
+            and has_json_cd
+            and 'cd "$RUN_TMP" || exit 194' in WF._WRAPPER_SH
+            and 'cd "$RUN_TMP" || exit 194' in WF._JSON_WRAPPER_SH
+            and WF._WRAPPER_SH.index("trap cleanup EXIT") < WF._WRAPPER_SH.index('cd "$RUN_TMP" || exit 194')
+            and WF._JSON_WRAPPER_SH.index("trap cleanup EXIT") < WF._JSON_WRAPPER_SH.index('cd "$RUN_TMP" || exit 194'),
+            "wsl.exe runners pass --cd /tmp before -- and cd into $RUN_TMP after setting trap",
+        )
+    finally:
+        WF.subprocess.Popen = orig_popen  # type: ignore[assignment]
+        WF.shutil.which = orig_which  # type: ignore[assignment]
+        WF.is_theo_linux_ready = orig_ready  # type: ignore[assignment]
+        WF.sys.platform = orig_platform
+        if old_fast2b is None:
+            os.environ.pop("THEO_WSL_FAST", None)
+        else:
+            os.environ["THEO_WSL_FAST"] = old_fast2b
+        if old_inner2b is None:
+            os.environ.pop("THEO_WSL_INNER", None)
+        else:
+            os.environ["THEO_WSL_INNER"] = old_inner2b
+
     # 3. Missing / stale stamp behavior (graceful fallback vs require exit)
     with tempfile.TemporaryDirectory(prefix="wsl-fast-home-") as td:
         fake_home = pathlib.Path(td)
@@ -334,6 +413,7 @@ def main() -> int:
                 "  'node': node_v,\n"
                 "  'path': os.environ.get('PATH', ''),\n"
                 "  'tmpdir': os.environ.get('TMPDIR', ''),\n"
+                "  'cwd': os.getcwd(),\n"
                 "  'exists': os.path.isdir(os.environ.get('TMPDIR', '')),\n"
                 "}))\n",
                 encoding="utf-8",
@@ -348,9 +428,11 @@ def main() -> int:
             check(info["node"].startswith("v22."), f"live probe has Node 22 ({info['node']})")
             check("/mnt/" not in info["path"], "live probe excludes Windows /mnt/* from PATH")
             check(info["tmpdir"].startswith("/tmp/theo-wsl-gate.") and info["exists"], "live probe uses /tmp/theo-wsl-gate.*")
+            check(info.get("cwd") == info["tmpdir"] and not str(info.get("cwd", "")).startswith("/mnt/"),
+                  "live probe starts with CWD inside /tmp/theo-wsl-gate.* (never /mnt/*)")
 
             chk_clean = subprocess.run(
-                ["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "test", "!", "-e", info["tmpdir"]],
+                ["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--cd", "/tmp", "--", "test", "!", "-e", info["tmpdir"]],
                 capture_output=True,
                 timeout=15,
             )
@@ -417,7 +499,7 @@ def main() -> int:
                 hang_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             hang_secs = time.monotonic() - t_hang
             # Kill only the Python child: the wrapper then exits through its trap and removes its /tmp folder.
-            kill_hang = subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "pkill", "-KILL", "-f",
+            kill_hang = subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--cd", "/tmp", "--", "pkill", "-KILL", "-f",
                                         f"python3 -u .*{hang_marker}"], capture_output=True, timeout=15)
             check(
                 timed_out and hang_secs < 15 and "relayed-before-hang" in hang_out,
@@ -428,7 +510,7 @@ def main() -> int:
             hang_clean = False
             end_hang = time.time() + 5
             while hang_tmp.startswith("/tmp/theo-wsl-gate.") and time.time() < end_hang:
-                gone = subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "test", "!", "-e", hang_tmp],
+                gone = subprocess.run(["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--cd", "/tmp", "--", "test", "!", "-e", hang_tmp],
                                       capture_output=True, timeout=10)
                 if gone.returncode == 0:
                     hang_clean = True
@@ -522,12 +604,12 @@ def main() -> int:
             end_wait = time.time() + 3.5
             while time.time() < end_wait:
                 c1 = subprocess.run(
-                    ["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "test", "!", "-e", linux_tmp],
+                    ["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--cd", "/tmp", "--", "test", "!", "-e", linux_tmp],
                     capture_output=True,
                     timeout=10,
                 )
                 c2 = subprocess.run(
-                    ["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "pgrep", "-f", marker],
+                    ["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--cd", "/tmp", "--", "pgrep", "-f", marker],
                     capture_output=True,
                     timeout=10,
                 )
@@ -548,7 +630,7 @@ def main() -> int:
                 "if doc.get('sleep'):\n"
                 "    print(os.environ.get('TMPDIR', ''), file=sys.stderr, flush=True)\n"
                 "    time.sleep(float(doc['sleep']))\n"
-                "outp.write_text(json.dumps({'echo': doc.get('val'), 'platform': sys.platform, 'tmpdir': os.environ.get('TMPDIR', '')}), encoding='utf-8')\n",
+                "outp.write_text(json.dumps({'echo': doc.get('val'), 'platform': sys.platform, 'tmpdir': os.environ.get('TMPDIR', ''), 'cwd': os.getcwd()}), encoding='utf-8')\n",
                 encoding="utf-8",
             )
             os.environ["THEO_WSL_FAST"] = "off"
@@ -564,12 +646,14 @@ def main() -> int:
                 "run_python_json_in_wsl round-trips JSON payload on Linux",
             )
             jtmp = str((jres or {}).get("tmpdir") or "")
+            jcwd = str((jres or {}).get("cwd") or "")
             jclean = subprocess.run(
-                ["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--", "test", "!", "-e", jtmp],
+                ["wsl.exe", "-d", WF.DISTRO_NAME, "-u", "theo", "--cd", "/tmp", "--", "test", "!", "-e", jtmp],
                 capture_output=True,
                 timeout=15,
             )
             check(jtmp.startswith("/tmp/theo-wsl-merge.") and jclean.returncode == 0, "run_python_json_in_wsl removes /tmp/theo-wsl-merge.* on normal exit")
+            check(jcwd == jtmp and not jcwd.startswith("/mnt/"), "run_python_json_in_wsl starts with CWD inside /tmp/theo-wsl-merge.* (never /mnt/*)")
 
             # Timeout fallback (non-require returns None; require raises SystemExit) and cleans up /tmp
             os.environ.pop("THEO_WSL_FAST", None)

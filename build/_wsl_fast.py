@@ -24,6 +24,7 @@ import sys
 import threading
 
 DISTRO_NAME = "THEO-Linux"
+WSL_START_DIR = "/tmp"
 MIN_SCHEMA_VERSION = 2
 FALLBACK_RC = 194
 _WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
@@ -44,9 +45,11 @@ _WRAPPER_SH = (
     '    kill -KILL "$CHILD_PID" 2>/dev/null || true\n'
     "  fi\n"
     '  exec 3<&- 2>/dev/null || true\n'
+    '  cd /tmp 2>/dev/null || true\n'
     '  rm -rf "$RUN_TMP"\n'
     "}\n"
     "trap cleanup EXIT INT TERM HUP\n"
+    'cd "$RUN_TMP" || exit 194\n'
     'TMPDIR="$RUN_TMP" TEMP="$RUN_TMP" TMP="$RUN_TMP" '
     'PYTHONDONTWRITEBYTECODE=1 PYTHONIOENCODING=utf-8 THEO_WSL_INNER=1 '
     'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" '
@@ -81,9 +84,11 @@ _JSON_WRAPPER_SH = (
     '    kill -KILL "$CHILD_PID" 2>/dev/null || true\n'
     "  fi\n"
     '  exec 3<&- 2>/dev/null || true\n'
+    '  cd /tmp 2>/dev/null || true\n'
     '  rm -rf "$RUN_TMP"\n'
     "}\n"
     "trap cleanup EXIT INT TERM HUP\n"
+    'cd "$RUN_TMP" || exit 194\n'
     "IFS= read -r PAYLOAD_B64 <&3 || exit 194\n"
     'printf "%s" "$PAYLOAD_B64" | base64 -d > "$RUN_TMP/in.json" || exit 194\n'
     'TMPDIR="$RUN_TMP" TEMP="$RUN_TMP" TMP="$RUN_TMP" '
@@ -279,6 +284,8 @@ def maybe_reexec_in_wsl(
             DISTRO_NAME,
             "-u",
             "theo",
+            "--cd",
+            WSL_START_DIR,
             "--",
             "bash",
             "-c",
@@ -384,6 +391,8 @@ def run_python_json_in_wsl(
             DISTRO_NAME,
             "-u",
             "theo",
+            "--cd",
+            WSL_START_DIR,
             "--",
             "bash",
             "-c",
