@@ -2097,6 +2097,12 @@ console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind t
   ok('NEGATIVE: a lowercase voided twin of a till depletion row (or a list id naming a till row) is ignored as server-owned and never stored',
     t1.json.ignoredServerOwned === 1 && t2.json.ignoredServerOwned === 1 && t3.json.ignoredServerOwned === 1 && d1.rows("SELECT COUNT(*) n FROM industry_custom_rows WHERE UPPER(row_id) = ?", twinId.toUpperCase())[0].n === 0
     && isServerOwnedCustomRow('hsp_pos', 'pos-launa-20261209-abcdef') && isServerOwnedCustomRow('hsp_inv_counts', 'hsp-cnt-pos-launa-cntp5open0001'), { t1, t2, t3 });
+  // The stock engine reads ids from `id` only: a resave with an empty or zero id (ref in code) is refused.
+  const adjStored = moveRow(adj.id);
+  const r1 = await invStore(ENTRY_P5, [Object.assign({}, adjStored, { id: '', code: adj.id, rev: Number(adjStored.rev || 1) + 1 })]);
+  const r2 = await invStore(ENTRY_P5, [Object.assign({}, adjStored, { id: 0, code: adj.id, rev: Number(adjStored.rev || 1) + 1 })]);
+  ok('NEGATIVE: an Entry seat cannot resave a posted adjustment with an empty or zero id (the ref only in code)',
+    r1.status === 403 && r2.status === 403 && moveRow(adj.id)?.id === adj.id, { r1, r2, stored: moveRow(adj.id) });
   const tillLow = 'WF::hsp_inv_depletion::hsp-depl-pos-launa-20261201-abcdef';
   const k7 = await invEdit(ENTRY_P5, {
     [tillLow]: { company: 'La Una', voided_at: '2026-12-09T10:00:00Z', rev: 1 },

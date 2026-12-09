@@ -2063,6 +2063,12 @@ const HSP_INV_CLOSE_REF_RE_EDGE = /^MOV-[A-Z]{3}-(?:ADJ|DIS)-/i;
 async function isHspInvGuardedRowMutationEdge(bucket, incoming, prior, look) {
   if (isHspInvPrivilegedMutationEdge(bucket, incoming, prior)) return true;
   const bLow = String(bucket || '').trim().toLowerCase();
+  if (HSP_INV_GUARD_BKTS_EDGE.includes(bLow) && incoming && typeof incoming === 'object') {
+    // The stock engine reads a movement's or count's id from `id` only: a row written by another seat must
+    // carry a non-empty text id equal to the stored one, or it could drop the row from the books unseen.
+    if (typeof incoming.id !== 'string' || !incoming.id.trim()) return true;
+    if (prior && String(prior.id || prior.code || '').trim().toUpperCase() !== incoming.id.trim().toUpperCase()) return true;
+  }
   const rowId = String((incoming && (incoming.id || incoming.code)) || (prior && (prior.id || prior.code)) || '').trim();
   if (bLow === 'hsp_inv_moves') {
     // A stored one is covered by the privileged check above (unchanged resends pass); a new one is refused.
