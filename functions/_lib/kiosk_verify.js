@@ -884,7 +884,7 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
     const res = await env.DB.prepare(
       `SELECT bucket, row_id, updated_at, payload_json
        FROM industry_custom_rows
-       WHERE bucket IN ('hsp_menu', 'hsp_modifiers', 'hsp_tariffs', 'hsp_outlets', 'hsp_floor', 'hsp_floor_cfg', 'hsp_memberships')
+       WHERE bucket IN ('hsp_menu', 'hsp_modifiers', 'hsp_tariffs', 'hsp_outlets', 'hsp_floor', 'hsp_floor_cfg', 'hsp_memberships', 'hsp_folio_charges')
          AND LOWER(TRIM(company)) = LOWER(TRIM(?1))
          AND COALESCE(voided, 0) = 0
        ORDER BY bucket ASC, row_id ASC`
@@ -921,7 +921,8 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
   const tariffs = [];
   const rawFloor = [];
   const rawFloorCfgs = [];
-  const memberships = [];
+  const rawMemberships = [];
+  const folioByMemId = new Map();
   const outletSet = new Set(posDefaultOutlets(company));
   for (const r of customRows) {
     const obj = safeParseJson(r.payload_json, null);
@@ -964,16 +965,30 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
       rawFloor.push({ rowId: String(r.row_id || ''), updatedAt: String(r.updated_at || ''), obj });
     } else if (b === 'hsp_floor_cfg') {
       rawFloorCfgs.push(obj);
+    } else if (b === 'hsp_folio_charges') {
+      const mid = String(obj.membership_id || '').trim().toUpperCase();
+      if (mid) folioByMemId.set(mid, round2((folioByMemId.get(mid) || 0) + Number(obj.folio_charged_usd || 0)));
     } else if (b === 'hsp_memberships') {
-      const st = asciiPosText(obj.status || 'Active', 32);
-      if (!/expired|cancelled|void/i.test(st)) {
-        memberships.push({
-          id: String(obj.id || r.row_id || ''),
-          unit: asciiPosText(obj.unit || obj.id || '', 48),
-          season: asciiPosText(obj.season || '', 36),
-          status: st,
-        });
-      }
+      rawMemberships.push({ rowId: String(r.row_id || ''), obj });
+    }
+  }
+  const memberships = [];
+  for (const { rowId, obj } of rawMemberships) {
+    const st = asciiPosText(obj.status || 'Active', 32);
+    if (!/expired|cancelled|void/i.test(st)) {
+      const mid = String(obj.id || rowId || '');
+      memberships.push({
+        id: mid,
+        unit: asciiPosText(obj.unit || mid, 48),
+        season: asciiPosText(obj.season || '', 36),
+        status: st,
+        startDate: String(obj.start_date || '').slice(0, 10),
+        endDate: String(obj.end_date || '').slice(0, 10),
+        contractUsd: round2(Number(obj.contract_usd || 0)),
+        paidUsd: round2(Number(obj.paid_usd || 0)),
+        balanceUsd: round2(Number(obj.balance_usd || 0)),
+        folioChargedUsd: round2(folioByMemId.get(mid.toUpperCase()) || 0),
+      });
     }
   }
 
@@ -1188,6 +1203,12 @@ function recomputeRoomTableSubtotal(tbl) {
   }
   tbl.subtotalUsd = round2(sum);
   tbl.total = tbl.subtotalUsd;
+  tbl.paidUsd = round2(Math.max(0, Number(tbl.paidUsd || 0)));
+  tbl.settledLinesUsd = round2(Math.max(0, Number(tbl.settledLinesUsd || 0)));
+  tbl.remainingUsd = round2(Math.max(0, tbl.total - tbl.paidUsd));
+  tbl.splitWayCount = Math.max(0, Number(tbl.splitWayCount || 0));
+  tbl.splitsPaid = Math.max(0, Number(tbl.splitsPaid || 0));
+  if (!Array.isArray(tbl.splitPayments)) tbl.splitPayments = [];
   return tbl;
 }
 
@@ -1210,6 +1231,12 @@ function emptyRoomTableState(tableId, nowIso) {
     lines: [],
     subtotalUsd: 0,
     total: 0,
+    paidUsd: 0,
+    settledLinesUsd: 0,
+    remainingUsd: 0,
+    splitWayCount: 0,
+    splitsPaid: 0,
+    splitPayments: [],
     rev: 0,
     updatedAt: nowIso,
   };
@@ -1456,6 +1483,11 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
       if (!dst.guestName && src.guestName) dst.guestName = src.guestName;
       if (!dst.vip && src.vip) dst.vip = true;
       dst.minSpendUsd = Math.max(Number(dst.minSpendUsd || 0), Number(src.minSpendUsd || 0));
+      dst.paidUsd = round2(Number(dst.paidUsd || 0) + Number(src.paidUsd || 0));
+      dst.settledLinesUsd = round2(Number(dst.settledLinesUsd || 0) + Number(src.settledLinesUsd || 0));
+      if (Array.isArray(src.splitPayments) && src.splitPayments.length) {
+        dst.splitPayments = (Array.isArray(dst.splitPayments) ? dst.splitPayments : []).concat(src.splitPayments).slice(-24);
+      }
       recomputeRoomTableSubtotal(dst);
       dst.rev += 1;
       dst.updatedAt = nowIso;
@@ -1468,18 +1500,82 @@ function applyFloorRoomOps(docIn, incomingOps, nowIso, actorName = 'Staff') {
     } else if (type === 'close_table') {
       const t = ensureTbl(tid);
       const closedIds = Array.isArray(op.closedLineIds) ? new Set(op.closedLineIds.map(x => String(x || '').trim()).filter(Boolean)) : null;
-      const remaining = closedIds
-        ? (t.lines || []).filter(ln => ln && !ln.voided && !closedIds.has(ln.lineId))
-        : [];
-      if (remaining.length) {
-        t.lines = remaining;
+      const reducedLines = Array.isArray(op.reducedLines) ? op.reducedLines.slice(0, 100) : [];
+      const paidAmt = round2(Math.max(0, Math.min(1e6, Number(op.paidAmountUsd || 0) || 0)));
+      const hasPartialSpec = Boolean((closedIds && closedIds.size > 0) || reducedLines.length > 0 || paidAmt > 0);
+      const reduceMap = new Map();
+      for (const rl of reducedLines) {
+        if (rl && rl.lineId) reduceMap.set(String(rl.lineId).trim(), Math.max(0, Math.round(Number(rl.remainingQty || 0) * 1000) / 1000));
+      }
+
+      if (!hasPartialSpec) {
+        t.lines = [];
+        t.paidUsd = 0;
+        t.settledLinesUsd = 0;
+        t.splitWayCount = 0;
+        t.splitsPaid = 0;
+        t.splitPayments = [];
+      } else {
+        const nextLines = [];
+        for (const ln of (Array.isArray(t.lines) ? t.lines : [])) {
+          if (!ln || ln.voided || Number(ln.qty || 0) <= 0) continue;
+          const lid = String(ln.lineId || '');
+          const modList = Array.isArray(ln.mods) ? ln.mods : (Array.isArray(ln.modifiers) ? ln.modifiers : []);
+          const modSum = modList.reduce((a, m) => a + Number((m && m.price) || 0), 0);
+          const unitUsd = ln.modsIncluded ? Number(ln.price || 0) : round2(Number(ln.price || 0) + modSum);
+          if (closedIds && closedIds.has(lid)) {
+            t.settledLinesUsd = round2(Number(t.settledLinesUsd || 0) + Number(ln.qty || 0) * unitUsd);
+            continue;
+          }
+          if (reduceMap.has(lid)) {
+            const remQty = reduceMap.get(lid);
+            if (remQty <= 0) {
+              t.settledLinesUsd = round2(Number(t.settledLinesUsd || 0) + Number(ln.qty || 0) * unitUsd);
+              continue;
+            }
+            if (remQty < Number(ln.qty || 0)) {
+              t.settledLinesUsd = round2(Number(t.settledLinesUsd || 0) + (Number(ln.qty || 0) - remQty) * unitUsd);
+              const copy = Object.assign({}, ln, { qty: remQty, rev: Number(ln.rev || 1) + 1, updatedAt: nowIso });
+              nextLines.push(copy);
+              continue;
+            }
+          }
+          nextLines.push(ln);
+        }
+        t.lines = nextLines;
+        if (paidAmt > 0) {
+          const spSale = asciiPosText(op.saleId || '', 80);
+          const spOp = asciiPosText(op.opId || '', 80);
+          if (!Array.isArray(t.splitPayments)) t.splitPayments = [];
+          const dupPay = (spSale && t.splitPayments.some(sp => sp && sp.saleId === spSale)) ||
+            (spOp && t.splitPayments.some(sp => sp && sp.opId === spOp));
+          if (!dupPay) {
+            t.paidUsd = round2(Number(t.paidUsd || 0) + paidAmt);
+            if (op.splitWayCount != null) {
+              t.splitWayCount = Math.max(0, Math.min(24, Math.round(Number(op.splitWayCount) || 0)));
+            }
+            t.splitsPaid = Math.max(0, Number(t.splitsPaid || 0)) + Math.max(1, Math.min(24, Math.round(Number(op.splitsCount) || 1)));
+            t.splitPayments.push({
+              saleId: spSale,
+              opId: spOp,
+              amountUsd: paidAmt,
+              label: asciiPosText(op.splitLabel || '', 40),
+              at: nowIso,
+            });
+            if (t.splitPayments.length > 24) t.splitPayments.splice(0, t.splitPayments.length - 24);
+          }
+        }
+      }
+      recomputeRoomTableSubtotal(t);
+      const remaining = (t.lines || []).filter(ln => ln && !ln.voided && Number(ln.qty || 0) > 0);
+      if (remaining.length && t.remainingUsd > 0.005) {
         t.status = 'occupied';
-        recomputeRoomTableSubtotal(t);
+        t.lastPartialSaleId = asciiPosText(op.saleId || '', 80);
         t.rev += 1;
         t.updatedAt = nowIso;
         seq += 1;
         touchedIds.add(tid);
-        pushAudit('partial_close', `${tid} kept ${remaining.length} late item(s)`, op.actorName);
+        pushAudit('partial_close', `${tid} split paid ($${(paidAmt || t.settledLinesUsd).toFixed(2)}), $${t.remainingUsd.toFixed(2)} left`, op.actorName);
       } else {
         tables[tid] = Object.assign(emptyRoomTableState(tid, nowIso), { rev: (t.rev || 0) + 1, updatedAt: nowIso });
         seq += 1;
@@ -1583,11 +1679,23 @@ function validatePosSale(s, siteKey, maxDay, minDay) {
   if (totalUsd === null || totalLbp === null || netUsd === null || netLbp === null || rate === null) {
     return { ok: false, id, reason: 'bad-amount' };
   }
+  const td = s.tender && typeof s.tender === 'object' ? s.tender : {};
+  if (s.compUSD !== undefined && posNum(s.compUSD, 0, round2(totalUsd + 0.01)) === null) return { ok: false, id, reason: 'bad-amount' };
+  if (s.tipUSD !== undefined && posNum(s.tipUSD, 0, 1e6) === null) return { ok: false, id, reason: 'bad-amount' };
+  if (td.cardUSD !== undefined && posNum(td.cardUSD, 0, 2e6) === null) return { ok: false, id, reason: 'bad-amount' };
+  if (td.whishUSD !== undefined && posNum(td.whishUSD, 0, 2e6) === null) return { ok: false, id, reason: 'bad-amount' };
+  if (td.folioUSD !== undefined && posNum(td.folioUSD, 0, 2e6) === null) return { ok: false, id, reason: 'bad-amount' };
+  if (td.folioId !== undefined && td.folioId !== null && (typeof td.folioId !== 'string' || td.folioId.length > 64)) {
+    return { ok: false, id, reason: 'bad-folio' };
+  }
   if (s.lines !== undefined && (!Array.isArray(s.lines) || s.lines.length > 100)) {
     return { ok: false, id, reason: 'bad-lines' };
   }
   if (Array.isArray(s.lines)) {
     for (const ln of s.lines) {
+      if (ln && ln.qty !== undefined && posNum(ln.qty, 0, 1e6) === null) {
+        return { ok: false, id, reason: 'bad-lines' };
+      }
       if (ln && ln.modifiers !== undefined && (!Array.isArray(ln.modifiers) || ln.modifiers.length > 20)) {
         return { ok: false, id, reason: 'bad-lines' };
       }
@@ -1625,6 +1733,10 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
   let collectedUsd = 0;
   let collectedLbp = 0;
   let collectedTotal = 0;
+  let cardWhishUsd = 0;
+  let folioUsd = 0;
+  let compUsd = 0;
+  let tipsUsd = 0;
   let cashier = '';
   const nonGateOutlets = new Set();
   for (const r of rows) {
@@ -1635,6 +1747,11 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
     collectedTotal += (Number(r.net_usd) || 0) + (rate > 0 ? (Number(r.net_lbp) || 0) / rate : 0);
     if (r.user_name) cashier = String(r.user_name);
     const pObj = r.payload_json ? safeParseJson(r.payload_json, null) : null;
+    const td = pObj && pObj.tender && typeof pObj.tender === 'object' ? pObj.tender : {};
+    cardWhishUsd += Math.max(0, Number(td.cardUSD || 0)) + Math.max(0, Number(td.whishUSD || 0));
+    folioUsd += Math.max(0, Number(td.folioUSD || 0));
+    compUsd += Math.max(0, Number(pObj && pObj.compUSD != null ? pObj.compUSD : (td.compUSD || 0)));
+    tipsUsd += Math.max(0, Number(pObj && pObj.tipUSD != null ? pObj.tipUSD : (td.tipUSD || 0)));
     const outNm = pObj && typeof pObj.outlet === 'string' ? cleanText(pObj.outlet, 60) : '';
     if (outNm && !/^(gate desk|reception & gate)$/i.test(outNm)) {
       nonGateOutlets.add(outNm);
@@ -1642,7 +1759,11 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
   }
   billed = round2(billed);
   collectedTotal = round2(collectedTotal);
-  const variance = round2(collectedTotal - billed);
+  cardWhishUsd = round2(cardWhishUsd);
+  folioUsd = round2(folioUsd);
+  compUsd = round2(compUsd);
+  tipsUsd = round2(tipsUsd);
+  const variance = round2((collectedTotal + cardWhishUsd + folioUsd + compUsd) - (billed + tipsUsd));
   const userTag = (await sha256Hex(`${siteKey}:${userId}`)).slice(0, 6).toUpperCase();
   const rowId = `POS-${siteKey.toUpperCase()}-${day.replace(/-/g, '')}-${userTag}`;
   const ex = await db.prepare(
@@ -1666,17 +1787,19 @@ async function mirrorPosTillClose(db, siteKey, day, userId, nowIso) {
     bills_count: rows.length,
     pos_billed_ttc: billed,
     cash_usd: collectedTotal,
-    card_whish_usd: 0,
-    comp_usd: 0,
+    card_whish_usd: cardWhishUsd,
+    folio_usd: folioUsd,
+    comp_usd: compUsd,
+    tips_usd: tipsUsd,
     variance_usd: variance,
     status: Math.abs(variance) <= 1 ? 'Balanced' : 'Close Variance',
     notes: rows.length
-      ? `Gate till, ${rows.length} sales. Collected USD ${round2(collectedUsd).toFixed(2)} and LBP ${Math.round(collectedLbp)}.`
+      ? `POS till, ${rows.length} sales. Cash USD ${round2(collectedUsd).toFixed(2)}, LBP ${Math.round(collectedLbp)}, Card/Whish USD ${cardWhishUsd.toFixed(2)}, Folio USD ${folioUsd.toFixed(2)}, Tips 0% VAT USD ${tipsUsd.toFixed(2)}.`
       : 'Gate till, 0 sales. Every sale of this cashier on this day was voided.',
     source: 'pos_till'
   };
   const same = ex && Boolean(Number(ex.voided)) === voided &&
-    ['terminal', 'cashier', 'bills_count', 'pos_billed_ttc', 'cash_usd', 'variance_usd', 'status', 'notes']
+    ['terminal', 'cashier', 'bills_count', 'pos_billed_ttc', 'cash_usd', 'card_whish_usd', 'folio_usd', 'comp_usd', 'tips_usd', 'variance_usd', 'status', 'notes']
       .every(k => exObj[k] === body[k]);
   if (same) return false;
   const rev = (ex ? Number(ex.rev || 1) : 0) + 1;
@@ -1766,8 +1889,76 @@ function splitSaleByCategory(totalUsd, rate, lines) {
   return out.map(x => ({ cat: x.cat, cents: x.cents, qty: x.qty }));
 }
 
+async function mirrorPosFolioCharges(db, siteKey, folioIds, nowIso) {
+  const company = posCompanyOf(siteKey);
+  if (!company) return 0;
+  const targets = new Set(Array.from(folioIds || []).map(x => String(x || '').trim().toUpperCase()).filter(Boolean));
+  if (!targets.size) return 0;
+  const res = await db.prepare(
+    'SELECT day, payload_json FROM kiosk_pos_sales WHERE site_key = ?1 AND voided = 0 ORDER BY day, id'
+  ).bind(siteKey).all();
+  const byMem = new Map();
+  for (const r of (res.results || [])) {
+    const pObj = r.payload_json ? safeParseJson(r.payload_json, null) : null;
+    const td = pObj && pObj.tender && typeof pObj.tender === 'object' ? pObj.tender : null;
+    const fAmt = td ? Math.max(0, Number(td.folioUSD || 0)) : 0;
+    const fId = td && td.folioId ? String(td.folioId).trim() : '';
+    const fKey = fId.toUpperCase();
+    if (!fKey || fAmt <= 0 || !targets.has(fKey)) continue;
+    const cur = byMem.get(fKey) || { id: fId, unit: '', cents: 0, count: 0, lastDay: '' };
+    cur.cents += Math.round(fAmt * 100);
+    cur.count += 1;
+    if (td.folioUnit) cur.unit = asciiPosText(td.folioUnit, 48);
+    if (r.day && String(r.day) > cur.lastDay) cur.lastDay = String(r.day);
+    byMem.set(fKey, cur);
+  }
+  let changed = 0;
+  for (const fKey of targets) {
+    const safeTag = fKey.replace(/[^A-Z0-9_-]/g, '').slice(0, 48) || (await sha256Hex(fKey)).slice(0, 12).toUpperCase();
+    const rowId = `HSP-FOLIO-POS-${siteKey.toUpperCase()}-${safeTag}`;
+    const ex = await db.prepare(
+      'SELECT rev, voided, payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2'
+    ).bind('hsp_folio_charges', rowId).first();
+    const exObj = ex ? safeParseJson(ex.payload_json, {}) : {};
+    const cur = byMem.get(fKey) || { id: exObj.membership_id || fKey, unit: exObj.folio_unit || '', cents: 0, count: 0, lastDay: '' };
+    if (!cur.count && !ex) continue;
+    const chargedUsd = round2(cur.cents / 100);
+    const body = {
+      id: rowId,
+      company,
+      membership_id: cur.id,
+      folio_unit: cur.unit,
+      folio_charged_usd: chargedUsd,
+      charges_count: cur.count,
+      last_sale_day: cur.lastDay,
+      source: 'pos_till',
+    };
+    const same = ex && Number(ex.voided) === 0 &&
+      ['membership_id', 'folio_unit', 'folio_charged_usd', 'charges_count', 'last_sale_day'].every(k => exObj[k] === body[k]);
+    if (same) continue;
+    const rev = (ex ? Number(ex.rev || 1) : 0) + 1;
+    const payload = Object.assign({}, body, {
+      _customBucket: 'hsp_folio_charges',
+      _createdAt: exObj._createdAt || nowIso,
+      voided: false,
+      rev,
+      updated_at: nowIso,
+      updatedAt: nowIso,
+    });
+    await db.prepare(
+      'INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7)'
+    ).bind('hsp_folio_charges', rowId, company, rev, 0, nowIso, JSON.stringify(payload)).run();
+    changed++;
+  }
+  return changed;
+}
+
 function venueRowPrefix(siteKey) {
   return `HSP-REV-POS-${siteKey.toUpperCase()}-`;
+}
+
+function vatRowPrefix(siteKey) {
+  return `HSP-VAT-POS-${siteKey.toUpperCase()}-`;
 }
 
 // Re-total venue revenue rows for the given days of one resort. `from` is the resort's posting date:
@@ -1778,13 +1969,14 @@ async function recomputeVenueRevenue(db, siteKey, days, nowIso, from) {
   const dayList = Array.from(new Set(days)).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
   let changed = 0;
   const prefix = venueRowPrefix(siteKey);
+  const vatPrefix = vatRowPrefix(siteKey);
+  const tipsCatName = 'Staff Gratuities & Tips';
+  const tipsTag = (await sha256Hex(tipsCatName)).slice(0, 6).toUpperCase();
   for (let i = 0; i < dayList.length; i += 7) {
     const chunk = dayList.slice(i, i + 7);
     const daySet = new Set(chunk);
     const minDay = chunk[0];
     const maxDay = chunk[chunk.length - 1];
-    // Two tills of one resort can send sales in the same instant. The rows are written and then the
-    // day's sales are looked at again: if another batch landed in between, the days are totalled afresh.
     const dayMarks = chunk.map((_, k) => `?${k + 2}`).join(',');
     const fingerprint = async () => {
       const fp = await db.prepare(
@@ -1797,6 +1989,7 @@ async function recomputeVenueRevenue(db, siteKey, days, nowIso, from) {
    for (let pass = 0; pass < 4 && !settled; pass++) {
     const before = await fingerprint();
     const want = new Map();   // row id -> { day, cat, cents, covers, sales }
+    const wantVat = new Map(); // hsp_vat row id -> { day, cents, sales }
     const salesRes = await db.prepare(
       `SELECT day, total_usd, rate, payload_json FROM kiosk_pos_sales
        WHERE site_key = ?1 AND voided = 0 AND day IN (${dayMarks}) ORDER BY day, id`
@@ -1805,14 +1998,34 @@ async function recomputeVenueRevenue(db, siteKey, days, nowIso, from) {
       const day = String(s.day || '');
       if (!daySet.has(day) || !from || day < from) continue;
       const sale = safeParseJson(s.payload_json, {}) || {};
-      for (const part of splitSaleByCategory(s.total_usd, Number(s.rate) || 0, sale.lines)) {
-        const tag = (await sha256Hex(part.cat)).slice(0, 6).toUpperCase();
-        const rowId = `${prefix}${day.replace(/-/g, '')}-${tag}`;
-        const w = want.get(rowId) || { day, cat: part.cat, cents: 0, covers: 0, sales: 0 };
-        w.cents += part.cents;
-        w.covers += part.qty;
-        w.sales += 1;
-        want.set(rowId, w);
+      const td = sale.tender && typeof sale.tender === 'object' ? sale.tender : {};
+      const compUsd = Math.max(0, Number(sale.compUSD != null ? sale.compUSD : (td.compUSD || 0)));
+      const merchUsd = round2(Math.max(0, (Number(s.total_usd) || 0) - compUsd));
+      if (merchUsd > 0) {
+        for (const part of splitSaleByCategory(merchUsd, Number(s.rate) || 0, sale.lines)) {
+          const tag = (await sha256Hex(part.cat)).slice(0, 6).toUpperCase();
+          const rowId = `${prefix}${day.replace(/-/g, '')}-${tag}`;
+          const w = want.get(rowId) || { day, cat: part.cat, cents: 0, covers: 0, sales: 0 };
+          w.cents += part.cents;
+          w.covers += part.qty;
+          w.sales += 1;
+          want.set(rowId, w);
+        }
+      }
+      const tipUsd = round2(Math.max(0, Number(sale.tipUSD != null ? sale.tipUSD : (td.tipUSD || 0))));
+      if (tipUsd > 0) {
+        const tipCents = Math.round(tipUsd * 100);
+        const revTipId = `${prefix}${day.replace(/-/g, '')}-${tipsTag}`;
+        const wt = want.get(revTipId) || { day, cat: tipsCatName, cents: 0, covers: 0, sales: 0 };
+        wt.cents += tipCents;
+        wt.sales += 1;
+        want.set(revTipId, wt);
+
+        const vatTipId = `${vatPrefix}${day.replace(/-/g, '')}-${tipsTag}`;
+        const wv = wantVat.get(vatTipId) || { day, cents: 0, sales: 0 };
+        wv.cents += tipCents;
+        wv.sales += 1;
+        wantVat.set(vatTipId, wv);
       }
     }
     const exRes = await db.prepare(
@@ -1826,10 +2039,21 @@ async function recomputeVenueRevenue(db, siteKey, days, nowIso, from) {
       const d = `${m[1].slice(0, 4)}-${m[1].slice(4, 6)}-${m[1].slice(6, 8)}`;
       if (daySet.has(d)) existing.set(String(r.row_id), r);
     }
+    const exVatRes = await db.prepare(
+      `SELECT row_id, rev, voided, payload_json FROM industry_custom_rows
+       WHERE bucket = 'hsp_vat' AND row_id >= ?1 AND row_id < ?2`
+    ).bind(`${vatPrefix}${minDay.replace(/-/g, '')}`, `${vatPrefix}${maxDay.replace(/-/g, '')}~`).all();
+    const existingVat = new Map();
+    for (const r of (exVatRes.results || [])) {
+      const m = /-(\d{8})-[0-9A-F]{6}$/.exec(String(r.row_id || ''));
+      if (!m) continue;
+      const d = `${m[1].slice(0, 4)}-${m[1].slice(4, 6)}-${m[1].slice(6, 8)}`;
+      if (daySet.has(d)) existingVat.set(String(r.row_id), r);
+    }
     const stmts = [];
-    const put = (rowId, payload, rev, voided) => stmts.push(db.prepare(
+    const put = (bucketNm, rowId, payload, rev, voided) => stmts.push(db.prepare(
       'INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7)'
-    ).bind('hsp_revenue', rowId, company, rev, voided ? 1 : 0, nowIso, JSON.stringify(payload)));
+    ).bind(bucketNm, rowId, company, rev, voided ? 1 : 0, nowIso, JSON.stringify(payload)));
     for (const [rowId, w] of want.entries()) {
       const ex = existing.get(rowId) || null;
       const exObj = ex ? (safeParseJson(ex.payload_json, {}) || {}) : {};
@@ -1849,14 +2073,16 @@ async function recomputeVenueRevenue(db, siteKey, days, nowIso, from) {
         vat_usd: round2(ttc - ht),
         ttc_usd: ttc,
         method: 'Gate Till',
-        notes: `Gate till, ${w.sales} sales.`,
+        notes: zeroVat
+          ? `Zero-VAT Enforced: ${w.sales} sales pass-through tips excluded from VAT base.`
+          : `Gate till, ${w.sales} sales.`,
         source: 'pos_till'
       };
       const same = ex && Number(ex.voided) === 0 &&
         ['category', 'covers', 'ht_usd', 'vat_usd', 'ttc_usd', 'notes'].every(k => exObj[k] === body[k]);
       if (same) continue;
       const rev = (ex ? Number(ex.rev || 1) : 0) + 1;
-      put(rowId, Object.assign({}, body, {
+      put('hsp_revenue', rowId, Object.assign({}, body, {
         _customBucket: 'hsp_revenue',
         _createdAt: exObj._createdAt || nowIso,
         voided: false,
@@ -1865,12 +2091,48 @@ async function recomputeVenueRevenue(db, siteKey, days, nowIso, from) {
         updatedAt: nowIso
       }), rev, false);
     }
-    // A row with no sales behind it any more (every sale voided, or the day is no longer posted) is withdrawn.
     for (const [rowId, ex] of existing.entries()) {
       if (want.has(rowId) || Number(ex.voided) !== 0) continue;
       const exObj = safeParseJson(ex.payload_json, {}) || {};
       const rev = Number(ex.rev || 1) + 1;
-      put(rowId, Object.assign({}, exObj, { voided: true, rev, updated_at: nowIso, updatedAt: nowIso }), rev, true);
+      put('hsp_revenue', rowId, Object.assign({}, exObj, { voided: true, rev, updated_at: nowIso, updatedAt: nowIso }), rev, true);
+    }
+    for (const [rowId, wv] of wantVat.entries()) {
+      const ex = existingVat.get(rowId) || null;
+      const exObj = ex ? (safeParseJson(ex.payload_json, {}) || {}) : {};
+      const ttc = round2(wv.cents / 100);
+      const body = {
+        id: rowId,
+        date: wv.day,
+        company,
+        doc_ref: `POS-TIP-${siteKey.toUpperCase()}-${wv.day.replace(/-/g, '')}`,
+        category: tipsCatName,
+        tax_rule: 'Zero-VAT Exempt',
+        ht_usd: ttc,
+        vat_usd: 0,
+        ttc_usd: ttc,
+        direction: 'Exempt (Zero-VAT)',
+        notes: `Zero-VAT Enforced: ${wv.sales} POS sales pass-through staff tips excluded from VAT base.`,
+        source: 'pos_till'
+      };
+      const same = ex && Number(ex.voided) === 0 &&
+        ['ht_usd', 'vat_usd', 'ttc_usd', 'notes'].every(k => exObj[k] === body[k]);
+      if (same) continue;
+      const rev = (ex ? Number(ex.rev || 1) : 0) + 1;
+      put('hsp_vat', rowId, Object.assign({}, body, {
+        _customBucket: 'hsp_vat',
+        _createdAt: exObj._createdAt || nowIso,
+        voided: false,
+        rev,
+        updated_at: nowIso,
+        updatedAt: nowIso
+      }), rev, false);
+    }
+    for (const [rowId, ex] of existingVat.entries()) {
+      if (wantVat.has(rowId) || Number(ex.voided) !== 0) continue;
+      const exObj = safeParseJson(ex.payload_json, {}) || {};
+      const rev = Number(ex.rev || 1) + 1;
+      put('hsp_vat', rowId, Object.assign({}, exObj, { voided: true, rev, updated_at: nowIso, updatedAt: nowIso }), rev, true);
     }
     for (let j = 0; j < stmts.length; j += 40) await db.batch(stmts.slice(j, j + 40));
     changed += stmts.length;
@@ -1929,9 +2191,10 @@ async function handlePosRevenuePosting(env, op, body, session, nowIso) {
     for (const r of (dRes.results || [])) days.add(String(r.day || ''));
   }
   const prefix = venueRowPrefix(siteIn);
+  const vatPrefix = vatRowPrefix(siteIn);
   const rRes = await env.DB.prepare(
-    "SELECT row_id FROM industry_custom_rows WHERE bucket = 'hsp_revenue' AND voided = 0 AND row_id >= ?1 AND row_id < ?2"
-  ).bind(prefix, `${prefix}~`).all();
+    "SELECT row_id FROM industry_custom_rows WHERE bucket IN ('hsp_revenue', 'hsp_vat') AND voided = 0 AND ((row_id >= ?1 AND row_id < ?2) OR (row_id >= ?3 AND row_id < ?4))"
+  ).bind(prefix, `${prefix}~`, vatPrefix, `${vatPrefix}~`).all();
   for (const r of (rRes.results || [])) {
     const m = /-(\d{8})-[0-9A-F]{6}$/.exec(String(r.row_id || ''));
     if (m) days.add(`${m[1].slice(0, 4)}-${m[1].slice(4, 6)}-${m[1].slice(6, 8)}`);
@@ -1958,6 +2221,7 @@ async function handlePosSales(env, body, siteKey, nowIso) {
   const accepted = [];
   const rejected = [];
   const touched = new Map();
+  const touchedFolios = new Set();
   for (const s of incoming) {
     const v = validatePosSale(s, siteKey, maxDay, minDay);
     if (!v.ok) {
@@ -1966,13 +2230,18 @@ async function handlePosSales(env, body, siteKey, nowIso) {
     }
     const r = v.row;
     const ex = await env.DB.prepare(
-      'SELECT site_key, day, user_id, rev, voided FROM kiosk_pos_sales WHERE id = ?1'
+      'SELECT site_key, day, user_id, rev, voided, payload_json FROM kiosk_pos_sales WHERE id = ?1'
     ).bind(r.id).first();
     if (ex && ex.site_key !== siteKey) {
       rejected.push({ id: r.id, reason: 'other-site' });
       continue;
     }
     if (!ex || r.rev >= Number(ex.rev || 0)) {
+      const exObj = ex && ex.payload_json ? safeParseJson(ex.payload_json, null) : null;
+      const oldFolio = exObj && exObj.tender && exObj.tender.folioId ? String(exObj.tender.folioId).trim() : '';
+      const newFolio = s && s.tender && s.tender.folioId ? String(s.tender.folioId).trim() : '';
+      if (oldFolio) touchedFolios.add(oldFolio);
+      if (newFolio) touchedFolios.add(newFolio);
       // A void is final on the till, so it is never undone by a later or replayed copy.
       const voided = (ex && Number(ex.voided)) || r.voided ? 1 : 0;
       await env.DB.prepare(
@@ -1995,6 +2264,13 @@ async function handlePosSales(env, body, siteKey, nowIso) {
   for (const t of touched.values()) {
     try {
       if (await mirrorPosTillClose(env.DB, siteKey, t.day, t.userId, nowIso)) mirrored++;
+    } catch (e) {
+      mirrorError = String((e && e.message) || e).slice(0, 160);
+    }
+  }
+  if (!mirrorError && touchedFolios.size) {
+    try {
+      await mirrorPosFolioCharges(env.DB, siteKey, touchedFolios, nowIso);
     } catch (e) {
       mirrorError = String((e && e.message) || e).slice(0, 160);
     }

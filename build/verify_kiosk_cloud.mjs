@@ -1692,7 +1692,7 @@ console.log('Phase 3: course firing, KDS bump, set_86 & UTF-8 KDS catalog labels
       { opId: 'p3-close-c01', type: 'close_table', tableId: 'FLR-LAU-C01', closedLineIds: ['ln-p3-bar-1'], actorName: 'Supervisor' },
     ],
   }, { key: KEY_TILL_ONLY });
-  ok('pos_floor_sync handles modsIncluded without double counting ($76), fire_course, kds_bump (ready+recall+served-only guard), voidReason & set_86',
+  ok('pos_floor_sync executes modsIncluded without double counting ($76), fire_course, kds_bump (ready+recall+served-only guard), voidReason & set_86',
     sP3Hold.status === 200 && sP3Hold.json.state.tables['FLR-LAU-C01'].subtotalUsd === 76
     && heldLn && heldLn.prepState === 'held' && heldLn.prepStation === 'Kitchen'
     && sP3Hold.json.state.soldOutSkus['LAU-BURRATA']?.soldOut === true
@@ -1703,6 +1703,139 @@ console.log('Phase 3: course firing, KDS bump, set_86 & UTF-8 KDS catalog labels
     && sP3Close.json.state.tables['FLR-LAU-C01'].status === 'available'
     && sP3Close.json.state.tables['FLR-LAU-C01'].subtotalUsd === 0,
     { heldLn, firedReadyLn, barServedLn, kitStillFiredLn, voidedLn, closed: sP3Close.json?.state?.tables?.['FLR-LAU-C01'], soldOut: sP3Hold.json?.state?.soldOutSkus });
+}
+
+console.log('Phase 4: split-check partial close, multi-rail mirror, non-PII folios, 0% VAT tips & server-owned guards');
+{
+  const nowP4 = new Date().toISOString();
+  const p4Day = '2026-12-08';
+  // Ensure revenue posting date for LAUNA includes p4Day
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO edge_kv_store (doc_key, updated_at, payload_json) VALUES ('pos_revenue_posting', ?, ?)"
+  ).run(nowP4, JSON.stringify({ sites: { launa: { from: '2026-12-01', set_at: nowP4, set_by: 'Owner' } } }));
+
+  // Seed seasonal membership with private PII fields (`member`, `notes`) + assert pos_catalog_sync strips them
+  d1.db.prepare(
+    "INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?, ?, ?, 1, 0, ?, ?)"
+  ).run('hsp_memberships', 'MEM-LAU-P4-01', 'La Una', nowP4, JSON.stringify({
+    id: 'MEM-LAU-P4-01', company: 'La Una', member: 'Private VIP Holder PII', unit: 'Royal Cabana #C-99',
+    season: 'Annual 2026', start_date: '2026-01-01', end_date: '2026-12-31',
+    contract_usd: 18000, paid_usd: 10000, balance_usd: 8000, due_date: '2026-09-01',
+    status: 'Overdue Arrears', notes: 'Secret PII installment note'
+  }));
+
+  // 1) Multi-rail sale + Comp + 0% VAT tip -> mirrorPosTillClose (variance 0), mirrorPosFolioCharges, and 0% VAT tip in hsp_revenue & hsp_vat
+  const p4Sale = {
+    id: 'sale-p4-multirail-1',
+    num: 'LAUNA-20261208-001',
+    resort: 'LAUNA',
+    outlet: 'Pool Bar',
+    day: p4Day,
+    userId: 'u-cash-p4',
+    userName: 'Nabil P4',
+    totalUSD: 100,
+    totalLBP: 9000000,
+    compUSD: 10,
+    compReason: 'VIP Drink',
+    tipUSD: 8,
+    tipVatRate: 0,
+    netUSD: 40,
+    netLBP: 900000, // $10 equiv @ 90,000 -> total cash $50 + Card $20 + Whish $10 + Folio $18 + Comp $10 = $108 = $100 billed + $8 tip
+    rate: 90000,
+    voided: false,
+    rev: 1,
+    lines: [
+      { sku: 'LAU-SEABASS', name: 'Sea Bass', category: 'Main · Kitchen', qty: 1, price: 100, cur: 'USD', vatRate: 11 }
+    ],
+    tender: { usd: 40, lbp: 900000, changeUSD: 0, changeLBP: 0, cardUSD: 20, whishUSD: 10, folioUSD: 18, folioId: 'MEM-LAU-P4-01', folioUnit: 'Royal Cabana #C-99' },
+  };
+  const s4Res = await call({ op: 'pos_sales', site: 'LAUNA', sales: [p4Sale] }, { key: KEY_TILL_ONLY });
+  const catP4 = await call({ op: 'pos_catalog_sync', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
+  const memOut = (catP4.json?.memberships || []).find(m => m.id === 'MEM-LAU-P4-01');
+  const memPiiLeak = !memOut || Object.prototype.hasOwnProperty.call(memOut, 'member') || Object.prototype.hasOwnProperty.call(memOut, 'notes')
+    || JSON.stringify(catP4.json?.memberships || []).includes('Private VIP Holder PII')
+    || JSON.stringify(catP4.json?.memberships || []).includes('Secret PII');
+
+  const hspPosP4 = d1.rows("SELECT row_id, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_pos' AND row_id LIKE 'POS-LAUNA-20261208-%'")
+    .map(r => JSON.parse(r.payload_json))
+    .find(o => o.cashier === 'Nabil P4');
+  const folioChargeRow = d1.rows("SELECT row_id, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_folio_charges' AND row_id = 'HSP-FOLIO-POS-LAUNA-MEM-LAU-P4-01'")[0];
+  const folioChargeObj = folioChargeRow ? JSON.parse(folioChargeRow.payload_json) : null;
+  const revTipsRow = d1.rows("SELECT row_id, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_revenue' AND row_id LIKE 'HSP-REV-POS-LAUNA-20261208-%'")
+    .map(r => JSON.parse(r.payload_json))
+    .find(o => o.category === 'Staff Gratuities & Tips');
+  const vatTipsRow = d1.rows("SELECT row_id, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_vat' AND row_id LIKE 'HSP-VAT-POS-LAUNA-20261208-%'")
+    .map(r => JSON.parse(r.payload_json))[0];
+
+  ok('Phase 4 pos_sales mirrors multi-rail + folio + comp + 0% VAT tips cleanly and strips membership PII',
+    s4Res.status === 200 && (s4Res.json?.sales || []).includes('sale-p4-multirail-1')
+    && !memPiiLeak && memOut && memOut.folioChargedUsd === 18 && memOut.balanceUsd === 8000 && memOut.status === 'Overdue Arrears'
+    && hspPosP4 && hspPosP4.pos_billed_ttc === 100 && hspPosP4.cash_usd === 50 && hspPosP4.card_whish_usd === 30
+    && hspPosP4.folio_usd === 18 && hspPosP4.comp_usd === 10 && hspPosP4.tips_usd === 8 && hspPosP4.variance_usd === 0 && hspPosP4.status === 'Balanced'
+    && folioChargeObj && folioChargeObj.folio_charged_usd === 18 && folioChargeObj.membership_id === 'MEM-LAU-P4-01'
+    && revTipsRow && revTipsRow.ttc_usd === 8 && revTipsRow.vat_usd === 0 && revTipsRow.ht_usd === 8
+    && vatTipsRow && vatTipsRow.ttc_usd === 8 && vatTipsRow.vat_usd === 0 && vatTipsRow.tax_rule === 'Zero-VAT Exempt',
+    { memOut, memPiiLeak, hspPosP4, folioChargeObj, revTipsRow, vatTipsRow });
+
+  // 2) Floor split-check partial close (reducedLines + paidAmountUsd) + transfer_table carrying paidUsd
+  const flrSplit1 = await call({
+    op: 'pos_floor_sync',
+    site: 'LAUNA',
+    ops: [
+      { opId: 'p4-open-1', type: 'open_table', tableId: 'FLR-LAU-P4-A', covers: 2, actorName: 'Waiter' },
+      { opId: 'p4-ln-1', type: 'upsert_line', tableId: 'FLR-LAU-P4-A', line: { lineId: 'ln-p4-s1', sku: 'LAU-SPRITZ', name: 'Spritz', price: 12, qty: 2, rev: 1 } },
+      { opId: 'p4-ln-2', type: 'upsert_line', tableId: 'FLR-LAU-P4-A', line: { lineId: 'ln-p4-s2', sku: 'LAU-CENT', name: 'Platter', price: 76, qty: 1, rev: 1 } },
+      { opId: 'p4-part-item', type: 'close_table', tableId: 'FLR-LAU-P4-A', reducedLines: [{ lineId: 'ln-p4-s1', remainingQty: 1 }], actorName: 'Cashier' },
+      { opId: 'p4-part-amt', type: 'close_table', tableId: 'FLR-LAU-P4-A', paidAmountUsd: 25, splitWayCount: 4, splitsCount: 1, splitLabel: '1/4', actorName: 'Cashier' },
+      { opId: 'p4-xfer', type: 'transfer_table', fromTableId: 'FLR-LAU-P4-A', toTableId: 'FLR-LAU-P4-B', actorName: 'Captain' },
+    ],
+  }, { key: KEY_TILL_ONLY });
+  const tblB = flrSplit1.json?.state?.tables?.['FLR-LAU-P4-B'];
+  ok('Phase 4 pos_floor_sync handles partial qty split + dollar partial close ($25) + transfer_table preserving paidUsd',
+    flrSplit1.status === 200 && tblB && tblB.status === 'occupied' && tblB.paidUsd === 25 && tblB.subtotalUsd === 88 && tblB.remainingUsd === 63,
+    { tblB });
+
+  // 3) NEGATIVE: Server-owned protection prevents client domain-store overwrite or purge of HSP-VAT-POS-* & HSP-FOLIO-POS-*
+  const OWNER_P4 = { id: 'u1', email: 'owner@example.test', full_name: 'Group Owner', role: 'Owner', companies: 'ALL' };
+  const vatId = vatTipsRow.id;
+  const domSpoofReq = new Request('https://example.test/app/api/industry_domain_store', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER },
+    body: JSON.stringify({
+      industryCustomRows: {
+        hsp_folio_charges: [{ id: 'HSP-FOLIO-POS-LAUNA-MEM-LAU-P4-01', company: 'La Una', membership_id: 'MEM-LAU-P4-01', folio_charged_usd: 99999, rev: 99 }]
+      },
+      purgedRows: [
+        { bucket: 'hsp_vat', id: vatId },
+        { bucket: 'hsp_folio_charges', id: 'HSP-FOLIO-POS-LAUNA-MEM-LAU-P4-01' }
+      ]
+    })
+  });
+  await handleIndustryDomainStore(domSpoofReq, env, OWNER_P4, await domSpoofReq.clone().json());
+  const afterSpoofFolio = JSON.parse(d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_folio_charges' AND row_id = 'HSP-FOLIO-POS-LAUNA-MEM-LAU-P4-01'")[0].payload_json);
+  const afterSpoofVat = d1.rows("SELECT row_id FROM industry_custom_rows WHERE bucket = 'hsp_vat' AND row_id = ?", vatId);
+  ok('NEGATIVE: Owner domain store cannot overwrite or purge server-owned HSP-FOLIO-POS-* or HSP-VAT-POS-* rows',
+    afterSpoofFolio.folio_charged_usd === 18 && afterSpoofVat.length === 1,
+    { afterSpoofFolio, afterSpoofVat });
+
+  // 4) VOID REVERSAL: Voiding the multi-rail + folio + 0% VAT tip sale reverses folio charges, VAT tips, and hsp_pos aggregates
+  const voidRes = await call({
+    op: 'pos_sales',
+    site: 'LAUNA',
+    sales: [Object.assign({}, p4Sale, { voided: true, rev: 2, voidReason: 'Customer void test' })],
+  }, { key: KEY_TILL_ONLY });
+  const afterVoidFolio = JSON.parse(d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_folio_charges' AND row_id = 'HSP-FOLIO-POS-LAUNA-MEM-LAU-P4-01'")[0].payload_json);
+  const afterVoidVatRow = d1.rows("SELECT voided, payload_json FROM industry_custom_rows WHERE bucket = 'hsp_vat' AND row_id = ?", vatId)[0];
+  const afterVoidVat = afterVoidVatRow ? JSON.parse(afterVoidVatRow.payload_json) : null;
+  const afterVoidPos = d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_pos' AND row_id LIKE 'POS-LAUNA-20261208-%'")
+    .map(r => JSON.parse(r.payload_json))
+    .find(o => o.cashier === 'Nabil P4');
+  ok('Phase 4 voiding multi-rail folio+tip sale resets hsp_folio_charges, voids hsp_vat tip row, and zeroes hsp_pos totals',
+    voidRes.status === 200 && (voidRes.json?.sales || []).includes('sale-p4-multirail-1')
+    && afterVoidFolio.folio_charged_usd === 0 && afterVoidFolio.charges_count === 0
+    && afterVoidVatRow && Number(afterVoidVatRow.voided) === 1 && afterVoidVat && afterVoidVat.voided === true
+    && afterVoidPos && afterVoidPos.bills_count === 0 && afterVoidPos.folio_usd === 0 && afterVoidPos.tips_usd === 0 && afterVoidPos.comp_usd === 0,
+    { voidRes: voidRes.json, afterVoidFolio, afterVoidVatRow, afterVoidPos });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
