@@ -837,8 +837,10 @@ def main() -> int:
                     "ISABI_RELEASE_LIVE_SHELL",
                     "ISABI_RELEASE_BACKEND",
                     "ISABI_RELEASE_API_URL",
+                    "ISABI_TIER_SHADOW_LOG",
                 )
                 saved_rb_env = {k: os.environ.get(k) for k in env_keys_save}
+                os.environ["ISABI_TIER_SHADOW_LOG"] = str(rtmp / "tier-shadow.jsonl")   # never the real ~/.theo log
                 os.environ[RB.PREFLIGHT_DIR_ENV] = str(pf_store)
                 os.environ[RB.TICKET_DIR_ENV] = str(rtmp / "tk_store")
                 os.environ[RB.PASS_DIR_ENV] = str(rtmp / "ps_store")

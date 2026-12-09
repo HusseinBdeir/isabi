@@ -712,7 +712,8 @@ def main() -> int:
                 os.environ[k] = v
     check(sl_default == RT.DEFAULT_SHADOW_LOG
           and sl_beside == Path(tempfile.gettempdir()) / "t-batches" / "isabi-tier-shadow.jsonl"
-          and sl_explicit == Path(tempfile.gettempdir()) / "explicit-shadow.jsonl",
+          and sl_explicit == Path(tempfile.gettempdir()) / "explicit-shadow.jsonl"
+          and RT.BATCH_LOG_ENV == RB.BATCH_LOG_ENV,
           "4b.17 shadow log: ~/.theo by default, beside ISABI_RELEASE_BATCH_LOG when a run moves it, explicit env wins")
 
     # 4b.16: run_release_gates routes the tier plan's ISABI_GATE_* to browser gates only (light, slot, quarantined

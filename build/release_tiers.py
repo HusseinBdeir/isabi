@@ -516,7 +516,7 @@ def shadow_log_path(override: str | pathlib.Path | None = None) -> pathlib.Path:
     # test preflights never count as batches toward the Phase 5 go/no-go bar.
     batch_p = (os.environ.get(BATCH_LOG_ENV) or "").strip()
     if batch_p:
-        return pathlib.Path(batch_p).with_name(DEFAULT_SHADOW_LOG.name)
+        return pathlib.Path(batch_p).parent / DEFAULT_SHADOW_LOG.name
     return DEFAULT_SHADOW_LOG
 
 
@@ -561,11 +561,11 @@ def append_shadow_record(
     }
     if lock_secs is not None:
         row["lockSecs"] = round(float(lock_secs), 1)
-    p = shadow_log_path(log_path)
-    try:
+    try:   # telemetry only: a bad log path never stops a preflight or a lead
+        p = shadow_log_path(log_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-    except OSError:
+    except (OSError, ValueError):
         pass
     return row
