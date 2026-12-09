@@ -41,6 +41,10 @@ class Stmt {
     if (this.db.beforeKvInsert && /INSERT OR IGNORE INTO edge_kv_store/.test(this.sql)) {
       const hook = this.db.beforeKvInsert; this.db.beforeKvInsert = null; await hook();
     }
+    // Phase 5: another till's batch lands at the moment a depletion row is about to be written.
+    if (this.db.beforeDeplWrite && /INSERT OR REPLACE INTO industry_custom_rows/.test(this.sql) && this.params[0] === 'hsp_inv_depletion') {
+      const hook = this.db.beforeDeplWrite; this.db.beforeDeplWrite = null; await hook();
+    }
     const r = this.db.prepare(this.sql).run(...this.args()); return { success: true, meta: { changes: r.changes } };
   }
 }
@@ -1972,10 +1976,56 @@ console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind t
   const poolVoided = poolRow();
   const cat5b = await call({ op: 'pos_catalog_sync', site: 'LAUNA' }, { key: KEY_TILL_ONLY });
   const mem5b = (cat5b.json?.memberships || []).find(m => m.id === 'MEM-LAU-P4-01');
-  ok('Phase 5 voiding the sale empties the outlet depletion row without a tombstone and the open folio never goes below zero',
+  ok('Phase 5 voiding the sale empties the outlet depletion row without a tombstone; the open folio stops at zero and the $12 shows as the member credit',
     poolVoided && Number(poolVoided.rowVoided) === 0 && poolVoided.lines.length === 0 && poolVoided.mod_lines.length === 0 && poolVoided.sales_count === 0
-    && mem5b && mem5b.folioChargedUsd === 0 && mem5b.folioSettledUsd === 12 && mem5b.folioOpenUsd === 0,
+    && mem5b && mem5b.folioChargedUsd === 0 && mem5b.folioSettledUsd === 12 && mem5b.folioOpenUsd === 0 && mem5b.folioCreditUsd === 12,
     { poolVoided, mem5b });
+
+  // Two tills re-total the same day at once: till B's sale lands while till A writes its (older) depletion row.
+  const raceSale = (id, userId) => Object.assign(sale(id), {
+    outlet: 'Race Deck', day: p5Day, userId, userName: userId, totalUSD: 15, totalLBP: 1350000, netUSD: 15, netLBP: 0, rev: 1,
+    lines: [{ sku: 'LAU-NEGRONI', name: 'Negroni', category: 'Cocktails', qty: 1, price: 15, cur: 'USD' }],
+    tender: { usd: 15, lbp: 0, changeUSD: 0, changeLBP: 0 }
+  });
+  d1.db.beforeDeplWrite = async () => { await call({ op: 'pos_sales', site: 'LAUNA', sales: [raceSale('sale-p5-race-b', 'u-race-b')] }, { key: KEY_TILL_ONLY }); };
+  const raceA = await call({ op: 'pos_sales', site: 'LAUNA', sales: [raceSale('sale-p5-race-a', 'u-race-a')] }, { key: KEY_TILL_ONLY });
+  d1.db.beforeDeplWrite = null;
+  const raceRow = deplRows().find(o => o.outlet === 'Race Deck');
+  ok('Phase 5 two tills re-totalling the same day settle on both sales (no stale overwrite of the depletion row)',
+    raceA.status === 200 && raceRow && raceRow.sales_count === 2 && raceRow.lines.some(l => l.kind === 'sale' && l.sku === 'LAU-NEGRONI' && l.qty === 2),
+    { raceA: raceA.json, raceRow });
+
+  // Count point: a count taken before service is stored as such; a missing whole-units field reads as 0.
+  const c5open = await call({ op: 'pos_stock_count', site: 'LAUNA', counts: [{ id: 'cnt-p5-open-0001', day: p5Day, resort: 'LAUNA', store: 'Main Store', point: 'open', lines: [{ sku: 'LIME', full: null, partials: [] }, { sku: 'GIN-700', full: 4 }] }] }, { key: KEY_TILL_ONLY });
+  const openRow = d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_counts' AND row_id LIKE 'HSP-CNT-POS-LAUNA-CNTP5OPEN%'").map(r => JSON.parse(r.payload_json))[0];
+  ok('Phase 5 a till count keeps its point (before service / after close) and treats a missing whole-units value as 0',
+    c5open.status === 200 && openRow && openRow.count_point === 'open' && openRow.lines.find(l => l.sku === 'LIME')?.qty === 0 && openRow.lines.find(l => l.sku === 'GIN-700')?.qty === 4,
+    { c5open: c5open.json, openRow });
+
+  // Only an Owner or Supervisor closes a blind count or sets opening stock (server gate, not just the button).
+  const invStore = async (session, rows, purged) => {
+    const body = { industryCustomRows: { hsp_inv_moves: rows }, industryRowEdits: {}, purgedRows: purged || [] };
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, session, body);
+    return { status: res.status, json: await res.json() };
+  };
+  const ENTRY_P5 = { id: 'u-entry', role: 'Entry', email: 'entry@example.test', full_name: 'Entry Seat', companies: 'La Una' };
+  const SUP_P5 = { id: 'u-sup', role: 'Supervisor + Entry', email: 'sup@example.test', full_name: 'Supervisor Seat', companies: 'La Una' };
+  const CUSTOM_P5 = { id: 'u-cust', role: 'Custom', email: 'cust@example.test', full_name: 'Custom Seat', companies: 'La Una' };
+  const adj = { id: 'MOV-LAU-ADJ-P5GATE01', company: 'La Una', date: p5Day, kind: 'count_adjust', count_id: cntRow.id, to_store: 'Pool Bar', lines: [{ sku: 'GIN-700', qty: -1 }], rev: 1 };
+  const moveRow = id => d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves' AND row_id = ?", id).map(r => JSON.parse(r.payload_json))[0];
+  const g1 = await invStore(ENTRY_P5, [adj]);
+  const g2 = await invStore(ENTRY_P5, [{ id: 'MOV-LAU-OPEN-P5GATE01', company: 'La Una', date: p5Day, kind: 'opening', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 99 }], rev: 1 }]);
+  ok('NEGATIVE: an Entry seat cannot post a count variance or set opening stock through the domain store',
+    g1.status === 403 && g2.status === 403 && !moveRow(adj.id) && !moveRow('MOV-LAU-OPEN-P5GATE01'), { g1, g2 });
+  const g3 = await invStore(SUP_P5, [adj]);
+  const g4 = await invStore(ENTRY_P5, [{ id: 'MOV-LAU-GRN-P5GATE01', company: 'La Una', date: p5Day, kind: 'grn', to_store: 'Main Store', lines: [{ sku: 'GIN-700', qty: 6, cost: 20 }], rev: 1 }]);
+  ok('a Supervisor posts the count variance and an Entry seat still records a receipt (control)',
+    g3.status === 200 && moveRow(adj.id)?.kind === 'count_adjust' && g4.status === 200 && moveRow('MOV-LAU-GRN-P5GATE01')?.kind === 'grn', { g3, g4 });
+  const g5 = await invStore(CUSTOM_P5, [Object.assign({}, adj, { kind: 'grn', lines: [{ sku: 'GIN-700', qty: 40, cost: 1 }], rev: 2 })]);
+  const g6 = await invStore(CUSTOM_P5, [], [{ bucket: 'hsp_inv_moves', id: adj.id }]);
+  ok('NEGATIVE: a Custom seat with modify and void rights cannot rewrite or purge a posted count variance',
+    g5.status === 403 && g6.status === 403 && moveRow(adj.id)?.kind === 'count_adjust' && moveRow(adj.id)?.lines[0].qty === -1, { g5, g6 });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

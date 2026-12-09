@@ -1994,6 +1994,20 @@ const CATALOG_MEDIA_EDIT_KEY_RE_EDGE = /::CMED-|catalog_media/i;
 const CATALOG_MEDIA_THUMB_RE_EDGE = /^data:image\/(?:webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/;
 const CATALOG_MEDIA_MAX_THUMB_CHARS_EDGE = 48000;
 
+// POS Phase 5: a blind count is closed only by an Owner or Supervisor (Post Variance writes a count_adjust,
+// Dismiss a count_dismiss), and opening stock is set by them too. Any other seat that sends such a stock
+// movement, new or changed, is refused (domain store) or keeps the stored row (sync).
+const HSP_INV_PRIVILEGED_KINDS_EDGE = new Set(['count_adjust', 'count_dismiss', 'opening']);
+function isHspInvPrivilegedMutationEdge(bucket, incoming, prior) {
+  if (String(bucket || '').trim().toLowerCase() !== 'hsp_inv_moves') return false;
+  const inKind = String((incoming && incoming.kind) || '').trim();
+  const prKind = String((prior && prior.kind) || '').trim();
+  if (!HSP_INV_PRIVILEGED_KINDS_EDGE.has(inKind) && !HSP_INV_PRIVILEGED_KINDS_EDGE.has(prKind)) return false;
+  if (!prior) return true;
+  const sig = o => JSON.stringify([o.kind || '', o.company || '', o.date || '', o.count_id || '', o.from_store || '', o.to_store || '', o.lines || [], Boolean(o.voided)]);
+  return sig(incoming || {}) !== sig(prior);
+}
+
 function canManageTrdReservationsSession(session) {
   if (!session) return false;
   if (session.build_ticket) return true;
@@ -8969,6 +8983,12 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       const rid = String(rawR.id || rawR.code || '').trim();
       if (!rid) continue;
       if (isServerOwnedCustomRow(bucket, rid)) { ignoredServerOwned++; continue; }
+      if (bLow === 'hsp_inv_moves' && !canDomTrdRes) {
+        const exInv = await env.DB.prepare('SELECT payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2').bind(bucket, rid).first();
+        if (isHspInvPrivilegedMutationEdge(bucket, rawR, exInv ? safeJsonParse(exInv.payload_json, null) : null)) {
+          return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.' }, 403);
+        }
+      }
       const gpsValidR = validateRecordGpsCoords(rawR);
       const r = gpsValidR ? normalizeIncomingSiteCoordAliases(rawR) : Object.assign({}, rawR);
       const co = canonicalizeCompanyName(r.company || r.fromCo || r.resort || r.entity || '');
@@ -9373,6 +9393,12 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     }
     if (CATALOG_MEDIA_DOM_BKTS_EDGE.has(bk.toLowerCase()) && !canDomCatMedia) {
       return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to purge catalog media records.' }, 403);
+    }
+    if (bk.toLowerCase() === 'hsp_inv_moves' && !canDomTrdRes) {
+      const exPurgeInv = await env.DB.prepare('SELECT payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2').bind(bk, rid).first();
+      if (exPurgeInv && isHspInvPrivilegedMutationEdge(bk, null, safeJsonParse(exPurgeInv.payload_json, null))) {
+        return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.' }, 403);
+      }
     }
     if (!canDomPartners && PARTNER_DOM_BKTS_EDGE.has(bk.toLowerCase())) {
       return jsonResponse({ ok: false, error: 'Books and Partner Splits permissions required to purge shareholder or partner records.' }, 403);
@@ -10739,6 +10765,13 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
           continue;
         }
         if (!pr && (!irCo || !canAccessCompany(session, irCo) || (irInd && !canAccessGeoIndustrySession(session, irInd)))) continue;
+        if (!canManageTrdRes && isHspInvPrivilegedMutationEdge(bk, ir, pr)) {
+          if (pr) {
+            outB.push(pr);
+            kept.add(rid);
+          }
+          continue;
+        }
         if (isTrdResRlsSync) {
           preserveTrdResDepositForNoBooks(ir, pr || null, canSyncRlsBooks);
         }
@@ -10751,6 +10784,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
         const prCo = String(pr.company || pr.fromCo || pr.resort || pr.entity || '').trim();
         const prInd = inferDomainIndustry(pr, bk);
         if (!prCo || !canAccessCompany(session, prCo) || (prInd && !canAccessGeoIndustrySession(session, prInd))) outB.push(pr);
+        else if (!canManageTrdRes && isHspInvPrivilegedMutationEdge(bk, null, pr)) outB.push(pr);
       }
       safeIcr[bk] = outB;
     }
@@ -12348,6 +12382,13 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           }
           continue;
         }
+        if (!canManageTrdRes && isHspInvPrivilegedMutationEdge(bk, ir, pr)) {
+          if (pr) {
+            outB.push(pr);
+            kept.add(rid);
+          }
+          continue;
+        }
         const isTrdImpSync = TRD_IMPORT_LANDED_BKTS_EDGE.has(bkLow);
         if (!canManageTrdLc && isTrdLandedAllocMutationEdge(bk, ir, pr)) {
           if (pr) {
@@ -12465,11 +12506,9 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         outB.push(mergedIr);
         kept.add(rid);
       }
-      if (!isFullSyncWriteSeat) {
-        for (const pr of pList) {
-          const rid = pr && String(pr.id || pr.code || '').trim();
-          if (rid && !kept.has(rid)) outB.push(pr);
-        }
+      for (const pr of pList) {
+        const rid = pr && String(pr.id || pr.code || '').trim();
+        if (rid && !kept.has(rid) && (!isFullSyncWriteSeat || (!canManageTrdRes && isHspInvPrivilegedMutationEdge(bk, null, pr)))) outB.push(pr);
       }
       safeIcr[bk] = outB;
     }

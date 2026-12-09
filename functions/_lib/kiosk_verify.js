@@ -842,7 +842,7 @@ const POS_MAX_STOCK_ITEMS = 800;
 const POS_STOCK_EVENT_KINDS = new Set(['waste', 'staff_meal', 'void_wasted']);
 const POS_MAX_STOCK_EVENTS_PER_REQUEST = 200;
 const POS_MAX_COUNTS_PER_REQUEST = 10;
-const POS_MAX_COUNT_LINES = 400;
+const POS_MAX_COUNT_LINES = 800;
 const POS_MAX_COUNT_PARTIALS = 20;
 
 // A stock quantity in the item's recipe unit (ml, g, each); 4 decimals, never negative.
@@ -1052,6 +1052,8 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
         // Folio settlements collected in the Command Center (Collect Folio); the season contract is untouched.
         folioSettledUsd: round2(folioSettledByMemId.get(mid.toUpperCase()) || 0),
         folioOpenUsd: round2(Math.max(0, (folioByMemId.get(mid.toUpperCase()) || 0) - (folioSettledByMemId.get(mid.toUpperCase()) || 0))),
+        // Collected more than the till still charges (a folio sale voided after a receipt): the member's credit.
+        folioCreditUsd: round2(Math.max(0, (folioSettledByMemId.get(mid.toUpperCase()) || 0) - (folioByMemId.get(mid.toUpperCase()) || 0))),
       });
     }
   }
@@ -2044,7 +2046,32 @@ function posStockMods(mods, lineQty) {
   return out;
 }
 
+// Two tills can re-total the same day at once: one could read the day's sales, the other insert and re-total,
+// and the first then overwrite the rows with its older total. Same guard as recomputeVenueRevenue: re-total
+// until the day's sales and stock events did not change underneath, and fail (the till resends) if they never settle.
 async function mirrorPosStockDepletion(db, siteKey, day, nowIso) {
+  if (!posCompanyOf(siteKey) || !/^\d{4}-\d{2}-\d{2}$/.test(String(day || ''))) return 0;
+  const fingerprint = async () => {
+    const a = await db.prepare(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(voided), 0) AS v, COALESCE(SUM(rev), 0) AS r, COALESCE(MAX(updated_at), '') AS u
+       FROM kiosk_pos_sales WHERE site_key = ?1 AND day = ?2`
+    ).bind(siteKey, day).first();
+    const b = await db.prepare(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(voided), 0) AS v, COALESCE(SUM(rev), 0) AS r, COALESCE(MAX(updated_at), '') AS u
+       FROM kiosk_pos_stock_events WHERE site_key = ?1 AND day = ?2`
+    ).bind(siteKey, day).first();
+    return JSON.stringify([a || {}, b || {}]);
+  };
+  let changed = 0;
+  for (let pass = 0; pass < 4; pass++) {
+    const before = await fingerprint();
+    changed += await mirrorPosStockDepletionOnce(db, siteKey, day, nowIso);
+    if ((await fingerprint()) === before) return changed;
+  }
+  throw new Error('outlet stock depletion did not settle');
+}
+
+async function mirrorPosStockDepletionOnce(db, siteKey, day, nowIso) {
   const company = posCompanyOf(siteKey);
   if (!company || !/^\d{4}-\d{2}-\d{2}$/.test(String(day || ''))) return 0;
   const byOutlet = new Map();
@@ -2256,7 +2283,7 @@ function validatePosStockCount(c, siteKey, maxDay, minDay) {
   for (const ln of c.lines) {
     if (!ln || typeof ln !== 'object') return { ok: false, id, reason: 'bad-lines' };
     const sku = asciiPosText(ln.sku, 40);
-    const full = posNum(ln.full === undefined ? 0 : ln.full, 0, 1e6);
+    const full = posNum(ln.full == null ? 0 : ln.full, 0, 1e6);
     if (!sku || full === null) return { ok: false, id, reason: 'bad-lines' };
     const parts = ln.partials === undefined ? [] : ln.partials;
     if (!Array.isArray(parts) || parts.length > POS_MAX_COUNT_PARTIALS) return { ok: false, id, reason: 'bad-partials' };
@@ -2278,6 +2305,8 @@ function validatePosStockCount(c, siteKey, maxDay, minDay) {
     id,
     day,
     store: asciiPosText(c.store || '', 60) || POS_MAIN_STORE,
+    // Before service (open): compared with the books at the start of the day; after close: at its end.
+    point: c.point === 'open' ? 'open' : 'close',
     countedBy: asciiPosText(c.countedBy || c.userName || '', 80),
     ts: String(c.ts || '').slice(0, 40),
     lines
@@ -2323,6 +2352,7 @@ async function handlePosStockCount(env, body, siteKey, nowIso) {
       date: v.day,
       company,
       store: v.store,
+      count_point: v.point,
       counted_by: v.countedBy,
       lines: v.lines,
       line_count: v.lines.length,
