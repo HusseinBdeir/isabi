@@ -2219,6 +2219,25 @@ def push_guard_tools_only(info: dict, top: Path, stdin_text: str, *, env: dict |
     return bool(found), found
 
 
+def push_guard_verdict(lock_sha: str, info: dict, top: Path, local_sha: str, remote_sha: str, *,
+                       env: dict | None = None) -> tuple[str, str]:
+    """The guard's own answer, for a tool that asks before it pushes (release_batch.py's tools lane): may `local_sha`
+    go to main, which holds `remote_sha`, from the checkout `top`, with the release lock as just read (`lock_sha`,
+    `info`)? Returns (verdict, why):
+      "free"     nobody holds the lock, or it has expired: the hook lets any push through
+      "holder"   `top` is the holder's own worktree, the isabi-app next to it, or the push carries the lock's id
+      "carried"  a batch is led and carries exactly such commits (push_guard_tools_only)
+      "held"     the hook would refuse this push; `why` says what the tools rule found, when it applies at all
+    Reads only, never raises. The hook still judges the push itself: this is the same question, asked one step early."""
+    if not lock_sha or not info or is_expired(info):
+        return "free", ""
+    ok, why = push_guard_decision(info, top, env=env)
+    if ok:
+        return "holder", why
+    ok, why = push_guard_tools_only(info, top, f"HEAD {local_sha} refs/heads/main {remote_sha}\n", env=env)
+    return ("carried" if ok else "held"), why
+
+
 def _push_guard_refusal(info: dict, tools_why: str = "", *, repo_kind: str = "site") -> str:
     lines = [
         f"isabi push guard: not pushing to main. The release lock is {describe(info)}.",
