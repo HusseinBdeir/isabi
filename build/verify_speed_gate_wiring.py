@@ -276,7 +276,8 @@ try:
                 p_err.getvalue().strip()[-160:],
             )
 
-            # Tier concurrency caps: light_browser <= min(2, jobs) and slot <= browser_lanes(jobs)
+            # Tier concurrency caps: light_browser scales 4 (>=7.5 GiB) / 3 (4.5..<7.5 GiB) for leader,
+            # 2 for non-leader when leader idle, 1 when leader active / quiet / <4.5 GiB RAM; slot <= browser_lanes(jobs).
             seen_workers = []
             real_tpe = sa.concurrent.futures.ThreadPoolExecutor
 
@@ -292,12 +293,17 @@ try:
             saved_quiet = os.environ.get(sa.BL.QUIET_HOST_ENV)
             saved_ram = os.environ.get(sa.BL.FREE_RAM_MB_ENV)
             saved_prio = os.environ.get("ISABI_BROWSER_SLOT_PRIORITY")
+            saved_ldr_act = os.environ.get(sa.BL.LEADER_ACTIVE_ENV)
+            saved_light_max = os.environ.get(sa.BL.LIGHT_SUITES_MAX_ENV)
             os.environ[sa.BL.BATTERY_ENV] = "0"
             os.environ[sa.BL.QUIET_HOST_ENV] = "0"
             os.environ[sa.BL.FREE_RAM_MB_ENV] = "16384"
+            os.environ.pop(sa.BL.LEADER_ACTIVE_ENV, None)
+            os.environ.pop(sa.BL.LIGHT_SUITES_MAX_ENV, None)
             sa.RELEASE_GATES[:] = [
                 ("isabi-app", "build/t_unit.py", "python"),
                 ("isabi-app", "build/t_unit.py", "python"),
+                ("isabi-app", "build/t_light.mjs", "node"),
                 ("isabi-app", "build/t_light.mjs", "node"),
                 ("isabi-app", "build/t_light.mjs", "node"),
                 ("isabi-app", "build/t_light.mjs", "node"),
@@ -310,19 +316,34 @@ try:
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
                     sa.run_release_gates()
+                leader_16g_workers = list(seen_workers)
+                os.environ[sa.BL.FREE_RAM_MB_ENV] = "5600"
+                seen_workers.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sa.run_release_gates()
+                leader_5g_workers = list(seen_workers)
+                os.environ[sa.BL.FREE_RAM_MB_ENV] = "16384"
                 os.environ[sa.BL.BROWSER_LANES_ENV] = "1"
-                seen_serial = list(seen_workers)
                 seen_workers.clear()
                 with contextlib.redirect_stdout(io.StringIO()):
                     sa.run_release_gates()
                 lanes_1_workers = list(seen_workers)
                 os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
                 os.environ["ISABI_BROWSER_SLOT_PRIORITY"] = "off"
+                os.environ[sa.BL.LEADER_ACTIVE_ENV] = "0"
+                os.environ[sa.BL.FREE_RAM_MB_ENV] = "5600"
                 seen_workers.clear()
                 with contextlib.redirect_stdout(io.StringIO()):
                     sa.run_release_gates()
-                non_leader_workers = list(seen_workers)
+                non_leader_idle_workers = list(seen_workers)
+                os.environ[sa.BL.LEADER_ACTIVE_ENV] = "1"
+                os.environ[sa.BL.FREE_RAM_MB_ENV] = "16384"
+                seen_workers.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sa.run_release_gates()
+                non_leader_active_workers = list(seen_workers)
                 os.environ.pop("ISABI_BROWSER_SLOT_PRIORITY", None)
+                os.environ.pop(sa.BL.LEADER_ACTIVE_ENV, None)
                 os.environ[sa.BL.QUIET_HOST_ENV] = "1"
                 seen_workers.clear()
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -339,6 +360,14 @@ try:
                     os.environ.pop("ISABI_BROWSER_SLOT_PRIORITY", None)
                 else:
                     os.environ["ISABI_BROWSER_SLOT_PRIORITY"] = saved_prio
+                if saved_ldr_act is None:
+                    os.environ.pop(sa.BL.LEADER_ACTIVE_ENV, None)
+                else:
+                    os.environ[sa.BL.LEADER_ACTIVE_ENV] = saved_ldr_act
+                if saved_light_max is None:
+                    os.environ.pop(sa.BL.LIGHT_SUITES_MAX_ENV, None)
+                else:
+                    os.environ[sa.BL.LIGHT_SUITES_MAX_ENV] = saved_light_max
                 sa.concurrent.futures.ThreadPoolExecutor = real_tpe
                 if saved_lanes is None:
                     os.environ.pop(sa.BL.BROWSER_LANES_ENV, None)
@@ -362,18 +391,22 @@ try:
                     os.environ[sa.BL.FREE_RAM_MB_ENV] = saved_ram
             light_envs = [e for c, e in seen_envs if any("t_light" in str(a) for a in c)]
             check(
-                seen_serial == [2, 2, 2]
-                and lanes_1_workers == [2, 2]
-                and non_leader_workers == [2]
+                leader_16g_workers == [2, 4, 2]
+                and leader_5g_workers == [2, 3, 2]
+                and lanes_1_workers == [2, 4]
+                and non_leader_idle_workers == [2, 2, 2]
+                and non_leader_active_workers == [2]
                 and quiet_workers == [2]
                 and low_ram_workers == [2]
                 and bool(light_envs)
                 and light_envs[0].get("ISABI_LIGHT_SUITES_WAIT_MS") == "320000",
-                "7 ThreadPoolExecutor caps unit/light/slot at 2, serializes non-leader/quiet/<8GB RAM light+slot to 1, and bounds light wait < gate timeout",
+                "7 ThreadPoolExecutor scales leader light 4/3, non-leader 2/1 by leader-active, serializes quiet/<4.5 GiB RAM to 1, and bounds light wait < gate timeout",
                 repr({
-                    "default": seen_serial,
+                    "leader_16g": leader_16g_workers,
+                    "leader_5g": leader_5g_workers,
                     "lanes_1": lanes_1_workers,
-                    "non_leader": non_leader_workers,
+                    "non_leader_idle": non_leader_idle_workers,
+                    "non_leader_active": non_leader_active_workers,
                     "quiet": quiet_workers,
                     "low_ram": low_ram_workers,
                     "light_wait": light_envs[0].get("ISABI_LIGHT_SUITES_WAIT_MS") if light_envs else None,

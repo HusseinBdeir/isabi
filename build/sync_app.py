@@ -1220,15 +1220,6 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         print("WARN: release gates skipped (--skip-release-gates / ISABI_SKIP_RELEASE_GATES=1)")
         return
     real_subproc = subprocess.run is _ORIG_SUBPROCESS_RUN
-    on_battery = BL.is_on_battery_power(probe_os=real_subproc) if (
-        real_subproc or os.environ.get(BL.BATTERY_ENV)
-    ) else False
-    quiet_host = BL.is_quiet_host_active(probe_disk=real_subproc) if (
-        real_subproc or os.environ.get(BL.QUIET_HOST_ENV)
-    ) else False
-    free_ram_mb = BL.probe_free_ram_mb(probe_os=real_subproc) if (
-        real_subproc or os.environ.get(BL.FREE_RAM_MB_ENV)
-    ) else None
     _prio_env = os.environ.get("ISABI_BROWSER_SLOT_PRIORITY", "").strip().lower()
     if _prio_env in ("off", "0", "false", "no"):
         is_leader_sync = False
@@ -1236,17 +1227,43 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         is_leader_sync = True
     else:
         is_leader_sync = not real_subproc
-    gate_extra = {"ISABI_SYNC_IN_PROGRESS": "1"} if sync_in_progress else {}
-    if on_battery and not os.environ.get(BL.BATTERY_ENV):
-        gate_extra[BL.BATTERY_ENV] = "1"
-    if quiet_host and not os.environ.get(BL.QUIET_HOST_ENV):
-        gate_extra[BL.QUIET_HOST_ENV] = "1"
-    gate_extra_arg: dict[str, str] | None = gate_extra or None
+
+    def _sample_host_concurrency() -> tuple[bool, bool, int | None, bool]:
+        bat = BL.is_on_battery_power(probe_os=real_subproc) if (
+            real_subproc or os.environ.get(BL.BATTERY_ENV)
+        ) else False
+        qh = BL.is_quiet_host_active(probe_disk=real_subproc) if (
+            real_subproc or os.environ.get(BL.QUIET_HOST_ENV)
+        ) else False
+        ram = BL.probe_free_ram_mb(probe_os=real_subproc) if (
+            real_subproc or os.environ.get(BL.FREE_RAM_MB_ENV)
+        ) else None
+        other_ldr = (
+            False
+            if is_leader_sync
+            else (
+                BL.is_leader_active_on_host(probe_disk=real_subproc)
+                if (real_subproc or os.environ.get(BL.LEADER_ACTIVE_ENV))
+                else False
+            )
+        )
+        return bat, qh, ram, other_ldr
+
     timeout_s = gate_timeout_s()
-    light_extra = dict(gate_extra)
-    if not os.environ.get("ISABI_LIGHT_SUITES_WAIT_MS"):
-        light_extra["ISABI_LIGHT_SUITES_WAIT_MS"] = str(max(120, min(1200, int((timeout_s - 120) / 1.5))) * 1000)
-    light_extra_arg: dict[str, str] | None = light_extra or None
+
+    def _tier_env_extra(bat: bool, qh: bool, *, is_light: bool = False) -> dict[str, str] | None:
+        extra = {"ISABI_SYNC_IN_PROGRESS": "1"} if sync_in_progress else {}
+        if bat and not os.environ.get(BL.BATTERY_ENV):
+            extra[BL.BATTERY_ENV] = "1"
+        if qh and not os.environ.get(BL.QUIET_HOST_ENV):
+            extra[BL.QUIET_HOST_ENV] = "1"
+        if is_light and not os.environ.get("ISABI_LIGHT_SUITES_WAIT_MS"):
+            extra["ISABI_LIGHT_SUITES_WAIT_MS"] = str(max(120, min(1200, int((timeout_s - 120) / 1.5))) * 1000)
+        return extra or None
+
+    on_battery, quiet_host, free_ram_mb, other_leader_active = _sample_host_concurrency()
+    gate_extra_arg: dict[str, str] | None = _tier_env_extra(on_battery, quiet_host, is_light=False)
+    light_extra_arg: dict[str, str] | None = _tier_env_extra(on_battery, quiet_host, is_light=True)
     jobs = sync_gate_jobs()
     hints = load_gate_timing_hints()
     observed_pass: dict[str, float] = {}
@@ -1429,24 +1446,36 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
 
     try:
         run_tier("unit", tiers["unit"], jobs)
-        low_ram = free_ram_mb is not None and free_ram_mb < BL.MIN_DUAL_LANE_FREE_RAM_MB
-        light_workers = 1 if (on_battery or quiet_host or not is_leader_sync or low_ram) else min(2, jobs)
-        run_tier("light_browser", tiers["light_browser"], light_workers)
+        on_battery, quiet_host, free_ram_mb, other_leader_active = _sample_host_concurrency()
+        light_workers = BL.light_browser_workers(
+            jobs,
+            on_battery=on_battery,
+            quiet_host=quiet_host,
+            leader=is_leader_sync,
+            leader_active=other_leader_active,
+            free_ram_mb=free_ram_mb,
+            probe_os=False,
+        )
+        run_tier("light_browser", tiers["light_browser"], light_workers,
+                 extra_env_override=_tier_env_extra(on_battery, quiet_host, is_light=True))
+        on_battery, quiet_host, free_ram_mb, other_leader_active = _sample_host_concurrency()
         slot_workers = BL.browser_lanes(
             jobs,
             on_battery=on_battery,
             quiet_host=quiet_host,
             leader=is_leader_sync,
+            leader_active=other_leader_active,
             free_ram_mb=free_ram_mb,
             probe_os=False,
         )
-        run_tier("slot", tiers["slot"], slot_workers, use_browser_lanes=True)
+        run_tier("slot", tiers["slot"], slot_workers, use_browser_lanes=True,
+                 extra_env_override=_tier_env_extra(on_battery, quiet_host, is_light=False))
         if quarantine_items:
             q_ids = [f"{r}/{p}" for r, p, *_ in quarantine_items]
             print(f"QUARANTINE: running {len(quarantine_items)} unsteady gate(s) serially in isolation (7d telemetry): {', '.join(q_ids)}", flush=True)
             if telemetry is not None:
                 telemetry["quarantinedGates"] = q_ids
-            q_extra = dict(light_extra)
+            q_extra = dict(_tier_env_extra(on_battery, quiet_host, is_light=True) or {})
             q_extra["ISABI_QUARANTINE_GATE"] = "1"
             if not (os.environ.get("ISABI_TIMEOUT_SCALE") or "").strip():
                 q_extra["ISABI_TIMEOUT_SCALE"] = "2"

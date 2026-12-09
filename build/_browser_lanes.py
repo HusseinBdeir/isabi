@@ -28,9 +28,23 @@ QUIET_HOST_ENV = "ISABI_QUIET_HOST"
 QUIET_HOST_FILE_ENV = "ISABI_QUIET_HOST_FILE"
 FREE_RAM_MB_ENV = "ISABI_FREE_RAM_MB"
 POWER_CACHE_ENV = "ISABI_POWER_CACHE_FILE"
+LEADER_ACTIVE_ENV = "ISABI_LEADER_ACTIVE"
+LEADER_SYNC_MARK_ENV = "ISABI_LEADER_SYNC_MARK_FILE"
+LEADER_SYNC_THROTTLE_ENV = "ISABI_LEADER_SYNC_THROTTLE"
+LIGHT_SUITES_MAX_ENV = "ISABI_LIGHT_SUITES_MAX"
 DEFAULT_BROWSER_LANES = 2
 MAX_BROWSER_LANES = 2
-MIN_DUAL_LANE_FREE_RAM_MB = 8192
+MIN_DUAL_LANE_FREE_RAM_MB = 4608
+MIN_QUAD_LIGHT_FREE_RAM_MB = 7680
+DEFAULT_LEADER_LIGHT_WORKERS = 3
+QUAD_LEADER_LIGHT_WORKERS = 4
+DEFAULT_NON_LEADER_LIGHT_WORKERS = 2
+MAX_LIGHT_BROWSER_WORKERS = 4
+LEADER_SYNC_STALE_S = 45.0
+LEADER_SYNC_MAX_HORIZON_MS = 120 * 60 * 1000
+LEADER_MARK_STALE_S = 30.0
+LEADER_LINGER_MAX_MS = 10 * 60 * 1000
+HEAVY_SLOT_STALE_S = 180.0
 DEFAULT_HOLDER_WAIT_MS = 45 * 60 * 1000
 BATTERY_CACHE_TTL_S = 15.0
 QUIET_CACHE_TTL_S = 5.0
@@ -38,6 +52,7 @@ RAM_CACHE_TTL_S = 10.0
 
 _battery_cache: dict[str, object] = {"file": "", "at": 0.0, "val": False}
 _quiet_cache: dict[str, object] = {"file": "", "at": 0.0, "val": False}
+_leader_active_cache: dict[str, object] = {"key": "", "at": 0.0, "val": False}
 _ram_cache: dict[str, object] = {"at": 0.0, "val": None}
 
 
@@ -64,6 +79,32 @@ class _MemoryStatusEx(ctypes.Structure):
         ("ullAvailVirtual", ctypes.c_uint64),
         ("ullAvailExtendedVirtual", ctypes.c_uint64),
     ]
+
+
+def resolve_browser_slot_path(env: Mapping[str, str] | None = None, custom_path: str = "") -> Path:
+    if custom_path and str(custom_path).strip():
+        return Path(str(custom_path).strip()).expanduser().resolve()
+    src = env if env is not None else os.environ
+    from_env = str(src.get("ISABI_BROWSER_SLOT_FILE") or "").strip()
+    if from_env:
+        return Path(from_env).expanduser().resolve()
+    return Path.home() / ".theo" / "isabi-browser-suite.lock"
+
+
+def resolve_leader_sync_mark_path(
+    env: Mapping[str, str] | None = None,
+    *,
+    lock_file: str | os.PathLike | None = None,
+    custom_path: str = "",
+) -> Path:
+    if custom_path and str(custom_path).strip():
+        return Path(str(custom_path).strip()).expanduser().resolve()
+    src = env if env is not None else os.environ
+    from_env = str(src.get(LEADER_SYNC_MARK_ENV) or "").strip()
+    if from_env:
+        return Path(from_env).expanduser().resolve()
+    base_lock = resolve_browser_slot_path(src, custom_path=str(lock_file) if lock_file else "")
+    return Path(f"{base_lock}.leader-sync")
 
 
 def resolve_power_cache_path(env: Mapping[str, str] | None = None, custom_path: str = "") -> Path:
@@ -316,6 +357,105 @@ def is_slot_bypassed(env: Mapping[str, str] | None = None) -> bool:
     return raw in ("off", "0", "false")
 
 
+def _read_json_dict(path_obj: Path) -> tuple[os.stat_result | None, dict | None]:
+    try:
+        st = path_obj.stat()
+        raw = path_obj.read_text(encoding="utf-8")
+        doc = json.loads(raw) if raw.strip() else None
+        return st, (doc if isinstance(doc, dict) else None)
+    except (OSError, ValueError, TypeError):
+        return None, None
+
+
+def is_leader_active_on_host(
+    env: Mapping[str, str] | None = None,
+    *,
+    probe_disk: bool | None = None,
+    lock_file: str | os.PathLike | None = None,
+) -> bool:
+    """True when ISABI_LEADER_ACTIVE is truthy or a live leader mark exists beside the browser slot."""
+    src = env if env is not None else os.environ
+    raw = str(src.get(LEADER_ACTIVE_ENV) or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raw_throttle = str(src.get(LEADER_SYNC_THROTTLE_ENV) or "").strip().lower()
+    if raw_throttle in ("0", "false", "no", "off"):
+        return False
+    if probe_disk is False:
+        return False
+    if env is not None and probe_disk is None:
+        return False
+
+    base_lock = resolve_browser_slot_path(src, custom_path=str(lock_file) if lock_file else "")
+    sync_mark = resolve_leader_sync_mark_path(src, lock_file=base_lock)
+    cache_key = f"{base_lock}|{sync_mark}"
+    now_mono = time.monotonic()
+    if _leader_active_cache.get("key") == cache_key:
+        cached_at = float(_leader_active_cache.get("at") or 0.0)
+        if cached_at > 0.0 and now_mono - cached_at < QUIET_CACHE_TTL_S:
+            return bool(_leader_active_cache.get("val"))
+
+    now_s = time.time()
+    now_ms = int(now_s * 1000)
+    val = False
+
+    st_sync, doc_sync = _read_json_dict(sync_mark)
+    if st_sync is not None and doc_sync is not None:
+        try:
+            pid = doc_sync.get("pid")
+            until_ms = float(doc_sync.get("untilMs") or 0)
+            beat_s = max(float(st_sync.st_mtime), float(doc_sync.get("atMs") or 0) / 1000.0)
+            if (
+                isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                and (now_s - beat_s) <= LEADER_SYNC_STALE_S
+                and now_ms < until_ms <= now_ms + LEADER_SYNC_MAX_HORIZON_MS
+                and _is_pid_alive(pid)
+            ):
+                val = True
+        except (ValueError, TypeError):
+            pass
+
+    if not val:
+        st_ldr, doc_ldr = _read_json_dict(Path(f"{base_lock}.leader"))
+        if st_ldr is not None and doc_ldr is not None and isinstance(doc_ldr.get("token"), str) and doc_ldr.get("token"):
+            try:
+                if doc_ldr.get("kind") == "reserved":
+                    until_ms = float(doc_ldr.get("untilMs") or 0)
+                    if now_ms < until_ms <= now_ms + LEADER_LINGER_MAX_MS:
+                        val = True
+                else:
+                    pid = doc_ldr.get("pid")
+                    beat_s = max(float(st_ldr.st_mtime), float(doc_ldr.get("atMs") or 0) / 1000.0)
+                    if (
+                        isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                        and (now_s - beat_s) <= LEADER_MARK_STALE_S
+                        and _is_pid_alive(pid)
+                    ):
+                        val = True
+            except (ValueError, TypeError):
+                pass
+
+    if not val:
+        st_slot, doc_slot = _read_json_dict(base_lock)
+        if st_slot is not None and doc_slot is not None and doc_slot.get("leader") is True:
+            try:
+                pid = doc_slot.get("pid")
+                beat_s = max(float(st_slot.st_mtime), float(doc_slot.get("heartbeatMs") or 0) / 1000.0)
+                if (
+                    isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                    and (now_s - beat_s) <= HEAVY_SLOT_STALE_S
+                    and _is_pid_alive(pid)
+                ):
+                    val = True
+            except (ValueError, TypeError):
+                pass
+
+    _leader_active_cache.update({"key": cache_key, "at": now_mono, "val": val})
+    return val
+
+
 def browser_lanes(
     max_jobs: int | None = None,
     env: Mapping[str, str] | None = None,
@@ -323,27 +463,74 @@ def browser_lanes(
     on_battery: bool | None = None,
     quiet_host: bool | None = None,
     leader: bool = True,
+    leader_active: bool | None = None,
     free_ram_mb: int | None = None,
     probe_os: bool | None = None,
 ) -> int:
-    """Effective browser-lane count (1 for non-leader preflight or battery/quiet/<8GB RAM; 2 for leader when clear; ISABI_BROWSER_LANES overrides)."""
+    """Effective heavy browser-lane count (1 on battery/quiet/<4.5 GiB RAM or non-leader while a leader is active; 2 otherwise; ISABI_BROWSER_LANES overrides)."""
     src = env if env is not None else os.environ
     raw = str(src.get(BROWSER_LANES_ENV) or "").strip().lower()
     if raw in ("1", "0", "off", "false", "no", "serial"):
         lanes = 1
     elif raw.isdigit() and int(raw) >= 1:
         lanes = min(int(raw), MAX_BROWSER_LANES)
-    elif not leader:
-        lanes = 1
     else:
         bat = is_on_battery_power(env, probe_os=probe_os) if on_battery is None else bool(on_battery)
         qh = is_quiet_host_active(env, probe_disk=probe_os) if quiet_host is None else bool(quiet_host)
         avail_mb = probe_free_ram_mb(env, probe_os=probe_os) if free_ram_mb is None else free_ram_mb
         low_ram = avail_mb is not None and avail_mb < MIN_DUAL_LANE_FREE_RAM_MB
-        lanes = 1 if (bat or qh or low_ram) else DEFAULT_BROWSER_LANES
+        other_leader = False
+        if not leader:
+            other_leader = (
+                is_leader_active_on_host(env, probe_disk=probe_os)
+                if leader_active is None
+                else bool(leader_active)
+            )
+        lanes = 1 if (bat or qh or low_ram or other_leader) else DEFAULT_BROWSER_LANES
     if max_jobs is not None:
         lanes = min(lanes, max(1, int(max_jobs)))
     return lanes
+
+
+def light_browser_workers(
+    max_jobs: int | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    on_battery: bool | None = None,
+    quiet_host: bool | None = None,
+    leader: bool = True,
+    leader_active: bool | None = None,
+    free_ram_mb: int | None = None,
+    probe_os: bool | None = None,
+) -> int:
+    """Effective light_browser worker count (4 for leader >=7.5 GiB/unprobed, 3 for leader >=4.5 GiB, 2 for non-leader when leader idle, 1 on battery/quiet/<4.5 GiB/active leader)."""
+    src = env if env is not None else os.environ
+    raw_light = str(src.get(LIGHT_SUITES_MAX_ENV) or "").strip().lower()
+    if raw_light.isdigit() and int(raw_light) >= 1:
+        workers = min(int(raw_light), MAX_LIGHT_BROWSER_WORKERS)
+    else:
+        bat = is_on_battery_power(env, probe_os=probe_os) if on_battery is None else bool(on_battery)
+        qh = is_quiet_host_active(env, probe_disk=probe_os) if quiet_host is None else bool(quiet_host)
+        avail_mb = probe_free_ram_mb(env, probe_os=probe_os) if free_ram_mb is None else free_ram_mb
+        low_ram = avail_mb is not None and avail_mb < MIN_DUAL_LANE_FREE_RAM_MB
+        if bat or qh or low_ram:
+            workers = 1
+        elif leader:
+            workers = (
+                QUAD_LEADER_LIGHT_WORKERS
+                if (avail_mb is None or avail_mb >= MIN_QUAD_LIGHT_FREE_RAM_MB)
+                else DEFAULT_LEADER_LIGHT_WORKERS
+            )
+        else:
+            other_leader = (
+                is_leader_active_on_host(env, probe_disk=probe_os)
+                if leader_active is None
+                else bool(leader_active)
+            )
+            workers = 1 if other_leader else DEFAULT_NON_LEADER_LIGHT_WORKERS
+    if max_jobs is not None:
+        workers = min(workers, max(1, int(max_jobs)))
+    return workers
 
 
 def find_node_runtime(base_env: Mapping[str, str] | None = None) -> tuple[str, dict[str, str]] | None:
