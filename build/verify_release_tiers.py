@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -506,6 +507,124 @@ def main() -> int:
     check({"foo-bar", "is-x"} <= hk["classes"] and "data-row-id" in hk["data"] and "myId" in hk["ids"]
           and "pre-" in hk["classPrefixes"] and "tip" in hk["classSubstrings"] and ASO.is_hook_class("big-tipbox", hk),
           "4f hooks: selectors, classList, dataset, $() ids, run-time prefixes, [class*=] substrings")
+
+    # ---------------------------------------------------------------------------- 4b. Phase 3 tier plans & shadow mode
+    print("4b. Phase 3 release_tiers plan, shadow log, sync_app --dry, release_batch _lead_units")
+    import gate_manifest as GM
+    import release_tiers as RT
+    import sync_app as SA
+    import tier_shadow_report as TSR
+
+    m_doc = GM.load_gate_manifest()
+    known_sa = {f"{r}/{p}" for r, p, _ in SA.RELEASE_GATES} | {f"{r}/{p}" for r, p in SA.POST_SYNC_ONLY_GATES}
+    check(not (RT.COSMETIC_VISUAL_GATES - known_sa) and not (RT.ALWAYS_NARROW_UNIT_GATES - known_sa),
+          "4b.0 COSMETIC_VISUAL_GATES and ALWAYS_NARROW_UNIT_GATES contain only registered sync_app gates")
+    p_off = RT.compute_tier_plan(
+        {"footprint": fp_app(rep("Venue Revenue</div>", "Venue Takings</div>"))},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="off",
+    )
+    check(p_off["releaseTier"] == "shared" and p_off["runAll"] is True and p_off["mode"] == "off",
+          "4b.1 ISABI_TIERS=off computes unfiltered shared plan")
+
+    p_cos = RT.compute_tier_plan(
+        {"footprint": fp_app(rep("Venue Revenue</div>", "Venue Takings</div>"))},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="on",
+    )
+    check(p_cos["releaseTier"] == "cosmetic" and not p_cos["runAll"]
+          and p_cos["mainSuites"] == ["main:boot"]
+          and "isabi-app/build/verify_page_proportions.mjs" in p_cos["selectedGates"]
+          and "isabi-app/build/verify_mfg.mjs" not in p_cos["selectedGates"]
+          and p_cos["gateEnv"].get("ISABI_GATE_INDUSTRIES") == "hsp"
+          and "hsp_revenue" in p_cos["gateEnv"].get("ISABI_GATE_VIEWS", "")
+          and p_cos["owesPostSweep"] is True,
+          f"4b.2 Cosmetic tier selects visual + boot + targeted speed and owes post-sweep ({p_cos['selectedGates'][:4]})")
+
+    p_loc_hsp_all = RT.compute_tier_plan(
+        {"kind": "local", "localIndustry": "hsp", "industries": ["hsp"], "views": "all", "gates": [], "why": "hsp", "units": []},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="on",
+    )
+    p_loc_hsp_rev = RT.compute_tier_plan(
+        {"footprint": fp_app(rep("a + Number(r.ttc_usd || 0)", "a + Number(r.ttc_usd || 0) * 1"))},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="on",
+    )
+    check(p_loc_hsp_all["releaseTier"] == "local" and p_loc_hsp_all["localIndustry"] == "hsp"
+          and p_loc_hsp_all["mainSuites"] == ["main:desktop", "main:boot"]
+          and "isabi-app/build/verify_hsp_pos_phase1.mjs" in p_loc_hsp_all["selectedGates"]
+          and "isabi/build/verify_client_portal_edge.mjs" in p_loc_hsp_all["selectedGates"]
+          and p_loc_hsp_rev["mainSuites"] == ["main:desktop", "main:boot"]
+          and p_loc_hsp_rev["views"] == "all"
+          and "isabi-app/build/verify_official_books_phase_b.mjs" in p_loc_hsp_rev["selectedGates"],
+          "4b.3 One-industry sibling plan runs main:desktop + main:boot, local gates, and Client Portal on views=all")
+
+    p_loc_mfg = RT.compute_tier_plan(
+        {"footprint": {"kind": "local", "localIndustry": "mfg", "industries": ["mfg"], "views": ["daily_ops"], "gates": [], "why": "mfg", "units": []}},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="on",
+    )
+    check(p_loc_mfg["mainSuites"] == ["main:desktop", "main:mobile", "main:boot"]
+          and "isabi/build/verify_client_portal_edge.mjs" not in p_loc_mfg["selectedGates"]
+          and p_loc_mfg["speedMode"] == "fast-verify" and p_loc_mfg["speedTarget"] == "daily_ops@manufacturing-group",
+          "4b.4 One-industry mfg includes mobile; single-view drops all-view billing/client edge and uses fast-verify")
+
+    p_forbid = RT.compute_tier_plan(
+        {"footprint": fp_app(rep("Venue Revenue</div>", "Venue Takings</div>"))},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES,
+        mode="on", changed_paths=["isabi/migrations/0010_new.sql"],
+    )
+    check(p_forbid["releaseTier"] == "shared" and p_forbid["runAll"] is True,
+          "4b.5 Forbidden schema/migration path fails closed to Shared core")
+
+    p_multi = RT.compute_tier_plan(
+        {"footprint": {"kind": "local", "industries": ["hsp"], "views": "all", "localIndustry": "hsp", "gates": [], "why": "x",
+                       "units": [{"kind": "local", "industries": ["hsp"], "views": "all"}, {"kind": "propagation", "industries": "all", "views": ["expenses"]}]}},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, mode="on",
+    )
+    check(p_multi["releaseTier"] == "shared" and p_multi["runAll"] is True,
+          "4b.6 Local + wide non-cosmetic multi-unit footprint fails closed to Shared core")
+
+    # evaluate_shadow_miss: flake pass is NOT a miss; skipped real fail IS a miss; included fail is NOT a miss
+    check(RT.evaluate_shadow_miss(p_cos, failed_gate="isabi-app/build/verify_2027_horizon.mjs", retry_passed=True) == (False, None)
+          and RT.evaluate_shadow_miss(p_cos, failed_gate="isabi-app/build/verify_2027_horizon.mjs", retry_passed=False) == (True, "isabi-app/build/verify_2027_horizon.mjs")
+          and RT.evaluate_shadow_miss(p_cos, failed_gate="isabi-app/build/verify_page_proportions.mjs", retry_passed=False) == (False, None)
+          and RT.evaluate_shadow_miss(p_cos, failed_gate="isabi-app/build/verify_boot_saved_scope.mjs", retry_passed=False) == (False, None),
+          "4b.7 evaluate_shadow_miss counts non-flake misses only and credits main:boot")
+
+    # Shadow log + tier_shadow_report plain language
+    sh_tmp = Path(_TMP_CACHE) / "shadow_test.jsonl"
+    RT.append_shadow_record(p_cos, version="19.6.999", lock_id="lk1", holder="s1", release_scope="full", log_path=sh_tmp)
+    RT.append_shadow_record(p_cos, version="19.6.999", lock_id="lk2", holder="s1", release_scope="full",
+                            failed_gate="isabi-app/build/verify_2027_horizon.mjs", retry_passed=False, log_path=sh_tmp)
+    rep_sum = TSR.summarize_shadow_log(sh_tmp)
+    rep_txt = TSR.format_report(rep_sum)
+    check(rep_sum["totalRows"] == 2 and rep_sum["missCount"] == 1
+          and "\u2014" not in rep_txt and "\u2192" not in rep_txt and "Cosmetic" in rep_txt,
+          "4b.8 tier_shadow_report summarizes misses cleanly in plain language with zero em-dash/arrow")
+
+    # sync_app --dry --tier-plan & release_batch _lead_units behavior in off/shadow vs on
+    plan_json = Path(_TMP_CACHE) / "plan_cos.json"
+    plan_json.write_text(json.dumps(p_cos), encoding="utf-8")
+    sync_dry = subprocess.run([sys.executable, str(BUILD / "sync_app.py"), "--dry", "--tier-plan", str(plan_json)],
+                              capture_output=True, text=True, check=False)
+    check(sync_dry.returncode == 0 and f"TIER {p_cos['displayName']}" in sync_dry.stdout,
+          f"4b.9 sync_app.py --dry --tier-plan shows selected tier ({sync_dry.returncode})")
+
+    p3_app_dir = Path(os.environ.get("ISABI_APP_SRC") or (BUILD.parent.parent / "isabi-app"))
+    fake_batch = {"lockId": "lk-test", "holder": "s", "shell": "19.6.999", "entries": [],
+                  "scope": {"tier": "full", "gates": [], "footprint": fp_app(rep("Venue Revenue</div>", "Venue Takings</div>"))}}
+    old_mode = os.environ.get("ISABI_TIERS")
+    try:
+        os.environ["ISABI_TIERS"] = "shadow"
+        u_sh = RB._lead_units(BUILD.parent, p3_app_dir, fake_batch, scope=fake_batch["scope"])
+        os.environ["ISABI_TIERS"] = "on"
+        u_on = RB._lead_units(BUILD.parent, p3_app_dir, fake_batch, scope=fake_batch["scope"])
+    finally:
+        if old_mode is None:
+            os.environ.pop("ISABI_TIERS", None)
+        else:
+            os.environ["ISABI_TIERS"] = old_mode
+    check({u["key"] for u in u_sh if u["step"] == "main"} == {"main:desktop", "main:mobile", "main:boot"}
+          and {u["key"] for u in u_on if u["step"] == "main"} == {"main:boot"}
+          and any(u["key"] == "sync" and u.get("tier_plan") for u in u_on),
+          "4b.10 release_batch _lead_units runs full main suite in shadow and cosmetic boot+plan in on")
 
     # ---------------------------------------------------------------------------- 5. the real js/app.js
     print("5. real isabi-app js/app.js and css/app.css")

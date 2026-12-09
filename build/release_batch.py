@@ -174,7 +174,9 @@ import _gate_clock as GC  # noqa: E402
 import release_lock as RL  # noqa: E402
 import release_scope as RS  # noqa: E402
 import gates_set_aside as GSA  # noqa: E402  (the few gates that may wait while they fail on unchanged main)
+import gate_manifest as GM  # noqa: E402
 import _wsl_fast as WF  # noqa: E402  (THEO-Linux WSL2 runner for merge/normalise loops)
+import release_tiers as RT  # noqa: E402
 import shell_versions as SV  # noqa: E402  (MAJOR.MINOR.PATCH by the kind of change; releases counted in shipped versions)
 
 classify_release_scope = RS.classify_release_scope
@@ -5160,7 +5162,9 @@ def done(cwd: Path = ISABI_ROOT, *, quiet: bool = False) -> dict:
     # idle and writes the outcome into this field (running, ok, slow); the sidebars show it beside "Live".
     speed_check = {"state": "pending"} if shell else None
     scope_tier = str((batch.get("scope") or {}).get("tier") or "full")
-    post_sweep_doc = {"state": "pending"} if scope_tier == "scoped" else None
+    done_tier_plan = _compute_tier_plan(cwd, batch, batch.get("scope")) if RS.tiers_mode() != "off" else None
+    owes_tier_sweep = bool(RS.tiers_mode() == "on" and isinstance(done_tier_plan, dict) and done_tier_plan.get("owesPostSweep"))
+    post_sweep_doc = {"state": "pending"} if (scope_tier == "scoped" or owes_tier_sweep) else None
     for eid in ids:
         fields = {"state": "shipped", "shippedVersion": shell, "shippedAt": RL._iso(RL._now()),
                   "shippedBy": batch["holder"], "batch": None, "leftOutLockId": None,
@@ -6482,6 +6486,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             level = "full" if (full or not shell) else "suites"
             want = ("static", "gates", "main", "sync") if level == "full" else ("static", "gates", "main")
         units = [u for u in _lead_units(wt_site, wt_app, batch, scope=batch["scope"]) if u["step"] in want]
+        pf_tier_plan = _compute_tier_plan(wt_site, batch, batch["scope"], force_full=full) if RS.tiers_mode() != "off" else None
         bf_unit = _browser_free_unit(wt_site, wt_app)
         if bf_unit is not None:   # the last static check: seconds-fast ones answer first
             units.insert(max((n + 1 for n, u in enumerate(units) if u["step"] == "static"), default=0), bf_unit)
@@ -6513,6 +6518,10 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             f"{('v' + shell) if shell else '(no shell change)'}: {len(units)} steps ({level}); logs in {logs}")
         if is_scoped:
             say(f"[preflight] scope: scoped fast-track ({scope.get('reason')})")
+        if pf_tier_plan is not None:
+            pf_sel = len(pf_tier_plan.get("selectedGates") or ())
+            pf_tot = pf_sel + len(pf_tier_plan.get("skippedGates") or ())
+            say(f"[preflight] tier ({pf_tier_plan.get('mode', 'shadow')}): {pf_tier_plan.get('displayName')} ({pf_sel}/{pf_tot} gates)")
         idx = 0
         ran: list[str] = []
         bat_reruns: dict[str, int] = {}
@@ -6628,6 +6637,12 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                     say(f"[preflight] FAIL {bu['label']} (exit {brc}; {bsecs:.0f}s)  log: {blog}")
                     for ln in tail:
                         say("   | " + ln[:230])
+                    if pf_tier_plan is not None:
+                        bfg, _bfg_ret, bfg_to = _unit_failed_gate(bu, log=blog, tries=int(bad.get("tries") or 1))
+                        RT.append_shadow_record(pf_tier_plan, version=shell, lock_id=batch["lockId"], holder=holder,
+                                                release_scope=str(batch["scope"].get("tier") or "full"),
+                                                failed_gate=bfg or bu["key"], retry_passed=False,
+                                                timed_out=bool(bfg_to or brc == -9), source="preflight")
                     return "FAILED", (f"{bu['label']} failed (exit {brc}) on main plus this change alone: the change does not get its "
                                       f"ticket. Log: {blog}. If the same check fails on plain main too, that is main's to fix "
                                       "first; say so to the owner rather than joining with --no-ticket.")
@@ -6650,10 +6665,15 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 bf_out = logs / f"{tag}-{i:02d}-browser-free-passes.json"
                 bf_out.unlink(missing_ok=True)
                 unit_env = {**env, GATE_PASSES_OUT_ENV: str(bf_out)}
+            run_unit = unit
             if key == "sync":   # what sync_app.py notes beside its timings: a gate it left out (set aside) among them
                 notes_file = logs / f"{tag}-{i:02d}-sync-telemetry.json"
                 notes_file.unlink(missing_ok=True)
                 unit_env = {**env, SYNC_TELEMETRY_ENV: str(notes_file)}
+                if unit.get("tier_plan") and _sync_takes_tier_plan(wt_site):
+                    tp_file = logs / f"{tag}-{i:02d}-tier-plan.json"
+                    _write_json_atomic(tp_file, unit["tier_plan"])
+                    run_unit = {**unit, "argv": [*unit["argv"], "--tier-plan", str(tp_file)]}
                 # The browser-free gates passed on these same trees: not run again. The trees are read once more here,
                 # as lead does: a suite since then may have written into them.
                 # Full level only (the scoped sync runs its own short list and keeps its scoped pass).
@@ -6665,7 +6685,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             on_bat = False
             while True:
                 with _PowerWatch() as pw:
-                    rc = _lead_exec(unit, log, unit_env, wt_site)
+                    rc = _lead_exec(run_unit, log, unit_env, wt_site)
                 on_bat = pw.seen and (unit["step"] in POWER_STEPS or key == BROWSER_FREE_KEY)
                 if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
                     break
@@ -6688,6 +6708,13 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 say(f"[preflight] FAIL {label} (exit {rc}; {secs:.0f}s)  log: {log}")
                 for ln in tail:
                     say("   | " + ln[:230])
+                if pf_tier_plan is not None:
+                    p_extra = _read_sync_extra(notes_file) if (key == "sync" and notes_file is not None) else {}
+                    pfg, _pfg_ret, pfg_to = _unit_failed_gate(unit, sync_extra=(p_extra if key == "sync" else None), log=log, tries=tries)
+                    RT.append_shadow_record(pf_tier_plan, version=shell, lock_id=batch["lockId"], holder=holder,
+                                            release_scope=str(batch["scope"].get("tier") or "full"),
+                                            failed_gate=pfg or key, retry_passed=False,
+                                            timed_out=bool(pfg_to or rc == -9), source="preflight")
                 return "FAILED", (f"{label} failed (exit {rc}) on main plus this change alone: the change does not get its "
                                   f"ticket. Log: {log}. If the same check fails on plain main too, that is main's to fix "
                                   "first; say so to the owner rather than joining with --no-ticket.")
@@ -6726,6 +6753,9 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                   **({"gateQueuedSecs": dict(sorted(pf_gate_queued.items(), key=lambda kv: (-kv[1], kv[0])))} if pf_gate_queued else {}),
                   "gates": cleaned_gates, "at": RL._iso(RL._now()), "by": holder, "pc": socket.gethostname()}
         _write_json_atomic(_ticket_path(parts), ticket)
+        if pf_tier_plan is not None:
+            RT.append_shadow_record(pf_tier_plan, version=shell, lock_id=batch["lockId"], holder=holder,
+                                    release_scope=str(batch["scope"].get("tier") or "full"), source="preflight")
         return "PASSED", (f"main plus this change passed {len(ran)} step{'s' if len(ran) != 1 else ''} ({level}); the entry "
                           "ticket is written. Join the line now with your usual ship or join command (the same branches and "
                           "gates); a change already in line keeps its place.")
@@ -7753,6 +7783,60 @@ def _sync_takes_scoped_fast_track(cwd: Path) -> bool:
         return False
 
 
+def _sync_takes_tier_plan(cwd: Path) -> bool:
+    """Does the sync_app.py of this batch accept --tier-plan?"""
+    try:
+        return '"--tier-plan"' in (cwd / "build" / "sync_app.py").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def _scope_changed_paths(scope: dict | None) -> list[str]:
+    if not isinstance(scope, dict):
+        return []
+    out: list[str] = []
+    for p in scope.get("changedApp") or ():
+        if isinstance(p, str) and p:
+            out.append(p if p.startswith("isabi-app/") else f"isabi-app/{p}")
+    for p in scope.get("changedSite") or ():
+        if isinstance(p, str) and p:
+            out.append(p if p.startswith("isabi/") else f"isabi/{p}")
+    fp = scope.get("footprint")
+    if isinstance(fp, dict):
+        for u in fp.get("units") or ():
+            if isinstance(u, dict) and isinstance(u.get("path"), str) and u["path"]:
+                out.append(u["path"])
+    return list(dict.fromkeys(out))
+
+
+def _compute_tier_plan(cwd: Path, batch: dict, scope: dict | None, *, force_full: bool = False) -> dict | None:
+    """Build Phase 3 tier execution plan from `scope`; None when ISABI_TIERS=off."""
+    if RS.tiers_mode() == "off":
+        return None
+    m_path = cwd / "build" / "gate_manifest.json"
+    manifest = GM.load_gate_manifest(m_path) if m_path.is_file() else None
+    post_sync_scripts, sync_covered = _sync_gate_sets_for_lead(cwd)
+    rel_gates = sorted(sync_covered) if sync_covered else None
+    return RT.compute_tier_plan(
+        scope,
+        manifest=manifest,
+        release_gates=rel_gates,
+        has_shell=bool(batch.get("shell")),
+        changed_paths=_scope_changed_paths(scope),
+        force_full=force_full,
+    )
+
+
+def _tier_sync_pass_key(plan: dict) -> str:
+    inds = plan.get("industries")
+    views = plan.get("views")
+    i_txt = "all" if inds == "all" else ",".join(inds) if isinstance(inds, list) else "all"
+    v_txt = "all" if views == "all" else ",".join(views) if isinstance(views, list) else "all"
+    sp = f"{plan.get('speedMode') or 'none'}:{plan.get('speedTarget') or ''}"
+    digest = hashlib.sha1(f"{plan.get('releaseTier')}|{i_txt}|{v_txt}|{sp}|{','.join(plan.get('selectedGates') or ())}".encode("utf-8")).hexdigest()[:12]
+    return f"sync:tier:{plan.get('releaseTier', 'shared')}:{digest}"
+
+
 def _compute_batch_scope(cwd: Path, app: Path, batch: dict, *, force_full: bool = False) -> dict:
     """Deterministically classify a batch or preflight worktree pair as `'scoped'` or `'full'`."""
     if force_full or not RS.fast_track_enabled() or (os.environ.get(FULL_GATES_ENV) or "").strip().lower() in ("1", "true", "yes", "on"):
@@ -7841,12 +7925,33 @@ def _lead_units(cwd: Path, app: Path, batch: dict, *, scope: dict | None = None)
                                 "named_by": [], "retry": True, "timeout": 3600}
                 units.append(seen[spec_s])
     scope_boot = tuple(eff_scope.get("gates") or ())
+    lead_tier_plan = (
+        _compute_tier_plan(cwd, batch, eff_scope)
+        if (RS.tiers_mode() == "on" and not is_scoped and not (batch.get("probe") or {}).get("peeled"))
+        else None
+    )
+    tier_active = isinstance(lead_tier_plan, dict) and lead_tier_plan.get("mode") == "on" and not lead_tier_plan.get("runAll")
     if batch.get("shell"):  # a Command Center change: full runs desktop+mobile+boot; scoped runs boot only
         if is_scoped:
             units += [
                 {"step": "main", "key": "main:boot", "label": "node build/verify_boot_saved_scope.mjs", "cwd": app,
                  "argv": ["node", "build/verify_boot_saved_scope.mjs"], "retry": True, "timeout": 1800},
             ]
+        elif tier_active:
+            filter_env = dict(lead_tier_plan.get("mainFilterEnv") or {})
+            for sk in lead_tier_plan.get("mainSuites") or ():
+                if sk == "main:desktop":
+                    units.append({"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": app,
+                                  "argv": ["node", "build/verify_mfg.mjs"], "retry": True, "timeout": 5400,
+                                  **({"env": dict(filter_env)} if filter_env else {})})
+                elif sk == "main:mobile":
+                    units.append({"step": "main", "key": "main:mobile", "label": "node build/verify_mfg.mjs --mobile", "cwd": app,
+                                  "argv": ["node", "build/verify_mfg.mjs", "--mobile"], "retry": True, "timeout": 5400,
+                                  **({"env": dict(filter_env)} if filter_env else {})})
+                elif sk == "main:boot":
+                    units.append({"step": "main", "key": "main:boot", "label": "node build/verify_boot_saved_scope.mjs", "cwd": app,
+                                  "argv": ["node", "build/verify_boot_saved_scope.mjs"], "retry": True, "timeout": 1800,
+                                  **({"env": dict(filter_env)} if filter_env else {})})
         else:
             units += [
                 {"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": app,
@@ -7882,6 +7987,17 @@ def _lead_units(cwd: Path, app: Path, batch: dict, *, scope: dict | None = None)
             "label": f"python build/sync_app.py --scoped-fast-track ({len(sync_scoped)} scoped gate(s) + bundle checks)",
             "cwd": cwd,
             "argv": sync_argv,
+            "timeout": 6000,
+        }
+    elif tier_active and _sync_takes_tier_plan(cwd):
+        sync_unit = {
+            "step": "sync",
+            "key": "sync",
+            "pass_key": _tier_sync_pass_key(lead_tier_plan),
+            "tier_plan": lead_tier_plan,
+            "label": f"python build/sync_app.py (tier {lead_tier_plan.get('displayName')}: {len(lead_tier_plan.get('selectedGates') or ())} gates)",
+            "cwd": cwd,
+            "argv": [sys.executable, "build/sync_app.py"],
             "timeout": 6000,
         }
     else:
@@ -8881,6 +8997,11 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             batch["scope"] = eff_scope
             _write_local_json(cwd, BATCH_FILE, batch)
     units = _lead_units(cwd, app, batch, scope=eff_scope)
+    lead_tier_plan = (
+        _compute_tier_plan(cwd, batch, eff_scope, force_full=bool(full_gates))
+        if RS.tiers_mode() != "off"
+        else None
+    )
     if (batch.get("probe") or {}).get("peeled"):
         units = _probe_first(units, batch["probe"])
 
@@ -8980,6 +9101,11 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     if eff_scope.get("tier") == "scoped" and _sync_takes_scoped_fast_track(cwd):
         ml_note = " (micro-lane)" if batch.get("microLane") else ""
         say(f"[lead] scope: scoped fast-track ({eff_scope.get('reason')}){ml_note}")
+    if lead_tier_plan is not None:
+        lt_sel = len(lead_tier_plan.get("selectedGates") or ())
+        lt_tot = lt_sel + len(lead_tier_plan.get("skippedGates") or ())
+        lt_suites = ", ".join(lead_tier_plan.get("mainSuites") or ()) or "none"
+        say(f"[lead] tier ({lead_tier_plan.get('mode', 'shadow')}): {lead_tier_plan.get('displayName')} ({lt_sel}/{lt_tot} gates; main: {lt_suites})")
     if batch.get("levelWhy"):
         say(f"[lead] version level: {batch['levelWhy']}")
 
@@ -9266,6 +9392,11 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 for ln in tail:
                     say("   | " + ln[:230])
                 bfg, bfg_retried, bfg_timed = _unit_failed_gate(bu, log=blog, tries=int(bad.get("tries") or 1))
+                b_miss, b_miss_gate = (
+                    RT.evaluate_shadow_miss(lead_tier_plan, failed_gate=bfg or bk, retry_passed=False)
+                    if lead_tier_plan is not None
+                    else (False, None)
+                )
                 fail_rec = {"key": bk, "note": bnote, "at": RL._iso(RL._now())}
                 if bfg:
                     fail_rec["failedGate"] = bfg
@@ -9277,7 +9408,16 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     retried=(bfg_retried if bfg else None),
                     retryPassed=(False if bfg else None),
                     timedOut=(True if (bfg_timed or brc == -9) else None),
+                    releaseTier=(lead_tier_plan["releaseTier"] if lead_tier_plan is not None else None),
+                    tierMiss=(True if b_miss else None),
+                    tierMissGate=(b_miss_gate or None),
                 )
+                if lead_tier_plan is not None:
+                    RT.append_shadow_record(
+                        lead_tier_plan, version=shell, lock_id=batch["lockId"], holder=str(batch.get("holder") or ""),
+                        release_scope=str(eff_scope.get("tier") or "full"), failed_gate=bfg or bk,
+                        retry_passed=False, timed_out=bool(bfg_timed or brc == -9), source="lead",
+                    )
                 left = RL.minutes_left(RL.read_remote_lock(cwd)[1])
                 return end("FAILED", (f"batch {name} stopped at step {bu['step']}: {blabel} ({bnote}). The release lock is still "
                                       f"this worktree's ({left:.0f} min left). Fix it, or leave out the change that broke it "
@@ -9373,9 +9513,13 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     # each read the rule again (RL.tools_only_ahead) and refuse anything that is not tools only.
                     unit_env = {**unit_env, RL.TOOLS_DEPLOY_ENV: "1"}
             run_unit = unit
+            if key == "sync" and unit.get("tier_plan") and _sync_takes_tier_plan(cwd):
+                tp_file = logs / f"{tag}-{i:02d}-tier-plan.json"
+                _write_json_atomic(tp_file, unit["tier_plan"])
+                run_unit = {**run_unit, "argv": [*run_unit["argv"], "--tier-plan", str(tp_file)]}
             if ok and key == "push:site" and carry.get("push"):
                 # Not HEAD: the merge commit that holds the batch as deployed plus main's release tools (main_moved).
-                run_unit = {**unit, "argv": ["git", "push", "-q", RL.REMOTE, f"{carry['push']}:refs/heads/main"]}
+                run_unit = {**run_unit, "argv": ["git", "push", "-q", RL.REMOTE, f"{carry['push']}:refs/heads/main"]}
             sync_extra: dict = {}
             rc = 0
             on_bat = False
@@ -9478,6 +9622,11 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 log=log,
                 tries=tries,
             )
+            f_miss, f_miss_gate = (
+                RT.evaluate_shadow_miss(lead_tier_plan, failed_gate=fg or key, retry_passed=False)
+                if lead_tier_plan is not None
+                else (False, None)
+            )
             fail_rec = {"key": key, "note": note, "at": RL._iso(RL._now())}
             if fg:
                 fail_rec["failedGate"] = fg
@@ -9491,7 +9640,16 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 timedOut=(True if (fg_timed or "-9" in note) else None),
                 flakyGates=(st.get("flakyGates") if key == "sync" and st.get("flakyGates") else None),
                 gateQueuedSecs=((locals().get("sync_extra") or {}).get("gateQueuedSecs") if key == "sync" else None),
+                releaseTier=(lead_tier_plan["releaseTier"] if lead_tier_plan is not None else None),
+                tierMiss=(True if f_miss else None),
+                tierMissGate=(f_miss_gate or None),
             )
+            if lead_tier_plan is not None:
+                RT.append_shadow_record(
+                    lead_tier_plan, version=shell, lock_id=batch["lockId"], holder=str(batch.get("holder") or ""),
+                    release_scope=str(eff_scope.get("tier") or "full"), failed_gate=fg or key,
+                    retry_passed=False, timed_out=bool(fg_timed or "-9" in note), source="lead",
+                )
             left = RL.minutes_left(RL.read_remote_lock(cwd)[1])
             if moved[0] == "stop":   # no change of the batch is at fault, and no step of it failed: main moved under it
                 return end("FAILED", (f"batch {name} stopped before {label}: {note}. The release lock is still this "
@@ -9629,6 +9787,16 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
     if st.get("caughtUp"):   # commits of checks that reached a main while this batch was led, merged without a rerun
         rec["caughtUp"] = [{k: c.get(k) for k in ("repo", "to", "tip", "commits", "paths", "before", "at")} for c in st["caughtUp"]]
     _log_batch(rec)
+    if lead_tier_plan is not None:
+        RT.append_shadow_record(
+            lead_tier_plan,
+            version=shell,
+            lock_id=batch["lockId"],
+            holder=str(batch.get("holder") or ""),
+            release_scope=str(eff_scope.get("tier") or "full"),
+            lock_secs=lock_secs,
+            source="lead",
+        )
     lvl = SV.LEVEL_OF.get(str(batch.get("level") or ""), "")
     return end("SHIPPED", f"batch {name}{(' (' + lvl + ' release)') if lvl and shell else ''} with {len(ids)} "
                           f"change{'s' if len(ids) != 1 else ''} is live and on both mains; the "

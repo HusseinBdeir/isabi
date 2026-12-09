@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""ISABI Release Lanes Phase 3: deterministic tier execution plans (`cosmetic | local | propagation | shared`).
+
+Reads a Phase 1 `footprint` (`classify_diff_blobs` output) together with Phase 2
+`gate_manifest.json`, and decides:
+  - which `RELEASE_GATES` must run;
+  - what `ISABI_GATE_INDUSTRIES` / `ISABI_GATE_VIEWS` environment filters apply;
+  - which main browser suites and `verify_speed_budget.mjs` mode run.
+
+Modes (`ISABI_TIERS`, read from `release_scope.tiers_mode()`):
+  off    : byte-for-byte pre-Phase-3 pipeline; returns an unfiltered `shared` plan.
+  shadow : Phase 3 default; logs the computed tier plan and detects any missed
+           non-flake failure while running today's full/scoped gate set untouched.
+  on     : activates tier subsetting and `ISABI_GATE_*` filters (Phase 5 after go/no-go).
+
+Every error, unknown industry/view, empty selection, or forbidden narrow path
+(schema, seed, persisted state, SW, migrations, deletions, renames) fails closed
+to `shared` (`Shared core`), running the full suite unchanged.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+from typing import Any
+
+import gate_manifest as GM
+import release_scope as RS
+
+BUILD_ROOT = pathlib.Path(__file__).resolve().parent
+SHADOW_LOG_ENV = "ISABI_TIER_SHADOW_LOG"
+DEFAULT_SHADOW_LOG = pathlib.Path.home() / ".theo" / "isabi-tier-shadow.jsonl"
+
+TIER_DISPLAY_NAMES: dict[str, str] = {
+    "cosmetic": "Cosmetic",
+    "local": "One industry",
+    "propagation": "Cross-industry visual",
+    "shared": "Shared core",
+}
+
+ALL_INDUSTRIES: tuple[str, ...] = GM.ALL_INDUSTRIES
+
+# Default company scope for `verify_speed_budget.mjs --fast-verify=<view>@<scope>` when
+# only industry is known. Multi-company scopes ensure group/industry context loads cleanly.
+_INDUSTRY_SPEED_SCOPE: dict[str, str] = {
+    "mfg": "manufacturing-group",
+    "hsp": "industry:Hospitality & Resorts",
+    "trd": "industry:Automotive & Heavy Trading",
+    "re": "industry:Real Estate & Property",
+    "hld": "bdeirholding",
+    "ins": "insurance",
+}
+
+# Visual / layout / i18n / CSS regression browser gates included in Cosmetic (T0) & Propagation (T2).
+# Every entry must exist in `sync_app.RELEASE_GATES | sync_app.POST_SYNC_ONLY_GATES` (`main:boot` runs `verify_boot_saved_scope.mjs`).
+COSMETIC_VISUAL_GATES: frozenset[str] = frozenset({
+    "isabi-app/build/verify_page_proportions.mjs",
+    "isabi-app/build/verify_toggle_groups.mjs",
+    "isabi-app/build/verify_form_craft.mjs",
+    "isabi-app/build/verify_form_proportions.mjs",
+    "isabi-app/build/verify_table_craft.mjs",
+    "isabi-app/build/verify_company_switch.mjs",
+    "isabi-app/build/verify_mobile_popovers.mjs",
+    "isabi-app/build/verify_desktop_idle_autolock.mjs",
+    "isabi/build/verify_pwa_ios_contract.py",
+})
+
+# Static / bundle / tooling unit gates included across narrow tiers when relevant.
+ALWAYS_NARROW_UNIT_GATES: frozenset[str] = frozenset({
+    "isabi/build/verify_deployed_shell.py",
+    "isabi/build/verify_min_shell_parity.py",
+    "isabi/build/verify_bundle_minify_and_i18n.py",
+    "isabi/build/verify_pwa_ios_contract.py",
+    "isabi/build/verify_release_fast_track.py",
+    "isabi/build/verify_release_tiers.py",
+    "isabi/build/verify_gate_manifest.py",
+    "isabi-app/build/verify_gate_scope.mjs",
+})
+
+# Safety net (Plan 4.5 Rule 5): T0..T2 NEVER carry schema, seed, migrations, worker, or persisted-state paths.
+_FORBIDDEN_NARROW_PATH_RE = re.compile(
+    r"(?:^|/)(?:"
+    r"data/|migrations/|functions/|sw\.js$|manifest\.json$|"
+    r"(?:js/)?seed_[^/]+\.(?:json|js)$|"
+    r"build/(?:sync_app|release_batch|release_lock|release_scope|release_tiers|deploy_cloudflare|seed_from_[^/]+)\.(?:py|mjs|js)$|"
+    r"schema[^/]*\.(?:sql|py|json)$"
+    r")",
+    re.I,
+)
+
+
+def tier_display_name(kind: str) -> str:
+    return TIER_DISPLAY_NAMES.get(str(kind or "").strip(), "Shared core")
+
+
+def _full_release_gate_keys(release_gates: list | tuple | None = None) -> list[str]:
+    if release_gates is not None:
+        return [GM.normalize_gate_key(repo, rel) for repo, rel, _interp in release_gates]
+    import sync_app  # local import avoids import cycles when sync_app imports release_tiers
+    return [GM.normalize_gate_key(repo, rel) for repo, rel, _interp in sync_app.RELEASE_GATES]
+
+
+def _post_sync_gate_keys(post_sync_only_gates: list | tuple | None = None) -> set[str]:
+    if post_sync_only_gates is not None:
+        return {GM.normalize_gate_key(repo, rel) for repo, rel in post_sync_only_gates}
+    import sync_app
+    return {GM.normalize_gate_key(repo, rel) for repo, rel in sync_app.POST_SYNC_ONLY_GATES}
+
+
+def _norm_footprint(footprint: dict[str, Any] | None) -> tuple[str, list[str] | str, list[str] | str, str | None, list[str], list[dict], str]:
+    """Validate and normalize footprint payload; returns `(kind, industries, views, local_ind, extra_gates, units, why)`."""
+    if not isinstance(footprint, dict):
+        return "shared", "all", "all", None, [], [], "no footprint available (shared by default)"
+    kind = str(footprint.get("kind") or "").strip()
+    if kind not in RS.FOOTPRINT_KINDS:
+        return "shared", "all", "all", None, [], [], f"unknown footprint kind {kind!r}"
+    why = str(footprint.get("why") or "")
+    extra_gates = [
+        GM.normalize_gate_key("isabi" if str(g).startswith("isabi/") else "isabi-app" if str(g).startswith("isabi-app/") else str(g).split("/", 1)[0], str(g))
+        for g in (footprint.get("gates") or ())
+        if isinstance(g, str) and "/" in g
+    ]
+    units = [u for u in (footprint.get("units") or ()) if isinstance(u, dict)]
+
+    # Plan §9: combine multi-unit footprints conservatively.
+    if kind != "shared" and units:
+        local_inds: set[str] = set()
+        has_wide_non_cosmetic = False
+        for u in units:
+            uk = str(u.get("kind") or "shared")
+            if uk == "shared":
+                return "shared", "all", "all", None, extra_gates, units, str(u.get("why") or "shared unit forces Shared core")
+            if uk == "local":
+                u_inds = u.get("industries")
+                if not isinstance(u_inds, list) or len(u_inds) != 1 or u_inds[0] not in ALL_INDUSTRIES:
+                    return "shared", "all", "all", None, extra_gates, units, "local unit without single valid industry"
+                local_inds.add(u_inds[0])
+            elif uk not in ("cosmetic", "propagation", "neutral"):
+                return "shared", "all", "all", None, extra_gates, units, f"unknown unit kind {uk!r}"
+            elif uk != "neutral" and u.get("industries") == "all":
+                has_wide_non_cosmetic = True
+        if len(local_inds) > 1 or (local_inds and has_wide_non_cosmetic):
+            return "shared", "all", "all", None, extra_gates, units, "multi-industry logic or mixed local + shared translations -> Shared core"
+
+    raw_inds = footprint.get("industries")
+    if raw_inds == "all":
+        inds: list[str] | str = "all"
+    elif isinstance(raw_inds, (list, tuple, set)) and raw_inds:
+        normed_inds = [str(i).strip().lower() for i in raw_inds]
+        if any(i not in ALL_INDUSTRIES for i in normed_inds):
+            return "shared", "all", "all", None, extra_gates, units, f"unknown industry in footprint: {raw_inds!r}"
+        inds = [i for i in ALL_INDUSTRIES if i in set(normed_inds)]
+        if len(inds) >= len(ALL_INDUSTRIES):
+            inds = "all"
+    else:
+        return "shared", "all", "all", None, extra_gates, units, f"empty or invalid industries {raw_inds!r}"
+
+    raw_views = footprint.get("views")
+    if raw_views == "all":
+        views: list[str] | str = "all"
+    elif isinstance(raw_views, (list, tuple, set)) and raw_views:
+        normed_views = sorted({str(v).strip().lstrip("#").lower() for v in raw_views if str(v).strip()})
+        if not normed_views or any(v in ("all", "none") for v in normed_views):
+            views = "all"
+        else:
+            views = normed_views
+    else:
+        return "shared", "all", "all", None, extra_gates, units, f"empty or invalid views {raw_views!r}"
+
+    local_ind = footprint.get("localIndustry")
+    if kind == "local":
+        if not isinstance(local_ind, str) or local_ind not in ALL_INDUSTRIES:
+            if isinstance(inds, list) and len(inds) == 1:
+                local_ind = inds[0]
+            else:
+                return "shared", "all", "all", None, extra_gates, units, "local tier without valid single localIndustry"
+        if inds == "all" or inds != [local_ind]:
+            return "shared", "all", "all", None, extra_gates, units, "local tier industries mismatch -> Shared core"
+    else:
+        local_ind = None
+
+    return kind, inds, views, local_ind, sorted(set(extra_gates)), units, why
+
+
+def _has_forbidden_narrow_paths(paths: list[str] | tuple[str, ...] | None, units: list[dict]) -> str | None:
+    cand: list[str] = []
+    for p in (paths or ()):
+        if p:
+            cand.append(str(p).replace("\\", "/"))
+    for u in units:
+        up = str(u.get("path") or "").replace("\\", "/")
+        if up:
+            cand.append(up.split("#", 1)[0])
+    for rel in cand:
+        # Strip optional repo prefix (`isabi/` or `isabi-app/`) before checking forbidden patterns.
+        bare = rel.split("/", 1)[1] if rel.startswith(("isabi/", "isabi-app/")) else rel
+        if _FORBIDDEN_NARROW_PATH_RE.search(bare):
+            return f"persisted/schema/seed/core path forbidden in narrow tiers: {rel}"
+    return None
+
+
+def compute_tier_plan(
+    scope_or_footprint: dict[str, Any] | None,
+    *,
+    manifest: dict[str, Any] | None = None,
+    release_gates: list | tuple | None = None,
+    post_sync_only_gates: list | tuple | None = None,
+    has_shell: bool = True,
+    mode: str | None = None,
+    changed_paths: list[str] | tuple[str, ...] | None = None,
+    force_full: bool = False,
+) -> dict[str, Any]:
+    """Build deterministic tier execution plan from a scope or footprint dict.
+
+    Never raises: any schema error fails closed to `shared` (`runAll=True`).
+    """
+    eff_mode = (mode or RS.tiers_mode() or "shadow").strip().lower()
+    if eff_mode not in ("off", "shadow", "on"):
+        eff_mode = "shadow"
+
+    all_gate_keys = _full_release_gate_keys(release_gates)
+    post_sync_keys = _post_sync_gate_keys(post_sync_only_gates)
+    m = manifest if manifest is not None else GM.load_gate_manifest()
+
+    if isinstance(scope_or_footprint, dict) and "footprint" in scope_or_footprint:
+        fp = scope_or_footprint.get("footprint")
+        entry_gates = scope_or_footprint.get("gates") or ()
+    else:
+        fp = scope_or_footprint
+        entry_gates = ()
+
+    full_main = ["main:desktop", "main:mobile", "main:boot"] if has_shell else []
+    full_plan_base = {
+        "mode": eff_mode,
+        "releaseTier": "shared",
+        "displayName": tier_display_name("shared"),
+        "industries": "all",
+        "views": "all",
+        "runAll": True,
+        "selectedGates": list(all_gate_keys),
+        "postSyncGates": sorted(post_sync_keys),
+        "skippedGates": [],
+        "mainSuites": list(full_main),
+        "mainFilterEnv": {},
+        "gateEnv": {},
+        "speedMode": "checks-only" if has_shell else "none",
+        "speedTarget": "",
+        "owesPostSweep": False,
+        "why": "Shared core: full suite",
+    }
+
+    full_env = (os.environ.get("ISABI_FULL_GATES") or "").strip().lower() in ("1", "true", "yes", "on")
+    if force_full or eff_mode == "off" or full_env:
+        why = "ISABI_FULL_GATES / force_full requested" if (force_full or full_env) else "ISABI_TIERS=off"
+        return {**full_plan_base, "why": why}
+
+    kind, inds, views, local_ind, fp_gates, units, fp_why = _norm_footprint(fp)
+    if kind != "shared":
+        forbid = _has_forbidden_narrow_paths(changed_paths, units)
+        if forbid:
+            kind, inds, views, local_ind, fp_why = "shared", "all", "all", None, forbid
+
+    if kind == "shared":
+        return {**full_plan_base, "why": fp_why or "Shared core footprint"}
+
+    # Combine footprint gates + explicit caller entry gates (normalized).
+    required_extra: set[str] = set(fp_gates)
+    for g in entry_gates:
+        if isinstance(g, (tuple, list)) and len(g) >= 2:
+            required_extra.add(GM.normalize_gate_key(str(g[0]), str(g[1])))
+        elif isinstance(g, str) and "/" in g:
+            required_extra.add(GM.normalize_gate_key(g.split("/", 1)[0], g))
+
+    selected: list[str] = []
+    skipped: list[str] = []
+    for gk in all_gate_keys:
+        entry = GM.gate_manifest_entry(gk, m)
+        g_kind = entry.get("kind", "browser")
+        matches_fp = GM.gate_matches_footprint(gk, inds, views, m)
+        is_post_sync = gk in post_sync_keys
+        is_req_extra = gk in required_extra
+
+        # Client Portal and Billing gates have covers="all", views="all"; include when views=="all" (Plan §9).
+        is_cp_or_billing = bool(GM.CLIENT_PORTAL_OR_BILLING_RE.search(gk))
+        if is_post_sync or is_req_extra:
+            include = True
+        elif gk in ALWAYS_NARROW_UNIT_GATES:
+            include = True
+        elif not matches_fp:
+            include = False
+        elif is_cp_or_billing:
+            # Included whenever views=="all" (even if single industry), or explicitly in fp_gates/entry_gates.
+            include = (views == "all")
+        elif kind in ("cosmetic", "propagation"):
+            # T0 & T2: static unit gates matching footprint + visual/i18n browser gates matching footprint.
+            if g_kind == "unit":
+                include = True
+            elif gk in COSMETIC_VISUAL_GATES:
+                include = True
+            elif entry.get("views") != "all" and views != "all":
+                # Any specialized gate covering the exact touched view(s) is included (never misses view-specific assertions).
+                include = True
+            elif entry.get("covers") != "all" and inds != "all":
+                include = True
+            else:
+                include = False
+        else:  # kind == "local"
+            # Plan §9: localIndustry's manifest gates + the Cosmetic set over footprint's industries and views.
+            if g_kind == "unit":
+                include = True
+            elif gk in COSMETIC_VISUAL_GATES:
+                include = True
+            elif entry.get("covers") != "all" and isinstance(inds, list) and local_ind in inds:
+                include = True
+            elif entry.get("views") != "all" and views != "all":
+                include = True
+            else:
+                include = False
+
+        if include:
+            selected.append(gk)
+        else:
+            skipped.append(gk)
+
+    # Ensure every explicitly touched gate from `fp_gates` is recorded even if outside default RELEASE_GATES.
+    for extra_k in sorted(required_extra):
+        if extra_k not in selected and (extra_k.endswith(".py") or extra_k.endswith(".mjs") or extra_k.endswith(".cjs")):
+            selected.append(extra_k)
+
+    # Build ISABI_GATE_INDUSTRIES / ISABI_GATE_VIEWS env filters.
+    gate_env: dict[str, str] = {}
+    if isinstance(inds, list) and 0 < len(inds) < len(ALL_INDUSTRIES):
+        gate_env["ISABI_GATE_INDUSTRIES"] = ",".join(inds)
+    if isinstance(views, list) and views:
+        gate_env["ISABI_GATE_VIEWS"] = ",".join(views)
+
+    # Determine main browser suites & verify_speed_budget mode.
+    main_suites: list[str] = []
+    main_filter_env: dict[str, str] = dict(gate_env)
+    if has_shell:
+        if kind == "local":
+            if inds != "all" and "mfg" in inds:
+                main_suites = ["main:desktop", "main:mobile", "main:boot"]
+            else:
+                # Sibling T1: filtered verify_mfg desktop acts as the sibling smoke walk + main:boot.
+                main_suites = ["main:desktop", "main:boot"]
+        elif kind == "propagation":
+            main_suites = ["main:desktop", "main:boot"]
+        else:  # cosmetic
+            main_suites = ["main:boot"]
+
+    speed_mode = "none"
+    speed_target = ""
+    if has_shell:
+        if isinstance(views, list) and len(views) == 1:
+            sc_key = (
+                _INDUSTRY_SPEED_SCOPE.get(inds[0], "manufacturing-group")
+                if isinstance(inds, list) and len(inds) == 1
+                else "manufacturing-group"
+            )
+            speed_mode = "fast-verify"
+            speed_target = f"{views[0]}@{sc_key}"
+        elif isinstance(views, list) and len(views) > 1 and isinstance(inds, list) and len(inds) == 1:
+            sc_key = _INDUSTRY_SPEED_SCOPE.get(inds[0], "manufacturing-group")
+            speed_mode = "fast-verify"
+            speed_target = f"{views[0]}@{sc_key}"
+        else:
+            speed_mode = "checks-only"
+
+    return {
+        "mode": eff_mode,
+        "releaseTier": kind,
+        "displayName": tier_display_name(kind),
+        "industries": inds,
+        "views": views,
+        "localIndustry": local_ind,
+        "runAll": False,
+        "selectedGates": selected,
+        "postSyncGates": sorted(post_sync_keys & set(selected)),
+        "skippedGates": skipped,
+        "mainSuites": main_suites,
+        "mainFilterEnv": main_filter_env,
+        "gateEnv": gate_env,
+        "speedMode": speed_mode,
+        "speedTarget": speed_target,
+        "owesPostSweep": True,
+        "why": fp_why or f"{tier_display_name(kind)} tier plan",
+    }
+
+
+def main_suite_gate_keys(plan: dict[str, Any]) -> set[str]:
+    """Map `mainSuites` entries to canonical manifest keys for miss detection."""
+    out: set[str] = set()
+    suites = set(plan.get("mainSuites") or ())
+    if "main:desktop" in suites or "main:mobile" in suites:
+        out.add("isabi-app/build/verify_mfg.mjs")
+    if "main:boot" in suites:
+        out.add("isabi-app/build/verify_boot_saved_scope.mjs")
+    speed = str(plan.get("speedMode") or "none")
+    if speed in ("checks-only", "fast-verify"):
+        out.add("isabi-app/build/verify_speed_budget.mjs")
+    return out
+
+
+def evaluate_shadow_miss(
+    plan: dict[str, Any],
+    *,
+    failed_gate: str | None,
+    retry_passed: bool = False,
+) -> tuple[bool, str | None]:
+    """Return `(tierMiss, tierMissGate)` per Plan §6 Phase 3.
+
+    A miss occurs ONLY when a non-flake failure (`failed_gate` present and `not retry_passed`)
+    fell outside the gate set that `plan` would have run.
+    """
+    fg = str(failed_gate or "").strip().replace("\\", "/")
+    if not fg or retry_passed:
+        return False, None
+    norm = GM.normalize_gate_key(fg.split("/", 1)[0], fg) if "/" in fg else fg
+    covered = set(plan.get("selectedGates") or ()) | main_suite_gate_keys(plan)
+    if norm not in covered:
+        return True, norm
+    return False, None
+
+
+def shadow_log_path(override: str | pathlib.Path | None = None) -> pathlib.Path:
+    if override:
+        return pathlib.Path(override)
+    env_p = (os.environ.get(SHADOW_LOG_ENV) or "").strip()
+    return pathlib.Path(env_p) if env_p else DEFAULT_SHADOW_LOG
+
+
+def append_shadow_record(
+    plan: dict[str, Any],
+    *,
+    version: str = "",
+    lock_id: str = "",
+    holder: str = "",
+    release_scope: str = "full",
+    failed_gate: str | None = None,
+    retry_passed: bool = False,
+    timed_out: bool = False,
+    full_gate_count: int | None = None,
+    lock_secs: float | None = None,
+    source: str = "lead",
+    log_path: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Append one shadow telemetry record to `~/.theo/isabi-tier-shadow.jsonl` and return it."""
+    miss, miss_gate = evaluate_shadow_miss(plan, failed_gate=failed_gate, retry_passed=retry_passed)
+    row: dict[str, Any] = {
+        "at": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "source": source,
+        "mode": plan.get("mode", "shadow"),
+        "version": str(version or ""),
+        "lockId": str(lock_id or ""),
+        "holder": str(holder or ""),
+        "releaseScope": str(release_scope or "full"),
+        "releaseTier": str(plan.get("releaseTier") or "shared"),
+        "industries": plan.get("industries", "all"),
+        "views": plan.get("views", "all"),
+        "selectedGateCount": len(plan.get("selectedGates") or ()),
+        "fullGateCount": full_gate_count if full_gate_count is not None else len(plan.get("selectedGates") or ()) + len(plan.get("skippedGates") or ()),
+        "mainSuites": list(plan.get("mainSuites") or ()),
+        "speedMode": plan.get("speedMode", "none"),
+        "failedGate": failed_gate or "",
+        "retryPassed": bool(retry_passed),
+        "timedOut": bool(timed_out),
+        "tierMiss": miss,
+        "tierMissGate": miss_gate or "",
+        "why": str(plan.get("why") or "")[:200],
+    }
+    if lock_secs is not None:
+        row["lockSecs"] = round(float(lock_secs), 1)
+    p = shadow_log_path(log_path)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return row

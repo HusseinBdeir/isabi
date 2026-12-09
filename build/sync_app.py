@@ -1251,7 +1251,8 @@ def browser_free_release_gates() -> list[tuple[str, str, str]]:
 
 def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: bool = False, telemetry: dict | None = None,
                       passed: str = "", overlap_speed_gate: bool = False, _speed_done: list[bool] | None = None,
-                      scoped_gates: set[tuple[str, str]] | None = None, browser_free_only: bool = False) -> None:
+                      scoped_gates: set[tuple[str, str]] | None = None, browser_free_only: bool = False,
+                      tier_plan: dict | None = None, speed_args: tuple[str, ...] | None = None) -> None:
     if passed:   # --gates-passed: said once by sync_command_app, with the reason
         return
     if skip_release_gates or os.environ.get("ISABI_SKIP_RELEASE_GATES") == "1":
@@ -1287,9 +1288,17 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         )
         return bat, qh, ram, other_ldr
 
+    tier_active = isinstance(tier_plan, dict) and tier_plan.get("mode") == "on" and not tier_plan.get("runAll")
+    eff_speed_args = tuple(speed_args) if speed_args else SPEED_GATE_ARGS
+    # The tier plan's industry/view filters (ISABI_GATE_*) go to the browser tiers only, never to unit gates.
+    tier_gate_env: dict[str, str] = {}
+    if tier_active and isinstance(tier_plan.get("gateEnv"), dict):
+        for k, v in tier_plan["gateEnv"].items():
+            if isinstance(k, str) and isinstance(v, str) and v:
+                tier_gate_env[k] = v
     timeout_s = gate_timeout_s()
 
-    def _tier_env_extra(bat: bool, qh: bool, *, is_light: bool = False) -> dict[str, str] | None:
+    def _tier_env_extra(bat: bool, qh: bool, *, is_light: bool = False, with_tier: bool = True) -> dict[str, str] | None:
         extra = {"ISABI_SYNC_IN_PROGRESS": "1"} if sync_in_progress else {}
         if bat and not os.environ.get(BL.BATTERY_ENV):
             extra[BL.BATTERY_ENV] = "1"
@@ -1297,9 +1306,12 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             extra[BL.QUIET_HOST_ENV] = "1"
         if is_light and not os.environ.get("ISABI_LIGHT_SUITES_WAIT_MS"):
             extra["ISABI_LIGHT_SUITES_WAIT_MS"] = str(max(120, min(1200, int((timeout_s - 120) / 1.5))) * 1000)
+        if with_tier:
+            extra.update(tier_gate_env)
         return extra or None
 
     on_battery, quiet_host, free_ram_mb, other_leader_active = _sample_host_concurrency()
+    unit_extra_arg: dict[str, str] | None = _tier_env_extra(on_battery, quiet_host, is_light=False, with_tier=False)
     gate_extra_arg: dict[str, str] | None = _tier_env_extra(on_battery, quiet_host, is_light=False)
     light_extra_arg: dict[str, str] | None = _tier_env_extra(on_battery, quiet_host, is_light=True)
     jobs = sync_gate_jobs()
@@ -1322,6 +1334,11 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             or (g[0], g[1]) == ("isabi", "build/verify_pwa_ios_contract.py")
         ]
         print(f"Scoped fast-track: running {len(selected_gates)} of {len(RELEASE_GATES)} RELEASE_GATES + post-sync bundle gates.")
+    elif tier_active and not browser_free_only:
+        want_keys = set(tier_plan.get("selectedGates") or ()) | {f"{r}/{p}" for r, p in bundle_gates}
+        selected_gates = [g for g in RELEASE_GATES if f"{g[0]}/{g[1]}" in want_keys]
+        t_label = tier_plan.get("displayName") or tier_plan.get("releaseTier") or "tier"
+        print(f"Tier plan ({t_label}): running {len(selected_gates)} of {len(RELEASE_GATES)} RELEASE_GATES + post-sync bundle gates.")
     if browser_free_only:   # --browser-free-gates (release_batch.py preflight): no browser, no bundle, no speed gate
         selected_gates = browser_free_release_gates()
         overlap_speed_gate = False
@@ -1342,9 +1359,9 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
 
     speed_id = f"{SPEED_GATE[0]}/{SPEED_GATE[1]}"
     if overlap_speed_gate:
-        print(f"Screen speed gate {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(SPEED_GATE_ARGS)} (the checks; returns at once when nothing on screen changed; "
+        print(f"Screen speed gate {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(eff_speed_args)} (the checks; returns at once when nothing on screen changed; "
               "the stopwatch runs after the deploy) ...", flush=True)
-        tiers["slot"].append((*SPEED_GATE, SPEED_GATE_ARGS, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', True, False))
+        tiers["slot"].append((*SPEED_GATE, eff_speed_args, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', True, False))
         if _speed_done is not None:
             _speed_done.append(True)
 
@@ -1382,7 +1399,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         tier_extra = (
             extra_env_override
             if extra_env_override is not None
-            else (light_extra_arg if tier_name == "light_browser" else gate_extra_arg)
+            else (unit_extra_arg if tier_name == "unit" else (light_extra_arg if tier_name == "light_browser" else gate_extra_arg))
         )
         t_tier = time.monotonic()
         speed_res: dict | None = None
@@ -1393,7 +1410,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                                     extra_env=tier_extra, telemetry=telemetry, observed_pass=observed_pass,
                                     args=item_args, retry=item_retry, keep_pass=keeps(repo, rel),
                                     extra_retries=extra_retries, edge_pool=edge_pool)
-                    if f"{repo}/{rel}" == speed_id and item_args == SPEED_GATE_ARGS:
+                    if f"{repo}/{rel}" == speed_id and item_args == eff_speed_args:
                         speed_res = res
                 return
             ordered = sorted(
@@ -1450,7 +1467,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                             idx = fut_to_idx[fut]
                             res = fut.result()
                             _record_gate_res(telemetry, res, observed_pass)
-                            if items[idx][3] == SPEED_GATE_ARGS and f"{items[idx][0]}/{items[idx][1]}" == speed_id:
+                            if items[idx][3] == eff_speed_args and f"{items[idx][0]}/{items[idx][1]}" == speed_id:
                                 speed_res = res
                             if not res.get("ok"):
                                 tier_stop.set()
@@ -1543,19 +1560,21 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         save_gate_timing_hints(observed_pass)
 
 
-def run_speed_gate(*, skip_reason: str = "", telemetry: dict | None = None) -> None:
+def run_speed_gate(*, skip_reason: str = "", telemetry: dict | None = None,
+                   speed_args: tuple[str, ...] | None = None) -> None:
     repo, rel, interp = SPEED_GATE
     if skip_reason:
         print(f"WARN: screen speed gate {repo}/{rel} SKIPPED: {skip_reason}")
         return
-    print(f"Screen speed gate {repo}/{rel} {' '.join(SPEED_GATE_ARGS)} (the checks; returns at once when nothing on screen changed; "
+    eff_args = tuple(speed_args) if speed_args else SPEED_GATE_ARGS
+    print(f"Screen speed gate {repo}/{rel} {' '.join(eff_args)} (the checks; returns at once when nothing on screen changed; "
           "the stopwatch runs after the deploy) ...", flush=True)
     t_sp = time.monotonic()
     observed_sp: dict[str, float] = {}
     try:
         # The speed gate judges its own doubtful readings (it times a slow item again): it is never run a second time here.
         _run_gate(repo, rel, interp, SPEED_GATE_TIMEOUT_S, '--skip-speed-gate "<reason>"', show_warnings=True,
-                  telemetry=telemetry, observed_pass=observed_sp, args=SPEED_GATE_ARGS, retry=False, keep_pass=True)
+                  telemetry=telemetry, observed_pass=observed_sp, args=eff_args, retry=False, keep_pass=True)
     finally:
         if telemetry is not None:
             telemetry.setdefault("syncTiers", {})["speed"] = round(max(0.0, time.monotonic() - t_sp), 1)
@@ -1885,9 +1904,39 @@ def _parse_scoped_gate_set(items: list[str] | tuple[str, ...]) -> set[tuple[str,
     return out
 
 
+def _resolve_tier_plan(tier_plan: dict | str | None) -> dict | None:
+    if tier_plan is None or tier_plan == "":
+        return None
+    if isinstance(tier_plan, dict):
+        return tier_plan
+    if isinstance(tier_plan, str):
+        try:
+            with open(tier_plan, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"ERROR: unreadable --tier-plan {tier_plan!r}: {exc}") from exc
+        if not isinstance(doc, dict):
+            raise SystemExit(f"ERROR: invalid --tier-plan {tier_plan!r}: expected JSON object")
+        return doc
+    return None
+
+
+def _speed_args_for_tier_plan(plan: dict | None) -> tuple[str, ...]:
+    if (
+        isinstance(plan, dict)
+        and plan.get("mode") == "on"
+        and not plan.get("runAll")
+        and plan.get("speedMode") == "fast-verify"
+        and plan.get("speedTarget")
+    ):
+        return (f"--fast-verify={plan['speedTarget']}",)
+    return SPEED_GATE_ARGS
+
+
 def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool = False, skip_speed_gate: str = "",
                      gates_passed: str = "", scoped_fast_track: str = "",
-                     scoped_gates: list[str] | tuple[str, ...] = ()) -> int:
+                     scoped_gates: list[str] | tuple[str, ...] = (),
+                     tier_plan: dict | str | None = None) -> int:
     """`gates_passed` (release_batch.py lead, never typed by hand): RELEASE_GATES and the speed gate already passed
     on exactly these two trees, so they are not run again. Unlike --skip-release-gates it leaves the two gates that
     read the bundle this run writes (verify_deployed_shell.py, verify_min_shell_parity.py) running after the copy,
@@ -1901,6 +1950,8 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
     man = verify_seed_manifest_parity(APP_SRC_ROOT, ISABI_ROOT, check_git_origin=True)
     print(f"OK: Seed manifest parity verified (core={man['coreHash']} records={man['recordsHash']} industries={man['industriesHash']})")
 
+    resolved_tier_plan = _resolve_tier_plan(tier_plan)
+    tier_speed_args = _speed_args_for_tier_plan(resolved_tier_plan)
     scoped_reason = (scoped_fast_track or "").strip()
     scoped_set = _parse_scoped_gate_set(scoped_gates) if scoped_reason else None
     eff_skip_speed = skip_speed_gate or (
@@ -1910,6 +1961,8 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
     telemetry: dict = {"syncTiers": {}, "gateSecs": {}}
     if scoped_reason:
         telemetry["releaseScope"] = "scoped"
+    if isinstance(resolved_tier_plan, dict) and resolved_tier_plan.get("releaseTier"):
+        telemetry["releaseTier"] = str(resolved_tier_plan["releaseTier"])
     _reset_gate_passes()
     try:
         audit_script = os.path.join(APP_SRC_ROOT, "build", "audit_i18n.py")
@@ -1948,9 +2001,11 @@ def sync_command_app(*, skip_release_gates: bool = False, skip_i18n_audit: bool 
             overlap_speed_gate=not (eff_skip_speed or gates_passed),
             _speed_done=speed_done,
             scoped_gates=scoped_set,
+            tier_plan=resolved_tier_plan,
+            speed_args=tier_speed_args,
         )
         if not speed_done:
-            run_speed_gate(skip_reason=eff_skip_speed or gates_passed, telemetry=telemetry)
+            run_speed_gate(skip_reason=eff_skip_speed or gates_passed, telemetry=telemetry, speed_args=tier_speed_args)
 
         os.makedirs(APP_OUT, exist_ok=True)
         copied = 0
@@ -2204,6 +2259,8 @@ def _telemetry_payload(telemetry: dict) -> dict:
         tel_payload["keptGates"] = len(telemetry["keptGates"])
     if telemetry.get("releaseScope"):
         tel_payload["releaseScope"] = telemetry["releaseScope"]
+    if telemetry.get("releaseTier"):
+        tel_payload["releaseTier"] = telemetry["releaseTier"]
     return tel_payload
 
 
@@ -2299,6 +2356,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="For release_batch.py preflight: run only the RELEASE_GATES that open no browser, in parallel; nothing is "
              "synced (with --dry: list them).",
     )
+    parser.add_argument(
+        "--tier-plan",
+        default="",
+        metavar="PATH",
+        help="Optional release_tiers.py JSON plan file for tier subsetting (ISABI_TIERS=on) and telemetry.",
+    )
     return parser
 
 
@@ -2308,7 +2371,7 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.scoped_gate and not args.scoped_fast_track:
         parser.error("--scoped-gate requires --scoped-fast-track")
     if args.browser_free_gates and (args.skip_release_gates or args.gates_passed or args.scoped_fast_track
-                                    or args.skip_speed_gate or args.skip_i18n_audit):
+                                    or args.skip_speed_gate or args.skip_i18n_audit or args.tier_plan):
         parser.error("--browser-free-gates runs gates only: it takes no other option but --dry")
     return args
 
@@ -2366,6 +2429,9 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
     else:
         i18n_step = f"Command Center i18n audit -> RUN {audit_script}"
 
+    tier_plan = _resolve_tier_plan(getattr(args, "tier_plan", "") or None)
+    tier_active = isinstance(tier_plan, dict) and tier_plan.get("mode") == "on" and not tier_plan.get("runAll")
+    tier_speed_args = _speed_args_for_tier_plan(tier_plan)
     scoped_reason = getattr(args, "scoped_fast_track", None) or ""
     scoped_gates = getattr(args, "scoped_gate", None) or []
     gates_step = (
@@ -2375,6 +2441,8 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         if skip_gates
         else f"Offline release gates -> SCOPED FAST-TRACK ({scoped_reason}; {len(scoped_gates)} scoped gate(s) + post-sync bundle gates)"
         if scoped_reason
+        else f"Offline release gates -> TIER {tier_plan.get('displayName') or tier_plan.get('releaseTier')} ({len(tier_plan.get('selectedGates') or ())} of {len(RELEASE_GATES)} RELEASE_GATES)"
+        if tier_active
         else f"Offline release gates -> RUN {len(RELEASE_GATES)} RELEASE_GATES checks"
     )
     post_step = (
@@ -2389,7 +2457,7 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
     speed_step = (
         f"Screen speed gate -> SKIP ({speed_skip})"
         if speed_skip
-        else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(SPEED_GATE_ARGS)} (checks only, the stopwatch runs after the deploy; not skipped by --skip-release-gates)"
+        else f"Screen speed gate -> RUN {SPEED_GATE[0]}/{SPEED_GATE[1]} {' '.join(tier_speed_args)} (checks only, the stopwatch runs after the deploy; not skipped by --skip-release-gates)"
     )
 
     print(f"  Shell    : v{ver} (sw.js, index.html, manifest.json ?v= parity OK)")
@@ -2425,6 +2493,7 @@ def main(argv: list[str] | None = None) -> int:
         gates_passed=args.gates_passed or "",
         scoped_fast_track=getattr(args, "scoped_fast_track", None) or "",
         scoped_gates=getattr(args, "scoped_gate", None) or [],
+        tier_plan=getattr(args, "tier_plan", "") or None,
     )
     return 0
 
