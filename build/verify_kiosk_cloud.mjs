@@ -2092,9 +2092,10 @@ console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind t
   };
   const twinId = 'hsp-depl-pos-launa-20261209-abcdef';
   const t1 = await twinStore(CUSTOM_P5, 'hsp_inv_depletion', [{ id: twinId, company: 'La Una', voided: true, void_reason: 'x', updated_at: '9999-12-31T00:00:00Z', rev: 1 }]);
-  ok('NEGATIVE: a lowercase voided twin of a till depletion row is ignored as server-owned and never stored',
-    t1.json.ignoredServerOwned === 1 && d1.rows("SELECT COUNT(*) n FROM industry_custom_rows WHERE UPPER(row_id) = ?", twinId.toUpperCase())[0].n === 0
-    && isServerOwnedCustomRow('hsp_pos', 'pos-launa-20261209-abcdef') && isServerOwnedCustomRow('hsp_inv_counts', 'hsp-cnt-pos-launa-cntp5open0001'), t1);
+  const t2 = await twinStore(CUSTOM_P5, 'hsp_pos', [{ id: ['POS-LAUNA-20261209-ABCDEF'], company: 'La Una', voided: true, rev: 1 }]);
+  ok('NEGATIVE: a lowercase voided twin of a till depletion row (or a list id naming a till row) is ignored as server-owned and never stored',
+    t1.json.ignoredServerOwned === 1 && t2.json.ignoredServerOwned === 1 && d1.rows("SELECT COUNT(*) n FROM industry_custom_rows WHERE UPPER(row_id) = ?", twinId.toUpperCase())[0].n === 0
+    && isServerOwnedCustomRow('hsp_pos', 'pos-launa-20261209-abcdef') && isServerOwnedCustomRow('hsp_inv_counts', 'hsp-cnt-pos-launa-cntp5open0001'), { t1, t2 });
   const tillLow = 'WF::hsp_inv_depletion::hsp-depl-pos-launa-20261201-abcdef';
   const k7 = await invEdit(ENTRY_P5, {
     [tillLow]: { company: 'La Una', voided_at: '2026-12-09T10:00:00Z', rev: 1 },

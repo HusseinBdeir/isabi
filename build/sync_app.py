@@ -361,6 +361,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_kiosk_optical_and_bio_sync.mjs", "node"),
     ("isabi-app", "build/verify_seat_preview_resume.mjs", "node"),   # a seat preview (Impersonate) is never resumed on reopening; Face ID decides the seat
     ("isabi-app", "build/verify_records_rbac_parity.py", "python"),  # Local server.py vs Edge d1_store.js /api/records RBAC & DDL parity
+    ("isabi-app", "build/verify_hsp_inv_guard_srv.py", "python"),  # server.py Hospitality stock count gate (POS Phase 5), mirrors verify_kiosk_cloud.mjs
     ("isabi-app", "build/verify_face_pad_unit.mjs", "node"),        # passive Face ID liveness + PAD + source bypass guards
     ("isabi-app", "build/verify_desktop_idle_autolock.mjs", "node"), # per-seat desktop idle auto-lock, DOM scrub, draft restore & RBAC parity
     ("isabi", "build/verify_passkeys_edge.mjs", "node"),            # WebAuthn FIDO2 Passkeys Edge + server.py parity, replay/clone/RLS guards
@@ -483,6 +484,7 @@ RELEASE_GATES = [
     ("isabi-app", "build/verify_hsp_pos_phase1.mjs", "node"), # Phase 1 Hospitality Unified #hsp_menu Studio, Modifier Groups, Omega Importer & pos_catalog_sync
     ("isabi-app", "build/verify_speed_fleet_and_phone.mjs", "node"), # Cold Fleet Bucket Index (<300ms) + 4x CPU top-3 screen repeat memoization parity across 6 verticals
     ("isabi-app", "build/verify_hsp_pos_phase2.mjs", "node"), # Phase 2 Hospitality Floor, Beach & Cabana Studio, qr_token Phase 6 hook & pos_floor_sync / pos_catalog_sync parity
+    ("isabi-app", "build/verify_hsp_pos_phase5.mjs", "node"), # Phase 5 Hospitality inventory: 3-level recipe depletion, WAC, blind counts (count point, Post Variance / Dismiss), R3, GL legs & Collect Folio
     ("isabi", "build/verify_release_fast_track.py", "python"), # Deterministic diff-scoped fast-track classifier, sync_app subsetting, pass-cache isolation & post-sweep
     ("isabi", "build/verify_gate_clock.py", "python"),         # a gate's limit is its own time: its queue for the browser slot does not count (_gate_clock.py)
     ("isabi", "build/verify_push_guard.py", "python"),         # no push to main while another session's release holds the lock (release_lock.py push-guard)

@@ -2096,13 +2096,14 @@ function hspInvRowEditTargetEdge(ek, ev) {
   const o = (ev && typeof ev === 'object') ? ev : {};
   const parts = key.split('::');
   if (parts.length < 3) return null;
-  const snap = String((o.void_snapshot && o.void_snapshot.domainTblKey) || o.domainTblKey || '').trim().toLowerCase();
+  const snapRaw = (o.void_snapshot && o.void_snapshot.domainTblKey) || o.domainTblKey || '';
+  const ids = hspInvUniqUpperIds([parts.slice(2).join('::'), typeof o.primaryId === 'string' ? o.primaryId : '']);
+  // A list or object bucket name reads as that bucket in the Command Center: refused.
+  if (typeof snapRaw !== 'string') return { ids, badPrimaryId: true };
+  const snap = snapRaw.trim().toLowerCase();
   const p1 = String(parts[1] || '').trim().toLowerCase();
   if (!HSP_INV_GUARD_BKTS_EDGE.includes(snap) && !HSP_INV_GUARD_BKTS_EDGE.includes(p1)) return null;
-  return {
-    ids: hspInvUniqUpperIds([parts.slice(2).join('::'), typeof o.primaryId === 'string' ? o.primaryId : '']),
-    badPrimaryId: o.primaryId != null && typeof o.primaryId !== 'string'
-  };
+  return { ids, badPrimaryId: o.primaryId != null && typeof o.primaryId !== 'string' };
 }
 function hspInvEditSigEdge(o) {
   if (!o || typeof o !== 'object') return '';
@@ -9097,6 +9098,8 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
         const cmChk = validateCatalogMediaRowEdge(rawR);
         if (!cmChk.ok) return jsonResponse({ ok: false, error: cmChk.error }, cmChk.status);
       }
+      const ridRaw = rawR.id != null ? rawR.id : rawR.code;
+      if (ridRaw != null && typeof ridRaw === 'object') { ignoredServerOwned++; continue; }
       const rid = String(rawR.id || rawR.code || '').trim();
       if (!rid) continue;
       if (isServerOwnedCustomRow(bucket, rid)) { ignoredServerOwned++; continue; }
@@ -9293,7 +9296,8 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (isCatMediaEdit && !canDomCatMedia) {
       return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to modify catalog media edits.' }, 403);
     }
-    if (!canDomTrdRes && hspInvRowEditTargetEdge(ek, rawEv)) {
+    if (!canDomTrdRes && String(ek).split('::').length >= 3) {
+      // The stored edit is read too: an incoming edit naming no guarded bucket may still overwrite a guarded one.
       const exHe = await env.DB.prepare('SELECT payload_json FROM industry_row_edits WHERE edit_key = ?1').bind(ek).first();
       if (await isHspInvGuardedEditEdge(ek, rawEv, exHe ? safeJsonParse(exHe.payload_json, null) : null, hspInvLookDom)) {
         return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.' }, 403);
@@ -10953,7 +10957,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
       const edTblI = String(iv.domainTblKey || '').trim().toLowerCase();
       if ((TRD_RES_DOM_BKTS_EDGE.has(edTblI) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek))) && !canManageTrdRes) continue;
       if ((CATALOG_MEDIA_DOM_BKTS_EDGE.has(edTblI) || CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(String(ek))) && !canManageCatMedia) continue;
-      if (!canManageTrdRes && hspInvRowEditTargetEdge(ek, iv) && await isHspInvGuardedEditEdge(ek, iv, prevIre[ek] || null, hspInvLookRls)) continue;
+      if (!canManageTrdRes && await isHspInvGuardedEditEdge(ek, iv, prevIre[ek] || null, hspInvLookRls)) continue;
       const iCo = String(iv.company || iv.fromCo || iv.resort || iv.entity || '').trim();
       const iInd = inferDomainIndustry(iv, ek);
       if (iCo && canAccessCompany(session, iCo) && (!iInd || canAccessGeoIndustrySession(session, iInd))) safeIre[ek] = iv;
@@ -12710,7 +12714,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         if (pv) safeIre[ek] = pv;
         continue;
       }
-      if (!canManageTrdRes && hspInvRowEditTargetEdge(ek, iv || pv) && await isHspInvGuardedEditEdge(ek, iv, pv, hspInvLookLock)) {
+      if (!canManageTrdRes && await isHspInvGuardedEditEdge(ek, iv, pv, hspInvLookLock)) {
         if (pv) safeIre[ek] = pv;
         continue;
       }
