@@ -2026,6 +2026,39 @@ console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind t
   const g6 = await invStore(CUSTOM_P5, [], [{ bucket: 'hsp_inv_moves', id: adj.id }]);
   ok('NEGATIVE: a Custom seat with modify and void rights cannot rewrite or purge a posted count variance',
     g5.status === 403 && g6.status === 403 && moveRow(adj.id)?.kind === 'count_adjust' && moveRow(adj.id)?.lines[0].qty === -1, { g5, g6 });
+
+  // The same gate holds for row edits: a workflow patch or a void keyed on the adjustment, and any change
+  // to the count it closed, are refused; an ordinary receipt can still be voided (control).
+  const invEdit = async (session, edits, extra) => {
+    const body = Object.assign({ industryCustomRows: {}, industryRowEdits: edits }, extra || {});
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, session, body);
+    return { status: res.status, json: await res.json() };
+  };
+  const editRow = ek => d1.rows('SELECT payload_json FROM industry_row_edits WHERE edit_key = ?', ek)[0] || null;
+  const e1 = await invEdit(CUSTOM_P5, { [`WF::hsp_inv_moves::${adj.id}`]: { company: 'La Una', voided: true, rev: 1 } });
+  const e2 = await invEdit(CUSTOM_P5, { [`Hospitality & Resorts::Stock Movements::${adj.id}`]: { company: 'La Una', primaryId: adj.id, voided: true, void_snapshot: { domainTblKey: 'hsp_inv_moves' }, rev: 1 } });
+  const e3 = await invEdit(CUSTOM_P5, { 'WF::hsp_inv_moves::MOV-LAU-GRN-P5GATE01': { company: 'La Una', voided: true, rev: 1 } });
+  ok('NEGATIVE: a Custom seat cannot void a posted count variance through a row edit (workflow key or void key); voiding a receipt still works (control)',
+    e1.status === 403 && e2.status === 403 && !editRow(`WF::hsp_inv_moves::${adj.id}`) && !editRow(`Hospitality & Resorts::Stock Movements::${adj.id}`)
+    && e3.status === 200 && Boolean(editRow('WF::hsp_inv_moves::MOV-LAU-GRN-P5GATE01')), { e1, e2, e3 });
+  // The count the adjustment closed: a client count row closed by its adjustment cannot be changed by a Custom seat.
+  const cntClient = { id: 'CNT-LAU-P5GATE01', company: 'La Una', date: p5Day, store: 'Pool Bar', count_point: 'close', lines: [{ sku: 'GIN-700', full: 2, partials: [] }], rev: 1 };
+  const adj2 = { id: 'MOV-LAU-ADJ-P5GATE02', company: 'La Una', date: p5Day, kind: 'count_adjust', count_id: cntClient.id, to_store: 'Pool Bar', lines: [{ sku: 'GIN-700', qty: -0.5 }], rev: 1 };
+  const cntStore = async (session, rows) => {
+    const body = { industryCustomRows: { hsp_inv_counts: rows }, industryRowEdits: {} };
+    const req = new Request('https://example.test/app/api/industry_domain_store', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-ISABI-Shell': DEPLOYED_SHELL_VER }, body: JSON.stringify(body) });
+    const res = await handleIndustryDomainStore(req, env, session, body);
+    return { status: res.status, json: await res.json() };
+  };
+  const c1 = await cntStore(CUSTOM_P5, [cntClient]);
+  const c2 = await invStore(SUP_P5, [adj2]);
+  const c3 = await cntStore(CUSTOM_P5, [Object.assign({}, cntClient, { count_point: 'open', lines: [{ sku: 'GIN-700', full: 9, partials: [] }], rev: 2 })]);
+  const c4 = await invEdit(CUSTOM_P5, { [`WF::hsp_inv_counts::${cntClient.id}`]: { company: 'La Una', voided: true, rev: 1 } });
+  const cntRowNow = d1.rows("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_counts' AND row_id = ?", cntClient.id).map(r => JSON.parse(r.payload_json))[0];
+  ok('NEGATIVE: once a count is posted, a Custom seat cannot change its lines or count point, or void it',
+    c1.status === 200 && c2.status === 200 && c3.status === 403 && c4.status === 403 && cntRowNow && cntRowNow.count_point === 'close' && cntRowNow.lines[0].full === 2,
+    { c1, c2, c3, c4, cntRowNow });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

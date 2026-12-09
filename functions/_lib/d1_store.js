@@ -2008,6 +2008,89 @@ function isHspInvPrivilegedMutationEdge(bucket, incoming, prior) {
   return sig(incoming || {}) !== sig(prior);
 }
 
+// A blind count that has been posted or dismissed (a live count_adjust / count_dismiss names it) is closed:
+// only an Owner or Supervisor may change, void or purge it, so the posted adjustment never drifts from its count.
+const HSP_INV_COUNT_CLOSE_KINDS_EDGE = new Set(['count_adjust', 'count_dismiss']);
+const HSP_INV_GUARD_BKTS_EDGE = ['hsp_inv_moves', 'hsp_inv_counts'];
+
+// Looks rows up in the stored document first, then in D1.
+function makeHspInvGuardLookupEdge(db, prevDoc) {
+  const icr = (prevDoc && prevDoc.industryCustomRows && typeof prevDoc.industryCustomRows === 'object') ? prevDoc.industryCustomRows : {};
+  const moves = Array.isArray(icr.hsp_inv_moves) ? icr.hsp_inv_moves : [];
+  const moveById = new Map();
+  const closed = new Set();
+  for (const m of moves) {
+    if (!m || typeof m !== 'object') continue;
+    const id = String(m.id || m.code || '').trim().toUpperCase();
+    if (id) moveById.set(id, m);
+    if (!m.voided && HSP_INV_COUNT_CLOSE_KINDS_EDGE.has(String(m.kind || '').trim()) && m.count_id) closed.add(String(m.count_id).trim().toUpperCase());
+  }
+  return {
+    async move(id) {
+      const key = String(id || '').trim();
+      if (!key) return null;
+      if (moveById.has(key.toUpperCase())) return moveById.get(key.toUpperCase());
+      if (!db) return null;
+      try {
+        const r = await db.prepare("SELECT payload_json FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves' AND row_id = ?1").bind(key).first();
+        return r ? safeJsonParse(r.payload_json, null) : null;
+      } catch (_) { return null; }
+    },
+    async countClosed(id) {
+      const key = String(id || '').trim();
+      if (!key) return false;
+      if (closed.has(key.toUpperCase())) return true;
+      if (!db) return false;
+      try {
+        const r = await db.prepare("SELECT row_id FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves' AND COALESCE(voided, 0) = 0 AND json_extract(payload_json, '$.count_id') = ?1 AND json_extract(payload_json, '$.kind') IN ('count_adjust', 'count_dismiss') LIMIT 1").bind(key).first();
+        return Boolean(r);
+      } catch (_) { return false; }
+    }
+  };
+}
+
+// Custom rows: a privileged stock movement (above) or a changed / voided closed count.
+async function isHspInvGuardedRowMutationEdge(bucket, incoming, prior, look) {
+  if (isHspInvPrivilegedMutationEdge(bucket, incoming, prior)) return true;
+  if (String(bucket || '').trim().toLowerCase() !== 'hsp_inv_counts' || !prior) return false;
+  const sig = o => JSON.stringify([o.company || '', o.date || '', o.store || '', o.count_point || '', o.lines || [], Boolean(o.voided)]);
+  if (sig(incoming || {}) === sig(prior)) return false;
+  return Boolean(look && await look.countClosed(prior.id || prior.code));
+}
+
+// Row edits reach a stock movement or count as WF::<bucket>::<id> (patch or void) or as a void keyed
+// <industry>::<bucket or title>::<id> whose snapshot names the bucket (the Command Center applies both).
+function hspInvRowEditTargetEdge(ek, ev) {
+  const key = String(ek || '');
+  for (const bk of HSP_INV_GUARD_BKTS_EDGE) {
+    const pre = `WF::${bk}::`;
+    if (key.toLowerCase().startsWith(pre.toLowerCase())) return { bucket: bk, id: key.slice(pre.length).trim() };
+  }
+  const parts = key.split('::');
+  if (parts.length < 3) return null;
+  const o = (ev && typeof ev === 'object') ? ev : {};
+  const snap = String((o.void_snapshot && o.void_snapshot.domainTblKey) || o.domainTblKey || '').trim().toLowerCase();
+  const p1 = String(parts[1] || '').trim().toLowerCase();
+  const bk = HSP_INV_GUARD_BKTS_EDGE.find(b => b === snap || b === p1);
+  return bk ? { bucket: bk, id: String(o.primaryId || parts.slice(2).join('::')).trim() } : null;
+}
+function hspInvEditSigEdge(o) {
+  if (!o || typeof o !== 'object') return '';
+  const c = {};
+  Object.keys(o).sort().forEach(k => { if (!/^(updated_at|updatedAt|rev|_revBumped|_syncedAt)$/.test(k)) c[k] = o[k]; });
+  return JSON.stringify(c);
+}
+async function isHspInvGuardedEditEdge(ek, iv, pv, look) {
+  const tg = hspInvRowEditTargetEdge(ek, iv) || hspInvRowEditTargetEdge(ek, pv);
+  if (!tg || !tg.id || !look) return false;
+  if (iv && pv && hspInvEditSigEdge(iv) === hspInvEditSigEdge(pv)) return false;
+  if (tg.bucket === 'hsp_inv_moves') {
+    const row = await look.move(tg.id);
+    return Boolean(row && HSP_INV_PRIVILEGED_KINDS_EDGE.has(String(row.kind || '').trim()));
+  }
+  return Boolean(await look.countClosed(tg.id));
+}
+
 function canManageTrdReservationsSession(session) {
   if (!session) return false;
   if (session.build_ticket) return true;
@@ -8813,6 +8896,7 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
   const canDomExp = Boolean(seatLensDom && seatLensDom.expenses);
   const canDomTax = Boolean(seatLensDom && seatLensDom.tax);
   const canDomTrdRes = canManageTrdReservationsSession(session);
+  const hspInvLookDom = makeHspInvGuardLookupEdge(env && env.DB, null);
   const canDomCatMedia = canManageCatalogMediaSession(session);
   const canDomTrdPacking = canManageTrdPackingScanSession(session);
   const canDomTrdLc = canManageTrdLandedAllocSession(session);
@@ -8983,9 +9067,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
       const rid = String(rawR.id || rawR.code || '').trim();
       if (!rid) continue;
       if (isServerOwnedCustomRow(bucket, rid)) { ignoredServerOwned++; continue; }
-      if (bLow === 'hsp_inv_moves' && !canDomTrdRes) {
+      if ((bLow === 'hsp_inv_moves' || bLow === 'hsp_inv_counts') && !canDomTrdRes) {
         const exInv = await env.DB.prepare('SELECT payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2').bind(bucket, rid).first();
-        if (isHspInvPrivilegedMutationEdge(bucket, rawR, exInv ? safeJsonParse(exInv.payload_json, null) : null)) {
+        if (await isHspInvGuardedRowMutationEdge(bucket, rawR, exInv ? safeJsonParse(exInv.payload_json, null) : null, hspInvLookDom)) {
           return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.' }, 403);
         }
       }
@@ -9175,6 +9259,12 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     }
     if (isCatMediaEdit && !canDomCatMedia) {
       return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to modify catalog media edits.' }, 403);
+    }
+    if (!canDomTrdRes && hspInvRowEditTargetEdge(ek, rawEv)) {
+      const exHe = await env.DB.prepare('SELECT payload_json FROM industry_row_edits WHERE edit_key = ?1').bind(ek).first();
+      if (await isHspInvGuardedEditEdge(ek, rawEv, exHe ? safeJsonParse(exHe.payload_json, null) : null, hspInvLookDom)) {
+        return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.' }, 403);
+      }
     }
     if (isCatMediaEdit) {
       const cmEdCheck = validateCatalogMediaRowEdge(rawEv, { requireTarget: false });
@@ -9394,9 +9484,9 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (CATALOG_MEDIA_DOM_BKTS_EDGE.has(bk.toLowerCase()) && !canDomCatMedia) {
       return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to purge catalog media records.' }, 403);
     }
-    if (bk.toLowerCase() === 'hsp_inv_moves' && !canDomTrdRes) {
+    if ((bk.toLowerCase() === 'hsp_inv_moves' || bk.toLowerCase() === 'hsp_inv_counts') && !canDomTrdRes) {
       const exPurgeInv = await env.DB.prepare('SELECT payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2').bind(bk, rid).first();
-      if (exPurgeInv && isHspInvPrivilegedMutationEdge(bk, null, safeJsonParse(exPurgeInv.payload_json, null))) {
+      if (exPurgeInv && await isHspInvGuardedRowMutationEdge(bk, null, safeJsonParse(exPurgeInv.payload_json, null), hspInvLookDom)) {
         return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.' }, 403);
       }
     }
@@ -9452,6 +9542,13 @@ export async function handleIndustryDomainStore(request, env, session, body, ctx
     if (!ek || isServerOwnedRowEditKey(ek)) continue;
     if (TRD_RES_EDIT_KEY_RE_EDGE.test(ek) && !canDomTrdRes) {
       return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to purge stock reservation edits.' }, 403);
+    }
+    if (!canDomTrdRes) {
+      const exPe = await env.DB.prepare('SELECT payload_json FROM industry_row_edits WHERE edit_key = ?1').bind(ek).first();
+      const exPeObj = exPe ? safeJsonParse(exPe.payload_json, null) : null;
+      if (exPeObj && hspInvRowEditTargetEdge(ek, exPeObj) && await isHspInvGuardedEditEdge(ek, null, exPeObj, hspInvLookDom)) {
+        return jsonResponse({ ok: false, error: 'Owner or Supervisor permission required to post a count, dismiss a count or set opening stock.' }, 403);
+      }
     }
     if (CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(ek) && !canDomCatMedia) {
       return jsonResponse({ ok: false, error: 'Owner, Supervisor, or catalog manager permission required to purge catalog media edits.' }, 403);
@@ -10475,6 +10572,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
   const sessEmail = String(session.email || '').trim().toLowerCase();
   const canManageSeats = canManageUsersSeat(session);
   const canManageTrdRes = canManageTrdReservationsSession(session);
+  const hspInvLookRls = makeHspInvGuardLookupEdge(db, prev);
   const canManageCatMedia = canManageCatalogMediaSession(session);
   const canSyncRlsBooks = Boolean((getSessionSeatLens(session) || {}).books);
 
@@ -10765,7 +10863,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
           continue;
         }
         if (!pr && (!irCo || !canAccessCompany(session, irCo) || (irInd && !canAccessGeoIndustrySession(session, irInd)))) continue;
-        if (!canManageTrdRes && isHspInvPrivilegedMutationEdge(bk, ir, pr)) {
+        if (!canManageTrdRes && await isHspInvGuardedRowMutationEdge(bk, ir, pr, hspInvLookRls)) {
           if (pr) {
             outB.push(pr);
             kept.add(rid);
@@ -10784,7 +10882,7 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
         const prCo = String(pr.company || pr.fromCo || pr.resort || pr.entity || '').trim();
         const prInd = inferDomainIndustry(pr, bk);
         if (!prCo || !canAccessCompany(session, prCo) || (prInd && !canAccessGeoIndustrySession(session, prInd))) outB.push(pr);
-        else if (!canManageTrdRes && isHspInvPrivilegedMutationEdge(bk, null, pr)) outB.push(pr);
+        else if (!canManageTrdRes && await isHspInvGuardedRowMutationEdge(bk, null, pr, hspInvLookRls)) outB.push(pr);
       }
       safeIcr[bk] = outB;
     }
@@ -10810,12 +10908,19 @@ async function enforceSyncRlsOnStoreDoc(db, incomingDoc, prevDoc, session) {
       const pCo = pv && typeof pv === 'object' ? String(pv.company || pv.fromCo || pv.resort || pv.entity || '').trim() : '';
       const pInd = (pv && typeof pv === 'object') ? inferDomainIndustry(pv, ek) : '';
       if (!pCo || !canAccessCompany(session, pCo) || (pInd && !canAccessGeoIndustrySession(session, pInd))) safeIre[ek] = pv;
+      else if (!canManageTrdRes && hspInvRowEditTargetEdge(ek, pv)) {
+        const ivSame = incIre[ek];
+        if (!ivSame || hspInvEditSigEdge(ivSame) !== hspInvEditSigEdge(pv)) {
+          if (await isHspInvGuardedEditEdge(ek, ivSame || null, pv, hspInvLookRls)) safeIre[ek] = pv;
+        }
+      }
     }
     for (const [ek, iv] of Object.entries(incIre)) {
       if (ek in safeIre || !iv || typeof iv !== 'object') continue;
       const edTblI = String(iv.domainTblKey || '').trim().toLowerCase();
       if ((TRD_RES_DOM_BKTS_EDGE.has(edTblI) || TRD_RES_EDIT_KEY_RE_EDGE.test(String(ek))) && !canManageTrdRes) continue;
       if ((CATALOG_MEDIA_DOM_BKTS_EDGE.has(edTblI) || CATALOG_MEDIA_EDIT_KEY_RE_EDGE.test(String(ek))) && !canManageCatMedia) continue;
+      if (!canManageTrdRes && hspInvRowEditTargetEdge(ek, iv) && await isHspInvGuardedEditEdge(ek, iv, prevIre[ek] || null, hspInvLookRls)) continue;
       const iCo = String(iv.company || iv.fromCo || iv.resort || iv.entity || '').trim();
       const iInd = inferDomainIndustry(iv, ek);
       if (iCo && canAccessCompany(session, iCo) && (!iInd || canAccessGeoIndustrySession(session, iInd))) safeIre[ek] = iv;
@@ -12031,6 +12136,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
   if (isFullSyncWriteSeat) return;
   const prev = (prevDoc && typeof prevDoc === 'object') ? prevDoc : {};
   const isReadOnly = !perms.modifyText && !perms.modifyData;
+  const hspInvLookLock = makeHspInvGuardLookupEdge(db, prev);
 
   if (incomingDoc.customRecords && typeof incomingDoc.customRecords === 'object') {
     const prevCr = (prev.customRecords && typeof prev.customRecords === 'object') ? prev.customRecords : {};
@@ -12382,7 +12488,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
           }
           continue;
         }
-        if (!canManageTrdRes && isHspInvPrivilegedMutationEdge(bk, ir, pr)) {
+        if (!canManageTrdRes && await isHspInvGuardedRowMutationEdge(bk, ir, pr, hspInvLookLock)) {
           if (pr) {
             outB.push(pr);
             kept.add(rid);
@@ -12508,7 +12614,7 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
       }
       for (const pr of pList) {
         const rid = pr && String(pr.id || pr.code || '').trim();
-        if (rid && !kept.has(rid) && (!isFullSyncWriteSeat || (!canManageTrdRes && isHspInvPrivilegedMutationEdge(bk, null, pr)))) outB.push(pr);
+        if (rid && !kept.has(rid)) outB.push(pr);
       }
       safeIcr[bk] = outB;
     }
@@ -12568,6 +12674,10 @@ async function enforceSyncRoleWriteLocks(db, incomingDoc, prevDoc, session, audi
         continue;
       }
       if (isCatMediaEdSync && !canManageCatMedia) {
+        if (pv) safeIre[ek] = pv;
+        continue;
+      }
+      if (!canManageTrdRes && hspInvRowEditTargetEdge(ek, iv || pv) && await isHspInvGuardedEditEdge(ek, iv, pv, hspInvLookLock)) {
         if (pv) safeIre[ek] = pv;
         continue;
       }
