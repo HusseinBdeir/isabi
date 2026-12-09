@@ -6142,7 +6142,8 @@ def _preflight_host_max(*, leader_sync_live: bool, on_battery: bool, quiet_host:
 
 @contextlib.contextmanager
 def _acquire_host_preflight_slot(store_root: Path, *, slug: str, branch: str, holder: str, say, priority: bool = False):
-    """FIFO host preflight slot limiting concurrent preflight sandboxes & heavy builds on the host. `priority`: the
+    """FIFO host preflight slot limiting concurrent preflight suites & heavy builds on the host (a preflight's merge
+    and static checks run before it asks: "quick part first" in preflight). `priority`: the
     preflight of a change the owner put first in line goes ahead of the ones that wait (_host_slot_key)."""
     if _throttle_flag_off(PREFLIGHT_THROTTLE_ENV):
         yield
@@ -6389,7 +6390,12 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
     root.mkdir(parents=True, exist_ok=True)
     _preflight_claim(root)
 
-    def run() -> tuple[str, str]:
+    def run(slot_held: bool = False):
+        """The preflight's steps, as a generator. It merges main plus this change and runs the seconds-fast static
+        checks, then pauses once (`yield`, giving the main it merged onto) before its first step that needs the host
+        slot; the caller takes the slot and resumes it. It returns (state, message) at its end, or at once on a CLASH
+        or a static check that failed: those never wait for the slot (see "quick part first" below). With
+        `slot_held` (started again inside the slot) it never pauses."""
         _preflight_cleanup(cwd, app, root, keep_claim=True)
         # The ticket these commits had is void from here: a preflight that now fails, or clashes with a main that has
         # moved, must not leave the older pass standing. (After the claim: never under a preflight that is running.)
@@ -6457,10 +6463,17 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             units.insert(max((n + 1 for n, u in enumerate(units) if u["step"] == "static"), default=0), bf_unit)
         bf_passes: Path | None = None   # its gate passes, handed to the sync step when the trees are still the same
         tkey, trees = _trees_key(wt_site, wt_app)
-        have = _load_passes(tkey) if _passes_on() else {}
-        void_at = _void_at(cwd, parts) if have else None
-        if void_at is not None:   # passes from before that failure do not answer it: those steps run again
-            have = {k: v for k, v in have.items() if (RL._parse_iso(str(v.get("at") or "")) or void_at) > void_at}
+
+        def load_have() -> dict[str, dict]:
+            """The passes kept for these trees, read now: again after the wait for the slot (a pass may have grown
+            too old meanwhile, or a preflight of these commits failed on another PC)."""
+            got = _load_passes(tkey) if _passes_on() else {}
+            void_at = _void_at(cwd, parts) if got else None
+            if void_at is not None:   # passes from before that failure do not answer it: those steps run again
+                got = {k: v for k, v in got.items() if (RL._parse_iso(str(v.get("at") or "")) or void_at) > void_at}
+            return got
+
+        have = load_have()
         env = _lead_env(holder)
         for k in _PASS_SKIP_ENVS:                       # a preflight is a check: this shell's shortcuts do not apply to it
             env.pop(k, None)
@@ -6479,6 +6492,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
         idx = 0
         ran: list[str] = []
         bat_reruns: dict[str, int] = {}
+        in_slot = slot_held   # the host slot is taken (held already, or the caller resumed this after its one pause)
         pf_t0 = _mono()
         pf_sync_wait_s = 0.0
         pf_gate_queued: dict[str, float] = {}
@@ -6508,6 +6522,17 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             if key in ran:   # passed earlier in this run, beside a suite that failed on battery
                 idx += 1
                 continue
+            if not in_slot and (unit["step"] != "static" or key == BROWSER_FREE_KEY):
+                # The quick part is done: the change merged and the seconds-fast checks passed. Only now does this
+                # preflight wait for the host slot. Its own clock (preflightSecs) leaves that wait out, as before.
+                n_quick = sum(1 for k in ran if k.startswith("static:"))
+                say(f"[preflight] merged onto main; {n_quick} quick check{'s' if n_quick != 1 else ''} passed in "
+                    f"{max(0.0, _mono() - pf_t0):.0f}s; next: {label}, once this preflight has the host slot")
+                t_wait = _mono()
+                yield main
+                in_slot = True
+                pf_t0 += _mono() - t_wait
+                have = load_have()   # read again: kept passes are judged at the time they are used
             if pass_key in have:
                 say(f"[preflight] PASS {label} (already passed on these same trees at {have[pass_key].get('at')})")
                 ran.append(key)
@@ -6681,10 +6706,44 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                           "ticket is written. Join the line now with your usual ship or join command (the same branches and "
                           "gates); a change already in line keeps its place.")
 
+    # Quick part first (owner 2026-12-09). The host slot used to be taken before anything ran, so on 2026-12-09 the
+    # Client Portal Phase 7 preflight waited about 1.5 h in line for it and then failed in 8 s on the form-craft dialog
+    # list, and its next run waited 10 min to find a CLASH. Now the merge (CLASH) and the static checks (STATIC_GATES,
+    # seconds each, no browser) run before the wait, so either answer comes within a minute and a change that cannot
+    # pass never holds a place in line. The trees made for them are kept through the wait and used for the steps
+    # after it; when main moved meanwhile, the preflight starts again inside the slot on the new main (merge and static
+    # checks again: seconds), so its suites still run on the main of the moment.
+    def finish(steps) -> tuple[str, str]:
+        while True:
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+
+    steps = run()
     try:
-        with _acquire_host_preflight_slot(root.parent, slug=slug, branch=name, holder=holder, say=say, priority=first):
-            state, msg = run()
+        try:
+            merged_on = next(steps)
+        except StopIteration as done:   # CLASH, a static check failed, or nothing left that needs the slot
+            state, msg = done.value
+        else:
+            with _acquire_host_preflight_slot(root.parent, slug=slug, branch=name, holder=holder, say=say, priority=first):
+                for repo in (cwd, app):
+                    _fetch_main(repo)
+                now_main = _main_shas(cwd, app)
+                if any(now_main[k] != str(merged_on.get(k) or "") for k in ("app", "site")):
+                    say(f"[preflight] main moved while this preflight waited for the host slot ("
+                        f"{merged_on.get('site', '')[:7]} / {merged_on.get('app', '')[:7]} -> {now_main['site'][:7]} / "
+                        f"{now_main['app'][:7]}): merging and running the quick checks again on the new main")
+                    steps.close()
+                    try:   # run() reads it: a release may have shipped meanwhile
+                        ver = batch_version(cwd, app, level=SV.highest([kind_pf["kind"]]))
+                    except BatchError as exc:   # the live number could not be read just now: the one from the start
+                        say(f"[preflight] note: the shell number is kept as v{ver} ({str(exc).splitlines()[0]})")
+                    steps = run(slot_held=True)
+                state, msg = finish(steps)
     finally:
+        steps.close()
         if not keep:
             _preflight_cleanup(cwd, app, root)
     if state == "FAILED":
