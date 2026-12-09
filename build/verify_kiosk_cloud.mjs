@@ -2059,6 +2059,30 @@ console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind t
   ok('NEGATIVE: once a count is posted, a Custom seat cannot change its lines or count point, or void it',
     c1.status === 200 && c2.status === 200 && c3.status === 403 && c4.status === 403 && cntRowNow && cntRowNow.count_point === 'close' && cntRowNow.lines[0].full === 2,
     { c1, c2, c3, c4, cntRowNow });
+
+  // Case and primaryId do not get around the gate (the Command Center upper-cases ids and reads primaryId),
+  // a void cannot be planted on the next adjustment ref, and till rows stay out of reach in any case.
+  const lowAdj = adj.id.toLowerCase();
+  const k1 = await invEdit(CUSTOM_P5, { [`WF::hsp_inv_moves::${lowAdj}`]: { company: 'La Una', voided: true, rev: 1 } });
+  const k2 = await invEdit(CUSTOM_P5, { 'wf::hsp_inv_moves::MOV-LAU-GRN-P5GATE01': { company: 'La Una', primaryId: adj.id, voided_at: '2026-12-09T10:00:00Z', rev: 2 } });
+  const k3 = await invEdit(CUSTOM_P5, { [`WF::hsp_inv_counts::${cntClient.id.toLowerCase()}`]: { company: 'La Una', voided: true, rev: 1 } });
+  const k4 = await invEdit(ENTRY_P5, { 'WF::hsp_inv_moves::MOV-LAU-ADJ-20261209-0A1B2C3D': { company: 'La Una', voided_at: '2026-12-09T10:00:00Z', rev: 1 } });
+  const k5 = await invStore(CUSTOM_P5, [{ id: 'MOV-LAU-ADJ-20261209-0A1B2C3D', company: 'La Una', date: p5Day, kind: 'grn', to_store: 'Main Store', voided: true, lines: [{ sku: 'GIN-700', qty: 1, cost: 1 }], rev: 1 }]);
+  const k6 = await invStore(CUSTOM_P5, [{ id: lowAdj, company: 'La Una', date: p5Day, kind: 'grn', to_store: 'Main Store', voided: true, lines: [{ sku: 'GIN-700', qty: 1, cost: 1 }], rev: 1 }]);
+  const editKeysNow = d1.rows('SELECT edit_key FROM industry_row_edits').map(x => x.edit_key);
+  ok('NEGATIVE: a lowercase key, a primaryId, a planted void on the next adjustment ref, or a lowercase twin row cannot hide a posted adjustment or a closed count',
+    [k1, k2, k3, k4, k5, k6].every(x => x.status === 403)
+    && !editKeysNow.some(k => /hsp_inv_(moves|counts)::(mov-lau-adj|cnt-lau-p5gate01|MOV-LAU-ADJ-20261209-0A1B2C3D)/i.test(k) || k === 'wf::hsp_inv_moves::MOV-LAU-GRN-P5GATE01')
+    && d1.rows("SELECT COUNT(*) n FROM industry_custom_rows WHERE bucket = 'hsp_inv_moves' AND (row_id = ? OR row_id = 'MOV-LAU-ADJ-20261209-0A1B2C3D')", lowAdj)[0].n === 0,
+    { k1, k2, k3, k4, k5, k6, editKeysNow });
+  const tillLow = 'WF::hsp_inv_depletion::hsp-depl-pos-launa-20261201-abcdef';
+  const k7 = await invEdit(ENTRY_P5, {
+    [tillLow]: { company: 'La Una', voided_at: '2026-12-09T10:00:00Z', rev: 1 },
+    'Hospitality & Resorts::Outlet Depletion::anything': { company: 'La Una', primaryId: 'HSP-DEPL-POS-LAUNA-20261201-ABCDEF', voided: true, void_snapshot: { domainTblKey: 'hsp_inv_depletion' }, rev: 1 }
+  });
+  ok('NEGATIVE: a lowercase till key or a primaryId naming a till row is ignored as server-owned, not stored',
+    k7.status === 200 && k7.json.ignoredServerOwned === 2 && !editRow(tillLow) && !editRow('Hospitality & Resorts::Outlet Depletion::anything')
+    && isServerOwnedRowEditKey(tillLow) && isServerOwnedRowEditKey('x::y::z', { primaryId: 'hsp-cnt-pos-launa-cntp5open0001' }), k7);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
