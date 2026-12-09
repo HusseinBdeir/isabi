@@ -2250,6 +2250,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         MFG_OWN = ["gates:isabi-app: node build/verify_mfg.mjs", "gates:isabi-app: node build/verify_mfg.mjs --mobile"]
         SYNC18 = ("import _sync18  # a module every sync loads\n"
                   'BROWSER_FREE_FLAG = "--browser-free-gates"\n'
+                  'SEED_RELEASE_GATES = (("isabi", "build/verify_y.py", "python"),)   # a list of its own, as in sync_app.py\n'
                   "RELEASE_GATES = [\n"
                   '    ("isabi", "build/verify_y.py", "python"),\n'
                   '    ("isabi-app", "build/verify_rg18.mjs", "node"),\n'
@@ -2284,7 +2285,7 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         # What the stand-in browser-free run writes as passed: bf_said["gates"], plus the Python gates a real run of
         # these lists passes (main lists 3, so a change that brings an isabi tool must show 2: the floor), unless
         # bf_said["bare"] (a run that selected no gate).
-        bf_said: dict[str, object] = {"gates": {}, "clean": True, "bare": False}
+        bf_said: dict[str, object] = {"gates": {}, "clean": True, "bare": False, "only": None}
         BF_FLOOR18 = {"isabi-app/build/verify_py18.py", "isabi-app/build/verify_scan18.py"}
         seen_units: dict[str, dict] = {}
 
@@ -2293,7 +2294,8 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
             rc = fake_exec(unit, log, env, cwd)
             out_p = env.get(RB.GATE_PASSES_OUT_ENV)
             if unit["key"] == BF and rc == 0 and out_p:   # sync_app.py writes each gate there as it passes
-                wrote = set(bf_said["gates"]) | (set() if bf_said["bare"] else BF_FLOOR18)
+                wrote = (set(bf_said["only"]) if bf_said.get("only") is not None
+                         else set(bf_said["gates"]) | (set() if bf_said["bare"] else BF_FLOOR18))
                 pathlib.Path(out_p).write_text(json.dumps({"v": 1, "clean": bf_said["clean"], "gates": {
                     k: {"at": "2026-12-09T12:00:00Z", "secs": 1.0} for k in wrote}}), encoding="utf-8")
             return rc
@@ -2394,8 +2396,8 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                   f"names too), after the browser-free gates (other gates read the suite) [{state}: {msg[:160]} {ks}]")
             V.feature(S, "wt/t18r12", {"build/verify_post18.py": "# post-sync gate, t18r12\n"})
             state, msg, out, ks = lane_ship(site_branch="wt/t18r12", wait_s=0)
-            check(state == "SHIPPED" and ks == ["static:syntax:site", BF],
-                  f"18r a gate that passes only after a sync is never run by itself (it would fail before one) "
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF] and "passes only after a sync" in out,
+                  f"18r a gate that passes only after a sync is never run by itself (it would fail before one), and says so "
                   f"[{state}: {msg[:160]} {ks}]")
             # a sync_app.py that can no longer run the browser-free gates, though main's can: not the lane's at all
             site_nf, line_nf, n0 = mains()[1], line_ids(), len(calls)
@@ -2495,10 +2497,36 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
             line_ur, n0 = line_ids(), len(calls)
             V.feature(S, "wt/t18ur", {"build/sync_app.py": sync_nl.replace("RELEASE_GATES = [\n", "RELEASE_GATES = [*_UNIT18,\n")})
             lane_ur, out_ur = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18ur", push=True)
-            check(lane_ur is None and "cannot be read as plain lists" in out_ur and calls[n0:] == []
+            check(lane_ur is None and "RELEASE_GATES cannot be read as a plain list" in out_ur and calls[n0:] == []
                   and mains()[1] == site_fl and line_ids() == line_ur and not sandboxes(),
-                  f"18r a change whose RELEASE_GATES no literal reading follows is not taken by the lane (it would know of "
-                  f"no gate): nothing run or pushed [{lane_ur} {out_ur[-160:]}]")
+                  f"18r a change whose RELEASE_GATES no literal reading follows is not taken by the lane, though "
+                  f"SEED_RELEASE_GATES and the speed gate still read (it would know of no listed gate): nothing run or "
+                  f"pushed [{lane_ur} {out_ur[-160:]}]")
+            n0 = len(calls)
+            V.feature(S, "wt/t18us", {"build/release_scope.py": SCOPE18.replace(
+                '_X18 = ("isabi-app", "build/verify_scoped18.mjs", "node")', '_X18 = tuple(["isabi-app", "build/verify_scoped18.mjs", "node"])')})
+            lane_us, out_us = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18us", push=True)
+            check(lane_us is None and "release_scope.py names no gate the lane can read" in out_us and calls[n0:] == []
+                  and mains()[1] == site_fl and not sandboxes(),
+                  f"18r a change whose release_scope.py names its gates in a form the lane cannot read (main's it can): "
+                  f"not taken [{lane_us} {out_us[-160:]}]")
+            # the floor, at its edge: one pass short fails, the floor itself passes, a change with no isabi tool has none
+            bf_said["only"] = {"isabi-app/build/verify_py18.py"}
+            try:
+                V.feature(S, "wt/t18f1", {"build/sync_app.py": sync_nl + "# f1\n"})
+                state, msg, out, ks = lane_ship(site_branch="wt/t18f1", wait_s=0)
+                bf_said["only"] = set(BF_FLOOR18)
+                t_f2 = V.feature(S, "wt/t18f2", {"build/sync_app.py": sync_nl + "# f2\n"})
+                state2, msg2, out2, ks2 = lane_ship(site_branch="wt/t18f2", wait_s=0)
+                bf_said["only"] = set()
+                t_f3 = V.feature(S_app, "wt/t18f3", {"build/verify_read18.mjs": "// read, f3\n"})
+                state3, msg3, out3, ks3 = lane_ship(app_branch="wt/t18f3", wait_s=0)
+            finally:
+                bf_said["only"] = None
+            check(state == "FAILED" and "passed 1 gate, fewer than 2" in msg and state2 == "SHIPPED" and mains()[1] == t_f2
+                  and state3 == "SHIPPED" and BF in ks3 and mains()[0] == t_f3,
+                  f"18r the floor: one pass short of it FAILED, exactly it SHIPPED; an isabi-app change with a browser-free "
+                  f"run that passed nothing SHIPPED (no isabi tool, no floor) [{state} / {state2} / {state3}]")
             # a gate lead runs by name in a scoped release (release_scope.py): edited, or newly mapped
             SCOPED_OWN = "gates:isabi-app: node build/verify_scoped18.mjs"
             V.feature(S_app, "wt/t18sc", {"build/verify_scoped18.mjs": "// run by name in a scoped release, changed\n"})

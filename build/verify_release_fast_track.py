@@ -129,6 +129,13 @@ def main() -> int:  # noqa: PLR0915
         os.environ.pop(RB._DRIVE_SCOPED_FIRST_ENV, None)
         os.environ.pop(RB.MICRO_LANE_MAX_BYPASS_ENV, None)
 
+        # ------------------------------------------------------------------ 0. sync_app.py's lists read as plain lists
+        # The scoped classifier and the tools lane (release_batch.py _tools_lane_listed_gates) know the release gates
+        # only through a literal reading of RELEASE_GATES: a rewrite that still runs (`[*_CORE, *_BROWSER]`) would
+        # leave both blind without a word. This gate is in the browser-free tier, so the lane runs it on such a change.
+        check(len(real_known) >= 100,
+              f"0 sync_app.py RELEASE_GATES reads as a plain literal list ({len(real_known)} gates read; 100 at least)")
+
         # ------------------------------------------------------------------ 1. Pure classifier: positive scoped cases
         svg_html = BASE_HTML.replace(
             b'<rect x="9" y="9" width="6" height="6"/>',

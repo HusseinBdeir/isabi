@@ -7529,17 +7529,14 @@ def _tools_lane_scoped_gates(src: bytes) -> list[tuple[str, str, str, tuple[str,
     return out
 
 
-def _tools_lane_listed_gates(src: str) -> tuple[list[tuple[str, str, str, tuple[str, ...]]], tuple[str, str, str] | None]:
-    """The checks a sync_app.py source lists, as (repo, rel, interp, args) in its own order: RELEASE_GATES,
-    SEED_RELEASE_GATES, then the speed gate with SPEED_GATE_ARGS; and the speed gate's own (repo, rel, interp), or
-    None. Read, never run: the last assignment counts, as when the module runs; a source that does not parse, or a
-    list that is no literal, lists nothing."""
-    out: list[tuple[str, str, str, tuple[str, ...]]] = []
+def _tools_lane_literals(src: str, wanted: tuple[str, ...]) -> dict[str, object]:
+    """The value of each top-level assignment to a name in `wanted` in a Python source, read as a literal, never run:
+    the last assignment counts, as when the module runs; one that is no literal (or a source that does not parse)
+    leaves the name out."""
     try:
         body = ast.parse(src).body if src else []
     except (SyntaxError, ValueError):
         body = []
-    wanted = ("RELEASE_GATES", "SEED_RELEASE_GATES", "SPEED_GATE", "SPEED_GATE_ARGS")
     vals: dict[str, object] = {}
     for node in body:
         if isinstance(node, ast.Assign):
@@ -7550,10 +7547,20 @@ def _tools_lane_listed_gates(src: str) -> tuple[list[tuple[str, str, str, tuple[
             continue
         for n in names:
             if n in wanted:
-                try:   # the last assignment counts, as when the module runs; one that cannot be read counts as none
+                try:
                     vals[n] = ast.literal_eval(value)
                 except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
                     vals.pop(n, None)
+    return vals
+
+
+def _tools_lane_listed_gates(src: str) -> tuple[list[tuple[str, str, str, tuple[str, ...]]], tuple[str, str, str] | None]:
+    """The checks a sync_app.py source lists, as (repo, rel, interp, args) in its own order: RELEASE_GATES,
+    SEED_RELEASE_GATES, then the speed gate with SPEED_GATE_ARGS; and the speed gate's own (repo, rel, interp), or
+    None. Read, never run: the last assignment counts, as when the module runs; a source that does not parse, or a
+    list that is no literal, lists nothing."""
+    out: list[tuple[str, str, str, tuple[str, ...]]] = []
+    vals = _tools_lane_literals(src, ("RELEASE_GATES", "SEED_RELEASE_GATES", "SPEED_GATE", "SPEED_GATE_ARGS"))
     seen: set[tuple[str, str, str, tuple[str, ...]]] = set()
 
     def add(item: object, args: tuple[str, ...] = ()) -> tuple[str, str, str] | None:
@@ -7646,11 +7653,16 @@ def _tools_lane_own_gates(plans: dict, lists: dict, wt_site: Path, wt_app: Path)
     units: list[dict] = []
     for (repo, rel, interp, args), source in by_sync + by_lead + by_scope:
         is_new = (repo, rel, interp, args) in new_specs
-        if ((repo, rel) not in changed and not is_new) or rel in lists["post_sync"] or (repo, rel, interp, args) in static:
+        if ((repo, rel) not in changed and not is_new) or (repo, rel, interp, args) in static:
             continue
         if ".." in rel or not _GATE_SCRIPT_RE.match(rel):
             continue
         g = " ".join([f"{repo}:", interp, *(shlex.quote(x) for x in (rel, *args))])
+        if rel in lists["post_sync"]:   # said, so the session knows where it first runs
+            units.append({"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "own": True,
+                          "skip_note": ("passes only after a sync (it reads app/, which only a sync writes): not run "
+                                        "here; its first run is the next release's sync")})
+            continue
         if source == "sync" and f"{repo}/{rel}" in aside:
             units.append({"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "own": True,
                           "skip_note": (f"set aside on this PC since {aside[f'{repo}/{rel}'].get('since') or '?'} (it fails on "
@@ -7677,9 +7689,11 @@ def _tools_lane_own_gates(plans: dict, lists: dict, wt_site: Path, wt_app: Path)
 def _tools_lane_refusal(wt_site: Path, site_main: str) -> str:
     """Why the lane cannot check a change whose isabi part stands in `wt_site` (main plus the change), or "": main's
     build/sync_app.py runs the browser-free release gates and the change's no longer can (the flag moved or dropped,
-    the file gone), or the release's lists can be read on one side only (a change that rewrites RELEASE_GATES as
-    something no literal reading follows, or a main whose lists cannot be read: the lane would know of no gate, or
-    take every gate for new). Nothing after the lane would ever run what it misses: the lane does not take it."""
+    the file gone), or one of the release's lists can be read on one side only (RELEASE_GATES or SEED_RELEASE_GATES,
+    each on its own; the gates build/release_scope.py names): a change that rewrites one as something no literal
+    reading follows, or a main whose lists cannot be read, would leave the lane knowing of no gate, or taking every
+    gate for new. Nothing after the lane would ever run what it misses: the lane does not take it. (Both sides
+    unreadable is verify_release_fast_track.py's to catch: it is in the browser-free tier.)"""
     main_src = _blob(wt_site, f"{site_main}:build/sync_app.py") if site_main else None
     if main_src and f'"{BROWSER_FREE_FLAG}"'.encode() in main_src and _browser_free_unit(wt_site, wt_site) is None:
         return f"its build/sync_app.py no longer runs {BROWSER_FREE_FLAG}, which main's does, so the lane cannot check it"
@@ -7687,15 +7701,24 @@ def _tools_lane_refusal(wt_site: Path, site_main: str) -> str:
         tree_src = (wt_site / "build" / "sync_app.py").read_text(encoding="utf-8", errors="replace")
     except OSError:
         tree_src = ""
-    main_all, main_speed = _tools_lane_listed_gates(main_src.decode("utf-8", errors="replace") if main_src else "")
-    tree_all, tree_speed = _tools_lane_listed_gates(tree_src)
-    main_lists = [s for s in main_all if s[:3] != main_speed]   # RELEASE_GATES and SEED_RELEASE_GATES: a readable
-    tree_lists = [s for s in tree_all if s[:3] != tree_speed]   # SPEED_GATE alone must not hide unreadable lists
-    if main_lists and not tree_lists:
-        return ("the release gates its build/sync_app.py lists cannot be read as plain lists (main's can), so the lane "
-                "cannot tell which gates it runs")
-    if tree_lists and not main_lists:
-        return "the release gates main's build/sync_app.py lists cannot be read, so the lane cannot tell which are new"
+    # Each list on its own: a readable SEED_RELEASE_GATES or SPEED_GATE must not hide an unreadable RELEASE_GATES.
+    main_text = main_src.decode("utf-8", errors="replace") if main_src else ""
+    for name in ("RELEASE_GATES", "SEED_RELEASE_GATES"):
+        in_main = _tools_lane_literals(main_text, (name,)).get(name)
+        in_tree = _tools_lane_literals(tree_src, (name,)).get(name)
+        if in_main and not in_tree:
+            return (f"its build/sync_app.py {name} cannot be read as a plain list (main's can), so the lane cannot "
+                    "tell which gates it runs")
+        if in_tree and not in_main:
+            return f"main's build/sync_app.py {name} cannot be read, so the lane cannot tell which gates are new"
+    main_scope = _tools_lane_scoped_gates(_blob(wt_site, f"{site_main}:build/release_scope.py") or b"") if site_main else []
+    try:
+        tree_scope = _tools_lane_scoped_gates((wt_site / "build" / "release_scope.py").read_bytes())
+    except OSError:
+        tree_scope = []
+    if main_scope and not tree_scope:
+        return ("its build/release_scope.py names no gate the lane can read (main's names some), so the lane cannot "
+                "tell which gates a scoped release runs")
     return ""
 
 
