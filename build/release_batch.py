@@ -6482,10 +6482,11 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
             want = ("static", "gates", "main", "sync")
         else:
             batch["scope"] = {"tier": "full", "reason": scope.get("reason") or ("--full requested" if full else "full suite"),
-                              "changedApp": [], "changedSite": [], "gates": [], "scopeHash": "", **_keep_footprint(scope)}
+                              "changedApp": [], "changedSite": [], "gates": [], "scopeHash": "",
+                              **({"forcedFull": True} if full else {}), **_keep_footprint(scope)}
             level = "full" if (full or not shell) else "suites"
             want = ("static", "gates", "main", "sync") if level == "full" else ("static", "gates", "main")
-        units = [u for u in _lead_units(wt_site, wt_app, batch, scope=batch["scope"]) if u["step"] in want]
+        units = [u for u in _lead_units(wt_site, wt_app, batch, scope=batch["scope"], force_full=full) if u["step"] in want]
         pf_tier_plan = _compute_tier_plan(wt_site, batch, batch["scope"], force_full=full) if RS.tiers_mode() != "off" else None
         bf_unit = _browser_free_unit(wt_site, wt_app)
         if bf_unit is not None:   # the last static check: seconds-fast ones answer first
@@ -6587,7 +6588,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 key == "main:desktop"
                 and idx + 1 < len(units)
                 and units[idx + 1]["key"] == "main:mobile"
-                and units[idx + 1]["key"] not in have
+                and (units[idx + 1].get("pass_key") or units[idx + 1]["key"]) not in have
                 and units[idx + 1]["key"] not in ran
                 and _parallel_main_lanes(leader=False) >= 2
             ):
@@ -6613,9 +6614,10 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                         continue
                     ru, rsecs, rtries = res["unit"], res["secs"], res["tries"]
                     rk, rlabel = ru["key"], ru["label"]
+                    r_pass_key = ru.get("pass_key") or rk
                     say(f"[preflight] PASS {rlabel} ({rsecs:.0f}s{', on try ' + str(rtries) if rtries > 1 else ''})")
                     ran.append(rk)
-                    if _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, rk, secs=rsecs, by=holder):
+                    if _passes_on() and tkey and not _keep_pass(wt_site, wt_app, tkey, trees, r_pass_key, secs=rsecs, by=holder):
                         say(f"[preflight] note: {rlabel} passed, but this pass is not kept for a batch to reuse (the trees are not "
                             "as they were when it started: a check wrote into them; or a gate is set aside on this PC)")
                 bad = next(
@@ -6666,6 +6668,7 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                 bf_out.unlink(missing_ok=True)
                 unit_env = {**env, GATE_PASSES_OUT_ENV: str(bf_out)}
             run_unit = unit
+            tp_file: Path | None = None
             if key == "sync":   # what sync_app.py notes beside its timings: a gate it left out (set aside) among them
                 notes_file = logs / f"{tag}-{i:02d}-sync-telemetry.json"
                 notes_file.unlink(missing_ok=True)
@@ -6683,14 +6686,18 @@ def preflight(cwd: Path = ISABI_ROOT, *, holder: str, summary: str = "", app_bra
                     sync_handed = True
             t0, tries, rc = time.monotonic(), 1, 0
             on_bat = False
-            while True:
-                with _PowerWatch() as pw:
-                    rc = _lead_exec(run_unit, log, unit_env, wt_site)
-                on_bat = pw.seen and (unit["step"] in POWER_STEPS or key == BROWSER_FREE_KEY)
-                if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
-                    break
-                say(f"[preflight] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
-                tries += 1
+            try:
+                while True:
+                    with _PowerWatch() as pw:
+                        rc = _lead_exec(run_unit, log, unit_env, wt_site)
+                    on_bat = pw.seen and (unit["step"] in POWER_STEPS or key == BROWSER_FREE_KEY)
+                    if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
+                        break
+                    say(f"[preflight] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
+                    tries += 1
+            finally:
+                if tp_file is not None:
+                    tp_file.unlink(missing_ok=True)
             secs = round(time.monotonic() - t0, 1)
             if key == "sync" and bf_passes is not None:
                 bf_passes.unlink(missing_ok=True)
@@ -7817,13 +7824,21 @@ def _compute_tier_plan(cwd: Path, batch: dict, scope: dict | None, *, force_full
     manifest = GM.load_gate_manifest(m_path) if m_path.is_file() else None
     post_sync_scripts, sync_covered = _sync_gate_sets_for_lead(cwd)
     rel_gates = sorted(sync_covered) if sync_covered else None
+    eff_force = bool(force_full or (isinstance(scope, dict) and scope.get("forcedFull")))
+    extra_entry_gates: list[tuple[str, str]] = []
+    for e in batch.get("entries") or ():
+        for raw_g in e.get("gates") or ():
+            spec = _canonical_gate_spec(" ".join(str(raw_g).split()))
+            if spec is not None:
+                extra_entry_gates.append((spec[0], spec[1]))
     return RT.compute_tier_plan(
         scope,
         manifest=manifest,
         release_gates=rel_gates,
         has_shell=bool(batch.get("shell")),
         changed_paths=_scope_changed_paths(scope),
-        force_full=force_full,
+        extra_entry_gates=extra_entry_gates,
+        force_full=eff_force,
     )
 
 
@@ -7879,7 +7894,7 @@ def _compute_batch_scope(cwd: Path, app: Path, batch: dict, *, force_full: bool 
     return res
 
 
-def _lead_units(cwd: Path, app: Path, batch: dict, *, scope: dict | None = None) -> list[dict]:
+def _lead_units(cwd: Path, app: Path, batch: dict, *, scope: dict | None = None, force_full: bool = False) -> list[dict]:
     """Every command of the release, in order. `retry`: a gate that failed runs again (a loaded PC times a browser
     gate out now and then); nothing after the gates is ever repeated by itself."""
     post_sync_scripts, sync_covered = _sync_gate_sets_for_lead(cwd)
@@ -7926,7 +7941,7 @@ def _lead_units(cwd: Path, app: Path, batch: dict, *, scope: dict | None = None)
                 units.append(seen[spec_s])
     scope_boot = tuple(eff_scope.get("gates") or ())
     lead_tier_plan = (
-        _compute_tier_plan(cwd, batch, eff_scope)
+        _compute_tier_plan(cwd, batch, eff_scope, force_full=force_full)
         if (RS.tiers_mode() == "on" and not is_scoped and not (batch.get("probe") or {}).get("peeled"))
         else None
     )
@@ -7939,19 +7954,20 @@ def _lead_units(cwd: Path, app: Path, batch: dict, *, scope: dict | None = None)
             ]
         elif tier_active:
             filter_env = dict(lead_tier_plan.get("mainFilterEnv") or {})
+            tier_pk_suffix = _tier_sync_pass_key(lead_tier_plan) if filter_env else ""
             for sk in lead_tier_plan.get("mainSuites") or ():
                 if sk == "main:desktop":
                     units.append({"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": app,
                                   "argv": ["node", "build/verify_mfg.mjs"], "retry": True, "timeout": 5400,
-                                  **({"env": dict(filter_env)} if filter_env else {})})
+                                  **({"pass_key": f"main:desktop:{tier_pk_suffix}", "env": dict(filter_env)} if filter_env else {})})
                 elif sk == "main:mobile":
                     units.append({"step": "main", "key": "main:mobile", "label": "node build/verify_mfg.mjs --mobile", "cwd": app,
                                   "argv": ["node", "build/verify_mfg.mjs", "--mobile"], "retry": True, "timeout": 5400,
-                                  **({"env": dict(filter_env)} if filter_env else {})})
+                                  **({"pass_key": f"main:mobile:{tier_pk_suffix}", "env": dict(filter_env)} if filter_env else {})})
                 elif sk == "main:boot":
                     units.append({"step": "main", "key": "main:boot", "label": "node build/verify_boot_saved_scope.mjs", "cwd": app,
                                   "argv": ["node", "build/verify_boot_saved_scope.mjs"], "retry": True, "timeout": 1800,
-                                  **({"env": dict(filter_env)} if filter_env else {})})
+                                  **({"pass_key": f"main:boot:{tier_pk_suffix}", "env": dict(filter_env)} if filter_env else {})})
         else:
             units += [
                 {"step": "main", "key": "main:desktop", "label": "node build/verify_mfg.mjs", "cwd": app,
@@ -8723,6 +8739,15 @@ def _unit_failed_gate(
     step = str(unit.get("step") or "")
     key = str(unit.get("key") or "")
     retried = tries > 1
+    if step == "static" and key == BROWSER_FREE_KEY:
+        if log is not None:
+            tail = _log_tail(str(log))
+            slow = _RE_SYNC_GATE_SLOW.findall(tail)
+            failed = _RE_SYNC_GATE_FAIL.findall(tail)
+            gate = tuple(slow[-1]) if slow else tuple(failed[-1]) if failed else None
+            if gate:
+                return f"{gate[0]}/{gate[1]}", retried, bool(slow)
+        return "", retried, False
     if step == "static" and key.startswith("static:"):
         head = key[len("static:"):].strip().split()[0]
         return (head if _VALID_GATE_KEY_RE.match(head) else ""), retried, False
@@ -8826,6 +8851,8 @@ def _lead_env(holder: str) -> dict:
     env.pop(MIN_SHELL_KEPT_ENV, None)   # set from the batch's own record only (_lead, preflight)
     env.pop(PREFLIGHT_RUN_ENV, None)    # a leader step is never throttled as a preflight suite
     env.pop(RL.TOOLS_DEPLOY_ENV, None)  # lead says it to its own deploy step only (_lead), never the shell to every step
+    env.pop("ISABI_GATE_INDUSTRIES", None)
+    env.pop("ISABI_GATE_VIEWS", None)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault(LEAD_GATE_TIMEOUT_ENV, str(LEAD_GATE_TIMEOUT_S))
     return env
@@ -8992,11 +9019,13 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             else f"{RS.FAST_TRACK_ENV}=off"
         )
         eff_scope = {"tier": "full", "reason": why_full,
-                     "changedApp": [], "changedSite": [], "gates": [], "scopeHash": "", **_keep_footprint(batch.get("scope"))}
+                     "changedApp": [], "changedSite": [], "gates": [], "scopeHash": "",
+                     **({"forcedFull": True} if (full_gates or (os.environ.get(FULL_GATES_ENV) or "").strip().lower() in ("1", "true", "yes", "on")) else {}),
+                     **_keep_footprint(batch.get("scope"))}
         if batch.get("scope") != eff_scope:
             batch["scope"] = eff_scope
             _write_local_json(cwd, BATCH_FILE, batch)
-    units = _lead_units(cwd, app, batch, scope=eff_scope)
+    units = _lead_units(cwd, app, batch, scope=eff_scope, force_full=bool(full_gates))
     lead_tier_plan = (
         _compute_tier_plan(cwd, batch, eff_scope, force_full=bool(full_gates))
         if RS.tiers_mode() != "off"
@@ -9343,6 +9372,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     continue
                 ru, rsecs, rtries = res["unit"], res["secs"], res["tries"]
                 rk, rlabel = ru["key"], ru["label"]
+                r_pass_key = ru.get("pass_key") or rk
                 st["done"].append(rk)
                 st["secs"][rk] = rsecs
                 rq = round(float(res.get("queued_secs") or 0.0), 1)
@@ -9355,7 +9385,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                         if fg_pass not in sf:
                             sf.append(fg_pass)
                 if tkey and ru["step"] in PASS_STEPS and not ru.get("probe_gate") and not ru.get("gates_reused"):
-                    if not _keep_pass(cwd, app, tkey, trees, rk, secs=rsecs, by=str(batch.get("holder") or holder or "")) and not pass_note:
+                    if not _keep_pass(cwd, app, tkey, trees, r_pass_key, secs=rsecs, by=str(batch.get("holder") or holder or "")) and not pass_note:
                         pass_note = "said"
                         say(f"[lead] note: {rlabel} is not kept as a pass (the trees are not as they were when the batch started, "
                             "or a gate is set aside on this PC)")
@@ -9513,6 +9543,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     # each read the rule again (RL.tools_only_ahead) and refuse anything that is not tools only.
                     unit_env = {**unit_env, RL.TOOLS_DEPLOY_ENV: "1"}
             run_unit = unit
+            tp_file: Path | None = None
             if key == "sync" and unit.get("tier_plan") and _sync_takes_tier_plan(cwd):
                 tp_file = logs / f"{tag}-{i:02d}-tier-plan.json"
                 _write_json_atomic(tp_file, unit["tier_plan"])
@@ -9525,46 +9556,50 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             on_bat = False
             carry_tries = 0
             sync_cm = _hold_leader_sync_mark(cwd, batch, label=label, timeout_s=float(unit.get("timeout", 6000))) if key == "sync" else contextlib.nullcontext()
-            with sync_cm:
-                while ok:
-                    with _PowerWatch() as pw:
-                        rc = _lead_exec(run_unit, log, unit_env, cwd)
-                    on_bat = pw.seen and unit["step"] in POWER_STEPS
-                    if rc != 0 and key == "push:app" and _catch_up_on() and carry_tries < 2:   # noqa: PLR2004
-                        carry_tries += 1
-                        head_before = _head(app)
-                        again = main_moved(key, lock)
-                        if again[0] == "go" and _head(app) != head_before:
-                            say(f"[lead] {label}: refused (exit {rc}); isabi-app main moved by checks: pushing the new merge")
-                            continue
-                        if again[0] == "stop":
-                            moved = again
-                            ok, note = False, again[1]
-                            break
-                    if rc != 0 and key == "push:site" and carry.get("push") and carry_tries < 2:   # noqa: PLR2004
-                        # The push of the merge was refused: more release tools reached main in the moment between
-                        # the merge and the push. Look again (the same rule) and push a merge with those too.
-                        carry_tries += 1
-                        again = main_moved(key, lock)
-                        if again[0] == "skip":
-                            rc = 0
-                            break
-                        if again[0] == "go" and carry.get("push"):
-                            say(f"[lead] {label}: refused (exit {rc}); isabi main moved again by release tools: pushing the new merge")
-                            run_unit = {**unit, "argv": ["git", "push", "-q", RL.REMOTE, f"{carry['push']}:refs/heads/main"]}
-                            continue
-                        if again[0] == "stop":
-                            moved = again
-                            ok, note = False, again[1]
-                            break
-                    if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
-                        break   # a run that met battery is not retried on battery: it runs again on AC (battery_rerun)
-                    say(f"[lead] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
-                    try:
-                        log.replace(log.with_name(log.stem + f".try{tries}.log"))
-                    except OSError:
-                        pass
-                    tries += 1
+            try:
+                with sync_cm:
+                    while ok:
+                        with _PowerWatch() as pw:
+                            rc = _lead_exec(run_unit, log, unit_env, cwd)
+                        on_bat = pw.seen and unit["step"] in POWER_STEPS
+                        if rc != 0 and key == "push:app" and _catch_up_on() and carry_tries < 2:   # noqa: PLR2004
+                            carry_tries += 1
+                            head_before = _head(app)
+                            again = main_moved(key, lock)
+                            if again[0] == "go" and _head(app) != head_before:
+                                say(f"[lead] {label}: refused (exit {rc}); isabi-app main moved by checks: pushing the new merge")
+                                continue
+                            if again[0] == "stop":
+                                moved = again
+                                ok, note = False, again[1]
+                                break
+                        if rc != 0 and key == "push:site" and carry.get("push") and carry_tries < 2:   # noqa: PLR2004
+                            # The push of the merge was refused: more release tools reached main in the moment between
+                            # the merge and the push. Look again (the same rule) and push a merge with those too.
+                            carry_tries += 1
+                            again = main_moved(key, lock)
+                            if again[0] == "skip":
+                                rc = 0
+                                break
+                            if again[0] == "go" and carry.get("push"):
+                                say(f"[lead] {label}: refused (exit {rc}); isabi main moved again by release tools: pushing the new merge")
+                                run_unit = {**unit, "argv": ["git", "push", "-q", RL.REMOTE, f"{carry['push']}:refs/heads/main"]}
+                                continue
+                            if again[0] == "stop":
+                                moved = again
+                                ok, note = False, again[1]
+                                break
+                        if rc == 0 or on_bat or not unit.get("retry") or tries > retries:
+                            break   # a run that met battery is not retried on battery: it runs again on AC (battery_rerun)
+                        say(f"[lead] {label}: failed (exit {rc}); running it again ({tries} of {retries})")
+                        try:
+                            log.replace(log.with_name(log.stem + f".try{tries}.log"))
+                        except OSError:
+                            pass
+                        tries += 1
+            finally:
+                if tp_file is not None:
+                    tp_file.unlink(missing_ok=True)
             if sync_tel is not None:
                 s_notes = _read_sync_notes(sync_tel)
                 s_kept = _read_sync_kept(sync_tel)

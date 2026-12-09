@@ -245,7 +245,8 @@ def main() -> int:  # noqa: PLR0915
                               args=("--checks-only",), retry=False, keep_pass=True)
         check(res is not None and res.get("kept") and not calls, "and with its own pass kept it is not run again")
         speed_call = src[src.index("def run_speed_gate"):src.index("_SEED_HEX10_RE")]
-        check("args=SPEED_GATE_ARGS" in speed_call and "keep_pass=True" in speed_call, "the speed gate's checks are kept the same way")
+        check("tuple(speed_args) if speed_args else SPEED_GATE_ARGS" in speed_call and "args=eff_args" in speed_call and "keep_pass=True" in speed_call,
+              "the speed gate's checks are kept the same way")
 
         # 8. the gates themselves never see the two files
         res, _s, _o, _e = run(sa._run_gate, *G_B, 600, "--skip-release-gates", in_file=in_f, out_file=out_f, keep_pass=True)

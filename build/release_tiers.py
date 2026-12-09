@@ -82,13 +82,55 @@ ALWAYS_NARROW_UNIT_GATES: frozenset[str] = frozenset({
 # Safety net (Plan 4.5 Rule 5): T0..T2 NEVER carry schema, seed, migrations, worker, or persisted-state paths.
 _FORBIDDEN_NARROW_PATH_RE = re.compile(
     r"(?:^|/)(?:"
-    r"data/|migrations/|functions/|sw\.js$|manifest\.json$|"
+    r"server\.py$|data/|migrations/|functions/|sw\.js$|manifest\.json$|"
     r"(?:js/)?seed_[^/]+\.(?:json|js)$|"
-    r"build/(?:sync_app|release_batch|release_lock|release_scope|release_tiers|deploy_cloudflare|seed_from_[^/]+)\.(?:py|mjs|js)$|"
+    r"build/(?:sync_app|release_batch|release_lock|release_scope|release_tiers|gate_manifest|app_symbol_owners|shell_versions|stage_pages_bundle|release_data_only|pack_seed_parts|seed_parts_[^/]+|deploy_cloudflare|seed_from_[^/]+)\.(?:py|mjs|js|json)$|"
+    r"build/_gate_scope\.mjs$|build/verify_(?:mfg|speed_budget|boot_saved_scope|live_parity)\.(?:mjs|py)$|"
     r"schema[^/]*\.(?:sql|py|json)$"
     r")",
     re.I,
 )
+
+# Gates that always execute regardless of tier (STATIC_GATES + audit_i18n.py); never count as tierMiss.
+_ALWAYS_STATIC_GATES: frozenset[str] = frozenset({
+    "isabi-app/build/audit_i18n.py",
+    "isabi-app/build/verify_gate_theme_switch.py",
+    "isabi-app/build/verify_form_craft.mjs",
+    "isabi-app/build/verify_public_names.py",
+    "isabi/build/verify_period_close_routes.py",
+    "isabi/build/verify_deploy_preflight.py",
+})
+
+_VIEW_TO_IND_CACHE: dict[str, str] | None = None
+
+
+def _view_industry_map() -> dict[str, str]:
+    global _VIEW_TO_IND_CACHE
+    if _VIEW_TO_IND_CACHE is not None:
+        return _VIEW_TO_IND_CACHE
+    out: dict[str, str] = {}
+    gs_path = BUILD_ROOT / "_gate_scope.mjs"
+    if gs_path.is_file():
+        txt = gs_path.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"export const VIEW_TO_INDUSTRY = Object\.freeze\(\{([\s\S]*?)\}\);", txt)
+        if m:
+            for k, v in re.findall(r"([a-z0-9_]+)\s*:\s*'([a-z]+)'", m.group(1)):
+                out[k] = v
+    _VIEW_TO_IND_CACHE = out
+    return out
+
+
+def _industry_for_view(view_id: str) -> str:
+    clean = str(view_id or "").strip().lstrip("#").lower()
+    if not clean:
+        return "all"
+    vmap = _view_industry_map()
+    if clean in vmap:
+        return vmap[clean]
+    for pref, ind in (("hsp_", "hsp"), ("trd_", "trd"), ("re_", "re"), ("hld_", "hld"), ("ins_", "ins")):
+        if clean.startswith(pref):
+            return ind
+    return "all"
 
 
 def tier_display_name(kind: str) -> str:
@@ -124,25 +166,30 @@ def _norm_footprint(footprint: dict[str, Any] | None) -> tuple[str, list[str] | 
     ]
     units = [u for u in (footprint.get("units") or ()) if isinstance(u, dict)]
 
-    # Plan §9: combine multi-unit footprints conservatively.
+    # Plan §9: combine multi-unit footprints conservatively, matching release_scope.py.
     if kind != "shared" and units:
         local_inds: set[str] = set()
-        has_wide_non_cosmetic = False
+        wide_non_cosmetic: list[Any] = []
         for u in units:
             uk = str(u.get("kind") or "shared")
+            u_inds = u.get("industries")
             if uk == "shared":
                 return "shared", "all", "all", None, extra_gates, units, str(u.get("why") or "shared unit forces Shared core")
             if uk == "local":
-                u_inds = u.get("industries")
                 if not isinstance(u_inds, list) or len(u_inds) != 1 or u_inds[0] not in ALL_INDUSTRIES:
                     return "shared", "all", "all", None, extra_gates, units, "local unit without single valid industry"
                 local_inds.add(u_inds[0])
             elif uk not in ("cosmetic", "propagation", "neutral"):
                 return "shared", "all", "all", None, extra_gates, units, f"unknown unit kind {uk!r}"
-            elif uk != "neutral" and u.get("industries") == "all":
-                has_wide_non_cosmetic = True
-        if len(local_inds) > 1 or (local_inds and has_wide_non_cosmetic):
-            return "shared", "all", "all", None, extra_gates, units, "multi-industry logic or mixed local + shared translations -> Shared core"
+            elif uk != "neutral":
+                wide_non_cosmetic.append(u_inds)
+        if len(local_inds) > 1:
+            return "shared", "all", "all", None, extra_gates, units, "multi-industry logic -> Shared core"
+        if local_inds:
+            only_local = next(iter(local_inds))
+            for w_inds in wide_non_cosmetic:
+                if w_inds == "all" or not isinstance(w_inds, list) or not set(w_inds) <= {only_local}:
+                    return "shared", "all", "all", None, extra_gates, units, "mixed local + other-industry visual/shared -> Shared core"
 
     raw_inds = footprint.get("industries")
     if raw_inds == "all":
@@ -210,6 +257,7 @@ def compute_tier_plan(
     has_shell: bool = True,
     mode: str | None = None,
     changed_paths: list[str] | tuple[str, ...] | None = None,
+    extra_entry_gates: list | tuple | None = None,
     force_full: bool = False,
 ) -> dict[str, Any]:
     """Build deterministic tier execution plan from a scope or footprint dict.
@@ -267,11 +315,13 @@ def compute_tier_plan(
 
     # Combine footprint gates + explicit caller entry gates (normalized).
     required_extra: set[str] = set(fp_gates)
-    for g in entry_gates:
+    for g in (*entry_gates, *(extra_entry_gates or ())):
         if isinstance(g, (tuple, list)) and len(g) >= 2:
             required_extra.add(GM.normalize_gate_key(str(g[0]), str(g[1])))
-        elif isinstance(g, str) and "/" in g:
-            required_extra.add(GM.normalize_gate_key(g.split("/", 1)[0], g))
+        elif isinstance(g, str):
+            m_g = re.search(r"\b(isabi-app|isabi)\b\s*[:/]\s*(?:(?:node|python)\s+)?(build/[A-Za-z0-9_./-]+)", g)
+            if m_g:
+                required_extra.add(GM.normalize_gate_key(m_g.group(1), m_g.group(2)))
 
     selected: list[str] = []
     skipped: list[str] = []
@@ -284,7 +334,7 @@ def compute_tier_plan(
 
         # Client Portal and Billing gates have covers="all", views="all"; include when views=="all" (Plan §9).
         is_cp_or_billing = bool(GM.CLIENT_PORTAL_OR_BILLING_RE.search(gk))
-        if is_post_sync or is_req_extra:
+        if entry.get("implicitAll") or is_post_sync or is_req_extra:
             include = True
         elif gk in ALWAYS_NARROW_UNIT_GATES:
             include = True
@@ -350,22 +400,32 @@ def compute_tier_plan(
             main_suites = ["main:desktop", "main:boot"]
         else:  # cosmetic
             main_suites = ["main:boot"]
+        if "isabi-app/build/verify_mfg.mjs" in required_extra and "main:desktop" not in main_suites:
+            main_suites = ["main:desktop", *main_suites]
 
     speed_mode = "none"
     speed_target = ""
     if has_shell:
-        if isinstance(views, list) and len(views) == 1:
-            sc_key = (
-                _INDUSTRY_SPEED_SCOPE.get(inds[0], "manufacturing-group")
-                if isinstance(inds, list) and len(inds) == 1
-                else "manufacturing-group"
-            )
-            speed_mode = "fast-verify"
-            speed_target = f"{views[0]}@{sc_key}"
-        elif isinstance(views, list) and len(views) > 1 and isinstance(inds, list) and len(inds) == 1:
-            sc_key = _INDUSTRY_SPEED_SCOPE.get(inds[0], "manufacturing-group")
-            speed_mode = "fast-verify"
-            speed_target = f"{views[0]}@{sc_key}"
+        if isinstance(views, list) and 1 <= len(views) <= 5:
+            resolved_pairs: list[tuple[str, str]] = []
+            compat = True
+            for v in views:
+                v_ind = _industry_for_view(v)
+                if v_ind != "all":
+                    if isinstance(inds, list) and v_ind not in inds:
+                        compat = False
+                        break
+                    sc_key = _INDUSTRY_SPEED_SCOPE.get(v_ind, "manufacturing-group")
+                elif isinstance(inds, list) and len(inds) == 1:
+                    sc_key = _INDUSTRY_SPEED_SCOPE.get(inds[0], "manufacturing-group")
+                else:
+                    sc_key = "manufacturing-group"
+                resolved_pairs.append((v, sc_key))
+            if compat and resolved_pairs:
+                speed_mode = "fast-verify"
+                speed_target = ",".join(f"{v}@{sc}" for v, sc in resolved_pairs)
+            else:
+                speed_mode = "checks-only"
         else:
             speed_mode = "checks-only"
 
@@ -409,16 +469,33 @@ def evaluate_shadow_miss(
     *,
     failed_gate: str | None,
     retry_passed: bool = False,
+    known_gates: set[str] | frozenset[str] | None = None,
 ) -> tuple[bool, str | None]:
     """Return `(tierMiss, tierMissGate)` per Plan §6 Phase 3.
 
     A miss occurs ONLY when a non-flake failure (`failed_gate` present and `not retry_passed`)
-    fell outside the gate set that `plan` would have run.
+    belongs to `RELEASE_GATES | POST_SYNC_ONLY_GATES | main_suite_gate_keys` (excluding static
+    always-run checks, non-gate steps, and live-parity steps) and fell outside `plan`.
     """
-    fg = str(failed_gate or "").strip().replace("\\", "/")
-    if not fg or retry_passed:
+    if plan.get("runAll"):
         return False, None
-    norm = GM.normalize_gate_key(fg.split("/", 1)[0], fg) if "/" in fg else fg
+    fg = str(failed_gate or "").strip().replace("\\", "/")
+    if not fg or retry_passed or "/" not in fg:
+        return False, None
+    norm = GM.normalize_gate_key(fg.split("/", 1)[0], fg)
+    if norm in _ALWAYS_STATIC_GATES or norm == "isabi/build/verify_live_parity.mjs":
+        return False, None
+    tier_universe = (
+        set(known_gates)
+        if known_gates is not None
+        else (set(_full_release_gate_keys()) | _post_sync_gate_keys() | {
+            "isabi-app/build/verify_mfg.mjs",
+            "isabi-app/build/verify_boot_saved_scope.mjs",
+            "isabi-app/build/verify_speed_budget.mjs",
+        })
+    )
+    if norm not in tier_universe:
+        return False, None
     covered = set(plan.get("selectedGates") or ()) | main_suite_gate_keys(plan)
     if norm not in covered:
         return True, norm

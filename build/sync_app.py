@@ -918,8 +918,11 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
                 "stdout_lines": [f"SET ASIDE: release gate {repo}/{rel} is not run: it fails on unchanged main since "
                                  f"{aside['since']} ({aside['why'] or 'no note'}); it is run again by {aside['until']} at the latest"],
                 "stderr_lines": []}
+    has_gate_filter = bool(extra_env and (extra_env.get("ISABI_GATE_INDUSTRIES") or extra_env.get("ISABI_GATE_VIEWS")))
+    has_fast_verify = any(str(a).startswith("--fast-verify") for a in args)
+    eff_keep_pass = bool(keep_pass and not has_gate_filter and not has_fast_verify)
     pass_key = gate_pass_key(repo, rel, args)
-    kept = _kept_gate_passes().get(pass_key) if keep_pass else None
+    kept = _kept_gate_passes().get(pass_key) if eff_keep_pass else None
     if kept:
         return {"ok": True, "rc": 0, "gate": gate_id, "secs": 0.0, "skipped": True, "kept": True,
                 "stdout_lines": [f"KEPT: release gate {pass_key} passed on these same trees at {kept['at']} "
@@ -947,6 +950,9 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
         exe, env = rt
     env["ISABI_ROOT"] = ISABI_ROOT
     env["ISABI_APP_SRC"] = APP_SRC_ROOT
+    # Never inherit stale industry/view filter vars from a parent shell into shadow, off, or unit runs.
+    env.pop("ISABI_GATE_INDUSTRIES", None)
+    env.pop("ISABI_GATE_VIEWS", None)
     # The two files of kept gate passes are this run's alone: a gate that itself imports sync_app.py (the tooling's own
     # checks run gates with stand-in names) must never read them, let alone write its stand-ins into them.
     env.pop(GATE_PASSES_IN_ENV, None)
@@ -1024,7 +1030,7 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     if show_warnings:
         for line in _warning_block(chk.stdout):
             out_lines.append(f"  {line}")
-    if keep_pass:
+    if eff_keep_pass:
         _note_gate_pass(pass_key, round(max(0.0, elapsed - queued), 2))
     return {"ok": True, "rc": 0, "gate": gate_id, "secs": elapsed, "waited_secs": round(queued, 2), "skipped": False,
             "stdout_lines": out_lines, "stderr_lines": [], **({"edge_pooled": True} if served else {})}
@@ -1288,8 +1294,16 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
         )
         return bat, qh, ram, other_ldr
 
-    tier_active = isinstance(tier_plan, dict) and tier_plan.get("mode") == "on" and not tier_plan.get("runAll")
-    eff_speed_args = tuple(speed_args) if speed_args else SPEED_GATE_ARGS
+    full_env = (os.environ.get("ISABI_FULL_GATES") or "").strip().lower() in ("1", "true", "yes", "on")
+    tiers_off = (os.environ.get("ISABI_TIERS") or "").strip().lower() in ("off", "0", "false")
+    tier_active = (
+        not full_env
+        and not tiers_off
+        and isinstance(tier_plan, dict)
+        and tier_plan.get("mode") == "on"
+        and not tier_plan.get("runAll")
+    )
+    eff_speed_args = tuple(speed_args) if (speed_args and not full_env and not tiers_off) else SPEED_GATE_ARGS
     # The tier plan's industry/view filters (ISABI_GATE_*) go to the browser tiers only, never to unit gates.
     tier_gate_env: dict[str, str] = {}
     if tier_active and isinstance(tier_plan.get("gateEnv"), dict):
@@ -1551,11 +1565,20 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             print(f"QUARANTINE: running {len(quarantine_items)} unsteady gate(s) serially in isolation (7d telemetry): {', '.join(q_ids)}", flush=True)
             if telemetry is not None:
                 telemetry["quarantinedGates"] = q_ids
-            q_extra = dict(_tier_env_extra(on_battery, quiet_host, is_light=True) or {})
+            q_extra = dict(_tier_env_extra(on_battery, quiet_host, is_light=True, with_tier=False) or {})
             q_extra["ISABI_QUARANTINE_GATE"] = "1"
             if not (os.environ.get("ISABI_TIMEOUT_SCALE") or "").strip():
                 q_extra["ISABI_TIMEOUT_SCALE"] = "2"
-            run_tier("quarantine", quarantine_items, 1, extra_retries=1, extra_env_override=q_extra)
+            if not tier_gate_env:   # no tier filters (shadow, off, full): one serial run in list order, as before
+                run_tier("quarantine", quarantine_items, 1, extra_retries=1, extra_env_override=q_extra)
+            else:   # the tier's industry/view filters reach quarantined browser gates only, never unit gates
+                q_unit_items = [it for it in quarantine_items if _gate_tier(it[0], it[1]) == "unit"]
+                q_browser_items = [it for it in quarantine_items if _gate_tier(it[0], it[1]) != "unit"]
+                if q_unit_items:
+                    run_tier("quarantine", q_unit_items, 1, extra_retries=1, extra_env_override=q_extra)
+                if q_browser_items:
+                    run_tier("quarantine", q_browser_items, 1, extra_retries=1,
+                             extra_env_override={**q_extra, **tier_gate_env})
     finally:
         save_gate_timing_hints(observed_pass)
 
@@ -1922,8 +1945,12 @@ def _resolve_tier_plan(tier_plan: dict | str | None) -> dict | None:
 
 
 def _speed_args_for_tier_plan(plan: dict | None) -> tuple[str, ...]:
+    full_env = (os.environ.get("ISABI_FULL_GATES") or "").strip().lower() in ("1", "true", "yes", "on")
+    tiers_off = (os.environ.get("ISABI_TIERS") or "").strip().lower() in ("off", "0", "false")
     if (
-        isinstance(plan, dict)
+        not full_env
+        and not tiers_off
+        and isinstance(plan, dict)
         and plan.get("mode") == "on"
         and not plan.get("runAll")
         and plan.get("speedMode") == "fast-verify"
@@ -2430,7 +2457,15 @@ def print_dry_run_plan(args: argparse.Namespace) -> int:
         i18n_step = f"Command Center i18n audit -> RUN {audit_script}"
 
     tier_plan = _resolve_tier_plan(getattr(args, "tier_plan", "") or None)
-    tier_active = isinstance(tier_plan, dict) and tier_plan.get("mode") == "on" and not tier_plan.get("runAll")
+    full_env = (os.environ.get("ISABI_FULL_GATES") or "").strip().lower() in ("1", "true", "yes", "on")
+    tiers_off = (os.environ.get("ISABI_TIERS") or "").strip().lower() in ("off", "0", "false")
+    tier_active = (
+        not full_env
+        and not tiers_off
+        and isinstance(tier_plan, dict)
+        and tier_plan.get("mode") == "on"
+        and not tier_plan.get("runAll")
+    )
     tier_speed_args = _speed_args_for_tier_plan(tier_plan)
     scoped_reason = getattr(args, "scoped_fast_track", None) or ""
     scoped_gates = getattr(args, "scoped_gate", None) or []

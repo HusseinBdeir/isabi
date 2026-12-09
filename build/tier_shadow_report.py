@@ -28,9 +28,30 @@ def summarize_shadow_log(path: str | pathlib.Path | None = None) -> dict:
             except json.JSONDecodeError:
                 continue
 
-    tier_counts = Counter(str(r.get("releaseTier") or "shared") for r in rows)
+    # Count distinct lead batches (preflight / retry rows stay in totalRows/misses but do not inflate the bar).
+    lead_seen: dict[str, str] = {}
+    anonymous_leads = 0
+    for r in rows:
+        src = str(r.get("source") or "lead")
+        if src != "lead":
+            continue
+        lid = str(r.get("lockId") or "").strip()
+        tier = str(r.get("releaseTier") or "shared")
+        if lid:
+            lead_seen[lid] = tier
+        else:
+            anonymous_leads += 1
+    if lead_seen or anonymous_leads:
+        tier_counts = Counter(lead_seen.values())
+        if anonymous_leads:
+            for r in rows:
+                if str(r.get("source") or "lead") == "lead" and not str(r.get("lockId") or "").strip():
+                    tier_counts[str(r.get("releaseTier") or "shared")] += 1
+        batches = len(lead_seen) + anonymous_leads
+    else:
+        tier_counts = Counter()
+        batches = 0
     misses = [r for r in rows if r.get("tierMiss")]
-    batches = len({r.get("lockId") for r in rows if r.get("lockId")} or set(range(len(rows))))
     ready_for_phase5 = (
         batches >= 15
         and tier_counts["cosmetic"] >= 10

@@ -45,7 +45,7 @@ FIXTURE_APP = """(function () {
     { id: 'trd_sales', title: 'Trading', group: 'commercial', industry: 'Automotive & Heavy Trading', tabs: [{ view: 'trd_sales', label: 'Sales' }] },
     { id: 're_leases', title: 'Leases', group: 'commercial', industry: 'Real Estate & Property', tabs: [{ view: 're_leases', label: 'Leases' }] },
     { id: 'hld_loans', title: 'Holding', group: 'commercial', industry: 'Holding & Treasury', tabs: [{ view: 'hld_loans', label: 'Loans' }] },
-    { id: 'ins_policies', title: 'Policies', group: 'commercial', industry: 'Insurance Brokerage', tabs: [{ view: 'ins_policies', label: 'Policies' }] }
+    { id: 'ins_policies', title: 'Policies', group: 'commercial', industry: 'Insurance & Brokerage', tabs: [{ view: 'ins_policies', label: 'Policies' }] }
   ];
   const INDUSTRY_SIDEBAR_SPEC = {
     'Manufacturing': { grp1: 'a', grp2: 'b', slots: [{ hub: 'sales', view: 'sales', label: 'Sales' }] },
@@ -53,7 +53,7 @@ FIXTURE_APP = """(function () {
     'Automotive & Heavy Trading': { grp1: 'a', grp2: 'b', slots: [{ hub: 'trd_sales', view: 'trd_sales', label: 'Sales' }] },
     'Real Estate & Property': { grp1: 'a', grp2: 'b', slots: [{ hub: 're_leases', view: 're_leases', label: 'Leases' }] },
     'Holding & Treasury': { grp1: 'a', grp2: 'b', slots: [{ hub: 'hld_loans', view: 'hld_loans', label: 'Loans' }] },
-    'Insurance Brokerage': { grp1: 'a', grp2: 'b', slots: [{ hub: 'ins_policies', view: 'ins_policies', label: 'Policies' }] }
+    'Insurance & Brokerage': { grp1: 'a', grp2: 'b', slots: [{ hub: 'ins_policies', view: 'ins_policies', label: 'Policies' }] }
   };
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => '&#' + c.charCodeAt(0) + ';'); }
   function fmtUSD(n) { return '$' + Number(n || 0).toFixed(2); }
@@ -62,7 +62,6 @@ FIXTURE_APP = """(function () {
   }
   function statusPill(ok) { return `<span class="pill ${ok ? 'tone-ok' : 'tone-bad'}"><b class="status-${ok ? 'on' : 'off'}">.</b></span>`; }
   function mfgTotals(rows) { return rows.reduce((a, r) => a + Number(r.total_usd || 0), 0); }
-  function mfgAllViews(rows) { return rows.reduce((a, r) => a + Number(r.all_usd || 0), 0); }
   function mfgPriceRate(n) { return Number(n || 1) * 1.0; }
   function hspTotals(rows) { return rows.reduce((a, r) => a + Number(r.ttc_usd || 0), 0); }
   function computeHspRate() { return 1.11; }
@@ -117,7 +116,7 @@ FIXTURE_APP = """(function () {
     return `<div class="panel-card ins-pol-panel"><span>Policies</span><b>${fmtUSD(tot)}</b></div>`;
   }
   function renderExpenses() { return `<div class="panel-card exp-panel" title="All costs">Expenses</div>`; }
-  function renderOverview() { return `<div class="panel-card ov-panel">${kpiCard('Revenue', fmtUSD(0))}${statusPill(true)}</div>`; }
+  function renderOverview() { return `<div class="panel-card ov-panel" title="Summary">${kpiCard('Revenue', fmtUSD(0))}${statusPill(true)}</div>`; }
   function buildActiveWorkspaceViewHtml() {
     let wsHtml = '';
     switch (STATE.view) {
@@ -152,7 +151,6 @@ FIXTURE_APP = """(function () {
     wireWorkspace(el);
   }
   window.MFG_HOSPITALITY = { compute: () => ({ total: hspTotals(STATE.hspRows || []) }) };
-  window.MFG_CORP = { compute: () => ({ total: mfgAllViews(STATE.mfgRows || []) }) };
   renderApp();
 })();
 """
@@ -176,6 +174,7 @@ body { font-size: 14px; }
 .re-leases-panel { margin: 4px; }
 .hsp-pos-box { color: blue; }
 .shared-banner { color: darkgreen; }
+.panel-card { border-radius: 6px; }
 .kpi-lbl { color: green; }
 button:not(.hsp-rev-panel) { margin: 0; }
 @media (max-width: 600px) { .hsp-rev-panel { padding: 4px; } }
@@ -190,8 +189,8 @@ def _make_ctx() -> RS.FootprintContext:
     app_b = FIXTURE_APP.encode("utf-8")
     return RS.FootprintContext(
         app_js=lambda _which: app_b,
-        hook_sources=lambda: {"js/app.js": app_b, "build/gate.mjs": FIXTURE_GATE_SNIPPET.encode("utf-8")},
-        markup_sources=lambda: {"js/app.js": app_b, "js/other.js": FIXTURE_OTHER_MOD.encode("utf-8")},
+        hook_sources=lambda: {"js/app.js": ("runtime", app_b), "build/gate.mjs": ("gate", FIXTURE_GATE_SNIPPET.encode("utf-8"))},
+        markup_sources=lambda: {"js/other.js": FIXTURE_OTHER_MOD.encode("utf-8")},
     )
 
 
@@ -201,7 +200,18 @@ def _rep(old: str, new: str) -> bytes:
     return FIXTURE_APP.replace(old, new, 1).encode("utf-8")
 
 
-def _fault_caught(plan: dict[str, Any], manifest: dict[str, Any], expect_gates: tuple[str, ...], expect_ind: str | None, expect_view: str | None) -> tuple[bool, str]:
+def _fault_caught(
+    plan: dict[str, Any],
+    manifest: dict[str, Any],
+    expect_gates: tuple[str, ...],
+    expect_ind: str | None,
+    expect_view: str | None,
+    expect_tier: str | None = None,
+) -> tuple[bool, str]:
+    if expect_tier and plan.get("releaseTier") != expect_tier:
+        return False, f"expected tier={expect_tier!r} but got {plan.get('releaseTier')!r} (why={plan.get('why')})"
+    if expect_tier in ("cosmetic", "local", "propagation") and plan.get("runAll"):
+        return False, f"expected narrow tier={expect_tier!r} but fell back to runAll=True"
     covered = set(plan.get("selectedGates") or ()) | RT.main_suite_gate_keys(plan)
     matched = [g for g in expect_gates if g in covered]
     if not matched:
@@ -231,10 +241,12 @@ def build_fault_cases() -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
 
     def add(name: str, *, app: list | None = None, site: list | None = None, expect_gates: tuple[str, ...],
-            ind: str | None = None, view: str | None = None, paths: list[str] | None = None) -> None:
+            ind: str | None = None, view: str | None = None, paths: list[str] | None = None,
+            entry_gates: list[str] | None = None, expect_tier: str | None = None) -> None:
         cases.append({
             "name": name, "app": app or [], "site": site or [],
             "expect_gates": expect_gates, "ind": ind, "view": view, "paths": paths or [],
+            "entry_gates": entry_gates or [], "expect_tier": expect_tier,
         })
 
     # --- Tier 0 (Cosmetic) & Translation UI regressions (1-14) ---
@@ -255,7 +267,7 @@ def build_fault_cases() -> list[dict[str, Any]]:
     add("08 hld portfolio copy", app=[("M", "js/app.js", base_app, _rep("Entities</span>", "Subsidiaries</span>"))],
         expect_gates=("isabi-app/build/verify_table_craft.mjs",), ind="hld", view="hld_loans")
     add("09 ins policies copy", app=[("M", "js/app.js", base_app, _rep("Policies</span>", "Covers</span>"))],
-        expect_gates=("isabi-app/build/verify_table_craft.mjs",), ind="ins", view="ins_policies")
+        expect_gates=("isabi-app/build/verify_table_craft.mjs",), ind="ins", view="ins_policies", expect_tier="cosmetic")
     add("10 non-hook class width tweak hsp", app=[("M", "js/app.js", base_app, _rep('hsp-rev-panel"', 'hsp-rev-panel hsp-wide"'))],
         expect_gates=("isabi-app/build/verify_toggle_groups.mjs",), ind="hsp", view="hsp_revenue")
     add("11 i18n dictionary drop key", app=[("M", "build/i18n_dict.json", b'{"ar":{"Save":"a","Open":"b"}}', b'{"ar":{"Save":"a"}}')],
@@ -297,12 +309,13 @@ def build_fault_cases() -> list[dict[str, Any]]:
     add("28 hld logic fault", app=[("M", "js/app.js", base_app, _rep("Number(r.loan_usd || 0)", "Number(r.loan_usd || 0) * 2"))],
         expect_gates=("isabi-app/build/verify_mfg.mjs", "isabi-app/build/verify_inspector_cmd_bar.mjs"), ind="hld", view="hld_loans")
     add("29 ins logic fault", app=[("M", "js/app.js", base_app, _rep("Number(r.prem_usd || 0)", "Number(r.prem_usd || 0) * 2"))],
-        expect_gates=("isabi-app/build/verify_mfg.mjs", "isabi-app/build/verify_official_books_phase_b.mjs"), ind="ins", view="ins_policies")
+        expect_gates=("isabi-app/build/verify_mfg.mjs", "isabi-app/build/verify_official_books_phase_b.mjs"), ind="ins", view="ins_policies", expect_tier="local")
     add("30 hsp gate + local logic pair", app=[("M", "js/app.js", base_app, _rep("Number(r.ttc_usd || 0)", "Number(r.ttc_usd || 0) + 1")),
                                                ("M", "build/verify_hsp_pos_phase2.mjs", b"a", b"b")],
-        expect_gates=("isabi-app/build/verify_hsp_pos_phase2.mjs",), ind="hsp")
-    add("31 mfg local keeps client portal on all views", app=[("M", "js/app.js", base_app, _rep("Number(r.all_usd || 0)", "Number(r.all_usd || 0) + 1"))],
-        expect_gates=("isabi/build/verify_client_portal_edge.mjs",), ind="mfg")
+        entry_gates=["isabi-app: node build/verify_hsp_pos_phase2.mjs"],
+        expect_gates=("isabi-app/build/verify_hsp_pos_phase2.mjs",), ind="hsp", expect_tier="local")
+    add("31 hsp local keeps client portal on all views", app=[("M", "js/app.js", base_app, _rep("Number(r.ttc_usd || 0)", "Number(r.ttc_usd || 0) + 2"))],
+        expect_gates=("isabi/build/verify_client_portal_edge.mjs",), ind="hsp", expect_tier="local")
     add("32 hsp wrapper structure breaks selector", app=[("M", "js/app.js", base_app, _rep('<td class="mono">', '<td class="mono2">'))],
         expect_gates=("isabi-app/build/verify_mfg.mjs", "isabi-app/build/verify_table_craft.mjs"), ind="hsp", view="hsp_revenue")
     add("33 hsp dynamic expression change", app=[("M", "js/app.js", base_app, _rep("fmtUSD(total)", "fmtUSD(total * 1.15)"))],
@@ -316,15 +329,19 @@ def build_fault_cases() -> list[dict[str, Any]]:
 
     # --- Tier 2 (Propagation): cross-industry CSS & spine view markup (37-46) ---
     add("37 spine view expenses copy", app=[("M", "js/app.js", base_app, _rep(">Expenses</div>", ">All Expenses</div>"))],
-        expect_gates=("isabi-app/build/verify_page_proportions.mjs", "isabi-app/build/verify_company_switch.mjs"), view="expenses")
+        expect_gates=("isabi-app/build/verify_page_proportions.mjs", "isabi-app/build/verify_company_switch.mjs"), view="expenses", expect_tier="propagation")
+    add("37b spine overview tooltip copy", app=[("M", "js/app.js", base_app, _rep('title="Summary"', 'title="Executive summary"'))],
+        expect_gates=("isabi-app/build/verify_page_proportions.mjs",), view="overview", expect_tier="propagation")
     add("38 css body font regression", app=[("M", "css/app.css", base_css, FIXTURE_CSS.replace("font-size: 14px", "font-size: 22px").encode())],
-        expect_gates=("isabi-app/build/verify_page_proportions.mjs",))
+        expect_gates=("isabi-app/build/verify_page_proportions.mjs",), expect_tier="propagation")
     add("39 css :root custom property regression", app=[("M", "css/app.css", base_css, FIXTURE_CSS.replace("--muted: #666", "--muted: #fff").encode())],
-        expect_gates=("isabi-app/build/verify_table_craft.mjs", "isabi-app/build/verify_page_proportions.mjs"))
+        expect_gates=("isabi-app/build/verify_table_craft.mjs", "isabi-app/build/verify_page_proportions.mjs"), expect_tier="propagation")
     add("40 css :not() selector regression", app=[("M", "css/app.css", base_css, FIXTURE_CSS.replace("margin: 0; }", "margin: 99px; }").encode())],
-        expect_gates=("isabi-app/build/verify_page_proportions.mjs",))
+        expect_gates=("isabi-app/build/verify_page_proportions.mjs",), expect_tier="propagation")
     add("41 css shared .kpi-lbl color regression", app=[("M", "css/app.css", base_css, FIXTURE_CSS.replace("color: green", "color: #fffe").encode())],
-        expect_gates=("isabi-app/build/verify_table_craft.mjs", "isabi-app/build/verify_page_proportions.mjs"))
+        expect_gates=("isabi-app/build/verify_table_craft.mjs", "isabi-app/build/verify_page_proportions.mjs"), expect_tier="propagation")
+    add("41b css shared .panel-card radius regression", app=[("M", "css/app.css", base_css, FIXTURE_CSS.replace("border-radius: 6px", "border-radius: 99px").encode())],
+        expect_gates=("isabi-app/build/verify_page_proportions.mjs",), expect_tier="propagation")
     add("42 css trd color red", app=[("M", "css/app.css", base_css, FIXTURE_CSS.replace("color: red", "color: yellow").encode())],
         expect_gates=("isabi-app/build/verify_table_craft.mjs", "isabi-app/build/verify_page_proportions.mjs"), ind="trd")
     add("43 css re margin regression", app=[("M", "css/app.css", base_css, FIXTURE_CSS.replace("margin: 4px", "margin: 80px").encode())],
@@ -389,7 +406,13 @@ def main(argv: list[str] | None = None) -> int:
     by_tier: dict[str, int] = {"cosmetic": 0, "local": 0, "propagation": 0, "shared": 0}
 
     for c in cases:
-        fp = RS.compute_footprint(c["app"], c["site"], ctx=ctx, known_release_gates=KNOWN_REL)
+        fp = RS.compute_footprint(
+            c["app"],
+            c["site"],
+            ctx=ctx,
+            entry_gates=c["entry_gates"],
+            known_release_gates=KNOWN_REL,
+        )
         paths = c["paths"] or [
             *[f"isabi-app/{row[1]}" for row in c["app"]],
             *[f"isabi/{row[1]}" for row in c["site"]],
@@ -402,8 +425,9 @@ def main(argv: list[str] | None = None) -> int:
             has_shell=True,
             mode="on",
             changed_paths=paths,
+            extra_entry_gates=c["entry_gates"],
         )
-        ok, detail = _fault_caught(plan, manifest, c["expect_gates"], c["ind"], c["view"])
+        ok, detail = _fault_caught(plan, manifest, c["expect_gates"], c["ind"], c["view"], c.get("expect_tier"))
         tier = str(plan.get("releaseTier") or "shared")
         by_tier[tier] = by_tier.get(tier, 0) + 1
         if not ok:

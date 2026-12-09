@@ -623,8 +623,63 @@ def main() -> int:
             os.environ["ISABI_TIERS"] = old_mode
     check({u["key"] for u in u_sh if u["step"] == "main"} == {"main:desktop", "main:mobile", "main:boot"}
           and {u["key"] for u in u_on if u["step"] == "main"} == {"main:boot"}
+          and all(bool(u.get("pass_key")) for u in u_on if u["step"] == "main")
           and any(u["key"] == "sync" and u.get("tier_plan") for u in u_on),
-          "4b.10 release_batch _lead_units runs full main suite in shadow and cosmetic boot+plan in on")
+          "4b.10 release_batch _lead_units runs full main suite in shadow and cosmetic boot+plan in on (with scoped pass_key)")
+
+    # 4b.11: non-RELEASE_GATES / STATIC_GATES / step keys never produce false tierMiss
+    check(RT.evaluate_shadow_miss(p_cos, failed_gate="isabi-app/build/audit_i18n.py", retry_passed=False) == (False, None)
+          and RT.evaluate_shadow_miss(p_cos, failed_gate="deploy", retry_passed=False) == (False, None)
+          and RT.evaluate_shadow_miss(p_cos, failed_gate="isabi/build/verify_live_parity.mjs", retry_passed=False) == (False, None),
+          "4b.11 audit_i18n / STATIC_GATES / deploy / verify_live_parity never record false tierMiss")
+
+    # 4b.12: multi-view and sibling single-view --fast-verify targets
+    p_sib_multi = RT.compute_tier_plan(
+        {"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_pos", "hsp_revenue"], "units": []},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, has_shell=True, mode="on",
+    )
+    check(p_sib_multi["speedMode"] == "fast-verify"
+          and "hsp_pos@industry:Hospitality & Resorts" in p_sib_multi["speedTarget"]
+          and "hsp_revenue@industry:Hospitality & Resorts" in p_sib_multi["speedTarget"],
+          "4b.12 multi-view sibling plan preserves every view in comma-joined --fast-verify")
+
+    # 4b.13: forcedFull / force_full=True forces full main suite and keeps full tier even under ISABI_TIERS=on
+    try:
+        os.environ["ISABI_TIERS"] = "on"
+        forced_scope = dict(fake_batch["scope"], forcedFull=True)
+        u_forced = RB._lead_units(BUILD.parent, p3_app_dir, fake_batch, scope=forced_scope)
+        u_forced_kw = RB._lead_units(BUILD.parent, p3_app_dir, fake_batch, scope=fake_batch["scope"], force_full=True)
+    finally:
+        if old_mode is None:
+            os.environ.pop("ISABI_TIERS", None)
+        else:
+            os.environ["ISABI_TIERS"] = old_mode
+    check({u["key"] for u in u_forced if u["step"] == "main"} == {"main:desktop", "main:mobile", "main:boot"}
+          and {u["key"] for u in u_forced_kw if u["step"] == "main"} == {"main:desktop", "main:mobile", "main:boot"}
+          and not any(u.get("tier_plan") for u in u_forced if u["key"] == "sync"),
+          "4b.13 forcedFull / force_full runs full main suite and disables narrow sync plan even in ISABI_TIERS=on")
+
+    # 4b.14: server.py forbidden in narrow tiers, unlisted gate included, explicit verify_mfg entry keeps main:desktop
+    p_srv = RT.compute_tier_plan(
+        {"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_revenue"], "units": []},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES,
+        has_shell=True, mode="on", changed_paths=["isabi-app/server.py"],
+    )
+    p_unlisted = RT.compute_tier_plan(
+        {"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_revenue"], "units": []},
+        manifest=m_doc,
+        release_gates=[*SA.RELEASE_GATES, ("isabi-app", "build/verify_brand_new_unlisted.mjs", "node")],
+        post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, has_shell=True, mode="on",
+    )
+    p_explicit_mfg = RT.compute_tier_plan(
+        {"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_revenue"], "units": []},
+        manifest=m_doc, release_gates=SA.RELEASE_GATES, post_sync_only_gates=SA.POST_SYNC_ONLY_GATES,
+        has_shell=True, mode="on", extra_entry_gates=[("isabi-app", "build/verify_mfg.mjs")],
+    )
+    check(p_srv["releaseTier"] == "shared" and p_srv["runAll"]
+          and "isabi-app/build/verify_brand_new_unlisted.mjs" in p_unlisted["selectedGates"]
+          and "main:desktop" in p_explicit_mfg["mainSuites"],
+          "4b.14 server.py fails closed, unlisted (implicitAll) gate runs, explicit verify_mfg keeps main:desktop")
 
     # ---------------------------------------------------------------------------- 5. the real js/app.js
     print("5. real isabi-app js/app.js and css/app.css")
