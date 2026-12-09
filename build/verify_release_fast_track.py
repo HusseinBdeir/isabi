@@ -727,11 +727,16 @@ def main() -> int:  # noqa: PLR0915
                 RB._print_status(RB.status(D))
             sw_failed_entry = next(e for e in RB.read_line(S1) if e["id"] == e_sw["id"])
 
-            # Reset to pending -> post_sweep passes -> wait() now deletes settled entry
+            # Reset to pending -> post_sweep passes -> wait() still leaves the settled entry: THEO's Live for its
+            # session reads it until _prune clears it a day after the ship (2026-12-09).
             RB._set_fields(S1, e_sw["id"], {"postDeploySweep": {"state": "pending"}})
             st_ps_ok, _ = quiet(RB.post_sweep, D, if_idle=True)
             st_w3, _ = quiet(RB.wait, S1, e_sw["id"], wait_s=0)
-            cleared_after_ok = all(e["id"] != e_sw["id"] for e in RB.read_line(S1))
+            kept_after_ok = any(
+                e["id"] == e_sw["id"] and e.get("state") == "shipped"
+                and (e.get("postDeploySweep") or {}).get("state") == "ok"
+                for e in RB.read_line(S1)
+            )
             check(
                 st_w1 == "SHIPPED" and still_there_pending
                 and st_w2 == "SHIPPED" and still_there_running
@@ -740,8 +745,9 @@ def main() -> int:  # noqa: PLR0915
                 and (sw_failed_entry.get("postDeploySweep") or {}).get("state") == "failed"
                 and (sw_failed_entry.get("postDeploySweep") or {}).get("failedGate") == "sync"
                 and "WARN: post-deploy full sweep failed" in st_buf.getvalue()
-                and st_ps_ok == "OK" and st_w3 == "SHIPPED" and cleared_after_ok,
-                "4m wait() retains pending/running sweeps, post_sweep failure surfaces WARN, orphaned running recovers, ok clears on wait()",
+                and st_ps_ok == "OK" and st_w3 == "SHIPPED" and kept_after_ok,
+                "4m wait() retains pending/running sweeps, post_sweep failure surfaces WARN, orphaned running recovers, "
+                "an ok sweep's entry stays after wait() until _prune",
             )
 
             # 4n. Real-git fail-closed cases: git rm, git mv (rename), and missing ref

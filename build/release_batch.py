@@ -2153,7 +2153,8 @@ def poll_once(cwd: Path, entry_id: str, *, known: dict | None = None, free_for_s
     if e is None:
         rec = known or _local_json(cwd, JOINED_FILE).get(entry_id)
         if rec and _parts_on_main(cwd, rec):
-            # Its entry was cleared (collected, or pruned a day after a leader's done checked the deploy).
+            # Its entry was cleared (pruned a day after a leader's done checked the deploy, left, or collected by an
+            # older copy of this script that still cleared its own shipped entry).
             bar = _app_main_shell(cwd) if (rec.get("app") or {}).get("sha") else ""
             return (*_live_verdict(entry_id, bar, "another session"), free)
         return "GONE", (f"{entry_id} is not in the line and its commits are not on main: it was withdrawn, or this "
@@ -10993,7 +10994,7 @@ def _print_status(st: dict) -> None:
         elif e["id"] in (st.get("alreadyLive") or {}):
             bar = st["alreadyLive"][e["id"]]
             where = (f"ALREADY LIVE{(' (live serves v' + bar + ' or later)') if bar else ' (a recorded deploy has it)'}: "
-                     f"nothing left to ship; its session collects it with wait, or it clears itself after {DEAD_KEEP_DAYS} days")
+                     f"nothing left to ship; its session clears it with leave, or it clears itself after {DEAD_KEEP_DAYS} days")
         elif _is_stale(e):
             where = f"STALE: no sign of its session for {STALE_AFTER_MIN // 60} h; skipped until it joins again"
         elif not _has_ticket(e):
