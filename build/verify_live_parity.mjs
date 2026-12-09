@@ -300,8 +300,8 @@ async function runSmokeBrowserCheck() {
   }
   const passCount = checks.filter(c => c.ok).length;
   const failCount = checks.filter(c => !c.ok).length;
-  console.log(`\nLive Parity Summary: ${passCount}/${checks.length} passed (${failCount} failed)`);
   gateScope.logFilteredRun('verify_live_parity', tStart);
+  console.log(`\nLive Parity Summary: ${passCount}/${checks.length} passed (${failCount} failed)`);
   process.exit(failCount > 0 ? 1 : 0);
 }
 
@@ -1252,8 +1252,8 @@ async function main() {
 
   const passCount = checks.filter(c => c.ok).length;
   const failCount = checks.filter(c => !c.ok).length;
-  console.log(`\nLive Parity Summary: ${passCount}/${checks.length} passed (${failCount} failed)`);
   gateScope.logFilteredRun('verify_live_parity', tStart);
+  console.log(`\nLive Parity Summary: ${passCount}/${checks.length} passed (${failCount} failed)`);
   if (failCount > 0 && serverErrors.count > 0) {
     console.log(`SERVER ERRORS MET: ${serverErrors.count} (first: ${serverErrors.first}). Exit ${EXIT_SERVER_ERROR}: `
       + 'worth one more run after a wait.');
