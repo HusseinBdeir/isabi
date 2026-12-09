@@ -1676,13 +1676,22 @@ def main() -> int:  # noqa: PLR0915
             mid_running = [s for s in mid_slots if s["state"] == "running"]
             mid_waiting = [s for s in mid_slots if s["state"] == "waiting"]
             only_one_in_run = len(mid_running) == 1 and len(mid_waiting) == 2
-            no_power_during_sync = all(ev[0] == "static" for ev in mid_events) and len(mid_events) == 1
+            # Quick part first (2026-12-09): each of the three ran its static check before it waited for the slot,
+            # and none ran a POWER step while the leader synced.
+            no_power_during_sync = (all(ev[0] == "static" for ev in mid_events) and len(mid_events) == 3
+                                    and len({ev[3] for ev in mid_events}) == 3)
 
             mark_7d.unlink(missing_ok=True)
             t1.join(timeout=30.0)
             t2.join(timeout=30.0)
             t3.join(timeout=30.0)
             after_slots_7d = RB._list_host_preflight_slots(slots_7d_dir, prune=False)
+            # main did not move during the waits: each preflight kept its trees and ran its quick check once
+            static_runs_7d: dict[str, int] = {}
+            for ev in exec_events_7d:
+                if ev[0] == "static":
+                    static_runs_7d[ev[3]] = static_runs_7d.get(ev[3], 0) + 1
+            no_rerun_7d = len(static_runs_7d) == 3 and set(static_runs_7d.values()) == {1}
 
             # Verify steady-state cap 2 allows 2 concurrent preflights while holding 3rd, and stale slot/mark eviction works
             stale_slot = slots_7d_dir / "99999992-00000001-dead.json"
@@ -1700,7 +1709,8 @@ def main() -> int:  # noqa: PLR0915
             release_steady = threading.Event()
 
             def _exec_7d_steady(unit: dict, log_p: pathlib.Path, env_d: dict, cwd_p: pathlib.Path) -> int:
-                if unit.get("step") == "static":
+                # Counted on the steps that run inside the slot: the static checks run before it (quick part first).
+                if unit.get("step") != "static":
                     with exec_lock_7d:
                         active_conc[0] += 1
                         if active_conc[0] > max_conc[0]:
@@ -1745,6 +1755,7 @@ def main() -> int:  # noqa: PLR0915
             ok_7d = (
                 only_one_in_run
                 and no_power_during_sync
+                and no_rerun_7d
                 and all(results_7d.get(k, ("", ""))[0] == "PASSED" for k in ("p1", "p2", "p3"))
                 and all(ev[2] == "1" for ev in exec_events_7d)
                 and not after_slots_7d
@@ -1756,6 +1767,149 @@ def main() -> int:  # noqa: PLR0915
                 ok_7d,
                 "7d active leader preflight throttle enforces cap 1 + POWER_STEPS yield during sync, cap 2 steady-state FIFO, ISABI_PREFLIGHT_RUN=1, and stale eviction"
                 + ("" if ok_7d else f" ({json.dumps({'only_one': only_one_in_run, 'no_power': no_power_during_sync, 'mid_slots': len(mid_slots), 'res': {k: v[0] for k, v in results_7d.items()}, 'after_slots': len(after_slots_7d), 'steady_cap_2': steady_cap_2_ok, 'max_conc': max_conc[0], 'steady_res': {k: v[0] for k, v in steady_res.items()}})})"),
+            )
+
+            # 7e. Quick part first (owner 2026-12-09: the Client Portal Phase 7 preflight waited ~1.5 h for the host slot,
+            # then failed a static check in 8 s). With the host slot full: a static check that fails, and a change that
+            # does not merge, answer without ever asking for the slot; a change that passes them waits, and when main
+            # moves meanwhile it merges again inside the slot and gets its ticket on the new main.
+            slot_asks_7e: list[str] = []
+            real_acquire_7e = RB._acquire_host_preflight_slot
+
+            @contextlib.contextmanager
+            def _acquire_7e(store_root, *, slug, branch, holder, say, priority=False):
+                slot_asks_7e.append(branch)
+                with real_acquire_7e(store_root, slug=slug, branch=branch, holder=holder, say=say, priority=priority):
+                    exec_7e.append("<slot>")   # what ran before this mark ran outside the slot
+                    yield
+
+            busy_7e = [slots_7d_dir / f"{os.getpid()}-7e-busy-{n_b}.json" for n_b in (1, 2)]
+
+            def _hold_slots_7e() -> None:
+                """Two live preflights hold the slot (cap 2 on AC, no leader sync); written again before each case,
+                since a slot file untouched for PREFLIGHT_HOST_SLOT_STALE_MS is cleared as stale."""
+                now_b = int(time.time() * 1000)
+                for n_b, p_b in enumerate(busy_7e, start=1):
+                    RB._write_json_atomic_threadsafe(p_b, {
+                        "token": f"7e-busy-{n_b}", "pid": os.getpid(), "slug": f"busy{n_b}", "branch": f"wt/busy-{n_b}",
+                        "holder": "busy", "state": "running", "committed": True, "atMs": now_b, "startedMs": now_b,
+                    })
+            static_red_7e = [False]
+            exec_7e: list[str] = []
+
+            def _exec_7e(unit: dict, log_p: pathlib.Path, env_d: dict, cwd_p: pathlib.Path) -> int:
+                exec_7e.append(str(unit.get("key") or ""))
+                if static_red_7e[0] and unit.get("step") == "static":
+                    log_p.write_text("7e static check failed\n", encoding="utf-8")
+                    return 1
+                return fake_exec(unit, log_p, env_d, cwd_p)
+
+            RB._lead_exec = _exec_7e
+            RB._acquire_host_preflight_slot = _acquire_7e
+            res_mv: dict[str, tuple[str, str]] = {}
+            try:
+                # (i) a static check that fails: FAILED, the slot never asked for (it would wait out 30 s)
+                _hold_slots_7e()
+                static_red_7e[0] = True
+                V.feature(S1.parent / "isabi-app", "wt/7e-red", {"js/totp_auth.js": "// 7e red\n"})
+                V.tick()
+                t_red = time.monotonic()
+                st_red, msg_red = RB.preflight(S1, holder="s1", summary="7e red", app_branch="wt/7e-red", quiet=True)
+                red_secs = round(time.monotonic() - t_red, 1)
+                static_red_7e[0] = False
+                red_ok = (st_red == "FAILED" and "verify_gate_theme_switch.py" in msg_red and not slot_asks_7e
+                          and any(k.startswith("static:") for k in exec_7e)
+                          and not any(not k.startswith("static:") for k in exec_7e))
+
+                # (ii) a change that does not merge with main: CLASH, the slot never asked for, nothing run
+                _hold_slots_7e()
+                exec_7e.clear()
+                V.feature(S2.parent / "isabi-app", "wt/7e-clash", {"js/totp_auth.js": "// 7e clash (branch)\n"})
+                _sync_driver_main()
+                put(D.parent / "isabi-app" / "js" / "totp_auth.js", "// 7e clash (main)\n")
+                git(D.parent / "isabi-app", "add", "-A")
+                git(D.parent / "isabi-app", "commit", "-q", "-m", "test: 7e main edits js/totp_auth.js")
+                git(D.parent / "isabi-app", "push", "-q", "origin", "HEAD:main")
+                V.tick()
+                st_cl, msg_cl = RB.preflight(S2, holder="s2", summary="7e clash", app_branch="wt/7e-clash", quiet=True)
+                clash_ok = st_cl == "CLASH" and not slot_asks_7e and not exec_7e
+
+                # (iii) passes the quick part, waits; main moves; inside the slot: merged again, quick checks again,
+                # suites on the new main, ticket on the new main
+                exec_7e.clear()
+                sha_mv = V.feature(S3.parent / "isabi-app", "wt/7e-moved", {"css/command_palette.css": "/* 7e moved */\n"})
+                V.tick()
+                _hold_slots_7e()
+                t_mv = threading.Thread(target=lambda: res_mv.__setitem__(
+                    "r", RB.preflight(S3, holder="s3", summary="7e moved", app_branch="wt/7e-moved", quiet=True)))
+                t_mv.start()
+                deadline_mv = time.monotonic() + 20.0
+                while time.monotonic() < deadline_mv and not any(
+                        s["state"] == "waiting" for s in RB._list_host_preflight_slots(slots_7d_dir, prune=False)):
+                    time.sleep(0.02)
+                put(D.parent / "isabi-app" / "js" / "command_palette.js", "// 7e main moved on\n")
+                git(D.parent / "isabi-app", "add", "-A")
+                git(D.parent / "isabi-app", "commit", "-q", "-m", "test: 7e main moves during the wait")
+                git(D.parent / "isabi-app", "push", "-q", "origin", "HEAD:main")
+                new_main_7e = git(D.parent / "isabi-app", "rev-parse", "HEAD")
+                for p_b in busy_7e:
+                    p_b.unlink(missing_ok=True)
+                t_mv.join(timeout=60.0)
+                exec_mv = list(exec_7e)
+
+                # (iv) kept passes are read again after the wait: the same change on the same main, all steps passed
+                # once; it waits, and its passes age past PASS_MAX_AGE_H meanwhile: the steps after the slot run again
+                exec_7e.clear()
+                sha_pv = V.feature(S1.parent / "isabi-app", "wt/7e-passes", {"css/command_palette.css": "/* 7e passes */\n"})
+                V.tick()
+                st_pv1, _m = RB.preflight(S1, holder="s1", summary="7e passes", app_branch="wt/7e-passes", quiet=True)
+                exec_7e.clear()
+                V.tick()
+                _hold_slots_7e()
+                res_pv: dict[str, tuple[str, str]] = {}
+                t_pv = threading.Thread(target=lambda: res_pv.__setitem__(
+                    "r", RB.preflight(S1, holder="s1", summary="7e passes", app_branch="wt/7e-passes", quiet=True)))
+                t_pv.start()
+                deadline_pv = time.monotonic() + 20.0
+                while time.monotonic() < deadline_pv and not any(
+                        s["state"] == "waiting" for s in RB._list_host_preflight_slots(slots_7d_dir, prune=False)):
+                    time.sleep(0.02)
+                V.tick(int(RB.PASS_MAX_AGE_H * 3600) + 60)
+                for p_b in busy_7e:
+                    p_b.unlink(missing_ok=True)
+                t_pv.join(timeout=60.0)
+                exec_pv = list(exec_7e)
+            finally:
+                RB._acquire_host_preflight_slot = real_acquire_7e
+                RB._lead_exec = fake_exec
+                for p_b in busy_7e:
+                    p_b.unlink(missing_ok=True)
+            st_mv = res_mv.get("r", ("", ""))[0]
+            tk_mv = RB._read_json_file(RB._ticket_path({"app": {"sha": sha_mv}}))
+            at_mv = exec_mv.index("<slot>") if "<slot>" in exec_mv else -1
+            q_before = exec_mv[:at_mv] if at_mv >= 0 else []
+            in_mv = exec_mv[at_mv + 1:] if at_mv >= 0 else []
+            moved_ok = (
+                st_mv == "PASSED"
+                and bool(q_before) and all(k.startswith("static:") for k in q_before)   # only the quick checks before the slot
+                and in_mv[:len(q_before)] == q_before                                   # inside it: again, on the new main
+                and any(not k.startswith("static:") for k in in_mv[len(q_before):])
+                and (tk_mv.get("main") or {}).get("app") == new_main_7e
+                and slot_asks_7e == ["wt-7e-moved", "wt-7e-passes", "wt-7e-passes"]
+            )
+            st_pv2 = res_pv.get("r", ("", ""))[0]
+            at_pv = exec_pv.index("<slot>") if "<slot>" in exec_pv else -1
+            passes_ok = (
+                st_pv1 == "PASSED" and st_pv2 == "PASSED"
+                and at_pv == 0                                                 # the quick checks: kept passes, nothing run
+                and any(not k.startswith("static:") for k in exec_pv[1:])     # after the wait the aged passes are not used
+            )
+            ok_7e = red_ok and clash_ok and moved_ok and passes_ok
+            check(
+                ok_7e,
+                "7e quick part first: a failing static check and a CLASH answer before the host slot; a change that waits "
+                "and sees main move merges again on the new main inside the slot; kept passes are read again after the wait"
+                + ("" if ok_7e else f" ({json.dumps({'red': [st_red, red_secs, msg_red[:120]], 'clash': [st_cl, msg_cl[:120]], 'moved': [st_mv, exec_mv, (tk_mv.get('main') or {}).get('app'), new_main_7e], 'passes': [st_pv1, st_pv2, sha_pv[:7], exec_pv], 'asks': slot_asks_7e})})"),
             )
         finally:
             RB._lead_exec, RB._spawn_lead, RB._sleep, RB._mono = real_exec, real_spawn, real_sleep, real_mono
