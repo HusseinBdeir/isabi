@@ -1155,6 +1155,158 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
               "release tools before any step runs")
         quiet(RB.leave, S, e16r["id"], force=True)
 
+        # ------------------------------------------------------------------ 17. isabi-app checks carry (push-guard + push:app race)
+        V.feature(
+            S_app,
+            "wt/c17",
+            {
+                "js/app.js": "app c17\n",
+                "build/i18n_dict.json": '{"c17": 1}\n',
+                "build/new_tool.py": "import verify_batch_ref\n",
+                "build/verify_b.mjs": "// b c17\n",
+            },
+        )
+        tick()
+        e17 = quiet(RB.join, S, holder="session 1", summary="c17 change", app_branch="wt/c17")
+        quiet(RB.take, D, holder="driver")
+        lk17 = RL.read_remote_lock(S)[1]
+        c17 = lk17.get("carry") or {}
+        app_base17, _ = mains()
+        check(
+            c17.get("v") == RL.TOOLS_CARRY_V
+            and c17.get("appBase") == app_base17
+            and "build/i18n_dict.json" in (c17.get("appPaths") or [])
+            and "build/verify_b.mjs" in (c17.get("appPaths") or [])
+            and "verify_batch_ref" in ((c17.get("appToolTokens") or {}).get("build/new_tool.py") or []),
+            "17 take() writes appBase, appPaths (including non-check build/ files), and appToolTokens into lock carry",
+        )
+        git(P_app, "fetch", "-q", "origin")
+
+        def try_app_guard(files: dict[str, str], msg: str) -> tuple[bool, str]:
+            git(P_app, "checkout", "-q", "-B", "guard-try", "origin/main")
+            for rel, body in files.items():
+                put(P_app / rel, body)
+            git(P_app, "add", "-A")
+            git(P_app, "commit", "-q", "-m", msg)
+            tip_try = git(P_app, "rev-parse", "HEAD")
+            return RL.push_guard_tools_only(
+                {"carry": c17},
+                P_app,
+                f"refs/heads/guard-try {tip_try} refs/heads/main {app_base17}\n",
+            )
+
+        ok_a1, why_a1 = try_app_guard({"build/verify_a.mjs": "// g1\n", "build/_gate_scope.mjs": "// gs\n"}, "ok")
+        ok_ov, why_ov = try_app_guard({"build/verify_b.mjs": "// clash\n"}, "overlap")
+        ok_rf, why_rf = try_app_guard({"build/verify_batch_ref.mjs": "// batch ref\n"}, "batch ref")
+        ok_sv, why_sv = try_app_guard({"server.py": "# server\n"}, "server")
+        ok_dc, why_dc = try_app_guard({"build/i18n_dict.json": '{"bad": 1}\n'}, "dict")
+        check(
+            ok_a1 and "checks only" in why_a1
+            and not ok_ov and "both changed build/verify_b.mjs" in why_ov
+            and not ok_rf and "verify_batch_ref.mjs is named by build/new_tool.py" in why_rf
+            and not ok_sv and "server.py" in why_sv
+            and not ok_dc and "build/i18n_dict.json" in why_dc,
+            "17 push_guard_tools_only allows independent isabi-app checks/JS helpers and refuses overlaps, batch refs, server.py, and i18n_dict",
+        )
+
+        pushed17: list[str] = []
+        lock_at_deploy: list = []
+        lock_at_push_app: list = []
+        lock_after_cap: list = []
+
+        def before_deploy_17() -> None:
+            lock_at_deploy.append(RL.read_remote_lock(S)[1].get("carry"))
+            pushed17.append(outside(P_app, {"build/verify_a.mjs": "// p2\n"}, "p2"))
+
+        def before_push_app_17() -> None:
+            if len(pushed17) == 2:
+                lock_at_push_app.append(RL.read_remote_lock(S)[1].get("carry"))
+                pushed17.append(outside(P_app, {"build/verify_c.mjs": "// p3 race\n"}, "p3 race"))
+
+        hooks["before:sync"] = lambda: pushed17.append(
+            outside(P_app, {"build/verify_a.mjs": "// p1\n", "build/_gate_scope.mjs": "// scope 1\n"}, "p1")
+        )
+        hooks["before:deploy"] = before_deploy_17
+        hooks["before:push:app"] = before_push_app_17
+        hooks["before:push:site"] = lambda: lock_after_cap.append(RL.read_remote_lock(S)[1].get("carry"))
+        state, msg, out, ks = lead()
+        app_tip17, _s17 = mains()
+        c_dep = lock_at_deploy[0] if lock_at_deploy and isinstance(lock_at_deploy[0], dict) else {}
+        c_p2 = lock_at_push_app[0] if lock_at_push_app and isinstance(lock_at_push_app[0], dict) else {}
+        c_cap = lock_after_cap[0] if lock_after_cap and isinstance(lock_after_cap[0], dict) else {}
+        ok_4th, why_4th = RL.push_guard_tools_only(
+            {"carry": c_cap},
+            P_app,
+            f"refs/heads/outside {pushed17[-1]} refs/heads/main {pushed17[-1]}\n",
+        )
+        check(
+            state == "SHIPPED"
+            and ks == [*FULL[:6], "push:app", "push:site"]
+            and "isabi-app main moved by checks: pushing the new merge" in out
+            and len(log_recs()[-1].get("caughtUp") or []) == 3
+            and c_dep.get("appBase") == pushed17[0]
+            and c_p2.get("appBase") == pushed17[1]
+            and "appBase" not in c_cap
+            and "siteBase" in c_cap
+            and not ok_4th and why_4th == ""
+            and shown(seed_app, f"{app_tip17}:build/verify_a.mjs") == "// p2\n"
+            and shown(seed_app, f"{app_tip17}:build/_gate_scope.mjs") == "// scope 1\n"
+            and shown(seed_app, f"{app_tip17}:build/verify_c.mjs") == "// p3 race\n"
+            and V.entry(S, e17["id"]).get("state") == "shipped"
+            and lock_free(),
+            "17 sequential pushes + push:app non-fast-forward race retry update appBase and strip appBase at CATCH_UP_MAX_PER_BATCH",
+        )
+
+        # site-only batch (isabi-app HEAD == appBase): check push fast-forwards without an extra merge commit
+        V.feature(S, "wt/c17s", {"functions/s17.js": "// site only 17\n"})
+        tick()
+        e17s = quiet(RB.join, S, holder="session 1", summary="c17s site only", site_branch="wt/c17s")
+        pushed17s: list[str] = []
+        hooks["before:sync"] = lambda: pushed17s.append(outside(P_app, {"build/verify_a.mjs": "// p17s\n"}, "p17s"))
+        state, msg, out, ks = lead(holder="driver")
+        app_tip17s, _s17s = mains()
+        check(
+            state == "SHIPPED"
+            and len(parents(seed_app, app_tip17s)) == 1
+            and app_tip17s == pushed17s[0]
+            and V.entry(S, e17s["id"]).get("state") == "shipped"
+            and lock_free(),
+            "17 site-only batch fast-forwards isabi-app cleanly on check pushes without a redundant merge commit",
+        )
+
+        # shipping file on isabi-app during a site-only batch still blocks before deploy
+        V.feature(S, "wt/c17sb", {"functions/s17b.js": "// site only 17b\n"})
+        tick()
+        e17sb = quiet(RB.join, S, holder="session 1", summary="c17sb site only", site_branch="wt/c17sb")
+        hooks["before:sync"] = lambda: outside(P_app, {"js/ships17.js": "ships\n"}, "feat: ships during site-only")
+        state, msg, out, ks = lead(holder="driver")
+        check(state == "FAILED" and "deploy" not in ks and "js/ships17.js" in msg,
+              "17 shipping file pushed to isabi-app during a site-only batch still stops before deploy")
+        quiet(RB.abort, D)
+        state, msg, out, ks = lead(holder="driver")
+        check(state == "SHIPPED" and V.entry(S, e17sb["id"]).get("state") == "shipped" and lock_free(),
+              "17 site-only batch ships cleanly after abort and re-lead")
+
+        # drop clears and recomputes app* carry fields
+        e17r = join("c17r", {"build/verify_b.mjs": "// c17r own\n"})
+        e17t = join("c17t")
+        tick()
+        quiet(RB.take, D, holder="driver")
+        c_before_drop = RL.read_remote_lock(S)[1].get("carry") or {}
+        quiet(RB.drop, D, e17r["id"], reason="drop test", reset=True)
+        c_after_drop = RL.read_remote_lock(S)[1].get("carry") or {}
+        app_base_drop, _ = mains()
+        check(
+            c_before_drop.get("appPaths") == ["build/verify_b.mjs"]
+            and c_after_drop.get("appPaths") == []
+            and c_after_drop.get("appBase") == app_base_drop,
+            "17 drop recomputes appBase and appPaths for the rebuilt batch",
+        )
+        state, msg, out, ks = lead()
+        check(state == "SHIPPED" and V.entry(S, e17t["id"]).get("state") == "shipped" and lock_free(),
+              "17 remaining entry ships after drop")
+        quiet(RB.leave, S, e17r["id"], force=True)
+
         # ------------------------------------------------------------------ 14. wiring
         wf = (BUILD.parent / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
         check("python3 build/verify_release_catch_up.py" in wf, "14 the push-to-main workflow runs this gate")

@@ -7218,7 +7218,6 @@ CATCH_UP_ENV = "ISABI_LEAD_CATCH_UP"   # "off": a main that moved is not looked 
 CATCH_UP_MAX_COMMITS = 20              # more commits than this on a main since the batch was built: a person looks
 CATCH_UP_MAX_PATHS = 60                # ...or more files changed by them
 CATCH_UP_MAX_PER_BATCH = 3             # merges of one main into one batch; a main that keeps moving stops the batch
-_CATCH_UP_APP_HELPER_RE = re.compile(r"^build/_[A-Za-z0-9_.-]+\.(?:mjs|cjs|js)$")
 _CATCH_UP_REPO = {"app": "isabi-app", "site": "isabi"}
 _CATCH_UP_BLOB_MODES = ("100644", "100755")
 
@@ -7228,30 +7227,16 @@ def _catch_up_on() -> bool:
 
 
 def _catch_up_carried(kind: str, path: str) -> bool:
-    """Is `path` a file a batch may take from a main that moved without checking anything again? A check of isabi-app
-    (by its name; _catch_up_used_by_tools then asks who uses it). Never a file of isabi."""
-    if kind != "app" or not path or path != path.strip() or "\\" in path or ".." in path.split("/"):
-        return False
-    return bool(_GATE_SCRIPT_RE.match(path) or _CATCH_UP_APP_HELPER_RE.match(path))
+    """Is `path` a file a batch may take from a main that moved without checking anything again? A check or check JS
+    helper of isabi-app (by its name; _catch_up_used_by_tools then asks who uses it). Never a file of isabi."""
+    return kind == "app" and RL.is_app_check_path(path)
 
 
 def _catch_up_used_by_tools(repo: Path, kind: str, head: str, paths: list[str]) -> str:
-    """"" when no file of the batch's tree other than a check names one of `paths` (by its file name without the
-    extension, as an import or a command line would); else which file names which, or that git could not say. A
-    packer, a top-up or the server loading a "check" makes it part of what a step may run: not carried."""
-    for path in paths:
-        stem = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
-        if len(stem) < 4:   # noqa: PLR2004
-            return f"{path} has too short a name to tell who uses it"
-        r = _run(["grep", "-l", "-z", "-I", "-F", "-e", stem, head, "--", "build", "*.py", "*.mjs", "*.cjs"],
-                 repo, check=False, timeout=300)
-        if r.returncode not in (0, 1):
-            return f"who uses {path} could not be read"
-        for hit in r.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
-            name = hit.partition(":")[2] if hit.startswith(head + ":") else hit
-            if name and name != path and not _catch_up_carried(kind, name):
-                return f"{path} is named by {name}, which is not a check"
-    return ""
+    """'' when no file of the batch's tree other than a check names one of `paths`; else which file names which."""
+    if kind != "app":
+        return f"{kind} does not carry checks"
+    return RL._app_used_by_tools(repo, head, paths)
 
 
 def _catch_up_entry(repo: Path, rev: str, path: str) -> tuple[str, str, str] | None:
@@ -7268,65 +7253,10 @@ def _catch_up_entry(repo: Path, rev: str, path: str) -> tuple[str, str, str] | N
 
 
 def _catch_up_plan(repo: Path, kind: str, head: str, tip: str) -> tuple[dict | None, str]:
-    """What it takes for the batch at `head` to hold the main at `tip`: (plan, "") when every commit of main the batch
-    lacks changes checks only and none of those files was changed by the batch; (None, why) otherwise. Reads only."""
-    label = _CATCH_UP_REPO[kind]
-    bases = _out(["merge-base", "--all", head, tip], repo, check=False).split()
-    if len(bases) != 1 or not re.fullmatch(r"[0-9a-f]{40,64}", bases[0]):
-        return None, f"{label} main and the batch do not share one common commit"
-    base = bases[0]
-    commits = _out(["rev-list", f"{head}..{tip}"], repo, check=False).split()
-    if not commits or any(not re.fullmatch(r"[0-9a-f]{40,64}", c) for c in commits):
-        return None, f"the commits {label} main gained could not be read"
-    shown = ", ".join(c[:7] for c in commits[:4]) + (", ..." if len(commits) > 4 else "")   # noqa: PLR2004
-    if len(commits) > CATCH_UP_MAX_COMMITS:
-        return None, f"{label} main gained {len(commits)} commits ({shown}): more than {CATCH_UP_MAX_COMMITS}"
-    r = _run(["rev-list", "--min-parents=2", f"{head}..{tip}"], repo, check=False)
-    if r.returncode != 0 or r.stdout.strip():
-        return None, f"{label} main gained a merge commit ({shown}): only plain commits of checks are carried"
-    # Every file any of those commits touched, not only what differs at the end: a commit that changed a file that
-    # ships and a later one that changed it back are not "checks only".
-    r = _run(["log", "--format=", "--name-only", "--no-renames", "-z", f"{head}..{tip}"], repo, check=False)
-    if r.returncode != 0:
-        return None, f"the files {label} main's new commits changed could not be read"
-    touched = sorted({p.strip("\n") for p in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p.strip("\n")})
-    if not touched:
-        return None, f"{label} main gained {len(commits)} commit(s) ({shown}) that name no file"
-    other = [p for p in touched if not _catch_up_carried(kind, p)]
-    if other:
-        return None, (f"{label} main gained {len(commits)} commit(s) ({shown}) that change more than checks: "
-                      f"{', '.join(other[:4])}{', ...' if len(other) > 4 else ''}")   # noqa: PLR2004
-    if len(touched) > CATCH_UP_MAX_PATHS:
-        return None, f"{label} main's new commits ({shown}) change {len(touched)} files: more than {CATCH_UP_MAX_PATHS}"
-    used = _catch_up_used_by_tools(repo, kind, head, touched)
-    if used:
-        return None, f"{label} main gained {len(commits)} commit(s) ({shown}) that change more than checks: {used}"
-    r = _run(["diff-tree", "-r", "--no-renames", "--name-status", "-z", base, tip], repo, check=False)
-    if r.returncode != 0:
-        return None, f"{label} main could not be compared with the commit the batch was built on"
-    fields = [f for f in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if f]
-    if len(fields) % 2:
-        return None, f"{label} main's changes could not be read"
-    changes: list[dict] = []
-    for status, path in zip(fields[0::2], fields[1::2]):
-        if status not in ("A", "M", "D") or path not in touched:
-            return None, f"{label} main changed {path} in a way that is not carried ({status})"
-        at_base, at_head, at_tip = (_catch_up_entry(repo, rev, path) for rev in (base, head, tip))
-        if at_base is None or at_head is None or at_tip is None:
-            return None, f"{path} could not be read in {label}"
-        if at_head != at_base:
-            return None, f"{label} main and this batch both changed {path}"
-        if status == "D":
-            if at_tip != ("", "", ""):
-                return None, f"{path} could not be read in {label}"
-            changes.append({"path": path, "mode": "", "oid": ""})
-            continue
-        if at_tip[1] != "blob" or at_tip[0] not in _CATCH_UP_BLOB_MODES:
-            return None, f"{path} on {label} main is not a plain file"
-        changes.append({"path": path, "mode": at_tip[0], "oid": at_tip[2]})
-    if not changes:
-        return None, f"{label} main gained {len(commits)} commit(s) ({shown}) and holds the same files as before them"
-    return {"kind": kind, "base": base, "head": head, "tip": tip, "commits": commits, "changes": changes}, ""
+    """What it takes for the batch at `head` to hold the main at `tip`: delegates to release_lock.app_checks_only_plan."""
+    if kind != "app":
+        return None, f"{_CATCH_UP_REPO.get(kind, kind)} is not carried"
+    return RL.app_checks_only_plan(repo, head, tip, max_commits=CATCH_UP_MAX_COMMITS, max_paths=CATCH_UP_MAX_PATHS)
 
 
 def _catch_up_commit(repo: Path, plan: dict, title: str) -> tuple[str, str]:
@@ -7419,9 +7349,12 @@ def _catch_up(repo: Path, kind: str, title: str, *, may_merge: bool = True) -> t
             return "blocked", why, {"tip": tip}
         if _dirty(repo):
             return "blocked", f"the {label} worktree here holds uncommitted changes, so main's new commits are not merged into it", {"tip": tip}
-        sha, why = _catch_up_commit(repo, plan, title)
-        if not sha:
-            return "blocked", why, {"tip": tip}
+        if head == plan["base"]:
+            sha = tip
+        else:
+            sha, why = _catch_up_commit(repo, plan, title)
+            if not sha:
+                return "blocked", why, {"tip": tip}
         if _head(repo) != head:
             return "blocked", f"the {label} worktree here moved while main's new commits were being merged", {"tip": tip}
         # A fast-forward of the checked-out branch to the commit just proved: git refuses it, changing nothing, when a
@@ -7486,27 +7419,90 @@ def _site_tools_ahead(repo: Path, head: str, tip: str) -> tuple[str, str, dict]:
     return "blocked", gained + (f": {why}" if why else ""), {"tip": tip}
 
 
+def _app_carry_fields(app: Path, app_base: str, *, head_rev: str = "HEAD") -> dict:
+    """What the push guard needs for isabi-app checks while this batch is led: appBase, all build/* files changed by
+    the batch (appPaths), and newly added non-check tool tokens (appToolTokens)."""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", app_base):
+        return {}
+    try:
+        if not RL._in(app, app_base, head_rev):
+            return {}
+        r_b = _run(["diff-tree", "-r", "--no-renames", "--name-only", "-z", app_base, head_rev, "--", "build"], app, check=False)
+        if r_b.returncode != 0:
+            return {}
+        app_paths = sorted(p for p in r_b.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p)
+        if len(app_paths) > 400 or any(   # noqa: PLR2004
+            p != p.strip() or "\\" in p or ".." in p.split("/") or not p.startswith("build/") for p in app_paths
+        ):
+            return {}
+        r_t = _run(
+            ["diff-tree", "-r", "--no-renames", "--name-status", "-z", app_base, head_rev, "--", "build", "*.py", "*.mjs", "*.cjs"],
+            app,
+            check=False,
+        )
+        if r_t.returncode != 0:
+            return {}
+    except RL.LockError:
+        return {}
+    fields = [f for f in r_t.stdout.decode("utf-8", errors="surrogateescape").split("\0") if f]
+    if len(fields) % 2:
+        return {}
+    tool_tokens: dict[str, list[str]] = {}
+    total_toks = 0
+    for status, path in zip(fields[0::2], fields[1::2]):
+        if status == "D" or RL.is_app_check_path(path):
+            continue
+        head_blob = _blob(app, f"{head_rev}:{path}")
+        if head_blob is None:
+            return {}
+        head_toks = RL.extract_app_tool_tokens(head_blob) if b"\x00" not in head_blob else set()
+        base_toks: set[str] = set()
+        if status != "A":
+            base_blob = _blob(app, f"{app_base}:{path}")
+            if base_blob is not None and b"\x00" not in base_blob:
+                base_toks = RL.extract_app_tool_tokens(base_blob)
+        added = sorted(head_toks - base_toks)
+        if added:
+            total_toks += len(added)
+            if total_toks > 400:   # noqa: PLR2004
+                return {}
+            tool_tokens[path] = added
+    return {"appBase": app_base, "appPaths": app_paths, "appToolTokens": tool_tokens}
+
+
+def _without_app_carry(carry_obj: object) -> dict | None:
+    if not isinstance(carry_obj, dict):
+        return None
+    kept = {k: v for k, v in carry_obj.items() if k not in ("appBase", "appPaths", "appToolTokens")}
+    return kept if "siteBase" in kept else None
+
+
 def _carry_info(cwd: Path, batch: dict) -> dict | None:
-    """What the push guard, on any PC, needs to let commits of release tools through to isabi main while this batch is
-    led (RL.push_guard_tools_only): the main the batch was built on and the build/ files the batch itself changed.
-    None when it cannot be told, or when lead would not carry them: the guard then refuses the push, as before."""
+    """What the push guard, on any PC, needs to let commits of release tools (isabi) and checks (isabi-app) through to
+    main while this batch is led (RL.push_guard_tools_only). None when neither can be told or switches are off."""
     if not RL.tools_carry_on() or not _catch_up_on():
         return None
+    out: dict = {"v": RL.TOOLS_CARRY_V}
     base = str((batch.get("base") or {}).get("site") or "")
-    if not re.fullmatch(r"[0-9a-f]{40,64}", base):
-        return None
+    if re.fullmatch(r"[0-9a-f]{40,64}", base):
+        try:
+            if RL._in(cwd, base, "HEAD"):
+                r = _run(["diff-tree", "-r", "--no-renames", "--name-only", "-z", base, "HEAD", "--", "build"], cwd, check=False)
+                if r.returncode == 0:
+                    paths = sorted(p for p in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p)
+                    if len(paths) <= 400 and all(RL.is_tools_path(p) for p in paths):   # noqa: PLR2004
+                        out["siteBase"] = base
+                        out["sitePaths"] = paths
+        except RL.LockError:
+            pass
     try:
-        if not RL._in(cwd, base, "HEAD"):
-            return None
-        r = _run(["diff-tree", "-r", "--no-renames", "--name-only", "-z", base, "HEAD", "--", "build"], cwd, check=False)
-    except RL.LockError:
-        return None
-    if r.returncode != 0:
-        return None
-    paths = sorted(p for p in r.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p)
-    if len(paths) > 400 or any(not RL.is_tools_path(p) for p in paths):   # noqa: PLR2004
-        return None
-    return {"v": RL.TOOLS_CARRY_V, "siteBase": base, "sitePaths": paths}
+        app = app_root(cwd)
+    except BatchError:
+        app = None
+    if app is not None:
+        app_fields = _app_carry_fields(app, str((batch.get("base") or {}).get("app") or ""))
+        out.update(app_fields)
+    return out if ("siteBase" in out or "appBase" in out) else None
 
 
 def _carry_off_while_rebuilding(cwd: Path) -> None:
@@ -8085,6 +8081,15 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
             RL.renew(cwd, quiet=True, extra={"carry": None})
         except RL.LockError as exc:
             say(f"[lead] note: the lock still says this batch carries release tools ({str(exc).splitlines()[0][:160]})")
+    elif (
+        isinstance(lock.get("carry"), dict)
+        and "appBase" in lock["carry"]
+        and sum(1 for c in st.get("caughtUp") or [] if c.get("repo") == _CATCH_UP_REPO["app"]) >= CATCH_UP_MAX_PER_BATCH
+    ):
+        try:
+            lock = RL.renew(cwd, quiet=True, extra={"carry": _without_app_carry(lock.get("carry"))})
+        except RL.LockError as exc:
+            say(f"[lead] note: the lock still says this batch carries isabi-app checks ({str(exc).splitlines()[0][:160]})")
 
     def main_moved(key: str, lock: dict) -> tuple[str, str, str]:
         """Before the deploy and before each push: does the batch hold the main it deploys over or pushes to (see
@@ -8165,6 +8170,20 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                 st.setdefault("caughtUp", []).append({**info, "before": key, "at": RL._iso(RL._now())})
                 st["heads"] = {**(st.get("heads") or {}), "app": info["to"]}
                 _write_local_json(cwd, LEAD_FILE, st)
+                if RL.tools_carry_on() and _catch_up_on() and isinstance(lock.get("carry"), dict) and "appBase" in lock["carry"]:
+                    app_merges = sum(1 for c in st.get("caughtUp") or [] if c.get("repo") == label)
+                    base_carry = _without_app_carry(lock.get("carry"))
+                    if app_merges >= CATCH_UP_MAX_PER_BATCH:
+                        next_carry = base_carry
+                    else:
+                        af = _app_carry_fields(app, info["tip"], head_rev=info["to"])
+                        next_carry = ({**(base_carry or {"v": RL.TOOLS_CARRY_V}), **af} if af else base_carry)
+                    try:
+                        renewed_lock = RL.renew(cwd, quiet=True, extra={"carry": next_carry})
+                        if isinstance(renewed_lock, dict):
+                            lock.update(renewed_lock)
+                    except RL.LockError:
+                        pass
                 what = (f"{label} main gained {len(info['commits'])} commit{'s' if len(info['commits']) != 1 else ''} of "
                         f"checks while this batch was led ({', '.join(c[:7] for c in info['commits'][:4])}"
                         f"{', ...' if len(info['commits']) > 4 else ''}: "   # noqa: PLR2004
@@ -8422,6 +8441,17 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     with _PowerWatch() as pw:
                         rc = _lead_exec(run_unit, log, unit_env, cwd)
                     on_bat = pw.seen and unit["step"] in POWER_STEPS
+                    if rc != 0 and key == "push:app" and _catch_up_on() and carry_tries < 2:   # noqa: PLR2004
+                        carry_tries += 1
+                        head_before = _head(app)
+                        again = main_moved(key, lock)
+                        if again[0] == "go" and _head(app) != head_before:
+                            say(f"[lead] {label}: refused (exit {rc}); isabi-app main moved by checks: pushing the new merge")
+                            continue
+                        if again[0] == "stop":
+                            moved = again
+                            ok, note = False, again[1]
+                            break
                     if rc != 0 and key == "push:site" and carry.get("push") and carry_tries < 2:   # noqa: PLR2004
                         # The push of the merge was refused: more release tools reached main in the moment between
                         # the merge and the push. Look again (the same rule) and push a merge with those too.
