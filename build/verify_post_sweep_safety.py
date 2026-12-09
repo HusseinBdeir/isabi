@@ -149,6 +149,9 @@ def main() -> int:
                 cur = store["entries"].get(eid)
                 if not cur or cur["v"] != body["expectedVersion"]:
                     return {"ok": True, "swapped": False}
+                if body.get("entry") is None:
+                    store["entries"].pop(eid, None)
+                    return {"ok": True, "swapped": True}
                 cur["entry"] = dict(body["entry"])
                 cur["v"] = cur["v"] + "+"
                 return {"ok": True, "swapped": True, "version": cur["v"]}
@@ -404,6 +407,85 @@ def main() -> int:
             and RT.compute_tier_plan({"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_revenue"], "units": []},
                                      changed_paths=["isabi-app/sw.js"], mode="on")["releaseTier"] == "shared",
             "5 forbidden narrow paths (seed, functions, sw.js, migrations, rm, mv) fail closed to Shared core in scope & tiers",
+        )
+
+        # Finding 4: _culprit_single_gate_unit respects main:mobile even when failedGate is verify_mfg.mjs
+        mob_u = RB._culprit_single_gate_unit(
+            "isabi-app/build/verify_mfg.mjs",
+            {"step": "main", "key": "main:mobile", "label": "node build/verify_mfg.mjs --mobile"},
+            d_site,
+            d_app,
+        )
+        check(
+            mob_u.get("key") == "main:mobile" and "--mobile" in (mob_u.get("argv") or ()),
+            "6 _culprit_single_gate_unit preserves --mobile on main:mobile culprit probes",
+            f"got={mob_u}",
+        )
+
+        # Finding 5: revert_culprit falls back independently per repo and pushes branch when stage_only=False
+        norm_eid = "20261209T000450Z-eee55555"
+        store["entries"][norm_eid] = {"v": "v1", "entry": {
+            "id": norm_eid, "state": "shipped", "holder": "s1", "summary": "normalised culprit",
+            "shippedVersion": "19.6.102", "shippedAt": fresh_iso,
+            "app": {"sha": "f" * 40, "branch": "wt/missing"},  # normalised pre-merge sha no longer on main
+            "site": {"sha": s2_sha},
+            "postDeploySweep": {"state": "failed", "siteSha": s2_sha, "appSha": a2_sha, "version": "19.6.102", "failedGate": "isabi-app/build/verify_culprit_gate.py"},
+        }}
+        rev_pushed = RB.revert_culprit(d_site, entry_id=norm_eid, stage_only=False, holder="owner")
+        remote_has_branch = _git(d_app, "ls-remote", "--heads", "origin", rev_pushed["appBranch"])
+        check(
+            rev_pushed["pushed"] is True and bool(remote_has_branch) and rev_pushed["appCommits"] == [a2_sha],
+            "7 revert_culprit resolves per-repo fallback SHA independently and pushes wt/revert-* when stage_only=False",
+            f"rev={rev_pushed} remote={remote_has_branch}",
+        )
+
+        # Finding 6: _prune preserves shipped entry when postDeploySweep.state == 'failed' even past SHIPPED_KEEP_H
+        stale_iso = (now_dt - dt.timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fail_keep_id = "20261207T000000Z-fff66666"
+        ok_drop_id = "20261207T000000Z-fff77777"
+        store["entries"][fail_keep_id] = {"v": "v1", "entry": {
+            "id": fail_keep_id, "state": "shipped", "shippedVersion": "19.6.090", "shippedAt": stale_iso,
+            "postDeploySweep": {"state": "failed", "failedGate": "main:mobile"},
+        }}
+        store["entries"][ok_drop_id] = {"v": "v1", "entry": {
+            "id": ok_drop_id, "state": "shipped", "shippedVersion": "19.6.089", "shippedAt": stale_iso,
+            "postDeploySweep": {"state": "ok"},
+        }}
+        RB._prune(d_site)
+        check(
+            fail_keep_id in store["entries"] and ok_drop_id not in store["entries"],
+            "8 _prune spares shipped entries with postDeploySweep.state == failed while pruning old ok entries",
+        )
+        store["entries"].pop(fail_keep_id, None)
+
+        # Finding 3: ISABI_TIERS=on forcedFull (debt freeze) clears ancestor debt in done() rather than keeping owesPostSweep=True
+        os.environ["ISABI_TIERS"] = "on"
+        ff_fail_prev = "20261209T000490Z-ggg66666"
+        store["entries"][ff_fail_prev] = {"v": "v1", "entry": {
+            "id": ff_fail_prev, "state": "shipped", "holder": "s1", "summary": "failed sweep on main",
+            "shippedVersion": "19.6.102", "shippedAt": fresh_iso,
+            "app": {"sha": a2_sha}, "site": {"sha": s2_sha},
+            "postDeploySweep": {"state": "failed", "siteSha": s2_sha, "appSha": a2_sha, "failedGate": "isabi-app/build/verify_mfg.mjs"},
+        }}
+        ff_eid = "20261209T000500Z-ggg77777"
+        store["entries"][ff_eid] = {"v": "v1", "entry": {
+            "id": ff_eid, "state": "waiting", "holder": "owner", "summary": "forced full clears debt",
+            "batch": {"lockId": core_lock_id}, "app": {"sha": core_app_sha}, "site": {"sha": core_site_head},
+        }}
+        RB._write_local_json(d_site, RB.BATCH_FILE, {
+            "lockId": core_lock_id, "holder": "owner", "shell": "19.6.104",
+            "entries": [{"id": ff_eid, "holder": "owner", "summary": "forced full clears debt", "app": {"sha": core_app_sha}, "site": {"sha": core_site_head}}],
+            "scope": {"tier": "full", "reason": "post-sweep freeze", "forcedFull": True,
+                      "footprint": {"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_revenue"], "units": []}},
+        })
+        store["lock"] = {"lockId": core_lock_id, "holder": "owner", "expiresAt": exp_iso, "deployed": [{"sha": core_site_head, "site": core_site_head, "app": core_app_sha, "shell": "19.6.104", "at": fresh_iso}]}
+        RB.done(d_site, quiet=True)
+        check(
+            store["entries"][ff_fail_prev]["entry"]["postDeploySweep"]["state"] == "ok"
+            and store["entries"][ff_fail_prev]["entry"]["postDeploySweep"].get("clearedBy") == "v19.6.104"
+            and "postDeploySweep" not in store["entries"][ff_eid]["entry"],
+            "9 ISABI_TIERS=on forcedFull Shared core done() clears ancestor failed debt and skips pending sweep on itself",
+            f"ff_entry={store['entries'][ff_eid]['entry']} prev={store['entries'][ff_fail_prev]['entry']['postDeploySweep']}",
         )
     finally:
         RB._lead_exec = orig_exec
