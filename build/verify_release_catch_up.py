@@ -2262,7 +2262,10 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                   'SPEED_GATE = ("isabi-app", "build/verify_speed18.mjs", "node")\n'
                   'SPEED_GATE_ARGS = ("--checks-only",)\n'
                   'POST_SYNC_ONLY_GATES = (("isabi", "build/verify_post18.py"),)\n')
-        outside(P, {"build/sync_app.py": SYNC18, "build/_sync18.py": "def later():\n    import _sync18b\n",
+        SCOPE18 = ('_X18 = ("isabi-app", "build/verify_scoped18.mjs", "node")\n'
+                   '_APP_SCOPED_GATES = {"js/x18.js": (_X18,)}\n')
+        outside(P, {"build/sync_app.py": SYNC18, "build/release_scope.py": SCOPE18,
+                    "build/_sync18.py": "def later():\n    import _sync18b\n",
                     "build/_sync18b.py": "b = 1\n", "build/verify_post18.py": "# post-sync gate\n",
                     "build/verify_y.py": "import verify_common18  # gate y loads a shared check\n",
                     "build/verify_common18.py": "c = 1\n", "build/verify_z18.py": "# gate z\n",
@@ -2274,9 +2277,15 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                         "build/verify_shared18.py": "s = 1\n", "build/verify_spawn18.mjs": "// run by a listed gate\n",
                         "build/verify_rd18.mjs": "const text = fs.readFileSync('build/verify_read18.mjs', 'utf8');\n",
                         "build/verify_read18.mjs": "// read by a listed gate\n",
-                        "build/verify_scan18.py": 'for py in sorted(BUILD.glob("*.py")):\n    pass\n'},
+                        "build/verify_scoped18.mjs": "// run by name in a scoped release\n",
+                        # (written in two pieces, so this file itself never reads as a gate that lists build/)
+                        "build/verify_scan18.py": "for py in sorted(BUILD" + '.glob("*.py")):\n    pass\n'},
                 "a stand-in speed gate and listed isabi-app gates")
-        bf_said: dict[str, object] = {"gates": {}, "clean": True}   # what the stand-in browser-free run writes as passed
+        # What the stand-in browser-free run writes as passed: bf_said["gates"], plus the Python gates a real run of
+        # these lists passes (main lists 3, so a change that brings an isabi tool must show 2: the floor), unless
+        # bf_said["bare"] (a run that selected no gate).
+        bf_said: dict[str, object] = {"gates": {}, "clean": True, "bare": False}
+        BF_FLOOR18 = {"isabi-app/build/verify_py18.py", "isabi-app/build/verify_scan18.py"}
         seen_units: dict[str, dict] = {}
 
         def bf_exec(unit: dict, log: pathlib.Path, env: dict, cwd: pathlib.Path) -> int:
@@ -2284,8 +2293,9 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
             rc = fake_exec(unit, log, env, cwd)
             out_p = env.get(RB.GATE_PASSES_OUT_ENV)
             if unit["key"] == BF and rc == 0 and out_p:   # sync_app.py writes each gate there as it passes
+                wrote = set(bf_said["gates"]) | (set() if bf_said["bare"] else BF_FLOOR18)
                 pathlib.Path(out_p).write_text(json.dumps({"v": 1, "clean": bf_said["clean"], "gates": {
-                    k: {"at": "2026-12-09T12:00:00Z", "secs": 1.0} for k in bf_said["gates"]}}), encoding="utf-8")
+                    k: {"at": "2026-12-09T12:00:00Z", "secs": 1.0} for k in wrote}}), encoding="utf-8")
             return rc
 
         RB._lead_exec = bf_exec
@@ -2469,6 +2479,39 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
                   f"18r an isabi change that newly lists a gate already on isabi-app main runs it, and one that changes "
                   f"the speed gate's arguments runs it with the new ones; a newly listed gate whose script is not in the "
                   f"trees is left to the sync, which skips it [{state}: {msg[:120]} {ks}]")
+            # a change that brings an isabi tool: a browser-free run that passed (almost) no gate does not pass
+            site_fl = mains()[1]
+            bf_said["bare"] = True
+            try:
+                V.feature(S, "wt/t18fl", {"build/sync_app.py": sync_nl + "# fl\n"})
+                state, msg, out, ks = lane_ship(site_branch="wt/t18fl", wait_s=0)
+            finally:
+                bf_said["bare"] = False
+            check(state == "FAILED" and ks == ["static:syntax:site", BF] and "passed 0 gates, fewer than 2" in msg
+                  and mains()[1] == site_fl and not sandboxes(),
+                  f"18r a change to sync_app.py whose browser-free run exits 0 having run no gate: FAILED, nothing pushed "
+                  f"[{state}: {msg[:160]}]")
+            # lists the lane cannot read as plain lists, though main's can: not the lane's
+            line_ur, n0 = line_ids(), len(calls)
+            V.feature(S, "wt/t18ur", {"build/sync_app.py": sync_nl.replace("RELEASE_GATES = [\n", "RELEASE_GATES = [*_UNIT18,\n")})
+            lane_ur, out_ur = said(RB._tools_lane, S, holder="session 1", site_branch="wt/t18ur", push=True)
+            check(lane_ur is None and "cannot be read as plain lists" in out_ur and calls[n0:] == []
+                  and mains()[1] == site_fl and line_ids() == line_ur and not sandboxes(),
+                  f"18r a change whose RELEASE_GATES no literal reading follows is not taken by the lane (it would know of "
+                  f"no gate): nothing run or pushed [{lane_ur} {out_ur[-160:]}]")
+            # a gate lead runs by name in a scoped release (release_scope.py): edited, or newly mapped
+            SCOPED_OWN = "gates:isabi-app: node build/verify_scoped18.mjs"
+            V.feature(S_app, "wt/t18sc", {"build/verify_scoped18.mjs": "// run by name in a scoped release, changed\n"})
+            state, msg, out, ks = lane_ship(app_branch="wt/t18sc", wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:app", BF, SCOPED_OWN]
+                  and seen_units[SCOPED_OWN].get("timeout") == RB.TOOLS_LANE_SCOPED_TIMEOUT_S
+                  and seen_units[SCOPED_OWN].get("retry") is True and not seen_units[SCOPED_OWN].get("env")
+                  and "scoped release" in out and log_recs()[-1].get("ownGates") == [SCOPED_OWN.removeprefix("gates:")],
+                  f"18r a check lead runs by name in a scoped release, edited: it runs, as lead runs it [{state}: {ks}]")
+            V.feature(S, "wt/t18sm", {"build/release_scope.py": SCOPE18 + '_Y18 = ("isabi-app", "build/verify_unlisted18b.py", "python")\n'})
+            state, msg, out, ks = lane_ship(site_branch="wt/t18sm", wait_s=0)
+            check(state == "SHIPPED" and ks == ["static:syntax:site", BF, "gates:isabi-app: python build/verify_unlisted18b.py"],
+                  f"18r a check release_scope.py newly maps runs, its script unchanged [{state}: {msg[:120]} {ks}]")
             # a failure, a battery, a leader's sync
             t_r13 = V.feature(S, "wt/t18r13", {"build/sync_app.py": SYNC18 + "# r13\n"})
             ticket_13 = RB._ticket_path({"site": {"branch": "wt/t18r13", "sha": t_r13}})
@@ -2550,6 +2593,16 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         git(lists_dir, "add", "-A")
         lists_last = RB._tools_lane_sync_lists(lists_dir)
         reach18 = {rel for _repo, rel in lists_last["reached"]}
+        boot18 = RB._tools_lane_own_gates({"app": {"changes": [{"path": "build/verify_boot_saved_scope.mjs", "oid": "x"}]}},
+                                          lists_last, lists_dir, lists_dir)
+        check([(u["gate"], u["retry"], u["timeout"]) for u in boot18]
+              == [("isabi-app: node build/verify_boot_saved_scope.mjs", True, RB.MAIN_SUITE_TIMEOUT_S["build/verify_boot_saved_scope.mjs"])]
+              and RB.MAIN_SUITE_TIMEOUT_S["build/verify_boot_saved_scope.mjs"] == 1800,
+              f"18r the boot suite, edited, runs for lead's own limit for it and once more {boot18}")
+        check(not any(RB._TOOLS_LANE_SCAN_RE.search((BUILD / f).read_bytes())
+                      for f in ("release_batch.py", "sync_app.py", "verify_release_catch_up.py")),
+              "18r neither the release tools nor this gate read as a gate that lists build/ files (a pattern quoted in "
+              "their text would send every unlisted check of isabi through the browser-free run)")
         check(lists_bad["gates"] == [] and RB._tools_lane_reaches_sync(
                   {"site": {"changes": [{"path": "build/sync_app.py", "oid": "x"}]}}, lists_bad) == "it changes build/sync_app.py"
               and lists_last["gates"] == [("isabi", "build/verify_w.py", "python", ())]

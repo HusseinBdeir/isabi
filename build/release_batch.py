@@ -6937,6 +6937,9 @@ _TOOLS_LANE_MENTION_RE = re.compile(rb"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:py|mjs|cj
 _TOOLS_LANE_IMPORT_RE = re.compile(rb"^[ \t]*(?:from[ \t]+([A-Za-z_][A-Za-z0-9_.]*)|import[ \t]+([A-Za-z_][A-Za-z0-9_., \t]*))",
                                    re.MULTILINE)
 _TOOLS_LANE_SCAN_RE = re.compile(rb"\bBUILD(?:_DIR)?\s*\.\s*(r?)glob\(\s*[rbuRBU]?[\"']([^\"'\n]+)[\"']")
+_TOOLS_LANE_TRIPLE_RE = re.compile(rb"\(\s*[\"'](isabi|isabi-app|mfg-web)[\"']\s*,\s*[\"'](build/[^\"'\s]+)[\"']\s*,\s*"
+                                   rb"[\"'](node|python)[\"']\s*\)")
+TOOLS_LANE_SCOPED_TIMEOUT_S = 3600   # lead's limit for a gate it runs by name in a scoped release (_lead_units)
 TOOLS_LANE_SPEED_TIMEOUT_S = 2700   # sync_app.py SPEED_GATE_TIMEOUT_S: a gate with arguments of its own runs once
 TOOLS_LANE_MAIN_SUITE_TIMEOUT_S = 5400   # lead's own limit for a main suite (_lead_units)
 # One process for all of a repo's changed scripts: Python sources are parsed here, JavaScript by `node --check`.
@@ -7116,11 +7119,13 @@ def _tools_lane_reach(roots: dict[str, Path],
     import: `readFileSync('verify_x.mjs')`, `[node, 'build/verify_y.mjs']`) or whose module a reached Python file
     imports (a lazy import inside a function too; a relative import names no build/ module). Returns (the files
     reached, every file name they mention, so a file the change deletes is judged by its name, and the build/
-    folders they list: (repo, recursive, pattern) for each `BUILD.glob("*.py")` / `BUILD.rglob(...)`, as
-    verify_voucher_name_guard.py reads every isabi-app build/*.py; a STATIC_GATES script's own listing is left out,
-    since the lane runs it anyway). Text, not syntax: a name in a comment counts too, which only ever means one more
-    check run. A file that cannot be read adds nothing."""
-    static = {("isabi-app" if r == "isabi-app" else "isabi", rel) for r, rel, _a in STATIC_GATES}
+    folders they list: (repo, recursive, pattern) for each glob or rglob call on BUILD (_TOOLS_LANE_SCAN_RE), as
+    verify_voucher_name_guard.py reads every isabi-app build/*.py; left out are a STATIC_GATES script's own listing,
+    since the lane runs it anyway, and sync_app.py's and release_batch.py's, which are tools, not gates). Text, not
+    syntax: a name in a comment counts too, which only ever means one more check run. A file that cannot be read
+    adds nothing."""
+    no_scan = ({("isabi-app" if r == "isabi-app" else "isabi", rel) for r, rel, _a in STATIC_GATES}
+               | {("isabi", rel) for rel in _TOOLS_LANE_SYNC_ROOTS})
     scanned: set[tuple[str, bool, str]] = set()
     index: dict[str, set[tuple[str, str]]] = {}
     for repo, root in roots.items():
@@ -7144,7 +7149,7 @@ def _tools_lane_reach(roots: dict[str, Path],
         except (OSError, KeyError):
             continue
         names = {m.decode("utf-8", errors="replace") for m in _TOOLS_LANE_MENTION_RE.findall(data)}
-        if item not in static:
+        if item not in no_scan:
             for rec, pat in _TOOLS_LANE_SCAN_RE.findall(data):
                 scanned.add((item[0], bool(rec), pat.decode("utf-8", errors="replace")))
         if item[1].endswith(".py"):
@@ -7164,33 +7169,54 @@ def _tools_lane_sync_lists(wt_site: Path, wt_app: Path | None = None, site_main:
     build/sync_app.py lists, as (repo, rel, interp, args) in its own order (RELEASE_GATES, SEED_RELEASE_GATES, then
     the speed gate with SPEED_GATE_ARGS); `post_sync`, the gates that pass only after a sync; `reached` and
     `mentioned`, what those gates, sync_app.py and release_batch.py load or read, at any depth, and `scanned`, the
-    build/ file patterns they list (_tools_lane_reach); `main_gates`, the same lists as main's sync_app.py has them
-    (with `site_main`; None without). A file that is missing or does not parse adds nothing (a change to that very
-    file still reaches the sync by its own name)."""
+    build/ file patterns they list (_tools_lane_reach); `speed`, the speed gate's (repo, rel, interp); `scoped`, the
+    gates lead runs by name in a scoped release (every gate triple build/release_scope.py names); `main_gates` and
+    `main_scoped`, the same as main has them (with `site_main`; None without). A file that is missing or does not
+    parse adds nothing (a change to that very file still reaches the sync by its own name; a change whose lists
+    cannot be read is not the lane's: _tools_lane_refusal)."""
     out: dict = {"gates": [], "post_sync": set(_POST_SYNC_ONLY_SCRIPTS), "reached": set(), "mentioned": set(),
-                 "scanned": set(), "main_gates": None}
+                 "scanned": set(), "speed": None, "scoped": [], "main_gates": None, "main_scoped": None}
     try:
         src = (wt_site / "build" / "sync_app.py").read_text(encoding="utf-8", errors="replace")
     except OSError:
         src = ""
     out["post_sync"] |= _parse_sync_app_gates_src(src)[0]
-    out["gates"] = _tools_lane_listed_gates(src)
+    out["gates"], out["speed"] = _tools_lane_listed_gates(src)
+    try:
+        out["scoped"] = _tools_lane_scoped_gates((wt_site / "build" / "release_scope.py").read_bytes())
+    except OSError:
+        out["scoped"] = []
     if site_main:   # main's own lists: a gate the change adds to them, or a changed speed gate, is the change's too
         main_src = _blob(wt_site, f"{site_main}:build/sync_app.py")
-        out["main_gates"] = _tools_lane_listed_gates(main_src.decode("utf-8", errors="replace") if main_src else "")
+        out["main_gates"] = _tools_lane_listed_gates(main_src.decode("utf-8", errors="replace") if main_src else "")[0]
+        out["main_scoped"] = _tools_lane_scoped_gates(_blob(wt_site, f"{site_main}:build/release_scope.py") or b"")
     # What they load or read: a module that no longer imports, a helper that is gone, a check another gate reads or
     # runs, stops every sync (or every gate that uses it) as surely as sync_app.py itself would.
     roots = {"isabi": wt_site, **({"isabi-app": wt_app} if wt_app is not None else {})}
     starts = [("isabi", rel) for rel in _TOOLS_LANE_SYNC_ROOTS]
-    starts += [(repo, rel) for repo, rel, _i, _a in out["gates"] if repo in roots]
+    starts += [(repo, rel) for repo, rel, _i, _a in [*out["gates"], *out["scoped"]] if repo in roots]
     out["reached"], out["mentioned"], out["scanned"] = _tools_lane_reach(roots, starts)
     return out
 
 
-def _tools_lane_listed_gates(src: str) -> list[tuple[str, str, str, tuple[str, ...]]]:
+def _tools_lane_scoped_gates(src: bytes) -> list[tuple[str, str, str, tuple[str, ...]]]:
+    """Every gate a release_scope.py source names, as (repo, rel, interp, ()) in its order: the checks a scoped
+    release (lead, preflight) runs by name for the files it maps them to. By their text (`("isabi-app",
+    "build/verify_x.mjs", "node")`), so a map built from named tuples counts as well as a literal one."""
+    out: list[tuple[str, str, str, tuple[str, ...]]] = []
+    for repo_b, rel_b, interp_b in _TOOLS_LANE_TRIPLE_RE.findall(src or b""):
+        repo = "isabi-app" if repo_b.decode() in ("isabi-app", "mfg-web") else "isabi"
+        spec = (repo, rel_b.decode("utf-8", errors="replace"), interp_b.decode(), ())
+        if spec not in out:
+            out.append(spec)
+    return out
+
+
+def _tools_lane_listed_gates(src: str) -> tuple[list[tuple[str, str, str, tuple[str, ...]]], tuple[str, str, str] | None]:
     """The checks a sync_app.py source lists, as (repo, rel, interp, args) in its own order: RELEASE_GATES,
-    SEED_RELEASE_GATES, then the speed gate with SPEED_GATE_ARGS. Read, never run: the last assignment counts, as
-    when the module runs; a source that does not parse, or a list that is no literal, lists nothing."""
+    SEED_RELEASE_GATES, then the speed gate with SPEED_GATE_ARGS; and the speed gate's own (repo, rel, interp), or
+    None. Read, never run: the last assignment counts, as when the module runs; a source that does not parse, or a
+    list that is no literal, lists nothing."""
     out: list[tuple[str, str, str, tuple[str, ...]]] = []
     try:
         body = ast.parse(src).body if src else []
@@ -7213,18 +7239,19 @@ def _tools_lane_listed_gates(src: str) -> list[tuple[str, str, str, tuple[str, .
                     vals.pop(n, None)
     seen: set[tuple[str, str, str, tuple[str, ...]]] = set()
 
-    def add(item: object, args: tuple[str, ...] = ()) -> None:
+    def add(item: object, args: tuple[str, ...] = ()) -> tuple[str, str, str] | None:
         if not (isinstance(item, (list, tuple)) and len(item) >= 3 and all(isinstance(x, str) for x in item[:3])):
-            return
+            return None
         repo = item[0].strip().lower()
         repo = "isabi-app" if repo == "mfg-web" else repo
         rel = item[1].replace("\\", "/").removeprefix("./")
         if repo not in ("isabi", "isabi-app") or not rel:
-            return
+            return None
         spec = (repo, rel, "node" if item[2].strip().lower() == "node" else "python", args)
         if spec not in seen:
             seen.add(spec)
             out.append(spec)
+        return spec[:3]
 
     for n in ("RELEASE_GATES", "SEED_RELEASE_GATES"):
         listed = vals.get(n)
@@ -7232,9 +7259,9 @@ def _tools_lane_listed_gates(src: str) -> list[tuple[str, str, str, tuple[str, .
             for item in listed:
                 add(item)
     sg_args = vals.get("SPEED_GATE_ARGS")
-    add(vals.get("SPEED_GATE"),
-        tuple(sg_args) if isinstance(sg_args, (list, tuple)) and all(isinstance(a, str) for a in sg_args) else ())
-    return out
+    speed = add(vals.get("SPEED_GATE"),
+                tuple(sg_args) if isinstance(sg_args, (list, tuple)) and all(isinstance(a, str) for a in sg_args) else ())
+    return out, speed
 
 
 def _tools_lane_reaches_sync(plans: dict, lists: dict) -> str:
@@ -7244,7 +7271,8 @@ def _tools_lane_reaches_sync(plans: dict, lists: dict) -> str:
     the speed gate and the main suite), and so does every file those checks, sync_app.py or release_batch.py load or
     read (`reached`; by its name when the change deletes it). In isabi every build/ file counts but a check script
     nothing runs, loads or reads: the release tools are what the gates import and read."""
-    by_name = {(repo, rel) for repo, rel, _i, _a in lists["gates"]} | {(r, rel) for r, rel, _i, _a in _MAIN_SUITE_GATES}
+    by_name = ({(repo, rel) for repo, rel, _i, _a in [*lists["gates"], *(lists.get("scoped") or ())]}
+               | {(r, rel) for r, rel, _i, _a in _MAIN_SUITE_GATES})
     for kind in ("site", "app"):
         repo = "isabi" if kind == "site" else "isabi-app"
         for c in (plans.get(kind) or {}).get("changes") or ():
@@ -7271,61 +7299,87 @@ def _tools_lane_reaches_sync(plans: dict, lists: dict) -> str:
 
 def _tools_lane_own_gates(plans: dict, lists: dict, wt_site: Path, wt_app: Path) -> list[dict]:
     """b. above: one gate unit for every check the release runs by name that this change adds or edits (one it
-    deletes runs nowhere any more), in the release's own order: sync_app.py's lists, then lead's main suites. Never
-    a gate that passes only after a sync (it reads app/, which only a sync writes), a STATIC_GATES command (it ran
-    already), or a file that is no check by _GATE_SCRIPT_RE (lead runs no other from the line). A gate set aside on
-    this PC (gates_set_aside.py: it fails on unchanged main) is not run either, as a sync would not run it: its unit
-    only says so (`skip_note`). A gate the change newly lists (or whose arguments it changes: SPEED_GATE_ARGS) is the
-    change's too, its script changed or not (`main_gates`), unless its script is not in the trees: sync_app.py then
-    skips it, so that a list may name a gate before the branch that adds it merges."""
+    deletes runs nowhere any more), in the release's own order: sync_app.py's lists, lead's main suites, then the
+    gates lead runs by name in a scoped release (release_scope.py). Never a gate that passes only after a sync (it
+    reads app/, which only a sync writes), a STATIC_GATES command (it ran already), or a file that is no check by
+    _GATE_SCRIPT_RE (lead runs no other from the line). A gate set aside on this PC (gates_set_aside.py: it fails on
+    unchanged main) is not run either, as a sync would not run it: its unit only says so (`skip_note`). A gate the
+    change newly lists or maps (or whose arguments it changes: SPEED_GATE_ARGS) is the change's too, its script
+    changed or not (`main_gates`, `main_scoped`), unless its script is not in the trees: sync_app.py then skips it,
+    so that a list may name a gate before the branch that adds it merges."""
     changed = {("isabi" if k == "site" else "isabi-app", str(c.get("path") or ""))
                for k in ("app", "site") for c in (plans.get(k) or {}).get("changes") or () if c.get("oid")}
     roots = {"isabi": wt_site, "isabi-app": wt_app}
-    main_gates = lists.get("main_gates")
-    new_specs = (set() if main_gates is None else
-                 {s for s in lists["gates"] if s not in set(main_gates) and (roots[s[0]] / s[1]).is_file()})
+
+    def new_in(mine: list, theirs: list | None) -> set:
+        if theirs is None:
+            return set()
+        return {s for s in mine if s not in set(theirs) and (roots[s[0]] / s[1]).is_file()}
+
+    new_specs = new_in(lists["gates"], lists.get("main_gates")) | new_in(lists.get("scoped") or [], lists.get("main_scoped"))
     static = {(r, rel, "python" if rel.endswith(".py") else "node", tuple(a)) for r, rel, a in STATIC_GATES}
-    by_sync = [(spec, True) for spec in lists["gates"]]
-    by_lead = [(spec, False) for spec in sorted(_MAIN_SUITE_GATES) if spec not in set(lists["gates"])]
+    by_sync = [(spec, "sync") for spec in lists["gates"]]
+    by_lead = [(spec, "lead") for spec in sorted(_MAIN_SUITE_GATES) if spec not in set(lists["gates"])]
+    by_scope = [(spec, "scope") for spec in lists.get("scoped") or ()
+                if spec not in set(lists["gates"]) and spec not in _MAIN_SUITE_GATES]
     try:
         aside = GSA.load()
     except Exception:  # noqa: BLE001 - load() never raises by its word; an unreadable file sets nothing aside
         aside = {}
     units: list[dict] = []
-    for (repo, rel, interp, args), in_sync in by_sync + by_lead:
+    for (repo, rel, interp, args), source in by_sync + by_lead + by_scope:
         is_new = (repo, rel, interp, args) in new_specs
         if ((repo, rel) not in changed and not is_new) or rel in lists["post_sync"] or (repo, rel, interp, args) in static:
             continue
         if ".." in rel or not _GATE_SCRIPT_RE.match(rel):
             continue
         g = " ".join([f"{repo}:", interp, *(shlex.quote(x) for x in (rel, *args))])
-        if in_sync and f"{repo}/{rel}" in aside:
+        if source == "sync" and f"{repo}/{rel}" in aside:
             units.append({"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "own": True,
                           "skip_note": (f"set aside on this PC since {aside[f'{repo}/{rel}'].get('since') or '?'} (it fails on "
                                         "unchanged main), so a release does not run it either: not run here")})
             continue
-        # The release's own limits and second runs: sync_app.py runs a listed gate for lead's limit (_lead_env) and
-        # once more after a failure, but a gate with arguments of its own (the speed gate) once, for its own limit;
-        # lead runs each main suite for its own limit (_lead_units) and once more.
-        unit = {"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "own": True,
-                "retry": (not args) if in_sync else True,
-                "timeout": (MAIN_SUITE_TIMEOUT_S.get(rel, TOOLS_LANE_MAIN_SUITE_TIMEOUT_S) if not in_sync
-                            else TOOLS_LANE_SPEED_TIMEOUT_S if args else LEAD_GATE_TIMEOUT_S),
+        # The release's own limits and second runs, by which gate it is: sync_app.py runs a listed gate for lead's
+        # limit (_lead_env) and once more after a failure, but the speed gate once, for its own limit; lead runs each
+        # main suite for its own limit, and a scoped release's gates for 3600 s, each once more (_lead_units).
+        is_speed = source == "sync" and (repo, rel, interp) == lists.get("speed")
+        unit = {"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "own": True, "retry": not is_speed,
+                "timeout": (TOOLS_LANE_SPEED_TIMEOUT_S if is_speed else LEAD_GATE_TIMEOUT_S if source == "sync"
+                            else MAIN_SUITE_TIMEOUT_S.get(rel, TOOLS_LANE_MAIN_SUITE_TIMEOUT_S) if source == "lead"
+                            else TOOLS_LANE_SCOPED_TIMEOUT_S),
                 "why": (f"this change {'edits' if (repo, rel) in changed else 'lists'} {rel}, which "
-                        + ("sync_app.py runs in every release" if in_sync else "lead runs as a main suite")
+                        + {"sync": "sync_app.py runs in every release", "lead": "lead runs as a main suite",
+                           "scope": "lead runs by name in a scoped release (release_scope.py)"}[source]
                         + ": it runs as if named with --gate")}
-        if in_sync:   # as sync_app.py runs its gates (_exec_gate), on these trees
+        if source == "sync":   # as sync_app.py runs its gates (_exec_gate), on these trees
             unit["env"] = {"ISABI_ROOT": str(wt_site), "ISABI_APP_SRC": str(wt_app), "ISABI_SYNC_IN_PROGRESS": "1"}
         units.append(unit)
     return units
 
 
-def _tools_lane_loses_browser_free(wt_site: Path, site_main: str) -> bool:
-    """Does main's build/sync_app.py run the browser-free release gates while the one in these trees (main plus the
-    change) no longer can (the flag moved or dropped, the file gone)? Nothing after the lane would ever run them on
-    such a change, and every preflight after it would lose them: the lane does not take it (_tools_lane)."""
+def _tools_lane_refusal(wt_site: Path, site_main: str) -> str:
+    """Why the lane cannot check a change whose isabi part stands in `wt_site` (main plus the change), or "": main's
+    build/sync_app.py runs the browser-free release gates and the change's no longer can (the flag moved or dropped,
+    the file gone), or the release's lists can be read on one side only (a change that rewrites RELEASE_GATES as
+    something no literal reading follows, or a main whose lists cannot be read: the lane would know of no gate, or
+    take every gate for new). Nothing after the lane would ever run what it misses: the lane does not take it."""
     main_src = _blob(wt_site, f"{site_main}:build/sync_app.py") if site_main else None
-    return bool(main_src and f'"{BROWSER_FREE_FLAG}"'.encode() in main_src and _browser_free_unit(wt_site, wt_site) is None)
+    if main_src and f'"{BROWSER_FREE_FLAG}"'.encode() in main_src and _browser_free_unit(wt_site, wt_site) is None:
+        return f"its build/sync_app.py no longer runs {BROWSER_FREE_FLAG}, which main's does, so the lane cannot check it"
+    try:
+        tree_src = (wt_site / "build" / "sync_app.py").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        tree_src = ""
+    main_all, main_speed = _tools_lane_listed_gates(main_src.decode("utf-8", errors="replace") if main_src else "")
+    tree_all, tree_speed = _tools_lane_listed_gates(tree_src)
+    main_lists = [s for s in main_all if s[:3] != main_speed]   # RELEASE_GATES and SEED_RELEASE_GATES: a readable
+    tree_lists = [s for s in tree_all if s[:3] != tree_speed]   # SPEED_GATE alone must not hide unreadable lists
+    if main_lists and not tree_lists:
+        return ("the release gates its build/sync_app.py lists cannot be read as plain lists (main's can), so the lane "
+                "cannot tell which gates it runs")
+    if tree_lists and not main_lists:
+        return "the release gates main's build/sync_app.py lists cannot be read, so the lane cannot tell which are new"
+    return ""
 
 
 def _tools_lane_units(wt_site: Path, wt_app: Path, plans: dict, gates: list[str], *, site_main: str = "") -> list[dict]:
@@ -7351,6 +7405,19 @@ def _tools_lane_units(wt_site: Path, wt_app: Path, plans: dict, gates: list[str]
     # it loads write the passes file, and could be the very code that is wrong.
     trust_bf = bf is not None and not any(not _GATE_SCRIPT_RE.match(str(c.get("path") or ""))
                                           for c in (plans.get("site") or {}).get("changes") or ())
+    if bf is not None and not trust_bf:
+        # The same code also chooses which gates run: a run that exits 0 having run (almost) none must not pass. The
+        # floor is half of main's listed Python gates that are in these trees and not set aside (nearly all of them
+        # open no browser; 61 of 64 on 2026-12-09, beside about 100 gates such a run passes).
+        try:
+            aside = GSA.load()
+        except Exception:  # noqa: BLE001 - load() never raises by its word
+            aside = {}
+        py = [s for s in (lists.get("main_gates") if lists.get("main_gates") is not None else lists["gates"])
+              if s[2] == "python" and not s[3] and s[1] not in lists["post_sync"] and f"{s[0]}/{s[1]}" not in aside
+              and ({"isabi": wt_site, "isabi-app": wt_app}[s[0]] / s[1]).is_file()]
+        if py:
+            units[-1]["passes_floor"] = (len(py) + 1) // 2
     kept: dict = {}
     named = [{"step": "gates", "key": f"gates:{g}", "label": g, "gate": g, "retry": True, "timeout": 3600} for g in gates]
     for unit in named + _tools_lane_own_gates(plans, lists, wt_site, wt_app):
@@ -7457,6 +7524,13 @@ def _tools_lane_checks(units: list[dict], *, logs: Path, tag: str, env: dict, wt
             # to its sync step); the trees are read here and again before each gate it would stand in for.
             doc = _read_json_file(bf_out)
             bf_out.unlink(missing_ok=True)
+            floor = int(unit.get("passes_floor") or 0)
+            n_passed = len(doc["gates"]) if doc.get("v") == 1 and isinstance(doc.get("gates"), dict) else 0
+            if floor and n_passed < floor:
+                say(f"[tools lane] FAIL {label}: it passed {n_passed} gate{'s' if n_passed != 1 else ''}, fewer than {floor}")
+                return "FAILED", (f"{label} exited 0 but passed {n_passed} gate{'s' if n_passed != 1 else ''}, fewer than "
+                                  f"{floor} (half of the Python release gates main lists): this change's sync_app.py, or a "
+                                  "module it loads, no longer runs them. Nothing was pushed. Log: " + str(log))
             got = doc.get("gates") if doc.get("clean") is True and doc.get("v") == 1 else None
             if isinstance(got, dict) and got:
                 bf_passed = {str(k) for k in got}
@@ -7797,12 +7871,11 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
                 tips[kind], plans[kind] = tip, plan
                 if tip != part["sha"]:
                     replayed[kind] = tip
-            # A sync_app.py that can no longer run the browser-free release gates, though main's can: the lane cannot
-            # check it, so it is not the lane's (refused like a change the rule refuses: before anything in the line is
-            # touched, so its entry, marks and ticket stay as they are).
-            if "site" in tips and _tools_lane_loses_browser_free(wts["site"], mains["site"]):
-                why_lb = (f"its build/sync_app.py no longer runs {BROWSER_FREE_FLAG}, which main's does, so the lane "
-                          "cannot check it")
+            # A sync_app.py that can no longer run the browser-free release gates though main's can, or lists that can
+            # be read on one side only: the lane cannot check it, so it is not the lane's (refused like a change the
+            # rule refuses: before anything in the line is touched, so its entry, marks and ticket stay as they are).
+            why_lb = _tools_lane_refusal(wts["site"], mains["site"]) if "site" in tips else ""
+            if why_lb:
                 if pushed or (older and older_done[0]):
                     return "WAITING", (f"isabi {parts['site']['branch']}: {why_lb}.{on_main_note()} Run the same command "
                                        "with --no-tools-lane to send the rest through the line.")
