@@ -343,6 +343,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_seed_stale_store.py", "python"),        # D1 seed never deletes / overwrites live rows from a stale store copy
     ("isabi", "build/verify_export_runtime_tables.py", "python"),   # D1 seed never touches Edge runtime tables
     ("isabi-app", "build/verify_min_shell_ver_local.py", "python"),  # server.py minShellVer floor/cap
+    ("isabi-app", "build/verify_server_queue_size_local.py", "python"),  # server.py 128-slot backlog, HTTP/1.1 keep-alive, 100-continue & static ETag 304
     ("isabi-app", "build/verify_shell_gate_and_reload.mjs", "node"), # 426 outdated-shell replay, SW pill & 10m idle reload CDP gate
     ("isabi-app", "build/verify_orphan_expense_lines.py", "python"), # top-up reconcile: orphan expense lines
     ("isabi-app", "build/verify_sum_twins.py", "python"),            # top-up reconcile: one app row = several workbook rows
