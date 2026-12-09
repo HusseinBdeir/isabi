@@ -7711,7 +7711,7 @@ def _read_sync_notes(path: Path) -> dict[str, list[str]]:
         return {}
     out: dict[str, list[str]] = {}
     if isinstance(raw, dict):
-        for k in ("flakyGates", "setAsideGates"):
+        for k in ("flakyGates", "setAsideGates", "edgePoolFlakyGates"):
             v = raw.get(k)
             if isinstance(v, list):
                 names = [str(x) for x in v if isinstance(x, str) and ".." not in x and _VALID_GATE_KEY_RE.match(x)]
@@ -8597,8 +8597,10 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
                     st["slotHolderQueuedSecs"] = round(
                         float(st.get("slotHolderQueuedSecs") or 0.0) + float(sync_extra["slotHolderQueuedSecs"]), 1
                     )
-                for note_key in ("flakyGates", "setAsideGates"):
+                for note_key in ("flakyGates", "setAsideGates", "edgePoolFlakyGates"):
                     st[note_key] = s_notes.get(note_key) or []
+                if st["edgePoolFlakyGates"]:   # failed in sync_app.py's warm Edge pool, passed on their own Edge
+                    say(f"[lead] failed only in the Edge pool: {', '.join(st['edgePoolFlakyGates'])} (see the sync log)")
                 # What sync_app.py says it left out; if its note could not be read, what it was told of counts: a
                 # sync that may have left gates out is never kept as a pass of the whole step.
                 st["keptGates"] = s_kept or gates_offered
@@ -8784,7 +8786,7 @@ def _lead(cwd: Path, *, holder: str, version: str, max_changes: int | None, from
         rec["mainPairWallSecs"] = round(float(pair_wall), 1)
     if merged_flaky:
         rec["flakyGates"] = merged_flaky
-    for note_key in ("setAsideGates", "reused", "keptGates"):
+    for note_key in ("setAsideGates", "reused", "keptGates", "edgePoolFlakyGates"):
         if st.get(note_key):
             rec[note_key] = st[note_key]
     if st.get("caughtUp"):   # commits of checks that reached a main while this batch was led, merged without a rerun
