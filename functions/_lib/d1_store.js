@@ -145,13 +145,16 @@ export function isServerOwnedCustomRow(bucket, rowId) {
   if (bucket === 'hsp_revenue') return /^HSP-REV-POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}$/.test(id);
   if (bucket === 'hsp_vat') return /^HSP-VAT-POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}$/.test(id);
   if (bucket === 'hsp_folio_charges') return /^HSP-FOLIO-POS-[A-Z0-9_-]{1,64}-[A-Z0-9_-]{1,64}$/.test(id);
+  // Phase 5: outlet stock depletion re-totalled from the till, and blind counts taken on a till.
+  if (bucket === 'hsp_inv_depletion') return /^HSP-DEPL-POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}$/.test(id);
+  if (bucket === 'hsp_inv_counts') return /^HSP-CNT-POS-[A-Z0-9_-]{1,64}-[A-Z0-9]{6,40}$/.test(id);
   return false;
 }
 
 // Row edits and workflow patches are keyed "<prefix>::<bucket>::<row id>" (or by the row id alone). One that
 // targets a server-owned till close row is not stored either, so it cannot restate the till's totals.
 export function isServerOwnedRowEditKey(editKey) {
-  return /(^|::)(?:(?:HSP-REV-|HSP-VAT-)?POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}|HSP-FOLIO-POS-[A-Z0-9_-]{1,64}-[A-Z0-9_-]{1,64})$/.test(String(editKey || ''));
+  return /(^|::)(?:(?:HSP-REV-|HSP-VAT-|HSP-DEPL-)?POS-[A-Z0-9_-]{1,64}-\d{8}-[0-9A-F]{6}|HSP-FOLIO-POS-[A-Z0-9_-]{1,64}-[A-Z0-9_-]{1,64}|HSP-CNT-POS-[A-Z0-9_-]{1,64}-[A-Z0-9]{6,40})$/.test(String(editKey || ''));
 }
 
 // Sent statement marks and the Owner's Rate Changes marks: who may change them (owner 2026-11-21).
@@ -526,7 +529,7 @@ export function stripServerOwnedCustomRows(doc, prevDoc = null, session = null) 
   if (!doc || typeof doc !== 'object') return doc;
   const icr = doc.industryCustomRows;
   if (icr && typeof icr === 'object') {
-    for (const bucket of ['hsp_pos', 'hsp_revenue', 'hsp_vat', 'hsp_folio_charges']) {
+    for (const bucket of ['hsp_pos', 'hsp_revenue', 'hsp_vat', 'hsp_folio_charges', 'hsp_inv_depletion', 'hsp_inv_counts']) {
       if (Array.isArray(icr[bucket])) {
         icr[bucket] = icr[bucket].filter(r => !(r && isServerOwnedCustomRow(bucket, String(r.id || r.code || '').trim())));
       }

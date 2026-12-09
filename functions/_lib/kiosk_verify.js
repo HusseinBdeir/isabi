@@ -136,6 +136,23 @@ async function ensureKioskSchema(db) {
       'CREATE INDEX IF NOT EXISTS idx_kiosk_pos_sales_site_day ON kiosk_pos_sales (site_key, day, user_id)'
     ),
     db.prepare(
+      `CREATE TABLE IF NOT EXISTS kiosk_pos_stock_events (
+        id TEXT PRIMARY KEY,
+        site_key TEXT DEFAULT '',
+        day TEXT DEFAULT '',
+        outlet TEXT DEFAULT '',
+        kind TEXT DEFAULT '',
+        user_id TEXT DEFAULT '',
+        voided INTEGER DEFAULT 0,
+        rev INTEGER DEFAULT 0,
+        payload_json TEXT DEFAULT '{}',
+        updated_at TEXT DEFAULT ''
+      )`
+    ),
+    db.prepare(
+      'CREATE INDEX IF NOT EXISTS idx_kiosk_pos_stock_events_site_day ON kiosk_pos_stock_events (site_key, day)'
+    ),
+    db.prepare(
       'CREATE INDEX IF NOT EXISTS idx_kiosk_punches_ext_upd ON kiosk_punches_ext (updated_at, id)'
     ),
     db.prepare(
@@ -818,6 +835,27 @@ function asciiPosText(v, max = 80) {
     .slice(0, max);
 }
 
+// ---- Phase 5 stock: depletion, 2-tap waste / staff meals and blind counts ----
+// The store every resort keeps besides its outlets (the commissary / main store room).
+const POS_MAIN_STORE = 'Main Store';
+const POS_MAX_STOCK_ITEMS = 800;
+const POS_STOCK_EVENT_KINDS = new Set(['waste', 'staff_meal', 'void_wasted']);
+const POS_MAX_STOCK_EVENTS_PER_REQUEST = 200;
+const POS_MAX_COUNTS_PER_REQUEST = 10;
+const POS_MAX_COUNT_LINES = 400;
+const POS_MAX_COUNT_PARTIALS = 20;
+
+// A stock quantity in the item's recipe unit (ml, g, each); 4 decimals, never negative.
+function posStockQty(v, fallback = 1) {
+  const n = posNum(v, 0, 1e6);
+  if (n === null) return fallback;
+  return Math.round(n * 1e4) / 1e4;
+}
+
+function round4(n) {
+  return Math.round((Number(n) || 0) * 1e4) / 1e4;
+}
+
 function posDefaultOutlets(company) {
   if (/platinum/i.test(String(company || ''))) {
     return ['Reception & Gate', 'Executive Lounge', 'Grand Ballroom', 'Room Service'];
@@ -884,7 +922,7 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
     const res = await env.DB.prepare(
       `SELECT bucket, row_id, updated_at, payload_json
        FROM industry_custom_rows
-       WHERE bucket IN ('hsp_menu', 'hsp_modifiers', 'hsp_tariffs', 'hsp_outlets', 'hsp_floor', 'hsp_floor_cfg', 'hsp_memberships', 'hsp_folio_charges')
+       WHERE bucket IN ('hsp_menu', 'hsp_modifiers', 'hsp_tariffs', 'hsp_outlets', 'hsp_floor', 'hsp_floor_cfg', 'hsp_memberships', 'hsp_folio_charges', 'hsp_folio_settlements', 'hsp_inv_items')
          AND LOWER(TRIM(company)) = LOWER(TRIM(?1))
          AND COALESCE(voided, 0) = 0
        ORDER BY bucket ASC, row_id ASC`
@@ -923,6 +961,8 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
   const rawFloorCfgs = [];
   const rawMemberships = [];
   const folioByMemId = new Map();
+  const folioSettledByMemId = new Map();
+  const stockItems = [];
   const outletSet = new Set(posDefaultOutlets(company));
   for (const r of customRows) {
     const obj = safeParseJson(r.payload_json, null);
@@ -945,6 +985,8 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
           nameFr: cleanText(o && o.name_fr || '', 80),
           price: round2(Number((o && (o.price_usd != null ? o.price_usd : o.price)) || 0)),
           stockSku: asciiPosText(o && o.stock_sku, 40),
+          // How much of the stock item one choice uses, in the item's recipe unit (Phase 5 depletion).
+          stockQty: posStockQty(o && (o.stock_qty != null ? o.stock_qty : o.stockQty), 1),
         })).filter(o => o.name) : [],
       });
     } else if (b === 'hsp_tariffs') {
@@ -968,6 +1010,25 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
     } else if (b === 'hsp_folio_charges') {
       const mid = String(obj.membership_id || '').trim().toUpperCase();
       if (mid) folioByMemId.set(mid, round2((folioByMemId.get(mid) || 0) + Number(obj.folio_charged_usd || 0)));
+    } else if (b === 'hsp_folio_settlements') {
+      const mid = String(obj.membership_id || '').trim().toUpperCase();
+      const amt = Number(obj.amount_usd || 0);
+      if (mid && Number.isFinite(amt) && amt > 0) folioSettledByMemId.set(mid, round2((folioSettledByMemId.get(mid) || 0) + amt));
+    } else if (b === 'hsp_inv_items') {
+      // Names and units only: a blind count never sees what the books expect on the shelf, or what it cost.
+      if (obj.active === false || stockItems.length >= POS_MAX_STOCK_ITEMS) continue;
+      const sku = asciiPosText(obj.sku || '', 40);
+      if (!sku) continue;
+      stockItems.push({
+        sku,
+        name: asciiPosText(obj.name || sku, 80) || sku,
+        nameAr: cleanText(obj.name_ar || '', 100),
+        nameFr: cleanText(obj.name_fr || '', 100),
+        kind: obj.kind === 'batch' ? 'batch' : 'raw',
+        category: asciiPosText(obj.category || 'Dry Goods', 48) || 'Dry Goods',
+        stockUom: asciiPosText(obj.stock_uom || 'Each', 16) || 'Each',
+        partial: Boolean(obj.partial_count),
+      });
     } else if (b === 'hsp_memberships') {
       rawMemberships.push({ rowId: String(r.row_id || ''), obj });
     }
@@ -988,6 +1049,9 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
         paidUsd: round2(Number(obj.paid_usd || 0)),
         balanceUsd: round2(Number(obj.balance_usd || 0)),
         folioChargedUsd: round2(folioByMemId.get(mid.toUpperCase()) || 0),
+        // Folio settlements collected in the Command Center (Collect Folio); the season contract is untouched.
+        folioSettledUsd: round2(folioSettledByMemId.get(mid.toUpperCase()) || 0),
+        folioOpenUsd: round2(Math.max(0, (folioByMemId.get(mid.toUpperCase()) || 0) - (folioSettledByMemId.get(mid.toUpperCase()) || 0))),
       });
     }
   }
@@ -1118,8 +1182,9 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
   } : null;
 
   const outlets = Array.from(outletSet);
+  const stores = [POS_MAIN_STORE].concat(outlets.filter(o => o && o !== POS_MAIN_STORE));
   const rev = (await sha256Hex(JSON.stringify({
-    company, fxRate, outlets, items, modifiers, tariffs, floorTables: dedupedFloorTables, floorConfig, memberships
+    company, fxRate, outlets, items, modifiers, tariffs, floorTables: dedupedFloorTables, floorConfig, memberships, stockItems
   }))).slice(0, 16);
   const clientRev = String((body && body.rev) || '').trim();
   if (clientRev && clientRev === rev) {
@@ -1128,6 +1193,7 @@ async function handlePosCatalogSync(env, body, siteKey, nowIso) {
   return kioskJson({
     ok: true, site: siteKey.toUpperCase(), company, rev, unchanged: false,
     fxRate, outlets, items, modifiers, tariffs, floorTables: dedupedFloorTables, floorConfig, memberships,
+    stockItems, stores,
     serverTs: nowIso
   });
 }
@@ -1953,6 +2019,333 @@ async function mirrorPosFolioCharges(db, siteKey, folioIds, nowIso) {
   return changed;
 }
 
+// ---- Outlet stock depletion (Phase 5) ----
+// One server-owned row per resort, day and outlet (bucket hsp_inv_depletion, id
+// HSP-DEPL-POS-<SITE>-<yyyymmdd>-<6 hex of the outlet>), re-totalled from what the till sold that day
+// (kiosk_pos_sales, voided sales left out) and what it recorded as waste, staff meals or wasted voids
+// (kiosk_pos_stock_events). Quantities stay at menu level (menu sku x qty) plus the stock items its
+// modifiers name; the Command Center explodes them through the recipes. A day whose outlet loses all its
+// lines keeps a zero row, never a tombstone (same rule as the till close rows).
+function depletionRowPrefix(siteKey, day) {
+  return `HSP-DEPL-POS-${siteKey.toUpperCase()}-${String(day || '').replace(/-/g, '')}-`;
+}
+
+function posStockMods(mods, lineQty) {
+  const out = [];
+  if (!Array.isArray(mods)) return out;
+  for (const m of mods.slice(0, 20)) {
+    if (!m || typeof m !== 'object') continue;
+    const ss = asciiPosText(m.stockSku != null ? m.stockSku : m.stock_sku, 40);
+    if (!ss) continue;
+    const per = posStockQty(m.stockQty != null ? m.stockQty : m.stock_qty, 1);
+    if (!(per > 0)) continue;
+    out.push({ sku: ss, qty: round4(per * lineQty) });
+  }
+  return out;
+}
+
+async function mirrorPosStockDepletion(db, siteKey, day, nowIso) {
+  const company = posCompanyOf(siteKey);
+  if (!company || !/^\d{4}-\d{2}-\d{2}$/.test(String(day || ''))) return 0;
+  const byOutlet = new Map();
+  const bucketOf = outlet => {
+    const key = asciiPosText(outlet, 60) || 'Gate Desk';
+    if (!byOutlet.has(key)) byOutlet.set(key, { outlet: key, salesCount: 0, eventsCount: 0, lines: new Map(), mods: new Map() });
+    return byOutlet.get(key);
+  };
+  const addLine = (b, kind, sku, name, qty) => {
+    const k = `${kind}|${sku}`;
+    const cur = b.lines.get(k) || { kind, sku, name: name || sku, qty: 0 };
+    cur.qty = round4(cur.qty + qty);
+    if (name && !cur.name) cur.name = name;
+    b.lines.set(k, cur);
+  };
+  const addMod = (b, kind, sku, qty) => {
+    const k = `${kind}|${sku}`;
+    const cur = b.mods.get(k) || { kind, stock_sku: sku, qty: 0 };
+    cur.qty = round4(cur.qty + qty);
+    b.mods.set(k, cur);
+  };
+  const sres = await db.prepare(
+    'SELECT payload_json FROM kiosk_pos_sales WHERE site_key = ?1 AND day = ?2 AND voided = 0 ORDER BY id'
+  ).bind(siteKey, day).all();
+  for (const r of (sres.results || [])) {
+    const p = r.payload_json ? safeParseJson(r.payload_json, null) : null;
+    if (!p) continue;
+    const b = bucketOf(typeof p.outlet === 'string' ? p.outlet : '');
+    b.salesCount += 1;
+    for (const l of (Array.isArray(p.lines) ? p.lines.slice(0, 100) : [])) {
+      if (!l || typeof l !== 'object') continue;
+      const sku = asciiPosText(l.sku, 40);
+      const qty = posNum(l.qty, 0, 1e6);
+      if (!sku || !(qty > 0)) continue;
+      addLine(b, 'sale', sku, asciiPosText(l.name, 80), qty);
+      for (const m of posStockMods(l.mods, qty)) addMod(b, 'sale', m.sku, m.qty);
+    }
+  }
+  const eres = await db.prepare(
+    'SELECT kind, payload_json FROM kiosk_pos_stock_events WHERE site_key = ?1 AND day = ?2 AND voided = 0 ORDER BY id'
+  ).bind(siteKey, day).all();
+  for (const r of (eres.results || [])) {
+    const p = r.payload_json ? safeParseJson(r.payload_json, null) : null;
+    const kind = String(r.kind || '');
+    if (!p || !POS_STOCK_EVENT_KINDS.has(kind)) continue;
+    const sku = asciiPosText(p.sku, 40);
+    const qty = posNum(p.qty, 0, 1e4);
+    if (!sku || !(qty > 0)) continue;
+    const b = bucketOf(typeof p.outlet === 'string' ? p.outlet : '');
+    b.eventsCount += 1;
+    addLine(b, kind, sku, asciiPosText(p.name, 80), qty);
+    for (const m of posStockMods(p.mods, qty)) addMod(b, kind, m.sku, m.qty);
+  }
+  const prefix = depletionRowPrefix(siteKey, day);
+  const exRes = await db.prepare(
+    'SELECT row_id, rev, voided, payload_json FROM industry_custom_rows WHERE bucket = ?1 AND substr(row_id, 1, length(?2)) = ?2'
+  ).bind('hsp_inv_depletion', prefix).all();
+  const existing = new Map();
+  for (const ex of (exRes.results || [])) existing.set(String(ex.row_id), ex);
+  const targets = new Map();
+  for (const b of byOutlet.values()) {
+    const tag = (await sha256Hex(b.outlet.toLowerCase())).slice(0, 6).toUpperCase();
+    targets.set(prefix + tag, b);
+  }
+  for (const rid of existing.keys()) if (!targets.has(rid)) targets.set(rid, null);
+  let changed = 0;
+  for (const [rowId, b] of targets) {
+    const ex = existing.get(rowId) || null;
+    const exObj = ex ? safeParseJson(ex.payload_json, {}) : {};
+    const sortK = (a, c) => (a.kind < c.kind ? -1 : (a.kind > c.kind ? 1 : 0)) || (a.sku < c.sku ? -1 : (a.sku > c.sku ? 1 : 0));
+    const lines = b ? Array.from(b.lines.values()).sort(sortK) : [];
+    const modLines = b ? Array.from(b.mods.values()).sort((a, c) => (a.kind < c.kind ? -1 : (a.kind > c.kind ? 1 : 0)) || (a.stock_sku < c.stock_sku ? -1 : (a.stock_sku > c.stock_sku ? 1 : 0))) : [];
+    const outlet = b ? b.outlet : (asciiPosText(exObj.outlet, 60) || 'Gate Desk');
+    const body = {
+      id: rowId,
+      date: day,
+      company,
+      outlet,
+      store: outlet,
+      sales_count: b ? b.salesCount : 0,
+      events_count: b ? b.eventsCount : 0,
+      lines,
+      mod_lines: modLines,
+      source: 'pos_till'
+    };
+    const sig = o => JSON.stringify([o.outlet, o.sales_count, o.events_count, o.lines || [], o.mod_lines || []]);
+    if (ex && Number(ex.voided) === 0 && sig(exObj) === sig(body)) continue;
+    const rev = (ex ? Number(ex.rev || 1) : 0) + 1;
+    const payload = Object.assign({}, body, {
+      _customBucket: 'hsp_inv_depletion',
+      _createdAt: exObj._createdAt || nowIso,
+      voided: false,
+      rev,
+      updated_at: nowIso,
+      updatedAt: nowIso
+    });
+    await db.prepare(
+      'INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7)'
+    ).bind('hsp_inv_depletion', rowId, company, rev, 0, nowIso, JSON.stringify(payload)).run();
+    changed++;
+  }
+  return changed;
+}
+
+function validatePosStockEvent(e, siteKey, maxDay, minDay) {
+  if (!e || typeof e !== 'object') return { ok: false, reason: 'not-an-object' };
+  const id = String(e.id || '').trim();
+  if (id.length < 8 || id.length > 80 || !/^[A-Za-z0-9_.:-]+$/.test(id)) return { ok: false, reason: 'bad-id' };
+  const day = String(e.day || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || (maxDay && day > maxDay) || (minDay && day < minDay)) return { ok: false, id, reason: 'bad-day' };
+  if (e.resort !== undefined && e.resort !== null && normSiteKey(e.resort) !== siteKey) return { ok: false, id, reason: 'other-site' };
+  const kind = String(e.kind || '').trim();
+  if (!POS_STOCK_EVENT_KINDS.has(kind)) return { ok: false, id, reason: 'bad-kind' };
+  if (e.outlet !== undefined && e.outlet !== null && (typeof e.outlet !== 'string' || e.outlet.trim().length > 60)) return { ok: false, id, reason: 'bad-outlet' };
+  const sku = asciiPosText(e.sku, 40);
+  if (!sku) return { ok: false, id, reason: 'bad-sku' };
+  const qty = posNum(e.qty, 0, 1e4);
+  if (qty === null || !(qty > 0)) return { ok: false, id, reason: 'bad-qty' };
+  if (e.mods !== undefined && (!Array.isArray(e.mods) || e.mods.length > 20)) return { ok: false, id, reason: 'bad-mods' };
+  const clean = {
+    id,
+    day,
+    kind,
+    outlet: asciiPosText(e.outlet || '', 60) || 'Gate Desk',
+    sku,
+    name: asciiPosText(e.name || sku, 80),
+    qty: round4(qty),
+    mods: (Array.isArray(e.mods) ? e.mods : []).map(m => ({
+      stockSku: asciiPosText(m && (m.stockSku != null ? m.stockSku : m.stock_sku), 40),
+      stockQty: posStockQty(m && (m.stockQty != null ? m.stockQty : m.stock_qty), 1)
+    })).filter(m => m.stockSku),
+    reason: asciiPosText(e.reason || '', 80),
+    userId: String(e.userId || 'anon').trim().slice(0, 80) || 'anon',
+    userName: asciiPosText(e.userName || '', 80),
+    approvedBy: asciiPosText(e.approvedBy || '', 80),
+    ts: String(e.ts || '').slice(0, 40),
+  };
+  return {
+    ok: true,
+    row: {
+      id, day, kind, outlet: clean.outlet, userId: clean.userId,
+      voided: e.voided ? 1 : 0,
+      rev: Math.max(0, Math.floor(posNum(e.rev, 0, 1e9) || 0)),
+      json: JSON.stringify(clean)
+    }
+  };
+}
+
+async function handlePosStockEvents(env, body, siteKey, nowIso) {
+  const incoming = Array.isArray(body && body.events) ? body.events : null;
+  if (!incoming) return kioskJson({ ok: false, error: 'events[] is required.' }, 400);
+  if (incoming.length > POS_MAX_STOCK_EVENTS_PER_REQUEST) {
+    return kioskJson({ ok: false, error: `Send at most ${POS_MAX_STOCK_EVENTS_PER_REQUEST} stock events per request.` }, 413);
+  }
+  if (!posCompanyOf(siteKey)) return kioskJson({ ok: false, error: 'Unknown resort site.' }, 400);
+  const maxDay = new Date(Date.parse(nowIso) + 2 * 86400000).toISOString().slice(0, 10);
+  const minDay = new Date(Date.parse(nowIso) - 400 * 86400000).toISOString().slice(0, 10);
+  const accepted = [];
+  const rejected = [];
+  const days = new Set();
+  for (const e of incoming) {
+    const v = validatePosStockEvent(e, siteKey, maxDay, minDay);
+    if (!v.ok) {
+      rejected.push({ id: v.id || String((e && e.id) || '').slice(0, 80), reason: v.reason });
+      continue;
+    }
+    const r = v.row;
+    const ex = await env.DB.prepare(
+      'SELECT site_key, day, rev, voided FROM kiosk_pos_stock_events WHERE id = ?1'
+    ).bind(r.id).first();
+    if (ex && ex.site_key !== siteKey) {
+      rejected.push({ id: r.id, reason: 'other-site' });
+      continue;
+    }
+    if (!ex || r.rev >= Number(ex.rev || 0)) {
+      // An event voided on the till stays voided; a replayed older copy never brings it back.
+      const voided = (ex && Number(ex.voided)) || r.voided ? 1 : 0;
+      await env.DB.prepare(
+        `INSERT OR REPLACE INTO kiosk_pos_stock_events (id, site_key, day, outlet, kind, user_id, voided, rev, payload_json, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)`
+      ).bind(r.id, siteKey, r.day, r.outlet, r.kind, r.userId, voided, r.rev, r.json, nowIso).run();
+      days.add(r.day);
+      if (ex && ex.day && ex.day !== r.day) days.add(String(ex.day));
+    }
+    accepted.push(r.id);
+  }
+  let depletionRows = 0;
+  try {
+    for (const d of days) depletionRows += await mirrorPosStockDepletion(env.DB, siteKey, d, nowIso);
+  } catch (e) {
+    return kioskJson({ ok: false, error: 'The outlet stock could not be updated. The till will retry.', mirrorError: String((e && e.message) || e).slice(0, 160), rejected }, 503);
+  }
+  return kioskJson({ ok: true, events: accepted, rejected, depletionRows, company: posCompanyOf(siteKey) });
+}
+
+// A blind count taken on a till: what a person found on the shelf, whole units plus partly used
+// bottles read in tenths (0.1 to 1.0). Stored once as the till sent it; nothing about the expected
+// quantity goes back to the till. The Command Center compares it with the books and a supervisor posts it.
+function validatePosStockCount(c, siteKey, maxDay, minDay) {
+  if (!c || typeof c !== 'object') return { ok: false, reason: 'not-an-object' };
+  const id = String(c.id || '').trim();
+  if (id.length < 8 || id.length > 80 || !/^[A-Za-z0-9_.:-]+$/.test(id)) return { ok: false, reason: 'bad-id' };
+  const day = String(c.day || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || (maxDay && day > maxDay) || (minDay && day < minDay)) return { ok: false, id, reason: 'bad-day' };
+  if (c.resort !== undefined && c.resort !== null && normSiteKey(c.resort) !== siteKey) return { ok: false, id, reason: 'other-site' };
+  if (c.store !== undefined && c.store !== null && (typeof c.store !== 'string' || c.store.trim().length > 60)) return { ok: false, id, reason: 'bad-store' };
+  if (!Array.isArray(c.lines) || !c.lines.length || c.lines.length > POS_MAX_COUNT_LINES) return { ok: false, id, reason: 'bad-lines' };
+  const bySku = new Map();
+  for (const ln of c.lines) {
+    if (!ln || typeof ln !== 'object') return { ok: false, id, reason: 'bad-lines' };
+    const sku = asciiPosText(ln.sku, 40);
+    const full = posNum(ln.full === undefined ? 0 : ln.full, 0, 1e6);
+    if (!sku || full === null) return { ok: false, id, reason: 'bad-lines' };
+    const parts = ln.partials === undefined ? [] : ln.partials;
+    if (!Array.isArray(parts) || parts.length > POS_MAX_COUNT_PARTIALS) return { ok: false, id, reason: 'bad-partials' };
+    const partials = [];
+    for (const p of parts) {
+      const n = posNum(p, 0.1, 1.0);
+      if (n === null) return { ok: false, id, reason: 'bad-partials' };
+      partials.push(Math.round(n * 10) / 10);
+    }
+    const cur = bySku.get(sku) || { sku, name: asciiPosText(ln.name || sku, 80), full: 0, partials: [] };
+    cur.full = round4(cur.full + full);
+    cur.partials = cur.partials.concat(partials).slice(0, POS_MAX_COUNT_PARTIALS);
+    bySku.set(sku, cur);
+  }
+  const lines = Array.from(bySku.values()).sort((a, b) => (a.sku < b.sku ? -1 : (a.sku > b.sku ? 1 : 0)))
+    .map(l => Object.assign({}, l, { qty: round4(l.full + l.partials.reduce((s, x) => s + x, 0)) }));
+  return {
+    ok: true,
+    id,
+    day,
+    store: asciiPosText(c.store || '', 60) || POS_MAIN_STORE,
+    countedBy: asciiPosText(c.countedBy || c.userName || '', 80),
+    ts: String(c.ts || '').slice(0, 40),
+    lines
+  };
+}
+
+async function handlePosStockCount(env, body, siteKey, nowIso) {
+  const incoming = Array.isArray(body && body.counts) ? body.counts : null;
+  if (!incoming) return kioskJson({ ok: false, error: 'counts[] is required.' }, 400);
+  if (incoming.length > POS_MAX_COUNTS_PER_REQUEST) {
+    return kioskJson({ ok: false, error: `Send at most ${POS_MAX_COUNTS_PER_REQUEST} counts per request.` }, 413);
+  }
+  const company = posCompanyOf(siteKey);
+  if (!company) return kioskJson({ ok: false, error: 'Unknown resort site.' }, 400);
+  const maxDay = new Date(Date.parse(nowIso) + 2 * 86400000).toISOString().slice(0, 10);
+  const minDay = new Date(Date.parse(nowIso) - 400 * 86400000).toISOString().slice(0, 10);
+  const accepted = [];
+  const rejected = [];
+  for (const c of incoming) {
+    const v = validatePosStockCount(c, siteKey, maxDay, minDay);
+    if (!v.ok) {
+      rejected.push({ id: v.id || String((c && c.id) || '').slice(0, 80), reason: v.reason });
+      continue;
+    }
+    let tag = v.id.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 32);
+    if (tag.length < 6) tag = (await sha256Hex(v.id)).slice(0, 16).toUpperCase();
+    const rowId = `HSP-CNT-POS-${siteKey.toUpperCase()}-${tag}`;
+    const ex = await env.DB.prepare(
+      'SELECT company, payload_json FROM industry_custom_rows WHERE bucket = ?1 AND row_id = ?2'
+    ).bind('hsp_inv_counts', rowId).first();
+    if (ex) {
+      // A count is final once stored: a resend is a no-op, never an edit.
+      const exObj = safeParseJson(ex.payload_json, {});
+      if (String(exObj.till_count_id || '') !== v.id || String(ex.company || '') !== company) {
+        rejected.push({ id: v.id, reason: 'conflict' });
+        continue;
+      }
+      accepted.push(v.id);
+      continue;
+    }
+    const payload = {
+      id: rowId,
+      date: v.day,
+      company,
+      store: v.store,
+      counted_by: v.countedBy,
+      lines: v.lines,
+      line_count: v.lines.length,
+      status: 'Submitted',
+      blind: true,
+      till_count_id: v.id,
+      submitted_at: v.ts || nowIso,
+      source: 'pos_till',
+      _customBucket: 'hsp_inv_counts',
+      _createdAt: nowIso,
+      voided: false,
+      rev: 1,
+      updated_at: nowIso,
+      updatedAt: nowIso
+    };
+    await env.DB.prepare(
+      'INSERT OR REPLACE INTO industry_custom_rows (bucket, row_id, company, rev, voided, updated_at, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7)'
+    ).bind('hsp_inv_counts', rowId, company, 1, 0, nowIso, JSON.stringify(payload)).run();
+    accepted.push(v.id);
+  }
+  return kioskJson({ ok: true, counts: accepted, rejected, company });
+}
+
 function venueRowPrefix(siteKey) {
   return `HSP-REV-POS-${siteKey.toUpperCase()}-`;
 }
@@ -2275,6 +2668,17 @@ async function handlePosSales(env, body, siteKey, nowIso) {
       mirrorError = String((e && e.message) || e).slice(0, 160);
     }
   }
+  // Outlet stock depletion (Phase 5): the days touched by this batch are re-totalled per outlet.
+  let depletionRows = 0;
+  if (!mirrorError && touched.size && posCompanyOf(siteKey)) {
+    try {
+      for (const d of new Set(Array.from(touched.values()).map(t => t.day))) {
+        depletionRows += await mirrorPosStockDepletion(env.DB, siteKey, d, nowIso);
+      }
+    } catch (e) {
+      mirrorError = String((e && e.message) || e).slice(0, 160);
+    }
+  }
   // Venue revenue, only for a resort whose posting date is set and only for days on or after it.
   let revenueRows = 0;
   if (!mirrorError && touched.size && posCompanyOf(siteKey)) {
@@ -2302,7 +2706,7 @@ async function handlePosSales(env, body, siteKey, nowIso) {
     // changes nothing in kiosk_pos_sales and touches the same cashier-days.
     return kioskJson({ ok: false, error: 'The till close register could not be updated. The till will retry.', mirrorError, rejected }, 503);
   }
-  return kioskJson({ ok: true, sales: accepted, rejected, mirrored, revenueRows, company: posCompanyOf(siteKey) });
+  return kioskJson({ ok: true, sales: accepted, rejected, mirrored, revenueRows, depletionRows, company: posCompanyOf(siteKey) });
 }
 
 // ---- Door tablet punches, read by the Command Center (Payroll & Attendance) ----
@@ -3421,6 +3825,19 @@ export async function handleKioskVerify(request, env, session, body, helpers = {
       return kioskJson({ ok: false, error: 'resort is required.' }, 400);
     }
     return handlePosSales(env, body, siteKey, nowIso);
+  }
+
+  // Phase 5: 2-tap waste / staff meals / wasted voids, and blind stock counts from a till.
+  if (op === 'pos_stock_events' || op === 'pos_stock_count') {
+    if (auth.mode === 'session' && !auth.isOwner) {
+      return kioskJson({ ok: false, error: 'Kiosk station key required to post till stock.' }, 403);
+    }
+    if (!(body && (body.site || body.resort || body.station))) {
+      return kioskJson({ ok: false, error: 'resort is required.' }, 400);
+    }
+    return op === 'pos_stock_events'
+      ? handlePosStockEvents(env, body, siteKey, nowIso)
+      : handlePosStockCount(env, body, siteKey, nowIso);
   }
 
   // ---- 1. POS Cashier Roster Sync (`sync_users`) ----
