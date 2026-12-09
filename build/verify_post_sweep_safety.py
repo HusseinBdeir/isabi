@@ -120,7 +120,7 @@ def main() -> int:
         sweep_dir = tmp / "sweep-work"
         os.environ["ISABI_POST_SWEEP_DIR"] = str(sweep_dir)
         os.environ["ISABI_RELEASE_ROOT"] = str(tmp)
-        os.environ["ISABI_BATCH_LOG"] = str(tmp / "batches.log")
+        os.environ["ISABI_RELEASE_BATCH_LOG"] = str(tmp / "batches.log")   # release_batch.BATCH_LOG_ENV (also moves shadow rows)
         os.environ["ISABI_PASSES"] = "0"
         os.environ["ISABI_POST_SWEEP_MAX_RELEASES"] = "3"
         os.environ["ISABI_POST_SWEEP_MAX_AGE_S"] = "5400"

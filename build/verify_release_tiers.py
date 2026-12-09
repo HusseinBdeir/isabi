@@ -693,6 +693,28 @@ def main() -> int:
           and all(not p.get("runAll") and ep_key in (p.get("selectedGates") or ()) for p in ep_plans),
           "4b.15 verify_edge_pool.py is selected in Cosmetic, Cross-industry visual and One industry plans")
 
+    # 4b.17: shadow rows follow the batch log: a run (test) that keeps its batch log elsewhere never writes the real
+    # ~/.theo shadow log that the Phase 5 go/no-go counts; the explicit ISABI_TIER_SHADOW_LOG still wins.
+    sl_saved = {k: os.environ.get(k) for k in (RT.SHADOW_LOG_ENV, RT.BATCH_LOG_ENV)}
+    try:
+        for k in sl_saved:
+            os.environ.pop(k, None)
+        sl_default = RT.shadow_log_path()
+        os.environ[RT.BATCH_LOG_ENV] = str(Path(tempfile.gettempdir()) / "t-batches" / "b.log")
+        sl_beside = RT.shadow_log_path()
+        os.environ[RT.SHADOW_LOG_ENV] = str(Path(tempfile.gettempdir()) / "explicit-shadow.jsonl")
+        sl_explicit = RT.shadow_log_path()
+    finally:
+        for k, v in sl_saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    check(sl_default == RT.DEFAULT_SHADOW_LOG
+          and sl_beside == Path(tempfile.gettempdir()) / "t-batches" / "isabi-tier-shadow.jsonl"
+          and sl_explicit == Path(tempfile.gettempdir()) / "explicit-shadow.jsonl",
+          "4b.17 shadow log: ~/.theo by default, beside ISABI_RELEASE_BATCH_LOG when a run moves it, explicit env wins")
+
     # 4b.16: run_release_gates routes the tier plan's ISABI_GATE_* to browser gates only (light, slot, quarantined
     # browser), never to unit gates; with no tier active (no plan, shadow, runAll, ISABI_FULL_GATES=1, ISABI_TIERS=off)
     # every gate's env and the call order are the same, and a parent shell's ISABI_GATE_* never leaks into a gate.

@@ -32,6 +32,7 @@ import release_scope as RS
 BUILD_ROOT = pathlib.Path(__file__).resolve().parent
 SHADOW_LOG_ENV = "ISABI_TIER_SHADOW_LOG"
 DEFAULT_SHADOW_LOG = pathlib.Path.home() / ".theo" / "isabi-tier-shadow.jsonl"
+BATCH_LOG_ENV = "ISABI_RELEASE_BATCH_LOG"   # release_batch.BATCH_LOG_ENV (not imported: release_batch imports this module)
 
 TIER_DISPLAY_NAMES: dict[str, str] = {
     "cosmetic": "Cosmetic",
@@ -509,7 +510,14 @@ def shadow_log_path(override: str | pathlib.Path | None = None) -> pathlib.Path:
     if override:
         return pathlib.Path(override)
     env_p = (os.environ.get(SHADOW_LOG_ENV) or "").strip()
-    return pathlib.Path(env_p) if env_p else DEFAULT_SHADOW_LOG
+    if env_p:
+        return pathlib.Path(env_p)
+    # A run that keeps its batch log elsewhere (every release tooling test does) keeps its shadow rows beside it, so
+    # test preflights never count as batches toward the Phase 5 go/no-go bar.
+    batch_p = (os.environ.get(BATCH_LOG_ENV) or "").strip()
+    if batch_p:
+        return pathlib.Path(batch_p).with_name(DEFAULT_SHADOW_LOG.name)
+    return DEFAULT_SHADOW_LOG
 
 
 def append_shadow_record(
