@@ -2101,6 +2101,8 @@ console.log('Phase 5: outlet stock depletion, 2-tap waste / staff meals, blind t
   const adjStored = moveRow(adj.id);
   const r1 = await invStore(ENTRY_P5, [Object.assign({}, adjStored, { id: '', code: adj.id, rev: Number(adjStored.rev || 1) + 1 })]);
   const r2 = await invStore(ENTRY_P5, [Object.assign({}, adjStored, { id: 0, code: adj.id, rev: Number(adjStored.rev || 1) + 1 })]);
+  const r3 = await invStore(ENTRY_P5, [moveRow(adj.id)]);
+  ok('an Entry seat unchanged resend of the posted adjustment it holds still saves (control)', r3.status === 200 && moveRow(adj.id)?.kind === 'count_adjust', r3);
   ok('NEGATIVE: an Entry seat cannot resave a posted adjustment with an empty or zero id (the ref only in code)',
     r1.status === 403 && r2.status === 403 && moveRow(adj.id)?.id === adj.id, { r1, r2, stored: moveRow(adj.id) });
   const tillLow = 'WF::hsp_inv_depletion::hsp-depl-pos-launa-20261201-abcdef';
