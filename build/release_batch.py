@@ -7118,7 +7118,8 @@ def _tools_lane_line_screen(cwd: Path, asked: dict, holder: str) -> tuple[str, s
     return "", "", older
 
 
-def _tools_lane_take_out_older(cwd: Path, older: list[dict], asked: dict, parts_at_start: dict) -> tuple[str, str]:
+def _tools_lane_take_out_older(cwd: Path, older: list[dict], asked: dict, parts_at_start: dict,
+                               pushing: tuple[str, ...] | list[str] = ("app", "site")) -> tuple[str, str]:
     """The lane has taken the change: the branch's older entries go, as join replaces them (the branch no longer holds
     their commits, and a ticket on them must never ship them in a later batch, whatever this command ends in).
     ("", note) when done (an entry already gone counts as taken out); ("HELD", msg) when that would be wrong or could
@@ -7127,6 +7128,8 @@ def _tools_lane_take_out_older(cwd: Path, older: list[dict], asked: dict, parts_
     join to replace), or an older entry could not be taken out (a batch took it in meanwhile)."""
     joined_here = _local_json(cwd, JOINED_FILE)
     for k, p in asked.items():
+        if k not in pushing:
+            continue   # a half already on main is not checked or pushed here (its branch may even be deleted by now)
         now = _tools_lane_remote_tip(app_root(cwd) if k == "app" else cwd, str(p.get("branch") or ""))
         start = str((parts_at_start.get(k) or {}).get("sha") or "")
         if now != start:
@@ -7286,7 +7289,7 @@ def _tools_lane(cwd: Path, *, holder: str, app_branch: str = "", site_branch: st
         nonlocal pre_note
         if older_done[0]:
             return None
-        verdict, note = _tools_lane_take_out_older(cwd, older, named_parts, named_parts)
+        verdict, note = _tools_lane_take_out_older(cwd, older, named_parts, named_parts, pushing=tuple(parts))
         if verdict:
             return verdict, note
         older_done[0] = True

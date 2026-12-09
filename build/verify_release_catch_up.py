@@ -2049,6 +2049,9 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
         V.feature(S, "wt/t18tk", {"build/tool18tk.py": "tk = 1\n"})
         tick()
         e_tk = quiet(RB.join, S, holder="session 1", summary="t18tk, first", site_branch="wt/t18tk")
+        # The driver knows those first commits (on one PC the worktrees share their objects), so a batch can take the
+        # older entry even once the branch has moved on.
+        git(D, "fetch", "-q", "origin", "+refs/heads/wt/t18tk:refs/remotes/origin/wt/t18tk")
         V.feature(S, "wt/t18tk", {"build/tool18tk.py": "tk = 2\n"})
         site_tk = mains()[1]
         real_tree = RB._tools_lane_tree
@@ -2096,6 +2099,35 @@ def main(native_slice: bool = False) -> int:  # noqa: PLR0915
               f"18 a branch pushed again (now with a file that ships) before the lane took the change: HELD, nothing "
               f"checked or pushed, and its older entry is still there for join to replace [{state}: {msg[:160]}]")
         quiet(RB.leave, S, e_mv["id"])
+        # a pair whose isabi-app half clashes and whose isabi half the rule refuses: the clash waits for that rule, so
+        # the change goes the usual way with its older entry (and the owner's priority) untouched
+        V.feature(S_app, "wt/t18cr", {"js/t18cr.js": "cr\n"})
+        V.feature(S, "wt/t18cr", {"build/t18cr_old.py": "old\n"})
+        tick()
+        e_cr = quiet(RB.join, S, holder="session 1", summary="t18cr, first", app_branch="wt/t18cr", site_branch="wt/t18cr")
+        quiet(RB.prioritize, S, e_cr["id"], by="owner")
+        V.feature(S_app, "wt/t18cr", {"build/verify_a.mjs": "// t18cr's\n"})
+        outside(P_app, {"build/verify_a.mjs": "// main's, t18cr\n"}, "main changes the same check")
+        git(S, "fetch", "-q", "origin")
+        git(S, "checkout", "-q", "-B", "wt/t18cr", "origin/main")
+        put(S / "build" / "t18cr.py", "cr = 1\n")
+        git(S, "add", "-A")
+        git(S, "commit", "-q", "-m", "t18cr adds a tool")
+        git(S, "rm", "-q", "--", "build/t18cr.py")
+        git(S, "commit", "-q", "-m", "t18cr takes it out again")   # net nothing: the rule refuses it
+        git(S, "push", "-q", "-f", "origin", "wt/t18cr")
+        mains_cr = mains()
+        n0 = len(calls)
+        lane_cr, out_cr = said(RB._tools_lane, S, holder="session 1", app_branch="wt/t18cr", site_branch="wt/t18cr",
+                               push=True)
+        got_cr = V.entry(S, e_cr["id"])
+        check(lane_cr is None and "not taken after all" in out_cr and "holds the same files as before them" in out_cr
+              and got_cr.get("state") == "waiting" and bool(RB._priority(got_cr)) and mains() == mains_cr
+              and calls[n0:] == [] and not sandboxes(),
+              "18 a pair whose isabi-app half does not replay and whose isabi half the rule refuses: the clash is not "
+              "answered before that rule is read, so the lane is not taken and the older entry keeps its place and the "
+              "owner's priority")
+        quiet(RB.leave, S, e_cr["id"])
         # a gate join refuses: refused before anything in the line changes
         V.feature(S, "wt/t18ps", {"build/tool18ps.py": "ps = 1\n"})
         tick()
