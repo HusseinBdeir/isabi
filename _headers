@@ -71,6 +71,10 @@
   Cache-Control: public, max-age=86400
   Content-Type: video/mp4
 
+/isabi-tour-v2.mp4
+  Cache-Control: public, max-age=86400
+  Content-Type: video/mp4
+
 /isabi-tour-poster.jpg
   Cache-Control: public, max-age=86400
 
