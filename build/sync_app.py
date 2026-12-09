@@ -23,6 +23,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _browser_lanes as BL  # noqa: E402
+import _edge_pool as EP  # noqa: E402  (build/_edge_pool.py: warm Edges for the light_browser tier, ISABI_EDGE_POOL=off)
 import _gate_clock as GC  # noqa: E402  (build/_gate_clock.py: a gate's limit leaves out its time queued for the browser)
 import flake_quarantine as FQ  # noqa: E402  (build/flake_quarantine.py: 7d telemetry auto-quarantine for unsteady gates)
 import gates_set_aside  # noqa: E402  (build/gates_set_aside.py: the few gates that may wait while main is red)
@@ -394,6 +395,7 @@ RELEASE_GATES = [
     ("isabi", "build/verify_gates_set_aside.py", "python"),          # only a short named list of screen-layout gates can be set aside while main is red
     ("isabi", "build/verify_sync_gate_passes.py", "python"),         # gates that passed on these same trees are kept for the leader's next sync; the gates on the bundle always run
     ("isabi", "build/verify_browser_lanes.py", "python"),           # 2-lane browser-slot pool for slot + speed --checks-only and desktop + mobile main suites
+    ("isabi", "build/verify_edge_pool.py", "python"),               # warm Edge pool of the light tier: a pooled context shows a gate what a cold Edge does
     ("isabi", "build/verify_wsl_fast.py", "python"),                # THEO-Linux helper: unit checks every run; its live sections once per helper version per PC
     ("isabi", "build/verify_parity_retry.py", "python"),             # a server error right after a deploy: the live check asks again and runs once more after a wait
     ("isabi-app", "build/verify_speed_verdict.mjs", "node"),         # the speed gate's fail / warn rules and its "nothing on screen changed" skip
@@ -899,7 +901,8 @@ def _reset_gate_passes() -> None:
 
 
 def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False, extra_env: dict[str, str] | None = None,
-               args: tuple[str, ...] = (), *, keep_pass: bool = False, lane_pool: BL.BrowserLanePool | None = None) -> dict:
+               args: tuple[str, ...] = (), *, keep_pass: bool = False, lane_pool: BL.BrowserLanePool | None = None,
+               edge_pool: EP.EdgePool | None = None) -> dict:
     gate_id = f"{repo}/{rel}"
     roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
     script = os.path.join(roots[repo], *rel.split("/"))
@@ -953,13 +956,18 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     t0 = time.monotonic()
     queued = 0.0
     lane_cm = lane_pool.checkout() if (lane_pool is not None and interp != "python") else contextlib.nullcontext({})
-    with lane_cm as lane_env:
-        run_env = {**env, **lane_env} if lane_env else env
+    # A light browser gate's Edge from the warm pool (build/_edge_pool.py): the shim and its lease, or {} (its own Edge).
+    edge_cm = edge_pool.checkout(script) if (edge_pool is not None and interp != "python") else contextlib.nullcontext({})
+    pool_note = ("  (this run's Edge was a context of the warm Edge pool, build/_edge_pool.py: ISABI_EDGE_POOL=off starts "
+                 "the gate's own Edge)")
+    with lane_cm as lane_env, edge_cm as edge_env:
+        run_env = {**env, **(lane_env or {}), **(edge_env or {})} if (lane_env or edge_env) else env
         if subprocess.run is _ORIG_SUBPROCESS_RUN:
             # The gate's own clock: time its processes queue for this PC's browser moves the limit on (_gate_clock.py).
             run = GC.run_gate_process([exe, script, *args], cwd=roots[repo], env=run_env, timeout_s=timeout_s)
             queued = run.queued_s
             if run.timed_out:
+                served = bool(getattr(edge_env, "served", False))
                 errs = [f"ERROR: release gate {repo}/{rel} did not finish within {timeout_s} s; sync stopped."]
                 if run.queued_s >= 1:
                     errs.append(f"  It also queued {run.queued_s:.0f} s for this PC's browser, which does not count up to "
@@ -968,9 +976,12 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
                     errs.append(f"  Time queued for this PC's browser slot is not counted (build/_gate_clock.py): the gate "
                                 f"itself ran past its limit. Run sync_app.py again, or allow longer for this run: set "
                                 f"{GATE_TIMEOUT_ENV}=1800 (release_batch.py lead does).")
+                if served:
+                    errs.append(pool_note)
                 # Never a second run: one that queues again could hold the release lock another 45 min (red-team).
                 return {"ok": False, "rc": 1, "gate": gate_id, "secs": run.elapsed_s, "waited_secs": round(queued, 2),
-                        "skipped": False, "no_retry": True, "timed_out": True, "stdout_lines": [], "stderr_lines": errs}
+                        "skipped": False, "no_retry": True, "timed_out": True, "stdout_lines": [], "stderr_lines": errs,
+                        **({"edge_pooled": True} if served else {})}
             chk = subprocess.CompletedProcess(run.args, run.returncode, run.stdout, run.stderr)
         else:
             # A stand-in subprocess.run (the tooling's own checks): the call they expect, with the plain limit.
@@ -987,9 +998,12 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
                 return {"ok": False, "rc": 1, "gate": gate_id, "secs": elapsed, "skipped": False,
                         "timed_out": True, "stdout_lines": [], "stderr_lines": errs}
     elapsed = round(max(0.0, time.monotonic() - t0), 2)
+    served = bool(getattr(edge_env, "served", False))   # the pool gave this run an Edge (not only offered one)
     tail = (chk.stdout.strip().splitlines() or ["(no output)"])[-1]
     if chk.returncode != 0:
         errs = [f"ERROR: release gate {repo}/{rel} failed (exit {chk.returncode}, {elapsed:.1f}s) in sync_app.py!"]
+        if served:
+            errs.append(pool_note)
         # The heading above is the one line that names the failed gate (release_batch.py reads the newest
         # "ERROR: release gate ... failed" of a sync log). A gate that prints such a line of its own must not be read
         # in its place, so the gate's output is shown with that prefix lower-case.
@@ -1002,7 +1016,7 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
         slot_gave_up = "waiting for browser-suite slot" in f"{chk.stdout or ''}{chk.stderr or ''}"
         return {"ok": False, "rc": chk.returncode or 1, "gate": gate_id, "secs": elapsed, "waited_secs": round(queued, 2),
                 "skipped": False, "no_retry": slot_gave_up, "slot_gave_up": bool(slot_gave_up),
-                "stdout_lines": [], "stderr_lines": errs}
+                "stdout_lines": [], "stderr_lines": errs, **({"edge_pooled": True} if served else {})}
     queued_note = f", {queued:.0f}s of it queued for the browser" if queued >= 1 else ""
     out_lines = [f"OK: release gate {repo}/{rel} ({elapsed:.1f}s{queued_note}): {tail}"]
     if show_warnings:
@@ -1011,7 +1025,7 @@ def _exec_gate(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str,
     if keep_pass:
         _note_gate_pass(pass_key, round(max(0.0, elapsed - queued), 2))
     return {"ok": True, "rc": 0, "gate": gate_id, "secs": elapsed, "waited_secs": round(queued, 2), "skipped": False,
-            "stdout_lines": out_lines, "stderr_lines": []}
+            "stdout_lines": out_lines, "stderr_lines": [], **({"edge_pooled": True} if served else {})}
 
 
 # A release gate that fails is run once more before it stops the sync (owner 2026-12-01). Measured on the batches of
@@ -1064,14 +1078,23 @@ def _quote_first_run(first_lines: list[str]) -> tuple[str, list[str]]:
 def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_hint: str, show_warnings: bool = False,
                         extra_env: dict[str, str] | None = None, stop: threading.Event | None = None, *,
                         args: tuple[str, ...] = (), retry: bool = True, keep_pass: bool = False,
-                        lane_pool: BL.BrowserLanePool | None = None, extra_retries: int = 0) -> dict:
+                        lane_pool: BL.BrowserLanePool | None = None, extra_retries: int = 0,
+                        edge_pool: EP.EdgePool | None = None) -> dict:
     """_exec_gate, and retry on failure (`gate_retries()` + `extra_retries` for quarantined gates).
     `stop`: shared by the gates of one parallel tier. It is set as soon as one of them has failed for good, and a gate
-    that finds it set gives its first result back: the sync is stopping, a second run could only hold the lock longer."""
+    that finds it set gives its first result back: the sync is stopping, a second run could only hold the lock longer.
+    `edge_pool`: the first run only. A second run starts its own Edge, as before the pool, and a first run the pool
+    served gets its second run even past the 600 s rule; one that passes then is unsteady in the pool
+    (edgePoolFlakyGates), kept out of flakyGates so flake_quarantine.py never quarantines a gate for it. So a gate
+    that would get no second run (ISABI_GATE_RETRIES=0, a gate with arguments) gets no pool either. A run stopped at
+    its time limit is never run twice (it would hold the release lock again); its error names the pool."""
+    if not retry or args or gate_retries() <= 0:
+        edge_pool = None
     res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
-                     args=args, keep_pass=keep_pass, lane_pool=lane_pool)
+                     args=args, keep_pass=keep_pass, lane_pool=lane_pool, edge_pool=edge_pool)
     if res.get("ok") or res.get("skipped"):
         return res
+    served_first = bool(res.get("edge_pooled"))
     first_secs = float(res.get("secs") or 0.0)
     first_waited = float(res.get("waited_secs") or 0.0)
     # The gate's own time: minutes queued for the browser are no sign of a slow gate (_gate_clock.py).
@@ -1088,7 +1111,8 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
 
     base_retries = gate_retries()
     allowed_retries = (base_retries + max(0, int(extra_retries))) if base_retries > 0 else 0
-    if not retry or args or res.get("no_retry") or allowed_retries <= 0 or first_work > gate_retry_max_first_s():
+    if (not retry or args or res.get("no_retry") or allowed_retries <= 0
+            or (first_work > gate_retry_max_first_s() and not served_first)):
         if stop is not None:
             stop.set()
         return res
@@ -1113,12 +1137,18 @@ def _exec_gate_retrying(repo: str, rel: str, interp: str, timeout_s: int, skip_h
         again["first_secs"] = total_prior_secs
         again["first_waited_secs"] = total_prior_waited
         if again.get("ok"):
-            again["flaky"] = True
+            pooled_note = []
+            if served_first:   # unsteady in the pool: edgePoolFlakyGates, not flakyGates (_record_gate_res)
+                again["edge_pool_first"] = True
+                pooled_note = ["  (its first run was a context of the warm Edge pool, build/_edge_pool.py; the second "
+                               "started its own Edge: if this repeats, set ISABI_EDGE_POOL=off and report it)"]
+            else:
+                again["flaky"] = True
             again["stdout_lines"] = [
                 f"WARN: release gate {repo}/{rel} failed once and passed when run again (an unsteady gate, "
                 "not a verdict on the change). Its first run:",
                 f"  | {first_head}",
-            ] + [f"  | {ln}" for ln in first_tail] + list(again.get("stdout_lines") or [])
+            ] + [f"  | {ln}" for ln in first_tail] + pooled_note + list(again.get("stdout_lines") or [])
             return again
         total_prior_secs += float(again.get("secs") or 0.0)
         total_prior_waited += float(again.get("waited_secs") or 0.0)
@@ -1150,7 +1180,11 @@ def _record_gate_res(telemetry: dict | None, res: dict, observed_pass: dict[str,
     if telemetry is not None and g:
         gs = telemetry.setdefault("gateSecs", {})
         gs[g] = round(float(gs.get(g, 0.0)) + s + float(res.get("first_secs") or 0.0), 2)
-        if res.get("flaky"):
+        if res.get("edge_pool_first"):   # failed in the pool, passed on its own Edge: not counted as an unsteady gate
+            pooled = telemetry.setdefault("edgePoolFlakyGates", [])
+            if g not in pooled:
+                pooled.append(g)
+        elif res.get("flaky"):
             flaky = telemetry.setdefault("flakyGates", [])
             if g not in flaky:
                 flaky.append(g)
@@ -1194,11 +1228,12 @@ def _run_gate(
     retry: bool = True,
     keep_pass: bool = False,
     extra_retries: int = 0,
+    edge_pool: EP.EdgePool | None = None,
 ) -> dict:
     if retry and not args:
         res = _exec_gate_retrying(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env,
-                                  keep_pass=keep_pass, extra_retries=extra_retries)
-    else:   # a gate run with arguments of its own (the speed gate) is never run a second time
+                                  keep_pass=keep_pass, extra_retries=extra_retries, edge_pool=edge_pool)
+    else:   # a gate run with arguments of its own (the speed gate) is never run a second time: never in the Edge pool
         res = _exec_gate(repo, rel, interp, timeout_s, skip_hint, show_warnings=show_warnings, extra_env=extra_env, args=args,
                          keep_pass=keep_pass)
     _record_gate_res(telemetry, res, observed_pass)
@@ -1314,11 +1349,12 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
     def keeps(repo: str, rel: str) -> bool:
         return (repo, rel) not in bundle_gates
 
-    def count_runnable_browsers(items: list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]]) -> int:
+    def runnable_browser_scripts(items: list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]]) -> list[str]:
+        """The node gates of `items` that will really run (in this tree, not set aside, not kept)."""
         roots = {"isabi-app": APP_SRC_ROOT, "isabi": ISABI_ROOT}
         aside_map = gates_set_aside.load()
         kept_map = _kept_gate_passes()
-        count = 0
+        out: list[str] = []
         for repo, rel, interp, item_args, _to, _hint, _warn, _retry in items:
             if interp == "python":
                 continue
@@ -1329,12 +1365,16 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                 continue
             if keeps(repo, rel) and gate_pass_key(repo, rel, item_args) in kept_map:
                 continue
-            count += 1
-        return count
+            out.append(script)
+        return out
+
+    def count_runnable_browsers(items: list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]]) -> int:
+        return len(runnable_browser_scripts(items))
 
     def run_tier(tier_name: str, items: list[tuple[str, str, str, tuple[str, ...], int, str, bool, bool]],
                  max_workers: int, *, use_browser_lanes: bool = False,
-                 extra_retries: int = 0, extra_env_override: dict[str, str] | None = None) -> None:
+                 extra_retries: int = 0, extra_env_override: dict[str, str] | None = None,
+                 edge_pool: EP.EdgePool | None = None) -> None:
         if not items:
             return
         tier_extra = (
@@ -1350,7 +1390,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                     res = _run_gate(repo, rel, interp, item_timeout, item_hint, show_warnings=item_warn,
                                     extra_env=tier_extra, telemetry=telemetry, observed_pass=observed_pass,
                                     args=item_args, retry=item_retry, keep_pass=keeps(repo, rel),
-                                    extra_retries=extra_retries)
+                                    extra_retries=extra_retries, edge_pool=edge_pool)
                     if f"{repo}/{rel}" == speed_id and item_args == SPEED_GATE_ARGS:
                         speed_res = res
                 return
@@ -1397,7 +1437,7 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                         fut_to_idx = {
                             pool.submit(_exec_gate_retrying, repo, rel, interp, item_timeout, item_hint, item_warn, tier_extra,
                                         tier_stop, args=item_args, retry=item_retry, keep_pass=keeps(repo, rel), lane_pool=lane_pool,
-                                        extra_retries=extra_retries): idx
+                                        extra_retries=extra_retries, edge_pool=edge_pool): idx
                             for idx, (repo, rel, interp, item_args, item_timeout, item_hint, item_warn, item_retry) in ordered
                         }
                         results: list[dict | None] = [None] * len(items)
@@ -1457,8 +1497,24 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             free_ram_mb=free_ram_mb,
             probe_os=False,
         )
-        run_tier("light_browser", tiers["light_browser"], light_workers,
-                 extra_env_override=_tier_env_extra(on_battery, quiet_host, is_light=True))
+        # Warm Edges for the light tier (build/_edge_pool.py): about one per light worker, started here, a fresh browser
+        # context in one of them for each node gate that runs; ended when the tier ends. Not with a stand-in
+        # subprocess.run (the tooling's own checks). Off: ISABI_EDGE_POOL=off.
+        light_items = tiers["light_browser"]
+        light_env = _tier_env_extra(on_battery, quiet_host, is_light=True)
+        node_rt = _node_runtime() if (real_subproc and light_items) else None
+        edge_pool_cm = (
+            EP.open_pool(light_workers, runnable_browser_scripts(light_items), node_exe=node_rt[0] if node_rt else None,
+                         leader=is_leader_sync, env_extra=light_env, log=lambda line: print(line, flush=True))
+            if real_subproc and light_items
+            else contextlib.nullcontext(None)
+        )
+        with edge_pool_cm as edge_pool:
+            try:
+                run_tier("light_browser", light_items, light_workers, extra_env_override=light_env, edge_pool=edge_pool)
+            finally:
+                if edge_pool is not None and telemetry is not None:
+                    telemetry["edgePool"] = edge_pool.stats   # the same dict: final once the pool has closed
         on_battery, quiet_host, free_ram_mb, other_leader_active = _sample_host_concurrency()
         slot_workers = BL.browser_lanes(
             jobs,
@@ -2136,6 +2192,10 @@ def _telemetry_payload(telemetry: dict) -> dict:
         tel_payload["slotHolderQueuedSecs"] = round(float(telemetry["slotHolderQueuedSecs"]), 1)
     if telemetry.get("flakyGates"):
         tel_payload["flakyGates"] = list(telemetry["flakyGates"])[:20]
+    if telemetry.get("edgePoolFlakyGates"):
+        tel_payload["edgePoolFlakyGates"] = list(telemetry["edgePoolFlakyGates"])[:20]
+    if isinstance(telemetry.get("edgePool"), dict):
+        tel_payload["edgePool"] = {k: v for k, v in telemetry["edgePool"].items() if isinstance(v, (int, float))}
     if telemetry.get("setAsideGates"):
         tel_payload["setAsideGates"] = list(telemetry["setAsideGates"])[:20]
     if telemetry.get("keptGates"):
