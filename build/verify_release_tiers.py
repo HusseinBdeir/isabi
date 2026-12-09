@@ -681,6 +681,106 @@ def main() -> int:
           and "main:desktop" in p_explicit_mfg["mainSuites"],
           "4b.14 server.py fails closed, unlisted (implicitAll) gate runs, explicit verify_mfg keeps main:desktop")
 
+    # 4b.15: the warm Edge pool's own isolation gate runs in every narrow tier (narrow batches use the pool too)
+    ep_key = "isabi/build/verify_edge_pool.py"
+    ep_plans = [RT.compute_tier_plan(fp, manifest=m_doc, release_gates=SA.RELEASE_GATES,
+                                     post_sync_only_gates=SA.POST_SYNC_ONLY_GATES, has_shell=True, mode="on")
+                for fp in ({"kind": "cosmetic", "industries": ["hsp"], "views": ["hsp_revenue"], "gates": [], "units": []},
+                           {"kind": "propagation", "industries": "all", "views": ["expenses"], "gates": [], "units": []},
+                           {"kind": "local", "localIndustry": "trd", "industries": ["trd"], "views": "all", "gates": [],
+                            "units": []})]
+    check(any(g[1] == "build/verify_edge_pool.py" for g in SA.RELEASE_GATES)
+          and all(not p.get("runAll") and ep_key in (p.get("selectedGates") or ()) for p in ep_plans),
+          "4b.15 verify_edge_pool.py is selected in Cosmetic, Cross-industry visual and One industry plans")
+
+    # 4b.16: run_release_gates routes the tier plan's ISABI_GATE_* to browser gates only (light, slot, quarantined
+    # browser), never to unit gates; with no tier active (no plan, shadow, runAll, ISABI_FULL_GATES=1, ISABI_TIERS=off)
+    # every gate's env and the call order are the same, and a parent shell's ISABI_GATE_* never leaks into a gate.
+    import contextlib
+    import io
+    import flake_quarantine as FQ
+    g_u =("isabi", "build/verify_gate_manifest.py", "python")
+    g_l = ("isabi-app", "build/verify_form_craft.mjs", "node")
+    g_s = ("isabi-app", "build/verify_page_proportions.mjs", "node")
+    g_qu = ("isabi", "build/verify_release_tiers.py", "python")
+    g_qb = ("isabi-app", "build/verify_table_craft.mjs", "node")
+    g_tier = {g_u[1]: "unit", g_l[1]: "light_browser", g_s[1]: "slot", g_qu[1]: "unit", g_qb[1]: "light_browser"}
+    watch = ("ISABI_GATE_INDUSTRIES", "ISABI_GATE_VIEWS", "ISABI_QUARANTINE_GATE", "ISABI_TIMEOUT_SCALE",
+             "ISABI_LIGHT_SUITES_WAIT_MS", "ISABI_SYNC_IN_PROGRESS")
+    sa_saved = {k: getattr(SA, k) for k in ("RELEASE_GATES", "_gate_tier", "sync_gate_jobs", "load_gate_timing_hints",
+                                            "save_gate_timing_hints", "_kept_gate_passes", "_note_gate_pass",
+                                            "_node_runtime")}
+    aside_saved, fq_saved = SA.gates_set_aside.load, FQ.compute_quarantined_gates
+    env_saved = dict(os.environ)
+
+    def _route(plan: dict | None, env_over: dict[str, str]) -> tuple[list, dict]:
+        os.environ.clear()
+        os.environ.update(env_saved)
+        for k in ("ISABI_TIERS", "ISABI_FULL_GATES", "ISABI_SKIP_RELEASE_GATES", "ISABI_LIGHT_SUITES_WAIT_MS",
+                  "ISABI_TIMEOUT_SCALE", "ISABI_GATE_RETRIES", "ISABI_GATE_INDUSTRIES", "ISABI_GATE_VIEWS"):
+            os.environ.pop(k, None)
+        os.environ.update(env_over)
+        os.environ[FQ.QUARANTINE_LOG_ENV] = "stand-in"
+        calls: list = []
+
+        def _fake_run(cmd, cwd=None, env=None, **_kw):
+            calls.append((os.path.basename(str(cmd[1])), {k: (env or {}).get(k) for k in watch}))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        tel: dict = {}
+        orig_run = subprocess.run
+        subprocess.run = _fake_run
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                SA.run_release_gates(sync_in_progress=True, telemetry=tel,
+                                     **({"tier_plan": plan} if plan is not None else {}))
+        finally:
+            subprocess.run = orig_run
+        return calls, tel
+
+    try:
+        SA.RELEASE_GATES = [g_u, g_l, g_s, g_qu, g_qb]
+        SA._gate_tier = lambda _r, rel: g_tier[rel]
+        SA.sync_gate_jobs = lambda: 1
+        SA.load_gate_timing_hints = lambda: {}
+        SA.save_gate_timing_hints = lambda _o: None
+        SA._kept_gate_passes = lambda: {}
+        SA._note_gate_pass = lambda *_a, **_k: None
+        SA._node_runtime = lambda: ("node", dict(os.environ))
+        SA.gates_set_aside.load = lambda: {}
+        FQ.compute_quarantined_gates = lambda **_kw: {f"{g_qu[0]}/{g_qu[1]}": {}, f"{g_qb[0]}/{g_qb[1]}": {}}
+        on_plan = {"mode": "on", "runAll": False, "releaseTier": "cosmetic",
+                   "selectedGates": [f"{g[0]}/{g[1]}" for g in (g_u, g_l, g_s, g_qu, g_qb)],
+                   "gateEnv": {"ISABI_GATE_INDUSTRIES": "hsp", "ISABI_GATE_VIEWS": "hsp_revenue"}}
+        parent = {"ISABI_GATE_INDUSTRIES": "mfg"}
+        no_tier = [_route(None, parent)[0], _route({**on_plan, "mode": "shadow"}, parent)[0],
+                   _route({**on_plan, "runAll": True}, parent)[0], _route(on_plan, {**parent, "ISABI_FULL_GATES": "1"})[0],
+                   _route(on_plan, {**parent, "ISABI_TIERS": "off"})[0]]
+        on_calls, on_tel = _route(on_plan, parent)
+    finally:
+        for k, v in sa_saved.items():
+            setattr(SA, k, v)
+        SA.gates_set_aside.load, FQ.compute_quarantined_gates = aside_saved, fq_saved
+        os.environ.clear()
+        os.environ.update(env_saved)
+    order = [g[1].split("/")[-1] for g in (g_u, g_l, g_s, g_qu, g_qb)]
+    by_name = {n: e for n, e in on_calls}
+    q_ok = all(by_name.get(n, {}).get("ISABI_QUARANTINE_GATE") == "1" and by_name.get(n, {}).get("ISABI_TIMEOUT_SCALE") == "2"
+               for n in (order[3], order[4]))
+    nt_by_name = {n: e for n, e in no_tier[0]}
+    check(all(c == no_tier[0] for c in no_tier) and [n for n, _ in no_tier[0]] == order
+          and not any(e["ISABI_GATE_INDUSTRIES"] or e["ISABI_GATE_VIEWS"] for c in no_tier for _n, e in c)
+          and all(nt_by_name[n]["ISABI_QUARANTINE_GATE"] == "1" and nt_by_name[n]["ISABI_TIMEOUT_SCALE"] == "2"
+                  for n in (order[3], order[4])),
+          "4b.16a no tier active (none, shadow, runAll, ISABI_FULL_GATES=1, ISABI_TIERS=off): same env and order, no ISABI_GATE_*")
+    check([n for n, _ in on_calls] == order
+          and all(not by_name[n]["ISABI_GATE_INDUSTRIES"] and not by_name[n]["ISABI_GATE_VIEWS"] for n in (order[0], order[3]))
+          and all(by_name[n]["ISABI_GATE_INDUSTRIES"] == "hsp" and by_name[n]["ISABI_GATE_VIEWS"] == "hsp_revenue"
+                  for n in (order[1], order[2], order[4]))
+          and q_ok and "quarantine" in (on_tel.get("syncTiers") or {}),
+          "4b.16b ISABI_TIERS=on: unit and quarantined unit gates get no ISABI_GATE_*; light, slot and quarantined "
+          "browser gates get the plan's; quarantine flags kept")
+
     # ---------------------------------------------------------------------------- 5. the real js/app.js
     print("5. real isabi-app js/app.js and css/app.css")
     app_dir = Path(os.environ.get("ISABI_APP_SRC") or (BUILD.parent.parent / "isabi-app"))

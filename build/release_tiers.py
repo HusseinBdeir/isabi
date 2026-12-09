@@ -77,6 +77,9 @@ ALWAYS_NARROW_UNIT_GATES: frozenset[str] = frozenset({
     "isabi/build/verify_release_tiers.py",
     "isabi/build/verify_gate_manifest.py",
     "isabi-app/build/verify_gate_scope.mjs",
+    # Narrow batches still run their light gates through the warm Edge pool: its real-Edge isolation checks must run
+    # with them (an Edge auto-update can break isolation with no code change), not wait for the next Shared core.
+    "isabi/build/verify_edge_pool.py",
 })
 
 # Safety net (Plan 4.5 Rule 5): T0..T2 NEVER carry schema, seed, migrations, worker, or persisted-state paths.

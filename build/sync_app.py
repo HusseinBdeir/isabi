@@ -1397,7 +1397,8 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
                 continue
             if f"{repo}/{rel}" in aside_map:
                 continue
-            if keeps(repo, rel) and gate_pass_key(repo, rel, item_args) in kept_map:
+            # With tier filters on, browser gates get ISABI_GATE_* and _exec_gate ignores kept passes: they all run.
+            if keeps(repo, rel) and not tier_gate_env and gate_pass_key(repo, rel, item_args) in kept_map:
                 continue
             out.append(script)
         return out
@@ -1575,11 +1576,19 @@ def run_release_gates(*, skip_release_gates: bool = False, sync_in_progress: boo
             else:   # the tier's industry/view filters reach quarantined browser gates only, never unit gates
                 q_unit_items = [it for it in quarantine_items if _gate_tier(it[0], it[1]) == "unit"]
                 q_browser_items = [it for it in quarantine_items if _gate_tier(it[0], it[1]) != "unit"]
+                q_unit_secs = 0.0
                 if q_unit_items:
                     run_tier("quarantine", q_unit_items, 1, extra_retries=1, extra_env_override=q_extra)
+                    if telemetry is not None:
+                        q_unit_secs = float((telemetry.get("syncTiers") or {}).get("quarantine") or 0.0)
                 if q_browser_items:
-                    run_tier("quarantine", q_browser_items, 1, extra_retries=1,
-                             extra_env_override={**q_extra, **tier_gate_env})
+                    try:
+                        run_tier("quarantine", q_browser_items, 1, extra_retries=1,
+                                 extra_env_override={**q_extra, **tier_gate_env})
+                    finally:   # syncTiers["quarantine"] is both halves' time, not the browser half's alone
+                        if telemetry is not None and q_unit_secs:
+                            st = telemetry.setdefault("syncTiers", {})
+                            st["quarantine"] = round(q_unit_secs + float(st.get("quarantine") or 0.0), 1)
     finally:
         save_gate_timing_hints(observed_pass)
 
